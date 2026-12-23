@@ -79,8 +79,9 @@ private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : 
   · repeat rw [put_i64_len]
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (bzip2_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (bzip2_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold bzip2_checked_meta_fail_typed
+  exact meta_write_len mt e _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
@@ -105,16 +106,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    bzip2_checked_bzip2_meta_rc_typed (bzip2_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-
-private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt)
-    (j : Int) (hj1 : 1 ≤ j) (hj10 : j < 10) :
-    aI64VecRefTyped (bzip2_checked_meta_fail_typed mt e) j = -1 := by
+    bzip2_checked_bzip2_meta_rc_typed (bzip2_checked_meta_fail_typed mt e) = e := by
   unfold bzip2_checked_meta_fail_typed
-  rw [meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
-  have hcases : j = 9 ∨ j = 8 ∨ j = 7 ∨ j = 6 ∨ j = 5 ∨ j = 4 ∨ j = 3 ∨ j = 2 ∨ j = 1 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  exact meta_write_rc mt hm e _ _ _ _ _ _ _ _ _
 
 private theorem clear_short_meta_loop_len (mt : List Int) (i rem : Int) (hrem : rem ≥ 0) :
     aI64VecLenTyped (bzip2_checked_clear_short_meta_loop_typed mt i rem hrem) = aI64VecLenTyped mt := by
@@ -482,7 +476,10 @@ theorem bzip2_meta_fail_universal (mt : List Int) (rc : Int)
   · rw [← meta_rc_in_bounds _ (by rw [meta_fail_len]; exact hm)]
     exact meta_fail_rc_typed mt rc hm
   · intro j hj1 hj10
-    exact meta_fail_ref_tail mt rc hm j hj1 hj10
+    unfold bzip2_checked_meta_fail_typed
+    rw [meta_write_ref mt hm rc (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+    have hcases : j = 9 \/ j = 8 \/ j = 7 \/ j = 6 \/ j = 5 \/ j = 4 \/ j = 3 \/ j = 2 \/ j = 1 := by omega
+    rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
 /-- 8. Universal bad-args `-1` rejection across EVERY argument check (`pos < 0`, `end < pos`,
     `end > len(buf)`, invalid `flags`, `max-level` out of `1..9`, `max-selectors` out of
@@ -1571,7 +1568,8 @@ theorem witness_empty_stream_level9_accepted :
     have hmag : bzip2_checked_bzip2_has_magic_p_typed witnessEmptyLvl9TrailBuf 0 15 = true :=
       (bzip2_has_magic_iff_universal _ _ _).mpr
         ⟨by omega, by omega, by rw [hlen]; omega, by omega, hb0, by simpa using hb1, by simpa using hb2⟩
-    simp only [show ¬ (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) by decide,
+    have hmn : Not (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) := by decide
+    simp only [hmn,
                hlen, hmag, Int.zero_add, hb3, heos,
                show bzip2_checked_check_bounds_typed 15 0 15 = true by decide,
                show bzip2_checked_bzip2_flags_valid_p_typed 0 = true by decide,
@@ -1946,7 +1944,8 @@ theorem witness_compressed_block_anti_cve_rejections :
           blockRand_get 8 (by omega) (by omega), show (4 + 5 : Int) = 9 from rfl,
           blockRand_get 9 (by omega) (by omega)]; decide
     unfold bzip2_checked_bzip2_validate_typed bzip2_checked_bzip2_validate_into_typed
-    simp only [show ¬ (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) by decide,
+    have hmn : Not (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) := by decide
+    simp only [hmn,
                blockRand_len, hmag, Int.zero_add, hrb3, heos, hblk,
                show bzip2_checked_check_bounds_typed 36 0 36 = true by decide,
                show bzip2_checked_bzip2_flags_valid_p_typed 2 = true by decide,
@@ -1983,7 +1982,8 @@ theorem witness_compressed_block_anti_cve_rejections :
           blockOrig_get 8 (by omega) (by omega), show (4 + 5 : Int) = 9 from rfl,
           blockOrig_get 9 (by omega) (by omega)]; decide
     unfold bzip2_checked_bzip2_validate_typed bzip2_checked_bzip2_validate_into_typed
-    simp only [show ¬ (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) by decide,
+    have hmn : Not (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) := by decide
+    simp only [hmn,
                blockOrig_len, hmag, Int.zero_add, hob3, heos, hblk,
                show bzip2_checked_check_bounds_typed 36 0 36 = true by decide,
                show bzip2_checked_bzip2_flags_valid_p_typed 0 = true by decide,
@@ -2030,7 +2030,8 @@ theorem witness_compressed_block_anti_cve_rejections :
           emptyLvl9_get 8 (by omega) (by omega), show (4 + 5 : Int) = 9 from rfl,
           emptyLvl9_get 9 (by omega) (by omega)]; decide
     unfold bzip2_checked_bzip2_validate_typed bzip2_checked_bzip2_validate_into_typed
-    simp only [show ¬ (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) by decide,
+    have hmn : Not (aI64VecLenTyped bzip2_checked_bzip2_meta_new_typed < 10) := by decide
+    simp only [hmn,
                emptyLvl9_len, hmag, Int.zero_add, heb3, heos,
                show bzip2_checked_check_bounds_typed 15 0 14 = true by decide,
                show bzip2_checked_bzip2_flags_valid_p_typed 4 = true by decide,
