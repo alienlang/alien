@@ -5,15 +5,11 @@
 ;;; partitions (including unlisted groups), drop/dup/reorder chaos, snapshots, and throughput.
 
 (import acr_raft :as raft)
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Abort with a phase-specific diagnostic unless condition is true.
 (def- assert-ok ((label str) (condition bool)) -> bool
   (if condition t (error (cat "t35_acr_raft_kv FAIL: " label))))
-
-;; Block the calling actor for ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match
-    ((:after ms) t)))
 
 ;; Return a required node state or fail on an invalid node id.
 (def- required-state ((cluster raft/RaftCluster) (id i64)) -> raft/RaftNodeState !actors
@@ -103,6 +99,18 @@
     ((member id skip) (others (fx+ id 1) n skip acc))
     (t (others (fx+ id 1) n skip (cons id acc)))))
 
+;; Return t iff st's applied kv maps every key to its value in the flat (key value ...) list kvs.
+(def- kv-has-all ((st raft/RaftNodeState) (kvs (list str))) -> bool
+  (or (null kvs)
+      (and (equal (get (raft/raftnodestate-kv st) (car kvs)) (car (cdr kvs)))
+           (kv-has-all st (cdr (cdr kvs))))))
+
+;; Return t iff st stepped down to a follower at term with voted-for cleared.
+(def- stepped-down ((st raft/RaftNodeState) (term i64)) -> bool
+  (and (fx= (raft/raftnodestate-term st) term)
+       (eq (raft/raftnodestate-role st) 'follower)
+       (null (raft/raftnodestate-voted-for st))))
+
 ;; Shorthand for a log entry carrying a put command.
 (def- put-entry ((term i64) (index i64) (key str) (val str)) -> raft/RaftLogEntry
   (raft/make-raftlogentry term index (vec 'put key val "")))
@@ -130,10 +138,7 @@
         (fx= (raft/raftnodestate-commit-index l5) 1))
       (assert-ok "figure8: commits index 3 (and indirectly 2) once current-term entry replicated"
         (fx= (raft/raftnodestate-commit-index l7) 3))
-      (assert-ok "figure8: applied all three committed entries to kv"
-        (and (equal (get (raft/raftnodestate-kv l7) "a") "1")
-             (equal (get (raft/raftnodestate-kv l7) "b") "2")
-             (equal (get (raft/raftnodestate-kv l7) "c") "3")))
+      (assert-ok "figure8: applied all three committed entries to kv" (kv-has-all l7 (list "a" "1" "b" "2" "c" "3")))
       t)))
 
 ;; Verify term monotonicity and vote clearing across all 6 RPCs and replies.
@@ -155,23 +160,11 @@
     (assert-ok "vote: second distinct candidate rejected in same term" (not (cdr v2)))
     (assert-ok "vote: idempotent vote for same candidate granted" (cdr v3))
     (assert-ok "vote: stale log rejected but leader stepped down on higher term"
-      (and (not (cdr v4))
-           (fx= (raft/raftnodestate-term ldr-stepped) 5)
-           (eq (raft/raftnodestate-role ldr-stepped) 'follower)
-           (null (raft/raftnodestate-voted-for ldr-stepped))))
+      (and (not (cdr v4)) (stepped-down ldr-stepped 5)))
     (assert-ok "vote-reply: higher term steps down and clears voted-for"
-      (and (not (cdr vr))
-           (fx= (raft/raftnodestate-term (car vr)) 6)
-           (eq (raft/raftnodestate-role (car vr)) 'follower)
-           (null (raft/raftnodestate-voted-for (car vr)))))
-    (assert-ok "append-reply: higher term steps down and clears voted-for"
-      (and (fx= (raft/raftnodestate-term ar) 7)
-           (eq (raft/raftnodestate-role ar) 'follower)
-           (null (raft/raftnodestate-voted-for ar))))
-    (assert-ok "snapshot-reply: higher term steps down and clears voted-for"
-      (and (fx= (raft/raftnodestate-term sr) 8)
-           (eq (raft/raftnodestate-role sr) 'follower)
-           (null (raft/raftnodestate-voted-for sr))))
+      (and (not (cdr vr)) (stepped-down (car vr) 6)))
+    (assert-ok "append-reply: higher term steps down and clears voted-for" (stepped-down ar 7))
+    (assert-ok "snapshot-reply: higher term steps down and clears voted-for" (stepped-down sr 8))
     (assert-ok "append: stale-term AppendEntries rejected" (not (cdr stale-ae)))
     t))
 
@@ -204,8 +197,7 @@
            (fx= (raft/raft-log-length f-conf) 4)
            (fx= (raft/raftnodestate-last-term f-conf) 2)
            (fx= (raft/raftnodestate-commit-index f-conf) 4)
-           (equal (get (raft/raftnodestate-kv f-conf) "k3") "new3")
-           (equal (get (raft/raftnodestate-kv f-conf) "k4") "new4")))
+           (kv-has-all f-conf (list "k3" "new3" "k4" "new4"))))
     (assert-ok "ae: refuses to truncate already-committed entry" (not (cdr bad)))
     (assert-ok "ae: prev-index beyond log rejected" (not (cdr gap)))
     t))
@@ -441,10 +433,8 @@
         (assert-ok "phase5 lagger converged" (await-converged cluster 5 3000))
         (let ((lagger (required-state cluster lagger-id)))
           (assert-ok "phase5 snapshot and post-snap installed on lagger"
-            (and (fx>= (raft/raftnodestate-snapshot-index lagger)
-                       (raft/raftnodestate-snapshot-index leader-state))
-                 (equal (get (raft/raftnodestate-kv lagger) "snapshot-tail") "installed")
-                 (equal (get (raft/raftnodestate-kv lagger) "post-snap") "replicated"))))))
+            (and (fx>= (raft/raftnodestate-snapshot-index lagger) (raft/raftnodestate-snapshot-index leader-state))
+                 (kv-has-all lagger (list "snapshot-tail" "installed" "post-snap" "replicated")))))))
     (assert-converged cluster 0 5 (raft/raftnodestate-kv (required-state cluster 0)))
     (assert-ok "cluster stop" (raft/raft-cluster-stop cluster))
     t))

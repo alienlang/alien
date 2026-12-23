@@ -16,9 +16,7 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t_w13a_http_fast: " label))))
 
-;; ---------------------------------------------------------------------------
-;; Servers
-;; ---------------------------------------------------------------------------
+;; --- Servers ---
 
 ;; The constant bodies served by the identity routes.
 (def- bench-body () -> str "{\"ok\":true,\"service\":\"w13a\"}")
@@ -51,9 +49,7 @@
                (map ':max-header-bytes 1024 ':max-body-bytes 64))))
     (if (null srv) (error "t_w13a_http_fast: typed server start failed") srv)))
 
-;; ---------------------------------------------------------------------------
-;; Client helpers
-;; ---------------------------------------------------------------------------
+;; --- Client helpers ---
 
 ;; Writes every byte of wire.
 (def- write-all ((fd i64) (wire str)) -> bool !io
@@ -71,6 +67,11 @@
           (check label (string-eq-at expected i part))
           (expect fd label expected (fx+ i (len part))))))))
 
+;; Writes one request on a live keep-alive socket and expects exactly its response bytes.
+(def- send-expect ((fd i64) (label str) (wire str) (expected str)) -> bool !io
+  (write-all fd wire)
+  (expect fd label expected 0))
+
 ;; Reads to EOF, so a response meant to close the connection is checked in full.
 (def- read-to-close ((fd i64) (acc (list str))) -> str !io
   (let ((rd (net/acr-tcp-read-opt fd 4096 3000)))
@@ -83,6 +84,13 @@
 (def- connect ((port i64)) -> i64 !io
   (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
     (if (null fd) (error "t_w13a_http_fast: connect failed") fd)))
+
+;; Writes a request meant to close fd and checks the full wire up to EOF, then closes fd.
+(def- close-expect ((fd i64) (label str) (wire str) (expected str)) -> bool !io
+  (write-all fd wire)
+  (let ((got (read-to-close fd nil)))
+    (net/acr-tcp-close fd)
+    (check label (equal got expected))))
 
 ;; The exact keep-alive (or closing) response for body b of media type ct, without the body for HEAD.
 (def- resp-wire ((status str) (ct str) (b str) (conn str) (head bool)) -> str
@@ -97,9 +105,7 @@
 (def- req ((method str) (target str) (fields str)) -> str
   (cat method " " target " HTTP/1.1\r\nHost: x\r\n" fields "\r\n"))
 
-;; ---------------------------------------------------------------------------
-;; 1. Response reuse by object identity
-;; ---------------------------------------------------------------------------
+;; --- 1. Response reuse by object identity ---
 
 ;; One request per step: (method target id) and whether its response is HEAD-suppressed, on one connection.
 (def- identity-steps ((fd i64) (steps (list (tuple str str str))) (i i64)) -> bool !io
@@ -115,8 +121,7 @@
                        ((equal target "/alt?a") (resp-wire "200 OK" "application/json" "\"a\"" "keep-alive" nil))
                        ((equal target "/alt?b") (resp-wire "200 OK" "application/json" "\"bb\"" "keep-alive" nil))
                        (t (resp-wire "404 Not Found" "text/plain" "missing" "keep-alive" nil)))))
-      (write-all fd (req m target fields))
-      (expect fd (cat "identity step " m " " target " " (str i)) expected 0)
+      (send-expect fd (cat "identity step " m " " target " " (str i)) (req m target fields) expected)
       (identity-steps fd (cdr steps) (fx+ i 1)))))
 
 ;; The identity cache must switch with the object, the method and the status, never replaying another wire.
@@ -128,15 +133,10 @@
             #("GET" "/alt?a" "i") #("GET" "/alt?a" "j") #("GET" "/nf" "k") #("GET" "/nf" "l")
             #("GET" "/bench" "m") #("HEAD" "/bench" "n") #("GET" "/alt?b" "o") #("GET" "/bench" "p"))
       0)
-    (write-all fd (req "GET" "/bench" "Connection: close\r\n"))
-    (let ((wire (read-to-close fd nil)))
-      (net/acr-tcp-close fd)
-      (check "identity response before close"
-        (equal wire (resp-wire "200 OK" "application/json" (bench-body) "close" nil))))))
+    (close-expect fd "identity response before close" (req "GET" "/bench" "Connection: close\r\n")
+      (resp-wire "200 OK" "application/json" (bench-body) "close" nil))))
 
-;; ---------------------------------------------------------------------------
-;; 2. Legacy routes
-;; ---------------------------------------------------------------------------
+;; --- 2. Legacy routes ---
 
 ;; A legacy server whose single route returns one constant normalized response (the adapter's identity path).
 (def- start-legacy-one ((resp http/HttpResp)) -> http/HttpServerHandle (!io !actors !dyn)
@@ -147,13 +147,11 @@
 
 ;; A legacy table of five routes: constant, extra key, headerless, BigInt status, and negative status (all fall back to 200).
 (def- start-legacy-many ((ok http/HttpResp)) -> http/HttpServerHandle (!io !actors !dyn)
-  (let* ((extra (map ':status 200 ':headers (map "content-type" "application/json; charset=utf-8") ':body "[1]"
-                     ':extra 1))
+  (let* ((json-h (map "content-type" "application/json; charset=utf-8"))
+         (extra (map ':status 200 ':headers json-h ':body "[1]" ':extra 1))
          (bare (map ':status 200 ':body "[1]"))
-         (big-status (map ':status 1000000000000000000000000
-                          ':headers (map "content-type" "application/json; charset=utf-8") ':body "[1]"))
-         (neg-status (map ':status -1
-                          ':headers (map "content-type" "application/json; charset=utf-8") ':body "[1]"))
+         (big-status (map ':status 1000000000000000000000000 ':headers json-h ':body "[1]"))
+         (neg-status (map ':status -1 ':headers json-h ':body "[1]"))
          (srv (http/acr-http-start 0
                 (http/acr-http-router
                   (list (list "GET" "/ok" (lambda ((rq http/HttpReq)) -> http/HttpResp ok))
@@ -175,9 +173,15 @@
   (if (fx>= i n)
     t
     (progn
-      (write-all fd (req m target (cat "X-Request-Id: " (str (fx* i 977)) "\r\n")))
-      (expect fd (cat m " " target " #" (str i)) wire 0)
+      (send-expect fd (cat m " " target " #" (str i)) (req m target (cat "X-Request-Id: " (str (fx* i 977)) "\r\n"))
+        wire)
       (repeat-expect fd m target wire (fx+ i 1) n))))
+
+;; Applies f to every element of xs in order.
+(def- (each a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool !e
+  (if (null xs)
+    t
+    (progn (f (car xs)) (each f (cdr xs)))))
 
 ;; Direct raw handler returning BigInt and out-of-range/negative fixnum :status values to exercise
 ;; serve-fresh-keep-alive, serve-keep-alive, and serve-response wire normalization.
@@ -204,48 +208,19 @@
          (w-ka (resp-wire "200 OK" "text/plain" "ok" "keep-alive" nil))
          (w-cl (resp-wire "200 OK" "text/plain" "ok" "close" nil))
          (fd (connect port)))
-    (write-all fd (req "GET" "/big" ""))
-    (expect fd "direct bigint KA /big #1" w-ka 0)
-    (write-all fd (req "GET" "/big" ""))
-    (expect fd "direct bigint KA /big #2" w-ka 0)
-    (write-all fd (req "GET" "/negbig" ""))
-    (expect fd "direct bigint KA /negbig" w-ka 0)
-    (write-all fd (req "GET" "/b60" ""))
-    (expect fd "direct bigint KA /b60" w-ka 0)
-    (write-all fd (req "GET" "/neg1" ""))
-    (expect fd "direct invalid status KA /neg1" w-ka 0)
-    (write-all fd (req "GET" "/neg200" ""))
-    (expect fd "direct invalid status KA /neg200" w-ka 0)
-    (write-all fd (req "GET" "/zero" ""))
-    (expect fd "direct invalid status KA /zero" w-ka 0)
-    (write-all fd (req "GET" "/low99" ""))
-    (expect fd "direct invalid status KA /low99" w-ka 0)
-    (write-all fd (req "GET" "/hi1000" ""))
-    (expect fd "direct invalid status KA /hi1000" w-ka 0)
-    (write-all fd (req "GET" "/big" "Connection: close\r\n"))
-    (let ((wire1 (read-to-close fd nil)))
-      (net/acr-tcp-close fd)
-      (check "direct bigint close /big" (equal wire1 w-cl)))
-    (let ((fd2 (connect port)))
-      (write-all fd2 (req "GET" "/negbig" "Connection: close\r\n"))
-      (let ((wire2 (read-to-close fd2 nil)))
-        (net/acr-tcp-close fd2)
-        (check "direct bigint close /negbig" (equal wire2 w-cl))))
-    (let ((fd3 (connect port)))
-      (write-all fd3 (req "GET" "/b60" "Connection: close\r\n"))
-      (let ((wire3 (read-to-close fd3 nil)))
-        (net/acr-tcp-close fd3)
-        (check "direct bigint close /b60" (equal wire3 w-cl))))
-    (let ((fd4 (connect port)))
-      (write-all fd4 (req "GET" "/neg1" "Connection: close\r\n"))
-      (let ((wire4 (read-to-close fd4 nil)))
-        (net/acr-tcp-close fd4)
-        (check "direct invalid status close /neg1" (equal wire4 w-cl))))
-    (let ((fd5 (connect port)))
-      (write-all fd5 (req "GET" "/hi1000" "Connection: close\r\n"))
-      (let ((wire5 (read-to-close fd5 nil)))
-        (net/acr-tcp-close fd5)
-        (check "direct invalid status close /hi1000" (equal wire5 w-cl))))
+    ;; One keep-alive GET per (target . label).
+    (each (lambda ((st (pair str str))) -> bool (send-expect fd (cdr st) (req "GET" (car st) "") w-ka))
+      (list (cons "/big" "direct bigint KA /big #1") (cons "/big" "direct bigint KA /big #2")
+            (cons "/negbig" "direct bigint KA /negbig") (cons "/b60" "direct bigint KA /b60")
+            (cons "/neg1" "direct invalid status KA /neg1") (cons "/neg200" "direct invalid status KA /neg200")
+            (cons "/zero" "direct invalid status KA /zero") (cons "/low99" "direct invalid status KA /low99")
+            (cons "/hi1000" "direct invalid status KA /hi1000")))
+    (close-expect fd "direct bigint close /big" (req "GET" "/big" "Connection: close\r\n") w-cl)
+    ;; One closing GET per (target . label), each on a fresh connection.
+    (each (lambda ((st (pair str str))) -> bool
+            (close-expect (connect port) (cdr st) (req "GET" (car st) "Connection: close\r\n") w-cl))
+      (list (cons "/negbig" "direct bigint close /negbig") (cons "/b60" "direct bigint close /b60")
+            (cons "/neg1" "direct invalid status close /neg1") (cons "/hi1000" "direct invalid status close /hi1000")))
     (http/acr-http-stop srv-ok)
     t))
 
@@ -273,9 +248,7 @@
     (http/acr-http-stop many)
     (check-direct-bigint-status)))
 
-;; ---------------------------------------------------------------------------
-;; 3. Varied heads, case-insensitive framing, split writes and pipelining
-;; ---------------------------------------------------------------------------
+;; --- 3. Varied heads, case-insensitive framing, split writes and pipelining ---
 
 ;; Eight extra field lines of varying names and lengths whose x-a and x-h values depend on i.
 (def- eight-fields ((i i64)) -> str
@@ -298,10 +271,8 @@
   (if (fx>= i n)
     t
     (let ((r (shape-request i)))
-      (write-all fd (car r))
-      (expect fd (cat "shape " (str i)) (echo-wire (cdr r)) 0)
-      (write-all fd (car r))
-      (expect fd (cat "shape repeat " (str i)) (echo-wire (cdr r)) 0)
+      (send-expect fd (cat "shape " (str i)) (car r) (echo-wire (cdr r)))
+      (send-expect fd (cat "shape repeat " (str i)) (car r) (echo-wire (cdr r)))
       (shape-loop fd (fx+ i 1) n))))
 
 ;; Writes the pieces of one request with a pause after each, checking no response arrives before the last.
@@ -320,28 +291,24 @@
     (write-all fd (req "POST" "/echo" "content-LENGTH: 5\r\n"))
     (write-all fd "hello")
     (expect fd "mixed-case Content-Length" (echo-wire "POST|2|-|-|-|hello") 0)
-    (write-all fd (cat (req "POST" "/echo" "TRANSFER-ENCODING: Chunked\r\n") "3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n"))
-    (expect fd "mixed-case chunked" (echo-wire "POST|2|-|-|-|abcde") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: s1\r\n"))
-    (expect fd "split warm" (echo-wire "GET|2|s1|-|-|") 0)
+    (send-expect fd "mixed-case chunked"
+      (cat (req "POST" "/echo" "TRANSFER-ENCODING: Chunked\r\n") "3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n")
+      (echo-wire "POST|2|-|-|-|abcde"))
+    (send-expect fd "split warm" (req "GET" "/echo" "X-Request-Id: s1\r\n") (echo-wire "GET|2|s1|-|-|"))
     (write-split fd (list "GET /echo HTTP/1.1\r\nHo" "st: x\r\nX-Request-Id: s2\r\n\r" "\n"))
     (expect fd "split head" (echo-wire "GET|2|s2|-|-|") 0)
     (write-split fd (list (req "POST" "/echo" "Content-Length: 4\r\n") "ab" "cd"))
     (expect fd "split body" (echo-wire "POST|2|-|-|-|abcd") 0)
-    (write-all fd (cat (req "GET" "/echo" "X-Request-Id: p1\r\n") (req "POST" "/echo" "Content-Length: 2\r\n") "zz"
-                       (req "GET" "/bench" "X-Request-Id: p3\r\n") (req "GET" "/echo" "X-Request-Id: p4\r\n")))
-    (expect fd "pipelined four"
+    (send-expect fd "pipelined four"
+      (cat (req "GET" "/echo" "X-Request-Id: p1\r\n") (req "POST" "/echo" "Content-Length: 2\r\n") "zz"
+           (req "GET" "/bench" "X-Request-Id: p3\r\n") (req "GET" "/echo" "X-Request-Id: p4\r\n"))
       (cat (echo-wire "GET|2|p1|-|-|") (echo-wire "POST|2|-|-|-|zz")
-           (resp-wire "200 OK" "application/json" (bench-body) "keep-alive" nil) (echo-wire "GET|2|p4|-|-|")) 0)
-    (write-all fd (cat (req "GET" "/echo" "CONNECTION: Close\r\n") (req "GET" "/echo" "X-Request-Id: never\r\n")))
-    (let ((wire (read-to-close fd nil)))
-      (net/acr-tcp-close fd)
-      (check "uppercase Connection: close answers only its own request"
-        (equal wire (resp-wire "200 OK" "text/plain" "GET|2|-|-|-|" "close" nil))))))
+           (resp-wire "200 OK" "application/json" (bench-body) "keep-alive" nil) (echo-wire "GET|2|p4|-|-|")))
+    (close-expect fd "uppercase Connection: close answers only its own request"
+      (cat (req "GET" "/echo" "CONNECTION: Close\r\n") (req "GET" "/echo" "X-Request-Id: never\r\n"))
+      (resp-wire "200 OK" "text/plain" "GET|2|-|-|-|" "close" nil))))
 
-;; ---------------------------------------------------------------------------
-;; 4. RFC 9112 rejections
-;; ---------------------------------------------------------------------------
+;; --- 4. RFC 9112 rejections ---
 
 ;; Sends bad on a fresh connection (after two warmed varied requests when warm) and expects one response with
 ;; status prefix want, then EOF.
@@ -349,10 +316,8 @@
   (let ((fd (connect port)))
     (if warm
       (progn
-        (write-all fd (req "GET" "/echo" "X-Request-Id: w1\r\n"))
-        (expect fd label (echo-wire "GET|2|w1|-|-|") 0)
-        (write-all fd (req "GET" "/echo" "X-Request-Id: w2\r\n"))
-        (expect fd label (echo-wire "GET|2|w2|-|-|") 0))
+        (send-expect fd label (req "GET" "/echo" "X-Request-Id: w1\r\n") (echo-wire "GET|2|w1|-|-|"))
+        (send-expect fd label (req "GET" "/echo" "X-Request-Id: w2\r\n") (echo-wire "GET|2|w2|-|-|")))
       nil)
     (write-all fd bad)
     (let ((wire (read-to-close fd nil)))
@@ -392,9 +357,7 @@
       "HTTP/1.1 431 " warm)
     (check-reject port "body too large" (req "POST" "/echo" "Content-Length: 65\r\n") "HTTP/1.1 413 " warm)))
 
-;; ---------------------------------------------------------------------------
-;; 5. Concurrent checksum
-;; ---------------------------------------------------------------------------
+;; --- 5. Concurrent checksum ---
 
 ;; Byte sum of s from i.
 (def- byte-sum ((s str) (i i64) (acc i64)) -> i64
@@ -405,8 +368,8 @@
   (if (fx>= i n)
     acc
     (let ((wire (resp-wire "200 OK" "application/json" (bench-body) "keep-alive" nil)))
-      (write-all fd (req "GET" "/bench" (cat "X-Request-Id: " (str (fx+ (fx* id 100000) i)) "\r\n")))
-      (expect fd "checksum response" wire 0)
+      (send-expect fd "checksum response"
+        (req "GET" "/bench" (cat "X-Request-Id: " (str (fx+ (fx* id 100000) i)) "\r\n")) wire)
       (sum-loop fd id (fx+ i 1) n (fx+ acc (byte-sum (bench-body) 0 0))))))
 
 ;; One client actor reporting its checksum to parent.
@@ -439,45 +402,37 @@
 ;; transitions, obs-text, common interned header names, exact/mixed-case Connection, and PUT fast request line.
 (def- check-memo-boundaries ((port i64)) -> bool !io
   (let ((fd (connect port)))
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000001\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo warm 8B" (echo-wire "GET|3|00000001|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000002\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 8B diff last" (echo-wire "GET|3|00000002|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000012\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 8B same last diff mid" (echo-wire "GET|3|00000012|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000012\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 8B exact repeat" (echo-wire "GET|3|00000012|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 1234567\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 7B" (echo-wire "GET|3|1234567|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 12345678901234\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 14B" (echo-wire "GET|3|12345678901234|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: 12345678901234567890\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo 20B fallback" (echo-wire "GET|3|12345678901234567890|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id: \r\nConnection: keep-alive\r\n"))
-    (expect fd "memo empty after sp" (echo-wire "GET|3||-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id:   padded  \r\nConnection: keep-alive\r\n"))
-    (expect fd "memo extra ows" (echo-wire "GET|3|padded|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id:\ttabbed\t\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo tab miss fallback" (echo-wire "GET|3|tabbed|-|-|") 0)
-    (write-all fd (req "GET" "/echo" "X-Request-Id:nospace\r\nConnection: keep-alive\r\n"))
-    (expect fd "memo no space" (echo-wire "GET|3|nospace|-|-|") 0)
-    (write-all fd (req "GET" "/echo" (cat "X-Request-Id: caf" (bytes-byte 233) "1234\r\nConnection: keep-alive\r\n")))
-    (expect fd "memo 8B obs-text" (echo-wire (cat "GET|3|caf" (bytes-byte 233) "1234|-|-|")) 0)
-    (write-all fd (cat (req "PUT" "/echo"
-                         (cat "cOoKiE: a=1\r\nOrigin: https://x\r\nReferer: /\r\nUpgrade: h2c\r\n"
-                              "aUtHoRiZaTiOn: Bearer t\r\nCache-Control: no-cache\r\n"
-                              "X-Forwarded-For: 1.2.3.4\r\nX-Request-Id: put1\r\nConnection: Keep-Alive\r\n"
-                              "Content-Length: 3\r\n"))
-                       "put"))
-    (expect fd "PUT + common headers" (echo-wire "PUT|11|put1|-|-|put") 0)
+    ;; One keep-alive /echo request per #(label value echoed-id), the value following "X-Request-Id:" verbatim.
+    (each (lambda ((st (tuple str str str))) -> bool
+            (send-expect fd (at st 0)
+              (req "GET" "/echo" (cat "X-Request-Id:" (at st 1) "\r\nConnection: keep-alive\r\n"))
+              (echo-wire (cat "GET|3|" (at st 2) "|-|-|"))))
+      (list #("memo warm 8B" " 00000001" "00000001")
+            #("memo 8B diff last" " 00000002" "00000002")
+            #("memo 8B same last diff mid" " 00000012" "00000012")
+            #("memo 8B exact repeat" " 00000012" "00000012")
+            #("memo 7B" " 1234567" "1234567")
+            #("memo 14B" " 12345678901234" "12345678901234")
+            #("memo 20B fallback" " 12345678901234567890" "12345678901234567890")
+            #("memo empty after sp" " " "")
+            #("memo extra ows" "   padded  " "padded")
+            #("memo tab miss fallback" "\ttabbed\t" "tabbed")
+            #("memo no space" "nospace" "nospace")
+            (vec "memo 8B obs-text" (cat " caf" (bytes-byte 233) "1234") (cat "caf" (bytes-byte 233) "1234"))))
+    (send-expect fd "PUT + common headers"
+      (cat (req "PUT" "/echo"
+             (cat "cOoKiE: a=1\r\nOrigin: https://x\r\nReferer: /\r\nUpgrade: h2c\r\n"
+                  "aUtHoRiZaTiOn: Bearer t\r\nCache-Control: no-cache\r\n"
+                  "X-Forwarded-For: 1.2.3.4\r\nX-Request-Id: put1\r\nConnection: Keep-Alive\r\n"
+                  "Content-Length: 3\r\n"))
+           "put")
+      (echo-wire "PUT|11|put1|-|-|put"))
     (net/acr-tcp-close fd)
     ;; RFC 9112 Section 6.1: HTTP/1.0 with Transfer-Encoding must close after responding even with Connection: keep-alive.
-    (let ((fd10 (connect port)))
-      (write-all fd10 (cat "POST /echo HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n"
-                           "Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"))
-      (let ((w10 (read-to-close fd10 nil)))
-        (net/acr-tcp-close fd10)
-        (check "HTTP/1.0 TE closes connection" (equal w10 (resp-wire "200 OK" "text/plain" "POST|3|-|-|-|hi" "close" nil)))))))
+    (close-expect (connect port) "HTTP/1.0 TE closes connection"
+      (cat "POST /echo HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n"
+           "Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+      (resp-wire "200 OK" "text/plain" "POST|3|-|-|-|hi" "close" nil))))
 
 ;; Exercises single-route fused legacy router across 4B/8B/long paths, same-length misses, non-map 500, and direct call.
 (def- check-single-legacy-edges () -> bool (!io !actors !dyn)
@@ -499,23 +454,19 @@
          (fdB (connect (http/acr-http-port sB)))
          (fake (map ':method "GET" ':path "/bare" ':query "" ':version "HTTP/1.1"
                     ':headers (map "host" "x") ':body "" ':fd -1 ':keep-alive t ':write-timeout-ms 1000))
-         (direct (r-bare fake)))
+         (direct (r-bare fake))
+         (nf (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil)))
     (check "direct router normalizes bare map"
       (and (mapp direct) (fx= (get direct ':status) 200) (mapp (get direct ':headers))
            (equal (get direct ':body) "direct")))
-    (write-all fd8 (req "GET" "/eight88" ""))
-    (expect fd8 "8B exact hit" (resp-wire "200 OK" "text/plain" "ok8" "keep-alive" nil) 0)
-    (write-all fd8 (req "GET" "/eight89" ""))
-    (expect fd8 "8B same-len miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
-    (write-all fd8 (req "POST" "/eight88" ""))
-    (expect fd8 "8B method miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
-    (write-all fdL (req "GET" "/longer-than-eight" ""))
-    (expect fdL "long exact hit" (resp-wire "200 OK" "text/plain" "okL" "keep-alive" nil) 0)
-    (write-all fdL (req "GET" "/longer-than-nine!" ""))
-    (expect fdL "long miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
-    (write-all fdB (req "GET" "/bad1" ""))
-    (expect fdB "single legacy non-map 500"
-      (resp-wire "500 Internal Server Error" "text/plain" "Invalid Handler Response" "keep-alive" nil) 0)
+    (send-expect fd8 "8B exact hit" (req "GET" "/eight88" "") (resp-wire "200 OK" "text/plain" "ok8" "keep-alive" nil))
+    (send-expect fd8 "8B same-len miss" (req "GET" "/eight89" "") nf)
+    (send-expect fd8 "8B method miss" (req "POST" "/eight88" "") nf)
+    (send-expect fdL "long exact hit" (req "GET" "/longer-than-eight" "")
+      (resp-wire "200 OK" "text/plain" "okL" "keep-alive" nil))
+    (send-expect fdL "long miss" (req "GET" "/longer-than-nine!" "") nf)
+    (send-expect fdB "single legacy non-map 500" (req "GET" "/bad1" "")
+      (resp-wire "500 Internal Server Error" "text/plain" "Invalid Handler Response" "keep-alive" nil))
     (net/acr-tcp-close fd8)
     (net/acr-tcp-close fdL)
     (net/acr-tcp-close fdB)

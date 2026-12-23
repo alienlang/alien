@@ -24,47 +24,21 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get))
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) cond-ok)
-  (if cond-ok
-    t
-    (error (cat "t56 FAIL: " label))))
+  (if cond-ok t (error (cat "t56 FAIL: " label))))
 
-;; Sleeps ms milliseconds inside the current actor.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
+;; True when the next message, within 5 s, is the bare symbol tag.
+(def- got-p ((tag sym)) -> bool !actors
+  (let ((m (recv-timeout 5000)))
+    (and (pairp m) (eq (cdr m) tag))))
 
 ;; Monotonic elapsed milliseconds since t0.
 (def- elapsed-ms ((t0 i64)) -> i64 !io
   (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
-
-;; Index of the first NUL byte at or after i in s, or n when none remains.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0))
-    i
-    (env-nul-at s (fx+ i 1) n)))
-
-;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n)))
-      (if (string-eq-at env i pfx)
-        (sub env (fx+ i (len pfx)) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Value of environment variable name, or nil when unset or /proc is unavailable.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    nil
-    (let ((env (read-file "/proc/self/environ")))
-      (env-scan env (cat name "=") 0 (len env)))))
-
-;; True when ALIEN_ACR_IO_URING=1 is present in this process environment.
-(def- uring-requested-p () -> bool !fs-ro
-  (let ((v (env-get "ALIEN_ACR_IO_URING")))
-    (and (not (null v)) (equal v "1"))))
 
 ;; Keep a local test hook stub so the ACR pass can rewrite the counter query.
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
@@ -152,20 +126,20 @@
       (spawn tcp-client-actor (list port i parent))
       (spawn-tcp-clients port (fx+ i 1) n parent))))
 
-;; Collect n TCP client reports and the server completion report.
-(def- await-tcp-phase ((rem i64) (srv-done bool) (bytes-acc i64)) -> i64 !actors
+;; Collect rem (ok-tag cid bytes) client reports and the server's done-tag report for a kind ("tcp" or "udp") phase.
+(def- await-phase ((kind str) (done-tag sym) (ok-tag sym) (rem i64) (srv-done bool) (bytes-acc i64)) -> i64 !actors
   (if (and (fx<= rem 0) srv-done)
     bytes-acc
     (let ((r (recv-timeout 20000)))
-      (assert-ok "tcp-phase-no-timeout" (pairp r))
+      (assert-ok (cat kind "-phase-no-timeout") (pairp r))
       (let ((m (cdr r)))
         (cond
-          ((eq m 'tcp-server-done)
-           (await-tcp-phase rem t bytes-acc))
-          ((and (pairp m) (eq (car m) 'tcp-ok))
-           (await-tcp-phase (fx- rem 1) srv-done (fx+ bytes-acc (nth 2 m))))
+          ((eq m done-tag)
+           (await-phase kind done-tag ok-tag rem t bytes-acc))
+          ((and (pairp m) (eq (car m) ok-tag))
+           (await-phase kind done-tag ok-tag (fx- rem 1) srv-done (fx+ bytes-acc (nth 2 m))))
           (t
-           (error (cat "t56 FAIL: unexpected tcp message: " (format-sexp m)))))))))
+           (error (cat "t56 FAIL: unexpected " kind " message: " (format-sexp m)))))))))
 
 ;; Run the TCP echo phase: 16 concurrent clients, 3 rounds each.
 (def- run-tcp-echo () -> i64 (!io !actors)
@@ -176,7 +150,7 @@
          (port (cdr lp))
          (_srv (spawn tcp-accept-loop (list lfd 16 me)))
          (_clis (spawn-tcp-clients port 0 16 me))
-         (total (await-tcp-phase 16 nil 0))
+         (total (await-phase "tcp" 'tcp-server-done 'tcp-ok 16 nil 0))
          (_cl (assert-ok "tcp-close-lfd" (net/acr-tcp-close lfd))))
     total))
 
@@ -280,11 +254,6 @@
 (def- handle-ping ((req map)) -> map
   (http/acr-http-text 200 "pong"))
 
-;; Build the router handler used by the HTTP keep-alive phase.
-(def- make-http-handler () (!io !actors !dyn)
-  (http/acr-http-router
-    (list (list "GET" "/ping" handle-ping))))
-
 ;; Read until buf holds marker, failing on timeout or EOF.
 (def- read-until ((fd i64) (buf str) (marker str)) -> str !io
   (if (fx>= (string-find buf marker 0) 0)
@@ -333,7 +302,7 @@
 (def- keepalive-turns ((fd i64) (buf str) (left i64)) -> str (!io !actors)
   (if (fx= left 0)
     buf
-    (let* ((_nap (nap 1))
+    (let* ((_nap (sleep-ms 1))
            (req "GET /ping HTTP/1.1\r\nHost: t56\r\n\r\n")
            (n (net/acr-tcp-write fd req 3000))
            (_write (assert-ok "keep-alive request written" (equal n (len req))))
@@ -343,7 +312,7 @@
 
 ;; Run the HTTP keep-alive phase over one raw connection plus concurrent clients.
 (def- run-http-keepalive () -> i64 (!io !actors !dyn)
-  (let* ((srv (http/acr-http-start 0 (make-http-handler) (map)))
+  (let* ((srv (http/acr-http-start 0 (http/acr-http-router (list (list "GET" "/ping" handle-ping))) (map)))
          (port (http/acr-http-port srv))
          (_cp (assert-ok "http-port" (fx> port 0)))
          (fd (net/acr-tcp-connect "127.0.0.1" port 3000))
@@ -462,21 +431,6 @@
       (spawn udp-client-actor (list srv-port i parent))
       (spawn-udp-clients srv-port (fx+ i 1) n parent))))
 
-;; Collect n UDP client reports and the server completion report.
-(def- await-udp-phase ((rem i64) (srv-done bool) (bytes-acc i64)) -> i64 !actors
-  (if (and (fx<= rem 0) srv-done)
-    bytes-acc
-    (let ((r (recv-timeout 20000)))
-      (assert-ok "udp-phase-no-timeout" (pairp r))
-      (let ((m (cdr r)))
-        (cond
-          ((eq m 'udp-server-done)
-           (await-udp-phase rem t bytes-acc))
-          ((and (pairp m) (eq (car m) 'udp-ok))
-           (await-udp-phase (fx- rem 1) srv-done (fx+ bytes-acc (nth 2 m))))
-          (t
-           (error (cat "t56 FAIL: unexpected udp message: " (format-sexp m)))))))))
-
 ;; Run the UDP phase: prompt timeout, 8 clients x 3 datagrams, concurrent echo.
 (def- run-udp () -> i64 (!io !actors)
   (let* ((me (self))
@@ -491,7 +445,7 @@
          (_t2 (assert-ok "udp-timeout-prompt" (and (fx>= dt 25) (fx< dt 3000))))
          (_srv (spawn udp-echo-server (list sfd 24 me)))
          (_clis (spawn-udp-clients sport 0 8 me))
-         (total (await-udp-phase 8 nil 0))
+         (total (await-phase "udp" 'udp-server-done 'udp-ok 8 nil 0))
          (_cl (assert-ok "udp-close" (net/acr-udp-close sfd))))
     total))
 
@@ -531,16 +485,14 @@
          (peer (spawn silent-peer-actor (list port me)))
          (cfd (net/acr-tcp-accept lfd 5000))
          (_c1 (assert-ok "deadline-accept-silent" (not (null cfd))))
-         (_sc (assert-ok "deadline-peer-connected"
-                (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'silent-connected)))))
+         (_sc (assert-ok "deadline-peer-connected" (got-p 'silent-connected)))
          (t1 (net/acr-monotonic-ns))
          (r-res (net/acr-tcp-read cfd 1024 60))
          (rd-ms (elapsed-ms t1))
          (_r1 (assert-ok "deadline-read-nil" (null r-res)))
          (_r2 (assert-ok "deadline-read-prompt" (and (fx>= rd-ms 40) (fx< rd-ms 2000))))
          (_tell (send peer 'close))
-         (_clm (assert-ok "deadline-peer-closed"
-                 (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'silent-closed)))))
+         (_clm (assert-ok "deadline-peer-closed" (got-p 'silent-closed)))
          (_c2 (net/acr-tcp-close cfd))
          ;; Partial data, then a read deadline: the first read returns "part".
          (psrv (spawn partial-server (list lfd me)))
@@ -548,16 +500,14 @@
          (_p1 (assert-ok "deadline-partial-connect" (not (null pfd))))
          (part (net/acr-tcp-read pfd 1024 3000))
          (_p2 (assert-ok "deadline-partial-data" (equal part "part")))
-         (_psent (assert-ok "deadline-partial-sent"
-                    (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'partial-sent)))))
+         (_psent (assert-ok "deadline-partial-sent" (got-p 'partial-sent)))
          (t2 (net/acr-monotonic-ns))
          (p-res (net/acr-tcp-read pfd 1024 60))
          (part-ms (elapsed-ms t2))
          (_p3 (assert-ok "deadline-partial-timeout-nil" (null p-res)))
          (_p4 (assert-ok "deadline-partial-prompt" (and (fx>= part-ms 40) (fx< part-ms 2000))))
          (_ps (send psrv 'stop))
-         (_pd (assert-ok "deadline-partial-done"
-                (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'partial-done)))))
+         (_pd (assert-ok "deadline-partial-done" (got-p 'partial-done)))
          (_p5 (net/acr-tcp-close pfd))
          ;; Refused connect to a just-closed ephemeral port returns nil promptly.
          (lp2 (net/acr-tcp-listen 0))
@@ -569,11 +519,9 @@
          (ref-ms (elapsed-ms t3))
          (_r3 (assert-ok "deadline-connect-refused-nil" (null refused)))
          (_r4 (assert-ok "deadline-connect-refused-prompt" (fx< ref-ms 2000)))
-         (_c5 (net/acr-tcp-close lfd)))
-    (cond
-      ((fx> part-ms (if (fx> rd-ms acc-ms) rd-ms acc-ms)) part-ms)
-      ((fx> rd-ms acc-ms) rd-ms)
-      (t acc-ms))))
+         (_c5 (net/acr-tcp-close lfd))
+         (slow (if (fx> rd-ms acc-ms) rd-ms acc-ms)))
+    (if (fx> part-ms slow) part-ms slow)))
 
 ;; Actor blocked in a long TCP read, reporting the handle so main can close it.
 (def- close-read-actor ((port i64) (parent pid)) (!io !actors)
@@ -587,23 +535,18 @@
                (ms (elapsed-ms t0)))
           (send parent (list 'close-read-done ms (null r))))))))
 
-;; Actor blocked in a long TCP accept, reporting nil promptly once closed.
-(def- close-accept-actor ((lfd i64) (parent pid)) (!io !actors)
-  (progn
-    (send parent 'close-accept-ready)
-    (let* ((t0 (net/acr-monotonic-ns))
-           (r (net/acr-tcp-accept lfd 10000))
-           (ms (elapsed-ms t0)))
-      (send parent (list 'close-accept-done ms (null r))))))
+;; Actor blocked in a long TCP accept (udp-p nil) or UDP recv on fd, reporting its result once fd is closed.
+(def- close-wait-actor ((fd i64) (udp-p bool) (parent pid)) (!io !actors)
+  (send parent (if udp-p 'close-udp-ready 'close-accept-ready))
+  (let* ((t0 (net/acr-monotonic-ns))
+         (r (if udp-p (net/acr-udp-recv-from-opt fd 512 10000) (net/acr-tcp-accept fd 10000)))
+         (ms (elapsed-ms t0)))
+    (send parent (list (if udp-p 'close-udp-done 'close-accept-done) ms (null r)))))
 
-;; Actor blocked in a long UDP recv, reporting nil promptly once closed.
-(def- close-udp-actor ((fd i64) (parent pid)) (!io !actors)
-  (progn
-    (send parent 'close-udp-ready)
-    (let* ((t0 (net/acr-monotonic-ns))
-           (r (net/acr-udp-recv-from-opt fd 512 10000))
-           (ms (elapsed-ms t0)))
-      (send parent (list 'close-udp-done ms (null r))))))
+;; True when the next (tag ms nil-p) report, within 5 s, shows a nil result reached in under 3 s.
+(def- woke-p ((tag sym)) -> bool !actors
+  (let ((m (recv-timeout 5000)))
+    (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) tag) (nth 2 (cdr m)) (fx< (nth 1 (cdr m)) 3000))))
 
 ;; Verify that closing a handle wakes a blocked read, accept, and UDP recv.
 (def- run-close-wakes () -> i64 (!io !actors)
@@ -620,36 +563,25 @@
          (_r1 (assert-ok "close-read-ready"
                 (and (pairp ready) (pairp (cdr ready)) (eq (car (cdr ready)) 'close-read-ready))))
          (victim-fd (nth 1 (cdr ready)))
-         (_n1 (nap 50))
+         (_n1 (sleep-ms 50))
          (_close-victim (net/acr-tcp-close victim-fd))
-         (done1 (recv-timeout 5000))
-         (_d1 (assert-ok "close-read-done"
-                (and (pairp done1) (pairp (cdr done1)) (eq (car (cdr done1)) 'close-read-done)
-                     (nth 2 (cdr done1)) (fx< (nth 1 (cdr done1)) 3000))))
+         (_d1 (assert-ok "close-read-done" (woke-p 'close-read-done)))
          (_srv-close (net/acr-tcp-close srv-fd))
          ;; Blocked accept: closing the listener wakes the acceptor.
-         (_ca (spawn close-accept-actor (list lfd me)))
-         (_r2 (assert-ok "close-accept-ready"
-                (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'close-accept-ready)))))
-         (_n2 (nap 50))
+         (_ca (spawn close-wait-actor (list lfd nil me)))
+         (_r2 (assert-ok "close-accept-ready" (got-p 'close-accept-ready)))
+         (_n2 (sleep-ms 50))
          (_close-lfd (net/acr-tcp-close lfd))
-         (done2 (recv-timeout 5000))
-         (_d2 (assert-ok "close-accept-done"
-                (and (pairp done2) (pairp (cdr done2)) (eq (car (cdr done2)) 'close-accept-done)
-                     (nth 2 (cdr done2)) (fx< (nth 1 (cdr done2)) 3000))))
+         (_d2 (assert-ok "close-accept-done" (woke-p 'close-accept-done)))
          ;; Blocked UDP recv: closing the socket wakes the receiver.
          (ubp (net/acr-udp-bind "127.0.0.1" 0))
          (_u1 (assert-ok "close-udp-bind" (pairp ubp)))
          (ufd (car ubp))
-         (_cu (spawn close-udp-actor (list ufd me)))
-         (_r3 (assert-ok "close-udp-ready"
-                (let ((m (recv-timeout 5000))) (and (pairp m) (eq (cdr m) 'close-udp-ready)))))
-         (_n3 (nap 50))
+         (_cu (spawn close-wait-actor (list ufd t me)))
+         (_r3 (assert-ok "close-udp-ready" (got-p 'close-udp-ready)))
+         (_n3 (sleep-ms 50))
          (_close-ufd (net/acr-udp-close ufd))
-         (done3 (recv-timeout 5000))
-         (_d3 (assert-ok "close-udp-done"
-                (and (pairp done3) (pairp (cdr done3)) (eq (car (cdr done3)) 'close-udp-done)
-                     (nth 2 (cdr done3)) (fx< (nth 1 (cdr done3)) 3000)))))
+         (_d3 (assert-ok "close-udp-done" (woke-p 'close-udp-done))))
     3))
 
 ;; Hold server for the kill tests: accepts one connection and holds it open.
@@ -687,37 +619,32 @@
          (let ((ev (cdr dm)))
            (and (pairp ev) (eq (car ev) 'down) (equal (nth 1 ev) victim) (eq (nth 2 ev) 'error))))))
 
+;; Monitor a just-spawned parked victim, kill it once it reports ready, and require an abnormal down.
+(def- kill-parked ((label str) (vic pid)) -> bool !actors
+  (monitor vic)
+  (let ((rm (recv)))
+    (assert-ok (cat label "-ready") (and (pairp rm) (eq (car rm) 'victim-ready)))
+    (sleep-ms 30)
+    (sup/exit-actor vic 'kill)
+    (assert-ok (cat label "-down-error") (await-down-error vic))))
+
 ;; Verify that killing a blocked read and a blocked accept both report errors.
 (def- run-kill-wakes () -> i64 (!io !actors)
   (let* ((me (self))
          (srv (spawn hold-server (list me)))
          (pm (recv)))
     (assert-ok "kill-srv-port" (and (pairp pm) (eq (car pm) 'srv-port)))
-    (let* ((port (nth 1 pm))
-           (fd (net/acr-tcp-connect "127.0.0.1" port 2000))
-           (_conn (assert-ok "kill-read connect" (not (null fd))))
-           (vic (spawn kill-read-victim (list me fd)))
-           (_mon (monitor vic))
-           (rm (recv)))
-      (assert-ok "kill-read-ready" (and (pairp rm) (eq (car rm) 'victim-ready)))
-      (nap 30)
-      (sup/exit-actor vic 'kill)
-      (assert-ok "kill-read-down-error" (await-down-error vic))
+    (let ((fd (net/acr-tcp-connect "127.0.0.1" (nth 1 pm) 2000)))
+      (assert-ok "kill-read connect" (not (null fd)))
+      (kill-parked "kill-read" (spawn kill-read-victim (list me fd)))
       (net/acr-tcp-close fd)
-      (send srv 'stop)
-      ;; Blocked accept: the victim shares a listener owned by main.
-      (let* ((lp (net/acr-tcp-listen 0))
-             (_chk (assert-ok "kill-accept-listen" (pairp lp)))
-             (lfd (car lp))
-             (vic2 (spawn kill-accept-victim (list me lfd)))
-             (_mon2 (monitor vic2))
-             (rm2 (recv)))
-        (assert-ok "kill-accept-ready" (and (pairp rm2) (eq (car rm2) 'victim-ready)))
-        (nap 30)
-        (sup/exit-actor vic2 'kill)
-        (assert-ok "kill-accept-down-error" (await-down-error vic2))
-        (net/acr-tcp-close lfd)
-        2))))
+      (send srv 'stop))
+    ;; Blocked accept: the victim shares a listener owned by main.
+    (let ((lp (net/acr-tcp-listen 0)))
+      (assert-ok "kill-accept-listen" (pairp lp))
+      (kill-parked "kill-accept" (spawn kill-accept-victim (list me (car lp))))
+      (net/acr-tcp-close (car lp))
+      2)))
 
 ;; Wait on the shared fd until main closes it, with no timer to mask a lost cancellation.
 (def- batch-waiter ((parent pid) (fd i64)) (!io !actors)
@@ -745,7 +672,7 @@
     (cond
       ((not (null sock)) (net/acr-udp-close (car sock)))
       ((fx<= tries 0) nil)
-      (t (nap 10) (await-udp-rebind port (fx- tries 1))))))
+      (t (sleep-ms 10) (await-udp-rebind port (fx- tries 1))))))
 
 ;; Verify shared-fd cancellation releases all waiters and the kernel's socket reference.
 (def- run-cancel-batch () -> i64 (!io !actors !fs-ro)
@@ -755,19 +682,23 @@
          (fd (car sock)))
     (batch-spawn (self) fd 300)
     (batch-await 'batch-ready 300)
-    (nap 30)
+    (sleep-ms 30)
     (assert-ok "batch UDP close" (net/acr-udp-close fd))
     (batch-await 'batch-done 300)
     (assert-ok "batch descriptor leak" (fx<= (len (sys-readdir "/proc/self/fd")) baseline))
     (assert-ok "batch poll retained the closed socket" (await-udp-rebind (cdr sock) 100))
     300))
 
-;; Wait for ADD publication only when running inline. No fixed sleep on the fast path.
-(def- await-adds ((target i64) (tries i64)) -> bool (!io !actors)
+;; Wait in 1 ms naps until a ring counter reaches target (no fixed sleep on the fast path), else fail with msg.
+(def- await-stat ((sel i64) (target i64) (tries i64) (msg str)) -> bool (!io !actors)
   (cond
-    ((fx>= (uring-stat 1) target) t)
-    ((fx= tries 0) (error "t56 FAIL: expected parked socket ADDs"))
-    (t (nap 1) (await-adds target (fx- tries 1)))))
+    ((fx>= (uring-stat sel) target) t)
+    ((fx= tries 0) (error (cat "t56 FAIL: " msg)))
+    (t (sleep-ms 1) (await-stat sel target (fx- tries 1) msg))))
+
+;; Wait for socket ADD publication only when running inline.
+(def- await-adds ((target i64) (tries i64)) -> bool (!io !actors)
+  (await-stat 1 target tries "expected parked socket ADDs"))
 
 ;; Trigger close or forced exit as soon as a fresh receive parks, then verify the wake and fd reuse.
 (def- run-immediate-cancels ((left i64) (kill-p bool) (multi i64)) -> bool (!io !actors)
@@ -783,7 +714,7 @@
                      (spawn batch-waiter (list parent fd)))))
       (if kill-p (monitor victim) nil)
       (batch-await 'batch-ready 1)
-      (nap 0)
+      (sleep-ms 0)
       (if (fx> multi 0) (await-adds (fx+ before 1) 2000) nil)
       (if kill-p
         (progn
@@ -865,13 +796,6 @@
       (assert-ok "peer close retired a ring" (fx= (uring-stat 0) multi))
       (run-peer-closes listener port (fx- left 1) multi))))
 
-;; Wait for the actual OUT upgrade, not just for the writer actor to start.
-(def- await-write-watch ((tries i64)) -> bool (!io !actors)
-  (cond
-    ((fx> (uring-stat 6) 0) t)
-    ((fx= tries 0) (error "t56 FAIL: blocked writer never armed OUT"))
-    (t (nap 1) (await-write-watch (fx- tries 1)))))
-
 ;; Drain a large transfer using bounded reads so the blocked writer can make progress.
 (def- drain-peer ((fd i64) (left i64)) -> bool !io
   (if (fx= left 0)
@@ -893,7 +817,8 @@
     (spawn (lambda ()
              (let ((n (net/acr-tcp-write tx payload 10000)))
                (send parent (if (equal n (len payload)) 'write-done 'write-failed)))) nil)
-    (if (fx> multi 0) (await-write-watch 3000) (nap 10))
+    ;; Wait for the actual OUT upgrade, not just for the writer actor to start.
+    (if (fx> multi 0) (await-stat 6 1 3000 "blocked writer never armed OUT") (sleep-ms 10))
     (drain-peer rx (len payload))
     (batch-await 'write-done 1)
     (assert-ok "write interest survived its waiter" (fx= (uring-stat 6) 0))
@@ -924,7 +849,7 @@
   (if (fx= left 0)
     t
     (let ((parent (self)))
-      (nap 1)
+      (sleep-ms 1)
       (spawn (lambda () (send parent 'nudged)) nil)
       (recv-match
         ('nudged (nudge-turns (fx- left 1)))
@@ -948,14 +873,14 @@
   (cond
     ((and (fx= (uring-stat 10) 0) (fx= (uring-stat 12) 0)) t)
     ((fx= tries 0) nil)
-    (t (nap 1) (await-cancel-drain (fx- tries 1)))))
+    (t (sleep-ms 1) (await-cancel-drain (fx- tries 1)))))
 
 ;; Give a live waiter time to migrate without letting its own timeout hide a stuck ring.
 (def- await-epoll ((tries i64)) -> bool (!io !actors)
   (cond
     ((fx= (net/acr-net-uring-shards) 0) t)
     ((fx= tries 0) nil)
-    (t (nap 5) (await-epoll (fx- tries 1)))))
+    (t (sleep-ms 5) (await-epoll (fx- tries 1)))))
 
 ;; Report the result and elapsed time of a previously unready UDP socket.
 (def- migration-waiter ((fd i64) (timeout i64) (tag sym) (parent pid)) (!io !actors)
@@ -992,7 +917,7 @@
 
 ;; Exercise the selected backend, including actual epoll operation when ring setup is denied.
 (def- run-reactor ((probe i64)) -> i64 (!io !actors !dyn !fs-ro !net !try)
-  (let* ((requested (uring-requested-p))
+  (let* ((requested (equal (env-get "ALIEN_ACR_IO_URING") "1"))
          (_cold (assert-ok "status initialized the reactor" (fx= (net/acr-net-uring-shards) 0)))
          (_warm (warm-reactor))
          (shards (net/acr-net-uring-shards))
@@ -1055,21 +980,13 @@
         (assert-ok "configured DEFER ring never enabled on its owner"
           (or (fx= defer 0) (fx> (uring-stat 11) 0)))
         (assert-ok "backend unexpectedly retired" (fx= (net/acr-net-uring-shards) shards))
-        (print (cat "PASS t56_acr_io_uring_reactor: backend=" backend
-                    " ring_shards=" (str shards)
-                    " multishot_shards=" (str multi)
-                    " defer_shards=" (str (uring-stat 11))
-                    " foreign_cancels=" (str (uring-stat 9))
-                    " uring_probe=" (str probe)
-                    " tcp_bytes=" (str tcp-bytes)
-                    " reuseport_bytes=" (str rp-bytes)
-                    " http_keepalive_reqs=" (str http-n)
-                    " udp_bytes=" (str udp-bytes)
-                    " deadline_slowest_ms=" (str deadline-ms)
-                    " close_wakes=" (str close-n)
-                    " kill_wakes=" (str kill-n)
-                    " batch_cancel=" (str batch-n)
-                    " stress_cancel=1024"))
+        (print (cat "PASS t56_acr_io_uring_reactor: backend=" backend " ring_shards=" (str shards)
+                    " multishot_shards=" (str multi) " defer_shards=" (str (uring-stat 11))
+                    " foreign_cancels=" (str (uring-stat 9)) " uring_probe=" (str probe)
+                    " tcp_bytes=" (str tcp-bytes) " reuseport_bytes=" (str rp-bytes)
+                    " http_keepalive_reqs=" (str http-n) " udp_bytes=" (str udp-bytes)
+                    " deadline_slowest_ms=" (str deadline-ms) " close_wakes=" (str close-n)
+                    " kill_wakes=" (str kill-n) " batch_cancel=" (str batch-n) " stress_cancel=1024"))
         0))))
 
 ;; Probe-only mode lets the native runner require ring execution when setup is available.

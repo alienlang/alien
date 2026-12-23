@@ -1,38 +1,16 @@
 ;;; tests/acr/t28_acr_tls_ca_p256.aln -- Pure-Alien Internet TLS crypto and PKI tests
 
 (import acr_tls :as tls)
+(import acr_pure_helpers :only (hex))
 
 ;; Abort with a focused test label.
 (def- assert-ok ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t28 FAIL: " label))))
 
-;; Convert one hexadecimal digit to a nibble.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
-
-;; Decode a hexadecimal fixture from right to left.
-(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
-  (if (fx< i 0) (bytes-concat acc)
-    (hex-loop s (fx- i 2)
-      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4)
-                          (hex-digit (byte s (fx+ i 1))))) acc))))
-
-;; Decode an even-length hexadecimal fixture.
-(def- hex ((s str)) -> str
-  (hex-loop s (fx- (len s) 2) nil))
-
 ;; Flip one signature bit without changing its framing.
 (def- tamper-last ((s str)) -> str
   (cat (sub s 0 (fx- (len s) 1))
     (bytes-byte (fxxor (byte s (fx- (len s) 1)) 1))))
-
-;; Require an optional test value.
-(def- (require-value a) ((label str) (v (? a))) -> a
-  (if (null v) (error (cat "t28 FAIL: " label)) v))
 
 ;; Exercise exact, wildcard, SAN precedence, public-suffix and CN fallback rules.
 (def- test-hostnames () -> bool !io
@@ -83,14 +61,10 @@
 
 ;; Open a fresh OpenSSL server and test one CA-authenticated handshake.
 (def- connect-server ((dir str) (sni str) (ca str) (chain str)) -> bool (!io !fs-ro !exec)
-  (let* ((args (if (equal chain "")
-                 (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
-                   "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
-                   "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www")
-                 (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
-                   "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key")
-                   "-cert_chain" chain "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256"
-                   "-naccept" "1" "-www")))
+  (let* ((args (append (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server"
+                             "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem") "-key" (cat dir "/leaf.key"))
+                       (append (if (equal chain "") nil (list "-cert_chain" chain))
+                               (list "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www"))))
          (srv (proc-spawn args)) (port (server-port srv 12))
          (conn (tls/acr-tls-connect-ca "127.0.0.1" port sni ca)))
     (if (not (null conn)) (tls/acr-tls-close conn) nil)
@@ -113,9 +87,8 @@
            (r-zero (hex "3006020100020101"))
            (s-n (cat (hex "3026020101022100")
                   (hex "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")))
-           (off-curve (cat (bytes-byte 4) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)
-                        (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)
-                        (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8) (sub (bytes-u64 0) 0 8)))
+           (z16 (cat (bytes-u64 0) (bytes-u64 0)))
+           (off-curve (cat (bytes-byte 4) z16 z16 z16 z16))
            (mod-line (read-file (cat dir "/rsa/mod.txt")))
            (modulus (hex (sub mod-line 8 (fx- (len mod-line) 1))))
            (pss (read-file (cat dir "/rsa/pss.sig"))))

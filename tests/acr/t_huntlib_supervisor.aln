@@ -7,14 +7,7 @@
 ;;;   5. The Wave-T9B typed API (pure child, one-for-all, rest-for-one, which-children, stop) with no !dyn.
 
 (import acr_supervisor :as sup)
-
-;; Record a check failure without aborting early so every failure is visible before fixing.
-(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
-  (if ok
-    fails
-    (progn
-      (print (cat "FAIL: " label))
-      (fx+ fails 1))))
+(import acr_test_helpers :only (check-ok))
 
 ;; Assert condition is true or abort with descriptive message.
 (def- assert-ok ((label str) (ok bool)) -> bool

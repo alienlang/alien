@@ -23,6 +23,7 @@
 
 (import acr_net :as net)
 (import acr_supervisor :as sup)
+(import acr_pure_helpers :only (parse-dec))
 
 ;; Cookie the bootstrap exports to every node process of this test.
 (def- cookie () -> str "acr_t26_dist_cookie_0123456789abcdef")
@@ -32,19 +33,6 @@
   (if cond-ok
     t
     (error (cat "t26 FAIL: " label))))
-
-;; Parse a non-negative decimal integer string into an i64.
-(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((c (byte s i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
-        acc))))
-
-;; Parse decimal string s into i64.
-(def- parse-dec ((s str)) -> i64
-  (parse-dec-loop s 0 (len s) 0))
 
 ;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 when running an AArch64 ELF on x86-64).
 (def- self-exec-prefix ((exe str)) (!fs-ro !try)
@@ -75,6 +63,20 @@
 ;; Return t iff xa-try result r is #(ok t).
 (def- ok-t-p (r) -> bool
   (and (vecp r) (eq (at r 0) 'ok) (eq (at r 1) t)))
+
+;; Return t iff xa-try result r is the reserved-node-id error.
+(def- reserved-p (r) -> bool
+  (err-with-p r "are reserved"))
+
+;; Spawn this binary as a child under /usr/bin/env with env assignments and argv args (after the exec prefix pfx).
+(def- spawn-child (pfx env args) (!exec)
+  (proc-spawn (append (cons "/usr/bin/env" env) (append pfx args))))
+
+;; Drain child h to EOF and assert "<label> child" exited 0 with marker in its output ("" when only rc matters).
+(def- assert-child-ok (h (label str) (marker str)) (!io !exec)
+  (let* ((out (drain-proc-loop h ""))
+         (rc (proc-wait h)))
+    (assert-ok (cat label " child: rc=" (str rc) " out=" out) (and (fx= rc 0) (fx>= (string-find out marker 0) 0)))))
 
 ;; Probe loopback ports 31200..32223 from base + attempt (below the kernel's 32768+ ephemeral range, so no outgoing
 ;; connection on a busy host can hold one) with a reactor listen; release and return the first that binds.
@@ -262,29 +264,19 @@
       (spawn-listen-racers me p1 16 nil nil)
       (assert-ok "relisten: 16 concurrent same-id racers" (fx= (count-racers 16 0) 16)))
     ;; Phase 4: node ids 0 and 65535 and up are reserved, here and as a fresh process's first node-listen.
-    (assert-ok "node-id 0: listen raises" (err-with-p (xa-try (lambda () (node-listen 0 (fx+ p1 7)))) "are reserved"))
-    (assert-ok "node-id max: listen raises"
-      (err-with-p (xa-try (lambda () (node-listen 4294967295 (fx+ p1 7)))) "are reserved"))
-    (assert-ok "node-id 0: connect raises" (err-with-p (xa-try (lambda () (node-connect 0 "127.0.0.1" p1))) "are reserved"))
-    (assert-ok "node-id max: connect raises"
-      (err-with-p (xa-try (lambda () (node-connect 4294967295 "127.0.0.1" p1))) "are reserved"))
-    (assert-ok "node-id 65535: connect raises"
-      (err-with-p (xa-try (lambda () (node-connect 65535 "127.0.0.1" p1))) "are reserved"))
+    (assert-ok "node-id 0: listen raises" (reserved-p (xa-try (lambda () (node-listen 0 (fx+ p1 7))))))
+    (assert-ok "node-id max: listen raises" (reserved-p (xa-try (lambda () (node-listen 4294967295 (fx+ p1 7))))))
+    (assert-ok "node-id 0: connect raises" (reserved-p (xa-try (lambda () (node-connect 0 "127.0.0.1" p1)))))
+    (assert-ok "node-id max: connect raises" (reserved-p (xa-try (lambda () (node-connect 4294967295 "127.0.0.1" p1)))))
+    (assert-ok "node-id 65535: connect raises" (reserved-p (xa-try (lambda () (node-connect 65535 "127.0.0.1" p1)))))
     (assert-ok "node-id 4294967294: connect raises"
-      (err-with-p (xa-try (lambda () (node-connect 4294967294 "127.0.0.1" p1))) "are reserved"))
+      (reserved-p (xa-try (lambda () (node-connect 4294967294 "127.0.0.1" p1)))))
     (assert-ok "node-id 65534: connect accepted" (ok-t-p (xa-try (lambda () (node-connect 65534 "127.0.0.1" p1)))))
-    (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_ACR_WORKERS=1")
-                            (append pfx (list "--reserved-first")))))
-           (out (drain-proc-loop h ""))
-           (rc (proc-wait h)))
-      (assert-ok (cat "reserved-first child: rc=" (str rc) " out=" out)
-        (and (fx= rc 0) (fx>= (string-find out "RESERVED_FIRST_OK" 0) 0))))
+    (assert-child-ok (spawn-child pfx (list "ALIEN_ACR_WORKERS=1") (list "--reserved-first"))
+      "reserved-first" "RESERVED_FIRST_OK")
     ;; Phase 5: a bad ALIEN_NODE_BIND raises the same error twice (child process with its own env).
-    (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_NODE_BIND=1.2.3" "ALIEN_ACR_WORKERS=1")
-                            (append pfx (list "--bad-bind" (str (fx+ p1 9)))))))
-           (out (drain-proc-loop h ""))
-           (rc (proc-wait h)))
-      (assert-ok (cat "bad-bind child: rc=" (str rc) " out=" out) (and (fx= rc 0) (fx>= (string-find out "BAD_BIND_OK" 0) 0))))
+    (assert-child-ok (spawn-child pfx (list "ALIEN_NODE_BIND=1.2.3" "ALIEN_ACR_WORKERS=1") (list "--bad-bind" (str (fx+ p1 9))))
+      "bad-bind" "BAD_BIND_OK")
     ;; Phase 6: the capacity marker is reported as listener-at-capacity.
     (let* ((lp (net/acr-tcp-listen 0))
            (fl (spawn (lambda () (fake-capacity-listener (car lp))) nil))
@@ -292,8 +284,7 @@
       (assert-ok (cat "handshake diag: " (format-sexp r)) (err-with-p r "listener at capacity"))
       (net/acr-tcp-close (car lp)))
     ;; Phase 7: a pre-listen pid crosses the wire as this node's id and the remote can reply to it.
-    (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_ACR_WORKERS=2")
-                            (append pfx (list "--echo" (str p1) (str p2))))))
+    (let* ((h (spawn-child pfx (list "ALIEN_ACR_WORKERS=2") (list "--echo" (str p1) (str p2))))
            (cpid (recv-match ((list 'echo-ready c) c) ((:after 15000) nil))))
       (assert-ok "echo child ready" (not (null cpid)))
       (node-connect 2 "127.0.0.1" p2)
@@ -305,19 +296,14 @@
                (let ((nf (sup/pid-node-field seen)))
                  (and (fx= (fxand nf 65535) 1) (fx> (fxshr nf 16) 0))))))
       (send cpid 'stop)
-      (let* ((out (drain-proc-loop h ""))
-             (rc (proc-wait h)))
-        (assert-ok (cat "echo child: rc=" (str rc) " out=" out) (fx= rc 0))))
+      (assert-child-ok h "echo" ""))
     ;; Phase 8: a pid from a sender without a node id is unroutable here, never this node's own actor.
-    (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_ACR_WORKERS=1")
-                            (append pfx (list "--anon" (str p1))))))
+    (let* ((h (spawn-child pfx (list "ALIEN_ACR_WORKERS=1") (list "--anon" (str p1))))
            (ap (recv-match ((list 'anon-pid q) q) ((:after 15000) nil))))
       (assert-ok (cat "anon pid decoded unroutable: " (format-sexp ap)) (equal (format-sexp ap) "#<pid:4294967295.1>"))
       (assert-ok "anon pid: send raises" (eq (at (xa-try (lambda () (send ap 'misrouted-secret))) 0) 'err))
       (assert-ok "anon pid: nothing misdelivered locally" (recv-match ('misrouted-secret nil) ((:after 300) t)))
-      (let* ((out (drain-proc-loop h ""))
-             (rc (proc-wait h)))
-        (assert-ok (cat "anon child: rc=" (str rc) " out=" out) (fx= rc 0))))
+      (assert-child-ok h "anon" ""))
     (print (cat "PASS t26_acr_dist_hook_audit: suffix=ok coldrace=ok prelisten=ok relisten=ok node0=reserved"
                 " reserved_first=ok badbind=ok hsdiag=ok wire_alias=ok anon=unroutable"))
     0))
@@ -340,9 +326,7 @@
       ((equal mode "--parent")
        (run-parent exe))
       (t
-       (let* ((pfx (self-exec-prefix exe))
-              (h (proc-spawn (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" (cookie)))
-                               (append pfx (list "--parent")))))
+       (let* ((h (spawn-child (self-exec-prefix exe) (list (cat "ALIEN_NODE_COOKIE=" (cookie))) (list "--parent")))
               (out (drain-proc-loop h ""))
               (rc (proc-wait h)))
          (if (fx> (len out) 0) (print out))

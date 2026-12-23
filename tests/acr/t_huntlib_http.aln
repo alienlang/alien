@@ -14,14 +14,7 @@
 (import acr_http :as http)
 (import acr_http_parse :as hp)
 (import acr_http_client :as hc)
-
-;; Record a check failure without aborting early so every failure is visible before fixing.
-(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
-  (if ok
-    fails
-    (progn
-      (print (cat "FAIL: " label))
-      (fx+ fails 1))))
+(import acr_test_helpers :only (check-ok))
 
 ;; Read all bytes from fd until EOF or timeout.
 (def- read-all-eof ((fd i64) (tmo i64) (acc (list str))) -> str !io
