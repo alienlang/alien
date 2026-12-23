@@ -2103,6 +2103,7 @@
       #("o2-loop-vec-fma-mv" "o2lvfmamv" "tests/multi_target/o2_loop_vec_fma_mv_test.aln")
       #("w4f-outer-hoist-dot3" "w4fdot3" "tests/multi_target/w4f_outer_hoist_dot3_test.aln")
       #("w4g-loop-vec-unbox-bce-parity" "w4gunbox" "tests/multi_target/w4g_loop_vec_unbox_bce_parity_test.aln")
+      #("w4h-loop-avx2-inl-parity" "w4hlvinl" "tests/multi_target/w4h_loop_avx2_inl_parity_test.aln")
       #("w4i-pwf-fbox-prefix" "w4ipwf" "tests/multi_target/w4i_pwf_fbox_prefix_test.aln")
       #("w4i-split-and-guards" "w4isag" "tests/multi_target/w4i_split_and_guards_test.aln")
       #("w4i-soft-fma-pa" "w4ifpxpa" "tests/multi_target/w4i_soft_fma_pa_test.aln")

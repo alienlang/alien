@@ -2252,11 +2252,15 @@
               (vzi-ok (and (not (null vz)) (null (xa-air-blk-params vz))
                            (xa-be-a64-w256-vz-ovl-insts-p (xa-air-blk-insts vz) 0 (vec-len (xa-air-blk-insts vz)) nil)))
               (jvz (if vzi-ok (xa-be-a64-w256-jmp-ref vz) nil)))
-         (if (and (not (null jvz))
-                  (or (equal (car jvz) (xa-air-blk-name b2))
-                      (and (not (null j2)) (equal (car jvz) (car j2)))))
-           (list b ent4 -1 t2i vzi (car jvz) (cdr jvz) (xa-air-sroa-param-vars (xa-air-blk-params h4) nil) 'direct)
-           nil))))))
+         (cond
+           ((and (not (null jvz))
+                 (or (equal (car jvz) (xa-air-blk-name b2)) (and (not (null j2)) (equal (car jvz) (car j2)))))
+            (list b ent4 -1 t2i vzi (car jvz) (cdr jvz) (xa-air-sroa-param-vars (xa-air-blk-params h4) nil) 'direct))
+           ((and vzi-ok (xa-air-opt-licm-tag-p (xa-air-blk-attrs b2) "cold")
+                 (let ((vzt (xa-air-blk-term vz)))
+                   (and (not (null vzt)) (xa-set-has (xa-air-opt-licm-opstr (xa-air-term-op vzt)) " jump br "))))
+            (list b ent4 -1 t2i vzi "" nil nil 'keep-vz))
+           (t nil)))))))
 
 ;; True iff every instruction in `iv[i..n)` is a pure integer bitwise/arithmetic op safe in an exit trampoline.
 (def- xa-be-a64-w256-tramp-insts-p ((iv vec) (i i64) (n i64))
@@ -2380,7 +2384,7 @@
                                  (t (xa-air-bref h0nm hv))))
                          (nvz (xa-air-mk-blk (xa-air-blk-id vzblk) (xa-air-blk-name vzblk) nil
                                 (xa-be-a64-w256-drop-vzu (xa-air-blk-insts vzblk) 0 (vec-len (xa-air-blk-insts vzblk)) nil)
-                                (xa-air-opt-loop-jump vref) (xa-air-blk-attrs vzblk))))
+                                (if (eq mode 'keep-vz) (xa-air-blk-term vzblk) (xa-air-opt-loop-jump vref)) (xa-air-blk-attrs vzblk))))
                     (put (put bmap b nsblk) vzi nvz)))))
       (if (not (eq mode 'pre2))
         (xa-be-a64-w256-apply-cfg (cdr sels) blocks valtbl bm1 taken)
