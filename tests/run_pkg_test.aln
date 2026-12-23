@@ -1202,6 +1202,19 @@
 ;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
 (def run-regex (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
+    (run-opt-fallback-dual repo-dir alien "regex_dfa" "lib/regex_dfa.aln")
+    (run-marker-check repo-dir "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
+      (list alien "--strict-types" "--caps" "none" "--target" "x86-64-linux"
+            "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf"
+            "--opt-notes-fn" "regex_dfa/op-add-leaf" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" "lib/regex_dfa.aln")
+      nil nil)
+    (run-marker-check repo-dir "regex_dfa/op-add-leaf aarch64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
+      (list alien "--strict-types" "--caps" "none" "--target" "aarch64-linux"
+            "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf"
+            "--opt-notes-fn" "regex_dfa/op-add-leaf" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" "lib/regex_dfa.aln")
+      nil nil)
     (run-modes repo-dir alien "regex --strict-types --caps none" "tests/stdlib/text/regex_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-regex-a64 repo-dir alien tmp-dir "regex" "tests/stdlib/text/regex_test.aln" "ALL_TESTS_PASSED")
@@ -3272,6 +3285,11 @@
     (run-opt-fallback-dual repo-dir alien "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
     (run-opt-fallback-dual repo-dir alien "dw.column (5 @opt-hot)" "lib/dw/column.aln")
     (run-opt-fallback-dual repo-dir alien "dw.aql_exec_agg (17 @opt-hot)" "lib/dw/aql_exec_agg.aln")
+    (run-opt-fallback-dual repo-dir alien "db.store (10 @opt-hot)" "lib/db/store.aln")
+    (run-opt-fallback-dual repo-dir alien "db.dw_htap_delta (10 @opt-hot)" "lib/db/dw_htap_delta.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_util.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.exec_agg (15 @opt-hot)" "lib/dw/exec_agg.aln")
     (run-modes repo-dir alien "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
