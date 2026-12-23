@@ -3757,6 +3757,9 @@
     (vec "MachoCheckedExtracted" 'extracted "bench/verify/macho_checked/MachoCheckedExtracted.lean"
          "lib/macho_checked.aln"
          "@manifest:bench/verify/macho_checked/macho_roots.txt")
+    (vec "SqliteCheckedExtracted" 'extracted "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean"
+         "lib/sqlite_checked.aln"
+         "@manifest:bench/verify/sqlite_checked/sqlite_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11659,6 +11662,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict macho_checked Init-only allowlist")))
          ((null (member "MachoCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import MachoCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "SqliteCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "SqliteCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict sqlite_checked Init-only allowlist")))
+         ((null (member "SqliteCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import SqliteCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
