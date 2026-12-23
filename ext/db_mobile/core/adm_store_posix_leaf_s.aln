@@ -6,10 +6,10 @@
 ;;; destroy per-edition action plan, (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
 ;;; descriptor routing, the engine-listing cache handoff, a zero-GC edition-dir/engine-file name classifier, and
 ;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, (Wave 12S) the
-;;; zero-GC boot id check and .intent-failed-* marker policy, and (Wave 12Z) the zero-GC .intent-failed-* marker name
-;;; from ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11
-;;; prototypes are the verbatim --emit-header lines: Waves 10F/11D in adm_leaf_s.h, Waves 12F/12L/12S/12Z in
-;;; adm_store_posix.c.
+;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name, and
+;;; (Wave 13C) the zero-GC /proc boot id intake from ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync,
+;;; getdents64/readdir, unlinkat) stay in C. C11 prototypes are the verbatim --emit-header lines: Waves 10F/11D in
+;;; adm_leaf_s.h, Waves 12F/12L/12S/12Z/13C in adm_store_posix.c.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.
@@ -415,26 +415,50 @@
       (if (= (call-leaf adm_sp_s_boot_ok sfx) 0) (return 1))
       (return (call-leaf adm_sp_s_prefix_eq sfx (- n 15) b)))))
 
+;; Copy b[0..k) (1 <= k <= 128, caller-checked to fit out from off with a NUL) NUL-terminated into out at off and
+;; return off + k. b is staged in a 128-byte stack buffer before the first write to out, so out and b may overlap in
+;; any direction.
+(def- adm_sp_s_put_staged ((out (slice u8 mut)) (off i64) (b (slice u8)) (k i64)) -> i64
+  (local-buf st 128)
+  (call-leaf adm_sp_s_rows_copy st b 1 k)
+  (let ((i i64 0))
+    (while (< i k) (put! out (+ off i) (at st i)) (set! i (+ i 1))))
+  (put! out (+ off k) 0)
+  (return (+ off k)))
+
 ;; Wave 12Z zero-GC marker name replacing the GC host-codec adm_intent_failed_filename FFI round trip made by every
 ;; intent-quarantine record (lib/db_mobile/store.aln intent-failed-filename): ".intent-failed-<b>" NUL-terminated
 ;; into out for a valid boot id b, or the ".intent-failed-unknown" sentinel when b is NULL (boot unknown). Returns the
 ;; name length (16..143), or -1 for an invalid boot id, a NULL out, or an out too small for the name and its NUL. b is
-;; validated and staged in a 128-byte stack buffer before the first write to out, so out and b may overlap in any
-;; direction (out == b included) and still yield the legacy codec's name; out is untouched on every reject.
+;; staged (adm_sp_s_put_staged) before the prefix is stored, so out and b may overlap in any direction (out == b
+;; included) and still yield the legacy codec's name; out is untouched on every reject.
 (def adm_sp_s_intent_name ((out (slice u8 mut)) (b (slice u8))) -> i64
   (if (or (slice-null? out) (< (len out) 16)) (return -1))
-  (local-buf st 128)
   (let ((k i64 7))
-    (if (slice-null? b)
-      (put-u64! st 0 31093567915781749)
+    (if (not (slice-null? b))
       (progn
         (if (= (call-leaf adm_sp_s_boot_ok b) 0) (return -1))
-        (set! k (len b))
-        (call-leaf adm_sp_s_rows_copy st b 1 k)))
+        (set! k (len b))))
     (if (>= (+ 15 k) (len out)) (return -1))
-    (let ((i i64 0))
-      (while (< i k) (put! out (+ 15 i) (at st i)) (set! i (+ i 1))))
-    (put! out (+ 15 k) 0)
+    (if (slice-null? b)
+      (put-u64! out 15 31093567915781749)
+      (call-leaf adm_sp_s_put_staged out 15 b k))
     (put-u64! out 0 3275364211029338414)
     (put-u64! out 7 3270850745676686893)
     (return (+ 15 k))))
+
+;; Wave 13C zero-GC boot id intake replacing read_linux_boot_id's adm_s_boot_id_op trim + adm_sp_s_boot_ok + memcpy:
+;; trims trailing LF / CR / space bytes off raw (the /proc boot_id read) and copies the rest NUL-terminated into out
+;; when it is a valid boot id that fits out with its NUL. Returns its length (1..128), or -1 for a NULL out or raw, a
+;; negative length, an invalid trimmed id, or an out too small (out untouched on every reject). Overlap-safe like
+;; adm_sp_s_intent_name: the id is validated and staged before the first write to out.
+(def adm_sp_s_boot_take ((out (slice u8 mut)) (raw (slice u8))) -> i64
+  (let ((n i64 (len raw)))
+    (if (or (slice-null? out) (slice-null? raw) (< n 0)) (return -1))
+    (while (> n 0)
+      (let ((c i64 (at raw (- n 1))))
+        (if (and (!= c 10) (!= c 13) (!= c 32)) (break)))
+      (set! n (- n 1)))
+    (let ((b (slice u8) (slice-sub raw 0 n)))
+      (if (or (= (call-leaf adm_sp_s_boot_ok b) 0) (>= n (len out))) (return -1))
+      (return (call-leaf adm_sp_s_put_staged out 0 b n)))))
