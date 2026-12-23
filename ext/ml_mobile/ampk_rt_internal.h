@@ -17,7 +17,6 @@
 enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMPK_STATE_POISONED = 3 };
 #define AMPK_BOUNCE_BYTES 65536u
 #define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)
-#define AMPK_UNKNOWN_OPT_CAP (16ull * 1024ull * 1024ull)
 #define AMPK_MIN_WORKER_STACK 65536u
 #define AMPK_STACK_TOUCH_BYTES 16384u
 typedef int (*ampk_par_task_fn)(void *ctx, uint32_t tid, uint32_t begin, uint32_t end);
@@ -67,6 +66,9 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
     if (a >= AMPK_VALUE_LIMIT || b >= AMPK_VALUE_LIMIT || a > AMPK_VALUE_LIMIT - 1u - b) return 0;
     *out = a + b; return 1;
 }
+#if !defined(__cplusplus) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile Typed Alien-S assumes little-endian");
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define AMPK_INTERNAL __attribute__((visibility("hidden")))
 #else
@@ -212,7 +214,6 @@ AMPK_INTERNAL int64_t ampk_ffi_e3_slot_op(void *slots, int64_t slen, void *out16
 AMPK_INTERNAL int64_t ampk_pool_e3_fmt_sysfs(void *out, int64_t cap, const void *sfx, int64_t slen, int64_t cpu);
 AMPK_INTERNAL int64_t ampk_pool_e3_collect_cpus(const void *bits, int64_t blen, void *cpus_out, int64_t clen, int64_t lim, int64_t max_c);
 AMPK_INTERNAL int64_t ampk_pool_e3_select_big_tiers(const void *cpus, int64_t clen, const void *freqs, int64_t flen, void *out_mask, int64_t mlen);
-AMPK_INTERNAL int64_t ampk_open_e4_ledger_op(void *tab, int64_t tlen, void *io32, int64_t ilen, int64_t slot, int64_t mode);
 AMPK_INTERNAL int64_t ampk_open_e4_validate_opts(const void *opts, int64_t olen, int64_t flags, int64_t is_phys_ios);
 AMPK_INTERNAL int64_t ampk_open_e4_mem_is_zero(const void *buf, int64_t blen);
 AMPK_INTERNAL int64_t ampk_open_e4_slab_align(int64_t raw_p, int64_t slab_sz, void *out24, int64_t olen);

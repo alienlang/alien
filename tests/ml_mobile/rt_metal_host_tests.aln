@@ -144,6 +144,22 @@
         (fc/xfree err) (fc/xfree cpu-bi) (fc/xfree opts)
         f4)))
 
+  ;; Open with one injected available-memory and cgroup probe; whether it fails with ERR_MEMORY and message want.
+  (def- check-probe-reject ((q-path str) (cbox int) (opts int) (out-m int) (err int) (av int) (av-ok i64) (cg int)
+                            (cg-ok i64) (want str)) -> bool (!ffi)
+    (let* ((ab (ma/make-avail-box av av-ok)) (cb (ma/make-avail-box cg cg-ok))
+           (_ (ma/set-avail-box ab)) (_ (ma/set-cgroup-box cb)) (rc (ma/open-path q-path opts out-m err))
+           (ok (and (check-failed-open rc (ma/k-err-memory) out-m cbox 0) (equal (fc/err-msg err) want))))
+      (fc/xfree cb) (fc/xfree ab)
+      ok))
+
+  ;; A failed host probe rejects the open, and a cgroup with no room for the margin rejects it despite free memory.
+  (def- check-step4-probes ((q-path str) (cbox int) (opts int) (ccg int) (out-m int) (err int)) -> bool (!ffi)
+    (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-cpu) 0 0 (ma/k-pol-any))
+    (and (check-probe-reject q-path cbox opts out-m err 1099511627776 0 0 0 "unable to query host available memory")
+         (check-probe-reject q-path cbox opts out-m err 1099511627776 1 ccg 1 "insufficient cgroup memory headroom")
+         (check-probe-reject q-path cbox opts out-m err 4096 1 ccg 1 "insufficient host available memory")))
+
   ;; Test 2 part B: ceiling & injected available strictly between B_cpu and B_metal.
   (def- check-step4-ceil-and-avail ((q-path str) (cbox int) (opts int) (cpu-c int)
                                     (mtl-c int) (out-m int) (err int) (st int)) -> i64 (!io !ffi)
@@ -181,11 +197,14 @@
                     (fc/close-if-open out-m)
                     (ffi-write-i32 opts 12 (ma/k-be-mtl-req))
                     (let* ((rc4 (ma/open-path q-path opts out-m err))
-                           (ok4 (check-failed-open rc4 (ma/k-err-memory) out-m cbox 0)))
+                           (ok4 (check-failed-open rc4 (ma/k-err-memory) out-m cbox 0))
+                           (ok5 (check-step4-probes q-path cbox opts ccg out-m err)))
                       (ma/reset-all-hooks cbox)
                       (fc/xfree cg) (fc/xfree av)
-                      (if (and ok3 ok4)
-                        0 (ma/fail-msg "t2 avail fallback/req"))))))))))))
+                      (cond
+                        ((not (and ok3 ok4)) (ma/fail-msg "t2 avail fallback/req"))
+                        ((not ok5) (ma/fail-msg "t2 failed probe/cgroup limit"))
+                        (t 0))))))))))))
 
   ;; Test 2: ampk_budget COPY/MAP non-double-counted B_cg, ceiling & injected available between B_cpu and B_metal.
   (def test-budget-and-step4 ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
@@ -284,11 +303,14 @@
       (let* ((rc (ma/open-path q-path opts out-m err))
              (ref (ffi-read-ptr out-m 0))
              (elig (if (and (fx= rc (ma/k-ok)) (not (= ref 0))) (ma/metal-plan-eligible ref gen dem rej) 0))
+             (r5 (if (fx= elig 1) (ma/wb-model-get ref 1) 0))
              (vocab (ffi-read-u32 dem 44))
              (gx (ffi-read-u32 dem 12))
              (ok-dem (and (fx= elig 1) (fx= (ffi-read-u32 rej 0) (ma/k-rej-ok))
                           (fx> (ffi-read-u32 dem 0) 0) (fx> (ffi-read-u32 dem 4) 0)
                           (fx> (ffi-read-u32 dem 8) 0) (fx> gx 0) (> (ffi-read-u64 dem 16) 0)
+                          ;; Scratch is a region below the weights, so it is smaller than their offset.
+                          (< (ffi-read-u64 dem 16) r5)
                           (fx>= (ffi-read-u32 dem 24) 2) (> (ffi-read-u64 dem 32) 0)
                           (fx>= (ffi-read-u32 dem 40) 4) (fx> vocab 0)
                           (fx>= gx (fx/ (fx+ vocab 15) 16))
@@ -297,7 +319,9 @@
         (let* ((bc (if ok-dem (ma/budget-for-path q-path opts cpu-copy err) 1))
                (_ (ffi-write-i32 opts 0 (ma/k-w-map)))
                (bm (if (fx= bc (ma/k-ok)) (ma/budget-for-path q-path opts cpu-map err) 1))
-               (f (if (and ok-dem (fx= bc (ma/k-ok)) (fx= bm (ma/k-ok)))
+               ;; The wrapped bytes are the slab below the weights plus the weights, which a MAP budget reports.
+               (f (if (and ok-dem (fx= bc (ma/k-ok)) (fx= bm (ma/k-ok))
+                           (= (ffi-read-u64 dem 32) (+ r5 (ffi-read-u64 cpu-map 56))))
                     (env-terms-loop q-path sp cbox opts dem cpu-copy cpu-map oe out-m err st 0)
                     (ma/fail-msg "t3 ref demand/budget"))))
           (ma/reset-all-hooks cbox)

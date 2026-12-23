@@ -178,41 +178,9 @@
                 (set! i (+ i 1)) (set! fi8 (+ fi8 8)) (set! ci4 (+ ci4 4)))
               (return (if (and (>= picked need) (< picked n)) 1 0)))))))))
 
-;; Wave E4 native open/ledger/options/pool-dispatch leaves compiled into host_e3_native.o.
+;; Wave E4 native open options, slab, and pool-dispatch leaves compiled into host_e3_native.o.
 (def- xa-mlm-host-e4-open ()
-  '(;; 64-entry admission ledger (24 B/entry: used@0 u32, b@8 u64, b_cg@16 u64) + io32 (res@0, res_cg@8, b@16, bcg@24).
-    ;; mode 0=alloc free slot (returns 0..63 or -1), 1=update slot delta (returns 1/0), 2=release slot (returns 1/0).
-    (def ampk_open_e4_ledger_op ((tab (slice u8 mut)) (io (slice u8 mut)) (slot i64) (mode i64)) -> i64
-      (if (or (< (len tab) 1536) (< (len io) 32)) (return -1))
-      (let ((res i64 (load-u64 io 0)) (rcg i64 (load-u64 io 8))
-            (b-in i64 (load-u64 io 16)) (bcg-in i64 (load-u64 io 24)))
-        (if (= mode 0)
-          (let ((i i64 0) (off i64 0))
-            (while (and (< i 64) (< off 1536))
-              (if (and (>= off 0) (<= (+ off 24) (len tab)) (= (load-u32 tab off) 0))
-                (progn
-                  (put-u32! tab off 1) (put-u64! tab (+ off 8) b-in) (put-u64! tab (+ off 16) bcg-in)
-                  (put-u64! io 0 (+ res b-in)) (put-u64! io 8 (+ rcg bcg-in))
-                  (return i)))
-              (set! i (+ i 1)) (set! off (+ off 24)))
-            (return -1)))
-        (if (or (< slot 0) (>= slot 64)) (return 0))
-        (let ((off i64 (* slot 24)))
-          (if (or (< off 0) (> (+ off 24) (len tab)) (= (load-u32 tab off) 0)) (return 0))
-          (let ((ob i64 (load-u64 tab (+ off 8))) (ocg i64 (load-u64 tab (+ off 16))))
-            (if (= mode 1)
-              (progn
-                (put-u64! io 0 (+ (- res ob) b-in)) (put-u64! io 8 (+ (- rcg ocg) bcg-in))
-                (put-u64! tab (+ off 8) b-in) (put-u64! tab (+ off 16) bcg-in)
-                (return 1)))
-            (if (= mode 2)
-              (progn
-                (put-u64! io 0 (- res ob)) (put-u64! io 8 (- rcg ocg))
-                (put-u32! tab off 0) (put-u64! tab (+ off 8) 0) (put-u64! tab (+ off 16) 0)
-                (return 1)))
-            (return 0)))))
-
-    ;; Validate ampk_open_opts (LP64 64 B: backend@12, memory_ceiling@16, disable_avail@32, policy@56).
+  '(;; Validate ampk_open_opts (LP64 64 B: backend@12, memory_ceiling@16, disable_avail@32, policy@56).
     ;; flags: bit0=policy, bit1=backend, bit2=disable_avail_check.
     ;; Fails closed (-1) on short slice; otherwise 0=OK, 1=backend, 2=policy, 3=ios, 4=ceil.
     (def ampk_open_e4_validate_opts ((opts (slice u8)) (flags i64) (is-phys-ios i64)) -> i64
