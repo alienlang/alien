@@ -14,120 +14,21 @@
 ;;;      and cap monotonicity
 ;;;    - Block Header CRC-32 / flags / padding, LZMA2 dict-size & BCJ/Delta filter chains,
 ;;;      FLAG-FORBID-BCJ, and Block-vs-Index desync / Block Padding
-;;; 2. Reads bench/verify/xz_checked/xz_roots.txt, positive-control checks unmutated
-;;;    XzCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem` spans
-;;;    in one single-pass O(lines) scan stopping at `#print axioms `, injects 100 strictly
-;;;    non-equivalent pairwise-distinct exported-API faults directly into temp copies of
-;;;    lib/xz_checked.aln, re-extracts XzCheckedExtracted via build/alien + build/alien-lean,
-;;;    enforces result-count == mutant-count across every phase, and asserts Lean rejects the
-;;;    SPECIFIC pinned PUBLIC `theorem` declaration across all 23/23 public theorems.
+;;; 2. Delegates positive control, fail-closed unique mutation, macro expansion,
+;;;    alien-lean extraction, signature parity, mutated .olean compilation,
+;;;    target-pinned diagnostic verification, and parallel worker dispatch to
+;;;    lib/verify_mutants.aln (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`,
+;;;    `--quiet`, `--fuzz-iters <N>`, `--fuzz-only`, `--mutants-only`) across all
+;;;    100 strictly non-equivalent exported-API faults (23/23 public theorems).
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import sh :as sh)
-(import str :as s)
 (import xz_checked :as xz)
+(import verify_mutants :as vm)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/xz_checked/xz_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end s (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for all top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. 500,000-Iteration Decorrelated Differential & Property Fuzzer
+;; 1. 500,000-Iteration Decorrelated Differential & Property Fuzzer
 ;; ============================================================================
 
 ;; Marsaglia xorshift32 (full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
@@ -595,7 +496,7 @@
     (if (fx= rc -6) 0 1)))
 
 ;; Run all 5 decorrelated differential/property fuzz suites totaling fuzz-iters iterations.
-(def- run-fuzz-suite ((fuzz-iters i64)) -> i64 !io
+(def- run-fuzz-suite ((fuzz-iters i64) (json-p bool)) -> i64 !io
   (let* ((per (fx/ fuzz-iters 5))
          (n1 (fx+ per (fxmod fuzz-iters 5)))
          (e0 (check-max-fixnum-sum-boundary)))
@@ -607,8 +508,10 @@
               (let ((errs (fx+ e0 (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) e5)))))
                 (if (fx= errs 0)
                   (progn
-                    (print (cat "[PASS] xz decorrelated fuzzer: " (str fuzz-iters)
-                                " iterations, 0 violations (seed_out=" (str s5) ")"))
+                    (if (not json-p)
+                      (print (cat "[PASS] xz decorrelated fuzzer: " (str fuzz-iters)
+                                  " iterations, 0 violations (seed_out=" (str s5) ")"))
+                      0)
                     0)
                   (progn
                     (print-err (cat "[FAIL] xz fuzz: " (str errs) " violations (e1=" (str e1) " e2=" (str e2)
@@ -616,639 +519,756 @@
                     1))))))))))
 
 ;; ============================================================================
-;; 3. 100 Strictly Non-Equivalent Pairwise-Distinct Real-Production Mutants
+;; 2. 100 Strictly Non-Equivalent Pairwise-Distinct Real-Production Mutants
 ;; ============================================================================
 
 ;; Catalog A: Flags, Bounds, Meta Hygiene, Bad Args, Truncation & Header Magic (25 mutants: X01..X25).
-(def- xz-mutants-a () -> (list (list str))
+(def- xz-mutants-a () -> (list vm/MutantSpec)
   (list
-    (list "X01_flags_allow_neg1" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X01_flags_allow_neg1" "xz_flags_and_bounds_exact_universal"
           "(def xz-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 7)))"
           "(def xz-flags-valid? ((flags i64)) -> bool (and (>= flags -1) (<= flags 7)))")
-    (list "X02_flags_allow_8" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X02_flags_allow_8" "xz_flags_and_bounds_exact_universal"
           "(def xz-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 7)))"
           "(def xz-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 8)))")
-    (list "X03_bounds_allow_pos_neg1" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X03_bounds_allow_pos_neg1" "xz_flags_and_bounds_exact_universal"
           "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))"
           "(and (>= n 0) (>= pos -1) (<= pos end) (<= end n)))")
-    (list "X04_bounds_allow_pos_gt_end" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X04_bounds_allow_pos_gt_end" "xz_flags_and_bounds_exact_universal"
           "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))"
           "(and (>= n 0) (>= pos 0) (<= pos (+ end 1)) (<= end n)))")
-    (list "X05_bounds_allow_end_gt_n" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X05_bounds_allow_end_gt_n" "xz_flags_and_bounds_exact_universal"
           "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))"
           "(and (>= n 0) (>= pos 0) (<= pos end) (<= end (+ n 1))))")
-    (list "X06_span_allow_k_gt_rem" "xz_checked.aln" "xz_flags_and_bounds_exact_universal"
+    (vm/make-mutant "X06_span_allow_k_gt_rem" "xz_flags_and_bounds_exact_universal"
           "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))"
           "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (+ 1 (- n pos)))))")
-    (list "X07_pad4_len_mask_1" "xz_checked.aln" "witness_minimal_empty_32b_stream"
+    (vm/make-mutant "X07_pad4_len_mask_1" "witness_minimal_empty_32b_stream"
           "(def- pad4-len ((x i64)) -> i64 (fxand (fx- 4 (fxand x 3)) 3))"
           "(def- pad4-len ((x i64)) -> i64 (fxand (fx- 4 (fxand x 1)) 3))")
-    (list "X08_meta_new_len_9" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X08_meta_new_len_9" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(def xz-meta-new () -> !i64-vec (i64-vec-make 10 -1))"
           "(def xz-meta-new () -> !i64-vec (i64-vec-make 9 -1))")
-    (list "X09_meta_new_init_0" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X09_meta_new_init_0" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(def xz-meta-new () -> !i64-vec (i64-vec-make 10 -1))"
           "(def xz-meta-new () -> !i64-vec (i64-vec-make 10 0))")
-    (list "X10_meta_rc_thresh_9" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X10_meta_rc_thresh_9" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(def xz-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
           "(def xz-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 9) -1 (get-i64 meta 0)))")
-    (list "X11_meta_rc_short_ret_0" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X11_meta_rc_short_ret_0" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(def xz-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))"
           "(def xz-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0)))")
-    (list "X12_meta_fail_stale_slot1" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X12_meta_fail_stale_slot1" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))"
           "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1))")
-    (list "X13_meta_fail_stale_slot9" "xz_checked.aln" "xz_meta_undersized_and_reuse_hygiene_universal"
+    (vm/make-mutant "X13_meta_fail_stale_slot9" "xz_meta_undersized_and_reuse_hygiene_universal"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))"
           "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 0))")
-    (list "X14_val_into_bad_args_err_neg2" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X14_val_into_bad_args_err_neg2" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))\n       (meta-fail meta -1))"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))\n       (meta-fail meta -2))")
-    (list "X15_val_into_allow_neg_max_blocks" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X15_val_into_allow_neg_max_blocks" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))"
           "(< max-blocks -1) (< max-uncomp-bytes 0) (< max-dict-bytes 0))")
-    (list "X16_val_into_allow_neg_max_uncomp" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X16_val_into_allow_neg_max_uncomp" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))"
           "(< max-blocks 0) (< max-uncomp-bytes -1) (< max-dict-bytes 0))")
-    (list "X17_val_into_allow_neg_max_dict" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X17_val_into_allow_neg_max_dict" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes -1))")
-    (list "X18_val_into_trunc_31" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X18_val_into_trunc_31" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "((< (- end pos) 32) (meta-fail meta -2))"
           "((< (- end pos) 31) (meta-fail meta -2))")
-    (list "X19_hdr_magic_b0_252" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X19_hdr_magic_b0_252" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf pos) 253)"
           "(= (get-u8 buf pos) 252)")
-    (list "X20_hdr_magic_b1_54" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X20_hdr_magic_b1_54" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf (+ pos 1)) 55)"
           "(= (get-u8 buf (+ pos 1)) 54)")
-    (list "X21_hdr_magic_b2_121" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X21_hdr_magic_b2_121" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf (+ pos 2)) 122)"
           "(= (get-u8 buf (+ pos 2)) 121)")
-    (list "X22_hdr_magic_b3_87" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X22_hdr_magic_b3_87" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf (+ pos 3)) 88)"
           "(= (get-u8 buf (+ pos 3)) 87)")
-    (list "X23_hdr_magic_b4_89" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X23_hdr_magic_b4_89" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf (+ pos 4)) 90)"
           "(= (get-u8 buf (+ pos 4)) 89)")
-    (list "X24_hdr_magic_b5_1" "xz_checked.aln" "xz_validate_bad_args_truncation_and_header_magic_universal"
+    (vm/make-mutant "X24_hdr_magic_b5_1" "xz_validate_bad_args_truncation_and_header_magic_universal"
           "(= (get-u8 buf (+ pos 5)) 0)))"
           "(= (get-u8 buf (+ pos 5)) 1)))")
-    (list "X25_check_size_ct0_4" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X25_check_size_ct0_4" "xz_stream_header_flags_crc_and_require_check_universal"
           "(cond ((= check-type 0) 0) ((= check-type 1) 4)"
           "(cond ((= check-type 0) 4) ((= check-type 1) 4)")))
 
 ;; Catalog B: Check Size, Stream Header/Footer Flags & CRC-32, Padding, Trailing & VLI (25 mutants: X26..X50).
-(def- xz-mutants-b () -> (list (list str))
+(def- xz-mutants-b () -> (list vm/MutantSpec)
   (list
-    (list "X26_check_size_ct1_8" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X26_check_size_ct1_8" "xz_stream_header_flags_crc_and_require_check_universal"
           "((= check-type 1) 4) ((= check-type 4) 8)"
           "((= check-type 1) 8) ((= check-type 4) 8)")
-    (list "X27_check_size_ct4_16" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X27_check_size_ct4_16" "xz_stream_header_flags_crc_and_require_check_universal"
           "((= check-type 4) 8) ((= check-type 10) 32)"
           "((= check-type 4) 16) ((= check-type 10) 32)")
-    (list "X28_check_size_ct10_16" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X28_check_size_ct10_16" "xz_stream_header_flags_crc_and_require_check_universal"
           "((= check-type 10) 32) (t -1)))"
           "((= check-type 10) 16) (t -1)))")
-    (list "X29_check_size_default_0" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X29_check_size_default_0" "xz_stream_header_flags_crc_and_require_check_universal"
           "((= check-type 10) 32) (t -1)))"
           "((= check-type 10) 32) (t 0)))")
-    (list "X30_hdr_allow_f0_nonzero" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X30_hdr_allow_f0_nonzero" "xz_stream_header_flags_crc_and_require_check_universal"
           "((or (not (= f0 0)) (not (= (fxand f1 240) 0)) (< (xz-check-size f1) 0)) -3)"
           "((or nil (not (= (fxand f1 240) 0)) (< (xz-check-size f1) 0)) -3)")
-    (list "X31_hdr_skip_crc32" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X31_hdr_skip_crc32" "xz_stream_header_flags_crc_and_require_check_universal"
           "((not (= (xz-crc32 buf (+ pos 6) 2) crc)) -3)"
           "(nil -3)")
-    (list "X32_hdr_skip_require_check" "xz_checked.aln" "xz_stream_header_flags_crc_and_require_check_universal"
+    (vm/make-mutant "X32_hdr_skip_require_check" "xz_stream_header_flags_crc_and_require_check_universal"
           "((and (= f1 0) (not (= (fxand flags 2) 0))) -10)"
           "(nil -10)")
-    (list "X33_hdr_into_trunc_11" "xz_checked.aln" "xz_validate_header_into_exact_universal"
+    (vm/make-mutant "X33_hdr_into_trunc_11" "xz_validate_header_into_exact_universal"
           "((< (- end pos) 12) (meta-fail meta -2))"
           "((< (- end pos) 11) (meta-fail meta -2))")
-    (list "X34_hdr_into_next_pos_11" "xz_checked.aln" "xz_validate_header_into_exact_universal"
+    (vm/make-mutant "X34_hdr_into_next_pos_11" "xz_validate_header_into_exact_universal"
           "(meta-write meta (+ pos 12) ct 0 0 0 0 0 (xz-check-size ct) 0 0)"
           "(meta-write meta (+ pos 11) ct 0 0 0 0 0 (xz-check-size ct) 0 0)")
-    (list "X35_hdr_into_slot7_zero" "xz_checked.aln" "xz_validate_header_into_exact_universal"
+    (vm/make-mutant "X35_hdr_into_slot7_zero" "xz_validate_header_into_exact_universal"
           "(meta-write meta (+ pos 12) ct 0 0 0 0 0 (xz-check-size ct) 0 0)"
           "(meta-write meta (+ pos 12) ct 0 0 0 0 0 0 0 0)")
-    (list "X36_hdr_into_bad_flags_err_neg2" "xz_checked.aln" "xz_validate_header_into_exact_universal"
+    (vm/make-mutant "X36_hdr_into_bad_flags_err_neg2" "xz_validate_header_into_exact_universal"
           "((or (not (check-bounds (u8-vec-len buf) pos end)) (not (xz-flags-valid? flags))) (meta-fail meta -1))"
           "((or (not (check-bounds (u8-vec-len buf) pos end)) (not (xz-flags-valid? flags))) (meta-fail meta -2))")
-    (list "X37_footer_magic_88" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X37_footer_magic_88" "xz_footer_magic_padding_and_trailing_policy_universal"
           "((or (not (= (get-u8 buf (+ foff 10)) 89)) (not (= (get-u8 buf (+ foff 11)) 90)))"
           "((or (not (= (get-u8 buf (+ foff 10)) 88)) (not (= (get-u8 buf (+ foff 11)) 90)))")
-    (list "X38_footer_magic_89" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X38_footer_magic_89" "xz_footer_magic_padding_and_trailing_policy_universal"
           "((or (not (= (get-u8 buf (+ foff 10)) 89)) (not (= (get-u8 buf (+ foff 11)) 90)))"
           "((or (not (= (get-u8 buf (+ foff 10)) 89)) (not (= (get-u8 buf (+ foff 11)) 89)))")
-    (list "X39_footer_trunc_11" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X39_footer_trunc_11" "xz_footer_magic_padding_and_trailing_policy_universal"
           "((< (- end foff) 12) (meta-fail meta -2))"
           "((< (- end foff) 11) (meta-fail meta -2))")
-    (list "X40_footer_allow_ff0_nonzero" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X40_footer_allow_ff0_nonzero" "xz_footer_magic_padding_and_trailing_policy_universal"
           "((or (not (= (get-u8 buf (+ foff 8)) 0)) (not (= (get-u8 buf (+ foff 9)) ct))"
           "((or nil (not (= (get-u8 buf (+ foff 9)) ct))")
-    (list "X41_footer_allow_trailing_noflag" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X41_footer_allow_trailing_noflag" "xz_footer_magic_padding_and_trailing_policy_universal"
           "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -11)"
           "(if nil\n               (meta-fail meta -11)")
-    (list "X42_footer_trailing_err_neg2" "xz_checked.aln" "xz_footer_magic_padding_and_trailing_policy_universal"
+    (vm/make-mutant "X42_footer_trailing_err_neg2" "xz_footer_magic_padding_and_trailing_policy_universal"
           "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -11)"
           "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -2)")
-    (list "X43_lzma2_ctrl_allow_bad_props" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X43_lzma2_ctrl_allow_bad_props" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "((and has-props (>= (get-u8 buf (+ cur 5)) 225)) -9)"
           "((and has-props (>= (get-u8 buf (+ cur 5)) 226)) -9)")
-    (list "X44_lzma2_allow_ctrl_5" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X44_lzma2_allow_ctrl_5" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "((or (= ctrl 1) (= ctrl 2))"
           "((or (= ctrl 1) (= ctrl 2) (= ctrl 5))")
-    (list "X45_lzma2_skip_uncomp_cap" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X45_lzma2_skip_uncomp_cap" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "(if (> u-len rem-u)\n               (meta-fail meta -6)"
           "(if (> u-len (+ rem-u 1))\n               (meta-fail meta -6)")
-    (list "X46_lzma2_eof_err_neg8" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X46_lzma2_eof_err_neg8" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "((>= cur end) (meta-fail meta -9))"
           "((>= cur end) (meta-fail meta -8))")
-    (list "X47_lockstep_skip_unp_match" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X47_lockstep_skip_unp_match" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "(if (or (not (= unp exp-unp)) (not (= unc uncomp-len)))\n            (meta-fail m1 -9)"
           "(if (or nil (not (= unc uncomp-len)))\n            (meta-fail m1 -9)")
-    (list "X48_lockstep_skip_unc_match" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+    (vm/make-mutant "X48_lockstep_skip_unc_match" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "(if (or (not (= unp exp-unp)) (not (= unc uncomp-len)))\n            (meta-fail m1 -9)"
           "(if (or (not (= unp exp-unp)) nil)\n            (meta-fail m1 -9)")
-    (list "X49_vli_next_allow_nonminimal" "xz_checked.aln" "xz_vli_bounds_overflow_and_nonminimal_universal"
+    (vm/make-mutant "X49_vli_next_allow_nonminimal" "xz_vli_bounds_overflow_and_nonminimal_universal"
           "((< b 128) (if (and (= b 0) (> step 0)) -1 (+ p 1)))"
           "((< b 128) (+ p 1))")
-    (list "X50_vli_next_allow_9th_gt15" "xz_checked.aln" "xz_vli_bounds_overflow_and_nonminimal_universal"
+    (vm/make-mutant "X50_vli_next_allow_9th_gt15" "xz_vli_bounds_overflow_and_nonminimal_universal"
           "((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (+ p 1)))"
           "((= step 8) (if (or (>= b 128) (= b 0) (> b 31)) -1 (+ p 1)))")))
 
 ;; Catalog C: VLI, Index Records & Caps, Block Header, Dict Size & Prefilters (25 mutants: X51..X75).
-(def- xz-mutants-c () -> (list (list str))
+(def- xz-mutants-c () -> (list vm/MutantSpec)
   (list
-    (list "X51_vli_next_allow_9th_zero" "xz_checked.aln" "xz_vli_bounds_overflow_and_nonminimal_universal"
+    (vm/make-mutant "X51_vli_next_allow_9th_zero" "xz_vli_bounds_overflow_and_nonminimal_universal"
           "((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (+ p 1)))"
           "((= step 8) (if (or (>= b 128) nil (> b 15)) -1 (+ p 1)))")
-    (list "X52_vli_next_allow_p_eq_end" "xz_checked.aln" "xz_vli_bounds_overflow_and_nonminimal_universal"
+    (vm/make-mutant "X52_vli_next_allow_p_eq_end" "xz_vli_bounds_overflow_and_nonminimal_universal"
           "((or (< p 0) (>= p end) (> step 8)) -1)\n      (t\n       (let ((b (get-u8 buf p)))\n         (cond\n           ((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (+ p 1)))"
           "((or (< p 0) (> p end) (> step 8)) -1)\n      (t\n       (let ((b (get-u8 buf p)))\n         (cond\n           ((= step 8) (if (or (>= b 128) (= b 0) (> b 15)) -1 (+ p 1)))")
-    (list "X53_vli_val_add_1" "xz_checked.aln" "xz_vli_bounds_overflow_and_nonminimal_universal"
+    (vm/make-mutant "X53_vli_val_add_1" "xz_vli_bounds_overflow_and_nonminimal_universal"
           "((< b 128) (if (and (= b 0) (> step 0)) -1 (fxor acc (fxshl b shift))))"
           "((< b 128) (if (and (= b 0) (> step 0)) -1 (+ 1 (fxor acc (fxshl b shift)))))")
-    (list "X54_idx_cnt_vli_err_neg4" "xz_checked.aln" "xz_index_padding_length_and_crc32_universal"
+    (vm/make-mutant "X54_idx_cnt_vli_err_neg4" "xz_index_padding_length_and_crc32_universal"
           "(if (< c-next 0)\n          (meta-fail meta -5)"
           "(if (< c-next 0)\n          (meta-fail meta -4)")
-    (list "X55_idx_allow_cnt_gt_max" "xz_checked.aln" "xz_index_padding_length_and_crc32_universal"
+    (vm/make-mutant "X55_idx_allow_cnt_gt_max" "xz_index_padding_length_and_crc32_universal"
           "((> cnt max-blocks) (meta-fail meta -6))"
           "((> cnt (+ max-blocks 1)) (meta-fail meta -6))")
-    (list "X56_idx_skip_blocks_seen_eq" "xz_checked.aln" "xz_index_padding_length_and_crc32_universal"
+    (vm/make-mutant "X56_idx_skip_blocks_seen_eq" "xz_index_padding_length_and_crc32_universal"
           "((not (= cnt blocks-seen)) (meta-fail meta -9))"
           "(nil (meta-fail meta -9))")
-    (list "X57_idx_skip_pad_zeros" "xz_checked.aln" "xz_index_padding_length_and_crc32_universal"
+    (vm/make-mutant "X57_idx_skip_pad_zeros" "xz_index_padding_length_and_crc32_universal"
           "(if (or (> foff end) (not (zeros-ok? buf rec-end crc-pos))"
           "(if (or (> foff end) nil")
-    (list "X58_idx_skip_crc32" "xz_checked.aln" "xz_index_padding_length_and_crc32_universal"
+    (vm/make-mutant "X58_idx_skip_crc32" "xz_index_padding_length_and_crc32_universal"
           "(not (= (xz-crc32 buf idx-off (- crc-pos idx-off)) (get-le32 buf crc-pos))))"
           "nil)")
-    (list "X59_idx_rec_allow_sum_lt_avail" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X59_idx_rec_allow_sum_lt_avail" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (not (= sum-pad avail))\n        (meta-fail meta -6)"
           "(if (> sum-pad avail)\n        (meta-fail meta -6)")
-    (list "X60_idx_rec_n1_err_neg6" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X60_idx_rec_n1_err_neg6" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (< n1 0)\n          (meta-fail meta -5)"
           "(if (< n1 0)\n          (meta-fail meta -6)")
-    (list "X61_idx_rec_n2_err_neg6" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X61_idx_rec_n2_err_neg6" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (< n2 0)\n              (meta-fail meta -5)"
           "(if (< n2 0)\n              (meta-fail meta -6)")
-    (list "X62_idx_rec_allow_unp_4" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X62_idx_rec_allow_unp_4" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (or (< unp 5) (> unp avail))"
           "(if (or (< unp 4) (> unp avail))")
-    (list "X63_idx_rec_allow_pad_overrun" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X63_idx_rec_allow_pad_overrun" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (or (> pad-sz (- avail sum-pad)) (> unc (- max-u tot-u)))"
           "(if (or (> pad-sz (+ 4 (- avail sum-pad))) (> unc (- max-u tot-u)))")
-    (list "X64_idx_rec_allow_unc_gt_max" "xz_checked.aln" "xz_index_records_bomb_caps_and_overflow_safety_universal"
+    (vm/make-mutant "X64_idx_rec_allow_unc_gt_max" "xz_index_records_bomb_caps_and_overflow_safety_universal"
           "(if (or (> pad-sz (- avail sum-pad)) (> unc (- max-u tot-u)))"
           "(if (or (> pad-sz (- avail sum-pad)) (> unc (+ 1 (- max-u tot-u))))")
-    (list "X65_blk_max_blocks_err_neg7" "xz_checked.aln" "xz_block_header_size_flags_crc32_and_pad_universal"
+    (vm/make-mutant "X65_blk_max_blocks_err_neg7" "xz_block_header_size_flags_crc32_and_pad_universal"
           "((>= blocks-seen max-blocks) (meta-fail meta -6))"
           "((>= blocks-seen max-blocks) (meta-fail meta -7))")
-    (list "X66_blk_allow_hsz_gt_rem" "xz_checked.aln" "xz_block_header_size_flags_crc32_and_pad_universal"
+    (vm/make-mutant "X66_blk_allow_hsz_gt_rem" "xz_block_header_size_flags_crc32_and_pad_universal"
           "(if (or (= b0 0) (> hsz (- end bcur))"
           "(if (or (= b0 0) (> hsz (+ (- end bcur) 4))")
-    (list "X67_blk_skip_hdr_crc32" "xz_checked.aln" "xz_block_header_size_flags_crc32_and_pad_universal"
+    (vm/make-mutant "X67_blk_skip_hdr_crc32" "xz_block_header_size_flags_crc32_and_pad_universal"
           "(not (= (xz-crc32 buf bcur (- hsz 4)) (get-le32 buf hcrc))))"
           "nil)")
-    (list "X68_blk_allow_reserved_flags" "xz_checked.aln" "xz_block_header_size_flags_crc32_and_pad_universal"
+    (vm/make-mutant "X68_blk_allow_reserved_flags" "xz_block_header_size_flags_crc32_and_pad_universal"
           "(if (not (= (fxand bf 60) 0))\n            (meta-fail meta -7)"
           "(if (not (= (fxand bf 56) 0))\n            (meta-fail meta -7)")
-    (list "X69_dict_allow_prop_41" "xz_checked.aln" "xz_dict_size_exact_and_bounds_universal"
+    (vm/make-mutant "X69_dict_allow_prop_41" "xz_dict_size_exact_and_bounds_universal"
           "((or (< prop 0) (> prop 40)) -1)"
           "((or (< prop 0) (> prop 41)) -1)")
-    (list "X70_dict_allow_prop_neg1" "xz_checked.aln" "xz_dict_size_exact_and_bounds_universal"
+    (vm/make-mutant "X70_dict_allow_prop_neg1" "xz_dict_size_exact_and_bounds_universal"
           "((or (< prop 0) (> prop 40)) -1)"
           "((or (< prop -1) (> prop 40)) -1)")
-    (list "X71_dict_prop40_sub1" "xz_checked.aln" "xz_dict_size_exact_and_bounds_universal"
+    (vm/make-mutant "X71_dict_prop40_sub1" "xz_dict_size_exact_and_bounds_universal"
           "((= prop 40) 4294967295)"
           "((= prop 40) 4294967294)")
-    (list "X72_dict_base_shift_10" "xz_checked.aln" "xz_dict_size_exact_and_bounds_universal"
+    (vm/make-mutant "X72_dict_base_shift_10" "xz_dict_size_exact_and_bounds_universal"
           "(t (fxshl (fx+ 2 (fxand prop 1)) (fx+ 11 (fxshr prop 1))))))"
           "(t (fxshl (fx+ 2 (fxand prop 1)) (fx+ 10 (fxshr prop 1))))))")
-    (list "X73_prefilter_skip_forbid_bcj" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X73_prefilter_skip_forbid_bcj" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "((not (= (fxand flags 4) 0)) -8)"
           "(nil -8)")
-    (list "X74_prefilter_delta_allow_plen2" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X74_prefilter_delta_allow_plen2" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "((and (= fid 3) (= plen 1)) (+ (* (+ pn 1) 4) 1))"
           "((and (= fid 3) (<= plen 2)) (+ (* (+ pn 1) 4) 1))")
-    (list "X75_prefilter_bcj_allow_fid10" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X75_prefilter_bcj_allow_fid10" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "((and (>= fid 4) (<= fid 9))"
           "((and (>= fid 4) (<= fid 10))")))
 
 ;; Catalog D: LZMA2 Filters, Desync, CRC-32, Hygiene, Wrappers, Encoder & Witnesses (25 mutants: X76..X100).
-(def- xz-mutants-d () -> (list (list str))
+(def- xz-mutants-d () -> (list vm/MutantSpec)
   (list
-    (list "X76_bcj_arm_skip_align4" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X76_bcj_arm_skip_align4" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "((or (= fid 5) (= fid 7) (= fid 9)) (= (fxand off 3) 0))"
           "((or (= fid 5) (= fid 7) (= fid 9)) (= (fxand off 1) 0))")
-    (list "X77_lzma2_allow_fid_34" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X77_lzma2_allow_fid_34" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "(if (or (not (= fid 33)) (not (= plen 1)) (> 1 (- hdr-crc pn)))"
           "(if (or (and (not (= fid 33)) (not (= fid 34))) (not (= plen 1)) (> 1 (- hdr-crc pn)))")
-    (list "X78_lzma2_allow_plen_0" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X78_lzma2_allow_plen_0" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "(if (or (not (= fid 33)) (not (= plen 1)) (> 1 (- hdr-crc pn)))"
           "(if (or (not (= fid 33)) (> plen 1) (> 1 (- hdr-crc pn)))")
-    (list "X79_lzma2_allow_bad_dict_prop" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X79_lzma2_allow_bad_dict_prop" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "(if (or (< dsz 0) (> dsz max-dict))"
           "(if (> dsz max-dict)")
-    (list "X80_lzma2_allow_dict_bomb" "xz_checked.aln" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
+    (vm/make-mutant "X80_lzma2_allow_dict_bomb" "xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal"
           "(if (or (< dsz 0) (> dsz max-dict))"
           "(if (or (< dsz 0) (> dsz (+ max-dict 1)))")
-    (list "X81_blk_allow_tail_overrun" "xz_checked.aln" "xz_block_index_desync_and_block_pad_universal"
+    (vm/make-mutant "X81_blk_allow_tail_overrun" "xz_block_index_desync_and_block_pad_universal"
           "(> tail-sz (- end dend))"
           "(> tail-sz (+ (- end dend) 4))")
-    (list "X82_blk_skip_bpad_zeros" "xz_checked.aln" "xz_block_index_desync_and_block_pad_universal"
+    (vm/make-mutant "X82_blk_skip_bpad_zeros" "xz_block_index_desync_and_block_pad_universal"
           "(not (zeros-ok? buf dend (+ dend bpad))))"
           "nil)")
-    (list "X83_blk_desync_err_neg7" "xz_checked.aln" "xz_block_index_desync_and_block_pad_universal"
+    (vm/make-mutant "X83_blk_desync_err_neg7" "xz_block_index_desync_and_block_pad_universal"
           "(not (zeros-ok? buf dend (+ dend bpad))))\n                                 (meta-fail m2 -9)"
           "(not (zeros-ok? buf dend (+ dend bpad))))\n                                 (meta-fail m2 -7)")
-    (list "X84_crc32_oob_ret_0" "xz_checked.aln" "xz_crc32_step_and_range_universal"
+    (vm/make-mutant "X84_crc32_oob_ret_0" "xz_crc32_step_and_range_universal"
           "(if (not (check-span (u8-vec-len buf) pos clen)) -1"
           "(if (not (check-span (u8-vec-len buf) pos clen)) 0")
-    (list "X85_crc32_step_overflow_u32" "xz_checked.aln" "xz_crc32_step_and_range_universal"
+    (vm/make-mutant "X85_crc32_step_overflow_u32" "xz_crc32_step_and_range_universal"
           "(fxxor (fxshr c 8) (fxxor t0 t1))))"
           "(fx+ 4294967296 (fxxor (fxshr c 8) (fxxor t0 t1)))))")
-    (list "X86_val_into_bad_args_skip_clear" "xz_checked.aln" "xz_validate_into_error_hygiene_universal"
+    (vm/make-mutant "X86_val_into_bad_args_skip_clear" "xz_validate_into_error_hygiene_universal"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))\n       (meta-fail meta -1))"
           "(< max-blocks 0) (< max-uncomp-bytes 0) (< max-dict-bytes 0))\n       (put-i64 meta 0 -1))")
-    (list "X87_val_into_trunc_skip_clear" "xz_checked.aln" "xz_validate_into_error_hygiene_universal"
+    (vm/make-mutant "X87_val_into_trunc_skip_clear" "xz_validate_into_error_hygiene_universal"
           "((< (- end pos) 32) (meta-fail meta -2))"
           "((< (- end pos) 32) (put-i64 meta 0 -2))")
-    (list "X88_xz_valid_p_allow_neg1" "xz_checked.aln" "xz_valid_iff_rc_pos_universal"
+    (vm/make-mutant "X88_xz_valid_p_allow_neg1" "xz_valid_iff_rc_pos_universal"
           "(> (xz-validate buf pos end flags max-blocks max-uncomp-bytes max-dict-bytes) 0))"
           "(> (xz-validate buf pos end flags max-blocks max-uncomp-bytes max-dict-bytes) -2))")
-    (list "X89_enc_size_allow_neg1" "xz_checked.aln" "xz_encode_raw_size_and_check_universal"
+    (vm/make-mutant "X89_enc_size_allow_neg1" "xz_encode_raw_size_and_check_universal"
           "(if (or (< src-len 0) (> src-len 1073741824))"
           "(if (or (< src-len -1) (> src-len 1073741824))")
-    (list "X90_enc_size_allow_gt_1gib" "xz_checked.aln" "xz_encode_raw_size_and_check_universal"
+    (vm/make-mutant "X90_enc_size_allow_gt_1gib" "xz_encode_raw_size_and_check_universal"
           "(if (or (< src-len 0) (> src-len 1073741824))"
           "(if (or (< src-len 0) (> src-len 1073741825))")
-    (list "X91_enc_size_base_39" "xz_checked.aln" "xz_encode_raw_size_and_check_universal"
+    (vm/make-mutant "X91_enc_size_base_39" "xz_encode_raw_size_and_check_universal"
           "(+ (+ (+ 40 lzma-len) bpad) idx-len))))"
           "(+ (+ (+ 39 lzma-len) bpad) idx-len))))")
-    (list "X92_enc_check_allow_neg_wp" "xz_checked.aln" "xz_encode_raw_size_and_check_universal"
+    (vm/make-mutant "X92_enc_check_allow_neg_wp" "xz_encode_raw_size_and_check_universal"
           "((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)"
           "((or (< sz 0) (< dst-len 0) (< wp -1) (> wp dst-len)) -1)")
-    (list "X93_enc_check_short_dst_err_neg1" "xz_checked.aln" "xz_encode_raw_size_and_check_universal"
+    (vm/make-mutant "X93_enc_check_short_dst_err_neg1" "xz_encode_raw_size_and_check_universal"
           "((< (- dst-len wp) sz) -12)"
           "((< (- dst-len wp) sz) -1)")
-    (list "X94_enc_into_touch_dst_on_err" "xz_checked.aln" "xz_encode_raw_into_error_leaves_dst_untouched_universal"
+    (vm/make-mutant "X94_enc_into_touch_dst_on_err" "xz_encode_raw_into_error_leaves_dst_untouched_universal"
           "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (xz-encode-raw-check src-len (u8-vec-len dst) wp) 0))\n      dst"
           "(if (or (not (check-span (u8-vec-len src) src-off src-len))\n            (< (xz-encode-raw-check src-len (u8-vec-len dst) wp) 0))\n      (put-u8 dst 0 0)")
-    (list "X95_crc32_basis_m0_corrupt" "xz_checked.aln" "witness_crc32_123456789_vector"
+    (vm/make-mutant "X95_crc32_basis_m0_corrupt" "witness_crc32_123456789_vector"
           "(m0 (fxand (fx- 0 (fxand x 1)) 1996959894))"
           "(m0 (fxand (fx- 0 (fxand x 1)) 1996959895))")
-    (list "X96_crc32_basis_m7_corrupt" "xz_checked.aln" "witness_crc32_123456789_vector"
+    (vm/make-mutant "X96_crc32_basis_m7_corrupt" "witness_crc32_123456789_vector"
           "(m7 (fxand (fx- 0 (fxshr x 7)) 3988292384))"
           "(m7 (fxand (fx- 0 (fxshr x 7)) 3988292385))")
-    (list "X97_scan_stream_pad_step_3" "xz_checked.aln" "witness_stream_with_4b_zero_padding"
+    (vm/make-mutant "X97_scan_stream_pad_step_3" "witness_stream_with_4b_zero_padding"
           "((zeros-range? buf k (+ k 4) 4) (scan-stream-pad buf (+ k 4) end (- rem 1)))"
           "((zeros-range? buf k (+ k 4) 4) (scan-stream-pad buf (+ k 3) end (- rem 1)))")
-    (list "X98_scan_stream_pad_lt5" "xz_checked.aln" "witness_stream_with_4b_zero_padding"
+    (vm/make-mutant "X98_scan_stream_pad_lt5" "witness_stream_with_4b_zero_padding"
           "((< (- end k) 4) k)"
           "((< (- end k) 5) k)")
-    (list "X99_enc_check_ret_sz_plus1" "xz_checked.aln" "witness_encode_raw_roundtrip"
+    (vm/make-mutant "X99_enc_check_ret_sz_plus1" "witness_encode_raw_roundtrip"
           "((< (- dst-len wp) sz) -12)\n        (t sz))))"
           "((< (- dst-len wp) sz) -12)\n        (t (+ sz 1)))))")
-    (list "X100_lzma2_final_max_dict_plus1" "xz_checked.aln" "witness_encode_raw_roundtrip"
+    (vm/make-mutant "X100_lzma2_final_max_dict_plus1" "witness_encode_raw_roundtrip"
           "(let ((nd (if (> dsz max-d) dsz max-d)))"
           "(let ((nd (if (> dsz max-d) (+ dsz 1) max-d)))")))
 
 ;; Full mutant catalog: 100 strictly non-equivalent pairwise-distinct faults across lib/xz_checked.aln.
-(def- xz-mutants () -> (list (list str))
+(def- xz-mutants () -> (list vm/MutantSpec)
   (append (xz-mutants-a)
           (append (xz-mutants-b)
                   (append (xz-mutants-c) (xz-mutants-d)))))
 
-(def- expected-mutant-count () -> i64 100)
+;; ============================================================================
+;; 3. Fail-Closed O(N) Public-Theorem Catalog Coverage Guard, CLI & Runner
+;; ============================================================================
 
-(def- expected-theorem-count () -> i64 23)
-
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (uniq-t (count-unique-targets ms (make-map) 0))
-        (exp-t (expected-theorem-count))
-        (dup (find-dup-id ms (make-map)))
-        (miss (find-missing-target ms thm-idx)))
+;; Decode one UTF-8 codepoint starting at raw[i], returning (codepoint, byte-len).
+(def- decode-utf8 ((raw str) (i i64) (n i64)) -> (values i64 i64)
+  (let ((c (byte raw i)))
     (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] xz mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((not (fx= uniq-t exp-t))
-       (progn (print-err (cat "[FAIL] xz mutants: expected " (str exp-t) " unique public theorems, found " (str uniq-t))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] xz mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] xz mutants: target theorem not public in proof file: " miss)) nil))
-      (t t))))
+      ((fx< c 128) (values c 1))
+      ((and (fx= (fxand c 224) 192) (fx< (fx+ i 1) n))
+       (values (fxor (fxshl (fxand c 31) 6) (fxand (byte raw (fx+ i 1)) 63)) 2))
+      ((and (fx= (fxand c 240) 224) (fx< (fx+ i 2) n))
+       (values (fxor (fxshl (fxand c 15) 12)
+                     (fxor (fxshl (fxand (byte raw (fx+ i 1)) 63) 6) (fxand (byte raw (fx+ i 2)) 63)))
+               3))
+      ((and (fx= (fxand c 248) 240) (fx< (fx+ i 3) n))
+       (values (fxor (fxshl (fxand c 7) 18)
+                     (fxor (fxshl (fxand (byte raw (fx+ i 1)) 63) 12)
+                           (fxor (fxshl (fxand (byte raw (fx+ i 2)) 63) 6) (fxand (byte raw (fx+ i 3)) 63))))
+               4))
+      (t (values c 1)))))
 
-;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
-;; ============================================================================
+;; True iff Unicode codepoint cp is a Lean 4.36.0 Init/Meta/Defs.lean letter-like identifier starter.
+(def- lean-letter-like? ((cp i64)) -> bool
+  (or (and (fx>= cp 192) (fx<= cp 383) (not (fx= cp 215)) (not (fx= cp 247)))
+      (and (fx>= cp 913) (fx<= cp 937) (not (fx= cp 928)) (not (fx= cp 931)))
+      (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
+      (and (fx>= cp 970) (fx<= cp 1019))
+      (and (fx>= cp 7936) (fx<= cp 8190))
+      (and (fx>= cp 8448) (fx<= cp 8527))
+      (and (fx>= cp 119964) (fx<= cp 120223))))
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
+;; True iff Unicode codepoint cp satisfies Lean 4.36.0 Init/Meta/Defs.lean `isIdFirst`.
+(def- lean-id-first? ((cp i64)) -> bool
+  (or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))
+      (fx= cp 95) (lean-letter-like? cp)))
 
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+;; True iff Unicode codepoint cp satisfies Lean 4.36.0 Init/Meta/Defs.lean `isIdRest`.
+(def- lean-id-rest? ((cp i64)) -> bool
+  (or (lean-id-first? cp) (and (fx>= cp 48) (fx<= cp 57))
+      (fx= cp 39) (fx= cp 33) (fx= cp 63)
+      (and (fx>= cp 7522) (fx<= cp 7530))
+      (and (fx>= cp 8320) (fx<= cp 8329)) (and (fx>= cp 8336) (fx<= cp 8348))
+      (fx= cp 11388)))
 
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "XZ_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
+;; Push k ASCII space bytes into affine !strbuf in O(k).
+(def- push-spaces ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
 
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
+;; True iff byte c is ASCII whitespace (' ', '\t', '\r', '\n').
+(def- ws-any? ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)))
 
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Lowercase ASCII uppercase letters [A-Z] in O(n) via affine !strbuf.
-(def- ascii-lower-loop ((text str) (i i64) (n i64) (sb !strbuf)) -> str
+;; Phase 1: strictly O(N) comment stripper (nested `/- ... -/` and `-- ...` line comments).
+;; Intentionally fails closed on `"`, `<<` (0xC2 0xAB), `>>` (0xC2 0xBB) outside comments and on `/-`/`--`
+;; not preceded by whitespace or start-of-file (XzCheckedProof.lean has zero code quotes/guillemets/mid-token openers).
+;; State st: 0=code, >0=nested block-comment depth, -1=line-comment.
+(def- strip-comments-loop ((raw str) (i i64) (n i64) (st i64) (sb !strbuf)) -> (values bool str str)
   (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte text i)))
-      (ascii-lower-loop text (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-
-(def- ascii-lower ((text str)) -> str
-  (ascii-lower-loop text 0 (len text) (strbuf-new (len text))))
-
-;; True when positive-control Lean output contains sorry or warning diagnostics.
-(def- ctrl-has-sorry-or-warn? ((out str)) -> bool
-  (let ((lo (ascii-lower out)))
-    (or (s/contains lo "declaration uses") (s/contains lo "uses `sorry`")
-        (s/contains lo "uses 'sorry'") (s/contains lo "sorryax")
-        (s/starts-with lo "warning:") (s/contains lo "\nwarning:")
-        (s/starts-with lo "warning(") (s/contains lo "\nwarning(")
-        (s/contains lo ": warning:") (s/contains lo ": warning("))))
-
-;; Compile shared Lean support modules (AlienPrelude, AlienTypedPrelude, AlienSimp) in dependency order into base-dir.
-(def- compile-prelude-mods ((lean-bin str) (pdir str) (base-dir str) (mods (list (pair str str)))) -> (values bool str) (!fs-ro !exec !try)
-  (if (null mods)
-    (values t "")
-    (let* ((nm (car (car mods)))
-           (src (cdr (car mods)))
-           (r (sh/exec-timeout 180 (list (cons "LEAN_PATH" base-dir))
-                (list lean-bin "-R" pdir "-DwarningAsError=true"
-                      "-o" (sh/path-join base-dir (cat nm ".olean")) src) "")))
-      (if (and (fx= (at r 0) 0)
-               (not (or (ctrl-has-sorry-or-warn? (at r 1)) (ctrl-has-sorry-or-warn? (at r 2)))))
-        (compile-prelude-mods lean-bin pdir base-dir (cdr mods))
-        (values nil (cat "positive control " nm " failed (rc=" (str (at r 0)) "): " (at r 1) "\n" (at r 2)))))))
-
-;; Build AlienPrelude/AlienTypedPrelude/AlienSimp + unmutated XzCheckedExtracted.olean and verify XzCheckedProof.lean passes.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((pdir "bench/verify")
-         (ext-file "bench/verify/xz_checked/XzCheckedExtracted.lean")
-         (pmods (list (cons "AlienPrelude" (sh/path-join pdir "AlienPrelude.lean"))
-                      (cons "AlienTypedPrelude" (sh/path-join pdir "AlienTypedPrelude.lean"))
-                      (cons "AlienSimp" (sh/path-join pdir "AlienSimp.lean")))))
-    (bind ((pok bool) (perr str)) (compile-prelude-mods lean-bin pdir base-dir pmods)
-      (if (not pok)
-        (progn (print-err (cat "[FAIL] " perr)) nil)
-        (let* ((r1 (sh/exec-timeout 180 (list (cons "LEAN_PATH" base-dir))
-                     (list lean-bin "-DwarningAsError=true"
-                           "-o" (sh/path-join base-dir "XzCheckedExtracted.olean") ext-file) ""))
-               (r2 (if (and (fx= (at r1 0) 0)
-                            (not (or (ctrl-has-sorry-or-warn? (at r1 1)) (ctrl-has-sorry-or-warn? (at r1 2)))))
-                     (sh/exec-timeout 240 (list (cons "LEAN_PATH" base-dir))
-                       (list lean-bin "-DwarningAsError=true" proof-file) "")
-                     r1)))
-          (if (and (fx= (at r2 0) 0)
-                   (not (or (ctrl-has-sorry-or-warn? (at r2 1)) (ctrl-has-sorry-or-warn? (at r2 2)))))
-            (progn (print "[PASS] positive control: unmutated XzCheckedProof.lean compiles cleanly") t)
-            (progn (print-err (cat "[FAIL] positive control failed (rc=" (str (at r2 0)) "): " (at r2 1) "\n" (at r2 2))) nil)))))))
-
-;; Prepare one mutant scratch workspace (copy lib/xz_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "xz_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "xz_checked.aln"))
-           (expanded (sh/path-join mdir "XzCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "XzCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "XzCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "XzCheckedExtracted"
-                                     "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (xz-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "xz-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated XzCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/xz_checked/xz_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "XzCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/xz_checked/XzCheckedProof.lean")
-              (ms (xz-mutants)))
+    (if (or (fx= st 0) (fx= st -1))
+      (values t (strbuf-to-str sb) "")
+      (values nil "" "unterminated block comment in proof file"))
+    (let ((c (byte raw i))
+          (c2 (if (fx< (fx+ i 1) n) (byte raw (fx+ i 1)) -1))
+          (nl (if (fx= (byte raw i) 10) 10 32)))
+      (cond
+        ((fx= st -1) (strip-comments-loop raw (fx+ i 1) n (if (fx= c 10) 0 -1) (strbuf-push-byte! sb nl)))
+        ((fx> st 0)
          (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] xz mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] xz mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] xz mutants: missing XzCheckedExtracted in xz_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] xz mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production xz mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+           ((and (fx= c 47) (fx= c2 45)) (strip-comments-loop raw (fx+ i 2) n (fx+ st 1) (push-spaces sb 2)))
+           ((and (fx= c 45) (fx= c2 47)) (strip-comments-loop raw (fx+ i 2) n (fx- st 1) (push-spaces sb 2)))
+           (t (strip-comments-loop raw (fx+ i 1) n st (strbuf-push-byte! sb nl)))))
+        ((and (fx= c 47) (fx= c2 45))
+         (if (or (fx= i 0) (ws-any? (byte raw (fx- i 1))))
+           (strip-comments-loop raw (fx+ i 2) n 1 (push-spaces sb 2))
+           (values nil "" "comment opener must follow whitespace or start of file")))
+        ((and (fx= c 45) (fx= c2 45))
+         (if (or (fx= i 0) (ws-any? (byte raw (fx- i 1))))
+           (strip-comments-loop raw (fx+ i 2) n -1 (push-spaces sb 2))
+           (values nil "" "comment opener must follow whitespace or start of file")))
+        ((or (fx= c 34) (and (fx= c 194) (or (fx= c2 171) (fx= c2 187))))
+         (values nil "" "double-quote or guillemet outside comments not supported by catalog guard"))
+        (t (strip-comments-loop raw (fx+ i 1) n 0 (strbuf-push-byte! sb c)))))))
+
+;; Skip ASCII whitespace starting at byte index i.
+(def- skip-ws-any ((code str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-any? (byte code i))) (skip-ws-any code (fx+ i 1) n) i))
+
+;; True iff byte c is valid for numeric base `base` (2=bin, 8=oct, 10=dec, 16=hex) or `_`.
+(def- num-digit? ((c i64) (base i64)) -> bool
+  (or (fx= c 95)
+    (and (fx>= c 48)
+      (fx<= c
+        (cond
+          ((fx= base 2) 49)
+          ((fx= base 8) 55)
+          (t 57))))
+    (and (fx= base 16) (or (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))))
+
+;; Advance past digits in base `base` and fail closed (-2) if immediately followed by a Lean identifier starter.
+(def- scan-num-body ((code str) (i i64) (n i64) (base i64)) -> i64
+  (cond
+    ((and (fx< i n) (num-digit? (byte code i) base))
+     (scan-num-body code (fx+ i 1) n base))
+    ((fx>= i n) i)
+    (t
+     (bind ((cp i64) (_clen i64))
+       (decode-utf8 code i n)
+       (if (lean-id-first? cp) -2 i)))))
+
+;; Scan a Lean numeric literal (dec, 0x hex, 0b bin, 0o oct); returns -2 if followed by an adjacent identifier.
+(def- scan-num-end ((code str) (i i64) (n i64)) -> i64
+  (if (and (fx= (byte code i) 48) (fx< (fx+ i 1) n))
+    (let ((c1 (byte code (fx+ i 1))))
+      (cond
+        ((or (fx= c1 120) (fx= c1 88)) (scan-num-body code (fx+ i 2) n 16))
+        ((or (fx= c1 98) (fx= c1 66)) (scan-num-body code (fx+ i 2) n 2))
+        ((or (fx= c1 111) (fx= c1 79)) (scan-num-body code (fx+ i 2) n 8))
+        (t (scan-num-body code (fx+ i 1) n 10))))
+    (scan-num-body code (fx+ i 1) n 10)))
+
+;; Scan end byte offset of a Lean identifier/keyword token (UTF-8 aware via lean-id-rest?).
+(def- scan-word-end ((code str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (bind ((cp i64) (clen i64))
+      (decode-utf8 code i n)
+      (if (lean-id-rest? cp) (scan-word-end code (fx+ i clen) n) i))))
+
+;; Skip one @[...] attribute block using an exact bracket stack; fails closed (-1) on EOF, crossed brackets, quotes, or `theorem`.
+(def- skip-attr ((code str) (i i64) (n i64) (stk (list i64))) -> i64
+  (cond
+    ((null stk) i)
+    ((or (fx< i 0) (fx>= i n)) -1)
+    (t
+     (let ((c (byte code i)))
+       (cond
+         ((fx= c 39) -1)
+         ((and (fx>= c 48) (fx<= c 57))
+          (let ((ne (scan-num-end code i n)))
+            (if (fx< ne 0) -1 (skip-attr code ne n stk))))
+         ((fx= c 40) (skip-attr code (fx+ i 1) n (cons 41 stk)))
+         ((fx= c 91) (skip-attr code (fx+ i 1) n (cons 93 stk)))
+         ((fx= c 123) (skip-attr code (fx+ i 1) n (cons 125 stk)))
+         ((or (fx= c 41) (fx= c 93) (fx= c 125))
+          (if (fx= c (car stk)) (skip-attr code (fx+ i 1) n (cdr stk)) -1))
+         (t
+          (bind ((cp i64) (clen i64))
+            (decode-utf8 code i n)
+            (if (lean-id-first? cp)
+              (let* ((e (scan-word-end code (fx+ i clen) n))
+                     (tok (sub code i e)))
+                (if (and (equal tok "theorem") (or (fx>= e n) (ws-any? (byte code e))))
+                  -1
+                  (skip-attr code e n stk)))
+              (skip-attr code (fx+ i clen) n stk)))))))))
+
+;; Scan full declaration name (preserving dotted qualifiers like `Ns.foo`, stopping before `.{` or delimiters).
+(def- scan-decl-name-end ((code str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte code i)))
+      (if (or (ws-any? c) (fx= c 58) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 125)
+              (fx= c 91) (fx= c 93) (fx= c 44) (fx= c 61) (fx= c 59)
+              (and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 123)))
+        i
+        (scan-decl-name-end code (fx+ i 1) n)))))
+
+;; True iff tok is a non-private Lean declaration modifier preserving preceding `private` state.
+(def- keep-mod-tok? ((tok str)) -> bool
+  (or (equal tok "protected") (equal tok "noncomputable") (equal tok "partial")
+      (equal tok "unsafe") (equal tok "nonrec") (equal tok "local") (equal tok "scoped")))
+
+;; Phase 2: strictly O(N) linear scan over comment-stripped Lean code (exact isIdFirst/isIdRest, fail-closed on standalone `'` and digit+ident).
+(def- scan-public-thms-loop ((code str) (i i64) (n i64) (saw-priv bool)
+                             (pub (map str bool)) (n-pub i64)) -> (values bool (map str bool) i64 str)
+  (cond
+    ((fx< i 0) (values nil (make-map) 0 "unterminated or malformed @[...] attribute in proof file"))
+    ((fx>= i n) (values t pub n-pub ""))
+    (t
+     (let ((c (byte code i)))
+       (cond
+         ((ws-any? c) (scan-public-thms-loop code (fx+ i 1) n saw-priv pub n-pub))
+         ((fx= c 39) (values nil (make-map) 0 "char literal outside comments not supported by catalog guard"))
+         ((and (fx>= c 48) (fx<= c 57))
+          (let ((ne (scan-num-end code i n)))
+            (if (fx< ne 0)
+              (values nil (make-map) 0 "adjacent identifier after numeric literal not supported by catalog guard")
+              (scan-public-thms-loop code ne n nil pub n-pub))))
+         ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91))
+          (scan-public-thms-loop code (skip-attr code (fx+ i 2) n (list 93)) n saw-priv pub n-pub))
+         (t
+          (bind ((cp i64) (clen i64))
+            (decode-utf8 code i n)
+            (if (not (lean-id-first? cp))
+              (scan-public-thms-loop code (fx+ i clen) n nil pub n-pub)
+              (let* ((e (scan-word-end code (fx+ i clen) n))
+                     (tok (sub code i e))
+                     (after-dot (and (fx> i 0) (fx= (byte code (fx- i 1)) 46))))
+                (cond
+                  ((and after-dot (or (equal tok "private") (equal tok "theorem") (keep-mod-tok? tok)))
+                   (values nil (make-map) 0 "keyword after '.' not supported by catalog guard"))
+                  ((equal tok "private") (scan-public-thms-loop code e n t pub n-pub))
+                  ((keep-mod-tok? tok) (scan-public-thms-loop code e n saw-priv pub n-pub))
+                  ((and (equal tok "theorem") (or (fx>= e n) (ws-any? (byte code e))))
+                   (let* ((ns (skip-ws-any code e n))
+                          (ne (scan-decl-name-end code ns n))
+                          (nm (if (fx> ne ns) (sub code ns ne) "")))
+                     (cond
+                       ((and (fx< ns n) (fx= (byte code ns) 39))
+                        (values nil (make-map) 0 "char literal outside comments not supported by catalog guard"))
+                       (saw-priv (scan-public-thms-loop code ne n nil pub n-pub))
+                       ((fx= (len nm) 0) (values nil (make-map) 0 "malformed public theorem declaration in proof file"))
+                       ((not (null (get pub nm)))
+                        (values nil (make-map) 0 (cat "duplicate public theorem in proof file: " nm)))
+                       (t (scan-public-thms-loop code ne n nil (put pub nm t) (fx+ n-pub 1))))))
+                  (t (scan-public-thms-loop code e n nil pub n-pub))))))))))))
+
+;; Collect all public theorem declarations across raw Lean proof text in two strictly O(N) passes.
+(def- collect-public-thms ((raw str)) -> (values bool (map str bool) i64 str)
+  (bind ((ok bool) (code str) (err str))
+    (strip-comments-loop raw 0 (len raw) 0 (strbuf-new (len raw)))
+    (if (not ok)
+      (values nil (make-map) 0 err)
+      (scan-public-thms-loop code 0 (len code) nil (make-map) 0))))
+
+;; Single-pass O(m) catalog scan checking unique mutant IDs, public-theorem membership, and covered count.
+(def- validate-catalog-loop ((ms (list vm/MutantSpec)) (pub-thms (map str bool))
+                             (seen-ids (map str bool)) (cov (map str bool)) (n-cov i64)) -> (values bool i64 str)
+  (if (null ms)
+    (values t n-cov "")
+    (let* ((m (car ms))
+           (id (vm/MutantSpec-id m))
+           (thm (vm/MutantSpec-target-thm m)))
+      (cond
+        ((not (null (get seen-ids id)))
+         (values nil n-cov (cat "duplicate mutant id: " id)))
+        ((null (get pub-thms thm))
+         (values nil n-cov (cat "target theorem not public in proof file: " thm)))
+        (t
+         (let ((already (not (null (get cov thm)))))
+           (validate-catalog-loop (cdr ms) pub-thms (put seen-ids id t)
+                                  (if already cov (put cov thm t))
+                                  (if already n-cov (fx+ n-cov 1)))))))))
+
+;; Pure fail-closed validation: 100 unique mutant IDs covering exact set of 23 public theorems.
+(def- validate-catalog-pure ((ms (list vm/MutantSpec)) (pub-thms (map str bool)) (n-pub i64)) -> (pair bool str)
+  (cond
+    ((not (fx= (len ms) 100))
+     (cons nil (cat "expected 100 mutants, found " (str (len ms)))))
+    ((not (fx= n-pub 23))
+     (cons nil (cat "expected 23 public theorems in proof file, found " (str n-pub))))
+    (t
+     (bind ((ok bool) (n-cov i64) (err str))
+       (validate-catalog-loop ms pub-thms (make-map) (make-map) 0)
+       (cond
+         ((not ok) (cons nil err))
+         ((not (fx= n-cov n-pub))
+          (cons nil (cat "expected " (str n-pub) " covered public theorems, found " (str n-cov))))
+         (t (cons t "")))))))
+
+;; Build a 100-mutant copy with target theorem `old-thm` replaced by `new-thm`.
+(def- swap-target-thm ((ms (list vm/MutantSpec)) (old-thm str) (new-thm str)
+                       (acc (list vm/MutantSpec))) -> (list vm/MutantSpec)
+  (if (null ms)
+    (reverse acc)
+    (let* ((m (car ms))
+           (m1 (if (equal (vm/MutantSpec-target-thm m) old-thm)
+                 (vm/make-MutantSpec (vm/MutantSpec-id m) new-thm (vm/MutantSpec-edits m)
+                                     (vm/MutantSpec-roots m) (vm/MutantSpec-oracle m) (vm/MutantSpec-refute m))
+                 m)))
+      (swap-target-thm (cdr ms) old-thm new-thm (cons m1 acc)))))
+
+;; Build a 2-byte UTF-8 string from byte values (keeps source file 100% ASCII).
+(def- utf8-2 ((b0 i64) (b1 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
+
+;; Build a 3-byte UTF-8 string from byte values (keeps source file 100% ASCII).
+(def- utf8-3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+;; Pure scanner regression self-check covering Unicode ids, numeric literals, mid-token comments, `..theorem`, quotes, and @[...].
+(def- scanner-selfcheck? () -> bool
+  (let* ((ae (utf8-2 195 164))
+         (am (utf8-2 196 128))
+         (alpha (utf8-2 206 177))
+         (subj (utf8-3 226 177 188))
+         (sample (cat "/- \"quote in comment\" -/\ndef " ae "theorem := 1\ndef x" am "theorem := 2\n"
+                      "def " alpha "theorem := 1\ndef x" subj "theorem := 1\n"
+                      "def z := 0x1f + 0b10 + 0o77 + 123\ntheorem t1 : True := trivial\n"
+                      "private@[simp /- ] -/]theorem t2 : True := trivial\n")))
+    (bind ((ok1 bool) (pub1 (map str bool)) (n1 i64) (_e1 str))
+      (collect-public-thms sample)
+      (bind ((ok2 bool) (_p2 (map str bool)) (_n2 i64) (_e2 str))
+        (collect-public-thms "'a'theorem hid : True := trivial")
+        (bind ((ok3 bool) (_p3 (map str bool)) (_n3 i64) (_e3 str))
+          (collect-public-thms "1theorem hid : True := trivial")
+          (bind ((ok4 bool) (_p4 (map str bool)) (_n4 i64) (_e4 str))
+            (collect-public-thms "@[simp ([)] ] private theorem bad : True := trivial")
+            (bind ((ok5 bool) (_p5 (map str bool)) (_n5 i64) (_e5 str))
+              (collect-public-thms "def T := {x : Int //-x = 0}")
+              (bind ((ok6 bool) (_p6 (map str bool)) (_n6 i64) (_e6 str))
+                (collect-public-thms "example : 1 = 1 := Eq.refl ..theorem hid : True := trivial")
+                (bind ((ok7 bool) (_p7 (map str bool)) (_n7 i64) (_e7 str))
+                  (collect-public-thms "def Foo.private : Nat := 1\ndef useIt : Nat := Foo.private\ntheorem hiddenDot : True := trivial")
+                  (bind ((ok8 bool) (_p8 (map str bool)) (_n8 i64) (_e8 str))
+                    (collect-public-thms "inductive Foo where | a\ndef Foo.private : Foo := Foo.a\ndef useIt : Foo := .private\ntheorem hiddenLead : True := trivial")
+                    (and ok1 (fx= n1 1) (not (null (get pub1 "t1")))
+                         (not ok2) (not ok3) (not ok4) (not ok5)
+                         (not ok6) (not ok7) (not ok8))))))))))))
+
+;; Pure self-check asserting validate-catalog-pure rejects 22-of-23 drops, non-public targets, and passes scanner regressions.
+(def- catalog-guard-selfcheck? ((ms (list vm/MutantSpec)) (pub-thms (map str bool)) (n-pub i64)) -> bool
+  (let* ((ms-drop (swap-target-thm ms "witness_minimal_empty_32b_stream" "xz_flags_and_bounds_exact_universal" nil))
+         (ms-bogus (swap-target-thm ms "witness_minimal_empty_32b_stream" "meta_fail_len" nil))
+         (r-drop (validate-catalog-pure ms-drop pub-thms n-pub))
+         (r-bogus (validate-catalog-pure ms-bogus pub-thms n-pub)))
+    (and (not (car r-drop)) (not (car r-bogus)) (scanner-selfcheck?))))
+
+;; Load public theorem names from proof-file and enforce full 100-mutant / 23-public-theorem coverage + self-check.
+(def- check-catalog-coverage ((ms (list vm/MutantSpec)) (proof-file str)) -> i64 (!io !fs-ro !try)
+  (let ((raw (sh/read-file-or proof-file "")))
+    (if (fx= (len raw) 0)
+      (progn (print-err (cat "[FAIL] xz mutants: proof file unreadable or empty: " proof-file)) 1)
+      (bind ((idx-ok bool) (pub-thms (map str bool)) (n-pub i64) (idx-err str))
+        (collect-public-thms raw)
+        (if (not idx-ok)
+          (progn (print-err (cat "[FAIL] xz mutants: " idx-err)) 1)
+          (let ((res (validate-catalog-pure ms pub-thms n-pub)))
+            (cond
+              ((not (car res))
+               (progn (print-err (cat "[FAIL] xz mutants: " (cdr res))) 1))
+              ((not (catalog-guard-selfcheck? ms pub-thms n-pub))
+               (progn (print-err "[FAIL] xz mutants: catalog coverage self-check failed") 1))
+              (t 0))))))))
+
+;; Parse a strict full-string ASCII decimal integer (saturating > 16 to 17), or -1 on empty/non-digit input.
+(def- parse-strict-jobs ((text str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len text))
+    (if (fx> (len text) 0) acc -1)
+    (let ((c (byte text i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+          (parse-strict-jobs text (fx+ i 1) (if (fx> nxt 16) 17 nxt)))
+        -1))))
+
+;; Read optional non-negative integer worker count from env var key (clamped to [1, 16]), else fallback.
+(def- env-default-jobs ((key str) (fallback i64)) -> i64 !exec
+  (let* ((ev (sh/getenv-or key ""))
+         (n (parse-strict-jobs ev 0 0)))
+    (if (fx>= n 0)
+      (cond
+        ((fx< n 1) 1)
+        ((fx> n 16) 16)
+        (t n))
+      fallback)))
+
+;; Peel suite-specific fuzz flags (`--fuzz-only`, `--mutants-only`, `--fuzz-iters <N>`) from CLI args.
+(def- split-fuzz-args ((args (list str)) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64)
+                       (vm-rev (list str))) -> (values bool bool bool i64 (list str) str)
+  (if (null args)
+    (cond
+      ((and fuzz-only mutants-only)
+       (values nil nil nil fuzz-iters nil "cannot combine --fuzz-only and --mutants-only"))
+      ((and (not mutants-only) (fx< fuzz-iters 5))
+       (values nil nil nil fuzz-iters nil "--fuzz-iters must be >= 5 when fuzzing runs"))
+      (t (values t fuzz-only mutants-only fuzz-iters (reverse vm-rev) "")))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--fuzz-only") (split-fuzz-args (cdr args) t mutants-only fuzz-iters vm-rev))
+        ((equal a "--mutants-only") (split-fuzz-args (cdr args) fuzz-only t fuzz-iters vm-rev))
+        ((equal a "--fuzz-iters")
+         (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
+           (values nil nil nil fuzz-iters nil "missing value after --fuzz-iters")
+           (let* ((raw (cadr args))
+                  (n (vm/parse-uint-token raw 0)))
+             (if (or (fx< n 0) (not (equal (str n) raw)))
+               (values nil nil nil fuzz-iters nil (cat "invalid --fuzz-iters value: " raw))
+               (split-fuzz-args (cddr args) fuzz-only mutants-only n vm-rev)))))
+        ((or (equal a "--lean") (equal a "--jobs") (equal a "--only"))
+         (if (null (cdr args))
+           (values nil nil nil fuzz-iters nil (cat "missing value after " a))
+           (let ((v (cadr args)))
+             (if (or (fx= (len v) 0) (and (fx>= (len v) 2) (equal (substring v 0 2) "--")))
+               (values nil nil nil fuzz-iters nil (cat "missing value after " a))
+               (split-fuzz-args (cddr args) fuzz-only mutants-only fuzz-iters (cons v (cons a vm-rev)))))))
+        (t (split-fuzz-args (cdr args) fuzz-only mutants-only fuzz-iters (cons a vm-rev)))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--only <ids>] [--json] [--quiet] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (bind ((fok bool) (fuzz-only bool) (mutants-only bool) (fuzz-iters i64) (vm-args (list str)) (ferr str))
+    (split-fuzz-args (cdr (sys-argv)) nil nil 500000 nil)
+    (if (not fok)
+      (progn (print-err (cat "[FAIL] xz mutants: " ferr)) 2)
+      (bind ((ok bool) (opts vm/RunOpts) (err str))
+        (vm/parse-cli-opts vm-args (env-default-jobs "XZ_MUTANT_JOBS" 8))
+        (cond
+          ((not ok) (progn (print-err (cat "[FAIL] xz mutants: " err)) 2))
+          ((and fuzz-only (not (null (vm/RunOpts-only-ids opts))))
+           (progn (print-err "[FAIL] xz mutants: cannot combine --fuzz-only and --only") 2))
+          (fuzz-only
+           (let ((fuzz-rc (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts))))
+             (if (vm/RunOpts-json-out opts)
+               (progn
+                 (print (cat "{\"suite\":\"xz_checked\",\"mode\":\"fuzz_only\",\"fuzz_iters\":"
+                             (str fuzz-iters) ",\"status\":\""
+                             (if (fx= fuzz-rc 0) "pass" "fail") "\"}"))
+                 fuzz-rc)
+               fuzz-rc)))
+          (t
+           (let* ((ms (xz-mutants))
+                  (proof-file "bench/verify/xz_checked/XzCheckedProof.lean")
+                  (cat-rc (check-catalog-coverage ms proof-file)))
+             (if (not (fx= cat-rc 0))
+               cat-rc
+               (let ((suite (vm/make-MutantSuite
+                              "xz_checked" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/xz_checked.aln"
+                              nil "bench/verify/xz_checked/xz_roots.txt" "XzCheckedExtracted" ""
+                              "XzCheckedExtracted" proof-file ""
+                              (list "--no-macro-cache") (list "--import-prelude")
+                              (list "-DwarningAsError=true") ms)))
+                 (bind ((sel-ok bool) (_sel (list vm/MutantSpec)) (_serr str))
+                   (vm/filter-mutants ms (vm/RunOpts-only-ids opts))
+                   (if (not sel-ok)
+                     (vm/print-report (vm/run-mutant-suite suite opts) opts)
+                     (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters (vm/RunOpts-json-out opts)))))
+                       (if (not (fx= fuzz-rc 0))
+                         fuzz-rc
+                         (vm/print-report (vm/run-mutant-suite suite opts) opts))))))))))))))
