@@ -1330,13 +1330,16 @@ build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 .PHONY: alien-dev test-dev-studio
-alien-dev: build/alien-dev
-DEV_STUDIO_DEPS := tools/alien_dev.aln $(wildcard lib/*.aln lib/devtools/*.aln lib/touch/*.aln lib/game/*.aln lib/browser/*.aln lib/db_mobile/*.aln lib/ml/*.aln) build/alien build/alien-compiler
-build/alien-dev: $(DEV_STUDIO_DEPS)
-	build/alien --acr -O2 --lib-dir lib --file tools/alien_dev.aln --out-elf $@
+alien-dev: build/alien-dev build/alien-dev-daemon
+DEV_STUDIO_DEPS := tools/alien_dev.aln tools/alien_dev_daemon.aln tools/dev_studio_shell.aln $(wildcard lib/*.aln lib/devtools/*.aln lib/touch/*.aln lib/game/*.aln lib/browser/*.aln lib/db_mobile/*.aln lib/ml/*.aln) build/alien build/alien-compiler
+build/alien-dev-daemon: $(DEV_STUDIO_DEPS)
+	build/alien --acr -O2 --lib-dir lib --file tools/alien_dev_daemon.aln --out-elf $@
+build/alien-dev: $(DEV_STUDIO_DEPS) build/alien-dev-daemon
+	build/alien -O2 --lib-dir lib --file tools/alien_dev.aln --out-elf $@
 
-test-dev-studio: build/alien build/alien-run build/alien-dev
+test-dev-studio: build/alien build/alien-run build/alien-dev build/alien-dev-daemon
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/dev_studio_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/dev_studio_phase2_test.aln
 
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
