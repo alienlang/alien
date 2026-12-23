@@ -844,7 +844,7 @@
                          (u i64) (base-b i64) (dst i64) (dst-lim i64)) -> !i32-vec
     (cond
       ((not (fx= u 0))
-       (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst a) (fx+ dst 1) (fx+ base-b (i64-ctz u)))))
+       (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst (fxand a 1073741823)) (fx+ dst 1) (fxand (fx+ base-b (i64-ctz u)) 1073741823))))
          (bm-or-mask-core m1 srow drow a ru (fxand u (fx- u 1)) base-b (fx+ dst 2) dst-lim)))
       ((fx= ru 0) (i32-vec-set (i32-vec-set m (h-ret2) dst) (h-ret) 0))
       (t
@@ -902,7 +902,7 @@
                          (u i64) (base-b i64) (dst i64) (dst-lim i64)) -> !i32-vec
     (cond
       ((not (fx= u 0))
-       (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst a) (fx+ dst 1) (fx+ base-b (i64-ctz u)))))
+       (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst (fxand a 1073741823)) (fx+ dst 1) (fxand (fx+ base-b (i64-ctz u)) 1073741823))))
          (bm-or-full-core m1 srow drow a pos stride (fxand u (fx- u 1)) base-b (fx+ dst 2) dst-lim)))
       ((fx>= pos stride) (i32-vec-set (i32-vec-set m (h-ret2) dst) (h-ret) pos))
       (t
@@ -1711,7 +1711,7 @@
                   ((m1 !i32-vec)
                    (if (fx= kc 0)
                      (i32-vec-set (i32-vec-set m cp 1) (fx+ aux (fx+ (fxshl kdom 1) nact)) kval)
-                     (i32-vec-set m cp (fx+ kc 1))))
+                     (i32-vec-set m cp (fxand (fx+ kc 1) 1073741823))))
                   (wi (fxshr b 5))
                   (wp (fx+ dbm (fx+ (fx* kval stride) wi)))
                   (w (i32-vec-ref m1 wp))
@@ -1721,7 +1721,7 @@
                      (let* ((mp (fx+ aux (fx+ kdom kval)))
                             (wm (i32-vec-ref m2 mp))
                             (bit (fxshl 1 wi)))
-                       (if (fx= (fxand wm bit) 0) (i32-vec-set m2 mp (fxor wm bit)) m2))
+                       (if (fx= (fxand wm bit) 0) (i32-vec-set m2 mp (fxand (fxor wm bit) 1073741823)) m2))
                      m2)))
              (ba-pack-fast-core m3 (fx+ r0 1) end0 tups0 flags meta dbm aux kdom stride
                (if (fx= kc 0) (fx+ nact 1) nact))))))))
@@ -1800,47 +1800,50 @@
         (let ((bw--rw (bm-diff-scan4-core ,m ,srow ,drow ,stride)))
           (if (fx= bw--rw 0) ,m (bm-or-full-emit! ,m ,hd ,srow ,drow ,a (fx- ,stride bw--rw) ,stride))))))
 
-  ;; Fused transpose-bitmatrix row+bit walker (0 per-word function calls, sorted ascending a order).
+  ;; Fused transpose-bitmatrix row+bit walker (0 per-word calls; checks h-err only after an actual emit!).
   (def- ba-tbm-row ((m !i32-vec) (trow i64) (w i64) (u i64) (hd i64) (h-bm i64) (stride i64)
                     (srow i64) (wm i64) (mode i64)) -> !i32-vec
-    (cond
-      ((not (fx= (i32-vec-ref m (h-err)) 0)) m)
-      ((not (fx= u 0))
-       (let* ((a (fx+ (fxshl w 5) (i64-ctz u)))
-              (drow (fx+ h-bm (fx* a stride)))
-              ((m1 !i32-vec) (ba-row-or-one m hd srow drow a stride wm mode)))
-         (ba-tbm-row m1 trow w (fxand u (fx- u 1)) hd h-bm stride srow wm mode)))
-      (t
-       (let ((nw (fx+ w 1)))
-         (if (fx>= nw stride)
-           m
-           (let ((nu (fxand (i32-vec-ref m (fx+ trow nw)) 4294967295)))
-             (ba-tbm-row m trow nw nu hd h-bm stride srow wm mode)))))))
+    (if (not (fx= u 0))
+      (let* ((a (fx+ (fxshl w 5) (i64-ctz u))) (drow (fx+ h-bm (fx* a stride))) (nu (fxand u (fx- u 1))))
+        (cond
+          ((fx= mode 0)
+           (let ((bw (i64-ctz wm)))
+             (if (fx= (fxand (i32-vec-ref m (fx+ srow bw)) (fxxor (i32-vec-ref m (fx+ drow bw)) -1)) 0)
+               (ba-tbm-row m trow w nu hd h-bm stride srow wm mode)
+               (let (((m1 !i32-vec) (bm-or-mask-emit! m hd srow drow a wm)))
+                 (if (fx= (i32-vec-ref m1 (h-err)) 0) (ba-tbm-row m1 trow w nu hd h-bm stride srow wm mode) m1)))))
+          ((fx= mode 1)
+           (let ((ru (bm-mask-scan-core m srow drow wm)))
+             (if (fx= ru 0)
+               (ba-tbm-row m trow w nu hd h-bm stride srow wm mode)
+               (let (((m1 !i32-vec) (bm-or-mask-emit! m hd srow drow a ru)))
+                 (if (fx= (i32-vec-ref m1 (h-err)) 0) (ba-tbm-row m1 trow w nu hd h-bm stride srow wm mode) m1)))))
+          (t
+           (let ((rw (bm-diff-scan4-core m srow drow stride)))
+             (if (fx= rw 0)
+               (ba-tbm-row m trow w nu hd h-bm stride srow wm mode)
+               (let (((m1 !i32-vec) (bm-or-full-emit! m hd srow drow a (fx- stride rw) stride)))
+                 (if (fx= (i32-vec-ref m1 (h-err)) 0) (ba-tbm-row m1 trow w nu hd h-bm stride srow wm mode) m1)))))))
+      (let ((nw (fx+ w 1)))
+        (if (fx>= nw stride) m
+          (let ((nu (fxand (i32-vec-ref m (fx+ trow nw)) 4294967295)))
+            (ba-tbm-row m trow nw nu hd h-bm stride srow wm mode))))))
 
   ;; Regime 2 TBM Pass 2 outer loop over active keys [ai..nact); writes done ai to m[h-ret].
   (def- ba-run-tbm-core ((m !i32-vec) (ai i64) (nact i64) (aux i64) (kdom i64) (tbm i64) (tdeg i64)
                          (dbm i64) (hd i64) (h-bm i64) (stride i64) (rem i64)) -> !i32-vec
-    (cond
-      ((or (fx>= ai nact) (not (fx= (i32-vec-ref m (h-err)) 0)))
-       (i32-vec-set (i32-vec-set m (h-steps) rem) (h-ret) ai))
-      (t
-       (let* ((kval (i32-vec-ref m (fx+ aux (fx+ (fxshl kdom 1) ai))))
-              (deg (i32-vec-ref m (fx+ tdeg kval)))
-              (kc (i32-vec-ref m (fx+ aux kval)))
-              (cost (fx* deg kc)))
-         (if (fx< rem cost)
-           (i32-vec-set (i32-vec-set m (h-steps) rem) (h-ret) ai)
-           (let* ((srow (fx+ dbm (fx* kval stride)))
-                  (wm (i32-vec-ref m (fx+ aux (fx+ kdom kval))))
-                  (mode
-                    (cond
-                      ((and (fx<= stride 30) (fx= (fxand wm (fx- wm 1)) 0)) 0)
-                      ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 2))) 1)
-                      (t 2)))
-                  (trow (fx+ tbm (fx* kval stride)))
-                  (u0 (fxand (i32-vec-ref m trow) 4294967295))
-                  ((m1 !i32-vec) (ba-tbm-row m trow 0 u0 hd h-bm stride srow wm mode)))
-             (ba-run-tbm-core m1 (fx+ ai 1) nact aux kdom tbm tdeg dbm hd h-bm stride (fx- rem cost))))))))
+    (if (or (fx>= ai nact) (not (fx= (i32-vec-ref m (h-err)) 0)))
+      (i32-vec-set (i32-vec-set m (h-steps) rem) (h-ret) ai)
+      (let* ((kval (i32-vec-ref m (fx+ aux (fx+ (fxshl kdom 1) ai)))) (deg (i32-vec-ref m (fx+ tdeg kval)))
+             (kc (i32-vec-ref m (fx+ aux kval))) (cost (fx* deg kc)))
+        (if (fx< rem cost)
+          (i32-vec-set (i32-vec-set m (h-steps) rem) (h-ret) ai)
+          (let* ((srow (fx+ dbm (fx* kval stride))) (wm (i32-vec-ref m (fx+ aux (fx+ kdom kval))))
+                 (mode (cond ((and (fx<= stride 30) (fx= (fxand wm (fx- wm 1)) 0)) 0)
+                             ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 2))) 1) (t 2)))
+                 (trow (fx+ tbm (fx* kval stride))) (u0 (fxand (i32-vec-ref m trow) 4294967295))
+                 ((m1 !i32-vec) (ba-tbm-row m trow 0 u0 hd h-bm stride srow wm mode)))
+            (ba-run-tbm-core m1 (fx+ ai 1) nact aux kdom tbm tdeg dbm hd h-bm stride (fx- rem cost)))))))
 
   ;; Exported wrapper for Regime 2 TBM Pass 2 runner.
   (def ba-run-tbm ((m !i32-vec) (nact i64) (aux i64) (kdom i64) (tbm i64) (tdeg i64)
@@ -1848,25 +1851,19 @@
     (ba-run-tbm-core m 0 nact aux kdom tbm tdeg dbm hd h-bm stride rem))
 
   ;; Tight CSR inner loop for one active key in Regime 2 Pass 2.
-  (def- ba-csr-key ((m !i32-vec) (p i64) (pe i64) (hd i64) (h-bm i64) (stride i64)
-                    (srow i64) (wm i64) (mode i64)) -> !i32-vec
-    (if (or (fx>= p pe) (not (fx= (i32-vec-ref m (h-err)) 0)))
-      m
-      (let* ((a (i32-vec-ref m p))
-             (drow (fx+ h-bm (fx* a stride)))
+  (def- ba-csr-key ((m !i32-vec) (p i64) (pe i64) (hd i64) (h-bm i64) (stride i64) (srow i64) (wm i64) (mode i64)) -> !i32-vec
+    (if (or (fx>= p pe) (not (fx= (i32-vec-ref m (h-err)) 0))) m
+      (let* ((a (i32-vec-ref m p)) (drow (fx+ h-bm (fx* a stride)))
              ((m1 !i32-vec) (ba-row-or-one m hd srow drow a stride wm mode)))
         (ba-csr-key m1 (fx+ p 1) pe hd h-bm stride srow wm mode))))
 
   ;; Checked CSR inner loop when remaining step budget < deg * kc.
-  (def- ba-csr-key-chk ((m !i32-vec) (p i64) (pe i64) (hd i64) (h-bm i64) (stride i64)
-                       (srow i64) (kc i64) (rem i64)) -> !i32-vec
+  (def- ba-csr-key-chk ((m !i32-vec) (p i64) (pe i64) (hd i64) (h-bm i64) (stride i64) (srow i64) (kc i64) (rem i64)) -> !i32-vec
     (cond
       ((or (fx>= p pe) (not (fx= (i32-vec-ref m (h-err)) 0))) (i32-vec-set m (h-steps) rem))
       ((fx< (fx- rem kc) 0) (i32-vec-set (i32-vec-set m (h-steps) 0) (h-err) (err-max-steps)))
       (t
-       (let* ((a (i32-vec-ref m p))
-              (drow (fx+ h-bm (fx* a stride)))
-              (rw (bm-diff-scan4-core m srow drow stride))
+       (let* ((a (i32-vec-ref m p)) (drow (fx+ h-bm (fx* a stride))) (rw (bm-diff-scan4-core m srow drow stride))
               ((m1 !i32-vec) (if (fx= rw 0) m (bm-or-full-emit! m hd srow drow a (fx- stride rw) stride))))
          (ba-csr-key-chk m1 (fx+ p 1) pe hd h-bm stride srow kc (fx- rem kc))))))
 
