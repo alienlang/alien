@@ -1609,9 +1609,9 @@
 ;; preferences of xa-air-ra-a64-hint-kind, 2 for x86-64 commutative ALU ops, 3 for x86-64 l.mul, else 0.
 (def- xa-air-ra-op-hint-kind (op x64-p one-use-p)
   (let ((n (len op)))
-    (if (or (fx< n 4) (not (fx= (char-code-at op 0) 108)) (not (fx= (char-code-at op 1) 46)))
+    (if (or (fx< n 4) (not (fx= (byte op 0) 108)) (not (fx= (byte op 1) 46)))
       0
-      (let ((c (char-code-at op 2)))
+      (let ((c (byte op 2)))
         (case c
           (118 (if (and one-use-p (fx>= n 10) (or (equal op "l.val.bits") (equal op "l.val.from.i64"))) 4 0))
           (102 (cond
@@ -1641,7 +1641,7 @@
 ;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
 (def xa-air-ra-copy-op-p (op)
   (and (fx>= (len op) 10)
-       (fx= (char-code-at op 0) 108)
+       (fx= (byte op 0) 108)
        (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits")
            (equal op "l.val.from.i64") (equal op "l.fix.word.t0"))))
 
@@ -2898,7 +2898,7 @@
         (let* ((nm (car e)) (r (cdr e))
                (p1 (xa-air-ipa-lr-merge-len-d (nth 0 r) plen dirty)) (p4 (xa-air-ipa-lr-merge-rng-d (nth 3 r) prng (cdr p1)))
                (bl0 (let ((m (get bl-by nm))) (if (null m) (map) m))) (br0 (let ((m (get br-by nm))) (if (null m) (map) m)))
-               (bl-c (not (equal (nth 2 r) bl0))) (br-c (not (equal (nth 4 r) br0)))
+               (bl-c (and (not (eq (nth 2 r) bl0)) (not (equal (nth 2 r) bl0)))) (br-c (and (not (eq (nth 4 r) br0)) (not (equal (nth 4 r) br0))))
                (orl (get rlen nm)) (nrl (if (has (nth 1 r) nm) (xa-air-ipa-lr-len-meet orl (get (nth 1 r) nm)) orl)) (rl-c (not (equal orl nrl)))
                (orr (get rrng nm)) (nrr (xa-air-ipa-lr-rng-join orr (get (nth 5 r) nm) nil)) (rr-c (not (equal orr nrr)))
                (d1 (if (or bl-c br-c) (put (cdr p4) nm t) (cdr p4)))
@@ -2951,32 +2951,23 @@
 ;; Incremental dirty-set Cousot narrowing (O(|dirty|) sparse / O(|F|) dense + O(deg) affected incoming edges).
 (def- xa-air-ipa-lr-narrow-inc (fns pris cands lpres plen rlen bl-by prng br-by rrng cg pr-cache dirty (rem i64))
   (cond
-    ((or (fx<= rem 0) (and (not (null pr-cache)) (fx= (map-len dirty) 0)))
+    ((or (fx<= rem 0) (and (not (null pr-cache)) (fx= (map-len dirty) 0))
+         (and (null pr-cache) (fx= (map-len prng) 0) (fx= (map-len br-by) 0) (fx= (map-len rrng) 0)))
      (list plen rlen (xa-air-ipa-lr-flat-by bl-by) prng (xa-air-ipa-lr-flat-by br-by) rrng))
     (t
      (let* ((init-p (null pr-cache)) (rev (nth 1 cg)) (fnp (nth 2 cg))
-            (dfns (if init-p fns (xa-air-ipa-lr-dirty-fns fns dirty (nth 3 cg) (nth 4 cg) nil)))
+            (dfns (if init-p (xa-air-ipa-lr-nrw-init-fns fns br-by rrng (xa-air-ipa-lr-add-key-fns prng (map)) (nth 0 cg) nil)
+                    (xa-air-ipa-lr-dirty-fns fns dirty (nth 3 cg) (nth 4 cg) nil)))
             (sh (list pris cands lpres plen rlen bl-by prng br-by rrng t))
-            (rv (if (fx>= (xa-list-len dfns) 8)
-                  (pmap-vec xa-air-ipa-lr-inc-one (xa-air-ipa-lr-round-mk dfns sh nil))
-                  (xa-air-ipa-lr-inc-seq dfns sh nil)))
+            (rv (if (fx>= (xa-list-len dfns) 8) (pmap-vec xa-air-ipa-lr-inc-one (xa-air-ipa-lr-round-mk dfns sh nil)) (xa-air-ipa-lr-inc-seq dfns sh nil)))
             (mg (xa-air-ipa-lr-nrw-merge rv 0 (vec-len rv) (if init-p (map) pr-cache) br-by rrng (map) (map) rev (map) init-p)))
        (if (null mg) (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (map) (map) (map))
          (let* ((pc1 (nth 0 mg)) (br1 (nth 1 mg)) (rr1 (nth 2 mg)) (d0 (nth 5 mg))
                 (pr-res (if init-p
                           (let ((p1 (xa-air-ipa-lr-narrow-inter-fold prng (nth 3 mg))))
                             (if (null p1) nil
-                              (cons p1 (map-fold (lambda (d k ov)
-                                                   (if (equal ov (get p1 k)) d
-                                                     (let ((fnm (xa-air-ipa-lr-key-fn k))) (if (null fnm) d (put d fnm t)))))
-                                         d0 prng))))
-                          (map-fold (lambda (st tgt _v)
-                                      (if (null st) nil
-                                        (let ((np (get fnp tgt)))
-                                          (if (numberp np)
-                                            (xa-air-ipa-lr-narrow-tgt tgt 0 np (cons tgt (get rev tgt)) pc1 (car st) (cdr st))
-                                            st))))
-                            (cons prng d0) (nth 4 mg)))))
+                              (cons p1 (map-fold (lambda (d k ov) (if (equal ov (get p1 k)) d (let ((fnm (xa-air-ipa-lr-key-fn k))) (if (null fnm) d (put d fnm t))))) d0 prng))))
+                          (map-fold (lambda (st tgt _v) (if (null st) nil (let ((np (get fnp tgt))) (if (numberp np) (xa-air-ipa-lr-narrow-tgt tgt 0 np (cons tgt (get rev tgt)) pc1 (car st) (cdr st)) st)))) (cons prng d0) (nth 4 mg)))))
            (cond ((null pr-res) (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (map) (map) (map)))
                  ((fx= (map-len (cdr pr-res)) 0)
                   (list plen rlen (xa-air-ipa-lr-flat-by bl-by) (car pr-res) (xa-air-ipa-lr-flat-by br1) rr1))

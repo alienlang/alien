@@ -308,7 +308,7 @@
          (xis-uses (cdr xis-sp))
          (mod-data (xa-air-mod-data hmod))
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
-         (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
+         (fn-lbl-map0 (map-fold (lambda (m k v) (put m k v)) fn-lbl-map-ext fn-lbl-map-loc))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil nil nil (xa-cmod-rmv-opt-prof mod1ty)))
          (lmod (if acr-mode (xa-xao-acr-rewrite-lmod lmod0 mod1ty ext-sigs preempt-p) lmod0))
@@ -2842,82 +2842,113 @@
     (cons (xa-air-pwf-mask-f64-stencils pfns (xa-air-pwf-seed-set seeds (map)) (car kd-ctx))
           (cdr kd-ctx))))
 
-;; Zero-alloc O(B) check: true when any block in `blocks[b..nb)` carries `"lv-bce-fh"` without `"lv-wfh"`.
-(def- xa-air-r3db-has-fh-p ((blocks vec) (b i64) (nb i64)) -> bool
-  (and (fx< b nb)
-       (let ((at (xa-air-blk-attrs (vec-ref blocks b))))
-         (or (and (xa-air-v-has-attr-p at "lv-bce-fh") (not (xa-air-v-has-attr-p at "lv-wfh")))
-             (xa-air-r3db-has-fh-p blocks (fx+ b 1) nb)))))
+;; Zero-alloc O(B) pre-check: true iff any block `d` matches the exact 2-`br` redundant-BCE dispatch shape targeting `"lv-bce-fh"`.
+(def- xa-air-r3db-has-cand-p ((blocks vec) (d i64) (nb i64) bi) -> bool
+  (if (fx>= d nb) nil
+    (let* ((blk (vec-ref blocks d)) (tm (xa-air-blk-term blk)) (o0 (if (null tm) nil (xa-air-term-op tm)))
+           (tas (if (and (not (null tm)) (or (eq o0 'br) (and (stringp o0) (equal o0 "br"))) (null (xa-air-term-attrs tm))) (xa-air-term-args tm) nil))
+           (r1 (if (and (pairp tas) (pairp (cdr tas)) (pairp (cddr tas)) (null (cdr (cddr tas)))) (nth 1 tas) nil))
+           (r2 (if (null r1) nil (nth 2 tas)))
+           (si (if (and (pairp r1) (eq (car r1) 'blk-ref)) (get bi (nth 1 r1)) nil))
+           (ti (if (and (pairp r2) (eq (car r2) 'blk-ref) (null (nth 2 r2))) (get bi (nth 1 r2)) nil))
+           (tb (if (and (numberp si) (numberp ti) (not (fx= ti d)) (not (fx= si d)) (not (fx= ti si))) (vec-ref blocks ti) nil))
+           (ttm (if (and (not (null tb)) (null (xa-air-blk-params tb)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "lv-wdisp"))) (xa-air-blk-term tb) nil))
+           (to0 (if (null ttm) nil (xa-air-term-op ttm)))
+           (ttas (if (and (not (null ttm)) (or (eq to0 'br) (and (stringp to0) (equal to0 "br"))) (null (xa-air-term-attrs ttm))) (xa-air-term-args ttm) nil))
+           (fr (if (and (pairp ttas) (pairp (cdr ttas)) (pairp (cddr ttas)) (null (cdr (cddr ttas)))) (nth 1 ttas) nil))
+           (sr2 (if (null fr) nil (nth 2 ttas)))
+           (fi (if (and (pairp fr) (eq (car fr) 'blk-ref) (pairp sr2) (eq (car sr2) 'blk-ref)
+                        (equal (nth 1 sr2) (nth 1 r1)) (equal (nth 2 sr2) (nth 2 r1)) (equal (nth 2 fr) (nth 2 r1)))
+                 (get bi (nth 1 fr)) nil))
+           (hit (and (numberp fi) (not (fx= fi si)) (not (fx= fi ti)) (not (fx= fi d))
+                     (let ((fa (xa-air-blk-attrs (vec-ref blocks fi))))
+                       (and (xa-air-v-has-attr-p fa "lv-bce-fh") (not (xa-air-v-has-attr-p fa "lv-wfh")))))))
+      (if hit t (xa-air-r3db-has-cand-p blocks (fx+ d 1) nb bi)))))
 
 ;; Checks `iv[i..n)` for redundant-BCE collapse: `'slow` requires read-only pure non-trapping non-`l.ult` non-SIMD ops; `'fast` forbids `v.*` ops.
 (def- xa-air-r3db-iv-ok-p ((iv vec) (i i64) (n i64) mode) -> bool
   (if (fx>= i n) t
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
+    (let* ((ins (vec-ref iv i)) (o0 (xa-air-inst-op ins)) (op (if (stringp o0) o0 (str o0))))
       (cond
         ((and (fx>= (len op) 2) (fx= (at op 0) 118) (fx= (at op 1) 46)) nil)
         ((eq mode 'fast) (xa-air-r3db-iv-ok-p iv (fx+ i 1) n mode))
         (t (let ((info (xa-air-op-info op)))
              (if (or (null info) (xa-air-v-any-call-op-p op) (equal op "l.ult")
                      (not (fx= (fxand (nth 4 info) 510) 0)) (not (fx= (fxand (nth 5 info) 2031) 0)))
-               nil
-               (xa-air-r3db-iv-ok-p iv (fx+ i 1) n mode))))))))
+               nil (xa-air-r3db-iv-ok-p iv (fx+ i 1) n mode))))))))
 
-;; Add reverse edges `ti -> b` for every target `ti` in `tgs` into predecessor map `preds`.
-(def- xa-air-r3db-add-preds (tgs (b i64) preds)
-  (if (null tgs) preds
-    (let* ((ti (car tgs)) (old (get preds ti)))
-      (xa-air-r3db-add-preds (cdr tgs) b (put preds ti (cons b (if (null old) nil old)))))))
-
-;; Single O(V + E + I) pass over `blocks[b..nb)` building `(preds bad-slow-wl bad-fast-wl slow-iv-m)`:
-;; `preds` holds reverse edges along `"jump"`/`"br"`/`"switch"`; `bsw`/`bfw` list locally-disallowed blocks per mode;
-;; `siv` records every block whose local instructions and terminator satisfy `'slow` (separate from transitive `bad-slow`).
-(def- xa-air-r3db-prep ((blocks vec) (b i64) (nb i64) bi preds bsw bfw siv)
+;; Dense O(V+E+I) pass filling mutable `!vec` `preds` and `!i64-vec` `siv`, returning `(list preds bsw bfw siv)`.
+(def- xa-air-r3db-prep-v ((blocks vec) (b i64) (nb i64) bi (preds !vec) bsw bfw (siv !i64-vec))
   (if (fx>= b nb) (list preds bsw bfw siv)
-    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
-           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (let ((o0 (xa-air-term-op tm))) (if (stringp o0) o0 (str o0)))))
            (br-p (or (equal top "jump") (equal top "br") (equal top "switch")))
            (ret-p (or (equal top "ret") (equal top "tailcall") (equal top "tailcall.u")))
-           (fok-t (or br-p ret-p (equal top "trap") (equal top "unreachable")))
-           (sok-t (or br-p ret-p))
-           (fok (and fok-t (xa-air-r3db-iv-ok-p iv 0 ni 'fast)))
-           (sok (and fok sok-t (xa-air-r3db-iv-ok-p iv 0 ni 'slow)))
-           (preds1 (if br-p (xa-air-r3db-add-preds (xa-air-r3db-targs (xa-air-term-args tm) bi nil) b preds) preds)))
-      (xa-air-r3db-prep blocks (fx+ b 1) nb bi preds1
-        (if sok bsw (cons b bsw)) (if fok bfw (cons b bfw)) (if sok (put siv b t) siv)))))
+           (fok (and (or br-p ret-p (equal top "trap") (equal top "unreachable")) (xa-air-r3db-iv-ok-p iv 0 ni 'fast)))
+           (sok (and fok (or br-p ret-p) (xa-air-r3db-iv-ok-p iv 0 ni 'slow)))
+           ((p1 !vec) (if br-p (xa-air-opt-add-preds-v b (xa-air-r3db-targs (xa-air-term-args tm) bi nil) preds) preds)))
+      (xa-air-r3db-prep-v blocks (fx+ b 1) nb bi p1 (if sok bsw (cons b bsw)) (if fok bfw (cons b bfw)) (if sok (i64-vec-set siv b 1) siv)))))
 
-;; Reverse-CFG BFS from `wl` over `preds`: returns map of every block that can reach a disallowed block in O(V + E).
+;; Dense reverse-CFG BFS from `wl` over `preds` marking reachable bad blocks in `!i64-vec` `bad`.
+(def- xa-air-r3db-rev-bfs-v (wl (preds vec) (bad !i64-vec)) -> !i64-vec
+  (cond ((null wl) bad) ((not (fx= (i64-vec-ref bad (car wl)) 0)) (xa-air-r3db-rev-bfs-v (cdr wl) preds bad))
+        (t (let* ((b (car wl)) (ps (vec-ref preds b)))
+             (xa-air-r3db-rev-bfs-v (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds (i64-vec-set bad b 1))))))
+
+;; Add reverse edges `ti -> b` for every target `ti` in `tgs` into sparse predecessor map `preds` (Stage-0 / huge-CFG fallback).
+(def- xa-air-r3db-add-preds (tgs (b i64) preds)
+  (if (null tgs) preds
+    (let* ((ti (car tgs)) (old (get preds ti))) (xa-air-r3db-add-preds (cdr tgs) b (put preds ti (cons b (if (null old) nil old)))))))
+
+;; Sparse Stage-0/huge-CFG fallback for `xa-air-r3db-prep-v`.
+(def- xa-air-r3db-prep ((blocks vec) (b i64) (nb i64) bi preds bsw bfw siv)
+  (if (fx>= b nb) (list preds bsw bfw siv)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)) (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (br-p (or (equal top "jump") (equal top "br") (equal top "switch")))
+           (ret-p (or (equal top "ret") (equal top "tailcall") (equal top "tailcall.u")))
+           (fok (and (or br-p ret-p (equal top "trap") (equal top "unreachable")) (xa-air-r3db-iv-ok-p iv 0 ni 'fast)))
+           (sok (and fok (or br-p ret-p) (xa-air-r3db-iv-ok-p iv 0 ni 'slow)))
+           (preds1 (if br-p (xa-air-r3db-add-preds (xa-air-r3db-targs (xa-air-term-args tm) bi nil) b preds) preds)))
+      (xa-air-r3db-prep blocks (fx+ b 1) nb bi preds1 (if sok bsw (cons b bsw)) (if fok bfw (cons b bfw)) (if sok (put siv b t) siv)))))
+
+;; Sparse reverse-CFG BFS from `wl` over map `preds`.
 (def- xa-air-r3db-rev-bfs (wl preds bad)
-  (cond
-    ((null wl) bad)
-    ((has bad (car wl)) (xa-air-r3db-rev-bfs (cdr wl) preds bad))
-    (t (let* ((b (car wl)) (ps (get preds b)))
-         (xa-air-r3db-rev-bfs (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds (put bad b t))))))
+  (cond ((null wl) bad) ((has bad (car wl)) (xa-air-r3db-rev-bfs (cdr wl) preds bad))
+        (t (let* ((b (car wl)) (ps (get preds b)))
+             (xa-air-r3db-rev-bfs (if (null ps) (cdr wl) (xa-rev-prepend ps (cdr wl))) preds (put bad b t))))))
 
 ;; Collapses redundant BCE-versioning dispatches whose slow fallback loop is already trap-free and `l.ult`-free.
-;; Precomputed `siv` / `bad-slow` / `bad-fast` maps give O(1) local & reachability checks per candidate (O(V + E + I) total).
-(def- xa-air-r3db-scan ((blocks vec) (d i64) (nb i64) bi siv bad-slow bad-fast acc chg)
+;; Supports both dense `i64-vec` tables (`dense-p = t`) and sparse maps (`dense-p = nil`).
+(def- xa-air-r3db-scan ((blocks vec) (d i64) (nb i64) bi siv bad-slow bad-fast dense-p acc chg)
   (if (fx>= d nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
     (let* ((blk (vec-ref blocks d)) (tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm)))
            (r1 (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3) (null (xa-air-term-attrs tm))) (nth 1 tas) nil))
            (r2 (if (null r1) nil (nth 2 tas))) (si (if (and (pairp r1) (eq (car r1) 'blk-ref)) (get bi (nth 1 r1)) nil)) (ti (if (and (pairp r2) (eq (car r2) 'blk-ref) (null (nth 2 r2))) (get bi (nth 1 r2)) nil))
            (tb (if (and (not (null si)) (not (null ti)) (not (fx= ti d)) (not (fx= si d)) (not (fx= ti si))) (vec-ref blocks ti) nil))
-           (ttm (if (and (not (null tb)) (null (xa-air-blk-params tb)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "lv-wdisp")) (has siv ti)) (xa-air-blk-term tb) nil))
+           (siv-ti (and (not (null tb)) (if dense-p (not (fx= (i64-vec-ref siv ti) 0)) (has siv ti))))
+           (ttm (if (and siv-ti (null (xa-air-blk-params tb)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "lv-wdisp"))) (xa-air-blk-term tb) nil))
            (ttas (if (and (not (null ttm)) (equal (str (xa-air-term-op ttm)) "br") (fx= (xa-list-len (xa-air-term-args ttm)) 3) (null (xa-air-term-attrs ttm))) (xa-air-term-args ttm) nil))
            (fr (if (null ttas) nil (nth 1 ttas))) (sr2 (if (null ttas) nil (nth 2 ttas)))
            (fi (if (and (pairp fr) (eq (car fr) 'blk-ref) (pairp sr2) (eq (car sr2) 'blk-ref) (equal (nth 1 sr2) (nth 1 r1)) (equal (nth 2 sr2) (nth 2 r1)) (equal (nth 2 fr) (nth 2 r1))) (get bi (nth 1 fr)) nil))
            (fb (if (and (not (null fi)) (not (fx= fi si)) (not (fx= fi ti)) (not (fx= fi d))) (vec-ref blocks fi) nil))
-           (hit (and (not (null fb)) (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-bce-fh") (not (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-wfh")) (not (has bad-slow si)) (not (has bad-fast fi))))
+           (ok-sf (and (not (null fb)) (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-bce-fh") (not (xa-air-v-has-attr-p (xa-air-blk-attrs fb) "lv-wfh"))))
+           (hit (and ok-sf (if dense-p (and (fx= (i64-vec-ref bad-slow si) 0) (fx= (i64-vec-ref bad-fast fi) 0)) (and (not (has bad-slow si)) (not (has bad-fast fi))))))
            (nbk (if hit (xa-air-mk-blk d (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) (xa-air-mk-term "jump" (list r1) (xa-air-term-src tm) nil) (xa-air-blk-attrs blk)) blk)))
-      (xa-air-r3db-scan blocks (fx+ d 1) nb bi siv bad-slow bad-fast (cons nbk acc) (or chg hit)))))
+      (xa-air-r3db-scan blocks (fx+ d 1) nb bi siv bad-slow bad-fast dense-p (cons nbk acc) (or chg hit)))))
 
-;; Entry helper for `xa-air-opt-r3-drop-dup-bce-fn`: zero-alloc O(B) skip when no `"lv-bce-fh"` exists, else O(V + E + I).
+;; Entry helper for `xa-air-opt-r3-drop-dup-bce-fn`: zero-alloc O(B) candidate check, then dense `!vec`/`!i64-vec` O(V+E+I).
 (def xa-air-r3db-run ((blocks vec) (nb i64) bi)
-  (if (not (xa-air-r3db-has-fh-p blocks 0 nb)) (cons blocks nil)
-    (let* ((pr (xa-air-r3db-prep blocks 0 nb bi (map) nil nil (map)))
-           (preds (nth 0 pr))
-           (bad-slow (xa-air-r3db-rev-bfs (nth 1 pr) preds (map)))
-           (bad-fast (xa-air-r3db-rev-bfs (nth 2 pr) preds (map))))
-      (xa-air-r3db-scan blocks 0 nb bi (nth 3 pr) bad-slow bad-fast nil nil))))
+  (cond
+    ((not (xa-air-r3db-has-cand-p blocks 0 nb bi)) (cons blocks nil))
+    ((and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
+     (let* ((pr (xa-air-r3db-prep-v blocks 0 nb bi (xa-air-mk-vec-fill nb nil) nil nil (i64-vec-make nb 0)))
+            (preds (nth 0 pr)) (bs (xa-air-r3db-rev-bfs-v (nth 1 pr) preds (i64-vec-make nb 0)))
+            (bf (xa-air-r3db-rev-bfs-v (nth 2 pr) preds (i64-vec-make nb 0))))
+       (xa-air-r3db-scan blocks 0 nb bi (nth 3 pr) bs bf t nil nil)))
+    (t (let* ((pr (xa-air-r3db-prep blocks 0 nb bi (map) nil nil (map))) (preds (nth 0 pr))
+              (bs (xa-air-r3db-rev-bfs (nth 1 pr) preds (map))) (bf (xa-air-r3db-rev-bfs (nth 2 pr) preds (map))))
+         (xa-air-r3db-scan blocks 0 nb bi (nth 3 pr) bs bf nil nil nil)))))
 
 ;; Collect direct call/tailcall targets of `fns` whose names are in `sel-m` (excluding `skip-m`, when non-nil) into `acc`.
 (def- xa-air-pwf-sub-add-callees (fns sel-m skip-m acc)

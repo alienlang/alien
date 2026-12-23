@@ -467,19 +467,15 @@
          (tl (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null chk0)) (null chk0)))
          (chk (if (null chk0) (cdr tl) chk0)))
     (xa-compile-air-m4b-cmod-elf-chk (car tl) prof chk)))
-;; Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime.
-(def- xa-air-m4b-jit-bi-name-p (nm)
-  (or (equal nm "xa-jit-call")
-      (equal nm "xa-jit-sandbox")
-      (equal nm "xa-jit-sandbox-stats")
-      (equal nm "xa-jit-sandbox-isolated")))
+;; Fast pointer-equality check for the four JIT/sandbox builtin symbols.
+(def- xa-air-m4b-jit-sym-p (x) -> bool
+  (or (eq x 'xa-jit-call) (eq x 'xa-jit-sandbox) (eq x 'xa-jit-sandbox-stats) (eq x 'xa-jit-sandbox-isolated)))
 ;; Check whether any symbol inside an S-expression binder/pattern tree matches a JIT builtin name.
 (def- xa-air-m4b-sexp-has-jit-bi-p (stk)
-  (if (null stk)
-    nil
+  (if (null stk) nil
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((symbolp x) (if (xa-air-m4b-jit-bi-name-p (str x)) t (xa-air-m4b-sexp-has-jit-bi-p rem)))
+        ((symbolp x) (if (xa-air-m4b-jit-sym-p x) t (xa-air-m4b-sexp-has-jit-bi-p rem)))
         ((pairp x) (xa-air-m4b-sexp-has-jit-bi-p (cons (car x) (cons (cdr x) rem))))
         (t (xa-air-m4b-sexp-has-jit-bi-p rem))))))
 ;; Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`.
@@ -487,8 +483,8 @@
   (cond
     ((null (pairp bnds)) (cons nil stk))
     ((pairp (car bnds))
-     (let ((b (car bnds)))
-       (if (xa-air-m4b-sexp-has-jit-bi-p (list (car b)))
+     (let* ((b (car bnds)) (lhs (car b)))
+       (if (if (symbolp lhs) (xa-air-m4b-jit-sym-p lhs) (and (pairp lhs) (xa-air-m4b-sexp-has-jit-bi-p (list lhs))))
          (cons t nil)
          (xa-air-m4b-scan-let-bnds (cdr bnds) (xa-air-l-rcc-push-all (cdr b) stk)))))
     (t (xa-air-m4b-scan-let-bnds (cdr bnds) stk))))
@@ -528,21 +524,17 @@
             ((eq hd 'cond) (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-cond-cls tl rem) found))
             ((and (eq hd 'case) (pairp tl))
              (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-case-cls (cdr tl) (cons (car tl) rem)) found))
-            (t
-             (let ((hn (str hd)))
-               (cond
-                 ((equal hn "__xa_vec_lit") (xa-air-m4b-expr-jit-scan rem found))
-                 ((and (not (equal hn "xa-jit-call")) (xa-air-m4b-jit-bi-name-p hn))
-                  (xa-air-m4b-expr-jit-scan (xa-air-l-rcc-push-all tl rem) t))
-                 (t (xa-air-m4b-expr-jit-scan (xa-air-l-rcc-push-all tl rem) found)))))))))))
+            ((eq hd '__xa_vec_lit) (xa-air-m4b-expr-jit-scan rem found))
+            ((or (eq hd 'xa-jit-sandbox) (eq hd 'xa-jit-sandbox-stats) (eq hd 'xa-jit-sandbox-isolated))
+             (xa-air-m4b-expr-jit-scan (xa-air-l-rcc-push-all tl rem) t))
+            (t (xa-air-m4b-expr-jit-scan (xa-air-l-rcc-push-all tl rem) found))))))))
 ;; Scan reachable module functions for any unshadowed call to a JIT builtin so full RT linking can overlap user codegen.
 (def- xa-air-m4b-defuns-jit-call-p (names funs)
-  (if (null names)
-    nil
-    (let* ((frec (cdr (xa-sb-get (car names) funs))) (pnames (xa-be-leaf-sp-ty-list (nth 2 frec) nil)))
-      (if (and (not (xa-air-m4b-sexp-has-jit-bi-p pnames)) (xa-air-m4b-expr-jit-scan (nth 3 frec) nil))
-        t
-        (xa-air-m4b-defuns-jit-call-p (cdr names) funs)))))
+  (if (null names) nil
+    (let ((frec (cdr (xa-sb-get (car names) funs))))
+      (if (and (xa-air-m4b-expr-jit-scan (nth 3 frec) nil)
+               (not (xa-air-m4b-sexp-has-jit-bi-p (xa-be-leaf-sp-ty-list (nth 2 frec) nil))))
+        t (xa-air-m4b-defuns-jit-call-p (cdr names) funs)))))
 ;; Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists.
 (def xa-air-m4b-pre-jit-p (cmod0)
   (let ((funs0 (xa-cmod-xcmfuns cmod0)))
@@ -562,34 +554,29 @@
 ;; Check whether an AIR operand list contains an `imm-sym` (including nested `blk-ref`/`sw-arm` args) referencing any
 ;; JIT/sandbox runtime routine, closure, or AIR-H sandbox builtin name.
 (def- xa-air-m4b-ops-jit-p (ops)
-  (if (null ops)
-    nil
+  (if (null ops) nil
     (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
       (cond
-        ((and (eq tg 'imm-sym)
-              (let ((s (str (nth 1 o))))
-                (or (xa-air-m4b-full-runtime-ref-p s)
-                    (equal s "xa-jit-sandbox") (equal s "xa-jit-sandbox-stats")
-                    (equal s "xa-jit-sandbox-isolated"))))
-         t)
-        ((eq tg 'blk-ref) (xa-air-m4b-ops-jit-p (xa-append-fast (nth 2 o) (cdr ops))))
+        ((eq tg 'imm-sym)
+         (let* ((s0 (nth 1 o)) (s (if (stringp s0) s0 (str s0))) (c0 (if (fx> (len s) 0) (char-code-at s 0) 0)))
+           (if (and (or (fx= c0 114) (fx= c0 120))
+                    (or (xa-air-m4b-full-runtime-ref-p s)
+                        (equal s "xa-jit-sandbox") (equal s "xa-jit-sandbox-stats") (equal s "xa-jit-sandbox-isolated")))
+             t (xa-air-m4b-ops-jit-p (cdr ops)))))
+        ((eq tg 'blk-ref)
+         (let ((ea (nth 2 o))) (xa-air-m4b-ops-jit-p (if (null ea) (cdr ops) (xa-append-fast ea (cdr ops))))))
         ((eq tg 'sw-arm) (xa-air-m4b-ops-jit-p (cons (nth 2 o) (cdr ops))))
         (t (xa-air-m4b-ops-jit-p (cdr ops)))))))
 ;; Check whether any instruction in a block instruction vector references a JIT runtime symbol.
-(def- xa-air-m4b-insts-jit-p (insts i n)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-air-m4b-ops-jit-p (xa-air-inst-args (at insts i))) t)
-    (t (xa-air-m4b-insts-jit-p insts (fx+ i 1) n))))
+(def- xa-air-m4b-insts-jit-p ((insts vec) (i i64) (n i64)) -> bool
+  (and (fx< i n) (or (xa-air-m4b-ops-jit-p (xa-air-inst-args (vec-ref insts i))) (xa-air-m4b-insts-jit-p insts (fx+ i 1) n))))
 ;; Check whether any block of a lowered AIR function references a JIT runtime symbol.
-(def- xa-air-m4b-blks-jit-p (blks i n)
-  (if (fx>= i n)
-    nil
-    (let* ((b (at blks i)) (ins (xa-air-blk-insts b)))
-      (if (or (xa-air-m4b-insts-jit-p ins 0 (vec-len ins))
-              (xa-air-m4b-ops-jit-p (xa-air-term-args (xa-air-blk-term b))))
-        t
-        (xa-air-m4b-blks-jit-p blks (fx+ i 1) n)))))
+(def- xa-air-m4b-blks-jit-p ((blks vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (let* ((b (vec-ref blks i)) (ins (xa-air-blk-insts b)))
+         (or (xa-air-m4b-insts-jit-p ins 0 (vec-len ins))
+             (xa-air-m4b-ops-jit-p (xa-air-term-args (xa-air-blk-term b)))
+             (xa-air-m4b-blks-jit-p blks (fx+ i 1) n)))))
 ;; Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference).
 (def xa-air-m4b-hfuncs-jit-p (fns)
   (if (null fns)
@@ -1169,7 +1156,8 @@
            (fold-p (fx> rem 1))
            (hits (xa-air-m4b-inl-weight-hits devirt-fns 0 cand-map2 nil)) (nh (xa-list-len hits))
            (emap (cond ((fx= nh 0) (map))
-                       ((fx< nh 8) (xa-air-m4b-inl-put-edits (xa-air-m4b-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) cand-map2 fix-m fold-p on-p nil) (map)))
+                       ((or (fx< nh 8) (not (xa-air-wsum-ge-p hits 2500)))
+                        (xa-air-m4b-inl-put-edits (xa-air-m4b-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) cand-map2 fix-m fold-p on-p nil) (map)))
                        (t (let* ((k0 (fxshr nh 1)) (k (if (fx> k0 8) 8 k0)) (bks (xa-air-lpt-partition hits k))
                                  (rv (pmap-vec (if on-p xa-air-m4b-inl-chunk-worker-on xa-air-m4b-inl-chunk-worker) (xa-init-mk-qtasks bks cand-map2 fix-m fold-p nil))))
                             (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map)))))))
@@ -1183,27 +1171,28 @@
             (xa-on-ret pass1b ev1 on-p)
             (let ((cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
               (xa-air-m4b-inl-pass-loop-on pass1b data-kinds rets-map cand-next (fx- rem 1) on-p ev1))))))))
-;; `pmap-vec` worker returning only the eligible `(name . fn)` pairs for one candidate-screening slice.
+;; `pmap-vec` worker returning only eligible candidate names (zero AIR-H IR deep-copy across `pmap-vec`).
 (def xa-air-m4b-inl-cands-worker (task)
-  (let ((cm (xa-air-opt-h-inline-build-cands-loop (nth 0 task) (nth 1 task) (nth 2 task) (map))))
-    (xa-air-m4b-inl-map-to-pairs (map-keys cm) cm nil)))
-;; Convert a small map `m` into `(key . val)` pairs for lightweight `pmap-vec` return.
-(def- xa-air-m4b-inl-map-to-pairs (ks m acc)
-  (if (null ks) acc (xa-air-m4b-inl-map-to-pairs (cdr ks) m (cons (cons (car ks) (get m (car ks))) acc))))
+  (map-fold (lambda (acc k _v) (cons k acc)) nil
+    (xa-air-opt-h-inline-build-cands-loop (nth 0 task) (nth 1 task) (nth 2 task) (map))))
+;; Bind candidate names `nms` from `fmap` into affine `!map` `acc`.
+(def- xa-air-m4b-inl-bind-cands (nms fmap (acc !map)) -> !map
+  (if (null nms) acc (xa-air-m4b-inl-bind-cands (cdr nms) fmap (put acc (car nms) (get fmap (car nms))))))
+;; Merge worker candidate-name lists in `rv[i..n)` into one `!map` reusing parent `fmap` pointers.
+(def- xa-air-m4b-inl-collect-cands (rv (i i64) (n i64) fmap (acc !map)) -> !map
+  (if (fx>= i n) acc (xa-air-m4b-inl-collect-cands rv (fx+ i 1) n fmap (xa-air-m4b-inl-bind-cands (at rv i) fmap acc))))
 ;; Parallel bit-identical twin of `xa-air-opt-h-inline-local-fns` with optional exact callsite capture (`on-p`).
 (def- xa-air-m4b-inline-local-par-on (funcs data-kinds on-p)
   (let ((n (xa-list-len funcs)))
     (if (fx< n 64)
       (xa-air-opt-h-inline-local-fns-on funcs data-kinds on-p)
       (let* ((rets-map (xa-air-m4b-inl-rets-map funcs (map)))
-             (cand-map (if (fx< n 256)
+             (cand-map (if (fx< n 1024)
                          (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
-                         (let* ((k 8)
-                                (q (fx/ n k))
-                                (r (fx- n (fx* q k)))
+                         (let* ((k 8) (q (fx/ n k)) (r (fx- n (fx* q k)))
                                 (rv (pmap-vec xa-air-m4b-inl-cands-worker
                                       (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
-                           (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))))
+                           (xa-air-m4b-inl-collect-cands rv 0 (vec-len rv) (xa-air-l-build-fn-map funcs (map)) (map))))))
         (xa-air-m4b-inl-pass-loop-on funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2) on-p nil)))))
 ;; Worker rewriting one bucket of `(idx . fn)` pairs with `xa-air-m4b-inline-air-one-res-on`, returning only changed entries.
 (def- xa-air-m4b-air-inl-chunk-loop-on (items cands thin cres on-p edits)
@@ -1241,7 +1230,8 @@
     ((fx< (xa-list-len fns) 64) (xa-air-m4b-inline-air-seq-on fns cands thin cres cand-prov snap nil nil))
     (t (let* ((hits (xa-air-m4b-inl-weight-hits fns 0 cands nil)) (nh (xa-list-len hits))
               (emap (cond ((fx= nh 0) (map))
-                          ((fx< nh 8) (xa-air-m4b-inl-put-edits (xa-air-m4b-air-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) cands thin cres on-p nil) (map)))
+                          ((or (fx< nh 8) (not (xa-air-wsum-ge-p hits 2500)))
+                           (xa-air-m4b-inl-put-edits (xa-air-m4b-air-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) cands thin cres on-p nil) (map)))
                           (t (let* ((k0 (fxshr nh 1)) (k (if (fx> k0 8) 8 k0)) (bks (xa-air-lpt-partition hits k))
                                     (rv (pmap-vec (if on-p xa-air-m4b-air-inl-worker-on xa-air-m4b-air-inl-worker) (xa-air-m4b-mk-res-tasks bks cands thin cres nil))))
                                (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map)))))))
@@ -1278,7 +1268,8 @@
         ((not (xa-pgo-replay-p pgo))
          (let* ((hits (xa-air-m4b-inl-weight-hits fns 0 tc nil)) (nh (xa-list-len hits))
                 (emap (cond ((fx= nh 0) (map))
-                            ((fx< nh 8) (xa-air-m4b-inl-put-edits (xa-air-m4b-air-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) tc thin nil on-p nil) (map)))
+                            ((or (fx< nh 8) (not (xa-air-wsum-ge-p hits 2500)))
+                             (xa-air-m4b-inl-put-edits (xa-air-m4b-air-inl-chunk-loop-on (xa-air-opt-par-strip-idx hits nil) tc thin nil on-p nil) (map)))
                             (t (let* ((k0 (fxshr nh 1)) (k (if (fx> k0 8) 8 k0)) (bks (xa-air-lpt-partition hits k))
                                       (rv (pmap-vec (if on-p xa-air-m4b-air-inl-worker-on xa-air-m4b-air-inl-worker) (xa-air-r16il-mk-tasks bks tc thin nil))))
                                  (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map)))))))
@@ -2214,10 +2205,6 @@
       (xa-air-pwf-ptw-shift1 blks (fx+ i 1) nb
         (cons (xa-air-mk-blk (fx+ i 1) (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
-;; True when any key in `ks` starts with `"ptwc_"`.
-(def- xa-air-pwf-ptw-has-ptwc-p (ks)
-  (cond ((null ks) nil) ((and (fx>= (len (car ks)) 5) (string-eq-at (car ks) 0 "ptwc_")) t)
-        (t (xa-air-pwf-ptw-has-ptwc-p (cdr ks)))))
 ;; True when any instruction in `insts[i..n)` directly calls `nm`.
 (def- xa-air-pwf-ptw-insts-call-p (insts i n nm)
   (cond
@@ -2278,7 +2265,7 @@
                     (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final"))
                     (xa-air-pwf-ptw-no-self-call-p blks 0 nb nm)
                     (not (has (xa-air-fn-blkidx fn) "ptwc_pre0"))
-                    (not (xa-air-pwf-ptw-has-ptwc-p (map-keys (xa-air-fn-valtbl fn)))))))
+                    (not (map-fold (lambda (hit k _v) (or hit (and (fx>= (len k) 5) (string-eq-at k 0 "ptwc_")))) nil (xa-air-fn-valtbl fn))))))
       (if (not ok)
         (xa-air-pwf-ptw-apply-cargs (cdr fns) esc cam wtbl (cons fn acc))
         (let* ((b0 (vec-ref blks 0)) (b0n (xa-air-blk-name b0)))
@@ -2374,14 +2361,14 @@
                  (tg (xa-air-opt-par-tag-all pfns 0 nil 0))
                  (rpre (cond
                          ((not on-p)
-                          (if (or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 200))
+                          (if (or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 2000))
                             (xa-air-opt-hl-fns-loop pfns data-kinds pre-kd nil)
                             (let* ((n-bks (if (fx>= (nth 1 tg) 128) 32 (xa-air-choose-nchunks (nth 1 tg) nil)))
                                    (bks (xa-air-opt-par-lpt-buckets (nth 0 tg) n-bks))
                                    (ts (xa-air-opt-par-mk-tasks bks (list data-kinds pre-kd nil) nil))
                                    (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
                               (xa-air-opt-par-strip-idx (cdr m) nil))))
-                         ((or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 200))
+                         ((or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 2000))
                           (xa-air-opt-hl-fns-loop-core pfns data-kinds pre-kd nil nil t))
                          (t
                           (let* ((n-bks (if (fx>= (nth 1 tg) 128) 32 (xa-air-choose-nchunks (nth 1 tg) nil)))
@@ -2867,7 +2854,7 @@
          (wcr (xa-air-wproof-certify-fns-opt (xa-air-mod-funcs hmod1) dk0))
          (hfns (car wcr)) (dk (cdr wcr))
          (tg (xa-air-opt-par-tag-all hfns 0 nil 0)) (n (nth 1 tg)) (tot-w (nth 2 tg))
-         (seq-p (cond ((eq sched 'seq) t) ((eq sched 'par) nil) (t (fx< tot-w 500))))
+         (seq-p (cond ((eq sched 'seq) t) ((eq sched 'par) nil) (t (fx< tot-w (if o2-p 500 2500)))))
          (k-lim (cond (seq-p 1) ((and (not o2-p) (fx< tot-w 1200)) 2) ((fx< tot-w 400) 4) ((fx<= n 64) 8) (o2-p 16) (t 8)))
          (pre-pr
            (let ((kd1 (if o2-p (xa-air-opt-kd-collect-seeds hfns mod-data) (xa-air-m4b-kd-scan-only hfns mod-data))))

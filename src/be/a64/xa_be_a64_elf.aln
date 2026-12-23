@@ -1925,7 +1925,7 @@
     (xa-be-a64-fn-widen-ext-br-loop forms fn-str-lbls acc)))
 
 ;; Return a reachable in-chunk target label (`lbl` itself or chunk-private veneer `".L_a64ven_<lbl>"`) in `gtbl`
-;; within 900 KiB behind `fn-vaddr` for a `< 32 KiB` function so `bcond`/`cbz`/`cbnz` stays 4 bytes (`±1 MiB`).
+;; within 900 KiB behind `fn-vaddr` for a `< 32 KiB` function so `bcond`/`cbz`/`cbnz` stays 4 bytes (`+/-1 MiB`).
 (def- xa-be-a64-ext-br-short-tgt (lbl fn-vaddr gtbl)
   (if (null gtbl)
     nil
@@ -2067,7 +2067,7 @@
                     ((has ltbl nm) (error (cat "Duplicate AArch64 local label: " (str nm))))
                     (t (xa-be-a64-fn-layout-loop forms pos vbase (cdr pending) (put ltbl nm (cons (+ vbase pos) t)) fn-gtbl sdefs)))))))))))))
 
-;; Check whether any function-local `tbz`/`tbnz` exceeds ±32 KiB during streaming function layout.
+;; Check whether any function-local `tbz`/`tbnz` exceeds +/-32 KiB during streaming function layout.
 (def- xa-be-a64-fn-has-oob-tbz-p (forms pos vbase ltbl fn-gtbl)
   (if (null forms)
     nil
@@ -2327,7 +2327,7 @@
              (let* ((delta (- (xa-be-a64-fn-num-lbl lbl (vec-ref fenv 1)) (fx+ (vec-ref fenv 0) pos)))
                     (w (if (and (>= delta -134217728) (< delta 134217728) (fx= (fxand delta 3) 0))
                          (fxor base (fxand (fxshr delta 2) 67108863))
-                         (error (cat "AArch64 branch target out of ±128MiB range: " (str lbl))))))
+                         (error (cat "AArch64 branch target out of +/-128MiB range: " (str lbl))))))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv (cons (xa-pk-u32 w) acc) rels (fx+ widx 1) ven-gtbl))
              (let ((pr (xa-be-a64-fn-enc-rel-br base lbl (fx+ (vec-ref fenv 0) pos) (vec-ref fenv 1) (vec-ref fenv 2) widx acc rels)))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv (car pr) (cdr pr) (fx+ widx 1) ven-gtbl)))))
@@ -2338,7 +2338,7 @@
                     (code (xa-be-a64-cc-code (cadr form)))
                     (w (if (and (>= delta -1048576) (< delta 1048576) (fx= (fxand delta 3) 0))
                          (fxor 1409286144 (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) code))
-                         (error (cat "AArch64 b.cond target out of ±1MiB range: " (str lbl))))))
+                         (error (cat "AArch64 b.cond target out of +/-1MiB range: " (str lbl))))))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv (cons (xa-pk-u32 w) acc) rels (fx+ widx 1) ven-gtbl))
              (let ((er (xa-be-a64-fn-enc-bcond-ext form pos fenv acc rels widx ven-gtbl)))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (nth 0 er) fenv (nth 1 er) (nth 2 er) (nth 3 er) (nth 4 er))))))
@@ -2350,7 +2350,7 @@
                     (r (xa-be-a64-chk-reg31 (cadr form) "cbz rt"))
                     (w (if (and (>= delta -1048576) (< delta 1048576) (fx= (fxand delta 3) 0))
                          (fxor base (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) r))
-                         (error (cat "AArch64 cbz/cbnz target out of ±1MiB range: " (str lbl))))))
+                         (error (cat "AArch64 cbz/cbnz target out of +/-1MiB range: " (str lbl))))))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv (cons (xa-pk-u32 w) acc) rels (fx+ widx 1) ven-gtbl))
              (let ((er (xa-be-a64-fn-enc-cbz-ext form pos fenv acc rels widx ven-gtbl)))
                (xa-be-a64-fn-encode-loop-env (cdr forms) (nth 0 er) fenv (nth 1 er) (nth 2 er) (nth 3 er) (nth 4 er))))))
@@ -2366,7 +2366,7 @@
                           (fxor base (fxor (fxshl (fxshr b 5) 31)
                                        (fxor (fxshl (fxand b 31) 19)
                                          (fxor (fxshl (fxand (fxshr delta 2) 16383) 5) r))))
-                          (error (cat "AArch64 tbz/tbnz target out of ±32KiB range: " (str lbl))))))
+                          (error (cat "AArch64 tbz/tbnz target out of +/-32KiB range: " (str lbl))))))
                 (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 4) fenv (cons (xa-pk-u32 w) acc) rels (fx+ widx 1) ven-gtbl)))
              ((and (not (null (vec-ref fenv 3))) (stringp lbl) (not (has (vec-ref fenv 3) lbl)))
               (let* ((inv-base (if (eq op 'tbnz) 905969664 922746880))

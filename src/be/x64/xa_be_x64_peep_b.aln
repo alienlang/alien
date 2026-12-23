@@ -4,19 +4,22 @@
 (def xa-be-x64-rosp-uses-p (ins (r i64))
   (case (car ins) ((82 83 150 152 155 156 168 218) nil) ((71 79 81) (fx= (nth 2 ins) r)) ((84 151) (fx= (nth 1 ins) r))
     ((210 263) (or (fx= (nth 2 ins) r) (fx= (nth (if (fx= (car ins) 263) 1 3) ins) r))) (else (xa-be-x64-sp-mentions-reg-p ins r))))
+;; Pick hottest eligible read-only spill offset (`count > min-c`, smallest offset on ties) via unordered `map-fold`.
+(def- xa-be-x64-rosp-pick-fold (st-m ld-m bad-m (min-c i64)) -> i64
+  (car (map-fold
+         (lambda (best o c)
+           (if (and (has st-m o) (not (has bad-m o))
+                    (let ((bo (car best)) (bc (cdr best)))
+                      (or (fx> c bc) (and (not (fx= bo 0)) (fx= c bc) (fx< o bo)))))
+             (cons o c) best))
+         (cons 0 min-c) ld-m)))
 ;; Scan `ir` for a read-only regular spill `[rbp+off]` (`off <= -56`, single unconditional entry-block store before any
 ;; branch/call/local-label, zero later stores, `>= 1` in-loop read when leaf `nc == 0` else `> max(1, nc)`, `<= 4` calls) when `%r10` is unused.
 (def xa-be-x64-rosp-scan (xs bk-m in-entry in-lp (nc i64) (st-m !map) (ld-m !map) (bad-m !map))
   (if (null xs)
-    (xa-be-x64-rosp-pick (map-keys ld-m)
-      st-m
-      ld-m
-      bad-m
+    (if (or (fx= (map-len ld-m) 0) (fx= (map-len st-m) 0))
       0
-      (cond
-        ((fx= nc 0) 0)
-        ((fx> nc 1) nc)
-        (t 1)))
+      (xa-be-x64-rosp-pick-fold st-m ld-m bad-m (cond ((fx= nc 0) 0) ((fx> nc 1) nc) (t 1))))
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((or (fx= op 60) (fx= op 59) (xa-be-x64-rosp-uses-p ins 10)) 0)
@@ -29,16 +32,16 @@
            (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc (if in-entry (put st-m off t) st-m) ld-m
              (if (or (not in-entry) in-lp had-st (fx> off -56) (not (fx= (fxand off 7) 0))) (put bad-m off t) bad-m))))
         ((and (fx= op 142) (fx= (nth 1 ins) 5)) (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc st-m ld-m (put bad-m (nth 2 ins) t)))
-        ((and (not (or (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5)))) (xa-be-x64-rosp-uses-p ins 5)) 0)
+        ((and (not (or (and (or (fx= op 18) (fx= op 19)) (fx= (cadr ins) 5))
+                       (and (fx= op 1) (let ((a (cadr ins)) (b (nth 2 ins))) (or (and (fx= a 5) (fx= b 4)) (and (fx= a 4) (fx= b 5)))))))
+              (xa-be-x64-rosp-uses-p ins 5))
+         0)
         ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21))
          (let ((keep-e (and in-entry (or (fx= op 5) (fx= op 6)) (xa-be-x64-noreturn-rt-p (nth 2 ins)))))
            (xa-be-x64-rosp-scan (cdr xs) bk-m keep-e in-lp nc st-m ld-m bad-m)))
         ((fx= op 0) (xa-be-x64-rosp-scan (cdr xs) bk-m nil (or in-lp (has bk-m (nth 1 ins))) nc st-m ld-m bad-m))
         (t (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc st-m ld-m bad-m))))))
 
-;; Pick hottest eligible read-only spill offset (`count > min-c`) from `ks`, or `0`.
-(def- xa-be-x64-rosp-pick (ks st-m ld-m bad-m (bo i64) (bc i64))
-  (if (null ks) bo (let* ((o (car ks)) (c (get ld-m o)) (ok (and (has st-m o) (not (has bad-m o)) (fx> c bc)))) (xa-be-x64-rosp-pick (cdr ks) st-m ld-m bad-m (if ok o bo) (if ok c bc)))))
 ;; Cache one read-only entry-block spill (`off <= -56`, `>= 2` in-loop loads, `<= 4` calls) in unused `%r10` across loops, reusing cached `pp-r2-scan` metadata `sc0`.
 (def xa-be-x64-pp-ro-spill-r10-cached (ir no-mv-ret-p sc0)
   (if (or (null ir) (not (fx= (car (car ir)) 0))) ir
@@ -1538,17 +1541,30 @@
           (put pred-m lr (cons 'cold-clob (fxor (cdr se) (cdr br)))))
         (xa-be-x64-cc-fill (cdr ks) pos-m nf-m jcnt-m bad-m br-m st-m ref0 pred-m)))))
 
+;; Zero-allocation pre-scan: true iff `xs` has no indirect jump (`46`/`60`) and at least one no-fallthrough pure cold stub.
+(def- xa-be-x64-cc-has-stub-p (xs prev-nf found) -> bool
+  (if (null xs) found
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (fx= op 46) (fx= op 60)) nil)
+        ((fx= op 0)
+         (let ((ok (and (not found) prev-nf (xa-be-x64-peep-local-lbl-p (cadr ins)) (not (null (xa-be-x64-cc-stub-end r1 8 0))))))
+           (xa-be-x64-cc-has-stub-p r1 nil (or found ok))))
+        (t (xa-be-x64-cc-has-stub-p r1 (or (fx= op 7) (fx= op 8) (fx= op 21)) found))))))
+
 ;; Record `('cold-clob . gpr-mask)` in `pred-m` for every bounds-check cold-return diamond so peep preserves
 ;; `slot-m` and `copy-m` across unmodified registers.
 (def xa-be-x64-peep-cold-clobs (xs ref0 pred-m)
-  (let ((r0 (if (null ref0) (map) ref0))
-        (pm (if (null pred-m) (map) pred-m))
-        (sc (xa-be-x64-cc-scan xs 0 nil (map) (map) (map) (map) (map) (map))))
-    (if (or (null sc) (fx= (map-len (vec-ref sc 5)) 0))
+  (let ((pm (if (null pred-m) (map) pred-m)))
+    (if (not (xa-be-x64-cc-has-stub-p xs nil nil))
       pm
-      (xa-be-x64-cc-fill (map-keys (vec-ref sc 5))
-        (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3)
-        (vec-ref sc 4) (vec-ref sc 5) r0 pm))))
+      (let ((r0 (if (null ref0) (map) ref0))
+            (sc (xa-be-x64-cc-scan xs 0 nil (map) (map) (map) (map) (map) (map))))
+        (if (or (null sc) (fx= (map-len (vec-ref sc 5)) 0))
+          pm
+          (xa-be-x64-cc-fill (map-keys (vec-ref sc 5))
+            (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3)
+            (vec-ref sc 4) (vec-ref sc 5) r0 pm))))))
 
 ;; Filter `copy-m` dropping any entry touching a GPR in `mask` (without relinking).
 (def- xa-be-x64-peep-cm-mask (mask al acc)

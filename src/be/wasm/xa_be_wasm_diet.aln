@@ -1302,10 +1302,10 @@
                   (call-void "rt_write_cstr" 2 (data "rt_d_nl")) (sys-void exit_group 1) (ret)))))
           ex)))))
 
-;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
+;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`, reusing prebuilt static lists `sbag`).
 (def- xa-be-wasm-rt-diet-overrides-for
   (caps rt-set compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p
-   max-b imp-p vis has-sr has-hash has-cug reloc-p)
+   max-b imp-p vis has-sr has-hash has-cug reloc-p sbag)
   (let* ((has-fs (and (not (null vis)) (not (null (get vis "rt_ffi_state_set")))))
          (uses-syms (not (null (get caps "uses-syms"))))
          (dyn-syms (not (null (get caps "uses-dyn-syms"))))
@@ -1322,11 +1322,11 @@
                  (xa-append-fast
                    (xa-be-wasm-diet-alloc-slow-routines (not (null (get caps "uses-arena")))
                      (not (null (get caps "uses-rem-mut"))) emb-p compact-p live-set)
-                   (xa-append-fast (if cmem-p (xa-be-wasm-diet-cmem-stk-routines) nil)
+                   (xa-append-fast (at sbag 0)
                      (xa-append-fast (xa-be-wasm-diet-gc-hooks dyn-syms rt-set compact-p emb-p)
                        (xa-append-fast (xa-be-wasm-diet-eq-routines caps has-flt compact-p)
-                         (xa-append-fast (xa-be-wasm-diet-hamt-routines rt-set)
-                           (xa-append-fast (xa-be-wasm-diet-f32-dot-routines)
+                         (xa-append-fast (at sbag 1)
+                           (xa-append-fast (at sbag 2)
                              (xa-be-wasm-diet-sym-routines t emb-p dyn-syms sym-hash))))))))))
          (uses-try (not (null (get caps "uses-try"))))
          (uses-arena (not (null (get caps "uses-arena"))))
@@ -1347,10 +1347,10 @@
                  (xa-append-fast
                    (xa-be-wasm-diet-compact-gc-run emb-p adapt-p peak-p cmem-p max-b imp-p
                      dyn-syms uses-arena oom-surv-p)
-                   (xa-append-fast (xa-be-wasm-diet-compact-heap-routines)
+                   (xa-append-fast (at sbag 3)
                      (xa-append-fast (xa-be-wasm-diet-compact-vec-routines uses-arena (and emb-p o2-p))
-                       (xa-append-fast (xa-be-wasm-diet-compact-fbip-beam-routines) r0a))))))
-         (r0b (if compact-p (cons (xa-be-wasm-diet-byte-tab-routine) (xa-append-fast (xa-be-wasm-diet-compact-sha256-routine) r0b0)) r0b0))
+                       (xa-append-fast (at sbag 4) r0a))))))
+         (r0b (if compact-p (xa-append-fast (at sbag 5) r0b0) r0b0))
          (r0c (if (not (null (get caps "has-map"))) r0b
                 (xa-append-fast '((routine "rt_w1d_hnode_eq" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
                                   (routine "rt_w1d_hnode_eq_sb" ((hn1 val) (hn2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard) (ret 0))
@@ -1365,18 +1365,17 @@
                       (attrs noguard) (tailcall "rt_w1n_f64_parse_general" s slen))
                    r1))
          (r3 (xa-append-fast (xa-be-wasm-diet-fmt-num-routines has-big t)
-               (xa-append-fast (xa-be-wasm-diet-strbuf-i64-routines)
-                 (xa-append-fast (xa-be-wasm-diet-crc32c-routines)
+               (xa-append-fast (at sbag 6)
+                 (xa-append-fast (at sbag 7)
                    (xa-append-fast (xa-be-wasm-diet-no-try-errs uses-try compact-p)
                      (xa-append-fast (xa-be-wasm-diet-error-routines uses-try uses-arena)
-                       (xa-append-fast (xa-be-wasm-diet-sget-routines)
+                       (xa-append-fast (at sbag 8)
                          (xa-append-fast (xa-be-wasm-diet-has-nan-routines has-flt) r2)))))))))
     (xa-append-fast (cons (xa-be-wasm-diet-put-routine caps rt-set)
       (cons (xa-be-wasm-diet-at-routine caps rt-set) (cons (xa-be-wasm-diet-str-routine caps rt-set)
         (cons (xa-be-wasm-diet-fmt-inner-routine caps rt-set) (cons (xa-be-wasm-diet-err-i64-routine caps)
           (cons (xa-be-wasm-diet-type-name-routine caps) (cons (xa-be-wasm-diet-key-cmp-atom-routine caps) r3)))))))
-      (xa-append-fast (xa-be-wasm-diet-emb-nogc-ffi-routines emb-p uses-heap has-big vis)
-        (if reloc-p (xa-wr-diet-reloc-routines) nil)))))
+      (xa-append-fast (xa-be-wasm-diet-emb-nogc-ffi-routines emb-p uses-heap has-big vis) (at sbag 9)))))
 
 ;;; ============================================================================
 ;;; 2. Single-Pass Runtime Shaking, Capability Fixpoint & Fail-Closed Stub Check
@@ -1720,25 +1719,20 @@
           (memcpy (i64->ptr d) (i64->ptr s) w) (ret))))))
 
 ;; Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
+;; Reuses pre-overlaid static base `st0` + prebuilt static diet lists `sbag`, and caches `st` across iterations when
+;; `(caps, vis-flags)` do not change after the first non-nil `vis` pass.
 (def- xa-be-wasm-rt-fixpoint
-  (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p o2-p
-   eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug)
+  (rem caps vis st0 rt-full-set base-roots td bclo-tbl compact-p o2-p
+   eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag)
   (let* ((has-fs (and (not (null vis)) (not (null (get vis "rt_ffi_state_set")))))
-         (has-sr (or has-fs
-                     (and (not (null vis)) (not (null (get vis "rt_b_cli_args"))))))
+         (has-sr (or has-fs (and (not (null vis)) (not (null (get vis "rt_b_cli_args"))))))
          (has-hash (and (not (null vis))
                         (or (not (null (get vis "rt_w1d_hash_seed")))
                             (not (null (get vis "rt_w1d_hash_bytes_raw")))
                             (not (null (get vis "rt_w1d_hash_d"))))))
-         (ovrs0 (xa-append-fast own-base
-                  (xa-append-fast (xa-be-wasm-rt-override-routines)
-                    (xa-append-fast (xa-be-wasm-wave8-rt-overrides)
-                      (xa-append-fast (xa-be-wasm-bulk-rt-overrides)
-                        (xa-append-fast (xa-be-wasm-diet-u8-bulk-overrides)
-                          (xa-append-fast (xa-be-wasm-r5-png-overrides)
-                            (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p
-                              o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p
-                              vis has-sr has-hash has-cug (xa-wr-td-reloc-p td)))))))))
+         (ovrs0 (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p
+                  o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p
+                  vis has-sr has-hash has-cug (xa-wr-td-reloc-p td) sbag))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
          (zb0 (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre compact-p))
          (zb (if emb-p (xa-be-wasm-eb-zb-loop '("rt_ffi_slab_alloc") eb-fmap (nth 4 st-pre) nil nil 'slab nil zb0) zb0))
@@ -1750,9 +1744,9 @@
       ((and (not (null vis)) (xa-be-wasm-map-eq-p caps caps-next) (xa-be-wasm-map-eq-p vis vis-next))
        (list caps-next vis-next st))
       ((fx<= rem 1) (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
-      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base
+      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set
            base-roots td bclo-tbl compact-p o2-p eb-fmap ffi-fix-p mcu-p ctc-p emb-p
-           adapt-p peak-p max-b imp-p has-cug)))))
+           adapt-p peak-p max-b imp-p has-cug sbag)))))
 
 ;; Collect exact `rt_ffi_*` param marshalers for export-c parameter list `ps` (`i32`/`u32`/`c-ptr` & unboxed `f64` inlined).
 (def- xa-be-wasm-exp-proots (ps fps acc)
@@ -1951,11 +1945,23 @@
 ;; Run single-pass `!map` group indexing + capability/shaking fixpoint on one `(data-groups . routine-groups)` pair `dg`.
 (def- xa-be-wasm-rt-run-dg (dg sigs0 caps0 own-base1 base-roots td bclo-tbl compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug)
   (let* ((ix (xa-air-rt-wasm-index-groups (car dg) (cdr dg) sigs0))
-         (st0 (list (nth 0 ix) (nth 1 ix) (nth 2 ix) (nth 3 ix) (map) (map)))
+         (st00 (list (nth 0 ix) (nth 1 ix) (nth 2 ix) (nth 3 ix) (map) (map)))
+         (pfx-ovrs (xa-append-fast own-base1
+                     (xa-append-fast (xa-be-wasm-rt-override-routines)
+                       (xa-append-fast (xa-be-wasm-wave8-rt-overrides)
+                         (xa-append-fast (xa-be-wasm-bulk-rt-overrides)
+                           (xa-append-fast (xa-be-wasm-diet-u8-bulk-overrides) (xa-be-wasm-r5-png-overrides)))))))
+         (st0 (xa-be-wasm-overlay-forms pfx-ovrs st00 t))
+         (sbag (vec (if (or mcu-p ctc-p) (xa-be-wasm-diet-cmem-stk-routines) nil)
+                    (xa-be-wasm-diet-hamt-routines (nth 0 ix)) (xa-be-wasm-diet-f32-dot-routines)
+                    (xa-be-wasm-diet-compact-heap-routines) (xa-be-wasm-diet-compact-fbip-beam-routines)
+                    (if compact-p (cons (xa-be-wasm-diet-byte-tab-routine) (xa-be-wasm-diet-compact-sha256-routine)) nil)
+                    (xa-be-wasm-diet-strbuf-i64-routines) (xa-be-wasm-diet-crc32c-routines)
+                    (xa-be-wasm-diet-sget-routines) (if (xa-wr-td-reloc-p td) (xa-wr-diet-reloc-routines) nil)))
          (eb-nms (cons "rt_ffi_slab_alloc" (if compact-p (xa-append-fast (xa-be-wasm-eb-names) (xa-be-wasm-byte-str-names)) (xa-be-wasm-eb-names))))
          (eb-fmap (xa-air-rt-wasm-eb-from-map eb-nms (nth 4 ix) (map) nil))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 (nth 0 ix) own-base1 base-roots td bclo-tbl compact-p o2-p
-               eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug)))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 (nth 0 ix) base-roots td bclo-tbl compact-p o2-p
+               eb-fmap ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p has-cug sbag)))
     (cons ix fp)))
 
 ;; General linear-`!map` Wasm32 runtime builder using the canonical target data/routine groups.
@@ -2216,8 +2222,10 @@
     (let ((pv (get eff (car preds))))
       (cond
         ((null pv) (xa-be-wasm-pred-inter (cdr preds) eff acc))
-        ((eq acc 'top) (xa-be-wasm-pred-inter (cdr preds) eff pv))
-        (t (xa-be-wasm-pred-inter (cdr preds) eff (xa-be-wasm-map-inter (map-keys acc) pv (map))))))))
+        ((or (eq acc 'top) (eq acc pv)) (xa-be-wasm-pred-inter (cdr preds) eff pv))
+        ((or (fx= (map-len acc) 0) (fx= (map-len pv) 0)) (xa-be-wasm-pred-inter (cdr preds) eff (map)))
+        (t (xa-be-wasm-pred-inter (cdr preds) eff
+             (map-fold (lambda (m k _v) (if (null (get pv k)) m (put m k t))) (map) acc)))))))
 
 ;; One forward must-analysis pass computing per-block guard-proven string vars `eff` (intersection of preds union seed).
 (def- xa-be-wasm-eff-pass (blks bi nb entry reach rpreds sg eff changed)

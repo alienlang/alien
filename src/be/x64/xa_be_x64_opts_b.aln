@@ -580,47 +580,54 @@
         ((63 64 65 66 238 68 410) (if (fx= (car ins) 410) (fxor 4 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)))) 5))
         (else 65535)))))
 
-;; Update interference bitmasks for every callee-saved GPR in `cs-list` at one instruction with `def-m`, `live`, `nlive`.
-(def- xa-be-x64-rcs-upd-interf (cs-list def-m live nlive interf)
-  (if (null cs-list)
-    interf
-    (let* ((cs (car (car cs-list)))
-           (csb (fxshl 1 cs))
-           (touch (or (not (fx= (fxand def-m csb) 0))
-                      (not (fx= (fxand live csb) 0))
-                      (not (fx= (fxand nlive csb) 0)))))
-      (xa-be-x64-rcs-upd-interf (cdr cs-list) def-m live nlive
-        (if touch
-          (let ((cur (get interf cs)))
-            (put interf cs (fxor (if (null cur) 0 cur) (fxand (fxor def-m (fxor live nlive)) 65535))))
-          interf)))))
-
-;; Walk one block's reversed instructions backward accumulating exact GPR interference for `cs-list`.
-(def- xa-be-x64-rcs-interf-blk (rev-insts live cs-list lbl-to-bid live-in-m call-arity-m ret-mask interf)
-  (if (null rev-insts)
-    interf
+;; Update interference bitmasks in dense 16-entry `!i64-vec` `iv` for every callee-saved GPR in `cs-list` touched by `both`.
+(def- xa-be-x64-rcs-upd-interf-v (cs-list (both i64) (iv !i64-vec)) -> !i64-vec
+  (if (null cs-list) iv
+    (let ((cs (car (car cs-list))))
+      (xa-be-x64-rcs-upd-interf-v (cdr cs-list) both
+        (if (fx= (fxand both (fxshl 1 cs)) 0) iv (i64-vec-set iv cs (fxor (i64-vec-ref iv cs) both)))))))
+;; Walk one block's reversed instructions backward accumulating exact GPR interference into dense `!i64-vec` `iv`.
+(def- xa-be-x64-rcs-interf-blk-v (rev-insts (live i64) cs-list (cs-mask i64) lbl-to-bid live-in-m call-arity-m (ret-mask i64) (iv !i64-vec)) -> !i64-vec
+  (if (null rev-insts) iv
     (let* ((ins (car rev-insts)) (rem (cdr rev-insts)))
       (if (and (fx= (car ins) 141) (pairp rem) (fx= (car (car rem)) 140) (fx= (nth 2 (car rem)) (nth 1 ins)))
-        (let* ((r (nth 1 ins))
-               (db (fxshl 1 r))
-               (nlive (fxor (fxand live (fxxor 131071 db)) 65536))
-               (i1 (xa-be-x64-rcs-upd-interf cs-list db live nlive interf)))
-          (xa-be-x64-rcs-interf-blk (cdr rem) nlive cs-list lbl-to-bid live-in-m call-arity-m ret-mask i1))
+        (let* ((db (fxshl 1 (nth 1 ins))) (nlive (fxor (fxand live (fxxor 131071 db)) 65536)) (both (fxand (fxor db (fxor live nlive)) 65535)))
+          (xa-be-x64-rcs-interf-blk-v (cdr rem) nlive cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+            (if (fx= (fxand both cs-mask) 0) iv (xa-be-x64-rcs-upd-interf-v cs-list both iv))))
         (let* ((nlive (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask))
-               (def-m (xa-be-x64-rcs-def-mask ins lbl-to-bid))
-               (i1 (xa-be-x64-rcs-upd-interf cs-list def-m live nlive interf)))
-          (xa-be-x64-rcs-interf-blk rem nlive cs-list lbl-to-bid live-in-m call-arity-m ret-mask i1))))))
-
-;; Accumulate exact GPR interference across all blocks `0..nb-1`.
-(def- xa-be-x64-rcs-interf-blks (blks i nb cs-list lbl-to-bid live-in-m call-arity-m ret-mask interf)
-  (if (fx>= i nb)
-    interf
-    (let* ((blk (vec-ref blks i))
-           (ft-p (at blk 3))
-           (ft-raw (if (and ft-p (fx< (fx+ i 1) nb)) (xa-be-x64-lv-get live-in-m (fx+ i 1)) nil))
-           (live-out (if (null ft-raw) 0 ft-raw))
-           (i1 (xa-be-x64-rcs-interf-blk (at blk 2) live-out cs-list lbl-to-bid live-in-m call-arity-m ret-mask interf)))
-      (xa-be-x64-rcs-interf-blks blks (fx+ i 1) nb cs-list lbl-to-bid live-in-m call-arity-m ret-mask i1))))
+               (both (fxand (fxor (xa-be-x64-rcs-def-mask ins lbl-to-bid) (fxor live nlive)) 65535)))
+          (xa-be-x64-rcs-interf-blk-v rem nlive cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+            (if (fx= (fxand both cs-mask) 0) iv (xa-be-x64-rcs-upd-interf-v cs-list both iv))))))))
+;; Accumulate exact GPR interference across all blocks `0..nb-1` into dense `!i64-vec` `iv`.
+(def- xa-be-x64-rcs-interf-blks-v (blks (i i64) (nb i64) cs-list (cs-mask i64) lbl-to-bid live-in-m call-arity-m (ret-mask i64) (iv !i64-vec)) -> !i64-vec
+  (if (fx>= i nb) iv
+    (let* ((blk (vec-ref blks i)) (ft-raw (if (and (at blk 3) (fx< (fx+ i 1) nb)) (xa-be-x64-lv-get live-in-m (fx+ i 1)) nil)))
+      (xa-be-x64-rcs-interf-blks-v blks (fx+ i 1) nb cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+        (xa-be-x64-rcs-interf-blk-v (at blk 2) (if (null ft-raw) 0 ft-raw) cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask iv)))))
+;; Update interference bitmasks in linear `!map` `interf` (sparse fallback when dense 16-entry `!i64-vec` is guarded out).
+(def- xa-be-x64-rcs-upd-interf (cs-list (both i64) (interf !map)) -> !map
+  (if (null cs-list) interf
+    (let ((cs (car (car cs-list))))
+      (xa-be-x64-rcs-upd-interf (cdr cs-list) both
+        (if (fx= (fxand both (fxshl 1 cs)) 0) interf (let ((cur (get interf cs))) (put interf cs (fxor (if (null cur) 0 cur) both))))))))
+;; Walk one block's reversed instructions backward accumulating exact GPR interference into linear `!map` `interf`.
+(def- xa-be-x64-rcs-interf-blk (rev-insts (live i64) cs-list (cs-mask i64) lbl-to-bid live-in-m call-arity-m (ret-mask i64) (interf !map)) -> !map
+  (if (null rev-insts) interf
+    (let* ((ins (car rev-insts)) (rem (cdr rev-insts)))
+      (if (and (fx= (car ins) 141) (pairp rem) (fx= (car (car rem)) 140) (fx= (nth 2 (car rem)) (nth 1 ins)))
+        (let* ((db (fxshl 1 (nth 1 ins))) (nlive (fxor (fxand live (fxxor 131071 db)) 65536)) (both (fxand (fxor db (fxor live nlive)) 65535)))
+          (xa-be-x64-rcs-interf-blk (cdr rem) nlive cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+            (if (fx= (fxand both cs-mask) 0) interf (xa-be-x64-rcs-upd-interf cs-list both interf))))
+        (let* ((nlive (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask))
+               (both (fxand (fxor (xa-be-x64-rcs-def-mask ins lbl-to-bid) (fxor live nlive)) 65535)))
+          (xa-be-x64-rcs-interf-blk rem nlive cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+            (if (fx= (fxand both cs-mask) 0) interf (xa-be-x64-rcs-upd-interf cs-list both interf))))))))
+;; Accumulate exact GPR interference across all blocks `0..nb-1` into linear `!map` `interf`.
+(def- xa-be-x64-rcs-interf-blks (blks (i i64) (nb i64) cs-list (cs-mask i64) lbl-to-bid live-in-m call-arity-m (ret-mask i64) (interf !map)) -> !map
+  (if (fx>= i nb) interf
+    (let* ((blk (vec-ref blks i)) (ft-raw (if (and (at blk 3) (fx< (fx+ i 1) nb)) (xa-be-x64-lv-get live-in-m (fx+ i 1)) nil)))
+      (xa-be-x64-rcs-interf-blks blks (fx+ i 1) nb cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+        (xa-be-x64-rcs-interf-blk (at blk 2) (if (null ft-raw) 0 ft-raw) cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask interf)))))
 
 ;; Greedily assign free caller-saved GPRs from `(10 0 1 2 6 7 8 9)` to non-interfering callee-saved GPRs in `cs-list`.
 (def- xa-be-x64-rcs-assign (cs-list interf used-t remap-m drop-off-m)
@@ -629,7 +636,7 @@
     (let* ((p (car cs-list))
            (cs (car p))
            (off (cdr p))
-           (im0 (get interf cs))
+           (im0 (if (i64-vecp interf) (i64-vec-ref interf cs) (get interf cs)))
            (im (fxor (if (null im0) 0 im0) used-t))
            (t-reg (xa-be-x64-lv-pick-free-sc -1 im '(10 0 1 2 6 7 8 9))))
       (if (fx< t-reg 0)
@@ -755,13 +762,16 @@
          (xa-be-x64-rcs-strip-frame (cdr (cdr xs)) t acc))
         (t (xa-be-x64-rcs-strip-frame (cdr xs) seen-pro (cons ins acc)))))))
 
-;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (65535).
-(def- xa-be-x64-rcs-ban-entry-live (cs-list entry-in interf)
-  (if (null cs-list)
-    interf
+;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (65535) in dense `!i64-vec` `iv`.
+(def- xa-be-x64-rcs-ban-entry-live-v (cs-list (entry-in i64) (iv !i64-vec)) -> !i64-vec
+  (if (null cs-list) iv
     (let ((cs (car (car cs-list))))
-      (xa-be-x64-rcs-ban-entry-live (cdr cs-list) entry-in
-        (if (not (fx= (fxand entry-in (fxshl 1 cs)) 0)) (put interf cs 65535) interf)))))
+      (xa-be-x64-rcs-ban-entry-live-v (cdr cs-list) entry-in (if (fx= (fxand entry-in (fxshl 1 cs)) 0) iv (i64-vec-set iv cs 65535))))))
+;; Mark any callee-saved GPR unexpectedly live at function entry as non-remappable (65535) in linear `!map` `interf`.
+(def- xa-be-x64-rcs-ban-entry-live (cs-list (entry-in i64) (interf !map)) -> !map
+  (if (null cs-list) interf
+    (let ((cs (car (car cs-list))))
+      (xa-be-x64-rcs-ban-entry-live (cdr cs-list) entry-in (if (fx= (fxand entry-in (fxshl 1 cs)) 0) interf (put interf cs 65535))))))
 
 ;; Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
 (def- xa-be-x64-rcs-kept-raw-offs (pairs drop-off-m acc)
@@ -822,8 +832,11 @@
                ir
                (let* ((entry-in0 (xa-be-x64-lv-get live-in-m 0))
                       (entry-in (fxor (if (null entry-in0) 0 entry-in0) (if (pairp clo-self-vids) 1024 0)))
-                      (init-interf (xa-be-x64-rcs-ban-entry-live cs-list entry-in (map)))
-                      (i0 (xa-be-x64-rcs-interf-blks blks 0 nb cs-list lbl-to-bid live-in-m call-arity-m ret-mask init-interf))
+                      (i0 (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p 16))
+                            (xa-be-x64-rcs-interf-blks-v blks 0 nb cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+                              (xa-be-x64-rcs-ban-entry-live-v cs-list entry-in (i64-vec-make 16 0)))
+                            (xa-be-x64-rcs-interf-blks blks 0 nb cs-list cs-mask lbl-to-bid live-in-m call-arity-m ret-mask
+                              (xa-be-x64-rcs-ban-entry-live cs-list entry-in (map)))))
                       (asgn (xa-be-x64-rcs-assign cs-list i0 (if (pairp clo-self-vids) 1024 0) (map) (map)))
                       (remap-m (car asgn))
                       (drop-off-m (cdr asgn)))
@@ -1336,9 +1349,17 @@
         sa nil))
     nil))
 
+;; True when `xs` contains any `(150 224 0)` multi-value clear instruction (zero-allocation precheck).
+(def- xa-be-x64-has-mvclr-p (xs) -> bool
+  (cond ((null xs) nil) ((let ((ins (car xs))) (and (fx= (car ins) 150) (fx= (cadr ins) 224) (fx= (nth 2 ins) 0))) t) (t (xa-be-x64-has-mvclr-p (cdr xs)))))
+;; Inner filter loop for `xa-be-x64-sw-drop-mvclr` once a `(150 224 0)` clear is confirmed present.
+(def- xa-be-x64-sw-drop-mvclr-go (xs acc)
+  (if (null xs) (reverse acc)
+    (let ((ins (car xs)))
+      (xa-be-x64-sw-drop-mvclr-go (cdr xs) (if (and (fx= (car ins) 150) (fx= (cadr ins) 224) (fx= (nth 2 ins) 0)) acc (cons ins acc))))))
 ;; Drop redundant `(150 224 0)` clears from a mini-frame fast return whose SV callee already zeroed `gs:[224]`.
 (def xa-be-x64-sw-drop-mvclr (xs acc)
-  (cond ((null xs) (reverse acc)) ((equal (car xs) '(150 224 0)) (xa-be-x64-sw-drop-mvclr (cdr xs) acc)) (t (xa-be-x64-sw-drop-mvclr (cdr xs) (cons (car xs) acc)))))
+  (if (and (null acc) (not (xa-be-x64-has-mvclr-p xs))) xs (xa-be-x64-sw-drop-mvclr-go xs acc)))
 
 ;; Materialize hoisted prefix `sw-br`/`sw-trap` entries into frameless `.Lsw_` exit stubs and deduplicated `.Lswp_`
 ;; prologue bridges (outlining eligible single-value 1-call fast-return split continuations into `.Lswm_` mini-frames).
