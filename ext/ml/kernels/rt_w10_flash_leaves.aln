@@ -1,0 +1,811 @@
+;;; ext/ml/kernels/rt_w10_flash_leaves.aln -- Freestanding Typed Alien-S leaves for Wave 10-Hopper-Flash Lane B.
+;;;
+;;; Ports remaining pure-integer / bit-level / env-parsing / capability-gating / TMA-batch-setup /
+;;; CG2-config-packing / verb-routing / shape-parsing / graph-slot-validation / dispatch-planning /
+;;; live-cgraph-scanning / FP8-arg-parsing-and-routing logic out of:
+;;;   - ext/ml/rt_cuda_flash_fa4_sm100.h  (5 w10_fl_fa4_* exports)
+;;;   - ext/ml/rt_cuda_flash_attn.h       (9 w10_fl_fa_* exports)
+;;;   - ext/ml/rt_cuda_flash_b128.h       (6 w10_fl_fb128_* exports)
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
+;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+
+;; Shared flat C-ABI struct layouts pinned by _Static_assert in the three target headers.
+(def xa-w10-fl-layout-src ()
+  '(
+    ;; FA4 sm_100 prepare capability plan + 11-kernel dynamic SMEM table (56 bytes).
+    (struct-layout W10Fa4PrepPlan
+      (flags u32) (num_sms u32)
+      (s0 u32) (s1 u32) (s2 u32) (s3 u32) (s4 u32) (s5 u32)
+      (s6 u32) (s7 u32) (s8 u32) (s9 u32) (s10 u32) (pad u32))
+
+    ;; FA4 sm_100 pre-launch request input across BF16 fwd / FP8 fwd / BF16 bwd (128 bytes).
+    (struct-layout W10Fa4TryIn
+      (mode u64)
+      (p0 u64) (p1 u64) (p2 u64) (p3 u64) (p4 u64) (p5 u64) (p6 u64) (p7 u64) (p8 u64)
+      (b u32) (hq u32) (hkv u32) (sq u32) (sk u32) (d u32) (causal u32) (bshd u32)
+      (scale_bits u32) (vscale_bits u32) (state_bits u32) (num_sms u32))
+
+    ;; Mirror of W4dFa4LaunchReq (128 bytes, pinned in rt_cuda_flash_fa4_sm100.h).
+    (struct-layout W10Fa4LReq
+      (mode u64) (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+      (scale_bits u64) (vscale_bits u64) (causal u64) (bshd u64)
+      (ptr_or16 u64) (ptr_or4 u64) (ptr_req_nz u64) (flags u64) (num_sms i64))
+
+    ;; Mirror of W4dFa4LaunchPlan (24 bytes, pinned in rt_cuda_flash_fa4_sm100.h).
+    (struct-layout W10Fa4LPlan
+      (variant u32) (gx u32) (gy u32) (bx u32) (smem u32) (l2p u32))
+
+    ;; Mirror of W4dFa4TmapReq (80 bytes, pinned in rt_cuda_flash_fa4_sm100.h).
+    (struct-layout W10Fa4TReq
+      (kind u64) (ptr u64) (b i64) (h i64) (seq i64) (bshd u64)
+      (box_d u64) (box_s u64) (swizzle u64) (l2_promo u64))
+
+    ;; Mirror of RtFa4Cg2LaunchAttr (72 bytes, pinned in rt_cuda_flash_fa4_cg2_sm100.h).
+    (struct-layout W10Fa4Cg2Attr
+      (id u32) (pad u32) (cx u32) (cy u32) (cz u32) (pad1 u32)
+      (z0 u64) (z1 u64) (z2 u64) (z3 u64) (z4 u64) (z5 u64))
+
+    ;; Mirror of RtFa4Cg2LaunchConfig (56 bytes, pinned in rt_cuda_flash_fa4_sm100.h).
+    (struct-layout W10Fa4Cg2Cfg
+      (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (pad0 u32)
+      (stream u64) (attrs u64) (nattrs u32) (pad1 u32))
+
+    ;; Mirror of RtFlashShape (40 bytes, pinned in rt_cuda_flash_attn.h).
+    (struct-layout W10FaShape
+      (b u32) (hq u32) (hkv u32) (sq u32) (sk u32) (d u32)
+      (causal u32) (bshd u32) (accum u32) (scale_bits u32))
+
+    ;; Contiguous 48-byte flash_delta_* block inside RtSlot (pinned in rt_cuda_flash_attn.h).
+    (struct-layout W10FaSlotDelta
+      (ready u8) (p0 u8) (p1 u16) (dtype u32) (b u32) (hq u32) (sq u32) (pad u32)
+      (o_ptr u64) (do_ptr u64) (self_ptr u64))
+
+    ;; Graph slot validation table layout config (64 bytes, 8 x u64).
+    (struct-layout W10FaGraphSlotCfg
+      (max_slots u64) (slot_stride u64) (off_in_use u64) (off_gen u64)
+      (off_is_optim u64) (off_is_cuda u64) (off_epoch u64) (epoch u64))
+
+    ;; Training / IEEE forward launch plan (48 bytes, 6 x i64).
+    (struct-layout W10FaTrainFwdPlan
+      (flags i64) (fid i64) (groups i64) (gx i64) (gy i64) (smem i64))
+
+    ;; Mirror of RtFb128W4eReq (112 bytes, pinned in rt_cuda_flash_b128.h).
+    (struct-layout W10Fb128Req
+      (mode i64) (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+      (causal i64) (flags i64) (cc_maj i64) (ptr_or u64) (ptr_or2 u64)
+      (has_lse i64) (has_vt i64))))
+
+;; Shared pure-integer parsing, overflow-safe overlap, and IEEE-754 bit helpers.
+(def xa-w10-fl-util-src ()
+  '(
+    ;; Sign-extends the low 32 bits of v into i64.
+    (def- w10_sext32 ((v i64)) -> i64
+      (return (sar (shl v 32) 32)))
+
+    ;; Returns 1 iff unsigned byte ranges [a, a + la) and [b, b + lb) overlap or wrap 64-bit space.
+    (def- w10_ranges_ovlp ((a i64) (la i64) (b i64) (lb i64)) -> i64
+      (if (or (<= la 0) (<= lb 0)) (return 0))
+      (if (or (u< (+ a la) a) (u< (+ b lb) b)) (return 1))
+      (return (if (u<= a b) (if (u< (- b a) la) 1 0) (if (u< (- a b) lb) 1 0))))
+
+    ;; Loads a little-endian u64 from raw byte pointer p at byte offset off.
+    (def- fl_ptr_ld_u64 ((p (ptr u8)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at p (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))
+
+    ;; Loads a little-endian u64 from mutable byte pointer p at byte offset off.
+    (def- fl_mptr_ld_u64 ((p (ptr u8 mut)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at p (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))
+
+    ;; Stores a little-endian u64 to mutable byte pointer p at byte offset off.
+    (def- fl_mptr_st_u64 ((p (ptr u8 mut)) (off i64) (v i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 8)
+          (put-u8! p (+ off k) (bit-and (shr v (shl k 3)) 255))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Returns 1 iff f32 bit pattern u is strictly positive and finite
+    ;; (host callers additionally check isfinite(scale * log2e) under the active FPU rounding mode).
+    (def- w10_f32_pos_log2e_ok ((u i64)) -> i64
+      (let ((b i64 (bit-and u 4294967295)))
+        (return (if (and (u>= b 1) (u< b 2139095040)) 1 0))))
+
+    ;; Validates one NUL-terminated strict unsigned 64-bit decimal integer in buf[pos..n) without writes.
+    ;; Returns next index after NUL on success, or -1 on failure.
+    (def- w10_scan_u64_tok ((buf (slice u8)) (pos i64) (n i64)) -> i64
+      (if (or (< pos 0) (>= pos n)) (return -1))
+      (let ((i i64 pos) (v i64 0) (nd i64 0))
+        (while (< i n)
+          (let ((c i64 (at buf i)))
+            (if (= c 0) (break))
+            (if (or (< c 48) (> c 57)) (return -1))
+            (let ((d i64 (- c 48)))
+              (if (or (u> v 1844674407370955161)
+                      (and (= v 1844674407370955161) (> d 5)))
+                (return -1))
+              (set! v (+ (* v 10) d))
+              (set! nd (+ nd 1))))
+          (set! i (+ i 1)))
+        (if (or (= nd 0) (>= i n) (!= (at buf i) 0)) (return -1))
+        (return (+ i 1))))
+
+    ;; Parses one validated NUL-terminated unsigned 64-bit decimal integer from buf[pos..n) into i64.
+    (def- w10_parse_u64_val ((buf (slice u8)) (pos i64) (n i64)) -> i64
+      (let ((i i64 pos) (v i64 0))
+        (while (< i n)
+          (let ((c i64 (at buf i)))
+            (if (= c 0) (break))
+            (set! v (+ (* v 10) (- c 48))))
+          (set! i (+ i 1)))
+        (return v)))
+
+    ;; Parses one NUL-terminated strict signed 32-bit decimal integer from buf[pos..n) without writes.
+    ;; Returns ((next_pos << 32) | (val & 0xffffffff)) on success (always > 0), or -1 on failure.
+    (def- w10_parse_i32_val ((buf (slice u8)) (pos i64) (n i64)) -> i64
+      (if (or (< pos 0) (>= pos n) (> n 2147483647)) (return -1))
+      (let ((i i64 pos) (neg i64 0) (v i64 0) (nd i64 0))
+        (if (= (at buf i) 45)
+          (progn (set! neg 1) (set! i (+ i 1))))
+        (while (< i n)
+          (let ((c i64 (at buf i)))
+            (if (= c 0) (break))
+            (if (or (< c 48) (> c 57)) (return -1))
+            (let ((d i64 (- c 48)))
+              (if (or (> v 214748364)
+                      (and (= v 214748364) (> d (+ 7 neg))))
+                (return -1))
+              (set! v (+ (* v 10) d))
+              (set! nd (+ nd 1))))
+          (set! i (+ i 1)))
+        (if (or (= nd 0) (>= i n) (!= (at buf i) 0)) (return -1))
+        (let ((res i64 (if (!= neg 0) (- 0 v) v)))
+          (return (bit-or (shl (+ i 1) 32) (bit-and res 4294967295))))))))
+
+;; Group A1: ext/ml/rt_cuda_flash_fa4_sm100.h env, prepare, and launch-req leaves (3 exports).
+(def xa-w10-fl-fa4-a-src ()
+  '(
+    ;; Parses FA4 boolean env value: "0" -> 1, "1" -> 2, anything else or NULL -> 0.
+    (def w10_fl_fa4_env_code ((s (slice u8))) -> i64
+      (if (slice-null? s) (return 0))
+      (if (!= (len s) 1) (return 0))
+      (let ((c i64 (at s 0)))
+        (if (= c 48) (return 1))
+        (if (= c 49) (return 2))
+        (return 0)))
+
+    ;; Evaluates Blackwell FA4 sm_100 prepare eligibility (env, CC >= 10, SMEM thresholds, num_sms)
+    ;; and writes W10Fa4PrepPlan (56 B) with flags (b0=fwd, b1=bwd, b2=cg2) and all 11 kernel SMEM sizes.
+    ;; Returns 1 if eligible to load FA4, 0 if declined, -1 on invalid out buffer.
+    (def w10_fl_fa4_prepare_plan ((env (slice u8)) (cc_maj i64) (sms i64) (max_smem i64)
+                                  (has_lex i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof W10Fa4PrepPlan))) (return -1))
+      (field-put! W10Fa4PrepPlan flags out 0 0)
+      (field-put! W10Fa4PrepPlan num_sms out 0 (if (and (> sms 0) (<= sms 2147483647)) sms 152))
+      (field-put! W10Fa4PrepPlan pad out 0 0)
+      (if (or (= (call-leaf w10_fl_fa4_env_code env) 1) (< cc_maj 10) (< max_smem 199680))
+        (return 0))
+      (let* ((bwd_ok i64 (if (>= max_smem 232448) 2 0))
+             (cg2_ok i64 (if (and (!= has_lex 0) (>= max_smem 231424)) 4 0)))
+        (field-put! W10Fa4PrepPlan flags out 0 (bit-or 1 (bit-or bwd_ok cg2_ok)))
+        (field-put! W10Fa4PrepPlan s0 out 0 165888)
+        (field-put! W10Fa4PrepPlan s1 out 0 165888)
+        (field-put! W10Fa4PrepPlan s2 out 0 199680)
+        (field-put! W10Fa4PrepPlan s3 out 0 199680)
+        (field-put! W10Fa4PrepPlan s4 out 0 149504)
+        (field-put! W10Fa4PrepPlan s5 out 0 166912)
+        (field-put! W10Fa4PrepPlan s6 out 0 232448)
+        (field-put! W10Fa4PrepPlan s7 out 0 232448)
+        (field-put! W10Fa4PrepPlan s8 out 0 231424)
+        (field-put! W10Fa4PrepPlan s9 out 0 231424)
+        (field-put! W10Fa4PrepPlan s10 out 0 165888)
+        (return 1)))
+
+    ;; Validates pre-launch FA4 eligibility across mode 0 (BF16 fwd), 1 (FP8 fwd), 2 (BF16 bwd),
+    ;; computes ptr_or16/ptr_or4 and packed state/env flags, and fills 128-byte W4dFa4LaunchReq.
+    ;; Returns 1 if eligible to plan launch, 0 if declined or invalid slices.
+    (def w10_fl_fa4_pack_launch_req ((in (slice u8)) (req_out (slice u8 mut))) -> i64
+      (if (or (slice-null? in) (slice-null? req_out)
+              (< (len in) (sizeof W10Fa4TryIn)) (< (len req_out) (sizeof W10Fa4LReq)))
+        (return 0))
+      (let* ((mode i64 (field-get W10Fa4TryIn mode in 0))
+             (p0 i64 (field-get W10Fa4TryIn p0 in 0))
+             (p1 i64 (field-get W10Fa4TryIn p1 in 0))
+             (p2 i64 (field-get W10Fa4TryIn p2 in 0))
+             (p3 i64 (field-get W10Fa4TryIn p3 in 0))
+             (p4 i64 (field-get W10Fa4TryIn p4 in 0))
+             (p5 i64 (field-get W10Fa4TryIn p5 in 0))
+             (p6 i64 (field-get W10Fa4TryIn p6 in 0))
+             (p7 i64 (field-get W10Fa4TryIn p7 in 0))
+             (p8 i64 (field-get W10Fa4TryIn p8 in 0))
+             (b i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn b in 0)))
+             (hq i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn hq in 0)))
+             (hkv i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn hkv in 0)))
+             (sq i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn sq in 0)))
+             (sk i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn sk in 0)))
+             (d i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn d in 0)))
+             (cau i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn causal in 0)))
+             (bshd i64 (if (!= (field-get W10Fa4TryIn bshd in 0) 0) 1 0))
+             (sb i64 (field-get W10Fa4TryIn scale_bits in 0))
+             (vsb i64 (field-get W10Fa4TryIn vscale_bits in 0))
+             (stb i64 (field-get W10Fa4TryIn state_bits in 0))
+             (nsms i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn num_sms in 0)))
+             (det i64 (bit-and stb 1))
+             (ready i64 (bit-and (shr stb 1) 1))
+             (cg2_r i64 (bit-and (shr stb 2) 1))
+             (cg2_f i64 (bit-and (shr stb 3) 1))
+             (bwd_r i64 (bit-and (shr stb 4) 1)))
+        (if (or (u> mode 2) (= ready 0) (!= d 128) (= p0 0) (= p1 0) (= p2 0) (= p3 0))
+          (return 0))
+        (if (and (= mode 0) (or (< sq 128) (< sk 1))) (return 0))
+        (if (and (= mode 1) (or (< sq 1) (< sk 16))) (return 0))
+        (if (and (= mode 2)
+                 (or (!= det 0) (= bwd_r 0) (< sq 1) (< sk 1)
+                     (= p4 0) (= p5 0) (= p6 0) (= p7 0) (= p8 0)))
+          (return 0))
+        (let* ((or16 i64 (if (= mode 2)
+                           (bit-or (bit-or p0 p1) (bit-or (bit-or p2 p3) (bit-or p6 (bit-or p7 p8))))
+                           (bit-or (bit-or p0 p1) (bit-or p2 p3))))
+               (or4 i64 (if (= mode 1) p4 (bit-or p4 p5)))
+               (fl i64 (bit-or (bit-or det (shl cg2_r 1))
+                               (bit-or (shl cg2_f 2)
+                                       (bit-or (shl bwd_r 3)
+                                               (shl (bit-and (shr stb 8) 63) 4))))))
+          (field-put! W10Fa4LReq mode req_out 0 mode)
+          (field-put! W10Fa4LReq b req_out 0 b)
+          (field-put! W10Fa4LReq hq req_out 0 hq)
+          (field-put! W10Fa4LReq hkv req_out 0 hkv)
+          (field-put! W10Fa4LReq sq req_out 0 sq)
+          (field-put! W10Fa4LReq sk req_out 0 sk)
+          (field-put! W10Fa4LReq d req_out 0 d)
+          (field-put! W10Fa4LReq scale_bits req_out 0 sb)
+          (field-put! W10Fa4LReq vscale_bits req_out 0 (if (= mode 1) vsb 0))
+          (field-put! W10Fa4LReq causal req_out 0 cau)
+          (field-put! W10Fa4LReq bshd req_out 0 (if (= mode 1) 0 bshd))
+          (field-put! W10Fa4LReq ptr_or16 req_out 0 or16)
+          (field-put! W10Fa4LReq ptr_or4 req_out 0 or4)
+          (field-put! W10Fa4LReq ptr_req_nz req_out 0 1)
+          (field-put! W10Fa4LReq flags req_out 0 fl)
+          (field-put! W10Fa4LReq num_sms req_out 0 nsms)
+          (return 1))))))
+
+;; Group A2: ext/ml/rt_cuda_flash_fa4_sm100.h TMA batch and CG2 config leaves (2 exports).
+(def xa-w10-fl-fa4-b-src ()
+  '(
+    ;; Writes one 80-byte W10Fa4TReq entry at byte offset off inside out.
+    (def- w10_fa4_put_treq ((out (slice u8 mut)) (off i64) (kind i64) (ptr i64)
+                            (b i64) (h i64) (seq i64) (bshd i64)
+                            (bd i64) (bs i64) (swz i64) (l2p i64)) -> i64
+      (field-put! W10Fa4TReq kind out off kind)
+      (field-put! W10Fa4TReq ptr out off ptr)
+      (field-put! W10Fa4TReq b out off b)
+      (field-put! W10Fa4TReq h out off h)
+      (field-put! W10Fa4TReq seq out off seq)
+      (field-put! W10Fa4TReq bshd out off bshd)
+      (field-put! W10Fa4TReq box_d out off bd)
+      (field-put! W10Fa4TReq box_s out off bs)
+      (field-put! W10Fa4TReq swizzle out off swz)
+      (field-put! W10Fa4TReq l2_promo out off l2p)
+      (return 0))
+
+    ;; Populates 3 (fwd) or 5 (bwd) W4dFa4TmapReq descriptors into treqs_out for (mode, variant, l2p).
+    ;; Returns number of descriptors written (3 or 5), or 0 on invalid arguments / undersized buffer.
+    (def w10_fl_fa4_tmap_batch ((in (slice u8)) (variant i64) (l2p i64) (treqs_out (slice u8 mut))) -> i64
+      (if (or (slice-null? in) (slice-null? treqs_out) (< (len in) (sizeof W10Fa4TryIn))) (return 0))
+      (let* ((mode i64 (field-get W10Fa4TryIn mode in 0))
+             (b i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn b in 0)))
+             (hq i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn hq in 0)))
+             (hkv i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn hkv in 0)))
+             (sq i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn sq in 0)))
+             (sk i64 (call-leaf w10_sext32 (field-get W10Fa4TryIn sk in 0)))
+             (bshd i64 (if (!= (field-get W10Fa4TryIn bshd in 0) 0) 1 0))
+             (p0 i64 (field-get W10Fa4TryIn p0 in 0))
+             (p1 i64 (field-get W10Fa4TryIn p1 in 0))
+             (p2 i64 (field-get W10Fa4TryIn p2 in 0))
+             (p3 i64 (field-get W10Fa4TryIn p3 in 0))
+             (p6 i64 (field-get W10Fa4TryIn p6 in 0)))
+        (if (= mode 0)
+          (let ((l2 i64 (if (= variant 1) l2p 2)) (kbs i64 (if (= variant 1) 64 128)))
+            (if (or (and (!= variant 1) (!= variant 2) (!= variant 3)) (< (len treqs_out) 240)) (return 0))
+            (call-leaf w10_fa4_put_treq treqs_out 0   0 p0 b hq  sq bshd 64 128 3 l2)
+            (call-leaf w10_fa4_put_treq treqs_out 80  0 p1 b hkv sk bshd 64 kbs 3 l2)
+            (call-leaf w10_fa4_put_treq treqs_out 160 0 p2 b hkv sk bshd 64 128 3 l2)
+            (return 3)))
+        (if (= mode 1)
+          (let ((l2 i64 (if (= variant 1) l2p 2))
+                (kbs i64 (if (= variant 1) 64 128))
+                (vbd i64 (if (= variant 1) 64 128))
+                (vsw i64 (if (= variant 1) 2 3)))
+            (if (or (and (!= variant 1) (!= variant 2) (!= variant 3)) (< (len treqs_out) 240)) (return 0))
+            (call-leaf w10_fa4_put_treq treqs_out 0   1 p0 b hq  sq 0 128 128 3   l2)
+            (call-leaf w10_fa4_put_treq treqs_out 80  1 p1 b hkv sk 0 128 kbs 3   l2)
+            (call-leaf w10_fa4_put_treq treqs_out 160 1 p2 b hkv sk 0 vbd 128 vsw l2)
+            (return 3)))
+        (if (= mode 2)
+          (progn
+            (if (or (!= variant 4) (< (len treqs_out) 400)) (return 0))
+            (call-leaf w10_fa4_put_treq treqs_out 0   0 p0 b hq  sq bshd 64 128 3 2)
+            (call-leaf w10_fa4_put_treq treqs_out 80  0 p1 b hkv sk bshd 64 128 3 2)
+            (call-leaf w10_fa4_put_treq treqs_out 160 0 p2 b hkv sk bshd 64 128 3 2)
+            (call-leaf w10_fa4_put_treq treqs_out 240 0 p3 b hq  sq bshd 64 128 3 2)
+            (call-leaf w10_fa4_put_treq treqs_out 320 2 p6 b hq  sq bshd 32 128 3 0)
+            (return 5)))
+        (return 0)))
+
+    ;; Validates CG2 W4dFa4LaunchPlan (variant==1, even gx>0, bx>0, smem>0) and populates
+    ;; 72-byte RtFa4Cg2LaunchAttr and 56-byte RtFa4Cg2LaunchConfig. Returns 1 ok, 0 invalid.
+    (def w10_fl_fa4_cg2_pack_cfg ((lp (slice u8)) (stream_u64 i64) (attr_ptr i64)
+                                  (attr_out (slice u8 mut)) (cfg_out (slice u8 mut))) -> i64
+      (if (or (slice-null? lp) (slice-null? attr_out) (slice-null? cfg_out)
+              (< (len lp) (sizeof W10Fa4LPlan)) (< (len attr_out) (sizeof W10Fa4Cg2Attr))
+              (< (len cfg_out) (sizeof W10Fa4Cg2Cfg)) (= attr_ptr 0))
+        (return 0))
+      (let* ((var i64 (field-get W10Fa4LPlan variant lp 0))
+             (gx i64 (field-get W10Fa4LPlan gx lp 0))
+             (bx i64 (field-get W10Fa4LPlan bx lp 0))
+             (sm i64 (field-get W10Fa4LPlan smem lp 0)))
+        (if (or (!= var 1) (= gx 0) (!= (bit-and gx 1) 0) (= bx 0) (= sm 0)) (return 0))
+        (field-put! W10Fa4Cg2Attr id attr_out 0 4)
+        (field-put! W10Fa4Cg2Attr pad attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr cx attr_out 0 2)
+        (field-put! W10Fa4Cg2Attr cy attr_out 0 1)
+        (field-put! W10Fa4Cg2Attr cz attr_out 0 1)
+        (field-put! W10Fa4Cg2Attr pad1 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z0 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z1 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z2 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z3 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z4 attr_out 0 0)
+        (field-put! W10Fa4Cg2Attr z5 attr_out 0 0)
+        (field-put! W10Fa4Cg2Cfg gx cfg_out 0 gx)
+        (field-put! W10Fa4Cg2Cfg gy cfg_out 0 1)
+        (field-put! W10Fa4Cg2Cfg gz cfg_out 0 1)
+        (field-put! W10Fa4Cg2Cfg bx cfg_out 0 bx)
+        (field-put! W10Fa4Cg2Cfg by cfg_out 0 1)
+        (field-put! W10Fa4Cg2Cfg bz cfg_out 0 1)
+        (field-put! W10Fa4Cg2Cfg smem cfg_out 0 sm)
+        (field-put! W10Fa4Cg2Cfg pad0 cfg_out 0 0)
+        (field-put! W10Fa4Cg2Cfg stream cfg_out 0 stream_u64)
+        (field-put! W10Fa4Cg2Cfg attrs cfg_out 0 attr_ptr)
+        (field-put! W10Fa4Cg2Cfg nattrs cfg_out 0 1)
+        (field-put! W10Fa4Cg2Cfg pad1 cfg_out 0 0)
+        (return 1)))))
+
+;; Group B1: ext/ml/rt_cuda_flash_attn.h verb classification and shape parsing leaves (2 exports).
+(def xa-w10-fl-fa-a-src ()
+  '(
+    ;; O(1) classifier for all 7 FLASH_ATTN_* verbs + optional trailing layout/accum token + argc check.
+    ;; Returns 0 if non-matching; else positive packed bits (kind | nslots<<4 | mf<<8 | opt_flags<<16)
+    ;; on valid argc, or negative (-packed) on bad argc.
+    (def w10_fl_fa_classify_verb ((verb (slice u8)) (ntoks i64) (opt (slice u8))) -> i64
+      (if (slice-null? verb) (return 0))
+      (let ((n i64 (len verb)))
+        (if (or (< n 14) (!= (load-u64 verb 0) 6071238536911211590)) (return 0))
+        (let ((kind i64 0))
+          (if (and (= n 18) (= (load-u64 verb 8) 4706337830440226388) (= (load-u16 verb 16) 17746))
+            (set! kind 1))
+          (if (and (= n 14) (= (load-u32 verb 8) 1180651092) (= (load-u16 verb 12) 17495))
+            (set! kind 2))
+          (if (and (= n 14) (= (load-u32 verb 8) 1113542228) (= (load-u16 verb 12) 17495))
+            (set! kind 3))
+          (if (and (= n 19) (= (load-u64 verb 8) 6864969370882231892) (= (at verb 18) 68))
+            (let ((w16 i64 (load-u16 verb 16)))
+              (if (= w16 22342) (set! kind 4))
+              (if (= w16 22338) (set! kind 5))))
+          (if (and (= n 20) (= (load-u64 verb 8) 5641111830116912724))
+            (let ((w16 i64 (load-u32 verb 16)))
+              (if (= w16 1146570335) (set! kind 6))
+              (if (= w16 1146569311) (set! kind 7))))
+          (if (= kind 0) (return 0))
+          (if (= kind 1) (return (if (= ntoks 3) 1 -1)))
+          (let* ((bwd i64 (if (or (= kind 3) (= kind 5) (= kind 7)) 1 0))
+                 (trn i64 (if (>= kind 4) 1 0))
+                 (ns i64 (if (!= bwd 0) 10 6))
+                 (req i64 (+ 11 ns))
+                 (bshd_ok i64 (if (or (= kind 2) (= kind 6) (= kind 7)) 1 0))
+                 (tbwd i64 (if (= kind 7) 1 0))
+                 (bf16_v i64 (if (or (= kind 6) (= kind 7)) 1 0))
+                 (mf i64 (bit-or bwd
+                           (bit-or (shl trn 1)
+                             (bit-or (shl (if (= kind 4) 1 0) 2)
+                               (bit-or (shl (if (= kind 5) 1 0) 3)
+                                 (bit-or (shl (if (= kind 6) 1 0) 4)
+                                         (shl tbwd 5)))))))
+                 (bshd i64 0) (acc i64 0))
+            (if (and (= ntoks (+ req 1)) (not (slice-null? opt)))
+              (let ((on i64 (len opt)))
+                (if (and (!= bshd_ok 0)
+                         (or (and (= on 4) (= (load-u32 opt 0) 1684566882))
+                             (and (= on 11) (= (load-u64 opt 0) 7078942237026509164)
+                                  (= (load-u16 opt 8) 26739) (= (at opt 10) 100))))
+                  (set! bshd 1))
+                (if (and (!= tbwd 0) (= on 5) (= (load-u32 opt 0) 1969447777) (= (at opt 4) 109))
+                  (set! acc 1))
+                (if (and (!= tbwd 0) (= on 10) (= (load-u64 opt 0) 7161674894783574882) (= (load-u16 opt 8) 28021))
+                  (progn (set! bshd 1) (set! acc 1)))))
+            (let* ((ofl i64 (bit-or bshd
+                              (bit-or (shl acc 1)
+                                (bit-or (shl bshd_ok 2)
+                                  (bit-or (shl tbwd 3)
+                                    (bit-or (shl bf16_v 4)
+                                      (bit-or (shl bwd 5) (shl trn 6))))))))
+                   (pk i64 (bit-or kind (bit-or (shl ns 4) (bit-or (shl mf 8) (shl ofl 16))))))
+              (if (and (!= ntoks req) (= bshd 0) (= acc 0))
+                (return (- 0 pk)))
+              (return pk))))))
+
+    ;; Parses 7 NUL-delimited strict ASCII i32 tokens (B Hq Hkv Sq Sk D causal) from packed,
+    ;; validates shape/scale/causal, and atomically writes RtFlashShape (40 B, preserving bshd/accum).
+    ;; Never mutates shape_out on error. Returns 0 ok, -1 parse error, -2 invalid shape/scale/causal.
+    (def w10_fl_fa_parse_shape ((packed (slice u8)) (scale_bits i64) (shape_out (slice u8 mut))) -> i64
+      (if (or (slice-null? packed) (slice-null? shape_out) (< (len shape_out) (sizeof W10FaShape)))
+        (return -1))
+      (let ((n i64 (len packed)))
+        (if (<= n 0) (return -1))
+        (let* ((r0 i64 (call-leaf w10_parse_i32_val packed 0 n))
+               (r1 i64 (if (< r0 0) -1 (call-leaf w10_parse_i32_val packed (shr r0 32) n)))
+               (r2 i64 (if (< r1 0) -1 (call-leaf w10_parse_i32_val packed (shr r1 32) n)))
+               (r3 i64 (if (< r2 0) -1 (call-leaf w10_parse_i32_val packed (shr r2 32) n)))
+               (r4 i64 (if (< r3 0) -1 (call-leaf w10_parse_i32_val packed (shr r3 32) n)))
+               (r5 i64 (if (< r4 0) -1 (call-leaf w10_parse_i32_val packed (shr r4 32) n)))
+               (r6 i64 (if (< r5 0) -1 (call-leaf w10_parse_i32_val packed (shr r5 32) n))))
+          (if (or (< r6 0) (!= (shr r6 32) n)) (return -1))
+          (if (u> scale_bits 4294967295) (return -2))
+          (let* ((b i64 (call-leaf w10_sext32 r0))
+                 (hq i64 (call-leaf w10_sext32 r1))
+                 (hkv i64 (call-leaf w10_sext32 r2))
+                 (sq i64 (call-leaf w10_sext32 r3))
+                 (sk i64 (call-leaf w10_sext32 r4))
+                 (d i64 (call-leaf w10_sext32 r5))
+                 (cau i64 (call-leaf w10_sext32 r6)))
+            (if (or (<= b 0) (<= hq 0) (<= hkv 0) (<= sq 0) (<= sk 0)
+                    (and (!= d 32) (!= d 64) (!= d 128))
+                    (and (!= cau 0) (!= cau 1))
+                    (= (bit-and (shr scale_bits 23) 255) 255))
+              (return -2))
+            (let ((g i64 (udiv hq hkv)))
+              (if (!= (* g hkv) hq) (return -2)))
+            (if (or (!= (umulh b hq) 0) (> (* b hq) 65535)) (return -2))
+            (let ((qh i64 (* b hq)) (kvh i64 (* b hkv)))
+              (if (or (!= (umulh qh sq) 0) (> (* qh sq) 2147483520)
+                      (!= (umulh kvh sk) 0) (> (* kvh sk) 2147483520))
+                (return -2))
+              (field-put! W10FaShape b shape_out 0 (bit-and b 4294967295))
+              (field-put! W10FaShape hq shape_out 0 (bit-and hq 4294967295))
+              (field-put! W10FaShape hkv shape_out 0 (bit-and hkv 4294967295))
+              (field-put! W10FaShape sq shape_out 0 (bit-and sq 4294967295))
+              (field-put! W10FaShape sk shape_out 0 (bit-and sk 4294967295))
+              (field-put! W10FaShape d shape_out 0 (bit-and d 4294967295))
+              (field-put! W10FaShape causal shape_out 0 (bit-and cau 4294967295))
+              (field-put! W10FaShape scale_bits shape_out 0 scale_bits)
+              (return 0))))))))
+
+;; Group B2: ext/ml/rt_cuda_flash_attn.h graph-slot, train-fwd, gate, delta, and capture leaves (7 exports).
+(def xa-w10-fl-fa-b-src ()
+  '(
+    ;; Validates all captured FlashAttention graph handles in handles[0..n) against RtSlot table
+    ;; in O(n), checking slot range, gen match, in_use, !is_optim_state, and updating last_use_epoch.
+    ;; Validates non-overlap directly from actual pointer addresses (handles vs slots_buf).
+    ;; Returns 0 if all handles are live, -(idx + 1) on first stale handle, or -999999 on invalid cfg/overlap.
+    (def w10_fl_fa_validate_graph_slots ((handles (ptr u8)) (hlen i64)
+                                         (slots_buf (ptr u8 mut)) (slen i64)
+                                         (cfg (slice u8))) -> i64
+      (if (or (slice-null? cfg) (< (len cfg) (sizeof W10FaGraphSlotCfg))) (return -999999))
+      (if (or (< hlen 0) (< slen 0) (!= (bit-and hlen 7) 0)) (return -999999))
+      (if (= hlen 0) (return 0))
+      (if (or (ptr-null? handles) (ptr-null? slots_buf)) (return -999999))
+      (let* ((max_s i64 (field-get W10FaGraphSlotCfg max_slots cfg 0))
+             (strd i64 (field-get W10FaGraphSlotCfg slot_stride cfg 0))
+             (o_use i64 (field-get W10FaGraphSlotCfg off_in_use cfg 0))
+             (o_gen i64 (field-get W10FaGraphSlotCfg off_gen cfg 0))
+             (o_opt i64 (field-get W10FaGraphSlotCfg off_is_optim cfg 0))
+             (o_cu i64 (field-get W10FaGraphSlotCfg off_is_cuda cfg 0))
+             (o_ep i64 (field-get W10FaGraphSlotCfg off_epoch cfg 0))
+             (ep i64 (field-get W10FaGraphSlotCfg epoch cfg 0)))
+        (if (or (<= max_s 1) (> max_s 32768) (< strd 24)
+                (< o_use 0) (>= o_use strd) (< o_opt 0) (>= o_opt strd)
+                (< o_cu 0) (>= o_cu strd) (< o_gen 0) (> o_gen (- strd 8))
+                (< o_ep 0) (> o_ep (- strd 8))
+                (!= (umulh max_s strd) 0) (u> (* max_s strd) slen))
+          (return -999999))
+        (if (!= (call-leaf w10_ranges_ovlp (ptr-addr handles) hlen (ptr-addr slots_buf) slen) 0)
+          (return -999999))
+        (let ((cnt i64 (shr hlen 3)) (i i64 0))
+          (while (< i cnt)
+            (let* ((h i64 (call-leaf fl_ptr_ld_u64 handles (shl i 3)))
+                   (slot i64 (bit-and h 32767))
+                   (gen i64 (shr h 15)))
+              (if (or (<= slot 0) (>= slot max_s) (= gen 0))
+                (return (- -1 i)))
+              (let ((base i64 (* slot strd)))
+                (if (or (= (at slots_buf (+ base o_use)) 0)
+                        (!= (call-leaf fl_mptr_ld_u64 slots_buf (+ base o_gen)) gen))
+                  (return (- -1 i)))
+                (if (!= (at slots_buf (+ base o_cu)) 0)
+                  (call-leaf fl_mptr_st_u64 slots_buf (+ base o_ep) ep))
+                (if (!= (at slots_buf (+ base o_opt)) 0)
+                  (return (- -1 i)))))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Plans IEEE forward (ieee!=0) and BF16 training forward (ieee==0) dispatch flags and launch grid.
+    ;; Fills W10FaTrainFwdPlan (48 B). Returns 0 ok, -1 on invalid shape/slices.
+    (def w10_fl_fa_plan_train_fwd ((sh (slice u8)) (ieee i64) (has_sm90a i64)
+                                   (out (slice u8 mut))) -> i64
+      (if (or (slice-null? sh) (slice-null? out)
+              (< (len sh) (sizeof W10FaShape)) (< (len out) (sizeof W10FaTrainFwdPlan)))
+        (return -1))
+      (let* ((b i64 (call-leaf w10_sext32 (field-get W10FaShape b sh 0)))
+             (hq i64 (call-leaf w10_sext32 (field-get W10FaShape hq sh 0)))
+             (hkv i64 (call-leaf w10_sext32 (field-get W10FaShape hkv sh 0)))
+             (sq i64 (call-leaf w10_sext32 (field-get W10FaShape sq sh 0)))
+             (sk i64 (call-leaf w10_sext32 (field-get W10FaShape sk sh 0)))
+             (d i64 (call-leaf w10_sext32 (field-get W10FaShape d sh 0)))
+             (cau i64 (call-leaf w10_sext32 (field-get W10FaShape causal sh 0)))
+             (bshd i64 (call-leaf w10_sext32 (field-get W10FaShape bshd sh 0))))
+        (if (or (<= b 0) (<= hq 0) (<= hkv 0) (<= sq 0) (<= sk 0)
+                (!= (umulh b hq) 0) (> (* b hq) 65535))
+          (return -1))
+        (let ((grp i64 (udiv hq hkv)))
+          (if (!= (* grp hkv) hq) (return -1))
+          (let ((bhq i64 (* b hq)) (qt i64 (shr (+ sq 63) 6)))
+            (if (!= ieee 0)
+              (progn
+                (field-put! W10FaTrainFwdPlan flags out 0 0)
+                (field-put! W10FaTrainFwdPlan fid out 0 0)
+                (field-put! W10FaTrainFwdPlan groups out 0 grp)
+                (field-put! W10FaTrainFwdPlan gx out 0 bhq)
+                (field-put! W10FaTrainFwdPlan gy out 0 qt)
+                (field-put! W10FaTrainFwdPlan smem out 0 68608)
+                (return 0)))
+            (let* ((try90 i64 (if (and (!= bshd 0) (= d 128) (>= sq 128)
+                                       (or (= cau 0) (= sq sk)) (!= has_sm90a 0)) 1 0))
+                   (try128 i64 (if (and (= d 128) (>= sq 128)) 2 0))
+                   (fid i64 (if (!= bshd 0) (if (= d 128) 10 9) (if (= d 128) 8 7)))
+                   (sm i64 (* 640 (if (= d 128) 128 64))))
+              (field-put! W10FaTrainFwdPlan flags out 0 (bit-or try90 try128))
+              (field-put! W10FaTrainFwdPlan fid out 0 fid)
+              (field-put! W10FaTrainFwdPlan groups out 0 grp)
+              (field-put! W10FaTrainFwdPlan gx out 0 qt)
+              (field-put! W10FaTrainFwdPlan gy out 0 bhq)
+              (field-put! W10FaTrainFwdPlan smem out 0 sm)
+              (return 0))))))
+
+    ;; Computes splitk.force_gqa8_tc bitmask from ALIEN_ML_FORCE_GQA8_TC (fg) and ALIEN_ML_FA_GQA_DECODE (sp).
+    (def w10_fl_fa_fwd_force_flags ((fg (slice u8)) (sp (slice u8))) -> i64
+      (let ((f1 i64 (if (= (call-leaf w10_fl_fa4_env_code fg) 2) 2 0))
+            (f2 i64 (if (= (call-leaf w10_fl_fa4_env_code sp) 2) 4 0)))
+        (return (bit-or 1 (bit-or f1 f2)))))
+
+    ;; Computes train_bwd flags: bits0..2 for w4a_fa_plan_bwd (ieee | v2_ok<<2), bit4 for try_fa4.
+    (def w10_fl_fa_train_bwd_gate ((v2_env (slice u8)) (qkvdo_or i64) (dkdv_or i64)
+                                   (has_v2 i64) (ieee i64) (d i64)) -> i64
+      (let* ((v2_ok i64 (if (and (!= (call-leaf w10_fl_fa4_env_code v2_env) 1)
+                                 (= (bit-and qkvdo_or 15) 0)
+                                 (= (bit-and dkdv_or 7) 0)
+                                 (!= has_v2 0)) 4 0))
+             (ie i64 (if (!= ieee 0) 1 0))
+             (fa4 i64 (if (and (= ie 0) (= d 128)) 16 0)))
+        (return (bit-or ie (bit-or v2_ok fa4)))))
+
+    ;; Evaluates rt_cuda_flash_prepare preconditions: returns 0 ok, -1 ERR_NO_CUDA, -2 ERR_UNSUPPORTED, -3 ERR_INVALID_ARG.
+    (def w10_fl_fa_prepare_gate ((is_cuda i64) (loaded i64) (is_mock i64) (sm_num i64) (is_cap i64)) -> i64
+      (if (or (= is_cuda 0) (= loaded 0)) (return -1))
+      (if (or (!= is_mock 0) (< sm_num 80)) (return -2))
+      (if (!= is_cap 0) (return -3))
+      (return 0))
+
+    ;; Writes contiguous 48-byte flash_delta_* metadata directly into RtSlot; returns 1 ok, 0 on null/short slice.
+    (def w10_fl_fa_pack_delta ((out (slice u8 mut)) (bshd i64) (dt i64) (b i64) (hq i64) (sq i64)
+                               (o_ptr i64) (do_ptr i64) (self_ptr i64)) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof W10FaSlotDelta))
+              (u> dt 4294967295) (u> b 4294967295) (u> hq 4294967295) (u> sq 4294967295))
+        (return 0))
+      (field-put! W10FaSlotDelta ready out 0 (if (!= bshd 0) 2 1))
+      (field-put! W10FaSlotDelta dtype out 0 dt)
+      (field-put! W10FaSlotDelta b out 0 b)
+      (field-put! W10FaSlotDelta hq out 0 hq)
+      (field-put! W10FaSlotDelta sq out 0 sq)
+      (field-put! W10FaSlotDelta o_ptr out 0 o_ptr)
+      (field-put! W10FaSlotDelta do_ptr out 0 do_ptr)
+      (field-put! W10FaSlotDelta self_ptr out 0 self_ptr)
+      (return 1))
+
+    ;; Overflow-safe amortized compaction trigger for rt_cuda_flash_capture_slots.
+    ;; Returns 1 iff n > 0 && cap >= n && (cap - n) < count && n >= 2 * sorted_n.
+    (def w10_fl_fa_capture_should_compact ((cap i64) (n i64) (sorted_n i64) (count i64)) -> i64
+      (if (or (<= n 0) (<= count 0) (< cap 0) (< sorted_n 0) (u< cap n)) (return 0))
+      (if (u>= (- cap n) count) (return 0))
+      (if (u> sorted_n 4611686018427387903) (return 0))
+      (return (if (u>= n (shl sorted_n 1)) 1 0)))))
+
+;; Group C1: ext/ml/rt_cuda_flash_b128.h verb, cgraph, ensure-gate, and bf16-prep leaves (4 exports).
+(def xa-w10-fl-fb128-a-src ()
+  '(
+    ;; O(1) classifier for FLASH_ATTN_FP8_PREPARE (1 ok / -1 bad argc) and FLASH_ATTN_FP8_FWD (2 ok / -2 bad argc).
+    ;; Returns 0 for any non-matching verb.
+    (def w10_fl_fb128_classify_verb ((verb (slice u8)) (ntoks i64)) -> i64
+      (if (slice-null? verb) (return 0))
+      (let ((n i64 (len verb)))
+        (if (or (< n 18) (!= (load-u64 verb 0) 6071238536911211590)) (return 0))
+        (if (and (= n 22) (= (load-u64 verb 8) 5791409563250937428)
+                 (= (load-u32 verb 16) 1095779666) (= (load-u16 verb 20) 17746))
+          (return (if (= ntoks 3) 1 -1)))
+        (if (and (= n 18) (= (load-u64 verb 8) 5070833622871658068) (= (load-u16 verb 16) 17495))
+          (return (if (or (= ntoks 17) (= ntoks 18)) 2 -2)))
+        (return 0)))
+
+    ;; Scans cgraphs[1..max_cgraphs-1] for any live graph (in_use != 0) in O(max_cgraphs).
+    ;; Fails closed (returns 1) on invalid/truncated buffer so retired VRAM buffers are never prematurely freed.
+    (def w10_fl_fb128_has_live_cgraphs ((is_capturing i64) (cgraphs (slice u8))
+                                        (max_cg i64) (stride i64) (in_use_off i64)) -> i64
+      (if (!= is_capturing 0) (return 1))
+      (if (or (slice-null? cgraphs) (< (len cgraphs) 0) (< max_cg 1) (<= stride 0)
+              (< in_use_off 0) (>= in_use_off stride)
+              (!= (umulh max_cg stride) 0) (u> (* max_cg stride) (len cgraphs)))
+        (return 1))
+      (let ((g i64 1))
+        (while (< g max_cg)
+          (if (!= (at cgraphs (+ (* g stride) in_use_off)) 0) (return 1))
+          (set! g (+ g 1)))
+        (return 0)))
+
+    ;; Unified capability gate for rt_flash_b128_ensure_bf16 (mode=0) and ensure_fp8 (mode=1).
+    ;; state_bits: b0=is_cuda, b1=loaded, b2=is_mock, b3=has_mod, b4=tried, b5=is_capturing, b6=cc_ok.
+    ;; Returns: 1 ready, 2 proceed to load, 0 silent decline, -1 ERR_UNSUPPORTED(dev), -2 ERR_CAPTURE, -3 ERR_UNSUPPORTED(sm89).
+    (def w10_fl_fb128_ensure_gate ((mode i64) (stb i64) (max_smem i64) (cc_maj i64) (cc_min i64)) -> i64
+      (let ((cuda i64 (bit-and stb 1))
+            (loaded i64 (bit-and (shr stb 1) 1))
+            (mock i64 (bit-and (shr stb 2) 1))
+            (has_m i64 (bit-and (shr stb 3) 1))
+            (tried i64 (bit-and (shr stb 4) 1))
+            (cap i64 (bit-and (shr stb 5) 1))
+            (cc_ok i64 (bit-and (shr stb 6) 1)))
+        (if (= mode 0)
+          (progn
+            (if (or (= cuda 0) (= loaded 0) (!= mock 0)) (return 0))
+            (if (!= has_m 0) (return 1))
+            (if (or (!= tried 0) (!= cap 0) (< max_smem 65536) (= cc_ok 0) (< cc_maj 8)) (return 0))
+            (return 2)))
+        (if (= mode 1)
+          (progn
+            (if (or (= cuda 0) (= loaded 0) (!= mock 0)) (return -1))
+            (if (!= has_m 0) (return 1))
+            (if (!= cap 0) (return -2))
+            (if (or (= cc_ok 0) (< cc_maj 8) (and (= cc_maj 8) (< cc_min 9))) (return -3))
+            (return 2)))
+        (return 0)))
+
+    ;; Validates env override & IEEE-754 f32 scale bits and updates 112-byte RtFb128W4eReq in place
+    ;; for mode 0 (BF16 Br=128 fwd) or mode 1 (GQA-8/16 decode). Returns 1 eligible, 0 declined.
+    (def w10_fl_fb128_bf16_prep ((mode i64) (env (slice u8)) (scale_bits i64)
+                                 (req_io (slice u8 mut))) -> i64
+      (if (or (slice-null? req_io) (< (len req_io) (sizeof W10Fb128Req))) (return 0))
+      (let ((ec i64 (call-leaf w10_fl_fa4_env_code env)))
+        (if (= ec 1) (return 0))
+        (if (= mode 0)
+          (if (= (call-leaf w10_f32_pos_log2e_ok scale_bits) 0) (return 0))
+          (if (= mode 1)
+            (if (u>= (bit-and scale_bits 2147483647) 2139095040) (return 0))
+            (return 0)))
+        (field-put! W10Fb128Req mode req_io 0 mode)
+        (if (= mode 1)
+          (progn
+            (field-put! W10Fb128Req sq req_io 0 1)
+            (if (= ec 2)
+              (field-put! W10Fb128Req flags req_io 0
+                          (bit-or (field-get W10Fb128Req flags req_io 0) 2)))))
+        (return 1)))))
+
+;; Group C2: ext/ml/rt_cuda_flash_b128.h FP8 arg parsing and routing leaves (2 exports).
+(def xa-w10-fl-fb128-b-src ()
+  '(
+    ;; Parses all 12 or 13 NUL-delimited integer/handle/layout tokens for FLASH_ATTN_FP8_FWD
+    ;; (h0..h4, B, Hq, Hkv, Sq, Sk, D, causal, [bshd|h5]) and validates IEEE-754 f64/f32 scale bits
+    ;; (sc32_pair packs qks_f32 in low 32 bits and vs_f32 in high 32 bits).
+    ;; Atomically writes hs[6] (48 B) + RtFb128W4eReq (112 B) into out (160 B); never mutates out on error.
+    (def w10_fl_fb128_fp8_parse_args ((packed (slice u8)) (narg i64) (qks64 i64) (vs64 i64)
+                                      (sc32_pair i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? packed) (slice-null? out)
+              (and (!= narg 14) (!= narg 15)) (< (len out) 160))
+        (return 0))
+      (let* ((qk64 i64 (bit-and qks64 9223372036854775807))
+             (v64 i64 (bit-and vs64 9223372036854775807))
+             (qk32 i64 (bit-and sc32_pair 4294967295))
+             (vs32 i64 (bit-and (shr sc32_pair 32) 2147483647)))
+        (if (or (u>= qk64 9218868437227405312) (u>= v64 9218868437227405312)
+                (= (call-leaf w10_f32_pos_log2e_ok qk32) 0) (u>= vs32 2139095040))
+          (return 0)))
+      (let ((n i64 (len packed)))
+        (if (<= n 0) (return 0))
+        (let* ((p0 i64 (call-leaf w10_scan_u64_tok packed 0 n))
+               (p1 i64 (if (< p0 0) -1 (call-leaf w10_scan_u64_tok packed p0 n)))
+               (p2 i64 (if (< p1 0) -1 (call-leaf w10_scan_u64_tok packed p1 n)))
+               (p3 i64 (if (< p2 0) -1 (call-leaf w10_scan_u64_tok packed p2 n)))
+               (p4 i64 (if (< p3 0) -1 (call-leaf w10_scan_u64_tok packed p3 n)))
+               (r0 i64 (if (< p4 0) -1 (call-leaf w10_parse_i32_val packed p4 n)))
+               (r1 i64 (if (< r0 0) -1 (call-leaf w10_parse_i32_val packed (shr r0 32) n)))
+               (r2 i64 (if (< r1 0) -1 (call-leaf w10_parse_i32_val packed (shr r1 32) n)))
+               (r3 i64 (if (< r2 0) -1 (call-leaf w10_parse_i32_val packed (shr r2 32) n)))
+               (r4 i64 (if (< r3 0) -1 (call-leaf w10_parse_i32_val packed (shr r3 32) n)))
+               (r5 i64 (if (< r4 0) -1 (call-leaf w10_parse_i32_val packed (shr r4 32) n)))
+               (r6 i64 (if (< r5 0) -1 (call-leaf w10_parse_i32_val packed (shr r5 32) n))))
+          (if (< r6 0) (return 0))
+          (let ((p i64 (shr r6 32)) (is_bshd i64 0) (h5_off i64 -1))
+            (if (= narg 15)
+              (if (and (= (- n p) 5) (= (load-u32 packed p) 1684566882) (= (at packed (+ p 4)) 0))
+                (progn (set! is_bshd 1) (set! p n))
+                (progn
+                  (set! h5_off p)
+                  (set! p (call-leaf w10_scan_u64_tok packed p n))
+                  (if (< p 0) (return 0)))))
+            (if (!= p n) (return 0))
+            (let* ((h0 i64 (call-leaf w10_parse_u64_val packed 0 n))
+                   (h1 i64 (call-leaf w10_parse_u64_val packed p0 n))
+                   (h2 i64 (call-leaf w10_parse_u64_val packed p1 n))
+                   (h3 i64 (call-leaf w10_parse_u64_val packed p2 n))
+                   (h4 i64 (call-leaf w10_parse_u64_val packed p3 n))
+                   (h5 i64 (if (>= h5_off 0) (call-leaf w10_parse_u64_val packed h5_off n) 0)))
+              (put-u64! out 0 h0)
+              (put-u64! out 8 h1)
+              (put-u64! out 16 h2)
+              (put-u64! out 24 h3)
+              (put-u64! out 32 h4)
+              (put-u64! out 40 h5)
+              (field-put! W10Fb128Req mode out 48 is_bshd)
+              (field-put! W10Fb128Req b out 48 (call-leaf w10_sext32 r0))
+              (field-put! W10Fb128Req hq out 48 (call-leaf w10_sext32 r1))
+              (field-put! W10Fb128Req hkv out 48 (call-leaf w10_sext32 r2))
+              (field-put! W10Fb128Req sq out 48 (call-leaf w10_sext32 r3))
+              (field-put! W10Fb128Req sk out 48 (call-leaf w10_sext32 r4))
+              (field-put! W10Fb128Req d out 48 (call-leaf w10_sext32 r5))
+              (field-put! W10Fb128Req causal out 48 (call-leaf w10_sext32 r6))
+              (field-put! W10Fb128Req flags out 48 0)
+              (field-put! W10Fb128Req cc_maj out 48 0)
+              (field-put! W10Fb128Req ptr_or out 48 0)
+              (field-put! W10Fb128Req ptr_or2 out 48 0)
+              (field-put! W10Fb128Req has_lse out 48 (if (!= h4 0) 1 0))
+              (field-put! W10Fb128Req has_vt out 48 (if (!= h5 0) 1 0))
+              (return 1))))))
+
+    ;; Routes FLASH_ATTN_FP8_FWD between Hopper sm_90a BSHD FA3 and BHSD vt_scratch paths.
+    ;; fl: b0=is_bshd, b1=is_cuda, b2=loaded, b3=is_mock, b4=causal, b5=has90, b6=init90, b7=has_vt, b8=is_cap, b9=ret_full.
+    ;; Returns: BSHD errors -1 (ERR_NO_CUDA), -2 (ERR_UNSUPPORTED shape), -3 (ERR_UNSUPPORTED FA3);
+    ;;          BSHD ok 1 (need sm90a_prepare), 2 (launch sm90a FA3);
+    ;;          BHSD error -4 (ERR_CAPTURE); BHSD ok 3 (use caller vt), 4 (reuse scratch),
+    ;;          5 (alloc scratch, retire fits), 6 (alloc scratch, need retire realloc).
+    (def w10_fl_fb128_fp8_route ((fl i64) (sq i64) (sk i64) (kn i64) (vtb i64)
+                                 (sm_arch (slice u8))) -> i64
+      (let* ((is_bshd i64 (bit-and fl 1))
+             (is_cuda i64 (bit-and (shr fl 1) 1))
+             (loaded i64 (bit-and (shr fl 2) 1))
+             (is_mock i64 (bit-and (shr fl 3) 1))
+             (causal i64 (bit-and (shr fl 4) 1))
+             (has90 i64 (bit-and (shr fl 5) 1))
+             (init90 i64 (bit-and (shr fl 6) 1))
+             (has_vt i64 (bit-and (shr fl 7) 1))
+             (is_cap i64 (bit-and (shr fl 8) 1))
+             (ret_full i64 (bit-and (shr fl 9) 1)))
+        (if (!= is_bshd 0)
+          (let ((sm90 i64 (if (and (not (slice-null? sm_arch)) (= (len sm_arch) 5)
+                                   (= (load-u32 sm_arch 0) 962555251) (= (at sm_arch 4) 48)) 1 0)))
+            (if (or (= is_cuda 0) (= loaded 0)) (return -1))
+            (if (or (!= is_mock 0) (= sm90 0) (< sq 128) (< sk 128) (and (!= causal 0) (!= sq sk)))
+              (return -2))
+            (if (= has90 0) (return 1))
+            (if (= init90 0) (return -3))
+            (return 2)))
+        (if (!= has_vt 0) (return 3))
+        (if (u> kn vtb)
+          (progn
+            (if (!= is_cap 0) (return -4))
+            (return (if (!= ret_full 0) 6 5))))
+        (return 4)))))

@@ -155,11 +155,12 @@
              (repo-root (if in-ext "../.." "."))
              (w2r (rb/emit-ptx-overlays-into repo-root tmp "common"))
              (w4r (if (eq (car w2r) 'ok) (rb/emit-ptx-overlays-into repo-root tmp "w4e") w2r))
-             (w2-ok (eq (car w4r) 'ok))
-             (w2-objs (if w2-ok (keep-non-flags (append (cdr w2r) (cdr w4r)) nil) nil))
+             (w10r (if (eq (car w4r) 'ok) (rb/emit-ptx-overlays-into repo-root tmp "w10") w4r))
+             (w2-ok (eq (car w10r) 'ok))
+             (w2-objs (if w2-ok (keep-non-flags (append (cdr w2r) (append (cdr w4r) (cdr w10r))) nil) nil))
              (c-defs (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
                            "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
-                           "-DALIEN_ML_HAVE_W4E_LEAVES" (cat "-I" ptx-dir) inc-ml))
+                           "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" (cat "-I" ptx-dir) inc-ml))
              (hsoc-cmd (append cc-cmd
                                (append cppf
                                        (append eff-cf
