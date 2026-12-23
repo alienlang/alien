@@ -108,6 +108,15 @@ final class AlienReconcilerSupport {
         }
     }
 
+    /* am_and_s_w3_node failure reasons 1..9. */
+    private static final String[] W3_ERR = {"", "IMAGE prop on a non-IMAGE node",
+        "IMAGE sets both asset_id and image_uri", "IMAGE invalid asset_id", "IMAGE invalid image_placeholder",
+        "IMAGE invalid image_uri", "PROP_REFRESHING invalid", "PROP_NAV_TRANSITION valid only on a PRES_NAV "
+        + "presentation root", "invalid PROP_A11Y_TRAITS mask", "invalid PROP_A11Y_ROLE"};
+
+    private static long bit(boolean b, long m) { return b ? m : 0L; }
+
+    /** Image / refresh / nav-root / a11y invariants of each Wave 3-touched node (policy: am_and_s_w3_node). */
     static void validateWave3CandidateNodes(AmProtocol.LongSet ids,
                                             AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
                                             AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
@@ -117,53 +126,26 @@ final class AlienReconcilerSupport {
             long id = ids.keyAt(i);
             AlienViewReconciler.ShadowNode n = overlayGet(baseNodes, stagedNodes, id);
             if (n == null) continue;
-            boolean hasImageProp = n.imageFit != 0 || n.imageAspectQ4 != 0
-                || !n.assetId.isEmpty() || !n.imageUri.isEmpty() || !n.imagePlaceholder.isEmpty();
-            if (hasImageProp && n.kind != AmProtocol.VIEW_IMAGE) {
-                throw new AlienViewReconciler.PatchValidationException("Wave 3 IMAGE prop applied to non-IMAGE node " + id);
+            boolean img = n.kind == AmProtocol.VIEW_IMAGE, navRoot = false, hasA = !n.assetId.isEmpty();
+            boolean hasU = !n.imageUri.isEmpty(), hasP = !n.imagePlaceholder.isEmpty();
+            int pn = (n.navTransition != 0 && finalPresent != null) ? finalPresent.size() : 0;
+            for (int pi = 0; pi < pn && !navRoot; pi++) {
+                AlienViewBackend.PresentationEntry pe = finalPresent.get(pi);
+                navRoot = pe.rootNodeId == id && pe.presKind == AmProtocol.PRES_NAV;
             }
-            if (n.kind == AmProtocol.VIEW_IMAGE) {
-                if (!n.assetId.isEmpty() && !n.imageUri.isEmpty()) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 IMAGE node " + id + " sets both asset_id and image_uri");
-                }
-                if (!n.assetId.isEmpty() && !AlienImageUriValidator.isValidAssetId(n.assetId)) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 IMAGE node " + id + " invalid asset_id");
-                }
-                if (!n.imagePlaceholder.isEmpty() && !AlienImageUriValidator.isValidAssetId(n.imagePlaceholder)) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 IMAGE node " + id + " invalid image_placeholder");
-                }
-                if (!n.imageUri.isEmpty() && AlienImageUriValidator.canonicalImageCacheKey(n.imageUri) == null) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 IMAGE node " + id + " invalid image_uri");
-                }
-            }
-            if (n.refreshing) {
-                Long rh = n.bindings.get(AmProtocol.EV_REFRESH);
-                if ((n.kind != AmProtocol.VIEW_SCROLL_VIEW && n.kind != AmProtocol.VIEW_LAZY_LIST)
-                        || rh == null || rh.longValue() == 0L) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 PROP_REFRESHING invalid on node " + id);
-                }
-            }
-            if (n.navTransition != 0) {
-                boolean isNavRoot = false;
-                if (finalPresent != null) {
-                    for (int pi = 0, pn = finalPresent.size(); pi < pn; pi++) {
-                        AlienViewBackend.PresentationEntry pe = finalPresent.get(pi);
-                        if (pe.rootNodeId == id && pe.presKind == AmProtocol.PRES_NAV) { isNavRoot = true; break; }
-                    }
-                }
-                if (!isNavRoot) {
-                    throw new AlienViewReconciler.PatchValidationException(
-                        "Wave 3 PROP_NAV_TRANSITION valid only on PRES_NAV presentation root " + id);
-                }
-            }
-            if (!AlienAccessibility.isValidTraitMask(n.a11yTraits)) {
-                throw new AlienViewReconciler.PatchValidationException("Wave 3 invalid PROP_A11Y_TRAITS mask on node " + id);
-            }
-            if (!n.a11yRole.isEmpty()) {
-                AlienAccessibility.Role parsed = AlienAccessibility.parseRole(n.a11yRole);
-                if (parsed == null || !AlienAccessibility.isRoleAllowedForKind(n.kind, parsed)) {
-                    throw new AlienViewReconciler.PatchValidationException("Wave 3 invalid PROP_A11Y_ROLE '" + n.a11yRole + "' for node " + id);
-                }
+            Long rh = n.bindings.get(AmProtocol.EV_REFRESH);
+            AlienAccessibility.Role role = AlienAccessibility.parseRole(n.a11yRole);
+            long f = bit(n.imageFit != 0 || n.imageAspectQ4 != 0, 1L) | bit(hasA, 2L) | bit(hasU, 8L) | bit(hasP, 32L)
+                | bit(img && hasA && AlienImageUriValidator.isValidAssetId(n.assetId), 4L)
+                | bit(img && hasU && AlienImageUriValidator.canonicalImageCacheKey(n.imageUri) != null, 16L)
+                | bit(img && hasP && AlienImageUriValidator.isValidAssetId(n.imagePlaceholder), 64L)
+                | bit(n.refreshing, 128L) | bit(rh != null && rh.longValue() != 0L, 256L)
+                | bit(n.navTransition != 0, 512L) | bit(navRoot, 1024L) | bit(!n.a11yRole.isEmpty(), 2048L);
+            int r = (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_W3_NODE, n.kind, f, n.a11yTraits,
+                (role == null) ? -1 : role.ordinal(), 0L, 0L, 0L);
+            if (r != 0) {
+                throw new AlienViewReconciler.PatchValidationException("Wave 3 " + W3_ERR[Math.min(r, 9)] + " on node "
+                    + id + (r == 9 ? " ('" + n.a11yRole + "')" : ""));
             }
         }
     }
