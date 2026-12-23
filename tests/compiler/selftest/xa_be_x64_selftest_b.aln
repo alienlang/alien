@@ -2849,11 +2849,129 @@
          ;; Positive (slot 0 alive): 0 killed; Negative (slot 0 dead): all 299 dependent slots cascade-killed in O(P).
          (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300))
          ;; W16 counted-loop BCE (`cntub|` vs `cntubt|`/`cntlb|`), `uiv2` `'f50`/`'f57` soundness, `fit61` bounds,
-         ;; `fsl-stlf-fwd`, `lv-zs-scan`, and op-141 peephole positive + negative unit tests.
-         (w16-ok (xa-be-x64-w16-soundness-selftest)))
-    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok)
+         ;; `fsl-stlf-fwd`, `lv-zs-scan`, op-141 peephole, and Wave-4I `_pa` post-RA `r11` liveness checks.
+         (w16-ok (xa-be-x64-w16-soundness-selftest))
+         (pa-ok (xa-be-x64-pa-r11-liveness-selftest))
+         (pa-ra-ok (eq (car (xa-be-x64-pa-ra-selftest)) t)))
+    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok pa-ok pa-ra-ok)
       t
-      (error (cat "x64 w15/w16 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok)))))))
+      (error (cat "x64 w15/w16 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok pa-ok pa-ra-ok)))))))
+
+;; Build synthetic AIR-L function with `k` (`3` or `4`) live `f64` values across a cold `rt_fma_soft_f64` call.
+(def- xa-be-x64-pa-ra-mk-fn ((k i64))
+  (let* ((p4 (if (fx= k 4) " (x3 f64)" ""))
+         (tail (if (fx= k 4)
+                 "      (= (t2 f64) (l.fadd t1 x2))\n      (= (out f64) (l.fmul t2 x3))\n"
+                 "      (= (out f64) (l.fadd t1 x2))\n"))
+         (src (cat "(air-module m_pa_ra_k" (str k) "\n"
+                   "  (func f_k" (str k) " ((cond b1) (a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64)" p4 ") -> (f64)\n"
+                   "    (attrs loop-opt)\n"
+                   "    (block entry ((cond b1) (a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64)" p4 ")\n"
+                   "      (br cond fast cold_fma))\n"
+                   "    (block fast ()\n"
+                   "      (= (r0 f64) (l.fadd a b))\n"
+                   "      (jump (join r0)))\n"
+                   "    (block cold_fma () (attrs cold)\n"
+                   "      (= (r1 f64) (call.rt (sym rt_fma_soft_f64) a b c))\n"
+                   "      (jump (join r1)))\n"
+                   "    (block join ((r f64))\n"
+                   "      (= (t0 f64) (l.fadd r x0))\n"
+                   "      (= (t1 f64) (l.fmul t0 x1))\n"
+                   tail
+                   "      (ret out))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil (car (xa-air-mod-funcs (cdr pr))))))
+
+;; Return the inline save count recorded at cold-safepoint position `pos` in RA `save-plan` (`0` if absent).
+(def- xa-be-x64-pa-ra-plan-count (plan (pos i64)) -> i64
+  (cond
+    ((null plan) 0)
+    ((fx= (car (car plan)) pos) (xa-list-len (cdr (car plan))))
+    (t (xa-be-x64-pa-ra-plan-count (cdr plan) pos))))
+
+;; Run full x86-64 MIR + RA on the synthetic `k`-save candidate with `_pa` enabled and disabled, returning
+;; `(ok removable-save-count pa-used-p kept-inline-save-count)`.
+(def- xa-be-x64-pa-ra-run-one ((k i64))
+  (let ((fn (xa-be-x64-pa-ra-mk-fn k)))
+    (if (null fn)
+      (list nil -1 nil -1)
+      (let* ((tgt (xa-air-ra-target-x64))
+             (mfn (nth 0 (xa-be-x64-build-mir-nogc-flm fn tgt nil nil)))
+             (ra (xa-air-ra-allocate-opts-pgo mfn tgt t nil))
+             (chk-ok (not (null (car (xa-air-ra-check-result mfn tgt ra)))))
+             (pa-m (xa-air-ra-csp-pa-map mfn (xa-air-ra-res-order ra)
+                     (xa-air-ra-ivinfo-blk-spans (xa-air-ra-res-ivinfo ra))))
+             (pos (if (and (mapp pa-m) (fx= (map-len pa-m) 1)) (car (map-keys pa-m)) -1))
+             (pu (xa-air-ra-res-pa-used ra))
+             (used-p (and (fx>= pos 0) (mapp pu) (has pu pos)))
+             (kept-n (if (fx>= pos 0) (xa-be-x64-pa-ra-plan-count (xa-air-ra-res-save-plan ra) pos) -1))
+             (no-pa (put (map) 'xa-no-pa-fpx t))
+             (mfn0 (nth 0 (xa-be-x64-build-mir-nogc-flm fn tgt nil no-pa)))
+             (ra0 (xa-air-ra-allocate-opts-pgo mfn0 tgt t nil))
+             (chk0-ok (not (null (car (xa-air-ra-check-result mfn0 tgt ra0)))))
+             (base-n (if (fx>= pos 0) (xa-be-x64-pa-ra-plan-count (xa-air-ra-res-save-plan ra0) pos) -1)))
+        (list (and chk-ok chk0-ok (fx>= pos 0)) base-n used-p kept-n)))))
+
+;; Direct RA-level 3-vs-4 profitability boundary selftest and `xa-cli-parse-pa4` overflow/edge-case selftest.
+(def xa-be-x64-pa-ra-selftest ()
+  (let* ((parse-ok (and (fx= (xa-cli-parse-pa4 "0") 0)
+                        (fx= (xa-cli-parse-pa4 "1") 1)
+                        (fx= (xa-cli-parse-pa4 "15") 15)
+                        (fx= (xa-cli-parse-pa4 "16") 0)
+                        (fx= (xa-cli-parse-pa4 "2305843009213693953") 0)
+                        (fx= (xa-cli-parse-pa4 "18446744073709551615") 0)
+                        (fx= (xa-cli-parse-pa4 "1a") 0)
+                        (fx= (xa-cli-parse-pa4 "15x") 0)
+                        (fx= (xa-cli-parse-pa4 "-1") 0)
+                        (fx= (xa-cli-parse-pa4 "") 0)))
+         (e3 (list '(1 "xmm3" fp) '(2 "xmm4" fp) '(3 "xmm5" fp)))
+         (e4 (cons '(4 "xmm6" fp) e3))
+         (fg3 (xa-air-ra-save-filter-pa (map) (put (map) 10 e3)))
+         (fg4 (xa-air-ra-save-filter-pa (put (map) 10 (list '(0 "xmm0" fp))) (put (map) 10 e4)))
+         (filt-ok (and (null (cdr fg3))
+                       (fx= (xa-list-len (get (car fg3) 10)) 3)
+                       (mapp (cdr fg4)) (has (cdr fg4) 10)
+                       (fx= (xa-list-len (get (car fg4) 10)) 1)))
+         (r3 (xa-be-x64-pa-ra-run-one 3))
+         (r4 (xa-be-x64-pa-ra-run-one 4))
+         (ra3-ok (and (nth 0 r3) (fx= (nth 1 r3) 3) (not (nth 2 r3)) (fx= (nth 3 r3) 3)))
+         (ra4-ok (and (nth 0 r4) (fx= (nth 1 r4) 4) (nth 2 r4) (fx= (nth 3 r4) 0)))
+         (all-ok (and parse-ok filt-ok ra3-ok ra4-ok)))
+    (list all-ok "xa-be-x64-pa-ra-selftest"
+          (list 'parse parse-ok 'filter filt-ok 'ra3 r3 'ra4 r4))))
+
+;; Deterministic post-RA unit fixture pinning an `r11` def and use on opposite sides of a `_pa` soft-FMA call
+;; across `xa-peephole-o2`, nil-store coalescing, and `xa-stream-r11-dead-after-p`, plus 4-leaf JIT/fast-path checks.
+(def xa-be-x64-pa-r11-liveness-selftest () -> bool
+  (let* ((ir1 '((0 "xfn_pa_r11") (4 11 42) (9 "rt_fma_soft_f64_pa") (1 0 11) (21)))
+         (p1 (xa-peephole-o2 ir1))
+         (ok-p1 (and (xa-air-rt-in-list-p '(4 11 42) p1)
+                     (xa-air-rt-in-list-p '(9 "rt_fma_soft_f64_pa") p1)
+                     (xa-air-rt-in-list-p '(1 0 11) p1)))
+         ;; Nil-store coalescing (`(142 5 off 7)`) between `r11` def and `_pa` call MUST NOT clobber `r11` with `7`.
+         (ir2 '((0 "xfn_pa_r11_nil") (4 11 99) (142 5 -16 7) (142 5 -24 7) (142 5 -32 7)
+                (9 "rt_fma_soft_f32_pa") (1 0 11) (21)))
+         (p2 (xa-peephole-o2 ir2))
+         (ok-p2 (and (xa-air-rt-in-list-p '(4 11 99) p2)
+                     (not (xa-air-rt-in-list-p '(4 11 7) p2))
+                     (xa-air-rt-in-list-p '(1 0 11) p2)))
+         ;; Streaming `xa-stream-r11-dead-after-p`: `_pa` preserves `r11` (NOT dead before `(1 0 11)`), base helper kills it.
+         (lm (put (map) "xfn_pa_r11" t))
+         (ok-st (and (not (xa-stream-r11-dead-after-p '((9 "rt_fma_soft_f64_pa") (1 0 11) (21)) lm t "xfn_pa_r11" 16))
+                     (not (xa-stream-r11-dead-after-p '((9 "rt_fmsub_soft_f32_pa") (1 0 11) (21)) lm t "xfn_pa_r11" 16))
+                     (xa-stream-r11-dead-after-p '((9 "rt_fma_soft_f64") (1 0 11) (21)) lm t "xfn_pa_r11" 16)))
+         ;; `xa-be-x64-pa-rt-p` suffix fast-path + `xa-be-x64-jit-pa-fpx-ok-p` all-4 verification.
+         (ok-rt (and (xa-be-x64-pa-rt-p "rt_fma_soft_f32_pa") (xa-be-x64-pa-rt-p "rt_fma_soft_f64_pa")
+                     (xa-be-x64-pa-rt-p "rt_fmsub_soft_f32_pa") (xa-be-x64-pa-rt-p "rt_fmsub_soft_f64_pa")
+                     (not (xa-be-x64-pa-rt-p "rt_fma_soft_f64")) (not (xa-be-x64-pa-rt-p "rt_fake_soft_f64_pa"))
+                     (not (xa-be-x64-pa-rt-p "_pa"))))
+         (sa4 '(("rt_fma_soft_f32_pa" . 1) ("rt_fma_soft_f64_pa" . 2)
+                ("rt_fmsub_soft_f32_pa" . 3) ("rt_fmsub_soft_f64_pa" . 4)))
+         (ok-jit (and (xa-be-x64-jit-pa-fpx-ok-p sa4)
+                      (not (xa-be-x64-jit-pa-fpx-ok-p (cdr sa4)))
+                      (not (xa-be-x64-jit-pa-fpx-ok-p nil)))))
+    (if (and ok-p1 ok-p2 ok-st ok-rt ok-jit) t
+      (error (cat "x64 pa-r11 liveness selftest failed: " (str (list ok-p1 ok-p2 ok-st ok-rt ok-jit)))))))
 
 ;; W16 unit selftest: `cntub|` vs `cntubt|` tag-unit isolation (H1), `uiv2` `'f50` vs `'f57` step width (H2),
 ;; `fit61` shift/neg-mask bounds, `fsl-stlf-fwd`, `lv-zs-scan`, and op-141 peephole positive + negative checks.
