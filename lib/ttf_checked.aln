@@ -1,0 +1,882 @@
+;;; Pure, zero-alloc OpenType / TrueType SFNT Font Offset Table, Table Directory,
+;;; Core Table & loca/glyf Anti-CVE Checked Validator and Canonical Minimal TrueType
+;;; SFNT Framing Fixture Encoder (`--caps none --strict-types`, ZERO imports,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest Scope: validates SFNT Offset Table, sorted unique non-overlapping Table Directory,
+;;; optional 4B alignment (start offset, physical 4B-padded bounds, 0x00 pad bytes, and
+;;; 4B-padded non-overlap), strict binary-search header, OpenType per-table u32-sum checksums
+;;; (zeroing head.checkSumAdjustment) plus whole-font 0xB1B0AFBA checksum, required core
+;;; tables (head len==54, maxp, hhea, hmtx, cmap with Format 4/12 and 0/2/6/8/10/13/14
+;;; subtable validation; loca len==need & glyf for TrueType or CFF /CFF2 for OTTO), and
+;;; loca-to-glyf monotonicity/bounds; full glyph outline rasterization and shaping remain in
+;;; lib/ttf.aln. ttf-encode-minimal-into emits a minimal 7-table TrueType framing fixture
+;;; (accepted by ttf_checked, lib/ttf.aln, and FreeType fc-scan; omits the OpenType-required
+;;; tables name, post, and OS/2, with maxp.maxZones = 0).
+;;; Vulnerability Classes Rejected: sfntVersion spoofing, numTables storm, header searchRange/
+;;; entrySelector/rangeShift mismatch, unsorted/duplicate tags, OOB/truncated/unpadded or
+;;; overlapping table extents, non-zero alignment pad bytes, bad head/maxp/hhea/hmtx/loca/glyf
+;;; fields, cmap Format 4/12/other subtable overflow/unsorted segments, per-table or whole-font
+;;; 0xB1B0AFBA checksum mismatch, trailing bytes.
+;;; Error codes (-1..-12):
+;;;   -1 bad args/bounds/flags/caps or undersized < 10-slot meta (all slots cleared to -1)
+;;;   -2 < 12 B header, unrecognized sfntVersion, numTables == 0 or > max-tables, truncated dir
+;;;   -3 non-ascending/dup tag, off < dir_end, off+len > avail, strict-align off%4!=0 / padded
+;;;      OOB / non-zero physical pad bytes, or bad strict header
+;;;   -4 overlapping table extents (any two non-empty tables intersect; 4B-padded under
+;;;      FLAG-STRICT-ALIGN; bounded max-tables <= 64)
+;;;   -5 missing required core table (head, maxp, hhea, hmtx, cmap; loca+glyf or CFF /CFF2)
+;;;   -6 invalid head (len != 54, bad magic 0x5F0F3CF5, unitsPerEm !16..16384, locaFmt !{0,1}, bbox)
+;;;   -7 invalid maxp (ver/size mismatch, numGlyphs !1..max-glyphs) or hhea/hmtx truncation
+;;;   -8 invalid loca/glyf (loca.len != need, non-monotonic loca[i] > loca[i+1], or > glyf.len)
+;;;   -9 invalid cmap (< 4 B, ver!=0, numSubtables !1..cap, truncated dir, bad subtable offset,
+;;;      or invalid Format 4/12/0/2/6/8/10/13/14 subtable header/bounds/segments/groups)
+;;;  -10 OpenType per-table or whole-font (0xB1B0AFBA) checksum mismatch under VERIFY-CHECKSUMS
+;;;  -11 trailing bytes past 4B-aligned max_table_end (FORBID-TRAILING) or OTTO (TRUETYPE-ONLY)
+;;;  -12 undersized dst in ttf-encode-minimal-check/into (dst untouched on -1/-12)
+;;; Flags (0..31): 1=STRICT-HEADER, 2=STRICT-ALIGN, 4=VERIFY-CHECKSUMS, 8=FORBID-TRAILING, 16=TRUETYPE-ONLY.
+;;; Meta !i64-vec (10 slots, all overwritten on ok/err):
+;;;   [0]=rc (avail>0 or -1..-11), [1]=sfnt_kind (1=0x00010000,2='true',3='OTTO'), [2]=num_tables,
+;;;   [3]=num_glyphs, [4]=units_per_em, [5]=loca_format, [6]=num_hmetrics, [7]=cmap_subtables,
+;;;   [8]=max_table_end, [9]=flags_seen.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ttf_checked
+  (export ttf-flags-valid? ttf-sfnt-kind ttf-meta-new ttf-meta-rc
+          ttf-table-checksum ttf-validate-into ttf-validate ttf-valid? ttf-err-msg
+          ttf-encode-minimal-size ttf-encode-minimal-check ttf-encode-minimal-into)
+
+  ;; 1. Overflow-Free Bounds, Big-Endian Readers/Writers, Flags & 10-Slot Metadata
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  (def- get-be-i16 ((buf &u8-vec) (p i64)) -> i64
+    (let ((u (get-be16 buf p)))
+      (if (>= u 32768) (- u 65536) u)))
+
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (let ((b0 (get-u8 buf p))
+          (b1 (get-u8 buf (+ p 1)))
+          (b2 (get-u8 buf (+ p 2)))
+          (b3 (get-u8 buf (+ p 3))))
+      (+ (+ (* b0 16777216) (* b1 65536)) (+ (* b2 256) b3))))
+
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (let ((b0 (fxand (fxshr v 24) 255))
+          (b1 (fxand (fxshr v 16) 255))
+          (b2 (fxand (fxshr v 8) 255))
+          (b3 (fxand v 255)))
+      (put-u8 (put-u8 (put-u8 (put-u8 dst p b0) (+ p 1) b1) (+ p 2) b2) (+ p 3) b3)))
+
+  ;; True when flags only sets known bits 0..4 (0 <= flags <= 31).
+  (def ttf-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Classify 32-bit sfntVersion: 1=TrueType (0x00010000), 2='true', 3='OTTO', 0=unrecognized.
+  (def ttf-sfnt-kind ((sfnt i64)) -> i64
+    (cond
+      ((= sfnt 65536) 1)
+      ((= sfnt 1953658213) 2)
+      ((= sfnt 1330926671) 3)
+      (t 0)))
+
+  ;; Allocate a fresh reusable 10-slot !i64-vec metadata buffer for ttf-validate-into.
+  (def ttf-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / avail byte count from meta[0] without consuming meta (-1 if < 10 slots).
+  (def ttf-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. SFNT Offset Table, Table Directory, Overlap & Checksum Validators
+  (def- strict-header-ok? ((buf &u8-vec) (pos i64) (ntab i64)) -> bool
+    (let* ((es (cond ((>= ntab 64) 6) ((>= ntab 32) 5) ((>= ntab 16) 4)
+                     ((>= ntab 8) 3) ((>= ntab 4) 2) ((>= ntab 2) 1) (t 0)))
+           (mp2 (cond ((>= ntab 64) 64) ((>= ntab 32) 32) ((>= ntab 16) 16)
+                      ((>= ntab 8) 8) ((>= ntab 4) 4) ((>= ntab 2) 2) (t 1)))
+           (exp-sr (* mp2 16))
+           (exp-rs (- (* ntab 16) exp-sr)))
+      (and (= (get-be16 buf (+ pos 6)) exp-sr)
+           (= (get-be16 buf (+ pos 8)) es)
+           (= (get-be16 buf (+ pos 10)) exp-rs))))
+
+  (def- pad4 ((n i64)) -> i64
+    (* (/ (+ n 3) 4) 4))
+
+  ;; Verify that all 0..3 physical padding bytes in [tlen..plen) are 0x00.
+  (def- pad-zero-ok? ((buf &u8-vec) (abs-off i64) (tlen i64) (plen i64)) -> bool
+    (and (or (>= tlen plen) (= (get-u8 buf (+ abs-off tlen)) 0))
+         (or (>= (+ tlen 1) plen) (= (get-u8 buf (+ abs-off (+ tlen 1))) 0))
+         (or (>= (+ tlen 2) plen) (= (get-u8 buf (+ abs-off (+ tlen 2))) 0))))
+
+  ;; Validate one Table Directory entry at index i; returns off + tlen >= 0 or -3 on error.
+  ;; Under strict-align, enforces off % 4 == 0, physical 4B-padded bounds (off + pad4(tlen) <= avail),
+  ;; and every physical padding byte in [tlen..pad4(tlen)) == 0x00.
+  (def- check-dir-entry ((buf &u8-vec) (pos i64) (avail i64) (dir-end i64)
+                         (strict-align bool) (i i64) (prev-tag i64)) -> i64
+    (let* ((rec (+ (+ pos 12) (* i 16)))
+           (tag (get-be32 buf rec))
+           (off (get-be32 buf (+ rec 8)))
+           (tlen (get-be32 buf (+ rec 12)))
+           (plen (pad4 tlen)))
+      (cond
+        ((and (> i 0) (<= tag prev-tag)) -3)
+        ((or (< off dir-end) (> off avail) (> tlen (- avail off))) -3)
+        ((and strict-align
+              (or (not (= (fxand off 3) 0))
+                  (> plen (- avail off))
+                  (not (pad-zero-ok? buf (+ pos off) tlen plen))))
+         -3)
+        (t (+ off tlen)))))
+
+  ;; Scan Table Directory entries [i..ntab): enforce ascending unique tags, bounds, alignment.
+  ;; Returns max_table_end >= dir_end on success or -3 on error.
+  (def- scan-dir-loop ((buf &u8-vec) (pos i64) (avail i64) (dir-end i64) (ntab i64)
+                       (strict-align bool) (i i64) (prev-tag i64) (max-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i ntab) max-end)
+      ((<= rem 0) max-end)
+      (t
+       (let ((tend (check-dir-entry buf pos avail dir-end strict-align i prev-tag)))
+         (if (< tend 0)
+           -3
+           (let ((tag (get-be32 buf (+ (+ pos 12) (* i 16))))
+                 (nmax (if (> tend max-end) tend max-end)))
+             (scan-dir-loop buf pos avail dir-end ntab strict-align
+                            (+ i 1) tag nmax (- rem 1))))))))
+
+  (def- scan-dir-start ((buf &u8-vec) (pos i64) (avail i64) (dir-end i64) (ntab i64)
+                        (strict-align bool)) -> i64
+    (if (< ntab 1) -2 (scan-dir-loop buf pos avail dir-end ntab strict-align 0 0 dir-end (+ ntab 1))))
+
+  ;; True iff table i and table j have intersecting non-empty half-open spans.
+  ;; Under strict-align, compares 4B-padded spans [off, off + pad4(len)).
+  ;; Complexity justification: ntab is strictly capped at <= 64, so all-pairs checking performs
+  ;; at most 64 * 63 / 2 = 2,016 comparisons (< 2 us) with zero heap scratch allocation (unlike
+  ;; sorting table extents by offset, which would require allocating a scratch buffer).
+  (def- pair-overlaps? ((buf &u8-vec) (pos i64) (strict-align bool) (i i64) (j i64)) -> bool
+    (let* ((ri (+ (+ pos 12) (* i 16)))
+           (oi (get-be32 buf (+ ri 8)))
+           (li0 (get-be32 buf (+ ri 12)))
+           (rj (+ (+ pos 12) (* j 16)))
+           (oj (get-be32 buf (+ rj 8)))
+           (lj0 (get-be32 buf (+ rj 12)))
+           (li (if strict-align (pad4 li0) li0))
+           (lj (if strict-align (pad4 lj0) lj0)))
+      (if (or (<= li0 0) (<= lj0 0))
+        nil
+        (and (< oi (+ oj lj)) (< oj (+ oi li))))))
+
+  ;; Flat tail-recursive check of all pairs 0 <= i < j < ntab (bounded by ntab <= 64, <= 2,016
+  ;; comparisons, < 2 us, zero heap allocation).
+  (def- has-overlap-loop ((buf &u8-vec) (pos i64) (ntab i64) (strict-align bool)
+                          (i i64) (j i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= (+ i 1) ntab) nil)
+      ((<= rem 0) nil)
+      ((>= j ntab) (has-overlap-loop buf pos ntab strict-align (+ i 1) (+ i 2) (- rem 1)))
+      ((pair-overlaps? buf pos strict-align i j) t)
+      (t (has-overlap-loop buf pos ntab strict-align i (+ j 1) (- rem 1)))))
+
+  (def- has-overlap? ((buf &u8-vec) (pos i64) (ntab i64) (strict-align bool)) -> bool
+    (if (< ntab 1) nil (has-overlap-loop buf pos ntab strict-align 0 1 (+ (* 64 ntab) ntab))))
+
+  ;; Binary search sorted Table Directory for 4-byte big-endian tag; returns index or -1.
+  (def- find-tag-loop ((buf &u8-vec) (pos i64) (tag i64) (lo i64) (hi i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((> lo hi) -1)
+      ((<= rem 0) -1)
+      (t
+       (let* ((mid (+ lo (/ (- hi lo) 2)))
+              (tmid (get-be32 buf (+ (+ pos 12) (* mid 16)))))
+         (cond
+           ((= tmid tag) mid)
+           ((< tmid tag) (find-tag-loop buf pos tag (+ mid 1) hi (- rem 1)))
+           (t (find-tag-loop buf pos tag lo (- mid 1) (- rem 1))))))))
+
+  (def- find-tag ((buf &u8-vec) (pos i64) (ntab i64) (tag i64)) -> i64
+    (if (<= ntab 0) -1 (find-tag-loop buf pos tag 0 (- ntab 1) (+ ntab 1))))
+
+  (def- tbl-off ((buf &u8-vec) (pos i64) (idx i64)) -> i64
+    (get-be32 buf (+ (+ (+ pos 12) (* idx 16)) 8)))
+
+  (def- tbl-len ((buf &u8-vec) (pos i64) (idx i64)) -> i64
+    (get-be32 buf (+ (+ (+ pos 12) (* idx 16)) 12)))
+
+  (def- read-padded-u32 ((buf &u8-vec) (abs-off i64) (tlen i64) (i i64)) -> i64
+    (let ((b0 (get-u8 buf (+ abs-off i)))
+          (b1 (if (< (+ i 1) tlen) (get-u8 buf (+ abs-off (+ i 1))) 0))
+          (b2 (if (< (+ i 2) tlen) (get-u8 buf (+ abs-off (+ i 2))) 0))
+          (b3 (if (< (+ i 3) tlen) (get-u8 buf (+ abs-off (+ i 3))) 0)))
+      (+ (+ (* b0 16777216) (* b1 65536)) (+ (* b2 256) b3))))
+
+  ;; Compute OpenType u32-sum checksum over buf[abs-off..abs-off+tlen) (zeroing bytes 8..11 when is-head).
+  (def- checksum-loop ((buf &u8-vec) (abs-off i64) (tlen i64) (is-head bool)
+                       (i i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i tlen) acc)
+      ((<= rem 0) acc)
+      (t
+       (let* ((w (if (and is-head (= i 8)) 0 (read-padded-u32 buf abs-off tlen i)))
+              (nacc (mod (+ acc w) 4294967296)))
+         (checksum-loop buf abs-off tlen is-head (+ i 4) nacc (- rem 1))))))
+
+  ;; Compute OpenType big-endian u32-sum checksum over buf[abs-off..abs-off+tlen).
+  ;; When is-head is true, bytes 8..11 (head.checkSumAdjustment) are summed as zero.
+  (def ttf-table-checksum ((buf &u8-vec) (abs-off i64) (tlen i64) (is-head bool)) -> i64
+    (cond
+      ((< tlen 0) -1)
+      ((or (< abs-off 0) (> abs-off (u8-vec-len buf)) (> tlen (- (u8-vec-len buf) abs-off))) -1)
+      (t (checksum-loop buf abs-off tlen is-head 0 0 (+ tlen 1)))))
+
+  ;; Verify OpenType checksum of table i against its directory entry.
+  (def- table-checksum-ok? ((buf &u8-vec) (pos i64) (i i64)) -> bool
+    (let* ((rec (+ (+ pos 12) (* i 16)))
+           (tag (get-be32 buf rec))
+           (want (get-be32 buf (+ rec 4)))
+           (off (get-be32 buf (+ rec 8)))
+           (tlen (get-be32 buf (+ rec 12))))
+      (= (ttf-table-checksum buf (+ pos off) tlen (= tag 1751474532)) want)))
+
+  ;; Verify OpenType checksums for all tables [i..ntab); returns 0 on OK or -10 on mismatch.
+  (def- verify-checksums-loop ((buf &u8-vec) (pos i64) (ntab i64) (i i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i ntab) 0)
+      ((<= rem 0) 0)
+      ((not (table-checksum-ok? buf pos i)) -10)
+      (t (verify-checksums-loop buf pos ntab (+ i 1) (- rem 1)))))
+
+  ;; Verify OpenType per-table checksums and whole-font 0xB1B0AFBA checksum over [pos..pos+avail).
+  (def- verify-checksums ((buf &u8-vec) (pos i64) (ntab i64) (avail i64)) -> i64
+    (if (< ntab 0)
+      0
+      (let ((rc (verify-checksums-loop buf pos ntab 0 (+ ntab 1))))
+        (cond
+          ((< rc 0) rc)
+          ((= (ttf-table-checksum buf pos avail nil) 2981146554) 0)
+          (t -10)))))
+
+  ;; 3. Core Table Validators (head, maxp, hhea, hmtx, loca/glyf, cmap)
+  ;; Validate head table at buf[hoff..hoff+hlen); requires exact hlen == 54, returns 0 or -6.
+  (def- check-head ((buf &u8-vec) (hoff i64) (hlen i64)) -> i64
+    (if (not (= hlen 54))
+      -6
+      (let ((magic (get-be32 buf (+ hoff 12)))
+            (upem (get-be16 buf (+ hoff 18)))
+            (xmin (get-be-i16 buf (+ hoff 36)))
+            (ymin (get-be-i16 buf (+ hoff 38)))
+            (xmax (get-be-i16 buf (+ hoff 40)))
+            (ymax (get-be-i16 buf (+ hoff 42)))
+            (lfmt (get-be-i16 buf (+ hoff 50))))
+        (if (or (not (= magic 1594834165))
+                (< upem 16) (> upem 16384)
+                (not (or (= lfmt 0) (= lfmt 1)))
+                (> xmin xmax) (> ymin ymax))
+          -6
+          0))))
+
+  ;; Validate maxp, hhea, and hmtx tables; returns 0 on OK or -7 on error.
+  (def- check-maxp-hhea-hmtx ((buf &u8-vec) (kind i64) (max-glyphs i64)
+                              (moff i64) (mlen i64) (hhoff i64) (hhlen i64) (hmlen i64)) -> i64
+    (if (< mlen 6)
+      -7
+      (let* ((mver (get-be32 buf moff))
+             (ng (get-be16 buf (+ moff 4)))
+             (ver-ok (if (= kind 3)
+                       (and (= mver 20480) (>= mlen 6))
+                       (and (= mver 65536) (>= mlen 32)))))
+        (cond
+          ((or (not ver-ok) (< ng 1) (> ng max-glyphs)) -7)
+          ((< hhlen 36) -7)
+          (t
+           (let ((nhm (get-be16 buf (+ hhoff 34))))
+             (if (or (< nhm 1) (> nhm ng)
+                     (< hmlen (+ (* nhm 4) (* (- ng nhm) 2))))
+               -7
+               0)))))))
+
+  ;; Verify loca[0..ng] offsets are monotonically non-decreasing and <= glyf_len.
+  (def- check-loca-loop ((buf &u8-vec) (loff i64) (lfmt i64) (glen i64)
+                         (i i64) (ng i64) (prev i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((> i ng) 0)
+      ((<= rem 0) 0)
+      (t
+       (let ((cur (if (= lfmt 0)
+                    (* (get-be16 buf (+ loff (* i 2))) 2)
+                    (get-be32 buf (+ loff (* i 4))))))
+         (if (or (< cur prev) (> cur glen))
+           -8
+           (check-loca-loop buf loff lfmt glen (+ i 1) ng cur (- rem 1)))))))
+
+  (def- check-loca-glyf ((buf &u8-vec) (loff i64) (llen i64) (glen i64)
+                         (lfmt i64) (ng i64)) -> i64
+    (if (< ng 0)
+      -8
+      (let ((need (* (+ ng 1) (if (= lfmt 0) 2 4))))
+        (if (not (= llen need))
+          -8
+          (check-loca-loop buf loff lfmt glen 0 ng 0 (+ ng 2))))))
+
+  ;; Validate one cmap Format 4 segment s: startCode <= endCode, strictly non-overlapping
+  ;; prev_end < startCode (for s > 0), final segment startCode == endCode == 0xFFFF, and
+  ;; non-zero even idRangeOffset targets landing inside glyphIdArray [16+4*segCountX2..sub-len).
+  (def- check-cmap-fmt4-seg-ok? ((buf &u8-vec) (sub-abs i64) (sub-len i64) (seg-x2 i64)
+                                 (seg-count i64) (s i64) (prev-end i64)) -> bool
+    (let* ((end-off (+ sub-abs 14))
+           (start-off (+ (+ end-off seg-x2) 2))
+           (ro-off (+ start-off (* 2 seg-x2)))
+           (ec (get-be16 buf (+ end-off (* s 2))))
+           (sc (get-be16 buf (+ start-off (* s 2))))
+           (ro (get-be16 buf (+ ro-off (* s 2))))
+           (ro-rel (+ (+ 16 (* 3 seg-x2)) (* s 2)))
+           (gid-start (+ 16 (* 4 seg-x2))))
+      (and (<= sc ec)
+           (or (<= s 0) (> sc prev-end))
+           (or (not (= (+ s 1) seg-count)) (and (= ec 65535) (= sc 65535)))
+           (or (<= ro 0)
+               (and (= (fxand ro 1) 0)
+                    (>= (+ ro-rel ro) gid-start)
+                    (<= (+ (+ ro-rel ro) (+ (* 2 (- ec sc)) 2)) sub-len))))))
+
+  (def- check-cmap-fmt4-loop ((buf &u8-vec) (sub-abs i64) (sub-len i64) (seg-x2 i64)
+                              (seg-count i64) (s i64) (prev-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= s seg-count) 0)
+      ((<= rem 0) 0)
+      ((not (check-cmap-fmt4-seg-ok? buf sub-abs sub-len seg-x2 seg-count s prev-end)) -9)
+      (t
+       (let ((ec (get-be16 buf (+ (+ sub-abs 14) (* s 2)))))
+         (check-cmap-fmt4-loop buf sub-abs sub-len seg-x2 seg-count (+ s 1) ec (- rem 1))))))
+
+  (def- check-cmap-fmt4 ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 14)
+      -9
+      (let* ((sub-len (get-be16 buf (+ sub-abs 2)))
+             (seg-x2 (get-be16 buf (+ sub-abs 6))))
+        (cond
+          ((or (< sub-len 14) (> sub-len rem-len)) -9)
+          ((or (< seg-x2 2) (not (= (fxand seg-x2 1) 0))) -9)
+          ((> (+ 16 (* 4 seg-x2)) sub-len) -9)
+          ((not (= (get-be16 buf (+ (+ sub-abs 14) seg-x2)) 0)) -9)
+          (t
+           (let ((seg-count (/ seg-x2 2)))
+             (if (< seg-count 1)
+               -9
+               (check-cmap-fmt4-loop buf sub-abs sub-len seg-x2 seg-count 0 -1 (+ seg-count 1)))))))))
+
+  ;; Validate cmap Format 12 sequential map groups: startCharCode <= endCharCode <= 0x10FFFF
+  ;; and strictly ascending prev_end < startCharCode.
+  (def- check-cmap-fmt12-loop ((buf &u8-vec) (sub-abs i64) (ngrp i64)
+                               (g i64) (prev-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= g ngrp) 0)
+      ((<= rem 0) 0)
+      (t
+       (let* ((goff (+ (+ sub-abs 16) (* g 12)))
+              (sc (get-be32 buf goff))
+              (ec (get-be32 buf (+ goff 4))))
+         (if (or (> sc ec) (> ec 1114111) (and (> g 0) (<= sc prev-end)))
+           -9
+           (check-cmap-fmt12-loop buf sub-abs ngrp (+ g 1) ec (- rem 1)))))))
+
+  (def- check-cmap-fmt12 ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 16)
+      -9
+      (let* ((resv (get-be16 buf (+ sub-abs 2)))
+             (sub-len (get-be32 buf (+ sub-abs 4)))
+             (ngrp (get-be32 buf (+ sub-abs 12))))
+        (if (or (not (= resv 0))
+                (< sub-len 16)
+                (> sub-len rem-len)
+                (< ngrp 0)
+                (not (= sub-len (+ 16 (* 12 ngrp)))))
+          -9
+          (check-cmap-fmt12-loop buf sub-abs ngrp 0 -1 (+ ngrp 1))))))
+
+  ;; Walk all 256 cmap Format 2 subHeaderKeys[k]: enforce alignment (key % 8 == 0)
+  ;; and subHeader[8B] bounds (518 + key + 8 <= sub-len), returning max(key) or -1.
+  (def- cmap-fmt2-max-key ((buf &u8-vec) (sub-abs i64) (sub-len i64)
+                           (k i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= k 256) acc)
+      ((<= rem 0) acc)
+      (t
+       (let* ((key (get-be16 buf (+ (+ sub-abs 6) (* k 2))))
+              (sh-off (+ 518 key)))
+         (if (or (not (= (fxand key 7) 0)) (> (+ sh-off 8) sub-len))
+           -1
+           (cmap-fmt2-max-key buf sub-abs sub-len (+ k 1)
+                              (if (> key acc) key acc) (- rem 1)))))))
+
+  ;; Validate one cmap Format 2 subHeaderKeys[k] glyphIndexArray span against both
+  ;; lower bound (glyph-arr-start = 518 + max-key + 8) and upper bound (sub-len).
+  (def- check-cmap-fmt2-key-ok? ((buf &u8-vec) (sub-abs i64) (sub-len i64)
+                                 (glyph-arr-start i64) (k i64)) -> bool
+    (let* ((key (get-be16 buf (+ (+ sub-abs 6) (* k 2))))
+           (sh-off (+ 518 key))
+           (ecnt (get-be16 buf (+ (+ sub-abs sh-off) 2)))
+           (ro (get-be16 buf (+ (+ sub-abs sh-off) 6)))
+           (g-start (+ (+ sh-off 6) ro)))
+      (or (<= ecnt 0)
+          (and (>= g-start glyph-arr-start)
+               (<= (+ g-start (* 2 ecnt)) sub-len)))))
+
+  (def- check-cmap-fmt2-loop ((buf &u8-vec) (sub-abs i64) (sub-len i64)
+                              (glyph-arr-start i64) (k i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= k 256) 0)
+      ((<= rem 0) 0)
+      ((not (check-cmap-fmt2-key-ok? buf sub-abs sub-len glyph-arr-start k)) -9)
+      (t (check-cmap-fmt2-loop buf sub-abs sub-len glyph-arr-start (+ k 1) (- rem 1)))))
+
+  (def- check-cmap-fmt2 ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 526)
+      -9
+      (let ((sub-len (get-be16 buf (+ sub-abs 2))))
+        (if (or (< sub-len 526) (> sub-len rem-len))
+          -9
+          (let ((max-key (cmap-fmt2-max-key buf sub-abs sub-len 0 0 257)))
+            (if (< max-key 0)
+              -9
+              (check-cmap-fmt2-loop buf sub-abs sub-len (+ (+ 518 max-key) 8) 0 257)))))))
+
+  ;; Validate cmap Format 14 variation selector records and bounds-check UVS header/count
+  ;; spans strictly after the selector records array (off >= 10 + 11 * nvsr).
+  (def- check-cmap-fmt14-loop ((buf &u8-vec) (sub-abs i64) (sub-len i64) (nvsr i64)
+                               (i i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i nvsr) 0)
+      ((<= rem 0) 0)
+      (t
+       (let* ((min-uvs (+ 10 (* nvsr 11)))
+              (rec (+ (+ sub-abs 10) (* i 11)))
+              (doff (get-be32 buf (+ rec 3)))
+              (ndoff (get-be32 buf (+ rec 7)))
+              (def-ok (or (= doff 0)
+                          (and (>= doff min-uvs)
+                               (<= doff (- sub-len 4))
+                               (<= (get-be32 buf (+ sub-abs doff))
+                                   (/ (- (- sub-len doff) 4) 4)))))
+              (ndef-ok (or (= ndoff 0)
+                           (and (>= ndoff min-uvs)
+                                (<= ndoff (- sub-len 4))
+                                (<= (get-be32 buf (+ sub-abs ndoff))
+                                    (/ (- (- sub-len ndoff) 4) 5))))))
+         (if (and def-ok ndef-ok)
+           (check-cmap-fmt14-loop buf sub-abs sub-len nvsr (+ i 1) (- rem 1))
+           -9)))))
+
+  (def- check-cmap-fmt14 ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 10)
+      -9
+      (let* ((sub-len (get-be32 buf (+ sub-abs 2)))
+             (nvsr (get-be32 buf (+ sub-abs 6))))
+        (if (or (< sub-len 10) (> sub-len rem-len) (< nvsr 0) (> nvsr (/ (- sub-len 10) 11)))
+          -9
+          (check-cmap-fmt14-loop buf sub-abs sub-len nvsr 0 (+ nvsr 1))))))
+
+  ;; Read declared byte length of a cmap subtable for OpenType formats 0/2/4/6/8/10/12/13/14,
+  ;; or -9 on unrecognized format / truncated length field.
+  (def- cmap-subtable-len ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 6)
+      -9
+      (let ((fmt (get-be16 buf sub-abs)))
+        (cond
+          ((or (= fmt 0) (= fmt 2) (= fmt 4) (= fmt 6))
+           (get-be16 buf (+ sub-abs 2)))
+          ((= fmt 14)
+           (get-be32 buf (+ sub-abs 2)))
+          ((or (= fmt 8) (= fmt 10) (= fmt 12) (= fmt 13))
+           (if (< rem-len 8) -9 (get-be32 buf (+ sub-abs 4))))
+          (t -9)))))
+
+  ;; Validate one cmap subtable header & bounds for OpenType formats 0, 2, 4, 6, 8, 10, 12, 13, 14.
+  (def- check-cmap-subtable ((buf &u8-vec) (sub-abs i64) (rem-len i64)) -> i64
+    (if (< rem-len 6)
+      -9
+      (let ((fmt (get-be16 buf sub-abs)))
+        (cond
+          ((= fmt 4) (check-cmap-fmt4 buf sub-abs rem-len))
+          ((= fmt 12) (check-cmap-fmt12 buf sub-abs rem-len))
+          ((= fmt 0)
+           (let ((slen (get-be16 buf (+ sub-abs 2))))
+             (if (or (< slen 262) (> slen rem-len)) -9 0)))
+          ((= fmt 2) (check-cmap-fmt2 buf sub-abs rem-len))
+          ((= fmt 6)
+           (if (< rem-len 10)
+             -9
+             (let ((slen (get-be16 buf (+ sub-abs 2)))
+                   (ecnt (get-be16 buf (+ sub-abs 8))))
+               (if (or (< slen 10) (> slen rem-len) (> (+ 10 (* 2 ecnt)) slen)) -9 0))))
+          ((= fmt 8)
+           (if (< rem-len 8208)
+             -9
+             (let ((slen (get-be32 buf (+ sub-abs 4)))
+                   (ngrp (get-be32 buf (+ sub-abs 8204))))
+               (if (or (< slen 8208) (> slen rem-len) (> ngrp (/ (- slen 8208) 12))) -9 0))))
+          ((= fmt 10)
+           (if (< rem-len 20)
+             -9
+             (let ((slen (get-be32 buf (+ sub-abs 4)))
+                   (nch (get-be32 buf (+ sub-abs 16))))
+               (if (or (< slen 20) (> slen rem-len) (> nch (/ (- slen 20) 2))) -9 0))))
+          ((= fmt 13)
+           (if (< rem-len 16)
+             -9
+             (let ((resv (get-be16 buf (+ sub-abs 2)))
+                   (slen (get-be32 buf (+ sub-abs 4)))
+                   (ngrp (get-be32 buf (+ sub-abs 12))))
+               (if (or (not (= resv 0))
+                       (< slen 16)
+                       (> slen rem-len)
+                       (not (= slen (+ 16 (* 12 ngrp)))))
+                 -9 0))))
+          ((= fmt 14) (check-cmap-fmt14 buf sub-abs rem-len))
+          (t -9)))))
+
+  ;; True iff an earlier cmap encoding record j in [j..i) already validated sub-off.
+  ;; Pure zero-alloc deduplication bounded by nsub <= 64 (<= 64 * 63 / 2 = 2,016 comparisons,
+  ;; < 2 us, zero heap scratch); avoids re-walking shared subtables.
+  (def- cmap-sub-seen? ((buf &u8-vec) (coff i64) (sub-off i64) (j i64) (i i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= j i) nil)
+      ((<= rem 0) nil)
+      ((= (get-be32 buf (+ (+ (+ coff 4) (* j 8)) 4)) sub-off) t)
+      (t (cmap-sub-seen? buf coff sub-off (+ j 1) i (- rem 1)))))
+
+  ;; Verify all cmap encoding records point inside [cdir..clen-6], enforce cumulative
+  ;; non-deduplicated declared subtable byte budget <= clen - cdir (preventing overlapping
+  ;; distinct-offset subtable DoS while allowing shared-offset deduplication), and pass
+  ;; subtable validation.
+  (def- check-cmap-loop ((buf &u8-vec) (coff i64) (clen i64) (cdir i64)
+                         (i i64) (nsub i64) (sub-bytes-acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i nsub) 0)
+      ((<= rem 0) 0)
+      (t
+       (let ((sub-off (get-be32 buf (+ (+ (+ coff 4) (* i 8)) 4))))
+         (cond
+           ((or (< sub-off cdir) (> sub-off (- clen 6))) -9)
+           ((and (> i 0) (cmap-sub-seen? buf coff sub-off 0 i (+ i 1)))
+            (check-cmap-loop buf coff clen cdir (+ i 1) nsub sub-bytes-acc (- rem 1)))
+           (t
+            (let* ((rem-len (- clen sub-off))
+                   (sub-len (cmap-subtable-len buf (+ coff sub-off) rem-len)))
+              (cond
+                ((or (< sub-len 6)
+                     (> sub-len rem-len)
+                     (> sub-len (- (- clen cdir) sub-bytes-acc)))
+                 -9)
+                ((< (check-cmap-subtable buf (+ coff sub-off) rem-len) 0)
+                 -9)
+                (t
+                 (check-cmap-loop buf coff clen cdir (+ i 1) nsub
+                                  (+ sub-bytes-acc sub-len) (- rem 1)))))))))))
+
+  (def- check-cmap ((buf &u8-vec) (coff i64) (clen i64) (max-cmap-subtables i64)) -> i64
+    (if (< clen 4)
+      -9
+      (let* ((ver (get-be16 buf coff))
+             (nsub (get-be16 buf (+ coff 2)))
+             (cdir (+ 4 (* nsub 8))))
+        (cond
+          ((< nsub 1) -9)
+          ((or (not (= ver 0)) (> nsub max-cmap-subtables) (> cdir clen)) -9)
+          (t (check-cmap-loop buf coff clen cdir 0 nsub 0 (+ nsub 1)))))))
+
+  ;; Validate core tables, checksums, and trailing policy, then write all 10 meta slots.
+  (def- validate-core-tables ((buf &u8-vec) (pos i64) (avail i64) (flags i64)
+                              (kind i64) (ntab i64) (max-end i64)
+                              (max-glyphs i64) (max-cmap-subtables i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((i-head (find-tag buf pos ntab 1751474532))
+           (i-maxp (find-tag buf pos ntab 1835104368))
+           (i-hhea (find-tag buf pos ntab 1751672161))
+           (i-hmtx (find-tag buf pos ntab 1752003704))
+           (i-cmap (find-tag buf pos ntab 1668112752))
+           (i-loca (find-tag buf pos ntab 1819239265))
+           (i-glyf (find-tag buf pos ntab 1735162214))
+           (i-cff (find-tag buf pos ntab 1128678944))
+           (i-cff2 (find-tag buf pos ntab 1128678962))
+           (outline-ok (if (= kind 3) (or (>= i-cff 0) (>= i-cff2 0)) (and (>= i-loca 0) (>= i-glyf 0)))))
+      (if (or (< i-head 0) (< i-maxp 0) (< i-hhea 0) (< i-hmtx 0) (< i-cmap 0) (not outline-ok))
+        (meta-fail meta -5)
+        (let* ((hoff (+ pos (tbl-off buf pos i-head)))
+               (hlen (tbl-len buf pos i-head))
+               (moff (+ pos (tbl-off buf pos i-maxp)))
+               (mlen (tbl-len buf pos i-maxp))
+               (hhoff (+ pos (tbl-off buf pos i-hhea)))
+               (hhlen (tbl-len buf pos i-hhea))
+               (hmlen (tbl-len buf pos i-hmtx))
+               (coff (+ pos (tbl-off buf pos i-cmap)))
+               (clen (tbl-len buf pos i-cmap))
+               (rc-head (check-head buf hoff hlen)))
+          (if (< rc-head 0)
+            (meta-fail meta rc-head)
+            (let ((rc-mhh (check-maxp-hhea-hmtx buf kind max-glyphs moff mlen hhoff hhlen hmlen)))
+              (if (< rc-mhh 0)
+                (meta-fail meta rc-mhh)
+                (let* ((ng (get-be16 buf (+ moff 4)))
+                       (upem (get-be16 buf (+ hoff 18)))
+                       (lfmt (get-be-i16 buf (+ hoff 50)))
+                       (nhm (get-be16 buf (+ hhoff 34)))
+                       (rc-loca (if (= kind 3)
+                                  0
+                                  (check-loca-glyf buf (+ pos (tbl-off buf pos i-loca))
+                                                   (tbl-len buf pos i-loca)
+                                                   (tbl-len buf pos i-glyf) lfmt ng))))
+                  (if (< rc-loca 0)
+                    (meta-fail meta rc-loca)
+                    (let ((rc-cmap (check-cmap buf coff clen max-cmap-subtables)))
+                      (if (< rc-cmap 0)
+                        (meta-fail meta rc-cmap)
+                        (let* ((aligned-end (pad4 max-end))
+                               (rc-ck
+                                 (if (flag-set? flags 4)
+                                   (verify-checksums buf pos ntab avail)
+                                   0)))
+                          (cond
+                            ((< rc-ck 0) (meta-fail meta rc-ck))
+                            ((and (flag-set? flags 8) (> avail aligned-end))
+                             (meta-fail meta -11))
+                            (t
+                             (meta-write meta avail kind ntab ng upem lfmt nhm
+                                         (get-be16 buf (+ coff 2)) max-end flags)))))))))))))))
+
+  ;; 4. Public Validator APIs (`-into`, `validate`, `valid?`, `err-msg`)
+  ;; Zero-alloc OpenType/TrueType SFNT anti-CVE validator writing all 10 slots into meta.
+  ;; Validates SFNT header, sorted non-overlapping Table Directory, required core tables
+  ;; (head, maxp, hhea, hmtx, cmap, loca/glyf or CFF/CFF2), loca monotonicity, optional
+  ;; checksums, and trailing policy; full glyph hinting/rasterization remain in lib/ttf.aln.
+  (def ttf-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-tables i64) (max-glyphs i64) (max-cmap-subtables i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (ttf-flags-valid? flags))
+           (< max-tables 0) (> max-tables 64)
+           (< max-glyphs 0) (> max-glyphs 65536)
+           (< max-cmap-subtables 0) (> max-cmap-subtables 64))
+       (meta-fail meta -1))
+      (t
+       (let ((avail (- end pos)))
+         (if (< avail 12)
+           (meta-fail meta -2)
+           (let* ((kind (ttf-sfnt-kind (get-be32 buf pos)))
+                  (ntab (get-be16 buf (+ pos 4)))
+                  (dir-end (+ 12 (* ntab 16))))
+             (cond
+               ((< ntab 1) (meta-fail meta -2))
+               ((or (= kind 0) (> ntab max-tables) (> dir-end avail))
+                (meta-fail meta -2))
+               ((and (= kind 3) (flag-set? flags 16))
+                (meta-fail meta -11))
+               ((and (flag-set? flags 1) (not (strict-header-ok? buf pos ntab)))
+                (meta-fail meta -3))
+               (t
+                (let* ((strict-align (flag-set? flags 2))
+                       (max-end (scan-dir-start buf pos avail dir-end ntab strict-align)))
+                  (cond
+                    ((< max-end 0) (meta-fail meta max-end))
+                    ((has-overlap? buf pos ntab strict-align) (meta-fail meta -4))
+                    (t
+                     (validate-core-tables buf pos avail flags kind ntab max-end
+                                           max-glyphs max-cmap-subtables meta))))))))))))
+
+  ;; Convenience SFNT validator returning avail > 0 on success or exact error -1..-11.
+  (def ttf-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-tables i64) (max-glyphs i64) (max-cmap-subtables i64)) -> i64
+    (ttf-meta-rc
+      (ttf-validate-into buf pos end flags max-tables max-glyphs max-cmap-subtables
+                         (ttf-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[pos..end) passes ttf-validate.
+  (def ttf-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-tables i64) (max-glyphs i64) (max-cmap-subtables i64)) -> bool
+    (> (ttf-validate buf pos end flags max-tables max-glyphs max-cmap-subtables) 0))
+
+  ;; Human-readable diagnostic message for error codes -1..-12.
+  (def ttf-err-msg ((r i64)) -> str
+    (case r
+      (-1 "ttf: bad args/bounds/flags/caps or undersized meta")
+      (-2 "ttf: truncated header, bad sfntVersion, bad numTables, or truncated directory")
+      (-3 "ttf: malformed directory entry, tag order, offset/length, alignment, or header")
+      (-4 "ttf: overlapping table extents")
+      (-5 "ttf: missing required core table")
+      (-6 "ttf: invalid head table")
+      (-7 "ttf: invalid maxp, hhea, or hmtx table")
+      (-8 "ttf: invalid or non-monotonic loca/glyf table")
+      (-9 "ttf: invalid cmap header or subtable bounds")
+      (-10 "ttf: OpenType per-table or whole-font checksum mismatch")
+      (-11 "ttf: trailing bytes or forbidden OTTO sfntVersion")
+      (-12 "ttf: destination buffer too small")
+      (else "ttf: malformed")))
+
+  ;; 5. Canonical Minimal TrueType SFNT Encoder (7 sorted tables, 1 .notdef glyph, 296 B)
+  ;; Exact encoded byte length of canonical minimal TrueType SFNT font (296 bytes).
+  (def ttf-encode-minimal-size () -> i64 296)
+
+  ;; Validate minimal SFNT encoder arguments and destination capacity BEFORE writing.
+  ;; Returns 296 on success, -1 on bad args/offsets, or -12 if dst is too small.
+  (def ttf-encode-minimal-check ((units-per-em i64) (advance-width i64)
+                                 (dst-len i64) (dst-off i64)) -> i64
+    (cond
+      ((or (< units-per-em 16) (> units-per-em 16384)
+           (< advance-width 0) (> advance-width 65535)
+           (< dst-len 0) (< dst-off 0) (> dst-off dst-len))
+       -1)
+      ((< (- dst-len dst-off) 296) -12)
+      (t 296)))
+
+  (def- zero-span-loop ((dst !u8-vec) (p i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) dst (zero-span-loop (put-u8 dst p 0) (+ p 1) (- rem 1))))
+
+  (def- write-dir-entry ((dst !u8-vec) (base i64) (idx i64) (tag i64)
+                         (off i64) (tlen i64) (is-head bool)) -> !u8-vec
+    (let* ((ck (ttf-table-checksum dst (+ base off) tlen is-head))
+           (rec (+ (+ base 12) (* idx 16))))
+      (put-be32 (put-be32 (put-be32 (put-be32 dst rec tag) (+ rec 4) ck) (+ rec 8) off)
+                (+ rec 12) tlen)))
+
+  ;; Write the 7 canonical tables (cmap, glyf, head, hhea, hmtx, loca, maxp) at offsets 124..296.
+  (def- write-minimal-tables ((dst !u8-vec) (p i64) (upem i64) (adv i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (zero-span-loop dst p 296))
+           ;; cmap @124 (36 B): header(4) + win-bmp rec(8) + Format 4 subtable(24)
+           ((d1 !u8-vec) (put-be16 (put-be16 d0 (+ p 124) 0) (+ p 126) 1))
+           ((d2 !u8-vec) (put-be32 (put-be16 (put-be16 d1 (+ p 128) 3) (+ p 130) 1) (+ p 132) 12))
+           ((d3 !u8-vec) (put-be16 (put-be16 (put-be16 (put-be16 d2 (+ p 136) 4) (+ p 138) 24)
+                                             (+ p 142) 2)
+                                   (+ p 144) 2))
+           ((d4 !u8-vec) (put-be16 (put-be16 (put-be16 d3 (+ p 150) 65535) (+ p 154) 65535)
+                                   (+ p 156) 1))
+           ;; head @164 (54 B + 2 B zero pad): version 1.0, magic, unitsPerEm, lowestRecPPEM=8, dirHint=2
+           ((d5 !u8-vec) (put-be32 (put-be32 d4 (+ p 164) 65536) (+ p 168) 65536))
+           ((d6 !u8-vec) (put-be16 (put-be32 d5 (+ p 176) 1594834165) (+ p 182) upem))
+           ((d7 !u8-vec) (put-be16 (put-be16 d6 (+ p 210) 8) (+ p 212) 2))
+           ;; hhea @220 (36 B): version 1.0, ascender=80%*upem, descender=-20%*upem, advMax, numHMetrics=1
+           (asc (/ (* upem 4) 5))
+           (desc (- 65536 (/ upem 5)))
+           ((d8 !u8-vec) (put-be16 (put-be16 (put-be32 d7 (+ p 220) 65536) (+ p 224) asc)
+                                   (+ p 226) desc))
+           ((d9 !u8-vec) (put-be16 (put-be16 d8 (+ p 230) adv) (+ p 254) 1))
+           ;; hmtx @256 (4 B): advanceWidth, lsb=0; loca @260 (4 B): 0, 0
+           ((d10 !u8-vec) (put-be16 d9 (+ p 256) adv)))
+      ;; maxp @264 (32 B): version 1.0 (0x00010000), numGlyphs=1
+      (put-be16 (put-be32 d10 (+ p 264) 65536) (+ p 268) 1)))
+
+  ;; Zero-alloc canonical minimal TrueType SFNT framing fixture encoder into
+  ;; dst[dst-off..dst-off+296). Emits a minimal 7-table TrueType framing fixture
+  ;; (cmap, glyf, head, hhea, hmtx, loca, maxp; strictly sorted, 4-byte-aligned with
+  ;; valid OpenType per-table checksums, head.checkSumAdjustment, and 1 .notdef glyph;
+  ;; accepted by ttf_checked, lib/ttf.aln, and FreeType fc-scan; omits the OpenType-required
+  ;; tables name, post, and OS/2, with maxp.maxZones = 0).
+  ;; Leaves dst completely untouched on invalid args (-1) or undersized dst (-12).
+  (def ttf-encode-minimal-into ((units-per-em i64) (advance-width i64)
+                                (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (ttf-encode-minimal-check units-per-em advance-width (u8-vec-len dst) dst-off) 296)
+      dst
+      (let* (((d0 !u8-vec) (write-minimal-tables dst dst-off units-per-em advance-width))
+             ;; SFNT 12-byte Offset Table: 0x00010000, numTables=7, sr=64, es=2, rs=48
+             ((d1 !u8-vec) (put-be16 (put-be16 (put-be32 d0 dst-off 65536) (+ dst-off 4) 7)
+                                     (+ dst-off 6) 64))
+             ((d2 !u8-vec) (put-be16 (put-be16 d1 (+ dst-off 8) 2) (+ dst-off 10) 48))
+             ;; 7 Table Directory entries in strictly ascending tag order
+             ((d3 !u8-vec) (write-dir-entry d2 dst-off 0 1668112752 124 36 nil))
+             ((d4 !u8-vec) (write-dir-entry d3 dst-off 1 1735162214 160 4 nil))
+             ((d5 !u8-vec) (write-dir-entry d4 dst-off 2 1751474532 164 54 t))
+             ((d6 !u8-vec) (write-dir-entry d5 dst-off 3 1751672161 220 36 nil))
+             ((d7 !u8-vec) (write-dir-entry d6 dst-off 4 1752003704 256 4 nil))
+             ((d8 !u8-vec) (write-dir-entry d7 dst-off 5 1819239265 260 4 nil))
+             ((d9 !u8-vec) (write-dir-entry d8 dst-off 6 1835104368 264 32 nil))
+             (whole-sum (ttf-table-checksum d9 dst-off 296 nil))
+             (adj (mod (- (+ 2981146554 4294967296) whole-sum) 4294967296)))
+        (put-be32 d9 (+ dst-off 172) adj)))))
