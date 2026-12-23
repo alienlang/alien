@@ -1845,12 +1845,15 @@
 (def- xav-s-esc-prep ((fents list) (im map) (zm xai-str-int-map) (wl list) (in-wl map)) -> (values map xai-str-int-map list map)
   (if (null fents) (values im zm (reverse wl) in-wl)
     (let* ((fe (car fents)) (fn (str (nth 0 fe)))) (xav-s-esc-prep (cdr fents) (put im fn (nth 4 fe)) (put zm fn 0) (cons fn wl) (put in-wl fn t)))))
-;; Compute `(vec pstore-map pesc-map isr-map pw-map pr-map)` for a verified raw `x64-alien-s` dump.
-(def xav-amir-compute-s-sum ((mir-fns list)) -> vec
+;; Compute `(vec pstore-map pesc-map isr-map pw-map pr-map)` for a verified raw `x64-alien-s` dump with optional `extc-set`.
+(def xav-amir-compute-s-sum-ext ((mir-fns list) (extc-set any)) -> vec
   (let ((im (xav-list-fold (lambda ((m map) fe) -> map (let ((ip (xav-amir-s-isr-pro (nth 4 fe) 0 0 0 nil))) (if (null ip) m (put m (str (nth 0 fe)) ip)))) (map) mir-fns)) (nf (xav-list-len mir-fns)))
-    (bind (pwm prm callers) (xav-s-compute-pw-mod mir-fns t)
+    (bind (pwm prm callers) (xav-s-compute-pw-mod-ext mir-fns t extc-set)
       (bind (insts-m z wl in-wl) (xav-s-esc-prep mir-fns (map) (map) nil (map))
-        (bind (psm pem) (xav-amir-s-sum-wl mir-fns insts-m callers z z z wl in-wl (fx+ 32 (fx* 16 nf))) (vec psm pem im pwm prm))))))
+        (let ((z1 (xav-extc-seed-s-int z extc-set 0)))
+          (bind (psm pem) (xav-amir-s-sum-wl mir-fns insts-m callers z1 z1 z1 wl in-wl (fx+ 32 (fx* 16 nf))) (vec psm pem im pwm prm)))))))
+;; Back-compat wrapper with zero `extern-c` declarations.
+(def xav-amir-compute-s-sum ((mir-fns list)) -> vec (xav-amir-compute-s-sum-ext mir-fns nil))
 ;; Join two taint vectors `a` and `b` elementwise (`fxor`) across `[i..n)`.
 (def- xav-s-vec-or ((a vec) (b vec) (i i64) (n i64)) -> vec (if (fx>= i n) a (xav-s-vec-or (put a i (fxor (at a i) (at b i))) b (fx+ i 1) n)))
 ;; Join two `(t0 stk fp/xm fpr css)` non-escape states (`nil` = unreachable).
@@ -2272,13 +2275,16 @@
                      (if (not (equal pe2 "")) pe2
                        (xav-amir-s-call-param-err (fxshr mask 1) (fx+ r 1) st tgt ss rt-tbls fn-name idx))))))
              (t (xav-amir-s-call-param-err (fxshr mask 1) (fx+ r 1) st tgt ss rt-tbls fn-name idx))))))))
-;; Compute `(vec pesc-map isr-map pw-map pr-map)` for a verified raw `a64-alien-s` dump.
-(def xav-a64-compute-s-esc ((mir-fns list)) -> vec
+;; Compute `(vec pesc-map isr-map pw-map pr-map)` for a verified raw `a64-alien-s` dump with optional `extc-set`.
+(def xav-a64-compute-s-esc-ext ((mir-fns list) (extc-set any)) -> vec
   (let ((im (xav-list-fold (lambda ((m map) fe) -> map (let ((ip (xav-a64-s-isr-pro (nth 4 fe) 0 0 0 nil))) (if (null ip) m (put m (str (nth 0 fe)) ip)))) (map) mir-fns))
         (nf (xav-list-len mir-fns)))
-    (bind (pwm prm callers) (xav-s-compute-pw-mod mir-fns nil)
+    (bind (pwm prm callers) (xav-s-compute-pw-mod-ext mir-fns nil extc-set)
       (bind (insts-m z wl in-wl) (xav-s-esc-prep mir-fns (map) (map) nil (map))
-        (vec (xav-a64-s-esc-wl mir-fns insts-m callers z z wl in-wl (fx+ 32 (fx* 16 nf))) im pwm prm)))))
+        (let ((z1 (xav-extc-seed-s-int z extc-set 0)))
+          (vec (xav-a64-s-esc-wl mir-fns insts-m callers z1 z1 wl in-wl (fx+ 32 (fx* 16 nf))) im pwm prm))))))
+;; Back-compat wrapper with zero `extern-c` declarations.
+(def xav-a64-compute-s-esc ((mir-fns list)) -> vec (xav-a64-compute-s-esc-ext mir-fns nil))
 
 ;;; ---- Per-Parameter Write-Safety (`pw`) Inter-Procedural Summary (x86-64 & AArch64 Alien-S) ----
 
@@ -2803,11 +2809,13 @@
                  (if (and (equal nw oldw) (equal nr oldr)) (xav-s-pw-mod-wl mir-fns cfg-m callers ws0 pwm prm rest iw1 vis1 np is-x64 (fx- fuel 1))
                    (bind (wl2 iw2) (xav-s-pw-enq (get-or callers fn nil) rest iw1)
                      (xav-s-pw-mod-wl mir-fns cfg-m callers ws0 (put pwm fn nw) (put prm fn nr) wl2 iw2 vis1 np is-x64 (fx- fuel 1))))))))))
-;; Entry point computing `(values pw-map pr-map callers)` for a raw Alien-S dump (`is-x64 = t` for x86-64, `nil` for AArch64).
-(def- xav-s-compute-pw-mod ((mir-fns list) (is-x64 bool)) -> (values map map map)
+;; Entry point computing `(values pw-map pr-map callers)` for a raw Alien-S dump with optional `extc-set`.
+(def- xav-s-compute-pw-mod-ext ((mir-fns list) (is-x64 bool) (extc-set any)) -> (values map map map)
   (let ((np (if is-x64 6 8)) (nf (xav-list-len mir-fns)))
     (bind (cfg-m callers z wl in-wl) (xav-s-pw-preindex mir-fns np is-x64 (map) (map) (map) nil (map))
-      (bind (pwm prm) (xav-s-pw-mod-wl mir-fns cfg-m callers (xav-s-pw-init-ws is-x64) z z wl in-wl (map) np is-x64 (fx+ 32 (fx* 16 nf))) (values pwm prm callers)))))
+      (let* ((ec-v (if is-x64 (vec 0 0 0 0 0 0 0) (vec 0 0 0 0 0 0 0 0 0)))
+             (z1 (xav-extc-seed-s-vec z extc-set ec-v)))
+        (bind (pwm prm) (xav-s-pw-mod-wl mir-fns cfg-m callers (xav-s-pw-init-ws is-x64) z1 z1 wl in-wl (map) np is-x64 (fx+ 32 (fx* 16 nf))) (values pwm prm callers))))))
 
 ;;; ============================================================================
 ;;; Typed Alien-S Wave B3 (--allow-fp-simd) Shared & AArch64 FP/SIMD + ISR Audits

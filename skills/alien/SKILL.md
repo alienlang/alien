@@ -151,7 +151,17 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
     Use fast Pure `.aln` tests unless a production-coupled proof gives a materially stronger guarantee.
     Report only what the binding checks. `0 sorry` means zero skipped proof steps inside Lean.
 - **Typed Alien-S No-GC Systems Leaves (`--alien-s`, `*-none`) & Bootstrap-Only C Policy:**
-  - Write no-GC runtime, driver, bridge, and bare-metal helpers in Typed Alien-S rather than adding new C/C++ files (C is being burned down toward Stage-0 bootstrap `tools/bootstrap/stage0_vm.c` only; see [`docs/alien-s.md`](../../docs/alien-s.md)): use `build/alien --alien-s --target <x86-64-none|aarch64-none|aarch64-apple-none> --out-obj <out.o> --emit-header <out.h> [--header-size-t] [--hidden] [--allow-fp-simd] [--verify-ir]` on native bare-metal targets, or `build/alien --alien-s --target wasm32-none --out-obj <out.o> --emit-header <out.h> [--hidden] [--allow-fp-simd] [--verify-ir]` on `wasm32-none` (which rejects `--header-size-t`; `--verify-ir` there runs the independent `alien-ir-verify --verify-wasm-fs` object audit). For ordinary hosted C-ABI `.o` objects calling C function pointers, use `(call-c-fn ...)` under `--lib --caps ffi --out-obj`, and for ordinary freestanding Wasm32 `.o` linking use `--target wasm32 --lib --wasm-embedded --wasm-reloc`.
+  - Write no-GC runtime, driver, bridge, and bare-metal helpers in Typed Alien-S rather than adding new C/C++ files
+    (C is being burned down toward Stage-0 bootstrap `tools/bootstrap/stage0_vm.c` only; see
+    [`docs/alien-s.md`](../../docs/alien-s.md)): use `build/alien --alien-s --target
+    <x86-64-none|aarch64-none|aarch64-apple-none> --out-obj <out.o> --emit-header <out.h> [--header-size-t] [--hidden]
+    [--allow-fp-simd] [--allow-extern-c] [--verify-ir]` on native bare-metal targets, or `build/alien --alien-s
+    --target wasm32-none --out-obj <out.o> --emit-header <out.h> [--hidden] [--allow-fp-simd] [--allow-extern-c]
+    [--verify-ir]` on `wasm32-none` (which rejects `--header-size-t`; `--verify-ir` runs the independent
+    `alien-ir-verify --verify-wasm-fs` object audit, and with `--allow-extern-c` invoke
+    `--verify-wasm-fs --allow-extern-c <sym:params->results,...>` directly). For ordinary hosted C-ABI `.o` objects
+    calling C function pointers, use `(call-c-fn ...)` under `--lib --caps ffi --out-obj`, and for ordinary
+    freestanding Wasm32 `.o` linking use `--target wasm32 --lib --wasm-embedded --wasm-reloc`.
   - Alien's production GPU stack (`ext/ml/`, `lib/ml/`) compiles 100% Pure-Alien `.aln -> PTX` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX headers, enforced by `make check-pure-aln-gpu`).
 - **Verified Zero-Alloc Wire & Auth Codecs (`lib/*_checked.aln`):**
   - At untrusted network, protocol, media, archive, compression, audio, font, database, or serialization boundaries, reuse Alien's `43` mechanically extracted Lean 4.36.0 checked codecs (listed in Section 6 below, preferring their zero-alloc reusable `-into` scratch entry points) rather than rolling ad-hoc parsers.

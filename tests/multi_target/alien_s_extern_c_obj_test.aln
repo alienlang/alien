@@ -1,0 +1,1098 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_extern_c_obj_test.aln
+;;; Comprehensive multi-target E2E regression suite for Typed Alien-S opt-in zero-GC
+;;; `(extern-c ...)` C-ABI declarations and calls (`--allow-extern-c`, `--out-obj` only):
+;;;   1. Multi-target compilation + `--verify-ir` + relocation & zero-runtime symbol audits
+;;;      (`x86-64-linux`, `aarch64-linux`, `aarch64-apple-none`, `wasm32-none`, `x86-64-none`, `aarch64-none`, `--hidden`).
+;;;   2. Live x86-64 C11 + libc link & execution (`snprintf` `:variadic` with `f64`, `memcmp`, `strlen`,
+;;;      `--wrap=tag_fn` / `__real_tag_fn`, 9-arg stack spill, `local-buf`, `const-bytes`, `f32`/`f64`, `void`, 0-arg, clobbers).
+;;;   3. Live AArch64 ELF64 freestanding `clang` + `ld.lld` + `qemu-aarch64` execution (including `va_list`,
+;;;      9-arg stack spill, FP, `local-buf`, `const-bytes`, `--wrap` symbol) + Mach-O64 variadic audit.
+;;;   4. Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (both C-linked 0-import `.wasm` and
+;;;      `--allow-undefined` typed `env.<csym>` JS-host imports).
+;;;   5. Fail-closed compiler negative tests & `alien-ir-verify --strict-unpriv` forged-MIR negative tests.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Skip check when optional external toolchain is absent (or fail under `ALIEN_NO_SKIP=1`).
+(def- ec-skip ((label str)) -> bool (!io !fs-ro !exec)
+  (if (ec-no-skip-p) (error (cat "[FAIL] ALIEN_NO_SKIP=1 forbids skip: " label)) (progn (print (cat "[SKIP] " label)) t)))
+
+;; Assert `ok` and print `[PASS]` or abort with `[FAIL]`.
+(def- ec-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Resolve repo-relative build binary with optional environment override.
+(def- ec-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; True when `ALIEN_NO_SKIP=1` forbids skipping any live check.
+(def- ec-no-skip-p () -> bool (!fs-ro !exec)
+  (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (equal v "1"))))
+
+;; Run command expecting exit code 0 and returning combined stdout+stderr.
+(def- ec-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (ec-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero exit code and required substring `need` in combined output.
+(def- ec-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (ec-check label t)))))
+
+;; Locate an executable on PATH or optional fallback path list.
+(def- ec-find-tool ((names (list str)) (fallbacks (list str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((pairp names)
+     (let ((w (sh/which (car names))))
+       (if (and (stringp w) (sh/exec-p w)) w (ec-find-tool (cdr names) fallbacks))))
+    ((pairp fallbacks)
+     (if (sh/exec-p (car fallbacks)) (car fallbacks) (ec-find-tool nil (cdr fallbacks))))
+    (t nil)))
+
+;; Create an isolated temporary directory via `mktemp -d`.
+(def- ec-mktemp () -> str !exec
+  (let ((r (sys-exec (list "mktemp" "-d" "/tmp/alien_s_extc_test.XXXXXX") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "mktemp -d failed: " (at r 2))))))
+
+;; Remove a temporary directory recursively.
+(def- ec-rmrf ((d str)) -> bool !exec
+  (let ((_r (sys-exec (list "rm" "-rf" d) ""))) t))
+
+;; Check that `out` contains every required symbol in `wants` and zero forbidden `alien_rt_`/`rt_` symbols.
+(def- ec-check-syms-loop ((tag str) (out str) (wants (list str))) -> bool !io
+  (if (null wants)
+    t
+    (progn
+      (ec-check (cat tag " exports/imports " (car wants)) (s/contains out (car wants)))
+      (ec-check-syms-loop tag out (cdr wants)))))
+
+;; Verify undefined symbol listing from `nm -u`/`llvm-nm -u` has exact expected imports and zero Alien runtime linkage.
+(def- ec-audit-und ((tag str) (nm-bin str) (obj str) (wants (list str))) -> bool (!io !exec)
+  (let ((out (ec-ok (cat tag " nm -u") (list nm-bin "-u" obj))))
+    (ec-check (cat tag " zero alien_rt_ symbols") (not (s/contains out "alien_rt_")))
+    (ec-check (cat tag " zero rt_ runtime symbols") (not (s/contains out " rt_")))
+    (ec-check (cat tag " zero _rt_ runtime symbols") (not (s/contains out "_rt_")))
+    (ec-check-syms-loop tag out wants)))
+
+;; Portable multi-target Alien-S module exercising integer, pointer, `local-buf`, `const-bytes`, `f32`/`f64`,
+;; `void`, 0-arg, 9-arg stack spill, live caller-save preservation across consecutive calls, and `__real_*` naming.
+(def- ec-portable-mod-src () -> str
+  (cat
+    "(const-bytes c_msg \"hello-extern-c\")\n"
+    "(extern-c c-zero () -> u64 \"c_zero_arg\")\n"
+    "(extern-c c-add-i32 ((a i32) (b i32)) -> i32 \"c_add_i32\")\n"
+    "(extern-c c-add-u32 ((a u32) (b u32)) -> u32 \"c_add_u32\")\n"
+    "(extern-c c-mix9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)) -> i64 \"c_mix9\")\n"
+    "(extern-c c-fill-buf ((p (ptr u8 mut)) (n u64) (seed u32)) -> void \"c_fill_buf\")\n"
+    "(extern-c c-sum-ro ((p (ptr u8)) (n u64)) -> u64 \"c_sum_ro\")\n"
+    "(extern-c c-fp-mix ((x f64) (y f32) (k i32)) -> f64 \"c_fp_mix\")\n"
+    "(extern-c c-ret-f32 ((x f32) (y f32)) -> f32 \"c_ret_f32\")\n"
+    "(extern-c c-pick-ptr ((p (ptr u8)) (off i64)) -> (ptr u8) \"c_pick_ptr\")\n"
+    "(extern-c real-tag ((x i64)) -> i64 \"__real_tag_fn\")\n"
+    "\n"
+    "(def test_ints_and_wrap ((x i64) (y i64)) -> i64\n"
+    "  (let* ((z i64 (c-zero))\n"
+    "         (s32 i64 (c-add-i32 -100 37))\n"
+    "         (u32v i64 (c-add-u32 4294967290 10))\n"
+    "         (m9 i64 (c-mix9 1 2 3 4 5 6 7 8 x))\n"
+    "         (rt i64 (real-tag y)))\n"
+    "    (return (+ (+ (+ (+ z s32) u32v) m9) (+ rt x)))))\n"
+    "\n"
+    "(def test_buf_and_ro ((seed i64)) -> i64\n"
+    "  (local-buf buf 32)\n"
+    "  (c-fill-buf buf 16 seed)\n"
+    "  (let* ((s1 i64 (c-sum-ro buf 16))\n"
+    "         (p2 (ptr u8) (c-pick-ptr c_msg 6))\n"
+    "         (s2 i64 (c-sum-ro p2 8)))\n"
+    "    (return (+ s1 s2))))\n"
+    "\n"
+    "(def test_fp_clobbers ((x f64) (y f32) (k i64)) -> f64\n"
+    "  (let* ((a f64 (c-fp-mix x y k))\n"
+    "         (b f32 (c-ret-f32 y (f32 2.5)))\n"
+    "         (c f64 (c-fp-mix (f64+ x 1.0) b (+ k 1))))\n"
+    "    (return (f64+ (f64+ a c) (f32->f64 b)))))\n"
+    "\n"
+    "(def test_f32_ret ((x f32) (y f32)) -> f32\n"
+    "  (return (f32+ (c-ret-f32 x y) (f32 0.5))))\n"
+    "\n"
+    "(def test_tail_extern ((x i64)) -> i64\n"
+    "  (return (real-tag x)))\n"))
+
+;; Native x86-64 module extending portable module with real libc `:variadic` `snprintf`, `memcmp`, `strlen`, and `tag_fn`.
+(def- ec-x64-libc-mod-src () -> str
+  (cat
+    (ec-portable-mod-src)
+    "\n"
+    "(const-table c_fmt (array u8 12) (107 61 37 100 32 118 61 37 46 50 102 0))\n"
+    "(const-bytes c_exp \"k=7 v=3.25\")\n"
+    "(extern-c c-snprintf ((dst (ptr u8 mut)) (cap u64) (fmt (ptr u8)) (k i32) (v f64)) -> i32 \"snprintf\" :variadic 3)\n"
+    "(extern-c c-memcmp ((a (ptr u8)) (b (ptr u8)) (n u64)) -> i32 \"memcmp\")\n"
+    "(extern-c c-strlen ((s (ptr u8)) ) -> u64 \"strlen\")\n"
+    "(extern-c call-tag ((x i64)) -> i64 \"tag_fn\")\n"
+    "\n"
+    "(def test_libc_variadic ((k i64) (v f64)) -> i64\n"
+    "  (local-buf out 64)\n"
+    "  (let* ((nw i64 (c-snprintf out 64 c_fmt k v))\n"
+    "         (sl i64 (c-strlen out))\n"
+    "         (eq i64 (c-memcmp out c_exp 10)))\n"
+    "    (if (and (= nw 10) (= sl 10) (= eq 0))\n"
+    "      (return 1)\n"
+    "      (return -1))))\n"
+    "\n"
+    "(def test_wrap_pair ((x i64)) -> i64\n"
+    "  (return (+ (* (call-tag x) 1000) (real-tag x))))\n"))
+
+;; Native AArch64 module extending portable module with freestanding `va_list` variadic call (`c_var_sum`).
+(def- ec-a64-var-mod-src () -> str
+  (cat
+    (ec-portable-mod-src)
+    "\n"
+    "(extern-c c-var-sum ((n i32) (a i64) (b f64) (c i64)) -> i64 \"c_var_sum\" :variadic 1)\n"
+    "\n"
+    "(def test_a64_variadic ((a i64) (b f64) (c i64)) -> i64\n"
+    "  (return (c-var-sum 3 a b c)))\n"))
+
+;; Suite 1: Multi-target compilation, `--verify-ir`, relocation types, `--hidden`, and zero-runtime symbol audits.
+(def- run-suite-1 ((alien str) (irv str) (nm-bin str) (readobj str) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((src (cat d "/portable.aln"))
+         (x64-o (cat d "/s1_x64.o")) (x64-mir (cat d "/s1_x64.mir"))
+         (x64-hid (cat d "/s1_x64_hid.o"))
+         (a64-o (cat d "/s1_a64.o")) (a64-mir (cat d "/s1_a64.mir"))
+         (mac-o (cat d "/s1_mac.o")) (mac-mir (cat d "/s1_mac.mir"))
+         (w32-o (cat d "/s1_w32.o"))
+         (x64-n (cat d "/s1_x64_none.o")) (a64-n (cat d "/s1_a64_none.o"))
+         (syms (list "c_zero_arg" "c_add_i32" "c_add_u32" "c_mix9" "c_fill_buf"
+                     "c_sum_ro" "c_fp_mix" "c_ret_f32" "c_pick_ptr" "__real_tag_fn"))
+         (msyms (list "_c_zero_arg" "_c_add_i32" "_c_add_u32" "_c_mix9" "_c_fill_buf"
+                      "_c_sum_ro" "_c_fp_mix" "_c_ret_f32" "_c_pick_ptr" "___real_tag_fn")))
+    (write-file src (ec-portable-mod-src))
+    (ec-ok "S1: x86-64-linux --alien-s --out-obj --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" x64-o
+            "--emit-mir" x64-mir "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: x86-64-linux --hidden --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" x64-hid
+            "--hidden" "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: x86-64-none --out-obj --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--target" "x86-64-none" "--file" src "--out-obj" x64-n
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: aarch64-linux --alien-s --out-obj --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" src "--out-obj" a64-o
+            "--emit-mir" a64-mir "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: aarch64-none --out-obj --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-none" "--file" src "--out-obj" a64-n
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: aarch64-apple-none --out-obj --allow-extern-c --allow-fp-simd --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "--file" src "--out-obj" mac-o
+            "--emit-mir" mac-mir "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S1: wasm32-none --out-obj --allow-extern-c --allow-fp-simd"
+      (list alien "--target" "wasm32-none" "--file" src "--out-obj" w32-o
+            "--allow-extern-c" "--allow-fp-simd" "-O2"))
+    (ec-audit-und "S1 x86-64-linux" nm-bin x64-o syms)
+    (ec-audit-und "S1 x86-64-linux --hidden" nm-bin x64-hid syms)
+    (ec-audit-und "S1 aarch64-linux" nm-bin a64-o syms)
+    (ec-audit-und "S1 aarch64-apple-none" nm-bin mac-o msyms)
+    (ec-audit-und "S1 wasm32-none" nm-bin w32-o syms)
+    (let ((rx64 (ec-ok "S1 x86-64-linux llvm-readobj -r" (list readobj "-r" x64-o)))
+          (ra64 (ec-ok "S1 aarch64-linux llvm-readobj -r" (list readobj "-r" a64-o)))
+          (rmac (ec-ok "S1 aarch64-apple-none llvm-readobj -r" (list readobj "-r" mac-o)))
+          (shid (ec-ok "S1 x86-64-linux --hidden llvm-readobj -s --syms" (list readobj "--syms" x64-hid))))
+      (ec-check "S1 x86-64 ELF64 emits R_X86_64_PLT32 relocs" (s/contains rx64 "R_X86_64_PLT32"))
+      (ec-check "S1 aarch64 ELF64 emits R_AARCH64_CALL26 relocs" (s/contains ra64 "R_AARCH64_CALL26"))
+      (ec-check "S1 aarch64 Mach-O64 emits ARM64_RELOC_BRANCH26 relocs" (s/contains rmac "ARM64_RELOC_BRANCH26"))
+      (ec-check "S1 --hidden sets STV_HIDDEN on exports" (s/contains shid "STV_HIDDEN"))
+      (ec-check "S1 x86-64 MIR contains (extern-c trailer" (s/contains (read-file x64-mir) "(extern-c"))
+      (ec-check "S1 aarch64 MIR contains (extern-c trailer" (s/contains (read-file a64-mir) "(extern-c"))
+      (ec-check "S1 macho MIR contains (extern-c trailer" (s/contains (read-file mac-mir) "(extern-c")))))
+
+;; C11 test harness for Suite 2 (x86-64 Linux live execution with libc `snprintf`, `memcmp`, `strlen`, and `--wrap=tag_fn`).
+(def- ec-x64-harness-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <math.h>\n"
+    "extern int64_t test_ints_and_wrap(int64_t x, int64_t y);\n"
+    "extern int64_t test_buf_and_ro(int64_t seed);\n"
+    "extern double test_fp_clobbers(double x, float y, int64_t k);\n"
+    "extern float test_f32_ret(float x, float y);\n"
+    "extern int64_t test_tail_extern(int64_t x);\n"
+    "extern int64_t test_libc_variadic(int64_t k, double v);\n"
+    "extern int64_t test_wrap_pair(int64_t x);\n"
+    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
+    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
+    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
+    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
+    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
+    "}\n"
+    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
+    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
+    "}\n"
+    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
+    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
+    "}\n"
+    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
+    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
+    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
+    "int64_t tag_fn(int64_t x) { return x * 10 + 1; }\n"
+    "int64_t __wrap_tag_fn(int64_t x) { return x * 10 + 9; }\n"
+    "int main(void) {\n"
+    "  /* 1000 + (-63) + 4 + (1+4+9+16+25+36+49+64+9*11=303) + (7*10+1=71) + 11 = 1326 */\n"
+    "  int64_t r1 = test_ints_and_wrap(11, 7);\n"
+    "  if (r1 != 1326) { fprintf(stderr, \"r1=%lld\\n\", (long long)r1); return 1; }\n"
+    "  /* buf[i]=5+3*i for i=0..15 -> sum=16*5 + 3*120 = 440; \"extern-c\" bytes sum = 101+120+116+101+114+110+45+99 = 806 */\n"
+    "  int64_t r2 = test_buf_and_ro(5);\n"
+    "  if (r2 != 1246) { fprintf(stderr, \"r2=%lld\\n\", (long long)r2); return 2; }\n"
+    "  /* a = 3.0*2+1.5+4*0.5 = 9.5; b = 1.5*2.5-1.0 = 2.75; c = 4.0*2+2.75+5*0.5 = 13.25; sum = 25.5 */\n"
+    "  double r3 = test_fp_clobbers(3.0, 1.5f, 4);\n"
+    "  if (fabs(r3 - 25.5) > 1e-9) { fprintf(stderr, \"r3=%.6f\\n\", r3); return 3; }\n"
+    "  float r4 = test_f32_ret(4.0f, 3.0f);\n"
+    "  if (fabsf(r4 - 11.5f) > 1e-6f) { fprintf(stderr, \"r4=%.6f\\n\", r4); return 4; }\n"
+    "  if (test_libc_variadic(7, 3.25) != 1) { fprintf(stderr, \"variadic fail\\n\"); return 5; }\n"
+    "  /* __wrap_tag_fn(4)=49, __real_tag_fn(4)=41 -> 49041 */\n"
+    "  int64_t r6 = test_wrap_pair(4);\n"
+    "  if (r6 != 49041) { fprintf(stderr, \"r6=%lld\\n\", (long long)r6); return 6; }\n"
+    "  if (test_tail_extern(9) != 91) { fprintf(stderr, \"tail fail\\n\"); return 7; }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Suite 2: Live x86-64 ELF64 link (with libc + `-Wl,--wrap=tag_fn`, ZERO Alien runtime) and native execution.
+(def- run-suite-2-x64 ((alien str) (irv str) (cc (? str)) (nm-bin str) (d str)) -> bool (!io !exec !fs-rw)
+  (if (not (stringp cc))
+    (if (ec-no-skip-p) (error "[FAIL] S2: clang/cc missing under ALIEN_NO_SKIP=1")
+      (progn (print "[SKIP] S2 x86-64 live exec: cc not found") t))
+    (let* ((src (cat d "/s2_x64.aln")) (obj (cat d "/s2_x64.o"))
+           (hc (cat d "/s2_harness.c")) (exe (cat d "/s2_run")))
+      (write-file src (ec-x64-libc-mod-src))
+      (write-file hc (ec-x64-harness-c))
+      (ec-ok "S2: compile x86-64-linux libc+variadic+wrap module with --verify-ir"
+        (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" obj
+              "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+      (ec-audit-und "S2 x86-64-linux" nm-bin obj
+        (list "snprintf" "memcmp" "strlen" "tag_fn" "__real_tag_fn" "c_mix9" "c_fp_mix"))
+      (ec-ok "S2: clang link x86-64-linux .o with libc and -Wl,--wrap=tag_fn (zero Alien runtime)"
+        (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,--wrap=tag_fn" hc obj "-o" exe))
+      (ec-ok "S2: live native x86-64 execution (ints, 9-arg, local-buf, const-bytes, f32/f64, variadic snprintf, --wrap)"
+        (list exe))
+      t)))
+
+;; Freestanding AArch64 C11 harness (with `va_list` + Linux exit syscall) for Suite 3 `qemu-aarch64` execution.
+(def- ec-a64-harness-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdarg.h>\n"
+    "extern int64_t test_ints_and_wrap(int64_t x, int64_t y);\n"
+    "extern int64_t test_buf_and_ro(int64_t seed);\n"
+    "extern double test_fp_clobbers(double x, float y, int64_t k);\n"
+    "extern float test_f32_ret(float x, float y);\n"
+    "extern int64_t test_tail_extern(int64_t x);\n"
+    "extern int64_t test_a64_variadic(int64_t a, double b, int64_t c);\n"
+    "static void sys_exit(int code) {\n"
+    "  register long x0 __asm__(\"x0\") = code;\n"
+    "  register long x8 __asm__(\"x8\") = 93;\n"
+    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
+    "  for (;;) {}\n"
+    "}\n"
+    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
+    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
+    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
+    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
+    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
+    "}\n"
+    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
+    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
+    "}\n"
+    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
+    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
+    "}\n"
+    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
+    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
+    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
+    "int64_t __real_tag_fn(int64_t x) { return x * 10 + 1; }\n"
+    "int64_t c_var_sum(int32_t n, ...) {\n"
+    "  va_list ap; va_start(ap, n);\n"
+    "  int64_t a = va_arg(ap, int64_t);\n"
+    "  double b = va_arg(ap, double);\n"
+    "  int64_t c = va_arg(ap, int64_t);\n"
+    "  va_end(ap);\n"
+    "  return (int64_t)n * 1000 + a + (int64_t)(b * 4.0) + c;\n"
+    "}\n"
+    "void _start(void) {\n"
+    "  if (test_ints_and_wrap(11, 7) != 1326) sys_exit(1);\n"
+    "  if (test_buf_and_ro(5) != 1246) sys_exit(2);\n"
+    "  double r3 = test_fp_clobbers(3.0, 1.5f, 4);\n"
+    "  if (r3 < 25.499 || r3 > 25.501) sys_exit(3);\n"
+    "  float r4 = test_f32_ret(4.0f, 3.0f);\n"
+    "  if (r4 < 11.499f || r4 > 11.501f) sys_exit(4);\n"
+    "  /* 3000 + 20 + (3.25*4=13) + 50 = 3083 */\n"
+    "  if (test_a64_variadic(20, 3.25, 50) != 3083) sys_exit(5);\n"
+    "  if (test_tail_extern(9) != 91) sys_exit(6);\n"
+    "  sys_exit(0);\n"
+    "}\n"))
+
+;; Suite 3: Live AArch64 ELF64 execution under `qemu-aarch64` + Apple ARM64 Mach-O64 variadic audit.
+(def- run-suite-3-a64 ((alien str) (irv str) (cc (? str)) (lld (? str)) (qemu (? str)) (nm-bin str) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((src (cat d "/s3_a64.aln")) (obj (cat d "/s3_a64.o"))
+         (mac-o (cat d "/s3_mac_var.o")) (hc (cat d "/s3_a64.c"))
+         (ho (cat d "/s3_a64_h.o")) (exe (cat d "/s3_a64_run")))
+    (write-file src (ec-a64-var-mod-src))
+    (ec-ok "S3: compile aarch64-linux variadic module with --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" src "--out-obj" obj
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S3: compile aarch64-apple-none variadic Mach-O64 module with --verify-ir"
+      (list alien "--target" "aarch64-apple-none" "--file" src "--out-obj" mac-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-audit-und "S3 aarch64-apple-none variadic" nm-bin mac-o (list "_c_var_sum" "_c_mix9" "___real_tag_fn"))
+    (if (not (and (stringp cc) (stringp lld) (stringp qemu)))
+      (if (ec-no-skip-p) (error "[FAIL] S3: clang/ld.lld/qemu-aarch64 missing under ALIEN_NO_SKIP=1")
+        (progn (print "[SKIP] S3 AArch64 live qemu-aarch64 exec: tool missing") t))
+      (progn
+        (write-file hc (ec-a64-harness-c))
+        (ec-ok "S3: clang --target=aarch64-linux-gnu freestanding harness"
+          (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib"
+                "-Wall" "-Wextra" "-Werror" "-c" hc "-o" ho))
+        (ec-ok "S3: ld.lld static link AArch64 ELF64 (zero libc, zero Alien runtime)"
+          (list lld "-static" "-e" "_start" ho obj "-o" exe))
+        (ec-ok "S3: live qemu-aarch64 execution (ints, 9-arg, local-buf, const-bytes, f32/f64, va_list, __real_tag_fn)"
+          (list qemu exe))
+        t))))
+
+;; Clang Wasm32 C helper definitions for Suite 4a (static C+Alien-S Wasm32 link with zero imports).
+(def- ec-w32-c-defs () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
+    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
+    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
+    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
+    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
+    "}\n"
+    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
+    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
+    "}\n"
+    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
+    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
+    "}\n"
+    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
+    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
+    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
+    "int64_t __real_tag_fn(int64_t x) { return x * 10 + 1; }\n"))
+
+;; Node/V8 runner verifying BOTH C-linked 0-import Wasm32 module (4a) AND typed `env.*` JS-imported Wasm32 module (4b).
+(def- ec-w32-node-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const mode = process.argv[2], wasmPath = process.argv[3];\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+    "const imps = WebAssembly.Module.imports(mod);\n"
+    "let inst;\n"
+    "if (mode === 'linked') {\n"
+    "  if (imps.length !== 0) { console.error('expected 0 imports, got', imps); process.exit(1); }\n"
+    "  inst = new WebAssembly.Instance(mod);\n"
+    "} else {\n"
+    "  const names = imps.map(x => x.module + '.' + x.name).sort();\n"
+    "  for (const req of ['env.c_zero_arg','env.c_add_i32','env.c_mix9','env.c_fill_buf','env.c_sum_ro','env.c_fp_mix','env.__real_tag_fn']) {\n"
+    "    if (!names.includes(req)) { console.error('missing import', req, names); process.exit(1); }\n"
+    "  }\n"
+    "  if (names.some(n => n.includes('alien_rt_') || n.startsWith('env.rt_'))) { console.error('runtime leak', names); process.exit(1); }\n"
+    "  let memRef = null;\n"
+    "  const env = {\n"
+    "    c_zero_arg: () => 1000n,\n"
+    "    c_add_i32: (a, b) => (a + b) | 0,\n"
+    "    c_add_u32: (a, b) => ((a >>> 0) + (b >>> 0)) | 0,\n"
+    "    c_mix9: (a,b,c,d,e,f,g,h,i) => a + 2n*b + 3n*c + 4n*d + 5n*e + 6n*f + 7n*g + 8n*h + 9n*i,\n"
+    "    c_fill_buf: (p, n, seed) => { const u = new Uint8Array(memRef.buffer); for (let i=0;i<Number(n);i++) u[p+i]=(seed+i*3)&255; },\n"
+    "    c_sum_ro: (p, n) => { const u = new Uint8Array(memRef.buffer); let s=0n; for (let i=0;i<Number(n);i++) s+=BigInt(u[p+i]); return s; },\n"
+    "    c_fp_mix: (x, y, k) => x * 2.0 + y + k * 0.5,\n"
+    "    c_ret_f32: (x, y) => Math.fround(x * y - 1.0),\n"
+    "    c_pick_ptr: (p, off) => (p + Number(off)) | 0,\n"
+    "    __real_tag_fn: (x) => x * 10n + 1n,\n"
+    "  };\n"
+    "  inst = new WebAssembly.Instance(mod, { env });\n"
+    "  memRef = inst.exports.memory;\n"
+    "}\n"
+    "const e = inst.exports;\n"
+    "if (e.test_ints_and_wrap(11n, 7n) !== 1326n) process.exit(2);\n"
+    "if (e.test_buf_and_ro(5n) !== 1246n) process.exit(3);\n"
+    "if (Math.abs(e.test_fp_clobbers(3.0, 1.5, 4n) - 25.5) > 1e-9) process.exit(4);\n"
+    "if (Math.abs(e.test_f32_ret(4.0, 3.0) - 11.5) > 1e-6) process.exit(5);\n"
+    "if (e.test_tail_extern(9n) !== 91n) process.exit(6);\n"
+    "console.log('WASM32_OK_' + mode);\n"))
+
+;; Suite 4: Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (C-linked 0-import AND JS-host typed imports).
+(def- run-suite-4-w32 ((alien str) (cc (? str)) (wld (? str)) (nd (? str)) (d str)) -> bool (!io !exec !fs-rw)
+  (if (not (and (stringp cc) (stringp wld) (stringp nd)))
+    (if (ec-no-skip-p) (error "[FAIL] S4: clang/wasm-ld/node missing under ALIEN_NO_SKIP=1")
+      (progn (print "[SKIP] S4 Wasm32 live Node exec: tool missing") t))
+    (let* ((src (cat d "/s4_w32.aln")) (obj (cat d "/s4_w32.o"))
+           (cc-f (cat d "/s4_c.c")) (co (cat d "/s4_c.o"))
+           (w-link (cat d "/s4_linked.wasm")) (w-imp (cat d "/s4_imp.wasm"))
+           (js-f (cat d "/s4_run.js")))
+      (write-file src (ec-portable-mod-src))
+      (write-file cc-f (ec-w32-c-defs))
+      (write-file js-f (ec-w32-node-js))
+      (ec-ok "S4: compile wasm32-none --out-obj --allow-extern-c --allow-fp-simd"
+        (list alien "--target" "wasm32-none" "--file" src "--out-obj" obj "--allow-extern-c" "--allow-fp-simd" "-O2"))
+      (ec-ok "S4a: clang --target=wasm32 C helper .o"
+        (list cc "--target=wasm32" "-O2" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-c" cc-f "-o" co))
+      (ec-ok "S4a: wasm-ld link Alien-S .o + Clang C .o (0 imports)"
+        (list wld "--no-entry" "--gc-sections" "--export=test_ints_and_wrap" "--export=test_buf_and_ro"
+              "--export=test_fp_clobbers" "--export=test_f32_ret" "--export=test_tail_extern" obj co "-o" w-link))
+      (ec-ok "S4a: live Node/V8 execution of C-linked Wasm32 (0 imports)"
+        (list nd js-f "linked" w-link))
+      (ec-ok "S4b: wasm-ld --allow-undefined link Alien-S .o preserving typed env.* imports"
+        (list wld "--no-entry" "--gc-sections" "--allow-undefined" "--export=memory"
+              "--export=test_ints_and_wrap" "--export=test_buf_and_ro"
+              "--export=test_fp_clobbers" "--export=test_f32_ret" "--export=test_tail_extern" obj "-o" w-imp))
+      (ec-ok "S4b: live Node/V8 execution with JS host env.* callbacks"
+        (list nd js-f "imports" w-imp))
+      t)))
+
+;; Suite 5a: Fail-closed compiler negative tests (missing flag, `--out-elf`/`--out-bin`, reserved names, ISR, Wasm variadic).
+(def- run-suite-5-neg-comp ((alien str) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((ok-src (cat d "/s5_ok.aln"))
+         (bad-rt (cat d "/s5_rt.aln"))
+         (bad-art (cat d "/s5_art.aln"))
+         (bad-sym (cat d "/s5_sym.aln"))
+         (bad-isr (cat d "/s5_isr.aln"))
+         (bad-var (cat d "/s5_var.aln"))
+         (bad-vf32 (cat d "/s5_vf32.aln"))
+         (bad-slc (cat d "/s5_slc.aln"))
+         (bad-dup (cat d "/s5_dup.aln")))
+    (write-file ok-src "(extern-c c-f ((x i64)) -> i64 \"c_f\")\n(def g ((x i64)) -> i64 (return (c-f x)))\n")
+    (write-file bad-rt "(extern-c c-f ((x i64)) -> i64 \"rt_alloc\")\n(def g ((x i64)) -> i64 (return (c-f x)))\n")
+    (write-file bad-art "(extern-c c-f ((x i64)) -> i64 \"alien_rt_gc\")\n(def g ((x i64)) -> i64 (return (c-f x)))\n")
+    (write-file bad-sym "(extern-c c-f ((x i64)) -> i64 \"1bad sym\")\n(def g ((x i64)) -> i64 (return (c-f x)))\n")
+    (write-file bad-isr "(extern-c c-f ((x i64)) -> i64 \"c_f\")\n(def g ((x i64)) -> i64 (attrs isr) (return (c-f x)))\n")
+    (write-file bad-var "(extern-c c-v ((n i32) (x i64)) -> i64 \"c_v\" :variadic 1)\n(def g ((x i64)) -> i64 (return (c-v 1 x)))\n")
+    (write-file bad-vf32 "(extern-c c-v ((n i32) (x f32)) -> i64 \"c_v\" :variadic 1)\n(def g ((x f32)) -> i64 (return (c-v 1 x)))\n")
+    (write-file bad-slc "(extern-c c-f ((p (ptr u8 mut))) -> i64 \"c_f\")\n(def g ((s (slice u8))) -> i64 (return (c-f s)))\n")
+    (write-file bad-dup "(extern-c c-f ((x i64)) -> i64 \"c_f\")\n(def c-f ((x i64)) -> i64 (return x))\n")
+    (ec-fail "S5a neg: x86-64-linux rejects extern-c without --allow-extern-c" "--allow-extern-c"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" ok-src "--out-obj" (cat d "/n1.o")))
+    (ec-fail "S5a neg: aarch64-linux rejects extern-c without --allow-extern-c" "--allow-extern-c"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" ok-src "--out-obj" (cat d "/n2.o")))
+    (ec-fail "S5a neg: aarch64-apple-none rejects extern-c without --allow-extern-c" "--allow-extern-c"
+      (list alien "--target" "aarch64-apple-none" "--file" ok-src "--out-obj" (cat d "/n3.o")))
+    (ec-fail "S5a neg: wasm32-none rejects extern-c without --allow-extern-c" "--allow-extern-c"
+      (list alien "--target" "wasm32-none" "--file" ok-src "--out-obj" (cat d "/n4.o")))
+    (ec-fail "S5a neg: --allow-extern-c rejected with --out-elf" "--out-obj"
+      (list alien "--target" "x86-64-none" "--file" ok-src "--out-elf" (cat d "/n5.elf") "--allow-extern-c"))
+    (ec-fail "S5a neg: --allow-extern-c rejected with --out-bin" "--out-obj"
+      (list alien "--target" "x86-64-none" "--file" ok-src "--out-bin" (cat d "/n6.bin") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects reserved rt_ link name" "reserved"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-rt "--out-obj" (cat d "/n7.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects reserved alien_rt_ link name" "reserved"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-art "--out-obj" (cat d "/n8.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects invalid C link symbol" "invalid"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-sym "--out-obj" (cat d "/n9.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects extern-c inside (attrs isr)" "isr"
+      (list alien "--target" "x86-64-none" "--file" bad-isr "--out-obj" (cat d "/n10.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects :variadic on wasm32-none" "variadic"
+      (list alien "--target" "wasm32-none" "--file" bad-var "--out-obj" (cat d "/n11.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects unpromoted f32 in :variadic args" "f32"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-vf32 "--out-obj" (cat d "/n12.o")
+            "--allow-extern-c" "--allow-fp-simd"))
+    (ec-fail "S5a neg: rejects passing immutable slice to (ptr u8 mut) extern-c arg" "mutable"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-slc "--out-obj" (cat d "/n13.o") "--allow-extern-c"))
+    (ec-fail "S5a neg: rejects extern-c colliding with def name" "collid"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-dup "--out-obj" (cat d "/n14.o") "--allow-extern-c"))
+    t))
+
+;; Suite 5b: `alien-ir-verify --strict-unpriv` opt-in enforcement + forged x86-64 & AArch64 MIR rejections.
+(def- run-suite-5-neg-irv ((irv str) (d str)) -> bool (!io !exec !fs-rw)
+  (let ((x64-mir (cat d "/s1_x64.mir")) (a64-mir (cat d "/s1_a64.mir"))
+        (f-x64-und (cat d "/f_x64_und.mir")) (f-x64-jmp (cat d "/f_x64_jmp.mir"))
+        (f-x64-xmm (cat d "/f_x64_xmm.mir")) (f-x64-aln (cat d "/f_x64_aln.mir"))
+        (f-x64-frm (cat d "/f_x64_frm.mir"))
+        (f-a64-und (cat d "/f_a64_und.mir")) (f-a64-b (cat d "/f_a64_b.mir"))
+        (f-a64-v0 (cat d "/f_a64_v0.mir")) (f-a64-frm (cat d "/f_a64_frm.mir")))
+    ;; Real emitted MIR fails closed without `--allow-extern-c`, passes with `--allow-extern-c`.
+    (ec-fail "S5b IRV neg: x86-64 --strict-unpriv rejects real extern-c MIR without --allow-extern-c" "--allow-extern-c"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" x64-mir))
+    (ec-fail "S5b IRV neg: aarch64 --strict-unpriv rejects real extern-c MIR without --allow-extern-c" "--allow-extern-c"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" a64-mir))
+    (ec-ok "S5b IRV pos: x86-64 --strict-unpriv --allow-extern-c accepts real extern-c MIR"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--allow-extern-c" "--air-file" x64-mir))
+    (ec-ok "S5b IRV pos: aarch64 --strict-unpriv --allow-extern-c accepts real extern-c MIR"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--allow-extern-c" "--air-file" a64-mir))
+    ;; Forged x86-64 MIR cases (strict 5-tuple trailer)
+    (write-file f-x64-und
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (9 \"evil_fn\") (1 4 5) (19 5) (21)) nil)) (extern-c (\"c_ok\" 128 0 gpr 0)))\n")
+    (write-file f-x64-jmp
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (7 \"c_ok\")) nil)) (extern-c (\"c_ok\" 128 0 gpr 0)))\n")
+    (write-file f-x64-xmm
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (9 \"c_ok\") (80 0 1) (1 4 5) (19 5) (21)) nil)) (extern-c (\"c_ok\" 0 0 fp 0)))\n")
+    (write-file f-x64-aln
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 16 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (9 \"c_ok\") (1 4 5) (19 5) (21)) nil)) (extern-c (\"c_ok\" 0 0 gpr 0)))\n")
+    (write-file f-x64-frm
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 32 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (1 7 5) (9 \"c_ok\") (1 4 5) (19 5) (21)) nil)) (extern-c (\"c_ok\" 128 0 gpr 0)))\n")
+    (ec-fail "S5b IRV neg: forged x86-64 call to undeclared symbol rejected" "evil_fn"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-x64-und))
+    (ec-fail "S5b IRV neg: forged x86-64 tail-jmp to extern-c rejected" "tail-jump"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-x64-jmp))
+    (ec-fail "S5b IRV neg: forged x86-64 XMM clobber read across extern-c rejected" "clobbered XMM"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--allow-extern-c" "--air-file" f-x64-xmm))
+    (ec-fail "S5b IRV neg: forged x86-64 misaligned rsp at extern-c call rejected" "aligned"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-x64-aln))
+    (ec-fail "S5b IRV neg: forged x86-64 raw rbp passed to extern-c rejected" "frame"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-x64-frm))
+    ;; Forged AArch64 MIR cases (strict 5-tuple trailer)
+    (write-file f-a64-und
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"evil_fn\") (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"evil_fn\") 1))) (air-fn \"f\")))) (extern-c (\"c_ok\" 1 0 gpr 0)))\n")
+    (write-file f-a64-b
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (b \"c_ok\")) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\")))) (extern-c (\"c_ok\" 1 0 gpr 0)))\n")
+    (write-file f-a64-v0
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"c_ok\") (fadd-d 0 0 1) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"c_ok\") 1))) (air-fn \"f\")))) (extern-c (\"c_ok\" 0 0 fp 0)))\n")
+    (write-file f-a64-frm
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (bl \"c_ok\") (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"c_ok\") 1))) (air-fn \"f\")))) (extern-c (\"c_ok\" 1 0 gpr 0)))\n")
+    (ec-fail "S5b IRV neg: forged AArch64 bl to undeclared symbol rejected" "evil_fn"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-a64-und))
+    (ec-fail "S5b IRV neg: forged AArch64 tail-branch b to extern-c rejected" "tail-branch"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-a64-b))
+    (ec-fail "S5b IRV neg: forged AArch64 NEON v0 clobber read across extern-c rejected" "clobbered NEON/FP"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--allow-extern-c" "--air-file" f-a64-v0))
+    (ec-fail "S5b IRV neg: forged AArch64 raw x29 frame ptr passed to extern-c rejected" "frame"
+      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-extern-c" "--air-file" f-a64-frm))
+    t))
+
+;; Suite 6a: Live x86-64 R2 regression pins (Win64 variadic dup fix, --sym-prefix disambiguation,
+;; frameless tail-call with bounds/sdiv trap-pad, call-leaf wrapper + callee-saved local-buf,
+;; 7th-arg local-buf/.rodata stack args, v128 after aggressive caller-saved trash, symbol policy).
+(def- run-suite-6-r2-x64 ((alien str) (irv str) (cc any) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((src (cat d "/s6_x64.aln")) (obj (cat d "/s6_x64.o"))
+         (src2 (cat d "/s6_x64_sn2.aln")) (obj2 (cat d "/s6_x64_sn2.o"))
+         (pfx-src (cat d "/s6_pfx.aln")) (pfx-o (cat d "/s6_pfx.o"))
+         (c-src (cat d "/s6_x64_main.c")) (exe (cat d "/s6_x64_main"))
+         (s132 (cat "c_sym_" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "123456")))
+    (write-file src
+      (cat
+        "(const-table fmt1 (array u8 17) (37 46 49 102 32 37 100 32 37 100 32 37 100 32 37 100 0))\n"
+        "(const-table exp1 (array u8 16) (49 46 53 32 49 49 32 50 50 32 51 51 32 52 52 0))\n"
+        "(const-table ro8 (array u8 4) (10 20 30 40))\n"
+        "(extern-c sn1 ((dst (ptr u8 mut)) (cap u64) (fmt (ptr u8)) (a f64) (b i32) (c i32) (d i32) (e i32)) -> i32 \"snprintf\" :variadic 3)\n"
+        "(extern-c c-memcmp ((a (ptr u8)) (b (ptr u8)) (n u64)) -> i32 \"memcmp\")\n"
+        "(extern-c c-trash ((x i64)) -> i64 \"c_trash_x64\")\n"
+        "(extern-c c-stk7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (p (ptr u8)) (q (ptr u8))) -> i64 \"c_stk7_sum\")\n"
+        "(extern-c c-xpc ((x i64)) -> i64 \"xpc_connection_create\")\n"
+        "(extern-c c-long ((x i64)) -> i64 \"" s132 "\")\n"
+        "(extern-c c-narrow ((a i8) (b u8) (c i16) (d u16)) -> i8 \"c_narrow_i8\")\n"
+        "(extern-c c-cptr ((p c-ptr)) -> c-ptr \"c_id_ptr\")\n"
+        "(def- wrap_trash ((x i64)) -> i64 (return (+ (c-trash x) 1)))\n"
+        "(def test_var_stk1 () -> i64\n"
+        "  (local-buf b1 64)\n"
+        "  (let* ((n1 i64 (sn1 b1 64 fmt1 1.5 11 22 33 44))\n"
+        "         (e1 i64 (c-memcmp b1 exp1 15)))\n"
+        "    (if (and (= n1 15) (= e1 0)) (return 1) (return -1))))\n"
+        "(def test_tail_bounds ((s (slice u8)) (i i64)) -> i64 (return (c-trash (at s i))))\n"
+        "(def test_tail_sdiv ((x i64) (y i64)) -> i64 (return (c-trash (sdiv x y))))\n"
+        "(def test_wrap_cs_lbuf ((x i64)) -> i64\n"
+        "  (local-buf lb 32)\n"
+        "  (put-u8! lb 0 77)\n"
+        "  (let* ((r i64 (call-leaf wrap_trash x))\n"
+        "         (v i64 (load-u8 lb 0)))\n"
+        "    (return (+ r v))))\n"
+        "(def test_stk7_ptrs ((x i64)) -> i64\n"
+        "  (local-buf lb 16)\n"
+        "  (put-u8! lb 0 5)\n"
+        "  (put-u8! lb 1 9)\n"
+        "  (return (c-stk7 1 2 3 4 5 6 lb ro8)))\n"
+        "(def test_v128_across ((in (slice f32)) (out (slice f32 mut)) (x i64)) -> i64\n"
+        "  (let* ((va v128 (load-v128-f32 in 0))\n"
+        "         (r i64 (c-trash x))\n"
+        "         (vb v128 (v128-splat-f32 (f32 2.0)))\n"
+        "         (vc v128 (v128-f32x4-add va vb)))\n"
+        "    (put-v128-f32! out 0 vc)\n"
+        "    (return (+ r (f32->i64 (v128-f32x4-hsum vc))))))\n"
+        "(def test_sym_and_narrow ((x i64) (p (ptr u8))) -> i64\n"
+        "  (let* ((a i64 (c-xpc x))\n"
+        "         (b i64 (c-long x))\n"
+        "         (c i64 (c-narrow -5 250 -300 60000))\n"
+        "         (q (ptr u8) (c-cptr p)))\n"
+        "    (return (+ a (+ b (+ c (ptr-load-u8 q 0)))))))\n"))
+    (write-file src2
+      (cat
+        "(const-table fmt2 (array u8 22) (37 46 49 102 32 37 46 49 102 32 37 100 32 37 100 32 37 100 32 37 100 0))\n"
+        "(const-table exp2 (array u8 20) (49 46 53 32 50 46 53 32 49 49 32 50 50 32 51 51 32 52 52 0))\n"
+        "(extern-c sn2 ((dst (ptr u8 mut)) (cap u64) (fmt (ptr u8)) (a f64) (b f64) (c i32) (d i32) (e i32) (f i32)) -> i32 \"snprintf\" :variadic 3)\n"
+        "(extern-c c-memcmp ((a (ptr u8)) (b (ptr u8)) (n u64)) -> i32 \"memcmp\")\n"
+        "(def test_var_stk2 () -> i64\n"
+        "  (local-buf b2 64)\n"
+        "  (let* ((n2 i64 (sn2 b2 64 fmt2 1.5 2.5 11 22 33 44))\n"
+        "         (e2 i64 (c-memcmp b2 exp2 19)))\n"
+        "    (if (and (= n2 19) (= e2 0)) (return 1) (return -1))))\n"))
+    (write-file pfx-src
+      (cat
+        "(extern-c c-mix ((x i64)) -> i64 \"mix\")\n"
+        "(extern-c c-unused ((x i64)) -> i64 \"helper\")\n"
+        "(def mix ((x i64)) -> i64 (return (+ x 40)))\n"
+        "(def- helper ((x i64)) -> i64 (return (+ x 10)))\n"
+        "(def run_pfx ((x i64)) -> i64\n"
+        "  (return (+ (* (call-leaf mix x) 1000) (+ (call-leaf helper x) (c-mix x)))))\n"))
+    (ec-ok "S6a: x86-64-linux R2 regressions at -O2 with --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" obj
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S6a: x86-64-linux R2 2-double variadic stack-arg witness with --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src2 "--out-obj" obj2
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S6a: x86-64-linux R2 regressions at -Os with --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" (cat d "/s6_x64_os.o")
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-Os"))
+    (ec-ok "S6a: x86-64-linux tail-trap --trap-mode extern with --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" (cat d "/s6_x64_et.o")
+            "--allow-extern-c" "--allow-fp-simd" "--trap-mode" "extern" "--verify-ir" "--ir-verify-bin" irv "-O1"))
+    (ec-ok "S6a: x86-64-linux --sym-prefix pub_ disambiguation with --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" pfx-src "--out-obj" pfx-o
+            "--sym-prefix" "pub_" "--allow-extern-c" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (write-file c-src
+      (cat
+        "#include <stdint.h>\n#include <stdio.h>\n"
+        "extern int64_t test_var_stk1(void);\n"
+        "extern int64_t test_var_stk2(void);\n"
+        "extern int64_t test_tail_bounds(const uint8_t *p, int64_t n, int64_t i);\n"
+        "extern int64_t test_tail_sdiv(int64_t x, int64_t y);\n"
+        "extern int64_t test_wrap_cs_lbuf(int64_t x);\n"
+        "extern int64_t test_stk7_ptrs(int64_t x);\n"
+        "extern int64_t test_v128_across(const float *in, int64_t inl, float *out, int64_t outl, int64_t x);\n"
+        "extern int64_t test_sym_and_narrow(int64_t x, const uint8_t *p);\n"
+        "extern int64_t pub_run_pfx(int64_t x);\n"
+        "int64_t mix(int64_t x) { return x + 100; }\n"
+        "int64_t c_trash_x64(int64_t x) {\n"
+        "  int64_t r = x * 3 + 2;\n"
+        "  __asm__ volatile (\"\" : \"+a\"(r) :: \"rcx\",\"rdx\",\"rsi\",\"rdi\",\"r8\",\"r9\",\"r10\",\"r11\","
+        "    \"xmm0\",\"xmm1\",\"xmm2\",\"xmm3\",\"xmm4\",\"xmm5\",\"xmm6\",\"xmm7\","
+        "    \"xmm8\",\"xmm9\",\"xmm10\",\"xmm11\",\"xmm12\",\"xmm13\",\"xmm14\",\"xmm15\",\"memory\");\n"
+        "  return r;\n"
+        "}\n"
+        "int64_t c_stk7_sum(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,const uint8_t *p,const uint8_t *q) {\n"
+        "  return a+b+c+d+e+f + p[0] + p[1] + q[0] + q[1] + q[2] + q[3];\n"
+        "}\n"
+        "int64_t xpc_connection_create(int64_t x) { return x + 11; }\n"
+        "int64_t " s132 "(int64_t x) { return x + 22; }\n"
+        "int8_t c_narrow_i8(int8_t a, uint8_t b, int16_t c, uint16_t d) { return (int8_t)(a + (int)b + (int)c + (int)d); }\n"
+        "void *c_id_ptr(void *p) { return p; }\n"
+        "int main(void) {\n"
+        "  uint8_t arr[4] = {3, 7, 11, 13};\n"
+        "  float fin[4] = {1.0f, 2.0f, 3.0f, 4.0f}, fout[4] = {0};\n"
+        "  if (test_var_stk1() != 1) return 1;\n"
+        "  if (test_var_stk2() != 1) return 9;\n"
+        "  if (test_tail_bounds(arr, 4, 2) != 35) return 2;\n"
+        "  if (test_tail_sdiv(42, 6) != 23) return 3;\n"
+        "  if (test_wrap_cs_lbuf(10) != 110) return 4;\n"
+        "  if (test_stk7_ptrs(0) != 135) return 5;\n"
+        "  if (test_v128_across(fin, 4, fout, 4, 5) != 35 || fout[0] != 3.0f || fout[3] != 6.0f) return 6;\n"
+        "  if (test_sym_and_narrow(10, arr) != (21 + 32 + (int64_t)(int8_t)(-5 + 250 - 300 + 60000) + 3)) return 7;\n"
+        "  if (pub_run_pfx(7) != 47124) return 8;\n"
+        "  return 0;\n"
+        "}\n"))
+    (if (not (stringp cc))
+      (ec-skip "S6a: clang/cc not available")
+      (progn
+        (ec-ok "S6a: link x86-64 R2 regression harness" (list cc "-O1" obj obj2 pfx-o c-src "-o" exe))
+        (ec-ok "S6a: live x86-64 execution of ALL R2 regressions (variadic stack+FP, --sym-prefix, tail-trap, wrap+lbuf, stk7, v128 trash, xpc/132B)" (list exe))))
+    t))
+
+;; Extract the disassembly slice for symbol header `hdr` (e.g. "<_mac_var_abi>:") up to the next function header `>:`.
+(def- ec-objdump-fn-slice ((od str) (hdr str)) -> str
+  (let ((i (string-find od hdr 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((start (fx+ i (len hdr)))
+             (nxt (string-find od ">:" start)))
+        (if (fx< nxt 0) (sub od start (len od)) (sub od start nxt))))))
+
+;; Pin Apple ARM64 variadic 8B stack slots ([sp], [sp, #8], [sp, #16]) and packed narrow fixed slots strictly inside
+;; each function's own disassembly slice.
+(def- ec-check-apple-abi ((objdump any) (mac-o str)) -> bool (!io !exec)
+  (if (not (stringp objdump))
+    (ec-skip "S6b: llvm-objdump not available")
+    (let* ((od (ec-ok "S6b: llvm-objdump -d Apple Mach-O64 variadic + packed layout" (list objdump "-d" mac-o)))
+           (vs (ec-objdump-fn-slice od "<_mac_var_abi>:"))
+           (ps (ec-objdump-fn-slice od "<_mac_pack_abi>:")))
+      (ec-check "S6b Apple variadic slice found" (fx> (len vs) 0))
+      (ec-check "S6b Apple variadic stores double to [sp, #8] inside _mac_var_abi" (s/contains vs "[sp, #0x8]"))
+      (ec-check "S6b Apple variadic stores 3rd vararg to [sp, #16] inside _mac_var_abi" (s/contains vs "[sp, #0x10]"))
+      (ec-check "S6b Apple packed slice found" (fx> (len ps) 0))
+      (ec-check "S6b Apple packed i8/u8 stores sturb [sp] / [sp, #4] inside _mac_pack_abi"
+        (and (s/contains ps "sturb") (s/contains ps "[sp, #0x4]")))
+      (ec-check "S6b Apple packed halfword store sturh [sp, #2] inside _mac_pack_abi"
+        (and (s/contains ps "sturh") (s/contains ps "[sp, #0x2]")))
+      (ec-check "S6b Apple packed halfword store sturh [sp, #12] inside _mac_pack_abi" (s/contains ps "[sp, #0xc]")))))
+
+;; Suite 6b: AArch64 ELF64 (qemu-aarch64) + Apple ARM64 Mach-O64 (objdump ABI layout + variadic local-buf) R2 pins.
+(def- run-suite-6-r2-a64-apple ((alien str) (irv str) (cc any) (lld any) (qemu any) (objdump any) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((a64-src (cat d "/s6_a64.aln")) (a64-o (cat d "/s6_a64.o"))
+         (pfx-src (cat d "/s6_pfx.aln")) (pfx-a64-o (cat d "/s6_pfx_a64.o")) (pfx-mac-o (cat d "/s6_pfx_mac.o"))
+         (mac-src (cat d "/s6_mac.aln")) (mac-o (cat d "/s6_mac.o"))
+         (c-src (cat d "/s6_a64_h.c")) (c-o (cat d "/s6_a64_h.o")) (elf (cat d "/s6_a64_e")))
+    (write-file a64-src
+      (cat
+        "(const-table ro4 (array u8 4) (10 20 30 40))\n"
+        "(extern-c c-trash ((x i64)) -> i64 \"c_trash_a64\")\n"
+        "(extern-c c-stk9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (p (ptr u8)) (q (ptr u8))) -> i64 \"c_stk9_sum\")\n"
+        "(def- wrap_t ((x i64)) -> i64 (return (+ (c-trash x) 1)))\n"
+        "(def test_wrap_cs ((x i64)) -> i64\n"
+        "  (local-buf lb 32)\n"
+        "  (put-u8! lb 0 77)\n"
+        "  (let* ((r i64 (call-leaf wrap_t x)) (v i64 (load-u8 lb 0))) (return (+ r v))))\n"
+        "(def test_stk9_ptrs () -> i64\n"
+        "  (local-buf lb 16)\n"
+        "  (put-u8! lb 0 5)\n"
+        "  (put-u8! lb 1 9)\n"
+        "  (return (c-stk9 1 2 3 4 5 6 7 8 lb ro4)))\n"
+        "(def test_v128_a64 ((in (slice f32)) (out (slice f32 mut)) (x i64)) -> i64\n"
+        "  (let* ((va v128 (load-v128-f32 in 0))\n"
+        "         (r i64 (c-trash x))\n"
+        "         (vb v128 (v128-splat-f32 (f32 2.0)))\n"
+        "         (vc v128 (v128-f32x4-add va vb)))\n"
+        "    (put-v128-f32! out 0 vc)\n"
+        "    (return (+ r (f32->i64 (v128-f32x4-hsum vc))))))\n"))
+    (write-file mac-src
+      (cat
+        "(const-table fmt_s (array u8 3) (37 115 0))\n"
+        "(extern-c c-sn ((dst (ptr u8 mut)) (cap u64) (fmt (ptr u8)) (s (ptr u8))) -> i32 \"snprintf\" :variadic 3)\n"
+        "(extern-c c-vsum ((n i32) (a i64) (b f64) (c i64)) -> i64 \"c_var_sum\" :variadic 1)\n"
+        "(extern-c c-pack ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (r5 i64) (r6 i64) (r7 i64)"
+        "  (s0 i8) (s1 i16) (s2 u8) (s3 i32) (s4 u16) (s5 i64)) -> i64 \"c_pack_darwin\")\n"
+        "(def mac_var_lbuf () -> i64\n"
+        "  (local-buf dst 32)\n"
+        "  (local-buf src 16)\n"
+        "  (put-u8! src 0 65)\n"
+        "  (return (c-sn dst 32 fmt_s src)))\n"
+        "(def mac_var_abi ((a i64) (b f64) (c i64)) -> i64 (return (c-vsum 3 a b c)))\n"
+        "(def mac_pack_abi ((x i64)) -> i64 (return (c-pack 1 2 3 4 5 6 7 8 x x x x x x)))\n"))
+    (ec-ok "S6b: aarch64-linux R2 regressions with --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" a64-src "--out-obj" a64-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S6b: aarch64-linux --sym-prefix pub_ with --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" pfx-src "--out-obj" pfx-a64-o
+            "--sym-prefix" "pub_" "--allow-extern-c" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S6b: aarch64-apple-none --sym-prefix pub_ with --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-none" "--file" pfx-src "--out-obj" pfx-mac-o
+            "--sym-prefix" "pub_" "--allow-extern-c" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S6b: aarch64-apple-none variadic local-buf + packed ABI with --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-none" "--file" mac-src "--out-obj" mac-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-check-apple-abi objdump mac-o)
+    (write-file c-src
+      (cat
+        "typedef long int64_t; typedef unsigned char uint8_t;\n"
+        "extern int64_t test_wrap_cs(int64_t x);\n"
+        "extern int64_t test_stk9_ptrs(void);\n"
+        "extern int64_t test_v128_a64(const float *in, int64_t inl, float *out, int64_t outl, int64_t x);\n"
+        "extern int64_t pub_run_pfx(int64_t x);\n"
+        "int64_t mix(int64_t x) { return x + 100; }\n"
+        "int64_t c_trash_a64(int64_t x) {\n"
+        "  int64_t r = x * 3 + 2;\n"
+        "  __asm__ volatile (\"movi v0.2d, #0; movi v4.2d, #0; movi v16.2d, #0; ins v8.d[1], xzr\""
+        "    :: \"r\"(r) : \"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"x16\",\"x17\","
+        "      \"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v16\",\"v17\",\"v18\",\"v19\",\"memory\");\n"
+        "  return r;\n"
+        "}\n"
+        "int64_t c_stk9_sum(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,const uint8_t *p,const uint8_t *q) {\n"
+        "  return a+b+c+d+e+f+g+h + p[0] + p[1] + q[0] + q[1] + q[2] + q[3];\n"
+        "}\n"
+        "static void raw_exit(int64_t code) { register int64_t x0 __asm__(\"x0\") = code; register int64_t x8 __asm__(\"x8\") = 93; __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8)); __builtin_unreachable(); }\n"
+        "void _start(void) {\n"
+        "  float fin[4] = {1.0f, 2.0f, 3.0f, 4.0f}, fout[4] = {0};\n"
+        "  if (test_wrap_cs(10) != 110) raw_exit(1);\n"
+        "  if (test_stk9_ptrs() != 150) raw_exit(2);\n"
+        "  if (test_v128_a64(fin, 4, fout, 4, 5) != 35 || fout[0] != 3.0f || fout[3] != 6.0f) raw_exit(3);\n"
+        "  if (pub_run_pfx(7) != 47124) raw_exit(4);\n"
+        "  raw_exit(0);\n"
+        "}\n"))
+    (if (not (and (stringp cc) (stringp lld) (stringp qemu)))
+      (ec-skip "S6b: clang/ld.lld/qemu-aarch64 not available")
+      (progn
+        (ec-ok "S6b: clang aarch64 R2 harness"
+          (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-fno-builtin" "-O1" "-c" c-src "-o" c-o))
+        (ec-ok "S6b: ld.lld static link aarch64 R2 harness" (list lld "-static" "-e" "_start" a64-o pfx-a64-o c-o "-o" elf))
+        (ec-ok "S6b: live qemu-aarch64 execution of R2 regressions (wrap+lbuf, stk9, v128 trash, --sym-prefix)" (list qemu elf))))
+    t))
+
+;; Suite 6c: Wasm32 R2 pins (reserved ABI imports, SP commit across C stack, i8 extension, u32m ptr return,
+;; stackifier call-order, plus symbol policy sync & def-/(bytes) negative mutant killers).
+(def- run-suite-6-r2-w32-sym ((alien str) (irv str) (cc any) (wld any) (nd any) (nm-bin str) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((w-src (cat d "/s6_w32.aln")) (w-o (cat d "/s6_w32.o"))
+         (wc-src (cat d "/s6_w32_c.c")) (wc-o (cat d "/s6_w32_c.o"))
+         (w-bin (cat d "/s6_w32.wasm")) (w-js (cat d "/s6_w32.mjs"))
+         (bad-sp (cat d "/s6_bad_sp.aln")) (bad-lm (cat d "/s6_bad_lm.aln")) (bad-ift (cat d "/s6_bad_ift.aln"))
+         (bad-defp (cat d "/s6_bad_defp.aln")) (bad-bytes (cat d "/s6_bad_bytes.aln"))
+         (bad-xglb (cat d "/s6_bad_xglb.aln")) (bad-256 (cat d "/s6_bad_256.aln"))
+         (s256 (cat "c_" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    (write-file bad-sp "(extern-c f ((x i64)) -> i64 \"__stack_pointer\")\n(def g ((x i64)) -> i64 (local-buf b 16) (return (+ (f x) (load-u8 b 0))))\n")
+    (write-file bad-lm "(extern-c f ((x i64)) -> i64 \"__linear_memory\")\n(def g ((x i64)) -> i64 (return (f x)))\n")
+    (write-file bad-ift "(extern-c f ((x i64)) -> i64 \"__indirect_function_table\")\n(def g ((x i64)) -> i64 (return (f x)))\n")
+    (write-file bad-defp "(extern-c c-h ((x i64)) -> i64 \"h\")\n(def- h ((x i64)) -> i64 (return x))\n(def g ((x i64)) -> i64 (return (+ (call-leaf h x) (c-h x))))\n")
+    (write-file bad-bytes "(extern-c f ((p (ptr u8 mut))) -> i64 \"c_f\")\n(def g () -> i64 (return (f (bytes \"abc\"))))\n")
+    (write-file bad-xglb "(extern-c f ((x i64)) -> i64 \"xglb_foo\")\n(def g ((x i64)) -> i64 (return (f x)))\n")
+    (write-file bad-256 (cat "(extern-c f ((x i64)) -> i64 \"" s256 "\")\n(def g ((x i64)) -> i64 (return (f x)))\n"))
+    (ec-fail "S6c neg: wasm32 rejects __stack_pointer extern-c" "__stack_pointer"
+      (list alien "--alien-s" "--target" "wasm32-none" "--file" bad-sp "--out-obj" (cat d "/b1.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: wasm32 rejects __linear_memory extern-c" "__linear_memory"
+      (list alien "--alien-s" "--target" "wasm32-none" "--file" bad-lm "--out-obj" (cat d "/b2.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: wasm32 rejects __indirect_function_table extern-c" "__indirect_function_table"
+      (list alien "--alien-s" "--target" "wasm32-none" "--file" bad-ift "--out-obj" (cat d "/b2b.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: rejects extern-c colliding with private def- name" "collid"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-defp "--out-obj" (cat d "/b3.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: rejects (bytes ...) passed to (ptr u8 mut)" "read-only"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-bytes "--out-obj" (cat d "/b4.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: compiler rejects xglb_ prefix in sync with verifier" "invalid or reserved"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-xglb "--out-obj" (cat d "/b5.o") "--allow-extern-c"))
+    (ec-fail "S6c neg: compiler rejects >255-byte C symbol in sync with verifier" "invalid or reserved"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" bad-256 "--out-obj" (cat d "/b6.o") "--allow-extern-c"))
+    ;; Wasm32 positive: ptr-return u32m (0 rt_prim_oob import on ptr-return -> ptr-arg under --trap-mode extern!), i8 ext, SP commit, stackifier order.
+    (let ((wu-src (cat d "/s6_w32_u32m.aln")) (wu-o (cat d "/s6_w32_u32m.o")))
+      (write-file wu-src
+        (cat
+          "(extern-c c-ptr-ret ((k i64)) -> (ptr u8) \"c_ptr_ret\")\n"
+          "(extern-c c-read-p ((p (ptr u8))) -> i64 \"c_read_p\")\n"
+          "(def w_ptr_fwd ((k i64)) -> i64 (let* ((p (ptr u8) (c-ptr-ret k))) (return (c-read-p p))))\n"))
+      (ec-ok "S6c: wasm32-none u32m ptr-return -> ptr-arg (--trap-mode extern, -Os)"
+        (list alien "--alien-s" "--target" "wasm32-none" "--file" wu-src "--out-obj" wu-o
+              "--trap-mode" "extern" "--allow-extern-c" "-Os"))
+      (let ((nm-o (ec-ok "S6c: wasm32 nm -u checks zero rt_prim_oob import for ptr-return u32m" (list nm-bin "-u" wu-o))))
+        (ec-check "S6c: wasm32 u32m eliminates rt_prim_oob import on ptr-return" (not (s/contains nm-o "rt_prim_oob")))))
+    (write-file w-src
+      (cat
+        "(extern-c c-ptr-ret ((k i64)) -> (ptr u8) \"c_ptr_ret\")\n"
+        "(extern-c c-use-stk ((p (ptr u8 mut)) (n i32)) -> i64 \"c_use_stk\")\n"
+        "(extern-c c-ext-i8 ((x i8)) -> i64 \"c_ext_i8\")\n"
+        "(extern-c c-step ((d i64)) -> i64 \"c_step\")\n"
+        "(def w_ptr_u32m ((k i64)) -> i64 (let* ((p (ptr u8) (c-ptr-ret k))) (return (ptr-load-u8 p 0))))\n"
+        "(def w_lbuf_sp ((x i64)) -> i64\n"
+        "  (local-buf b 32)\n"
+        "  (put-u8! b 0 42)\n"
+        "  (put-u8! b 1 99)\n"
+        "  (let ((r i64 (c-use-stk b 32))) (return (+ r (+ (load-u8 b 0) (load-u8 b 1))))))\n"
+        "(def w_i8_ext ((x i64)) -> i64 (return (c-ext-i8 x)))\n"
+        "(def w_order () -> i64 (return (- (c-step 10) (c-step 3))))\n"))
+    (ec-ok "S6c: wasm32-none R2 module (-Os)"
+      (list alien "--alien-s" "--target" "wasm32-none" "--file" w-src "--out-obj" w-o
+            "--allow-extern-c" "-Os"))
+    (ec-fail "S6c: wasm32-none rejects --allow-extern-c with --verify-ir (needs typed allowlist)" "--verify-wasm-fs"
+      (list alien "--alien-s" "--target" "wasm32-none" "--file" w-src "--out-obj" (cat d "/b7.o")
+            "--allow-extern-c" "--verify-ir"))
+    (let ((w-al "c_ptr_ret:i64->i32,c_use_stk:i32,i32->i64,c_ext_i8:i32->i64,c_step:i64->i64"))
+      (ec-ok "S6c: alien-ir-verify --verify-wasm-fs audits real compiled wasm32-none extern-c .o"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" w-o "--wasm-kind" "obj"
+              "--allow-extern-c" w-al))
+      (ec-ok "S6c: alien-ir-verify --allow-extern-c before --verify-wasm-fs (flag-order independent)"
+        (list irv "--strict-unpriv" "--allow-extern-c" w-al "--verify-wasm-fs" w-o "--wasm-kind" "obj")))
+    (write-file wc-src
+      (cat
+        "#include <stdint.h>\n"
+        "static const uint8_t tbl[4] = {17, 29, 43, 61};\n"
+        "const uint8_t *c_ptr_ret(int64_t k) { return &tbl[k & 3]; }\n"
+        "int64_t c_use_stk(uint8_t *p, int32_t n) {\n"
+        "  volatile uint8_t scratch[64];\n"
+        "  for (int i = 0; i < 64; i++) scratch[i] = (uint8_t)(i ^ 0x5A);\n"
+        "  int64_t s = 0; for (int i = 0; i < n; i++) s += p[i];\n"
+        "  return s + scratch[7];\n"
+        "}\n"
+        "int64_t c_ext_i8(int8_t x) { return (int64_t)x; }\n"
+        "static int64_t acc = 0;\n"
+        "int64_t c_step(int64_t d) { acc = acc * 10 + d; return acc; }\n"))
+    (write-file w-js
+      (cat
+        "import { readFileSync } from 'node:fs';\n"
+        "const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[2]), {});\n"
+        "const e = instance.exports;\n"
+        "if (e.w_ptr_u32m(2n) !== 43n) process.exit(1);\n"
+        "if (e.w_lbuf_sp(0n) !== (42n + 99n + (7n ^ 0x5an) + 42n + 99n)) process.exit(2);\n"
+        "if (e.w_i8_ext(251n) !== -5n) process.exit(3);\n"
+        "if (e.w_order() !== (10n - 103n)) process.exit(4);\n"))
+    (if (not (and (stringp cc) (stringp wld) (stringp nd)))
+      (ec-skip "S6c: clang/wasm-ld/node not available")
+      (progn
+        (ec-ok "S6c: clang wasm32 C helper" (list cc "--target=wasm32" "-O2" "-nostdlib" "-c" wc-src "-o" wc-o))
+        (ec-ok "S6c: wasm-ld link R2 Wasm32 module (0 imports)"
+          (list wld "--no-entry" "--export-all" "--export-memory" "-o" w-bin w-o wc-o))
+        (ec-ok "S6c: live Node/V8 execution of R2 Wasm32 pins (u32m, SP commit, i8 ext, stackifier order)" (list nd w-js w-bin))))
+    t))
+
+;; Suite 7 source: R3 E2E pins covering FP return revival `(c-init) (f64+ (c-now) 1.0)`, local `call-leaf` FP0
+;; revival `(c-void) (f64+ (call-leaf local_fp0) 2.0)`, non-capturing `local-buf` & `(bytes ...)` wrapper leaves,
+;; x64 pointer arg 7 + constant arg 8 (`op 142`), 2+ string literals logged in a loop (spilled `.rodata`),
+;; narrow `i8/u8/i16/u16/i32/u32` conversions, and `>= 2^60` `i32`/`u32` constant (AArch64 BigInt `mod` fix).
+(def- ec-r3-mod-src () -> str
+  (cat
+    "(extern-c c-init () -> void \"c_r3_init\")\n"
+    "(extern-c c-now () -> f64 \"c_r3_now\")\n"
+    "(extern-c c-void () -> void \"c_r3_void\")\n"
+    "(extern-c c-use-buf ((p (ptr u8 mut)) (n i64)) -> i64 \"c_r3_use_buf\")\n"
+    "(extern-c c-log-str ((p (ptr u8)) (n i64)) -> i64 \"c_r3_log_str\")\n"
+    "(extern-c c-stk-imm ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (p (ptr u8)) (k i64)) -> i64 \"c_r3_stk_imm\")\n"
+    "(extern-c c-narrow-all ((a i8) (b u8) (c i16) (d u16) (e i32) (f u32)) -> i64 \"c_r3_narrow_all\")\n"
+    "(extern-c c-ret-u16 ((x i64)) -> u16 \"c_r3_ret_u16\")\n"
+    "(extern-c c-ret-i16 ((x i64)) -> i16 \"c_r3_ret_i16\")\n"
+    "(extern-c c-ret-u8 ((x i64)) -> u8 \"c_r3_ret_u8\")\n"
+    "\n"
+    "(def- local_fp0 () -> f64 (return 3.5))\n"
+    "(def- wrap_buf ((b (slice u8 mut))) -> i64 (return (c-use-buf b (len b))))\n"
+    "(def- wrap_ro ((s (slice u8))) -> i64 (return (c-log-str s (len s))))\n"
+    "\n"
+    "(def r3_fp_revive () -> f64\n"
+    "  (c-init)\n"
+    "  (return (f64+ (c-now) 1.0)))\n"
+    "\n"
+    "(def r3_local_fp0 () -> f64\n"
+    "  (c-void)\n"
+    "  (return (f64+ (call-leaf local_fp0) 2.0)))\n"
+    "\n"
+    "(def r3_wrap_lbuf () -> i64\n"
+    "  (local-buf b 16)\n"
+    "  (put-u8! b 0 7)\n"
+    "  (put-u8! b 1 11)\n"
+    "  (return (call-leaf wrap_buf b)))\n"
+    "\n"
+    "(def r3_wrap_bytes () -> i64\n"
+    "  (return (call-leaf wrap_ro (bytes \"hello\"))))\n"
+    "\n"
+    "(def r3_stk_ptr_imm () -> i64\n"
+    "  (local-buf b 16)\n"
+    "  (put-u8! b 0 9)\n"
+    "  (return (c-stk-imm 1 2 3 4 5 6 b 42)))\n"
+    "\n"
+    "(def r3_loop_ro_logs ((n i64)) -> i64\n"
+    "  (let ((i i64 0) (acc i64 0))\n"
+    "    (while (< i n)\n"
+    "      (set! acc (+ acc (c-log-str (bytes \"alpha\") 5)))\n"
+    "      (set! acc (+ acc (c-log-str (bytes \"beta!\") 5)))\n"
+    "      (set! acc (+ acc (c-log-str (bytes \"gamma\") 5)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "\n"
+    "(def r3_narrow_big () -> i64\n"
+    "  (let* ((a i64 (c-narrow-all 255 255 65535 65535 1152921504606846981 1152921504606846983))\n"
+    "         (b i64 (c-ret-u16 -1))\n"
+    "         (c i64 (c-ret-i16 65535))\n"
+    "         (d i64 (c-ret-u8 -1)))\n"
+    "    (return (+ a (+ b (+ c d))))))\n"))
+
+;; Shared C harness helpers for Suite 7 (x86-64 + AArch64 freestanding).
+(def- ec-r3-c-defs () -> str
+  (cat
+    "static int g_inited = 0;\n"
+    "void c_r3_init(void) { g_inited = 1; }\n"
+    "double c_r3_now(void) { return g_inited ? 4.25 : -100.0; }\n"
+    "void c_r3_void(void) { g_inited += 1; }\n"
+    "int64_t c_r3_use_buf(uint8_t *p, int64_t n) { p[2] = (uint8_t)(p[0] + p[1]); return n + p[2]; }\n"
+    "int64_t c_r3_log_str(const uint8_t *p, int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += p[i]; return s; }\n"
+    "int64_t c_r3_stk_imm(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,const uint8_t *p,int64_t k) { return a+b+c+d+e+f+p[0]+k; }\n"
+    "int64_t c_r3_narrow_all(int8_t a,uint8_t b,int16_t c,uint16_t d,int32_t e,uint32_t f) { return (int64_t)a+(int64_t)b+(int64_t)c+(int64_t)d+(int64_t)e+(int64_t)f; }\n"
+    "uint16_t c_r3_ret_u16(int64_t x) { return (uint16_t)x; }\n"
+    "int16_t c_r3_ret_i16(int64_t x) { return (int16_t)x; }\n"
+    "uint8_t c_r3_ret_u8(int64_t x) { return (uint8_t)x; }\n"))
+
+;; Suite 7: Live x86-64, AArch64 (`qemu-aarch64`), and Apple Mach-O64 E2E pins for all R3 fixes.
+(def- run-suite-7-r3 ((alien str) (irv str) (cc any) (lld any) (qemu any) (d str)) -> bool (!io !exec !fs-rw)
+  (let* ((src (cat d "/s7_r3.aln")) (x64-o (cat d "/s7_x64.o")) (x64-o1 (cat d "/s7_x64_o1.o"))
+         (a64-o (cat d "/s7_a64.o")) (mac-o (cat d "/s7_mac.o"))
+         (xc (cat d "/s7_x64.c")) (xe (cat d "/s7_x64_e"))
+         (ac (cat d "/s7_a64.c")) (ao (cat d "/s7_a64_c.o")) (ae (cat d "/s7_a64_e")))
+    (write-file src (ec-r3-mod-src))
+    (ec-ok "S7: x86-64-linux R3 E2E (-O2 --verify-ir: FP revival, local_fp0, wrap_lbuf/bytes, stk+imm, loop .rodata spills, narrow/BigInt)"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" x64-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S7: x86-64-linux R3 E2E (-O1 --verify-ir)"
+      (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" x64-o1
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O1"))
+    (ec-ok "S7: aarch64-linux R3 E2E (-O2 --verify-ir)"
+      (list alien "--alien-s" "--target" "aarch64-linux" "--file" src "--out-obj" a64-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (ec-ok "S7: aarch64-apple-none R3 E2E (-O2 --verify-ir)"
+      (list alien "--alien-s" "--target" "aarch64-apple-none" "--file" src "--out-obj" mac-o
+            "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
+    (write-file xc
+      (cat "#include <stdint.h>\n#include <math.h>\n"
+           "extern double r3_fp_revive(void); extern double r3_local_fp0(void);\n"
+           "extern int64_t r3_wrap_lbuf(void); extern int64_t r3_wrap_bytes(void);\n"
+           "extern int64_t r3_stk_ptr_imm(void); extern int64_t r3_loop_ro_logs(int64_t n); extern int64_t r3_narrow_big(void);\n"
+           (ec-r3-c-defs)
+           "int main(void) {\n"
+           "  if (fabs(r3_fp_revive() - 5.25) > 1e-9) return 1;\n"
+           "  if (fabs(r3_local_fp0() - 5.5) > 1e-9) return 2;\n"
+           "  if (r3_wrap_lbuf() != 34) return 3;\n"
+           "  if (r3_wrap_bytes() != (104+101+108+108+111)) return 4;\n"
+           "  if (r3_stk_ptr_imm() != 72) return 5;\n"
+           "  if (r3_loop_ro_logs(3) != 3 * (518 + 445 + 515)) return 6;\n"
+           "  if (r3_narrow_big() != ((-1 + 255 - 1 + 65535 + 5 + 7) + 65535 - 1 + 255)) return 7;\n"
+           "  return 0;\n}\n"))
+    (if (stringp cc)
+      (progn
+        (ec-ok "S7: link x86-64 R3 harness" (list cc "-O1" x64-o xc "-o" xe))
+        (ec-ok "S7: live x86-64 R3 execution (FP revival, local_fp0, wrap_lbuf/bytes, stk+imm, loop .rodata, narrow/BigInt)" (list xe)))
+      (ec-skip "S7: x86-64 cc not available"))
+    (write-file ac
+      (cat "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t;\n"
+           "typedef int int32_t; typedef unsigned int uint32_t; typedef long int64_t;\n"
+           "extern double r3_fp_revive(void); extern double r3_local_fp0(void);\n"
+           "extern int64_t r3_wrap_lbuf(void); extern int64_t r3_wrap_bytes(void);\n"
+           "extern int64_t r3_stk_ptr_imm(void); extern int64_t r3_loop_ro_logs(int64_t n); extern int64_t r3_narrow_big(void);\n"
+           (ec-r3-c-defs)
+           "static void raw_exit(int64_t code) { register int64_t x0 __asm__(\"x0\") = code; register int64_t x8 __asm__(\"x8\") = 93; __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8)); __builtin_unreachable(); }\n"
+           "void _start(void) {\n"
+           "  double d1 = r3_fp_revive(); if (d1 < 5.249 || d1 > 5.251) raw_exit(1);\n"
+           "  double d2 = r3_local_fp0(); if (d2 < 5.499 || d2 > 5.501) raw_exit(2);\n"
+           "  if (r3_wrap_lbuf() != 34) raw_exit(3);\n"
+           "  if (r3_wrap_bytes() != (104+101+108+108+111)) raw_exit(4);\n"
+           "  if (r3_stk_ptr_imm() != 72) raw_exit(5);\n"
+           "  if (r3_loop_ro_logs(3) != 3 * (518 + 445 + 515)) raw_exit(6);\n"
+           "  if (r3_narrow_big() != ((-1 + 255 - 1 + 65535 + 5 + 7) + 65535 - 1 + 255)) raw_exit(7);\n"
+           "  raw_exit(0);\n}\n"))
+    (if (and (stringp cc) (stringp lld) (stringp qemu))
+      (progn
+        (ec-ok "S7: clang aarch64 R3 harness"
+          (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-fno-builtin" "-O1" "-c" ac "-o" ao))
+        (ec-ok "S7: ld.lld static link aarch64 R3 harness" (list lld "-static" "-e" "_start" a64-o ao "-o" ae))
+        (ec-ok "S7: live qemu-aarch64 R3 execution" (list qemu ae)))
+      (ec-skip "S7: aarch64 tools not available"))
+    t))
+
+;; Suite entrypoint: run all 7 suites and always clean up temporary workspace on pass or failure.
+(def main () -> i64 (!io !exec !fs-rw !try)
+  (let* ((alien (ec-bin "ALIEN_BIN" "./build/alien"))
+         (irv (ec-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
+         (cc (ec-find-tool (list "clang" "cc") nil))
+         (lld (ec-find-tool (list "ld.lld") (list "/opt/llvm/bin/ld.lld")))
+         (wld (ec-find-tool (list "wasm-ld" "wasm-ld-20" "wasm-ld-19" "wasm-ld-18") (list "/opt/llvm/bin/wasm-ld")))
+         (home (sh/getenv-or "HOME" ""))
+         (qemu (ec-find-tool (list "qemu-aarch64")
+                 (if (fx> (len home) 0) (list "/usr/local/bin/qemu-aarch64" (sh/path-join home "bin/qemu-aarch64"))
+                   (list "/usr/local/bin/qemu-aarch64"))))
+         (nd (ec-find-tool (list "node") nil))
+         (nm-bin (ec-find-tool (list "llvm-nm" "nm") (list "/opt/llvm/bin/llvm-nm" "/usr/bin/nm")))
+         (readobj (ec-find-tool (list "llvm-readobj") (list "/opt/llvm/bin/llvm-readobj")))
+         (objdump (ec-find-tool (list "llvm-objdump") (list "/opt/llvm/bin/llvm-objdump")))
+         (d (ec-mktemp))
+         (res (xa-try
+                (lambda () -> i64
+                  (if (not (and (stringp nm-bin) (stringp readobj)))
+                    (error "[FAIL] llvm-nm or llvm-readobj not found")
+                    (progn
+                      (run-suite-1 alien irv nm-bin readobj d)
+                      (run-suite-2-x64 alien irv cc nm-bin d)
+                      (run-suite-3-a64 alien irv cc lld qemu nm-bin d)
+                      (run-suite-4-w32 alien cc wld nd d)
+                      (run-suite-5-neg-comp alien d)
+                      (run-suite-5-neg-irv irv d)
+                      (run-suite-6-r2-x64 alien irv cc d)
+                      (run-suite-6-r2-a64-apple alien irv cc lld qemu objdump d)
+                      (run-suite-6-r2-w32-sym alien irv cc wld nd nm-bin d)
+                      (run-suite-7-r3 alien irv cc lld qemu d)
+                      (print "ALL alien_s_extern_c_obj_test CHECKS PASSED")
+                      0))))))
+    (ec-rmrf d)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (at res 1)
+      (error (str (at res 1))))))
+
+(main)

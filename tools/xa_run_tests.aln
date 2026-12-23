@@ -366,38 +366,11 @@
      (cli/err (cat "ERROR: unsupported syntax '" (car args) "' (use space-separated --gc-size N / --gc-thresh N)")))
     (t (xrt-check-raw-gc-eq (cdr args)))))
 
-;; Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+;; Delegate CPU-range parsing/summing helpers to `xa_run_tests_lib`.
 (def- xrt-parse-cpu-range-list ((parts xrt-str-list) (prev-hi i64) (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
-  (if (null parts)
-    (if (null acc) nil (reverse acc))
-    (let* ((seg (s/trim (car parts)))
-           (dash (s/index-of seg "-")))
-      (cond
-        ((fx= (len seg) 0) nil)
-        ((fx< dash 0)
-         (if (s/digits-p seg)
-           (let ((v (string-to-number seg)))
-             (if (and (>= v 0) (<= v 65536) (> v prev-hi))
-               (xrt-parse-cpu-range-list (cdr parts) v (cons (cons v v) acc))
-               nil))
-           nil))
-        (t
-         (let ((lo-s (sub seg 0 dash))
-               (hi-s (sub seg (fx+ dash 1) (len seg))))
-           (if (and (fx> (len lo-s) 0) (fx> (len hi-s) 0) (s/digits-p lo-s) (s/digits-p hi-s))
-             (let ((lo (string-to-number lo-s))
-                   (hi (string-to-number hi-s)))
-               (if (and (>= lo 0) (>= hi lo) (<= hi 65536) (> lo prev-hi))
-                 (xrt-parse-cpu-range-list (cdr parts) hi (cons (cons lo hi) acc))
-                 nil))
-             nil)))))))
-
-;; Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+  (exp-manifest/xrt-parse-cpu-range-list parts prev-hi acc))
 (def- xrt-sum-cpu-ranges ((rs (list (pair i64 i64))) (acc i64)) -> i64
-  (if (null rs)
-    acc
-    (let ((r (car rs)))
-      (xrt-sum-cpu-ranges (cdr rs) (fx+ acc (fx+ (fx- (cdr r) (car r)) 1))))))
+  (exp-manifest/xrt-sum-cpu-ranges rs acc))
 
 ;; Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|).
 (def- xrt-intersect-cpu-ranges ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc i64)) -> i64
@@ -1847,6 +1820,7 @@
       (xrt-cmd-job "alien-s-wasm32-fp-simd" "" (xrt-aln-script repo "tests/multi_target/alien_s_wasm32_fp_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm-verifier" "" (xrt-aln-script repo "tests/multi_target/alien_s_wasm_verifier_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-a64-os-density" "" (xrt-aln-script repo "tests/multi_target/alien_s_a64_os_density_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-extern-c-obj" "" (xrt-aln-script repo "tests/multi_target/alien_s_extern_c_obj_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-cold-attach-syscall" "" (xrt-aln-script repo "tests/multi_target/lib_cold_attach_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-tc-r15-borrow" "" (xrt-aln-script repo "tests/multi_target/lib_tc_r15_borrow_test.aln" nil) env wd 180)
       (xrt-cmd-job "opt-h2l-f64-result-f64vec-sroa" "" (xrt-aln-script repo "tests/multi_target/opt_h2l_f64_result_f64vec_sroa_test.aln" nil) env wd 180)

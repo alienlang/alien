@@ -13,6 +13,7 @@
     ((equal a "--allow-priv-isa") "allow-priv-isa")
     ((equal a "--allow-fp-simd") "allow-fp-simd")
     ((equal a "--allow-crc32") "allow-crc32")
+    ((equal a "--allow-extern-c") "allow-extern-c")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
@@ -54,6 +55,7 @@
     (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
     (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128 SIMD, and hardware popcnt in non-ISR leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
+    (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations and direct C-ABI calls (--out-obj only)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -115,6 +117,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32")
+      (equal k "allow-extern-c")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -134,7 +137,7 @@
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "header-size-t" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "ir-verify-bin")))
+                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-extern-c" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -239,6 +242,10 @@
        (cat (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse") " requires an AArch64 target"))
       ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
        "--ir-verify-bin requires --verify-ir")
+      ((and (get opts "allow-extern-c") (or (not has-obj) has-elf has-bin))
+       "--allow-extern-c requires --out-obj (not --out-elf or --out-bin)")
+      ((and wasm-none-p (get opts "allow-extern-c") (get opts "verify-ir"))
+       "--allow-extern-c with --verify-ir is not supported on wasm32-none (verify the .o directly with alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <out.o> --wasm-kind obj --allow-extern-c <sym:params->results,...>)")
       ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
       ((not (null (xac-fs-trap-mode-err opts))) (xac-fs-trap-mode-err opts))
       ((not (null serr)) serr)
@@ -455,6 +462,7 @@
               (cons "hidden" "--hidden")
               (cons "header-size-t" "--header-size-t")
               (cons "allow-crc32" "--allow-crc32")
+              (cons "allow-extern-c" "--allow-extern-c")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -503,7 +511,9 @@
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
            (r4 (xac-push-opt-flag r3 "--allow-fp-simd" (get opts "allow-fp-simd")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32"))) ""))
+           (r5 (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32")))
+           (r6 (if (xac-fs-wasm-p opts) r5 (xac-push-opt-flag r5 "--allow-extern-c" (get opts "allow-extern-c"))))
+           (ex (sys-exec (reverse r6) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))

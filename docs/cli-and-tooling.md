@@ -1865,7 +1865,16 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--trap-mode <inline|extern|sym:NAME>`:** Bounds-trap (`rt_prim_oob`) lowering: `inline` appends a local `ud2`/`brk #1` stub (default); `extern` and `sym:NAME` emit direct external calls to a `noreturn` assembly panic stub (`--out-obj` only).
   - **`--allow-priv-isa`:** Opt-in permission for target-matching privileged `l.isa` intrinsics (`x64-*` on `x86-64-none`, `a64-*` on `aarch64-none`; off by default).
   - **`--allow-fp-simd`:** Opt-in permission for unboxed `f32`/`f64` scalars (up to 8 FP parameters uniformly across x86-64, AArch64, and `wasm32-none`), float literals, typed `(ptr|slice f32|f64 [mut])`, portable 128-bit baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals (`f32x4` and `u8x16`; locals and computations only, not ABI parameters or returns), and hardware `(popcnt x)` in non-ISR leaves (off by default; `(attrs isr)` leaves always forbid FP/SIMD and require `(popcnt-swar x)`).
-  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication.
+  - **`--allow-extern-c`:** Opt-in permission for zero-GC top-level
+    `(extern-c alias ((p ty) ...) -> ret "c_sym" [:variadic nfixed])` declarations and direct C-ABI calls in non-ISR
+    Typed Alien-S leaves (`--out-obj` only across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64, and non-variadic
+    `wasm32-none`; off by default and always rejected with `--out-elf` or `--out-bin`).
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target>
+    --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-extern-c]` over the staged MIR dump on native
+    targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj
+    [--allow-fp-simd] [--wasm-trap-import <sym>]` over the staged object, see
+    [Freestanding Wasm32 verification](#freestanding-wasm32-verification); on `wasm32-none` with `--allow-extern-c`,
+    run `--verify-wasm-fs --allow-extern-c <sym:params->results,...>` directly) prior to atomic output publication.
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).

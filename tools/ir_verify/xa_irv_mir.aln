@@ -49,13 +49,16 @@
 (def xav-mir-dump-root-of (form (arch str)) -> any
   (let ((ri (if (pairp form) (xav-mir-dump-root-info (car form)) nil))) (if (and (pairp ri) (equal (car ri) arch)) ri nil)))
 
-;; Constrain the root to five elements, except x86-64 v2 linked-image or AArch64 v2 `(a64-target <triple> <minos>)`.
+;; Constrain the root to five elements, except x86-64 v2 linked-image, AArch64 v2 `(a64-target ...)`, or `(extern-c ...)`.
 (def xav-mir-dump-len-ok-p (ri form) -> bool
   (let ((n (xav-list-len form)))
     (or (fx= n 5)
+        (and (fx= n 6) (xav-mir-extc-elem-p (nth 5 form)))
         (and (pairp ri) (equal (nth 1 ri) 2) (fx= n 6)
              (or (equal (car ri) "x64")
-                 (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form))))))))
+                 (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form)))))
+        (and (pairp ri) (equal (car ri) "a64") (equal (nth 1 ri) 2) (fx= n 7)
+             (xav-a64-dump-target-elem-p (nth 5 form)) (xav-mir-extc-elem-p (nth 6 form))))))
 
 ;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
 (def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
@@ -356,11 +359,11 @@
 
 ;; True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 (def- xav-bopts-fpx-p (bopts) -> bool
-  (or (eq bopts t) (and (fixnump bopts) (not (fx= (fxand bopts 1) 0)))))
+  (let ((b (if (pairp bopts) (car bopts) bopts))) (or (eq b t) (and (fixnump b) (not (fx= (fxand b 1) 0))))))
 
 ;; True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
 (def- xav-bopts-priv-p (bopts) -> bool
-  (and (fixnump bopts) (not (fx= (fxand bopts 2) 0))))
+  (let ((b (if (pairp bopts) (car bopts) bopts))) (and (fixnump b) (not (fx= (fxand b 2) 0)))))
 
 ;; Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
 ;; unless `--allow-priv-isa` is also active).
@@ -418,11 +421,12 @@
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
 ;; Check label/call/rip opcodes, admitting Tier A verified `rt_otel_catch_unwind` brackets before label policy checks.
 (def- (xav-amir-check-inst-lbl-wrap v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                        (code-lbls xai-str-set) (strict-p bool) op (alen i64) (all-insts xai-inst-vec))
-  (if (and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
-           (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts)))
-    nil
-    (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen)))
+                                        (code-lbls xai-str-set) (strict-p bool) bopts op (alen i64) (all-insts xai-inst-vec))
+  (cond
+    ((and (fx= op 9) (fx= alen 2) (stringp (xav-i1 ins)) (xav-bopts-extc-has-p bopts (xav-i1 ins))) nil)
+    ((and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
+          (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts))) nil)
+    (t (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))))
 
 ;; Validate operands of AVX2 memory-operand op 419 (`vex-ym-op`).
 (def- xav-amir-check-op419 (ins (fn-name str) (idx i64) (alen i64)) -> (? str)
@@ -500,7 +504,7 @@
         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..420: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180 420)
-           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen all-insts))
+           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p bopts op alen all-insts))
           ((177 178)
            (cond
              ((not (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins))))
@@ -1365,6 +1369,7 @@
                      (if (and (or has-framed-hdr (fx= allow-r1213 0)) (xav-amir-rt-nhr-safe-p tgt strict-noalloc))
                        (values deps 2)
                        (values nil 0)))
+                    ((and (fx= op 9) (has strict-noalloc tgt) (or has-framed-hdr (fx= allow-r1213 0))) (values deps 2))
                     (t (values (cons tgt (if (eq deps t) nil deps)) tk)))))
                (t (values deps tk)))
              (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1))))))))

@@ -30,10 +30,11 @@
     (let* ((p (car ps)) (nm (if (pairp p) (str (car p)) (cat "a" (str idx)))))
       (xa-be-a64-ffi-canon-params-loop (cdr ps) (fx+ idx 1) (cons (cons nm (xa-be-a64-ffi-param-ty p)) acc)))))
 
-;; Look up an `extern-c` declaration matching `c-name` inside `exts`, returning its param list or nil.
+;; Look up an `extern-c` declaration matching `c-name` inside `exts` (O(1) map or legacy list), returning param list or nil.
 (def- xa-be-a64-find-extern-params (c-name exts)
   (cond
     ((null exts) nil)
+    ((mapp exts) (get exts c-name))
     ((equal (xa-ffi-ext-c-sym (car exts)) c-name) (xa-ffi-ext-params (car exts)))
     (t (xa-be-a64-find-extern-params c-name (cdr exts)))))
 
@@ -150,9 +151,13 @@
                 t))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
-         (exts (if (pairp ffi) (car ffi) nil))
+         (fs-extc-m (if (and (pairp ffi) (eq (car ffi) 'fs-extc-map) (mapp (cdr ffi))) (cdr ffi) nil))
+         (exts (if (and (pairp ffi) (null fs-extc-m)) (car ffi) nil))
          (ind-dec (if ind-p (xa-ffi-call-ind-decode-sig (str (xa-air-v-op-arg1 (nth 0 args)))) nil))
-         (ext-ps0 (cond (ind-p (if (null ind-dec) nil (car ind-dec))) (raw-p nil) (t (xa-be-a64-find-extern-params c-name exts))))
+         (ext-ps0 (cond
+                    (ind-p (if (null ind-dec) nil (car ind-dec)))
+                    (raw-p (if (null fs-extc-m) nil (get fs-extc-m c-name)))
+                    (t (xa-be-a64-find-extern-params c-name exts))))
          (ext-ps (if (and (not (null ext-ps0)) (fx= (xa-list-len ext-ps0) argc)) ext-ps0 nil))
          (arg-tys (xa-be-a64-ext-arg-tys-loop cargs ext-ps valtbl nil))
          (cls-list (xa-be-a64-classify-args arg-tys tgt-desc nfixed))

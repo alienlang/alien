@@ -2296,3 +2296,461 @@
 ;; returning `(list outs ins visits eops mops)`.
 (def xa-be-wasm-ssync-solve (blks infos n preds bparams across slots fn-cmp)
   (xa-be-wasm-ssync-seed (fx- n 1) preds (map) nil (map) blks infos bparams across slots fn-cmp))
+
+;;; ============================================================================
+;;; Freestanding Wasm32 Opt-In Zero-GC (extern-c ...) Helpers
+;;; ============================================================================
+
+;; True when `csym` collides with a reserved Wasm32 ABI infrastructure import in `env`.
+(def- xa-fs-wasm-extc-reserved-p (csym)
+  (or (equal csym "__linear_memory")
+      (equal csym "__stack_pointer")
+      (equal csym "__indirect_function_table")))
+
+;; Map one `extern-c` scalar/pointer type into `(cons wasm-vt ptr-p)` (Clang Wasm32 C ABI).
+(def xa-fs-wasm-extc-ty-spec (ty allow-fp)
+  (cond
+    ((or (eq ty 'i64) (eq ty 'u64)) (cons 126 nil))
+    ((or (eq ty 'i32) (eq ty 'u32) (eq ty 'i16) (eq ty 'u16) (eq ty 'i8) (eq ty 'u8) (eq ty 'bool)) (cons 127 nil))
+    ((or (eq ty 'c-ptr) (and (pairp ty) (eq (car ty) 'ptr))) (cons 127 t))
+    ((and allow-fp (eq ty 'f32)) (cons 125 nil))
+    ((and allow-fp (eq ty 'f64)) (cons 124 nil))
+    (t (error (cat "freestanding wasm32-none: unsupported extern-c type " (str ty))))))
+
+;; Map `extern-c` parameter kinds list `(pty ...)` to `((vt . ptr-p) ...)`.
+(def- xa-fs-wasm-extc-pspecs (ps allow-fp acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-fs-wasm-extc-pspecs (cdr ps) allow-fp (cons (xa-fs-wasm-extc-ty-spec (car ps) allow-fp) acc))))
+
+;; Build `csym -> (list csym param-specs ret-vts ret-ptr-p)` map from parsed `extern-c` records.
+;; Fails closed on `:variadic` and reserved Wasm32 ABI infrastructure imports (`__linear_memory`,
+;; `__stack_pointer`, `__indirect_function_table`).
+(def xa-fs-wasm-build-extc-map (recs allow-fp m)
+  (if (null recs)
+    m
+    (let* ((r (car recs)) (csym (nth 1 r)) (ps (nth 2 r)) (rt (nth 3 r)) (var-p (nth 5 r)))
+      (cond
+        (var-p
+         (error (cat "freestanding wasm32-none: variadic extern-c is not supported on wasm32: " csym)))
+        ((xa-fs-wasm-extc-reserved-p csym)
+         (error (cat "freestanding wasm32-none: extern-c symbol collides with reserved Wasm32 ABI import: " csym)))
+        (t
+         (let* ((pspecs (xa-fs-wasm-extc-pspecs ps allow-fp nil))
+                (rsp (if (eq rt 'void) nil (xa-fs-wasm-extc-ty-spec rt allow-fp)))
+                (rvts (if (null rsp) nil (list (car rsp))))
+                (rptr (and (not (null rsp)) (cdr rsp))))
+           (xa-fs-wasm-build-extc-map (cdr recs) allow-fp (put m csym (list csym pspecs rvts rptr)))))))))
+
+;; Push `call.ext.raw` arguments onto the Wasm stack with checked u32 narrowing for pointers and exact scalar valtypes.
+(def xa-fs-wasm-push-extc-args (args pspecs fx acc)
+  (cond
+    ((and (null args) (null pspecs)) acc)
+    ((or (null args) (null pspecs)) (error "freestanding wasm32-none: extern-c call arity mismatch"))
+    (t
+     (let* ((sp (car pspecs)) (vt (car sp)) (ptr-p (cdr sp))
+            (a1 (if ptr-p
+                  (xa-fs-wasm-narrow-u32 (car args) fx acc)
+                  (xa-fs-wasm-push-op (car args) vt fx acc))))
+       (xa-fs-wasm-push-extc-args (cdr args) (cdr pspecs) fx a1)))))
+
+;; Collect deterministic list of used `extern-c` entries `(csym param-specs ret-vts ret-ptr-p)` in declaration order.
+(def xa-fs-wasm-used-extcs (recs extc-map used-m seen acc)
+  (if (null recs)
+    (reverse acc)
+    (let ((csym (nth 1 (car recs))))
+      (if (and (has used-m csym) (not (has seen csym)))
+        (xa-fs-wasm-used-extcs (cdr recs) extc-map used-m (put seen csym t) (cons (get extc-map csym) acc))
+        (xa-fs-wasm-used-extcs (cdr recs) extc-map used-m seen acc)))))
+
+;; Extract Wasm param valtype list from `((vt . ptr-p) ...)`.
+(def- xa-fs-wasm-pspec-vts (ps acc)
+  (if (null ps) (reverse acc) (xa-fs-wasm-pspec-vts (cdr ps) (cons (car (car ps)) acc))))
+
+;; Intern function types for all used `extern-c` imports, returning `(list extc-tis-fwd types-rev tmap next)`.
+(def- xa-fs-wasm-intern-extcs (ecs types-rev tmap next idxs)
+  (if (null ecs)
+    (list (reverse idxs) types-rev tmap next)
+    (let* ((e (car ecs))
+           (pvts (xa-fs-wasm-pspec-vts (nth 1 e) nil))
+           (r (xa-fs-wasm-intern-sig pvts (nth 2 e) types-rev tmap next)))
+      (xa-fs-wasm-intern-extcs (cdr ecs) (nth 1 r) (nth 2 r) (nth 3 r) (cons (nth 0 r) idxs)))))
+
+;; Build `csym -> (cons func-idx sym-idx)` map, `IMPORT` entries, and `WASM_SYMBOL_TABLE` entries for used `extern-c`.
+(def xa-fs-wasm-enc-extcs (ecs tis fidx si imp-acc sym-acc smap idx-m)
+  (if (null ecs)
+    (list imp-acc sym-acc smap idx-m)
+    (let* ((csym (nth 0 (car ecs))) (ti (car tis))
+           (imp1 (xa-obj-wasm-uleb ti (cons 0 (xa-fs-wasm-name csym (xa-fs-wasm-name "env" imp-acc)))))
+           (sym1 (xa-obj-wasm-uleb fidx (xa-obj-wasm-uleb 16 (cons 0 sym-acc)))))
+      (xa-fs-wasm-enc-extcs (cdr ecs) (cdr tis) (fx+ fidx 1) (fx+ si 1)
+        imp1 sym1 (put smap si csym) (put idx-m csym (cons fidx si))))))
+
+;; Intern function types for optional trap, used `extern-c` imports, and all leaves.
+;; Returns `(list trap-ti extc-tis fn-tis types-fwd)`.
+(def xa-fs-wasm-build-types-ext (leaves used-ecs trap-p allow-fp)
+  (let* ((t0 (if trap-p (xa-fs-wasm-intern-sig nil nil nil (map) 0) (list -1 nil (map) 0)))
+         (te (xa-fs-wasm-intern-extcs used-ecs (nth 1 t0) (nth 2 t0) (nth 3 t0) nil))
+         (tl (xa-fs-wasm-build-types-loop leaves (nth 0 t0) allow-fp (nth 1 te) (nth 2 te) (nth 3 te) nil)))
+    (list (nth 0 tl) (nth 0 te) (nth 1 tl) (nth 2 tl))))
+
+;;; ============================================================================
+;;; 2. Freestanding Native Backend, --sym-prefix Disambiguation & MIR Metadata
+;;; ============================================================================
+
+;; Build map `c-sym -> t` for all declared Typed Alien-S `(extern-c ...)` symbols in `ext-recs`.
+(def xa-fs-extc-csym-set (ext-recs m)
+  (if (null ext-recs) m (xa-fs-extc-csym-set (cdr ext-recs) (put m (nth 1 (car ext-recs)) t))))
+
+;; Merge all declared `extern-c` C symbols into allowed MIR direct-call map `call-m`.
+(def xa-fs-extc-call-set (ext-recs call-m)
+  (if (null ext-recs) call-m (xa-fs-extc-call-set (cdr ext-recs) (put call-m (nth 1 (car ext-recs)) t))))
+
+;; Collect emitted leaf symbol names (`nth 1 lf`, covering both `def` and `def-`) into a lookup map.
+(def- xa-fs-emit-leaf-set (leaves m)
+  (if (null leaves) m (xa-fs-emit-leaf-set (cdr leaves) (put m (nth 1 (car leaves)) t))))
+
+;; Loop checking each `extern-c` C symbol against emitted leaves, `rt_prim_oob`, and `--trap-mode` target.
+(def- xa-fs-validate-extc-syms-loop (ext-recs emit-m trap-mode trap-sym)
+  (if (null ext-recs)
+    t
+    (let ((csym (nth 1 (car ext-recs))))
+      (cond
+        ((equal csym "rt_prim_oob")
+         (error "freestanding: extern-c symbol collides with reserved rt_prim_oob"))
+        ((and (not (eq trap-mode 'inline)) (equal csym trap-sym))
+         (error (cat "freestanding: extern-c symbol collides with --trap-mode target: " trap-sym)))
+        ((has emit-m csym)
+         (error (cat "freestanding: extern-c symbol collides with emitted leaf symbol: " csym)))
+        (t (xa-fs-validate-extc-syms-loop (cdr ext-recs) emit-m trap-mode trap-sym))))))
+
+;; Validate that no declared `extern-c` C symbol collides with any emitted leaf symbol or trap symbol (O(1) when empty).
+(def xa-fs-validate-extc-syms (ext-recs leaves trap-mode trap-sym)
+  (if (null ext-recs)
+    t
+    (xa-fs-validate-extc-syms-loop ext-recs (xa-fs-emit-leaf-set leaves (map)) trap-mode trap-sym)))
+
+;; True when any leaf's raw name collides with a declared `extern-c` C symbol (occurs under `--sym-prefix`).
+(def xa-fs-extc-need-rename-p (leaves ext-c-set)
+  (cond
+    ((or (null leaves) (not (mapp ext-c-set)) (fx= (map-len ext-c-set) 0)) nil)
+    ((has ext-c-set (nth 0 (car leaves))) t)
+    (t (xa-fs-extc-need-rename-p (cdr leaves) ext-c-set))))
+
+;; Build `raw-nm -> emit-nm` rename map for all leaves when `--sym-prefix` disambiguates local vs `extern-c` targets.
+(def- xa-fs-extc-rnm-map (leaves m)
+  (if (null leaves) m (xa-fs-extc-rnm-map (cdr leaves) (put m (nth 0 (car leaves)) (nth 1 (car leaves))))))
+
+;; Rewrite `call.rt` targets in one AIR-L instruction using `rnm-m` (leaving `call.ext.raw` targets untouched).
+(def- xa-fs-extc-rnm-inst (ins rnm-m)
+  (if (equal (str (xa-air-inst-op ins)) "call.rt")
+    (let ((args (xa-air-inst-args ins)))
+      (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+        (let ((cnm (str (xa-air-v-op-arg1 (car args)))))
+          (if (has rnm-m cnm)
+            (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+              (cons (list 'imm-sym (get rnm-m cnm)) (cdr args))
+              (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+            ins))
+        ins))
+    ins))
+
+;; Rewrite all instructions `i..n-1` of a block, returning reversed list.
+(def- xa-fs-extc-rnm-insts-loop (insts i n rnm-m acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xa-fs-extc-rnm-insts-loop insts (fx+ i 1) n rnm-m
+      (cons (xa-fs-extc-rnm-inst (xa-air-v-inst-at insts i) rnm-m) acc))))
+
+;; Rewrite all blocks `bi..nb-1` of a function, preserving vector/list container representation.
+(def- xa-fs-extc-rnm-blks-loop (blks bi nb rnm-m acc)
+  (if (fx>= bi nb)
+    (reverse acc)
+    (let* ((blk (xa-air-v-blk-at blks bi))
+           (insts (xa-air-blk-insts blk))
+           (ni-l (xa-fs-extc-rnm-insts-loop insts 0 (xa-air-v-ninsts insts) rnm-m nil))
+           (ni (if (vecp insts) (apply vec ni-l) ni-l))
+           (nbk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                  ni (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+      (xa-fs-extc-rnm-blks-loop blks (fx+ bi 1) nb rnm-m (cons nbk acc)))))
+
+;; Rewrite all functions in `funcs`, replacing each function name and local `call.rt` target via `rnm-m`.
+(def- xa-fs-extc-rnm-fns (funcs rnm-m acc)
+  (if (null funcs)
+    (reverse acc)
+    (let* ((fn (car funcs))
+           (old-nm (xa-air-fn-name fn))
+           (new-nm (if (has rnm-m old-nm) (get rnm-m old-nm) old-nm))
+           (blks (xa-air-fn-blocks fn))
+           (nbl-l (xa-fs-extc-rnm-blks-loop blks 0 (xa-air-v-nblks blks) rnm-m nil))
+           (nbl (if (vecp blks) (apply vec nbl-l) nbl-l))
+           (nfn (xa-air-mk-fn new-nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                  (xa-air-fn-caps fn) nbl (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                  (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+      (xa-fs-extc-rnm-fns (cdr funcs) rnm-m (cons nfn acc)))))
+
+;; Rewrite `leaves` metadata so internal MIR name (`nth 0`) uses emitted symbol (`nth 1`) when disambiguating.
+(def- xa-fs-extc-rnm-leaves-loop (leaves acc)
+  (if (null leaves)
+    (reverse acc)
+    (let ((lf (car leaves)))
+      (xa-fs-extc-rnm-leaves-loop (cdr leaves)
+        (cons (cons (nth 1 lf) (cdr lf)) acc)))))
+
+;; Re-key `priv-m` from `raw-nm` to `emit-nm` matching `xa-fs-extc-rnm-leaves-loop`.
+(def- xa-fs-extc-rnm-priv (leaves priv-m m)
+  (if (null leaves)
+    m
+    (let* ((lf (car leaves)) (raw (nth 0 lf)) (emit (nth 1 lf)))
+      (xa-fs-extc-rnm-priv (cdr leaves) priv-m (put m emit (get priv-m raw))))))
+
+;; Disambiguate local leaves vs `extern-c` symbols on native targets when `--sym-prefix` creates a raw-name overlap.
+;; Returns `(list lmod-be leaves-be priv-m-be)` (no-op when no leaf raw name collides with `ext-c-set`).
+(def xa-fs-extc-disambig-be (lmod leaves priv-m ext-c-set)
+  (if (not (xa-fs-extc-need-rename-p leaves ext-c-set))
+    (list lmod leaves priv-m)
+    (let ((rnm-m (xa-fs-extc-rnm-map leaves (map))))
+      (list (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+              (xa-fs-extc-rnm-fns (xa-air-mod-funcs lmod) rnm-m nil) (xa-air-mod-attrs lmod))
+            (xa-fs-extc-rnm-leaves-loop leaves nil)
+            (xa-fs-extc-rnm-priv leaves priv-m (map))))))
+
+;; Audit one AIR-L `call.ext.raw` instruction against `--allow-extern-c`, declared `ext-c-set`, and non-ISR policy.
+(def xa-fs-audit-extc-inst (ins fn-nm ext-c-set isr-p)
+  (let ((callee (xa-air-v-callee-name (xa-air-inst-args ins))))
+    (cond
+      ((or (null ext-c-set) (fx= (map-len ext-c-set) 0))
+       (error (cat "freestanding AIR-L audit: call.ext.raw requires --allow-extern-c in " fn-nm)))
+      (isr-p
+       (error (cat "freestanding AIR-L audit: call.ext.raw forbidden in (attrs isr) leaf " fn-nm)))
+      ((not (and (stringp callee) (has ext-c-set callee)))
+       (error (cat "freestanding AIR-L audit: undeclared call.ext.raw target " (cat (str callee) (cat " in " fn-nm)))))
+      (t t))))
+
+;; True iff x86-64 MIR function `xs` begins with a real entry frame prologue (push/sub-rsp right after leading labels),
+;; ignoring cold trap-pad `(18 5)` instructions emitted later in frameless functions by `xa-be-x64-crf-rewrite`.
+(def- xa-fs-x64-entry-framed-p (xs)
+  (cond
+    ((null xs) nil)
+    ((fx= (car (car xs)) 0) (xa-fs-x64-entry-framed-p (cdr xs)))
+    (t (let* ((ins (car xs)) (op (car ins)))
+         (or (fx= op 18) (and (fx= op 12) (fx= (nth 1 ins) 4)))))))
+
+;; Rewrite frameless `xa-be-x64-crf` tail-jumps `(7 csym)` to `extern-c` targets back into 16B-aligned direct calls
+;; `(12 4 8) (9 csym) (11 4 8) (21)` (`sub rsp, 8; call csym; add rsp, 8; ret`).
+(def- xa-fs-x64-untail-fn (xs ext-c-set acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and (fx= op 7) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins)))
+        (xa-fs-x64-untail-fn (cdr xs) ext-c-set
+          (cons '(21) (cons '(11 4 8) (cons (list 9 (nth 1 ins)) (cons '(12 4 8) acc)))))
+        (xa-fs-x64-untail-fn (cdr xs) ext-c-set (cons ins acc))))))
+
+;; Untail all frameless x86-64 functions in `irs` that tail-jump to `extern-c` targets.
+(def xa-fs-x64-untail-extc (irs ext-c-set acc)
+  (if (null irs)
+    (reverse acc)
+    (let ((ir (car irs)))
+      (xa-fs-x64-untail-extc (cdr irs) ext-c-set
+        (cons (if (or (null ext-c-set) (fx= (map-len ext-c-set) 0) (xa-fs-x64-entry-framed-p ir))
+                ir (xa-fs-x64-untail-fn ir ext-c-set nil))
+              acc)))))
+
+;; Scan flattened MIR stream `xs` collecting actually-referenced `extern-c` C symbols (deduplicated, in order).
+(def xa-fs-scan-used-extc (xs is-x64 ext-c-set seen acc)
+  (if (or (null xs) (null ext-c-set) (fx= (map-len ext-c-set) 0))
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins))
+           (sym (cond
+                  ((and is-x64 (fx= op 9) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins))) (nth 1 ins))
+                  ((and (not is-x64) (eq op 'bl) (stringp (nth 1 ins)) (has ext-c-set (nth 1 ins))) (nth 1 ins))
+                  (t nil))))
+      (if (and (not (null sym)) (not (has seen sym)))
+        (xa-fs-scan-used-extc (cdr xs) is-x64 ext-c-set (put seen sym t) (cons sym acc))
+        (xa-fs-scan-used-extc (cdr xs) is-x64 ext-c-set seen acc)))))
+
+;; Prefix every symbol string in `xs` with `"_"` for Mach-O64 undefined symbol verification.
+(def xa-fs-prefix-us (xs acc)
+  (if (null xs) (reverse acc) (xa-fs-prefix-us (cdr xs) (cons (cat "_" (car xs)) acc))))
+
+;; Count GPR and FP params in `ks` (`lim <= 0` = all params; `lim > 0` = first `lim` params), returning `(cons ng nf)`.
+(def- xa-fs-extc-count-regs (ks lim ng nf)
+  (if (or (null ks) (fx= lim 0))
+    (cons ng nf)
+    (let ((k (car ks)) (nl (if (fx> lim 0) (fx- lim 1) -1)))
+      (if (or (eq k 'f32) (eq k 'f64))
+        (xa-fs-extc-count-regs (cdr ks) nl ng (fx+ nf 1))
+        (xa-fs-extc-count-regs (cdr ks) nl (fx+ ng 1) nf)))))
+
+;; Compute SysV AMD64 (`966` subset) or AAPCS64 (`255` subset) GPR argument bitmask.
+(def- xa-fs-extc-gpr-mask (ng is-x64)
+  (if is-x64
+    (cond ((fx<= ng 0) 0) ((fx= ng 1) 128) ((fx= ng 2) 192) ((fx= ng 3) 196)
+          ((fx= ng 4) 198) ((fx= ng 5) 454) (t 966))
+    (let ((c (if (fx> ng 8) 8 ng))) (fx- (fxshl 1 c) 1))))
+
+;; Compute ABI FP argument bitmask (`xmm0..7` / `v0..7`, subset of 255).
+(def- xa-fs-extc-fp-mask (nf)
+  (let ((c (if (fx> nf 8) 8 nf))) (if (fx<= c 0) 0 (fx- (fxshl 1 c) 1))))
+
+;; Compute max stack-arg byte end across classified AArch64 args.
+(def- xa-fs-extc-a64-stk-end (cls apple-p mx)
+  (if (null cls)
+    mx
+    (let ((e (car cls)))
+      (if (equal (nth 1 e) "stack")
+        (let ((end (fx+ (nth 2 e) (if apple-p (nth 3 e) 8))))
+          (xa-fs-extc-a64-stk-end (cdr cls) apple-p (if (fx> end mx) end mx)))
+        (xa-fs-extc-a64-stk-end (cdr cls) apple-p mx)))))
+
+;; Compute exact 16-byte-aligned outgoing stack argument frame size matching backend emission.
+(def- xa-fs-extc-stk-bytes (ks nfixed is-x64 td)
+  (if is-x64
+    (let* ((rc (xa-fs-extc-count-regs ks -1 0 0))
+           (ng (car rc)) (nf (cdr rc))
+           (sp (fx+ (if (fx> ng 6) (fx- ng 6) 0) (if (fx> nf 8) (fx- nf 8) 0)))
+           (raw (fx* sp 8)))
+      (if (fx= (fxand raw 15) 0) raw (fx+ raw 8)))
+    (let* ((apple-p (and (not (null td)) (xa-tgt-apple-p td)))
+           (fps (xa-air-rt-s-extc-ffi-params ks 0 nil))
+           (cls (xa-be-a64-classify-args fps td nfixed))
+           (raw (xa-fs-extc-a64-stk-end cls apple-p 0)))
+      (if (fx<= raw 0) 0 (xa-be-a64-align-up raw 16)))))
+
+;; Map parsed `extern-c` return kind to MIR verifier return class token (`void`, `fp`, or `gpr`).
+(def- xa-fs-extc-ret-cls (rkind)
+  (cond ((eq rkind 'void) "void") ((or (eq rkind 'f32) (eq rkind 'f64)) "fp") (t "gpr")))
+
+;; Format canonical 5-tuple MIR trailer `(extern-c ("csym" gpr-mask fp-mask ret-cls stk-bytes) ...)` from `ext-recs`.
+(def- xa-fs-fmt-mir-extc-loop (recs is-x64 td seen acc)
+  (if (null recs)
+    (bytes-concat (reverse (cons ")" acc)))
+    (let* ((r (car recs)) (csym (nth 1 r)))
+      (if (has seen csym)
+        (xa-fs-fmt-mir-extc-loop (cdr recs) is-x64 td seen acc)
+        (let* ((ks (nth 2 r)) (rk (nth 3 r)) (nf-fix (nth 4 r))
+               (apple-p (and (not is-x64) (not (null td)) (xa-tgt-apple-p td)))
+               (lim (if (and apple-p (fx> nf-fix 0)) nf-fix -1))
+               (rc (xa-fs-extc-count-regs ks lim 0 0))
+               (gm (xa-fs-extc-gpr-mask (car rc) is-x64))
+               (fm (xa-fs-extc-fp-mask (cdr rc)))
+               (rcls (xa-fs-extc-ret-cls rk))
+               (sb (xa-fs-extc-stk-bytes ks nf-fix is-x64 td)))
+          (xa-fs-fmt-mir-extc-loop (cdr recs) is-x64 td (put seen csym t)
+            (cons ")" (cons (str sb) (cons " " (cons rcls (cons " " (cons (str fm)
+              (cons " " (cons (str gm) (cons " " (cons (xa-ir-sexp-esc csym) (cons " (" acc)))))))))))))))))
+
+;; Emit optional `(extern-c ...)` MIR trailer (empty string when `ext-recs` is nil).
+(def xa-fs-fmt-mir-extc (ext-recs is-x64 td)
+  (if (null ext-recs) "" (xa-fs-fmt-mir-extc-loop ext-recs is-x64 td (map) (list "\n(extern-c"))))
+
+;;; ============================================================================
+;;; 3. Shared Freestanding Privileged-ISA & AArch64 Sysreg Audit Helpers
+;;; ============================================================================
+
+;; True when `enc15` is one of the 21 readable (`ro`/`rw`) `xa-air-a64-sysreg-info` encodings.
+(def xa-fs-a64-sysreg-read-ok-p (enc)
+  (and (numberp enc)
+       (case enc
+         ((24322 24320 24345 24346 24344 16389 16432 22816 22817 16944 17984
+           17986 17987 18011 18016 18018 18019 18020 18021 18022 18023) t)
+         (else nil))))
+
+;; True when `enc15` is one of the 16 writable (`wo`/`rw`) `xa-air-a64-sysreg-info` encodings.
+(def xa-fs-a64-sysreg-write-ok-p (enc)
+  (and (numberp enc)
+       (case enc
+         ((24345 24346 24344 16944 17985 17987 18009 18013
+           18014 18015 18017 18019 18020 18021 18022 18023) t)
+         (else nil))))
+
+;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
+(def xa-fs-audit-lisa (ins fn-nm isa allow-priv-p)
+  (if (not allow-priv-p)
+    (error (cat "freestanding AIR-L audit: privileged l.isa requires --allow-priv-isa in " fn-nm))
+    (let* ((attrs (xa-air-inst-attrs ins))
+           (ka (xa-air-v-get-attr attrs "isa"))
+           (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) ""))
+           (info (xa-air-isa-info kind))
+           (want-arch (if (equal isa "x86-64") "x64" "a64")))
+      (cond
+        ((or (null info) (not (equal (nth 0 info) want-arch)))
+         (error (cat "freestanding AIR-L audit: wrong-target or unknown l.isa " (cat kind (cat " in " fn-nm)))))
+        ((not (null (nth 3 info)))
+         (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
+                (sn (if (and (pairp sa) (stringp (cdr sa))) (cdr sa) ""))
+                (si (xa-air-a64-sysreg-info sn))
+                (need (nth 3 info)))
+           (cond
+             ((null si)
+              (error (cat "freestanding AIR-L audit: disallowed sysreg " (cat sn (cat " in " fn-nm)))))
+             ((and (equal need "r") (equal (nth 1 si) "wo"))
+              (error (cat "freestanding AIR-L audit: read of write-only sysreg " (cat sn (cat " in " fn-nm)))))
+             ((and (equal need "w") (equal (nth 1 si) "ro"))
+              (error (cat "freestanding AIR-L audit: write to read-only sysreg " (cat sn (cat " in " fn-nm)))))
+             (t t))))
+        (t t)))))
+
+;;; ============================================================================
+;;; 4. Cold-Safepoint Alloca Rematerialization (Zero Frame-Pointer Spills at -Os)
+;;; ============================================================================
+
+;; True when linear position `ipos` lies strictly inside any live range `(lo . hi)` of `rs` (`lo <= ipos < hi`).
+(def- xa-be-remat-pos-in-ranges-p (rs ipos)
+  (cond
+    ((null rs) nil)
+    ((and (fx<= (car (car rs)) ipos) (fx< ipos (cdr (car rs)))) t)
+    (t (xa-be-remat-pos-in-ranges-p (cdr rs) ipos))))
+
+;; Find rematerializable `eff-off` for `reg` at `ipos` from `by-reg`, or nil if none covers `ipos`.
+(def- xa-be-remat-csp-find-off (entries ipos)
+  (cond
+    ((null entries) nil)
+    ((xa-be-remat-pos-in-ranges-p (car (car entries)) ipos) (cdr (car entries)))
+    (t (xa-be-remat-csp-find-off (cdr entries) ipos))))
+
+;; Build `reg -> ((ranges . eff-off) ...)` for every register-resident `l.alloca` (or pure alias) interval in `ivs`.
+(def- xa-be-remat-csp-by-reg (ivs am-vids lm by-reg)
+  (if (null ivs)
+    by-reg
+    (let* ((iv (car ivs)) (vid (xa-air-ra-iv-vid iv)) (off (get am-vids vid))
+           (loc (if (null off) nil (get lm vid))))
+      (xa-be-remat-csp-by-reg (cdr ivs) am-vids lm
+        (if (and (not (null off)) (stringp loc))
+          (put by-reg loc (cons (cons (xa-air-ra-iv-ranges iv) off) (get by-reg loc)))
+          by-reg)))))
+
+;; Rewrite save pairs `pairs` at `ipos`, converting `(reg (raw-slot k) rk)` of a live `l.alloca` into `(reg (alloca off) rk)`.
+(def- xa-be-remat-csp-pairs (pairs ipos by-reg acc)
+  (if (null pairs)
+    (reverse acc)
+    (let* ((sv (car pairs)) (reg (nth 0 sv)) (sl (nth 1 sv))
+           (off (if (and (xa-air-ra-raw-slot-p sl) (has by-reg reg))
+                  (xa-be-remat-csp-find-off (get by-reg reg) ipos) nil)))
+      (xa-be-remat-csp-pairs (cdr pairs) ipos by-reg
+        (cons (if (null off) sv (cons reg (cons (list 'alloca off) (cdr (cdr sv))))) acc)))))
+
+;; Rewrite cold-safepoint `save-plan` entries so live `l.alloca` caller-saved GPRs rematerialize via `lea` instead of spilling.
+(def- xa-be-remat-csp-plan-loop (plan by-reg acc)
+  (if (null plan)
+    (reverse acc)
+    (let ((ent (car plan)))
+      (xa-be-remat-csp-plan-loop (cdr plan) by-reg
+        (cons (cons (car ent) (xa-be-remat-csp-pairs (cdr ent) (car ent) by-reg nil)) acc)))))
+
+;; Patch `ra-res` slot 17 (`save-plan`) for x86-64 so caller-saved `l.alloca` aliases never spill frame pointers into raw slots.
+(def xa-be-remat-csp-splan (ra-res lm vmap am a-base)
+  (let ((splan (xa-air-ra-res-save-plan ra-res))
+        (ivinfo (xa-air-ra-res-ivinfo ra-res)))
+    (if (or (null splan) (null ivinfo))
+      ra-res
+      (let* ((am-vids (map-fold
+                        (lambda (m dn aoff)
+                          (let ((vid (xa-air-ra-vmap-get vmap dn)))
+                            (if (null vid) m (put m vid (fx+ a-base aoff)))))
+                        (map) am))
+             (by-reg (xa-be-remat-csp-by-reg (xa-air-ra-ivinfo-ivs ivinfo) am-vids lm (map))))
+        (if (fx= (map-len by-reg) 0)
+          ra-res
+          (vec-set ra-res 17 (xa-be-remat-csp-plan-loop splan by-reg nil)))))))

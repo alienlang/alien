@@ -621,26 +621,9 @@
                         (lim (if (or (at st 1) (at st 2)) (at st 3) 0)))
                     (and is-stk (fx= (fxand elo 7) 0) (fx>= elo (at st 0)) (fx<= ehi lim)))))))))
 
-;; Mark the own-stack words of a `cd`-dead whole-word GPR store with `eslots` bit 8 and set sticky bit 31 in `cd-m`.
-(def- xav-a64-mark-cd-own ((ins list) (st vec) (nst vec)) -> vec
-  (bind (_s sb lo _hi) (xav-a64-store-span ins)
-    (bind (_k boff) (xav-a64-stk-base-off sb st)
-      (let* ((cd (at st 33))
-             (w0 (fx+ boff lo))
-             (es0 (at nst 23))
-             (r1 (xav-i1 ins))
-             (es1 (if (and (fx< r1 31) (not (fx= (fxand cd (xav-bit r1)) 0)))
-                    (put es0 w0 (fxor (get-or es0 w0 0) 8))
-                    es0))
-             (es2 (if (and (eq (car ins) 'stp-off) (fx< (xav-i2 ins) 31)
-                           (not (fx= (fxand cd (xav-bit (xav-i2 ins))) 0)))
-                    (put es1 (fx+ w0 8) (fxor (get-or es1 (fx+ w0 8) 0) 8))
-                    es1)))
-        (if (eq es2 es0) nst (put (put nst 23 es2) 33 (fxor (at nst 33) 2147483648)))))))
-
 ;; Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer or call-clobbered dead register
 ;; into unchecked memory (dead scratch or `cd`-dead registers may only be spilled whole to an own aligned stack word).
-(def xav-a64-check-ptr-escape ((ins list) (st vec) (base i64) (lo i64) (fn-name str) (idx i64)) -> str
+(def xav-a64-check-ptr-escape ((ins list) (st vec) (base i64) (lo i64) (ctx vec) (fn-name str) (idx i64)) -> str
   (let* ((op (car ins))
          (vrm (case op
                 ((casal-x casal-w casal-h casal-b) (xav-a64-reg-bit (xav-i2 ins) nil))
@@ -676,6 +659,7 @@
                      (and (fx= lo 16) (has (at st 15) (xav-i1 ins)))))
             "")
            ((xav-a64-dead-spill-p ins st) "")
+           ((xav-extc-a64-stkarg-allow-p ins st base lo ctx fn-name idx) "")
            ;; h.catch.enter writes {prev, x29} at field 0 or {sp, handler} at field 16 of a record as one pair.
            ((and (eq op 'stp-off) is-crec
                  (or (and (fx= lo 0) (fx= (xav-i2 ins) 29) (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
@@ -683,14 +667,6 @@
                           (has (at st 13) (xav-i2 ins)) (fx= (get (at st 13) (xav-i2 ins)) (xav-a64-code-lbl-mark)))))
             "")
            (t (cat fn-name "@" (str idx) ": forbidden store escaping TC/frame/stack pointer to memory"))))))))
-
-;; True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
-;; save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
-(def xav-a64-cd-stp-pre-p ((ins list)) -> bool
-  (and (eq (car ins) 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
-       (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
-       (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 16)
-       (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 16)))
 
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
@@ -723,7 +699,7 @@
                ((or (fx= dbase 31)
                     (and (xav-a64-frame-ptr-reg-p dbase st) (not (xav-a64-alloca-dyn-ok-p ins st ctx fn-name))))
                 (cat fn-name "@" (str idx) ": forbidden indexed/atomic store through frame/stack/TC base x" (str dbase)))
-               (t (xav-a64-check-ptr-escape ins st dbase 0 fn-name idx))))
+               (t (xav-a64-check-ptr-escape ins st dbase 0 ctx fn-name idx))))
             (t
              (bind (is-st base lo hi) (xav-a64-store-span ins)
                (cond
@@ -731,7 +707,7 @@
                  ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand sa-all (xav-bit base)) 0)))
                   (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str base)))
                  (t
-                  (let ((e-esc (xav-a64-check-ptr-escape ins st base lo fn-name idx)))
+                  (let ((e-esc (xav-a64-check-ptr-escape ins st base lo ctx fn-name idx)))
                     (cond
                       ((not (equal e-esc "")) e-esc)
                       ((and (eq op 'stp-pre) (equal ins '(stp-pre 29 30 31 -2))) "")
@@ -833,14 +809,16 @@
 ;; sticky marker that some `eslots` word holds a bit-8 `cd-m` spill): on `bl`/`blr`, EVERY caller-saved `x0..x15` is
 ;; marked dead unless overwritten by a guaranteed return lane (`x0`, except void `rt_arena_enter`/`rt_arena_unwind_to`,
 ;; plus AIR-L bound and `ret`-verified `raw-mv` GPR return lanes `rmv-m`), while callee-saved `cd-m` bits and bit 31 survive.
-(def xav-a64-step-cd ((ins list) (st vec) (wmask i64) (rmv-m xai-str-int-map)) -> i64
+(def xav-a64-step-cd ((ins list) (st vec) (wmask i64) (rmv-m xai-str-int-map) (ctx vec)) -> i64
   (let ((op (car ins))
         (cd0 (at st 33)))
     (cond
       ((or (eq op 'bl) (eq op 'blr))
        (let* ((cd-hi (fxor (fxand cd0 2147483648) (fxand cd0 (fxxor 262143 2147483647))))
               (tgt (if (eq op 'bl) (xav-i1 ins) nil))
+              (ec-rm (if (stringp tgt) (xav-a64-extc-cd-ret-m tgt ctx) -1))
               (ret-m (cond
+                       ((fx>= ec-rm 0) ec-rm)
                        ((not (stringp tgt)) 1)
                        ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_unwind_to")) 0)
                        ((has rmv-m tgt) (get rmv-m tgt))

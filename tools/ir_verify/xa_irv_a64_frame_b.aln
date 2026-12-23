@@ -2960,6 +2960,26 @@
   (bind (ap rp cf) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm strict-noalloc)
     (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm strict-noalloc ap rp cf)))
 
+;; True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+;; save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
+(def xav-a64-cd-stp-pre-p ((ins list)) -> bool
+  (and (eq (car ins) 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
+       (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+       (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 16)
+       (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 16)))
+
+;; Mark own-stack words overwritten by `cd`-dead registers with bit 8 in `eslots` and set sticky bit 31 in `cd-m`.
+(def xav-a64-mark-cd-own ((ins list) (st vec) (nst vec)) -> vec
+  (bind (_s sb lo _hi) (xav-a64-store-span ins)
+    (bind (_k boff) (xav-a64-stk-base-off sb st)
+      (let* ((cd (at st 33)) (w0 (fx+ boff lo)) (es0 (at nst 23)) (r1 (xav-i1 ins))
+             (es1 (if (and (fx< r1 31) (not (fx= (fxand cd (xav-bit r1)) 0)))
+                    (put es0 w0 (fxor (get-or es0 w0 0) 8)) es0))
+             (es2 (if (and (eq (car ins) 'stp-off) (fx< (xav-i2 ins) 31)
+                           (not (fx= (fxand cd (xav-bit (xav-i2 ins))) 0)))
+                    (put es1 (fx+ w0 8) (fxor (get-or es1 (fx+ w0 8) 0) 8)) es1)))
+        (if (eq es2 es0) nst (put (put nst 23 es2) 33 (fxor (at nst 33) 2147483648)))))))
+
 ;; Loop verifying every function in `fents` under `xav-a64-gc-verify-fn`.
 (def- xav-a64-gc-verify-mod-loop ((fents list) (cfgm map) (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map) (ap map) (cf xai-str-int-map)) -> (values bool str)
   (if (null fents)

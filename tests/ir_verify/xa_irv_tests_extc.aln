@@ -1,0 +1,474 @@
+;;; tests/ir_verify/xa_irv_tests_extc.aln -- Built-In Self-Test Suite for `--allow-extern-c` MIR Verification
+;;; Concatenated right before tools/ir_verify/xa_irv_selftest.aln in Makefile IR_VERIFY_MODULES.
+;;; Exercises positive and forged-MIR negative controls across x86-64 and AArch64, pinning R1/R2/R3 audit findings.
+
+;; Run one positive or negative `extern-c` verifier self-test case and return `""` on pass or error diagnostic.
+(def- xav-extc-run-case ((nm str) (arch str) form (rt-tbls list) (want-ok bool) (want-sub str)) -> str
+  (bind (ok msg _af _mf _mi)
+    (if (equal arch "x64")
+      (xav-verify-air-form-rt form rt-tbls)
+      (xav-a64-verify-form-rt form rt-tbls))
+    (cond
+      ((and want-ok ok) "")
+      ((and want-ok (not ok)) (cat "extc-selftest FAIL (expected OK) " nm ": " msg))
+      ((and (not want-ok) ok) (cat "extc-selftest FAIL (expected reject) " nm ": unexpectedly passed"))
+      ((and (fx> (len want-sub) 0) (fx< (string-find msg want-sub 0) 0))
+       (cat "extc-selftest FAIL (wrong msg) " nm ": got '" msg "', want '" want-sub "'"))
+      (t ""))))
+
+;; Run self-test cases `cs` sequentially, returning `(cons t summary)` or `(cons nil first-err)`.
+(def- xav-extc-run-cases ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs)
+    (cons t (cat "extern-c=" (str n) "/" (str n)))
+    (let* ((c (car cs)) (e (xav-extc-run-case (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c))))
+      (if (equal e "") (xav-extc-run-cases (cdr cs) (fx+ n 1)) (cons nil e)))))
+
+;; Build a canonical single-function `x64-alien-s` dump with explicit `(extern-c ...)` trailer.
+(def- xav-extc-x64-f ((fn str) (fb i64) mode (insts list) (ec list)) -> list
+  (list 'xa-air-mir-dump "x64-alien-s" nil nil (list (list fn 0 fb mode insts nil)) (cons 'extern-c ec)))
+
+;; Build a canonical single-function `a64-alien-s` v2 dump with explicit `(extern-c ...)` trailer and call evidence.
+(def- xav-extc-a64-f ((fn str) (fb i64) mode (insts list) (calls list) (ec list)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+    (list (list fn 0 fb mode insts nil (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls calls)) (list 'air-fn fn))))
+    (cons 'extern-c ec)))
+
+;; Core x86-64 policy, provenance, return-lane, and XMM clobber self-test cases.
+(def- xav-extc-selftests-x64-a ((rt-s list) (rt-ec list) (rt-ec-fp list)) -> list
+  (let* ((s256 (cat "c_" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+         (x64-pos (xav-extc-x64-f "xfn:caller" 32 t
+                    '((0 "xfn:caller") (18 5) (1 5 4) (20 0) (12 4 24) (4 7 42) (9 "c_add_one") (1 4 5) (19 5) (21))
+                    '(("c_add_one" 128 0 gpr 0))))
+         (x64-pos-fp (xav-extc-x64-f "xfn:fpcaller" 32 t
+                       '((0 "xfn:fpcaller") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_mix_f64") (80 0 0) (1 4 5) (19 5) (21))
+                       '(("c_mix_f64" 0 0 fp 0))))
+         (x64-pos-xpc (xav-extc-x64-f "xfn:xpcc" 32 t
+                        '((0 "xfn:xpcc") (18 5) (1 5 4) (20 0) (12 4 24) (4 7 1) (9 "xpc_connection_create") (1 4 5) (19 5) (21))
+                        '(("xpc_connection_create" 128 0 gpr 0))))
+         (x64-pos-xmm14 (xav-extc-x64-f "xfn:x14" 64 t
+                          '((0 "xfn:x14") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64")
+                            (151 5 -48 14) (168 14 14) (81 14 5 -48) (80 0 0) (1 4 5) (19 5) (21))
+                          '(("c_mix_f64" 0 0 fp 0))))
+         (x64-pos-wrap '(xa-air-mir-dump "x64-alien-s" nil nil
+                          (("xfn:w" 0 32 t
+                            ((0 "xfn:w") (18 5) (1 5 4) (20 0) (12 4 24) (4 7 1) (9 "c_add_one") (1 4 5) (19 5) (21)) nil)
+                           ("xfn:f" 0 32 t
+                            ((0 "xfn:f") (18 5) (1 5 4) (20 0) (12 4 24) (9 "xfn:w") (1 4 5) (19 5) (21)) nil))
+                          (extern-c ("c_add_one" 128 0 gpr 0))))
+         (x64-pos-stk (xav-extc-x64-f "xfn:stka" 64 t
+                        '((0 "xfn:stka") (18 5) (1 5 4) (20 0) (12 4 56) (142 5 -32 0)
+                          (12 4 16) (14 11 5 -32) (3 4 0 11) (4 7 1) (9 "c_stk7") (11 4 16)
+                          (1 4 5) (19 5) (21))
+                        '(("c_stk7" 128 0 gpr 16))))
+         (x64-neg-bare (xav-extc-x64-f "xfn:bare" 32 t
+                         '((0 "xfn:bare") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (1 4 5) (19 5) (21))
+                         '("c_add_one")))
+         (x64-neg-2tup (xav-extc-x64-f "xfn:t2" 32 t
+                         '((0 "xfn:t2") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (1 4 5) (19 5) (21))
+                         '(("c_add_one" 128))))
+         (x64-neg-undec (xav-extc-x64-f "xfn:bad" 32 t
+                          '((0 "xfn:bad") (18 5) (1 5 4) (20 0) (12 4 24) (9 "evil_undeclared") (1 4 5) (19 5) (21))
+                          '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-rsv (xav-extc-x64-f "xfn:rsv" 32 t '((0 "xfn:rsv") (4 0 0) (21)) '(("rt_alloc" 0 0 gpr 0))))
+         (x64-neg-xglb (xav-extc-x64-f "xfn:xg" 32 t '((0 "xfn:xg") (4 0 0) (21)) '(("xglb_foo" 0 0 gpr 0))))
+         (x64-neg-s256 (xav-extc-x64-f "xfn:s256" 32 t '((0 "xfn:s256") (4 0 0) (21)) (list (list s256 0 0 'gpr 0))))
+         (x64-neg-coll (xav-extc-x64-f "xfn:c_add_one" 32 t '((0 "xfn:c_add_one") (4 0 0) (21)) '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-tail (xav-extc-x64-f "xfn:tl" 0 t '((0 "xfn:tl") (7 "c_add_one")) '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-isr (xav-extc-x64-f "xfn:isr_bad" 32 'isr
+                        '((0 "xfn:isr_bad") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (1 4 5) (19 5) (21))
+                        '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-align (xav-extc-x64-f "xfn:unal" 16 t
+                          '((0 "xfn:unal") (18 5) (1 5 4) (20 0) (9 "c_add_one") (1 4 5) (19 5) (21))
+                          '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-gpr (xav-extc-x64-f "xfn:cgpr" 32 t
+                        '((0 "xfn:cgpr") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (1 0 6) (1 4 5) (19 5) (21))
+                        '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-darg (xav-extc-x64-f "xfn:darg" 32 t
+                         '((0 "xfn:darg") (18 5) (1 5 4) (20 0) (12 4 24) (4 7 1) (9 "c_add_one") (9 "c_add_one") (1 4 5) (19 5) (21))
+                         '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-xmm (xav-extc-x64-f "xfn:cxmm" 32 t
+                        '((0 "xfn:cxmm") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_mix_f64") (80 0 1) (1 4 5) (19 5) (21))
+                        '(("c_mix_f64" 0 0 fp 0))))
+         (x64-neg-xmm0-gpr (xav-extc-x64-f "xfn:x0g" 32 t
+                             '((0 "xfn:x0g") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (80 0 0) (1 4 5) (19 5) (21))
+                             '(("c_add_one" 0 0 gpr 0))))
+         (x64-neg-rax-void (xav-extc-x64-f "xfn:rv" 32 t
+                             '((0 "xfn:rv") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_void") (1 4 5) (19 5) (21))
+                             '(("c_void" 0 0 void 0))))
+         (x64-neg-rax-fp (xav-extc-x64-f "xfn:rfp" 32 t
+                           '((0 "xfn:rfp") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_mix_f64") (1 4 5) (19 5) (21))
+                           '(("c_mix_f64" 0 0 fp 0))))
+         (x64-neg-fp-arg-dead (xav-extc-x64-f "xfn:fpd" 32 t
+                                '((0 "xfn:fpd") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_add_one") (9 "c_take_fp") (4 0 0) (1 4 5) (19 5) (21))
+                                '(("c_add_one" 0 0 gpr 0) ("c_take_fp" 0 1 gpr 0))))
+         (x64-neg-xlaund (xav-extc-x64-f "xfn:xl" 64 t
+                           '((0 "xfn:xl") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64")
+                             (151 5 -48 1) (81 2 5 -48) (80 0 2) (1 4 5) (19 5) (21))
+                           '(("c_mix_f64" 0 0 fp 0))))
+         (x64-neg-xglaund (xav-extc-x64-f "xfn:xgl" 64 t
+                            '((0 "xfn:xgl") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64")
+                              (151 5 -48 1) (2 0 5 -48) (1 4 5) (19 5) (21))
+                            '(("c_mix_f64" 0 0 fp 0))))
+         (x64-neg-fp-arg (xav-extc-x64-f "xfn:fpa" 32 t
+                           '((0 "xfn:fpa") (18 5) (1 5 4) (20 0) (12 4 24) (1 7 5) (9 "c_add_one") (1 4 5) (19 5) (21))
+                           '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-tc (xav-extc-x64-f "xfn:tca" 32 t
+                       '((0 "xfn:tca") (18 5) (1 5 4) (20 0) (12 4 24) (70 7 0) (9 "c_add_one") (1 4 5) (19 5) (21))
+                       '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-fnlbl (xav-extc-x64-f "xfn:fnl" 32 t
+                          '((0 "xfn:fnl") (18 5) (1 5 4) (20 0) (12 4 24) (15 7 "xfn:fnl") (9 "c_add_one") (1 4 5) (19 5) (21))
+                          '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-csslot (xav-extc-x64-f "xfn:css" 48 t
+                           '((0 "xfn:css") (18 5) (1 5 4) (20 0) (12 4 40) (3 5 -16 3) (14 7 5 -16) (9 "c_add_one") (2 3 5 -16) (1 4 5) (19 5) (21))
+                           '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-movrsp (xav-extc-x64-f "xfn:mrsp" 32 t
+                           '((0 "xfn:mrsp") (18 5) (1 5 4) (20 0) (12 4 24) (1 7 4) (9 "c_add_one") (1 4 5) (19 5) (21))
+                           '(("c_add_one" 128 0 gpr 0))))
+         (x64-neg-stk-rld (xav-extc-x64-f "xfn:srld" 64 t
+                            '((0 "xfn:srld") (18 5) (1 5 4) (20 0) (12 4 56)
+                              (12 4 16) (14 11 5 -32) (3 4 0 11) (2 7 4 0) (9 "c_stk7") (11 4 16)
+                              (1 4 5) (19 5) (21))
+                            '(("c_stk7" 128 0 gpr 16)))))
+    (list
+      (list "x64-pos" "x64" x64-pos rt-ec t "")
+      (list "x64-pos-fp" "x64" x64-pos-fp rt-ec-fp t "")
+      (list "x64-pos-xpc" "x64" x64-pos-xpc rt-ec t "")
+      (list "x64-pos-xmm14" "x64" x64-pos-xmm14 rt-ec-fp t "")
+      (list "x64-pos-wrap" "x64" x64-pos-wrap rt-ec t "")
+      (list "x64-pos-stk" "x64" x64-pos-stk rt-ec t "")
+      (list "x64-neg-noopt" "x64" x64-pos rt-s nil "--allow-extern-c")
+      (list "x64-neg-bare" "x64" x64-neg-bare rt-ec nil "5-tuple")
+      (list "x64-neg-2tup" "x64" x64-neg-2tup rt-ec nil "5-tuple")
+      (list "x64-neg-undec" "x64" x64-neg-undec rt-ec nil "forbidden cross-unit")
+      (list "x64-neg-rsv" "x64" x64-neg-rsv rt-ec nil "invalid or reserved")
+      (list "x64-neg-xglb" "x64" x64-neg-xglb rt-ec nil "invalid or reserved")
+      (list "x64-neg-s256" "x64" x64-neg-s256 rt-ec nil "invalid or reserved")
+      (list "x64-neg-coll" "x64" x64-neg-coll rt-ec nil "collides with defined leaf")
+      (list "x64-neg-tail" "x64" x64-neg-tail rt-ec nil "tail-jump")
+      (list "x64-neg-isr" "x64" x64-neg-isr rt-ec nil "isr")
+      (list "x64-neg-align" "x64" x64-neg-align rt-ec nil "unaligned rsp")
+      (list "x64-neg-gpr" "x64" x64-neg-gpr rt-ec nil "clobbered")
+      (list "x64-neg-darg" "x64" x64-neg-darg rt-ec nil "call-clobbered dead register")
+      (list "x64-neg-xmm" "x64" x64-neg-xmm rt-ec-fp nil "call-clobbered XMM")
+      (list "x64-neg-xmm0-gpr" "x64" x64-neg-xmm0-gpr rt-ec-fp nil "call-clobbered XMM")
+      (list "x64-neg-rax-void" "x64" x64-neg-rax-void rt-ec nil "call-clobbered register")
+      (list "x64-neg-rax-fp" "x64" x64-neg-rax-fp rt-ec-fp nil "call-clobbered register")
+      (list "x64-neg-fp-arg-dead" "x64" x64-neg-fp-arg-dead rt-ec-fp nil "call-clobbered FP argument")
+      (list "x64-neg-xlaund" "x64" x64-neg-xlaund rt-ec-fp nil "call-clobbered XMM")
+      (list "x64-neg-xglaund" "x64" x64-neg-xglaund rt-ec-fp nil "call-clobbered XMM spill")
+      (list "x64-neg-fp-arg" "x64" x64-neg-fp-arg rt-ec nil "non-alloca or uninitialized")
+      (list "x64-neg-tc" "x64" x64-neg-tc rt-ec nil "thread-context")
+      (list "x64-neg-fnlbl" "x64" x64-neg-fnlbl rt-ec nil "rip-relative code label")
+      (list "x64-neg-csslot" "x64" x64-neg-csslot rt-ec nil "non-alloca or uninitialized")
+      (list "x64-neg-movrsp" "x64" x64-neg-movrsp rt-ec nil "non-alloca or uninitialized")
+      (list "x64-neg-stk-rld" "x64" x64-neg-stk-rld rt-ec nil "frame-derived address escapes"))))
+
+;; R3 x86-64 self-test cases: Neon C1/H1/H2 + Opus H1/H2/M1/LOW-1 pins.
+(def- xav-extc-selftests-x64-b ((rt-ec list) (rt-ec-fp list)) -> list
+  (let* ((c1-rbp (xav-extc-x64-f "xfn:c1rbp" 64 t
+                   '((0 "xfn:c1rbp") (18 5) (1 5 4) (20 0) (12 4 56) (142 5 -32 0)
+                     (12 4 16) (14 11 5 -32) (3 4 0 11) (2 0 5 -80) (3 0 40 1) (4 7 1) (9 "c_stk7") (11 4 16)
+                     (1 4 5) (19 5) (21))
+                   '(("c_stk7" 128 0 gpr 16))))
+         (c1-lea (xav-extc-x64-f "xfn:c1lea" 64 t
+                   '((0 "xfn:c1lea") (18 5) (1 5 4) (20 0) (12 4 56) (142 5 -32 0)
+                     (12 4 16) (14 11 5 -32) (3 4 0 11) (14 10 5 -80) (2 0 10 0) (4 7 1) (9 "c_stk7") (11 4 16)
+                     (1 4 5) (19 5) (21))
+                   '(("c_stk7" 128 0 gpr 16))))
+         (c1-pre (xav-extc-x64-f "xfn:c1pre" 64 t
+                   '((0 "xfn:c1pre") (18 5) (1 5 4) (20 0) (12 4 56) (142 5 -32 0)
+                     (12 4 16) (142 4 0 0) (14 11 5 -32) (3 4 0 11) (2 0 5 -80) (4 7 1) (9 "c_stk7") (11 4 16)
+                     (1 4 5) (19 5) (21))
+                   '(("c_stk7" 128 0 gpr 16))))
+         (c1-ro (xav-extc-x64-f "xfn:c1ro" 64 t
+                  '((0 "xfn:c1ro") (18 5) (1 5 4) (20 0) (12 4 56)
+                    (12 4 16) (15 11 "xbx_dr_0") (3 4 0 11) (2 0 5 -80) (3 0 0 1) (4 7 1) (9 "c_stk7") (11 4 16)
+                    (1 4 5) (19 5) (21))
+                  '(("c_stk7" 128 0 gpr 16))))
+         (fp-rev (xav-extc-x64-f "xfn:fprev" 32 t
+                   '((0 "xfn:fprev") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_void") (9 "c_now") (86 0 0) (80 0 0) (1 4 5) (19 5) (21))
+                   '(("c_void" 0 0 void 0) ("c_now" 0 0 fp 0))))
+         (loc-fp0 '(xa-air-mir-dump "x64-alien-s" nil nil
+                     (("xfn:local_fp0" 0 16 t ((0 "xfn:local_fp0") (4 0 0) (92 0 0) (21)) nil)
+                      ("xfn:use_lfp0" 0 32 t
+                       ((0 "xfn:use_lfp0") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_void") (9 "xfn:local_fp0") (86 0 0) (80 0 0) (1 4 5) (19 5) (21)) nil))
+                     (extern-c ("c_void" 0 0 void 0))))
+         (loc-fp-arg '(xa-air-mir-dump "x64-alien-s" nil nil
+                        (("xfn:local_use0" 0 16 t ((0 "xfn:local_use0") (86 0 0) (80 0 0) (21)) nil)
+                         ("xfn:bad_lfp" 0 32 t
+                          ((0 "xfn:bad_lfp") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_void") (9 "xfn:local_use0") (1 4 5) (19 5) (21)) nil))
+                        (extern-c ("c_void" 0 0 void 0))))
+         (loc-no-fp0 '(xa-air-mir-dump "x64-alien-s" nil nil
+                        (("xfn:local_int" 0 16 t ((0 "xfn:local_int") (4 0 7) (21)) nil)
+                         ("xfn:bad_nofp0" 0 32 t
+                          ((0 "xfn:bad_nofp0") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_void") (9 "xfn:local_int") (80 0 0) (1 4 5) (19 5) (21)) nil))
+                        (extern-c ("c_void" 0 0 void 0))))
+         (h2-lea (xav-extc-x64-f "xfn:h2lea" 64 t
+                   '((0 "xfn:h2lea") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64") (151 5 -48 1) (14 0 5 -48) (2 0 0 0) (1 4 5) (19 5) (21))
+                   '(("c_mix_f64" 0 0 fp 0))))
+         (h2-shf (xav-extc-x64-f "xfn:h2shf" 64 t
+                   '((0 "xfn:h2shf") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64") (151 5 -48 1) (14 10 5 -56) (2 0 10 8) (1 4 5) (19 5) (21))
+                   '(("c_mix_f64" 0 0 fp 0))))
+         (h2-ss4 (xav-extc-x64-f "xfn:h2ss4" 64 t
+                   '((0 "xfn:h2ss4") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_mix_f64") (151 5 -48 1) (115 5 -48 0) (2 0 5 -48) (1 4 5) (19 5) (21))
+                   '(("c_mix_f64" 0 0 fp 0))))
+         (h2-hi1 (xav-extc-x64-f "xfn:h2hi1" 32 t
+                   '((0 "xfn:h2hi1") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_mix_f64") (4 0 7) (92 1 0) (151 7 0 1) (1 4 5) (19 5) (21))
+                   '(("c_mix_f64" 0 0 fp 0))))
+         (h2-hi2 (xav-extc-x64-f "xfn:h2hi2" 32 t
+                   '((0 "xfn:h2hi2") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_mix_f64") (117 1 0) (82 1 1) (80 0 1) (1 4 5) (19 5) (21))
+                   '(("c_mix_f64" 0 0 fp 0))))
+         (stk-imm (xav-extc-x64-f "xfn:stkimm" 64 t
+                    '((0 "xfn:stkimm") (18 5) (1 5 4) (20 0) (12 4 56) (142 5 -32 0)
+                      (12 4 16) (14 11 5 -32) (3 4 0 11) (142 4 8 42) (4 7 1) (9 "c_stk7") (11 4 16)
+                      (1 4 5) (19 5) (21))
+                    '(("c_stk7" 128 0 gpr 16))))
+         (ro-sp-ok (xav-extc-x64-f "xfn:rosp" 64 t
+                     '((0 "xfn:rosp") (18 5) (1 5 4) (20 0) (12 4 56) (15 11 "xbx_dr_0") (3 5 -32 11)
+                       (4 7 1) (9 "c_add_one") (2 7 5 -32) (9 "c_add_one") (1 4 5) (19 5) (21))
+                     '(("c_add_one" 128 0 gpr 0))))
+         (ro-sp-wr (xav-extc-x64-f "xfn:rospw" 64 t
+                     '((0 "xfn:rospw") (18 5) (1 5 4) (20 0) (12 4 56) (15 11 "xbx_dr_0") (3 5 -32 11)
+                       (2 0 5 -32) (3 0 0 1) (4 7 1) (9 "c_add_one") (1 4 5) (19 5) (21))
+                     '(("c_add_one" 128 0 gpr 0))))
+         (ro-sp-32 (xav-extc-x64-f "xfn:rosp32" 64 t
+                     '((0 "xfn:rosp32") (18 5) (1 5 4) (20 0) (12 4 56) (15 11 "xbx_dr_0") (3 5 -32 11)
+                       (135 0 5 -32) (4 7 1) (9 "c_add_one") (1 4 5) (19 5) (21))
+                     '(("c_add_one" 128 0 gpr 0))))
+         (br-ok (xav-extc-x64-f "xfn:brok" 32 t
+                  '((0 "xfn:brok") (18 5) (1 5 4) (20 0) (12 4 24) (10 7 0) (5 "e" ".Lb2")
+                    (9 "c_now") (7 ".Ljn") (0 ".Lb2") (9 "c_now") (0 ".Ljn") (80 0 0) (1 4 5) (19 5) (21))
+                  '(("c_now" 0 0 fp 0))))
+         (br-bad (xav-extc-x64-f "xfn:brbad" 32 t
+                   '((0 "xfn:brbad") (18 5) (1 5 4) (20 0) (12 4 24) (10 7 0) (5 "e" ".Ljn")
+                     (9 "c_void") (0 ".Ljn") (80 0 1) (1 4 5) (19 5) (21))
+                   '(("c_void" 0 0 void 0))))
+         (stk-sh (xav-extc-x64-f "xfn:stksh" 32 t
+                   '((0 "xfn:stksh") (18 5) (1 5 4) (20 0) (12 4 24) (9 "c_big") (1 4 5) (19 5) (21))
+                   '(("c_big" 0 0 gpr 32))))
+         (stk-dd (xav-extc-x64-f "xfn:stkdd" 64 t
+                   '((0 "xfn:stkdd") (18 5) (1 5 4) (20 0) (12 4 56) (9 "c_void")
+                     (12 4 16) (3 4 0 6) (4 7 1) (9 "c_stk7") (11 4 16) (1 4 5) (19 5) (21))
+                   '(("c_void" 0 0 void 0) ("c_stk7" 128 0 gpr 16)))))
+    (list
+      (list "x64-neg-c1-rbp" "x64" c1-rbp rt-ec nil "read of stack bytes this frame has not written")
+      (list "x64-neg-c1-lea" "x64" c1-lea rt-ec nil "read of stack bytes this frame has not written")
+      (list "x64-neg-c1-pre" "x64" c1-pre rt-ec nil "read of stack bytes this frame has not written")
+      (list "x64-neg-c1-ro" "x64" c1-ro rt-ec nil "read of stack bytes this frame has not written")
+      (list "x64-pos-fp-revive" "x64" fp-rev rt-ec-fp t "")
+      (list "x64-pos-local-fp0" "x64" loc-fp0 rt-ec-fp t "")
+      (list "x64-neg-local-fp-arg" "x64" loc-fp-arg rt-ec-fp nil "call-clobbered FP argument xmm0 passed to local callee")
+      (list "x64-neg-local-no-fp0" "x64" loc-no-fp0 rt-ec-fp nil "call-clobbered XMM register xmm0")
+      (list "x64-neg-h2-lea" "x64" h2-lea rt-ec-fp nil "lea of call-clobbered XMM spill slot")
+      (list "x64-neg-h2-shift" "x64" h2-shf rt-ec-fp nil "read of call-clobbered XMM spill slot")
+      (list "x64-neg-h2-movss4" "x64" h2-ss4 rt-ec-fp nil "read of call-clobbered XMM spill slot")
+      (list "x64-neg-h2-hi-store" "x64" h2-hi1 rt-ec-fp nil "call-clobbered upper XMM lanes of xmm1")
+      (list "x64-neg-h2-hi-vec" "x64" h2-hi2 rt-ec-fp nil "call-clobbered upper XMM lanes of xmm1")
+      (list "x64-pos-stk-imm" "x64" stk-imm rt-ec t "")
+      (list "x64-pos-ro-spill" "x64" ro-sp-ok rt-ec t "")
+      (list "x64-neg-ro-spill-wr" "x64" ro-sp-wr rt-ec nil "store through a read-only .rodata address")
+      (list "x64-neg-ro-spill-32" "x64" ro-sp-32 rt-ec nil "read-only .rodata spill slot")
+      (list "x64-pos-branch-ec" "x64" br-ok rt-ec-fp t "")
+      (list "x64-neg-branch-ec" "x64" br-bad rt-ec-fp nil "call-clobbered XMM register xmm1")
+      (list "x64-neg-stk-short" "x64" stk-sh rt-ec nil "insufficient stack-arg space")
+      (list "x64-neg-stk-dead" "x64" stk-dd rt-ec nil "call-clobbered dead register in stack-arg slot"))))
+
+;; Core AArch64 policy, `v4`/store/compare/upper-q8 clobbers, code-labels, and stack args.
+(def- xav-extc-selftests-a64-a ((rt-s list) (rt-ec list) (rt-ec-fp list)) -> list
+  (let* ((a64-pos (xav-extc-a64-f "caller" 16 t
+                    '((lbl "caller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 42 0) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                    '((4 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-pos-fp (xav-extc-a64-f "fpcaller" 16 t
+                       '((lbl "fpcaller") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                       '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-pos-stk (xav-extc-a64-f "stka" 64 t
+                        '((lbl "stka") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -32)
+                          (sub-i 31 31 16) (sub-i 16 29 32) (str-x 16 31 0) (movz 0 1 0) (bl "c_stk9") (add-i 31 31 16)
+                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                        '((9 (call "c_stk9") 1)) '(("c_stk9" 1 0 gpr 16))))
+         (a64-neg-bare (xav-extc-a64-f "bare" 16 t
+                         '((lbl "bare") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                         '((3 (call "c_add_one") 1)) '("c_add_one")))
+         (a64-neg-undec (xav-extc-a64-f "bad" 16 t
+                          '((lbl "bad") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "evil_undeclared") (ldp-post 29 30 31 2) (ret))
+                          '((3 (call "evil_undeclared") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-neg-rsv (xav-extc-a64-f "rsv" 16 t '((lbl "rsv") (movz 0 0 0) (ret)) nil '(("alien_rt_foo" 0 0 gpr 0))))
+         (a64-neg-coll (xav-extc-a64-f "c_add_one" 16 t '((lbl "c_add_one") (movz 0 0 0) (ret)) nil '(("c_add_one" 0 0 gpr 0))))
+         (a64-neg-tail (xav-extc-a64-f "tl" 16 t '((lbl "tl") (b "c_add_one")) nil '(("c_add_one" 0 0 gpr 0))))
+         (a64-neg-isr (xav-extc-a64-f "isr_bad" 16 'isr
+                        '((lbl "isr_bad") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                        '((3 (call "c_add_one") 1)) '(("c_add_one" 0 0 gpr 0))))
+         (a64-neg-darg (xav-extc-a64-f "darg" 16 t
+                         '((lbl "darg") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 1 0) (bl "c_void") (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                         '((4 (call "c_void") 0) (5 (call "c_add_one") 1)) '(("c_void" 1 0 void 0) ("c_add_one" 1 0 gpr 0))))
+         (a64-neg-x0-void (xav-extc-a64-f "x0v" 16 t
+                            '((lbl "x0v") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_void") (ldp-post 29 30 31 2) (ret))
+                            '((3 (call "c_void") 0)) '(("c_void" 0 0 void 0))))
+         (a64-neg-neon (xav-extc-a64-f "cneon" 16 t
+                         '((lbl "cneon") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fmov-xd 0 1) (ldp-post 29 30 31 2) (ret))
+                         '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-v4 (xav-extc-a64-f "cv4" 16 t
+                       '((lbl "cv4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fmov-xd 0 4) (ldp-post 29 30 31 2) (ret))
+                       '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-v0-gpr (xav-extc-a64-f "cv0g" 16 t
+                           '((lbl "cv0g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_add_one") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                           '((3 (call "c_add_one") 1)) '(("c_add_one" 0 0 gpr 0))))
+         (a64-neg-fp-arg-dead (xav-extc-a64-f "fpd" 16 t
+                                '((lbl "fpd") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_add_one") (bl "c_take_fp") (movz 0 0 0) (ldp-post 29 30 31 2) (ret))
+                                '((3 (call "c_add_one") 1) (4 (call "c_take_fp") 1)) '(("c_add_one" 0 0 gpr 0) ("c_take_fp" 0 1 gpr 0))))
+         (a64-neg-q8 (xav-extc-a64-f "cq8" 16 t
+                       '((lbl "cq8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (v-add s4 0 8 8) (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                       '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-stur-v1 (xav-extc-a64-f "stv1" 48 t
+                            '((lbl "stv1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (bl "c_mix_f64") (stur-d 1 29 -16) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                            '((4 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-stur-q8 (xav-extc-a64-f "stq8" 64 t
+                            '((lbl "stq8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (bl "c_mix_f64") (stur-q 8 29 -32) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                            '((4 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-stp-v12 (xav-extc-a64-f "stpv" 64 t
+                            '((lbl "stpv") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (bl "c_mix_f64") (stp-d-off 1 2 29 -4) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                            '((4 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-fcmp-d (xav-extc-a64-f "fcmpd" 16 t
+                           '((lbl "fcmpd") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fcmp-d 1 2) (movz 0 0 0) (ldp-post 29 30 31 2) (ret))
+                           '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-fcmp-s (xav-extc-a64-f "fcmps" 16 t
+                           '((lbl "fcmps") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fcmp-s 1 2) (movz 0 0 0) (ldp-post 29 30 31 2) (ret))
+                           '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (a64-neg-fp-arg (xav-extc-a64-f "fpa" 16 t
+                           '((lbl "fpa") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                           '((4 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-neg-adr-loc (xav-extc-a64-f "aloc" 16 t
+                            '((lbl "aloc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (lbl ".Lloc") (adr-lbl 0 ".Lloc") (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                            '((5 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-neg-adr-fn (xav-extc-a64-f "afn" 16 t
+                           '((lbl "afn") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "afn") (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                           '((4 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-neg-adr-alu (xav-extc-a64-f "aalu" 16 t
+                            '((lbl "aalu") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "aalu") (add-i 0 0 4) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                            '((5 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-neg-stk-rld (xav-extc-a64-f "srld" 64 t
+                            '((lbl "srld") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                              (sub-i 31 31 16) (sub-i 16 29 32) (str-x 16 31 0) (ldr-x 0 31 0) (bl "c_stk9") (add-i 31 31 16)
+                              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                            '((8 (call "c_stk9") 1)) '(("c_stk9" 1 0 gpr 16)))))
+    (list
+      (list "a64-pos" "a64" a64-pos rt-ec t "")
+      (list "a64-pos-fp" "a64" a64-pos-fp rt-ec-fp t "")
+      (list "a64-pos-stk" "a64" a64-pos-stk rt-ec t "")
+      (list "a64-neg-noopt" "a64" a64-pos rt-s nil "--allow-extern-c")
+      (list "a64-neg-bare" "a64" a64-neg-bare rt-ec nil "5-tuple")
+      (list "a64-neg-undec" "a64" a64-neg-undec rt-ec nil "forbidden cross-unit")
+      (list "a64-neg-rsv" "a64" a64-neg-rsv rt-ec nil "invalid or reserved")
+      (list "a64-neg-coll" "a64" a64-neg-coll rt-ec nil "collides with defined leaf")
+      (list "a64-neg-tail" "a64" a64-neg-tail rt-ec nil "tail-branch")
+      (list "a64-neg-isr" "a64" a64-neg-isr rt-ec nil "isr")
+      (list "a64-neg-darg" "a64" a64-neg-darg rt-ec nil "call-clobbered dead register")
+      (list "a64-neg-x0-void" "a64" a64-neg-x0-void rt-ec nil "dead register")
+      (list "a64-neg-neon" "a64" a64-neg-neon rt-ec-fp nil "call-clobbered NEON/FP")
+      (list "a64-neg-v4" "a64" a64-neg-v4 rt-ec-fp nil "call-clobbered NEON/FP register v4")
+      (list "a64-neg-v0-gpr" "a64" a64-neg-v0-gpr rt-ec-fp nil "call-clobbered NEON/FP register v0")
+      (list "a64-neg-fp-arg-dead" "a64" a64-neg-fp-arg-dead rt-ec-fp nil "call-clobbered FP argument")
+      (list "a64-neg-q8" "a64" a64-neg-q8 rt-ec-fp nil "upper 64 bits")
+      (list "a64-neg-stur-v1" "a64" a64-neg-stur-v1 rt-ec-fp nil "call-clobbered NEON/FP register v1")
+      (list "a64-neg-stur-q8" "a64" a64-neg-stur-q8 rt-ec-fp nil "upper 64 bits")
+      (list "a64-neg-stp-v12" "a64" a64-neg-stp-v12 rt-ec-fp nil "call-clobbered NEON/FP register v1")
+      (list "a64-neg-fcmp-d" "a64" a64-neg-fcmp-d rt-ec-fp nil "call-clobbered NEON/FP register v1")
+      (list "a64-neg-fcmp-s" "a64" a64-neg-fcmp-s rt-ec-fp nil "call-clobbered NEON/FP register v1")
+      (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca or uninitialized")
+      (list "a64-neg-adr-loc" "a64" a64-neg-adr-loc rt-ec nil "code/static label")
+      (list "a64-neg-adr-fn" "a64" a64-neg-adr-fn rt-ec nil "code/static label")
+      (list "a64-neg-adr-alu" "a64" a64-neg-adr-alu rt-ec nil "code/static label")
+      (list "a64-neg-stk-rld" "a64" a64-neg-stk-rld rt-ec nil "forbidden store escaping"))))
+
+;; R3 AArch64 self-test cases: Neon C1/H1/H3 + Opus H1/M1/LOW-1/LOW-5 pins.
+(def- xav-extc-selftests-a64-b ((rt-ec list) (rt-ec-fp list)) -> list
+  (let* ((c1-lr (xav-extc-a64-f "c1lr" 64 t
+                  '((lbl "c1lr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -32)
+                    (sub-i 31 31 16) (sub-i 16 29 32) (str-x 16 31 0) (ldur-x 9 29 -64) (str-x 0 9 40)
+                    (movz 0 1 0) (bl "c_stk9") (add-i 31 31 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                  '((11 (call "c_stk9") 1)) '(("c_stk9" 1 0 gpr 16))))
+         (c1-pre (xav-extc-a64-f "c1pre" 64 t
+                   '((lbl "c1pre") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -32)
+                     (sub-i 31 31 16) (str-x 31 31 0) (sub-i 16 29 32) (str-x 16 31 0) (ldur-x 9 29 -64)
+                     (movz 0 1 0) (bl "c_stk9") (add-i 31 31 16) (mov-rr 0 9) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   '((11 (call "c_stk9") 1)) '(("c_stk9" 1 0 gpr 16))))
+         (fp-rev (xav-extc-a64-f "fprev" 16 t
+                   '((lbl "fprev") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_void") (bl "c_now") (fadd-d 0 0 0) (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                   '((3 (call "c_void") 1) (4 (call "c_now") 1)) '(("c_void" 0 0 void 0) ("c_now" 0 0 fp 0))))
+         (loc-fp0 '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                     (("local_fp0" 0 0 t ((lbl "local_fp0") (movz 0 0 0) (fmov-dx 0 0) (ret)) nil
+                       (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "local_fp0")))
+                      ("use_lfp0" 0 16 t
+                       ((lbl "use_lfp0") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_void") (bl "local_fp0") (fadd-d 0 0 0) (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret)) nil
+                       (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call "c_void") 1) (4 (call "local_fp0") 1))) (air-fn "use_lfp0"))))
+                     (extern-c ("c_void" 0 0 void 0))))
+         (loc-fp-arg '(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                        (("local_use0" 0 0 t ((lbl "local_use0") (fadd-d 0 0 0) (fmov-xd 0 0) (ret)) nil
+                          (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "local_use0")))
+                         ("bad_lfp" 0 16 t
+                          ((lbl "bad_lfp") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_void") (bl "local_use0") (ldp-post 29 30 31 2) (ret)) nil
+                          (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call "c_void") 1) (4 (call "local_use0") 1))) (air-fn "bad_lfp"))))
+                        (extern-c ("c_void" 0 0 void 0))))
+         (h3-x29 (xav-extc-a64-f "h3x29" 48 t
+                   '((lbl "h3x29") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                     (adr-lbl 1 "h3x29") (stur-x 1 29 -16) (ldur-x 0 29 -16) (bl "c_add_one")
+                     (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   '((7 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (h3-x0 (xav-extc-a64-f "h3x0" 16 t
+                  '((lbl "h3x0") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 "h3x0") (str-x 1 0 0) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                  '((5 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (h3-w (xav-extc-a64-f "h3w" 16 t
+                 '((lbl "h3w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 "h3w") (str-w 1 0 0) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                 '((5 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (h3-fm (xav-extc-a64-f "h3fm" 16 t
+                  '((lbl "h3fm") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 1 "h3fm") (fmov-dx 0 1) (fmov-xd 0 0) (bl "c_add_one") (ldp-post 29 30 31 2) (ret))
+                  '((6 (call "c_add_one") 1)) '(("c_add_one" 1 0 gpr 0))))
+         (a64-v16 (xav-extc-a64-f "cv16" 16 t
+                    '((lbl "cv16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_mix_f64") (fmov-xd 0 16) (ldp-post 29 30 31 2) (ret))
+                    '((3 (call "c_mix_f64") 1)) '(("c_mix_f64" 0 0 fp 0))))
+         (br-ok (xav-extc-a64-f "brok" 16 t
+                  '((lbl "brok") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lb2")
+                    (bl "c_now") (b ".Ljn") (lbl ".Lb2") (bl "c_now") (lbl ".Ljn") (fmov-xd 0 0) (ldp-post 29 30 31 2) (ret))
+                  '((4 (call "c_now") 1) (7 (call "c_now") 1)) '(("c_now" 0 0 fp 0))))
+         (br-bad (xav-extc-a64-f "brbad" 16 t
+                   '((lbl "brbad") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Ljn")
+                     (bl "c_void") (lbl ".Ljn") (fmov-xd 0 1) (ldp-post 29 30 31 2) (ret))
+                   '((4 (call "c_void") 1)) '(("c_void" 0 0 void 0))))
+         (stk-sh (xav-extc-a64-f "stksh" 16 t
+                   '((lbl "stksh") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "c_big") (ldp-post 29 30 31 2) (ret))
+                   '((3 (call "c_big") 1)) '(("c_big" 0 0 gpr 32))))
+         (stk-dd (xav-extc-a64-f "stkdd" 64 t
+                   '((lbl "stkdd") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (bl "c_void")
+                     (sub-i 31 31 16) (str-x 1 31 0) (movz 0 1 0) (bl "c_stk9") (add-i 31 31 16)
+                     (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   '((4 (call "c_void") 1) (8 (call "c_stk9") 1)) '(("c_void" 0 0 void 0) ("c_stk9" 1 0 gpr 16)))))
+    (list
+      (list "a64-neg-c1-lr" "a64" c1-lr rt-ec nil "read of unwritten stack bytes")
+      (list "a64-neg-c1-pre" "a64" c1-pre rt-ec nil "read of unwritten stack bytes")
+      (list "a64-pos-fp-revive" "a64" fp-rev rt-ec-fp t "")
+      (list "a64-pos-local-fp0" "a64" loc-fp0 rt-ec-fp t "")
+      (list "a64-neg-local-fp-arg" "a64" loc-fp-arg rt-ec-fp nil "call-clobbered FP argument v0 passed to local callee")
+      (list "a64-neg-h3-x29" "a64" h3-x29 rt-ec nil "code/static label address stored to memory")
+      (list "a64-neg-h3-x0" "a64" h3-x0 rt-ec nil "code/static label address stored to memory")
+      (list "a64-neg-h3-strw" "a64" h3-w rt-ec nil "code/static label address stored to memory")
+      (list "a64-neg-h3-fmov" "a64" h3-fm rt-ec-fp nil "code/static label address moved into FP/NEON register")
+      (list "a64-neg-v16" "a64" a64-v16 rt-ec-fp nil "call-clobbered NEON/FP register v16")
+      (list "a64-pos-branch-ec" "a64" br-ok rt-ec-fp t "")
+      (list "a64-neg-branch-ec" "a64" br-bad rt-ec-fp nil "call-clobbered NEON/FP register v1")
+      (list "a64-neg-stk-short" "a64" stk-sh rt-ec nil "insufficient stack-arg space")
+      (list "a64-neg-stk-dead" "a64" stk-dd rt-ec nil "call-clobbered dead register in stack-arg slot"))))
+
+;; Self-test suite verifying 94 positive and forged-MIR negative `extern-c` checks across x86-64 and AArch64.
+(def xav-extc-selftests () -> (pair bool str)
+  (let* ((rt-s (xav-make-rt-tables-opts t))
+         (rt-ec (xav-rt-with-allow-extern-c rt-s))
+         (rt-ec-fp (xav-rt-with-allow-fp-simd rt-ec)))
+    (xav-extc-run-cases
+      (append (xav-extc-selftests-x64-a rt-s rt-ec rt-ec-fp)
+        (append (xav-extc-selftests-x64-b rt-ec rt-ec-fp)
+          (append (xav-extc-selftests-a64-a rt-s rt-ec rt-ec-fp)
+                  (xav-extc-selftests-a64-b rt-ec rt-ec-fp))))
+      0)))

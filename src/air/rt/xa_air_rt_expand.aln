@@ -56,7 +56,7 @@
 ;; True when lexical binding `b` is a borrowed pointer `('ptr ptr mut base elem)`.
 (def- xa-air-rt-s-ptr-b-p (b) (and (pairp b) (eq (car b) 'ptr)))
 ;; Resolves any borrowed slice `(slice u8|f32|f64 [mut])`, local-buf, const-bytes, or inline `(bytes "...")` literal.
-(def- xa-air-rt-s-any-slice (x env)
+(def xa-air-rt-s-any-slice (x env)
   (if (and (pairp x) (xa-air-rt-s-form-p x 2) (eq (car x) 'bytes) (stringp (nth 1 x)))
     (let* ((lbm (xa-sb-get-val "xa-s-lit-binds" env))
            (b (if (mapp lbm) (get lbm (nth 1 x)) nil)))
@@ -899,6 +899,8 @@
        (cons 'i64 (list 'xa-s-crc32c-slice seed (car sl) (nth 1 sl)))))
     ((and (eq op 'cond) (fx>= (xa-list-len x) 2))
      (xa-air-rt-s-expr-type-want (xa-air-rt-s-desugar-cond-expr (cdr x)) exp-ty env fs))
+    ((and (symbolp op) (let ((em (xa-sb-get-val "xa-s-extc" env))) (and (mapp em) (has em (symbol-to-string op)))))
+     (xa-air-rt-s-expand-extc-call (get (xa-sb-get-val "xa-s-extc" env) (symbol-to-string op)) (cdr x) nil env fs))
     (t (error "Alien-S: unsupported expression or wrong operand count"))))
 ;; Expands `(if cond a b)` propagating optional expected type `exp-ty` to both arms so bare float literals
 ;; in either arm (and nested conditionals) coerce identically regardless of arm order.
@@ -1314,20 +1316,31 @@
   (if (null bs)
     (list (reverse acc) env fs names)
     (let* ((b (car bs))
-           (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64|f32|f64|v128|f32x4|u8x16 initializer)")))
-           (nm (xa-air-rt-s-name (car b)))
-           (e (nth 2 b))
-           (ir (xa-air-rt-s-expand-let-init (nth 1 b) e env fs))
-           (bty (car ir))
-           (init (cdr ir))
-           (is-i64 (eq bty 'i64))
-           (fs1 (if is-i64
-                  (xa-air-rt-s-assign (xa-air-rt-s-after-read e env fs fs) nm e env)
-                  (xa-air-rt-s-elim-shadow fs nm env)))
-           (names1 (if is-i64 (cons nm names) names)))
-      (xa-air-rt-s-bindings (cdr bs) (xa-sb-put nm bty env) fs1
-        (xa-cl3 (car b) (xa-air-rt-s-v2-ty bty) init acc) names1))))
+           (ptr-pi (if (xa-air-rt-s-form-p b 3) (xa-air-rt-s-ptr-ty-info (nth 1 b)) nil)))
+      (if (not (null ptr-pi))
+        (let* ((nm (xa-air-rt-s-name (car b)))
+               (e (nth 2 b))
+               (pr (xa-air-rt-s-extc-ptr-init (nth 1 b) e env fs))
+               (bsym (string-to-symbol (cat "xa-s-pb-" nm)))
+               (psym (string-to-symbol (cat "xa-s-pp-" nm)))
+               (env1 (xa-sb-put nm (list 'ptr psym (nth 1 pr) bsym (nth 0 pr)) env))
+               (fs1 (xa-air-rt-s-elim-shadow fs nm env))
+               (acc1 (xa-cl3 psym 'ptr (list 'i64->ptr bsym) (xa-cl3 bsym 'i64 (nth 2 pr) acc))))
+          (xa-air-rt-s-bindings (cdr bs) env1 fs1 acc1 names))
+        (let* ((valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
+                        (error "Alien-S: expected (name i64|u64|f32|f64|v128|f32x4|u8x16 initializer)")))
+               (nm (xa-air-rt-s-name (car b)))
+               (e (nth 2 b))
+               (ir (xa-air-rt-s-expand-let-init (nth 1 b) e env fs))
+               (bty (car ir))
+               (init (cdr ir))
+               (is-i64 (eq bty 'i64))
+               (fs1 (if is-i64
+                      (xa-air-rt-s-assign (xa-air-rt-s-after-read e env fs fs) nm e env)
+                      (xa-air-rt-s-elim-shadow fs nm env)))
+               (names1 (if is-i64 (cons nm names) names)))
+          (xa-air-rt-s-bindings (cdr bs) (xa-sb-put nm bty env) fs1
+            (xa-cl3 (car b) (xa-air-rt-s-v2-ty bty) init acc) names1))))))
 ;; Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 ;; Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
 ;; Returns (bindings body-env facts i64-names); non-i64 locals only eliminate when shadowing an outer i64,
@@ -1729,6 +1742,8 @@
         ((eq op 'progn)
          (let ((r (xa-air-rt-s-stmts (cdr x) env fs brk nil nil)))
            (list (cons 'progn (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r))))
+        ((and (symbolp op) (let ((em (xa-sb-get-val "xa-s-extc" env))) (and (mapp em) (has em (symbol-to-string op)))))
+         (list (xa-air-rt-s-expand-extc-call (get (xa-sb-get-val "xa-s-extc" env) (symbol-to-string op)) (cdr x) t env fs) fs nil brk))
         (t (error "Alien-S: unsupported statement or wrong operand count"))))))
 
 ;; Expand `(let ((name (slice u8 [mut]) (slice-sub s off n)|(bytes "..."))) body...)` cleanly.
@@ -2149,7 +2164,8 @@
             (if (and (>= ntrips 2) (<= ntrips 8) (<= endv 2147483647) (>= endv -2147483648)
                      (not (xa-air-rt-in-list-p vn p-asgn))
                      (not (xa-air-rt-s-mentions-p (list (nth 2 c)) (xa-air-rt-s-assigned body nil)))
-                     (xa-air-rt-s-unroll-body-ok-p prefix v 80))
+                     (xa-air-rt-s-unroll-body-ok-p prefix v 80)
+                     (not (xa-air-rt-s-uses-extc-p prefix (xa-sb-get-val "xa-s-extc" env))))
               (let* ((lfsr (xa-air-rt-s-match-lfsr prefix v))
                      (unrolled (if (null lfsr)
                                  (xa-air-rt-s-unroll-build prefix v lo step ntrips nil)
@@ -2550,32 +2566,35 @@
                    (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
         (cons ret-ty (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil))))))))
 ;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
-(def- xa-air-rt-s-scan-mod (forms stbl ftbl edges defs names)
+(def- xa-air-rt-s-scan-mod (forms extc-m stbl ftbl edges defs names)
   (if (null forms)
     (list stbl ftbl edges (reverse defs) (reverse names))
     (let ((f (car forms)))
       (cond
         ((not (and (pairp f) (xa-air-proper-list-p f)))
-         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def ...) in module"))
+         (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-c ...), or (def ...) in module"))
         ((eq (car f) 'struct-layout)
-         (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
-        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes))
-         (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names))
+         (xa-air-rt-s-scan-mod (cdr forms) extc-m (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
+        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (eq (car f) 'extern-c))
+         (xa-air-rt-s-scan-mod (cdr forms) extc-m stbl ftbl edges defs names))
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-air-rt-s-scalar-ty-p (nth 4 f)))
          (let* ((nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
-                (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
+                (_dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
+                (_ec (if (and (mapp extc-m) (has extc-m nm))
+                       (error (cat "Alien-S: leaf def collides with extern-c declaration " nm)) t))
                 (ret-ty (if (eq (nth 4 f) 'u64) 'i64 (nth 4 f)))
                 (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0 0))
                 (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (car ap))
                 (src (cdr ap))
-                (dep (xa-air-rt-s-collect-deps src nil nil)))
-           (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds) ftbl)
+                (dep0 (xa-air-rt-s-collect-deps src nil nil))
+                (dep (cons (car dep0) (or (cdr dep0) (xa-air-rt-s-uses-extc-p src extc-m)))))
+           (xa-air-rt-s-scan-mod (cdr forms) extc-m stbl (xa-sb-put nm (list isr-p ret-ty kinds) ftbl)
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
-        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
-;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
-(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size)
+        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (extern-c ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
+;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, extern-c, rodata, and `-Os` tables into a noguard routine form.
+(def- xa-air-rt-s-expand-in (form stbl ftbl syncs extc-m ctbl lmap opt-size)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-air-rt-s-scalar-ty-p (nth 4 form))))
@@ -2590,7 +2609,8 @@
                    (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p))))
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
            (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
-           (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2) env2))
+           (env2b (if (and (mapp extc-m) (fx> (map-len extc-m) 0)) (xa-sb-put "xa-s-extc" extc-m env2) env2))
+           (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2b) env2b))
            (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
            (hro (if (and (null ctbl) (null lmap))
@@ -2614,26 +2634,30 @@
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> (list ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil))
+(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil))
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size acc)
+(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs extc-m ctbl lmap opt-size acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size
-      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size) acc))))
-;; Expands a typed Alien-S module with explicit `-Os` size-optimization toggle (`opt-size`).
-(def xa-air-rt-s-expand-mod-opts (forms opt-size)
-  (let* ((ro (xa-air-rt-s-collect-rodata forms))
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs extc-m ctbl lmap opt-size
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs extc-m ctbl lmap opt-size) acc))))
+;; Expands a typed Alien-S module with explicit `-Os`, opt-in `--allow-extern-c`, and `--allow-fp-simd` toggles.
+(def xa-air-rt-s-expand-mod-ext (forms opt-size allow-extc allow-fp)
+  (let* ((ec (xa-air-rt-s-collect-extc forms allow-extc allow-fp))
+         (extc-m (nth 1 ec))
+         (ro (xa-air-rt-s-collect-rodata forms))
          (ctbl (nth 1 ro))
          (lmap (nth 2 ro))
-         (sc (xa-air-rt-s-scan-mod forms (map) (map) (map) nil nil))
+         (sc (xa-air-rt-s-scan-mod forms extc-m (map) (map) (map) nil nil))
          (stbl (nth 0 sc))
          (ftbl (nth 1 sc))
          (edges (nth 2 sc))
          (defs (nth 3 sc))
          (names (nth 4 sc))
          (syncs (xa-air-rt-s-check-dag names edges (map))))
-    (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size nil)))
+    (xa-air-rt-s-expand-defs defs stbl ftbl syncs extc-m ctbl lmap opt-size nil)))
+;; Expands a typed Alien-S module with explicit `-Os` size-optimization toggle (`opt-size`).
+(def xa-air-rt-s-expand-mod-opts (forms opt-size) (xa-air-rt-s-expand-mod-ext forms opt-size nil t))
 ;; Expands a typed Alien-S module containing `struct-layout`, `const-table`, `const-bytes`, and `def` leaves.
 (def xa-air-rt-s-expand-mod (forms) (xa-air-rt-s-expand-mod-opts forms nil))
 ;; Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).

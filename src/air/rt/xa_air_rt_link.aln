@@ -2379,3 +2379,325 @@
     (if (fx> (car vr) 6)
       (cons (list "abi" (list '(fs-stack) (cons 'params (cdr vr)) (list 'rets rty))) base)
       base)))
+
+;;; ============================================================================
+;;; 1. Canonical Symbol Policy & Typed Alien-S (extern-c ...) Parsing/Expansion
+;;; ============================================================================
+
+;; True when string `s` starts with prefix `pfx`.
+(def- xa-air-rt-s-extc-pfx-p (s pfx)
+  (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
+
+;; True when every byte of `s[i..n)` is an ASCII C identifier character `[A-Za-z0-9_]`.
+(def- xa-air-rt-s-extc-cid-loop (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+        (xa-air-rt-s-extc-cid-loop s (fx+ i 1) n)
+        nil))))
+
+;; Canonical `extern-c` C link symbol validation table (mirrored 1-to-1 in `tools/ir_verify/xa_irv_extc.aln`).
+;; Permits `[A-Za-z_][A-Za-z0-9_]*` of length 1..255 (including `_exit`, `__real_*`, `xpc_*`, `xstr_*`),
+;; rejecting Alien runtime and internal compiler/MIR label prefixes.
+(def xa-air-rt-s-extc-csym-ok-p (s)
+  (if (or (not (stringp s)) (fx<= (len s) 0) (fx> (len s) 255))
+    nil
+    (let ((c0 (char-code-at s 0)))
+      (and (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95))
+           (xa-air-rt-s-extc-cid-loop s 1 (len s))
+           (not (xa-air-rt-s-extc-pfx-p s "rt_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xa_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xfn_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xfn:"))
+           (not (xa-air-rt-s-extc-pfx-p s "m4b_"))
+           (not (xa-air-rt-s-extc-pfx-p s "acr_"))
+           (not (xa-air-rt-s-extc-pfx-p s "alien_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xjtbl_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xjta_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xjtd_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xglb_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xbx_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xba_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xclo_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xclo:"))
+           (not (xa-air-rt-s-extc-pfx-p s "xf64_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xrt_"))))))
+
+;; True when `nm` collides with any Typed Alien-S special form, operator, or built-in name.
+(def- xa-air-rt-s-extc-reserved-anm-p (nm)
+  (xa-set-has nm
+    " def def- extern-c struct-layout const-table const-bytes attrs isr let let* let-mv set! if cond while break continue return progn local-buf slice-sub secure-wipe! call-leaf bytes sizeof offsetof field-get field-put! at at-unchecked len slice-len slice-ref slice-set! slice-null? ptr-null? ptr-addr table-ref load-u8 load-u16 load-u32 load-u64 load-i64 load-f32 load-f64 load-v128 load-v128-f32 load-v128-u8 put! put-u8! put-u16! put-u32! put-u64! put-i64! put-f32! put-f64! put-v128! put-v128-f32! put-v128-u8! ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64 ptr-load-f32 ptr-load-f64 ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64! ptr-put-f32! ptr-put-f64! mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64 mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64! fence-acq fence-rel fence-seq atomic-load-acq-u64 atomic-store-rel-u64! atomic-cas-u64! atomic-xadd-u64! atomic-load-acq-u32 atomic-store-rel-u32! atomic-cas-u32! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32! + - * / mod umulh mulh udiv urem sdiv srem neg bit-and bit-or bit-xor bit-not shl shr sar ctz clz popcnt popcnt-swar bswap64 crc32c-u8 crc32c-u16 crc32c-u32 crc32c-u64 crc32c-slice = != < <= > >= u< u<= u> u>= and or not f32 f64 v128 f32x4 u8x16 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max x64-in8 x64-in16 x64-in32 x64-out8! x64-out16! x64-out32! x64-rdmsr x64-wrmsr! x64-cpuid x64-rdtsc x64-rdrand x64-rdseed x64-hlt a64-mrs a64-msr! a64-rndr a64-rndrrs a64-hvc0 a64-smc0 a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb quote quasiquote nil t "))
+
+;; Parse one Typed Alien-S `extern-c` parameter type into canonical kind (`i64|u64|i32|u32|i16|u16|i8|u8|f32|f64|c-ptr|(ptr elem mut)`).
+(def- xa-air-rt-s-extc-param-ty (ty anm)
+  (cond
+    ((xa-air-rt-in-list-p ty '(i64 u64 i32 u32 i16 u16 i8 u8 f32 f64 c-ptr)) ty)
+    (t
+     (let ((pi (xa-air-rt-s-ptr-ty-info ty)))
+       (if (not (null pi))
+         (list 'ptr (car pi) (cdr pi))
+         (error (cat "Alien-S: unsupported extern-c parameter type " (cat (format-sexp ty) (cat " in " anm)))))))))
+
+;; Parse a Typed Alien-S `extern-c` return type (`void` or any supported `extern-c` scalar/pointer type).
+(def- xa-air-rt-s-extc-ret-ty (ty anm)
+  (if (eq ty 'void) 'void (xa-air-rt-s-extc-param-ty ty anm)))
+
+;; Parse an `extern-c` parameter list `((p0 ty0) ...)` into canonical kinds (0..64 params, unique names).
+(def- xa-air-rt-s-extc-params (ps anm seen cnt acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((fx>= cnt 64) (error (cat "Alien-S: extern-c exceeds 64 parameters: " anm)))
+    (t
+     (let* ((p (car ps))
+            (_ok (if (xa-air-rt-s-form-p p 2) t
+                   (error (cat "Alien-S: extern-c parameter must be (name type) in " anm))))
+            (pnm (xa-air-rt-s-name (car p)))
+            (_dup (if (has seen pnm)
+                    (error (cat "Alien-S: duplicate extern-c parameter " (cat pnm (cat " in " anm)))) t))
+            (k (xa-air-rt-s-extc-param-ty (nth 1 p) anm)))
+       (xa-air-rt-s-extc-params (cdr ps) anm (put seen pnm t) (fx+ cnt 1) (cons k acc))))))
+
+;; Verify that no variadic tail parameter has unpromoted `f32` type.
+(def- xa-air-rt-s-extc-check-var-f32 (ks idx nfixed anm)
+  (cond
+    ((null ks) t)
+    ((and (fx>= idx nfixed) (eq (car ks) 'f32))
+     (error (cat "Alien-S: extern-c variadic argument cannot be f32 (use f64) in " anm)))
+    (t (xa-air-rt-s-extc-check-var-f32 (cdr ks) (fx+ idx 1) nfixed anm))))
+
+;; Parse top-level `(extern-c <name> ["csym"] ((p ty) ...) -> <ret> ["csym"] [:variadic k])`
+;; into `(list alien-nm c-sym param-kinds ret-kind nfixed var-p)`.
+(def xa-air-rt-s-parse-extern-c (form)
+  (let* ((n (if (and (pairp form) (xa-air-proper-list-p form)) (xa-list-len form) 0))
+         (_hd (if (and (fx>= n 5) (eq (car form) 'extern-c)) t
+                (error "Alien-S: expected (extern-c name [\"c_sym\"] ((arg ty) ...) -> ret [\"c_sym\"])")))
+         (anm (xa-air-rt-s-name (nth 1 form)))
+         (_res (if (xa-air-rt-s-extc-reserved-anm-p anm)
+                 (error (cat "Alien-S: extern-c name collides with reserved form/operator: " anm)) t))
+         (lead-str (stringp (nth 2 form)))
+         (p-idx (if lead-str 3 2))
+         (arr-idx (fx+ p-idx 1))
+         (ret-idx (fx+ p-idx 2))
+         (_len (if (fx> n ret-idx) t
+                 (error (cat "Alien-S: malformed extern-c declaration for " anm))))
+         (ps-raw (nth p-idx form))
+         (_psok (if (and (or (null ps-raw) (pairp ps-raw)) (xa-air-proper-list-p ps-raw)) t
+                  (error (cat "Alien-S: extern-c parameter list must be a proper list in " anm))))
+         (_arr (if (eq (nth arr-idx form) '->) t
+                 (error (cat "Alien-S: expected -> before return type in extern-c " anm))))
+         (tail0 (let ((t1 (cdr (cdr (cdr (cdr (cdr form))))))) (if lead-str (cdr t1) t1)))
+         (trail-str (and (not lead-str) (pairp tail0) (stringp (car tail0))))
+         (csym (cond (lead-str (nth 2 form)) (trail-str (car tail0)) (t anm)))
+         (tail1 (if trail-str (cdr tail0) tail0))
+         (_csok (if (xa-air-rt-s-extc-csym-ok-p csym) t
+                  (error (cat "Alien-S: invalid or reserved extern-c C symbol name: " (str csym)))))
+         (kinds (xa-air-rt-s-extc-params ps-raw anm (map) 0 nil))
+         (argc (xa-list-len kinds))
+         (rkind (xa-air-rt-s-extc-ret-ty (nth ret-idx form) anm))
+         (var-p (not (null tail1)))
+         (nfixed
+           (cond
+             ((not var-p) 0)
+             ((and (fx= (xa-list-len tail1) 2) (symbolp (car tail1))
+                   (equal (symbol-to-string (car tail1)) ":variadic")
+                   (numberp (nth 1 tail1)) (not (f64p (nth 1 tail1)))
+                   (fx>= (nth 1 tail1) 1) (fx<= (nth 1 tail1) argc))
+              (let ((nf (nth 1 tail1)))
+                (xa-air-rt-s-extc-check-var-f32 kinds 0 nf anm)
+                nf))
+             (t (error (cat "Alien-S: invalid trailing clause in extern-c " anm))))))
+    (list anm csym kinds rkind nfixed var-p)))
+
+;; True when an `extern-c` parameter/return kind uses floating-point (`f32`/`f64`, requiring `--allow-fp-simd`).
+(def xa-air-rt-s-extc-kind-fp-p (k)
+  (or (eq k 'f32) (eq k 'f64)
+      (and (pairp k) (eq (car k) 'ptr) (or (eq (nth 1 k) 'f32) (eq (nth 1 k) 'f64)))))
+
+;; True when any parameter kind in `ks` uses FP (`f32`/`f64`).
+(def- xa-air-rt-s-extc-kinds-fp-p (ks)
+  (cond ((null ks) nil) ((xa-air-rt-s-extc-kind-fp-p (car ks)) t) (t (xa-air-rt-s-extc-kinds-fp-p (cdr ks)))))
+
+;; True when parsed `extern-c` record `rec` requires `--allow-fp-simd`.
+(def xa-air-rt-s-extc-sig-fp-p (rec)
+  (or (xa-air-rt-s-extc-kind-fp-p (nth 3 rec)) (xa-air-rt-s-extc-kinds-fp-p (nth 2 rec))))
+
+;; Map canonical `extern-c` kind to its canonical FFI ABI type string (for AArch64/Apple stack-arg classification).
+(def xa-air-rt-s-extc-to-ffi-ty (k)
+  (cond
+    ((pairp k) "c-ptr")
+    ((eq k 'c-ptr) "c-ptr")
+    ((eq k 'void) "void")
+    (t (symbol-to-string k))))
+
+;; Convert `extern-c` kinds list into `((name . ffi-ty) ...)` pairs for AArch64 FFI argument classification.
+(def- xa-air-rt-s-extc-ffi-params (ks idx acc)
+  (if (null ks)
+    (reverse acc)
+    (xa-air-rt-s-extc-ffi-params (cdr ks) (fx+ idx 1)
+      (cons (cons (cat "a" (str idx)) (xa-air-rt-s-extc-to-ffi-ty (car ks))) acc))))
+
+;; Build O(1) HAMT lookup map `csym -> ((a0 . ffi-ty0) ...)` for AArch64 freestanding `call.ext.raw`.
+(def xa-air-rt-s-extc-ffi-param-map (recs m)
+  (if (null recs)
+    m
+    (let ((r (car recs)))
+      (xa-air-rt-s-extc-ffi-param-map (cdr recs)
+        (put m (nth 1 r) (xa-air-rt-s-extc-ffi-params (nth 2 r) 0 nil))))))
+
+;; Collect and validate all top-level `(extern-c ...)` declarations in `forms`.
+;; Returns `(list extc-list extc-by-anm extc-by-csym)`; fails closed without `allow-extc` or `allow-fp`.
+(def- xa-air-rt-s-collect-extc-loop (forms allow-extc allow-fp by-anm by-csym acc)
+  (if (null forms)
+    (list (reverse acc) by-anm by-csym)
+    (let ((f (car forms)))
+      (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'extern-c))
+        (cond
+          ((not allow-extc) (error "freestanding: (extern-c ...) requires --allow-extern-c"))
+          (t
+           (let* ((rec (xa-air-rt-s-parse-extern-c f))
+                  (anm (nth 0 rec)) (csym (nth 1 rec))
+                  (_fp (if (and (not allow-fp) (xa-air-rt-s-extc-sig-fp-p rec))
+                         (error (cat "freestanding: FP type in extern-c requires --allow-fp-simd: " anm)) t))
+                  (_dup (if (has by-anm anm)
+                          (error (cat "Alien-S: duplicate extern-c declaration " anm)) t))
+                  (prev (if (has by-csym csym) (get by-csym csym) nil))
+                  (_sig (if (or (null prev)
+                                (and (equal (nth 2 prev) (nth 2 rec))
+                                     (equal (nth 3 prev) (nth 3 rec))
+                                     (equal (nth 4 prev) (nth 4 rec))))
+                          t
+                          (error (cat "Alien-S: conflicting extern-c signatures for C symbol " csym)))))
+             (xa-air-rt-s-collect-extc-loop (cdr forms) allow-extc allow-fp
+               (put by-anm anm rec) (put by-csym csym rec) (cons rec acc)))))
+        (xa-air-rt-s-collect-extc-loop (cdr forms) allow-extc allow-fp by-anm by-csym acc)))))
+
+;; Collect and validate all `(extern-c ...)` declarations in `forms`.
+(def xa-air-rt-s-collect-extc (forms allow-extc allow-fp)
+  (xa-air-rt-s-collect-extc-loop forms allow-extc allow-fp (map) (map) nil))
+
+;; Lower one argument of a Typed Alien-S `extern-c` call against its declared parameter kind `k`.
+(def- xa-air-rt-s-expand-extc-arg (arg k anm env fs)
+  (cond
+    ((or (eq k 'i64) (eq k 'u64)) (xa-air-rt-s-expr arg 'i64 env fs))
+    ((eq k 'i32) (list 'sext 'i64 (list 'trunc 'i32 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'u32) (list 'zext 'i64 (list 'trunc 'i32 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'i16) (list 'sext 'i64 (list 'trunc 'i16 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'u16) (list 'zext 'i64 (list 'trunc 'i16 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'i8) (list 'sext 'i64 (list 'trunc 'i8 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'u8) (list 'zext 'i64 (list 'trunc 'i8 (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((eq k 'f32) (xa-air-rt-s-expr arg 'f32 env fs))
+    ((eq k 'f64) (xa-air-rt-s-expr arg 'f64 env fs))
+    ((eq k 'c-ptr)
+     (cond
+       ((and (pairp arg) (eq (car arg) 'bytes)) (nth 3 (xa-air-rt-s-any-slice arg env)))
+       ((symbolp arg)
+        (let ((b (xa-sb-get-val (symbol-to-string arg) env)))
+          (cond
+            ((and (pairp b) (eq (car b) 'ptr)) (nth 3 b))
+            ((and (pairp b) (eq (car b) 'const-table)) (nth 3 b))
+            ((pairp b) (nth 3 b))
+            (t (xa-air-rt-s-expr arg 'i64 env fs)))))
+       (t (xa-air-rt-s-expr arg 'i64 env fs))))
+    ((and (pairp k) (eq (car k) 'ptr))
+     (let ((want-elem (nth 1 k)) (is-mut (nth 2 k)))
+       (cond
+         ((equal arg 0) 0)
+         ((and (pairp arg) (eq (car arg) 'bytes))
+          (cond
+            (is-mut (error (cat "Alien-S: (bytes ...) literal is read-only and cannot pass to mutable ptr in extern-c " anm)))
+            ((not (eq want-elem 'u8)) (error (cat "Alien-S: extern-c pointer element type mismatch in " anm)))
+            (t (nth 3 (xa-air-rt-s-any-slice arg env)))))
+         ((symbolp arg)
+          (let ((b (xa-sb-get-val (symbol-to-string arg) env)))
+            (cond
+              ((and (pairp b) (eq (car b) 'ptr))
+               (cond
+                 ((and is-mut (not (nth 2 b))) (error (cat "Alien-S: extern-c requires a mutable pointer in " anm)))
+                 ((not (eq (nth 4 b) want-elem)) (error (cat "Alien-S: extern-c pointer element type mismatch in " anm)))
+                 (t (nth 3 b))))
+              ((and (pairp b) (eq (car b) 'const-table))
+               (cond
+                 (is-mut (error (cat "Alien-S: const-table is read-only and cannot pass to mutable ptr in extern-c " anm)))
+                 ((not (eq (nth 4 b) want-elem)) (error (cat "Alien-S: extern-c pointer element type mismatch in " anm)))
+                 (t (nth 3 b))))
+              ((pairp b)
+               (cond
+                 ((and is-mut (not (nth 2 b))) (error (cat "Alien-S: extern-c requires a mutable slice/local-buf in " anm)))
+                 ((not (eq (xa-air-rt-s-slice-elem b) want-elem)) (error (cat "Alien-S: extern-c pointer element type mismatch in " anm)))
+                 (t (nth 3 b))))
+              (t (error (cat "Alien-S: extern-c pointer parameter expects (ptr ...), (slice ...), local-buf, (bytes ...), or 0 in " anm))))))
+         (t (error (cat "Alien-S: extern-c pointer parameter expects (ptr ...), (slice ...), local-buf, (bytes ...), or 0 in " anm))))))
+    (t (error (cat "Alien-S: internal invalid extern-c parameter kind in " anm)))))
+
+;; Lower all arguments of a Typed Alien-S `extern-c` call in order, checking exact arity.
+(def- xa-air-rt-s-expand-extc-args (args kinds anm env fs acc)
+  (cond
+    ((and (null args) (null kinds)) (reverse acc))
+    ((or (null args) (null kinds)) (error (cat "Alien-S: extern-c argument count mismatch in " anm)))
+    (t (xa-air-rt-s-expand-extc-args (cdr args) (cdr kinds) anm env fs
+         (cons (xa-air-rt-s-expand-extc-arg (car args) (car kinds) anm env fs) acc)))))
+
+;; Expand a Typed Alien-S direct call `(<extern-c-name> arg...)` into zero-GC `call-ext-raw-ty` / `call-ext-raw-void`.
+;; Returns `(cons ret-ty lowered-form)` for expression context, or `lowered-form` when `void-ctx` is true.
+(def xa-air-rt-s-expand-extc-call (rec args void-ctx env fs)
+  (let* ((anm (nth 0 rec))
+         (csym (nth 1 rec))
+         (kinds (nth 2 rec))
+         (rkind (nth 3 rec))
+         (nfixed (nth 4 rec))
+         (_isr (if (xa-sb-get-val "xa-s-isr" env)
+                 (error (cat "Alien-S: (attrs isr) leaf cannot call extern-c " anm)) t))
+         (largs (xa-air-rt-s-expand-extc-args args kinds anm env fs nil)))
+    (cond
+      (void-ctx (cons 'call-ext-raw-void (cons csym (cons nfixed largs))))
+      ((eq rkind 'void)
+       (error (cat "Alien-S: void extern-c " (cat anm " cannot be used as an expression"))))
+      ((eq rkind 'f32)
+       (cons 'f32 (cons 'call-ext-raw-ty (cons 'f32 (cons csym (cons nfixed largs))))))
+      ((eq rkind 'f64)
+       (cons 'f64 (cons 'call-ext-raw-ty (cons 'f64 (cons csym (cons nfixed largs))))))
+      ((eq rkind 'i32)
+       (cons 'i64 (list 'sext 'i64 (list 'trunc 'i32 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      ((eq rkind 'u32)
+       (cons 'i64 (list 'zext 'i64 (list 'trunc 'i32 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      ((eq rkind 'i16)
+       (cons 'i64 (list 'sext 'i64 (list 'trunc 'i16 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      ((eq rkind 'u16)
+       (cons 'i64 (list 'zext 'i64 (list 'trunc 'i16 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      ((eq rkind 'i8)
+       (cons 'i64 (list 'sext 'i64 (list 'trunc 'i8 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      ((eq rkind 'u8)
+       (cons 'i64 (list 'zext 'i64 (list 'trunc 'i8 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs))))))))
+      (t (cons 'i64 (cons 'call-ext-raw-ty (cons 'i64 (cons csym (cons nfixed largs)))))))))
+
+;; Validate a `let*` `(name (ptr T [mut]) (extc-fn ...))` binding whose initializer is an `extern-c` returning a compatible pointer.
+(def xa-air-rt-s-extc-ptr-init (ty-form e env fs)
+  (let* ((pi (xa-air-rt-s-ptr-ty-info ty-form))
+         (want-elem (car pi)) (want-mut (cdr pi))
+         (extc-m (xa-sb-get-val "xa-s-extc" env)))
+    (if (and (pairp e) (symbolp (car e)) (mapp extc-m) (has extc-m (symbol-to-string (car e))))
+      (let* ((rec (get extc-m (symbol-to-string (car e))))
+             (rk (nth 3 rec))
+             (rk-ok (cond
+                      ((eq rk 'c-ptr) t)
+                      ((and (pairp rk) (eq (car rk) 'ptr))
+                       (and (eq (nth 1 rk) want-elem) (or (not want-mut) (nth 2 rk))))
+                      (t nil))))
+        (if rk-ok
+          (let ((r (xa-air-rt-s-expand-extc-call rec (cdr e) nil env fs)))
+            (list want-elem want-mut (cdr r)))
+          (error (cat "Alien-S: extern-c return type does not match pointer binding in " (nth 0 rec)))))
+      (error "Alien-S: (ptr ...) let* binding initializer must be a direct extern-c call returning a compatible pointer"))))
+
+;; True when any expression/statement in `stk` invokes a declared `extern-c` symbol in `extc-m` (for sync/unroll guards).
+(def xa-air-rt-s-uses-extc-p (stk extc-m)
+  (cond
+    ((or (null stk) (null extc-m) (fx= (map-len extc-m) 0)) nil)
+    (t
+     (let ((x (car stk)) (rest (cdr stk)))
+       (cond
+         ((not (pairp x)) (xa-air-rt-s-uses-extc-p rest extc-m))
+         ((and (symbolp (car x)) (has extc-m (symbol-to-string (car x)))) t)
+         (t (xa-air-rt-s-uses-extc-p (cons (car x) (cons (cdr x) rest)) extc-m)))))))

@@ -182,26 +182,23 @@
 ;; Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
 ;; the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
 (def- xa-be-x64-emit-csp-saves-in (cold-p saves fr st)
-  (if (null saves)
-    st
-    (let* ((sv (car saves))
-           (rx (xa-be-x64-resolve-loc (nth 0 sv) fr))
-           (sx (xa-be-x64-resolve-loc (nth 1 sv) fr)))
-      (xa-be-x64-emit-csp-saves-in cold-p (cdr saves) fr
-        (xa-be-x64-emit-in cold-p (if (eq (car rx) 'xmm) (list 96 5 (cdr sx) (cdr rx)) (list 3 5 (cdr sx) (cdr rx)))
-          st)))))
+  (if (null saves) st
+    (let* ((sv (car saves)) (sl (nth 1 sv)))
+      (if (and (pairp sl) (eq (car sl) 'alloca))
+        (xa-be-x64-emit-csp-saves-in cold-p (cdr saves) fr st)
+        (let ((rx (xa-be-x64-resolve-loc (nth 0 sv) fr)) (sx (xa-be-x64-resolve-loc sl fr)))
+          (xa-be-x64-emit-csp-saves-in cold-p (cdr saves) fr
+            (xa-be-x64-emit-in cold-p (if (eq (car rx) 'xmm) (list 96 5 (cdr sx) (cdr rx)) (list 3 5 (cdr sx) (cdr rx))) st)))))))
 
 ;; Emit only the register reloads of a cold safepoint's save plan.
 (def- xa-be-x64-emit-csp-reloads-in (cold-p saves fr st)
-  (if (null saves)
-    st
-    (let* ((sv (car saves))
-           (rx (xa-be-x64-resolve-loc (nth 0 sv) fr))
-           (sx (xa-be-x64-resolve-loc (nth 1 sv) fr)))
-      (xa-be-x64-emit-csp-reloads-in cold-p (cdr saves) fr
-        (xa-be-x64-emit-in cold-p
-          (if (eq (car rx) 'xmm) (list 95 (cdr rx) 5 (cdr sx)) (list 2 (cdr rx) 5 (cdr sx)))
-          st)))))
+  (if (null saves) st
+    (let* ((sv (car saves)) (sl (nth 1 sv)) (rx (xa-be-x64-resolve-loc (nth 0 sv) fr)))
+      (if (and (pairp sl) (eq (car sl) 'alloca))
+        (xa-be-x64-emit-csp-reloads-in cold-p (cdr saves) fr (xa-be-x64-emit-in cold-p (list 14 (cdr rx) 5 (nth 1 sl)) st))
+        (let ((sx (xa-be-x64-resolve-loc sl fr)))
+          (xa-be-x64-emit-csp-reloads-in cold-p (cdr saves) fr
+            (xa-be-x64-emit-in cold-p (if (eq (car rx) 'xmm) (list 95 (cdr rx) 5 (cdr sx)) (list 2 (cdr rx) 5 (cdr sx))) st)))))))
 
 ;; Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
 ;; packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
@@ -1799,7 +1796,7 @@
       (->> st
         (xa-be-x64-emit-parcopy-movs movs fr)
         (xa-be-x64-load-imm-call-args imm-regs loc-map vmap fr data-map)
-        (xa-be-x64-win64-dup-var-floats items nfixed)))))
+        (xa-be-x64-win64-dup-var-floats (if win64-p items nil) nfixed)))))
 
 ;; Lower call.ext.raw for target descriptor td (SysV 0..64 args or Win64 0..64 args with 32B shadow space).
 (def xa-be-x64-emit-call-ext-raw-td (dsts args loc-map vmap fr valtbl data-map td st)

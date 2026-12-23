@@ -76,6 +76,27 @@
       (values ubnds um)
       (values (xav-ubnd-del-kill-loop ubnds kill 0) (fxand um (fxxor kill 65535))))))
 
+;; True when any callee-saved register remains dirty or still has an unpopped compact save slot at function exit.
+(def xav-amir-cs-unrestored-p ((f4 i64) (fpm1 xai-fp-map) soffs1) -> bool
+  (or (not (fx= (fxand f4 448) 0))
+      (xav-amir-nhr-dirty-p fpm1)
+      (not (null soffs1))
+      (and (fx> (map-len fpm1) 0) (not (fx= (get-or fpm1 39 0) 0)))))
+
+;; Shared trap-jump check for `jcc` (`op 5/6`) and `jmp` (`op 7/8`).
+(def xav-amir-trap-jmp-err ((op i64) tgt (st xai-amir-st) (framed bool) (fpm xai-fp-map)
+                            (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (cond
+    ((and (equal tgt "rt_unwind_return") (not (equal (xav-amir-deliver-err st 1) "")))
+     (cat fn-name "@" (str idx) ": " (xav-amir-deliver-err st 1)))
+    ((and (xav-trap-label-p tgt) (xav-amir-nhr-unsaved-decl-p fpm))
+     (cat fn-name "@" (str idx) ": R4 violation: trap jump " (str tgt) " before declared r12/r13 save"))
+    ((and (xav-trap-label-p tgt) (not (equal (xav-amir-fp-hdr-err st op tgt fn-name idx) "")))
+     (xav-amir-fp-hdr-err st op tgt fn-name idx))
+    ((xav-trap-label-p tgt)
+     (xav-amir-nhr-call-err op tgt framed fpm t nil rt-tbls fn-name idx))
+    (t "")))
+
 ;; Tighten GPR `r`'s exclusive unsigned upper bound (`0 <= unsigned(r) < u`, `u > 0`) to `min(old, u)`.
 (def xav-ubnd-tighten ((ubnds xai-int-int-map) (um i64) (r i64) (u i64)) -> (values xai-int-int-map i64)
   (if (or (fx< r 0) (fx>= r 16) (fx<= u 0))
@@ -1373,6 +1394,8 @@
           (let ((te (xav-amir-check-ind-tgt tgt fpm dm fn-name idx)))
             (if (not (equal te "")) te (xav-amir-check-sysv-n 6 fpm dm nil -1 tgt -1 fn-name idx))))))
       ((not (stringp tgt)) "")
+      ((xav-extc-in-p (xav-rt-tbl rt-tbls 29 nil) tgt)
+       (xav-amir-extc-call-prov-err op tgt st rt-tbls fn-name idx))
       ((not (string-eq-at tgt 0 "rt_"))
        (let ((raw-s (xav-rt-raw-s-p rt-tbls)))
          (if (and clean (not raw-s))
@@ -1914,8 +1937,12 @@
            (cond
              ((not (stringp tgt)) "")
              ((not (string-eq-at tgt 0 "rt_"))
-              (let ((am (if (xav-rt-raw-s-p rt-tbls)
-                          (xav-amir-raw-s-adr-filter adr-m 0 st tgt (xav-rt-tbl rt-tbls 27 nil) (fx= op 9) 0) adr-m)))
+              (let ((am (cond
+                          ((and (fx= op 9) (xav-extc-in-p (xav-rt-tbl rt-tbls 29 nil) tgt))
+                           (xav-amir-extc-adr-filter adr-m 0 st rt-tbls fn-name 0))
+                          ((xav-rt-raw-s-p rt-tbls)
+                           (xav-amir-raw-s-adr-filter adr-m 0 st tgt (xav-rt-tbl rt-tbls 27 nil) (fx= op 9) 0))
+                          (t adr-m))))
                 (xav-amir-adr-mask-err (xav-amir-user-callee-mask tgt rt-tbls) am tgt fn-name idx)))
              ((equal tgt "rt_call_clo")
               (xav-amir-adr-mask-err (if (xav-amir-staged-cnt-pos-p st 6) 192 196) adr-m tgt fn-name idx))

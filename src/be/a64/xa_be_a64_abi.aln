@@ -2519,6 +2519,10 @@
 (def- xa-be-a64-fq-f32-nan-p ((b32 i64)) -> bool
   (and (fx= (fxand b32 2139095040) 2139095040) (not (fx= (fxand b32 8388607) 0))))
 
+;; Extract low unsigned 32 bits of fixnum or BigInt `v` safely via `mod` (avoids `fxand` LispError on `>= 2^60` constants).
+(def- xa-be-a64-fq-u32 (v) -> i64
+  (let ((r (mod v 4294967296))) (if (< r 0) (+ r 4294967296) r)))
+
 ;; Extract unsigned 32-bit constant `f32` bit pattern of `op`/`args` using `i32m`, or `-1` when non-constant.
 (def- xa-be-a64-fq-sf32-const-bits (op args i32m) -> i64
   (cond
@@ -2529,7 +2533,7 @@
        (cond
          ((null src) -1)
          ((eq (xa-air-v-op-tag src) 'imm-f) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src))))
-         ((eq (xa-air-v-op-tag src) 'imm-i) (fxand (xa-air-v-op-arg1 src) 4294967295))
+         ((eq (xa-air-v-op-tag src) 'imm-i) (xa-be-a64-fq-u32 (xa-air-v-op-arg1 src)))
          ((and (eq (xa-air-v-op-tag src) 'var) (has i32m (nth 1 src))) (get i32m (nth 1 src)))
          (t -1))))
     (t -1)))
@@ -2551,7 +2555,7 @@
            (i1 (if (and (equal dty "i32") (equal op "l.trunc") (pairp args))
                  (let ((src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (if (pairp (cdr args)) (nth 1 args) nil) (car args))))
                    (if (and (pairp src) (eq (xa-air-v-op-tag src) 'imm-i))
-                     (put i32m dnm (fxand (xa-air-v-op-arg1 src) 4294967295)) i32m))
+                     (put i32m dnm (xa-be-a64-fq-u32 (xa-air-v-op-arg1 src))) i32m))
                  i32m))
            (f32-p (equal dty "f32"))
            (b32 (if f32-p (xa-be-a64-fq-sf32-const-bits op args i1) -1))

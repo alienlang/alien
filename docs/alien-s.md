@@ -558,6 +558,39 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       zero libc math calls, zero `gs:`, and zero `x18`/`x28`). On `wasm32-none`, `f64->i64` / `f32->i64` use
       guarded total truncation returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without
       trapping (matching x86-64 and AArch64 bit-for-bit).
+  - **Opt-in zero-GC direct C-ABI imports (`--allow-extern-c`, `--out-obj` only):**
+    - Strictly fail-closed by default: any top-level `(extern-c alias ((p1 ty1) ...) -> ret-ty "c_sym"
+      [:variadic nfixed])` declaration is rejected unless `--allow-extern-c` is explicitly passed AND the
+      output is `--out-obj` (always rejected with `--out-elf`, `--out-bin`, or inside `(attrs isr)` leaves).
+    - Emits direct zero-GC C-ABI calls (`call.ext.raw`) with zero safepoints, zero GC rooting, and zero Alien
+      runtime symbol linkage. Supports `i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`/`(ptr T [mut])`/
+      `local-buf`/`const-bytes` plus opt-in `f32`/`f64` (under `--allow-fp-simd`) and `void` returns, exact
+      SysV AMD64 (including `al = nf` for `:variadic`), AAPCS64 (including Apple ARM64 packed fixed and
+      8-byte stack-passed variadic args), and typed `env.<c_sym>` imports on `wasm32-none` (non-variadic,
+      rejecting reserved Wasm32 ABI imports `__linear_memory`, `__stack_pointer`, and
+      `__indirect_function_table`), arbitrary valid C link symbols (`[A-Za-z_][A-Za-z0-9_]*`, 1..255 bytes,
+      including `_exit`, `__real_*` for `--wrap`, `xpc_*`, and `xstr_*`, while both compiler and MIR verifier
+      enforce the same reserved-prefix denylist blocking `rt_`, `xa_`, `xfn_`, `xfn:`, `m4b_`, `acr_`,
+      `alien_`, `xjtbl_`, `xjta_`, `xjtd_`, `xglb_`, `xbx_`, `xba_`, `xclo_`, `xclo:`, `xf64_`, and `xrt_`),
+      `--sym-prefix`-safe local vs C-symbol disambiguation, and proper external relocations (`R_X86_64_PLT32`,
+      `R_AARCH64_CALL26`, Mach-O64 `_`-prefixed `ARM64_RELOC_BRANCH26`, and Wasm32 `IMPORT` +
+      `WASM_SYMBOL_TABLE` + `reloc.CODE`).
+    - Type and signature notes: `c-ptr` is an untyped C `void *` escape hatch (accepting raw `i64`, pointers,
+      slices, `const-table`, or `(bytes ...)` and bindable to `(ptr T [mut])` via `let*`); a single module
+      permits at most one signature per C link symbol (including `:variadic`, so distinct variadic call shapes
+      for the same C symbol belong in separate modules).
+    - Independently verified on native targets by `alien-ir-verify --strict-unpriv --allow-extern-c`
+      (`--verify-ir`), which checks the strict 5-tuple `(extern-c ("c_sym" gpr-mask fp-mask ret-cls
+      stk-bytes) ...)` allowlist, forbids tail-jumps and `(attrs isr)` calls to `extern-c` targets, enforces
+      16-byte stack alignment, argument/stack-arg pointer provenance (verified initialized `l.alloca`/`.rodata`
+      allowed in registers and straight-line deallocated stack-arg slots; raw/uninitialized frame/stack, saved
+      callee-saved slots, TC, code-label, and dead-arg pointers rejected), and models full C-ABI caller-saved
+      register clobbers across GPRs, XMM/NEON (`xmm0..xmm15`, `x0..x18`, `v0..v31` including upper 64 bits of
+      `v8..v15`), FP arguments, and `void`/`fp` return lanes. On `wasm32-none`, audit `.o` objects containing
+      `(extern-c ...)` imports directly with `alien-ir-verify --target wasm32-none --strict-unpriv
+      --verify-wasm-fs <out.o> --wasm-kind obj --allow-extern-c <sym:params->results,...>` (CLI-authoritative
+      typed allowlist). Trust boundary: `alien-ir-verify` verifies the Alien caller, whereas linked C callees
+      being non-collecting, non-capturing, and respecting mutability remain an explicit link-time assumption.
   - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone W^X
     callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on ELF64
     `*-none` targets only), position-independent flat machine-code binaries (`--out-bin` on native `*-none`
@@ -579,20 +612,21 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     (`aarch64-apple-none` also accepts `--out-bin`; `--out-elf` is rejected on all Mach-O targets, and
     hosted `--alien-s` targets reject both `--out-bin` and `--out-elf`). `wasm32-none` emits relocatable
     Wasm32 `.o` via `--out-obj` (accepting `--lib`, `--freestanding`, `--hidden`, `--emit-header`,
-    `--emit-symmap`, `--trap-mode`, `--sym-prefix`, `--quoted-def`, `--allow-fp-simd`, `--verify-ir`
-    (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`), `-O1`/`-O2`/`-Os`, and
-    failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
-    `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, `(attrs isr)`,
-    and hosted `wasm32`/`wasm32-wasi` targets).
+    `--emit-symmap`, `--trap-mode`, `--sym-prefix`, `--quoted-def`, `--allow-fp-simd`, `--allow-extern-c`,
+    `--verify-ir` (independent `alien-ir-verify --verify-wasm-fs` audit of the staged `.o`; for modules with
+    `--allow-extern-c`, run `--verify-wasm-fs --allow-extern-c <sym:params->results,...>` directly),
+    `-O1`/`-O2`/`-Os`, and failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`,
+    `--header-size-t`, `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences,
+    `(attrs isr)`, and hosted `wasm32`/`wasm32-wasi` targets).
   - Support `--quoted-def <d1,d2,...>`, `--section <name>`, `--sym-prefix <pfx>`,
     `--leaf-align <1|4|16|32|64>`, `--trap-mode <inline|extern|sym:NAME>`, `--hidden` (marks public `def`
     exports `STV_HIDDEN` on ELF64, `N_PEXT` private external on Mach-O64, or `WASM_SYM_VISIBILITY_HIDDEN` on
     `wasm32-none` with `--out-obj`, while `def-` private helpers stay `STB_LOCAL` / non-external `N_SECT` /
     `WASM_SYM_BINDING_LOCAL` and are omitted from `--emit-header`), `--header-size-t` (with `--emit-header`
-    on 64-bit native targets), opt-in `--allow-priv-isa` and `--allow-fp-simd`, and full Tier-B MIR
-    verification via `--verify-ir` (invoking
-    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd]` on native
-    targets, and the independent Wasm32 object verifier
+    on 64-bit native targets), opt-in `--allow-priv-isa`, `--allow-fp-simd`, and `--allow-extern-c`, and full
+    Tier-B MIR verification via `--verify-ir` (invoking
+    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd]
+    [--allow-extern-c]` on native targets, and the independent Wasm32 object verifier
     `build/alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o>` on
     `wasm32-none`, before atomic publication, which rejects all direct recursion (bounded recursion is
     unsupported, so its `--allow-bounded-recursion` fails closed); see [`multi-target.md`](multi-target.md)

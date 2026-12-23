@@ -5,7 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (export XrtLibJobSpec xrt-entry-kind xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
-          xrt-wave1-lib-jobs xrt-compression-manifest)
+          xrt-wave1-lib-jobs xrt-compression-manifest xrt-parse-cpu-range-list xrt-sum-cpu-ranges)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
@@ -362,4 +362,37 @@
   (def xrt-compression-manifest () -> (list XrtLibJobSpec)
     (list
       (pkg-job "lib-zstd-test" (list "zstd"))
-      (pkg-job "lib-lz4-test" (list "lz4")))))
+      (pkg-job "lib-lz4-test" (list "lz4"))))
+
+  ;; Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax.
+  (def xrt-parse-cpu-range-list ((parts (list str)) (prev-hi i64) (acc (list (pair i64 i64)))) -> (? (list (pair i64 i64)))
+    (if (null parts)
+      (if (null acc) nil (reverse acc))
+      (let* ((seg (s/trim (car parts)))
+             (dash (s/index-of seg "-")))
+        (cond
+          ((fx= (len seg) 0) nil)
+          ((fx< dash 0)
+           (if (s/digits-p seg)
+             (let ((v (string-to-number seg)))
+               (if (and (>= v 0) (<= v 65536) (> v prev-hi))
+                 (xrt-parse-cpu-range-list (cdr parts) v (cons (cons v v) acc))
+                 nil))
+             nil))
+          (t
+           (let ((lo-s (sub seg 0 dash))
+                 (hi-s (sub seg (fx+ dash 1) (len seg))))
+             (if (and (fx> (len lo-s) 0) (fx> (len hi-s) 0) (s/digits-p lo-s) (s/digits-p hi-s))
+               (let ((lo (string-to-number lo-s))
+                     (hi (string-to-number hi-s)))
+                 (if (and (>= lo 0) (>= hi lo) (<= hi 65536) (> lo prev-hi))
+                   (xrt-parse-cpu-range-list (cdr parts) hi (cons (cons lo hi) acc))
+                   nil))
+               nil)))))))
+
+  ;; Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges.
+  (def xrt-sum-cpu-ranges ((rs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null rs)
+      acc
+      (let ((r (car rs)))
+        (xrt-sum-cpu-ranges (cdr rs) (fx+ acc (fx+ (fx- (cdr r) (car r)) 1)))))))

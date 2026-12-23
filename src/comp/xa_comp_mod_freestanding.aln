@@ -148,6 +148,7 @@
         ((equal a "--allow-priv-isa") (xa-fs-parse-cli rest (put opts "allow-priv-isa" t)))
         ((equal a "--allow-fp-simd") (xa-fs-parse-cli rest (put opts "allow-fp-simd" t)))
         ((equal a "--allow-crc32") (xa-fs-parse-cli rest (put opts "allow-crc32" t)))
+        ((equal a "--allow-extern-c") (xa-fs-parse-cli rest (put opts "allow-extern-c" t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
         ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
         ((equal a "--minos") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "minos" rest a)))
@@ -410,35 +411,8 @@
 (def- xa-fs-air-op-base-p (op)
   (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.sdiv l.srem l.udiv l.urem l.alloca l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.xbor l.xband l.fence "))
 
-;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
-(def- xa-fs-audit-lisa (ins fn-nm isa allow-priv-p)
-  (if (not allow-priv-p)
-    (error (cat "freestanding AIR-L audit: privileged l.isa requires --allow-priv-isa in " fn-nm))
-    (let* ((attrs (xa-air-inst-attrs ins))
-           (ka (xa-air-v-get-attr attrs "isa"))
-           (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) ""))
-           (info (xa-air-isa-info kind))
-           (want-arch (if (equal isa "x86-64") "x64" "a64")))
-      (cond
-        ((or (null info) (not (equal (nth 0 info) want-arch)))
-         (error (cat "freestanding AIR-L audit: wrong-target or unknown l.isa " (cat kind (cat " in " fn-nm)))))
-        ((not (null (nth 3 info)))
-         (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
-                (sn (if (and (pairp sa) (stringp (cdr sa))) (cdr sa) ""))
-                (si (xa-air-a64-sysreg-info sn))
-                (need (nth 3 info)))
-           (cond
-             ((null si)
-              (error (cat "freestanding AIR-L audit: disallowed sysreg " (cat sn (cat " in " fn-nm)))))
-             ((and (equal need "r") (equal (nth 1 si) "wo"))
-              (error (cat "freestanding AIR-L audit: read of write-only sysreg " (cat sn (cat " in " fn-nm)))))
-             ((and (equal need "w") (equal (nth 1 si) "ro"))
-              (error (cat "freestanding AIR-L audit: write to read-only sysreg " (cat sn (cat " in " fn-nm)))))
-             (t t))))
-        (t t)))))
-
 ;; Audit all instructions `i..n-1` of one AIR-L block, returning `t` if any `l.isa` was seen (else `has-priv`).
-(def- xa-fs-audit-blk-insts (insts i n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+(def- xa-fs-audit-blk-insts (insts i n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
   (if (fx>= i n)
     has-priv
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -450,39 +424,42 @@
                   (error (cat "freestanding AIR-L audit: safepoint instruction forbidden in " fn-nm)) t)))
       (cond
         ((xa-fs-air-op-base-p op)
-         (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
+         (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
         ((equal op "l.crc32c")
          (if allow-crc32
-           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
            (error (cat "freestanding AIR-L audit: l.crc32c requires --allow-crc32 (or Apple ARMv8.1+ target) in " fn-nm))))
         ((equal op "l.sym.addr")
          (let* ((as (xa-air-inst-args ins))
                 (lbl (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)) (str (xa-air-v-op-arg1 (car as))) "")))
            (if (and (mapp ro-set) (has ro-set lbl))
-             (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+             (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
              (error (cat "freestanding AIR-L audit: non-rodata l.sym.addr forbidden: " (cat lbl (cat " in " fn-nm)))))))
         ((xa-fs-air-op-fp-p op)
          (if fp-ok
-           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
            (error (cat "freestanding AIR-L audit: " (cat op (cat " forbidden without --allow-fp-simd (or in isr) in " fn-nm))))))
         ((equal op "call.rt")
          (let ((callee (xa-air-v-callee-name (xa-air-inst-args ins))))
            (if (and (stringp callee) (has leaf-set callee))
-             (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+             (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
              (error (cat "freestanding AIR-L audit: external or runtime call.rt forbidden: " (cat (str callee) (cat " in " fn-nm)))))))
+        ((equal op "call.ext.raw")
+         (let ((_ok (xa-fs-audit-extc-inst ins fn-nm ext-c-set isr-p)))
+           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)))
         ((equal op "l.isa")
          (let ((_ok (xa-fs-audit-lisa ins fn-nm isa allow-priv-p)))
-           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 t)))
+           (xa-fs-audit-blk-insts insts (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 t)))
         (t (error (cat "freestanding AIR-L audit: disallowed AIR-L op " (cat op (cat " in " fn-nm)))))))))
 
 ;; Audit all blocks `i..n-1` of one AIR-L function, enforcing strict terminator allowlist and returning `has-priv`.
-(def- xa-fs-audit-fn-blks (blks i n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
+(def- xa-fs-audit-fn-blks (blks i n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv)
   (if (fx>= i n)
     has-priv
     (let* ((blk (xa-air-v-blk-at blks i))
            (_bp (xa-fs-check-air-tys (xa-air-blk-params blk) fn-nm "block-param" (and allow-fp-simd (not isr-p))))
            (insts (xa-air-blk-insts blk))
-           (hp1 (xa-fs-audit-blk-insts insts 0 (xa-air-v-ninsts insts) fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
+           (hp1 (xa-fs-audit-blk-insts insts 0 (xa-air-v-ninsts insts) fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 has-priv))
            (tm (xa-air-blk-term blk))
            (top (if (null tm) "" (str (xa-air-term-op tm))))
            (targs (if (null tm) nil (xa-air-term-args tm)))
@@ -490,10 +467,10 @@
                    ((or (equal top "ret") (equal top "jump") (equal top "br")) t)
                    ((and (equal top "trap") (pairp targs) (equal (str (xa-air-v-op-arg1 (car targs))) "bounds")) t)
                    (t (error (cat "freestanding AIR-L audit: disallowed terminator " (cat top (cat " in " fn-nm))))))))
-      (xa-fs-audit-fn-blks blks (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 hp1))))
+      (xa-fs-audit-fn-blks blks (fx+ i 1) n fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 hp1))))
 
 ;; Audit every function in `funcs` and return map `fn-name -> priv-p`.
-(def- xa-fs-audit-lmod-fns (funcs isa leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 priv-m)
+(def- xa-fs-audit-lmod-fns (funcs isa leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 priv-m)
   (if (null funcs)
     priv-m
     (let* ((fn (car funcs))
@@ -510,14 +487,14 @@
            (_al (if (<= (car (xa-air-ra-scan-allocas fn)) 65536) t
                   (error (cat "freestanding AIR-L audit: total l.alloca exceeds 65536 bytes in " fn-nm))))
            (blks (xa-air-fn-blocks fn))
-           (hp (xa-fs-audit-fn-blks blks 0 (xa-air-v-nblks blks) fn-nm isa isr-p leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 nil)))
-      (xa-fs-audit-lmod-fns (cdr funcs) isa leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 (put priv-m fn-nm hp)))))
+           (hp (xa-fs-audit-fn-blks blks 0 (xa-air-v-nblks blks) fn-nm isa isr-p leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 nil)))
+      (xa-fs-audit-lmod-fns (cdr funcs) isa leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 (put priv-m fn-nm hp)))))
 
 ;; Mandatory strict positive freestanding AIR-L audit (Section 2.3); returns map `fn-name -> priv-p`.
-(def- xa-fs-audit-lmod (lmod isa leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32)
+(def- xa-fs-audit-lmod (lmod isa leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32)
   (if (not (null (xa-air-mod-data lmod)))
     (error "freestanding AIR-L audit: AIR module data entries are forbidden on freestanding targets")
-    (xa-fs-audit-lmod-fns (xa-air-mod-funcs lmod) isa leaf-set ro-set allow-priv-p allow-fp-simd allow-crc32 (map))))
+    (xa-fs-audit-lmod-fns (xa-air-mod-funcs lmod) isa leaf-set ro-set ext-c-set allow-priv-p allow-fp-simd allow-crc32 (map))))
 
 ;;; ============================================================================
 ;;; 4. Mandatory Strict Positive Final-MIR Audit (`xa-fs-audit-mir`)
@@ -622,7 +599,7 @@
       (else nil))))
 
 ;; Audit one x86-64 leaf's MIR against positive opcode allowlist, call/jump targets, red-zone, trap ABI, and ISR discipline.
-(def- xa-fs-audit-x64-fn-loop (xs fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p framed depth max-depth sp-off fp-off pro-sp prev-term clob rev-prev soff-m body-xs)
+(def- xa-fs-audit-x64-fn-loop (xs fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p framed depth max-depth sp-off fp-off pro-sp prev-term clob rev-prev soff-m body-xs)
   (if (null xs)
     (cons clob rev-prev)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
@@ -655,7 +632,7 @@
                 (let ((t0 (nth 1 ins)))
                   (if (or (has loc-m t0)
                           (and (not ext-trap-p) (equal t0 "rt_prim_oob"))
-                          (and (fx= op 7) (not isr-p) (has call-m t0)
+                          (and (fx= op 7) (not isr-p) (has call-m t0) (not (and (mapp ext-c-set) (has ext-c-set t0)))
                                (not (equal t0 "rt_prim_oob")) (not (equal t0 fn-nm)) (fx= cur-sp 0)))
                     t
                     (error (cat "freestanding MIR audit: disallowed x86-64 jmp target " (cat (str t0) (cat " in " fn-nm)))))))
@@ -664,6 +641,8 @@
                   (cond
                     ((not (has call-m t0))
                      (error (cat "freestanding MIR audit: disallowed x86-64 call target " (cat (str t0) (cat " in " fn-nm)))))
+                    ((and isr-p (mapp ext-c-set) (has ext-c-set t0))
+                     (error (cat "freestanding MIR audit: extern-c call forbidden in (attrs isr) leaf " fn-nm)))
                     ((and ext-trap-p (equal t0 "rt_prim_oob"))
                      (if (and (pairp r1) (equal (car r1) '(75))) t
                        (error (cat "freestanding MIR audit: external call rt_prim_oob missing trailing (75) trap tail in " fn-nm))))
@@ -706,7 +685,7 @@
            (_isrw (if (and isr-p in-body (xa-fs-x64-clobbers-slot-p ins soff-m))
                     (error (cat "freestanding MIR audit: x86-64 ISR body overwrites saved GPR slot in " fn-nm)) t))
            (clob1 (fxor clob (xa-fs-x64-def-mask ins))))
-      (xa-fs-audit-x64-fn-loop r1 fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p framed1 depth1 md1 sp-off1 fp-off1 pro-sp1 term1 clob1 (cons ins rev-prev) soff-m next-body))))
+      (xa-fs-audit-x64-fn-loop r1 fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p framed1 depth1 md1 sp-off1 fp-off1 pro-sp1 term1 clob1 (cons ins rev-prev) soff-m next-body))))
 
 ;; Verify all `(21)` `ret` sites in an x86-64 ISR leaf restore every clobbered non-rax GPR.
 (def- xa-fs-audit-x64-isr-rets (xs fn-nm clob saved-m rev-prev)
@@ -721,7 +700,7 @@
         (xa-fs-audit-x64-isr-rets (cdr xs) fn-nm clob saved-m (cons ins rev-prev))))))
 
 ;; Audit all x86-64 leaves in `irs` matching `leaves` metadata (enforcing exact length and entry-label pairing).
-(def- xa-fs-audit-x64-mir (irs leaves call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p)
+(def- xa-fs-audit-x64-mir (irs leaves call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p)
   (cond
     ((and (null irs) (null leaves)) t)
     ((or (null irs) (null leaves))
@@ -735,9 +714,9 @@
             (saved-m (if isr-p (nth 1 pro) (map)))
             (soff-m (if isr-p (xa-obj-wasm-pp-aliased-srcs (map-keys saved-m) saved-m (map)) (map)))
             (body-xs (if isr-p (nth 2 pro) nil))
-            (ar (xa-fs-audit-x64-fn-loop ir fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p nil 0 0 0 -1 -1 nil 0 nil soff-m body-xs))
+            (ar (xa-fs-audit-x64-fn-loop ir fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p nil 0 0 0 -1 -1 nil 0 nil soff-m body-xs))
             (_isr (if (not isr-p) t (xa-fs-audit-x64-isr-rets ir fn-nm (car ar) saved-m nil))))
-       (xa-fs-audit-x64-mir (cdr irs) (cdr leaves) call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p)))))
+       (xa-fs-audit-x64-mir (cdr irs) (cdr leaves) call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p)))))
 
 ;; True when AArch64 opcode `op` is unconditionally permitted in freestanding GPR-only MIR.
 (def- xa-fs-a64-op-base-p (op)
@@ -763,22 +742,6 @@
       dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk
       b b-far bl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret) t)
     (else nil)))
-
-;; True when `enc15` is one of the 21 readable (`ro`/`rw`) `xa-air-a64-sysreg-info` encodings.
-(def- xa-fs-a64-sysreg-read-ok-p (enc)
-  (and (numberp enc)
-       (case enc
-         ((24322 24320 24345 24346 24344 16389 16432 22816 22817 16944 17984
-           17986 17987 18011 18016 18018 18019 18020 18021 18022 18023) t)
-         (else nil))))
-
-;; True when `enc15` is one of the 16 writable (`wo`/`rw`) `xa-air-a64-sysreg-info` encodings.
-(def- xa-fs-a64-sysreg-write-ok-p (enc)
-  (and (numberp enc)
-       (case enc
-         ((24345 24346 24344 16944 17985 17987 18009 18013
-           18014 18015 18017 18019 18020 18021 18022 18023) t)
-         (else nil))))
 
 ;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` ARMv8 FP/NEON/popcnt matrix.
 (def- xa-fs-a64-op-fp-p (op) (xa-fs-a64-op-fp-ext-p op))
@@ -954,7 +917,7 @@
       (t t))))
 
 ;; Audit one AArch64 leaf's MIR against positive opcode allowlist, x28/x18 bans, sp/x29 red-zone, ISR slots, trap ABI, and targets.
-(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p framed depth max-depth clob soff-m body-xs)
+(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p framed depth max-depth clob soff-m body-xs)
   (if (null xs)
     clob
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
@@ -1013,16 +976,18 @@
                   (cond
                     ((not (has call-m t0))
                      (error (cat "freestanding MIR audit: disallowed AArch64 bl target " (cat (str t0) (cat " in " fn-nm)))))
+                    ((and isr-p (mapp ext-c-set) (has ext-c-set t0))
+                     (error (cat "freestanding MIR audit: extern-c call forbidden in (attrs isr) leaf " fn-nm)))
                     ((and ext-trap-p (equal t0 "rt_prim_oob"))
                      (if (and (pairp r1) (equal (car r1) '(brk 0))) t
                        (error (cat "freestanding MIR audit: external bl rt_prim_oob missing trailing (brk 0) in " fn-nm))))
                     (t t))))
                (else t)))
            (clob1 (xa-fs-add-reg-bits (xa-fs-a64-def-gprs ins) clob)))
-      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p framed1 depth1 md1 clob1 soff-m next-body))))
+      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p framed1 depth1 md1 clob1 soff-m next-body))))
 
 ;; Audit all AArch64 leaves in `irs` matching `leaves` metadata (enforcing exact length and entry-label pairing).
-(def- xa-fs-audit-a64-mir (irs leaves call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)
+(def- xa-fs-audit-a64-mir (irs leaves call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)
   (cond
     ((and (null irs) (null leaves)) t)
     ((or (null irs) (null leaves))
@@ -1036,15 +1001,19 @@
             (saved-m (if isr-p (car pro) (map)))
             (soff-m (if isr-p (xa-obj-wasm-pp-aliased-srcs (map-keys saved-m) saved-m (map)) (map)))
             (body-xs (if isr-p (cdr pro) nil))
-            (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m ro-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p nil 0 0 0 soff-m body-xs))
+            (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m ro-set ext-c-set isr-p allow-priv allow-fp allow-crc32 ext-trap-p apple-p nil 0 0 0 soff-m body-xs))
             (_isr (if (not isr-p) t (xa-fs-audit-a64-isr-rets ir fn-nm clob saved-m nil))))
-       (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)))))
+       (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)))))
+
+;; Mandatory strict positive final-MIR audit with Apple/Android `x18`, `.rodata` set, opt-in `ext-c-set`, and `allow-crc32`.
+(def xa-fs-audit-mir-ext (irs leaves isa call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)
+  (if (equal isa "x86-64")
+    (xa-fs-audit-x64-mir irs leaves call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p)
+    (xa-fs-audit-a64-mir irs leaves call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)))
 
 ;; Mandatory strict positive final-MIR audit with Apple/Android `x18`, `.rodata` set, and opt-in `allow-crc32`.
 (def xa-fs-audit-mir-ro (irs leaves isa call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)
-  (if (equal isa "x86-64")
-    (xa-fs-audit-x64-mir irs leaves call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p)
-    (xa-fs-audit-a64-mir irs leaves call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p apple-p)))
+  (xa-fs-audit-mir-ext irs leaves isa call-m ro-set (map) allow-priv allow-fp allow-crc32 ext-trap-p apple-p))
 
 ;; Mandatory strict positive final-MIR audit with optional Apple/Android `x18` platform-register enforcement.
 (def xa-fs-audit-mir-ex (irs leaves isa call-m allow-priv allow-fp ext-trap-p apple-p)
@@ -1553,7 +1522,7 @@
       (xa-fs-parse-obj-relas bs (fx+ off 24) end sym-off str-off (xa-cl4 roff rtype tnm radd acc)))))
 
 ;; Parse ACTUAL emitted ELF64 `.o` bytes and verify `.rela<sec-name>` 4-tuples, `.rodata` contents/empty `.data`, and site opcodes 1-to-1.
-(def- xa-fs-verify-emitted-obj-relas (obj-bytes expected-r4s sec-name is-x64 trap-sym ro-bytes)
+(def- xa-fs-verify-emitted-obj-relas (obj-bytes expected-r4s sec-name is-x64 trap-sym ext-c-set ro-bytes)
   (let* ((ro-sz (len ro-bytes))
          (shoff (xa-fs-rd-u64-le obj-bytes 40))
          (shent (xa-fs-rd-u16-le obj-bytes 58))
@@ -1588,12 +1557,12 @@
       (t
        (progn
          (if is-x64
-           (xa-fs-x64-verify-relocs parsed-r4s emitted-text trap-sym)
-           (xa-fs-a64-verify-relocs parsed-r4s emitted-text trap-sym))
+           (xa-fs-x64-verify-relocs-ext parsed-r4s emitted-text trap-sym ext-c-set)
+           (xa-fs-a64-verify-relocs-ext parsed-r4s emitted-text trap-sym ext-c-set))
          obj-bytes)))))
 
 ;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` and verify emitted `.rela<sec-name>` bytes 1-to-1 against `r4s`.
-(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align hidden-p ro-pack)
+(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align hidden-p ro-pack ext-c-set used-extcs)
   (let* ((is-x64 (equal isa "x86-64"))
          (ro-bytes (nth 0 ro-pack)) (ro-ldefs (nth 1 ro-pack)) (ro-sz (len ro-bytes))
          (gdefs (xa-fs-layout-to-gdefs layout hidden-p nil))
@@ -1603,13 +1572,13 @@
          (ld1 (if (null oob-off) ld0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func) ld0)))
          (ldefs (xa-append-fast ld1 ro-ldefs))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
-         (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
+         (exts (if (and has-oob (not (eq trap-mode 'inline))) (cons trap-sym used-extcs) used-extcs))
          (b0 (xa-append-fast
                (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trelocs nil ldefs gdefs exts)
                (list (list sec-name leaf-align ex-m1))))
          (bundle (if (fx> ro-sz 0) (xa-obj-mark-ro-ok b0) b0))
          (obj-bytes (xa-obj-elf-emit bundle)))
-    (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym ro-bytes)))
+    (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym ext-c-set ro-bytes)))
 
 ;; Convert public `def` entries in layout list into `xa-obj-mk-sym` global definitions (tagged `'hidden` when `hidden-p`).
 (def- xa-fs-layout-to-gdefs (lay hidden-p acc)
@@ -2016,15 +1985,16 @@
                                     (xa-be-a64-mir-dump-ev-data afn ir nil) ")\n"))))
       (xa-fs-mir-a64-entries (cdr prepped) (cdr lfuncs) (cons ent acc)))))
 
-;; Emit canonical post-relaxation MIR dump keeping `"rt_prim_oob"` and unprefixed canonical labels.
-(def- xa-fs-build-mir (isa prepped leaves lfuncs)
-  (if (equal isa "x86-64")
-    (let ((v2-p (xa-fs-lfuncs-has-fs-stack-p lfuncs)))
-      (bytes-concat (list (if v2-p "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
-                            "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n")
-                          (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p nil) "))\n")))
-    (bytes-concat (list (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) "(\n"
-                        (xa-fs-mir-a64-entries prepped lfuncs nil) "))\n"))))
+;; Emit canonical post-relaxation MIR dump keeping `"rt_prim_oob"`, internal MIR labels, and optional 5-tuple `(extern-c ...)`.
+(def- xa-fs-build-mir (isa td prepped leaves lfuncs ext-recs)
+  (let ((ec-s (xa-fs-fmt-mir-extc ext-recs (equal isa "x86-64") td)))
+    (if (equal isa "x86-64")
+      (let ((v2-p (xa-fs-lfuncs-has-fs-stack-p lfuncs)))
+        (bytes-concat (list (if v2-p "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+                              "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n")
+                            (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p nil) ")" ec-s ")\n")))
+      (bytes-concat (list (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) "(\n"
+                          (xa-fs-mir-a64-entries prepped lfuncs nil) ")" ec-s ")\n")))))
 
 ;;; ============================================================================
 ;;; 7. Atomic Sibling-Temp Staging, Publication, and Main CLI Entrypoint
@@ -2128,6 +2098,8 @@
                    (error "freestanding: --header-size-t requires --emit-header <path>"))
                   ((and is-wasm (get opts "header-size-t"))
                    (error "freestanding: --header-size-t is not supported on wasm32-none (requires 64-bit size_t)"))
+                  ((and (get opts "allow-extern-c") (or (not has-obj) has-elf has-bin))
+                   (error "freestanding: --allow-extern-c requires --out-obj (not --out-elf or --out-bin)"))
                   (t t)))
          (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
          (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
@@ -2158,7 +2130,7 @@
          (not (null (get opts "allow-priv-isa"))) (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
          (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden")))
          (get opts "a64-lse") opt-sz (or (not (null (get opts "allow-crc32"))) static-crc32)
-         (not (null (get opts "header-size-t"))))))
+         (not (null (get opts "header-size-t"))) (not (null (get opts "allow-extern-c"))))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2171,7 +2143,7 @@
           (xa-fs-a64-compile-fns (cdr funcs) lmap (nth 1 pl) target (cons (nth 0 pl) acc)))))))
 
 ;; Compile AIR-L module `lmod` through the x86-64 or AArch64 backend, audit final MIR, layout, and encode.
-(def- xa-fs-compile-backend (lmod leaves priv-m cfg ro-pack)
+(def- xa-fs-compile-backend (lmod leaves priv-m cfg ro-pack ext-recs ext-c-set)
   (let* ((isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
@@ -2179,17 +2151,22 @@
          (ext-trap-p (not (eq trap-mode 'inline)))
          (ro-set (nth 3 ro-pack))
          (need-flat (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
-         (lmap (xa-fs-build-lmap leaves is-x64 (map)))
-         (call-m (xa-fs-build-call-set leaves is-x64 (map)))
-         (cmod0 (let ((cm (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (if opt-size 'size t)) (xa-cmod-new))))
+         (db (xa-fs-extc-disambig-be lmod leaves priv-m ext-c-set))
+         (lmod-be (nth 0 db)) (leaves-be (nth 1 db)) (priv-be (nth 2 db))
+         (lmap (xa-fs-build-lmap leaves-be is-x64 (map)))
+         (call-m (xa-fs-extc-call-set ext-recs (xa-fs-build-call-set leaves-be is-x64 (map))))
+         (cmod0 (let* ((cm0 (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (if opt-size 'size t)) (xa-cmod-new)))
+                       (cm (if (pairp ext-recs)
+                             (xa-cmod-set-ffi cm0 (cons 'fs-extc-map (xa-air-rt-s-extc-ffi-param-map ext-recs (map))))
+                             cm0)))
                   (if is-x64 cm
                     (let ((mo (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk (vec-ref cfg 0) (not (null (vec-ref cfg 4))) nil "" (or (vec-ref cfg 22) 0) (or (vec-ref cfg 23) 0)) (vec-ref cfg 25))))
                       (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) mo))))))
          (cres (if is-x64
-                 (xa-be-x64-compile-mod-full-opts-fs lmod lmap cmod0 nil t nil t ext-trap-p t)
-                 (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod) lmap cmod0 (xa-air-ra-target-a64) nil)))
+                 (xa-be-x64-compile-mod-full-opts-fs lmod-be lmap cmod0 nil t nil t ext-trap-p t)
+                 (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod-be) lmap cmod0 (xa-air-ra-target-a64) nil)))
          (_cerr (if (xa-air-err-p cres) (error (cat "freestanding backend failed: " (str (cdr cres)))) t))
-         (raw-irs (nth 0 (cdr cres)))
+         (raw-irs (if is-x64 (xa-fs-x64-untail-extc (nth 0 (cdr cres)) ext-c-set nil) (nth 0 (cdr cres))))
          (cmod1 (nth 1 (cdr cres)))
          (_nd (if (null (xa-cmod-xcmdata cmod1)) t
                 (error "freestanding: generated constant/data pool is forbidden on freestanding targets")))
@@ -2198,32 +2175,33 @@
                       (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) nil)
                     (xa-fs-a64-prep-leaves raw-irs nil)))
          (audit-irs (xa-air-opt-par-strip-idx prepped nil))
-         (_ma (xa-fs-audit-mir-ro audit-irs leaves isa call-m ro-set allow-priv allow-fp allow-crc32 ext-trap-p
+         (_ma (xa-fs-audit-mir-ext audit-irs leaves-be isa call-m ro-set ext-c-set allow-priv allow-fp allow-crc32 ext-trap-p
                 (or (xa-tgt-apple-p (vec-ref cfg 0)) (xa-tgt-android-p (vec-ref cfg 0)))))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
-         (lay-res (xa-fs-layout-leaves prepped leaves isa leaf-align priv-m 0 0 nil nil))
-         (enc (xa-fs-encode-authoritative-ro (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym ro-pack need-flat)))
-    (list prepped has-oob (nth 1 lay-res) enc)))
+         (lay-res (xa-fs-layout-leaves prepped leaves-be isa leaf-align priv-be 0 0 nil nil))
+         (enc (xa-fs-encode-authoritative-ext (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym ro-pack ext-c-set need-flat)))
+    (list prepped has-oob (nth 1 lay-res) enc (xa-air-mod-funcs lmod-be) leaves-be)))
 
 ;; Assemble all requested output `(path . bytes)` pairs before any file is written.
-(def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack)
+(def- xa-fs-build-outputs (cfg structs leaves lfuncs leaves-be prepped has-oob lay enc ro-pack ext-recs ext-c-set)
   (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2))
          (out-obj (vec-ref cfg 4)) (out-elf (vec-ref cfg 5)) (out-bin (vec-ref cfg 6))
          (emit-hdr (vec-ref cfg 7)) (emit-sym (vec-ref cfg 8)) (emit-mir (vec-ref cfg 9))
          (sec-name (vec-ref cfg 10)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
-         (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc)) (flat-bytes (nth 4 enc))
+         (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc))
+         (flat-bytes (nth 4 enc)) (used-extcs (nth 5 enc))
          (hidden-p (vec-ref cfg 24))
          (size-t-p (vec-ref cfg 28))
          (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
-                      (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
+                      (xa-fs-build-macho-obj-ext td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
                         (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs lay hidden-p nil)
-                        leaf-align (vec-ref cfg 22) (vec-ref cfg 23) ro-pack)
+                        leaf-align (vec-ref cfg 22) (vec-ref cfg 23) ro-pack used-extcs)
                       nil))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
          (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p)) outs) outs))
-         (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
+         (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa td prepped leaves-be lfuncs ext-recs)) outs) outs))
          (outs (if want-sym
                  (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
                         (flat-sha (if (stringp out-bin) (xa-xif-sha256-hex flat-bytes) nil)))
@@ -2234,7 +2212,7 @@
          (outs (if (stringp out-obj)
                  (cons (cons out-obj
                          (if (stringp macho-obj) macho-obj
-                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align hidden-p ro-pack)))
+                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align hidden-p ro-pack ext-c-set used-extcs)))
                        outs) outs))
          (outs (if (stringp out-elf)
                  (let* ((eoff (xa-fs-find-entry-off (vec-ref cfg 21) lay))
@@ -2579,26 +2557,31 @@
          (sym-pfx (vec-ref cfg 11)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26)) (allow-crc32 (vec-ref cfg 27))
+         (allow-extc (vec-ref cfg 29))
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
          (forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)))
+         (extc-info (xa-air-rt-s-collect-extc forms allow-extc allow-fp))
+         (ext-recs (nth 0 extc-info))
+         (ext-c-set (xa-fs-extc-csym-set ext-recs (map)))
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp nil nil))
          (structs (car meta))
          (leaves (cdr meta))
          (_nonempty (if (pairp leaves) t (error "freestanding: module contains zero leaf definitions")))
          (_sval (xa-fs-validate-leaf-syms leaves trap-mode trap-sym (map)))
+         (_eval (xa-fs-validate-extc-syms ext-recs leaves trap-mode trap-sym))
          (ro-raw (nth 0 (xa-air-rt-s-collect-rodata forms)))
          (ro-pack (xa-fs-pack-rodata ro-raw))
-         (routines (xa-air-rt-s-expand-mod-opts forms (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil))))
+         (routines (xa-air-rt-s-expand-mod-ext forms (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil)) allow-extc allow-fp))
          (m0 (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa)))
          (lmod (xa-fs-opt-lmod m0 o2-p opt-size is-x64 is-wasm))
          (vr (xa-air-verify-mod-opts lmod t))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
-         (priv-m (xa-fs-audit-lmod lmod isa (xa-air-sroa-defs-dsts leaves (map)) (nth 3 ro-pack) allow-priv allow-fp allow-crc32))
+         (priv-m (xa-fs-audit-lmod lmod isa (xa-air-sroa-defs-dsts leaves (map)) (nth 3 ro-pack) ext-c-set allow-priv allow-fp allow-crc32))
          (outs (if is-wasm
                  (xa-fs-build-wasm-outputs cfg structs leaves
-                   (xa-fs-wasm-compile-mod lmod leaves ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp))
-                 (let ((be (xa-fs-compile-backend lmod leaves priv-m cfg ro-pack)))
-                   (xa-fs-build-outputs cfg structs leaves (xa-air-mod-funcs lmod) (nth 0 be) (nth 1 be) (nth 2 be) (nth 3 be) ro-pack))))
+                   (xa-fs-wasm-compile-mod-ext lmod leaves ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp ext-recs))
+                 (let ((be (xa-fs-compile-backend lmod leaves priv-m cfg ro-pack ext-recs ext-c-set)))
+                   (xa-fs-build-outputs cfg structs leaves (nth 4 be) (nth 5 be) (nth 0 be) (nth 1 be) (nth 2 be) (nth 3 be) ro-pack ext-recs ext-c-set))))
          (staged (xa-fs-stage-files outs (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
          (_pub (xa-fs-publish-staged staged)))
     0))
