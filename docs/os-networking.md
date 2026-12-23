@@ -24,7 +24,7 @@ AlienOS networking is a capability-enforced, zero-ambient-authority stack spanni
 ```sh
 export PATH="$PWD/build:$PATH"
 make verify-aliennet                                                       # Lean 4.36.0 proofs & MIR gates
-build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln --require-kvm  # Fail-closed SMP + VirtIO-Net KVM checks
+build/alien-run --lib-dir lib tests/os/run_os_smp_net_test.aln --require-kvm  # Fail-closed SMP + VirtIO-Net KVM checks
 make test-os-uk-web                                                        # Typed Alien-S web unikernel probe
 ```
 

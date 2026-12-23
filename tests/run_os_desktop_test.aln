@@ -2578,7 +2578,7 @@
          "disp: deep ring O(1)-stack, 2^30x2^30 viewport-wrap & stride refusal, ring-depth overflow, and worklist destroy" t)))
 
 ;; Hardware EV-L sequencer/watermark/resync/loss and Section 4.2 hardware lock-order/CAS cases
-;; now run live in tests/run_os_desktop_hw_test.aln (Track osh-6-hw-wiring, wired into make test-os-desktop).
+;; now run live in tests/os/run_os_desktop_hw_test.aln (Track osh-6-hw-wiring, wired into make test-os-desktop).
 (def- print-skips () -> bool !io t)
 
 ;; CLI entry point.

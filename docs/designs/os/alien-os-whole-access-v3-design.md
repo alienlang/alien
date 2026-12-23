@@ -17,7 +17,7 @@ Whole-OS V2 (`AOSW2`, `lib/os_whole_access.aln#L1-L1097`) composed seven AlienOS
 - **AlienKey Vault V2 Portability, COSE Hardware Unlock, UV=1 Passkeys & `AOSVLTSYNC1` Sync** ([`lib/os_vault_v2_access.aln`](../../../lib/os_vault_v2_access.aln), 218 LOC, zero imports; proved in `bench/verify/vault/OsVaultV2Safety.lean`).
 - **Desktop Shell V2 Clipboard (`SYSTGT-CLIPBOARD = 8`), `TC-STORE` App Store (`dom 64..99`) & `MediaSlotState`** ([`lib/os_ui_v2_sm.aln`](../../../lib/os_ui_v2_sm.aln), 451 LOC, zero imports; proved in `OsUiV2SmSafety.lean`).
 
-Whole-OS V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar composition layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves cross-subsystem theorems `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via a zero-crypto shard `lib/os_whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds a live Capstone KVM `AOSW3` audit test (`tests/run_os_capstone_aosw3_test.aln`).
+Whole-OS V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar composition layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves cross-subsystem theorems `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via a zero-crypto shard `lib/os_whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds a live Capstone KVM `AOSW3` audit test (`tests/os/run_os_capstone_aosw3_test.aln`).
 
 ### Hard Non-Negotiable Boundaries
 
@@ -253,7 +253,7 @@ All 11 roots reside in `lib/os_whole_access.aln`, use only the `alien-lean` scal
 
 ## 5. Formal Safety Proof Plan (`bench/verify/whole_v3/OsWholeSystemSafetyV3.lean`)
 
-- **Extraction pipeline:** `tests/run_os_whole_proof_test.aln` (invoked by `make verify-os-whole-access`) runs `build/alien-lean` directly on `lib/os_whole_access.aln` to emit `bench/verify/os/OsWholeSystemExtracted.lean` covering all 44 roots (`1..20` V1, `21..33` V2, `34..44` V3) and transitive callees across all 11 kernels.
+- **Extraction pipeline:** `tests/os/run_os_whole_proof_test.aln` (invoked by `make verify-os-whole-access`) runs `build/alien-lean` directly on `lib/os_whole_access.aln` to emit `bench/verify/os/OsWholeSystemExtracted.lean` covering all 44 roots (`1..20` V1, `21..33` V2, `34..44` V3) and transitive callees across all 11 kernels.
   - **Wave 1 extraction gate (`T-V3-EXTRACT`):** Verifies zero symbol collisions across all 11 kernels, zero `fxshl` or recursive helpers in extracted roots, exact arity & exported-symbol checks for Roots `34..44`, and clean builds of all **five** Lean files (`OsWholeSystemExtracted.lean`, V1 `OsWholeSystemSafety.lean`, V2 `OsWholeSystemSafetyV2.lean`, V3 `OsWholeSystemSafetyV3.lean`, and `AlienOsWholeSystemCert.lean`) under Lean `4.36.0` `Init`-only `-DwarningAsError=true`, `0 sorry`, `0` user axioms, and default `maxHeartbeats`.
 - **Non-tautological `W5-V3` bridge & mask-algebra lemmas:**
   - 11 `rfl` bridge lemmas binding each extracted V3 `_typed` root.
@@ -324,7 +324,7 @@ Matches `tools/os_whole_audit.aln#L322` (`(aosw1 ...)` and `(aosw2 ...)`):
     5. `anchor:<mode>,<lowercase_64hex_or_empty>;`
   - `aosw3_digest = sha256("AOSW3:" || aosw2_digest || ":" || canonical-v3-spec)` via builtin `sha256` (zero crypto imports). Tested for permutation invariance (reordered `tcp-srv-cap` / `clipboard-doms` / `store-doms` yield identical `aosw3_digest`) and single-field sensitivity (flipping any V3 field changes `aosw3_digest`). Stripping V3 top-level sections and relabeling `(aosw2 (version 2) ...)` is rejected both by `--require-v3` and by `AOSWS1` digest binding.
 
-### 6.2 Live Capstone KVM Boot + `AOSW3` Policy Audit Gate (`tests/run_os_capstone_aosw3_test.aln`)
+### 6.2 Live Capstone KVM Boot + `AOSW3` Policy Audit Gate (`tests/os/run_os_capstone_aosw3_test.aln`)
 
 - **Honest scope statement:** Boots the real 4-vCPU KVM Capstone `unified.elf` V2.1 (`--tpm-file`, pinned deterministic TPM state file) to capture live Stage-1 -> init -> blk/files/display/nic + KeystoreCap + `AOSKBLK1` + cold-reboot SVN/OID/anchor provenance, hashes the live V2.1 TPM anchor transcript to bind `boot-anchor.aoshf-agg1-digest` (mode `2`) to that exact KVM boot, and combines it with declared V3 IPv6/TCP-Srv/Vault-V2/UI-V2 policy rows in a canonical `(aosw3 (version 3) ...)` manifest (explicitly labeled as live-KVM-boot-provenance + static-V3-policy audit).
 - **KVM availability policy:** If `/dev/kvm` is absent or inaccessible without `--require-kvm`, prints `[SKIP] run_os_capstone_aosw3_test: /dev/kvm not available` and still runs the complete offline `AOSW3` positive + hostile mutation matrix; with `--require-kvm`, fails closed with non-zero exit if `/dev/kvm` cannot open RW.

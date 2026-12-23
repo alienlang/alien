@@ -18,7 +18,7 @@ A bootable multi-vCPU AlienOS kernel and its rootless VMM: INIT-SIPI-SIPI bring-
 ```sh
 # 69/69 checks, 0 skips (MIR gate + 41 tamper/fake-verifier sets, 35 malformed kernels before KVM, CLI/77/script guards,
 # exact AC/DF + UMIP witnesses, --nosmap/--noumip CPUID-gate negatives, VirtIO/IO-port/NMI/shootdown/wire suites)
-PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln --require-kvm
+PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/os/run_os_smp_net_test.aln --require-kvm
 WORK=$(mktemp -d) && build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
 # pinned benchmark on CPUs BASE..BASE+3 (SMP_NET_CPU_BASE defaults to 16)

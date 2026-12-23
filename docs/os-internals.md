@@ -273,7 +273,7 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 - `examples/alien_os/os_shell.aln` adds `apps` and `run <app> [args]`, executing compact built-in capability-checked `app-cat`, `app-pipe`, and `app-monitor` apps directly over `os_kernel` + `os_vfs` with loader-derived capabilities (while `os_apps.aln` + `os_app_driver.aln` remain the full Tier 1 App SDK conformance driver tested in `test_os_apps.aln`).
   - Also adds `(os-exec-cmd-fx st line) -> #(st output effects)`, returning structured effects for every command (`crash` -> `crash_domain`, `write` -> `vfs_write`, `reset` -> `reboot`, `run` forwards app effects). `os-exec-cmd` is unchanged.
 - `os_wasm.aln` keeps its JSON snapshot ABI (`run` executes inside `os_step_json`), rejects null output pointers with nonzero capacity (`-1`), preserves zero-capacity (`out-cap == 0`) size probes, and maintains 0-import determinism.
-- The browser demo includes an "SDK Apps" scenario button, and `test_os_wasm.aln` runs all three apps inside compiled Wasm. `tests/os_wasm_live_test.aln` runs 60 stateful iterations (up to 80 if needed) with reset-survival verification above the `>= 60,000` forced-GC stress floor.
+- The browser demo includes an "SDK Apps" scenario button, and `test_os_wasm.aln` runs all three apps inside compiled Wasm. `tests/os/os_wasm_live_test.aln` runs 60 stateful iterations (up to 80 if needed) with reset-survival verification above the `>= 60,000` forced-GC stress floor.
 
 ---
 
@@ -285,11 +285,11 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 - **`lib/os_ref.aln`, `os_ref_index.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`:** ~700, ~350, ~500, ~500
 - **`lib/os_service.aln`, `lib/os_host.aln`:** ~450, ~250
 - **`examples/alien_os/os_app_driver.aln`, `os_apps.aln`:** ~450, ~200
-- **`tests/os_app_api_test.aln`:** ~700
+- **`tests/os/os_app_api_test.aln`:** ~700
 
 Verification gates:
 
-- **`tests/os_app_api_test.aln`**: reference driver, scheduler registry and forgery rejection, service ABI (pre/post-commit and reboot replay), host adapter over a scoped temp dir, and the demo driver via a child run of `examples/alien_os/test_os_apps.aln`.
+- **`tests/os/os_app_api_test.aln`**: reference driver, scheduler registry and forgery rejection, service ABI (pre/post-commit and reboot replay), host adapter over a scoped temp dir, and the demo driver via a child run of `examples/alien_os/test_os_apps.aln`.
   - Covers positive/negative cases for derive widening (rights and prefix), one-shot delegation/consumption, traversal, RO denial, CAS, quotas, immutable prefixes, direct and staged use-after-move, slot/object/generation revocation, lifecycle, `framed_ro`, snapshot auth, 52-bit limits, and `--caps none`.
   - Section 1.4 regressions (each fails on a kernel without the rule):
     - `test-sdk-borrowed-k-strip`, `test-sdk-borrowed-k-oneshot-strip`, `test-sdk-oneshot-stat-rights`, `test-sdk-malformed-programs` and `test-host-fault-boundary` for the SDK and host rules.
@@ -297,9 +297,9 @@ Verification gates:
     - `test-sdk-frame-hog`: a grantless Tier 1 app in `sandbox` stops at `128 ERR_LIMIT`.
     - `test-foreign-frame-nondisclosure`: uniform `ERR_PERM` for strangers and successor instances across every generation and frame state, `ERR_MOVED` for former owner instances only up to the last generation they held.
     - `test-reservation-cap`: the 33rd pending reservation fails while other senders still reserve.
-- **`tests/os_ref_index_diff.aln`**: 0 diffs between the indexed kernel and the scan-based reference of section 6.3 and 9.3 rules, plus a scripted lockstep probe of every rule on indexed and unindexed states.
+- **`tests/os/os_ref_index_diff.aln`**: 0 diffs between the indexed kernel and the scan-based reference of section 6.3 and 9.3 rules, plus a scripted lockstep probe of every rule on indexed and unindexed states.
 - **Additional suites & lints**:
-  - Runtime & Wasm: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os_wasm_live_test.aln` (60-iteration GC-pressure stress).
+  - Runtime & Wasm: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os/os_wasm_live_test.aln` (60-iteration GC-pressure stress).
   - Formal & hygiene: `tests/run_os_formal_test.aln` (38/38 headline invariants, `0 sorry`, 344 source anchors for T19..T38; see [`docs/os-formal.md`](os-formal.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
 
 ---
