@@ -321,6 +321,16 @@
                "string-eq-at" "bytes-span-eq" "string-compare" "bytes-compare" "member" "assoc"
                "starts-with" "ends-with")))
 
+;; True only for the exact 9-arg ELF64 stack-depth VerifyOpts copy-with-field form in lib/stack_depth.aln
+;; (unrelated to lib/x509_verify.aln's 7-arg X.509 VerifyOpts whose 7th slot is allow-sha1-leaf).
+(def- stack-depth-verifyopts-p ((p str) (fnm str) (x any)) -> bool
+  (and (equal p "lib/stack_depth.aln")
+       (equal fnm "verifyopts-with-trust-alien-rt")
+       (equal x '(make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o)
+                   (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o)
+                   (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o)
+                   (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))))
+
 ;; Detect known comparisons and unqualified legacy calls, rather than flagging bare field names.
 (def- form-rule ((p str) (fnm str) (x any) (security bool) (aliases Aliases)) -> (? str)
   (let* ((op0 (name (car x)))
@@ -329,6 +339,7 @@
          (cargs (if ho (cdr (cdr x)) (cdr x))))
     (cond
       ((and (equal op "make-verifyopts") (not (null (arg x 7)))
+            (not (stack-depth-verifyopts-p p fnm x))
             (not (and (equal p "lib/x509_verify.aln")
                       (or (equal (arg x 7) '(verifyopts-allow-sha1-leaf o))
                           (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg x 7) 'allow)))))) "sha1-default")
@@ -658,6 +669,19 @@
          (null (scan auth "(let ((a (hmac-sha256 secret msg))) (let ((a 0)) (= a 0)))"))
          (equal (scan tls "(make-tlsclientcfg sni pin pem t suites alpn nil \"\" 'none groups t)") "<top>: tls-default (make-tlsclientcfg)")
          (equal (scan "lib/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
+         (null (scan "lib/stack_depth.aln"
+                 "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))"))
+         (equal (scan "lib/stack_depth.aln" "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts time nil nil nil 10 1024 t))")
+                "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
+         (equal (scan "lib/stack_depth.aln"
+                  "(def verifyopts-with-trust-alien-rt (o v) (x509/make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
+                "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
+         (equal (scan "lib/stack_depth.aln"
+                  "(def other-fn (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
+                "other-fn: sha1-default (make-verifyopts)")
+         (equal (scan "lib/x509_verify.aln"
+                  "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
+                "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
          (equal (scan "lib/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
          (equal (scan auth "(def broken (") "reader-error")
          (equal (scan auth "(bytes-span-eq hmac-tag 0 got)") "<top>: non-ct-compare (bytes-span-eq)")
