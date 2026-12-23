@@ -1348,6 +1348,7 @@
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
          (_nhr-harden-check (xa-be-x64-nhr-harden-selftest))
+         (_nogc-union-check (xa-be-x64-nogc-union-selftest))
          (_dss-nhr-check (xa-be-x64-dss-nhr-selftest))
          (_vsib-check (xa-be-x64-vsib-selftest))
          (_raw-mv-peep-check (xa-be-x64-raw-mv-peep-selftest))
