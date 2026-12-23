@@ -357,12 +357,12 @@ export class OpfsAdapter {
     }
     if (toRemove.length > 0) this.invalidateSpaceSample();
   }
+  // Wasm op 20 packs each 10-field edition summary (JS Number or bigint fields) into its 12-byte plan struct.
   _edSums(eds) {
     return eds.map((e) => [
-      BigInt(e.stateId), BigInt(e.rec?.mode ?? 0), BigInt(e.rec?.cls ?? 0), BigInt(e.gate?.ok ? 1 : 0),
-      BigInt(e.gate?.mode ?? 0), BigInt(e.gate?.cls ?? 0), BigInt(e.gate?.alreadyDestroying ? 1 : 0),
-      BigInt((e.destRv?.kind === 'ok' ? 1 : 0) | (e.stbValid ? 2 : 0) | (e.stbInvalidPresent ? 4 : 0)),
-      BigInt(e.destroyRec?.mode ?? 0), BigInt(e.destroyRec?.cls ?? 0),
+      e.stateId, e.rec?.mode ?? 0, e.rec?.cls ?? 0, e.gate?.ok ? 1 : 0, e.gate?.mode ?? 0, e.gate?.cls ?? 0,
+      e.gate?.alreadyDestroying ? 1 : 0, (e.destRv?.kind === 'ok' ? 1 : 0) | (e.stbValid ? 2 : 0)
+        | (e.stbInvalidPresent ? 4 : 0), e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0,
     ]);
   }
   async removeGarbageEdition(nd, ed) { await rmEdDir(this, nd, ed, null); }
@@ -376,11 +376,11 @@ export class OpfsAdapter {
   }
   // Execute a Pure-Alien Wasm32 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE).
   async _execPlan(op, nd, eds, encName) {
-    const [errB, acts] = C.wcCtl(20, [BigInt(op), BigInt(this._durabilityClass & 0xff), this._edSums(eds)]) ?? [6n, []];
+    const [errB, acts] = C.wcCtl(20, [op, this._durabilityClass & 0xff, this._edSums(eds)]) ?? [6n, []];
     const err = Number(errB); if (err) throw dbErr(PLAN_ERRS[err] || 'persist-failed', `lifecycle ${op} (${err})`);
     let selected = -1;
-    for (const [actB, idxB, a0B, a1B] of acts) {
-      const act = Number(actB), idx = Number(idxB), a0 = Number(a0B), a1 = Number(a1B), ed = eds[idx];
+    for (const [act, idx, a0, a1] of acts) { // Wasm op 20 emits each action field as a JS Number (MvU32)
+      const ed = eds[idx];
       if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: Boolean(a0) });
       else if (act === 2) { try { await this.removeGarbageEdition(nd, ed); } catch (e) { if (!a0) throw e; } }
       else if (act === 3) await rmEntry(ed.edDir, META_FILES[a0], `rm ${META_FILES[a0]}`);
@@ -408,9 +408,9 @@ export class OpfsAdapter {
     return { encName, nd, eds, garb: eds.filter((e) => e.stateId === 5) };
   }
   _preflight(op, list, msgOp) {
-    const dc = BigInt(this._durabilityClass & 0xff); let def = 0;
+    const dc = this._durabilityClass & 0xff; let def = 0;
     for (let i = 0; i < list.length; i += 4096) {
-      const e = Number((C.wcCtl(20, [BigInt(op), dc, this._edSums(list.slice(i, i + 4096))]) ?? [6n])[0]);
+      const e = Number((C.wcCtl(20, [op, dc, this._edSums(list.slice(i, i + 4096))]) ?? [6n])[0]);
       if (!e) continue;
       if (op === 4 ? e === 1 : e === 5) { def = e; continue; }
       throw dbErr(PLAN_ERRS[e] || 'persist-failed', `lifecycle ${msgOp} (${e})`);

@@ -132,13 +132,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 2): pre-MvRec or trapping codecs fail closed here, never at first use.
+  // Op 0 ABI probe ([] -> MvU32 3): older (v1/v2) or trapping codecs fail closed here, never at first use.
   let r = -1, ok = false;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = r === 5 ? wcU8(w, outPtr, 5) : null;
-    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 2;
+    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 3;
   } catch { ok = false; }
   if (!ok) { teardownWc(w); throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`); }
   return w;
@@ -235,9 +235,10 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, scWipe, needSc = 0) {
 const wcCtlBuf = (op, buf, bLen, needOut, scWipe, needSc = 0) => wcCall((w) => wcWithBuf(w, bLen, (p, cap, st) => {
   wcU8(w, p, bLen).set(buf.subarray(0, bLen)); return wcCtlExec(w, op, p, cap, st, bLen, needOut, scWipe, needSc);
 }, WC_CTL_IN_CAP));
-export function wcCtl(op, args) {
+export function wcCtl(op, args, lim = ADMQ_MAX_BYTES - 20) {
+  const maxB = ADMQ_MAX_BYTES - 20, cap = Number.isFinite(lim) && lim > 0 ? Math.min(lim, maxB) : maxB;
   const nEd = op === 20 && Array.isArray(args[2]) ? args[2].length : 0, needSc = nEd > 5000 ? nEd * 40 + 64 : 0;
-  const sr = mvSer(needSc ? [...args.slice(0, 3), BigInt(needSc)] : args, ADMQ_MAX_BYTES - 20);
+  const sr = mvSer(needSc ? [...args.slice(0, 3), needSc] : args, cap);
   const cols = op === 30 && Array.isArray(args[6]) ? args[6].length : 0;
   const needOut = op === 30 ? Math.min(ADMQ_MAX_BYTES, sr.bLen + 32 * (cols + 1) + 64)
     : op === 32 || op === 17 ? Math.min(ADMQ_MAX_BYTES, sr.bLen + 2048)
@@ -245,7 +246,15 @@ export function wcCtl(op, args) {
   const scWipe = nEd ? Math.min(needSc || WC_SC_CAP, nEd * 36 + 64) : (WC_SC_WIPE[op] ?? 0);
   try { return wcCtlBuf(op, sr.buf, sr.bLen, needOut, scWipe, needSc); } finally { serFree(sr); }
 }
-const wcErrStr = (k, c) => wcCtl(1, [BigInt(k), BigInt(c)]) ?? 'protocol-error';
+// wcCtl over caller SDK values: serializer input rejects yield null (callers raise their own code); Wasm checks types.
+// Inputs cap at 64 KiB (schema 30 / query 32) or 4 KiB, so oversized values fail in O(1) and never grow Wasm memory.
+export function wcCtlIn(op, args) {
+  try { return wcCtl(op, args, op === 30 || op === 32 ? 65536 : 4096); } catch (e) {
+    if (e?.code === 'bad-argument' || (e?.code === 'protocol-error' && e.status)) return null;
+    throw e;
+  }
+}
+const wcErrStr = (k, c) => wcCtl(1, [k, c]) ?? 'protocol-error';
 const throwProtoErr = (c) => {
   const k = c >= 1 && c <= 16 ? c : 16; throw dbErr('protocol-error', getWc() ? wcErrStr(1, k) : `admp: (${k})`, k);
 };
@@ -510,35 +519,28 @@ export const parseLogSeq = (f) => (requireWc(), chkS(f, 32) ? wcCtl(8, [f]) : nu
 export const segKindFromName = (f) => (requireWc(), chkS(f, 64) ? Number(wcCtl(9, [0n, f, 0n])) : 0);
 export const segKindFromAdms = (b, fb = 0) => (
   (requireWc(), !(b instanceof Uint8Array) || b.byteLength < 9 || !isI32(fb))
-    ? fb : Number(wcCtl(9, [1n, b.subarray(0, 9), BigInt(fb)]))
+    ? fb : Number(wcCtl(9, [1n, b.subarray(0, 9), fb]))
 );
 export function checkAdmlFrame(fb, expLsn = null) {
   requireWc();
   if (!(fb instanceof Uint8Array) || fb.byteLength < 24 || !isI31(fb.byteLength))
     throw dbErr('protocol-error', 'short');
-  const expB = expLsn === null ? null : typeof expLsn === 'bigint' ? assertU60(expLsn, 'expLsn')
-    : Number.isSafeInteger(expLsn) && expLsn >= 0 ? BigInt(expLsn) : undefined;
-  if (expB === undefined) throw dbErr('bad-argument', 'expLsn');
-  const r = wcCtl(10, [fb.subarray(0, 24), BigInt(fb.byteLength), expB]);
+  // Wasm op 10 takes expLsn as null, a u60 bigint, or a non-negative safe-integer Number (else MvNull).
+  const r = wcCtlIn(10, [fb.subarray(0, 24), fb.byteLength, expLsn]);
+  if (r === null) throw dbErr('bad-argument', 'expLsn');
   if (!r || typeof r !== 'object') throw dbErr('protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
   return r;
 }
+// Wasm op 11 checks byte Number mode/cls, edId/encName/bootId (<= 16/240/128 B), and ADMK/ADMT u60 heapBudget >= 1.
 function encRec(kind, r) {
-  const bad = () => { throw dbErr('bad-argument', 'invalid record'); };
-  requireWc(); if (!r || typeof r !== 'object') bad();
-  const b0 = kind === 3 ? (r.bootKnown ? 1 : 0) : r.mode, cls = kind === 3 ? 0 : r.cls;
-  const hb = kind <= 1 ? r.heapBudget : 0n, bid = kind === 3 ? (r.bootId ?? '') : '';
-  if (!isByte(b0) || !isByte(cls) || !isWellFormedStr(r.edId, 16) || !isWellFormedStr(r.encName, 240)
-      || !isWellFormedStr(bid, 128) || (kind <= 1 && (!isU60(hb) || hb < 1n))) bad();
-  const out = wcCtl(11, [BigInt(kind), BigInt(b0), BigInt(cls), hb, r.edId, r.encName, bid]);
-  if (!(out instanceof Uint8Array)) bad(); return out;
+  requireWc(); const k3 = kind === 3;
+  const out = !r || typeof r !== 'object' ? null : wcCtlIn(11, [kind, k3 ? (r.bootKnown ? 1 : 0) : r.mode,
+    k3 ? 0 : r.cls, kind <= 1 ? r.heapBudget : 0n, r.edId, r.encName, k3 ? (r.bootId ?? '') : '']);
+  if (!(out instanceof Uint8Array)) throw dbErr('bad-argument', 'invalid record'); return out;
 }
-function decRec(kind, raw, expEd, expName) {
-  requireWc();
-  if (!(raw instanceof Uint8Array) || raw.byteLength > 404 || !isWellFormedStr(expEd, 16)
-      || !isWellFormedStr(expName, 240)) return null;
-  return wcCtl(12, [BigInt(kind), raw, expEd, expName]) ?? null;
-}
+// Wasm op 12 answers MvNull unless edId/encName are strings of <= 16/240 UTF-8 bytes.
+const decRec = (kind, raw, expEd, expName) => (requireWc(), raw instanceof Uint8Array && raw.byteLength <= 404
+  ? wcCtlIn(12, [kind, raw, expEd, expName]) ?? null : null);
 export const admkEncode = (r) => encRec(0, r), admkDecode = (b, e, n) => decRec(0, b, e, n);
 export const admtEncode = (r) => encRec(1, r), admtDecode = (b, e, n) => decRec(1, b, e, n);
 export const admdEncode = (r) => encRec(2, r), admdDecode = (b, e, n) => decRec(2, b, e, n);
@@ -585,13 +587,10 @@ export function inspectEditionWasm(expEd, expName, aCls, sCls, m) {
   if (!isWellFormedStr(expEd, 16) || !isWellFormedStr(expName, 240))
     throw dbErr('bad-argument', 'edition/name len');
   // Wasm op 19 enforces exact record/slot/log-head span lengths; JS only forwards bounded 'ok' payloads.
-  const rvB = (r) => {
-    const b = r?.kind === 'ok' ? r.bytes : null;
-    return b instanceof Uint8Array && b.byteLength <= ADMN_SLOT_BYTES ? b : null;
-  };
   let fl = log1Stat?.kind === 'size' ? 256 : 0;
-  [destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv, log1HeadRv].forEach((r, i) => {
-    if (r?.kind === 'unreadable') fl |= 1 << i;
+  const rvB = [destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv, log1HeadRv].map((r, i) => {
+    const k = r?.kind, b = k === 'ok' ? r.bytes : null; if (k === 'unreadable') fl |= 1 << i;
+    return b instanceof Uint8Array && b.byteLength <= ADMN_SLOT_BYTES ? b : null;
   });
   let fArg = filesLv?.kind === 'ok' ? filesLv.files : null;
   if (Array.isArray(fArg) && fArg.length > 4096) {
@@ -599,11 +598,8 @@ export function inspectEditionWasm(expEd, expName, aCls, sCls, m) {
     for (let i = 0; i < fArg.length && !hit; i += 4096) hit = wcCtl(5, [9n, fArg.slice(i, i + 4096)]) === true;
     fArg = hit ? ['log-2.adml'] : [];
   }
-  const r = wcCtl(19, [
-    expEd, expName, BigInt(aCls & 0xff), BigInt(sCls & 0xff), BigInt(fl >>> 0),
-    log1Stat?.kind === 'size' ? BigInt(log1Stat.size) : 0n,
-    rvB(destRv), rvB(creRv), rvB(stbRv), rvB(slot0Rv), rvB(slot1Rv), rvB(log1HeadRv), fArg,
-  ]);
+  const r = wcCtl(19, [expEd, expName, aCls & 0xff, sCls & 0xff, fl, log1Stat?.kind === 'size' ? log1Stat.size : 0,
+    ...rvB.slice(0, 5), rvB[7], fArg]);
   if (!r) throw dbErr('persist-failed', 'inspect edition');
   return r;
 }
@@ -616,13 +612,12 @@ export const planSealLogWindow = (hasN, curE, nxtF, durF) => {
   if (!r) throw dbErr('database-corrupt', 'seal window');
   return r;
 };
+// Wasm ops 21/25 require i32 Numbers (and bigint heap budgets for op 21); op 21 answers MvNull on bad input.
 export const planOpenPolicy = (fl, dm, dc, ac, sm = 0, sc = 0, rh = 0n, sh = 0n) => {
-  if (![fl, dm, dc, ac, sm, sc].every(isI32) || typeof rh !== 'bigint' || typeof sh !== 'bigint')
-    throw dbErr('bad-argument', 'planOpenPolicy');
-  return Number(wcCtl(21, [BigInt(fl), BigInt(dm), BigInt(dc), BigInt(ac), BigInt(sm), BigInt(sc), rh, sh]));
+  const r = wcCtlIn(21, [fl, dm, dc, ac, sm, sc, rh, sh]);
+  if (r == null) throw dbErr('bad-argument', 'planOpenPolicy'); return Number(r);
 };
-export const checkCkptChunk = (o, c, t, e, mx, d) => (![o, c, t, e, mx].every(isI32) ? -1
-  : Number(wcCtl(25, [BigInt(o), BigInt(c), BigInt(t), BigInt(e), BigInt(mx), Boolean(d)])));
+export const checkCkptChunk = (o, c, t, e, mx, d) => Number(wcCtlIn(25, [o, c, t, e, mx, Boolean(d)]) ?? -1);
 export function checkAdmission(u, mx, rsv, bud, nd, s2 = false) {
   requireWc();
   if (!s2 && (typeof mx !== 'number' || Number.isNaN(mx) || !Number.isSafeInteger(u) || u < 0 || u >= mx)) return -1;
@@ -630,7 +625,7 @@ export function checkAdmission(u, mx, rsv, bud, nd, s2 = false) {
   if (typeof bud !== 'number' || Number.isNaN(bud) || bud < 0) return -2;
   const effU = Math.min(u, 0x7fffffff), effMx = mx === Infinity || mx > 0x7fffffff ? 0x7fffffff : (mx | 0);
   const u60 = (x) => (x === Infinity || x >= 0x1000000000000000 ? U60_MAX : BigInt(Math.trunc(x)));
-  return Number(wcCtl(26, [BigInt(effU), BigInt(effMx), u60(rsv), u60(bud), u60(nd), Boolean(s2)]));
+  return Number(wcCtl(26, [effU, effMx, u60(rsv), u60(bud), u60(nd), Boolean(s2)]));
 }
 export function clampFreeSpace(q, u, w = 0n) {
   requireWc();
@@ -639,12 +634,10 @@ export function clampFreeSpace(q, u, w = 0n) {
   const a = q <= U60_MAX && u <= U60_MAX ? [q, u] : [d <= 0n ? 0n : d > U60_MAX ? U60_MAX : d, 0n];
   return wcCall((c) => c.e.adm_web_clamp_free(a[0], a[1], wC));
 }
+// Wasm op 36 resolves role (0/1 bigint or Number) and default/explicit directions (any non-1/2 is invalid).
 export function checkSyncPolicy(dbS, reqS, role, inD, outD) {
-  const rn = typeof role === 'bigint' ? (role === 0n ? 0 : role === 1n ? 1 : -1) : (isI32(role) ? role : -1);
-  if (rn !== 0 && rn !== 1) return { ok: false, rc: -1 };
-  const tri = typeof reqS === 'boolean' ? (reqS ? 2 : 1) : 0;
-  const encD = (x) => (x == null ? 2 : (x === 1 ? 5 : x === 2 ? 6 : 15));
-  const r = wcCtlI(7, (dbS ? 1 : 0) | (tri << 1) | (rn << 3), encD(inD) | (encD(outD) << 4));
+  const d = (x) => (x == null ? null : x === 1 || x === 2 ? x : 0), rq = typeof reqS === 'boolean' ? reqS : null;
+  const r = Number(wcCtlIn(36, [Boolean(dbS), rq, role, d(inD), d(outD)]) ?? -1);
   return r >= 0 ? { ok: true, inDir: r & 255, outDir: r >>> 8 } : { ok: false, rc: r };
 }
 export const RPC_SPEC = [
