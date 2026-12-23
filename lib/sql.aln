@@ -799,6 +799,12 @@
   ;; Extracts text payload from a SqlValue when SqlText, else nil.
   (def- sql-text-of ((v SqlValue)) -> (? str) (match v ((SqlText s) s) (_ nil)))
 
+  ;; Compiles single-table filter conjuncts into a direct scan predicate avoiding per-row AST dispatch.
+  (def- mk-pred-env ((fconds (list (BExpr SqlValue))) (env Ctx)) -> (fn ((vec SqlValue)) bool)
+    (make-scan-pred-ex fconds sql-text-of null-p agg-num-fast cmp-true-slow
+                       (lambda ((e (BExpr SqlValue)) (r (vec SqlValue))) -> bool (ev-true e r env))
+                       (lambda ((r (vec SqlValue))) -> bool (all-true fconds r env))))
+
   ;; Rows produced by a source (fuses SrcFilter over SrcTable into a single-pass filtered block scan).
   (def- src-rows ((s (Src SqlValue)) (env Ctx)) -> (list (vec SqlValue))
     (match s
@@ -815,9 +821,7 @@
                  (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
             (if ix
               (filter-rows (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) fconds env nil)
-              (table-scan-filter vcompare tb
-                                 (make-scan-pred fconds sql-text-of null-p cmp-true-slow
-                                                 (lambda ((r (vec SqlValue))) -> bool (all-true fconds r env)))))))
+              (table-scan-filter vcompare tb (mk-pred-env fconds env)))))
          (_ (filter-rows (src-rows s0 env) fconds env nil))))
       ((SrcJoin kind l r lw rw lk rk ka conds probe) (join-rows kind l r lw rw lk rk ka conds probe env))))
 
@@ -839,10 +843,12 @@
 
   ;; True when every condition is true on row.
   (def- all-true ((cs (list (BExpr SqlValue))) (row (vec SqlValue)) (env Ctx)) -> bool
-    (cond
-      ((null cs) t)
-      ((ev-true (car cs) row env) (all-true (cdr cs) row env))
-      (t nil)))
+    (cond ((null cs) t) ((ev-true (car cs) row env) (all-true (cdr cs) row env)) (t nil)))
+
+  ;; Extracts an IntUniqIndex integer lookup key from SqlValue v under affinity ka0 (2 args -> zero rt_b_funcall).
+  (def- int-probe-key2 ((v SqlValue) (ka0 i64)) -> (values bool i64)
+    (match v ((SqlInt x) (values t (int64-v x))) ((SqlNull) (values nil 0))
+             (_ (let ((kn (int-probe-key v ka0))) (if kn (values t (int64-v kn)) (values nil 0))))))
 
   ;; Join output state: rows produced so far (reversed), output row count, and candidate pair evaluations.
   (struct Jout (rows (list (vec SqlValue))) (n i64) (scanned i64))
@@ -990,7 +996,7 @@
                           (rrows (table-rows ptb))
                           (rlen (rs-len rrows))
                           (rflat (if (and (fx> rlen 0) (fx<= rlen 16384) (list-len-gt lrows rlen))
-                                   (pvec-filter-flat rrows (lambda ((rr (vec SqlValue))) -> bool (all-true rconds rr env)) (pairp rconds))
+                                   (pvec-filter-flat rrows (mk-pred-env rconds env) (pairp rconds))
                                    (vec))))
                      (if (and (fx= kind 1) (fx>= lk-col 0) (null conds) (fx> (vec-len rflat) 0))
                        (join-int-flat-inner lrows rflat lk-col (car ka) lo hi ents (env-maxrows env) nil 0)
@@ -1243,16 +1249,14 @@
          (_ nil)))
       (_ nil)))
 
-  ;; True when a safe truly constant HAVING conjunct (no columns at any depth, no subqueries, not bare literal
-  ;; 0/FALSE) before any risky conjunct evaluates false, skipping FROM scan, GROUP BY and outputs like SQLite.
+  ;; True when a safe truly constant HAVING conjunct (no columns, subqueries, or bare literal 0/FALSE) before any
+  ;; risky conjunct evaluates false, skipping FROM scan, GROUP BY and outputs like SQLite.
   (def- having-const-false-p ((hs (list (BExpr SqlValue))) (env Ctx)) -> bool
-    (if (null hs)
-      nil
-      (let ((c (car hs)))
-        (cond
-          ((risky-p (sql-bind-ops) c) nil)
-          ((and (true-const-cond-p c) (not (lit-false-p c)) (not (ev-true c (vec) env))) t)
-          (t (having-const-false-p (cdr hs) env))))))
+    (cond
+      ((null hs) nil)
+      ((risky-p (sql-bind-ops) (car hs)) nil)
+      ((and (true-const-cond-p (car hs)) (not (lit-false-p (car hs))) (not (ev-true (car hs) (vec) env))) t)
+      (t (having-const-false-p (cdr hs) env))))
 
   ;; Rows of a SELECT core, optionally slicing by OFFSET skip and LIMIT take before projecting output columns
   ;; (used when there is no ORDER BY and either no DISTINCT or at most one output row, matching SQLite).
@@ -1268,27 +1272,35 @@
          (bind (ok src1 wh1) (eval-core-consts where src env)
            (if (and ok agg (pairp having) (having-const-false-p having env))
              nil
-             (let* ((srows (if ok (src-rows src1 env) nil))
-                    (rows (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil)))
-                    (_c (check-rows (length rows) env))
-                    (out (cond
-                           (agg
-                            (let* ((gb2 (if (null rows) gb (hoist-maybe gb env)))
-                                   (specs2 (if (null rows) specs (hoist-specs specs env nil)))
-                                   (posts0 (if (and (pairp rows) (streamable-specs-p specs2))
-                                             (stream-group-agg rows gb2 specs2 env ev ev-arith-plain vkey agg-scalar-key agg-num-fast null-p agg-num-info
-                                                               vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
-                                             (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env))
-                                                          width specs2 env nil)))
-                                   (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
-                                   (p1 (if (fx> skip 0) (drop-list posts skip) posts))
-                                   (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
-                              (if (null p2) nil (project-rows p2 (hoist-maybe outs env) env nil))))
-                           ((null rows) nil)
-                           (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
-                                     (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
-                                (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
-               (if (and dist dist-ok) (eval-dedupe out nout vkey (map) nil) out))))))))
+             (bind (fh fposts)
+                   (if (and ok agg (null wh1))
+                     (try-fused-agg src1 (ctx-schema env) gb specs (env-maxrows env)
+                                    (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
+                                    int-probe-key2 env ev ev-arith-plain vkey agg-scalar-key agg-num-fast null-p agg-num-info
+                                    vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
+                     (values nil nil))
+               (let* ((rows (if fh nil
+                              (let* ((srows (if ok (src-rows src1 env) nil))
+                                     (rs (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil))))
+                                (progn (check-rows (length rs) env) rs))))
+                      (out (cond
+                             (agg
+                              (let* ((posts0 (if fh fposts
+                                               (let ((gb2 (if (null rows) gb (hoist-maybe gb env)))
+                                                     (specs2 (if (null rows) specs (hoist-specs specs env nil))))
+                                                 (if (and (pairp rows) (streamable-specs-p specs2))
+                                                   (stream-group-agg rows gb2 specs2 env ev ev-arith-plain vkey agg-scalar-key agg-num-fast null-p agg-num-info
+                                                                     vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
+                                                   (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env)) width specs2 env nil)))))
+                                     (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
+                                     (p1 (if (fx> skip 0) (drop-list posts skip) posts))
+                                     (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
+                                (if (null p2) nil (project-rows p2 (hoist-maybe outs env) env nil))))
+                             ((null rows) nil)
+                             (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
+                                       (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
+                                  (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
+                 (if (and dist dist-ok) (eval-dedupe out nout vkey (map) nil) out)))))))))
 
   ;; Rows of a VALUES list.
   (def- values-rows ((vals (list (list (BExpr SqlValue)))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
@@ -1317,18 +1329,6 @@
              ((< x -1000000000000) -1000000000000)
              (t x))))
         (_ (fail "datatype mismatch")))))
-
-  ;; True when a core has DISTINCT set.
-  (def- core-dist-p ((c (CorePlan SqlValue))) -> bool
-    (match c
-      ((CorePlan _s _w _wh _a _g _sp _h _o _n dist _v) dist)))
-
-  ;; True when a core is a single-row aggregate with no GROUP BY, so DISTINCT is a no-op and OFFSET applies before
-  ;; computing outputs (FROM-less non-aggregate DISTINCT computes its row before OFFSET, matching SQLite).
-  (def- core-one-row-p ((c (CorePlan SqlValue))) -> bool
-    (match c
-      ((CorePlan _s _w _wh agg gb _sp _h _o _n _d vals)
-       (and (null vals) agg (null gb)))))
 
   ;; Rows of a query plan (width = its column count).
   (def- run-plan ((p (Plan SqlValue)) (env Ctx)) -> (list (vec SqlValue))
@@ -1913,19 +1913,29 @@
   ;; Public API
   ;; ---------------------------------------------------------------------------
 
-  ;; Streams statements one at a time inside an atomic catch-return boundary so tokens and ASTs stay nursery-sized.
-  (def- exec-stream ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlRun
+  ;; Streams statements one at a time inside an atomic catch-return boundary with lazy-allocated INSERT text & small-int caches.
+  (def- exec-stream ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (icache (vec SqlValue))
+                     (scache (vec str)) (vcache (vec SqlValue)) (acc (list SqlResult))) -> SqlRun
     (if (fx>= pos (len src))
       (make-sqlrun db (reverse acc))
-      (let ((one (step-one src pos mx db params)))
-        (if (step-done one)
-          (make-sqlrun (step-db one) (reverse acc))
-          (exec-stream src (step-next one) (step-mx one) (step-db one) params (cons (step-res one) acc))))))
+      (match db
+        ((SqlDb sc _s mr _md)
+         (bind (ok sc2 ch nxt0 ic-n sc-n vc-n)
+               (try-fast-insert-c src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text (SqlNull) icache scache vcache)
+           (if ok
+             (let ((ic2 (if (and (fx= (vec-len ic-n) 0) (fx< nxt0 (len src)))
+                          (make-int-cache 0 512 sql-int (vec-make 512 (SqlNull)))
+                          ic-n)))
+               (exec-stream src nxt0 mx (db-with db sc2) params ic2 sc-n vc-n (cons (no-rows ch) acc)))
+             (let ((one (step-one-slow src pos mx db params)))
+               (if (step-done one)
+                 (make-sqlrun (step-db one) (reverse acc))
+                 (exec-stream src (step-next one) (step-mx one) (step-db one) params ic-n sc-n vc-n (cons (step-res one) acc))))))))))
 
   ;; Executes a script atomically with positional parameters (?, ?N, $N): Ok with the new database and one result
   ;; per statement, or Err and no change at all.
   (def sql-exec-params ((db SqlDb) (sql str) (params (vec SqlValue))) -> (res/Result SqlRun str)
-    (catch-res (catch-return (res/Ok (exec-stream sql 0 0 db params nil)))))
+    (catch-res (catch-return (res/Ok (exec-stream sql 0 0 db params (vec) (vec) (vec) nil)))))
 
   ;; Executes a script atomically.
   (def sql-exec ((db SqlDb) (sql str)) -> (res/Result SqlRun str)
@@ -1946,26 +1956,27 @@
   ;; One executed statement: the database after it, its result, next byte offset, next param max, and done flag.
   (struct Step (db SqlDb) (res SqlResult) (next i64) (mx i64) (done bool))
 
-  ;; Lexes, parses and executes the next statement from byte offset pos (fast-paths literal INSERT INTO ... VALUES).
-  (def- step-one ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> Step
+  ;; Lexes, parses and executes the next non-fast-insert statement from byte offset pos.
+  (def- step-one-slow ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> Step
     (match db
-      ((SqlDb sc _s mr md)
-       (bind (ok sc2 ch nxt0)
-             (try-fast-insert src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text (SqlNull))
-         (if ok
-           (make-step (db-with db sc2) (no-rows ch) nxt0 mx nil)
-           (bind (toks nxt mx2) (lex-stmt src pos mx)
-             (if (fx= (tok-kind (at toks 0)) 8)
-               (make-step db (no-rows 0) nxt mx2 t)
-               (let ((p (make-ps toks src md)))
-                 (bind (st j) (p-stmt p 0)
-                   (if (or (is p j ";") (fx= (tok-kind (tk p j)) 8))
-                     (bind (db2 r) (exec-stmt st db params) (make-step db2 r nxt mx2 nil))
-                     (make-step db (no-rows 0) (perr p j) mx2 t)))))))))))
+      ((SqlDb _sc _s _mr md)
+       (bind (toks nxt mx2) (lex-stmt src pos mx)
+         (if (fx= (tok-kind (at toks 0)) 8)
+           (make-step db (no-rows 0) nxt mx2 t)
+           (let ((p (make-ps toks src md)))
+             (bind (st j) (p-stmt p 0)
+               (if (or (is p j ";") (fx= (tok-kind (tk p j)) 8))
+                 (bind (db2 r) (exec-stmt st db params) (make-step db2 r nxt mx2 nil))
+                 (make-step db (no-rows 0) (perr p j) mx2 t)))))))))
 
   ;; Catches one statement's lex, parse or execution error outside the recursive statement driver.
   (def- step-one-safe ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue))) -> (res/Result Step str)
-    (catch-res (catch-return (res/Ok (step-one src pos mx db params)))))
+    (catch-res (catch-return
+      (res/Ok (match db
+                ((SqlDb sc _s mr _md)
+                 (bind (ok sc2 ch nxt0)
+                       (try-fast-insert src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text (SqlNull))
+                   (if ok (make-step (db-with db sc2) (no-rows ch) nxt0 mx nil) (step-one-slow src pos mx db params)))))))))
 
   ;; Streams statements one at a time from byte offset pos; each is atomic and execution stops at the first error.
   (def- step-loop ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (acc (list SqlResult))) -> SqlSteps

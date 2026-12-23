@@ -3,8 +3,8 @@
 
 (module sql_eval_ops
   (export take-n drop-list vcat-vec vtake-vec true-const-cond-p eval-hoist-maybe eval-hoist-specs
-          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred
-          copy-row-vec distinct-vals count-nonnull)
+          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred make-scan-pred-ex
+          copy-row-vec distinct-vals count-nonnull core-dist-p core-one-row-p)
   (import sql_bind)
   (import sql_util)
 
@@ -57,6 +57,116 @@
       ((fx<= n 0) (vec))
       (t (apply vec (vlist-pre a (fx- n 1) nil)))))
 
+  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two f64s (matching cmp-true).
+  (def- cmp-f64-op ((op i64) (a f64) (b f64)) -> bool
+    (cond
+      ((fx= op 7) (f64= a b))
+      ((fx= op 8) (not (f64= a b)))
+      ((fx= op 9) (f64< a b))
+      ((fx= op 10) (not (f64> a b)))
+      ((fx= op 11) (f64> a b))
+      (t (not (f64< a b)))))
+
+  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two fixnum i64s.
+  (def- cmp-fx-op ((op i64) (a i64) (b i64)) -> bool
+    (cond
+      ((fx= op 7) (fx= a b))
+      ((fx= op 8) (not (fx= a b)))
+      ((fx= op 9) (fx< a b))
+      ((fx= op 10) (fx<= a b))
+      ((fx= op 11) (fx> a b))
+      (t (fx>= a b))))
+
+  ;; Specializes one conjunct (text =/!=/OR or numeric =/!=/</<=/>/>= against constant) to avoid per-row AST dispatch.
+  (def- (compile-one-pred v) ((e (BExpr v)) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                              (num-fast (fn (v) (values i64 i64 f64)))
+                              (cmp-slow (fn (i64 v v i64) bool)) (ev-one (fn ((BExpr v) (vec v)) bool))) -> (fn ((vec v)) bool)
+    (match e
+      ((BCmp op a b aff)
+       (if (and (fx>= op 7) (fx<= op 12))
+         (match a
+           ((BCol dp c _af)
+            (if (fx= dp 0)
+              (match b
+                ((BConst cv)
+                 (let ((tgt (funcall text-of cv)))
+                   (cond
+                     ((and tgt (or (fx= op 7) (fx= op 8)))
+                      (lambda ((r (vec v))) -> bool
+                        (let* ((vl (at r c)) (s (funcall text-of vl)))
+                          (cond
+                            (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
+                            ((funcall null-p vl) nil)
+                            (t (funcall cmp-slow op vl cv aff))))))
+                     ((not (fx= aff 2))
+                      (bind (ck ci cr) (funcall num-fast cv)
+                        (cond
+                          ((and (fx= ck 1) (fx>= ci -9007199254740991) (fx<= ci 9007199254740991))
+                           (let ((cf (f64 ci)))
+                             (lambda ((r (vec v))) -> bool
+                               (let ((vl (at r c)))
+                                 (bind (vk vi vr) (funcall num-fast vl)
+                                   (cond
+                                     ((fx= vk 1) (cmp-fx-op op vi ci))
+                                     ((fx= vk 2) (cmp-f64-op op vr cf))
+                                     ((fx= vk 0) nil)
+                                     (t (funcall cmp-slow op vl cv aff))))))))
+                          ((fx= ck 2)
+                           (lambda ((r (vec v))) -> bool
+                             (let ((vl (at r c)))
+                               (bind (vk vi vr) (funcall num-fast vl)
+                                 (cond
+                                   ((fx= vk 2) (cmp-f64-op op vr cr))
+                                   ((and (fx= vk 1) (fx>= vi -9007199254740991) (fx<= vi 9007199254740991))
+                                    (cmp-f64-op op (f64 vi) cr))
+                                   ((fx= vk 0) nil)
+                                   (t (funcall cmp-slow op vl cv aff)))))))
+                          (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
+                     (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
+                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+              (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+           (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+         (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+      ((BOr l r0)
+       (match l
+         ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
+          (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
+            (if t1
+              (match r0
+                ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
+                 (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
+                   (if t2
+                     (lambda ((r (vec v))) -> bool
+                       (let* ((vl (at r c1)) (s (funcall text-of vl)))
+                         (cond
+                           (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
+                           ((funcall null-p vl) nil)
+                           (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
+                     (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+              (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+         (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+      (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+
+  ;; Specializes 1..3-conjunct filter lists (text + numeric comparisons) into direct closure predicates (zero AST walk).
+  (def (make-scan-pred-ex v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                              (num-fast (fn (v) (values i64 i64 f64))) (cmp-slow (fn (i64 v v i64) bool))
+                              (ev-one (fn ((BExpr v) (vec v)) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
+    (cond
+      ((null fconds) fallback)
+      ((null (cdr fconds))
+       (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+      ((null (cdr (cdr fconds)))
+       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one)))
+         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r)))))
+      ((null (cdr (cdr (cdr fconds))))
+       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one))
+             (p3 (compile-one-pred (car (cdr (cdr fconds))) text-of null-p num-fast cmp-slow ev-one)))
+         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r) (funcall p3 r)))))
+      (t fallback)))
+
   ;; Specializes common single-column text =, !=, and OR-of-= predicates to avoid per-row AST dispatch during scans.
   (def (make-scan-pred v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
                            (cmp-slow (fn (i64 v v i64) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
@@ -74,7 +184,7 @@
                        (lambda ((r (vec v))) -> bool
                          (let* ((vl (at r c)) (s (funcall text-of vl)))
                            (cond
-                             (s (if (fx= op 7) (equal s tgt) (not (equal s tgt))))
+                             (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
                              ((funcall null-p vl) nil)
                              (t (funcall cmp-slow op vl cv aff)))))
                        fallback)))
@@ -94,7 +204,7 @@
                        (lambda ((r (vec v))) -> bool
                          (let* ((vl (at r c1)) (s (funcall text-of vl)))
                            (cond
-                             (s (or (equal s t1) (equal s t2)))
+                             (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
                              ((funcall null-p vl) nil)
                              (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
                        fallback)))
@@ -442,6 +552,14 @@
                        (t (CSet (eval-set-drop-rows rows n kf (comp-set st n srt kf)))))))
            (progn (funcall chk (comp-count st2))
                   (comp-loop st2 (cdr terms) (cdr ops) (if (fx= op 2) sets (fx- sets 1)) n srt need kf np cmp prod chk))))))
+
+  ;; True when a core has DISTINCT set.
+  (def (core-dist-p v) ((c (CorePlan v))) -> bool
+    (match c ((CorePlan _s _w _wh _a _g _sp _h _o _n dist _v) dist)))
+
+  ;; True when a core is a single-row aggregate with no GROUP BY (DISTINCT is a no-op and OFFSET precedes outputs).
+  (def (core-one-row-p v) ((c (CorePlan v))) -> bool
+    (match c ((CorePlan _s _w _wh agg gb _sp _h _o _n _d vals) (and (null vals) agg (null gb)))))
 
   ;; Combines term results with compound operators; set operators return distinct rows in sorted order.
   (def (eval-compound tm v) ((terms (list tm)) (ops (list i64)) (n i64) (srt bool) (need i64)

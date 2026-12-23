@@ -121,11 +121,14 @@
   (def labels-key ((xs (list Label))) -> str
     (key-loop xs (strbuf-new 64)))
 
-  ;; Scans xs for a label matching name (length-checked string-eq-at avoids polymorphic rt_b_equal).
+  ;; Inline short-string equality in labels-get-len (avoids rt_b_string_eq_at and extra call on 4-byte/8-byte labels).
   (def- labels-get-len ((xs (list Label)) (name str) (nlen i64)) -> str
     (if (null xs) ""
       (let* ((l (car xs)) (ln (label-name l)))
-        (if (and (fx= (len ln) nlen) (string-eq-at ln 0 name))
+        (if (and (fx= (len ln) nlen)
+                 (cond ((fx= nlen 4) (fx= (bytes-u32-at ln 0) (bytes-u32-at name 0)))
+                       ((fx= nlen 8) (u64= (bytes-u64-at ln 0) (bytes-u64-at name 0)))
+                       (t (string-eq-at ln 0 name))))
           (label-value l)
           (labels-get-len (cdr xs) name nlen)))))
 

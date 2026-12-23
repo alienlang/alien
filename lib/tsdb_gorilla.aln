@@ -555,7 +555,7 @@
            (if (and (fixnump t0) (fx>= t0 -288230376151711744) (fx<= t0 288230376151711744))
              (bind ((st i64) (ts i64-vec) (vs f64-vec))
                (tb/gorilla-dec-fast vso (i64-vec-set (i64-vec-make n 0) 0 t0) chunk
-                                    (fx- (fxshl (fx- (len chunk) 24) 3) 104) n 1 0 t0 0 -1)
+                                    (fx- (fxshl (fx- (len chunk) 24) 3) 64) n 1 0 t0 0 -1)
                (cond ((fx= st 1) (r/Ok (make-samples ts vs)))
                      ((fx= st -1) (r/Err "tsdb: corrupt value code"))
                      ((fx= st -2) (r/Err "tsdb: truncated chunk"))
@@ -566,16 +566,31 @@
                  (dec-vec-big dc 1 0 t0 0 hi lo -1 0 (list t0) vso)))))))))
 
   ;; Decodes a Gorilla chunk into exact timestamps and the raw value bits (8 little-endian bytes per sample).
+  ;; Uses zero-copy 64-bit gorilla-dec-fast + AVX2 bytes-from-tvec (preserving all 64-bit NaN payloads) up to 64 MiB.
   (def gorilla-decode-bits ((chunk str) (lim TsdbLimits)) -> (r/Result BitSamples str)
     (match (dec-check chunk lim)
       ((r/Err e) (r/Err e))
       ((r/Ok n)
        (if (fx= n 0) (r/Ok (make-bitsamples (i64-vec-make 0 0) ""))
-         (let* ((dc (dec-state chunk n)) (t0 (bytes-i64-at chunk 8)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
-                ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx* n 8)) lo) hi)))
-           (if (fixnump t0)
-             (dec-raw dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) out)
-             (dec-raw-big dc 1 0 t0 0 hi lo -1 0 (list t0) out)))))))
+         (let ((t0 (bytes-i64-at chunk 8)))
+           (if (and (fx<= n 8388608) (fixnump t0) (fx>= t0 -288230376151711744) (fx<= t0 288230376151711744))
+             (let* ((v0 (bytes-f64-at chunk 16))
+                    ((vso !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 v0)))
+               (bind ((st i64) (ts i64-vec) (vs f64-vec))
+                 (tb/gorilla-dec-fast vso (i64-vec-set (i64-vec-make n 0) 0 t0) chunk
+                                      (fx- (fxshl (fx- (len chunk) 24) 3) 64) n 1 0 t0 0 -1)
+                 (cond ((fx= st 1) (r/Ok (make-bitsamples ts (bytes-from-tvec vs 0 n))))
+                       ((fx= st -1) (r/Err "tsdb: corrupt value code"))
+                       ((fx= st -2) (r/Err "tsdb: truncated chunk"))
+                       ((fx= st -3) (r/Err "tsdb: trailing chunk data"))
+                       (t (let* ((dc (dec-state chunk n)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
+                                 ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx* n 8)) lo) hi)))
+                            (dec-raw dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) out))))))
+             (let* ((dc (dec-state chunk n)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
+                    ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx* n 8)) lo) hi)))
+               (if (fixnump t0)
+                 (dec-raw dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) out)
+                 (dec-raw-big dc 1 0 t0 0 hi lo -1 0 (list t0) out)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ZigZag varints and the integer series codec
