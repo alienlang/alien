@@ -434,7 +434,7 @@
   ;; Build one AlienOS terminal entry view tree (optional `alien-os> cmd` echo + classified output block).
   (def os-ui-term-entry ((cmd str) (text str) (is-err bool)) -> (map str any)
     (let ((out (vt/tnode "pre" (os-ui-term-class text is-err) text (vec))))
-      (put (put (map) "ok" (j/json-true))
+      (sk/ok1
            "tree" (vt/tnode "div" "pg-os-term-entry" nil
                             (if (equal cmd "") (vec out) (vec (vt/tnode "div" "pg-os-term-cmd" (cat "alien-os> " cmd) (vec)) out))))))
 
@@ -470,7 +470,7 @@
           (scen (vec (vec "ps" "ps" nil) (vec "caps" "caps" nil) (vec "test-uam" "Test ERR_MOVED" t)
                      (vec "test-ai-security" "Test AI One-Shot" t) (vec "revoke-obj o_db" "Revoke o_db" t)
                      (vec "crash aliendw" "Crash AlienDW" t) (vec "restore-defaults" "Restore Defaults" t))))
-      (put (put (put (put (map) "ok" (j/json-true))
+      (put (put (sk/ok1
                      "wsModes" (tabs-lp modes "pg-ws-mode-btn" "pg-ws-active" "ws-mode" "aria-pressed" 0 (vec-make 3 nil)))
                 "inspTabs" (map-role-tab (tabs-lp tabs "pg-tab pg-os-insp-tab" "pg-tab-active" "os-tab" "aria-selected" 0 (vec-make 5 nil)) 0))
            "scenarios" (scen-lp scen ro 0 (vec-make (len scen) nil)))))

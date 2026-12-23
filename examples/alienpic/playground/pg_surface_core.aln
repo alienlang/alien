@@ -125,7 +125,7 @@
            (tab (j/jget-str req "tab" "ui"))
            (msg (j/jget-str req "msg" ""))
            (err (j/jget-str req "err" ""))
-           (base (put (map) "ok" (j/json-true))))
+           (base (sk/ok-map)))
       (cond
         ((equal kind "tab") (put base "al" (j/json-bool (ah-tab-p tab))))
         ((equal kind "toggle")
