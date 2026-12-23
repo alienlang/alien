@@ -5,6 +5,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import android_sdk_leaf_s_fixtures :as sfx)
 
 ;; Walk upward from `dir` looking for `ext/touch/android/sdk/am_sdk_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -41,7 +42,7 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 42 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 46 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
 (def- expected-sdk-leaf-names () -> (list str)
   (list "am_sdk_s_is_simple_ltr" "am_sdk_s_tcache_hash" "am_sdk_s_tcache_op"
         "am_sdk_s_scroll_vel_q4" "am_sdk_s_color_math_op" "am_sdk_s_match_suffix"
@@ -55,16 +56,17 @@
         "am_sdk_s_scalar_plan" "am_sdk_s_chrome_apply_d" "am_sdk_s_f32_eq" "am_sdk_s_xform_apply"
         "am_sdk_s_compositor_plan" "am_sdk_s_clip_plan" "am_sdk_s_px_q4_rational" "am_sdk_s_viewport_op"
         "am_sdk_s_child_frame_plan" "am_sdk_s_bench_stats" "am_sdk_s_viewport_plan" "am_sdk_s_measured_q4"
-        "am_sdk_s_sat_sub" "am_sdk_s_scroll_host_op" "am_sdk_s_list_window_op"))
+        "am_sdk_s_sat_sub" "am_sdk_s_scroll_host_op" "am_sdk_s_list_window_op" "am_sdk_s_asset_op"
+        "am_sdk_s_alpha_plan" "am_sdk_s_text_rev_op" "am_sdk_s_surface_op"))
 
-;; Map `nm` to its index 0..41 in `names`, or -1 if unexpected.
+;; Map `nm` to its index 0..45 in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 42-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in 46-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (leaf-bit nm (expected-sdk-leaf-names) 0)))
     (if (fx< b 0)
@@ -72,7 +74,7 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 42 STB_GLOBAL+STV_HIDDEN leaves.
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 46 STB_GLOBAL+STV_HIDDEN leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64)
                      (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
@@ -94,7 +96,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 42 hidden leaves (4398046511103).
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 46 hidden leaves (70368744177663).
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -116,10 +118,10 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0) 4398046511103) 0)
+                        stroff (fx+ stroff strsz) 1 0) 70368744177663) 0)
                 (t -1)))))))))
 
-;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 42 hidden leaves (0=ok, 1=skip, -1=fail).
+;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 46 hidden leaves (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let* ((bs (read-file obj))
          (blen (len bs)))
@@ -158,7 +160,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 42 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 46 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -222,7 +224,8 @@
          "#include <stdlib.h>\n#include <string.h>\n")
     "#include \"am_sdk_leaf_s.h\"\n\n"
     (c11-helpers)
-    (c11-scroll-ref)
+    (sfx/c11-scroll-ref)
+    (sfx/c11-node-ref)
     "int main(int argc, char **argv) {\n"
     "  int full = argc > 1 && strcmp(argv[1], \"full\") == 0;\n"
     "  /* 1. is_simple_ltr */\n"
@@ -644,9 +647,10 @@
     (c11-unit-src-8)
     (c11-unit-src-6)
     (c11-unit-src-7)
-    (c11-unit-src-9)
+    (sfx/c11-unit-src-9)
+    (sfx/c11-unit-src-10)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 42 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 46 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
@@ -818,177 +822,7 @@
     "    assert(am_sdk_s_scalar_plan(8, y, base, fbits(d)) == ref_q4px(q, d));\n"
     "  }\n"))
 
-;; Emit C11 reference of the replaced Java AlienScrollView / backend scroll host (saturating where Java wrapped).
-(def- c11-scroll-ref () -> str
-  (cat
-    "typedef struct {\n"
-    "  int lazy, has_jm, has_win, had_zero, pend_scroll, has_time, pend_phys;\n"
-    "  int64_t gen, jm, base, origin, content, committed, pend_logical, vp_h, vp_w, last_sh, last_y, last_t, pend_y;\n"
-    "} ref_sv;\n"
-    "static int64_t sat128(__int128 v) {\n"
-    "  return v > INT64_MAX ? INT64_MAX : (v < INT64_MIN ? INT64_MIN : (int64_t)v);\n"
-    "}\n"
-    "static void ref_pack(const ref_sv *r, int64_t *o) {\n"
-    "  o[0] = r->lazy | r->has_jm << 1 | r->has_win << 2 | r->had_zero << 3 | r->pend_scroll << 4\n"
-    "         | r->has_time << 5 | r->pend_phys << 6;\n"
-    "  int64_t w[13] = {r->gen, r->jm, r->base, r->origin, r->content, r->committed, r->pend_logical, r->vp_h,\n"
-    "                   r->vp_w, r->last_sh, r->last_y, r->last_t, r->pend_y};\n"
-    "  memcpy(&o[1], w, sizeof w);\n"
-    "}\n"
-    "static int64_t ref_q4px_long(int64_t q, float d) {\n"
-    "  return ref_q4px((int32_t)(q < -536870912 ? -536870912 : (q > 536870911 ? 536870911 : q)), d);\n"
-    "}\n"
-    "static int64_t ref_phys_px(int64_t y, int64_t base, float d) {\n"
-    "  __int128 df = (__int128)y - base;\n"
-    "  int64_t p = ref_q4px((int32_t)(df < 0 ? 0 : (df > 536870911 ? 536870911 : df)), d);\n"
-    "  return p < 0 ? 0 : p;\n"
-    "}\n"
-    "/* scrollTo (mode 0), scrollRestore (1), restoreCommittedScroll (2), syncScrollViewPosition (3). */\n"
-    "static int64_t ref_scroll_to(ref_sv *r, int64_t y, int64_t js, int mode, float d) {\n"
-    "  if (mode == 0 && js != 0 && r->has_jm && js < r->jm) return -1;\n"
-    "  if (mode == 1 || (mode == 0 && js != 0)) { r->jm = js; r->has_jm = 1; }\n"
-    "  if (mode < 3) { r->committed = y; r->has_time = 0; }\n"
-    "  return ref_phys_px(y, r->base, d);\n"
-    "}\n"
-    "/* applyPhysicalScrollLocked (scrolls now when >= 0) and the onLayout pending-offset flush. */\n"
-    "static int64_t ref_phys(ref_sv *r, int64_t y, int64_t sh, int64_t vh) {\n"
-    "  int64_t c = y < 0 ? 0 : y;\n"
-    "  if (sh > 0 && vh > 0 && c <= (sh > vh ? sh - vh : 0)) { r->pend_phys = 0; return c; }\n"
-    "  r->pend_y = c; r->pend_phys = 1;\n"
-    "  return sh > 0 ? c : -1;\n"
-    "}\n"
-    "static int64_t ref_layout(ref_sv *r, int64_t sh, int64_t vh) {\n"
-    "  if (!r->pend_phys || sh <= 0) return -1;\n"
-    "  int64_t vp = vh < 0 ? 0 : vh, my = sh > vp ? sh - vp : 0;\n"
-    "  if (r->pend_y <= my || sh >= r->last_sh) r->pend_phys = 0;\n"
-    "  return r->pend_y < my ? r->pend_y : my;\n"
-    "}\n"
-    "static void ref_out4(int64_t *o, int64_t a, int64_t b, int64_t c, int64_t e) {\n"
-    "  o[0] = a; o[1] = b; o[2] = c; o[3] = e;\n"
-    "}\n"
-    "/* setFrame scroll branch (op 3) and PROP_SCROLL_CONTENT_H (op 4). */\n"
-    "static int64_t ref_frame(ref_sv *r, int op, int64_t h, int64_t w, float d, int64_t *o) {\n"
-    "  if (op == 4) {\n"
-    "    if (r->lazy) return 0;\n"
-    "    r->content = h;\n"
-    "    ref_out4(o, r->vp_w > 0 ? r->vp_w : (w < 1 ? 1 : w), ref_q4px((int32_t)h, d), 0, 0);\n"
-    "    return 1;\n"
-    "  }\n"
-    "  int wc = r->vp_w != w;\n"
-    "  r->vp_h = h; r->vp_w = w;\n"
-    "  if (!r->lazy && r->content > 0) { ref_out4(o, w, ref_q4px_long(r->content, d), 0, 0); return 1; }\n"
-    "  if (r->lazy && r->has_win && wc) { ref_out4(o, w, r->last_sh, r->base, r->origin); return 1; }\n"
-    "  return 0;\n"
-    "}\n"
-    "static int64_t ref_list_window(ref_sv *r, const int64_t *a, float d, int64_t *o) {\n"
-    "  int64_t content = sat128((__int128)a[0] * a[1]), cap = content < a[7] ? content : a[7];\n"
-    "  int64_t sh = ref_q4px_long(cap, d), sw = r->vp_w > 0 ? r->vp_w : (a[8] < 1 ? 1 : a[8]);\n"
-    "  int zero = r->vp_h == 0, upd = !r->has_jm || a[6] > r->jm;\n"
-    "  int repos = !r->has_win || r->had_zero != zero || r->base != a[2] || r->gen != a[5] || upd;\n"
-    "  int64_t px = zero ? 0 : ref_phys_px(a[4], a[2], d);\n"
-    "  r->has_win = 1; r->had_zero = zero; r->content = content; r->base = a[2]; r->origin = a[3];\n"
-    "  r->last_sh = sh < 0 ? 0 : sh; r->gen = a[5]; r->committed = a[4];\n"
-    "  if (upd) { r->jm = a[6]; r->has_jm = 1; }\n"
-    "  ref_out4(o, sw, r->last_sh, a[2], a[3]);\n"
-    "  return repos ? px : -1;\n"
-    "}\n"
-    "static int64_t ref_on_scroll(ref_sv *r, int64_t t, int64_t now, int64_t vh, float d, int64_t *o) {\n"
-    "  int64_t vel = 0, dt = sat128((__int128)now - r->last_t);\n"
-    "  if (r->has_time && dt > 0) {\n"
-    "    vel = am_sdk_s_scroll_vel_q4(sat128((__int128)t - r->last_y), dt / 1000000 < 1 ? 1 : dt / 1000000);\n"
-    "  }\n"
-    "  r->pend_phys = 0; r->last_y = t; r->last_t = now; r->has_time = 1;\n"
-    "  __int128 ly = (__int128)r->base + ref_pxq4((int32_t)t, d);\n"
-    "  r->pend_logical = ly < 0 ? 0 : sat128(ly); r->pend_scroll = 1;\n"
-    "  o[0] = r->pend_logical; o[1] = r->vp_h > 0 ? r->vp_h : ref_pxq4((int32_t)vh, d); o[2] = vel;\n"
-    "  return 1;\n"
-    "}\n"))
-
-;; Emit part 9 of the C11 unit (scroll host + LazyList window leaves vs the replaced Java, saturation edges).
-(def- c11-unit-src-9 () -> str
-  (cat
-    "  /* 15. scroll_host_op / list_window_op / sat_sub vs the replaced Java scroll host (1M random ops) */\n"
-    "  {\n"
-    "    static const int64_t ex[8] = {INT64_MIN, INT64_MIN + 1, -1, 0, 1, 536870912, INT64_MAX - 1, INT64_MAX};\n"
-    "    for (int i = 0; i < 64; i++) {\n"
-    "      __int128 df = (__int128)ex[i & 7] - ex[i >> 3];\n"
-    "      assert(am_sdk_s_sat_sub(ex[i & 7], ex[i >> 3]) == sat128(df));\n"
-    "    }\n"
-    "    int64_t ss[14], rs[14], o1[4], o2[4];\n"
-    "    ref_sv r; memset(&r, 0, sizeof r); memset(ss, 0, sizeof ss);\n"
-    "    assert(am_sdk_s_scroll_host_op(NULL, 14, 0, 0, 0, 0, 0, o1) == -2);\n"
-    "    assert(am_sdk_s_scroll_host_op(ss, 13, 0, 0, 0, 0, 0, o1) == -2);\n"
-    "    assert(am_sdk_s_scroll_host_op(ss, 14, 3, 0, 0, 0, 0, NULL) == -2);\n"
-    "    assert(am_sdk_s_scroll_host_op(ss, 14, 0, 0, 0, 4, 0, o1) == -2);\n"
-    "    assert(am_sdk_s_scroll_host_op(ss, 14, 5, 0, 0, 0, 0, o1) == -2);\n"
-    "    assert(am_sdk_s_list_window_op(ss, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL) == -2);\n"
-    "    for (int k = 0; k < 14; k++) assert(ss[k] == 0);\n"
-    "    long hit[16] = {0};\n"
-    "    static const int64_t big[6] = {INT64_MIN, -4294967296LL, -1, 0, 4294967296LL, INT64_MAX};\n"
-    "    for (long i = 0; i < 1000000; i++) {\n"
-    "      if (i % 4096 == 0) { memset(&r, 0, sizeof r); r.lazy = (int)(xs64() & 1); ref_pack(&r, ss); }\n"
-    "      float d = dens_tab[xs64() % 8];\n"
-    "      int op = (int)(xs64() % 8);\n"
-    "      int64_t a0 = (int64_t)(xs64() % 4000) - 500, a1 = (int64_t)(xs64() % 4000) - 500;\n"
-    "      int64_t a2 = (int64_t)(xs64() % 4);\n"
-    "      if ((xs64() & 15) == 0) a0 = big[xs64() % 6];\n"
-    "      int64_t got = -9, want = -9;\n"
-    "      o1[0] = o1[1] = o1[2] = o1[3] = o2[0] = o2[1] = o2[2] = o2[3] = 77;\n"
-    "      if (op == 0) {\n"
-    "        a1 = (int64_t)(xs64() % 6);\n"
-    "        got = am_sdk_s_scroll_host_op(ss, 14, 0, a0, a1, a2, fbits(d), o1);\n"
-    "        want = ref_scroll_to(&r, a0, a1, (int)a2, d);\n"
-    "      } else if (op == 1 || op == 2) {\n"
-    "        int64_t y = (int64_t)(xs64() % 3000) - 100, sh = (int64_t)(xs64() % 3000) - 100;\n"
-    "        int64_t vh = (int64_t)(xs64() % 2000);\n"
-    "        got = am_sdk_s_scroll_host_op(ss, 14, op, op == 1 ? y : sh, op == 1 ? sh : vh, vh, fbits(d), o1);\n"
-    "        want = op == 1 ? ref_phys(&r, y, sh, vh) : ref_layout(&r, sh, vh);\n"
-    "        if (want >= 0) { ss[11] = want; r.last_y = want; }\n"
-    "      } else if (op == 3 || op == 4) {\n"
-    "        int64_t h = (xs64() & 3) ? (int64_t)(xs64() % 40000) - 100 : 0, w = (int64_t)(xs64() % 4) * 360 - 1;\n"
-    "        if (op == 4 && (xs64() & 7) == 0) h = (xs64() & 1) ? INT32_MAX : INT32_MIN;\n"
-    "        got = am_sdk_s_scroll_host_op(ss, 14, op, h, w, 0, fbits(d), o1);\n"
-    "        want = ref_frame(&r, op, h, w, d, o2);\n"
-    "      } else if (op == 5) {\n"
-    "        int64_t a[9] = {(int64_t)(xs64() % 100000), (int64_t)(xs64() % 2000) - 100, (int64_t)(xs64() % 30000),\n"
-    "                        (int64_t)(xs64() % 30000), (int64_t)(xs64() % 60000) - 1000, (int64_t)(xs64() % 3),\n"
-    "                        (int64_t)(xs64() % 6), (int64_t)(xs64() % 3000000), (int64_t)(xs64() % 3) * 500 - 1};\n"
-    "        if ((xs64() & 7) == 0) { a[0] = big[xs64() % 6]; a[1] = (xs64() & 1) ? INT32_MAX : INT32_MIN; }\n"
-    "        if ((xs64() & 7) == 0) { a[4] = big[xs64() % 6]; a[2] = big[xs64() % 6]; }\n"
-    "        if ((xs64() & 7) == 0) a[7] = big[xs64() % 6];\n"
-    "        got = am_sdk_s_list_window_op(ss, 14, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],\n"
-    "                                      fbits(d), o1);\n"
-    "        want = ref_list_window(&r, a, d, o2);\n"
-    "      } else if (op == 6) {\n"
-    "        a0 = (int64_t)(xs64() % 3);\n"
-    "        got = am_sdk_s_scroll_host_op(ss, 14, 6, a0, a1, 0, fbits(d), o1);\n"
-    "        want = (r.gen == a0) ? (r.pend_scroll = 0, r.committed = a1, 1) : 0;\n"
-    "      } else {\n"
-    "        int64_t t = (int64_t)(xs64() % 200000) - 1000, dt = (int64_t)(xs64() % 40000000) - 1000;\n"
-    "        int64_t now = (r.last_t > INT64_MAX - 40000000LL || r.last_t < INT64_MIN + 1000LL) ? dt : r.last_t + dt;\n"
-    "        if ((xs64() & 31) == 0) { t = (xs64() & 1) ? INT32_MAX : INT32_MIN; now = big[xs64() % 6]; }\n"
-    "        int64_t vh = (int64_t)(xs64() % 3000);\n"
-    "        got = am_sdk_s_scroll_host_op(ss, 14, 7, t, now, vh, fbits(d), o1);\n"
-    "        want = ref_on_scroll(&r, t, now, vh, d, o2);\n"
-    "      }\n"
-    "      ref_pack(&r, rs);\n"
-    "      if (got != want || memcmp(ss, rs, sizeof ss) != 0\n"
-    "          || ((op >= 3 && op != 6) && got != 0 && memcmp(o1, o2, (op == 7 ? 3 : 4) * sizeof o1[0]) != 0)) {\n"
-    "        fprintf(stderr, \"scroll host #%ld op %d got %lld want %lld\\n\", i, op, (long long)got,\n"
-    "                (long long)want);\n"
-    "        abort();\n"
-    "      }\n"
-    "      hit[op * 2 + (got > 0 ? 1 : 0)]++;\n"
-    "    }\n"
-    "    for (int k = 0; k < 16; k++) {\n"
-    "      if (k != 14 && hit[k] <= 1000) {\n"
-    "        fprintf(stderr, \"scroll host coverage hit[%d]=%ld\\n\", k, hit[k]);\n"
-    "        abort();\n"
-    "      }\n"
-    "    }\n"
-    "  }\n"))
-
-;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 42 SDK leaves.
+;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 46 SDK leaves.
 (def- c11-unit-src () -> str
   (cat (c11-unit-src-1) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
 
@@ -1008,7 +842,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 42 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 46 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -1373,7 +1207,8 @@
            " }\n  public ViewPropertyAnimator "
            "withEndAction(Runnable r) { end = r; return this; }\n  public void start() { cancelled "
            "= false; }\n  public "
-           "void cancel() { cancelled = true; end = null; }\n}\n"))
+           "void cancel() { cancelled = true; end = null; Runnable h = onCancel; onCancel = null; if (h != null) "
+           "h.run(); }\n  public static Runnable onCancel;\n}\n"))
     (emit-java dir "android/view/WindowInsetsController.java"
       (cat "package android.view;\npublic interface WindowInsetsController { int APPEARANCE_LIGHT_STATUS_BARS = 8,"
            " APPEARANCE_LIGHT_NAVIGATION_BARS = 16; void setSystemBarsAppearance(int a, int m); }\n"))
@@ -1548,7 +1383,9 @@
            "  public void addView(View v) { addView(v, kids.size()); }\n"
            "  public void addView(View v, LayoutParams lp) { v.setLayoutParams(lp); addView(v, kids.size()); }\n"
            "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); }\n"
-           "  public void removeView(View v) { if (kids.remove(v)) v.setParent(null); }\n"
+           "  public Runnable onRemove;\n"
+           "  public void removeView(View v) {\n    if (!kids.remove(v)) return;\n    v.setParent(null);\n"
+           "    Runnable h = onRemove;\n    onRemove = null;\n    if (h != null) h.run();\n  }\n"
            "  public void removeAllViews() { for (View v : kids) v.setParent(null); kids.clear(); }\n"
            "  public boolean getClipChildren() { return clipC; }\n  public void setClipChildren(boolean b) { clipC "
            "= b; }\n"
@@ -2083,6 +1920,7 @@
       "    runScrollPxBenchChecks(b);\n"
       "    runViewportHostChecks(b);\n"
       "    runScrollHostChecks(b);\n"
+      "    runNodeStateChecks(b);\n"
       "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM float32 leaf parity: units, viewport,\"\n"
       "        + \" transforms, clip)\");\n"
       "  }\n"))
@@ -2340,291 +2178,13 @@
       "        + \" + measured q4 200k vs replaced colorMathOp(5, pxToQ4) pair)\");\n"
       "  }\n"))
 
-;; Return part 10 of the live JVM test runner (the replaced Java scroll host, kept verbatim as the parity oracle).
-(def- jvm-runner-part-10 () -> str
-  (cat
-      "  /* The replaced AlienScrollView fields and backend scroll logic (oracle for scrollHostOp ops 0..7). */\n"
-      "  static final class RefScroll {\n"
-      "    boolean isLazyList, hasJumpWatermark, hasListWindow, windowHadZeroHeight, hasPendingScroll;\n"
-      "    boolean hasLastScrollTime, hasPendingPhysicalScroll;\n"
-      "    long scrollGen, lastJumpSeq, logicalBaseYQ4, windowOriginYQ4, contentHQ4, committedLogicalScrollYQ4;\n"
-      "    long pendingLogicalScrollYQ4, lastScrollTimeNs;\n"
-      "    int viewportHQ4, viewportWPx, lastSurfaceHPx, lastScrollY, pendingPhysicalScrollYPx;\n"
-      "    long[] pack() {\n"
-      "      return new long[]{(isLazyList ? 1 : 0) | (hasJumpWatermark ? 2 : 0) | (hasListWindow ? 4 : 0)\n"
-      "          | (windowHadZeroHeight ? 8 : 0) | (hasPendingScroll ? 16 : 0) | (hasLastScrollTime ? 32 : 0)\n"
-      "          | (hasPendingPhysicalScroll ? 64 : 0), scrollGen, lastJumpSeq, logicalBaseYQ4, windowOriginYQ4,\n"
-      "          contentHQ4, committedLogicalScrollYQ4, pendingLogicalScrollYQ4, viewportHQ4, viewportWPx,\n"
-      "          lastSurfaceHPx, lastScrollY, lastScrollTimeNs, pendingPhysicalScrollYPx};\n"
-      "    }\n"
-      "    /* scrollTo (mode 0), scrollRestore (1), restoreCommittedScroll (2), syncScrollViewPosition (3). */\n"
-      "    int scrollTo(float d, long y, long jumpSeq, int mode) {\n"
-      "      if (mode == 0 && jumpSeq != 0L && hasJumpWatermark && jumpSeq < lastJumpSeq) return -1;\n"
-      "      if (mode == 1 || (mode == 0 && jumpSeq != 0L)) { lastJumpSeq = jumpSeq; hasJumpWatermark = true; }\n"
-      "      if (mode < 3) { committedLogicalScrollYQ4 = y; hasLastScrollTime = false; }\n"
-      "      return (int) TextMeasureCache.scalarPlan(8, y, logicalBaseYQ4, d);\n"
-      "    }\n"
-      "    /* applyPhysicalScrollLocked: offset scrolled to now, or -1 when only deferred to onLayout. */\n"
-      "    int phys(int physYPx, int surfH, int vpH) {\n"
-      "      int clamped = Math.max(0, physYPx);\n"
-      "      if (surfH > 0 && vpH > 0 && clamped <= Math.max(0, surfH - vpH)) {\n"
-      "        hasPendingPhysicalScroll = false;\n        return clamped;\n      }\n"
-      "      pendingPhysicalScrollYPx = clamped;\n      hasPendingPhysicalScroll = true;\n"
-      "      return surfH > 0 ? clamped : -1;\n"
-      "    }\n"
-      "    int onLayout(int surfH, int vpH) {\n"
-      "      if (!hasPendingPhysicalScroll || surfH <= 0) return -1;\n"
-      "      int vp = Math.max(0, vpH), maxY = surfH > vp ? surfH - vp : 0;\n"
-      "      if (pendingPhysicalScrollYPx <= maxY || surfH >= lastSurfaceHPx) hasPendingPhysicalScroll = false;\n"
-      "      return Math.min(pendingPhysicalScrollYPx, maxY);\n"
-      "    }\n"
-      "    int setFrame(AndroidViewBackend b, int hQ4, int wPx, long[] o) {\n"
-      "      boolean widthChanged = (viewportWPx != wPx);\n"
-      "      viewportHQ4 = hQ4;\n      viewportWPx = wPx;\n"
-      "      if (!isLazyList && contentHQ4 > 0L) { o[0] = wPx; o[1] = b.q4ToPxLong(contentHQ4); o[2] = 0; o[3] = 0; }\n"
-      "      else if (isLazyList && hasListWindow && widthChanged) {\n"
-      "        o[0] = wPx; o[1] = lastSurfaceHPx; o[2] = logicalBaseYQ4; o[3] = windowOriginYQ4;\n"
-      "      } else return 0;\n"
-      "      return 1;\n"
-      "    }\n"
-      "    int contentH(AndroidViewBackend b, int value, int viewW, long[] o) {\n"
-      "      if (isLazyList) return 0;\n"
-      "      contentHQ4 = value;\n"
-      "      o[0] = (viewportWPx > 0) ? viewportWPx : Math.max(1, viewW); o[1] = b.q4ToPx(value); o[2] = 0; o[3] = 0;\n"
-      "      return 1;\n"
-      "    }\n"
-      "    int listWindow(AndroidViewBackend b, long[] a, long[] o) {\n"
-      "      long content = a[0] * a[1], phys = Math.min(content, a[7]);\n"
-      "      int surfWPx = (viewportWPx > 0) ? viewportWPx : Math.max(1, (int) a[8]);\n"
-      "      int surfHPx = Math.max(0, b.q4ToPxLong(phys));\n"
-      "      boolean zero = viewportHQ4 == 0, updJm = !hasJumpWatermark || a[6] > lastJumpSeq;\n"
-      "      boolean repos = !hasListWindow || windowHadZeroHeight != zero || logicalBaseYQ4 != a[2]\n"
-      "          || scrollGen != a[5] || updJm;\n"
-      "      long physQ4 = (zero || a[4] - a[2] < 0L) ? 0L : a[4] - a[2];\n"
-      "      hasListWindow = true; windowHadZeroHeight = zero; contentHQ4 = content; logicalBaseYQ4 = a[2];\n"
-      "      windowOriginYQ4 = a[3]; lastSurfaceHPx = surfHPx; scrollGen = a[5]; committedLogicalScrollYQ4 = a[4];\n"
-      "      if (updJm) { lastJumpSeq = a[6]; hasJumpWatermark = true; }\n"
-      "      o[0] = surfWPx; o[1] = surfHPx; o[2] = a[2]; o[3] = a[3];\n"
-      "      return repos ? b.q4ToPxLong(physQ4) : -1;\n"
-      "    }\n"
-      "    int onScroll(AndroidViewBackend b, int t, long nowNs, int viewH, long[] o) {\n"
-      "      hasPendingPhysicalScroll = false;\n"
-      "      int vel = hasLastScrollTime\n"
-      "          ? (int) TextMeasureCache.scalarPlan(6, (long) t - (long) lastScrollY, nowNs - lastScrollTimeNs, 0f)\n"
-      "          : 0;\n"
-      "      lastScrollY = t;\n      lastScrollTimeNs = nowNs;\n      hasLastScrollTime = true;\n"
-      "      long logicalYQ4 = Math.max(0L, logicalBaseYQ4 + b.pxToQ4(t));\n"
-      "      pendingLogicalScrollYQ4 = logicalYQ4;\n      hasPendingScroll = true;\n"
-      "      o[0] = logicalYQ4; o[1] = (viewportHQ4 > 0) ? viewportHQ4 : b.pxToQ4(viewH); o[2] = vel;\n"
-      "      return 1;\n"
-      "    }\n"
-      "  }\n"))
-
-;; Return part 11 of the live JVM test runner (scrollHostOp 200k vs RefScroll, backend scroll wiring end to end).
-(def- jvm-runner-part-11 () -> str
-  (cat
-      "  private static void runScrollHostChecks(AndroidViewBackend b) {\n"
-      "    java.util.Random r = new java.util.Random(0x10ADL);\n"
-      "    float d = b.getDensity();\n"
-      "    long[] ss = new long[TextMeasureCache.SCROLL_WORDS], o1 = new long[4], o2 = new long[4];\n"
-      "    int[] seen = new int[16];\n"
-      "    RefScroll ref = new RefScroll();\n"
-      "    chk(TextMeasureCache.scrollHostOp(new long[13], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, d, o1) == -2\n"
-      "        && TextMeasureCache.scrollHostOp(ss, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, d, o1) == -2\n"
-      "        && TextMeasureCache.scrollHostOp(ss, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, d, ss) == -2\n"
-      "        && TextMeasureCache.scrollHostOp(ss, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, d, new long[2]) == -2\n"
-      "        && TextMeasureCache.scrollHostOp(null, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, d, null) == -2\n"
-      "        && java.util.Arrays.equals(ss, new long[14]), \"scrollHostOp guards\");\n"
-      "    for (int i = 0; i < 200000; i++) {\n"
-      "      if (i % 2048 == 0) {\n"
-      "        ref = new RefScroll(); ref.isLazyList = r.nextBoolean(); ss = ref.pack();\n"
-      "      }\n"
-      "      int op = r.nextInt(8), got, want;\n"
-      "      long a0 = r.nextInt(4000) - 500, a1 = r.nextInt(4000) - 500;\n"
-      "      java.util.Arrays.fill(o1, 77L); java.util.Arrays.fill(o2, 77L);\n"
-      "      if (op == 0) {\n"
-      "        int mode = r.nextInt(4);\n        a1 = r.nextInt(6);\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, 0, a0, a1, mode, 0, 0, 0, 0, 0, 0, d, o1);\n"
-      "        want = ref.scrollTo(d, a0, a1, mode);\n"
-      "      } else if (op == 1 || op == 2) {\n"
-      "        int y = r.nextInt(3000) - 100, sh = r.nextInt(3000) - 100, vh = r.nextInt(2000);\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, op, op == 1 ? y : sh, op == 1 ? sh : vh, vh,\n"
-      "            0, 0, 0, 0, 0, 0, d, o1);\n"
-      "        want = op == 1 ? ref.phys(y, sh, vh) : ref.onLayout(sh, vh);\n"
-      "        if (want >= 0) { ss[TextMeasureCache.SS_LAST_Y] = want; ref.lastScrollY = want; }\n"
-      "      } else if (op == 3 || op == 4) {\n"
-      "        int h = r.nextInt(4) == 0 ? 0 : r.nextInt(40000) - 100, w = r.nextInt(4) * 360 - 1;\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, op, h, w, 0, 0, 0, 0, 0, 0, 0, d, o1);\n"
-      "        want = op == 3 ? ref.setFrame(b, h, w, o2) : ref.contentH(b, h, w, o2);\n"
-      "      } else if (op == 5) {\n"
-      "        long[] a = {r.nextInt(100000), r.nextInt(2000) - 100, r.nextInt(30000), r.nextInt(30000),\n"
-      "            r.nextInt(60000) - 1000, r.nextInt(3), r.nextInt(6), r.nextInt(3000000), r.nextInt(3) * 500 - 1};\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, 5, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],\n"
-      "            d, o1);\n"
-      "        want = ref.listWindow(b, a, o2);\n"
-      "      } else if (op == 6) {\n"
-      "        a0 = r.nextInt(3);\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, 6, a0, a1, 0, 0, 0, 0, 0, 0, 0, d, o1);\n"
-      "        want = ref.scrollGen == a0 ? 1 : 0;\n"
-      "        if (want == 1) { ref.hasPendingScroll = false; ref.committedLogicalScrollYQ4 = a1; }\n"
-      "      } else {\n"
-      "        int t = r.nextInt(200000) - 1000, vh = r.nextInt(3000);\n"
-      "        long now = ref.lastScrollTimeNs + r.nextInt(40000000) - 1000;\n"
-      "        got = TextMeasureCache.scrollHostOp(ss, 7, t, now, vh, 0, 0, 0, 0, 0, 0, d, o1);\n"
-      "        want = ref.onScroll(b, t, now, vh, o2);\n"
-      "      }\n"
-      "      boolean outs = op < 3 || op == 6 || (got == 0 && op != 5) || java.util.Arrays.equals(o1, o2);\n"
-      "      chk(got == want && outs && java.util.Arrays.equals(ss, ref.pack()), \"scroll host #\" + i\n"
-      "          + \" op \" + op + \" got \" + got + \" want \" + want + \" ss \" + java.util.Arrays.toString(ss));\n"
-      "      seen[op * 2 + (got > 0 ? 1 : 0)]++;\n"
-      "    }\n"
-      "    for (int k = 0; k < 16; k++) {\n"
-      "      chk(k == 14 || seen[k] > 500, \"scroll host coverage \" + k + \": \" + seen[k]);\n"
-      "    }\n"
-      "    runScrollWiringChecks(b);\n"
-      "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM scroll host 200k vs replaced AlienScrollView\"\n"
-      "        + \" Java + backend LAZY_LIST wiring)\");\n"
-      "  }\n"
-      "  /* End-to-end LAZY_LIST through the backend: frame, window install, deferred offset, scroll events, acks. */\n"
-      "  private static void runScrollWiringChecks(AndroidViewBackend b) {\n"
-      "    final long[] ev = new long[4];\n"
-      "    b.setScrollListener((nid, hid, y, vpH, vel, ep, gen, inc) -> {\n"
-      "      ev[0]++; ev[1] = y; ev[2] = vpH; ev[3] = gen;\n"
-      "    });\n"
-      "    b.createView(60, AmProtocol.VIEW_LAZY_LIST);\n"
-      "    AndroidViewTypes.AlienScrollView sv =\n"
-      "        (AndroidViewTypes.AlienScrollView) ((android.view.ViewGroup) b.getMountedView(60)).getChildAt(0);\n"
-      "    b.setFrame(60, 0, 0, 6400, 12800);\n"
-      "    chk(sv.ss[8] == 12800 && sv.ss[9] == b.q4ToPx(6400) && sv.ss[0] == 1L, \"lazy frame\");\n"
-      "    b.setListWindow(60, 1L, 1000L, 640, 0L, 20L, 1600L, 0L, 4800L, 2L, 3L);\n"
-      "    int sh = Math.max(0, b.q4ToPxLong(Math.min(640000L, AmProtocol.lazyPhysSurfaceQ4(b.scaleQ4()))));\n"
-      "    chk(sv.surface.getSurfaceHeightPx() == sh && sv.surface.getLogicalBaseYQ4() == 1600L\n"
-      "        && sv.ss[TextMeasureCache.SS_COMMITTED_Y] == 4800L && (sv.ss[0] & 64L) != 0L\n"
-      "        && sv.ss[13] == b.q4ToPxLong(3200L), \"window install defers offset until layout\");\n"
-      "    int vh = b.q4ToPx(12800), flushed = (int) Math.min(sv.ss[13], Math.max(0, sh - vh));\n"
-      "    sv.surface.layout(0, 0, b.q4ToPx(6400), sh);\n"
-      "    sv.layout(0, 0, b.q4ToPx(6400), vh);\n"
-      "    chk(sh > 0 && sv.getScrollY() == flushed && (sv.ss[0] & 64L) == 0L && ev[0] == 0L, \"layout flush\");\n"
-      "    sv.scrollTo(0, sv.getScrollY() + 40);\n"
-      "    chk(ev[0] == 1L && ev[1] == 1600L + b.pxToQ4(sv.getScrollY()) && ev[2] == 12800L && ev[3] == 2L,\n"
-      "        \"onScroll event\");\n"
-      "    b.ackScroll(60, 1L, 0L, 7777L);\n"
-      "    chk(sv.ss[TextMeasureCache.SS_COMMITTED_Y] == 4800L && (sv.ss[0] & 16L) != 0L, \"stale ack ignored\");\n"
-      "    b.ackScroll(60, 2L, 0L, 7777L);\n"
-      "    chk(sv.ss[TextMeasureCache.SS_COMMITTED_Y] == 7777L && (sv.ss[0] & 16L) == 0L, \"ack\");\n"
-      "    b.scrollTo(60, 3200L, 2L);\n"
-      "    chk(sv.ss[TextMeasureCache.SS_COMMITTED_Y] == 7777L, \"stale jumpSeq rejected\");\n"
-      "    b.scrollTo(60, 3200L, 4L);\n"
-      "    chk(sv.ss[TextMeasureCache.SS_COMMITTED_Y] == 3200L && sv.ss[2] == 4L\n"
-      "        && sv.getScrollY() == b.q4ToPxLong(1600L) && ev[0] == 1L, \"jump scroll suppressed\");\n"
-      "    b.createView(61, AmProtocol.VIEW_SCROLL_VIEW);\n"
-      "    AndroidViewTypes.AlienScrollView sc =\n"
-      "        (AndroidViewTypes.AlienScrollView) ((android.view.ViewGroup) b.getMountedView(61)).getChildAt(0);\n"
-      "    b.setPropInt(61, AmProtocol.PROP_SCROLL_CONTENT_H, 32000);\n"
-      "    b.setFrame(61, 0, 0, 3200, 6400);\n"
-      "    chk(sc.ss[5] == 32000L && sc.surface.getSurfaceHeightPx() == b.q4ToPx(32000), \"scroll content surface\");\n"
-      "    b.setScrollListener(null);\n"
-      "    b.destroyView(60); b.destroyView(61);\n"
-      "  }\n"))
-
-;; Return part 6 of the live JVM test runner (immediate compositor parity, 1 JNI crossing, 0 B, ns/op).
-(def- jvm-runner-part-6 () -> str
-  (cat
-      "  /* Immediate (non-animated) applyCompositorTransform: setter/dirty/pivot parity with the original Java\n"
-      "   * plan, exactly one JNI crossing per call, 0 B allocated, and ns/op vs an R1-style extra crossing. */\n"
-      "  private static void runCompositorGates() {\n"
-      "    AndroidViewTypes.NodeRecord rec =\n"
-      "        new AndroidViewTypes.NodeRecord(new android.view.View(new Context()), AmProtocol.VIEW_BOX);\n"
-      "    android.view.View v = rec.view;\n"
-      "    long[] st = rec.state;\n"
-      "    java.util.Random r = new java.util.Random(0x10A8L);\n"
-      "    float[] ds = {1.0f, 2.0f, 2.625f, 3.5f};\n"
-      "    int pivots = 0;\n"
-      "    for (int i = 0; i < 100000; i++) {\n"
-      "      TextMeasureCache.nodeReset(st, AmProtocol.VIEW_BOX);\n"
-      "      if (r.nextBoolean()) st[TextMeasureCache.NS_FLAGS] |= TextMeasureCache.NF_HAS_INIT_FRAME;\n"
-      "      st[18] = r.nextBoolean() ? 256 : r.nextInt(4096); st[19] = r.nextInt(65536) - 32768;\n"
-      "      st[20] = r.nextInt(65536) - 32768; st[21] = r.nextBoolean() ? 0 : r.nextInt(4096) - 2048;\n"
-      "      st[22] = -r.nextInt(2); st[24] = r.nextInt(65536); st[25] = r.nextInt(65536);\n"
-      "      float d = ds[r.nextInt(ds.length)];\n"
-      "      float tx = (st[19] / 16.0f) * d, ty = (st[20] / 16.0f) * d, rot = st[21] / 16.0f, sc = st[18] / 256.0f;\n"
-      "      float[] cur = {tx, ty, rot, sc, sc};\n"
-      "      if (r.nextBoolean()) for (int k = 0; k < 5; k++) if (r.nextBoolean()) cur[k] = pickF(r);\n"
-      "      v.setTranslationX(cur[0]); v.setTranslationY(cur[1]); v.setRotation(cur[2]);\n"
-      "      v.setScaleX(cur[3]); v.setScaleY(cur[4]); v.resetPivot();\n"
-      "      int dirty = r.nextInt(1 << 18);\n"
-      "      rec.dirtyFlags = dirty;\n"
-      "      boolean lazy = (st[1] & TextMeasureCache.NF_HAS_INIT_FRAME) != 0L && (dirty & 64) == 0\n"
-      "          && (st[21] != 0L || st[18] != 256L);\n"
-      "      int m = refApply(new float[]{tx, ty, rot, sc, cur[0], cur[1], cur[2], cur[3], cur[4]},\n"
-      "          lazy ? dirty | 64 : dirty);\n"
-      "      long n0 = SdkLeafJniProbe.calls();\n"
-      "      AndroidViewChromeStyle.applyCompositorTransform(rec, d);\n"
-      "      chk(SdkLeafJniProbe.calls() - n0 == 1L, \"single JNI crossing #\" + i);\n"
-      "      chk(Float.floatToIntBits(v.getTranslationX()) == Float.floatToIntBits((m & 1) != 0 ? tx : cur[0])\n"
-      "          && Float.floatToIntBits(v.getTranslationY()) == Float.floatToIntBits((m & 2) != 0 ? ty : cur[1])\n"
-      "          && Float.floatToIntBits(v.getRotation()) == Float.floatToIntBits((m & 4) != 0 ? rot : cur[2])\n"
-      "          && Float.floatToIntBits(v.getScaleX()) == Float.floatToIntBits((m & 8) != 0 ? sc : cur[3])\n"
-      "          && Float.floatToIntBits(v.getScaleY()) == Float.floatToIntBits((m & 8) != 0 ? sc : cur[4])\n"
-      "          && rec.dirtyFlags == (m >>> 4), \"immediate setter parity #\" + i);\n"
-      "      float pw = Math.max(0, Math.round((st[24] / 16.0f) * d)) * 0.5f;\n"
-      "      float ph = Math.max(0, Math.round((st[25] / 16.0f) * d)) * 0.5f;\n"
-      "      chk(v.isPivotSet() == lazy && (!lazy || (v.getPivotX() == pw && v.getPivotY() == ph)), \"pivot #\" + i);\n"
-      "      if (lazy) pivots++;\n"
-      "    }\n"
-      "    chk(pivots > 10000, \"immediate lazy pivot coverage \" + pivots);\n"
-      "    timeImmediateUpdates(rec, \"-Xcheck:jni\");\n"
-      "  }\n"
-      "  /* Steady 120 Hz pan: best-of-3 x 100k immediate updates (one setter each); 0 B and 1 crossing per call. */\n"
-      "  private static void timeImmediateUpdates(AndroidViewTypes.NodeRecord rec, String mode) {\n"
-      "    android.view.View v = rec.view;\n"
-      "    long[] st = rec.state, xo = rec.xformOut;\n"
-      "    TextMeasureCache.nodeReset(st, AmProtocol.VIEW_BOX);\n"
-      "    st[TextMeasureCache.NS_FLAGS] |= TextMeasureCache.NF_HAS_INIT_FRAME;\n"
-      "    rec.dirtyFlags = 0; v.setTranslationX(0f); v.setTranslationY(0f); v.setRotation(0f);\n"
-      "    v.setScaleX(1f); v.setScaleY(1f);\n"
-      "    com.sun.management.ThreadMXBean mx =\n"
-      "        (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();\n"
-      "    long tid = Thread.currentThread().getId();\n"
-      "    long m0 = mx.getThreadAllocatedBytes(tid), m1 = mx.getThreadAllocatedBytes(tid), ovh = m1 - m0;\n"
-      "    long bestNew = Long.MAX_VALUE, bestOld = Long.MAX_VALUE, minAlloc = Long.MAX_VALUE, sink = 0;\n"
-      "    for (int rep = 0; rep < 8; rep++) {\n"
-      "      long c0 = SdkLeafJniProbe.calls(), a0 = mx.getThreadAllocatedBytes(tid), t0 = System.nanoTime();\n"
-      "      for (int k = 0; k < 100000; k++) {\n"
-      "        st[19] = k & 1023;\n"
-      "        AndroidViewChromeStyle.applyCompositorTransform(rec, 2.0f);\n"
-      "      }\n"
-      "      long t1 = System.nanoTime(), a1 = mx.getThreadAllocatedBytes(tid), c1 = SdkLeafJniProbe.calls();\n"
-      "      chk(c1 - c0 == 100000L, \"100k updates == 100k JNI crossings, got \" + (c1 - c0));\n"
-      "      if (rep >= 5) { bestNew = Math.min(bestNew, t1 - t0); minAlloc = Math.min(minAlloc, (a1 - a0) - ovh); }\n"
-      "      t0 = System.nanoTime();\n"
-      "      for (int k = 0; k < 100000; k++) {\n"
-      "        st[19] = k & 1023;\n"
-      "        int act = TextMeasureCache.compositorPlan(st, 2.0f, v.getTranslationX(), v.getTranslationY(),\n"
-      "            v.getRotation(), v.getScaleX(), v.getScaleY(), rec.dirtyFlags << 4, xo);\n"
-      "        float tx = Float.intBitsToFloat((int) xo[0]);\n"
-      "        int mm = TextMeasureCache.xformApply(tx, Float.intBitsToFloat((int) xo[1]),\n"
-      "            Float.intBitsToFloat((int) xo[2]), Float.intBitsToFloat((int) xo[3]), v.getTranslationX(),\n"
-      "            v.getTranslationY(), v.getRotation(), v.getScaleX(), v.getScaleY(), rec.dirtyFlags);\n"
-      "        if ((mm & 1) != 0) v.setTranslationX(tx);\n"
-      "        rec.dirtyFlags = mm >>> 4; sink += act;\n"
-      "      }\n"
-      "      if (rep >= 5) bestOld = Math.min(bestOld, System.nanoTime() - t0);\n"
-      "    }\n"
-      "    chk(minAlloc == 0L && sink != 0L, \"immediate compositor 0-alloc, got \" + minAlloc + \" B\");\n"
-      "    System.out.println(\"[OK] test_android_sdk_leaf_s (immediate compositor, \" + mode + \": 1 JNI crossing,\"\n"
-      "        + \" 0 B/100k, \" + (bestNew / 100000.0) + \" ns/op vs R1-style extra xformApply crossing \"\n"
-      "        + (bestOld / 100000.0) + \" ns/op)\");\n"
-      "  }\n"
-      "}\n"))
-
 ;; Emit JVM test runner invoking full BackendReuseTest + AlienJniBridge.loadLibraryPath probe.
 (def- emit-jvm-runner ((dir str)) -> i64 (!fs !exec)
   (progn
     (emit-java dir "com/alien/touch/sdk/SdkLeafJvmRunner.java"
       (cat (jvm-runner-part-1) (jvm-runner-part-2) (jvm-runner-part-3) (jvm-runner-part-4) (jvm-runner-part-5)
-           (jvm-runner-part-7) (jvm-runner-part-8) (jvm-runner-part-9) (jvm-runner-part-10) (jvm-runner-part-11)
-           (jvm-runner-part-6)))
+           (jvm-runner-part-7) (jvm-runner-part-8) (jvm-runner-part-9) (sfx/jvm-runner-part-10) (sfx/jvm-runner-part-11)
+           (sfx/jvm-runner-part-12) (sfx/jvm-runner-part-13) (sfx/jvm-runner-part-6)))
     (emit-java dir "com/alien/touch/sdk/SdkLeafJniProbe.java"
       (cat "package com.alien.touch.sdk;\n"
            "/** Test-only JNI crossing counter exported by the instrumented test .so. */\n"
@@ -2673,6 +2233,45 @@
         (if (fx= (at r-lr 0) 0)
           (progn (print (s/trim (at r-lr 1))) 0)
           (progn (print-err (cat "[FAIL] Wave3Loader run:\n" (at r-lr 1) (at r-lr 2))) -1))))))
+
+;; Return the generated C body of `sig` up to its closing brace, or "" when absent.
+(def- jni-fn-body ((src str) (sig str)) -> str
+  (let ((i (s/index-of src sig)))
+    (if (fx< i 0)
+      ""
+      (let* ((rest (sub src i (len src)))
+             (j (s/index-of rest "\n}\n")))
+        (if (fx< j 0) "" (sub rest 0 j))))))
+
+;; Count Get/SetLongArrayRegion lines in `lines` as (vec calls unchecked); a call is unchecked when the next line
+;; is not an ExceptionCheck.
+(def- region-call-stats ((lines (list str)) (calls i64) (bad i64))
+  (if (null lines)
+    (vec calls bad)
+    (let* ((ln (car lines))
+           (nx (if (null (cdr lines)) "" (car (cdr lines))))
+           (hit (s/contains ln "LongArrayRegion("))
+           (ok (s/contains nx "ExceptionCheck(env)")))
+      (region-call-stats (cdr lines) (if hit (fx+ calls 1) calls) (if (and hit (not ok)) (fx+ bad 1) bad)))))
+
+;; Gate the generated bridge: every asset/alpha slice region copy is exception-checked, stateOp fn 10 keeps its
+;; packed no-op on a null array, fn 11/12 skip write-back on r < 0, and stateOp ends with an ExceptionCheck.
+(def- check-jni-hardening ((jni-c str)) (!io !fs-ro)
+  (let* ((src (read-file jni-c))
+         (as (region-call-stats (s/split-lines (jni-fn-body src "static jint asset_slice_op(")) 0 0))
+         (al (region-call-stats (s/split-lines (jni-fn-body src "static jint alpha_slice_op(")) 0 0))
+         (so (jni-fn-body src "TextMeasureCache_stateOp("))
+         (ok (and (fx= (at as 0) 5) (fx= (at as 1) 0) (fx= (at al 0) 2) (fx= (at al 1) 0)
+                  (s/contains so "return (fn == 10) ? (jint)((a3 & 0x3FFFFFF) << 3) : -1;")
+                  (s/contains so "am_sdk_s_text_rev_op(buf, n, a0, a1); ro = (r < 0); }")
+                  (s/contains so "am_sdk_s_surface_op(buf, n, a0, a1, a2, a3, a4); ro = (r < 0); }")
+                  (s/ends-with so "return (*env)->ExceptionCheck(env) ? -1 : (jint)r;"))))
+    (if ok
+      (progn (print "[OK] test_android_sdk_leaf_s (JNI bridge: 7/7 slice region copies exception-checked")
+             (print "     + stateOp fn 10 null no-op, fn 11/12 no write-back on r < 0, trailing ExceptionCheck)")
+             (vec 0 "" ""))
+      (vec 1 "" (cat "[FAIL] JNI hardening: asset " (str (at as 0)) "/" (str (at as 1)) " alpha " (str (at al 0)) "/"
+                         (str (at al 1)) " (calls/unchecked), or a stateOp gate is missing\n")))))
 
 ;; Instrument the generated JNI bridge with a per-entry crossing counter read by SdkLeafJniProbe.calls().
 (def- count-jni-crossings ((jni-c str)) (!fs !fs-ro)
@@ -2723,6 +2322,7 @@
                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                    (sh/path-join sdk-dir "gen_sdk_jni.aln") jni-c) "")
                            r-andc))
+                  (r-gen (if (fx= (at r-gen 0) 0) (check-jni-hardening jni-c) r-gen))
                   (r-gen (if (fx= (at r-gen 0) 0) (count-jni-crossings jni-c) r-gen))
                   (r-so (if (fx= (at r-gen 0) 0)
                           (sh/exec-cmd
@@ -2844,7 +2444,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 s4))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 42 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 46 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))

@@ -802,6 +802,7 @@
       "tests/touch/test_ios_smoke.aln"
       "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/test_android_sdk_leaf_s.aln"
+      "tests/touch/android_sdk_leaf_s_fixtures.aln"
       "tests/touch/test_android_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
