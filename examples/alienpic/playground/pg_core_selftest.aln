@@ -1,7 +1,7 @@
 ;;; examples/alienpic/playground/pg_core_selftest.aln -- Pure-Alien (--caps none) unit and
-;;; deterministic parity self-test covering all 14 playground_core.wasm modules: pg_share_codec,
+;;; deterministic parity self-test covering all 15 playground_core.wasm modules: pg_share_codec,
 ;;; pg_editor_core, pg_surface_core, pg_view_tree, pg_engine_core, pg_live_core, pg_os_core, pg_os_ui_core,
-;;; pg_packs_core, pg_wh_app_core, pg_step_kit, pg_os_script, pg_app_script, and pg_ml_worker_core.
+;;; pg_packs_core, pg_wh_app_core, pg_step_kit, pg_os_script, pg_app_script, pg_host_script, and pg_ml_worker_core.
 ;;; Returns 42 on pass; raises descriptive error on any mismatch.
 
 (import sjson :as j)
@@ -17,6 +17,7 @@
 (import pg_surface_core :as suc)
 (import pg_os_script :as oss)
 (import pg_app_script :as aps)
+(import pg_host_script :as hss)
 (import pg_ml_worker_core :as mlw)
 
 ;; Assert predicate ok or fail with message msg.
@@ -374,9 +375,10 @@
     (ok (and (fx= (len ops) (fx+ 15 (fx* 3 45))) (equal (str (at (at ops 0) 0)) "gradient")
              (equal (str (at (at ops (fx- (len ops) 1)) 1)) "Mars Live Capture")) "nebula canvas ops")))
 
-;; Run one request through the OS host script machine ("os") or the Workbench flow machine ("app").
+;; Run one request through the OS host script ("os"), host flow ("host"), or Workbench flow ("app") machine.
 (def- step-m ((which str) (q (map str any))) -> (map str any)
-  (if (equal which "os") (oss/os-script-step q) (aps/app-script-step q)))
+  (cond ((equal which "os") (oss/os-script-step q)) ((equal which "host") (hss/host-script-step q))
+        (t (aps/app-script-step q))))
 
 ;; Resume step machine which with continuation k, host result res, and live view.
 (def- resume ((which str) (k any) (res any) (live (map str any))) -> (map str any)
@@ -388,6 +390,216 @@
 
 ;; Host step vector of step-machine response r as a printable string.
 (def- step-of ((r (map str any))) -> str (j/encode (j/jget-vec r "step" (vec))))
+
+;; Final result map of a finished step-machine response r.
+(def- result-of ((r (map str any))) -> (map str any) (j/jget-map r "result" (map)))
+
+;; Resume host flow response r with each host result in xs (same live view), returning the last response.
+(def- chain ((r (map str any)) (xs (list any)) (live (map str any))) -> (map str any)
+  (if (null xs) r (chain (resume "host" (get-or r "k" nil) (car xs) live) (cdr xs) live)))
+
+;; Host step element i of step-machine response r ("" when absent).
+(def- step-at ((r (map str any)) (i i64)) -> any
+  (let ((sv (j/jget-vec r "step" (vec)))) (if (fx< i (len sv)) (at sv i) "")))
+
+;; Route of the blocked-request entry in a finished engine_req response r.
+(def- entry-route ((r (map str any))) -> str (j/jget-str (j/jget-map (result-of r) "entry" (map)) "route" ""))
+
+;; True iff finished host flow response r failed closed with an error containing sub.
+(def- flow-err-p ((r (map str any)) (sub str)) -> bool
+  (and (not (j/jget-bool (result-of r) "ok" t)) (s/contains (j/jget-str (result-of r) "error" "") sub)))
+
+;; engine_req args for method m, path p, callerDomain dom, AlienOS gate flag gate, and persisted reload flag rl.
+(def- eng-rq ((m str) (p str) (dom any) (gate bool) (rl bool)) -> (map str any)
+  (put (put (put (put (put (put (put (map) "method" m) "path" p) "query" "") "payload" "") "dom" dom)
+            "gate" (j/json-bool gate)) "reload" (j/json-bool rl)))
+
+;; Test the host engine_req flow: callerDomain, mutation reload (pc 1), read/write gates, strict acks, continuations.
+(def- test-host-engine () -> bool
+  (let* ((h "host")
+         (lv (put (put (put (put (map) "ms" 1.5) "lastTxId" 7) "walBytes" 10) "ckptBytes" 20))
+         (yes (put (map) "ok" (j/json-true)))
+         (_ (ok (equal (entry-route (start h "engine_req" (eng-rq "GET" "/api/feed" 5 t t) lv)) "alienos_cap_denied")
+                "engine_req non-string callerDomain refused"))
+         (_ (ok (equal (entry-route (start h "engine_req" (eng-rq "GET" "/api/feed" "" t t) lv)) "alienos_cap_denied")
+                "engine_req empty callerDomain refused"))
+         (e1 (start h "engine_req" (eng-rq "GET" "/api/feed" "workbench" t t) lv))
+         (_ (ok (equal (step-of e1) "[\"gate\",false,\"GET /api/feed\",\"workbench\"]") "engine_req read gate step"))
+         (e2 (resume h (get e1 "k") (put (fail-m) "error" "ERR_X") lv))
+         (_ (ok (s/contains (j/jget-str (j/jget-map (result-of e2) "entry" (map)) "body" "") "ERR_X")
+                "engine_req gate denial"))
+         (e3 (result-of (resume h (get e1 "k") yes lv)))
+         (_ (ok (and (not (j/jget-bool e3 "blocked" t)) (not (j/jget-bool e3 "requiresWrite" t)))
+                "engine_req read admit"))
+         (_ (ok (and (equal (entry-route (resume h (get e1 "k") nil lv)) "alienos_cap_denied")
+                     (equal (entry-route (resume h (get e1 "k") (map) lv)) "alienos_cap_denied")
+                     (equal (entry-route (resume h (get e1 "k") (put (map) "ok" "true") lv)) "alienos_cap_denied")
+                     (equal (entry-route (resume h (get e1 "k") (put (map) "ok" 1) lv)) "alienos_cap_denied")
+                     (equal (entry-route (resume h (get e1 "k") (j/json-true) lv)) "alienos_cap_denied"))
+                "engine_req missing/malformed gate acks fail closed"))
+         (w0 (start h "engine_req" (eng-rq "POST" "/api/posts" "workbench" t t) lv))
+         (_ (ok (equal (step-of w0) "[\"reload\"]") "engine_req mutation reload step (pc 1)"))
+         (w1 (resume h (get w0 "k") nil lv))
+         (_ (ok (equal (step-of w1) "[\"gate\",true,\"POST /api/posts\",\"workbench\"]") "engine_req write gate step"))
+         (_ (ok (j/jget-bool (result-of (resume h (get w1 "k") yes lv)) "requiresWrite" nil) "engine_req write admit"))
+         (_ (ok (equal (step-at (start h "engine_req" (eng-rq "POST" "/api/posts" "workbench" t nil) lv) 0) "gate")
+                "engine_req skipReload goes straight to the gate"))
+         (_ (ok (j/jget-bool (result-of (start h "engine_req" (eng-rq "POST" "/api/posts" "workbench" nil nil) lv))
+                             "requiresWrite" nil)
+                "engine_req ungated write admitted"))
+         (e4 (start h "engine_req" (put (eng-rq "POST" "/api/posts" "workbench" t t) "framed" (j/json-true)) lv))
+         (_ (ok (equal (entry-route e4) "framed_readonly_lockout") "engine_req framed lockout"))
+         (k1 (get e1 "k")))
+    (ok (and (not (j/jget-bool (resume h (put k1 "pc" 0) nil lv) "ok" t))
+             (not (j/jget-bool (resume h (put k1 "pc" 100) nil lv) "ok" t))
+             (not (j/jget-bool (resume h (put k1 "pc" "2") nil lv) "ok" t))
+             (not (j/jget-bool (resume h (put k1 "v" 5) nil lv) "ok" t))
+             (not (j/jget-bool (resume h 7 nil lv) "ok" t))
+             (not (j/jget-bool (step-m h (put (put (map) "k" k1) "live" lv)) "ok" t))
+             (flow-err-p (resume h (put k1 "pc" 3) yes lv) "malformed continuation")
+             (not (j/jget-bool (start h "nope" (map) lv) "ok" t)))
+        "host flow continuation contract (pc in [1, 99], object v, explicit res, known flow)")))
+
+;; Pack manifest entry with exact size n and SHA-256 sha.
+(def- pk-entry ((n i64) (sha str)) -> (map str any)
+  (put (put (put (map) "file" "ok.bin") "bytes" n) "sha256" sha))
+
+;; Host-read bytes summary {n, sha}.
+(def- pk-read ((n i64) (sha str)) -> (map str any) (put (put (map) "n" n) "sha" sha))
+
+;; Start pack_load (Cache API on/off) and resume it through the manifest step up to the memory probe.
+(def- pk-at-mem ((caches bool) (sha str)) -> (map str any)
+  (chain (start "host" "pack_load" (put (put (put (map) "key" "ok") "base" "./packs/") "caches" (j/json-bool caches))
+                (map))
+         (list (pk-entry 4 sha)) (map)))
+
+;; Test the host pack_load flow: memory hit, Cache API hit/mismatch/miss, HTTP errors, verify, remember, put.
+(def- test-host-packs () -> bool
+  (let* ((h "host")
+         (sha (s/repeat "ab" 32))
+         (bad (s/repeat "cd" 32))
+         (m0 (pk-at-mem t sha))
+         (_ (ok (and (equal (step-at m0 0) "mem") (equal (j/jget-str (step-at m0 1) "url" "") "./packs/ok.bin"))
+                "pack_load plan -> mem probe"))
+         (_ (ok (j/jget-bool (result-of (resume h (get m0 "k") (j/json-true) (map))) "fromCache" nil)
+                "pack_load memory hit"))
+         (c0 (resume h (get m0 "k") (j/json-false) (map)))
+         (_ (ok (equal (step-of c0) "[\"cached\"]") "pack_load Cache API probe"))
+         (c1 (resume h (get c0 "k") (pk-read 4 sha) (map)))
+         (_ (ok (equal (step-of c1) "[\"remember\"]") "pack_load Cache API hit verified -> remember"))
+         (_ (ok (j/jget-bool (result-of (resume h (get c1 "k") nil (map))) "fromCache" nil) "pack_load Cache API done"))
+         (c2 (resume h (get c0 "k") (pk-read 4 bad) (map)))
+         (_ (ok (equal (step-of c2) "[\"evict\"]") "pack_load Cache API SHA mismatch evicts"))
+         (_ (ok (equal (step-of (resume h (get c2 "k") nil (map))) "[\"fetch\"]") "pack_load evict -> network"))
+         (_ (ok (equal (step-of (resume h (get c0 "k") (pk-read 3 sha) (map))) "[\"evict\"]")
+                "pack_load Cache API size mismatch evicts"))
+         (f0 (resume h (get c0 "k") nil (map)))
+         (_ (ok (equal (step-of f0) "[\"fetch\"]") "pack_load Cache API miss -> network"))
+         (_ (ok (flow-err-p (resume h (get f0 "k") (put (map) "status" 404) (map)) "HTTP 404 fetching ok.bin")
+                "pack_load HTTP status error"))
+         (_ (ok (not (j/jget-bool (result-of (resume h (get f0 "k") (pk-read 4 bad) (map))) "ok" t))
+                "pack_load network verify failure"))
+         (_ (ok (not (j/jget-bool (result-of (resume h (get f0 "k") nil (map))) "ok" t))
+                "pack_load malformed network read"))
+         (n1 (chain f0 (list (pk-read 4 sha)) (map)))
+         (_ (ok (equal (step-of n1) "[\"pre\"]") "pack_load network verified -> preCacheCheck"))
+         (n2 (resume h (get n1 "k") nil (map)))
+         (_ (ok (equal (step-of n2) "[\"remember\"]") "pack_load preCacheCheck -> remember"))
+         (n3 (resume h (get n2 "k") nil (map)))
+         (_ (ok (equal (step-of n3) "[\"put\"]") "pack_load remember -> Cache API put"))
+         (_ (ok (equal (j/jget-bool (result-of (resume h (get n3 "k") nil (map))) "fromCache" t) nil)
+                "pack_load network done"))
+         (x0 (pk-at-mem nil sha))
+         (x1 (chain x0 (list (j/json-false)) (map)))
+         (_ (ok (equal (step-of x1) "[\"fetch\"]") "pack_load no Cache API -> network"))
+         (x2 (chain x1 (list (pk-read 4 sha) nil nil) (map))))
+    (ok (and (j/jget-bool (result-of x2) "ok" nil) (not (j/jget-bool (result-of x2) "fromCache" t)))
+        "pack_load no Cache API skips put")))
+
+;; UI live view: host flag, current schema hash cur, next AMBC length, and gesture-tape turns.
+(def- ui-live ((host bool) (cur str) (next i64) (tape i64)) -> (map str any)
+  (put (put (put (put (put (put (map) "host" (j/json-bool host)) "prev" (j/json-true)) "cur" cur) "next" next)
+            "tape" tape) "failedTurn" 3))
+
+;; Compile summary with mode, AMDP length amdp, and schema hash.
+(def- ui-c ((mode i64) (amdp i64) (hash str)) -> (map str any)
+  (put (put (put (put (put (put (put (map) "ok" (j/json-true)) "error" "") "ms" 2.0) "mode" mode) "amdp" amdp) "fns" 1)
+       "hash" hash))
+
+;; Start ui_apply and resume it through the busy status and compile steps with compile summary c.
+(def- ui-at ((c any) (live (map str any))) -> (map str any)
+  (chain (start "host" "ui_apply" (map) live) (list nil c) live))
+
+;; Status kind and label of a ui_apply status step r joined as "kind|label".
+(def- ui-st ((r (map str any))) -> str (cat (str (step-at r 1)) "|" (str (step-at r 2))))
+
+;; True iff resuming ui_apply response r with nil yields a finished {applied: want}.
+(def- ui-done-p ((r (map str any)) (live (map str any)) (want bool)) -> bool
+  (let ((d (result-of (resume "host" (get-or r "k" nil) nil live))))
+    (and (j/jget-bool d "ok" nil) (equal (j/jget-bool d "applied" (not want)) want))))
+
+;; Test the host ui_apply ladder: compile error, no-op, AMDP delta, empty AMBC, tape, live, rollback, fallback, remount.
+(def- test-host-ui () -> bool
+  (let* ((h "host")
+         (lv (ui-live t "h0" 100 0))
+         (tl (ui-live t "h0" 100 2))
+         (u2 (resume h (get (resume h (get (start h "ui_apply" (map) (map)) "k") nil (map)) "k")
+                     (put (put (fail-m) "error" "boom") "ms" 1.25) (map)))
+         (_ (ok (equal (step-of u2) "[\"status\",\"err\",\"UI compile error: boom\",\"1.3 ms\"]")
+                "ui_apply compile error"))
+         (n0 (ui-at (ui-c 0 0 "h1") lv))
+         (_ (ok (equal (step-of n0) "[\"commit\",null,false]") "ui_apply no-op commit"))
+         (n1 (resume h (get n0 "k") nil lv))
+         (_ (ok (and (equal (ui-st n1) "ok|No-op edit (0 fns recompiled)") (ui-done-p n1 lv t))
+                "ui_apply no-op status"))
+         (d0 (ui-at (ui-c 1 5 "h0") lv))
+         (_ (ok (equal (step-of d0) "[\"delta\"]") "ui_apply AMDP delta step"))
+         (d1 (resume h (get d0 "k") (j/json-true) lv))
+         (_ (ok (equal (step-of d1) "[\"reload\",\"live\"]") "ui_apply delta -> live reload"))
+         (d2 (resume h (get d1 "k") 0 lv))
+         (_ (ok (equal (step-of d2) "[\"commit\",\"h0\",true]") "ui_apply live ok commits"))
+         (d3 (resume h (get d2 "k") nil lv))
+         (_ (ok (and (equal (str (step-at d3 1)) "ok") (ui-done-p d3 lv t)) "ui_apply live ok status"))
+         (e0 (ui-at (ui-c 2 0 "h1") (ui-live t "h0" 0 0)))
+         (e1 (resume h (get e0 "k") nil lv))
+         (_ (ok (and (equal (step-of e0) "[\"restore\"]")
+                     (equal (ui-st e1) "err|UI compile produced empty AMBC payload") (ui-done-p e1 lv nil))
+                "ui_apply empty AMBC restores"))
+         (t0 (ui-at (ui-c 2 0 "h1") tl))
+         (_ (ok (equal (step-of t0) "[\"reload\",\"tape\"]") "ui_apply gesture-tape replay"))
+         (_ (ok (equal (step-of (resume h (get t0 "k") 0 tl)) "[\"commit\",\"h1\",true]") "ui_apply tape replay ok"))
+         (t1 (chain t0 (list -5 nil) tl))
+         (_ (ok (and (equal (ui-st t1) "err|Gesture tape replay rolled back at turn 3 (rc=-5); prior frame preserved")
+                     (ui-done-p t1 tl nil))
+                "ui_apply tape failure rolls back"))
+         (r1 (chain (ui-at (ui-c 2 0 "h1") lv) (list -7 nil) lv))
+         (_ (ok (and (equal (ui-st r1) "err|Live hot-reload rolled back (rc=-7); prior frame preserved")
+                     (ui-done-p r1 lv nil))
+                "ui_apply live rollback"))
+         (f0 (resume h (get (ui-at (ui-c 2 0 "h0") lv) "k") -1 lv))
+         (_ (ok (equal (step-of f0) "[\"reload\",\"plain\"]") "ui_apply same-hash fallback reload"))
+         (f1 (chain f0 (list 0 nil) lv))
+         (_ (ok (and (equal (ui-st f1) "ok|Hot-reloaded alienpic.aln (state preserved!)") (ui-done-p f1 lv t))
+                "ui_apply same-hash fallback ok"))
+         (f3 (chain f0 (list "x" nil) lv))
+         (_ (ok (and (equal (step-of (resume h (get f0 "k") "x" lv)) "[\"restore\"]")
+                     (equal (ui-st f3) "err|UI reload failed: malformed reload result") (ui-done-p f3 lv nil))
+                "ui_apply malformed fallback reload restores (never remounts)"))
+         (f2 (resume h (get f0 "k") -3 lv))
+         (_ (ok (equal (step-of f2) "[\"commit\",\"h0\",true]") "ui_apply failed fallback remounts"))
+         (m0 (resume h (get (ui-at (ui-c 2 0 "h9") lv) "k") -14 lv))
+         (m1 (chain m0 (list nil nil) lv))
+         (_ (ok (and (equal (step-of m0) "[\"commit\",\"h9\",true]")
+                     (equal (ui-st m1) "ok|Recompiled & remounted alienpic.aln (new State schema)") (ui-done-p m1 lv t))
+                "ui_apply schema change remounts"))
+         (_ (ok (equal (step-of (ui-at (ui-c 2 0 "h9") (ui-live nil "" 100 0))) "[\"commit\",\"h9\",true]")
+                "ui_apply without a live host remounts"))
+         (b1 (chain (ui-at (ui-c 2 0 "h1") lv) (list "x" nil) lv)))
+    (ok (and (equal (ui-st b1) "err|UI reload failed: malformed reload result") (ui-done-p b1 lv nil))
+        "ui_apply malformed reload result restores and reports")))
+
+;; Fresh {ok: false} host result map.
+(def- fail-m () -> (map str any) (put (map) "ok" (j/json-false)))
 
 ;; Test the resumable OS host scripts, Workbench flows, and the ML worker state machine (Wave 8E).
 (def- test-step-machines () -> bool
@@ -427,7 +639,7 @@
          (w4 (resume ap (get w3 "k") (put (map) "res" (put (put (map) "ok" (j/json-true)) "ms" 5.55)) wl)))
     (ok (equal (j/encode (at (j/jget-vec w4 "step" (vec)) 3)) "\"5.5 ms\"") "exact toFixed(1) ms metrics")))
 
-;; Pure entrypoint returning 42 when all 14 Pure-Alien Playground core module suites pass.
+;; Pure entrypoint returning 42 when all 15 Pure-Alien Playground core module suites pass.
 (def main () -> i64
   (test-share)
   (test-editor)
@@ -438,4 +650,7 @@
   (test-surface)
   (test-view-trees)
   (test-step-machines)
+  (test-host-engine)
+  (test-host-packs)
+  (test-host-ui)
   42)

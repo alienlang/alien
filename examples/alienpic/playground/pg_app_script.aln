@@ -385,27 +385,6 @@
   (def- end-status ((v (map str any)) (step (vec any))) -> (map str any)
     (k-step 99 (if (equal (str (at step 1)) "ok") v (put v "fail" (str (at step 2)))) step))
 
-  ;; Exact JS `x.toFixed(1)` for finite |x| < 1e14: round-half-up of the exact binary value of 10x, decided with an
-  ;; error-free TwoSum of 16x + 4x (both exact power-of-two scalings) against the midpoint 2*floor(10x) + 1.
-  (def- js-fixed1 ((x f64)) -> str
-    (cond
-      ((not (f64= x x)) "NaN")
-      ((not (and (f64< x 1.0e14) (f64> x -1.0e14))) (str x))
-      (t (let* ((neg (f64< x 0.0))
-                (a (if neg (f64- 0.0 x) x))
-                (fl (f64->int (f64* a 10.0)))
-                (p (f64* a 16.0))
-                (q (f64* a 4.0))
-                (s0 (f64+ p q))
-                (bb (f64- s0 p))
-                (err (f64+ (f64- p (f64- s0 bb)) (f64- q bb)))
-                (mid (f64 (fx+ (fx* fl 2) 1)))
-                (n (if (or (f64> s0 mid) (and (f64= s0 mid) (not (f64< err 0.0)))) (fx+ fl 1) fl)))
-           (cat (if (and neg (fx> n 0)) "-" "") (str (fx/ n 10)) "." (str (fxmod n 10)))))))
-
-  ;; Status metrics "<ms> ms" (JS `${ms.toFixed(1)} ms`).
-  (def- ms1 ((r any)) -> str (cat (js-fixed1 (j/jget-f64 r "ms" 0.0)) " ms"))
-
   ;; Report a strict canonical-VFS write denial for tab label, or continue with step at pc.
   (def- vfs-strict ((v (map str any)) (res any) (label str) (pc i64) (step (vec any))) -> (map str any)
     (if (r-ok res)
@@ -620,9 +599,6 @@
   (def- feed-403 ((err any)) -> (map str any)
     (feed-done (put (put (put (map) "status" 403) "body" (if (and (stringp err) (fx> (len err) 0)) err "ERR_CAP_DENIED"))
                     "applied" (j/json-false))))
-
-  ;; Gate result refused (an object with ok === false).
-  (def- refused-p ((r any)) -> bool (and (mapp r) (eq (get-or r "ok" nil) (j/json-false))))
 
   ;; Commit the (possibly ML-ranked) posts: emit the VM sync events, then record the query and run onCommit.
   (def- feed-emit ((v (map str any))) -> (map str any)

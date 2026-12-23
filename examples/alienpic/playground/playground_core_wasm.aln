@@ -19,6 +19,7 @@
 (import pg_os_script :as oss)
 (import pg_ml_worker_core :as mlw)
 (import pg_app_script :as aps)
+(import pg_host_script :as hss)
 
 ;; Maximum request size accepted across the Wasm32 FFI boundary (8 MiB for binary uploads).
 (def- max-in-bytes () -> i64 8388608)
@@ -80,12 +81,6 @@
     ((equal op "funnel_chart_spec") (lvc/svg-spec-tree (lvc/funnel-chart-spec (j/jget-vec req "rows" (vec)))))
     ((equal op "ml_curve_spec")
      (lvc/svg-spec-tree (lvc/ml-curve-spec (j/jget-vec req "history" (vec)) (j/jget-f64 req "baselineAuc" 0.58))))
-    ((equal op "engine_precheck")
-     (enc/engine-precheck-request (j/jget-str req "method" "GET") (j/jget-str req "path" "") (j/jget-str req "query" "")
-                                  (j/jget-str req "payload" "") (j/jget-bool req "isInternal" nil) (j/jget-bool req "framedReadOnly" nil)
-                                  (j/jget-str req "callerDomain" "workbench") (j/jget-bool req "hasOsGate" nil)
-                                  (j/jget-int req "lastTxId" 0) (j/jget-int req "walBytes" 0) (j/jget-int req "ckptBytes" 0)
-                                  (j/jget-f64 req "ms" 0.0)))
     ((equal op "engine_postcheck")
      (enc/engine-postcheck-response (j/jget-str req "method" "GET") (j/jget-str req "path" "") (j/jget-str req "query" "")
                                     (j/jget-int req "status" 0) (j/jget-str req "route" "") (j/jget-str req "contentType" "")
@@ -122,6 +117,7 @@
     ((equal op "os_script") (oss/os-script-step req))
     ((equal op "mlw_step") (mlw/mlw-step req))
     ((equal op "app_script") (aps/app-script-step req))
+    ((equal op "host_script") (hss/host-script-step req))
     ((equal op "os_ui_health")
      (osu/os-ui-health-tree (j/jget-map req "snap" (map)) (j/jget-map req "idle" (map))))
     ((equal op "os_ui_term_entry")
@@ -129,12 +125,6 @@
     ((equal op "os_ui_inspector")
      (osu/os-ui-inspector-tree (j/jget-str req "tab" "domains") (j/jget-map req "snap" (map))
                                 (j/jget-str req "focused" "") (j/jget-bool req "framedReadOnly" nil)))
-    ((equal op "pack_plan_load")
-     (pkc/pack-plan-load (get-or req "entry" nil) (j/jget-str req "key" "") (j/jget-bool req "optional" nil)
-                         (j/jget-bool req "framedReadOnly" nil) (j/jget-str req "packsBase" "./packs/")))
-    ((equal op "pack_verify_bytes")
-     (pkc/pack-verify-bytes (j/jget-str req "file" "") (get-or req "gotBytes" nil) (get-or req "expectedBytes" nil)
-                            (j/jget-str req "gotSha256" "") (j/jget-str req "expectedSha256" "")))
     ((equal op "pack_validate_import")
      (pkc/pack-validate-import (j/jget-str req "name" "") (j/jget-int req "size" 0) (j/jget-str req "kind" "")
                                (j/jget-bool req "framedReadOnly" nil)))
@@ -160,10 +150,6 @@
     ((equal op "app_ssr_doc")
      (wac/app-ssr-doc (j/jget-int req "pid" 0) (j/jget-int req "status" 0) (j/jget-str req "contentType" "")
                       (j/jget-str req "body" "") (j/jget-f64 req "ms" 0.0)))
-    ((equal op "app_ui_status")
-     (wac/app-ui-status (j/jget-int req "tapeTurns" 0) (j/jget-bool req "schemaChanged" nil) (j/jget-bool req "deltaUsed" nil)
-                        (j/jget-int req "amdpLen" 0) (j/jget-int req "recompFns" 0) (j/jget-int req "ambcLen" 0)
-                        (j/jget-f64 req "ms" 0.0) (j/jget-str req "schemaHash" "")))
     ((equal op "app_vfs_tab")
      (put (put (map) "ok" (j/json-true)) "tab" (wac/app-vfs-tab (j/jget-str req "path" ""))))
     ((equal op "app_tab_stack")
@@ -198,9 +184,6 @@
     ((equal op "app_share_restore") (wac/app-share-restore-plan (j/jget-map req "shared" (map))))
     ((equal op "app_tab_meta")
      (wac/app-tab-meta (j/jget-str req "tab" "ui") (j/jget-bool req "framedReadOnly" nil)))
-    ((equal op "app_ui_reload_err")
-     (wac/app-ui-reload-err (j/jget-str req "kind" "") (j/jget-int req "rc" 0) (j/jget-int req "failedTurn" -1)
-                            (j/jget-f64 req "ms" 0.0) (j/jget-int req "ambcLen" 0) (j/jget-str req "schemaHash" "")))
     (t (put (put (map) "ok" (j/json-false)) "error" (cat "Unknown pg_core_call op: " op)))))
 
 ;; Unified JSON RPC entrypoint for Pure-Alien Playground core operations.
@@ -218,7 +201,27 @@
                (resp (if (null r2) (dispatch-core-c op req) r2)))
           (write-out (j/encode resp) out-buf out-cap))))))
 
-;; Binary-safe RFC 7578 multipart builder.
+;; Lowercase hex of random byte values rnd[i..end) (non-integers count as 0; values masked to one byte).
+(def- rnd-hex ((rnd (vec any)) (i i64) (end i64)) -> str
+  (rnd-hex-lp rnd i end (strbuf-new (fx* 2 (fx- end i)))))
+
+;; Append the two hex digits of each rnd[i..end) byte to sb.
+(def- rnd-hex-lp ((rnd (vec any)) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (let* ((x (at rnd i))
+           (b (if (fixnump x) (fxand x 255) 0))
+           (hi (fxshr b 4))
+           (lo (fxand b 15)))
+      (rnd-hex-lp rnd (fx+ i 1) end
+                  (strbuf-push-byte! (strbuf-push-byte! sb (if (fx< hi 10) (fx+ hi 48) (fx+ hi 87)))
+                                     (if (fx< lo 10) (fx+ lo 48) (fx+ lo 87)))))))
+
+;; Eight 24-hex-char multipart boundary seeds from host random bytes rnd[0..96).
+(def- rnd-seeds ((rnd (vec any)) (k i64) (out (!vec any))) -> (vec any)
+  (if (fx>= k 8) out (rnd-seeds rnd (fx+ k 1) (put out k (rnd-hex rnd (fx* k 12) (fx* (fx+ k 1) 12))))))
+
+;; Binary-safe RFC 7578 multipart builder (seeds + fallback boundary derived from host `rnd` bytes when present).
 ;; Input:  [meta_len:u32_le] + meta_json + photo_bytes
 ;; Output: [ct_len:u32_le] + content_type_utf8 + body_bytes
 (def pg-build-multipart ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -234,8 +237,12 @@
             -1
             (let* ((meta (cdr dec))
                    (photo (sub raw poff in-len))
-                   (pr (lvc/build-multipart-bytes (j/jget-str meta "world" "") (j/jget-str meta "caption" "")
-                                                  photo (j/jget-vec meta "seeds" (vec)) (j/jget-str meta "fallback" "----AlienPic_fb")))
+                   (rnd (j/jget-vec meta "rnd" (vec)))
+                   (pr (lvc/build-multipart-bytes (j/jget-str meta "world" "") (j/jget-str meta "caption" "") photo
+                                                  (if (fx>= (len rnd) 112) (rnd-seeds rnd 0 (vec-make 8 nil))
+                                                    (j/jget-vec meta "seeds" (vec)))
+                                                  (if (fx>= (len rnd) 112) (cat "----AlienPic_" (rnd-hex rnd 96 112))
+                                                    (j/jget-str meta "fallback" "----AlienPic_fb"))))
                    (ct (car pr))
                    (body (cdr pr))
                    (packed (cat (u32-le (len ct)) ct body)))
