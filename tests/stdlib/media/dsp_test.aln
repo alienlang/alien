@@ -1,4 +1,4 @@
-;;; tests/stdlib/media/dsp_test.aln -- Pure suite for dsp, dsp_filter, dsp_spectral and dsp_core
+;;; tests/stdlib/media/dsp_test.aln -- Pure suite for num.dsp, num.dsp_filter, num.dsp_spectral and num.dsp_core
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/media/dsp_test.aln --run main
 ;;;
 ;;; Checks analytic properties (Butterworth -3 dB corners and scipy-exact coefficients, RBJ biquad gains,
@@ -9,9 +9,9 @@
 
 (import result :as res)
 (import ml.math_pure :as mp)
-(import dsp :as dsp)
-(import dsp_filter :as df)
-(import dsp_core :as dc)
+(import num.dsp :as dsp)
+(import num.dsp_filter :as df)
+(import num.dsp_core :as dc)
 (import media_stdlib_helpers :only (assert! gen-loop))
 
 ;; |a - b| <= tol.

@@ -204,7 +204,7 @@
 ;;;   linalg   num.linalg and num.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   ann      ann, ann_hnsw, ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/stdlib/data/ann_dos_time.aln, -O1/-O2).
-;;;   stats    stats / optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   stats    stats / num.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   trees    trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/stdlib/codec/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      bpe, bpe_pretok and text.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
@@ -354,7 +354,7 @@
 ;;;            compiles, pure deterministic/hostile decimal_rational_test.aln across all
 ;;;            modes, and live Python decimal/fractions oracle (cas_oracle_test.aln).
 
-;;;   dsp      dsp signal processing and audio DSP (dsp_core, dsp_filter, dsp_spectral, dsp): zero-caps
+;;;   dsp      dsp signal processing and audio DSP (num.dsp_core, num.dsp_filter, num.dsp_spectral, num.dsp): zero-caps
 ;;;         strict compile checks of every module, the pure suite (tests/stdlib/media/dsp_test.aln, pinned DSP_SHA256 bit parity
 ;;;         across -O1/-O2/GC64K and AArch64 -O2 under qemu-aarch64), the hostile gate (tests/stdlib/media/dsp_hostile_test.aln:
 ;;;         review regressions, crafted sweep + 52,000 mutated calls under xa-try over every public entry point at -O2
@@ -4134,7 +4134,7 @@
       (ra run-modes "linalg --strict-types --caps none" "tests/stdlib/math/linalg_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "linalg" "tests/stdlib/math/linalg_test.aln")))
     ;; Strict module builds, exact transcript parity, and a bounded edge corpus in both -O2 modes.
-    (sec "autodiff" '((rat run-pdf-compiles ("num.autodiff_rules" "num.autodiff" "num.autodiff_rev" "num.autodiff_vec" "nlsq_linear" "nlsq"))
+    (sec "autodiff" '((rat run-pdf-compiles ("num.autodiff_rules" "num.autodiff" "num.autodiff_rev" "num.autodiff_vec" "num.nlsq_linear" "num.nlsq"))
       (ra run-modes "autodiff analytic and solver oracles" "tests/stdlib/math/autodiff_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat transcript-parity "autodiff" "tests/stdlib/math/autodiff_test.aln")
       (ra run-modes "autodiff 54,000 randomized edge cases" "tests/stdlib/math/autodiff_edge_test.aln" strict "ALL_TESTS_PASSED" (o2 o2gc))
@@ -4178,12 +4178,12 @@
         "(import num.autodiff :as ad)\n(import num.autodiff_vec :as v)\n(def main () -> i64 (let* ((lim (ad/ad-limits)) ((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 lim) 1)) ((val v/VtapeVal) (v/ad-vtape-val-input (v/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 1 1.0))) ((a0 v/VtapeAdj) (v/ad-vtape-new-adj 64 8 lim)) ((a1 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0)) ((a2 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0))) (if (and (v/ad-vtape-ok? m val a1) (v/ad-vtape-ok? m val a2)) 1 0)))\n"
         "aliased/double use")))
     (ann-section)
-    ;; Checks the strict zero-capability stats and optim surfaces plus the independent numerical reference.
+    ;; Checks the strict zero-capability stats and num.optim surfaces plus the independent numerical reference.
     (sec "stats" '((r run-catalog-count)
       (r run-marker-check "stats compiles with --caps none --strict-types -O2"
         (alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/stats/core.aln" "--bin" (tmp "stats_core")) nil nil)
       (r run-marker-check "optim compiles with --caps none --strict-types -O2"
-        (alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/optim.aln" "--bin" (tmp "optim_core")) nil nil)
+        (alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/num/optim.aln" "--bin" (tmp "optim_core")) nil nil)
       (ra run-modes "stats/optim --strict-types --caps none" "tests/stdlib/stats/stats_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "stats" "tests/stdlib/stats/stats_test.aln")
       (ra run-modes "stats numerical review regressions" "tests/stdlib/stats/stats_numeric_review_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4567,7 +4567,7 @@
       (ra run-modes "cas_oracle live Python decimal + fractions oracle" "tests/stdlib/math/cas_oracle_test.aln" nil "CAS_ORACLE_OK" all)))
     ;; Section dsp: zero-caps strict compiles of the four modules, the pinned-digest pure suite in every mode and on
     ;; AArch64, the 52,000-call hostile gate at -O2 and -O2 GC64K (plus an AArch64 smoke run) and the scipy oracle.
-    (sec "dsp" '((rat run-pdf-compiles ("dsp_core" "dsp_filter" "dsp_spectral" "dsp")) (ra run-opt-fallback-dual "dsp (7 @opt-hot)" "lib/dsp.aln")
+    (sec "dsp" '((rat run-pdf-compiles ("num.dsp_core" "num.dsp_filter" "num.dsp_spectral" "num.dsp")) (ra run-opt-fallback-dual "dsp (7 @opt-hot)" "lib/num/dsp.aln")
       (ra run-modes "dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/stdlib/media/dsp_test.aln" strict
         "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED" all)
       (rat run-dsp-a64 "tests/stdlib/media/dsp_test.aln" "none" "main"

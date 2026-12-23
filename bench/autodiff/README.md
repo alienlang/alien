@@ -29,7 +29,7 @@ Pinned logical CPU `116` on an x86-64 Linux host (five interleaved rounds; Clang
   - **NumPy (ms):** 50.47
   - **Checksum:** `1158122900`
 - **LM fits (`#1` across all 5 checked-in baselines):**
-  - **Alien `-O2` (ms):** **5.37** (`#1` vs all 5 checked-in baselines: **1.35x** Rust, **1.49x** C, **3.85x** Go, **15.45x** NumPy, **20.61x** Node; workspace-reusing 4-col LM + vector-mode forward AD `ad-jet4-*` with guarded Gauss-Newton relaxation in `lib/nlsq.aln`)
+  - **Alien `-O2` (ms):** **5.37** (`#1` vs all 5 checked-in baselines: **1.35x** Rust, **1.49x** C, **3.85x** Go, **15.45x** NumPy, **20.61x** Node; workspace-reusing 4-col LM + vector-mode forward AD `ad-jet4-*` with guarded Gauss-Newton relaxation in `lib/num/nlsq.aln`)
   - **C (ms):** 8.01
   - **Rust (ms):** 7.25
   - **Go (ms):** 20.68

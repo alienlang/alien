@@ -1,8 +1,8 @@
-;;; tests/stdlib/media/dsp_hostile_test.aln -- Hostile-input and mutation fuzzing for dsp (0 raises, finite Ok, bounded time)
+;;; tests/stdlib/media/dsp_hostile_test.aln -- Hostile-input and mutation fuzzing for num.dsp (0 raises, finite Ok, bounded time)
 ;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/stdlib/media/dsp_hostile_test.aln --run main
 ;;;
-;;; Drives every public entry point of dsp, dsp_filter, dsp_spectral and the vector helpers of
-;;; dsp_core with crafted edge cases (empty and one-sample signals, NaN, +-Inf, 1e300, subnormals, -0.0, fs <= 0,
+;;; Drives every public entry point of num.dsp, num.dsp_filter, num.dsp_spectral and the vector helpers of
+;;; num.dsp_core with crafted edge cases (empty and one-sample signals, NaN, +-Inf, 1e300, subnormals, -0.0, fs <= 0,
 ;;; cutoffs at 0 and at or beyond Nyquist, Q <= 0, orders 0 and 999, tap counts of 0 and 1e9, factors up to 1e9,
 ;;; hostile DspLimits, unstable sections, mismatched lengths, absurd times and thresholds) and then 52,000
 ;;; deterministic mutated calls under xa-try. Any raise fails immediately with the call that raised, and every Ok
@@ -12,10 +12,10 @@
 ;;; a heavily loaded host. Prints DSP_HOSTILE_OK with the tallies; smoke runs a short AArch64 subset.
 
 (import result :as res)
-(import dsp :as dsp)
-(import dsp_core :as dc)
-(import dsp_filter :as df)
-(import dsp_spectral :as dsx)
+(import num.dsp :as dsp)
+(import num.dsp_core :as dc)
+(import num.dsp_filter :as df)
+(import num.dsp_spectral :as dsx)
 (import media_stdlib_helpers :only (assert! lcg))
 
 ;; t iff x is finite.
@@ -240,7 +240,7 @@
          (kb (dc/dsp-kaiser-beta lv)) (ka (dc/dsp-kaiser-atten c f)))
     (if (and (f64= a a) (f64= b b) (f64= d d) (f64= e e) (f64= i0 i0) (f64= kb kb) (f64= ka ka)) 1 0)))
 
-;; dsp_core vector helpers with out-of-range offsets and counts.
+;; num.dsp_core vector helpers with out-of-range offsets and counts.
 (def- call-core ((x f64-vec) (c i64) (c2 i64) (lv f64)) -> i64
   (let* ((a (dc/dsp-copy-range x c c2)) (b (dc/dsp-zeros (if (fx> c 4096) (fx- 0 c) c))) (r (dc/dsp-reverse x))
          (d (dc/dsp-copy-into x c (f64-vec-make 8 lv) c2 0 (fxand c2 15)))

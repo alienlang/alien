@@ -4,7 +4,7 @@
 (import stats.trees_bins :as tbins)
 (import stats.trees_hist :as thist)
 (import stats.trees_kmeans :as km)
-(import optim :as o)
+(import num.optim :as o)
 (import stats.num :as n)
 (import ml.math_pure :as m)
 
