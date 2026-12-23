@@ -179,7 +179,7 @@ Whenever an optimization touches x86-64 instruction encoding (`src/ir/xa_ir_asm_
 [`tests/tv/tv_x86_model_test.aln`](../../tests/tv/tv_x86_model_test.aln) runs four legs end to end:
 
 - **Leg 1 (Lean hygiene & build):** Runs `bench/verify/run_verify.aln --scan-lean-file` on all 8 Lean 4.36.0 modules under [`bench/verify/tv/x86/`](../../bench/verify/tv/x86/) and compiles the 7 library `.olean`s with `-DwarningAsError=true` (`X64MutantsNeg.lean` is checked in `make verify-tv-x86`).
-- **Leg 2 (Encoder & REX/ModR/M/SIB parity):** Runs `build/alien-ir-verify --check-encoder` plus 45 boundary instruction cases across `X64Decode`, `X64Encode`, compiled `.text` bytes, and optional `objdump` (`[SKIP]` if absent).
+- **Leg 2 (Encoder & REX/ModR/M/SIB parity):** Runs `build/alien-ir-verify --check-encoder` plus 46 boundary instruction cases across `X64Decode`, `X64Encode`, compiled `.text` bytes, and optional `objdump` (`[SKIP]` if absent).
 - **Leg 3 (Unmodified real `-O2` ELFs):** Compiles 4 real `-O2` ELF64 executables (`get42`, `add2`, tail-call `fcall`, framed-trap/aligned-loop `loopsum`) via `xa-dump-air-m4b-image-to`, runs Lean `checkX64ElfStage3` with complete RX stub coverage, live `@LBL` relocations, `BTBL2`/`BTBL3` validation, launcher/GC/FBIP runtime checks, and 1-byte ELF mutation fail-closed tests.
 - **Leg 4 (Physical x86-64 silicon parity):** Runs all 40 Lean `stepX64` boundary vectors unconditionally (including 26 EFLAGS cases, `bsf`/`tzcnt`, and `INT64_MIN / -1` `#DE` / `SIGFPE`) and compares against live physical x86-64 CPU execution via `cc` across all 32 baseline vectors plus up to 8 POPCNT/BMI1/BMI2 vectors supported by the host ISA (emitting `[SKIP]` and `PASSED-WITH-SKIPS` if `cc` or an optional ISA extension is absent).
 
