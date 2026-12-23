@@ -5680,7 +5680,7 @@ static void rt_bmm_ex_pool_task(void *ctx, int tid, int nthreads) {
 }
 
 /* Parse BMM_EX geometry and optional paired transposes/alpha for both wire paths. */
-static bool rt_bmm_ex_parse(char **toks, int ntoks, int64_t dims[6], RtDtype *dt, AlienArg *alpha) {
+static inline bool rt_bmm_ex_parse(char **toks, int ntoks, int64_t dims[6], RtDtype *dt, AlienArg *alpha) {
     if (ntoks != 8 && ntoks != 9 && ntoks != 10 && ntoks != 11) return false;
     for (int i = 0; i < 4; ++i) {
         if (!rt_parse_i64(toks[3 + i], &dims[i])) return false;
