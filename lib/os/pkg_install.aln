@@ -58,14 +58,10 @@
     (if (null ks) (res/Ok (reverse acc))
       (let ((k (car ks)))
         (cond
-          ((not (equal (bc/trustkey-key-id k) (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k))))
-           (bc/bpk-corrupt "pkg key_id does not match bpk-key-id(ed_pk, mldsa_pk)"))
-          ((not (eq (c/ed25519-point-status (bc/trustkey-ed-pk k)) 'valid))
-           (bc/bpk-corrupt "pkg Ed25519 key is not a valid point"))
-          ((res/err-p (md/mldsa-expand-pk 65 (bc/trustkey-mldsa-pk k)))
-           (bc/bpk-corrupt "pkg ML-DSA-65 key rejected"))
-          (t (prep-pkg-keys (cdr ks) (cons (make-pkgsigkey (bc/trustkey-key-id k) (bc/trustkey-role k)
-                                                           (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))))
+          ((not (equal (bc/trustkey-key-id k) (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)))) (bc/bpk-corrupt "pkg key_id does not match bpk-key-id(ed_pk, mldsa_pk)"))
+          ((not (eq (c/ed25519-point-status (bc/trustkey-ed-pk k)) 'valid)) (bc/bpk-corrupt "pkg Ed25519 key is not a valid point"))
+          ((res/err-p (md/mldsa-expand-pk 65 (bc/trustkey-mldsa-pk k))) (bc/bpk-corrupt "pkg ML-DSA-65 key rejected"))
+          (t (prep-pkg-keys (cdr ks) (cons (make-pkgsigkey (bc/trustkey-key-id k) (bc/trustkey-role k) (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))))
 
   (def- tk-match-p ((k bc/TrustKey) (id str) (ed str) (ml str)) -> bool
     (or (equal (bc/trustkey-key-id k) id) (equal (bc/trustkey-ed-pk k) ed) (equal (bc/trustkey-mldsa-pk k) ml)))
@@ -148,8 +144,7 @@
     (entry-payloads (list str)) (resource-payloads (list str)))
 
   (def- rd-u32 ((b str) (o i64)) -> i64
-    (fxor (byte b o) (fxor (fxshl (byte b (fx+ o 1)) 8)
-                           (fxor (fxshl (byte b (fx+ o 2)) 16) (fxshl (byte b (fx+ o 3)) 24)))))
+    (bytes-u32-at b o))
 
   (def- rd-u64-chk ((b str) (o i64)) -> i64
     (let ((lo (rd-u32 b o)) (hi (rd-u32 b (fx+ o 4))))
@@ -181,8 +176,9 @@
       (let ((k (car ks)))
         (extract-recomputed-kids (cdr ks) (cons (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))
 
-  (def- concat-strs ((xs (list str)) (acc str)) -> str
-    (if (null xs) acc (concat-strs (cdr xs) (cat acc (car xs)))))
+  ;; Append every string in xs into sb in O(total bytes) without intermediate concatenations.
+  (def- push-strs ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
 
   (def pkg-pub-set-digest ((thr i64) (ks (list bc/TrustKey))) -> (res/Result str str)
     (if (or (fx< thr 1) (fx> thr (length ks)) (fx> (length ks) 16))
@@ -190,7 +186,8 @@
       (let ((sorted (sort-strs (extract-recomputed-kids ks nil) nil)))
         (if (or (not (unique-sorted-p sorted)) (not (distinct-tks-p ks)))
             (res/Err (sys/os-err "ERR_CORRUPT" "duplicate key_id or component public key in publisher key set"))
-          (res/Ok (c/sha256 (cat "AOSPUB1" (bytes-byte 0) (bc/bpk-u16 thr) (concat-strs sorted ""))))))))
+          (res/Ok (c/sha256 (cat "AOSPUB1" (bytes-byte 0) (bc/bpk-u16 thr)
+                                 (strbuf-to-str (push-strs sorted (strbuf-new (fxshl (length sorted) 5)))))))))))
 
   (def pkg-aospr1-encode ((r PubRotationCert)) -> (res/Result str str)
     (cond
@@ -210,7 +207,8 @@
 
   (def pkg-aospr1-decode ((w str)) -> (res/Result PubRotationCert str)
     (if (or (fx< (len w) 120) (fx> (len w) 65536)
-            (not (equal (sub w 0 7) (cat "AOSPR1" (bytes-byte 0)))) (not (fx= (byte w 7) 1)))
+            (not (fx= (bytes-u32-at w 0) 1347637057)) (not (fx= (bytes-u16-at w 4) 12626))
+            (not (fx= (byte w 6) 0)) (not (fx= (byte w 7) 1)))
         (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 bad header or length"))
       (let* ((alen (rd-u32 w 8)) (pos (fx+ 12 alen)) (need (fx+ pos 108)))
         (if (or (fx< alen 1) (fx> alen 128) (not (fx= (len w) need)))
@@ -292,7 +290,7 @@
       ((not (equal (pkgregistry-store-uuid reg) (ku/aggfreshcoord-store-uuid agg))) nil)
       ((fx= (ku/aggfreshcoord-gen-pkg agg) 0)
        (and (fx= (pkgregistry-gen reg) 0) (fx= (pkgregistry-dom-hwm reg) 63)
-            (null (map-keys (pkgregistry-rows reg)))))
+            (fx= (map-len (pkgregistry-rows reg)) 0)))
       (t (let ((cr (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-PKG) (pkgregistry-store-uuid reg)
                                            (pkgregistry-gen reg) (pkg-reg-digest reg))))
            (and (res/ok-p cr) (fx= (pkgregistry-gen reg) (ku/aggfreshcoord-gen-pkg agg))

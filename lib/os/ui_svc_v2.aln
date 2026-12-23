@@ -89,76 +89,119 @@
   (def- st-set-ep ((st s/UiKernelState) (rows (map i64 prof/UiDomRow)) (doms (map i64 acc/DomainState))
                    (ct caps/UiCapTable) (dnames (map str i64))) -> s/UiKernelState
     (s/st-set-f (s/st-set-f (s/st-set-f (s/st-set-f st 9 rows) 10 doms) 0 ct) 11 dnames))
-  ;; Revoke every handle in handle-map hm belonging to domain dom.
-  (def- revoke-inst-hs ((ct caps/UiCapTable) (dom i64) (hm (map i64 i64)) (hs (list i64))) -> caps/UiCapTable
-    (if (null hs) ct
-      (let* ((h (car hs)) (sl (caps/uicaptable-slots ct)) (sid (get hm h))
-             (r (if (has sl sid) (get sl sid) nil)))
-        (if (and (not (null r)) (caps/uicaprecord-active r) (fx= (caps/uicaprecord-owner-dom r) dom))
-          (let ((rv (caps/os-ui-caps-revoke ct dom (caps/uicaprecord-owner-gen r) h)))
-            (revoke-inst-hs (if (res/ok-p rv) (res/ok-val rv) ct) dom hm (cdr hs)))
-          (revoke-inst-hs ct dom hm (cdr hs))))))
-  ;; Revoke all active capability handles owned by (dom, gen) (or all gens of dom when gen <= 0).
-  (def- revoke-dom-caps ((ct caps/UiCapTable) (iks (list str)) (dom i64) (gen i64)) -> caps/UiCapTable
-    (if (null iks) ct
-      (let* ((ik (car iks)) (pfx (cat (str dom) ":"))
-             (hit (if (fx> gen 0) (equal ik (s/ep-key dom gen))
-                    (and (fx>= (len ik) (len pfx)) (equal (sub ik 0 (len pfx)) pfx))))
-             (hm (if (and hit (has (caps/uicaptable-handles ct) ik)) (get (caps/uicaptable-handles ct) ik) (map)))
-             (ct1 (if hit (revoke-inst-hs ct dom hm (map-keys hm)) ct)))
-        (revoke-dom-caps ct1 (cdr iks) dom gen))))
+  ;; Collect active slot ids in handle-map hm belonging to domain dom into dead-sids in O(|hm|).
+  (def- collect-inst-sids ((sl (map i64 caps/UiCapRecord)) (dom i64) (hm (map i64 i64))
+                          (dead-sids (map i64 bool))) -> (map i64 bool)
+    (map-fold (lambda ((acc (map i64 bool)) (_h i64) (sid i64)) -> (map i64 bool)
+                (let ((r (if (has sl sid) (get sl sid) nil)))
+                  (if (and (not (null r)) (caps/uicaprecord-active r) (fx= (caps/uicaprecord-owner-dom r) dom))
+                    (put acc sid t)
+                    acc)))
+              dead-sids hm))
+  ;; Collect active slot ids for (dom, gen) into dead-sids: O(|hm|) for gen > 0, O(H) prefix fold for gen <= 0.
+  (def- collect-dom-sids ((ct caps/UiCapTable) (dom i64) (gen i64) (dead-sids (map i64 bool))) -> (map i64 bool)
+    (let ((hs (caps/uicaptable-handles ct)) (sl (caps/uicaptable-slots ct)))
+      (cond
+        ((fx= (len hs) 0) dead-sids)
+        ((fx> gen 0)
+         (let ((ek (s/ep-key dom gen)))
+           (if (has hs ek) (collect-inst-sids sl dom (get hs ek) dead-sids) dead-sids)))
+        (t
+         (let ((pfx (cat (str dom) ":")))
+           (map-fold (lambda ((acc (map i64 bool)) (ik str) (hm (map i64 i64))) -> (map i64 bool)
+                       (if (and (fx>= (len ik) (len pfx)) (string-eq-at ik 0 pfx) (fx> (len hm) 0))
+                         (collect-inst-sids sl dom hm acc)
+                         acc))
+                     dead-sids hs))))))
+  ;; Revoke all active capability handles for (dom, gen) and their descendants in one O(H + C) batch sweep.
+  (def- revoke-dom-caps ((ct caps/UiCapTable) (dom i64) (gen i64)) -> caps/UiCapTable
+    (caps/os-ui-caps-revoke-slots ct (collect-dom-sids ct dom gen (map))))
   ;; Retire authenticated service endpoint and its capability handles for store domain (dom, gen).
   (def- retire-store-ep ((st s/UiKernelState) (dom i64) (gen i64) (aid str)) -> s/UiKernelState
     (let* ((doms (s/uikernelstate-domains st))
            (hit (and (has doms dom) (or (fx<= gen 0) (fx= (acc/domainstate-gen (get doms dom)) gen))))
            (ct0 (s/uikernelstate-caps st))
-           (ct1 (revoke-dom-caps ct0 (map-keys (caps/uicaptable-handles ct0)) dom gen))
+           (ct1 (revoke-dom-caps ct0 dom gen))
            (doms1 (if hit (del doms dom) doms))
            (rows1 (if (and hit (fx<= gen 0)) (del (s/uikernelstate-rows st) dom) (s/uikernelstate-rows st)))
            (dn0 (s/uikernelstate-dom-names st))
            (dn1 (if (and (fx> (len aid) 0) (has dn0 aid) (fx= (get dn0 aid) dom)) (del dn0 aid) dn0)))
       (st-set-ep st rows1 doms1 ct1 dn1)))
-  ;; True iff toks contains any unused, still-live launch token for app_id aid matching (boot, fg, rev).
-  (def- has-pending-tok-p ((toks (map str any)) (ks (list str)) (aid str) (boot i64) (fg i64) (rev i64)) -> bool
-    (if (null ks) nil
-      (let ((tk (get toks (car ks))))
-        (if (and (equal (rs tk "app_id") aid) (null (get tk "used"))
-                 (fx= (ri tk "boot_id") boot) (fx= (ri tk "session_fence_gen") fg) (fx= (ri tk "reg_rev") rev))
-          t
-          (has-pending-tok-p toks (cdr ks) aid boot fg rev)))))
-  ;; Retire all live store endpoints (dom >= 64) and their capability handles on lock/SAK/quarantine/watchdog fence.
-  (def- retire-all-store-eps ((st s/UiKernelState) (rows (map str any)) (ks (list str))) -> s/UiKernelState
-    (if (null ks) st
-      (let* ((aid (car ks)) (r (get rows aid)) (rdom (ri r "dom")))
-        (retire-all-store-eps (if (fx>= rdom 64) (retire-store-ep st rdom 0 aid) st) rows (cdr ks)))))
-  ;; Clear live+updating (dom<0), updating only (dom=0), or live on matching (dom, gen) (dom>0) across store rows.
-  (def- map-rows ((rows (map str any)) (ks (list str)) (dom i64) (gen i64)) -> (map str any)
-    (if (null ks) rows
-      (let* ((k (car ks)) (r (get rows k))
-             (r1 (cond
-                   ((fx< dom 0) (put (put (put r "live" nil) "updating" nil) "updating_op_id" 0))
-                   ((fx= dom 0) (put (put r "updating" nil) "updating_op_id" 0))
-                   ((and (fx= (ri r "dom") dom) (or (fx<= gen 0) (fx= (ri r "live_ep_gen") gen))) (put r "live" nil))
-                   (t r))))
-        (map-rows (put rows k r1) (cdr ks) dom gen))))
-  ;; Retire all launch tokens belonging to app_id aid or domain dom (or ALL tokens when aid=="" and dom<0).
-  (def- retire-toks ((toks (map str any)) (ks (list str)) (aid str) (dom i64)) -> (map str any)
-    (if (null ks) toks
-      (let* ((k (car ks)) (tk (get toks k))
-             (hit (or (and (equal aid "") (fx< dom 0))
-                      (equal (rs tk "app_id") aid)
-                      (and (fx> dom 0) (fx= (ri tk "dom") dom)))))
-        (retire-toks (if hit (put toks k (put tk "used" t)) toks) (cdr ks) aid dom))))
+  ;; True iff toks contains any unused, still-live launch token for app_id aid matching (boot, fg, rev) (O(|toks|), zero sort).
+  (def- has-pending-tok-p ((toks (map str any)) (aid str) (boot i64) (fg i64) (rev i64)) -> bool
+    (and (fx> (len toks) 0)
+         (map-fold (lambda ((acc bool) (_k str) (tk any)) -> bool
+                     (or acc
+                         (and (equal (rs tk "app_id") aid) (null (get tk "used"))
+                              (fx= (ri tk "boot_id") boot) (fx= (ri tk "session_fence_gen") fg) (fx= (ri tk "reg_rev") rev))))
+                   nil toks)))
+  ;; Retire all live store endpoints (dom >= 64) and batch-revoke all their caps in one O(K + H + C) sweep.
+  (def- retire-all-store-eps ((st s/UiKernelState) (rows (map str any))) -> s/UiKernelState
+    (let* ((dead-doms (map-fold (lambda ((acc (map i64 str)) (aid str) (r any)) -> (map i64 str)
+                                  (let ((rdom (ri r "dom")))
+                                    (if (fx>= rdom 64) (put acc rdom aid) acc)))
+                                (map) rows)))
+      (if (fx= (len dead-doms) 0)
+        st
+        (let* ((doms0 (s/uikernelstate-domains st))
+               (rows0 (s/uikernelstate-rows st))
+               (dn0 (s/uikernelstate-dom-names st))
+               (ct0 (s/uikernelstate-caps st))
+               (sl (caps/uicaptable-slots ct0))
+               (hs (caps/uicaptable-handles ct0))
+               (dead-sids (map-fold (lambda ((acc (map i64 bool)) (_ik str) (hm (map i64 i64))) -> (map i64 bool)
+                                      (map-fold (lambda ((a2 (map i64 bool)) (_h i64) (sid i64)) -> (map i64 bool)
+                                                  (let ((r (if (has sl sid) (get sl sid) nil)))
+                                                    (if (and (not (null r)) (caps/uicaprecord-active r)
+                                                             (has dead-doms (caps/uicaprecord-owner-dom r)))
+                                                      (put a2 sid t)
+                                                      a2)))
+                                                acc hm))
+                                    (map) hs))
+               (ct1 (caps/os-ui-caps-revoke-slots ct0 dead-sids))
+               (doms1 (map-fold (lambda ((acc (map i64 acc/DomainState)) (d i64) (_aid str)) -> (map i64 acc/DomainState)
+                                  (if (has acc d) (del acc d) acc))
+                                doms0 dead-doms))
+               (rows1 (map-fold (lambda ((acc (map i64 prof/UiDomRow)) (d i64) (_aid str)) -> (map i64 prof/UiDomRow)
+                                  (if (has doms0 d) (del acc d) acc))
+                                rows0 dead-doms))
+               (dn1 (map-fold (lambda ((acc (map str i64)) (d i64) (aid str)) -> (map str i64)
+                                (if (and (fx> (len aid) 0) (has acc aid) (fx= (get acc aid) d)) (del acc aid) acc))
+                              dn0 dead-doms)))
+          (st-set-ep st rows1 doms1 ct1 dn1)))))
+  ;; Clear live+updating (dom<0), updating only (dom=0), or live on matching (dom, gen) (dom>0) across store rows in O(R).
+  (def- map-rows ((rows (map str any)) (dom i64) (gen i64)) -> (map str any)
+    (if (fx= (len rows) 0) rows
+      (map-fold (lambda ((acc (map str any)) (k str) (r any)) -> (map str any)
+                  (cond
+                    ((fx< dom 0) (put acc k (put (put (put r "live" nil) "updating" nil) "updating_op_id" 0)))
+                    ((fx= dom 0) (put acc k (put (put r "updating" nil) "updating_op_id" 0)))
+                    ((and (fx= (ri r "dom") dom) (or (fx<= gen 0) (fx= (ri r "live_ep_gen") gen)))
+                     (put acc k (put r "live" nil)))
+                    (t acc)))
+                rows rows)))
+  ;; Retire all launch tokens belonging to app_id aid or domain dom (or ALL tokens when aid=="" and dom<0; O(|toks|), zero sort).
+  (def- retire-toks-map ((toks (map str any)) (aid str) (dom i64)) -> (map str any)
+    (if (fx= (len toks) 0) toks
+      (map-fold (lambda ((acc (map str any)) (k str) (tk any)) -> (map str any)
+                  (if (and (null (get tk "used"))
+                           (or (and (equal aid "") (fx< dom 0))
+                               (equal (rs tk "app_id") aid)
+                               (and (fx> dom 0) (fx= (ri tk "dom") dom))))
+                    (put acc k (put tk "used" t))
+                    acc))
+                toks toks)))
   ;; V2-CLIP-WIPE + Store endpoint/cap/token/staging teardown & pointer-queue reset on lock/SAK/quarantine/framed/reboot.
   ;; Keeps ptr_next_seq strictly monotonic across fences and retires WM contacts via os-wm-bump-ptr-fence.
   (def os-ui-v2-clip-wipe ((st s/UiKernelState)) -> s/UiKernelState
     (let* ((cl (get-clip st)) (ss (get-store st)) (rs (get ss "rows")) (tks (get ss "toks")) (pq (get-ptrq st))
+           (has-rs (fx> (len rs) 0))
            (cl1 (map "loc" (map) "hg" (get cl "hg") "seq" (fx+ (ri cl "seq") 1) "pr" (map "unc" 1) "gr" (map "used" 1)))
            (ss1 (put (put (put (put (put (put ss "ss" 0) "stg" (map)) "chk_m" "") "chk_w" "")
-                          "rows" (map-rows rs (map-keys rs) -1 0))
-                     "toks" (retire-toks tks (map-keys tks) "" -1)))
+                          "rows" (if has-rs (map-rows rs -1 0) rs))
+                     "toks" (retire-toks-map tks "" -1)))
            (pq1 (map "nseq" (ri pq "nseq") "q" nil))
-           (st-ep (retire-all-store-eps st rs (map-keys rs)))
+           (st-ep (if has-rs (retire-all-store-eps st rs) st))
            (st-w (s/st-set-wm st-ep (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st-ep))))
            (fc0 (s/uikernelstate-fs-catalog st-w)))
       (s/st-set-fs st-w (put (put (put fc0 "v2_clip" cl1) "v2_store" ss1) "v2_ptr_q" pq1))))
@@ -177,7 +220,8 @@
                   (put (put (put cl "loc" loc1) "pr" pr1) "gr" gr1)))
            (ss (get-store st)) (rs (get ss "rows")) (tks (get ss "toks"))
            (ss1 (if (fx>= dom 64)
-                  (put (put ss "rows" (map-rows rs (map-keys rs) dom gen)) "toks" (retire-toks tks (map-keys tks) "" dom))
+                  (put (put ss "rows" (map-rows rs dom gen))
+                       "toks" (retire-toks-map tks "" dom))
                   ss))
            (st1 (if (fx>= dom 64) (retire-store-ep st dom gen "") st)))
       (s/st-set-fs st1 (put (put (s/uikernelstate-fs-catalog st1) "v2_clip" cl1) "v2_store" ss1))))
@@ -775,7 +819,7 @@
                        (s/comm-err (clear-stage (s/st-set-ledger st (res/ok-val rb)) ss aid now) "ERR_PERM")
                        (let* ((nrev (fx+ (ri ss "rev") 1)) (epg (ri ss "nep")) (tid (ri ss "ntk"))
                               (tok (mk-tok st tid fg nrev (ri stg "dom") aid epg (rs stg "wasm_sha256")))
-                              (tks0 (retire-toks toks (map-keys toks) aid (ri stg "dom")))
+                              (tks0 (retire-toks-map toks aid (ri stg "dom")))
                               (ss1 (put (put (put (put (put (put (put ss "rev" nrev) "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "ss" 0) "stg" (map))
                                              "rows" (put rows aid prop)) "toks" (put tks0 (str tid) tok))))
                          (s/ok-out (put-fs-lg st (res/ok-val rb) "v2_store" ss1)
@@ -797,7 +841,7 @@
                   (lg0 (s/uikernelstate-ledger st0))
                   (lg1 (if clr-stg (cancel-stg-consent lg0 (get ss0 "stg") (s/uikernelstate-now-ms st0)) lg0))
                   (rws1 (put (get ss0 "rows") aid (put (put (put (put r "state" 5) "live" nil) "updating" nil) "updating_op_id" 0)))
-                  (tks1 (retire-toks (get ss0 "toks") (map-keys (get ss0 "toks")) aid rdom))
+                  (tks1 (retire-toks-map (get ss0 "toks") aid rdom))
                   (ss1 (put (put (put (put (put ss0 "rev" nrev) "rows" rws1) "toks" tks1) "ss" (if clr-stg 0 (ri ss0 "ss")))
                             "stg" (if clr-stg (map) (get ss0 "stg")))))
              (s/ok-out (put-fs-lg st0 lg1 "v2_store" ss1)
@@ -837,12 +881,12 @@
         ((and (fx>= (vec-len args) 1) (stringp (vec-ref args 0)) (has rows (vec-ref args 0)))
          (let* ((aid (vec-ref args 0)) (r (get rows aid)) (rst (if (not (null (get r "updating"))) 0 (ri r "state"))))
            (if (or (not (null (get r "live"))) (not (null (get r "updating")))
-                   (has-pending-tok-p toks (map-keys toks) aid (s/uikernelstate-boot-id st) fg (ri ss "rev"))
-                   (not (launch-ok-p st r rst)))
+                   (not (launch-ok-p st r rst))
+                   (has-pending-tok-p toks aid (s/uikernelstate-boot-id st) fg (ri ss "rev")))
              (s/comm-err st "ERR_STATE")
              (let* ((epg (ri ss "nep")) (tid (ri ss "ntk"))
                     (tok (mk-tok st tid fg (ri ss "rev") (ri r "dom") aid epg (rs r "wasm_sha256")))
-                    (tks0 (retire-toks toks (map-keys toks) aid (ri r "dom")))
+                    (tks0 (retire-toks-map toks aid (ri r "dom")))
                     (ss1 (put (put (put ss "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "toks" (put tks0 (str tid) tok))))
                (s/ok-out (put-fs st "v2_store" ss1) (map "relaunch" t "dom" (ri r "dom") "launch_token" tok))))))
         (t (s/comm-err st "ERR_PERM")))))

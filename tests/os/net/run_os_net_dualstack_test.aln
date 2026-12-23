@@ -583,7 +583,25 @@
       (ck "D7: os-net-ipv6-pseudo-checksum folds multi-carry accumulator 0x1FFFF0000 to 0xFFFE"
           (fx= csum-carry 65534))
       (ck "D7: NDP pending entry expiry saturates at 61-bit FIXNUM_MAX without wraparound eviction" pend-ok)
-      (ck "D7: NDP resolved NA entry expiry saturates at 61-bit FIXNUM_MAX and survives lookup/sweep" na-ok))))
+      (ck "D7: NDP resolved NA entry expiry saturates at 61-bit FIXNUM_MAX and survives lookup/sweep" na-ok)
+      (ck "D7: os-net-icmpv6-build accepts 67,108,861 B body (67,108,865 B packet) with valid checksum"
+          (let* ((c64 (let* (((s0 !strbuf) (strbuf-new 65536)))
+                        (strbuf-to-str (push-u64-zeros s0 8192))))
+                 ((b0 !strbuf) (strbuf-new 67108861))
+                 ((b1 !strbuf) (push-chunk-n b0 c64 1023))
+                 (body (strbuf-to-str (push-u64-zeros (strbuf-push-str! b1 "ABCDE") 8191)))
+                 (pkt (ip6/os-net-icmpv6-build src6 dst6 128 0 body)))
+            (and (fx= (len body) 67108861)
+                 (fx= (len pkt) 67108865)
+                 (fx= (ip6/os-net-ipv6-pseudo-checksum src6 dst6 (ip6/IPV6-NEXT-ICMPV6) pkt) 0)))))))
+
+;; Append n zero u64 words into sb (O(n)).
+(def- push-u64-zeros ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-u64-zeros (strbuf-push-u64! sb 0) (fx- n 1))))
+
+;; Append chunk n times into sb (O(n * len(chunk))).
+(def- push-chunk-n ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-chunk-n (strbuf-push-str! sb chunk) chunk (fx- n 1))))
 
 ;; CLI entrypoint: run all 7 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io

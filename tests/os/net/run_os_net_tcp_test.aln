@@ -1064,8 +1064,48 @@
                   "G10.4: ctrl-budget=0 & post-FIN states emit 0 ACKs; in-seq FIN still emits exactly 1 ACK" ok)))
     ok))
 
+;; Helper: build a string of length n via repeated doubling in O(n) total bytes.
+(def- mk-zero-str ((n i64) (chunk str) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (mk-zero-str (fxshr n 1) (if (fx> n 1) (cat chunk chunk) chunk) (cat acc chunk)))
+    (t (mk-zero-str (fxshr n 1) (cat chunk chunk) acc))))
+
+;; Group 11: Non-canonical IP address checksum parity + IPv4/IPv6 pseudo-header 64 MiB cap regressions.
+(def- test-w2-checksum-parity-and-cap () -> bool (!io !try)
+  (let* ((ok t)
+         (seg4 (tcp/os-net-tcp-build-segment 4 "abc" "def" 80 443 1 2 (tcp/TCP-FLAG-ACK) 4096 -1 "hi"))
+         (c4-got (fxor (fxshl (byte seg4 16) 8) (byte seg4 17)))
+         (seg4-z (cat (sub seg4 0 16) (bytes-byte 0) (bytes-byte 0) (sub seg4 18 (len seg4))))
+         (c4-exp (tcp/os-net-tcp-checksum-v4 "abc" "def" seg4-z))
+         (seg6 (tcp/os-net-tcp-build-segment 6 "0123456789abcde" "fedcba987654321" 80 443 1 2 (tcp/TCP-FLAG-ACK) 4096 -1 "hi"))
+         (c6-got (fxor (fxshl (byte seg6 16) 8) (byte seg6 17)))
+         (seg6-z (cat (sub seg6 0 16) (bytes-byte 0) (bytes-byte 0) (sub seg6 18 (len seg6))))
+         (c6-exp (tcp/os-net-tcp-checksum-v6 "0123456789abcde" "fedcba987654321" seg6-z))
+         (ok (chk (and (fx= c4-got c4-exp) (fx= c6-got c6-exp))
+                  "G11.1: non-canonical odd-length IPv4/IPv6 build-segment matches checksum-v4/v6" ok))
+         (v4a (l2/l2l3-ipv4-bytes 10 0 0 1)) (v4b (l2/l2l3-ipv4-bytes 10 0 0 2))
+         (v6a (cat v4a v4a v4a v4a)) (v6b (cat v4b v4b v4b v4b))
+         ;; IPv4 pseudo-header is 12 B (max seg 67,108,852 -> payload 67,108,832); +1 B must hit the 64 MiB cap.
+         (p-v4-over (mk-zero-str 67108833 (bytes-byte 0) ""))
+         (r-v4-over (xa-try (lambda () (tcp/os-net-tcp-build-segment 4 v4a v4b 80 443 1 2 (tcp/TCP-FLAG-ACK) 4096 -1 p-v4-over))))
+         ;; IPv6 pseudo-header is 40 B (max seg 67,108,824 -> payload 67,108,804); +1 B must hit the 64 MiB cap.
+         (p-v6-over (sub p-v4-over 0 67108805))
+         (r-v6-over (xa-try (lambda () (tcp/os-net-tcp-build-segment 6 v6a v6b 80 443 1 2 (tcp/TCP-FLAG-ACK) 4096 -1 p-v6-over))))
+         ;; Oversized IPv6 parse-segment with malformed header (doff=0 in all-zero bytes) MUST still trap at 64 MiB cap.
+         (raw-v6-over (sub p-v4-over 0 67108825))
+         (r-v6-parse (xa-try (lambda () (tcp/os-net-tcp-parse-segment 6 v6a v6b raw-v6-over))))
+         (ok (chk (and (not (eq (at r-v4-over 0) 'ok))
+                       (equal (at r-v4-over 1) "String length limit exceeded (limit 67108864 bytes)\n")
+                       (not (eq (at r-v6-over 0) 'ok))
+                       (equal (at r-v6-over 1) "String length limit exceeded (limit 67108864 bytes)\n")
+                       (not (eq (at r-v6-parse 0) 'ok))
+                       (equal (at r-v6-parse 1) "String length limit exceeded (limit 67108864 bytes)\n"))
+                  "G11.2: IPv4/IPv6 builder and IPv6 malformed-header parser preserve exact 52-byte 64 MiB runtime error" ok)))
+    ok))
+
 ;; CLI entry point running all AlienNet v2 native TCP & v2 entropy tests.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !try)
   (let* ((ok t)
          (ok (and (test-tcp-lifecycle) ok))
          (ok (and (test-cc-wnd-zwp-closewait) ok))
@@ -1076,7 +1116,8 @@
          (ok (and (test-protocol-regressions) ok))
          (ok (and (test-wire-segment-parse-hardening) ok))
          (ok (and (test-data-fin-ack-and-timer-saturation) ok))
-         (ok (and (test-ooo-fin-only-dup-ack) ok)))
+         (ok (and (test-ooo-fin-only-dup-ack) ok))
+         (ok (and (test-w2-checksum-parity-and-cap) ok)))
     (if ok
       (progn
         (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (10 groups, 1024 diff iters)")

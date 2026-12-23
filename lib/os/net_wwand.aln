@@ -388,10 +388,10 @@
            (fx>= (wwandradiostate-next-txn-id nxt) (wwandradiostate-next-txn-id old))
            (fx>= (wwandradiostate-last-drain-epoch nxt) (wwandradiostate-last-drain-epoch old))
            (fx>= (wwandradiostate-next-cut-seq nxt) (wwandradiostate-next-cut-seq old))
-           (fx>= (length (map-keys (wwandradiostate-consumed-rx-seqs nxt)))
-                 (length (map-keys (wwandradiostate-consumed-rx-seqs old))))
-           (fx>= (length (map-keys (wwandradiostate-consumed-quota-digests nxt)))
-                 (length (map-keys (wwandradiostate-consumed-quota-digests old))))
+           (fx>= (len (wwandradiostate-consumed-rx-seqs nxt))
+                 (len (wwandradiostate-consumed-rx-seqs old)))
+           (fx>= (len (wwandradiostate-consumed-quota-digests nxt))
+                 (len (wwandradiostate-consumed-quota-digests old)))
            (fx>= (abi/scanpubcommit-pub-seq npw) (abi/scanpubcommit-pub-seq opw)))))
 
   ;; ---------------------------------------------------------------------------

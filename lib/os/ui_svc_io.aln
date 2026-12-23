@@ -13,7 +13,7 @@
     os-ui-svc-register-supervised-tab os-ui-svc-record-presentation os-ui-svc-unlock-commit
     os-ui-svc-latch-neutral os-ui-svc-reap-expired os-ui-svc-pub-init os-ui-svc-pub-commit
     os-ui-svc-pub-read-check os-ui-svc-pub-destroy os-ui-svc-derive-prepare
-    os-ui-svc-derive-commit os-ui-svc-derive-cancel-all os-ui-svc-buf-reserve
+    os-ui-svc-derive-commit os-ui-svc-derive-cancel-all os-ui-svc-derive-cancel-targets os-ui-svc-buf-reserve
     os-ui-svc-buf-accept-custody os-ui-svc-outbound-ack os-ui-svc-object-tile-admit)
 
   (import os.ui_svc_state :as s)
@@ -387,57 +387,52 @@
                              (st1 (s/st-set-f st 10 (put (s/uikernelstate-domains st) (s/uipreparedderive-recv-dom p) rds1))))
                         (res/Ok (s/st-set-preps st1 (put (s/uikernelstate-preps st1) prep-id p1) (s/uikernelstate-next-id st1)))))))))))))))
 
-  ;; Cancel PREPARED derivations globally (surf-filter=0) or for one destroyed surface.
-  (def- cancel-preps-loop ((ks (list i64)) (pm (map i64 s/UiPreparedDerive)) (sf i64)) -> (map i64 s/UiPreparedDerive)
-    (if (null ks) pm
-      (let* ((k (car ks)) (p (get pm k)))
-        (cancel-preps-loop (cdr ks)
-          (if (and (fx= (s/uipreparedderive-state p) (s/DERIV-PREPARED))
-                   (or (fx= sf 0) (fx= (s/uipreparedderive-surface-id p) sf)))
-            (put pm k (s/prep-with-state p (s/DERIV-CANCELLED))) pm) sf))))
-
-  ;; Public cancellation of prepared derivations.
+  ;; Public cancellation of prepared derivations (global when surf-filter=0, or for one surface; O(P) unordered fold).
   (def os-ui-svc-derive-cancel-all ((st s/UiKernelState) (surf-filter i64)) -> s/UiKernelState
-    (s/st-set-preps st (cancel-preps-loop (map-keys (s/uikernelstate-preps st)) (s/uikernelstate-preps st) surf-filter) (s/uikernelstate-next-id st)))
+    (let ((pm (s/uikernelstate-preps st)))
+      (if (fx= (len pm) 0) st
+        (s/st-set-preps st
+          (map-fold (lambda ((acc (map i64 s/UiPreparedDerive)) (k i64) (p s/UiPreparedDerive)) -> (map i64 s/UiPreparedDerive)
+                      (if (and (fx= (s/uipreparedderive-state p) (s/DERIV-PREPARED))
+                               (or (fx= surf-filter 0) (fx= (s/uipreparedderive-surface-id p) surf-filter)))
+                        (put acc k (s/prep-with-state p (s/DERIV-CANCELLED))) acc))
+                    pm pm)
+          (s/uikernelstate-next-id st)))))
 
-  ;; Count active (unconsumed and unscrubbed) reservations for domain dom.
-  (def- count-resv-loop ((ks (list str)) (rm (map str s/UiReservation)) (dom i64) (acc i64)) -> i64
-    (if (null ks) acc
-      (let ((r (get rm (car ks))))
-        (count-resv-loop (cdr ks) rm dom
-                         (if (and (fx= (s/uireservation-dom r) dom)
-                                  (not (s/uireservation-consumed r)) (not (s/uireservation-scrubbed r)))
-                           (fx+ acc 1) acc)))))
+  ;; Batch cancellation of prepared derivations targeting any destroyed surface ID in sid-set (O(P) single unordered fold).
+  (def os-ui-svc-derive-cancel-targets ((st s/UiKernelState) (sid-set (map i64 bool))) -> s/UiKernelState
+    (let ((pm (s/uikernelstate-preps st)))
+      (if (or (fx= (len pm) 0) (fx= (len sid-set) 0)) st
+        (s/st-set-preps st
+          (map-fold (lambda ((acc (map i64 s/UiPreparedDerive)) (k i64) (p s/UiPreparedDerive)) -> (map i64 s/UiPreparedDerive)
+                      (if (and (fx= (s/uipreparedderive-state p) (s/DERIV-PREPARED))
+                               (has sid-set (s/uipreparedderive-surface-id p)))
+                        (put acc k (s/prep-with-state p (s/DERIV-CANCELLED))) acc))
+                    pm pm)
+          (s/uikernelstate-next-id st)))))
 
-  ;; Sum outstanding AUDIO reservation bytes for dom.
-  (def- sum-audio-resv ((ks (list str)) (rm (map str s/UiReservation)) (dom i64) (acc i64)) -> i64
-    (if (null ks) acc
-      (let ((r (get rm (car ks))))
-        (sum-audio-resv (cdr ks) rm dom
-                        (if (and (fx= (s/uireservation-dom r) dom) (fx= (s/uireservation-purpose r) (s/RESV-AUDIO))
-                                 (not (s/uireservation-consumed r)) (not (s/uireservation-scrubbed r)))
-                          (fx+ acc (s/uireservation-len r)) acc)))))
+  ;; True if surface-id has an unacknowledged return move (O(|om|) unordered fold, zero map-keys sort).
+  (def- has-unacked-return-p ((om (map i64 s/UiOutboundMove)) (sid i64)) -> bool
+    (and (fx> (len om) 0)
+         (map-fold (lambda ((acc bool) (_k i64) (m s/UiOutboundMove)) -> bool
+                     (or acc (and (fx= (s/uioutboundmove-surface-id m) sid)
+                                  (not (s/uioutboundmove-acked m)) (not (s/uioutboundmove-scrubbed m)))))
+                   nil om)))
 
-  ;; True if surface-id has an active FRAME reservation.
-  (def- has-resv-for-surface ((ks (list str)) (rm (map str s/UiReservation)) (sid i64)) -> bool
-    (if (null ks) nil
-      (let ((r (get rm (car ks))))
-        (if (and (fx= (s/uireservation-purpose r) (s/RESV-FRAME)) (fx= (s/uireservation-target-id r) sid)
-                 (not (s/uireservation-consumed r)) (not (s/uireservation-scrubbed r)))
-          t (has-resv-for-surface (cdr ks) rm sid)))))
-
-  ;; True if surface-id has an unacknowledged return move.
-  (def- has-unacked-return ((ks (list i64)) (om (map i64 s/UiOutboundMove)) (sid i64)) -> bool
-    (if (null ks) nil
-      (let ((m (get om (car ks))))
-        (if (and (fx= (s/uioutboundmove-surface-id m) sid)
-                 (not (s/uioutboundmove-acked m)) (not (s/uioutboundmove-scrubbed m)))
-          t (has-unacked-return (cdr ks) om sid)))))
-
-  ;; True if surface app-side credit is occupied.
-  (def- surface-credit-busy-p ((st s/UiKernelState) (sid i64)) -> bool
-    (or (has-resv-for-surface (map-keys (s/uikernelstate-reservations st)) (s/uikernelstate-reservations st) sid)
-        (has-unacked-return (map-keys (s/uikernelstate-outbound st)) (s/uikernelstate-outbound st) sid)))
+  ;; Single-pass unordered reservation scan computing (vec dom-count audio-bytes surf-busy-flag) without map-keys sort.
+  (def- scan-resv-stats ((rm (map str s/UiReservation)) (dom i64) (sid i64)) -> (vec i64)
+    (map-fold (lambda ((acc (vec i64)) (_k str) (r s/UiReservation)) -> (vec i64)
+                (if (or (s/uireservation-consumed r) (s/uireservation-scrubbed r)) acc
+                  (let* ((hit-dom (fx= (s/uireservation-dom r) dom))
+                         (cnt (at acc 0)) (aud (at acc 1)) (sbusy (at acc 2))
+                         (cnt1 (if hit-dom (fx+ cnt 1) cnt))
+                         (aud1 (if (and hit-dom (fx= (s/uireservation-purpose r) (s/RESV-AUDIO)))
+                                 (fx+ aud (s/uireservation-len r)) aud))
+                         (sbusy1 (if (or (not (fx= sbusy 0))
+                                         (and (fx= (s/uireservation-purpose r) (s/RESV-FRAME))
+                                              (fx= (s/uireservation-target-id r) sid))) 1 0)))
+                    (if (and (fx= cnt1 cnt) (fx= aud1 aud) (fx= sbusy1 sbusy)) acc (vec cnt1 aud1 sbusy1)))))
+              (vec 0 0 0) rm))
 
   ;; ui_buf_reserve(slot, purpose, seq, len): uses real live cap check & dense per-endpoint handles.
   (def os-ui-svc-buf-reserve ((st s/UiKernelState) (dom i64) (gen i64) (cap-handle i64) (purpose i64)
@@ -458,36 +453,46 @@
                 (want-right (if (fx= purpose (s/RESV-FRAME)) (caps/RIGHT-COMMIT) 1))
                 (rcap (s/check-live-cap st dom gen cap-handle want-kind want-right)))
            (if (res/err-p rcap) (res/Err (res/err-err rcap))
-             (let* ((cap (res/ok-val rcap))
-                    (max-resv (fx+ (fx* 2 max-surf) 2))
-                    (cur-resv (count-resv-loop (map-keys (s/uikernelstate-reservations st)) (s/uikernelstate-reservations st) dom 0)))
+             (let ((cap (res/ok-val rcap)))
                (cond
-                 ((not (s/check-live-egress st cap ds (acc/SINK-UI-RENDER))) (res/Err "ERR_RIGHTS: UI egress gate denied reservation"))
-                 ((and (fx= purpose (s/RESV-FRAME)) (fx> nbytes max-fb)) (res/Err "ERR_SIZE: FRAME reservation exceeds max_frame_bytes"))
-                 ((and (fx= purpose (s/RESV-AUDIO)) (fx> nbytes 16384)) (res/Err "ERR_SIZE: AUDIO reservation exceeds 16384 bytes"))
-                 ((fx>= cur-resv max-resv) (res/Err "ERR_LIMIT: outstanding reservation limit reached"))
-                 ((and (fx= purpose (s/RESV-FRAME)) (surface-credit-busy-p st (caps/uicaprecord-target-id cap)))
-                  (res/Err "ERR_QUOTA: surface app-side credit occupied"))
-                 ((and (fx= purpose (s/RESV-AUDIO))
-                       (fx> (fx+ (sum-audio-resv (map-keys (s/uikernelstate-reservations st)) (s/uikernelstate-reservations st) dom 0) nbytes) (s/UI-AUDIO-STAGING)))
-                  (res/Err "ERR_QUOTA: audio staging quota exceeded"))
+                 ((not (s/check-live-egress st cap ds (acc/SINK-UI-RENDER)))
+                  (res/Err "ERR_RIGHTS: UI egress gate denied reservation"))
+                 ((and (fx= purpose (s/RESV-FRAME)) (fx> nbytes max-fb))
+                  (res/Err "ERR_SIZE: FRAME reservation exceeds max_frame_bytes"))
+                 ((and (fx= purpose (s/RESV-AUDIO)) (fx> nbytes 16384))
+                  (res/Err "ERR_SIZE: AUDIO reservation exceeds 16384 bytes"))
                  (t
-                  (let* ((rsf (if (fx= purpose (s/RESV-FRAME)) (disp/os-display-surface (s/uikernelstate-display st) (caps/uicaprecord-target-id cap)) nil)))
-                    (if (and (fx= purpose (s/RESV-FRAME)) (res/err-p rsf)) (res/Err "ERR_STALE: target surface not live")
-                      (let* ((sf (if (fx= purpose (s/RESV-FRAME)) (res/ok-val rsf) nil))
-                             (cseq (if (null sf) 0 (disp/surface-acked-seq sf)))
-                             (sw (if (null sf) 0 (disp/surface-w sf))) (sh (if (null sf) 0 (disp/surface-h sf)))
-                             (ek (s/ep-key dom gen))
-                             (hid (if (has (s/uikernelstate-next-ep-resv st) ek) (get (s/uikernelstate-next-ep-resv st) ek) 1))
-                             (mid (s/uikernelstate-next-id st)) (rk (s/resv-key dom gen hid))
-                             (r (s/make-uireservation hid mid dom gen purpose cap-handle
-                                                      (caps/uicaprecord-target-id cap) (caps/uicaprecord-target-epoch cap)
-                                                      seq nbytes (s/uikernelstate-display-epoch st) (s/uikernelstate-now-ms st)
-                                                      nil "" nil nil cseq sw sh))
-                             (st1 (s/st-set-f (s/st-set-f (s/st-set-resvs st (put (s/uikernelstate-reservations st) rk r))
-                                                          24 (put (s/uikernelstate-next-ep-resv st) ek (fx+ hid 1)))
-                                              20 (fx+ mid 1))))
-                        (res/Ok (cons st1 r))))))))))))))
+                  (let* ((max-resv (fx+ (fx* 2 max-surf) 2))
+                         (rm (s/uikernelstate-reservations st))
+                         (sid (if (fx= purpose (s/RESV-FRAME)) (caps/uicaprecord-target-id cap) -1))
+                         (stats (if (fx= (len rm) 0) (vec 0 0 0) (scan-resv-stats rm dom sid)))
+                         (cur-resv (at stats 0))
+                         (aud-bytes (at stats 1))
+                         (resv-busy (not (fx= (at stats 2) 0))))
+                    (cond
+                      ((fx>= cur-resv max-resv) (res/Err "ERR_LIMIT: outstanding reservation limit reached"))
+                      ((and (fx= purpose (s/RESV-FRAME))
+                            (or resv-busy (has-unacked-return-p (s/uikernelstate-outbound st) sid)))
+                       (res/Err "ERR_QUOTA: surface app-side credit occupied"))
+                      ((and (fx= purpose (s/RESV-AUDIO)) (fx> (fx+ aud-bytes nbytes) (s/UI-AUDIO-STAGING)))
+                       (res/Err "ERR_QUOTA: audio staging quota exceeded"))
+                      (t
+                       (let* ((rsf (if (fx= purpose (s/RESV-FRAME)) (disp/os-display-surface (s/uikernelstate-display st) (caps/uicaprecord-target-id cap)) nil)))
+                         (if (and (fx= purpose (s/RESV-FRAME)) (res/err-p rsf)) (res/Err "ERR_STALE: target surface not live")
+                           (let* ((sf (if (fx= purpose (s/RESV-FRAME)) (res/ok-val rsf) nil))
+                                  (cseq (if (null sf) 0 (disp/surface-acked-seq sf)))
+                                  (sw (if (null sf) 0 (disp/surface-w sf))) (sh (if (null sf) 0 (disp/surface-h sf)))
+                                  (ek (s/ep-key dom gen))
+                                  (hid (if (has (s/uikernelstate-next-ep-resv st) ek) (get (s/uikernelstate-next-ep-resv st) ek) 1))
+                                  (mid (s/uikernelstate-next-id st)) (rk (s/resv-key dom gen hid))
+                                  (r (s/make-uireservation hid mid dom gen purpose cap-handle
+                                                           (caps/uicaprecord-target-id cap) (caps/uicaprecord-target-epoch cap)
+                                                           seq nbytes (s/uikernelstate-display-epoch st) (s/uikernelstate-now-ms st)
+                                                           nil "" nil nil cseq sw sh))
+                                  (st1 (s/st-set-f (s/st-set-f (s/st-set-resvs st (put rm rk r))
+                                                               24 (put (s/uikernelstate-next-ep-resv st) ek (fx+ hid 1)))
+                                                   20 (fx+ mid 1))))
+                             (res/Ok (cons st1 r)))))))))))))))))
 
   ;; Accepted custody transition returning committed UiCustodyOut: ANY failure scrubs the reservation.
   (def os-ui-svc-buf-accept-custody ((st s/UiKernelState) (dom i64) (gen i64) (resv-handle i64)
@@ -531,37 +536,42 @@
                                            (s/uioutboundmove-kind m) (s/uioutboundmove-len m) t nil)))
              (res/Ok (s/st-set-outbound st (put (s/uikernelstate-outbound st) move-id m1)))))))))
 
-  ;; Prune expired or retired reservations so reservation map stays bounded.
-  (def- reap-resv-loop ((ks (list str)) (rm (map str s/UiReservation)) (now-ms i64)) -> (map str s/UiReservation)
-    (if (null ks) rm
-      (let* ((k (car ks)) (r (get rm k))
-             (done (or (s/uireservation-consumed r) (s/uireservation-scrubbed r)
-                       (fx> (fx- now-ms (s/uireservation-created-ms r)) (s/UI-RESV-TTL-MS)))))
-        (reap-resv-loop (cdr ks) (if done (del rm k) rm) now-ms))))
+  ;; Prune expired or retired reservations in O(R) via unordered map-fold (zero sort).
+  (def- reap-resv-loop ((rm (map str s/UiReservation)) (now-ms i64)) -> (map str s/UiReservation)
+    (map-fold (lambda ((acc (map str s/UiReservation)) (k str) (r s/UiReservation)) -> (map str s/UiReservation)
+                (if (or (s/uireservation-consumed r) (s/uireservation-scrubbed r)
+                        (fx> (fx- now-ms (s/uireservation-created-ms r)) (s/UI-RESV-TTL-MS)))
+                  (del acc k) acc))
+              rm rm))
 
-  ;; Prune acknowledged/scrubbed outbound move records so outbound map stays bounded.
-  (def- reap-outbound-loop ((ks (list i64)) (om (map i64 s/UiOutboundMove))) -> (map i64 s/UiOutboundMove)
-    (if (null ks) om
-      (let* ((k (car ks)) (m (get om k)))
-        (reap-outbound-loop (cdr ks) (if (or (s/uioutboundmove-acked m) (s/uioutboundmove-scrubbed m)) (del om k) om)))))
+  ;; Prune acknowledged/scrubbed outbound move records in O(M) via unordered map-fold (zero sort).
+  (def- reap-outbound-loop ((om (map i64 s/UiOutboundMove))) -> (map i64 s/UiOutboundMove)
+    (map-fold (lambda ((acc (map i64 s/UiOutboundMove)) (k i64) (m s/UiOutboundMove)) -> (map i64 s/UiOutboundMove)
+                (if (or (s/uioutboundmove-acked m) (s/uioutboundmove-scrubbed m)) (del acc k) acc))
+              om om))
 
-  ;; Reclaim finished/cancelled object-tile jobs and release their tile-resident charges.
-  (def- reap-tiles-loop ((ks (list i64)) (jm (map i64 s/UiObjectTileJob)) (tr (map i64 i64)) (now-ms i64))
+  ;; Reclaim finished/cancelled object-tile jobs and release nonnegative per-domain charges in O(J) via unordered fold.
+  (def- reap-tiles-loop ((jm (map i64 s/UiObjectTileJob)) (tr (map i64 i64)) (now-ms i64))
       -> (pair (map i64 s/UiObjectTileJob) (map i64 i64))
-    (if (null ks) (cons jm tr)
-      (let* ((k (car ks)) (j (get jm k)))
-        (if (or (s/uiobjecttilejob-cancelled j) (fx>= now-ms (s/uiobjecttilejob-release-ms j)))
-          (let* ((d (s/uiobjecttilejob-dom j)) (b (fx* (fx* (s/uiobjecttilejob-w j) (s/uiobjecttilejob-h j)) 4))
-                 (cur (if (has tr d) (get tr d) 0)) (nv (if (fx> cur b) (fx- cur b) 0)))
-            (reap-tiles-loop (cdr ks) (del jm k) (put tr d nv) now-ms))
-          (reap-tiles-loop (cdr ks) jm tr now-ms)))))
+    (map-fold (lambda ((acc (pair (map i64 s/UiObjectTileJob) (map i64 i64))) (k i64) (j s/UiObjectTileJob))
+                  -> (pair (map i64 s/UiObjectTileJob) (map i64 i64))
+                (if (or (s/uiobjecttilejob-cancelled j) (fx>= now-ms (s/uiobjecttilejob-release-ms j)))
+                  (let* ((d (s/uiobjecttilejob-dom j)) (b (fx* (fx* (s/uiobjecttilejob-w j) (s/uiobjecttilejob-h j)) 4))
+                         (tr1 (cdr acc)) (cur (if (has tr1 d) (get tr1 d) 0)) (nv (if (fx> cur b) (fx- cur b) 0)))
+                    (cons (del (car acc) k) (put tr1 d nv)))
+                  acc))
+              (cons jm tr) jm))
 
   ;; Reconcile expired consents FIRST, then tickets/outcomes, reservations, outbound moves & object tiles.
   (def os-ui-svc-reap-expired ((st s/UiKernelState)) -> s/UiKernelState
     (let* ((now (s/uikernelstate-now-ms st))
-           (rm1 (reap-resv-loop (map-keys (s/uikernelstate-reservations st)) (s/uikernelstate-reservations st) now))
-           (ob1 (reap-outbound-loop (map-keys (s/uikernelstate-outbound st)) (s/uikernelstate-outbound st)))
-           (trp (reap-tiles-loop (map-keys (s/uikernelstate-tile-jobs st)) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st) now))
+           (rm0 (s/uikernelstate-reservations st))
+           (ob0 (s/uikernelstate-outbound st))
+           (tj0 (s/uikernelstate-tile-jobs st))
+           (tr0 (s/uikernelstate-tile-resident st))
+           (rm1 (if (fx= (len rm0) 0) rm0 (reap-resv-loop rm0 now)))
+           (ob1 (if (fx= (len ob0) 0) ob0 (reap-outbound-loop ob0)))
+           (trp (if (fx= (len tj0) 0) (cons tj0 tr0) (reap-tiles-loop tj0 tr0 now)))
            (lg1 (cop/os-consent-reap-expired (s/uikernelstate-ledger st) now))
            (st0 (s/clear-secure-mode-if-idle (s/st-set-ledger st lg1))))
       (s/st-set-f (s/st-set-f (s/st-set-outbound (s/st-set-resvs st0 rm1) ob1) 12 (car trp)) 13 (cdr trp))))
