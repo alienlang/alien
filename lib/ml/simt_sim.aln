@@ -742,7 +742,7 @@
     (let ((tag (ir/expr-tag e)))
       (cond
         ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor)) t)
-        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len)) nil)
+        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) nil)
         ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
           (expr-has-shfl-p (nth 3 e)))
         ((eq tag 'e-binop)
@@ -770,6 +770,8 @@
          (let* ((bid (get (simctx-param-bid ctx) (nth 2 e)))
                 (blen (pvec-len (get (blkstate-gbufs st) bid))))
            (cons 'ok (cons (num/u64-from-fixnum blen) st))))
+        ((eq tag 'e-slice-aligned)
+         (cons 'ok (cons 1 st)))
         ((eq tag 'e-unop)
          (with-ok-st ((va st1 (eval-expr-lane ctx st tid (nth 3 e))))
            (cons 'ok (cons (eval-unop ty (nth 2 e) va) st1))))
@@ -1114,6 +1116,88 @@
            r
            (gstore-lanes-loop ctx (cdr r) mask sname vi vv (fx+ tid 1) bdim))))))
 
+  ;; Loads w vector words (or 2*w packed u16 elements) for one lane tid into dvars.
+  (def- gload-vec-one ((ctx SimCtx) (st BlkState) (tid i64) (sname str) (ty sym) (w i64) (base i64)
+                       (u16-p bool) (dvars (list str)) (k i64) (env any)) -> (pair sym any)
+    (cond
+      ((null dvars) (cons 'ok (cons env st)))
+      (u16-p
+       (let ((r0 (global-load ctx st tid sname 'u32 (num/u64-from-fixnum (fx+ base (fx* 2 k))))))
+         (if (eq (car r0) 'err) r0
+           (let ((r1 (global-load ctx (cdr (cdr r0)) tid sname 'u32 (num/u64-from-fixnum (fx+ base (fx+ (fx* 2 k) 1))))))
+             (if (eq (car r1) 'err) r1
+               (let ((pk (fxor (fxand (car (cdr r0)) 65535) (fxshl (fxand (car (cdr r1)) 65535) 16))))
+                 (gload-vec-one ctx (cdr (cdr r1)) tid sname ty w base t (cdr dvars) (fx+ k 1) (put env (car dvars) pk))))))))
+      (t
+       (let ((r0 (global-load ctx st tid sname ty (num/u64-from-fixnum (fx+ base k)))))
+         (if (eq (car r0) 'err) r0
+           (gload-vec-one ctx (cdr (cdr r0)) tid sname ty w base nil (cdr dvars) (fx+ k 1) (put env (car dvars) (car (cdr r0)))))))))
+
+  ;; Zero-fills all destination variables dvars with (zero-val ty) in lane environment env.
+  (def- zero-dvars-env ((dvars (list str)) (ty sym) (env any)) -> any
+    (if (null dvars) env (zero-dvars-env (cdr dvars) ty (put env (car dvars) (zero-val ty)))))
+
+  ;; Executes s-load-global-vec across active lanes, verifying alignment and atomic span bounds/races.
+  (def- gload-vec-lanes ((ctx SimCtx) (st BlkState) (mask any) (sname str) (ty sym) (w i64)
+                         (vi any) (dvars (list str)) (tid i64) (bdim i64)) -> (pair sym any)
+    (cond
+      ((fx>= tid bdim) (cons 'ok st))
+      ((fx= (pvec-ref mask tid) 0) (gload-vec-lanes ctx st mask sname ty w vi dvars (fx+ tid 1) bdim))
+      (t
+       (let* ((bid (get (simctx-param-bid ctx) sname))
+              (u16-p (eq (get (simctx-bid-ty ctx) bid) 'u16))
+              (span (if u16-p (fx* 2 w) w))
+              (blen (pvec-len (get (blkstate-gbufs st) bid)))
+              (iopt (num/u64-to-fixnum-opt (pvec-ref vi tid))))
+         (cond
+           ((or (null iopt) (fx< (cdr iopt) 0) (fx< blen span) (fx> (cdr iopt) (fx- blen span)))
+            (let* ((env0 (zero-dvars-env dvars ty (pvec-ref (blkstate-lanes st) tid)))
+                   (st1 (blkstate-with-lanes (blkstate-with-err-flag st 1) (pvec-set (blkstate-lanes st) tid env0))))
+              (gload-vec-lanes ctx st1 mask sname ty w vi dvars (fx+ tid 1) bdim)))
+           ((not (fx= (fxand (cdr iopt) (fx- span 1)) 0)) (cons 'err "s-load-global-vec misaligned index"))
+           (t
+            (let ((r (gload-vec-one ctx st tid sname ty w (cdr iopt) u16-p dvars 0 (pvec-ref (blkstate-lanes st) tid))))
+              (if (eq (car r) 'err) r
+                (let* ((st1 (cdr (cdr r)))
+                       (st2 (blkstate-with-lanes st1 (pvec-set (blkstate-lanes st1) tid (car (cdr r))))))
+                  (gload-vec-lanes ctx st2 mask sname ty w vi dvars (fx+ tid 1) bdim))))))))))
+
+  ;; Stores w vector words (or 2*w packed u16 elements) for one lane tid from per-lane value pvecs vvs.
+  (def- gstore-vec-one ((ctx SimCtx) (st BlkState) (tid i64) (sname str) (base i64)
+                        (u16-p bool) (vvs (list any)) (k i64)) -> (pair sym any)
+    (if (null vvs) (cons 'ok st)
+      (let ((v (pvec-ref (car vvs) tid)))
+        (if u16-p
+          (let ((r0 (global-store ctx st tid sname (num/u64-from-fixnum (fx+ base (fx* 2 k))) (fxand v 65535))))
+            (if (eq (car r0) 'err) r0
+              (let ((r1 (global-store ctx (cdr r0) tid sname (num/u64-from-fixnum (fx+ base (fx+ (fx* 2 k) 1))) (fxand (fxshr v 16) 65535))))
+                (if (eq (car r1) 'err) r1
+                  (gstore-vec-one ctx (cdr r1) tid sname base t (cdr vvs) (fx+ k 1))))))
+          (let ((r0 (global-store ctx st tid sname (num/u64-from-fixnum (fx+ base k)) v)))
+            (if (eq (car r0) 'err) r0
+              (gstore-vec-one ctx (cdr r0) tid sname base nil (cdr vvs) (fx+ k 1))))))))
+
+  ;; Executes s-store-global-vec across active lanes, verifying alignment and atomic span bounds/races.
+  (def- gstore-vec-lanes ((ctx SimCtx) (st BlkState) (mask any) (sname str) (w i64)
+                          (vi any) (vvs (list any)) (tid i64) (bdim i64)) -> (pair sym any)
+    (cond
+      ((fx>= tid bdim) (cons 'ok st))
+      ((fx= (pvec-ref mask tid) 0) (gstore-vec-lanes ctx st mask sname w vi vvs (fx+ tid 1) bdim))
+      (t
+       (let* ((bid (get (simctx-param-bid ctx) sname))
+              (u16-p (eq (get (simctx-bid-ty ctx) bid) 'u16))
+              (span (if u16-p (fx* 2 w) w))
+              (blen (pvec-len (get (blkstate-gbufs st) bid)))
+              (iopt (num/u64-to-fixnum-opt (pvec-ref vi tid))))
+         (cond
+           ((or (null iopt) (fx< (cdr iopt) 0) (fx< blen span) (fx> (cdr iopt) (fx- blen span)))
+            (gstore-vec-lanes ctx (blkstate-with-err-flag st 1) mask sname w vi vvs (fx+ tid 1) bdim))
+           ((not (fx= (fxand (cdr iopt) (fx- span 1)) 0)) (cons 'err "s-store-global-vec misaligned index"))
+           (t
+            (let ((r (gstore-vec-one ctx st tid sname (cdr iopt) u16-p vvs 0)))
+              (if (eq (car r) 'err) r
+                (gstore-vec-lanes ctx (cdr r) mask sname w vi vvs (fx+ tid 1) bdim)))))))))
+
   ;; Stores evaluated values into shared array aname for all active lanes in order.
   (def- sstore-lanes-loop ((st BlkState) (mask any) (aname str) (vi any) (vv any) (tid i64) (bdim i64)) -> (pair sym any)
     (cond
@@ -1290,6 +1374,15 @@
                (with-ok-st ((vi st1 (eval-expr-lockstep ctx st0 mask act-cnt (nth 3 s)))
                             (vv st2 (eval-expr-lockstep ctx st1 mask act-cnt (nth 4 s))))
                  (with-ok ((st3 (gstore-lanes-loop ctx st2 mask (nth 1 s) vi vv 0 bdim)))
+                   (cons 'ok (list st3 mask act-cnt)))))
+              ((eq tag 's-load-global-vec)
+               (with-ok-st ((vi st1 (eval-expr-lockstep ctx st0 mask act-cnt (nth 4 s))))
+                 (with-ok ((st2 (gload-vec-lanes ctx st1 mask (nth 1 s) (nth 2 s) (nth 3 s) vi (nth 5 s) 0 bdim)))
+                   (cons 'ok (list st2 mask act-cnt)))))
+              ((eq tag 's-store-global-vec)
+               (with-ok-st ((vi st1 (eval-expr-lockstep ctx st0 mask act-cnt (nth 4 s)))
+                            (vvs st2 (eval-expr-list-lockstep ctx st1 mask act-cnt (nth 5 s) nil)))
+                 (with-ok ((st3 (gstore-vec-lanes ctx st2 mask (nth 1 s) (nth 3 s) vi vvs 0 bdim)))
                    (cons 'ok (list st3 mask act-cnt)))))
               ((eq tag 's-store-shared)
                (with-ok-st ((vi st1 (eval-expr-lockstep ctx st0 mask act-cnt (nth 3 s)))
