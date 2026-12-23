@@ -2192,7 +2192,8 @@
 (def- xa-be-a64-ra-remat-nhr-ipra-pgo (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on fn-pgo)
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
          (wr (xa-be-a64-neon-w256-fn-on air-fn00 on-p))
-         (air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn-ex (xa-on-v wr on-p) 'a64))))
+         (air-fn0s (xa-air-opt-split-and-guards-o2-fn (xa-on-v wr on-p) fast-ra-p fn-lbl-map))
+         (air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn-ex air-fn0s 'a64))))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m csp-on) air-fn ipra-m))
          (ra0 (if fast-ra-p
@@ -2284,7 +2285,7 @@
          (air-l-fn0b (if fast-ra-p air-l-fn0a (xa-be-a64-mark-os-direct-allocs air-l-fn0a)))
          (ipra-m (if (null ipra) nil (vec-ref ipra 1)))
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))
-         (rm (xa-be-a64-ra-remat-nhr-ipra-pgo air-l-fn0b fast-ra-p check-p target fn-lbl-map
+         (rm (xa-be-a64-ra-remat-nhr-ipra-pgo air-l-fn0b fast-ra-p check-p target (xa-air-flm-with-opt-size fn-lbl-map cmod)
                (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map) fn-pgo))
          (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))

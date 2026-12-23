@@ -671,8 +671,9 @@
           (xa-be-x64-lv-dual-bits blocks (fx+ b 1) nb m2))))))
 
 ;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`) and explicit `fn-pgo` hints.
-(def- xa-be-x64-ra-remat-ipra-on-pgo (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p fn-pgo)
-  (let* ((blks00 (xa-air-fn-blocks air-fn00))
+(def- xa-be-x64-ra-remat-ipra-on-pgo (air-fn000 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p fn-pgo)
+  (let* ((air-fn00 (xa-air-opt-split-and-guards-o2-fn air-fn000 fast-ra-p fn-lbl-map))
+         (blks00 (xa-air-fn-blocks air-fn00))
          (dmask (if (vecp blks00) (xa-be-x64-lv-dual-bits blks00 0 (vec-len blks00) 0) 0))
          (a512 (not (fx= (fxand dmask 1) 0)))
          (a256 (not (fx= (fxand dmask 2) 0)))
@@ -1723,7 +1724,7 @@
                        air-l-fn0
                        (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
          (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
-         (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map on-p fn-pgo))
+         (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m (xa-air-flm-with-opt-size fn-lbl-map cmod) on-p fn-pgo))
          (on-ev (if on-p (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
