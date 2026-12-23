@@ -457,7 +457,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - Matched Genoa CPU LLM (`120/120` cells): **1.09x-7.98x** faster (`16/16` `Q4_G32` at **1.58x-6.25x**)
   - CPU RecSys (`39/39`), MiniGPT training, GPT-2 decode, and GEMM vs PyTorch oneDNN/`torch.compile`: **1.2x-2.7x** faster
 - **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/designs/ml/alien-p1b-pure-aln-design.md) · [Verification](docs/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
-  - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` with zero `torch.compile` warmup (beating PyTorch eager & `torch.compile` across A100/H100 inference, RecSys, and Hopper microkernels; [`A100`](bench/ml/results_a100_pr1_ops.json) · [`H100`](bench/ml/results_h100_pr1_ops.json) · [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
+  - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX manifest headers in `ext/`/`lib/`, enforced by `make check-pure-aln-gpu`, zero `torch.compile` warmup; [`A100`](bench/ml/results_a100_pr1_ops.json) | [`H100`](bench/ml/results_h100_pr1_ops.json) | [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
   - **1,167** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
 
 <p align="center">
