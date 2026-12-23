@@ -2562,7 +2562,10 @@
              (list "Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves (m18_w9c)" '("tests/ml/ffi/m18_w9c_cuda_recsys_fast_fs_test.aln") "M18_W9C_CUDA_RECSYS_FAST_FS_OK")
              (list "Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" '("tests/ml/m18_w8b_cuda_core_fs_test.aln") "M18_W8B_CUDA_CORE_FS_OK")
              (list "Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" '("tests/ml/m18_w8a_cublas_fs_test.aln") "M18_W8A_CUBLAS_FS_OK")
-             (list "Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" '("tests/ml/m18_w8c_dist_suite_fs_test.aln") "M18_W8C_DIST_SUITE_FS_OK")))
+             (list "Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" '("tests/ml/m18_w8c_dist_suite_fs_test.aln") "M18_W8C_DIST_SUITE_FS_OK")
+             (list "Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" '("tests/ml/ffi/m18_w9d_dist_llm_fs_test.aln") "M18_W9D_DIST_LLM_FS_OK")))
+
+
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
