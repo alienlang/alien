@@ -428,7 +428,7 @@
   (let ((st (bw-state)))
     (if (or (fx<= exp-parse-gen 0) (not (fx= exp-parse-gen (gi st 21))) (bad-buf? in-ptr in-len 1 65536)) -1
       (let ((env (wb/wb-parse-js-state-env-bounded (ffi-read-str in-ptr in-len) 8)))
-        (if (not (wb/jsstateenv-ok env)) -1
+        (if (not (fx= (wb/wb-env-i env 6) 1)) -1
           (let* ((fvs0 (gm st 36)) (add (wb/jsstateenv-st env)) (m (wb/wb-merge-safe-form-vals (lim/lim-mkeys-s add) add fvs0 (len fvs0) 0)))
             (commit-st (sp2 st 36 (car m) 38 t))
             (cdr m)))))))
@@ -561,9 +561,9 @@
 
 ;; True when incoming `env` violates V16/V17 closed-ingress, bounds, or monotonic watermark checks against `st`/`fv0`.
 (def- v16-stale? ((st (map i64 any)) (fv0 any) (env any) (hk str) (has-hdr? bool)) -> bool
-  (let* ((v16? (wb/jsstateenv-has-v16 env)) (has-fc? (or (fx> (gi st 40) 0) (gb st 42)))
+  (let* ((v16? (fx= (wb/wb-env-i env 2) 1)) (has-fc? (or (fx> (gi st 40) 0) (gb st 42)))
          (hdr0 (ws/gs-or fv0 hk "0|0|0"))
-         (n-nav (wb/jsstateenv-nav-seq env)) (n-inc (wb/jsstateenv-inc env)) (n-turn (wb/jsstateenv-st-turn env)))
+         (n-nav (wb/wb-env-i env 3)) (n-inc (wb/wb-env-i env 4)) (n-turn (wb/wb-env-i env 5)))
     (or (gb st 42) (and has-hdr? (not v16?))
         (and v16? (not (and (wb/wb-in-rng? n-nav 0 2147483647) (wb/wb-in-rng? n-inc 1 2147483646) (wb/wb-in-rng? n-turn 1 2147483647))))
         (and v16? has-hdr? (or (not (fx= n-nav (fence-val st hdr0 has-fc? 0)))
@@ -577,18 +577,18 @@
       ((or (fx< out-cap 0) (bad-buf? state-ptr state-len 0 4194304)) -1)
       ((null pg) (no-page out-buf out-cap))
       (t (let ((env (wb/wb-parse-js-state-env-bounded (if (fx= state-len 0) "{}" (ffi-read-str state-ptr state-len)) 16)))
-           (if (not (wb/jsstateenv-ok env)) (write-err "invalid js state json" out-buf out-cap)
+           (if (not (fx= (wb/wb-env-i env 6) 1)) (write-err "invalid js state json" out-buf out-cap)
              (let* ((fv0 (gm st 36)) (hk (wb/wb-v16-reg-hdr-key))
                     (has-hdr? (or (fx> (gi st 40) 0) (gb st 42) (ws/hs fv0 hk))))
                (if (v16-stale? st fv0 env hk has-hdr?) (write-err "ERR_STALE_STATE_TURN" out-buf out-cap)
-                 (let* ((v16? (wb/jsstateenv-has-v16 env)) (im0 (gm st 33)) (em (map))
-                        (n-nav (wb/jsstateenv-nav-seq env)) (n-inc (wb/jsstateenv-inc env)) (n-turn (wb/jsstateenv-st-turn env))
+                 (let* ((v16? (fx= (wb/wb-env-i env 2) 1)) (im0 (gm st 33)) (em (map))
+                        (n-nav (wb/wb-env-i env 3)) (n-inc (wb/wb-env-i env 4)) (n-turn (wb/wb-env-i env 5))
                         (base-fv (if v16? (ws/ps (purge-nul fv0) hk (hdr-str n-nav n-inc n-turn)) fv0))
                         (base-im (if v16? (purge-nul im0) im0))
                         (rec (if v16? (wb/wb-reconcile-canv-sb (wb/jsstateenv-canvases env) n-inc (if has-hdr? fv0 em) (if has-hdr? im0 em) base-fv base-im) (cons (cons base-fv base-im) "[]")))
-                        (fv1 (car (car rec))) (st1 (sp2 st 33 (cdr (car rec)) 36 fv1)) (dp? (wb/jsstateenv-dp env)) (es (wb/jsstateenv-st env))
+                        (fv1 (car (car rec))) (st1 (sp2 st 33 (cdr (car rec)) 36 fv1)) (dp? (fx= (wb/wb-env-i env 0) 1)) (es (wb/jsstateenv-st env))
                         (pg1 (render-nojs-core st1 (we/webpage-url pg) (we/webpage-raw-html pg) (we/webpage-vw pg) (we/webpage-vh pg) (gb st 18) fv1 (gs st 37) pg
-                               (if dp? (ws/ps es "t:prev" "1") es) (wb/jsstateenv-logs env) (wb/jsstateenv-ran env) (wb/jsstateenv-ckeys env) (we/webpage-parse-gen pg)))
+                               (if dp? (ws/ps es "t:prev" "1") es) (wb/jsstateenv-logs env) (wb/wb-env-i env 1) (wb/jsstateenv-ckeys env) (we/webpage-parse-gen pg)))
                         (out (wb/wb-jdone (wb/wb-jks-k (wb/wb-jkb-k (wb/wb-jki-k (wb/wb-jki-k (wb/wb-jki-k (wb/wb-jkq-k (wb/wb-ok-sb t 256) 109777 (we/webpage-title pg1))
                                4608 (we/webpage-content-h pg1)) 7177 (len (we/webpage-boxes pg1))) 12814 (we/webpage-scripts-ran pg1)) 142084 dp?) 150293 (cdr rec))))
                         (s2 (bw-set-page st1 pg1 (gb st 18) 0)))

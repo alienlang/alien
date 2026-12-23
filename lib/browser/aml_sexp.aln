@@ -73,6 +73,10 @@
               (res/Err "ERR_SYNTAX: invalid hex digit in \\u{...}")
               (parse-u-escape s (fx+ i 1) n (fx+ (fx* acc 16) hv) (fx+ cnt 1))))))))
 
+  ;; Map simple ASCII string escape byte (`"`, `\`, `n`, `r`, `t`) to decoded byte, or `-1`.
+  (def- sx-esc-byte ((e i64)) -> i64
+    (cond ((or (fx= e 34) (fx= e 92)) e) ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) (t -1)))
+
   ;; Scan a double-quoted UTF-8 string literal with bounded max length.
   (def- read-str-loop ((s str) (i i64) (n i64) (sb !strbuf) (out-len i64) (max-len i64)) -> (res/Result StrStep str)
     (cond
@@ -85,13 +89,9 @@
            ((fx= b 92)
             (if (fx>= (fx+ i 1) n)
               (res/Err "ERR_SYNTAX: dangling escape in string")
-              (let ((e (byte s (fx+ i 1))))
+              (let* ((e (byte s (fx+ i 1))) (ec (sx-esc-byte e)))
                 (cond
-                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) (fx+ out-len 1) max-len))
-                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) (fx+ out-len 1) max-len))
-                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) (fx+ out-len 1) max-len))
-                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) (fx+ out-len 1) max-len))
-                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) (fx+ out-len 1) max-len))
+                  ((fx>= ec 0) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb ec) (fx+ out-len 1) max-len))
                   ((and (fx= e 117) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 123))
                    (match (parse-u-escape s (fx+ i 3) n 0 0)
                      ((res/Err err) (res/Err err))
@@ -105,23 +105,18 @@
   ;; Fast zero-strbuf string literal reader: O(n) worst-case even with a trailing backslash in a comment!
   (def- read-str-fast ((s str) (i i64) (n i64) (max-len i64) (no-bs? bool)) -> (res/Result StrStep str)
     (let ((q (bytes-find-byte s i 34)))
-      (cond
-        ((fx< q 0) (res/Err "ERR_SYNTAX: unterminated string literal"))
-        (no-bs?
-         (if (fx> (fx- q i) max-len)
-           (res/Err "ERR_LIMIT: string literal exceeds limit")
-           (res/Ok (make-strstep (sub s i q) (fx+ q 1)))))
-        (t
-         (let ((bs (_cu/find-char s i q 92)))
-           (if (fx< bs 0)
-             (if (fx> (fx- q i) max-len)
-               (res/Err "ERR_LIMIT: string literal exceeds limit")
-               (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
-             (let ((pre (fx- bs i)))
-               (if (fx> pre max-len)
-                 (res/Err "ERR_LIMIT: string literal exceeds limit")
-                 (let (((sb0 !strbuf) (if (fx> pre 0) (strbuf-push-str! (strbuf-new (fx+ pre 32)) (sub s i bs)) (strbuf-new 32))))
-                   (read-str-loop s bs n sb0 pre max-len))))))))))
+      (if (fx< q 0)
+        (res/Err "ERR_SYNTAX: unterminated string literal")
+        (let ((bs (if no-bs? -1 (_cu/find-char s i q 92))))
+          (if (fx< bs 0)
+            (if (fx> (fx- q i) max-len)
+              (res/Err "ERR_LIMIT: string literal exceeds limit")
+              (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
+            (let ((pre (fx- bs i)))
+              (if (fx> pre max-len)
+                (res/Err "ERR_LIMIT: string literal exceeds limit")
+                (let (((sb0 !strbuf) (if (fx> pre 0) (strbuf-push-str! (strbuf-new (fx+ pre 32)) (sub s i bs)) (strbuf-new 32))))
+                  (read-str-loop s bs n sb0 pre max-len)))))))))
 
   ;; Scan end index of an unquoted atom.
   (def- scan-atom-end ((s str) (i i64) (n i64)) -> i64
@@ -133,14 +128,14 @@
   ;; Try parsing an atom slice as an exact signed decimal integer inside 59-bit range; returns (pair ok val).
   (def- try-parse-int-loop ((s str) (i i64) (end i64) (acc i64) (neg bool)) -> (pair bool i64)
     (if (fx>= i end)
-      (cons t (if neg (- 0 acc) acc))
+      (cons t (if neg (fx- 0 acc) acc))
       (let ((b (byte s i)))
         (cond
           ((or (fx< b 48) (fx> b 57)) (cons nil 0))
-          ((> acc 28823037615171174) (cons nil 0))
+          ((fx> acc 28823037615171174) (cons nil 0))
           (t
-           (let ((nxt (+ (* acc 10) (fx- b 48))))
-             (if (> nxt 288230376151711743)
+           (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+             (if (fx> nxt 288230376151711743)
                (cons nil 0)
                (try-parse-int-loop s (fx+ i 1) end nxt neg))))))))
 

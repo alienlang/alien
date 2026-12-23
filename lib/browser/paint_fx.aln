@@ -75,15 +75,19 @@
     (fxor (fxshl rgba 20) (fxor (fxshl (fxand rad 15) 16) (fxand rw 65535))))
   ;; Minimal right shift keeping `(fxshr rad sh) <= 1073741823` so `rad1 * rad1` fits in signed 61-bit fixnum.
   (def- rrect-shift ((rad i64) (sh i64)) -> i64 (if (fx<= (fxshr rad sh) 1073741823) sh (rrect-shift rad (fx+ sh 1))))
-  ;; Fast exact corner inset for rounded rectangles with lookup fast paths for radii 4, 6, and 8 (overflow-safe).
-  (def rrect-inset ((rad i64) (row i64)) -> i64 (cond ((or (fx<= rad 0) (fx< row 0) (fx>= row rad)) 0) ((fx= rad 6)
-       (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx= row 3) 1) ((fx= row 4) 1) (t 0))) ((fx= rad 4)
-       (cond ((fx= row 0) 4) ((fx= row 1) 2) ((fx= row 2) 1) (t 0))) ((fx= rad 8)
-       (cond ((fx= row 0) 8) ((fx= row 1) 5) ((fx= row 2) 3) ((fx= row 3) 2)
-             ((fx= row 4) 2) ((fx= row 5) 1) ((fx= row 6) 1) (t 0))) ((fx> rad 1073741823) (let* ((sh (rrect-shift rad 1))
-              (rad1 (fxshr rad sh)) (dy1 (fx- rad1 (fxshr row sh))) (sq1 (fx- (fx* rad1 rad1) (fx* dy1 dy1)))
-              (dx (if (fx<= sq1 0) 0 (fxshl (isqrt sq1) sh)))) (if (fx> rad dx) (fx- rad dx) 0))) (t (let* ((dy (fx- rad row))
-              (sq (fx- (fx* rad rad) (fx* dy dy))) (dx (if (fx<= sq 0) 0 (isqrt sq)))) (if (fx> rad dx) (fx- rad dx) 0)))))
+  ;; Fast exact corner inset for rounded rectangles with lookup fast path for radius 6 (overflow-safe).
+  (def rrect-inset ((rad i64) (row i64)) -> i64
+    (cond ((or (fx<= rad 0) (fx< row 0) (fx>= row rad)) 0)
+          ((fx= rad 6) (cond ((fx= row 0) 6) ((fx= row 1) 3) ((fx= row 2) 2) ((fx<= row 4) 1) (t 0)))
+          ((fx> rad 1073741823)
+           (let* ((sh (rrect-shift rad 1)) (rad1 (fxshr rad sh)) (dy1 (fx- rad1 (fxshr row sh)))
+                  (sq1 (fx- (fx* rad1 rad1) (fx* dy1 dy1))) (dx (if (fx<= sq1 0) 0 (fxshl (isqrt sq1) sh))))
+             (if (fx> rad dx) (fx- rad dx) 0)))
+          (t (let* ((dy (fx- rad row)) (sq (fx- (fx* rad rad) (fx* dy dy))) (dx (if (fx<= sq 0) 0 (isqrt sq))))
+               (if (fx> rad dx) (fx- rad dx) 0)))))
+  ;; Write opaque RGB pixel `[rr, gg, bb, 255]` as one little-endian u32 word at byte offset `off`.
+  (def- put-rgb! ((buf !u8-vec) (off i64) (rr i64) (gg i64) (bb i64)) -> !u8-vec
+    (u8-vec-set-u32 buf off (fxor rr (fxor (fxshl gg 8) (fxor (fxshl bb 16) 4278190080)))))
   ;; Build cached (rad + 1)-entry vector (body-span, cap0..cap{rad-1}) for an opaque rounded rect.
   (def- build-rrect-caps-loop ((rw i64) (rad i64) (row i64) (rr i64) (gg i64) (bb i64) (acc (list str))) -> (vec str)
     (if (fx>= row rad) (apply vec (reverse acc)) (let* ((ins (rrect-inset rad row)) (cw (fx- rw (fxshl ins 1)))
@@ -95,15 +99,15 @@
              (bb (fxand (fxshr rgba 8) 255)) (body (make-rgba-span rw rr gg bb 255)))
         (build-rrect-caps-loop rw rc 0 rr gg bb (list body)))))
   ;; Unchecked inner scanline loop for fill-row-px! after entry bounds validation.
-  (def- fill-row-px-go! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec (cond
-      ((fx<= rem 0) buf) ((fx= aa 255) (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg)) ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-go! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa))) (t
-       (let* ((inv (fx- 255 aa)) (dr (at buf off)) (dg (at buf (fx+ off 1))) (db (at buf (fx+ off 2)))
-              (nr (fxshr (fx+ (fx* rr aa) (fx* dr inv)) 8)) (ng (fxshr (fx+ (fx* gg aa) (fx* dg inv)) 8))
-              (nb (fxshr (fx+ (fx* bb aa) (fx* db inv)) 8)) ((b1 !u8-vec) (u8-vec-set buf off nr))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng)) ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (fill-row-px-go! b4 (fx+ off 4) (fx- rem 1) rr gg bb aa)))))
+  (def- fill-row-px-go! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (cond
+      ((fx<= rem 0) buf)
+      ((fx= aa 255) (fill-row-px-go! (put-rgb! buf off rr gg bb) (fx+ off 4) (fx- rem 1) rr gg bb aa))
+      (t (let* ((inv (fx- 255 aa))
+                (nr (fxshr (fx+ (fx* rr aa) (fx* (u8-vec-ref buf off) inv)) 8))
+                (ng (fxshr (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+                (nb (fxshr (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8)))
+           (fill-row-px-go! (put-rgb! buf off nr ng nb) (fx+ off 4) (fx- rem 1) rr gg bb aa)))))
   ;; Blend or overwrite rem pixels along one scanline starting at byte offset off (bounds-checked once at entry).
   (def fill-row-px! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (let ((blen (u8-vec-len buf))) (if (or (fx<= rem 0) (fx< off 0) (fx> off blen) (fx> rem (fxshr (fx- blen off) 2))) buf
@@ -153,9 +157,7 @@
     (fill-rect-buf-span! buf w h clip "" rx0 ry0 rx1 ry1 rgba))
   ;; Unchecked pixel loop for fill-vline-opaque! after entry bounds validation.
   (def- fill-vline-opaque-go! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (rr i64) (gg i64) (bb i64)) -> !u8-vec
-    (if (fx<= rem 0) buf (let* (((b1 !u8-vec) (u8-vec-set buf off rr)) ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb)) ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-        (fill-vline-opaque-go! b4 (fx+ off stride) stride (fx- rem 1) rr gg bb))))
+    (if (fx<= rem 0) buf (fill-vline-opaque-go! (put-rgb! buf off rr gg bb) (fx+ off stride) stride (fx- rem 1) rr gg bb)))
   ;; Fast 1px opaque vertical line: single `u8-vec-copy-str-2d` call for tall non-negative-stride borders (`rem >= 8`).
   ;; Bounds-checked once at entry against `buf` length and stride sign to prevent OOB writes.
   (def fill-vline-opaque! ((buf !u8-vec) (off i64) (stride i64) (rem i64) (rr i64) (gg i64) (bb i64)) -> !u8-vec
@@ -284,10 +286,8 @@
              (sxc (cond ((fx< sx 0) 0) ((fx>= sx sw) (fx- sw 1)) (t sx))) (soff (fxshl (fx+ (fx* src-y sw) sxc) 2))
              (doff (fxshl (fx+ (fx* dst-y w) x) 2)) (aa (at src (fx+ soff 3)))) (if (fx= aa 0)
           (blit-row! buf w dst-y (fx+ x 1) x1 rx0 rw src sw src-y)
-          (let* ((sr (at src soff)) (sg (at src (fx+ soff 1))) (sb (at src (fx+ soff 2)))
-                 ((b1 !u8-vec) (u8-vec-set buf doff sr)) ((b2 !u8-vec) (u8-vec-set b1 (fx+ doff 1) sg))
-                 ((b3 !u8-vec) (u8-vec-set b2 (fx+ doff 2) sb)) ((b4 !u8-vec) (u8-vec-set b3 (fx+ doff 3) 255)))
-            (blit-row! b4 w dst-y (fx+ x 1) x1 rx0 rw src sw src-y))))))
+          (blit-row! (put-rgb! buf doff (u8-vec-ref src soff) (u8-vec-ref src (fx+ soff 1)) (u8-vec-ref src (fx+ soff 2)))
+            w dst-y (fx+ x 1) x1 rx0 rw src sw src-y)))))
   ;; Nearest-neighbor clipped RGBA bitmap scanline loop.
   (def- blit-bitmap-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
                            (rx0 i64) (ry0 i64) (rw i64) (rh i64) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec (if (fx>= y y1)
@@ -328,7 +328,7 @@
   ;; Unchecked inner loop for hash-tile-span! after bounds validation.
   (def- hash-tile-span-go! ((hs !i64-vec) (nx i64) (ty i64) (ty1 i64) (tx0 i64) (tx i64) (tx1 i64) (mix i64)) -> !i64-vec
     (cond ((fx> ty ty1) hs) ((fx> tx tx1) (hash-tile-span-go! hs nx (fx+ ty 1) ty1 tx0 tx0 tx1 mix)) (t
-       (let* ((idx (fx+ (fx* ty nx) tx)) (h1 (fnv-u32 (at hs idx) mix)) ((hs1 !i64-vec) (i64-vec-set hs idx h1)))
+       (let* ((idx (fx+ (fx* ty nx) tx)) (h1 (fnv-u32 (i64-vec-ref hs idx) mix)) ((hs1 !i64-vec) (i64-vec-set hs idx h1)))
          (hash-tile-span-go! hs1 nx ty ty1 tx0 (fx+ tx 1) tx1 mix)))))
   ;; Mix command hash into every tile bucket in [tx0..tx1] x [ty..ty1] (bounds-checked once at entry).
   (def hash-tile-span! ((hs !i64-vec) (nx i64) (ty i64) (ty1 i64) (tx0 i64) (tx i64) (tx1 i64) (mix i64)) -> !i64-vec
@@ -347,14 +347,14 @@
             (hash-tile-span-go! hs nx ty0 ty1 tx0 tx0 tx1 mix))))))
   ;; Unchecked inner loop for hash-all-tiles! after bounds validation.
   (def- hash-all-tiles-go! ((hs !i64-vec) (i i64) (total i64) (mix i64)) -> !i64-vec (if (fx>= i total) hs
-      (let* ((h1 (fnv-u32 (at hs i) mix)) ((hs1 !i64-vec) (i64-vec-set hs i h1)))
+      (let* ((h1 (fnv-u32 (i64-vec-ref hs i) mix)) ((hs1 !i64-vec) (i64-vec-set hs i h1)))
         (hash-all-tiles-go! hs1 (fx+ i 1) total mix))))
   ;; Mix clip-stack event hash into every tile bucket [i..total) (bounds-checked once at entry).
   (def hash-all-tiles! ((hs !i64-vec) (i i64) (total i64) (mix i64)) -> !i64-vec (let ((hlen (i64-vec-len hs)))
       (if (or (fx< i 0) (fx>= i total) (fx> total hlen)) hs (hash-all-tiles-go! hs i total mix))))
   ;; Unchecked inner loop for i64vec-to-vec after bounds validation.
   (def- i64vec-to-vec-go ((v i64-vec) (i i64) (n i64) (acc (list i64))) -> (vec i64)
-    (if (fx>= i n) (apply vec (reverse acc)) (i64vec-to-vec-go v (fx+ i 1) n (cons (at v i) acc))))
+    (if (fx>= i n) (apply vec (reverse acc)) (i64vec-to-vec-go v (fx+ i 1) n (cons (i64-vec-ref v i) acc))))
   ;; Convert a packed i64-vec of tile hashes into an immutable (vec i64) (bounds-checked once at entry).
   (def i64vec-to-vec ((v i64-vec) (i i64) (n i64) (acc (list i64))) -> (vec i64) (let ((vl (i64-vec-len v)))
       (if (or (fx< i 0) (fx>= i n) (fx> n vl)) (apply vec (reverse acc)) (i64vec-to-vec-go v i n acc))))
@@ -430,19 +430,22 @@
   ;; Pure Visual Effects: Alpha Rect, Linear Gradient, Box Shadow, AA Rounded Rect
   ;; ============================================================================
   ;; Fast shift-blend one pixel at byte offset off with rounded (src * a + dst * (255 - a) + 128) >> 8.
-  (def- blend-px-fast! ((buf !u8-vec) (off i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec (cond ((fx<= aa 0) buf)
-      ((fx>= aa 255)
-       (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg) (fx+ off 2) bb) (fx+ off 3) 255)) (t
-       (let* ((inv (fx- 255 aa)) (nr (fxshr (fx+ (fx+ (fx* rr aa) (fx* (at buf off) inv)) 128) 8))
-              (ng (fxshr (fx+ (fx+ (fx* gg aa) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
-              (nb (fxshr (fx+ (fx+ (fx* bb aa) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
-         (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) 255)))))
+  (def- blend-px-fast! ((buf !u8-vec) (off i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (cond
+      ((fx<= aa 0) buf)
+      ((fx>= aa 255) (put-rgb! buf off rr gg bb))
+      (t (let* ((inv (fx- 255 aa))
+                (nr (fxshr (fx+ (fx+ (fx* rr aa) (fx* (u8-vec-ref buf off) inv)) 128) 8))
+                (ng (fxshr (fx+ (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 8))
+                (nb (fxshr (fx+ (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 8)))
+           (put-rgb! buf off nr ng nb)))))
   ;; Fast shift-blended alpha scanline loop with pre-multiplied src*eff+128 channels (saves 3 muls + 3 adds/pixel).
-  (def- alpha-row-pre! ((buf !u8-vec) (off i64) (rem i64) (srr i64) (sgg i64) (sbb i64) (inv i64)) -> !u8-vec (if (fx<= rem 0)
-      buf (let* ((nr (fxshr (fx+ srr (fx* (at buf off) inv)) 8)) (ng (fxshr (fx+ sgg (fx* (at buf (fx+ off 1)) inv)) 8))
-             (nb (fxshr (fx+ sbb (fx* (at buf (fx+ off 2)) inv)) 8)) ((b1 !u8-vec) (u8-vec-set buf off nr))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng)) ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255))) (alpha-row-pre! b4 (fx+ off 4) (fx- rem 1) srr sgg sbb inv))))
+  (def- alpha-row-pre! ((buf !u8-vec) (off i64) (rem i64) (srr i64) (sgg i64) (sbb i64) (inv i64)) -> !u8-vec
+    (if (fx<= rem 0) buf
+      (let ((nr (fxshr (fx+ srr (fx* (u8-vec-ref buf off) inv)) 8))
+            (ng (fxshr (fx+ sgg (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+            (nb (fxshr (fx+ sbb (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8)))
+        (alpha-row-pre! (put-rgb! buf off nr ng nb) (fx+ off 4) (fx- rem 1) srr sgg sbb inv))))
   ;; Fast shift-blended alpha scanline wrapper for single-row callers (gradients).
   (def- alpha-row-loop! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64) (eff i64) (inv i64)) -> !u8-vec
     (alpha-row-pre! buf off rem (fx+ (fx* rr eff) 128) (fx+ (fx* gg eff) 128) (fx+ (fx* bb eff) 128) inv))
@@ -470,52 +473,61 @@
        (let ((ds (fxshr den 20)) (ts (fxshr t0 20)))
          (if (fx<= ds 0) c0 (clamp-px (fx+ c0 (lim/lim-fxd (fx* (fx- c1 c0) ts) ds)) 0 255))))
       (t (clamp-px (fx+ c0 (lim/lim-fxd (fx* (fx- c1 c0) t0) den)) 0 255))))
+  ;; Interpolate one channel at shift `sh` (`24=R, 16=G, 8=B, 0=A`) between packed `rgba0` and `rgba1`.
+  (def- lerp-ch ((rgba0 i64) (rgba1 i64) (sh i64) (t0 i64) (den i64)) -> i64
+    (lerp-u8 (fxand (fxshr rgba0 sh) 255) (fxand (fxshr rgba1 sh) 255) t0 den))
   ;; Render vertical 2-stop RGBA linear gradient scanlines [y, y1).
   (def- grad-v-loop! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (ry0 i64) (den i64) (ax0 i64) (rw i64)
-                      (r0 i64) (g0 i64) (b0 i64) (a0 i64) (r1 i64) (g1 i64) (b1 i64) (a1 i64)) -> !u8-vec (if (fx>= y y1) buf
-      (let* ((ty (fx- y ry0)) (rr (lerp-u8 r0 r1 ty den)) (gg (lerp-u8 g0 g1 ty den))
-             (bb (lerp-u8 b0 b1 ty den)) (aa (lerp-u8 a0 a1 ty den)) ((buf1 !u8-vec) (cond ((fx<= aa 0) buf)
-                 ((fx= aa 255) (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) ax0) 2) (make-rgba-span rw rr gg bb 255)))
-                 (t (alpha-row-loop! buf (fxshl (fx+ (fx* y w) ax0) 2) rw rr gg bb aa (fx- 255 aa))))))
-        (grad-v-loop! buf1 w (fx+ y 1) y1 ry0 den ax0 rw r0 g0 b0 a0 r1 g1 b1 a1))))
+                      (rgba0 i64) (rgba1 i64)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let* ((ty (fx- y ry0)) (rr (lerp-ch rgba0 rgba1 24 ty den)) (gg (lerp-ch rgba0 rgba1 16 ty den))
+             (bb (lerp-ch rgba0 rgba1 8 ty den)) (aa (lerp-ch rgba0 rgba1 0 ty den))
+             ((buf1 !u8-vec)
+              (cond ((fx<= aa 0) buf)
+                    ((fx= aa 255) (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) ax0) 2) (make-rgba-span rw rr gg bb 255)))
+                    (t (alpha-row-loop! buf (fxshl (fx+ (fx* y w) ax0) 2) rw rr gg bb aa (fx- 255 aa))))))
+        (grad-v-loop! buf1 w (fx+ y 1) y1 ry0 den ax0 rw rgba0 rgba1))))
   ;; Build one opaque horizontal gradient scanline string for [ax0, ax1) to blit across all rows.
-  (def- build-hgrad-span ((sb !strbuf) (x i64) (ax1 i64) (rx0 i64) (den i64)
-                          (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> str (if (fx>= x ax1) (strbuf-to-str sb)
-      (let* ((tx (fx- x rx0)) ((s1 !strbuf) (strbuf-push-byte! sb (lerp-u8 r0 r1 tx den)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (lerp-u8 g0 g1 tx den)))
-             ((s3 !strbuf) (strbuf-push-byte! s2 (lerp-u8 b0 b1 tx den))) ((s4 !strbuf) (strbuf-push-byte! s3 255)))
-        (build-hgrad-span s4 (fx+ x 1) ax1 rx0 den r0 g0 b0 r1 g1 b1))))
+  (def- build-hgrad-span ((sb !strbuf) (x i64) (ax1 i64) (rx0 i64) (den i64) (rgba0 i64) (rgba1 i64)) -> str
+    (if (fx>= x ax1) (strbuf-to-str sb)
+      (let* ((tx (fx- x rx0))
+             ((s1 !strbuf) (strbuf-push-byte! sb (lerp-ch rgba0 rgba1 24 tx den)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (lerp-ch rgba0 rgba1 16 tx den)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (lerp-ch rgba0 rgba1 8 tx den)))
+             ((s4 !strbuf) (strbuf-push-byte! s3 255)))
+        (build-hgrad-span s4 (fx+ x 1) ax1 rx0 den rgba0 rgba1))))
   ;; Blend one translucent horizontal gradient scanline [x, ax1).
-  (def- grad-h-row-alpha! ((buf !u8-vec) (off i64) (x i64) (ax1 i64) (rx0 i64) (den i64)
-                           (r0 i64) (g0 i64) (b0 i64) (a0 i64) (r1 i64) (g1 i64) (b1 i64) (a1 i64)) -> !u8-vec
-    (if (fx>= x ax1) buf (let* ((tx (fx- x rx0))
-             ((buf1 !u8-vec) (blend-px-fast! buf off (lerp-u8 r0 r1 tx den) (lerp-u8 g0 g1 tx den)
-                               (lerp-u8 b0 b1 tx den) (lerp-u8 a0 a1 tx den))))
-        (grad-h-row-alpha! buf1 (fx+ off 4) (fx+ x 1) ax1 rx0 den r0 g0 b0 a0 r1 g1 b1 a1))))
+  (def- grad-h-row-alpha! ((buf !u8-vec) (off i64) (x i64) (ax1 i64) (rx0 i64) (den i64) (rgba0 i64) (rgba1 i64)) -> !u8-vec
+    (if (fx>= x ax1) buf
+      (let* ((tx (fx- x rx0))
+             ((buf1 !u8-vec) (blend-px-fast! buf off (lerp-ch rgba0 rgba1 24 tx den) (lerp-ch rgba0 rgba1 16 tx den)
+                               (lerp-ch rgba0 rgba1 8 tx den) (lerp-ch rgba0 rgba1 0 tx den))))
+        (grad-h-row-alpha! buf1 (fx+ off 4) (fx+ x 1) ax1 rx0 den rgba0 rgba1))))
   ;; Render translucent horizontal gradient across scanlines [y, y1).
   (def- grad-h-alpha-loop! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (ax0 i64) (ax1 i64) (rx0 i64) (den i64)
-                            (r0 i64) (g0 i64) (b0 i64) (a0 i64) (r1 i64) (g1 i64) (b1 i64) (a1 i64)) -> !u8-vec
-    (if (fx>= y y1) buf (let (((buf1 !u8-vec) (grad-h-row-alpha! buf (fxshl (fx+ (fx* y w) ax0) 2) ax0 ax1 rx0 den
-                              r0 g0 b0 a0 r1 g1 b1 a1)))
-        (grad-h-alpha-loop! buf1 w (fx+ y 1) y1 ax0 ax1 rx0 den r0 g0 b0 a0 r1 g1 b1 a1))))
+                            (rgba0 i64) (rgba1 i64)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (grad-h-alpha-loop! (grad-h-row-alpha! buf (fxshl (fx+ (fx* y w) ax0) 2) ax0 ax1 rx0 den rgba0 rgba1)
+        w (fx+ y 1) y1 ax0 ax1 rx0 den rgba0 rgba1)))
   ;; Crisp vertical or horizontal 2-stop RGBA linear gradient fill clipped to clip and framebuffer bounds.
   (def paint-linear-gradient! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                                (rgba0 i64) (rgba1 i64) (vertical? bool)) -> !u8-vec
-    (let* ((cx0 (clamp-px (r/cliprect-x0 clip) 0 w)) (cy0 (clamp-px (r/cliprect-y0 clip) 0 h))
-           (cx1 (clamp-px (r/cliprect-x1 clip) 0 w)) (cy1 (clamp-px (r/cliprect-y1 clip) 0 h))
-           (ax0 (if (fx> x0 cx0) x0 cx0)) (ay0 (if (fx> y0 cy0) y0 cy0))
-           (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
-      (if (or (buf-bad? buf w h) (fx>= ax0 ax1) (fx>= ay0 ay1)) buf
-        (let ((r0 (fxand (fxshr rgba0 24) 255)) (g0 (fxand (fxshr rgba0 16) 255))
-              (b0 (fxand (fxshr rgba0 8) 255))  (a0 (fxand rgba0 255))
-              (r1 (fxand (fxshr rgba1 24) 255)) (g1 (fxand (fxshr rgba1 16) 255))
-              (b1 (fxand (fxshr rgba1 8) 255))  (a1 (fxand rgba1 255))) (cond (vertical?
-             (grad-v-loop! buf w ay0 ay1 y0 (let ((d (fx- (fx- y1 y0) 1))) (if (fx> d 0) d 1))
-               ax0 (fx- ax1 ax0) r0 g0 b0 a0 r1 g1 b1 a1)) ((and (fx= a0 255) (fx= a1 255))
-             (let* ((den (let ((d (fx- (fx- x1 x0) 1))) (if (fx> d 0) d 1)))
-                    (sp (build-hgrad-span (strbuf-new (fxshl (fx- ax1 ax0) 2)) ax0 ax1 x0 den r0 g0 b0 r1 g1 b1)))
-               (fill-rect-rows-copy! buf w ay0 ay1 ax0 sp))) (t (grad-h-alpha-loop! buf w ay0 ay1 ax0 ax1 x0
-               (let ((d (fx- (fx- x1 x0) 1))) (if (fx> d 0) d 1)) r0 g0 b0 a0 r1 g1 b1 a1)))))))
+    (let* ((cx0 (clamp-px (r/cliprect-x0 clip) 0 w))
+           (cy0 (clamp-px (r/cliprect-y0 clip) 0 h))
+           (cx1 (clamp-px (r/cliprect-x1 clip) 0 w))
+           (cy1 (clamp-px (r/cliprect-y1 clip) 0 h))
+           (ax0 (if (fx> x0 cx0) x0 cx0))
+           (ay0 (if (fx> y0 cy0) y0 cy0))
+           (ax1 (if (fx< x1 cx1) x1 cx1))
+           (ay1 (if (fx< y1 cy1) y1 cy1)))
+      (cond
+        ((or (buf-bad? buf w h) (fx>= ax0 ax1) (fx>= ay0 ay1)) buf)
+        (vertical? (grad-v-loop! buf w ay0 ay1 y0 (let ((d (fx- (fx- y1 y0) 1))) (if (fx> d 0) d 1)) ax0 (fx- ax1 ax0) rgba0 rgba1))
+        ((and (fx= (fxand rgba0 255) 255) (fx= (fxand rgba1 255) 255))
+         (let* ((den (let ((d (fx- (fx- x1 x0) 1))) (if (fx> d 0) d 1)))
+                (sp (build-hgrad-span (strbuf-new (fxshl (fx- ax1 ax0) 2)) ax0 ax1 x0 den rgba0 rgba1)))
+           (fill-rect-rows-copy! buf w ay0 ay1 ax0 sp)))
+        (t (grad-h-alpha-loop! buf w ay0 ay1 ax0 ax1 x0 (let ((d (fx- (fx- x1 x0) 1))) (if (fx> d 0) d 1)) rgba0 rgba1)))))
   ;; Multi-pass concentric translucent rounded-rect helper for paint-box-shadow!.
   (def- shadow-pass-loop! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sx0 i64) (sy0 i64) (sx1 i64) (sy1 i64) (rad i64)
                            (blur i64) (rgb-hi i64) (base-a i64) (pass i64) (npass i64)) -> !u8-vec (if (fx>= pass npass) buf
@@ -541,55 +553,59 @@
            (c2 (fx+ (if (fx<= (fx+ (fx* (fx+ x0 1) (fx+ x0 1)) (fx* (fx+ y0 3) (fx+ y0 3))) r2) 1 0)
                     (if (fx<= (fx+ (fx* (fx+ x0 3) (fx+ x0 3)) (fx* (fx+ y0 3) (fx+ y0 3))) r2) 1 0)))
            (tot (fx+ cnt (fx+ c1 c2)))) (cond ((fx<= tot 0) 0) ((fx>= tot 4) 255) (t (fxshr (fx* tot 255) 2)))))
-  ;; Blend one anti-aliased rounded-rect pixel at (x, y) given fill and optional 1px hairline stroke colors.
+  ;; Blend one anti-aliased rounded-rect pixel at (x, y) given packed fill and optional 1px hairline stroke RGBA.
   (def- aa-rrect-px! ((buf !u8-vec) (w i64) (x i64) (y i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
-                      (fr i64) (fg i64) (fb i64) (fa i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+                      (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
     (let* ((lx (fx- (fx+ x0 rad) (fx+ x 1))) (rx (fx- x (fx- x1 rad))) (dx (cond ((fx> lx 0) lx) ((fx> rx 0) rx) (t 0)))
            (ty (fx- (fx+ y0 rad) (fx+ y 1))) (by (fx- y (fx- y1 rad))) (dy (cond ((fx> ty 0) ty) ((fx> by 0) by) (t 0)))
            (off (fxshl (fx+ (fx* y w) x) 2)) (cov-out (if (and (fx> dx 0) (fx> dy 0)) (aa-corner-cov dx dy rad) 255))
+           (fa (fxand fill-rgba 255)) (sa (fxand stroke-rgba 255))
            (f-eff (if (fx= fa 255) cov-out (fxshr (fx+ (fx* cov-out fa) 128) 8)))
-           ((b1 !u8-vec) (if (fx> f-eff 0) (blend-px-fast! buf off fr fg fb f-eff) buf))) (if (fx<= sa 0) b1
-        (let* ((edge-rect? (or (fx= x x0) (fx= x (fx- x1 1)) (fx= y y0) (fx= y (fx- y1 1)))) (cov-in (cond
-                         ((and (fx> dx 0) (fx> dy 0)) (if (fx> rad 1) (aa-corner-cov dx dy (fx- rad 1)) 0)) (edge-rect? 0)
-                         (t 255))) (ring (let ((d (fx- cov-out cov-in))) (if (fx> d 0) d 0)))
+           ((b1 !u8-vec) (if (fx> f-eff 0)
+                           (blend-px-fast! buf off (fxand (fxshr fill-rgba 24) 255) (fxand (fxshr fill-rgba 16) 255) (fxand (fxshr fill-rgba 8) 255) f-eff) buf)))
+      (if (fx<= sa 0) b1
+        (let* ((edge-rect? (or (fx= x x0) (fx= x (fx- x1 1)) (fx= y y0) (fx= y (fx- y1 1))))
+               (cov-in (cond ((and (fx> dx 0) (fx> dy 0)) (if (fx> rad 1) (aa-corner-cov dx dy (fx- rad 1)) 0)) (edge-rect? 0) (t 255)))
+               (ring (let ((d (fx- cov-out cov-in))) (if (fx> d 0) d 0)))
                (s-eff (if (fx= sa 255) ring (fxshr (fx+ (fx* ring sa) 128) 8))))
-          (if (fx> s-eff 0) (blend-px-fast! b1 off sr sg sb s-eff) b1)))))
+          (if (fx> s-eff 0)
+            (blend-px-fast! b1 off (fxand (fxshr stroke-rgba 24) 255) (fxand (fxshr stroke-rgba 16) 255) (fxand (fxshr stroke-rgba 8) 255) s-eff) b1)))))
   ;; Rasterize one anti-aliased rounded-rect cap scanline across [ax0, ax1).
   (def- aa-rrect-row! ((buf !u8-vec) (w i64) (x i64) (ax1 i64) (y i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
-                       (fr i64) (fg i64) (fb i64) (fa i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec (if (fx>= x ax1)
-      buf (let (((b1 !u8-vec) (aa-rrect-px! buf w x y x0 y0 x1 y1 rad fr fg fb fa sr sg sb sa)))
-        (aa-rrect-row! b1 w (fx+ x 1) ax1 y x0 y0 x1 y1 rad fr fg fb fa sr sg sb sa))))
+                       (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
+    (if (fx>= x ax1) buf
+      (aa-rrect-row! (aa-rrect-px! buf w x y x0 y0 x1 y1 rad fill-rgba stroke-rgba)
+        w (fx+ x 1) ax1 y x0 y0 x1 y1 rad fill-rgba stroke-rgba)))
   ;; Rasterize anti-aliased rounded-rect cap rows [y, y-end).
   (def- aa-rrect-rows! ((buf !u8-vec) (w i64) (y i64) (y-end i64) (ax0 i64) (ax1 i64)
-                        (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (fr i64) (fg i64) (fb i64) (fa i64)
-                        (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec (if (fx>= y y-end) buf
-      (let (((b1 !u8-vec) (aa-rrect-row! buf w ax0 ax1 y x0 y0 x1 y1 rad fr fg fb fa sr sg sb sa)))
-        (aa-rrect-rows! b1 w (fx+ y 1) y-end ax0 ax1 x0 y0 x1 y1 rad fr fg fb fa sr sg sb sa))))
+                        (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
+    (if (fx>= y y-end) buf
+      (aa-rrect-rows! (aa-rrect-row! buf w ax0 ax1 y x0 y0 x1 y1 rad fill-rgba stroke-rgba)
+        w (fx+ y 1) y-end ax0 ax1 x0 y0 x1 y1 rad fill-rgba stroke-rgba)))
   ;; Crisp anti-aliased rounded rectangle fill plus optional 1px hairline stroke.
   (def paint-rounded-rect-aa! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64)
-                               (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec (let* ((rw (fx- x1 x0)) (rh (fx- y1 y0))
+                               (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
+    (let* ((rw (fx- x1 x0)) (rh (fx- y1 y0))
            (cx0 (clamp-px (r/cliprect-x0 clip) 0 w)) (cy0 (clamp-px (r/cliprect-y0 clip) 0 h))
            (cx1 (clamp-px (r/cliprect-x1 clip) 0 w)) (cy1 (clamp-px (r/cliprect-y1 clip) 0 h))
            (ax0 (if (fx> x0 cx0) x0 cx0)) (ay0 (if (fx> y0 cy0) y0 cy0))
            (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
       (if (or (buf-bad? buf w h) (fx<= rw 0) (fx<= rh 0) (fx>= ax0 ax1) (fx>= ay0 ay1)) buf
         (let* ((rcap (let* ((hw (fxshr rw 1)) (hh (fxshr rh 1)) (m (if (fx< hw hh) hw hh))) (if (fx< m 16777216) m 16777216)))
-               (rad (clamp-px rad0 0 rcap)) (fr (fxand (fxshr fill-rgba 24) 255)) (fg (fxand (fxshr fill-rgba 16) 255))
-               (fb (fxand (fxshr fill-rgba 8) 255))  (fa (fxand fill-rgba 255))
-               (sr (fxand (fxshr stroke-rgba 24) 255)) (sg (fxand (fxshr stroke-rgba 16) 255))
-               (sb (fxand (fxshr stroke-rgba 8) 255))  (sa (fxand stroke-rgba 255))) (if (fx<= rad 0)
+               (rad (clamp-px rad0 0 rcap)) (sa (fxand stroke-rgba 255)))
+          (if (fx<= rad 0)
             (let (((b1 !u8-vec) (paint-alpha-rect! buf w h clip x0 y0 x1 y1 fill-rgba 255)))
               (if (fx> sa 0) (stroke-rect-buf! b1 w h clip "" x0 y0 x1 y1 1 stroke-rgba) b1))
             (let* ((top-end (let ((v (fx+ y0 rad))) (if (fx< v ay1) v ay1)))
                    (bot-start (let ((v (fx- y1 rad))) (if (fx> v top-end) v top-end)))
                    (body-y0 (if (fx> top-end ay0) top-end ay0)) (body-y1 (if (fx< bot-start ay1) bot-start ay1))
-                   ((b1 !u8-vec) (if (fx< ay0 top-end) (aa-rrect-rows! buf w ay0 top-end ax0 ax1 x0 y0 x1 y1 rad
-                                     fr fg fb fa sr sg sb sa) buf)) ((b2 !u8-vec) (if (fx< body-y0 body-y1)
+                   ((b1 !u8-vec) (if (fx< ay0 top-end) (aa-rrect-rows! buf w ay0 top-end ax0 ax1 x0 y0 x1 y1 rad fill-rgba stroke-rgba) buf))
+                   ((b2 !u8-vec) (if (fx< body-y0 body-y1)
                                    (let* (((bf !u8-vec) (paint-alpha-rect! b1 w h clip x0 body-y0 x1 body-y1 fill-rgba 255)))
-                                     (if (fx<= sa 0) bf (let* (((bl !u8-vec) (if (and (fx>= x0 cx0) (fx< x0 cx1))
-                                                              (paint-alpha-rect! bf w h clip x0 body-y0 (fx+ x0 1) body-y1 stroke-rgba 255)
-                                                              bf))) (if (and (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1))
-                                           (paint-alpha-rect! bl w h clip (fx- x1 1) body-y0 x1 body-y1 stroke-rgba 255)
-                                           bl)))) b1))) (if (fx< bot-start ay1)
-                (let ((bs (if (fx> bot-start ay0) bot-start ay0)))
-                  (aa-rrect-rows! b2 w bs ay1 ax0 ax1 x0 y0 x1 y1 rad fr fg fb fa sr sg sb sa)) b2))))))))
+                                     (if (fx<= sa 0) bf
+                                       (let (((bl !u8-vec) (if (and (fx>= x0 cx0) (fx< x0 cx1))
+                                                             (paint-alpha-rect! bf w h clip x0 body-y0 (fx+ x0 1) body-y1 stroke-rgba 255) bf)))
+                                         (if (and (fx>= (fx- x1 1) cx0) (fx< (fx- x1 1) cx1))
+                                           (paint-alpha-rect! bl w h clip (fx- x1 1) body-y0 x1 body-y1 stroke-rgba 255) bl)))) b1)))
+              (if (fx< bot-start ay1)
+                (aa-rrect-rows! b2 w (if (fx> bot-start ay0) bot-start ay0) ay1 ax0 ax1 x0 y0 x1 y1 rad fill-rgba stroke-rgba) b2))))))))

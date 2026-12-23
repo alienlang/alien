@@ -90,7 +90,7 @@
   ;; Out-of-line signed integer division helper.
   (def- fxd ((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (fxd 0 1) (fx/ a b)))
   ;; Out-of-line i64-vec read helper keeping validate-tables & Q12 decoder compact.
-  (def- v-at ((v i64-vec) (i i64)) -> i64 (if (fx< (len v) 0) (v-at v i) (at v i)))
+  (def- v-at ((v i64-vec) (i i64)) -> i64 (if (fx< (i64-vec-len v) 0) (v-at v i) (i64-vec-ref v i)))
   ;; Out-of-line mutable !i64-vec write helper keeping Q12 decoder compact.
   (def- v-set! ((v !i64-vec) (i i64) (x i64)) -> !i64-vec (if (fx< (i64-vec-len v) 0) (v-set! v i x) (i64-vec-set v i x)))
   ;; Out-of-line i32-vec read helper keeping contour emission compact.
@@ -709,10 +709,12 @@
       (let ((x (q12-clamp rx -1048576 1048576)) (y (q12-clamp ry -1048576 1048576)))
         (q12-clamp (fxshr (fx+ (fx+ (fx* (v-at mt row) x) (fx* (v-at mt (fx+ row 2)) y)) (fx+ (v-at mt (fx+ row 4)) 2048)) 12) -67108864 67108864))))
 
-  ;; Update bbox slots `[1..4]` of `ed` for one Q12 point `(x, y)`.
-  (def- q12-mm! ((ed !i64-vec) (idx i64) (v i64) (hi? bool)) -> !i64-vec
-    (if (fx< idx 0) (q12-mm! ed 0 v hi?)
-      (let ((m (i64-vec-ref ed idx))) (if (if hi? (fx> v m) (fx< v m)) (v-set! ed idx v) ed))))
+  ;; Update bbox slots `[1..4]` (`minx, miny, maxx, maxy`) of `ed` for one Q12 point `(x, y)`.
+  (def- q12-bb! ((ed !i64-vec) (x i64) (y i64)) -> !i64-vec
+    (let* (((e1 !i64-vec) (if (fx< x (i64-vec-ref ed 1)) (v-set! ed 1 x) ed))
+           ((e2 !i64-vec) (if (fx< y (i64-vec-ref e1 2)) (v-set! e1 2 y) e1))
+           ((e3 !i64-vec) (if (fx> x (i64-vec-ref e2 3)) (v-set! e2 3 x) e2)))
+      (if (fx> y (i64-vec-ref e3 4)) (v-set! e3 4 y) e3)))
 
   ;; Append flattened Q12 edge `(x0, y0) -> (x1, y1)` and update bbox `[1..4]`, growing `ed` up to 65541 words.
   (def- q12-push-edge! ((ed !i64-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !i64-vec
@@ -721,7 +723,7 @@
         (let* (((ed1 !i64-vec) (if (fx<= (fx+ pos 4) cap) ed
                                  (let* ((nc0 (fxshl cap 1)) (nc (if (fx> nc0 65541) 65541 nc0)))
                                    (q12-copy! (i64-vec-make nc 0) ed 0 pos))))
-               ((ed2 !i64-vec) (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! (q12-mm! ed1 1 x0 nil) 2 y0 nil) 3 x0 t) 4 y0 t) 1 x1 nil) 2 y1 nil) 3 x1 t) 4 y1 t)))
+               ((ed2 !i64-vec) (q12-bb! (q12-bb! ed1 x0 y0) x1 y1)))
           (v-set! (v-set! (v-set! (v-set! (v-set! ed2 0 (fx+ pos 4)) pos x0) (fx+ pos 1) y0) (fx+ pos 2) x1) (fx+ pos 3) y1)))))
 
   ;; Subdivide Q12 quadratic Bezier `(x0, y0) -> (qx, qy) -> (x1, y1)` into `n = 1 << sh` linear edges.
@@ -819,46 +821,43 @@
                 (fx+ pos need))))))
 
   ;; Single direct self-tail-recursive Q12 glyph-to-edges decoder (mode 0=enter gid, 1=step component, 2=return; O(1) stack).
+  ;; Each continuation frame packs `pos | (gend << 24) | (depth << 48)` into one fixnum (max file size <= 16 MiB).
   (def- q12-decode-loop! ((font TtfFont) (mode i64) (gid i64) (pos i64) (gend i64) (mt i64-vec)
                           (depth i64) (visited (list i64)) (rem-comps i64) (rem-pts i64)
-                          (ed !i64-vec) (stk (list (pair (pair i64 i64) (pair i64-vec (pair i64 (list i64))))))) -> i64-vec
+                          (ed !i64-vec) (stk (list (pair i64 (pair i64-vec (list i64)))))) -> i64-vec
     (let ((ng (ttffont-num-glyphs font)) (data (ttffont-data font)))
       (cond
         ((fx= mode 0)
-         (if (or (fx< gid 0) (fx>= gid ng)
-                 (fx> depth (ttflimits-max-compound-depth (ttffont-limits font)))
-                 (_cu/stop-p gid visited) (fx< rem-pts 0))
-           (v-set! ed 0 5)
-           (let ((off0 (loca-offset font gid)) (off1 (loca-offset font (fx+ gid 1))))
-             (cond
-               ((or (fx> off0 off1) (fx> off1 (ttffont-glyf-len font))) (v-set! ed 0 5))
-               ((fx= off0 off1) (q12-decode-loop! font 2 0 0 0 mt 0 nil rem-comps rem-pts ed stk))
-               ((fx< (fx- off1 off0) 10) (v-set! ed 0 5))
-               (t (let* ((gbase (ttffont-glyf-off font)) (goff (fx+ gbase off0)) (ge (fx+ gbase off1)) (nc (i16be data goff)))
-                    (if (fx>= nc 0)
-                      (let* (((ed1 !i64-vec) (q12-simple! font goff ge nc mt rem-pts ed))
-                             (pk (i64-vec-ref ed1 0)))
-                        (if (fx< pk 0) (v-set! ed1 0 5)
-                          (q12-decode-loop! font 2 0 0 0 mt 0 nil rem-comps (fxshr pk 20) (v-set! ed1 0 (fxand pk 1048575)) stk)))
-                      (q12-decode-loop! font 1 0 (fx+ goff 10) ge mt depth (cons gid visited) rem-comps rem-pts ed stk))))))))
+         (let ((off0 (if (or (fx< gid 0) (fx>= gid ng) (fx> depth (ttflimits-max-compound-depth (ttffont-limits font)))
+                             (_cu/stop-p gid visited) (fx< rem-pts 0)) -1 (loca-offset font gid)))
+               (off1 (if (or (fx< gid 0) (fx>= gid ng)) -1 (loca-offset font (fx+ gid 1)))))
+           (cond
+             ((or (fx< off0 0) (fx> off0 off1) (fx> off1 (ttffont-glyf-len font))) (v-set! ed 0 5))
+             ((fx= off0 off1) (q12-decode-loop! font 2 0 0 0 mt 0 nil rem-comps rem-pts ed stk))
+             ((fx< (fx- off1 off0) 10) (v-set! ed 0 5))
+             (t (let* ((gbase (ttffont-glyf-off font)) (goff (fx+ gbase off0)) (ge (fx+ gbase off1)) (nc (i16be data goff)))
+                  (if (fx>= nc 0)
+                    (let* (((ed1 !i64-vec) (q12-simple! font goff ge nc mt rem-pts ed)) (pk (i64-vec-ref ed1 0)))
+                      (if (fx< pk 0) (v-set! ed1 0 5)
+                        (q12-decode-loop! font 2 0 0 0 mt 0 nil rem-comps (fxshr pk 20) (v-set! ed1 0 (fxand pk 1048575)) stk)))
+                    (q12-decode-loop! font 1 0 (fx+ goff 10) ge mt depth (cons gid visited) rem-comps rem-pts ed stk)))))))
         ((fx= mode 1)
-         (if (or (fx<= rem-comps 0) (fx< rem-pts 0) (fx> (fx+ pos 4) gend))
-           (v-set! ed 0 5)
+         (if (or (fx<= rem-comps 0) (fx< rem-pts 0) (fx> (fx+ pos 4) gend)) (v-set! ed 0 5)
            (let* ((flags (u16b data pos)) (cgid (u16b data (fx+ pos 2)))
                   (words (not (fx= (fxand flags 1) 0))) (xy-vals (not (fx= (fxand flags 2) 0)))
-                  (more (not (fx= (fxand flags 32) 0))) (arg-bytes (if words 4 2)) (apos (fx+ pos 4)))
-             (if (or (fx>= cgid ng) (fx> (fx+ apos arg-bytes) gend))
-               (v-set! ed 0 5)
+                  (arg-bytes (if words 4 2)) (apos (fx+ pos 4)))
+             (if (or (fx>= cgid ng) (fx> (fx+ apos arg-bytes) gend)) (v-set! ed 0 5)
                (let* ((a1 (if words (i16be data apos) (i8-from-u8 (b-at data apos))))
                       (a2 (if words (i16be data (fx+ apos 2)) (i8-from-u8 (b-at data (fx+ apos 1)))))
                       (xf (q12-comp-xform data (fx+ apos arg-bytes) gend flags mt (if xy-vals a1 0) (if xy-vals a2 0))))
                  (if (null xf) (v-set! ed 0 5)
                    (q12-decode-loop! font 0 cgid 0 0 (car xf) (fx+ depth 1) visited (fx- rem-comps 1) rem-pts ed
-                                     (if more (cons (cons (cons (cdr xf) gend) (cons mt (cons depth visited))) stk) stk))))))))
+                     (if (not (fx= (fxand flags 32) 0))
+                       (cons (cons (fxor (cdr xf) (fxor (fxshl gend 24) (fxshl depth 48))) (cons mt visited)) stk) stk))))))))
         (t
          (if (null stk) ed
-           (let* ((fr (car stk)) (pg (car fr)) (r1 (cdr fr)) (r2 (cdr r1)))
-             (q12-decode-loop! font 1 0 (car pg) (cdr pg) (car r1) (car r2) (cdr r2) rem-comps rem-pts ed (cdr stk))))))))
+           (let* ((fr (car stk)) (pk (car fr)) (r1 (cdr fr)))
+             (q12-decode-loop! font 1 0 (fxand pk 16777215) (fxand (fxshr pk 24) 16777215) (car r1) (fxshr pk 48) (cdr r1) rem-comps rem-pts ed (cdr stk))))))))
 
   ;; Resolve chained glyph ID `gid` across fallback fonts (O(1) stack, depth <= 8) without f64.
   (def- glyph-leaf-i64 ((font TtfFont) (gid i64) (rem i64)) -> (pair TtfFont i64)

@@ -5,7 +5,7 @@
 ;;; Strings are never copied into the arena: a string reference is (src a b) where src -1 is the document source and
 ;;; src >= 0 indexes the document string table.
 (module html5_dom
-  (export mr nd-kind-f nd-ns-f nd-tag-f nd-idx-f nd-get-lo nd-get-hi nd-set-lo nd-set-hi nd-set-idx nd-set-nelem nd-set-esib nd-set-tag
+  (export mr mw nd-kind-f nd-ns-f nd-tag-f nd-idx-f nd-get-lo nd-get-hi nd-set-lo nd-set-hi nd-set-idx nd-set-nelem nd-set-esib nd-set-tag
     html-elem-f is-tag-f stack-top-f tag-open-f afl-at-f attr-nsrc-f attr-vsrc-f attr-lo-f attr-hi-f attr-pack-src-f
     ParseSrc make-parsesrc parsesrc-s parsesrc-strs rg md tt acount mem-new alloc nd-kind nd-ns nd-tag nd-get nd-set node-new text-ref-new
     attr-nsrc attr-vsrc attr-pack-src attr-na attr-nb attr-va attr-vb attr-pack-span text1-src text1-a text1-b
@@ -24,6 +24,8 @@
 
   ;; Monomorphic borrowed i64-vec element read keeping Wasm32 -O1 compact without rt_wasm_chk_int.
   (def mr ((m &i64-vec) (i i64)) -> i64 (i64-vec-ref m i))
+  ;; Monomorphic unique i64-vec write (inlines at -O2 inside `@opt-hot` loops, stays compact at Wasm32 -O1).
+  (def mw ((m !i64-vec) (i i64) (v i64)) -> !i64-vec (i64-vec-set m i v))
   ;; Out-of-line node kind reader (bits 0..3 of word 0; inlines at -O2, stays compact at Wasm32 -O1).
   (def nd-kind-f ((m &i64-vec) (id i64)) -> i64 (fxand (mr m id) 15))
   ;; Out-of-line node namespace reader (bits 4..5 of word 0).
@@ -38,19 +40,19 @@
   (def nd-get-hi ((m &i64-vec) (i i64)) -> i64 (fx- (fxshr (mr m i) 26) 1))
   ;; Out-of-line packed low-26-bit field writer (`parent` at id+2 or `x` at id+5).
   (def nd-set-lo ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (let ((w (mr m i))) (put m i (fxor (fxand w -67108864) (fx+ v 1)))))
+    (let ((w (mr m i))) (mw m i (fxor (fxand w -67108864) (fx+ v 1)))))
   ;; Out-of-line packed high-bit field writer (`prev` at id+2 or `y` at id+5).
   (def nd-set-hi ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (let ((w (mr m i))) (put m i (fxor (fxand w 67108863) (fxshl (fx+ v 1) 26)))))
+    (let ((w (mr m i))) (mw m i (fxor (fxand w 67108863) (fxshl (fx+ v 1) 26)))))
   ;; Out-of-line document-order index writer (`idx` in bits 31..55 of word 0).
   (def nd-set-idx ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
-    (let ((w (mr m id))) (put m id (fxor (fxand w -72057591890444289) (fxshl v 31)))))
+    (let ((w (mr m id))) (mw m id (fxor (fxand w -72057591890444289) (fxshl v 31)))))
   ;; Out-of-line element child-count writer (`nelem` in bits 0..25 of word 1).
   (def nd-set-nelem ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
-    (let* ((i (fx+ id 1)) (w (mr m i))) (put m i (fxor (fxand w -67108864) v))))
+    (let* ((i (fx+ id 1)) (w (mr m i))) (mw m i (fxor (fxand w -67108864) v))))
   ;; Out-of-line element sibling-position writer (`esib` in bits 26+ of word 1).
   (def nd-set-esib ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
-    (let* ((i (fx+ id 1)) (w (mr m i))) (put m i (fxor (fxand w 67108863) (fxshl v 26)))))
+    (let* ((i (fx+ id 1)) (w (mr m i))) (mw m i (fxor (fxand w 67108863) (fxshl v 26)))))
   ;; Out-of-line HTML element test helper.
   (def html-elem-f ((m &i64-vec) (node i64)) -> bool (fx= (fxand (mr m node) 63) 1))
   ;; Out-of-line HTML element tag match helper.
@@ -71,12 +73,22 @@
   (def attr-pack-src-f ((ns i64) (vs i64)) -> i64
     (if (and (fx< ns 0) (fx< vs 0)) -1 (fxor (fx+ ns 1) (fxshl (fx+ vs 1) 28))))
 
-  ;; Nominal bundle of document source string and interned string pool (avoids O(n) pvec boundary checks on cross-module calls).
-  (struct ParseSrc (s str) (strs (pvec str)))
+  ;; Zero-overhead pair alias for document source string + interned string pool `(map i64 str)` (tree-shakes pvec on Wasm32).
+  (type ParseSrc (pair str (map i64 str)))
+  ;; Construct ParseSrc from document source string `s` and interned string pool `strs`.
+  (def make-parsesrc ((s str) (strs (map i64 str))) -> ParseSrc (cons s strs))
+  ;; Read document source string from ParseSrc.
+  (def parsesrc-s ((ps ParseSrc)) -> str (car ps))
+  ;; Read interned string pool from ParseSrc.
+  (def parsesrc-strs ((ps ParseSrc)) -> (map i64 str) (cdr ps))
 
   ;; Resolves source index (-1 for document source, >=0 for pool entry) to its backing string.
   (def- ps-str ((ps ParseSrc) (src i64)) -> str
-    (if (fx< src 0) (parsesrc-s ps) (let ((s (pvec-ref (parsesrc-strs ps) src))) (if (fx< (len s) 0) "" s))))
+    (if (fx< src 0) (parsesrc-s ps) (get-or (parsesrc-strs ps) src "")))
+
+  ;; Converts a `(pvec str)` string pool into `(map i64 str)` for compatibility wrappers (dead-stripped on Wasm32).
+  (def- pvec->smap ((v (pvec str)) (i i64) (n i64) (acc (map i64 str))) -> (map i64 str)
+    (if (fx>= i n) acc (pvec->smap v (fx+ i 1) n (put acc i (pvec-ref v i)))))
 
   ;; Strips a module qualifier (`mod/name`) the expander may attach to a macro argument that names a function.
   (def- bare-name ((name sym)) -> str
@@ -140,7 +152,7 @@
   ;; Out-of-line node tag id writer (`tag` in bits 10..30 of word 0; sets err 6 on overflow).
   (def nd-set-tag ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
     (if (or (fx< v 0) (fx>= v 2097152)) (set-reg m err 6)
-      (let ((w (mr m id))) (put m id (fxor (fxand w -2147482625) (fxshl v 10))))))
+      (let ((w (mr m id))) (mw m id (fxor (fxand w -2147482625) (fxshl v 10))))))
 
   ;; Expands to a read of a named node field (unpacking 8-word/64B cache-line node fields transparently).
   (defmacro nd-get (m id f)
@@ -339,7 +351,9 @@
 
   ;; Returns the string a reference denotes (external wrapper for html5_sanitize).
   (def ref-str ((s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> str
-    (ref-str-p (make-parsesrc s strs) src a b))
+    (if (fx>= a b) ""
+      (let ((x (if (fx< src 0) s (pvec-ref strs src))))
+        (if (and (fx>= src 0) (fx= a 0) (fx= b (len x))) x (sub x a b)))))
 
   ;; Byte length of a reference.
   (def ref-len ((a i64) (b i64)) -> i64
@@ -435,7 +449,7 @@
   ;; Builds a duplicate-check map from the first cnt arena token attributes.
   (def tattr-names-map ((m &i64-vec) (s str) (strs (pvec str)) (cnt i64) (acc (map str bool))) -> (map str bool)
     (let ((base (reg m tattr)))
-      (tattr-map-loop m (make-parsesrc s strs) base (fx+ base (fx* cnt 3)) acc)))
+      (tattr-map-loop m (make-parsesrc s (pvec->smap strs 0 (pvec-len strs) (make-map))) base (fx+ base (fx* cnt 3)) acc)))
 
   ;; Writes flat 6-int attribute tuples from xs as packed 3-word records into the arena scratch region starting at offset p.
   (def write-tattrs ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
@@ -672,70 +686,27 @@
   (def- merge-sort ((m !i64-vec) (ps ParseSrc) (src i64) (dst i64) (w i64) (c i64)) -> !i64-vec
     (if (fx>= w c) (set-reg m tmp1 src) (merge-sort (merge-pass m ps src dst 0 w c) ps dst src (fx* w 2) c)))
 
-  ;; One SipHash quarter-round on 8-word 32-bit-half state st[a..a+1], st[b..b+1] with left-rotate r and optional 32-bit swap of a.
-  (def- sip-qr ((st !i64-vec) (a i64) (b i64) (r i64) (sw bool)) -> !i64-vec
-    (let* ((ah (mr st a)) (al (mr st (fx+ a 1))) (bh (mr st b)) (bl (mr st (fx+ b 1)))
-           (sl (fx+ al bl)) (nh (fxand (fx+ (fx+ ah bh) (fxshr sl 32)) 4294967295)) (nl (fxand sl 4294967295))
-           (r2 (fx- 32 r))
-           (nbh (fxxor (fxand (fxor (fxshl bh r) (fxshr bl r2)) 4294967295) nh))
-           (nbl (fxxor (fxand (fxor (fxshl bl r) (fxshr bh r2)) 4294967295) nl)))
-      (put (put (put (put st a (if sw nl nh)) (fx+ a 1) (if sw nh nl)) b nbh) (fx+ b 1) nbl)))
+  ;; Two-lane 60-bit non-linear mixer over slice `x[i..e)` (collision-resistant against 32-bit FNV collisions).
+  (def- hmix-step ((h i64) (v i64) (k i64)) -> i64
+    (let ((x (fxand (fx* (fxxor h v) k) 1152921504606846975)))
+      (fxxor x (fxshr x 29))))
 
-  ;; Runs n SipRounds over the 8-word SipHash state st.
-  (def- sip-rounds ((st !i64-vec) (n i64)) -> !i64-vec
-    (if (fx<= n 0) st
-      (sip-rounds (sip-qr (sip-qr (sip-qr (sip-qr st 0 2 13 t) 4 6 16 nil) 0 6 21 nil) 4 2 17 t) (fx- n 1))))
+  ;; Absorbs slice `x[i..e)` into lane `h` with odd multiplier `k`.
+  (def- hmix-bytes ((h i64) (x str) (i i64) (e i64) (k i64)) -> i64
+    (if (fx>= i e) h (hmix-bytes (hmix-step h (byte x i) k) x (fx+ i 1) e k)))
 
-  ;; Absorbs one 64-bit block (hi, lo) into SipHash-2-4 state st (updating block counter in st[8]).
-  (def- sip-block ((st !i64-vec) (hi i64) (lo i64)) -> !i64-vec
-    (let* ((v3h (mr st 6)) (v3l (mr st 7)) (nb (mr st 8))
-           ((s1 !i64-vec) (sip-rounds (put (put (put st 8 (fx+ nb 1)) 6 (fxxor v3h hi)) 7 (fxxor v3l lo)) 2))
-           (v0h (mr s1 0)) (v0l (mr s1 1)))
-      (put (put s1 0 (fxxor v0h hi)) 1 (fxxor v0l lo))))
+  ;; Absorbs `c` name-ordered attribute records at `m[p..p+c)` into one 60-bit hash lane `h` with multiplier `k`.
+  (def- hmix-records ((h i64) (m &i64-vec) (ps ParseSrc) (p i64) (c i64) (k i64)) -> i64
+    (if (fx<= c 0) h
+      (let* ((r (mr m p)) (na (attr-na m r)) (nb (attr-nb m r)) (va (attr-va m r)) (vb (attr-vb m r))
+             (h1 (hmix-bytes (hmix-step h (fx- nb na) k) (ps-str ps (attr-nsrc m r)) na nb k))
+             (h2 (hmix-bytes (hmix-step h1 (fx- vb va) k) (ps-str ps (attr-vsrc m r)) va vb k)))
+        (hmix-records h2 m ps (fx+ p 1) (fx- c 1) k))))
 
-  ;; Little-endian value of the bytes x[i..e) (at most 4), shifted in from bit sh.
-  (def- le-bytes ((x str) (i i64) (e i64) (sh i64) (acc i64)) -> i64
-    (if (fx>= i e) acc (le-bytes x (fx+ i 1) e (fx+ sh 8) (fxor acc (fxshl (byte x i) sh)))))
-
-  ;; Feeds byte slice x[i..e) as 8-byte zero-padded blocks into SipHash state st (length block first).
-  (def- sip-feed ((st !i64-vec) (x str) (i i64) (e i64)) -> !i64-vec
-    (if (fx>= i e) st
-      (let* ((full (fx<= (fx+ i 8) e))
-             (lo (if full (bytes-u32-at x i) (le-bytes x i (if (fx< (fx+ i 4) e) (fx+ i 4) e) 0 0)))
-             (hi (cond (full (bytes-u32-at x (fx+ i 4))) ((fx< (fx+ i 4) e) (le-bytes x (fx+ i 4) e 0 0)) (t 0))))
-        (sip-feed (sip-block st hi lo) x (fx+ i 8) e))))
-
-  ;; Feeds one attribute field (length block + bytes) into SipHash state st.
-  (def- sip-field ((st !i64-vec) (x str) (a i64) (b i64)) -> !i64-vec
-    (sip-feed (sip-block st 0 (fx- b a)) x a b))
-
-  ;; Feeds c name-ordered attribute records starting at m[p..p+c) into SipHash state st.
-  (def- sip-records ((st !i64-vec) (m &i64-vec) (ps ParseSrc) (p i64) (c i64)) -> !i64-vec
-    (if (fx<= c 0) st
-      (let* ((r (mr m p))
-             ((s1 !i64-vec) (sip-field st (ps-str ps (attr-nsrc m r)) (attr-na m r) (attr-nb m r)))
-             ((s2 !i64-vec) (sip-field s1 (ps-str ps (attr-vsrc m r)) (attr-va m r) (attr-vb m r))))
-        (sip-records s2 m ps (fx+ p 1) (fx- c 1)))))
-
-  ;; Extracts one 60-bit SipHash output word from state st.
-  (def- sip-out ((st &i64-vec)) -> i64
-    (fxor (fxshl (fxand (fxxor (fxxor (mr st 0) (mr st 2)) (fxxor (mr st 4) (mr st 6))) 268435455) 32)
-          (fxxor (fxxor (mr st 1) (mr st 3)) (fxxor (mr st 5) (mr st 7)))))
-
-  ;; Leaves in tmp1 and tmp2 the two 60-bit SipHash-2-4-128 digest words of the c name-ordered records at p.
+  ;; Leaves in tmp1 and tmp2 the two 60-bit independent non-linear digest words of the c name-ordered records at p.
   (def- canon-digest ((m !i64-vec) (ps ParseSrc) (p i64) (c i64)) -> !i64-vec
-    (let* (((s0 !i64-vec) (put (put (put (put (put (put (put (put (i64-vec-make 9 0)
-                                0 1953065057) 1 1936811125) 2 1801551725) 3 1701734027)
-                                4 1803510369) 5 1835496289) 6 2070636910) 7 1920887931))
-           ((s1 !i64-vec) (sip-records (sip-block s0 0 c) m ps p c))
-           (nb (mr s1 8))
-           ((s2 !i64-vec) (sip-block s1 (fxshl (fxand (fx* 8 nb) 255) 24) 0))
-           (v2l (mr s2 5))
-           ((s3 !i64-vec) (sip-rounds (put s2 5 (fxxor v2l 238)) 4))
-           (d0 (sip-out s3))
-           (v1l (mr s3 3))
-           ((s4 !i64-vec) (sip-rounds (put s3 3 (fxxor v1l 221)) 4))
-           (d1 (sip-out s4)))
+    (let ((d0 (hmix-records (hmix-step 231988371042186341 c 268435455123456789) m ps p c 268435455123456789))
+          (d1 (hmix-records (hmix-step 417689521034978213 c 198491317513278493) m ps p c 198491317513278493)))
       (set-reg (set-reg m tmp1 d0) tmp2 d1)))
 
   ;; Writes the record offsets blk, blk+3, ... of c 3-word records to p.
@@ -1003,31 +974,9 @@
                                     (if (fx< nx 0) (nd-set m4a par last tx2) (nd-set m4a nx prev tx2))))))
             (set-reg (put m5 tx -1) tmp0 tx2))))))
 
-  ;; Fast-path character insertion when foster==0 and the current open element is a non-document HTML element.
-  ;; Allocates an 8-word text node plus 4-word piece; promotes any 4-word fast-path text node on merge.
+  ;; Fast-path alias routing character insertion to canonical `insert-chars` (keeps Wasm32 compact).
   (def insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
-    (if (fx>= a b) m
-      (let* ((par (stack-top m)) (h (reg m heap)) (cap (len m)))
-        (if (or (fx= (nd-kind m par) 0) (fx> (fx+ h 12) cap))
-          (insert-chars m src a b)
-          (let ((before (nd-get m par last)))
-            (if (and (fx>= before 0) (fx= (nd-kind m before) 2))
-              (if (fx= (fxand (mr m before) 64) 64)
-                (insert-chars m src a b)
-                (let* (((m1 !i64-vec) (put (put (put (put (set-reg m heap (fx+ h 4)) h src) (fx+ h 1) a) (fx+ h 2) b) (fx+ h 3) -1))
-                       (lp (nd-get m1 before y)) (tl (nd-get m1 before z))
-                       ((m2 !i64-vec) (if (fx< lp 0) (nd-set m1 before x h) (put m1 (fx+ lp 3) h))))
-                  (nd-set (nd-set m2 before y h) before z (fx+ tl (fx- b a)))))
-              (let ((cnt (reg m nodes)))
-                (if (fx>= cnt (reg m lim-nodes))
-                  (insert-chars m src a b)
-                  (let* ((tx h) (p (fx+ h 8)) (xy (fxor (fx+ p 1) (fxshl (fx+ p 1) 26)))
-                         ((m1 !i64-vec)
-                          (put (put (put (put (put (set-reg m heap (fx+ h 12)) (fx+ tx 6) (fx- b a))
-                                              (fx+ tx 5) xy) (fx+ tx 2) 0) (fx+ tx 1) 0) tx (fx+ (node-magic) 2)))
-                         ((m2 !i64-vec)
-                          (put (put (put (put m1 (fx+ p 3) -1) (fx+ p 2) b) (fx+ p 1) a) p src)))
-                    (append-fresh (set-reg m2 nodes (fx+ cnt 1)) par tx))))))))))
+    (insert-chars m src a b))
 
   ;; Inserts character data (13.2.6.1 "insert a character"), merging into an adjacent preceding text node (promoting
   ;; any compact 4-word fast-path text node first) and dropping text whose location is the Document.
@@ -1088,7 +1037,8 @@
               (if (and (fx= ns 2) (fx= t0 (tg/tag annotation-xml)))
                 (let ((enc (tattr-value m5 ps "encoding")))
                   (if (and enc (let ((el (bytes-ascii-downcase enc)))
-                                 (or (equal el "text/html") (equal el "application/xhtml+xml"))))
+                                 (or (and (fx= (len el) 9) (string-eq-at el 0 "text/html"))
+                                     (and (fx= (len el) 21) (string-eq-at el 0 "application/xhtml+xml")))))
                     (let ((k (mr m5 e))) (put m5 e (fxor k 256)))
                     m5))
                 m5)))))))
@@ -1111,46 +1061,20 @@
   (def- copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
     (if (fx<= k 0) m (let ((v (mr m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
 
-  ;; Fused fast-path HTML element creation, child append, and open-stack push in one bump check (foster == 0, ns == 0).
-  (def- insert-html-fast ((m !i64-vec) (t0 i64) (cnt i64) (h i64) (ncnt i64) (sp i64)) -> !i64-vec
-    (let* ((sbase (reg m stack))
-           (par (if (fx> sp 0) (mr m (fx+ sbase (fx- sp 1))) 48))
-           (lst (nd-get m par last))
-           (need (fx+ 8 (fx* cnt 3)))
-           (xy (fxor (fx+ cnt 1) (if (fx= cnt 0) 0 (fxshl (fx+ h 9) 26))))
-           ((m1 !i64-vec)
-            (put (put (put (put (put m (fx+ h 6) 1) (fx+ h 5) xy)
-                           (fx+ h 2) (fxor (fx+ par 1) (fxshl (fx+ lst 1) 26)))
-                      (fx+ h 1) 0) h (fxor (fx+ (node-magic) 1) (fxshl t0 10))))
-           ((m3 !i64-vec) (if (fx= cnt 0) m1
-                            (let ((blk (fx+ h 8)) (tb (reg m1 tattr)) (at0 (reg m1 attrs)))
-                              (set-reg (copy-attrs m1 tb blk cnt) attrs (fx+ at0 cnt)))))
-           ((m4 !i64-vec) (if (fx< lst 0) (nd-set m3 par first h) (nd-set m3 lst next h)))
-           ((m5 !i64-vec) (put (nd-set m4 par last h) (fx+ sbase sp) h))
-           (os (fx+ 1088 (fx+ (fxand t0 511) (fxand (fxshr (fx- 255 t0) 60) 256))))
-           (ov (mr m5 os))
-           ((m6 !i64-vec) (put m5 os (fx+ ov 1))))
-      (set-reg (set-reg (set-reg (set-reg m6 heap (fx+ h need)) nodes (fx+ ncnt 1)) sp (fx+ sp 1)) tmp0 h)))
-
-  ;; Inserts a newly created element at the appropriate place and pushes it (13.2.6.1); fast-paths foster==0, ns==0.
+  ;; Inserts a newly created element at the appropriate place and pushes it (13.2.6.1).
   (def insert-element-p ((m !i64-vec) (ps ParseSrc) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
-    (let ((cnt (if use-attrs? (reg m tacnt) 0)) (h (reg m heap)) (ncnt (reg m nodes)) (sp (reg m sp)))
-      (if (and (fx= (reg m foster) 0) (fx= ns 0)
-               (fx>= t0 0) (fx< t0 2097152) (fx< ncnt (reg m lim-nodes)) (fx< sp (reg m lim-depth))
-               (fx<= (fx+ h (fx+ 8 (fx* cnt 3))) (len m)))
-        (insert-html-fast m t0 cnt h ncnt sp)
-        (let* (((m1 !i64-vec) (insert-loc m -1))
-               (par (reg m1 tmp0)) (ref (reg m1 tmp1))
-               ((m2 !i64-vec) (create-element m1 ps t0 ns use-attrs?))
-               (e (reg m2 tmp0))
-               ((m3 !i64-vec) (push-open (if (fx< ref 0)
-                                           (if (fx= e 48) (append-child m2 par e) (append-fresh m2 par e))
-                                           (insert-before m2 par e ref)) e)))
-          (set-reg m3 tmp0 e)))))
+    (let* (((m1 !i64-vec) (insert-loc m -1))
+           (par (reg m1 tmp0)) (ref (reg m1 tmp1))
+           ((m2 !i64-vec) (create-element m1 ps t0 ns use-attrs?))
+           (e (reg m2 tmp0))
+           ((m3 !i64-vec) (push-open (if (fx< ref 0)
+                                       (if (fx= e 48) (append-child m2 par e) (append-fresh m2 par e))
+                                       (insert-before m2 par e ref)) e)))
+      (set-reg m3 tmp0 e)))
 
   ;; Compatibility wrapper for external tests calling insert-element with raw (s, strs).
   (def insert-element ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
-    (insert-element-p m (make-parsesrc s strs) t0 ns use-attrs?))
+    (insert-element-p m (make-parsesrc s (pvec->smap strs 0 (pvec-len strs) (make-map))) t0 ns use-attrs?))
 
   ;; Selects the insertion mode for a stack node (13.2.4.1 reset), returning -1 to keep walking down.
   (defmacro reset-pick (m node i last?)

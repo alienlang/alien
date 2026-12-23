@@ -15,7 +15,8 @@
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)
   (import browser.css_parse :as css)
-  (import browser.legacy_parse :as lp) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  (import browser.legacy_parse :as lp)
+  (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
   ;; Out-of-line monomorphic `(map str str)` lookup returning `""` on miss.
   (def- at-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (at-g m k) (get-or m k "")))
   ;; Out-of-line monomorphic `(map str (list css/CompiledRule))` bucket lookup.
@@ -162,9 +163,10 @@
           (css/css-resolve-style-for-elem sheet (legacynode-tag nd) idv cl-list idecls lims)))))
 
   ;; Deduplicating style table built while lowering: reversed style list, entry count, key -> style id map,
-  ;; single-rule & simple-sheet caches, and shared per-document selector context (of-type table + step budget/sib cache).
+  ;; single-rule & simple-sheet caches (tag-only and nested tag->class), and shared per-document selector context.
   (struct StyleTab (styles (list ast/ComputedStyle)) (cnt i64) (seen (map str i64))
-    (rcache (map i64 (pair i64 bool))) (scache (map str (pair i64 bool))) (tix i64-vec) (sel w16/MRes))
+    (rcache (map i64 (pair i64 bool))) (scache (map str (pair i64 bool)))
+    (scache2 (map str (map str (pair i64 bool)))) (tix i64-vec) (sel w16/MRes))
 
   ;; Push comma-separated integer onto sb.
   (def- sb-push-i! ((sb !strbuf) (v i64)) -> !strbuf
@@ -191,7 +193,8 @@
         ((fx>= (styletab-cnt tab) (lim/browserlimits-max-styles lims)) (cons 0 tab))
         (t (let ((sid (styletab-cnt tab)))
              (cons sid (make-styletab (cons c (styletab-styles tab)) (fx+ sid 1) (put (styletab-seen tab) k sid)
-                                      (styletab-rcache tab) (styletab-scache tab) (styletab-tix tab) (styletab-sel tab))))))))
+                                      (styletab-rcache tab) (styletab-scache tab) (styletab-scache2 tab)
+                                      (styletab-tix tab) (styletab-sel tab))))))))
 
   ;; Index compiled CSS4 rules by rightmost selector bucket (`#id`, `.class`, `t:tag`, `*`) for O(1) candidate lookup.
   ;; Selectors containing backslash escapes fall back to the universal `*` bucket to preserve matching soundness.
@@ -302,18 +305,16 @@
          (match-simple-cands (cdr cands) tg html-ns? attrs (fx+ work 1) max-work
                              (if hit (cons r acc) acc) (if hit (fx+ cnt 1) cnt))))))
 
-  ;; Resolve & intern style for one LegacyNode with bucketed rule filtering, O(1) simple-sheet `(tg, cls)`
-  ;; caching, and O(1) single-rule caching. Returns `(sid . disp-none?)` paired with updated StyleTab.
+  ;; Resolve & intern style for one LegacyNode with bucketed rule filtering, O(1) simple-sheet nested
+  ;; `tag -> class -> (sid . disp-none?)` caching (zero key string allocation), and O(1) single-rule caching.
   (def- resolve-intern-node ((nd LegacyNode) (tg str) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
-                             (simple? bool) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab))
-      -> (res/Result (pair (pair i64 bool) StyleTab) str)
+                             (simple? bool) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab)) -> (res/Result (pair (pair i64 bool) StyleTab) str)
     (let* ((attrs (legacynode-attrs nd))
            (empty-a? (fx= (len attrs) 0))
            (nid (legacynode-dom-id nd))
            (ns (if (or (null hdoc) (fx< nid 0)) 'html (h5/html-namespace hdoc nid)))
-           (html-ns? (eq ns 'html))
-           (tg-safe? (fx< (bytes-find-byte tg 0 0) 0)))
-      (if (and simple? html-ns? empty-a? tg-safe?)
+           (html-ns? (eq ns 'html)))
+      (if (and simple? html-ns? empty-a?)
         (let ((hit (get-or (styletab-scache tab) tg nil)))
           (if (not (null hit))
             (res/Ok (cons hit tab))
@@ -322,15 +323,21 @@
               ((res/Ok sr)
                (let* ((res-p (car sr)) (t1 (cdr sr))
                       (t2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (styletab-rcache t1)
-                                         (put (styletab-scache t1) tg res-p) (styletab-tix t1) (styletab-sel t1))))
+                                         (put (styletab-scache t1) tg res-p) (styletab-scache2 t1)
+                                         (styletab-tix t1) (styletab-sel t1))))
                  (res/Ok (cons res-p t2)))))))
         (let* ((inline-s (if empty-a? "" (at-g attrs "style")))
                (has-inl (fx> (len inline-s) 0))
                (idv (if (and simple? (not empty-a?)) (at-g attrs "id") "x"))
-               (can-sc (and simple? html-ns? tg-safe? (not has-inl) (fx= (len idv) 0)))
+               (can-sc (and simple? html-ns? (not has-inl) (fx= (len idv) 0)))
                (cls (if can-sc (at-g attrs "class") ""))
-               (sck (if can-sc (if (fx= (len cls) 0) tg (cat (cat tg (bytes-byte 0)) cls)) ""))
-               (hit (if can-sc (get-or (styletab-scache tab) sck nil) nil)))
+               (hit
+                 (cond
+                   ((not can-sc) nil)
+                   ((fx= (len cls) 0) (get-or (styletab-scache tab) tg nil))
+                   (t
+                    (let ((cm (get-or (styletab-scache2 tab) tg nil)))
+                      (if (null cm) nil (get-or cm cls nil)))))))
           (if (not (null hit))
             (res/Ok (cons hit tab))
             (let ((r (resolve-intern-node-miss nd tg ns attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
@@ -340,8 +347,13 @@
                   ((res/Err e) (res/Err e))
                   ((res/Ok sr)
                    (let* ((res-p (car sr)) (t1 (cdr sr))
+                          (sc1 (if (fx= (len cls) 0) (put (styletab-scache t1) tg res-p) (styletab-scache t1)))
+                          (sc2 (if (fx= (len cls) 0)
+                                 (styletab-scache2 t1)
+                                 (let ((cm0 (get-or (styletab-scache2 t1) tg (map))))
+                                   (put (styletab-scache2 t1) tg (put cm0 cls res-p)))))
                           (t2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (styletab-rcache t1)
-                                             (put (styletab-scache t1) sck res-p) (styletab-tix t1) (styletab-sel t1))))
+                                             sc1 sc2 (styletab-tix t1) (styletab-sel t1))))
                      (res/Ok (cons res-p t2))))))))))))
 
   ;; Cache-miss style resolution and interning for one element node (simple-sheet fast path or full CSS4).
@@ -367,7 +379,8 @@
                (let* ((matched (car mpr))
                       (tab (if simple? tab
                              (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab)
-                                            (styletab-rcache tab) (styletab-scache tab) (styletab-tix tab) (cdr mpr)))))
+                                            (styletab-rcache tab) (styletab-scache tab) (styletab-scache2 tab)
+                                            (styletab-tix tab) (cdr mpr)))))
                  (cond
                    ((and (null matched) (not has-inl)) (res/Ok (cons (cons 0 nil) tab)))
                    ((and (not has-inl) (not (null matched)) (null (cdr matched)))
@@ -377,12 +390,13 @@
                           (if (cdr sp)
                             (res/Ok (cons (cons 0 t)
                                           (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab)
-                                                         (put rc oid (cons 0 t)) (styletab-scache tab) (styletab-tix tab) (styletab-sel tab))))
+                                                         (put rc oid (cons 0 t)) (styletab-scache tab) (styletab-scache2 tab)
+                                                         (styletab-tix tab) (styletab-sel tab))))
                             (let* ((si (style-intern tab (car sp) lims)) (sid (car si)) (t1 (cdr si)))
                               (res/Ok (cons (cons sid nil)
                                             (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1)
                                                            (put (styletab-rcache t1) oid (cons sid nil)) (styletab-scache t1)
-                                                           (styletab-tix t1) (styletab-sel t1))))))))))
+                                                           (styletab-scache2 t1) (styletab-tix t1) (styletab-sel t1))))))))))
                    (t
                     (let* ((idecls (if has-inl (car (css/css-parse-inline-decls inline-s)) nil))
                            (sp (css/css-apply-rules-decls matched idecls)))
@@ -423,14 +437,19 @@
                 (res/Ok (LwrLeaf nil tab1))
                 (let* ((sid (car pair-sd))
                        (attrs (legacynode-attrs nd))
-                       (txt (cond ((se? tg "a") (at-g attrs "href"))
-                                  ((se? tg "img") (at-g attrs "src"))
+                       (txt (cond ((and (fx= b0 97) (se? tg "a")) (at-g attrs "href"))
+                                  ((and (fx= b0 105) (se? tg "img")) (at-g attrs "src"))
                                   (t "")))
                        (kd (html-tag-to-aml-kind tg))
                        (cs (legacynode-children nd)))
-                  (if (null cs)
-                    (res/Ok (LwrLeaf (ast/make-amlnode kd 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil) tab1))
-                    (res/Ok (LwrPush (make-lwrframe kd sid txt cs nil) tab1))))))))))))
+                  (cond
+                    ((null cs)
+                     (res/Ok (LwrLeaf (ast/make-amlnode kd 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil) tab1)))
+                    ((and (null (cdr cs)) (equal (legacynode-tag (car cs)) "#text"))
+                     (let ((tnd (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) (legacynode-text (car cs)) 0 0 nil nil)))
+                       (res/Ok (LwrLeaf (ast/make-amlnode kd 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil (list tnd)) tab1))))
+                    (t
+                     (res/Ok (LwrPush (make-lwrframe kd sid txt cs nil) tab1)))))))))))))
 
   ;; Single-function self-tail-recursive HTML->AML lowering loop (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- lower-styled-loop ((deliver? bool) (cur (? ast/AmlNode)) (stk (list LwrFrame))
@@ -505,7 +524,7 @@
                 (tix (if (or simple? (null hdoc)) (i64-vec-make 0 0)
                        (w16/h5-make-tix hdoc (rules-need-tix? (css/csssheet-rules sheet)))))
                 (d0 (ast/default-computed-style))
-                (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map) tix
+                (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map) (map) tix
                         (w16/make-mres nil (fx* (lim/browserlimits-max-selector-work lims) 1000) sc0))))
            (match (lower-styled-children (legacynode-children (legacydoc-root ldoc)) sheet cidx simple? hdoc lims tab0 nil)
              ((res/Err e) (res/Err e))
