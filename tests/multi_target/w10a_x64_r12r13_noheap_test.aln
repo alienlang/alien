@@ -10,13 +10,7 @@
 ;;;   6) x86-64 (-O1, -O2, GC64K) + alien-ir-verify + AArch64 QEMU parity.
 
 (import sh :as sh)
-
-;; Count non-overlapping occurrences of `needle` in `txt`.
-(def- w10a-count-sub ((txt str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find txt needle pos)))
-    (if (< idx 0)
-      acc
-      (w10a-count-sub txt needle (+ idx (len needle)) (+ acc 1)))))
+(import runner_fixtures :only (count-substr-from))
 
 ;; Small program forcing 5 live values across calls in big-nh vs <=2 in small-nh.
 (def- w10a-disasm-prog () -> str
@@ -118,12 +112,12 @@
           (progn (print "[FAIL] objdump") nil)
           (let* ((fn-big (at od3 1))
                  (fn-sml (at od2 1))
-                 (has-r12 (or (> (w10a-count-sub fn-big "%r12" 0 0) 0)
-                              (> (w10a-count-sub fn-big "%r13" 0 0) 0)))
-                 (has-nh (or (> (w10a-count-sub fn-big "0x5a5a5a" 0 0) 0)
-                             (> (w10a-count-sub fn-big "5a5a5a" 0 0) 0)))
-                 (sml-nh (+ (w10a-count-sub fn-sml "0x5a5a5a" 0 0)
-                            (w10a-count-sub fn-sml "5a5a5a" 0 0)))
+                 (has-r12 (or (> (count-substr-from fn-big "%r12" 0 0) 0)
+                              (> (count-substr-from fn-big "%r13" 0 0) 0)))
+                 (has-nh (or (> (count-substr-from fn-big "0x5a5a5a" 0 0) 0)
+                             (> (count-substr-from fn-big "5a5a5a" 0 0) 0)))
+                 (sml-nh (+ (count-substr-from fn-sml "0x5a5a5a" 0 0)
+                            (count-substr-from fn-sml "5a5a5a" 0 0)))
                  (ok-od (and has-r12 has-nh (= sml-nh 0))))
             (if ok-od
               (print "[PASS] x86-64 objdump noheap (big uses r12/r13 + 0x5a5a5a tag, small=0 guard)")

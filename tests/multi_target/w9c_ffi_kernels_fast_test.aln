@@ -3,10 +3,7 @@
 ;;; bit-exact parity, and zero-overwrite semantics across x86-64 and AArch64.
 
 (import sh :as sh)
-
-;; Print compilable fixture definitions, one per line.
-(def- fixture-source ((forms (list any))) -> str
-  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+(import mt_test_helpers :only (fixture-source))
 
 ;; Fixture source for runtime tests.
 (def- parser-source () -> str

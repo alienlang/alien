@@ -1,0 +1,107 @@
+;;; tests/mvc/mvc_test_kit.aln -- Shared assertion and fixture helpers for the tests/mvc suites (not a suite itself).
+;;; Suites import it as `(import mvc_test_kit :only (...))`. It imports only `result`, so the pure
+;;; `--caps none --strict-types` suites and the ACR suites share it (unused effectful helpers are dropped).
+
+(module mvc_test_kit
+  (import result :as res)
+  (export chk check chk-cases must must-quiet need err-p ok-p ok has-p count-of
+          rep-loop rep rep-str repeat-str bs u32 rng-pick sleep-ms sock-count clean-files)
+
+  ;; Fail loudly with a descriptive message if ok is nil.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Same assertion as chk, under the name the older suites use.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Check each (label input want) case in order: (f input) must equal want.
+  (def (chk-cases a b) ((cases (list (tuple str a b))) (f (fn (a) b))) -> bool
+    (or (null cases)
+        (let ((c (car cases)))
+          (and (chk (at c 0) (equal (funcall f (at c 1)) (at c 2))) (chk-cases (cdr cases) f)))))
+
+  ;; Unwrap an Ok or fail with the label and the error text.
+  (def (must a b) ((label str) (r (res/Result a b))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+  ;; Unwrap an Ok or fail with the label only, never printing the error payload.
+  (def (must-quiet a b) ((label str) (r (res/Result a b))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " label)))))
+
+  ;; Unwrap a mandatory optional value or fail with the label.
+  (def (need a) ((label str) (v (? a))) -> a
+    (if (null v) (error (cat "FAIL: " label)) v))
+
+  ;; True iff r is an Err result.
+  (def (err-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff r is an Ok result.
+  (def (ok-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Unwrap an Ok or fail with the unexpected error text.
+  (def (ok a b) ((r (res/Result a b))) -> a
+    (match r ((res/Ok x) x) ((res/Err e) (error (cat "Unexpected Err: " (str e))))))
+
+  ;; True iff needle occurs in s.
+  (def has-p ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; Count occurrences of needle in s at or after offset i, each match advancing one byte.
+  (def count-of ((s str) (needle str) (i i64) (n i64)) -> i64
+    (let ((j (string-find s needle i)))
+      (if (fx< j 0) n (count-of s needle (fx+ j 1) (fx+ n 1)))))
+
+  ;; Append s n times to sb and return the finished string.
+  (def rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; n copies of s (empty for n <= 0).
+  (def rep ((s str) (n i64)) -> str
+    (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+  ;; n copies of s, presized for a positive n.
+  (def rep-str ((s str) (n i64)) -> str
+    (rep-loop s n (strbuf-new (fx* n (len s)))))
+
+  ;; n copies of s prepended to acc and concatenated.
+  (def repeat-str ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+  ;; Bytes from a list of byte values.
+  (def bs ((xs (list i64))) -> str
+    (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+
+  ;; Big-endian 4-byte encoding of n.
+  (def u32 ((n i64)) -> str
+    (bs (list (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 8) 255) (fxand n 255))))
+
+  ;; Pick an index in [0, n) from xorshift state x.
+  (def rng-pick ((x i64) (n i64)) -> i64
+    (fxmod (fxshr x 5) n))
+
+  ;; Sleep ms milliseconds cooperatively.
+  (def sleep-ms ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t)))
+
+  ;; Count the socket descriptors among the /proc/self/fd entry names.
+  (def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+    (if (null names)
+      acc
+      (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+        (count-sockets (cdr names) (if (and (stringp l) (has-p l "socket:")) (fx+ acc 1) acc)))))
+
+  ;; Current open socket descriptor count in this process, for FD-leak checks.
+  (def sock-count () -> i64 !fs-ro
+    (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+  ;; Unlink every entry of names (skipping . and ..) inside dir, including hidden files; t iff all unlinks succeeded.
+  (def clean-files ((dir str) (names (list str)) (ok bool)) -> bool !fs
+    (if (null names)
+      ok
+      (let ((name (car names)))
+        (if (or (equal name ".") (equal name ".."))
+          (clean-files dir (cdr names) ok)
+          (clean-files dir (cdr names) (and (sys-unlink (cat dir "/" name)) ok)))))))

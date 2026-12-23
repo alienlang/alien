@@ -4,40 +4,13 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (find-qemu-a64 no-skip-env-p parse-kv-int skip-or-fail))
 
 ;; Record one [PASS]/[FAIL] check and return the updated failure count.
 (def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
   (if ok
     (progn (print (cat "  [PASS] " msg)) fail)
     (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 260 "..."))) (fx+ fail 1))))
-
-;; Emit an explicit [SKIP] line, or fail closed when ALIEN_NO_SKIP=1 is set.
-(def- skp ((msg str) (why str) (no-skip bool) (fail i64)) -> i64 !io
-  (if no-skip
-    (progn (print (cat "  [FAIL] " msg " (ALIEN_NO_SKIP=1): " why)) (fx+ fail 1))
-    (progn (print (cat "  [SKIP] " msg ": " why)) fail)))
-
-;; True when environment variable ALIEN_NO_SKIP is "1".
-(def- no-skip-p () -> bool (!exec !try)
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_NO_SKIP:-}\"") "")))
-    (and (fx= (at r 0) 0) (equal (at r 1) "1"))))
-
-;; Locate qemu-aarch64 or qemu-aarch64-static via PATH or $HOME/bin.
-(def- find-qemu-a64 () -> str (!fs-ro !exec !try)
-  (let ((p0 (sh/which "qemu-aarch64")))
-    (if (stringp p0)
-      p0
-      (let ((p1 (sh/which "qemu-aarch64-static")))
-        (if (stringp p1)
-          p1
-          (let* ((hr (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${HOME:-}\"") ""))
-                 (hm (if (fx= (at hr 0) 0) (at hr 1) ""))
-                 (c0 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64") ""))
-                 (c1 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64-static") "")))
-            (cond
-              ((and (fx> (len c0) 0) (sh/exec-p c0)) c0)
-              ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
-              (t ""))))))))
 
 ;; Locate node binary in PATH.
 (def- find-node () -> str (!fs-ro !exec !try)
@@ -172,7 +145,7 @@
       (let ((ra (sh/exec-cmd (list qemu ba "--gc-size" "65536") "")))
         (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "C1-QS-4950"))
              "c1_symfree_qs run aarch64 --gc-size 65536" (cat (at ra 1) (at ra 2)) f4))
-      (skp "c1_symfree_qs run aarch64 --gc-size 65536" "qemu-aarch64 not found" no-skip f4))))
+      (skip-or-fail "c1_symfree_qs run aarch64 --gc-size 65536" "qemu-aarch64 not found" no-skip f4))))
 
 ;; Direct-LOS RLIMIT_AS reclaim, pure-LOS root/threshold, retry-size, and proportional GC fixture.
 (def- src-los-pressure ((p40 str)) -> str
@@ -542,7 +515,7 @@
                 (chk (and (fx= (at fw2 0) 0) (equal (s/trim (at fw2 1)) "124")
                           (fx= (gc-stat-field sw2 "MINOR=") 0))
                      "los_w2_oom pool worker ENOMEM sweeps dead LOS, keeps live 2M, & zero-copy hands off 12M (62M)" sw2 f9)
-                (skp "los_w2_oom pool worker ENOMEM sweeps dead LOS, keeps live 2M, & zero-copy hands off 12M (62M)"
+                (skip-or-fail "los_w2_oom pool worker ENOMEM sweeps dead LOS, keeps live 2M, & zero-copy hands off 12M (62M)"
                      "requires >= 2 schedulable CPUs" no-skip f9)))
          (f11 (chk (and (fx= (at fa1 0) 0) (equal (s/trim (at fa1 1)) "69")
                         (fx= (gc-stat-field sa1 "MINOR=") 0) (fx>= (gc-stat-field sa1 "MAJOR=") 1))
@@ -804,20 +777,6 @@
        "(def xa-cli-main () -> i64 !io\n"
        "  (progn (print (str (loop-r 20 0))) 0))\n"))
 
-;; Extract integer after key (e.g. "ARENA_PEAK=") from ALIEN_GC_STATS stderr, or -1 if absent.
-(def- parse-gc-int ((s str) (key str)) -> i64
-  (let ((idx (string-find s key 0)))
-    (if (fx< idx 0)
-      -1
-      (let* ((st (fx+ idx (len key)))
-             (sp (string-find s " " st))
-             (nl (string-find s "\n" st))
-             (en (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
-                       ((fx>= sp 0) sp)
-                       ((fx>= nl 0) nl)
-                       (t (len s)))))
-        (int (sub s st en))))))
-
 ;; Measure binary VmHWM in KiB using /usr/bin/time -f %M when available (else -1).
 (def- measure-rss-kb ((bin str)) -> i64 (!exec !try)
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "out=$('" bin "' >/dev/null); /usr/bin/time -f '%M' '" bin "' >/dev/null")) "")))
@@ -892,7 +851,7 @@
          (r2 (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b2) ""))
          (r3 (sh/exec-cmd (list b2 "--gc-size" "65536") ""))
          (rz (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" bz) ""))
-         (ap (parse-gc-int (at r2 2) "ARENA_PEAK="))
+         (ap (parse-kv-int (at r2 2) "ARENA_PEAK="))
          (f5 (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "WRFAST-OK"))
                   "los_wrfast run x64 -O1" (cat (at r1 1) (at r1 2)) f4))
          (f6 (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "WRFAST-OK") (fx>= ap 14000000))
@@ -902,14 +861,14 @@
                   "los_wrfast run x64 GC64K" (cat (at r3 1) (at r3 2)) f6))
          (f8 (chk (and (fx= (at rz 0) 0) (equal (s/trim (at rz 1)) "ZMIN-OK")
                        (fx>= (string-find (at rz 2) "MINOR=0" 0) 0)
-                       (fx>= (parse-gc-int (at rz 2) "PEAK_LOS=") 14000000))
+                       (fx>= (parse-kv-int (at rz 2) "PEAK_LOS=") 14000000))
                   "los_zero_minor run x64 -O2 (MINOR=0 & PEAK_LOS >= 14M on 14 MiB i32-vec FBIP)" (cat (at rz 1) (at rz 2)) f7))
          (f9 (run-los-enc-rss dir bz zsrc f8)))
     (if (fx> (len qemu) 0)
       (let ((ra (sh/exec-cmd (list qemu ba) "")))
         (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "WRFAST-OK"))
              "los_wrfast run aarch64" (cat (at ra 1) (at ra 2)) f9))
-      (skp "los_wrfast run aarch64" "qemu-aarch64 not found" no-skip f9))))
+      (skip-or-fail "los_wrfast run aarch64" "qemu-aarch64 not found" no-skip f9))))
 
 ;; --lib module exercising 17 MiB direct THP LOS, -0.0, FBIP, R1 handle LOS trim, reentrant FFI & extra-args roots, and churn.
 (def- src-lib-reinit () -> str
@@ -1325,7 +1284,7 @@
          (f2 (chk (fx= (at c2 0) 0) (cat label " compile x64 -O2") (at c2 2) f1))
          (f3 (chk (fx= (at ca 0) 0) (cat label " compile aarch64 -O2") (at ca 2) f2))
          (use-pin (and pin1 (fx> (len ts) 0)))
-         (_sk (if (and pin1 (fx= (len ts) 0)) (skp (cat label " 1-CPU pin") "taskset not found" no-skip 0) 0))
+         (_sk (if (and pin1 (fx= (len ts) 0)) (skip-or-fail (cat label " 1-CPU pin") "taskset not found" no-skip 0) 0))
          (p-cmd (lambda ((bin str) (extra (list str))) -> (list str)
                   (let ((base (cons bin extra)))
                     (if use-pin (append (list ts "-c" "0") base) base))))
@@ -1338,7 +1297,7 @@
          (f7 (if (fx> (len qemu) 0)
                (let ((ra (sh/exec-cmd (if use-pin (list "timeout" "60" ts "-c" "0" qemu ba) (list "timeout" "60" qemu ba)) "")))
                  (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) want)) (cat label " run aarch64 == " want) (cat (at ra 1) (at ra 2)) f6))
-               (skp (cat label " run aarch64") "qemu-aarch64 not found" no-skip f6))))
+               (skip-or-fail (cat label " run aarch64") "qemu-aarch64 not found" no-skip f6))))
     (if (not do-wasm)
       f7
       (let* ((cw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--caps" caps "--out-obj" bw "--file" src) ""))
@@ -1348,7 +1307,7 @@
             (chk (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) want))
               (cat label " run wasm32 == " want)
               (cat "rc=" (str (at rw 0)) " out=" (at rw 1) " err=" (at rw 2)) f8))
-          (skp (cat label " run wasm32") "node not found" no-skip f8))))))
+          (skip-or-fail (cat label " run wasm32") "node not found" no-skip f8))))))
 
 ;; Run the read-file IO matrix with a fresh background FIFO writer feeding 65536 bytes per invocation.
 ;; `cmd-str` must be a single command (no shell operators) so `timeout 60` bounds it directly; the writer runs
@@ -1395,7 +1354,7 @@
 
 ;; Execute all startup, read-file, large LOS buffer, 1-CPU pool, and --lib reinit multi-target checks.
 (def xa-cli-main () -> i64 (!fs !io !exec !try)
-  (let* ((no-skip (no-skip-p))
+  (let* ((no-skip (no-skip-env-p))
          (qemu (find-qemu-a64))
          (node (find-node))
          (ts0 (sh/which "taskset"))
@@ -1432,7 +1391,7 @@
            (f9 (run-io-one (cat io2 " --gc-size 65536") fifo "io_edges run x64 GC64K (0B, 3M, 17M, procfs, FIFO, xa-try)" f8))
            (f10 (if (fx> (len qemu) 0)
                   (run-io-one (cat qemu " " ioa) fifo "io_edges run aarch64 (0B, 3M, 17M, procfs, FIFO, xa-try)" f9)
-                  (skp "io_edges run aarch64" "qemu-aarch64 not found" no-skip f9)))
+                  (skip-or-fail "io_edges run aarch64" "qemu-aarch64 not found" no-skip f9)))
            (f11 (if (stringp cc)
                   (let* ((lsrc (cat dir "/lib_los.aln"))
                          (lobj (cat dir "/lib_los.o"))
@@ -1464,7 +1423,7 @@
                                    "los_w2_adopt --lib pmap-vec LOS trim RSS & rt_w2p_sbin_grow ENOMEM slab-pool drain"
                                    (cat "rc=" (str (at ra 0)) " " (at ra 1) (at ra 2)) fe3)))
                     (run-lib-c-extra-probes lbin fe4))
-                  (skp "lib_reinit C host" "cc not found" no-skip f10)))
+                  (skip-or-fail "lib_reinit C host" "cc not found" no-skip f10)))
            (f12 (run-los-wrfast dir qemu no-skip f11)))
       (sh/rm-rf dir)
       (if (fx= f12 0)

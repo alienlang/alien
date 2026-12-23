@@ -10,21 +10,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (air-fn-slice ck env-or join-path run-bin))
 
 ;; Corpus part 1: static 256-byte LUT scan, fabs f64-vec loop, and post-PTW mutable i32-vec walk with aliasing.
 (def- src-part1 () -> str
@@ -233,20 +220,6 @@
 (def- pure-src () -> str
   (cat (src-part1) (src-part2) (src-part2b) (src-core) "(def run-w () -> i64 !io (print (run-air)) 0)\n(run-w)\n"))
 
-;; Runs a command and returns `(ok . trimmed-stdout)`.
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
-
-;; Extracts one function's text block from an emitted AIR-L dump.
-(def- extract-air-fn ((airl str) (fn-name str)) -> str
-  (let* ((needle (cat "(func " (cat fn-name " ")))
-         (p0 (string-find airl needle 0)))
-    (if (fx< p0 0)
-      ""
-      (let ((p1 (string-find airl "\n  (func " (fx+ p0 1))))
-        (if (fx< p1 0) (sub airl p0 (len airl)) (sub airl p0 p1))))))
-
 ;; True when `(h.const (data ` occurs in `fn-txt` strictly inside a preheader/dispatch block (never in a loop block).
 (def- lut-hoisted-to-preheader-p ((fn-txt str)) -> bool
   (let ((cpos (string-find fn-txt "(h.const (data " 0)))
@@ -278,10 +251,10 @@
          (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
                           (ck (s/ends-with out1 "|79|ERR|ERR|ERR|ERR|CEQ:48") "x86-64 pinned ipa-eq=79+ceq=48 & OOB trap parity" out1))))
          (airl (if (fx= (at cl 0) 0) (read-file al) ""))
-         (fn-lut (extract-air-fn airl "lut-scan-loop"))
-         (fn-shl (extract-air-fn airl "shl-scale4-loop"))
-         (fn-mlt (extract-air-fn airl "multi-lut-loop"))
-         (fn-ptw (extract-air-fn airl "ptw-mut-walk__pwf"))
+         (fn-lut (air-fn-slice airl "lut-scan-loop"))
+         (fn-shl (air-fn-slice airl "shl-scale4-loop"))
+         (fn-mlt (air-fn-slice airl "multi-lut-loop"))
+         (fn-ptw (air-fn-slice airl "ptw-mut-walk__pwf"))
          (f2 (fx+ (fx+ (ck (lut-hoisted-to-preheader-p fn-lut) "AIR-L: LICM hoisted static string LUT to preheader" fn-lut)
                        (ck (and (s/contains fn-shl "_sf_") (s/contains fn-shl "(i 4) (i 14)"))
                            "AIR-L: shift-factor + l.loadx native scale=4 fired" fn-shl))
@@ -307,13 +280,10 @@
          (w1 (join-path dir "w32_o1.wasm"))
          (w2 (join-path dir "w32_o2.wasm"))
          (pure-exp (let ((ep (string-find exp "|ERR" 0))) (if (fx>= ep 0) (sub exp 0 ep) exp)))
-         (qemu (let* ((q0 (sh/which "qemu-aarch64"))
-                      (home (sh/getenv "HOME"))
-                      (q1 (if (and (stringp home) (fx> (len home) 0)) (join-path home "bin/qemu-aarch64") "")))
-                 (cond
-                   ((and (stringp q0) (fx> (len q0) 0)) q0)
-                   ((and (fx> (len q1) 0) (sh/exec-p q1)) q1)
-                   (t ""))))
+         (qemu (let ((q0 (sh/which "qemu-aarch64")))
+                 (if (and (stringp q0) (fx> (len q0) 0))
+                   q0
+                   (let ((q1 (safe-home-exe (list "bin/qemu-aarch64")))) (if (null q1) "" q1)))))
          (node (sh/which "node"))
          (fa (if (and (stringp qemu) (fx> (len qemu) 0))
                (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" full-p "--bin" a1) ""))
@@ -506,15 +476,15 @@
   (let* ((path (join-path dir "rec-leaf.airl"))
          (r (run-bin (append cmd (list "-O2" "--emit-air-l" "--out" path))))
          (air (if (car r) (read-file path) ""))
-         (swap (extract-air-fn air "rec-swap")) (sites (extract-air-fn air "rec-branches"))
-         (dup (extract-air-fn air "rec-repeat")) (tail (extract-air-fn air "rec-tail"))
-         (live (extract-air-fn air "rec-live")) (tc (extract-air-fn air "rec-tc-f"))
-         (mv (extract-air-fn air "rec-mv-swap")) (ipa (extract-air-fn air "__ipa_ret_0"))
-         (rl2a (extract-air-fn air "rec-rl2-vec"))
-         (rl2b (extract-air-fn air "rec-rl2-term"))
-         (rl2c (extract-air-fn air "rec-rl2-2v"))
-         (gcmp (extract-air-fn air "rec-guard-cmp"))
-         (gge (extract-air-fn air "rec-guard-ge")))
+         (swap (air-fn-slice air "rec-swap")) (sites (air-fn-slice air "rec-branches"))
+         (dup (air-fn-slice air "rec-repeat")) (tail (air-fn-slice air "rec-tail"))
+         (live (air-fn-slice air "rec-live")) (tc (air-fn-slice air "rec-tc-f"))
+         (mv (air-fn-slice air "rec-mv-swap")) (ipa (air-fn-slice air "__ipa_ret_0"))
+         (rl2a (air-fn-slice air "rec-rl2-vec"))
+         (rl2b (air-fn-slice air "rec-rl2-term"))
+         (rl2c (air-fn-slice air "rec-rl2-2v"))
+         (gcmp (air-fn-slice air "rec-guard-cmp"))
+         (gge (air-fn-slice air "rec-guard-ge")))
     (ck (and (s/contains swap "(block rl_slow_0 ") (s/contains live "(block rl_slow_0 ")
              (s/contains sites "(block rl_slow_0 ") (s/contains sites "(block rl_slow_1 ")
              (s/contains dup "(block rl_slow_0 ") (fx> (len tail) 0)
@@ -529,11 +499,12 @@
         "AIR-L: r2rl, r2tc, r4ml, r4d2, and rl2 fast paths all fire"
         (cdr r))))
 
-;; Locate an optional host binary on PATH or under `$HOME/bin`.
+;; Locate an optional host binary on PATH or under a vetted `$HOME/bin`, or "".
 (def- find-host-bin ((name str)) -> str (!io !fs-ro !exec)
-  (let* ((p0 (sh/which name)) (home (sh/getenv "HOME"))
-         (p1 (if (stringp home) (join-path home (cat "bin/" name)) "")))
-    (if (and (stringp p0) (fx> (len p0) 0)) p0 p1)))
+  (let ((p0 (sh/which name)))
+    (if (and (stringp p0) (fx> (len p0) 0))
+      p0
+      (let ((p1 (safe-home-exe (list (cat "bin/" name))))) (if (null p1) "" p1)))))
 
 ;; Run the recursive leaf differential on every available backend.
 (def- check-rec-leaf (alien comp dir) -> i64 (!io !fs !exec)

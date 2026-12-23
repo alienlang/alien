@@ -7,36 +7,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty (name fallback) !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Combine stdout and stderr from an sh command result vector.
-(def combined-out (res)
-  (cat (at res 1) (at res 2)))
-
-;; Fresh (pass fail skip) counter triple threaded through every check group.
-(def mk-stats ()
-  (vec 0 0 0))
-
-;; Record one named check as [PASS] or [FAIL], returning the updated counter triple.
-(def chk (st ok label) !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
-    (progn (print (cat "[FAIL] " label)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
-
-;; Record one honest [SKIP] with the reason (a skipped check never counts as passing), returning updated counters.
-(def skip (st label why) !io
-  (progn (print (cat "[SKIP] " label ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
-
-;; Return the first absolute path among candidates that is an executable regular file, or nil.
-(def first-exec (cands) !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
-    (t (first-exec (cdr cands)))))
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (combined-out env-nonempty first-exec sh-single-quote vec3-chk vec3-new vec3-skip))
 
 ;; Locate an optional tool via an env override, PATH, then fixed absolute fallbacks.
 (def find-tool (env-name name fallbacks) (!fs-ro !exec)
@@ -44,12 +16,9 @@
          (w (sh/which name)))
     (first-exec (cons ov (cons w fallbacks)))))
 
-;; Locate ld.lld: $LLD, PATH, then any toolchain bundled under $HOME/.local/opt/*/bin (e.g. the Lean 4 toolchain).
+;; Locate ld.lld: $LLD, PATH, then any vetted toolchain bundled under $HOME/.local/opt/*/bin (e.g. Lean 4's).
 (def find-lld () (!fs-ro !exec)
-  (let* ((home (env-nonempty "HOME" "/nonexistent"))
-         (r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; exit 0; }; done; exit 1" "_" home) ""))
-         (bundled (if (fx= (at r 0) 0) (at r 1) nil)))
-    (find-tool "LLD" "ld.lld" (list bundled))))
+  (find-tool "LLD" "ld.lld" (list (safe-home-glob (list ".local/opt/*/bin/ld.lld")))))
 
 ;; Run argv and return the result vector.
 (def run (argv) !exec
@@ -253,13 +222,13 @@
 ;; Run both linked 16-arg executables under qemu-aarch64 and compare their exact stdout.
 (def live-run-checks (st qemu tdir) (!io !exec)
   (if (null qemu)
-    (skip st "AArch64 Linux live execution" "qemu-aarch64 not found")
+    (vec3-skip st "AArch64 Linux live execution" "qemu-aarch64 not found")
     (let* ((x1 (run (list "timeout" "30" qemu (pj tdir "ffi16.elf"))))
            (x2 (run (list "timeout" "30" qemu (pj tdir "ffi16lib.elf"))))
-           (st1 (chk st (and (ok-p x1) (equal (at x1 1) "1496\n656.0\n1062\n1497062656\n"))
+           (st1 (vec3-chk st (and (ok-p x1) (equal (at x1 1) "1496\n656.0\n1062\n1497062656\n"))
                      (cat "live standalone: Alien->C 16 GPR / 12 FPR / 16 mixed stack args and C->Alien reentry rc="
                           (str (at x1 0)) " out=" (s/trim (at x1 1))))))
-      (chk st1 (and (ok-p x2) (equal (at x2 1) "1496\n1062\n6560\n1497065214\n"))
+      (vec3-chk st1 (and (ok-p x2) (equal (at x2 1) "1496\n1062\n6560\n1497065214\n"))
            (cat "live --lib: C->Alien 16-arg exports + nested C->Alien->C->Alien (rt_lib_attach_tc) rc="
                 (str (at x2 0)) " out=" (s/trim (at x2 1)))))))
 
@@ -309,11 +278,11 @@
 ;; ELF structural checks on the --lib object: x18 untouched, 8-byte outbound slots, inbound caller-slot reads.
 (def elf-struct-checks (st objdump tdir) (!io !exec)
   (if (null objdump)
-    (skip st "AArch64 ELF structural checks" "llvm-objdump not found")
+    (vec3-skip st "AArch64 ELF structural checks" "llvm-objdump not found")
     (let* ((lines (s/split-lines (objdump-dr objdump (pj tdir "ffi16_lib.o"))))
            (win (win-before lines "R_AARCH64_CALL26\tc_mix16" 70 nil))
-           (st1 (chk st (fx= (count-x18 lines 0) 0) "AArch64 Linux --lib object never touches x18"))
-           (st2 (chk st1 (and (any-line2 win "sub\tsp, sp, #0x40" "")
+           (st1 (vec3-chk st (fx= (count-x18 lines 0) 0) "AArch64 Linux --lib object never touches x18"))
+           (st2 (vec3-chk st1 (and (any-line2 win "sub\tsp, sp, #0x40" "")
                               (or (any-store-at win (list "stp\tx") "[sp]")
                                   (and (any-store-at win (list "str\tx" "stur\tx") "[sp]")
                                        (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x8]")))
@@ -322,31 +291,31 @@
                                   (and (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x18]")
                                        (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x20]"))))
                      "Linux AAPCS64 c_mix16 overflow args use 8-byte x slots [sp+0,8,16,24,32] in one 64B frame")))
-      (chk st2 (mix16-inbound-ok objdump (pj tdir "ffi16_lib.o") "al_mix16" '(0 8 16 24 32))
+      (vec3-chk st2 (mix16-inbound-ok objdump (pj tdir "ffi16_lib.o") "al_mix16" '(0 8 16 24 32))
            "Linux AAPCS64 export-c al_mix16 reads inbound stack args from caller slots [entry_sp+0..32]"))))
 
 ;; Build, link and run the standalone + --lib 16-arg programs under qemu-aarch64, plus ELF structural checks.
 (def run-live-linux-group (st tools alien tdir) (!io !fs !exec !try)
   (let ((clang (get tools "clang")) (lld (get tools "lld")))
     (cond
-      ((null clang) (skip st "AArch64 Linux live FFI v2 E2E" "clang not found"))
-      ((null lld) (skip st "AArch64 Linux live FFI v2 E2E" "ld.lld not found"))
+      ((null clang) (vec3-skip st "AArch64 Linux live FFI v2 E2E" "clang not found"))
+      ((null lld) (vec3-skip st "AArch64 Linux live FFI v2 E2E" "ld.lld not found"))
       (t
-       (let* ((st1 (chk st (build-harness clang tdir) "clang --target=aarch64-linux-gnu builds freestanding harness objects"))
+       (let* ((st1 (vec3-chk st (build-harness clang tdir) "clang --target=aarch64-linux-gnu builds freestanding harness objects"))
               (_w5 (write-file (pj tdir "ffi16.aln") (ffi16-aln-standalone)))
               (_w6 (write-file (pj tdir "ffi16lib.aln") (ffi16-aln-lib)))
               (ra (run (list alien "--target" "aarch64-linux" "--out-obj" (pj tdir "ffi16_al.o") "--file" (pj tdir "ffi16.aln"))))
               (rl (run (list alien "--target" "aarch64-linux" "--lib" "--out-obj" (pj tdir "ffi16_lib.o") "--file" (pj tdir "ffi16lib.aln"))))
               (cout (cat (combined-out ra) (combined-out rl))))
          (if (not (and (ok-p ra) (ok-p rl)))
-           (chk st1 nil (cat "alien --target aarch64-linux 16-arg --out-obj (standalone + --lib): " (s/trim cout)))
-           (let* ((st2 (chk st1 (and (ok-p ra) (ok-p rl))
+           (vec3-chk st1 nil (cat "alien --target aarch64-linux 16-arg --out-obj (standalone + --lib): " (s/trim cout)))
+           (let* ((st2 (vec3-chk st1 (and (ok-p ra) (ok-p rl))
                             (cat "alien --target aarch64-linux 16-arg --out-obj (standalone + --lib)"
                                  (if (and (ok-p ra) (ok-p rl)) "" (cat ": " (s/trim cout))))))
                   (l1 (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "ffi16_c.o") (pj tdir "ffi16_al.o")) (pj tdir "ffi16.elf")))
                   (l2 (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "ffi16_c.o") (pj tdir "host_lib.o") (pj tdir "ffi16_lib.o"))
                         (pj tdir "ffi16lib.elf")))
-                  (st3 (chk st2 (and (ok-p l1) (ok-p l2))
+                  (st3 (vec3-chk st2 (and (ok-p l1) (ok-p l2))
                             (cat "ld.lld links Alien AArch64 objects with C peers"
                                  (if (and (ok-p l1) (ok-p l2)) "" (cat ": " (s/trim (cat (combined-out l1) (combined-out l2))))))))
                   (st4 (live-run-checks st3 (get tools "qemu") tdir)))
@@ -360,14 +329,14 @@
 (def callback-live (st tools tdir) (!io !fs !exec !try)
   (let ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")))
     (cond
-      ((or (null clang) (null lld)) (skip st "ffi-callback live run" "clang or ld.lld not found"))
-      ((null qemu) (skip st "ffi-callback live run" "qemu-aarch64 not found"))
+      ((or (null clang) (null lld)) (vec3-skip st "ffi-callback live run" "clang or ld.lld not found"))
+      ((null qemu) (vec3-skip st "ffi-callback live run" "qemu-aarch64 not found"))
       (t
        (let* ((_w2 (write-file (pj tdir "cb.c") (cb-c-src)))
               (_c (cc-a64 clang (pj tdir "cb.c") (pj tdir "cb_c.o")))
               (l (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "cb_c.o") (pj tdir "cb_al.o")) (pj tdir "cb.elf")))
               (x (if (ok-p l) (run (list "timeout" "30" qemu (pj tdir "cb.elf"))) (vec 1 "" (combined-out l)))))
-         (chk st (and (ok-p x) (equal (at x 1) "650009\n"))
+         (vec3-chk st (and (ok-p x) (equal (at x 1) "650009\n"))
               (cat "live ffi-callback: C invokes 12-arg (stack-spilled) and 1-arg Alien thunks via c-fn pointers out="
                    (s/trim (combined-out x)))))))))
 
@@ -378,13 +347,13 @@
          (r (run (list alien "--target" "aarch64-linux" "--out-obj" (pj tdir "cb_al.o") "--file" (pj tdir "cb.aln"))))
          (out (combined-out r)))
     (cond
-      ((not (ok-p r)) (chk st nil (cat "alien compiles ffi-callback program: " (s/trim out))))
+      ((not (ok-p r)) (vec3-chk st nil (cat "alien compiles ffi-callback program: " (s/trim out))))
       (t
-       (let* ((st1 (chk st t "alien compiles ffi-callback program for aarch64-linux"))
+       (let* ((st1 (vec3-chk st t "alien compiles ffi-callback program for aarch64-linux"))
               (st2 (if (null nm)
-                     (skip st1 "ffi-callback thunks are internal-linkage symbols" "llvm-nm not found")
+                     (vec3-skip st1 "ffi-callback thunks are internal-linkage symbols" "llvm-nm not found")
                      (let ((syms (at (run (list nm (pj tdir "cb_al.o"))) 1)))
-                       (chk st1 (and (s/contains syms " t __alien_cb_0_") (not (s/contains syms " T __alien_cb_")))
+                       (vec3-chk st1 (and (s/contains syms " t __alien_cb_0_") (not (s/contains syms " T __alien_cb_")))
                             "ffi-callback thunks are static internal-linkage __alien_cb_<N>_<fn> symbols")))))
          (callback-live st2 tools tdir))))))
 
@@ -412,20 +381,20 @@
   (let* ((lines (s/split-lines dis))
          (win (win-before lines "ARM64_RELOC_BRANCH26\t_c_mix16" 70 nil))
          (bad (bad-macho-relocs lines nil))
-         (st1 (chk st (equal (head-hex o 4) "cffaedfe") (cat tgt " object is 64-bit Mach-O")))
-         (st2 (chk st1 (null bad) (cat tgt " uses only ARM64_RELOC_{BRANCH26,PAGE21,PAGEOFF12,ADDEND,UNSIGNED,GOT_LOAD_*}"
+         (st1 (vec3-chk st (equal (head-hex o 4) "cffaedfe") (cat tgt " object is 64-bit Mach-O")))
+         (st2 (vec3-chk st1 (null bad) (cat tgt " uses only ARM64_RELOC_{BRANCH26,PAGE21,PAGEOFF12,ADDEND,UNSIGNED,GOT_LOAD_*}"
                                        (if (null bad) "" (cat " (got " (string-join bad ",") ")")))))
-         (st3 (chk st2 (s/contains dis "ARM64_RELOC_BRANCH26\t_c_mix16") (cat tgt " extern-c call uses ARM64_RELOC_BRANCH26 _c_mix16")))
-         (st4 (chk st3 (not (has-svc-p dis)) (cat tgt " object contains zero svc instructions")))
-         (st5 (chk st4 (fx= (count-x18 lines 0) 0) (cat tgt " object never touches x18 (Apple platform register)")))
-         (st6 (chk st5 (and (any-line2 win "sub\tsp, sp, #0x30" "")
+         (st3 (vec3-chk st2 (s/contains dis "ARM64_RELOC_BRANCH26\t_c_mix16") (cat tgt " extern-c call uses ARM64_RELOC_BRANCH26 _c_mix16")))
+         (st4 (vec3-chk st3 (not (has-svc-p dis)) (cat tgt " object contains zero svc instructions")))
+         (st5 (vec3-chk st4 (fx= (count-x18 lines 0) 0) (cat tgt " object never touches x18 (Apple platform register)")))
+         (st6 (vec3-chk st5 (and (any-line2 win "sub\tsp, sp, #0x30" "")
                             (any-store-at win (list "str\tw" "stur\tw") "[sp]")
                             (any-store-at win (list "strb\tw" "sturb\tw") "[sp, #0x4]")
                             (any-store-at win (list "str\tw" "stur\tw") "[sp, #0x8]")
                             (any-store-at win (list "str\tw" "stur\tw") "[sp, #0xc]")
                             (any-store-at win (list "str\tx" "stur\tx") "[sp, #0x10]"))
                    (cat tgt " c_mix16 fixed overflow args packed: w@0 b@4 w@8 w@12 x@16 in one 48B frame"))))
-    (chk st6 (mix16-inbound-ok objdump o "_al_mix16" '(0 4 8 12 16))
+    (vec3-chk st6 (mix16-inbound-ok objdump o "_al_mix16" '(0 4 8 12 16))
          (cat tgt " export-c al_mix16 reads packed inbound stack args at natural alignment"))))
 
 ;; Compile the 16-arg --lib program for one Apple target and run the structural checks.
@@ -433,14 +402,14 @@
   (let* ((o (pj tdir (cat "ffi16_" (tgt-stem tgt) ".o")))
          (r (run (list alien "--target" tgt "--lib" "--out-obj" o "--file" (pj tdir "ffi16lib.aln")))))
     (cond
-      ((not (ok-p r)) (chk st nil (cat tgt " --lib --out-obj 16-arg program: " (s/trim (combined-out r)))))
+      ((not (ok-p r)) (vec3-chk st nil (cat tgt " --lib --out-obj 16-arg program: " (s/trim (combined-out r)))))
       (t (apple-dis-checks st objdump tgt o (objdump-dr objdump o))))))
 
 ;; Run the Apple Mach-O checks for darwin, ios and ios-sim (needs llvm-objdump).
 (def run-apple-group (st tools alien tdir) (!io !fs !exec !try)
   (let ((objdump (get tools "objdump")))
     (if (null objdump)
-      (skip st "Apple Mach-O arm64 structural checks" "llvm-objdump not found")
+      (vec3-skip st "Apple Mach-O arm64 structural checks" "llvm-objdump not found")
       (let* ((_w (write-file (pj tdir "ffi16lib.aln") (ffi16-aln-lib)))
              (st1 (check-apple-target st objdump alien tdir "aarch64-apple-darwin"))
              (st2 (check-apple-target st1 objdump alien tdir "aarch64-apple-ios")))
@@ -490,14 +459,14 @@
     ((equal mode "lib") st)
     (t
      (let* ((hdr (slurp h))
-            (st1 (chk st (and (s/contains hdr "w5_add2") (s/contains hdr "alien_lib_init")) (cat label " writes the C99 header")))
+            (st1 (vec3-chk st (and (s/contains hdr "w5_add2") (s/contains hdr "alien_lib_init")) (cat label " writes the C99 header")))
             (st2 (if (null clang)
-                   (skip st1 (cat label " header clang check") "clang not found")
-                   (chk st1 (ok-p (run (list clang "-x" "c" "-std=c99" "-Wall" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" h)))
+                   (vec3-skip st1 (cat label " header clang check") "clang not found")
+                   (vec3-chk st1 (ok-p (run (list clang "-x" "c" "-std=c99" "-Wall" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" h)))
                         (cat label " header passes clang -std=c99 -Wstrict-prototypes -Werror")))))
        (if (equal mode "modulemap")
          (let ((mmt (slurp mm)))
-           (chk st2 (and (s/contains mmt "module ") (s/contains mmt (cat "header \"" stem ".h\"")) (s/contains mmt "export *"))
+           (vec3-chk st2 (and (s/contains mmt "module ") (s/contains mmt (cat "header \"" stem ".h\"")) (s/contains mmt "export *"))
                 (cat label " writes a module.modulemap naming the header")))
          st2)))))
 
@@ -512,8 +481,8 @@
          (out (combined-out r))
          (label (cat tgt " --out-obj" (if (null extra) "" (cat " " (string-join extra " "))))))
     (cond
-      ((not (ok-p r)) (chk st nil (cat label ": " (s/trim out))))
-      (t (matrix-side-checks (chk st (obj-magic-ok o tgt) (cat label " produces a valid object")) clang mode label stem h mm)))))
+      ((not (ok-p r)) (vec3-chk st nil (cat label ": " (s/trim out))))
+      (t (matrix-side-checks (vec3-chk st (obj-magic-ok o tgt) (cat label " produces a valid object")) clang mode label stem h mm)))))
 
 ;; Run all 4 modes for every target in tgts.
 (def matrix-loop (st clang alien tdir src tgts) (!io !fs !exec !try)
@@ -533,20 +502,20 @@
          (tc (pj tdir "mm_use.c"))
          (cache (pj tdir "mcache")))
     (cond
-      ((null clang) (skip st "clang -fmodules accepts emitted module.modulemap" "clang not found"))
-      ((not (sh/file-p mm)) (skip st "clang -fmodules accepts emitted module.modulemap" "no modulemap produced"))
+      ((null clang) (vec3-skip st "clang -fmodules accepts emitted module.modulemap" "clang not found"))
+      ((not (sh/file-p mm)) (vec3-skip st "clang -fmodules accepts emitted module.modulemap" "no modulemap produced"))
       (t
        (let* ((_w (write-file tc (cat "#include \"" stem ".h\"\nint64_t use_it(void){return w5_add2(1, 2);}\n")))
               (r (run (list clang "-x" "c" "-fmodules" (cat "-fmodules-cache-path=" cache) (cat "-fmodule-map-file=" mm)
                             (cat "-I" tdir) "-fsyntax-only" tc)))
               (pcm (run (list "/bin/sh" "-c" "find \"$1\" -name 'aarch64_apple_ios_modulemap-*.pcm' | grep -q ." "_" cache))))
-         (chk st (and (ok-p r) (ok-p pcm))
+         (vec3-chk st (and (ok-p r) (ok-p pcm))
               (cat "clang -fmodules builds the module from the emitted modulemap" (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))))))
 
 ;; R4 #3: a modulemap path containing ".." (relative to the compiler cwd) still references the header correctly.
 (def modulemap-dotdot-check (st clang alien tdir) (!io !fs !exec !try)
   (if (null clang)
-    (skip st "clang -fmodules accepts a ../ modulemap path" "clang not found")
+    (vec3-skip st "clang -fmodules accepts a ../ modulemap path" "clang not found")
     (let* ((wd (pj tdir "mmw"))
            (_m1 (sh/mkdir-p (pj wd "inc")))
            (_m2 (sh/mkdir-p (pj tdir "mmm")))
@@ -561,7 +530,7 @@
                            (cat "-fmodule-map-file=" (pj tdir "mmm/module.modulemap")) (cat "-I" (pj wd "inc")) "-fsyntax-only" (pj tdir "mm_dd.c")))
                 r))
            (pcm (run (list "/bin/sh" "-c" "find \"$1\" -name 'Foo-*.pcm' | grep -q ." "_" cache))))
-      (chk st (and (ok-p r) (s/contains mmt "header \"../mmw/inc/Foo.h\"") (ok-p c) (ok-p pcm))
+      (vec3-chk st (and (ok-p r) (s/contains mmt "header \"../mmw/inc/Foo.h\"") (ok-p c) (ok-p pcm))
            (cat "--emit-modulemap ../mmm/module.modulemap references ../mmw/inc/Foo.h and clang -fmodules builds it"
                 (if (and (ok-p r) (ok-p c)) "" (cat ": " (s/trim (cat (combined-out r) (combined-out c))))))))))
 
@@ -584,7 +553,7 @@
            (r (sh/exec-env env (car c) ""))
            (out (combined-out r))
            (ok (and (not (ok-p r)) (all-subs out (cdr c)))))
-      (reject-cases (chk st ok (cat "rejects: " (string-join (cdr (car c)) " ")
+      (reject-cases (vec3-chk st ok (cat "rejects: " (string-join (cdr (car c)) " ")
                                     (if ok "" (cat " (rc=" (str (at r 0)) " out=" (s/trim out) ")"))))
                     env (cdr cases)))))
 
@@ -630,27 +599,23 @@
                 (reject-cases st1 env
                   (list (cons (list alien "--target" "aarch64-linux-android" "--link-shared" (pj tdir "libx.so") "--file" src)
                               (list "requires Android NDK clang 'aarch64-linux-android26-clang'" "exact command:" "'-shared'" "'-llog'"))))
-                (skip st1 "Android --link-shared missing-NDK diagnostic" "aarch64-linux-android26-clang is installed")))
+                (vec3-skip st1 "Android --link-shared missing-NDK diagnostic" "aarch64-linux-android26-clang is installed")))
          (st3 (if (null (sh/which "x86_64-linux-android28-clang"))
                 (reject-cases st2 env
                   (list (cons (list alien "--target" "x86-64-linux-android" "--android-api" "28" "--link-exe" (pj tdir "x") "--file" src)
                               (list "requires Android NDK clang 'x86_64-linux-android28-clang'" "exact command:"))))
-                (skip st2 "Android x86-64 --link-exe missing-NDK diagnostic" "x86_64-linux-android28-clang is installed"))))
+                (vec3-skip st2 "Android x86-64 --link-exe missing-NDK diagnostic" "x86_64-linux-android28-clang is installed"))))
     (if (and (null (sh/which "lld-link")) (null (sh/which "link.exe")))
       (reject-cases st3 env
         (list (cons (list alien "--target" "x86-64-pc-windows-msvc" "--link-shared" (pj tdir "x.dll") "--file" src)
                     (list "requires lld-link or link.exe" "'/dll'" "'kernel32.lib'" "'ws2_32.lib'" "'bcrypt.lib'"))
               (cons (list alien "--target" "x86-64-windows" "--link-exe" (pj tdir "x.exe") "--file" src)
                     (list "requires lld-link or link.exe" "'/subsystem:console'" "'kernel32.lib'"))))
-      (skip st3 "Windows link missing-linker diagnostic" "lld-link/link.exe is installed"))))
+      (vec3-skip st3 "Windows link missing-linker diagnostic" "lld-link/link.exe is installed"))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 6: alias normalization + flag forwarding through a logging stub compiler, and --help coverage.
 ;; ------------------------------------------------------------------------------------------------
-
-;; Quote a string for safe single-quoted POSIX shell interpolation.
-(def sh-single-quote (val)
-  (cat "'" (s/replace-all val "'" "'\"'\"'") "'"))
 
 ;; Write a stub compiler that logs argv one per line and writes a dummy object at --out-obj.
 (def write-stub-compiler (stub-path log-path) (!fs !exec)
@@ -676,7 +641,7 @@
     (let* ((pr (car pairs))
            (r (run (list alien "--compiler" stub "--target" (car pr) "--lib" "--out-obj" o "--file" src)))
            (lines (if (ok-p r) (s/split-lines (slurp log)) nil)))
-      (alias-loop (chk st (and (ok-p r) (has-kv-lines lines "--target" (cdr pr)))
+      (alias-loop (vec3-chk st (and (ok-p r) (has-kv-lines lines "--target" (cdr pr)))
                        (cat "--target " (car pr) " forwards canonical " (cdr pr)))
                   alien stub log src o (cdr pairs)))))
 
@@ -701,15 +666,15 @@
          (r (run (list alien "--compiler" stub "--target" "aarch64-apple-ios" "--out-obj" o "--emit-header" (pj tdir "f.h")
                        "--emit-modulemap" (pj tdir "f.modulemap") "--file" src)))
          (lines (if (ok-p r) (s/split-lines (slurp log)) nil))
-         (st2 (chk st1 (and (ok-p r) (has-kv-lines lines "--emit-modulemap" (pj tdir "f.modulemap"))
+         (st2 (vec3-chk st1 (and (ok-p r) (has-kv-lines lines "--emit-modulemap" (pj tdir "f.modulemap"))
                             (has-kv-lines lines "--emit-header" (pj tdir "f.h")) (s/contains (slurp log) "--lib\n"))
                    "--emit-modulemap/--emit-header forwarded and iOS implies --lib"))
          (h (run (list alien "--help")))
          (ho (at h 1))
          (em-dash (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))
-         (st3 (chk st2 (and (ok-p h) (all-subs ho (append (all-targets) (list "--emit-modulemap" "--android-api" "lld-link" "kernel32.lib" ".wasm"))))
+         (st3 (vec3-chk st2 (and (ok-p h) (all-subs ho (append (all-targets) (list "--emit-modulemap" "--android-api" "lld-link" "kernel32.lib" ".wasm"))))
                    "--help documents all 10 targets, --emit-modulemap, --android-api, Windows/wasm32 link guidance")))
-    (chk st3 (not (s/contains ho em-dash)) "--help contains zero em dashes")))
+    (vec3-chk st3 (not (s/contains ho em-dash)) "--help contains zero em dashes")))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 7: Android NDK link path exercised through a clang + ld.lld NDK shim.
@@ -737,7 +702,7 @@
 (def run-ndk-shim-group (st tools alien tdir) (!io !fs !exec !try)
   (let ((clang (get tools "clang")) (lld (get tools "lld")) (readobj (get tools "readobj")))
     (if (or (null clang) (null lld))
-      (skip st "Android --link-shared via NDK clang shim" "clang or ld.lld not found")
+      (vec3-skip st "Android --link-shared via NDK clang shim" "clang or ld.lld not found")
       (let* ((ndk (pj tdir "ndk"))
              (log (pj tdir "ndk_argv.log"))
              (shim (write-ndk-shim ndk clang lld log))
@@ -745,19 +710,19 @@
              (r (sh/exec-env (list (cons "ANDROID_NDK_HOME" ndk))
                   (list alien "--target" "aarch64-linux-android" "--link-shared" so "--file" (pj tdir "w5.aln")) ""))
              (largs (s/split-lines (slurp log)))
-             (st1 (chk st (and (ok-p r) (s/contains (at r 2) (cat "xa_cli: link: '" shim "' '-shared'")))
+             (st1 (vec3-chk st (and (ok-p r) (s/contains (at r 2) (cat "xa_cli: link: '" shim "' '-shared'")))
                        (cat "Android --link-shared prints and runs the exact NDK clang command"
                             (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
-             (st2 (chk st1 (and (equal (car largs) "-shared") (fx= (len largs) 11)
+             (st2 (vec3-chk st1 (and (equal (car largs) "-shared") (fx= (len largs) 11)
                                 (equal (reverse (cdr (reverse (cdr (cdr largs))))) (android-hardened-link-tail "libw5_android.so"))
                                 (not (s/contains (slurp log) "-pthread")))
                        "Android NDK link argv is -shared <obj> -Xlinker -soname -Xlinker <so> -Wl,-z,noexecstack -Wl,-z,text -llog -o <out> (no -pthread)"))
-             (st3 (chk st2 (and (fx= (file-u16 so 16) 3) (fx= (file-u16 so 18) 183)) "Android link output is an AArch64 ELF ET_DYN shared object")))
+             (st3 (vec3-chk st2 (and (fx= (file-u16 so 16) 3) (fx= (file-u16 so 18) 183)) "Android link output is an AArch64 ELF ET_DYN shared object")))
         (if (null readobj)
-          (skip (skip st3 "Android .so has no TEXTREL" "llvm-readobj not found") "Android .so DT_SONAME" "llvm-readobj not found")
+          (vec3-skip (vec3-skip st3 "Android .so has no TEXTREL" "llvm-readobj not found") "Android .so DT_SONAME" "llvm-readobj not found")
           (let* ((dyn (at (run (list readobj "--dynamic-table" so)) 1))
-                 (st4 (chk st3 (not (s/contains dyn "TEXTREL")) "Android .so has no TEXTREL dynamic entry")))
-            (chk st4 (and (s/contains dyn "SONAME") (s/contains dyn "[libw5_android.so]")) "Android .so DT_SONAME is the --link-shared file name")))))))
+                 (st4 (vec3-chk st3 (not (s/contains dyn "TEXTREL")) "Android .so has no TEXTREL dynamic entry")))
+            (vec3-chk st4 (and (s/contains dyn "SONAME") (s/contains dyn "[libw5_android.so]")) "Android .so DT_SONAME is the --link-shared file name")))))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 8: tools/scripts/build-xcframework.aln (3 Apple slices + deterministic plan when xcodebuild is absent).
@@ -769,8 +734,8 @@
          (runner (pj bin-dir "alien-run"))
          (ar (or (sh/which "llvm-ar") (if (sh/exec-p "/opt/llvm/bin/llvm-ar") "/opt/llvm/bin/llvm-ar" nil))))
     (cond
-      ((not (sh/file-p script)) (skip st "build-xcframework.aln" "run from the repository root (script not found)"))
-      ((and (null ar) (null (sh/which "libtool"))) (skip st "build-xcframework.aln" "llvm-ar not found"))
+      ((not (sh/file-p script)) (vec3-skip st "build-xcframework.aln" "run from the repository root (script not found)"))
+      ((and (null ar) (null (sh/which "libtool"))) (vec3-skip st "build-xcframework.aln" "llvm-ar not found"))
       (t
        (let* ((out (pj tdir "xcf"))
               (argv (list runner "--lib-dir" "lib" script "--file" (pj tdir "w5.aln") "--name" "W5Demo" "--out" out "--minos-ios" "14.0"))
@@ -779,18 +744,18 @@
               (r2 (run argv))
               (plan2 (slurp (pj out "xcframework-plan.json")))
               (has-xb (not (null (sh/which "xcodebuild"))))
-              (st1 (chk st (and (ok-p r1) (sh/file-p (pj out "slices/macos-arm64/libW5Demo.a"))
+              (st1 (vec3-chk st (and (ok-p r1) (sh/file-p (pj out "slices/macos-arm64/libW5Demo.a"))
                                 (sh/file-p (pj out "slices/ios-arm64/Headers/W5Demo.h"))
                                 (sh/file-p (pj out "slices/ios-arm64-simulator/Headers/module.modulemap")))
                         (cat "build-xcframework builds .a + .h + module.modulemap for darwin/ios/ios-sim"
                              (if (ok-p r1) "" (cat ": " (s/trim (combined-out r1)))))))
-              (st2 (chk st1 (and (all-subs plan1 (list "\"aarch64-apple-darwin\"" "\"aarch64-apple-ios\"" "\"aarch64-apple-ios-sim\""
+              (st2 (vec3-chk st1 (and (all-subs plan1 (list "\"aarch64-apple-darwin\"" "\"aarch64-apple-ios\"" "\"aarch64-apple-ios-sim\""
                                                      "\"-create-xcframework\"" "\"W5Demo.xcframework\""))
                                  (fx> (len plan1) 0) (equal plan1 plan2))
                         "build-xcframework writes a deterministic plan with the exact xcodebuild argv")))
          (if has-xb
-           (chk st2 (sh/dir-p (pj out "W5Demo.xcframework")) "xcodebuild -create-xcframework produced W5Demo.xcframework")
-           (chk st2 (s/contains (at r1 1) "[SKIP] xcodebuild not found") "build-xcframework reports [SKIP] xcodebuild not found")))))))
+           (vec3-chk st2 (sh/dir-p (pj out "W5Demo.xcframework")) "xcodebuild -create-xcframework produced W5Demo.xcframework")
+           (vec3-chk st2 (s/contains (at r1 1) "[SKIP] xcodebuild not found") "build-xcframework reports [SKIP] xcodebuild not found")))))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 8b: Linux-portable SwiftPM package generation for the ExactMarkdown C export.
@@ -802,7 +767,7 @@
     st
     (let* ((case (car cases))
            (r (run (append argv (cdr case))))
-           (next (chk st (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "error: " (car case)))
+           (next (vec3-chk st (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "error: " (car case)))
                               (not (sh/exists-p out)) (not (sh/exists-p pkg)))
                      (cat "SwiftPM rejects " (str (cdr case)) " before emitting artifacts"))))
       (check-swift-package-rejections next argv out pkg (cdr cases)))))
@@ -823,31 +788,31 @@
          (header (slurp (pj headers "ExactMarkdown.h")))
          (modulemap (slurp (pj headers "module.modulemap")))
          (plist (slurp (pj out "xcframework-preview/Info.plist")))
-         (st1 (chk st (and (ok-p r) (s/contains (at r 1) "--dry-run requested")
+         (st1 (vec3-chk st (and (ok-p r) (s/contains (at r 1) "--dry-run requested")
                             (not (sh/dir-p (pj pkg "ExactMarkdown.xcframework"))))
                    (cat "ExactMarkdown SwiftPM dry-run never calls xcodebuild"
                         (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
-         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(\"15.1\"), .iOS(\"18.2\")"
+         (st2 (vec3-chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(\"15.1\"), .iOS(\"18.2\")"
                                                ".binaryTarget(name: \"ExactMarkdown\", path: \"ExactMarkdown.xcframework\")"
                                                ".target(name: \"ExactMarkdownKitSwift\", dependencies: [\"ExactMarkdown\"])"
                                                ".testTarget(name: \"ExactMarkdownKitSwiftTests\", dependencies: [\"ExactMarkdownKitSwift\"])"))
                    "SwiftPM manifest declares macOS 15.1 and iOS 18.2 and the binary, wrapper and test targets"))
-         (st3 (chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
+         (st3 (vec3-chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
                                                     "exact_alien_lib_shutdown()" "exact_alien_lib_thread_detach()" "exact_alien_last_error()"))
                              (all-subs header (list "exact_alien_lib_init(void)" "exact_md_style_wire(")))
                    "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export"))
-         (st4 (chk st3 (and (all-subs suite (list "import ExactMarkdownKitSwift"
+         (st4 (vec3-chk st3 (and (all-subs suite (list "import ExactMarkdownKitSwift"
                                                  "XCTAssertGreaterThan(ExactMarkdownKitRuntime.abiVersion, 0)"
                                                  "ExactMarkdownKitRuntime.initialize() == 0"
                                                  "XCTAssertNil(ExactMarkdownKitRuntime.lastError())"
                                                  "XCTAssertEqual(ExactMarkdownKitRuntime.detachCurrentThread(), 0)"))
                              (not (s/contains suite "ExactMarkdownKitRuntime.shutdown(")))
                    "SwiftPM lifecycle test leaves the runtime usable by other XCTest cases"))
-         (st5 (chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
+         (st5 (vec3-chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
                              (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
                    "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview"))
          (plan (slurp (pj out "xcframework-plan.json")))
-         (st6 (chk st5 (and (all-subs plan (list "\"output\":\"../swift_exact/ExactMarkdown.xcframework\""
+         (st6 (vec3-chk st5 (and (all-subs plan (list "\"output\":\"../swift_exact/ExactMarkdown.xcframework\""
                                                 "\"-output\",\"../swift_exact/ExactMarkdown.xcframework\""))
                              (not (s/contains plan pkg)))
                    "SwiftPM plan names a package outside --out by a portable relative path"))
@@ -855,7 +820,7 @@
          (r-same (run (append argv (list "--name" "ExactMarkdown" "--out" same-out "--emit-swift-package" same-out
                                          "--minos-macos" "15.1" "--minos-ios" "18.2"))))
          (plan-same (slurp (pj same-out "xcframework-plan.json")))
-         (st7 (chk st6 (and (ok-p r-same) (all-subs plan-same (list "\"output\":\"ExactMarkdown.xcframework\"")))
+         (st7 (vec3-chk st6 (and (ok-p r-same) (all-subs plan-same (list "\"output\":\"ExactMarkdown.xcframework\"")))
                    (cat "SwiftPM plan names a package equal to --out without a path prefix"
                         (if (ok-p r-same) "" (cat ": " (s/trim (combined-out r-same)))))))
          (bad-out (pj tdir "xcf_invalid"))
@@ -935,8 +900,8 @@
 (def sa-tc-a64-live (st tools alien tdir) (!io !fs !exec !try)
   (let ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")))
     (cond
-      ((or (null clang) (null lld)) (skip st "AArch64 standalone TC anchor live run" "clang or ld.lld not found"))
-      ((null qemu) (skip st "AArch64 standalone TC anchor live run" "qemu-aarch64 not found"))
+      ((or (null clang) (null lld)) (vec3-skip st "AArch64 standalone TC anchor live run" "clang or ld.lld not found"))
+      ((null qemu) (vec3-skip st "AArch64 standalone TC anchor live run" "qemu-aarch64 not found"))
       (t
        (let* ((_w1 (write-file (pj tdir "satc.aln") (sa-tc-aln-src)))
               (_w2 (write-file (pj tdir "satc_a64.c") (sa-tc-c-a64)))
@@ -948,7 +913,7 @@
               (x (if (ok-p l)
                    (run (list "/bin/sh" "-c" "ulimit -c 0; exec timeout 30 \"$0\" \"$1\"" qemu (pj tdir "satc_a64.elf")))
                    (vec 1 "" (combined-out l)))))
-         (chk st (and (ok-p x) (equal (at x 1) "8\n81\n"))
+         (vec3-chk st (and (ok-p x) (equal (at x 1) "8\n81\n"))
               (cat "aarch64-linux standalone ffi-callback + export-c with C-owned x19..x28 rc=" (str (at x 0))
                    " out=" (s/trim (s/trunc (combined-out x) 200 "...")))))))))
 
@@ -964,7 +929,7 @@
                (run (list gcc "-O2" "-no-pie" (pj tdir "satc_x64.c") (pj tdir (cat stem ".o")) "-o" (pj tdir stem) "-lpthread"))
                r1))
          (x1 (if (ok-p l1) (run (list "timeout" "30" (pj tdir stem))) (vec 1 "" (combined-out l1))))
-         (st1 (chk st (and (ok-p x1) (equal (at x1 1) "8\n81\n"))
+         (st1 (vec3-chk st (and (ok-p x1) (equal (at x1 1) "8\n81\n"))
                    (cat tgt " standalone ffi-callback + export-c with C-owned rbx/r12..r15 rc=" (str (at x1 0))
                         " out=" (s/trim (s/trunc (combined-out x1) 200 "...")))))
          (r2 (run (list alien "--target" tgt "--out-obj" (pj tdir (cat stem "_thr.o")) "--file" (pj tdir "sathr.aln"))))
@@ -972,21 +937,21 @@
                (run (list gcc "-O2" "-no-pie" (pj tdir "sathr.c") (pj tdir (cat stem "_thr.o")) "-o" (pj tdir (cat stem "_thr")) "-lpthread"))
                r2))
          (x2 (if (ok-p l2) (run (list "timeout" "30" (pj tdir (cat stem "_thr")))) (vec 1 "" (combined-out l2)))))
-    (chk st1 (and (ok-p x2) (equal (at x2 1) "1081\n"))
+    (vec3-chk st1 (and (ok-p x2) (equal (at x2 1) "1081\n"))
          (cat tgt " standalone export-c without callbacks links; a foreign-thread call fails closed (0) rc=" (str (at x2 0))
               " out=" (s/trim (s/trunc (combined-out x2) 200 "..."))))))
 
 ;; Win64 structural check: the standalone rt_lib_enter never returns the caller's r15 and range-checks rsp.
 (def sa-tc-win64-struct (st objdump alien tdir) (!io !fs !exec !try)
   (if (null objdump)
-    (skip st "Win64 standalone rt_lib_enter anchor" "llvm-objdump not found")
+    (vec3-skip st "Win64 standalone rt_lib_enter anchor" "llvm-objdump not found")
     (let* ((_w1 (write-file (pj tdir "satc.aln") (sa-tc-aln-src)))
            (o (pj tdir "satc_win.obj"))
            (r (run (list alien "--target" "x86-64-pc-windows-msvc" "--out-obj" o "--file" (pj tdir "satc.aln"))))
            (dis (if (ok-p r) (at (run (list objdump "-d" "--no-show-raw-insn" o)) 1) ""))
            (i (s/index-of dis "<rt_lib_enter>:"))
            (body (if (fx< i 0) "" (sub dis i (if (fx< (len dis) (fx+ i 900)) (len dis) (fx+ i 900))))))
-      (chk st (and (ok-p r) (fx>= i 0) (s/contains body "cmpq\t%rcx, %rsp") (not (s/contains body "%r15, %rax")))
+      (vec3-chk st (and (ok-p r) (fx>= i 0) (s/contains body "cmpq\t%rcx, %rsp") (not (s/contains body "%r15, %rax")))
            (cat "x86-64-pc-windows-msvc standalone rt_lib_enter range-checks rsp and ignores the caller r15"
                 (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))))
 
@@ -994,9 +959,9 @@
 (def run-sa-tc-group (st tools alien tdir) (!io !fs !exec !try)
   (let* ((gcc (get tools "gcc"))
          (st1 (sa-tc-a64-live st tools alien tdir))
-         (st2 (if (null gcc) (skip st1 "x86-64-linux-android standalone TC anchor live run" "gcc not found")
+         (st2 (if (null gcc) (vec3-skip st1 "x86-64-linux-android standalone TC anchor live run" "gcc not found")
                 (sa-tc-x64-live st1 gcc alien tdir "x86-64-linux-android")))
-         (st3 (if (null gcc) (skip st2 "x86-64-linux standalone export-c live run" "gcc not found")
+         (st3 (if (null gcc) (vec3-skip st2 "x86-64-linux standalone export-c live run" "gcc not found")
                 (sa-tc-x64-live st2 gcc alien tdir "x86-64-linux"))))
     (sa-tc-win64-struct st3 (get tools "objdump") alien tdir)))
 
@@ -1047,13 +1012,13 @@
 (def rest-o2-target (st tools alien tdir tgt) (!io !fs !exec !try)
   (let* ((o (pj tdir (cat "rest_o2_" (tgt-stem tgt) (obj-ext tgt))))
          (r (run (list alien "--target" tgt "-O2" "--out-obj" o "--file" (pj tdir "rest_o2.aln"))))
-         (st1 (chk st (ok-p r) (cat tgt " -O2 --out-obj compiles a 3-rest-argument &rest call"
+         (st1 (vec3-chk st (ok-p r) (cat tgt " -O2 --out-obj compiles a 3-rest-argument &rest call"
                                     (if (ok-p r) "" (cat ": " (s/trim (s/trunc (combined-out r) 300 "...")))))))
          (x (if (ok-p r) (rest-o2-exec tgt tools o tdir) (vec 1 "" ""))))
     (cond
       ((not (ok-p r)) st1)
-      ((null x) (skip st1 (cat tgt " -O2 &rest live run") "gcc / ld.lld+qemu-aarch64 / node not found"))
-      (t (chk st1 (and (ok-p x) (equal (at x 1) (rest-o2-expected)))
+      ((null x) (vec3-skip st1 (cat tgt " -O2 &rest live run") "gcc / ld.lld+qemu-aarch64 / node not found"))
+      (t (vec3-chk st1 (and (ok-p x) (equal (at x 1) (rest-o2-expected)))
               (cat tgt " -O2 &rest + BigInt program runs with the native output rc=" (str (at x 0))
                    " out=" (s/trim (s/trunc (combined-out x) 200 "..."))))))))
 
@@ -1094,7 +1059,7 @@
          (darwin-p (equal (s/trim (at (run (list "uname" "-s")) 1)) "Darwin"))
          (path-ar-p (vetted-llvm-ar-p))
          (st1 (if (or (null ar) (null nm))
-                (skip st "aarch64-apple-darwin --link-staticlib archive map" "llvm-ar or llvm-nm not found")
+                (vec3-skip st "aarch64-apple-darwin --link-staticlib archive map" "llvm-ar or llvm-nm not found")
                 (let* ((r (sh/exec-env (list (cons "LLVM_AR" ar)) (list alien "--target" "aarch64-apple-darwin" "--link-staticlib" lib "--file" src) ""))
                        (m (if (ok-p r) (at (run (list nm "--print-armap" lib)) 1) ""))
                        (path-ok (if (or (not path-ar-p) darwin-p)
@@ -1103,13 +1068,13 @@
                                          (rp (sh/exec-env (list (cons "LLVM_AR" nil)) (list alien "--target" "aarch64-apple-darwin" "--link-staticlib" plib "--file" src) ""))
                                          (mp (if (ok-p rp) (at (run (list nm "--print-armap" plib)) 1) "")))
                                     (and (ok-p rp) (s/contains mp "Archive map") (s/contains mp "_w5_add2"))))))
-                  (chk st (and (ok-p r) (s/contains m "Archive map") (s/contains m "_w5_add2") path-ok)
+                  (vec3-chk st (and (ok-p r) (s/contains m "Archive map") (s/contains m "_w5_add2") path-ok)
                        (cat "aarch64-apple-darwin --link-staticlib via llvm-ar --format=darwin has an archive map naming _w5_add2"
                             (if (ok-p r) (if path-ok "" " ($PATH llvm-ar lookup failed)") (cat ": " (s/trim (combined-out r))))))))))
     (if (or (vetted-llvm-ar-in-path-p "/usr/bin:/bin") darwin-p)
-      (skip st1 "Apple --link-staticlib missing-archiver diagnostic" "llvm-ar (or macOS ar) is installed in a vetted system dir")
+      (vec3-skip st1 "Apple --link-staticlib missing-archiver diagnostic" "llvm-ar (or macOS ar) is installed in a vetted system dir")
       (let ((r (sh/exec-env (list (cons "LLVM_AR" nil) (cons "PATH" "/usr/bin:/bin")) (list alien "--target" "aarch64-apple-ios" "--link-staticlib" (pj tdir "libw5_ios.a") "--file" src) "")))
-        (chk st1 (and (not (ok-p r)) (s/contains (combined-out r) "requires llvm-ar") (s/contains (combined-out r) "'--format=darwin'"))
+        (vec3-chk st1 (and (not (ok-p r)) (s/contains (combined-out r) "requires llvm-ar") (s/contains (combined-out r) "'--format=darwin'"))
              "aarch64-apple-ios --link-staticlib without llvm-ar fails closed with the exact llvm-ar command")))))
 
 ;; ------------------------------------------------------------------------------------------------
@@ -1125,7 +1090,7 @@
   (let* ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")) (gcc (get tools "gcc"))
          (_w0 (write-file (pj tdir "brt.aln") (bool-ret-aln-src)))
          (st1 (if (or (null clang) (null lld) (null qemu) (not (sh/file-p (pj tdir "start.o"))))
-                (skip st "aarch64-linux extern-c bool return narrowing" "clang, ld.lld or qemu-aarch64 not found")
+                (vec3-skip st "aarch64-linux extern-c bool return narrowing" "clang, ld.lld or qemu-aarch64 not found")
                 (let* ((_w1 (write-file (pj tdir "brt_a64.S")
                               ".globl c_rbool, c_rbool1\nc_rbool: mov x0, #0x100\n  ret\nc_rbool1: movz x0, #1\n  movk x0, #0x1234, lsl #32\n  ret\n"))
                        (c (cc-a64 clang (pj tdir "brt_a64.S") (pj tdir "brt_a64_s.o")))
@@ -1134,17 +1099,17 @@
                             (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "brt_a64_s.o") (pj tdir "brt_a64.o")) (pj tdir "brt_a64.elf"))
                             (vec 1 "" (cat (combined-out c) (combined-out r)))))
                        (x (if (ok-p l) (run (list "timeout" "30" qemu (pj tdir "brt_a64.elf"))) (vec 1 "" (combined-out l)))))
-                  (chk st (and (ok-p x) (equal (at x 1) "(nil t)\n"))
+                  (vec3-chk st (and (ok-p x) (equal (at x 1) "(nil t)\n"))
                        (cat "aarch64-linux extern-c bool returns x0=0x100 -> nil, x0=0x1234_00000001 -> t out=" (s/trim (combined-out x))))))))
     (if (null gcc)
-      (skip st1 "x86-64-linux extern-c bool return narrowing" "gcc not found")
+      (vec3-skip st1 "x86-64-linux extern-c bool return narrowing" "gcc not found")
       (let* ((_w1 (write-file (pj tdir "brt_x64.S")
                     (cat ".globl c_rbool, c_rbool1\nc_rbool: movl $0x100, %eax\n  ret\nc_rbool1: movabsq $0x1234567800000001, %rax\n  ret\n"
                          ".section .note.GNU-stack,\"\",@progbits\n")))
              (r (run (list alien "--target" "x86-64-linux" "--out-obj" (pj tdir "brt_x64.o") "--file" (pj tdir "brt.aln"))))
              (l (if (ok-p r) (run (list gcc "-no-pie" (pj tdir "brt_x64.S") (pj tdir "brt_x64.o") "-o" (pj tdir "brt_x64") "-lpthread")) r))
              (x (if (ok-p l) (run (list "timeout" "30" (pj tdir "brt_x64"))) (vec 1 "" (combined-out l)))))
-        (chk st1 (and (ok-p x) (equal (at x 1) "(nil t)\n"))
+        (vec3-chk st1 (and (ok-p x) (equal (at x 1) "(nil t)\n"))
              (cat "x86-64-linux extern-c bool returns eax=0x100 -> nil, rax low byte 1 -> t out=" (s/trim (combined-out x))))))))
 
 ;; ------------------------------------------------------------------------------------------------
@@ -1208,7 +1173,7 @@
                 (pj tdir (cat stem ".elf")))
               r))
          (x (if (ok-p l) (run (list "timeout" "60" (get tools "qemu") (pj tdir (cat stem ".elf")))) (vec 1 "" (combined-out l)))))
-    (chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
+    (vec3-chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
          (cat "aarch64-linux " opt " i64/u64/c-ptr BigInt round trip (INT64_MIN, UINT64_MAX, 0xDEAD000012345678) out="
               (s/trim (combined-out x))))))
 
@@ -1219,7 +1184,7 @@
          (r (run (list alien "--target" "x86-64-linux" "--lib" opt "--out-obj" obj "--file" (pj tdir "big64.aln"))))
          (l (if (ok-p r) (run (list gcc "-std=gnu11" "-O2" "-Wall" "-o" exe (pj tdir "big64_host_x64.c") obj "-lm" "-pthread")) r))
          (x (if (ok-p l) (run (list "timeout" "60" exe)) (vec 1 "" (combined-out l)))))
-    (chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
+    (vec3-chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
          (cat "x86-64-linux " opt " i64/u64/c-ptr BigInt round trip (INT64_MIN, UINT64_MAX, 0xDEAD000012345678) out="
               (s/trim (combined-out x))))))
 
@@ -1228,14 +1193,14 @@
   (let* ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")) (gcc (get tools "gcc"))
          (_w0 (write-file (pj tdir "big64.aln") (big64-aln-src)))
          (st1 (if (or (null clang) (null lld) (null qemu) (not (sh/file-p (pj tdir "start.o"))))
-                (skip st "aarch64-linux FFI v2 64-bit BigInt round trip" "clang, ld.lld or qemu-aarch64 not found")
+                (vec3-skip st "aarch64-linux FFI v2 64-bit BigInt round trip" "clang, ld.lld or qemu-aarch64 not found")
                 (let* ((_w1 (write-file (pj tdir "big64_host_a64.c") (big64-c-main nil)))
                        (c (cc-a64 clang (pj tdir "big64_host_a64.c") (pj tdir "big64_host_a64.o"))))
                   (if (not (ok-p c))
-                    (chk st nil (cat "clang builds the aarch64 BigInt FFI host: " (s/trim (combined-out c))))
+                    (vec3-chk st nil (cat "clang builds the aarch64 BigInt FFI host: " (s/trim (combined-out c))))
                     (big64-a64-case (big64-a64-case st tools alien tdir "-O1") tools alien tdir "-O2"))))))
     (if (null gcc)
-      (skip st1 "x86-64-linux FFI v2 64-bit BigInt round trip" "gcc not found")
+      (vec3-skip st1 "x86-64-linux FFI v2 64-bit BigInt round trip" "gcc not found")
       (let ((_w2 (write-file (pj tdir "big64_host_x64.c") (big64-c-main t))))
         (big64-x64-case (big64-x64-case st1 gcc alien tdir "-O1") gcc alien tdir "-O2")))))
 
@@ -1272,7 +1237,7 @@
              (_pf (print-tools tools (list "clang" "lld" "qemu" "objdump" "nm" "readobj" "gcc" "node" "llvm-ar")))
              (src (pj tdir "w5.aln"))
              (_ws (write-file src "(def add2 (a b) (+ a b))\n(export-c \"w5_add2\" add2 ((a i64) (b i64)) -> i64)\n(def xa-cli-main () !io (print (add2 1 2)) 0)\n"))
-             (s1 (run-live-linux-group (mk-stats) tools alien tdir))
+             (s1 (run-live-linux-group (vec3-new) tools alien tdir))
              (s2 (run-callback-group s1 tools alien tdir))
              (s3 (run-apple-group s2 tools alien tdir))
              (s4 (matrix-loop s3 (get tools "clang") alien tdir src (all-targets)))

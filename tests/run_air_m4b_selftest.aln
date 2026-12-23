@@ -118,6 +118,26 @@
       (cons t out-elf)
       (cons nil (cat "FAIL: compile " out-name " failed: " (fmt-res-diag res))))))
 
+;; Compiles src once per (flags out-name) spec in order, returning (t . out-paths) or the first compile failure.
+(def- compile-each (ctx src specs acc) !exec
+  (if (null specs)
+    (cons t (reverse acc))
+    (let ((c (compile-alien ctx (car (car specs)) src (cadr (car specs)))))
+      (if (car c) (compile-each ctx src (cdr specs) (cons (cdr c) acc)) c))))
+
+;; Compiles src to w/<stem>.x64 (default target) and w/<stem>.a64 (aarch64-linux), returning (t . (x64-path a64-path))
+;; or the first compile failure.
+(def- compile-x64-a64 (ctx src stem) !exec
+  (compile-each ctx src (list (list nil (cat stem ".x64")) (list (list "--target" "aarch64-linux") (cat stem ".a64"))) nil))
+
+;; Compiles src with flags1 -> out1 and flags2 -> out2, then runs both binaries with run-args via run-ok (labels
+;; label1 and label2); returns (t . (res1 res2)) holding both #(rc out err) results, or the first failure.
+(def- compile-run-two (ctx src flags1 out1 label1 flags2 out2 label2 run-args) !exec
+  (let* ((cs (compile-each ctx src (list (list flags1 out1) (list flags2 out2)) nil))
+         (r1 (if (car cs) (run-ok label1 (cons (nth 0 (cdr cs)) run-args)) cs))
+         (r2 (if (car r1) (run-ok label2 (cons (nth 1 (cdr cs)) run-args)) r1)))
+    (if (car r2) (cons t (list (cdr r1) (cdr r2))) r2)))
+
 ;; Runs argv expecting exit code 0, returning (t . res-vec) or (nil . err-msg).
 (def- run-ok (label argv) !exec
   (let ((res (sh/exec-cmd argv "")))
@@ -136,68 +156,67 @@
 ;; Compiles srcfile on x86-64 -O1, x86-64 -O2, and aarch64-linux, runs them with run-args, and checks rc=0 + exact
 ;; stdout parity against the -O1 output.
 (def- diff-file-dual (ctx name srcfile run-args) (!io !exec)
-  (let ((c-elf (compile-alien ctx (list "--lib-dir" "lib") srcfile (cat name ".x64"))))
-    (if (not (car c-elf))
-      (list nil (cdr c-elf))
-      (let ((c-x64 (compile-alien ctx (list "--lib-dir" "lib" "-O2") srcfile (cat name ".o2"))))
-        (if (not (car c-x64))
-          (list nil (cdr c-x64))
-          (let ((c-a64 (compile-alien ctx (list "--lib-dir" "lib" "--target" "aarch64-linux") srcfile (cat name ".a64"))))
-            (if (not (car c-a64))
-              (list nil (cdr c-a64))
-              (let* ((r-elf (sh/exec-cmd (cons (cdr c-elf) run-args) ""))
-                     (r-x64 (sh/exec-cmd (cons (cdr c-x64) run-args) ""))
-                     (elf-rc (at r-elf 0))
-                     (elf-out (at r-elf 1))
-                     (x64-rc (at r-x64 0))
-                     (x64-out (at r-x64 1)))
-                (cond
-                  ((not (fx= elf-rc 0))
-                   (list nil (cat "FAIL: " name " -O1 exited non-zero (rc=" (str elf-rc) ")\n  out: " elf-out "\n  err: " (at r-elf 2))))
-                  ((or (not (fx= elf-rc x64-rc)) (not (equal elf-out x64-out)))
-                   (list nil (cat "FAIL: " name " -O2 mismatch (o1_rc=" (str elf-rc) " o2_rc=" (str x64-rc) ")\n  o1: " elf-out " | err: " (at r-elf 2) "\n  o2: " x64-out " | err: " (at r-x64 2))))
-                  (t
-                   (let ((qemu (ctx-qemu ctx)))
-                     (if (not (null qemu))
-                       (let* ((r-a64 (sh/exec-cmd (cons qemu (cons (cdr c-a64) run-args)) ""))
-                              (a64-rc (at r-a64 0))
-                              (a64-out (at r-a64 1)))
-                         (if (or (not (fx= elf-rc a64-rc)) (not (equal elf-out a64-out)))
-                           (list nil (cat "FAIL: " name " a64 mismatch (x64_rc=" (str elf-rc) " a64_rc=" (str a64-rc) ")\n  x64: " elf-out " | err: " (at r-elf 2) "\n  a64: " a64-out " | err: " (at r-a64 2)))
-                           (list t elf-rc elf-out 2)))
-                       (progn
-                         (print (cat "[SKIP] " name " aarch64 run: qemu-aarch64 not found"))
-                         (list t elf-rc elf-out 1))))))))))))))
+  (let ((cs (compile-each ctx srcfile (list (list (list "--lib-dir" "lib") (cat name ".x64"))
+                                            (list (list "--lib-dir" "lib" "-O2") (cat name ".o2"))
+                                            (list (list "--lib-dir" "lib" "--target" "aarch64-linux") (cat name ".a64")))
+                          nil)))
+    (if (not (car cs))
+      (list nil (cdr cs))
+      (let* ((r-elf (sh/exec-cmd (cons (nth 0 (cdr cs)) run-args) ""))
+             (r-x64 (sh/exec-cmd (cons (nth 1 (cdr cs)) run-args) ""))
+             (elf-rc (at r-elf 0))
+             (elf-out (at r-elf 1))
+             (x64-rc (at r-x64 0))
+             (x64-out (at r-x64 1)))
+        (cond
+          ((not (fx= elf-rc 0))
+           (list nil (cat "FAIL: " name " -O1 exited non-zero (rc=" (str elf-rc) ")\n  out: " elf-out "\n  err: " (at r-elf 2))))
+          ((or (not (fx= elf-rc x64-rc)) (not (equal elf-out x64-out)))
+           (list nil (cat "FAIL: " name " -O2 mismatch (o1_rc=" (str elf-rc) " o2_rc=" (str x64-rc) ")\n  o1: " elf-out " | err: " (at r-elf 2) "\n  o2: " x64-out " | err: " (at r-x64 2))))
+          ((null (ctx-qemu ctx))
+           (progn
+             (print (cat "[SKIP] " name " aarch64 run: qemu-aarch64 not found"))
+             (list t elf-rc elf-out 1)))
+          (t
+           (let* ((r-a64 (sh/exec-cmd (cons (ctx-qemu ctx) (cons (nth 2 (cdr cs)) run-args)) ""))
+                  (a64-rc (at r-a64 0))
+                  (a64-out (at r-a64 1)))
+             (if (or (not (fx= elf-rc a64-rc)) (not (equal elf-out a64-out)))
+               (list nil (cat "FAIL: " name " a64 mismatch (x64_rc=" (str elf-rc) " a64_rc=" (str a64-rc) ")\n  x64: " elf-out " | err: " (at r-elf 2) "\n  a64: " a64-out " | err: " (at r-a64 2)))
+               (list t elf-rc elf-out 2)))))))))
+
+;; Runs w/<name>.<arch> (under qemu when non-nil) with --gc-size 65536 plus run-args, requiring rc 0 and stdout equal
+;; to want; returns (t . nil), the run-ok failure, or (nil . "FAIL: <name> <arch><fail-tag>").
+(def- check-gc64k-run (ctx qemu name arch run-args want fail-tag) !exec
+  (let* ((bin (sh/path-join (ctx-w ctx) (cat name "." arch)))
+         (argv (append (if (null qemu) (list bin) (list qemu bin)) (cons "--gc-size" (cons "65536" run-args))))
+         (r (run-ok (cat name " " arch " GC64K") argv)))
+    (cond
+      ((not (car r)) r)
+      ((not (equal want (at (cdr r) 1))) (cons nil (cat "FAIL: " name " " arch fail-tag)))
+      (t (cons t nil)))))
+
+;; Runs check-gc64k-run on <name>.x64 and, when qemu-aarch64 is present, on <name>.a64; returns (t . 1) after both
+;; runs, (t . 0) when the a64 run is skipped, or the first failure.
+(def- check-gc64k-dual (ctx name run-args want fail-tag) !exec
+  (let ((rx (check-gc64k-run ctx nil name "x64" run-args want fail-tag)))
+    (cond
+      ((not (car rx)) rx)
+      ((null (ctx-qemu ctx)) (cons t 0))
+      (t (let ((ra (check-gc64k-run ctx (ctx-qemu ctx) name "a64" run-args want fail-tag)))
+           (if (car ra) (cons t 1) ra))))))
 
 ;; Runs diff-file-dual followed by x64 and optional a64 --gc-size 65536 exact-output checks against x64 -O1.
 (def- diff-dual-gc64k (ctx name srcfile skip-gc64k-p pass) (!io !exec)
   (let ((d (diff-file-dual ctx name srcfile nil)))
     (if (not (car d))
       (cons nil (cadr d))
-      (let* ((elf-out (nth 2 d))
-             (pass1 (fx+ pass (nth 3 d)))
-             (x64-bin (sh/path-join (ctx-w ctx) (cat name ".x64")))
-             (r-x64 (run-ok (cat name " x64 GC64K") (list x64-bin "--gc-size" "65536"))))
-        (cond
-          ((not (car r-x64)) r-x64)
-          ((not (equal elf-out (at (cdr r-x64) 1)))
-           (cons nil (cat "FAIL: " name " x64 --gc-size 65536 mismatch")))
-          (t
-           (let ((pass2 (fx+ pass1 1))
-                 (qemu (ctx-qemu ctx)))
-             (if (not (null qemu))
-               (let* ((a64-bin (sh/path-join (ctx-w ctx) (cat name ".a64")))
-                      (r-a64 (run-ok (cat name " a64 GC64K") (list qemu a64-bin "--gc-size" "65536"))))
-                 (cond
-                   ((not (car r-a64)) r-a64)
-                   ((not (equal elf-out (at (cdr r-a64) 1)))
-                    (cons nil (cat "FAIL: " name " a64 --gc-size 65536 mismatch")))
-                   (t (cons t (fx+ pass2 1)))))
-               (progn
-                 (if skip-gc64k-p
-                   (print (cat "[SKIP] " name " a64 GC64K: qemu-aarch64 not found"))
-                   nil)
-                 (cons t pass2))))))))))
+      (let ((g (check-gc64k-dual ctx name nil (nth 2 d) " --gc-size 65536 mismatch")))
+        (if (not (car g))
+          g
+          (progn
+            (if (and skip-gc64k-p (fx= (cdr g) 0)) (print (cat "[SKIP] " name " a64 GC64K: qemu-aarch64 not found")) nil)
+            (cons t (fx+ (fx+ pass (nth 3 d)) (fx+ 1 (cdr g))))))))))
 
 ;; Verifies compilation of src is cleanly rejected (non-zero, non-crash, non-empty diagnostic) across target-list.
 (def- compile-reject-targets (ctx label src out-name target-list) !exec
@@ -212,33 +231,45 @@
         (compile-reject-targets ctx label src out-name (cdr target-list))
         (cons nil (cat "FAIL: " label " not cleanly rejected on " (format-sexp flags) " (" (fmt-res-diag res) ")"))))))
 
+;; Runs diff-file-dual on srcfile and requires its stripped -O1 stdout to equal expected; returns (t . pass + runs + 1),
+;; the diff failure, or (nil . fail-prefix got fail-suffix) on a mismatch.
+(def- check-dual-output (ctx name srcfile run-args expected fail-prefix fail-suffix pass) (!io !exec)
+  (let ((d (diff-file-dual ctx name srcfile run-args)))
+    (cond
+      ((not (car d)) (cons nil (cadr d)))
+      ((equal (s/rstrip-nl (nth 2 d)) expected) (cons t (fx+ (fx+ pass (nth 3 d)) 1)))
+      (t (cons nil (cat fail-prefix (s/rstrip-nl (nth 2 d)) fail-suffix))))))
+
 ;; Compiles src on x86-64 and aarch64-linux and checks exact stripped output under default and --gc-size 65536.
 (def- check-dual-exact-gc64k (ctx label stem src run-args expected) (!io !exec)
-  (let ((c-x64 (compile-alien ctx nil src (cat stem ".x64"))))
-    (if (not (car c-x64))
-      c-x64
-      (let ((c-a64 (compile-alien ctx (list "--target" "aarch64-linux") src (cat stem ".a64"))))
-        (if (not (car c-a64))
-          c-a64
-          (let ((_sk (if (null (ctx-qemu ctx))
-                       (print (cat "[SKIP] " label " a64 run: qemu-aarch64 not found"))
-                       nil)))
-            (check-dual-exact-modes ctx label (cdr c-x64) (cdr c-a64) run-args expected
-                                    (list nil (list "--gc-size" "65536")))))))))
+  (let ((cs (compile-x64-a64 ctx src stem)))
+    (if (not (car cs))
+      cs
+      (progn
+        (if (null (ctx-qemu ctx)) (print (cat "[SKIP] " label " a64 run: qemu-aarch64 not found")) nil)
+        (check-dual-exact-modes ctx label (nth 0 (cdr cs)) (nth 1 (cdr cs)) run-args expected
+                                (list nil (list "--gc-size" "65536")))))))
+
+;; Runs argv via run-ok (label) and requires its stripped stdout to equal want; returns (t . nil), the run failure, or
+;; (nil . fail-prefix got fail-suffix).
+(def- run-expect (label argv want fail-prefix fail-suffix) !exec
+  (let* ((r (run-ok label argv))
+         (got (if (car r) (s/rstrip-nl (at (cdr r) 1)) "")))
+    (cond
+      ((not (car r)) r)
+      ((not (equal got want)) (cons nil (cat fail-prefix got fail-suffix)))
+      (t (cons t nil)))))
+
+;; Runs argv expecting rc 0 and stripped stdout equal to expected, labelling failures "<label> <arch>" plus GC flags gcf.
+(def- check-exact-run (label arch argv gcf expected) !exec
+  (run-expect (cat label " " arch) argv expected (cat "FAIL: " label " " arch " (" (string-join gcf " ") ") got: ") ""))
 
 ;; Tail-recursively verifies a single AArch64 binary under qemu across GC mode flag lists.
 (def- check-a64-exact-modes (qemu label a64-bin run-args expected modes) !exec
   (if (null modes)
     (cons t nil)
-    (let* ((gcf (car modes))
-           (args (append gcf run-args))
-           (ra (run-ok (cat label " a64") (cons qemu (cons a64-bin args)))))
-      (if (not (car ra))
-        ra
-        (let ((got-a (s/rstrip-nl (at (cdr ra) 1))))
-          (if (not (equal got-a expected))
-            (cons nil (cat "FAIL: " label " a64 (" (string-join gcf " ") ") got: " got-a))
-            (check-a64-exact-modes qemu label a64-bin run-args expected (cdr modes))))))))
+    (let ((ra (check-exact-run label "a64" (cons qemu (cons a64-bin (append (car modes) run-args))) (car modes) expected)))
+      (if (car ra) (check-a64-exact-modes qemu label a64-bin run-args expected (cdr modes)) ra))))
 
 ;; Tail-recursively verifies x64 and optional a64 outputs across GC mode flag lists.
 (def- check-dual-exact-modes (ctx label x64-bin a64-bin run-args expected modes) !exec
@@ -246,26 +277,23 @@
     (cons t nil)
     (let* ((gcf (car modes))
            (args (append gcf run-args))
-           (rx (run-ok (cat label " x64") (cons x64-bin args))))
-      (if (not (car rx))
-        rx
-        (let ((got-x (s/rstrip-nl (at (cdr rx) 1))))
-          (if (not (equal got-x expected))
-            (cons nil (cat "FAIL: " label " x64 (" (string-join gcf " ") ") got: " got-x))
-            (let ((qemu (ctx-qemu ctx)))
-              (if (null qemu)
-                (check-dual-exact-modes ctx label x64-bin a64-bin run-args expected (cdr modes))
-                (let ((ra (run-ok (cat label " a64") (cons qemu (cons a64-bin args)))))
-                  (if (not (car ra))
-                    ra
-                    (let ((got-a (s/rstrip-nl (at (cdr ra) 1))))
-                      (if (not (equal got-a expected))
-                        (cons nil (cat "FAIL: " label " a64 (" (string-join gcf " ") ") got: " got-a))
-                        (check-dual-exact-modes ctx label x64-bin a64-bin run-args expected (cdr modes))))))))))))))
+           (rx (check-exact-run label "x64" (cons x64-bin args) gcf expected))
+           (ra (if (and (car rx) (not (null (ctx-qemu ctx))))
+                 (check-exact-run label "a64" (cons (ctx-qemu ctx) (cons a64-bin args)) gcf expected)
+                 rx)))
+      (if (car ra) (check-dual-exact-modes ctx label x64-bin a64-bin run-args expected (cdr modes)) ra))))
 
 ;; Background actor worker that executes argv under sh/exec-timeout and sends (srv-done res) to parent.
 (def- bg-exec-timeout-actor (parent secs env-pairs argv) (!fs-ro !exec !actors)
   (send parent (list 'srv-done (sh/exec-timeout secs env-pairs argv ""))))
+
+;; Spawns argv under sh/exec-timeout secs with ALIEN_NODE_COOKIE=cookie in a background actor (which later sends
+;; (srv-done res)) and returns that result if the server already exited within 200 ms, else nil.
+(def- start-bg-server (secs cookie argv) (!fs-ro !exec !actors)
+  (let ((_sp (spawn bg-exec-timeout-actor (list (self) secs (list (cons "ALIEN_NODE_COOKIE" cookie)) argv))))
+    (recv-match
+      ((list 'srv-done r) r)
+      ((:after 200) nil))))
 
 ;; ============================================================================
 ;; Section 1: Compiler Unit Self-Test, Runtime Keys/Apply, Shared Nested Keys
@@ -366,20 +394,17 @@
         (if (not (equal got exp))
           (cons nil (cat "FAIL: runtime_keys_apply unexpected result:\n" got))
           (let* ((w (ctx-w ctx))
-                 (b1 (check-bad-append "runtime_keys_apply.o2" (list (sh/path-join w "runtime_keys_apply.o2")))))
-            (if (not (car b1))
-              b1
-              (let ((b2 (check-bad-append "runtime_keys_apply.x64" (list (sh/path-join w "runtime_keys_apply.x64")))))
-                (if (not (car b2))
-                  b2
-                  (let ((pass2 (fx+ pass1 2))
-                        (qemu (ctx-qemu ctx)))
-                    (if (null qemu)
-                      (progn
-                        (print "[SKIP] runtime_keys_apply a64 check-bad-append: qemu-aarch64 not found")
-                        (cons t pass2))
-                      (let ((b3 (check-bad-append "runtime_keys_apply.a64" (list qemu (sh/path-join w "runtime_keys_apply.a64")))))
-                        (if (not (car b3)) b3 (cons t (fx+ pass2 1)))))))))))))))
+                 (b1 (check-bad-append "runtime_keys_apply.o2" (list (sh/path-join w "runtime_keys_apply.o2"))))
+                 (b2 (if (car b1) (check-bad-append "runtime_keys_apply.x64" (list (sh/path-join w "runtime_keys_apply.x64"))) b1)))
+            (cond
+              ((not (car b2)) b2)
+              ((null (ctx-qemu ctx))
+               (progn
+                 (print "[SKIP] runtime_keys_apply a64 check-bad-append: qemu-aarch64 not found")
+                 (cons t (fx+ pass1 2))))
+              (t
+               (let ((b3 (check-bad-append "runtime_keys_apply.a64" (list (ctx-qemu ctx) (sh/path-join w "runtime_keys_apply.a64")))))
+                 (if (not (car b3)) b3 (cons t (fx+ pass1 3))))))))))))
 
 ;; Runs shared_nested_key under timeout 15 with GC64K and asserts exact map-key ordering output.
 (def- run-shared-keys-one (timeout-bin label cmd-prefix) !exec
@@ -427,23 +452,18 @@
 (def test-shared-nested-key ()
   (list (test-shared-key-order) (test-map-cache-order)))
 "))
-             (cx (compile-alien ctx (list "--lib-dir" "lib") src "shared_nested_key.x64")))
-        (if (not (car cx))
-          cx
-          (let ((rx (run-shared-keys-one tbin "shared_nested_key.x64" (list (cdr cx)))))
-            (if (not (car rx))
-              rx
-              (let ((pass1 (fx+ pass 1))
-                    (qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (progn
-                    (print "[SKIP] shared nested map keys AArch64 run: qemu-aarch64 not found")
-                    (cons t pass1))
-                  (let ((ca (compile-alien ctx (list "--lib-dir" "lib" "--target" "aarch64-linux") src "shared_nested_key.a64")))
-                    (if (not (car ca))
-                      ca
-                      (let ((ra (run-shared-keys-one tbin "shared_nested_key.a64" (list qemu (cdr ca)))))
-                        (if (not (car ra)) ra (cons t (fx+ pass1 1)))))))))))))))
+             (cx (compile-alien ctx (list "--lib-dir" "lib") src "shared_nested_key.x64"))
+             (rx (if (car cx) (run-shared-keys-one tbin "shared_nested_key.x64" (list (cdr cx))) cx)))
+        (cond
+          ((not (car rx)) rx)
+          ((null (ctx-qemu ctx))
+           (progn
+             (print "[SKIP] shared nested map keys AArch64 run: qemu-aarch64 not found")
+             (cons t (fx+ pass 1))))
+          (t
+           (let* ((ca (compile-alien ctx (list "--lib-dir" "lib" "--target" "aarch64-linux") src "shared_nested_key.a64"))
+                  (ra (if (car ca) (run-shared-keys-one tbin "shared_nested_key.a64" (list (ctx-qemu ctx) (cdr ca))) ca)))
+             (if (not (car ra)) ra (cons t (fx+ pass 2))))))))))
 
 ;; ============================================================================
 ;; Section 2: Live Dual-Arch Showcase, Benchmark & ADV5 Regression Parity
@@ -610,61 +630,58 @@
     ((:after 3000) (error \"timeout\"))))
 "))
                  (c-cli (compile-alien ctx (list "--target" "aarch64-linux") cli-src "tcp_cli_a64")))
-            (if (not (car c-cli))
-              c-cli
-              (let ((qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (progn
-                    (print "[SKIP] cross-arch TCP actors x64<->a64: qemu-aarch64 not found")
-                    (cons t pass1))
-                  (let* ((tcp-cli-a64 (cdr c-cli))
-                         (sport (fx+ 24000 (fx* (mod (rand-u16) 4000) 2)))
-                         (cport (fx+ sport 1))
-                         (pargs (cat "(" (str sport) " " (str cport) ")"))
-                         (_sp1 (spawn bg-exec-timeout-actor
-                                      (list (self) 15 (list (cons "ALIEN_NODE_COOKIE" cookie))
-                                            (list tcp-x64 "--call" "run-server" "--args" pargs))))
-                         (early1 (recv-match
-                                   ((list 'srv-done r) r)
-                                   ((:after 200) nil))))
-                    (if (not (null early1))
-                      (cons nil (cat "FAIL: cross-arch TCP server exited early: " (fmt-res-diag early1)))
-                      (let* ((r-cli (sh/exec-timeout 15 (list (cons "ALIEN_NODE_COOKIE" cookie))
-                                                     (list qemu tcp-cli-a64 "--call" "main-cli" "--args" pargs)
-                                                     ""))
-                             (r-srv (recv-match
-                                      ((list 'srv-done r) r)
-                                      ((:after 16000) (vec 124 "" "cross-arch TCP server wait timeout"))))
-                             (c-out (s/rstrip-nl (at r-cli 1))))
-                        (if (or (not (fx= (at r-srv 0) 0)) (not (fx= (at r-cli 0) 0)) (not (equal c-out want)))
-                          (cons nil (cat "FAIL: cross-arch TCP x64<->a64 cli=(" (fmt-res-diag r-cli) ") srv=(" (fmt-res-diag r-srv) ")"))
-                          (let* ((pass2 (fx+ pass1 1))
-                                 (bad-sport (fx+ sport 2))
-                                 (bad-cport (fx+ sport 3))
-                                 (bad-pargs (cat "(" (str bad-sport) " " (str bad-cport) ")"))
-                                 (good-ck (cat "good-cookie-" rhex))
-                                 (wrong-ck (cat "wrong-cookie-" rhex))
-                                 (_sp2 (spawn bg-exec-timeout-actor
-                                              (list (self) 10 (list (cons "ALIEN_NODE_COOKIE" good-ck))
-                                                    (list tcp-x64 "--call" "run-server" "--args" bad-pargs))))
-                                 (early2 (recv-match
-                                           ((list 'srv-done r) r)
-                                           ((:after 200) nil))))
-                            (if (not (null early2))
-                              (cons nil (cat "FAIL: bad-cookie TCP server exited early: " (fmt-res-diag early2)))
-                              (let* ((r-bad (sh/exec-timeout 10 (list (cons "ALIEN_NODE_COOKIE" wrong-ck))
-                                                             (list qemu tcp-cli-a64 "--call" "main-cli" "--args" bad-pargs)
-                                                             ""))
-                                     (_drain (recv-match
-                                               ((list 'srv-done _) nil)
-                                               ((:after 12000) nil))))
-                                (if (or (not (clean-reject-rc-p (at r-bad 0))) (fx= (at r-bad 0) 124))
-                                  (cons nil (cat "FAIL: wrong ALIEN_NODE_COOKIE bad rejection: " (fmt-res-diag r-bad)))
-                                  (cons t (fx+ pass2 1)))))))))))))))))))
+            (cond
+              ((not (car c-cli)) c-cli)
+              ((null (ctx-qemu ctx))
+               (progn
+                 (print "[SKIP] cross-arch TCP actors x64<->a64: qemu-aarch64 not found")
+                 (cons t pass1)))
+              (t (check-tcp-cross-arch (ctx-qemu ctx) tcp-x64 (cdr c-cli) cookie rhex want pass1)))))))))
+
+;; Cross-arch x64 server <-> qemu a64 client TCP actors round trip, then a wrong-cookie a64 client that the server must
+;; reject cleanly; returns (t . pass + 2) or the first failure.
+(def- check-tcp-cross-arch (qemu tcp-x64 tcp-cli-a64 cookie rhex want pass) (!fs-ro !exec !actors)
+  (let* ((sport (fx+ 24000 (fx* (mod (rand-u16) 4000) 2)))
+         (pargs (cat "(" (str sport) " " (str (fx+ sport 1)) ")"))
+         (early1 (start-bg-server 15 cookie (list tcp-x64 "--call" "run-server" "--args" pargs))))
+    (if (not (null early1))
+      (cons nil (cat "FAIL: cross-arch TCP server exited early: " (fmt-res-diag early1)))
+      (let* ((r-cli (sh/exec-timeout 15 (list (cons "ALIEN_NODE_COOKIE" cookie))
+                                     (list qemu tcp-cli-a64 "--call" "main-cli" "--args" pargs)
+                                     ""))
+             (r-srv (recv-match
+                      ((list 'srv-done r) r)
+                      ((:after 16000) (vec 124 "" "cross-arch TCP server wait timeout"))))
+             (c-out (s/rstrip-nl (at r-cli 1))))
+        (if (or (not (fx= (at r-srv 0) 0)) (not (fx= (at r-cli 0) 0)) (not (equal c-out want)))
+          (cons nil (cat "FAIL: cross-arch TCP x64<->a64 cli=(" (fmt-res-diag r-cli) ") srv=(" (fmt-res-diag r-srv) ")"))
+          (let* ((bad-pargs (cat "(" (str (fx+ sport 2)) " " (str (fx+ sport 3)) ")"))
+                 (early2 (start-bg-server 10 (cat "good-cookie-" rhex) (list tcp-x64 "--call" "run-server" "--args" bad-pargs))))
+            (if (not (null early2))
+              (cons nil (cat "FAIL: bad-cookie TCP server exited early: " (fmt-res-diag early2)))
+              (let* ((r-bad (sh/exec-timeout 10 (list (cons "ALIEN_NODE_COOKIE" (cat "wrong-cookie-" rhex)))
+                                             (list qemu tcp-cli-a64 "--call" "main-cli" "--args" bad-pargs)
+                                             ""))
+                     (_drain (recv-match
+                               ((list 'srv-done _) nil)
+                               ((:after 12000) nil))))
+                (if (or (not (clean-reject-rc-p (at r-bad 0))) (fx= (at r-bad 0) 124))
+                  (cons nil (cat "FAIL: wrong ALIEN_NODE_COOKIE bad rejection: " (fmt-res-diag r-bad)))
+                  (cons t (fx+ pass 2)))))))))))
 
 ;; ============================================================================
 ;; Section 5: Static Capability Enforcement & --gc-stats
 ;; ============================================================================
+
+;; Runs a hello_pure binary with --gc-stats via argv, requiring rc 0 and GC statistics on stderr; on-arch names the
+;; target in the failure message.
+(def- check-gc-stats (label argv on-arch) !exec
+  (let ((g (run-ok label argv)))
+    (cond
+      ((not (car g)) g)
+      ((not (or (s/contains (at (cdr g) 2) "gc") (s/contains (at (cdr g) 2) "GC")))
+       (cons nil (cat "FAIL: --gc-stats did not print stats on " on-arch ": " (at (cdr g) 2))))
+      (t (cons t nil)))))
 
 ;; Verifies --caps io rejects sys-stat on both x86-64 and aarch64-linux, and --gc-stats emits stats.
 (def- sec-5-caps-and-gc-stats (ctx pass) (!io !fs !exec)
@@ -678,26 +695,18 @@
       (let ((r-a64 (compile-alien-raw ctx (list "--target" "aarch64-linux" "--caps" "io") cap-src (sh/path-join (ctx-w ctx) "cap_a64"))))
         (if (fx= (at r-a64 0) 0)
           (cons nil "FAIL: --caps io allowed sys-stat compile on aarch64-linux")
-          (let* ((pass1 (fx+ pass 2))
-                 (gx (run-ok "hello_pure.x64 --gc-stats" (list (sh/path-join (ctx-w ctx) "hello_pure.x64") "--gc-stats"))))
-            (if (not (car gx))
-              gx
-              (let ((gxe (at (cdr gx) 2)))
-                (if (not (or (s/contains gxe "gc") (s/contains gxe "GC")))
-                  (cons nil (cat "FAIL: --gc-stats did not print stats on x86-64: " gxe))
-                  (let ((pass2 (fx+ pass1 1))
-                        (qemu (ctx-qemu ctx)))
-                    (if (null qemu)
-                      (progn
-                        (print "[SKIP] hello_pure.a64 --gc-stats: qemu-aarch64 not found")
-                        (cons t pass2))
-                      (let ((ga (run-ok "hello_pure.a64 --gc-stats" (list qemu (sh/path-join (ctx-w ctx) "hello_pure.a64") "--gc-stats"))))
-                        (if (not (car ga))
-                          ga
-                          (let ((gae (at (cdr ga) 2)))
-                            (if (not (or (s/contains gae "gc") (s/contains gae "GC")))
-                              (cons nil (cat "FAIL: --gc-stats did not print stats on a64: " gae))
-                              (cons t (fx+ pass2 1)))))))))))))))))
+          (let ((gx (check-gc-stats "hello_pure.x64 --gc-stats" (list (sh/path-join (ctx-w ctx) "hello_pure.x64") "--gc-stats")
+                                    "x86-64")))
+            (cond
+              ((not (car gx)) gx)
+              ((null (ctx-qemu ctx))
+               (progn
+                 (print "[SKIP] hello_pure.a64 --gc-stats: qemu-aarch64 not found")
+                 (cons t (fx+ pass 3))))
+              (t
+               (let ((ga (check-gc-stats "hello_pure.a64 --gc-stats"
+                                         (list (ctx-qemu ctx) (sh/path-join (ctx-w ctx) "hello_pure.a64") "--gc-stats") "a64")))
+                 (if (car ga) (cons t (fx+ pass 4)) ga))))))))))
 
 ;; ============================================================================
 ;; Section 6: Round 1 Audit 1 Regressions & --no-shake Size Check
@@ -773,28 +782,24 @@
 (def main () (+ 40 2))
 (print (main))
 "))
-             (c-sh (compile-alien ctx (list "--target" "aarch64-linux") ns-src "ns_shaken.a64")))
-        (if (not (car c-sh))
-          c-sh
-          (let ((c-ns (compile-alien ctx (list "--target" "aarch64-linux" "--no-shake") ns-src "ns_full.a64")))
-            (if (not (car c-ns))
-              c-ns
-              (let ((sz-sh (sh/file-size (cdr c-sh)))
-                    (sz-ns (sh/file-size (cdr c-ns))))
-                (if (or (null sz-sh) (null sz-ns) (<= sz-ns sz-sh))
-                  (cons nil (cat "FAIL: --no-shake aarch64 ELF (" (str sz-ns) ") not strictly larger than shaken (" (str sz-sh) ")"))
-                  (let ((qemu (ctx-qemu ctx)))
-                    (if (null qemu)
-                      (progn
-                        (print "[SKIP] --no-shake aarch64 run: qemu-aarch64 not found")
-                        (cons t (fx+ pass1 1)))
-                      (let ((rn (run-ok "--no-shake aarch64" (list qemu (cdr c-ns)))))
-                        (if (not (car rn))
-                          rn
-                          (let ((out (s/rstrip-nl (at (cdr rn) 1))))
-                            (if (not (equal out "42"))
-                              (cons nil (cat "FAIL: --no-shake aarch64 output expected 42, got: " out))
-                              (cons t (fx+ pass1 1)))))))))))))))))
+             (cs (compile-each ctx ns-src (list (list (list "--target" "aarch64-linux") "ns_shaken.a64")
+                                                (list (list "--target" "aarch64-linux" "--no-shake") "ns_full.a64"))
+                               nil)))
+        (if (not (car cs))
+          cs
+          (let ((sz-sh (sh/file-size (nth 0 (cdr cs))))
+                (sz-ns (sh/file-size (nth 1 (cdr cs)))))
+            (cond
+              ((or (null sz-sh) (null sz-ns) (<= sz-ns sz-sh))
+               (cons nil (cat "FAIL: --no-shake aarch64 ELF (" (str sz-ns) ") not strictly larger than shaken (" (str sz-sh) ")")))
+              ((null (ctx-qemu ctx))
+               (progn
+                 (print "[SKIP] --no-shake aarch64 run: qemu-aarch64 not found")
+                 (cons t (fx+ pass1 1))))
+              (t
+               (let ((rn (run-expect "--no-shake aarch64" (list (ctx-qemu ctx) (nth 1 (cdr cs))) "42"
+                                     "FAIL: --no-shake aarch64 output expected 42, got: " "")))
+                 (if (car rn) (cons t (fx+ pass1 1)) rn))))))))))
 
 ;; ============================================================================
 ;; Section 7: Round 1 Audit 2 Regressions (Default + GC64K)
@@ -984,12 +989,7 @@
                   (let* ((wport (fx+ 26000 (mod (rand-u16) 4000)))
                          (wcookie (cat "wire-bomb-cookie-" (sh/rand-hex 8)))
                          (_wc (write-src ctx "cookie.txt" wcookie))
-                         (_sp (spawn bg-exec-timeout-actor
-                                     (list (self) 15 (list (cons "ALIEN_NODE_COOKIE" wcookie))
-                                           (list (cdr c-srv) "--call" "main" "--args" (cat "(" (str wport) ")")))))
-                         (early (recv-match
-                                  ((list 'srv-done r) r)
-                                  ((:after 200) nil))))
+                         (early (start-bg-server 15 wcookie (list (cdr c-srv) "--call" "main" "--args" (cat "(" (str wport) ")")))))
                     (if (not (null early))
                       (cons nil (cat "FAIL: tcp_wire_srv exited early: " (fmt-res-diag early)))
                       (let* ((wire-sh
@@ -1161,20 +1161,17 @@ send_wire_file \"done.bin\" 0
   (if (null bins)
     (cons t nil)
     (let* ((b (car bins))
-           (rp (run-ok (cat b " main-pos") (list b "--call" "main-pos"))))
+           (rp (run-expect (cat b " main-pos") (list b "--call" "main-pos") "80" (cat "FAIL: " b " main-pos expected 80, got: ") "")))
       (if (not (car rp))
         rp
-        (let ((po (s/rstrip-nl (at (cdr rp) 1))))
-          (if (not (equal po "80"))
-            (cons nil (cat "FAIL: " b " main-pos expected 80, got: " po))
-            (let* ((rn (sh/exec-cmd (list b "--call" "main-neg") ""))
-                   (rf (sh/exec-cmd (list b "--call" "main-fxmin") "")))
-              (cond
-                ((not (clean-reject-rc-p (at rn 0)))
-                 (cons nil (cat "FAIL: " b " main-neg unsafe " (fmt-res-diag rn))))
-                ((not (clean-reject-rc-p (at rf 0)))
-                 (cons nil (cat "FAIL: " b " main-fxmin unsafe " (fmt-res-diag rf))))
-                (t (check-r2-bce-bins (cdr bins)))))))))))
+        (let* ((rn (sh/exec-cmd (list b "--call" "main-neg") ""))
+               (rf (sh/exec-cmd (list b "--call" "main-fxmin") "")))
+          (cond
+            ((not (clean-reject-rc-p (at rn 0)))
+             (cons nil (cat "FAIL: " b " main-neg unsafe " (fmt-res-diag rn))))
+            ((not (clean-reject-rc-p (at rf 0)))
+             (cons nil (cat "FAIL: " b " main-fxmin unsafe " (fmt-res-diag rf))))
+            (t (check-r2-bce-bins (cdr bins)))))))))
 
 ;; Section 10a: BCE wrap safety at -O1 and -O2.
 (def- sec-10a-r2-bce (ctx pass) (!fs !exec)
@@ -1199,14 +1196,9 @@ send_wire_file \"done.bin\" 0
 (def main-fxmin ()
   (leak (u8-vec-make 2 0) (- 0 1152921504606846976) 100000))
 "))
-         (c1 (compile-alien ctx (list "-O2") src "r2_bce.o2")))
-    (if (not (car c1))
-      c1
-      (let ((c2 (compile-alien ctx (list "-O1") src "r2_bce.o1")))
-        (if (not (car c2))
-          c2
-          (let ((chk (check-r2-bce-bins (list (cdr c1) (cdr c2)))))
-            (if (not (car chk)) chk (cons t (fx+ pass 1)))))))))
+         (cs (compile-each ctx src (list (list (list "-O2") "r2_bce.o2") (list (list "-O1") "r2_bce.o1")) nil))
+         (chk (if (car cs) (check-r2-bce-bins (cdr cs)) cs)))
+    (if (not (car chk)) chk (cons t (fx+ pass 1)))))
 
 ;; Section 10b: values > 8 cleanly rejected at compile time; values == 8 matches across all 3 targets.
 (def- sec-10b-r2-values (ctx pass) (!io !fs !exec)
@@ -1220,19 +1212,11 @@ send_wire_file \"done.bin\" 0
                      (list "--target" "aarch64-linux")))))
     (if (not (car r9))
       r9
-      (let* ((pass1 (fx+ pass 1))
-             (s8 (write-src ctx "r2_val8.aln"
+      (let ((s8 (write-src ctx "r2_val8.aln"
 "(def f () (values 1 2 3 4 5 6 7 8))
 (print (mv-let (a b c d e g h i) (f) (list a b c d e g h i)))
-"))
-             (d8 (diff-file-dual ctx "r2_val8" s8 nil)))
-        (if (not (car d8))
-          (cons nil (cadr d8))
-          (let ((got (s/rstrip-nl (nth 2 d8)))
-                (pass2 (fx+ pass1 (nth 3 d8))))
-            (if (not (equal got "(1 2 3 4 5 6 7 8)"))
-              (cons nil (cat "FAIL: r2_val8 unexpected output: " got))
-              (cons t (fx+ pass2 1)))))))))
+")))
+        (check-dual-output ctx "r2_val8" s8 nil "(1 2 3 4 5 6 7 8)" "FAIL: r2_val8 unexpected output: " "" (fx+ pass 1))))))
 
 ;; Section 10c: > 1030 parameters cleanly rejected at compile time on x86-64 and aarch64-linux.
 (def- sec-10c-r2-p1031 (ctx pass) (!fs !exec)
@@ -1280,23 +1264,17 @@ send_wire_file \"done.bin\" 0
 (def- sec-10e-r2-nonjit (ctx pass) (!io !fs !exec)
   (let* ((src (write-src ctx "r2_nonjit.aln" "(def main () (+ 40 2))\n"))
          (other (write-src ctx "r2_jit_other.aln" "(def main () 99)\n"))
-         (cx (compile-alien ctx nil src "r2_nj.x64")))
-    (if (not (car cx))
-      cx
-      (let ((ca (compile-alien ctx (list "--target" "aarch64-linux") src "r2_nj.a64")))
-        (if (not (car ca))
-          ca
-          (let ((rx (check-nonjit-one "x86-64" (list (cdr cx)) other)))
-            (if (not (car rx))
-              rx
-              (let ((pass1 (fx+ pass 1))
-                    (qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (progn
-                    (print "[SKIP] non-JIT aarch64-linux checks: qemu-aarch64 not found")
-                    (cons t pass1))
-                  (let ((ra (check-nonjit-one "aarch64-linux" (list qemu (cdr ca)) other)))
-                    (if (not (car ra)) ra (cons t (fx+ pass1 1)))))))))))))
+         (cs (compile-x64-a64 ctx src "r2_nj"))
+         (rx (if (car cs) (check-nonjit-one "x86-64" (list (nth 0 (cdr cs))) other) cs)))
+    (cond
+      ((not (car rx)) rx)
+      ((null (ctx-qemu ctx))
+       (progn
+         (print "[SKIP] non-JIT aarch64-linux checks: qemu-aarch64 not found")
+         (cons t (fx+ pass 1))))
+      (t
+       (let ((ra (check-nonjit-one "aarch64-linux" (list (ctx-qemu ctx) (nth 1 (cdr cs))) other)))
+         (if (not (car ra)) ra (cons t (fx+ pass 2))))))))
 
 ;; Section 10f: Round 2 perf correctness (f64 edges, HMAC-SHA256 RFC 4231 1-7 + len boundaries, 512/513 syms & slices).
 (def- sec-10f-r2-perf (ctx pass) (!io !fs !exec)
@@ -1412,35 +1390,17 @@ send_wire_file \"done.bin\" 0
       (cons nil (cadr d))
       (let* ((elf-out (nth 2 d))
              (pass1 (fx+ pass (nth 3 d)))
-             (elf-bin (sh/path-join (ctx-w ctx) "r2_perf.o2"))
-             (x64-bin (sh/path-join (ctx-w ctx) "r2_perf.x64"))
-             (a64-bin (sh/path-join (ctx-w ctx) "r2_perf.a64"))
              (no-shani (list (cons "ALIEN_NO_SHA_NI" "1")))
-             (r-elf-ns (sh/exec-env no-shani (list elf-bin) ""))
-             (r-x64-ns (sh/exec-env no-shani (list x64-bin) "")))
+             (r-elf-ns (sh/exec-env no-shani (list (sh/path-join (ctx-w ctx) "r2_perf.o2")) ""))
+             (r-x64-ns (sh/exec-env no-shani (list (sh/path-join (ctx-w ctx) "r2_perf.x64")) "")))
         (cond
           ((or (not (fx= (at r-elf-ns 0) 0)) (not (equal elf-out (at r-elf-ns 1))))
            (cons nil (cat "FAIL: r2_perf -O2 ALIEN_NO_SHA_NI=1: " (fmt-res-diag r-elf-ns))))
           ((or (not (fx= (at r-x64-ns 0) 0)) (not (equal elf-out (at r-x64-ns 1))))
            (cons nil (cat "FAIL: r2_perf x64 ALIEN_NO_SHA_NI=1: " (fmt-res-diag r-x64-ns))))
           (t
-           (let* ((pass2 (fx+ pass1 2))
-                  (r-x64-64k (run-ok "r2_perf x64 GC64K" (list x64-bin "--gc-size" "65536"))))
-             (cond
-               ((not (car r-x64-64k)) r-x64-64k)
-               ((not (equal elf-out (at (cdr r-x64-64k) 1)))
-                (cons nil "FAIL: r2_perf x64 GC64K"))
-               (t
-                (let ((pass3 (fx+ pass2 1))
-                      (qemu (ctx-qemu ctx)))
-                  (if (not (null qemu))
-                    (let ((r-a64-64k (run-ok "r2_perf a64 GC64K" (list qemu a64-bin "--gc-size" "65536"))))
-                      (cond
-                        ((not (car r-a64-64k)) r-a64-64k)
-                        ((not (equal elf-out (at (cdr r-a64-64k) 1)))
-                         (cons nil "FAIL: r2_perf a64 GC64K"))
-                        (t (cons t (fx+ pass3 1)))))
-                    (cons t pass3))))))))))))
+           (let ((g (check-gc64k-dual ctx "r2_perf" nil elf-out " GC64K")))
+             (if (car g) (cons t (fx+ (fx+ pass1 3) (cdr g))) g))))))))
 
 ;; ============================================================================
 ;; Section 11: Round 3, Round 4 & Round 5 Regressions (11a - 11s)
@@ -1448,23 +1408,14 @@ send_wire_file \"done.bin\" 0
 
 ;; Compiles src at -O1 and -O2 and verifies both produce expected stripped stdout.
 (def- check-o1-o2 (ctx label stem src expected) !exec
-  (let ((c1 (compile-alien ctx (list "-O1") src (cat stem ".o1"))))
-    (if (not (car c1))
-      c1
-      (let ((c2 (compile-alien ctx (list "-O2") src (cat stem ".o2"))))
-        (if (not (car c2))
-          c2
-          (let ((r1 (run-ok (cat label " -O1") (list (cdr c1)))))
-            (if (not (car r1))
-              r1
-              (let ((r2 (run-ok (cat label " -O2") (list (cdr c2)))))
-                (if (not (car r2))
-                  r2
-                  (let ((o1 (s/rstrip-nl (at (cdr r1) 1)))
-                        (o2 (s/rstrip-nl (at (cdr r2) 1))))
-                    (if (and (equal o1 expected) (equal o2 expected))
-                      (cons t nil)
-                      (cons nil (cat "FAIL: " label " mismatch: o1='" o1 "' o2='" o2 "'")))))))))))))
+  (let* ((r (compile-run-two ctx src (list "-O1") (cat stem ".o1") (cat label " -O1") (list "-O2") (cat stem ".o2")
+                             (cat label " -O2") nil))
+         (o1 (if (car r) (s/rstrip-nl (at (nth 0 (cdr r)) 1)) ""))
+         (o2 (if (car r) (s/rstrip-nl (at (nth 1 (cdr r)) 1)) "")))
+    (cond
+      ((not (car r)) r)
+      ((and (equal o1 expected) (equal o2 expected)) (cons t nil))
+      (t (cons nil (cat "FAIL: " label " mismatch: o1='" o1 "' o2='" o2 "'"))))))
 
 ;; Section 11a: -O2 hygiene (lexical shadowing of =) and positive defstruct ctor/pred/accessor.
 (def- sec-11a-r3-o2-hyg-struct (ctx pass) (!fs !exec)
@@ -1502,23 +1453,15 @@ send_wire_file \"done.bin\" 0
                       (list "--target" "aarch64-linux")))))
     (if (not (car rej))
       rej
-      (let* ((pass1 (fx+ pass 1))
-             (s-ok (write-src ctx "r3_mod_priv_ok.aln"
+      (let ((s-ok (write-src ctx "r3_mod_priv_ok.aln"
 "(module m
   (export pub)
   (def- secret () 42)
   (def pub () (+ (secret) 1)))
 (import m)
 (print (list (pub) (m/pub)))
-"))
-             (dok (diff-file-dual ctx "r3_mod_priv_ok" s-ok nil)))
-        (if (not (car dok))
-          (cons nil (cadr dok))
-          (let ((got (s/rstrip-nl (nth 2 dok)))
-                (pass2 (fx+ pass1 (nth 3 dok))))
-            (if (not (equal got "(43 43)"))
-              (cons nil (cat "FAIL: r3_mod_priv_ok unexpected output: " got))
-              (cons t (fx+ pass2 1)))))))))
+")))
+        (check-dual-output ctx "r3_mod_priv_ok" s-ok nil "(43 43)" "FAIL: r3_mod_priv_ok unexpected output: " "" (fx+ pass 1))))))
 
 ;; Section 11c: force inside xa-try + long symbol parse on x86-64 and aarch64-linux (default + GC64K).
 (def- sec-11c-r3-force-try (ctx pass) (!io !fs !exec)
@@ -1690,17 +1633,13 @@ send_wire_file \"done.bin\" 0
       (cons nil (cadr d))
       (let* ((elf-out (nth 2 d))
              (pass1 (fx+ pass (nth 3 d)))
-             (rx (run-ok "r3_f64_parity x64 GC64K"
-                         (list (sh/path-join (ctx-w ctx) "r3_f64_parity.x64") "--gc-size" "65536" "--call" "main"))))
-        (if (not (car rx))
-          rx
-          (let ((tail (last-line elf-out)))
-            (cond
-              ((not (equal elf-out (at (cdr rx) 1)))
-               (cons nil "FAIL: r3_f64_parity x64 GC64K mismatch"))
-              ((not (equal tail "(done 25759830 0)"))
-               (cons nil (cat "FAIL: r3_f64_parity unexpected tail: " tail)))
-              (t (cons t (fx+ pass1 1))))))))))
+             (rx (check-gc64k-run ctx nil "r3_f64_parity" "x64" (list "--call" "main") elf-out " GC64K mismatch"))
+             (tail (last-line elf-out)))
+        (cond
+          ((not (car rx)) rx)
+          ((not (equal tail "(done 25759830 0)"))
+           (cons nil (cat "FAIL: r3_f64_parity unexpected tail: " tail)))
+          (t (cons t (fx+ pass1 1))))))))
 
 ;; Section 11e: Division and modulo by constants across x86-64 (-O1/-O2) and aarch64.
 (def- sec-11e-r3-div-const (ctx pass) (!io !fs !exec)
@@ -1867,16 +1806,12 @@ send_wire_file \"done.bin\" 0
 (def probe (p) (list (length p) (len p) (vec-len p) (at p -1) (vec-ref p -1)))
 (print (probe (make-pt 1 2)))
 "))
-                      (c3 (compile-alien ctx nil s3 "raw_struct_core.x64")))
-                 (if (not (car c3))
-                   c3
-                   (let ((r3 (run-ok "raw_struct_core" (list (cdr c3)))))
-                     (if (not (car r3))
-                       r3
-                       (let ((got3 (s/rstrip-nl (at (cdr r3) 1))))
-                         (if (not (equal got3 "(3 3 3 2 2)"))
-                           (cons nil (cat "FAIL: raw struct vector operations in core AIR runtime: " got3))
-                           (cons t pass2)))))))))))))))
+                      (c3 (compile-alien ctx nil s3 "raw_struct_core.x64"))
+                      (r3 (if (car c3)
+                            (run-expect "raw_struct_core" (list (cdr c3)) "(3 3 3 2 2)"
+                                        "FAIL: raw struct vector operations in core AIR runtime: " "")
+                            c3)))
+                 (if (car r3) (cons t pass2) r3))))))))))
 
 ;; Checks that an unsound Lean theorem fails both `alien --verify` (non-crash) and direct `lean` kernel verification.
 (def- check-lean-unsound (ctx env-p label aln-name lean-name code) (!fs !exec)
@@ -1902,6 +1837,26 @@ send_wire_file \"done.bin\" 0
       (cons t nil)
       (cons nil (cat "FAIL: alien --verify " label " expected rc=1 and '" needle "': " (fmt-res-diag r-cli))))))
 
+;; Checks that `alien-lean` extracts src to w/lean-name and `lean` accepts it (run-ok labels "alien-lean <label>" and
+;; "lean <label>"); returns the lean run-ok result or the first failure.
+(def- check-lean-accepts (ctx label src lean-name) !exec
+  (let* ((out (sh/path-join (ctx-w ctx) lean-name))
+         (r-ext (run-ok (cat "alien-lean " label) (list (ctx-lean-tool ctx) "--file" src "--out" out))))
+    (if (car r-ext) (run-ok (cat "lean " label) (list (ctx-lean ctx) out)) r-ext)))
+
+;; Checks that `alien --verify --json` accepts and counts a valid standalone theorem and that its extraction passes `lean`.
+(def- check-lean-standalone-ok (ctx env-p) (!fs !exec)
+  (let* ((ok-src (write-src ctx "r3_lean_ok.aln" "(verify-theorem ok () (+ 1 2) 3)\n"))
+         (r-ok-cli (sh/exec-env env-p (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--lean-bin" (ctx-lean-tool ctx) "--verify"
+                                            "--json" "--file" ok-src)
+                     "")))
+    (cond
+      ((not (fx= (at r-ok-cli 0) 0))
+       (cons nil (cat "FAIL: alien --verify rejected valid standalone theorem: " (fmt-res-diag r-ok-cli))))
+      ((not (s/contains (at r-ok-cli 1) "\"theorems\":1,"))
+       (cons nil (cat "FAIL: alien --verify omitted the standalone theorem: " (at r-ok-cli 1))))
+      (t (check-lean-accepts ctx "r3_lean_ok" ok-src "r3_lean_ok.lean")))))
+
 ;; Section 11g: All 8 Lean 4 --verify soundness checks (skips if lean or alien-lean is absent).
 (def- sec-11g-r3-lean-verify (ctx pass) (!io !fs-ro !fs !exec)
   (let ((lean-bin (ctx-lean ctx))
@@ -1914,71 +1869,46 @@ send_wire_file \"done.bin\" 0
              (lean-dir (sh/dirname lean-bin))
              (env-p (list (cons "PATH" (cat lean-dir ":" old-path))))
              (c1 (check-lean-unsound ctx env-p "r3_lean_bad" "r3_lean_bad.aln" "r3_lean_bad.lean"
-                                     "(verify-theorem bad () (int (f32-vec-ref (f32-vec-make 1 3) 0)) nil)\n")))
-        (if (not (car c1))
-          c1
-          (let* ((ok-src (write-src ctx "r3_lean_ok.aln" "(verify-theorem ok () (+ 1 2) 3)\n"))
-                 (ok-lean (sh/path-join (ctx-w ctx) "r3_lean_ok.lean"))
-                 (r-ok-cli (sh/exec-env env-p (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--lean-bin" lean-tool "--verify" "--json" "--file" ok-src) "")))
-            (cond
-              ((not (fx= (at r-ok-cli 0) 0))
-               (cons nil (cat "FAIL: alien --verify rejected valid standalone theorem: " (fmt-res-diag r-ok-cli))))
-              ((not (s/contains (at r-ok-cli 1) "\"theorems\":1,"))
-               (cons nil (cat "FAIL: alien --verify omitted the standalone theorem: " (at r-ok-cli 1))))
-              (t
-               (let ((r-ok-ext (run-ok "alien-lean r3_lean_ok" (list lean-tool "--file" ok-src "--out" ok-lean))))
-                 (if (not (car r-ok-ext))
-                   r-ok-ext
-                   (let ((r-ok-ln (run-ok "lean r3_lean_ok" (list lean-bin ok-lean))))
-                     (if (not (car r-ok-ln))
-                       r-ok-ln
-                       (let ((c3 (check-lean-unsound ctx env-p "bad-at-nil" "r3_law_bad_at_nil.aln" "r3_law_bad_at_nil.lean"
-                                                     "(law bad-at-nil () (if (at nil 0) 1 2) 1)\n")))
-                         (if (not (car c3))
-                           c3
-                           (let* ((ok2-src (write-src ctx "r3_law_ok_at_nil.aln" "(law ok-at-nil () (if (at nil 0) 1 2) 2)\n"))
-                                  (ok2-lean (sh/path-join (ctx-w ctx) "r3_law_ok_at_nil.lean"))
-                                  (r-ok2-ext (run-ok "alien-lean ok-at-nil" (list lean-tool "--file" ok2-src "--out" ok2-lean))))
-                             (if (not (car r-ok2-ext))
-                               r-ok2-ext
-                               (let ((r-ok2-ln (run-ok "lean ok-at-nil" (list lean-bin ok2-lean))))
-                                 (if (not (car r-ok2-ln))
-                                   r-ok2-ln
-                                   (let ((c5 (check-lean-unsound ctx env-p "bad-num-at-map" "r3_bad_num_at_map.aln" "r3_bad_num_at_map.lean"
-                                                                 "(verify-theorem bad-num-at-map () (numberp (at (map 'k 42) 'k)) nil)\n")))
-                                     (if (not (car c5))
-                                       c5
-                                       (let ((c6 (check-lean-cli-reject ctx env-p "bad-at-map-keys" "r3_bad_at_map_keys.aln"
-                                                                        "(verify-theorem bad-at-map-keys () (at (map 'a 1 'b 2) 'a) (at (map 'a 1 'b 2) 'b))\n"
-                                                                        "unsolved goals")))
-                                         (if (not (car c6))
-                                           c6
-                                           (let ((c7 (check-lean-cli-reject ctx env-p "malformed" "r3_lean_malformed.aln"
-                                                                            "(verify-theorem malformed () (+ 1 2) 3 extra)\n"
-                                                                            "Malformed verify-theorem")))
-                                             (if (not (car c7))
-                                               c7
-                                               (let ((c8 (check-lean-cli-reject ctx env-p "impure" "r3_lean_impure.aln"
-                                                                                "(verify-theorem ok () (+ 1 2) 3)\n(print 99)\n"
-                                                                                "print requires capability io")))
-                                                 (if (not (car c8)) c8 (cons t (fx+ pass 1))))))))))))))))))))))))))))
+                                     "(verify-theorem bad () (int (f32-vec-ref (f32-vec-make 1 3) 0)) nil)\n"))
+             (c2 (if (car c1) (check-lean-standalone-ok ctx env-p) c1))
+             (c3 (if (car c2)
+                   (check-lean-unsound ctx env-p "bad-at-nil" "r3_law_bad_at_nil.aln" "r3_law_bad_at_nil.lean"
+                                       "(law bad-at-nil () (if (at nil 0) 1 2) 1)\n")
+                   c2))
+             (c4 (if (car c3)
+                   (check-lean-accepts ctx "ok-at-nil" (write-src ctx "r3_law_ok_at_nil.aln" "(law ok-at-nil () (if (at nil 0) 1 2) 2)\n")
+                                       "r3_law_ok_at_nil.lean")
+                   c3))
+             (c5 (if (car c4)
+                   (check-lean-unsound ctx env-p "bad-num-at-map" "r3_bad_num_at_map.aln" "r3_bad_num_at_map.lean"
+                                       "(verify-theorem bad-num-at-map () (numberp (at (map 'k 42) 'k)) nil)\n")
+                   c4))
+             (c6 (if (car c5)
+                   (check-lean-cli-reject ctx env-p "bad-at-map-keys" "r3_bad_at_map_keys.aln"
+                                          "(verify-theorem bad-at-map-keys () (at (map 'a 1 'b 2) 'a) (at (map 'a 1 'b 2) 'b))\n"
+                                          "unsolved goals")
+                   c5))
+             (c7 (if (car c6)
+                   (check-lean-cli-reject ctx env-p "malformed" "r3_lean_malformed.aln" "(verify-theorem malformed () (+ 1 2) 3 extra)\n"
+                                          "Malformed verify-theorem")
+                   c6))
+             (c8 (if (car c7)
+                   (check-lean-cli-reject ctx env-p "impure" "r3_lean_impure.aln" "(verify-theorem ok () (+ 1 2) 3)\n(print 99)\n"
+                                          "print requires capability io")
+                   c7)))
+        (if (not (car c8)) c8 (cons t (fx+ pass 1)))))))
 
 ;; Section 11h: an -O2 binary's --call main --format-program matches the -O1 binary's.
 (def- sec-11h-r3-fmt-prog (ctx pass) (!fs !exec)
   (let* ((src (write-src ctx "r3_fmt_prog.aln" "(def main () '((def foo (x) (+ x 1)) (print (foo 2))))\n"))
-         (ce (compile-alien ctx (list "-O1") src "r3_fp.o1")))
-    (if (not (car ce))
-      ce
-      (let ((ca (compile-alien ctx (list "-O2") src "r3_fp.o2")))
-        (if (not (car ca))
-          ca
-          (let ((re (run-ok "r3_fp.o1 --format-program" (list (cdr ce) "--call" "main" "--format-program"))))
-            (if (not (car re))
-              re
-              (let ((ra (sh/exec-cmd (list (cdr ca) "--call" "main" "--format-program") "")))
-                (if (or (not (fx= (at ra 0) 0)) (not (equal (at (cdr re) 1) (at ra 1))))
-                  (cons nil (cat "FAIL: -O2 --call main --format-program mismatch: o1=" (at (cdr re) 1) " o2=(" (fmt-res-diag ra) ")"))
-                  (cons t (fx+ pass 1)))))))))))
+         (cs (compile-each ctx src (list (list (list "-O1") "r3_fp.o1") (list (list "-O2") "r3_fp.o2")) nil))
+         (re (if (car cs) (run-ok "r3_fp.o1 --format-program" (list (nth 0 (cdr cs)) "--call" "main" "--format-program")) cs)))
+    (if (not (car re))
+      re
+      (let ((ra (sh/exec-cmd (list (nth 1 (cdr cs)) "--call" "main" "--format-program") "")))
+        (if (or (not (fx= (at ra 0) 0)) (not (equal (at (cdr re) 1) (at ra 1))))
+          (cons nil (cat "FAIL: -O2 --call main --format-program mismatch: o1=" (at (cdr re) 1) " o2=(" (fmt-res-diag ra) ")"))
+          (cons t (fx+ pass 1)))))))
 
 ;; Section 11i: pmap failing element in xa-try with outer/subsequent futures (default + GC64K on x64 & a64).
 (def- sec-11i-r3-pmap-try-fut (ctx pass) (!io !fs !exec)
@@ -2000,14 +1930,8 @@ send_wire_file \"done.bin\" 0
 (def- check-bins-exact (label bins run-args expected) !exec
   (if (null bins)
     (cons t nil)
-    (let* ((b (car bins))
-           (r (run-ok (cat label " " b) (cons b run-args))))
-      (if (not (car r))
-        r
-        (let ((got (s/rstrip-nl (at (cdr r) 1))))
-          (if (not (equal got expected))
-            (cons nil (cat "FAIL: " label " (" b ") got: " got))
-            (check-bins-exact label (cdr bins) run-args expected)))))))
+    (let ((r (run-expect (cat label " " (car bins)) (cons (car bins) run-args) expected (cat "FAIL: " label " (" (car bins) ") got: ") "")))
+      (if (car r) (check-bins-exact label (cdr bins) run-args expected) r))))
 
 ;; Section 11j: R4 with-arena MV & 'dyn + stale-marker leak across x86-64 (-O1/-O2) and aarch64.
 (def- sec-11j-r4-arena-mv (ctx pass) (!io !fs !exec)
@@ -2039,51 +1963,34 @@ send_wire_file \"done.bin\" 0
 (print (main))
 "))
          (exp "((\"ab\" 1 2) (1 10 20) 0)")
-         (c1 (compile-alien ctx (list "-O1") src "r4_amv.o1")))
-    (if (not (car c1))
-      c1
-      (let ((c2 (compile-alien ctx (list "-O2") src "r4_amv.o2")))
-        (if (not (car c2))
-          c2
-          (let ((c5 (compile-alien ctx (list "--target" "aarch64-linux") src "r4_amv.a64")))
-            (if (not (car c5))
-              c5
-              (let ((chk1 (check-bins-exact "r4_arena_mv" (list (cdr c1) (cdr c2)) nil exp)))
-                (if (not (car chk1))
-                  chk1
-                  (let ((chk2 (check-bins-exact "r4_arena_mv GC64K" (list (cdr c1)) (list "--gc-size" "65536") exp)))
-                    (if (not (car chk2))
-                      chk2
-                      (let ((qemu (ctx-qemu ctx)))
-                        (if (null qemu)
-                          (progn
-                            (print "[SKIP] r4_arena_mv a64 run: qemu-aarch64 not found")
-                            (cons t (fx+ pass 1)))
-                          (let ((chk3 (check-a64-exact-modes qemu "r4_arena_mv" (cdr c5) nil exp
-                                                             (list nil (list "--gc-size" "65536")))))
-                            (if (not (car chk3)) chk3 (cons t (fx+ pass 1)))))))))))))))))
+         (cs (compile-each ctx src (list (list (list "-O1") "r4_amv.o1") (list (list "-O2") "r4_amv.o2")
+                                         (list (list "--target" "aarch64-linux") "r4_amv.a64"))
+                           nil))
+         (chk1 (if (car cs) (check-bins-exact "r4_arena_mv" (list (nth 0 (cdr cs)) (nth 1 (cdr cs))) nil exp) cs))
+         (chk2 (if (car chk1) (check-bins-exact "r4_arena_mv GC64K" (list (nth 0 (cdr cs))) (list "--gc-size" "65536") exp) chk1)))
+    (cond
+      ((not (car chk2)) chk2)
+      ((null (ctx-qemu ctx))
+       (progn
+         (print "[SKIP] r4_arena_mv a64 run: qemu-aarch64 not found")
+         (cons t (fx+ pass 1))))
+      (t
+       (let ((chk3 (check-a64-exact-modes (ctx-qemu ctx) "r4_arena_mv" (nth 2 (cdr cs)) nil exp (list nil (list "--gc-size" "65536")))))
+         (if (not (car chk3)) chk3 (cons t (fx+ pass 1))))))))
 
 ;; Runs 4 repeated compile-and-run cycles at -O1 and -O2 verifying deterministic map-keys output.
 (def- check-mapkeys-det-loop (ctx src base i n) !exec
   (if (fx> i n)
     (cons t nil)
-    (let ((ce (compile-alien ctx (list "-O1") src (cat "r4_mk_o1_" (str i)))))
-      (if (not (car ce))
-        ce
-        (let ((cm (compile-alien ctx (list "-O2") src (cat "r4_mk_o2_" (str i)))))
-          (if (not (car cm))
-            cm
-            (let ((re (run-ok "r4_mk_o1" (list (cdr ce)))))
-              (if (not (car re))
-                re
-                (let ((rm (run-ok "r4_mk_o2" (list (cdr cm)))))
-                  (if (not (car rm))
-                    rm
-                    (let ((oe (s/rstrip-nl (at (cdr re) 1)))
-                          (om (s/rstrip-nl (at (cdr rm) 1))))
-                      (if (or (not (equal oe base)) (not (equal om base)))
-                        (cons nil (cat "FAIL: r4_mapkeys_det determinism run=" (str i) " mismatch: base='" base "' o1='" oe "' o2='" om "'"))
-                        (check-mapkeys-det-loop ctx src base (fx+ i 1) n)))))))))))))
+    (let* ((r (compile-run-two ctx src (list "-O1") (cat "r4_mk_o1_" (str i)) "r4_mk_o1" (list "-O2") (cat "r4_mk_o2_" (str i))
+                               "r4_mk_o2" nil))
+           (oe (if (car r) (s/rstrip-nl (at (nth 0 (cdr r)) 1)) ""))
+           (om (if (car r) (s/rstrip-nl (at (nth 1 (cdr r)) 1)) "")))
+      (cond
+        ((not (car r)) r)
+        ((or (not (equal oe base)) (not (equal om base)))
+         (cons nil (cat "FAIL: r4_mapkeys_det determinism run=" (str i) " mismatch: base='" base "' o1='" oe "' o2='" om "'")))
+        (t (check-mapkeys-det-loop ctx src base (fx+ i 1) n))))))
 
 ;; Section 11k: R4 macro & runtime map-keys determinism across 4x compiles at -O1 & -O2 + aarch64 parity.
 (def- sec-11k-r4-mapkeys-det (ctx pass) (!io !fs !exec)
@@ -2187,15 +2094,8 @@ send_wire_file \"done.bin\" 0
 (print (main))
 "))
          (src (write-src ctx "r4_packed_chunk.aln" code))
-         (d (diff-file-dual ctx "r4_packed_chunk" src nil)))
-    (if (not (car d))
-      (cons nil (cadr d))
-      (let ((got (s/rstrip-nl (nth 2 d)))
-            (exp "(16 (78 0 0 0 0 88 88 0 0 0 0 0 0 0 0 0) err err err err err)")
-            (pass1 (fx+ pass (nth 3 d))))
-        (if (not (equal got exp))
-          (cons nil (cat "FAIL: r4_packed_chunk expected '" exp "', got '" got "'"))
-          (cons t (fx+ pass1 1)))))))
+         (exp "(16 (78 0 0 0 0 88 88 0 0 0 0 0 0 0 0 0) err err err err err)"))
+    (check-dual-output ctx "r4_packed_chunk" src nil exp (cat "FAIL: r4_packed_chunk expected '" exp "', got '") "'" pass)))
 
 ;; Section 11m: R4 f64 single-buffer printing edges, leaf inliner, closures, byte-find, and l.memcpy sizes.
 (def- sec-11m-r4-perf-reg (ctx pass) (!io !fs !exec)
@@ -2321,23 +2221,8 @@ send_wire_file \"done.bin\" 0
             (pass1 (fx+ pass (nth 3 d))))
         (if (fx= (len elf-out) 0)
           (cons nil "FAIL: r4_perf_reg empty output")
-          (let ((rx (run-ok "r4_perf_reg x64 GC64K"
-                            (list (sh/path-join (ctx-w ctx) "r4_perf_reg.x64") "--gc-size" "65536"))))
-            (cond
-              ((not (car rx)) rx)
-              ((not (equal elf-out (at (cdr rx) 1)))
-               (cons nil "FAIL: r4_perf_reg x64 GC64K mismatch"))
-              (t
-               (let ((qemu (ctx-qemu ctx)))
-                 (if (null qemu)
-                   (cons t (fx+ pass1 1))
-                   (let ((ra (run-ok "r4_perf_reg a64 GC64K"
-                                     (list qemu (sh/path-join (ctx-w ctx) "r4_perf_reg.a64") "--gc-size" "65536"))))
-                     (cond
-                       ((not (car ra)) ra)
-                       ((not (equal elf-out (at (cdr ra) 1)))
-                        (cons nil "FAIL: r4_perf_reg a64 GC64K mismatch"))
-                       (t (cons t (fx+ pass1 1)))))))))))))))
+          (let ((g (check-gc64k-dual ctx "r4_perf_reg" nil elf-out " GC64K mismatch")))
+            (if (car g) (cons t (fx+ pass1 1)) g)))))))
 
 ;; Section 11n: R4 --profile on leaf helper verifies leaf inliner preserves leaf calls=2 at -O1 and -O2.
 (def- sec-11n-r4-prof-leaf (ctx pass) (!fs !exec)
@@ -2345,28 +2230,22 @@ send_wire_file \"done.bin\" 0
 "(def leaf (x) (+ x 1))
 (def main () (+ (leaf 10) (leaf 20)))
 "))
-         (ce (compile-alien ctx (list "-O1" "--profile") src "r4_prof_leaf.o1")))
-    (if (not (car ce))
-      ce
-      (let ((ca (compile-alien ctx (list "-O2" "--profile") src "r4_prof_leaf.o2")))
-        (if (not (car ca))
-          ca
-          (let ((re (run-ok "r4_prof_leaf.o1" (list (cdr ce) "--call" "main" "--profile"))))
-            (if (not (car re))
-              re
-              (let ((ra (run-ok "r4_prof_leaf.o2" (list (cdr ca) "--call" "main" "--profile"))))
-                (if (not (car ra))
-                  ra
-                  (let ((oe (s/rstrip-nl (at (cdr re) 1)))
-                        (oa (s/rstrip-nl (at (cdr ra) 1)))
-                        (ce-cnt (extract-leaf-calls (at (cdr re) 2)))
-                        (ca-cnt (extract-leaf-calls (at (cdr ra) 2))))
-                    (cond
-                      ((or (not (equal oe "32")) (not (equal oa "32")))
-                       (cons nil (cat "FAIL: r4_prof_leaf stdout mismatch (o1='" oe "' o2='" oa "')")))
-                      ((or (not (equal ce-cnt "2")) (not (equal ca-cnt "2")))
-                       (cons nil (cat "FAIL: r4_prof_leaf call count expected 2 (o1='" ce-cnt "' o2='" ca-cnt "') o2 err: " (at (cdr ra) 2))))
-                      (t (cons t (fx+ pass 1))))))))))))))
+         (r (compile-run-two ctx src (list "-O1" "--profile") "r4_prof_leaf.o1" "r4_prof_leaf.o1" (list "-O2" "--profile")
+                             "r4_prof_leaf.o2" "r4_prof_leaf.o2" (list "--call" "main" "--profile"))))
+    (if (not (car r))
+      r
+      (let* ((re (nth 0 (cdr r)))
+             (ra (nth 1 (cdr r)))
+             (oe (s/rstrip-nl (at re 1)))
+             (oa (s/rstrip-nl (at ra 1)))
+             (ce-cnt (extract-leaf-calls (at re 2)))
+             (ca-cnt (extract-leaf-calls (at ra 2))))
+        (cond
+          ((or (not (equal oe "32")) (not (equal oa "32")))
+           (cons nil (cat "FAIL: r4_prof_leaf stdout mismatch (o1='" oe "' o2='" oa "')")))
+          ((or (not (equal ce-cnt "2")) (not (equal ca-cnt "2")))
+           (cons nil (cat "FAIL: r4_prof_leaf call count expected 2 (o1='" ce-cnt "' o2='" ca-cnt "') o2 err: " (at ra 2))))
+          (t (cons t (fx+ pass 1))))))))
 
 ;; Section 11o: R5 arena unwind MV + non-symbol-head with-arena across x64 (-O1/-O2) and a64 under GC64K.
 (def- sec-11o-r5-arena-mv (ctx pass) (!io !fs !exec)
@@ -2397,30 +2276,20 @@ send_wire_file \"done.bin\" 0
 
 (print (main))
 "))
-         (d (diff-file-dual ctx "r5_arena_mv" src nil)))
-    (if (not (car d))
-      (cons nil (cadr d))
-      (let ((got (s/rstrip-nl (nth 2 d)))
-            (exp "(10 20 30 40 9 10 11 12 13 (1 2 3 4 5 6 7 8))")
-            (pass1 (fx+ pass (nth 3 d))))
-        (if (not (equal got exp))
-          (cons nil (cat "FAIL: r5_arena_mv expected '" exp "', got '" got "'"))
-          (let* ((o2-bin (sh/path-join (ctx-w ctx) "r5_arena_mv.o2"))
-                 (x64-bin (sh/path-join (ctx-w ctx) "r5_arena_mv.x64"))
-                 (chk (check-bins-exact "r5_arena_mv GC64K" (list o2-bin x64-bin) (list "--gc-size" "65536") exp)))
-            (if (not (car chk))
-              chk
-              (let ((qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (cons t (fx+ pass1 1))
-                  (let ((ra (run-ok "r5_arena_mv a64 GC64K"
-                                    (list qemu (sh/path-join (ctx-w ctx) "r5_arena_mv.a64") "--gc-size" "65536"))))
-                    (if (not (car ra))
-                      ra
-                      (let ((got-a (s/rstrip-nl (at (cdr ra) 1))))
-                        (if (not (equal got-a exp))
-                          (cons nil (cat "FAIL: r5_arena_mv a64 GC64K got '" got-a "'"))
-                          (cons t (fx+ pass1 1)))))))))))))))
+         (exp "(10 20 30 40 9 10 11 12 13 (1 2 3 4 5 6 7 8))")
+         (d (check-dual-output ctx "r5_arena_mv" src nil exp (cat "FAIL: r5_arena_mv expected '" exp "', got '") "'" pass))
+         (w (ctx-w ctx))
+         (chk (if (car d)
+                (check-bins-exact "r5_arena_mv GC64K" (list (sh/path-join w "r5_arena_mv.o2") (sh/path-join w "r5_arena_mv.x64"))
+                                  (list "--gc-size" "65536") exp)
+                d)))
+    (cond
+      ((not (car chk)) chk)
+      ((null (ctx-qemu ctx)) d)
+      (t
+       (let ((ra (run-expect "r5_arena_mv a64 GC64K" (list (ctx-qemu ctx) (sh/path-join w "r5_arena_mv.a64") "--gc-size" "65536") exp
+                             "FAIL: r5_arena_mv a64 GC64K got '" "'")))
+         (if (car ra) d ra))))))
 
 ;; Section 11p: R5 xa-write-elf-raw improper list & 0-byte chunk + NaN map-keys + 0.0/-0.0 FBIP map-put parity.
 (def- sec-11p-r5-data-edges (ctx pass) (!io !fs !exec)
@@ -2501,22 +2370,14 @@ send_wire_file \"done.bin\" 0
 
 (print (main))
 "))
-         (d (diff-file-dual ctx "r5_region_quote" src nil)))
-    (if (not (car d))
-      (cons nil (cadr d))
-      (let ((got (s/rstrip-nl (nth 2 d)))
-            (exp "(37 114 err err 5 6 (t t t t))")
-            (pass1 (fx+ pass (nth 3 d))))
-        (if (not (equal got exp))
-          (cons nil (cat "FAIL: r5_region_quote expected '" exp "', got '" got "'"))
-          (let ((c-o2 (compile-alien ctx (list "-O2") src "r5_region_quote.o2")))
-            (if (not (car c-o2))
-              c-o2
-              (let ((c-caps (compile-alien ctx (list "--caps" "io,try") src "r5_region_quote.caps")))
-                (if (not (car c-caps))
-                  c-caps
-                  (let ((chk (check-bins-exact "r5_region_quote" (list (cdr c-o2) (cdr c-caps)) nil exp)))
-                    (if (not (car chk)) chk (cons t (fx+ pass1 1)))))))))))))
+         (exp "(37 114 err err 5 6 (t t t t))")
+         (d (check-dual-output ctx "r5_region_quote" src nil exp (cat "FAIL: r5_region_quote expected '" exp "', got '") "'" pass))
+         (cs (if (car d)
+               (compile-each ctx src (list (list (list "-O2") "r5_region_quote.o2") (list (list "--caps" "io,try") "r5_region_quote.caps"))
+                             nil)
+               d))
+         (chk (if (car cs) (check-bins-exact "r5_region_quote" (cdr cs) nil exp) cs)))
+    (if (car chk) d chk)))
 
 ;; Section 11r: R5 unforced/arena-forced futures weak sweep + sdiv/srem const SR + spawn cap-err cleanup.
 (def- sec-11r-r5-rt-sdiv-spawn (ctx pass) (!io !fs !exec)
@@ -2585,26 +2446,10 @@ send_wire_file \"done.bin\" 0
       (cons nil (cadr d))
       (let* ((elf-out (nth 2 d))
              (pass1 (fx+ pass (nth 3 d)))
-             (rx (run-ok "r5_rt_sdiv x64 GC64K"
-                         (list (sh/path-join (ctx-w ctx) "r5_rt_sdiv.x64") "--gc-size" "65536"))))
-        (cond
-          ((not (car rx)) rx)
-          ((not (equal elf-out (at (cdr rx) 1)))
-           (cons nil "FAIL: r5_rt_sdiv x64 GC64K mismatch"))
-          (t
-           (let* ((qemu (ctx-qemu ctx))
-                  (ra-ok (if (null qemu)
-                           (cons t nil)
-                           (let ((ra (run-ok "r5_rt_sdiv a64 GC64K"
-                                             (list qemu (sh/path-join (ctx-w ctx) "r5_rt_sdiv.a64") "--gc-size" "65536"))))
-                             (cond
-                               ((not (car ra)) ra)
-                               ((not (equal elf-out (at (cdr ra) 1)))
-                                (cons nil "FAIL: r5_rt_sdiv a64 GC64K mismatch"))
-                               (t (cons t nil)))))))
-             (if (not (car ra-ok))
-               ra-ok
-               (let* ((s2 (write-src ctx "r5_spawn_cap_err.aln"
+             (g (check-gc64k-dual ctx "r5_rt_sdiv" nil elf-out " GC64K mismatch")))
+        (if (not (car g))
+          g
+          (let* ((s2 (write-src ctx "r5_spawn_cap_err.aln"
 "(def nest-vec (n v)
   (if (<= n 0) v (nest-vec (- n 1) (vec v))))
 
@@ -2633,8 +2478,8 @@ send_wire_file \"done.bin\" 0
 
 (print (main))
 "))
-                      (chk (check-dual-exact-gc64k ctx "r5_spawn_cap_err" "r5_spawn_cap_err" s2 nil "(25 125 t t)")))
-                 (if (not (car chk)) chk (cons t (fx+ pass1 1))))))))))))
+                 (chk (check-dual-exact-gc64k ctx "r5_spawn_cap_err" "r5_spawn_cap_err" s2 nil "(25 125 t t)")))
+            (if (not (car chk)) chk (cons t (fx+ pass1 1)))))))))
 
 ;; Runs r5_future_receiver under ulimit -v 3145728 and timeout 60 with GC64K, asserting "(48 20000 t)".
 (def- run-future-receiver-one (tbin label cmd-prefix) !exec
@@ -2704,23 +2549,18 @@ send_wire_file \"done.bin\" 0
                 (let ((m3 (recv-timeout 20000)))
                   (if (null m3) (list 'fail-no-measure) (cdr m3)))))))))))
 "))
-             (cx (compile-alien ctx nil src "r5_future_receiver.x64")))
-        (if (not (car cx))
-          cx
-          (let ((rx (run-future-receiver-one tbin "x64" (list (cdr cx)))))
-            (if (not (car rx))
-              rx
-              (let ((pass1 (fx+ pass 1))
-                    (qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (progn
-                    (print "[SKIP] r5_future_receiver aarch64 run: qemu-aarch64 not found")
-                    (cons t pass1))
-                  (let ((ca (compile-alien ctx (list "--target" "aarch64-linux") src "r5_future_receiver.a64")))
-                    (if (not (car ca))
-                      ca
-                      (let ((ra (run-future-receiver-one tbin "a64" (list qemu (cdr ca)))))
-                        (if (not (car ra)) ra (cons t (fx+ pass1 1)))))))))))))))
+             (cx (compile-alien ctx nil src "r5_future_receiver.x64"))
+             (rx (if (car cx) (run-future-receiver-one tbin "x64" (list (cdr cx))) cx)))
+        (cond
+          ((not (car rx)) rx)
+          ((null (ctx-qemu ctx))
+           (progn
+             (print "[SKIP] r5_future_receiver aarch64 run: qemu-aarch64 not found")
+             (cons t (fx+ pass 1))))
+          (t
+           (let* ((ca (compile-alien ctx (list "--target" "aarch64-linux") src "r5_future_receiver.a64"))
+                  (ra (if (car ca) (run-future-receiver-one tbin "a64" (list (ctx-qemu ctx) (cdr ca))) ca)))
+             (if (not (car ra)) ra (cons t (fx+ pass 2))))))))))
 
 ;; ============================================================================
 ;; Section 12: Typed Alien-S rt_w1d_cmp_bytes Live Parity (Default + GC64K)
@@ -2955,26 +2795,14 @@ send_wire_file \"done.bin\" 0
             (pass1 (fx+ pass (nth 3 d))))
         (if (not (equal got exp))
           (cons nil (cat "FAIL: typed_s_cmp_bytes expected '" exp "', got '" got "'"))
-          (let ((rx (run-ok "typed_s_cmp_bytes x64 GC64K"
-                            (list (sh/path-join (ctx-w ctx) "typed_s_cmp_bytes.x64") "--gc-size" "65536"))))
+          (let ((g (check-gc64k-dual ctx "typed_s_cmp_bytes" nil elf-out " GC64K mismatch")))
             (cond
-              ((not (car rx)) rx)
-              ((not (equal elf-out (at (cdr rx) 1)))
-               (cons nil "FAIL: typed_s_cmp_bytes x64 GC64K mismatch"))
-              (t
-               (let ((pass2 (fx+ pass1 1))
-                     (qemu (ctx-qemu ctx)))
-                 (if (null qemu)
-                   (progn
-                     (print "[SKIP] typed_s_cmp_bytes a64 GC64K: qemu-aarch64 not found")
-                     (cons t pass2))
-                   (let ((ra (run-ok "typed_s_cmp_bytes a64 GC64K"
-                                     (list qemu (sh/path-join (ctx-w ctx) "typed_s_cmp_bytes.a64") "--gc-size" "65536"))))
-                     (cond
-                       ((not (car ra)) ra)
-                       ((not (equal elf-out (at (cdr ra) 1)))
-                        (cons nil "FAIL: typed_s_cmp_bytes a64 GC64K mismatch"))
-                       (t (cons t (fx+ pass2 1)))))))))))))))
+              ((not (car g)) g)
+              ((fx= (cdr g) 0)
+               (progn
+                 (print "[SKIP] typed_s_cmp_bytes a64 GC64K: qemu-aarch64 not found")
+                 (cons t (fx+ pass1 1))))
+              (t (cons t (fx+ pass1 2))))))))))
 
 ;; ============================================================================
 ;; Section 13: Typed Alien-S Data Diff (-O1/-O2 + GC64K) & u8-vec-find Fuel
@@ -3020,52 +2848,24 @@ send_wire_file \"done.bin\" 0
           ((not (s/contains elf-out "((1 127 128 254) (1 127 128 255) (1 128 0 0))"))
            (cons nil (cat "FAIL: typed_s_data_diff missing expected sorted high-byte order: " elf-out)))
           (t
-           (let ((rx1 (run-ok "typed_s_data_diff x64 GC64K"
-                              (list (sh/path-join (ctx-w ctx) "typed_s_data_diff.x64") "--gc-size" "65536"))))
-             (cond
-               ((not (car rx1)) rx1)
-               ((not (equal elf-out (at (cdr rx1) 1)))
-                (cons nil "FAIL: typed_s_data_diff x64 GC64K mismatch"))
-               (t
-                (let* ((pass2 (fx+ pass1 1))
-                       (qemu (ctx-qemu ctx))
-                       (st-a64 (if (null qemu)
-                                 (progn
-                                   (print "[SKIP] typed_s_data_diff a64 GC64K: qemu-aarch64 not found")
-                                   (cons t pass2))
-                                 (let ((ra1 (run-ok "typed_s_data_diff a64 GC64K"
-                                                    (list qemu (sh/path-join (ctx-w ctx) "typed_s_data_diff.a64") "--gc-size" "65536"))))
-                                   (cond
-                                     ((not (car ra1)) ra1)
-                                     ((not (equal elf-out (at (cdr ra1) 1)))
-                                      (cons nil "FAIL: typed_s_data_diff a64 GC64K mismatch"))
-                                     (t (cons t (fx+ pass2 1))))))))
-                  (if (not (car st-a64))
-                    st-a64
-                    (let ((pass3 (cdr st-a64))
-                          (co-elf (compile-alien ctx (list "--lib-dir" "lib" "-O2")
-                                                 "tests/alien_s/alien_s_data_diff.aln" "typed_s_data_diff_o2.x64")))
-                      (if (not (car co-elf))
-                        co-elf
-                        (let ((co-x64 co-elf))
-                          (if (not (car co-x64))
-                            co-x64
-                            (let ((co-a64 (compile-alien ctx (list "--lib-dir" "lib" "--target" "aarch64-linux" "-O2")
-                                                         "tests/alien_s/alien_s_data_diff.aln" "typed_s_data_diff_o2.a64")))
-                              (if (not (car co-a64))
-                                co-a64
-                                (let ((ro-elf (run-ok "typed_s_data_diff -O2" (list (cdr co-elf)))))
-                                  (cond
-                                    ((not (car ro-elf)) ro-elf)
-                                    ((not (equal elf-out (at (cdr ro-elf) 1)))
-                                     (cons nil "FAIL: typed_s_data_diff -O1 vs -O2 mismatch"))
-                                    (t
-                                     (let ((st-o2 (check-data-diff-o2-modes ctx (cdr co-x64) (cdr co-a64) elf-out
-                                                                            (list nil (list "--gc-size" "65536")) pass3)))
-                                       (if (not (car st-o2))
-                                         st-o2
-                                         (let* ((pass4 (cdr st-o2))
-                                                (fsrc (write-src ctx "typed_s_u8find_fuel.aln"
+           (let* ((g (check-gc64k-dual ctx "typed_s_data_diff" nil elf-out " GC64K mismatch"))
+                  (_sk (if (and (car g) (fx= (cdr g) 0)) (print "[SKIP] typed_s_data_diff a64 GC64K: qemu-aarch64 not found") nil))
+                  (cs (if (car g)
+                        (compile-each ctx "tests/alien_s/alien_s_data_diff.aln"
+                                      (list (list (list "--lib-dir" "lib" "-O2") "typed_s_data_diff_o2.x64")
+                                            (list (list "--lib-dir" "lib" "--target" "aarch64-linux" "-O2") "typed_s_data_diff_o2.a64"))
+                                      nil)
+                        g))
+                  (ro (if (car cs) (run-ok "typed_s_data_diff -O2" (list (car (cdr cs)))) cs))
+                  (st-o2 (cond
+                           ((not (car ro)) ro)
+                           ((not (equal elf-out (at (cdr ro) 1))) (cons nil "FAIL: typed_s_data_diff -O1 vs -O2 mismatch"))
+                           (t (check-data-diff-o2-modes ctx (car (cdr cs)) (cadr (cdr cs)) elf-out
+                                                        (list nil (list "--gc-size" "65536")) (fx+ pass1 (fx+ 1 (cdr g))))))))
+             (if (not (car st-o2))
+               st-o2
+               (let* ((exp "(ok -1 err \"Sandbox fuel limit exceeded\")")
+                      (fsrc (write-src ctx "typed_s_u8find_fuel.aln"
 "(def- mk-x64-u8find-pkg (find-addr jitvbase)
   (let* ((tbytes (bytes-concat
                    (list
@@ -3125,16 +2925,9 @@ send_wire_file \"done.bin\" 0
     (list (at ok-r 0) (at ok-r 1) (at low-r 0) (at low-r 1))))
 
 (print (main))
-"))
-                                                (df (diff-file-dual ctx "typed_s_u8find_fuel" fsrc nil)))
-                                           (if (not (car df))
-                                             (cons nil (cadr df))
-                                             (let ((got (s/rstrip-nl (nth 2 df)))
-                                                   (exp "(ok -1 err \"Sandbox fuel limit exceeded\")")
-                                                   (pass5 (fx+ pass4 (nth 3 df))))
-                                               (if (not (equal got exp))
-                                                 (cons nil (cat "FAIL: typed_s_u8find_fuel expected '" exp "', got: " got))
-                                                 (cons t (fx+ pass5 1))))))))))))))))))))))))))))
+")))
+                 (check-dual-output ctx "typed_s_u8find_fuel" fsrc nil exp
+                                    (cat "FAIL: typed_s_u8find_fuel expected '" exp "', got: ") "" (cdr st-o2)))))))))))
 
 ;; F5: list walkers `rt_b_length` / `rt_b_nth` charge sandbox fuel (1 unit per 64 nodes) on x86-64 and AArch64
 ;; alike: a crafted JIT unit tail-jumps into each routine under xa-jit-sandbox with high and low fuel.
@@ -3206,14 +2999,8 @@ send_wire_file \"done.bin\" 0
 
 (print (main))
 "))
-         (df (diff-file-dual ctx "list_walk_fuel" fsrc nil)))
-    (if (not (car df))
-      (cons nil (cadr df))
-      (let ((got (s/rstrip-nl (nth 2 df)))
-            (exp "(8000 8000 ok 8000 err \"Sandbox fuel limit exceeded\" ok 8000 err \"Sandbox fuel limit exceeded\")"))
-        (if (not (equal got exp))
-          (cons nil (cat "FAIL: list_walk_fuel expected '" exp "', got: " got))
-          (cons t (fx+ pass (fx+ (nth 3 df) 1))))))))
+         (exp "(8000 8000 ok 8000 err \"Sandbox fuel limit exceeded\" ok 8000 err \"Sandbox fuel limit exceeded\")"))
+    (check-dual-output ctx "list_walk_fuel" fsrc nil exp (cat "FAIL: list_walk_fuel expected '" exp "', got: ") "" pass)))
 
 ;; Runs argv with an optional timeout wrapper (seconds string) and returns #(rc out err).
 (def- run-with-opt-timeout (ctx secs-str argv) !exec
@@ -3222,26 +3009,24 @@ send_wire_file \"done.bin\" 0
       (sh/exec-cmd argv "")
       (sh/exec-cmd (cons tbin (cons secs-str argv)) ""))))
 
+;; Runs argv-prefix with heap-mode flags margs and --call main (timeout secs when available), requiring rc 0 and
+;; stripped stdout+stderr equal to exp; failures read fail-prefix " (<mode>) " fail-mid got.
+(def- check-mode-main (ctx secs argv-prefix margs exp fail-prefix fail-mid) !exec
+  (let* ((r (run-with-opt-timeout ctx secs (append argv-prefix (append margs (list "--call" "main")))))
+         (got (s/rstrip-nl (cat (at r 1) (at r 2)))))
+    (if (and (fx= (at r 0) 0) (equal got exp))
+      (cons t nil)
+      (cons nil (cat fail-prefix " (" (if (null margs) "" "--gc-size 65536") ") " fail-mid got)))))
+
 ;; Checks r2_gc_alias x64 and optional a64 outputs for each heap mode list in modes.
 (def- check-r2-gc-alias-modes (ctx x64-bin a64-bin exp modes) !exec
   (if (null modes)
     (cons t nil)
-    (let* ((margs (car modes))
-           (mlbl (if (null margs) "" "--gc-size 65536"))
-           (x-argv (cons x64-bin (append margs (list "--call" "main"))))
-           (rx (run-with-opt-timeout ctx "60" x-argv))
-           (ox (s/rstrip-nl (cat (at rx 1) (at rx 2)))))
-      (if (or (not (fx= (at rx 0) 0)) (not (equal ox exp)))
-        (cons nil (cat "FAIL: r2_gc_alias x64 (" mlbl ") got: " ox))
-        (let ((qemu (ctx-qemu ctx)))
-          (if (null qemu)
-            (check-r2-gc-alias-modes ctx x64-bin a64-bin exp (cdr modes))
-            (let* ((a-argv (cons qemu (cons a64-bin (append margs (list "--call" "main")))))
-                   (ra (run-with-opt-timeout ctx "120" a-argv))
-                   (oa (s/rstrip-nl (cat (at ra 1) (at ra 2)))))
-              (if (or (not (fx= (at ra 0) 0)) (not (equal oa exp)))
-                (cons nil (cat "FAIL: r2_gc_alias a64 (" mlbl ") got: " oa))
-                (check-r2-gc-alias-modes ctx x64-bin a64-bin exp (cdr modes))))))))))
+    (let* ((rx (check-mode-main ctx "60" (list x64-bin) (car modes) exp "FAIL: r2_gc_alias x64" "got: "))
+           (ra (if (and (car rx) (not (null (ctx-qemu ctx))))
+                 (check-mode-main ctx "120" (list (ctx-qemu ctx) a64-bin) (car modes) exp "FAIL: r2_gc_alias a64" "got: ")
+                 rx)))
+      (if (car ra) (check-r2-gc-alias-modes ctx x64-bin a64-bin exp (cdr modes)) ra))))
 
 ;; Section 14: R2 runtime/GC regressions (old-alt aliasing in spawn/pmap and frozen symbol `t`) under default and GC64K.
 (def- sec-14-r2-gc-alias (ctx pass) (!io !fs !exec)
@@ -3266,35 +3051,26 @@ send_wire_file \"done.bin\" 0
 (def t-freeze () (let* ((b (probe)) (_ (alloc-junk 20000 nil)) (a (probe))) (list b a)))
 (def main () !actors (list (t-spawn) (t-pmap) (t-freeze)))
 "))
-         (c-x64 (compile-alien ctx nil src "r2_gc_alias.x64")))
-    (if (not (car c-x64))
-      c-x64
-      (let ((c-a64 (compile-alien ctx (list "--target" "aarch64-linux") src "r2_gc_alias.a64")))
-        (if (not (car c-a64))
-          c-a64
-          (let* ((exp "((3000 4000 4000 8000 8000) ((3001 3002 3003 3004 3005 3006 3007 3008) (29001 29002 29003 29004 29005 29006 29007 29008)) ((t t 42 t) (t t 42 t)))")
-                 (chk (check-r2-gc-alias-modes ctx (cdr c-x64) (cdr c-a64) exp
-                        (list nil (list "--gc-size" "65536")))))
-            (if (not (car chk))
-              chk
-              (progn
-                (if (null (ctx-qemu ctx))
-                  (print "[SKIP] r2_gc_alias aarch64 run: qemu-aarch64 not found")
-                  nil)
-                (cons t (fx+ pass 1))))))))))
+         (cs (compile-x64-a64 ctx src "r2_gc_alias"))
+         (exp "((3000 4000 4000 8000 8000) ((3001 3002 3003 3004 3005 3006 3007 3008) (29001 29002 29003 29004 29005 29006 29007 29008)) ((t t 42 t) (t t 42 t)))")
+         (chk (if (car cs)
+                (check-r2-gc-alias-modes ctx (nth 0 (cdr cs)) (nth 1 (cdr cs)) exp (list nil (list "--gc-size" "65536")))
+                cs)))
+    (if (not (car chk))
+      chk
+      (progn
+        (if (null (ctx-qemu ctx))
+          (print "[SKIP] r2_gc_alias aarch64 run: qemu-aarch64 not found")
+          nil)
+        (cons t (fx+ pass 1))))))
 
 ;; Checks one fbip_arena binary across default heap and GC64K modes.
 (def- check-fbip-arena-modes (ctx rt-name bin-path modes) !exec
   (if (null modes)
     (cons t nil)
-    (let* ((margs (car modes))
-           (mlbl (if (null margs) "" "--gc-size 65536"))
-           (argv (cons bin-path (append margs (list "--call" "main"))))
-           (r (run-with-opt-timeout ctx "60" argv))
-           (got (s/rstrip-nl (cat (at r 1) (at r 2)))))
-      (if (or (not (fx= (at r 0) 0)) (not (equal got "(111 . 999999)")))
-        (cons nil (cat "FAIL: fbip_arena " rt-name " (" mlbl ") expected '(111 . 999999)' (m0 intact), got: " got))
-        (check-fbip-arena-modes ctx rt-name bin-path (cdr modes))))))
+    (let ((r (check-mode-main ctx "60" (list bin-path) (car modes) "(111 . 999999)" (cat "FAIL: fbip_arena " rt-name)
+                              "expected '(111 . 999999)' (m0 intact), got: ")))
+      (if (car r) (check-fbip-arena-modes ctx rt-name bin-path (cdr modes)) r))))
 
 ;; Section 15: FBIP map-put through an arena-evacuated handle.
 (def- sec-15-fbip-arena (ctx pass) (!io !fs-ro !fs !exec)
@@ -3330,21 +3106,17 @@ send_wire_file \"done.bin\" 0
          (m4b-bin (sh/path-join w "fbip_arena.x64"))
          (c-drv (run-ok "fbip_arena_drv compile"
                   (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
-                        "--aln-file-arg" drv-src "--out-elf" drv-bin))))
-    (if (not (car c-drv))
-      c-drv
-      (let ((e-m4b (run-ok "fbip_arena emit"
-                     (list drv-bin "--call" "xa-tfa-m4b-elf"
-                           "--file-arg" airh "--out-elf" m4b-bin))))
-        (cond
-          ((not (car e-m4b)) e-m4b)
-          ((not (sh/chmod 493 m4b-bin))
-           (cons nil "FAIL: fbip_arena chmod +x failed"))
-          (t
-           (let ((r-m4b (check-fbip-arena-modes ctx "x86-64" m4b-bin (list nil (list "--gc-size" "65536")))))
-             (if (not (car r-m4b))
-               r-m4b
-               (cons t (fx+ pass 1))))))))))
+                        "--aln-file-arg" drv-src "--out-elf" drv-bin)))
+         (e-m4b (if (car c-drv)
+                  (run-ok "fbip_arena emit" (list drv-bin "--call" "xa-tfa-m4b-elf" "--file-arg" airh "--out-elf" m4b-bin))
+                  c-drv)))
+    (cond
+      ((not (car e-m4b)) e-m4b)
+      ((not (sh/chmod 493 m4b-bin))
+       (cons nil "FAIL: fbip_arena chmod +x failed"))
+      (t
+       (let ((r-m4b (check-fbip-arena-modes ctx "x86-64" m4b-bin (list nil (list "--gc-size" "65536")))))
+         (if (not (car r-m4b)) r-m4b (cons t (fx+ pass 1))))))))
 
 ;; Helper compiling one o2audit regression case at -O2 via m4b or a64 full compiler entry and verifying expected output.
 (def- check-o2audit-case (ctx label call-nm src-path exp-str out-name use-qemu) (!io !fs-ro !fs !exec)
@@ -3365,24 +3137,32 @@ send_wire_file \"done.bin\" 0
            (cons t nil)
            (cons nil (cat "FAIL: " label " rc=" (str (at r 0)) " expected=" exp-str " got=" got))))))))
 
+;; Runs check-o2audit-case on each (label src expected stem) row through compiler entry call-nm, labelling it
+;; "<label><tag>" and naming its binary <stem><suffix>; returns (t . nil) or the first failure.
+(def- check-o2audit-rows (ctx rows call-nm tag suffix use-qemu) (!io !fs-ro !fs !exec)
+  (if (null rows)
+    (cons t nil)
+    (let* ((row (car rows))
+           (r (check-o2audit-case ctx (cat (nth 0 row) tag) call-nm (nth 1 row) (nth 2 row) (cat (nth 3 row) suffix) use-qemu)))
+      (if (car r) (check-o2audit-rows ctx (cdr rows) call-nm tag suffix use-qemu) r))))
+
+;; Runs the o2audit rows at m4b -O2 and then, when qemu-aarch64 is present, at a64 -O2; returns (t . pass + 1) or the
+;; first failure.
+(def- check-o2audit-m4b-a64 (ctx rows pass) (!io !fs-ro !fs !exec)
+  (let* ((rm (check-o2audit-rows ctx rows "xa-compile-air-m4b-elf-full" " m4b -O2" "_m4b_o2" nil))
+         (has-q (and (stringp (ctx-qemu ctx)) (fx> (len (ctx-qemu ctx)) 0)))
+         (ra (if (and (car rm) has-q) (check-o2audit-rows ctx rows "xa-compile-air-a64-to-elf-full" " a64 -O2" "_a64_o2" t) rm)))
+    (if (car ra) (cons t (fx+ pass 1)) ra)))
+
 ;; Section 16: Opus O2 audit m4b -O2 & a64 -O2 parity for F1 (mlin with-arena) and P5 (self-TCO param guards).
 (def- sec-16-o2audit-o2 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((f1-src "tests/regress/o/o2audit_f1_mlin_with_arena.aln")
-         (f1-exp (s/trim-right (read-file "tests/regress/o/o2audit_f1_mlin_with_arena.expected")))
-         (p5-src "tests/regress/o/o2audit_p5_air_self_tco_pguards.aln")
-         (p5-exp (s/trim-right (read-file "tests/regress/o/o2audit_p5_air_self_tco_pguards.expected")))
-         (r1 (check-o2audit-case ctx "F1 m4b -O2" "xa-compile-air-m4b-elf-full" f1-src f1-exp "f1_m4b_o2" nil))
-         (r2 (if (car r1)
-               (check-o2audit-case ctx "P5 m4b -O2" "xa-compile-air-m4b-elf-full" p5-src p5-exp "p5_m4b_o2" nil)
-               r1))
-         (has-q (and (stringp (ctx-qemu ctx)) (fx> (len (ctx-qemu ctx)) 0)))
-         (r3 (if (and (car r2) has-q)
-               (check-o2audit-case ctx "F1 a64 -O2" "xa-compile-air-a64-to-elf-full" f1-src f1-exp "f1_a64_o2" t)
-               r2))
-         (r4 (if (and (car r3) has-q)
-               (check-o2audit-case ctx "P5 a64 -O2" "xa-compile-air-a64-to-elf-full" p5-src p5-exp "p5_a64_o2" t)
-               r3)))
-    (if (car r4) (cons t (fx+ pass 1)) r4)))
+  (check-o2audit-m4b-a64
+    ctx
+    (list (list "F1" "tests/regress/o/o2audit_f1_mlin_with_arena.aln"
+                (s/trim-right (read-file "tests/regress/o/o2audit_f1_mlin_with_arena.expected")) "f1")
+          (list "P5" "tests/regress/o/o2audit_p5_air_self_tco_pguards.aln"
+                (s/trim-right (read-file "tests/regress/o/o2audit_p5_air_self_tco_pguards.expected")) "p5"))
+    pass))
 
 ;; Extracts N from the first "GC_COLLECTIONS=N" in --gc-stats stderr text, or -1 when absent.
 (def- gc-collections-of (err)
@@ -3543,47 +3323,41 @@ send_wire_file \"done.bin\" 0
   (!actors)
   (list (grow-keep) (grow-nested) (grow-exhaust) (grow-escape) (grow-unwind) (grow-pmap)))
 "))
-         (c-x64 (compile-alien ctx nil src "arena_grow.x64")))
-    (if (not (car c-x64))
-      c-x64
-      (let ((c-a64 (compile-alien ctx (list "--target" "aarch64-linux") src "arena_grow.a64")))
-        (if (not (car c-a64))
-          c-a64
-          (let ((rx (check-arena-grow-arch ctx "x64" (list (cdr c-x64)))))
-            (if (not (car rx))
-              rx
-              (let ((qemu (ctx-qemu ctx)))
-                (if (null qemu)
-                  (progn
-                    (print "[SKIP] air-m4b arena growth aarch64 run: qemu-aarch64 not found")
-                    (cons t (fx+ pass 1)))
-                  (let ((ra (check-arena-grow-arch ctx "a64" (list qemu (cdr c-a64)))))
-                    (if (not (car ra))
-                      ra
-                      (cons t (fx+ pass 2)))))))))))))
+         (cs (compile-x64-a64 ctx src "arena_grow"))
+         (rx (if (car cs) (check-arena-grow-arch ctx "x64" (list (nth 0 (cdr cs)))) cs)))
+    (cond
+      ((not (car rx)) rx)
+      ((null (ctx-qemu ctx))
+       (progn
+         (print "[SKIP] air-m4b arena growth aarch64 run: qemu-aarch64 not found")
+         (cons t (fx+ pass 1))))
+      (t
+       (let ((ra (check-arena-grow-arch ctx "a64" (list (ctx-qemu ctx) (nth 1 (cdr cs))))))
+         (if (not (car ra)) ra (cons t (fx+ pass 2))))))))
+
+;; Runs argv under systemd-run --user with statx filtered to errno eno, requiring rc 0 and trimmed stdout want.
+(def- run-statx-filtered (sd-bin eno arch argv want) !exec
+  (let* ((r (sh/exec-cmd (append (list sd-bin "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
+                                       "-p" (cat "SystemCallErrorNumber=" eno))
+                                 argv)
+                         ""))
+         (o (s/trim-right (at r 1))))
+    (if (or (not (fx= (at r 0) 0)) (not (equal o want)))
+      (cons nil (cat "FAIL: m3_statx_fallback " arch " under ~statx (" eno "): rc=" (str (at r 0)) " got=" o " want=" want))
+      (cons t nil))))
 
 ;; Helper executing m3_statx_fallback under systemd-run --user with ~statx for one errno (EPERM/ENOSYS) on x64 and optional a64.
 (def- check-m3-statx-eno (ctx sd-bin eno want pass) (!io !exec)
   (let* ((w (ctx-w ctx))
-         (x64-bin (sh/path-join w "m3_statx_fallback.x64"))
-         (a64-bin (sh/path-join w "m3_statx_fallback.a64"))
-         (r-x64 (sh/exec-cmd (list sd-bin "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
-                                   "-p" (cat "SystemCallErrorNumber=" eno) x64-bin)
-                             ""))
-         (o-x64 (s/trim-right (at r-x64 1))))
-    (if (or (not (fx= (at r-x64 0) 0)) (not (equal o-x64 want)))
-      (cons nil (cat "FAIL: m3_statx_fallback x64 under ~statx (" eno "): rc=" (str (at r-x64 0)) " got=" o-x64 " want=" want))
-      (let ((p1 (fx+ pass 1))
-            (qemu (ctx-qemu ctx)))
-        (if (or (null qemu) (fx= (len qemu) 0))
-          (cons t p1)
-          (let* ((r-a64 (sh/exec-cmd (list sd-bin "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
-                                           "-p" (cat "SystemCallErrorNumber=" eno) qemu a64-bin)
-                                     ""))
-                 (o-a64 (s/trim-right (at r-a64 1))))
-            (if (or (not (fx= (at r-a64 0) 0)) (not (equal o-a64 want)))
-              (cons nil (cat "FAIL: m3_statx_fallback a64 under ~statx (" eno "): rc=" (str (at r-a64 0)) " got=" o-a64 " want=" want))
-              (cons t (fx+ p1 1)))))))))
+         (qemu (ctx-qemu ctx))
+         (rx (run-statx-filtered sd-bin eno "x64" (list (sh/path-join w "m3_statx_fallback.x64")) want))
+         (ra (if (and (car rx) (not (or (null qemu) (fx= (len qemu) 0))))
+               (run-statx-filtered sd-bin eno "a64" (list qemu (sh/path-join w "m3_statx_fallback.a64")) want)
+               rx)))
+    (cond
+      ((not (car ra)) ra)
+      ((or (null qemu) (fx= (len qemu) 0)) (cons t (fx+ pass 1)))
+      (t (cons t (fx+ pass 2))))))
 
 ;; Section 17: M3/N-04 regression verifying statx -> newfstatat fallback (EPERM/ENOSYS) across sys-stat/sys-lstat,
 ;; read-file, mmap-file, write-file, append-file, xa-write-elf-raw, bytes-write-file, unix-listen, and sb == 2 paths.
@@ -3701,58 +3475,39 @@ send_wire_file \"done.bin\" 0
                      "(print (main))\n")))
          (want "((3 40960 nil) (6 32768 nil) nil nil err err \"hello\\n\" \"\" err \"hello\\n\" err \"hi!\" \"BW\" \"ELF!\" \"ok\" ok ok ok \"sb+\" ok ok \"SBEL\" \"SBBW\" err err err err err)")
          (dr (diff-file-dual ctx "m3_statx_fallback" src nil))
-         (res (if (not (car dr))
-                (cons nil (cadr dr))
-                (let ((got (s/trim-right (nth 2 dr))))
-                  (if (not (equal got want))
-                    (cons nil (cat "FAIL: m3_statx_fallback expected " want ", got " got))
-                    (let* ((p1 (fx+ pass (nth 3 dr)))
-                           (sd (sh/which "systemd-run"))
-                           (sd-ok (and (stringp sd) (fx> (len sd) 0)
-                                       (fx= (at (sh/exec-cmd (list sd "--user" "--pipe" "--quiet"
-                                                                   "-p" "SystemCallFilter=~statx"
-                                                                   "-p" "SystemCallErrorNumber=EPERM"
-                                                                   "/bin/true")
-                                                             "")
-                                                0)
-                                            0))))
-                      (if (not sd-ok)
-                        (progn
-                          (print "[SKIP] air-m4b m3_statx_fallback seccomp ~statx check: systemd-run --user not available")
-                          (cons t p1))
-                        (let ((r1 (check-m3-statx-eno ctx sd "EPERM" want p1)))
-                          (if (car r1)
-                            (check-m3-statx-eno ctx sd "ENOSYS" want (cdr r1))
-                            r1))))))))
+         (got (if (car dr) (s/trim-right (nth 2 dr)) ""))
+         (res (cond
+                ((not (car dr)) (cons nil (cadr dr)))
+                ((not (equal got want)) (cons nil (cat "FAIL: m3_statx_fallback expected " want ", got " got)))
+                (t
+                 (let* ((p1 (fx+ pass (nth 3 dr)))
+                        (sd (sh/which "systemd-run"))
+                        (sd-ok (and (stringp sd) (fx> (len sd) 0)
+                                    (fx= (at (sh/exec-cmd (list sd "--user" "--pipe" "--quiet" "-p" "SystemCallFilter=~statx"
+                                                                "-p" "SystemCallErrorNumber=EPERM" "/bin/true")
+                                                          "")
+                                             0)
+                                         0))))
+                   (if (not sd-ok)
+                     (progn
+                       (print "[SKIP] air-m4b m3_statx_fallback seccomp ~statx check: systemd-run --user not available")
+                       (cons t p1))
+                     (let ((r1 (check-m3-statx-eno ctx sd "EPERM" want p1)))
+                       (if (car r1) (check-m3-statx-eno ctx sd "ENOSYS" want (cdr r1)) r1)))))))
          (_ch7 (sh/chmod 448 noperm)))
     res))
 
 ;; Section 17: W3 m4b -O2 & a64 -O2 parity for struct/ADT mutual TCO, raw struct ret guards, and rt_tail_guard O(1) TCO.
 (def- sec-17-w3-air-tco-o2 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((s1 "tests/regress/w/w3_struct_adt_mutual_tco.aln")
-         (e1 (s/trim-right (read-file "tests/regress/w/w3_struct_adt_mutual_tco.expected")))
-         (s2 "tests/regress/w/w3_raw_struct_ret_guard.aln")
-         (e2 (s/trim-right (read-file "tests/regress/w/w3_raw_struct_ret_guard.expected")))
-         (s3 "tests/regress/w/w3_typed_funcall_apply_tco.aln")
-         (e3 (s/trim-right (read-file "tests/regress/w/w3_typed_funcall_apply_tco.expected")))
-         (r1 (check-o2audit-case ctx "W3 struct/ADT m4b -O2" "xa-compile-air-m4b-elf-full" s1 e1 "w3_s1_m4b_o2" nil))
-         (r2 (if (car r1)
-               (check-o2audit-case ctx "W3 raw-struct m4b -O2" "xa-compile-air-m4b-elf-full" s2 e2 "w3_s2_m4b_o2" nil)
-               r1))
-         (r3 (if (car r2)
-               (check-o2audit-case ctx "W3 typed-tco m4b -O2" "xa-compile-air-m4b-elf-full" s3 e3 "w3_s3_m4b_o2" nil)
-               r2))
-         (has-q (and (stringp (ctx-qemu ctx)) (fx> (len (ctx-qemu ctx)) 0)))
-         (r4 (if (and (car r3) has-q)
-               (check-o2audit-case ctx "W3 struct/ADT a64 -O2" "xa-compile-air-a64-to-elf-full" s1 e1 "w3_s1_a64_o2" t)
-               r3))
-         (r5 (if (and (car r4) has-q)
-               (check-o2audit-case ctx "W3 raw-struct a64 -O2" "xa-compile-air-a64-to-elf-full" s2 e2 "w3_s2_a64_o2" t)
-               r4))
-         (r6 (if (and (car r5) has-q)
-               (check-o2audit-case ctx "W3 typed-tco a64 -O2" "xa-compile-air-a64-to-elf-full" s3 e3 "w3_s3_a64_o2" t)
-               r5)))
-    (if (car r6) (cons t (fx+ pass 1)) r6)))
+  (check-o2audit-m4b-a64
+    ctx
+    (list (list "W3 struct/ADT" "tests/regress/w/w3_struct_adt_mutual_tco.aln"
+                (s/trim-right (read-file "tests/regress/w/w3_struct_adt_mutual_tco.expected")) "w3_s1")
+          (list "W3 raw-struct" "tests/regress/w/w3_raw_struct_ret_guard.aln"
+                (s/trim-right (read-file "tests/regress/w/w3_raw_struct_ret_guard.expected")) "w3_s2")
+          (list "W3 typed-tco" "tests/regress/w/w3_typed_funcall_apply_tco.aln"
+                (s/trim-right (read-file "tests/regress/w/w3_typed_funcall_apply_tco.expected")) "w3_s3"))
+    pass))
 
 ;; Returns the first line of text (the whole text when it has no newline).
 (def- first-line (text)
@@ -3846,50 +3601,6 @@ send_wire_file \"done.bin\" 0
                r3))
          (r5 (if (car r4) (check-cond-edge-f64 ctx) r4)))
     (if (car r5) (cons t (fx+ pass 1)) r5)))
-
-;; ============================================================================
-;; Modular Suite Driver & CLI Entrypoint
-;; ============================================================================
-
-;; Runs Sections 1 through 6, short-circuiting on the first failure.
-(def- run-part-1 (ctx pass) (!io !fs-ro !fs !exec !actors)
-  (let* ((st (sec-1-unit-selftest ctx pass))
-         (st (if (car st) (sec-1b-runtime-keys-apply ctx (cdr st)) st))
-         (st (if (car st) (sec-1c-shared-nested-key ctx (cdr st)) st))
-         (st (if (car st) (sec-2-showcase-bench-adv5 ctx (cdr st)) st))
-         (st (if (car st) (sec-3-w12-suite ctx (cdr st)) st))
-         (st (if (car st) (sec-4-tcp-actors ctx (cdr st)) st))
-         (st (if (car st) (sec-5-caps-and-gc-stats ctx (cdr st)) st))
-         (st (if (car st) (sec-6-audit1-and-noshake ctx (cdr st)) st)))
-    st))
-
-;; Runs Sections 7 through 10f, short-circuiting on the first failure.
-(def- run-part-2 (ctx pass) (!io !fs-ro !fs !exec !actors)
-  (let* ((st (sec-7-audit2-reg ctx pass))
-         (st (if (car st) (sec-8-tcp-wire-bombs ctx (cdr st)) st))
-         (st (if (car st) (sec-9-perf-reg ctx (cdr st)) st))
-         (st (if (car st) (sec-10a-r2-bce ctx (cdr st)) st))
-         (st (if (car st) (sec-10b-r2-values ctx (cdr st)) st))
-         (st (if (car st) (sec-10c-r2-p1031 ctx (cdr st)) st))
-         (st (if (car st) (sec-10d-r2-enc-unwind ctx (cdr st)) st))
-         (st (if (car st) (sec-10e-r2-nonjit ctx (cdr st)) st))
-         (st (if (car st) (sec-10f-r2-perf ctx (cdr st)) st)))
-    st))
-
-;; Runs Sections 11a through 11k, short-circuiting on the first failure.
-(def- run-part-3 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((st (sec-11a-r3-o2-hyg-struct ctx pass))
-         (st (if (car st) (sec-11b-r3-mod-priv ctx (cdr st)) st))
-         (st (if (car st) (sec-11c-r3-force-try ctx (cdr st)) st))
-         (st (if (car st) (sec-11d-r3-f64-parity ctx (cdr st)) st))
-         (st (if (car st) (sec-11e-r3-div-const ctx (cdr st)) st))
-         (st (if (car st) (sec-11f-r3-cmp-and-raw-struct ctx (cdr st)) st))
-         (st (if (car st) (sec-11g-r3-lean-verify ctx (cdr st)) st))
-         (st (if (car st) (sec-11h-r3-fmt-prog ctx (cdr st)) st))
-         (st (if (car st) (sec-11i-r3-pmap-try-fut ctx (cdr st)) st))
-         (st (if (car st) (sec-11j-r4-arena-mv ctx (cdr st)) st))
-         (st (if (car st) (sec-11k-r4-mapkeys-det ctx (cdr st)) st)))
-    st))
 
 ;; Section 19: caught-OOM recv wire-decode message cleanup (stock + ACR) and ACR linear-send adoption under ALIEN_MAX_HEAP.
 (def- sec-19-recv-oom-and-mv-cap (ctx pass) (!fs !exec)
@@ -4009,29 +3720,69 @@ send_wire_file \"done.bin\" 0
            (cons nil (cat "FAIL: with-arena soft nursery leaked across pmap steal GC (gc0=" (str gc0) " gc100=" (str gc100) ")")))
           (t (cons t (fx+ pass 5))))))))
 
-;; Runs Sections 11l through 19b, short-circuiting on the first failure.
-(def- run-part-4 (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((st (sec-11l-r4-packed-chunk ctx pass))
-         (st (if (car st) (sec-11m-r4-perf-reg ctx (cdr st)) st))
-         (st (if (car st) (sec-11n-r4-prof-leaf ctx (cdr st)) st))
-         (st (if (car st) (sec-11o-r5-arena-mv ctx (cdr st)) st))
-         (st (if (car st) (sec-11p-r5-data-edges ctx (cdr st)) st))
-         (st (if (car st) (sec-11q-r5-region-quote ctx (cdr st)) st))
-         (st (if (car st) (sec-11r-r5-rt-sdiv-spawn ctx (cdr st)) st))
-         (st (if (car st) (sec-11s-r5-future-receiver ctx (cdr st)) st))
-         (st (if (car st) (sec-12-typed-s-cmp-bytes ctx (cdr st)) st))
-         (st (if (car st) (sec-13-typed-s-data-and-fuel ctx (cdr st)) st))
-         (st (if (car st) (sec-13b-list-walk-fuel ctx (cdr st)) st))
-         (st (if (car st) (sec-14-r2-gc-alias ctx (cdr st)) st))
-         (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st))
-         (st (if (car st) (sec-16-o2audit-o2 ctx (cdr st)) st))
-         (st (if (car st) (sec-16-arena-growth ctx (cdr st)) st))
-         (st (if (car st) (sec-17-m3-statx-fallback ctx (cdr st)) st))
-         (st (if (car st) (sec-17-w3-air-tco-o2 ctx (cdr st)) st))
-         (st (if (car st) (sec-18-export-def-guards ctx (cdr st)) st))
-         (st (if (car st) (sec-19-recv-oom-and-mv-cap ctx (cdr st)) st))
-         (st (if (car st) (sec-19b-par-cap-and-steal-soft ctx (cdr st)) st)))
-    st))
+;; ============================================================================
+;; Modular Suite Driver & CLI Entrypoint
+;; ============================================================================
+
+;; Runs suite section k (0-based, in run order) on the running pass count, or returns nil past the last section.
+(def- run-section (ctx k pass) (!io !fs-ro !fs !exec !actors)
+  (case k
+    (0 (sec-1-unit-selftest ctx pass))
+    (1 (sec-1b-runtime-keys-apply ctx pass))
+    (2 (sec-1c-shared-nested-key ctx pass))
+    (3 (sec-2-showcase-bench-adv5 ctx pass))
+    (4 (sec-3-w12-suite ctx pass))
+    (5 (sec-4-tcp-actors ctx pass))
+    (6 (sec-5-caps-and-gc-stats ctx pass))
+    (7 (sec-6-audit1-and-noshake ctx pass))
+    (8 (sec-7-audit2-reg ctx pass))
+    (9 (sec-8-tcp-wire-bombs ctx pass))
+    (10 (sec-9-perf-reg ctx pass))
+    (11 (sec-10a-r2-bce ctx pass))
+    (12 (sec-10b-r2-values ctx pass))
+    (13 (sec-10c-r2-p1031 ctx pass))
+    (14 (sec-10d-r2-enc-unwind ctx pass))
+    (15 (sec-10e-r2-nonjit ctx pass))
+    (16 (sec-10f-r2-perf ctx pass))
+    (17 (sec-11a-r3-o2-hyg-struct ctx pass))
+    (18 (sec-11b-r3-mod-priv ctx pass))
+    (19 (sec-11c-r3-force-try ctx pass))
+    (20 (sec-11d-r3-f64-parity ctx pass))
+    (21 (sec-11e-r3-div-const ctx pass))
+    (22 (sec-11f-r3-cmp-and-raw-struct ctx pass))
+    (23 (sec-11g-r3-lean-verify ctx pass))
+    (24 (sec-11h-r3-fmt-prog ctx pass))
+    (25 (sec-11i-r3-pmap-try-fut ctx pass))
+    (26 (sec-11j-r4-arena-mv ctx pass))
+    (27 (sec-11k-r4-mapkeys-det ctx pass))
+    (28 (sec-11l-r4-packed-chunk ctx pass))
+    (29 (sec-11m-r4-perf-reg ctx pass))
+    (30 (sec-11n-r4-prof-leaf ctx pass))
+    (31 (sec-11o-r5-arena-mv ctx pass))
+    (32 (sec-11p-r5-data-edges ctx pass))
+    (33 (sec-11q-r5-region-quote ctx pass))
+    (34 (sec-11r-r5-rt-sdiv-spawn ctx pass))
+    (35 (sec-11s-r5-future-receiver ctx pass))
+    (36 (sec-12-typed-s-cmp-bytes ctx pass))
+    (37 (sec-13-typed-s-data-and-fuel ctx pass))
+    (38 (sec-13b-list-walk-fuel ctx pass))
+    (39 (sec-14-r2-gc-alias ctx pass))
+    (40 (sec-15-fbip-arena ctx pass))
+    (41 (sec-16-o2audit-o2 ctx pass))
+    (42 (sec-16-arena-growth ctx pass))
+    (43 (sec-17-m3-statx-fallback ctx pass))
+    (44 (sec-17-w3-air-tco-o2 ctx pass))
+    (45 (sec-18-export-def-guards ctx pass))
+    (46 (sec-19-recv-oom-and-mv-cap ctx pass))
+    (47 (sec-19b-par-cap-and-steal-soft ctx pass))
+    (else nil)))
+
+;; Runs sections k, k+1, ... in order from state st, short-circuiting on the first failure; returns the final state.
+(def- run-sections (ctx k st) (!io !fs-ro !fs !exec !actors)
+  (if (not (car st))
+    st
+    (let ((nx (run-section ctx k (cdr st))))
+      (if (null nx) st (run-sections ctx (fx+ k 1) nx)))))
 
 ;; Resolves optional positional work-dir or creates an owned temp dir, returning #(ok w own-w err).
 (def- setup-work-dir (args) (!fs !exec)
@@ -4220,12 +3971,7 @@ send_wire_file \"done.bin\" 0
                   (ctx (vec comp alien lean-tool w qemu tbin bbin lbin))
                   (tr (xa-try
                         (lambda ()
-                          (let* ((templates (check-runtime-templates ctx 0))
-                                 (st1 (if (car templates) (run-part-1 ctx (cdr templates)) templates))
-                                 (st2 (if (car st1) (run-part-2 ctx (cdr st1)) st1))
-                                 (st3 (if (car st2) (run-part-3 ctx (cdr st2)) st2))
-                                 (st4 (if (car st3) (run-part-4 ctx (cdr st3)) st3)))
-                            st4))))
+                          (run-sections ctx 0 (check-runtime-templates ctx 0)))))
                   (_cl (if own-w (sh/rm-rf w) nil))
                   (st4 (if (eq (at tr 0) 'ok)
                          (at tr 1)

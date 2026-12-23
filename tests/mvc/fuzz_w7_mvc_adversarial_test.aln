@@ -61,6 +61,7 @@
 (import mvc.openapi :as api)
 (import mvc.storage_core :as sc)
 (import mvc.storage :as storage)
+(import mvc_test_kit :only (has-p sleep-ms rng-pick))
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Models, Routes, PRNG & Shared Helpers
@@ -136,18 +137,6 @@
          (b (fxxor a (fxshr a 7)))
          (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
     (if (fx= c 0) 615243342516079 c)))
-
-;; Uniform index in 0..m-1 from PRNG state.
-(def- rng-pick ((x i64) (m i64)) -> i64
-  (fxmod (fxshr x 5) m))
-
-;; True iff needle occurs in hay.
-(def- has-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Sleep ms milliseconds cooperatively.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Fixed 32-byte key/salt material.
 (def- salt32 () -> str "w7-mvc-adversarial-salt-32bytes!")

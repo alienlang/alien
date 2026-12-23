@@ -3,10 +3,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Print compilable fixture definitions, one per line.
-(def- fixture-source ((forms (list any))) -> str
-  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+(import mt_test_helpers :only (fixture-source run-expect))
 
 ;; Build the native fixture for exact-copy, parser, and error parity checks.
 (def- parser-source () -> str
@@ -157,17 +154,9 @@
           (progn (print "W6C_SANDBOX_OK") 0)
           1)))))
 
-;; Run one subprocess and report its full diagnostic on failure.
-(def- run ((label str) (cmd (list str)) (expected str)) -> bool (!io !exec)
-  (let* ((r (sys-exec cmd ""))
-         (ok (and (= (nth 0 r) 0) (or (equal expected "") (equal (s/trim (nth 1 r)) expected)))))
-    (if ok (print (cat "[PASS] " label))
-      (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
-    ok))
-
 ;; Match only actual disassembled instructions and reject any x86-64 stack frame or ordinary call.
 (def- frameless ((dump str) (obj str) (sym str)) -> bool (!io !exec)
-  (run (cat "frameless " sym)
+  (run-expect (cat "frameless " sym)
        (list "sh" "-c"
              "out=$(\"$1\" -d --disassemble=\"$2\" \"$3\") || exit 1; printf '%s\\n' \"$out\" | grep -F \"<$2>:\" >/dev/null || exit 1; if printf '%s\\n' \"$out\" | grep -E '[[:space:]](push[qwl]?|call[qwl]?)[[:space:]]|[[:space:]]sub[qwl]?[[:space:]].*%rsp'; then exit 1; fi"
              "sh" dump sym obj) ""))
@@ -177,7 +166,7 @@
   (let ((dump (sh/which "objdump")))
     (if (null dump)
       (progn (print "[SKIP] x86-64 frameless disassembly: objdump not found") t)
-      (and (run "x86-64 object" (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
+      (and (run-expect "x86-64 object" (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
            (frameless dump obj "rt_ffi_scan_copy_json_str")
            (frameless dump obj "rt_ffi_scan_copy_json_str_long")
            (frameless dump obj "rt_ffi_json_copy_span")
@@ -193,11 +182,11 @@
 
 ;; Cross-build and, where available, run exactly the same AArch64 Linux binaries.
 (def- linux-mode ((src str) (out str) (target str) (opt str) (runner (list str))) -> bool (!io !exec)
-  (and (run (cat target " " opt " compile")
+  (and (run-expect (cat target " " opt " compile")
          (list "build/alien" opt "--target" target "--file" src "--out-elf" out) "")
        (if (null runner)
          (progn (print (cat "[SKIP] " target " " opt " run: qemu-aarch64 not found")) t)
-         (run (cat target " " opt " run") (append runner (list out)) "W6C_PARSERS_OK"))))
+         (run-expect (cat target " " opt " run") (append runner (list out)) "W6C_PARSERS_OK"))))
 
 ;; Run native, emulated, sandbox, and disassembly gates using private temporary files.
 (def- run-suite ((tmp str)) -> bool (!io !fs !exec)
@@ -210,17 +199,17 @@
     (write-file sb (sandbox-source))
     (let* ((x1 (linux-mode src o1 "x86-64-linux" "-O1" native-runner))
            (x2 (linux-mode src o2 "x86-64-linux" "-O2" native-runner))
-           (gc (and x2 (run "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W6C_PARSERS_OK")))
+           (gc (and x2 (run-expect "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W6C_PARSERS_OK")))
            (a1 (linux-mode src a64 "aarch64-linux" "-O1" arm-runner))
            (a2 (linux-mode src a64 "aarch64-linux" "-O2" arm-runner))
            (arm-gc (if (null arm-runner)
                      (progn (print "[SKIP] AArch64 GC64K: qemu-aarch64 not found") t)
-                     (and a2 (run "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W6C_PARSERS_OK"))))
-           (apple (run "aarch64-apple-darwin cross-compile"
+                     (and a2 (run-expect "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W6C_PARSERS_OK"))))
+           (apple (run-expect "aarch64-apple-darwin cross-compile"
                     (list "build/alien" "-O2" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" (cat tmp "/apple.o")) ""))
            (sb-bin (cat tmp "/sandbox"))
-           (sb-ok (and (run "Tier-1 fixture compile" (list "build/alien" "-O2" "--file" sb "--out-elf" sb-bin) "")
-                       (run "Tier-1 runtime refuses both FFI closures before validation"
+           (sb-ok (and (run-expect "Tier-1 fixture compile" (list "build/alien" "-O2" "--file" sb "--out-elf" sb-bin) "")
+                       (run-expect "Tier-1 runtime refuses both FFI closures before validation"
                          (append native-runner (list sb-bin)) "W6C_SANDBOX_OK")))
            (e1 (eval-refuses "ffi-scan-copy-json-str" "1 0 0 1 0 0"))
            (e2 (eval-refuses "ffi-parse-i64-to" "1 0 0 1 0"))

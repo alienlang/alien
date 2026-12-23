@@ -6,15 +6,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- jp ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
+(import mt_test_helpers :only (env-or join-path run-cmd))
 
 ;; Prints one [PASS]/[FAIL] check line and returns 0 on pass or 1 on fail.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
@@ -22,13 +14,6 @@
     (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
     (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
     (if ok 0 1)))
-
-;; Executes a command and returns `(ok . stdout-or-err)`.
-(def- run-cmd ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (cons t (s/trim (at r 1)))
-      (cons nil (cat (at r 1) (at r 2))))))
 
 ;; Source fixture for Bug 0 (`l.and` signed-i32 range soundness with negative `'i32` operand and 40-bit mask).
 (def- bug0-src () -> str
@@ -179,10 +164,10 @@
 
 ;; Runs Bug 0 parity checks across x86-64, alien-eval, AArch64 (qemu-aarch64), Wasm32 (node), and alien-ir-verify.
 (def- check-bug0 ((alien str) (ev str) (irv str) (td str)) -> i64 (!io !fs !exec)
-  (let* ((src (jp td "bug0.aln"))
+  (let* ((src (join-path td "bug0.aln"))
          (want "(t t 251 -104 -8)")
          (_w (write-file src (bug0-src)))
-         (b-o1 (jp td "bug0_o1")) (b-o2 (jp td "bug0_o2")) (b-gc (jp td "bug0_gc"))
+         (b-o1 (join-path td "bug0_o1")) (b-o2 (join-path td "bug0_o2")) (b-gc (join-path td "bug0_gc"))
          (c1 (run-cmd (list alien "--file" src "-O1" "--bin" b-o1)))
          (r1 (if (car c1) (run-cmd (list b-o1)) c1))
          (c2 (run-cmd (list alien "--file" src "-O2" "--bin" b-o2)))
@@ -201,7 +186,7 @@
          (qa (sh/which "qemu-aarch64"))
          (f1 (if (or (not (stringp qa)) (fx= (len qa) 0))
                (progn (print "[SKIP] bug0 aarch64: qemu-aarch64 not found") f0)
-               (let* ((a1 (jp td "bug0_a64_o1")) (a2 (jp td "bug0_a64_o2"))
+               (let* ((a1 (join-path td "bug0_a64_o1")) (a2 (join-path td "bug0_a64_o2"))
                       (ca1 (run-cmd (list alien "--file" src "-O1" "--target" "aarch64-linux" "--bin" a1)))
                       (ra1 (if (car ca1) (run-cmd (list qa a1)) ca1))
                       (ca2 (run-cmd (list alien "--file" src "-O2" "--target" "aarch64-linux" "--bin" a2)))
@@ -211,8 +196,8 @@
          (node (sh/which "node")))
     (if (null node)
       (progn (print "[SKIP] bug0 wasm32: node not found") f1)
-      (let* ((w1 (jp td "bug0_w1.wasm")) (w2 (jp td "bug0_w2.wasm"))
-             (js (jp td "run_wasi.mjs"))
+      (let* ((w1 (join-path td "bug0_w1.wasm")) (w2 (join-path td "bug0_w2.wasm"))
+             (js (join-path td "run_wasi.mjs"))
              (_wj (write-file js
                     (cat "import fs from 'node:fs'; import { WASI } from 'node:wasi';\n"
                          "const w = new WASI({ version: 'preview1' });\n"
@@ -228,9 +213,9 @@
 
 ;; Runs one Bug 0b fixture: -O1 == -O2 == want runtime parity + x86-64 and AArch64 alien-ir-verify checks.
 (def- check-bug0b-one ((alien str) (irv str) (td str) (tag str) (src-txt str) (want str)) -> i64 (!io !fs !exec)
-  (let* ((sf (jp td (cat tag ".aln")))
+  (let* ((sf (join-path td (cat tag ".aln")))
          (_w (write-file sf src-txt))
-         (b1 (jp td (cat tag "_o1"))) (b2 (jp td (cat tag "_o2")))
+         (b1 (join-path td (cat tag "_o1"))) (b2 (join-path td (cat tag "_o2")))
          (c1 (run-cmd (list alien "--file" sf "-O1" "--bin" b1)))
          (r1 (if (car c1) (run-cmd (list b1)) c1))
          (c2 (run-cmd (list alien "--file" sf "-O2" "--bin" b2)))
@@ -279,10 +264,10 @@
 
 ;; Runs Bug 0g multi-target `u8-vec-macc-u8` object compilation and dynamic label reservation unit checks.
 (def- check-bug0g ((alien str) (comp str) (td str)) -> i64 (!io !fs !exec)
-  (let* ((src (jp td "bug0g.aln"))
+  (let* ((src (join-path td "bug0g.aln"))
          (_w (write-file src (bug0g-src)))
-         (o-and (jp td "bug0g_and.o")) (o-win (jp td "bug0g_win.o")) (o-acr (jp td "bug0g_acr.o"))
-         (b1 (jp td "bug0g_o1")) (b2 (jp td "bug0g_o2"))
+         (o-and (join-path td "bug0g_and.o")) (o-win (join-path td "bug0g_win.o")) (o-acr (join-path td "bug0g_acr.o"))
+         (b1 (join-path td "bug0g_o1")) (b2 (join-path td "bug0g_o2"))
          (ca (run-cmd (list alien "--file" src "--target" "x86-64-linux-android" "--android-api" "35" "--out-obj" o-and)))
          (cw (run-cmd (list alien "--file" src "--target" "x86-64-pc-windows-msvc" "--out-obj" o-win)))
          (cr (run-cmd (list alien "--file" src "--acr" "--out-obj" o-acr)))
@@ -306,7 +291,7 @@
 ;; Writes one MIR dump and checks `irv --air-file` pass (`want-ok=t`) or R1 rejection.
 (def- run-str6-one ((irv str) (td str) (nm str) (txt str) (want-ok bool))
   -> i64 (!io !fs !exec)
-  (let* ((p (jp td (cat nm ".mir")))
+  (let* ((p (join-path td (cat nm ".mir")))
          (_w (write-file p txt))
          (r (run-cmd (list irv "--air-file" p)))
          (ok (if want-ok (car r) (and (not (car r)) (s/contains (cdr r) "R1 violation")))))

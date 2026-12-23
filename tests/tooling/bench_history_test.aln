@@ -8,40 +8,7 @@
 
 (import sh :as sh)
 (import sjson :as j)
-(import bench_history_cohort_helpers :as bhc)
-
-;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
-(def- ws-byte-p ((b i64)) -> bool
-  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-;; Scans right index backward past trailing ASCII whitespace in s.
-(def- trim-right-idx ((s str) (hi i64)) -> i64
-  (if (and (fx> hi 0) (ws-byte-p (byte s (fx- hi 1))))
-    (trim-right-idx s (fx- hi 1))
-    hi))
-
-;; Trims leading and trailing ASCII whitespace from s in O(N).
-(def- trim-ws ((s str)) -> str
-  (let* ((lo (bytes-skip-ws s 0))
-         (hi (trim-right-idx s (len s))))
-    (if (fx>= lo hi) "" (sub s lo hi))))
-
-;; True iff needle occurs anywhere inside hay.
-(def- str-contains ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Splits s on LF (byte 10) into a list of line substrings in O(N).
-(def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= pos n)
-    (reverse acc)
-    (let ((nl (bytes-find-byte-in s pos n 10)))
-      (if (fx< nl 0)
-        (reverse (cons (sub s pos n) acc))
-        (split-lines-loop s (fx+ nl 1) n (cons (sub s pos nl) acc))))))
-
-;; Splits string s into newline-delimited lines.
-(def- split-lines ((s str)) -> (list str)
-  (split-lines-loop s 0 (len s) nil))
+(import bench_history_cohort_helpers)
 
 ;; Joins string list xs with "; " into one diagnostic string in O(N).
 (def- join-semi-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -50,61 +17,32 @@
     (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb "; "))))
       (join-semi-loop (cdr xs) nil (strbuf-push-str! sb1 (car xs))))))
 
-;; Appends label to failure list fails when cond-p is false.
-(def- chk ((label str) (cond-p bool) (fails (list str))) -> (list str)
-  (if cond-p fails (cons label fails)))
-
-;; Runs argv inside dir with repo/build on PATH, returning #(rc stdout stderr).
-(def- run-in ((repo str) (dir str) (argv (list (? str)))) -> (tuple i64 str str) !exec
-  (sh/exec-in-dir dir (list (cons "PATH" (cat repo "/build:/usr/bin:/bin"))) argv ""))
-
-;; Decodes stdout of a command result as one sjson object map, or nil on parse error.
-(def- (decode-stdout v) ((res (tuple i64 str str))) -> (? (map str v))
-  (let ((d (j/decode (trim-ws (at res 1)))))
-    (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) nil)))
-
-;; Writes a file under dir/rel creating parent directories as needed.
-(def- write-rel ((dir str) (rel str) (content str)) -> bool (!fs !try)
-  (let* ((full (sh/path-join dir rel))
-         (_mk (sh/mkdir-p (sh/dirname full))))
-    (sh/write-atomic full content 420)))
-
-;; Searches a vector of finding maps for an entry matching metric, severity, and reason.
-(def- (has-finding-loop v) ((vs (vec (map str v))) (i i64) (n i64) (metric str) (sev str) (reason str)) -> bool
+;; Searches a vector of finding maps for an entry matching metric, severity, and reason (and cross_host when cross).
+(def- (has-finding-loop v) ((vs (vec (map str v))) (i i64) (n i64) (metric str) (sev str) (reason str) (cross bool))
+  -> bool
   (if (fx>= i n)
     nil
     (let ((f (at vs i)))
       (if (and (equal (j/jget-str f "metric" "") metric)
                (equal (j/jget-str f "severity" "") sev)
-               (equal (j/jget-str f "reason" "") reason))
+               (equal (j/jget-str f "reason" "") reason)
+               (or (not cross) (j/jget-bool f "cross_host" nil)))
         t
-        (has-finding-loop vs (fx+ i 1) n metric sev reason)))))
+        (has-finding-loop vs (fx+ i 1) n metric sev reason cross)))))
 
 ;; True iff findings vector in decoded check JSON obj contains (metric, sev, reason).
 (def- (has-finding v) ((obj (? (map str v))) (key str) (metric str) (sev str) (reason str)) -> bool
   (if (null obj)
     nil
     (let ((vs (j/jget-vec obj key (vec))))
-      (has-finding-loop vs 0 (len vs) metric sev reason))))
-
-;; Searches a vector of finding maps for a cross-host #1 flip on metric.
-(def- (has-cross-host-flip-loop v) ((vs (vec (map str v))) (i i64) (n i64) (metric str)) -> bool
-  (if (fx>= i n)
-    nil
-    (let ((f (at vs i)))
-      (if (and (equal (j/jget-str f "metric" "") metric)
-               (equal (j/jget-str f "severity" "") "P0")
-               (equal (j/jget-str f "reason" "") "no1_rival_flip")
-               (j/jget-bool f "cross_host" nil))
-        t
-        (has-cross-host-flip-loop vs (fx+ i 1) n metric)))))
+      (has-finding-loop vs 0 (len vs) metric sev reason nil))))
 
 ;; True iff findings vector in decoded check JSON obj contains a cross-host P0 #1 flip on metric.
 (def- (has-cross-host-flip v) ((obj (? (map str v))) (key str) (metric str)) -> bool
   (if (null obj)
     nil
     (let ((vs (j/jget-vec obj key (vec))))
-      (has-cross-host-flip-loop vs 0 (len vs) metric))))
+      (has-finding-loop vs 0 (len vs) metric "P0" "no1_rival_flip" t))))
 
 ;; Compares two strings lexicographically returning t iff a <= b.
 (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
@@ -414,10 +352,6 @@
                 (has-finding (at s-dyn 1) "new_step_regressions" "size.tools_non_aln.loc" "P1" "zero_allowance_non_aln_growth")
                 (not (has-finding (at s-dyn 1) "new_step_regressions" "size.compiler.bytes" "P1" "step_regression_ge_5pct")))))))
 
-;; Returns the trimmed 40-char HEAD SHA of git repo dir.
-(def- git-head-sha ((repo str) (dir str)) -> str (!exec !try)
-  (trim-ws (at (run-in repo dir (list "git" "rev-parse" "HEAD")) 1)))
-
 ;; Builds a valid alien-perf-guard-report/v2 JSON string with required provenance fields.
 (def- mk-v2-prov ((gsha str) (extra str) (rows-json str)) -> str
   (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" gsha
@@ -661,30 +595,11 @@
            (and (fx= (at s-bad-cal 0) 2) (fx= (at s-bad-junk 0) 2)
                 (fx= (at s-bad-sha7 0) 2) (fx= (at s-bad-pre 0) 2))))))
 
-;; Initializes a minimal git repo with valid core_compile + awfy JSONs for Round-5 perf_guard tests.
-(def- init-r5-repo ((repo str) (dir str)) -> i64 (!fs !exec !try)
-  (let* ((_1 (sh/mkdir-p (sh/path-join dir "bench/perf_guard")))
-         (_2 (run-in repo dir (list "git" "init" "-q")))
-         (_3 (run-in repo dir (list "git" "config" "user.name" "Test")))
-         (_4 (run-in repo dir (list "git" "config" "user.email" "t@t")))
-         (_5 (write-rel dir "bench/results.json"
-                        "{\"compile\":{\"alien_pure\":{\"med_ms\":40.0,\"bin_bytes\":300000},\"alien_o2\":{\"med_ms\":80.0,\"bin_bytes\":310000},\"go\":{\"med_ms\":70.0}}}"))
-         (_6 (write-rel dir "bench/awfy/results.json"
-                        "{\"schema\":\"alien-awfy-bench/2\",\"arch\":\"x86_64\",\"geomean_vs_alien\":{\"c\":1.45,\"cpp\":1.52,\"rust\":1.85,\"go\":2.2},\"benchmarks\":[{\"id\":\"Richards\",\"vs_c\":1.05}]}")))
-    0))
-
-;; Writes rel-path inside dir and commits it with the given ISO-8601 UTC timestamp.
-(def- commit-r5-file ((repo str) (dir str) (rel-path str) (content str) (ts str) (msg str)) -> i64 (!fs !exec !try)
-  (let* ((_1 (write-rel dir rel-path content))
-         (_2 (run-in repo dir (list "git" "add" ".")))
-         (_3 (run-in repo dir (list "env" (cat "GIT_COMMITTER_DATE=" ts) "git" "commit" "-q" (cat "--date=" ts) "-m" msg))))
-    0))
-
 ;; Tests Round-5 fixes: order-independent per-entry raises[] set diff, late-raise dedup, and leap-year dates.
 (def- test-round5-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) Removing 1 of 2 old raises[] entries + unapproved +200% jump -> FAIL_P0
          (rm-dir (sh/path-join tmp "r5_rm_raise"))
-         (_rm1 (init-r5-repo repo rm-dir))
+         (_rm1 (init-pg-repo repo rm-dir))
          (bg-two (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":3000000}}],"
                       "\"raises\":["
                       "{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":2000000,\"new\":2500000,\"reason\":\"r1\"},"
@@ -692,32 +607,32 @@
          (bg-rm-jump (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":9000000}}],"
                           "\"raises\":["
                           "{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":2500000,\"new\":3000000,\"reason\":\"r2\"}]}"))
-         (_rm2 (commit-r5-file repo rm-dir "bench/perf_guard/budgets.json" bg-two "2026-06-01T00:00:00Z" "two raises"))
-         (_rm3 (commit-r5-file repo rm-dir "bench/perf_guard/budgets.json" bg-rm-jump "2026-06-02T00:00:00Z" "rm raise + jump"))
+         (_rm2 (commit-pg-file repo rm-dir "bench/perf_guard/budgets.json" bg-two "2026-06-01T00:00:00Z" "two raises"))
+         (_rm3 (commit-pg-file repo rm-dir "bench/perf_guard/budgets.json" bg-rm-jump "2026-06-02T00:00:00Z" "rm raise + jump"))
          (bf-rm (run-in repo rm-dir (list bin "--backfill" "--force" "--root" rm-dir)))
          (chk-rm (run-in repo rm-dir (list bin "--check" "--strict" "--root" rm-dir "--json")))
          (rm-obj (decode-stdout chk-rm))
          ;; 2) Adding a new raises[] entry with unrelated old/new + unapproved +200% jump -> FAIL_P0
          (un-dir (sh/path-join tmp "r5_unrel_raise"))
-         (_un1 (init-r5-repo repo un-dir))
+         (_un1 (init-pg-repo repo un-dir))
          (bg-un-jump (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":9000000}}],"
                           "\"raises\":["
                           "{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":100,\"new\":200,\"reason\":\"unrelated\"}]}"))
-         (_un2 (commit-r5-file repo un-dir "bench/perf_guard/budgets.json" bg-two "2026-06-01T00:00:00Z" "base"))
-         (_un3 (commit-r5-file repo un-dir "bench/perf_guard/budgets.json" bg-un-jump "2026-06-02T00:00:00Z" "unrelated raise + jump"))
+         (_un2 (commit-pg-file repo un-dir "bench/perf_guard/budgets.json" bg-two "2026-06-01T00:00:00Z" "base"))
+         (_un3 (commit-pg-file repo un-dir "bench/perf_guard/budgets.json" bg-un-jump "2026-06-02T00:00:00Z" "unrelated raise + jump"))
          (bf-un (run-in repo un-dir (list bin "--backfill" "--force" "--root" un-dir)))
          (chk-un (run-in repo un-dir (list bin "--check" "--strict" "--root" un-dir "--json")))
          (un-obj (decode-stdout chk-un))
          ;; 3) Late raises[] commit (c1: 100k -> c2: 110k -> c3: 110k + raises[100k->110k]) kept by dedup & resets best
          (lt-dir (sh/path-join tmp "r5_late_raise"))
-         (_lt1 (init-r5-repo repo lt-dir))
+         (_lt1 (init-pg-repo repo lt-dir))
          (bg-c1 "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":100000}}]}")
          (bg-c2 "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":110000}}]}")
          (bg-c3 (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":110000}}],"
                      "\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":100000,\"new\":110000,\"reason\":\"late\"}]}"))
-         (_lt2 (commit-r5-file repo lt-dir "bench/perf_guard/budgets.json" bg-c1 "2026-06-01T00:00:00Z" "c1 100k"))
-         (_lt3 (commit-r5-file repo lt-dir "bench/perf_guard/budgets.json" bg-c2 "2026-06-02T00:00:00Z" "c2 110k"))
-         (_lt4 (commit-r5-file repo lt-dir "bench/perf_guard/budgets.json" bg-c3 "2026-06-03T00:00:00Z" "c3 late raise"))
+         (_lt2 (commit-pg-file repo lt-dir "bench/perf_guard/budgets.json" bg-c1 "2026-06-01T00:00:00Z" "c1 100k"))
+         (_lt3 (commit-pg-file repo lt-dir "bench/perf_guard/budgets.json" bg-c2 "2026-06-02T00:00:00Z" "c2 110k"))
+         (_lt4 (commit-pg-file repo lt-dir "bench/perf_guard/budgets.json" bg-c3 "2026-06-03T00:00:00Z" "c3 late raise"))
          (bf-lt (run-in repo lt-dir (list bin "--backfill" "--force" "--root" lt-dir)))
          (chk-lt (run-in repo lt-dir (list bin "--check" "--strict" "--root" lt-dir "--json")))
          (pg-raw-lt (sh/read-file-or (sh/path-join lt-dir "bench/history/perf_guard.jsonl") ""))
@@ -749,24 +664,24 @@
 (def- test-round6-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) H1: --record compares raises[] against actual preceding budgets.json git revision (even if deduplicated)
          (h1-dir (sh/path-join tmp "r6_h1_rec_dedup"))
-         (_h1a (init-r5-repo repo h1-dir))
+         (_h1a (init-pg-repo repo h1-dir))
          (bg-910 "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (bg-910-r (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}],"
                         "\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}]}"))
          (bg-2730-r (cat "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}],"
                          "\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}]}"))
-         (_h1b (commit-r5-file repo h1-dir "bench/perf_guard/budgets.json" bg-910 "2026-06-01T00:00:00Z" "c1 910"))
+         (_h1b (commit-pg-file repo h1-dir "bench/perf_guard/budgets.json" bg-910 "2026-06-01T00:00:00Z" "c1 910"))
          (bf-h1 (run-in repo h1-dir (list bin "--backfill" "--force" "--root" h1-dir)))
-         (_h1c (commit-r5-file repo h1-dir "bench/perf_guard/budgets.json" bg-910-r "2026-06-02T00:00:00Z" "c2 pre-stage raises"))
+         (_h1c (commit-pg-file repo h1-dir "bench/perf_guard/budgets.json" bg-910-r "2026-06-02T00:00:00Z" "c2 pre-stage raises"))
          (rec-h1a (run-in repo h1-dir (list bin "--record" "--root" h1-dir)))
-         (_h1d (commit-r5-file repo h1-dir "bench/perf_guard/budgets.json" bg-2730-r "2026-06-03T00:00:00Z" "c3 jump 2730"))
+         (_h1d (commit-pg-file repo h1-dir "bench/perf_guard/budgets.json" bg-2730-r "2026-06-03T00:00:00Z" "c3 jump 2730"))
          (rec-h1b (run-in repo h1-dir (list bin "--record" "--root" h1-dir)))
          (chk-h1 (run-in repo h1-dir (list bin "--check" "--strict" "--root" h1-dir "--json")))
          (h1-obj (decode-stdout chk-h1))
          ;; 2) H2: plain --backfill preserves exact recorded relative order of same-second live_run rows
          (h2-dir (sh/path-join tmp "r6_h2_live_ord"))
-         (_h2a (init-r5-repo repo h2-dir))
-         (_h2b (commit-r5-file repo h2-dir "bench/perf_guard/budgets.json" bg-910 "2026-06-01T00:00:00Z" "c1 910"))
+         (_h2a (init-pg-repo repo h2-dir))
+         (_h2b (commit-pg-file repo h2-dir "bench/perf_guard/budgets.json" bg-910 "2026-06-01T00:00:00Z" "c1 910"))
          (bf-h2a (run-in repo h2-dir (list bin "--backfill" "--force" "--root" h2-dir)))
          (pg-path-h2 (sh/path-join h2-dir "bench/history/perf_guard.jsonl"))
          (pg-base-h2 (sh/read-file-or pg-path-h2 ""))
@@ -786,13 +701,13 @@
          (h2-obj (decode-stdout chk-h2))
          ;; 3) M3: shared global git commit rank across all suites in suites_summary backfill
          (m3-dir (sh/path-join tmp "r6_m3_suite_ord"))
-         (_m3a (init-r5-repo repo m3-dir))
+         (_m3a (init-pg-repo repo m3-dir))
          (awfy-1 "{\"schema\":\"alien-awfy-bench/2\",\"arch\":\"x86_64\",\"geomean_vs_alien\":{\"c\":1.45,\"cpp\":1.52,\"rust\":1.85,\"go\":2.2},\"benchmarks\":[{\"id\":\"Richards\",\"vs_c\":1.05}]}")
          (awfy-2 "{\"schema\":\"alien-awfy-bench/2\",\"arch\":\"x86_64\",\"geomean_vs_alien\":{\"c\":1.60,\"cpp\":1.62,\"rust\":1.95,\"go\":2.3},\"benchmarks\":[{\"id\":\"Richards\",\"vs_c\":1.15}]}")
          (stdlib-1 "{\"schema\":\"alien-stdlib-summary/1\",\"suites_included\":147,\"language_baselines\":{\"best_native\":{\"suites\":143,\"suites_faster\":138,\"workloads\":498,\"workloads_faster\":453,\"suite_geomean\":2.15},\"c\":{\"suite_geomean\":2.29},\"rust\":{\"suite_geomean\":2.4}}}")
-         (_m3b (commit-r5-file repo m3-dir "bench/awfy/results.json" awfy-1 "2026-06-01T00:00:00Z" "c1 awfy"))
-         (_m3c (commit-r5-file repo m3-dir "bench/awfy/results.json" awfy-2 "2026-06-02T00:00:00Z" "c2 awfy"))
-         (_m3d (commit-r5-file repo m3-dir "bench/stdlib_summary.json" stdlib-1 "2026-06-02T00:00:00Z" "c3 stdlib"))
+         (_m3b (commit-pg-file repo m3-dir "bench/awfy/results.json" awfy-1 "2026-06-01T00:00:00Z" "c1 awfy"))
+         (_m3c (commit-pg-file repo m3-dir "bench/awfy/results.json" awfy-2 "2026-06-02T00:00:00Z" "c2 awfy"))
+         (_m3d (commit-pg-file repo m3-dir "bench/stdlib_summary.json" stdlib-1 "2026-06-02T00:00:00Z" "c3 stdlib"))
          (bf-m3 (run-in repo m3-dir (list bin "--backfill" "--force" "--root" m3-dir)))
          (su-raw-m3 (sh/read-file-or (sh/path-join m3-dir "bench/history/suites_summary.jsonl") ""))
          (su-lines-m3 (split-lines su-raw-m3))
@@ -816,29 +731,29 @@
 (def- test-round7-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) Unrelated commits after a raise+unapproved-P0 commit must not replay raises[] or hide P0.
          (u-dir (sh/path-join tmp "r7_unrel"))
-         (_u0 (init-r5-repo repo u-dir))
+         (_u0 (init-pg-repo repo u-dir))
          (b1 "{\"sizes\":{\"size.compiler.bytes\":100000},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":1000}}]}")
          (b2 "{\"sizes\":{\"size.compiler.bytes\":110000},\"raises\":[{\"metric\":\"size.compiler.bytes\",\"old\":100000,\"new\":110000,\"reason\":\"approved\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":3000}}]}")
-         (_u1 (commit-r5-file repo u-dir "bench/perf_guard/budgets.json" b1 "2026-07-01T00:00:00Z" "c1 base"))
+         (_u1 (commit-pg-file repo u-dir "bench/perf_guard/budgets.json" b1 "2026-07-01T00:00:00Z" "c1 base"))
          (bf-u (run-in repo u-dir (list bin "--backfill" "--force" "--root" u-dir)))
-         (_u2 (commit-r5-file repo u-dir "bench/perf_guard/budgets.json" b2 "2026-07-02T00:00:00Z" "c2 raise+p0"))
+         (_u2 (commit-pg-file repo u-dir "bench/perf_guard/budgets.json" b2 "2026-07-02T00:00:00Z" "c2 raise+p0"))
          (rec-u2 (run-in repo u-dir (list bin "--record" "--root" u-dir)))
          (chk-u2 (run-in repo u-dir (list bin "--check" "--strict" "--root" u-dir "--json")))
-         (_u3 (commit-r5-file repo u-dir "notes.txt" "hello\n" "2026-07-03T00:00:00Z" "c3 unrelated"))
+         (_u3 (commit-pg-file repo u-dir "notes.txt" "hello\n" "2026-07-03T00:00:00Z" "c3 unrelated"))
          (rec-u3 (run-in repo u-dir (list bin "--record" "--root" u-dir)))
-         (_u4 (commit-r5-file repo u-dir "notes.txt" "world\n" "2026-07-04T00:00:00Z" "c4 unrelated"))
+         (_u4 (commit-pg-file repo u-dir "notes.txt" "world\n" "2026-07-04T00:00:00Z" "c4 unrelated"))
          (rec-u4 (run-in repo u-dir (list bin "--record" "--root" u-dir)))
          (chk-u4 (run-in repo u-dir (list bin "--check" "--strict" "--root" u-dir "--json")))
          (bf-u4 (run-in repo u-dir (list bin "--backfill" "--root" u-dir)))
          ;; 2) --allow-dirty with a previously staged raise in HEAD must compare against HEAD (FAIL_P0).
          (d-dir (sh/path-join tmp "r7_dirty"))
-         (_d0 (init-r5-repo repo d-dir))
+         (_d0 (init-pg-repo repo d-dir))
          (d1 "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (d2 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (d3 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}]}")
-         (_d1 (commit-r5-file repo d-dir "bench/perf_guard/budgets.json" d1 "2026-07-01T00:00:00Z" "c1"))
+         (_d1 (commit-pg-file repo d-dir "bench/perf_guard/budgets.json" d1 "2026-07-01T00:00:00Z" "c1"))
          (bf-d1 (run-in repo d-dir (list bin "--backfill" "--force" "--root" d-dir)))
-         (_d2 (commit-r5-file repo d-dir "bench/perf_guard/budgets.json" d2 "2026-07-02T00:00:00Z" "c2 staged raise"))
+         (_d2 (commit-pg-file repo d-dir "bench/perf_guard/budgets.json" d2 "2026-07-02T00:00:00Z" "c2 staged raise"))
          (_d3 (sh/write-atomic (sh/path-join d-dir "bench/perf_guard/budgets.json") d3 420))
          (rec-d3 (run-in repo d-dir (list bin "--record" "--allow-dirty" "--root" d-dir)))
          (chk-d3 (run-in repo d-dir (list bin "--check" "--strict" "--root" d-dir "--json")))
@@ -857,38 +772,38 @@
 (def- test-round8-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) Unrecorded approved raise followed by unrelated commit and other-metric budgets commit.
          (u-dir (sh/path-join tmp "r8_unrec"))
-         (_u0 (init-r5-repo repo u-dir))
+         (_u0 (init-pg-repo repo u-dir))
          (u1 "{\"sizes\":{\"size.compiler.bytes\":100000,\"size.hello_x64.bytes\":50000}}")
          (u2 "{\"sizes\":{\"size.compiler.bytes\":110000,\"size.hello_x64.bytes\":50000},\"raises\":[{\"metric\":\"size.compiler.bytes\",\"old\":100000,\"new\":110000,\"reason\":\"ok\"}]}")
          (u3 "{\"sizes\":{\"size.compiler.bytes\":110000,\"size.hello_x64.bytes\":49000},\"raises\":[{\"metric\":\"size.compiler.bytes\",\"old\":100000,\"new\":110000,\"reason\":\"ok\"}]}")
-         (_u1 (commit-r5-file repo u-dir "bench/perf_guard/budgets.json" u1 "2026-08-01T00:00:00Z" "c1"))
+         (_u1 (commit-pg-file repo u-dir "bench/perf_guard/budgets.json" u1 "2026-08-01T00:00:00Z" "c1"))
          (bf-u (run-in repo u-dir (list bin "--backfill" "--force" "--root" u-dir)))
-         (_u2 (commit-r5-file repo u-dir "bench/perf_guard/budgets.json" u2 "2026-08-02T00:00:00Z" "c2 raise unrec"))
-         (_u3 (commit-r5-file repo u-dir "notes.txt" "hi\n" "2026-08-03T00:00:00Z" "c3 unrelated"))
+         (_u2 (commit-pg-file repo u-dir "bench/perf_guard/budgets.json" u2 "2026-08-02T00:00:00Z" "c2 raise unrec"))
+         (_u3 (commit-pg-file repo u-dir "notes.txt" "hi\n" "2026-08-03T00:00:00Z" "c3 unrelated"))
          (rec-u3 (run-in repo u-dir (list bin "--record" "--root" u-dir)))
          (chk-u3 (run-in repo u-dir (list bin "--check" "--strict" "--root" u-dir "--json")))
          ;; Variant: unrecorded raise followed by another budgets.json commit changing a different metric.
          (v-dir (sh/path-join tmp "r8_unrec_var"))
-         (_v0 (init-r5-repo repo v-dir))
-         (_v1 (commit-r5-file repo v-dir "bench/perf_guard/budgets.json" u1 "2026-08-01T00:00:00Z" "c1"))
+         (_v0 (init-pg-repo repo v-dir))
+         (_v1 (commit-pg-file repo v-dir "bench/perf_guard/budgets.json" u1 "2026-08-01T00:00:00Z" "c1"))
          (bf-v (run-in repo v-dir (list bin "--backfill" "--force" "--root" v-dir)))
-         (_v2 (commit-r5-file repo v-dir "bench/perf_guard/budgets.json" u2 "2026-08-02T00:00:00Z" "c2 raise unrec"))
-         (_v3 (commit-r5-file repo v-dir "bench/perf_guard/budgets.json" u3 "2026-08-03T00:00:00Z" "c3 other metric"))
+         (_v2 (commit-pg-file repo v-dir "bench/perf_guard/budgets.json" u2 "2026-08-02T00:00:00Z" "c2 raise unrec"))
+         (_v3 (commit-pg-file repo v-dir "bench/perf_guard/budgets.json" u3 "2026-08-03T00:00:00Z" "c3 other metric"))
          (rec-v3 (run-in repo v-dir (list bin "--record" "--root" v-dir)))
          (chk-v3 (run-in repo v-dir (list bin "--check" "--strict" "--root" v-dir "--json")))
          ;; 2) Merge commit: first parent pre-stages raise (910->2730 at 910), second parent lacks raise, merge sets 2730 -> FAIL_P0.
          (m-dir (sh/path-join tmp "r8_merge"))
-         (_m0 (init-r5-repo repo m-dir))
+         (_m0 (init-pg-repo repo m-dir))
          (m1 "{\"sizes\":{\"size.compiler.bytes\":100000},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (m-p1 "{\"sizes\":{\"size.compiler.bytes\":100000},\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (m-p2 "{\"sizes\":{\"size.compiler.bytes\":99000},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (m-mg "{\"sizes\":{\"size.compiler.bytes\":99000},\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}]}")
-         (_m1 (commit-r5-file repo m-dir "bench/perf_guard/budgets.json" m1 "2026-08-01T00:00:00Z" "c1"))
+         (_m1 (commit-pg-file repo m-dir "bench/perf_guard/budgets.json" m1 "2026-08-01T00:00:00Z" "c1"))
          (bf-m1 (run-in repo m-dir (list bin "--backfill" "--force" "--root" m-dir)))
          (_m2 (run-in repo m-dir (list "git" "checkout" "-b" "side")))
-         (_m3 (commit-r5-file repo m-dir "bench/perf_guard/budgets.json" m-p2 "2026-08-02T00:00:00Z" "p2 side"))
+         (_m3 (commit-pg-file repo m-dir "bench/perf_guard/budgets.json" m-p2 "2026-08-02T00:00:00Z" "p2 side"))
          (_m4 (run-in repo m-dir (list "git" "checkout" "-")))
-         (_m5 (commit-r5-file repo m-dir "bench/perf_guard/budgets.json" m-p1 "2026-08-03T00:00:00Z" "p1 pre-staged"))
+         (_m5 (commit-pg-file repo m-dir "bench/perf_guard/budgets.json" m-p1 "2026-08-03T00:00:00Z" "p1 pre-staged"))
          (_m6 (run-in repo m-dir (list "git" "merge" "--no-commit" "--no-ff" "side")))
          (_m7 (sh/write-atomic (sh/path-join m-dir "bench/perf_guard/budgets.json") m-mg 420))
          (_m8 (run-in repo m-dir (list "git" "add" "bench/perf_guard/budgets.json")))
@@ -914,16 +829,16 @@
 ;; Tests Round-9 invalidation of stale approvals when an intermediate commit ratchets a metric off the approved ceiling.
 (def- test-round9-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* ((s-dir (sh/path-join tmp "r9_stale_inv"))
-         (_s0 (init-r5-repo repo s-dir))
+         (_s0 (init-pg-repo repo s-dir))
          (c1 "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":910}}]}")
          (c2 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"approved\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}]}")
          (c3 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"approved\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":800}}]}")
          (c4 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"approved\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}]}")
-         (_s1 (commit-r5-file repo s-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
+         (_s1 (commit-pg-file repo s-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
          (bf-s1 (run-in repo s-dir (list bin "--backfill" "--force" "--root" s-dir)))
-         (_s2 (commit-r5-file repo s-dir "bench/perf_guard/budgets.json" c2 "2026-09-02T00:00:00Z" "c2 approved 2730"))
-         (_s3 (commit-r5-file repo s-dir "bench/perf_guard/budgets.json" c3 "2026-09-03T00:00:00Z" "c3 ratchet 800"))
-         (_s4 (commit-r5-file repo s-dir "bench/perf_guard/budgets.json" c4 "2026-09-04T00:00:00Z" "c4 unapproved 2730"))
+         (_s2 (commit-pg-file repo s-dir "bench/perf_guard/budgets.json" c2 "2026-09-02T00:00:00Z" "c2 approved 2730"))
+         (_s3 (commit-pg-file repo s-dir "bench/perf_guard/budgets.json" c3 "2026-09-03T00:00:00Z" "c3 ratchet 800"))
+         (_s4 (commit-pg-file repo s-dir "bench/perf_guard/budgets.json" c4 "2026-09-04T00:00:00Z" "c4 unapproved 2730"))
          (rec-s4 (run-in repo s-dir (list bin "--record" "--root" s-dir)))
          (chk-s4 (run-in repo s-dir (list bin "--check" "--strict" "--root" s-dir "--json")))
          (s4-obj (decode-stdout chk-s4))
@@ -931,13 +846,13 @@
          (chk-sb (run-in repo s-dir (list bin "--check" "--strict" "--root" s-dir "--json")))
          ;; Variant: approved 2730 IS recorded, then intermediate 800 -> unapproved 2730 must replay 800 + 2730 -> FAIL_P0!
          (r-dir (sh/path-join tmp "r9_recorded_inv"))
-         (_r0 (init-r5-repo repo r-dir))
-         (_r1 (commit-r5-file repo r-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
+         (_r0 (init-pg-repo repo r-dir))
+         (_r1 (commit-pg-file repo r-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
          (bf-r1 (run-in repo r-dir (list bin "--backfill" "--force" "--root" r-dir)))
-         (_r2 (commit-r5-file repo r-dir "bench/perf_guard/budgets.json" c2 "2026-09-02T00:00:00Z" "c2 approved 2730"))
+         (_r2 (commit-pg-file repo r-dir "bench/perf_guard/budgets.json" c2 "2026-09-02T00:00:00Z" "c2 approved 2730"))
          (rec-r2 (run-in repo r-dir (list bin "--record" "--root" r-dir)))
-         (_r3 (commit-r5-file repo r-dir "bench/perf_guard/budgets.json" c3 "2026-09-03T00:00:00Z" "c3 ratchet 800"))
-         (_r4 (commit-r5-file repo r-dir "bench/perf_guard/budgets.json" c4 "2026-09-04T00:00:00Z" "c4 unapproved 2730"))
+         (_r3 (commit-pg-file repo r-dir "bench/perf_guard/budgets.json" c3 "2026-09-03T00:00:00Z" "c3 ratchet 800"))
+         (_r4 (commit-pg-file repo r-dir "bench/perf_guard/budgets.json" c4 "2026-09-04T00:00:00Z" "c4 unapproved 2730"))
          (rec-r4 (run-in repo r-dir (list bin "--record" "--root" r-dir)))
          (chk-r4 (run-in repo r-dir (list bin "--check" "--strict" "--root" r-dir "--json")))
          (r4-obj (decode-stdout chk-r4))
@@ -945,19 +860,19 @@
          (chk-rb (run-in repo r-dir (list bin "--check" "--strict" "--root" r-dir "--json")))
          ;; R10-1: unrecorded HEAD ratchet (800 + pre-staged raise to 2730) + dirty working tree (2730) preserves both -> FAIL_P0!
          (d-dir (sh/path-join tmp "r10_dirty_after_head"))
-         (_d0 (init-r5-repo repo d-dir))
+         (_d0 (init-pg-repo repo d-dir))
          (dc2 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":800}}]}")
          (dc3 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2730}}]}")
-         (_d1 (commit-r5-file repo d-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
+         (_d1 (commit-pg-file repo d-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
          (bf-d1 (run-in repo d-dir (list bin "--backfill" "--force" "--root" d-dir)))
-         (_d2 (commit-r5-file repo d-dir "bench/perf_guard/budgets.json" dc2 "2026-09-02T00:00:00Z" "c2 800 + pre-staged"))
+         (_d2 (commit-pg-file repo d-dir "bench/perf_guard/budgets.json" dc2 "2026-09-02T00:00:00Z" "c2 800 + pre-staged"))
          (_d3 (sh/write-atomic (sh/path-join d-dir "bench/perf_guard/budgets.json") dc3 420))
          (rec-d3 (run-in repo d-dir (list bin "--record" "--allow-dirty" "--root" d-dir)))
          (chk-d3 (run-in repo d-dir (list bin "--check" "--strict" "--root" d-dir "--json")))
          (d3-obj (decode-stdout chk-d3))
          ;; R10-2: committing 2731 after dirty 2730 must compare against committed 800 (not dirty 2730) -> FAIL_P0!
          (dc4 "{\"raises\":[{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}],\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":2731}}]}")
-         (_d4 (commit-r5-file repo d-dir "bench/perf_guard/budgets.json" dc4 "2026-09-03T00:00:00Z" "c3 commit 2731"))
+         (_d4 (commit-pg-file repo d-dir "bench/perf_guard/budgets.json" dc4 "2026-09-03T00:00:00Z" "c3 commit 2731"))
          (rec-d4 (run-in repo d-dir (list bin "--record" "--root" d-dir)))
          (chk-d4 (run-in repo d-dir (list bin "--check" "--strict" "--root" d-dir "--json")))
          (d4-obj (decode-stdout chk-d4))
@@ -965,29 +880,29 @@
          (c3-sha (sub (trim-ws (at (run-in repo d-dir (list "git" "rev-parse" "HEAD")) 1)) 0 10))
          ;; R10-3: discarded dirty preview followed by formatting-only clean commit supersedes preview -> PASS!
          (f-dir (sh/path-join tmp "r10_supersede_dirty"))
-         (_f0 (init-r5-repo repo f-dir))
+         (_f0 (init-pg-repo repo f-dir))
          (fc2-fmt "{ \"raises\": [{\"metric\":\"compile.mini_o1_x64.insns\",\"old\":910,\"new\":2730,\"reason\":\"pre\"}], \"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o1_x64.insns\":800}}] }\n")
-         (_f1 (commit-r5-file repo f-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
+         (_f1 (commit-pg-file repo f-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1 910"))
          (bf-f1 (run-in repo f-dir (list bin "--backfill" "--force" "--root" f-dir)))
-         (_f2 (commit-r5-file repo f-dir "bench/perf_guard/budgets.json" dc2 "2026-09-02T00:00:00Z" "c2 800"))
+         (_f2 (commit-pg-file repo f-dir "bench/perf_guard/budgets.json" dc2 "2026-09-02T00:00:00Z" "c2 800"))
          (_f3 (sh/write-atomic (sh/path-join f-dir "bench/perf_guard/budgets.json") dc3 420))
          (rec-f3 (run-in repo f-dir (list bin "--record" "--allow-dirty" "--root" f-dir)))
-         (_f4 (commit-r5-file repo f-dir "bench/perf_guard/budgets.json" fc2-fmt "2026-09-03T00:00:00Z" "c3 fmt-only 800"))
+         (_f4 (commit-pg-file repo f-dir "bench/perf_guard/budgets.json" fc2-fmt "2026-09-03T00:00:00Z" "c3 fmt-only 800"))
          (rec-f4 (run-in repo f-dir (list bin "--record" "--root" f-dir)))
          (chk-f4 (run-in repo f-dir (list bin "--check" "--strict" "--root" f-dir "--json")))
          ;; R10-4: clean live_run (--perf-guard-json) supersedes a stale dirty live_run preview even with unchanged metrics -> PASS!
          (l-dir (sh/path-join tmp "r10_live_supersede"))
-         (_l0 (init-r5-repo repo l-dir))
+         (_l0 (init-pg-repo repo l-dir))
          (lj-ok (sh/path-join tmp "r10_live_800.json"))
          (lj-bad (sh/path-join tmp "r10_live_2730.json"))
-         (_l1 (commit-r5-file repo l-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1"))
+         (_l1 (commit-pg-file repo l-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1"))
          (l1-sha (git-head-sha repo l-dir))
          (_lw1 (sh/write-atomic lj-ok (mk-v2-prov l1-sha "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":800}]") 420))
          (_lw2 (sh/write-atomic lj-bad (mk-v2-prov l1-sha "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":2730}]") 420))
          (rec-l1 (run-in repo l-dir (list bin "--record" "--root" l-dir "--perf-guard-json" lj-ok)))
          (_l2 (sh/write-atomic (sh/path-join l-dir "bench/perf_guard/budgets.json") dc2 420))
          (rec-l2 (run-in repo l-dir (list bin "--record" "--allow-dirty" "--root" l-dir "--perf-guard-json" lj-bad)))
-         (_l3 (commit-r5-file repo l-dir "bench/perf_guard/budgets.json" fc2-fmt "2026-09-02T00:00:00Z" "c2 fmt"))
+         (_l3 (commit-pg-file repo l-dir "bench/perf_guard/budgets.json" fc2-fmt "2026-09-02T00:00:00Z" "c2 fmt"))
          (_lw3 (sh/write-atomic lj-ok (mk-v2-prov (git-head-sha repo l-dir) "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":800}]") 420))
          (rec-l3 (run-in repo l-dir (list bin "--record" "--root" l-dir "--perf-guard-json" lj-ok)))
          (chk-l3 (run-in repo l-dir (list bin "--check" "--strict" "--root" l-dir "--json"))))
@@ -1011,21 +926,6 @@
            (and (fx= (at bf-f1 0) 0) (fx= (at rec-f3 0) 0) (fx= (at rec-f4 0) 0) (fx= (at chk-f4 0) 0)))
       (chk "R10-4: clean live_run supersedes stale dirty live_run preview even with unchanged metrics (PASS)"
            (and (fx= (at rec-l1 0) 0) (fx= (at rec-l2 0) 0) (fx= (at rec-l3 0) 0) (fx= (at chk-l3 0) 0))))))
-
-;; Returns true iff f64 value a is within tol of b.
-(def- f64-near-p ((a f64) (b f64) (tol f64)) -> bool
-  (let ((d (f64- a b)))
-    (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))))
-
-;; Reads finite f64 from map m at key, defaulting to -1.0 when absent or non-numeric.
-(def- (jget-f64-or v) ((m v) (key str) (fallback f64)) -> f64
-  (if (not (mapp m))
-    fallback
-    (let ((val (get m key)))
-      (cond
-        ((f64p val) val)
-        ((numberp val) (f64 val))
-        (t fallback)))))
 
 ;; Builds one synthetic schema-1 or schema-2 perf_guard JSONL line with optional extra JSON fields.
 (def- mk-db-row-ex ((schema i64) (ts str) (sha str) (src str) (host str) (wsha str) (dirty bool)
@@ -1071,12 +971,6 @@
   (if (null obj)
     (map)
     (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "buckets" (map)) bname (map))))
-
-;; Returns the named per-metric map from decoded --check --json output obj.debt_bank.metrics.
-(def- (get-db-metric v) ((obj (? (map str v))) (mname str)) -> (map str v)
-  (if (null obj)
-    (map)
-    (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "metrics" (map)) mname (map))))
 
 ;; Tests Wave 3 R2 Debt-Bank: exact 5 buckets, exclusions, o2_emitted_size .bytes breach,
 ;; gc_alloc zero_locked + peak_live_bytes, fallback source, and 1e-200->1e200 overflow-safe ln.
@@ -1267,13 +1161,13 @@
          (s-tc (run-scenario repo bin tmp "w3_coh_tc" "" (cat co1 "\n" co-tc "\n") ""))
          ;; 3) git_dirty propagation + report provenance rejection (ERROR, quick, perf:false, wrong git_sha) + pre-append guard
          (gd-dir (sh/path-join tmp "w3_git_dirty"))
-         (_g0 (init-r5-repo repo gd-dir))
+         (_g0 (init-pg-repo repo gd-dir))
          (bg1 (cat "{\"workloads\":{\"bench/perf_guard/mini_alien.aln\":\"1111\",\"bench/perf_guard/awfy/DeltaBlue.aln\":\"2222\","
                    "\"tools/scripts/perf_guard/catalog.aln\":\"9999\"},"
                    "\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000000}}]}"))
-         (_g1 (commit-r5-file repo gd-dir "bench/perf_guard/budgets.json" bg1 "2026-10-01T00:00:00Z" "c1"))
+         (_g1 (commit-pg-file repo gd-dir "bench/perf_guard/budgets.json" bg1 "2026-10-01T00:00:00Z" "c1"))
          (rec-g1 (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_cln.json") "\"git_dirty\":false" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000},{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":0},{\"id\":\"size.compiler.bytes\",\"value\":2000000}]"))
-         (_g2 (commit-r5-file repo gd-dir "notes.txt" "a\n" "2026-10-02T00:00:00Z" "c2"))
+         (_g2 (commit-pg-file repo gd-dir "notes.txt" "a\n" "2026-10-02T00:00:00Z" "c2"))
          (g2-sha (git-head-sha repo gd-dir))
          (rec-g2 (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_drt.json") "\"git_dirty\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":500000}]"))
          (pg-before-zlb (or (sh/read-file-or (sh/path-join gd-dir "bench/history/perf_guard.jsonl") "") ""))
@@ -1281,7 +1175,7 @@
          (rec-qk (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_qk.json") (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" g2-sha "\",\"status\":\"PASS\",\"mode\":\"quick\",\"perf\":true,\"rows\":[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]}")))
          (rec-np (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_np.json") (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" g2-sha "\",\"status\":\"PASS\",\"mode\":\"full\",\"perf\":false,\"rows\":[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]}")))
          (rec-sha (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_sha.json") (mk-v2-prov "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]")))
-         (_g3 (commit-r5-file repo gd-dir "notes2.txt" "b\n" "2026-10-03T00:00:00Z" "c3"))
+         (_g3 (commit-pg-file repo gd-dir "notes2.txt" "b\n" "2026-10-03T00:00:00Z" "c3"))
          (rec-zlb (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_zlb.json") "\"git_dirty\":false" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000},{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":64}]"))
          (pg-gd (or (sh/read-file-or (sh/path-join gd-dir "bench/history/perf_guard.jsonl") "") ""))
          (chk-gd (run-in repo gd-dir (list bin "--check" "--report-only" "--root" gd-dir "--json")))
@@ -1575,15 +1469,15 @@
          (sc-mok (run-scenario repo bin tmp "w3_r4_mok" "" (cat r-ok1 "\n" p2-mig "\n" m-mig-ok "\n") "--report-only"))
          ;; 4) --record: identical-value child commit kept, mismatched parent_shas rejected, cap_breached blocked unless waived, 19 mem.* workload_shas
          (r4-dir (sh/path-join tmp "w3_r4_rec"))
-         (_r0 (init-r5-repo repo r4-dir))
+         (_r0 (init-pg-repo repo r4-dir))
          (live-bg (or (sh/read-file-or (sh/path-join repo "bench/perf_guard/budgets.json") "") "{}"))
-         (_r1 (commit-r5-file repo r4-dir "bench/perf_guard/budgets.json" live-bg "2026-10-01T00:00:00Z" "c1"))
+         (_r1 (commit-pg-file repo r4-dir "bench/perf_guard/budgets.json" live-bg "2026-10-01T00:00:00Z" "c1"))
          (mem-rows "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000},{\"id\":\"mem.dom_jpeg.alloc_bytes\",\"value\":100},{\"id\":\"mem.hot_json.alloc_bytes\",\"value\":100},{\"id\":\"mem.rss_arena_stream.steady_rss_kb\",\"value\":100},{\"id\":\"mem.rss_lib_trim.post_exit_rss_kb\",\"value\":100},{\"id\":\"mem.rss_jpeg_12mp.peak_hwm_kb\",\"value\":100},{\"id\":\"mem.pc_lib_os.max_rss_kb\",\"value\":100}]")
          (rc1 (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j1.json") "" mem-rows))
-         (_r2 (commit-r5-file repo r4-dir "a.txt" "1\n" "2026-10-02T00:00:00Z" "c2"))
+         (_r2 (commit-pg-file repo r4-dir "a.txt" "1\n" "2026-10-02T00:00:00Z" "c2"))
          (rc2-badps (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j2b.json") "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
          (rc2-same (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j2s.json") "" mem-rows))
-         (_r3 (commit-r5-file repo r4-dir "b.txt" "2\n" "2026-10-03T00:00:00Z" "c3"))
+         (_r3 (commit-pg-file repo r4-dir "b.txt" "2\n" "2026-10-03T00:00:00Z" "c3"))
          (rc3-cap (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j3c.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
          (rc3-waiv (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j3w.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
          (chk-r4 (run-in repo r4-dir (list bin "--check" "--report-only" "--root" r4-dir "--json")))
@@ -1653,21 +1547,21 @@
          (sc-drhi (run-scenario repo bin tmp "w3_r5_drhi" "" (cat dr0 "\n" dr1 "\n" dr2 "\n" drm-hi "\n") ""))
          ;; 5) --record: non-root explicit [] rejected; unmeasured c2 & refused c4 never stall; 1000->1090(waived)->1090(ok)->1095(blocked / --allow-over-cap ok)
          (r5-dir (sh/path-join tmp "w3_r5_rec"))
-         (_q0 (init-r5-repo repo r5-dir))
-         (_q1 (commit-r5-file repo r5-dir "r1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
-         (_q2 (commit-r5-file repo r5-dir "r2.txt" "2\n" "2026-10-02T00:00:00Z" "c2"))
+         (_q0 (init-pg-repo repo r5-dir))
+         (_q1 (commit-pg-file repo r5-dir "r1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
+         (_q2 (commit-pg-file repo r5-dir "r2.txt" "2\n" "2026-10-02T00:00:00Z" "c2"))
          (rq-bad0 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_bad0.json") "\"parent_shas\":[]" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
          (rq-c2 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c2.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
-         (_q3 (commit-r5-file repo r5-dir "docs.txt" "unmeasured\n" "2026-10-03T00:00:00Z" "c3 unmeasured"))
-         (_q4 (commit-r5-file repo r5-dir "r4.txt" "4\n" "2026-10-04T00:00:00Z" "c4"))
+         (_q3 (commit-pg-file repo r5-dir "docs.txt" "unmeasured\n" "2026-10-03T00:00:00Z" "c3 unmeasured"))
+         (_q4 (commit-pg-file repo r5-dir "r4.txt" "4\n" "2026-10-04T00:00:00Z" "c4"))
          (rq-c4-ref (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c4r.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
-         (_q5 (commit-r5-file repo r5-dir "r5.txt" "5\n" "2026-10-05T00:00:00Z" "c5"))
+         (_q5 (commit-pg-file repo r5-dir "r5.txt" "5\n" "2026-10-05T00:00:00Z" "c5"))
          (rq-c5 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c5.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
-         (_q6 (commit-r5-file repo r5-dir "r6.txt" "6\n" "2026-10-06T00:00:00Z" "c6"))
+         (_q6 (commit-pg-file repo r5-dir "r6.txt" "6\n" "2026-10-06T00:00:00Z" "c6"))
          (rq-c6w (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c6w.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
-         (_q7 (commit-r5-file repo r5-dir "r7.txt" "7\n" "2026-10-07T00:00:00Z" "c7"))
+         (_q7 (commit-pg-file repo r5-dir "r7.txt" "7\n" "2026-10-07T00:00:00Z" "c7"))
          (rq-c7f (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c7f.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
-         (_q8 (commit-r5-file repo r5-dir "r8.txt" "8\n" "2026-10-08T00:00:00Z" "c8"))
+         (_q8 (commit-pg-file repo r5-dir "r8.txt" "8\n" "2026-10-08T00:00:00Z" "c8"))
          (qf-c8 (sh/path-join tmp "r5_c8.json"))
          (rq-c8-blk (rec-v2-at repo r5-dir bin qf-c8 "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1095}]"))
          (rq-c8-aoc (run-in repo r5-dir (list bin "--record" "--allow-over-cap" "--root" r5-dir "--perf-guard-json" qf-c8))))
@@ -1696,19 +1590,19 @@
 (def- test-debt-bank-r6-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) Full-DAG frontier: A(rec) -> F(unmeas) & Z(rec), unmeasured merge U(F,Z) -> C(U) w/ explicit parent_shas:[U] => resolves [Z]
          (gdir (sh/path-join tmp "w3_r6_dag"))
-         (_g0 (init-r5-repo repo gdir))
-         (_ga (commit-r5-file repo gdir "a.txt" "a\n" "2026-10-01T00:00:00Z" "A"))
+         (_g0 (init-pg-repo repo gdir))
+         (_ga (commit-pg-file repo gdir "a.txt" "a\n" "2026-10-01T00:00:00Z" "A"))
          (ra (rec-v2-at repo gdir bin (sh/path-join tmp "r6_a.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
          (_gb1 (run-in repo gdir (list "git" "checkout" "-b" "brz")))
-         (_gz (commit-r5-file repo gdir "z.txt" "z\n" "2026-10-02T00:00:00Z" "Z"))
+         (_gz (commit-pg-file repo gdir "z.txt" "z\n" "2026-10-02T00:00:00Z" "Z"))
          (sz (git-head-sha repo gdir))
          (rz (rec-v2-at repo gdir bin (sh/path-join tmp "r6_z.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":900}]"))
          (_gb2 (run-in repo gdir (list "git" "checkout" "main")))
-         (_gf (commit-r5-file repo gdir "f.txt" "f\n" "2026-10-03T00:00:00Z" "F unmeas"))
+         (_gf (commit-pg-file repo gdir "f.txt" "f\n" "2026-10-03T00:00:00Z" "F unmeas"))
          (_gu (run-in repo gdir (list "env" "GIT_AUTHOR_DATE=2026-10-04T00:00:00Z" "GIT_COMMITTER_DATE=2026-10-04T00:00:00Z"
                                       "git" "merge" "--no-ff" "brz" "-m" "U unmeas")))
          (su (git-head-sha repo gdir))
-         (_gc (commit-r5-file repo gdir "c.txt" "c\n" "2026-10-05T00:00:00Z" "C"))
+         (_gc (commit-pg-file repo gdir "c.txt" "c\n" "2026-10-05T00:00:00Z" "C"))
          (rc (rec-v2-at repo gdir bin (sh/path-join tmp "r6_c.json") (cat "\"parent_shas\":[\"" su "\"]") "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":950}]"))
          (c-row (last-nonempty-line (split-lines (or (sh/read-file-or (sh/path-join gdir "bench/history/perf_guard.jsonl") "") "")) ""))
          (r6-chk (run-in repo gdir (list bin "--check" "--report-only" "--root" gdir "--json")))
@@ -1759,12 +1653,12 @@
          (sc-gmz (run-scenario repo bin tmp "w3_r6_gmz" "" (cat gl "\n" gm2 "\n" gmz "\n") "--report-only"))
          ;; 5) Exact parent-relative cap (no 1e-12 deadband): 1e15 -> 1.09e15 (waived) -> 1.09e15+100 REJECTED, 1.09e15 ACCEPTED
          (ddir (sh/path-join tmp "w3_r6_deadb"))
-         (_d0 (init-r5-repo repo ddir))
-         (_d1 (commit-r5-file repo ddir "d1.txt" "1\n" "2026-10-01T00:00:00Z" "d1"))
+         (_d0 (init-pg-repo repo ddir))
+         (_d1 (commit-pg-file repo ddir "d1.txt" "1\n" "2026-10-01T00:00:00Z" "d1"))
          (rd1 (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000000000000}]"))
-         (_d2 (commit-r5-file repo ddir "d2.txt" "2\n" "2026-10-02T00:00:00Z" "d2"))
+         (_d2 (commit-pg-file repo ddir "d2.txt" "2\n" "2026-10-02T00:00:00Z" "d2"))
          (rd2 (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d2.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000000}]"))
-         (_d3 (commit-r5-file repo ddir "d3.txt" "3\n" "2026-10-03T00:00:00Z" "d3"))
+         (_d3 (commit-pg-file repo ddir "d3.txt" "3\n" "2026-10-03T00:00:00Z" "d3"))
          (rd3b (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d3b.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000100}]"))
          (rd3o (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d3o.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000000}]")))
     (->> fails
@@ -1789,19 +1683,19 @@
 (def- test-debt-bank-r7-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
   (let* (;; 1) --record auto-synthesizes reconciled on 2-parent frontier: c1=1000 -> side s1=950 & main c2=1000 -> merge -> c3 -> c4
          (mdir (sh/path-join tmp "w3_r7_syn"))
-         (_m0 (init-r5-repo repo mdir))
-         (_m1 (commit-r5-file repo mdir "c1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
+         (_m0 (init-pg-repo repo mdir))
+         (_m1 (commit-pg-file repo mdir "c1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
          (rm1 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
          (_ms0 (run-in repo mdir (list "git" "checkout" "-b" "side")))
-         (_ms1 (commit-r5-file repo mdir "s1.txt" "s\n" "2026-10-02T00:00:00Z" "s1"))
+         (_ms1 (commit-pg-file repo mdir "s1.txt" "s\n" "2026-10-02T00:00:00Z" "s1"))
          (rms1 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_s1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":950}]"))
          (_mm0 (run-in repo mdir (list "git" "checkout" "main")))
-         (_mc2 (commit-r5-file repo mdir "c2.txt" "2\n" "2026-10-03T00:00:00Z" "c2"))
+         (_mc2 (commit-pg-file repo mdir "c2.txt" "2\n" "2026-10-03T00:00:00Z" "c2"))
          (rmc2 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c2.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
          (_mmg (run-in repo mdir (list "env" "GIT_AUTHOR_DATE=2026-10-04T00:00:00Z" "GIT_COMMITTER_DATE=2026-10-04T00:00:00Z" "git" "merge" "--no-ff" "side" "-m" "M")))
-         (_mc3 (commit-r5-file repo mdir "c3.txt" "3\n" "2026-10-05T00:00:00Z" "c3"))
+         (_mc3 (commit-pg-file repo mdir "c3.txt" "3\n" "2026-10-05T00:00:00Z" "c3"))
          (rmc3 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c3.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":960}]"))
-         (_mc4 (commit-r5-file repo mdir "c4.txt" "4\n" "2026-10-06T00:00:00Z" "c4"))
+         (_mc4 (commit-pg-file repo mdir "c4.txt" "4\n" "2026-10-06T00:00:00Z" "c4"))
          (rmc4 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c4.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":960}]"))
          (chk-m (run-in repo mdir (list bin "--check" "--report-only" "--root" mdir "--json")))
          ;; 2) Signed negative compensation: L=100 -> B(ra=1.10,110), R(rb=1.20,120) -> S(R,108) -> M1(B,R, bridge 100/100) -> M2(M1,S,100) => floor 90 (+11.11%)
@@ -2026,13 +1920,6 @@
                 (fx= (j/jget-int (at sc-81 1) "open_best_info" -1) 1)
                 (has-finding (at sc-81 1) "open_all_time_drifts" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_best_drift_ge_8pct"))))))
 
-;; Returns the last non-empty trimmed line in xs, or acc if none.
-(def- last-nonempty-line ((xs (list str)) (acc str)) -> str
-  (if (null xs)
-    acc
-    (let ((tr (trim-ws (car xs))))
-      (last-nonempty-line (cdr xs) (if (fx> (len tr) 0) tr acc)))))
-
 ;; Runs all bench_history checks inside scratch dir tmp and returns failure list.
 (def- run-all-checks ((repo str) (tmp str)) -> (list str) (!fs !exec !try)
   (let* ((bin (sh/path-join tmp "bench_history"))
@@ -2080,8 +1967,8 @@
       (test-debt-bank-r7-seal repo bin tmp)
       (test-w32-volatile-filter repo bin tmp)
       (test-w32-r2-seal repo bin tmp)
-      (bhc/test-debt-bank-coverage-and-parity repo bin tmp)
-      (bhc/test-cohort-bridge-cli repo bin tmp))))
+      (test-debt-bank-coverage-and-parity repo bin tmp)
+      (test-cohort-bridge-cli repo bin tmp))))
 
 ;; Entry point executing all bench_history verification checks inside an isolated temp directory.
 (def main () -> str (!io !fs !exec !try)

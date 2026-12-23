@@ -4,12 +4,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Print one test result line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import runner_fixtures :only (has-substr-p))
+(import mt_test_helpers :only (report))
 
 ;; Convert nibble 0..15 to lowercase ASCII hex byte.
 (def- hex-nib ((v i64)) -> i64
@@ -38,10 +34,6 @@
       opt-p
       (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
         (s/trim-right (cadr r))))))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Read unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
 (def- rd-u16le ((bs str) (off i64)) -> i64
@@ -236,10 +228,10 @@
     (let* ((vr (sys-exec (list dd "--verify" obj-path) ""))
            (dr (sys-exec (list dd "--debug-info" obj-path) ""))
            (info (cadr dr)))
-      (report (and (fx= (car vr) 0) (has-sub (cadr vr) "No errors.")
-                   (fx= (car dr) 0) (has-sub info want-dir) (has-sub info want-name))
+      (report (and (fx= (car vr) 0) (has-substr-p (cadr vr) "No errors.")
+                   (fx= (car dr) 0) (has-substr-p info want-dir) (has-substr-p info want-name))
         label
-        (cat "verify=" (cadr vr) (nth 2 vr) " dir=" (str (has-sub info want-dir)) " name=" (str (has-sub info want-name)))))))
+        (cat "verify=" (cadr vr) (nth 2 vr) " dir=" (str (has-substr-p info want-dir)) " name=" (str (has-substr-p info want-name)))))))
 
 ;; Check 1: `aarch64-apple-darwin` `-g` & `--debug-prefix-map` parity, cache isolation, DWARF verify, 0-byte __text drift.
 (def- test-darwin-dbg ((tmp str) (man str) (dd str) (nm str)) -> i64 (!io !fs !exec !try)
@@ -272,17 +264,17 @@
          (txt-nd (if ex2 (macho-section-bytes o-nodbg "__text" "__TEXT") ""))
          (ar-bs (if (sys-stat a-dbg1) (read-file a-dbg1) ""))
          (m-off (find-macho64-magic ar-bs 0 (if (fx> (len ar-bs) 4) (fx- (len ar-bs) 4) 0)))
-         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
-                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+         (f0 (report (and (fx= (at r1 0) 0) (has-substr-p (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-substr-p (at r2 1) "\"obj_hit\": true")
                           (fx> (len sha1) 0) (equal sha1 sha2)
                           (fx>= m-off 0) (fx= (fxand m-off 7) 0)
-                          (has-sub plan1 "\"debug\": true"))
+                          (has-substr-p plan1 "\"debug\": true"))
                "darwin -g: cold+warm cache hit, 8B-aligned BSD .a, .darwin-link.json debug=true"
                (cat (at r1 2) (at r2 2) " m-off=" (str m-off))))
-         (f1 (report (and (fx= (at rnd 0) 0) (has-sub (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
-                          (fx= (at ralt 0) 0) (has-sub (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt))
+         (f1 (report (and (fx= (at rnd 0) 0) (has-substr-p (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
+                          (fx= (at ralt 0) 0) (has-substr-p (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt))
                           (fx= (at ro1 0) 0) (fx= (at ro2 0) 0)
-                          (has-sub (at ro2 1) "\"obj_hit\": false") (not (equal shao1 shao2)))
+                          (has-substr-p (at ro2 1) "\"obj_hit\": false") (not (equal shao1 shao2)))
                "darwin -g: cache isolation vs non--g, different prefix-map, and reordered prefix-map list"
                (cat (at rnd 2) (at ralt 2) (at ro1 2) (at ro2 2))))
          (f2 (report (and ex1 ex2 (fx> (len txt-dbg) 0) (equal txt-dbg txt-nd))
@@ -293,7 +285,7 @@
          (f4 (if (equal nm "")
                (progn (print "[SKIP] darwin -g: llvm-nm --print-armap: llvm-nm not found") 0)
                (let ((rn (sys-exec (list nm "--print-armap" a-dbg1) "")))
-                 (report (and (fx= (car rn) 0) (has-sub (cadr rn) "Archive map") (has-sub (cadr rn) "_main in app.o"))
+                 (report (and (fx= (car rn) 0) (has-substr-p (cadr rn) "Archive map") (has-substr-p (cadr rn) "_main in app.o"))
                    "darwin -g: BSD __.SYMDEF SORTED TOC intact (llvm-nm --print-armap)" (cat (cadr rn) (nth 2 rn)))))))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
 
@@ -316,10 +308,10 @@
          (bv-ok (and (fx>= (len obs) 32) (macho-has-build-ver-loop obs 32 (rd-u32le obs 16) want-plat)))
          (txt1 (if ex1 (macho-section-bytes o-dbg "__text" "__TEXT") ""))
          (txt2 (if ex2 (macho-section-bytes o-nd "__text" "__TEXT") ""))
-         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
-                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+         (f0 (report (and (fx= (at r1 0) 0) (has-substr-p (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-substr-p (at r2 1) "\"obj_hit\": true")
                           (equal (file-sha a1) (file-sha a2))
-                          (has-sub plan "\"debug\": true")
+                          (has-substr-p plan "\"debug\": true")
                           bv-ok)
                (cat tag " -g: cold+warm cache hit, .ios-link.json debug=true, LC_BUILD_VERSION preserved")
                (cat (at r1 2) (at r2 2) " bv=" (str bv-ok))))
@@ -356,16 +348,16 @@
          (d1 (if ex1 (coff-section-bytes o-dbg ".data") ""))
          (d2 (if ex2 (coff-section-bytes o-nd ".data") ""))
          (secs-ok (and ex1 (coff-has-all-debug-secs-p o-dbg)))
-         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
-                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+         (f0 (report (and (fx= (at r1 0) 0) (has-substr-p (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-substr-p (at r2 1) "\"obj_hit\": true")
                           (fx> (len sha1) 0) (equal sha1 sha2)
-                          (has-sub plan "\"debug\": true")
-                          (has-sub plan "/debug:dwarf")
+                          (has-substr-p plan "\"debug\": true")
+                          (has-substr-p plan "/debug:dwarf")
                           secs-ok)
                "win64 -g: cold+warm cache hit, .win64-link.json debug=true, all 8 discardable .debug_* sections"
                (cat (at r1 2) (at r2 2) " secs=" (str secs-ok))))
-         (f1 (report (and (fx= (at rnd 0) 0) (has-sub (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
-                          (fx= (at ralt 0) 0) (has-sub (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt)))
+         (f1 (report (and (fx= (at rnd 0) 0) (has-substr-p (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
+                          (fx= (at ralt 0) 0) (has-substr-p (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt)))
                "win64 -g: cache isolation vs non--g and different --debug-prefix-map"
                (cat (at rnd 2) (at ralt 2))))
          (f2 (report (and ex1 ex2 (fx> (len t1) 0) (equal t1 t2) (equal d1 d2))
@@ -376,7 +368,7 @@
          (f4 (if (equal nm "")
                (progn (print "[SKIP] win64 -g: llvm-nm --print-armap: llvm-nm not found") 0)
                (let ((rn (sys-exec (list nm "--print-armap" l1) "")))
-                 (report (and (fx= (car rn) 0) (has-sub (cadr rn) "Archive map") (has-sub (cadr rn) "main in app.obj"))
+                 (report (and (fx= (car rn) 0) (has-substr-p (cadr rn) "Archive map") (has-substr-p (cadr rn) "main in app.obj"))
                    "win64 -g: COFF .lib armap intact (llvm-nm --print-armap)" (cat (cadr rn) (nth 2 rn)))))))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
 
@@ -463,16 +455,16 @@
                       (want-bss-x (fmt-hex-loop (at m-big 2) nil))
                       (lout (string-downcase out)))
                  (report (and (fx= (car rr) 0)
-                              (has-sub out "Name: .bss")
-                              (or (has-sub lout (cat "memsize: " want-mem-d))
-                                  (has-sub lout (cat "memsize: " want-mem-x)))
-                              (or (has-sub lout (cat "size: " want-bss-d))
-                                  (has-sub lout (cat "size: " want-bss-x))))
+                              (has-substr-p out "Name: .bss")
+                              (or (has-substr-p lout (cat "memsize: " want-mem-d))
+                                  (has-substr-p lout (cat "memsize: " want-mem-x)))
+                              (or (has-substr-p lout (cat "size: " want-bss-d))
+                                  (has-substr-p lout (cat "size: " want-bss-x))))
                    (cat "linux -g --bss-size: llvm-readobj confirms MemSize=" want-mem-d " and .bss Size=" want-bss-d)
                    (cat "rc=" (str (car rr)) " want-mem=" want-mem-d " want-bss=" want-bss-d)))))
          (f2 (verify-dwarf dd e-big "DW_AT_comp_dir" "/p7dbg/main.aln" "linux x64 -g --bss-size 524288: llvm-dwarfdump --verify No errors."))
          (f3 (verify-dwarf dd e-a64 "DW_AT_comp_dir" "/p7dbg/main.aln" "linux a64 -g --bss-size 524288: llvm-dwarfdump --verify No errors."))
-         (f4 (report (and (fx= (car run-big) 0) (has-sub (cadr run-big) "54"))
+         (f4 (report (and (fx= (car run-big) 0) (has-substr-p (cadr run-big) "54"))
                "linux x64 -g --bss-size 524288: binary executes cleanly (54)"
                (cat "rc=" (str (car run-big)) " out=" (cadr run-big) (nth 2 run-big)))))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
@@ -511,7 +503,7 @@
            (orig-sha (file-sha out))
            (dd-tool (let ((d0 (find-tool "dwarfdump"))) (if (equal d0 "") dd d0)))
            (f0 (report (and (fx= (at r 0) 0) (pairp dst) (nth 3 dst)
-                            (fx= (car run-r) 0) (has-sub (cadr run-r) "54"))
+                            (fx= (car run-r) 0) (has-substr-p (cadr run-r) "54"))
                  "darwin -g direct link: emits <out>.dSYM and executable runs cleanly (54)"
                  (cat (at r 1) (at r 2) " run=" (cadr run-r) (nth 2 run-r))))
            (f1 (if (equal dd-tool "")
@@ -521,7 +513,7 @@
                         (u2 (sys-exec (list dd-tool "--uuid" dsym) ""))
                         (id1 (parse-dwarfdump-uuid (cadr u1)))
                         (id2 (parse-dwarfdump-uuid (cadr u2))))
-                   (report (and (fx= (car vr) 0) (has-sub (cadr vr) "No errors.")
+                   (report (and (fx= (car vr) 0) (has-substr-p (cadr vr) "No errors.")
                                 (fx= (car u1) 0) (fx= (car u2) 0)
                                 (fx> (len id1) 0) (equal id1 id2))
                      "darwin -g direct link: dwarfdump --verify No errors. and dSYM UUID matches executable"
@@ -558,9 +550,9 @@
          (run-coop (if (fx= (at r-coop 0) 0) (sys-exec (list e-coop "--call" "main") "") (list 1 "" "")))
          (run-cli (if (fx= (car r-cli) 0) (sys-exec (list e-cli "--call" "main") "") (list 1 "" "")))
          (qemu (find-tool "qemu-aarch64"))
-         (f0 (report (and (fx= (at r-acr 0) 0) (fx= (car run-acr) 0) (has-sub (cadr run-acr) "54")
-                          (fx= (at r-coop 0) 0) (fx= (car run-coop) 0) (has-sub (cadr run-coop) "54")
-                          (fx= (car r-cli) 0) (fx= (car run-cli) 0) (has-sub (cadr run-cli) "54")
+         (f0 (report (and (fx= (at r-acr 0) 0) (fx= (car run-acr) 0) (has-substr-p (cadr run-acr) "54")
+                          (fx= (at r-coop 0) 0) (fx= (car run-coop) 0) (has-substr-p (cadr run-coop) "54")
+                          (fx= (car r-cli) 0) (fx= (car run-cli) 0) (has-substr-p (cadr run-cli) "54")
                           (fx= (at r-a64 0) 0) (fx> (len (file-sha e-a64)) 0))
                "linux --acr -g: alien-link (--acr/--acr-coop x64, --acr a64) + alien --xao-cache build & run (54)"
                (cat (at r-acr 1) (at r-acr 2) " | " (at r-coop 1) (at r-coop 2) " | " (nth 2 r-cli) " | " (at r-a64 1) (at r-a64 2))))
@@ -571,7 +563,7 @@
          (f5 (if (equal qemu "")
                (progn (print "[SKIP] linux a64 alien-link --acr -g execution: qemu-aarch64 not found") 0)
                (let ((rq (sys-exec (list qemu e-a64 "--call" "main") "")))
-                 (report (and (fx= (car rq) 0) (has-sub (cadr rq) "54"))
+                 (report (and (fx= (car rq) 0) (has-substr-p (cadr rq) "54"))
                    "linux a64 alien-link --acr -g: executes cleanly under qemu-aarch64 (54)"
                    (cat "rc=" (str (car rq)) " out=" (cadr rq) (nth 2 rq)))))))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
@@ -585,14 +577,14 @@
          (r-sim (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-ios-sim" "--acr" "-g")))
          (r-win (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "x86_64-pc-windows-msvc" "--acr" "-g")))
          (r-nom (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-darwin" "--debug-prefix-map" "/a=/b")))
-         (ok-acr (and (not (fx= (at r-mac 0) 0)) (has-sub (cat (at r-mac 1) (at r-mac 2)) "--acr")
-                      (not (fx= (at r-ios 0) 0)) (has-sub (cat (at r-ios 1) (at r-ios 2)) "--acr")
-                      (not (fx= (at r-sim 0) 0)) (has-sub (cat (at r-sim 1) (at r-sim 2)) "--acr")
-                      (not (fx= (at r-win 0) 0)) (has-sub (cat (at r-win 1) (at r-win 2)) "--acr")))
+         (ok-acr (and (not (fx= (at r-mac 0) 0)) (has-substr-p (cat (at r-mac 1) (at r-mac 2)) "--acr")
+                      (not (fx= (at r-ios 0) 0)) (has-substr-p (cat (at r-ios 1) (at r-ios 2)) "--acr")
+                      (not (fx= (at r-sim 0) 0)) (has-substr-p (cat (at r-sim 1) (at r-sim 2)) "--acr")
+                      (not (fx= (at r-win 0) 0)) (has-substr-p (cat (at r-win 1) (at r-win 2)) "--acr")))
          (f0 (report ok-acr
                "negative: --acr/--acr-coop with -g fails closed on Apple Silicon (macOS/iOS/iOS-Sim) and Win64"
                (cat (at r-mac 1) (at r-ios 1) (at r-sim 1) (at r-win 1))))
-         (f1 (report (and (not (fx= (at r-nom 0) 0)) (has-sub (cat (at r-nom 1) (at r-nom 2)) "requires -g"))
+         (f1 (report (and (not (fx= (at r-nom 0) 0)) (has-substr-p (cat (at r-nom 1) (at r-nom 2)) "requires -g"))
                "negative: --debug-prefix-map without -g fails closed on Apple Silicon"
                (cat (at r-nom 1) (at r-nom 2)))))
     (fx+ f0 f1)))

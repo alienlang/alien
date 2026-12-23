@@ -5,6 +5,27 @@
 (import dw.schema :as s)
 (import dw.udf_jit :as uj)
 
+;; Evaluate UDF name from registration result rr over f64 batch xs (Err when unregistered or missing).
+(def- eval-f64 ((rr (res/Result (map str uj/DwUdfDef) s/DwErr)) (name str) (xs f64-vec)) -> (res/Result f64-vec s/DwErr)
+    (!jit !try)
+  (match rr
+    ((res/Err e) (res/Err e))
+    ((res/Ok reg)
+     (match (uj/dw-udf-lookup reg name)
+       (nil (res/Err (s/DwErrNotFound name)))
+       (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
+
+;; Evaluate UDF name from registration result rr over i64 batch is (Err when unregistered or missing).
+(def- eval-i64 ((rr (res/Result (map str uj/DwUdfDef) s/DwErr)) (name str) (is i64-vec)) -> (res/Result i64-vec s/DwErr)
+    (!jit !try)
+  (match rr
+    ((res/Err e) (res/Err e))
+    ((res/Ok reg)
+     (match (uj/dw-udf-lookup reg name)
+       (nil (res/Err (s/DwErrNotFound name)))
+       (u (uj/dw-udf-eval-batch-i64 u is nil 4194304 1000000))))))
+
+;; Registers, rejects and JIT-evaluates sandboxed UDFs, printing one summary line; returns 0 when every check passes.
 (def main () -> i64 (!io !try !jit)
   (let* ((ps (pvec-push (pvec-empty) "x"))
          (ps0 (pvec-empty))
@@ -26,42 +47,12 @@
          (r-nump (uj/dw-udf-register reg0 "np1" (pvec-push (pvec-empty) "123") "f64" "1.0"))
          (r-dupp (uj/dw-udf-register reg0 "dp1" (pvec-push (pvec-push (pvec-empty) "x") "X") "f64" "(f64+ x x)"))
          (r-resv (uj/dw-udf-register reg0 "rs1" (pvec-push (pvec-empty) "udf-batch") "f64" "1.0"))
-         (r-eval (match r-reg
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok reg)
-                    (match (uj/dw-udf-lookup reg "sq1")
-                      (nil (res/Err (s/DwErrNotFound "sq1")))
-                      (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
-         (r-evil (match r-bad
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok reg)
-                    (match (uj/dw-udf-lookup reg "evil")
-                      (nil (res/Err (s/DwErrNotFound "evil")))
-                      (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
-         (r-mis-fi (match r-reg
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok reg)
-                      (match (uj/dw-udf-lookup reg "sq1")
-                        (nil (res/Err (s/DwErrNotFound "sq1")))
-                        (u (uj/dw-udf-eval-batch-i64 u is nil 4194304 1000000))))))
-         (r-mis-if (match r-ireg
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok reg)
-                      (match (uj/dw-udf-lookup reg "inc1")
-                        (nil (res/Err (s/DwErrNotFound "inc1")))
-                        (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
-         (r-ceval (match r-creg
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok reg)
-                     (match (uj/dw-udf-lookup reg "sqc")
-                       (nil (res/Err (s/DwErrNotFound "sqc")))
-                       (u (uj/dw-udf-eval-batch-f64 u xs nil 4194304 1000000))))))
-         (r-iceval (match r-icreg
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok reg)
-                      (match (uj/dw-udf-lookup reg "incc")
-                        (nil (res/Err (s/DwErrNotFound "incc")))
-                        (u (uj/dw-udf-eval-batch-i64 u is nil 4194304 1000000))))))
+         (r-eval (eval-f64 r-reg "sq1" xs))
+         (r-evil (eval-f64 r-bad "evil" xs))
+         (r-mis-fi (eval-i64 r-reg "sq1" is))
+         (r-mis-if (eval-f64 r-ireg "inc1" xs))
+         (r-ceval (eval-f64 r-creg "sqc" xs))
+         (r-iceval (eval-i64 r-icreg "incc" is))
          (ok-bad (res/err-p r-evil))
          (ok-arity (and (res/err-p r-arity0) (res/err-p r-arity3)))
          (ok-inj (and (res/err-p r-pinj) (res/err-p r-minj)

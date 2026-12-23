@@ -38,6 +38,7 @@
 (import mvc.admin_core :as ac)
 (import mvc.admin :as adm)
 (import mvc.test_acr :as http)
+(import mvc_test_kit :only (chk must has-p count-of rep-str))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Fixture schemas, dependencies, callbacks and the generated console
@@ -198,29 +199,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 2. Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label and the error text.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
-
-;; Occurrences of needle in s from i.
-(def- count-of ((s str) (needle str) (i i64) (n i64)) -> i64
-  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-of s needle (fx+ j 1) (fx+ n 1)))))
-
-;; s repeated n times.
-(def- rep-str ((s str) (n i64)) -> str
-  (strbuf-to-str (rep-loop (strbuf-new (fx* n (len s))) s n)))
-
-;; Append s n times.
-(def- rep-loop ((sb !strbuf) (s str) (n i64)) -> !strbuf
-  (if (fx<= n 0) sb (rep-loop (strbuf-push-str! sb s) s (fx- n 1))))
 
 ;; The secret sentinel seeded into every secret cell.
 (def- sentinel () -> str "SENTINEL-7f3a")

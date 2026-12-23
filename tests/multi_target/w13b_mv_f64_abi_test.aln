@@ -10,20 +10,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory and filename.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Print PASS/FAIL line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import runner_fixtures :only (command-v-or-home))
+(import mt_test_helpers :only (ck env-or join-path))
 
 ;; Generate the W13-B end-to-end Alien test program covering Tier-1/Tier-2 f64, raw-mv, B5, tailcalls, closure rec & GC.
 (def- w13b-fixture-src () -> str
@@ -207,10 +195,9 @@
     "    (f64+ 1.0 (deep-t2 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17))))\n"
     "(deep-t2 200000 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0)\n"))
 
-;; Find `qemu-aarch64` via PATH or `$HOME/bin/qemu-aarch64`, returning "" when absent.
-(def- find-qemu-a64 () -> str !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v qemu-aarch64 || (test -x \"$HOME/bin/qemu-aarch64\" && echo \"$HOME/bin/qemu-aarch64\") || true") "")))
-    (s/trim (vec-ref r 1))))
+;; Find `qemu-aarch64` via PATH or a vetted `$HOME/bin/qemu-aarch64`, returning "" when absent.
+(def- find-qemu-a64 () -> str (!fs-ro !exec)
+  (command-v-or-home "qemu-aarch64" (list "bin/qemu-aarch64")))
 
 ;; Run both Finding #2 real-dump mutations on real x86-64 and AArch64 dumps via awk/sed, asserting `alien-ir-verify` rejects both.
 (def- check-real-dump-mutations ((irv str) (comp str) (dx str) (da str) (work str)) -> i64 (!io !exec !fs)

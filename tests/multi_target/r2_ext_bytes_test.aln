@@ -4,12 +4,7 @@
 ;;; -O1 == -O2 == GC64K parity, alien-ir-verify, Wasm32 0 B bloat, wasm32 compile-time
 ;;; ffi-ext-bytes-wrap rejection, and native C/C++ dual-header + C-ABI host lifecycle.
 
-;; Strip trailing CR/LF characters from command output.
-(def- r2-trim ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (r2-trim (sub s 0 (- n 1)))
-      s)))
+(import runner_fixtures :only (trim-trailing-crlf))
 
 ;; Run command and return stdout, or raise a descriptive error on non-zero exit.
 (def- r2-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -36,7 +31,7 @@
 ;; Discover an optional host binary via PATH (returns "" if absent).
 (def- r2-find-bin ((name str)) -> str !exec
   (let ((r (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
-    (r2-trim (at r 1))))
+    (trim-trailing-crlf (at r 1))))
 
 ;; Pure (--caps none --strict-types) heap-backed ext-bytes program run across x86-64, AArch64, and Wasm32.
 ;; Exercises all 5 pure GC-capable leaves (from-str, slice, to-str, i64-at BigInt, u64-at BigInt) under GC pressure
@@ -422,10 +417,10 @@
       (r2-exec-ok "x64-O1-build" (list "./build/alien" "--file" psrc "--out-elf" b1 "--caps" "none" "--strict-types" "-O1" "--verify-ir"))
       (r2-exec-ok "x64-O2-build" (list "./build/alien" "--file" psrc "--out-elf" b2 "--caps" "none" "--strict-types" "-O2" "--verify-ir"))
       (r2-exec-ok "x64-traps-build" (list "./build/alien" "--file" tsrc "--out-elf" bt "-O2"))
-      (if (not (equal (r2-trim (r2-exec-ok "x64-O1-run" (list b1 "--call" "main"))) "42")) (error "x64 O1 != 42"))
-      (if (not (equal (r2-trim (r2-exec-ok "x64-O2-run" (list b2 "--call" "main"))) "42")) (error "x64 O2 != 42"))
-      (if (not (equal (r2-trim (r2-exec-ok "x64-GC64K-run" (list b2 "--gc-size" "65536" "--call" "main"))) "42")) (error "x64 GC64K != 42"))
-      (if (not (equal (r2-trim (r2-exec-ok "x64-traps-run" (list bt "--call" "main"))) "99")) (error "x64 traps != 99"))
+      (if (not (equal (trim-trailing-crlf (r2-exec-ok "x64-O1-run" (list b1 "--call" "main"))) "42")) (error "x64 O1 != 42"))
+      (if (not (equal (trim-trailing-crlf (r2-exec-ok "x64-O2-run" (list b2 "--call" "main"))) "42")) (error "x64 O2 != 42"))
+      (if (not (equal (trim-trailing-crlf (r2-exec-ok "x64-GC64K-run" (list b2 "--gc-size" "65536" "--call" "main"))) "42")) (error "x64 GC64K != 42"))
+      (if (not (equal (trim-trailing-crlf (r2-exec-ok "x64-traps-run" (list bt "--call" "main"))) "99")) (error "x64 traps != 99"))
       (print "[PASS] x86-64 pure ext-bytes (-O1 == -O2 == GC64K + --verify-ir + traps)"))
     ;; 2. AArch64 via qemu-aarch64
     (let ((qemu (r2-find-bin "qemu-aarch64")))
@@ -433,8 +428,8 @@
         (print "[SKIP] aarch64 pure ext-bytes: qemu-aarch64 not found")
         (let ((ba (cat work "/r2_pure_a64")))
           (r2-exec-ok "a64-build" (list "./build/alien" "--file" psrc "--out-elf" ba "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2"))
-          (if (not (equal (r2-trim (r2-exec-ok "a64-run" (list qemu ba "--call" "main"))) "42")) (error "a64 != 42"))
-          (if (not (equal (r2-trim (r2-exec-ok "a64-GC64K" (list qemu ba "--gc-size" "65536" "--call" "main"))) "42")) (error "a64 GC64K != 42"))
+          (if (not (equal (trim-trailing-crlf (r2-exec-ok "a64-run" (list qemu ba "--call" "main"))) "42")) (error "a64 != 42"))
+          (if (not (equal (trim-trailing-crlf (r2-exec-ok "a64-GC64K" (list qemu ba "--gc-size" "65536" "--call" "main"))) "42")) (error "a64 GC64K != 42"))
           (print "[PASS] aarch64 pure ext-bytes (qemu-aarch64 -O2 + GC64K)"))))
     ;; 3. Wasm32 (node) + direct & first-class ffi-ext-bytes-wrap rejection + real stripped raw/gzip size check
     (let ((node (r2-find-bin "node")))
@@ -461,13 +456,13 @@
             (list "./build/alien" "--file" wsrc "--out-obj" wn "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "-O2"))
           (let* ((wbytes (read-file wn))
                  (raw-sz (len wbytes))
-                 (gz-sz (int (r2-trim (r2-exec-ok "wasm-gz" (list "sh" "-c" (cat "gzip -9 -c " wn " | wc -c")))))))
+                 (gz-sz (int (trim-trailing-crlf (r2-exec-ok "wasm-gz" (list "sh" "-c" (cat "gzip -9 -c " wn " | wc -c")))))))
             (if (or (>= (string-find wbytes "ext-bytes" 0) 0) (>= (string-find wbytes "not-hashable" 0) 0))
               (error "wasm32 0 B bloat check failed: ext-bytes string leaked into non-ext-bytes wasm"))
             (if (or (> raw-sz 56000) (> gz-sz 26500))
               (error (cat "wasm32 non-ext-bytes binary unexpectedly large: raw=" (str raw-sz) " gz=" (str gz-sz))))
             (print (cat "[PASS] wasm32 non-ext-bytes stripped size: raw=" (str raw-sz) " B, gzip=" (str gz-sz) " B (0 ext-bytes symbols)")))
-          (let ((out (r2-trim (r2-exec-ok "wasm-pure-run"
+          (let ((out (trim-trailing-crlf (r2-exec-ok "wasm-pure-run"
                                 (list node "-e"
                                   (cat "const fs=require('fs'),{WASI}=require('wasi');"
                                        "const wasi=new WASI({version:'preview1'});"
@@ -535,17 +530,17 @@
           (list gxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-I" work "-c" cpp "-o" ocpp))
         (r2-exec-ok "c-harness-link"
           (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" work csrc ocpp o1 o2 "-lpthread" "-lm" "-o" bin))
-        (let ((out (r2-trim (r2-exec-ok "c-harness-run" (list bin)))))
+        (let ((out (trim-trailing-crlf (r2-exec-ok "c-harness-run" (list bin)))))
           (if (not (equal out "HOST_OK"))
             (error (cat "c-harness unexpected output: " out))))
         (let ((envbin (r2-find-bin "env")))
           (if (> (len envbin) 0)
             (progn
-              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-avx2" (list envbin "ALIEN_NO_AVX2=1" bin))) "HOST_OK"))
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-avx2" (list envbin "ALIEN_NO_AVX2=1" bin))) "HOST_OK"))
                 (error "c-harness failed under ALIEN_NO_AVX2=1"))
-              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-fma3" (list envbin "ALIEN_FORCE_NO_FMA3=1" bin))) "HOST_OK"))
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-fma3" (list envbin "ALIEN_FORCE_NO_FMA3=1" bin))) "HOST_OK"))
                 (error "c-harness failed under ALIEN_FORCE_NO_FMA3=1"))
-              (if (not (equal (r2-trim (r2-exec-ok "c-harness-no-sse42" (list envbin "ALIEN_NO_SSE42=1" bin))) "HOST_OK"))
+              (if (not (equal (trim-trailing-crlf (r2-exec-ok "c-harness-no-sse42" (list envbin "ALIEN_NO_SSE42=1" bin))) "HOST_OK"))
                 (error "c-harness failed under ALIEN_NO_SSE42=1")))))
         (print "[PASS] native x86-64 C/C++ dual-prefix host ext-bytes lifecycle + env overrides + sticky prescan suite")
         t))))
@@ -610,7 +605,7 @@
 
 ;; Entry point for the R2 ext-bytes multi-target verification suite.
 (def xa-cli-main () -> i64 (!fs !exec !io !try)
-  (let* ((work (r2-trim (r2-exec-ok "mktemp-work" (list "mktemp" "-d" "/tmp/r2_ext_bytes.XXXXXX"))))
+  (let* ((work (trim-trailing-crlf (r2-exec-ok "mktemp-work" (list "mktemp" "-d" "/tmp/r2_ext_bytes.XXXXXX"))))
          (res (xa-try (lambda ()
                         (r2-run-pure-multi-target work)
                         (r2-run-host-cabi-suite work)

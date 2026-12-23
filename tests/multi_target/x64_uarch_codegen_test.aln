@@ -13,21 +13,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import mt_test_helpers :only (ck env-or join-path))
 
 ;; Corpus part 1: flag-clobber, 61-bit overflow (`ovf-undo`), self-add, raw-MV `#688` + overflow, and shrink-wrap spills.
 (def- src-part1 () -> str

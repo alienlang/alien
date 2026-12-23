@@ -5,6 +5,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (a64-start-s))
 
 ;; Execute command `argv` and return `#(rc stdout stderr)`.
 (def- run ((argv (list str))) -> vec !exec
@@ -41,10 +43,8 @@
          (in-path (resolve-cmd "ld.lld"))
          (ndk (sh/getenv-or "ANDROID_NDK_HOME" ""))
          (ndk-lld (if (fx> (len ndk) 0) (sh/path-join ndk "toolchains/llvm/prebuilt/linux-x86_64/bin/ld.lld") ""))
-         (home (sh/getenv-or "HOME" ""))
-         (rust-lld (if (fx> (len home) 0)
-                     (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
-                     ""))
+         (hb (safe-home-exe (list ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")))
+         (rust-lld (if (null hb) "" hb))
          (found (first-exec-path (list env-lld in-path ndk-lld rust-lld "/opt/llvm/bin/ld.lld"))))
     (if (fx> (len found) 0) found (resolve-cmd "aarch64-linux-gnu-ld"))))
 
@@ -321,12 +321,6 @@
     "  alien_lib_shutdown();\n"
     "  return 0;\n}\n"
     "int main(void) { return run_all(); }\n"))
-
-;; Freestanding AArch64 `_start` passing args to `main` and exiting via `SYS_exit_group` (94).
-(def- a64-start-s () -> str
-  (cat ".globl _start\n_start:\n  mov x0, sp\n  adrp x1, g_sp0\n  str x0, [x1, :lo12:g_sp0]\n"
-       "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n"
-       "  mov x8, #94\n  svc 0\n"))
 
 ;; Minimal single-threaded pthread/TLS stubs for freestanding AArch64 Linux execution under qemu-aarch64.
 (def- a64-rt-stub-c () -> str

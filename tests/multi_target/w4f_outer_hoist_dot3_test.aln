@@ -13,42 +13,12 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return environment variable value if non-empty, else fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory and filename with "/".
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Print `[PASS]`/`[FAIL]` line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Execute argv and return `(cons ok-p trimmed-stdout)` (combined stdout+stderr on failure).
-(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))
+(import mt_test_helpers :only (air-fn-slice ck count-of env-or join-path run-cmd))
 
 ;; Execute argv and return `(cons ok-p trimmed-stdout-plus-stderr)` (for checking `--opt-notes` on stderr).
 (def- run-cmd-both ((argv (list str))) -> (pair bool str) !exec
   (let ((r (sh/exec-cmd argv "")))
     (cons (fx= (at r 0) 0) (s/trim (cat (at r 1) (at r 2))))))
-
-;; Extract one AIR-L function body starting at `(func <name> `, or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0) ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
-;; Count occurrences of `pat` in `txt` starting at `i`.
-(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find txt pat i)))
-    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
 ;; Corpus part 1: Pillar B1 outer-loop traversal kernels (call-free and rare-call) over exact-8 AVX2 slab.
 (def- corpus-b1 () -> str
@@ -228,18 +198,18 @@
          (r1 (run-cmd (list alien "--file" src-p "-O2" "--emit-air-l" "--out" air-o2)))
          (r2 (run-cmd (list alien "--file" src-p "-O1" "--emit-air-l" "--out" air-o1)))
          (t2 (if (car r1) (read-file air-o2) "")) (t1 (if (car r2) (read-file air-o1) ""))
-         (fp (func-text t2 "__air_lam_trav-pure_f64"))
-         (fp2 (if (fx> (len fp) 0) fp (func-text t2 "trav-pure")))
-         (fr0 (func-text t2 "__air_lam_trav-rare_f64")) (fr (if (fx> (len fr0) 0) fr0 (func-text t2 "trav-rare")))
-         (d1 (func-text t2 "__air_lam_dot3-sal-f32_rmv")) (d2 (func-text t2 "__air_lam_dot3-fma-f32_rmv"))
-         (d3 (func-text t2 "__air_lam_dot3-sal-f64_rmv")) (d4 (func-text t2 "__air_lam_dot3-fma-f64_rmv"))
-         (d5 (func-text t2 "__air_lam_sum3-raw-f32_rmv")) (d6 (func-text t2 "__air_lam_dot3-dyn_rmv"))
-         (d7 (func-text t2 "__air_lam_dot3-f64-sc_rmv"))
-         (tv (func-text t2 "__air_lam_triv-sum2_rmv"))
+         (fp (air-fn-slice t2 "__air_lam_trav-pure_f64"))
+         (fp2 (if (fx> (len fp) 0) fp (air-fn-slice t2 "trav-pure")))
+         (fr0 (air-fn-slice t2 "__air_lam_trav-rare_f64")) (fr (if (fx> (len fr0) 0) fr0 (air-fn-slice t2 "trav-rare")))
+         (d1 (air-fn-slice t2 "__air_lam_dot3-sal-f32_rmv")) (d2 (air-fn-slice t2 "__air_lam_dot3-fma-f32_rmv"))
+         (d3 (air-fn-slice t2 "__air_lam_dot3-sal-f64_rmv")) (d4 (air-fn-slice t2 "__air_lam_dot3-fma-f64_rmv"))
+         (d5 (air-fn-slice t2 "__air_lam_sum3-raw-f32_rmv")) (d6 (air-fn-slice t2 "__air_lam_dot3-dyn_rmv"))
+         (d7 (air-fn-slice t2 "__air_lam_dot3-f64-sc_rmv"))
+         (tv (air-fn-slice t2 "__air_lam_triv-sum2_rmv"))
          (bc-pos (string-find d7 "lv3_bc" 0))
          (vz-pos (if (fx>= bc-pos 0) (string-find d7 "v.zeroupper" bc-pos) -1))
          (pk-pos (if (fx>= vz-pos 0) (string-find d7 "v.packh" vz-pos) -1))
-         (pf-t (func-text t2 "f32-ptw-fill!__pwf"))
+         (pf-t (air-fn-slice t2 "f32-ptw-fill!__pwf"))
          (n0 (run-cmd-both (list alien "--file" src-p "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "wide_simd"))))
     (fx+ (ck (car r1) "emit -O2 AIR-L" (cdr r1))
       (fx+ (ck (and (car n0) (fx>= (string-find (cdr n0) "0 optimization fallbacks" 0) 0)) "x64 -O2 0 wide_simd fallbacks (incl. trav-fpx)" (cdr n0))

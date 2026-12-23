@@ -13,17 +13,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import mt_test_helpers :only (env-or report))
 
 ;; Text of the main source: it imports result (lib/) and irvsib (beside it) and has a public-operand select.
 (def- main-src () -> str

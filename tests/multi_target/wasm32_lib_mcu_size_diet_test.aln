@@ -31,12 +31,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Check helper printing PASS/FAIL and returning updated fail count.
-(def- chk ((ok bool) (label str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) fail)
-    (progn (print-err (cat "  [FAIL] " label ": " detail)) (fx+ fail 1))))
+(import mt_test_helpers :only (chk-err-indented))
 
 ;; Pure leaf --lib fixture (single scalar export exercising 61-bit boundary arithmetic and overflow traps).
 (def- pure-leaf-src () -> str
@@ -784,7 +779,7 @@
 ;; Compile one test case and return updated fail count.
 (def- build-case ((alien str) (label str) (args (list str)) (fail i64)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (cons alien args) "")))
-    (chk (fx= (at r 0) 0) (cat "compile " label) (cat (at r 1) (at r 2)) fail)))
+    (chk-err-indented (fx= (at r 0) 0) (cat "compile " label) (cat (at r 1) (at r 2)) fail)))
 
 ;; Entry point: compiles all 7 scenario groups and executes live validation/parity under Node and Bun.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -888,13 +883,13 @@
                 ((fx> f22s 0) f22s)
                 ((null node) (progn (print "  [SKIP] node not found") f22s))
                 (t (let ((r (sh/exec-cmd (list node js dir) "")))
-                     (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
+                     (chk-err-indented (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
                        "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22s)))))
          (f24 (cond
                 ((fx> f22s 0) f23)
                 ((null bun) (progn (print "  [SKIP] bun not found") f23))
                 (t (let ((r (sh/exec-cmd (list bun js dir) "")))
-                     (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
+                     (chk-err-indented (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
                        "bun live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f23)))))
          (_rm (sh/rm-rf dir)))
     (print (cat "=== wasm32_lib_mcu_size_diet_test: FAIL=" (str f24) " ==="))

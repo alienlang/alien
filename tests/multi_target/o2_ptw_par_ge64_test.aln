@@ -6,21 +6,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory path and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import runner_fixtures :only (count-substr-from safe-home-bin))
+(import mt_test_helpers :only (ck disasm-sym env-or join-path run-bin))
 
 ;; Generates `n` distinct top-level pad functions (`pad-fn-0..n-1`) so modules exceed the >= 64-fn parallel threshold.
 (def- pad-defs ((i i64) (n i64) (non-thin bool) (acc str)) -> str
@@ -144,33 +131,12 @@
   (cat "(export run-pure)\n"
        (pad-defs 0 70 (not with-priv) "") (ptw-kernels with-priv)))
 
-;; Finds qemu-aarch64 via PATH or portable $HOME/bin / $HOME/.local/bin lookup, else "".
+;; Finds qemu-aarch64 via PATH or a vetted $HOME/bin / $HOME/.local/bin lookup, else "".
 (def- find-qemu () -> str (!fs-ro !exec)
   (let ((q0 (sh/which "qemu-aarch64")))
     (if (and (stringp q0) (fx> (len q0) 0))
       q0
-      (let* ((hm (sh/getenv "HOME"))
-             (q1 (if (and (stringp hm) (fx> (len hm) 0)) (join-path hm "bin/qemu-aarch64") ""))
-             (q2 (if (and (stringp hm) (fx> (len hm) 0)) (join-path hm ".local/bin/qemu-aarch64") "")))
-        (cond
-          ((and (fx> (len q1) 0) (sh/exec-p q1)) q1)
-          ((and (fx> (len q2) 0) (sh/exec-p q2)) q2)
-          (t ""))))))
-
-;; Runs a command and returns `(ok . trimmed-output)`.
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
-
-;; Counts non-overlapping occurrences of `needle` in `hay`.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay needle pos)))
-    (if (fx< idx 0) acc (count-sub hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
-
-;; Disassembles one symbol via `objdump -d --disassemble=<sym>`.
-(def- disasm-sym ((objd str) (bin str) (sym str)) -> str !exec
-  (let ((r (sh/exec-cmd (list objd "-d" (cat "--disassemble=" sym) bin) "")))
-    (if (fx= (at r 0) 0) (at r 1) "")))
+      (let ((h (safe-home-bin "qemu-aarch64"))) (if (null h) "" h)))))
 
 ;; Extracts the first owner-attributed `<ptw-outer.lambdaN>` jump target symbol name from disassembly `txt`, or "".
 (def- first-twin-sym ((txt str)) -> str
@@ -187,7 +153,7 @@
          (d-tw (if (fx> (len tw) 0) (disasm-sym objd bg tw) ""))
          (d-sl (disasm-sym objd bg "s-loop"))
          (wrap-ok (and (or (s/contains d-out "%gs:0x140") (s/contains d-out "%gs:0x10")) (fx> (len tw) 0)))
-         (twin-ok (and (fx> (len d-tw) 40) (fx= (count-sub d-tw "%gs:0x140" 0 0) 0) (fx= (count-sub d-tw "%gs:0x10" 0 0) 0)))
+         (twin-ok (and (fx> (len d-tw) 40) (fx= (count-substr-from d-tw "%gs:0x140" 0 0) 0) (fx= (count-substr-from d-tw "%gs:0x10" 0 0) 0)))
          (sl-ok (and (fx> (len d-sl) 40) (not (s/contains d-sl "<s-loop.lambda")))))
     (fx+ (fx+ (ck wrap-ok (cat tag ": ptw-outer has entry guard + tailcall to owner-named " tw) d-out)
               (ck twin-ok (cat tag ": __pwf twin " tw " has 0 %gs:0x140 ownership probes") d-tw))
@@ -591,10 +557,10 @@
          (has-objd (and (stringp objd) (fx> (len objd) 0)))
          (ds (if (and has-objd (fx= (at cg 0) 0)) (sh/exec-cmd (list objd "-d" bg) "") (vec 1 "" "")))
          (body (if (fx= (at ds 0) 0) (extract-sym-disasm (at ds 1) " <toplevel.lambda0") ""))
-         (n-oob (count-sub body "<rt_prim_oob>" 0 0))
-         (n-i32 (count-sub body "<rt_err_i32_rng>" 0 0))
-         (n-msg (count-sub body "<rt_err_i64_msg>" 0 0))
-         (n-rbp (count-sub body "push   %rbp" 0 0))
+         (n-oob (count-substr-from body "<rt_prim_oob>" 0 0))
+         (n-i32 (count-substr-from body "<rt_err_i32_rng>" 0 0))
+         (n-msg (count-substr-from body "<rt_err_i64_msg>" 0 0))
+         (n-rbp (count-substr-from body "push   %rbp" 0 0))
          (bls (split-lines body 0 nil))
          (g2-ok (stub-seq-ok bls "<rt_err_i32_rng>" "<rt_err_i64_msg>"))
          (goob-ok (stub-seq-ok bls "<rt_prim_oob>" ""))

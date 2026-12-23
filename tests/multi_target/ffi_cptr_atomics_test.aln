@@ -23,6 +23,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-glob safe-home-exe))
+(import mt_test_helpers :only (cstr env-file-or find-env-path-or-fallback rd-u16 rd-u32 rd-u64 wasm-uleb))
 
 ;; Print PASS or abort immediately on failure.
 (def- fa-check ((label str) (ok bool)) -> bool !io
@@ -30,41 +32,23 @@
     (progn (print (cat "  [PASS] " label)) t)
     (error (cat "  [FAIL] " label))))
 
-;; Resolve a repo-relative build tool path, honoring an optional environment override.
-(def- fa-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Locate an executable tool via env override, PATH, or an optional fallback path.
-(def- fa-find-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let* ((ev (sh/getenv env)) (w (sh/which name)))
-    (cond
-      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((and (fx> (len fallback) 0) (sh/exec-p fallback)) fallback)
-      (t nil))))
-
 ;; Locate `ld.lld` across $LLD, PATH, and standard local toolchain directories.
 (def- fa-find-lld () -> (? str) (!fs-ro !exec)
-  (let ((direct (fa-find-tool "LLD" "ld.lld" "/usr/bin/ld.lld")))
+  (let ((direct (find-env-path-or-fallback "LLD" "ld.lld" "/usr/bin/ld.lld")))
     (if (not (null direct))
       direct
-      (let* ((cmd "for f in \"$HOME\"/.local/opt/*/bin/ld.lld \"$HOME\"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld \"$HOME\"/.elan/toolchains/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done")
-             (r (sys-exec (list "/bin/sh" "-c" cmd) ""))
-             (p (if (fx= (at r 0) 0) (at r 1) "")))
-        (if (and (fx> (len p) 0) (sh/exec-p p)) p nil)))))
+      (safe-home-glob
+        (list ".local/opt/*/bin/ld.lld" ".rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld"
+              ".elan/toolchains/*/bin/ld.lld")))))
 
-;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64`, PATH, or `$HOME/bin`.
+;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64`, PATH, or a vetted `$HOME/bin`.
 (def- fa-find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((q0 (sh/find-qemu-aarch64))
-         (w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+  (let ((q0 (sh/find-qemu-aarch64))
+        (w (sh/which "qemu-aarch64")))
     (cond
       ((and (stringp q0) (sh/exec-p q0)) q0)
       ((and (stringp w) (sh/exec-p w)) w)
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
+      (t (safe-home-exe (list "bin/qemu-aarch64"))))))
 
 ;; Run command expecting exit code 0, returning combined stdout + stderr.
 (def- fa-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -82,33 +66,20 @@
        (error (cat "  [FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (fa-check label t)))))
 
-;; Read little-endian unsigned 16/32/64-bit integers from binary string `b`.
-(def- fa-rd16 ((b str) (p i64)) -> i64
-  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
-(def- fa-rd32 ((b str) (p i64)) -> i64
-  (fxor (fa-rd16 b p) (fxshl (fa-rd16 b (fx+ p 2)) 16)))
-(def- fa-rd64 ((b str) (p i64)) -> i64
-  (+ (fa-rd32 b p) (* (fa-rd32 b (fx+ p 4)) 4294967296)))
-
-;; Read NUL-terminated ASCII string from `b` starting at `p` bounded by `lim`.
-(def- fa-cstr-end ((b str) (p i64) (lim i64)) -> i64
-  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (fa-cstr-end b (fx+ p 1) lim))))
-(def- fa-cstr ((b str) (p i64) (lim i64)) -> str
-  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (fa-cstr-end b p lim))))
-
 ;; Find section header `(idx off size)` for ELF64 section `want`, or nil.
 (def- fa-elf-sec-loop ((b str) (shoff i64) (shentsz i64) (shnum i64) (soff i64) (ssz i64) (want str) (i i64)) -> (? (vec i64))
   (if (fx>= i shnum)
     nil
     (let* ((p (fx+ shoff (fx* i shentsz)))
-           (nm (fa-cstr b (fx+ soff (fa-rd32 b p)) (fx+ soff ssz))))
+           (nm (cstr b (fx+ soff (rd-u32 b p)) (fx+ soff ssz))))
       (if (equal nm want)
-        (vec i (fa-rd64 b (fx+ p 24)) (fa-rd64 b (fx+ p 32)) (fa-rd64 b (fx+ p 56)))
+        (vec i (rd-u64 b (fx+ p 24)) (rd-u64 b (fx+ p 32)) (rd-u64 b (fx+ p 56)))
         (fa-elf-sec-loop b shoff shentsz shnum soff ssz want (fx+ i 1))))))
+;; Section header `(idx off size)` of ELF64 section `want`, failing when it is absent.
 (def- fa-elf-sec ((b str) (want str)) -> (vec i64)
-  (let* ((shoff (fa-rd64 b 40)) (shentsz (fa-rd16 b 58)) (shnum (fa-rd16 b 60))
-         (shstrndx (fa-rd16 b 62)) (sp (fx+ shoff (fx* shstrndx shentsz)))
-         (r (fa-elf-sec-loop b shoff shentsz shnum (fa-rd64 b (fx+ sp 24)) (fa-rd64 b (fx+ sp 32)) want 0)))
+  (let* ((shoff (rd-u64 b 40)) (shentsz (rd-u16 b 58)) (shnum (rd-u16 b 60))
+         (shstrndx (rd-u16 b 62)) (sp (fx+ shoff (fx* shstrndx shentsz)))
+         (r (fa-elf-sec-loop b shoff shentsz shnum (rd-u64 b (fx+ sp 24)) (rd-u64 b (fx+ sp 32)) want 0)))
     (if (null r) (error (cat "ELF64 missing " want)) r)))
 
 ;; Parse ELF64 `.symtab` entries in `.text` section `tx-idx`:
@@ -117,12 +88,12 @@
                         (nm-m map) (xf-m map)) -> (pair map map)
   (if (fx> (fx+ off entsz) end)
     (cons nm-m xf-m)
-    (let* ((st-name (fa-rd32 b off))
-           (st-shndx (fa-rd16 b (fx+ off 6)))
-           (st-val (fa-rd64 b (fx+ off 8)))
-           (st-sz (fa-rd64 b (fx+ off 16))))
+    (let* ((st-name (rd-u32 b off))
+           (st-shndx (rd-u16 b (fx+ off 6)))
+           (st-val (rd-u64 b (fx+ off 8)))
+           (st-sz (rd-u64 b (fx+ off 16))))
       (if (and (fx= st-shndx tx-idx) (fx> st-sz 0) (fx> st-name 0))
-        (let* ((nm (fa-cstr b (fx+ stroff st-name) strlim))
+        (let* ((nm (cstr b (fx+ stroff st-name) strlim))
                (rng (cons st-val st-sz))
                (nm2 (put nm-m nm rng))
                (xf2 (if (and (fx>= (len nm) 4) (equal (sub nm 0 4) "xfn_")) (put xf-m st-val rng) xf-m)))
@@ -141,7 +112,7 @@
 (def- fa-a64-find-xfn-loop ((code str) (pos i64) (end i64) (xf-m map)) -> (? (pair i64 i64))
   (if (fx> (fx+ pos 4) end)
     nil
-    (let ((w (fa-rd32 code pos)))
+    (let ((w (rd-u32 code pos)))
       (if (fx= (fxand w 4227858432) 2483027968)
         (let* ((imm0 (fxand w 67108863))
                (imm (if (fx>= imm0 33554432) (fx- imm0 67108864) imm0))
@@ -161,7 +132,7 @@
 (def- fa-a64-scan ((code str) (pos i64) (end i64) (c (vec i64))) -> (vec i64)
   (if (fx> (fx+ pos 4) end)
     c
-    (let* ((w (fa-rd32 code pos))
+    (let* ((w (rd-u32 code pos))
            (m21 (fxand w 4292934656))
            (m22 (fxand w 4294966272)))
       (fa-a64-scan code (fx+ pos 4) end
@@ -209,11 +180,6 @@
   (or (s/contains body (cat "\tlock " op))
       (and (s/contains body "\tlock\n") (s/contains body (cat "\t" op)))))
 
-;; Decode unsigned LEB128 from binary string `b` at `p`, returning `(val . next-pos)`.
-(def- fa-wasm-uleb ((b str) (p i64) (v i64) (sh i64)) -> (pair i64 i64)
-  (let* ((x (byte b p)) (v2 (fxor v (fxshl (fxand x 127) sh))))
-    (if (fx= (fxand x 128) 0) (cons v2 (fx+ p 1)) (fa-wasm-uleb b (fx+ p 1) v2 (fx+ sh 7)))))
-
 ;; Skip one unsigned or signed LEB128 integer at `p`, returning next byte offset.
 (def- fa-wasm-skip-leb ((b str) (p i64)) -> i64
   (if (fx= (fxand (byte b p) 128) 0) (fx+ p 1) (fa-wasm-skip-leb b (fx+ p 1))))
@@ -226,8 +192,8 @@
 (def- fa-wasm-count-imp-fns ((b str) (p i64) (rem i64) (acc i64)) -> i64
   (if (fx<= rem 0)
     acc
-    (let* ((ml (fa-wasm-uleb b p 0 0)) (p1 (fx+ (cdr ml) (car ml)))
-           (nl (fa-wasm-uleb b p1 0 0)) (p2 (fx+ (cdr nl) (car nl)))
+    (let* ((ml (wasm-uleb b p 0 0)) (p1 (fx+ (cdr ml) (car ml)))
+           (nl (wasm-uleb b p1 0 0)) (p2 (fx+ (cdr nl) (car nl)))
            (k (byte b p2)) (p3 (fx+ p2 1)))
       (cond
         ((fx= k 0) (fa-wasm-count-imp-fns b (fa-wasm-skip-leb b p3) (fx- rem 1) (fx+ acc 1)))
@@ -244,15 +210,15 @@
 (def- fa-wasm-parse-code ((b str) (p i64) (rem i64) (idx i64) (m map)) -> map
   (if (fx<= rem 0)
     m
-    (let* ((sz (fa-wasm-uleb b p 0 0)) (st (cdr sz)) (en (fx+ st (car sz))))
+    (let* ((sz (wasm-uleb b p 0 0)) (st (cdr sz)) (en (fx+ st (car sz))))
       (fa-wasm-parse-code b en (fx- rem 1) (fx+ idx 1) (put m idx (cons st en))))))
 
 ;; Parse Wasm custom `name` section subsection 1 (`func-name -> func-idx`).
 (def- fa-wasm-parse-fn-names ((b str) (p i64) (rem i64) (m map)) -> map
   (if (fx<= rem 0)
     m
-    (let* ((fi (fa-wasm-uleb b p 0 0))
-           (nl (fa-wasm-uleb b (cdr fi) 0 0))
+    (let* ((fi (wasm-uleb b p 0 0))
+           (nl (wasm-uleb b (cdr fi) 0 0))
            (st (cdr nl)) (en (fx+ st (car nl))))
       (fa-wasm-parse-fn-names b en (fx- rem 1) (put m (sub b st en) (car fi))))))
 
@@ -260,9 +226,9 @@
 (def- fa-wasm-parse-name-sec ((b str) (p i64) (end i64) (m map)) -> map
   (if (fx>= p end)
     m
-    (let* ((sub-id (byte b p)) (ssz (fa-wasm-uleb b (fx+ p 1) 0 0)) (st (cdr ssz)) (en (fx+ st (car ssz))))
+    (let* ((sub-id (byte b p)) (ssz (wasm-uleb b (fx+ p 1) 0 0)) (st (cdr ssz)) (en (fx+ st (car ssz))))
       (if (fx= sub-id 1)
-        (let ((cnt (fa-wasm-uleb b st 0 0)))
+        (let ((cnt (wasm-uleb b st 0 0)))
           (fa-wasm-parse-name-sec b en end (fa-wasm-parse-fn-names b (cdr cnt) (car cnt) m)))
         (fa-wasm-parse-name-sec b en end m)))))
 
@@ -270,16 +236,16 @@
 (def- fa-wasm-index-loop ((b str) (p i64) (end i64) (n-imp i64) (nm-m map) (cd-m map)) -> (pair map map)
   (if (fx>= p end)
     (cons nm-m cd-m)
-    (let* ((sid (byte b p)) (ssz (fa-wasm-uleb b (fx+ p 1) 0 0)) (st (cdr ssz)) (en (fx+ st (car ssz))))
+    (let* ((sid (byte b p)) (ssz (wasm-uleb b (fx+ p 1) 0 0)) (st (cdr ssz)) (en (fx+ st (car ssz))))
       (cond
         ((fx= sid 2)
-         (let ((cnt (fa-wasm-uleb b st 0 0)))
+         (let ((cnt (wasm-uleb b st 0 0)))
            (fa-wasm-index-loop b en end (fa-wasm-count-imp-fns b (cdr cnt) (car cnt) 0) nm-m cd-m)))
         ((fx= sid 10)
-         (let ((cnt (fa-wasm-uleb b st 0 0)))
+         (let ((cnt (wasm-uleb b st 0 0)))
            (fa-wasm-index-loop b en end n-imp nm-m (fa-wasm-parse-code b (cdr cnt) (car cnt) n-imp cd-m))))
         ((fx= sid 0)
-         (let* ((nl (fa-wasm-uleb b st 0 0)) (nst (cdr nl)) (nen (fx+ nst (car nl))))
+         (let* ((nl (wasm-uleb b st 0 0)) (nst (cdr nl)) (nen (fx+ nst (car nl))))
            (if (equal (sub b nst nen) "name")
              (fa-wasm-index-loop b en end n-imp (fa-wasm-parse-name-sec b nen en nm-m) cd-m)
              (fa-wasm-index-loop b en end n-imp nm-m cd-m))))
@@ -297,18 +263,18 @@
          (and (fx>= op 32) (fx<= op 38)) (fx= op 65) (fx= op 66) (fx= op 208) (fx= op 210))
      (fa-wasm-skip-leb b p))
     ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62))) (fa-wasm-skip-lebs b p 2))
-    ((fx= op 14) (let ((cnt (fa-wasm-uleb b p 0 0))) (fa-wasm-skip-lebs b (cdr cnt) (fx+ (car cnt) 1))))
-    ((fx= op 28) (let ((cnt (fa-wasm-uleb b p 0 0))) (fx+ (cdr cnt) (car cnt))))
+    ((fx= op 14) (let ((cnt (wasm-uleb b p 0 0))) (fa-wasm-skip-lebs b (cdr cnt) (fx+ (car cnt) 1))))
+    ((fx= op 28) (let ((cnt (wasm-uleb b p 0 0))) (fx+ (cdr cnt) (car cnt))))
     ((or (fx= op 63) (fx= op 64)) (fx+ p 1))
     ((fx= op 67) (fx+ p 4))
     ((fx= op 68) (fx+ p 8))
     ((fx= op 252)
-     (let* ((sub (fa-wasm-uleb b p 0 0)) (k (car sub)) (q (cdr sub)))
+     (let* ((sub (wasm-uleb b p 0 0)) (k (car sub)) (q (cdr sub)))
        (cond ((or (fx= k 8) (fx= k 10) (fx= k 12) (fx= k 14)) (fa-wasm-skip-lebs b q 2))
              ((and (fx>= k 9) (fx<= k 17)) (fa-wasm-skip-leb b q))
              (t q))))
     ((fx= op 253)
-     (let* ((sub (fa-wasm-uleb b p 0 0)) (k (car sub)) (q (cdr sub)))
+     (let* ((sub (wasm-uleb b p 0 0)) (k (car sub)) (q (cdr sub)))
        (cond ((or (fx<= k 11) (fx= k 92) (fx= k 93)) (fa-wasm-skip-lebs b q 2))
              ((or (fx= k 12) (fx= k 13)) (fx+ q 16))
              ((and (fx>= k 21) (fx<= k 34)) (fx+ q 1))
@@ -333,7 +299,7 @@
   (let* ((nm-m (car idx)) (cd-m (cdr idx))
          (fi (if (has nm-m fn-name) (get nm-m fn-name) (error (cat "Wasm missing named function: " fn-name))))
          (rng (if (has cd-m fi) (get cd-m fi) (error (cat "Wasm missing code body for: " fn-name))))
-         (nloc (fa-wasm-uleb b (car rng) 0 0))
+         (nloc (wasm-uleb b (car rng) 0 0))
          (ip (fa-wasm-skip-locals b (cdr nloc) (car nloc))))
     (fa-wasm-scan-ops b ip (cdr rng) 0)))
 
@@ -1199,15 +1165,15 @@
 
 ;; Entrypoint running all compile-time, standalone IRV, x86-64 pthread, AArch64 MTTCG QEMU, Wasm32 Node, and cross-target gates.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((alien (fa-bin "ALIEN" "build/alien"))
-         (aeval (fa-bin "ALIEN_EVAL" "build/alien-eval"))
-         (irv (fa-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
-         (gcc (fa-find-tool "GCC" "gcc" "/usr/bin/gcc"))
-         (clang (fa-find-tool "CLANG" "clang" ""))
+  (let* ((alien (env-file-or "ALIEN" "build/alien"))
+         (aeval (env-file-or "ALIEN_EVAL" "build/alien-eval"))
+         (irv (env-file-or "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+         (gcc (find-env-path-or-fallback "GCC" "gcc" "/usr/bin/gcc"))
+         (clang (find-env-path-or-fallback "CLANG" "clang" ""))
          (lld (fa-find-lld))
          (qemu (fa-find-qemu))
-         (node (fa-find-tool "NODE" "node" "/usr/local/bin/node"))
-         (od (fa-find-tool "OBJDUMP" "objdump" "/usr/bin/objdump"))
+         (node (find-env-path-or-fallback "NODE" "node" "/usr/local/bin/node"))
+         (od (find-env-path-or-fallback "OBJDUMP" "objdump" "/usr/bin/objdump"))
          (wd (sh/mktemp-dir "ffi-cptr-atomics"))
          (src (cat wd "/fa_lib.aln")))
     (print "=== Pure-Alien --lib --caps ffi Raw C-Pointer Atomics Multi-Target Suite ===")

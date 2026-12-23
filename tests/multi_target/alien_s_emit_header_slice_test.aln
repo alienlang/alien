@@ -30,6 +30,8 @@
 (import sh :as sh)
 (import str :as s)
 (import json :as json)
+(import mt_test_helpers :only (a64-assert-eq a64-bl a64-emit a64-load-imm a64-movz-masked enc-u16 env-file-or host-arch
+                               words-to-bytes zero-bytes))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- eh-check ((label str) (ok bool)) -> bool !io
@@ -38,11 +40,6 @@
 ;; Print SKIP for an unavailable optional host tool and return updated skip count.
 (def- eh-skip ((skips i64) (label str) (reason str)) -> i64 !io
   (progn (print (cat "[SKIP] " label ": " reason)) (fx+ skips 1)))
-
-;; Resolve a repo-relative build binary, honoring an optional environment variable override.
-(def- eh-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
 ;; Probe whether compiler `cc` has working host C/C++ standard headers (`<stddef.h>`/`<stdint.h>`).
 (def- eh-cc-usable-p ((cc str) (is-cpp bool)) -> bool !exec
@@ -101,14 +98,6 @@
              (q1 (eh-scan-path dirs "qemu-aarch64")))
         (if (stringp q1) q1 (eh-scan-path dirs "qemu-aarch64-static"))))))
 
-;; Return host CPU architecture from `uname -m`, or `"unknown"`.
-(def- eh-host-arch () -> str (!fs-ro !exec)
-  (let ((un (or (sh/which "uname") "/bin/uname")))
-    (if (not (sh/exec-p un))
-      "unknown"
-      (let ((r (sys-exec (list un "-m") "")))
-        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))))
-
 ;; Run command expecting exit code 0, returning combined stdout + stderr.
 (def- eh-ok ((label str) (argv (list str))) -> str (!io !exec)
   (let ((r (sys-exec argv "")))
@@ -126,32 +115,8 @@
       (t (eh-check label t)))))
 
 ;; Little-endian encoding & AArch64 mini-linker helpers for live `qemu-aarch64` slice verification.
-(def- enc-u16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
-(def- zero-bytes-loop ((sb any) (n i64)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes-loop (strbuf-push-byte! sb 0) (fx- n 1))))
-(def- zero-bytes ((n i64)) -> str (zero-bytes-loop (strbuf-new n) n))
-(def- words-to-bytes ((ws (list i64)) (acc (list str))) -> str
-  (if (null ws) (bytes-concat (reverse acc)) (words-to-bytes (cdr ws) (cons (bytes-u32 (car ws)) acc))))
-(def- a64-movz ((rd i64) (imm16 i64) (hw i64)) -> i64
-  (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
-(def- a64-movk ((rd i64) (imm16 i64) (hw i64)) -> i64
-  (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
-(def- a64-load-imm ((rd i64) (v int)) -> (list i64)
-  (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
-         (c0 (mod u 65536)) (c1 (mod (/ u 65536) 65536))
-         (c2 (mod (/ u 4294967296) 65536)) (c3 (mod (/ u 281474976710656) 65536))
-         (ws (list (a64-movz rd c0 0)))
-         (ws (if (not (= c1 0)) (append ws (list (a64-movk rd c1 1))) ws))
-         (ws (if (not (= c2 0)) (append ws (list (a64-movk rd c2 2))) ws)))
-    (if (not (= c3 0)) (append ws (list (a64-movk rd c3 3))) ws)))
-(def- a64-bl ((pc i64) (tgt i64)) -> i64 (fxor 2483027968 (fxand (fxshr (fx- tgt pc) 2) 67108863)))
-(def- a64-emit ((st (pair (list i64) i64)) (ws (list i64))) -> (pair (list i64) i64)
-  (if (null ws) st (a64-emit (cons (cons (car ws) (car st)) (fx+ (cdr st) 4)) (cdr ws))))
 (def- a64-emit-bl-off ((st (pair (list i64) i64)) (fn-off i64)) -> (pair (list i64) i64)
   (a64-emit st (list (a64-bl (fx+ 4198400 (cdr st)) (fx+ 4202496 fn-off)))))
-(def- a64-assert-eq ((want int) (code i64)) -> (list i64)
-  (append (a64-load-imm 11 want)
-          (list 3943366687 1409286272 (a64-movz 0 code 0) (a64-movz 8 94 0) 3556769793)))
 
 ;; Find leaf offset by name in a parsed JSON symmap.
 (def- symmap-off-loop ((lv (vec any)) (i i64) (n i64) (want str)) -> i64
@@ -360,7 +325,7 @@
 (def- run-x64-cc-checks ((d str) (o-def str) (o-szt str) (o-hid str) (h-szt str) (skips i64)) -> i64 (!io !fs !exec)
   (let* ((clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++"))
          (gcc (eh-find-cc "gcc")) (gpp (eh-find-cc "g++"))
-         (live-ok (equal (eh-host-arch) "x86_64"))
+         (live-ok (equal (host-arch) "x86_64"))
          (c-i64 (cat d "/drv_i64.c")) (c-szt (cat d "/drv_szt.c"))
          (cpp-szt (cat d "/drv_szt.cpp")) (cpp-hid (cat d "/drv_hid.cpp"))
          (c-rev (cat d "/drv_rev.c")) (cpp-rev (cat d "/drv_rev.cpp")))
@@ -530,12 +495,12 @@
                                 (append (a64-load-imm 3 -1) (a64-load-imm 4 -1)))))))
          (st (a64-emit-bl-off st off-cpy))
          (st (a64-emit st (a64-assert-eq -1 6)))
-         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+         (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
          (elf-ok (cat d "/a64_slice_ok.elf"))
          (st-t (cons nil 0))
          (st-t (a64-emit st-t (append (a64-load-imm 0 5242880) (a64-load-imm 1 -1))))
          (st-t (a64-emit-bl-off st-t off-at0))
-         (st-t (a64-emit st-t (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+         (st-t (a64-emit st-t (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
          (elf-tr (cat d "/a64_slice_trap.elf")))
     (write-a64-elf elf-ok (reverse (car st)) code-b rw-in)
     (eh-ok "S2 aarch64-none live qemu-aarch64 slice exec (normal + SIZE_MAX negative-len no-trap)" (list qemu elf-ok))
@@ -604,7 +569,7 @@
 ;; Run optional C/C++ compile and live exec for hosted `--lib` export-c header (skipping absent tools cleanly).
 (def- run-lib-cc-checks ((d str) (o-ok str) (h-ok str) (c-drv str) (cpp-drv str) (skips i64)) -> i64 (!io !fs !exec)
   (let* ((clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++"))
-         (live-ok (equal (eh-host-arch) "x86_64"))
+         (live-ok (equal (host-arch) "x86_64"))
          (c-rev (cat d "/lib_rev.c")) (cpp-rev (cat d "/lib_rev.cpp")))
     (write-file c-rev (src-c11-hdr-before "lib_sl.h"))
     (write-file cpp-rev (src-cpp20-hdr-before "lib_sl.h"))
@@ -836,10 +801,11 @@
                (s/contains ht "int64_t lf_199(const uint8_t *a_base, size_t a_len, uint8_t *b_base, size_t b_len);")))))
     t))
 
+;; Suite entrypoint: run every --emit-header and slice ABI check; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((alien (eh-bin "ALIEN_BIN" "build/alien"))
-         (comp (eh-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
-         (irv (eh-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+  (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
+         (comp (env-file-or "ALIEN_COMPILER_BIN" "build/alien-compiler"))
+         (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
          (qemu (eh-find-qemu)))
     (sh/with-temp-dir "alien-s-hdr-slice-"
       (lambda ((d str)) -> i64

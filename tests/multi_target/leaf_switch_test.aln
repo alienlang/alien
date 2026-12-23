@@ -20,6 +20,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import mt_test_helpers :only (check disasm-fn-slice syms-llvm-nm))
 
 ;; Fixture: dense, sparse, negative, nested, bool-result, 16/17/24-arm, two-switch, looping (with a non-jump-table loop
 ;; control) and dense-plus-sparse case exports.
@@ -102,21 +103,6 @@
        "  for(int i=0;i<6;i++){ n+=3; bad+=dense10(big[i])!=5; bad+=sparse(big[i])!=-1; bad+=negk(big[i])!=0; }\n"
        "  printf(\"CHECKED %ld BAD %ld\\n\",n,bad); return bad!=0||fast!=60||slow!=4; }\n"))
 
-;; Count one check: print PASS/FAIL and return the updated (pass . fail) pair.
-(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Symbol listing of obj from llvm-nm (preferred) or nm, or "" when neither works.
-(def- syms ((obj str)) -> str (!io !fs-ro !exec)
-  (let* ((ln (or (sh/which "llvm-nm") (if (fx= (at (sh/exec-cmd (list "test" "-x" "/opt/llvm/bin/llvm-nm") "") 0) 0) "/opt/llvm/bin/llvm-nm" nil)))
-         (r (if (null ln) (vec 1 "" "") (sh/exec-cmd (list ln obj) ""))))
-    (if (fx= (at r 0) 0)
-      (at r 1)
-      (let ((nm (sh/which "nm")))
-        (if (null nm) "" (at (sh/exec-cmd (list nm obj) "") 1))))))
-
 ;; True when the symbol listing carries a fast clone for every export.
 (def- all-fast-p ((ls str)) -> bool
   (and (s/contains ls "xa_lf_fast_dense10") (s/contains ls "xa_lf_fast_sparse") (s/contains ls "xa_lf_fast_negk")
@@ -128,7 +114,7 @@
   (let* ((o (sh/path-join wd (cat tag ".o")))
          (r (sh/exec-cmd (append (list "build/alien" "--lib" "--caps" "ffi" "--strict-types" "--strict-c-abi"
                                        "--file" (sh/path-join wd "sw.aln") "--out-obj" o) flags) ""))
-         (ls (if (fx= (at r 0) 0) (syms o) "")))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
     (cond
       ((not (fx= (at r 0) 0)) (check st nil (cat tag " fixture builds") (at r 2)))
       ((equal ls "") (progn (print (cat "[SKIP] " tag " fast-clone check: no nm tool")) st))
@@ -164,7 +150,7 @@
     (cond
       ((not (fx= (at c 0) 0)) (check st nil "general dense case builds" (at c 2)))
       ((null od) (progn (print "[SKIP] general jump-table check: objdump not found") st))
-      (t (let* ((b (fn-body (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" exe) "") 1) "pick"))
+      (t (let* ((b (disasm-fn-slice (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" exe) "") 1) "pick"))
                 (st1 (check st (or (s/contains b "jmp    *") (s/contains b "jmpq   *")) "ordinary x86-64 dense case still uses the jump table" b))
                 (ea (sh/path-join wd "gen_a64"))
                 (ca (sh/exec-cmd (list "build/alien" "-O2" "-g" "--target" "aarch64-linux" "--file" src "--out-elf" ea) ""))
@@ -172,17 +158,8 @@
            (cond
              ((not (fx= (at ca 0) 0)) (check st1 nil "general AArch64 dense case builds" (at ca 2)))
              ((null lod) (progn (print "[SKIP] AArch64 jump-table check: llvm-objdump not found") st1))
-             (t (let ((ba (fn-body (at (sh/exec-cmd (list lod "-d" ea) "") 1) "pick")))
+             (t (let ((ba (disasm-fn-slice (at (sh/exec-cmd (list lod "-d" ea) "") 1) "pick")))
                   (check st1 (s/contains ba "br\tx") "ordinary AArch64 dense case still uses the jump table" ba)))))))))
-
-;; Disassembly text of function fname in dis (header line to the next blank line), or "".
-(def- fn-body ((dis str) (fname str)) -> str
-  (let ((i (s/index-of dis (cat "<" fname ">:"))))
-    (if (fx< i 0)
-      ""
-      (let* ((rest (sub dis i (len dis)))
-             (j (s/index-of rest "\n\n")))
-        (if (fx< j 0) rest (sub rest 0 j))))))
 
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let ((wd (sh/mktemp-dir "leaf_switch")))

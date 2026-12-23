@@ -1,0 +1,97 @@
+;;; bench/awfy/awfy_run_kit.aln -- Shared runner helpers for the AWFY suite and fairness
+;;; audit runners: tool version probes, BENCH result-line parsing, pinned arm execution,
+;;; fixed 3-decimal formatting, bisection geomean, rotated arm order, and JSON joins.
+
+(module awfy_run_kit
+  (import sh :as sh)
+  (import str :as s)
+  (export cmd-ver parse-field run-arm fmt3 geomean-prod run-rotated join-lines json-esc)
+
+  ;; Return the trimmed first line of x (the whole string when it has no newline).
+  (def- first-line ((x str)) -> str
+    (let ((i (string-find x "\n" 0)))
+      (s/trim (if (fx< i 0) x (sub x 0 i)))))
+
+  ;; Return the first output line of a version command (stdout, else stderr), or "unknown" on failure.
+  (def cmd-ver ((cmd (list str))) -> str (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (first-line (if (fx> (len (at r 1)) 0) (at r 1) (at r 2)))
+        "unknown")))
+
+  ;; Return the trimmed value of key=VALUE in a benchmark result line, erroring when key is absent.
+  (def parse-field ((out str) (key str)) -> str
+    (let* ((k (cat key "="))
+           (p (string-find out k 0)))
+      (if (fx< p 0)
+        (error (cat "missing " key " in: " out))
+        (let* ((st (fx+ p (len k)))
+               (sp (string-find out " " st))
+               (nl (string-find out "\n" st))
+               (en (cond
+                     ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                     ((fx>= sp 0) sp)
+                     ((fx>= nl 0) nl)
+                     (t (len out)))))
+          (s/trim (sub out st en))))))
+
+  ;; Run one benchmark arm (optionally pinned via taskset), require verify=OK, and return median ms.
+  (def run-arm ((cmd (list str)) (pin str)) -> f64 (!io !exec)
+    (let* ((full (if (equal pin "") cmd (cons "taskset" (cons "-c" (cons pin cmd)))))
+           (r (sh/exec-cmd full "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "bench failed rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
+        (let* ((out (at r 1))
+               (ver (parse-field out "verify"))
+               (med (int (parse-field out "median_us"))))
+          (if (not (equal ver "OK"))
+            (error (cat "checksum verify failed: " out))
+            (f64/ (f64 med) 1000.0))))))
+
+  ;; Format v with exactly three decimals (rounded half up).
+  (def fmt3 ((v f64)) -> str
+    (let* ((n (int (f64+ (f64* v 1000.0) 0.5)))
+           (w (fx/ n 1000))
+           (f (fxmod n 1000)))
+      (cat (str w) "." (cond ((fx< f 10) (cat "00" (str f))) ((fx< f 100) (cat "0" (str f))) (t (str f))))))
+
+  ;; Return x^n * acc for nonnegative integer n.
+  (def- pow-int ((x f64) (n i64) (acc f64)) -> f64
+    (if (fx<= n 0) acc (pow-int x (fx- n 1) (f64* acc x))))
+
+  ;; Bisect for the n-th root of p within [lo, hi] using left iterations.
+  (def- nth-root-bisect ((p f64) (n i64) (lo f64) (hi f64) (left i64)) -> f64
+    (if (fx<= left 0)
+      (f64* 0.5 (f64+ lo hi))
+      (let* ((mid (f64* 0.5 (f64+ lo hi)))
+             (mp (pow-int mid n 1.0)))
+        (if (f64> mp p)
+          (nth-root-bisect p n lo mid (fx- left 1))
+          (nth-root-bisect p n mid hi (fx- left 1))))))
+
+  ;; Geometric mean of n ratios given their product p.
+  (def geomean-prod ((p f64) (n i64)) -> f64
+    (nth-root-bisect p n 0.001 1000.0 64))
+
+  ;; Run n arms in rotated order starting at slot rot, returning a map of arm key -> median ms.
+  (def run-rotated ((arms (vec any)) (rot i64) (i i64) (n i64) (pin str) (m (map str f64))) -> (map str f64) (!io !exec)
+    (if (fx>= i n) m
+      (let* ((slot (fxmod (fx+ rot i) n))
+             (a (at arms slot))
+             (ms (run-arm (nth 1 a) pin)))
+        (run-rotated arms rot (fx+ i 1) n pin (put m (nth 0 a) ms)))))
+
+  ;; Join xs with sep, accumulating onto acc (empty acc starts a fresh join), in one O(total length) concatenation.
+  (def join-lines ((xs (list str)) (sep str) (acc str)) -> str
+    (cond
+      ((null xs) acc)
+      ((equal acc "") (join-lines (cdr xs) sep (car xs)))
+      (t (bytes-concat (join-lines-parts xs sep (list acc))))))
+
+  ;; Pieces after a non-empty acc in order: rev (reversed so far) extended by sep and x for each x in xs.
+  (def- join-lines-parts ((xs (list str)) (sep str) (rev (list str))) -> (list str)
+    (if (null xs) (reverse rev) (join-lines-parts (cdr xs) sep (cons (car xs) (cons sep rev)))))
+
+  ;; Escape backslashes and double quotes for a JSON string body.
+  (def json-esc ((x str)) -> str
+    (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\"")))

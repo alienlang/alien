@@ -9,6 +9,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (compiler-supports-ffi-v2-p required-targets sh-quote tmp-base))
 
 ;; Deterministic LCG PRNG step (31-bit positive state).
 (def rng-next ((st i64)) -> i64
@@ -27,10 +28,6 @@
     ((null paths) nil)
     ((sh/exec-p (car paths)) (car paths))
     (t (find-tool-in (cdr paths)))))
-
-;; Quote one argv word for a copy-pasteable POSIX shell command line (single quotes, embedded quotes escaped).
-(def sh-quote ((w str)) -> str
-  (cat "'" (s/replace-all w "'" "'\\''") "'"))
 
 ;; Render an argv list as a quoted shell command line for command.txt in repro bundles.
 (def argv-line ((argv (list str))) -> str
@@ -220,15 +217,6 @@
            (v (nth 3 p)))
       (expected-checksum (cdr ps) (fx+ idx 1) (fx+ acc (fx* (fx+ idx 1) v))))))
 
-;; Probe whether the compiler supports >6 GPR export-c stack spill (FFI v2).
-(def compiler-supports-ffi-v2-p ((alien-bin str) (scratch str)) -> bool (!fs !exec)
-  (let ((p (cat scratch "/probe_v2.aln"))
-        (o (cat scratch "/probe_v2.o")))
-    (write-file p
-      (cat "(def f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 (+ a g))\n"
-           "(export-c \"p_f7\" f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n"))
-    (fx= (at (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" o "--lib" "-O1" "--file" p) "") 0) 0)))
-
 ;; Probe whether gcc supports linking with -fsanitize=undefined on this host.
 (def gcc-has-ubsan-p ((gcc-bin str) (scratch str)) -> bool (!fs !exec)
   (let ((c-p (cat scratch "/probe_ubsan.c"))
@@ -379,12 +367,6 @@
              (ok (and ffi-ok par-ok ir-ok)))
         (fuzz-loop cfg st2 (fx+ i 1) iters (if ok (fx+ pass 1) pass) (if ok fail (fx+ fail 1)))))))
 
-;; Return the targets that must compile (all 10 are integrated); any compile failure on them is a FAIL.
-(def required-targets () -> (list str)
-  (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios"
-        "aarch64-apple-ios-sim" "aarch64-linux-android" "x86-64-linux-android"
-        "x86-64-pc-windows-msvc" "wasm32-unknown-unknown" "wasm32-wasi"))
-
 ;; True iff a compile failure is the CLI's documented unknown-target diagnostic for exactly this triple.
 (def unsupported-target-msg-p ((tgt str) (err-s str)) -> bool
   (s/contains err-s (cat "invalid --target value: " tgt " ")))
@@ -446,11 +428,6 @@
     ((null args) default-val)
     ((and (equal (car args) flag) (pairp (cdr args))) (car (cdr args)))
     (t (parse-flag (cdr args) flag default-val))))
-
-;; Return the user's temp base: $TMPDIR when set and non-empty, else /tmp.
-(def tmp-base () -> str !exec
-  (let ((t0 (sh/getenv "TMPDIR")))
-    (if (or (null t0) (equal t0 "")) "/tmp" t0)))
 
 ;; Main entrypoint for mt_fuzz_oracle.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)

@@ -12,6 +12,7 @@
 (import touch.inc_compile :as ic)
 (import touch_kit.bundle :as bun)
 (import result :as res)
+(import clean_aot_kit :only (sort-i64 replace-once))
 
 (def- gen-helper-fn ((idx i64) (seed i64)) -> str
   (let ((n (str idx))
@@ -91,14 +92,6 @@
   (if (>= i n)
     acc
     (count-lines-loop s (+ i 1) n (if (= (byte s i) 10) (+ acc 1) acc))))
-
-(def- sort-insert ((x i64) (xs (list i64))) -> (list i64)
-  (if (or (null xs) (<= x (car xs)))
-    (cons x xs)
-    (cons (car xs) (sort-insert x (cdr xs)))))
-
-(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (sort-i64 (cdr xs) (sort-insert (car xs) acc))))
 
 (def- nth-i64 ((xs (list i64)) (k i64)) -> i64
   (if (or (null xs) (<= k 0)) (if (null xs) 0 (car xs)) (nth-i64 (cdr xs) (- k 1))))
@@ -223,14 +216,6 @@
                        "    }")))
                ((ic/IncErr c m)
                 (progn (print-err (cat "[FAIL] tier " label " inc err " (str c) ": " m)) ""))))))))))
-
-(def- replace-once ((hay str) (needle str) (repl str) (i i64)) -> str
-  (let ((nh (len hay)) (nn (len needle)))
-    (cond
-      ((> (+ i nn) nh) hay)
-      ((equal (sub hay i (+ i nn)) needle)
-       (cat (sub hay 0 i) repl (sub hay (+ i nn) nh)))
-      (t (replace-once hay needle repl (+ i 1))))))
 
 (def- bench-alienpic ((dump-dir str)) -> str (!io !fs !fs-ro)
   (let* ((src0 (read-file "examples/alienpic/alienpic.aln"))

@@ -8,6 +8,7 @@
 (import str :as s)
 (import sjson :as j)
 (import sh :as sh)
+(import dbm_bench_kit :only (find-root-with))
 
 ;; Canonical Light-to-Dark GitHub palette map matching tools/scripts/bench_docs_resp_svg.aln.
 (def- dark-hex-map () -> (map str str)
@@ -160,13 +161,10 @@
       (let ((x (f64 v)))
         (if (f64> x 0.0) x (error (cat "gen_svgs: non-positive value for " k " (optional tool skipped?)")))))))
 
-;; Locate Alien checkout root containing bench/db_mobile/results.json.
+;; Locate Alien checkout root containing bench/db_mobile/results.json, falling back to ".".
 (def- find-root ((dir (? str))) -> str !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "bench/db_mobile/results.json")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) "." (find-root p))))))
+  (let ((r (find-root-with dir "bench/db_mobile/results.json")))
+    (if (null r) "." r)))
 
 ;; Read and decode a strict JSON file at path, raising loudly on missing/invalid JSON.
 (def- decode-json-file ((path str)) -> any (!fs-ro !try)

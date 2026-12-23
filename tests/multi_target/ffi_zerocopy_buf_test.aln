@@ -10,27 +10,18 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check into (pass . fail) and print status.
-(def- zb-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Run one command and print diagnostics on non-zero exit.
-(def- zb-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((r (sys-exec cmd "")))
-    (if (fx= (nth 0 r) 0) nil
-      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
-    r))
+(import mt_test_helpers :only (run-log-out-err tally-check))
 
 ;; Scan decimal digits from `txt` starting at `i`, returning accumulated integer or -1 if none.
 (def- zb-scan-digits ((txt str) (i i64) (n i64) (acc i64) (any-d bool)) -> i64
-  (if (fx>= i n) (if any-d acc -1)
+  (if (fx>= i n)
+    (if any-d acc -1)
     (let ((c (at txt i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (zb-scan-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t)
-        (if any-d acc -1)))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (zb-scan-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (any-d acc)
+        (t -1)))))
 
 ;; Parse integer following `key=` from `--gc-stats` stderr/stdout, or -1 if absent.
 (def- zb-parse-stat ((txt str) (key str)) -> i64
@@ -315,8 +306,8 @@
                   (cons "ffi-read-i32-vec" "(ffi-read-i32-vec 1 0)")
                   (cons "ffi-read-i32-vec-into!" "(ffi-read-i32-vec-into! (i32-vec-make 1 0) 1 0)")
                   (cons "ffi-write-i32-vec" "(ffi-write-i32-vec 1 1 (i32-vec-make 1 0))")))
-         (st1 (zb-chk st "alien-eval refuses all 7 new !ffi builtins" (zb-gate-loop dir cases 0))))
-    (zb-chk st1 "compile-time !ffi capability check rejects all 7 without !ffi" (zb-gate-loop dir cases 1))))
+         (st1 (tally-check st "alien-eval refuses all 7 new !ffi builtins" (zb-gate-loop dir cases 0))))
+    (tally-check st1 "compile-time !ffi capability check rejects all 7 without !ffi" (zb-gate-loop dir cases 1))))
 
 ;; Run native x86-64 parity, --gc-stats zero-alloc, Tier-1 sandbox, C-ABI gs/r15, AArch64, and Win64 checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -335,51 +326,51 @@
              (_ (write-file host-c (zb-c-host)))
              (st (cons 0 0))
              ;; 1. Compile and run x86-64 parity + error + shared/affine suite (default + tight 64KiB GC)
-             (b1 (zb-run "build suite x64" (list "./build/alien" "-O2" "--file" suite-aln "--out-elf" suite-elf)))
-             (st (zb-chk st "x86-64 suite compiles (-O2)" (fx= (nth 0 b1) 0)))
-             (r1 (if (fx= (nth 0 b1) 0) (zb-run "run suite x64" (list suite-elf "--call" "main")) (list 1 "" "")))
-             (st (zb-chk st "x86-64 parity + errors + shared/affine PASS" (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) "OK_SUITE\n0"))))
-             (r1g (if (fx= (nth 0 b1) 0) (zb-run "run suite gc64k" (list suite-elf "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
-             (st (zb-chk st "x86-64 tight 64 KiB nursery slow-path fallback PASS" (and (fx= (nth 0 r1g) 0) (equal (s/trim (nth 1 r1g)) "OK_SUITE\n0"))))
+             (b1 (run-log-out-err "build suite x64" (list "./build/alien" "-O2" "--file" suite-aln "--out-elf" suite-elf)))
+             (st (tally-check st "x86-64 suite compiles (-O2)" (fx= (nth 0 b1) 0)))
+             (r1 (if (fx= (nth 0 b1) 0) (run-log-out-err "run suite x64" (list suite-elf "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 parity + errors + shared/affine PASS" (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) "OK_SUITE\n0"))))
+             (r1g (if (fx= (nth 0 b1) 0) (run-log-out-err "run suite gc64k" (list suite-elf "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 tight 64 KiB nursery slow-path fallback PASS" (and (fx= (nth 0 r1g) 0) (equal (s/trim (nth 1 r1g)) "OK_SUITE\n0"))))
              ;; 2. Zero-allocation proof via --gc-stats
-             (za1 (if (fx= (nth 0 b1) 0) (zb-run "zalloc 100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(100)")) (list 1 "" "")))
-             (za2 (if (fx= (nth 0 b1) 0) (zb-run "zalloc 2100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(2100)")) (list 1 "" "")))
+             (za1 (if (fx= (nth 0 b1) 0) (run-log-out-err "zalloc 100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(100)")) (list 1 "" "")))
+             (za2 (if (fx= (nth 0 b1) 0) (run-log-out-err "zalloc 2100" (list suite-elf "--gc-stats" "--call" "main-zalloc" "--args" "(2100)")) (list 1 "" "")))
              (ab1 (zb-parse-stat (cat (nth 1 za1) (nth 2 za1)) "ALLOC_BYTES="))
              (ab2 (zb-parse-stat (cat (nth 1 za2) (nth 2 za2)) "ALLOC_BYTES="))
-             (st (zb-chk st "zero-copy + FBIP into! allocates 0 bytes over 2000 iters"
+             (st (tally-check st "zero-copy + FBIP into! allocates 0 bytes over 2000 iters"
                    (and (fx= (nth 0 za1) 0) (fx= (nth 0 za2) 0) (fx>= ab1 0) (fx= ab1 ab2))))
              ;; 3. Tier-1 sandbox rejection + alien-eval + compile-time !ffi gate
-             (bsb (zb-run "build sb x64" (list "./build/alien" "-O1" "--file" sb-aln "--out-elf" sb-elf)))
-             (rsb (if (fx= (nth 0 bsb) 0) (zb-run "run sb x64" (list sb-elf "--call" "main")) (list 1 "" "")))
-             (st (zb-chk st "Tier-1 sandbox rejects all 7 new FFI builtins" (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "OK_SB\n0"))))
+             (bsb (run-log-out-err "build sb x64" (list "./build/alien" "-O1" "--file" sb-aln "--out-elf" sb-elf)))
+             (rsb (if (fx= (nth 0 bsb) 0) (run-log-out-err "run sb x64" (list sb-elf "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "Tier-1 sandbox rejects all 7 new FFI builtins" (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "OK_SB\n0"))))
              (st (zb-test-gates dir st))
              ;; 4. Cross-target: x86-64 --lib-tc=gs & --lib-tc=r15 live C host
              (ogs (cat dir "/lib_gs.o")) (or15 (cat dir "/lib_r15.o"))
-             (bgs (zb-run "lib gs" (list "./build/alien" "--lib" "-O2" "--lib-tc=gs" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" ogs)))
-             (br15 (zb-run "lib r15" (list "./build/alien" "--lib" "-O2" "--lib-tc=r15" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" or15)))
+             (bgs (run-log-out-err "lib gs" (list "./build/alien" "--lib" "-O2" "--lib-tc=gs" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" ogs)))
+             (br15 (run-log-out-err "lib r15" (list "./build/alien" "--lib" "-O2" "--lib-tc=r15" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" or15)))
              (cc (sh/which "cc"))
              (st (if (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0) (not (null cc)))
-                   (let* ((l1 (zb-run "link gs" (list cc "-O2" "-pthread" host-c ogs "-o" (cat dir "/h_gs"))))
-                          (l2 (zb-run "link r15" (list cc "-O2" "-pthread" host-c or15 "-o" (cat dir "/h_r15"))))
-                          (e1 (if (fx= (nth 0 l1) 0) (zb-run "run gs" (list (cat dir "/h_gs"))) (list 1 "" "")))
-                          (e2 (if (fx= (nth 0 l2) 0) (zb-run "run r15" (list (cat dir "/h_r15"))) (list 1 "" ""))))
-                     (zb-chk st "x86-64 --lib-tc=gs and --lib-tc=r15 live C host parity"
+                   (let* ((l1 (run-log-out-err "link gs" (list cc "-O2" "-pthread" host-c ogs "-o" (cat dir "/h_gs"))))
+                          (l2 (run-log-out-err "link r15" (list cc "-O2" "-pthread" host-c or15 "-o" (cat dir "/h_r15"))))
+                          (e1 (if (fx= (nth 0 l1) 0) (run-log-out-err "run gs" (list (cat dir "/h_gs"))) (list 1 "" "")))
+                          (e2 (if (fx= (nth 0 l2) 0) (run-log-out-err "run r15" (list (cat dir "/h_r15"))) (list 1 "" ""))))
+                     (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 live C host parity"
                        (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0) (fx> (len (s/trim (nth 1 e1))) 0)
                             (equal (nth 1 e1) (nth 1 e2)))))
-                   (zb-chk st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build"
+                   (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build"
                      (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0)))))
              ;; 5. Cross-target: AArch64 Linux object + standalone ELF (+ live QEMU run if available)
-             (ba64o (zb-run "a64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" (cat dir "/lib_a64.o"))))
-             (ba64e (zb-run "a64 suite elf" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" suite-aln "--out-elf" suite-a64)))
-             (st (zb-chk st "aarch64-linux --lib obj + standalone ELF build" (and (fx= (nth 0 ba64o) 0) (fx= (nth 0 ba64e) 0))))
+             (ba64o (run-log-out-err "a64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" (cat dir "/lib_a64.o"))))
+             (ba64e (run-log-out-err "a64 suite elf" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" suite-aln "--out-elf" suite-a64)))
+             (st (tally-check st "aarch64-linux --lib obj + standalone ELF build" (and (fx= (nth 0 ba64o) 0) (fx= (nth 0 ba64e) 0))))
              (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
              (st (if (and (fx= (nth 0 ba64e) 0) (stringp qemu) (sh/exec-p qemu))
-                   (let ((rq (zb-run "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
-                     (zb-chk st "aarch64-linux live parity + errors under qemu-aarch64"
+                   (let ((rq (run-log-out-err "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
+                     (tally-check st "aarch64-linux live parity + errors under qemu-aarch64"
                        (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_SUITE\n0"))))
                    (progn (print "  [SKIP] aarch64-linux live run: qemu-aarch64 not found") st)))
              ;; 6. Cross-target: Win64 MSVC COFF object
-             (bwin (zb-run "win64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" (cat dir "/lib_win.obj"))))
-             (st (zb-chk st "x86-64-pc-windows-msvc --lib COFF object builds" (fx= (nth 0 bwin) 0))))
+             (bwin (run-log-out-err "win64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" (cat dir "/lib_win.obj"))))
+             (st (tally-check st "x86-64-pc-windows-msvc --lib COFF object builds" (fx= (nth 0 bwin) 0))))
         (print (cat "=== ffi_zerocopy_buf_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
         (if (fx= (cdr st) 0) 0 1)))))

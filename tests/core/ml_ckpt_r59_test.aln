@@ -12,6 +12,7 @@
 (import ml.tensor :as ten)
 (import str :as s)
 (import json_scan :as jscan)
+(import core_test_kit :only (rep))
 
 ;; Running pass count and failure messages (newest first).
 (struct Tally (n i64) (fails (list str)))
@@ -67,14 +68,6 @@
           (let ((t2 (map-get (car (cdr dec)) "w")))
             (and (equal (ten/tensor-shape tval) (ten/tensor-shape t2))
                  (equal (ten/tensor-to-list tval) (ten/tensor-to-list t2)))))))))
-
-;; Repeats string x k times by doubling.
-(def- rep ((x str) (k i64)) -> str
-  (cond
-    ((fx<= k 0) "")
-    ((fx= k 1) x)
-    ((fx= (fxand k 1) 0) (rep (cat x x) (fxshr k 1)))
-    (t (cat x (rep (cat x x) (fxshr k 1))))))
 
 ;; True when res is an (ok . str) pair whose byte string has exact length want.
 (def- ok-len? ((res (pair sym any)) (want i64)) -> bool

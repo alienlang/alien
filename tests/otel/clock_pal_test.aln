@@ -3,31 +3,7 @@
 ;;; Verifies checked OS clocks (no-tc Linux clock_gettime), single-offset span+event conversion, tight wall-clock
 ;;; accuracy, otel-refresh-clock-offset, and hostless Wasm32 synthetic counter behavior.
 
-(def- trim-nl ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
-      (trim-nl (sub s 0 (fx- n 1)))
-      s)))
-
-(def- exact-out-p ((out str) (exp str)) -> bool
-  (equal (trim-nl out) exp))
-
-(def- which-path ((prog str)) -> str !exec
-  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")))
-    (trim-nl (nth 1 r))))
-
-(def- which-p ((prog str)) -> bool !exec
-  (fx> (len (which-path prog)) 0))
-
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((res (sys-exec argv ""))
-         (rc (nth 0 res)) (out (nth 1 res)) (err (nth 2 res)))
-    (list rc out err (cat out err))))
-
-(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) fails)
-    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+(import otel_test_kit :only (run-cmd check exact-out-p which-path which-p))
 
 (def- compile-otel ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
   (let* ((sp (cat dir "/" tag ".aln"))

@@ -7,6 +7,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (first-line))
 
 ;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -14,12 +16,6 @@
     (if (fx= (nth 0 r) 0)
       (nth 1 r)
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
-
-;; Extracts the first trimmed output line from command stdout.
-(def- first-line ((out str)) -> str
-  (let* ((t0 (s/trim out))
-         (nl (string-find t0 "\n" 0)))
-    (if (fx< nl 0) t0 (sub t0 0 nl))))
 
 ;; Pure strict-typed program checking --caps none, affine in-place FBIP (eq pointer), &u8-vec borrows, and self-copy.
 (def- src-pure-strict () -> str
@@ -451,9 +447,7 @@
          (a64-o2 (sh/path-join td "par_a64_o2"))
          (a64-err (sh/path-join td "err_a64"))
          (qemu (or (sh/find-qemu-aarch64)
-                   (let ((h (sh/getenv "HOME")))
-                     (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                       (cat h "/bin/qemu-aarch64") nil)))))
+                   (safe-home-exe (list "bin/qemu-aarch64")))))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O1" "--strict-types" "--file" par-aln "--out-elf" a64-o1) "compile a64 -O1")
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--strict-types" "--file" par-aln "--out-elf" a64-o2) "compile a64 -O2")
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--no-typecheck" "--file" err-aln "--out-elf" a64-err) "compile a64 err")
@@ -482,8 +476,7 @@
          (r1-w (sh/path-join td "r1_emb.wasm"))
          (node-bin (sh/which "node"))
          (bun-bin (or (sh/which "bun")
-                      (let ((h (sh/getenv "HOME")))
-                        (if (and (stringp h) (sh/exec-p (cat h "/bin/bun"))) (cat h "/bin/bun") nil)))))
+                      (safe-home-exe (list "bin/bun")))))
     (write-file js (js-runner-script))
     (write-file base-aln "(def main () -> i64 42)\n")
     (write-file r1-aln
@@ -649,9 +642,7 @@
 ;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64` or `$HOME/bin/qemu-aarch64`.
 (def- find-qemu-a64 () -> str (!fs-ro !exec)
   (let ((q (or (sh/find-qemu-aarch64)
-               (let ((h (sh/getenv "HOME")))
-                 (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                   (cat h "/bin/qemu-aarch64") nil)))))
+               (safe-home-exe (list "bin/qemu-aarch64")))))
     (if (stringp q) q "")))
 
 ;; Source fixture verifying via `--gc-stats` that trimmed fills mutate writable nursery buffers in place (0 B/iter)

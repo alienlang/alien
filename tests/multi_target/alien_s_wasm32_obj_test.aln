@@ -23,15 +23,11 @@
 (import str :as s)
 (import json :as json)
 (import testkit :as tk)
+(import mt_test_helpers :only (env-file-or find-in-safe-dirs missing-wasm-tools no-skip-strict-mode-p))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- w32-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
-
-;; Resolve a repo-relative build binary, honoring an environment variable override.
-(def- w32-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
 ;; Run command expecting exit code 0, returning combined stdout+stderr.
 (def- w32-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -48,16 +44,6 @@
       ((and (fx> (len need) 0) (not (s/contains out need)))
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (w32-check label t)))))
-
-;; True when missing optional host tools must fail closed (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI).
-(def- w32-no-skip-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
-        (st (sh/getenv "ALIEN_STRICT_TESTS"))
-        (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
 
 ;; Probe whether clang binary `cc` can compile freestanding C11 with `<stdint.h>` for `wasm32-unknown-unknown`.
 (def- w32-clang-works-p ((cc str) (dir str)) -> bool (!fs !exec)
@@ -99,17 +85,10 @@
         (w32-abs-dirs (cdr ds) (cons (w32-trim-slash d) acc))
         (w32-abs-dirs (cdr ds) acc)))))
 
-;; Search `name` across `dirs` via `sh/safe-exe-p`, preserving symlink basename (required for `lld`), or `""`.
-(def- w32-find-in-dirs ((name str) (dirs (list str))) -> str (!fs-ro !exec)
-  (if (null dirs) ""
-    (let* ((d (car dirs))
-           (p (if (equal d "/") (cat "/" name) (cat d "/" name))))
-      (if (sh/safe-exe-p p) p (w32-find-in-dirs name (cdr dirs))))))
-
 ;; Return the first safe executable among `names` found across `dirs`, or `""`.
 (def- w32-find-first ((names (list str)) (dirs (list str))) -> str (!fs-ro !exec)
   (if (null names) ""
-    (let ((hit (w32-find-in-dirs (car names) dirs)))
+    (let ((hit (find-in-safe-dirs (car names) dirs)))
       (if (fx> (len hit) 0) hit (w32-find-first (cdr names) dirs)))))
 
 ;; Locate the first safe executable among `names` on `pdirs` (PATH), then `fallbacks`, or `""`.
@@ -174,14 +153,6 @@
 (def- w32-ld-has-no-stack-first-p ((ld (list str))) -> bool !exec
   (let ((r (sys-exec (append ld (list "--help")) "")))
     (s/contains (cat (at r 1) (at r 2)) "--no-stack-first")))
-
-;; Format comma-separated list of missing optional host tools (`""` when all 3 tools are available).
-(def- w32-missing-tools ((cc str) (ld (list str)) (nd str)) -> str
-  (let* ((m0 nil)
-         (m1 (if (fx= (len nd) 0) (cons "node" m0) m0))
-         (m2 (if (null ld) (cons "wasm-ld/ld.lld" m1) m1))
-         (m3 (if (fx= (len cc) 0) (cons "wasm32-clang" m2) m2)))
-    (string-join m3 ", ")))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-.aln Wasm Binary / Linking v2 / reloc.CODE / Bytecode Parser
@@ -1690,8 +1661,9 @@
       (w32-fail "4r: reject --header-size-t on wasm32-none" "--header-size-t is not supported on wasm32-none"
         (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--emit-header" h-szt "--header-size-t")))))
 
+;; Suite entrypoint: run every wasm32-none relocatable object and header check; return the exit code.
 (def main () -> i64 (!io !fs !exec !try)
-  (let* ((alien (w32-bin "ALIEN_BIN" "build/alien"))
+  (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
          (dir (sh/mktemp-dir "xa_wasm32_obj_test"))
          (src-f (cat dir "/mod.aln"))
          (cal-c (cat dir "/caller.c"))
@@ -1712,9 +1684,9 @@
                          (let* ((cc (w32-find-clang dir))
                                 (ld (w32-find-ld))
                                 (nd (w32-find-node))
-                                (miss (w32-missing-tools cc ld nd)))
+                                (miss (missing-wasm-tools cc ld nd)))
                            (if (fx> (len miss) 0)
-                             (if (w32-no-skip-p)
+                             (if (no-skip-strict-mode-p)
                                (error (cat "[FAIL] missing required optional host tool(s) under strict mode: " miss))
                                (progn
                                  (print (cat "[SKIP] wasm32-none live clang/wasm-ld/Node checks: missing " miss))

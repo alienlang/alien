@@ -17,6 +17,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import mt_test_helpers :only (check disasm-fn-slice list-has-str-p))
 
 ;; Shared kernel: `n` chained HMAC-SHA256 MACs over a fixed key and message plus one SHA-1, folded to one integer.
 (def- kernel-src () -> str
@@ -66,36 +67,17 @@
     ((s/starts-with (car lines) pfx) (s/trim (sub (car lines) (len pfx) (len (car lines)))))
     (t (find-prefixed (cdr lines) pfx))))
 
-;; True when the space-separated cpuinfo flag list contains `f`.
-(def- has-flag ((flags (list str)) (f str)) -> bool
-  (cond ((null flags) nil) ((equal (car flags) f) t) (t (has-flag (cdr flags) f))))
-
 ;; Expected rt_has_sha_ni from /proc/cpuinfo: "1" when sha_ni, ssse3 and sse4_1 are all present, else "0".
 (def- expected-sha () -> str (!io !fs-ro)
   (let* ((txt (read-file "/proc/cpuinfo"))
          (line (find-prefixed (s/split-lines txt) "flags"))
          (flags (s/split-ws line)))
-    (if (and (has-flag flags "sha_ni") (has-flag flags "ssse3") (has-flag flags "sse4_1")) "1" "0")))
+    (if (and (list-has-str-p flags "sha_ni") (list-has-str-p flags "ssse3") (list-has-str-p flags "sse4_1")) "1" "0")))
 
 ;; Expected rt_has_sse41 from /proc/cpuinfo.
 (def- expected-sse41 () -> str (!io !fs-ro)
   (let ((flags (s/split-ws (find-prefixed (s/split-lines (read-file "/proc/cpuinfo")) "flags"))))
-    (if (has-flag flags "sse4_1") "1" "0")))
-
-;; Count one check: print PASS/FAIL and return the updated (pass . fail) pair.
-(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Return the disassembly text of the function `fname` in `dis` (from its header line to the next blank line).
-(def- fn-body ((dis str) (fname str)) -> str
-  (let ((i (s/index-of dis (cat "<" fname ">:"))))
-    (if (fx< i 0)
-      ""
-      (let* ((rest (sub dis i (len dis)))
-             (j (s/index-of rest "\n\n")))
-        (if (fx< j 0) rest (sub rest 0 j))))))
+    (if (list-has-str-p flags "sse4_1") "1" "0")))
 
 ;; Structural checks over the emitted objects.
 (def- structural ((wd str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !fs !exec)
@@ -116,9 +98,9 @@
       (progn (if built (print "[SKIP] lib cpu features structural checks: objdump not found")) st1)
       (let* ((d-gs (at (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-gs) "") 1))
              (d-r15 (at (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-r15) "") 1))
-             (b-gs (fn-body d-gs "rt_pal_init_fsgsbase"))
-             (b-r15 (fn-body d-r15 "rt_pal_init_fsgsbase"))
-             (p-gs (fn-body d-gs "rt_x64_detect_sha_ni"))
+             (b-gs (disasm-fn-slice d-gs "rt_pal_init_fsgsbase"))
+             (b-r15 (disasm-fn-slice d-r15 "rt_pal_init_fsgsbase"))
+             (p-gs (disasm-fn-slice d-gs "rt_x64_detect_sha_ni"))
              (st2 (check st1 (s/contains b-gs "<rt_x64_detect_sha_ni>") "gs rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
                     (if (equal b-gs "") "rt_pal_init_fsgsbase not found" "no call")))
              (st3 (check st2 (s/contains b-r15 "<rt_x64_detect_sha_ni>") "r15 rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
@@ -126,11 +108,11 @@
              (st4 (check st3 (and (s/contains p-gs "cpuid") (s/contains p-gs "0x20000000") (s/contains p-gs "0x80200"))
                     "rt_x64_detect_sha_ni tests SSSE3+SSE4.1 (0x80200) and CPUID.7:EBX.SHA (0x20000000)" p-gs))
              (d-and (at (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-and) "") 1))
-             (b-and (fn-body d-and "rt_pal_init_fsgsbase"))
+             (b-and (disasm-fn-slice d-and "rt_pal_init_fsgsbase"))
              (st5 (check st4 (s/contains b-and "<rt_x64_detect_sha_ni>") "android rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
                     (if (equal b-and "") "rt_pal_init_fsgsbase not found" "no call")))
              (wr (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-win) ""))
-             (b-win (fn-body (at wr 1) "rt_pal_init_fsgsbase")))
+             (b-win (disasm-fn-slice (at wr 1) "rt_pal_init_fsgsbase")))
         (if (or (not (fx= (at wr 0) 0)) (equal b-win ""))
           (progn (print "[SKIP] win64 rt_pal_init_fsgsbase check: objdump cannot disassemble this COFF object") st5)
           (check st5 (not (s/contains b-win "rt_x64_detect_sha_ni"))

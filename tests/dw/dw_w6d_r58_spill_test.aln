@@ -5,9 +5,9 @@
 ;;; main returns its marker.
 (import result :as res)
 (import sh :as sh)
-(import dw.schema :as s)
 (import dw.format :as fmt)
 (import dw.exec_spill :as sp)
+(import dw_test_helpers :as th)
 
 ;; ---------------------------------------------------------------------------
 ;; Spill codec row counts
@@ -21,12 +21,8 @@
 
 ;; True when both decoders reject the kind-matching file of row count hi * 2^32 + lo as DwErrCorrupt.
 (def bad-count-ok ((tbl i64-vec) (lo i64) (hi i64)) -> bool
-  (and (match (sp/dw-spill-decode-kv tbl (spill-file tbl 1 lo hi))
-         ((res/Err (s/DwErrCorrupt _)) t)
-         (_ nil))
-       (match (sp/dw-spill-decode-i64-run tbl (spill-file tbl 2 lo hi))
-         ((res/Err (s/DwErrCorrupt _)) t)
-         (_ nil))))
+  (and (th/err-corrupt-p (sp/dw-spill-decode-kv tbl (spill-file tbl 1 lo hi)))
+       (th/err-corrupt-p (sp/dw-spill-decode-i64-run tbl (spill-file tbl 2 lo hi)))))
 
 ;; Row counts 2^63, 2^60 (the first BigInt), 2^64 - 1 and 2^60 - 1 (the largest fixnum, far too large for 20 bytes)
 ;; all fail closed; a small partition still round-trips; a direct encode of 4,194,303 rows is DwErrValueTooLarge.
@@ -45,9 +41,7 @@
                                 (f64= (f64-vec-ref (cdr pr) 2) -0.25)))
               ((res/Err _) nil)))
            ((res/Err _) nil))
-         (match (sp/dw-spill-encode-kv tbl (i64-vec-make 4194303 1) (f64-vec-make 4194303 0.0))
-           ((res/Err (s/DwErrValueTooLarge _)) t)
-           (_ nil)))))
+         (th/err-too-large-p (sp/dw-spill-encode-kv tbl (i64-vec-make 4194303 1) (f64-vec-make 4194303 0.0))))))
 
 ;; Write `n-chunks` identical skewed ALNSP1 frames (all key=42, val=1.0) into `fpath`.
 (def- write-skewed-stream ((tbl i64-vec) (fpath str) (n-chunks i64)) -> bool (!fs !try)
@@ -67,9 +61,7 @@
       (lambda ((dir str)) -> bool
         (let ((in-path (cat dir "/skew_in.alnsp1")))
           (and (write-skewed-stream tbl in-path 4)
-               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 2048)
-                 ((res/Err (s/DwErrValueTooLarge _)) t)
-                 (_ nil))
+               (th/err-too-large-p (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 2048))
                (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 16384)
                  ((res/Ok pr) (and (fx= (car pr) 1) (f64= (cdr pr) 400.0)))
                  (_ nil))))))))
