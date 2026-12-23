@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/diff_scale_test.aln -- Wall-clock guard for lib/diff.aln (run with --strict-types --caps io)
+;;; tests/stdlib/text/diff_scale_test.aln -- Wall-clock guard for lib/text/diff.aln (run with --strict-types --caps io)
 ;;;
 ;;; Requires the Myers line diff of two 10000-line files that differ in 100 lines to finish in under 50 ms (the best
 ;;; of 5 runs, so a loaded host does not fail the gate), and times patience, unified formatting, application and
@@ -6,7 +6,7 @@
 ;;; 20011-line file under a small work budget, disjoint files, long runs of one repeated line and a 4 MiB file of
 ;;; newlines over max-lines. Prints one "[TIME]" line per case and "SCALE_OK" when every case is fast and correct.
 
-(import diff :as df)
+(import text.diff :as df)
 (import result :as r)
 
 ;; Line i of the synthetic source file.

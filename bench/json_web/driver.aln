@@ -9,7 +9,7 @@
 (import webauth :as wa)
 (import crypto :as crypto)
 (import semver :as sv)
-(import glob :as g)
+(import text.glob :as g)
 (import result :as r)
 
 ;; Reports an unexpected library failure instead of timing a fast error path.

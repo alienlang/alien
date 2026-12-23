@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/diff_test.aln -- Pure regression suite for lib/diff.aln (run with --strict-types --caps none)
+;;; tests/stdlib/text/diff_test.aln -- Pure regression suite for lib/text/diff.aln (run with --strict-types --caps none)
 ;;;
 ;;; Covers tokenizers, exact Myers scripts (empty, one-line, repeated lines, CRLF, NUL, missing final newline),
 ;;; GNU unified output byte for byte (context sizes, hunk merging, empty-file ranges, no-newline markers), forward
@@ -8,9 +8,9 @@
 ;;; caps, fixnum wraparound, empty hunks, bogus markers, newlines in labels). Prints "ALL_TESTS_PASSED <n> checks" or
 ;;; "FAIL: <labels>".
 
-(import diff :as df)
-(import diff_fast :as dff)
-(import diff_myers :as dm)
+(import text.diff :as df)
+(import text.diff_fast :as dff)
+(import text.diff_myers :as dm)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -891,7 +891,7 @@
       (ck-parity "interner 65 interleaved colliding myers" 3 nil ca65 cb65)
       (ck-parity "interner 65 interleaved colliding patience" 1 t ca65 cb65))))
 
-;; Bounded-allocation regressions for direct diff_fast/unified-format-fast max-lines enforcement and 61-bit max ml.
+;; Bounded-allocation regressions for direct text.diff_fast/unified-format-fast max-lines enforcement and 61-bit max ml.
 (def- t-review-f ((f Tally)) -> Tally
   (let* ((nl250k (rep (rep "\n" 500) 500))
          (u-diff (dff/unified-format-fast 10 100 10000 65536 3 nil "a" "b" nl250k "x\n"))

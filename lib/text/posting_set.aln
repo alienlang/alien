@@ -1,8 +1,8 @@
-;;; lib/posting_set.aln -- Compact Hybrid WP60 / Roaring-Style Adaptive 3-Tier Posting Set.
+;;; lib/text/posting_set.aln -- Compact Hybrid WP60 / Roaring-Style Adaptive 3-Tier Posting Set.
 ;;; 100% pure (`--caps none --strict-types`), zero BigInt boxing (60-bit fixnum masks in [0, 2^60-1]).
 ;;; Tiers: PsEmpty, PsTiny (<= 32 sorted i32 docs), PsWp60 (sparse 60-bit chunks), PsDense (dense bitset).
 
-(module posting_set
+(module text.posting_set
   (export
     PostingSet PsEmpty PsTiny PsWp60 PsDense
     postingset-p psempty-p pstiny-p pswp60-p psdense-p
@@ -1592,7 +1592,7 @@
               (finalize-dense-owned out1 nmax))))))))
 
   ;; ==========================================================================
-  ;; 6. Reusable Affine !i64-vec Scratch-Slab Kernels (for posting_query)
+  ;; 6. Reusable Affine !i64-vec Scratch-Slab Kernels (for text.posting_query)
   ;; ==========================================================================
 
   ;; Zero words slab[off + i .. off + n) in place (4x-unrolled).

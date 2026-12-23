@@ -1,11 +1,11 @@
 ;;; Crafted cap, empty, binary and decode-cycle regressions plus 50,000 deterministic mixed mutations.
 (import result :as r)
-(import automata_limits :as l)
-(import automata_trie :as tr)
-(import suffix_array :as sa)
-(import fm_index :as fm)
-(import aho_corasick :as ac)
-(import fst :as fst)
+(import text.automata_limits :as l)
+(import text.automata_trie :as tr)
+(import text.suffix_array :as sa)
+(import text.fm_index :as fm)
+(import text.aho_corasick :as ac)
+(import text.fst :as fst)
 
 ;; Unwraps valid fixtures; negative cases are checked via the error constructor instead.
 (def- (ok a) ((x (r/Result a str))) -> a
@@ -500,10 +500,10 @@
 ;; Verifies automata_trie rejects forged Trie/AutomataLimits, lo > hi arc spans, and OOB node/walk offsets.
 (def- trie-hardening () -> bool
   (let* ((t0 (ok (tr/build (vec (cons "abc" 1) (cons "abd" 2)) (l/default-automata-limits))))
-         (bad-tr (forge-trie (vec '__struct_automata_trie/trie (i32-vec-from-list (list 5 1 0 0 0)) 1)))
-         (bad-sh (forge-trie (vec '__struct_automata_trie/trie (i32-vec-make 3 0) 0)))
+         (bad-tr (forge-trie (vec '__struct_text.automata_trie/trie (i32-vec-from-list (list 5 1 0 0 0)) 1)))
+         (bad-sh (forge-trie (vec '__struct_text.automata_trie/trie (i32-vec-make 3 0) 0)))
          (bad-lim (forge-put (l/default-automata-limits) 2 999999999)))
-    (and (check (not (l/automata-limits-valid? (vec '__struct_automata_limits/automatalimits 10))) "forged limits arity")
+    (and (check (not (l/automata-limits-valid? (vec '__struct_text.automata_limits/automatalimits 10))) "forged limits arity")
          (check (not (l/automata-limits-valid? bad-lim)) "forged limits oversized lanes")
          (check (err (tr/build (vec (cons "a" 1)) bad-lim)) "trie build rejects forged limits")
          (check (fx= (tr/walk t0 0 "abc" -1) -1) "trie walk negative i")

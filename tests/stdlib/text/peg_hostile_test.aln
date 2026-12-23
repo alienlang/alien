@@ -8,7 +8,7 @@
 ;;;   <bin> --call main -- 80000
 
 (import result :as r)
-(import peg :as peg)
+(import text.peg :as peg)
 
 ;; ---------------------------------------------------------------------------
 ;; PRNG, string builders, and RSS / timing helpers

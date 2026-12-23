@@ -1,13 +1,13 @@
-;;; lib/peg.aln -- Pure Packrat PEG Parser Generator, Bytecode Compiler,
+;;; lib/text/peg.aln -- Pure Packrat PEG Parser Generator, Bytecode Compiler,
 ;;; Left-Recursive VM, Programmatic Combinators, and Built-in Grammars (Self-Hosting PEG, RFC 8259 JSON, Arithmetic).
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises on hostile grammars or inputs.
-;;; Imports only `result`, `peg_syntax`, and `peg_vm`.
+;;; Imports only `result`, `text.peg_syntax`, and `text.peg_vm`.
 
-(module peg
+(module text.peg
   (import result :as r)
-  (import peg_syntax :as syn)
-  (import peg_vm :as vm)
+  (import text.peg_syntax :as syn)
+  (import text.peg_vm :as vm)
   (export PegLimits make-peglimits peglimits-p
           peglimits-max-grammar-bytes peglimits-max-rules peglimits-max-expr-nodes
           peglimits-max-instructions peglimits-max-input-bytes peglimits-max-steps

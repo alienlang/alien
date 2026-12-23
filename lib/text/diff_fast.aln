@@ -1,11 +1,11 @@
-;;; lib/diff_fast.aln -- Zero-substring offset scanning, open-addressed interning, and direct unified diff rendering
-;;; Macro-free internal helper sub-module imported by lib/diff.aln (not a public API).
+;;; lib/text/diff_fast.aln -- Zero-substring offset scanning, open-addressed interning, and direct unified diff rendering
+;;; Macro-free internal helper sub-module imported by lib/text/diff.aln (not a public API).
 
-(module diff_fast
+(module text.diff_fast
   (export unified-format-fast)
   (import result :as res)
   (import common_util :as _cu)
-  (import diff_myers :as dm)
+  (import text.diff_myers :as dm)
 
   ;; Smaller of two fixnums.
   (def- imin ((x i64) (y i64)) -> i64

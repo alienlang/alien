@@ -7,11 +7,11 @@
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/text/search_test.aln --run recall-gate-10k
 
 (import result :as res)
-(import search_limits :as lim)
-(import bm25_core :as bcore)
-(import bm25 :as bm25)
+(import text.search_limits :as lim)
+(import text.bm25_core :as bcore)
+(import text.bm25 :as bm25)
 (import hnsw :as hnsw)
-(import search :as srch)
+(import text.search :as srch)
 (import ml.math_pure :as mp)
 (import ml.bin_codec :as bc)
 

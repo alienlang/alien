@@ -1,9 +1,9 @@
-;;; lib/bm25.aln -- Native pure Okapi BM25 Full-Text Inverted Index, Block-Max WAND, Phrase, Prefix, Fuzzy, and Boolean Search Engine.
+;;; lib/text/bm25.aln -- Native pure Okapi BM25 Full-Text Inverted Index, Block-Max WAND, Phrase, Prefix, Fuzzy, and Boolean Search Engine.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero C dependencies, zero raises on untrusted inputs.
-;;; Imports internal shards search_limits, bm25_tok, bm25_core, bm25_build, and bm25_bmw.
+;;; Imports internal shards text.search_limits, text.bm25_tok, text.bm25_core, text.bm25_build, and text.bm25_bmw.
 
-(module bm25
+(module text.bm25
   (export SearchLimits make-searchlimits default-search-limits sanitize-limits
           TokOpts make-tokopts default-tok-opts english-tok-opts
           tokenize tokenize-opts stem-english stopword?
@@ -25,13 +25,13 @@
           Bm25Query QTerm QPhrase QPrefix QFuzzy QAnd QOr QNot
           bm25-parse-query bm25-search-bool bm25-query)
   (import result :as res)
-  (import search_limits :as lim)
-  (import bm25_tok :as tok)
-  (import bm25_core :as core)
-  (import bm25_build :as bld)
-  (import bm25_bmw :as bmw)
+  (import text.search_limits :as lim)
+  (import text.bm25_tok :as tok)
+  (import text.bm25_core :as core)
+  (import text.bm25_build :as bld)
+  (import text.bm25_bmw :as bmw)
 
-  ;; Re-export aliases for convenient single-import usage via (import bm25 :as bm25).
+  ;; Re-export aliases for convenient single-import usage via (import text.bm25 :as bm25).
   (type SearchLimits lim/SearchLimits)
   (type TokOpts tok/TokOpts)
   (type Bm25Config core/Bm25Config)

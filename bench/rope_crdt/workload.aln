@@ -9,7 +9,7 @@
 ;;; converge. Both print "ms=<kernel ms> sha256=<final text digest> ..." for the cross-language parity check.
 
 (import result :as r)
-(import rope :as rp)
+(import text.rope :as rp)
 (import crdt_rga :as rga)
 
 ;; Next xorshift32 state.
