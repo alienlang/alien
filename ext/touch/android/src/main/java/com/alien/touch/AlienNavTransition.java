@@ -32,45 +32,23 @@ public final class AlienNavTransition {
         return wPx > 0 && hPx > 0 && 4L * (long) wPx * (long) hPx <= MAX_OVERLAY_BYTES;
     }
 
-    private static boolean navPrefixMatches(List<AlienViewBackend.PresentationEntry> a,
-                                            List<AlienViewBackend.PresentationEntry> b, int len) {
-        for (int i = 0; i < len; i++) {
-            AlienViewBackend.PresentationEntry p = a.get(i), q = b.get(i);
-            if (p.presKind != AmProtocol.PRES_NAV || p.screenId != q.screenId
-                    || p.rootNodeId != q.rootNodeId || p.presKind != q.presKind) {
-                return false;
-            }
-        }
-        return true;
-    }
-
+    /** PRES_NAV push / pop plan; the prefix match, entry kinds and style gate run in am_and_s_nav. */
     public static TransitionPlan classify(List<AlienViewBackend.PresentationEntry> committed,
                                           List<AlienViewBackend.PresentationEntry> candidate,
                                           boolean isFullReset, boolean reducedMotion, long mainRootId,
                                           int enteringTransitionProp, int departingTransitionProp) {
-        if (isFullReset || reducedMotion || committed == null || candidate == null) return TransitionPlan.SNAP_NONE;
-        int oldLen = committed.size(), newLen = candidate.size();
-        if (newLen == oldLen + 1) {
-            if (!navPrefixMatches(committed, candidate, oldLen)) return TransitionPlan.SNAP_NONE;
-            AlienViewBackend.PresentationEntry entering = candidate.get(oldLen);
-            if (entering.presKind != AmProtocol.PRES_NAV
-                    || (enteringTransitionProp != STYLE_FADE && enteringTransitionProp != STYLE_SLIDE)) {
-                return TransitionPlan.SNAP_NONE;
-            }
-            long outgoing = (oldLen > 0) ? committed.get(oldLen - 1).rootNodeId : mainRootId;
-            return new TransitionPlan(Kind.PUSH, enteringTransitionProp, outgoing, entering.rootNodeId);
+        if (isFullReset || reducedMotion || committed == null || candidate == null
+                || Math.abs(candidate.size() - committed.size()) != 1) return TransitionPlan.SNAP_NONE;
+        int oldLen = committed.size(), n = oldLen + candidate.size();
+        long[] p = new long[3 * n], out = new long[3];
+        for (int i = 0; i < n; i++) {
+            AlienViewBackend.PresentationEntry e = (i < oldLen) ? committed.get(i) : candidate.get(i - oldLen);
+            p[3 * i] = e.screenId; p[3 * i + 1] = e.rootNodeId; p[3 * i + 2] = e.presKind;
         }
-        if (oldLen == newLen + 1) {
-            if (!navPrefixMatches(committed, candidate, newLen)) return TransitionPlan.SNAP_NONE;
-            AlienViewBackend.PresentationEntry departing = committed.get(newLen);
-            if (departing.presKind != AmProtocol.PRES_NAV
-                    || (departingTransitionProp != STYLE_FADE && departingTransitionProp != STYLE_SLIDE)) {
-                return TransitionPlan.SNAP_NONE;
-            }
-            long dest = (newLen > 0) ? candidate.get(newLen - 1).rootNodeId : mainRootId;
-            return new TransitionPlan(Kind.POP, departingTransitionProp, departing.rootNodeId, dest);
-        }
-        return TransitionPlan.SNAP_NONE;
+        long k = AlienJniBridge.leafCall(AlienJniBridge.LEAF_NAV, p, 0, p.length, out, null, oldLen, mainRootId,
+            enteringTransitionProp, departingTransitionProp, 0L, 0L);
+        return (k != 1L && k != 2L) ? TransitionPlan.SNAP_NONE
+            : new TransitionPlan((k == 1L) ? Kind.PUSH : Kind.POP, (int) out[0], out[1], out[2]);
     }
 
     public static boolean isNavPopStillValid(List<AlienViewBackend.PresentationEntry> committed,

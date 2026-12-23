@@ -233,9 +233,11 @@ public final class AlienJniBridge {
     static final int LEAF_PROP_OK = 0, LEAF_PROP_DEFAULT = 1, LEAF_SAT_ADD = 2, LEAF_SAT_SUB = 3;
     static final int LEAF_LAZY_SPAN = 4, LEAF_LAZY_ROWS = 5, LEAF_LAZY_BASE = 6, LEAF_LAZY_COVERED = 7;
     static final int LEAF_MEASURE = 8, LEAF_SWIPE_DIR = 9, LEAF_SWIPE_OK = 10, LEAF_REFRESH_OK = 11;
-    static final int LEAF_ADMIT = 12, LEAF_PX_Q4 = 13, LEAF_IME = 14;
+    static final int LEAF_ADMIT = 12, LEAF_PX_Q4 = 13, LEAF_IME = 14, LEAF_IMG_SIDE = 15, LEAF_IMG_SRC_OK = 16;
+    static final int LEAF_LAZY_CHECK = 17, LEAF_A11Y = 18;
     static final int LEAF_UTF8 = 0, LEAF_AMEF = 1, LEAF_AMBP = 2, LEAF_GESTURE = 3, LEAF_AMMQ = 4;
-    static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8;
+    static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8, LEAF_IMG = 9;
+    static final int LEAF_DRAW_RECT = 10, LEAF_NAV = 11;
 
     private static native long nativeLeafScalar(int op, long a, long b, long c, long d, long e, long f, long g);
     private static native long nativeLeafCall(int op, Object a, int aOff, int aLen, Object b, Object c,

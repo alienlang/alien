@@ -10,6 +10,7 @@ public final class AlienAccessibility {
     public static final int A11Y_TRAIT_VALID_MASK = A11Y_TRAIT_HEADING | A11Y_TRAIT_SELECTED | A11Y_TRAIT_HIDDEN;
 
     public enum Role { NATURAL, BUTTON, IMAGE, HEADER, LINK, TEXT, PROGRESS }
+    private static final Role[] ROLES = Role.values();
 
     public static final class Semantics {
         public final String name;
@@ -42,18 +43,13 @@ public final class AlienAccessibility {
         return role == Role.NATURAL || (viewKind != AmProtocol.VIEW_TEXT_FIELD && viewKind != AmProtocol.VIEW_TOGGLE);
     }
 
+    /** Role / trait / kind resolution runs in am_and_s_a11y (role | heading 16 | selected 32 | hidden 64 | name 128) */
     public static Semantics resolve(int viewKind, String label, String roleStr, int traitMask, boolean enabled) {
         Role role = parseRole(roleStr);
-        if (role == null || !isValidTraitMask(traitMask)) {
-            return new Semantics(null, Role.NATURAL, false, false, false, enabled);
-        }
-        if (!isRoleAllowedForKind(viewKind, role)) role = Role.NATURAL;
-        if ((traitMask & A11Y_TRAIT_HIDDEN) != 0) {
-            return new Semantics(null, Role.NATURAL, false, false, true, enabled);
-        }
-        boolean heading = (traitMask & A11Y_TRAIT_HEADING) != 0 || role == Role.HEADER;
-        boolean selected = (traitMask & A11Y_TRAIT_SELECTED) != 0;
-        return new Semantics((label == null || label.isEmpty()) ? null : label, role, heading, selected, false, enabled);
+        int r = (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_A11Y, viewKind, (role == null) ? -1 : role.ordinal(),
+            traitMask, 0L, 0L, 0L, 0L);
+        return new Semantics(((r & 128) == 0 || label == null || label.isEmpty()) ? null : label, ROLES[r & 15],
+            (r & 16) != 0, (r & 32) != 0, (r & 64) != 0, enabled);
     }
 
     public static String androidClassNameFor(Role role) {
