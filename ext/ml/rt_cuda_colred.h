@@ -52,6 +52,10 @@
 #ifndef ALIEN_ML_RT_CUDA_COLRED_H
 #define ALIEN_ML_RT_CUDA_COLRED_H
 
+#ifndef ALIEN_ML_HAVE_C9A_LEAVES
+#error "rt_cuda_colred.h requires ALIEN_ML_HAVE_C9A_LEAVES and rt_c9a_cuda_leaves.o"
+#endif
+
 /* One kernel per (input, accumulator, output) type triple. Parameters (all u64): in, out, alen,
  * inner, rows per block, src, salen, mode. Block (32, 8, 1); grid (ceil(inner / 32), split,
  * outer). Block (bx, by, bz) sums rows [by * rpb, min(alen, (by + 1) * rpb)) of columns
@@ -94,9 +98,6 @@ enum {
     RT_COLRED_NEG_ZERO = 8
 };
 
-/* The emitter's fixed PTX headers (lib/ml/ptx_emit.aln emit-ptx); the kernel body after one of
- * them is identical for both targets, so the trusted digests below cover every emitted variant. */
-
 /* The generated sum kernels (unchecked, then checked with the extra error-flag parameter): entry
  * name, PTX parameter count, block x, family tag and SHA-256 of the PTX after the header.
  * tests/ml/m13_cr5_cgraph_colred_test.aln regenerates every variant and fails when a digest is
@@ -111,38 +112,33 @@ typedef struct {
 
 static const RtColredTrusted RT_COLRED_TRUSTED[] = {
     {"cuda_op_reduce_sum_f32", 7, 64, RT_COLRED_AXIS | RT_COLRED_ACC64,
-     "d964d6af34df8cfa593629d8b53cdbdcd9d5b8fccedfdb21b0668a485c014828"},
+     "c57c074ce9e0a4b74aac3cec5ac37005b55f3670431d5a1c2e0f1ee2e855f22e"},
     {"cuda_op_reduce_sum_f64", 7, 64, RT_COLRED_AXIS | RT_COLRED_F64,
-     "994de65e4e60ac10a0a3d4b4bc438f8347d235cc6c16b164f3f55336d339d0d9"},
+     "d504317c10c648f3d6baa28367e82194e971e379de6a60671a76e12a982fddf5"},
     {"cuda_op_reduce_warp_sum_f32", 7, 32, RT_COLRED_WARP,
-     "ae4f9fe3a0f73da3672e9eae595b6de08140d44a88c672809aa680ac4997f5b9"},
+     "0a690576e70f3533fea68cdbe889b87f35ed21870937af5139556bf411332162"},
     {"cuda_op_reduce_warp_sum_f64", 7, 32, RT_COLRED_WARP | RT_COLRED_F64,
-     "e65837797633abdc24c161f23c9b3389af53fa20ce82f034150eecc6f7eb0485"},
+     "dfeab37400b8316d48990654fc684940971ad20e459f47c7baa9aafc38ec1ded"},
     {"cuda_op_reduce_blk_sum_f32", 7, 128, RT_COLRED_BLK,
-     "df191c7caffb3c0f4fafc026f91795ba6b0b2dcac5ceb2d03da5696f43b1d358"},
+     "627f0a3d871b9322d10c29ac4fae0d9aa5ebf0227a95c71b584b7f644e74b04a"},
     {"cuda_op_reduce_blk_sum_f64", 7, 128, RT_COLRED_BLK | RT_COLRED_F64,
-     "296aab76fdc267404fac4641d32377eee139e2514de58a55f16ef84684500f40"},
+     "4a06f39453cd4ccccd0901c6083ebc02ccc3f06febf0b3b435fe49e3ec19f851"},
     {"cuda_op_reduce_sum_f32", 8, 64, RT_COLRED_AXIS | RT_COLRED_ACC64,
-     "1c9cecad7e4f7e291ae8a66cb509a5423f35603cc6cf47bbccb3e7f860a1fc3e"},
+     "3e12410a64e71eb52cb14aa8ecb75f478c880b4f5b3dc00a842636945964a49e"},
     {"cuda_op_reduce_sum_f64", 8, 64, RT_COLRED_AXIS | RT_COLRED_F64,
-     "b2fb0adc17bbc2456726a4ed2fe7fdd2552d4ac755cb8f17cf6e8054e95ca7b4"},
+     "e89b186cae912eb491cac40abbdb9feffce91cdc693ea385a2c6f041113a5846"},
     {"cuda_op_reduce_warp_sum_f32", 8, 32, RT_COLRED_WARP,
-     "361328660c310585e9885761d1788d534d36f41a0aef3b9c4e340488bc627693"},
+     "00fb9d48808c84fb7cb5ed3b9cfcbede1e2ea613b4143ba3cf9d481c94efd9c6"},
     {"cuda_op_reduce_warp_sum_f64", 8, 32, RT_COLRED_WARP | RT_COLRED_F64,
-     "f892f40526c97f904b2637b47e48b2e58bddf83628b9fa442025a0c741a6ae37"},
+     "49f4e695e6f105005939108b974ea19a057bab39278fccec1ae92a52e1a71f33"},
     {"cuda_op_reduce_blk_sum_f32", 8, 128, RT_COLRED_BLK,
-     "10a331dae0c23888244c43b3c36a44873013cb7ce09432f643a60a4b776c1c6d"},
+     "953ab6f8779d9f91391ece7e853afa532e6076960a3b5cafb72bb0aa76c25362"},
     {"cuda_op_reduce_blk_sum_f64", 8, 128, RT_COLRED_BLK | RT_COLRED_F64,
-     "cd4e92cc481a218e08c21f776c8e3c5de6443142846ccf5000b9dc9e99aef776"},
+     "03bfe00fc76e188aa7d55e7d790e73e473f7656d4cb71577c3ff137fa891dac4"},
 };
 
 #ifndef RT_CUDA_COLRED_PTX_ONLY
 
-/* The split heuristic aims for this many blocks in flight (a few per SM on Ampere through
- * Blackwell) while giving every block at least RT_COLRED_MIN_ROWS rows (8 per thread). */
-#define RT_COLRED_TARGET_BLOCKS 512u
-#define RT_COLRED_MIN_ROWS 64u
-#define RT_COLRED_MAX_OUTER 65535
 /* Shorter axes stay on the generated kernel: it finishes in a few dependent loads per thread,
  * while the tiled kernel adds a block barrier and a 256-thread tile per 32 columns. A100 sweep of
  * f32 [alen, 1024] (bench_cr5_cgraph_colred.aln marginal graph-replay cost, generated -> tiled):
@@ -159,70 +155,35 @@ static const RtColredTrusted RT_COLRED_TRUSTED[] = {
 
 static void rt_cgraph_mark_failed(RtState *st); /* rt_cuda_graph.h */
 
-/* Launch geometry of one reduction; part_elems is the partial buffer size (0 for one pass). */
+/* Launch geometry of one reduction; need is the partial buffer size in bytes (0 for one pass). */
 typedef struct {
-    uint32_t gx, split, gz;
-    uint64_t rpb;
-    uint64_t part_elems;
+    uint64_t gx, split, gz, rpb, need, mode, k1, kp, k2, partial_mode;
 } RtColredGeom;
-
-/* Smallest r with r * r >= x (x < 2^62), by bisection: no floating point in the geometry. */
-static uint64_t rt_colred_isqrt_ceil(uint64_t x) {
-    uint64_t lo = 0, hi = 1u << 31;
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2u;
-        if (mid * mid >= x) hi = mid; else lo = mid + 1u;
-    }
-    return lo;
-}
-
-/* Pure shape -> geometry map, so every run of one shape sums in the same order. Returns false
- * for shapes the grid cannot express (outer > 65535 or more than 2^31 - 1 column tiles).
- * split <= ceil(sqrt(alen)) balances the dependent load rounds of the two passes (rows per
- * thread in pass 1 against partials per thread in pass 2), which bounds latency for tall,
- * narrow matrices such as [16648, 64]. */
-static bool rt_colred_geom(int64_t outer, int64_t alen, int64_t inner, RtColredGeom *g) {
-    if (outer < 1 || outer > RT_COLRED_MAX_OUTER || alen < 0 || inner < 1) return false;
-    uint64_t gx = ((uint64_t)inner + 31u) / 32u;
-    if (gx > 0x7fffffffULL) return false;
-    uint64_t tiles = gx * (uint64_t)outer;
-    uint64_t split = tiles >= RT_COLRED_TARGET_BLOCKS ? 1u : (RT_COLRED_TARGET_BLOCKS + tiles - 1u) / tiles;
-    uint64_t max_split = ((uint64_t)alen + RT_COLRED_MIN_ROWS - 1u) / RT_COLRED_MIN_ROWS;
-    uint64_t root = rt_colred_isqrt_ceil((uint64_t)alen);
-    if (max_split > root) max_split = root;
-    if (max_split < 1u) max_split = 1u;
-    if (split > max_split) split = max_split;
-    uint64_t rpb = alen > 0 ? ((uint64_t)alen + split - 1u) / split : 1u;
-    split = alen > 0 ? ((uint64_t)alen + rpb - 1u) / rpb : 1u;
-    g->gx = (uint32_t)gx;
-    g->split = (uint32_t)split;
-    g->gz = (uint32_t)outer;
-    g->rpb = rpb;
-    /* split > 1 implies tiles < 512, so outer * inner < 16384 and this cannot overflow. */
-    g->part_elems = split > 1u ? split * (uint64_t)outer * (uint64_t)inner : 0u;
-    return true;
-}
-
-/* Bytes of one partial sum: the accumulator type of the family (f64 for ACC64 f32 kernels). */
-static size_t rt_colred_part_es(unsigned char tag) {
-    return (tag & (RT_COLRED_F64 | RT_COLRED_ACC64)) ? 8u : 4u;
-}
+_Static_assert(sizeof(RtColredGeom) == 80 && offsetof(RtColredGeom, gx) == 0 && offsetof(RtColredGeom, split) == 8 &&
+               offsetof(RtColredGeom, gz) == 16 && offsetof(RtColredGeom, rpb) == 24 && offsetof(RtColredGeom, need) == 32 &&
+               offsetof(RtColredGeom, mode) == 40 && offsetof(RtColredGeom, k1) == 48 && offsetof(RtColredGeom, kp) == 56 &&
+               offsetof(RtColredGeom, k2) == 64 && offsetof(RtColredGeom, partial_mode) == 72, "colred plan ABI");
+_Static_assert(sizeof(AlienArg) == 32 && offsetof(AlienArg, kind) == 0 && offsetof(AlienArg, dtype) == 4 &&
+               offsetof(AlienArg, ptr) == 8 && offsetof(AlienArg, len) == 16 && offsetof(AlienArg, val.i64) == 24,
+               "colred argument ABI");
+_Static_assert(RT_COLRED_AXIS == 1 && RT_COLRED_WARP == 2 && RT_COLRED_BLK == 3 && RT_COLRED_F64 == 4 &&
+               RT_COLRED_ACC64 == 8 && RT_COLRED_FN_F32 == 0 && RT_COLRED_FN_F64 == 1 && RT_COLRED_FN_W == 2 &&
+               RT_COLRED_FN_W1 == 3 && RT_COLRED_FN_W2 == 4 && RT_COLRED_NFN == 5 && RT_COLRED_FIX_SERIAL == 1 &&
+               RT_COLRED_FIX_TREE32 == 2 && RT_COLRED_FIX_TREE128 == 3 && RT_COLRED_FIX_TREE128W == 4 &&
+               RT_COLRED_NEG_ZERO == 8 && RT_COLRED_CU_OOM == 2, "colred family, kernel and mode ABI");
+extern int64_t c9a_colred(int64_t, int64_t, int64_t, int64_t, void *, int64_t);
+extern int64_t c9a_route(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const void *, int64_t,
+                         int64_t, int64_t, int64_t, int64_t, void *, int64_t);
+extern int64_t c9a_match(const void *, int64_t, const void *, int64_t, int64_t);
+extern int64_t c9a_candidate(const void *, int64_t, const void *, int64_t, int64_t, int64_t, int64_t,
+                             int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c9a_workspace(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c9a_failure(int64_t, int64_t);
 
 /* Partial-buffer bytes a reduction of this shape and family needs (0: single pass or unsupported). */
 static size_t rt_colred_scratch_bytes(int64_t outer, int64_t alen, int64_t inner, unsigned char tag) {
-    RtColredGeom g;
-    if (!rt_colred_geom(outer, alen, inner, &g)) return 0;
-    return (size_t)g.part_elems * rt_colred_part_es(tag);
-}
-
-/* The kernel mode reproducing a family's identity and, for non-finite sums, its exact order. */
-static uint64_t rt_colred_mode(unsigned char tag) {
-    switch (tag & 3) {
-        case RT_COLRED_AXIS: return RT_COLRED_FIX_SERIAL;
-        case RT_COLRED_WARP: return RT_COLRED_FIX_TREE32 | RT_COLRED_NEG_ZERO;
-        default:
-            return ((tag & RT_COLRED_F64) ? RT_COLRED_FIX_TREE128 : RT_COLRED_FIX_TREE128W) | RT_COLRED_NEG_ZERO;
-    }
+    RtColredGeom g = {0};
+    return c9a_colred(outer, alen, inner, tag, &g, sizeof(g)) ? g.need : 0;
 }
 
 /* Loads the kernels once, outside any capture (module loads are illegal while capturing). */
@@ -242,7 +203,7 @@ static bool rt_cuda_ensure_colred_mod(RtState *st) {
         }
     }
     st->cu.colred_mod = mod;
-    for (int i = 0; i < RT_COLRED_NFN; ++i) st->cu.fn_colred[i] = fns[i];
+    memcpy(st->cu.fn_colred, fns, sizeof(fns));
     return true;
 #endif
 }
@@ -267,7 +228,7 @@ static void rt_cuda_colred_teardown(RtState *st) {
         else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.colred_mod);
     }
     st->cu.colred_mod = NULL;
-    for (int i = 0; i < RT_COLRED_NFN; ++i) st->cu.fn_colred[i] = NULL;
+    memset(st->cu.fn_colred, 0, sizeof(st->cu.fn_colred));
 }
 
 /* Classifies a freshly loaded PTX kernel: RT_COLRED_TRUSTED's tag when the code is exactly one
@@ -276,29 +237,31 @@ static void rt_cuda_colred_teardown(RtState *st) {
  * declarations. Anything else, or ALIEN_ML_COLRED=0, yields RT_COLRED_NONE. */
 static unsigned char rt_colred_kernel_tag(const uint8_t *code, size_t len, const char *name, int nparams,
                                           uint32_t bx, uint32_t by, uint32_t bz, int naliases) {
-    const char *env = getenv("ALIEN_ML_COLRED");
-    if (!code || !name || (env && strcmp(env, "0") == 0) || naliases != 0 || by != 1u || bz != 1u)
-        return RT_COLRED_NONE;
+    if (!code || !name) return RT_COLRED_NONE;
+    int mode = rt_c9a_mode("ALIEN_ML_COLRED");
     size_t skip = 0;
+    /* After the fixed emit-ptx header the body is identical for both targets,
+     * so the same trusted digest covers every emitted variant. */
     for (size_t i = 0; i < sizeof(RT_COLRED_PTX_HEADERS) / sizeof(RT_COLRED_PTX_HEADERS[0]) && !skip; ++i) {
         if (!RT_COLRED_PTX_HEADERS[i]) continue;
         size_t hl = strlen(RT_COLRED_PTX_HEADERS[i]);
-        if (len >= hl && memcmp(code, RT_COLRED_PTX_HEADERS[i], hl) == 0) skip = hl;
+        if (c9a_match(code, len, RT_COLRED_PTX_HEADERS[i], hl, 1)) skip = hl;
     }
     if (!skip) return RT_COLRED_NONE;
     char hex[65] = {0};
     bool hashed = false;
     for (size_t i = 0; i < sizeof(RT_COLRED_TRUSTED) / sizeof(RT_COLRED_TRUSTED[0]); ++i) {
         const RtColredTrusted *e = &RT_COLRED_TRUSTED[i];
-        if (strcmp(name, e->name) != 0 || nparams != e->nparams || bx != e->bx) continue;
+        if (!c9a_candidate(name, strnlen(name, 64), e->name, strlen(e->name), nparams, e->nparams,
+                           bx, e->bx, by, bz, naliases, mode)) continue;
         if (!hashed) {
-            RtSha256 ctx;
+            RtSha256 ctx = {0};
             rt_sha256_init(&ctx);
             rt_sha256_update(&ctx, code + skip, len - skip);
             rt_sha256_hex(&ctx, hex);
             hashed = true;
         }
-        if (strcmp(hex, e->sha256) == 0) return e->tag;
+        if (c9a_match(hex, 64, e->sha256, strlen(e->sha256), 0)) return e->tag;
     }
     return RT_COLRED_NONE;
 }
@@ -368,16 +331,18 @@ static CUresult rt_colred_partials(RtState *st, size_t need, CUdeviceptr ws, siz
     *part = 0;
     *pooled_alloc = 0;
     *session = false;
-    if (ws && ws_bytes >= need) {
+    int policy = (int)c9a_workspace(ws, ws_bytes, need, st->cu.is_capturing, st->plan_own_capture,
+                                    st->cu.capturing_gid, RT_MAX_CGRAPHS);
+    if (policy == 1) {
         *part = ws;
         return CUDA_SUCCESS;
     }
-    if (!st->cu.is_capturing) {
+    if (policy == 2) {
         CUresult r = rt_colred_session_ws(st, need, part);
         *session = r == CUDA_SUCCESS;
         return r;
     }
-    if (st->plan_own_capture || st->cu.capturing_gid <= 0 || st->cu.capturing_gid >= RT_MAX_CGRAPHS)
+    if (policy != 3)
         return RT_COLRED_CU_OOM;
     return rt_cuda_alloc_dev(st, need, part, pooled_alloc) ? CUDA_SUCCESS : RT_COLRED_CU_OOM;
 }
@@ -389,36 +354,23 @@ static CUresult rt_cuda_colred_sum(RtState *st, unsigned char tag, CUdeviceptr i
                                    CUdeviceptr ws, size_t ws_bytes, bool *submitted) {
     /* One pass, pass 1 (into partials) and pass 2 (partials into out): the same kernel except for
      * ACC64 f32 sums, whose partials are f64 so the whole sum rounds to binary32 only once. */
-    int k1 = (tag & RT_COLRED_F64) ? RT_COLRED_FN_F64 : RT_COLRED_FN_F32, kp = k1, k2 = k1;
-    if (tag & RT_COLRED_ACC64) {
-        k1 = RT_COLRED_FN_W;
-        kp = RT_COLRED_FN_W1;
-        k2 = RT_COLRED_FN_W2;
-    }
-    RtColredGeom g;
+    RtColredGeom g = {0};
     *submitted = false;
-    if (!st->cu.fn_colred[k1] || !st->cu.fn_colred[kp] || !st->cu.fn_colred[k2] ||
-        !rt_colred_geom(outer, alen, inner, &g))
-        return RT_COLRED_CU_INVALID;
-    uint64_t mode = rt_colred_mode(tag), ua = (uint64_t)alen, ui = (uint64_t)inner;
-    size_t need = (size_t)g.part_elems * rt_colred_part_es(tag);
+    if (!c9a_colred(outer, alen, inner, tag, &g, sizeof(g)) || !st->cu.fn_colred[g.k1] ||
+        !st->cu.fn_colred[g.kp] || !st->cu.fn_colred[g.k2]) return RT_COLRED_CU_INVALID;
+    size_t need = g.need;
     CUdeviceptr part = 0;
     size_t pooled_alloc = 0;
     bool session = false;
     CUresult r = need > 0 ? rt_colred_partials(st, need, ws, ws_bytes, &part, &pooled_alloc, &session)
                           : CUDA_SUCCESS;
     if (r != CUDA_SUCCESS) return r;
-    if (need == 0) {
-        r = rt_colred_launch1(st, st->cu.fn_colred[k1], in, out, ua, ui, g.rpb, in, ua, mode, g.gx, 1u, g.gz);
-        *submitted = r == CUDA_SUCCESS;
-    } else {
-        r = rt_colred_launch1(st, st->cu.fn_colred[kp], in, part, ua, ui, g.rpb, in, ua, mode & RT_COLRED_NEG_ZERO,
-                              g.gx, g.split, g.gz);
-        *submitted = r == CUDA_SUCCESS;
-        if (r == CUDA_SUCCESS)
-            r = rt_colred_launch1(st, st->cu.fn_colred[k2], part, out, (uint64_t)g.split, ui, (uint64_t)g.split,
-                                  in, ua, mode, g.gx, 1u, g.gz);
-    }
+    r = rt_colred_launch1(st, st->cu.fn_colred[need ? g.kp : g.k1], in, need ? part : out, alen, inner,
+                          g.rpb, in, alen, need ? g.partial_mode : g.mode, g.gx, g.split, g.gz);
+    *submitted = r == CUDA_SUCCESS;
+    if (need && *submitted)
+        r = rt_colred_launch1(st, st->cu.fn_colred[g.k2], part, out, g.split, inner, g.split,
+                              in, alen, g.mode, g.gx, 1, g.gz);
     if (session && *submitted) {
         CUresult q = rt_colred_session_retire(st);
         if (r == CUDA_SUCCESS) r = q;
@@ -437,26 +389,13 @@ static bool rt_colred_try_route(const RtKernel *k, uint32_t gx, uint32_t gy, uin
                                 const AlienArg *args, RtSlot *const *slots, int64_t dims[3],
                                 CUdeviceptr *in, CUdeviceptr *out) {
     if (!k->colred || nargs != 5 || !args || !slots || !slots[0] || !slots[1]) return false;
-    int fam = k->colred & 3, dt = (k->colred & RT_COLRED_F64) ? 1 : 0;
-    if (args[0].kind != 1 || args[1].kind != 2 || args[0].dtype != dt || args[1].dtype != dt) return false;
-    for (int i = 2; i < 5; ++i) {
-        if (args[i].kind != 0 || args[i].dtype != 4) return false;
-        dims[i - 2] = args[i].val.i64;
-    }
-    int64_t outer = dims[0], alen = dims[1], inner = dims[2], oa = 0, total = 0, outs = 0;
-    if (outer < 1 || outer > RT_COLRED_MAX_OUTER || alen < RT_COLRED_MIN_ROUTE_ALEN || inner < 2 ||
-        (inner < 32 && alen < 64) ||
-        __builtin_mul_overflow(outer, alen, &oa) || __builtin_mul_overflow(oa, inner, &total) ||
-        __builtin_mul_overflow(outer, inner, &outs) ||
-        args[0].len < total || args[1].len < outs || slots[0]->numel < total || slots[1]->numel < outs)
-        return false;
-    uint64_t cover = fam == RT_COLRED_AXIS ? (uint64_t)gx * (uint64_t)k->bx : (uint64_t)gx;
-    if (gy != 1u || gz != 1u || cover < (uint64_t)outs) return false;
     /* The warp and block kernels store nothing for shorter axes (and their fixup needs every lane). */
-    if ((fam == RT_COLRED_WARP && alen < 32) || (fam == RT_COLRED_BLK && alen < 128)) return false;
+    if (!c9a_route(k->colred, gx, gy, gz, k->bx, RT_COLRED_MIN_ROUTE_ALEN, args, 5 * sizeof(*args),
+                   slots[0]->numel, slots[1]->numel, slots[0]->dev_ptr, slots[1]->dev_ptr, dims, 3 * sizeof(*dims)))
+        return false;
     *in = slots[0]->dev_ptr;
     *out = slots[1]->dev_ptr;
-    return *in != 0 && *out != 0 && *in != *out;
+    return true;
 }
 
 /* rt_kernel_launch hook: returns true when the launch was rerouted (its outcome in *ok, with
@@ -467,7 +406,7 @@ static bool rt_colred_kernel_hook(RtState *st, const RtKernel *k, uint32_t gx, u
                                   bool checked, bool sync_after, int nargs, const AlienArg *args,
                                   RtSlot *const *slots, bool *submitted, bool *ok,
                                   char *errcode, char *errbuf, size_t errsz) {
-    int64_t dims[3];
+    int64_t dims[3] = {0};
     CUdeviceptr in = 0, out = 0;
     if (!rt_colred_try_route(k, gx, gy, gz, nargs, args, slots, dims, &in, &out)) return false;
     if (!rt_cuda_ensure_colred_mod(st)) return false;
@@ -482,9 +421,8 @@ static bool rt_colred_kernel_hook(RtState *st, const RtKernel *k, uint32_t gx, u
     if (r != CUDA_SUCCESS) rt_cgraph_mark_failed(st);
     *ok = (r == CUDA_SUCCESS && !st->poisoned);
     if (!*ok) {
-        if (errcode)
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : r == RT_COLRED_CU_OOM ? "ERR_OOM" : "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA column reduction launch/sync failed: %d", r);
+        int id = (int)c9a_failure(st->poisoned, r);
+        rt_c9a_error(id, NULL, r, errcode, errbuf, errsz);
     }
     return true;
 }

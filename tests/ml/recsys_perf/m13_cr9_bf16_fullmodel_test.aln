@@ -70,7 +70,7 @@
          (_e (check "emit cuda-cast PTX overlay" (not (null ptx-dir))))
          (src (sh/path-join dir "cast.c"))
          (bin (sh/path-join dir "cast"))
-         (_w (sh/write-atomic src (cat "#define RT_CUDA_CAST_PTX_ONLY 1\n#include <stdio.h>\n#include \"rt_cuda_cast.h\"\n"
+         (_w (sh/write-atomic src (cat "#define ALIEN_ML_HAVE_C9A_LEAVES 1\n#define RT_CUDA_CAST_PTX_ONLY 1\n#include <stdio.h>\n#include \"rt_cuda_cast.h\"\n"
                                        "int main(void) { fputs(RT_CUDA_CAST_PTX, stdout); return 0; }\n")
                               384))
          (b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror")

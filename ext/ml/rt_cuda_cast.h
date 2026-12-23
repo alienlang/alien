@@ -1,6 +1,10 @@
 #ifndef ALIEN_ML_RT_CUDA_CAST_H
 #define ALIEN_ML_RT_CUDA_CAST_H
 
+#ifndef ALIEN_ML_HAVE_C9A_LEAVES
+#error "rt_cuda_cast.h requires ALIEN_ML_HAVE_C9A_LEAVES and rt_c9a_cuda_leaves.o"
+#endif
+
 /* CR9-W1: first-class CUDA CAST between f32, bf16 and f16.
  *
  * Six grid-stride PTX 7.0 kernels convert 8 elements per thread iteration with 128-bit accesses on
@@ -32,15 +36,8 @@ static const char RT_CUDA_CAST_PTX[] = "";
 #ifndef RT_CUDA_CAST_PTX_ONLY
 
 /* Kernel index of a (src, dst) pair, in RT_CUDA_CAST_FN_NAMES order, or -1 when not a 16-bit float pair. */
-static int rt_cuda_cast_fn_index(RtDtype src, RtDtype dst) {
-    if (src == DT_F32 && dst == DT_BF16) return 0;
-    if (src == DT_F32 && dst == DT_F16) return 1;
-    if (src == DT_BF16 && dst == DT_F32) return 2;
-    if (src == DT_F16 && dst == DT_F32) return 3;
-    if (src == DT_BF16 && dst == DT_F16) return 4;
-    if (src == DT_F16 && dst == DT_BF16) return 5;
-    return -1;
-}
+extern int64_t c9a_cast(int64_t, int64_t, int64_t, int64_t, int64_t, void *, int64_t);
+extern int64_t c9a_cache(const void *, int64_t, int64_t, int64_t, int64_t);
 
 static const char *const RT_CUDA_CAST_FN_NAMES[RT_CUDA_CAST_NFN] = {
     "alien_cr9_cast_f32_bf16", "alien_cr9_cast_f32_f16", "alien_cr9_cast_bf16_f32",
@@ -57,27 +54,28 @@ typedef struct RtCudaCastEnt {
 } RtCudaCastEnt;
 
 #define RT_CUDA_CAST_ENTS 64
+_Static_assert(sizeof(RtCudaCastEnt) == 72 && RT_CUDA_CAST_ENTS == 64 && RT_CUDA_CAST_NFN == 6 &&
+               offsetof(RtCudaCastEnt, st) == 0 && offsetof(RtCudaCastEnt, ctx) == 8 &&
+               offsetof(RtCudaCastEnt, mod) == 16 && offsetof(RtCudaCastEnt, fn) == 24, "cast cache ABI");
 static RtCudaCastEnt g_rt_cuda_cast[RT_CUDA_CAST_ENTS];
 static pthread_mutex_t g_rt_cuda_cast_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ALIEN_ML_CUDA_CAST=0 keeps the legacy half-module kernels (canonical-NaN cvt) for A/B checks. */
 static bool rt_cuda_cast_enabled(void) {
-    const char *e = getenv("ALIEN_ML_CUDA_CAST");
-    return !(e && e[0] == '0' && !e[1]);
+    return rt_c9a_mode("ALIEN_ML_CUDA_CAST") != 0;
+}
+
+static int rt_cast_entry(const RtState *st, int op) {
+    return (int)c9a_cache(g_rt_cuda_cast, sizeof(g_rt_cuda_cast), (uintptr_t)st, (uintptr_t)st->cu.ctx, op);
 }
 
 /* Copies st's functions for its current context; false when its module is not loaded. */
 static bool rt_cuda_cast_lookup(const RtState *st, CUfunction *out) {
-    bool ok = false;
     pthread_mutex_lock(&g_rt_cuda_cast_mu);
-    for (int i = 0; i < RT_CUDA_CAST_ENTS && !ok; ++i) {
-        if (g_rt_cuda_cast[i].st == st && g_rt_cuda_cast[i].mod && g_rt_cuda_cast[i].ctx == st->cu.ctx) {
-            memcpy(out, g_rt_cuda_cast[i].fn, sizeof(g_rt_cuda_cast[i].fn));
-            ok = true;
-        }
-    }
+    int i = rt_cast_entry(st, 0);
+    if (i >= 0) memcpy(out, g_rt_cuda_cast[i].fn, sizeof(g_rt_cuda_cast[i].fn));
     pthread_mutex_unlock(&g_rt_cuda_cast_mu);
-    return ok;
+    return i >= 0;
 }
 
 /* Loads the cast module for st outside any capture (at CUDA init and on demand). Returns false
@@ -91,8 +89,7 @@ static bool rt_cuda_cast_ensure(RtState *st) {
         return false;
     CUmodule mod = NULL;
     if (st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_CAST_PTX, 0, NULL, NULL) != CUDA_SUCCESS || !mod) return false;
-    RtCudaCastEnt ent;
-    memset(&ent, 0, sizeof(ent));
+    RtCudaCastEnt ent = {0};
     ent.st = st;
     ent.ctx = st->cu.ctx;
     ent.mod = mod;
@@ -102,16 +99,11 @@ static bool rt_cuda_cast_ensure(RtState *st) {
             return false;
         }
     }
-    int hit = -1;
-    bool dup = false;
     pthread_mutex_lock(&g_rt_cuda_cast_mu);
     /* A same-session entry left by an earlier context: that module died with its context. */
-    for (int i = 0; i < RT_CUDA_CAST_ENTS && hit < 0; ++i)
-        if (g_rt_cuda_cast[i].st == st) hit = i;
+    int hit = rt_cast_entry(st, 1);
     /* A concurrent ensure already installed a live module for this context: keep it, drop ours. */
-    dup = hit >= 0 && g_rt_cuda_cast[hit].mod && g_rt_cuda_cast[hit].ctx == st->cu.ctx;
-    for (int i = 0; i < RT_CUDA_CAST_ENTS && hit < 0; ++i)
-        if (!g_rt_cuda_cast[i].st) hit = i;
+    bool dup = hit >= RT_CUDA_CAST_ENTS;
     if (hit >= 0 && !dup) g_rt_cuda_cast[hit] = ent;
     pthread_mutex_unlock(&g_rt_cuda_cast_mu);
     if (hit < 0 || dup) st->cu.cuModuleUnload(mod);
@@ -122,11 +114,10 @@ static bool rt_cuda_cast_ensure(RtState *st) {
 static void rt_cuda_cast_unbind(RtState *st) {
     CUmodule mod = NULL;
     pthread_mutex_lock(&g_rt_cuda_cast_mu);
-    for (int i = 0; i < RT_CUDA_CAST_ENTS; ++i) {
-        if (g_rt_cuda_cast[i].st == st) {
-            if (g_rt_cuda_cast[i].ctx == st->cu.ctx) mod = g_rt_cuda_cast[i].mod;
-            memset(&g_rt_cuda_cast[i], 0, sizeof(g_rt_cuda_cast[i]));
-        }
+    int i = rt_cast_entry(st, 2);
+    if (i >= 0) {
+        if (g_rt_cuda_cast[i].ctx == st->cu.ctx) mod = g_rt_cuda_cast[i].mod;
+        memset(&g_rt_cuda_cast[i], 0, sizeof(g_rt_cuda_cast[i]));
     }
     pthread_mutex_unlock(&g_rt_cuda_cast_mu);
     if (mod) {
@@ -144,24 +135,15 @@ static void rt_cuda_cast_unbind(RtState *st) {
  * (the caller keeps its fallback), -1 on a launch failure (errcode / errbuf set). */
 static int rt_cuda_cast_launch(RtState *st, RtDtype src, RtDtype dst, CUdeviceptr in_p, CUdeviceptr out_p,
                                uint64_t n, char *errcode, char *errbuf, size_t errsz) {
-    int k = rt_cuda_cast_fn_index(src, dst);
+    uint64_t plan[3] = {0};
+    int k = (int)c9a_cast(src, dst, in_p, out_p, n, plan, sizeof(plan));
     CUfunction fns[RT_CUDA_CAST_NFN];
     if (k < 0 || !rt_cuda_cast_enabled()) return 0;
     if (!rt_cuda_cast_lookup(st, fns) && (!rt_cuda_cast_ensure(st) || !rt_cuda_cast_lookup(st, fns))) return 0;
     if (n == 0) return 1;
-    bool aligned = ((in_p | out_p) & (CUdeviceptr)15) == 0;
-    uint64_t nvec = aligned ? (n >> 3) : 0;
-    uint64_t rest = n - (nvec << 3);
-    uint64_t work = nvec > rest ? nvec : rest;
-    unsigned int bx = 256u;
-    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
-    void *params[4] = { &in_p, &out_p, &nvec, &n };
-    CUresult r = st->cu.cuLaunchKernel(fns[k], gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA cast launch failed: %d", (int)r);
-        return -1;
-    }
+    void *params[4] = { &in_p, &out_p, &plan[0], &n };
+    CUresult r = st->cu.cuLaunchKernel(fns[k], plan[1], 1, 1, plan[2], 1, 1, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) return rt_c9a_error(33, NULL, r, errcode, errbuf, errsz);
     st->cuda_launches++;
     return 1;
 }

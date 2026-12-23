@@ -1,0 +1,431 @@
+;;; CUDA host policy. Integer-only Typed Alien-S; all device addresses are opaque u64 bits.
+;;; The driver owns handles, capture, locks, events, allocation and module lifetimes.
+(def xa-c9a-src ()
+  '(
+    ;; 0/1/auto, with -1 denoting unset or unrecognized.
+    (def c9a_mode ((s (slice u8))) -> i64
+      (if (slice-null? s) (return -1))
+      ;; 0
+      (if (and (= (len s) 1) (= (at s 0) 0x30)) (return 0))
+      ;; 1
+      (if (and (= (len s) 1) (= (at s 0) 0x31)) (return 1))
+      ;; auto
+      (return (if (and (= (len s) 4) (= (load-u32 s 0) 0x6f747561)) 2 -1)))
+
+    ;; Positive int32 dimensions bound every two-axis product below 2^62.
+    (def- dim ((x i64)) -> i64
+      (return (if (and (> x 0) (<= x 2147483647)) 1 0)))
+
+    (def c9a_ceil ((n i64) (d i64)) -> i64
+      (if (or (<= n 0) (<= d 0)) (return 0))
+      (return (+ 1 (/ (- n 1) d))))
+
+    ;; Cast cache: operation 0 lookup, 1 install, 2 remove. A duplicate install
+    ;; returns count + index. A stale context still reserves its session slot.
+    (def c9a_cache ((entries (slice u8)) (st i64) (ctx i64) (op i64)) -> i64
+      (if (or (slice-null? entries) (!= (len entries) 4608) (= st 0) (< op 0) (> op 2)) (return -1))
+      (let ((i i64 0) (free i64 -1))
+        (while (< i 64)
+          (let* ((p i64 (* i 72)) (owner i64 (load-u64 entries p)))
+            (if (= owner st)
+              (progn
+                (if (= op 2) (return i))
+                (if (and (= (load-u64 entries (+ p 8)) ctx) (!= (load-u64 entries (+ p 16)) 0))
+                  (return (if (= op 1) (+ 64 i) i)))
+                (if (= op 1) (return i))))
+            (if (and (= free -1) (= owner 0)) (set! free i)))
+          (set! i (+ i 1)))
+        (return (if (= op 1) free -1))))
+
+    ;; Return the function index; plan holds nvec and the capped 256-thread grid.
+    (def c9a_cast ((src i64) (dst i64) (a i64) (b i64) (n i64) (plan (slice u8 mut))) -> i64
+      (if (or (slice-null? plan) (< (len plan) 24)) (return -1))
+      (let ((idx i64 -1) (v i64 0) (work i64 n))
+        (if (= src 0) (set! idx (if (= dst 8) 0 (if (= dst 7) 1 -1))))
+        (if (= src 8) (set! idx (if (= dst 0) 2 (if (= dst 7) 4 -1))))
+        (if (= src 7) (set! idx (if (= dst 0) 3 (if (= dst 8) 5 -1))))
+        (if (< idx 0) (return -1))
+        (if (= (bit-and (bit-or a b) 15) 0)
+          (progn (set! v (shr n 3)) (set! work (bit-and n 7)) (if (> v work) (set! work v))))
+        (put-u64! plan 0 v)
+        (put-u64! plan 8 (if (u> work 33554432) 131072 (if (= work 0) 1 (call-leaf c9a_ceil work 256))))
+        (put-u64! plan 16 256)
+        (return idx)))
+
+    ;; RtSymLaunch, after the function pointer. Return the driver function slot.
+    (def c9a_sym ((dt i64) (m i64) (n i64) (k i64) (ta i64) (tb i64)
+                  (a i64) (b i64) (c i64) (flags i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 48) (= (call-leaf dim m) 0) (= (call-leaf dim n) 0)
+              (= (call-leaf dim k) 0) (> m 4194240) (< a (if (= ta 0) k m)) (< b (if (= tb 0) n k))
+              (< c n) (> a 2147483647) (> b 2147483647) (> c 2147483647) (< flags 0) (> flags 5)
+              (and (!= dt 0) (!= dt 7) (!= dt 8))) (return -1))
+      (put-u32! out 8 (call-leaf c9a_ceil n 64))
+      (put-u32! out 12 (call-leaf c9a_ceil m 64))
+      (put-u32! out 16 (if (= dt 0) 256 128))
+      (put-u32! out 20 (if (= ta 0) a 1))
+      (put-u32! out 24 (if (= ta 0) 1 a))
+      (put-u32! out 28 (if (= tb 0) b 1))
+      (put-u32! out 32 (if (= tb 0) 1 b))
+      (put-u32! out 36 c)
+      (put-u32! out 40 flags)
+      (return (if (= dt 8) 0 (if (= dt 7) 1 2))))
+
+    ;; Snapshot or reset RtSymGemm telemetry. Preserve module pointers, state and load time.
+    (def c9a_stats ((sg (slice u8 mut)) (mode i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len sg) 0) (and (!= (len sg) 0) (or (slice-null? sg) (< (len sg) 96)))) (return 0))
+      (let ((i i64 0))
+        (if (= mode -1)
+          (progn
+            (if (< (len sg) 96) (return 0))
+            (while (< i 6) (put-u64! sg (+ 48 (* i 8)) 0) (set! i (+ i 1)))
+            (return 1)))
+        (if (or (slice-null? out) (< (len out) 72)) (return 0))
+        (put-u64! out 0 mode)
+        (set! i 8)
+        (while (< i 72) (put-u64! out i 0) (set! i (+ i 8)))
+        (if (= (len sg) 0) (return 1))
+        (put-u64! out 8 (sar (shl (load-u32 sg 32) 32) 32))
+        (set! i 0)
+        (while (< i 40) (put-u64! out (+ 16 i) (load-u64 sg (+ 48 i))) (set! i (+ i 8)))
+        (put-u64! out 56 (udiv (load-u64 sg 88) 1000))
+        (put-u64! out 64 (udiv (load-u64 sg 40) 1000))
+        (return 1)))
+
+    ;; Shape alone determines geometry and summation order. Reject outer > 65535
+    ;; or more than 2^31 - 1 column tiles, which the launch grid cannot express.
+    (def c9a_colred ((outer i64) (rows i64) (inner i64) (tag i64) (p (slice u8 mut))) -> i64
+      (if (or (slice-null? p) (< (len p) 80) (< outer 1) (> outer 65535) (< rows 0)
+              (< inner 1) (> inner 68719476704)) (return 0))
+      (let* ((gx i64 (call-leaf c9a_ceil inner 32)) (tiles i64 (* gx outer))
+             ;; Aim for 512 blocks in flight (a few per SM on Ampere through Blackwell)
+             ;; with about 64 rows per block (8 per thread) or more.
+             (split i64 (call-leaf c9a_ceil 512 tiles)) (limit i64 (call-leaf c9a_ceil rows 64))
+             (lo i64 1) (rpb i64 1) (need i64 0) (fam i64 (bit-and tag 3))
+             (dt i64 (if (= (bit-and tag 4) 0) 0 1)) (wide i64 (bit-and tag 8))
+             ;; Reproduce each family's identity and exact non-finite fixup order.
+             (mode i64 (if (= fam 1) 1 (if (= fam 2) 10 (if (= dt 1) 11 12)))))
+        (if (and (> limit 0) (< limit split)) (set! split limit))
+        ;; Integer bisection caps split at ceil(sqrt(rows)), the smallest r with r*r >= rows.
+        ;; Never square more than 512. This balances pass 1 rows per thread against pass 2
+        ;; partials per thread, bounding latency for tall, narrow shapes like [16648, 64].
+        (while (< lo split)
+          (let ((mid i64 (shr (+ lo split) 1)))
+            (if (>= (* mid mid) rows) (set! split mid) (set! lo (+ mid 1)))))
+        (if (> rows 0)
+          (progn (set! rpb (call-leaf c9a_ceil rows split)) (set! split (call-leaf c9a_ceil rows rpb))))
+        ;; Two passes imply tiles < 512, hence outer * inner < 16384 and no overflow.
+        ;; Each partial uses the accumulator width, including f64 for ACC64 f32 kernels.
+        (if (> split 1) (set! need (* (* split (* outer inner)) (if (= (bit-and tag 12) 0) 4 8))))
+        (put-u64! p 0 gx)
+        (put-u64! p 8 split)
+        (put-u64! p 16 outer)
+        (put-u64! p 24 rpb)
+        (put-u64! p 32 need)
+        (put-u64! p 40 mode)
+        (put-u64! p 48 (if (= wide 0) dt 2))
+        (put-u64! p 56 (if (= wide 0) dt 3))
+        (put-u64! p 64 (if (= wide 0) dt 4))
+        (put-u64! p 72 (bit-and mode 8))
+        (return 1)))
+
+    ;; Validate exactly five AlienArg records and independently bound both slot extents.
+    (def c9a_route ((tag i64) (gx i64) (gy i64) (gz i64) (bx i64) (minrows i64)
+                    (a (slice u8)) (ni i64) (no i64) (src i64) (dst i64) (dims (slice u8 mut))) -> i64
+      (if (or (slice-null? a) (< (len a) 160) (slice-null? dims) (< (len dims) 24) (= tag 0)
+              (= src 0) (= dst 0) (= src dst) (!= gy 1) (!= gz 1) (u> gx 4294967295) (u> bx 4294967295)) (return 0))
+      (let* ((dt i64 (bit-and (shr tag 2) 1)) (fam i64 (bit-and tag 3))
+             (o i64 (load-u64 a 88)) (r i64 (load-u64 a 120)) (i i64 (load-u64 a 152)))
+        (if (or (!= (load-u32 a 0) 1) (!= (load-u32 a 32) 2) (!= (load-u32 a 4) dt) (!= (load-u32 a 36) dt)
+                (!= (load-u64 a 64) 17179869184) (!= (load-u64 a 96) 17179869184) (!= (load-u64 a 128) 17179869184)
+                (< o 1) (> o 65535) (< r 0) (< r minrows) (< i 2) (and (< i 32) (< r 64))
+                (and (= fam 2) (< r 32)) (and (= fam 3) (< r 128))) (return 0))
+        (if (> i (/ 9223372036854775807 o)) (return 0))
+        (let ((outs i64 (* o i)))
+          (if (or (< no outs) (< (load-u64 a 48) outs) (> r (/ 9223372036854775807 outs))
+                  (u< (if (= fam 1) (* gx bx) gx) outs)) (return 0))
+          (if (or (< ni (* r outs)) (< (load-u64 a 16) (* r outs))) (return 0)))
+        (put-u64! dims 0 o)
+        (put-u64! dims 8 r)
+        (put-u64! dims 16 i)
+        (return 1)))
+
+    ;; Header and digest comparisons are byte exact. SHA-256 is owned by the runtime.
+    (def c9a_match ((s (slice u8)) (expected (slice u8)) (prefix i64)) -> i64
+      (if (or (slice-null? s) (slice-null? expected) (<= (len expected) 0) (> (len expected) 128)
+              (< (len s) (len expected)) (and (= prefix 0) (!= (len s) (len expected)))) (return 0))
+      (let ((i i64 0))
+        (while (< i (len expected))
+          (if (!= (at s i) (at expected i)) (return 0))
+          (set! i (+ 1 i)))
+        (return 1)))
+
+    ;; Only W4T gates on the parsed architecture. The input is RtState.sm_arch[16].
+    (def c9a_supported ((real i64) (arch (slice u8))) -> i64
+      (if (or (= real 0) (slice-null? arch) (< (len arch) 5) (> (len arch) 15)) (return 0))
+      (if (or (!= (at arch 0) 115) (!= (at arch 1) 109) (!= (at arch 2) 95)) (return 0))
+      (let ((i i64 3) (v i64 0))
+        (while (< i (len arch))
+          (let ((d i64 (- (at arch i) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ 1 i)))
+        (return (if (and (>= v 80) (<= v 2147483647)) 1 0))))
+
+    ;; Unknown = -1. Other negative results are diagnostics. Quant checks device
+    ;; before arity; W4T checks arity first, even on CPU and mock sessions.
+    (def c9a_dispatch ((v (slice u8)) (nt i64) (turbo i64) (supported i64)) -> i64
+      (if (or (slice-null? v) (< (len v) 8) (> (len v) 16)) (return -1))
+      (if (!= turbo 0)
+        (progn
+          ;; W4T_PACK
+          (if (and (= (len v) 8) (= (load-u64 v 0) 0x4b4341505f543457)) (return (if (!= nt 7) -10 (if (= supported 0) -12 9))))
+          ;; W4T_GEMV
+          (if (and (= (len v) 8) (= (load-u64 v 0) 0x564d45475f543457)) (return (if (!= nt 14) -11 (if (= supported 0) -12 10))))
+          (return -1)))
+      (let ((op i64 -1))
+        ;; QUANT_WARMUP
+        (if (and (= (len v) 12) (= (load-u64 v 0) 0x41575f544e415551) (= (load-u32 v 8) 0x50554d52)) (set! op 8))
+        ;; QUANT_PACK_W8
+        (if (and (= (len v) 13) (= (load-u64 v 0) 0x41505f544e415551) (= (load-u32 v 8) 0x575f4b43) (= (at v 12) 0x38)) (set! op 0))
+        ;; QUANT_PACK_W4
+        (if (and (= (len v) 13) (= (load-u64 v 0) 0x41505f544e415551) (= (load-u32 v 8) 0x575f4b43) (= (at v 12) 0x34)) (set! op 1))
+        ;; QUANT_W8A16_GEMV
+        (if (and (= (len v) 16) (= (load-u64 v 0) 0x38575f544e415551) (= (load-u64 v 8) 0x564d45475f363141)) (set! op 2))
+        ;; QUANT_W4A16_GEMV
+        (if (and (= (len v) 16) (= (load-u64 v 0) 0x34575f544e415551) (= (load-u64 v 8) 0x564d45475f363141)) (set! op 3))
+        ;; QUANT_W8A16_GEMM
+        (if (and (= (len v) 16) (= (load-u64 v 0) 0x38575f544e415551) (= (load-u64 v 8) 0x4d4d45475f363141)) (set! op 4))
+        ;; QUANT_W4A16_GEMM
+        (if (and (= (len v) 16) (= (load-u64 v 0) 0x34575f544e415551) (= (load-u64 v 8) 0x4d4d45475f363141)) (set! op 5))
+        (if (= op -1) (return -1))
+        (if (= supported 0) (return -2))
+        (if (= op 8) (return (if (= nt 3) 8 -3)))
+        (if (= op 0) (return (if (= nt 8) 0 -4)))
+        (if (= op 1) (return (if (= nt 11) 1 -5)))
+        (return (if (= (bit-and op 1) 0) (if (= nt 12) op -6) (if (= nt 14) op -7)))))
+
+    ;; Arguments are eleven u64 tokens, parse failures marked UINT64_MAX (never a
+    ;; valid dimension or handle). Validate dimensions before touching live slots.
+    (def c9a_handles ((op i64) (args (slice u8))) -> i64
+      (if (or (slice-null? args) (< (len args) 88)) (return -4))
+      (let ((m i64 1) (n i64 0) (k i64 0) (group i64 128) (mask i64 0) (err i64 -4))
+        (if (= op 9)
+          (return (if (and (= (call-leaf dim (load-u64 args 16)) 1) (= (call-leaf dim (load-u64 args 24)) 1)) 3 -13)))
+        (if (= op 10)
+          (progn (set! mask 127) (set! err -15) (set! m (load-u64 args 56)) (set! n (load-u64 args 64))
+                 (set! k (load-u64 args 72)) (set! group (load-u64 args 80)))
+          (progn
+            (if (or (< op 0) (> op 5)) (return -4))
+            (let* ((w4 i64 (bit-and op 1)) (off i64 (+ 24 (* w4 8))))
+              (if (< op 2)
+                (progn (set! mask (if (= w4 0) 7 15)) (set! err (- -4 w4))
+                       (if (= w4 1) (progn (set! group (load-u64 args 48)) (if (u> (load-u64 args 56) 1) (return -5)))))
+                (progn (set! mask (if (= w4 0) 399 1567)) (set! err (- -6 w4))
+                       (set! m (load-u64 args (+ off 8))) (set! off (+ off 16))
+                       (if (= w4 1) (set! group (load-u64 args 64)))))
+              (set! n (load-u64 args off)) (set! k (load-u64 args (+ off 8)))
+              (if (and (= w4 1) (!= (bit-and k 7) 0)) (return err)))))
+        (if (or (= (call-leaf dim m) 0) (= (call-leaf dim n) 0) (= (call-leaf dim k) 0)
+                (and (or (< op 4) (= op 10)) (> m 8)) (and (!= group 32) (!= group 64) (!= group 128))) (return err))
+        (return mask)))
+
+    ;; Slot records in token order: identity (0 invalid, -1 optional zero),
+    ;; address, element count and dtype. All internal indices are in [0,10].
+    (def- fits ((s (slice u8)) (i i64) (dt i64) (count i64)) -> i64
+      (let ((p i64 (* i 32)))
+        (return (if (and (!= (load-u64 s p) 0) (!= (load-u64 s (+ p 8)) 0)
+                         (= (load-u64 s (+ p 16)) count) (= (load-u64 s (+ p 24)) dt)) 1 0))))
+
+    (def- optional ((s (slice u8)) (i i64) (dt i64) (count i64)) -> i64
+      (if (= (load-u64 s (* i 32)) -1) (return 1))
+      (return (call-leaf fits s i dt count)))
+
+    ;; Compare unsigned pointer distances in elements. No end pointer, no
+    ;; multiplication by element width even when the byte span exceeds INT64_MAX.
+    (def- overlap ((s (slice u8)) (i i64) (j i64)) -> i64
+      (let* ((a i64 (* i 32)) (b i64 (* j 32)) (x i64 (load-u64 s (+ a 8))) (y i64 (load-u64 s (+ b 8)))
+             (p i64 (if (u<= x y) a b)) (delta i64 (if (u<= x y) (- y x) (- x y)))
+             (dt i64 (load-u64 s (+ p 24))) (shift i64 (if (= dt 9) 0 (if (>= dt 7) 1 2))))
+        (return (if (and (!= x 0) (!= y 0) (u< (shr delta shift) (load-u64 s (+ p 16)))) 1 0))))
+
+    ;; C9Plan launch prefix: grid, block, shared bytes and driver table selector.
+    (def- grid ((p (slice u8 mut)) (id i64) (gx i64) (gy i64) (bx i64) (smem i64)) -> i64
+      (if (or (<= gx 0) (> gx 2147483647) (<= gy 0) (> gy 65535) (<= bx 0) (> bx 1024) (u> smem 4294967295)) (return -20))
+      (put-u32! p 0 gx) (put-u32! p 4 gy) (put-u32! p 8 bx)
+      (put-u32! p 12 smem) (put-u32! p 16 id)
+      (return 1))
+
+    ;; Tensor-core selector, indexed exactly as in rt_cuda_quant_mma.h.
+    (def- mma ((w4 i64) (dt i64) (m i64) (n i64) (k i64) (meta i64) (group i64) (addr i64)) -> i64
+      ;; Require M >= 2, half activations, K divisible by 32 and 16-byte aligned X and W.
+      ;; A100 Llama projection sweeps favor register streaming for decode, intra-CTA
+      ;; split-K for M <= 32, 64 x 32 split-K tiles for mid-size M and 128 x 64 tiles
+      ;; at three CTAs per SM for prefill unless N is too narrow to fill the SMs.
+      (if (or (= dt 0) (< m 2) (!= (bit-and k 31) 0) (!= (bit-and addr 15) 0) (> meta 4294967295)) (return -1))
+      (if (and (<= m 16) (= (bit-and k 127) 0) (or (= w4 0) (= group 128)))
+        (return (+ (if (= w4 1) 9 7) (if (<= m 8) 0 1))))
+      (if (= w4 1)
+        (return (if (<= m 32) 6 (if (and (>= m 256) (>= n 5120) (<= k 4096)) 4 5))))
+      (if (<= m 32) (return (if (and (>= n 4096) (= (bit-and k 127) 0)) 2 3)))
+      (return (if (or (< m 256) (<= n 2048)) 1 0)))
+
+    ;; Spec tables are fixed-size, read-only slices. Zero requests fallback.
+    (def- tensor ((p (slice u8 mut)) (spec (slice u8)) (id i64) (m i64) (n i64) (k i64)) -> i64
+      (if (or (< id 0) (> id 10) (slice-null? spec) (< (len spec) 440)) (return 0))
+      (let* ((base i64 (+ (* id 40) 16)) (bm i64 (load-u32 spec base)) (bn i64 (load-u32 spec (+ base 4)))
+             (bx i64 (load-u32 spec (+ base 8))) (smem i64 (load-u32 spec (+ base 12))) (bk i64 (load-u32 spec (+ base 16)))
+             (gx i64 (call-leaf c9a_ceil m bm)) (gy i64 (call-leaf c9a_ceil n bn)))
+        (if (or (<= bm 0) (<= bn 0) (<= bk 0)) (return 0))
+        (if (!= (mod k bk) 0) (return 0))
+        ;; GEMM tiles M x N by BM x BN. Decode (threads == 0) swaps axes: 16 rows
+        ;; of N by BM tokens, splitting K over up to eight warps, targeting at least
+        ;; two 128-K chunks each. Fall back if the resulting grid does not fit.
+        (if (= bx 0)
+          (let ((warps i64 (/ k 256)) (tmp i64 gx))
+            (if (< warps 1) (set! warps 1)) (if (> warps 8) (set! warps 8))
+            (set! bx (* 32 warps)) (set! smem (* (* warps (/ bm 8)) 512))
+            (set! gx gy) (set! gy tmp)))
+        (if (> gy 65535) (return 0))
+        (return (call-leaf grid p (+ 8 id) gx gy bx smem))))
+
+    (def- quant ((op i64) (a (slice u8)) (s (slice u8)) (spec (slice u8)) (p (slice u8 mut))) -> i64
+      (let* ((w4 i64 (bit-and op 1)) (out i64 (+ 3 w4)) (ep i64 (+ 7 (* 2 w4)))
+             (off i64 (* out 8)) (m i64 (if (< op 2) 1 (load-u64 a (+ off 8))))
+             (pos i64 (if (< op 2) off (+ off 16))) (n i64 (load-u64 a pos)) (k i64 (load-u64 a (+ pos 8)))
+             (group i64 (if (= w4 1) (load-u64 a (+ pos 16)) 0)) (groups i64 (call-leaf c9a_ceil k group))
+             (meta i64 (if (= w4 1) (* n groups) n)) (weights i64 (* n k)) (outputs i64 (* m n))
+             (dt i64 (load-u64 s 24)) (packed i64 (load-u64 s 56)) (err i64 (if (< op 2) -8 -9)))
+        (if (or (and (!= dt 0) (!= dt 7) (!= dt 8)) (if (= w4 1) (and (!= packed 2) (!= packed 3)) (!= packed 9))
+                (= (call-leaf fits s 0 dt (if (< op 2) weights (* m k))) 0)
+                (= (call-leaf fits s 1 packed (if (= w4 1) (/ weights 8) weights)) 0)
+                (= (call-leaf fits s 2 0 meta) 0) (and (= w4 1) (= (call-leaf fits s 3 0 meta) 0))) (return err))
+        (put-u32! p 20 (if (= dt 7) 1 0)) (put-u32! p 24 m) (put-u32! p 28 n) (put-u32! p 32 k)
+        (put-u32! p 36 groups) (put-u32! p 40 (if (= w4 0) 0 (if (= group 32) 5 (if (= group 64) 6 7))))
+        (put-u32! p 44 dt) (put-u32! p 48 group)
+        (if (< op 2)
+          (progn
+            (let ((i i64 1))
+              (while (< i out)
+                (let ((j i64 0))
+                  (while (< j i) (if (= (call-leaf overlap s i j) 1) (return -8)) (set! j (+ j 1))))
+                (set! i (+ i 1))))
+            (if (= w4 1) (put-u32! p 52 (load-u64 a 56)))
+            (return (call-leaf grid p op (if (= w4 1) (call-leaf c9a_ceil meta 4) n) 1 128 0))))
+        (if (or (= (call-leaf fits s out 0 outputs) 0) (= (call-leaf optional s ep 0 n) 0)
+                (= (call-leaf optional s (+ ep 1) 0 outputs) 0)) (return -9))
+        (let ((i i64 0))
+          (while (< i out) (if (= (call-leaf overlap s out i) 1) (return -9)) (set! i (+ i 1))))
+        (let ((y i64 (load-u64 s (+ (* out 32) 8))) (res i64 (load-u64 s (+ (* ep 32) 40))))
+          (if (or (= (call-leaf overlap s out ep) 1) (and (!= y res) (= (call-leaf overlap s out (+ ep 1)) 1))) (return -9))
+          (put-u64! p 64 (if (= w4 1) (load-u64 s 104) 0)) (put-u64! p 72 y)
+          (put-u64! p 80 (load-u64 s (+ (* ep 32) 8))) (put-u64! p 88 res))
+        (let* ((id i64 (call-leaf mma w4 dt m n k meta group (bit-or (load-u64 s 8) (load-u64 s 40))))
+               (rc i64 (call-leaf tensor p spec id m n k)))
+          (if (!= rc 0) (return rc)))
+        ;; One token favors vector GEMV. Batch small aligned tiles to share packed
+        ;; loads across activation rows. Stage 16 weight rows and four f32 partials per lane.
+        (if (and (< op 4) (> m 1) (!= dt 0) (= (bit-and k 127) 0) (or (= w4 0) (= group 128)))
+          (let ((bx i64 (if (and (> k 4096) (<= n 4096)) 256 128)))
+            (return (call-leaf grid p (- 7 w4) (call-leaf c9a_ceil n 16) 1 bx (* (/ bx 32) (if (= w4 1) 1792 2816))))))
+        (if (< op 4) (return (call-leaf grid p op (call-leaf c9a_ceil n 4) m 128 0)))
+        (return (call-leaf grid p op (* (call-leaf c9a_ceil n 32) (call-leaf c9a_ceil m 16)) 1 256 0))))
+
+    ;; With uint32 inputs the padded product is at most 2^32 * (2^29 - 1).
+    (def c9a_words ((n i64) (padded i64)) -> i64
+      (if (or (u> n 4294967295) (u> padded 4294967295)) (return 0))
+      (return (* (* (call-leaf c9a_ceil n 16) 16) (/ padded 8))))
+
+    (def- turbo-plan ((op i64) (a (slice u8)) (s (slice u8)) (min-m i64) (p (slice u8 mut))) -> i64
+      (let* ((off i64 (if (= op 9) 16 64)) (n i64 (load-u64 a off)) (k i64 (load-u64 a (+ off 8)))
+             (padded i64 (* 128 (call-leaf c9a_ceil k 128))) (words i64 (call-leaf c9a_words n padded))
+             (m i64 (load-u64 a 56)) (g i64 (load-u64 a 80)) (dt i64 (load-u64 s 24)))
+        (put-u32! p 28 n) (put-u32! p 32 k) (put-u32! p 56 padded)
+        (if (= op 9)
+          (progn
+            (if (or (= (load-u64 s 0) 0) (= (load-u64 s 32) 0) (= (load-u64 s 0) -1) (= (load-u64 s 32) -1)) (return -13))
+            (if (or (> words 4294967295) (= (load-u64 s 0) (load-u64 s 32))
+                    (= (call-leaf fits s 0 3 (* n (call-leaf c9a_ceil k 8))) 0) (= (call-leaf fits s 1 3 words) 0)) (return -14))
+            (return (call-leaf grid p 0 (call-leaf c9a_ceil words 256) 1 256 0))))
+        (let ((i i64 0))
+          (while (< i 7)
+            (let ((id i64 (load-u64 s (* i 32))))
+              (if (or (= id 0) (and (= id -1) (or (< i 3) (= i 6)))) (return -16)))
+            (set! i (+ i 1))))
+        (if (and (!= dt 0) (!= dt 7) (!= dt 8)) (return -17))
+        (let ((groups i64 (* n (call-leaf c9a_ceil k g))) (x i64 (* m k)) (y i64 (* m n)))
+          (if (or (> words 4294967295) (> groups 4294967295) (> x 4294967295) (> y 4294967295)
+                  (= (call-leaf fits s 0 dt x) 0) (= (call-leaf fits s 1 3 words) 0) (= (call-leaf fits s 2 0 groups) 0)
+                  (= (call-leaf optional s 3 0 groups) 0) (= (call-leaf optional s 4 dt n) 0)
+                  (= (call-leaf optional s 5 dt y) 0) (= (call-leaf fits s 6 dt y) 0)) (return -18)))
+        (let ((i i64 0))
+          (while (< i 6)
+            (if (= (load-u64 s (* i 32)) (load-u64 s 192)) (return -19)) (set! i (+ i 1))))
+        (put-u32! p 24 m) (put-u32! p 44 dt) (put-u32! p 48 g)
+        (if (and (!= dt 0) (= (load-u64 s 96) -1) (= g 128) (= (bit-and n 7) 0) (= (bit-and k 127) 0))
+          (progn
+            ;; MMV stages eight warps x two stages x M rows of 272 B, with at least
+            ;; 8 KiB for the f64 reduction. Misaligned activations stay on GEMV.
+            (if (and (>= m min-m) (= (bit-and (load-u64 s 8) 15) 0))
+              (return (call-leaf grid p (if (= dt 7) 4 5) (call-leaf c9a_ceil n 16) 1 256 (if (= m 1) 8192 (* m 4352)))))
+            (return (call-leaf grid p (if (= dt 7) 1 2) (call-leaf c9a_ceil n 8) 1 256 0))))
+        (return (call-leaf grid p 3 (call-leaf c9a_ceil n 8) m 256 0))))
+
+    (def c9a_plan ((op i64) (a (slice u8)) (s (slice u8)) (spec (slice u8)) (min-m i64) (p (slice u8 mut))) -> i64
+      (let ((mask i64 (call-leaf c9a_handles op a)))
+        (if (< mask 0) (return mask)))
+      (if (or (slice-null? s) (< (len s) 352) (slice-null? p) (< (len p) 96) (slice-null? spec) (< (len spec) 440)) (return -4))
+      (if (>= op 9) (return (call-leaf turbo-plan op a s min-m p)))
+      (return (call-leaf quant op a s spec p)))
+
+    ;; Diagnostic templates are immutable C data (code|message, @ = name, # =
+    ;; signed CUDA result). Render directly into the caller's two bounded spans.
+    (def- emit ((out (slice u8 mut)) (pos i64) (ch i64)) -> i64
+      (if (< pos (- (len out) 1)) (progn (put! out pos ch) (return (+ pos 1))))
+      (return pos))
+
+    (def c9a_error ((fmt (slice u8)) (name (slice u8)) (status i64) (code (slice u8 mut)) (msg (slice u8 mut))) -> i64
+      (if (or (slice-null? fmt) (< (len fmt) 1) (> (len fmt) 256) (< (len name) 0) (> (len name) 64)
+              (and (> (len name) 0) (slice-null? name)) (< (len code) 0) (< (len msg) 0)
+              (and (> (len code) 0) (slice-null? code)) (and (> (len msg) 0) (slice-null? msg))
+              (< status -2147483648) (> status 2147483647)) (return 0))
+      (let ((i i64 0) (pos i64 0))
+        (while (< i (len fmt))
+          (if (= (at fmt i) 124) (break))
+          (set! pos (call-leaf emit code pos (at fmt i)))
+          (set! i (+ i 1)))
+        (if (= i (len fmt)) (return 0))
+        (if (> (len code) 0) (put! code pos 0))
+        (set! i (+ i 1)) (set! pos 0)
+        (while (< i (len fmt))
+          (let ((ch i64 (at fmt i)))
+            (if (= ch 64)
+              (let ((j i64 0))
+                (while (< j (len name))
+                  (set! pos (call-leaf emit msg pos (at name j))) (set! j (+ j 1))))
+              (if (= ch 35)
+                (let ((v i64 status) (d i64 1))
+                  (if (< v 0) (progn (set! pos (call-leaf emit msg pos 45)) (set! v (neg v))))
+                  (while (<= d (/ v 10)) (set! d (* d 10)))
+                  (while (> d 0)
+                    (set! pos (call-leaf emit msg pos (+ 48 (mod (/ v d) 10))))
+                    (set! d (/ d 10))))
+                (set! pos (call-leaf emit msg pos ch)))))
+          (set! i (+ i 1)))
+        (if (> (len msg) 0) (put! msg pos 0))
+        (return 1)))
+
+    ;; Error precedence after a submitted reduction, including sync poisoning.
+    (def c9a_failure ((poison i64) (status i64)) -> i64
+      (return (if (!= poison 0) 34 (if (= status 2) 35 36))))
+
+    ;; Workspace policy: use lent scratch, eager session, capture pool or fail.
+    (def c9a_workspace ((ws i64) (size i64) (need i64) (capture i64) (own i64) (gid i64) (limit i64)) -> i64
+      (if (and (!= ws 0) (u>= size need)) (return 1))
+      (if (= capture 0) (return 2))
+      (return (if (or (!= own 0) (<= gid 0) (>= gid limit)) 0 3)))
+
+    ;; Exact trusted-entry contract, before hashing the PTX body.
+    (def c9a_candidate ((name (slice u8)) (expected (slice u8)) (params i64) (np i64) (bx i64) (x i64)
+                        (by i64) (bz i64) (aliases i64) (mode i64)) -> i64
+      (if (or (= mode 0) (!= aliases 0) (!= params np) (!= bx x) (!= by 1) (!= bz 1)) (return 0))
+      (return (call-leaf c9a_match name expected 0)))))

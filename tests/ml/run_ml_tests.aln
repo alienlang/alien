@@ -2576,6 +2576,7 @@
              (list "Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" '("tests/ml/ffi/m18_w9d_dist_llm_fs_test.aln") "M18_W9D_DIST_LLM_FS_OK")
              (list "Wave 8F Shampoo/SwishLN/Pretrain/Skinny-GEMM/AWQ-GPTQ leaves (m18_w8f)" '("tests/ml/m18_w8f_shampoo_pretrain_fs_test.aln") "M18_W8F_SHAMPOO_PRETRAIN_FS_OK")
              (list "Wave A H100 W4A16 Pure-Alien PTX & collector cert suite (test_h100_w4a16_pure_aln_cert)" '("tests/ml/test_h100_w4a16_pure_aln_cert.aln") "H100_W4A16_WAVE_A_CERT_PASS")
+             (list "Wave C9A CUDA quant, cast, colred and GEMM leaves" '("tests/ml/ffi/m18_c9a_cuda_quant_cast_gemm_fs_test.aln") "M18_C9A_CUDA_QUANT_CAST_GEMM_FS_OK")
              (list "Wave C7D DW stream + Hopper SoC freestanding leaves (m18_c7d)" '("tests/ml/ffi/m18_c7d_dw_stream_hsoc_fs_test.aln") "M18_C7D_DW_STREAM_HSOC_FS_OK")
              (list "Wave C7E freestanding Typed Alien-S mock CUDA/cuBLAS/NCCL leaves (m18_c7e)" '("tests/ml/ffi/m18_c7e_mock_cuda_fs_test.aln") "M18_C7E_MOCK_CUDA_FS_OK")
              (list "Wave 8E IO/Ckpt/Xform/MoE freestanding Typed Alien-S leaves (m18_w8e_io_ckpt_fs_test)" '("tests/ml/m18_w8e_io_ckpt_fs_test.aln") "M18_W8E_IO_CKPT_FS_OK")

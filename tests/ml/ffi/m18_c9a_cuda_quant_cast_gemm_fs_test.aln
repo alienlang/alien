@@ -1,0 +1,913 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; C9A: cross-object ABI, runtime export and trapping-UBSan certification.
+;;; All new files live in one private temporary directory. No CUDA hardware required.
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+(import elf :as elf)
+(import macho :as macho)
+(import ml.runtime_build :as rb)
+
+;; Resolves a repo-local tool under build/ or falls back to PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Asserts ok is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_c9a_cuda_quant_cast_gemm_fs_test FAIL: " msg))))
+
+
+;; Public C-ABI entrypoints (internal call-leaf helpers stay local).
+(def- c9a-syms () -> (list str)
+  (list "c9a_mode" "c9a_ceil" "c9a_cache" "c9a_cast" "c9a_sym" "c9a_stats" "c9a_colred" "c9a_route"
+        "c9a_match" "c9a_supported" "c9a_dispatch" "c9a_handles" "c9a_words" "c9a_plan" "c9a_error"
+        "c9a_failure" "c9a_workspace" "c9a_candidate"))
+
+;; Strips a single leading '_' from a Mach-O symbol name if present.
+(def- strip-us ((nm str)) -> str
+  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
+
+;; Verifies every expected symbol name in want is present in got.
+(def- chk-symset-loop ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (if (null want) t
+    (progn
+      (chk! (cat tag ": missing symbol " (car want)) (get-or got (car want) nil))
+      (chk-symset-loop tag (cdr want) got))))
+
+;; Asserts got contains the exact symbol set want.
+(def- assert-exact-symset! ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (chk-symset-loop tag want got)
+  (chk! (cat tag ": symbol count got=" (str (map-len got)) " want=" (str (len want)))
+        (fx= (map-len got) (len want)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: 3-target cross-compile & Pure-Alien lib/elf + lib/macho audit
+;; ---------------------------------------------------------------------------
+
+;; Only real section definitions can witness a leaf or runtime export. Neither
+;; SHN_ABS nor SHN_COMMON nor an unresolved SHN_XINDEX denotes such a section.
+(def- section-index-p ((idx i64) (count i64)) -> bool
+  (and (fx> idx 0) (fx< idx 65280) (fx< idx count)))
+
+;; Scan lib/elf's resolved section indices before accepting even a local symbol.
+(def- audit-elf-syms ((tag str) (syms (vec elf/ElfSym)) (i i64) (count i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i (len syms)) acc
+    (let* ((sym (at syms i))
+           (idx (elf/elfsym-index sym))
+           (bind (elf/elfsym-bind sym))
+           (vis (fxand (elf/elfsym-other sym) 3))
+           (shndx (elf/elfsym-shndx sym))
+           (nm (elf/elfsym-name sym)))
+      (cond
+        ((fx= idx 0) (audit-elf-syms tag syms (fx+ i 1) count acc))
+        ((not (section-index-p shndx count)) (error (cat tag ": invalid ELF section index for " nm)))
+        ((fx= bind 0) (audit-elf-syms tag syms (fx+ i 1) count acc))
+        (t
+         (chk! (cat tag ": non-GLOBAL bind=" (str bind) " for " nm) (fx= bind 1))
+         (chk! (cat tag ": non-HIDDEN vis=" (str vis) " for " nm) (fx= vis 2))
+         (chk! (cat tag ": duplicate definition " nm) (not (has acc nm)))
+         (audit-elf-syms tag syms (fx+ i 1) count (put acc nm t)))))))
+
+;; Audits an ELF64 .o via Pure-Alien lib/elf: 0 relocs, 0 UND, 100% GLOBAL HIDDEN, exact symbol set.
+(def- audit-elf-obj! ((tag str) (raw str) (want (list str))) -> bool
+  (chk! "bad ELF object header" (and (fx>= (len raw) 64) (fx= (byte raw 4) 2) (fx= (byte raw 5) 1)
+                                    (fx= (rd-u16-le raw 16) 1) (fx= (rd-u16-le raw 58) 64)))
+  ;; lib/elf requires a 24-byte symbol stride and resolves extended indices.
+  (let ((pr (elf/elf-parse raw)))
+    (chk! (cat tag ": lib/elf parse failed") (r/ok-p pr))
+    (let* ((ef (r/ok-val pr))
+           (rels (elf/elffile-relas ef))
+           (st (elf/elffile-symtab ef)))
+      (chk! (cat tag ": expected 0 ELF relocations, got " (str (len rels))) (fx= (len rels) 0))
+      (assert-exact-symset! tag want (audit-elf-syms tag st 0 (len (elf/elffile-shdrs ef)) (map))))))
+
+;; Sums nreloc across all sections of a Mach-O64 segment via lib/macho.
+(def- macho-sum-sect-relocs ((sects (vec macho/MachoSection64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (macho-sum-sect-relocs sects (fx+ i 1) n (fx+ acc (macho/machosection64-nreloc (at sects i))))))
+
+;; Sums nreloc across all Mach-O64 segments via lib/macho.
+(def- macho-sum-seg-relocs ((segs (vec macho/MachoSegment64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ss (macho/machosegment64-sections (at segs i))))
+      (macho-sum-seg-relocs segs (fx+ i 1) n (macho-sum-sect-relocs ss 0 (len ss) acc)))))
+
+;; Scans MachoSym vector from lib/macho: 0 N_UNDF and every N_EXT has N_PEXT (0x10).
+(def- audit-macho-syms ((tag str) (syms (vec macho/MachoSym)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((sym (at syms i))
+           (nty (macho/machosym-n-type sym))
+           (is-stab (not (fx= (fxand nty 224) 0)))
+           (ty (fxand nty 14))
+           (is-ext (not (fx= (fxand nty 1) 0)))
+           (is-pext (not (fx= (fxand nty 16) 0)))
+           (nm (strip-us (macho/machosym-name sym))))
+      (cond
+        (is-stab (audit-macho-syms tag syms (fx+ i 1) n acc))
+        ((fx= ty 0) (error (cat tag ": unexpected Mach-O64 N_UNDF symbol " nm)))
+        (is-ext
+         (chk! (cat tag ": Mach-O64 external missing N_PEXT: " nm) is-pext)
+         (audit-macho-syms tag syms (fx+ i 1) n (put acc nm t)))
+        (t (audit-macho-syms tag syms (fx+ i 1) n acc))))))
+
+;; Audits an AArch64 Mach-O64 .o via Pure-Alien lib/macho: 0 relocs, 0 N_UNDF, 100% N_PEXT, exact symbol set.
+(def- audit-macho-obj! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+  (let* ((raw (read-file obj))
+         (pr (macho/macho-parse raw)))
+    (chk! (cat tag ": lib/macho parse failed on " obj) (r/ok-p pr))
+    (let* ((mf (r/ok-val pr))
+           (segs (macho/machofile-segments mf))
+           (syms (macho/machofile-syms mf)))
+      (chk! (cat tag ": expected 0 Mach-O relocations")
+            (fx= (macho-sum-seg-relocs segs 0 (len segs) 0) 0))
+      (assert-exact-symset! tag want (audit-macho-syms tag syms 0 (len syms) (map))))))
+
+;; Compiles one C9A leaf module across all 3 targets via build_fs_leaf_obj.aln and audits all 3 objects.
+(def- audit-module-3targets! ((ar str) (tmp str) (name str) (src str) (pre str) (want (list str))) -> bool (!fs !fs-ro !exec)
+  (let* ((bscript "ext/ml/kernels/build_fs_leaf_obj.aln")
+         (pargs (if (fx> (len pre) 0) (list "--prelude" pre) nil))
+         (o-x64 (sh/path-join tmp (cat name "_x64.o")))
+         (o-a64 (sh/path-join tmp (cat name "_a64.o")))
+         (o-mac (sh/path-join tmp (cat name "_mac.o")))
+         (r1 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-x64 "--target" "x86-64-none" "--format" "elf64" "--visibility" "hidden")) ""))
+         (r2 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-a64 "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden")) ""))
+         (r3 (sh/exec-cmd (append (list ar "--lib-dir" "lib" bscript "--src" src "--quoted-def" "auto")
+                                  pargs (list "--out" o-mac "--target" "aarch64-none" "--format" "macho64" "--visibility" "hidden")) "")))
+    (chk! (cat name " x86-64 ELF64 build failed: " (at r1 2)) (fx= (at r1 0) 0))
+    (chk! (cat name " aarch64 ELF64 build failed: " (at r2 2)) (fx= (at r2 0) 0))
+    (chk! (cat name " aarch64 Mach-O64 build failed: " (at r3 2)) (fx= (at r3 0) 0))
+    (audit-elf-obj! (cat name " x86-64") (read-file o-x64) want)
+    (audit-elf-obj! (cat name " aarch64") (read-file o-a64) want)
+    (audit-macho-obj! (cat name " darwin-a64") o-mac want)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Pure-Alien ELF64 .dynsym + Mach-O64 dyld export trie audits & controls
+;; ---------------------------------------------------------------------------
+
+;; Reads little-endian u16 from byte string b at offset off.
+(def- rd-u16-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off) (fx* (byte b (fx+ off 1)) 256)))
+
+;; Reads little-endian u32 from byte string b at offset off.
+(def- rd-u32-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off)
+       (fx+ (fx* (byte b (fx+ off 1)) 256)
+            (fx+ (fx* (byte b (fx+ off 2)) 65536)
+                 (fx* (byte b (fx+ off 3)) 16777216)))))
+
+;; Encodes u16 little-endian as 2 bytes.
+(def- u16-le-s ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes u32 little-endian as 4 bytes.
+(def- u32-le-s ((v i64)) -> str
+  (cat (u16-le-s (fxand v 65535)) (u16-le-s (fxand (fxshr v 16) 65535))))
+
+;; Encodes u64 little-endian as 8 bytes.
+(def- u64-le-s ((v i64)) -> str
+  (cat (u32-le-s (fxand v 4294967295)) (u32-le-s (fxand (fxshr v 32) 4294967295))))
+
+;; Returns n zero bytes.
+(def- zeros-s ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (zeros-s (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Reject overflowing file spans before converting ELF64 sizes to fixnums.
+(def- file-u64 ((b str) (p i64)) -> i64
+  (let ((hi (rd-u32-le b (fx+ p 4))))
+    (chk! "oversized file offset" (fx< hi 268435456))
+    (fx+ (rd-u32-le b p) (fxshl hi 32))))
+
+;; Bound a string independently of any following table or command.
+(def- name-end ((b str) (p i64) (lim i64)) -> i64
+  (chk! "unterminated symbol" (fx< p lim))
+  (if (fx= (byte b p) 0) p (name-end b (fx+ p 1) lim)))
+
+;; No Mach-O decoration stripping here. A positive control must be an export, not an import.
+(def- elf-entries ((b str) (p i64) (end i64) (strings i64) (lim i64) (count i64) (exe bool) (hit bool)) -> bool
+  (if (fx= p end) hit
+    (let* ((off (fx+ strings (rd-u32-le b p))) (name (sub b off (name-end b off lim)))
+           (binding (fxshr (byte b (fx+ p 4)) 4)) (vis (fxand (byte b (fx+ p 5)) 3))
+           (idx (rd-u16-le b (fx+ p 6))) (defined (section-index-p idx count))
+           (positive (and defined (or (fx= binding 1) (fx= binding 2)) (or (fx= vis 0) (fx= vis 3))
+                          (if exe (or (equal name "_IO_stdin_used") (equal name "stdout") (equal name "stderr")
+                                      (equal name "__bss_start") (equal name "_start") (equal name "main"))
+                            (equal name "alien_ml_ffi_create")))))
+      (chk! (cat "leaked ELF symbol " name) (not (s/starts-with name "c9a_")))
+      ;; Imports and absolute version symbols are legal but never positive witnesses.
+      (chk! "invalid dynamic section index" (or defined (fx= idx 0) (fx= idx 65521)))
+      (elf-entries b (fx+ p 24) end strings lim count exe (or hit positive)))))
+
+;; Check every file-backed section; SHT_NOBITS can legitimately extend beyond EOF.
+(def- elf-sections ((b str) (sh i64) (n i64) (i i64) (exe bool) (hit bool)) -> bool
+  (if (fx= i n) (chk! "ELF missing positive export" hit)
+    (let* ((p (fx+ sh (fx* i 64))) (kind (rd-u32-le b (fx+ p 4))))
+      (if (fx= kind 8) (elf-sections b sh n (fx+ i 1) exe hit)
+        (let ((off (file-u64 b (fx+ p 24))) (sz (file-u64 b (fx+ p 32))))
+          (chk! "bad ELF section span" (fx<= sz (fx- (len b) off)))
+          (if (not (fx= kind 11)) (elf-sections b sh n (fx+ i 1) exe hit)
+            (let ((link (rd-u32-le b (fx+ p 40))))
+              (chk! "bad dynsym stride" (and (fx= (file-u64 b (fx+ p 56)) 24) (fx= (fx* (fx/ sz 24) 24) sz)))
+              (chk! "bad dynstr index" (fx< link n))
+              (let ((s0 (fx+ sh (fx* link 64))))
+                (chk! "bad dynstr type" (fx= (rd-u32-le b (fx+ s0 4)) 3))
+                (let ((so (file-u64 b (fx+ s0 24))) (ss (file-u64 b (fx+ s0 32))))
+                  (chk! "bad dynstr extent" (and (fx> ss 0) (fx<= ss (fx- (len b) so))))
+                  (elf-sections b sh n (fx+ i 1) exe (elf-entries b off (fx+ off sz) so (fx+ so ss) n exe hit)))))))))))
+
+;; ULEB128 must fit the positive 60-bit fixnum range, including the ninth byte.
+(def- uleb ((b str) (pos i64) (lim i64) (acc i64) (shift i64)) -> (vec i64)
+  (chk! "truncated ULEB128" (fx< pos lim))
+  (let ((v (byte b pos)))
+    (chk! "ULEB128 overflow" (or (fx< shift 56) (fx< v 16)))
+    (let ((x (fxor acc (fxshl (fxand v 127) shift))))
+      (if (fx< v 128) (vec x (fx+ pos 1)) (uleb b (fx+ pos 1) lim x (fx+ shift 7))))))
+
+;; Validate every terminal, including weak definitions (0x04). Return true only
+;; for a local regular definition, never for a forwarded dependency, TLS or ABS.
+(def- terminal! ((b str) (p i64) (lim i64)) -> bool
+  (let* ((f (uleb b p lim 0 0)) (flags (at f 0)) (kind (fxand flags 3))
+         (form (fxand flags 56)) (re (fx= form 8)))
+    (chk! "bad terminal flags" (and (fx< flags 64) (fx< kind 3)
+                                    (or (fx= form 0) (and (fx= kind 0) (or re (fx= form 16) (fx= form 32))))))
+    ;; Address (or dependency ordinal), followed by the import name, resolver
+    ;; address or function-variant table index. No reads past the terminal.
+    (let* ((r (uleb b (at f 1) lim 0 0)) (q (at r 1))
+           (end (cond (re (fx+ 1 (name-end b q lim))) ((fx= form 0) q)
+                      (t (let ((extra (uleb b q lim 0 0)))
+                           (chk! "variant index overflow" (or (fx= form 16) (fx<= (at extra 0) 4294967295)))
+                           (at extra 1))))))
+      (chk! "trailing terminal bytes" (fx= end lim))
+      (and (not re) (fx= kind 0)))))
+
+;; Return #(visits positive). Immutable ancestors are path-local: shared suffixes are legal.
+(def- trie-edges ((b str) (base i64) (lim i64) (pos i64) (n i64) (prefix str) (needle str)
+                  (anc (map i64 bool)) (depth i64) (st (vec any))) -> (vec any)
+  (if (fx= n 0) st
+    (let* ((q (name-end b pos lim)) (r (uleb b (fx+ q 1) lim 0 0)) (child (at r 0)))
+      (chk! "invalid trie edge" (and (fx> q pos) (fx< child (fx- lim base)) (fx<= (fx+ (len prefix) (fx- q pos)) 4096)))
+      (let ((st1 (trie-node b base lim child (cat prefix (sub b pos q)) needle anc (fx+ depth 1) st)))
+        (trie-edges b base lim (at r 1) (fx- n 1) prefix needle anc depth st1)))))
+
+;; Bound work even for a compact diamond DAG with exponentially many paths.
+(def- trie-node ((b str) (base i64) (lim i64) (off i64) (prefix str) (needle str)
+                 (anc (map i64 bool)) (depth i64) (st (vec any))) -> (vec any)
+  (chk! "trie cycle" (not (get-or anc off nil)))
+  (chk! "trie visit cap" (and (fx<= depth 256) (fx< (at st 0) (fx* 4 (fx- lim base)))))
+  (let* ((r (uleb b (fx+ base off) lim 0 0)) (sz (at r 0)) (p (at r 1)))
+    (chk! "truncated trie node" (fx< sz (fx- lim p)))
+    (let* ((q (fx+ p sz)) (term (fx> sz 0)) (defined (and term (terminal! b p q))))
+      (if term (chk! (cat "leaked Mach-O export " prefix) (not (s/starts-with (strip-us prefix) "c9a_"))) t)
+      (trie-edges b base lim (fx+ q 1) (byte b q) prefix needle (put anc off t) depth
+                  (vec (fx+ 1 (at st 0)) (or (at st 1) (and defined (equal prefix needle))))))))
+
+;; Validate every nlist name, even for local and undefined symbols. Never seed a trie hit here.
+(def- nlists! ((b str) (p i64) (n i64) (so i64) (lim i64)) -> bool
+  (if (fx= n 0) t
+    (let* ((a (fx+ so (rd-u32-le b p))) (name (sub b a (name-end b a lim))) (ty (byte b (fx+ p 4))))
+      (if (and (fx= (fxand ty 241) 1) (fx> (fxand ty 14) 0))
+        (chk! "leaked symtab export" (not (s/starts-with (strip-us name) "c9a_"))) t)
+      (nlists! b (fx+ p 16) (fx- n 1) so lim))))
+
+;; Validate each load command immediately, continuing past the first valid trie.
+(def- load-cmds! ((b str) (p i64) (lim i64) (n i64) (needle str) (hit bool)) -> bool
+  (if (fx= n 0)
+    (progn (chk! "command end mismatch" (fx= p lim)) (chk! "missing export trie" hit))
+    (progn
+      (chk! "truncated load command" (fx>= (fx- lim p) 8))
+      (let* ((cmd (rd-u32-le b p)) (sz (rd-u32-le b (fx+ p 4))) (trie (fx= cmd 2147483699))
+             (info (or (fx= cmd 34) (fx= cmd 2147483682)))
+             (minimum (cond (trie 16) (info 48) ((fx= cmd 2) 24) ((fx= cmd 25) 72) ((fx= cmd 11) 80)
+                            ((or (fx= cmd 12) (fx= cmd 13) (fx= cmd 2147483672) (fx= cmd 2147483679)
+                                 (fx= cmd 2147483688) (fx= cmd 27) (fx= cmd 50)) 24)
+                            ((or (fx= cmd 29) (fx= cmd 38) (fx= cmd 41) (fx= cmd 2147483700)) 16) (t 8))))
+        (chk! "bad command size" (and (fx>= sz minimum) (fx= (fxand sz 7) 0) (fx<= sz (fx- lim p))))
+        (if (fx= cmd 25) (chk! "short segment sections" (fx<= (rd-u32-le b (fx+ p 64)) (fx/ (fx- sz 72) 80))) t)
+        (if (fx= cmd 2)
+          (let ((o (rd-u32-le b (fx+ p 8))) (cnt (rd-u32-le b (fx+ p 12)))
+                (so (rd-u32-le b (fx+ p 16))) (ss (rd-u32-le b (fx+ p 20))))
+            (chk! "bad LC_SYMTAB" (and (fx<= (fx* cnt 16) (fx- (len b) o)) (fx<= ss (fx- (len b) so))
+                                       (or (fx= cnt 0) (and (fx>= o lim) (fx>= so lim)))))
+            (nlists! b o cnt so (fx+ so ss))) t)
+        (let ((found (if (or trie info)
+                       (let* ((q (fx+ p (if trie 8 40))) (base (rd-u32-le b q)) (size (rd-u32-le b (fx+ q 4))))
+                         (chk! "bad trie span" (and (fx>= base lim) (fx> size 0) (fx<= size (fx- (len b) base))))
+                         (let ((res (trie-node b base (fx+ base size) 0 "" needle (map) 0 (vec 0 nil))))
+                           (chk! "missing Mach-O positive export" (at res 1)))) hit)))
+          (load-cmds! b (fx+ p sz) lim (fx- n 1) needle found))))))
+
+;; Select the parser from the image, independently of the host and filename extension.
+(def- audit-image! ((b str) (exe bool)) -> bool
+  (chk! "short image" (fx>= (len b) 32))
+  (let ((magic (rd-u32-le b 0)))
+    (cond
+      ((fx= magic 1179403647)
+       (chk! "bad ELF header" (and (fx>= (len b) 64) (fx= (byte b 4) 2) (fx= (byte b 5) 1)
+                                   (or (fx= (rd-u16-le b 16) 3) (and exe (fx= (rd-u16-le b 16) 2)))
+                                   (fx= (rd-u16-le b 58) 64)))
+       (let ((sh (file-u64 b 40)) (n (rd-u16-le b 60)))
+         (chk! "bad ELF section table" (and (fx>= sh 64) (fx<= (fx* 64 n) (fx- (len b) sh))))
+         (elf-sections b sh n 0 exe nil)))
+      ((fx= magic 4277009103)
+       (let ((lim (fx+ 32 (rd-u32-le b 20))) (n (rd-u32-le b 16)))
+         (chk! "bad Mach-O header" (and (fx= (rd-u32-le b 12) (if exe 2 6)) (fx<= lim (len b))))
+         (load-cmds! b 32 lim n (if exe "__mh_execute_header" "_alien_ml_ffi_create") nil)))
+      (t (error "unknown image magic")))))
+
+;; Builds a minimal synthetic ELF64 ET_DYN image with .dynsym containing the given symbol name.
+(def- synth-elf64-dynsym ((sym-name str)) -> str
+  (let* ((shstr (cat (bytes-byte 0) ".shstrtab" (bytes-byte 0) ".dynstr" (bytes-byte 0) ".dynsym" (bytes-byte 0)))
+         (dynstr (cat (bytes-byte 0) sym-name (bytes-byte 0)))
+         (dynsym (cat (zeros-s 24 nil)
+                      (u32-le-s 1) (bytes-byte 18) (bytes-byte 0) (u16-le-s 1) (u64-le-s 4096) (u64-le-s 16)))
+         (shstr-off 64)
+         (dynstr-off (fx+ shstr-off (len shstr)))
+         (dynsym-off (fx+ dynstr-off (len dynstr)))
+         (pad-n (fxand (fx- 8 (fxand dynsym-off 7)) 7))
+         (dynsym-off2 (fx+ dynsym-off pad-n))
+         (shoff (fx+ dynsym-off2 (len dynsym)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros-s 9 nil)
+                    (u16-le-s 3) (u16-le-s 62) (u32-le-s 1)
+                    (u64-le-s 0) (u64-le-s 0) (u64-le-s shoff)
+                    (u32-le-s 0) (u16-le-s 64) (u16-le-s 0) (u16-le-s 0)
+                    (u16-le-s 64) (u16-le-s 4) (u16-le-s 1)))
+         (sh0 (zeros-s 64 nil))
+         (sh1 (cat (u32-le-s 1) (u32-le-s 3) (u64-le-s 0) (u64-le-s 0)
+                   (u64-le-s shstr-off) (u64-le-s (len shstr))
+                   (u32-le-s 0) (u32-le-s 0) (u64-le-s 1) (u64-le-s 0)))
+         (sh2 (cat (u32-le-s 11) (u32-le-s 3) (u64-le-s 2) (u64-le-s 0)
+                   (u64-le-s dynstr-off) (u64-le-s (len dynstr))
+                   (u32-le-s 0) (u32-le-s 0) (u64-le-s 1) (u64-le-s 0)))
+         (sh3 (cat (u32-le-s 19) (u32-le-s 11) (u64-le-s 2) (u64-le-s 0)
+                   (u64-le-s dynsym-off2) (u64-le-s (len dynsym))
+                   (u32-le-s 2) (u32-le-s 1) (u64-le-s 8) (u64-le-s 24))))
+    (cat ehdr shstr dynstr (zeros-s pad-n nil) dynsym sh0 sh1 sh2 sh3)))
+
+;; Change exactly one field of a valid image.
+(def- patch ((b str) (p i64) (v str)) -> str
+  (cat (sub b 0 p) v (sub b (fx+ p (len v)) (len b))))
+
+;; Match the diagnostic so a different parser failure cannot mask a missing check.
+(def- reject! ((b str) (why str)) -> bool !try
+  (let ((r (xa-try (lambda () -> bool (audit-image! b nil)))))
+    (chk! (cat "expected " why ", got " (str r)) (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) why)))))
+
+;; One or more pairs of edges to the same child form a shared DAG, not an ancestor cycle.
+(def- shared-trie ((levels i64) (off i64) (rest str)) -> str
+  (if (fx= levels 0) rest
+    (let ((next (bytes-byte (fx+ off 8))))
+      (cat (u16-le-s 512) "a" (bytes-byte 0) next "b" (bytes-byte 0) next
+           (shared-trie (fx- levels 1) (fx+ off 8) rest)))))
+
+;; Minimal LC_DYLD_EXPORTS_TRIE image with optional LC_SYMTAB after the export command.
+(def- mach-img ((trie str) (sym bool)) -> str
+  (let* ((size (if sym 40 16)) (base (fx+ 32 size)) (off (fx+ base (len trie)))
+         (hdr (cat (u32-le-s 4277009103) (u32-le-s 16777228) (u32-le-s 0) (u32-le-s 6)
+                   (u32-le-s (if sym 2 1)) (u32-le-s size) (u64-le-s 0)))
+         (lc (cat (u32-le-s 2147483699) (u32-le-s 16) (u32-le-s base) (u32-le-s (len trie))))
+         (names (cat (bytes-byte 0) "_alien_ml_ffi_create" (bytes-byte 0)))
+         (tab (cat (u32-le-s 2) (u32-le-s 24) (u32-le-s off) (u32-le-s 1) (u32-le-s (fx+ off 16)) (u32-le-s (len names)))))
+    (cat hdr lc (if sym tab "") trie (if sym (cat (u32-le-s 1) (bytes-byte 15) (zeros-s 11 nil) names) ""))))
+
+;; Encode one root edge and a terminal plus its empty children list.
+(def- edge-trie ((name str) (payload str)) -> str
+  (cat (u16-le-s 256) name (bytes-byte 0) (bytes-byte (fx+ 4 (len name))) (bytes-byte (len payload)) payload (bytes-byte 0)))
+
+;; Exercise the ET_REL path with the same single-symbol table, made GLOBAL HIDDEN.
+(def- reject-object! ((raw str) (why str)) -> bool !try
+  (let ((res (xa-try (lambda () -> bool (audit-elf-obj! "control" raw (list "c9a_plan"))))))
+    (chk! (cat "expected object rejection: " why) (and (not (eq (at res 0) 'ok)) (s/contains (str (at res 1)) why)))))
+
+;; Mutate section and symbol strides separately from the leaf's section index.
+(def- object-controls! () -> bool !try
+  (let* ((b (synth-elf64-dynsym "c9a_plan")) (sh (file-u64 b 40)) (sym (fx- sh 24))
+         (rel (patch (patch b 16 (u16-le-s 1)) (fx+ sh 196) (u32-le-s 2)))
+         (obj (patch rel (fx+ sym 5) (bytes-byte 2))))
+    (audit-elf-obj! "control" obj (list "c9a_plan"))
+    (reject-object! (patch obj 58 (u16-le-s 72)) "object header")
+    (reject-object! (patch obj (fx+ sh 248) (u64-le-s 48)) "lib/elf parse failed")
+    (reject-object! (patch obj (fx+ sym 6) (u16-le-s 0)) "section index")
+    (reject-object! (patch obj (fx+ sym 6) (u16-le-s 4)) "section index")
+    (reject-object! (patch obj (fx+ sym 6) (u16-le-s 65522)) "section index")
+    (reject-object! (patch obj (fx+ sym 6) (u16-le-s 65535)) "lib/elf parse failed")))
+
+;; Exercise both parsers on every OS, including malformed sections, symbols and command tails.
+(def- run-synthetic-audit-controls! () -> bool (!io !try)
+  (let* ((name "alien_ml_ffi_create") (b (synth-elf64-dynsym name)) (sh (file-u64 b 40))
+         (sym (fx- sh 24)) (ds (fx+ sh 192)) (nul (bytes-byte 0))
+         (mn (cat "_" name)) (term (u16-le-s 0)) (tr (edge-trie mn term))
+         (m (mach-img tr t)) (mo (fx+ 72 (len tr))) (small (mach-img tr nil))
+         (dag (cat (u16-le-s 512) "_x" nul (bytes-byte (fx+ 8 (len mn))) mn nul (bytes-byte (fx+ 8 (len mn))) (u32-le-s 2))))
+    (object-controls!)
+    (audit-image! b nil)
+    (reject! (patch b 58 (u16-le-s 72)) "bad ELF header")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 4)) "dynamic section index")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 65521)) "missing positive")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 65522)) "dynamic section index")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 65535)) "dynamic section index")
+    (audit-image! (patch b (fx+ sym 5) (bytes-byte 3)) nil)
+    (audit-image! (synth-elf64-dynsym "_IO_stdin_used") t)
+    (audit-image! (patch (patch b (fx+ sh 4) (u32-le-s 8)) (fx+ sh 32) (u64-le-s 9999999)) nil)
+    (reject! (patch b 0 (u32-le-s 0)) "unknown image")
+    (reject! (patch b 40 (u64-le-s (len b))) "section table")
+    (reject! (patch b (fx+ sh 32) (u64-le-s 9999999)) "section span")
+    (reject! (patch (patch b (fx+ ds 56) (u64-le-s 48)) (fx+ ds 32) (u64-le-s 96)) "dynsym stride")
+    (reject! (patch b (fx+ ds 32) (u64-le-s 47)) "dynsym stride")
+    (reject! (patch b (fx+ ds 40) (u32-le-s 4)) "dynstr index")
+    (reject! (patch b (fx+ sh 132) (u32-le-s 8)) "dynstr type")
+    (reject! (patch b (fx+ sh 132) (u32-le-s 1)) "dynstr type")
+    (reject! (patch b (fx+ sym 5) (bytes-byte 2)) "missing positive")
+    (reject! (patch b (fx+ sym 5) (bytes-byte 1)) "missing positive")
+    (reject! (patch b (fx+ sym 4) (bytes-byte 2)) "missing positive")
+    (reject! (patch b (fx+ sym 6) (u16-le-s 0)) "missing positive")
+    (reject! (patch b sym (u32-le-s 1000)) "unterminated symbol")
+    (reject! (synth-elf64-dynsym mn) "missing positive")
+    (reject! (synth-elf64-dynsym "c9a_plan") "leaked ELF")
+    (reject! (synth-elf64-dynsym "_c9a_plan") "missing positive")
+    (audit-image! (patch b (fx+ sym 5) (bytes-byte 128)) nil)
+    (reject! (mach-img (edge-trie mn (u16-le-s 1)) nil) "missing Mach-O positive")
+    (reject! (mach-img (edge-trie mn (u16-le-s 2)) nil) "missing Mach-O positive")
+    (audit-image! (mach-img (edge-trie mn (u16-le-s 4)) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (s/hex-to-bytes "00ffffffffffffffff0f")) nil) nil)
+    (reject! (mach-img (edge-trie mn (u16-le-s 9)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 18)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (cat (bytes-byte 8) term nul)) nil) "trailing terminal")
+    (audit-image! m nil)
+    (audit-image! small nil)
+    (audit-image! (patch (mach-img (edge-trie "__mh_execute_header" term) nil) 12 (u32-le-s 2)) t)
+    (audit-image! (mach-img dag nil) nil)
+    (reject! (mach-img (edge-trie mn (cat (bytes-byte 8) (bytes-byte 1) nul)) nil) "missing Mach-O positive")
+    (audit-image! (mach-img (edge-trie mn (s/hex-to-bytes "2080018101")) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (s/hex-to-bytes "240100")) nil) nil)
+    (audit-image! (mach-img (edge-trie mn (cat (bytes-byte 16) term)) nil) nil)
+    (audit-image! (cat (patch (sub small 0 20) 16 (u32-le-s 1)) (u32-le-s 48) (u64-le-s 0)
+                       (u32-le-s 2147483682) (u32-le-s 48) (zeros-s 32 nil) (u32-le-s 80) (u32-le-s (len tr)) tr) nil)
+    (reject! (patch m 12 (u32-le-s 1)) "Mach-O header")
+    (reject! (patch m 32 (u32-le-s 99)) "missing export trie")
+    (reject! (patch m 16 (u32-le-s 1)) "command end mismatch")
+    (reject! (patch m 16 (u32-le-s 3)) "truncated load command")
+    (reject! (patch m 36 (u32-le-s 8)) "bad command size")
+    (reject! (patch m 32 (u32-le-s 34)) "bad command size")
+    (reject! (patch m 52 (u32-le-s 16)) "bad command size")
+    (reject! (patch m 52 (u32-le-s 32)) "bad command size")
+    (reject! (patch m 44 (u32-le-s 99999)) "bad trie span")
+    (reject! (patch m 56 (u32-le-s (len m))) "bad LC_SYMTAB")
+    (reject! (patch m 68 (u32-le-s (len m))) "bad LC_SYMTAB")
+    (reject! (patch (patch m (fx+ mo 4) nul) mo (u32-le-s 99)) "unterminated symbol")
+    (reject! (patch m (fx- (len m) 1) "z") "unterminated symbol")
+    (reject! (mach-img (edge-trie "_other" term) t) "missing Mach-O positive")
+    (reject! (mach-img (edge-trie "_c9a_hidden" term) nil) "leaked Mach-O")
+    (reject! (mach-img (edge-trie mn (u16-le-s 3)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 24)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 32)) nil) "truncated ULEB128")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "2080")) nil) "truncated ULEB128")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "200180")) nil) "truncated ULEB128")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "20018080808010")) nil) "variant index overflow")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "20010001")) nil) "trailing terminal")
+    (reject! (mach-img (edge-trie mn (u16-le-s 40)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 48)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 64)) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "800100")) nil) "bad terminal flags")
+    (reject! (mach-img (edge-trie mn (u16-le-s 8)) nil) "unterminated symbol")
+    (reject! (mach-img (edge-trie mn (u16-le-s 16)) nil) "truncated ULEB128")
+    (reject! (mach-img (edge-trie mn (cat term nul)) nil) "trailing terminal")
+    (reject! (mach-img (edge-trie mn (s/hex-to-bytes "00808080808080808010")) nil) "ULEB128 overflow")
+    (reject! (mach-img (patch tr (fx- (len tr) 5) nul) nil) "trie cycle")
+    (reject! (mach-img (shared-trie 12 0 (u32-le-s 2)) nil) "visit cap")
+    (print "[PASS] Gate 2A: ELF64 and Mach-O64 export and malformed-image controls")
+    t))
+
+;; Existing artifacts are independent inputs. A missing daemon never hides a bad library.
+(def- artifact! ((name str) (exe bool)) -> bool (!io !fs-ro)
+  (let ((p (cat "ext/ml/build/" name)))
+    (if (sh/file-p p)
+      (progn (audit-image! (read-file p) exe) (print (cat "[PASS] Gate 2B: defined export, no C9A leaks: " p)))
+      (print (cat "[SKIP] optional artifact absent: " p)))
+    t))
+
+;; Audit all available runtime formats by magic, not by build-host OS.
+(def- audit-runtime-artifacts! () -> bool (!io !fs-ro)
+  (artifact! "alien-ml-rt" t)
+  (artifact! "libalien_ml_rt.so" nil)
+  (artifact! "libalien_ml_rt.dylib" nil))
+
+
+;; C11 differential reference and hardware-boundary callers.
+(def- oracle-core () -> str
+  (string-join
+    (list
+      "#define main c9a_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      ""
+      "static unsigned launches, fail_at, grid_x, grid_y, block_x, shared;"
+      "static CUfunction last;"
+      "static const char *entry;"
+      "static CUresult capture_launch(CUfunction fn, unsigned x, unsigned y, unsigned z, unsigned bx,"
+      "                               unsigned by, unsigned bz, unsigned sm, CUstream stream, void **args, void **extra) {"
+      "    (void)stream;"
+      "    assert(fn && args && !extra && z && by && bz);"
+      "    last = fn;"
+      "    grid_x = x;"
+      "    grid_y = y;"
+      "    block_x = bx;"
+      "    shared = sm;"
+      "    return ++launches == fail_at ? 73 : CUDA_SUCCESS;"
+      "}"
+      "static CUresult resolve(CUfunction *fn, CUmodule mod, const char *name) {"
+      "    assert(mod);"
+      "    entry = name;"
+      "    *fn = (CUfunction)(uintptr_t)99;"
+      "    return CUDA_SUCCESS;"
+      "}"
+      "static void reduction(RtState *st) {"
+      "    const int64_t rows[] = {0,1,8,32,63,64,65,127,128,129,4096,16648,262144,INT64_MAX};"
+      "    for (int tag=1; tag<=15; ++tag) for (int o=1; o<=1024; o*=4)"
+      "    for (int i=1; i<=4096; i*=2) for (unsigned j=0; j<sizeof(rows)/sizeof(*rows); ++j) {"
+      "        RtColredGeom g = {0};"
+      "        uint64_t n=rows[j], gx=(i+31)/32, tiles=gx*o, split=(511+tiles)/tiles;"
+      "        while (split>1 && ((split-1)*64>=n || (split-1)*(split-1)>=n)) --split;"
+      "        uint64_t rpb=n?(n+split-1)/split:1;"
+      "        split=n?(n+rpb-1)/rpb:1;"
+      "        uint64_t need=split>1?split*o*i*((tag&12)?8:4):0;"
+      "        uint64_t mode=(tag&3)==1?1:(tag&3)==2?10:(tag&4)?11:12;"
+      "        assert(c9a_colred(o,n,i,tag,&g,sizeof g)==1);"
+      "        assert(g.gx==gx && g.gz==(unsigned)o && g.split==split && g.rpb==rpb && g.need==need);"
+      "        assert(g.mode==mode && g.partial_mode==(mode&8) && g.k1==((tag&8)?2:(tag&4)?1:0));"
+      "        assert(g.kp==((tag&8)?3:g.k1) && g.k2==((tag&8)?4:g.k1));"
+      "        assert(rt_colred_scratch_bytes(o,n,i,tag)==need);"
+      "    }"
+      "    RtColredGeom g = {0};"
+      "    assert(!c9a_colred(1,1,1,1,&g,-1) && !c9a_colred(1,1,1,1,&g,79));"
+      "    assert(!c9a_colred(65536,2,2,3,&g,80) && !c9a_colred(1,0,INT64_MAX,1,&g,80));"
+      "    assert(!c9a_colred(1,INT64_MIN,1,1,&g,80) && c9a_colred(65535,1,68719476704LL,1,&g,80));"
+      "    assert(c9a_workspace(1,-1,128,1,1,0,8)==1 && c9a_workspace(0,0,1,0,0,0,8)==2);"
+      "    assert(c9a_workspace(0,0,1,1,0,1,8)==3 && !c9a_workspace(0,0,1,1,1,1,8));"
+      "    assert(c9a_failure(1,2)==34 && c9a_failure(0,2)==35 && c9a_failure(0,1)==36);"
+      "    const char prefix[129] = {0};"
+      "    assert(c9a_match(prefix, sizeof prefix, prefix, 128, 1));"
+      "    assert(!c9a_match(prefix, sizeof prefix, prefix, 129, 1));"
+      "    assert(c9a_match(\"abc\",3,\"ab\",2,1) && !c9a_match(\"abc\",3,\"ab\",2,0) && !c9a_match(\"\",-1,\"\",1,1));"
+      "    assert(c9a_candidate(\"abc\",3,\"abc\",3,7,7,64,64,1,1,0,-1));"
+      "    for (int j=0;j<7;j++) assert(!c9a_candidate(\"abc\",3,\"abc\",3,7+j%2,7,64+(j==2),64,1+(j==4),1+(j==6),j==0,1));"
+      "    AlienArg a[5] = {0};"
+      "    RtKernel k = {0};"
+      "    RtSlot *slots[] = {&st->slots[1],&st->slots[2]};"
+      "    k.colred=9;"
+      "    k.bx=64;"
+      "    slots[0]->numel=a[0].len=128*32;"
+      "    slots[1]->numel=a[1].len=32;"
+      "    slots[0]->dev_ptr=1;"
+      "    slots[1]->dev_ptr=2;"
+      "    a[0].kind=1;"
+      "    a[1].kind=2;"
+      "    a[2].dtype=a[3].dtype=a[4].dtype=4;"
+      "    a[2].val.i64=1;"
+      "    a[3].val.i64=128;"
+      "    a[4].val.i64=32;"
+      "    int64_t dims[3]={0};"
+      "    CUdeviceptr in=0,out=0;"
+      "    assert(rt_colred_try_route(&k,1,1,1,5,a,slots,dims,&in,&out) && dims[1]==128 && in==1 && out==2);"
+      "    assert(!c9a_route(9,1,1,1,64,8,a,-1,4096,32,1,2,dims,24));"
+      "    assert(!c9a_route(9,1,1,1,64,8,a,160,4096,32,1,1,dims,24));"
+      "    a[3].val.i64=INT64_MAX;"
+      "    assert(!c9a_route(9,1,1,1,64,8,a,160,INT64_MAX,32,1,2,dims,24));"
+      "    bool submitted=false;"
+      "    for(int i=0;i<5;i++) st->cu.fn_colred[i]=(CUfunction)(uintptr_t)(i+1);"
+      "    fail_at=launches+2;"
+      "    assert(rt_cuda_colred_sum(st,9,1,2,1,128,32,3,1024,&submitted)==73 && submitted && last==st->cu.fn_colred[4]);"
+      "    assert(rt_cuda_colred_sum(st,1,1,2,1,32,32,0,0,&submitted)==0 && submitted && grid_y==1 && block_x==32);"
+      "}"
+      "static void cast_sym(RtState *st) {"
+      "    uint64_t p[3]={0};"
+      "    const int src[]={0,0,8,7,8,7}, dst[]={8,7,0,0,7,8};"
+      "    const uint64_t sizes[]={0,1,7,8,9,2048,2049,33554431,33554432,33554433,268435464,UINT64_MAX};"
+      "    for (int i=0;i<6;i++) for (unsigned j=0;j<sizeof(sizes)/sizeof(*sizes);j++) for (int mis=0;mis<2;mis++) {"
+      "        uint64_t n=sizes[j], v=mis?0:n/8, work=n-v*8;"
+      "        if(v>work) work=v;"
+      "        uint64_t gx=work?1+(work-1)/256:1;"
+      "        assert(c9a_cast(src[i],dst[i],16,32+mis,n,p,24)==i);"
+      "        assert(p[0]==v && p[1]==(gx>131072?131072:gx) && p[2]==256);"
+      "        assert(p[1] == (uint64_t)ck_as_grid_1d((int64_t)work, 256, 1));"
+      "    }"
+      "    assert(c9a_cast(0,0,0,0,1,p,24)==-1 && c9a_cast(7,8,0,0,1,p,-8)==-1);"
+      "    assert(c9a_mode(\"0\",1)==0 && c9a_mode(\"auto\",4)==2 && c9a_mode(\"1\",1)==1 && c9a_mode(\"01\",2)==-1);"
+      "    assert(c9a_cache(g_rt_cuda_cast,-1,1,2,1)==-1);"
+      "    assert(rt_cast_entry(st,1)==0 && rt_cast_entry(st,0)==-1);"
+      "    g_rt_cuda_cast[0].st=st;"
+      "    g_rt_cuda_cast[0].mod=(CUmodule)(uintptr_t)1;"
+      "    g_rt_cuda_cast[0].fn[3]=(CUfunction)(uintptr_t)1;"
+      "    assert(rt_cast_entry(st,1)==64);"
+      "    char ec[64]={0}, msg[128]={0};"
+      "    unsetenv(\"ALIEN_ML_CUDA_CAST\");"
+      "    fail_at=launches+1;"
+      "    assert(rt_cuda_cast_launch(st,7,0,16,32,0,ec,msg,sizeof msg)==1 && launches<fail_at);"
+      "    assert(rt_cuda_cast_launch(st,7,0,16,32,8,ec,msg,sizeof msg)==-1 && !strcmp(msg,\"CUDA cast launch failed: 73\"));"
+      "    rt_cuda_cast_unbind(st);"
+      "    assert(!g_rt_cuda_cast[0].st);"
+      "    RtSymGemm sg={0};"
+      "    RtSymLaunch l={0};"
+      "    sg.state=1;"
+      "    sg.fn_f32=sg.fn_bf16=sg.fn_f16=(CUfunction)(uintptr_t)3;"
+      "    for(int t=0;t<4;t++) for(int f=0;f<9;f++) for(int d=0;d<=9;d++) {"
+      "        int ok=(d==0 || d==7 || d==8) && f<6;"
+      "        assert(rt_sym_gemm_plan(&sg,d,65,129,17,t&1,t&2,130,131,132,f,&l)==ok);"
+      "        if(ok) assert(l.gx==3 && l.gy==2 && l.block==(d?128:256) && l.sam==((t&1)?1:130) &&"
+      "                      l.sak==((t&1)?130:1) && l.sbk==((t&2)?1:131) && l.sbn==((t&2)?131:1) && l.ldc==132 && l.flags==(unsigned)f);"
+      "    }"
+      "    assert(!rt_sym_gemm_plan(&sg,0,4194241,1,1,0,0,1,1,1,0,&l));"
+      "    assert(c9a_sym(0,1,1,1,0,0,1,1,1,0,&l,47)==-1 && c9a_sym(0,1,1,1,0,0,1,1,1,0,&l,-1)==-1);"
+      "    assert(rt_sym_gemm_plan(&sg,7,4194240,1,1,0,0,1,1,1,0,&l));"
+      "    assert(rt_sym_gemm_launch(st,&sg,&l,1,2,0,3,4194240,1,1,ec,msg,sizeof msg)==1 && grid_y==65535);"
+      "    int64_t stats[9]={0};"
+      "    sg.lt_cold_max_ns=UINT64_MAX;"
+      "    sg.load_ns=1001;"
+      "    sg.state=-1;"
+      "    rt_sym_gemm_stats(&sg,stats);"
+      "    assert(stats[1]==-1 && stats[2]==1 && stats[7]==UINT64_MAX/1000 && stats[8]==1);"
+      "    rt_sym_gemm_stats_reset(&sg);"
+      "    assert(sg.hits==0 && sg.lt_cold_max_ns==0 && sg.load_ns==1001 && sg.state==-1);"
+      "    assert(!c9a_stats(&sg,-1,0,stats,72) && !c9a_stats(&sg,96,0,stats,-1));"
+      "}")
+    "\n"))
+
+
+;; C11 differential reference and hardware-boundary callers.
+(def- oracle-quant () -> str
+  (string-join
+    (list
+      "static void quant_plans(void) {"
+      "    uint64_t args[11]={0};"
+      "    C9Slot s[11]={0};"
+      "    C9Plan p={0};"
+      "    const unsigned batches[]={1,2,8,9,16,17,32,33,256,4096};"
+      "    const unsigned cols[]={8,32,128,512,2048,4128};"
+      "    const unsigned rows[]={1,17,2048,4096,5120,4194304};"
+      "    unsigned seen=0;"
+      "    for(unsigned i=0;i<10;i++) for(unsigned j=0;j<6;j++) for(unsigned h=0;h<6;h++)"
+      "    for(unsigned w=0;w<2;w++) for(unsigned dtype=7;dtype<=8;dtype++) {"
+      "        unsigned m=batches[i], n=rows[j], k=cols[h], out=3+w, ep=7+2*w;"
+      "        uint64_t groups=(k+127)/128;"
+      "        args[out+1]=m;"
+      "        args[out+2]=n;"
+      "        args[out+3]=k;"
+      "        if(w) args[8]=128;"
+      "        s[0]=(C9Slot){1,16,(int64_t)m*k,dtype};"
+      "        s[1]=(C9Slot){2,1ULL<<40,(int64_t)n*k/(w?8:1),w?2:9};"
+      "        s[2]=(C9Slot){3,2ULL<<40,w?n*groups:n,0};"
+      "        s[3]=(C9Slot){4,3ULL<<40,n*groups,0};"
+      "        s[out]=(C9Slot){5,4ULL<<40,(int64_t)m*n,0};"
+      "        s[ep]=(C9Slot){UINT64_MAX,0,0,0};"
+      "        s[ep+1]=s[out];"
+      "        assert(c9a_plan(4+w,args,88,s,352,rt_qmma_specs,440,1,&p,sizeof p)==1);"
+      "        int id=-1;"
+      "        if(m>=2 && !(k%32)) {"
+      "            if(m<=16 && !(k%128)) id=(w?9:7)+(m>8);"
+      "            else if(w) id=m<=32?6:(m>=256 && n>=5120 && k<=4096?4:5);"
+      "            else if(m<=32) id=(n>=4096 && !(k%128))?2:3;"
+      "            else id=m<256 || n<=2048?1:0;"
+      "        }"
+      "        if(id>=0) {"
+      "            const RtQmmaSpec *q=&rt_qmma_specs[id];"
+      "            unsigned x=(m+q->bm-1)/q->bm, y=(n+q->bn-1)/q->bn, b=q->threads, sm=q->smem;"
+      "            if(!b) {"
+      "                unsigned warps=k<256?1:k>=2048?8:k/256;"
+      "                unsigned tmp=x;"
+      "                x=y;"
+      "                y=tmp;"
+      "                b=32*warps;"
+      "                sm=warps*(q->bm/8)*512;"
+      "            }"
+      "            if(y>65535 || k%q->bk) id=-1;"
+      "            else {"
+      "                seen|=1u<<id;"
+      "                assert(p.fn==8u+id && p.gx==x && p.gy==y && p.bx==b && p.smem==sm);"
+      "            }"
+      "        }"
+      "        if(id<0) assert(p.fn==4+w && p.gx==((n+31)/32)*((m+15)/16) && p.bx==256 && !p.smem);"
+      "        assert(p.half==(dtype==7) && p.m==m && p.n==n && p.k==k && p.y==p.residual);"
+      "        s[ep+1].dev++;"
+      "        assert(c9a_plan(4+w,args,88,s,352,rt_qmma_specs,440,1,&p,sizeof p)==-9);"
+      "    }"
+      "    assert(seen==2047);"
+      "    assert(c9a_handles(4,args,-1)<0 && c9a_handles(10,args,87)<0);"
+      "    assert(c9a_plan(5,args,88,s,351,rt_qmma_specs,440,1,&p,96)<0);"
+      "    assert(c9a_plan(5,args,88,s,352,rt_qmma_specs,-1,1,&p,96)<0);"
+      "    assert(c9a_plan(5,args,88,s,352,rt_qmma_specs,440,1,&p,-1)<0);"
+      "    args[5]=INT64_MIN;"
+      "    assert(c9a_handles(5,args,88)==-7);"
+      "    args[5]=INT32_MAX;"
+      "    args[6]=INT32_MAX;"
+      "    args[7]=INT32_MAX-7;"
+      "    assert(c9a_handles(5,args,88)==1567);"
+      "    args[8]=0;"
+      "    assert(c9a_handles(5,args,88)==-7);"
+      "    args[8]=UINT64_MAX;"
+      "    assert(c9a_handles(5,args,88)==-7);"
+      "    args[3]=args[4]=INT32_MAX;"
+      "    s[0]=(C9Slot){1,1,(int64_t)INT32_MAX*INT32_MAX,0};"
+      "    s[1]=(C9Slot){2,1ULL<<63,s[0].numel,9};"
+      "    s[2]=(C9Slot){3,UINT64_MAX-100,INT32_MAX,0};"
+      "    assert(c9a_plan(0,args,88,s,352,rt_qmma_specs,440,1,&p,96)==-8);"
+      "    assert(!c9a_ceil(INT64_MIN,-1) && !c9a_ceil(123,0) && c9a_ceil(INT64_MAX,1)==INT64_MAX);"
+      "    assert(c9a_words(UINT32_MAX,UINT32_MAX)==(INT64_C(1)<<32)*(UINT32_MAX/8) && !c9a_words(-1,128));"
+      "    assert(rt_w4t_ceil_div(17,16)==2 && rt_w4t_packed_words(17,128)==512);"
+      "}")
+    "\n"))
+
+;; Drive the production RPC entrypoints through real slot lookup and mock CUDA launches.
+(def- oracle-wire () -> str
+  (string-join
+    (list
+      "static void wire(RtState *st) {"
+      "    char ec[64]={0}, msg[256]={0}, id[8][32]={{0}};"
+      "    for(int i=1;i<=7;i++) {"
+      "        RtSlot *slot=&st->slots[i];"
+      "        slot->gen=1;"
+      "        slot->in_use=slot->is_cuda=true;"
+      "        slot->dev_ptr=65536*i;"
+      "        snprintf(id[i],sizeof id[i],\"%llu\",(unsigned long long)rt_make_handle(i,1));"
+      "    }"
+      "    const char *v[]={\"QUANT_PACK_W8\",\"QUANT_PACK_W4\",\"QUANT_W8A16_GEMV\",\"QUANT_W4A16_GEMV\",\"QUANT_W8A16_GEMM\",\"QUANT_W4A16_GEMM\",\"QUANT_WARMUP\",\"W4T_PACK\",\"W4T_GEMV\"};"
+      "    int counts[]={8,11,12,14,12,14,3,7,14};"
+      "    for(int i=0;i<9;i++) {"
+      "        assert(c9a_dispatch(v[i],strlen(v[i]),counts[i],i>=7,1)==(i<6?i:i+2));"
+      "        assert(c9a_dispatch(v[i],strlen(v[i]),-1,i>=7,0)==(i<7?-2:i==7?-10:-11));"
+      "    }"
+      "    char long_bad[17];"
+      "    memset(long_bad,'X',sizeof long_bad);"
+      "    assert(!rt_cuda_quant_try_dispatch(st,long_bad,NULL,INT_MIN,ec,msg,sizeof msg));"
+      "    assert(!rt_cuda_w4_turbo_try_dispatch(st,long_bad,NULL,INT_MIN,ec,msg,sizeof msg));"
+      "    assert(!c9a_supported(1,\"sm_80a\",6) && !c9a_supported(1,\"sm_80\",-1) && c9a_supported(1,\"sm_090\",6));"
+      "    char *q[]={NULL,NULL,NULL,id[1],id[2],id[3],\"16\",\"128\",NULL,NULL,NULL,NULL,NULL,NULL};"
+      "#define Q(i,n) rt_cuda_quant_try_dispatch(st,v[i],q,n,ec,msg,sizeof msg)"
+      "#define W(i,n) rt_cuda_w4_turbo_try_dispatch(st,v[i],q,n,ec,msg,sizeof msg)"
+      "    assert(Q(0,3)==-1 && !strcmp(ec,\"ERR_UNSUPPORTED\"));"
+      "    assert(W(7,3)==-1 && !strcmp(ec,\"ERR_PARSE\"));"
+      "    st->is_cuda=st->cu.loaded=st->cu.is_mock=st->cu.is_capturing=true;"
+      "    strcpy(st->sm_arch,\"sm_80\");"
+      "    assert(W(7,7)==-1 && !strcmp(ec,\"ERR_UNSUPPORTED\"));"
+      "    assert(Q(6,4)==-1 && !strcmp(ec,\"ERR_UNSUPPORTED\"));"
+      "    st->cu.is_mock=false;"
+      "    assert(Q(6,4)==-1 && !strcmp(ec,\"ERR_PARSE\"));"
+      "    assert(Q(6,3)==-1 && !strcmp(msg,\"run QUANT_WARMUP before CUDA Graph capture\"));"
+      "    assert(Q(0,8)==-1 && strstr(msg,\"distinct CUDA slots\"));"
+      "    RtSlot *s=st->slots;"
+      "    s[1].dtype=DT_F16;"
+      "    s[1].numel=2048;"
+      "    s[2].dtype=DT_U8;"
+      "    s[2].numel=2048;"
+      "    s[3].dtype=DT_F32;"
+      "    s[3].numel=16;"
+      "    assert(Q(0,8)==-1 && strstr(msg,\"WARMUP\"));"
+      "    st->cu.quant_mod=(CUmodule)(uintptr_t)1;"
+      "    for(int i=0;i<8;i++) st->cu.quant_fn[i]=(CUfunction)(uintptr_t)(i+1);"
+      "    assert(Q(0,8)==1 && grid_x==16 && block_x==128);"
+      "    s[2].dev_ptr=s[1].dev_ptr+4095;"
+      "    assert(Q(0,8)==-1 && strstr(msg,\"distinct\"));"
+      "    s[2].dev_ptr=s[1].dev_ptr+4096;"
+      "    assert(Q(0,8)==1);"
+      "    s[2].dtype=DT_U32;"
+      "    s[2].numel=256;"
+      "    s[4].dtype=DT_F32;"
+      "    s[4].numel=16;"
+      "    q[6] = id[4];"
+      "    q[7] = \"16\";"
+      "    q[8] = \"128\";"
+      "    q[9] = \"128\";"
+      "    q[10] = \"1\";"
+      "    assert(Q(1,11)==1 && grid_x==4 && last==st->cu.quant_fn[1]);"
+      "    q[7] = id[5];"
+      "    q[8] = \"2\";"
+      "    q[9] = \"16\";"
+      "    q[10] = \"128\";"
+      "    q[11] = \"128\";"
+      "    q[12] = \"0\";"
+      "    q[13] = id[5];"
+      "    s[1].numel=256;"
+      "    s[5].dtype=DT_F32;"
+      "    s[5].numel=32;"
+      "    assert(Q(3,14)==1 && !strcmp(entry,\"qmmv_w4_t1_f16\") && shared==512 && block_x==32);"
+      "    s[1].dev_ptr++;"
+      "    assert(Q(3,14)==1 && last==st->cu.quant_fn[6] && shared==7168);"
+      "    s[1].dev_ptr--;"
+      "    fail_at=launches+1;"
+      "    assert(Q(5,14)==-1 && !strcmp(msg,\"QUANT_W4A16_GEMM tensor-core launch failed: 73\"));"
+      "    q[5] = \"16\";"
+      "    q[6] = \"128\";"
+      "    assert(W(7,7)==-1 && strstr(msg,\"distinct u32\"));"
+      "    s[1].dtype=DT_U32;"
+      "    assert(W(7,7)==-1 && !strcmp(ec,\"ERR_CUDA\") && strstr(msg,\"capture\"));"
+      "    st->cu.w4t_mod=(CUmodule)(uintptr_t)1;"
+      "    st->cu.fn_w4t_pack=(CUfunction)(uintptr_t)11;"
+      "    assert(W(7,7)==1 && grid_x==1 && block_x==256);"
+      "    s[1].dtype=s[5].dtype=DT_BF16;"
+      "    q[5] = id[3];"
+      "    q[6] = q[7] = q[8] = \"0\";"
+      "    q[9] = id[5];"
+      "    q[10] = \"2\";"
+      "    q[11] = \"16\";"
+      "    q[12] = q[13] = \"128\";"
+      "    assert(W(8,14)==1 && !strcmp(entry,\"w4t_mmv_bf16\") && shared==8704);"
+      "    q[8]=id[5];"
+      "    assert(W(8,14)==-1 && strstr(msg,\"distinct from all\"));"
+      "    q[10]=\"9\";"
+      "    assert(W(8,14)==-1 && strstr(msg,\"M in\"));"
+      "    const char *fmt=\"ERR_CUDA|@ launch failed: #\";"
+      "    for(unsigned sz=0;sz<=64;sz++) {"
+      "        char ref[80];"
+      "        memset(ref,0x5a,sizeof ref);"
+      "        memset(msg,0x5a,sizeof ref);"
+      "        snprintf(ref,sz,\"%s launch failed: %d\",v[0],INT_MIN);"
+      "        assert(c9a_error(fmt,strlen(fmt),v[0],strlen(v[0]),INT_MIN,ec,sizeof ec,msg,sz)==1);"
+      "        assert(!strcmp(ec,\"ERR_CUDA\") && !memcmp(msg,ref,sizeof ref));"
+      "    }"
+      "    assert(!c9a_error(fmt,-1,NULL,0,0,ec,64,msg,256) && !c9a_error(fmt,strlen(fmt),NULL,0,0,ec,64,msg,-1));"
+      "}"
+      "int main(void) {"
+      "    RtState *st=calloc(1,sizeof(*st));"
+      "    assert(st);"
+      "    st->cu.cuLaunchKernel=capture_launch;"
+      "    st->cu.cuModuleGetFunction=resolve;"
+      "    reduction(st);"
+      "    cast_sym(st);"
+      "    quant_plans();"
+      "    wire(st);"
+      "    free(st);"
+      "    puts(\"C9A_DIFF_ORACLE_OK\");"
+      "    return 0;"
+      "}")
+    "\n"))
+
+;; A successful link is insufficient: exercise the generated trap instruction.
+(def- probe-trap ((src str) (exe str) (choices (list (list str)))) -> (list str) (!exec !io)
+  (if (null choices) (error "No compiler produced SIGILL or SIGTRAP for deliberate UB")
+    (let* ((cmd (car choices)) (cr (sh/exec-cmd (append cmd (list src "-o" exe)) ""))
+           (rc (if (fx= (at cr 0) 0) (at (sh/exec-cmd (list exe) "") 0) -1)))
+      (if (or (fx= rc 132) (fx= rc 133))
+        (progn (print (cat "[PASS] deliberate overflow trap rc=" (str rc) " " (str cmd))) cmd)
+        (probe-trap src exe (cdr choices))))))
+
+;; Probe both Clang and GCC's runtime-free options. Never silently drop an explicit override.
+(def- trap-options ((cc str)) -> (list (list str))
+  (let ((base (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fno-sanitize-recover=all")))
+    (list (append base (list "-fsanitize-trap=undefined")) (append base (list "-fsanitize-undefined-trap-on-error")))))
+
+(def- resolve-trapping-ubsan! ((tmp str)) -> (list str) (!fs !fs-ro !exec !io)
+  (let* ((src (sh/path-join tmp "probe.c")) (exe (sh/path-join tmp "probe"))
+         (cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+         (opts (if (fx> (len cc) 0) (trap-options cc)
+                 (append (trap-options "clang") (trap-options "gcc") (trap-options "cc")))))
+    (write-file src "#include <limits.h>\nvolatile int x=INT_MAX;\nint main(void) { volatile int y=x+1; (void)y; return 0; }\n")
+    (probe-trap src exe opts)))
+
+;; Each header independently diagnoses the missing macro. Match its own name,
+;; not a downstream include error. The positive build uses the real daemon TU.
+(def- guards! ((cc str) (tmp str) (names (list str))) -> bool (!fs !exec)
+  (if (null names) t
+    (let* ((file (cat "rt_cuda_" (car names) ".h")) (src (sh/path-join tmp "missing.c"))
+           (_w (write-file src (cat "#include \"" file "\"\n")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-E" "-Iext/ml" "-UALIEN_ML_HAVE_C9A_LEAVES" src "-o" "/dev/null") "")))
+      (chk! (cat "missing guard: " file) (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (cat file " requires ALIEN_ML_HAVE_C9A_LEAVES"))))
+      (guards! cc tmp (cdr names)))))
+
+;; Compile the actual five changed C callers, not substitute implementations.
+(def- callers! ((cmd (list str)) (tmp str)) -> bool (!fs !fs-ro !exec !io)
+  ;; Keep the CPU cache private too: the normal aggregate overlay caches W1C under ext/ml/build.
+  (let* ((built (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                   "--batch-w2" "w2+w4" "--visibility" "hidden" "--out-dir" tmp) ""))
+         (_b (chk! (cat "temporary leaf build " (at built 2)) (fx= (at built 0) 0)))
+         (cpu (rb/cpu-leaf-link-flags-at "." (sh/path-join tmp "cpu")))
+         (_cpu (chk! (cat "temporary CPU leaves " (str (cdr cpu))) (eq (car cpu) 'ok)))
+         (src (sh/path-join tmp "callers.c")) (exe (sh/path-join tmp "callers"))
+         (_w (write-file src (cat (oracle-core) "\n" (oracle-quant) "\n" (oracle-wire) "\n")))
+         (cc (sh/exec-cmd (append cmd (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter" "-I." "-Iext/ml"
+                                          "-ffp-contract=off" "-fno-fast-math" src)
+                                  (s/split-lines (s/trim (at built 1))) (cdr cpu) (list "-o" exe "-pthread" "-ldl" "-lm")) "")))
+    (chk! (cat "caller compile failed: " (at cc 2)) (fx= (at cc 0) 0))
+    (let ((res (sh/exec-cmd (list exe) "")))
+      (chk! (cat "caller execution failed: " (str res)) (and (fx= (at res 0) 0) (s/contains (at res 1) "C9A_DIFF_ORACLE_OK"))))
+    (print "[PASS] 18/18 leaves, trapping UBSan, real dispatch and launch callers with driver doubles")
+    t))
+
+;; Entrypoint. The runtime directory is optional and read-only throughout.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((dir (sh/mktemp-dir "m18_c9a_fs_")))
+    (chk! "mktemp-dir failed" (stringp dir))
+    (let* ((tmp (str dir))
+           (tr (xa-try (lambda () -> bool
+                  (audit-module-3targets! (find-tool "alien-run") tmp "c9a" "ext/ml/kernels/rt_c9a_cuda_leaves.aln" "" (c9a-syms))
+                  (print "[PASS] ELF64 x86-64 + AArch64, Mach-O64 AArch64: exact hidden census, zero UND/relocations")
+                  (run-synthetic-audit-controls!)
+                  (audit-runtime-artifacts!)
+                  (let ((cmd (resolve-trapping-ubsan! tmp)))
+                    (guards! (car cmd) tmp '("quant" "quant_w4_turbo" "colred" "gemm_sym" "cast"))
+                    (print "[PASS] 5/5 missing-macro probes failed closed")
+                    (callers! cmd tmp))))))
+      (sh/rm-rf tmp)
+      (if (eq (at tr 0) 'ok) (progn (print "M18_C9A_CUDA_QUANT_CAST_GEMM_FS_OK") 0) (error (str (at tr 1)))))))

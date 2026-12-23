@@ -158,7 +158,7 @@
          (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
          (ok-lf (and ok0
                      (run-step! "compile freestanding rt_lib leaves"
-                                (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                       "--alien" alien-bin "--out-dir" pdir)
                                 nil nil)))
          (ok1 (and ok-lf

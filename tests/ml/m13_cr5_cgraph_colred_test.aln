@@ -224,9 +224,15 @@
                                  "--out-dir" dir "--only" "colred") ""))
          (_g (check (fx= 0 (at gen 0)) (cat "emit colred overlay: " (at gen 2))))
          (src (sh/path-join dir "colred_tool.c")) (bin (sh/path-join dir "colred_tool"))
-         (_w (sh/write-atomic src (cat "#define RT_CUDA_COLRED_PTX_ONLY 1\n#include <stdio.h>\n"
+         (_w (sh/write-atomic src (cat "#define ALIEN_ML_HAVE_C9A_LEAVES 1\n#define RT_CUDA_COLRED_PTX_ONLY 1\n#include <stdio.h>\n"
+                                       "#include <string.h>\n"
                                        "#include \"rt_cuda_colred.h\"\n"
                                        "int main(int argc, char **argv) {\n  (void)argv;\n"
+                                       "  /* Match the c9a_match bounds on the actual generated prefixes. */\n"
+                                       "  for (size_t i = 0; i < sizeof(RT_COLRED_PTX_HEADERS) / sizeof(RT_COLRED_PTX_HEADERS[0]); ++i) {\n"
+                                       "    size_t n = strlen(RT_COLRED_PTX_HEADERS[i]);\n"
+                                       "    if (!n || n > 128) return 1;\n"
+                                       "  }\n"
                                        "  if (argc < 2) { fputs(RT_CUDA_COLRED_PTX, stdout); return 0; }\n"
                                        "  for (size_t i = 0; i < sizeof(RT_COLRED_TRUSTED) / sizeof(RT_COLRED_TRUSTED[0]); ++i)\n"
                                        "    printf(\"%s %d %u %s\\n\", RT_COLRED_TRUSTED[i].name, RT_COLRED_TRUSTED[i].nparams,\n"
