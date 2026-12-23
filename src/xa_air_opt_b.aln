@@ -1379,3 +1379,99 @@
            (xa-air-opt-pri-loop-v-fast blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc)
              (cond ((null succs) pv) ((null (cdr succs)) (let ((s0 (car succs))) (vec-set pv s0 (cons b (vec-ref pv s0)))))
                    (t (xa-air-opt-add-preds-v b succs pv))))))))))
+;; True when any `(C P)` term of a `len-lin` fact references a variable in `dset`.
+(def- xa-air-vsu-tc-ll-hit-p (terms dset) -> bool
+  (cond
+    ((null terms) nil)
+    ((and (pairp (car terms)) (pairp (cdr (car terms))) (has dset (nth 1 (car terms)))) t)
+    (t (xa-air-vsu-tc-ll-hit-p (cdr terms) dset))))
+;; True when any fact in `fs` (`len-of`/`len-lin`) references a variable in `dset`.
+(def- xa-air-vsu-tc-facts-hit-p (fs dset) -> bool
+  (cond
+    ((null fs) nil)
+    ((let ((f (car fs)))
+       (and (pairp f) (pairp (cdr f))
+            (or (and (equal (car f) "len-of") (has dset (nth 1 f)))
+                (and (equal (car f) "len-lin")
+                     (xa-air-vsu-tc-ll-hit-p (cdr (cdr f)) dset)))))
+     t)
+    (t (xa-air-vsu-tc-facts-hit-p (cdr fs) dset))))
+;; True when any operand in `wl` (`'var`/`'blk-ref`/`'sw-arm`/`'imm-fact`) hits `dset`.
+(def- xa-air-vsu-tc-ops-hit-p (wl dset) -> bool
+  (if (null wl)
+    nil
+    (let* ((a (car wl)) (rem (cdr wl)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((and (eq tg 'var) (has dset (xa-air-v-op-arg1 a))) t)
+        ((eq tg 'blk-ref)
+         (let ((as (xa-air-v-op-arg2 a)))
+           (xa-air-vsu-tc-ops-hit-p (if (null rem) as (xa-rev-prepend as rem)) dset)))
+        ((eq tg 'sw-arm) (xa-air-vsu-tc-ops-hit-p (cons (nth 2 a) rem) dset))
+        ((and (eq tg 'imm-fact) (xa-air-vsu-tc-facts-hit-p (list (nth 1 a)) dset)) t)
+        (t (xa-air-vsu-tc-ops-hit-p rem dset))))))
+;; True when any block parameter fact in `ps` references `dset`.
+(def- xa-air-vsu-tc-ps-hit-p (ps dset) -> bool
+  (cond
+    ((null ps) nil)
+    ((xa-air-vsu-tc-facts-hit-p (xa-air-v-param-facts (car ps)) dset) t)
+    (t (xa-air-vsu-tc-ps-hit-p (cdr ps) dset))))
+;; True when any inst in `iv[i..n)` is `h.case` or references `dset` in operands or facts.
+(def- xa-air-vsu-tc-iv-hit-p ((iv vec) (i i64) (n i64) dset) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (vec-ref iv i)))
+       (or (equal (str (xa-air-inst-op ins)) "h.case")
+           (xa-air-vsu-tc-ops-hit-p (xa-air-inst-args ins) dset)
+           (xa-air-vsu-tc-facts-hit-p (xa-air-inst-facts ins) dset)))
+     t)
+    (t (xa-air-vsu-tc-iv-hit-p iv (fx+ i 1) n dset))))
+;; True when every `dset` var referenced in edge args `ops` is covered by `sm`.
+(def- xa-air-vsu-tc-edge-ok-p (ops dset sm) -> bool
+  (if (null ops)
+    t
+    (let ((a (car ops)))
+      (if (and (eq (xa-air-v-op-tag a) 'var)
+               (let ((vn (xa-air-v-op-arg1 a)))
+                 (and (has dset vn) (not (has sm vn)))))
+        nil
+        (xa-air-vsu-tc-edge-ok-p (cdr ops) dset sm)))))
+;; DFS from `wl` stopping at `tid` over all CFG edges (including `h.catch.enter`):
+;; returns the reachable block map `seen` when clean, or `'bad` on any hazard.
+(def- xa-air-vsu-tc-arm-walk (wl (blocks vec) bi dset seen)
+  (if (null wl)
+    seen
+    (let ((u (car wl)) (rem (cdr wl)))
+      (if (has seen u)
+        (xa-air-vsu-tc-arm-walk rem blocks bi dset seen)
+        (let* ((ub (vec-ref blocks u)) (iv (xa-air-blk-insts ub)) (tm (xa-air-blk-term ub)))
+          (if (or (xa-air-vsu-tc-ps-hit-p (xa-air-blk-params ub) dset)
+                  (xa-air-vsu-tc-iv-hit-p iv 0 (vec-len iv) dset)
+                  (and (not (null tm))
+                       (xa-air-vsu-tc-ops-hit-p (xa-air-term-args tm) dset)))
+            'bad
+            (xa-air-vsu-tc-arm-walk (xa-rev-prepend (xa-air-opt-blk-succs ub bi) rem)
+              blocks bi dset (put seen u t))))))))
+;; Cached guard for threading `b -> tblk` directly to `arm` (`aid`): reuses per-`tid` header
+;; `dset` and per-`(tid, aid)` region reachability/hazard in `cc = (cons dm rm)`.
+(def xa-air-vsu-tc-arm-check ((aid i64) (tid i64) (b i64) (blocks vec) bi tblk tps arm sm cc)
+  (if (or (fx= aid tid)
+          (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks aid)) "handler"))
+    (cons nil cc)
+    (let* ((dm (car cc)) (rm (cdr cc)) (d0 (get dm tid))
+           (dr (if (null d0)
+                 (let* ((tiv (xa-air-blk-insts tblk))
+                        (ds (xa-air-opt-loop-dset tps
+                              (xa-air-opt-loop-dset-insts tiv 0 (vec-len tiv) (map)))))
+                   (cons ds (put dm tid ds)))
+                 (cons d0 dm)))
+           (dset (car dr)) (dm1 (cdr dr)))
+      (if (not (xa-air-vsu-tc-edge-ok-p (nth 2 arm) dset sm))
+        (cons nil (cons dm1 rm))
+        (let* ((rk (fx+ (fx* tid (vec-len blocks)) aid)) (r0 (get rm rk))
+               (rr (if (null r0)
+                     (let ((rg (xa-air-vsu-tc-arm-walk (list aid) blocks bi dset
+                                 (put (map) tid t))))
+                       (cons rg (put rm rk rg)))
+                     (cons r0 rm)))
+               (reg (car rr)))
+          (cons (and (mapp reg) (not (has reg b))) (cons dm1 (cdr rr))))))))
