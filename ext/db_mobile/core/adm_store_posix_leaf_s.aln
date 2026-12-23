@@ -5,10 +5,10 @@
 ;;; edition-dir/engine-file listing row append, the zero-GC canonical log/segment sequence-name parser, the S9
 ;;; destroy per-edition action plan, (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
 ;;; descriptor routing, the engine-listing cache handoff, a zero-GC edition-dir/engine-file name classifier, and
-;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step from
-;;; ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C.
-;;; C11 prototypes are the verbatim --emit-header lines: Waves 10F/11D in adm_leaf_s.h, Waves 12F/12L in
-;;; adm_store_posix.c.
+;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, and (Wave 12S)
+;;; the zero-GC boot id check and .intent-failed-* marker policy from ext/db_mobile/core/adm_store_posix.c; the
+;;; syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11 prototypes are the verbatim --emit-header
+;;; lines: Waves 10F/11D in adm_leaf_s.h, Waves 12F/12L/12S in adm_store_posix.c.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Batch geometry shared with delete_edition_contents_except_depth: 64 rows x 256 bytes (NUL-terminated names).
@@ -402,3 +402,35 @@
         (put! comp cl 0)
         (while (and (< p n) (= (at rel p) 47)) (set! p (+ p 1)))
         (return p)))))
+
+;; Wave 12S zero-GC boot id check replacing the GC host-codec adm_boot_id_valid FFI round trip (lib/db_mobile/store.aln
+;; boot-id-valid-p): 1 iff b is 1..128 bytes of [A-Za-z0-9._:-] (two 64-bit class bitmaps), not "." or "..", and not
+;; "unknown" in any ASCII case (the reserved .intent-failed-unknown sentinel a case-insensitive volume would alias),
+;; else 0 (also for NULL or a negative length).
+(def adm_sp_s_boot_ok ((b (slice u8))) -> i64
+  (let ((n i64 (len b)))
+    (if (or (slice-null? b) (< n 1) (> n 128)) (return 0))
+    (if (and (<= n 2) (= (at b 0) 46) (or (= n 1) (= (at b 1) 46))) (return 0))
+    (if (and (= n 7) (= (bit-or (load-u32 b 0) 538976288) 1852534389)
+             (= (bit-or (load-u32 b 3) 538976288) 1853321070))
+      (return 0))
+    (let ((i i64 0))
+      (while (< i n)
+        (let* ((c i64 (at b i)) (m i64 (if (< c 64) 576284830442979328 576460745995190270)))
+          (if (or (> c 127) (= (bit-and (shr m (bit-and c 63)) 1) 0)) (return 0)))
+        (set! i (+ i 1)))
+      (return 1))))
+
+;; Wave 12S zero-GC marker policy replacing the GC host-codec adm_intent_failed_active FFI round trip made for every
+;; directory entry (lib/db_mobile/store.aln intent-failed-active-p): 1 iff nm is an ".intent-failed-<suffix>" marker
+;; active for the current boot b, i.e. b is NULL (boot unknown), b or the suffix is not a valid boot id (a bare prefix,
+;; "unknown" in any case, over 128 bytes, a bad byte), or the suffix equals b; 0 for a NULL or non-marker nm and for a
+;; valid suffix naming a different valid boot. O(len nm + len b).
+(def adm_sp_s_intent_active ((nm (slice u8)) (b (slice u8))) -> i64
+  (let ((n i64 (len nm)))
+    (if (or (slice-null? nm) (< n 15)) (return 0))
+    (if (or (!= (load-u64 nm 0) 3275364211029338414) (!= (load-u64 nm 7) 3270850745676686893)) (return 0))
+    (if (= (call-leaf adm_sp_s_boot_ok b) 0) (return 1))
+    (let ((sfx (slice u8) (slice-sub nm 15 (- n 15))))
+      (if (= (call-leaf adm_sp_s_boot_ok sfx) 0) (return 1))
+      (return (call-leaf adm_sp_s_prefix_eq sfx (- n 15) b)))))

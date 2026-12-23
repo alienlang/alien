@@ -1,9 +1,12 @@
-;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L table and C bridge fixtures imported by
+;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S table and C bridge fixtures imported by
 ;;; posix_leaf_s_test.aln: Alien models of the pre-W12L errno ladders and path walker, the generated errno_status and
-;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves.
+;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves;
+;;; W12S boot_ok / intent_active tables whose expectations come from the real GC lib/db_mobile/store.aln predicates,
+;;; plus the whitebox C that checks the leaves against the retired GC host-codec FFI and the reworked open path.
 (module posix_leaf_s_fixtures
   (import str :as s)
-  (export l-tables l-bridge-a l-bridge-b)
+  (import db_mobile.store :as st)
+  (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -374,4 +377,395 @@
          "      if (rc != 0) return rc;\n"
          "    }\n"
          "  }\n"
-         "  return 0;\n}\n")))
+         "  return 0;\n}\n"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 12S: boot id and .intent-failed-* marker tables. Every expectation comes from the real GC predicates in
+  ;; lib/db_mobile/store.aln (boot-id-valid-p, intent-failed-active-p) evaluated here at generation time.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Three-digit C octal escape for byte c.
+  (def- s-oct ((c i64)) -> str
+    (cat "\\" (str (fx/ c 64)) (str (fxmod (fx/ c 8) 8)) (str (fxmod c 8))))
+
+  ;; Push s[i..) onto sb as C literal bytes: printable ASCII except '"', '\\', and '?' (trigraphs) verbatim, the rest
+  ;; as octal escapes; one pass, O(len s).
+  (def- s-esc ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((c (char-code-at s i)))
+        (s-esc s (fx+ i 1)
+               (if (or (fx< c 32) (fx> c 126) (fx= c 34) (fx= c 92) (fx= c 63))
+                 (strbuf-push-str! sb (s-oct c))
+                 (strbuf-push-byte! sb c))))))
+
+  ;; C string literal for any byte string s (embedded NULs included), or NULL.
+  (def- s-cstr ((s (? str))) -> str
+    (if (null s) "NULL" (s-esc s 0 (strbuf-push-byte! (strbuf-new (fx+ 2 (fx* 4 (len s)))) 34))))
+
+  ;; One-byte string holding byte c.
+  (def- s-byte ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+  ;; Boot id templates: separators, the reserved "unknown" in several cases and near misses, real boot ids, the
+  ;; 127/128/129-byte length edges, bad ASCII bytes, an embedded NUL, and non-ASCII bytes.
+  (def- s-boots () -> (vec any)
+    (vec "" "." ".." "..." ".a" "a." "-" "_" ":" "a" "Z" "9" "unknown" "UNKNOWN" "UnKnOwN" "unknoWn" "unknow"
+         "unknownn" "xunknown" "unknown." "nknown" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" "boot_A:1.2-3"
+         (s/repeat "a" 127) (s/repeat "b" 128) (s/repeat "c" 129) "a b" "a/b" "a?b" "a\"b" "a@b" "a[b" "a`b" "a{b"
+         (cat "a" (s-byte 0) "b") (s-byte 0) (cat (s-byte 195) (s-byte 169)) (cat "ok" (s-byte 255))
+         (cat (s/repeat "d" 127) (s-byte 47))))
+
+  ;; Mutate boot template t0 by LCG state x: keep, replace, delete, insert, truncate, or flip one byte's ASCII case;
+  ;; replacement bytes are any of 0..255 (1 in 4) or the boot-id edge alphabet.
+  (def- s-mutate ((t0 str) (x i64)) -> str
+    (let* ((n (len t0)) (al "aZ09._:-/ ?@[`{~unkowUNKOW") (op (fxmod (fx/ x 8) 6))
+           (p (fxmod (fx/ x 64) (fx+ n 1))) (q (fx/ x 4096)) (j (fxmod q (len al)))
+           (ch (if (fx= (fxmod q 4) 0) (s-byte (fxmod (fx/ q 4) 256)) (sub al j (fx+ j 1)))))
+      (cond
+        ((or (fx= op 0) (fx= n 0)) t0)
+        ((and (fx= op 1) (fx< p n)) (cat (sub t0 0 p) ch (sub t0 (fx+ p 1) n)))
+        ((and (fx= op 2) (fx< p n)) (cat (sub t0 0 p) (sub t0 (fx+ p 1) n)))
+        ((fx= op 3) (cat (sub t0 0 p) ch (sub t0 p n)))
+        ((fx= op 4) (sub t0 0 p))
+        ((fx< p n) (cat (sub t0 0 p) (s-byte (fxxor (char-code-at t0 p) 32)) (sub t0 (fx+ p 1) n)))
+        (t t0))))
+
+  ;; Boot id drawn from LCG state x: a template, mutated once or (1 in 3) twice.
+  (def- s-boot-draw ((bv (vec any)) (x i64)) -> str
+    (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (m (s-mutate (at bv (fxmod (fx/ x 8) (len bv))) x1)))
+      (if (fx= (fxmod (fx/ x2 8) 3) 0) (s-mutate m x2) m)))
+
+  ;; One SBoot row { s, n, want } for byte string b (NULL when nil) with length n.
+  (def- s-boot-line ((b (? str)) (n i64)) -> str
+    (let ((want
+            (cond
+              ((or (null b) (fx< n 0)) 0)
+              ((st/boot-id-valid-p b) 1)
+              (t 0))))
+      (cat "  { " (s-cstr b) ", " (str n) ", " (str want) " },\n")))
+
+  ;; boot_ok rows: every template, every single byte 0..255, 4,000 LCG draws, then NULL and negative-length rows.
+  (def- s-boot-rows ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx< i (len bv)) (s-boot-rows bv (fx+ i 1) x (cons (s-boot-line (at bv i) (len (at bv i))) acc)))
+      ((fx< i (fx+ (len bv) 256))
+       (let ((b (s-byte (fx- i (len bv))))) (s-boot-rows bv (fx+ i 1) x (cons (s-boot-line b 1) acc))))
+      ((fx< i (fx+ (len bv) 4256))
+       (s-boot-rows bv (fx+ i 1) (w-lcg (w-lcg x)) (cons (let ((b (s-boot-draw bv x))) (s-boot-line b (len b))) acc)))
+      (t (reverse (append (list (s-boot-line nil 5) (s-boot-line nil 0) (s-boot-line "abc" -1)) acc)))))
+
+  ;; Marker name prefixes: the exact 15-byte prefix (weighted 5 of 12) and near misses.
+  (def- s-prefix ((k i64)) -> str
+    (if (fx< k 5)
+      ".intent-failed-"
+      (at (vec ".intent-failed" ".intent-failed_" ".Intent-failed-" "intent-failed-" "x.intent-failed-"
+               ".intent-failed--" ".intent-faile-")
+          (fx- k 5))))
+
+  ;; GC expectation for marker nm against current boot b (nil = boot unknown); blen < 0 reads as an invalid boot.
+  (def- s-int-want ((nm (? str)) (b (? str)) (bl i64)) -> i64
+    (cond
+      ((null nm) 0)
+      ((and (not (null b)) (fx< bl 0)) (if (st/intent-failed-active-p nm t "") 1 0))
+      (t (if (st/intent-failed-active-p nm (not (null b)) (if (null b) "" b)) 1 0))))
+
+  ;; One SInt row { nm, nl, b, bl, want }.
+  (def- s-int-line ((nm (? str)) (b (? str)) (bl i64)) -> str
+    (cat "  { " (s-cstr nm) ", " (str (if (null nm) 0 (len nm))) ", " (s-cstr b) ", " (str bl) ", "
+         (str (s-int-want nm b bl)) " },\n"))
+
+  ;; 8,000 LCG marker rows: prefix + drawn suffix against a drawn boot, the suffix itself (1 in 3), or NULL (1 in 8).
+  (def- s-int-loop ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+    (if (fx>= i 8000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2)) (x4 (w-lcg x3))
+             (suf (s-boot-draw bv x1)) (k (fxmod (fx/ x3 8) 24))
+             (b (cond ((fx< k 3) nil) ((fx< k 11) suf) (t (s-boot-draw bv x2)))))
+        (s-int-loop bv (fx+ i 1) x4
+                    (cons (s-int-line (cat (s-prefix (fxmod (fx/ x4 8) 12)) suf) b (if (null b) 0 (len b))) acc)))))
+
+  ;; Fixed marker rows: bare and short prefixes, the unknown sentinels, equal / different / invalid boots, 128/129
+  ;; byte suffixes, NULL name, NULL boot, and a negative boot length.
+  (def- s-int-fixed () -> (list str)
+    (let ((p ".intent-failed-") (l128 (s/repeat "q" 128)) (l129 (s/repeat "q" 129)))
+      (list (s-int-line p "bootA" 5) (s-int-line p nil 0) (s-int-line ".intent-failed" "bootA" 5)
+            (s-int-line "" "bootA" 5) (s-int-line nil "bootA" 5) (s-int-line nil nil 0)
+            (s-int-line (cat p "unknown") "bootA" 5) (s-int-line (cat p "UNKNOWN") "bootA" 5)
+            (s-int-line (cat p "bootA") "bootA" 5) (s-int-line (cat p "bootB") "bootA" 5)
+            (s-int-line (cat p "bootA") "bootAB" 6) (s-int-line (cat p "bootAB") "bootA" 5)
+            (s-int-line (cat p "bootB") nil 0) (s-int-line (cat p "bootB") "unknown" 7)
+            (s-int-line (cat p "bootB") "" 0) (s-int-line (cat p "bootB") "bootA" -1)
+            (s-int-line (cat p l128) l128 128) (s-int-line (cat p l128) "bootA" 5)
+            (s-int-line (cat p l129) l129 129) (s-int-line (cat p "bo/t") "bootA" 5)
+            (s-int-line "x.intent-failed-bootA" "bootA" 5) (s-int-line (cat p "BOOTA") "bootA" 5))))
+
+  ;; Both Wave 12S tables as C source (shared by the bridge and the whitebox GC FFI check).
+  (def s-tables () -> str
+    (let ((bv (s-boots)))
+      (cat "typedef struct SBoot { const char *s; int64_t n, want; } SBoot;\n"
+           (w-join (cons "static const SBoot k_sboot[] = {\n" (append (s-boot-rows bv 0 9001 nil) (list "};\n")))
+                   (strbuf-new 262144))
+           "typedef struct SInt { const char *nm; int64_t nl; const char *b; int64_t bl, want; } SInt;\n"
+           (w-join (cons "static const SInt k_sint[] = {\n"
+                         (append (s-int-fixed) (append (reverse (s-int-loop bv 0 4711 nil)) (list "};\n"))))
+                   (strbuf-new 1048576)))))
+
+  ;; W12S C bridge: both tables against the zero-GC leaves (run after the W12F and W12L tables).
+  (def s-bridge () -> str
+    (cat "static int s_run(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_sboot); i++) {\n"
+         "    const SBoot *c = &k_sboot[i];\n"
+         "    W_EQ(\"w12s boot_ok\", i, adm_sp_s_boot_ok((const uint8_t *)c->s, c->n), c->want);\n"
+         "  }\n"
+         "  for (int64_t i = 0; i < W_N(k_sint); i++) {\n"
+         "    const SInt *c = &k_sint[i];\n"
+         "    int64_t got = adm_sp_s_intent_active((const uint8_t *)c->nm, c->nl, (const uint8_t *)c->b, c->bl);\n"
+         "    W_EQ(\"w12s intent_active\", i, got, c->want);\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; W12S whitebox part 1: every NUL-free table row against the retired GC host-codec adm_boot_id_valid /
+  ;; adm_intent_failed_active FFI (with comparison floors so the check can never pass vacuously).
+  (def- s-wb-gc () -> str
+    (cat "static int wb_w12s_gc(void) {\n"
+         "  int64_t nb = 0;\n"
+         "  int64_t ni = 0;\n"
+         "  for (size_t i = 0; i < sizeof(k_sboot) / sizeof(k_sboot[0]); i++) {\n"
+         "    const SBoot *c = &k_sboot[i];\n"
+         "    if (c->s == NULL || c->n < 0 || (int64_t)strlen(c->s) != c->n) continue;\n"
+         "    int64_t want = adm_boot_id_valid(c->s) ? 1 : 0;\n"
+         "    nb++;\n"
+         "    if (adm_sp_s_boot_ok((const uint8_t *)c->s, c->n) != want || want != c->want) {\n"
+         "      printf(\"[MISMATCH] posix_leaf_s whitebox boot_ok vs GC FFI case %zu\\n\", i);\n"
+         "      return 170;\n"
+         "    }\n"
+         "  }\n"
+         "  for (size_t i = 0; i < sizeof(k_sint) / sizeof(k_sint[0]); i++) {\n"
+         "    const SInt *c = &k_sint[i];\n"
+         "    if (c->nm == NULL || (int64_t)strlen(c->nm) != c->nl) continue;\n"
+         "    if (c->b != NULL && (c->bl < 0 || (int64_t)strlen(c->b) != c->bl)) continue;\n"
+         "    int64_t want = adm_intent_failed_active(c->nm, c->b != NULL, (c->b != NULL) ? c->b : \"\") ? 1 : 0;\n"
+         "    int64_t got = adm_sp_s_intent_active((const uint8_t *)c->nm, c->nl, (const uint8_t *)c->b, c->bl);\n"
+         "    ni++;\n"
+         "    if (got != want || want != c->want) {\n"
+         "      printf(\"[MISMATCH] posix_leaf_s whitebox intent_active vs GC FFI case %zu\\n\", i);\n"
+         "      return 171;\n"
+         "    }\n"
+         "  }\n"
+         "  return (nb >= 3000 && ni >= 6000) ? 0 : 172;\n}\n"))
+
+  ;; W12S whitebox part 2: effective boot (unterminated override, override modes), the .intent-failed-* scan of
+  ;; check_active_intent_quarantine, open_reg_in_ed's never-cleared created flag, and h->dir_dirty only after openat.
+  (def- s-wb-boot () -> str
+    (cat "static int wb_marker(int efd, const char *n, bool make) {\n"
+         "  return make ? touch_at(efd, n) : unlinkat(efd, n, 0);\n}\n"
+         "static bool wb_iq(AdmStore *st, int efd, int mode, const char *boot) {\n"
+         "  st->faults.override_boot_mode = mode;\n"
+         "  snprintf(st->faults.override_boot_id, sizeof(st->faults.override_boot_id), \"%s\", boot);\n"
+         "  return check_active_intent_quarantine(st, efd, \"wbi\", \"0123456789abcdef\");\n}\n"
+         "static int wb_w12s_scan(AdmStore *st, int efd) {\n"
+         "  if (wb_marker(efd, \".intent-failed-bootB\", true) != 0) return 174;\n"
+         "  if (wb_iq(st, efd, 1, \"bootA\") || !wb_iq(st, efd, 1, \"bootB\")) return 175;\n"
+         "  if (!wb_iq(st, efd, 2, \"\")) return 175; /* boot unknown: every marker is active */\n"
+         "  static const char *const act[3] = { \".intent-failed-unknown\", \".intent-failed-UnKnown\",\n"
+         "      \".intent-failed-\" };\n"
+         "  for (int i = 0; i < 3; i++) {\n"
+         "    if (wb_marker(efd, act[i], true) != 0 || !wb_iq(st, efd, 1, \"bootA\")) return 176 + i;\n"
+         "    if (wb_marker(efd, act[i], false) != 0 || wb_iq(st, efd, 1, \"bootA\")) return 179 + i;\n"
+         "  }\n"
+         "  record_intent_quarantine(st, efd, \"wbi2\", \"0123456789abcdef\");\n"
+         "  if (faccessat(efd, \".intent-failed-bootA\", F_OK, 0) != 0) return 182;\n"
+         "  return wb_iq(st, efd, 1, \"bootA\") ? 0 : 183;\n}\n"
+         "static int wb_w12s_boot(AdmStore *st, const char *tree) {\n"
+         "  char d[700];\n"
+         "  snprintf(d, sizeof(d), \"%s/w12sb\", tree);\n"
+         "  int efd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  if (efd < 0) return 173;\n"
+         "  char b[ADM_MAX_BOOT_BYTES + 1];\n"
+         "  bool known = true;\n"
+         "  st->faults.override_boot_mode = 1;\n"
+         "  memset(st->faults.override_boot_id, 'a', sizeof(st->faults.override_boot_id)); /* no NUL: invalid */\n"
+         "  get_effective_boot(st, &known, b, sizeof(b));\n"
+         "  int rc = (!known && b[0] == 0) ? 0 : 184;\n"
+         "  memset(st->faults.override_boot_id, 0, sizeof(st->faults.override_boot_id));\n"
+         "  memset(st->faults.override_boot_id, 'a', ADM_MAX_BOOT_BYTES); /* 128 bytes + NUL: valid */\n"
+         "  get_effective_boot(st, &known, b, sizeof(b));\n"
+         "  if (rc == 0 && (!known || strlen(b) != ADM_MAX_BOOT_BYTES)) rc = 185;\n"
+         "  if (rc == 0) rc = wb_w12s_scan(st, efd);\n"
+         "  adm_store_reset_faults(st);\n"
+         "  bool cr = true;\n"
+         "  int fd = -1;\n"
+         "  if (rc == 0 && touch_at(efd, \"f\") != 0) rc = 186;\n"
+         "  /* fstatat fails with ENOTDIR (not ENOENT): the created flag must stay set, never be cleared */\n"
+         "  AdmStatus s = (rc == 0) ? open_reg_in_ed(efd, \"f/x\", O_RDWR | O_CREAT, 10, &fd, NULL, &cr) : ADM_OK;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  if (rc == 0 && (s == ADM_OK || fd != -1 || !cr)) rc = 187;\n"
+         "  close(efd);\n"
+         "  return rc;\n}\n"
+         "/* h->dir_dirty is set only once an O_CREAT openat succeeds: a miss whose openat fails leaves it clean,\n"
+         " * while a log file created and then rejected by the full ledger still marks the dir for its flush. */\n"
+         "static int wb_w12s_dirty(AdmStore *st, const char *tree) {\n"
+         "  char d[700];\n"
+         "  snprintf(d, sizeof(d), \"%s/w12sd\", tree);\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init_fds(&h);\n"
+         "  h.store = st;\n"
+         "  h.ed_fd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  if (h.ed_fd < 0) return 203;\n"
+         "  int fd = -1;\n"
+         "  /* \"g/\" misses fstatat (ENOENT) but the O_CREAT openat fails (EISDIR) and creates nothing */\n"
+         "  AdmStatus s = cache_get_fd(&h, \"g/\", true, true, &fd, NULL);\n"
+         "  int rc = (s != ADM_OK && fd == -1 && !h.dir_dirty && count_entries(h.ed_fd) == 0) ? 0 : 204;\n"
+         "  for (uint64_t q = 1u; rc == 0 && q <= ADM_MAX_LOGS; q++) { /* every ledger unflushed: none evictable */\n"
+         "    AdmLogLedger *l = alloc_log_ledger(&h, q, 0u);\n"
+         "    if (l == NULL) rc = 205; else l->appended_lsn = 1u;\n"
+         "  }\n"
+         "  AdmLogLedger *lg = NULL;\n"
+         "  char fname[64];\n"
+         "  s = (rc == 0) ? activate_log_fd(&h, 99u, true, &lg, fname) : ADM_OK;\n"
+         "  if (rc == 0 && (s != ADM_ERR_CAPACITY_EXCEEDED || lg != NULL || !h.dir_dirty)) rc = 206;\n"
+         "  if (rc == 0 && (h.active_log_fd != -1 || faccessat(h.ed_fd, fname, F_OK, 0) != 0)) rc = 206;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12S whitebox part 3: open_select_ed over garbage, created-only, and .destroying editions (selection fd and
+  ;; product ownership, garbage removal, CORRUPT on two live editions) with an fd-leak check via /proc/self/fd.
+  (def- s-wb-select () -> str
+    (cat "static int wb_nfds(void) {\n"
+         "  DIR *d = opendir(\"/proc/self/fd\");\n"
+         "  if (d == NULL) return -1;\n"
+         "  int n = 0;\n"
+         "  while (readdir(d) != NULL) n++;\n"
+         "  closedir(d);\n"
+         "  return n;\n}\n"
+         "/* Edition dir ed under nfd: kind 0 empty (garbage), 2 .created only (ADMK). */\n"
+         "static int wb_put_rec(int nfd, const char *ed, int kind) {\n"
+         "  int dfd = (mkdirat(nfd, ed, 0700) == 0) ? open_dir_at(nfd, ed) : -1;\n"
+         "  if (dfd < 0) return -1;\n"
+         "  uint8_t buf[512];\n"
+         "  size_t blen = 0u;\n"
+         "  AdmStatus es = ADM_OK;\n"
+         "  AdmCreationRec cr = { .mode = ADM_DUR_MODE_NONE, .cls = ADM_DUR_CLASS_NONE, .heap_budget = 1u };\n"
+         "  strcpy(cr.ed_id, ed + 3);\n"
+         "  strcpy(cr.enc_name, \"wbs\");\n"
+         "  if (kind == 2) es = adm_admk_encode(&cr, buf, sizeof(buf), &blen);\n"
+         "  int fd = (kind != 0 && es == ADM_OK) ? openat(dfd, \".created\", O_CREAT | O_WRONLY | O_CLOEXEC, 0600)\n"
+         "      : -1;\n"
+         "  int rc = (kind == 0 || (fd >= 0 && write(fd, buf, blen) == (ssize_t)blen)) ? 0 : -1;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  close(dfd);\n"
+         "  return rc;\n}\n"
+         "/* A short (non-slot) manifest.0 in edition ed: readable, so the open scan caches it in cached_m0. */\n"
+         "static int wb_put_m0(int nfd, const char *ed) {\n"
+         "  int dfd = open_dir_at(nfd, ed);\n"
+         "  int fd = (dfd >= 0) ? openat(dfd, \"manifest.0\", O_CREAT | O_WRONLY | O_CLOEXEC, 0600) : -1;\n"
+         "  int rc = (fd >= 0 && write(fd, \"wb-m0\", 5u) == 5) ? 0 : -1;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  if (dfd >= 0) close(dfd);\n"
+         "  return rc;\n}\n"
+         "/* open_select_ed over a name fd opened after the editions exist (btrfs pins a dir fd's listing). */\n"
+         "static AdmStatus wb_sel(AdmStoreHandle *h, int nfd, AdmEdClass *sel, int *sfd, size_t *cnt) {\n"
+         "  char dirs[64][ADM_EDITION_DIR_BYTES + 1];\n"
+         "  size_t idx = 99u;\n"
+         "  AdmEdScanCache sc = { .h = h };\n"
+         "  *sfd = -1;\n"
+         "  h->name_fd = open_dir_at(nfd, \".\");\n"
+         "  AdmStatus s = (h->name_fd < 0) ? ADM_ERR_IO\n"
+         "      : open_select_ed(h->store, h, \"wbs\", false, false, dirs, cnt, &idx, sel, &sc, sfd);\n"
+         "  close_fd_p(&h->name_fd);\n"
+         "  return s;\n}\n"
+         "static int wb_sel_cases(AdmStoreHandle *h, int nfd) {\n"
+         "  AdmEdClass sel;\n"
+         "  int sfd = -1;\n"
+         "  size_t cnt = 0u;\n"
+         "  if (wb_put_rec(nfd, \"ed-1111111111111111\", 0) != 0) return 189;\n"
+         "  if (wb_put_rec(nfd, \"ed-2222222222222222\", 0) != 0) return 189;\n"
+         "  AdmStatus s = wb_sel(h, nfd, &sel, &sfd, &cnt); /* two garbage editions: NOT_FOUND, both removed */\n"
+         "  if (s != ADM_ERR_NOT_FOUND || cnt != 2u || sfd != -1 || count_entries(nfd) != 0) {\n"
+         "    printf(\"wb_w12s garbage: st=%d cnt=%zu sfd=%d left=%d\\n\", (int)s, cnt, sfd, count_entries(nfd));\n"
+         "    return 190;\n"
+         "  }\n"
+         "  if (wb_put_rec(nfd, \"ed-3333333333333333\", 0) != 0) return 191;\n"
+         "  if (wb_put_rec(nfd, \"ed-4444444444444444\", 2) != 0) return 191;\n"
+         "  if (wb_put_m0(nfd, \"ed-4444444444444444\") != 0) return 191;\n"
+         "  s = wb_sel(h, nfd, &sel, &sfd, &cnt); /* garbage + created-only: the UNSTABLE edition is selected */\n"
+         "  bool ok = (s == ADM_OK && sel.state == ADM_ED_UNSTABLE && sfd >= 0 && cnt == 2u);\n"
+         "  ok = ok && strcmp(sel.ed_id, \"4444444444444444\") == 0 && count_entries(nfd) == 2;\n"
+         "  ok = ok && h->cached_m0 != NULL && h->cached_eng_valid; /* the selection's products are in h */\n"
+         "  close_fd_p(&sfd);\n"
+         "  handle_drop_products(h);\n"
+         "  if (!ok) return 192;\n"
+         "  if (wb_put_rec(nfd, \"ed-5555555555555555\", 2) != 0) return 193;\n"
+         "  if (wb_put_m0(nfd, \"ed-5555555555555555\") != 0) return 193;\n"
+         "  /* two UNSTABLE editions, each with a readable manifest.0, so whichever readdir yields first fills\n"
+         "   * cached_m0: CORRUPT must drop those products and close the selection's fd in any listing order */\n"
+         "  s = wb_sel(h, nfd, &sel, &sfd, &cnt);\n"
+         "  if (s != ADM_ERR_CORRUPT || sfd != -1 || cnt != 3u) return 194;\n"
+         "  if (h->m0_fd != -1 || h->m1_fd != -1 || h->cached_m0 != NULL || h->cached_m1 != NULL) return 195;\n"
+         "  if (h->cached_eng_valid) return 195; /* CORRUPT drops the selection's products */\n"
+         "  return (h->premmap_base == NULL) ? 0 : 195;\n}\n"
+         "static int wb_w12s_select(AdmStore *st, const char *tree) {\n"
+         "  char d[700];\n"
+         "  snprintf(d, sizeof(d), \"%s/w12ss\", tree);\n"
+         "  int nfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  if (nfd < 0) return 188;\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init_fds(&h);\n"
+         "  h.store = st;\n"
+         "  int fds0 = wb_nfds();\n"
+         "  int rc = wb_sel_cases(&h, nfd);\n"
+         "  if (rc == 0 && (fds0 < 0 || wb_nfds() != fds0)) rc = 196;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(nfd);\n"
+         "  return rc;\n}\n"))
+
+  ;; W12S whitebox part 4: classify_edition_internal writes the engine listing straight into the handle (scan path),
+  ;; handle_drop_products releases it, and the product-free path leaves the handle untouched.
+  (def- s-wb-products () -> str
+    (cat "static int wb_w12s_classify(AdmStore *st, int nfd, AdmStoreHandle *h) {\n"
+         "  AdmEdClass c;\n"
+         "  AdmEdScanCache sc = { .h = h };\n"
+         "  int cfd = -1;\n"
+         "  AdmStatus s = classify_edition_internal(st, nfd, \"wbs\", \"ed-6666666666666666\", &c, &cfd, false,\n"
+         "      false, &sc);\n"
+         "  bool ok = (s == ADM_OK && cfd >= 0 && sc.scan_ok && h->cached_eng_valid && h->cached_eng_cnt == 2u);\n"
+         "  ok = ok && wb_has(h->cached_eng_files, 2u, \"log-1.adml\") && wb_has(h->cached_eng_files, 2u,\n"
+         "      \"seg-2-0.adms\");\n"
+         "  close_fd_p(&cfd);\n"
+         "  if (!ok) return 199;\n"
+         "  handle_drop_products(h);\n"
+         "  if (h->cached_eng_valid || h->m0_fd != -1 || h->cached_m0 != NULL) return 200;\n"
+         "  h->cached_eng_cnt = 77u;\n"
+         "  s = classify_edition_internal(st, nfd, \"wbs\", \"ed-6666666666666666\", &c, NULL, false, false, NULL);\n"
+         "  if (s != ADM_OK || h->cached_eng_cnt != 77u || h->cached_eng_valid) return 201;\n"
+         "  return (c.state == ADM_ED_CORRUPT) ? 0 : 202;\n}\n"
+         "static int wb_w12s_products(AdmStore *st, const char *tree) {\n"
+         "  char d[700];\n"
+         "  snprintf(d, sizeof(d), \"%s/w12sp\", tree);\n"
+         "  int nfd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  if (nfd < 0) return 197;\n"
+         "  int rc = (wb_put_rec(nfd, \"ed-6666666666666666\", 0) == 0) ? 0 : 198;\n"
+         "  int efd = (rc == 0) ? open_dir_at(nfd, \"ed-6666666666666666\") : -1;\n"
+         "  static const char *const eng[3] = { \"log-1.adml\", \"seg-2-0.adms\", \"junk\" };\n"
+         "  for (int i = 0; i < 3 && efd >= 0; i++) {\n"
+         "    if (touch_at(efd, eng[i]) != 0) rc = 198;\n"
+         "  }\n"
+         "  if (efd >= 0) close(efd);\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init_fds(&h);\n"
+         "  h.store = st;\n"
+         "  if (rc == 0) rc = wb_w12s_classify(st, nfd, &h);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(nfd);\n"
+         "  return rc;\n}\n"))
+
+  ;; All W12S whitebox C (needs s-tables and the whitebox prelude helpers) and its wb_w12s runner.
+  (def s-wb () -> str
+    (cat (s-wb-gc) (s-wb-boot) (s-wb-select) (s-wb-products)
+         "static int wb_w12s(AdmStore *st, const char *tree) {\n"
+         "  int rc = wb_w12s_gc();\n"
+         "  if (rc == 0) rc = wb_w12s_boot(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12s_dirty(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12s_select(st, tree);\n"
+         "  if (rc == 0) rc = wb_w12s_products(st, tree);\n"
+         "  return rc;\n}\n")))
