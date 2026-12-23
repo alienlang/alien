@@ -518,6 +518,37 @@ Here is the core training step from [`examples/ml/guide/guide_01_minigpt.aln`](.
     (list loss-val p1 (optim/make-adamstate (optim/adamstate-step new-opt) m1 v1))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Compact Alien S-expr (from examples/ml/guide/guide_01_minigpt.aln)
+pub fn `loss-fn`(cfg, params, `x-ids`, `y-ids`) { `nn/minigpt-loss`(cfg, params, `x-ids`, `y-ids`, -100) }
+
+pub fn `train-step!`(sess, cfg, ks, params, `opt-state`, `x-ids`, `y-ids`, step, total) (!io !fs !fs-ro !net !try !dyn) {
+  let lr = `optim/cosine-warmup-lr`(step - 1, 4, total, 0.04, 0.005);
+  let vg = `ag/value-and-grad`(|p| `loss-fn`(cfg, p, `x-ids`, `y-ids`), params);
+  let grads = car(`optim/clip-grad-norm`(cdr(vg), 1.0));
+  let upd = `optim/adamw-step`(params, grads, `opt-state`, lr, 0.9, 0.999, 1e-8, 0.01);
+  let `new-p` = car(upd);
+  let `new-opt` = cdr(upd);
+  let outs = cons(car(vg), append(`map-vals`(`new-p`, ks), append(`map-vals`(`optim/adamstate-m`(`new-opt`), ks), `map-vals`(`optim/adamstate-v`(`new-opt`), ks))));
+  let donated = append(`map-vals`(params, ks), append(`map-vals`(`optim/adamstate-m`(`opt-state`), ks), `map-vals`(`optim/adamstate-v`(`opt-state`), ks)));
+  let realized = unwrap("ml-run!", `xrt/ml-run!`(sess, outs, donated));
+  let n = length(ks);
+  let `loss-val` = car(unwrap("dl-loss", `xrt/ml-to-host-list!`(sess, car(realized))));
+  let _free = unwrap("free-loss", `rt/rt-free`(sess, `ten/tensor-rt-handle`(car(realized))));
+  let rest1 = cdr(realized);
+  let p1 = `zip-map`(ks, take(n, rest1), `make-map`());
+  let rest2 = drop(n, rest1);
+  let m1 = `zip-map`(ks, take(n, rest2), `make-map`());
+  let v1 = `zip-map`(ks, drop(n, rest2), `make-map`());
+  list(`loss-val`, p1, `optim/make-adamstate`(`optim/adamstate-step`(`new-opt`), m1, v1))
+}
+```
+
+</details>
+
 Now look at the exact Python view rendered directly by Alien's toolchain:
 
 ```python

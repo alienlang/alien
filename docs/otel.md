@@ -42,6 +42,24 @@ Instrument any function with `with-span` and `otel-kv-*`. Compile normally for z
     0))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `compute-order`(id: i64, region: str) -> i64 !trace {
+  `with-span`("order.compute", list(`otel-kv-i64`("order.id", id), `otel-kv-str`("order.region", region)), `trace-attr`(`otel-kv-i64`("order.items", 3)), `fx+`(id, 42))
+}
+
+pub fn main() -> i64 (!trace !io) {
+  let_par { res = `compute-order`(100, "us-west") } {
+    print(cat("result=", str(res)));
+    0
+  }
+}
+```
+
+</details>
+
 Compile and run with tracing erased (`0 B` overhead) or active:
 
 ```sh
@@ -77,6 +95,31 @@ Import `otel.core` (or `otel.context`) for 100% pure W3C `traceparent`, `tracest
     "vendor=abc,congo=t61rcWkgMzE"
     "user=alice,tier=pro"))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import otel.core as oc;
+
+pub fn `roundtrip-w3c`(tp: str, ts: str, bag: str) -> str {
+  match `oc/otel-bundle-parse`(tp, ts, bag, t) {
+    res::err(e) => cat("parse-err:", e),
+    res::ok(b) => match `oc/otel-bundle-format`(b) {
+      res::err(e) => cat("format-err:", e),
+      res::ok(parts) => car(parts),
+    },
+  }
+}
+
+pub fn main() -> str {
+  `roundtrip-w3c`("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "vendor=abc,congo=t61rcWkgMzE", "user=alice,tier=pro")
+}
+```
+
+</details>
 
 Verify pure Wasm32 compilation with zero capabilities (`75,242 B` stripped):
 
@@ -117,6 +160,39 @@ Use `otel.otel` to activate the Layer A ring buffer, configure sampling, drain b
            0))))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import otel.proto_wire as pw;
+
+import otel.otel as otel;
+
+pub fn `print-sink`(payload: str) -> res::result<bool, str> !io {
+  print(cat("exported otlp bytes=", str(len(payload))));
+  res::ok(t)
+}
+
+pub fn main() -> i64 (!trace !io) {
+  let `res-info` = `otel/otel-config-resource`(`otel/otel-config-default`());
+  let scope = `pw/make-otelscope`("checkout.tracer", "1.0.0", [], 0);
+  match `otel/otel-sync-provider-start`(`res-info`, scope, "", 0, 512, 16777216, 1048576, `print-sink`) {
+    res::err(e) => {
+      print(cat("provider start error: ", e));
+      1
+    },
+    res::ok(prov) => let_par { _ = `otel/otel-set-sampler`(prov, 1, 0) } {
+      `with-span`("checkout.charge", list(`otel-kv-str`("currency", "USD"), `otel-kv-i64`("amount_cents", 1999)), `trace-attr`(`otel-kv-str`("status", "approved")));
+      let_par { _fl = `otel/otel-force-flush`(prov, 5000), _sh = `otel/otel-shutdown`(prov, 5000) } { 0 }
+    },
+  }
+}
+```
+
+</details>
+
 Compile with `--otel` (required to activate the runtime ring buffer; without `--otel`, `otel-sync-provider-start` returns `Err "otel-disabled"`):
 
 ```sh
@@ -146,6 +222,27 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
     (print (cat "rows=" (str rows)))
     0))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import otel.adapt_db as odb;
+
+pub fn `run-query`() -> i64 !trace {
+  `odb/otel-db-record-rows`(12);
+  12
+}
+
+pub fn main() -> i64 (!trace !io) {
+  let_par { rows = `odb/otel-db-with-query`("billing", "SELECT", "invoices", `run-query`) } {
+    print(cat("rows=", str(rows)));
+    0
+  }
+}
+```
+
+</details>
 
 - **AlienWeb (`lib/otel/adapt_web.aln`):**
   - `otel-web-handle`: Extracts `traceparent`, `tracestate`, and `baggage` independently (malformed baggage never breaks trace propagation), runs the handler inside a `SERVER` span (`SpanKind = 2`) with `http.request.method`, `url.path`, and `http.response.status_code`, marks `>= 500` responses as `ERROR`, and attaches response trace headers.
