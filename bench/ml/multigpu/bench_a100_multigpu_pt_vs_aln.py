@@ -23,13 +23,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
-import json
 import math
 import os
 import re
 import statistics
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -37,6 +37,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 try:
     import torch.distributed._symmetric_memory as symm_mem
@@ -945,9 +948,7 @@ def _worker(
         if world == 4 and mode in ("all", "fsdp", "fsdp-parity"):
             run_fsdp_1b(comm, rank, world, use_compile, metrics, parity_only=(mode == "fsdp-parity"))
         if rank == 0 and out_file:
-            with open(out_file, "w", encoding="utf-8") as f:
-                json.dump(metrics, f, indent=2)
-                f.write("\n")
+            write_compact_json(out_file, metrics)
     finally:
         comm.destroy()
 

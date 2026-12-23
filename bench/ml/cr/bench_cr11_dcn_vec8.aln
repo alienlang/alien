@@ -10,8 +10,8 @@
 (import ml.cuda_split_row_vec8 :as v8)
 (import ml.fuse_rt_util :as fru)
 (import ml.gpu_ir :as ir)
-(import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -72,14 +72,6 @@
 ;; Loads a verified GirKernel unchecked.
 (def- kload! ((sess rt/RtSession) (label str) (vr (pair sym any))) -> i64 (!io !fs !net !try)
   (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label vr) nil))))
-
-;; Resolves the daemon binary via ALIEN_ML_RT_BIN or rt-build-daemon.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Unfused baseline kernels (16-bit u32-word & f32) for apples-to-apples comparison
@@ -283,7 +275,7 @@
 
 ;; Benchmark entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (resolve-daemon!))
+  (let* ((bin (bmc/resolve-daemon! "bench_cr11_dcn_vec8"))
          (sr (rt/rt-start bin "cuda")))
     (if (not (and (pairp sr) (eq (car sr) 'ok)))
       (progn (print (cat "[SKIP] bench_cr11_dcn_vec8: CUDA daemon unavailable: " (format-sexp sr))) 0)

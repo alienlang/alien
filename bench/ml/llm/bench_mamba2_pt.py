@@ -17,6 +17,13 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import (
+    bytes_to_unicode as _bytes_to_unicode,
+    format_compact_json,
+    write_compact_json,
+)
+
 # ---------------------------------------------------------------------------
 # Dependency-free Nemotron-H ByteLevel BPE Tokenizer (exact tokenizer.json)
 # ---------------------------------------------------------------------------
@@ -33,20 +40,6 @@ except ImportError:
         r"|[^\r\nA-Za-z0-9]?[A-Z]+[a-z]*"
         r"|[0-9]| ?[^\sA-Za-z0-9]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
     )
-
-
-def _bytes_to_unicode():
-    bs = (list(range(ord("!"), ord("~") + 1))
-          + list(range(ord("\xa1"), ord("\xac") + 1))
-          + list(range(ord("\xae"), ord("\xff") + 1)))
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, [chr(c) for c in cs]))
 
 
 class NemotronTokenizer:
@@ -196,8 +189,7 @@ def cmd_decode(args):
         status = "PASS" if ok else "FAIL"
         print(f"[{status}] {name:12s} (S={item['prompt_len']:5d}, prefill={item['prefill_ms']:7.1f}ms, decode={item['decode_tok_s']:6.1f} tok/s): {text.strip()[:140]!r}")
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump({"results": decoded}, f, indent=2)
+        write_compact_json(args.out, {"results": decoded})
 
 
 # ---------------------------------------------------------------------------
@@ -522,10 +514,9 @@ def cmd_parity(args):
         "top5_pct": 100.0 * top5_ok / n_tot,
         "max_abs": max_abs,
     }
-    print(json.dumps(res, indent=2))
+    print(format_compact_json(res), end="")
     if args.out:
-        with open(args.out, "w") as f:
-            json.dump(res, f, indent=2)
+        write_compact_json(args.out, res)
     assert res["min_cos"] >= 0.999, f"cos too low: {res['min_cos']}"
     assert res["top1_pct"] >= 99.0, f"top1 too low: {res['top1_pct']}"
     assert res["top5_pct"] >= 100.0, f"top5 too low: {res['top5_pct']}"
@@ -641,8 +632,7 @@ def cmd_bench(args):
             torch.cuda.empty_cache()
 
     if args.out:
-        with open(args.out, "w") as f:
-            json.dump(out, f, indent=2)
+        write_compact_json(args.out, out)
 
 
 def main():

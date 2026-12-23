@@ -26,11 +26,15 @@ import struct
 import sys
 import time
 import wave
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import bytes_to_unicode as _bytes_to_unicode, write_compact_json
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -44,16 +48,6 @@ STOP_IDS = (IM_END, EOT)
 # ---------------------------------------------------------------------------
 # Dependency-free Qwen2 byte-level BPE tokenizer (vocab.json + merges.txt)
 # ---------------------------------------------------------------------------
-def _bytes_to_unicode():
-    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + list(range(ord("\xae"), ord("\xff") + 1))
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, [chr(c) for c in cs]))
 
 
 _QWEN_PAT = re.compile(
@@ -667,8 +661,7 @@ def case_inputs(c):
 def run_qa(args):
     tok = QwenTokenizer(args.ckpt_dir)
     cases = build_cases(args, tok)
-    with open(os.path.join(args.out_dir, "omni_cases.json"), "w") as f:
-        json.dump(cases, f, indent=1)
+    write_compact_json(os.path.join(args.out_dir, "omni_cases.json"), cases)
     if args.only_cases:
         print(f"[PT] wrote {len(cases)} cases to {args.out_dir}")
         return
@@ -705,8 +698,7 @@ def run_qa(args):
                     "answer": ans, "expect": c["expect"], "pass": ok, "total_ms": ms, "rope_delta": delta, "ref": rp})
     out = {"torch": torch.__version__, "load_s": m.load_s,
            "peak_vram_gib": torch.cuda.max_memory_allocated() / 2 ** 30, "cases": res}
-    with open(os.path.join(args.out_dir, "pt_omni_qa.json"), "w") as f:
-        json.dump(out, f, indent=1)
+    write_compact_json(os.path.join(args.out_dir, "pt_omni_qa.json"), out)
     print(f"\n[PT] peak VRAM {out['peak_vram_gib']:.2f} GiB")
 
 
@@ -791,8 +783,7 @@ def run_bench(args):
         print(f"  decode B={B} S={args.ctx}: " + ", ".join(f"{k} {v['tok_s']:.1f} tok/s" for k, v in r.items() if k != "best_tok_s"))
     out["peak_vram_gib"] = torch.cuda.max_memory_allocated() / 2 ** 30
     out["peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2 ** 30
-    with open(args.out_json or os.path.join(args.out_dir, "pt_omni_bench.json"), "w") as f:
-        json.dump(out, f, indent=1)
+    write_compact_json(args.out_json or os.path.join(args.out_dir, "pt_omni_bench.json"), out)
     print(f"[PT-BENCH] peak VRAM {out['peak_vram_gib']:.2f} GiB")
     del tok
 

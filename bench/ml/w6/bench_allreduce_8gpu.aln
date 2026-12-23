@@ -16,18 +16,11 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.dist_4gpu :as d4)
+(import bench_ml_w6_common :as bmc)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any
   (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
-
-;; Value after `flag`, or `default`.
-(def- option ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((equal (car args) flag)
-     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
-    (t (option (cdr args) flag default))))
 
 ;; Strict integer in [lo, hi].
 (def- number ((text str) (lo i64) (hi i64)) -> i64
@@ -168,16 +161,16 @@
 
 ;; One rank.
 (def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+  (let* ((sess (must "start" (rt/rt-start-device (bmc/option args "--rt" "build/alien-ml-rt") "cuda" rank)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
          (_g0 (open-group! sess 0 rank world port 1048576 0))
          (_g1 (open-group! sess 1 rank world (fx+ port 1) 1048576 16))
          (_g2 (open-group! sess 2 rank world (fx+ port 2) 0 0))
          (i0 (must "pg info" (d4/rt-dist-pg-info sess 0))))
     (if (not (equal (get-or i0 "oneshot" "0") "1")) (error (cat "one-shot channel not ready: " (str i0))) nil)
-    (sizes! sess rank world (parse-ints (s/split-char (option args "--sizes" "4,16,256,1024,4096,16384,32768,65536,262144,1048576") 44) 4 1048576 nil)
-            (number (option args "--colls" "64") 1 512) (number (option args "--rep" "10") 1 1000)
-            (number (option args "--rounds" "3") 1 100))
+    (sizes! sess rank world (parse-ints (s/split-char (bmc/option args "--sizes" "4,16,256,1024,4096,16384,32768,65536,262144,1048576") 44) 4 1048576 nil)
+            (number (bmc/option args "--colls" "64") 1 512) (number (bmc/option args "--rep" "10") 1 1000)
+            (number (bmc/option args "--rounds" "3") 1 100))
     (must "destroy 0" (rt/rt-dist-destroy sess 0))
     (must "destroy 1" (rt/rt-dist-destroy sess 1))
     (must "destroy 2" (rt/rt-dist-destroy sess 2))
@@ -205,9 +198,9 @@
 ;; Entry: coordinator without --rank, else one rank.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (world (number (option args "--world" "8") 2 8))
-         (rank (number (option args "--rank" "-1") -1 7))
-         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+         (world (number (bmc/option args "--world" "8") 2 8))
+         (rank (number (bmc/option args "--rank" "-1") -1 7))
+         (port (number (bmc/option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
     (if (fx>= rank 0)
       (rank-main args rank world port)
       (progn

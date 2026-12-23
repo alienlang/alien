@@ -15,9 +15,13 @@ import os
 import struct
 import sys
 import time
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -218,8 +222,7 @@ def bench_gemm(out_json):
                      "pt_int_mm_us": None if M <= 16 else us_raw, "pt_int_mm_tops": None if M <= 16 else tops_raw,
                      "pt_int_mm_dq_us": None if M <= 16 else us_dq, "pt_int_mm_dq_tops": None if M <= 16 else tops_dq})
     if out_json:
-        with open(out_json, "w") as f:
-            json.dump(rows, f, indent=2)
+        write_compact_json(out_json, rows)
 
 
 def load_llama3_tokenizer(ckpt_dir):
@@ -377,8 +380,7 @@ def score_quality(ckpt_dir, out_dir, tag):
     summary = {"tag": tag, "tokens": tot_tok, "top1_pct": agg_top1, "top5_pct": agg_top5,
                "mean_kl": agg_kl, "exact_greedy": exact_matches, "num_prompts": len(spec["prompts"]),
                "prompts": per_prompt}
-    with open(os.path.join(out_dir, f"quality_{tag}.json"), "w") as f:
-        json.dump(summary, f, indent=2)
+    write_compact_json(os.path.join(out_dir, f"quality_{tag}.json"), summary)
 
 
 def bench_serve(ckpt_dir, out_json, steps, warmup):
@@ -459,8 +461,7 @@ def bench_serve(ckpt_dir, out_json, steps, warmup):
                 torch.cuda.empty_cache()
 
     if out_json:
-        with open(out_json, "w") as f:
-            json.dump({"prefill": pre_rows, "decode": dec_rows}, f, indent=2)
+        write_compact_json(out_json, {"prefill": pre_rows, "decode": dec_rows})
 
 
 def main():

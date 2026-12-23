@@ -6,6 +6,7 @@ import datetime
 import json
 import math
 import os
+import stat
 import statistics
 import struct
 import subprocess
@@ -45,30 +46,70 @@ def software_info(strip_plus: bool = False) -> dict:
     return {"pytorch_version": ver, "cuda_version": torch.version.cuda}
 
 
-def format_compact_json(doc: dict) -> str:
-    """Format benchmark result JSON in shallow-compact style (one line per row)."""
+def format_compact_json(doc, *, sort_keys: bool = False, default=None) -> str:
+    """Format benchmark result JSON in shallow-compact style (one line per row/entry)."""
+    def _dump_compact(obj) -> str:
+        return json.dumps(obj, separators=(",", ":"), sort_keys=sort_keys, default=default)
+
+    def _key(k) -> str:
+        # Coerce non-str keys exactly like json.dumps (1 -> "1", True -> "true", None -> "null").
+        if isinstance(k, str):
+            return json.dumps(k)
+        if k is None or isinstance(k, (int, float)):
+            return json.dumps(json.dumps(k))
+        raise TypeError(f"keys must be str, int, float, bool or None, not {type(k).__name__}")
+
+    if isinstance(doc, list):
+        if not doc:
+            return "[]\n"
+        if all(isinstance(x, (dict, list)) for x in doc):
+            lines = ["["]
+            for idx, row in enumerate(doc):
+                comma = "," if idx + 1 < len(doc) else ""
+                lines.append(f"  {_dump_compact(row)}{comma}")
+            lines.append("]")
+            return "\n".join(lines) + "\n"
+        return _dump_compact(doc) + "\n"
+    if not isinstance(doc, dict):
+        return json.dumps(doc, sort_keys=sort_keys, default=default) + "\n"
+    if not doc:
+        return "{}\n"
     lines = ["{"]
-    items = list(doc.items())
+    items = sorted(doc.items(), key=lambda kv: kv[0]) if sort_keys else list(doc.items())
     for idx, (k, v) in enumerate(items):
         comma = "," if idx + 1 < len(items) else ""
-        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
-            lines.append(f'  {json.dumps(k)}: [')
+        if isinstance(v, list) and v and all(isinstance(x, (dict, list)) for x in v):
+            lines.append(f"  {_key(k)}: [")
             for r_i, row in enumerate(v):
                 rc = "," if r_i + 1 < len(v) else ""
-                lines.append(f"    {json.dumps(row, separators=(',', ':'))}{rc}")
+                lines.append(f"    {_dump_compact(row)}{rc}")
             lines.append(f"  ]{comma}")
+        elif isinstance(v, dict) and v and all(isinstance(x, (dict, list)) for x in v.values()):
+            lines.append(f"  {_key(k)}: {{")
+            sub_items = sorted(v.items(), key=lambda kv: kv[0]) if sort_keys else list(v.items())
+            for s_i, (sk, sv) in enumerate(sub_items):
+                sc = "," if s_i + 1 < len(sub_items) else ""
+                lines.append(f"    {_key(sk)}: {_dump_compact(sv)}{sc}")
+            lines.append(f"  }}{comma}")
         elif isinstance(v, dict):
-            lines.append(f'  {json.dumps(k)}: {json.dumps(v, separators=(",", ":"))}{comma}')
+            lines.append(f"  {_key(k)}: {_dump_compact(v)}{comma}")
         else:
-            lines.append(f'  {json.dumps(k)}: {json.dumps(v)}{comma}')
+            lines.append(f"  {_key(k)}: {json.dumps(v, sort_keys=sort_keys, default=default)}{comma}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def write_compact_json(path: str, doc: dict) -> None:
-    """Write benchmark JSON atomically in shallow-compact form."""
-    txt = format_compact_json(doc)
+def write_compact_json(path, doc, *, sort_keys: bool = False, default=None) -> None:
+    """Write benchmark JSON in shallow-compact form (atomic 0644 for regular files)."""
+    txt = format_compact_json(doc, sort_keys=sort_keys, default=default)
     dst = Path(path)
+    if os.path.lexists(dst):
+        st = os.lstat(dst)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write(txt)
+                f.flush()
+            return
     parent = dst.parent if str(dst.parent) else Path(".")
     tmp_path = None
     try:
@@ -83,6 +124,7 @@ def write_compact_json(path: str, doc: dict) -> None:
             tmp_path = f.name
             f.write(txt)
             f.flush()
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dst)
         tmp_path = None
     finally:
@@ -100,6 +142,7 @@ def time_eager_and_cudagraph(
     prewarm_stream: bool = False,
     cg_warmup: int = None,
     unit_us: bool = True,
+    prewarm_steps: int = 5,
 ):
     """Benchmark a zero-arg GPU step under both eager execution and manual CUDAGraph replay."""
     import torch
@@ -120,7 +163,7 @@ def time_eager_and_cudagraph(
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
-            for _ in range(5):
+            for _ in range(prewarm_steps):
                 _ = step()
         torch.cuda.current_stream().wait_stream(s)
 
@@ -298,9 +341,11 @@ def st_load_dir(d: str, device: str = "cuda", prefix: str = None, dtype=None) ->
     return out
 
 
-def st_save(path: str, tensors: dict) -> None:
+def st_save(path, tensors: dict) -> None:
     """Atomically write a dict of torch tensors to a safetensors file."""
     import torch
+
+    path = str(path)
 
     st_name = {
         torch.bfloat16: "BF16",

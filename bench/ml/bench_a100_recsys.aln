@@ -44,6 +44,7 @@
 (import ml.cuda_jagged_plan :as jp)
 (import ml.cuda_moe_route_fused :as mr)
 (import ml.cuda_moe_v2 :as mv2)
+(import bench_ml_common :as bmc)
 
 ;; Unwraps (ok . v) or raises with label.
 (def- ok ((lab str) (res any)) -> any
@@ -200,22 +201,6 @@
       (write-file (sh/path-join pdir (cat name "." (str dt) ".bin")) raw)
       t)))
 
-;; Loads or reuses one PTX module into sess via BLOB_ALLOC and returns kernel id.
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0)
-      (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err)
-          ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 ;; Queues k async PLAN_RUN replays and accumulates all output handles for post-sync release.
 (def- queue-plan-k! ((sess rt/RtSession) (pid i64) (ins (list i64)) (k i64) (outs (list i64)))
   -> (list i64) (!io !net !try)
@@ -310,7 +295,7 @@
   (if (null ks) acc
     (let* ((k (car ks))
            (nm (dl/dlrmkspec-name k))
-           (kid (ok nm (load-ptx! sess nm (dl/dlrmkspec-ptx k) (dl/dlrmkspec-threads k)))))
+           (kid (ok nm (bmc/load-ptx! sess nm (dl/dlrmkspec-ptx k) (dl/dlrmkspec-threads k)))))
       (load-dlrm-ks! sess (cdr ks) (put acc nm kid)))))
 
 ;; Allocates DLRM dense MLP seeded random weight and zero bias handles for a layer list.
@@ -374,7 +359,7 @@
          (pin (bind-inputs (dt/dlrm-fused-train-input-keys cfg) m2 0 (map) nil))
          (th (ok "dlrm-tr"
                  (dt/dlrm-fused-train-plan-compile!
-                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                    (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
                    cfg (car pin) (length (cdr pin)))))
          (pid (dt/dlrmtrainhandle-pid th))
@@ -398,7 +383,7 @@
   (if (null ks) acc
     (let* ((k (car ks))
            (nm (dcn/dcntcdynkspec-name k))
-           (kid (ok nm (load-ptx! sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
+           (kid (ok nm (bmc/load-ptx! sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
       (load-dcn-ks! sess (cdr ks) (put acc nm kid)))))
 
 ;; Allocates L cross-layer seeded random weight and zero bias handles into hmap.
@@ -504,11 +489,11 @@
          (ph (ok "mm-pc"
                  (if train
                    (ple/mmoe-ple-packed-train-plan-compile!
-                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
                      cfg (car pin) (length (cdr pin)))
                    (ple/mmoe-ple-packed-serve-plan-compile!
-                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
                      cfg (car pin) (length (cdr pin))))))
          (pid (ple/mmoeplehandle-pid ph))
@@ -589,7 +574,7 @@
          (refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_gate_up" "p:2") "w_down" "p:3"))
          (ph (ok "moe-comp"
                  (mv2/moe-v2-plan-compile!
-                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                    (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
                    cfg refs 4)))
          (pid (mr/moeroutehandle-pid ph))
@@ -648,13 +633,13 @@
          (hp-dw (fill-h! sess 'f32 (fx* dw-sp cols) 0.0))
          (hp-db (fill-h! sess 'f32 (fx* dw-sp cols) 0.0))
          (ln-w (lw/ln-pk-warp-ok-p dt cols))
-         (k-ln (ok "k-ln" (load-ptx! sess (if ln-w (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))
+         (k-ln (ok "k-ln" (bmc/load-ptx! sess (if ln-w (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))
                                      (if ln-w (lw/ln-pk-warp-module dt cols) (lw/ln-pk-module dt cols)) 256)))
-         (k-cs (ok "k-cs" (load-ptx! sess (v8/pk-cs-1k-name dt) (v8/pk-cs-1k-module dt) (car (v8/pk-cs-1k-block)))))
-         (k-bs (ok "k-bs" (load-ptx! sess (v8/pk-ew-name 'bar 'silu dt) (v8/pk-ew-ptx-module 'bar 'silu dt rows cols) 256)))
-         (k-am (ok "k-am" (load-ptx! sess (v8/pk-ew-name 'ams 'none dt) (v8/pk-ew-ptx-module 'ams 'none dt 1 n) 256)))
-         (k-d1 (ok "k-d1" (load-ptx! sess (v8/pk-sr-s1-name 'dwdb dt) (v8/pk-sr-s1-module 'dwdb dt) 256)))
-         (k-d2 (ok "k-d2" (load-ptx! sess (v8/pk-sr-s2-name 'dwdb) (v8/pk-sr-s2-module 'dwdb) 512)))
+         (k-cs (ok "k-cs" (bmc/load-ptx! sess (v8/pk-cs-1k-name dt) (v8/pk-cs-1k-module dt) (car (v8/pk-cs-1k-block)))))
+         (k-bs (ok "k-bs" (bmc/load-ptx! sess (v8/pk-ew-name 'bar 'silu dt) (v8/pk-ew-ptx-module 'bar 'silu dt rows cols) 256)))
+         (k-am (ok "k-am" (bmc/load-ptx! sess (v8/pk-ew-name 'ams 'none dt) (v8/pk-ew-ptx-module 'ams 'none dt 1 n) 256)))
+         (k-d1 (ok "k-d1" (bmc/load-ptx! sess (v8/pk-sr-s1-name 'dwdb dt) (v8/pk-sr-s1-module 'dwdb dt) 256)))
+         (k-d2 (ok "k-d2" (bmc/load-ptx! sess (v8/pk-sr-s2-name 'dwdb) (v8/pk-sr-s2-module 'dwdb) 512)))
          (eps-s (cdr (ew/format-fill-scalar 'f32 1.0e-5)))
          (c-ln (list (erc/fmt-cuda-launch k-ln (if ln-w (lw/ln-pk-warp-grid rows) (lw/ln-pk-grid rows)) '(256 1 1)
                        (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hw)) (cat "r:" dts ":" (str hbi))

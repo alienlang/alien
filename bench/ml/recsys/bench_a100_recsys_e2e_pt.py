@@ -3,13 +3,16 @@
 (PLE -> 2L Low-Rank SiLU DCN-V2 -> Q/K/V -> Masked Listwise Self-Attention -> Multi-Task Masked BCE)
 covering BOTH Serving Inference (p50/p99 us & QPS) and Full Training Step."""
 import argparse
-import datetime
 import json
 import math
-import subprocess
+import sys
 import time
+from pathlib import Path
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import gpu_hw_info, short_git_sha, software_info, utc_now_iso, write_compact_json
 
 
 def det_w(shape, seed, dt, requires_grad=False):
@@ -240,24 +243,20 @@ def main():
             print(f"{r['cell']:24s} | aln={au:6.1f} us ({r['alien_cands_per_sec']/1e6:.2f}M cands/s) | pt_eager={pe:6.1f} ({pe/au:.2f}x) | pt_cg={pc:6.1f} ({pc/au:.2f}x)")
         rows.append(r2)
 
-    git_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
-    props = torch.cuda.get_device_properties(0)
     out = {
         "schema_version": 1,
         "suite": "a100_recsys_e2e_vs_pytorch",
         "provenance": {
-            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "git_commit": git_sha,
+            "date_utc": utc_now_iso(),
+            "git_commit": short_git_sha(0),
             "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_recsys_e2e.aln --out-elf /tmp/bench_e2e && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_e2e --call main -- --out /tmp/aln_recsys_e2e.json",
             "reproduce_merge": "python3 bench/ml/recsys/bench_a100_recsys_e2e_pt.py --alien /tmp/aln_recsys_e2e.json --out bench/ml/results/results_a100_recsys_e2e.json",
         },
-        "hardware": {"gpu": props.name, "vram_gib": int(props.total_memory // (1024**3))},
-        "software": {"pytorch_version": torch.__version__.split("+")[0], "cuda_version": torch.version.cuda},
+        "hardware": gpu_hw_info(),
+        "software": software_info(strip_plus=True),
         "rows": rows,
     }
-    with open(args.out, "w") as f:
-        json.dump(out, f, indent=2)
-        f.write("\n")
+    write_compact_json(args.out, out)
 
 
 if __name__ == "__main__":

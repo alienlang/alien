@@ -18,30 +18,19 @@ import mmap
 import os
 import re
 import struct
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import bytes_to_unicode as _bytes_to_unicode, write_compact_json
+
 
 # ---------------------------------------------------------------------------
 # Minimal Exact Qwen3 Byte-Level BPE Tokenizer (zero external HF dependency)
 # ---------------------------------------------------------------------------
-
-def _bytes_to_unicode():
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, [chr(c) for c in cs]))
 
 
 class Qwen3BPETokenizer:
@@ -292,17 +281,15 @@ def prepare_data(embed_dir: str, rerank_dir: str, out_dir: str):
             "avg_suffix_len": sum(len(s) for s in suf_list) / len(suf_list),
         })
 
-    with open(out / "meta.json", "w") as f:
-        json.dump(
-            {
-                "n_docs": len(CORPUS_64),
-                "n_queries": len(QUERIES_5),
-                "embed_lens": [len(s) for s in embed_seqs],
-                "rerank": rerank_meta,
-            },
-            f,
-            indent=2,
-        )
+    write_compact_json(
+        out / "meta.json",
+        {
+            "n_docs": len(CORPUS_64),
+            "n_queries": len(QUERIES_5),
+            "embed_lens": [len(s) for s in embed_seqs],
+            "rerank": rerank_meta,
+        },
+    )
     print(
         f"[PREPARE] Wrote {len(embed_seqs)} embed seqs & 5x64 exact-split rerank seqs "
         f"(yes={yes_id}, no={no_id}) to {out}"
@@ -784,8 +771,7 @@ def run_benchmarks(args):
             "scores": scores,
             "top5": ranked[:5],
         })
-    with open(data_dir / "pt_rerank_ref.json", "w") as f:
-        json.dump(pt_rerank_refs, f, indent=2)
+    write_compact_json(data_dir / "pt_rerank_ref.json", pt_rerank_refs)
 
     # Benchmark PyTorch 2.17 BF16 standard batched reranking (K=16, 32, 64 candidates)
     print("=== [PT 2.17] Benchmarking Qwen3-Reranker-8B BF16 ===")
@@ -826,8 +812,7 @@ def run_benchmarks(args):
     }
     print(f"=== [PT 2.17] E2E RAG Total = {results['e2e_rag']['pt_total_ms']:.2f} ms (hits@1={results['e2e_rag']['pt_hits_at_1']}/5) ===")
 
-    with open(args.out_json, "w") as f:
-        json.dump(results, f, indent=2)
+    write_compact_json(args.out_json, results)
     print(f"Wrote PyTorch reference & benchmarks to {args.out_json}")
 
 
@@ -915,8 +900,7 @@ def verify_parity(args):
     }
     print(f"[PARITY Rerank-BF16] max_prob_err={max_err:.6f} min_spearman={min_sp:.6f} top5_exact={top5_exact}/5 hits@1={hits1}/5")
     if args.out_json:
-        with open(args.out_json, "w") as f:
-            json.dump(out, f, indent=2)
+        write_compact_json(args.out_json, out)
 
 
 def main():

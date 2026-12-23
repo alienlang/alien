@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import argparse
 import gc
-import json
 import math
 import os
 import statistics
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 
 @dataclass
@@ -493,8 +496,7 @@ def main() -> None:
                 all_results[f"jax_{k}"] = v
 
     if args.out_json and all_results:
-        with open(args.out_json, "w") as f:
-            json.dump(all_results, f, indent=2)
+        write_compact_json(args.out_json, all_results)
         print(f"Results written to {args.out_json}", file=sys.stderr)
 
 
