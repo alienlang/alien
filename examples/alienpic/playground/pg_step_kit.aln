@@ -2,7 +2,7 @@
 ;;; host scripts (pg_os_script, pg_app_script, pg_host_script): continuations, host-result accessors, and JSON helpers.
 
 (module pg_step_kit
-  (export k-step k-done done-err done-ok0 ok-map fail-map err-map r-ok r-err r-get r-out r-str vs vi vf as-i64 num-or
+  (export k-step k-done done-err done-ok0 ok-map ok1 fail-map err-map r-ok r-err r-get r-out r-str vs vi vf as-i64 num-or
           list-vec vec-push js-str js-fixed1 ms1 refused-p)
   (import sjson :as j)
 
@@ -16,6 +16,9 @@
 
   ;; Fresh {ok: true} result map.
   (def ok-map () -> (map str any) (put (map) "ok" (j/json-true)))
+
+  ;; {ok: true, k: x} result map.
+  (def ok1 ((k str) (x any)) -> (map str any) (put (ok-map) k x))
 
   ;; Fresh {ok: false} result map.
   (def fail-map () -> (map str any) (put (map) "ok" (j/json-false)))

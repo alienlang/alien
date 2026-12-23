@@ -6,6 +6,7 @@
 (module pg_ml_worker_core
   (export mlw-step)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
 
   ;; Request ML Wasm export fn with base64 input b64 (decoded to bytes by the host) and resume at pc.
   (def- call-b64 ((fn str) (b64 str) (pc i64) (r any)) -> (map str any)
@@ -21,11 +22,11 @@
 
   ;; Finish the message with new worker state st and reply fields.
   (def- done ((st (map str any)) (reply (map str any))) -> (map str any)
-    (put (put (put (map) "ok" (j/json-true)) "S" st) "reply" reply))
+    (put (sk/ok1 "S" st) "reply" reply))
 
   ;; Reply {ok: false, error} (optionally ms: 0) without changing state.
   (def- fail ((st (map str any)) (msg str) (ms0 bool)) -> (map str any)
-    (let ((r (put (put (map) "ok" (j/json-false)) "error" msg)))
+    (let ((r (sk/err-map msg)))
       (done st (if ms0 (put r "ms" 0) r))))
 
   ;; JS truthiness of a decoded JSON value.
@@ -115,13 +116,13 @@
            (tag (lambda ((r (map str any))) -> (map str any) (if rel (put r "xid" xid) r))))
       (cond
         ((and rel (not found))
-         (done st (funcall tag (put (put (put (map) "ok" (j/json-false)) "error" (cat "Unknown staged transfer " xid)) "ms" 0))))
+         (done st (funcall tag (put (sk/err-map (cat "Unknown staged transfer " xid)) "ms" 0))))
         ((not (or (equal op "VALIDATE_PACK") (equal op "BOOTSTRAP_PRETRAINED") (equal op "SET_PACK")))
-         (done st (funcall tag (put (put (put (map) "ok" (j/json-false)) "error" (cat "Unsupported ML staged op " op)) "ms" 0))))
+         (done st (funcall tag (put (sk/err-map (cat "Unsupported ML staged op " op)) "ms" 0))))
         ((fx= pc 0) (call-b64 "ml_validate_pack" raw 1 nil))
-        ((not (valid-p res)) (done st (funcall tag (put (put (map) "ok" (j/json-false)) "error" (v-err res "Invalid ALNM1 pack")))))
+        ((not (valid-p res)) (done st (funcall tag (sk/err-map (v-err res "Invalid ALNM1 pack")))))
         (t (done (if (equal op "VALIDATE_PACK") st (commit-active st (let ((p (s-or msg "packB64"))) (if (or rel (fx= (len p) 0)) raw p)) "" 0))
-                 (funcall tag (put (put (map) "ok" (j/json-true)) "data" res)))))))
+                 (funcall tag (sk/ok1 "data" res)))))))
 
   ;; PREPARE_STAGED: fence, re-validate the staged pack, and hand it to the host for commit.
   (def- on-prepare ((st (map str any)) (msg (map str any)) (pc i64) (res any)) -> (map str any)
@@ -130,7 +131,7 @@
         ((fx> (len fe) 0) (fail st fe nil))
         ((fx= pc 0) (call-b64 "ml_validate_pack" (j/jget-str st "sPack" "") 1 nil))
         ((not (valid-p res)) (fail (clear-staged st) (v-err res "Staged ALNM1 pack failed validation") nil))
-        (t (done st (put (put (put (map) "ok" (j/json-true)) "modelGen" (si st "sGen")) "pack_b64" (j/jget-str st "sPack" "")))))))
+        (t (done st (put (sk/ok1 "modelGen" (si st "sGen")) "pack_b64" (j/jget-str st "sPack" "")))))))
 
   ;; INIT_PACK: fence, build a fresh pack via ml_init_pack, validate it, then stage or activate it.
   (def- on-init-pack ((st (map str any)) (msg (map str any)) (pc i64) (res any) (r any)) -> (map str any)
@@ -238,7 +239,7 @@
         ((equal type "INIT_BEGIN") (on-init st (put msg "packB64" "") 0 nil))
         ((or (equal type "IPC_RELEASE") (equal type "SET_PACK") (equal type "BOOTSTRAP_PRETRAINED"))
          (on-pack st msg (get-or req "raw" nil) (j/jget-str req "xop" "") pc res))
-        ((equal type "GET_PACK") (done st (put (put (map) "ok" (j/json-true)) "pack_b64" (j/jget-str st "aPack" ""))))
+        ((equal type "GET_PACK") (done st (sk/ok1 "pack_b64" (j/jget-str st "aPack" ""))))
         ((and (equal type "CHECK_CONFIG") (fx= pc 0)) (call-text "ml_check_config" (s-or msg "modelSrc") 65536 1))
         ((equal type "CHECK_CONFIG") (done st (data-reply res -1)))
         ((equal type "DISCARD_STAGED") (done (clear-staged st) (put (map) "ok" (j/json-true))))
