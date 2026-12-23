@@ -1,0 +1,130 @@
+# AlienWeb-on-AlienOS W4 multi-core scaling analysis (Wave 5 Lane 7)
+
+Status: Wave 5 Lane 7 analysis. Wave 6 implements a pure-Alien guest-RAM SPSC render-worker pool that lifts the
+exit-free half-budget limit described below; see
+[Implemented: pure-Alien guest-RAM SPSC render workers](#implemented-pure-alien-guest-ram-spsc-render-workers).
+
+Why [`bench/alien_os/uk_web/`](../../../bench/alien_os/uk_web/README.md) AlienWeb-on-AlienOS beats Linux `alienweb` on
+W4 (14 KiB SSR HTML, 32 keep-alive connections) at 1 and 2 reserved cores but trails it at 4 and 8, measured on the
+nested-KVM development host (`AMD EPYC-Genoa`, Linux 6.16.1 L1, CPUs 96-127, server cores on even CPUs 96..110, load
+generator on even CPUs 112..126). All numbers are medians of interleaved rounds on a shared, heavily loaded host (load
+average 30 to 250), so absolute rates sit well below the quiet-host README tables; ratios are taken within a round.
+
+## Root cause: connections per vCPU, not core count
+
+W4 runs only 32 connections (W1 and W8a run 64). Each vCPU owns a fixed TAP queue and the eBPF `rr` steering spreads
+connections evenly, so a vCPU serves 32, 16, 8 and 4 connections at 1, 2, 4 and 8 vCPUs.
+
+- With 16 to 32 connections per vCPU the vCPU never runs dry: 0.04 to 0.12 guest `HLT`s per request, 15 to 50 RX frames
+  per batch, and AlienOS's shorter request path wins (1c 1.08x, 2c 1.21x of Linux in the same rounds).
+- With 4 to 8 connections per vCPU the vCPU idles between requests: 0.25 (4 vCPUs) to 0.52 (8 vCPUs) `HLT` idle cycles
+  per request. In nested KVM every idle-to-busy transition is an L2 `HLT` exit to the VMM, a `poll()` sleep, the
+  co-located vhost worker, an eventfd wake and a `KVM_RUN` re-entry.
+- The guest-measured round trip of an exit is 13,400 TSC cycles in-kernel (`kexit`, 11.2 us at 1,198,200 kHz) and 18,900
+  cycles through userspace (`uexit`, 15.8 us), so an idle cycle costs about 30 us of CPU and 22 to 32 us of latency:
+  single-connection W4 p50 is 74 us for halt arms, 41 to 54 us for exit-free poll arms and 52 us for Linux loopback and
+  veth.
+- Fixed per-vCPU concurrency isolates the cause. With 4 connections per core, halt-mode AlienOS trails Linux at any core
+  count, including one core: 1v at 4 connections 0.59x, 2v at 8 0.61x, 4v at 16 0.65x, 8v at 32 0.51x. Server CPU per
+  request at one vCPU rises from 35.0 us (32 connections) to 65.4 us (4 connections), while Linux only goes from 35.6 us
+  to 40.2 us.
+- On top of the idle cost, 8 vCPUs pay an extra, still unattributed multi-vCPU penalty at equal per-vCPU concurrency:
+  78.5 us per request at 4v/16 connections versus 122.7 us at 8v/32 connections (Linux 41.9 versus 43.5 us).
+
+## Why exit-free poll layouts do not close the gap
+
+Poll vCPUs never exit, but each vhost-net queue is served by its own vhost worker thread, and a worker only busy-polls
+without starving others when it owns a core. Exit-free layouts therefore give at most half of the budget to rendering:
+2 render vCPUs at 4c and 4 at 8c.
+
+- W4 rendering is about 15 to 18 us per request in the guest. At 128 connections `aw-4v-poll-8c` stays near 150 to 180k
+  req/s with its vCPUs about 80% busy rendering (guest samples: `aos_net_poll_dev` plus `rx_poll_os` about 11% of guest
+  time), while its vhost cores spend about a third of their samples in the busy-poll loop (`__get_user_nocheck_2`, the
+  `vhost_net` poll helper). Linux reaches 187 to 212k req/s on 8 render threads.
+- Asymmetric layouts (`aw-3v1h-poll-4c`, `aw-5v3h-poll-8c`, `aw-6v2h-poll-8c`) co-locate 2 or 3 vhost workers per core.
+  With `--busyloop-us 50` the spinning worker starves its neighbours until its timeout (p99 above 3 ms); with busyloop 0
+  the guest kicks TX through an MMIO exit (0.15 to 0.35 kicks per request) and each packet wakes a sleeping worker. They
+  also inherit uneven connection splits (32 over 3, 5 or 6 queues), and the closed loop ends with the busiest vCPU.
+
+## Ruled out
+
+- TX kicks in halt mode: 0.000 kicks and 0.000 MMIO exits per request (shared-core kick coalescing already folds every
+  TX kick into the next `HLT` exit).
+- TCP: 0 retransmits, 0 duplicate ACKs, 0 TX-ring-full events, 0 credit waits, one 14,331-byte TSO frame per response,
+  zero-copy TX quarantine never binding. Each request costs 2 RX frames: the request and a pure ACK the client's stack
+  sends as soon as it reads more than one MSS. Linux loopback (64 KiB MTU) piggybacks that ACK on the next request.
+- GC nursery size (256 KiB to 2 MiB) could not be separated from host noise, and PAL page zeroing is about 0.8% of guest
+  samples at 8v.
+
+## Experiments rejected
+
+- VMM halt polling (`sched_yield` spin of 10 to 80 us on the call eventfds before `poll()`): 8v +9 to +14%, 4v -2 to -4%
+  paired; not a general win.
+- Pure-ACK wake filter (a VMM leaf that keeps a halted vCPU asleep while only pure TCP ACKs arrived and no TX wait is
+  pending): `HLT`s per request -28% at 8v and -13% at 4v, CPU per request -1 to -5%, throughput 0.93x to 1.00x paired;
+  the wake moves to the host thread without shortening the request path.
+- Guest adaptive spin before `HLT` (`--spin-us 20`) on a shared core: 99.7% spin misses and 6x lower throughput, because
+  the spinning vCPU starves the vhost worker that would deliver the packet.
+- vhost busy-poll in halt mode (`--busyloop-us 10` / `30`): -6 to -26%.
+
+## Benchmark hazard: cross-vCPU TSC skew aborts
+
+On this host, multi-vCPU `uk_vmm` boots intermittently stop with `cross-vCPU TSC skew >= 100 us` (most often under
+load), the likely cause of `tests/os/run_os_uk_web_test.aln` failing `w3/diff-http-kv-parity` with `rc=8` (`NO_READY`)
+here on both `origin/main` and this branch. The L1 kernel marks its TSC unstable (only `kvm-clock` and `acpi_pm` are
+available clocksources), although a cross-CPU `rdtsc` ping-pong shows L1 TSCs agreeing within about 50 cycles. With an
+unstable host TSC, KVM (as we read `kvm_arch_vcpu_load`) rebases a vCPU's TSC offset on every `vcpu_load` to the guest
+TSC saved at the last `vcpu_put` and only catches it up on the next `KVM_RUN` entry, so each pre-run
+`KVM_GET_MSRS(IA32_TSC)` sample lags by however long its thread was off-CPU (measured offsets of 120 to 830 us).
+Tightening the `CLOCK_MONOTONIC` bracket in `sample_vcpu_tsc` (200 us to 20 us), sampling all vCPUs from one thread,
+and copying vCPU 0's `KVM_VCPU_TSC_OFFSET` to the others were each tried and none removed the aborts reliably, so no
+VMM change is kept; this lane's driver retried each boot up to 8 times.
+
+## Directions
+
+- An in-kernel irqchip with `irqfd` and KVM halt polling would handle guest `HLT` inside the L1 kernel (about 4.6 us
+  cheaper per exit than the userspace path) and let the L1 halt-poll window absorb short idle gaps.
+- A vhost worker shared across queues on one core (today vhost-net binds one worker per device fd) would let exit-free
+  layouts give 5 to 6 of 8 cores to rendering.
+- A 64 KiB-MTU TAP link with a matching guest MSS and larger RX buffers would remove the per-request pure ACK, as Linux
+  loopback does.
+
+## Implemented: pure-Alien guest-RAM SPSC render workers
+
+Wave 6 removes the half-budget limit of exit-free layouts with pure-Alien SPSC scheduling and helper partitioning in
+`uk_vmm_leaves.aln`, paired with the Wave 5B+6 VMM C diet (`uk_vmm.c` net `-85` LOC: `983 -> 898` LOC, including
+zero-queue helper boot-phase and `UK_SPSC_STATS` telemetry). Instead of giving each render vCPU its own TAP queue (and
+therefore its own vhost worker core), a layout now runs a few I/O vCPUs that own the queues plus helper render vCPUs
+that own none, so most of the core budget renders HTML while only the I/O queues need a busy vhost core.
+
+- Topologies: `aw-3v1q-spsc-4c` (1 I/O vCPU + 2 render vCPUs + 1 vhost core), `aw-6v2q-spsc-8c` (2 + 4 + 2) and
+  `aw-5v3q-spsc-8c` (3 + 2 + 3), selectable in
+  [`run_uk_web_bench.aln`](../../../bench/alien_os/uk_web/run_uk_web_bench.aln). Every vCPU polls, so none of them
+  takes the nested `HLT` exit, `poll()` sleep and eventfd wake that cap halt-mode W4 at low connections per vCPU.
+- Partitioning: `vmm_partition_devs` in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
+  accepts `nqueues < ncpu`: vCPUs `0..nqueues-1` own one queue each and the helper vCPUs own zero (while `uk_vmm.c`
+  stays at `898` LOC, net `-85` LOC from `983`, including zero-queue helper telemetry). `vmm_build_prefault_list`
+  prefaults the SPSC control page and each helper's slabs on its own vCPU thread.
+- Rings: lock-free single-producer single-consumer rings with cacheline-isolated heads live in shared guest RAM
+  (`aos_spsc_*` Typed Alien-S leaves in [`uk_guest_os.aln`](../../../bench/alien_os/uk_web/uk_guest_os.aln)). An I/O
+  vCPU that parses a keep-alive `GET /table/:page` on a connection with cached response headers calls `aos-spsc-push`
+  to enqueue `(page, cid, generation, device)` on the least-loaded helper FIRST, and only calls `aos-tcp-rx-consume`
+  after `aos-spsc-push` succeeds (falling back to rendering locally on the I/O vCPU if the ring is full), then moves
+  on to the next ready connection. In halt mode, `should-halt-p` suppresses `aos-idle-halt` while any slot is `sbusy`
+  or any owned helper has an unconsumed job so helper completions never stall on a 2 ms timer tick.
+- Rendering: the helper runs the same shared `bench_web_handlers.aln` `w4-page-resp` as every other arm (ordinary GC
+  Alien on its own heap shard) and copies the escaped HTML bytes into one of its four fixed 32 KiB guest-RAM slabs,
+  publishing the length with a release fence. No GC pointer ever crosses vCPUs.
+- Completion: the I/O vCPU drains finished jobs, rechecks the connection generation (stale connections release their
+  credit and re-arm any reused active slot), writes the cached keep-alive head and copies the slab straight into the
+  TCP circular TX ring with zero additional GC allocation for the body transfer. Oversized pages (above 32 KiB) or
+  header-cache misses fall back to a local render on the I/O vCPU (failing closed with HTTP 500 if still uncacheable).
+- Gates: live KVM tests `w6/spsc-3v1q-w4`, `w6/spsc-6v2q-w4`, and `w6/spsc-3v1q-halt-w4-latency` check byte-exact W4
+  parity against the shared handler, assert non-zero helper offload (`UK_SPSC_STATS`: `spsc_sub > 0`,
+  `spsc_done == spsc_sub`, `helpers_active >= 1`), and verify sub-millisecond sequential W4 latency in halt mode;
+  `w6/prefault-per-vcpu-partition` checks the full `1..8 x 1..8` per-vCPU prefault split, and production-linked
+  `w6/spsc-stale-slot-and-ring-full` and `w6/multidev-fairness-and-bounded-chain` exercise `uk_alienweb.aln` +
+  `uk_os.o` directly, all in [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln). The SPSC
+  arms are implemented, KVM-verified, and selectable via
+  [`run_uk_web_bench.aln`](../../../bench/alien_os/uk_web/run_uk_web_bench.aln); quiet-host 5-round throughput tables
+  are pending publication in the [`uk_web` README](../../../bench/alien_os/uk_web/README.md).

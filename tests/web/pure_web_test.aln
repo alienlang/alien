@@ -147,6 +147,173 @@
               (match (wr/router-match-with-head r "HEAD" "/users/me")
                 ((wr/RouteHit m) (fx= (wr/routematch-id m) 2)) (_ nil))))))))
 
+;; 2b. Fast-root split dispatch (shape-0 static, shape-1 i64/str, shape-2 i64+str/general),
+;; non-canonical static filtering, non-interned GET, HEAD fallback, and 404/405 Allow parity.
+(def- test-router-fast-root-diet () -> bool
+  (let* ((hit-id (lambda ((out wr/RouteOutcome)) -> i64
+                   (match out ((wr/RouteHit m) (wr/routematch-id m)) (_ -1))))
+         (hit-p0 (lambda ((out wr/RouteOutcome)) -> str
+                   (match out ((wr/RouteHit m) (cdr (at (wr/routematch-params m) 0))) (_ ""))))
+         (hit-p1 (lambda ((out wr/RouteOutcome)) -> str
+                   (match out ((wr/RouteHit m) (cdr (at (wr/routematch-params m) 1))) (_ ""))))
+         (is-404 (lambda ((out wr/RouteOutcome)) -> bool
+                   (match out ((wr/RouteNotFound) t) (_ nil))))
+         (allow-str (lambda ((out wr/RouteOutcome)) -> str
+                      (match out ((wr/RouteMethodNotAllowed a) a) (_ ""))))
+         ;; Static-only router (gt == nil) testing shape-0 lengths 2, 3, 4, 5, 7, 8, 14, 15+, root "/", and colliding 'c'.
+         (rs (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/" 1)
+                            (wr/make-routespec "GET" "/a" 2)
+                            (wr/make-routespec "GET" "/ok" 3)
+                            (wr/make-routespec "GET" "/api" 4)
+                            (wr/make-routespec "GET" "/ping" 5)
+                            (wr/make-routespec "GET" "/health" 6)
+                            (wr/make-routespec "GET" "/metrics1" 7)
+                            (wr/make-routespec "GET" "/twelve3456789" 8)
+                            (wr/make-routespec "GET" "/very-long-static-route" 9)
+                            (wr/make-routespec "GET" "/c1" 10)
+                            (wr/make-routespec "GET" "/c2" 11)
+                            (wr/make-routespec "GET" "/bad//canon" 12)
+                            (wr/make-routespec "POST" "/pong" 13)))
+               ((res/Ok r) r) ((res/Err _) (error "rs"))))
+         (dup-noncanon (wr/router-build
+                         (list (wr/make-routespec "GET" "/bad//canon" 1)
+                               (wr/make-routespec "GET" "/bad//canon" 2))))
+         ;; Mixed fast-root router: shape-0, shape-1 (lit len 1,2,3,4,5,6+, i64 & str), shape-2 (all param combos).
+         (rm (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/ping" 100)
+                            (wr/make-routespec "GET" "/x/:id<i64>" 101)
+                            (wr/make-routespec "GET" "/kv/:id<i64>" 102)
+                            (wr/make-routespec "GET" "/api/:id<i64>" 103)
+                            (wr/make-routespec "GET" "/item/:id<i64>" 104)
+                            (wr/make-routespec "GET" "/table/:page<i64>" 105)
+                            (wr/make-routespec "GET" "/accounts/:id<i64>" 106)
+                            (wr/make-routespec "GET" "/name/:s<str>" 107)
+                            (wr/make-routespec "GET" "/membr/me" 108)
+                            (wr/make-routespec "GET" "/membr/:id<i64>/posts/:slug<str>" 109)
+                            (wr/make-routespec "GET" "/b/:id<i64>/xyz/:s<str>" 110)
+                            (wr/make-routespec "GET" "/d/:a<i64>/e/:b<i64>" 111)
+                            (wr/make-routespec "GET" "/f/:a<str>/g/:b<str>" 112)
+                            (wr/make-routespec "GET" "/q/:a<str>/r/:b<i64>" 113)
+                            (wr/make-routespec "POST" "/membr/abc/posts/x" 114)))
+               ((res/Ok r) r) ((res/Err _) (error "rm"))))
+         ;; GET-only router for O(1) frameless 404 fast miss.
+         (rg (match (wr/router-build
+                      (list (wr/make-routespec "GET" "/kv/:id<i64>" 1)
+                            (wr/make-routespec "GET" "/membr/:id<i64>/posts/:slug<str>" 2)))
+               ((res/Ok r) r) ((res/Err _) (error "rg"))))
+         (dyn-get (cat "G" "ET")))
+    (and
+      ;; Shape-0 static routes (2..15+ bytes, root, colliding statics, non-canonical static rejection)
+      (chk "fr0-root" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/")) 1))
+      (chk "fr0-2b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/a")) 2))
+      (chk "fr0-3b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/ok")) 3))
+      (chk "fr0-4b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/api")) 4))
+      (chk "fr0-5b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/ping")) 5))
+      (chk "fr0-7b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/health")) 6))
+      (chk "fr0-9b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/metrics1")) 7))
+      (chk "fr0-14b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/twelve3456789")) 8))
+      (chk "fr0-23b" (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/very-long-static-route")) 9))
+      (chk "fr0-colliding" (and (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/c1")) 10)
+                                (fx= (funcall hit-id (wr/router-match-with-head rs "GET" "/c2")) 11)))
+      (chk "fr0-noncanon-dup" (match dup-noncanon ((res/Err _) t) (_ nil)))
+      (chk "fr0-noncanon-404" (funcall is-404 (wr/router-match-with-head rs "GET" "/bad//canon")))
+      (chk "fr0-miss-404" (and (funcall is-404 (wr/router-match-with-head rs "GET" "/ping2"))
+                               (funcall is-404 (wr/router-match-with-head rs "GET" "/pin"))
+                               (funcall is-404 (wr/router-match-with-head rs "GET" "/o"))))
+      (chk "fr0-miss-405" (equal (funcall allow-str (wr/router-match-with-head rs "GET" "/pong")) "POST"))
+      (chk "fr0-post-405" (equal (funcall allow-str (wr/router-match-with-head rs "POST" "/ping")) "GET"))
+      ;; Shape-1 i64 across lit lengths 1..6+ and digit lengths 1,2,3,4,5,18,19
+      (chk "fr1-l1" (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/x/7")) 101)
+                         (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/x/7")) "7")))
+      (chk "fr1-l2-digits"
+        (and (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/1")) "1")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/42")) "42")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/100")) "100")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/4299")) "4299")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/12345")) "12345")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/kv/123456789012345678")) "123456789012345678")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/1234567890123456789"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/12a"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/123a"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/kv/1/"))))
+      (chk "fr1-l3-n6" (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/api/1")) 103)
+                            (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/api/99")) 103)))
+      (chk "fr1-l4-l5-l8"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/item/5")) 104)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/table/100")) 105)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/accounts/42")) 106)))
+      ;; Shape-1 str across lengths 1..15+, dots, embedded slashes, percent-encoding
+      (chk "fr1-str"
+        (and (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/a")) "a")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/ab")) "ab")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/abc")) "abc")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/item1")) "item1")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/hello%20world")) "hello%20world")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/name/0123456789abcdef")) "0123456789abcdef")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/.."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/a/b"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/abcd/e"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/name/abcdefgh/ij"))))
+      ;; Shape-2 i64+str (colliding static /membr/me, 1..18 digit p0, 1..15+ byte p1, l1==3 short n)
+      (chk "fr2-exact-vs-param"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/membr/me")) 108)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/membr/1/posts/item1")) 109)
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/membr/4299/posts/hello%20world")) "4299")
+             (equal (funcall hit-p1 (wr/router-match-with-head rm "GET" "/membr/4299/posts/hello%20world")) "hello%20world")
+             (equal (funcall hit-p0 (wr/router-match-with-head rm "GET" "/membr/123456/posts/0123456789abcdef")) "123456")
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1234x/posts/item1"))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/.."))
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/membr/1/posts/a/b"))
+             (equal (funcall allow-str (wr/router-match-with-head rm "GET" "/membr/abc/posts/x")) "POST")))
+      (chk "fr2-l1-len3-short"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/b/1/xyz/q")) 110)
+             (equal (funcall hit-p1 (wr/router-match-with-head rm "GET" "/b/1/xyz/q")) "q")))
+      (chk "fr2-other-kinds"
+        (and (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/d/10/e/20")) 111)
+             (funcall is-404 (wr/router-match-with-head rm "GET" "/d/10/e/xx"))
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/f/foo/g/bar")) 112)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "GET" "/q/foo/r/99")) 113)))
+      ;; Non-interned GET + HEAD fallback + GET-only 404
+      (chk "fr-non-interned-get"
+        (and (fx= (funcall hit-id (wr/router-match rm dyn-get "/kv/42")) 102)
+             (fx= (funcall hit-id (wr/router-match-with-head rm dyn-get "/membr/1/posts/item1")) 109)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/ping")) 100)
+             (fx= (funcall hit-id (wr/router-match-with-head rm "HEAD" "/kv/42")) 102)
+             (funcall is-404 (wr/router-match-with-head rm "HEAD" "/kv/42/"))
+             (funcall is-404 (wr/router-match-with-head rg "GET" "/membr/abc/posts/x"))
+             (equal (funcall allow-str (wr/router-match-with-head rg "POST" "/kv/42")) "GET")))
+      ;; M1 regression: static GET route >= 4096 B must still count in first-byte collision checks.
+      (let* ((a4092 (make-byte-str 4092 97 (strbuf-new 4096)))
+             (z-long (cat "/kv/" a4092))
+             (k-long (cat "/k/" a4092 "a"))
+             (r-m1a (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/kv/:id<str>" 201)
+                                   (wr/make-routespec "GET" z-long 202)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1a"))))
+             (r-m1b (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/kv/:id<i64>" 203)
+                                   (wr/make-routespec "GET" z-long 204)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1b"))))
+             (r-m1c (match (wr/router-build
+                             (list (wr/make-routespec "GET" "/ka" 205)
+                                   (wr/make-routespec "GET" k-long 206)))
+                      ((res/Ok r) r) ((res/Err _) (error "r-m1c")))))
+        (chk "fr-m1-ge4096-collision"
+          (and (fx= (funcall hit-id (wr/router-match-with-head r-m1a "GET" z-long)) 202)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1a "GET" "/kv/hello")) 201)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1b "GET" z-long)) 204)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1b "GET" "/kv/42")) 203)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1c "GET" "/ka")) 205)
+               (fx= (funcall hit-id (wr/router-match-with-head r-m1c "GET" k-long)) 206)
+               (equal (funcall allow-str (wr/router-match-with-head r-m1b "POST" z-long)) "GET")))))))
+
+;; Build an n-byte string filled with byte b into !strbuf.
+(def- make-byte-str ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (make-byte-str (fx- n 1) b (strbuf-push-byte! sb b))))
+
 ;; 3. Closed HtmlNode XSS corpus, URL validator, DOM clobbering, RCDATA, void, JSON script, manifest bootstrap & RespBody sink.
 (def- test-html-xss () -> bool
   (let* ((mf (wh/make-scriptmanifest (put (map) 'app "/static/app.js")))
@@ -1233,6 +1400,7 @@
            (test-huffman)
            (test-acr-codec-wasm-stack)
            (test-router)
+           (test-router-fast-root-diet)
            (test-router-o1-stack-and-range-bounds)
            (test-html-xss)
            (test-html-fast-escape-urls)
