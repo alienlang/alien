@@ -2088,7 +2088,10 @@
       (run-modes repo-dir alien "m14_qdecode_isa_subset_test" "tests/ml/llm/m14_qdecode_isa_subset_test.aln" nil
         "M14_QDECODE_ISA_SUBSET_PASSED" (list 'o2))
       (run-modes repo-dir alien "m43_pr1_cpu_ops_test" "tests/ml/cpu/m43_pr1_cpu_ops_test.aln" nil
-        "M43_PR1_CPU_OPS_PASSED" (list 'o2)))))
+        "M43_PR1_CPU_OPS_PASSED" (list 'o2))
+      (run-modes repo-dir alien "ml_op_carrier_has_ee_test"
+        "tests/ml/core/ml_op_carrier_has_ee_test.aln" nil
+        "ML_OP_CARRIER_HAS_EE_PASSED" (ml-modes)))))
 
 ;; Runs the dedicated CPU ISA/sanitizer fuzz matrix separately from the fast ML suites.
 (def- run-cpu-fuzz-section ((repo-dir str) (tally (list i64))) -> (list i64) (!io !exec)

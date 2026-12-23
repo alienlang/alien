@@ -39,6 +39,7 @@
           ml-train-plan-compile-amp! ml-train-plan-compile-amp-clipped!
           ml-train-plan-compile-amp-dense-sparse!
           ml-plan-run! ml-plan-profile! ml-plan-free! cuda-hstu-fwd-decompose
+          cuda-expand-conv-op cuda-lower-plan-ops!
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via! dcn-fused-plan-compile!
           dcn-prepack-weights!)
@@ -1158,6 +1159,10 @@
         ((null w) (lower-op-node-std! sess tn node st key))
         ((eq (car w) 'skip) (lower-op-node-std! sess tn node (cdr w) key))
         (t w))))
+  ;; Expands a deferred conv op ('conv1d-f32, 'conv2d-f32, 'conv-transpose2d) on CUDA.
+  (def cuda-expand-conv-op ((op sym) (inputs (list ten/Tensor)) (attrs any) (dt sym))
+    -> ten/Tensor
+    (ops/expand-conv-with op inputs attrs dt))
   ;; Lowers an 'op DAG node, applying fusion, expand-fill, cuBLAS transpose, HSTU, and dW-GEMM folds.
   (def- lower-op-node-std! ((sess rt/RtSession) (tn ten/Tensor) (node any) (st erl/LowerState)
                             (key (pair i64 i64))) -> (pair sym any) (!io !fs !net !try)
@@ -1195,7 +1200,7 @@
                        nil)))
       (cond
         ((or (eq op 'conv1d-f32) (eq op 'conv2d-f32) (eq op 'conv-transpose2d))
-         (let* ((exp (funcall (cdr (car (reverse attrs))) op inputs attrs dt))
+         (let* ((exp (cuda-expand-conv-op op inputs attrs dt))
                 (r (lower-node! sess exp st)))
            (if (eq (car r) 'err) r (cons 'ok (cons (car (cdr r)) (erl/memo-put (cdr (cdr r)) key (car (cdr r))))))))
         ((or (eq op 'topk-values) (eq op 'topk-indices))
@@ -1750,6 +1755,12 @@
                 (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr er))))))
                   (cons 'err (car (cdr er))))
                 (cons 'ok (list (car (cdr er)) (cdr (cdr er)) lt-p acc-p bg-p f32-all acc-half)))))))))
+  ;; Lowers a symbolic/rt DAG through the CUDA op lowerer into wire op lines (GPU-free).
+  (def cuda-lower-plan-ops! ((sess rt/RtSession) (inputs (list ten/Tensor))
+                             (outputs (list ten/Tensor))) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((lr (cuda-lower-plan-dag! sess inputs outputs nil nil)))
+      (if (eq (car lr) 'err) lr (cons 'ok (reverse (erl/lowerstate-ops (at (cdr lr) 1)))))))
   ;; ml-plan-compile-fused! with an explicit CR10-W1 LT_GEMM epilogue fusion mode lt: t, nil or 'env
   ;; (ALIEN_ML_PLAN_LT_FUSE, default on). Only CUDA plans fuse; CPU plans keep their CPU fusion.
   (def ml-plan-compile-opts! ((sess rt/RtSession) (inputs (list ten/Tensor))
