@@ -12,7 +12,10 @@
 ;;; and never raises on malformed or hostile .ttf bytes.
 
 (module ttf0
-  (export TtfLimits make-ttflimits ttf-limits TtfFont ttf-units-per-em ttf-ascender ttf-descender GlyphMetrics glyphmetrics-advance-width glyphmetrics-lsb ttf-parse ttf-parse-opts ttf-with-fallback ttf-glyph-id ttf-glyph-metrics ttf-kern-advance ttf-glyph-path ttf-glyph-edges-q12 ttf-measure-text ttf-text-path ttf-text-path-bounded ttf-draw-text-buf)
+  (export TtfLimits make-ttflimits ttf-limits TtfFont ttf-units-per-em ttf-ascender ttf-descender GlyphMetrics
+    glyphmetrics-advance-width glyphmetrics-lsb ttf-parse ttf-parse-opts ttf-with-fallback ttf-glyph-id
+    ttf-glyph-metrics ttf-glyph-advance ttf-kern-advance ttf-glyph-path ttf-glyph-edges-q12 ttf-measure-text
+    ttf-text-path ttf-text-path-bounded ttf-draw-text-buf)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -198,27 +201,24 @@
               ((res/Err er) (res/Err er))
               ((res/Ok dir) (validate-tables data dir clim))))))))
 
-  ;; Extracts O(1) ASCII cmap fast-range packed as `fsc | (fec << 16) | ((fdelta + 65536) << 32)` (0 when absent).
+  ;; Packs a validated ASCII cmap fast-range `fsc | (fec << 16) | ((fdelta + 65536) << 32)` (empty range when invalid).
+  (def- fast-range-pk ((sc i64) (ec i64) (d i64) (ng i64)) -> i64
+    (if (and (fx<= sc 65) (fx>= ec 65) (fx<= ec 65535) (fx>= (fx+ sc d) 0) (fx< (fx+ ec d) ng) (fx<= (fx+ ec d) 65535))
+      (fxor sc (fxor (fxshl ec 16) (fxshl (fx+ d 65536) 32)))
+      281474976710657))
+
+  ;; Extracts the O(1) ASCII cmap fast-range of a validated Format 4 / Format 12 subtable as a fast-range-pk word.
   (def- fast-cmap-pk ((data str) (cfmt i64) (sub i64) (ng i64)) -> i64
     (if (fx= cfmt 12)
-      (let ((ngrp (u32b data (fx+ sub 12))))
-        (if (fx<= ngrp 0) 0
-          (let* ((sc (u32b data (fx+ sub 16))) (ec (u32b data (fx+ sub 20))) (sg (u32b data (fx+ sub 24))))
-            (if (and (fx<= sc 65) (fx>= ec 65) (fx<= ec 65535) (fx>= sc 0) (fx< (fx+ sg (fx- ec sc)) ng))
-              (fxor sc (fxor (fxshl ec 16) (fxshl (fx+ (fx- sg sc) 65536) 32)))
-              0))))
-      (let* ((segx2 (u16b data (fx+ sub 6))) (segc (fxshr segx2 1))
-             (end-base (fx+ sub 14)) (st-base (fx+ (fx+ end-base segx2) 2))
-             (dl-base (fx+ st-base segx2)) (ro-base (fx+ dl-base segx2)))
-        (if (fx<= segc 0) 0
-          (let* ((ec0 (u16b data end-base))
-                 (idx (if (and (fx< ec0 65) (fx> segc 1) (fx> (u16b data (fx+ end-base 2)) ec0)) 1 0))
-                 (o2 (fxshl idx 1)) (ec (u16b data (fx+ end-base o2))) (sc (u16b data (fx+ st-base o2)))
-                 (ro (u16b data (fx+ ro-base o2))) (dl (i16be data (fx+ dl-base o2))))
-            (if (and (fx= ro 0) (or (fx= idx 0) (fx> sc ec0)) (fx<= sc 65) (fx>= ec 65)
-                     (fx>= (fx+ sc dl) 0) (fx< (fx+ ec dl) ng) (fx<= (fx+ ec dl) 65535))
-              (fxor sc (fxor (fxshl ec 16) (fxshl (fx+ dl 65536) 32)))
-              0))))))
+      (if (fx<= (u32b data (fx+ sub 12)) 0) 281474976710657
+        (let ((sc (u32b data (fx+ sub 16))))
+          (fast-range-pk sc (u32b data (fx+ sub 20)) (fx- (u32b data (fx+ sub 24)) sc) ng)))
+      (let* ((segx2 (u16b data (fx+ sub 6))) (end-base (fx+ sub 14)) (ec0 (u16b data end-base))
+             (idx (if (and (fx< ec0 65) (fx> segx2 3) (fx> (u16b data (fx+ end-base 2)) ec0)) 2 0))
+             (st (fx+ (fx+ (fx+ end-base segx2) 2) idx)) (sc (u16b data st)))
+        (if (and (fx> segx2 1) (fx= (u16b data (fx+ st (fxshl segx2 1))) 0) (or (fx= idx 0) (fx> sc ec0)))
+          (fast-range-pk sc (u16b data (fx+ end-base idx)) (i16be data (fx+ st segx2)) ng)
+          281474976710657))))
 
   ;; Validates required TrueType tables (head, hhea, maxp, hmtx, cmap, loca, glyf) and builds TtfFont.
   (def- validate-tables ((data str) (d i64-vec) (lim TtfLimits)) -> (res/Result TtfFont str)
@@ -226,8 +226,7 @@
           (mo (v-at d 4)) (ml (v-at d 5)) (hmo (v-at d 6)) (hml (v-at d 7))
           (cmo (v-at d 8)) (cml (v-at d 9)) (lo (v-at d 10)) (ll (v-at d 11))
           (go (v-at d 12)) (gl (v-at d 13)) (ko (v-at d 14)) (kl (v-at d 15)))
-      (if (or (fx< ho 0) (fx< hl 54) (fx< hho 0) (fx< hhl 36) (fx< mo 0) (fx< ml 6)
-              (fx< hmo 0) (fx< cmo 0) (fx< cml 4) (fx< lo 0) (fx< go 0))
+      (if (or (fx< hl 54) (fx< hhl 36) (fx< ml 6) (fx< hmo 0) (fx< cml 4) (fx< lo 0) (fx< go 0))
         (res/Err "ttf: missing or short required table")
         (let* ((magic (u32b data (fx+ ho 12))) (upem (u16b data (fx+ ho 18))) (lfmt (i16be data (fx+ ho 50)))
                (asc (i16be data (fx+ hho 4))) (desc (i16be data (fx+ hho 6))) (lgap (i16be data (fx+ hho 8)))
@@ -246,10 +245,10 @@
                 (let* ((csub (fxand (fxshr cp 4) 268435455))
                        (cend (fxshr cp 32))
                        (fpk (fast-cmap-pk data cfmt csub ng))
-                       (fsc (if (fx= fpk 0) 1 (fxand fpk 65535)))
-                       (fec (if (fx= fpk 0) 0 (fxand (fxshr fpk 16) 65535)))
-                       (fdelta (if (fx= fpk 0) 0 (fx- (fxshr fpk 32) 65536)))
-                       (kp (parse-kern data ko (if (fx< ko 0) 0 kl)))
+                       (fsc (fxand fpk 65535))
+                       (fec (fxand (fxshr fpk 16) 65535))
+                       (fdelta (fx- (fxshr fpk 32) 65536))
+                       (kp (parse-kern data ko kl))
                        (koff (if (fx< kp 0) -1 (fxand kp 4294967295)))
                        (knp (if (fx< kp 0) 0 (fxshr kp 32)))
                        (kmin (if (fx> knp 0) (u32b data koff) 1))
@@ -403,6 +402,18 @@
   (def- glyph-advance-width ((font TtfFont) (gid i64)) -> i64
     (let* ((nhm (ttffont-num-hmetrics font)) (g (if (or (fx< gid 0) (fx>= gid (ttffont-num-glyphs font))) 0 gid)))
       (bytes-u16be-at (ttffont-data font) (fx+ (ttffont-hmtx-off font) (fxshl (if (fx< g nhm) g (fx- nhm 1)) 2)))))
+
+  ;; Advance width of gid along the fallback chain, rescaled to root-upem (scalar walk, depth <= 8, no allocation).
+  (def- glyph-advance-chain ((font TtfFont) (gid i64) (root-upem i64) (rem i64)) -> i64
+    (let ((fb (ttffont-fallback font))
+          (ng (ttffont-num-glyphs font)))
+      (if (and (fx>= gid ng) (fx> rem 0) (not (null fb)))
+        (glyph-advance-chain fb (fx- gid ng) root-upem (fx- rem 1))
+        (rescale-units (glyph-advance-width font gid) root-upem (ttffont-units-per-em font)))))
+
+  ;; Advance width in font units for glyph ID gid (fallback rescaled to font's unitsPerEm, no allocation).
+  (def ttf-glyph-advance ((font TtfFont) (gid i64)) -> i64
+    (glyph-advance-chain font gid (ttffont-units-per-em font) 8))
 
   ;; Returns horizontal metrics from font's own hmtx table (out-of-range gid maps to glyph 0).
   (def- glyph-metrics-own ((font TtfFont) (gid i64)) -> GlyphMetrics
