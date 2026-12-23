@@ -808,6 +808,17 @@
        (fail (cat "r3_join_val failed to unbox val (fix) join param or eliminate fixnum tag check: " (cdr o3))))
       (t 0))))
 
+;; Pass-level pin for the lut-scan preheader (`xa-air-sab-loop-hdr-selftest`): split-and-br
+;; must not add an entry or latch edge to a natural-loop header outside `v.sdot` prep.
+(def- check-sab-loop-hdr () -> i64 (!fs-ro !exec !io)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (r (run-out (list st "--call" "xa-air-sab-loop-hdr-selftest") "sab-loop-hdr")))
+    (cond
+      ((not (car r)) (fail (cdr r)))
+      ((not (equal (cdr r) "t"))
+       (fail (cat "split-and-br added an edge into a loop header: " (cdr r))))
+      (t 0))))
+
 ;; Extract `(func <name> ...)` slice from emitted AIR-L text `air`, or `""` when absent.
 (def- air-fn-slice ((air str) (name str)) -> str
   (let ((i (string-find air (cat "(func " name " ") 0)))
@@ -925,6 +936,7 @@
           ((not (fx= (check-airl-o2-only alien src-path dir b-os b-o2) 0)) 1)
           ((not (fx= (check-urf-multiuse-airl) 0)) 1)
           ((not (fx= (check-r3-r5-equiv-guards-airl) 0)) 1)
+          ((not (fx= (check-sab-loop-hdr) 0)) 1)
           ((not (fx= (check-licm-sacc-trap-dedup alien dir) 0)) 1)
           ((not (fx= (check-traps b-o1 b-o2 b-os) 0)) 1)
           ((not (fx= (check-aarch64 alien src-path dir (cdr r-o1)) 0)) 1)

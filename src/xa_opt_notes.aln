@@ -1535,9 +1535,18 @@
                (xa-air-sab-def-ne0-p (nth 1 (nth 0 tas)) b (xa-air-blk-insts blk) vt))
         t (xa-air-sab-has-cand-p blocks (fx+ b 1) nb vt)))))
 
+;; Natural-loop headers of `blocks` keyed by block id (back edges, exactly as LICM finds them).
+(def- xa-air-sab-hdrs ((blocks vec) bi)
+  (let ((ri (xa-air-opt-blks-rpo-idom blocks bi)))
+    (xa-air-opt-licm-backedges (car ri) blocks bi (cdr ri) (map))))
+
 ;; Split fused `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` into `(br c1 chk2 slow)` + `chk2: (br c2 fast slow)`.
 ;; Skips `lv-wdisp` blocks so ACR revocation (`xa-air-opt-loop-unforce-fn`) always finds the single `br` to `lv-wfh`.
-(def- xa-air-sab-blks ((blocks vec) (b i64) (nb i64) bi vt um pfx acc extra (n-extra i64) chg)
+;; Unless `hm` starts empty, also skips a `slow` natural-loop header (`hm`, built on the first
+;; match): one more edge into it costs the loop its unique preheader (or latch), which LICM and
+;; Mode-3B/3C BCE require.
+(def- xa-air-sab-blks ((blocks vec) (b i64) (nb i64) bi vt um pfx acc extra (n-extra i64)
+                       chg hm)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (xa-append-fast (reverse acc) (reverse extra))) chg)
     (let* ((blk (vec-ref blocks b)) (ba (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk))
            (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")
@@ -1550,9 +1559,10 @@
            (ok-ne (and (not (null cond-vn)) (xa-air-sab-def-ne0-p cond-vn b iv vt)))
            (n (if ok-ne (vec-len iv) 0))
            (dm (if ok-ne (xa-air-vsu-bdefs iv 0 n (map)) nil))
-           (m (if ok-ne (xa-air-sab-match blk dm vt um) nil)))
-      (if (null m)
-        (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons blk acc) extra n-extra chg)
+           (m (if ok-ne (xa-air-sab-match blk dm vt um) nil))
+           (hm1 (if (and (not (null m)) (null hm)) (xa-air-sab-hdrs blocks bi) hm)))
+      (if (or (null m) (has hm1 (get bi (str (xa-air-v-op-arg1 (nth 4 m))))))
+        (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons blk acc) extra n-extra chg hm1)
         (let* ((c1 (nth 0 m)) (c2 (nth 1 m)) (i2 (nth 2 m)) (tj (nth 3 m)) (fj (nth 4 m))
                (ss (xa-air-sab-subsat i2 dm um (nth 5 m))) (sk (car ss))
                (tsrc (xa-air-term-src tm)) (tat (xa-air-term-attrs tm))
@@ -1566,15 +1576,19 @@
                      (xa-air-mk-term "br" (list (xa-air-vop c1) (xa-air-bref lbl nil) fj) tsrc tat) b1a))
                (b2 (xa-air-mk-blk (fx+ nb n-extra) lbl nil (xa-air-list-to-vec (cdr ss))
                      (xa-air-mk-term "br" (list (xa-air-vop c2) tj fj) tsrc tat) b2a)))
-          (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons b1 acc) (cons b2 extra) (fx+ n-extra 1) t))))))
+          (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons b1 acc) (cons b2 extra)
+            (fx+ n-extra 1) t hm1))))))
 
 ;; Rewrite `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` branches into short-circuit `cmp; jcc` pairs.
-(def- xa-air-opt-split-and-br-fn (fn)
+;; `keep-lh` keeps loop-header slow targets whole; `v.sdot` prep passes nil since its fast-path
+;; partial inlining (`xa-air-fp-find-site`) needs the split dispatch of the slow loop.
+(def- xa-air-opt-split-and-br-fn (fn keep-lh)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn)))
     (if (not (xa-air-sab-has-cand-p blocks 0 nb vt)) fn
       (let* ((um (xa-air-opt-count-uses-blks blocks 0 nb (map))) (bi (xa-air-fn-blkidx fn))
              (pfx (xa-air-opt-ll-pick-pfx 0 bi vt))
-             (r (xa-air-sab-blks blocks 0 nb bi vt um pfx nil nil 0 nil)))
+             (r (xa-air-sab-blks blocks 0 nb bi vt um pfx nil nil 0 nil
+                  (if keep-lh nil (map)))))
         (if (not (cdr r)) fn
           (let ((nfn (xa-air-opt-rebuild-fn fn (car r))))
             (if (xa-air-opt-loop-fn-ok-p nfn) (xa-air-opt-l-fn-core nfn) fn)))))))
@@ -2336,8 +2350,12 @@
            (blks (if elig (xa-air-fn-blocks f0) nil))
            (has-sd (and elig (xa-air-vsu-has-vsdot-p blks 0 (vec-len blks))))
            (f1 (cond
-                 (has-sd (xa-air-fp-fold-lv-bce-fn (xa-air-opt-split-and-br-fn (xa-air-opt-compact-ovf-bce-fn (xa-air-opt-unroll-const-vsdot-fn f0)))))
-                 (elig (xa-air-fp-fold-lv-bce-fn (xa-air-opt-split-and-br-fn f0)))
+                 (has-sd (xa-air-fp-fold-lv-bce-fn
+                           (xa-air-opt-split-and-br-fn
+                             (xa-air-opt-compact-ovf-bce-fn
+                               (xa-air-opt-unroll-const-vsdot-fn f0))
+                             nil)))
+                 (elig (xa-air-fp-fold-lv-bce-fn (xa-air-opt-split-and-br-fn f0 t)))
                  (t f0))))
       (xa-air-fp-prep-fns (cdr fns) (cons f1 acc) (or any-sd has-sd)))))
 

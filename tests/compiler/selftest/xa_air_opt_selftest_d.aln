@@ -5089,6 +5089,56 @@
          (fx< (string-find pm3 "lv-wdisp" 0) 0)
          (fx< (string-find pm3 "rt_w1d_vec_writable" 0) 0))))
 
+;; Regression pin (uiv2 lut-scan): outside `v.sdot` prep, split-and-br never adds an edge into
+;; a natural-loop header. A 2-term dispatch whose slow target is a real loop (entry edge
+;; `lh_slow`, latch `lh_latch`) stays one `br`, so LICM and Mode-3B/3C BCE keep the unique
+;; preheader / latch; a loop-header FAST target (`lh_fast`) and a `v.sdot` function
+;; (`lh_vsdot`, whose fast-path partial inlining needs the split) still split into `and2_`.
+(def xa-air-sab-loop-hdr-selftest () -> bool
+  (let* ((ck (lambda ((u str))
+               (cat "      (= (c1 b1) (l.ge " u " (i 0)))\n      (= (c2 b1) (l.lt " u " n))\n"
+                    "      (= (z1 i64) (l.zext (type i64) c1))\n"
+                    "      (= (z2 i64) (l.zext (type i64) c2))\n"
+                    "      (= (a0 i64) (l.and z1 z2))\n      (= (ok b1) (l.ne a0 (i 0)))\n")))
+         (dp (cat "    (block disp ((v val) (x i64) (n i64) (p ptr))\n" (funcall ck "x")))
+         (lp (cat "    (block lh ((i i64))\n      (attrs loop-header)\n"
+                  "      (= (d b1) (l.ge i n))\n      (br d done body))\n"))
+         (bd "    (block body () (= (i1 i64) (l.add i (i 1))) (jump lh i1))\n")
+         (fa "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n")
+         (run (lambda ((nm str) (body str))
+                (let* ((src (cat "(air-module m\n  (func " nm
+                                 " ((v val) (x i64) (n i64) (p ptr)) -> (val)\n"
+                                 fa body "    (block done () (ret v))))\n"))
+                       (f1 (car (xa-air-opt-l-inline-vsdot-fast-fns
+                                  (xa-air-mod-funcs (cdr (xa-air-parse-str src)))))))
+                  (if (car (xa-air-verify-mod (xa-air-mk-mod "tsab" nil (list f1) nil)))
+                    (xa-air-print-fn f1) ""))))
+         (ps (funcall run "lh_slow"
+               (cat dp "      (br ok fast (lh x)))\n    (block fast () (ret v))\n" lp bd)))
+         (pl (funcall run "lh_latch"
+               (cat "    (block entry ((v val) (x i64) (n i64) (p ptr)) (jump lh (i 0)))\n"
+                    lp "    (block body ()\n      (= (i1 i64) (l.add i (i 1)))\n"
+                    (funcall ck "i1") "      (br ok done (lh i1)))\n")))
+         (pf (funcall run "lh_fast"
+               (cat dp "      (br ok (lh x) slow))\n    (block slow () (ret v))\n" lp bd)))
+         (pv (funcall run "lh_vsdot"
+               (cat dp "      (br ok mid (lh x)))\n    (block mid ()\n"
+                    "      (= (e1 b1) (l.ge n (i 0)))\n      (= (e2 b1) (l.lt n x))\n"
+                    "      (= (y1 i64) (l.zext (type i64) e1))\n"
+                    "      (= (y2 i64) (l.zext (type i64) e2))\n"
+                    "      (= (b0 i64) (l.and y1 y2))\n      (= (o2 b1) (l.ne b0 (i 0)))\n"
+                    "      (br o2 fast (lh x)))\n"
+                    "    (block fast ()\n"
+                    "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n"
+                    "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n"
+                    "      (= (sd (vec i32 4)) (v.sdot acc a a))\n"
+                    "      (v.store (type (vec i32 4)) p (i 48) sd)\n"
+                    "      (ret v))\n" lp bd))))
+    (and (fx>= (string-find ps "(br ok fast (lh x))" 0) 0) (fx< (string-find ps "and2_" 0) 0)
+         (fx>= (string-find pl "(br ok done (lh i1))" 0) 0) (fx< (string-find pl "and2_" 0) 0)
+         (fx>= (string-find pf "and2_" 0) 0) (fx< (string-find pf "(br ok " 0) 0)
+         (fx>= (string-find pv "and2_1" 0) 0) (fx< (string-find pv "(br o" 0) 0))))
+
 ;; Verify Swing382 soundness invariants: C1 triangle-join non-negativity, M1 shl3 key separation, M2 same-block reuse order,
 ;; H1 spb 1-hop guard, psl propagation/block-0 guard, and x86-64 + AArch64 tail-block deduplication parity.
 (def- xa-air-r5-ou-audit-ok-p ()
@@ -5762,6 +5812,7 @@
                   (cons "r4q" (xa-air-r4-queens-ok-p))
                   (cons "r4h" (xa-air-r4-havlak-ok-p))
                   (cons "wdisp-sab" (xa-air-r49-wdisp-sab-ok-p))
+                  (cons "sab-loop-hdr" (xa-air-sab-loop-hdr-selftest))
                   (cons "r5-ou" (xa-air-r5-ou-audit-ok-p))
                   (cons "w14r4s" (xa-air-w14-r4-sound-ok-p))
                   (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p))
@@ -5779,7 +5830,7 @@
              (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
              (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t)
              (eq (cdr (nth 16 rs)) t) (eq (cdr (nth 17 rs)) t)
-             (eq (cdr (nth 18 rs)) t))
+             (eq (cdr (nth 18 rs)) t) (eq (cdr (nth 19 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
