@@ -18,6 +18,22 @@
   (import browser.web_v14 :as w14)
   (import browser.web_v16_sc :as w16)
 
+  ;; Share the checked list-tail projection across layout loops instead of guarding each back edge.
+  (def- (tail-of a) ((xs (list a))) -> (list a) (cdr xs))
+  ;; Share the result check when finalizing reversed layout accumulators.
+  (def- (finish-list a) ((xs (list a))) -> (list a) (reverse xs))
+  ;; Share the nested pair check when reading clip frames and scroll caches.
+  (def- (head-pair a b) ((xs (list (pair a b)))) -> (pair a b) (car xs))
+  ;; Check the element type once at the common layout item boundary.
+  (def- item-node ((p (pair lh/LegacyNode ws/Sty))) -> lh/LegacyNode (car p))
+  ;; Share the style type guard across all item consumers.
+  (def- item-style ((p (pair lh/LegacyNode ws/Sty))) -> ws/Sty (cdr p))
+  ;; Project a node/style pair once at the head of a nonempty item run.
+  (def- item-of ((xs (list (pair lh/LegacyNode ws/Sty)))) -> (pair lh/LegacyNode ws/Sty) (car xs))
+  ;; Read the preferred box width with its intrinsic sentinel intact.
+  (def- pref-w ((s ws/Sty)) -> i64 (ws/sg1 s "w"))
+  ;; Read the percentage width, including flex's negative resolved marker.
+  (def- pct-w ((s ws/Sty)) -> i64 (ws/sg0 s "wp"))
   (def- s0-pos ((s ws/Sty)) -> i64 (ws/sg0 s "pos"))
   (def- s0-bg ((s ws/Sty)) -> i64 (ws/sg0 s "bg"))
   (def- s0-pt ((s ws/Sty)) -> i64 (ws/sg0 s "pt"))
@@ -171,8 +187,8 @@
   ;; Filter out `<summary>` children from a `<details>` child list.
   (def- non-sum-go ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
     (if (null cs)
-      (reverse acc)
-      (non-sum-go (cdr cs) (if (lim/lim-se? (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
+      (finish-list acc)
+      (non-sum-go (tail-of cs) (if (lim/lim-se? (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
 
   ;; Visible body children of `<details>`: empty when closed, all non-`<summary>` children when open.
   (def details-body-children ((nd lh/LegacyNode) (open? bool)) -> (list lh/LegacyNode)
@@ -181,17 +197,15 @@
   ;; Scan `opts` for exact 0-based index `want-idx >= 0` (when non-negative) or first option matching value `want-val`, returning `((val . lbl) . idx)` or `nil`.
   (def- opt-pick ((opts (list (pair str str))) (want-idx i64) (want-val str) (i i64)) -> (? (pair (pair str str) i64))
     (cond ((null opts) nil)
-          ((if (fx>= want-idx 0) (fx= i want-idx) (lim/lim-se? (car (car opts)) want-val)) (cons (car opts) i))
-          (t (opt-pick (cdr opts) want-idx want-val (fx+ i 1)))))
+          ((if (fx>= want-idx 0) (fx= i want-idx) (lim/lim-se? (car (head-pair opts)) want-val)) (cons (head-pair opts) i))
+          (t (opt-pick (tail-of opts) want-idx want-val (fx+ i 1)))))
 
   ;; Lookup `(map str str)` entry returning `(? str)` via shared monomorphic helpers.
   (def- mget ((m (map str str)) (k str)) -> (? str) (if (ws/hs m k) (ws/gs m k) nil))
 
   ;; Look up first present `<select>` override value across `ctrl-vals`/`over`, or `nil` if unoverridden.
   (def- sel-ov-get ((ctl-id str) (name str) (ctrl-vals (map str str)) (over (map str str))) -> (? str)
-    (let* ((k12 (select-state-key ctl-id))
-           (v0 (mget ctrl-vals k12)) (v1 (if (null v0) (mget over k12) v0))
-           (v2 (if (null v1) (mget ctrl-vals ctl-id) v1))
+    (let* ((v2 (mget ctrl-vals ctl-id))
            (v3 (if (and (null v2) (fx> (len name) 0)) (mget ctrl-vals name) v2)))
       (if (null v3) (mget over (cat "sel:" ctl-id)) v3)))
 
@@ -200,11 +214,11 @@
                             (ctrl-vals (map str str)) (over (map str str))) -> (pair str (pair str str))
     (let* ((sc (ws/select-scan nd)) (opts (car sc)) (si (cdr sc)) (nopt (len opts))
            (k12 (select-state-key ctl-id)) (cv12 (mget ctrl-vals k12)) (iv (if (null cv12) (mget over k12) nil))
-           (pidx (if (and (not (null iv)) (fx= (len iv) 2) (fx= (lim/lim-b-at iv 0) 2) (fx>= (lim/lim-b-at iv 1) 48) (fx<= (lim/lim-b-at iv 1) 112))
-                   (fx- (lim/lim-b-at iv 1) 48) -1))
+           (idx (if (and (not (null iv)) (fx= (len iv) 2) (fx= (lim/lim-b-at iv 0) 2)) (fx- (lim/lim-b-at iv 1) 48) -1))
+           (pidx (if (fx> idx 64) -1 idx))
            (ev (cond ((not (null cv12)) cv12) ((not (null iv)) iv) (t (sel-ov-get ctl-id name ctrl-vals over))))
            (widx (cond ((null ev) (ws/pos0 si)) ((fx>= pidx 0) pidx) (t -1)))
-           (hit0 (if (and (not (null iv)) (fx>= pidx nopt)) nil (opt-pick opts widx (if (null ev) "" ev) 0)))
+           (hit0 (if (fx>= widx nopt) nil (opt-pick opts widx (if (null ev) "" ev) 0)))
            (hit (if (not (null hit0)) hit0 (opt-pick opts (ws/pos0 si) "" 0)))
            (nxt (if (fx<= nopt 0) "" (cat (bytes-byte 2) (bytes-byte (fx+ 48 (lim/lim-fxmod (fx+ (if (null hit) 0 (cdr hit)) 1) nopt)))))))
       (if (null hit) (cons "" (cons "" nxt)) (cons (car (car hit)) (cons (cdr (car hit)) nxt)))))
@@ -224,7 +238,7 @@
   ;; Copy persisted UI toggle keys (`__details:*`, `__select:*`, `det:*`, `sel:*`, `chk:*`, `rad:*`) from src into dst.
   (def merge-ui-keys-v12 ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
     (if (null ks) dst
-      (let ((k (car ks))) (merge-ui-keys-v12 (if (ui-key-prefix? k) (ws/ps dst k (ws/gs src k)) dst) src (cdr ks)))))
+      (let ((k (car ks))) (merge-ui-keys-v12 (if (ui-key-prefix? k) (ws/ps dst k (ws/gs src k)) dst) src (tail-of ks)))))
 
   ;; --- Bounded Live Find-in-Page (`web-find-in-page-v12-json`) ---
 
@@ -270,11 +284,11 @@
   (def clip-clear-head ((cs (list PaintClip))) -> (list PaintClip)
     (if (null cs) nil
       (let ((c (car cs)))
-        (cons (clip-upd c (paintclipdata-b0 c) (paintclipdata-b1 c) (paintclipdata-x c) (paintclipdata-y c) (paintclipdata-w c) (paintclipdata-h c) (paintclip-overflow c) (paintclipdata-content-h c)) (cdr cs)))))
+        (cons (clip-upd c (paintclipdata-b0 c) (paintclipdata-b1 c) (paintclipdata-x c) (paintclipdata-y c) (paintclipdata-w c) (paintclipdata-h c) (paintclip-overflow c) (paintclipdata-content-h c)) (tail-of cs)))))
 
   ;; Number of `overflow: hidden` (code 1) clips in cs (fallback when head carries no packed O(1) counters).
   (def- count-hidden-clips ((cs (list PaintClip)) (acc i64)) -> i64
-    (if (null cs) acc (count-hidden-clips (cdr cs) (if (fx= (paintclip-overflow (car cs)) 1) (fx+ acc 1) acc))))
+    (if (null cs) acc (count-hidden-clips (tail-of cs) (if (fx= (paintclip-overflow (car cs)) 1) (fx+ acc 1) acc))))
 
   ;; Pack `(ntot, nh, ovf)` into `PaintClip.ovf-pk` for strict O(1) budget checks in `push-paint-clip-do`.
   (def- pack-clip-ovf ((ntot i64) (nh i64) (ovf i64)) -> i64
@@ -293,7 +307,7 @@
         ((fx= nh 256) (cons (make-paintclipdata b0 b1 0 0 0 0 (pack-clip-ovf (fx+ ntot 1) 257 1) 0 -1 1000000 -1 nil) cs))
         (t (let ((hd (car cs)))
              (if (and (fx= (paintclip-overflow hd) 1) (fx= (fxor (paintclipdata-w hd) (paintclipdata-h hd)) 0))
-               (cons (clip-with-ybh hd 0 0 (ws/imin (paintclipdata-b0 hd) b0) (ws/imax (paintclipdata-b1 hd) b1)) (cdr cs)) cs))))))
+               (cons (clip-with-ybh hd 0 0 (ws/imin (paintclipdata-b0 hd) b0) (ws/imax (paintclipdata-b1 hd) b1)) (tail-of cs)) cs))))))
 
   ;; Intersect two physical-pixel `ClipRect` values.
   (def- intersect-clip ((a r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> r/ClipRect
@@ -337,29 +351,29 @@
   (def- merge-clip-runs ((a (list PaintClip)) (b (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
     (if (or (null a) (null b)) (lim/lim-rev-cat acc (if (null a) b a))
       (let ((la (fx<= (paintclipdata-b0 (car a)) (paintclipdata-b0 (car b)))))
-        (merge-clip-runs (if la (cdr a) a) (if la b (cdr b)) (cons (if la (car a) (car b)) acc)))))
+        (merge-clip-runs (if la (tail-of a) a) (if la b (tail-of b)) (cons (if la (car a) (car b)) acc)))))
 
   ;; Stable O(C log C) top-down merge sort of `PaintClip` list `cs` of length `n` by ascending `b0`.
   (def- msort-clips ((cs (list PaintClip)) (n i64)) -> (list PaintClip)
     (if (fx<= n 1) cs
       (let* ((h (fxshr n 1)) (sp (lim/lim-split-rev cs h nil)))
-        (merge-clip-runs (msort-clips (reverse (car sp)) h) (msort-clips (cdr sp) (fx- n h)) nil))))
+        (merge-clip-runs (msort-clips (finish-list (car sp)) h) (msort-clips (cdr sp) (fx- n h)) nil))))
 
   ;; True when clip list `cs` is already non-decreasing in `b0`.
   (def- clips-sorted? ((cs (list PaintClip)) (prev-b0 i64)) -> bool
-    (if (null cs) t (let ((b0 (paintclipdata-b0 (car cs)))) (if (fx< b0 prev-b0) nil (clips-sorted? (cdr cs) b0)))))
+    (if (null cs) t (let ((b0 (paintclipdata-b0 (car cs)))) (if (fx< b0 prev-b0) nil (clips-sorted? (tail-of cs) b0)))))
 
   ;; Return `cs` (document-order clip list) stably sorted by ascending `b0` as a vector in O(C log C).
   (def sort-paint-clips ((cs (list PaintClip))) -> (vec PaintClip)
     (cond
       ((null cs) (vec))
-      ((or (null (cdr cs)) (clips-sorted? (cdr cs) (paintclipdata-b0 (car cs)))) (lim/lim-list->vec cs))
+      ((or (null (tail-of cs)) (clips-sorted? (tail-of cs) (paintclipdata-b0 (car cs)))) (lim/lim-list->vec cs))
       (t (lim/lim-list->vec (msort-clips cs (len cs))))))
 
   ;; O(C) monotone stack building `par[k]` = index of immediate enclosing parent clip in `cs` (walking equal-`b0` runs in reverse = strict preorder), or `-1`.
   (def- pop-clip-par ((cs (vec PaintClip)) (stk (list i64)) (cb1 i64)) -> (list i64)
     (if (or (null stk) (fx>= (paintclipdata-b1 (at-c cs (car stk))) cb1)) stk
-      (pop-clip-par cs (cdr stk) cb1)))
+      (pop-clip-par cs (tail-of stk) cb1)))
   ;; End index of the equal-`b0` clip run starting at `i` in `b0`-sorted `cs`.
   (def- clip-run-end ((cs (vec PaintClip)) (i i64) (nc i64) (b0 i64)) -> i64
     (if (or (fx>= i nc) (not (fx= (paintclipdata-b0 (at-c cs i)) b0))) i (clip-run-end cs (fx+ i 1) nc b0)))
@@ -375,10 +389,7 @@
            (clip-pars-go! cs e e1 (fx- e1 1) nc stk par)))))
   ;; Build O(C) parent-clip index vector `cpar[0..nc)` over `b0`-sorted `cs`.
   (def v12-build-clip-parents ((cs (vec PaintClip))) -> i64-vec
-    (let ((nc (len cs)))
-      (if (fx= nc 0) (i64-vec-make 0 -1)
-        (let ((e0 (clip-run-end cs 1 nc (paintclipdata-b0 (at-c cs 0)))))
-          (clip-pars-go! cs 0 e0 (fx- e0 1) nc nil (i64-vec-make nc -1))))))
+    (let ((nc (len cs))) (clip-pars-go! cs 0 0 -1 nc nil (i64-vec-make nc -1))))
 
   ;; Out-of-line `(get-or offs k (cons 0 0))` lookup for active-clip scroll offsets.
   (def- off-get12 ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (let ((v (get offs k))) (if (null v) (cons 0 0) v)))
@@ -398,7 +409,7 @@
               (py (if hp (lim/lim-iv-r coff (fx+ p2 1)) 0))
               (av
                 (cond
-                  ((or (not (fx= ox 0)) (not (fx= oy 0))) k)
+                  ((not (fx= (fxor ox oy) 0)) k)
                   (hp (lim/lim-iv-r aself p))
                   (t -1)))
               ((a1 !i64-vec) (lim/lim-iv-s! aself k av))
@@ -410,8 +421,7 @@
   ;; Build `(aself . coff)` active-clip skip vector and full-precision interleaved cumulative scroll-offset vector (`2*C`) in O(C) preorder time.
   (def v12-build-active-clips ((cs (vec PaintClip)) (cpar i64-vec) (offs (map i64 (pair i64 i64)))) -> (pair i64-vec i64-vec)
     (let ((nc (len cs)))
-      (if (fx= nc 0) (cons (i64-vec-make 0 -1) (i64-vec-make 0 0))
-        (active-clips-go! cs cpar offs 0 0 -1 nc (i64-vec-make nc -1) (i64-vec-make (fxshl nc 1) 0)))))
+      (active-clips-go! cs cpar offs 0 0 -1 nc (i64-vec-make nc -1) (i64-vec-make (fxshl nc 1) 0))))
 
   ;; O(B + C) sweep computing `bclip[bi]` = innermost enclosing clip index in `cs` for box `bi` (or `-1`), walking equal-`b0` runs in reverse preorder.
   (def- box-clips-go! ((cs (vec PaintClip)) (cpar i64-vec) (nc i64) (s i64) (bi i64) (nb i64) (cur i64) (k i64) (k0 i64) (out !i64-vec)) -> !i64-vec
@@ -509,20 +519,20 @@
   ;; Advance depth-tracked laminar active-PaintClip cursor `(rem . (dep . stk))` to descending `bi` in `[b0, b1)`, stopping at `tl` (strictly O(B + C)).
   (def v12-clip-step-d ((cur (pair (list PaintClip) (pair i64 (list (pair PaintClip r/ClipRect))))) (tl (list PaintClip)) (b0 i64) (b1 i64) (bi i64)) -> (pair (list PaintClip) (pair i64 (list (pair PaintClip r/ClipRect))))
     (let* ((xs (car cur)) (ds (cdr cur)) (dep (car ds)) (stk (cdr ds)))
-      (cond ((and (not (null stk)) (fx> (paintclipdata-b0 (car (car stk))) bi)) (v12-clip-step-d (cons xs (cons (fx- dep 1) (cdr stk))) tl b0 b1 bi))
+      (cond ((and (not (null stk)) (fx> (paintclipdata-b0 (car (head-pair stk))) bi)) (v12-clip-step-d (cons xs (cons (fx- dep 1) (tail-of stk))) tl b0 b1 bi))
             ((or (null xs) (eq xs tl)) cur)
             (t (let ((c (car xs)))
                  (if (fx<= (paintclipdata-b1 c) bi) cur
                    (let ((ok (and (fx> (paintclip-overflow c) 0) (fx>= (paintclipdata-b0 c) b0) (fx<= (paintclipdata-b1 c) b1) (fx<= (paintclipdata-b0 c) bi))))
-                     (v12-clip-step-d (cons (cdr xs) (if ok (cons (fx+ dep 1) (cons (cons c (clip-inter-opt (if (null stk) nil (cdr (car stk))) c)) stk)) ds)) tl b0 b1 bi))))))))
+                     (v12-clip-step-d (cons (tail-of xs) (if ok (cons (fx+ dep 1) (cons (cons c (clip-inter-opt (if (null stk) nil (cdr (head-pair stk))) c)) stk)) ds)) tl b0 b1 bi))))))))
 
   ;; Push reversed pending `stk` frames `ps` onto effective-rect cache stack `ec` (tail-recursive, inlined `clip-applies-abs?`).
   (def- eff-push-all ((ps (list (list (pair PaintClip r/ClipRect)))) (ec (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect))))
                       (ab0 i64) (ab1 i64) (es (list i64))) -> (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect)))
     (if (null ps) ec
-      (let* ((sn (car ps)) (c (car (car sn))) (pr (if (null ec) nil (cdr (car ec))))
+      (let* ((sn (car ps)) (c (car (head-pair sn))) (pr (if (null ec) nil (cdr (head-pair ec))))
              (nr (if (clip-applies-abs? c ab0 ab1 es) (clip-inter-opt pr c) pr)))
-        (eff-push-all (cdr ps) (cons (cons sn nr) ec) ab0 ab1 es))))
+        (eff-push-all (tail-of ps) (cons (cons sn nr) ec) ab0 ab1 es))))
 
   ;; Align cached effective-rect stack `(ec, d0)` with new clip stack `(stk, d1)` at their exact LCA in strict O(k + m) time (zero ancestor rescan!).
   (def- eff-align-lca ((ec (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect)))) (d0 i64)
@@ -530,8 +540,8 @@
                        (ab0 i64) (ab1 i64) (es (list i64))) -> (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect)))
     (let ((pe? (and (fx>= d0 d1) (fx> d0 0) (not (null ec))))
           (ps? (and (fx>= d1 d0) (fx> d1 0) (not (null stk)))))
-      (if (or (and pe? (fx> d0 d1)) (and ps? (fx> d1 d0)) (and pe? ps? (not (eq (car (car ec)) stk))))
-        (eff-align-lca (if pe? (cdr ec) ec) (if pe? (fx- d0 1) d0) (if ps? (cdr stk) stk) (if ps? (fx- d1 1) d1) (if ps? (cons stk ps) ps) ab0 ab1 es)
+      (if (or (and pe? (fx> d0 d1)) (and ps? (fx> d1 d0)) (and pe? ps? (not (eq (car (head-pair ec)) stk))))
+        (eff-align-lca (if pe? (tail-of ec) ec) (if pe? (fx- d0 1) d0) (if ps? (tail-of stk) stk) (if ps? (fx- d1 1) d1) (if ps? (cons stk ps) ps) ab0 ab1 es)
         (eff-push-all ps ec ab0 ab1 es))))
 
   ;; Maintain cached `(depth . [(stk-node . eff-rect)...])` across laminar `stk` + `(ab0, ab1, es)` in strict O(1) on unchanged/push/pop and O(k+m) LCA on multi-pop/push.
@@ -540,7 +550,7 @@
                           (ab0 i64) (ab1 i64) (es (list i64))) -> (pair i64 (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect))))
     (cond
       ((null stk) (cons 0 nil))
-      ((null es) (cons 0 (list (cons stk (cdr (car stk))))))
+      ((null es) (cons 0 (list (cons stk (cdr (head-pair stk))))))
       (t
        (let ((ok? (and same-ab? (fx> (car ec) 0))))
          (cons d1 (eff-align-lca (if ok? (cdr ec) nil) (if ok? (car ec) 0) stk d1 nil ab0 ab1 es))))))
@@ -560,13 +570,13 @@
   ;; Transform newly added `PaintClip` rectangles in `[xs..tl)` (`b0 >= n0`) about `tr`.
   (def v12-tr-clips ((xs (list PaintClip)) (tl (list PaintClip)) (n0 i64) (tr w14/TrRect) (acc (list PaintClip))) -> (list PaintClip)
     (if (or (null xs) (eq xs tl) (fx< (paintclipdata-b0 (car xs)) n0)) (lim/lim-rev-cat acc xs)
-      (v12-tr-clips (cdr xs) tl n0 tr (cons (v12-tr-one-clip (car xs) tr) acc))))
+      (v12-tr-clips (tail-of xs) tl n0 tr (cons (v12-tr-one-clip (car xs) tr) acc))))
 
   ;; Collect the set of non-negative `owner-lid` values referenced by `PaintClip` list `cs` so `v13-build-abs-index-for` skips unreferenced layers.
   (def v12-clip-lids ((cs (list PaintClip)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null cs) acc
       (let ((lid (paintclipdata-owner-lid (car cs))))
-        (v12-clip-lids (cdr cs) (if (fx>= lid 0) (put acc lid t) acc)))))
+        (v12-clip-lids (tail-of cs) (if (fx>= lid 0) (put acc lid t) acc)))))
 
   ;; Remap overflow `PaintClip` ranges through visible-box prefix table `pf`, returning nil if any scrollbar overlaps `[s0, s1)`.
   (def view-remap-clips-if-safe ((cs (vec PaintClip)) (n i64) (pf i64-vec) (s0 i64) (s1 i64)) -> (? (vec PaintClip))
@@ -588,7 +598,7 @@
       (let* ((p (car pls))
              (i0 (if row? (fxand p 1048575) (fxand (fxshr p 20) 127)))
              (sp (if row? (fxand (fxshr p 34) 127) (fxand (fxshr p 27) 127))))
-        (gocc-go (cdr pls) row? (gocc-mark occ i0 sp)))))
+        (gocc-go (tail-of pls) row? (gocc-mark occ i0 sp)))))
   (def v12-grid-occ-axis ((pls (list i64)) (row? bool) (occ (map i64 i64))) -> (map i64 i64) (gocc-go pls row? occ))
 
   ;; Normalize `justify-content` code (`0..5`, bit 3 `safe`) to `align-content` code (`0..6`, preserving bit 3).
@@ -657,11 +667,11 @@
 
   ;; Realized height of grid row `k` (explicit `rh` override, else fixed track height or auto min-size from `rhs`/`dflt`, else 0).
   (def v12-grid-row-h ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (k i64)) -> i64
-    (if (has rh k) (get rh k)
+    (let ((h (get rh k))) (if (not (null h)) h
       (let ((e (if (fx< k (len rhs)) (ws/vi rhs k) dflt)))
         (cond ((and (fx>= e 0) (fx= (fxand e 4) 4)) (fxand (fxshr e 3) 4194303))
               ((and (fx< e 0) (not (fx= e -1073741824))) (fxshr (fx- -1 e) 1))
-              (t 0)))))
+              (t 0))))))
 
   ;; Fill packed `(sz<<2 | fl)` `!i64-vec` for `v12-grid-row-pos` across `0..mr`.
   (def- grow-fill! ((rhs (vec i64)) (dflt i64) (rh (map i64 i64)) (occ (map i64 i64)) (i i64) (mr i64) (str? bool) (out !i64-vec)) -> i64-vec
@@ -676,7 +686,7 @@
     (let ((m (ws/pos0 mr)))
       (if (fx<= m 0) (i64-vec-make 0 0)
         (let* ((occ (if (has-af-go rhs 0 (len rhs)) (gocc-go pls t (map)) (map)))
-               (str? (not (and (not (null pls)) (null (cdr pls)) (fx> (fxand (fxshr (car pls) 34) 127) 1)))))
+               (str? (not (and (not (null pls)) (null (tail-of pls)) (fx> (fxand (fxshr (car pls) 34) 127) 1)))))
           (v12-grid-axis-pos (grow-fill! rhs dflt rh occ 0 m str? (i64-vec-make m 0)) m rgap cbh ac)))))
 
   ;; --- Flexbox & Inline-Flow Layout Helpers ---
@@ -685,17 +695,17 @@
   (def- flc-go ((ps (list i64)) (cw i64) (gap i64) (k i64) (w i64) (lns i64)) -> i64
     (if (null ps) (if (fx> k 0) (fx+ lns 1) lns)
       (let* ((pw (car ps)) (brk? (and (fx> k 0) (fx> (fx+ w (fx+ gap pw)) cw))))
-        (flc-go (cdr ps) cw gap (if brk? 1 (fx+ k 1)) (if brk? pw (fx+ w (fx+ (if (fx> k 0) gap 0) pw))) (if brk? (fx+ lns 1) lns)))))
+        (flc-go (tail-of ps) cw gap (if brk? 1 (fx+ k 1)) (if brk? pw (fx+ w (fx+ (if (fx> k 0) gap 0) pw))) (if brk? (fx+ lns 1) lns)))))
   (def v12-flex-line-count ((prefs (list i64)) (cw i64) (gap i64)) -> i64 (flc-go prefs cw gap 0 0 0))
 
   ;; Copy `(list i64)` heights `hs` as packed `(h<<2)` into `!i64-vec` `v` from index `i`.
   (def- list->iv! ((hs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
-    (if (null hs) v (list->iv! (cdr hs) (fx+ i 1) (lim/lim-iv-s! v i (fxshl (ws/pos0 (car hs)) 2)))))
+    (if (null hs) v (list->iv! (tail-of hs) (fx+ i 1) (lim/lim-iv-s! v i (fxshl (ws/pos0 (car hs)) 2)))))
 
   ;; Compute `2*L` `(start, end)` target vertical positions for `L` flex lines (or column-flex items) under `al` (`0..6` + bit 3 safe).
   (def v12-flex-lines-pos ((hs (list i64)) (rgap i64) (cbh i64) (al i64)) -> i64-vec
     (let ((n (len hs)))
-      (if (fx<= n 0) (i64-vec-make 0 0) (v12-grid-axis-pos (list->iv! hs 0 (i64-vec-make n 0)) n rgap cbh al))))
+      (v12-grid-axis-pos (list->iv! hs 0 (i64-vec-make n 0)) n rgap cbh al)))
 
   ;; Longest whitespace-delimited word in `s` (for Flexbox §4.5 `min-width: auto` min-content sizing).
   (def- lword-go ((s str) (i i64) (n i64) (ba i64) (be i64)) -> str
@@ -709,7 +719,7 @@
 
   ;; True when no item in horizontal run `its` is a float (`flt > 0`).
   (def- no-flts-go ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool
-    (cond ((null its) t) ((fx> (ws/sg0 (cdr (car its)) "flt") 0) nil) (t (no-flts-go (cdr its)))))
+    (cond ((null its) t) ((fx> (ws/sg0 (item-style (item-of its)) "flt") 0) nil) (t (no-flts-go (tail-of its)))))
   (def- v12-no-floats? ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool (no-flts-go its))
 
   ;; Horizontal padding + borders of a box style `st`.
@@ -718,16 +728,16 @@
 
   ;; Inner tail loop for `v12-flex-col-align` with container `ai-eff` hoisted out of the loop.
   (def- fca-go ((its (list (pair lh/LegacyNode ws/Sty))) (ai-eff i64) (cw i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (reverse acc)
-      (let* ((it (car its)) (s (cdr it)) (p (s0-pos s)) (au (ws/AUTO)) (ml (ws/sg0 s "ml")) (mr (ws/sg0 s "mr"))
+    (if (null its) (finish-list acc)
+      (let* ((it (item-of its)) (s (item-style it)) (p (s0-pos s)) (au (ws/AUTO)) (ml (ws/sg0 s "ml")) (mr (ws/sg0 s "mr"))
              (s1 (if (or (fx= p 2) (fx= p 3) (fx= ml au) (fx= mr au)) s
-                   (let* ((as0 (fxand (ws/sg0 s "aself") 7)) (eff (if (fx> as0 0) as0 ai-eff)) (sw (ws/sg1 s "w")))
-                     (cond ((and (fx< sw 0) (fx= (ws/sg0 s "wp") 0) (fx>= eff 1) (fx<= eff 3) (fx> (len (ws/svar s " __v17_ar")) 0)) (ws/sp s "w" -2))
+                   (let* ((as0 (fxand (ws/sg0 s "aself") 7)) (eff (if (fx> as0 0) as0 ai-eff)) (sw (pref-w s)))
+                     (cond ((and (fx< sw 0) (fx= (pct-w s) 0) (fx>= eff 1) (fx<= eff 3) (fx> (len (ws/svar s " __v17_ar")) 0)) (ws/sp s "w" -2))
                            ((or (fx< sw 0) (not (fx= ml 0)) (fx< eff 2) (fx> eff 3)) s)
                            (t (let ((ow (if (fx= (s0-bbox s) 1) sw (fx+ sw (tbl-padh s)))))
                                 (cond ((and (fx= eff 2) (fx= mr 0)) (if (fx<= ow cw) (ws/sp (ws/sp s "ml" au) "mr" au) (ws/sp s "ml" (lim/lim-fxd (fx- cw ow) 2))))
                                       ((and (fx= eff 3) (fx<= ow cw)) (ws/sp s "ml" au)) (t s)))))))))
-        (fca-go (cdr its) ai-eff cw (cons (if (eq s1 s) it (cons (car it) s1)) acc)))))
+        (fca-go (tail-of its) ai-eff cw (cons (if (eq s1 s) it (cons (item-node it) s1)) acc)))))
 
   ;; Apply container `align-items` / item `align-self` horizontal alignment (`center`/`end`) to non-overflowing LTR column-flex items with non-auto horizontal margins.
   (def v12-flex-col-align ((its (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty) (cw i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
@@ -751,17 +761,17 @@
                     ((and (not multi?) (fx= sp0 1)) (let ((cur (lim/lim-iv-r iv c))) (lim/lim-iv-s! iv c (ws/imax cur w))))
                     ((and multi? (fx> sp0 1)) (tbl-span-iv! iv c (ws/imin sp0 (fx- nc c)) 0 w 0 -1))
                     (t iv))))
-        (tbl-fold-r! (cdr cells) multi? nc iv1))))
+        (tbl-fold-r! (tail-of cells) multi? nc iv1))))
 
   (def- tbl-fold-all! ((rows (list (list (tuple i64 i64 i64)))) (multi? bool) (nc i64) (iv !i64-vec)) -> !i64-vec
-    (if (null rows) iv (tbl-fold-all! (cdr rows) multi? nc (tbl-fold-r! (car rows) multi? nc iv))))
+    (if (null rows) iv (tbl-fold-all! (tail-of rows) multi? nc (tbl-fold-r! (car rows) multi? nc iv))))
 
   ;; Overwrite `iv[c]` with `(-1 - ew)` for first-row explicit single-column cells when `stretch?` is set (`bcol=1` uses half-borders on interior edges).
   (def- tbl-row0-expl! ((cells (list (pair lh/LegacyNode ws/Sty))) (slots (list (pair i64 i64))) (nc i64) (cw i64) (bcol i64) (iv !i64-vec)) -> !i64-vec
     (if (or (null cells) (null slots)) iv
-      (let* ((sl (car slots)) (c (car sl)) (st (cdr (car cells))) (w (ws/sg1 st "w")) (wp (ws/sg0 st "wp"))
+      (let* ((sl (head-pair slots)) (c (car sl)) (st (item-style (item-of cells))) (w (pref-w st)) (wp (pct-w st))
              (raw (cond ((or (not (fx= (cdr sl) 1)) (fx< c 0) (fx>= c nc)) -1) ((fx>= w 0) w) ((fx> wp 0) (lim/lim-fxd (fx* cw wp) 100)) (t -1))))
-        (tbl-row0-expl! (cdr cells) (cdr slots) nc cw bcol
+        (tbl-row0-expl! (tail-of cells) (tail-of slots) nc cw bcol
           (if (fx< raw 0) iv
             (let* ((bl (ws/eff-bw st 3)) (br (ws/eff-bw st 1)) (il? (fx> c 0)) (ir? (fx< (fx+ c 1) nc))
                    (bh (cond ((not (fx= bcol 1)) (fx+ bl br)) ((and il? ir?) (fxshr (fx+ bl br) 1)) (t (fx+ (if il? (fxshr bl 1) bl) (if ir? (fxshr br 1) br)))))
@@ -774,18 +784,17 @@
     (cond ((fx< mode 0)
            (if (fx< i nc)
              (let ((x (lim/lim-iv-r iv i)))
-               (tbl-fin iv (fx+ i 1) nc cw st? -1 (if (fx< x 0) (fx+ rem (fx- -1 x)) rem) (if (fx>= x 0) (fx+ den x) den) (if (fx>= x 0) (fx+ ai 1) ai) out))
+               (tbl-fin iv (fx+ i 1) nc cw st? -1 (fx+ rem (ws/pos0 (fx- -1 x))) (fx+ den (ws/pos0 x)) (if (fx>= x 0) (fx+ ai 1) ai) out))
              (let ((m (cond ((and st? (fx< ai nc) (or (fx<= rem cw) (fx> ai 0))) 1)
                             ((and st? (fx= den 0)) 2) ((or st? (fx> den cw)) 3) (t 0))))
-               (tbl-fin iv 0 nc cw st? m (if (fx= m 1) (ws/pos0 (fx- cw rem)) 0)
-                 (cond ((fx= m 1) ai) ((fx= m 2) nc) ((fx= m 3) (ws/imax 1 den)) (t 1)) 0 (vec-make nc 0)))))
+               (tbl-fin iv 0 nc cw st? m (ws/pos0 (fx- cw rem)) (if (fx= m 1) ai (ws/imax 1 den)) 0 (vec-make nc 0)))))
           ((fx>= i nc) out)
           (t (let* ((x (lim/lim-iv-r iv i)) (ex? (fx< x 0)) (w0 (if ex? (fx- -1 x) x))
                     (w (cond ((fx= mode 1) (if ex? w0 (gax-slot rem ai den)))
                              ((fx= mode 2) (gax-slot cw i nc))
                              ((fx= mode 3) (lim/lim-fxd (fx* w0 cw) den))
                              (t w0))))
-               (tbl-fin iv (fx+ i 1) nc cw st? mode rem den (if (and (fx= mode 1) (not ex?)) (fx+ ai 1) ai) (vec-set out i w))))))
+               (tbl-fin iv (fx+ i 1) nc cw st? mode rem den (if ex? ai (fx+ ai 1)) (vec-set out i w))))))
 
   ;; Compute concrete HTML/CSS table column widths honoring `border-collapse` half-borders (`bcol=1`), first-row explicit widths, and `colspan`.
   (def v12-tbl-col-widths-bc ((rows (list (list (pair lh/LegacyNode ws/Sty)))) (srows (list (list (pair i64 i64))))
@@ -928,37 +937,37 @@
 
   ;; True when inline item list `its` contains a forced `<br>` break.
   (def v12-has-br? ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool
-    (cond ((null its) nil) ((lim/lim-se? (lh/legacynode-tag (car (car its))) "br") t) (t (v12-has-br? (cdr its)))))
+    (cond ((null its) nil) ((lim/lim-se? (lh/legacynode-tag (item-node (item-of its))) "br") t) (t (v12-has-br? (tail-of its)))))
 
   ;; --- CSS `margin-trim` & CSS Internal Table (`tdsp` 1..8) Helpers ---
 
   ;; True when block item `it` is self-collapsing (zero explicit height, zero borders/padding, no non-whitespace content).
   (def- self-col-blk? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let ((nd (car it)) (s (cdr it)))
+    (let ((nd (item-node it)) (s (item-style it)))
       (and (fx= (ws/sty-disp s) 0) (fx<= (ws/sg1 s "h") 0) (fx= (ws/sg0 s "hp") 0) (fx<= (ws/sg1 s "minh") 0)
            (fx= (s0-pt s) 0) (fx= (s0-pb s) 0) (fx= (ws/eff-bw s 0) 0) (fx= (ws/eff-bw s 2) 0)
            (only-ws? (lh/legacynode-children nd)))))
 
   ;; True when item `it` is out-of-flow (`position: absolute|fixed`) or whitespace-only `#text`.
   (def- trim-skip? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let ((p (s0-pos (cdr it)))) (or (fx= p 2) (fx= p 3) (v12-ws-text? (car it)))))
+    (let ((p (s0-pos (item-style it)))) (or (fx= p 2) (fx= p 3) (v12-ws-text? (item-node it)))))
 
   ;; Trim leading (`start?=t`) or trailing (`start?=nil`, on reversed list) block margins for `margin-trim`.
   (def- mtrim-edge-go ((its (list (pair lh/LegacyNode ws/Sty))) (start? bool) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null its) (reverse acc)
-      (let ((it (car its)))
-        (if (trim-skip? it) (mtrim-edge-go (cdr its) start? (cons it acc))
-          (let* ((s (cdr it)) (sc? (self-col-blk? it))
+    (if (null its) (finish-list acc)
+      (let ((it (item-of its)))
+        (if (trim-skip? it) (mtrim-edge-go (tail-of its) start? (cons it acc))
+          (let* ((s (item-style it)) (sc? (self-col-blk? it))
                  (s1 (if sc? (ws/sp (ws/sp s "mt" 0) "mb" 0) (ws/sp s (if start? "mt" "mb") 0)))
                  (prop? (and (not sc?) (fx= (fxor (ws/sty-disp s1) (fxor (ws/sg0 s1 "ovfy") (fxor (if start? (s0-pt s1) (s0-pb s1)) (ws/eff-bw s1 (if start? 0 2))))) 0)))
-                 (it1 (cons (car it) (if prop? (ws/sp s1 "mtrim" (fxor (ws/sg0 s1 "mtrim") (if start? 1 2))) s1))))
-            (if sc? (mtrim-edge-go (cdr its) start? (cons it1 acc)) (lim/lim-rev-cat (cons it1 acc) (cdr its))))))))
+                 (it1 (cons (item-node it) (if prop? (ws/sp s1 "mtrim" (fxor (ws/sg0 s1 "mtrim") (if start? 1 2))) s1))))
+            (if sc? (mtrim-edge-go (tail-of its) start? (cons it1 acc)) (lim/lim-rev-cat (cons it1 acc) (tail-of its))))))))
 
   ;; Apply CSS `margin-trim` (`1=block-start, 2=block-end`) to direct block children `its`.
   (def v12-apply-margin-trim ((its (list (pair lh/LegacyNode ws/Sty))) (mtrim i64)) -> (list (pair lh/LegacyNode ws/Sty))
     (if (or (fx= (fxand mtrim 3) 0) (null its)) its
       (let ((a (if (fx> (fxand mtrim 1) 0) (mtrim-edge-go its t nil) its)))
-        (if (fx> (fxand mtrim 2) 0) (reverse (mtrim-edge-go (reverse a) nil nil)) a))))
+        (if (fx> (fxand mtrim 2) 0) (finish-list (mtrim-edge-go (finish-list a) nil nil)) a))))
 
   ;; Effective CSS internal table display code (`1=row-group, 2=header-group, 3=footer-group, 4=caption, 5=cell, 6=row, 7=col, 8=col-group`, `0=none`) for an in-flow element.
   (def v12-tdsp-of ((nd lh/LegacyNode) (st ws/Sty)) -> i64
@@ -970,17 +979,30 @@
 
   ;; No element or non-whitespace text children. Check complete text nodes, not a truncated prefix.
   (def- only-ws? ((cs (list lh/LegacyNode))) -> bool
-    (cond ((null cs) t) ((v12-ws-text? (car cs)) (only-ws? (cdr cs))) (t nil)))
+    (cond ((null cs) t) ((v12-ws-text? (car cs)) (only-ws? (tail-of cs))) (t nil)))
 
   ;; Clamp a definite height before the preferred ratio transfers it to an automatic or intrinsic width.
   ;; Percentage constraints must wait for the containing block size at layout time.
   (def- ratio-height ((st ws/Sty)) -> ws/Sty
     (let ((h (ws/sg1 st "h")) (mx (ws/sg1 st "maxh")))
-      (if (or (fx< h 0) (fx>= (ws/sg1 st "w") 0)
-              (not (fx= (fxor (ws/sg0 st "wp") (fxor (ws/sg0 st "minhp") (ws/sg0 st "maxhp"))) 0))) st
+      (if (or (fx< h 0) (fx>= (pref-w st) 0)
+              (not (fx= (fxor (pct-w st) (fxor (ws/sg0 st "minhp") (ws/sg0 st "maxhp"))) 0))) st
         (let ((v (ws/imax (ws/sg1 st "minh") (if (fx< mx 0) h (ws/imin h mx)))))
           (if (fx= h v) st (ws/sp st "h" v))))))
 
+  ;; Recover an intrinsic inline limit only when the cascade produced no max-height value.
+  ;; Numeric bounds, percentages and explicit resets already have a computed entry.
+  (def- inline-fit? ((ds (list css/CssDecl))) -> bool
+    (cond ((null ds) nil)
+          ((lim/lim-se? (css/cssdecl-prop (car ds)) "max-height")
+           (lim/lim-se? (css/css-fast-lo (ws/trim (css/cssdecl-val (car ds)))) "fit-content"))
+          (t (inline-fit? (tail-of ds)))))
+  ;; Recover inline fit-content only for absolute boxes with no computed max-height.
+  ;; Stylesheet maxima and explicit resets take precedence until the cascade retains this keyword.
+  (def- abs-fit-limit ((nd lh/LegacyNode) (st ws/Sty)) -> ws/Sty
+    (let ((raw (ws/gs (lh/legacynode-attrs nd) "style")))
+      (if (and (not (ws/hi (ws/sty-s st) "maxh")) (ws/has-sub? (css/css-fast-lo raw) "fit-content")
+               (inline-fit? (finish-list (css/css-parse-decls-fast raw)))) (ws/sp st "maxh" -2) st)))
   ;; Give bare CSS tables intrinsic geometry. Use HTML's UA border-box default for fixed layout,
   ;; empty tables and auto widths; nonempty auto layout still needs its column minimum before subtracting borders.
   (def v12-norm-table-sty ((nd lh/LegacyNode) (st ws/Sty)) -> ws/Sty
@@ -989,9 +1011,9 @@
         ((and (fx= (ws/sty-disp st) 7) (fx= td 0) (not (ws/hi (ws/sty-s st) "bbox")))
          (cond ((not (lim/lim-se? tg "table")) (if (ws/sty-has-box st) st (ws/sp st "bbox" 0)))
                ((or (fx= (ws/sg0 st "tlay") 1) (null (lh/legacynode-children nd))
-                    (and (fx< (ws/sg1 st "w") 0) (fx= (ws/sg0 st "wp") 0))) (ws/sp st "bbox" 1))
+                    (and (fx< (pref-w st) 0) (fx= (pct-w st) 0))) (ws/sp st "bbox" 1))
                (t st)))
-        ((or (fx<= td 0) (fx= td 4)) st)
+        ((or (fx<= td 0) (fx= td 4)) (if (fx= (s0-pos st) 3) (abs-fit-limit nd st) st))
         (t (let ((s1 (ws/sp4 st "m" 0 0 0 0)))
              (cond
                ((fx= td 5)
@@ -1019,7 +1041,7 @@
   ;; Read HTML `colspan`/`rowspan`/`span` attribute clamped to `[1, 64]` (defaults to `1`).
   (def- attr-span1 ((nd lh/LegacyNode) (k str)) -> i64
     (let ((sp0 (css/css-milli (ws/gs (lh/legacynode-attrs nd) k))))
-      (if (fx> sp0 0) (ws/clampi (lim/lim-fxd sp0 1000) 1 64) 1)))
+      (ws/clampi (lim/lim-fxd sp0 1000) 1 64)))
 
   ;; In-place decrement/record rowspan occupancy over `rsp[k..e)` (`rv >= 0` records `max(cur-1, rv)`) using compact `!i64-vec`.
   (def- rsp-step ((rsp !i64-vec) (k i64) (e i64) (rv i64)) -> !i64-vec
@@ -1038,14 +1060,14 @@
   (def- tbl-col-go ((rs (list (list (pair lh/LegacyNode ws/Sty)))) (cs (list (pair lh/LegacyNode ws/Sty))) (src (? ws/Sty)) (cv (vec (? ws/Sty))) (rsp !i64-vec) (fr? bool) (bcol i64) (ci i64) (racc (list (pair lh/LegacyNode ws/Sty))) (out (list (list (pair lh/LegacyNode ws/Sty))))) -> (list (list (pair lh/LegacyNode ws/Sty)))
     (let ((mc (len cv)))
       (if (null cs)
-        (let ((out1 (cons (reverse racc) out)) (rst (cdr rs)))
-          (if (null rst) (reverse out1) (tbl-col-go rst (car rst) src cv (if (fx> mc 0) (rsp-step rsp ci mc 0) rsp) nil bcol 0 nil out1)))
+        (let ((out1 (cons (finish-list racc) out)) (rst (tail-of rs)))
+          (if (null rst) (finish-list out1) (tbl-col-go rst (car rst) src cv (rsp-step rsp ci mc 0) nil bcol 0 nil out1)))
         (let ((rc (if (fx< ci mc) (lim/lim-iv-r rsp ci) 0)))
           (if (fx> rc 0)
             (tbl-col-go rs cs src cv (lim/lim-iv-s! rsp ci (fx- rc 1)) fr? bcol (fx+ ci 1) racc out)
-            (let* ((it (car cs)) (nd (car it)) (col? (null src)) (csn (if col? (attr-span1 nd "colspan") 1)) (rsn (if col? (attr-span1 nd "rowspan") 1)))
-              (tbl-col-go rs (cdr cs) src cv (if (fx< ci mc) (rsp-step rsp ci (ws/imin (fx+ ci csn) mc) (fx- rsn 1)) rsp) fr? bcol (fx+ ci csn)
-                (cons (cons nd (apply-col-at (cdr it) src cv ci csn fr? (null (cdr rs)) (null (cdr cs)) bcol)) racc) out)))))))
+            (let* ((it (item-of cs)) (nd (item-node it)) (rest (tail-of cs)) (csn (if (fx< ci mc) (attr-span1 nd "colspan") 1)) (end (fx+ ci csn)))
+              (tbl-col-go rs rest src cv (if (fx< ci mc) (rsp-step rsp ci (ws/imin end mc) (fx- (attr-span1 nd "rowspan") 1)) rsp) fr? bcol end
+                (cons (cons nd (apply-col-at (item-style it) src cv ci csn fr? (null (tail-of rs)) (null rest) bcol)) racc) out)))))))
 
   ;; Apply collapsed borders (`bcol=1`) and non-zero `bg` from section/row `src` onto `rows`.
   (def v12-tbl-prop-bdr ((rows (list (list (pair lh/LegacyNode ws/Sty)))) (src ws/Sty) (bcol i64)) -> (list (list (pair lh/LegacyNode ws/Sty)))
@@ -1054,24 +1076,24 @@
   ;; Effective widths require nonzero `bs`, which also captures hidden borders in the collapse model.
   (def- col-has-sty? ((src ws/Sty) (bcol i64) (w-ok? bool)) -> bool
     (or (not (fx= (s0-bg src) 0))
-        (and w-ok? (or (fx>= (ws/sg1 src "w") 0) (fx> (ws/sg0 src "wp") 0)))
+        (and w-ok? (or (fx>= (pref-w src) 0) (fx> (pct-w src) 0)))
         (and (not (fx= bcol 0)) (not (fx= (ws/sg0 src "bs") 0)))))
 
   ;; Sum effective `<col>` (and when `cg?=t`, empty `<colgroup>`) HTML `span` slots across `ks`.
   (def- col-span-go ((ks (list (pair lh/LegacyNode ws/Sty))) (cg? bool) (acc i64)) -> i64
     (if (null ks) acc
-      (let* ((it (car ks)) (nd (car it)) (st (cdr it)) (td (v12-tdsp-of nd st))
+      (let* ((it (item-of ks)) (nd (item-node it)) (st (item-style it)) (td (v12-tdsp-of nd st))
              (add (if (or (fx= td 7) (and cg? (fx= td 8) (fx= (ws/sg0 st " _cg") 0))) (attr-span1 nd "span") 0)))
-        (col-span-go (cdr ks) cg? (fx+ acc add)))))
+        (col-span-go (tail-of ks) cg? (fx+ acc add)))))
 
   ;; Apply one column/colgroup style `src` (with edge mask `ef`: 1=left, 2=right, 4=width-ok) onto cell style `s0`.
   (def- apply-col1 ((s0 ws/Sty) (src ws/Sty) (fr? bool) (lr? bool) (bcol i64) (ef i64)) -> ws/Sty
     (let* ((sbg (s0-bg src)) (sb (if (and (not (fx= sbg 0)) (fx= (s0-bg s0) 0)) (ws/sp s0 "bg" sbg) s0))
-           (sw (if (and fr? (not (fx= (fxand ef 4) 0)) (fx< (ws/sg1 sb "w") 0) (fx= (ws/sg0 sb "wp") 0))
-                 (let ((cw (ws/sg1 src "w")) (cwp (ws/sg0 src "wp")))
+           (sw (if (and fr? (not (fx= (fxand ef 4) 0)) (fx< (pref-w sb) 0) (fx= (pct-w sb) 0))
+                 (let ((cw (pref-w src)) (cwp (pct-w src)))
                    (cond ((fx>= cw 0) (ws/sp sb "w" cw)) ((fx> cwp 0) (ws/sp sb "wp" cwp)) (t sb))) sb)))
       (if (fx= bcol 0) sw
-        (prop-bsides sw src (fxor (if fr? 1 0) (fxor (if (not (fx= (fxand ef 2) 0)) 2 0) (fxor (if lr? 4 0) (if (not (fx= (fxand ef 1) 0)) 8 0)))) 0))))
+        (prop-bsides sw src (fxor (if fr? 1 0) (fxor (fxand ef 2) (fxor (if lr? 4 0) (fxshl (fxand ef 1) 3)))) 0))))
 
   ;; Fill column style slots `[k..e)` in flat `cv` (`(? ws/Sty)` with edge flags in ` _cef`), merging `<colgroup>` underneath any later `<col>` in O(cols).
   (def- fill-cvec ((cv (!vec (? ws/Sty))) (k i64) (c0 i64) (c1 i64) (e i64) (src ws/Sty) (bcol i64)) -> (!vec (? ws/Sty))
@@ -1088,32 +1110,32 @@
   ;; Collect styled `<col>`/`<colgroup>` slots into `(any? . cv)` in O(cols + colgroups); empty `<colgroup>` defaults to `span=1` per HTML spec.
   (def- build-cvec ((its (list (pair lh/LegacyNode ws/Sty))) (bcol i64) (ci i64) (maxc i64) (any? bool) (cv (!vec (? ws/Sty)))) -> (pair bool (vec (? ws/Sty)))
     (if (or (null its) (fx>= ci maxc)) (cons any? cv)
-      (let* ((it (car its)) (nd (car it)) (st (cdr it)) (td (v12-tdsp-of nd st)) (is-c? (or (fx= td 7) (fx= td 8)))
+      (let* ((it (item-of its)) (nd (item-node it)) (st (item-style it)) (td (v12-tdsp-of nd st)) (is-c? (or (fx= td 7) (fx= td 8)))
              (sp (if is-c? (attr-span1 nd "span") 1))
              (cgn (if (fx= td 8) (ws/sg0 st " _cg") 0))
              (c1 (fx+ ci (if (fx> cgn 0) cgn sp)))
              (hit? (and is-c? (col-has-sty? st bcol (fx= c1 (fx+ ci 1)))))
-             (nci (if (or (fx= td 7) (and (fx= td 8) (fx= cgn 0))) (fx+ ci sp) ci)))
-        (build-cvec (cdr its) bcol nci maxc (or any? hit?)
+             (nci (if (and is-c? (fx= cgn 0)) c1 ci)))
+        (build-cvec (tail-of its) bcol nci maxc (or any? hit?)
           (if hit? (fill-cvec cv ci ci c1 (ws/imin c1 maxc) st bcol) cv)))))
 
   ;; Resolve adjacent horizontal collapsed cell border conflicts in one row (thicker wins, left cell wins ties) and tag neighbor half-border insets (` _cbl` / ` _cbr`).
   (def- bcol-row-go ((cs (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (cond ((or (null cs) (null (cdr cs))) (lim/lim-rev-cat acc cs))
-          (t (let* ((a (car cs)) (b (car (cdr cs))) (sa (cdr a)) (sb (cdr b)) (br (ws/eff-bw sa 1)) (bl (ws/eff-bw sb 3)))
-               (cond ((fx= (fxor br bl) 0) (bcol-row-go (cdr cs) (cons a acc)))
-                     ((fx>= br bl)
-                      (let ((sb1 (ws/sp (if (fx> bl 0) (ws/sp sb "bl" 0) sb) " _cbl" (fx- br (fxshr br 1)))))
-                        (bcol-row-go (cons (cons (car b) sb1) (cdr (cdr cs))) (cons a acc))))
-                     (t (let ((sa1 (ws/sp (if (fx> br 0) (ws/sp sa "br" 0) sa) " _cbr" (fxshr bl 1))))
-                          (bcol-row-go (cdr cs) (cons (cons (car a) sa1) acc)))))))))
+    (let ((rest (if (null cs) nil (tail-of cs))))
+      (if (null rest) (lim/lim-rev-cat acc cs)
+        (let* ((a (item-of cs)) (b (item-of rest)) (sa (item-style a)) (sb (item-style b))
+               (br (ws/eff-bw sa 1)) (bl (ws/eff-bw sb 3))
+               (a1 (if (fx> bl br) (cons (item-node a) (ws/sp (if (fx> br 0) (ws/sp sa "br" 0) sa) " _cbr" (fxshr bl 1))) a))
+               (next (if (and (fx>= br bl) (fx> br 0))
+                       (cons (cons (item-node b) (ws/sp (if (fx> bl 0) (ws/sp sb "bl" 0) sb) " _cbl" (fx- br (fxshr br 1)))) (tail-of rest)) rest)))
+          (bcol-row-go next (cons a1 acc))))))
   (def- bcol-rows-go ((rs (list (list (pair lh/LegacyNode ws/Sty)))) (acc (list (list (pair lh/LegacyNode ws/Sty))))) -> (list (list (pair lh/LegacyNode ws/Sty)))
-    (if (null rs) (reverse acc) (bcol-rows-go (cdr rs) (cons (bcol-row-go (car rs) nil) acc))))
+    (if (null rs) (finish-list acc) (bcol-rows-go (tail-of rs) (cons (bcol-row-go (car rs) nil) acc))))
   (def v12-tbl-apply-cols ((its (list (pair lh/LegacyNode ws/Sty))) (rows (list (list (pair lh/LegacyNode ws/Sty)))) (bcol i64)) -> (list (list (pair lh/LegacyNode ws/Sty)))
     (let* ((mc (if (null rows) 0 (ws/imin 256 (col-span-go its t 0))))
            (bp (if (fx<= mc 0) (cons nil (vec)) (build-cvec its bcol 0 mc nil (vec-make mc nil))))
            (r1 (if (car bp) (tbl-col-go rows (car rows) nil (cdr bp) (i64-vec-make mc 0) t bcol 0 nil nil) rows)))
-      (if (or (fx= bcol 0) (null r1)) r1 (bcol-rows-go r1 nil))))
+      (if (fx= bcol 0) r1 (bcol-rows-go r1 nil))))
 
   ;; Parse HTML `cellpadding="0"` attribute on `<table>` (`0` when explicitly zero, else `-1`).
   (def v12-tbl-cellpad ((nd lh/LegacyNode)) -> i64
@@ -1127,17 +1149,17 @@
   ;; Flush pending non-cell run `run` into one anonymous `table-cell` node (CSS 2.1 §17.2.1 Rule 2).
   (def- flush-ac ((run (list lh/LegacyNode)) (rst (? ws/Sty)) (cpad i64) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
     (if (or (null run) (null rst)) acc
-      (cons (cons (lh/make-legacynode "#anon" (map) "" (reverse run) -1) (apply-cpad (ws/sp (v12-inh-ws-sty rst (ws/inherit rst)) "tdsp" 5) cpad)) acc)))
+      (cons (cons (lh/make-legacynode "#anon" (map) "" (finish-list run) -1) (apply-cpad (ws/sp (v12-inh-ws-sty rst (ws/inherit rst)) "tdsp" 5) cpad)) acc)))
 
   ;; Extract table cells from a `<tr>` / `display: table-row` child list (grouping consecutive non-cell nodes into one anonymous `table-cell`).
   (def- row-cells-go ((cs (list (pair lh/LegacyNode ws/Sty))) (cpad i64) (run (list lh/LegacyNode)) (rst (? ws/Sty)) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (list (pair lh/LegacyNode ws/Sty))
-    (if (null cs) (reverse (flush-ac run rst cpad acc))
-      (let* ((it (car cs)) (nd (car it)) (st (cdr it)) (td (v12-tdsp-of nd st)) (p (s0-pos st)))
-        (cond ((or (v12-ws-text? nd) (and (not (lim/lim-se? (lh/legacynode-tag nd) "#text")) (or (fx= p 2) (fx= p 3))) (fx= td 7) (fx= td 8))
-               (row-cells-go (cdr cs) cpad run rst acc))
+    (if (null cs) (finish-list (flush-ac run rst cpad acc))
+      (let* ((it (item-of cs)) (nd (item-node it)) (st (item-style it)) (td (v12-tdsp-of nd st)) (p (s0-pos st)))
+        (cond ((or (v12-ws-text? nd) (and (not (lim/lim-se? (lh/legacynode-tag nd) "#text")) (fx= (fxand p -2) 2)) (fx= td 7) (fx= td 8))
+               (row-cells-go (tail-of cs) cpad run rst acc))
               ((fx= td 5)
-               (row-cells-go (cdr cs) cpad nil nil (cons (cons nd (apply-cpad (v12-norm-table-sty nd st) cpad)) (flush-ac run rst cpad acc))))
-              (t (row-cells-go (cdr cs) cpad (cons nd run) (if (null rst) st rst) acc))))))
+               (row-cells-go (tail-of cs) cpad nil nil (cons (cons nd (apply-cpad (v12-norm-table-sty nd st) cpad)) (flush-ac run rst cpad acc))))
+              (t (row-cells-go (tail-of cs) cpad (cons nd run) (if (null rst) st rst) acc))))))
   (def v12-table-row-cells ((cs (list (pair lh/LegacyNode ws/Sty))) (cpad i64)) -> (list (pair lh/LegacyNode ws/Sty))
     (row-cells-go cs cpad nil nil nil))
 
@@ -1145,22 +1167,22 @@
   (def- has-first-elem-kid? ((kids (list lh/LegacyNode))) -> bool
     (if (null kids) nil
       (let ((k (car kids)))
-        (cond ((v12-ws-text? k) (has-first-elem-kid? (cdr kids)))
+        (cond ((v12-ws-text? k) (has-first-elem-kid? (tail-of kids)))
               ((lim/lim-se? (lh/legacynode-tag k) "#text") nil)
               (t t)))))
 
   ;; Propagate `<body>` top-margin `bmt` ONLY when the first in-flow block directly has `mt > 0` (or returns `(nil . wrapper-elem)` for exact computed-style check).
   (def- bmt-prop-go ((its (list (pair lh/LegacyNode ws/Sty))) (bmt i64) (wrap-ok? bool) (acc (list (pair lh/LegacyNode ws/Sty)))) -> (pair (list (pair lh/LegacyNode ws/Sty)) i64)
-    (if (null its) (cons (reverse acc) -1)
-      (let* ((it (car its)) (nd (car it)) (s (cdr it)) (d (ws/sty-disp s)))
-        (cond ((trim-skip? it) (bmt-prop-go (cdr its) bmt wrap-ok? (cons it acc)))
+    (if (null its) (cons (finish-list acc) -1)
+      (let* ((it (item-of its)) (nd (item-node it)) (s (item-style it)) (d (ws/sty-disp s)))
+        (cond ((trim-skip? it) (bmt-prop-go (tail-of its) bmt wrap-ok? (cons it acc)))
               ((lim/lim-se? (lh/legacynode-tag nd) "#text") (cons (lim/lim-rev-cat acc its) -1))
               ((and (not (fx= d 1)) (not (fx= d 5)) (fx= (s0-flt s) 0) (fx> (ws/sg0 s "mt") bmt))
                (cons (lim/lim-rev-cat acc its) bmt))
               ((and wrap-ok?
                     (fx= (fxor d (fxor (s0-pos s) (fxor (s0-flt s) (fxor (ws/sg0 s "mt") (fxor (s0-pt s) (fxor (ws/eff-bw s 0) (fxor (s0-bg s) (ws/sg0 s "ovfy")))))))) 0)
                     (fx= (len (ws/svar s " __v15_grad")) 0) (has-first-elem-kid? (lh/legacynode-children nd)))
-               (cons (lim/lim-rev-cat (cons (cons nd (ws/sp s " _bmt" bmt)) acc) (cdr its)) 0))
+               (cons (lim/lim-rev-cat (cons (cons nd (ws/sp s " _bmt" bmt)) acc) (tail-of its)) 0))
               (t (cons (lim/lim-rev-cat acc its) -1))))))
 
   ;; Check & propagate `<body>` top-margin `bmt` (`cdr < 0` means no collapse needed, keep `body` at `iy`).
