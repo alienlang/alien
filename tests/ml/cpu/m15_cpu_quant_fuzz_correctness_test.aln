@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.runtime :as rt)
+(import ml_cpu_test_helpers :only (fabs))
 
 ;; Raises a descriptive error unless cond-val holds.
 (def- assert-true ((name str) (cond-val bool)) -> bool
@@ -21,10 +22,6 @@
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "FAIL " name ": expected ok, got " (format-sexp res)))))
-
-;; Absolute value for f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Newton's method sqrt for f64 (20 iterations).
 (def- sqrt-iter ((x f64) (g f64) (i i64)) -> f64

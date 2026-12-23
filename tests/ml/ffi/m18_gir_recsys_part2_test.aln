@@ -11,6 +11,7 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_ffi_test_helpers :only (count-zero-spill-lines))
 
 ;; Asserts cond is true, signalling an error with msg on failure.
 (def- check! ((msg str) (ok bool)) -> bool
@@ -706,20 +707,6 @@
            (s/contains msg "Unsupported .target"))
        nil)
       (t (error (cat "ptxas arch probe failed unexpectedly on " arch ": " msg))))))
-
-;; Counts lines whose trimmed text equals the exact 0-stack/0-spill ptxas summary (rejects "80 bytes stack frame...").
-(def- count-zero-spill-lines-go ((ls (list str)) (acc i64)) -> i64
-  (if (null ls)
-    acc
-    (count-zero-spill-lines-go
-      (cdr ls)
-      (if (equal (s/trim (car ls)) "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
-        (fx+ acc 1)
-        acc))))
-
-;; Returns exact count of zero-stack/zero-spill summary lines in ptxas output.
-(def- count-zero-spill-lines ((out str)) -> i64
-  (count-zero-spill-lines-go (s/split-lines out) 0))
 
 ;; Assembles PTX text with ptxas for arch and asserts 0 errors, 0 warnings, and exact want-n 0-stack/0-spill entries.
 (def- run-ptxas-arch! ((ptxas str) (td str) (label str) (ptx str) (want-n i64) (arch str)) -> bool (!fs !exec !try)

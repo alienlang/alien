@@ -19,6 +19,7 @@
 (import ml.runtime :as rt)
 (import ml.llama3_serve :as l3)
 (import ml.llama3_qlora :as ql)
+(import ml_root_test_helpers :only (arg-or find-torch-python has-flag read-i32-list))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
@@ -27,33 +28,6 @@
 ;; Raises unless cond is true; prints a PASS marker otherwise.
 (def- check! ((label str) (cond bool)) -> bool !io
   (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
-
-;; Returns the CLI option value after flag, or fallback.
-(def- arg-or ((args (list str)) (flag str) (fallback str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) fallback)
-    ((equal (car args) flag) (cadr args))
-    (t (arg-or (cdr args) flag fallback))))
-
-;; True when flag appears anywhere in args.
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
-
-;; Decodes little-endian i32 bytes from a binary fixture file into a list of i64.
-(def- read-i32-list ((path str) (n i64)) -> (list i64) (!io !fs-ro)
-  (let ((raw (read-file path)))
-    (if (fx= (len raw) (fx* n 4))
-      (decode-i32-go raw 0 n nil)
-      (error (cat "bad i32 length in " path)))))
-
-;; Tail-recursive little-endian i32 decoder.
-(def- decode-i32-go ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((o (fx* i 4))
-           (u (fxor (fxor (byte raw o) (fxshl (byte raw (fx+ o 1)) 8))
-                    (fxor (fxshl (byte raw (fx+ o 2)) 16) (fxshl (byte raw (fx+ o 3)) 24)))))
-      (decode-i32-go raw (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
 
 ;; Dumps raw GPU bytes of slot h to path.
 (def- dump-slot! ((sess rt/RtSession) (h i64) (path str)) -> bool (!io !fs !net !try)
@@ -112,12 +86,6 @@
     (reverse acc)
     (let ((tok (if (fx< i mask-before) -100 (fxmod (fx+ (fx* (fx+ i 1) 37) seed) v))))
       (synth-targets (fx+ i 1) n v seed mask-before (cons tok acc)))))
-
-;; Resolves the PyTorch reference Python interpreter or nil when absent.
-(def- find-torch-python () -> (? str) !exec
-  (let* ((env-py (sh/getenv "PYTHON3"))
-         (cand (if (and (stringp env-py) (fx> (len env-py) 0)) env-py "/tmp/torch_python")))
-    (if (fx= (at (sh/exec-cmd (list "/usr/bin/test" "-x" cand) "") 0) 0) cand nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 1: 2-layer Llama-3.1 QLoRA gradient & 5-step AdamW parity vs PyTorch 2.17

@@ -30,16 +30,11 @@
 (import ml.graph :as gr)
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
+(import ml_core_test_helpers :only (assert-true f64-abs-diff to-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Shared assertion, numeric, and tool-resolution helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts that expected equals actual structurally, raising an error otherwise.
 (def assert-eq (name expected actual)
@@ -58,15 +53,6 @@
   (if (and (stringp haystack) (strx/contains haystack needle))
     t
     (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
-
-;; Converts an Alien number to f64.
-(def to-f64 (v)
-  (if (f64p v) v (f64 v)))
-
-;; Returns |a - b| for f64 values.
-(def f64-abs-diff (a b)
-  (let ((d (f64- a b)))
-    (if (f64< d 0.0) (f64- 0.0 d) d)))
 
 ;; Checks elementwise allclose between two flat numeric lists within absolute tolerance tol.
 (def allclose-loop (name xs ys tol idx)

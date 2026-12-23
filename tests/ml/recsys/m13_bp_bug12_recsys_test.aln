@@ -20,6 +20,7 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_recsys_test_helpers :only (relay-lines san-flags tool))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -28,10 +29,6 @@
 ;; Strict flags shared by every daemon build (C11, no _GNU_SOURCE, warnings are errors).
 (def- strict-flags () -> (list str)
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; Flags of the sanitizer build, also used to probe for a capable compiler.
-(def- san-flags () -> (list str)
-  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
 
 ;; One daemon build: its label, compiler (empty when skipped), flags, output binary and soft stack limit in KiB.
 (struct Build (label str) (cc str) (opt (list str)) (exe str) (stack-kib i64))
@@ -50,10 +47,6 @@
     ((null bs) (reverse acc))
     ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) w2f acc))
     (t (build-jobs (cdr bs) w2f (cons (job (car bs) w2f) acc)))))
-
-;; Prints each line of lines with the prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
 
 ;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
 (def- check-builds ((results (list any)) (bad i64)) -> i64 !io
@@ -139,10 +132,6 @@
      (print (cat "[SKIP] daemon " (build-label (car bs)) ": compiler not found"))
      (run-builds tmp (cdr bs) (fx+ idx 1) bad))
     (t (run-builds tmp (cdr bs) (fx+ idx 1) (fx+ bad (run-build tmp (car bs) idx))))))
-
-;; Returns the path of a program on PATH, or "" when it is absent.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (let ((p (sh/which name))) (if (stringp p) (str p) "")))
 
 ;; Lists the native, scalar, clang and sanitizer (portable and native ISA) daemon builds.
 (def- builds ((gcc str) (clang str) (san str) (tmp str)) -> (list Build)

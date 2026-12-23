@@ -512,63 +512,49 @@
        "ld.param.u64 %vrdu0, [p_desc];\nld.param.s32 %vr0, [p_M];\nsetp.gt.s32 %tp0, %vr0, 0;\n"
        "add.u64 %trdu0, %vrdu0, 8;\n" body "}\n"))
 
-;; Negative (1 violation): the old lowering of `M_override > 0 ? M_override : desc[8]`, an eager load feeding selp.
-(def- bad-ptx () -> str
-  (ptx-fixture "ld.global.s32 %tr0, [%trdu0];\nselp.s32 %tr1, %vr0, %tr0, %tp0;\n"))
+;; Each negative row holds its failure diagnostic, exact violation count, and PTX body in test order.
+(def- guard-negative-rows () -> (list any)
+  (list
+    ;; The old lowering of `M_override > 0 ? M_override : desc[8]` eagerly loads before selp.
+    (list "gate must flag the old eager-load-under-selp shape" 1
+          "ld.global.s32 %tr0, [%trdu0];\nselp.s32 %tr1, %vr0, %tr0, %tp0;\n")
+    (list "gate must flag an eager load detouring through max.s32 before the selp" 1
+          "ld.global.s32 %tr0, [%trdu0];\nmax.s32 %tr1, %tr0, 1;\nselp.s32 %tr2, %vr0, %tr1, %tp0;\n")
+    (list "gate must flag a load predicated on an unrelated M > 0" 1
+          "@%tp0 ld.global.s32 %vr4, [%trdu0];\n@!%tp0 mov.s32 %vr4, %vr0;\n")
+    (list "gate must flag both inverted null predicates" 2
+          (cat "setp.eq.u64 %tp1, %vrdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
+               "setp.ne.u64 %tp2, %vrdu0, 0;\n@!%tp2 ld.global.s32 %vr5, [%trdu0];\n"))
+    (list "gate must flag a derived-pointer null check and an or.pred-weakened check" 2
+          (cat "setp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
+               "setp.ne.u64 %tp2, %vrdu0, 0;\nor.pred %tp3, %tp0, %tp2;\n@%tp3 ld.global.s32 %vr5, [%trdu0];\n"))
+    (list "gate must flag a load after a branch that skips the null check" 1
+          (cat "@%tp0 bra L_skip;\nsetp.ne.u64 %tp1, %vrdu0, 0;\nL_skip:\n" "@%tp1 ld.global.s32 %vr4, [%trdu0];\n"))
+    (list "gate must flag compound setp.ne.or / setp.ne.xor predicates" 2
+          (cat "setp.ne.or.u64 %tp1, %vrdu0, 0, %tp0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
+               "setp.ne.xor.u64 %tp2, %vrdu0, 0, %tp0;\n@%tp2 ld.global.s32 %vr5, [%trdu0];\n"))
+    (list "gate must flag unguarded ld.relaxed / ld.acquire / ld.volatile / generic ld / atom / red" 6
+          (cat "ld.relaxed.gpu.global.u32 %vr4, [%trdu0];\natom.global.add.u32 %vr5, [%trdu0], 1;\n"
+               "ld.volatile.global.u32 %vr6, [%trdu0];\nld.u32 %vr7, [%trdu0];\n"
+               "red.global.add.u32 [%trdu0], 1;\nld.acquire.sys.global.u64 %vrdu3, [%trdu0];\n"))
+    (list "gate must flag a predicate redefined / a pointer tainted on a loop back edge / a testp-killed proof" 3
+          (cat "setp.ne.u64 %tp1, %vrdu0, 0;\nL_pred:\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
+               "setp.gt.s32 %tp1, %vr4, 1;\n@%tp1 bra L_pred;\n"
+               "mov.u64 %trdu1, 0;\nL_taint:\nld.global.s32 %vr5, [%trdu1];\nadd.u64 %trdu1, %vrdu0, 8;\n@%tp0 bra L_taint;\n"
+               "setp.ne.u64 %tp2, %vrdu0, 0;\ntestp.finite.f32 %tp2, %vf0;\n@%tp2 ld.global.s32 %vr6, [%trdu0];\n"))
+    (list "gate must flag both stale proofs of a dual-destination setp.* %p|%q (each guarded load unproven)" 2
+          (cat "setp.ne.u64 %tp1, %vrdu0, 0;\nsetp.ne.u64 %tp2, %vrdu0, 0;\nsetp.gt.s32 %tp1|%tp2, %vr0, 0;\n"
+               "@%tp1 ld.global.s32 %vr4, [%trdu0];\n@%tp2 ld.global.s32 %vr5, [%trdu0];\n"))
+    (list "gate must flag a computed brx.idx that can skip the null check (fails closed)" 1
+          (cat "$Ltab: .branchtargets L_chk, L_use;\nbrx.idx %vr0, $Ltab;\nL_chk:\nsetp.ne.u64 %tp1, %vrdu0, 0;\nL_use:\n"
+               "@%tp1 ld.global.s32 %vr4, [%trdu0];\n"))))
 
-;; Negative (1 violation): the eager load detours through max.s32 before the selp (value taint must survive arithmetic).
-(def- bad-ptx-max () -> str
-  (ptx-fixture "ld.global.s32 %tr0, [%trdu0];\nmax.s32 %tr1, %tr0, 1;\nselp.s32 %tr2, %vr0, %tr1, %tp0;\n"))
-
-;; Negative (1 violation): the load is predicated, but on the unrelated `M > 0`, which says nothing about desc.
-(def- bad-ptx-unrelated () -> str
-  (ptx-fixture "@%tp0 ld.global.s32 %vr4, [%trdu0];\n@!%tp0 mov.s32 %vr4, %vr0;\n"))
-
-;; Negative (2 violations): inverted null predicates (load when desc IS NULL) in both the eq and the ne/negated forms.
-(def- bad-ptx-inverted () -> str
-  (ptx-fixture (cat "setp.eq.u64 %tp1, %vrdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
-                    "setp.ne.u64 %tp2, %vrdu0, 0;\n@!%tp2 ld.global.s32 %vr5, [%trdu0];\n")))
-
-;; Negative (2 violations): a null check of the DERIVED pointer desc + 8 proves nothing, and or.pred weakens a real check.
-(def- bad-ptx-derived () -> str
-  (ptx-fixture (cat "setp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
-                    "setp.ne.u64 %tp2, %vrdu0, 0;\nor.pred %tp3, %tp0, %tp2;\n@%tp3 ld.global.s32 %vr5, [%trdu0];\n")))
-
-;; Negative (1 violation, Round 6 (a)): a branch skips the null check, so the proof does not hold at the join.
-(def- bad-ptx-skip () -> str
-  (ptx-fixture (cat "@%tp0 bra L_skip;\nsetp.ne.u64 %tp1, %vrdu0, 0;\nL_skip:\n"
-                    "@%tp1 ld.global.s32 %vr4, [%trdu0];\n")))
-
-;; Negative (2 violations, Round 6 (b)): compound predicates (setp.ne.or / setp.ne.xor) are never a non-null proof.
-(def- bad-ptx-compound () -> str
-  (ptx-fixture (cat "setp.ne.or.u64 %tp1, %vrdu0, 0, %tp0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
-                    "setp.ne.xor.u64 %tp2, %vrdu0, 0, %tp0;\n@%tp2 ld.global.s32 %vr5, [%trdu0];\n")))
-
-;; Negative (6 violations, Round 6 (c)): unguarded relaxed / acquire / volatile / generic loads, atom and red.
-(def- bad-ptx-forms () -> str
-  (ptx-fixture (cat "ld.relaxed.gpu.global.u32 %vr4, [%trdu0];\natom.global.add.u32 %vr5, [%trdu0], 1;\n"
-                    "ld.volatile.global.u32 %vr6, [%trdu0];\nld.u32 %vr7, [%trdu0];\n"
-                    "red.global.add.u32 [%trdu0], 1;\nld.acquire.sys.global.u64 %vrdu3, [%trdu0];\n")))
-
-;; Negative (3 violations, Round 6 (d)): the guard predicate is redefined on a loop back edge, a pointer becomes
-;; tainted on a back edge, and a non-setp writer (testp) kills a proven predicate.
-(def- bad-ptx-loop () -> str
-  (ptx-fixture (cat "setp.ne.u64 %tp1, %vrdu0, 0;\nL_pred:\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"
-                    "setp.gt.s32 %tp1, %vr4, 1;\n@%tp1 bra L_pred;\n"
-                    "mov.u64 %trdu1, 0;\nL_taint:\nld.global.s32 %vr5, [%trdu1];\nadd.u64 %trdu1, %vrdu0, 8;\n@%tp0 bra L_taint;\n"
-                    "setp.ne.u64 %tp2, %vrdu0, 0;\ntestp.finite.f32 %tp2, %vf0;\n@%tp2 ld.global.s32 %vr6, [%trdu0];\n")))
-
-;; Negative (2 violations, Round 7 (a)): a dual-destination `setp.* %p|%q` redefines BOTH predicates, so the stale non-null
-;; proofs of %tp1 and %tp2 are dead and each guarded load is unproven.
-(def- bad-ptx-dual () -> str
-  (ptx-fixture (cat "setp.ne.u64 %tp1, %vrdu0, 0;\nsetp.ne.u64 %tp2, %vrdu0, 0;\nsetp.gt.s32 %tp1|%tp2, %vr0, 0;\n"
-                    "@%tp1 ld.global.s32 %vr4, [%trdu0];\n@%tp2 ld.global.s32 %vr5, [%trdu0];\n")))
-
-;; Negative (1 violation, Round 7 (b)): a computed branch (brx.idx) can jump straight to L_use and skip the null check
-;; (the linear fall-through would wrongly keep the proof), so it terminates the block and fails closed.
-(def- bad-ptx-brx () -> str
-  (ptx-fixture (cat "$Ltab: .branchtargets L_chk, L_use;\nbrx.idx %vr0, $Ltab;\nL_chk:\nsetp.ne.u64 %tp1, %vrdu0, 0;\nL_use:\n"
-                    "@%tp1 ld.global.s32 %vr4, [%trdu0];\n")))
+;; Checks each negative CFG fixture before advancing to the next row.
+(def- check-guard-negatives! ((rows (list any))) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (r (null-load-report (ptx-fixture (nth 2 row)))))
+      (check! (nth 0 row) (fx= (car r) (nth 1 row)))
+      (check-guard-negatives! (cdr rows)))))
 
 ;; Complete, ptxas-assemblable module (Round 8) around a nullable-contract kernel body: PTX version / target header, register
 ;; declarations, an output pointer parameter p_out (NOT nullable) and the same prologue as ptx-fixture (%vrdu0 = p_desc,
@@ -595,77 +581,36 @@
 (def- good-param-body () -> str
   (cat "ld.param.u64 %trdu0, [p_desc];\nsetp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"))
 
-;; Round 9 (Opus L1): EVERY ld.param.* of a nullable parameter seeds taint, whatever its type, width or offset. Negative
-;; fixtures (1 violation each): ld.param.b64 and ld.param.s64 of p_desc followed by an UNGUARDED global load; ld.param.u64
-;; at [p_desc+8] (a different value, NOT an exact copy of desc, so `!= 0` proves nothing); a vector ld.param.v2.u32 of p_desc.
-(def- bad-param-b64-body () -> str
-  (cat "ld.param.b64 %trdu0, [p_desc];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- bad-param-s64-body () -> str
-  (cat "ld.param.s64 %trds0, [p_desc];\nld.global.s32 %vr4, [%trds0];\n"))
-(def- bad-param-off-body () -> str
-  (cat "ld.param.u64 %trdu0, [p_desc+8];\nsetp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"))
-(def- bad-param-vec-body () -> str
-  (cat "ld.param.v2.u32 {%vx0, %vx1}, [p_desc];\n"))
-
-;; Positive controls (0 violations, 1 checked load): an unpredicated zero-offset b64 / s64 load of p_desc IS an exact copy.
-(def- good-param-b64-body () -> str
-  (cat "ld.param.b64 %trdu0, [p_desc];\nsetp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n"))
-(def- good-param-s64-body () -> str
-  (cat "ld.param.s64 %trds0, [p_desc];\nsetp.ne.s64 %tp1, %trds0, 0;\n@%tp1 ld.global.s32 %vr4, [%trds0];\n"))
-
-;; Round 10 (Sol L1): operands are tokenized on `,` ALONE, whatever the whitespace around it. The COMPACT form of the b64 load
-;; (no space after any comma) seeds taint exactly like the canonical one: the unguarded load through it is flagged (1 violation,
-;; 1 checked access), and the guarded compact control still proves desc != 0 (0 violations, 1 checked access).
-(def- bad-param-compact-body () -> str
-  (cat "ld.param.b64 %trdu0,[p_desc];\nld.global.s32 %vr4,[%trdu0];\n"))
-(def- good-param-compact-body () -> str
-  (cat "ld.param.b64 %trdu0,[p_desc];\nsetp.ne.u64 %tp1,%trdu0,0;\n@%tp1 ld.global.s32 %vr4,[%trdu0];\n"))
-;; Same load with TABS (after the opcode and after the comma) and a space BEFORE the comma: still one violation.
-(def- bad-param-tab-body () -> str
-  (cat "ld.param.b64\t%trdu0 ,\t[p_desc];\nld.global.s32\t%vr4,\t[%trdu0];\n"))
-
-;; Round 10 (Opus L1): taking the ADDRESS of a nullable parameter (a bare `p_desc` source operand of mov / cvta.param) hides every
-;; later load through it, so ANY such reference fails closed (1 violation each): mov.u64 of the parameter address then
-;; ld.param.u64 through it, cvta.param.u64 of the parameter name, and mov + cvta.param + a generic ld.u64 through the result.
-(def- bad-param-mov-body () -> str
-  (cat "mov.u64 %vrdu2, p_desc;\nld.param.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- bad-param-cvta-body () -> str
-  (cat "cvta.param.u64 %vrdu2, p_desc;\nld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- bad-param-mov-cvta-body () -> str
-  (cat "mov.u64 %vrdu2, p_desc;\ncvta.param.u64 %vrdu2, %vrdu2;\nld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n"))
-
-;; Round 11 (Sol L1 / Opus L1): ptxas-valid but non-canonical spellings. Whitespace inside the brackets of the nullable parameter
-;; or of the dereferenced register names the same register (base-reg trims), and every comment / two-statement / `L: insn` line
-;; fails closed (odd-line?). Without the round-11 checker every one of them gave 0 violations and 0 checked accesses.
-(def- r11-space-param-body () -> str (cat "ld.param.u64 %trdu0, [ p_desc ];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- r11-tab-param-body () -> str (cat "ld.param.u64 %trdu0, [\tp_desc\t];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- r11-space-deref-body () -> str (cat "ld.global.s32 %vr4, [ %trdu0\t];\n"))
-(def- r11-comment-ld-body () -> str
-  (cat "ld.param.u64 %trdu0, [p_desc]; // reload desc\nld.global.s32 %vr4, [%trdu0]; // deref\n"))
-(def- r11-comment-addr-body () -> str
-  (cat "mov.u64 %vrdu2, p_desc; // param address\ncvta.param.u64 %vrdu2, %vrdu2; // generic\n"
-       "ld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- r11-block-comment-body () -> str
-  (cat "ld.param.u64 %trdu0, /* nullable */ [p_desc];\nld.global.s32 %vr4, [%trdu0];\n"))
-(def- r11-two-insn-body () -> str (cat "ld.param.u64 %trdu0, [p_desc]; ld.global.s32 %vr4, [%trdu0];\n"))
-(def- r11-label-insn-body () -> str (cat "L_r11: ld.global.s32 %vr4, [%trdu0];\n"))
-
-;; The Round 11 rows (label body violations checked-accesses).
-(def- r11-rows () -> (list any)
-  (list (list "r11_space_param_bad" (r11-space-param-body) 1 1) (list "r11_tab_param_bad" (r11-tab-param-body) 1 1)
-        (list "r11_space_deref_bad" (r11-space-deref-body) 1 1) (list "r11_comment_ld_bad" (r11-comment-ld-body) 2 0)
-        (list "r11_comment_addr_bad" (r11-comment-addr-body) 2 0) (list "r11_block_comment_bad" (r11-block-comment-body) 1 0)
-        (list "r11_two_insn_bad" (r11-two-insn-body) 2 1) (list "r11_label_insn_bad" (r11-label-insn-body) 1 0)))
-
-;; The ld.param rows (label body violations checked-accesses).
+;; ld.param fixtures in test order (label body violations checked-accesses).
 (def- param-rows () -> (list any)
-  (list (list "param_b64_bad" (bad-param-b64-body) 1 1) (list "param_s64_bad" (bad-param-s64-body) 1 1)
-        (list "param_off_bad" (bad-param-off-body) 1 1) (list "param_vec_bad" (bad-param-vec-body) 1 0)
-        (list "param_compact_bad" (bad-param-compact-body) 1 1) (list "param_tab_bad" (bad-param-tab-body) 1 1)
-        (list "param_mov_bad" (bad-param-mov-body) 1 0)
-        (list "param_cvta_bad" (bad-param-cvta-body) 1 0) (list "param_mov_cvta_bad" (bad-param-mov-cvta-body) 1 0)
-        (list "param_b64_good" (good-param-b64-body) 0 1) (list "param_s64_good" (good-param-s64-body) 0 1)
-        (list "param_compact_good" (good-param-compact-body) 0 1)))
+  '(
+    ;; Every ld.param seeds taint, even vector, different scalar types and nonzero offsets.
+    ("param_b64_bad" "ld.param.b64 %trdu0, [p_desc];\nld.global.s32 %vr4, [%trdu0];\n" 1 1)
+    ("param_s64_bad" "ld.param.s64 %trds0, [p_desc];\nld.global.s32 %vr4, [%trds0];\n" 1 1)
+    ("param_off_bad" "ld.param.u64 %trdu0, [p_desc+8];\nsetp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n" 1 1)
+    ("param_vec_bad" "ld.param.v2.u32 {%vx0, %vx1}, [p_desc];\n" 1 0)
+    ;; Commas delimit operands regardless of spaces and tabs.
+    ("param_compact_bad" "ld.param.b64 %trdu0,[p_desc];\nld.global.s32 %vr4,[%trdu0];\n" 1 1)
+    ("param_tab_bad" "ld.param.b64\t%trdu0 ,\t[p_desc];\nld.global.s32\t%vr4,\t[%trdu0];\n" 1 1)
+    ;; A bare p_desc source takes the parameter's address and hides later loads, so it fails closed.
+    ("param_mov_bad" "mov.u64 %vrdu2, p_desc;\nld.param.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n" 1 0)
+    ("param_cvta_bad" "cvta.param.u64 %vrdu2, p_desc;\nld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n" 1 0)
+    ("param_mov_cvta_bad" "mov.u64 %vrdu2, p_desc;\ncvta.param.u64 %vrdu2, %vrdu2;\nld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n" 1 0)
+    ;; Unpredicated zero-offset b64 / s64 loads still make an exact copy of p_desc.
+    ("param_b64_good" "ld.param.b64 %trdu0, [p_desc];\nsetp.ne.u64 %tp1, %trdu0, 0;\n@%tp1 ld.global.s32 %vr4, [%trdu0];\n" 0 1)
+    ("param_s64_good" "ld.param.s64 %trds0, [p_desc];\nsetp.ne.s64 %tp1, %trds0, 0;\n@%tp1 ld.global.s32 %vr4, [%trds0];\n" 0 1)
+    ("param_compact_good" "ld.param.b64 %trdu0,[p_desc];\nsetp.ne.u64 %tp1,%trdu0,0;\n@%tp1 ld.global.s32 %vr4,[%trdu0];\n" 0 1)))
+
+;; Noncanonical but ptxas-valid spellings: bracket whitespace still names the same register, and odd lines fail closed.
+(def- r11-rows () -> (list any)
+  '(("r11_space_param_bad" "ld.param.u64 %trdu0, [ p_desc ];\nld.global.s32 %vr4, [%trdu0];\n" 1 1)
+    ("r11_tab_param_bad" "ld.param.u64 %trdu0, [\tp_desc\t];\nld.global.s32 %vr4, [%trdu0];\n" 1 1)
+    ("r11_space_deref_bad" "ld.global.s32 %vr4, [ %trdu0\t];\n" 1 1)
+    ("r11_comment_ld_bad" "ld.param.u64 %trdu0, [p_desc]; // reload desc\nld.global.s32 %vr4, [%trdu0]; // deref\n" 2 0)
+    ("r11_comment_addr_bad" "mov.u64 %vrdu2, p_desc; // param address\ncvta.param.u64 %vrdu2, %vrdu2; // generic\nld.u64 %trdu0, [%vrdu2];\nld.global.s32 %vr4, [%trdu0];\n" 2 0)
+    ("r11_block_comment_bad" "ld.param.u64 %trdu0, /* nullable */ [p_desc];\nld.global.s32 %vr4, [%trdu0];\n" 1 0)
+    ("r11_two_insn_bad" "ld.param.u64 %trdu0, [p_desc]; ld.global.s32 %vr4, [%trdu0];\n" 2 1)
+    ("r11_label_insn_bad" "L_r11: ld.global.s32 %vr4, [%trdu0];\n" 1 0)))
 
 ;; Positive (0 violations, 3 checked loads): loads guarded by a real `desc != 0` check, directly and through and.pred,
 ;; and the equivalent negated forms (setp.eq + @!p, not.pred + @p).
@@ -2940,54 +2885,33 @@
     (sh/exec-timeout 120 nil
       (list "build/alien-run" "--lib-dir" "lib" "ext/ml/serve/emit_serve_ptx.aln" "--emit-exports-map" (cat td "/" name ".map") f) "")))
 
-;; `n` copies of the line ln.
-(def- rep-lines ((ln str) (n i64)) -> str
-  (string-join (reverse (rep-lines-acc ln n nil)) ""))
+;; Emits one fixture form per index in [i, end), inserting the index between template parts.
+(def- indexed-forms ((parts (list str)) (i i64) (end i64) (acc (list str))) -> str
+  (if (fx>= i end) (string-join (reverse acc) "")
+    (indexed-forms parts (fx+ i 1) end (cons (string-join parts (str i)) acc))))
 
-;; Accumulates n copies of ln (newline terminated) onto acc.
-(def- rep-lines-acc ((ln str) (n i64) (acc (list str))) -> (list str)
-  (if (fx<= n 0) acc (rep-lines-acc ln (fx- n 1) (cons (cat ln "\n") acc))))
+;; Each export-shaped form is inside its own string literal.
+(def- quoted-forms ((n i64)) -> str
+  (indexed-forms '("(def- q" " () -> str \"(export-c \\\"as_x" "\\\" f () -> void)\")\n") 0 n nil))
 
-;; n export-shaped forms, each inside its OWN quoted string literal (inner quotes escaped), one definition per line.
-(def- quoted-forms ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (string-join (reverse acc) "")
-    (quoted-forms (fx+ i 1) n
-      (cons (cat "(def- q" (str i) " () -> str \"(export-c \\\"as_x" (str i) "\\\" f () -> void)\")\n") acc))))
-
-;; n export-shaped forms inside ONE multi-line quoted string literal (one per physical line), accumulated onto acc.
-(def- blob-lines ((i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) acc
-    (blob-lines (fx+ i 1) n (cons (cat "(export-c \\\"as_y" (str i) "\\\" f () -> void)\n") acc))))
-
-;; A definition whose single string value holds n export-shaped forms.
+;; One multi-line string literal holds all export-shaped forms.
 (def- quoted-blob ((n i64)) -> str
-  (cat "(def- blob () -> str \"\n" (string-join (reverse (blob-lines 0 n nil)) "") "\")\n"))
+  (cat "(def- blob () -> str \"\n" (indexed-forms '("(export-c \\\"as_y" "\\\" f () -> void)\n") 0 n nil) "\")\n"))
 
-;; n REAL export-c forms as_r<i> .. as_r<n-1> starting at index i.
-(def- real-forms ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (string-join (reverse acc) "")
-    (real-forms (fx+ i 1) n (cons (cat "(export-c \"as_r" (str i) "\" f () -> void)\n") acc))))
+;; Real export-c forms as_r<i> through as_r<end-1>.
+(def- real-forms ((i i64) (end i64)) -> str
+  (indexed-forms '("(export-c \"as_r" "\" f () -> void)\n") i end nil))
 
-;; n export-shaped lists (as_z<i>), one per line, accumulated onto acc.
-(def- datum-lines ((i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) acc
-    (datum-lines (fx+ i 1) n (cons (cat "(export-c \"as_z" (str i) "\" f () -> void)\n") acc))))
-
-;; A definition whose value is ONE quoted datum (open ... close) holding n export-shaped lists.
+;; One quoted datum (open ... close) holds all export-shaped lists.
 (def- datum-def ((open str) (close str) (n i64)) -> str
-  (cat "(def- dq () -> any " open "\n" (string-join (reverse (datum-lines 0 n nil)) "") close ")\n"))
-
-;; n export-shaped lists, each itself a directly quoted datum `'(export-c ...)` at module level.
-(def- prefixed-forms ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (string-join (reverse acc) "")
-    (prefixed-forms (fx+ i 1) n (cons (cat "'(export-c \"as_z" (str i) "\" f () -> void)\n") acc))))
+  (cat "(def- dq () -> any " open "\n" (indexed-forms '("(export-c \"as_z" "\" f () -> void)\n") 0 n nil) close ")\n"))
 
 ;; Round 7 (Sol L1): export-shaped text inside a quoted string literal, or inside ANY quoted datum ('(...), (quote ...),
 ;; quasi-quote, #(...)), is data, never an export; real top-level forms after a `;` inside a string, after a comment with
 ;; an unbalanced quote and next to such data are still found.
 (def- check-exports-datum! ((td str) (o str) (c str) (k i64)) -> i64 (!io !fs !exec)
   (let* ((alone (map-variant td (cat "dalone" (str k)) (cat "(module dm\n" (datum-def o c 48) ")\n")))
-         (mixed (map-variant td (cat "dmixed" (str k)) (cat "(module dm\n" (datum-def o c 48) (real-forms 0 48 nil) ")\n"))))
+         (mixed (map-variant td (cat "dmixed" (str k)) (cat "(module dm\n" (datum-def o c 48) (real-forms 0 48) ")\n"))))
     (check! (cat "48 export-shaped lists inside one " o " datum must fail closed: " (at alone 1)) (not (fx= (at alone 0) 0)))
     (check! (cat "0 real forms expected for the " o " datum: " (at alone 2)) (has? (at alone 2) "found 0 forms / 0 distinct"))
     (check! (cat "48 real forms next to a " o " datum holding 48 fakes must map: " (at mixed 2)) (fx= (at mixed 0) 0))
@@ -2995,15 +2919,12 @@
       (check! (cat "a " o " datum must never reach the exports map") (and (not (has? m "as_z")) (fx= (count-sub m "    as_r" 0 0) 48))))
     0))
 
-;; n REAL export-c forms as_r<i> .. as_r<n-1> whose NAME sits on the next line behind a `;` comment.
-(def- split-forms ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (string-join (reverse acc) "")
-    (split-forms (fx+ i 1) n (cons (cat "(export-c ;; the name follows\n  \"as_r" (str i) "\" f () -> void)\n") acc))))
-
-;; n export-shaped lists as_z<i>, each quoted with WHITESPACE between the quote and the list (`' (export-c ...)`).
-(def- spaced-forms ((i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (string-join (reverse acc) "")
-    (spaced-forms (fx+ i 1) n (cons (cat "' (export-c \"as_z" (str i) "\" f () -> void)\n") acc))))
+;; Runs paired quoted-datum tests in row order (opening text, closing text, file index).
+(def- check-exports-data! ((td str) (rows (list any))) -> i64 (!io !fs !exec)
+  (if (null rows) 0
+    (let ((row (car rows)))
+      (check-exports-datum! td (nth 0 row) (nth 1 row) (nth 2 row))
+      (check-exports-data! td (cdr rows)))))
 
 ;; True iff the map variant r failed closed (rc != 0) with the fragment frag in its diagnostics.
 (def- failed-with? ((r any) (frag str)) -> bool (and (not (fx= (at r 0) 0)) (has? (at r 2) frag)))
@@ -3014,23 +2935,27 @@
 ;; export-c can never change the exported set; malformed names and reader errors fail closed.
 (def- check-exports-reader! ((td str)) -> i64 (!io !fs !exec)
   (let* ((fake "' ;; a comment between the quote and the datum\n(export-c \"as_fake\" f () -> void)\n")
-         (sol (map-variant td "rd_sol" (cat "(module rs\n" (split-forms 0 48 nil) fake ")\n")))
-         (solq (map-variant td "rd_solq" (cat "(module rs\n" (real-forms 0 48 nil) ")\n'(module qm\n" (real-forms 100 105 nil) ")\n")))
-         (opus (map-variant td "rd_opus" (cat "(module om\n" (spaced-forms 0 48 nil) ")\n")))
-         (opusm (map-variant td "rd_opusm" (cat "(module om\n" (real-forms 0 48 nil) (spaced-forms 0 48 nil) ")\n")))
-         (neon (map-variant td "rd_neon" (cat "'(module fake\n" (real-forms 0 48 nil) ")\n")))
-         (neonm (map-variant td "rd_neonm" (cat "(module nm\n" (real-forms 0 48 nil) ")\n'(module fake (export-c \"as_fake\" f () -> void))\n")))
-         (qq (map-variant td "rd_qq" (cat "(module qq\n" (real-forms 0 48 nil) "`(export-c \"as_fake\" f () -> void)\n,(export-c \"as_fake2\" f () -> void)\n"
+         (real (real-forms 0 48))
+         (split (indexed-forms '("(export-c ;; the name follows\n  \"as_r" "\" f () -> void)\n") 0 48 nil))
+         (spaced (indexed-forms '("' (export-c \"as_z" "\" f () -> void)\n") 0 48 nil))
+         (bm (cat "(module bm\n" real))
+         (sol (map-variant td "rd_sol" (cat "(module rs\n" split fake ")\n")))
+         (solq (map-variant td "rd_solq" (cat "(module rs\n" real ")\n'(module qm\n" (real-forms 100 105) ")\n")))
+         (opus (map-variant td "rd_opus" (cat "(module om\n" spaced ")\n")))
+         (opusm (map-variant td "rd_opusm" (cat "(module om\n" real spaced ")\n")))
+         (neon (map-variant td "rd_neon" (cat "'(module fake\n" real ")\n")))
+         (neonm (map-variant td "rd_neonm" (cat "(module nm\n" real ")\n'(module fake (export-c \"as_fake\" f () -> void))\n")))
+         (qq (map-variant td "rd_qq" (cat "(module qq\n" real "`(export-c \"as_fake\" f () -> void)\n,(export-c \"as_fake2\" f () -> void)\n"
                                             "(quote (export-c \"as_fake3\" f () -> void))\n#(export-c \"as_fake4\")\n)\n")))
-         (bare (map-variant td "rd_bare" (real-forms 0 48 nil)))
-         (bare1 (map-variant td "rd_bare1" (cat "(module bm\n" (real-forms 0 48 nil) ")\n(export-c \"as_bare\" f () -> void)\n")))
-         (bare0 (map-variant td "rd_bare0" (cat "(export-c \"as_bare\" f () -> void)\n(module bm\n" (real-forms 0 48 nil) ")\n")))
-         (bareq (map-variant td "rd_bareq" (cat "(module bm\n" (real-forms 0 48 nil) ")\n'(export-c \"as_fakeq\" f () -> void)\n")))
-         (bad1 (map-variant td "rd_bad1" (cat "(module bm\n" (real-forms 0 48 nil) "(export-c \"bad name\" f () -> void)\n)\n")))
-         (bad2 (map-variant td "rd_bad2" (cat "(module bm\n" (real-forms 0 48 nil) "(export-c 42 f () -> void)\n)\n")))
-         (bad3 (map-variant td "rd_bad3" (cat "(module bm\n" (real-forms 0 48 nil) "(export-c \"9bad\" f () -> void)\n)\n")))
-         (bad4 (map-variant td "rd_bad4" (cat "(module bm\n" (real-forms 0 48 nil) "(export-c \"as_\\\"q\" f () -> void)\n)\n")))
-         (unb (map-variant td "rd_unb" (cat "(module um\n" (real-forms 0 48 nil)))))
+         (bare (map-variant td "rd_bare" real))
+         (bare1 (map-variant td "rd_bare1" (cat bm ")\n(export-c \"as_bare\" f () -> void)\n")))
+         (bare0 (map-variant td "rd_bare0" (cat "(export-c \"as_bare\" f () -> void)\n" bm ")\n")))
+         (bareq (map-variant td "rd_bareq" (cat bm ")\n'(export-c \"as_fakeq\" f () -> void)\n")))
+         (bad1 (map-variant td "rd_bad1" (cat bm "(export-c \"bad name\" f () -> void)\n)\n")))
+         (bad2 (map-variant td "rd_bad2" (cat bm "(export-c 42 f () -> void)\n)\n")))
+         (bad3 (map-variant td "rd_bad3" (cat bm "(export-c \"9bad\" f () -> void)\n)\n")))
+         (bad4 (map-variant td "rd_bad4" (cat bm "(export-c \"as_\\\"q\" f () -> void)\n)\n")))
+         (unb (map-variant td "rd_unb" (cat "(module um\n" real))))
     (check! (cat "48 real exports with a comment between export-c and the name, plus ONE quoted form split by a comment, must map exactly the 48 real ones: " (at sol 2))
             (fx= (at sol 0) 0))
     (let ((m (read-file (cat td "/rd_sol.map"))))
@@ -3067,13 +2992,14 @@
 ;; lines; real forms after a `;` inside a string, after a comment with an unbalanced quote, are still found.
 (def- check-exports-quoted! ((td str)) -> i64 (!io !fs !exec)
   (let* ((base (read-file "ext/ml/serve/as_host_engine.aln"))
-         (qfake (map-variant td "qfake" (cat base "\n" (quoted-forms 0 48 nil))))
-         (qonly (map-variant td "qonly" (quoted-forms 0 48 nil)))
-         (qblob (map-variant td "qblob" (quoted-blob 48)))
-         (qbase (map-variant td "qbase" (cat base "\n" (quoted-blob 48))))
+         (quoted (quoted-forms 48)) (blob (quoted-blob 48))
+         (qfake (map-variant td "qfake" (cat base "\n" quoted)))
+         (qonly (map-variant td "qonly" quoted))
+         (qblob (map-variant td "qblob" blob))
+         (qbase (map-variant td "qbase" (cat base "\n" blob)))
          (tricky (map-variant td "tricky"
                    (cat "(module tm\n(def- semi () -> str \"x ; y\") (export-c \"as_r0\" f () -> void)\n"
-                        ";; it's a \"quote (export-c \"as_ghost4\" f () -> void)\n" (real-forms 1 48 nil) ")\n"))))
+                        ";; it's a \"quote (export-c \"as_ghost4\" f () -> void)\n" (real-forms 1 48) ")\n"))))
     (check! (cat "the real engine plus 48 quoted fake export-c strings must still map: " (at qfake 2)) (fx= (at qfake 0) 0))
     (let ((m (read-file (cat td "/qfake.map"))))
       (check! "a quoted export-c string must never reach the exports map" (not (has? m "as_x")))
@@ -3087,14 +3013,11 @@
     (check! (cat "real forms after a `;` inside a string / a comment with an odd quote must be found: " (at tricky 2)) (fx= (at tricky 0) 0))
     (let ((m (read-file (cat td "/tricky.map"))))
       (check! "all 48 real forms mapped, the commented one is not" (and (fx= (count-sub m "    as_r" 0 0) 48) (not (has? m "as_ghost4")))))
-    (let ((pre (map-variant td "prefixed" (cat "(module pm\n" (prefixed-forms 0 48 nil) ")\n"))))
+    (let* ((prefixed (indexed-forms '("'(export-c \"as_z" "\" f () -> void)\n") 0 48 nil))
+           (pre (map-variant td "prefixed" (cat "(module pm\n" prefixed ")\n"))))
       (check! "48 directly quoted '(export-c ...) data at module level must fail closed" (not (fx= (at pre 0) 0)))
       (check! (cat "0 real forms expected for the quoted data: " (at pre 2)) (has? (at pre 2) "found 0 forms / 0 distinct")))
-    (check-exports-datum! td "'(" ")" 0)
-    (check-exports-datum! td "(quote (" "))" 1)
-    (check-exports-datum! td "`(" ")" 2)
-    (check-exports-datum! td "#(" ")" 3)
-    0))
+    (check-exports-data! td '(("'(" ")" 0) ("(quote (" "))" 1) ("`(" ")" 2) ("#(" ")" 3)))))
 
 ;; A fake `ptxas`: prints one `Function properties` line per `.visible .entry` of the PTX file it is given (the real
 ;; --verbose layout), all zero except the first kernel, which prints $FAKE_FIRST when set.
@@ -3140,9 +3063,9 @@
   (let* ((base (read-file "ext/ml/serve/as_host_engine.aln"))
          (live "(export-c \"as_same\" f () -> void)")
          (ok (map-variant td "commented" (cat base "\n;; (export-c \"as_ghost\" f () -> void)\n  ;; " live "\n")))
-         (c0 (map-variant td "allcomments" (rep-lines (cat ";; " live) 48)))
+         (c0 (map-variant td "allcomments" (s/repeat (cat ";; " live "\n") 48)))
          (dup (map-variant td "dupreal" (cat base "\n(module dup2\n(export-c \"as_engine_create\" f () -> void)\n)\n")))
-         (same (map-variant td "same48" (cat "(module sm\n" (rep-lines live 48) ")\n"))))
+         (same (map-variant td "same48" (cat "(module sm\n" (s/repeat (cat live "\n") 48) ")\n"))))
     (check! (cat "commented-out export-c forms must be ignored: " (at ok 2)) (fx= (at ok 0) 0))
     (let ((m (read-file (cat td "/commented.map"))))
       (check! "a commented-out export-c form must never reach the exports map" (not (has? m "as_ghost")))
@@ -3636,21 +3559,7 @@
 
     ;; 3. Emit & statically verify all 76 kernels across sm_80 (73) and sm_90a (73 C-ABI + 3 Hopper RS-WGMMA+TMA),
     ;;    and prove no emitted module loads through a nullable desc / d_shared_blks pointer under a selp.
-    (check! "gate must flag the old eager-load-under-selp shape" (fx= (car (null-load-report (bad-ptx))) 1))
-    (check! "gate must flag an eager load detouring through max.s32 before the selp" (fx= (car (null-load-report (bad-ptx-max))) 1))
-    (check! "gate must flag a load predicated on an unrelated M > 0" (fx= (car (null-load-report (bad-ptx-unrelated))) 1))
-    (check! "gate must flag both inverted null predicates" (fx= (car (null-load-report (bad-ptx-inverted))) 2))
-    (check! "gate must flag a derived-pointer null check and an or.pred-weakened check" (fx= (car (null-load-report (bad-ptx-derived))) 2))
-    (check! "gate must flag a load after a branch that skips the null check" (fx= (car (null-load-report (bad-ptx-skip))) 1))
-    (check! "gate must flag compound setp.ne.or / setp.ne.xor predicates" (fx= (car (null-load-report (bad-ptx-compound))) 2))
-    (check! "gate must flag unguarded ld.relaxed / ld.acquire / ld.volatile / generic ld / atom / red"
-            (fx= (car (null-load-report (bad-ptx-forms))) 6))
-    (check! "gate must flag a predicate redefined / a pointer tainted on a loop back edge / a testp-killed proof"
-            (fx= (car (null-load-report (bad-ptx-loop))) 3))
-    (check! "gate must flag both stale proofs of a dual-destination setp.* %p|%q (each guarded load unproven)"
-            (fx= (car (null-load-report (bad-ptx-dual))) 2))
-    (check! "gate must flag a computed brx.idx that can skip the null check (fails closed)"
-            (fx= (car (null-load-report (bad-ptx-brx))) 1))
+    (check-guard-negatives! (guard-negative-rows))
     (check-param-fixtures! td)
     (check-cfg-scaling!)
     (check! "gate must accept loads guarded by a real desc != 0 proof (3 checked loads)"

@@ -23,6 +23,8 @@
 (import ml.cuda_split_cat_fused :as scf)
 (import ml.plan_recsys_wire :as prw)
 (import ml.plan_swish_ln :as sln)
+(import ml_gpu_test_helpers :only (abs-f64))
+(import ml_gpu_numeric_helpers :only (gen-f32-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -35,10 +37,6 @@
 ;; Asserts boolean condition holds.
 (def- assert-true ((label str) (c bool)) -> bool
   (if c t (error (cat "FAIL [" label "]"))))
-
-;; Absolute f64 value.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Asserts two f64 value lists match within atol + rtol * |exp|.
 (def- assert-allclose-loop ((label str) (as (list any)) (bs (list any))
@@ -57,14 +55,6 @@
 ;; Elementwise allclose assertion.
 (def- assert-allclose ((label str) (as (list any)) (bs (list any)) (atol f64) (rtol f64)) -> bool
   (assert-allclose-loop label as bs atol rtol 0))
-
-;; Deterministic pseudo-random f32 list of length n in [-scale, scale].
-(def- gen-f32-loop ((n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0)
-    (reverse acc)
-    (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
-           (u (f64- (f64* 2.0 (f64/ (f64 (fxmod ns 10007)) 10007.0)) 1.0)))
-      (gen-f32-loop (fx- n 1) ns scale (cons (num/f32-round (f64* u scale)) acc)))))
 
 ;; Generates deterministic f32 list.
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> (list f64)

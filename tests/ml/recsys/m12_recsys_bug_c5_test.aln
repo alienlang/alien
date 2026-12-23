@@ -31,6 +31,7 @@
 (import ml.ops :as ops)
 (import ml.exec_rt :as ex)
 (import ml.recsys_sharded_4gpu :as rs4)
+(import ml_recsys_test_helpers :only (fabs launcher!))
 
 ;; Raises a tagged error unless ok holds.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -39,10 +40,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- expect-ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "C5 " label ": " (format-sexp r)))))
-
-;; Absolute value of an f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Max |a - b| / (1 + |b|) over two equal-length numeric lists (1e30 on a length mismatch or NaN).
 (def- max-rel ((a (list any)) (b (list any)) (best f64)) -> f64
@@ -492,13 +489,6 @@
                                  (append defs (append (list "-o" so src) (append extra (list "-lm"))))) "")))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
-
-;; Writes a launcher script that exports env-prefix before exec'ing rt-bin.
-(def- launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((p (sh/path-join dir name))
-         (_w (write-file p (cat "#!/bin/sh\n" env-prefix " exec " rt-bin " \"$@\"\n")))
-         (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
-    p))
 
 ;; Runs one named gate group on dev (mock / physical GPU, eager / cgraph / no-DtoDAsync daemons).
 (def- run-gates! ((which sym) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)

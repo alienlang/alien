@@ -13,56 +13,16 @@
 (import ml.tbe :as tbe)
 (import ml.tbe_rt :as tbrt)
 (import ml.recsys :as rec)
+(import ml_recsys_test_helpers :only (assert-eq assert-err-contains assert-ok cli-flag-or list-drop max-abs-diff))
+(import ml_recsys_numeric_helpers :only (assert-allclose))
 
 ;; ---------------------------------------------------------------------------
 ;; Test Helpers
 ;; ---------------------------------------------------------------------------
 
-;; Asserts that res is (ok . val) and returns val.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED in " name ": " (format-sexp res)))))
-
-;; Asserts that res is (err . msg) and contains needle.
-(def assert-err-contains (name res needle)
-  (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
-    t
-    (error (cat "EXPECTED ERR (" needle ") in " name ", got: " (format-sexp res)))))
-
 ;; Asserts cond-val is truthy.
 (def assert-true (name cond-val)
   (if cond-val t (error (cat "ASSERTION FAILED: " name))))
-
-;; Asserts expected equals actual.
-(def assert-eq (name expected actual)
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED: " name " expected=" (format-sexp expected) " actual=" (format-sexp actual)))))
-
-;; Absolute value of f64.
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Computes max absolute diff between two f64 lists.
-(def max-abs-diff (xs ys best)
-  (if (or (null xs) (null ys))
-    best
-    (let ((d (f64-abs (f64- (car xs) (car ys)))))
-      (max-abs-diff (cdr xs) (cdr ys) (if (f64> d best) d best)))))
-
-;; Asserts two f64 lists match elementwise within tol.
-(def assert-allclose (name xs ys tol)
-  (cond
-    ((and (null xs) (null ys)) t)
-    ((or (null xs) (null ys))
-     (error (cat "ASSERTION FAILED (length mismatch): " name)))
-    (t
-     (let ((diff (f64-abs (f64- (car xs) (car ys)))))
-       (if (num/f64-le diff tol)
-         (assert-allclose name (cdr xs) (cdr ys) tol)
-         (error (cat "ASSERTION FAILED (allclose): " name " exp=" (str (car xs))
-                     " act=" (str (car ys)) " diff=" (str diff) " tol=" (str tol))))))))
 
 ;; Asserts two f64 lists are bit-for-bit identical (zero diff, exact equality).
 (def assert-exact-list (name xs ys)
@@ -74,13 +34,6 @@
      (assert-exact-list name (cdr xs) (cdr ys)))
     (t
      (error (cat "ASSERTION FAILED (bit-exact): " name " exp=" (str (car xs)) " act=" (str (car ys)))))))
-
-;; Parses a CLI flag value (--key value) or returns default-val.
-(def cli-flag-or (argv key default-val)
-  (cond
-    ((or (null argv) (null (cdr argv))) default-val)
-    ((equal (car argv) key) (car (cdr argv)))
-    (t (cli-flag-or (cdr argv) key default-val))))
 
 ;; Generates a deterministic f64 list of length n in [-1.2, 1.2].
 (def make-det-f64 (i n seed acc)
@@ -97,10 +50,6 @@
 ;; Returns first n elements of xs.
 (def list-take (n xs)
   (if (or (fx<= n 0) (null xs)) '() (cons (car xs) (list-take (fx- n 1) (cdr xs)))))
-
-;; Drops first n elements of xs.
-(def list-drop (n xs)
-  (if (or (fx<= n 0) (null xs)) xs (list-drop (fx- n 1) (cdr xs))))
 
 ;; Generates skewed Zipf-like indices across B bags for one table with vocab V, reserving
 ;; the last 4 rows [V-4, V) as guaranteed inactive rows.

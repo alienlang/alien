@@ -17,6 +17,8 @@
 (import ml.cuda_node_tree :as nt)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_test_helpers :only (count-sub cuda-masked-p gen-f32 lcg))
+(import ml_recsys_try_helpers :only (fails-p))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -26,22 +28,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m22_cuda_node_tree_test " label ": " (format-sexp r)))))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
-;; Generates n deterministic f32 values in (-scale, scale).
-(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
 
 ;; Generates binary inverted dropout mask {0.0, 2.0} of length n.
 (def- fill-mask! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
@@ -61,15 +47,6 @@
 
 (def- to-f64 ((src f32-vec)) -> f64-vec
   (to-f64! (f64-vec-make (len src) 0.0) src 0 (len src)))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 ;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
 (def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
@@ -656,10 +633,6 @@
               (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:5 s:u32:4 s:f32:0x3f800000")))
   (print "[PASS] Gate 2c: live 719 trap guards verified (route-fwd, route-bwd-s1, feat-gate, scale-bias)")
   t)
-
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
 
 (def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
   (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))

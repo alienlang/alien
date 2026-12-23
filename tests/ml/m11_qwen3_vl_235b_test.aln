@@ -29,41 +29,12 @@
 (import ml.qwen3_tp8 :as q8)
 (import ml.qwen3_vl_serve :as vlm)
 (import ml.qwen3_vl_235b_tp8 :as v8)
+(import ml_root_test_helpers :only (check collect! consensus emit f32-strs int-strs member-p ms-since must opt req-int spawn!))
+(import ml_root_runtime_helpers :only (check-no-leaks gpu-count))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Unwraps an (ok . v) reply or raises with its label.
-(def- must ((label str) (r (pair sym any))) -> any
-  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
-
-;; Stops the test at the first violated invariant.
-(def- check ((label str) (passed bool)) -> bool
-  (if passed t (error (cat "FAILED: " label))))
-
-;; Value after `key`, or `fallback`.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond ((null args) fallback)
-        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-        (t (opt (cdr args) key fallback))))
-
-;; Strict integer in [lo, hi].
-(def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
-  (let ((n (s/parse-int-strict v)))
-    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
-
-;; Decimal strings of xs.
-(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
-
-;; Lanes [0, i] of v as decimals.
-(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
-  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
-
-;; True when x is an element of xs.
-(def- member-p ((x i64) (xs (list i64))) -> bool
-  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; Absolute value.
 (def- fabs1 ((x f64)) -> f64
@@ -77,22 +48,6 @@
 ;; Max |v[i]| over [i, n).
 (def- amax ((v f32-vec) (i i64) (n i64) (best f64)) -> f64
   (if (fx>= i n) best (amax v (fx+ i 1) n (let ((a (fabs1 (f32-vec-ref v i)))) (if (f64> a best) a best)))))
-
-;; Milliseconds since t0.
-(def- ms-since ((t0 i64)) -> i64 !io
-  (fx/ (fx- (sys-time-ns) t0) 1000000))
-
-;; Writes `text` to dir/name (0600).
-(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
-  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
-
-;; Zero live handles, blobs and graphs.
-(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
-  (let ((info (must "info" (rt/rt-info sess))))
-    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
-                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
-           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
-                (equal (get-or info "live_graphs" "") "0")))))
 
 ;; Fills v[i..n) with f(i) bytes.
 (def- fill-u8 ((v !u8-vec) (i i64) (n i64) (f (fn (i64) i64))) -> !u8-vec
@@ -355,37 +310,6 @@
     (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
     (print (cat "RANK " (str rank) " M11_VL235_RANK_PASS handles=0 blobs=0 graphs=0"))
     0))
-
-;; Spawns the 8 ranks.
-(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
-  (if (fx= rank 8)
-    (reverse out)
-    (spawn! args port dir (fx+ rank 1)
-            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
-                                            "--dir" dir) args)) out))))
-
-;; Relays a worker's output and returns its exit status.
-(def- relay! ((p i64)) -> i64 (!io !exec)
-  (let ((line (proc-read-line p)))
-    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
-
-;; Waits for every worker; t iff all exited 0.
-(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
-  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
-
-;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
-(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
-  (cond ((fx>= r 8) t)
-        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
-         (consensus dir prefix suffix (fx+ r 1)))
-        (t nil)))
-
-;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
-(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
-  (if (fx>= d 8)
-    8
-    (let ((r (rt/rt-start-device runtime "cuda" d)))
-      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
 
 ;; Coordinator: GPU check, the 1-GPU reference, the 8 ranks, cross-rank checks.
 (def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)

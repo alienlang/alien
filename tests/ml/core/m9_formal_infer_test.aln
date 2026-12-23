@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.kv_pager :as kp)
+(import ml_core_test_helpers :only (assert-eq lean-env-pairs))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and test harness utilities
@@ -16,13 +17,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert structural equality of expected and actual, raising a formatted error otherwise.
-(def assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Assert result pair res is ('ok . val) and return val.
 (def assert-ok ((name str) (res (pair sym any))) -> any
@@ -121,14 +115,6 @@
   (if (or (fx<= n 0) (null xs))
     xs
     (drop-n (cdr xs) (fx- n 1))))
-
-;; Build env pairs adding $HOME/.local/bin and ./build to PATH for Lean 4 verification.
-(def lean-env-pairs () -> (list (pair str str)) !exec
-  (let* ((home (sh/getenv-or "HOME" "/tmp"))
-         (local-bin (sh/path-join home ".local/bin"))
-         (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
-         (new-path (cat local-bin ":build:" cur-path)))
-    (list (cons "PATH" new-path))))
 
 ;; Parse the last non-empty JSON object line from tool stdout.
 (def- find-last-json-line ((lines (list str))) -> str

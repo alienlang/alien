@@ -21,6 +21,8 @@
 (import ml.cuda_ple :as cp)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_test_helpers :only (count-sub find-ptxas lcg param-refs))
+(import ml_recsys_try_helpers :only (fails-p))
 
 (def- check ((label str) (pass bool)) -> bool
   (if pass t (error (cat "m23_cuda_ple_test: " label))))
@@ -28,12 +30,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m23_cuda_ple_test " label ": " (format-sexp r)))))
-
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 (def- my-sqrt ((x f64)) -> f64
   (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
@@ -183,10 +179,6 @@
            (clean (if (fx< idx 0) ln (sub ln 0 idx))))
       (strip-comments (cdr lines) (cons clean acc)))))
 
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 (def- test-gate1-pure! () -> bool (!fs !try)
   (let* ((src (read-file "lib/ml/cuda_ple.aln"))
          (code (strip-comments (s/split-lines src) nil))
@@ -244,14 +236,6 @@
         t)
       (check-ple-ptx-guards (cdr ks)))))
 
-(def- find-ptxas () -> str (!fs !exec !try)
-  (let ((p0 (sh/which "ptxas")))
-    (cond
-      ((and (not (null p0)) (fx> (len p0) 0)) p0)
-      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      (t ""))))
-
 (def- check-ptxas-one! ((ptxas str) (arch str) (k cp/PleKSpec) (dir str)) -> bool (!fs !exec !try)
   (let* ((nm (cp/plekspec-name k))
          (ptx-p (sh/path-join dir (cat nm "_" arch ".ptx")))
@@ -288,9 +272,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2 & Gate 3: Live CUDA FP64 parity, A/B/A CUDA-Graph replay, 719 trap
 ;; ---------------------------------------------------------------------------
-
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 (def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
   (let ((hf (ok "up-f32" (rt/rt-upload-f32 sess v))))

@@ -17,18 +17,10 @@
 (import ml.simt_sim :as sim)
 (import ml.ptx_interp :as pi)
 (import ml.cuda_recsys_cross :as rc)
-
-(def- unwrap ((lbl str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
-
-(def- assert-true ((msg str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+(import ml_recsys_test_helpers :only (assert-true fill-det-loop param-refs unwrap))
 
 (def- assert-err ((msg str) (r any)) -> bool
   (if (and (pairp r) (eq (car r) 'err)) t (error (cat "ASSERT_ERR_FAIL: " msg " got " (format-sexp r)))))
-
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 (def- str-contains ((hay str) (needle str)) -> bool
   (fx>= (s/index-of hay needle) 0))
@@ -754,12 +746,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Deterministic Data & FP64 CPU Reference Oracles
 ;; ---------------------------------------------------------------------------
-
-(def- fill-det-loop ((out !f64-vec) (i i64) (n i64) (salt i64) (scale f64)) -> f64-vec
-  (if (fx>= i n) out
-    (let* ((h (fxmod (fx+ (fx* (fx+ i 1) 2654435761) (fx* salt 1013904223)) 1000003))
-           (v (f64* scale (f64- (f64/ (f64 h) 500001.5) 1.0))))
-      (fill-det-loop (f64-vec-set out i v) (fx+ i 1) n salt scale))))
 
 (def- mk-det-f64 ((n i64) (salt i64) (scale f64)) -> f64-vec
   (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-det-loop v 0 n salt scale)))

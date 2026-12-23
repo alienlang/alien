@@ -11,34 +11,19 @@
 (import ml.gpu_verify :as gv)
 (import ml.simt_sim :as sim)
 (import ml.kernels :as kern)
+(import ml_gpu_test_helpers :only (assert-err assert-ok assert-true div-ceil-pos get-out-buf json-f64-vec-to-list-loop))
+(import ml_gpu_gir_helpers :only (parse-and-verify))
+(import ml_gpu_numeric_helpers :only (allclose-loop json-u32-vec-to-f32-list-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and fixture decoding helpers
 ;; ---------------------------------------------------------------------------
-
-;; Assert that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Assert that result pair res is (ok . val) and return val.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; Assert that result pair res is (err . msg) and return msg.
-(def assert-err (name res)
-  (if (and (pairp res) (eq (car res) 'err))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
 
 ;; Assert that result pair res is (err . msg) and msg contains expected-substr, returning msg.
 (def assert-err-substr (name res expected-substr)
@@ -48,64 +33,18 @@
       (error (cat "ASSERTION FAILED in " name ": expected err containing \""
                   expected-substr "\", got " (format-sexp msg))))))
 
-;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
-(def parse-and-verify (name ast)
-  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
-         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
-    k1))
-
-;; Compute positive integer ceiling division ceil(a / b) for grid dimension calculation.
-(def div-ceil-pos (a b)
-  (fx/ (fx+ a (fx- b 1)) b))
-
-;; Convert a JSON vector of u32 bit patterns into a list of f32-rounded f64 values.
-(def json-u32-vec-to-f32-list-loop (v i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (json-u32-vec-to-f32-list-loop v (fx+ i 1) n (cons (bc/bits-to-f32 (at v i)) acc))))
-
 ;; Decode a JSON array of IEEE-754 f32 u32 bit integers into a list of f64 values.
 (def json-u32-vec-to-f32-list (v)
   (json-u32-vec-to-f32-list-loop v 0 (len v) nil))
-
-;; Convert a JSON vector of numbers into a list of f64 values.
-(def json-f64-vec-to-list-loop (v i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((raw (at v i))
-           (fv (if (f64p raw) raw (f64 raw))))
-      (json-f64-vec-to-list-loop v (fx+ i 1) n (cons fv acc)))))
 
 ;; Decode a JSON array of floats or integers into a list of f64 values.
 (def json-f64-vec-to-list (v)
   (json-f64-vec-to-list-loop v 0 (len v) nil))
 
-;; Walk expected and actual f64 lists in lockstep, asserting |a - e| <= atol + rtol * |e| at each index.
-(def allclose-loop (name exp-xs act-xs i rtol atol)
-  (if (null exp-xs)
-    t
-    (let* ((e (car exp-xs))
-           (a (car act-xs))
-           (diff (num/f64-abs (f64- a e)))
-           (tol (f64+ atol (f64* rtol (num/f64-abs e)))))
-      (if (and (num/f64-finite-p e) (num/f64-finite-p a) (num/f64-le diff tol))
-        (allclose-loop name (cdr exp-xs) (cdr act-xs) (fx+ i 1) rtol atol)
-        (error (cat "ALLCLOSE FAILED in " name " at idx " (str i)
-                    ": expected=" (f64->str e)
-                    " actual=" (f64->str a)
-                    " diff=" (f64->str diff)
-                    " tol=" (f64->str tol)))))))
-
 ;; Assert that two f64 lists have equal length and satisfy elementwise allclose tolerances.
 (def assert-allclose (name exp-xs act-xs rtol atol)
   (assert-eq (cat name " len") (len exp-xs) (len act-xs))
   (allclose-loop name exp-xs act-xs 0 rtol atol))
-
-;; Extract a named output buffer from sim-launch's out-bufs-map, failing if missing.
-(def get-out-buf (name out-map param-name)
-  (let ((b (map-get-or out-map param-name nil)))
-    (assert-true (cat name " has out buf " param-name) (not (null b)))
-    b))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. All 7 M1a reference kernels x all 21 golden cases in m1_golden.json

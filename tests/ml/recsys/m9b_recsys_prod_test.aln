@@ -23,6 +23,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.fuse_rt :as frt)
 (import ml.dist :as dist)
+(import ml_recsys_test_helpers :only (f64-abs zip-map))
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -38,9 +39,6 @@
 
 (def to-f64 (v)
   (if (f64p v) v (f64 v)))
-
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 (def assert-allclose-loop (label xs ys rtol atol idx)
   (cond
@@ -90,9 +88,6 @@
 
 (def map-vals (m ks)
   (if (null ks) nil (cons (get m (car ks)) (map-vals m (cdr ks)))))
-
-(def zip-map (ks vs acc)
-  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
 (def upload-map! (sess m ks) (!io !fs !fs-ro !net !try)
   (if (null ks)

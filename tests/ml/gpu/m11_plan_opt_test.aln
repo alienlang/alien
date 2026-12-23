@@ -19,6 +19,7 @@
 (import ml.plan_opt_rt :as popt)
 (import ml.recsys :as rec)
 (import ml.recsys_models :as rm)
+(import ml_gpu_test_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -41,10 +42,6 @@
   (if cond-val
     t
     (error (cat "FAIL [" label "]"))))
-
-;; Returns absolute f64 value.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Asserts two f64 lists are elementwise close within (atol + rtol * |b|).
 (def- assert-allclose-loop ((label str) (as (list any)) (bs (list any))

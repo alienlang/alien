@@ -20,14 +20,11 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml_llm_test_helpers :only (find-alien find-alien-run has? parse-dec-at ptxas-has-arch?))
 
 ;; Fails the test immediately with msg when cond-val is nil.
 (def- check! ((msg str) (cond-val bool)) -> bool !io
   (if cond-val t (error (cat "FAIL: " msg))))
-
-;; Returns true iff sub-s occurs inside text.
-(def- has? ((text str) (sub-s str)) -> bool
-  (fx>= (string-find text sub-s 0) 0))
 
 ;; Verifies every kernel name in names appears as a .visible .entry in ptx.
 (def- check-entries ((ptx str) (names (list str))) -> bool !io
@@ -62,17 +59,6 @@
           "ae_vit_add_pos_qwen3vl_bf16" "ae_vit_add_pos_fixed_bf16" "ae_vit_qkv_rope_pad_bf16"
           "ae_vit_attn_unpad_bf16" "ae_vit_map_cross_attn_bf16"))
   t)
-
-;; Parses decimal integer starting at idx in text (returns -1 if none).
-(def- parse-dec-at ((text str) (idx i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= idx n)
-    (if seen acc -1)
-    (let ((ch (byte text idx)))
-      (cond
-        ((and (fx>= ch 48) (fx<= ch 57))
-         (parse-dec-at text (fx+ idx 1) n (fx+ (fx* acc 10) (fx- ch 48)) t))
-        (seen acc)
-        (t -1)))))
 
 ;; Walks backward from idx while preceding byte is an ASCII digit.
 (def- scan-back-digits ((line str) (i i64)) -> i64
@@ -121,19 +107,6 @@
 ;; Iterates verify-ptxas-arch across arches.
 (def- verify-ptxas-arches ((ptxas str) (ptx-p str) (dir str) (arches (list str))) -> bool (!io !exec !try)
   (if (null arches) t (progn (verify-ptxas-arch ptxas ptx-p dir (car arches)) (verify-ptxas-arches ptxas ptx-p dir (cdr arches)))))
-
-;; Independent minimal probe PTX; fails closed on unexpected probe failures.
-(def- ptxas-has-arch? ((ptxas str) (dir str) (arch str)) -> bool (!io !fs !exec !try)
-  (let* ((probe-p (sh/path-join dir "probe_arch.ptx"))
-         (cub (sh/path-join dir (cat "probe_" arch ".cubin"))))
-    (write-file probe-p ".version 7.0\n.target sm_80\n.address_size 64\n")
-    (let* ((r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) probe-p "-o" cub) nil))
-           (rc (at r 0))
-           (msg (cat (at r 1) "\n" (at r 2))))
-      (cond
-        ((fx= rc 0) t)
-        ((or (has? msg "is not defined for option 'gpu-name'") (has? msg "Unsupported .target")) nil)
-        (t (error (cat "ptxas probe failed unexpectedly on " arch " (rc=" (str rc) "): " msg)))))))
 
 ;; Audits optional newer architectures, skipping only on explicit unsupported-target diagnostics.
 (def- verify-opt-ptxas-arches ((ptxas str) (ptx-p str) (dir str) (arches (list str)) (acc i64)) -> i64 (!io !fs !exec !try)
@@ -416,18 +389,6 @@
     (let* ((nl (string-find out "\n" pos)) (end (if (fx< nl 0) n nl)) (ln (sub out pos end))
            (is-t (has? ln " T ")) (is-ok (has? ln " T ae_")))
       (count-nm-syms out (if (fx< nl 0) n (fx+ nl 1)) n (if is-t (fx+ tot 1) tot) (if is-ok (fx+ ok 1) ok)))))
-
-;; Locates host alien compiler binary.
-(def- find-alien () -> str (!io !fs-ro !exec !try)
-  (let* ((raw (sh/getenv-or "ALIEN" "build/alien"))
-         (cand (if (and (fx> (len raw) 0) (equal (sub raw 0 1) "/")) raw (sh/path-join (sh/cwd) raw))))
-    (if (sh/file-p cand) cand (or (sh/which "alien") ""))))
-
-;; Locates host alien-run interpreter binary.
-(def- find-alien-run () -> str (!io !fs-ro !exec !try)
-  (let* ((raw (sh/getenv-or "ALIEN_RUN" "build/alien-run"))
-         (cand (if (and (fx> (len raw) 0) (equal (sub raw 0 1) "/")) raw (sh/path-join (sh/cwd) raw))))
-    (if (sh/file-p cand) cand (or (sh/which "alien-run") "alien-run"))))
 
 ;; Locates ptxas binary.
 (def- find-ptxas () -> str (!io !fs-ro !exec !try)

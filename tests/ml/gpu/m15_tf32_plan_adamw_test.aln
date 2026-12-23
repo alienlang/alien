@@ -17,20 +17,11 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
 (import ml.cuda_optim :as copt)
-
-;; Unwraps (ok . val) or raises a labeled failure error.
-(def- ok! ((name str) (res (pair sym any))) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAIL " name ": " (format-sexp res)))))
+(import ml_gpu_test_helpers :only (abs-f64 ok!))
 
 ;; Asserts a boolean predicate with a diagnostic label.
 (def- check! ((name str) (cond bool)) -> bool
   (if cond t (error (cat "FAIL " name))))
-
-;; Absolute value of an f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; True iff x is finite (neither NaN nor +/-Inf).
 (def- finite-p ((x f64)) -> bool

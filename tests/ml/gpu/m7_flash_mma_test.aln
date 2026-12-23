@@ -17,78 +17,19 @@
 (import ml.runtime :as rt)
 (import ml.flash_attn :as fa)
 (import ml.kernels :as kern)
+(import ml_gpu_test_helpers :only (assert-contains assert-ok assert-true get-out-buf list-to-pvec pvec-fill-n pvec-to-list-all run-nvdisasm-one))
+(import ml_gpu_gir_helpers :only (parse-and-verify))
+(import ml_gpu_ptx_helpers :only (emit-pair-spec))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and collection helpers
 ;; ---------------------------------------------------------------------------
-
-;; Assert that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Assert that result pair res is (ok . val) and return val.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; Assert that haystack string contains needle substring.
-(def assert-contains (name haystack needle)
-  (if (and (stringp haystack) (strx/contains haystack needle))
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
-
-;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
-(def parse-and-verify (name ast)
-  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
-         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
-    k1))
-
-;; Emit PTX for target ('sm_80 or 'sm_90), verify header directives and ptx-parse, and return the PTX string.
-(def emit-and-check-ptx (name k target)
-  (let* ((ptx (assert-ok (cat name " emit-ptx " (str target)) (pe/emit-ptx k target)))
-         (ver-str (if (eq target 'sm_80) ".version 7.0" ".version 7.8"))
-         (tgt-str (if (eq target 'sm_80) ".target sm_80" ".target sm_90")))
-    (assert-contains (cat name " header version") ptx ver-str)
-    (assert-contains (cat name " header target") ptx tgt-str)
-    (assert-ok (cat name " ptx-parse " (str target)) (pi/ptx-parse ptx))
-    ptx))
-
-;; Emit PTX for both sm_80 and sm_90, verify headers and ptx-parse, and return a (ident ptx-80 ptx-90) spec.
-(def emit-pair-spec (name k)
-  (let* ((p80 (emit-and-check-ptx name k 'sm_80))
-         (p90 (emit-and-check-ptx name k 'sm_90)))
-    (list (pe/ptx-ident name) p80 p90)))
-
-;; Fill a persistent vector with n copies of val.
-(def pvec-fill-n (n val pv)
-  (if (fx<= n 0)
-    pv
-    (pvec-fill-n (fx- n 1) val (pvec-push pv val))))
-
-;; Convert a list into a persistent vector.
-(def list-to-pvec (xs pv)
-  (if (null xs)
-    pv
-    (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
-
-;; Convert a persistent vector into a list in index order.
-(def pvec-to-list-rev (pv i acc)
-  (if (fx< i 0)
-    acc
-    (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-;; Convert a persistent vector to a list.
-(def pvec-to-list-all (pv)
-  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
 
 ;; Map function f over list xs in order.
 (def map-list-loop (f xs acc)
@@ -200,12 +141,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. BF16 / F16 conversion ops: bit-exact ptx_interp == simt_sim == bin_codec
 ;; ---------------------------------------------------------------------------
-
-;; Extract a named output buffer from a launch out-bufs-map, failing if missing.
-(def get-out-buf (name out-map param-name)
-  (let ((b (map-get-or out-map param-name nil)))
-    (assert-true (cat name " has out buf " param-name) (not (null b)))
-    b))
 
 ;; Build a test kernel exercising all 4 BF16/F16 conversion ops in parallel.
 (def cvt-bf16-f16-kernel ()
@@ -659,16 +594,6 @@
            (m1 (put acc-map (cat ident "_sm_80") c80))
            (m2 (put m1 (cat ident "_sm_90") c90)))
       (run-ptxas-loop ptxas-bin tmpdir (cdr specs) m2))))
-
-;; Disassemble one cubin with nvdisasm, asserting rc == 0 and returning SASS stdout.
-(def run-nvdisasm-one (nvdisasm-bin name cubin-path) !exec
-  (let* ((res (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
-         (rc (at res 0))
-         (out-s (at res 1))
-         (err-s (at res 2)))
-    (if (not (fx= rc 0))
-      (error (cat "nvdisasm FAILED for " name " (rc=" (str rc) "):\n" out-s "\n" err-s))
-      out-s)))
 
 ;; Run ptxas on all specs (sm_80 & sm_90, 0 spills) and nvdisasm SASS check for HMMA + LDGSTS.
 (def test-ptxas-and-nvdisasm (tmpdir specs) (!io !fs !fs-ro !exec)

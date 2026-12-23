@@ -31,6 +31,7 @@
 (import ml.data :as mdata)
 (import ml.recsys_serve :as rs)
 (import ml.runtime_build :as rb)
+(import ml_recsys_test_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -52,10 +53,6 @@
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts an exact integer or f64 JSON value to f64.
 (def- json-num-f64 ((v any)) -> f64
