@@ -1,0 +1,1251 @@
+;;; tests/ml/cpu/m49_bigo_fixes_test.aln -- Wave 10D regression & deterministic parity tests for all 5 lib/ml Big-O fixes:
+;;;   1. ml.llama3_scheduler: target-generate!, spec-generate!, prefill-one! multi-chunk, large stop-ids (O(T + S))
+;;;   2. ml.llama3_70b_spec (pad-to, sp-loop!, real SpecDraft draft-catch-up!) & ml.llama3_70b_tp4 (pad-zero, min-fixnum)
+;;;   3. ml.alien_quant (splora-fwd-all!/bwd-all!, mismatched layer-count fail-closed) & ml.ep8_moe_train (fwd/bwd & fail-closed)
+;;;   4. ml.plan_sparse_batch (linear split-lines/tlist passes, multi-chunk, 10k-wave parity)
+;;;   5. ml.alien_quant (aqcalibstats-* lockstep scans across emit-aq-layers!, compress-layers-sp24!, awq, w8a8, nvfp4/mxfp4/w4)
+
+(import str :as s)
+(import sh :as sh)
+(import common_util :as _cu)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3s)
+(import ml.qwen3_serve :as q3)
+(import ml.llama3_scheduler :as sv)
+(import ml.llama3_70b_spec :as sp)
+(import ml.llama3_70b_tp4 :as tp4)
+(import ml.plan_sparse_batch :as psb)
+(import ml.alien_quant :as aq)
+(import ml.ep8_moe_train :as ep8)
+
+;; Fails with a labeled error if cond-val is false.
+(def- check! ((label str) (cond-val bool)) -> bool !io
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Verifies that xa-try result tr raised an error.
+(def- check-err! ((label str) (tr any)) -> bool !io
+  (check! label (not (eq (at tr 0) 'ok))))
+
+;; Verifies that xa-try result tr raised an error whose string equals exact-s.
+(def- check-err-eq! ((label str) (tr any) (exact-s str)) -> bool !io
+  (check! label (and (not (eq (at tr 0) 'ok)) (equal (str (at tr 1)) exact-s))))
+
+;; Queries the mock daemon's exact non-meta RPC counter without incrementing it.
+(def- rpc-count! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((rr (rt/rt-raw-rpc sess "V1 999 COUNT_RPCS"))
+         (toks (s/split-ws (cdr rr))))
+    (s/parse-int-strict (nth 2 toks))))
+
+;; Verifies thunk raises an error while sending literally ZERO RPCs to the mock daemon.
+(def- check-err-zero-rpcs! ((label str) (sess rt/RtSession) (thunk (fn () any (!io !fs !fs-ro !net !try))))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c0 (rpc-count! sess))
+         (tr (xa-try thunk))
+         (c1 (rpc-count! sess)))
+    (check! (cat label " [err & 0 RPCs]") (and (not (eq (at tr 0) 'ok)) (fx= c0 c1)))))
+
+;; Verifies thunk returns (err . msg) containing sub-s while sending literally ZERO RPCs to the mock daemon.
+(def- check-err-msg-zero-rpcs! ((label str) (sess rt/RtSession) (sub-s str)
+                                (thunk (fn () (pair sym any) (!io !fs !fs-ro !net !try))))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c0 (rpc-count! sess))
+         (r (funcall thunk))
+         (c1 (rpc-count! sess)))
+    (check! (cat label " [err & 0 RPCs]")
+            (and (eq (car r) 'err) (fx>= (s/index-of (str (cdr r)) sub-s) 0) (fx= c0 c1)))))
+
+;; Repeats v n times in O(n).
+(def- rep-i64 ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i64 v (fx- n 1) (cons v acc))))
+
+;; Builds i64 range [lo .. hi) in O(hi - lo).
+(def- range-i64 ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (range-i64 (fx+ lo 1) hi (cons lo acc))))
+
+;; Builds a lowercase zero-hex string of nbytes bytes (2*nbytes '0' chars) in O(nbytes).
+(def- zero-hex-go ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (zero-hex-go (fx- n 1) (cons "00" acc))))
+
+;; Encodes a single nibble 0..15 as lowercase hex.
+(def- hex-nib ((v i64)) -> str
+  (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+;; Encodes one byte 0..255 as two lowercase hex chars.
+(def- hex-byte ((b i64)) -> str
+  (cat (hex-nib (fxand (fxshr b 4) 15)) (hex-nib (fxand b 15))))
+
+;; Encodes a 32-bit signed integer as 8 lowercase little-endian hex chars.
+(def- i32-to-le-hex ((v i64)) -> str
+  (cat (cat (hex-byte (fxand v 255)) (hex-byte (fxand (fxshr v 8) 255)))
+       (cat (hex-byte (fxand (fxshr v 16) 255)) (hex-byte (fxand (fxshr v 24) 255)))))
+
+;; Decodes one hex char into 0..15.
+(def- hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t (fx- c 55))))
+
+;; Decodes 2 hex chars at offset i into a byte 0..255.
+(def- hex-byte-at ((h str) (i i64)) -> i64
+  (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1)))))
+
+;; Decodes 8 little-endian hex chars into a signed 32-bit integer.
+(def- le-hex-to-i32 ((h str)) -> i64
+  (let* ((u (fx+ (hex-byte-at h 0)
+                 (fx+ (fxshl (hex-byte-at h 2) 8)
+                      (fx+ (fxshl (hex-byte-at h 4) 16) (fxshl (hex-byte-at h 6) 24))))))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Parses comma-separated i64 tokens into a list.
+(def- parse-csv-go ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-csv-go (cdr xs) (cons (s/parse-int-strict (car xs)) acc))))
+
+;; Joins i64 values with commas.
+(def- csv-i64-go ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ",") (csv-i64-go (cdr xs) (cons (str (car xs)) acc))))
+
+;; Byte size per element for mock daemon ALLOC/FILL/UPLOAD_INLINE tracking.
+(def- dt-bytes ((dt str)) -> i64
+  (cond
+    ((or (equal dt "f64") (equal dt "i64") (equal dt "u64")) 8)
+    ((or (equal dt "f32") (equal dt "i32") (equal dt "u32")) 4)
+    ((or (equal dt "f16") (equal dt "bf16")) 2)
+    (t 1)))
+
+;; Dispatches one mock RPC line by handler kind symbol (serializable across actor heaps).
+(def- dispatch-mock ((kind sym) (rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (cond
+    ((eq kind 'target-gen) (target-gen-handler rid verb toks st))
+    ((eq kind 'spec-gen) (spec-gen-handler rid verb toks st))
+    ((eq kind 'pad) (pad-handler rid verb toks st))
+    ((eq kind 'draft-spec) (draft-spec-handler rid verb toks st))
+    (t (gen-handler rid verb toks st))))
+
+;; Accepts one client connection on lfd and serves V1 RPC lines until EOF, sending final state to parent.
+(def- mock-accept-and-serve ((lfd i64) (kind sym) (st any) (parent pid)) -> i64 (!io !net !actors !try)
+  (let ((sfd (unix-accept lfd)))
+    (mock-serve-loop sfd kind st parent)))
+
+;; Runs body-fn against an in-process pure-Alien Unix-socket mock RtSession actor and returns (body-res . final-state).
+(def- with-mock-rt! ((tag str) (init-st any) (kind sym)
+                     (body-fn (fn (rt/RtSession) any (!io !fs !fs-ro !net !try))))
+  -> (pair any any) (!io !fs !fs-ro !net !exec !actors !try)
+  (sh/with-temp-dir tag
+    (lambda ((tdir str)) -> (pair any any)
+      (let* ((spath (sh/path-join tdir "rt.sock"))
+             (helper (sh/path-join tdir "ready.sh"))
+             (_w (write-file helper (cat "#!/bin/sh\nprintf 'READY %s %s cpu\\n' '" spath "' '" tdir "'\nexec cat >/dev/null\n")))
+             (_ch (sh/exec-cmd (list "chmod" "+x" helper) ""))
+             (lfd (unix-listen spath))
+             (parent (self))
+             (_srv (spawn mock-accept-and-serve (list lfd kind init-st parent)))
+             (rs (rt/rt-start helper "cpu")))
+        (if (not (eq (car rs) 'ok))
+          (progn
+            (xa-try (lambda () (unix-close lfd)))
+            (error (cat "mock rt-start failed: " (str (cdr rs)))))
+          (let* ((sess (cdr rs))
+                 (tr (xa-try (lambda () (funcall body-fn sess)))))
+            (xa-try (lambda () (rt/rt-stop sess)))
+            (let ((final-st (recv)))
+              (xa-try (lambda () (unix-close lfd)))
+              (if (not (eq (at tr 0) 'ok))
+                (error (str (at tr 1)))
+                (cons (at tr 1) final-st)))))))))
+
+;; Mock RtSession actor loop: reads V1 lines until EOF, invokes handler, replies, and sends final state to parent.
+(def- mock-serve-loop ((sfd i64) (kind sym) (st any) (parent pid)) -> i64 (!io !net !actors !try)
+  (let ((rl (xa-try (lambda () (unix-read-line-bounded sfd 262144 5000)))))
+    (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)) (fx= (len (at rl 1)) 0))
+      (progn
+        (xa-try (lambda () (unix-close sfd)))
+        (send parent st)
+        0)
+      (let* ((line (s/rstrip-nl (at rl 1)))
+             (toks (s/split-ws line)))
+        (if (fx< (length toks) 3)
+          (progn
+            (unix-write-bounded sfd "ERR 0 bad_frame\n" 5000)
+            (mock-serve-loop sfd kind st parent))
+          (let* ((rid (nth 1 toks))
+                 (verb (nth 2 toks))
+                 (res (dispatch-mock kind rid verb toks st)))
+            (unix-write-bounded sfd (car res) 5000)
+            (mock-serve-loop sfd kind (cdr res) parent)))))))
+
+;; Generic mock state: (map 'next-id 10 'rpc-cnt 0 'sizes (map) 'log nil 'want (map ...)).
+(def- mk-gen-state ((want (list str))) -> any
+  (map 'next-id 10 'rpc-cnt 0 'sizes (map) 'log nil 'want (verb-set want (map))))
+
+;; Builds a lookup set of verbs whose full token lists should be recorded.
+(def- verb-set ((vs (list str)) (m any)) -> any
+  (if (null vs) m (verb-set (cdr vs) (put m (car vs) t))))
+
+;; Default mock handler for ALLOC, FILL, UPLOAD_INLINE, DOWNLOAD_INLINE, INFO, OPTIM_*, EP8T_*, and recorded verbs.
+(def- gen-handler ((rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (if (equal verb "COUNT_RPCS")
+    (cons (cat "OK " rid " " (str (get st 'rpc-cnt)) "\n") st)
+    (let* ((st0 (put st 'rpc-cnt (fx+ (get st 'rpc-cnt) 1)))
+           (st1 (if (has (get st0 'want) verb) (put st0 'log (cons toks (get st0 'log))) st0))
+           (nid (get st1 'next-id)))
+      (cond
+        ((or (equal verb "ALLOC") (equal verb "FILL") (equal verb "UPLOAD_INLINE"))
+         (let* ((dt (nth 3 toks))
+                (n (s/parse-int-strict (nth 4 toks)))
+                (nb (if (fx> n 0) (fx* n (dt-bytes dt)) 4))
+                (st2 (put (put st1 'next-id (fx+ nid 1)) 'sizes (put (get st1 'sizes) nid nb))))
+           (cons (cat "OK " rid " " (str nid) "\n") st2)))
+        ((or (equal verb "OPTIM_LIST_NEW") (equal verb "OPTIM_STATE_NEW"))
+         (cons (cat "OK " rid " " (str nid) "\n") (put st1 'next-id (fx+ nid 1))))
+        ((equal verb "OPTIM_PACK_LIST")
+         (cons (cat "OK " rid " 1 16 16 64\n") st1))
+        ((equal verb "OPTIM_STATE_READ")
+         (cons (cat "OK " rid " 0.5 1.0 0.001 1 0 0 0 0\n") st1))
+        ((equal verb "DOWNLOAD_INLINE")
+         (let* ((h (s/parse-int-strict (nth 3 toks)))
+                (nb (map-get-or (get st1 'sizes) h 4)))
+           (cons (cat "OK " rid " INLINE " (str nb) " " (zero-hex-go nb nil) "\n") st1)))
+        ((equal verb "SHM_INIT")
+         (cons (cat "ERR " rid " shm_disabled\n") st1))
+        ((equal verb "INFO")
+         (cons (cat "OK " rid " vram_total=42949672960 vram_free=32212254720 active_handles=0"
+                    " active_blobs=0 live_graphs=0 active_events=0 active_optim_lists=0\n") st1))
+        ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP"))
+         (cons (cat "OK " rid " 0\n") st1))
+        ((equal verb "EP8T_MOE_EP_FWD")
+         (cons (cat "OK " rid " 1\n") st1))
+        (t (cons (cat "OK " rid "\n") st1))))))
+
+;; ---------------------------------------------------------------------------
+;; Cluster 1: ml.llama3_scheduler (target-generate!, spec-generate!, prefill-one!, stop-index)
+;; ---------------------------------------------------------------------------
+
+;; Builds a mock scheduler engine map suitable for target-generate! and spec-generate!.
+(def- mk-mock-sv-engine ((ns i64) (tmax i64)) -> any
+  (map 'max-seqs ns 'tmax tmax 'rmax tmax 'mbps 16 'nblocks (fx* ns 16)
+       'bt 100 'temp 101 'topp 102 'seeds 103 'meta 104 'tok 105 'err 106
+       'buckets (list 1 2 4 8 16 32 64 128 256)
+       'graphs (map 1 1 2 1 4 1 8 1 16 1 32 1 64 1 128 1 256 1)
+       'lgraphs (map) 'grammar nil 'lora nil 'cfg (map 'vocab 64)))
+
+;; Extracts active segment metadata from a target-generate! SV_SET_I32 meta image.
+(def- extract-meta-segs ((img (list i64)) (tmax i64) (rmax i64) (ns i64) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i ns)
+    (reverse acc)
+    (let* ((sb (fx+ tmax rmax))
+           (sn (nth (fx+ sb (fx+ (fx* 2 ns) i)) img)))
+      (if (fx<= sn 0)
+        (extract-meta-segs img tmax rmax ns (fx+ i 1) acc)
+        (let* ((row (nth (fx+ sb i) img))
+               (pos0 (nth (fx+ sb (fx+ ns i)) img))
+               (tok0 (nth (fx+ sb (fx+ (fx* 3 ns) i)) img))
+               (last-tk (nth (fx+ tok0 (fx- sn 1)) img)))
+          (extract-meta-segs img tmax rmax ns (fx+ i 1) (cons (list row pos0 sn last-tk) acc)))))))
+
+;; Computes deterministic next tokens from active segments for target-generate! mock daemon.
+(def- next-toks-for-segs ((segs (list any)) (stop-map any) (stop-tok i64) (acc (list i64))) -> (list i64)
+  (if (null segs)
+    (reverse acc)
+    (let* ((sg (car segs)) (row (nth 0 sg)) (pos0 (nth 1 sg)) (sn (nth 2 sg))
+           (next-pos (fx+ pos0 sn))
+           (stop-at (map-get-or stop-map row -1))
+           (nt (if (fx= next-pos stop-at) stop-tok (fx+ (fx* row 1000) next-pos))))
+      (next-toks-for-segs (cdr segs) stop-map stop-tok (cons nt acc)))))
+
+;; Mock handler for target-generate! verifying every step's (row, pos0, sn, last-tok) and returning deterministic tokens.
+(def- target-gen-handler ((rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (cond
+    ((equal verb "SHM_INIT") (cons (cat "ERR " rid " shm_disabled\n") st))
+    ((equal verb "INFO") (cons (cat "OK " rid " vram_total=42949672960 vram_free=32212254720\n") st))
+    ((and (equal verb "SV_SET_I32") (equal (nth 3 toks) "104"))
+     (let* ((img (parse-csv-go (s/split-char (nth 4 toks) ",") nil))
+            (segs (extract-meta-segs img (get st 'tmax) (get st 'tmax) (get st 'ns) 0 nil))
+            (nexts (next-toks-for-segs segs (get st 'stop-at) (get st 'stop-tok) nil))
+            (st1 (put st 'pending nexts))
+            (st2 (if (get st 'record) (put st1 'seg-log (cons segs (get st1 'seg-log))) st1)))
+       (cons (cat "OK " rid "\n") st2)))
+    ((and (equal verb "SV_GET_I32") (equal (nth 3 toks) "106"))
+     (cons (cat "OK " rid " 0\n") st))
+    ((and (equal verb "SV_GET_I32") (equal (nth 3 toks) "105"))
+     (cons (cat "OK " rid " " (csv-i64-go (get st 'pending) nil) "\n") st))
+    (t (cons (cat "OK " rid "\n") st))))
+
+;; Runs one target-generate! test case via mock RtSession with configurable tmax and stop-tok.
+(def- run-target-gen-case! ((prompts (list any)) (max-new i64) (stop (list i64)) (stop-at any)
+                            (stop-tok i64) (tmax i64) (record bool))
+  -> (pair any any) (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((ns (if (fx> (length prompts) 1) (length prompts) 1))
+         (eng (mk-mock-sv-engine ns tmax))
+         (st0 (map 'ns ns 'tmax tmax 'stop-at stop-at 'stop-tok stop-tok 'pending nil 'record record 'seg-log nil)))
+    (with-mock-rt! "w10d_tg" st0 'target-gen
+      (lambda ((sess rt/RtSession)) -> any
+        (sv/target-generate! sess eng prompts max-new 512 0.0 1.0 7 stop)))))
+
+;; Flattens a speculative round table ((row0-toks) ...) + counts into SV_GET_I32 wire payload.
+(def- pack-spec-round ((rows (list (list i64))) (w i64) (vals (list i64)) (cnts (list i64))) -> str
+  (if (null rows)
+    (csv-i64-go (append (reverse vals) (reverse cnts)) nil)
+    (let* ((r (car rows)) (n (length r)) (pad (rep-i64 0 (fx- w n) nil)))
+      (pack-spec-round (cdr rows) w (_cu/rev-onto pad (_cu/rev-onto r vals)) (cons n cnts)))))
+
+;; Mock handler for spec-generate! replaying scripted round emissions and recording deactivations.
+(def- spec-gen-handler ((rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (cond
+    ((equal verb "SHM_INIT") (cons (cat "ERR " rid " shm_disabled\n") st))
+    ((equal verb "INFO") (cons (cat "OK " rid " vram_total=42949672960 vram_free=32212254720\n") st))
+    ((and (equal verb "SV_GET_I32") (equal (nth 3 toks) "205"))
+     (let* ((rounds (get st 'rounds))
+            (cur (car rounds))
+            (payload (pack-spec-round cur (get st 'w) nil nil)))
+       (cons (cat "OK " rid " " payload "\n") (put st 'rounds (cdr rounds)))))
+    ((and (equal verb "SV_SET_I32") (s/starts-with (nth 3 toks) "206"))
+     (cons (cat "OK " rid "\n") (put st 'deact (cons (nth 3 toks) (get st 'deact)))))
+    (t (cons (cat "OK " rid "\n") st))))
+
+;; Verifies Cluster 1: target-generate!, spec-generate!, prefill-one! multi-chunk, and large stop-ids (O(T + S)).
+(def- test-cluster1-scheduler! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  ;; Edge cases: max-new=0, max-new=1, immediate stop at first token.
+  (let* ((r0 (car (run-target-gen-case! (list '(10 20)) 0 '(99) (map) 99 64 t)))
+         (r1 (car (run-target-gen-case! (list '(10 20)) 1 '(99) (map) 99 64 t)))
+         (rs (car (run-target-gen-case! (list '(10 20)) 8 '(99) (map 0 2) 99 64 t))))
+    (check! "target-generate! max-new=0 returns empty seq" (equal (nth 0 r0) (list nil)))
+    (check! "target-generate! max-new=1 returns only first token" (equal (nth 0 r1) (list '(2))))
+    (check! "target-generate! immediate stop token stops at len 1" (equal (nth 0 rs) (list '(99)))))
+  ;; Mixed batch B=4 with 4-entry inline stop list.
+  (let* ((pr (run-target-gen-case! (list '(1 2) '(3 4 5) '(6) '(7 8)) 8 '(96 97 98 99) (map 0 2 1 5 2 5) 99 64 t))
+         (outs (nth 0 (car pr)))
+         (slogs (reverse (get (cdr pr) 'seg-log))))
+    (check! "target-generate! mixed B=4 row0 exact" (equal (nth 0 outs) '(99)))
+    (check! "target-generate! mixed B=4 row1 exact" (equal (nth 1 outs) '(1003 1004 99)))
+    (check! "target-generate! mixed B=4 row2 exact" (equal (nth 2 outs) '(2001 2002 2003 2004 99)))
+    (check! "target-generate! mixed B=4 row3 exact"
+            (equal (nth 3 outs) '(3002 3003 3004 3005 3006 3007 3008 3009)))
+    (check! "target-generate! final step schedules only unfinished row3 with exact pos and last-tok"
+            (equal (nth (fx- (length slogs) 1) slogs) (list (list 3 8 1 3008)))))
+  ;; prefill-one! multi-chunk recursion: prompt len 13 with tmax=4 -> 4 chunks of sizes 4, 4, 4, 1 at pos 0, 4, 8, 12.
+  (let* ((p13 (range-i64 1 14 nil))
+         (pmc (run-target-gen-case! (list p13) 3 '(99) (map) 99 4 t))
+         (mouts (nth 0 (car pmc)))
+         (mlogs (reverse (get (cdr pmc) 'seg-log))))
+    (check! "prefill-one! multi-chunk chunk 0 is (row=0 pos=0 len=4 last=4)" (equal (nth 0 mlogs) (list '(0 0 4 4))))
+    (check! "prefill-one! multi-chunk chunk 1 is (row=0 pos=4 len=4 last=8)" (equal (nth 1 mlogs) (list '(0 4 4 8))))
+    (check! "prefill-one! multi-chunk chunk 2 is (row=0 pos=8 len=4 last=12)" (equal (nth 2 mlogs) (list '(0 8 4 12))))
+    (check! "prefill-one! multi-chunk chunk 3 is (row=0 pos=12 len=1 last=13)" (equal (nth 3 mlogs) (list '(0 12 1 13))))
+    (check! "prefill-one! multi-chunk decode follows at pos 13, 14 with exact tokens"
+            (and (equal (nth 4 mlogs) (list '(0 13 1 13)))
+                 (equal (nth 5 mlogs) (list '(0 14 1 14)))
+                 (equal mouts (list '(13 14 15))))))
+  ;; Large stop-ids (S=256 hitting stop-index HAMT map) on BOTH target-generate! and spec-generate!.
+  (let* ((stop256 (range-i64 50000 50256 nil))
+         (stop5 '(50001 50002 50003 50004 50255))
+         (rt256 (car (run-target-gen-case! (list '(1 2) '(3 4)) 20 stop256 (map 0 6) 50255 64 nil)))
+         (rt5 (car (run-target-gen-case! (list '(1 2)) 20 stop5 (map 0 5) 50255 64 nil)))
+         (sp-map (map 'B 3 'K 3 'gid 1 'out 205 'active 206 'outs (list '(10) '(50255) '(30))))
+         (rounds (list (list '(11 12 50255 13) nil '(31 32))
+                       (list nil nil '(33 34 35))))
+         (sr (with-mock-rt! "w10d_sp" (map 'w 5 'rounds rounds 'deact nil) 'spec-gen
+               (lambda ((sess rt/RtSession)) -> any (sv/spec-generate! sess sp-map 5 stop256))))
+         (res (car sr))
+         (deacts (reverse (get (cdr sr) 'deact))))
+    (check! "target-generate! stop-ids=256 stops row0 at 50255 and runs row1 to max-new=20"
+            (and (equal (nth 0 (nth 0 rt256)) '(2 3 4 5 50255))
+                 (fx= (length (nth 1 (nth 0 rt256))) 20)))
+    (check! "target-generate! stop-ids=5 boundary stops at 50255"
+            (equal (nth 0 (nth 0 rt5)) '(2 3 4 50255)))
+    (check! "spec-generate! stop-ids=256 row0 truncates at 50255" (equal (nth 0 (nth 0 res)) '(10 11 12 50255)))
+    (check! "spec-generate! stop-ids=256 row1 already stopped stays len 1" (equal (nth 1 (nth 0 res)) '(50255)))
+    (check! "spec-generate! stop-ids=256 row2 truncates at max-new=5" (equal (nth 2 (nth 0 res)) '(30 31 32 33 34)))
+    (check! "spec-generate! exact rounds=2 accepted=6 proposed=9"
+            (and (fx= (nth 1 res) 2) (fx= (nth 2 res) 6) (fx= (nth 3 res) 9)))
+    (check! "spec-generate! deactivates row0 after round1 and row2 after round2"
+            (equal deacts (list "206" "206+2"))))
+  ;; spec-generate! max-new=0 edge case (0 rounds) and deterministic B=8 T=160 parity.
+  (let* ((sp0 (map 'B 2 'K 2 'gid 1 'out 205 'active 206 'outs (list '(5) '(6))))
+         (sr0 (with-mock-rt! "w10d_sp0" (map 'w 4 'rounds nil 'deact nil) 'spec-gen
+                (lambda ((sess rt/RtSession)) -> any (sv/spec-generate! sess sp0 0 nil))))
+         (p8 (list '(1) '(2) '(3) '(4) '(5) '(6) '(7) '(8)))
+         (r-lg (car (run-target-gen-case! p8 160 nil (map) 99 64 nil))))
+    (check! "spec-generate! max-new=0 runs 0 rounds"
+            (and (equal (nth 0 (car sr0)) (list nil nil)) (fx= (nth 1 (car sr0)) 0)))
+    (check! "target-generate! B=8 T=160 exact len & last tok"
+            (and (fx= (length (nth 7 (nth 0 r-lg))) 160)
+                 (fx= (nth 159 (nth 7 (nth 0 r-lg))) 7160))))
+  (test-sched-absorb-and-fifo!)
+  (print "[PASS] Cluster 1: ml.llama3_scheduler target-generate!, spec-generate!, prefill-one!, stop-ids, absorb, FIFO")
+  t)
+
+;; Extracts request ids from scheduler 'done list ((id . toks) ...) in completion order.
+(def- done-ids-order ((ds (list any)) (acc (list any))) -> (list any)
+  (if (null ds) acc (done-ids-order (cdr ds) (cons (car (car ds)) acc))))
+
+;; Verifies scheduler multi-chunk absorb pending-nodes cursor (O(P)) and interleaved arrivals/waiting FIFO parity.
+(def- test-sched-absorb-and-fifo! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((eng (put (mk-mock-sv-engine 1 64) 'max-ctx 256))
+         (st0 (map 'ns 1 'tmax 64 'stop-at (map) 'stop-tok 99 'pending nil 'record nil 'seg-log nil)))
+    (car (with-mock-rt! "w10d_sched_af" st0 'target-gen
+           (lambda ((sess rt/RtSession)) -> any
+             ;; 1. Multi-chunk absorb: 48-token prompt (3 blocks) with chunk=8, budget=8 -> 6 chunks advance pend-idx 0..3.
+             (let* ((p48 (range-i64 1 49 nil))
+                    (s0 (sv/sched-submit (sv/sched-new eng (map 'budget 8 'chunk 8 'prefix-cache t))
+                                         (list 0 p48 2 0 0.0 1.0 1)))
+                    (s1 (sv/sched-step! sess s0))
+                    (sq1 (get (sv/sched-get s1 'seqs) 0))
+                    (s2 (sv/sched-step! sess s1))
+                    (sq2 (get (sv/sched-get s2 'seqs) 0))
+                    (s4 (sv/sched-step! sess (sv/sched-step! sess s2)))
+                    (sq4 (get (sv/sched-get s4 'seqs) 0))
+                    (s6 (sv/sched-step! sess (sv/sched-step! sess s4)))
+                    (sq6 (get (sv/sched-get s6 'seqs) 0))
+                    (s7 (sv/sched-run! sess s6 10))
+                    ;; Submit second request with same 48-token prefix: must hit all 32 cached prefix tokens (2 blocks) or 48!
+                    (s8 (sv/sched-run! sess (sv/sched-submit s7 (list 1 (append p48 '(49)) 1 0 0.0 1.0 2)) 10)))
+               (check! "absorb chunk 1 (ncomp=8): pend-idx=0, nodes-ready=nil"
+                       (and (fx= (get sq1 'ncomp) 8) (fx= (get sq1 'pend-idx) 0) (not (get sq1 'nodes-ready))))
+               (check! "absorb chunk 2 (ncomp=16): node 0 ready, pend-idx=1"
+                       (and (fx= (get sq2 'ncomp) 16) (fx= (get sq2 'pend-idx) 1) (not (get sq2 'nodes-ready))))
+               (check! "absorb chunk 4 (ncomp=32): nodes 0..1 ready, pend-idx=2"
+                       (and (fx= (get sq4 'ncomp) 32) (fx= (get sq4 'pend-idx) 2) (not (get sq4 'nodes-ready))))
+               (check! "absorb chunk 6 (ncomp=48): all 3 nodes ready, pend-nodes=nil"
+                       (and (fx= (get sq6 'ncomp) 48) (get sq6 'nodes-ready) (null (get sq6 'pend-nodes))))
+               (check! "absorb second request with same 48-tok prefix hits all 48 cached tokens with 0 leaks"
+                       (and (sv/sched-idle-p s8) (fx= (sv/sched-get s8 'hit-tokens) 48)
+                            (car (sv/sched-leak-check s8)))))
+             ;; 2. Interleaved multi-submit + step + waiting-back abort FIFO order parity.
+             (let* ((q0 (sv/sched-new eng (map 'budget 64 'chunk 64 'prefix-cache nil)))
+                    (q1 (sv/sched-submit (sv/sched-submit (sv/sched-submit q0 (list 0 '(1 2) 2 0 0.0 1.0 1))
+                                                          (list 1 '(3 4) 1 0 0.0 1.0 2))
+                                         (list 2 '(5 6) 1 1 0.0 1.0 3)))
+                    (_c0 (check! "arrivals FIFO before step 0 is '(0 1 2)" (equal (sv/sched-get q1 'arrivals) '(0 1 2))))
+                    (q2 (sv/sched-step! sess q1))
+                    (_c1 (check! "after step 0: waiting='(1), arrivals='(2)"
+                                 (and (equal (sv/sched-get q2 'waiting) '(1)) (equal (sv/sched-get q2 'arrivals) '(2)))))
+                    (q3 (sv/sched-submit (sv/sched-submit q2 (list 3 '(7 8) 1 1 0.0 1.0 4))
+                                         (list 4 '(9 10) 1 2 0.0 1.0 5)))
+                    (_c2 (check! "interleaved arrivals FIFO is '(2 3 4)" (equal (sv/sched-get q3 'arrivals) '(2 3 4))))
+                    (q4 (sv/sched-step! sess q3))
+                    (_c3 (check! "after step 1: waiting FIFO is '(1 2 3), arrivals='(4)"
+                                 (and (equal (sv/sched-get q4 'waiting) '(1 2 3)) (equal (sv/sched-get q4 'arrivals) '(4)))))
+                    (q5 (sv/sched-abort q4 3))
+                    (_c4 (check! "aborting id 3 inside waiting-back leaves waiting='(1 2)"
+                                 (equal (sv/sched-get q5 'waiting) '(1 2))))
+                    (qf (sv/sched-run! sess q5 32)))
+               (check! "interleaved FIFO completes exact order '(0 1 2 4) with idle & 0 leaks"
+                       (and (sv/sched-idle-p qf)
+                            (equal (done-ids-order (sv/sched-get qf 'done) nil) '(0 1 2 4))
+                            (car (sv/sched-leak-check qf)))))
+             ;; 3. sched-release-all! exact 'aborted order parity, retire clears 'pend-nodes, and O(N) drain (N=500,1000,2000).
+             (test-sched-release-and-drain! sess eng)
+             t)))))
+
+;; Submits n queued requests [i0..i0+n-1] (max-new=2 so step 0 leaves admitted req running) with arrival step arr-step.
+(def- submit-bulk ((s any) (i i64) (n i64) (arr-step i64)) -> any
+  (if (fx>= i n) s (submit-bulk (sv/sched-submit s (list i '(1 2) 2 arr-step 0.0 1.0 1)) (fx+ i 1) n arr-step)))
+
+;; Verifies sched-release-all! exact 'aborted order, retire 'pend-nodes clearing, and O(N) bulk release at N=500,1000,2000.
+(def- test-sched-release-and-drain! ((sess rt/RtSession) (eng any)) -> bool (!io !fs-ro !net !try)
+  ;; Pure arrivals (10 20 30): base aborted order is (30 20 10).
+  (let* ((a0 (sv/sched-submit (sv/sched-submit (sv/sched-submit (sv/sched-new eng (map)) (list 10 '(1 2) 1 5 0.0 1.0 1))
+                                               (list 20 '(1 2) 1 5 0.0 1.0 2))
+                              (list 30 '(1 2) 1 5 0.0 1.0 3)))
+         (ar (sv/sched-release-all! a0)))
+    (check! "sched-release-all! arrivals (10 20 30) -> exact aborted '(30 20 10)"
+            (and (equal (sv/sched-get ar 'aborted) '(30 20 10))
+                 (sv/sched-idle-p ar) (car (sv/sched-leak-check ar)))))
+  ;; Mixed running (0) + waiting (1) + waiting-back (2 3) + arrivals (10 20 30): exact '(30 20 10 3 2 1 0), pend-nodes nil.
+  (let* ((p32 (range-i64 1 33 nil))
+         (m0 (sv/sched-submit (sv/sched-submit (sv/sched-new eng (map 'budget 8 'chunk 8 'prefix-cache t))
+                                               (list 0 p32 2 0 0.0 1.0 1))
+                              (list 1 '(3 4) 1 0 0.0 1.0 2)))
+         (m1 (sv/sched-step! sess m0))
+         (m2 (sv/sched-submit (sv/sched-submit (sv/sched-submit (sv/sched-submit
+                                                                  (sv/sched-submit m1 (list 2 '(5 6) 1 1 0.0 1.0 3))
+                                                                  (list 3 '(5 7) 1 1 0.0 1.0 7))
+                                                                (list 10 '(7 8) 1 5 0.0 1.0 4))
+                                               (list 20 '(9 10) 1 5 0.0 1.0 5))
+                              (list 30 '(11 12) 1 5 0.0 1.0 6)))
+         (m3 (sv/sched-step! sess m2))
+         (mr (sv/sched-release-all! m3))
+         (sq0 (get (sv/sched-get mr 'seqs) 0)))
+    (check! "sched-release-all! mixed running+waiting+waiting-back(2,3)+arrivals -> exact '(30 20 10 3 2 1 0)"
+            (and (equal (sv/sched-get mr 'aborted) '(30 20 10 3 2 1 0))
+                 (null (get sq0 'pend-nodes)) (null (get sq0 'nodes))
+                 (sv/sched-idle-p mr) (car (sv/sched-leak-check mr)))))
+  ;; Bulk O(N) submit + activate + release-all at N = 500, 1000, 2000.
+  (let* ((r500 (sv/sched-release-all! (sv/sched-step! sess (submit-bulk (sv/sched-new eng (map 'budget 8 'chunk 8)) 0 500 0))))
+         (r1k (sv/sched-release-all! (sv/sched-step! sess (submit-bulk (sv/sched-new eng (map 'budget 8 'chunk 8)) 0 1000 0))))
+         (r2k (sv/sched-release-all! (submit-bulk (sv/sched-new eng (map)) 0 2000 5))))
+    (check! "O(N) bulk release N=500,1000,2000 exact counts, head=N-1, idle & 0 leaks"
+            (and (fx= (length (sv/sched-get r500 'aborted)) 500) (fx= (car (sv/sched-get r500 'aborted)) 499)
+                 (fx= (length (sv/sched-get r1k 'aborted)) 1000) (fx= (car (sv/sched-get r1k 'aborted)) 999)
+                 (fx= (length (sv/sched-get r2k 'aborted)) 2000) (fx= (car (sv/sched-get r2k 'aborted)) 1999)
+                 (sv/sched-idle-p r500) (sv/sched-idle-p r1k) (sv/sched-idle-p r2k)
+                 (car (sv/sched-leak-check r500)) (car (sv/sched-leak-check r1k)) (car (sv/sched-leak-check r2k)))))
+  ;; Opus M1 twin: sched-new with 5-element improper stop tail does not crash on indexing and falls back to exact scan.
+  (let* ((imp-stop (as-any (cons 101 (cons 102 (cons 103 (cons 104 (cons 105 106)))))))
+         (si-sched (sv/sched-new eng (map 'stop imp-stop))))
+    (check! "sched-new with 5-el improper stop tail preserves stop list without crash"
+            (and (equal (sv/sched-get si-sched 'stop) imp-stop)
+                 (not (mapp (sv/sched-get si-sched 'stop-idx))))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Cluster 2: ml.llama3_70b_spec (pad-to/sp-loop!/draft-catch-up!) & ml.llama3_70b_tp4 (pad-zero)
+;; ---------------------------------------------------------------------------
+
+;; Builds deterministic target verify outputs g_0..g_{r-1} for LLAMA3_SPEC mock.
+(def- spec-out-toks ((p i64) (i i64) (r i64) (stop-pos i64) (acc (list str))) -> (list str)
+  (if (fx>= i r)
+    (reverse acc)
+    (let ((g (if (fx= (fx+ p i) stop-pos) 999 (fx+ 100 (fx+ p i)))))
+      (spec-out-toks p (fx+ i 1) r stop-pos (cons (str g) acc)))))
+
+;; Drops first n elements of a string list.
+(def- drop-str ((xs (list str)) (n i64)) -> (list str)
+  (if (or (fx<= n 0) (null xs)) xs (drop-str (cdr xs) (fx- n 1))))
+
+;; Mock handler for LLAMA3_SPEC, LLAMA3_RESET, and LLAMA3_SPEC_FILL verifying exact wire padding.
+(def- pad-handler ((rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (cond
+    ((equal verb "SHM_INIT") (cons (cat "ERR " rid " shm_disabled\n") st))
+    ((equal verb "INFO") (cons (cat "OK " rid " vram_total=42949672960 vram_free=32212254720\n") st))
+    ((equal verb "LLAMA3_SPEC")
+     (let* ((p (s/parse-int-strict (nth 3 toks)))
+            (sent (drop-str toks 4))
+            (r (length sent))
+            (outs (spec-out-toks p 0 r (get st 'stop-pos) nil))
+            (st1 (put st 'spec-log (cons sent (get st 'spec-log)))))
+       (cons (cat "OK " rid " 15 " (str p) " " (string-join sent " ") " " (string-join outs " ") "\n") st1)))
+    ((equal verb "LLAMA3_RESET")
+     (let ((sent (drop-str toks 4)))
+       (if (null sent)
+         (cons (cat "ERR " rid " empty_reset\n") st)
+         (cons (cat "OK " rid "\n") (put st 'reset-log (cons sent (get st 'reset-log)))))))
+    ((equal verb "LLAMA3_SPEC_FILL")
+     (let* ((pos (s/parse-int-strict (nth 4 toks)))
+            (valid (s/parse-int-strict (nth 3 toks)))
+            (sent (drop-str toks 5))
+            (st1 (put st 'fill-log (cons sent (get st 'fill-log)))))
+       (cons (cat "OK " rid " 12 " (str pos) " " (str (fx+ 500 (fx+ pos valid))) "\n") st1)))
+    (t (cons (cat "OK " rid "\n") st))))
+
+;; Mock handler supporting both sp-open-draft! (L3Model/L3Engine) and sp-generate! with real SpecDraft catch-up trace.
+(def- draft-spec-handler ((rid str) (verb str) (toks (list str)) (st any)) -> (pair str any)
+  (let ((nid (get st 'next-id)))
+    (cond
+      ((equal verb "SHM_INIT") (cons (cat "ERR " rid " shm_disabled\n") st))
+      ((equal verb "INFO")
+       (cons (cat "OK " rid " vram_total=42949672960 vram_free=32212254720 active_handles=0"
+                  " active_blobs=0 live_graphs=0 active_events=0 active_optim_lists=0\n") st))
+      ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP")) (cons (cat "OK " rid " 0\n") st))
+      ((equal verb "L3_PLAN") (cons (cat "OK " rid " 1 0\n") st))
+      ((equal verb "SAFETENSORS_OPEN") (cons (cat "OK " rid " 1 10 1024 128\n") st))
+      ((equal verb "SAFETENSORS_INFO") (cons (cat "OK " rid " 0 bf16 2 64x128 16384 0\n") st))
+      ((or (equal verb "SAFETENSORS_LOAD") (equal verb "CGRAPH_END"))
+       (cons (cat "OK " rid " " (str nid) "\n") (put st 'next-id (fx+ nid 1))))
+      ((or (equal verb "ALLOC") (equal verb "FILL"))
+       (let* ((dt (nth 3 toks)) (n (s/parse-int-strict (nth 4 toks)))
+              (nb (if (fx> n 0) (fx* n (dt-bytes dt)) 4))
+              (st1 (put (put st 'next-id (fx+ nid 1)) 'sizes (put (get st 'sizes) nid nb))))
+         (cons (cat "OK " rid " " (str nid) "\n") st1)))
+      ((equal verb "UPLOAD_INLINE")
+       (let* ((dt (nth 3 toks)) (n (s/parse-int-strict (nth 4 toks)))
+              (nb (fx* n (dt-bytes dt)))
+              (v0 (if (and (equal dt "i32") (fx>= n 1) (fx>= (length toks) 6) (fx>= (len (nth 5 toks)) 8))
+                    (le-hex-to-i32 (sub (nth 5 toks) 0 8)) 0))
+              (st1 (put (put (put st 'next-id (fx+ nid 1)) 'sizes (put (get st 'sizes) nid nb))
+                        'vals (put (get st 'vals) nid v0))))
+         (cons (cat "OK " rid " " (str nid) "\n") st1)))
+      ((equal verb "COPY_INTO")
+       (let* ((src (s/parse-int-strict (nth 3 toks))) (dst (s/parse-int-strict (nth 4 toks)))
+              (v (map-get-or (get st 'vals) src 0))
+              (sz (map-get-or (get st 'sizes) dst 0))
+              (st1 (put st 'vals (put (get st 'vals) dst v)))
+              (st2 (if (fx= sz 4) (put st1 'copy-log (cons (cons dst v) (get st1 'copy-log))) st1)))
+         (cons (cat "OK " rid "\n") st2)))
+      ((equal verb "CGRAPH_RUN")
+       (let* ((dq (get st 'draft-out))
+              (tok-v (if (pairp dq) (car dq) 777))
+              (dq2 (if (pairp dq) (cdr dq) nil))
+              (st1 (put (put st 'draft-out dq2) 'cur-draft tok-v)))
+         (cons (cat "OK " rid "\n") st1)))
+      ((equal verb "DOWNLOAD_INLINE")
+       (let* ((h (s/parse-int-strict (nth 3 toks)))
+              (nb (map-get-or (get st 'sizes) h 4)))
+         (if (fx= nb 4)
+           (cons (cat "OK " rid " INLINE 4 " (i32-to-le-hex (get st 'cur-draft)) "\n") st)
+           (cons (cat "OK " rid " INLINE " (str nb) " " (zero-hex-go nb nil) "\n") st))))
+      ((equal verb "LLAMA3_SPEC")
+       (let* ((p (s/parse-int-strict (nth 3 toks)))
+              (sent (drop-str toks 4))
+              (r (length sent))
+              (outs (spec-out-toks p 0 r -1 nil))
+              (st1 (put st 'spec-log (cons sent (get st 'spec-log)))))
+         (cons (cat "OK " rid " 15 " (str p) " " (string-join sent " ") " " (string-join outs " ") "\n") st1)))
+      (t (cons (cat "OK " rid "\n") st)))))
+
+;; Finds the first handle in clog distinct from skip-h.
+(def- first-other-h ((clog (list (pair i64 i64))) (skip-h i64)) -> i64
+  (cond
+    ((null clog) -1)
+    ((not (fx= (car (car clog)) skip-h)) (car (car clog)))
+    (t (first-other-h (cdr clog) skip-h))))
+
+;; Extracts ordered (ctx . tok) pairs from 4-byte COPY_INTO log (first two distinct handles are ctx-h and tok-h).
+(def- extract-ctx-tok-pairs ((clog (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null clog) nil
+    (let* ((ctx-h (car (car clog))) (tok-h (first-other-h (cdr clog) ctx-h)))
+      (extract-ctx-tok-go clog ctx-h tok-h -999 nil))))
+
+;; Accumulates (ctx . tok) pairs matching ctx-h / tok-h handles.
+(def- extract-ctx-tok-go ((clog (list (pair i64 i64))) (ctx-h i64) (tok-h i64) (cur-ctx i64)
+                          (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null clog)
+    (reverse acc)
+    (let* ((e (car clog)) (h (car e)) (v (cdr e)))
+      (cond
+        ((fx= h ctx-h) (extract-ctx-tok-go (cdr clog) ctx-h tok-h v acc))
+        ((fx= h tok-h) (extract-ctx-tok-go (cdr clog) ctx-h tok-h cur-ctx (cons (cons cur-ctx v) acc)))
+        (t (extract-ctx-tok-go (cdr clog) ctx-h tok-h cur-ctx acc))))))
+
+;; Checks that list of decimal strings matches prefix followed by k copies of fill-s.
+(def- check-padded-strs ((xs (list str)) (prefix (list str)) (fill-s str) (k i64)) -> bool
+  (cond
+    ((pairp prefix)
+     (and (pairp xs) (equal (car xs) (car prefix)) (check-padded-strs (cdr xs) (cdr prefix) fill-s k)))
+    ((fx> k 0)
+     (and (pairp xs) (equal (car xs) fill-s) (check-padded-strs (cdr xs) nil fill-s (fx- k 1))))
+    (t (null xs))))
+
+;; Verifies real non-nil SpecDraft draft-catch-up! (full-accept n=k, partial-accept n<k, and r=1/k=0 branch).
+(def- test-cluster2-real-draft-catchup! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (sh/with-temp-dir "w10d_draft_dir"
+    (lambda ((ddir str)) -> bool
+      (let* ((cfg-json (cat "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":4,"
+                            "\"num_key_value_heads\":2,\"intermediate_size\":256,\"vocab_size\":64,"
+                            "\"rope_theta\":10000.0,\"rms_norm_eps\":0.00001}"))
+             (_w1 (write-file (sh/path-join ddir "config.json") cfg-json))
+             (_w2 (write-file (sh/path-join ddir "model.safetensors") ""))
+             ;; Case A: r=4 (k=3), prompt '(10 20 30) (p0=3).
+             ;; Prefill target outputs for p=0..2: outs[2]=102 (first=anchor).
+             ;; Round 1 (p=3, anchor=102): draft produces (103 104 105) -> matches target outs (103 104 105 106) -> n=3=k!
+             ;;   So np=7, dv2=6 = np-1, catch-tok = outs[2] = 105, new anchor = outs[3] = 106.
+             ;; Round 2 (p=7, dv=6): draft-catch-up! MUST feed (ctx=6, tok=105) then draft-run! feeds (ctx=7, tok=106).
+             ;;   Draft step for catch-up consumes 900; draft-run produces (107 555 556) vs target outs (107 108 109 110) -> n=1<k!
+             ;;   So np=9, dv2=9 = np (NO catch-up on Round 3!). New anchor = outs[1] = 108.
+             ;; Round 3 (p=9, dv=9): NO catch-up; draft-run! feeds (ctx=9, tok=108) directly, produces (109 110 111).
+             (stA (map 'next-id 10 'sizes (map) 'vals (map) 'copy-log nil 'spec-log nil 'cur-draft 0
+                       'draft-out '(103 104 105 900 107 555 556 109 110 111)))
+             (prA (with-mock-rt! "w10d_dsA" stA 'draft-spec
+                    (lambda ((sess rt/RtSession)) -> any
+                      (let* ((dr (sp/sp-open-draft! sess ddir 64 'bf16))
+                             (_okd (check! (cat "sp-open-draft! r=4 ok: " (str dr)) (eq (car dr) 'ok)))
+                             (d (cdr dr))
+                             (res (sp/sp-generate! sess 0 4 d '(10 20 30) 9 nil)))
+                        (sp/sp-close-draft! sess d)
+                        res))))
+             (resA (car prA))
+             (pairsA (extract-ctx-tok-pairs (reverse (get (cdr prA) 'copy-log))))
+             ;; pairsA[0] is from l3-admit! publish (ctx=3, tok=0); subsequent pairs are decode set-ctx/set-tokens:
+             ;; [1]=(3,102) R1 draft-run, [2]=(6,105) R2 draft-catch-up!, [3]=(7,106) R2 draft-run, [4]=(9,108) R3 draft-run!
+             ;; Case B: r=1 (k=0), prompt '(10 20) (p0=2), first=101.
+             ;; Round 1 (p=2, anchor=101): k=0 -> n=0=k -> np=3, dv2=2, catch-tok = anchor = 101!
+             ;; Round 2 (p=3, dv=2): draft-catch-up! MUST feed (ctx=2, tok=101), then draft-run! feeds (ctx=3, tok=102)!
+             (stB (map 'next-id 10 'sizes (map) 'vals (map) 'copy-log nil 'spec-log nil 'cur-draft 0
+                       'draft-out '(901 902)))
+             (prB (with-mock-rt! "w10d_dsB" stB 'draft-spec
+                    (lambda ((sess rt/RtSession)) -> any
+                      (let* ((dr (sp/sp-open-draft! sess ddir 64 'bf16))
+                             (_okd (check! "sp-open-draft! r=1 ok" (eq (car dr) 'ok)))
+                             (d (cdr dr))
+                             (res (sp/sp-generate! sess 0 1 d '(10 20) 3 nil)))
+                        (sp/sp-close-draft! sess d)
+                        res))))
+             (resB (car prB))
+             (pairsB (extract-ctx-tok-pairs (reverse (get (cdr prB) 'copy-log)))))
+        (check! "real SpecDraft r=4 ok with exact 9 generated tokens"
+                (and (eq (car resA) 'ok)
+                     (equal (nth 0 (cdr resA)) '(102 103 104 105 106 107 108 109 110))
+                     (fx= (nth 1 (cdr resA)) 3)
+                     (fx= (nth 2 (cdr resA)) 7)))
+        (check! "real SpecDraft r=4 Round 1 draft-run starts at (ctx=3, tok=102)" (equal (nth 1 pairsA) (cons 3 102)))
+        (check! "real SpecDraft r=4 Round 2 draft-catch-up! feeds exact (ctx=6, catch-tok=105)"
+                (equal (nth 2 pairsA) (cons 6 105)))
+        (check! "real SpecDraft r=4 Round 2 draft-run starts at (ctx=7, anchor=106)" (equal (nth 3 pairsA) (cons 7 106)))
+        (check! "real SpecDraft r=4 Round 3 skips catch-up after partial accept and runs (ctx=9, anchor=108)"
+                (equal (nth 4 pairsA) (cons 9 108)))
+        (check! "real SpecDraft r=1 (k=0) ok with exact 3 tokens"
+                (and (eq (car resB) 'ok) (equal (nth 0 (cdr resB)) '(101 102 103))))
+        (check! "real SpecDraft r=1 (k=0) Round 2 draft-catch-up! feeds exact (ctx=2, catch-tok=anchor=101)"
+                (and (equal (nth 1 pairsB) (cons 2 101))
+                     (equal (nth 2 pairsB) (cons 2 101))
+                     (equal (nth 3 pairsB) (cons 3 102))))
+        t))))
+
+;; Verifies Cluster 2: pad-to, sp-loop!, real SpecDraft draft-catch-up!, pad-zero, and min-fixnum safety.
+(def- test-cluster2-padding! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((min-fx -1152921504606846976)
+         (st0 (map 'stop-pos 20 'spec-log nil 'reset-log nil 'fill-log nil))
+         (pr (with-mock-rt! "w10d_pad" st0 'pad
+               (lambda ((sess rt/RtSession)) -> any
+                 ;; sp-prefill! validation errors including min fixnum (-2^60).
+                 (check-err! "sp-prefill! r=0 raises" (xa-try (lambda () (sp/sp-prefill! sess 0 0 '(1)))))
+                 (check-err! "sp-prefill! r=-2 raises" (xa-try (lambda () (sp/sp-prefill! sess 0 -2 '(1)))))
+                 (check-err! "sp-prefill! min-fixnum -2^60 raises cleanly"
+                             (xa-try (lambda () (sp/sp-prefill! sess 0 min-fx '(1 2)))))
+                 (check-err! "sp-prefill! empty prompt raises" (xa-try (lambda () (sp/sp-prefill! sess 0 4 nil))))
+                 ;; sp-prefill! partial chunk, multi-chunk, and large r=1024.
+                 (let* ((p1 (sp/sp-prefill! sess 0 8 '(42)))
+                        (p2 (sp/sp-prefill! sess 0 4 '(1 2 3 4 5)))
+                        (p3 (sp/sp-prefill! sess 0 1024 '(7 11)))
+                        ;; sp-generate! with draft=nil and non-zero rank=1 (skips draft tracking).
+                        (g0 (sp/sp-generate! sess 0 4 nil '(1 2 3) 0 nil))
+                        (g1 (sp/sp-generate! sess 0 4 nil '(1 2 3) 12 '(999)))
+                        (g2 (sp/sp-generate! sess 1 4 nil '(1 2 3) 6 nil))
+                        ;; l3-spec-prefill! empty error, min-fixnum -2^60 (exercises pad-zero safely), and valid chunks.
+                        (e0 (tp4/l3-spec-prefill! sess t 4 nil))
+                        (e-min (tp4/l3-spec-prefill! sess t min-fx '(1 2)))
+                        (l1 (tp4/l3-spec-prefill! sess t 6 '(10 20 30)))
+                        (l2 (tp4/l3-spec-prefill! sess nil 6 '(10 20 30)))
+                        (l3 (tp4/l3-spec-prefill! sess t 3 '(1 2 3 4 5)))
+                        (l4 (tp4/l3-spec-prefill! sess t 1024 '(9 8))))
+                   (list p1 p2 p3 g0 g1 g2 e0 e-min l1 l2 l3 l4)))))
+         (res (car pr))
+         (st (cdr pr))
+         (slogs (reverse (get st 'spec-log)))
+         (rlogs (reverse (get st 'reset-log)))
+         (flogs (reverse (get st 'fill-log))))
+    ;; Verify fixnum underflow guard invariant: (fx>= 2 -2^60) is true while (fx- -2^60 2) wraps positive.
+    (check! "min-fixnum guard avoids 61-bit wraparound" (and (fx>= 2 min-fx) (fx> (fx- min-fx 2) 0)))
+    (check! "pad-to single tok -> r=8" (check-padded-strs (nth 0 slogs) '("42") "42" 7))
+    (check! "pad-to exact chunk r=4" (equal (nth 1 slogs) '("1" "2" "3" "4")))
+    (check! "pad-to partial tail r=4" (equal (nth 2 slogs) '("5" "5" "5" "5")))
+    (check! "pad-to large r=1024 O(N)" (check-padded-strs (nth 3 slogs) '("7" "11") "11" 1022))
+    (check! "sp-generate! max-new=0 returns empty" (and (eq (car (nth 3 res)) 'ok) (null (nth 0 (cdr (nth 3 res))))))
+    (check! "sp-generate! multi-round exact len=12" (and (eq (car (nth 4 res)) 'ok) (fx= (length (nth 0 (cdr (nth 4 res)))) 12)))
+    (check! "sp-generate! rank=1 non-lead exact len=6" (and (eq (car (nth 5 res)) 'ok) (fx= (length (nth 0 (cdr (nth 5 res)))) 6)))
+    (check! "l3-spec-prefill! empty prompt returns err" (eq (car (nth 6 res)) 'err))
+    (check! "l3-spec-prefill! min-fixnum -2^60 fails closed without wrap/OOM" (eq (car (nth 7 res)) 'err))
+    (check! "pad-zero reset nil -> 6 zeros" (check-padded-strs (nth 0 rlogs) nil "0" 6))
+    (check! "pad-zero lead=t '(10 20 30) -> r=6" (equal (nth 0 flogs) '("10" "20" "30" "0" "0" "0")))
+    (check! "pad-zero lead=nil -> 6 zeros" (equal (nth 1 flogs) '("0" "0" "0" "0" "0" "0")))
+    (check! "pad-zero multi-chunk exact + padded"
+            (and (equal (nth 2 flogs) '("1" "2" "3")) (equal (nth 3 flogs) '("4" "5" "0"))))
+    (check! "pad-zero large r=1024 O(N)" (check-padded-strs (nth 4 flogs) '("9" "8") "0" 1022)))
+  (test-cluster2-stop-and-max1!)
+  (test-cluster2-real-draft-catchup!)
+  (print "[PASS] Cluster 2: ml.llama3_70b_spec (pad-to/sp-loop!/stop-index/max-new=1/SpecDraft) & ml.llama3_70b_tp4 (pad-zero/-2^60)")
+  t)
+
+;; Builds n stride-stepped i64 ids (0, step, 2*step, ..., (n-1)*step) to stress hash collision resistance.
+(def- mk-stride-ids ((n i64) (step i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (mk-stride-ids n step (fx+ i 1) (cons (fx* i step) acc))))
+
+;; Erases static type to any for testing untyped dynamic boundary calls.
+(def- as-any ((x any)) -> any x)
+
+;; Verifies sp-generate! max-new=1 single-RPC parity and sp-truncate map stop-index edge cases (stride, large i64, tail).
+(def- test-cluster2-stop-and-max1! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  ;; Opus M1 + Neon M1: max-new=1 with non-stop first token stops immediately (rounds=0, acc=0, verify_us=0, 1 RPC).
+  (let* ((st-m1 (map 'stop-pos -1 'spec-log nil 'reset-log nil 'fill-log nil))
+         (pr-m1 (with-mock-rt! "w10d_sp_m1" st-m1 'pad
+                  (lambda ((sess rt/RtSession)) -> any
+                    (sp/sp-generate! sess 0 4 nil '(1 2 3) 1 '(999)))))
+         (g1 (car pr-m1))
+         (r1 (cdr g1)))
+    (check! "sp-generate! max-new=1 non-stop first -> 1 token, rounds=0, acc=0, verify_us=0, exactly 1 LLAMA3_SPEC RPC"
+            (and (eq (car g1) 'ok)
+                 (equal (nth 0 r1) '(102))
+                 (fx= (nth 1 r1) 0)
+                 (fx= (nth 2 r1) 0)
+                 (fx= (nth 5 r1) 0)
+                 (fx= (length (get (cdr pr-m1) 'spec-log)) 1))))
+  ;; Sol M3: sp-truncate & sp-generate! parity across |stop|=1,4,5,64 + stride-cap + outside-i32 + -2^60 + unused tail.
+  (let* ((s1 '(108))
+         (s4 '(1001 1002 1003 108))
+         (s5 '(1001 1002 1003 1004 108))
+         (s64 (append (range-i64 50000 50063 nil) '(108)))
+         (s-stride (mk-stride-ids 65 1024 0 nil))
+         (min-fx -1152921504606846976)
+         (max-fx 1152921504606846975)
+         (s-big (list 1001 1002 1003 1004 -2147483648 5000000000 -5000000000 min-fx max-fx))
+         (s-tail (as-any (list 101 102 103 104 105 "non-fixnum-tail")))
+         (s-imp (as-any (cons 101 (cons 102 (cons 103 (cons 104 (cons 105 106)))))))
+         (bad-toks (as-any (list 'foo 101)))
+         (toks '(101 102 108 109 110)))
+    (check! "sp-truncate |stop|=1 exact" (equal (sp/sp-truncate toks 10 s1) (cons '(101 102 108) t)))
+    (check! "sp-truncate |stop|=4 boundary exact" (equal (sp/sp-truncate toks 10 s4) (cons '(101 102 108) t)))
+    (check! "sp-truncate |stop|=5 map boundary exact" (equal (sp/sp-truncate toks 10 s5) (cons '(101 102 108) t)))
+    (check! "sp-truncate |stop|=64 map exact" (equal (sp/sp-truncate toks 10 s64) (cons '(101 102 108) t)))
+    (check! "sp-truncate |stop|=64 non-member does not stop"
+            (equal (sp/sp-truncate '(101 102 103) 10 s64) (cons '(101 102 103) nil)))
+    (check! "sp-truncate stride-1024 (65 keys) exact hit & miss"
+            (and (equal (sp/sp-truncate '(1 2 65536 3) 10 s-stride) (cons '(1 2 65536) t))
+                 (equal (sp/sp-truncate '(1 2 65537 3) 10 s-stride) (cons '(1 2 65537 3) nil))))
+    (check! "sp-truncate outside-i32, INT32_MIN, -2^60, & 2^60-1 exact"
+            (and (equal (sp/sp-truncate '(101 -2147483648 102) 10 s-big) (cons '(101 -2147483648) t))
+                 (equal (sp/sp-truncate '(101 5000000000 102) 10 s-big) (cons '(101 5000000000) t))
+                 (equal (sp/sp-truncate (list 101 min-fx 102) 10 s-big) (cons (list 101 min-fx) t))
+                 (equal (sp/sp-truncate (list 101 max-fx 102) 10 s-big) (cons (list 101 max-fx) t))))
+    (check! "sp-truncate room=0, room=1 hit, 1-tok hit, & early-match before non-fixnum/improper stop-tail exact"
+            (and (equal (sp/sp-truncate toks 0 s-tail) (cons nil t))
+                 (equal (sp/sp-truncate toks 1 s-tail) (cons '(101) t))
+                 (equal (sp/sp-truncate '(101) 10 s-tail) (cons '(101) t))
+                 (equal (sp/sp-truncate '(101 109) 10 s-tail) (cons '(101) t))
+                 (equal (sp/sp-truncate '(101 109) 10 s-imp) (cons '(101) t))))
+    (check-err-eq! "sp-truncate miss into non-fixnum stop-tail raises exact base Expected integer\\n"
+                   (xa-try (lambda () (sp/sp-truncate '(9 102 109) 10 s-tail))) "Expected integer\n")
+    (check-err-eq! "sp-truncate room=1 miss into non-fixnum stop-tail raises exact base Expected integer\\n"
+                   (xa-try (lambda () (sp/sp-truncate '(9 102) 1 s-tail))) "Expected integer\n")
+    (check-err-eq! "sp-truncate miss into 5-el improper stop-tail raises exact base Runtime type error\\n"
+                   (xa-try (lambda () (sp/sp-truncate '(9 102 109) 10 s-imp))) "Runtime type error\n")
+    (check-err-eq! "sp-truncate non-fixnum token '(foo 101) raises exact base i64 type error"
+                   (xa-try (lambda () (sp/sp-truncate bad-toks 10 s5))) "Type error: expected i64, got symbol\n")
+    (let ((imp-toks (as-any (cons 101 102))))
+      (check-err-eq! "sp-truncate room=1 miss with improper token tail raises exact base Runtime type error\\n"
+                     (xa-try (lambda () (sp/sp-truncate imp-toks 1 nil))) "Runtime type error\n")
+      (check! "sp-truncate room=1 early-hit does not examine improper token tail"
+              (equal (sp/sp-truncate imp-toks 1 '(101)) (cons '(101) t))))
+    (let* ((st-s (map 'stop-pos -1 'spec-log nil 'reset-log nil 'fill-log nil))
+           (res-s (car (with-mock-rt! "w10d_sp_stop" st-s 'pad
+                         (lambda ((sess rt/RtSession)) -> any
+                           (list (sp/sp-generate! sess 0 4 nil '(1 2 3) 20 s1)
+                                 (sp/sp-generate! sess 0 4 nil '(1 2 3) 20 s4)
+                                 (sp/sp-generate! sess 0 4 nil '(1 2 3) 20 s5)
+                                 (sp/sp-generate! sess 0 4 nil '(1 2 3) 20 s64)))))))
+      (check! "sp-generate! |stop|=1,4,5,64 produce identical truncated token output"
+              (and (equal (nth 0 (cdr (nth 0 res-s))) '(102 103 104 105 106 107 108))
+                   (equal (nth 0 (cdr (nth 1 res-s))) '(102 103 104 105 106 107 108))
+                   (equal (nth 0 (cdr (nth 2 res-s))) '(102 103 104 105 106 107 108))
+                   (equal (nth 0 (cdr (nth 3 res-s))) '(102 103 104 105 106 107 108))))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Cluster 4: ml.plan_sparse_batch (linear split-lines/tlist, multi-chunk, 10k-wave parity)
+;; ---------------------------------------------------------------------------
+
+;; Builds a synthetic plan with n-waves independent 2-table EMBEDDING_BAG waves separated by barriers.
+(def- mk-sparse-waves-plan ((n-waves i64) (i i64) (reg i64) (acc (list str))) -> (list str)
+  (if (fx>= i n-waves)
+    (reverse acc)
+    (let ((p (cat "p:" (str i))))
+      (mk-sparse-waves-plan n-waves (fx+ i 1) (fx+ reg 3)
+        (cons (cat "TOPK_F32 r:" (str (fx+ reg 1)) " 4")
+              (cons (cat "EMBEDDING_BAG " p " p:0 p:1 none 64 8 16 0")
+                    (cons (cat "EMBEDDING_BAG " p " p:0 p:1 none 64 8 16 0") acc)))))))
+
+;; Builds a single wave of k EMBEDDING_BAG lines (to test >192 chunking).
+(def- mk-one-wave-plan ((k i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i k)
+    (reverse acc)
+    (mk-one-wave-plan k (fx+ i 1) (cons "EMBEDDING_BAG p:0 p:1 p:2 none 64 8 16 0" acc))))
+
+;; Returns the last element of a non-empty string list in O(N).
+(def- last-str ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (last-str (cdr xs))))
+
+;; Verifies Cluster 4: plan_sparse_batch exact edge cases, ordering, multi-chunk, and 10k-wave (30k-line) parity.
+(def- test-cluster4-plan-sparse! () -> bool !io
+  ;; Empty, singleton, and 1-table plans are unchanged.
+  (let* ((r-empty (psb/batch-sparse-plan-lines nil nil))
+         (r-one (psb/batch-sparse-plan-lines (list "EMBEDDING_BAG p:0 p:1 p:2 none 64 8 16 0") '(0))))
+    (check! "plan_sparse_batch empty plan"
+            (and (null (psb/sparsebatchresult-lines r-empty)) (fx= (psb/sparsebatchresult-fwd-batched r-empty) 0)))
+    (check! "plan_sparse_batch single EMBEDDING_BAG not batched"
+            (and (fx= (length (psb/sparsebatchresult-lines r-one)) 1)
+                 (fx= (psb/sparsebatchresult-fwd-batched r-one) 0))))
+  ;; Mixed forward + backward waves + typed f16/bf16 preservation + >192 multi-chunking (600 -> 192+192+192+24).
+  (let* ((mixed (list "EMBEDDING_BAG p:0 p:1 p:2 none 64 8 16 0"
+                      "EMBEDDING_BAG p:3 p:1 p:2 none 64 8 16 1"
+                      "EMBEDDING_BAG_BWD p:4 p:1 p:2 none 64 8 16 0"
+                      "EMBEDDING_BAG_BWD p:4 p:1 p:2 none 64 8 16 1"))
+         (rm (psb/batch-sparse-plan-lines-typed mixed '(0 1 2 3) (list (cons "p:0" "f16") (cons "p:3" "bf16"))))
+         (mlines (psb/sparsebatchresult-lines rm))
+         (r600 (psb/batch-sparse-plan-lines (mk-one-wave-plan 600 0 nil) '(0 191 192 599)))
+         (l600 (psb/sparsebatchresult-lines r600)))
+    (check! "plan_sparse_batch mixed fwd+bwd counts"
+            (and (fx= (psb/sparsebatchresult-fwd-batched rm) 2) (fx= (psb/sparsebatchresult-bwd-batched rm) 2)))
+    (check! "plan_sparse_batch preserves f16/bf16 ALLOC dtypes"
+            (and (equal (nth 0 mlines) "ALLOC f16 128 UNINIT") (equal (nth 1 mlines) "ALLOC bf16 128 UNINIT")
+                 (s/starts-with (nth 2 mlines) "EMB_BAG_MULTI 2 ") (s/starts-with (nth 5 mlines) "EMB_BAG_BWD_MULTI 2 ")))
+    (check! "plan_sparse_batch 600 tables splits into 4 waves (192+192+192+24) with exact remapped out-regs"
+            (and (fx= (psb/sparsebatchresult-fwd-batched r600) 600)
+                 (fx= (length l600) 604)
+                 (equal (psb/sparsebatchresult-out-regs r600) '(0 191 193 602))
+                 (s/starts-with (nth 192 l600) "EMB_BAG_MULTI 192 ")
+                 (s/starts-with (nth 603 l600) "EMB_BAG_MULTI 24 "))))
+  ;; Singleton EMB_BAG_MULTI 1 coalescing + VIEW dtype propagation & aliasing barriers.
+  (let* ((m1-lines (list "ALLOC f16 128 UNINIT" "ALLOC f16 128 UNINIT"
+                         "EMB_BAG_MULTI 1 sum p:0 p:1 p:2 none r:0 64 16 -1 8"
+                         "EMB_BAG_MULTI 1 mean p:3 p:1 p:2 none r:1 64 16 -1 8"))
+         (rm1 (psb/batch-sparse-plan-lines m1-lines '(0 1)))
+         (raw-v (list "ALLOC f32 16 UNINIT" "VIEW r:0 f32 4 4"
+                      "EMB_BAG_MULTI 1 sum p:0 p:1 p:2 none r:0 4 4 -1 4" "CAST f16 r:1"
+                      "ALLOC f32 16 UNINIT" "EMB_BAG_MULTI 1 sum p:3 p:4 p:5 none r:4 4 4 -1 4"))
+         (rv (psb/batch-sparse-plan-lines raw-v '(3 4)))
+         (vfwd (psb/batch-sparse-plan-lines
+                 (list "VIEW p:0 f16 0 16" "EMBEDDING_BAG r:0 p:1 p:2 none 4 2 4 0"
+                       "EMBEDDING_BAG r:0 p:3 p:4 none 4 2 4 0") '(1 2)))
+         (vbwd (psb/batch-sparse-plan-lines
+                 (list "VIEW p:0 f16 0 8" "EMBEDDING_BAG_BWD r:0 p:1 p:2 none 4 2 4 0"
+                       "EMBEDDING_BAG_BWD r:0 p:3 p:4 none 4 2 4 0") '(1 2))))
+    (check! "plan_sparse_batch coalesces singleton EMB_BAG_MULTI 1 pair"
+            (and (fx= (psb/sparsebatchresult-fwd-batched rm1) 2)
+                 (fx= (length (psb/sparsebatchresult-lines rm1)) 3)
+                 (s/starts-with (nth 2 (psb/sparsebatchresult-lines rm1)) "EMB_BAG_MULTI 2 ")))
+    (check! "plan_sparse_batch preserves VIEW RAW barrier" (equal (psb/sparsebatchresult-lines rv) raw-v))
+    (check! "plan_sparse_batch VIEW f16 propagates dtype to EMBEDDING_BAG ALLOCs"
+            (and (equal (nth 1 (psb/sparsebatchresult-lines vfwd)) "ALLOC f16 8 UNINIT")
+                 (equal (nth 2 (psb/sparsebatchresult-lines vfwd)) "ALLOC f16 8 UNINIT")))
+    (check! "plan_sparse_batch VIEW f16 EMBEDDING_BAG_BWD not batched as f32"
+            (fx= (psb/sparsebatchresult-bwd-batched vbwd) 0)))
+  ;; Large 10,000-wave (30,000-line) deterministic parity check.
+  (let* ((p10k (mk-sparse-waves-plan 10000 0 0 nil))
+         (r10k (psb/batch-sparse-plan-lines p10k '(0 1 2 29998 29999)))
+         (l10k (psb/sparsebatchresult-lines r10k)))
+    (check! "plan_sparse_batch 10k waves exact counts & line count"
+            (and (fx= (psb/sparsebatchresult-fwd-batched r10k) 20000)
+                 (fx= (psb/sparsebatchresult-bwd-batched r10k) 0)
+                 (fx= (length l10k) 40000)))
+    (check! "plan_sparse_batch 10k waves exact remapped out-regs & first/last lines"
+            (and (equal (psb/sparsebatchresult-out-regs r10k) '(0 1 3 39997 39999))
+                 (equal (car l10k) "ALLOC f32 128 UNINIT")
+                 (equal (nth 2 l10k) "EMB_BAG_MULTI 2 sum p:0 p:0 p:1 none r:0 64 16 -1 8 sum p:0 p:0 p:1 none r:1 64 16 -1 8")
+                 (equal (last-str l10k) "TOPK_F32 r:39997 4"))))
+  (print "[PASS] Cluster 4: ml.plan_sparse_batch linear passes, multi-chunk, & 10k-wave parity")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Clusters 3 & 5: ml.alien_quant & ml.ep8_moe_train lockstep parity & fail-closed checks
+;; ---------------------------------------------------------------------------
+
+;; Extracts nth token as i64 from every log entry matching verb.
+(def- extract-verb-col ((log (list (list str))) (verb str) (col i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null log) (reverse acc))
+    ((equal (nth 2 (car log)) verb)
+     (extract-verb-col (cdr log) verb col (cons (s/parse-int-strict (nth col (car log))) acc)))
+    (t (extract-verb-col (cdr log) verb col acc))))
+
+;; Builds expected per-layer calibration L2-accum sequence (attn_i, o_i, mlp_i, down_i) for all layers in O(L).
+(def- expected-cal-seq ((ca (list i64)) (co (list i64)) (cm (list i64)) (cd (list i64))
+                        (acc (list i64))) -> (list i64)
+  (if (null ca)
+    (reverse acc)
+    (expected-cal-seq (cdr ca) (cdr co) (cdr cm) (cdr cd)
+                      (cons (car cd) (cons (car cm) (cons (car co) (cons (car ca) acc)))))))
+
+;; Takes first n i64 values from xs.
+(def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Extracts in-norm handles of an AqLayer list in order.
+(def- aq-in-norms ((ls (list aq/AqLayer)) (acc (list i64))) -> (list i64)
+  (if (null ls) (reverse acc) (aq-in-norms (cdr ls) (cons (aq/aqlayer-in-norm (car ls)) acc))))
+
+;; Extracts (x-handle . w-handle) pairs for XFORM_RMSNORM_FWD or XFORM_RMSNORM_BWD matching a norm-handle set.
+(def- extract-norm-inputs ((log (list (list str))) (verb str) (x-col i64) (w-col i64)
+                           (wset any) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null log) (reverse acc))
+    ((equal (nth 2 (car log)) verb)
+     (let ((wh (s/parse-int-strict (nth w-col (car log)))))
+       (if (has wset wh)
+         (extract-norm-inputs (cdr log) verb x-col w-col wset
+                              (cons (cons (s/parse-int-strict (nth x-col (car log))) wh) acc))
+         (extract-norm-inputs (cdr log) verb x-col w-col wset acc))))
+    (t (extract-norm-inputs (cdr log) verb x-col w-col wset acc))))
+
+;; Builds an i64 membership set map from a list.
+(def- i64-set ((xs (list i64)) (m any)) -> any
+  (if (null xs) m (i64-set (cdr xs) (put m (car xs) t))))
+
+;; Drops n elements from a pair list.
+(def- drop-pairs ((xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
+  (if (or (fx<= n 0) (null xs)) xs (drop-pairs (cdr xs) (fx- n 1))))
+
+;; Takes first n elements from a pair list.
+(def- take-pairs ((xs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-pairs (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Extracts cdr from every pair in xs.
+(def- pair-cdrs ((xs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (pair-cdrs (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; Wraps md with an overridden cfg.n-layers to test mismatched layer-count fail-closed behavior.
+(def- with-n-layers ((md aq/AqModel) (nl i64)) -> aq/AqModel
+  (let* ((c0 (aq/aqmodel-cfg md))
+         (c1 (l3s/make-l3config nl (l3s/l3config-dim c0) (l3s/l3config-n-heads c0) (l3s/l3config-n-kv c0)
+                                (l3s/l3config-head-dim c0) (l3s/l3config-ffn c0) (l3s/l3config-vocab c0)
+                                (l3s/l3config-theta c0) (l3s/l3config-eps c0))))
+    (aq/make-aqmodel c1 (aq/aqmodel-rs md) (aq/aqmodel-fmt md) (aq/aqmodel-embed md)
+                     (aq/aqmodel-final-norm md) (aq/aqmodel-lm-head md) (aq/aqmodel-layers md)
+                     (aq/aqmodel-weight-bytes md) (aq/aqmodel-quant-ns md))))
+
+;; Verifies mismatched layer counts fail closed with literally ZERO RPCs across all 8 alien_quant entry points.
+(def- test-alien-quant-mismatch! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (car (with-mock-rt! "w10d_aq_mis" (mk-gen-state nil) 'gen
+         (lambda ((sess rt/RtSession)) -> any
+           (let* ((c2 (l3s/make-l3config 2 128 4 2 32 256 64 10000.0 0.00001))
+                  (c3 (l3s/make-l3config 3 128 4 2 32 256 64 10000.0 0.00001))
+                  (m2 (aq/aq-make-synthetic-bf16! sess c2 11))
+                  (m3 (aq/aq-make-synthetic-bf16! sess c3 12))
+                  (sp2 (aq/aq-compress-sp24-mag! sess m2))
+                  (sp3 (aq/aq-compress-sp24-mag! sess m3))
+                  (m-short (with-n-layers m2 3))
+                  (m-long (with-n-layers m3 2))
+                  (m-empty (aq/make-aqmodel c2 nil 'bf16 (aq/aqmodel-embed m2) (aq/aqmodel-final-norm m2)
+                                            (aq/aqmodel-lm-head m2) nil 0 0))
+                  (sp-short (with-n-layers sp2 3))
+                  (sp-long (with-n-layers sp3 2))
+                  (seqs (list '(1 2 3 4))))
+             ;; All mismatched layer counts must fail closed with 0 RPCs sent across all 8 entry points.
+             (check-err-zero-rpcs! "aq-forward-logits! nl=3 L=2" sess (lambda () (aq/aq-forward-logits! sess m-short seqs)))
+             (check-err-zero-rpcs! "aq-forward-logits! nl=2 L=3" sess (lambda () (aq/aq-forward-logits! sess m-long seqs)))
+             (check-err-zero-rpcs! "aq-forward-logits! nl=2 L=0" sess (lambda () (aq/aq-forward-logits! sess m-empty seqs)))
+             (check-err-zero-rpcs! "aq-bench-model! nl=3 L=2" sess (lambda () (aq/aq-bench-model! sess m-short 4)))
+             (check-err-zero-rpcs! "aq-bench-model! nl=2 L=3" sess (lambda () (aq/aq-bench-model! sess m-long 4)))
+             (check-err-zero-rpcs! "aq-bench-model! nl=2 L=0" sess (lambda () (aq/aq-bench-model! sess m-empty 4)))
+             (check-err-zero-rpcs! "aq-compress-sp24-mag! nl=3 L=2" sess (lambda () (aq/aq-compress-sp24-mag! sess m-short)))
+             (check-err-zero-rpcs! "aq-compress-sp24-mag! nl=2 L=3" sess (lambda () (aq/aq-compress-sp24-mag! sess m-long)))
+             (check-err-zero-rpcs! "aq-compress-sp24-mag! nl=2 L=0" sess (lambda () (aq/aq-compress-sp24-mag! sess m-empty)))
+             (check-err-zero-rpcs! "aq-calibrate-l2! nl=3 L=2" sess (lambda () (aq/aq-calibrate-l2! sess m-short seqs)))
+             (check-err-zero-rpcs! "aq-calibrate-l2! nl=2 L=3" sess (lambda () (aq/aq-calibrate-l2! sess m-long seqs)))
+             (check-err-zero-rpcs! "aq-compress-sp24-wanda! nl=3 L=2" sess (lambda () (aq/aq-compress-sp24-wanda! sess m-short seqs)))
+             (check-err-zero-rpcs! "aq-compress-sp24-wanda! nl=2 L=3" sess (lambda () (aq/aq-compress-sp24-wanda! sess m-long seqs)))
+             (check-err-zero-rpcs! "aq-compress-awq-w4! nl=3 L=2" sess (lambda () (aq/aq-compress-awq-w4! sess m-short seqs 0.5)))
+             (check-err-zero-rpcs! "aq-compress-awq-w4! nl=2 L=3" sess (lambda () (aq/aq-compress-awq-w4! sess m-long seqs 0.5)))
+             (check-err-zero-rpcs! "aq-compress-w8a8! nl=3 L=2" sess (lambda () (aq/aq-compress-w8a8! sess m-short seqs)))
+             (check-err-zero-rpcs! "aq-compress-w8a8! nl=2 L=3" sess (lambda () (aq/aq-compress-w8a8! sess m-long seqs)))
+             (check-err-zero-rpcs! "aq-recover-sp24-lora! sp nl=3 L=2" sess
+                                   (lambda () (aq/aq-recover-sp24-lora! sess m3 sp-short seqs 1 4 0.001)))
+             (check-err-zero-rpcs! "aq-recover-sp24-lora! sp nl=2 L=3" sess
+                                   (lambda () (aq/aq-recover-sp24-lora! sess m2 sp-long seqs 1 4 0.001)))
+             (check-err-zero-rpcs! "aq-recover-sp24-lora! ref nl=3 L=2" sess
+                                   (lambda () (aq/aq-recover-sp24-lora! sess m-short sp3 seqs 1 4 0.001)))
+             (aq/aq-model-free! sess sp2) (aq/aq-model-free! sess sp3)
+             (aq/aq-model-free! sess m2) (aq/aq-model-free! sess m3)
+             t)))))
+
+;; Verifies Clusters 3a & 5 on ml.alien_quant (calib lockstep scans, compressors, splora fwd/bwd order, mismatches).
+(def- test-clusters3a-5-alien-quant! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((nl 6)
+         (cfg (l3s/make-l3config nl 128 4 2 32 256 64 10000.0 0.00001))
+         (cseqs (list '(1 2 3 4) '(5 6 7 8)))
+         (want-cal (list "QS_ACCUM_L2_SQ" "QS_WANDA_24_PRUNE_COMPRESS" "QS_AWQ_SCALE_WEIGHT"
+                         "W8A8_SMOOTH_FOLD_NORM" "QS_QUANT_NVFP4" "QS_QUANT_MXFP4" "QS_GPTQ_QUANT_W4"))
+         (pr1 (with-mock-rt! "w10d_aq1" (mk-gen-state want-cal) 'gen
+                (lambda ((sess rt/RtSession)) -> any
+                  (let* ((bf16 (aq/aq-make-synthetic-bf16! sess cfg 42))
+                         (cs (aq/aq-calibrate-l2! sess bf16 cseqs))
+                         (m-wan (aq/aq-compress-sp24-wanda! sess bf16 cseqs))
+                         (m-awq (aq/aq-compress-awq-w4! sess bf16 cseqs 0.5))
+                         (m-w8 (aq/aq-compress-w8a8! sess bf16 cseqs))
+                         (m-nv4 (aq/aq-compress-nvfp4! sess bf16))
+                         (m-mx4 (aq/aq-compress-mxfp4! sess bf16))
+                         (m-w4 (aq/aq-compress-w4-rtn! sess bf16)))
+                    (aq/aq-calib-free! sess cs)
+                    (aq/aq-model-free! sess m-wan) (aq/aq-model-free! sess m-awq)
+                    (aq/aq-model-free! sess m-w8) (aq/aq-model-free! sess m-nv4)
+                    (aq/aq-model-free! sess m-mx4) (aq/aq-model-free! sess m-w4)
+                    (aq/aq-model-free! sess bf16)
+                    cs))))
+         (cs0 (car pr1))
+         (log1 (reverse (get (cdr pr1) 'log)))
+         (cal-hs (extract-verb-col log1 "QS_ACCUM_L2_SQ" 4 nil))
+         (wan-hs (extract-verb-col log1 "QS_WANDA_24_PRUNE_COMPRESS" 4 nil))
+         (awq-hs (extract-verb-col log1 "QS_AWQ_SCALE_WEIGHT" 4 nil))
+         (w8-hs (extract-verb-col log1 "W8A8_SMOOTH_FOLD_NORM" 4 nil))
+         (nv4-cnt (length (extract-verb-col log1 "QS_QUANT_NVFP4" 3 nil)))
+         (mx4-cnt (length (extract-verb-col log1 "QS_QUANT_MXFP4" 3 nil))))
+    (check! "aq-calibrate-l2! seq0 all layers 0..nl-1 exact calib handle order"
+            (equal (take-i64 cal-hs (fx* 4 nl) nil)
+                   (expected-cal-seq (aq/aqcalibstats-attn cs0) (aq/aqcalibstats-o cs0)
+                                     (aq/aqcalibstats-mlp cs0) (aq/aqcalibstats-down cs0) nil)))
+    (check! "aq-compress-sp24-wanda! exact 7*L lockstep calib handles"
+            (and (fx= (length wan-hs) (fx* 7 nl)) (fx= (nth 0 wan-hs) (nth 1 wan-hs))
+                 (fx= (nth 1 wan-hs) (nth 2 wan-hs)) (fx= (nth 4 wan-hs) (nth 5 wan-hs))
+                 (fx< (nth 0 wan-hs) (nth 7 wan-hs))))
+    (check! "aq-compress-awq-w4! exact 5*L lockstep calib handles"
+            (and (fx= (length awq-hs) (fx* 5 nl)) (fx= (nth 0 awq-hs) (nth 2 awq-hs))
+                 (fx= (nth 3 awq-hs) (nth 4 awq-hs)) (fx< (nth 0 awq-hs) (nth 5 awq-hs))))
+    (check! "aq-compress-w8a8! exact 2*L lockstep calib handles"
+            (and (fx= (length w8-hs) (fx* 2 nl)) (fx< (nth 0 w8-hs) (nth 2 w8-hs))))
+    (check! "NVFP4 and MXFP4 compress all 7*L projections"
+            (and (fx= nv4-cnt (fx* 7 nl)) (fx= mx4-cnt (fx* 7 nl)))))
+  ;; Verify splora-fwd-all! & splora-bwd-all! exact forward 0..nl-1 and reverse nl-1..0 order + matching boundaries.
+  (let* ((nl 6)
+         (cfg (l3s/make-l3config nl 128 4 2 32 256 64 10000.0 0.00001))
+         (tseqs (list '(1 2 3 4) '(5 6 7 8)))
+         (pr2 (with-mock-rt! "w10d_aq2" (mk-gen-state (list "XFORM_RMSNORM_FWD" "XFORM_RMSNORM_BWD")) 'gen
+                (lambda ((sess rt/RtSession)) -> any
+                  (let* ((bf16 (aq/aq-make-synthetic-bf16! sess cfg 99))
+                         (spm (aq/aq-compress-sp24-mag! sess bf16))
+                         (in-norms (aq-in-norms (aq/aqmodel-layers spm) nil)))
+                    (check-err! "aq-recover-sp24-lora! n-steps=-1 raises"
+                                (xa-try (lambda () (aq/aq-recover-sp24-lora! sess bf16 spm tseqs -1 4 0.001))))
+                    (check-err! "aq-recover-sp24-lora! rank=0 raises"
+                                (xa-try (lambda () (aq/aq-recover-sp24-lora! sess bf16 spm tseqs 1 0 0.001))))
+                    (aq/aq-recover-sp24-lora! sess bf16 spm tseqs 0 4 0.001)
+                    (aq/aq-recover-sp24-lora! sess bf16 spm tseqs 1 4 0.001)
+                    (aq/aq-model-free! sess spm)
+                    (aq/aq-model-free! sess bf16)
+                    in-norms))))
+         (in-norms (car pr2))
+         (wset (i64-set in-norms (map)))
+         (log2 (reverse (get (cdr pr2) 'log)))
+         (fwd-pairs (extract-norm-inputs log2 "XFORM_RMSNORM_FWD" 3 4 wset nil))
+         (bwd-pairs (extract-norm-inputs log2 "XFORM_RMSNORM_BWD" 4 5 wset nil))
+         (n-fwd (length fwd-pairs))
+         (step-fwd (drop-pairs fwd-pairs (fx- n-fwd (fx* 2 nl))))
+         (first-nl (take-pairs step-fwd nl nil))
+         (remat-nl (drop-pairs step-fwd nl)))
+    (check! "splora-fwd-all! runs layers 0..nl-1 in forward order" (equal (pair-cdrs first-nl nil) in-norms))
+    (check! "splora-bwd-all! remat runs layers nl-1..0 in exact reverse order with identical boundary handles"
+            (equal remat-nl (reverse first-nl)))
+    (check! "splora-bwd-all! rmsnorm bwd runs layers nl-1..0 in exact reverse order with identical boundary handles"
+            (equal bwd-pairs (reverse first-nl))))
+  (test-alien-quant-mismatch!)
+  (print "[PASS] Clusters 3a & 5: ml.alien_quant calib lockstep, splora fwd/bwd order, & mismatch fail-closed")
+  t)
+
+;; Functional field update on an opaque struct value (index 0 is struct tag; fields start at 1).
+(def- struct-put ((s any) (idx i64) (v any)) -> any (put s idx v))
+
+;; Functional field read on an opaque struct value (index 0 is struct tag; fields start at 1).
+(def- struct-at ((s any) (idx i64)) -> any (at s idx))
+
+;; Tests real mismatched Ep8Model/Ep8Trainer cases (nl>L, nl<L, short B<L+1, empty B=0, oversized B>L+1).
+(def- test-ep8-mismatch! ((sess rt/RtSession) (tcfg ep8/Ep8TrainCfg) (dist ep8/Ep8Dist)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c2 (q3/make-q3config 2 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+         (c3 (q3/make-q3config 3 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+         (m2 (cdr (ep8/ep8-init-synthetic! sess c2 tcfg dist 21)))
+         (m3 (cdr (ep8/ep8-init-synthetic! sess c3 tcfg dist 22)))
+         (tr2 (ep8/ep8-set-batch! sess (cdr (ep8/ep8-trainer-new! sess m2 1 4)) '(1 2 3 4) '(2 3 4 5)))
+         ;; Ep8Model field 1 = cfg; Ep8Trainer field 1 = model, field 6 = bounds.
+         (bs2 (struct-at tr2 6))
+         (m-gt (struct-put m2 1 c3))
+         (m-lt (struct-put m3 1 c2))
+         (tr-gt (struct-put (struct-put tr2 1 m-gt) 6 (cons (car bs2) bs2)))
+         (tr-lt (struct-put tr2 1 m-lt))
+         (tr-short (struct-put tr2 6 (cdr bs2)))
+         (tr-empty (struct-put tr2 6 nil))
+         (tr-over (struct-put tr2 6 (cons (car bs2) bs2))))
+    ;; ep8-trainer-new! must fail closed with 0 RPCs (no EPOCH_PUSH/POP) on nl>L and nl<L.
+    (check-err-msg-zero-rpcs! "ep8-trainer-new! nl=3 L=2" sess "layer/bounds mismatch"
+                              (lambda () (ep8/ep8-trainer-new! sess m-gt 1 4)))
+    (check-err-msg-zero-rpcs! "ep8-trainer-new! nl=2 L=3" sess "layer/bounds mismatch"
+                              (lambda () (ep8/ep8-trainer-new! sess m-lt 1 4)))
+    ;; ep8-step! must fail closed with 0 RPCs on nl>L, nl<L, short B=2<3, empty B=0, and oversized B=4>3.
+    (check-err-msg-zero-rpcs! "ep8-step! nl=3 L=2" sess "layer/bounds mismatch" (lambda () (ep8/ep8-step! sess tr-gt 0 0.0003)))
+    (check-err-msg-zero-rpcs! "ep8-step! nl=2 L=3" sess "layer/bounds mismatch" (lambda () (ep8/ep8-step! sess tr-lt 0 0.0003)))
+    (check-err-msg-zero-rpcs! "ep8-step! short B=2" sess "layer/bounds mismatch" (lambda () (ep8/ep8-step! sess tr-short 0 0.0003)))
+    (check-err-msg-zero-rpcs! "ep8-step! empty B=0" sess "layer/bounds mismatch" (lambda () (ep8/ep8-step! sess tr-empty 0 0.0003)))
+    (check-err-msg-zero-rpcs! "ep8-step! oversized B=4" sess "layer/bounds mismatch" (lambda () (ep8/ep8-step! sess tr-over 0 0.0003)))
+    ;; ep8-eval-loss! must fail closed with 0 RPCs on nl>L, nl<L, short B=2<3, empty B=0, and oversized B=4>3.
+    (check-err-msg-zero-rpcs! "ep8-eval-loss! nl=3 L=2" sess "layer/bounds mismatch" (lambda () (ep8/ep8-eval-loss! sess tr-gt 0)))
+    (check-err-msg-zero-rpcs! "ep8-eval-loss! nl=2 L=3" sess "layer/bounds mismatch" (lambda () (ep8/ep8-eval-loss! sess tr-lt 0)))
+    (check-err-msg-zero-rpcs! "ep8-eval-loss! short B=2" sess "layer/bounds mismatch" (lambda () (ep8/ep8-eval-loss! sess tr-short 0)))
+    (check-err-msg-zero-rpcs! "ep8-eval-loss! empty B=0" sess "layer/bounds mismatch" (lambda () (ep8/ep8-eval-loss! sess tr-empty 0)))
+    (check-err-msg-zero-rpcs! "ep8-eval-loss! oversized B=4" sess "layer/bounds mismatch" (lambda () (ep8/ep8-eval-loss! sess tr-over 0)))
+    (ep8/ep8-trainer-free! sess tr2)
+    (ep8/ep8-model-free! sess m2)
+    (ep8/ep8-model-free! sess m3)
+    t))
+
+;; Verifies Cluster 3b on ml.ep8_moe_train: run-fwd-layers!/bwd-layers! order, nl=0/1/16 parity, & mismatch fail-closed.
+(def- test-cluster3b-ep8-moe! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((nl 6)
+         (cfg (q3/make-q3config nl 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+         (tcfg (ep8/ep8-cfg-default))
+         (dist (ep8/ep8-dist-local))
+         (want (list "EP8T_MOE_EP_FWD" "EP8T_MOE_EP_BWD"))
+         (pr (with-mock-rt! "w10d_ep8" (mk-gen-state want) 'gen
+               (lambda ((sess rt/RtSession)) -> any
+                 (let* ((mr (ep8/ep8-init-synthetic! sess cfg tcfg dist 13))
+                        (_okm (check! "ep8-init-synthetic! ok" (eq (car mr) 'ok)))
+                        (md (cdr mr))
+                        (trr (ep8/ep8-trainer-new! sess md 1 4))
+                        (_okt (check! "ep8-trainer-new! ok" (eq (car trr) 'ok)))
+                        (tr0 (ep8/ep8-set-batch! sess (cdr trr) '(1 2 3 4) '(2 3 4 5)))
+                        (s0 (ep8/ep8-step! sess tr0 0 0.0003))
+                        (tr1 (ep8/ep8-set-comm-ckpt! tr0 nil))
+                        (s1 (ep8/ep8-step! sess tr1 1 0.0003))
+                        (ev (ep8/ep8-eval-loss! sess tr1 2)))
+                   (check! "ep8-step! comm-ckpt=t ok" (eq (car s0) 'ok))
+                   (check! "ep8-step! comm-ckpt=nil ok" (eq (car s1) 'ok))
+                   (check! "ep8-eval-loss! ok" (eq (car ev) 'ok))
+                   (ep8/ep8-trainer-free! sess tr1)
+                   (ep8/ep8-model-free! sess md)
+                   ;; Real mismatched Ep8Model/Ep8Trainer fail-closed checks (nl>L, nl<L, short/empty/oversized bounds).
+                   (test-ep8-mismatch! sess tcfg dist)
+                   ;; Boundary cfg.n-layers checks: negative (-1 -> 0 layers != -1) fails closed; nl=0 succeeds cleanly.
+                   (let* ((c-neg (q3/make-q3config -1 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+                          (m-neg (ep8/ep8-init-synthetic! sess c-neg tcfg dist 17))
+                          (c-zero (q3/make-q3config 0 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+                          (m-zero (ep8/ep8-init-synthetic! sess c-zero tcfg dist 18)))
+                     (if (eq (car m-neg) 'ok)
+                       (progn
+                         (check-err-msg-zero-rpcs! "ep8-trainer-new! mismatched n-layers=-1" sess "layer/bounds mismatch"
+                                                   (lambda () (ep8/ep8-trainer-new! sess (cdr m-neg) 1 4)))
+                         (ep8/ep8-model-free! sess (cdr m-neg)))
+                       (check! "ep8-init-synthetic! n-layers=-1 fails closed" (eq (car m-neg) 'err)))
+                     (if (eq (car m-zero) 'ok)
+                       (let ((t-zero (ep8/ep8-trainer-new! sess (cdr m-zero) 1 4)))
+                         (check! "ep8-trainer-new! nl=0 ok" (eq (car t-zero) 'ok))
+                         (let ((tz (ep8/ep8-set-batch! sess (cdr t-zero) '(1 2 3 4) '(2 3 4 5))))
+                           (check! "ep8-step! nl=0 boundary ok" (eq (car (ep8/ep8-step! sess tz 0 0.0003)) 'ok))
+                           (check! "ep8-eval-loss! nl=0 boundary ok" (eq (car (ep8/ep8-eval-loss! sess tz 1)) 'ok))
+                           (ep8/ep8-trainer-free! sess tz))
+                         (ep8/ep8-model-free! sess (cdr m-zero)))
+                       (check! "ep8-init-synthetic! nl=0 ok" nil)))
+                   ;; Edge cases: nl=1 and nl=16 deterministic completion.
+                   (let* ((c1 (q3/make-q3config 1 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+                          (m1 (cdr (ep8/ep8-init-synthetic! sess c1 tcfg dist 1)))
+                          (tr-1 (ep8/ep8-set-batch! sess (cdr (ep8/ep8-trainer-new! sess m1 1 4)) '(1 2 3 4) '(2 3 4 5)))
+                          (_ok1 (check! "ep8 nl=1 step ok" (eq (car (ep8/ep8-step! sess tr-1 0 0.0003)) 'ok)))
+                          (_f1 (progn (ep8/ep8-trainer-free! sess tr-1) (ep8/ep8-model-free! sess m1)))
+                          (c16 (q3/make-q3config 16 128 4 2 32 256 64 4 2 t 128 1000000.0 0.00001 nil))
+                          (m16 (cdr (ep8/ep8-init-synthetic! sess c16 tcfg dist 3)))
+                          (tr-16 (ep8/ep8-set-batch! sess (cdr (ep8/ep8-trainer-new! sess m16 1 4)) '(1 2 3 4) '(2 3 4 5))))
+                     (check! "ep8 nl=16 step ok" (eq (car (ep8/ep8-step! sess tr-16 0 0.0003)) 'ok))
+                     (ep8/ep8-trainer-free! sess tr-16)
+                     (ep8/ep8-model-free! sess m16))
+                   t))))
+         (log (reverse (get (cdr pr) 'log)))
+         (fwd-seqs (extract-verb-col log "EP8T_MOE_EP_FWD" 4 nil))
+         (fwd-slots (extract-verb-col log "EP8T_MOE_EP_FWD" 5 nil))
+         (bwd-seqs (extract-verb-col log "EP8T_MOE_EP_BWD" 4 nil))
+         (bwd-slots (extract-verb-col log "EP8T_MOE_EP_BWD" 5 nil)))
+    (check! "ep8 run-fwd-layers! step 0 exact seqs 0..5"
+            (equal (list (nth 0 fwd-seqs) (nth 1 fwd-seqs) (nth 2 fwd-seqs)
+                         (nth 3 fwd-seqs) (nth 4 fwd-seqs) (nth 5 fwd-seqs))
+                   '(11000 11004 11008 11012 11016 11020)))
+    (check! "ep8 run-fwd-layers! step 0 exact plan slots 0..5"
+            (equal (list (nth 0 fwd-slots) (nth 1 fwd-slots) (nth 2 fwd-slots)
+                         (nth 3 fwd-slots) (nth 4 fwd-slots) (nth 5 fwd-slots))
+                   '(0 1 2 3 4 5)))
+    (check! "ep8 run-bwd-layers! step 0 exact reverse seqs 5..0"
+            (equal (list (nth 0 bwd-seqs) (nth 1 bwd-seqs) (nth 2 bwd-seqs)
+                         (nth 3 bwd-seqs) (nth 4 bwd-seqs) (nth 5 bwd-seqs))
+                   '(13022 13018 13014 13010 13006 13002)))
+    (check! "ep8 run-bwd-layers! step 0 exact reverse plan slots 5..0"
+            (equal (list (nth 0 bwd-slots) (nth 1 bwd-slots) (nth 2 bwd-slots)
+                         (nth 3 bwd-slots) (nth 4 bwd-slots) (nth 5 bwd-slots))
+                   '(5 4 3 2 1 0)))
+    (check! "ep8 run-bwd-layers! step 1 (remat) exact reverse seqs 5..0"
+            (equal (list (nth 6 bwd-seqs) (nth 7 bwd-seqs) (nth 8 bwd-seqs)
+                         (nth 9 bwd-seqs) (nth 10 bwd-seqs) (nth 11 bwd-seqs))
+                   '(23022 23018 23014 23010 23006 23002))))
+  (print "[PASS] Cluster 3b: ml.ep8_moe_train run-fwd/bwd order, nl=0/1/16, & mismatch 0-RPC fail-closed")
+  t)
+
+;; Main entrypoint verifying all 5 Wave 10D lib/ml Big-O fix clusters deterministically.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (test-cluster1-scheduler!)
+  (test-cluster2-padding!)
+  (test-cluster4-plan-sparse!)
+  (test-clusters3a-5-alien-quant!)
+  (test-cluster3b-ep8-moe!)
+  (print "M49_BIGO_FIXES_OK")
+  0)
