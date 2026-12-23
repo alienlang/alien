@@ -71,18 +71,10 @@ public final class AlienPulseFeedActivity extends Activity {
     private boolean pendingEnvInvalidate = false;
     private int pendingWidthPx = -1;
     private int pendingHeightPx = -1;
-    private int pendingSafeTopPx = 0;
-    private int pendingSafeBotPx = 0;
-    private int pendingSafeLeftPx = 0;
-    private int pendingSafeRightPx = 0;
-    private int pendingImeBotPx = 0;
-    private int lastWidthPx = -1;
-    private int lastHeightPx = -1;
-    private int lastSafeTopPx = -1;
-    private int lastSafeBotPx = -1;
-    private int lastSafeLeftPx = -1;
-    private int lastSafeRightPx = -1;
-    private int lastImeBotPx = -1;
+    /* Typed Alien-S viewport state (am_sdk_s_viewport_op): [0..4] pending safe top/bot/left/right/ime px,
+     * [5..11] last committed w/h/top/bot/left/right/ime px (-1 = never sent), [12..18] candidate geometry. */
+    private final long[] viewport = {0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0};
+    private final long[] viewportQ4 = new long[8];
     private String modeName = "vm";
     private OnBackInvokedCallback backCallback;
     private Runnable activeBenchStep;
@@ -164,11 +156,11 @@ public final class AlienPulseFeedActivity extends Activity {
                 }
             }
         }
-        pendingSafeTopPx = topPx;
-        pendingSafeBotPx = botPx;
-        pendingSafeLeftPx = leftPx;
-        pendingSafeRightPx = rightPx;
-        pendingImeBotPx = imeBotPx;
+        viewport[0] = topPx;
+        viewport[1] = botPx;
+        viewport[2] = leftPx;
+        viewport[3] = rightPx;
+        viewport[4] = imeBotPx;
     }
 
     private void routeIncomingDeepLinkIntent(Intent intent) {
@@ -210,51 +202,35 @@ public final class AlienPulseFeedActivity extends Activity {
         if (rootInsets != null) {
             updateSafeInsets(rootInsets);
         }
-        int topPx = Math.min(pendingSafeTopPx, h);
-        int botPx = Math.min(pendingSafeBotPx, Math.max(0, h - topPx));
-        int leftPx = Math.min(pendingSafeLeftPx, w);
-        int rightPx = Math.min(pendingSafeRightPx, Math.max(0, w - leftPx));
-        int imeBotPx = Math.min(pendingImeBotPx, h);
-        boolean geomChanged = (w != lastWidthPx || h != lastHeightPx
-            || topPx != lastSafeTopPx || botPx != lastSafeBotPx
-            || leftPx != lastSafeLeftPx || rightPx != lastSafeRightPx
-            || imeBotPx != lastImeBotPx);
         boolean doInvalidate = pendingEnvInvalidate;
         pendingEnvInvalidate = false;
-        if (!geomChanged && !doInvalidate) {
+        /* Inset clamping, change detection, AlienInsetsTracker-exact scale (floor(d * 16 + 0.5)) and
+         * round-half-away rational px -> q4 conversion run in Typed Alien-S (flags b1 = rational mode). */
+        long[] q = viewportQ4;
+        int plan = TextMeasureCache.viewportOp(viewport, 0, w, h, (doInvalidate ? 1 : 0) | 2,
+            getResources().getDisplayMetrics().density, q);
+        if (plan < 0) {
+            throw new IllegalArgumentException("PulseFeed viewport exceeds the q4 envelope: " + w + "x" + h);
+        }
+        if (plan == 0) {
             return;
         }
-        float dmDensity = getResources().getDisplayMetrics().density;
-        int scale = AlienInsetsTracker.computeScaleQ4FromPxPerDp(dmDensity > 0f ? dmDensity : 1.0f);
-        int vpW = AlienInsetsTracker.pxToQ4Android(w, scale);
-        int vpH = AlienInsetsTracker.pxToQ4Android(h, scale);
-        int safeTopQ4 = AlienInsetsTracker.pxToQ4Android(topPx, scale);
-        int safeBotQ4 = AlienInsetsTracker.pxToQ4Android(botPx, scale);
-        int safeLeftQ4 = AlienInsetsTracker.pxToQ4Android(leftPx, scale);
-        int safeRightQ4 = AlienInsetsTracker.pxToQ4Android(rightPx, scale);
-        int imeBotQ4 = AlienInsetsTracker.pxToQ4Android(imeBotPx, scale);
         int rc;
         if (host.getProfile() == AmProtocol.PROFILE_WAVE3_V1) {
             if (doInvalidate) {
                 host.getInsetsTracker().bumpGenerationForFontChange();
             }
-            rc = host.sendViewportAndInsets(scale, vpW, vpH, safeTopQ4, safeBotQ4,
-                safeLeftQ4, safeRightQ4, imeBotQ4);
+            rc = host.sendViewportAndInsets((int) q[0], (int) q[1], (int) q[2], (int) q[3], (int) q[4],
+                (int) q[5], (int) q[6], (int) q[7]);
         } else {
             rc = doInvalidate
-                ? host.invalidateMeasureEnv(scale, vpW, vpH, safeTopQ4, safeBotQ4)
-                : host.sendViewport(scale, vpW, vpH, safeTopQ4, safeBotQ4);
+                ? host.invalidateMeasureEnv((int) q[0], (int) q[1], (int) q[2], (int) q[3], (int) q[4])
+                : host.sendViewport((int) q[0], (int) q[1], (int) q[2], (int) q[3], (int) q[4]);
         }
         if (rc != AmProtocol.AM_OK) {
             throw new IllegalStateException("PulseFeed viewport failed: " + rc);
         }
-        lastWidthPx = w;
-        lastHeightPx = h;
-        lastSafeTopPx = topPx;
-        lastSafeBotPx = botPx;
-        lastSafeLeftPx = leftPx;
-        lastSafeRightPx = rightPx;
-        lastImeBotPx = imeBotPx;
+        TextMeasureCache.viewportOp(viewport, 1, 0, 0, 0, 0f, q);
         if (host.getProfile() == AmProtocol.PROFILE_WAVE3_V1
                 && host.getDeepLinkQueue().peekDrainable() != null) {
             host.drainNextDeepLink();
@@ -383,7 +359,7 @@ public final class AlienPulseFeedActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         if (backend != null && host != null && !host.isClosed()) {
             if (backend.refreshConfiguration(newConfig)) {
-                if (lastWidthPx > 0 && lastHeightPx > 0) {
+                if (viewport[5] > 0L && viewport[6] > 0L) {
                     scheduleViewportUpdate(true);
                 } else {
                     int rc = host.invalidateMeasureEnv();
@@ -423,7 +399,7 @@ public final class AlienPulseFeedActivity extends Activity {
                 AlienViewReconciler.ShadowNode listNode = host.getReconciler().getCommittedNode(listNodeId);
                 final int listVpHQ4 = (listNode != null && listNode.hQ4 > 0)
                     ? listNode.hQ4
-                    : Math.max(16, backend.pxToQ4(Math.max(1, lastHeightPx - lastSafeTopPx - lastSafeBotPx)));
+                    : Math.max(16, backend.pxToQ4((int) Math.max(1L, viewport[6] - viewport[7] - viewport[8])));
                 final long contentHQ4 = (listNode != null && listNode.contentHQ4 > 0L)
                     ? listNode.contentHQ4 : (10000L * 640L);
                 final long maxScroll = Math.max(0L, contentHQ4 - listVpHQ4);
