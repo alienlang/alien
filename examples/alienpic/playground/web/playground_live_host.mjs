@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_live_host.mjs
-// Thin DOM/Canvas Touch host shim backed by Pure-Alien pg_live_core.aln (Profile B CSP compliant).
+// Thin DOM/Canvas Touch host shim over Pure-Alien pg_live_core.aln (Profile B CSP).
 
 import { AlienWebHost } from "./am_web_host.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
@@ -8,22 +8,23 @@ import { buildTree, pgBuildMultipart, pgCoreCall, pgRunScript } from "./playgrou
 
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYGROUND_POLICY_MASK = 1 | 2 | 4 | 8 | 16 | 32;
-const TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const WEBCRYPTO = globalThis.crypto ?? (await import("node:crypto")).webcrypto; // Node 18
 const asText = (p) => (p instanceof Uint8Array ? TD.decode(p) : String(p ?? ""));
+const clampUtf8 = (s, n, b = new Uint8Array(n)) => TD.decode(b.subarray(0, TE.encodeInto(String(s), b).written));
+const safe = (f, d) => { try { return f(); } catch { return d; } }; // a throwing getter yields d
+const deny = (x, e = x.error) => ({ denied: true, error: typeof e === "string" ? clampUtf8(e, 1024) : "" });
 
-/** Pack one AlienDB post into AM_EV_NATIVE_EVENT format via Pure-Alien pg_live_core.aln. */
+/** Pack one AlienDB post as an AM_EV_NATIVE_EVENT (Pure-Alien pg_live_core). */
 export function packFeedItemEvent(post) { return pgCoreCall("pack_feed_event", { post: post || {} }).event; }
 
-/** Construct exact binary RFC 7578 multipart/form-data bytes via Pure-Alien pg_live_core.aln. */
+/** Exact binary RFC 7578 multipart/form-data bytes (Pure-Alien pg_live_core). */
 export function buildMultipartBody({ world, caption, photoBytes = null }) {
-  const rnd = new Uint8Array(112); // 8 x 12-byte boundary seeds + 16-byte fallback, hex-encoded in Pure-Alien
-  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(rnd);
-  else for (let i = 0; i < rnd.length; i++) rnd[i] = Math.floor(Math.random() * 256);
-  const meta = { world: String(world ?? ""), caption: String(caption ?? ""), rnd: Array.from(rnd) };
-  return pgBuildMultipart(meta, photoBytes);
+  const rnd = WEBCRYPTO.getRandomValues(new Uint8Array(112)); // 8 x 12 B boundary seeds + 16 B fallback
+  return pgBuildMultipart({ world: String(world ?? ""), caption: String(caption ?? ""), rnd: [...rnd] }, photoBytes);
 }
 
-/** Render a crisp Alien-branded SVG bar chart for the Warehouse world conversion funnel. */
+/** Render the Warehouse world conversion funnel as an Alien-branded SVG bar chart. */
 export function renderFunnelChartSvg(doc, container, funnelRows) {
   container.replaceChildren(buildTree(doc, pgCoreCall("funnel_chart_spec", { rows: funnelRows || [] }).tree));
 }
@@ -36,7 +37,7 @@ export function renderMlCurveSvg(doc, container, history, baselineAuc = 0.58) {
 const CANVAS_OPS = new Set(["fillRect", "beginPath", "arc", "fill", "moveTo", "lineTo", "quadraticCurveTo", "closePath",
   "fillText"]);
 
-/** Execute the Pure-Alien nebula Canvas 2D op list (allowlisted ops only) for 1-click upload preview in the browser. */
+/** Run the Pure-Alien nebula Canvas 2D op list (allowlisted ops only) for the 1-click upload preview. */
 function generateNebulaJpeg(doc, worldName) {
   const { ops = [] } = pgCoreCall("live_nebula_spec", { world: String(worldName || "Europa") });
   const c = doc.createElement("canvas"); c.width = 480; c.height = 360;
@@ -126,8 +127,9 @@ function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady,
         const b64 = currentDataUrl.includes(",") ? currentDataUrl.split(",")[1] : "";
         const mp = buildMultipartBody({ world: worldSel.value, caption: capIn.value.trim() || "AlienPic live upload", photoBytes: b64 ? base64ToBytes(b64) : null });
         const r = await engine.request({ method: "POST", path: "/api/posts", contentType: mp.contentType, bodyBytes: mp.bodyBytes, callerDomain: "alienpic-ui" });
-        if (r.status === 201) { const j = JSON.parse(r.body); msg.textContent = `Committed post #${j.id} at AlienDB tx=#${j.tx_id}!`; ctx.emitEvent(5000000, j.id, j.tx_id, `Uploaded #${j.id} (tx=#${j.tx_id})`); }
-        else msg.textContent = `Upload failed (${r.status}): ${r.body}`;
+        const u = pgCoreCall("live_upload_reply", { status: r.status, body: r.body });
+        msg.textContent = u.text;
+        if (Array.isArray(u.ev)) ctx.emitEvent(...u.ev);
       }, { signal: ctx.signal });
       return { el: root, updateConfig() {}, setFrame: setBox(root), destroy() { const d = st.uploadComposerApi; st.uploadComposerApi = null; onPrefillUpload?.(null, d); root.replaceChildren(); } };
     },
@@ -148,7 +150,7 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
     if (!isExplicit && st.explicitFilterInFlight > 0) { st.pendingBackgroundRefresh = true; return { status: 200, applied: false, body: "" }; }
     const effQuery = query !== undefined ? query : st.lastFeedQuery, mySeq = ++st.feedSeq, emit = st.syncEmit;
     if (isExplicit) { if (st.backgroundRefreshInFlight > 0) st.pendingBackgroundRefresh = true; st.explicitFilterInFlight++; } else st.backgroundRefreshInFlight++;
-    let r = null, data = null, validate = null;
+    let r, data, validate, denied = false, last, rk;
     try {
       const args = { rankMode, hasRank: typeof onRankFeed === "function" };
       const res = await pgRunScript("app_script", "feed_push", args, {
@@ -156,21 +158,32 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
           r = await engine.request({ method: "GET", path: "/api/feed", query: effQuery, callerDomain });
           return { status: r.status };
         },
-        parse: () => (data = JSON.parse(r.body)),
+        parse: () => safe(() => (data = JSON.parse(r.body)), null), // bad JSON: 502
         rank: async () => {
-          try {
-            const ranked = await onRankFeed(data.posts || [], data, callerDomain, rankMode);
-            if (ranked?.denied) return { denied: true, error: ranked.error };
-            if (!ranked || !Array.isArray(ranked.posts)) return {};
-            validate = typeof ranked.validateCommit === "function" ? ranked.validateCommit : null;
-            return { posts: ranked.posts, scores: ranked.scores ?? null, hasVal: Boolean(validate) };
-          } catch { return {}; }
+          rk = last.k;
+          try { // only what feed_push reads
+            const ranked = await onRankFeed(data.posts, data, callerDomain, rankMode);
+            if ((denied = !!ranked?.denied)) return deny(ranked); // truthy, read first
+            const posts = ranked && typeof ranked === "object" ? ranked.posts : 0; // non-array: rest unread
+            if (!Array.isArray(posts)) return {};
+            const { scores, validateCommit: vc } = ranked;
+            return { posts, scores, hasVal: typeof (validate = vc) === "function" };
+          } catch { return denied ? { denied } : {}; } // still 403
         },
-        validate: () => validate(), dbChk: () => onCheckDbRead?.(callerDomain), pre: () => beforeCommit?.(),
+        validate: (x = validate(), no = safe(() => !!x?.denied, true),
+          later = safe(() => typeof x?.then === "function" && Promise.resolve(x).catch(() => {}), 1)) => // sync
+          (no ? safe(() => deny(x), { denied: no }) // a denial wins before ok is read
+            : { ok: safe(() => !later && typeof x === "object" && Object.hasOwn(x ?? 0, "ok") && x.ok === true) }),
+        dbChk: () => onCheckDbRead?.(callerDomain), pre: () => beforeCommit?.(),
         emit: (events) => { for (const [a0, a1, a2, s] of events) emit(a0, a1, a2, s); },
         commit: () => { st.lastFeedQuery = effQuery; onCommit?.(); },
-      }, () => ({ stale: mySeq !== st.feedSeq || st.syncEmit !== emit, emitOk: Boolean(emit) }));
-      if (res.scriptFailed) return { ...(r || {}), status: 500, body: res.error, applied: false }; // never "Superseded"
+      }, () => ({ stale: mySeq !== st.feedSeq || st.syncEmit !== emit, emitOk: !!emit }),
+      (op, p, rank = p.k === rk, res = rank ? (denied ? { denied } : {}) : p.res) => { // failed resumes retry on rk
+        try { return (last = pgCoreCall(op, p)); } catch (e) { if (!rk || !(rank || e instanceof RangeError)) throw e; }
+        const bare = p.k.pc < 5 && typeof rankMode === "string" && p.res?.denied; // explicit 403: drop the feed
+        return pgCoreCall(op, { ...p, k: { ...p.k, v: bare ? { $s: "feed_push", rankMode: "1" } : rk.v }, res });
+      });
+      if (res.scriptFailed) return { ...r, status: 500, body: res.error, applied: false }; // never "Superseded"
       return { ...r, ...res };
     } finally {
       if (isExplicit) { if (--st.explicitFilterInFlight === 0 && st.pendingBackgroundRefresh) { st.pendingBackgroundRefresh = false; queueMicrotask(() => { pushFeedToVm().catch(() => {}); }); } }
@@ -179,7 +192,7 @@ function createFeedPusher(st, { engine, onRankFeed, onCheckDbRead }) {
   };
 }
 
-/** Create the configured AlienWebHost wired to the in-browser AlienWeb + AlienDB + Alien-ML Wasm stack. */
+/** Create the AlienWebHost wired to the in-browser AlienWeb + AlienDB + Alien-ML Wasm stack. */
 export function createLiveAlienPicHost({
   vmInstance, mount, engine, assetBase = "./assets/",
   onOpenSsr = null, onSyncBridgeReady = null, onRankFeed = null,
@@ -220,7 +233,7 @@ export function createLiveAlienPicHost({
         pendingTimers.add(t);
       },
       3() { try { win.navigator?.vibrate?.(12); } catch {} },
-      async 4(payload, ctx) { // Pure-Alien "effect4": feed refreshes via the pusher, other routes via the engine
+      async 4(payload, ctx) { // Pure-Alien "effect4": feed refresh via the pusher, else the engine
         let completed = false;
         const complete = (code, msg) => { if (!completed) { completed = true; ctx.complete(code, msg); } };
         try {
@@ -228,8 +241,8 @@ export function createLiveAlienPicHost({
             feed: (q) => pushFeedToVm(q ?? st.lastFeedQuery), complete,
             req: (method, path, query) => engine.request({ method, path, query, callerDomain: "alienpic-ui" }),
           });
-          if (r.ok === false) complete(-1, String(r.error || "effect failed").slice(0, 120));
-        } catch (e) { complete(-1, String(e?.message || e).slice(0, 120)); }
+          if (r.ok === false) complete(-1, clampUtf8(r.error || "effect failed", 120));
+        } catch (e) { complete(-1, clampUtf8(e?.message || e, 120)); }
       },
     },
   });

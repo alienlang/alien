@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_wh_client.mjs
-// Thin browser IDB/Worker/Watchdog coordinator for AlienDW backed by Pure-Alien pg_wh_app_core.aln.
+// Thin browser IDB/Worker/Watchdog coordinator for AlienDW over Pure-Alien pg_wh_app_core.aln.
 
 import { bytesToBase64 } from "./playground_packs.mjs";
 import { createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";

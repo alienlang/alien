@@ -501,8 +501,8 @@
           (append (op-os-part-a) (append (op-os-part-b1) (op-os-part-b2)))
           (append (op-hd-part-a) (op-hd-part-b))))
 
-  ;; Node.js regression script for the Wave 8E Pure-Alien step machines (ML worker, AlienOS host scripts).
-  (def w8e-regress-script () -> str
+  ;; Node.js W8E part A: Pure-Alien ML worker step machine, AlienOS host scripts, VFS fences, trap recovery halts.
+  (def- w8e-js-a () -> str
     (cat
       "import assert from 'node:assert/strict';\n"
       "import fs from 'node:fs';\n"
@@ -552,7 +552,8 @@
       "const badInit = await send({ id: 11, type: 'INIT', wasmBytes: new Uint8Array([0, 97, 115, 109]), bootId: 4, workerGen: 5 });\n"
       "assert.equal(badInit.ok, false); assert.equal(badInit.workerGen, 5);\n"
       "assert.match((await send({ id: 12, type: 'PREPARE_STAGED' })).error, /ML Wasm not initialized|superseded or discarded/);\n"
-      "assert.equal((await send({ id: 13, type: 'GET_PACK', bytes: new Uint8Array([1, 2]) })).ok, true);\n"
+      "assert.equal((await send({ id: 13, type: 'GET_PACK', bytes: new Uint8Array([1, 2]) })).error,\n"
+      "  'ML worker not initialized');\n"
       "// 4. R2: strict VFS CAS fences reject non-integer expectedRev / useBootId fail-closed.\n"
       "const hv = await osh.createAlienOsHost({ osWasmBytes: osBytes });\n"
       "assert.match(hv.vfsWrite('workbench', '/tmp/f', 'x', { expectedRev: 1.5 }).error, /ERR_VFS_FENCE/);\n"
@@ -623,7 +624,14 @@
       "    onStateChange: () => { if (arm9) { arm9 = false; trapNext = 2; h9.execAs('shell', 'clock_ns', []); } } });\n"
       "  arm9 = true; h9.rebootOs(); arm9 = false; trapNext = 0;\n"
       "  assert.equal(h9.getWasmStats().kernelFaulted, true); assert.deepEqual(boots9, ['trap_recovery_failed']);\n"
-      "} finally { WebAssembly.Instance = origInst; fs.rmSync(tmp, { recursive: true, force: true }); }\n"
+      "} finally {\n"
+      "  WebAssembly.Instance = origInst;\n"
+      "  fs.rmSync(tmp, { recursive: true, force: true });\n"
+      "}\n"))
+
+  ;; Node.js W8E part B: NaN / Infinity fences, confirmation overrides, durable commit guard, IndexedDB like re-check.
+  (def- w8e-js-b () -> str
+    (cat
       "// 6. R3: NaN/Infinity fences never decay to JSON null defaults; pre-ready STAGE_TRANSFER refused.\n"
       "assert.match(hv.vfsWrite('workbench', '/tmp/f', 'y', { expectedRev: NaN }).error, /ERR_VFS_FENCE/);\n"
       "assert.match(hv.vfsWrite('workbench', '/tmp/f', 'y', { useBootId: Infinity }).error, /ERR_VFS_FENCE/);\n"
@@ -690,7 +698,14 @@
       "  hook.fire = (k) => { if (k === 'db_bundle') { hook.fire = null; assert.equal(h8b.execAs('init', 'latch_ro', []).ok, true); } };\n"
       "  const r8b = await e8.executeConfirmedLike(t8b.nonce, { postId: 5, llmGenId: 1 });\n"
       "  assert.equal(r8b.ok, false); assert.match(r8b.error, /invalidated at durable commit/); assert.equal(idb.data.get('db_bundle').tx_id, tx1);\n"
-      "} finally { e8.close(); delete globalThis.indexedDB; }\n"
+      "} finally {\n"
+      "  e8.close();\n"
+      "  delete globalThis.indexedDB;\n"
+      "}\n"))
+
+  ;; Node.js W8E part C: IPC custody, crash supervision, and ML worker INIT_BEGIN / null-fence refusals.
+  (def- w8e-js-c () -> str
+    (cat
       "// 9. R5: IPC custody fails closed (no success with live custody); a foreign queued frame is never popped or freed.\n"
       "const fr9 = (h) => Object.values(h.refreshSnapshot({ notify: false }).frames || {}).map((f) => [f.id, f.state]);\n"
       "const h9 = await osh.createAlienOsHost({ osWasmBytes: osBytes });\n"
@@ -778,6 +793,9 @@
       "  batch: rows.slice(0, 8), lr: 0.035, optimizer: 'adamw' })).error, /stale OS boot ID/);\n"
       "assert.equal((await send({ id: 22, type: 'TRAIN_STEP', staged: true, expectModelGen: ip20.modelGen, batch: rows.slice(0, 8) })).ok, true);\n"
       "console.log('W8E_STEP_MACHINES_OK');\n"))
+
+  ;; Node.js regression script for the Wave 8E Pure-Alien step machines (ML worker, AlienOS host scripts).
+  (def w8e-regress-script () -> str (cat (w8e-js-a) (w8e-js-b) (w8e-js-c)))
 
 
   ;; Node.js W10M host-flow regressions, part A: AlienAI QA line + pgCoreCall op routing, throwing host_script 403.
