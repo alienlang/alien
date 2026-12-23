@@ -1,4 +1,4 @@
-;;; lib/prof.aln -- Pure profile parsing, hotspot ranking, diffing and self-contained SVG flamegraphs
+;;; lib/devtools/prof.aln -- Pure profile parsing, hotspot ranking, diffing and self-contained SVG flamegraphs
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Reads Alien `--profile-json`, `--profile` and `--trace` output,
 ;;; `--gc-stats` counters, folded stacks (`a;b;c 123`) and `perf script` call chains into one Profile model,
@@ -7,11 +7,11 @@
 ;;; so it renders as a flat hotspot chart; folded stacks and perf samples render as a true flamegraph.
 ;;; The imperative shell is tools/scripts/alien-flamegraph.aln.
 
-(module prof
+(module devtools.prof
   (import result :as r)
-  (import prof_text)
-  (import prof_xml)
-  (import prof_elf)
+  (import devtools.prof_text)
+  (import devtools.prof_xml)
+  (import devtools.prof_elf)
   (export Row make-row row-name row-calls row-self row-total Symtab make-symtab symtab-dso symtab-starts
           Profile make-profile profile-src profile-unit profile-hier profile-stacks profile-rows profile-gc
           profile-notes profile-with-gc profile-with-notes
