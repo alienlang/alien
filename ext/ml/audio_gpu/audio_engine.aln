@@ -119,12 +119,12 @@
   ;; Caller MUST hold drv-create-lock! (gs) so global admission/quarantine updates never race.
   ;; Returns (vec all-ok-int worst-cu) where all-ok-int is 1 if all destroys succeeded else 0.
   ;; Preserves handle custody in ENG-GRAPHS-OFF whenever destroy fails (clears slot ONLY on r == 0).
-  (def- destroy-graphs-loop! ((eng i64) (i i64) (gs i64) (d i64) (all-ok bool) (wcu i64)) -> (vec i64) (!ffi)
+  (def- destroy-graphs-table! ((eng i64) (tbl-off i64) (i i64) (gs i64) (d i64) (all-ok bool) (wcu i64)) -> (vec i64) (!ffi)
     (cond
       ((fx< i 0) (vec (if all-ok 1 0) wcu))
       ((drv/drv-fatal-latched-p gs d) (vec 0 wcu))
       (t
-       (let* ((gbase (fx+ (lay/ENG-GRAPHS-OFF) (fx* i 32)))
+       (let* ((gbase (fx+ tbl-off (fx* i 32)))
               (ge (drv/mem-u64 eng (fx+ gbase 24)))
               (g (drv/mem-u64 eng (fx+ gbase 16)))
               (r1 (if (fx= ge 0) 0 (drv/cu-graph-exec-destroy ge)))
@@ -139,7 +139,7 @@
                   (_c2 (if (not (fx= r2 0)) (drv/drv-classify-cu-err gs d r2) (vec 0 0)))
                   (ok2 (and ok1 (fx= r2 0)))
                   (w2 (drv/cu-merge-err w1 r2)))
-             (destroy-graphs-loop! eng (fx- i 1) gs d ok2 w2)))))))
+             (destroy-graphs-table! eng tbl-off (fx- i 1) gs d ok2 w2)))))))
 
   ;; Returns (vec dma-disposition worst-unwind-cu worst-unwind-sev):
   ;;   worst-unwind-sev is 3 (proc-fatal), 2 (device-fatal/promoted drain or teardown), 1 (nonfatal), or 0.
@@ -155,9 +155,13 @@
              (lt (drv/mem-u64 eng (lay/ENG-LT-HANDLE)))
              (mod (drv/mem-u64 eng (lay/ENG-PTX-MOD)))
              (ng (drv/mem-u64 eng (lay/ENG-NUM-GRAPHS)))
+             (neg (drv/mem-u64 eng (lay/ENG-NUM-ENC-GRAPHS)))
+             (evs (drv/mem-u64 eng (lay/ENG-EV-START)))
+             (eve (drv/mem-u64 eng (lay/ENG-EV-STOP)))
              (pctx-ret (not (fx= (drv/mem-u64 eng (lay/ENG-PCTX-RETAINED)) 0)))
              (has-gpu (or (not (fx= slab 0)) (not (fx= hs 0)) (not (fx= st 0))
-                          (not (fx= lt 0)) (not (fx= mod 0)) (fx> ng 0)))
+                          (not (fx= lt 0)) (not (fx= mod 0)) (fx> ng 0)
+                          (fx> neg 0) (not (fx= evs 0)) (not (fx= eve 0))))
              ;; Drain if IN_FLIGHT; capture drain CUresult and publish Class 3 latch whenever drain fails!
              (drain-cu
                (if (fx= (drv/mem-u64 eng (lay/ENG-DMA-STATE)) (drv/AG-DMA-IN-FLIGHT))
@@ -192,11 +196,25 @@
               0)
             (if hold-call-mu (drv/mu-unlock! (fx+ eng (lay/ENG-CALL-MU))) 0)
             (vec (drv/AG-DMA-UNPROVEN-QUARANTINE) drain-cu drain-sev))
-          ;; Clean reverse teardown checking fatal_latched before every step, clearing each handle ONLY on r == 0,
-          ;; and releasing primary context ONLY after all prior resources are cleanly destroyed!
-          (let* ((gr (destroy-graphs-loop! eng (fx- ng 1) gs d t drain-cu))
-                 (ok0 (not (fx= (at gr 0) 0)))
-                 (w0 (at gr 1))
+          ;; Strict reverse acquisition teardown:
+          ;;   ENG-ENC-GRAPHS-OFF -> ENG-GRAPHS-OFF -> ENG-EV-STOP -> ENG-EV-START ->
+          ;;   ENG-PLAN-CACHE -> ENG-PTX-MOD -> ENG-LT-HANDLE -> ENG-STREAM -> ENG-HOST-STAGE -> ENG-SLAB -> ENG-PRIMARY-CTX
+          (let* ((egr (destroy-graphs-table! eng (lay/ENG-ENC-GRAPHS-OFF) (fx- neg 1) gs d t drain-cu))
+                 (gr (destroy-graphs-table! eng (lay/ENG-GRAPHS-OFF) (fx- ng 1) gs d (not (fx= (at egr 0) 0)) (at egr 1)))
+                 (ok00 (not (fx= (at gr 0) 0)))
+                 (w00 (at gr 1))
+                 (ran-e (and (not (fx= eve 0)) (not (drv/drv-fatal-latched-p gs d))))
+                 (rev-e (if ran-e (drv/cu-event-destroy eve) 0))
+                 (_ze (if (and ran-e (fx= rev-e 0)) (drv/mem-w64 eng (lay/ENG-EV-STOP) 0) 0))
+                 (_ce (if (not (fx= rev-e 0)) (drv/drv-classify-cu-err gs d rev-e) (vec 0 0)))
+                 (oke (and ok00 (or (fx= eve 0) (and ran-e (fx= rev-e 0)))))
+                 (we (drv/cu-merge-err w00 rev-e))
+                 (ran-s (and (not (fx= evs 0)) (not (drv/drv-fatal-latched-p gs d))))
+                 (rev-s (if ran-s (drv/cu-event-destroy evs) 0))
+                 (_zs (if (and ran-s (fx= rev-s 0)) (drv/mem-w64 eng (lay/ENG-EV-START) 0) 0))
+                 (_cs (if (not (fx= rev-s 0)) (drv/drv-classify-cu-err gs d rev-s) (vec 0 0)))
+                 (ok0 (and oke (or (fx= evs 0) (and ran-s (fx= rev-s 0)))))
+                 (w0 (drv/cu-merge-err we rev-s))
                  (pc (drv/mem-u64 eng (lay/ENG-PLAN-CACHE)))
                  (ok1
                    (cond
@@ -204,18 +222,19 @@
                      ((ltc/lt-cache-destroy! pc gs d)
                       (progn (drv/mem-w64 eng (lay/ENG-PLAN-CACHE) 0) ok0))
                      (t nil)))
-                 (ok2
+                 (ran-mod (and (not (fx= mod 0)) (not (drv/drv-fatal-latched-p gs d))))
+                 (r2 (if ran-mod (drv/cu-module-unload mod) 0))
+                 (_z2 (if (and ran-mod (fx= r2 0)) (drv/mem-w64 eng (lay/ENG-PTX-MOD) 0) 0))
+                 (_c2 (if (not (fx= r2 0)) (drv/drv-classify-cu-err gs d r2) (vec 0 0)))
+                 (ok2 (and ok1 (or (fx= mod 0) (and ran-mod (fx= r2 0)))))
+                 (w3 (drv/cu-merge-err w0 r2))
+                 (ok3
                    (cond
-                     ((fx= lt 0) ok1)
+                     ((fx= lt 0) ok2)
                      ((drv/drv-fatal-latched-p gs d) nil)
                      (t
                       (let ((r (drv/lt-destroy lt)))
-                        (if (fx= r 0) (progn (drv/mem-w64 eng (lay/ENG-LT-HANDLE) 0) ok1) nil)))))
-                 (r3 (if (or (fx= mod 0) (drv/drv-fatal-latched-p gs d)) 0 (drv/cu-module-unload mod)))
-                 (_z3 (if (and (not (fx= mod 0)) (not (drv/drv-fatal-latched-p gs d)) (fx= r3 0)) (drv/mem-w64 eng (lay/ENG-PTX-MOD) 0) 0))
-                 (_c3 (if (not (fx= r3 0)) (drv/drv-classify-cu-err gs d r3) (vec 0 0)))
-                 (ok3 (and ok2 (or (fx= mod 0) (and (not (drv/drv-fatal-latched-p gs d)) (fx= r3 0)))))
-                 (w3 (drv/cu-merge-err w0 r3))
+                        (if (fx= r 0) (progn (drv/mem-w64 eng (lay/ENG-LT-HANDLE) 0) ok2) nil)))))
                  (r4 (if (or (fx= st 0) (drv/drv-fatal-latched-p gs d)) 0 (drv/cu-stream-destroy st)))
                  (_z4 (if (and (not (fx= st 0)) (not (drv/drv-fatal-latched-p gs d)) (fx= r4 0)) (drv/mem-w64 eng (lay/ENG-STREAM) 0) 0))
                  (_c4 (if (not (fx= r4 0)) (drv/drv-classify-cu-err gs d r4) (vec 0 0)))
@@ -316,60 +335,170 @@
             (gbase (fx+ (lay/ENG-GRAPHS-OFF) (fx* gi 32))))
         (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
         (let ((r0 (drv/cu-stream-begin-capture st 1))) ;; CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1
-        (if (not (fx= r0 0))
-          (progn (drv/drv-classify-cu-err gs d r0) r0)
-          (let* ((rc (capture-burst-steps! eng b-bkt bm 0 burst))
-                 ;; Publish any fatal latch IMMEDIATELY upon observing rc BEFORE stream-end / cleanup!
-                 (_cf0 (if (fx> rc 0) (drv/drv-classify-cu-err gs d rc) (vec 0 0)))
-                 ;; Clear sc[0] before cuStreamEndCapture (decoder steps reuse sc[0] for cuBLASLt bias ptr!)
-                 (_z (drv/mem-w64 sc 0 0))
-                 (end-ran (not (drv/drv-fatal-latched-p gs d)))
-                 (r1 (if end-ran (drv/cu-stream-end-capture st sc) 0))
-                 (_cf1 (if (fx> r1 0) (drv/drv-classify-cu-err gs d r1) (vec 0 0)))
-                 ;; Record graph handle whenever cuStreamEndCapture returned 0, independent of concurrent fatal latches!
-                 (g (if (and end-ran (fx= r1 0)) (drv/mem-u64 sc 0) 0)))
-            ;; Register custody of g IMMEDIATELY once cuStreamEndCapture returns a valid graph handle;
-            ;; clear custody ONLY if cuGraphDestroy(g) succeeds (if fatal or destroy fails, unwind retains custody & quarantines!).
-            (if (and (fx= r1 0) (not (fx= g 0)))
-              (progn
-                (drv/mem-w32 eng gbase b-bkt)
-                (drv/mem-w32 eng (fx+ gbase 4) bm)
-                (drv/mem-w32 eng (fx+ gbase 8) 0)
-                (drv/mem-w64 eng (fx+ gbase 16) g)
-                (drv/mem-w64 eng (fx+ gbase 24) 0)
-                (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) (fx+ gi 1)))
-              0)
-            (if (or (not (fx= rc 0)) (not (fx= r1 0)) (fx= g 0) (drv/drv-fatal-latched-p gs d))
-              (let* (;; Skip optional cuGraphDestroy if a fatal latch is already set!
-                     (rd (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)))
-                           (drv/cu-graph-destroy g) 0))
-                     (_cf2 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
-                     (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)) (fx= rd 0))
-                             (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) gi))
-                             0))
-                     (w0 (drv/cu-merge-err (if (fx> rc 0) rc 0) (if (fx> r1 0) r1 0)))
-                     (w (drv/cu-merge-err w0 rd)))
-                (cond
-                  ((not (fx= w 0)) w)
-                  ((not (fx= rc 0)) rc)
-                  ((not (fx= r1 0)) r1)
-                  ((drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST))
-                  (t (drv/AG-ERR-CUDA))))
-              (let ((r2 (drv/cu-graph-instantiate (fx+ sc 8) g 0)))
-                (if (not (fx= r2 0))
-                  (progn
-                    ;; Publish fatal latch IMMEDIATELY upon observing r2 BEFORE optional cuGraphDestroy!
-                    (drv/drv-classify-cu-err gs d r2)
-                    (let* ((rd (if (drv/drv-fatal-latched-p gs d) 0 (drv/cu-graph-destroy g)))
+          (if (not (fx= r0 0))
+            (progn (drv/drv-classify-cu-err gs d r0) r0)
+            (let* ((rc (capture-burst-steps! eng b-bkt bm 0 burst))
+                   ;; Publish any fatal latch IMMEDIATELY upon observing rc BEFORE stream-end / cleanup!
+                   (_cf0 (if (fx> rc 0) (drv/drv-classify-cu-err gs d rc) (vec 0 0)))
+                   ;; Clear sc[0] before cuStreamEndCapture (decoder steps reuse sc[0] for cuBLASLt bias ptr!)
+                   (_z (drv/mem-w64 sc 0 0))
+                   (end-ran (not (drv/drv-fatal-latched-p gs d)))
+                   (r1 (if end-ran (drv/cu-stream-end-capture st sc) 0))
+                   (_cf1 (if (fx> r1 0) (drv/drv-classify-cu-err gs d r1) (vec 0 0)))
+                   ;; Record graph handle whenever cuStreamEndCapture returned 0, independent of concurrent fatal latches!
+                   (g (if (and end-ran (fx= r1 0)) (drv/mem-u64 sc 0) 0)))
+              ;; Register custody of g IMMEDIATELY once cuStreamEndCapture returns a valid graph handle;
+              ;; clear custody ONLY if cuGraphDestroy(g) succeeds (if fatal or destroy fails, unwind retains custody & quarantines!).
+              (if (and (fx= r1 0) (not (fx= g 0)))
+                (progn
+                  (drv/mem-w32 eng gbase b-bkt)
+                  (drv/mem-w32 eng (fx+ gbase 4) bm)
+                  (drv/mem-w32 eng (fx+ gbase 8) 0)
+                  (drv/mem-w64 eng (fx+ gbase 16) g)
+                  (drv/mem-w64 eng (fx+ gbase 24) 0)
+                  (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) (fx+ gi 1)))
+                0)
+              (if (or (not (fx= rc 0)) (not (fx= r1 0)) (fx= g 0) (drv/drv-fatal-latched-p gs d))
+                (let* (;; Skip optional cuGraphDestroy if a fatal latch is already set!
+                       (rd (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)))
+                             (drv/cu-graph-destroy g) 0))
+                       (_cf2 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
+                       (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)) (fx= rd 0))
+                               (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) gi))
+                               0))
+                       (w0 (drv/cu-merge-err (if (fx> rc 0) rc 0) (if (fx> r1 0) r1 0)))
+                       (w (drv/cu-merge-err w0 rd)))
+                  (cond
+                    ((not (fx= w 0)) w)
+                    ((not (fx= rc 0)) rc)
+                    ((not (fx= r1 0)) r1)
+                    ((drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST))
+                    (t (drv/AG-ERR-CUDA))))
+                ;; Audit recursive node types BEFORE instantiation (rejected graphs are NEVER instantiated or replayed!)
+                (let ((garc (pipe/audit-graph-recursive! g 0)))
+                  (if (not (fx= garc 0))
+                    (let* ((_cfa (if (fx> garc 0) (drv/drv-classify-cu-err gs d garc) (vec 0 0)))
+                           (rd (if (drv/drv-fatal-latched-p gs d) 0 (drv/cu-graph-destroy g)))
                            (_cf3 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
                            (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= rd 0))
                                    (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) gi))
                                    0)))
-                      (drv/cu-merge-err r2 rd)))
-                  (progn
-                    (drv/mem-w32 eng (fx+ gbase 8) 1)
-                    (drv/mem-w64 eng (fx+ gbase 24) (drv/mem-u64 sc 8))
-                    0))))))))))
+                      (cond
+                        ((fx> garc 0) (drv/cu-merge-err garc rd))
+                        ((not (fx= rd 0)) rd)
+                        ((fx= garc -2) (drv/AG-ERR-CUDA))
+                        (t (drv/AG-ERR-UNSUPPORTED))))
+                    (let ((r2 (drv/cu-graph-instantiate (fx+ sc 8) g 0)))
+                      (if (not (fx= r2 0))
+                        (progn
+                          ;; Publish fatal latch IMMEDIATELY upon observing r2 BEFORE optional cuGraphDestroy!
+                          (drv/drv-classify-cu-err gs d r2)
+                          (let* ((rd (if (drv/drv-fatal-latched-p gs d) 0 (drv/cu-graph-destroy g)))
+                                 (_cf3 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
+                                 (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= rd 0))
+                                         (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-GRAPHS) gi))
+                                         0)))
+                            (drv/cu-merge-err r2 rd)))
+                        (progn
+                          (drv/mem-w32 eng (fx+ gbase 8) 1)
+                          (drv/mem-w64 eng (fx+ gbase 24) (drv/mem-u64 sc 8))
+                          0))))))))))))
+
+  ;; ---- Capture, stage-coverage audit BEFORE instantiate, and instantiate Encoder + Cross-KV CUDA Graphs ----
+  (def- capture-one-enc-graph! ((eng i64) (gs i64) (d i64) (b-bkt i64) (gi i64) (sc i64)) -> i64 (!ffi)
+    (cond
+      ((drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST))
+      ((fx>= gi 7) (drv/AG-ERR-BOUNDS))
+      (t
+       (let ((st (drv/mem-u64 eng (lay/ENG-STREAM)))
+             (gbase (fx+ (lay/ENG-ENC-GRAPHS-OFF) (fx* gi 32))))
+         (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+         (let ((r0 (drv/cu-stream-begin-capture st 1)))
+           (if (not (fx= r0 0))
+             (progn (drv/drv-classify-cu-err gs d r0) r0)
+             (let* ((rc (pipe/run-encoder-and-cross-kv! eng b-bkt b-bkt))
+                    (_cf0 (if (fx> rc 0) (drv/drv-classify-cu-err gs d rc) (vec 0 0)))
+                    (_z (drv/mem-w64 sc 0 0))
+                    (end-ran (not (drv/drv-fatal-latched-p gs d)))
+                    (r1 (if end-ran (drv/cu-stream-end-capture st sc) 0))
+                    (_cf1 (if (fx> r1 0) (drv/drv-classify-cu-err gs d r1) (vec 0 0)))
+                    (g (if (and end-ran (fx= r1 0)) (drv/mem-u64 sc 0) 0)))
+               (if (and (fx= r1 0) (not (fx= g 0)))
+                 (progn
+                   (drv/mem-w32 eng gbase b-bkt)
+                   (drv/mem-w32 eng (fx+ gbase 4) 0)
+                   (drv/mem-w32 eng (fx+ gbase 8) 0)
+                   (drv/mem-w64 eng (fx+ gbase 16) g)
+                   (drv/mem-w64 eng (fx+ gbase 24) 0)
+                   (drv/mem-w64 eng (lay/ENG-NUM-ENC-GRAPHS) (fx+ gi 1)))
+                 0)
+               (if (or (not (fx= rc 0)) (not (fx= r1 0)) (fx= g 0) (drv/drv-fatal-latched-p gs d))
+                 (let* ((rd (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)))
+                              (drv/cu-graph-destroy g) 0))
+                        (_cf2 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
+                        (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= r1 0) (not (fx= g 0)) (fx= rd 0))
+                                (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-ENC-GRAPHS) gi))
+                                0))
+                        (w0 (drv/cu-merge-err (if (fx> rc 0) rc 0) (if (fx> r1 0) r1 0)))
+                        (w (drv/cu-merge-err w0 rd)))
+                   (cond
+                     ((not (fx= w 0)) w)
+                     ((not (fx= rc 0)) rc)
+                     ((not (fx= r1 0)) r1)
+                     ((drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST))
+                     (t (drv/AG-ERR-CUDA))))
+                 ;; Audit BOTH recursive node types AND full 32-layer Cross-KV / Conv1 / Conv2 / Attention stage coverage BEFORE instantiation!
+                 (let* ((garc0 (pipe/audit-graph-recursive! g 0))
+                        (garc (if (fx= garc0 0) (pipe/audit-encoder-graph-stages! eng g b-bkt) garc0)))
+                   (if (not (fx= garc 0))
+                     (let* ((_cfa (if (fx> garc 0) (drv/drv-classify-cu-err gs d garc) (vec 0 0)))
+                            (rd (if (drv/drv-fatal-latched-p gs d) 0 (drv/cu-graph-destroy g)))
+                            (_cf3 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
+                            (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= rd 0))
+                                    (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-ENC-GRAPHS) gi))
+                                    0)))
+                       (cond
+                         ((fx> garc 0) (drv/cu-merge-err garc rd))
+                         ((not (fx= rd 0)) rd)
+                         ((fx= garc -2) (drv/AG-ERR-CUDA))
+                         (t (drv/AG-ERR-UNSUPPORTED))))
+                     (let ((r2 (drv/cu-graph-instantiate (fx+ sc 8) g 0)))
+                       (if (not (fx= r2 0))
+                         (progn
+                           (drv/drv-classify-cu-err gs d r2)
+                           (let* ((rd (if (drv/drv-fatal-latched-p gs d) 0 (drv/cu-graph-destroy g)))
+                                  (_cf3 (if (fx> rd 0) (drv/drv-classify-cu-err gs d rd) (vec 0 0)))
+                                  (_clr (if (and (not (drv/drv-fatal-latched-p gs d)) (fx= rd 0))
+                                          (progn (drv/mem-w64 eng (fx+ gbase 16) 0) (drv/mem-w64 eng (lay/ENG-NUM-ENC-GRAPHS) gi))
+                                          0)))
+                             (drv/cu-merge-err r2 rd)))
+                         (progn
+                           (drv/mem-w32 eng (fx+ gbase 8) 1)
+                           (drv/mem-w64 eng (fx+ gbase 24) (drv/mem-u64 sc 8))
+                           0)))))))))))))
+
+  (def- capture-enc-graphs-loop! ((eng i64) (gs i64) (d i64) (bs (list i64)) (gi i64) (sc i64)) -> i64 (!ffi)
+    (if (null bs) 0
+      (let ((r1 (capture-one-enc-graph! eng gs d (car bs) gi sc)))
+        (if (not (fx= r1 0)) r1
+          (capture-enc-graphs-loop! eng gs d (cdr bs) (fx+ gi 1) sc)))))
+
+  (def- warmup-graphs-table! ((eng i64) (tbl-off i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= i n) 0
+      (let* ((gbase (fx+ tbl-off (fx* i 32)))
+             (exec (drv/mem-u64 eng (fx+ gbase 24)))
+             (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+        (let ((r (drv/cu-graph-launch exec st)))
+          (if (not (fx= r 0)) r (warmup-graphs-table! eng tbl-off (fx+ i 1) n))))))
+
+  (def- find-enc-graph-exec ((eng i64) (b-bkt i64) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= i n) 0
+      (let ((gbase (fx+ (lay/ENG-ENC-GRAPHS-OFF) (fx* i 32))))
+        (if (and (fx= (drv/mem-u32 eng gbase) b-bkt)
+                 (fx= (drv/mem-u32 eng (fx+ gbase 8)) 1))
+          (drv/mem-u64 eng (fx+ gbase 24))
+          (find-enc-graph-exec eng b-bkt (fx+ i 1) n)))))
 
   (def- capture-graphs-loop! ((eng i64) (gs i64) (d i64) (bs (list i64)) (max-m i64) (gi i64) (sc i64)) -> i64 (!ffi)
     (if (null bs)
@@ -383,23 +512,6 @@
              (if (not (fx= r2 0)) r2
                (capture-graphs-loop! eng gs d (cdr bs) max-m (fx+ gi 2) sc))))
           (t (capture-graphs-loop! eng gs d (cdr bs) max-m (fx+ gi 1) sc))))))
-
-  (def- warmup-graphs-loop! ((eng i64) (i i64) (n i64)) -> i64 (!ffi)
-    (if (fx>= i n) 0
-      (let* ((gbase (fx+ (lay/ENG-GRAPHS-OFF) (fx* i 32)))
-             (exec (drv/mem-u64 eng (fx+ gbase 24)))
-             (st (drv/mem-u64 eng (lay/ENG-STREAM))))
-        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-        (let ((r (drv/cu-graph-launch exec st)))
-          (if (not (fx= r 0)) r (warmup-graphs-loop! eng (fx+ i 1) n))))))
-
-  (def- audit-all-graphs! ((eng i64) (i i64) (n i64)) -> i64 (!ffi)
-    (if (fx>= i n) 0
-      (let* ((gbase (fx+ (lay/ENG-GRAPHS-OFF) (fx* i 32)))
-             (g (drv/mem-u64 eng (fx+ gbase 16)))
-             (rc (pipe/audit-graph-recursive! g 0)))
-        (if (not (fx= rc 0)) rc
-          (audit-all-graphs! eng (fx+ i 1) n)))))
 
   (def- find-graph-exec ((eng i64) (b-bkt i64) (bm i64) (i i64) (n i64)) -> i64 (!ffi)
     (if (fx>= i n) 0
@@ -661,10 +773,7 @@
                                 (if (not (fx= r4 0))
                                   (fail-create-pushed! eng gs d (if (fx= r4 -4) (drv/AG-ERR-UNSUPPORTED) (drv/AG-ERR-CUDA))
                                                        (if (fx> r4 0) r4 0) out-err "Pure-Alien PTX module load failed")
-                                  (let ((r5 (ltc/lt-cache-build! eng)))
-                                    (if (not (fx= r5 0))
-                                      (fail-create-pushed! eng gs d r5 0 out-err "cuBLASLt plan cache build failed")
-                                      (create-warmup-and-graphs! eng gs d sm-arch slab-b hs-b out-eng out-err)))))))))))))))))))
+                                  (create-warmup-and-graphs! eng gs d sm-arch slab-b hs-b out-eng out-err)))))))))))))))))
 
   (def- create-warmup-and-graphs! ((eng i64) (gs i64) (d i64) (sm-arch i64)
                                    (slab-b i64) (hs-b i64) (out-eng i64) (out-err i64)) -> i64 (!ffi)
@@ -675,83 +784,99 @@
            (max-b (lay/eng-cfg-u32 eng 2))
            (max-m (lay/eng-cfg-u32 eng 3))
            (bs (ltc/collect-batch-buckets max-b)))
-      ;; 1. Zero-init 100% of host_stage + A_slab + init Mel tables
+      ;; Step 2: Zero-init 100% of host_stage + A_slab & drain BEFORE cuBLASLt build/autotuning (0 initcheck reads!)
       (drv/mem-zero hs hs-b)
       (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-      (let ((r0 (drv/cu-memset-d8-async slab 0 slab-b st)))
-        (if (not (fx= r0 0))
-          (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r0 out-err "zero-init A_slab failed")
-          (let ((r1 (lay/init-mel-tables! eng)))
-            (if (not (fx= r1 0))
-              (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r1 out-err "init Mel tables failed")
-              ;; 2. Precompute Hopper FA3 TMA TensorMaps (fail-closed!) & drain before graph capture
-              (let ((rtm (if (fx>= sm-arch 90) (encode-tmaps-loop! eng bs 0 esc) 0)))
-                (if (not (fx= rtm 0))
-                  (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) (if (fx> rtm 0) rtm 0) out-err "Hopper TMA encode/upload failed")
-                  (let ((rs0 (drv/cu-stream-sync st)))
-                    (if (not (fx= rs0 0))
-                      (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) rs0 out-err "pre-capture stream sync failed")
-                      ;; 3. Capture & instantiate all decode CUDA Graphs
-                      (let ((r2 (capture-graphs-loop! eng gs d bs max-m 0 esc)))
-                        (if (not (fx= r2 0))
-                          (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) (if (fx> r2 0) r2 0) out-err "graph capture failed")
-                          ;; 4. Warm up all cuBLASLt plans + all graphs + pinned H2D + Mel + beam finalize BEFORE READY
-                          (let ((r3 (ltc/lt-cache-warmup! eng)))
-                            (if (not (fx= r3 0))
-                              (fail-create-pushed! eng gs d r3 0 out-err "cuBLASLt warmup failed")
-                              (let ((r4 (warmup-graphs-loop! eng 0 (drv/mem-u64 eng (lay/ENG-NUM-GRAPHS)))))
-                                (if (not (fx= r4 0))
-                                  (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r4 out-err "graph warmup failed")
-                                  (let* ((wk (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
-                                         (ms (fx+ (fx+ wk (lay/eng-plan-word eng (lay/PL-H0-BYTES))) (lay/eng-plan-word eng (lay/PL-H1-BYTES))))
-                                         (r5 (drv/cu-memcpy-h2d-async (fx+ slab (lay/eng-plan-word eng (lay/PL-WEIGHTS-OFF))) (fx+ hs (drv/AG-ST-IO-OFF)) 4096 st))
-                                         (r6 (if (fx= r5 0) (pipe/launch-init-f32! eng (lay/eng-p eng (lay/P-MMAX-TMP)) (NEG-1E30-BITS) 1) r5))
-                                         (r7 (if (fx= r6 0) (pipe/launch-stft-mel! eng ms 0 (lay/eng-p eng (lay/P-MMAX-TMP)) 400 0 0 0 0 1 0 1) r6))
-                                         (r8 (if (fx= r7 0) (pipe/launch-mel-norm! eng ms (lay/eng-p eng (lay/P-MMAX-TMP)) 0 1 (fx+ slab (lay/eng-plan-word eng (lay/PL-H0-OFF))) 0 1 0) r7))
-                                         (r9 (if (fx= r8 0) (pipe/launch-beam-finalize! eng 1 1 1065353216) r8))
-                                         (r10 (if (fx= r9 0) (drv/cu-stream-sync st) r9)))
-                                    (if (not (fx= r10 0))
-                                      (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r10 out-err "warmup drain failed")
-                                      (progn
-                                        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
-                                        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
-                                        (let* ((rs1 (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-FAULT)) 0 128 st))
-                                               (rs2 (if (fx= rs1 0) (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-ROW-LIVE)) 0 640 st) rs1))
-                                               (rs3 (if (fx= rs2 0) (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-ACTIVE)) 0 16 st) rs2))
-                                               (rs4 (if (fx= rs3 0) (drv/cu-stream-sync st) rs3)))
-                                          (if (not (fx= rs4 0))
-                                            (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) rs4 out-err "post-reset drain failed")
-                                            (progn
-                                              (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
-                                              (let ((garc (audit-all-graphs! eng 0 (drv/mem-u64 eng (lay/ENG-NUM-GRAPHS)))))
-                                                (cond
-                                                  ((fx> garc 0)
-                                                   (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) garc out-err "graph audit CUDA call failed"))
-                                                  ((fx= garc -2)
-                                                   (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) 0 out-err "graph audit host OOM"))
-                                                  ((not (fx= garc 0))
-                                                   (fail-create-pushed! eng gs d (drv/AG-ERR-UNSUPPORTED) 0 out-err "graph audit rejected node"))
-                                                  (t
-                                                   (let* ((pctx (drv/mem-u64 eng (lay/ENG-PRIMARY-CTX)))
-                                                          (pop-r (drv/cu-ctx-pop esc))
-                                                          (pop-ok (and (fx= pop-r 0) (fx= (drv/mem-u64 esc 0) pctx))))
-                                                     (if (or (not pop-ok) (drv/drv-fatal-latched-p gs d))
-                                                       (progn
-                                                         (if (not pop-ok)
-                                                           (cond
-                                                             ((drv/cu-is-process-fatal pop-r) (drv/drv-set-proc-fatal! gs))
-                                                             ((not (drv/drv-proc-fatal-p gs)) (drv/drv-set-dev-ctx-lost! gs d))
-                                                             (t 0))
-                                                           0)
-                                                         (let* ((uw (unwind-engine! eng nil nil))
-                                                                (disp (at uw 0))
-                                                                (worst (drv/cu-merge-err pop-r (at uw 1))))
-                                                           (drv/ag-err-write out-err (drv/AG-ERR-CONTEXT-LOST) (drv/AG-ERRCLASS-3-CONTEXT-LOST)
-                                                                             disp (if pop-ok 1 0) worst 0 "cuCtxPopCurrent failed or context mismatch at create exit")
-                                                           (drv/AG-ERR-CONTEXT-LOST)))
-                                                       (progn
-                                                         (drv/mem-w64 out-eng 0 eng)
-                                                         (drv/AG-OK)))))))))))))))))))))))))))))
+      (let* ((r0a (drv/cu-memset-d8-async slab 0 slab-b st))
+             (r0b (if (fx= r0a 0) (drv/cu-stream-sync st) r0a)))
+        (if (not (fx= r0b 0))
+          (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r0b out-err "initial zero-init A_slab failed")
+          (progn
+            (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+            ;; Step 3: Build cuBLASLt plan cache + inline empirical autotuning (events destroyed immediately on success!)
+            (let ((r-lt (ltc/lt-cache-build! eng)))
+              (if (not (fx= r-lt 0))
+                (fail-create-pushed! eng gs d (if (fx< r-lt 0) r-lt (drv/AG-ERR-CUDA))
+                                     (if (fx> r-lt 0) r-lt 0) out-err "cuBLASLt plan cache build/autotune failed")
+                ;; Step 4: Final full-slab zero clear AFTER autotuning (BEFORE uploading Mel tables & Hopper TMA maps!)
+                (progn
+                  (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+                  (let* ((r-clr0 (drv/cu-memset-d8-async slab 0 slab-b st))
+                         (r-clr1 (if (fx= r-clr0 0) (drv/cu-stream-sync st) r-clr0)))
+                    (if (not (fx= r-clr1 0))
+                      (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r-clr1 out-err "post-autotune zero-init A_slab failed")
+                      (progn
+                        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                        ;; Step 5: Upload Mel tables & Hopper FA3 TMA TensorMaps strictly AFTER final slab clear!
+                        (let ((r1 (lay/init-mel-tables! eng)))
+                          (if (not (fx= r1 0))
+                            (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r1 out-err "init Mel tables failed")
+                            (let ((rtm (if (fx>= sm-arch 90) (encode-tmaps-loop! eng bs 0 esc) 0)))
+                              (if (not (fx= rtm 0))
+                                (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) (if (fx> rtm 0) rtm 0) out-err "Hopper TMA encode/upload failed")
+                                ;; Step 6: Warm up ALL cuBLASLt plans & drain BEFORE graph capture (0 lazy allocs in capture!)
+                                (let* ((r-ltw (ltc/lt-cache-warmup! eng))
+                                       (rs0 (if (fx= r-ltw 0) (drv/cu-stream-sync st) r-ltw)))
+                                  (if (not (fx= rs0 0))
+                                    (fail-create-pushed! eng gs d (if (fx< rs0 0) rs0 (drv/AG-ERR-CUDA))
+                                                         (if (fx> rs0 0) rs0 0) out-err "pre-capture cuBLASLt warmup/sync failed")
+                                    (progn
+                                      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                                      ;; Step 7: Capture, audit BEFORE instantiate, and instantiate Decode + Encoder CUDA Graphs!
+                                      (let ((r2 (capture-graphs-loop! eng gs d bs max-m 0 esc)))
+                                        (if (not (fx= r2 0))
+                                          (fail-create-pushed! eng gs d (if (fx< r2 0) r2 (drv/AG-ERR-CUDA))
+                                                               (if (fx> r2 0) r2 0) out-err "decode graph capture/audit failed")
+                                          (let ((r2e (capture-enc-graphs-loop! eng gs d bs 0 esc)))
+                                            (if (not (fx= r2e 0))
+                                              (fail-create-pushed! eng gs d (if (fx< r2e 0) r2e (drv/AG-ERR-CUDA))
+                                                                   (if (fx> r2e 0) r2e 0) out-err "encoder graph capture/audit failed")
+                                              ;; Step 8: Warm up ALL decode + encoder graphs + H2D + Mel + beam finalize BEFORE READY
+                                              (let* ((r4a (warmup-graphs-table! eng (lay/ENG-GRAPHS-OFF) 0 (drv/mem-u64 eng (lay/ENG-NUM-GRAPHS))))
+                                                     (r4b (if (fx= r4a 0) (warmup-graphs-table! eng (lay/ENG-ENC-GRAPHS-OFF) 0 (drv/mem-u64 eng (lay/ENG-NUM-ENC-GRAPHS))) r4a)))
+                                                (if (not (fx= r4b 0))
+                                                  (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r4b out-err "graph warmup failed")
+                                                  (let* ((wk (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
+                                                         (ms (fx+ (fx+ wk (lay/eng-plan-word eng (lay/PL-H0-BYTES))) (lay/eng-plan-word eng (lay/PL-H1-BYTES))))
+                                                         (r5 (drv/cu-memcpy-h2d-async (fx+ slab (lay/eng-plan-word eng (lay/PL-WEIGHTS-OFF))) (fx+ hs (drv/AG-ST-IO-OFF)) 4096 st))
+                                                         (r6 (if (fx= r5 0) (pipe/launch-init-f32! eng (lay/eng-p eng (lay/P-MMAX-TMP)) (NEG-1E30-BITS) 1) r5))
+                                                         (r7 (if (fx= r6 0) (pipe/launch-stft-mel! eng ms 0 (lay/eng-p eng (lay/P-MMAX-TMP)) 400 0 0 0 0 1 0 1) r6))
+                                                         (r8 (if (fx= r7 0) (pipe/launch-mel-norm! eng ms (lay/eng-p eng (lay/P-MMAX-TMP)) 0 1 (fx+ slab (lay/eng-plan-word eng (lay/PL-H0-OFF))) 0 1 0) r7))
+                                                         (r9 (if (fx= r8 0) (pipe/launch-beam-finalize! eng 1 1 1065353216) r8))
+                                                         (r10 (if (fx= r9 0) (drv/cu-stream-sync st) r9)))
+                                                    (if (not (fx= r10 0))
+                                                      (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) r10 out-err "warmup drain failed")
+                                                      (progn
+                                                        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                                                        (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+                                                        (let* ((rs1 (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-FAULT)) 0 128 st))
+                                                               (rs2 (if (fx= rs1 0) (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-ROW-LIVE)) 0 640 st) rs1))
+                                                               (rs3 (if (fx= rs2 0) (drv/cu-memset-d8-async (lay/eng-p eng (lay/P-ACTIVE)) 0 16 st) rs2))
+                                                               (rs4 (if (fx= rs3 0) (drv/cu-stream-sync st) rs3)))
+                                                          (if (not (fx= rs4 0))
+                                                            (fail-create-pushed! eng gs d (drv/AG-ERR-CUDA) rs4 out-err "post-reset drain failed")
+                                                            (progn
+                                                              (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-DRAINED))
+                                                              (let* ((pctx (drv/mem-u64 eng (lay/ENG-PRIMARY-CTX)))
+                                                                     (pop-r (drv/cu-ctx-pop esc))
+                                                                     (pop-ok (and (fx= pop-r 0) (fx= (drv/mem-u64 esc 0) pctx))))
+                                                                (if (or (not pop-ok) (drv/drv-fatal-latched-p gs d))
+                                                                  (progn
+                                                                    (if (not pop-ok)
+                                                                      (cond
+                                                                        ((drv/cu-is-process-fatal pop-r) (drv/drv-set-proc-fatal! gs))
+                                                                        ((not (drv/drv-proc-fatal-p gs)) (drv/drv-set-dev-ctx-lost! gs d))
+                                                                        (t 0))
+                                                                      0)
+                                                                    (let* ((uw (unwind-engine! eng nil nil))
+                                                                           (disp (at uw 0))
+                                                                           (worst (drv/cu-merge-err pop-r (at uw 1))))
+                                                                      (drv/ag-err-write out-err (drv/AG-ERR-CONTEXT-LOST) (drv/AG-ERRCLASS-3-CONTEXT-LOST)
+                                                                                        disp (if pop-ok 1 0) worst 0 "cuCtxPopCurrent failed or context mismatch at create exit")
+                                                                      (drv/AG-ERR-CONTEXT-LOST)))
+                                                                  (progn
+                                                                    (drv/mem-w64 out-eng 0 eng)
+                                                                    (drv/AG-OK))))))))))))))))))))))))))))))))))
 
   ;; ---- 3. ag-engine-destroy (acquires per-engine call_mu AND process create_mu!) ----
   (def ag-engine-destroy ((eng i64) (out-err i64)) -> i64 (!ffi)
@@ -1308,8 +1433,17 @@
            (r-phys (fx* b-bkt bm))
            (s-bkt (ltc/pfx-bucket-for prm-len))
            (burst (drv/mem-u64 eng (lay/ENG-EFF-BURST)))
-           ;; 1. Encoder + 32-layer Cross-KV
-           (r-enc (pipe/run-encoder-and-cross-kv! eng b-real b-bkt)))
+           ;; 1. Encoder + 32-layer Cross-KV: replay exact-bucket captured CUDA Graph when b_real == b_bkt (fail-closed if missing!),
+           ;;    otherwise fall back to eager run-encoder-and-cross-kv! for partial-batch requests (b_real != b_bkt).
+           (r-enc
+             (if (fx= b-real b-bkt)
+               (let ((enc-exec (find-enc-graph-exec eng b-bkt 0 (drv/mem-u64 eng (lay/ENG-NUM-ENC-GRAPHS)))))
+                 (if (fx= enc-exec 0)
+                   (drv/AG-ERR-CUDA)
+                   (progn
+                     (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+                     (drv/cu-graph-launch enc-exec st))))
+               (pipe/run-encoder-and-cross-kv! eng b-real b-bkt))))
       (if (not (fx= r-enc 0))
         (finish-transcribe! eng gs d r-enc b-real max-new out out-err esc)
         ;; 2. Initialize decode step state in A_persist (zero post-READY allocs!)
