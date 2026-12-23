@@ -679,7 +679,8 @@
              (w7a (if (eq (car w1b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7a") w1b))
              (w7c (if (eq (car w7a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7c") w7a))
              (w9b (if (eq (car w7c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9b") w7c))
-             (w6p (if (eq (car w9b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w6-plan") w9b))
+             (w9a (if (eq (car w9b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9a") w9b))
+             (w6p (if (eq (car w9a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w6-plan") w9a))
              (w7cf (if (eq (car w6p) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cpufused") w6p))
              (w7co (if (eq (car w7cf) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cuda-ops") w7cf))
              (w7rt (if (eq (car w7co) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7rt") w7co))
@@ -687,7 +688,7 @@
              (w9c (if (eq (car w7ta) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9c") w7ta))
              (rpc (if (eq (car w9c) 'ok)
                     (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" pc-src)
-                                         (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7c) (cdr w9b) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (list "-o" pc-exe "-pthread" "-ldl" "-lm")) "")
+                                         (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7c) (cdr w9b) (cdr w9a) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (list "-o" pc-exe "-pthread" "-ldl" "-lm")) "")
                     (list 1 "" (str (cdr w9c)))))
              (rpr (if (fx= (at rpc 0) 0) (sh/exec-cmd (list pc-exe) "") rpc)))
         (cond
