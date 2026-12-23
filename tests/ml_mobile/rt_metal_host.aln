@@ -189,6 +189,26 @@
           (fc/xfree oe)
           f2)))))
 
+;; Table check over GPU names of n bytes: one STRICT row and an equal-name STRICT/FTZ pair pass, and a pair
+;; whose names differ only in the last byte fails, so no name is cut short at the FFI boundary.
+(def- long-gpu-name-ok ((sp (vec int)) (allow int) (n i64)) -> bool (!ffi)
+  (let ((tab (fc/xalloc 240))
+        (a (fc/xalloc (fx+ n 1)))
+        (b (fc/xalloc (fx+ n 1))))
+    ;; Each name is n bytes of G (71) in a zeroed n+1 block, filled in O(n).
+    (ffi-memset a 71 n)
+    (ffi-memset b 71 n)
+    (ma/write-qual-entry tab 0 sp 1 (ma/k-prof-strict) (ma/k-fam-a9) 10 allow)
+    (ma/write-qual-entry tab 120 sp 1 (ma/k-prof-ftz) (ma/k-fam-a9) 10 allow)
+    (ffi-write-ptr tab 56 a)
+    (ffi-write-ptr tab 176 b)
+    (let* ((one (fx= (ma/metal-qual-table-valid tab 1) 1))
+           (same (fx= (ma/metal-qual-table-valid tab 2) 1))
+           (_ (ffi-write-u8 b (fx- n 1) 72))
+           (differ (fx= (ma/metal-qual-table-valid tab 2) 0)))
+      (fc/xfree b) (fc/xfree a) (fc/xfree tab)
+      (and one same differ))))
+
 ;; Test 7 part B: comma prefix, STRICT-wins-under-ANY cross-profile pair, and negative table fixtures.
 (def- check-cross-profile-tables ((q-path str) (sp (vec int)) (allow int) (is-mac bool)
                                   (te int) (opts int) (cbi int) (mbi int) (out-m int)
@@ -239,7 +259,8 @@
                   (let ((ok9 (and ok8 (fx= (ma/metal-qual-table-valid tab2 2) 0))))
                     (ma/write-qual-entry tab2 0 sp 1 (ma/k-prof-strict) (ma/k-fam-a9) 10 allow)
                     (ma/write-qual-entry tab2 120 sp 1 (ma/k-prof-strict) (ma/k-fam-a9) 10 allow)
-                    (let ((ok10 (and ok9 (fx= (ma/metal-qual-table-valid tab2 2) 0) (ma/check-ledger-eq 0 0))))
+                    (let ((ok10 (and ok9 (fx= (ma/metal-qual-table-valid tab2 2) 0) (ma/check-ledger-eq 0 0)
+                                     (long-gpu-name-ok sp allow 255) (long-gpu-name-ok sp allow 256))))
                       (ma/set-env-hook (ffi-null-ptr))
                       (fc/xfree tab2) (fc/xfree tab1)
                       (if ok10 0 (ma/fail-msg "t7 cross-profile tables")))))))))))))
@@ -704,7 +725,7 @@
               (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
               (if ok-all 0 (ma/fail-msg "t11 direct init/span-maxbuf")))))))))
 
-;; Direct leaf boundary checks: string matchers, str_copy, O(1) entry_valid, and ftz_valid.
+;; Direct leaf boundary checks: string matchers, str_copy, O(1) entry_valid, and lookup_op.
 (def- check-leaf-str-and-entry () -> bool (!ffi)
   (let* ((sa (fc/xalloc-cstr "A,"))
          (sa1 (fc/xalloc-cstr "A,1"))
@@ -714,29 +735,27 @@
          (se (fc/xalloc-cstr ""))
          (dst (fc/xalloc 8))
          (e (fc/xalloc 120))
-         (ftz (fc/xalloc 8))
          (nul (ffi-null-ptr)))
-    (if (or (= sa 0) (= sa1 0) (= sa1c 0) (= sa0 0) (= sc 0) (= se 0) (= dst 0) (= e 0) (= ftz 0))
-      (progn (fc/xfree ftz) (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
+    (if (or (= sa 0) (= sa1 0) (= sa1c 0) (= sa0 0) (= sc 0) (= se 0) (= dst 0) (= e 0))
+      (progn (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
              (fc/xfree sa0) (fc/xfree sa1c) (fc/xfree sa1) (fc/xfree sa) nil)
       (progn
         (ffi-memset e 0 120)
         (ffi-write-i32 e 48 1)
         (ffi-write-i32 e 52 1001)
-        (ffi-memset ftz 0 8)
-        (ffi-write-u8 ftz 4 1)
         (let* ((s-ok (and (fx= (ma/leaf-str-op nul 0 sa 3 0) 0)
                           (fx= (ma/leaf-str-op sa 3 sa 3 0) 1)
                           (fx= (ma/leaf-str-op sa 3 sa1 4 0) 0)
                           (fx= (ma/leaf-str-op sa 3 sa1 4 1) 1)
                           (fx= (ma/leaf-str-op sa 3 sa 3 1) 0)
                           (fx= (ma/leaf-str-op sc 2 sa1 4 1) 0)
-                          (fx= (ma/leaf-str-op sc 2 sc 2 2) 1)
-                          (fx= (ma/leaf-str-op sa 3 sa 3 2) 1)
-                          (fx= (ma/leaf-str-op sa 3 sa1c 5 2) 1)
-                          (fx= (ma/leaf-str-op sa 3 sa1 4 2) 1)
-                          (fx= (ma/leaf-str-op sa 3 sa0 2 2) 0)
-                          (fx= (ma/leaf-str-op sa 3 sc 2 2) 0)
+                          (fx= (ma/leaf-str-op sc 2 sc 2 1) 0)
+                          (fx= (ma/leaf-str-op sa 3 sa1c 5 1) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa0 2 1) 0)
+                          (fx= (ma/leaf-str-op sa0 2 sa0 2 1) 1)
+                          (fx= (ma/leaf-str-op sa0 2 sa 3 1) 0)
+                          (fx= (ma/leaf-str-op se 1 se 1 0) 1)
+                          (fx= (ma/leaf-str-op se 1 se 1 1) 0)
                           (fx= (ma/leaf-str-copy nul 0 sa1c 5) 0)
                           (fx= (ma/leaf-str-copy dst 4 sa1c 5) 3)
                           (fx= (ffi-read-u8 dst 0) 65)
@@ -750,11 +769,14 @@
                           (fx= (ma/leaf-entry-valid sa 3 e 120 7) 1)
                           (fx= (ma/leaf-entry-valid sa1c 5 e 120 7) 1)
                           (fx= (ma/leaf-entry-valid sa 3 e 119 7) 0)
-                          (fx= (ma/leaf-entry-valid sa 3 e 120 6) 0)
-                          (fx= (ma/leaf-ftz-valid ftz 7) 0)
-                          (fx= (ma/leaf-ftz-valid ftz 8) 1)))
-               (_ (ffi-write-u8 ftz 3 1))
-               (f-ok (and e-ok (fx= (ma/leaf-ftz-valid ftz 8) 0)))
+                          (fx= (ma/leaf-entry-valid sa 3 e 120 6) 0)))
+               ;; FTZ profile 5-tuple: denormals kept needs sign n/a, and the result sign is 1 or 2.
+               (_ (ffi-write-i32 e 48 2))
+               (f0 (and e-ok (fx= (ma/leaf-entry-valid sa 3 e 120 7) 0)))
+               (_ (ffi-write-u8 e 68 1))
+               (f1 (and f0 (fx= (ma/leaf-entry-valid sa 3 e 120 7) 1)))
+               (_ (ffi-write-u8 e 67 1))
+               (f-ok (and f1 (fx= (ma/leaf-entry-valid sa 3 e 120 7) 0)))
                ;; lookup_op direct edges: short slice -> 3, dev/os/msl/valid/allow/policy priority,
                ;; strict > ftz, dup -> 29.
                (lst (fc/xalloc 32))
@@ -782,19 +804,19 @@
                                          (fx= (ma/leaf-lookup-op lst 32 1 2 111) 0)
                                          (fx= (ma/leaf-lookup-op lst 32 0 0 128) 28))))
                            (fc/xfree lst) k2)))))
-          (fc/xfree ftz) (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
+          (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
           (fc/xfree sa0) (fc/xfree sa1c) (fc/xfree sa1) (fc/xfree sa)
           (and f-ok l-ok))))))
 
-;; Direct leaf boundary checks: 2^48 budget arithmetic, umulh margin, plan_scan/env/init_check_bufs edges.
+;; Direct leaf boundary checks: 2^48 budget arithmetic, umulh margin, plan_gate/init_check_bufs edges.
 (def- check-leaf-budget-plan-bufs () -> bool (!ffi)
   (let* ((bi (fc/xalloc 88)) (obi (fc/xalloc 88)) (pr (fc/xalloc 24))
-         (io (fc/xalloc 96)) (env (fc/xalloc 48)) (dem (fc/xalloc 48))
+         (meta (fc/xalloc 512)) (env (fc/xalloc 48)) (dem (fc/xalloc 48))
          (plan (fc/xalloc 128)) (tens (fc/xalloc 128)) (lio (fc/xalloc 16))
          (cap48 281474976710656) (nul (ffi-null-ptr)))
-    (if (or (= bi 0) (= obi 0) (= pr 0) (= io 0) (= env 0) (= dem 0) (= plan 0) (= tens 0) (= lio 0))
+    (if (or (= bi 0) (= obi 0) (= pr 0) (= meta 0) (= env 0) (= dem 0) (= plan 0) (= tens 0) (= lio 0))
       (progn (fc/xfree lio) (fc/xfree tens) (fc/xfree plan) (fc/xfree dem) (fc/xfree env)
-             (fc/xfree io) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi) nil)
+             (fc/xfree meta) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi) nil)
       (progn
         (ffi-memset bi 0 88) (ffi-memset pr 0 24)
         (ffi-write-u64 bi 0 900000000) (ffi-write-u64 bi 16 1000) (ffi-write-u64 pr 0 100000000)
@@ -809,23 +831,18 @@
                (b3 (and b2 (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 0)))
                (_ (ffi-write-i32 pr 0 -1)) (_ (ffi-write-i32 pr 4 -1))
                (b4 (and b3 (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 0)))
-               ;; plan_meta/scan/env fail-closed edges: short slices, bad opcode 16 -> 8,
-               ;; max_gx > u32 -> 14, r5+w >= 2^48 -> 17.
-               (_ (ffi-memset io 0 96)) (_ (ffi-memset env 0 48))
+               ;; plan_gate fail-closed edges: short slices -> 1, bad opcode 16 -> 8, max_gx > u32 -> 14
+               ;; with a saturated demand, r5+w >= 2^48 -> 17. rt_metal_gate.aln covers the rest.
+               (_ (ffi-memset meta 0 512)) (_ (ffi-memset env 0 48))
                (_ (ffi-memset plan 0 128)) (_ (ffi-memset tens 0 128))
-               (_ (ffi-write-i32 plan 4 1)) (_ (ffi-write-i32 io 8 1))
-               (_ (ffi-write-u16 plan 16 16))
-               (p1 (and b4
-                        (fx= (ma/leaf-plan-meta plan 128 io 96) 1)
-                        (fx= (ma/leaf-plan-scan plan 15 tens 16 io 96) 1)
-                        (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 8)))
-               (_ (ffi-write-u16 plan 16 4)) (_ (ffi-write-i32 io 40 65536))
-               (_ (ffi-write-i32 plan 48 65536))
-               (p2 (and p1 (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 0)
-                        (fx= (ma/leaf-plan-env env 48 io 96 dem 48) 14)
-                        (fx= (ffi-read-u32 dem 12) 4294967295)))
-               (_ (ffi-write-u64 io 24 (- cap48 1))) (_ (ffi-write-u64 io 32 1))
-               (p3 (and p2 (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 17)))
+               (_ (ffi-write-i32 meta 0 1)) (_ (ffi-write-i32 meta 60 32)) (_ (ffi-write-i32 meta 72 65536))
+               (_ (ffi-write-i32 plan 4 1)) (_ (ffi-write-u16 plan 16 16))
+               (gate (lambda ((ml i64) (pl i64) (r5 int) (w int)) -> i64
+                       (ma/leaf-plan-gate meta ml plan pl tens 16 env 48 dem 48 1 0 1 0 r5 w)))
+               (p1 (and b4 (fx= (gate 511 80 0 0) 1) (fx= (gate 512 15 0 0) 1) (fx= (gate 512 80 0 0) 8)))
+               (_ (ffi-write-u16 plan 16 4)) (_ (ffi-write-i32 plan 48 65536))
+               (p2 (and p1 (fx= (gate 512 80 0 0) 14) (fx= (ffi-read-u32 dem 12) 4294967295)))
+               (p3 (and p2 (fx= (gate 512 80 (- cap48 1) 1) 17)))
                ;; init_check_bufs: short tens -> 21, r5=0/r5>max -> 21, short/oversize span -> -21,
                ;; Apple lio=NULL -> 0, 2^48 -> 27.
                (_ (ffi-memset tens 0 128)) (_ (ffi-write-i32 tens 4 1)) (_ (ffi-write-u64 tens 24 64))
@@ -840,7 +857,7 @@
                (_ (ffi-write-u64 tens 24 128))
                (u1 (and u0 (fx= (ma/leaf-init-check-bufs tens 32 nul 0 32 64) -21))))
           (fc/xfree lio) (fc/xfree tens) (fc/xfree plan) (fc/xfree dem) (fc/xfree env)
-          (fc/xfree io) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi)
+          (fc/xfree meta) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi)
           u1)))))
 
 ;; Regressions: (1) 63-char vs 64-char mock host IDs truncate identically to baseline/Apple 64B buffer;
@@ -908,7 +925,7 @@
           (fc/xfree tab) (fc/xfree o64) (fc/xfree o63) (fc/xfree s64) (fc/xfree s63)
           ok-all)))))
 
-;; Linear-time 4-phase MSD radix qualification-table validator checks: heap path (cnt=140 > 64) with
+;; Qualification-table checks over C memory: 140 rows with
 ;; compatible STRICT/FTZ pairs, 3-entry duplicate rejection, unsorted non-adjacent prefix conflict,
 ;; pair+prefix conflict, and disjoint exact-vs-comma ("DevX,2" vs "DevX,2,") acceptance.
 (def- alloc-dev-strs ((sbuf int) (i i64) (n i64)) -> bool (!ffi)
@@ -930,7 +947,8 @@
       (ffi-write-ptr tab (fx* idx 120) (ffi-read-ptr sbuf (fx* k 8)))
       (fill-qual-table-rows tab sbuf sp (fx+ i 1) n))))
 
-(def- check-qual-table-radix ((sp (vec int))) -> bool (!ffi)
+;; Check table acceptance and rejection on the rows above.
+(def- check-qual-table-rows ((sp (vec int))) -> bool (!ffi)
   (let* ((n-pairs 70) (cnt 140)
          (tab (fc/xalloc (fx* cnt 120)))
          (sbuf (fc/xalloc (fx* n-pairs 8)))
@@ -945,7 +963,7 @@
                 (if (not (alloc-dev-strs sbuf 0 n-pairs)) nil
                   (progn
                     (fill-qual-table-rows tab sbuf sp 0 cnt)
-                    ;; 1) 140 valid entries (70 compatible STRICT/FTZ pairs, reversed order, heap path > 64).
+                    ;; 1) 140 valid entries (70 compatible STRICT/FTZ pairs, reversed order).
                     (let* ((ok1 (fx= (ma/metal-qual-table-valid tab cnt) 1))
                            ;; 2) Unsorted non-adjacent strict comma-prefix conflict ("Dev0," vs "Dev0,1").
                            (_ (ffi-write-ptr tab 0 spfx))
@@ -955,7 +973,7 @@
                            (_ (ffi-write-ptr tab 0 last-s)) (_ (ffi-write-ptr tab 240 last-s))
                            (ok3 (and ok2 (fx= (ma/metal-qual-table-valid tab cnt) 0)))
                            ;; 4) 3-entry duplicate runs in all 3 permutations of {STRICT, STRICT, FTZ}
-                           ;;    so radix partitioning exercises every profile ordering into the ++run > 2u rejection.
+                           ;;    so a third row is rejected in every profile order.
                            (_ (ma/write-qual-entry tab 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
                                                    (ma/default-metal-allow)))
                            (_ (ma/write-qual-entry tab 120 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
@@ -1649,47 +1667,21 @@
       (ffi-write-u16 sb (fx+ 16386 (fxshl j 2)) 10854)
       (e7-fill-c2-kv-exp sb (fx+ j 1)))))
 
-;; Verify Wave E7 portable + Apple host leaves: e7_radix_step, verify_class1_kv, prep_class2,
+;; Verify Wave E7 Apple host leaves: verify_class1_kv, prep_class2,
 ;; verify_class2_kv, and fill_matmul_xf (bounds, error rejection, exact bit outputs, and mismatch fail-closed).
 (def- check-e7-metal-leaves () -> bool (!ffi)
-  (let* ((ord (fc/xalloc 32)) (keys (fc/xalloc 8)) (rbuf (fc/xalloc 2088))
-         (sb (fc/xalloc 16512)) (wb (fc/xalloc 2048)) (xf (fc/xalloc 1024)))
-    (if (or (= ord 0) (= keys 0) (= rbuf 0) (= sb 0) (= wb 0) (= xf 0))
-      (progn (fc/xfree xf) (fc/xfree wb) (fc/xfree sb) (fc/xfree rbuf) (fc/xfree keys) (fc/xfree ord) nil)
+  (let* ((sb (fc/xalloc 16512)) (wb (fc/xalloc 2048)) (xf (fc/xalloc 1024)))
+    (if (or (= sb 0) (= wb 0) (= xf 0))
+      (progn (fc/xfree xf) (fc/xfree wb) (fc/xfree sb) nil)
       (progn
-        ;; 1) ampk_mtl_e7_radix_step: rejects short rbuf/ord/invalid state, partitions 3 items + pops deferred frame.
-        (ffi-memset rbuf 0 2088) (ffi-write-u64 rbuf 8 3)
-        (ffi-write-u64 ord 0 30) (ffi-write-u64 ord 8 10) (ffi-write-u64 ord 16 20)
-        (ffi-write-u8 keys 0 9) (ffi-write-u8 keys 1 2) (ffi-write-u8 keys 2 5)
-        (let* ((rx0 (and (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2087) -1)
-                         (fx= (ma/e7-radix-step ord 23 keys 3 rbuf 2088) -1)
-                         (fx= (ma/e7-radix-step ord 24 keys 1 rbuf 2088) -1)
-                         (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) 1)
-                         (= (ffi-read-u64 rbuf 0) 0) (= (ffi-read-u64 rbuf 8) 2)
-                         (= (ffi-read-u64 rbuf 32) 0) (= (ffi-read-u64 ord 16) 30)))
-               (rx1 (and rx0 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) 0)
-                         (= (ffi-read-u64 ord 0) 10) (= (ffi-read-u64 ord 8) 20) (= (ffi-read-u64 ord 16) 30)))
-               ;; Malformed signed-wrap regressions: hi=INT64_MIN on entry & deferred frame, d=INT64_MAX.
-               (_ (ffi-memset keys 0 3)) (_ (ffi-memset rbuf 0 2088))
-               (_ (ffi-write-u64 rbuf 0 1)) (_ (ffi-write-i32 rbuf 12 2147483648))
-               (_ (ffi-write-u64 rbuf 24 3))
-               (rx2 (and rx1 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
-               (_ (ffi-memset rbuf 0 2088)) (_ (ffi-write-u64 rbuf 8 3)) (_ (ffi-write-u64 rbuf 24 3))
-               (_ (ffi-write-u64 rbuf 32 1)) (_ (ffi-write-u64 rbuf 40 1))
-               (_ (ffi-write-i32 rbuf 52 2147483648))
-               (rx3 (and rx2 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
-               (_ (ffi-memset keys 7 3)) (_ (ffi-memset rbuf 0 2088)) (_ (ffi-write-u64 rbuf 8 3))
-               (_ (ffi-write-i32 rbuf 16 4294967295)) (_ (ffi-write-i32 rbuf 20 2147483647))
-               (_ (ffi-write-u64 rbuf 24 1))
-               (rx4 (and rx3 (fx= (ma/e7-radix-step ord 24 keys 3 rbuf 2088) -1)))
-               ;; 2) ampk_mtl_e7_verify_class1_kv: short slice, exact match, K[6] and V[31] mismatch reject.
+        (let* (;; 1) ampk_mtl_e7_verify_class1_kv: short slice, exact match, K[6] and V[31] mismatch reject.
                (_ (ffi-memset sb 0 16512)) (_ (e7-fill-c1-kv-exp sb 0 0))
-               (c1a (and rx4 (fx= (ma/e7-verify-c1-kv sb 16511) 0) (fx= (ma/e7-verify-c1-kv sb 16512) 1)))
+               (c1a (and (fx= (ma/e7-verify-c1-kv sb 16511) 0) (fx= (ma/e7-verify-c1-kv sb 16512) 1)))
                (_ (ffi-write-u16 sb 16396 1025))
                (c1b (and c1a (fx= (ma/e7-verify-c1-kv sb 16512) 0)))
                (_ (ffi-write-u16 sb 16396 1024)) (_ (ffi-write-u16 sb 16510 32768))
                (c1c (and c1b (fx= (ma/e7-verify-c1-kv sb 16512) 0)))
-               ;; 3) ampk_mtl_e7_prep_class2 & ampk_mtl_e7_verify_class2_kv.
+               ;; 2) ampk_mtl_e7_prep_class2 & ampk_mtl_e7_verify_class2_kv.
                (_ (ffi-memset sb 0 16512)) (_ (ffi-memset wb 0 2048))
                (c2a (and c1c (fx= (ma/e7-prep-c2 sb 1663 wb 2048 0) 0) (fx= (ma/e7-prep-c2 sb 1664 wb 2048 0) 1)
                          (fx= (ffi-read-u32 sb 256) 2147483649) (fx= (ffi-read-u32 sb 1536) 2122317824)
@@ -1705,14 +1697,14 @@
                (c2c (and c2b (fx= (ma/e7-verify-c2-kv sb 16450) 0)))
                (_ (ffi-write-u16 sb 16446 10854)) (_ (ffi-write-u16 sb 16448 0))
                (c2d (and c2c (fx= (ma/e7-verify-c2-kv sb 16450) 0)))
-               ;; 4) ampk_mtl_e7_fill_matmul_xf: bounds, invalid row, exact dyadic binary32 bits for row 0 & 1.
+               ;; 3) ampk_mtl_e7_fill_matmul_xf: bounds, invalid row, exact dyadic binary32 bits for row 0 & 1.
                (mm0 (and c2d (fx= (ma/e7-fill-mm-xf xf 1023 0) 0) (fx= (ma/e7-fill-mm-xf xf 127 1) 0)
                          (fx= (ma/e7-fill-mm-xf xf 1024 2) 0) (fx= (ma/e7-fill-mm-xf xf 1024 0) 1)
                          (fx= (ffi-read-u32 xf 0) 1048576000) (fx= (ffi-read-u32 xf 4) 3200253952)
                          (fx= (ffi-read-u32 xf 28) 3213885440) (fx= (ffi-read-u32 xf 1020) 3213885440)
                          (fx= (ma/e7-fill-mm-xf xf 128 1) 1) (fx= (ffi-read-u32 xf 0) 3196059648)
                          (fx= (ffi-read-u32 xf 4) 1052770304) (fx= (ffi-read-u32 xf 124) 1066401792))))
-          (fc/xfree xf) (fc/xfree wb) (fc/xfree sb) (fc/xfree rbuf) (fc/xfree keys) (fc/xfree ord)
+          (fc/xfree xf) (fc/xfree wb) (fc/xfree sb)
           mm0)))))
 
 ;; Wave E3-E6 direct unit tests for metal_e3_native.o and metal_apple_e3_native.o:
@@ -1805,7 +1797,7 @@
 ;; Test 12: Direct freestanding metal_native.aln & Wave E3 leaf boundaries + hook regressions.
 (def- test-leaf-boundaries-and-regressions ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
   (let ((ok (and (check-leaf-str-and-entry) (check-leaf-budget-plan-bufs)
-                 (check-qual-table-radix sp) (check-e3-metal-probe-and-views sp)
+                 (check-qual-table-rows sp) (check-e3-metal-probe-and-views sp)
                  (check-hook-regressions q-path sp cbox))))
     (if ok 0 (ma/fail-msg "t12 leaf boundaries and hook regressions"))))
 

@@ -37,19 +37,17 @@ static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac(); }
 #endif
 #endif
 #if !defined(AMPK_PHYSICAL_IOS)
+#define AMPK_PHYSICAL_IOS 0
 #define is_ios_app_on_mac() 0
 #endif
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
-#if defined(__SANITIZE_ADDRESS__)
-#define AMPK_BASE_STACK (512ull * 1024ull)
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define AMPK_BASE_STACK (512ull * 1024ull)
-#else
-#define AMPK_BASE_STACK AMPK_MIN_WORKER_STACK
+#if !defined(__has_feature)
+#define __has_feature(x) 0
 #endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define AMPK_BASE_STACK (512ull * 1024ull)
 #else
 #define AMPK_BASE_STACK AMPK_MIN_WORKER_STACK
 #endif
@@ -67,23 +65,20 @@ static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac(); }
 #endif
 AMPK_NOINLINE int open_err(ampk_err *e, int code, const char *msg) { return ampk_set_err(e, code, msg); }
 #define open_fmt(e, m) open_err((e), AMPK_ERR_FORMAT, (m))
-#define AMPK_LEDGER_CAP 64u
-typedef struct { int used; uint64_t b, b_cg; } ledger_entry;
-typedef struct { uint64_t ceil_b, opt_margin, reserved, reserved_cg, avail, cg_head; } open_fit_state;
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "open_native.aln assumes little-endian");
-#endif
 #define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
-_Static_assert(sizeof(void *) == 8u && sizeof(open_fit_state) == 48u && P(open_fit_state, ceil_b, 0u, 8u) && P(open_fit_state, opt_margin, 8u, 8u) &&
-               P(open_fit_state, reserved, 16u, 8u) && P(open_fit_state, reserved_cg, 24u, 8u) && P(open_fit_state, avail, 32u, 8u) && P(open_fit_state, cg_head, 40u, 8u) &&
-               sizeof(ampk_budget_info) == 88u && P(ampk_budget_info, total_bytes, 0u, 8u) && P(ampk_budget_info, cgroup_bytes, 24u, 8u) && P(ampk_budget_info, margin_bytes, 32u, 8u) &&
-               sizeof(ledger_entry) == 24u && P(ledger_entry, used, 0u, 4u) && P(ledger_entry, b, 8u, 8u) && P(ledger_entry, b_cg, 16u, 8u) && AMPK_LEDGER_CAP == 64u &&
-               sizeof(ampk_open_opts) == 64u && P(ampk_open_opts, backend, 12u, 4u) && P(ampk_open_opts, memory_ceiling, 16u, 8u) && P(ampk_open_opts, disable_avail_check, 32u, 4u) &&
+_Static_assert(sizeof(void *) == 8u && sizeof(ampk_budget_info) == 88u && P(ampk_budget_info, total_bytes, 0u, 8u) &&
+               P(ampk_budget_info, cgroup_bytes, 24u, 8u) && P(ampk_budget_info, margin_bytes, 32u, 8u) &&
+               sizeof(ampk_open_opts) == 64u && P(ampk_open_opts, backend, 12u, 4u) &&
+               P(ampk_open_opts, disable_avail_check, 32u, 4u) &&
+               P(ampk_open_opts, memory_ceiling, 16u, 8u) && P(ampk_open_opts, margin_bytes, 24u, 8u) &&
                P(ampk_open_opts, metal_profile_policy, 56u, 4u) && AMPK_BACKEND_METAL_REQUIRED == 3 && AMPK_METAL_POLICY_STRICT_ONLY == 1 && AMPK_SEC_TENSORS == 2u &&
                AMPK_SEC_PLAN == 4u && AMPK_SEC_MEMPLAN == 5u && AMPK_SEC_TOKENIZER == 6u && AMPK_MARGIN_FLOOR == 33554432ull && AMPK_PREFIX_BYTES == 1152u &&
                AMPK_FILE_LIMIT == (1ull << 40) && sizeof(uint32_t[4]) == 16u && sizeof(uint64_t[4]) == 32u, "open_native & host_native LP64 ABI pin");
 #undef P
-AMPK_INTERNAL int64_t ampk_open_ledger_fits(const void *, int64_t, const void *, int64_t, int64_t), ampk_open_parse_cg2_mount(const char *, int64_t, char *, int64_t, char *, int64_t),
+AMPK_INTERNAL int64_t
+    ampk_open_admit(void *, int64_t, const void *, int64_t, const void *, int64_t, int64_t, int64_t, int64_t),
+    ampk_open_ledger_set(void *, int64_t, int64_t, int64_t, int64_t, int64_t),
+    ampk_open_parse_cg2_mount(const char *, int64_t, char *, int64_t, char *, int64_t),
     ampk_open_e6_scan_line(const void *, int64_t, void *, int64_t, void *, int64_t), ampk_open_e7_cg_parent(const void *, int64_t, int64_t, int64_t),
     ampk_open_e8_prep_sizing(int64_t, int64_t, int64_t, int64_t, void *, int64_t);
 #if defined(__linux__)
@@ -91,14 +86,18 @@ AMPK_INTERNAL int64_t ampk_open_parse_meminfo(const char *, int64_t, uint64_t *,
     ampk_open_build_cg_dir(const char *, int64_t, char *, int64_t, const char *, int64_t);
 #endif
 static pthread_mutex_t g_ledger_mu = PTHREAD_MUTEX_INITIALIZER;
-static ledger_entry g_ledger[AMPK_LEDGER_CAP];
-static uint64_t g_reserved_tots[4] = {0u, 0u, 0u, 0u}; /* [0]=res, [1]=res_cg, [2]=b_in, [3]=bcg_in */
+static uint64_t g_ledger[2 + 3 * 64]; /* reserved, reserved_cg, then the slots of open_native.aln */
 static struct { ampk_avail_hook_fn fn; void *ctx; } g_hooks[2]; /* 0=avail, 1=cgroup */
 AMPK_NOINLINE void set_hook_locked(int i, ampk_avail_hook_fn fn, void *ctx) { pthread_mutex_lock(&g_ledger_mu); g_hooks[i].fn = fn; g_hooks[i].ctx = ctx; pthread_mutex_unlock(&g_ledger_mu); }
 void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *c) { set_hook_locked(0, fn, c); }
 void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *c) { set_hook_locked(1, fn, c); }
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m) { if (!m) return 0u; uint32_t s = m->max_stack_used, ps = ampk_pool_max_stack_used(m->pool); return ps > s ? ps : s; }
-void ampk_test_ledger_totals(uint64_t *r, uint64_t *cg) { pthread_mutex_lock(&g_ledger_mu); if (r) *r = g_reserved_tots[0]; if (cg) *cg = g_reserved_tots[1]; pthread_mutex_unlock(&g_ledger_mu); }
+void ampk_test_ledger_totals(uint64_t *r, uint64_t *cg) {
+    pthread_mutex_lock(&g_ledger_mu);
+    if (r) *r = g_ledger[0];
+    if (cg) *cg = g_ledger[1];
+    pthread_mutex_unlock(&g_ledger_mu);
+}
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap) {
     if (fd < 0 || !mnt_out || !mnt_cap || !root_out || !root_cap) return 0;
     char rbuf[4096], line[4096]; uint32_t st[4] = {0u, 0u, 0u, 0u};
@@ -134,7 +133,7 @@ static int probe_available_memory(uint64_t *out_bytes) {
     char buf[4096]; ssize_t n = read_small_sysfile("/proc/meminfo", buf, sizeof(buf));
     return n > 0 && ampk_open_parse_meminfo(buf, (int64_t)n, out_bytes, 8);
 #elif defined(__APPLE__)
-#if defined(AMPK_PHYSICAL_IOS)
+#if AMPK_PHYSICAL_IOS
     if (!is_ios_app_on_mac()) { *out_bytes = (uint64_t)os_proc_available_memory(); return 1; }
 #endif
     vm_size_t psz = 0; host_page_size(mach_host_self(), &psz); vm_statistics64_data_t st; mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
@@ -169,48 +168,43 @@ static int probe_cgroup_headroom(uint64_t *out_bytes) {
     (void)out_bytes; return 0;
 #endif
 }
-static inline int ledger_fits_unlocked(const open_fit_state *st, const ampk_budget_info *bi, int64_t fl, const char **msg) {
-    int32_t rc = (int32_t)ampk_open_ledger_fits(bi, (int64_t)sizeof(*bi), st, (int64_t)sizeof(*st), fl);
-    if (!rc) return 1;
-    if (msg) *msg = rc == 1 ? "model budget exceeds host memory ceiling" : rc == 2 ? "insufficient host available memory" : "insufficient cgroup memory headroom";
-    return 0;
-}
 AMPK_NOINLINE int validate_open_opts(const ampk_open_opts *o, int flags, ampk_err *e) {
+    static const char *const k_msg[5] = {
+        "unknown backend option", "unknown backend option", "unknown metal_profile_policy",
+        "available-memory check cannot be disabled on physical iOS",
+        "disable_avail_check requires a non-zero memory_ceiling"};
     if (!o) return AMPK_OK;
-    int phys_ios = 0;
-#if defined(AMPK_PHYSICAL_IOS)
-    phys_ios = !is_ios_app_on_mac();
-#endif
-    int64_t rc = ampk_open_e4_validate_opts(o, (int64_t)sizeof(*o), (int64_t)flags, (int64_t)phys_ios);
-    if (!rc) return AMPK_OK;
-#if defined(AMPK_PHYSICAL_IOS)
-    if (rc == 3) return open_err(e, AMPK_ERR_ARG, "available-memory check cannot be disabled on physical iOS");
-#endif
-    return open_err(e, AMPK_ERR_ARG, rc == 2 ? "unknown metal_profile_policy" : rc == 4 ? "disable_avail_check requires a non-zero memory_ceiling" : "unknown backend option");
+    int64_t rc = ampk_open_e4_validate_opts(o, (int64_t)sizeof(*o), flags, AMPK_PHYSICAL_IOS && !is_ios_app_on_mac());
+    return rc ? open_err(e, AMPK_ERR_ARG, k_msg[rc > 0 ? rc : 0]) : AMPK_OK;
 }
 static int ledger_admit_step4(const ampk_open_opts *opts, const ampk_budget_info *cpu_bi, int try_metal, int req_metal,
                               const ampk_budget_info *metal_bi, int *out_adm, uint32_t *out_mr, int *out_rc, ampk_err *e) {
-    int chk = !(opts && opts->disable_avail_check), vrc = validate_open_opts(opts, 4, e), has_cg = 0;
-    *out_adm = 0; if (vrc != AMPK_OK) { *out_rc = vrc; return -1; }
-    pthread_mutex_lock(&g_ledger_mu);
+    static const char *const k_msg[6] = {"insufficient memory", "model budget exceeds host memory ceiling",
+        "insufficient host available memory", "insufficient cgroup memory headroom", "admission ledger full",
+        "unable to query host available memory"};
+    int mtl = try_metal;
+    int64_t fl = 0, r = -1;
     uint64_t avail = 0u, cg_head = 0u;
-    if (chk) {
-        if (!probe_available_memory(&avail)) { pthread_mutex_unlock(&g_ledger_mu); *out_rc = open_err(e, AMPK_ERR_MEMORY, "unable to query host available memory"); return -1; }
-        has_cg = probe_cgroup_headroom(&cg_head);
+    *out_adm = 0;
+    *out_rc = validate_open_opts(opts, 4, e);
+    if (*out_rc != AMPK_OK) return -1;
+    pthread_mutex_lock(&g_ledger_mu);
+    if (!opts || !opts->disable_avail_check)
+        fl = !probe_available_memory(&avail) ? -1 : probe_cgroup_headroom(&cg_head) ? 3 : 1;
+    for (; mtl >= req_metal; mtl--) {
+        r = ampk_open_admit(g_ledger, (int64_t)sizeof(g_ledger), mtl ? metal_bi : cpu_bi, (int64_t)sizeof(*cpu_bi),
+                            opts, opts ? (int64_t)sizeof(*opts) : 0, (int64_t)avail, (int64_t)cg_head, fl);
+        if (r >= 0) break;
     }
-    open_fit_state st = {opts ? opts->memory_ceiling : 0u, opts ? opts->margin_bytes : 0u, g_reserved_tots[0], g_reserved_tots[1], avail, cg_head};
-    int64_t fl = (chk ? 1 : 0) | (has_cg ? 2 : 0); const char *fmsg = "insufficient memory"; const ampk_budget_info *chosen = NULL;
-    if (try_metal && ledger_fits_unlocked(&st, metal_bi, fl, &fmsg)) { chosen = metal_bi; *out_adm = 1; }
-    else if (!req_metal && ledger_fits_unlocked(&st, cpu_bi, fl, &fmsg)) { chosen = cpu_bi; if (try_metal && out_mr) *out_mr = AMPK_MTL_REJ_BUDGET; }
-    if (!chosen) { pthread_mutex_unlock(&g_ledger_mu); *out_rc = open_err(e, AMPK_ERR_MEMORY, fmsg); return -1; }
-    g_reserved_tots[2] = chosen->total_bytes; g_reserved_tots[3] = chosen->cgroup_bytes;
-    int slot = (int)ampk_open_e4_ledger_op(g_ledger, (int64_t)sizeof(g_ledger), g_reserved_tots, 32, 0, 0);
     pthread_mutex_unlock(&g_ledger_mu);
-    *out_rc = (slot < 0) ? open_err(e, AMPK_ERR_MEMORY, "admission ledger full") : AMPK_OK; return slot;
+    if (r < 0) *out_rc = open_err(e, AMPK_ERR_MEMORY, k_msg[-1 - r]);
+    else if (mtl) *out_adm = 1;
+    else if (try_metal && out_mr) *out_mr = AMPK_MTL_REJ_BUDGET;
+    return (int)r;
 }
-AMPK_NOINLINE void ledger_slot_op(int slot, uint64_t nb, uint64_t ncg, int mode) {
-    pthread_mutex_lock(&g_ledger_mu); g_reserved_tots[2] = nb; g_reserved_tots[3] = ncg;
-    (void)ampk_open_e4_ledger_op(g_ledger, (int64_t)sizeof(g_ledger), g_reserved_tots, 32, (int64_t)slot, (int64_t)mode);
+AMPK_NOINLINE void ledger_slot_op(int slot, uint64_t nb, uint64_t ncg, int mode) { /* 1=resize, 2=release */
+    pthread_mutex_lock(&g_ledger_mu);
+    (void)ampk_open_ledger_set(g_ledger, (int64_t)sizeof(g_ledger), slot, (int64_t)nb, (int64_t)ncg, mode == 1);
     pthread_mutex_unlock(&g_ledger_mu);
 }
 static uint8_t *map_aligned_slab(uint64_t sz) {

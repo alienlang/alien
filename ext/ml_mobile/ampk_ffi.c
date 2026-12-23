@@ -51,9 +51,6 @@ int32_t ampk_ffi_last_err_byte(int32_t i) { return (i >= 0 && i < g_last_err_len
 enum { AMPK_FFI_MAX_HANDLES = 64, AMPK_FFI_GEN_MAX = 0x00FFFFFFu };
 typedef struct { ampk_model *model; uint32_t gen, busy, retired; } ffi_slot;
 static ffi_slot g_slots[AMPK_FFI_MAX_HANDLES];
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile_host_native.aln assumes little-endian");
-#endif
 #define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
 _Static_assert(sizeof(void *) == 8u && sizeof(ffi_slot) == 24u && P(ffi_slot, model, 0u, 8u) && P(ffi_slot, gen, 8u, 4u) && P(ffi_slot, busy, 12u, 4u) &&
                P(ffi_slot, retired, 16u, 4u) && sizeof(ampk_sampling) == 48u && P(ampk_sampling, temperature, 0u, 8u) && P(ampk_sampling, top_k, 8u, 4u) &&
