@@ -1,0 +1,960 @@
+;;; ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln -- Wave 8D freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_llama3_tp4.h (w8d_l3_*).
+;;;
+;;; Implements in-place RtLlama3Model teardown handle collection, buffer allocation planning &
+;;; QKV alias wiring, L3 split-K item extraction / application / gemm_name formatting, 7-matrix
+;;; sharded weight table & binary checkpoint header planning, zero-snprintf HF tensor naming &
+;;; chunk-step geometry, model init & signature hashing, layer compute & step-epilogue op
+;;; planners, W4T GEMV batch-chunk planner, graph/agree/commit mode & preflight builders,
+;;; LLAMA3_* dispatch precondition/arg validation, and ASCII reply formatting.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_llama3_tp4.h).
+(def xa-w8d-b-layout-src ()
+  '(
+    ;; Close collection header (24 B) followed by graphs/events/ptrs arrays.
+    (struct-layout W8dL3CloseHdr
+      (n_graphs i64) (n_evs i64) (n_ptrs i64))
+
+    ;; One buffer allocation entry emitted by w8d_l3_plan_buffers (40 B, 5 x i64).
+    ;; kind: 0=raw CUdeviceptr at m_off, 1=RtSlot at m_off (dtype, numel), 2=qkv_alias setup.
+    (struct-layout W8dL3BufSpec
+      (kind i64) (m_off i64) (nbytes i64) (dtype i64) (numel i64))
+
+    ;; 7-matrix weight table & binary checkpoint metadata (304 B).
+    ;; [0..56): n[7]; [56..112): k[7]; [112..168): row_sharded[7]; [168..224): row_off[7];
+    ;; [224..280): col_off[7]; [280..320): expect_hdr[10] (u32); [320..344): max_rows, tmp_bytes, scale_bits.
+    (struct-layout W8dL3WtTail
+      (max_rows i64) (tmp_bytes i64) (scale_bits i64))
+
+    ;; HF matrix chunking request (96 B, 12 x i64).
+    (struct-layout W8dL3HfChunkReq
+      (rank i64) (n i64) (k i64) (padded_k i64)
+      (row_sharded i64) (chunk_rows i64) (es i64) (data_off i64)
+      (t_begin i64) (src_row_bytes i64) (col_off i64) (dst_row_bytes i64))
+
+    ;; HF matrix chunking step output (64 B, 8 x i64).
+    (struct-layout W8dL3HfChunkOut
+      (take i64) (contiguous i64) (file_off i64) (upload_bytes i64)
+      (k_bytes i64) (quant_grid i64) (err i64) (pad0 i64))
+
+    ;; Model initialization scalar config (64 B, 8 x i64).
+    (struct-layout W8dL3InitCfg
+      (pg_id i64) (rank i64) (world i64) (batch i64)
+      (capacity i64) (graphs i64) (fixture i64) (batch_inv_env i64))
+
+    ;; One compute micro-op emitted by w8d_l3_compute_plan (64 B, 8 x i64).
+    ;; kind: 1=NORM, 2=LINEAR(mat_off in u0), 3=ROPE(h=u0, ld=u1), 4=QKV_SPLIT(qd=u0, kvd=u1),
+    ;;       5=PAGED(q=u0, kv=u1, d=u2), 6=SWIGLU(f=u0, ld=u1), 7=ROWPAR(w_idx=u0).
+    (struct-layout W8dL3Op
+      (kind i64) (p0 u64) (p1 u64) (p2 u64) (p3 u64) (u0 i64) (u1 i64) (u2 i64))
+
+    ;; Step epilogue plan emitted by w8d_l3_step_epilogue_plan (88 B, 11 x i64).
+    ;; coll_kind: 0=none, 1=ar_f32_am, 2=ar_bf16_gathered, 3=ag_bf16_local.
+    (struct-layout W8dL3Epilogue
+      (local_vocab i64) (width i64) (shard i64) (rec_elems i64)
+      (head_out u64) (zero_elems i64) (coll_kind i64) (coll_in u64)
+      (coll_out u64) (coll_cnt i64) (am_mode i64))
+
+    ;; One W4T GEMV batch chunk (40 B, 5 x i64).
+    (struct-layout W8dL3W4tChunk
+      (a_ptr u64) (y_ptr u64) (b i64) (gx i64) (gy i64))
+
+    ;; Graph/agree/commit mode request (64 B, 8 x i64).
+    ;; op: 0=agree_reason, 1=graph_mode, 2=build_preflight.
+    (struct-layout W8dL3ModeReq
+      (op i64) (graphs i64) (all_want i64) (fx_graph_ok i64)
+      (step_ok i64) (local_ok i64) (pg_id i64) (aux i64))
+
+    ;; Mode/preflight output (48 B, 6 x i64).
+    (struct-layout W8dL3ModeOut
+      (step_out i64) (mode_out i64) (collective i64) (err_code i64)
+      (pf_op i64) (pf_meta3 i64))
+
+    ;; Dispatch validation output (32 B, 4 x i64).
+    ;; action: >0 valid vid to run, -1 invalid args, -2 capture/model error, -3 close parked twin error.
+    (struct-layout W8dL3DispOut
+      (action i64) (iv i64) (uh u64) (err_code i64))))
+
+;; Private ASCII formatting & strict integer parsing helpers.
+(def xa-w8d-b-util-src ()
+  '(
+    ;; Appends k bytes (k <= 8) packed little-endian in w to dst[pos..lim); returns new pos or -1.
+    (def- w8b_put_lit ((dst (slice u8 mut)) (pos i64) (lim i64) (w i64) (k i64)) -> i64
+      (if (or (< pos 0) (< k 0) (> k (- lim pos))) (return -1))
+      (let ((i i64 0) (v i64 w))
+        (while (< i k)
+          (put! dst (+ pos i) (bit-and v 255))
+          (set! v (shr v 8))
+          (set! i (+ i 1)))
+        (return (+ pos k))))
+
+    ;; Appends unsigned decimal u64 to dst[pos..lim); returns new pos or -1.
+    (def- w8b_put_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (or (< pos 0) (>= pos lim)) (return -1))
+      (let ((cur i64 val) (start i64 pos) (p i64 pos))
+        (while (= 1 1)
+          (if (>= p lim) (return -1))
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst p (+ 48 r))
+            (set! p (+ p 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at dst lo)))
+              (put! dst lo (at dst hi))
+              (put! dst hi tmp)
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1)))))
+        (return p)))
+
+    ;; Appends signed decimal i64 to dst[pos..lim); returns new pos or -1.
+    (def- w8b_put_i64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (< val 0)
+        (progn
+          (if (or (< pos 0) (>= pos lim)) (return -1))
+          (put! dst pos 45)
+          (return (call-leaf w8b_put_u64 dst (+ pos 1) lim (- 0 val))))
+        (return (call-leaf w8b_put_u64 dst pos lim val))))
+
+    ;; Parses strict unsigned u64 decimal from s; writes out[ooff..ooff+8), returns 1 ok / 0 fail.
+    (def- w8b_parse_u64 ((s (slice u8)) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) (+ ooff 8))) (return 0))
+        (let ((v i64 0) (i i64 0) (m10 i64 1844674407370955161))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v m10) (and (= v m10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out ooff v)
+          (return 1))))
+
+    ;; Parses strict signed int in [lo, hi] from s; writes i64 to out[ooff..ooff+8), returns 1 ok / 0 fail.
+    (def- w8b_parse_int_range ((s (slice u8)) (lo i64) (hi i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) (+ ooff 8))) (return 0))
+        (let ((neg i64 (if (= (at s 0) 45) 1 0)) (v i64 0) (i i64 0) (m10 i64 1844674407370955161))
+          (set! i neg)
+          (if (>= i n) (return 0))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v m10) (and (= v m10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (if (u> v (+ 9223372036854775807 neg)) (return 0))
+          (let ((sv i64 (if (= neg 1) (if (u> v 9223372036854775807) (shl 1 63) (- 0 v)) v)))
+            (if (or (< sv lo) (> sv hi)) (return 0))
+            (put-u64! out ooff sv)
+            (return 1)))))
+
+    ;; Helper to append one non-zero u64 handle into out_arr[base + idx*8]; returns -1 on capacity overflow.
+    (def- w8b_push_u64 ((dst (slice u8 mut)) (base i64) (idx i64) (cap i64) (val i64)) -> i64
+      (if (< idx 0) (return -1))
+      (if (= val 0) (return idx))
+      (if (>= idx cap) (return -1))
+      (put-u64! dst (+ base (shl idx 3)) val)
+      (return (+ idx 1)))
+
+    ;; Emits one W8dL3BufSpec entry at slot idx inside out (40 B stride).
+    (def- w8b_put_buf ((out (slice u8 mut)) (idx i64) (kind i64) (moff i64) (nb i64) (dt i64) (num i64)) -> i64
+      (let ((oo i64 (* idx 40)))
+        (field-put! W8dL3BufSpec kind out oo kind)
+        (field-put! W8dL3BufSpec m_off out oo moff)
+        (field-put! W8dL3BufSpec nbytes out oo nb)
+        (field-put! W8dL3BufSpec dtype out oo dt)
+        (field-put! W8dL3BufSpec numel out oo num)
+        (return (+ idx 1))))
+
+    ;; Emits one W8dL3Op entry at slot idx inside out (64 B stride).
+    (def- w8b_put_op ((out (slice u8 mut)) (idx i64) (kind i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+                      (u0 i64) (u1 i64) (u2 i64)) -> i64
+      (let ((oo i64 (shl idx 6)))
+        (field-put! W8dL3Op kind out oo kind)
+        (field-put! W8dL3Op p0 out oo p0)
+        (field-put! W8dL3Op p1 out oo p1)
+        (field-put! W8dL3Op p2 out oo p2)
+        (field-put! W8dL3Op p3 out oo p3)
+        (field-put! W8dL3Op u0 out oo u0)
+        (field-put! W8dL3Op u1 out oo u1)
+        (field-put! W8dL3Op u2 out oo u2)
+        (return (+ idx 1))))))
+
+;; Model teardown, buffer allocation, L3 split-K planning, and weight/HF table leaves.
+(def xa-w8d-b-setup-src ()
+  '(
+    ;; Collects all graphs, events, and device pointers to destroy/free from RtLlama3Model (103512 B).
+    ;; out_buf layout: [0..24) W8dL3CloseHdr; [24..1320) graphs[162]; [1320..4000) evs[335]; [4000..18848) ptrs[1856].
+    ;; Capacity 1856 >= max 1792 pointers (80 layers * 22 + 32 non-layer); returns -1 if out is undersized or overflows.
+    (def w8d_l3_collect_close ((m (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len out) 18848)) (return -1))
+      (let* ((layers i64 (call-leaf w3_sext32 (load-u32 m 0)))
+             (shared i64 (if (!= (at m 103392) 0) 1 0))
+             (qa i64 (if (!= (at m 102875) 0) 1 0))
+             (ng i64 0) (ne i64 0) (np i64 0))
+        (if (or (< layers 0) (> layers 80)) (return -1))
+        (set! ng (call-leaf w8b_push_u64 out 24 ng 162 (load-u64 m 102344)))
+        (let ((i i64 0))
+          (while (< i layers)
+            (let ((lb i64 (+ 512 (* i 1216))))
+              (set! ng (call-leaf w8b_push_u64 out 24 ng 162 (load-u64 m (+ lb 1200))))
+              (set! ng (call-leaf w8b_push_u64 out 24 ng 162 (load-u64 m (+ lb 1208))))
+              (if (= shared 0)
+                (progn
+                  (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ lb 288))))
+                  (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ lb 296))))
+                  (let ((w i64 0))
+                    (while (< w 9)
+                      (let ((wb i64 (+ lb (shl w 5))))
+                        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m wb)))
+                        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ wb 8)))))
+                      (set! w (+ w 1))))
+                  (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ lb 408))))
+                  (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ lb 632)))))))
+            (set! i (+ i 1))))
+        (let ((nt i64 (+ (shl layers 1) 3)) (ti i64 0))
+          (while (< ti nt)
+            (let ((tb i64 (+ 99696 (shl ti 4))))
+              (set! ne (call-leaf w8b_push_u64 out 1320 ne 335 (load-u64 m tb)))
+              (set! ne (call-leaf w8b_push_u64 out 1320 ne 335 (load-u64 m (+ tb 8)))))
+            (set! ti (+ ti 1))))
+        (set! ne (call-leaf w8b_push_u64 out 1320 ne 335 (load-u64 m 102576)))
+        (set! ne (call-leaf w8b_push_u64 out 1320 ne 335 (load-u64 m 102584)))
+        (if (!= qa 0)
+          (progn (put-u64! m 98000 0) (put-u64! m 98224 0) (put-u64! m 98448 0)))
+        (if (!= shared 0) (put-u64! m 97792 0))
+        ;; 13 contiguous CUdeviceptr fields final_norm..gathered at 97792..97896.
+        (let ((si i64 0))
+          (while (< si 13)
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ 97792 (shl si 3)))))
+            (set! si (+ si 1))))
+        ;; 8 RtSlot.dev_ptr fields q..tokens at 97896 + 104 + 224*k.
+        (let ((ki i64 0))
+          (while (< ki 8)
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m (+ 98000 (* ki 224)))))
+            (set! ki (+ ki 1))))
+        ;; Remaining scratch: dstep, ctl_tokens.dev_ptr, l3_ws, l3_sem, qkv_out, gu_out, am_rec.
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102336)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102456)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102856)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102864)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102880)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 102888)))
+        (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 103416)))
+        (if (= shared 0)
+          (progn
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 448)))
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 456)))
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 480)))
+            (set! np (call-leaf w8b_push_u64 out 4000 np 1856 (load-u64 m 488)))))
+        (if (or (< ng 0) (< ne 0) (< np 0)) (return -1))
+        (field-put! W8dL3CloseHdr n_graphs out 0 ng)
+        (field-put! W8dL3CloseHdr n_evs out 0 ne)
+        (field-put! W8dL3CloseHdr n_ptrs out 0 np)
+        (return 0)))
+
+    ;; Plans all scratch/slot allocations for rt_llama3_buffers (up to 26 W8dL3BufSpec = 1040 B).
+    ;; Returns spec count >= 0, or -1 on invalid dimensions/overflow.
+    (def w8d_l3_plan_buffers ((m (slice u8 mut)) (sd (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len sd) 104) (< (len out) 1040)) (return -1))
+      (let* ((d i64 (call-leaf w3_sext32 (load-u32 m 4)))
+             (vocab i64 (call-leaf w3_sext32 (load-u32 m 20)))
+             (w i64 (call-leaf w3_sext32 (load-u32 m 36)))
+             (b i64 (call-leaf w3_sext32 (load-u32 m 40)))
+             (blks i64 (call-leaf w3_sext32 (load-u32 m 48)))
+             (fqkv i64 (if (!= (at m 102873) 0) 1 0))
+             (fgu i64 (if (!= (at m 102874) 0) 1 0))
+             (lam i64 (if (!= (at m 103408) 0) 1 0))
+             (ff i64 (load-i64 sd 16))
+             (lv i64 (load-i64 sd 24))
+             (qlen i64 (load-i64 sd 40))
+             (kvlen i64 (load-i64 sd 48))
+             (qkv_b i64 (load-i64 sd 88))
+             (gu_b i64 (load-i64 sd 96)))
+        (if (or (< b 1) (> b 1024) (< d 1) (> d 1048576) (< vocab 1) (> vocab 16777216)
+                (< w 1) (> w 16) (< blks 1) (> blks 1048576) (< ff 1) (< lv 1) (< qlen 1) (< kvlen 1)
+                (and (!= fqkv 0) (< qkv_b 0)) (and (!= fgu 0) (< gu_b 0)))
+          (return -1))
+        (if (or (!= (umulh b ff) 0) (!= (umulh b lv) 0)
+                (u>= (* b ff) 4611686018427387904) (u>= (* b lv) 4611686018427387904)
+                (u>= qlen 4611686018427387904) (u>= kvlen 4611686018427387904))
+          (return -1))
+        (let ((bd2 i64 (shl (* b d) 1)) (bff2 i64 (shl (* b ff) 1))
+              (blv2 i64 (shl (* b lv) 1)) (bv2 i64 (shl (* b vocab) 1))
+              (n i64 0))
+          ;; 11 raw arrays: x, attn, resid, down, normed, gate, up, pos, dstep, local_logits, gathered.
+          (set! n (call-leaf w8b_put_buf out n 0 97824 bd2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97832 bd2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97840 bd2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97848 bd2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97856 bd2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97864 bff2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97872 bff2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97816 4 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 102336 4 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97880 blv2 0 0))
+          (set! n (call-leaf w8b_put_buf out n 0 97888 bv2 0 0))
+          (if (!= fqkv 0) (set! n (call-leaf w8b_put_buf out n 0 102880 qkv_b 0 0)))
+          (if (!= fgu 0) (set! n (call-leaf w8b_put_buf out n 0 102888 gu_b 0 0)))
+          (if (and (!= fqkv 0) (= b 1))
+            (set! n (call-leaf w8b_put_buf out n 2 0 qlen 8 kvlen))
+            (progn
+              (set! n (call-leaf w8b_put_buf out n 1 97896 (shl qlen 1) 8 qlen))
+              (set! n (call-leaf w8b_put_buf out n 1 98120 (shl kvlen 1) 8 kvlen))
+              (set! n (call-leaf w8b_put_buf out n 1 98344 (shl kvlen 1) 8 kvlen))))
+          ;; attention, tokens, ctl_tokens, slots, lengths, block_table.
+          (set! n (call-leaf w8b_put_buf out n 1 98568 (shl qlen 1) 8 qlen))
+          (set! n (call-leaf w8b_put_buf out n 1 99464 (shl b 2) 2 b))
+          (set! n (call-leaf w8b_put_buf out n 1 102352 (shl b 2) 2 b))
+          (set! n (call-leaf w8b_put_buf out n 1 99240 (shl b 2) 2 b))
+          (set! n (call-leaf w8b_put_buf out n 1 99016 (shl b 2) 2 b))
+          (set! n (call-leaf w8b_put_buf out n 1 98792 (shl (* b blks) 2) 2 (* b blks)))
+          (if (!= lam 0) (set! n (call-leaf w8b_put_buf out n 0 103416 (shl (* w b) 4) 0 0)))
+          (return n))))))
+
+;; L3 split-K planning & gemm_name formatting leaves.
+(def xa-w8d-b-setup-b-src ()
+  '(
+    ;; Extracts RtL3tpSplitItem[10] (400 B) from RtLlama3Model layer[0] & head + force[10] (40 B).
+    ;; Returns bitmask (bits 0..9) of items where caller should fill default_sp via rt_l3_default_splits.
+    (def w8d_l3_build_split_items ((m (slice u8)) (force (slice u8)) (items (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len force) 40) (< (len items) 400)) (return -1))
+      (let ((use_l3 i64 (if (!= (at m 102848) 0) 1 0)) (mask i64 0) (i i64 0))
+        (while (< i 10)
+          (let* ((moff i64 (if (< i 7) (+ 512 (shl i 5)) (if (= i 7) 480 (if (= i 8) 736 768))))
+                 (words i64 (load-u64 m moff))
+                 (wn i64 (load-u32 m (+ moff 16)))
+                 (wk i64 (load-u32 m (+ moff 20)))
+                 (fsp i64 (call-leaf w3_sext32 (load-u32 force (shl i 2))))
+                 (io i64 (* i 40)))
+            (put-u64! items io (if (!= words 0) 1 0))
+            (put-u64! items (+ io 8) wn)
+            (put-u64! items (+ io 16) wk)
+            (put-u64! items (+ io 24) fsp)
+            (put-u64! items (+ io 32) 0)
+            (if (and (!= use_l3 0) (!= words 0) (= fsp 0) (>= wn 8) (= (bit-and wn 7) 0) (= (bit-and wk 127) 0))
+              (set! mask (bit-or mask (shl 1 i)))))
+          (set! i (+ i 1)))
+        (return mask)))
+
+    ;; Applies L3tpPlanOut.split[0..9] to all layers & head and formats m->gemm_name[96] in-place.
+    (def w8d_l3_apply_l3_plan ((m (slice u8 mut)) (items (slice u8)) (po (slice u8))) -> i64
+      (if (or (< (len m) 103512) (< (len items) 400) (< (len po) 96)) (return -1))
+      (let* ((layers i64 (call-leaf w3_sext32 (load-u32 m 0)))
+             (use_l3 i64 (if (!= (at m 102848) 0) 1 0))
+             (fnorm i64 (if (!= (at m 102872) 0) 1 0))
+             (fqkv i64 (if (!= (at m 102873) 0) 1 0))
+             (fgu i64 (if (!= (at m 102874) 0) 1 0))
+             (bi i64 (if (!= (at m 103140) 0) 1 0))
+             (micro i64 (call-leaf w3_sext32 (load-u32 m 103424))))
+        (if (or (< layers 0) (> layers 80)) (return -1))
+        (let ((l i64 0))
+          (while (< l layers)
+            (let ((lb i64 (+ 512 (* l 1216))) (w i64 0))
+              (while (< w 7)
+                (put-u32! m (+ (+ lb (shl w 5)) 24) (bit-and (load-u64 po (shl w 3)) 4294967295))
+                (set! w (+ w 1)))
+              (put-u32! m (+ lb 248) (bit-and (load-u64 po 64) 4294967295))
+              (put-u32! m (+ lb 280) (bit-and (load-u64 po 72) 4294967295)))
+            (set! l (+ l 1))))
+        (put-u32! m 504 (bit-and (load-u64 po 56) 4294967295))
+        ;; Format m->gemm_name[96] at offset 102896..102992 (zeroed first, fail closed on overflow).
+        (let ((zi i64 0))
+          (while (< zi 96) (put-u64! m (+ 102896 zi) 0) (set! zi (+ zi 8))))
+        (let ((base i64 102896) (lim i64 102991) (p i64 102896))
+          (if (!= use_l3 0)
+            (progn
+              (set! p (call-leaf w8b_put_lit m p lim 3814252 3))
+              (let ((i i64 0) (first i64 1))
+                (while (and (< i 10) (>= p 0))
+                  (if (!= (load-u64 items (* i 40)) 0)
+                    (progn
+                      (if (= first 0) (set! p (call-leaf w8b_put_lit m p lim 44 1)))
+                      (set! first 0)
+                      (if (= i 0) (set! p (call-leaf w8b_put_lit m p lim 113 1)))
+                      (if (= i 1) (set! p (call-leaf w8b_put_lit m p lim 107 1)))
+                      (if (= i 2) (set! p (call-leaf w8b_put_lit m p lim 118 1)))
+                      (if (= i 3) (set! p (call-leaf w8b_put_lit m p lim 111 1)))
+                      (if (= i 4) (set! p (call-leaf w8b_put_lit m p lim 103 1)))
+                      (if (= i 5) (set! p (call-leaf w8b_put_lit m p lim 117 1)))
+                      (if (= i 6) (set! p (call-leaf w8b_put_lit m p lim 100 1)))
+                      (if (= i 7) (set! p (call-leaf w8b_put_lit m p lim 104 1)))
+                      (if (= i 8) (set! p (call-leaf w8b_put_lit m p lim 7760753 3)))
+                      (if (= i 9) (set! p (call-leaf w8b_put_lit m p lim 30055 2)))
+                      (set! p (call-leaf w8b_put_u64 m p lim (bit-and (load-u64 po (shl i 3)) 4294967295)))))
+                  (set! i (+ i 1)))))
+            (set! p (call-leaf w8b_put_lit m p lim 7615607 3)))
+          (set! p (call-leaf w8b_put_lit m p lim 67505938065020 6))
+          (if (and (!= fqkv 0) (!= fgu 0)) (set! p (call-leaf w8b_put_lit m p lim 129085971262321 6))
+            (if (!= fqkv 0) (set! p (call-leaf w8b_put_lit m p lim 7760753 3))
+              (if (!= fgu 0) (set! p (call-leaf w8b_put_lit m p lim 30055 2))
+                (set! p (call-leaf w8b_put_lit m p lim 1701736302 4)))))
+          (if (!= fnorm 0)
+            (progn (set! p (call-leaf w8b_put_lit m p lim 7018364609584131708 8))
+                   (set! p (call-leaf w8b_put_lit m p lim 29811 2)))
+            (progn (set! p (call-leaf w8b_put_lit m p lim 7383719129354563196 8))
+                   (set! p (call-leaf w8b_put_lit m p lim 7172719 3))))
+          (if (!= bi 0) (set! p (call-leaf w8b_put_lit m p lim 6906492 3)))
+          (if (!= micro 0) (set! p (call-leaf w8b_put_lit m p lim 845311356 4)))
+          (if (or (< p base) (> p lim))
+            (progn (put! m base 0) (return -1)))
+          (put! m p 0)
+          (return (- p base)))))
+
+    ;; Builds 7-matrix per-layer sharding table + expected 40-byte binary header into out (344 B).
+    (def w8d_l3_weight_table ((m (slice u8)) (sd (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len sd) 104) (< (len out) 344)) (return -1))
+      (let* ((layers i64 (call-leaf w3_sext32 (load-u32 m 0)))
+             (dim i64 (call-leaf w3_sext32 (load-u32 m 4)))
+             (heads i64 (call-leaf w3_sext32 (load-u32 m 8)))
+             (kv i64 (call-leaf w3_sext32 (load-u32 m 12)))
+             (ffn i64 (call-leaf w3_sext32 (load-u32 m 16)))
+             (vocab i64 (call-leaf w3_sext32 (load-u32 m 20)))
+             (rank i64 (call-leaf w3_sext32 (load-u32 m 32)))
+             (world i64 (call-leaf w3_sext32 (load-u32 m 36)))
+             (hq i64 (load-i64 sd 0)) (kvd i64 (load-i64 sd 8))
+             (ff i64 (load-i64 sd 16)) (lv i64 (load-i64 sd 24)))
+        (if (or (< layers 0) (< heads 0) (< kv 0) (< ffn 0) (< vocab 0)
+                (< dim 1) (< world 1) (< rank 0) (>= rank world) (< hq 1) (< kvd 1) (< ff 1) (< lv 1)) (return -1))
+        ;; n[7] at 0..56, k[7] at 56..112, row_sharded[7] at 112..168.
+        (put-u64! out 0 hq) (put-u64! out 8 kvd) (put-u64! out 16 kvd) (put-u64! out 24 dim)
+        (put-u64! out 32 ff) (put-u64! out 40 ff) (put-u64! out 48 dim)
+        (put-u64! out 56 dim) (put-u64! out 64 dim) (put-u64! out 72 dim) (put-u64! out 80 hq)
+        (put-u64! out 88 dim) (put-u64! out 96 dim) (put-u64! out 104 ff)
+        (put-u64! out 112 1) (put-u64! out 120 1) (put-u64! out 128 1) (put-u64! out 136 0)
+        (put-u64! out 144 1) (put-u64! out 152 1) (put-u64! out 160 0)
+        ;; row_off[7] at 168..224, col_off[7] at 224..280.
+        (let ((w i64 0))
+          (while (< w 7)
+            (let ((rs i64 (load-i64 out (+ 112 (shl w 3))))
+                  (nw i64 (load-i64 out (shl w 3)))
+                  (kw i64 (load-i64 out (+ 56 (shl w 3)))))
+              (if (or (and (!= rs 0) (or (!= (umulh rank nw) 0) (< (* rank nw) 0)))
+                      (and (= rs 0) (or (!= (umulh rank kw) 0) (< (* rank kw) 0))))
+                (return -1))
+              (put-u64! out (+ 168 (shl w 3)) (if (!= rs 0) (* rank nw) 0))
+              (put-u64! out (+ 224 (shl w 3)) (if (= rs 0) (* rank kw) 0)))
+            (set! w (+ w 1))))
+        ;; expect_hdr[10] u32 at 280..320 (magic 0x3154334c = "L3T1").
+        (put-u32! out 280 827601740) (put-u32! out 284 1)
+        (put-u32! out 288 rank) (put-u32! out 292 world)
+        (put-u32! out 296 layers) (put-u32! out 300 dim)
+        (put-u32! out 304 heads) (put-u32! out 308 kv)
+        (put-u32! out 312 ffn) (put-u32! out 316 vocab)
+        (let ((mr i64 (if (> lv ff) lv ff)))
+          (if (or (!= (umulh mr dim) 0) (< (* mr dim) 0)) (return -1))
+          (let* ((tb i64 (shr (* mr dim) 1))
+                 (sb i64 (if (= dim 1024) 989855744 973078528)))
+            (field-put! W8dL3WtTail max_rows out 320 mr)
+            (field-put! W8dL3WtTail tmp_bytes out 320 tb)
+            (field-put! W8dL3WtTail scale_bits out 320 sb)
+            (return 0)))))))
+
+;; HF tensor naming and chunk-step geometry leaves.
+(def xa-w8d-b-setup-c-src ()
+  '(
+    ;; Builds HF Llama-3 tensor name into out (NUL-terminated): kind 0=in_ln, 1=pa_ln, 2=weight[w_idx].
+    (def w8d_l3_hf_tensor_name ((kind i64) (g_layer i64) (w_idx i64) (out (slice u8 mut))) -> i64
+      (let ((ol i64 (len out)))
+        (if (or (< ol 64) (< g_layer 0) (> g_layer 1000000) (< kind 0) (> kind 2)) (return -1))
+        (if (and (= kind 2) (or (< w_idx 0) (> w_idx 6))) (return -1))
+        (let ((lim i64 (- ol 1)) (p i64 0))
+          (set! p (call-leaf w8b_put_lit out p lim 7020036962256187245 8))
+          (set! p (call-leaf w8b_put_lit out p lim 199505372537 5))
+          (set! p (call-leaf w8b_put_u64 out p lim g_layer))
+          (if (= kind 0)
+            (progn
+              (set! p (call-leaf w8b_put_lit out p lim 7809088326630009134 8))
+              (set! p (call-leaf w8b_put_lit out p lim 7886488417635498337 8))
+              (set! p (call-leaf w8b_put_lit out p lim 32765890657613614 7))))
+          (if (= kind 1)
+            (progn
+              (set! p (call-leaf w8b_put_lit out p lim 8386088934898102318 8))
+              (set! p (call-leaf w8b_put_lit out p lim 6876556179756967284 8))
+              (set! p (call-leaf w8b_put_lit out p lim 8245930880346448236 8))
+              (set! p (call-leaf w8b_put_lit out p lim 8388068008349085293 8))))
+          (if (= kind 2)
+            (if (< w_idx 4)
+              (let ((mid i64 (if (= w_idx 0) 8030604640778088052
+                               (if (= w_idx 1) 8030604640677424756
+                                 (if (= w_idx 2) 8030604640861974132 8030604640744533620)))))
+                (set! p (call-leaf w8b_put_lit out p lim 8386088874650465070 8))
+                (set! p (call-leaf w8b_put_lit out p lim mid 8))
+                (set! p (call-leaf w8b_put_lit out p lim 8388068008349085290 8)))
+              (if (= w_idx 4)
+                (progn
+                  (set! p (call-leaf w8b_put_lit out p lim 8386097430292884782 8))
+                  (set! p (call-leaf w8b_put_lit out p lim 8587918566335995749 8))
+                  (set! p (call-leaf w8b_put_lit out p lim 499967813989 5)))
+                (if (= w_idx 5)
+                  (progn
+                    (set! p (call-leaf w8b_put_lit out p lim 6877125473309846830 8))
+                    (set! p (call-leaf w8b_put_lit out p lim 7594607387868099184 8))
+                    (set! p (call-leaf w8b_put_lit out p lim 7628903 3)))
+                  (progn
+                    (set! p (call-leaf w8b_put_lit out p lim 8606207563545734446 8))
+                    (set! p (call-leaf w8b_put_lit out p lim 8587918566335995758 8))
+                    (set! p (call-leaf w8b_put_lit out p lim 499967813989 5)))))))
+          (if (or (< p 0) (> p lim)) (progn (put! out 0 0) (return -1)))
+          (put! out p 0)
+          (return p))))
+
+    ;; Computes one chunk upload & quant grid step for rt_llama3_hf_matrix (overflow-checked).
+    (def w8d_l3_hf_chunk_step ((req (slice u8)) (r0 i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 96) (< (len out) 64)) (return -1))
+      (let* ((rank i64 (field-get W8dL3HfChunkReq rank req 0))
+             (n i64 (field-get W8dL3HfChunkReq n req 0))
+             (k i64 (field-get W8dL3HfChunkReq k req 0))
+             (pk i64 (field-get W8dL3HfChunkReq padded_k req 0))
+             (rs i64 (field-get W8dL3HfChunkReq row_sharded req 0))
+             (cr i64 (field-get W8dL3HfChunkReq chunk_rows req 0))
+             (es i64 (field-get W8dL3HfChunkReq es req 0))
+             (doff i64 (field-get W8dL3HfChunkReq data_off req 0))
+             (tbeg i64 (field-get W8dL3HfChunkReq t_begin req 0))
+             (srb i64 (field-get W8dL3HfChunkReq src_row_bytes req 0)))
+        (if (or (< rank 0) (< n 1) (< k 1) (< pk 128) (!= (bit-and pk 127) 0) (< cr 1) (< es 1) (> es 16)
+                (< r0 0) (>= r0 n) (< doff 0) (< tbeg 0) (< srb 0)) (return -1))
+        (if (or (!= (umulh rank n) 0) (!= (umulh k es) 0)) (return -1))
+        (let* ((rn i64 (* rank n))
+               (kb i64 (* k es))
+               (rem i64 (- n r0))
+               (take i64 (if (> rem cr) cr rem))
+               (contig i64 (if (and (!= rs 0) (= pk k)) 1 0)))
+          (if (or (< rn 0) (< kb 0)) (return -1))
+          (if (and (!= rs 0) (> r0 (- 9223372036854775807 rn))) (return -1))
+          (let* ((rb0 i64 (if (!= rs 0) (+ rn r0) r0))
+                 (row_mul i64 (if (!= contig 0) kb srb))
+                 (pk7 i64 (shr pk 7)))
+            (if (or (!= (umulh rb0 row_mul) 0) (!= (umulh take kb) 0) (!= (umulh take pk7) 0)) (return -1))
+            (let* ((add i64 (* rb0 row_mul))
+                   (upb i64 (* take kb))
+                   (qg0 i64 (* take pk7)))
+              (if (or (< add 0) (< upb 0) (< qg0 0) (u>= qg0 288230376151711744)) (return -1))
+              (if (> tbeg (- 9223372036854775807 doff)) (return -1))
+              (let ((base i64 (+ doff tbeg)))
+                (if (> add (- 9223372036854775807 base)) (return -1))
+                (let ((foff i64 (+ base add))
+                      (qgrid i64 (shl qg0 5)))
+                  (field-put! W8dL3HfChunkOut take out 0 take)
+                  (field-put! W8dL3HfChunkOut contiguous out 0 contig)
+                  (field-put! W8dL3HfChunkOut file_off out 0 foff)
+                  (field-put! W8dL3HfChunkOut upload_bytes out 0 upb)
+                  (field-put! W8dL3HfChunkOut k_bytes out 0 kb)
+                  (field-put! W8dL3HfChunkOut quant_grid out 0 qgrid)
+                  (field-put! W8dL3HfChunkOut err out 0 0)
+                  (return 0))))))))))
+
+;; Model initialization, compute/epilogue/W4T planners, mode/agree/commit, dispatch, and reply formatting.
+(def xa-w8d-b-exec-src ()
+  '(
+    ;; Initializes scalar fields & rope_desc on RtLlama3Model and returns base input_signature seed.
+    (def w8d_l3_init_model_fields ((m (slice u8 mut)) (sd (slice u8)) (cfg (slice u8))) -> i64
+      (if (or (< (len m) 103512) (< (len sd) 56) (< (len cfg) 64)) (return -1))
+      (let* ((pg_id i64 (field-get W8dL3InitCfg pg_id cfg 0))
+             (rank i64 (field-get W8dL3InitCfg rank cfg 0))
+             (world i64 (field-get W8dL3InitCfg world cfg 0))
+             (batch i64 (field-get W8dL3InitCfg batch cfg 0))
+             (cap i64 (field-get W8dL3InitCfg capacity cfg 0))
+             (graphs i64 (field-get W8dL3InitCfg graphs cfg 0))
+             (fixt i64 (field-get W8dL3InitCfg fixture cfg 0))
+             (bi_env i64 (field-get W8dL3InitCfg batch_inv_env cfg 0))
+             (layers i64 (load-i64 sd 0)) (dim i64 (load-i64 sd 8))
+             (heads i64 (load-i64 sd 16)) (kv i64 (load-i64 sd 24))
+             (ffn i64 (load-i64 sd 32)) (vocab i64 (load-i64 sd 40)) (dh i64 (load-i64 sd 48)))
+        (if (or (< pg_id 0) (> pg_id 2147483647) (< rank 0) (>= rank world)
+                (< layers 1) (> layers 80)
+                (< dim 1) (> dim 2147483647)
+                (< heads 1) (> heads 2147483647)
+                (< kv 1) (> kv 2147483647)
+                (< ffn 1) (> ffn 2147483647)
+                (< vocab 1) (> vocab 2147483647)
+                (< dh 1) (> dh 2147483647)
+                (< batch 1) (> batch 64) (< cap 1) (> cap 131072) (< graphs 0) (> graphs 2)
+                (and (!= world 2) (!= world 4) (!= world 8))) (return -1))
+        (put-u32! m 0 (bit-and layers 4294967295))
+        (put-u32! m 4 (bit-and dim 4294967295))
+        (put-u32! m 8 (bit-and heads 4294967295))
+        (put-u32! m 12 (bit-and kv 4294967295))
+        (put-u32! m 16 (bit-and ffn 4294967295))
+        (put-u32! m 20 (bit-and vocab 4294967295))
+        (put-u32! m 24 (bit-and dh 4294967295))
+        (put-u32! m 28 (bit-and pg_id 4294967295))
+        (put-u32! m 32 (bit-and rank 4294967295))
+        (put-u32! m 36 (bit-and world 4294967295))
+        (put-u32! m 40 (bit-and batch 4294967295))
+        (put-u32! m 44 (bit-and cap 4294967295))
+        (put-u32! m 48 (bit-and (shr (+ cap 15) 4) 4294967295))
+        (put! m 60 (if (!= fixt 0) 1 0))
+        (put! m 61 (if (!= graphs 0) 1 0))
+        (if (!= bi_env 0) (put! m 103140 1))
+        (put-u64! m 103000 4692333547057315840)
+        (put-u32! m 103008 925353388)
+        ;; rope_desc@103056 = "unscaled(theta=500000)"
+        (let ((p i64 103056) (lim i64 103119))
+          (set! p (call-leaf w8b_put_lit m p lim 7234307541976706677 8))
+          (set! p (call-leaf w8b_put_lit m p lim 3836329610134975528 8))
+          (set! p (call-leaf w8b_put_lit m p lim 45286943633456 6))
+          (put! m p 0))
+        (return (bit-or (shl dim 32) (bit-or (shl kv 24) (bit-or (shl cap 8) batch))))))
+
+    ;; Emits the micro-op sequence (up to 10 W8dL3Op = 640 B) for rt_llama3_compute(m, layer_idx, phase).
+    (def w8d_l3_compute_plan ((m (slice u8)) (layer_idx i64) (phase i64) (ops (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len ops) 640) (< layer_idx 0) (>= layer_idx 80)
+              (and (!= phase 0) (!= phase 1))) (return -1))
+      (let* ((world i64 (call-leaf w3_sext32 (load-u32 m 36)))
+             (heads i64 (call-leaf w3_sext32 (load-u32 m 8)))
+             (kv i64 (call-leaf w3_sext32 (load-u32 m 12)))
+             (ffn i64 (call-leaf w3_sext32 (load-u32 m 16)))
+             (dh i64 (call-leaf w3_sext32 (load-u32 m 24)))
+             (lb i64 (+ 512 (* layer_idx 1216)))
+             (x i64 (load-u64 m 97824)) (attn i64 (load-u64 m 97832))
+             (resid i64 (load-u64 m 97840)) (down i64 (load-u64 m 97848))
+             (normed i64 (load-u64 m 97856)) (gate i64 (load-u64 m 97864))
+             (up i64 (load-u64 m 97872)) (fqkv i64 (if (!= (at m 102873) 0) 1 0))
+             (fgu i64 (if (!= (at m 102874) 0) 1 0)) (qa i64 (if (!= (at m 102875) 0) 1 0))
+             (qkv_out i64 (load-u64 m 102880)) (gu_out i64 (load-u64 m 102888))
+             (pp i64 (load-u64 m 103504)) (n i64 0))
+        (if (or (< world 1) (> world 16) (< heads 1) (> heads 1048576)
+                (< kv 1) (> kv 1048576) (< ffn 1) (> ffn 16777216) (< dh 1) (> dh 65536))
+          (return -1))
+        (if (= phase 1)
+          (let ((f i64 (call-leaf w3_udiv64 ffn world)))
+            (set! n (call-leaf w8b_put_op ops n 1 x attn (load-u64 m (+ lb 296)) resid 0 0 0))
+            (if (!= fgu 0)
+              (set! n (call-leaf w8b_put_op ops n 2 normed gu_out 0 0 (+ lb 256) 0 0))
+              (progn
+                (set! n (call-leaf w8b_put_op ops n 2 normed gate 0 0 (+ lb 128) 0 0))
+                (set! n (call-leaf w8b_put_op ops n 2 normed up 0 0 (+ lb 160) 0 0))))
+            (let ((gp i64 (if (!= fgu 0) gu_out gate))
+                  (upp i64 (if (!= fgu 0) (+ gu_out (shl f 1)) up))
+                  (ld i64 (if (!= fgu 0) (shl f 1) f)))
+              (set! n (call-leaf w8b_put_op ops n 6 gp upp gate 0 f ld 0)))
+            (if (!= pp 0)
+              (set! n (call-leaf w8b_put_op ops n 7 gate down 0 0 6 0 0))
+              (set! n (call-leaf w8b_put_op ops n 2 gate down 0 0 (+ lb 192) 0 0)))
+            (return n)))
+        (let* ((q i64 (call-leaf w3_udiv64 heads world))
+               (kvh i64 (call-leaf w3_udiv64 kv world))
+               (first i64 (if (and (= layer_idx 0) (= (call-leaf w3_sext32 (load-u32 m 103492)) 0)) 1 0))
+               (qp i64 (load-u64 m 98000)) (kp i64 (load-u64 m 98224))
+               (vp i64 (load-u64 m 98448)) (ap i64 (load-u64 m 98672)))
+          (set! n (call-leaf w8b_put_op ops n 1 (if (!= first 0) x resid) (if (!= first 0) 0 down)
+                             (load-u64 m (+ lb 288)) (if (!= first 0) 0 x) 0 0 0))
+          (if (!= fqkv 0)
+            (progn
+              (set! n (call-leaf w8b_put_op ops n 2 normed qkv_out 0 0 (+ lb 224) 0 0))
+              (set! n (call-leaf w8b_put_op ops n 3 qkv_out 0 0 0 (+ q kvh) (* (+ q (shl kvh 1)) dh) 0))
+              (if (= qa 0)
+                (set! n (call-leaf w8b_put_op ops n 4 qkv_out qp kp vp (* q dh) (* kvh dh) 0))))
+            (progn
+              (set! n (call-leaf w8b_put_op ops n 2 normed qp 0 0 lb 0 0))
+              (set! n (call-leaf w8b_put_op ops n 2 normed kp 0 0 (+ lb 32) 0 0))
+              (set! n (call-leaf w8b_put_op ops n 2 normed vp 0 0 (+ lb 64) 0 0))
+              (set! n (call-leaf w8b_put_op ops n 3 qp 0 0 0 q 0 0))
+              (set! n (call-leaf w8b_put_op ops n 3 kp 0 0 0 kvh 0 0))))
+          (set! n (call-leaf w8b_put_op ops n 5 0 0 0 0 q kvh dh))
+          (if (!= pp 0)
+            (set! n (call-leaf w8b_put_op ops n 7 ap attn 0 0 3 0 0))
+            (set! n (call-leaf w8b_put_op ops n 2 ap attn 0 0 (+ lb 96) 0 0)))
+          (return n))))))
+
+;; Step epilogue, W4T GEMV chunks, and graph/agree mode leaves.
+(def xa-w8d-b-exec-b-src ()
+  '(
+    ;; Plans step epilogue parameters (local_vocab, width, shard, head_out, collective kind/ptrs/counts).
+    ;; flags: bit0=comm, bit1=ar_gather.
+    (def w8d_l3_step_epilogue_plan ((m (slice u8)) (flags i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len out) 88)) (return -1))
+      (let* ((dim i64 (call-leaf w3_sext32 (load-u32 m 4)))
+             (vocab i64 (call-leaf w3_sext32 (load-u32 m 20)))
+             (rank i64 (call-leaf w3_sext32 (load-u32 m 32)))
+             (world i64 (call-leaf w3_sext32 (load-u32 m 36)))
+             (batch i64 (call-leaf w3_sext32 (load-u32 m 40)))
+             (lam i64 (if (!= (at m 103408) 0) 1 0))
+             (comm i64 (bit-and flags 1))
+             (arg i64 (bit-and (shr flags 1) 1)))
+        (if (or (< world 1) (> world 16) (< rank 0) (>= rank world) (< batch 1) (< dim 1) (< vocab 1)) (return -1))
+        (let* ((lv i64 (call-leaf w3_udiv64 vocab world)))
+          (if (or (!= (umulh batch dim) 0) (!= (umulh batch lv) 0) (!= (umulh world batch) 0)) (return -1))
+          (let* ((width i64 (* batch dim))
+                 (shard i64 (* batch lv))
+                 (wb i64 (* world batch)))
+            (if (or (< width 0) (< shard 0) (< wb 0) (u>= wb 2305843009213693952)
+                    (!= (umulh rank shard) 0) (u>= (* rank shard) 4611686018427387904)
+                    (!= (umulh shard world) 0) (< (* shard world) 0))
+              (return -1))
+            (let* ((rec i64 (shl wb 2))
+                   (ll i64 (load-u64 m 97880)) (gath i64 (load-u64 m 97888))
+                   (am_rec i64 (load-u64 m 103416)))
+              (field-put! W8dL3Epilogue local_vocab out 0 lv)
+              (field-put! W8dL3Epilogue width out 0 width)
+              (field-put! W8dL3Epilogue shard out 0 shard)
+              (field-put! W8dL3Epilogue rec_elems out 0 rec)
+              (field-put! W8dL3Epilogue am_mode out 0 lam)
+              (if (!= lam 0)
+                (progn
+                  (field-put! W8dL3Epilogue head_out out 0 ll)
+                  (field-put! W8dL3Epilogue zero_elems out 0 rec)
+                  (field-put! W8dL3Epilogue coll_kind out 0 (if (!= comm 0) 1 0))
+                  (field-put! W8dL3Epilogue coll_in out 0 am_rec)
+                  (field-put! W8dL3Epilogue coll_out out 0 am_rec)
+                  (field-put! W8dL3Epilogue coll_cnt out 0 rec)
+                  (return 0)))
+              (let* ((ho i64 (if (!= arg 0) (+ gath (shl (* rank shard) 1)) ll))
+                     (ck i64 (if (= comm 0) 0 (if (!= arg 0) 2 3)))
+                     (ze i64 (if (!= arg 0) (* shard world) 0)))
+                (field-put! W8dL3Epilogue head_out out 0 ho)
+                (field-put! W8dL3Epilogue zero_elems out 0 ze)
+                (field-put! W8dL3Epilogue coll_kind out 0 ck)
+                (field-put! W8dL3Epilogue coll_in out 0 (if (!= arg 0) gath ll))
+                (field-put! W8dL3Epilogue coll_out out 0 gath)
+                (field-put! W8dL3Epilogue coll_cnt out 0 (if (!= arg 0) (* shard world) shard))
+                (return 0)))))))
+
+    ;; Plans at+=8 batch chunks for W4T GEMV fallback (up to 8 W8dL3W4tChunk = 320 B + 16 B meta at 320).
+    ;; Returns chunk count >= 0, or -1 on invalid bounds.
+    (def w8d_l3_linear_w4t_plan ((batch i64) (n_k i64) (x_ptr i64) (out_ptr i64) (out (slice u8 mut))) -> i64
+      ;; n_k packs n in low 32 bits, k in high 32 bits.
+      (if (< (len out) 336) (return -1))
+      (let ((n i64 (bit-and n_k 4294967295)) (k i64 (shr n_k 32)))
+        (if (or (< batch 1) (> batch 64) (< n 1) (> n 268435456) (< k 1) (> k 268435456)) (return -1))
+        (let* ((pk i64 (shl (shr (+ k 127) 7) 7))
+               (fast i64 (if (and (= (bit-and n 7) 0) (= (bit-and k 127) 0)) 1 0))
+               (gx i64 (shr (+ n 7) 3))
+               (at i64 0) (nc i64 0))
+          (while (< at batch)
+            (let* ((rem i64 (- batch at))
+                   (b i64 (if (> rem 8) 8 rem))
+                   (oo i64 (* nc 40)))
+              (field-put! W8dL3W4tChunk a_ptr out oo (+ x_ptr (shl (* at k) 1)))
+              (field-put! W8dL3W4tChunk y_ptr out oo (+ out_ptr (shl (* at n) 1)))
+              (field-put! W8dL3W4tChunk b out oo b)
+              (field-put! W8dL3W4tChunk gx out oo gx)
+              (field-put! W8dL3W4tChunk gy out oo (if (!= fast 0) 1 b))
+              (set! nc (+ nc 1))
+              (set! at (+ at 8))))
+          (put-u64! out 320 pk)
+          (put-u64! out 328 fast)
+          (return nc))))
+
+    ;; Handles agree/graph mode decision & writes m->mode / m->mode_reason[96] directly into RtLlama3Model.
+    ;; op 0: rt_llama3_agree step + mode_reason; op 1: rt_llama3_graphs validation + mode + mode_reason.
+    (def w8d_l3_agree_and_graph_plan ((m (slice u8 mut)) (req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len m) 103512) (< (len req) 64) (< (len out) 48)) (return -1))
+      (let ((zi i64 0))
+        (while (< zi 48) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let ((op i64 (field-get W8dL3ModeReq op req 0))
+            (graphs i64 (field-get W8dL3ModeReq graphs req 0))
+            (all_w i64 (field-get W8dL3ModeReq all_want req 0))
+            (fgo i64 (field-get W8dL3ModeReq fx_graph_ok req 0))
+            (step_in i64 (field-get W8dL3ModeReq step_ok req 0))
+            (base i64 102616) (lim i64 102711))
+        (if (or (< op 0) (> op 1) (< graphs 0) (> graphs 2)) (return -1))
+        (if (= op 0)
+          (let ((st i64 (if (and (= graphs 1) (!= all_w 0) (= fgo 1)) 1 0)))
+            (field-put! W8dL3ModeOut step_out out 0 st)
+            (if (= graphs 1)
+              (let ((p i64 base))
+                (if (!= st 0)
+                  (progn (set! p (call-leaf w8b_put_lit m p lim 7021788428629275763 8))
+                         (set! p (call-leaf w8b_put_lit m p lim 26736 2)))
+                  (if (= all_w 0)
+                    (progn (set! p (call-leaf w8b_put_lit m p lim 8025251182822973281 8))
+                           (set! p (call-leaf w8b_put_lit m p lim 8391735936171734128 8)))
+                    (progn (set! p (call-leaf w8b_put_lit m p lim 8026363863071027815 8))
+                           (set! p (call-leaf w8b_put_lit m p lim 7311146993687293036 8))
+                           (set! p (call-leaf w8b_put_lit m p lim 7308884198959243123 8))
+                           (set! p (call-leaf w8b_put_lit m p lim 7234316338170457959 8)))))
+                (put! m p 0)))
+            (return 0)))
+        ;; op 1: rt_llama3_graphs
+        (let ((spec i64 (call-leaf w3_sext32 (load-u32 m 103136)))
+              (pp i64 (load-u64 m 103504))
+              (micro i64 (call-leaf w3_sext32 (load-u32 m 103424))))
+          (if (and (!= spec 0) (= step_in 0) (= pp 0))
+            (progn (field-put! W8dL3ModeOut err_code out 0 -1) (return -1)))
+          (if (and (!= micro 0) (= step_in 0))
+            (progn (field-put! W8dL3ModeOut err_code out 0 -2) (return -2)))
+          (if (= graphs 0)
+            (progn
+              (put-u32! m 102328 0)
+              (let ((p i64 (call-leaf w8b_put_lit m base lim 491327545701 5)))
+                (put! m p 0))
+              (field-put! W8dL3ModeOut mode_out out 0 0)
+              (return 0)))
+          (if (= graphs 2)
+            (let ((p i64 base))
+              (set! p (call-leaf w8b_put_lit m p lim 8243662587858346348 8))
+              (set! p (call-leaf w8b_put_lit m p lim 8171062853217316961 8))
+              (set! p (call-leaf w8b_put_lit m p lim 110386908194165 6))
+              (put! m p 0)))
+          (if (!= step_in 0)
+            (progn
+              (put-u32! m 102328 2)
+              (field-put! W8dL3ModeOut mode_out out 0 2)
+              (field-put! W8dL3ModeOut collective out 0 1)
+              (return 0)))
+          (put-u32! m 102328 1)
+          (field-put! W8dL3ModeOut mode_out out 0 1)
+          (return 0))))))
+
+;; LLAMA3_* dispatch validation and ASCII reply formatting leaves.
+(def xa-w8d-b-exec-c-src ()
+  '(
+    ;; Unified dispatch precondition & scalar-arg validator for all 13 LLAMA3_* verbs.
+    ;; flags: bit0=is_capturing, bit1=has_m, bit2=has_parked_twin, bit3=allow_preseed, bit4=logits_live.
+    (def w8d_l3_dispatch_check ((vid_argc i64) (flags i64) (m (slice u8)) (tok0 (slice u8)) (tok1 (slice u8))
+                                (out (slice u8 mut))) -> i64
+      ;; vid_argc: low 16 bits = vid (1..13), high 48 bits = argc.
+      (if (< (len out) 32) (return -1))
+      (field-put! W8dL3DispOut action out 0 -1)
+      (field-put! W8dL3DispOut iv out 0 0)
+      (field-put! W8dL3DispOut uh out 0 0)
+      (field-put! W8dL3DispOut err_code out 0 0)
+      (let ((vid i64 (bit-and vid_argc 65535))
+            (argc i64 (sar vid_argc 16))
+            (cap i64 (bit-and flags 1))
+            (has_m i64 (bit-and (shr flags 1) 1))
+            (twin i64 (bit-and (shr flags 2) 1))
+            (preseed i64 (bit-and (shr flags 3) 1))
+            (llive i64 (bit-and (shr flags 4) 1)))
+        (if (= vid 1)
+          (if (or (= argc 6) (= argc 7))
+            (progn (field-put! W8dL3DispOut action out 0 1) (return 1))
+            (return -1)))
+        (if (= vid 2)
+          (if (and (= argc 0) (= cap 0))
+            (if (!= twin 0) (return -3) (progn (field-put! W8dL3DispOut action out 0 2) (return 2)))
+            (return -1)))
+        (if (= vid 3)
+          (if (and (= argc 0) (= cap 0))
+            (progn (field-put! W8dL3DispOut action out 0 3) (return 3))
+            (return -1)))
+        (if (or (= has_m 0) (!= cap 0) (< (len m) 103512)) (return -2))
+        (let ((batch i64 (call-leaf w3_sext32 (load-u32 m 40)))
+              (capacity i64 (call-leaf w3_sext32 (load-u32 m 44)))
+              (ready i64 (if (!= (at m 62) 0) 1 0))
+              (hlog i64 (if (!= (at m 63) 0) 1 0))
+              (spec i64 (call-leaf w3_sext32 (load-u32 m 103136)))
+              (lam i64 (if (!= (at m 103408) 0) 1 0))
+              (pp i64 (load-u64 m 103504)))
+          (if (= vid 4)
+            (if (and (= argc (+ batch 1))
+                     (!= (call-leaf w8b_parse_int_range tok0 0 (if (!= preseed 0) (- capacity 1) 0) out 8) 0))
+              (progn (field-put! W8dL3DispOut action out 0 4) (return 4))))
+          (if (= vid 5)
+            (if (and (!= spec 0) (= pp 0) (= argc (+ spec 1)))
+              (progn (field-put! W8dL3DispOut action out 0 5) (return 5))))
+          (if (= vid 6)
+            (if (and (!= spec 0) (= pp 0) (= argc (+ spec 2))
+                     (!= (call-leaf w8b_parse_int_range tok0 1 spec out 8) 0))
+              (progn (field-put! W8dL3DispOut action out 0 6) (return 6))))
+          (if (= vid 7)
+            (if (and (= argc (+ batch 1)) (= spec 0)
+                     (!= (call-leaf w8b_parse_int_range tok0 0 (- capacity 1) out 8) 0))
+              (progn (field-put! W8dL3DispOut action out 0 7) (return 7))))
+          (if (= vid 8)
+            (if (and (= argc batch) (!= ready 0) (= spec 0))
+              (progn (field-put! W8dL3DispOut action out 0 8) (return 8))))
+          (if (= vid 9)
+            (if (and (= argc 1) (= spec 0) (!= (call-leaf w8b_parse_int_range tok0 1 128 out 8) 0))
+              (progn (field-put! W8dL3DispOut action out 0 9) (return 9))))
+          (if (= vid 10)
+            (if (and (= argc 0) (!= hlog 0) (= lam 0) (!= llive 0))
+              (progn (field-put! W8dL3DispOut action out 0 10) (return 10))))
+          (if (= vid 11)
+            (if (and (= argc 0) (!= hlog 0))
+              (progn (field-put! W8dL3DispOut action out 0 11) (return 11))))
+          (if (= vid 12)
+            (if (and (!= pp 0) (= argc 2) (!= (call-leaf w8b_parse_u64 tok0 out 16) 0)
+                     (!= (call-leaf w8b_parse_int_range tok1 1 capacity out 8) 0))
+              (progn (field-put! W8dL3DispOut action out 0 12) (return 12))))
+          (if (= vid 13)
+            (if (= argc 0) (progn (field-put! W8dL3DispOut action out 0 13) (return 13))))
+          (return -1))))
+
+    ;; Pure-ASCII formatter for LLAMA3_RUN reply (kind=0) and LLAMA3_INFO reply (kind=1).
+    ;; hdr (40 B): kind=0 -> [elapsed_us, ar_us_i64, peak_vram, graph_count, batch];
+    ;;             kind=1 -> [weight_bytes, cache_bytes, graph_count, 0, 0].
+    (def w8d_l3_fmt_run_reply ((kind i64) (hdr (slice u8)) (tokens (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((ol i64 (len out)))
+        (if (or (< ol 2) (< (len hdr) 40)) (return -1))
+        (let ((lim i64 (- ol 1)) (p i64 0))
+          (if (= kind 1)
+            (progn
+              (set! p (call-leaf w8b_put_u64 out p lim (load-u64 hdr 0)))
+              (set! p (call-leaf w8b_put_lit out p lim 32 1))
+              (set! p (call-leaf w8b_put_u64 out p lim (load-u64 hdr 8)))
+              (set! p (call-leaf w8b_put_lit out p lim 32 1))
+              (set! p (call-leaf w8b_put_i64 out p lim (load-i64 hdr 16))))
+            (let ((batch i64 (load-i64 hdr 32)))
+              (if (or (< batch 0) (> batch 64) (< (len tokens) (shl batch 2))) (return -1))
+              (set! p (call-leaf w8b_put_u64 out p lim (load-u64 hdr 0)))
+              (set! p (call-leaf w8b_put_lit out p lim 32 1))
+              (set! p (call-leaf w8b_put_i64 out p lim (load-i64 hdr 8)))
+              (set! p (call-leaf w8b_put_lit out p lim 32 1))
+              (set! p (call-leaf w8b_put_u64 out p lim (load-u64 hdr 16)))
+              (set! p (call-leaf w8b_put_lit out p lim 32 1))
+              (set! p (call-leaf w8b_put_i64 out p lim (load-i64 hdr 24)))
+              (let ((i i64 0))
+                (while (and (< i batch) (>= p 0))
+                  (set! p (call-leaf w8b_put_lit out p lim 32 1))
+                  (set! p (call-leaf w8b_put_i64 out p lim (call-leaf w3_sext32 (load-u32 tokens (shl i 2)))))
+                  (set! i (+ i 1))))))
+          (if (or (< p 0) (> p lim)) (progn (put! out 0 0) (return -1)))
+          (put! out p 0)
+          (return p))))))
+
+;; Llama-3 INIT input-signature FNV-1a hasher and HF norm range validator.
+(def xa-w8d-b-extra-src ()
+  '(
+    ;; Streaming & finalization leaf for Llama-3 INIT input_signature (bit-exact with 48e8b521bf, zero truncation):
+    ;;   step 0: fold source string `data` directly onto `sig`;
+    ;;   step 1..7: fold env-knob salt (0x100 + step - 1) onto `sig`, then fold arbitrary-length `data`;
+    ;;   step 8: fold 7 u32 model tags (kv_dtype, spec, batch_inv, shared, local_am, micro, pp_w) from `m`,
+    ;;           store m->input_signature (offset 72) in-place, and return the final signature.
+    (def w8d_l3_init_signature ((m (slice u8 mut)) (sig i64) (step i64) (pp_w i64) (data (slice u8))) -> i64
+      (if (or (< (len m) 103512) (< step 0) (> step 8) (< (len data) 0)) (return -1))
+      (if (= step 0)
+        (return (call-leaf w3_fnv1a64_at data 0 (len data) sig)))
+      (if (<= step 7)
+        (let ((s1 i64 (* (bit-xor sig (+ 255 step)) 1099511628211)))
+          (return (call-leaf w3_fnv1a64_at data 0 (len data) s1))))
+      ;; step == 8: fold 7 u32 tags word-wise matching l3tp_as_fnv1a_u32s (48e8b521bf).
+      (let ((s i64 sig)
+            (t0 i64 (bit-and (+ 512 (load-u32 m 103120)) 4294967295))
+            (t1 i64 (bit-and (+ 768 (load-u32 m 103136)) 4294967295))
+            (t2 i64 (+ 1024 (if (!= (at m 103140) 0) 1 0)))
+            (t3 i64 (+ 1280 (if (!= (at m 103392) 0) 1 0)))
+            (t4 i64 (+ 1536 (if (!= (at m 103408) 0) 1 0)))
+            (t5 i64 (bit-and (+ 1792 (load-u32 m 103424)) 4294967295))
+            (t6 i64 (bit-and (+ 2048 (bit-and pp_w 4294967295)) 4294967295)))
+        (set! s (* (bit-xor s t0) 1099511628211))
+        (set! s (* (bit-xor s t1) 1099511628211))
+        (set! s (* (bit-xor s t2) 1099511628211))
+        (set! s (* (bit-xor s t3) 1099511628211))
+        (set! s (* (bit-xor s t4) 1099511628211))
+        (set! s (* (bit-xor s t5) 1099511628211))
+        (set! s (* (bit-xor s t6) 1099511628211))
+        (put-u64! m 72 s)
+        (return s)))
+
+    ;; Validates HF 1-D norm tensor metadata and overflow-safe shard byte range.
+    ;; req: i64[8] = {t_rank, sh0, dim, fc, data_off, t_begin, t_end, map_len}; out: u64[2] = {off, nbytes}.
+    ;; Returns 0 ok, -1 bad shape/dtype, -2 range outside mapping.
+    (def w8d_l3_norm_check ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 64) (< (len out) 16)) (return -1))
+      (let* ((tr i64 (load-i64 req 0)) (sh0 i64 (load-u64 req 8)) (dim i64 (load-i64 req 16))
+             (fc i64 (load-i64 req 24)) (doff i64 (load-u64 req 32)) (tb i64 (load-u64 req 40))
+             (te i64 (load-u64 req 48)) (ml i64 (load-u64 req 56)))
+        (if (or (!= tr 1) (< dim 1) (!= sh0 dim) (< fc 0)) (return -1))
+        (if (or (< doff 0) (< tb 0) (< te tb) (< ml 0)) (return -2))
+        (let ((off i64 (+ doff tb)) (nb i64 (- te tb)))
+          (if (or (< off doff) (> off ml) (> nb (- ml off))) (return -2))
+          (put-u64! out 0 off)
+          (put-u64! out 8 nb)
+          (return 0))))))
