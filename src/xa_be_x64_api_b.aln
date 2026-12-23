@@ -2535,7 +2535,7 @@
                 (t nil)))
          ((or (fx= op 78) (fx= op 139))
           ;; bsr/bsf leave destination unchanged on zero source on AMD CPUs: never treat as killing r11.
-          (if (fx= (nth 2 ins) 11) nil (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1)))
+          (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) nil (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1)))
          (t
           (let ((u (xa-be-x64-lv-step ins 0 nil nil nil 61759))
                 (a (xa-be-x64-lv-step ins 131071 nil nil nil 61759)))
