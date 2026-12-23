@@ -2,7 +2,8 @@
 ;;; tests/db_mobile/jni_leaf_s_test.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
-;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P).
+;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
+;;; 12X).
 
 (import result :as res)
 (import sh :as sh)
@@ -474,6 +475,31 @@
     "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
     "#include \"adm_types.h\"\n#include \"adm_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n#include \"" emit-hdr2 "\"\n\n"
     "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "/* Pre-Wave-12X adm_jni_s_check_args modes 1, 2, 3, 6, 7, 8, and 10 (retired from the production leaf once the\n"
+    "   seal, open, byte-op, and scalar plans absorbed them), kept as the legacy oracles' building blocks. */\n"
+    "static int64_t legacy_chk(int64_t mode, int64_t a, int64_t b, int64_t c, int64_t d) {\n"
+    "  const int64_t u60 = (int64_t)ADM_U60_MAX;\n"
+    "  switch (mode) {\n"
+    "    case 1:\n"
+    "      if (c == 0) return b != 0 ? 0 : -19;\n"
+    "      if (a == 0 && b != 0) return 0;\n"
+    "      return a == 32 ? 1 : -19;\n"
+    "    case 2:\n"
+    "      return (a < 0 || a > u60 || b < 0 || b > u60) ? -1 : 0;\n"
+    "    case 3:\n"
+    "      return (a < 0 || a > 2 || (d != 0 && (b < 0 || b > 2 || c < 0 || c > 2))) ? -1 : 0;\n"
+    "    case 6:\n"
+    "      return ((a != 0 && a != 1) || b < 0 || c < 0) ? -1 : 0;\n"
+    "    case 7:\n"
+    "      return (uint64_t)a > (uint64_t)INT64_MAX ? INT64_MAX : a;\n"
+    "    case 8:\n"
+    "      return (a & 0xFFFFFFFFLL) > INT32_MAX ? INT32_MAX : (a & 0xFFFFFFFFLL);\n"
+    "    case 10:\n"
+    "      return (a == 1 || a == 2) ? 0 : -1;\n"
+    "    default:\n"
+    "      return -1;\n"
+    "  }\n"
+    "}\n"
     "static int test_handles_utf8_bridge(void) {\n"
     "  int64_t g = 0x7FFFFFFE;\n"
     "  CHK(adm_jni_s_next_gen(NULL) == 0, 1);\n"
@@ -508,6 +534,344 @@
     "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 0) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 1) == 1, 22);\n"
     "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a..b\", 4, 1) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a b\", 3, 1) == 0, 23);\n"
     "  return 0;\n}\n\n"))
+
+;; Unit test C source part 7a: the Wave 12X compact adm_jni_s_valid_utf8_no_nul against the pre-12X per-width
+;; validator (exhaustive <= 2-byte and non-ASCII-lead 3-byte strings, a 4-byte grid, and 1M random strings).
+(def- unit-c-part7-utf8 () -> str
+  (cat
+    "/* Wave 12X uniform xorshift64 stream, apart from rnd_val so earlier randomized suites keep their sequences. */\n"
+    "static uint64_t g_wx = 0xD1B54A32D192ED03ULL;\n"
+    "static uint64_t wx_next(void) {\n"
+    "  g_wx ^= g_wx << 13;\n"
+    "  g_wx ^= g_wx >> 7;\n"
+    "  g_wx ^= g_wx << 17;\n"
+    "  return g_wx;\n"
+    "}\n"
+    "/* Pre-Wave-12X adm_jni_s_valid_utf8_no_nul (per-width branches) as the compact validator's reference model. */\n"
+    "static int64_t ref_utf8(const uint8_t *s, int64_t n) {\n"
+    "  if (n < 0) return 0;\n"
+    "  for (int64_t i = 0; i < n;) {\n"
+    "    int64_t b0 = s[i], k = n - i;\n"
+    "    if (b0 == 0) return 0;\n"
+    "    if (b0 <= 127) {\n"
+    "      i += 1;\n"
+    "    } else if (b0 >= 194 && b0 <= 223) {\n"
+    "      if (k < 2 || (s[i + 1] & 192) != 128) return 0;\n"
+    "      i += 2;\n"
+    "    } else if (b0 >= 224 && b0 <= 239) {\n"
+    "      if (k < 3 || (s[i + 1] & 192) != 128 || (s[i + 2] & 192) != 128) return 0;\n"
+    "      if ((b0 == 224 && s[i + 1] < 160) || (b0 == 237 && s[i + 1] >= 160)) return 0;\n"
+    "      i += 3;\n"
+    "    } else if (b0 >= 240 && b0 <= 244) {\n"
+    "      if (k < 4 || (s[i + 1] & 192) != 128 || (s[i + 2] & 192) != 128 || (s[i + 3] & 192) != 128) return 0;\n"
+    "      if ((b0 == 240 && s[i + 1] < 144) || (b0 == 244 && s[i + 1] > 143)) return 0;\n"
+    "      i += 4;\n"
+    "    } else {\n"
+    "      return 0;\n"
+    "    }\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "static int chk_utf8(const uint8_t *s, int64_t n) {\n"
+    "  int64_t got = adm_jni_s_valid_utf8_no_nul(s, n), want = ref_utf8(s, n);\n"
+    "  if (got == want) return 0;\n"
+    "  fprintf(stderr, \"UTF8 n=%lld b=%02x,%02x,%02x,%02x got=%lld want=%lld\\n\", (long long)n, n > 0 ? s[0] : 0,\n"
+    "          n > 1 ? s[1] : 0, n > 2 ? s[2] : 0, n > 3 ? s[3] : 0, (long long)got, (long long)want);\n"
+    "  return 1;\n"
+    "}\n"
+    "/* Wave 12X compact UTF-8: every string of <= 2 bytes, every 3-byte string with a non-ASCII lead, every 4-byte\n"
+    "   F0..F7 lead x second byte x a boundary grid, and 1M random mixed strings, plus negative lengths. */\n"
+    "static int test_utf8_compact(void) {\n"
+    "  static const uint8_t pick[12] = {0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xED, 0xFF};\n"
+    "  uint8_t b[16];\n"
+    "  for (uint32_t v = 0; v < 65536u; v++) {\n"
+    "    b[0] = (uint8_t)v;\n"
+    "    b[1] = (uint8_t)(v >> 8);\n"
+    "    CHK(chk_utf8(b, 0) == 0 && chk_utf8(b, 1) == 0 && chk_utf8(b, 2) == 0, 160);\n"
+    "  }\n"
+    "  for (uint32_t v = 0; v < (1u << 24); v++) {\n"
+    "    b[0] = (uint8_t)(v >> 16);\n"
+    "    if (b[0] < 0x80) continue;\n"
+    "    b[1] = (uint8_t)(v >> 8);\n"
+    "    b[2] = (uint8_t)v;\n"
+    "    CHK(chk_utf8(b, 3) == 0, 161);\n"
+    "  }\n"
+    "  for (uint32_t v = 0; v < 8u * 256u * 144u; v++) {\n"
+    "    b[0] = (uint8_t)(0xF0 + v % 8u);\n"
+    "    b[1] = (uint8_t)(v / 8u % 256u);\n"
+    "    b[2] = pick[v / 2048u % 12u];\n"
+    "    b[3] = pick[v / 24576u];\n"
+    "    CHK(chk_utf8(b, 4) == 0, 162);\n"
+    "  }\n"
+    "  for (int i = 0; i < 1000000; i++) {\n"
+    "    uint64_t r = wx_next(), x = wx_next();\n"
+    "    int64_t n = (int64_t)(r % 16u);\n"
+    "    for (int64_t k = 0; k < n; k++) {\n"
+    "      uint8_t c = (uint8_t)(x >> (8 * (k % 8)) ^ (uint64_t)k * 0x9Du);\n"
+    "      b[k] = ((r >> (8 + k)) & 1u) != 0 ? (uint8_t)(0x80 | (c & 0x3F)) : c;\n"
+    "    }\n"
+    "    CHK(chk_utf8(b, n) == 0, 163);\n"
+    "  }\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(b, -1) == 0 && adm_jni_s_valid_utf8_no_nul(b, INT64_MIN) == 0, 164);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Unit test C source part 7b oracles: the pre-Wave-12X adm_jni.c pin model and locked_op dispatch on separate tables.
+(def- unit-c-part7-slot-ref () -> str
+  (cat
+    "/* Pre-Wave-12X adm_jni.c pin model on separate tables (acquire_shell / acquire_db_slot, then release_shell /\n"
+    "   release_db_slot), written into the AdmJniPin p[5] = { idx, shell or dbh, resp, dur, shell gen } layout. */\n"
+    "static int64_t ref_pin(uint8_t *shells, uint8_t *dbs, int64_t op, int64_t h, int64_t tid, int64_t *p) {\n"
+    "  if (p == NULL || op < 16 || op > 18) return -1;\n"
+    "  if (op == 18) {\n"
+    "    if (p[1] == 0) return 0;\n"
+    "    if (p[4] != 0) (void)adm_jni_s_shell_op(shells, 384, 2, p[0], p[4], NULL);\n"
+    "    else (void)adm_jni_s_db_op(dbs, 3072, 1, p[0], 0, NULL);\n"
+    "    p[1] = 0;\n"
+    "    return 0;\n"
+    "  }\n"
+    "  memset(p, 0, 5 * sizeof(int64_t));\n"
+    "  if (op == 17) return adm_jni_s_db_op(dbs, 3072, 0, h, tid, p);\n"
+    "  int64_t sh[2] = {0, 0};\n"
+    "  int64_t s = adm_jni_s_shell_op(shells, 384, 1, h, 0, sh);\n"
+    "  if (s == 0) return -1;\n"
+    "  p[0] = sh[0];\n"
+    "  p[1] = s;\n"
+    "  p[4] = sh[1];\n"
+    "  return 0;\n"
+    "}\n"
+    "/* Pre-Wave-12X locked_op(is_db, ...) / adm_jni_s_dur_loss_op dispatch for the Wave 12X slot-op codes. */\n"
+    "static int64_t ref_slot(uint8_t *shells, uint8_t *dbs, uint8_t *dur, int64_t dl, int64_t op, int64_t a0,\n"
+    "                        int64_t a1, int64_t *io) {\n"
+    "  if (op >= 20) return adm_jni_s_dur_loss_op(dur, dl, op - 20, a0, a1, io);\n"
+    "  if (op >= 16) return ref_pin(shells, dbs, op, a0, a1, io);\n"
+    "  if (op >= 8) return adm_jni_s_db_op(dbs, 3072, op - 8, a0, a1, io);\n"
+    "  return adm_jni_s_shell_op(shells, 384, op, a0, a1, io);\n"
+    "}\n"
+    "typedef struct {\n"
+    "  uint8_t st[3456], dur[24];\n"
+    "  int64_t io[4][5];\n"
+    "} SlotWorld;\n"
+    "/* Pick an op argument: a seen (live or stale) handle, a perturbed handle, a pin field, or an edge value. */\n"
+    "static int64_t slot_arg(const int64_t *seen, int n_seen, const int64_t *pin) {\n"
+    "  uint64_t r = wx_next();\n"
+    "  int64_t h = n_seen > 0 ? seen[(r >> 8) % (uint64_t)(n_seen < 32 ? n_seen : 32)] : 0;\n"
+    "  switch (r % 8u) {\n"
+    "    case 0:\n"
+    "    case 1:\n"
+    "    case 2: return h;\n"
+    "    case 3: return h ^ ((int64_t)1 << ((r >> 16) % 40u));\n"
+    "    case 4: return pin[(r >> 8) % 5u];\n"
+    "    case 5: return (int64_t)((r >> 8) % 70u);\n"
+    "    case 6: return 11;\n"
+    "    default: return rnd_val();\n"
+    "  }\n"
+    "}\n"
+    "static int slot_same(const SlotWorld *a, const SlotWorld *b, const uint8_t *shells, const uint8_t *dbs) {\n"
+    "  return memcmp(a->st, shells, 384) == 0 && memcmp(a->st + 384, dbs, 3072) == 0 &&\n"
+    "         memcmp(a->dur, b->dur, 24) == 0 && memcmp(a->io, b->io, sizeof(a->io)) == 0;\n"
+    "}\n"))
+
+;; Unit test C source part 7b: 300k-step adm_jni_s_slot_op / adm_jni_s_pin differential plus fail-closed edges.
+(def- unit-c-part7-slot () -> str
+  (cat
+    (unit-c-part7-slot-ref)
+    "/* Wave 12X adm_jni_s_slot_op + adm_jni_s_pin: 300k-step randomized differential against the pre-12X dispatch on\n"
+    "   separate tables (every op code, live/stale/perturbed handles, NULL and shared io), then fail-closed edges. */\n"
+    "static int test_slot_op(void) {\n"
+    "  static SlotWorld a, b;\n"
+    "  static uint8_t shells[384], dbs[3072];\n"
+    "  static const int64_t ops[16] = {0, 1, 2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20};\n"
+    "  int64_t seen[2][32], gen_a = 0x7FFFFFF0, gen_b = 0x7FFFFFF0;\n"
+    "  int n_seen[2] = {0, 0};\n"
+    "  for (int i = 0; i < 300000; i++) {\n"
+    "    uint64_t r = wx_next();\n"
+    "    int64_t op = (r & 31u) < 16u ? ops[r & 15u] : ops[12 + (r >> 5) % 4u];\n"
+    "    if ((r & 31u) >= 28u) op = (int64_t)((r >> 5) % 26u) - 1;\n"
+    "    int slot = (int)((r >> 10) % 5u), dur_on = (int)((r >> 13) & 1u);\n"
+    "    int dbk = op >= 8 && op != 16;\n"
+    "    int64_t a0 = slot_arg(seen[dbk], n_seen[dbk], a.io[slot % 4]);\n"
+    "    int64_t a1 = slot_arg(seen[0], n_seen[0], a.io[slot % 4]);\n"
+    "    if (((r >> 22) & 3u) != 0 && op >= 8 && op <= 17) a1 = 11;\n"
+    "    if (op == 0 && a0 == 0) a0 = 0x1000 + i;\n"
+    "    if (((r >> 21) & 1u) != 0 && (op == 2 || op == 4 || op == 5)) {\n"
+    "      a0 = a.io[slot % 4][0];\n"
+    "      a1 = a.io[slot % 4][4];\n"
+    "    }\n"
+    "    if (((r >> 23) & 1u) != 0 && op == 9) a0 = a.io[slot % 4][0];\n"
+    "    int64_t *ia = slot == 4 ? NULL : a.io[slot], *ib = slot == 4 ? NULL : b.io[slot];\n"
+    "    if (op == 0) {\n"
+    "      ia = &gen_a;\n"
+    "      ib = &gen_b;\n"
+    "    }\n"
+    "    if (op == 12 && ia != NULL) {\n"
+    "      ia[0] = ib[0] = gen_a;\n"
+    "      ia[1] = ib[1] = 0x5000 + i;\n"
+    "      ia[2] = ib[2] = 0x6000 + i;\n"
+    "      if (((r >> 20) & 3u) != 0) {\n"
+    "        a0 = 11;\n"
+    "        a1 = (a.io[slot][4] << 32) | (a.io[slot][0] & 15);\n"
+    "      }\n"
+    "    }\n"
+    "    int64_t got = adm_jni_s_slot_op(a.st, 3456, dur_on ? a.dur : NULL, dur_on ? 24 : 0, op, a0, a1, ia);\n"
+    "    int64_t want = ref_slot(shells, dbs, dur_on ? b.dur : NULL, dur_on ? 24 : 0, op, a0, a1, ib);\n"
+    "    if (op == 12 && ia != NULL && got != 0) gen_a = gen_b = ia[0];\n"
+    "    int same = slot_same(&a, &b, shells, dbs);\n"
+    "    if (got != want || gen_a != gen_b || !same) {\n"
+    "      fprintf(stderr, \"SLOT MISMATCH i=%d op=%lld slot=%d got=%lld want=%lld same=%d\\n\", i, (long long)op,\n"
+    "              slot, (long long)got, (long long)want, same);\n"
+    "    }\n"
+    "    CHK(got == want && gen_a == gen_b && same, 170);\n"
+    "    if ((op == 0 || op == 12) && got > 0) seen[op == 12][n_seen[op == 12]++ % 32] = got;\n"
+    "  }\n"
+    "  /* Edges: short tables (handles/pointers 0, else -1; io untouched), NULL pin, bad ops, idempotent unpin. */\n"
+    "  int64_t io[5] = {9, 9, 9, 9, 9};\n"
+    "  for (int64_t op = -1; op <= 24; op++) {\n"
+    "    int64_t want = (op == 0 || op == 1 || op == 12 || op == 14) ? 0 : -1;\n"
+    "    int64_t got = adm_jni_s_slot_op(a.st, 3455, a.dur, 24, op, 1, 1, io);\n"
+    "    if (got != want) fprintf(stderr, \"SLOT SHORT op=%lld got=%lld\\n\", (long long)op,\n"
+    "                             (long long)got);\n"
+    "    CHK(got == want && io[0] == 9 && io[4] == 9, 171);\n"
+    "  }\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 16, 1, 1, NULL) == -1, 172);\n"
+    "  CHK(adm_jni_s_pin(a.st, 3456, 16, 1, 1, NULL) == -1, 172);\n"
+    "  CHK(adm_jni_s_pin(a.st, 3456, 15, 1, 1, io) == -1 && adm_jni_s_pin(a.st, 3456, 19, 1, 1, io) == -1, 172);\n"
+    "  CHK(adm_jni_s_pin(a.st, 3455, 16, 1, 1, io) == -1 && io[0] == 9, 172);\n"
+    "  static const int64_t bad_ops[6] = {19, 15, 22, 6, 7, -1};\n"
+    "  for (int i = 0; i < 6; i++) CHK(adm_jni_s_slot_op(a.st, 3456, a.dur, 24, bad_ops[i], 1, 1, io) == -1, 173);\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 20, 1, 2, NULL) == -1, 173);\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, a.dur, 23, 21, 0, 0, io) == -1 && io[0] == 9, 173);\n"
+    "  /* A fresh shell pin zeroes stale pin fields; a pin then a double unpin drops in_flight exactly once. */\n"
+    "  memset(a.st, 0, sizeof(a.st));\n"
+    "  int64_t g = 5, h = adm_jni_s_slot_op(a.st, 3456, NULL, 0, 0, 0x7000, 0, &g);\n"
+    "  int64_t p[5] = {7, 7, 7, 7, 7};\n"
+    "  CHK(h > 0 && adm_jni_s_slot_op(a.st, 3456, NULL, 0, 16, h, 0, p) == 0 && p[0] == 0 && p[1] == 0x7000, 174);\n"
+    "  CHK(p[2] == 0 && p[3] == 0 && p[4] == 5 && a.st[12] == 1, 174);\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 18, 0, 0, p) == 0 && p[1] == 0 && p[4] == 5 && a.st[12] == 0, 175);\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 18, 0, 0, p) == 0 && a.st[12] == 0, 175);\n"
+    "  p[0] = p[1] = p[2] = p[3] = p[4] = 7;\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 16, h + 1, 0, p) == -1 && p[0] == 0 && p[1] == 0, 176);\n"
+    "  CHK(p[4] == 0, 176);\n"
+    "  CHK(adm_jni_s_slot_op(a.st, 3456, NULL, 0, 17, h, 11, p) == -1 && p[0] == 0 && p[1] == 0 && p[3] == 0, 176);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Unit test C source part 7d: NULL-base slices into the four Wave 12X C-ABI slice leaves fail closed without a
+;; dereference (a NULL deref exits 185 with its case tag), and an empty non-NULL UTF-8 string stays valid.
+(def- unit-c-part7-null () -> str
+  (cat
+    "#include <signal.h>\n#include <unistd.h>\n"
+    "static volatile sig_atomic_t g_null_case;\n"
+    "/* A NULL-base deref (a dropped slice-null? guard) exits 185 with its case tag instead of dying on a signal. */\n"
+    "static void null_trap(int sig) {\n"
+    "  char msg[] = \"NULL SLICE TRAP case=0\\nUNIT FAIL 185 line 0\\n\";\n"
+    "  msg[21] = (char)('0' + g_null_case);\n"
+    "  ssize_t w = write(2, msg, sizeof(msg) - 1);\n"
+    "  (void)w;\n"
+    "  (void)sig;\n"
+    "  _Exit(185);\n"
+    "}\n"
+    "static int test_null_slices(void) {\n"
+    "  static uint8_t st[3456];\n"
+    "  uint8_t dur[24] = {0};\n"
+    "  int64_t io[5] = {7, 7, 7, 7, 7};\n"
+    "  signal(SIGSEGV, null_trap);\n"
+    "  signal(SIGBUS, null_trap);\n"
+    "  /* UTF-8: (\"\", 0) is valid; (NULL, 0), (NULL, 1), and (\"\", -1) fail closed. */\n"
+    "  g_null_case = 1;\n"
+    "  int64_t u0 = adm_jni_s_valid_utf8_no_nul(NULL, 0);\n"
+    "  if (u0 != 0) fprintf(stderr, \"NULL UTF8 n=0 got=%lld\\n\", (long long)u0);\n"
+    "  CHK(u0 == 0 && adm_jni_s_valid_utf8_no_nul(NULL, 1) == 0, 180);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", -1) == 0, 180);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", 0) == 1, 180);\n"
+    "  /* Durability loss: a NULL state never records or polls. */\n"
+    "  g_null_case = 2;\n"
+    "  CHK(adm_jni_s_dur_loss_op(NULL, 24, 0, 1, 2, NULL) == -1, 181);\n"
+    "  CHK(adm_jni_s_dur_loss_op(NULL, 24, 1, 0, 0, io) == -1 && io[0] == 7, 181);\n"
+    "  /* Pin: NULL tables return -1 before zeroing p (pin, DB pin) or touching a slot (unpin of a live pin). */\n"
+    "  g_null_case = 3;\n"
+    "  for (int64_t op = 16; op <= 18; op++) {\n"
+    "    int64_t got = adm_jni_s_pin(NULL, 3456, op, 0, 11, io);\n"
+    "    if (got != -1 || io[0] != 7) {\n"
+    "      fprintf(stderr, \"NULL PIN op=%lld got=%lld p0=%lld\\n\", (long long)op, (long long)got,\n"
+    "              (long long)io[0]);\n"
+    "    }\n"
+    "    CHK(got == -1 && io[0] == 7 && io[1] == 7 && io[4] == 7, 182);\n"
+    "  }\n"
+    "  /* Slot entry: NULL tables give the short-table map (0 for ops 0, 1, 12, 14, else -1) with io untouched. */\n"
+    "  g_null_case = 4;\n"
+    "  for (int64_t op = -1; op <= 24; op++) {\n"
+    "    int64_t want = (op == 0 || op == 1 || op == 12 || op == 14) ? 0 : -1;\n"
+    "    int64_t got = adm_jni_s_slot_op(NULL, 3456, dur, 24, op, op == 0 ? 0x1000 : -1, 1, io);\n"
+    "    if (got != want) fprintf(stderr, \"NULL SLOT op=%lld got=%lld\\n\", (long long)op, (long long)got);\n"
+    "    CHK(got == want && io[0] == 7 && io[4] == 7, 183);\n"
+    "  }\n"
+    "  /* Slot entry with live tables but a NULL durability state: record and poll fail closed. */\n"
+    "  g_null_case = 5;\n"
+    "  CHK(adm_jni_s_slot_op(st, 3456, NULL, 24, 20, 1, 2, NULL) == -1, 184);\n"
+    "  CHK(adm_jni_s_slot_op(st, 3456, NULL, 24, 21, 0, 0, io) == -1 && io[0] == 7, 184);\n"
+    "  signal(SIGSEGV, SIG_DFL);\n"
+    "  signal(SIGBUS, SIG_DFL);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Unit test C source part 7c: a 200k-step live pin walk (shell and DB pins, unpins, closes, republishes) against
+;; the pre-Wave-12X pin model, requiring at least 10k live shell pins, 10k DB pins, and 20k live unpins.
+(def- unit-c-part7-walk () -> str
+  (cat
+    "/* Wave 12X pin walk: 4 shells and 8 published DBs (owner 11), then 200k steps of shell/DB pins (live, stale, or\n"
+    "   wrong-owner handles), unpins of 4 pin records, closes, and republishes, all differential against ref_pin. */\n"
+    "static int test_pin_walk(void) {\n"
+    "  static SlotWorld a, b;\n"
+    "  static uint8_t shells[384], dbs[3072];\n"
+    "  int64_t sh[4], db[8], gen_a = 1, gen_b = 1, hits[3] = {0, 0, 0};\n"
+    "  memset(&a, 0, sizeof(a));\n"
+    "  memset(&b, 0, sizeof(b));\n"
+    "  for (int k = 0; k < 4; k++) {\n"
+    "    sh[k] = adm_jni_s_slot_op(a.st, 3456, NULL, 0, 0, 0x7100 + k, 0, &gen_a);\n"
+    "    CHK(sh[k] > 0 && ref_slot(shells, dbs, NULL, 0, 0, 0x7100 + k, 0, &gen_b) == sh[k], 177);\n"
+    "  }\n"
+    "  for (int k = 0; k < 8; k++) {\n"
+    "    int64_t pa[3] = {gen_a, 0x8100 + k, 0x9100 + k}, pb[3] = {gen_b, 0x8100 + k, 0x9100 + k};\n"
+    "    db[k] = adm_jni_s_slot_op(a.st, 3456, NULL, 0, 12, 11, (int64_t)1 << 32 | (k % 4), pa);\n"
+    "    CHK(db[k] > 0 && ref_slot(shells, dbs, NULL, 0, 12, 11, (int64_t)1 << 32 | (k % 4), pb) == db[k], 177);\n"
+    "    gen_a = pa[0];\n"
+    "    gen_b = pb[0];\n"
+    "  }\n"
+    "  for (int i = 0; i < 200000; i++) {\n"
+    "    uint64_t r = wx_next();\n"
+    "    int k = (int)((r >> 4) % 4u), j = (int)((r >> 6) % 8u);\n"
+    "    int64_t op = 16 + (int64_t)(r % 3u), a0 = 0, a1 = 11;\n"
+    "    if (a.io[k][1] != 0 && (a.io[k][4] == 0 || ((r >> 15) & 15u) != 0)) op = 18;\n"
+    "    if ((r & 15u) == 15u) op = 11;\n"
+    "    if (op == 16) a0 = ((r >> 9) & 7u) == 0 ? sh[k] + 1 : sh[k];\n"
+    "    if (op == 17 || op == 11) a0 = ((r >> 9) & 7u) == 0 ? db[j] ^ ((int64_t)1 << 33) : db[j];\n"
+    "    if (((r >> 12) & 7u) == 0) a1 = 12;\n"
+    "    int was_live = a.io[k][1] != 0;\n"
+    "    int64_t ca[5] = {0, 0, 0, 0, 0}, cb[5] = {0, 0, 0, 0, 0};\n"
+    "    int64_t got = adm_jni_s_slot_op(a.st, 3456, NULL, 0, op, a0, a1, op == 11 ? ca : a.io[k]);\n"
+    "    int64_t want = ref_slot(shells, dbs, NULL, 0, op, a0, a1, op == 11 ? cb : b.io[k]);\n"
+    "    if (op >= 16 && got == 0 && (op != 18 || was_live)) hits[op - 16]++;\n"
+    "    if (got != want || !slot_same(&a, &b, shells, dbs) || memcmp(ca, cb, sizeof(ca)) != 0) {\n"
+    "      fprintf(stderr, \"PIN MISMATCH i=%d op=%lld k=%d got=%lld want=%lld\\n\", i, (long long)op, k,\n"
+    "              (long long)got, (long long)want);\n"
+    "    }\n"
+    "    CHK(got == want && slot_same(&a, &b, shells, dbs) && memcmp(ca, cb, sizeof(ca)) == 0, 178);\n"
+    "    if (op == 11 && got == 0) {\n"
+    "      int64_t pa[3] = {gen_a, 0x8200 + i, 0}, pb[3] = {gen_b, 0x8200 + i, 0};\n"
+    "      db[j] = adm_jni_s_slot_op(a.st, 3456, NULL, 0, 12, 11, (int64_t)1 << 32 | (j % 4), pa);\n"
+    "      CHK(db[j] > 0 && ref_slot(shells, dbs, NULL, 0, 12, 11, (int64_t)1 << 32 | (j % 4), pb) == db[j], 179);\n"
+    "      gen_a = pa[0];\n"
+    "      gen_b = pb[0];\n"
+    "    }\n"
+    "  }\n"
+    "  if (hits[0] < 10000 || hits[1] < 10000 || hits[2] < 20000) {\n"
+    "    fprintf(stderr, \"PIN WALK hits=%lld,%lld,%lld\\n\", (long long)hits[0], (long long)hits[1],\n"
+    "            (long long)hits[2]);\n"
+    "  }\n"
+    "  CHK(hits[0] >= 10000 && hits[1] >= 10000 && hits[2] >= 20000, 179);\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; Unit test C source part 2: unsigned u64 durability loss, shell/DB slot state machines, arg validators.
 (def- unit-c-part2 () -> str
@@ -555,28 +919,48 @@
     "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 6, dh[0], 0, NULL) == 0 && adm_jni_s_db_op(dbs, sizeof(dbs), 0, dh[0], 11, io) == ADM_ERR_BAD_ARG, 56);\n"
     "  /* Pure arg validators & clamps (modes 0..11 + invalid) */\n"
     "  CHK(adm_jni_s_check_args(0, 0, 0, 10, 0) == 0 && adm_jni_s_check_args(0, 0, 1, 10, 0) == -1 && adm_jni_s_check_args(0, 11, 1, 10, 1) == -1, 57);\n"
-    "  CHK(adm_jni_s_check_args(1, 32, 0, 1, 0) == 1 && adm_jni_s_check_args(1, 31, 0, 1, 0) == ADM_ERR_WRONG_KEY && adm_jni_s_check_args(1, 0, 1, 0, 0) == 0, 58);\n"
-    "  CHK(adm_jni_s_check_args(2, (int64_t)ADM_U60_MAX, 0, 0, 0) == 0 && adm_jni_s_check_args(2, (int64_t)ADM_U60_MAX + 1, 0, 0, 0) == -1, 59);\n"
-    "  CHK(adm_jni_s_check_args(3, 2, 2, 2, 1) == 0 && adm_jni_s_check_args(3, 2, 3, 0, 1) == -1 && adm_jni_s_check_args(3, 2, 3, 0, 0) == 0, 60);\n"
+    "  CHK(legacy_chk(1, 32, 0, 1, 0) == 1 && legacy_chk(1, 31, 0, 1, 0) == ADM_ERR_WRONG_KEY, 58);\n"
+    "  CHK(legacy_chk(1, 0, 1, 0, 0) == 0, 58);\n"
+    "  CHK(legacy_chk(2, (int64_t)ADM_U60_MAX, 0, 0, 0) == 0, 59);\n"
+    "  CHK(legacy_chk(2, (int64_t)ADM_U60_MAX + 1, 0, 0, 0) == -1, 59);\n"
+    "  CHK(legacy_chk(3, 2, 2, 2, 1) == 0 && legacy_chk(3, 2, 3, 0, 1) == -1 && legacy_chk(3, 2, 3, 0, 0) == 0, 60);\n"
     "  CHK(adm_jni_s_check_args(4, 4194304, 1, -11, -2) == 0 && adm_jni_s_check_args(4, 4194305, 1, -11, -2) == -2 && adm_jni_s_check_args(4, 1, 0, -11, -2) == -11, 61);\n"
     "  CHK(adm_jni_s_check_args(5, 0, 1, 0, 0) == 0 && adm_jni_s_check_args(5, -1, 1, 0, 0) == -1 && adm_jni_s_check_args(5, 0, 0, 0, 0) == -1, 62);\n"
-    "  CHK(adm_jni_s_check_args(6, 1, 0, 0, 0) == 0 && adm_jni_s_check_args(6, 2, 0, 0, 0) == -1 && adm_jni_s_check_args(6, 0, -1, 0, 0) == -1, 63);\n"
-    "  CHK(adm_jni_s_check_args(7, (int64_t)UINT64_MAX, 0, 0, 0) == INT64_MAX && adm_jni_s_check_args(7, 42, 0, 0, 0) == 42, 64);\n"
-    "  CHK(adm_jni_s_check_args(8, (int64_t)UINT32_MAX, 0, 0, 0) == INT32_MAX && adm_jni_s_check_args(8, 7, 0, 0, 0) == 7, 65);\n"
+    "  CHK(legacy_chk(6, 1, 0, 0, 0) == 0 && legacy_chk(6, 2, 0, 0, 0) == -1, 63);\n"
+    "  CHK(legacy_chk(6, 0, -1, 0, 0) == -1, 63);\n"
+    "  CHK(legacy_chk(7, (int64_t)UINT64_MAX, 0, 0, 0) == INT64_MAX && legacy_chk(7, 42, 0, 0, 0) == 42, 64);\n"
+    "  CHK(legacy_chk(8, (int64_t)UINT32_MAX, 0, 0, 0) == INT32_MAX && legacy_chk(8, 7, 0, 0, 0) == 7, 65);\n"
     "  CHK(adm_jni_s_check_args(9, 1, 1, 2, 0) == 0 && adm_jni_s_check_args(9, 1, 2, 2, 0) == -1 && adm_jni_s_check_args(9, 0, 0, 1, 0) == -1, 66);\n"
-    "  CHK(adm_jni_s_check_args(10, 1, 0, 0, 0) == 0 && adm_jni_s_check_args(10, 2, 0, 0, 0) == 0 && adm_jni_s_check_args(10, 3, 0, 0, 0) == -1, 67);\n"
+    "  CHK(legacy_chk(10, 1, 0, 0, 0) == 0 && legacy_chk(10, 2, 0, 0, 0) == 0, 67);\n"
+    "  CHK(legacy_chk(10, 3, 0, 0, 0) == -1, 67);\n"
+    "  /* Wave 12X: retired modes fail closed in the production leaf (each would differ from -1 at 1, 1, 1, 1). */\n"
+    "  static const int64_t retired[7] = {1, 2, 3, 6, 7, 8, 10};\n"
+    "  for (int i = 0; i < 7; i++) {\n"
+    "    int64_t got = adm_jni_s_check_args(retired[i], 1, 1, 1, 1);\n"
+    "    if (got != -1) fprintf(stderr, \"RETIRED mode=%lld got=%lld\\n\", (long long)retired[i], (long long)got);\n"
+    "    CHK(got == -1, 67);\n"
+    "  }\n"
     "  CHK(adm_jni_s_check_args(11, 4096, 4096, 0, 0) == 0 && adm_jni_s_check_args(11, 0, 4096, 0, 0) == -1, 68);\n"
     "  CHK(adm_jni_s_check_args(11, 4097, 4096, 0, 0) == -1 && adm_jni_s_check_args(11, 1, 0, 0, 0) == -1 && adm_jni_s_check_args(11, 64, 64, 0, 0) == 0, 69);\n"
     "  CHK(adm_jni_s_check_args(99, 0, 0, 0, 0) == -1, 70);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
-    "  int r = test_handles_utf8_bridge(); if (r) return r;\n"
+    "  int r = test_utf8_compact();\n"
+    "  if (r) return r;\n"
+    "  r = test_handles_utf8_bridge();\n"
+    "  if (r) return r;\n"
     "  r = test_dur_slots_and_args(); if (r) return r;\n"
     "  r = test_shell_plans(); if (r) return r;\n"
     "  r = test_shell_pre(); if (r) return r;\n"
     "  r = test_seal_plan();\n"
     "  if (r) return r;\n"
-    "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
+    "  r = test_slot_op();\n"
+    "  if (r) return r;\n"
+    "  r = test_pin_walk();\n"
+    "  if (r) return r;\n"
+    "  r = test_null_slices();\n"
+    "  if (r) return r;\n"
+    "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + u64 + UTF-8 + slots + pins + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Unit test C source part 3: shell planning leaves (owner claim, byte-op plans, open plans, seal-plan layout).
@@ -648,8 +1032,8 @@
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 4: reference models of the pre-Wave-10O adm_jni.c byte-op and open preambles plus the
-;; pre-Wave-12P create_db_common heap precheck (built on the independent lib leaves adm_jni_s_bytes_plan and
-;; adm_jni_s_check_args modes 3 and 6).
+;; pre-Wave-12P create_db_common heap precheck (built on the independent lib leaf adm_jni_s_bytes_plan and the
+;; legacy_chk modes 3 and 6).
 (def- unit-c-part4-ref () -> str
   (cat
     "static int64_t ref_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,\n"
@@ -661,14 +1045,14 @@
     "  if ((plan[0] & 8) != 0 && out_len < 1) return -1;\n"
     "  *w = n;\n"
     "  if ((plan[0] & 128) != 0 && x < 0) return -1;\n"
-    "  return (plan[0] & 32) == 0 ? 0 : adm_jni_s_check_args(6, role, x, y, 0);\n"
+    "  return (plan[0] & 32) == 0 ? 0 : legacy_chk(6, role, x, y, 0);\n"
     "}\n"
     "static int64_t ref_open_pre(int64_t mode, int64_t out_len, int64_t mm, int64_t ver, int64_t fmt, int64_t *w) {\n"
     "  *w = 0;\n"
     "  if (mode < 1 || mode > 4) return -1;\n"
     "  if (mode != 1 && out_len < 3) { if (mode == 4) *w = 1; return -1; }\n"
     "  *w = 3;\n"
-    "  return adm_jni_s_check_args(3, mm, ver, fmt, mode == 3 ? 1 : 0);\n"
+    "  return legacy_chk(3, mm, ver, fmt, mode == 3 ? 1 : 0);\n"
     "}\n"
     "static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;\n"
     "static int64_t rnd_val(void) {\n"
@@ -750,7 +1134,7 @@
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
-;; copy_seal_keys decisions (built on the independent lib leaf adm_jni_s_check_args modes 1 and 2), edges, and a
+;; copy_seal_keys decisions (built on the legacy_chk modes 1 and 2), edges, and a
 ;; mock of the adm_jni.c key-copy routing (distinct key bytes) with region-copy failure cleanup; the wipe of the real
 ;; production adm_jni.c key buffer on every injected copy failure is asserted by packaged_consumer_smoke_test.
 (def- unit-c-part5 () -> str
@@ -796,10 +1180,10 @@
     "  return 0;\n"
     "}\n"
     "static int64_t ref_seal_plan(const int64_t *ln, int64_t gid, int64_t mg) {\n"
-    "  if (adm_jni_s_check_args(2, gid, mg, 0, 0) != 0) return -1;\n"
+    "  if (legacy_chk(2, gid, mg, 0, 0) != 0) return -1;\n"
     "  int64_t m = 0;\n"
     "  for (int i = 0; i < 3; i++) {\n"
-    "    int64_t d = adm_jni_s_check_args(1, ln[i] < 0 ? 0 : ln[i], i == 2, ln[i] >= 0, 0);\n"
+    "    int64_t d = legacy_chk(1, ln[i] < 0 ? 0 : ln[i], i == 2, ln[i] >= 0, 0);\n"
     "    if (d < 0) return d;\n"
     "    if (d > 0) m |= (int64_t)1 << i;\n"
     "  }\n"
@@ -846,7 +1230,7 @@
     "}\n\n"))
 
 ;; Unit test C source part 6 oracles: legacy models of the pre-Wave-12N scalar entrypoint prechecks and result
-;; maps (shell_call/db_call callers), built on the independent lib leaf adm_jni_s_check_args modes 7, 8, and 10.
+;; maps (shell_call/db_call callers), built on the legacy_chk modes 7, 8, and 10.
 (def- unit-c-part6-ref () -> str
   (cat
     "static int64_t ref_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg, int64_t *db,\n"
@@ -875,7 +1259,7 @@
     "      *w = env != 0 && has_out ? 2 : 0;\n"
     "      return env != 0 ? 0 : -1;\n"
     "    case 10:\n"
-    "      return (env != 0 && live == 0) || adm_jni_s_check_args(10, arg, 0, 0, 0) != 0 ? -1 : 0;\n"
+    "      return (env != 0 && live == 0) || legacy_chk(10, arg, 0, 0, 0) != 0 ? -1 : 0;\n"
     "    default:\n"
     "      *db = 0;\n"
     "      return -1;\n"
@@ -884,8 +1268,8 @@
     "static void ref_call_post(int64_t k, int64_t rc, int64_t v, int64_t w, int64_t out[4]) {\n"
     "  int64_t res = rc;\n"
     "  if (k == 5) res = rc > 0 ? 1 : 0;\n"
-    "  if (k == 9) res = rc != 0 ? -1 : adm_jni_s_check_args(8, v, 0, 0, 0);\n"
-    "  out[0] = k == 3 ? adm_jni_s_check_args(7, v, 0, 0, 0) : v;\n"
+    "  if (k == 9) res = rc != 0 ? -1 : legacy_chk(8, v, 0, 0, 0);\n"
+    "  out[0] = k == 3 ? legacy_chk(7, v, 0, 0, 0) : v;\n"
     "  out[1] = res;\n"
     "  out[2] = (k == 3 || k == 6) ? -16 : k == 8 ? -1 : res;\n"
     "  out[3] = rc == 0 ? w : 0;\n"
@@ -1013,6 +1397,54 @@
              (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
                   "want=0,-9223372036854775808,-17,-17"))))
 
+;; Wave 12X lib-leaf mutants (find replace expected-exit diagnostic "lib"): the compact UTF-8 validator's lead-byte
+;; classes, first-continuation ranges, and range reset; adm_jni_s_pin's unpin clear, table pick, pin zeroing, gen
+;; move, stale-shell rc, and op range; adm_jni_s_slot_op's routing, offsets, and short-table map; and the retired
+;; adm_jni_s_check_args modes.
+(def- lib-leaf-mutants () -> (list (vec str))
+  (list (vec "((< b0 194) (return 0))" "((< b0 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
+        (vec "(set! hi 159)" "(set! hi 160)" "161" "UTF8 n=3 b=ed,a0,80,00 got=1 want=0" "lib")
+        (vec "(set! lo 160)" "(set! lo 159)" "161" "UTF8 n=3 b=e0,9f,80,00 got=1 want=0" "lib")
+        (vec "(set! lo 144)" "(set! lo 143)" "162" "UTF8 n=4 b=f0,8f,80,80 got=1 want=0" "lib")
+        (vec "(set! hi 143)" "(set! hi 144)" "162" "UTF8 n=4 b=f4,90,80,80 got=1 want=0" "lib")
+        (vec "((< b0 245)" "((< b0 246)" "162" "UTF8 n=4 b=f5,80,80,80 got=1 want=0" "lib")
+        (vec "            (set! lo 128)\n" "" "161" "UTF8 n=3 b=e0,a0,80,00 got=0 want=1" "lib")
+        (vec "((= b0 0) (return 0))" "((= b0 -1) (return 0))" "160" "UTF8 n=1 b=00,00,00,00 got=1 want=0" "lib")
+        (vec "((< b0 224) (set! need 1))" "((< b0 225) (set! need 1))" "160" "UTF8 n=2 b=e0,80,00,00 got=1 want=0"
+             "lib")
+        (vec "      (ptr-put-i64! p 1 0)\n      (if (!= g 0)" "      (if (!= g 0)" "170"
+             "SLOT MISMATCH i=80 op=18 slot=2 got=0 want=0 same=0" "lib")
+        (vec "      (if (!= g 0)\n        (let ((shells" "      (if (= g 0)\n        (let ((shells" "170"
+             "SLOT MISMATCH i=219 op=18 slot=2 got=0 want=0 same=0" "lib")
+        (vec "  (ptr-put-i64! p 2 0)\n" "" "170" "SLOT MISMATCH i=58 op=16 slot=2 got=-1 want=-1 same=0" "lib")
+        (vec "(ptr-put-i64! p 4 (ptr-load-i64 p 1))" "(ptr-put-i64! p 4 (ptr-load-i64 p 0))" "170"
+             "SLOT MISMATCH i=81 op=16 slot=0 got=0 want=0 same=0" "lib")
+        (vec "(if (= sh 0) (return -1))" "(if (= sh 0) (return 0))" "170"
+             "SLOT MISMATCH i=6 op=16 slot=0 got=0 want=-1 same=1" "lib")
+        (vec "(if (= (ptr-load-i64 p 1) 0) (return 0))" "(if (= (ptr-load-i64 p 4) 0) (return 0))" "170"
+             "SLOT MISMATCH i=80 op=18 slot=2 got=0 want=0 same=0" "lib")
+        (vec "(< op 16) (> op 18)) (return -1))" "(< op 16) (> op 19)) (return -1))" "170"
+             "SLOT MISMATCH i=367 op=19 slot=3 got=-1 want=-1 same=0" "lib")
+        (vec "(if (>= op 20) (return" "(if (>= op 21) (return" "170"
+             "SLOT MISMATCH i=56 op=20 slot=2 got=-1 want=1 same=0" "lib")
+        (vec "dur (- op 20) a0 a1 io)" "dur (- op 19) a0 a1 io)" "170"
+             "SLOT MISMATCH i=56 op=20 slot=2 got=0 want=1 same=0" "lib")
+        (vec "(if (>= op 16) (return" "(if (>= op 17) (return" "170"
+             "SLOT MISMATCH i=58 op=16 slot=2 got=-1 want=-1 same=0" "lib")
+        (vec "dbs (- op 8) a0 a1 io)" "dbs (- op 7) a0 a1 io)" "170"
+             "SLOT MISMATCH i=1 op=13 slot=0 got=0 want=-1 same=1" "lib")
+        (vec "(slice-sub st 0 384)))\n    (return" "(slice-sub st 24 384)))\n    (return" "170"
+             "SLOT MISMATCH i=65 op=0 slot=0 got=9223371968135299073 want=9223371968135299073 same=0" "lib")
+        (vec "(or (= op 0) (= op 1) (= op 12) (= op 14)) 0 -1)" "(or (= op 0) (= op 1) (= op 14)) 0 -1)" "171"
+             "SLOT SHORT op=12 got=-1" "lib")
+        (vec "(if (= mode 11) (return" "(if (or (= mode 10) (= mode 11)) (return" "67" "RETIRED mode=10 got=0" "lib")
+        (vec "(or (slice-null? s) (< n 0))" "(< n 0)" "180" "NULL UTF8 n=0 got=1" "lib")
+        (vec "(or (slice-null? st) (< (len st) 24))" "(< (len st) 24)" "185" "NULL SLICE TRAP case=2" "lib")
+        (vec "(or (slice-null? st) (< (len st) 3456) (ptr-null? p)" "(or (< (len st) 3456) (ptr-null? p)" "182"
+             "NULL PIN op=16 got=-1 p0=0" "lib")
+        (vec "(or (slice-null? st) (< (len st) 3456)) (return (if" "(< (len st) 3456) (return (if" "185"
+             "NULL SLICE TRAP case=4" "lib")))
+
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
 ;; followed by one or more ASCII digits (the `UNIT FAIL <id> line <n>` form).
 (def- line-match-p ((lines (list str)) (want str) (digits bool)) -> bool
@@ -1024,19 +1456,22 @@
             (equal ln want))
           (line-match-p (cdr lines) want digits)))))
 
-;; Compile each mutant shell leaf, relink the unit harness, and require a raw (never signal, which sys-exec
-;; reports as < 0) exit status == CHK id plus complete stderr lines `UNIT FAIL <id> line <n>` and the exact
-;; mutant-specific diagnostic; returns 0 when every mutant is killed exactly, else -1.
-(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (src str) (obj str) (incs (list str)) (leaf str)
-                        (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+;; Compile each mutant leaf (the shell leaf, or with a 5th "lib" element the lib leaf), relink the unit harness with
+;; the other unmutated leaf object, and require a raw (never signal, which sys-exec reports as < 0) exit status ==
+;; CHK id plus complete stderr lines `UNIT FAIL <id> line <n>` and the exact mutant-specific diagnostic; returns 0
+;; when every mutant is killed exactly, else -1.
+(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (src str) (objs (vec str)) (incs (list str))
+                        (leaves (vec str)) (ms (list (vec str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (null ms)
     0
     (let* ((m (car ms))
+           (stem (cat wd "/mut_" (str idx)))
            (code (at m 2))
-           (txt (read-file leaf))
-           (msrc (sh/path-join wd (cat "mutant_" (str (len ms)) ".aln")))
-           (mobj (sh/path-join wd (cat "mutant_" (str (len ms)) ".o")))
-           (mbin (sh/path-join wd (cat "mutant_" (str (len ms)))))
+           (lib (and (fx> (len m) 4) (equal (at m 4) "lib")))
+           (txt (read-file (at leaves (if lib 0 1))))
+           (msrc (cat stem ".aln"))
+           (mobj (cat stem ".o"))
+           (mbin stem)
            (mut (s/replace-all txt (at m 0) (at m 1)))
            (_ (write-file msrc mut))
            (rc (if (equal mut txt)
@@ -1044,15 +1479,19 @@
                  (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
                                     "--out-obj" mobj) "")))
            (rl (if (fx= (at rc 0) 0)
-                 (sh/exec-cmd (append (list cc "-std=c11" "-O2") (append incs (list src obj mobj "-o" mbin))) "")
+                 (sh/exec-cmd (append (list cc "-std=c11" "-O2")
+                                      (append incs (list src (at objs (if lib 1 0)) mobj "-o" mbin)))
+                              "")
                  rc))
            (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2))))
            (lines (s/split-char (at rr 2) "\n")))
       (if (and (fx> (at rr 0) 0) (equal (str (at rr 0)) code) (line-match-p lines (cat "UNIT FAIL " code " line ") t)
                (line-match-p lines (at m 3) nil))
         (progn
-          (print (cat "[OK] jni_leaf_s_test mutant killed: `" (s/replace-all (at m 1) "\n" " ") "` -> exit " code))
-          (run-leaf-mutants alien cc htgt wd src obj incs leaf (cdr ms)))
+          (print (cat "[OK] jni_leaf_s_test mutant killed: `"
+                      (s/replace-all (if (equal (at m 1) "") (cat "delete " (at m 0)) (at m 1)) "\n" " ") "` -> exit "
+                      code))
+          (run-leaf-mutants alien cc htgt wd src objs incs leaves (cdr ms) (fx+ idx 1)))
         (progn
           (print-err (cat "[FAIL] jni_leaf_s_test mutant `" (at m 1) "` expected exit " code " + UNIT FAIL " code
                           " + " (at m 3)
@@ -1078,6 +1517,7 @@
                (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj obj2) -1))
                (src (sh/path-join wd "adm_jni_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4) (unit-c-part5)
+                                       (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-walk) (unit-c-part7-null)
                                        (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
@@ -1109,10 +1549,11 @@
                          (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found") 1))
                        -1))
                (r-mut (if (fx>= r-vg 0)
-                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd src obj
+                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd src (vec obj obj2)
                                           (list (cat "-I" inc-core) (cat "-I" inc-and))
-                                          (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")
-                                          (leaf-mutants))
+                                          (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
+                                               (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
+                                          (append (leaf-mutants) (lib-leaf-mutants)) 0)
                         -1)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
