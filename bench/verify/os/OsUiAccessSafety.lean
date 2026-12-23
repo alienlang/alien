@@ -22,35 +22,24 @@ def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975
 
 theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := by
-  unfold inFix61 at h
-  unfold aFxWrap aFxModVal aFxHalf
-  dsimp only
-  by_cases hge : 0 <= n
-  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega)
-    rw [hmod]
-    split
+  unfold inFix61 at h; unfold aFxWrap aFxModVal aFxHalf; dsimp only; by_cases hge : 0 <= n
+  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega); rw [hmod]; split
     . omega
-    . rfl
-  . have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
-      have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 = n + 2305843009213693952 :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rw [<- h1]
-      exact (Int.add_emod_right n 2305843009213693952).symm
-    rw [hmod]
-    split
-    . omega
-    . omega
+    rfl
+  have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
+    have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 = n + 2305843009213693952 :=
+      Int.emod_eq_of_lt (by omega) (by omega); rw [<- h1]; exact (Int.add_emod_right n 2305843009213693952).symm
+  rw [hmod]; split
+  . omega
+  omega
 
 theorem aFxAndInt_inFix61 (a b : Int) : inFix61 (aFxAndInt a b) := by
-  unfold aFxAndInt aFxWrap aFxModVal aFxHalf inFix61
-  dsimp only
+  unfold aFxAndInt aFxWrap aFxModVal aFxHalf inFix61; dsimp only
   have h1 : 0 <= Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&&
       (Int.emod b 2305843009213693952).toNat)) 2305843009213693952 :=
-    Int.emod_nonneg _ (by decide)
-  have h2 : Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&&
+    Int.emod_nonneg _ (by decide); have h2 : Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&&
       (Int.emod b 2305843009213693952).toNat)) 2305843009213693952 < 2305843009213693952 :=
-    Int.emod_lt_of_pos _ (by decide)
-  split <;> omega
+    Int.emod_lt_of_pos _ (by decide); split <;> omega
 
 theorem aFxWrap_aFxAndInt (a b : Int) : aFxWrap (aFxAndInt a b) = aFxAndInt a b :=
   aFxWrap_of_inFix61 (aFxAndInt_inFix61 a b)
@@ -123,8 +112,7 @@ theorem dite_peel {P : Prop} [Decidable P] {t : Bool} (h : (if _h : P then t els
   by_cases hp : P <;> simp_all
 
 theorem flag_true {x : Int} (h : inFix61 x) (v : x = 0 ∨ x = 1) : os_ui_access_os_ui_flag_p_typed x = true := by
-  simp only [os_ui_access_os_ui_flag_p_typed, Bool.or_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 h, w0, w1]
-  exact v
+  simp only [os_ui_access_os_ui_flag_p_typed, Bool.or_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 h, w0, w1]; exact v
 
 theorem ts_true {x : Int} (h : inFix61 x) (v : 0 ≤ x ∧ x ≤ 4503599627370495) : os_ui_access_os_ui_valid_ts_p_typed x = true := by
   simp only [os_ui_access_os_ui_valid_ts_p_typed, Bool.and_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 h, w0, wmax]
@@ -159,8 +147,7 @@ theorem U1_layer_confinement (kind layer holder quarantined : Int)
   simp only [os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_flag_p_typed,
     dite_eq_ite, ite_else_false_eq_true, Bool.and_eq_true, Bool.or_eq_true,
     decide_eq_true_eq, aFxWrap_of_inFix61 hk, aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hh,
-    aFxWrap_of_inFix61 hq, w0, w1, w2, w3, w4, w5] at hok
-  omega
+    aFxWrap_of_inFix61 hq, w0, w1, w2, w3, w4, w5] at hok; omega
 
 -- ===========================================================================
 -- 4. Elimination lemmas for the large pure helpers
@@ -275,8 +262,7 @@ theorem media_live_elim (sess_state latest_ind ind_seq presented_frame_seq ind_e
     Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30,
     aFxWrap_of_inFix61 h_sess_state, aFxWrap_of_inFix61 h_latest_ind, aFxWrap_of_inFix61 h_ind_seq, aFxWrap_of_inFix61 h_presented_frame_seq, aFxWrap_of_inFix61 h_ind_ep, aFxWrap_of_inFix61 h_sess_ep, aFxWrap_of_inFix61 h_last_present_ms, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_stall_ms, aFxWrap_of_inFix61 h_win_shown, aFxWrap_of_inFix61 h_page_visible, aFxWrap_of_inFix61 h_evidence_ok, aFxWrap_of_inFix61 h_quarantined] at c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 hok
   have hs_lastpresentmsstallms : aFxWrap (last_present_ms + stall_ms) = last_present_ms + stall_ms := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [hs_lastpresentmsstallms] at *
-  omega
+  simp only [hs_lastpresentmsstallms] at *; omega
 
 theorem derive_shape_elim (p_cap_kind p_kind p_rights p_in_mask p_depth p_flags p_lease c_rights c_in_mask c_depth c_flags c_lease tgt_holder tgt_untrusted tgt_live tgt_allowed dom_slots quarantined : Int)
     (h_p_cap_kind : inFix61 p_cap_kind) (h_p_kind : inFix61 p_kind) (h_p_rights : inFix61 p_rights) (h_p_in_mask : inFix61 p_in_mask) (h_p_depth : inFix61 p_depth) (h_p_flags : inFix61 p_flags) (h_p_lease : inFix61 p_lease) (h_c_rights : inFix61 c_rights) (h_c_in_mask : inFix61 c_in_mask) (h_c_depth : inFix61 c_depth) (h_c_flags : inFix61 c_flags) (h_c_lease : inFix61 c_lease) (h_tgt_holder : inFix61 tgt_holder) (h_tgt_untrusted : inFix61 tgt_untrusted) (h_tgt_live : inFix61 tgt_live) (h_tgt_allowed : inFix61 tgt_allowed) (h_dom_slots : inFix61 dom_slots) (h_quarantined : inFix61 quarantined)
@@ -331,8 +317,7 @@ theorem derive_shape_elim (p_cap_kind p_kind p_rights p_in_mask p_depth p_flags 
     Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30,
     aFxWrap_of_inFix61 h_p_cap_kind, aFxWrap_of_inFix61 h_p_kind, aFxWrap_of_inFix61 h_p_rights, aFxWrap_of_inFix61 h_p_in_mask, aFxWrap_of_inFix61 h_p_depth, aFxWrap_of_inFix61 h_p_flags, aFxWrap_of_inFix61 h_p_lease, aFxWrap_of_inFix61 h_c_rights, aFxWrap_of_inFix61 h_c_in_mask, aFxWrap_of_inFix61 h_c_depth, aFxWrap_of_inFix61 h_c_flags, aFxWrap_of_inFix61 h_c_lease, aFxWrap_of_inFix61 h_tgt_holder, aFxWrap_of_inFix61 h_tgt_untrusted, aFxWrap_of_inFix61 h_tgt_live, aFxWrap_of_inFix61 h_tgt_allowed, aFxWrap_of_inFix61 h_dom_slots, aFxWrap_of_inFix61 h_quarantined] at c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 hok
   have hs_pdepth1 : aFxWrap (p_depth + 1) = p_depth + 1 := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [hs_pdepth1] at *
-  omega
+  simp only [hs_pdepth1] at *; omega
 
 -- ===========================================================================
 -- 5. Root soundness: U2, U5, U6, U7, U8, U10, U11, U13, U16
@@ -341,76 +326,48 @@ theorem derive_shape_elim (p_cap_kind p_kind p_rights p_in_mask p_depth p_flags 
 private theorem fxMod_toNat_lt (a : Int) :
     (Int.emod a 2305843009213693952).toNat < 2305843009213693952 := by
   have h0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
-  have h1 : Int.emod a 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos a (by decide)
-  omega
+  have h1 : Int.emod a 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos a (by decide); omega
 
 private theorem fxWrap_ofNat_eq_zero {n : Nat} (hn : n < 2305843009213693952)
     (h : aFxWrap (Int.ofNat n) = 0) : n = 0 := by
-  unfold aFxWrap aFxModVal aFxHalf at h
-  dsimp only at h
-  have hof : Int.ofNat n = (n : Int) := rfl
-  rw [hof] at h
+  unfold aFxWrap aFxModVal aFxHalf at h; dsimp only at h; have hof : Int.ofNat n = (n : Int) := rfl; rw [hof] at h
   have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
-    Int.emod_eq_of_lt (by omega) (by omega)
-  rw [hmod] at h
-  split at h <;> omega
+    Int.emod_eq_of_lt (by omega) (by omega); rw [hmod] at h; split at h <;> omega
 
 private theorem fxWrap_ofNat_eq_val {n v : Nat} (hn : n < 2305843009213693952) (hv : v < 1152921504606846976)
     (h : aFxWrap (Int.ofNat n) = (v : Int)) : n = v := by
-  unfold aFxWrap aFxModVal aFxHalf at h
-  dsimp only at h
-  have hof : Int.ofNat n = (n : Int) := rfl
-  rw [hof] at h
+  unfold aFxWrap aFxModVal aFxHalf at h; dsimp only at h; have hof : Int.ofNat n = (n : Int) := rfl; rw [hof] at h
   have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
-    Int.emod_eq_of_lt (by omega) (by omega)
-  rw [hmod] at h
-  split at h <;> omega
+    Int.emod_eq_of_lt (by omega) (by omega); rw [hmod] at h; split at h <;> omega
 
 private theorem fxWrap_ofNat_nonneg {n : Nat} (hn : n < 2305843009213693952)
     (h : aFxWrap (Int.ofNat n) ≥ 0) : n < 1152921504606846976 := by
-  unfold aFxWrap aFxModVal aFxHalf at h
-  dsimp only at h
-  have hof : Int.ofNat n = (n : Int) := rfl
-  rw [hof] at h
+  unfold aFxWrap aFxModVal aFxHalf at h; dsimp only at h; have hof : Int.ofNat n = (n : Int) := rfl; rw [hof] at h
   have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
-    Int.emod_eq_of_lt (by omega) (by omega)
-  rw [hmod] at h
-  split at h <;> omega
+    Int.emod_eq_of_lt (by omega) (by omega); rw [hmod] at h; split at h <;> omega
 
 private theorem fxWrap_ofNat_inFix61 {n : Nat} (hn : n < 2305843009213693952) :
     inFix61 (aFxWrap (Int.ofNat n)) := by
-  unfold aFxWrap aFxModVal aFxHalf inFix61
-  dsimp only
-  have hof : Int.ofNat n = (n : Int) := rfl
-  rw [hof]
+  unfold aFxWrap aFxModVal aFxHalf inFix61; dsimp only; have hof : Int.ofNat n = (n : Int) := rfl; rw [hof]
   have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) :=
-    Int.emod_eq_of_lt (by omega) (by omega)
-  rw [hmod]
-  split <;> omega
+    Int.emod_eq_of_lt (by omega) (by omega); rw [hmod]; split <;> omega
 
 private theorem fxWrap_eq_zero_of_toNat {a : Int} (h : (Int.emod a 2305843009213693952).toNat = 0) :
     aFxWrap a = 0 := by
-  unfold aFxWrap aFxModVal aFxHalf
-  dsimp only
+  unfold aFxWrap aFxModVal aFxHalf; dsimp only
   have h0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
   have hm : Int.emod a 2305843009213693952 = 0 := by omega
-  rw [hm]
-  decide
+  rw [hm]; decide
 
 private theorem nat_or_eq_zero {a b : Nat} (h : a ||| b = 0) : a = 0 ∧ b = 0 := by
   constructor
-  · apply Nat.eq_of_testBit_eq; intro i
-    have hb := congrArg (fun n => Nat.testBit n i) h
-    simp [Nat.testBit_or] at hb
+  . apply Nat.eq_of_testBit_eq; intro i; have hb := congrArg (fun n => Nat.testBit n i) h; simp [Nat.testBit_or] at hb
     simp [hb.1]
-  · apply Nat.eq_of_testBit_eq; intro i
-    have hb := congrArg (fun n => Nat.testBit n i) h
-    simp [Nat.testBit_or] at hb
-    simp [hb.2]
+  apply Nat.eq_of_testBit_eq; intro i; have hb := congrArg (fun n => Nat.testBit n i) h; simp [Nat.testBit_or] at hb
+  simp [hb.2]
 
 private theorem nat_xor_eq_zero {a b : Nat} (h : a ^^^ b = 0) : a = b := by
-  apply Nat.eq_of_testBit_eq; intro i
-  have hb := congrArg (fun n => Nat.testBit n i) h
+  apply Nat.eq_of_testBit_eq; intro i; have hb := congrArg (fun n => Nat.testBit n i) h
   rw [Nat.testBit_xor, Nat.zero_testBit] at hb
   cases ha : a.testBit i <;> cases hbb : b.testBit i <;> simp [ha, hbb] at hb ⊢
 
@@ -419,8 +376,7 @@ private theorem fxOr_eq_zero {a b : Int} (h : aFxWrap (aFxOrInt a b) = 0) :
   unfold aFxOrInt aFxModVal at h
   have hor_lt : (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
     Nat.or_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
-  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h
-  have h0 := nat_or_eq_zero (fxWrap_ofNat_eq_zero hor_lt h)
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h; have h0 := nat_or_eq_zero (fxWrap_ofNat_eq_zero hor_lt h)
   exact ⟨fxWrap_eq_zero_of_toNat h0.1, fxWrap_eq_zero_of_toNat h0.2⟩
 
 private theorem fxXor_eq_zero {a b : Int} (h : aFxWrap (aFxXorInt a b) = 0) :
@@ -428,13 +384,11 @@ private theorem fxXor_eq_zero {a b : Int} (h : aFxWrap (aFxXorInt a b) = 0) :
   unfold aFxXorInt aFxModVal at h
   have hlt : (Int.emod a 2305843009213693952).toNat ^^^ (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
     Nat.xor_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
-  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hlt)] at h
-  have hxeq := nat_xor_eq_zero (fxWrap_ofNat_eq_zero hlt h)
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hlt)] at h; have hxeq := nat_xor_eq_zero (fxWrap_ofNat_eq_zero hlt h)
   have ha0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
   have hb0 : 0 ≤ Int.emod b 2305843009213693952 := Int.emod_nonneg b (by decide)
   have hmeq : Int.emod a 2305843009213693952 = Int.emod b 2305843009213693952 := by omega
-  unfold aFxWrap aFxModVal
-  rw [hmeq]
+  unfold aFxWrap aFxModVal; rw [hmeq]
 
 private theorem nat_lt_half_of_bit60_false {n : Nat} (hn : n < 2305843009213693952)
     (hb : n.testBit 60 = false) : n < 1152921504606846976 := by
@@ -447,18 +401,13 @@ private theorem nat_lt_half_of_bit60_false {n : Nat} (hn : n < 23058430092136939
 
 private theorem fxOr_nonneg {a b : Int} (h : aFxWrap (aFxOrInt a b) ≥ 0) :
     aFxWrap a ≥ 0 ∧ aFxWrap b ≥ 0 := by
-  unfold aFxOrInt aFxModVal at h
-  have ha := fxMod_toNat_lt a
-  have hb := fxMod_toNat_lt b
+  unfold aFxOrInt aFxModVal at h; have ha := fxMod_toNat_lt a; have hb := fxMod_toNat_lt b
   have hor_lt : (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat < 2305843009213693952 :=
     Nat.or_lt_two_pow (n := 61) ha hb
-  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h
-  have hlt60 := fxWrap_ofNat_nonneg hor_lt h
+  rw [aFxWrap_of_inFix61 (fxWrap_ofNat_inFix61 hor_lt)] at h; have hlt60 := fxWrap_ofNat_nonneg hor_lt h
   have hbit60 : (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat).testBit 60) = false :=
-    Nat.testBit_lt_two_pow hlt60
-  rw [Nat.testBit_or, Bool.or_eq_false_iff] at hbit60
-  have hlt_a := nat_lt_half_of_bit60_false ha hbit60.1
-  have hlt_b := nat_lt_half_of_bit60_false hb hbit60.2
+    Nat.testBit_lt_two_pow hlt60; rw [Nat.testBit_or, Bool.or_eq_false_iff] at hbit60
+  have hlt_a := nat_lt_half_of_bit60_false ha hbit60.1; have hlt_b := nat_lt_half_of_bit60_false hb hbit60.2
   have ha0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
   have hb0 : 0 ≤ Int.emod b 2305843009213693952 := Int.emod_nonneg b (by decide)
   constructor <;> (unfold aFxWrap aFxModVal aFxHalf; dsimp only; split <;> omega)
@@ -466,61 +415,46 @@ private theorem fxOr_nonneg {a b : Int} (h : aFxWrap (aFxOrInt a b) ≥ 0) :
 private theorem nat_and_high_zero_lt {u k : Nat} (hk : k ≤ 60) (hu : u < 2 ^ 61)
     (h0 : u &&& (2 ^ 61 - 2 ^ k) = 0) : u < 2 ^ k := by
   have heq : u = u % 2 ^ k := by
-    apply Nat.eq_of_testBit_eq; intro i
-    rw [Nat.testBit_mod_two_pow]
-    by_cases hi : i < k
+    apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_mod_two_pow]; by_cases hi : i < k
     · simp [hi]
-    · simp only [hi, decide_false, Bool.false_and]
-      by_cases hi61 : i < 61
+    . simp only [hi, decide_false, Bool.false_and]; by_cases hi61 : i < 61
       · have hmask_bit : (2 ^ 61 - 2 ^ k).testBit i = true := by
           have hmul : 2 ^ 61 - 2 ^ k = (2 ^ (61 - k) - 1) * 2 ^ k := by
             rw [Nat.sub_mul, Nat.one_mul, ← Nat.pow_add, Nat.sub_add_cancel (by omega)]
-          rw [hmul]
-          simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+          rw [hmul]; simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
           have hdiv2 : ((2 ^ (61 - k) - 1) * 2 ^ k) / 2 ^ i = 2 ^ (61 - i) - 1 := by
             have hp : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add]; congr 1; omega
             rw [hp, Nat.mul_comm (2 ^ (61 - k) - 1), Nat.mul_div_mul_left _ _ (Nat.two_pow_pos k)]
             have hsub : 2 ^ (61 - k) - 1 = 2 ^ (i - k) * (2 ^ (61 - i) - 1) + (2 ^ (i - k) - 1) := by
               have h1 : 2 ^ (i - k) * 2 ^ (61 - i) = 2 ^ (61 - k) := by rw [← Nat.pow_add]; congr 1; omega
-              have h2 : 1 ≤ 2 ^ (i - k) := Nat.one_le_two_pow
-              have h3 : 1 ≤ 2 ^ (61 - i) := Nat.one_le_two_pow
+              have h2 : 1 <= 2 ^ (i - k) := Nat.one_le_two_pow; have h3 : 1 <= 2 ^ (61 - i) := Nat.one_le_two_pow
               have hle : 2 ^ (i - k) ≤ 2 ^ (61 - k) := Nat.pow_le_pow_right (by decide) (by omega)
               rw [Nat.mul_sub_left_distrib, Nat.mul_one, h1]; omega
             rw [hsub, Nat.mul_add_div (Nat.two_pow_pos (i - k)),
                 Nat.div_eq_of_lt (by have := @Nat.one_le_two_pow (i - k); omega), Nat.add_zero]
-          rw [hdiv2]
-          have hpos : 2 ≤ 2 ^ (61 - i) :=
-            Nat.le_trans (by decide : 2 ≤ 2 ^ 1) (Nat.pow_le_pow_right (by decide) (by omega))
+          rw [hdiv2]; have hpos : 2 <= 2 ^ (61 - i) :=
+            Nat.le_trans (by decide : 2 <= 2 ^ 1) (Nat.pow_le_pow_right (by decide) (by omega))
           have heven : 2 ^ (61 - i) % 2 = 0 := by
             have : 61 - i = (60 - i) + 1 := by omega
             rw [this, Nat.pow_succ]; omega
           have hodd : (2 ^ (61 - i) - 1) % 2 = 1 := by omega
-          simp [Nat.and_one_is_mod, hodd]
-          omega
-        have h0b := congrArg (fun n => Nat.testBit n i) h0
-        simp [Nat.testBit_and, hmask_bit] at h0b
-        exact h0b
-      · exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (by decide) (by omega)))
-  rw [heq]
-  exact Nat.mod_lt u (Nat.two_pow_pos k)
+          simp [Nat.and_one_is_mod, hodd]; omega
+        have h0b := congrArg (fun n => Nat.testBit n i) h0; simp [Nat.testBit_and, hmask_bit] at h0b; exact h0b
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (by decide) (by omega)))
+  rw [heq]; exact Nat.mod_lt u (Nat.two_pow_pos k)
 
 private theorem fxAnd_high_zero {x : Int} {k : Nat} (hk : k ≤ 60)
     (hx : inFix61 x)
     (h : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ k)))) = 0) :
     0 ≤ x ∧ x < (2 ^ k : Int) := by
-  rw [aFxWrap_aFxAndInt] at h
-  unfold aFxAndInt aFxModVal at h
-  have hxn := fxMod_toNat_lt x
+  rw [aFxWrap_aFxAndInt] at h; unfold aFxAndInt aFxModVal at h; have hxn := fxMod_toNat_lt x
   have hand_lt : (Int.emod x 2305843009213693952).toNat &&& (Int.emod (-(Int.ofNat (2 ^ k))) 2305843009213693952).toNat < 2305843009213693952 :=
-    Nat.lt_of_le_of_lt Nat.and_le_left hxn
-  have h0 := fxWrap_ofNat_eq_zero hand_lt h
+    Nat.lt_of_le_of_lt Nat.and_le_left hxn; have h0 := fxWrap_ofNat_eq_zero hand_lt h
   have hpow : (2 : Nat) ^ k ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) hk
-  have hp1 : 1 ≤ 2 ^ k := Nat.one_le_two_pow
-  have h260 : 2 ^ 60 = 1152921504606846976 := by decide
+  have hp1 : 1 <= 2 ^ k := Nat.one_le_two_pow; have h260 : 2 ^ 60 = 1152921504606846976 := by decide
   have h261 : 2 ^ 61 = 2305843009213693952 := by decide
   have hm_val : (Int.emod (-(Int.ofNat (2 ^ k))) 2305843009213693952).toNat = 2 ^ 61 - 2 ^ k := by
-    have hof : Int.ofNat (2 ^ k) = ((2 ^ k : Nat) : Int) := rfl
-    rw [hof]
+    have hof : Int.ofNat (2 ^ k) = ((2 ^ k : Nat) : Int) := rfl; rw [hof]
     have hlo : (1 : Int) ≤ ((2 ^ k : Nat) : Int) := by omega
     have hhi : ((2 ^ k : Nat) : Int) ≤ 1152921504606846976 := by omega
     have h1 : Int.emod (-((2 ^ k : Nat) : Int)) 2305843009213693952 = 2305843009213693952 - ((2 ^ k : Nat) : Int) := by
@@ -528,25 +462,19 @@ private theorem fxAnd_high_zero {x : Int} {k : Nat} (hk : k ≤ 60)
           2305843009213693952 - ((2 ^ k : Nat) : Int) := by
         have hlt : Int.emod (-((2 ^ k : Nat) : Int) + 2305843009213693952) 2305843009213693952 =
             -((2 ^ k : Nat) : Int) + 2305843009213693952 :=
-          Int.emod_eq_of_lt (by omega) (by omega)
-        omega
+          Int.emod_eq_of_lt (by omega) (by omega); omega
       have h3 : (-((2 ^ k : Nat) : Int) + 2305843009213693952).emod 2305843009213693952 =
-          (-((2 ^ k : Nat) : Int)).emod 2305843009213693952 := Int.add_emod_right _ _
-      omega
+          (-((2 ^ k : Nat) : Int)).emod 2305843009213693952 := Int.add_emod_right _ _; omega
     rw [h1]; omega
-  rw [hm_val] at h0
-  have hlt_k : (Int.emod x 2305843009213693952).toNat < 2 ^ k :=
-    nat_and_high_zero_lt hk (by omega) h0
-  unfold inFix61 at hx
+  rw [hm_val] at h0; have hlt_k : (Int.emod x 2305843009213693952).toNat < 2 ^ k :=
+    nat_and_high_zero_lt hk (by omega) h0; unfold inFix61 at hx
   have hpow_int : ((2 ^ k : Nat) : Int) = (2 ^ k : Int) := by simp
   by_cases hge0 : 0 ≤ x
-  · have hmod : Int.emod x 2305843009213693952 = x := Int.emod_eq_of_lt hge0 (by omega)
-    rw [hmod] at hlt_k; omega
-  · have hmod : Int.emod x 2305843009213693952 = x + 2305843009213693952 := by
-      have h1 : Int.emod (x + 2305843009213693952) 2305843009213693952 = x + 2305843009213693952 :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rw [← h1]; exact (Int.add_emod_right x _).symm
-    rw [hmod] at hlt_k; omega
+  . have hmod : Int.emod x 2305843009213693952 = x := Int.emod_eq_of_lt hge0 (by omega); rw [hmod] at hlt_k; omega
+  have hmod : Int.emod x 2305843009213693952 = x + 2305843009213693952 := by
+    have h1 : Int.emod (x + 2305843009213693952) 2305843009213693952 = x + 2305843009213693952 :=
+      Int.emod_eq_of_lt (by omega) (by omega); rw [<- h1]; exact (Int.add_emod_right x _).symm
+  rw [hmod] at hlt_k; omega
 
 private theorem fxOr_high_zero {a b m : Int}
     (h : aFxWrap (aFxAndInt (aFxOrInt a b) m) = 0) :
@@ -557,16 +485,13 @@ private theorem fxOr_high_zero {a b m : Int}
     Nat.or_lt_two_pow (n := 61) (fxMod_toNat_lt a) (fxMod_toNat_lt b)
   have hmod_or : (Int.emod (aFxWrap (Int.ofNat ((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat))) 2305843009213693952).toNat =
       (Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat := by
-    unfold aFxWrap aFxModVal aFxHalf
-    dsimp only
+    unfold aFxWrap aFxModVal aFxHalf; dsimp only
     have hof : Int.ofNat ((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) =
         (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := rfl
     rw [hof]
     have hm : Int.emod (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) 2305843009213693952 =
         (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) :=
-      Int.emod_eq_of_lt (by omega) (by omega)
-    rw [hm]
-    split
+      Int.emod_eq_of_lt (by omega) (by omega); rw [hm]; split
     · have h1 : Int.emod ((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952) 2305843009213693952 =
           (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := by
         have hadd : (((((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) - 2305843009213693952) + 2305843009213693952).emod 2305843009213693952 =
@@ -576,22 +501,19 @@ private theorem fxOr_high_zero {a b m : Int}
             (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat : Nat) : Int) := by omega
         rw [hcancel, hm] at hadd; exact hadd.symm
       rw [h1]; omega
-    · rw [hm]; omega
-  rw [hmod_or] at h
-  have hlt : (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) &&&
+    rw [hm]; omega
+  rw [hmod_or] at h; have hlt : (((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) &&&
       (Int.emod m 2305843009213693952).toNat) < 2305843009213693952 :=
-    Nat.lt_of_le_of_lt Nat.and_le_left hor_lt
-  have h0 := fxWrap_ofNat_eq_zero hlt h
+    Nat.lt_of_le_of_lt Nat.and_le_left hor_lt; have h0 := fxWrap_ofNat_eq_zero hlt h
   have hdist : (((Int.emod a 2305843009213693952).toNat &&& (Int.emod m 2305843009213693952).toNat) |||
       ((Int.emod b 2305843009213693952).toNat &&& (Int.emod m 2305843009213693952).toNat)) = 0 := by
-    apply Nat.eq_of_testBit_eq; intro i
-    have hb := congrArg (fun n => Nat.testBit n i) h0
+    apply Nat.eq_of_testBit_eq; intro i; have hb := congrArg (fun n => Nat.testBit n i) h0
     simp [Nat.testBit_or, Nat.testBit_and] at hb ⊢
     exact ⟨fun h1 => hb (Or.inl h1), fun h2 => hb (Or.inr h2)⟩
   obtain ⟨ha0, hb0⟩ := nat_or_eq_zero hdist
   constructor
   · unfold aFxAndInt aFxModVal; rw [ha0]; decide
-  · rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal; rw [hb0]; decide
+  rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal; rw [hb0]; decide
 
 private theorem fxAnd_sinks_ok {x : Int} (hx : inFix61 x)
     (h : aFxWrap (aFxAndInt x (-62)) = 2) :
@@ -600,8 +522,7 @@ private theorem fxAnd_sinks_ok {x : Int} (hx : inFix61 x)
   have hv : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693890 = 2 := by
     unfold aFxAndInt aFxModVal at h
     have hm62 : (Int.emod (-62) 2305843009213693952).toNat = 2305843009213693890 := by decide
-    rw [hm62] at h
-    exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
+    rw [hm62] at h; exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
   have hhigh : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ 6)))) = 0 := by
     rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal
     have hm64 : (Int.emod (-(Int.ofNat (2 ^ 6))) 2305843009213693952).toNat = 2305843009213693888 := by decide
@@ -612,8 +533,7 @@ private theorem fxAnd_sinks_ok {x : Int} (hx : inFix61 x)
     rw [hsub]; decide
   have hr := fxAnd_high_zero (k := 6) (by decide) hx hhigh
   have hb2 : aFxAndInt x 2 = 2 := by
-    unfold aFxAndInt aFxModVal
-    have hm2 : (Int.emod 2 2305843009213693952).toNat = 2 := by decide
+    unfold aFxAndInt aFxModVal; have hm2 : (Int.emod 2 2305843009213693952).toNat = 2 := by decide
     rw [hm2]
     have h2 : (Int.emod x 2305843009213693952).toNat &&& 2 = 2 := by
       have hm : (2 : Nat) = 2305843009213693890 &&& 2 := by decide
@@ -629,8 +549,7 @@ private theorem fxAnd_rights_ok {x : Int} (hx : inFix61 x)
   have hv : (Int.emod x 2305843009213693952).toNat &&& 2305843009213693937 = 1 := by
     unfold aFxAndInt aFxModVal at h
     have hm15 : (Int.emod (-15) 2305843009213693952).toNat = 2305843009213693937 := by decide
-    rw [hm15] at h
-    exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
+    rw [hm15] at h; exact fxWrap_ofNat_eq_val (Nat.lt_of_le_of_lt Nat.and_le_left (fxMod_toNat_lt x)) (by decide) h
   have hhigh : aFxWrap (aFxAndInt x (-(Int.ofNat (2 ^ 4)))) = 0 := by
     rw [aFxWrap_aFxAndInt]; unfold aFxAndInt aFxModVal
     have hm16 : (Int.emod (-(Int.ofNat (2 ^ 4))) 2305843009213693952).toNat = 2305843009213693936 := by decide
@@ -641,8 +560,7 @@ private theorem fxAnd_rights_ok {x : Int} (hx : inFix61 x)
     rw [hsub]; decide
   have hr := fxAnd_high_zero (k := 4) (by decide) hx hhigh
   have hb1 : aFxAndInt x 1 = 1 := by
-    unfold aFxAndInt aFxModVal
-    have hm1 : (Int.emod 1 2305843009213693952).toNat = 1 := by decide
+    unfold aFxAndInt aFxModVal; have hm1 : (Int.emod 1 2305843009213693952).toNat = 1 := by decide
     rw [hm1]
     have h1 : (Int.emod x 2305843009213693952).toNat &&& 1 = 1 := by
       have hm : (1 : Nat) = 2305843009213693937 &&& 1 := by decide
@@ -653,8 +571,7 @@ private theorem fxAnd_rights_ok {x : Int} (hx : inFix61 x)
 
 private theorem fxSub_unwrap {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (hd : inFix61 (a - b)) :
     aFxWrap (aFxSubInt a b) = a - b := by
-  unfold aFxSubInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hd, aFxWrap_of_inFix61 hd]
+  unfold aFxSubInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hd, aFxWrap_of_inFix61 hd]
 
 set_option maxHeartbeats 4000000 in
 theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp : Int)
@@ -673,10 +590,8 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
   rw [Bool.and_eq_true] at hok; obtain ⟨hok, hge0⟩ := hok
   rw [Bool.and_eq_true] at hok; obtain ⟨hok, hzero⟩ := hok
   rw [Bool.and_eq_true] at hok; obtain ⟨hq0, hcs_raw⟩ := hok
-  rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_quarantined] at hq0
-  rw [decide_eq_true_eq, w2] at hcs_raw
-  rw [decide_eq_true_eq, w0] at hzero
-  rw [decide_eq_true_eq, w0] at hge0
+  rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_quarantined] at hq0; rw [decide_eq_true_eq, w2] at hcs_raw
+  rw [decide_eq_true_eq, w0] at hzero; rw [decide_eq_true_eq, w0] at hge0
   obtain ⟨hcs0, hcs63, hcs2⟩ := fxAnd_sinks_ok h_cap_sinks hcs_raw
   -- Unpack balanced zero-folded bitwise OR tree
   obtain ⟨hzL, hzR⟩ := fxOr_eq_zero hzero
@@ -759,10 +674,8 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
   rw [fxSub_unwrap h33f h_max_frame_bytes (by unfold inFix61; omega)] at g11
   -- Unpack lease condition
   have hlease' : lease_exp = 0 ∨ (1 ≤ now_ms ∧ now_ms ≤ lease_exp) := by
-    rw [Bool.or_eq_true] at hlease
-    rcases hlease with hle0' | hle_ge
-    · rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_lease_exp] at hle0'
-      exact Or.inl hle0'
+    rw [Bool.or_eq_true] at hlease; rcases hlease with hle0' | hle_ge
+    . rw [decide_eq_true_eq, w0, aFxWrap_of_inFix61 h_lease_exp] at hle0'; exact Or.inl hle0'
     · rw [decide_eq_true_eq, w0] at hle_ge
       obtain ⟨gn1, gn2⟩ := fxOr_nonneg hle_ge
       rw [fxSub_unwrap h_now_ms h1f (by unfold inFix61; omega)] at gn1
@@ -782,7 +695,7 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
     · omega
     · omega
     · omega
-    · omega
+    omega
   obtain ⟨hy1, hy2, hy3, hy4, hy5, hy6, hy7⟩ := hlayer'
   exact ⟨hca, htd, haa, by omega, by omega, hcb, by omega, by omega, hco, by omega, by omega, hcg,
     by omega, by omega, hct, by omega, by omega, hcsl,
@@ -854,8 +767,7 @@ theorem U6_gesture_fresh_bound (tok_boot live_boot tok_dom caller_dom tok_gen ca
     Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30,
     aFxWrap_of_inFix61 h_tok_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_tok_dom, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_tok_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_tok_fep, aFxWrap_of_inFix61 h_live_fep, aFxWrap_of_inFix61 h_tok_dep, aFxWrap_of_inFix61 h_live_dep, aFxWrap_of_inFix61 h_tok_ms, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_ttl_ms, aFxWrap_of_inFix61 h_consumed] at c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 hok
   have hs_nowmsmtokms : aFxWrap (now_ms - tok_ms) = now_ms - tok_ms := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [hs_nowmsmtokms] at *
-  omega
+  simp only [hs_nowmsmtokms] at *; omega
 
 set_option maxHeartbeats 4000000 in
 theorem U7_activation_after_enable (presented presented_us presented_input_seq delay_us geom_ep live_geom_ep content_ep live_content_ep visible evidence_ok ev_kind ev_us ev_seq ev_lag_us press_us press_seq entered_us entered_seq same_target quiet_ok need_auth_dev ev_dev_auth : Int)
@@ -867,8 +779,7 @@ theorem U7_activation_after_enable (presented presented_us presented_input_seq d
     (ev_kind = 3 → presented_us + delay_us ≤ entered_us ∧ entered_us ≤ press_us ∧ press_us ≤ ev_us ∧ ev_us ≤ press_us + 2000000 ∧
       presented_input_seq < entered_seq ∧ entered_seq ≤ press_seq ∧ press_seq < ev_seq ∧ same_target = 1) ∧
     (need_auth_dev = 1 → ev_kind = 6 ∧ ev_dev_auth = 1) := by
-  unfold os_ui_access_os_ui_activation_ok_core_typed at hok
-  simp only [Bool.and_eq_true] at hok
+  unfold os_ui_access_os_ui_activation_ok_core_typed at hok; simp only [Bool.and_eq_true] at hok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩ := hok
   have e1 := act_dom_elim presented presented_us presented_input_seq delay_us geom_ep live_geom_ep content_ep live_content_ep visible evidence_ok ev_kind ev_us ev_seq ev_lag_us press_us press_seq entered_us entered_seq same_target quiet_ok need_auth_dev ev_dev_auth h_presented h_presented_us h_presented_input_seq h_delay_us h_geom_ep h_live_geom_ep h_content_ep h_live_content_ep h_visible h_evidence_ok h_ev_kind h_ev_us h_ev_seq h_ev_lag_us h_press_us h_press_seq h_entered_us h_entered_seq h_same_target h_quiet_ok h_need_auth_dev h_ev_dev_auth h1
   clear h1
@@ -878,8 +789,7 @@ theorem U7_activation_after_enable (presented presented_us presented_input_seq d
   have hs_presenteduspdelayus : aFxWrap (presented_us + delay_us) = presented_us + delay_us := aFxWrap_of_inFix61 (by unfold inFix61; omega)
   simp only [hs_presenteduspdelayus] at *
   have hs_pressusp2000000 : aFxWrap (press_us + 2000000) = press_us + 2000000 := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  simp only [hs_pressusp2000000] at *
-  omega
+  simp only [hs_pressusp2000000] at *; omega
 
 set_option maxHeartbeats 4000000 in
 theorem U8_consent_admission (req_class req_live req_holder req_untrusted req_focused gesture_ok kind consent_mask owner_role_ok pending global_recent global_max cooldown_until now_ms framed_ro page_visible quarantined : Int)
@@ -1134,7 +1044,7 @@ theorem r16_valid (sensor_state sess_state now_ms last_capture_ms off_ack_ms lin
   have hw : aFxWrap (if last_capture_ms ≥ off_ack_ms then last_capture_ms else off_ack_ms) = (if last_capture_ms ≥ off_ack_ms then last_capture_ms else off_ack_ms) := by
     split
     · exact aFxWrap_of_inFix61 h_last_capture_ms
-    · exact aFxWrap_of_inFix61 h_off_ack_ms
+    exact aFxWrap_of_inFix61 h_off_ack_ms
   have hs : aFxWrap ((if last_capture_ms ≥ off_ack_ms then last_capture_ms else off_ack_ms) + linger_ms) = (if last_capture_ms ≥ off_ack_ms then last_capture_ms else off_ack_ms) + linger_ms :=
     aFxWrap_of_inFix61 (by unfold inFix61; split <;> omega)
   simp only [os_ui_access_os_ui_indicator_on_core_typed, dite_eq_ite]
@@ -1142,10 +1052,8 @@ theorem r16_valid (sensor_state sess_state now_ms last_capture_ms off_ack_ms lin
     Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30, ite_true, ite_false, dite_true, dite_false, Bool.not_true, Bool.not_false,
     aFxWrap_of_inFix61 h_sensor_state, aFxWrap_of_inFix61 h_sess_state, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_last_capture_ms, aFxWrap_of_inFix61 h_off_ack_ms, aFxWrap_of_inFix61 h_linger_ms, hw, hs]
   by_cases hc : last_capture_ms ≥ off_ack_ms
-  · simp only [hc, ite_true]
-    omega
-  · simp only [hc, ite_false]
-    omega
+  . simp only [hc, ite_true]; omega
+  simp only [hc, ite_false]; omega
 
 set_option maxHeartbeats 4000000 in
 theorem U12_indicator_linger (sensor_state sess_state now_ms last_capture_ms off_ack_ms linger_ms : Int)
@@ -1163,13 +1071,12 @@ theorem U12_indicator_linger (sensor_state sess_state now_ms last_capture_ms off
       last_capture_ms ≤ now_ms ∧ off_ack_ms ≤ now_ms ∧ now_ms ≤ 4503599627340495 ∧ 3000 ≤ linger_ms ∧ linger_ms ≤ 30000)
   · have hv := r16_valid sensor_state sess_state now_ms last_capture_ms off_ack_ms linger_ms h_sensor_state h_sess_state h_now_ms h_last_capture_ms h_off_ack_ms h_linger_ms hdom
     cases hR : os_ui_access_os_ui_indicator_on_core_typed sensor_state sess_state now_ms last_capture_ms off_ack_ms linger_ms
-    · simp only [hR, Bool.false_eq_true, false_iff] at hv
-      by_cases hc : last_capture_ms ≥ off_ack_ms
+    . simp only [hR, Bool.false_eq_true, false_iff] at hv; by_cases hc : last_capture_ms >= off_ack_ms
       · simp only [hc, ite_true] at hv ⊢
         omega
-      · simp only [hc, ite_false] at hv ⊢
-        omega
-    · simp only [implies_true, true_and, Bool.true_eq_false, false_implies, and_true]
+      simp only [hc, ite_false] at hv |-
+      omega
+    simp only [implies_true, true_and, Bool.true_eq_false, false_implies, and_true]
   · have hm := r16_malformed sensor_state sess_state now_ms last_capture_ms off_ack_ms linger_ms h_sensor_state h_sess_state h_now_ms h_last_capture_ms h_off_ack_ms h_linger_ms hdom
     simp only [hm, implies_true, true_and, Bool.true_eq_false, false_implies, and_true]
 
@@ -1406,8 +1313,7 @@ theorem r11_dom (presented presented_us presented_input_seq delay_us geom_ep liv
     (h_presented : inFix61 presented) (h_presented_us : inFix61 presented_us) (h_presented_input_seq : inFix61 presented_input_seq) (h_delay_us : inFix61 delay_us) (h_geom_ep : inFix61 geom_ep) (h_live_geom_ep : inFix61 live_geom_ep) (h_content_ep : inFix61 content_ep) (h_live_content_ep : inFix61 live_content_ep) (h_visible : inFix61 visible) (h_evidence_ok : inFix61 evidence_ok) (h_ev_kind : inFix61 ev_kind) (h_ev_us : inFix61 ev_us) (h_ev_seq : inFix61 ev_seq) (h_ev_lag_us : inFix61 ev_lag_us) (h_press_us : inFix61 press_us) (h_press_seq : inFix61 press_seq) (h_entered_us : inFix61 entered_us) (h_entered_seq : inFix61 entered_seq) (h_same_target : inFix61 same_target) (h_quiet_ok : inFix61 quiet_ok) (h_need_auth_dev : inFix61 need_auth_dev) (h_ev_dev_auth : inFix61 ev_dev_auth)
     (hok : os_ui_access_os_ui_activation_ok_core_typed presented presented_us presented_input_seq delay_us geom_ep live_geom_ep content_ep live_content_ep visible evidence_ok ev_kind ev_us ev_seq ev_lag_us press_us press_seq entered_us entered_seq same_target quiet_ok need_auth_dev ev_dev_auth = true) :
     os_ui_access_os_ui_activation_domain_p_typed presented presented_us presented_input_seq delay_us geom_ep live_geom_ep content_ep live_content_ep visible evidence_ok ev_kind ev_us ev_seq ev_lag_us press_us press_seq entered_us entered_seq same_target quiet_ok need_auth_dev ev_dev_auth = true := by
-  unfold os_ui_access_os_ui_activation_ok_core_typed at hok
-  simp only [Bool.and_eq_true] at hok
+  unfold os_ui_access_os_ui_activation_ok_core_typed at hok; simp only [Bool.and_eq_true] at hok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := hok
   exact h1
 
@@ -1533,8 +1439,7 @@ theorem U15_r7_deny (dev_auth in_strip secure_mode in_decor grab_match grab_live
       simp only [os_ui_access_os_ui_flag_p_typed, Bool.or_eq_true, decide_eq_true_eq, w0, w1,
         aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_in_strip, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_in_decor, aFxWrap_of_inFix61 h_grab_match, aFxWrap_of_inFix61 h_grab_live, aFxWrap_of_inFix61 h_hit_found, aFxWrap_of_inFix61 h_hit_input_ok, aFxWrap_of_inFix61 h_hit_stable, aFxWrap_of_inFix61 h_hit_is_tcb] at h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
       exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ hbad
-  unfold os_ui_access_os_ui_ptr_route_core_typed
-  simp [hfalse]
+  unfold os_ui_access_os_ui_ptr_route_core_typed; simp [hfalse]
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r8_deny (dev_auth lock_bootstrap is_sak secure_mode focus_live focus_key_ok focus_shown label_ok ev_lag_us : Int)
@@ -1556,9 +1461,7 @@ theorem U15_r8_deny (dev_auth lock_bootstrap is_sak secure_mode focus_live focus
         Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, ge_iff_le, w0, w1, wmax,
         aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us] at h1 h2 h3 h4 h5 h6 h7 h8 h9
       exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9.1, h9.2⟩ hbad
-  unfold os_ui_access_os_ui_key_route_core_typed
-  rw [hfalse]
-  rfl
+  unfold os_ui_access_os_ui_key_route_core_typed; rw [hfalse]; rfl
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r13_deny (caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined : Int)
@@ -1594,8 +1497,7 @@ theorem U15_r3_deny (now_ms lease_exp : Int) (h_now_ms : inFix61 now_ms) (h_leas
   · simp only [os_ui_access_os_ui_lease_ok_typed, dite_eq_ite] at h
     simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
     Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30, ite_true, ite_false, dite_true, dite_false, Bool.not_true, Bool.not_false,
-    aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at h
-    omega
+    aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at h; omega
 
 theorem U15_r4_deny (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep : Int)
     (h_cap_active : inFix61 cap_active) (h_tgt_dead : inFix61 tgt_dead) (h_anc_alive : inFix61 anc_alive) (h_cap_boot : inFix61 cap_boot) (h_live_boot : inFix61 live_boot) (h_cap_owner : inFix61 cap_owner) (h_caller_dom : inFix61 caller_dom) (h_cap_gen : inFix61 cap_gen) (h_caller_gen : inFix61 caller_gen) (h_cap_tgt_ep : inFix61 cap_tgt_ep) (h_live_tgt_ep : inFix61 live_tgt_ep) (h_cap_slot_ep : inFix61 cap_slot_ep) (h_live_slot_ep : inFix61 live_slot_ep)
@@ -1654,9 +1556,8 @@ theorem U14_quarantine_dominance :
   · intro caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined h_caller_dom h_owner_dom h_req_dom h_kind h_state h_decision h_req_live h_req_gen h_live_req_gen h_req_boot h_live_boot h_owner_gen h_live_owner_gen h_req_win_live h_obj_id h_bound_match h_eligible h_now_ms h_deadline_ms h_confirm_ms h_owner_limit_ms h_page_visible h_framed_ro h_quarantined hq h1
     have u := (U9_completion_bound caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined h_caller_dom h_owner_dom h_req_dom h_kind h_state h_decision h_req_live h_req_gen h_live_req_gen h_req_boot h_live_boot h_owner_gen h_live_owner_gen h_req_win_live h_obj_id h_bound_match h_eligible h_now_ms h_deadline_ms h_confirm_ms h_owner_limit_ms h_page_visible h_framed_ro h_quarantined).2 h1
     omega
-  · intro kind layer holder quarantined h_kind h_layer h_holder h_quarantined hq h1
-    have u := U1_layer_confinement kind layer holder quarantined h_kind h_layer h_holder h_quarantined h1
-    omega
+  intro kind layer holder quarantined h_kind h_layer h_holder h_quarantined hq h1
+  have u := U1_layer_confinement kind layer holder quarantined h_kind h_layer h_holder h_quarantined h1; omega
 
 theorem UW1a_commit_accepted : os_ui_access_os_ui_commit_allowed_core_typed 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0 = true := by decide
 theorem UW1b_commit_no_bit2_rejected : os_ui_access_os_ui_commit_allowed_core_typed 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 25 0 1000 0 = false := by decide

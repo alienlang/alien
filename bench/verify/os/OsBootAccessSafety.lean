@@ -21,68 +21,48 @@ def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975
 
 theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := by
-  unfold inFix61 at h
-  unfold aFxWrap aFxModVal aFxHalf
-  dsimp only
-  by_cases hge : 0 <= n
-  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega)
-    rw [hmod]
-    split
+  unfold inFix61 at h; unfold aFxWrap aFxModVal aFxHalf; dsimp only; by_cases hge : 0 <= n
+  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega); rw [hmod]; split
     . omega
-    . rfl
-  . have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
-      have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 = n + 2305843009213693952 :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rw [<- h1]
-      exact (Int.add_emod_right n 2305843009213693952).symm
-    rw [hmod]
-    split
-    . omega
-    . omega
+    rfl
+  have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
+    have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 = n + 2305843009213693952 :=
+      Int.emod_eq_of_lt (by omega) (by omega); rw [<- h1]; exact (Int.add_emod_right n 2305843009213693952).symm
+  rw [hmod]; split
+  . omega
+  omega
 
 theorem aFxWrap_inFix61 (n : Int) : inFix61 (aFxWrap n) := by
-  unfold aFxWrap aFxModVal aFxHalf inFix61
-  dsimp only
+  unfold aFxWrap aFxModVal aFxHalf inFix61; dsimp only
   have h1 : 0 <= Int.emod n 2305843009213693952 := Int.emod_nonneg _ (by decide)
-  have h2 : Int.emod n 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos _ (by decide)
-  split <;> omega
+  have h2 : Int.emod n 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos _ (by decide); split <;> omega
 
 theorem wrap_and (a b : Int) : aFxWrap (aFxAndInt a b) = aFxAndInt a b := by
-  unfold aFxAndInt
-  exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
+  unfold aFxAndInt; exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
 
 theorem wrap_add (a b : Int) : aFxWrap (aFxAddInt a b) = aFxAddInt a b := by
-  unfold aFxAddInt
-  exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
+  unfold aFxAddInt; exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
 
 theorem wrap_sub (a b : Int) : aFxWrap (aFxSubInt a b) = aFxSubInt a b := by
-  unfold aFxSubInt
-  exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
+  unfold aFxSubInt; exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
 
 theorem wrap_mul (a b : Int) : aFxWrap (aFxMulInt a b) = aFxMulInt a b := by
-  unfold aFxMulInt
-  exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
+  unfold aFxMulInt; exact aFxWrap_of_inFix61 (aFxWrap_inFix61 _)
 
 theorem add_exact {a b : Int} (ha : inFix61 a) (hb : inFix61 b)
     (h1 : -1152921504606846976 <= a + b) (h2 : a + b <= 1152921504606846975) :
     aFxAddInt a b = a + b := by
-  unfold aFxAddInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]
-  exact aFxWrap_of_inFix61 (And.intro h1 h2)
+  unfold aFxAddInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]; exact aFxWrap_of_inFix61 (And.intro h1 h2)
 
 theorem sub_exact {a b : Int} (ha : inFix61 a) (hb : inFix61 b)
     (h1 : -1152921504606846976 <= a - b) (h2 : a - b <= 1152921504606846975) :
     aFxSubInt a b = a - b := by
-  unfold aFxSubInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]
-  exact aFxWrap_of_inFix61 (And.intro h1 h2)
+  unfold aFxSubInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]; exact aFxWrap_of_inFix61 (And.intro h1 h2)
 
 theorem mul_exact {a b : Int} (ha : inFix61 a) (hb : inFix61 b)
     (h1 : -1152921504606846976 <= a * b) (h2 : a * b <= 1152921504606846975) :
     aFxMulInt a b = a * b := by
-  unfold aFxMulInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]
-  exact aFxWrap_of_inFix61 (And.intro h1 h2)
+  unfold aFxMulInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb]; exact aFxWrap_of_inFix61 (And.intro h1 h2)
 
 theorem dite_false_true {c : Prop} [Decidable c] {x : Bool} :
     ((if _h : c then x else false) = true) <-> (c /\ x = true) := by
@@ -118,81 +98,56 @@ theorem wrap_1048574 : aFxWrap 1048574 = 1048574 := rfl
 theorem wrap_4294967295 : aFxWrap 4294967295 = 4294967295 := rfl
 theorem wrap_4503599627370495 : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
+private theorem bootSimp :
+    (forall {c : Prop} [Decidable c] {x : Bool}, ((if _h : c then x else false) = true) <-> (c /\ x = true)) /\
+    (forall {c : Prop} [Decidable c] {x : Bool}, ((if _h : c then true else x) = true) <-> (c \/ x = true)) /\
+    (forall a b : Bool, ((a && b) = true) = (a = true /\ b = true)) /\
+    (forall a b : Bool, ((a || b) = true) = (a = true \/ b = true)) /\
+    (forall b : Bool, ((!b) = true) = (b = false)) /\ (forall b : Bool, ((!b) = false) = (b = true)) /\
+    (forall b : Bool, (Not (b = true)) = (b = false)) /\ (forall b : Bool, (Not (b = false)) = (b = true)) /\
+    (forall {x y : Bool}, (x && y) = false <-> x = false \/ y = false) /\
+    (forall {x y : Bool}, (x || y) = false <-> x = false /\ y = false) /\ ((Not True) = False) /\
+    ((Not False) = True) /\ (forall p : Prop, (False \/ p) = p) /\ (forall p : Prop, (p \/ False) = p) /\
+    (forall p : Prop, (True \/ p) = True) /\
+    (forall p : Prop, (p \/ True) = True) /\ (forall p : Prop, (True /\ p) = p) /\ (forall p : Prop, (p /\ True) = p) /\
+    (forall p : Prop, (False /\ p) = False) /\ (forall p : Prop, (p /\ False) = False) /\
+    (forall {p : Prop} [Decidable p], (decide p = true) = p) /\
+    (forall {p : Prop} {_x : Decidable p}, decide p = false <-> Not p) /\
+    (forall {n : Int}, inFix61 n -> aFxWrap n = n) /\
+    aFxWrap 0 = 0 /\ aFxWrap 1 = 1 /\ aFxWrap 2 = 2 /\ aFxWrap 3 = 3 /\ aFxWrap 4 = 4 /\ aFxWrap 5 = 5 /\
+    aFxWrap 6 = 6 /\ aFxWrap 7 = 7 /\ aFxWrap 8 = 8 /\ aFxWrap 9 = 9 /\ aFxWrap 10 = 10 /\ aFxWrap 15 = 15 /\
+    aFxWrap 16 = 16 /\ aFxWrap 31 = 31 /\ aFxWrap 32 = 32 /\ aFxWrap 63 = 63 /\ aFxWrap 127 = 127 /\
+    aFxWrap 1000 = 1000 /\ aFxWrap 1024 = 1024 /\ aFxWrap 4095 = 4095 /\ aFxWrap 4096 = 4096 /\ aFxWrap 65535 = 65535 /\
+    aFxWrap 1048574 = 1048574 /\ aFxWrap 4294967295 = 4294967295 /\ aFxWrap 4503599627370495 = 4503599627370495 :=
+  And.intro @dite_false_true (And.intro @dite_true_else (And.intro @Bool.and_eq_true (And.intro @Bool.or_eq_true
+    (And.intro @Bool.not_eq_true' (And.intro @Bool.not_eq_false' (And.intro @Bool.not_eq_true (And.intro
+    @Bool.not_eq_false (And.intro @Bool.and_eq_false_iff (And.intro @Bool.or_eq_false_iff (And.intro @not_true_eq_false
+    (And.intro @not_false_eq_true (And.intro @false_or (And.intro @or_false (And.intro @true_or (And.intro @or_true
+    (And.intro @true_and (And.intro @and_true (And.intro @false_and (And.intro @and_false (And.intro @decide_eq_true_eq
+    (And.intro @decide_eq_false_iff_not (And.intro @aFxWrap_of_inFix61 (And.intro @wrap_0 (And.intro @wrap_1 (And.intro
+    @wrap_2 (And.intro @wrap_3 (And.intro @wrap_4 (And.intro @wrap_5 (And.intro @wrap_6 (And.intro @wrap_7 (And.intro
+    @wrap_8 (And.intro @wrap_9 (And.intro @wrap_10 (And.intro @wrap_15 (And.intro @wrap_16 (And.intro @wrap_31
+    (And.intro @wrap_32 (And.intro @wrap_63 (And.intro @wrap_127 (And.intro @wrap_1000 (And.intro @wrap_1024 (And.intro
+    @wrap_4095 (And.intro @wrap_4096 (And.intro @wrap_65535 (And.intro @wrap_1048574 (And.intro @wrap_4294967295
+    (@wrap_4503599627370495)))))))))))))))))))))))))))))))))))))))))))))))
+
 
 theorem B0_r1 (x : Int)
     (h0 : inFix61 x)
     (hbad : x < 1 \/ x > 4503599627370495) :
     os_boot_access_os_ba_valid_id_p_typed x = false := by
-  revert hbad
-  cases h : os_boot_access_os_ba_valid_id_p_typed x
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; cases h : os_boot_access_os_ba_valid_id_p_typed x; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_valid_id_p_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r2 (x : Int)
     (h0 : inFix61 x)
     (hbad : x < 0 \/ x > 4503599627370495) :
     os_boot_access_os_ba_valid_ctr_p_typed x = false := by
-  revert hbad
-  cases h : os_boot_access_os_ba_valid_ctr_p_typed x
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; cases h : os_boot_access_os_ba_valid_ctr_p_typed x; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_valid_ctr_p_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r3 (n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn
@@ -213,37 +168,9 @@ theorem B0_r3 (n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch e
       floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver = false := by
   revert hbad
   cases h : os_boot_access_os_ba_release_admit_core_typed n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch
-      rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_release_admit_core_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r4 (n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn
@@ -269,75 +196,18 @@ theorem B0_r4 (n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch e
   revert hbad
   cases h : os_boot_access_os_ba_update_admit_core_typed n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch
       rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn
-      rel_schema run_schema
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      rel_schema run_schema; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed, bootSimp,
+    wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r5 (st tr ok : Int)
     (h0 : inFix61 st) (h1 : inFix61 tr) (h2 : inFix61 ok)
     (hbad : st < 0 \/ st > 3 \/ tr < 0 \/ tr > 7 \/ ok < 0 \/ ok > 1) :
     os_boot_access_os_ba_slot_bootable_typed st tr ok = false := by
-  revert hbad
-  cases h : os_boot_access_os_ba_slot_bootable_typed st tr ok
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; cases h : os_boot_access_os_ba_slot_bootable_typed st tr ok; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_slot_bootable_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r6 (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b : Int)
@@ -348,80 +218,21 @@ theorem B0_r6 (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok
       tr_a > 7 \/ ok_a < 0 \/ ok_a > 1 \/ st_b < 0 \/ st_b > 3 \/ tr_b < 0 \/ tr_b > 7 \/ ok_b < 0 \/ ok_b > 1 \/
       rec_pref < 0 \/ rec_pref > 1 \/ rok_a < 0 \/ rok_a > 1 \/ rok_b < 0 \/ rok_b > 1) :
     os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_slot_choice_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_slot_choice_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
+      os_boot_access_os_ba_slot_choice_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r7 (st tr ok : Int)
     (h0 : inFix61 st) (h1 : inFix61 tr) (h2 : inFix61 ok)
     (hbad : st < 0 \/ st > 3 \/ tr < 0 \/ tr > 7 \/ ok < 0 \/ ok > 1) :
     os_boot_access_os_ba_slot_mark_bad_typed st tr ok = false := by
-  revert hbad
-  cases h : os_boot_access_os_ba_slot_mark_bad_typed st tr ok
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; cases h : os_boot_access_os_ba_slot_mark_bad_typed st tr ok; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_slot_mark_bad_typed, bootSimp, wrap_and,
+    wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r8 (st_run n_crit n_ready exits_since now ready_since settle_ms : Int)
@@ -433,36 +244,9 @@ theorem B0_r8 (st_run n_crit n_ready exits_since now ready_since settle_ms : Int
     os_boot_access_os_ba_confirm_ok_typed st_run n_crit n_ready exits_since now ready_since settle_ms = false := by
   revert hbad
   cases h : os_boot_access_os_ba_confirm_ok_typed st_run n_crit n_ready exits_since now ready_since settle_ms
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  case false => intro _; rfl
+  simp only [os_boot_access_os_ba_confirm_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r9 (floor healthy writable run_svn max_svn : Int)
@@ -472,42 +256,11 @@ theorem B0_r9 (floor healthy writable run_svn max_svn : Int)
       run_svn < 1 \/ run_svn > 4294967295 \/ max_svn < 1 \/ max_svn > 4294967295 \/ floor > max_svn \/
       run_svn > max_svn) :
     os_boot_access_os_ba_floor_next_typed floor healthy writable run_svn max_svn = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_floor_next_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_floor_next_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_floor_next_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r10 (n_old thr_old n_new thr_new new_epoch hw_epoch max_epoch new_class dev_class bind_ok pin_eq : Int)
@@ -522,37 +275,9 @@ theorem B0_r10 (n_old thr_old n_new thr_new new_epoch hw_epoch max_epoch new_cla
       pin_eq = false := by
   revert hbad
   cases h : os_boot_access_os_ba_rotate_ok_typed n_old thr_old n_new thr_new new_epoch hw_epoch max_epoch new_class dev_class
-      bind_ok pin_eq
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      bind_ok pin_eq; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_rotate_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r11 (role req_kind req_ops req_types req_sinks req_meta req_max_cls ceil_kinds ceil_ops ceil_types
@@ -575,37 +300,9 @@ theorem B0_r11 (role req_kind req_ops req_types req_sinks req_meta req_max_cls c
   revert hbad
   cases h : os_boot_access_os_ba_fs_grant_ok_typed role req_kind req_ops req_types req_sinks req_meta req_max_cls ceil_kinds
       ceil_ops ceil_types ceil_sinks ceil_meta ceil_max_cls consent_ops consent_sinks granted_ops granted_sinks
-      untrusted
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      untrusted; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_fs_grant_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r12 (req_ops req_sinks req_zones req_schemes req_tls req_kex req_pmin req_pmax req_conns req_redir
@@ -640,37 +337,13 @@ theorem B0_r12 (req_ops req_sinks req_zones req_schemes req_tls req_kex req_pmin
   cases h : os_boot_access_os_ba_net_grant_ok_typed req_ops req_sinks req_zones req_schemes req_tls req_kex req_pmin req_pmax
       req_conns req_redir req_req req_resp req_flow ceil_ops ceil_sinks ceil_zones ceil_schemes ceil_tls ceil_kex
       ceil_pmin ceil_pmax ceil_conns ceil_redir ceil_req ceil_resp ceil_flow ceil_meta str_ok exact_host
-      consent_needed consented untrusted
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      consent_needed consented untrusted; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
+    os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
+    os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
+    os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
+    os_boot_access_os_ba_net_grant_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r13 (sig_pol n_store thr_store n_pub thr_pub has_row row_state row_class pin_present pub_present
@@ -697,37 +370,11 @@ theorem B0_r13 (sig_pol n_store thr_store n_pub thr_pub has_row row_state row_cl
   revert hbad
   cases h : os_boot_access_os_ba_install_admit_core_typed sig_pol n_store thr_store n_pub thr_pub has_row row_state row_class
       pin_present pub_present pub_equal rotation_ok app_svn app_floor max_app_svn min_os_svn os_svn tier_code
-      tier_mask arch_bit entry_mask ceil_ok trust_class install_classes
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+      tier_mask arch_bit entry_mask ceil_ok trust_class install_classes; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
+    os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed,
+    os_boot_access_os_ba_install_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed, bootSimp, wrap_and,
+    wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r14 (digest_ok cid_ok signer_ok reg_state app_svn app_floor min_os_svn os_svn arch_bit entry_mask iso
@@ -750,116 +397,31 @@ theorem B0_r14 (digest_ok cid_ok signer_ok reg_state app_svn app_floor min_os_sv
   revert hbad
   cases h : os_boot_access_os_ba_launch_ok_typed digest_ok cid_ok signer_ok reg_state app_svn app_floor min_os_svn os_svn arch_bit
       entry_mask iso sip_verified quarantined scope lock_state tier_code tier_mask trust_class install_classes
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  case false => intro _; rfl
+  simp only [os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
+    os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_launch_dom_ok_typed,
+    os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_launch_ok_typed, bootSimp, wrap_and, wrap_add,
+    wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r15 (cand hwm : Int)
     (h0 : inFix61 cand) (h1 : inFix61 hwm)
     (hbad : cand < 0 \/ cand > 4503599627370495 \/ hwm < 63 \/ hwm > 1048574) :
     os_boot_access_os_ba_dom_alloc_ok_typed cand hwm = false := by
-  revert hbad
-  cases h : os_boot_access_os_ba_dom_alloc_ok_typed cand hwm
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; cases h : os_boot_access_os_ba_dom_alloc_ok_typed cand hwm; case false => intro _; rfl
+  simp only [os_boot_access_os_ba_dom_alloc_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r16 (state event act : Int)
     (h0 : inFix61 state) (h1 : inFix61 event) (h2 : inFix61 act)
     (hbad : state < 0 \/ state > 6 \/ event < 1 \/ event > 7 \/ act < 0 \/ act > 3) :
     os_boot_access_os_ba_svc_step_typed state event act = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_svc_step_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_svc_step_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_exit_state_typed, os_boot_access_os_ba_svc_step_typed, bootSimp, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r17 (policy exit_kind crit trial n_after max_restarts : Int)
@@ -868,42 +430,11 @@ theorem B0_r17 (policy exit_kind crit trial n_after max_restarts : Int)
     (hbad : policy < 0 \/ policy > 2 \/ exit_kind < 0 \/ exit_kind > 4 \/ crit < 0 \/ crit > 1 \/ trial < 0 \/
       trial > 1 \/ n_after < 1 \/ n_after > 65535 \/ max_restarts < 0 \/ max_restarts > 1000) :
     os_boot_access_os_ba_restart_action_typed policy exit_kind crit trial n_after max_restarts = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_restart_action_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_restart_action_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_restart_action_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 theorem B0_r18 (n start now win : Int)
@@ -911,42 +442,11 @@ theorem B0_r18 (n start now win : Int)
     (hbad : n < 0 \/ n > 65535 \/ start < 0 \/ start > 4503599627370495 \/ now < 1 \/ now > 4503599627370495 \/
       win < 1 \/ win > 4294967295 \/ start > now) :
     os_boot_access_os_ba_win_count_next_typed n start now win = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_win_count_next_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_win_count_next_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed, bootSimp, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r19 (n start now win : Int)
@@ -954,42 +454,11 @@ theorem B0_r19 (n start now win : Int)
     (hbad : n < 0 \/ n > 65535 \/ start < 0 \/ start > 4503599627370495 \/ now < 1 \/ now > 4503599627370495 \/
       win < 1 \/ win > 4294967295 \/ start > now) :
     os_boot_access_os_ba_win_start_next_typed n start now win = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_win_start_next_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_win_start_next_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_start_next_typed, bootSimp, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad; omega
 
 
 theorem B0_r20 (attempt base cap : Int)
@@ -997,42 +466,10 @@ theorem B0_r20 (attempt base cap : Int)
     (hbad : attempt < 0 \/ attempt > 65535 \/ base < 1 \/ base > 4294967295 \/ cap < 1 \/ cap > 4294967295 \/
       base > cap) :
     os_boot_access_os_ba_backoff_ms_typed attempt base cap = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_backoff_ms_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_backoff_ms_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad; simp only [bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r21 (key_class lock_state afu auth_ok caller_dom key_owner cap_active anc_alive cap_boot live_boot
@@ -1055,36 +492,9 @@ theorem B0_r21 (key_class lock_state afu auth_ok caller_dom key_owner cap_active
   revert hbad
   cases h : os_boot_access_os_ba_ks_use_ok_typed key_class lock_state afu auth_ok caller_dom key_owner cap_active anc_alive
       cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence
-  . intro _
-    rfl
-  . simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  case false => intro _; rfl
+  simp only [os_boot_access_os_ba_ks_use_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r22 (fails max_fails now last_fail base cap wipe : Int)
@@ -1095,42 +505,10 @@ theorem B0_r22 (fails max_fails now last_fail base cap wipe : Int)
       cap < 1 \/ cap > 4294967295 \/ wipe < 0 \/ wipe > 1 \/ last_fail > now \/ (fails >= 1 /\ last_fail < 1) \/
       base > cap) :
     os_boot_access_os_ba_unlock_gate_typed fails max_fails now last_fail base cap wipe = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_unlock_gate_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_unlock_gate_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad; simp only [bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; intro hbad
+  omega
 
 
 theorem B0_r23 (rec_gen cur_eq pend_eq hw_gen : Int)
@@ -1138,42 +516,11 @@ theorem B0_r23 (rec_gen cur_eq pend_eq hw_gen : Int)
     (hbad : rec_gen < 0 \/ rec_gen > 4503599627370495 \/ cur_eq < 0 \/ cur_eq > 1 \/ pend_eq < 0 \/ pend_eq > 1 \/
       hw_gen < 0 \/ hw_gen > 4503599627370495) :
     os_boot_access_os_ba_fresh_accept_typed rec_gen cur_eq pend_eq hw_gen = -1 := by
-  revert hbad
-  unfold os_boot_access_os_ba_fresh_accept_typed
-  split
-  . intro _
-    rfl
-  . intro hbad
-    exfalso
-    revert hbad
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    intro hbad
-    omega
+  revert hbad; unfold os_boot_access_os_ba_fresh_accept_typed; split
+  . intro _; rfl
+  intro hbad; exfalso; revert hbad
+  simp only [os_boot_access_os_ba_fresh_accept_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  intro hbad; omega
 
 
 -- ===========================================================================
@@ -1184,12 +531,10 @@ theorem tier_bit_cases (c : Int) :
     os_boot_access_os_ba_tier_bit_typed c = -1 \/ os_boot_access_os_ba_tier_bit_typed c = 1 \/ os_boot_access_os_ba_tier_bit_typed c = 2 \/
     os_boot_access_os_ba_tier_bit_typed c = 4 \/ os_boot_access_os_ba_tier_bit_typed c = 8 \/ os_boot_access_os_ba_tier_bit_typed c = 16 \/
     os_boot_access_os_ba_tier_bit_typed c = 32 \/ os_boot_access_os_ba_tier_bit_typed c = 64 := by
-  unfold os_boot_access_os_ba_tier_bit_typed
-  repeat (first | split | omega)
+  unfold os_boot_access_os_ba_tier_bit_typed; repeat (first | split | omega)
 
 theorem wrap_tier (c : Int) : aFxWrap (os_boot_access_os_ba_tier_bit_typed c) = os_boot_access_os_ba_tier_bit_typed c := by
-  apply aFxWrap_of_inFix61
-  unfold inFix61
+  apply aFxWrap_of_inFix61; unfold inFix61
   rcases tier_bit_cases c with h | h | h | h | h | h | h | h <;> rw [h] <;> decide
 
 theorem pow2_cases (a : Int) :
@@ -1197,20 +542,17 @@ theorem pow2_cases (a : Int) :
     os_boot_access_os_ba_pow2_capped_typed a = 8 \/ os_boot_access_os_ba_pow2_capped_typed a = 16 \/ os_boot_access_os_ba_pow2_capped_typed a = 32 \/
     os_boot_access_os_ba_pow2_capped_typed a = 64 \/ os_boot_access_os_ba_pow2_capped_typed a = 128 \/ os_boot_access_os_ba_pow2_capped_typed a = 256 \/
     os_boot_access_os_ba_pow2_capped_typed a = 512 \/ os_boot_access_os_ba_pow2_capped_typed a = 1024 := by
-  unfold os_boot_access_os_ba_pow2_capped_typed
-  repeat (first | split | omega)
+  unfold os_boot_access_os_ba_pow2_capped_typed; repeat (first | split | omega)
 
 theorem recovery_choice_cases (p a b : Int) :
     os_boot_access_os_ba_recovery_choice_typed p a b = 2 \/ os_boot_access_os_ba_recovery_choice_typed p a b = 3 \/
     os_boot_access_os_ba_recovery_choice_typed p a b = 4 := by
-  unfold os_boot_access_os_ba_recovery_choice_typed
-  repeat (first | split | omega)
+  unfold os_boot_access_os_ba_recovery_choice_typed; repeat (first | split | omega)
 
 theorem exit_state_cases (a : Int) :
     os_boot_access_os_ba_exit_state_typed a = 3 \/ os_boot_access_os_ba_exit_state_typed a = 0 \/ os_boot_access_os_ba_exit_state_typed a = 4 \/
     os_boot_access_os_ba_exit_state_typed a = 5 := by
-  unfold os_boot_access_os_ba_exit_state_typed
-  repeat (first | split | omega)
+  unfold os_boot_access_os_ba_exit_state_typed; repeat (first | split | omega)
 
 
 theorem pow2_spec {a : Int} (h : inFix61 a) :
@@ -1219,8 +561,7 @@ theorem pow2_spec {a : Int} (h : inFix61 a) :
       if a = 6 then 64 else if a = 5 then 32 else if a = 4 then 16 else if a = 3 then 8 else
       if a = 2 then 4 else if a = 1 then 2 else 1 := by
   unfold os_boot_access_os_ba_pow2_capped_typed
-  rw [aFxWrap_of_inFix61 h, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10]
-  rfl
+  rw [aFxWrap_of_inFix61 h, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10]; rfl
 
 theorem pow2_ge10 {a : Int} (h : inFix61 a) (h10 : a >= 10) : os_boot_access_os_ba_pow2_capped_typed a = 1024 := by
   rw [pow2_spec h, ite_eq_left h10]
@@ -1232,23 +573,17 @@ theorem pow2_fin_mono : forall i j : Fin 11, i.val <= j.val ->
 theorem pow2_min10 {a : Int} (h : inFix61 a) :
     os_boot_access_os_ba_pow2_capped_typed a = os_boot_access_os_ba_pow2_capped_typed (if a >= 10 then 10 else a) := by
   split
-  . rename_i h10
-    rw [pow2_ge10 h h10]
-    decide
-  . rfl
+  . rename_i h10; rw [pow2_ge10 h h10]; decide
+  rfl
 
 theorem pow2_mono {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (h0 : 0 <= a) (hab : a <= b) :
     os_boot_access_os_ba_pow2_capped_typed a <= os_boot_access_os_ba_pow2_capped_typed b := by
-  rw [pow2_min10 ha, pow2_min10 hb]
-  generalize ea : (if a >= 10 then 10 else a) = a2
-  generalize eb : (if b >= 10 then 10 else b) = b2
-  have ha2 : 0 <= a2 /\ a2 <= 10 := by subst ea; split <;> omega
+  rw [pow2_min10 ha, pow2_min10 hb]; generalize ea : (if a >= 10 then 10 else a) = a2
+  generalize eb : (if b >= 10 then 10 else b) = b2; have ha2 : 0 <= a2 /\ a2 <= 10 := by subst ea; split <;> omega
   have hb2 : 0 <= b2 /\ b2 <= 10 := by subst eb; split <;> omega
   have hle : a2 <= b2 := by subst ea; subst eb; split <;> split <;> omega
   have key := pow2_fin_mono (Fin.mk a2.toNat (by omega)) (Fin.mk b2.toNat (by omega)) (by simp only []; omega)
-  simp only [] at key
-  rw [Int.toNat_of_nonneg ha2.1, Int.toNat_of_nonneg hb2.1] at key
-  exact key
+  simp only [] at key; rw [Int.toNat_of_nonneg ha2.1, Int.toNat_of_nonneg hb2.1] at key; exact key
 
 theorem pow2_zero : os_boot_access_os_ba_pow2_capped_typed 0 = 1 := by decide
 
@@ -1266,16 +601,12 @@ theorem backoff_spec {attempt base cap : Int} (h0 : inFix61 attempt) (h1 : inFix
   have hm2 : base * 1 <= base * os_boot_access_os_ba_pow2_capped_typed attempt :=
     Int.mul_le_mul_of_nonneg_left hp.1 (by omega)
   have hmul : aFxMulInt base (os_boot_access_os_ba_pow2_capped_typed attempt) = base * os_boot_access_os_ba_pow2_capped_typed attempt :=
-    mul_exact h1 hpf (by omega) (by omega)
-  unfold os_boot_access_os_ba_backoff_ms_typed
+    mul_exact h1 hpf (by omega) (by omega); unfold os_boot_access_os_ba_backoff_ms_typed
   simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, wrap_0, wrap_1, wrap_65535,
-    wrap_4294967295, hmul, dite_eq_ite]
-  rw [ite_eq_right]
+    wrap_4294967295, hmul, dite_eq_ite]; rw [ite_eq_right]
   . have hw : aFxWrap (base * os_boot_access_os_ba_pow2_capped_typed attempt) = base * os_boot_access_os_ba_pow2_capped_typed attempt :=
-      aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hw]
-  . simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]
-    omega
+      aFxWrap_of_inFix61 (by unfold inFix61; omega); rw [hw]
+  simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
 
 theorem B17_backoff (attempt base cap : Int) (h0 : inFix61 attempt) (h1 : inFix61 base) (h2 : inFix61 cap)
     (hv : 0 <= attempt /\ attempt <= 65535 /\ 1 <= base /\ base <= cap /\ cap <= 4294967295) :
@@ -1283,22 +614,15 @@ theorem B17_backoff (attempt base cap : Int) (h0 : inFix61 attempt) (h1 : inFix6
     os_boot_access_os_ba_backoff_ms_typed 0 base cap = base /\
     (forall a2 : Int, inFix61 a2 -> attempt <= a2 -> a2 <= 65535 ->
        os_boot_access_os_ba_backoff_ms_typed attempt base cap <= os_boot_access_os_ba_backoff_ms_typed a2 base cap) := by
-  have hp := pow2_bounds attempt
-  have hm2 : base * 1 <= base * os_boot_access_os_ba_pow2_capped_typed attempt :=
-    Int.mul_le_mul_of_nonneg_left hp.1 (by omega)
-  refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))
-  . rw [backoff_spec h0 h1 h2 hv]
-    split <;> omega
-  . rw [backoff_spec h0 h1 h2 hv]
-    split <;> omega
+  have hp := pow2_bounds attempt; have hm2 : base * 1 <= base * os_boot_access_os_ba_pow2_capped_typed attempt :=
+    Int.mul_le_mul_of_nonneg_left hp.1 (by omega); refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))
+  . rw [backoff_spec h0 h1 h2 hv]; split <;> omega
+  . rw [backoff_spec h0 h1 h2 hv]; split <;> omega
   . have hz : inFix61 (0 : Int) := by unfold inFix61; omega
-    rw [backoff_spec hz h1 h2 (by omega), pow2_zero]
-    split <;> omega
-  . intro a2 ha2 hle hle2
-    have hmono := pow2_mono h0 ha2 hv.1 hle
+    rw [backoff_spec hz h1 h2 (by omega), pow2_zero]; split <;> omega
+  . intro a2 ha2 hle hle2; have hmono := pow2_mono h0 ha2 hv.1 hle
     have hmm : base * os_boot_access_os_ba_pow2_capped_typed attempt <= base * os_boot_access_os_ba_pow2_capped_typed a2 :=
-      Int.mul_le_mul_of_nonneg_left hmono (by omega)
-    rw [backoff_spec h0 h1 h2 hv, backoff_spec ha2 h1 h2 (by omega)]
+      Int.mul_le_mul_of_nonneg_left hmono (by omega); rw [backoff_spec h0 h1 h2 hv, backoff_spec ha2 h1 h2 (by omega)]
     split <;> split <;> omega
 
 theorem backoff_neg_or_bounds (attempt base cap : Int) (h0 : inFix61 attempt) (h1 : inFix61 base)
@@ -1307,23 +631,16 @@ theorem backoff_neg_or_bounds (attempt base cap : Int) (h0 : inFix61 attempt) (h
     ((0 <= attempt /\ attempt <= 65535 /\ 1 <= base /\ base <= cap /\ cap <= 4294967295) /\
      base <= os_boot_access_os_ba_backoff_ms_typed attempt base cap /\ os_boot_access_os_ba_backoff_ms_typed attempt base cap <= cap) := by
   by_cases hv : 0 <= attempt /\ attempt <= 65535 /\ 1 <= base /\ base <= cap /\ cap <= 4294967295
-  . right
-    have hb := B17_backoff attempt base cap h0 h1 h2 hv
-    exact And.intro hv (And.intro hb.1 hb.2.1)
-  . left
-    unfold os_boot_access_os_ba_backoff_ms_typed
-    rw [dite_eq_left]
-    simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, wrap_0, wrap_1, wrap_65535,
-      wrap_4294967295, Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]
-    omega
+  . right; have hb := B17_backoff attempt base cap h0 h1 h2 hv; exact And.intro hv (And.intro hb.1 hb.2.1)
+  left; unfold os_boot_access_os_ba_backoff_ms_typed; rw [dite_eq_left]
+  simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, wrap_0, wrap_1, wrap_65535,
+    wrap_4294967295, Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
 
 theorem wrap_backoff (attempt base cap : Int) (h0 : inFix61 attempt) (h1 : inFix61 base) (h2 : inFix61 cap) :
     aFxWrap (os_boot_access_os_ba_backoff_ms_typed attempt base cap) = os_boot_access_os_ba_backoff_ms_typed attempt base cap := by
-  apply aFxWrap_of_inFix61
-  unfold inFix61
-  rcases backoff_neg_or_bounds attempt base cap h0 h1 h2 with h | h
+  apply aFxWrap_of_inFix61; unfold inFix61; rcases backoff_neg_or_bounds attempt base cap h0 h1 h2 with h | h
   . rw [h]; omega
-  . omega
+  omega
 
 
 -- ===========================================================================
@@ -1335,13 +652,11 @@ theorem tier_bit_spec {c : Int} (h : inFix61 c) :
       if c = 0 then 1 else if c = 1 then 2 else if c = 2 then 4 else if c = 3 then 8 else
       if c = 4 then 16 else if c = 5 then 32 else if c = 6 then 64 else -1 := by
   unfold os_boot_access_os_ba_tier_bit_typed
-  rw [aFxWrap_of_inFix61 h, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6]
-  rfl
+  rw [aFxWrap_of_inFix61 h, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6]; rfl
 
 theorem B0_r24 (code : Int) (h0 : inFix61 code) (hbad : code < 0 \/ code > 6) :
     os_boot_access_os_ba_tier_bit_typed code = -1 := by
-  have hs := tier_bit_spec h0
-  generalize os_boot_access_os_ba_tier_bit_typed code = r at hs ⊢
+  have hs := tier_bit_spec h0; generalize os_boot_access_os_ba_tier_bit_typed code = r at hs |-
   repeat' (split at hs)
   all_goals omega
 
@@ -1366,36 +681,26 @@ theorem B21_tier_bit :
     (forall v : Int, (v = 1 \/ v = 2 \/ v = 4 \/ v = 8 \/ v = 16 \/ v = 32 \/ v = 64) ->
       exists c : Int, 0 <= c /\ c <= 6 /\ os_boot_access_os_ba_tier_bit_typed c = v) := by
   refine And.intro ?_ (And.intro ?_ ?_)
-  . intro c hc0 hc6
-    have key := tier_fin_vals (Fin.mk c.toNat (by omega))
-    simp only [] at key
-    rw [Int.toNat_of_nonneg hc0] at key
-    exact key
-  . intro c1 c2 h10 h16 h20 h26 heq
-    have key := tier_fin_inj (Fin.mk c1.toNat (by omega)) (Fin.mk c2.toNat (by omega))
-    simp only [] at key
-    rw [Int.toNat_of_nonneg h10, Int.toNat_of_nonneg h20] at key
-    have hf := key heq
-    have hv := congrArg Fin.val hf
-    simp only [] at hv
-    omega
-  . intro v hv
-    rcases hv with h | h | h | h | h | h | h
-    . exact Exists.intro 0 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 1 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 2 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 3 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 4 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 5 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
-    . exact Exists.intro 6 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . intro c hc0 hc6; have key := tier_fin_vals (Fin.mk c.toNat (by omega)); simp only [] at key
+    rw [Int.toNat_of_nonneg hc0] at key; exact key
+  . intro c1 c2 h10 h16 h20 h26 heq; have key := tier_fin_inj (Fin.mk c1.toNat (by omega)) (Fin.mk c2.toNat (by omega))
+    simp only [] at key; rw [Int.toNat_of_nonneg h10, Int.toNat_of_nonneg h20] at key; have hf := key heq
+    have hv := congrArg Fin.val hf; simp only [] at hv; omega
+  intro v hv; rcases hv with h | h | h | h | h | h | h
+  . exact Exists.intro 0 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . exact Exists.intro 1 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . exact Exists.intro 2 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . exact Exists.intro 3 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . exact Exists.intro 4 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  . exact Exists.intro 5 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
+  exact Exists.intro 6 (And.intro (by omega) (And.intro (by omega) (by rw [h]; decide)))
 
 -- ===========================================================================
 -- Root 22 (unlock gate)
 -- ===========================================================================
 
 theorem inFix61_zero : inFix61 (0 : Int) := by
-  unfold inFix61
-  omega
+  unfold inFix61; omega
 
 theorem unlock_spec (fails max_fails now last_fail base cap wipe : Int)
     (h0 : inFix61 fails) (h1 : inFix61 max_fails) (h2 : inFix61 now) (h3 : inFix61 last_fail)
@@ -1410,40 +715,10 @@ theorem unlock_spec (fails max_fails now last_fail base cap wipe : Int)
   have hf1 : inFix61 (fails - 1) := by unfold inFix61 at *; omega
   have hsub1 : aFxSubInt fails 1 = fails - 1 := sub_exact h0 (by unfold inFix61; omega) (by omega) (by omega)
   have hsub2 : aFxSubInt now last_fail = now - last_fail := sub_exact h2 h3 (by omega) (by omega)
-  have hwb2 := wrap_backoff (fails - 1) base cap hf1 h4 h5
-  unfold os_boot_access_os_ba_unlock_gate_typed
-  split
-  . rename_i hc
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    omega
-  . rw [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h6, wrap_0, wrap_1, wrap_sub, hsub1,
-      hsub2, hwb2]
-    rfl
+  have hwb2 := wrap_backoff (fails - 1) base cap hf1 h4 h5; unfold os_boot_access_os_ba_unlock_gate_typed; split
+  . rename_i hc; simp only [bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; omega
+  rw [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h6, wrap_0, wrap_1, wrap_sub, hsub1,
+    hsub2, hwb2]; rfl
 
 theorem B19_unlock_gate (fails max_fails now last_fail base cap wipe : Int)
     (h0 : inFix61 fails) (h1 : inFix61 max_fails) (h2 : inFix61 now) (h3 : inFix61 last_fail)
@@ -1482,32 +757,7 @@ theorem B1_release_admission
     ((rotating = 1 /\ 1 <= thr_cur /\ thr_cur <= n_cur) \/ (rotating = 0 /\ n_cur = 0 /\ thr_cur = 0)) /\
     rel_kind = want_kind /\ rel_epoch = eff_epoch /\ eff_epoch >= 1 /\ floor <= rel_svn /\ rel_svn <= max_svn /\
     rel_class = dev_class /\ rel_tier = dev_tier /\ rel_min_s1 <= s1_ver := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
+  simp only [os_boot_access_os_ba_release_admit_core_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
   omega
 
 theorem B2_update_newer_and_schema
@@ -1531,24 +781,14 @@ theorem B2_update_newer_and_schema
       aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 h12,
       aFxWrap_of_inFix61 h13, aFxWrap_of_inFix61 h14, aFxWrap_of_inFix61 h15, aFxWrap_of_inFix61 h16,
       aFxWrap_of_inFix61 h17, aFxWrap_of_inFix61 h18, aFxWrap_of_inFix61 h19, aFxWrap_of_inFix61 h20,
-      aFxWrap_of_inFix61 h21, aFxWrap_of_inFix61 h22, aFxWrap_of_inFix61 h23, os_boot_access_os_ba_valid_id_p_typed,
-      os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed,
-      os_boot_access_os_ba_net_flag_dom_ok_typed, os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed,
-      os_boot_access_os_ba_net_final_ok_typed, os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
-      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed,
-      os_boot_access_os_ba_launch_ok_typed, os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-      Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff,
-      not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true,
-      false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9,
-      wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  omega
+      aFxWrap_of_inFix61 h21, aFxWrap_of_inFix61 h22, aFxWrap_of_inFix61 h23,
+      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed, dite_false_true,
+      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true,
+      Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or,
+      or_false, true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not,
+      wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6,
+      wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024,
+      wrap_4095, wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *; omega
 
 theorem B3_choice_sound
     (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b : Int)
@@ -1566,29 +806,19 @@ theorem B3_choice_sound
     (os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = 4 ->
       rok_a = 0 /\ rok_b = 0) := by
   generalize hr : os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = r
-  unfold os_boot_access_os_ba_slot_choice_typed at hr
-  repeat' (split at hr)
+  unfold os_boot_access_os_ba_slot_choice_typed at hr; repeat' (split at hr)
   all_goals (try unfold os_boot_access_os_ba_recovery_choice_typed at hr)
   repeat' (split at hr)
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
-      aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, os_boot_access_os_ba_valid_id_p_typed,
-      os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed,
-      os_boot_access_os_ba_net_flag_dom_ok_typed, os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed,
-      os_boot_access_os_ba_net_final_ok_typed, os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
-      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed,
-      os_boot_access_os_ba_launch_ok_typed, os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-      Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff,
-      not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true,
-      false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9,
-      wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
+      aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10,
+      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, dite_false_true,
+      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true,
+      Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or,
+      or_false, true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not,
+      wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6,
+      wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024,
+      wrap_4095, wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 
 theorem B5_active_preferred
@@ -1606,29 +836,19 @@ theorem B5_active_preferred
     (active = 1 -> os_boot_access_os_ba_slot_bootable_typed st_b tr_b ok_b = true ->
       os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = 1) := by
   generalize hr : os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = r
-  unfold os_boot_access_os_ba_slot_choice_typed at hr
-  repeat' (split at hr)
+  unfold os_boot_access_os_ba_slot_choice_typed at hr; repeat' (split at hr)
   all_goals (try unfold os_boot_access_os_ba_recovery_choice_typed at hr)
   repeat' (split at hr)
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
-      aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, os_boot_access_os_ba_valid_id_p_typed,
-      os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed,
-      os_boot_access_os_ba_net_flag_dom_ok_typed, os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed,
-      os_boot_access_os_ba_net_final_ok_typed, os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
-      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed,
-      os_boot_access_os_ba_launch_ok_typed, os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-      Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff,
-      not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true,
-      false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9,
-      wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
+      aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10,
+      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, dite_false_true,
+      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true,
+      Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or,
+      or_false, true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not,
+      wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6,
+      wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024,
+      wrap_4095, wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 theorem B6_fallback_complete
     (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b : Int)
@@ -1658,29 +878,19 @@ theorem B6_fallback_complete
       (rok_a = 0 -> rok_b = 0 ->
         os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = 4)) := by
   generalize hr : os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = r
-  unfold os_boot_access_os_ba_slot_choice_typed at hr
-  repeat' (split at hr)
+  unfold os_boot_access_os_ba_slot_choice_typed at hr; repeat' (split at hr)
   all_goals (try unfold os_boot_access_os_ba_recovery_choice_typed at hr)
   repeat' (split at hr)
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
-      aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10, os_boot_access_os_ba_valid_id_p_typed,
-      os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed,
-      os_boot_access_os_ba_net_flag_dom_ok_typed, os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed,
-      os_boot_access_os_ba_net_final_ok_typed, os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
-      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed,
-      os_boot_access_os_ba_launch_ok_typed, os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-      Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff,
-      not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true,
-      false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9,
-      wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
+      aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 h10,
+      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed, dite_false_true,
+      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true,
+      Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or,
+      or_false, true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not,
+      wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6,
+      wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024,
+      wrap_4095, wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 theorem B7_bad_only_failed_trial (st tr ok : Int) (h0 : inFix61 st) (h1 : inFix61 tr) (h2 : inFix61 ok) :
     (os_boot_access_os_ba_slot_mark_bad_typed st tr ok = true ->
@@ -1689,13 +899,15 @@ theorem B7_bad_only_failed_trial (st tr ok : Int) (h0 : inFix61 st) (h1 : inFix6
   refine And.intro ?_ ?_
   . intro hok
     have hb : os_boot_access_os_ba_slot_bootable_typed st tr ok = false := by
-      cases hb : os_boot_access_os_ba_slot_bootable_typed st tr ok
-      . rfl
-      . unfold os_boot_access_os_ba_slot_mark_bad_typed at hok
-        rw [hb] at hok
+      exact Bool.eq_false_iff.mpr fun hb => by
+        unfold os_boot_access_os_ba_slot_mark_bad_typed at hok; rw [hb] at hok
         simp only [dite_false_true, Bool.not_true, Bool.false_eq_true, and_false] at hok
     refine And.intro ?_ hb
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
+    simp only [os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_slot_mark_bad_typed, bootSimp, wrap_and,
+        wrap_add, wrap_sub, wrap_mul, *] at *; omega
+  intro hst
+  exact Bool.eq_false_iff.mpr fun h => by
+    exfalso; simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
         os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
         os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
         os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
@@ -1714,80 +926,15 @@ theorem B7_bad_only_failed_trial (st tr ok : Int) (h0 : inFix61 st) (h1 : inFix6
         os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
         os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
         os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    omega
-  . intro hst
-    cases h : os_boot_access_os_ba_slot_mark_bad_typed st tr ok
-    . rfl
-    . exfalso
-      simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-          os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-          os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-          os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-          os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-          os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-          os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-          os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-          os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-          os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-          os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-          os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-          os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-          os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-          os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-          os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-          os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-          os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-          os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-          os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true,
-          Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false,
-          Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false,
-          true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not,
-          wrap_and, wrap_add, wrap_sub, wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4,
-          wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127,
-          wrap_1000, wrap_1024, wrap_4095, wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295,
-          wrap_4503599627370495] at *
-      omega
+        os_boot_access_os_ba_fresh_accept_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; omega
 
 theorem B8_health (st_run n_crit n_ready exits_since now ready_since settle_ms : Int)
     (h0 : inFix61 st_run) (h1 : inFix61 n_crit) (h2 : inFix61 n_ready) (h3 : inFix61 exits_since)
     (h4 : inFix61 now) (h5 : inFix61 ready_since) (h6 : inFix61 settle_ms)
     (hok : os_boot_access_os_ba_confirm_ok_typed st_run n_crit n_ready exits_since now ready_since settle_ms = true) :
     n_crit >= 1 /\ n_ready = n_crit /\ exits_since = 0 /\ now - ready_since >= settle_ms := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  have hs := sub_exact h4 h5 (by omega) (by omega)
-  omega
+  simp only [os_boot_access_os_ba_confirm_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  have hs := sub_exact h4 h5 (by omega) (by omega); omega
 
 theorem B9_floor (floor healthy writable run_svn max_svn : Int)
     (h0 : inFix61 floor) (h1 : inFix61 healthy) (h2 : inFix61 writable) (h3 : inFix61 run_svn)
@@ -1799,30 +946,18 @@ theorem B9_floor (floor healthy writable run_svn max_svn : Int)
       healthy = 1 /\ writable = 1 /\ os_boot_access_os_ba_floor_next_typed floor healthy writable run_svn max_svn = run_svn /\
       run_svn <= max_svn) := by
   generalize hr : os_boot_access_os_ba_floor_next_typed floor healthy writable run_svn max_svn = r
-  unfold os_boot_access_os_ba_floor_next_typed at hr
-  repeat' (split at hr)
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed, os_boot_access_os_ba_slot_bootable_typed,
-      os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed, os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed,
-      os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed, os_boot_access_os_ba_net_limits_ok_typed,
-      os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed, os_boot_access_os_ba_launch_dom_ok_typed,
-      os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed, dite_false_true,
-      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false',
-      Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false,
-      not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true, false_and, and_false,
-      decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0,
-      wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16,
-      wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095, wrap_4096, wrap_65535,
+  unfold os_boot_access_os_ba_floor_next_typed at hr; repeat' (split at hr)
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
+      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
+      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
+      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
+      wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10,
+      wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095, wrap_4096, wrap_65535,
       wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 theorem inFix61_one : inFix61 (1 : Int) := by
-  unfold inFix61
-  omega
+  unfold inFix61; omega
 
 theorem B10_rotation (n_old thr_old n_new thr_new new_epoch hw_epoch max_epoch new_class dev_class bind_ok
      pin_eq : Int)
@@ -1833,55 +968,25 @@ theorem B10_rotation (n_old thr_old n_new thr_new new_epoch hw_epoch max_epoch n
              bind_ok pin_eq = true) :
     1 <= thr_old /\ thr_old <= n_old /\ 1 <= thr_new /\ thr_new <= n_new /\ new_epoch = hw_epoch + 1 /\
     new_epoch <= max_epoch /\ new_class = dev_class /\ bind_ok = 1 /\ pin_eq = 1 := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  have hs := add_exact h5 inFix61_one (by omega) (by omega)
-  omega
+  simp only [os_boot_access_os_ba_rotate_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  have hs := add_exact h5 inFix61_one (by omega) (by omega); omega
 
 
 theorem and_small {a b : Int} (ha0 : 0 <= a) (ha1 : a <= 1152921504606846975)
     (hb0 : 0 <= b) (hb1 : b <= 1152921504606846975) :
     aFxAndInt a b = Int.ofNat (a.toNat &&& b.toNat) := by
-  unfold aFxAndInt aFxWrap aFxModVal aFxHalf
-  dsimp only
+  unfold aFxAndInt aFxWrap aFxModVal aFxHalf; dsimp only
   have hma : Int.emod a 2305843009213693952 = a := Int.emod_eq_of_lt ha0 (by omega)
-  have hmb : Int.emod b 2305843009213693952 = b := Int.emod_eq_of_lt hb0 (by omega)
-  rw [hma, hmb]
+  have hmb : Int.emod b 2305843009213693952 = b := Int.emod_eq_of_lt hb0 (by omega); rw [hma, hmb]
   have hle : (a.toNat &&& b.toNat) <= a.toNat := Nat.and_le_left
   have hle_i : Int.ofNat (a.toNat &&& b.toNat) <= Int.ofNat a.toNat := Int.ofNat_le.mpr hle
   have hat : Int.ofNat a.toNat = a := Int.toNat_of_nonneg ha0
   have hlt : Int.ofNat (a.toNat &&& b.toNat) < 1152921504606846976 := by omega
   have hge : 0 <= Int.ofNat (a.toNat &&& b.toNat) := Int.natCast_nonneg _
   have hm : Int.emod (Int.ofNat (a.toNat &&& b.toNat)) 2305843009213693952 =
-      Int.ofNat (a.toNat &&& b.toNat) := Int.emod_eq_of_lt hge (by omega)
-  rw [hm]
-  split
+      Int.ofNat (a.toNat &&& b.toNat) := Int.emod_eq_of_lt hge (by omega); rw [hm]; split
   . omega
-  . rfl
+  rfl
 
 /-- Bitwise subset transitivity over 6-bit masks: `r` inside `c` and `c` disjoint from `m` make `r` disjoint
   from `m`. -/
@@ -1916,33 +1021,7 @@ theorem B11_fs_grant (role req_kind req_ops req_types req_sinks req_meta req_max
     aFxAndInt (aFxAndInt req_sinks consent_sinks) granted_sinks = aFxAndInt req_sinks consent_sinks /\
     (untrusted = 1 ->
       role = 2 /\ req_meta = 0 /\ aFxAndInt req_sinks 48 = 0 /\ aFxAndInt req_ops 14 = 0) := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  omega
+  simp only [os_boot_access_os_ba_fs_grant_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; omega
 
 theorem B12_net_grant (req_ops req_sinks req_zones req_schemes req_tls req_kex req_pmin req_pmax req_conns
      req_redir req_req req_resp req_flow ceil_ops ceil_sinks ceil_zones ceil_schemes ceil_tls ceil_kex ceil_pmin
@@ -1977,47 +1056,26 @@ theorem B12_net_grant (req_ops req_sinks req_zones req_schemes req_tls req_kex r
      (aFxAndInt req_ops 2 = 2 -> req_schemes = 1 /\ req_redir = 0 /\ req_zones = 4)) /\
     exact_host = 1 /\ aFxAndInt ceil_meta 1 = 1 /\ (consent_needed = 1 -> consented = 1) /\
     (untrusted = 1 -> req_ops = 1 /\ req_zones = 4 /\ req_sinks = 16 /\ req_tls >= 1) := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
+  simp only [os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
       os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
       os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
       os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
+      os_boot_access_os_ba_net_grant_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
   have t1 : aFxAndInt req_schemes 7 = 0 \/ Not (ceil_tls = 0) := by
     by_cases ht : ceil_tls = 0
     . exact Or.inl (and_sub_zero (c := ceil_schemes) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
         (by omega) (by omega))
-    . exact Or.inr ht
+    exact Or.inr ht
   have t2 : aFxAndInt req_schemes 56 = 0 \/ ceil_tls < 1 := by
     by_cases ht : ceil_tls >= 1
     . exact Or.inl (and_sub_zero (c := ceil_schemes) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
         (by omega) (by omega))
-    . exact Or.inr (by omega)
+    exact Or.inr (by omega)
   have t3 : aFxAndInt req_zones 4 = 0 \/ Not (ceil_tls = 0) := by
     by_cases ht : ceil_tls = 0
     . exact Or.inl (and_sub_zero (c := ceil_zones) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
         (by omega) (by omega))
-    . exact Or.inr ht
+    exact Or.inr ht
   omega
 
 theorem B13_install_policy (sig_pol n_store thr_store n_pub thr_pub has_row row_state row_class pin_present
@@ -2039,33 +1097,10 @@ theorem B13_install_policy (sig_pol n_store thr_store n_pub thr_pub has_row row_
     (has_row = 1 ->
       (row_state = 2 \/ row_state = 5) /\ row_class = trust_class /\
       (pin_present = 1 -> pub_present = 1 /\ (pub_equal = 1 \/ rotation_ok = 1)) /\ app_floor <= app_svn) := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  omega
+  simp only [os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
+      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed,
+      os_boot_access_os_ba_install_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed, bootSimp, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, *] at *; omega
 
 theorem B14_launch (digest_ok cid_ok signer_ok reg_state app_svn app_floor min_os_svn os_svn arch_bit
      entry_mask iso sip_verified quarantined scope lock_state tier_code tier_mask trust_class
@@ -2084,34 +1119,10 @@ theorem B14_launch (digest_ok cid_ok signer_ok reg_state app_svn app_floor min_o
     (arch_bit = 1 \/ arch_bit = 2 \/ arch_bit = 4 \/ arch_bit = 8 \/ arch_bit = 16) /\
     aFxAndInt arch_bit entry_mask = arch_bit /\
     (Not (trust_class = 1) -> aFxAndInt trust_class install_classes = trust_class) := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  simp only [wrap_tier] at hok
-  omega
+  simp only [os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed,
+      os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_launch_dom_ok_typed,
+      os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_launch_ok_typed, bootSimp, wrap_and, wrap_add,
+      wrap_sub, wrap_mul, *] at *; simp only [wrap_tier] at hok; omega
 
 theorem B18_keystore_gate (key_class lock_state afu auth_ok caller_dom key_owner cap_active anc_alive cap_boot
      live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence : Int)
@@ -2131,33 +1142,7 @@ theorem B18_keystore_gate (key_class lock_state afu auth_ok caller_dom key_owner
     (key_owner = caller_dom \/ (key_owner = 0 /\ (caller_dom = 1 \/ caller_dom = 2))) /\
     ((req_op = 8 \/ req_op = 16) -> (caller_dom = 1 \/ caller_dom = 2)) /\
     (req_op = 32 -> caller_dom = 1 /\ presence = 1) := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  omega
+  simp only [os_boot_access_os_ba_ks_use_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; omega
 
 theorem B20_freshness (rec_gen cur_eq pend_eq hw_gen : Int)
     (h0 : inFix61 rec_gen) (h1 : inFix61 cur_eq) (h2 : inFix61 pend_eq) (h3 : inFix61 hw_gen) :
@@ -2169,38 +1154,11 @@ theorem B20_freshness (rec_gen cur_eq pend_eq hw_gen : Int)
     (rec_gen = hw_gen + 1 -> pend_eq = 0 -> os_boot_access_os_ba_fresh_accept_typed rec_gen cur_eq pend_eq hw_gen = -1) /\
     (rec_gen >= hw_gen + 2 -> os_boot_access_os_ba_fresh_accept_typed rec_gen cur_eq pend_eq hw_gen = -1) := by
   generalize hr : os_boot_access_os_ba_fresh_accept_typed rec_gen cur_eq pend_eq hw_gen = r
-  unfold os_boot_access_os_ba_fresh_accept_typed at hr
-  split at hr
+  unfold os_boot_access_os_ba_fresh_accept_typed at hr; split at hr
   . omega
   . rename_i hc
-    simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-        os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-        os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-        os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-        os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-        os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-        os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-        os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-        os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-        os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-        os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-        os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-        os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-        os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-        os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-        os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-        os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-        os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-        os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-        os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-        Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-        Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-        and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-        wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-        wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-        wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-    have hs := add_exact h3 inFix61_one (by omega) (by omega)
-    repeat' (split at hr)
+    simp only [os_boot_access_os_ba_fresh_accept_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+    have hs := add_exact h3 inFix61_one (by omega) (by omega); repeat' (split at hr)
     all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
       os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed,
       os_boot_access_os_ba_update_admit_core_typed, os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
@@ -2231,34 +1189,8 @@ theorem inFix61_of_range {x : Int} (h0 : -1152921504606846976 <= x) (h1 : x <= 1
 theorem dom_alloc_elim {cand hwm : Int} (h0 : inFix61 cand) (h1 : inFix61 hwm)
     (hok : os_boot_access_os_ba_dom_alloc_ok_typed cand hwm = true) :
     63 <= hwm /\ hwm <= 1048574 /\ cand = hwm + 1 := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  have hs := add_exact h1 inFix61_one (by omega) (by omega)
-  omega
+  simp only [os_boot_access_os_ba_dom_alloc_ok_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *
+  have hs := add_exact h1 inFix61_one (by omega) (by omega); omega
 
 /-- One allocation attempt of the threaded model: an accepted candidate becomes the high-water mark and is
   prepended to the accepted list (newest first). -/
@@ -2273,89 +1205,39 @@ def AllocInv (st : Int × List Int) : Prop :=
 theorem alloc_step_inv (st : Int × List Int) (cand : Int) (hc : inFix61 cand) (hi : AllocInv st) :
     AllocInv (allocStep st cand) := by
   obtain ⟨hwm, acc⟩ := st
-  unfold AllocInv at hi
-  simp only [] at hi
-  unfold allocStep
-  simp only []
-  split
-  . rename_i hok
-    have e := dom_alloc_elim hc (inFix61_of_range (by omega) (by omega)) hok
-    unfold AllocInv
-    simp only []
-    refine And.intro (by omega) (And.intro (by omega) (And.intro ?_ ?_))
-    . rw [List.pairwise_cons]
-      refine And.intro ?_ hi.2.2.1
-      intro x hx
-      have := hi.2.2.2 x hx
-      omega
-    . intro x hx
-      rw [List.mem_cons] at hx
-      rcases hx with hx | hx
-      . omega
-      . have := hi.2.2.2 x hx
-        omega
-  . unfold AllocInv
-    exact hi
+  unfold AllocInv at hi; simp only [] at hi; unfold allocStep; simp only []; split
+  . rename_i hok; have e := dom_alloc_elim hc (inFix61_of_range (by omega) (by omega)) hok; unfold AllocInv
+    simp only []; refine And.intro (by omega) (And.intro (by omega) (And.intro ?_ ?_))
+    . rw [List.pairwise_cons]; refine And.intro ?_ hi.2.2.1; intro x hx; have := hi.2.2.2 x hx; omega
+    intro x hx; rw [List.mem_cons] at hx; rcases hx with hx | hx
+    . omega
+    have := hi.2.2.2 x hx; omega
+  unfold AllocInv; exact hi
 
 theorem alloc_fold_inv (cands : List Int) (hc : forall c, c ∈ cands -> inFix61 c) (st : Int × List Int)
     (hi : AllocInv st) : AllocInv (cands.foldl allocStep st) := by
   induction cands generalizing st with
   | nil => exact hi
   | cons c cs ih =>
-    rw [List.foldl_cons]
-    apply ih
-    . intro x hx
-      exact hc x (List.mem_cons_of_mem c hx)
-    . exact alloc_step_inv st c (hc c (List.mem_cons_self)) hi
+    rw [List.foldl_cons]; apply ih
+    . intro x hx; exact hc x (List.mem_cons_of_mem c hx)
+    exact alloc_step_inv st c (hc c (List.mem_cons_self)) hi
 
 theorem B15_app_ids_never_reused (cands : List Int) (hwm0 : Int) (h0 : 63 <= hwm0) (h1 : hwm0 <= 1048574)
     (hc : forall c, c ∈ cands -> inFix61 c) :
     List.Pairwise (fun a b => a > b) (cands.foldl allocStep (hwm0, [])).2 /\
     (forall x, x ∈ (cands.foldl allocStep (hwm0, [])).2 -> 64 <= x /\ x <= 1048575) := by
   have hi : AllocInv (hwm0, []) := by
-    unfold AllocInv
-    simp only []
-    refine And.intro (by omega) (And.intro (by omega) (And.intro List.Pairwise.nil ?_))
-    intro x hx
-    simp at hx
-  have hf := alloc_fold_inv cands hc (hwm0, []) hi
-  unfold AllocInv at hf
-  refine And.intro hf.2.2.1 ?_
-  intro x hx
-  have := hf.2.2.2 x hx
-  omega
+    unfold AllocInv; simp only []; refine And.intro (by omega) (And.intro (by omega) (And.intro List.Pairwise.nil ?_))
+    intro x hx; simp at hx
+  have hf := alloc_fold_inv cands hc (hwm0, []) hi; unfold AllocInv at hf; refine And.intro hf.2.2.1 ?_; intro x hx
+  have := hf.2.2.2 x hx; omega
 
 
 theorem bootable_elim {st tr ok : Int} (h0 : inFix61 st) (h1 : inFix61 tr) (h2 : inFix61 ok)
     (hok : os_boot_access_os_ba_slot_bootable_typed st tr ok = true) :
     ok = 1 /\ (st = 1 \/ st = 2) /\ 1 <= tr /\ tr <= 7 := by
-  simp only [os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed,
-      os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed,
-      os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_floor_next_typed,
-      os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed,
-      os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed,
-      os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed,
-      os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_exit_state_typed,
-      os_boot_access_os_ba_svc_step_typed, os_boot_access_os_ba_restart_action_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_win_count_next_typed,
-      os_boot_access_os_ba_win_start_next_typed, os_boot_access_os_ba_ks_use_ok_typed,
-      os_boot_access_os_ba_fresh_accept_typed, dite_false_true, dite_true_else, Bool.and_eq_true, Bool.or_eq_true,
-      Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff,
-      Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or, or_true, true_and,
-      and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub,
-      wrap_mul, aFxWrap_of_inFix61, *, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
-      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
-      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *
-  omega
+  simp only [os_boot_access_os_ba_slot_bootable_typed, bootSimp, wrap_and, wrap_add, wrap_sub, wrap_mul, *] at *; omega
 
 /-- One boot of the faithful steering history (B4 model, Section 6.2 steps 6 and 7). The environment supplies
   Stage 1's request and recovery inputs, each system slot's result in this boot (`fk` 0 a candidate, 1 excluded
@@ -2432,68 +1314,48 @@ def TrInv (a0 b0 : Int) (s : TrSt) : Prop :=
   0 <= s.ha /\ 0 <= s.hb
 
 theorem candBit_range (fk : Int) : 0 <= candBit fk /\ candBit fk <= 1 := by
-  unfold candBit
-  split <;> omega
+  unfold candBit; split <;> omega
 
 theorem markBad_range (st tr fk : Int) (h0 : 0 <= st) (h1 : st <= 3) :
     0 <= markBad st tr fk /\ markBad st tr fk <= 3 := by
-  unfold markBad
-  split <;> omega
+  unfold markBad; split <;> omega
 
 theorem tr_step_inv (a0 b0 : Int) (s : TrSt) (e : BootEnv) (he : EnvOk e) (hi : TrInv a0 b0 s) :
     TrInv a0 b0 (trStep s e) := by
   obtain ⟨st_a, tr_a, st_b, tr_b, active, ha, hb⟩ := s
   obtain ⟨force_rec, rec_pref, rok_a, rok_b, fk_a, fk_b, outcome⟩ := e
-  unfold EnvOk at he
-  unfold TrInv at hi
-  simp only [] at he hi
-  have ca := candBit_range fk_a
-  have cb := candBit_range fk_b
-  have ma := markBad_range st_a tr_a fk_a (by omega) (by omega)
+  unfold EnvOk at he; unfold TrInv at hi; simp only [] at he hi; have ca := candBit_range fk_a
+  have cb := candBit_range fk_b; have ma := markBad_range st_a tr_a fk_a (by omega) (by omega)
   have mb := markBad_range st_b tr_b fk_b (by omega) (by omega)
   have b3 := B3_choice_sound force_rec active st_a tr_a (candBit fk_a) st_b tr_b (candBit fk_b) rec_pref rok_a
     rok_b he.1 (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
     (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
     (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
-    (inFix61_of_range (by omega) (by omega)) he.2.1 he.2.2.1 he.2.2.2
-  unfold trStep trChoice
-  simp only []
+    (inFix61_of_range (by omega) (by omega)) he.2.1 he.2.2.1 he.2.2.2; unfold trStep trChoice; simp only []
   generalize candBit fk_a = oa at ca b3 ⊢
   generalize candBit fk_b = ob at cb b3 ⊢
   generalize markBad st_a tr_a fk_a = sa at ma ⊢
   generalize markBad st_b tr_b fk_b = sb at mb ⊢
   split
-  . unfold TrInv
-    simp only []
-    omega
-  . split
-    . rename_i _ hc
-      have e5 := bootable_elim (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
-        (inFix61_of_range (by omega) (by omega)) (b3.1 hc).2
-      unfold TrInv
-      simp only []
-      split <;> omega
-    . split
-      . rename_i _ _ hc
-        have e5 := bootable_elim (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
-          (inFix61_of_range (by omega) (by omega)) (b3.2.1 hc).2
-        unfold TrInv
-        simp only []
-        split <;> omega
-      . unfold TrInv
-        simp only []
-        omega
+  . unfold TrInv; simp only []; omega
+  split
+  . rename_i _ hc
+    have e5 := bootable_elim (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
+      (inFix61_of_range (by omega) (by omega)) (b3.1 hc).2; unfold TrInv; simp only []; split <;> omega
+  split
+  . rename_i _ _ hc
+    have e5 := bootable_elim (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
+      (inFix61_of_range (by omega) (by omega)) (b3.2.1 hc).2; unfold TrInv; simp only []; split <;> omega
+  unfold TrInv; simp only []; omega
 
 theorem tr_fold_inv (a0 b0 : Int) (envs : List BootEnv) (he : forall e, e ∈ envs -> EnvOk e) (s : TrSt)
     (hi : TrInv a0 b0 s) : TrInv a0 b0 (envs.foldl trStep s) := by
   induction envs generalizing s with
   | nil => exact hi
   | cons e es ih =>
-    rw [List.foldl_cons]
-    apply ih
-    . intro x hx
-      exact he x (List.mem_cons_of_mem e hx)
-    . exact tr_step_inv a0 b0 s e (he e List.mem_cons_self) hi
+    rw [List.foldl_cons]; apply ih
+    . intro x hx; exact he x (List.mem_cons_of_mem e hx)
+    exact tr_step_inv a0 b0 s e (he e List.mem_cons_self) hi
 
 /-- B4: over a faithful steering history with durable decrements and no confirmation, `BCB-RESET`, re-arm or
   steering replacement, each system slot is handed off at most its initial `tries` times, whatever candidates are
@@ -2504,12 +1366,8 @@ theorem B4_tries_bounded (st_a tr_a st_b tr_b active : Int) (envs : List BootEnv
     (envs.foldl trStep (TrSt.mk st_a tr_a st_b tr_b active 0 0)).ha <= tr_a /\
     (envs.foldl trStep (TrSt.mk st_a tr_a st_b tr_b active 0 0)).hb <= tr_b := by
   have hi : TrInv tr_a tr_b (TrSt.mk st_a tr_a st_b tr_b active 0 0) := by
-    unfold TrInv
-    simp only []
-    omega
-  have hf := tr_fold_inv tr_a tr_b envs he _ hi
-  unfold TrInv at hf
-  omega
+    unfold TrInv; simp only []; omega
+  have hf := tr_fold_inv tr_a tr_b envs he _ hi; unfold TrInv at hf; omega
 
 /-- One environment response to a returned candidate in Stage 1 steps 6 and 7: usable (the loop ends), or a
   failure that removes the returned candidate and possibly more. -/
@@ -2543,8 +1401,7 @@ theorem choice_range (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref ro
     -1 <= os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b /\
     os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b <= 4 := by
   generalize hr : os_boot_access_os_ba_slot_choice_typed force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref rok_a rok_b = r
-  unfold os_boot_access_os_ba_slot_choice_typed at hr
-  repeat' (split at hr)
+  unfold os_boot_access_os_ba_slot_choice_typed at hr; repeat' (split at hr)
   all_goals (try unfold os_boot_access_os_ba_recovery_choice_typed at hr)
   repeat' (split at hr)
   all_goals omega
@@ -2552,10 +1409,8 @@ theorem choice_range (force_rec active st_a tr_a ok_a st_b tr_b ok_b rec_pref ro
 theorem drop_bit (p : Prop) [Decidable p] (x : Int) (h0 : 0 <= x) :
     0 <= (if p then 0 else x) /\ (if p then 0 else x) <= x /\ (p -> (if p then 0 else x) = 0) := by
   split
-  . rename_i hp
-    exact And.intro (by omega) (And.intro (by omega) (fun _ => rfl))
-  . rename_i hp
-    exact And.intro h0 (And.intro (by omega) (fun h => absurd h hp))
+  . rename_i hp; exact And.intro (by omega) (And.intro (by omega) (fun _ => rfl))
+  rename_i hp; exact And.intro h0 (And.intro (by omega) (fun h => absurd h hp))
 
 theorem loop_bound (fr ac sa ta sb tb rp : Int) (h0 : inFix61 fr) (h1 : inFix61 ac) (h2 : inFix61 sa)
     (h3 : inFix61 ta) (h4 : inFix61 sb) (h5 : inFix61 tb) (h6 : inFix61 rp) (envs : List LoopEnv) :
@@ -2566,68 +1421,53 @@ theorem loop_bound (fr ac sa ta sb tb rp : Int) (h0 : inFix61 fr) (h1 : inFix61 
   | nil =>
     intro a b ra rb ha0 ha1 hb0 hb1 hra0 hra1 hrb0 hrb1
     have b3 := B3_choice_sound fr ac sa ta a sb tb b rp ra rb h0 h1 h2 h3 (bit01 ha0 ha1) h4 h5 (bit01 hb0 hb1)
-      h6 (bit01 hra0 hra1) (bit01 hrb0 hrb1)
-    have hcr := choice_range fr ac sa ta a sb tb b rp ra rb
+      h6 (bit01 hra0 hra1) (bit01 hrb0 hrb1); have hcr := choice_range fr ac sa ta a sb tb b rp ra rb
     have hbA : os_boot_access_os_ba_slot_bootable_typed sa ta a = true -> a = 1 :=
       fun h => (bootable_elim h2 h3 (bit01 ha0 ha1) h).1
     have hbB : os_boot_access_os_ba_slot_bootable_typed sb tb b = true -> b = 1 :=
       fun h => (bootable_elim h4 h5 (bit01 hb0 hb1) h).1
-    unfold loopRun
-    generalize os_boot_access_os_ba_slot_choice_typed fr ac sa ta a sb tb b rp ra rb = c at b3 hcr
+    unfold loopRun; generalize os_boot_access_os_ba_slot_choice_typed fr ac sa ta a sb tb b rp ra rb = c at b3 hcr
     split
-    . simp only []
-      omega
-    . simp only []
-      have hc : c = 0 \/ c = 1 \/ c = 2 \/ c = 3 := by omega
-      rcases hc with hc | hc | hc | hc
-      . have := hbA (b3.1 hc).2
-        omega
-      . have := hbB (b3.2.1 hc).2
-        omega
-      . have := b3.2.2.1 hc
-        omega
-      . have := b3.2.2.2.1 hc
-        omega
+    . simp only []; omega
+    simp only []; have hc : c = 0 \/ c = 1 \/ c = 2 \/ c = 3 := by omega
+    rcases hc with hc | hc | hc | hc
+    . have := hbA (b3.1 hc).2; omega
+    . have := hbB (b3.2.1 hc).2; omega
+    . have := b3.2.2.1 hc; omega
+    have := b3.2.2.2.1 hc; omega
   | cons e es ih =>
     intro a b ra rb ha0 ha1 hb0 hb1 hra0 hra1 hrb0 hrb1
     have b3 := B3_choice_sound fr ac sa ta a sb tb b rp ra rb h0 h1 h2 h3 (bit01 ha0 ha1) h4 h5 (bit01 hb0 hb1)
-      h6 (bit01 hra0 hra1) (bit01 hrb0 hrb1)
-    have hcr := choice_range fr ac sa ta a sb tb b rp ra rb
+      h6 (bit01 hra0 hra1) (bit01 hrb0 hrb1); have hcr := choice_range fr ac sa ta a sb tb b rp ra rb
     have hbA : os_boot_access_os_ba_slot_bootable_typed sa ta a = true -> a = 1 :=
       fun h => (bootable_elim h2 h3 (bit01 ha0 ha1) h).1
     have hbB : os_boot_access_os_ba_slot_bootable_typed sb tb b = true -> b = 1 :=
       fun h => (bootable_elim h4 h5 (bit01 hb0 hb1) h).1
-    unfold loopRun
-    generalize os_boot_access_os_ba_slot_choice_typed fr ac sa ta a sb tb b rp ra rb = c at b3 hcr
+    unfold loopRun; generalize os_boot_access_os_ba_slot_choice_typed fr ac sa ta a sb tb b rp ra rb = c at b3 hcr
     split
-    . simp only []
-      omega
-    . have hcand : (c = 0 /\ a = 1) \/ (c = 1 /\ b = 1) \/ (c = 2 /\ ra = 1) \/ (c = 3 /\ rb = 1) := by
-        have hc : c = 0 \/ c = 1 \/ c = 2 \/ c = 3 := by omega
-        rcases hc with hc | hc | hc | hc
-        . exact Or.inl (And.intro hc (hbA (b3.1 hc).2))
-        . exact Or.inr (Or.inl (And.intro hc (hbB (b3.2.1 hc).2)))
-        . exact Or.inr (Or.inr (Or.inl (And.intro hc (b3.2.2.1 hc))))
-        . exact Or.inr (Or.inr (Or.inr (And.intro hc (b3.2.2.2.1 hc))))
-      simp only []
-      split
-      . simp only []
-        omega
-      . have da := drop_bit (c = 0 \/ e.drop_a = true) a ha0
-        have db := drop_bit (c = 1 \/ e.drop_b = true) b hb0
-        have dra := drop_bit (c = 2 \/ e.drop_ra = true) ra hra0
-        have drb := drop_bit (c = 3 \/ e.drop_rb = true) rb hrb0
-        generalize (if c = 0 \/ e.drop_a = true then 0 else a) = a2 at da ⊢
-        generalize (if c = 1 \/ e.drop_b = true then 0 else b) = b2 at db ⊢
-        generalize (if c = 2 \/ e.drop_ra = true then 0 else ra) = ra2 at dra ⊢
-        generalize (if c = 3 \/ e.drop_rb = true then 0 else rb) = rb2 at drb ⊢
-        have ihr := ih a2 b2 ra2 rb2 da.1 (by omega) db.1 (by omega) dra.1 (by omega) drb.1 (by omega)
-        generalize loopRun fr ac sa ta sb tb rp a2 b2 ra2 rb2 es = r at ihr ⊢
-        have ea : c = 0 -> a2 = 0 := fun h => da.2.2 (Or.inl h)
-        have eb : c = 1 -> b2 = 0 := fun h => db.2.2 (Or.inl h)
-        have era : c = 2 -> ra2 = 0 := fun h => dra.2.2 (Or.inl h)
-        have erb : c = 3 -> rb2 = 0 := fun h => drb.2.2 (Or.inl h)
-        omega
+    . simp only []; omega
+    have hcand : (c = 0 /\ a = 1) \/ (c = 1 /\ b = 1) \/ (c = 2 /\ ra = 1) \/ (c = 3 /\ rb = 1) := by
+      have hc : c = 0 \/ c = 1 \/ c = 2 \/ c = 3 := by omega
+      rcases hc with hc | hc | hc | hc
+      . exact Or.inl (And.intro hc (hbA (b3.1 hc).2))
+      . exact Or.inr (Or.inl (And.intro hc (hbB (b3.2.1 hc).2)))
+      . exact Or.inr (Or.inr (Or.inl (And.intro hc (b3.2.2.1 hc))))
+      exact Or.inr (Or.inr (Or.inr (And.intro hc (b3.2.2.2.1 hc))))
+    simp only []; split
+    . simp only []; omega
+    have da := drop_bit (c = 0 \/ e.drop_a = true) a ha0; have db := drop_bit (c = 1 \/ e.drop_b = true) b hb0
+    have dra := drop_bit (c = 2 \/ e.drop_ra = true) ra hra0; have drb := drop_bit (c = 3 \/ e.drop_rb = true) rb hrb0
+    generalize (if c = 0 \/ e.drop_a = true then 0 else a) = a2 at da |-
+    generalize (if c = 1 \/ e.drop_b = true then 0 else b) = b2 at db |-
+    generalize (if c = 2 \/ e.drop_ra = true then 0 else ra) = ra2 at dra |-
+    generalize (if c = 3 \/ e.drop_rb = true then 0 else rb) = rb2 at drb |-
+    have ihr := ih a2 b2 ra2 rb2 da.1 (by omega) db.1 (by omega) dra.1 (by omega) drb.1 (by omega)
+    generalize loopRun fr ac sa ta sb tb rp a2 b2 ra2 rb2 es = r at ihr |-
+    have ea : c = 0 -> a2 = 0 := fun h => da.2.2 (Or.inl h)
+    have eb : c = 1 -> b2 = 0 := fun h => db.2.2 (Or.inl h)
+    have era : c = 2 -> ra2 = 0 := fun h => dra.2.2 (Or.inl h)
+    have erb : c = 3 -> rb2 = 0 := fun h => drb.2.2 (Or.inl h)
+    omega
 
 /-- B22: in the fold model of Stage 1 steps 6 and 7, the loop makes at most 5 calls of root 6 and at most
   4 payload verifications, for every sequence of environment responses. -/
@@ -2638,8 +1478,7 @@ theorem B22_choice_calls_bounded (fr ac sa ta sb tb rp a b ra rb : Int) (envs : 
     (loopRun fr ac sa ta sb tb rp a b ra rb envs).1 <= 5 /\
     (loopRun fr ac sa ta sb tb rp a b ra rb envs).2 <= 4 := by
   have hl := loop_bound fr ac sa ta sb tb rp h0 h1 h2 h3 h4 h5 h6 envs a b ra rb ha.1 ha.2 hb.1 hb.2 hra.1 hra.2
-    hrb.1 hrb.2
-  omega
+    hrb.1 hrb.2; omega
 
 
 theorem win_facts (n start now win : Int) (h0 : inFix61 n) (h1 : inFix61 start) (h2 : inFix61 now)
@@ -2652,32 +1491,20 @@ theorem win_facts (n start now win : Int) (h0 : inFix61 n) (h1 : inFix61 start) 
       os_boot_access_os_ba_win_start_next_typed n start now win = start /\
       (n < 65535 -> os_boot_access_os_ba_win_count_next_typed n start now win = n + 1) /\
       (n >= 65535 -> os_boot_access_os_ba_win_count_next_typed n start now win = 65535)) := by
-  have hsub := sub_exact h2 h1 (by omega) (by omega)
-  have hadd := add_exact h0 inFix61_one (by omega) (by omega)
+  have hsub := sub_exact h2 h1 (by omega) (by omega); have hadd := add_exact h0 inFix61_one (by omega) (by omega)
   generalize hc : os_boot_access_os_ba_win_count_next_typed n start now win = cnt
   generalize hs : os_boot_access_os_ba_win_start_next_typed n start now win = st
-  unfold os_boot_access_os_ba_win_count_next_typed at hc
-  unfold os_boot_access_os_ba_win_start_next_typed at hs
+  unfold os_boot_access_os_ba_win_count_next_typed at hc; unfold os_boot_access_os_ba_win_start_next_typed at hs
   repeat' (split at hc)
   all_goals (repeat' (split at hs))
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed, os_boot_access_os_ba_release_admit_core_typed,
-      os_boot_access_os_ba_update_admit_core_typed, os_boot_access_os_ba_slot_bootable_typed, os_boot_access_os_ba_recovery_choice_typed,
-      os_boot_access_os_ba_slot_mark_bad_typed, os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed, os_boot_access_os_ba_fs_grant_ok_typed,
-      os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed, os_boot_access_os_ba_net_mask_ok_typed,
-      os_boot_access_os_ba_net_ceil_shape_ok_typed, os_boot_access_os_ba_net_limits_ok_typed, os_boot_access_os_ba_net_flow_coupled_ok_typed,
-      os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed, os_boot_access_os_ba_net_grant_ok_typed,
-      os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed, os_boot_access_os_ba_install_dom_ok_typed,
-      os_boot_access_os_ba_install_sem_ok_typed, os_boot_access_os_ba_launch_dom_ok_typed, os_boot_access_os_ba_launch_sem_ok_typed,
-      os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed, os_boot_access_os_ba_dom_alloc_ok_typed,
-      os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed, dite_false_true, dite_true_else, Bool.and_eq_true,
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, os_boot_access_os_ba_win_valid_typed, dite_false_true, dite_true_else, Bool.and_eq_true,
       Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false,
-      Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false,
-      true_or, or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq,
-      decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2,
-      wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32,
-      wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095, wrap_4096, wrap_65535, wrap_1048574,
-      wrap_4294967295, wrap_4503599627370495] at *); omega)
+      Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or,
+      or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
+      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
+      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 theorem restart_facts (policy exit_kind crit trial n_after max_restarts : Int)
     (h0 : inFix61 policy) (h1 : inFix61 exit_kind) (h2 : inFix61 crit) (h3 : inFix61 trial) (h4 : inFix61 n_after)
@@ -2690,26 +1517,15 @@ theorem restart_facts (policy exit_kind crit trial n_after max_restarts : Int)
       (os_boot_access_os_ba_restart_action_typed policy exit_kind crit trial n_after max_restarts = 2 \/
        os_boot_access_os_ba_restart_action_typed policy exit_kind crit trial n_after max_restarts = 3)) := by
   generalize hr : os_boot_access_os_ba_restart_action_typed policy exit_kind crit trial n_after max_restarts = a
-  unfold os_boot_access_os_ba_restart_action_typed at hr
-  repeat' (split at hr)
-  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, os_boot_access_os_ba_valid_id_p_typed, os_boot_access_os_ba_valid_ctr_p_typed,
-      os_boot_access_os_ba_release_admit_core_typed, os_boot_access_os_ba_update_admit_core_typed, os_boot_access_os_ba_slot_bootable_typed,
-      os_boot_access_os_ba_recovery_choice_typed, os_boot_access_os_ba_slot_mark_bad_typed, os_boot_access_os_ba_confirm_ok_typed, os_boot_access_os_ba_rotate_ok_typed,
-      os_boot_access_os_ba_fs_grant_ok_typed, os_boot_access_os_ba_net_row_dom_ok_typed, os_boot_access_os_ba_net_flag_dom_ok_typed,
-      os_boot_access_os_ba_net_mask_ok_typed, os_boot_access_os_ba_net_ceil_shape_ok_typed, os_boot_access_os_ba_net_limits_ok_typed,
-      os_boot_access_os_ba_net_flow_coupled_ok_typed, os_boot_access_os_ba_net_flow_shape_ok_typed, os_boot_access_os_ba_net_final_ok_typed,
-      os_boot_access_os_ba_net_grant_ok_typed, os_boot_access_os_ba_tier_in_mask_typed, os_boot_access_os_ba_arch_ok_typed, os_boot_access_os_ba_image_ok_typed,
-      os_boot_access_os_ba_install_dom_ok_typed, os_boot_access_os_ba_install_sem_ok_typed, os_boot_access_os_ba_launch_dom_ok_typed,
-      os_boot_access_os_ba_launch_sem_ok_typed, os_boot_access_os_ba_install_admit_core_typed, os_boot_access_os_ba_launch_ok_typed,
-      os_boot_access_os_ba_dom_alloc_ok_typed, os_boot_access_os_ba_win_valid_typed, os_boot_access_os_ba_ks_use_ok_typed, dite_false_true,
-      dite_true_else, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false',
-      Bool.not_eq_true, Bool.not_eq_false, Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false,
-      not_false_eq_true, false_or, or_false, true_or, or_true, true_and, and_true, false_and, and_false,
-      decide_eq_true_eq, decide_eq_false_iff_not, wrap_and, wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0,
-      wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8, wrap_9, wrap_10, wrap_15, wrap_16,
-      wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095, wrap_4096, wrap_65535,
-      wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
+  unfold os_boot_access_os_ba_restart_action_typed at hr; repeat' (split at hr)
+  all_goals ((try simp only [aFxWrap_of_inFix61 h0, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
+      aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, dite_false_true, dite_true_else,
+      Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.not_eq_true, Bool.not_eq_false,
+      Bool.and_eq_false_iff, Bool.or_eq_false_iff, not_true_eq_false, not_false_eq_true, false_or, or_false, true_or,
+      or_true, true_and, and_true, false_and, and_false, decide_eq_true_eq, decide_eq_false_iff_not, wrap_and,
+      wrap_add, wrap_sub, wrap_mul, wrap_tier, wrap_0, wrap_1, wrap_2, wrap_3, wrap_4, wrap_5, wrap_6, wrap_7, wrap_8,
+      wrap_9, wrap_10, wrap_15, wrap_16, wrap_31, wrap_32, wrap_63, wrap_127, wrap_1000, wrap_1024, wrap_4095,
+      wrap_4096, wrap_65535, wrap_1048574, wrap_4294967295, wrap_4503599627370495] at *); omega)
 
 theorem svc_fin1 : forall i : Fin 7, forall j : Fin 7, forall l : Fin 4,
     ((i.val : Int) = 4 -> Not (os_boot_access_os_ba_svc_step_typed (i.val : Int) ((j.val : Int) + 1) (l.val : Int) = -1) ->
@@ -2737,21 +1553,16 @@ theorem svc_facts (state event act : Int) (h0 : inFix61 state) (h1 : inFix61 eve
   by_cases hv : 0 <= state /\ state <= 6 /\ 1 <= event /\ event <= 7 /\ 0 <= act /\ act <= 3
   . have e1 : ((state.toNat : Nat) : Int) = state := Int.toNat_of_nonneg (by omega)
     have e2 : (((event - 1).toNat : Nat) : Int) + 1 = event := by
-      rw [Int.toNat_of_nonneg (by omega)]
-      omega
+      rw [Int.toNat_of_nonneg (by omega)]; omega
     have e3 : ((act.toNat : Nat) : Int) = act := Int.toNat_of_nonneg (by omega)
     have k1 := svc_fin1 (Fin.mk state.toNat (by omega)) (Fin.mk (event - 1).toNat (by omega))
       (Fin.mk act.toNat (by omega))
     have k2 := svc_fin2 (Fin.mk state.toNat (by omega)) (Fin.mk (event - 1).toNat (by omega))
       (Fin.mk act.toNat (by omega))
     have k3 := svc_fin3 (Fin.mk state.toNat (by omega)) (Fin.mk (event - 1).toNat (by omega))
-      (Fin.mk act.toNat (by omega))
-    simp only [] at k1 k2 k3
-    rw [e1, e2, e3] at k1 k2 k3
+      (Fin.mk act.toNat (by omega)); simp only [] at k1 k2 k3; rw [e1, e2, e3] at k1 k2 k3
     exact And.intro k1 (And.intro (fun h _ _ _ _ => k2 h) k3)
-  . have hneg := B0_r16 state event act h0 h1 h2 (by omega)
-    rw [hneg]
-    omega
+  have hneg := B0_r16 state event act h0 h1 h2 (by omega); rw [hneg]; omega
 
 /-- Restart-window model state: exits in the current window, its start, RESTART actions in the current window,
   RESTART actions inside the observed interval `[t0, t0 + win)`, rolls inside that interval, and the last time. -/
@@ -2794,52 +1605,33 @@ theorem rw_step_inv (policy crit trial win maxr t0 : Int) (hp : 0 <= policy /\ p
     (he : s.last <= now /\ now <= 4503599627370495 /\ 0 <= kind /\ kind <= 4) :
     RwInv win maxr t0 (rwStep policy crit trial win maxr t0 s (now, kind)) := by
   obtain ⟨n, start, r, c, k, last⟩ := s
-  unfold RwInv at hi
-  simp only [] at hi he
-  have i0 : inFix61 n := inFix61_of_range (by omega) (by omega)
+  unfold RwInv at hi; simp only [] at hi he; have i0 : inFix61 n := inFix61_of_range (by omega) (by omega)
   have i1 : inFix61 start := inFix61_of_range (by omega) (by omega)
   have i2 : inFix61 now := inFix61_of_range (by omega) (by omega)
   have i3 : inFix61 win := inFix61_of_range (by omega) (by omega)
-  have wf := win_facts n start now win i0 i1 i2 i3 (by omega)
-  unfold rwStep
-  simp only []
+  have wf := win_facts n start now win i0 i1 i2 i3 (by omega); unfold rwStep; simp only []
   generalize os_boot_access_os_ba_win_count_next_typed n start now win = n2 at wf ⊢
   generalize os_boot_access_os_ba_win_start_next_typed n start now win = st2 at wf ⊢
   have hn2 : 1 <= n2 /\ n2 <= 65535 := by
     by_cases hroll : start = 0 \/ now - start >= win
-    . have := wf.1 hroll
-      omega
-    . have := wf.2 hroll
-      by_cases hn : n < 65535
-      . have := this.2.1 hn
-        omega
-      . have := this.2.2 (by omega)
-        omega
+    . have := wf.1 hroll; omega
+    have := wf.2 hroll; by_cases hn : n < 65535
+    . have := this.2.1 hn; omega
+    have := this.2.2 (by omega); omega
   have rf := restart_facts policy kind crit trial n2 maxr (inFix61_of_range (by omega) (by omega))
     (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
     (inFix61_of_range (by omega) (by omega)) (inFix61_of_range (by omega) (by omega))
     (inFix61_of_range (by omega) (by omega))
   generalize os_boot_access_os_ba_restart_action_typed policy kind crit trial n2 maxr = a at rf ⊢
-  have hrf := rf.1
-  unfold RwInv
-  simp only []
-  by_cases hroll : start = 0 \/ now - start >= win
-  . have w := wf.1 hroll
-    have hne : Not (st2 = start) := by omega
-    rw [ite_eq_right hne]
-    clear rf wf i0 i1 i2 i3 hp hcr htr
-    split <;> split <;> split <;> omega
-  . have w := wf.2 hroll
-    have heq : st2 = start := w.1
-    rw [ite_eq_left heq]
-    have hn2' : n <= n2 := by
-      by_cases hn : n < 65535
-      . have := w.2.1 hn
-        omega
-      . have := w.2.2 (by omega)
-        omega
-    clear rf wf i0 i1 i2 i3 hp hcr htr
-    split <;> split <;> split <;> omega
+  have hrf := rf.1; unfold RwInv; simp only []; by_cases hroll : start = 0 \/ now - start >= win
+  . have w := wf.1 hroll; have hne : Not (st2 = start) := by omega
+    rw [ite_eq_right hne]; clear rf wf i0 i1 i2 i3 hp hcr htr; split <;> split <;> split <;> omega
+  have w := wf.2 hroll; have heq : st2 = start := w.1; rw [ite_eq_left heq]
+  have hn2' : n <= n2 := by
+    by_cases hn : n < 65535
+    . have := w.2.1 hn; omega
+    have := w.2.2 (by omega); omega
+  clear rf wf i0 i1 i2 i3 hp hcr htr; split <;> split <;> split <;> omega
 
 theorem rw_fold_inv (policy crit trial win maxr t0 : Int) (hp : 0 <= policy /\ policy <= 2)
     (hcr : 0 <= crit /\ crit <= 1) (htr : 0 <= trial /\ trial <= 1) (hw : 1 <= win /\ win <= 4294967295)
@@ -2848,20 +1640,14 @@ theorem rw_fold_inv (policy crit trial win maxr t0 : Int) (hp : 0 <= policy /\ p
       RwInv win maxr t0 (evs.foldl (rwStep policy crit trial win maxr t0) s) := by
   induction evs with
   | nil =>
-    intro s hi _
-    exact hi
+    intro s hi _; exact hi
   | cons e es ih =>
     intro s hi hok
     obtain ⟨now, kind⟩ := e
-    unfold EvsOk at hok
-    simp only [] at hok
-    rw [List.foldl_cons]
-    apply ih
+    unfold EvsOk at hok; simp only [] at hok; rw [List.foldl_cons]; apply ih
     . exact rw_step_inv policy crit trial win maxr t0 hp hcr htr hw hm s now kind hi
         (And.intro hok.1 (And.intro hok.2.1 (And.intro hok.2.2.1 hok.2.2.2.1)))
-    . unfold rwStep
-      simp only []
-      exact hok.2.2.2.2
+    unfold rwStep; simp only []; exact hok.2.2.2.2
 
 /-- B16: (a) within one tumbling window at most `max_restarts` exits map to RESTART, and at most
   `2 * max_restarts` do over any interval `[t0, t0 + win)`; (b) an over-budget non-clean exit under policy
@@ -2886,21 +1672,18 @@ theorem B16_restart_and_quarantine (policy crit trial win maxr t0 : Int) (evs : 
       (os_boot_access_os_ba_svc_step_typed state event act = 2 -> Not (state = 2) -> state = 1 /\ event = 2)) := by
   refine And.intro ?_ (And.intro ?_ ?_)
   . have hi : RwInv win maxr t0 (RwSt.mk 0 0 0 0 0 1) := by
-      unfold RwInv
-      dsimp only
-      omega
+      unfold RwInv; dsimp only; omega
     have hf := rw_fold_inv policy crit trial win maxr t0 hp hcr htr hw hm evs (RwSt.mk 0 0 0 0 0 1) hi hok
     unfold RwInv at hf
     by_cases hl : (evs.foldl (rwStep policy crit trial win maxr t0) (RwSt.mk 0 0 0 0 0 1)).last < t0 + win
     . omega
-    . omega
+    omega
   . intro exit_kind n_after hk hn hk0 hk4 hn1 hn2 hpol hnz hgt
     have rf := restart_facts policy exit_kind crit trial n_after maxr
       (inFix61_of_range (by omega) (by omega)) hk (inFix61_of_range (by omega) (by omega))
       (inFix61_of_range (by omega) (by omega)) hn (inFix61_of_range (by omega) (by omega))
     exact rf.2 (by omega) hpol hnz hgt
-  . intro state event act h0 h1 h2
-    exact svc_facts state event act h0 h1 h2
+  intro state event act h0 h1 h2; exact svc_facts state event act h0 h1 h2
 
 
 /-- B0: every argument outside its stated domain, and every violated cross-argument condition, makes a
