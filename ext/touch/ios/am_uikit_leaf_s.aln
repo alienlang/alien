@@ -1,5 +1,5 @@
 ;;; AlienTouch UIKit host Typed Alien-S zero-GC leaves (`ext/touch/ios/am_uikit_leaf_s.aln`).
-;;; Pure FP/geometry/chrome/animation/presentation/enum/string-table kernels lifted out of `AMUIKitHost*.{m,h}`.
+;;; Pure FP/geometry/chrome/animation/presentation/enum/table/prop-state kernels lifted out of `AMUIKitHost*.{m,h}`.
 ;;; Build: `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --out-obj` (ELF64 + Mach-O64).
 ;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
 
@@ -588,9 +588,10 @@
 
 ;; am_anim_tick output plan. rec = AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24,
 ;; value}; hs = AmAnimHandle[64] as u16[128] {u16 slot, u16 gen}; st[2] = {hero slot mask, out: pre-settle handle};
-;; xf[4] = {tx Q4, ty Q4, rot Q4, scale Q8}. A settled slot < 64 retires (handle {0xFFFF, 0}, hero bit cleared).
-;; Returns 1 alpha clamp(v / 256, 0, 1) or 2 corner radius max(0, v / 16) in dv[0], 3 transform field set in xf
-;; (scale >= 1), 4 hero progress v / 256 in dv[0] (hero slots only), 0 ignore, -1 on a NULL pointer.
+;; xf[4] = {scale Q8, tx Q4, ty Q4, rot Q4} (AM_PROP_SCALE_Q8 .. AM_PROP_ROTATE_Q4 of am_uikit_s_prop_state). A settled
+;; slot < 64 retires (handle {0xFFFF, 0}, hero bit cleared). Returns 1 alpha clamp(v / 256, 0, 1) or 2 corner radius
+;; max(0, v / 16) in dv[0], 3 transform field set in xf (scale >= 1), 4 hero progress v / 256 in dv[0] (hero slots
+;; only), 0 ignore, -1 on a NULL pointer.
 (def am_uikit_s_anim_out ((rec (ptr u32)) (hs (ptr u16 mut)) (st (ptr i64 mut)) (xf (ptr u32 mut))
                           (dv (ptr f64 mut))) -> i64
   (if (or (ptr-null? rec) (ptr-null? hs) (ptr-null? st) (ptr-null? xf) (ptr-null? dv)) (return -1))
@@ -619,8 +620,8 @@
        (let ((r f64 (f64/ (i64->f64 sv) 16.0)))
          (ptr-put-f64! dv 0 (if (= (f64-lt r 0.0) 1) 0.0 r))
          (return 2)))
-      ((= kind 23) (ptr-put-u32! xf 3 (if (< sv 1) 1 v)) (return 3))
-      ((and (>= kind 24) (<= kind 26)) (ptr-put-u32! xf (- kind 24) v) (return 3))
+      ((= kind 23) (ptr-put-u32! xf 0 (if (< sv 1) 1 v)) (return 3))
+      ((and (>= kind 24) (<= kind 26)) (ptr-put-u32! xf (- kind 23) v) (return 3))
       ((and (= kind 32) (= hero 1)) (ptr-put-f64! dv 0 (f64/ (i64->f64 sv) 256.0)) (return 4))
       (t (return 0)))))
 
@@ -646,3 +647,88 @@
       (return (if (> (* a b) 16777216) 0 (* (* a b) 4)))))
   (if (or (!= mode 0) (!= a 200) (slice-null? d) (< (len d) 1) (> (len d) 4194304)) (return 0))
   (return (call-leaf am_uikit_s_img_magic_ok d)))
+
+;; Per-node AM_PROP_* i32 state over st[33] (u32): st[0] has-mask (bit p - 1), st[p] last value of prop p in 1..32.
+;; op 0 set: a repeated p 1..8 value (has bit and equal) -> 0, or 2 for bg (1) / opacity (8), which still re-apply
+;; while a layer animation runs; a repeated z index (9, vs its default 0) -> 0; else store + set the has bit -> 1 (z:
+;; | 4 when it was 0, | 8 when it becomes 0); p outside 1..32 -> 1, untouched. op 1 init: zero mask, values =
+;; am_prop_i32_default (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) -> 0. op 2 drops p's has
+;; bit -> 0. op 3 -> 1 when the transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0.
+;; NULL st, bad op or op 2 p -> -1.
+(def am_uikit_s_prop_state ((st (ptr u32 mut)) (op i64) (p i64) (x i64)) -> i64
+  (if (or (ptr-null? st) (< op 0) (> op 3)) (return -1))
+  (cond
+    ((= op 1)
+     (let ((i i64 0))
+       (while (< i 33)
+         (ptr-put-u32! st i
+           (cond
+             ((or (= i 2) (= i 8)) 255)
+             ((= i 3) 224)
+             ((= i 4) 400)
+             ((= i 11) 1)
+             ((= i 23) 256)
+             (t 0)))
+         (set! i (+ i 1))))
+     (return 0))
+    ((= op 3)
+     (return (if (and (= (ptr-load-u32 st 23) 256) (= (ptr-load-u32 st 24) 0) (= (ptr-load-u32 st 25) 0)
+                      (= (ptr-load-u32 st 26) 0))
+               0
+               1)))
+    ((or (< p 1) (> p 32)) (return (if (= op 0) 1 -1))))
+  (let* ((bit i64 (shl 1 (- p 1)))
+         (m i64 (ptr-load-u32 st 0))
+         (old i64 (ptr-load-u32 st p))
+         (u i64 (bit-and x 4294967295)))
+    (if (= op 2)
+      (progn (ptr-put-u32! st 0 (bit-and m (bit-xor bit 4294967295))) (return 0)))
+    (if (and (<= p 8) (!= (bit-and m bit) 0) (= old u)) (return (if (or (= p 1) (= p 8)) 2 0)))
+    (if (and (= p 9) (= old u)) (return 0))
+    (ptr-put-u32! st p u)
+    (ptr-put-u32! st 0 (bit-or m bit))
+    (if (!= p 9) (return 1))
+    (return (bit-or 1 (bit-or (if (= old 0) 4 0) (if (= u 0) 8 0))))))
+
+;; AmAnimHandle[64] slot table over hs (u16[128] {slot, gen}) and st[0] = hero slot mask; h = one AmAnimHandle as
+;; u16[2]. op 0 resets every handle to {0xFFFF, 0} and clears the mask (h unused) -> 0; 1 records a started spring
+;; (hero bit cleared), 2 a started hero (bit set), 3 retires a cancelled handle ({0xFFFF, 0}, bit cleared): 1 when
+;; h.slot < 64, else 0 untouched. NULL hs / st, NULL h for ops 1..3 or a bad op -> -1.
+(def am_uikit_s_anim_slot ((hs (ptr u16 mut)) (st (ptr i64 mut)) (h (ptr u16)) (op i64)) -> i64
+  (if (or (ptr-null? hs) (ptr-null? st) (< op 0) (> op 3)) (return -1))
+  (if (= op 0)
+    (let ((i i64 0))
+      (while (< i 128)
+        (ptr-put-u16! hs i (if (= (bit-and i 1) 0) 65535 0))
+        (set! i (+ i 1)))
+      (ptr-put-i64! st 0 0)
+      (return 0)))
+  (if (ptr-null? h) (return -1))
+  (let ((s i64 (ptr-load-u16 h 0)))
+    (if (>= s 64) (return 0))
+    (let ((bit i64 (shl 1 s)) (m i64 (ptr-load-i64 st 0)))
+      (ptr-put-u16! hs (shl s 1) (if (= op 3) 65535 s))
+      (ptr-put-u16! hs (+ (shl s 1) 1) (if (= op 3) 0 (ptr-load-u16 h 1)))
+      (ptr-put-i64! st 0 (if (= op 2) (bit-or m bit) (bit-and m (bit-xor bit -1))))
+      (return 1))))
+
+;; Button / gesture-tap press feedback. phase 0 touch down, 1 touch up, 2 tap pop; flags 1 reduce motion, 2 app
+;; transform active, 4 opacity prop set, 8 view alpha != 1, 16 pop-eligible (image or AMC_TAP_POP). out[6] = {alpha,
+;; scale now, target scale, duration, spring damping (0 = ease-out curve), spring velocity}. Returns 1 set alpha |
+;; 2 set the scale now | 4 animate to the target scale (0 none); NULL out or a bad phase -> -1.
+(def am_uikit_s_press_plan ((phase i64) (flags i64) (out (ptr f64 mut))) -> i64
+  (if (or (ptr-null? out) (< phase 0) (> phase 2)) (return -1))
+  (let ((rm i64 (bit-and flags 1)) (app i64 (bit-and flags 2)) (op i64 (bit-and flags 4)) (a i64 0))
+    (ptr-put-f64! out 0 (if (= phase 0) 0.65 1.0))
+    (ptr-put-f64! out 1 (if (= phase 2) 0.94 1.0))
+    (ptr-put-f64! out 2 (if (= phase 0) 0.96 1.0))
+    (ptr-put-f64! out 3 (if (= phase 0) 0.09 0.24))
+    (ptr-put-f64! out 4 (cond ((= phase 0) 0.0) ((= phase 1) 0.72) (t 0.65)))
+    (ptr-put-f64! out 5 (cond ((= phase 0) 0.0) ((= phase 1) 0.4) (t 0.5)))
+    (cond
+      ((= phase 0) (if (!= rm 0) (return (if (= op 0) 1 0))))
+      ((= phase 1)
+       (if (and (= op 0) (!= (bit-and flags 8) 0)) (set! a 1))
+       (if (!= rm 0) (return (if (= app 0) (bit-or a 2) a))))
+      (t (if (or (= (bit-and flags 16) 0) (!= rm 0)) (return 0))))
+    (return (if (!= app 0) a (bit-or a (if (= phase 2) 6 4))))))
