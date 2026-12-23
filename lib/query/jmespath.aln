@@ -1,6 +1,6 @@
 ;;; lib/query/jmespath.aln -- Pure JMESPath query language: compiled expressions over jsonpath values
 ;;; Usage:
-;;;   (import jsonpath :as jp)
+;;;   (import jtools.jsonpath :as jp)
 ;;;   (import query.jmespath :as jm)
 ;;;   (jm/jmes-search "orders[?total > `100`] | sort_by(@, &total)[-1].id" doc)  ; -> (res/Ok value) or (res/Err msg)
 ;;;   (match (jm/jmes-compile "people[*].name") ((res/Ok q) (jm/jmes-eval q doc)) ...)
@@ -27,8 +27,8 @@
           default-jm-opts
           JmQuery jmquery-p jmquery-source jmes-compile jmes-compile-opts jmes-eval jmes-search jmes-search-opts)
   (import result :as res)
-  (import jsonpath :as jp)
-  (import jsonpatch :as jpt)
+  (import jtools.jsonpath :as jp)
+  (import jtools.jsonpatch :as jpt)
   (import query.jmespath_parse :as ps)
 
   ;; ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@
           jp-make-int-cache jp-make-ok-int-cache jp-clamp jp-log2)
   (import result :as res)
   (import common_util :as _cu)
-  (import jsonpath :as jp)
+  (import jtools.jsonpath :as jp)
 
   ;; ---------------------------------------------------------------------------
   ;; AST

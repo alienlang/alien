@@ -1,6 +1,6 @@
 ;;; Internal to jsonpath. Byte-bounded JSON string, JSON Pointer, and normalized-path codecs.
 
-(module jsonpath_text
+(module jtools.jsonpath_text
   (export text-cost key-bytes max-text-bytes str-size emit-str
           str-cmp ptr-toks ptr-valid? escape-tok ptr-join qtok
           arr-index arr-index-span index-msg toks-equal? toks-prefix? esc-len
@@ -10,7 +10,7 @@
   (import common_util :as _cu)
   (import json :as json)
   (import json_scan :as scan)
-  (import jsonpath_lex :as lex)
+  (import jtools.jsonpath_lex :as lex)
 
   ;; Extra steps charged for work proportional to text size (one per 64 bytes), so long member names and strings
   ;; cannot multiply the cost of one step.
