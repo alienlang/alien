@@ -1613,7 +1613,7 @@
          (lr (xa-air-l-lower-defs-loop chunk-defs st0a nil)))
     (if (xa-air-err-p lr)
       (error (cdr lr))
-      (let* ((hfuncs0 (car (cdr lr)))
+      (let* ((hfuncs0 (xa-obj-add-fn-attr-fns (car (cdr lr)) "tgt-x64-sysv" nil))
              (chunk-data (cdr (cdr lr)))
              (leaf-data
                (cond

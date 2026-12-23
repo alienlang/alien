@@ -584,7 +584,7 @@
   (let ((ldefs (xa-lvf-par-pick-ldefs defs fn-sigs nil)))
     (if (null ldefs) nil
       (let* ((lr (xa-lvf-par-lower-nolam ldefs fn-sigs pure-clo top-fn 0 nil nil))
-             (hfns (car lr)) (ldata (cdr lr)))
+             (hfns (xa-obj-add-fn-attr-fns (car lr) "tgt-x64-sysv" nil)) (ldata (cdr lr)))
         (if (null hfns) nil
           (let* ((dk (xa-air-h2l-build-data-kinds ldata (map)))
                  (pr (xa-lvf-par-precollect hfns nil dk nil on-p (list hfns nil defs top-defs flm0) allow-ptw-p)))
