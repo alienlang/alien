@@ -1331,15 +1331,19 @@
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "w8c-dist") (equal sel "fs-leaves")))
 
-;; Returns Wave 8C (rt_dist_shm_dma/rt_dist/rt_dist_oneshot/rt_dist_graph/rt_dist_hostred) leaf specs matching sel.
+;; Include the shared Pass-2 object with w8c-dist so split-overlay callers
+;; get exactly one copy, just as in the aggregate w2 and runtime builds.
 (def- w8c-dist-leaf-specs ((sel str)) -> (list (list str))
-  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
-    (if (w8c-dist-selected-p sel)
-      (list (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln" "auto" "rt_w8c_dist_leaves_a.o" p)
-            (list "ext/ml/kernels/rt_w8c_dist_leaves_b.aln" "auto" "rt_w8c_dist_leaves_b.o" p)
-            (list "ext/ml/kernels/rt_w8c_dist_leaves_c.aln" "auto" "rt_w8c_dist_leaves_c.o" p))
-      nil)))
-
+  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln")
+        (c9e (list "ext/ml/kernels/rt_c9e_leaves.aln" "auto" "rt_c9e_leaves.o")))
+    (cond
+      ((w8c-dist-selected-p sel)
+       (list (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln" "auto" "rt_w8c_dist_leaves_a.o" p)
+             (list "ext/ml/kernels/rt_w8c_dist_leaves_b.aln" "auto" "rt_w8c_dist_leaves_b.o" p)
+             (list "ext/ml/kernels/rt_w8c_dist_leaves_c.aln" "auto" "rt_w8c_dist_leaves_c.o" p)
+             c9e))
+      ((equal sel "c9e") (list c9e))
+      (t nil))))
 
 ;; Returns true iff batch selector sel includes Wave 9D (dist-llm) freestanding Typed Alien-S leaves.
 (def- dist-llm-selected-p ((sel str)) -> bool
@@ -1351,7 +1355,6 @@
   (if (dist-llm-selected-p sel)
     (list (list "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto" "rt_dist_llm_leaves.o"))
     nil))
-
 
 ;; Returns true iff batch selector sel includes Wave 7-DLPack-FeatPrep freestanding Typed Alien-S leaves.
 (def- w7-dlpack-feat-selected-p ((sel str)) -> bool
@@ -1502,6 +1505,7 @@
       (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil)
       (if (w8a-cublas-selected-p sel) (list "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES") nil)
       (if (w8c-dist-selected-p sel) (list "-DALIEN_ML_HAVE_W8C_DIST_LEAVES") nil)
+      (if (or (w8c-dist-selected-p sel) (equal sel "c9e")) (list "-DALIEN_ML_HAVE_C9E_LEAVES") nil)
       (if (dist-llm-selected-p sel) (list "-DALIEN_ML_HAVE_DIST_LLM_LEAVES") nil)
       (if (w8f-selected-p sel) (list "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES") nil)
       (if (w8e-io-ckpt-selected-p sel) (list "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES") nil)

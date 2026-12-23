@@ -1385,12 +1385,12 @@
   (print "[PASS] Gate 5: all 3 rt_w8c_dist_leaves_{a,b,c}.aln modules are <= 1,500 LOC")
   t)
 
-;; Filters -D flags or excludes rt_w8c_dist_leaves_ objects.
+;; Filters -D flags or excludes the objects already supplied by the W8C archive.
 (def- filter-flags ((xs (list str)) (want-def bool) (drop-w8c bool) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc)
     (let* ((x (car xs))
            (keep (cond (want-def (s/starts-with x "-D"))
-                       (drop-w8c (not (s/contains x "rt_w8c_dist_leaves_")))
+                       (drop-w8c (not (or (s/contains x "rt_w8c_dist_leaves_") (s/ends-with x "rt_c9e_leaves.o"))))
                        (t t))))
       (filter-flags (cdr xs) want-def drop-w8c (if keep (cons x acc) acc)))))
 

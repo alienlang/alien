@@ -604,10 +604,10 @@
          (parts (partition-objs objs "/space dir/" nil nil))
          (wave-objs (car parts))
          (cpu-objs (cdr parts)))
-    (chk! "space-dir returned 101 leaf .o paths (100 wave leaves + 1 cached W1C CPU leaf)"
-          (fx= (len objs) 101))
-    (chk! "space-dir partitioned into exact 100 wave leaf .o paths inside space dir"
-          (and (fx= (len wave-objs) 100) (all-objs-exist-with wave-objs "/space dir/")))
+    (chk! "space-dir returned 102 leaf .o paths (101 wave leaves + 1 cached W1C CPU leaf)"
+          (fx= (len objs) 102))
+    (chk! "space-dir partitioned into exact 101 wave leaf .o paths inside space dir"
+          (and (fx= (len wave-objs) 101) (all-objs-exist-with wave-objs "/space dir/")))
     (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
           (and (fx= (len cpu-objs) 1)
                (s/contains (car cpu-objs) "/cpu_leaves/")

@@ -156,6 +156,9 @@ extern int64_t dist_as_peer_wire_bytes(const uint8_t *splits, int64_t sn, int64_
 extern int64_t dist_as_ag_check_even(const uint8_t *numels, int64_t nn, int64_t w, int64_t expect);
 extern int64_t dist_as_scale_mean_int(uint8_t *dst, int64_t dn, int64_t is_i64, int64_t w);
 
+#ifndef ALIEN_ML_HAVE_C9E_LEAVES
+#error "rt_dist.h requires ALIEN_ML_HAVE_C9E_LEAVES"
+#endif
 #ifndef ALIEN_ML_HAVE_W8C_DIST_LEAVES
 #error "ext/ml/rt_dist.h requires -DALIEN_ML_HAVE_W8C_DIST_LEAVES and rt_w8c_dist_leaves_{a,b,c}.o"
 #endif
@@ -1400,7 +1403,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                          const char *auth_token, int timeout_ms,
                          char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
-    size_t auth_len = auth_token ? strlen(auth_token) : 0;
+    size_t auth_len = auth_token ? strnlen(auth_token, 128) : 0;
     int64_t iv = dist_as_init_validate(pg_id, rank, world_size, master_port, (int64_t)auth_len,
                                        (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS && g_dist_groups[pg_id].active) ? 1 : 0);
     if (iv < 0) {
@@ -1420,7 +1423,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
     RtDistGroup *pg = &g_dist_groups[pg_id];
     int64_t bk_rc = w8c_dist_init_group((const uint8_t *)&iin, (int64_t)sizeof(iin),
                                         (const uint8_t *)(backend ? backend : ""),
-                                        backend ? (int64_t)strlen(backend) : 0,
+                                        backend ? (int64_t)strnlen(backend, 16) : 0,
                                         (const uint8_t *)(auth_token ? auth_token : ""), (int64_t)auth_len,
                                         (uint8_t *)pg, (int64_t)sizeof(*pg));
     if (bk_rc == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unknown dist backend: %s", backend);
@@ -1706,7 +1709,7 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     if (st && st->is_cuda && st->cu.is_capturing) {
         return rt_dist_graph_capture_allreduce(st, pg_id, seq_num, op_str, in_h, into_h, out_h, errcode, errbuf, errsz);
     }
-    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), 1) : -1;
+    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strnlen(op_str, 16), 1) : -1;
     RtDistGroup *pg = NULL;
     RtSlot *in = NULL, *out = NULL;
     int out_slot = -1;
@@ -1878,7 +1881,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     if (st && st->is_cuda && st->cu.is_capturing) {
         return rt_dist_graph_capture_reducescatter(st, pg_id, seq_num, op_str, in_h, into_h, out_h, errcode, errbuf, errsz);
     }
-    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), 0) : -1;
+    int red_op = op_str ? (int)dist_as_parse_redop((const uint8_t *)op_str, (int64_t)strnlen(op_str, 16), 0) : -1;
     RtDistGroup *pg = NULL;
     RtSlot *in = NULL, *out = NULL;
     int out_slot = -1;
@@ -2066,18 +2069,15 @@ enum {
 
 static inline bool rt_dist_parse_qmode(const char *s, int *out_qmode) {
     if (!s) return false;
-    int64_t r = dist_as_parse_qmode((const uint8_t *)s, (int64_t)strlen(s));
+    int64_t r = dist_as_parse_qmode((const uint8_t *)s, (int64_t)strnlen(s, 16));
     if (r < 0) return false;
     *out_qmode = (int)r;
     return true;
 }
 
-static inline bool rt_dist_quant_split_bytes(int64_t nelem, int qmode, int64_t row_dim, size_t *out_bytes) {
-    int64_t r = dist_as_quant_split_bytes(nelem, (int64_t)qmode, row_dim);
-    if (r < 0) return false;
-    *out_bytes = (size_t)r;
-    return true;
-}
+_Static_assert(RT_DIST_Q_BF16 == 1 && RT_DIST_Q_F16 == 2 && RT_DIST_Q_INT8 == 3 && sizeof(float) == 4,
+               "C9E quantized packet ABI");
+extern int64_t c9e_wire_offsets(int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 static inline uint8_t rt_dist_quant_int8_f32_scalar(float v, float mn, float inv_scale) {
 #if defined(__clang__)
@@ -2382,7 +2382,8 @@ static bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
                             "NCCL P2P symbols or dtype unavailable for %s", tag);
     }
-    const int64_t *send_off = offs, *recv_off = offs + W, *wire_splits = offs + 2 * W;
+    const int64_t *send_off = offs, *recv_off = offs + W;
+    int64_t *wire = offs + 2 * W;
     size_t wire_pay = is_q ? (size_t)ctx.out_wire_bytes : in->nbytes;
     if (is_q && w8c_dist_a2av_precheck((const uint8_t *)&req, (int64_t)sizeof(req), (int64_t)wire_pay, (uint8_t *)pout, 24) != 0) {
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s packet size overflow", tag);
@@ -2464,23 +2465,17 @@ static bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_
             rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "%s packet OOM", tag);
             goto fail;
         }
-        memcpy(cur_pkt, is_q ? wire_splits : send_splits, hdr_bytes);
+        memcpy(cur_pkt, is_q ? wire : send_splits, hdr_bytes);
         if (!is_q) {
             if (send_bytes > 0) memcpy(cur_pkt + hdr_bytes, sbuf, send_bytes);
         } else {
-            size_t woff = hdr_bytes;
-            for (int p = 0; p < W; ++p) {
-                if (wire_splits[p] <= 0) continue;
-                size_t sb = 0;
-                (void)rt_dist_quant_split_bytes(wire_splits[p], qmode, row_dim, &sb);
-                if (!rt_dist_quant_pack_buf((const float *)(const void *)sbuf + send_off[p], wire_splits[p],
-                                            qmode, row_dim, cur_pkt + woff)) {
-                    local_finite_ok = false;
-                    free(cur_pkt);
-                    cur_pkt = NULL;
-                    break;
-                }
-                woff += sb;
+            local_finite_ok = !c9e_wire_offsets(wire, hdr_bytes, W, qmode, qmode == RT_DIST_Q_INT8 ? row_dim : 0, cur_len);
+            for (int p = 0; local_finite_ok && p < W; ++p)
+                if (wire[p]) local_finite_ok = rt_dist_quant_pack_buf((const float *)(const void *)sbuf + send_off[p],
+                                                                      send_splits[p], qmode, row_dim, cur_pkt + wire[p]);
+            if (!local_finite_ok) {
+                free(cur_pkt);
+                cur_pkt = NULL;
             }
         }
     }

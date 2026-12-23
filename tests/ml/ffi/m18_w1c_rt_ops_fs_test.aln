@@ -1167,7 +1167,7 @@
         "\"fs-leaves\"" "\"neon-gemm\"" "\"qdecode\"" "\"w2c\"" "\"w4d\"" "\"w4e\"" "\"w4-leaves\"" "\"w7a\"" "\"w7b\"" "\"w7c\""
         "\"c7c\"" "\"vk-ops\"" "\"w6-plan\"" "\"w7-cpufused\"" "\"w7-cuda-ops\"" "\"w7\"" "\"w7rt\"" "\"w7-tbe-ann\"" "\"w9a\""
         "\"cpu-bf16\"" "\"w9b\"" "\"cuda-kv\"" "\"w9c\"" "\"cuda-recsys-fast\"" "\"w8b-cuda-core\"" "\"w8a-cublas\""
-        "\"w8c-dist\"" "\"dist-llm\"" "\"w8f\"" "\"w8e-io-ckpt\"" "\"w7-dlpack-feat\"" "\"w10\"" "\"w10-hopper-flash\""
+        "\"w8c-dist\"" "\"c9e\"" "\"dist-llm\"" "\"w8f\"" "\"w8e-io-ckpt\"" "\"w7-dlpack-feat\"" "\"w10\"" "\"w10-hopper-flash\""
         "\"c7b\"" "\"c7b-interact\"" "\"c7b-recsys\""))
 
 ;; True when needle occurs in text.
@@ -1505,15 +1505,15 @@
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
-    (expect-true "cpu-leaf-defs = the W1C guard + 39 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
-                 (and (fx= (length guards) 40) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
+    (expect-true "cpu-leaf-defs = the W1C guard + 40 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
+                 (and (fx= (length guards) 41) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_RT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" guards)
-                      (has-str-p "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" guards)
+                      (has-str-p "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_C9E_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_C7B_LEAVES" guards))

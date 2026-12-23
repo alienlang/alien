@@ -392,6 +392,7 @@
                                                       "-Wl,-unexported_symbol,_w8b_*"
                                                       "-Wl,-unexported_symbol,_w8a_*"
                                                       "-Wl,-unexported_symbol,_w8c_*"
+                                                      "-Wl,-unexported_symbol,_c9e_*"
                                                       "-Wl,-unexported_symbol,_dllm_as_*"
                                                       "-Wl,-unexported_symbol,_w8f_*"
                                                       "-Wl,-unexported_symbol,_w8e_*"

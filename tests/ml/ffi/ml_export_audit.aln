@@ -1,0 +1,153 @@
+;;; Strict little-endian runtime export reader. Malformation is an error, not an empty export set.
+(module ml_export_audit
+  (export exports)
+  (import str :as s)
+
+  (def- require! ((ok bool) (why str)) -> bool
+    (if ok t (error (cat "binary audit: " why))))
+
+  (def- u16 ((b str) (p i64)) -> i64
+    (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+  (def- u32 ((b str) (p i64)) -> i64
+    (fxor (u16 b p) (fxshl (u16 b (fx+ p 2)) 16)))
+
+  ;; All uses of u64 are file offsets, sizes or entry widths, never addresses.
+  (def- file-word ((b str) (p i64)) -> i64
+    (let ((hi (u32 b (fx+ p 4))))
+      (require! (fx<= hi (fxshr (len b) 32)) "high file word")
+      (let ((v (fxor (fxshl hi 32) (u32 b p))))
+        (require! (fx<= v (len b)) "file word")
+        v)))
+
+  (def- nul ((b str) (i i64) (end i64)) -> i64
+    (cond ((fx>= i end) (error "binary audit: missing NUL"))
+          ((fx= (byte b i) 0) i)
+          (t (nul b (fx+ i 1) end))))
+
+  (def- name-at ((b str) (base i64) (size i64) (idx i64)) -> str
+    (require! (fx< idx size) "string index")
+    (let ((p (fx+ base idx))) (sub b p (nul b p (fx+ base size)))))
+
+  ;; SHT_NOBITS is a virtual extent, including when its size exceeds the file.
+  (def- sections ((b str) (p i64) (left i64) (dyn i64)) -> i64
+    (if (fx= left 0) dyn
+      (let ((kind (u32 b (fx+ p 4))))
+        (if (not (fx= kind 8))
+          (require! (fx<= (file-word b (fx+ p 32)) (fx- (len b) (file-word b (fx+ p 24)))) "section extent"))
+        (if (or (fx= kind 2) (fx= kind 11))
+          (require! (and (fx= (file-word b (fx+ p 56)) 24) (fx> (file-word b (fx+ p 32)) 0)
+                         (fx= (fxmod (file-word b (fx+ p 32)) 24) 0)) "symbol width"))
+        (if (fx= kind 11) (require! (fx< dyn 0) "duplicate DYNSYM"))
+        (sections b (fx+ p 64) (fx- left 1) (if (fx= kind 11) p dyn)))))
+
+  (def- dynsyms ((b str) (p i64) (left i64) (num i64) (base i64) (size i64) (acc (list str))) -> (list str)
+    (if (fx= left 0) acc
+      (let* ((name (name-at b base size (u32 b p))) (idx (u16 b (fx+ p 6)))
+             (vis (fxand (byte b (fx+ p 5)) 3))
+             (defined (or (and (fx> idx 0) (fx< idx num)) (fx= idx 65521) (fx= idx 65522) (fx= idx 65535)))
+             (pub (and defined (fx>= (byte b (fx+ p 4)) 16) (or (fx= vis 0) (fx= vis 3)))))
+        (dynsyms b (fx+ p 24) (fx- left 1) num base size (if pub (cons name acc) acc)))))
+
+  (def- elf ((b str)) -> (list str)
+    (require! (and (fx>= (len b) 64) (fx= (u16 b 4) 258) (or (fx= (u16 b 16) 2) (fx= (u16 b 16) 3))
+                   (fx= (u16 b 58) 64)) "ELF64 header")
+    (let ((tab (file-word b 40)) (n (u16 b 60)))
+      (require! (and (fx>= tab 64) (fx> n 0) (fx<= (fx* n 64) (fx- (len b) tab))) "section table")
+      (let ((sym (sections b tab n -1)))
+        (require! (fx>= sym tab) "missing DYNSYM")
+        (let ((link (u32 b (fx+ sym 40))))
+          (require! (and (fx> link 0) (fx< link n)) "dynstr index")
+          (let* ((st (fx+ tab (fx* link 64))) (_ (require! (fx= (u32 b (fx+ st 4)) 3) "not STRTAB"))
+                 (base (file-word b (fx+ st 24))) (size (file-word b (fx+ st 32))))
+            (require! (and (fx> size 0) (fx= (byte b base) 0) (fx= (byte b (fx- (fx+ base size) 1)) 0)) "dynstr bounds")
+            (dynsyms b (file-word b (fx+ sym 24)) (fx/ (file-word b (fx+ sym 32)) 24) n base size nil))))))
+
+  ;; The last group starts at bit 56. Only four payload bits remain in a positive fixnum.
+  (def- leb ((b str) (p i64) (end i64) (shift i64) (v i64)) -> (pair i64 i64)
+    (require! (fx< p end) "truncated ULEB")
+    (let ((c (byte b p)))
+      (require! (or (fx< shift 56) (fx< c 16)) "ULEB overflow")
+      (let ((x (fxor v (fxshl (fxand c 127) shift))))
+        (if (fx< c 128) (cons x (fx+ p 1)) (leb b (fx+ p 1) end (fx+ shift 7) x)))))
+
+  (def- terminal ((b str) (p i64) (end i64)) -> bool
+    (let* ((r (leb b p end 0 0)) (flags (car r)) (kind (fxand flags 3)) (mode (fxand flags 24)))
+      (require! (and (fx< flags 32) (fx< kind 3) (not (fx= mode 24)) (or (fx= mode 0) (fx= kind 0))) "export flags")
+      (let* ((next (cdr (leb b (cdr r) end 0 0)))
+             (stop (cond ((fx= mode 8) (fx+ (nul b next end) 1))
+                         ((fx= mode 16) (cdr (leb b next end 0 0))) (t next))))
+        (require! (fx= stop end) "terminal size"))))
+
+  (def- public-name ((name str)) -> str
+    (if (s/starts-with name "_") (sub name 1 (len name)) name))
+
+  ;; Keep the path set persistent, not global: a shared subtree can export under both prefixes.
+  ;; The traversal budget is threaded across siblings, not reset on return.
+  (def- edges ((b str) (base i64) (end i64) (p i64) (n i64) (prefix str) (path any) (depth i64)
+               (fuel i64) (acc (list str))) -> (pair i64 (list str))
+    (if (fx= n 0) (cons fuel acc)
+      (let* ((z (nul b p end)) (ref (leb b (fx+ z 1) end 0 0)))
+        (require! (and (fx> z p) (fx< (car ref) (fx- end base)) (fx<= (fx+ (len prefix) (fx- z p)) 4096)) "edge")
+        (let ((res (node b base end (fx+ base (car ref)) (cat prefix (sub b p z)) path depth fuel acc)))
+          (edges b base end (cdr ref) (fx- n 1) prefix path depth (car res) (cdr res))))))
+
+  (def- node ((b str) (base i64) (end i64) (p i64) (prefix str) (path any) (depth i64)
+              (fuel i64) (acc (list str))) -> (pair i64 (list str))
+    (require! (not (has path p)) "ancestor cycle")
+    (require! (and (fx> fuel 0) (fx< depth 128)) "trie budget")
+    (let ((r (leb b p end 0 0)))
+      (require! (fx< (car r) (fx- end (cdr r))) "terminal extent")
+      (let ((q (fx+ (cdr r) (car r))))
+        (if (fx> (car r) 0) (terminal b (cdr r) q))
+        (edges b base end (fx+ q 1) (byte b q) prefix (put path p t) (fx+ depth 1) (fx- fuel 1)
+               (if (fx> (car r) 0) (cons (public-name prefix) acc) acc)))))
+
+  (def- nlists ((b str) (p i64) (n i64) (st i64) (size i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc
+      (let* ((name (name-at b st size (u32 b p))) (ty (byte b (fx+ p 4)))
+             (pub (and (fx= (fxand ty 241) 1) (not (fx= (fxand ty 14) 0)))))
+        (nlists b (fx+ p 16) (fx- n 1) st size (if pub (cons (public-name name) acc) acc)))))
+
+  (def- min-command ((k i64)) -> i64
+    (cond ((fx= k 25) 72) ((fx= k 11) 80) ((fx= k 34) 48)
+          ((or (fx= k 2) (fx= k 12) (fx= k 13) (fx= k 24) (fx= k 27) (fx= k 31) (fx= k 32)
+               (fx= k 35) (fx= k 40) (fx= k 50)) 24)
+          ((or (fx= k 14) (fx= k 15) (fx= k 28) (fx= k 29) (fx= k 30) (fx= k 36) (fx= k 37)
+               (fx= k 38) (fx= k 41) (fx= k 42) (fx= k 46) (fx= k 51) (fx= k 52)) 16)
+          (t 8)))
+
+  (def- commands ((b str) (p i64) (end i64) (n i64) (sym i64) (trie i64)) -> (pair i64 i64)
+    (if (fx= n 0)
+      (progn (require! (fx= p end) "command span") (cons sym trie))
+      (progn
+        (require! (fx>= (fx- end p) 8) "truncated command")
+        (let* ((cmd (u32 b p)) (k (fxand cmd 2147483647)) (size (u32 b (fx+ p 4)))
+               (ref (cond ((fx= k 51) (fx+ p 8)) ((fx= k 34) (fx+ p 40)) (t -1))))
+          (require! (and (fx>= size (min-command k)) (fx= (fxand size 7) 0) (fx<= size (fx- end p))) "cmdsize")
+          (if (fx= k 25) (require! (fx<= (fx* (u32 b (fx+ p 64)) 80) (fx- size 72)) "segment sections"))
+          (if (fx= k 2) (require! (fx< sym 0) "duplicate symtab"))
+          (let ((present (and (fx>= ref 0) (or (fx= k 51) (fx> (u32 b ref) 0) (fx> (u32 b (fx+ ref 4)) 0)))))
+            (if present (require! (fx< trie 0) "duplicate trie"))
+            (commands b (fx+ p size) end (fx- n 1) (if (fx= k 2) p sym) (if present ref trie)))))))
+
+  (def- macho ((b str)) -> (list str)
+    (require! (and (fx>= (len b) 32) (or (fx= (u32 b 12) 2) (fx= (u32 b 12) 6))
+                   (fx<= (u32 b 20) (fx- (len b) 32))) "Mach-O header")
+    (let* ((end (fx+ 32 (u32 b 20))) (r (commands b 32 end (u32 b 16) -1 -1)) (sym (car r)) (trie (cdr r))
+           (names (if (fx< sym 0) nil
+                    (let ((p (u32 b (fx+ sym 8))) (n (u32 b (fx+ sym 12))) (st (u32 b (fx+ sym 16))) (size (u32 b (fx+ sym 20))))
+                      (require! (and (fx>= p end) (fx<= (fx* n 16) (fx- (len b) p))
+                                     (fx>= st end) (fx<= size (fx- (len b) st))) "symtab bounds")
+                      (nlists b p n st size nil)))))
+      (if (fx< trie 0)
+        (progn (require! (and (fx= (u32 b 12) 2) (fx>= sym 0)) "missing trie") names)
+        (let ((p (u32 b trie)) (size (u32 b (fx+ trie 4))))
+          (require! (and (fx>= p end) (fx> size 0) (fx<= size (fx- (len b) p))) "trie extent")
+          (cdr (node b p (fx+ p size) p "" (map) 0 65536 names))))))
+
+  (def exports ((b str)) -> (list str)
+    (require! (fx>= (len b) 4) "short header")
+    (cond ((fx= (u32 b 0) 1179403647) (elf b))
+          ((fx= (u32 b 0) 4277009103) (macho b))
+          (t (error "binary audit: magic")))))

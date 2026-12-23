@@ -208,6 +208,11 @@ _Static_assert(sizeof(RtLtTbktState)==4272 && T(tbkt_mask,0) && T(tbkt_gid_max,1
 #undef K
 #undef O
 
+#ifndef ALIEN_ML_HAVE_C9E_LEAVES
+#error "rt_cublaslt.h requires ALIEN_ML_HAVE_C9E_LEAVES"
+#endif
+extern int64_t c9e_lt_eligible(int64_t, int64_t, int64_t, int64_t);
+extern int64_t c9e_lt_token(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t, int64_t);
 #ifndef ALIEN_ML_HAVE_W8A_CUBLAS_LEAVES
 #error "ext/ml/rt_cublaslt.h requires Wave 8A freestanding Alien-S leaves (-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES and rt_w8a_cublas_leaves_{a,b,c}.o)"
 #endif
@@ -219,6 +224,7 @@ _Static_assert(sizeof(RtLtTbktState)==4272 && T(tbkt_mask,0) && T(tbkt_gid_max,1
 #define RT_LT_PLAIN_CACHE_SIZE 512
 #define RT_LT_GRAPH_RESERVES 4
 #define RT_LT_WORKSPACE_BYTES (32 * 1024 * 1024)
+_Static_assert(CUBLAS_STATUS_SUCCESS == 0 && RT_LT_WORKSPACE_BYTES == 33554432, "C9E algorithm limits");
 #define RT_LT_TUNE_MIN_FMA (UINT64_C(128) * 1024 * 1024)
 /* Raise tuning ceilings to 4T FMA so Blackwell-scale GEMMs like [8192,28672,8192] (1.92T) are tuned. */
 #define RT_LT_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
@@ -872,9 +878,9 @@ static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
     const char *nl = getenv("ALIEN_ML_NO_CUBLASLT_GEMM");
     int64_t pol = 0;
     for (int v13 = 0; v13 < 2; ++v13) {
-        pol = w8a_lt_init_policy((const uint8_t *)(am ? am : ""), am ? (int64_t)strlen(am) : 0,
-                                 (const uint8_t *)(ml ? ml : ""), ml ? (int64_t)strlen(ml) : 0,
-                                 (const uint8_t *)(nl ? nl : ""), nl ? (int64_t)strlen(nl) : 0, v13);
+        pol = w8a_lt_init_policy((const uint8_t *)(am ? am : ""), am ? (int64_t)strnlen(am, 2) : 0,
+                                 (const uint8_t *)(ml ? ml : ""), ml ? (int64_t)strnlen(ml, 1) : 0,
+                                 (const uint8_t *)(nl ? nl : ""), nl ? (int64_t)strnlen(nl, 2) : 0, v13);
         if ((pol & 15) == 0 || v13 || !rt_cublas_driver_supports_v13(st)) break;
     }
     int mode = (int)(pol & 15);
@@ -997,6 +1003,14 @@ static cublasStatus_t rt_lt_matmul_raw_ex(RtState *st, const RtLtStreamBufs *buf
                       out, e->out, algo, (void *)(uintptr_t)bufs->workspace, workspace_size, st->cu.stream);
 }
 
+static bool rt_lt_check_algo(struct RtCublasLt *lt, const RtLtEntry *e, const RtLtAlgo *algo, size_t cap, size_t *ws) {
+    RtLtHeuristic res = {0};
+    cublasStatus_t status = lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, algo, &res);
+    if (!c9e_lt_eligible(status, res.state, res.workspace_size, cap)) return false;
+    *ws = res.workspace_size;
+    return true;
+}
+
 /* CR11-W8: true for the bf16 / f16 keys whose heuristics may use every split-K reduction scheme. */
 static bool rt_lt_key_16bit(RtLtKey key) { return key.dtype == DT_BF16 || key.dtype == DT_F16; }
 
@@ -1021,12 +1035,8 @@ static bool rt_lt_fp32_reduce(struct RtCublasLt *lt, const RtLtEntry *e, RtLtHeu
             if (splits < 2 || lt->algo_cfg_set(&algo, RT_LT_ALGO_SPLITK_NUM, &splits, sizeof(splits)) !=
                                   CUBLAS_STATUS_SUCCESS) return false;
         }
-        RtLtHeuristic res;
-        memset(&res, 0, sizeof(res));
-        if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &algo, &res) ==
-                CUBLAS_STATUS_SUCCESS && res.state == CUBLAS_STATUS_SUCCESS && res.workspace_size <= RT_LT_WORKSPACE_BYTES) {
+        if (rt_lt_check_algo(lt, e, &algo, RT_LT_WORKSPACE_BYTES, &h->workspace_size)) {
             h->algo = algo;
-            h->workspace_size = res.workspace_size;
             return true;
         }
     }
@@ -1376,10 +1386,7 @@ static void rt_lt_algo_sweep(RtState *st, const RtLtStreamBufs *bufs, const RtLt
             bool cfg_ok = true;
             for (int ci = 0; cfg_ok && ci < 5; ++ci)
                 cfg_ok = lt->algo_cfg_set(&cfg, ca[ci], &cv[ci], sizeof(uint32_t)) == CUBLAS_STATUS_SUCCESS;
-            if (!cfg_ok || lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &cfg, &chk) !=
-                               CUBLAS_STATUS_SUCCESS ||
-                chk.state != CUBLAS_STATUS_SUCCESS || chk.workspace_size > available)
-                continue;
+            if (!cfg_ok || !rt_lt_check_algo(lt, e, &cfg, available, &chk.workspace_size)) continue;
             chk.algo = cfg;
             float ms = rt_lt_measure(st, bufs, e, a, b, c_in, out, &chk, best_ms * RT_LT_SELECT_PRUNE_RATIO,
                                      explore_deadline);
@@ -1761,7 +1768,7 @@ static RtLtEntry *rt_lt_plain_lookup(struct RtCublasLt *lt, RtLtKey key, RtLtEnt
 static RtLtEpilogue rt_lt_parse_epilogue_ex(const char *name, int *tf32_out) {
     *tf32_out = 0;
     if (!name) return (RtLtEpilogue)0;
-    int64_t r = lt_as_parse_epilogue((const uint8_t *)name, (int64_t)strlen(name));
+    int64_t r = lt_as_parse_epilogue((const uint8_t *)name, (int64_t)strnlen(name, 40));
     if (r == 0) return (RtLtEpilogue)0;
     *tf32_out = (int)((r >> 24) & 1);
     return (RtLtEpilogue)(r & 0xFFFFFF);
@@ -2285,13 +2292,7 @@ static inline int rt_lt_m_bucket(int m) {
 
 /* True when algo is valid for e's descriptors within the workspace cap; *ws receives its workspace size. */
 static bool rt_lt_algo_fits(struct RtCublasLt *lt, const RtLtEntry *e, const RtLtAlgo *algo, size_t *ws) {
-    RtLtHeuristic res;
-    memset(&res, 0, sizeof(res));
-    if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, algo, &res) != CUBLAS_STATUS_SUCCESS ||
-        res.state != CUBLAS_STATUS_SUCCESS || res.workspace_size > RT_LT_WORKSPACE_BYTES)
-        return false;
-    *ws = res.workspace_size;
-    return true;
+    return rt_lt_check_algo(lt, e, algo, RT_LT_WORKSPACE_BYTES, ws);
 }
 
 /* The prepared epilogue entry with key's N, K, transposes, dtype, epilogue and B / D layouts whose M bucket
@@ -2341,7 +2342,7 @@ static bool rt_lt_bucket_build(RtState *st, RtLtKey key, RtSlot *bias) {
  * representatives; 0 / false / off (case-insensitive) restores per-shape synchronous heuristic queries. */
 static bool rt_lt_cold_buckets_enabled(void) {
     const char *e = getenv("ALIEN_ML_LT_COLD_BUCKETS");
-    return !(e && lt_as_cold_buckets_off((const uint8_t *)e, (int64_t)strlen(e)) != 0);
+    return !(e && lt_as_cold_buckets_off((const uint8_t *)e, (int64_t)strnlen(e, 16)) != 0);
 }
 
 /* The family slot of key, created (evicting the least recently used slot) when absent. */
@@ -2869,20 +2870,13 @@ static inline uint32_t rt_lt_pack_tok_spans(char **toks, int start, int n, uint8
         sp[i].off = pos;
         sp[i].slen = 0;
         if (!s || !s[0]) continue;
-        size_t p = 0;
-        uint32_t dst = pos;
-        if (s[0] == '-') {
-            if (dst >= (uint32_t)bsz) continue;
-            buf[dst++] = '-';
-            p = 1;
-        }
-        while (s[p] == '0' && (unsigned)(s[p + 1] - '0') <= 9u) ++p;
-        uint32_t lim = pos + 24u;
-        if (lim > (uint32_t)bsz) lim = (uint32_t)bsz;
-        while (s[p] != '\0' && dst < lim) buf[dst++] = (uint8_t)s[p++];
-        if (s[p] != '\0') continue;
-        sp[i].slen = dst - pos;
-        pos = dst;
+        bool minus = *s == '-';
+        s += minus;
+        while (*s == '0' && (unsigned)(s[1] - '0') <= 9u) ++s;
+        int64_t end = c9e_lt_token((const uint8_t *)s, strnlen(s, 25), minus, buf, bsz, pos);
+        if (end < 0) continue;
+        sp[i].slen = (uint32_t)end - pos;
+        pos = (uint32_t)end;
     }
     return pos;
 }
@@ -2891,7 +2885,8 @@ static inline uint32_t rt_lt_pack_tok_spans(char **toks, int start, int n, uint8
 RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                                 char *errcode, char *errbuf, size_t errsz) {
     if (!verb || verb[0] != 'L' || verb[1] != 'T' || verb[2] != '_') return 0;
-    size_t vlen = strlen(verb);
+    size_t vlen = strnlen(verb, 32);
+    if (vlen == 32) return 0;
     uint8_t tbuf[128];
     RtLtTokSpan sp[5];
     int start = 3, nc = 0;

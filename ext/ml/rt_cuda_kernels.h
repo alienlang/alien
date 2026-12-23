@@ -318,6 +318,11 @@ static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
 #endif
 
 #ifdef ALIEN_ML_HAVE_W2D_LEAVES
+#ifndef ALIEN_ML_HAVE_C9E_LEAVES
+#error "rt_cuda_kernels.h requires ALIEN_ML_HAVE_C9E_LEAVES"
+#endif
+extern W8bI c9e_reclaim(W8bI, W8bI, W8bI, W8bI, W8bI, W8bI);
+extern W8bI c9e_stride_route(W8bI, W8bI, W8bI);
 extern int64_t ck_as_align_alloc(int64_t nbytes);
 extern int64_t ck_as_grid_1d(int64_t work, int64_t bx, int64_t capped);
 extern int64_t ck_as_dl_ref_step(uint8_t *tbl, int64_t tbl_len, int64_t handle, int64_t is_inc);
@@ -1344,6 +1349,16 @@ static void rt_ck_free_deferred_ws(RtState *st, bool dev_free_ok) {
     st->cu.restore_quarantine_slot = NULL;
 }
 
+static size_t rt_cu_pool_drain(RtState *st, bool trim, int64_t count, bool release) {
+    int64_t io[3] = {trim, count, 0}, n;
+    CUdeviceptr chunk[256];
+    while ((n = w8b_ck_pool_drain_commit((W8bW)st->cu_pool, sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
+                                        (W8bW)chunk, sizeof(chunk), (W8bW)io, sizeof(io))) > 0)
+        if (release)
+            for (int64_t i = 0; i < n; ++i) (void)st->cu.cuMemFree_v2(chunk[i]);
+    return (size_t)io[2];
+}
+
 static void rt_cuda_shutdown(RtState *st) {
     if (!st) return;
     if (!st->cu.loaded && !st->cu.dl_handle) return;
@@ -1443,13 +1458,7 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cuda_destroy_event_safe(st, &st->dlpack_pool_ev);
         st->dlpack_pool_ev_pending = false;
         dev_free_ok = !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuMemFree_v2 != NULL;
-        int64_t pio[3] = {0, 0, 0};
-        CUdeviceptr pchunk[256];
-        int64_t npp;
-        while ((npp = w8b_ck_pool_drain_commit((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool),
-                                               (W8bW)&st->cu_pool_len, 60, (W8bW)pchunk, (W8bI)sizeof(pchunk),
-                                               (W8bW)pio, (W8bI)sizeof(pio))) > 0)
-            if (dev_free_ok) for (int64_t i = 0; i < npp; ++i) (void)st->cu.cuMemFree_v2(pchunk[i]);
+        rt_cu_pool_drain(st, false, 0, dev_free_ok);
         rt_ck_free_deferred_ws(st, dev_free_ok);
         rt_cuda_destroy_stream_safe(st, &st->cu.stream);
         if (st->cu.ctx) {
@@ -1593,12 +1602,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
          * not just the selected one: drain all of them before cuMemFree (CR11-W5: and join any
          * pending async replay and the selected caller stream). */
         if (!rt_cu_pool_join(st)) return false;
-        int64_t dio[3] = {0, 1, 0};
-        CUdeviceptr chunk[256];
-        int64_t np;
-        while ((np = w8b_ck_pool_drain_commit((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
-                                              (W8bW)chunk, (W8bI)sizeof(chunk), (W8bW)dio, (W8bI)sizeof(dio))) > 0)
-            for (int64_t i = 0; i < np; ++i) (void)st->cu.cuMemFree_v2(chunk[i]);
+        rt_cu_pool_drain(st, false, 1, true);
         if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
     }
     st->last_alloc_free_epoch = 0;
@@ -1614,8 +1618,8 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
  * (pool blocks may back captured work), during PLAN_RUN's pre-capture warm-up reservation, or once
  * the session is poisoned (in-flight work may still touch them; the context release reclaims). */
 static bool rt_cu_pool_reclaimable(const RtState *st) {
-    return st->is_cuda && st->cu.loaded && st->cu.cuMemFree_v2 && !st->cu.is_capturing && !st->poisoned &&
-           st->plan_pool_limit == 0;
+    return c9e_reclaim(st->is_cuda, st->cu.loaded, !!st->cu.cuMemFree_v2, st->cu.is_capturing,
+                       st->poisoned, st->plan_pool_limit);
 }
 
 /* CR11-W5: frees idle cu_pool blocks, oldest free first, until at most target_bytes stay cached.
@@ -1631,13 +1635,7 @@ static size_t rt_cu_pool_trim_bytes(RtState *st, size_t target_bytes, bool *ok) 
     }
     int64_t evict = ck_as_pool_prepare_trim((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool),
                                             (W8bI)st->cu_pool_len, (W8bI)st->cu_pool_bytes, (W8bI)target_bytes);
-    int64_t tio[3] = {1, evict, 0};
-    CUdeviceptr chunk[256];
-    int64_t np;
-    while ((np = w8b_ck_pool_drain_commit((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
-                                          (W8bW)chunk, (W8bI)sizeof(chunk), (W8bW)tio, (W8bI)sizeof(tio))) > 0)
-        for (int64_t i = 0; i < np; ++i) (void)st->cu.cuMemFree_v2(chunk[i]);
-    return (size_t)tio[2];
+    return rt_cu_pool_drain(st, true, evict, true);
 }
 
 /* CR11-W5: brings idle cu_pool bytes back under the cap, with hysteresis (down to 3/4 of it) so a
@@ -2822,7 +2820,7 @@ static bool rt_cuda_vec_exec(RtState *st, int kind, const char *op, int32_t mode
     int64_t vio[8] = {kind, mode, swap, rows, cols, fl, 0, 0};
     CkVecOpPlan vp;
     const uint8_t *op_b = (const uint8_t *)(op ? op : "");
-    int64_t op_l = op ? (int64_t)strlen(op) : 0;
+    int64_t op_l = op ? (int64_t)strnlen(op, 32) : 0;
     if (w8b_ck_strided_vec_prep(2, (const uint8_t *)a, a ? (int64_t)sizeof(*a) : 0,
                                 (const uint8_t *)b, b ? (int64_t)sizeof(*b) : 0,
                                 NULL, 0, (uint8_t *)&vp, (int64_t)sizeof(vp),
@@ -2894,30 +2892,22 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
     CkStridedPlan sp;
     if (!rt_cuda_plan_strided_common(st, 1, src, dst, rank, in_off, shape, in_st, 0, out_off, out_st, &sp, errcode, errbuf, errsz))
         return false;
-    if (sp.iter_n == 0) return true;
-    if (sp.fast_path == 1 && st->cu.cuMemcpyDtoDAsync_v2) {
+    int64_t route = c9e_stride_route(sp.iter_n, sp.fast_path, !!st->cu.cuMemcpyDtoDAsync_v2);
+    if (route <= 0) return route == 0;
+    if (route == 1) {
         CUresult cr = st->cu.cuMemcpyDtoDAsync_v2(
             dst->dev_ptr + (CUdeviceptr)((size_t)out_off * 4u),
             src->dev_ptr + (CUdeviceptr)((size_t)in_off * 4u), (size_t)sp.inner * 4u, st->cu.stream);
         return cr == CUDA_SUCCESS ? true : CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 D2D failed: %d", cr);
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
-    uint64_t u_outer = (uint64_t)sp.outer_rows, u_inner = (uint64_t)sp.inner;
-    int32_t rk32 = (int32_t)sp.out_rank;
-    CUdeviceptr in_p = src->dev_ptr, out_p = dst->dev_ptr;
-    CUresult r;
-    if (sp.fast_path == 2) {
-        uint32_t u_outer32 = (uint32_t)sp.outer_rows;
-        void *params[12] = { &in_p, &out_p, &u_outer32, &u_inner, &in_off, &out_off, &rk32,
-                             sp.d32, sp.mult32, sp.sh2_32, sp.ist, sp.ost };
-        r = st->cu.cuLaunchKernel(st->cu.fn_vec_copy_row_strided_u32_f32, (unsigned int)sp.gx, 1u, 1u,
-                                  32u, 8u, 1u, 0, st->cu.stream, params, NULL);
-    } else {
-        void *params[10] = { &in_p, &out_p, &u_outer, &u_inner, &in_off, &out_off, &rk32,
-                             sp.dims, sp.ist, sp.ost };
-        r = st->cu.cuLaunchKernel(st->cu.fn_vec_copy_row_strided_f32, (unsigned int)sp.gx, 1u, 1u,
-                                  32u, 8u, 1u, 0, st->cu.stream, params, NULL);
-    }
+    bool fast = route == 2;
+    uint32_t outer32 = (uint32_t)sp.outer_rows, rk = (uint32_t)sp.out_rank;
+    CUfunction fn = fast ? st->cu.fn_vec_copy_row_strided_u32_f32 : st->cu.fn_vec_copy_row_strided_f32;
+    void *params[] = { &src->dev_ptr, &dst->dev_ptr, fast ? (void *)&outer32 : &sp.outer_rows, &sp.inner,
+                       &in_off, &out_off, &rk, fast ? (void *)sp.d32 : sp.dims, fast ? (void *)sp.mult32 : sp.ist,
+                       fast ? (void *)sp.sh2_32 : sp.ost, sp.ist, sp.ost };
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)sp.gx, 1u, 1u, 32u, 8u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) return CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 launch failed: %d", r);
     st->cuda_launches++;
     return true;
