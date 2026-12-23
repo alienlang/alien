@@ -3,6 +3,10 @@
 
 #include "rt_common.h"
 
+#ifndef ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES
+#error "ext/ml/rt_cpu_fused_ops.h requires -DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES + rt_w7_cpufused_*_leaves.o"
+#endif
+
 /* -------------------------------------------------------------------------
  * CPU Fused Operators (CR1-W3):
  *   1. GEMM_EPI       : C = act(A @ B (+ bias broadcast) (+ residual))
@@ -13,6 +17,9 @@
  *                       deterministic fixed-block reduction for dw/db.
  *   4. EW_CHAIN       : single-pass L1-blocked f32 unary/binary-with-scalar
  *                       elementwise chain fusion (up to 16 ops).
+ * All pure-integer parsing, validation, workspace sizing, quantized repacking,
+ * partitioning, block-table/KV verification, and speculative FSM logic live in
+ * freestanding Typed Alien-S (ext/ml/kernels/rt_w7_cpufused_*_leaves.aln).
  * ------------------------------------------------------------------------- */
 
 typedef enum {
@@ -25,16 +32,244 @@ typedef enum {
     RT_EPI_RELU_BWD = 6
 } RtGemmEpiAct;
 
+/* Pinned flat ABI layouts matching rt_w7_cpufused_{core,wpack,llama}_leaves.aln. */
+typedef struct {
+    int64_t flags, a_dt, b_dt, bias_dt, res_dt, a_n, b_n, bias_n, res_n;
+    int64_t m, n, k, min_work_pool, nsplit_max_m, nsplit_aspect, n_unit_f32, pool_max_t, pad0;
+} W7GemmEpiReq;
+typedef struct { int64_t err_id, act, mk, kn, mn, need_zero, mode, max_t, n_unit; } W7GemmEpiPlan;
+typedef struct { int64_t err_id, md, max_t; } W7LnFwdPlan;
+typedef struct { int64_t err_id, md, total, n_blks, blk_bytes, wide_dims, max_t; } W7LnBwdPlan;
+typedef struct {
+    int64_t flags, esz, rank, in_numel, in_off, out_numel, out_off;
+    int64_t sh0, sh1, sh2, is0, is1, is2, os0, os1, os2, pool_nt;
+} W7StridedReq;
+typedef struct { int64_t d0, d1, d2, s0, s1, s2, nt; } W7StridedPlan;
+typedef struct {
+    int64_t ka, ngrp, bytes, off_asum, off_gsum, off_azero, off_as8, qt, gt, chunk, units;
+} W7WpqGemmPlan;
+typedef struct {
+    int64_t nl, d, ff, nh, nk, hd, v, n_pos, width, bs;
+    int64_t kw, vd, dd, kwd, ffd, np_hd, eps_u32, sc_u32;
+} W7LvGeom;
+typedef struct { int64_t nt, sz_md, sz_mk, sz_mf, sz_lg, sz_as, sz_af, tot; } W7LvWsPlan;
+typedef struct { int64_t uq, uk, qkv_tot, uff, ulm, use_dyn, ch_qkv, ch_o, ch_mlp, ch_lm; } W7LvSched;
+typedef struct {
+    int64_t nl, d, ff, nh, nk, hd, v, kw, vd, dd, kwd, ffd, dn_hd, tn_hd;
+    int64_t d_mode, d_npos, d_bs, t_npos, t_bs;
+    int64_t pending0, base_pos, d_base, d_plen, t_base, t_plen, d_w, t_w, n_eos;
+    int64_t te_u32, tsc_u32, de_u32, dsc_u32, t_end, d_end;
+} W7LsGeom;
+typedef struct {
+    int64_t d, kw, ff, v, hd, k_draft, t_plen, d_plen, d_mode;
+    int64_t max_new, pool_nt, sz_ds_raw, sz_ts_raw, max_slot_bytes;
+} W7LsWsReq;
+typedef struct {
+    int64_t max_m, nt, need_ubuf, sz_md, sz_mk, sz_mf, sz_lg, sz_ub;
+    int64_t sz_qad, sz_dad, sz_qaf, sz_daf, sz_as, sz_af, sz_ds, sz_ts, sz_em, tot, scr_tot;
+} W7LsWsPlan;
+typedef struct {
+    int64_t pending0, base_pos, d_base, t_base, k_draft, max_new, t_bs;
+    int64_t n_emit, accepted, drafted, rounds, status, finish_code, d_kv_committed, t_kv_committed;
+    int64_t phase, cur_pos, d_kv_len, t_kv_len, pending, kcur, z_streak, skip, d_feed_len, k_eff, stop0;
+} W7LsState;
+
+#define W7_PIN_F(S, f, idx) (offsetof(S, f) == (size_t)(idx) * 8u)
+_Static_assert(sizeof(W7GemmEpiReq) == 144 &&
+               W7_PIN_F(W7GemmEpiReq, flags, 0) && W7_PIN_F(W7GemmEpiReq, a_dt, 1) &&
+               W7_PIN_F(W7GemmEpiReq, b_dt, 2) && W7_PIN_F(W7GemmEpiReq, bias_dt, 3) &&
+               W7_PIN_F(W7GemmEpiReq, res_dt, 4) && W7_PIN_F(W7GemmEpiReq, a_n, 5) &&
+               W7_PIN_F(W7GemmEpiReq, b_n, 6) && W7_PIN_F(W7GemmEpiReq, bias_n, 7) &&
+               W7_PIN_F(W7GemmEpiReq, res_n, 8) && W7_PIN_F(W7GemmEpiReq, m, 9) &&
+               W7_PIN_F(W7GemmEpiReq, n, 10) && W7_PIN_F(W7GemmEpiReq, k, 11) &&
+               W7_PIN_F(W7GemmEpiReq, min_work_pool, 12) && W7_PIN_F(W7GemmEpiReq, nsplit_max_m, 13) &&
+               W7_PIN_F(W7GemmEpiReq, nsplit_aspect, 14) && W7_PIN_F(W7GemmEpiReq, n_unit_f32, 15) &&
+               W7_PIN_F(W7GemmEpiReq, pool_max_t, 16) && W7_PIN_F(W7GemmEpiReq, pad0, 17),
+               "W7GemmEpiReq layout");
+_Static_assert(sizeof(W7GemmEpiPlan) == 72 &&
+               W7_PIN_F(W7GemmEpiPlan, err_id, 0) && W7_PIN_F(W7GemmEpiPlan, act, 1) &&
+               W7_PIN_F(W7GemmEpiPlan, mk, 2) && W7_PIN_F(W7GemmEpiPlan, kn, 3) &&
+               W7_PIN_F(W7GemmEpiPlan, mn, 4) && W7_PIN_F(W7GemmEpiPlan, need_zero, 5) &&
+               W7_PIN_F(W7GemmEpiPlan, mode, 6) && W7_PIN_F(W7GemmEpiPlan, max_t, 7) &&
+               W7_PIN_F(W7GemmEpiPlan, n_unit, 8), "W7GemmEpiPlan layout");
+_Static_assert(sizeof(W7LnFwdPlan) == 24 &&
+               W7_PIN_F(W7LnFwdPlan, err_id, 0) && W7_PIN_F(W7LnFwdPlan, md, 1) &&
+               W7_PIN_F(W7LnFwdPlan, max_t, 2) &&
+               sizeof(W7LnBwdPlan) == 56 &&
+               W7_PIN_F(W7LnBwdPlan, err_id, 0) && W7_PIN_F(W7LnBwdPlan, md, 1) &&
+               W7_PIN_F(W7LnBwdPlan, total, 2) && W7_PIN_F(W7LnBwdPlan, n_blks, 3) &&
+               W7_PIN_F(W7LnBwdPlan, blk_bytes, 4) && W7_PIN_F(W7LnBwdPlan, wide_dims, 5) &&
+               W7_PIN_F(W7LnBwdPlan, max_t, 6), "W7Ln layout");
+_Static_assert(sizeof(W7StridedReq) == 136 &&
+               W7_PIN_F(W7StridedReq, flags, 0) && W7_PIN_F(W7StridedReq, esz, 1) &&
+               W7_PIN_F(W7StridedReq, rank, 2) && W7_PIN_F(W7StridedReq, in_numel, 3) &&
+               W7_PIN_F(W7StridedReq, in_off, 4) && W7_PIN_F(W7StridedReq, out_numel, 5) &&
+               W7_PIN_F(W7StridedReq, out_off, 6) && W7_PIN_F(W7StridedReq, sh0, 7) &&
+               W7_PIN_F(W7StridedReq, sh1, 8) && W7_PIN_F(W7StridedReq, sh2, 9) &&
+               W7_PIN_F(W7StridedReq, is0, 10) && W7_PIN_F(W7StridedReq, is1, 11) &&
+               W7_PIN_F(W7StridedReq, is2, 12) && W7_PIN_F(W7StridedReq, os0, 13) &&
+               W7_PIN_F(W7StridedReq, os1, 14) && W7_PIN_F(W7StridedReq, os2, 15) &&
+               W7_PIN_F(W7StridedReq, pool_nt, 16) &&
+               sizeof(W7StridedPlan) == 56 &&
+               W7_PIN_F(W7StridedPlan, d0, 0) && W7_PIN_F(W7StridedPlan, d1, 1) &&
+               W7_PIN_F(W7StridedPlan, d2, 2) && W7_PIN_F(W7StridedPlan, s0, 3) &&
+               W7_PIN_F(W7StridedPlan, s1, 4) && W7_PIN_F(W7StridedPlan, s2, 5) &&
+               W7_PIN_F(W7StridedPlan, nt, 6), "W7Strided layout");
+_Static_assert(sizeof(W7WpqGemmPlan) == 88 &&
+               W7_PIN_F(W7WpqGemmPlan, ka, 0) && W7_PIN_F(W7WpqGemmPlan, ngrp, 1) &&
+               W7_PIN_F(W7WpqGemmPlan, bytes, 2) && W7_PIN_F(W7WpqGemmPlan, off_asum, 3) &&
+               W7_PIN_F(W7WpqGemmPlan, off_gsum, 4) && W7_PIN_F(W7WpqGemmPlan, off_azero, 5) &&
+               W7_PIN_F(W7WpqGemmPlan, off_as8, 6) && W7_PIN_F(W7WpqGemmPlan, qt, 7) &&
+               W7_PIN_F(W7WpqGemmPlan, gt, 8) && W7_PIN_F(W7WpqGemmPlan, chunk, 9) &&
+               W7_PIN_F(W7WpqGemmPlan, units, 10), "W7WpqGemmPlan layout");
+_Static_assert(sizeof(W7LvGeom) == 144 &&
+               W7_PIN_F(W7LvGeom, nl, 0) && W7_PIN_F(W7LvGeom, d, 1) &&
+               W7_PIN_F(W7LvGeom, ff, 2) && W7_PIN_F(W7LvGeom, nh, 3) &&
+               W7_PIN_F(W7LvGeom, nk, 4) && W7_PIN_F(W7LvGeom, hd, 5) &&
+               W7_PIN_F(W7LvGeom, v, 6) && W7_PIN_F(W7LvGeom, n_pos, 7) &&
+               W7_PIN_F(W7LvGeom, width, 8) && W7_PIN_F(W7LvGeom, bs, 9) &&
+               W7_PIN_F(W7LvGeom, kw, 10) && W7_PIN_F(W7LvGeom, vd, 11) &&
+               W7_PIN_F(W7LvGeom, dd, 12) && W7_PIN_F(W7LvGeom, kwd, 13) &&
+               W7_PIN_F(W7LvGeom, ffd, 14) && W7_PIN_F(W7LvGeom, np_hd, 15) &&
+               W7_PIN_F(W7LvGeom, eps_u32, 16) && W7_PIN_F(W7LvGeom, sc_u32, 17), "W7LvGeom layout");
+_Static_assert(sizeof(W7LvWsPlan) == 64 &&
+               W7_PIN_F(W7LvWsPlan, nt, 0) && W7_PIN_F(W7LvWsPlan, sz_md, 1) &&
+               W7_PIN_F(W7LvWsPlan, sz_mk, 2) && W7_PIN_F(W7LvWsPlan, sz_mf, 3) &&
+               W7_PIN_F(W7LvWsPlan, sz_lg, 4) && W7_PIN_F(W7LvWsPlan, sz_as, 5) &&
+               W7_PIN_F(W7LvWsPlan, sz_af, 6) && W7_PIN_F(W7LvWsPlan, tot, 7) &&
+               sizeof(W7LvSched) == 80 &&
+               W7_PIN_F(W7LvSched, uq, 0) && W7_PIN_F(W7LvSched, uk, 1) &&
+               W7_PIN_F(W7LvSched, qkv_tot, 2) && W7_PIN_F(W7LvSched, uff, 3) &&
+               W7_PIN_F(W7LvSched, ulm, 4) && W7_PIN_F(W7LvSched, use_dyn, 5) &&
+               W7_PIN_F(W7LvSched, ch_qkv, 6) && W7_PIN_F(W7LvSched, ch_o, 7) &&
+               W7_PIN_F(W7LvSched, ch_mlp, 8) && W7_PIN_F(W7LvSched, ch_lm, 9), "W7LvWs/Sched layout");
+_Static_assert(sizeof(W7LsGeom) == 272 &&
+               W7_PIN_F(W7LsGeom, nl, 0) && W7_PIN_F(W7LsGeom, d, 1) &&
+               W7_PIN_F(W7LsGeom, ff, 2) && W7_PIN_F(W7LsGeom, nh, 3) &&
+               W7_PIN_F(W7LsGeom, nk, 4) && W7_PIN_F(W7LsGeom, hd, 5) &&
+               W7_PIN_F(W7LsGeom, v, 6) && W7_PIN_F(W7LsGeom, kw, 7) &&
+               W7_PIN_F(W7LsGeom, vd, 8) && W7_PIN_F(W7LsGeom, dd, 9) &&
+               W7_PIN_F(W7LsGeom, kwd, 10) && W7_PIN_F(W7LsGeom, ffd, 11) &&
+               W7_PIN_F(W7LsGeom, dn_hd, 12) && W7_PIN_F(W7LsGeom, tn_hd, 13) &&
+               W7_PIN_F(W7LsGeom, d_mode, 14) && W7_PIN_F(W7LsGeom, d_npos, 15) &&
+               W7_PIN_F(W7LsGeom, d_bs, 16) && W7_PIN_F(W7LsGeom, t_npos, 17) &&
+               W7_PIN_F(W7LsGeom, t_bs, 18) && W7_PIN_F(W7LsGeom, pending0, 19) &&
+               W7_PIN_F(W7LsGeom, base_pos, 20) && W7_PIN_F(W7LsGeom, d_base, 21) &&
+               W7_PIN_F(W7LsGeom, d_plen, 22) && W7_PIN_F(W7LsGeom, t_base, 23) &&
+               W7_PIN_F(W7LsGeom, t_plen, 24) && W7_PIN_F(W7LsGeom, d_w, 25) &&
+               W7_PIN_F(W7LsGeom, t_w, 26) && W7_PIN_F(W7LsGeom, n_eos, 27) &&
+               W7_PIN_F(W7LsGeom, te_u32, 28) && W7_PIN_F(W7LsGeom, tsc_u32, 29) &&
+               W7_PIN_F(W7LsGeom, de_u32, 30) && W7_PIN_F(W7LsGeom, dsc_u32, 31) &&
+               W7_PIN_F(W7LsGeom, t_end, 32) && W7_PIN_F(W7LsGeom, d_end, 33), "W7LsGeom layout");
+_Static_assert(sizeof(W7LsWsReq) == 112 &&
+               W7_PIN_F(W7LsWsReq, d, 0) && W7_PIN_F(W7LsWsReq, kw, 1) &&
+               W7_PIN_F(W7LsWsReq, ff, 2) && W7_PIN_F(W7LsWsReq, v, 3) &&
+               W7_PIN_F(W7LsWsReq, hd, 4) && W7_PIN_F(W7LsWsReq, k_draft, 5) &&
+               W7_PIN_F(W7LsWsReq, t_plen, 6) && W7_PIN_F(W7LsWsReq, d_plen, 7) &&
+               W7_PIN_F(W7LsWsReq, d_mode, 8) && W7_PIN_F(W7LsWsReq, max_new, 9) &&
+               W7_PIN_F(W7LsWsReq, pool_nt, 10) && W7_PIN_F(W7LsWsReq, sz_ds_raw, 11) &&
+               W7_PIN_F(W7LsWsReq, sz_ts_raw, 12) && W7_PIN_F(W7LsWsReq, max_slot_bytes, 13),
+               "W7LsWsReq layout");
+_Static_assert(sizeof(W7LsWsPlan) == 152 &&
+               W7_PIN_F(W7LsWsPlan, max_m, 0) && W7_PIN_F(W7LsWsPlan, nt, 1) &&
+               W7_PIN_F(W7LsWsPlan, need_ubuf, 2) && W7_PIN_F(W7LsWsPlan, sz_md, 3) &&
+               W7_PIN_F(W7LsWsPlan, sz_mk, 4) && W7_PIN_F(W7LsWsPlan, sz_mf, 5) &&
+               W7_PIN_F(W7LsWsPlan, sz_lg, 6) && W7_PIN_F(W7LsWsPlan, sz_ub, 7) &&
+               W7_PIN_F(W7LsWsPlan, sz_qad, 8) && W7_PIN_F(W7LsWsPlan, sz_dad, 9) &&
+               W7_PIN_F(W7LsWsPlan, sz_qaf, 10) && W7_PIN_F(W7LsWsPlan, sz_daf, 11) &&
+               W7_PIN_F(W7LsWsPlan, sz_as, 12) && W7_PIN_F(W7LsWsPlan, sz_af, 13) &&
+               W7_PIN_F(W7LsWsPlan, sz_ds, 14) && W7_PIN_F(W7LsWsPlan, sz_ts, 15) &&
+               W7_PIN_F(W7LsWsPlan, sz_em, 16) && W7_PIN_F(W7LsWsPlan, tot, 17) &&
+               W7_PIN_F(W7LsWsPlan, scr_tot, 18), "W7LsWsPlan layout");
+_Static_assert(sizeof(W7LsState) == 208 &&
+               W7_PIN_F(W7LsState, pending0, 0) && W7_PIN_F(W7LsState, base_pos, 1) &&
+               W7_PIN_F(W7LsState, d_base, 2) && W7_PIN_F(W7LsState, t_base, 3) &&
+               W7_PIN_F(W7LsState, k_draft, 4) && W7_PIN_F(W7LsState, max_new, 5) &&
+               W7_PIN_F(W7LsState, t_bs, 6) && W7_PIN_F(W7LsState, n_emit, 7) &&
+               W7_PIN_F(W7LsState, accepted, 8) && W7_PIN_F(W7LsState, drafted, 9) &&
+               W7_PIN_F(W7LsState, rounds, 10) && W7_PIN_F(W7LsState, status, 11) &&
+               W7_PIN_F(W7LsState, finish_code, 12) && W7_PIN_F(W7LsState, d_kv_committed, 13) &&
+               W7_PIN_F(W7LsState, t_kv_committed, 14) && W7_PIN_F(W7LsState, phase, 15) &&
+               W7_PIN_F(W7LsState, cur_pos, 16) && W7_PIN_F(W7LsState, d_kv_len, 17) &&
+               W7_PIN_F(W7LsState, t_kv_len, 18) && W7_PIN_F(W7LsState, pending, 19) &&
+               W7_PIN_F(W7LsState, kcur, 20) && W7_PIN_F(W7LsState, z_streak, 21) &&
+               W7_PIN_F(W7LsState, skip, 22) && W7_PIN_F(W7LsState, d_feed_len, 23) &&
+               W7_PIN_F(W7LsState, k_eff, 24) && W7_PIN_F(W7LsState, stop0, 25), "W7LsState layout");
+#undef W7_PIN_F
+_Static_assert(RT_EPI_NONE == 0 && RT_EPI_RELU == 1 && RT_EPI_SILU == 2 && RT_EPI_GELU_ERF == 3 &&
+               RT_EPI_GELU_TANH == 4 && RT_EPI_SIGMOID == 5 && RT_EPI_RELU_BWD == 6, "RtGemmEpiAct enums");
+#define RT_LV_ATTN_STACK_CAP 256
+_Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_I64 == 4 && DT_F16 == 7 && DT_U8 == 9 &&
+               RT_POOL_MAX_THREADS == 16 && RT_QD_QK == 32 && RT_QD_NR == 16 &&
+               RT_WPACK_NR == 32 && RT_WPB_NR == 32 && (int64_t)RT_WP_DECODE_BYTES == 262144 &&
+               RT_LV_ATTN_STACK_CAP == 256,
+               "RtDtype, pool, QD, WPACK & LV ABI constants");
+
+extern int64_t w7cf_mul_i64_nonneg(int64_t a, int64_t b, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_partition_units(int64_t n, int64_t unit, int64_t tid, int64_t nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_f32_all_finite(const uint8_t *buf, int64_t buf_len, int64_t n);
+extern int64_t w7cf_parse_gemm_epi_act(const uint8_t *s, int64_t s_len);
+extern int64_t w7cf_gemm_epi_mb_step(int64_t nc);
+extern int64_t w7cf_gemm_epi_pool_bounds(int64_t m, int64_t n, int64_t n_unit, int64_t tid, int64_t nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_gemm_epi(const uint8_t *act_s, int64_t act_len, const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_ln_fwd(int64_t flags, int64_t x_dt, int64_t w_dt, int64_t b_dt, int64_t x_n, int64_t w_n, int64_t b_n, int64_t m, int64_t d, int64_t eps_u32, int64_t pool_max_t, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_ln_bwd(int64_t flags, int64_t dy_dt, int64_t x_dt, int64_t w_dt, int64_t dy_n, int64_t x_n, int64_t w_n, int64_t m, int64_t d, int64_t eps_u32, int64_t pool_max_t, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ew_chain_parse_step(const uint8_t *tok, int64_t tok_len, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_ew_chain(int64_t flags, int64_t in_dt, int64_t in_n, int64_t n_steps, int64_t pool_max_t);
+extern int64_t w7cf_ewp_plan_op(int64_t kind, const uint8_t *op_s, int64_t op_len, int64_t flags, int64_t a_dt, int64_t b_dt, int64_t dst_dt, int64_t a_n, int64_t b_n, int64_t pool_nt);
+extern int64_t w7cf_cpy_concat2_plan(int64_t flags, int64_t a_dt, int64_t b_dt, int64_t a_n, int64_t b_n, int64_t esz, int64_t rows, int64_t a_cols, int64_t b_cols, int64_t pool_nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_cpy_strided_plan(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_pin_parse_proc_stat(const uint8_t *buf, int64_t buf_len, uint8_t *idle_out, int64_t idle_len, int64_t cap);
+extern int64_t w7cf_pin_select_idle(const uint8_t *before_u64, int64_t before_len, const uint8_t *after_u64, int64_t after_len, const uint8_t *allowed_bits, int64_t allowed_len, int64_t cap, int64_t nt, uint8_t *order_out, int64_t order_len);
+extern int64_t w7cf_wpack_parse_fmt(const uint8_t *s, int64_t s_len);
+extern int64_t w7cf_wpack_q8_bytes(int64_t n, int64_t k);
+extern int64_t w7cf_wpack_q4_bytes(int64_t n, int64_t k);
+extern int64_t w7cf_wpack_q80_bytes(int64_t n, int64_t k);
+extern int64_t w7cf_wpq_panel_range(int64_t ng, int64_t tid, int64_t nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_wpq_pack_q8_range(const uint8_t *qw, int64_t qw_len, uint8_t *dst, int64_t dst_len, int64_t n, int64_t k, int64_t g0, int64_t g1);
+extern int64_t w7cf_wpq_pack_q4_range(const uint8_t *qw, int64_t qw_len, const uint8_t *sc, int64_t sc_len, uint8_t *dst, int64_t dst_len, int64_t n, int64_t k, int64_t g0, int64_t g1);
+extern int64_t w7cf_wpq0_pack_range(const uint8_t *qw, int64_t qw_len, uint8_t *dst, int64_t dst_len, int64_t n, int64_t k, int64_t p0, int64_t p1);
+extern int64_t w7cf_plan_wpq_gemm(int64_t m, int64_t n, int64_t k, int64_t q4, int64_t pool_nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_wpq0_gemm(int64_t m, int64_t n, int64_t k, int64_t pool_nt, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_plan_wpack_qgemm(const uint8_t *mode_s, int64_t mode_len, int64_t flags, int64_t a_dt, int64_t qw_dt, int64_t sc_dt, int64_t a_n, int64_t qw_n, int64_t sc_n, int64_t m, int64_t n, int64_t k, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_lv_bt_ht_cap(int64_t bs, int64_t start_pos, int64_t end_pos_excl);
+extern int64_t w7cf_lv_check_writable_bt(const uint8_t *bt, int64_t bt_len, int64_t bs, int64_t start_pos, int64_t end_pos_excl, int64_t num_blocks, uint8_t *ht, int64_t ht_len);
+extern int64_t w7cf_lv_check_kv_handles(const uint8_t *tkv, int64_t tkv_len, int64_t nl, const uint8_t *dkv, int64_t dkv_len, int64_t has_draft, uint8_t *ht, int64_t ht_len);
+extern int64_t w7cf_lv_validate_geom(const uint8_t *desc_buf, int64_t desc_len, int64_t desc_n, int64_t meta_n, int64_t kv_n, int64_t m, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_lv_validate_meta(const uint8_t *meta_buf, int64_t meta_len, int64_t m, int64_t v, int64_t n_pos, int64_t width, int64_t bs);
+extern int64_t w7cf_lv_plan_workspace(int64_t m, int64_t d, int64_t kw, int64_t ff, int64_t v, int64_t hd, int64_t pool_nt, int64_t max_slot_bytes, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_lv_qkv_subranges(int64_t uq, int64_t uk, int64_t d, int64_t kw, int64_t u0, int64_t u1, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_lv_worker_sched(int64_t d, int64_t kw, int64_t ff, int64_t v, int64_t nt, int64_t is_draft, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_f32_argmax_probe(const uint8_t *logits, int64_t logits_len, int64_t v, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ls_qslot_sizes(int64_t mode, int64_t n, int64_t k, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ls_validate_geom(const uint8_t *pack_buf, int64_t pack_len, int64_t pack_n, const uint8_t *meta_buf, int64_t meta_len, int64_t meta_n, int64_t k_draft, int64_t max_new, int64_t has_avx512, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ls_plan_workspace(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ls_init_state(uint8_t *st, int64_t st_len, const uint8_t *eos_buf, int64_t eos_len, int64_t n_eos, uint8_t *emitted, int64_t em_len, uint8_t *d_feed, int64_t df_len);
+extern int64_t w7cf_ls_next_step(uint8_t *st, int64_t st_len, const uint8_t *t_bt, int64_t bt_len, uint8_t *t_toks, int64_t tk_len, uint8_t *t_poss, int64_t ps_len, uint8_t *t_slots, int64_t sl_len);
+extern int64_t w7cf_ls_fill_target_slots(const uint8_t *st, int64_t st_len, const uint8_t *t_bt, int64_t bt_len, const uint8_t *src_toks, int64_t src_len, int64_t mode, int64_t m, uint8_t *t_toks, int64_t tk_len, uint8_t *t_poss, int64_t ps_len, uint8_t *t_slots, int64_t sl_len);
+extern int64_t w7cf_ls_commit_plain(uint8_t *st, int64_t st_len, int64_t tok, const uint8_t *eos_buf, int64_t eos_len, int64_t n_eos, uint8_t *emitted, int64_t em_len, uint8_t *d_feed, int64_t df_len);
+extern int64_t w7cf_ls_commit_verify(uint8_t *st, int64_t st_len, const uint8_t *target_toks, int64_t tt_len, const uint8_t *props, int64_t pr_len, const uint8_t *eos_buf, int64_t eos_len, int64_t n_eos, int64_t k_opt, uint8_t *emitted, int64_t em_len, uint8_t *d_feed, int64_t df_len);
+
+static inline bool rt_w7c_err(char *errcode, char *errbuf, size_t errsz, int64_t id, const char *op) {
+    static const char *const codes[9] = {
+        "", "ERR_INVALID_ARG", "BAD_OP", "BAD_DTYPE", "ERR_INVALID_ARG",
+        "SHAPE_MISMATCH", "ERR_INVALID_ARG", "ERR_OOM", "ERR_INVALID_ARG"
+    };
+    static const char *const msgs[9] = {
+        "", "is CPU-only", "unknown GEMM_EPI activation", "requires f32 tensors",
+        "relu_bwd requires res and no bias", "shape mismatch", "bad dims or eps",
+        "workspace overflow", "requires 1..16 steps"
+    };
+    int64_t k = (id >= 1 && id <= 8) ? id : 1;
+    return rt_op_errf(errcode, errbuf, errsz, codes[k], "%s %s", op, msgs[k]);
+}
+
 static inline bool rt_parse_gemm_epi_act(const char *s, RtGemmEpiAct *out) {
     if (!s || !out) return false;
-    if (strcmp(s, "none") == 0) { *out = RT_EPI_NONE; return true; }
-    if (strcmp(s, "relu") == 0) { *out = RT_EPI_RELU; return true; }
-    if (strcmp(s, "silu") == 0) { *out = RT_EPI_SILU; return true; }
-    if (strcmp(s, "gelu") == 0 || strcmp(s, "gelu_erf") == 0) { *out = RT_EPI_GELU_ERF; return true; }
-    if (strcmp(s, "gelu_tanh") == 0) { *out = RT_EPI_GELU_TANH; return true; }
-    if (strcmp(s, "sigmoid") == 0) { *out = RT_EPI_SIGMOID; return true; }
-    if (strcmp(s, "relu_bwd") == 0) { *out = RT_EPI_RELU_BWD; return true; }
-    return false;
+    int64_t v = w7cf_parse_gemm_epi_act((const uint8_t *)s, (int64_t)strnlen(s, 16));
+    if (v < 0) return false;
+    *out = (RtGemmEpiAct)v;
+    return true;
 }
 
 /* gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))) with the lane-wise tanh, so
@@ -245,29 +480,17 @@ typedef struct {
 
 static void rt_gemm_epi_gemv_pool_task(void *ctx, int tid, int nthreads) {
     RtGemmEpiPoolCtx *c = (RtGemmEpiPoolCtx *)ctx;
-    const int64_t unit = 16;
-    int64_t units = (c->N + unit - 1) / unit;
-    int64_t base = units / nthreads, rem = units % nthreads;
-    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t n0 = u0 * unit;
-    int64_t n1 = (u0 + base + (tid < rem ? 1 : 0)) * unit;
-    if (n1 > c->N) n1 = c->N;
-    if (n0 >= n1) return;
-    rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
-    rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, 0, 1, n0, n1, c->act);
+    int64_t rng[2];
+    if (!w7cf_partition_units(c->N, 16, tid, nthreads, (uint8_t *)rng, sizeof(rng))) return;
+    rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, rng[0], rng[1]);
+    rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, 0, 1, rng[0], rng[1], c->act);
 }
 
 static void rt_gemm_epi_run_block_tiled(const RtGemmEpiPoolCtx *c,
                                         int64_t m0, int64_t m1,
                                         int64_t n0, int64_t n1) {
-    int64_t nc = n1 - n0;
     /* Keep C strip <= 512 KiB (L2-hot) in multiples of MC=64 rows while amortizing packB. */
-    int64_t mb_step = 256;
-    if (nc > 512) {
-        int64_t rows = (512 * 1024) / (4 * nc);
-        rows = (rows / 64) * 64;
-        mb_step = rows >= 64 ? rows : 64;
-    }
+    int64_t mb_step = w7cf_gemm_epi_mb_step(n1 - n0);
     for (int64_t mb = m0; mb < m1; mb += mb_step) {
         int64_t mb1 = mb + mb_step;
         if (mb1 > m1) mb1 = m1;
@@ -308,26 +531,9 @@ static void rt_gemm_epi2_pool_task(void *ctx, int tid, int nthreads) {
 
 static void rt_gemm_epi_pool_task(void *ctx, int tid, int nthreads) {
     RtGemmEpiPoolCtx *c = (RtGemmEpiPoolCtx *)ctx;
-    int64_t m0 = 0, m1 = c->M, n0 = 0, n1 = c->N;
-    if (c->n_unit > 0) {
-        int64_t units = (c->N + c->n_unit - 1) / c->n_unit;
-        int64_t base = units / nthreads, rem = units % nthreads;
-        int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-        int64_t u1 = u0 + base + (tid < rem ? 1 : 0);
-        n0 = u0 * c->n_unit;
-        n1 = u1 * c->n_unit;
-        if (n1 > c->N) n1 = c->N;
-        if (n0 >= n1) return;
-    } else {
-        int64_t chunk = (c->M + nthreads - 1) / nthreads;
-        if (c->M >= 8 * (int64_t)nthreads) chunk = (chunk + 7) & ~7LL;
-        else if (c->M >= 4 * (int64_t)nthreads) chunk = (chunk + 3) & ~3LL;
-        m0 = (int64_t)tid * chunk;
-        m1 = m0 + chunk;
-        if (m0 >= c->M) return;
-        if (m1 > c->M) m1 = c->M;
-    }
-    rt_gemm_epi_run_block_tiled(c, m0, m1, n0, n1);
+    int64_t b[4];
+    if (!w7cf_gemm_epi_pool_bounds(c->M, c->N, c->n_unit, tid, nthreads, (uint8_t *)b, sizeof(b))) return;
+    rt_gemm_epi_run_block_tiled(c, b[0], b[1], b[2], b[3]);
 }
 
 /* Epilogue operands handed to a packed product's per-column-block hook. */
@@ -383,103 +589,71 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
                            int64_t M, int64_t N, int64_t K,
                            bool trans_a, bool trans_b,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda) ||
-        (bias && bias->is_cuda) || (res && res->is_cuda))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "GEMM_EPI is CPU-only");
-    RtGemmEpiAct act = RT_EPI_NONE;
-    if (!rt_parse_gemm_epi_act(act_str, &act))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown GEMM_EPI activation");
-    if (!a || !b || a->dtype != DT_F32 || b->dtype != DT_F32 ||
-        (bias && bias->dtype != DT_F32) || (res && res->dtype != DT_F32))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "GEMM_EPI requires f32 tensors");
-    if (act == RT_EPI_RELU_BWD && (!res || bias != NULL))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "GEMM_EPI relu_bwd requires res and no bias");
-
-    int64_t mk = 0, kn = 0, mn = 0;
-    if (M < 0 || N < 0 || K < 0 ||
-        __builtin_mul_overflow(M, K, &mk) ||
-        __builtin_mul_overflow(K, N, &kn) ||
-        __builtin_mul_overflow(M, N, &mn) ||
-        a->numel < mk || b->numel < kn ||
-        (bias && bias->numel < N) || (res && res->numel < mn))
-        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "GEMM_EPI shape mismatch");
-
-    bool need_zero = (mn == 0 || K == 0);
-    int slot = rt_alloc_slot_ex(st, DT_F32, mn, need_zero, out_h, errbuf, errsz);
+    bool any_cuda = (a && a->is_cuda) || (b && b->is_cuda) || (bias && bias->is_cuda) || (res && res->is_cuda);
+#if defined(__AVX512F__)
+    int64_t avx_fl = (1LL << 8) | (rt_gemm2_f32_covers(M, N, K, trans_a, trans_b) ? (1LL << 9) : 0);
+#else
+    int64_t avx_fl = 0;
+#endif
+    W7GemmEpiReq req = {
+        (st->is_cuda ? 1LL : 0) | (any_cuda ? 2LL : 0) | (a ? 4LL : 0) | (b ? 8LL : 0) |
+            (bias ? 16LL : 0) | (res ? 32LL : 0) | (trans_a ? 64LL : 0) | (trans_b ? 128LL : 0) | avx_fl,
+        a ? (int64_t)a->dtype : -1, b ? (int64_t)b->dtype : -1,
+        bias ? (int64_t)bias->dtype : -1, res ? (int64_t)res->dtype : -1,
+        a ? a->numel : 0, b ? b->numel : 0, bias ? bias->numel : 0, res ? res->numel : 0,
+        M, N, K, (int64_t)RT_GEMM_POOL_MIN_WORK, RT_GEMM_NSPLIT_MAX_M,
+        RT_GEMM_NSPLIT_ASPECT, rt_gemm_n_unit(DT_F32), RT_POOL_MAX_THREADS, 0
+    };
+    W7GemmEpiPlan pl;
+    int64_t ec = w7cf_plan_gemm_epi((const uint8_t *)(act_str ? act_str : ""),
+                                    act_str ? (int64_t)strnlen(act_str, 16) : 0,
+                                    (const uint8_t *)&req, sizeof(req), (uint8_t *)&pl, sizeof(pl));
+    if (ec != 0) return rt_w7c_err(errcode, errbuf, errsz, ec, "GEMM_EPI");
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.mn, pl.need_zero != 0, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-    RtSlot *out = &st->slots[slot];
-    if (mn == 0) return true;
+    if (pl.mn == 0) return true;
 
-    const float *ap = (const float *)a->host_ptr;
-    const float *bp = (const float *)b->host_ptr;
+    const float *ap = (const float *)a->host_ptr, *bp = (const float *)b->host_ptr;
     const float *biasp = bias ? (const float *)bias->host_ptr : NULL;
     const float *resp = res ? (const float *)res->host_ptr : NULL;
-    float *cp = (float *)out->host_ptr;
-
+    float *cp = (float *)st->slots[slot].host_ptr;
+    RtGemmEpiAct act = (RtGemmEpiAct)pl.act;
     /* The epilogue always runs in-tile: rt_op_ew_unary's activations are lane-wise, so a tile row
      * segment gets exactly the bits a flat pass over the unfused GEMM -> add result would. */
-    if (K == 0) {
+    if (pl.mode == 0) {
         rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, M, 0, N, act);
         return true;
     }
-
-    if (b->numel == kn && rt_gemm_epi_wpack_try(st, b, ap, biasp, resp, cp, M, N, K, trans_a, trans_b, act))
+    if (b->numel == pl.kn && rt_gemm_epi_wpack_try(st, b, ap, biasp, resp, cp, M, N, K, trans_a, trans_b, act))
         return true;
 
-    RtGemmEpiPoolCtx gctx = {
-        ap, bp, biasp, resp, cp, M, N, K, trans_a, trans_b, 0, act
-    };
-
-    if (M == 1) {
+    RtGemmEpiPoolCtx gctx = { ap, bp, biasp, resp, cp, M, N, K, trans_a, trans_b, pl.n_unit, act };
+    if (pl.mode == 1) {
         int max_t = rt_f32_gemv_workers(&st->pool, N, K);
-        if (max_t > 1) {
-            rt_pool_run(&st->pool, max_t, rt_gemm_epi_gemv_pool_task, &gctx);
-        } else {
+        if (max_t > 1) rt_pool_run(&st->pool, max_t, rt_gemm_epi_gemv_pool_task, &gctx);
+        else {
             rt_gemv_f32_nrange(ap, bp, cp, N, K, trans_b, 0, N);
             rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, 1, 0, N, act);
         }
         return true;
     }
-
-    double work = (double)M * (double)N * (double)K;
-    bool small_tb = !trans_a && trans_b && M >= 2 && M <= 8;
-    double min_work = small_tb ? 524288.0 : RT_GEMM_POOL_MIN_WORK;
-    if (work >= min_work) {
 #if defined(__AVX512F__)
-        if (!small_tb && rt_gemm2_f32_covers(M, N, K, trans_a, trans_b)) {
-            int nt = rt_gemm2_threads(st);
-            RtGemmEpi2Ctx e2;
-            e2.epi = &gctx;
-            e2.g = (RtGemm2Ctx){ ap, bp, NULL, cp, M, N, K, trans_a, trans_b, 1, 1, M, N, 1, mk, kn, mn };
-            if (nt > 1) rt_gemm2_grid(M, N, nt, &e2.g);
-            int64_t tasks = (int64_t)e2.g.gm * e2.g.gn;
-            if (tasks > 1) {
-                rt_pool_run(&st->pool, tasks < nt ? (int)tasks : nt, rt_gemm_epi2_pool_task, &e2);
-                return true;
-            }
-            rt_gemm_epi_run_block_tiled(&gctx, 0, M, 0, N);
-            return true;
-        }
-#endif
-        bool skinny = M < RT_GEMM_NSPLIT_MAX_M ||
-                      (double)M * (double)RT_GEMM_NSPLIT_ASPECT <= (double)N;
-        if (skinny) {
-            int64_t unit = rt_gemm_n_unit(DT_F32);
-            int64_t units = (N + unit - 1) / unit;
-            int64_t nt = units < RT_POOL_MAX_THREADS ? units : RT_POOL_MAX_THREADS;
-            if (nt >= 2) {
-                gctx.n_unit = unit;
-                rt_pool_run(&st->pool, (int)nt, rt_gemm_epi_pool_task, &gctx);
-                return true;
-            }
-        }
-        if (M >= 2) {
-            int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
-            rt_pool_run(&st->pool, max_t, rt_gemm_epi_pool_task, &gctx);
-            return true;
-        }
+    if (pl.mode == 2) {
+        int nt = rt_gemm2_threads(st);
+        RtGemmEpi2Ctx e2;
+        e2.epi = &gctx;
+        e2.g = (RtGemm2Ctx){ ap, bp, NULL, cp, M, N, K, trans_a, trans_b, 1, 1, M, N, 1, pl.mk, pl.kn, pl.mn };
+        if (nt > 1) rt_gemm2_grid(M, N, nt, &e2.g);
+        int64_t tasks = (int64_t)e2.g.gm * e2.g.gn;
+        if (tasks > 1) rt_pool_run(&st->pool, tasks < nt ? (int)tasks : nt, rt_gemm_epi2_pool_task, &e2);
+        else rt_gemm_epi_run_block_tiled(&gctx, 0, M, 0, N);
+        return true;
     }
-
+#endif
+    if (pl.mode == 3 || pl.mode == 4) {
+        rt_pool_run(&st->pool, (int)pl.max_t, rt_gemm_epi_pool_task, &gctx);
+        return true;
+    }
     rt_gemm_epi_run_block_tiled(&gctx, 0, M, 0, N);
     return true;
 }
@@ -750,42 +924,31 @@ static void rt_ln_fwd_rows(const RtLnFwdCtx *c, int64_t r0, int64_t r1) {
 
 static void rt_ln_fwd_pool_task(void *ctx, int tid, int nthreads) {
     RtLnFwdCtx *c = (RtLnFwdCtx *)ctx;
-    int64_t base = c->M / nthreads, rem = c->M % nthreads;
-    int64_t r0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t r1 = r0 + base + (tid < rem ? 1 : 0);
-    if (r0 < r1) rt_ln_fwd_rows(c, r0, r1);
+    int64_t rng[2];
+    if (w7cf_partition_units(c->M, 1, tid, nthreads, (uint8_t *)rng, sizeof(rng)))
+        rt_ln_fwd_rows(c, rng[0], rng[1]);
 }
 
 static bool rt_op_layernorm_fwd(RtState *st, const RtSlot *x, const RtSlot *w,
                                 const RtSlot *b, int64_t M, int64_t D, float eps,
                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (x && x->is_cuda) || (w && w->is_cuda) || (b && b->is_cuda))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LAYERNORM_FWD is CPU-only");
-    if (!x || !w || x->dtype != DT_F32 || w->dtype != DT_F32 || (b && b->dtype != DT_F32))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "LAYERNORM_FWD requires f32 tensors");
-    if (M < 0 || D < 1 || !isfinite(eps) || eps < 0.0f)
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad LAYERNORM_FWD dims or eps");
-    int64_t md = 0;
-    if (__builtin_mul_overflow(M, D, &md) || x->numel != md || w->numel != D || (b && b->numel != D))
-        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LAYERNORM_FWD shape mismatch");
-
-    int slot = rt_alloc_slot_ex(st, DT_F32, md, false, out_h, errbuf, errsz);
+    int64_t flags = ((st->is_cuda || (x && x->is_cuda) || (w && w->is_cuda) || (b && b->is_cuda)) ? 1LL : 0) |
+                    (x ? 2LL : 0) | (w ? 4LL : 0) | (b ? 8LL : 0);
+    W7LnFwdPlan pl;
+    int64_t ec = w7cf_plan_ln_fwd(flags, x ? (int64_t)x->dtype : -1, w ? (int64_t)w->dtype : -1,
+                                  b ? (int64_t)b->dtype : -1, x ? x->numel : 0, w ? w->numel : 0,
+                                  b ? b->numel : 0, M, D, (int64_t)rt_f32_bits(eps), RT_POOL_MAX_THREADS,
+                                  (uint8_t *)&pl, sizeof(pl));
+    if (ec != 0) return rt_w7c_err(errcode, errbuf, errsz, ec, "LAYERNORM_FWD");
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.md, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-    if (md == 0) return true;
-
+    if (pl.md == 0) return true;
     RtLnFwdCtx ctx = {
-        (const float *)x->host_ptr,
-        (const float *)w->host_ptr,
-        b ? (const float *)b->host_ptr : NULL,
-        (float *)st->slots[slot].host_ptr,
-        M, D, eps
+        (const float *)x->host_ptr, (const float *)w->host_ptr,
+        b ? (const float *)b->host_ptr : NULL, (float *)st->slots[slot].host_ptr, M, D, eps
     };
-    if (md >= 65536 && M >= 4) {
-        int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
-        rt_pool_run(&st->pool, max_t, rt_ln_fwd_pool_task, &ctx);
-    } else {
-        rt_ln_fwd_rows(&ctx, 0, M);
-    }
+    if (pl.max_t > 1) rt_pool_run(&st->pool, (int)pl.max_t, rt_ln_fwd_pool_task, &ctx);
+    else rt_ln_fwd_rows(&ctx, 0, M);
     return true;
 }
 
@@ -793,6 +956,7 @@ static bool rt_op_layernorm_fwd(RtState *st, const RtSlot *x, const RtSlot *w,
  * packed f32 buffer [M*D + D (+ D)]. Uses fixed 64-row blocks for dw/db partial sums
  * reduced in ascending block order so results are bit-identical for any thread count. */
 #define RT_LN_BWD_BLK_ROWS 64
+_Static_assert(RT_LN_BWD_BLK_ROWS == 64, "RT_LN_BWD_BLK_ROWS leaf cap");
 
 typedef struct {
     const float *dy;
@@ -953,37 +1117,28 @@ static void rt_ln_bwd_block(const RtLnBwdCtx *c, int64_t blk) {
 
 static void rt_ln_bwd_pool_task(void *ctx, int tid, int nthreads) {
     RtLnBwdCtx *c = (RtLnBwdCtx *)ctx;
-    int64_t base = c->n_blks / nthreads, rem = c->n_blks % nthreads;
-    int64_t b0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t b1 = b0 + base + (tid < rem ? 1 : 0);
-    for (int64_t blk = b0; blk < b1; ++blk) rt_ln_bwd_block(c, blk);
+    int64_t rng[2];
+    if (!w7cf_partition_units(c->n_blks, 1, tid, nthreads, (uint8_t *)rng, sizeof(rng))) return;
+    for (int64_t blk = rng[0]; blk < rng[1]; ++blk) rt_ln_bwd_block(c, blk);
 }
 
 static bool rt_op_layernorm_bwd(RtState *st, const RtSlot *dy, const RtSlot *x,
                                 const RtSlot *w, int64_t M, int64_t D, float eps,
                                 bool has_bias, uint64_t *out_h,
                                 char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (dy && dy->is_cuda) || (x && x->is_cuda) || (w && w->is_cuda))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "LAYERNORM_BWD is CPU-only");
-    if (!dy || !x || !w || dy->dtype != DT_F32 || x->dtype != DT_F32 || w->dtype != DT_F32)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "LAYERNORM_BWD requires f32 tensors");
-    if (M < 0 || D < 1 || !isfinite(eps) || eps < 0.0f)
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad LAYERNORM_BWD dims or eps");
+    int64_t flags = ((st->is_cuda || (dy && dy->is_cuda) || (x && x->is_cuda) || (w && w->is_cuda)) ? 1LL : 0) |
+                    (dy ? 2LL : 0) | (x ? 4LL : 0) | (w ? 8LL : 0) | (has_bias ? 16LL : 0);
+    W7LnBwdPlan pl;
+    int64_t ec = w7cf_plan_ln_bwd(flags, dy ? (int64_t)dy->dtype : -1, x ? (int64_t)x->dtype : -1,
+                                  w ? (int64_t)w->dtype : -1, dy ? dy->numel : 0, x ? x->numel : 0,
+                                  w ? w->numel : 0, M, D, (int64_t)rt_f32_bits(eps), RT_POOL_MAX_THREADS,
+                                  (uint8_t *)&pl, sizeof(pl));
+    if (ec != 0) return rt_w7c_err(errcode, errbuf, errsz, ec, "LAYERNORM_BWD");
 
-    int64_t md = 0, extra = 0, total = 0;
-    if (__builtin_mul_overflow(M, D, &md) ||
-        __builtin_mul_overflow(has_bias ? 2 : 1, D, &extra) ||
-        __builtin_add_overflow(md, extra, &total) ||
-        dy->numel != md || x->numel != md || w->numel != D)
-        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LAYERNORM_BWD shape mismatch");
-
-    int slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.total, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     float *outp = (float *)st->slots[slot].host_ptr;
-    float *dxp = outp;
-    float *dwp = outp + md;
-    float *dbp = has_bias ? (outp + md + D) : NULL;
-
+    float *dxp = outp, *dwp = outp + pl.md, *dbp = has_bias ? (outp + pl.md + D) : NULL;
     if (M == 0) {
         memset(dwp, 0, (size_t)D * sizeof(float));
         if (dbp) memset(dbp, 0, (size_t)D * sizeof(float));
@@ -991,9 +1146,9 @@ static bool rt_op_layernorm_bwd(RtState *st, const RtSlot *dy, const RtSlot *x,
     }
 
     const float *dyp = (const float *)dy->host_ptr, *xp = (const float *)x->host_ptr, *wp = (const float *)w->host_ptr;
-    bool wide_all = (D > 1000000 || M > 100000000);
+    bool wide_all = pl.wide_dims != 0;
     for (int64_t j = 0; !wide_all && j < D; ++j) if (!(fabsf(wp[j]) <= 1.0e8f)) wide_all = true;
-    for (int64_t i = 0; !wide_all && i < md; ++i) if (!(fabsf(dyp[i]) <= 1.0e8f)) wide_all = true;
+    for (int64_t i = 0; !wide_all && i < pl.md; ++i) if (!(fabsf(dyp[i]) <= 1.0e8f)) wide_all = true;
     if (wide_all) {
         double *dw64 = (double *)calloc((size_t)D, sizeof(double));
         double *db64 = has_bias ? (double *)calloc((size_t)D, sizeof(double)) : NULL;
@@ -1008,46 +1163,31 @@ static bool rt_op_layernorm_bwd(RtState *st, const RtSlot *dy, const RtSlot *x,
         return true;
     }
 
-    int64_t n_blks = (M + RT_LN_BWD_BLK_ROWS - 1) / RT_LN_BWD_BLK_ROWS;
-    if (n_blks == 1) {
-        RtLnBwdCtx ctx = {
-            (const float *)dy->host_ptr, (const float *)x->host_ptr,
-            (const float *)w->host_ptr, dxp, dwp, dbp, M, D, 1, eps, has_bias
-        };
+    if (pl.n_blks == 1) {
+        RtLnBwdCtx ctx = { dyp, xp, wp, dxp, dwp, dbp, M, D, 1, eps, has_bias };
         rt_ln_bwd_block(&ctx, 0);
         return true;
     }
-
-    size_t blk_elems = 0;
-    size_t blk_bytes = 0;
-    if (__builtin_mul_overflow((size_t)n_blks, (size_t)D, &blk_elems) ||
-        __builtin_mul_overflow(blk_elems, sizeof(float), &blk_bytes)) {
+    if (pl.blk_bytes < 0) {
         rt_free_slot_idx(st, slot); *out_h = 0;
         return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "LAYERNORM_BWD workspace overflow");
     }
-    float *blk_dw = (float *)malloc(blk_bytes);
-    float *blk_db = has_bias ? (float *)malloc(blk_bytes) : NULL;
+    float *blk_dw = (float *)malloc((size_t)pl.blk_bytes);
+    float *blk_db = has_bias ? (float *)malloc((size_t)pl.blk_bytes) : NULL;
     if (!blk_dw || (has_bias && !blk_db)) {
         free(blk_dw); free(blk_db);
         rt_free_slot_idx(st, slot); *out_h = 0;
         return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "LAYERNORM_BWD workspace OOM");
     }
 
-    RtLnBwdCtx ctx = {
-        (const float *)dy->host_ptr, (const float *)x->host_ptr,
-        (const float *)w->host_ptr, dxp, blk_dw, blk_db, M, D, n_blks, eps, has_bias
-    };
-    if (md >= 65536 && n_blks >= 2) {
-        int max_t = n_blks < RT_POOL_MAX_THREADS ? (int)n_blks : RT_POOL_MAX_THREADS;
-        rt_pool_run(&st->pool, max_t, rt_ln_bwd_pool_task, &ctx);
-    } else {
-        for (int64_t blk = 0; blk < n_blks; ++blk) rt_ln_bwd_block(&ctx, blk);
-    }
+    RtLnBwdCtx ctx = { dyp, xp, wp, dxp, blk_dw, blk_db, M, D, pl.n_blks, eps, has_bias };
+    if (pl.max_t > 1) rt_pool_run(&st->pool, (int)pl.max_t, rt_ln_bwd_pool_task, &ctx);
+    else for (int64_t blk = 0; blk < pl.n_blks; ++blk) rt_ln_bwd_block(&ctx, blk);
 
     /* Deterministic ascending-block reduction into final dw / db. */
     memcpy(dwp, blk_dw, (size_t)D * sizeof(float));
     if (dbp) memcpy(dbp, blk_db, (size_t)D * sizeof(float));
-    for (int64_t blk = 1; blk < n_blks; ++blk) {
+    for (int64_t blk = 1; blk < pl.n_blks; ++blk) {
         const float *sdw = blk_dw + blk * D;
         const float *sdb = has_bias ? (blk_db + blk * D) : NULL;
         int64_t j = 0;
@@ -1115,44 +1255,27 @@ typedef struct {
     RtEwChainStep steps[RT_EW_CHAIN_MAX_STEPS];
 } RtEwChainSpec;
 
+_Static_assert(EWC_NEG == 1 && EWC_ABS == 2 && EWC_EXP == 3 && EWC_LOG == 4 &&
+               EWC_SQRT == 5 && EWC_RSQRT == 6 && EWC_TANH == 7 && EWC_SIGMOID == 8 &&
+               EWC_RELU == 9 && EWC_SILU == 10 && EWC_GELU == 11 && EWC_SIN == 12 &&
+               EWC_COS == 13 && EWC_ADDS == 14 && EWC_SUBS == 15 && EWC_RSUBS == 16 &&
+               EWC_MULS == 17 && EWC_DIVS == 18 && EWC_RDIVS == 19 && EWC_MAXS == 20 &&
+               EWC_MINS == 21 && EWC_POWS == 22 && RT_EW_CHAIN_MAX_STEPS == 16,
+               "RtEwChainOpKind enums");
+
 static bool rt_ew_chain_parse_step(const char *tok, RtEwChainStep *out) {
     if (!tok || !tok[0] || !out) return false;
     memset(out, 0, sizeof(*out));
-    const char *colon = strchr(tok, ':');
-    if (!colon) {
-        if (strcmp(tok, "neg") == 0) { out->kind = EWC_NEG; return true; }
-        if (strcmp(tok, "abs") == 0) { out->kind = EWC_ABS; return true; }
-        if (strcmp(tok, "exp") == 0) { out->kind = EWC_EXP; return true; }
-        if (strcmp(tok, "log") == 0) { out->kind = EWC_LOG; return true; }
-        if (strcmp(tok, "sqrt") == 0) { out->kind = EWC_SQRT; return true; }
-        if (strcmp(tok, "rsqrt") == 0) { out->kind = EWC_RSQRT; return true; }
-        if (strcmp(tok, "tanh") == 0) { out->kind = EWC_TANH; return true; }
-        if (strcmp(tok, "sigmoid") == 0) { out->kind = EWC_SIGMOID; return true; }
-        if (strcmp(tok, "relu") == 0) { out->kind = EWC_RELU; return true; }
-        if (strcmp(tok, "silu") == 0) { out->kind = EWC_SILU; return true; }
-        if (strcmp(tok, "gelu") == 0) { out->kind = EWC_GELU; return true; }
-        if (strcmp(tok, "sin") == 0) { out->kind = EWC_SIN; return true; }
-        if (strcmp(tok, "cos") == 0) { out->kind = EWC_COS; return true; }
+    int64_t res[2];
+    if (!w7cf_ew_chain_parse_step((const uint8_t *)tok, (int64_t)strnlen(tok, 8), (uint8_t *)res, sizeof(res)))
         return false;
+    if (res[1] > 0) {
+        AlienArg a;
+        if (!rt_parse_scalar_val(DT_F32, tok + res[1] + 1, &a)) return false;
+        out->scalar = a.val.f32;
     }
-    size_t op_len = (size_t)(colon - tok);
-    if (op_len == 0 || op_len >= 16) return false;
-    char op[16];
-    memcpy(op, tok, op_len);
-    op[op_len] = '\0';
-    AlienArg a;
-    if (!rt_parse_scalar_val(DT_F32, colon + 1, &a)) return false;
-    out->scalar = a.val.f32;
-    if (strcmp(op, "adds") == 0) { out->kind = EWC_ADDS; return true; }
-    if (strcmp(op, "subs") == 0) { out->kind = EWC_SUBS; return true; }
-    if (strcmp(op, "rsubs") == 0) { out->kind = EWC_RSUBS; return true; }
-    if (strcmp(op, "muls") == 0) { out->kind = EWC_MULS; return true; }
-    if (strcmp(op, "divs") == 0) { out->kind = EWC_DIVS; return true; }
-    if (strcmp(op, "rdivs") == 0) { out->kind = EWC_RDIVS; return true; }
-    if (strcmp(op, "maxs") == 0) { out->kind = EWC_MAXS; return true; }
-    if (strcmp(op, "mins") == 0) { out->kind = EWC_MINS; return true; }
-    if (strcmp(op, "pows") == 0) { out->kind = EWC_POWS; return true; }
-    return false;
+    out->kind = (RtEwChainOpKind)res[0];
+    return true;
 }
 
 static void rt_ew_chain_apply_step_f32(float * __restrict__ buf, int64_t len, const RtEwChainStep *s) {
@@ -1336,42 +1459,23 @@ static void rt_ew_chain_range(const RtEwChainCtx *c, int64_t i0, int64_t i1) {
 
 static void rt_ew_chain_pool_task(void *ctx, int tid, int nthreads) {
     RtEwChainCtx *c = (RtEwChainCtx *)ctx;
-    const int64_t unit = 256;
-    int64_t units = (c->n + unit - 1) / unit;
-    int64_t base = units / nthreads, rem = units % nthreads;
-    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t i0 = u0 * unit;
-    int64_t i1 = (u0 + base + (tid < rem ? 1 : 0)) * unit;
-    if (i1 > c->n) i1 = c->n;
-    if (i0 < i1) rt_ew_chain_range(c, i0, i1);
+    int64_t rng[2];
+    if (w7cf_partition_units(c->n, 256, tid, nthreads, (uint8_t *)rng, sizeof(rng)))
+        rt_ew_chain_range(c, rng[0], rng[1]);
 }
 
 static bool rt_op_ew_chain(RtState *st, const RtSlot *in, const RtEwChainSpec *spec,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (in && in->is_cuda))
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "EW_CHAIN is CPU-only");
-    if (!in || in->dtype != DT_F32)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "EW_CHAIN requires f32 input");
-    if (!spec || spec->n_steps < 1 || spec->n_steps > RT_EW_CHAIN_MAX_STEPS)
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "EW_CHAIN requires 1..16 steps");
-
+    int64_t flags = ((st->is_cuda || (in && in->is_cuda)) ? 1LL : 0) | (in ? 2LL : 0) | (spec ? 4LL : 0);
+    int64_t mt = w7cf_plan_ew_chain(flags, in ? (int64_t)in->dtype : -1, in ? in->numel : 0,
+                                    spec ? (int64_t)spec->n_steps : 0, RT_POOL_MAX_THREADS);
+    if (mt < 0) return rt_w7c_err(errcode, errbuf, errsz, -mt, "EW_CHAIN");
     int slot = rt_alloc_slot_ex(st, DT_F32, in->numel, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-    if (in->numel == 0) return true;
-
-    RtEwChainCtx ctx = {
-        (const float *)in->host_ptr,
-        (float *)st->slots[slot].host_ptr,
-        in->numel,
-        spec
-    };
-    if (in->numel >= 65536) {
-        int64_t units = (in->numel + 255) / 256;
-        int max_t = units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
-        rt_pool_run(&st->pool, max_t, rt_ew_chain_pool_task, &ctx);
-    } else {
-        rt_ew_chain_range(&ctx, 0, in->numel);
-    }
+    if (mt == 0) return true;
+    RtEwChainCtx ctx = { (const float *)in->host_ptr, (float *)st->slots[slot].host_ptr, in->numel, spec };
+    if (mt > 1) rt_pool_run(&st->pool, (int)mt, rt_ew_chain_pool_task, &ctx);
+    else rt_ew_chain_range(&ctx, 0, in->numel);
     return true;
 }
 
@@ -1404,21 +1508,8 @@ static bool rt_op_ew_chain(RtState *st, const RtSlot *in, const RtEwChainSpec *s
 #define RT_WPACK_Q8_MIN_M 2
 #define RT_WPACK_Q8_VNNI_MIN_M 1
 #define RT_WPACK_Q8_KC 2048
-
-/* Bytes of a q8_vnni pack. */
-static bool rt_wpack_q8_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t g = rt_wp_ceil(n, 16), t = 0;
-    return n > 0 && k > 0 && !__builtin_mul_overflow(g * 16, rt_wp_ceil(k, 4), &t) &&
-           !__builtin_mul_overflow(t, (int64_t)4, out);
-}
-
-/* Bytes of a q4_g32 pack (codes then scales); K must be a multiple of 32. */
-static bool rt_wpack_q4_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t g = rt_wp_ceil(n, 16), q = 0, s = 0;
-    if (n <= 0 || k <= 0 || (k % 32) != 0) return false;
-    return !__builtin_mul_overflow(g * 16, k / 2, &q) && !__builtin_mul_overflow(g * 16, (k / 32) * 4, &s) &&
-           !__builtin_add_overflow(q, s, out);
-}
+_Static_assert(RT_WPACK_Q4_MIN_M == 4 && RT_WPACK_Q8_MIN_M == 2 && RT_WPACK_Q8_VNNI_MIN_M == 1,
+               "RT_WPACK_*_MIN_M leaf caps");
 
 typedef struct {
     const uint8_t *qw;
@@ -1428,50 +1519,19 @@ typedef struct {
     bool q4;
 } RtWpqPackJob;
 
-/* Repacks column groups [g0, g1) of a q8 or q4 weight. */
+/* Repacks column groups [g0, g1) of a q8 or q4 weight via freestanding Alien-S. */
 static void rt_wpq_pack_task(void *ctx, int tid, int nt) {
     const RtWpqPackJob *j = (const RtWpqPackJob *)ctx;
-    int64_t ng16 = rt_wp_ceil(j->n, 16);
-    int64_t g0 = ng16 * tid / nt, g1 = ng16 * (tid + 1) / nt;
-    for (int64_t cg = g0; cg < g1; ++cg) {
-        if (!j->q4) {
-            int64_t kq = (j->k + 3) / 4;
-            uint8_t *d = j->dst + (size_t)cg * (size_t)kq * 64u;
-            for (int64_t s = 0; s < kq; ++s)
-                for (int64_t l = 0; l < 16; ++l) {
-                    int64_t col = cg * 16 + l;
-                    for (int64_t b = 0; b < 4; ++b) {
-                        int64_t kk = 4 * s + b;
-                        uint8_t v = 0x80u;
-                        if (col < j->n && kk < j->k) v = (uint8_t)(j->qw[col * j->k + kk] ^ 0x80u);
-                        d[s * 64 + l * 4 + b] = v;
-                    }
-                }
-            continue;
-        }
-        int64_t k8 = j->k / 8, ngrp = j->k / 32, hk = j->k / 2;
-        uint8_t *d = j->dst + (size_t)cg * (size_t)k8 * 64u;
-        float *ds = (float *)(void *)(j->dst + (size_t)ng16 * (size_t)k8 * 64u) + (size_t)cg * (size_t)ngrp * 16u;
-        for (int64_t s = 0; s < k8; ++s)
-            for (int64_t l = 0; l < 16; ++l) {
-                int64_t col = cg * 16 + l;
-                for (int64_t b = 0; b < 4; ++b) {
-                    uint8_t lo = 8u, hi = 8u;
-                    if (col < j->n) {
-                        int64_t ka = 8 * s + b, kb = 8 * s + 4 + b;
-                        uint8_t ba = j->qw[col * hk + ka / 2], bb = j->qw[col * hk + kb / 2];
-                        lo = (uint8_t)((ka & 1) ? (ba >> 4) : (ba & 15u));
-                        hi = (uint8_t)((kb & 1) ? (bb >> 4) : (bb & 15u));
-                    }
-                    d[s * 64 + l * 4 + b] = (uint8_t)(lo | (hi << 4));
-                }
-            }
-        for (int64_t g = 0; g < ngrp; ++g)
-            for (int64_t l = 0; l < 16; ++l) {
-                int64_t col = cg * 16 + l;
-                ds[g * 16 + l] = col < j->n ? j->sc[col * ngrp + g] : 0.0f;
-            }
+    int64_t rng[2];
+    if (!w7cf_wpq_panel_range(rt_wp_ceil(j->n, 16), tid, nt, (uint8_t *)rng, sizeof(rng))) return;
+    if (!j->q4) {
+        int64_t dlen = w7cf_wpack_q8_bytes(j->n, j->k);
+        (void)w7cf_wpq_pack_q8_range(j->qw, j->n * j->k, j->dst, dlen, j->n, j->k, rng[0], rng[1]);
+        return;
     }
+    int64_t dlen = w7cf_wpack_q4_bytes(j->n, j->k);
+    (void)w7cf_wpq_pack_q4_range(j->qw, j->n * (j->k / 2), (const uint8_t *)j->sc,
+                                 j->n * (j->k / 32) * 4, j->dst, dlen, j->n, j->k, rng[0], rng[1]);
 }
 
 /* True when this build and CPU run the packed VNNI kernels. */
@@ -1563,7 +1623,8 @@ static void rt_wpq_quant_rows(RtWpqGemm *g, int64_t r0, int64_t r1) {
         if (g->q4) {
             int64_t ngrp = g->k / 32;
             for (int64_t gi = 0; gi < ngrp; ++gi) {
-                int32_t s = 0; for (int64_t j = 0; j < 32; ++j) s += q[gi * 32 + j];
+                int32_t s = 0;
+                for (int64_t j = 0; j < 32; ++j) s += q[gi * 32 + j];
                 g->gsum[r * ngrp + gi] = 8 * s;
             }
         }
@@ -1840,39 +1901,35 @@ static void rt_wpq4_task(void *ctx, int tid, int nt) {
 static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const float *sw, float *c,
                         int64_t m, int64_t n, int64_t k, bool q4) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-    int64_t ka = q4 ? k : rt_wp_ceil(k, 4) * 4;
-    int64_t ngrp = q4 ? k / 32 : 0;
-    size_t bytes = (size_t)m * (size_t)ka + (size_t)m * (size_t)ngrp * 4u + (size_t)m * 21u + 64u;
-    uint8_t *buf = (uint8_t *)rt_wp_scratch(bytes);
+    rt_pool_init(&st->pool);
+    W7WpqGemmPlan pl;
+    if (!w7cf_plan_wpq_gemm(m, n, k, q4 ? 1 : 0, st->pool.nthreads, (uint8_t *)&pl, sizeof(pl)))
+        return false;
+    uint8_t *buf = (uint8_t *)rt_wp_scratch((size_t)pl.bytes);
     if (!buf) return false;
     RtWpqGemm g;
     memset(&g, 0, sizeof(g));
     g.ascale = (float *)(void *)buf;
-    g.asum = (int64_t *)(void *)(buf + (size_t)m * 4u + ((8u - ((size_t)m * 4u) % 8u) % 8u));
-    g.gsum = (int32_t *)(void *)((uint8_t *)g.asum + (size_t)m * 8u);
-    g.azero = (uint8_t *)(g.gsum + m * ngrp);
-    g.as8 = (int8_t *)(g.azero + m);
-    g.a = a; g.wp = wp; g.sw = sw; g.c = c;
-    g.m = m; g.n = n; g.k = k; g.ka = ka; g.q4 = q4; g.bad = false;
-    rt_pool_init(&st->pool);
-    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
-    int qt = (double)m * (double)k < 65536.0 ? 1 : (m < nt ? (int)m : nt);
-    if (qt > 1) rt_pool_run(&st->pool, qt, rt_wpq_quant_task, &g);
+    g.asum = (int64_t *)(void *)(buf + (size_t)pl.off_asum);
+    g.gsum = (int32_t *)(void *)(buf + (size_t)pl.off_gsum);
+    g.azero = buf + (size_t)pl.off_azero;
+    g.as8 = (int8_t *)(buf + (size_t)pl.off_as8);
+    g.a = a;
+    g.wp = wp;
+    g.sw = sw;
+    g.c = c;
+    g.m = m;
+    g.n = n;
+    g.k = k;
+    g.ka = pl.ka;
+    g.q4 = q4;
+    g.chunk = pl.chunk;
+    if (pl.qt > 1) rt_pool_run(&st->pool, (int)pl.qt, rt_wpq_quant_task, &g);
     else rt_wpq_quant_rows(&g, 0, m);
     if (!g.bad) {
-        int64_t units = q4 ? rt_wp_ceil(rt_wp_ceil(n, 16), 2) : rt_wp_ceil(n, 16);
-        double work = (double)m * (double)n * (double)k;
-        double wbytes = q4 ? 0.5 * (double)n * (double)k : (double)n * (double)k;
-        int gt = work < 524288.0 ? 1 : rt_wp_decode_cap(units < nt ? (int)units : nt, m, wbytes);
-        if (!q4 && gt > 1 && units >= (int64_t)gt * 2) {
-            int64_t ch = units / ((int64_t)gt * 4);
-            int64_t align = m == 1 ? 4 : 3;
-            ch = ((ch + align - 1) / align) * align;
-            g.chunk = ch < align ? align : ch > align * 8 ? align * 8 : ch;
-            atomic_init(&g.next, 0);
-        }
+        if (pl.chunk > 0) atomic_init(&g.next, 0);
         RtPoolTaskFn fn = q4 ? rt_wpq4_task : rt_wpq8_task;
-        if (gt > 1) rt_pool_run(&st->pool, gt, fn, &g);
+        if (pl.gt > 1) rt_pool_run(&st->pool, (int)pl.gt, fn, &g);
         else fn(&g, 0, 1);
     }
     return !g.bad;
@@ -1882,26 +1939,16 @@ static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const fl
 #endif
 }
 
-/* Packed q8_0 prefill GEMM: ceil(N / 32) panels of [k][32] int8 weights (MR x 32, KC=1024). */
-static bool rt_wpack_q80_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t p = rt_wp_ceil(n, 32), t = 0;
-    return n > 0 && k > 0 && !__builtin_mul_overflow(p * 32, k, &t) && (*out = t, true);
-}
-
 #if defined(__AVX512F__)
 typedef struct { const int8_t *qw; int8_t *dst; int64_t n, k; } RtWpq0PackJob;
 
 static void rt_wpq0_pack_task(void *ctx, int tid, int nt) {
     const RtWpq0PackJob *j = (const RtWpq0PackJob *)ctx;
-    int64_t np = rt_wp_ceil(j->n, 32), p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
-    for (int64_t p = p0; p < p1; ++p) {
-        int8_t *d = j->dst + (size_t)p * (size_t)j->k * 32u;
-        for (int64_t r = 0; r < 32; ++r) {
-            int64_t col = p * 32 + r;
-            const int8_t *src = col < j->n ? j->qw + col * j->k : NULL;
-            for (int64_t c = 0; c < j->k; ++c) d[c * 32 + r] = src ? src[c] : 0;
-        }
-    }
+    int64_t rng[2];
+    if (!w7cf_wpq_panel_range(rt_wp_ceil(j->n, 32), tid, nt, (uint8_t *)rng, sizeof(rng))) return;
+    int64_t dlen = w7cf_wpack_q80_bytes(j->n, j->k);
+    (void)w7cf_wpq0_pack_range((const uint8_t *)j->qw, j->n * j->k, (uint8_t *)j->dst, dlen,
+                               j->n, j->k, rng[0], rng[1]);
 }
 #endif
 
@@ -2055,17 +2102,12 @@ static void rt_wpq0_task(void *ctx, int tid, int nt) {
 static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const uint8_t *qw, const float *sw,
                          float *c, int64_t m, int64_t n, int64_t k) {
 #if defined(__AVX512F__)
-    RtWpq0Gemm g = { a, (const int8_t *)wp, (const int8_t *)qw, sw, c, m, n, k, 0, false, 0 };
     rt_pool_init(&st->pool);
-    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
-    int64_t np = rt_wp_ceil(n, 32);
-    int gt = (double)m * (double)n * (double)k < 524288.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, (double)n * (double)k);
-    if (gt > 1 && np >= (int64_t)gt * 2) {
-        int64_t ch = np / ((int64_t)gt * 4);
-        g.chunk = ch < 1 ? 1 : ch > 8 ? 8 : ch;
-        atomic_init(&g.next, 0);
-    }
-    if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpq0_task, &g);
+    int64_t pl[3];
+    if (!w7cf_plan_wpq0_gemm(m, n, k, st->pool.nthreads, (uint8_t *)pl, sizeof(pl))) return false;
+    RtWpq0Gemm g = { a, (const int8_t *)wp, (const int8_t *)qw, sw, c, m, n, k, pl[2], false, 0 };
+    if (pl[2] > 0) atomic_init(&g.next, 0);
+    if (pl[1] > 1) rt_pool_run(&st->pool, (int)pl[1], rt_wpq0_task, &g);
     else rt_wpq0_task(&g, 0, 1);
     return !g.bad;
 #else
@@ -2077,20 +2119,18 @@ static bool rt_wpq0_gemm(RtState *st, const float *a, const uint8_t *wp, const u
 static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, const RtSlot *qw,
                            const RtSlot *sc, int64_t m, int64_t n, int64_t k,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    bool q8 = mode_str && strcmp(mode_str, "q8_vnni") == 0 && m >= RT_WPACK_Q8_VNNI_MIN_M;
-    bool q4 = mode_str && strcmp(mode_str, "q4_g32") == 0 && m >= RT_WPACK_Q4_MIN_M;
-    bool q0 = mode_str && strcmp(mode_str, "q8_0") == 0 && m >= RT_WPACK_Q8_MIN_M;
-    int64_t mk = 0, nk = 0, mn = 0;
-    if ((q8 || q4 || q0) && !st->is_cuda && rt_qgemm_select_impl() == RT_QGEMM_IMPL_AVX512 &&
-        a && qw && sc && !a->is_cuda && !qw->is_cuda && !sc->is_cuda &&
-        a->dtype == DT_F32 && qw->dtype == DT_U8 && sc->dtype == DT_F32 && m >= 1 && n >= 1 && k >= 1 &&
-        k <= 65536 && !__builtin_mul_overflow(m, k, &mk) && !__builtin_mul_overflow(n, k, &nk) &&
-        !__builtin_mul_overflow(m, n, &mn) && a->numel == mk &&
-        (!q4 ? (qw->numel == nk && sc->numel == n) : ((k % 32) == 0 && qw->numel == nk / 2 && sc->numel == nk / 32))) {
-        const uint8_t *wp = rt_wpack_lookup(st, qw, q8 ? RT_WPACK_Q8 : q4 ? RT_WPACK_Q4 : RT_WPACK_Q80, n, k,
-                                            sc, NULL);
+    int64_t flags = (st->is_cuda ? 1LL : 0) |
+                    (rt_qgemm_select_impl() == RT_QGEMM_IMPL_AVX512 ? 2LL : 0) |
+                    ((a && qw && sc && !a->is_cuda && !qw->is_cuda && !sc->is_cuda) ? 4LL : 0);
+    int64_t pl[3];
+    if (mode_str && w7cf_plan_wpack_qgemm((const uint8_t *)mode_str, (int64_t)strnlen(mode_str, 16), flags,
+                                          a ? (int64_t)a->dtype : -1, qw ? (int64_t)qw->dtype : -1,
+                                          sc ? (int64_t)sc->dtype : -1, a ? a->numel : 0,
+                                          qw ? qw->numel : 0, sc ? sc->numel : 0, m, n, k,
+                                          (uint8_t *)pl, sizeof(pl))) {
+        const uint8_t *wp = rt_wpack_lookup(st, qw, (int)pl[1], n, k, sc, NULL);
         bool scales_ok = wp != NULL;
-        if (scales_ok && q8) {
+        if (scales_ok && pl[0] == 1) {
             const float *swp = (const float *)sc->host_ptr;
             int64_t i = 0;
 #if defined(__AVX512F__)
@@ -2098,15 +2138,17 @@ static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, c
             for (; i + 16 <= n && scales_ok; i += 16)
                 scales_ok = _mm512_cmplt_epi32_mask(_mm512_and_si512(_mm512_loadu_si512((const void *)(swp + i)), am), ib) == (__mmask16)0xFFFFu;
 #endif
-            for (; i < n && scales_ok; ++i) scales_ok = isfinite(swp[i]);
+            if (scales_ok && i < n)
+                scales_ok = w7cf_f32_all_finite((const uint8_t *)(swp + i), (n - i) * 4, n - i) != 0;
         }
         if (scales_ok) {
-            int slot = rt_alloc_slot_ex(st, DT_F32, mn, false, out_h, errbuf, errsz);
+            int slot = rt_alloc_slot_ex(st, DT_F32, pl[2], false, out_h, errbuf, errsz);
             if (slot < 0) return rt_op_err(errcode, NULL, 0, "OOM", "");
-            bool done = q0 ? rt_wpq0_gemm(st, (const float *)a->host_ptr, wp, (const uint8_t *)qw->host_ptr,
-                                          (const float *)sc->host_ptr, (float *)st->slots[slot].host_ptr, m, n, k)
-                           : rt_wpq_gemm(st, (const float *)a->host_ptr, wp, (const float *)sc->host_ptr,
-                                         (float *)st->slots[slot].host_ptr, m, n, k, q4);
+            bool done = pl[0] == 3
+                            ? rt_wpq0_gemm(st, (const float *)a->host_ptr, wp, (const uint8_t *)qw->host_ptr,
+                                           (const float *)sc->host_ptr, (float *)st->slots[slot].host_ptr, m, n, k)
+                            : rt_wpq_gemm(st, (const float *)a->host_ptr, wp, (const float *)sc->host_ptr,
+                                          (float *)st->slots[slot].host_ptr, m, n, k, pl[0] == 2);
             if (done) return true;
             rt_free_slot_idx(st, slot);
             *out_h = 0;
@@ -2134,6 +2176,7 @@ static bool rt_wpack_qgemm(RtState *st, const char *mode_str, const RtSlot *a, c
  * ------------------------------------------------------------------------- */
 
 #define RT_EWP_MIN 32768
+_Static_assert(RT_EWP_MIN == 32768, "RT_EWP_MIN leaf cap");
 
 /* Worker count for a pooled elementwise job (1 = run serially in rt_ops.h). */
 static inline int rt_ewp_threads(RtState *st, int64_t n) {
@@ -2199,24 +2242,28 @@ static void rt_ewp_task(void *ctx, int tid, int nt) {
 }
 
 /* Runs a covered op into a fresh slot of out_dt; false (nothing allocated) when not covered. */
-static bool rt_ewp_run(RtState *st, int op, bool f64, const RtSlot *a, const RtSlot *b, RtDtype out_dt,
-                       uint64_t *out_h, bool *ok, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_ewp_try(RtState *st, int kind, const char *op_s, const RtSlot *a, const RtSlot *b,
+                       RtDtype dst_dt, uint64_t *out_h, bool *ok,
+                       char *errcode, char *errbuf, size_t errsz) {
+    int pnt = st->pool.initialized ? st->pool.nthreads : RT_POOL_MAX_THREADS;
+    int64_t flags = (st->is_cuda ? 1LL : 0) |
+                    ((a && !a->is_cuda && a->host_ptr) ? 2LL : 0) |
+                    ((b && !b->is_cuda && b->host_ptr) ? 4LL : 0);
+    int64_t plan = w7cf_ewp_plan_op(kind, (const uint8_t *)(op_s ? op_s : ""),
+                                    op_s ? (int64_t)strnlen(op_s, 8) : 0,
+                                    flags, a ? (int64_t)a->dtype : -1, b ? (int64_t)b->dtype : -1,
+                                    (int64_t)dst_dt, a ? a->numel : 0, b ? b->numel : 0, pnt);
+    if (plan < 0) return false;
     int nt = rt_ewp_threads(st, a->numel);
     if (nt <= 1) return false;
+    RtDtype out_dt = kind == 2 ? dst_dt : a->dtype;
     int slot = rt_alloc_slot_ex(st, out_dt, a->numel, false, out_h, errbuf, errsz);
-    if (slot < 0) {
-        *ok = rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-        return true;
-    }
-    RtEwpJob j = { a->host_ptr, b ? b->host_ptr : NULL, st->slots[slot].host_ptr, a->numel, op, f64 };
+    if (slot < 0) { *ok = rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", ""); return true; }
+    RtEwpJob j = { a->host_ptr, b ? b->host_ptr : NULL, st->slots[slot].host_ptr, a->numel,
+                   (int)(plan >> 16), ((plan >> 8) & 1) != 0 };
     rt_pool_run(&st->pool, nt, rt_ewp_task, &j);
     *ok = true;
     return true;
-}
-
-/* True for a host slot of dtype dt with a buffer. */
-static inline bool rt_ewp_host(const RtSlot *s, RtDtype dt) {
-    return s && !s->is_cuda && s->dtype == dt && s->host_ptr;
 }
 #endif
 
@@ -2225,9 +2272,7 @@ static bool rt_ewp_unary(RtState *st, const char *op, const RtSlot *in, uint64_t
                          char *errcode, char *errbuf, size_t errsz) {
 #if defined(__AVX512F__)
     bool ok = false;
-    if (op && strcmp(op, "silu") == 0 && rt_ewp_host(in, DT_F32) &&
-        rt_ewp_run(st, 3, false, in, NULL, DT_F32, out_h, &ok, errcode, errbuf, errsz))
-        return ok;
+    if (rt_ewp_try(st, 0, op, in, NULL, DT_F32, out_h, &ok, errcode, errbuf, errsz)) return ok;
 #endif
     return (rt_op_ew_unary)(st, op, in, out_h, errcode, errbuf, errsz);
 }
@@ -2236,12 +2281,8 @@ static bool rt_ewp_unary(RtState *st, const char *op, const RtSlot *in, uint64_t
 static bool rt_ewp_binary(RtState *st, const char *op, const RtSlot *a, const RtSlot *b,
                           uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
 #if defined(__AVX512F__)
-    int code = !op ? -1 : strcmp(op, "add") == 0 ? 0 : strcmp(op, "sub") == 0 ? 1 : strcmp(op, "mul") == 0 ? 2 : -1;
-    RtDtype dt = a ? a->dtype : DT_F32;
     bool ok = false;
-    if (code >= 0 && (dt == DT_F32 || dt == DT_F64) && rt_ewp_host(a, dt) && rt_ewp_host(b, dt) &&
-        a->numel == b->numel && rt_ewp_run(st, code, dt == DT_F64, a, b, dt, out_h, &ok, errcode, errbuf, errsz))
-        return ok;
+    if (rt_ewp_try(st, 1, op, a, b, DT_F32, out_h, &ok, errcode, errbuf, errsz)) return ok;
 #endif
     return (rt_op_ew_binary)(st, op, a, b, out_h, errcode, errbuf, errsz);
 }
@@ -2251,9 +2292,7 @@ static bool rt_ewp_cast(RtState *st, RtDtype dst_dt, const RtSlot *in, uint64_t 
                         char *errcode, char *errbuf, size_t errsz) {
 #if defined(__AVX512F__)
     bool ok = false;
-    if (((dst_dt == DT_F64 && rt_ewp_host(in, DT_F32)) || (dst_dt == DT_F32 && rt_ewp_host(in, DT_F64))) &&
-        rt_ewp_run(st, dst_dt == DT_F64 ? 4 : 5, false, in, NULL, dst_dt, out_h, &ok, errcode, errbuf, errsz))
-        return ok;
+    if (rt_ewp_try(st, 2, "", in, NULL, dst_dt, out_h, &ok, errcode, errbuf, errsz)) return ok;
 #endif
     return (rt_op_cast)(st, dst_dt, in, out_h, errcode, errbuf, errsz);
 }
@@ -2284,8 +2323,9 @@ static inline void rt_cpy_row(uint8_t *dst, const uint8_t *src, int64_t cols, in
 
 static void rt_cpy_task(void *ctx, int tid, int nt) {
     const RtCpyJob *j = (const RtCpyJob *)ctx;
-    int64_t r0 = j->rows * tid / nt, r1 = j->rows * (tid + 1) / nt;
-    for (int64_t r = r0; r < r1; ++r) {
+    int64_t rng[2];
+    if (!w7cf_wpq_panel_range(j->rows, tid, nt, (uint8_t *)rng, sizeof(rng))) return;
+    for (int64_t r = rng[0]; r < rng[1]; ++r) {
         if (j->concat) {
             size_t ab = (size_t)j->acols * j->esz, bb = (size_t)j->bcols * j->esz;
             memcpy(j->o + (size_t)r * (ab + bb), j->a + (size_t)r * ab, ab);
@@ -2303,21 +2343,30 @@ static void rt_cpy_task(void *ctx, int tid, int nt) {
 /* CONCAT2 interposer: row-blocked when the output has at least RT_EWP_MIN elements and >= 2 rows. */
 static bool rt_cpy_concat2(RtState *st, const RtSlot *a, const RtSlot *b, int64_t rows, int64_t a_cols,
                            int64_t b_cols, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    int64_t an = 0, bn = 0, total = 0;
-    if (a && b && !a->is_cuda && !b->is_cuda && a->dtype == b->dtype && a->host_ptr && b->host_ptr &&
-        rows >= 2 && a_cols > 0 && b_cols > 0 && !__builtin_mul_overflow(rows, a_cols, &an) &&
-        !__builtin_mul_overflow(rows, b_cols, &bn) && !__builtin_add_overflow(an, bn, &total) &&
-        an == a->numel && bn == b->numel && rt_dtype_size(a->dtype) > 0) {
-        int nt = rt_ewp_threads(st, total);
+    int64_t flags = (st->is_cuda ? 1LL : 0) |
+                    ((a && !a->is_cuda && a->host_ptr) ? 2LL : 0) |
+                    ((b && !b->is_cuda && b->host_ptr) ? 4LL : 0);
+    size_t esz = a ? rt_dtype_size(a->dtype) : 0;
+    int pnt = st->pool.initialized ? st->pool.nthreads : RT_POOL_MAX_THREADS;
+    int64_t pl[2];
+    if (w7cf_cpy_concat2_plan(flags, a ? (int64_t)a->dtype : -1, b ? (int64_t)b->dtype : -1,
+                              a ? a->numel : 0, b ? b->numel : 0, (int64_t)esz, rows, a_cols, b_cols,
+                              pnt, (uint8_t *)pl, sizeof(pl))) {
+        int nt = rt_ewp_threads(st, pl[0]);
         if (nt > rows) nt = (int)rows;
         if (nt > 1) {
-            int slot = rt_alloc_slot_ex(st, a->dtype, total, false, out_h, errbuf, errsz);
+            int slot = rt_alloc_slot_ex(st, a->dtype, pl[0], false, out_h, errbuf, errsz);
             if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
             RtCpyJob j;
             memset(&j, 0, sizeof(j));
-            j.a = (const uint8_t *)a->host_ptr; j.b = (const uint8_t *)b->host_ptr;
-            j.o = (uint8_t *)st->slots[slot].host_ptr; j.esz = rt_dtype_size(a->dtype);
-            j.rows = rows; j.acols = a_cols; j.bcols = b_cols; j.concat = true;
+            j.a = (const uint8_t *)a->host_ptr;
+            j.b = (const uint8_t *)b->host_ptr;
+            j.o = (uint8_t *)st->slots[slot].host_ptr;
+            j.esz = esz;
+            j.rows = rows;
+            j.acols = a_cols;
+            j.bcols = b_cols;
+            j.concat = true;
             rt_pool_run(&st->pool, nt, rt_cpy_task, &j);
             return true;
         }
@@ -2326,42 +2375,45 @@ static bool rt_cpy_concat2(RtState *st, const RtSlot *a, const RtSlot *b, int64_
 }
 #define rt_op_concat2(...) rt_cpy_concat2(__VA_ARGS__)
 
-/* Adds span * stride to lo or hi (by sign); false on overflow. */
-static inline bool rt_cpy_span(int64_t extent, int64_t stride, int64_t *lo, int64_t *hi) {
-    int64_t d = 0;
-    if (__builtin_mul_overflow(extent - 1, stride, &d)) return false;
-    return d < 0 ? !__builtin_add_overflow(*lo, d, lo) : !__builtin_add_overflow(*hi, d, hi);
-}
-
 /* COPY_STRIDED interposer: rank-2 / rank-3 gathers of 4- or 8-byte elements, every extent > 1,
  * into a fresh contiguous row-major output that it fully overwrites (out_off 0, total ==
- * out_numel). Bounds are proven exactly like rt_op_copy_strided before any copy. */
+ * out_numel). Bounds are proven in freestanding Alien-S before any copy. */
 static bool rt_cs_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t in_off,
                                const int64_t *shape, const int64_t *in_strides,
                                int64_t out_numel, int64_t out_off, const int64_t *out_strides,
                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     size_t esz = in ? rt_dtype_size(in->dtype) : 0;
-    if (!st->is_cuda && in && !in->is_cuda && in->host_ptr && (esz == 4 || esz == 8) && (rank == 2 || rank == 3) &&
-        shape && in_strides && out_strides && out_off == 0 && in_off >= 0) {
-        int64_t d0 = shape[0], d1 = rank == 3 ? shape[1] : 1, d2 = shape[rank - 1], t01 = 0, total = 0;
-        bool ok = d0 > 1 && d2 > 1 && (rank == 2 || d1 > 1) && !__builtin_mul_overflow(d0, d1, &t01) &&
-                  !__builtin_mul_overflow(t01, d2, &total) && total == out_numel &&
-                  out_strides[rank - 1] == 1 && out_strides[0] == d1 * d2 && (rank == 2 || out_strides[1] == d2);
-        int64_t lo = in_off, hi = in_off;
-        ok = ok && rt_cpy_span(d0, in_strides[0], &lo, &hi) && rt_cpy_span(d2, in_strides[rank - 1], &lo, &hi) &&
-             (rank == 2 || rt_cpy_span(d1, in_strides[1], &lo, &hi)) && lo >= 0 && hi < in->numel;
-        int nt = ok ? rt_ewp_threads(st, total) : 1;
-        if (nt > d0) nt = (int)d0;
-        if (nt > 1) {
-            int slot = rt_alloc_slot_ex(st, in->dtype, out_numel, false, out_h, errbuf, errsz);
-            if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-            RtCpyJob j;
-            memset(&j, 0, sizeof(j));
-            j.a = (const uint8_t *)in->host_ptr; j.o = (uint8_t *)st->slots[slot].host_ptr; j.esz = esz;
-            j.rows = d0; j.d1 = d1; j.cols = d2; j.off = in_off; j.s0 = in_strides[0];
-            j.s1 = rank == 3 ? in_strides[1] : 0; j.s2 = in_strides[rank - 1];
-            rt_pool_run(&st->pool, nt, rt_cpy_task, &j);
-            return true;
+    if (shape && in_strides && out_strides && (rank == 2 || rank == 3)) {
+        W7StridedReq req = {
+            (st->is_cuda ? 1LL : 0) | ((in && !in->is_cuda && in->host_ptr) ? 2LL : 0),
+            (int64_t)esz, (int64_t)rank, in ? in->numel : 0, in_off, out_numel, out_off,
+            shape[0], shape[1], rank == 3 ? shape[2] : 0,
+            in_strides[0], in_strides[1], rank == 3 ? in_strides[2] : 0,
+            out_strides[0], out_strides[1], rank == 3 ? out_strides[2] : 0,
+            st->pool.initialized ? st->pool.nthreads : RT_POOL_MAX_THREADS
+        };
+        W7StridedPlan pl;
+        if (w7cf_cpy_strided_plan((const uint8_t *)&req, sizeof(req), (uint8_t *)&pl, sizeof(pl))) {
+            int nt = rt_ewp_threads(st, out_numel);
+            if (nt > pl.d0) nt = (int)pl.d0;
+            if (nt > 1) {
+                int slot = rt_alloc_slot_ex(st, in->dtype, out_numel, false, out_h, errbuf, errsz);
+                if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+                RtCpyJob j;
+                memset(&j, 0, sizeof(j));
+                j.a = (const uint8_t *)in->host_ptr;
+                j.o = (uint8_t *)st->slots[slot].host_ptr;
+                j.esz = esz;
+                j.rows = pl.d0;
+                j.d1 = pl.d1;
+                j.cols = pl.d2;
+                j.off = in_off;
+                j.s0 = pl.s0;
+                j.s1 = pl.s1;
+                j.s2 = pl.s2;
+                rt_pool_run(&st->pool, nt, rt_cpy_task, &j);
+                return true;
+            }
         }
     }
     return (rt_op_copy_strided)(st, in, rank, in_off, shape, in_strides, out_numel, out_off, out_strides,
@@ -2382,21 +2434,28 @@ static bool rt_cs_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
  * ------------------------------------------------------------------------- */
 
 #if defined(__linux__)
-/* Reads cumulative idle + iowait ticks per CPU into idle[0..cap), returning false on failure. */
-static bool rt_pin_read_idle(unsigned long long *idle, int cap) {
+/* Reads cumulative idle + iowait ticks per CPU into idle[0..cap) via Alien-S parser. */
+static bool rt_pin_read_idle(uint64_t *idle, int cap) {
     FILE *f = fopen("/proc/stat", "r");
     if (!f) return false;
-    char line[512];
-    for (int i = 0; i < cap; ++i) idle[i] = 0;
-    while (fgets(line, sizeof line, f)) {
-        int cpu = -1;
-        unsigned long long u, n, s, id, io;
-        if (strncmp(line, "cpu", 3) != 0 || line[3] < '0' || line[3] > '9') continue;
-        if (sscanf(line + 3, "%d %llu %llu %llu %llu %llu", &cpu, &u, &n, &s, &id, &io) == 6 && cpu >= 0 && cpu < cap)
-            idle[cpu] = id + io;
+    size_t bcap = 65536u, blen = 0;
+    uint8_t *buf = (uint8_t *)malloc(bcap);
+    if (!buf) { fclose(f); return false; }
+    for (;;) {
+        if (blen == bcap) {
+            if (bcap >= 4u * 1024u * 1024u) break;
+            uint8_t *nb = (uint8_t *)realloc(buf, bcap * 2u);
+            if (!nb) { free(buf); fclose(f); return false; }
+            buf = nb; bcap *= 2u;
+        }
+        size_t got = fread(buf + blen, 1, bcap - blen, f);
+        blen += got;
+        if (got == 0) break;
     }
     fclose(f);
-    return true;
+    int64_t ok = w7cf_pin_parse_proc_stat(buf, (int64_t)blen, (uint8_t *)idle, (int64_t)cap * 8, cap);
+    free(buf);
+    return ok >= 0;
 }
 
 typedef struct {
@@ -2435,34 +2494,29 @@ static int rt_pool_pin_idle(RtState *st, int64_t *out, int cap) {
     if (nt > cap || nt > RT_POOL_MAX_THREADS) return 0;
     pthread_once(&rt_pin_mask_once, rt_pin_snapshot_mask);
     if (!rt_pin_initial_ok) return 0;
-    cpu_set_t allowed = rt_pin_initial_mask;
-    unsigned long long *a = (unsigned long long *)calloc(2 * RT_PIN_MAXCPU, sizeof(unsigned long long));
-    int *order = (int *)calloc(RT_PIN_MAXCPU, sizeof(int));
+    uint64_t *a = (uint64_t *)calloc(2u * RT_PIN_MAXCPU, sizeof(uint64_t));
+    int32_t *order = (int32_t *)calloc(RT_PIN_MAXCPU, sizeof(int32_t));
+    uint64_t mask_w[RT_PIN_MAXCPU / 64];
+    memset(mask_w, 0, sizeof(mask_w));
+    for (int c = 0; c < RT_PIN_MAXCPU && c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &rt_pin_initial_mask)) mask_w[c >> 6] |= (uint64_t)1u << (c & 63);
     int cpus[RT_POOL_MAX_THREADS];
-    int n = 0;
+    bool picked = false;
     if (a && order && rt_pin_read_idle(a, RT_PIN_MAXCPU)) {
         struct timespec ts = { 0, 100000000L };
         nanosleep(&ts, NULL);
-        if (rt_pin_read_idle(a + RT_PIN_MAXCPU, RT_PIN_MAXCPU)) {
-            for (int c = 0; c < RT_PIN_MAXCPU && c < CPU_SETSIZE; ++c)
-                if (CPU_ISSET(c, &allowed)) order[n++] = c;
-            /* Stable selection of the nt CPUs with the largest idle delta (ties keep CPU order). */
-            for (int i = 0; i < nt && i < n; ++i) {
-                int best = i;
-                for (int k = i + 1; k < n; ++k) {
-                    unsigned long long k1 = a[RT_PIN_MAXCPU + order[k]], k0 = a[order[k]];
-                    unsigned long long b1 = a[RT_PIN_MAXCPU + order[best]], b0 = a[order[best]];
-                    unsigned long long dk = k1 >= k0 ? k1 - k0 : 0, db = b1 >= b0 ? b1 - b0 : 0;
-                    if (dk > db) best = k;
-                }
-                int tmp = order[i]; order[i] = order[best]; order[best] = tmp;
-                cpus[i] = order[i];
-            }
+        if (rt_pin_read_idle(a + RT_PIN_MAXCPU, RT_PIN_MAXCPU) &&
+            w7cf_pin_select_idle((const uint8_t *)a, RT_PIN_MAXCPU * 8,
+                                 (const uint8_t *)(a + RT_PIN_MAXCPU), RT_PIN_MAXCPU * 8,
+                                 (const uint8_t *)mask_w, (int64_t)sizeof(mask_w),
+                                 RT_PIN_MAXCPU, nt, (uint8_t *)order, RT_PIN_MAXCPU * 4)) {
+            for (int i = 0; i < nt; ++i) cpus[i] = order[i];
+            picked = true;
         }
     }
     free(a);
     free(order);
-    if (n < nt) return 0;
+    if (!picked) return 0;
     RtPinJob j;
     memset(&j, 0, sizeof(j));
     j.cpus = cpus;
@@ -2480,6 +2534,7 @@ static int rt_pool_pin_idle(RtState *st, int64_t *out, int cap) {
 
 #define RT_LV_MAX_LAYERS 512
 #define RT_LV_MAX_M 16
+_Static_assert(RT_LV_MAX_LAYERS == 512 && RT_LV_MAX_M == 16, "RT_LV_MAX_* leaf caps");
 
 #if defined(__clang__)
 #pragma float_control(push)
@@ -2539,18 +2594,11 @@ typedef struct {
 static inline void rt_qd_exact_f32_probe(const float *logits, int64_t v,
                                          float *out_best_val, int64_t *out_best_idx,
                                          float *out_sum, bool *out_nonfinite) {
+    int64_t pr[3] = { 0, -1, 1 };
+    (void)w7cf_f32_argmax_probe((const uint8_t *)logits, v * 4, v, (uint8_t *)pr, sizeof(pr));
+    uint32_t bv_u = (uint32_t)pr[0];
     float bv = -FLT_MAX;
-    int64_t bi = -1;
-    bool bad = false;
-    for (int64_t i = 0; i < v; ++i) {
-        float val = logits[i];
-        if (rt_qd_nonfinite(val)) {
-            bad = true;
-        } else if (bi < 0 || val > bv || (val == bv && i < bi)) {
-            bv = val;
-            bi = i;
-        }
-    }
+    memcpy(&bv, &bv_u, 4);
     int64_t a = 0;
     float acc = 0.0f;
 #if defined(__AVX512F__)
@@ -2562,9 +2610,9 @@ static inline void rt_qd_exact_f32_probe(const float *logits, int64_t v,
 #endif
     for (; a < v; ++a) acc += logits[a];
     *out_best_val = bv;
-    *out_best_idx = bi;
+    *out_best_idx = pr[1];
     *out_sum = acc;
-    *out_nonfinite = bad;
+    *out_nonfinite = pr[2] != 0;
 }
 
 typedef struct {
@@ -2580,68 +2628,28 @@ typedef struct {
     _Alignas(64) _Atomic int64_t dyn_lm;
 } RtLvCtx;
 
-/* Overflow-checked arithmetic helpers for CPU_LLAMA_VERIFY_F32 and CPU_LLAMA_SPEC_RUN. */
+/* Overflow-checked non-negative i64 multiply (also used by rt_cpu_pr1_ops.h). */
 static inline bool rt_lv_mul_i64(int64_t a, int64_t b, int64_t *out) {
-    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
-}
-static inline bool rt_lv_mul_sz(size_t a, size_t b, size_t *out) {
-    return !__builtin_mul_overflow(a, b, out);
-}
-static inline bool rt_lv_add_sz(size_t a, size_t b, size_t *out) {
-    return !__builtin_add_overflow(a, b, out);
-}
-static inline bool rt_lv_align64_sz(size_t n, size_t *out) {
-    size_t t = 0;
-    if (__builtin_add_overflow(n, (size_t)63u, &t)) return false;
-    *out = t & ~(size_t)63u;
+    int64_t prod = 0;
+    if (!w7cf_mul_i64_nonneg(a, b, (uint8_t *)&prod, sizeof(prod))) return false;
+    *out = prod;
     return true;
 }
 
 /* Validates every reachable page in bt[0..max_bi] is in [0, num_blocks) and rejects any writable
  * physical page [w0..max_bi] that aliases another writable page or an earlier prefix page [0..w0-1].
- * Runs in strictly O(B) time and O(W) space (zero dependence on total pool capacity P). */
-static bool rt_lv_check_writable_bt(const int32_t *bt, int64_t bs, int64_t start_pos,
-                                    int64_t end_pos_excl, int64_t num_blocks) {
-    if (bs < 1 || num_blocks < 1 || start_pos < 0 || end_pos_excl < start_pos) return false;
-    if (end_pos_excl == 0) return true;
-    int64_t max_bi = (end_pos_excl - 1) / bs;
-    for (int64_t bi = 0; bi <= max_bi; ++bi)
-        if (bt[bi] < 0 || bt[bi] >= num_blocks) return false;
-    if (end_pos_excl == start_pos) return true;
-    int64_t w0 = start_pos / bs;
-    int64_t nw = max_bi - w0 + 1;
-    size_t cap = 16u;
-    while (cap < (size_t)nw * 2u) {
-        if (cap > (SIZE_MAX >> 1)) return false;
-        cap <<= 1;
-    }
-    uint64_t stack_ht[256];
-    uint64_t *ht = cap <= 256u ? stack_ht : (uint64_t *)calloc(cap, sizeof(uint64_t));
-    if (!ht) return false;
-    if (ht == stack_ht) memset(ht, 0, cap * sizeof(uint64_t));
-    size_t mask = cap - 1u;
-    bool ok = true;
-    for (int64_t bi = w0; bi <= max_bi; ++bi) {
-        uint64_t key = (uint64_t)(uint32_t)bt[bi] + 1u;
-        size_t idx = (size_t)(((key ^ (key >> 16)) * 0x45d9f3bu) & mask);
-        for (size_t step = 0; step < cap; ++step) {
-            size_t pos = (idx + step) & mask;
-            uint64_t cur = ht[pos];
-            if (cur == 0u) { ht[pos] = key; break; }
-            if (cur == key) { ok = false; break; }
-        }
-        if (!ok) break;
-    }
-    for (int64_t bi = 0; ok && bi < w0; ++bi) {
-        uint64_t key = (uint64_t)(uint32_t)bt[bi] + 1u;
-        size_t idx = (size_t)(((key ^ (key >> 16)) * 0x45d9f3bu) & mask);
-        for (size_t step = 0; step < cap; ++step) {
-            uint64_t cur = ht[(idx + step) & mask];
-            if (cur == 0u) break;
-            if (cur == key) { ok = false; break; }
-        }
-    }
-    if (ht != stack_ht) free(ht);
+ * Runs in deterministic worst-case O(B log W) time and O(W) space via freestanding Alien-S heapsort. */
+static bool rt_lv_check_writable_bt(const int32_t *bt, int64_t bt_width, int64_t bs,
+                                    int64_t start_pos, int64_t end_pos_excl, int64_t num_blocks) {
+    int64_t cap = w7cf_lv_bt_ht_cap(bs, start_pos, end_pos_excl);
+    if (cap < 0) return false;
+    uint32_t stack_buf[512];
+    uint32_t *buf = cap <= 512 ? stack_buf : (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    if (!buf) return false;
+    int64_t buf_bytes = cap <= 512 ? (int64_t)sizeof(stack_buf) : cap * 4;
+    bool ok = w7cf_lv_check_writable_bt((const uint8_t *)bt, bt_width * 4, bs, start_pos,
+                                        end_pos_excl, num_blocks, (uint8_t *)buf, buf_bytes) != 0;
+    if (buf != stack_buf) free(buf);
     return ok;
 }
 
@@ -2993,25 +3001,11 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
 /* Executes [u0, u1) 16-column strips of fused Q+K+V via bit-exact rt_lv_gemv_rows_f32. */
 static void rt_lv_qkv_range(RtLvCtx *c, const RtLvLayer *L, int64_t uq, int64_t uk, int64_t u0, int64_t u1) {
     const RtLvSpec *sp = c->sp;
-    const int64_t M = sp->M, d = sp->d, kw = sp->kw;
-    if (u0 < uq) {
-        int64_t e = u1 < uq ? u1 : uq;
-        int64_t c0 = u0 * 16, c1 = e * 16;
-        if (c1 > d) c1 = d;
-        if (c0 < c1) rt_lv_gemv_rows_f32(c->h, L->wq, c->q, M, d, d, c0, c1);
-    }
-    if (u1 > uq && u0 < uq + uk) {
-        int64_t s = u0 > uq ? u0 - uq : 0, e = (u1 < uq + uk ? u1 : uq + uk) - uq;
-        int64_t c0 = s * 16, c1 = e * 16;
-        if (c1 > kw) c1 = kw;
-        if (c0 < c1) rt_lv_gemv_rows_f32(c->h, L->wk, c->k, M, kw, d, c0, c1);
-    }
-    if (u1 > uq + uk) {
-        int64_t s = u0 > uq + uk ? u0 - uq - uk : 0, e = u1 - uq - uk;
-        int64_t c0 = s * 16, c1 = e * 16;
-        if (c1 > kw) c1 = kw;
-        if (c0 < c1) rt_lv_gemv_rows_f32(c->h, L->wv, c->v, M, kw, d, c0, c1);
-    }
+    int64_t r[6];
+    if (!w7cf_lv_qkv_subranges(uq, uk, sp->d, sp->kw, u0, u1, (uint8_t *)r, sizeof(r))) return;
+    if (r[0] < r[1]) rt_lv_gemv_rows_f32(c->h, L->wq, c->q, sp->M, sp->d, sp->d, r[0], r[1]);
+    if (r[2] < r[3]) rt_lv_gemv_rows_f32(c->h, L->wk, c->k, sp->M, sp->kw, sp->d, r[2], r[3]);
+    if (r[4] < r[5]) rt_lv_gemv_rows_f32(c->h, L->wv, c->v, sp->M, sp->kw, sp->d, r[4], r[5]);
 }
 
 /* Executes [u0, u1) 16-column strips of proj + residual add (dst = res + in @ W^T). */
@@ -3068,20 +3062,57 @@ static void rt_lv_lm_range(RtLvCtx *c, int64_t u0, int64_t u1) {
     rt_lv_gemv_rows_f32(c->h, sp->lm_w, c->logits, M, V, d, c0, c1);
 }
 
+/* Pulls next [u0, u1) slab under dynamic atomic work-stealing or one static balanced slice. */
+static inline bool rt_ls_next_slab(bool use_dyn, _Atomic int64_t *ctr, int64_t ch, int64_t tot,
+                                   int tid, int nt, bool *st_done, int64_t *u0, int64_t *u1) {
+    if (use_dyn) {
+        int64_t a = atomic_fetch_add_explicit(ctr, ch, memory_order_relaxed);
+        if (a >= tot) return false;
+        *u0 = a; *u1 = a + ch < tot ? a + ch : tot;
+        return true;
+    }
+    if (*st_done) return false;
+    *st_done = true;
+    *u0 = tot * tid / nt; *u1 = tot * (tid + 1) / nt;
+    return *u0 < *u1;
+}
+
+/* Shared GQA paged-attention dispatch over one KV head's gqa_ratio query heads. */
+static inline void rt_lv_gqa_attn(float *q_base, const float *k_pool, const float *v_pool, const int32_t *bt,
+                                  int64_t nk, int64_t kv_h, int64_t gqa_ratio, int64_t bs, int64_t hd,
+                                  int64_t k_limit, float scale, const double *cr, const double *sr,
+                                  float *att_acc, double *att_f64, float *att_base) {
+    for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(q_base + g * hd, cr, sr, hd);
+    int64_t g = 0;
+#if defined(__AVX512F__)
+    if (hd == 32) {
+        for (; g + 2 <= gqa_ratio; g += 2)
+            rt_paged_attn_gqa2_d32_avx512(q_base + g * 32, k_pool, v_pool, bt, nk, kv_h, bs, k_limit, scale, att_base + g * 32);
+    } else if (hd == 64) {
+        for (; g + 4 <= gqa_ratio; g += 4)
+            rt_paged_attn_gqa4_d64_avx512(q_base + g * 64, k_pool, v_pool, bt, nk, kv_h, bs, k_limit, scale, att_base + g * 64);
+    } else if (hd == 128) {
+        for (; g + 4 <= gqa_ratio; g += 4)
+            rt_paged_attn_gqa4_d128_avx512(q_base + g * 128, k_pool, v_pool, bt, nk, kv_h, bs, k_limit, scale, att_base + g * 128);
+    }
+#endif
+    for (; g < gqa_ratio; ++g)
+        rt_paged_attn_head(q_base + g * hd, k_pool, v_pool, bt, nk, kv_h, bs, hd, k_limit, scale,
+                           att_acc, att_f64, att_base + g * hd);
+}
+
 /* Persistent body of M-token FP32 Llama verification sharing caller's barrier & generation counter. */
 static void rt_lv_worker_body(RtLvCtx *c, int tid, int nt, uint32_t *gen) {
     const RtLvSpec *sp = c->sp;
     const int64_t M = sp->M, d = sp->d, ff = sp->ff, nh = sp->nh, nk = sp->nk, hd = sp->hd, bs = sp->bs;
     const int64_t gqa_ratio = nh / nk;
-    const int64_t uq = (d + 15) / 16, uk = (sp->kw + 15) / 16, qkv_tot = uq + 2 * uk;
-    const int64_t uff = (ff + 15) / 16, ulm = (sp->v + 31) / 32;
-    const bool use_dyn = (nt >= 8 && qkv_tot >= (int64_t)nt * 8);
-    const int64_t ch_qkv = qkv_tot / ((int64_t)nt * 8) > 1 ? qkv_tot / ((int64_t)nt * 8) : 1;
-    const int64_t ch_o = uq / ((int64_t)nt * 8) > 1 ? uq / ((int64_t)nt * 8) : 1;
-    const int64_t ch_mlp = uff / ((int64_t)nt * 8) > 1 ? uff / ((int64_t)nt * 8) : 1;
-    const int64_t ch_lm = ulm / ((int64_t)nt * 8) > 4 ? ulm / ((int64_t)nt * 8) : 4;
+    W7LvSched sc;
+    (void)w7cf_lv_worker_sched(d, sp->kw, ff, sp->v, nt, 0, (uint8_t *)&sc, sizeof(sc));
+    const int64_t uq = sc.uq, uk = sc.uk, qkv_tot = sc.qkv_tot, uff = sc.uff, ulm = sc.ulm;
+    const bool use_dyn = sc.use_dyn != 0;
+    const int64_t ch_qkv = sc.ch_qkv, ch_o = sc.ch_o, ch_mlp = sc.ch_mlp, ch_lm = sc.ch_lm;
     const size_t kv_stride = (size_t)bs * (size_t)hd;
-    float stack_acc[256];
+    float stack_acc[RT_LV_ATTN_STACK_CAP];
     float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
     double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
 
@@ -3094,13 +3125,11 @@ static void rt_lv_worker_body(RtLvCtx *c, int tid, int nt, uint32_t *gen) {
 
     for (int li = 0; li < sp->n_layers; ++li) {
         const RtLvLayer *L = &sp->layers[li];
-
+        int64_t u0 = 0, u1 = 0;
+        bool st_done = false;
         if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, ch_qkv, memory_order_relaxed);
-                if (u0 >= qkv_tot) break;
-                rt_lv_qkv_range(c, L, uq, uk, u0, u0 + ch_qkv < qkv_tot ? u0 + ch_qkv : qkv_tot);
-            }
+            while (rt_ls_next_slab(true, &c->dyn_qkv, ch_qkv, qkv_tot, tid, nt, &st_done, &u0, &u1))
+                rt_lv_qkv_range(c, L, uq, uk, u0, u1);
             if (tid == 0) atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
         } else {
             int64_t q0 = (uq * tid / nt) * 16, q1 = (uq * (tid + 1) / nt) * 16;
@@ -3131,76 +3160,35 @@ static void rt_lv_worker_body(RtLvCtx *c, int tid, int nt, uint32_t *gen) {
 
         int64_t attn_tot = M * nk;
         for (int64_t w = tid; w < attn_tot; w += nt) {
-            int64_t r = w / nk, kv_h = w % nk;
-            int64_t pos = (int64_t)sp->poss[r], k_limit = pos + 1;
-            int64_t qh0 = kv_h * gqa_ratio;
-            const double *cr = sp->cos_tab + pos * hd, *sr = sp->sin_tab + pos * hd;
-            for (int64_t g = 0; g < gqa_ratio; ++g)
-                rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
-            int64_t g = 0;
-#if defined(__AVX512F__)
-            if (hd == 32) {
-                for (; g + 2 <= gqa_ratio; g += 2)
-                    rt_paged_attn_gqa2_d32_avx512(c->q + r * d + (qh0 + g) * 32, L->k_pool, L->v_pool, sp->bt,
-                                                  nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 32);
-            } else if (hd == 64) {
-                for (; g + 4 <= gqa_ratio; g += 4)
-                    rt_paged_attn_gqa4_d64_avx512(c->q + r * d + (qh0 + g) * 64, L->k_pool, L->v_pool, sp->bt,
-                                                  nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 64);
-            } else if (hd == 128) {
-                for (; g + 4 <= gqa_ratio; g += 4)
-                    rt_paged_attn_gqa4_d128_avx512(c->q + r * d + (qh0 + g) * 128, L->k_pool, L->v_pool, sp->bt,
-                                                   nk, kv_h, bs, k_limit, sp->attn_scale, c->att + r * d + (qh0 + g) * 128);
-            }
-#endif
-            for (; g < gqa_ratio; ++g)
-                rt_paged_attn_head(c->q + r * d + (qh0 + g) * hd, L->k_pool, L->v_pool, sp->bt, nk, kv_h, bs, hd,
-                                   k_limit, sp->attn_scale, att_acc, att_f64, c->att + r * d + (qh0 + g) * hd);
+            int64_t r = w / nk, kv_h = w % nk, pos = (int64_t)sp->poss[r], qh0 = kv_h * gqa_ratio;
+            rt_lv_gqa_attn(c->q + r * d + qh0 * hd, L->k_pool, L->v_pool, sp->bt, nk, kv_h, gqa_ratio, bs, hd,
+                           pos + 1, sp->attn_scale, sp->cos_tab + pos * hd, sp->sin_tab + pos * hd,
+                           att_acc, att_f64, c->att + r * d + qh0 * hd);
         }
         rt_lv_bar_wait(&c->bar, nt, gen);
 
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, ch_o, memory_order_relaxed);
-                if (u0 >= uq) break;
-                rt_lv_proj_add_range(c->att, L->wo, c->x, c->r, M, d, d, u0, u0 + ch_o < uq ? u0 + ch_o : uq);
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
-        } else {
-            rt_lv_proj_add_range(c->att, L->wo, c->x, c->r, M, d, d,
-                                 uq * tid / nt, uq * (tid + 1) / nt);
-        }
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_o, ch_o, uq, tid, nt, &st_done, &u0, &u1))
+            rt_lv_proj_add_range(c->att, L->wo, c->x, c->r, M, d, d, u0, u1);
+        if (use_dyn && tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
         rt_lv_bar_wait(&c->bar, nt, gen);
 
         for (int64_t r = tid; r < M; r += nt)
             rt_lv_rmsnorm_row(c->r + r * d, L->norm2_w, c->h + r * d, d, sp->invd, sp->eps);
         rt_lv_bar_wait(&c->bar, nt, gen);
 
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, ch_mlp, memory_order_relaxed);
-                if (u0 >= uff) break;
-                rt_lv_swiglu_range(c, L, u0, u0 + ch_mlp < uff ? u0 + ch_mlp : uff);
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
-        } else {
-            rt_lv_swiglu_range(c, L, uff * tid / nt, uff * (tid + 1) / nt);
-        }
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_mlp, ch_mlp, uff, tid, nt, &st_done, &u0, &u1))
+            rt_lv_swiglu_range(c, L, u0, u1);
+        if (use_dyn && tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
         rt_lv_bar_wait(&c->bar, nt, gen);
 
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, ch_o, memory_order_relaxed);
-                if (u0 >= uq) break;
-                rt_lv_proj_add_range(c->mlp, L->wd, c->r, c->x, M, d, ff, u0, u0 + ch_o < uq ? u0 + ch_o : uq);
-            }
-            if (tid == 0) {
-                if (li + 1 < sp->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-                else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
-            }
-        } else {
-            rt_lv_proj_add_range(c->mlp, L->wd, c->r, c->x, M, d, ff,
-                                 uq * tid / nt, uq * (tid + 1) / nt);
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_down, ch_o, uq, tid, nt, &st_done, &u0, &u1))
+            rt_lv_proj_add_range(c->mlp, L->wd, c->r, c->x, M, d, ff, u0, u1);
+        if (use_dyn && tid == 0) {
+            if (li + 1 < sp->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+            else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
         }
         rt_lv_bar_wait(&c->bar, nt, gen);
 
@@ -3210,15 +3198,10 @@ static void rt_lv_worker_body(RtLvCtx *c, int tid, int nt, uint32_t *gen) {
         rt_lv_bar_wait(&c->bar, nt, gen);
     }
 
-    if (use_dyn) {
-        for (;;) {
-            int64_t u0 = atomic_fetch_add_explicit(&c->dyn_lm, ch_lm, memory_order_relaxed);
-            if (u0 >= ulm) break;
-            rt_lv_lm_range(c, u0, u0 + ch_lm < ulm ? u0 + ch_lm : ulm);
-        }
-    } else {
-        rt_lv_lm_range(c, ulm * tid / nt, ulm * (tid + 1) / nt);
-    }
+    int64_t u0 = 0, u1 = 0;
+    bool st_done = false;
+    while (rt_ls_next_slab(use_dyn, &c->dyn_lm, ch_lm, ulm, tid, nt, &st_done, &u0, &u1))
+        rt_lv_lm_range(c, u0, u1);
 }
 
 /* Standalone pool entry for CPU_LLAMA_VERIFY_F32. */
@@ -3236,40 +3219,23 @@ static const RtSlot *rt_lv_slot(RtState *st, int64_t h_i64, RtDtype dt, int64_t 
     return s;
 }
 
-/* Open-addressed stack hash set for O(L) KV-handle duplicate and overlap checks (<= 2048 keys, <= 50% load). */
-#define RT_LV_HSET_CAP 4096u
-#define RT_LV_HSET_MASK (RT_LV_HSET_CAP - 1u)
-typedef struct { uint64_t keys[RT_LV_HSET_CAP]; } RtLvHSet;
-
-static inline uint32_t rt_lv_hset_hash(uint64_t k) {
-    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33;
-    return (uint32_t)(k & RT_LV_HSET_MASK);
+/* Validates a host f32 KV pool pair (k_h, v_h) matching (nk, bs, hd) and returns min num_blocks. */
+static bool rt_lv_kv_pair(RtState *st, int64_t kh, int64_t vh, int64_t nk, int64_t bs, int64_t hd,
+                          float **kp_out, float **vp_out, int64_t *nblk_out) {
+    const RtSlot *kp = rt_lookup_handle(st, (uint64_t)kh), *vp = rt_lookup_handle(st, (uint64_t)vh);
+    if (!kp || !vp || kp->is_cuda || vp->is_cuda || !kp->is_kv_pool || !vp->is_kv_pool ||
+        kp->dtype != DT_F32 || vp->dtype != DT_F32 || !kp->host_ptr || !vp->host_ptr ||
+        kp->kv_meta.n_kv_heads != nk || vp->kv_meta.n_kv_heads != nk ||
+        kp->kv_meta.block_size != bs || vp->kv_meta.block_size != bs ||
+        kp->kv_meta.head_dim != hd || vp->kv_meta.head_dim != hd ||
+        kp->kv_meta.num_blocks < 1 || vp->kv_meta.num_blocks != kp->kv_meta.num_blocks)
+        return false;
+    if (kp_out) *kp_out = (float *)kp->host_ptr;
+    if (vp_out) *vp_out = (float *)vp->host_ptr;
+    if (nblk_out) *nblk_out = kp->kv_meta.num_blocks;
+    return true;
 }
 
-static inline bool rt_lv_hset_contains(const RtLvHSet *hs, uint64_t k) {
-    uint32_t idx = rt_lv_hset_hash(k);
-    for (uint32_t step = 0; step < RT_LV_HSET_CAP; ++step) {
-        uint64_t cur = hs->keys[(idx + step) & RT_LV_HSET_MASK];
-        if (cur == 0u) return false;
-        if (cur == k) return true;
-    }
-    return false;
-}
-
-static inline bool rt_lv_hset_insert(RtLvHSet *hs, uint64_t k) {
-    uint32_t idx = rt_lv_hset_hash(k);
-    for (uint32_t step = 0; step < RT_LV_HSET_CAP; ++step) {
-        uint32_t pos = (idx + step) & RT_LV_HSET_MASK;
-        uint64_t cur = hs->keys[pos];
-        if (cur == 0u) { hs->keys[pos] = k; return true; }
-        if (cur == k) return false;
-    }
-    return false;
-}
-
-/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: runs M-token causal FP32 Llama verification in one
- * persistent pool launch and returns f32 [2*M] probes [-argmax_r, sum_r] with exact lowest-index argmax
- * and finite-check logit sum parity against M x M=1 sequential steps. */
 /* True when w carries a resident CPU_WPACK other than f32. Plain GEMM then runs that pack (bf16 at every
  * M), while CPU_LLAMA_VERIFY_F32 always reads the raw f32 rows; f32 packs leave M = 1 GEMV untouched. */
 static bool rt_lv_nonf32_pack(RtState *st, const RtSlot *w, int64_t n, int64_t k) {
@@ -3277,6 +3243,47 @@ static bool rt_lv_nonf32_pack(RtState *st, const RtSlot *w, int64_t n, int64_t k
     return rt_wpack_lookup(st, w, 0, n, k, NULL, &fmt) != NULL && fmt != RT_WPACK_F32;
 }
 
+/* Resolves & validates one target FP32 layer + KV pair (returns 0 ok, 1 BAD_HANDLE, 2 WPACK_ACTIVE). */
+static int rt_lv_resolve_target_layer(RtState *st, const int64_t *ld, const int64_t *kv2,
+                                      int64_t d, int64_t ff, int64_t kw, int64_t dd, int64_t kwd, int64_t ffd,
+                                      int64_t nk, int64_t bs, int64_t hd, bool strict,
+                                      RtLvLayer *L_out, int64_t *min_blocks) {
+    const RtSlot *n1 = rt_lv_slot(st, ld[0], DT_F32, d), *wq = rt_lv_slot(st, ld[1], DT_F32, dd);
+    const RtSlot *wk = rt_lv_slot(st, ld[2], DT_F32, kwd), *wv = rt_lv_slot(st, ld[3], DT_F32, kwd);
+    const RtSlot *wo = rt_lv_slot(st, ld[4], DT_F32, dd), *n2 = rt_lv_slot(st, ld[5], DT_F32, d);
+    const RtSlot *wg = rt_lv_slot(st, ld[6], DT_F32, ffd), *wu = rt_lv_slot(st, ld[7], DT_F32, ffd);
+    const RtSlot *wd = rt_lv_slot(st, ld[8], DT_F32, ffd);
+    float *kp = NULL, *vp = NULL;
+    int64_t nb = 0;
+    if (!n1 || !wq || !wk || !wv || !wo || !n2 || !wg || !wu || !wd ||
+        !rt_lv_kv_pair(st, kv2[0], kv2[1], nk, bs, hd, &kp, &vp, &nb))
+        return 1;
+    if (strict && (rt_lv_nonf32_pack(st, wq, d, d) || rt_lv_nonf32_pack(st, wk, kw, d) ||
+                   rt_lv_nonf32_pack(st, wv, kw, d) || rt_lv_nonf32_pack(st, wo, d, d) ||
+                   rt_lv_nonf32_pack(st, wg, ff, d) || rt_lv_nonf32_pack(st, wu, ff, d) ||
+                   rt_lv_nonf32_pack(st, wd, d, ff)))
+        return 2;
+    if (L_out) {
+        L_out->norm1_w = (const float *)n1->host_ptr;
+        L_out->norm2_w = (const float *)n2->host_ptr;
+        L_out->wq = (const float *)wq->host_ptr;
+        L_out->wk = (const float *)wk->host_ptr;
+        L_out->wv = (const float *)wv->host_ptr;
+        L_out->wo = (const float *)wo->host_ptr;
+        L_out->wg = (const float *)wg->host_ptr;
+        L_out->wu = (const float *)wu->host_ptr;
+        L_out->wd = (const float *)wd->host_ptr;
+        L_out->k_pool = kp;
+        L_out->v_pool = vp;
+        L_out->num_blocks = nb;
+    }
+    if (min_blocks && nb < *min_blocks) *min_blocks = nb;
+    return 0;
+}
+
+/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M: runs M-token causal FP32 Llama verification in one
+ * persistent pool launch and returns f32 [2*M] probes [-argmax_r, sum_r] with exact lowest-index argmax
+ * and finite-check logit sum parity against M x M=1 sequential steps. */
 static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSlot *meta_s,
                                    const RtSlot *kv_s, int64_t M, bool strict, uint64_t *out_h,
                                    char *errcode, char *errbuf, size_t errsz) {
@@ -3285,44 +3292,40 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
         desc_s->dtype != DT_I64 || meta_s->dtype != DT_I32 || kv_s->dtype != DT_I64 ||
         !desc_s->host_ptr || !meta_s->host_ptr || !kv_s->host_ptr || M < 1 || M > RT_LV_MAX_M)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid CPU_LLAMA_VERIFY_F32 inputs");
-    if (desc_s->numel < 17)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_VERIFY_F32 descriptor too short");
+    W7LvGeom g;
+    int64_t ge = w7cf_lv_validate_geom((const uint8_t *)desc_s->host_ptr, (int64_t)desc_s->nbytes,
+                                       desc_s->numel, meta_s->numel, kv_s->numel, M, (uint8_t *)&g, sizeof(g));
+    if (ge != 0)
+        return rt_op_err(errcode, errbuf, errsz, ge == 4 ? "BAD_ARGS" : "BAD_SHAPE",
+                         "invalid CPU_LLAMA_VERIFY_F32 geometry or metadata");
     const int64_t *D = (const int64_t *)desc_s->host_ptr;
-    int64_t nl = D[0], d = D[1], ff = D[2], nh = D[3], nk = D[4], hd = D[5];
-    int64_t v = D[6], n_pos = D[7], width = D[8], bs = D[9];
-    int64_t nh_hd = 0, kw = 0, vd = 0, dd = 0, kwd = 0, ffd = 0, np_hd = 0;
-    if (nl < 1 || nl > RT_LV_MAX_LAYERS || desc_s->numel != 17 + 9 * nl || kv_s->numel != 2 * nl ||
-        d < 1 || d > INT32_MAX || ff < 1 || ff > INT32_MAX || nh < 1 || nk < 1 || hd < 2 || hd > INT32_MAX ||
-        (hd & 1) != 0 || (nh % nk) != 0 || !rt_lv_mul_i64(nh, hd, &nh_hd) || d != nh_hd ||
-        !rt_lv_mul_i64(nk, hd, &kw) || !rt_lv_mul_i64(v, d, &vd) || !rt_lv_mul_i64(d, d, &dd) ||
-        !rt_lv_mul_i64(kw, d, &kwd) || !rt_lv_mul_i64(ff, d, &ffd) || !rt_lv_mul_i64(n_pos, hd, &np_hd) ||
-        v < 1 || v > 16777216 || n_pos < 1 || n_pos > INT32_MAX || width < 1 || width > INT32_MAX || bs < 1 || bs > 64)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "invalid CPU_LLAMA_VERIFY_F32 geometry");
-    if (meta_s->numel != 4 * M + width)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_VERIFY_F32 metadata numel mismatch");
-    uint32_t eps_u = (uint32_t)(uint64_t)D[10], sc_u = (uint32_t)(uint64_t)D[11];
-    float eps_f = 0.0f, sc_f = 0.0f;
-    memcpy(&eps_f, &eps_u, 4);
-    memcpy(&sc_f, &sc_u, 4);
-    if (!isfinite(eps_f) || eps_f < 0.0f || !isfinite(sc_f) || !(sc_f > 0.0f))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid eps/scale in CPU_LLAMA_VERIFY_F32");
-
     RtLvSpec *sp = (RtLvSpec *)malloc(sizeof(*sp));
     if (!sp) return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_VERIFY_F32 spec");
-    sp->n_layers = (int)nl; sp->M = M; sp->d = d; sp->ff = ff; sp->nh = nh; sp->nk = nk;
-    sp->hd = hd; sp->kw = kw; sp->v = v; sp->n_pos = n_pos; sp->width = width; sp->bs = bs;
-    sp->invd = 1.0f / (float)d; sp->eps = eps_f; sp->attn_scale = sc_f;
+    uint32_t eps_u = (uint32_t)g.eps_u32, sc_u = (uint32_t)g.sc_u32;
+    sp->n_layers = (int)g.nl;
+    sp->M = M;
+    sp->d = g.d;
+    sp->ff = g.ff;
+    sp->nh = g.nh;
+    sp->nk = g.nk;
+    sp->hd = g.hd;
+    sp->kw = g.kw;
+    sp->v = g.v;
+    sp->n_pos = g.n_pos;
+    sp->width = g.width;
+    sp->bs = g.bs;
+    sp->invd = 1.0f / (float)g.d;
+    memcpy(&sp->eps, &eps_u, 4);
+    memcpy(&sp->attn_scale, &sc_u, 4);
 
-    const RtSlot *semb = rt_lv_slot(st, D[12], DT_F32, vd);
-    const RtSlot *sfn = rt_lv_slot(st, D[13], DT_F32, d);
-    const RtSlot *slm = rt_lv_slot(st, D[14], DT_F32, vd);
-    const RtSlot *scos = rt_lv_slot(st, D[15], DT_F64, np_hd);
-    const RtSlot *ssin = rt_lv_slot(st, D[16], DT_F64, np_hd);
+    const RtSlot *semb = rt_lv_slot(st, D[12], DT_F32, g.vd), *sfn = rt_lv_slot(st, D[13], DT_F32, g.d);
+    const RtSlot *slm = rt_lv_slot(st, D[14], DT_F32, g.vd);
+    const RtSlot *scos = rt_lv_slot(st, D[15], DT_F64, g.np_hd), *ssin = rt_lv_slot(st, D[16], DT_F64, g.np_hd);
     if (!semb || !sfn || !slm || !scos || !ssin) {
         free(sp);
         return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid model handle in CPU_LLAMA_VERIFY_F32");
     }
-    if (strict && rt_lv_nonf32_pack(st, slm, v, d)) {
+    if (strict && rt_lv_nonf32_pack(st, slm, g.v, g.d)) {
         free(sp);
         return rt_op_err(errcode, errbuf, errsz, "WPACK_ACTIVE", "CPU_LLAMA_VERIFY_F32 strict: non-f32 lm_head pack");
     }
@@ -3333,93 +3336,37 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
     sp->sin_tab = (const double *)ssin->host_ptr;
 
     const int64_t *kv_hs = (const int64_t *)kv_s->host_ptr;
-    RtLvHSet kv_seen;
-    memset(&kv_seen, 0, sizeof(kv_seen));
-    for (int i = 0; i < 2 * nl; ++i) {
-        if (kv_hs[i] <= 0) { free(sp); return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle"); }
-        if (!rt_lv_hset_insert(&kv_seen, (uint64_t)kv_hs[i])) {
-            free(sp);
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
-        }
+    uint64_t kv_ht[4096];
+    int64_t ke = w7cf_lv_check_kv_handles((const uint8_t *)kv_hs, (int64_t)kv_s->nbytes, g.nl,
+                                          (const uint8_t *)kv_hs, 0, 0, (uint8_t *)kv_ht, sizeof(kv_ht));
+    if (ke != 0) {
+        free(sp);
+        return rt_op_err(errcode, errbuf, errsz, ke == 1 ? "BAD_HANDLE" : "BAD_ARGS", "bad or duplicate KV pool");
     }
     int64_t min_blocks = INT64_MAX;
-    for (int li = 0; li < nl; ++li) {
-        const int64_t *ld = D + 17 + 9 * li;
-        const RtSlot *n1 = rt_lv_slot(st, ld[0], DT_F32, d);
-        const RtSlot *wq = rt_lv_slot(st, ld[1], DT_F32, dd);
-        const RtSlot *wk = rt_lv_slot(st, ld[2], DT_F32, kwd);
-        const RtSlot *wv = rt_lv_slot(st, ld[3], DT_F32, kwd);
-        const RtSlot *wo = rt_lv_slot(st, ld[4], DT_F32, dd);
-        const RtSlot *n2 = rt_lv_slot(st, ld[5], DT_F32, d);
-        const RtSlot *wg = rt_lv_slot(st, ld[6], DT_F32, ffd);
-        const RtSlot *wu = rt_lv_slot(st, ld[7], DT_F32, ffd);
-        const RtSlot *wd = rt_lv_slot(st, ld[8], DT_F32, ffd);
-        const RtSlot *kp = rt_lookup_handle(st, (uint64_t)kv_hs[2 * li]);
-        const RtSlot *vp = rt_lookup_handle(st, (uint64_t)kv_hs[2 * li + 1]);
-        if (!n1 || !wq || !wk || !wv || !wo || !n2 || !wg || !wu || !wd ||
-            !kp || !vp || kp->is_cuda || vp->is_cuda || !kp->is_kv_pool || !vp->is_kv_pool ||
-            kp->dtype != DT_F32 || vp->dtype != DT_F32 || !kp->host_ptr || !vp->host_ptr ||
-            kp->kv_meta.n_kv_heads != nk || vp->kv_meta.n_kv_heads != nk ||
-            kp->kv_meta.block_size != bs || vp->kv_meta.block_size != bs ||
-            kp->kv_meta.head_dim != hd || vp->kv_meta.head_dim != hd ||
-            kp->kv_meta.num_blocks != vp->kv_meta.num_blocks || kp->kv_meta.num_blocks < 1) {
+    for (int li = 0; li < g.nl; ++li) {
+        int lr = rt_lv_resolve_target_layer(st, D + 17 + 9 * li, kv_hs + 2 * li, g.d, g.ff, g.kw,
+                                            g.dd, g.kwd, g.ffd, g.nk, g.bs, g.hd, strict, &sp->layers[li], &min_blocks);
+        if (lr != 0) {
             free(sp);
-            return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid layer/KV handle in CPU_LLAMA_VERIFY_F32");
+            return rt_op_err(errcode, errbuf, errsz, lr == 2 ? "WPACK_ACTIVE" : "BAD_HANDLE",
+                             lr == 2 ? "CPU_LLAMA_VERIFY_F32 strict: non-f32 weight pack"
+                                     : "invalid layer/KV handle in CPU_LLAMA_VERIFY_F32");
         }
-        if (strict && (rt_lv_nonf32_pack(st, wq, d, d) || rt_lv_nonf32_pack(st, wk, kw, d) ||
-                       rt_lv_nonf32_pack(st, wv, kw, d) || rt_lv_nonf32_pack(st, wo, d, d) ||
-                       rt_lv_nonf32_pack(st, wg, ff, d) || rt_lv_nonf32_pack(st, wu, ff, d) ||
-                       rt_lv_nonf32_pack(st, wd, d, ff))) {
-            free(sp);
-            return rt_op_err(errcode, errbuf, errsz, "WPACK_ACTIVE", "CPU_LLAMA_VERIFY_F32 strict: non-f32 weight pack");
-        }
-        RtLvLayer *L = &sp->layers[li];
-        L->norm1_w = (const float *)n1->host_ptr; L->norm2_w = (const float *)n2->host_ptr;
-        L->wq = (const float *)wq->host_ptr; L->wk = (const float *)wk->host_ptr;
-        L->wv = (const float *)wv->host_ptr; L->wo = (const float *)wo->host_ptr;
-        L->wg = (const float *)wg->host_ptr; L->wu = (const float *)wu->host_ptr; L->wd = (const float *)wd->host_ptr;
-        L->k_pool = (float *)kp->host_ptr; L->v_pool = (float *)vp->host_ptr;
-        L->num_blocks = kp->kv_meta.num_blocks;
-        if (L->num_blocks < min_blocks) min_blocks = L->num_blocks;
     }
 
     const int32_t *m = (const int32_t *)meta_s->host_ptr;
     sp->toks = m; sp->poss = m + M; sp->slots = m + 2 * M; sp->bt = m + 4 * M;
-    int64_t pos0 = (int64_t)sp->poss[0];
-    if (pos0 < 0 || pos0 > n_pos - M || pos0 + M > INT32_MAX || (pos0 + M - 1) / bs >= width) {
+    if (w7cf_lv_validate_meta((const uint8_t *)m, (int64_t)meta_s->nbytes, M, g.v, g.n_pos, g.width, g.bs) != 0 ||
+        !rt_lv_check_writable_bt(sp->bt, g.width, g.bs, (int64_t)sp->poss[0], (int64_t)sp->poss[0] + M, min_blocks)) {
         free(sp);
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 position out of range");
-    }
-    for (int64_t r = 0; r < M; ++r) {
-        int64_t pos = (int64_t)sp->poss[r];
-        if (sp->toks[r] < 0 || sp->toks[r] >= v || pos != pos0 + r ||
-            sp->slots[2 * r] != sp->bt[pos / bs] || sp->slots[2 * r + 1] != (int32_t)(pos % bs)) {
-            free(sp);
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 token/slot mismatch");
-        }
-    }
-    if (!rt_lv_check_writable_bt(sp->bt, bs, pos0, pos0 + M, min_blocks)) {
-        free(sp);
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 block out of bounds or aliased");
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 metadata or block out of range");
     }
 
     rt_pool_init(&st->pool);
-    double proj_work = (double)M * (double)d * (double)ff;
-    int nt = proj_work < 524288.0 ? 1 : (st->pool.nthreads > 1 ? st->pool.nthreads : 1);
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-
-    size_t t1 = 0, t2 = 0, sz_md = 0, sz_mk = 0, sz_mf = 0, sz_lg = 0, sz_as = 0, sz_af = 0, tot = 0;
-    bool ws_ok = rt_lv_mul_sz((size_t)M, (size_t)d, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_md) &&
-                 rt_lv_mul_sz((size_t)M, (size_t)kw, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mk) &&
-                 rt_lv_mul_sz((size_t)M, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mf) &&
-                 rt_lv_mul_sz((size_t)M, (size_t)v, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_lg) &&
-                 (hd <= 256 || (rt_lv_mul_sz((size_t)nt, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_as))) &&
-                 (hd <= 128 || (rt_lv_mul_sz((size_t)nt, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 8u, &t2) && rt_lv_align64_sz(t2, &sz_af))) &&
-                 rt_lv_mul_sz(5u, sz_md, &tot) && rt_lv_mul_sz(2u, sz_mk, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
-                 rt_lv_add_sz(tot, sz_mf, &tot) && rt_lv_add_sz(tot, sz_lg, &tot) &&
-                 rt_lv_add_sz(tot, sz_as, &tot) && rt_lv_add_sz(tot, sz_af, &tot) &&
-                 tot > 0 && tot <= RT_MAX_SLOT_BYTES;
-    if (!ws_ok) {
+    W7LvWsPlan ws_pl;
+    if (!w7cf_lv_plan_workspace(M, g.d, g.kw, g.ff, g.v, g.hd, st->pool.nthreads, (int64_t)RT_MAX_SLOT_BYTES,
+                                (uint8_t *)&ws_pl, sizeof(ws_pl))) {
         free(sp);
         return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_VERIFY_F32 workspace overflow");
     }
@@ -3428,7 +3375,7 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
     if (out_slot < 0) { free(sp); return rt_op_err(errcode, NULL, 0, "OOM", ""); }
 
     void *ws = NULL;
-    if (posix_memalign(&ws, 64, tot) != 0 || !ws) {
+    if (posix_memalign(&ws, 64, (size_t)ws_pl.tot) != 0 || !ws) {
         rt_free_slot_idx(st, out_slot); *out_h = 0; free(sp);
         return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_VERIFY_F32 workspace");
     }
@@ -3436,29 +3383,29 @@ static bool rt_op_llama_verify_f32(RtState *st, const RtSlot *desc_s, const RtSl
     RtLvCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.sp = sp;
-    ctx.x = (float *)(void *)p; p += sz_md;
-    ctx.h = (float *)(void *)p; p += sz_md;
-    ctx.r = (float *)(void *)p; p += sz_md;
-    ctx.q = (float *)(void *)p; p += sz_md;
-    ctx.att = (float *)(void *)p; p += sz_md;
-    ctx.k = (float *)(void *)p; p += sz_mk;
-    ctx.v = (float *)(void *)p; p += sz_mk;
-    ctx.mlp = (float *)(void *)p; p += sz_mf;
-    ctx.logits = (float *)(void *)p; p += sz_lg;
-    if (sz_as) { ctx.attn_scratch = (float *)(void *)p; p += sz_as; }
-    if (sz_af) { ctx.attn_scratch_f64 = (double *)(void *)p; p += sz_af; }
+    ctx.x = (float *)(void *)p; p += ws_pl.sz_md;
+    ctx.h = (float *)(void *)p; p += ws_pl.sz_md;
+    ctx.r = (float *)(void *)p; p += ws_pl.sz_md;
+    ctx.q = (float *)(void *)p; p += ws_pl.sz_md;
+    ctx.att = (float *)(void *)p; p += ws_pl.sz_md;
+    ctx.k = (float *)(void *)p; p += ws_pl.sz_mk;
+    ctx.v = (float *)(void *)p; p += ws_pl.sz_mk;
+    ctx.mlp = (float *)(void *)p; p += ws_pl.sz_mf;
+    ctx.logits = (float *)(void *)p; p += ws_pl.sz_lg;
+    if (ws_pl.sz_as) { ctx.attn_scratch = (float *)(void *)p; p += ws_pl.sz_as; }
+    if (ws_pl.sz_af) { ctx.attn_scratch_f64 = (double *)(void *)p; p += ws_pl.sz_af; }
     atomic_init(&ctx.bar.arrived, 0);
     atomic_init(&ctx.bar.gen, 0u);
     atomic_init(&ctx.bar.waiters, 0u);
 
-    rt_pool_run(&st->pool, nt, rt_lv_worker, &ctx);
+    rt_pool_run(&st->pool, (int)ws_pl.nt, rt_lv_worker, &ctx);
 
     float *out = (float *)st->slots[out_slot].host_ptr;
     for (int64_t r = 0; r < M; ++r) {
         float bv = -FLT_MAX, lsum = 0.0f;
         int64_t bi = -1;
         bool bad = false;
-        rt_qd_exact_f32_probe(ctx.logits + r * v, v, &bv, &bi, &lsum, &bad);
+        rt_qd_exact_f32_probe(ctx.logits + r * g.v, g.v, &bv, &bi, &lsum, &bad);
         if (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) {
             out[2 * r] = NAN;
             out[2 * r + 1] = NAN;
@@ -3847,7 +3794,7 @@ static void rt_ls_draft_prefill_q4_m(RtLsDraftCtx *c, const int32_t *pref, int64
     const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
     const int64_t gqa_ratio = nh / nk;
     const size_t kv_stride = (size_t)bs * (size_t)hd;
-    float stack_acc[256];
+    float stack_acc[RT_LV_ATTN_STACK_CAP];
     float *att_acc = c->attn_scratch ? c->attn_scratch : stack_acc;
     double *att_f64 = c->attn_scratch_f64;
     for (int64_t r = 0; r < M; ++r) {
@@ -3895,17 +3842,8 @@ static void rt_ls_draft_prefill_q4_m(RtLsDraftCtx *c, const int32_t *pref, int64
             const double *cr = ds->cos_tab + pos * hd, *sr = ds->sin_tab + pos * hd;
             for (int64_t kv_h = 0; kv_h < nk; ++kv_h) {
                 int64_t qh0 = kv_h * gqa_ratio;
-                for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
-                int64_t g = 0;
-                if (hd == 32) {
-                    for (; g + 2 <= gqa_ratio; g += 2)
-                        rt_paged_attn_gqa2_d32_avx512(c->q + r * d + (qh0 + g) * 32, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, pos + 1, ds->attn_scale, c->att + r * d + (qh0 + g) * 32);
-                } else if (hd == 64) {
-                    for (; g + 4 <= gqa_ratio; g += 4)
-                        rt_paged_attn_gqa4_d64_avx512(c->q + r * d + (qh0 + g) * 64, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, pos + 1, ds->attn_scale, c->att + r * d + (qh0 + g) * 64);
-                }
-                for (; g < gqa_ratio; ++g)
-                    rt_paged_attn_head(c->q + r * d + (qh0 + g) * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, hd, pos + 1, ds->attn_scale, att_acc, att_f64, c->att + r * d + (qh0 + g) * hd);
+                rt_lv_gqa_attn(c->q + r * d + qh0 * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, gqa_ratio, bs, hd,
+                               pos + 1, ds->attn_scale, cr, sr, att_acc, att_f64, c->att + r * d + qh0 * hd);
             }
         }
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
@@ -3983,739 +3921,16 @@ static inline void rt_ls_q4g32_range(const float *a, const uint8_t *qw, const vo
 #endif
 }
 
-/* Persistent body of a single draft token step sharing caller's barrier & generation counter. */
-static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar) {
+/* Shared draft lm_head + argmax/sum reduction for both M=1 and M=2 draft bodies. */
+static inline void rt_ls_draft_lm_head(RtLsDraftCtx *c, int tid, int nt, int64_t plm,
+                                       int64_t ch_lm, bool lm_dyn) {
     const RtLsDraftSpec *ds = c->ds;
-    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
-    const int64_t gqa_ratio = nh / nk, nb_d = d / RT_QD_QK;
-    const int64_t pq = (d + 31) / 32, pk = (ds->kw + 31) / 32, qkv_tot = pq + 2 * pk;
-    const int64_t pff = (ff + 31) / 32, plm = (ds->v + 31) / 32;
-    const bool use_dyn = (nt >= 8 && qkv_tot >= (int64_t)nt * 4);
-    const int64_t ch_qkv = qkv_tot / ((int64_t)nt * 8) > 1 ? qkv_tot / ((int64_t)nt * 8) : 1;
-    const int64_t ch_o = pq / ((int64_t)nt * 8) > 1 ? pq / ((int64_t)nt * 8) : 1;
-    const int64_t ch_mlp = pff / ((int64_t)nt * 8) > 2 ? pff / ((int64_t)nt * 8) : 2;
-    const int64_t ch_lm = plm / ((int64_t)nt * 8) > 4 ? plm / ((int64_t)nt * 8) : 4;
-    const int32_t bias = ds->mode == 1 ? 128 : 8;
-    const size_t kv_stride = (size_t)bs * (size_t)hd;
-    const size_t kv_soff = (size_t)ds->bt[c->pos / bs] * (size_t)nk * kv_stride + (size_t)(c->pos % bs) * (size_t)hd;
-    const double *cr = ds->cos_tab + c->pos * hd, *sr = ds->sin_tab + c->pos * hd;
-    float stack_acc[256], tmp[32], gbuf[32], ubuf[32];
-    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
-    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
-
-    if (tid == 0) {
-        c->bad = false;
-        memcpy(c->x, ds->emb + c->tok * d, (size_t)d * sizeof(float));
-        if (!rt_ls_rmsnorm_prep(ds->mode, c->x, ds->layers[0].norm1_w, c->h, d, ds->invd, ds->eps,
-                                c->qa_d, c->da_d, c->corr_d, c->tier))
-            c->bad = true;
-        atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-    }
-    rt_lv_bar_wait(bar, nt, gen);
-    if (c->bad) return;
-
-    for (int li = 0; li < ds->n_layers; ++li) {
-        const RtLsDraftLayer *L = &ds->layers[li];
-        if (ds->mode == 3) {
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-            if (d <= 512 && (d % 128) == 0 && rt_wpack_vnni_supported()) {
-                _Alignas(64) int8_t qe[256], qo[256];
-                _Alignas(64) float da[16];
-                _Alignas(64) int32_t gs[16];
-                if (rt_ls_q4g32_quant_a_vnni(c->h, d, qe, qo, da, gs)) {
-                    rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
-                    rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                    rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                } else {
-                    _Alignas(64) float as[512];
-                    rt_ls_q4g32_split_a(c->h, as, d);
-                    rt_ls_q4g32_presplit(as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
-                    rt_ls_q4g32_presplit(as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                    rt_ls_q4g32_presplit(as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                }
-            } else
-#endif
-            if (d <= 512) {
-                _Alignas(64) float as[512];
-                rt_ls_q4g32_split_a(c->h, as, d);
-                rt_ls_q4g32_presplit(as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
-                rt_ls_q4g32_presplit(as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                rt_ls_q4g32_presplit(as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-            } else {
-                rt_ls_q4g32_range(c->h, L->qw_q, L->sc_q, c->q, d, d, d * tid / nt, d * (tid + 1) / nt);
-                rt_ls_q4g32_range(c->h, L->qw_k, L->sc_k, c->k, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                rt_ls_q4g32_range(c->h, L->qw_v, L->sc_v, c->v, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-            }
-        } else if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, ch_qkv, memory_order_relaxed);
-                if (u0 >= qkv_tot) break;
-                int64_t u1 = u0 + ch_qkv < qkv_tot ? u0 + ch_qkv : qkv_tot;
-                for (int64_t u = u0; u < u1; ++u) {
-                    if (u < pq) {
-                        int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                        rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_q, L->sc_q, d, d, u, tmp, u + 1 < u1 && u + 1 < pq);
-                        memcpy(c->q + c0, tmp, (size_t)nc * sizeof(float));
-                    } else if (u < pq + pk) {
-                        int64_t p = u - pq, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                        rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_k, L->sc_k, ds->kw, d, p, tmp, u + 1 < u1 && u + 1 < pq + pk);
-                        memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-                    } else {
-                        int64_t p = u - pq - pk, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                        rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_v, L->sc_v, ds->kw, d, p, tmp, u + 1 < u1);
-                        memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-                    }
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
-        } else {
-            /* Static contiguous slab partitioning per thread eliminates atomic bouncing and unlocks pf_next. */
-            int64_t q0 = pq * tid / nt, q1 = pq * (tid + 1) / nt;
-            for (int64_t u = q0; u < q1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_q, L->sc_q, d, d, u, tmp, u + 1 < q1);
-                memcpy(c->q + c0, tmp, (size_t)nc * sizeof(float));
-            }
-            int64_t k0 = pk * tid / nt, k1 = pk * (tid + 1) / nt;
-            for (int64_t u = k0; u < k1; ++u) {
-                int64_t c0 = u * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_k, L->sc_k, ds->kw, d, u, tmp, u + 1 < k1);
-                memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-            }
-            for (int64_t u = k0; u < k1; ++u) {
-                int64_t c0 = u * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_v, L->sc_v, ds->kw, d, u, tmp, u + 1 < k1);
-                memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-            }
-        }
-        if (tid == 0) atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
-        rt_lv_bar_wait(bar, nt, gen);
-
-        bool inline_aq = ds->mode != 3 && (((gqa_ratio * hd) % RT_QD_QK) == 0);
-        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
-            float *kh = c->k + kv_h * hd;
-            rt_lv_rope_head(kh, cr, sr, hd);
-            memcpy(L->k_pool + kv_soff + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
-            memcpy(L->v_pool + kv_soff + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
-            if (c->skip_lm && li + 1 == ds->n_layers) continue;
-            int64_t qh0 = kv_h * gqa_ratio;
-            for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + (qh0 + g) * hd, cr, sr, hd);
-            int64_t g = 0;
-#if defined(__AVX512F__)
-            if (hd == 32) {
-                for (; g + 2 <= gqa_ratio; g += 2)
-                    rt_paged_attn_gqa2_d32_avx512(c->q + (qh0 + g) * 32, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 32);
-            } else if (hd == 64) {
-                for (; g + 4 <= gqa_ratio; g += 4)
-                    rt_paged_attn_gqa4_d64_avx512(c->q + (qh0 + g) * 64, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 64);
-            } else if (hd == 128) {
-                for (; g + 4 <= gqa_ratio; g += 4)
-                    rt_paged_attn_gqa4_d128_avx512(c->q + (qh0 + g) * 128, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, c->pos + 1, ds->attn_scale, c->att + (qh0 + g) * 128);
-            }
-#endif
-            for (; g < gqa_ratio; ++g)
-                rt_paged_attn_head(c->q + (qh0 + g) * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, hd, c->pos + 1, ds->attn_scale, att_acc, att_f64, c->att + (qh0 + g) * hd);
-            if (inline_aq) {
-                int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
-                for (int64_t bi = 0; bi < bn; ++bi)
-                    if (!rt_qd_quant_block(c->att + (b0 + bi) * RT_QD_QK, bias, c->qa_d + (b0 + bi) * RT_QD_QK, &c->da_d[b0 + bi], &c->corr_d[b0 + bi], c->tier))
-                        atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-        if (c->skip_lm && li + 1 == ds->n_layers) return;
-        if (inline_aq) {
-            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
-                if (tid == 0) c->bad = true;
-                rt_lv_bar_wait(bar, nt, gen);
-                return;
-            }
-        } else if (ds->mode != 3) {
-            if (tid == 0 && !rt_qd_quant_row(c->att, nb_d, bias, c->qa_d, c->da_d, c->corr_d, c->tier)) c->bad = true;
-            rt_lv_bar_wait(bar, nt, gen);
-            if (c->bad) return;
-        }
-
-        if (ds->mode == 3) {
-            int64_t c0 = d * tid / nt, c1 = d * (tid + 1) / nt;
-            rt_ls_q4g32_range(c->att, L->qw_o, L->sc_o, c->r, d, d, c0, c1);
-            for (int64_t j = c0; j < c1; ++j) c->r[j] = c->x[j] + c->r[j];
-        } else if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, ch_o, memory_order_relaxed);
-                if (u0 >= pq) break;
-                int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_ls_proj_pair(c->tier, ds->mode, c->att, c->qa_d, c->da_d, c->corr_d, L->qw_o, L->sc_o, d, d, u, tmp, u + 1 < u1);
-                    for (int64_t j = 0; j < nc; ++j) c->r[c0 + j] = c->x[c0 + j] + tmp[j];
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
-        } else {
-            int64_t o0 = pq * tid / nt, o1 = pq * (tid + 1) / nt;
-            for (int64_t u = o0; u < o1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->att, c->qa_d, c->da_d, c->corr_d, L->qw_o, L->sc_o, d, d, u, tmp, u + 1 < o1);
-                for (int64_t j = 0; j < nc; ++j) c->r[c0 + j] = c->x[c0 + j] + tmp[j];
-            }
-        }
-        if (tid == 0) atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
-        rt_lv_bar_wait(bar, nt, gen);
-
-        if (tid == 0 && !rt_ls_rmsnorm_prep(ds->mode, c->r, L->norm2_w, c->h, d, ds->invd, ds->eps,
-                                            c->qa_d, c->da_d, c->corr_d, c->tier))
-            c->bad = true;
-        rt_lv_bar_wait(bar, nt, gen);
-        if (c->bad) return;
-
-        if (ds->mode == 3) {
-            int64_t c0 = ff * tid / nt, c1 = ff * (tid + 1) / nt;
-            _Alignas(64) float as[512];
-            bool use_vnni = false;
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-            _Alignas(64) int8_t qe[256], qo[256];
-            _Alignas(64) float da[16];
-            _Alignas(64) int32_t gs[16];
-            if (d <= 512 && (d % 128) == 0 && rt_wpack_vnni_supported())
-                use_vnni = rt_ls_q4g32_quant_a_vnni(c->h, d, qe, qo, da, gs);
-#endif
-            if (!use_vnni && d <= 512) rt_ls_q4g32_split_a(c->h, as, d);
-            float g_loc[512], u_loc[512];
-            for (int64_t b0 = c0; b0 < c1; b0 += 512) {
-                int64_t b1 = b0 + 512 < c1 ? b0 + 512 : c1, nb_l = b1 - b0;
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-                if (use_vnni) {
-                    rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
-                    rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
-                } else
-#endif
-                if (d <= 512) {
-                    rt_ls_q4g32_presplit(as, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
-                    rt_ls_q4g32_presplit(as, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
-                } else {
-                    rt_ls_q4g32_range(c->h, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, nb_l, d, 0, nb_l);
-                    rt_ls_q4g32_range(c->h, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, nb_l, d, 0, nb_l);
-                }
-                int64_t j = 0;
-#if defined(__AVX512F__)
-                for (; j + 16 <= nb_l; j += 16)
-                    _mm512_storeu_ps(c->mlp + b0 + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(g_loc + j)), _mm512_loadu_ps(u_loc + j)));
-#endif
-                for (; j < nb_l; ++j) c->mlp[b0 + j] = rt_silu_f32(g_loc[j]) * u_loc[j];
-            }
-        } else if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, ch_mlp, memory_order_relaxed);
-                if (u0 >= pff) break;
-                int64_t u1 = u0 + ch_mlp < pff ? u0 + ch_mlp : pff;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_g, L->sc_g, ff, d, u, gbuf, u + 1 < u1);
-                    rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_u, L->sc_u, ff, d, u, ubuf, u + 1 < u1);
-                    int64_t j = 0;
-#if defined(__AVX512F__)
-                    for (; j + 16 <= nc; j += 16)
-                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
-#endif
-                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
-                    if (!rt_qd_quant_block(tmp, bias, c->qa_ff + c0, &c->da_ff[u], &c->corr_ff[u], c->tier))
-                        atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
-        } else {
-            int64_t u0 = pff * tid / nt, u1 = pff * (tid + 1) / nt;
-            for (int64_t u = u0; u < u1; ++u) {
-                int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_g, L->sc_g, ff, d, u, gbuf, u + 1 < u1);
-                rt_ls_proj_pair(c->tier, ds->mode, c->h, c->qa_d, c->da_d, c->corr_d, L->qw_u, L->sc_u, ff, d, u, ubuf, u + 1 < u1);
-                int64_t j = 0;
-#if defined(__AVX512F__)
-                for (; j + 16 <= nc; j += 16)
-                    _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + j)), _mm512_loadu_ps(ubuf + j)));
-#endif
-                for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
-                if (!rt_qd_quant_block(tmp, bias, c->qa_ff + c0, &c->da_ff[u], &c->corr_ff[u], c->tier))
-                    atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-        if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
-            if (tid == 0) c->bad = true;
-            rt_lv_bar_wait(bar, nt, gen);
-            return;
-        }
-
-        if (ds->mode == 3) {
-            int64_t c0 = d * tid / nt, c1 = d * (tid + 1) / nt;
-            rt_ls_q4g32_range(c->mlp, L->qw_d, L->sc_d, c->x, d, ff, c0, c1);
-            for (int64_t j = c0; j < c1; ++j) c->x[j] = c->r[j] + c->x[j];
-        } else if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, ch_o, memory_order_relaxed);
-                if (u0 >= pq) break;
-                int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_ls_proj_pair(c->tier, ds->mode, c->mlp, c->qa_ff, c->da_ff, c->corr_ff, L->qw_d, L->sc_d, d, ff, u, tmp, u + 1 < u1);
-                    for (int64_t j = 0; j < nc; ++j) c->x[c0 + j] = c->r[c0 + j] + tmp[j];
-                }
-            }
-            if (tid == 0) {
-                if (li + 1 < ds->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-                else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
-            }
-        } else {
-            int64_t d0 = pq * tid / nt, d1 = pq * (tid + 1) / nt;
-            for (int64_t u = d0; u < d1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_ls_proj_pair(c->tier, ds->mode, c->mlp, c->qa_ff, c->da_ff, c->corr_ff, L->qw_d, L->sc_d, d, ff, u, tmp, u + 1 < d1);
-                for (int64_t j = 0; j < nc; ++j) c->x[c0 + j] = c->r[c0 + j] + tmp[j];
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-
-        if (tid == 0) {
-            if (li + 1 < ds->n_layers) {
-                if (!rt_ls_rmsnorm_prep(ds->mode, c->x, ds->layers[li + 1].norm1_w, c->h, d, ds->invd, ds->eps,
-                                        c->qa_d, c->da_d, c->corr_d, c->tier))
-                    c->bad = true;
-            } else if (!c->skip_lm) {
-                rt_lv_rmsnorm_row(c->x, ds->final_norm_w, c->h, d, ds->invd, ds->eps);
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-        if (c->bad) return;
-    }
-    if (c->skip_lm) return;
-
-    float bv = -FLT_MAX;
-    int64_t bi = -1;
+    const int64_t d = ds->d;
+    float tmp[32], bv = -FLT_MAX;
+    int64_t bi = -1, u0 = 0, u1 = 0;
     double lsum = 0.0;
-    bool nf = false;
-    bool lm_dyn = use_dyn && ds->mode != 3;
-    int64_t st_u0 = plm * tid / nt, st_u1 = plm * (tid + 1) / nt;
-    bool st_done = false;
-    for (;;) {
-        int64_t u0, u1;
-        if (lm_dyn) {
-            u0 = atomic_fetch_add_explicit(&c->dyn_lm, ch_lm, memory_order_relaxed);
-            if (u0 >= plm) break;
-            u1 = u0 + ch_lm < plm ? u0 + ch_lm : plm;
-        } else {
-            if (st_done) break;
-            st_done = true;
-            u0 = st_u0; u1 = st_u1;
-        }
-        for (int64_t u = u0; u < u1; ++u) {
-        int64_t c0 = u * 32, nc = ds->v - c0 < 32 ? ds->v - c0 : 32;
-        if (ds->lm_kind == 1) {
-#if defined(__AVX512F__)
-            rt_qgemm_q8_m1_avx512(c->h, (const int8_t *)(ds->lm_qw + c0 * d), ds->lm_sc + c0,
-                                  tmp, d, 0, nc, RT_QGEMM_IMPL_AVX512);
-#endif
-        } else if (ds->lm_kind == 2) {
-            const uint16_t *wb = ds->lm_f16 + c0 * d;
-            int64_t r = 0;
-#if defined(__AVX512F__)
-            for (; r + 4 <= nc; r += 4) {
-                const uint16_t *r0 = wb + r * d, *r1 = r0 + d, *r2 = r1 + d, *r3 = r2 + d;
-                if (d >= 512 && r + 8 <= nc) {
-                    _mm_prefetch((const char *)((uintptr_t)r3 + (uint64_t)d * 2u), _MM_HINT_T1);
-                    _mm_prefetch((const char *)((uintptr_t)r3 + (uint64_t)d * 4u), _MM_HINT_T1);
-                }
-                __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-                __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
-                __m512 e0 = _mm512_setzero_ps(), e1 = _mm512_setzero_ps();
-                __m512 f0 = _mm512_setzero_ps(), f1 = _mm512_setzero_ps();
-                int64_t j = 0;
-                for (; j + 32 <= d; j += 32) {
-                    __m512 x0 = _mm512_loadu_ps(c->h + j), x1 = _mm512_loadu_ps(c->h + j + 16);
-                    a0 = _mm512_fmadd_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r0 + j))), a0);
-                    a1 = _mm512_fmadd_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r0 + j + 16))), a1);
-                    b0 = _mm512_fmadd_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r1 + j))), b0);
-                    b1 = _mm512_fmadd_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r1 + j + 16))), b1);
-                    e0 = _mm512_fmadd_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r2 + j))), e0);
-                    e1 = _mm512_fmadd_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r2 + j + 16))), e1);
-                    f0 = _mm512_fmadd_ps(x0, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r3 + j))), f0);
-                    f1 = _mm512_fmadd_ps(x1, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(r3 + j + 16))), f1);
-                }
-                rt_avx512_hsum4_store_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(b0, b1),
-                                         _mm512_add_ps(e0, e1), _mm512_add_ps(f0, f1), tmp + r);
-                for (; j < d; ++j) {
-                    float xj = c->h[j];
-                    tmp[r] += xj * rt_qd_f16_to_f32(r0[j]);
-                    tmp[r + 1] += xj * rt_qd_f16_to_f32(r1[j]);
-                    tmp[r + 2] += xj * rt_qd_f16_to_f32(r2[j]);
-                    tmp[r + 3] += xj * rt_qd_f16_to_f32(r3[j]);
-                }
-            }
-#endif
-            for (; r < nc; ++r) {
-                const uint16_t *rr = wb + r * d;
-                float s0 = 0.0f;
-                for (int64_t j = 0; j < d; ++j) s0 += c->h[j] * rt_qd_f16_to_f32(rr[j]);
-                tmp[r] = s0;
-            }
-        } else {
-#if defined(__AVX512F__)
-            const float *wb = ds->lm_fp + c0 * d;
-            int64_t r = 0;
-            for (; r + 4 <= nc; r += 4) {
-                const float *r0 = wb + r * d, *r1 = r0 + d, *r2 = r1 + d, *r3 = r2 + d;
-                __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-                __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
-                int64_t j = 0;
-                for (; j + 16 <= d; j += 16) {
-                    __m512 x = _mm512_loadu_ps(c->h + j);
-                    a0 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r0 + j), a0);
-                    a1 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r1 + j), a1);
-                    a2 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r2 + j), a2);
-                    a3 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r3 + j), a3);
-                }
-                rt_avx512_hsum4_store_ps(a0, a1, a2, a3, tmp + r);
-                for (; j < d; ++j) {
-                    float xj = c->h[j];
-                    tmp[r + 0] += xj * r0[j]; tmp[r + 1] += xj * r1[j];
-                    tmp[r + 2] += xj * r2[j]; tmp[r + 3] += xj * r3[j];
-                }
-            }
-            for (; r < nc; ++r)
-                rt_gemv_f32_nrange(c->h, wb + r * d, tmp + r, 1, d, true, 0, 1);
-#else
-            rt_gemv_f32_nrange(c->h, ds->lm_fp + c0 * d, tmp, nc, d, true, 0, nc);
-#endif
-        }
-            for (int64_t j = 0; j < nc; ++j) {
-                float val = tmp[j];
-                if (rt_qd_nonfinite(val)) nf = true;
-                else {
-                    lsum += (double)val;
-                    if (bi < 0 || val > bv || (val == bv && (c0 + j) < bi)) { bv = val; bi = c0 + j; }
-                }
-            }
-        }
-    }
-    c->best_val[tid] = bv; c->best_idx[tid] = bi; c->sum[tid] = lsum; c->nonfinite[tid] = nf;
-}
-
-/* Batched M=2 draft catch-up + first proposal for ggml_q8_0 / ggml_q4_0 when d_feed_len == 2.
- * Feeds tok0 at pos0 (KV only) and tok1 at pos0+1 (KV + lm_head) in ONE pass over the draft weights,
- * halving DRAM bandwidth on every full-accept round's catch-up. */
-static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar,
-                                int64_t tok0, int64_t tok1, int64_t pos0) {
-    const RtLsDraftSpec *ds = c->ds;
-    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
-    const int64_t gqa_ratio = nh / nk, nb_d = d / RT_QD_QK, nb_ff = ff / RT_QD_QK;
-    const int64_t pq = (d + 31) / 32, pk = (ds->kw + 31) / 32, qkv_tot = pq + 2 * pk;
-    const int64_t pff = (ff + 31) / 32, plm = (ds->v + 31) / 32;
-    const int32_t bias = ds->mode == 1 ? 128 : 8;
-    const RtQdFmt f = ds->mode == 1 ? RT_QD_Q8_0 : RT_QD_Q4_0;
-    const bool use_dyn = (nt >= 8 && qkv_tot >= (int64_t)nt * 4);
-    const int64_t ch_qkv = qkv_tot / ((int64_t)nt * 8) > 1 ? qkv_tot / ((int64_t)nt * 8) : 1;
-    const int64_t ch_o = pq / ((int64_t)nt * 8) > 1 ? pq / ((int64_t)nt * 8) : 1;
-    const int64_t ch_mlp = pff / ((int64_t)nt * 8) > 2 ? pff / ((int64_t)nt * 8) : 2;
-    const int64_t ch_lm = plm / ((int64_t)nt * 8) > 4 ? plm / ((int64_t)nt * 8) : 4;
-    const size_t kv_stride = (size_t)bs * (size_t)hd;
-    const size_t kv_soff0 = (size_t)ds->bt[pos0 / bs] * (size_t)nk * kv_stride + (size_t)(pos0 % bs) * (size_t)hd;
-    const size_t kv_soff1 = (size_t)ds->bt[(pos0 + 1) / bs] * (size_t)nk * kv_stride + (size_t)((pos0 + 1) % bs) * (size_t)hd;
-    const double *cr0 = ds->cos_tab + pos0 * hd, *sr0 = ds->sin_tab + pos0 * hd;
-    const double *cr1 = ds->cos_tab + (pos0 + 1) * hd, *sr1 = ds->sin_tab + (pos0 + 1) * hd;
-    float stack_acc[256], tmp[64], gbuf[64], ubuf[64];
-    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
-    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
-
-    if (tid == 0) {
-        c->bad = false;
-        atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
-        atomic_store_explicit(&c->q_bad_attn, false, memory_order_relaxed);
-        atomic_store_explicit(&c->q_bad_norm2, false, memory_order_relaxed);
-        atomic_store_explicit(&c->q_bad_mlp, false, memory_order_relaxed);
-        atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-    }
-    rt_lv_bar_wait(bar, nt, gen);
-    for (int r = tid; r < 2; r += nt) {
-        int64_t tk = r == 0 ? tok0 : tok1;
-        memcpy(c->x + r * d, ds->emb + tk * d, (size_t)d * sizeof(float));
-        if (!rt_ls_rmsnorm_prep(ds->mode, c->x + r * d, ds->layers[0].norm1_w, c->h + r * d, d, ds->invd, ds->eps,
-                                c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-            atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
-    }
-    rt_lv_bar_wait(bar, nt, gen);
-    if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
-        if (tid == 0) c->bad = true;
-        rt_lv_bar_wait(bar, nt, gen);
-        return;
-    }
-
-    for (int li = 0; li < ds->n_layers; ++li) {
-        const RtLsDraftLayer *L = &ds->layers[li];
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_qkv, ch_qkv, memory_order_relaxed);
-                if (u0 >= qkv_tot) break;
-                int64_t u1 = u0 + ch_qkv < qkv_tot ? u0 + ch_qkv : qkv_tot;
-                for (int64_t u = u0; u < u1; ++u) {
-                    if (u < pq) {
-                        int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                        rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_q, (const uint16_t *)L->sc_q, nb_d, 2 * u, 2, tmp);
-                        memcpy(c->q + c0, tmp, (size_t)nc * sizeof(float));
-                        memcpy(c->q + d + c0, tmp + 32, (size_t)nc * sizeof(float));
-                    } else if (u < pq + pk) {
-                        int64_t p = u - pq, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                        rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_k, (const uint16_t *)L->sc_k, nb_d, 2 * p, 2, tmp);
-                        memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-                        memcpy(c->k + ds->kw + c0, tmp + 32, (size_t)nc * sizeof(float));
-                    } else {
-                        int64_t p = u - pq - pk, c0 = p * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                        rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_v, (const uint16_t *)L->sc_v, nb_d, 2 * p, 2, tmp);
-                        memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-                        memcpy(c->v + ds->kw + c0, tmp + 32, (size_t)nc * sizeof(float));
-                    }
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
-        } else {
-            int64_t q0 = pq * tid / nt, q1 = pq * (tid + 1) / nt;
-            for (int64_t u = q0; u < q1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_q, (const uint16_t *)L->sc_q, nb_d, 2 * u, 2, tmp);
-                memcpy(c->q + c0, tmp, (size_t)nc * sizeof(float));
-                memcpy(c->q + d + c0, tmp + 32, (size_t)nc * sizeof(float));
-            }
-            int64_t k0 = pk * tid / nt, k1 = pk * (tid + 1) / nt;
-            for (int64_t u = k0; u < k1; ++u) {
-                int64_t c0 = u * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_k, (const uint16_t *)L->sc_k, nb_d, 2 * u, 2, tmp);
-                memcpy(c->k + c0, tmp, (size_t)nc * sizeof(float));
-                memcpy(c->k + ds->kw + c0, tmp + 32, (size_t)nc * sizeof(float));
-            }
-            for (int64_t u = k0; u < k1; ++u) {
-                int64_t c0 = u * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_v, (const uint16_t *)L->sc_v, nb_d, 2 * u, 2, tmp);
-                memcpy(c->v + c0, tmp, (size_t)nc * sizeof(float));
-                memcpy(c->v + ds->kw + c0, tmp + 32, (size_t)nc * sizeof(float));
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-
-        bool inline_aq = ((gqa_ratio * hd) % RT_QD_QK) == 0;
-        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
-            float *kh0 = c->k + kv_h * hd, *kh1 = c->k + ds->kw + kv_h * hd;
-            rt_lv_rope_head(kh0, cr0, sr0, hd);
-            rt_lv_rope_head(kh1, cr1, sr1, hd);
-            memcpy(L->k_pool + kv_soff0 + (size_t)kv_h * kv_stride, kh0, (size_t)hd * sizeof(float));
-            memcpy(L->v_pool + kv_soff0 + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
-            memcpy(L->k_pool + kv_soff1 + (size_t)kv_h * kv_stride, kh1, (size_t)hd * sizeof(float));
-            memcpy(L->v_pool + kv_soff1 + (size_t)kv_h * kv_stride, c->v + ds->kw + kv_h * hd, (size_t)hd * sizeof(float));
-            /* On the last layer, row 0 only needs KV written (skip_lm semantics); run attn/MLP only for row 1. */
-            const int r_start = (li + 1 == ds->n_layers) ? 1 : 0;
-            int64_t qh0 = kv_h * gqa_ratio;
-            for (int r = r_start; r < 2; ++r) {
-                const double *cr = r == 0 ? cr0 : cr1, *sr = r == 0 ? sr0 : sr1;
-                int64_t klim = pos0 + 1 + r;
-                for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
-                int64_t g = 0;
-#if defined(__AVX512F__)
-                if (hd == 32) {
-                    for (; g + 2 <= gqa_ratio; g += 2)
-                        rt_paged_attn_gqa2_d32_avx512(c->q + r * d + (qh0 + g) * 32, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, klim, ds->attn_scale, c->att + r * d + (qh0 + g) * 32);
-                } else if (hd == 64) {
-                    for (; g + 4 <= gqa_ratio; g += 4)
-                        rt_paged_attn_gqa4_d64_avx512(c->q + r * d + (qh0 + g) * 64, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, klim, ds->attn_scale, c->att + r * d + (qh0 + g) * 64);
-                } else if (hd == 128) {
-                    for (; g + 4 <= gqa_ratio; g += 4)
-                        rt_paged_attn_gqa4_d128_avx512(c->q + r * d + (qh0 + g) * 128, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, klim, ds->attn_scale, c->att + r * d + (qh0 + g) * 128);
-                }
-#endif
-                for (; g < gqa_ratio; ++g)
-                    rt_paged_attn_head(c->q + r * d + (qh0 + g) * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, bs, hd, klim, ds->attn_scale, att_acc, att_f64, c->att + r * d + (qh0 + g) * hd);
-                if (inline_aq) {
-                    int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
-                    for (int64_t bi = 0; bi < bn; ++bi)
-                        if (!rt_qd_quant_block(c->att + r * d + (b0 + bi) * RT_QD_QK, bias,
-                                               c->qa_d + r * d + (b0 + bi) * RT_QD_QK,
-                                               &c->da_d[r * nb_d + b0 + bi], &c->corr_d[r * nb_d + b0 + bi], c->tier))
-                            atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
-                }
-            }
-        }
-        const int r_start = (li + 1 == ds->n_layers) ? 1 : 0;
-        const int64_t m_tail = 2 - r_start;
-        rt_lv_bar_wait(bar, nt, gen);
-        if (inline_aq) {
-            if (atomic_load_explicit(&c->q_bad_attn, memory_order_relaxed)) {
-                if (tid == 0) c->bad = true;
-                rt_lv_bar_wait(bar, nt, gen);
-                return;
-            }
-        } else {
-            for (int r = r_start + tid; r < 2; r += nt)
-                if (!rt_qd_quant_row(c->att + r * d, nb_d, bias, c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-                    atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
-            rt_lv_bar_wait(bar, nt, gen);
-            if (atomic_load_explicit(&c->q_bad_attn, memory_order_relaxed)) {
-                if (tid == 0) c->bad = true;
-                rt_lv_bar_wait(bar, nt, gen);
-                return;
-            }
-        }
-
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_o, ch_o, memory_order_relaxed);
-                if (u0 >= pq) break;
-                int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, m_tail, tmp);
-                    for (int64_t ri = 0; ri < m_tail; ++ri) {
-                        int64_t ro = (r_start + ri) * d;
-                        for (int64_t j = 0; j < nc; ++j) c->r[ro + c0 + j] = c->x[ro + c0 + j] + tmp[ri * 32 + j];
-                    }
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
-        } else {
-            int64_t o0 = pq * tid / nt, o1 = pq * (tid + 1) / nt;
-            for (int64_t u = o0; u < o1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, m_tail, tmp);
-                for (int64_t ri = 0; ri < m_tail; ++ri) {
-                    int64_t ro = (r_start + ri) * d;
-                    for (int64_t j = 0; j < nc; ++j) c->r[ro + c0 + j] = c->x[ro + c0 + j] + tmp[ri * 32 + j];
-                }
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-
-        for (int r = r_start + tid; r < 2; r += nt)
-            if (!rt_ls_rmsnorm_prep(ds->mode, c->r + r * d, L->norm2_w, c->h + r * d, d, ds->invd, ds->eps,
-                                    c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-                atomic_store_explicit(&c->q_bad_norm2, true, memory_order_relaxed);
-        rt_lv_bar_wait(bar, nt, gen);
-        if (atomic_load_explicit(&c->q_bad_norm2, memory_order_relaxed)) {
-            if (tid == 0) c->bad = true;
-            rt_lv_bar_wait(bar, nt, gen);
-            return;
-        }
-
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_mlp, ch_mlp, memory_order_relaxed);
-                if (u0 >= pff) break;
-                int64_t u1 = u0 + ch_mlp < pff ? u0 + ch_mlp : pff;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, m_tail, gbuf);
-                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, m_tail, ubuf);
-                    for (int64_t ri = 0; ri < m_tail; ++ri) {
-                        int r = r_start + (int)ri;
-                        int64_t j = 0;
-#if defined(__AVX512F__)
-                        for (; j + 16 <= nc; j += 16)
-                            _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + ri * 32 + j)), _mm512_loadu_ps(ubuf + ri * 32 + j)));
-#endif
-                        for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
-                        if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
-                            atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
-                    }
-                }
-            }
-            if (tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
-        } else {
-            int64_t u0 = pff * tid / nt, u1 = pff * (tid + 1) / nt;
-            for (int64_t u = u0; u < u1; ++u) {
-                int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, m_tail, gbuf);
-                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, m_tail, ubuf);
-                for (int64_t ri = 0; ri < m_tail; ++ri) {
-                    int r = r_start + (int)ri;
-                    int64_t j = 0;
-#if defined(__AVX512F__)
-                    for (; j + 16 <= nc; j += 16)
-                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + ri * 32 + j)), _mm512_loadu_ps(ubuf + ri * 32 + j)));
-#endif
-                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
-                    if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
-                        atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
-                }
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-        if (atomic_load_explicit(&c->q_bad_mlp, memory_order_relaxed)) {
-            if (tid == 0) c->bad = true;
-            rt_lv_bar_wait(bar, nt, gen);
-            return;
-        }
-
-        if (use_dyn) {
-            for (;;) {
-                int64_t u0 = atomic_fetch_add_explicit(&c->dyn_down, ch_o, memory_order_relaxed);
-                if (u0 >= pq) break;
-                int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
-                for (int64_t u = u0; u < u1; ++u) {
-                    int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_ff + r_start * ff, ff, c->da_ff + r_start * nb_ff, c->corr_ff + r_start * nb_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, m_tail, tmp);
-                    for (int64_t ri = 0; ri < m_tail; ++ri) {
-                        int64_t ro = (r_start + ri) * d;
-                        for (int64_t j = 0; j < nc; ++j) c->x[ro + c0 + j] = c->r[ro + c0 + j] + tmp[ri * 32 + j];
-                    }
-                }
-            }
-            if (tid == 0) {
-                if (li + 1 < ds->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
-                else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
-            }
-        } else {
-            int64_t d0 = pq * tid / nt, d1 = pq * (tid + 1) / nt;
-            for (int64_t u = d0; u < d1; ++u) {
-                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_ff + r_start * ff, ff, c->da_ff + r_start * nb_ff, c->corr_ff + r_start * nb_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, m_tail, tmp);
-                for (int64_t ri = 0; ri < m_tail; ++ri) {
-                    int64_t ro = (r_start + ri) * d;
-                    for (int64_t j = 0; j < nc; ++j) c->x[ro + c0 + j] = c->r[ro + c0 + j] + tmp[ri * 32 + j];
-                }
-            }
-        }
-        rt_lv_bar_wait(bar, nt, gen);
-
-        if (li + 1 < ds->n_layers) {
-            for (int r = tid; r < 2; r += nt)
-                if (!rt_ls_rmsnorm_prep(ds->mode, c->x + r * d, ds->layers[li + 1].norm1_w, c->h + r * d, d, ds->invd, ds->eps,
-                                        c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-                    atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
-            rt_lv_bar_wait(bar, nt, gen);
-            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
-                if (tid == 0) c->bad = true;
-                rt_lv_bar_wait(bar, nt, gen);
-                return;
-            }
-        } else {
-            /* Only row 1 (tok1) needs final_norm + lm_head to propose props[0]! */
-            if (tid == 0) rt_lv_rmsnorm_row(c->x + d, ds->final_norm_w, c->h, d, ds->invd, ds->eps);
-            rt_lv_bar_wait(bar, nt, gen);
-        }
-    }
-
-    float bv = -FLT_MAX;
-    int64_t bi = -1;
-    double lsum = 0.0;
-    bool nf = false;
-    int64_t st_u0 = plm * tid / nt, st_u1 = plm * (tid + 1) / nt;
-    bool st_done = false;
-    for (;;) {
-        int64_t u0, u1;
-        if (use_dyn) {
-            u0 = atomic_fetch_add_explicit(&c->dyn_lm, ch_lm, memory_order_relaxed);
-            if (u0 >= plm) break;
-            u1 = u0 + ch_lm < plm ? u0 + ch_lm : plm;
-        } else {
-            if (st_done) break;
-            st_done = true;
-            u0 = st_u0; u1 = st_u1;
-        }
+    bool nf = false, st_done = false;
+    while (rt_ls_next_slab(lm_dyn, &c->dyn_lm, ch_lm, plm, tid, nt, &st_done, &u0, &u1)) {
         for (int64_t u = u0; u < u1; ++u) {
             int64_t c0 = u * 32, nc = ds->v - c0 < 32 ? ds->v - c0 : 32;
             if (ds->lm_kind == 1) {
@@ -4767,7 +3982,32 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                     tmp[r] = s0;
                 }
             } else {
+#if defined(__AVX512F__)
+                const float *wb = ds->lm_fp + c0 * d;
+                int64_t r = 0;
+                for (; r + 4 <= nc; r += 4) {
+                    const float *r0 = wb + r * d, *r1 = r0 + d, *r2 = r1 + d, *r3 = r2 + d;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                    int64_t j = 0;
+                    for (; j + 16 <= d; j += 16) {
+                        __m512 x = _mm512_loadu_ps(c->h + j);
+                        a0 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r0 + j), a0);
+                        a1 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r1 + j), a1);
+                        a2 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r2 + j), a2);
+                        a3 = _mm512_fmadd_ps(x, _mm512_loadu_ps(r3 + j), a3);
+                    }
+                    rt_avx512_hsum4_store_ps(a0, a1, a2, a3, tmp + r);
+                    for (; j < d; ++j) {
+                        float xj = c->h[j];
+                        tmp[r + 0] += xj * r0[j]; tmp[r + 1] += xj * r1[j];
+                        tmp[r + 2] += xj * r2[j]; tmp[r + 3] += xj * r3[j];
+                    }
+                }
+                for (; r < nc; ++r) rt_gemv_f32_nrange(c->h, wb + r * d, tmp + r, 1, d, true, 0, 1);
+#else
                 rt_gemv_f32_nrange(c->h, ds->lm_fp + c0 * d, tmp, nc, d, true, 0, nc);
+#endif
             }
             for (int64_t j = 0; j < nc; ++j) {
                 float val = tmp[j];
@@ -4782,23 +4022,370 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
     c->best_val[tid] = bv; c->best_idx[tid] = bi; c->sum[tid] = lsum; c->nonfinite[tid] = nf;
 }
 
+/* GGML quantized draft projection tile: m_rows == 1 preserves VNNI pf_next fast path, m_rows == 2 runs rt_qd_tile. */
+static inline void rt_ls_ggml_proj(const RtLsDraftCtx *c, RtQdFmt f, const int8_t *qa, int64_t lda,
+                                   const float *da, const int32_t *corr, const uint8_t *qw, const void *sc,
+                                   int64_t n, int64_t k, int64_t nb, int64_t u, int64_t m_rows,
+                                   float *out, bool pf_next) {
+    if (m_rows == 1) rt_ls_proj_pair(c->tier, c->ds->mode, c->h, qa, da, corr, qw, sc, n, k, u, out, pf_next);
+    else rt_qd_tile(c->tier, f, qa, lda, da, corr, qw, (const uint16_t *)sc, nb, 2 * u, m_rows, out);
+}
+
+/* Single-token q4_g32 draft body sharing caller's barrier & generation counter. */
+static void rt_ls_draft_q4g32_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar) {
+    const RtLsDraftSpec *ds = c->ds;
+    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
+    const int64_t gqa_ratio = nh / nk;
+    const size_t kv_stride = (size_t)bs * (size_t)hd;
+    const size_t kv_soff = (size_t)ds->bt[c->pos / bs] * (size_t)nk * kv_stride + (size_t)(c->pos % bs) * (size_t)hd;
+    const double *cr = ds->cos_tab + c->pos * hd, *sr = ds->sin_tab + c->pos * hd;
+    float stack_acc[RT_LV_ATTN_STACK_CAP];
+    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
+    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
+
+    if (tid == 0) {
+        c->bad = false;
+        memcpy(c->x, ds->emb + c->tok * d, (size_t)d * sizeof(float));
+        rt_lv_rmsnorm_row(c->x, ds->layers[0].norm1_w, c->h, d, ds->invd, ds->eps);
+    }
+    rt_lv_bar_wait(bar, nt, gen);
+
+    for (int li = 0; li < ds->n_layers; ++li) {
+        const RtLsDraftLayer *L = &ds->layers[li];
+        bool use_vnni = false;
+        _Alignas(64) float as[512];
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
+        _Alignas(64) int8_t qe[256], qo[256];
+        _Alignas(64) float da[16];
+        _Alignas(64) int32_t gs[16];
+        if (d <= 512 && (d % 128) == 0 && rt_wpack_vnni_supported())
+            use_vnni = rt_ls_q4g32_quant_a_vnni(c->h, d, qe, qo, da, gs);
+        if (use_vnni) {
+            rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
+            rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+            rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+        } else
+#endif
+        if (d <= 512) {
+            rt_ls_q4g32_split_a(c->h, as, d);
+            rt_ls_q4g32_presplit(as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
+            rt_ls_q4g32_presplit(as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+            rt_ls_q4g32_presplit(as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+        } else {
+            rt_ls_q4g32_range(c->h, L->qw_q, L->sc_q, c->q, d, d, d * tid / nt, d * (tid + 1) / nt);
+            rt_ls_q4g32_range(c->h, L->qw_k, L->sc_k, c->k, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+            rt_ls_q4g32_range(c->h, L->qw_v, L->sc_v, c->v, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
+            float *kh = c->k + kv_h * hd;
+            rt_lv_rope_head(kh, cr, sr, hd);
+            memcpy(L->k_pool + kv_soff + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+            memcpy(L->v_pool + kv_soff + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
+            if (c->skip_lm && li + 1 == ds->n_layers) continue;
+            int64_t qh0 = kv_h * gqa_ratio;
+            rt_lv_gqa_attn(c->q + qh0 * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, gqa_ratio, bs, hd,
+                           c->pos + 1, ds->attn_scale, cr, sr, att_acc, att_f64, c->att + qh0 * hd);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+        if (c->skip_lm && li + 1 == ds->n_layers) return;
+
+        int64_t c0 = d * tid / nt, c1 = d * (tid + 1) / nt;
+        rt_ls_q4g32_range(c->att, L->qw_o, L->sc_o, c->r, d, d, c0, c1);
+        for (int64_t j = c0; j < c1; ++j) c->r[j] = c->x[j] + c->r[j];
+        rt_lv_bar_wait(bar, nt, gen);
+
+        if (tid == 0) rt_lv_rmsnorm_row(c->r, L->norm2_w, c->h, d, ds->invd, ds->eps);
+        rt_lv_bar_wait(bar, nt, gen);
+
+        int64_t f0 = ff * tid / nt, f1 = ff * (tid + 1) / nt;
+        use_vnni = false;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
+        if (d <= 512 && (d % 128) == 0 && rt_wpack_vnni_supported())
+            use_vnni = rt_ls_q4g32_quant_a_vnni(c->h, d, qe, qo, da, gs);
+#endif
+        if (!use_vnni && d <= 512) rt_ls_q4g32_split_a(c->h, as, d);
+        float g_loc[512], u_loc[512];
+        for (int64_t b0 = f0; b0 < f1; b0 += 512) {
+            int64_t b1 = b0 + 512 < f1 ? b0 + 512 : f1, nb_l = b1 - b0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
+            if (use_vnni) {
+                rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
+                rt_ls_q4g32_vnni(qe, qo, da, gs, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
+            } else
+#endif
+            if (d <= 512) {
+                rt_ls_q4g32_presplit(as, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
+                rt_ls_q4g32_presplit(as, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
+            } else {
+                rt_ls_q4g32_range(c->h, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, nb_l, d, 0, nb_l);
+                rt_ls_q4g32_range(c->h, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, nb_l, d, 0, nb_l);
+            }
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            for (; j + 16 <= nb_l; j += 16)
+                _mm512_storeu_ps(c->mlp + b0 + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(g_loc + j)), _mm512_loadu_ps(u_loc + j)));
+#endif
+            for (; j < nb_l; ++j) c->mlp[b0 + j] = rt_silu_f32(g_loc[j]) * u_loc[j];
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        rt_ls_q4g32_range(c->mlp, L->qw_d, L->sc_d, c->x, d, ff, c0, c1);
+        for (int64_t j = c0; j < c1; ++j) c->x[j] = c->r[j] + c->x[j];
+        rt_lv_bar_wait(bar, nt, gen);
+
+        if (tid == 0) {
+            if (li + 1 < ds->n_layers) rt_lv_rmsnorm_row(c->x, ds->layers[li + 1].norm1_w, c->h, d, ds->invd, ds->eps);
+            else if (!c->skip_lm) rt_lv_rmsnorm_row(c->x, ds->final_norm_w, c->h, d, ds->invd, ds->eps);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+    }
+    if (!c->skip_lm) rt_ls_draft_lm_head(c, tid, nt, (ds->v + 31) / 32, 4, false);
+}
+
+/* Unified M=1 / M=2 GGML (q8_0 / q4_0) draft body sharing caller's barrier & generation counter. */
+static void rt_ls_draft_ggml_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar,
+                                  int m_rows, int64_t tok0, int64_t tok1, int64_t pos0) {
+    const RtLsDraftSpec *ds = c->ds;
+    const int64_t d = ds->d, ff = ds->ff, nh = ds->nh, nk = ds->nk, hd = ds->hd, bs = ds->bs;
+    const int64_t gqa_ratio = nh / nk, nb_d = d / RT_QD_QK, nb_ff = ff / RT_QD_QK;
+    W7LvSched sc;
+    (void)w7cf_lv_worker_sched(d, ds->kw, ff, ds->v, nt, 1, (uint8_t *)&sc, sizeof(sc));
+    const int64_t pq = sc.uq, pk = sc.uk, qkv_tot = sc.qkv_tot, pff = sc.uff, plm = sc.ulm;
+    const int32_t bias = ds->mode == 1 ? 128 : 8;
+    const RtQdFmt f = ds->mode == 1 ? RT_QD_Q8_0 : RT_QD_Q4_0;
+    const bool use_dyn = sc.use_dyn != 0;
+    const int64_t ch_qkv = sc.ch_qkv, ch_o = sc.ch_o, ch_mlp = sc.ch_mlp, ch_lm = sc.ch_lm;
+    const size_t kv_stride = (size_t)bs * (size_t)hd;
+    size_t kv_soff[2];
+    kv_soff[0] = (size_t)ds->bt[pos0 / bs] * (size_t)nk * kv_stride + (size_t)(pos0 % bs) * (size_t)hd;
+    kv_soff[1] = m_rows == 2
+                     ? (size_t)ds->bt[(pos0 + 1) / bs] * (size_t)nk * kv_stride + (size_t)((pos0 + 1) % bs) * (size_t)hd
+                     : 0u;
+    float stack_acc[RT_LV_ATTN_STACK_CAP], tmp[64], gbuf[64], ubuf[64];
+    float *att_acc = c->attn_scratch ? (c->attn_scratch + (size_t)tid * (size_t)hd) : stack_acc;
+    double *att_f64 = c->attn_scratch_f64 ? (c->attn_scratch_f64 + (size_t)tid * (size_t)hd) : NULL;
+
+    if (tid == 0) {
+        c->bad = false;
+        atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_attn, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_norm2, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_mlp, false, memory_order_relaxed);
+        atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+    }
+    rt_lv_bar_wait(bar, nt, gen);
+    for (int r = tid; r < m_rows; r += nt) {
+        int64_t tk = r == 0 ? tok0 : tok1;
+        memcpy(c->x + r * d, ds->emb + tk * d, (size_t)d * sizeof(float));
+        if (!rt_ls_rmsnorm_prep(ds->mode, c->x + r * d, ds->layers[0].norm1_w, c->h + r * d, d, ds->invd, ds->eps,
+                                c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
+            atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+    }
+    rt_lv_bar_wait(bar, nt, gen);
+    if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+        if (tid == 0) c->bad = true;
+        rt_lv_bar_wait(bar, nt, gen);
+        return;
+    }
+
+    for (int li = 0; li < ds->n_layers; ++li) {
+        const RtLsDraftLayer *L = &ds->layers[li];
+        int64_t u0 = 0, u1 = 0;
+        bool st_done = false;
+        if (use_dyn) {
+            while (rt_ls_next_slab(true, &c->dyn_qkv, ch_qkv, qkv_tot, tid, nt, &st_done, &u0, &u1)) {
+                for (int64_t u = u0; u < u1; ++u) {
+                    const uint8_t *qw = u < pq ? L->qw_q : (u < pq + pk ? L->qw_k : L->qw_v);
+                    const void *scw = u < pq ? L->sc_q : (u < pq + pk ? L->sc_k : L->sc_v);
+                    float *dst = u < pq ? c->q : (u < pq + pk ? c->k : c->v);
+                    int64_t out_w = u < pq ? d : ds->kw;
+                    int64_t p = u < pq ? u : (u < pq + pk ? u - pq : u - pq - pk);
+                    int64_t c0 = p * 32, nc = out_w - c0 < 32 ? out_w - c0 : 32;
+                    bool pf = u + 1 < u1 && ((u < pq && u + 1 < pq) || (u >= pq && u < pq + pk && u + 1 < pq + pk) || u >= pq + pk);
+                    rt_ls_ggml_proj(c, f, c->qa_d, d, c->da_d, c->corr_d, qw, scw, out_w, d, nb_d, p, m_rows, tmp, pf);
+                    for (int r = 0; r < m_rows; ++r) memcpy(dst + r * out_w + c0, tmp + r * 32, (size_t)nc * sizeof(float));
+                }
+            }
+            if (tid == 0) atomic_store_explicit(&c->dyn_o, 0, memory_order_relaxed);
+        } else {
+            int64_t q0 = pq * tid / nt, q1 = pq * (tid + 1) / nt;
+            for (int64_t u = q0; u < q1; ++u) {
+                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                rt_ls_ggml_proj(c, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_q, L->sc_q, d, d, nb_d, u, m_rows, tmp, u + 1 < q1);
+                for (int r = 0; r < m_rows; ++r) memcpy(c->q + r * d + c0, tmp + r * 32, (size_t)nc * sizeof(float));
+            }
+            int64_t k0 = pk * tid / nt, k1 = pk * (tid + 1) / nt;
+            for (int kvp = 0; kvp < 2; ++kvp) {
+                const uint8_t *qw = kvp == 0 ? L->qw_k : L->qw_v;
+                const void *scw = kvp == 0 ? L->sc_k : L->sc_v;
+                float *dst = kvp == 0 ? c->k : c->v;
+                for (int64_t u = k0; u < k1; ++u) {
+                    int64_t c0 = u * 32, nc = ds->kw - c0 < 32 ? ds->kw - c0 : 32;
+                    rt_ls_ggml_proj(c, f, c->qa_d, d, c->da_d, c->corr_d, qw, scw, ds->kw, d, nb_d, u, m_rows, tmp, u + 1 < k1);
+                    for (int r = 0; r < m_rows; ++r) memcpy(dst + r * ds->kw + c0, tmp + r * 32, (size_t)nc * sizeof(float));
+                }
+            }
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        const int r_start = (li + 1 == ds->n_layers && (m_rows == 2 || c->skip_lm)) ? 1 : 0;
+        const int64_t m_tail = m_rows - r_start;
+        bool inline_aq = ((gqa_ratio * hd) % RT_QD_QK) == 0;
+        for (int64_t kv_h = tid; kv_h < nk; kv_h += nt) {
+            for (int r = 0; r < m_rows; ++r) {
+                const double *cr = ds->cos_tab + (pos0 + r) * hd, *sr = ds->sin_tab + (pos0 + r) * hd;
+                float *kh = c->k + r * ds->kw + kv_h * hd;
+                rt_lv_rope_head(kh, cr, sr, hd);
+                memcpy(L->k_pool + kv_soff[r] + (size_t)kv_h * kv_stride, kh, (size_t)hd * sizeof(float));
+                memcpy(L->v_pool + kv_soff[r] + (size_t)kv_h * kv_stride, c->v + r * ds->kw + kv_h * hd, (size_t)hd * sizeof(float));
+            }
+            int64_t qh0 = kv_h * gqa_ratio;
+            for (int r = r_start; r < m_rows; ++r) {
+                const double *cr = ds->cos_tab + (pos0 + r) * hd, *sr = ds->sin_tab + (pos0 + r) * hd;
+                rt_lv_gqa_attn(c->q + r * d + qh0 * hd, L->k_pool, L->v_pool, ds->bt, nk, kv_h, gqa_ratio, bs, hd,
+                               pos0 + 1 + r, ds->attn_scale, cr, sr, att_acc, att_f64, c->att + r * d + qh0 * hd);
+                if (inline_aq) {
+                    int64_t b0 = (qh0 * hd) / RT_QD_QK, bn = (gqa_ratio * hd) / RT_QD_QK;
+                    for (int64_t bi = 0; bi < bn; ++bi)
+                        if (!rt_qd_quant_block(c->att + r * d + (b0 + bi) * RT_QD_QK, bias,
+                                               c->qa_d + r * d + (b0 + bi) * RT_QD_QK,
+                                               &c->da_d[r * nb_d + b0 + bi], &c->corr_d[r * nb_d + b0 + bi], c->tier))
+                            atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
+                }
+            }
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+        if (m_tail <= 0) return;
+        if (!inline_aq) {
+            for (int r = r_start + tid; r < m_rows; r += nt)
+                if (!rt_qd_quant_row(c->att + r * d, nb_d, bias, c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
+                    atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
+            rt_lv_bar_wait(bar, nt, gen);
+        }
+        if (atomic_load_explicit(&c->q_bad_attn, memory_order_relaxed)) {
+            if (tid == 0) c->bad = true;
+            rt_lv_bar_wait(bar, nt, gen);
+            return;
+        }
+
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_o, ch_o, pq, tid, nt, &st_done, &u0, &u1)) {
+            for (int64_t u = u0; u < u1; ++u) {
+                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                rt_ls_ggml_proj(c, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d,
+                                L->qw_o, L->sc_o, d, d, nb_d, u, m_tail, tmp, u + 1 < u1);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int64_t ro = (r_start + ri) * d;
+                    for (int64_t j = 0; j < nc; ++j) c->r[ro + c0 + j] = c->x[ro + c0 + j] + tmp[ri * 32 + j];
+                }
+            }
+        }
+        if (use_dyn && tid == 0) atomic_store_explicit(&c->dyn_mlp, 0, memory_order_relaxed);
+        rt_lv_bar_wait(bar, nt, gen);
+
+        for (int r = r_start + tid; r < m_rows; r += nt)
+            if (!rt_ls_rmsnorm_prep(ds->mode, c->r + r * d, L->norm2_w, c->h + r * d, d, ds->invd, ds->eps,
+                                    c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
+                atomic_store_explicit(&c->q_bad_norm2, true, memory_order_relaxed);
+        rt_lv_bar_wait(bar, nt, gen);
+        if (atomic_load_explicit(&c->q_bad_norm2, memory_order_relaxed)) {
+            if (tid == 0) c->bad = true;
+            rt_lv_bar_wait(bar, nt, gen);
+            return;
+        }
+
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_mlp, ch_mlp, pff, tid, nt, &st_done, &u0, &u1)) {
+            for (int64_t u = u0; u < u1; ++u) {
+                int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
+                rt_ls_ggml_proj(c, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d,
+                                L->qw_g, L->sc_g, ff, d, nb_d, u, m_tail, gbuf, u + 1 < u1);
+                rt_ls_ggml_proj(c, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d,
+                                L->qw_u, L->sc_u, ff, d, nb_d, u, m_tail, ubuf, u + 1 < u1);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int r = r_start + (int)ri;
+                    int64_t j = 0;
+#if defined(__AVX512F__)
+                    for (; j + 16 <= nc; j += 16)
+                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + ri * 32 + j)), _mm512_loadu_ps(ubuf + ri * 32 + j)));
+#endif
+                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
+                    if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
+                        atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
+                }
+            }
+        }
+        if (use_dyn && tid == 0) atomic_store_explicit(&c->dyn_down, 0, memory_order_relaxed);
+        rt_lv_bar_wait(bar, nt, gen);
+        if (atomic_load_explicit(&c->q_bad_mlp, memory_order_relaxed)) {
+            if (tid == 0) c->bad = true;
+            rt_lv_bar_wait(bar, nt, gen);
+            return;
+        }
+
+        st_done = false;
+        while (rt_ls_next_slab(use_dyn, &c->dyn_down, ch_o, pq, tid, nt, &st_done, &u0, &u1)) {
+            for (int64_t u = u0; u < u1; ++u) {
+                int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
+                rt_ls_ggml_proj(c, f, c->qa_ff + r_start * ff, ff, c->da_ff + r_start * nb_ff, c->corr_ff + r_start * nb_ff,
+                                L->qw_d, L->sc_d, d, ff, nb_ff, u, m_tail, tmp, u + 1 < u1);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int64_t ro = (r_start + ri) * d;
+                    for (int64_t j = 0; j < nc; ++j) c->x[ro + c0 + j] = c->r[ro + c0 + j] + tmp[ri * 32 + j];
+                }
+            }
+        }
+        if (use_dyn && tid == 0) {
+            if (li + 1 < ds->n_layers) atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
+            else atomic_store_explicit(&c->dyn_lm, 0, memory_order_relaxed);
+        }
+        rt_lv_bar_wait(bar, nt, gen);
+
+        if (li + 1 < ds->n_layers) {
+            for (int r = tid; r < m_rows; r += nt)
+                if (!rt_ls_rmsnorm_prep(ds->mode, c->x + r * d, ds->layers[li + 1].norm1_w, c->h + r * d, d, ds->invd, ds->eps,
+                                        c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
+                    atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+            rt_lv_bar_wait(bar, nt, gen);
+            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+                if (tid == 0) c->bad = true;
+                rt_lv_bar_wait(bar, nt, gen);
+                return;
+            }
+        } else if (m_rows == 2 || !c->skip_lm) {
+            if (tid == 0) rt_lv_rmsnorm_row(c->x + (m_rows - 1) * d, ds->final_norm_w, c->h, d, ds->invd, ds->eps);
+            rt_lv_bar_wait(bar, nt, gen);
+        }
+    }
+    if (m_rows == 2 || !c->skip_lm) rt_ls_draft_lm_head(c, tid, nt, plm, ch_lm, use_dyn);
+}
+
+/* Persistent body of a single draft token step sharing caller's barrier & generation counter. */
+static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar) {
+    if (c->ds->mode == 3) rt_ls_draft_q4g32_body(c, tid, nt, gen, bar);
+    else rt_ls_draft_ggml_body(c, tid, nt, gen, bar, 1, c->tok, 0, c->pos);
+}
+
+/* Batched M=2 draft catch-up + first proposal for ggml_q8_0 / ggml_q4_0 when d_feed_len == 2. */
+static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, RtLvBar *bar,
+                                int64_t tok0, int64_t tok1, int64_t pos0) {
+    rt_ls_draft_ggml_body(c, tid, nt, gen, bar, 2, tok0, tok1, pos0);
+}
+
 /* Persistent single-pool context for the entire CPU_LLAMA_SPEC_RUN loop (1 rt_pool_run total!). */
 typedef struct {
     RtLsDraftCtx *dctx;
     RtLvCtx *tctx;
     RtLvSpec *ts;
     const int32_t *d_pref, *t_pref, *eos_ids;
-    int64_t pending0, base_pos, d_base, d_plen, t_base, t_plen, n_eos, k_draft, max_new, t_bs;
+    int64_t d_plen, t_plen, n_eos, t_w;
     int64_t *emitted;
-    int64_t n_emit, accepted, drafted, rounds, status, finish_code;
-    int64_t d_kv_committed, t_kv_committed;
-    /* Control flags broadcast by tid 0 before each barrier */
-    int phase; /* 0 = done, 1 = draft step, 2 = target verify/prefill */
-    int64_t cur_pos, d_kv_len, t_kv_len, pending, kcur, z_streak, skip, d_feed_len, k_eff;
+    W7LsState st;
     int64_t d_feed[64], props[RT_LV_MAX_M];
     int32_t t_toks[RT_LV_MAX_M], t_poss[RT_LV_MAX_M], t_slots[2 * RT_LV_MAX_M];
     double ema_td, ema_tv; /* Online per-draft-step & per-verify-round wall-clock ns for optimal k* */
-    bool stop0;
 } RtLsSpecLoop;
 
 /* Monotonic wall-clock nanoseconds helper for online cost-optimal draft horizon tuning. */
@@ -4853,32 +4440,21 @@ static inline int64_t rt_ls_reduce_target(const RtLvCtx *tctx, int nt, int64_t r
     return (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) ? -1 : bi;
 }
 
-/* Plain-step backoff after z consecutive zero-accept rounds. With a cumulative acceptance rate
- * below 1/4, each probe costs a draft catch-up plus a wider verify that cannot pay back, so the
- * second miss skips 16 steps and the third stops drafting for the rest of the request. Otherwise
- * the short 2/4/8 schedule keeps probing. Mirrored by spec-backoff-skip in lib/ml/infer_engine.aln. */
-static inline int64_t rt_ls_backoff_skip(int64_t z, int64_t accepted, int64_t drafted, int64_t max_new) {
-    if (z < 2) return 0;
-    if (accepted * 4 < drafted) return z == 2 ? 16 : max_new;
-    return z == 2 ? 2 : (z == 3 ? 4 : 8);
-}
-
 /* Single persistent pool worker running optional prefills + ALL speculative rounds with zero pool joins! */
 static void rt_ls_spec_worker(void *arg, int tid, int nt) {
     RtLsSpecLoop *L = (RtLsSpecLoop *)arg;
     RtLvBar *bar = &L->tctx->bar;
     uint32_t gen = 0u;
+    const int64_t bt_bytes = L->t_w * 4, em_bytes = L->st.max_new * 8, eos_bytes = L->n_eos * 4;
 
     /* 1. Optional inline target prompt prefill. */
     if (L->t_plen > 0) {
         if (tid == 0) {
             L->ts->M = L->t_plen;
-            for (int64_t r = 0; r < L->t_plen; ++r) {
-                int64_t pos = L->t_base + r;
-                L->t_toks[r] = L->t_pref[r]; L->t_poss[r] = (int32_t)pos;
-                L->t_slots[2 * r] = L->ts->bt[pos / L->t_bs];
-                L->t_slots[2 * r + 1] = (int32_t)(pos % L->t_bs);
-            }
+            (void)w7cf_ls_fill_target_slots((const uint8_t *)&L->st, sizeof(L->st), (const uint8_t *)L->ts->bt, bt_bytes,
+                                            (const uint8_t *)L->t_pref, L->t_plen * 4, 1, L->t_plen,
+                                            (uint8_t *)L->t_toks, sizeof(L->t_toks), (uint8_t *)L->t_poss, sizeof(L->t_poss),
+                                            (uint8_t *)L->t_slots, sizeof(L->t_slots));
             L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
         }
         rt_lv_bar_wait(bar, nt, &gen);
@@ -4886,40 +4462,35 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
         rt_lv_bar_wait(bar, nt, &gen);
         if (tid == 0) {
             int64_t bi = rt_ls_reduce_target(L->tctx, nt, L->t_plen - 1);
-            if (bi < 0) L->status = 2;
-            else L->pending0 = bi;
+            if (bi < 0) L->st.status = 2; else L->st.pending0 = bi;
         }
     }
-    if (tid == 0 && L->status == 0) {
-        L->emitted[L->n_emit++] = L->pending0;
-        for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == L->pending0) { L->stop0 = true; L->finish_code = 1; }
-        L->cur_pos = L->base_pos; L->t_kv_len = L->base_pos; L->t_kv_committed = L->t_kv_len - L->t_base;
-        L->d_kv_len = L->d_base; L->d_kv_committed = 0; L->pending = L->pending0;
-        L->kcur = L->k_draft; L->z_streak = 0; L->skip = 0;
-        L->d_feed_len = 1; L->d_feed[0] = L->pending0;
+    if (tid == 0) {
+        (void)w7cf_ls_init_state((uint8_t *)&L->st, sizeof(L->st), (const uint8_t *)L->eos_ids, eos_bytes,
+                                 L->n_eos, (uint8_t *)L->emitted, em_bytes, (uint8_t *)L->d_feed, sizeof(L->d_feed));
     }
     rt_lv_bar_wait(bar, nt, &gen);
-    if (L->status != 0 || L->stop0 || L->n_emit >= L->max_new) return;
+    if (L->st.status != 0 || L->st.stop0 != 0 || L->st.n_emit >= L->st.max_new) return;
 
     /* 2. Optional inline draft prompt prefill (skipped when k_draft == 0 target-only mode). */
-    if (L->k_draft > 0) {
+    if (L->st.k_draft > 0) {
 #if defined(__AVX512F__)
         if (L->d_plen >= 2 && L->d_plen <= 16 && L->dctx->ds->mode == 3 && L->dctx->ds->ff <= 1024 && L->dctx->u_buf) {
-            if (tid == 0) rt_ls_draft_prefill_q4_m(L->dctx, L->d_pref, L->d_base, L->d_plen);
+            if (tid == 0) rt_ls_draft_prefill_q4_m(L->dctx, L->d_pref, L->st.d_base, L->d_plen);
         } else
 #endif
         {
             for (int64_t pi = 0; pi < L->d_plen; ++pi) {
-                if (tid == 0) { L->dctx->tok = L->d_pref[pi]; L->dctx->pos = L->d_base + pi; L->dctx->skip_lm = true; }
+                if (tid == 0) { L->dctx->tok = L->d_pref[pi]; L->dctx->pos = L->st.d_base + pi; L->dctx->skip_lm = true; }
                 rt_lv_bar_wait(bar, nt, &gen);
                 rt_ls_draft_body(L->dctx, tid, nt, &gen, bar);
                 rt_lv_bar_wait(bar, nt, &gen);
-                if (L->dctx->bad) { if (tid == 0) L->status = 2; rt_lv_bar_wait(bar, nt, &gen); return; }
+                if (L->dctx->bad) { if (tid == 0) L->st.status = 2; rt_lv_bar_wait(bar, nt, &gen); return; }
             }
         }
         if (tid == 0) {
-            L->d_kv_len = L->base_pos;
-            L->d_kv_committed = L->d_kv_len - L->d_base;
+            L->st.d_kv_len = L->st.base_pos;
+            L->st.d_kv_committed = L->st.d_kv_len - L->st.d_base;
         }
         rt_lv_bar_wait(bar, nt, &gen);
     }
@@ -4927,59 +4498,38 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
     /* 3. Main speculative decode loop inside ONE persistent rt_pool_run! */
     for (;;) {
         if (tid == 0) {
-            if (L->status != 0 || L->stop0 || L->n_emit >= L->max_new) {
-                L->phase = 0;
-            } else {
-                int64_t budget = L->max_new - L->n_emit - 1;
-                L->k_eff = L->kcur < budget ? L->kcur : budget;
-                if (L->k_eff <= 0 || L->skip > 0 || L->d_feed_len >= 64) {
-                    if (L->skip > 0) L->skip--;
-                    L->phase = 2; /* plain 1-token target step */
-                    L->ts->M = 1;
-                    L->t_toks[0] = (int32_t)L->pending; L->t_poss[0] = (int32_t)L->cur_pos;
-                    L->t_slots[0] = L->ts->bt[L->cur_pos / L->t_bs];
-                    L->t_slots[1] = (int32_t)(L->cur_pos % L->t_bs);
-                    L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
-                } else {
-                    L->phase = 1; /* draft k_eff + verify M = k_eff + 1 */
-                }
-            }
+            int64_t ph = w7cf_ls_next_step((uint8_t *)&L->st, sizeof(L->st), (const uint8_t *)L->ts->bt, bt_bytes,
+                                           (uint8_t *)L->t_toks, sizeof(L->t_toks), (uint8_t *)L->t_poss, sizeof(L->t_poss),
+                                           (uint8_t *)L->t_slots, sizeof(L->t_slots));
+            if (ph == 2) { L->ts->M = 1; L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots; }
         }
         rt_lv_bar_wait(bar, nt, &gen);
-        if (L->phase == 0) break;
+        if (L->st.phase == 0) break;
 
-        if (L->phase == 2) {
+        if (L->st.phase == 2) {
             rt_lv_worker_body(L->tctx, tid, nt, &gen);
             rt_lv_bar_wait(bar, nt, &gen);
             if (tid == 0) {
                 int64_t bi = rt_ls_reduce_target(L->tctx, nt, 0);
-                if (bi < 0) L->status = 2;
-                else {
-                    L->cur_pos++; L->t_kv_len = L->cur_pos; L->t_kv_committed = L->t_kv_len - L->t_base;
-                    L->rounds++; L->emitted[L->n_emit++] = bi; L->pending = bi;
-                    if (L->d_feed_len < 64) L->d_feed[L->d_feed_len++] = bi;
-                    for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == bi) { L->stop0 = true; L->finish_code = 1; }
-                }
+                (void)w7cf_ls_commit_plain((uint8_t *)&L->st, sizeof(L->st), bi, (const uint8_t *)L->eos_ids, eos_bytes,
+                                           L->n_eos, (uint8_t *)L->emitted, em_bytes, (uint8_t *)L->d_feed, sizeof(L->d_feed));
             }
             continue;
         }
 
         /* Phase 1a: feed d_feed + propose k_eff tokens. Use batched M=2 pass when fl == 2 on ggml draft! */
-        int64_t fl = L->d_feed_len, ke = L->k_eff, dpos0 = L->d_kv_len;
+        int64_t fl = L->st.d_feed_len, ke = L->st.k_eff, dpos0 = L->st.d_kv_len;
         double ts_d0 = tid == 0 ? rt_ls_now_ns() : 0.0;
         bool d_bad = false;
         if (fl == 2 && L->dctx->ds->mode != 3) {
             rt_ls_draft_body_m2(L->dctx, tid, nt, &gen, bar, L->d_feed[0], L->d_feed[1], dpos0);
             rt_lv_bar_wait(bar, nt, &gen);
             if (tid == 0) {
-                if (L->dctx->bad) L->status = 2;
-                else {
-                    int64_t bi = rt_ls_reduce_draft(L->dctx, nt);
-                    if (bi < 0) L->status = 2; else L->props[0] = bi;
-                }
+                int64_t bi = L->dctx->bad ? -1 : rt_ls_reduce_draft(L->dctx, nt);
+                if (bi < 0) L->st.status = 2; else L->props[0] = bi;
             }
             rt_lv_bar_wait(bar, nt, &gen);
-            if (L->status != 0) d_bad = true;
+            if (L->st.status != 0) d_bad = true;
         } else {
             for (int64_t fi = 0; fi < fl; ++fi) {
                 if (tid == 0) { L->dctx->tok = L->d_feed[fi]; L->dctx->pos = dpos0 + fi; L->dctx->skip_lm = (fi + 1 < fl); }
@@ -4987,14 +4537,14 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
                 rt_ls_draft_body(L->dctx, tid, nt, &gen, bar);
                 rt_lv_bar_wait(bar, nt, &gen);
                 if (tid == 0) {
-                    if (L->dctx->bad) L->status = 2;
+                    if (L->dctx->bad) L->st.status = 2;
                     else if (fi + 1 == fl) {
                         int64_t bi = rt_ls_reduce_draft(L->dctx, nt);
-                        if (bi < 0) L->status = 2; else L->props[0] = bi;
+                        if (bi < 0) L->st.status = 2; else L->props[0] = bi;
                     }
                 }
                 rt_lv_bar_wait(bar, nt, &gen);
-                if (L->status != 0) { d_bad = true; break; }
+                if (L->st.status != 0) { d_bad = true; break; }
             }
         }
         if (d_bad) break;
@@ -5005,10 +4555,10 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
             rt_lv_bar_wait(bar, nt, &gen);
             if (tid == 0) {
                 int64_t bi = rt_ls_reduce_draft(L->dctx, nt);
-                if (bi < 0) L->status = 2; else L->props[pi] = bi;
+                if (bi < 0) L->st.status = 2; else L->props[pi] = bi;
             }
             rt_lv_bar_wait(bar, nt, &gen);
-            if (L->status != 0) { d_bad = true; break; }
+            if (L->st.status != 0) { d_bad = true; break; }
         }
         if (d_bad) break;
 
@@ -5021,16 +4571,11 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
                 double dt_d = (ts_v0 - ts_d0) / (double)n_dsteps;
                 L->ema_td = L->ema_td > 0.0 ? (0.5 * L->ema_td + 0.5 * dt_d) : dt_d;
             }
-            int64_t M = ke + 1;
-            L->ts->M = M;
-            L->t_toks[0] = (int32_t)L->pending;
-            for (int64_t pi = 0; pi < ke; ++pi) L->t_toks[1 + pi] = (int32_t)L->props[pi];
-            for (int64_t r = 0; r < M; ++r) {
-                int64_t pos = L->cur_pos + r;
-                L->t_poss[r] = (int32_t)pos;
-                L->t_slots[2 * r] = L->ts->bt[pos / L->t_bs];
-                L->t_slots[2 * r + 1] = (int32_t)(pos % L->t_bs);
-            }
+            L->ts->M = ke + 1;
+            (void)w7cf_ls_fill_target_slots((const uint8_t *)&L->st, sizeof(L->st), (const uint8_t *)L->ts->bt, bt_bytes,
+                                            (const uint8_t *)L->props, sizeof(L->props), 0, ke + 1,
+                                            (uint8_t *)L->t_toks, sizeof(L->t_toks), (uint8_t *)L->t_poss, sizeof(L->t_poss),
+                                            (uint8_t *)L->t_slots, sizeof(L->t_slots));
             L->ts->toks = L->t_toks; L->ts->poss = L->t_poss; L->ts->slots = L->t_slots;
         }
         rt_lv_bar_wait(bar, nt, &gen);
@@ -5040,46 +4585,23 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
         if (tid == 0) {
             double dt_v = rt_ls_now_ns() - ts_v0;
             L->ema_tv = L->ema_tv > 0.0 ? (0.5 * L->ema_tv + 0.5 * dt_v) : dt_v;
-            int64_t M = ke + 1;
-            int64_t a = 0, last_tok = -1, rows_used = 0;
-            bool row_bad = false;
             /* Inspect only the reachable verification prefix before checking later proposal rows. */
+            int64_t M = ke + 1, t_res[RT_LV_MAX_M] = { 0 };
+            int64_t a_pre = 0;
             for (int64_t r = 0; r < M; ++r) {
-                int64_t tok = rt_ls_reduce_target(L->tctx, nt, r);
-                if (tok < 0) { L->status = 2; row_bad = true; break; }
-                rows_used = r + 1;
-                last_tok = tok;
-                bool agree = (r < ke) && (tok == L->props[r]);
-                L->emitted[L->n_emit++] = tok;
-                for (int64_t e = 0; e < L->n_eos; ++e) if (L->eos_ids[e] == tok) { L->stop0 = true; L->finish_code = 1; }
-                if (agree) a++;
-                if (L->stop0 || L->n_emit >= L->max_new || !agree) break;
+                t_res[r] = rt_ls_reduce_target(L->tctx, nt, r);
+                if (t_res[r] < 0) break;
+                if (L->st.n_emit + r + 1 >= L->st.max_new) break;
+                if (r < ke && t_res[r] == L->props[r]) a_pre++;
+                else break;
             }
-            if (!row_bad) {
-                L->drafted += ke; L->rounds++; L->accepted += a;
-                /* Commit only reachable input rows actually fed into KV (never an accepted EOS/final output token). */
-                L->t_kv_len = L->cur_pos + rows_used;
-                L->t_kv_committed = L->t_kv_len - L->t_base;
-                L->d_kv_len = L->cur_pos + (rows_used <= ke ? rows_used : ke);
-                L->d_kv_committed = L->d_kv_len - L->d_base;
-                if (!L->stop0 && L->n_emit < L->max_new) {
-                    L->cur_pos += a + 1;
-                    int64_t k_opt = rt_ls_optimal_k(L->accepted, L->drafted, L->k_draft, L->ema_td, L->ema_tv);
-                    if (a == ke) {
-                        L->d_feed_len = 2; L->d_feed[0] = L->props[ke - 1]; L->d_feed[1] = last_tok;
-                        int64_t k_next = ke * 2 < L->k_draft ? ke * 2 : L->k_draft;
-                        L->kcur = k_next < k_opt ? k_next : k_opt;
-                        L->z_streak = 0; L->skip = 0;
-                    } else {
-                        L->d_feed_len = 1; L->d_feed[0] = last_tok;
-                        int64_t k_next = a + 1 < L->k_draft ? a + 1 : L->k_draft;
-                        L->kcur = k_next < k_opt ? k_next : k_opt;
-                        L->z_streak = a == 0 ? L->z_streak + 1 : 0;
-                        L->skip = rt_ls_backoff_skip(L->z_streak, L->accepted, L->drafted, L->max_new);
-                    }
-                    L->pending = last_tok;
-                }
-            }
+            /* Commit only reachable input rows actually fed into KV (never an accepted EOS/final output token). */
+            int64_t k_opt = rt_ls_optimal_k(L->st.accepted + a_pre, L->st.drafted + ke, L->st.k_draft,
+                                            L->ema_td, L->ema_tv);
+            (void)w7cf_ls_commit_verify((uint8_t *)&L->st, sizeof(L->st), (const uint8_t *)t_res, M * 8,
+                                        (const uint8_t *)L->props, sizeof(L->props), (const uint8_t *)L->eos_ids, eos_bytes,
+                                        L->n_eos, k_opt,
+                                        (uint8_t *)L->emitted, em_bytes, (uint8_t *)L->d_feed, sizeof(L->d_feed));
         }
     }
 }
@@ -5087,31 +4609,61 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
 /* Validates a draft quantized weight + scale slot pair for mode (1=ggml_q8_0, 2=ggml_q4_0, 3=q4_g32). */
 static bool rt_ls_qslot(RtState *st, int mode, int64_t hw, int64_t hs, int64_t n, int64_t k,
                         const uint8_t **ow, const void **os) {
-    if (n < 1 || k < 32 || (k % 32) != 0) return false;
-    if (mode == 3) {
-        int64_t w_n = 0, s_n = 0;
-        if (!rt_lv_mul_i64(n, k / 2, &w_n) || !rt_lv_mul_i64(n, k / 32, &s_n)) return false;
-        const RtSlot *sw = rt_lv_slot(st, hw, DT_U8, w_n);
-        const RtSlot *ss = rt_lv_slot(st, hs, DT_F32, s_n);
-        if (!sw || !ss) return false;
-        *ow = (const uint8_t *)sw->host_ptr; *os = ss->host_ptr;
-        return true;
-    }
-    RtQdFmt f = mode == 1 ? RT_QD_Q8_0 : RT_QD_Q4_0;
-    int64_t np = rt_qd_alloc_panels(n), nb = k / RT_QD_QK, nbp = 0, w_n = 0, s_n = 0;
-    if (!rt_lv_mul_i64(np, nb, &nbp) || !rt_lv_mul_i64(nbp, rt_qd_panel_block_bytes(f), &w_n) ||
-        !rt_lv_mul_i64(nbp, (int64_t)RT_QD_NR, &s_n))
-        return false;
-    const RtSlot *sw = rt_lv_slot(st, hw, DT_U8, w_n);
-    const RtSlot *ss = rt_lv_slot(st, hs, DT_F16, s_n);
+    int64_t sz[3];
+    if (!w7cf_ls_qslot_sizes(mode, n, k, (uint8_t *)sz, sizeof(sz))) return false;
+    const RtSlot *sw = rt_lv_slot(st, hw, DT_U8, sz[0]), *ss = rt_lv_slot(st, hs, (RtDtype)sz[2], sz[1]);
     if (!sw || !ss) return false;
-    *ow = (const uint8_t *)sw->host_ptr; *os = ss->host_ptr;
+    if (ow) *ow = (const uint8_t *)sw->host_ptr;
+    if (os) *os = ss->host_ptr;
+    return true;
+}
+
+/* Resolves & validates one draft layer + KV pair (L_out may be NULL during pre-alloc validation). */
+static bool rt_ls_resolve_draft_layer(RtState *st, int mode, const int64_t *dl, const int64_t *kv2,
+                                      const W7LsGeom *g, RtLsDraftLayer *L_out, int64_t *min_blocks) {
+    const RtSlot *n1 = rt_lv_slot(st, dl[0], DT_F32, g->d), *n2 = rt_lv_slot(st, dl[9], DT_F32, g->d);
+    float *kp = NULL, *vp = NULL;
+    int64_t nb = 0;
+    const uint8_t *w[7];
+    const void *s[7];
+    if (!n1 || !n2 || !rt_lv_kv_pair(st, kv2[0], kv2[1], g->nk, g->d_bs, g->hd, &kp, &vp, &nb) ||
+        !rt_ls_qslot(st, mode, dl[1], dl[2], g->d, g->d, &w[0], &s[0]) ||
+        !rt_ls_qslot(st, mode, dl[3], dl[4], g->kw, g->d, &w[1], &s[1]) ||
+        !rt_ls_qslot(st, mode, dl[5], dl[6], g->kw, g->d, &w[2], &s[2]) ||
+        !rt_ls_qslot(st, mode, dl[7], dl[8], g->d, g->d, &w[3], &s[3]) ||
+        !rt_ls_qslot(st, mode, dl[10], dl[11], g->ff, g->d, &w[4], &s[4]) ||
+        !rt_ls_qslot(st, mode, dl[12], dl[13], g->ff, g->d, &w[5], &s[5]) ||
+        !rt_ls_qslot(st, mode, dl[14], dl[15], g->d, g->ff, &w[6], &s[6]))
+        return false;
+    if (L_out) {
+        L_out->norm1_w = (const float *)n1->host_ptr;
+        L_out->norm2_w = (const float *)n2->host_ptr;
+        L_out->qw_q = w[0];
+        L_out->sc_q = s[0];
+        L_out->qw_k = w[1];
+        L_out->sc_k = s[1];
+        L_out->qw_v = w[2];
+        L_out->sc_v = s[2];
+        L_out->qw_o = w[3];
+        L_out->sc_o = s[3];
+        L_out->qw_g = w[4];
+        L_out->sc_g = s[4];
+        L_out->qw_u = w[5];
+        L_out->sc_u = s[5];
+        L_out->qw_d = w[6];
+        L_out->sc_d = s[6];
+        L_out->k_pool = kp;
+        L_out->v_pool = vp;
+        L_out->num_blocks = nb;
+    }
+    if (min_blocks && nb < *min_blocks) *min_blocks = nb;
     return true;
 }
 
 /* CPU_LLAMA_SPEC_RUN packed_desc_i64 meta_i32 k_draft max_new: runs optional inline prompt prefill
  * plus all speculative decoding rounds in ONE single RPC with O(1) KV rollback and exact greedy parity.
- * packed_desc_i64 packs [d_desc(19+16*nl), t_desc(17+9*nl), d_kv(2*nl), t_kv(2*nl)] into one upload. */
+ * packed_desc_i64 packs [d_desc(19+16*nl), t_desc(17+9*nl), d_kv(2*nl), t_kv(2*nl)] into one upload.
+ * Exact KV write extent: when max_new == 1 no post-prefill KV row is written; k_draft == 0 writes no draft KV. */
 static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot *meta_s,
                                  int64_t k_draft, int64_t max_new, uint64_t *out_h,
                                  char *errcode, char *errbuf, size_t errsz) {
@@ -5120,70 +4672,31 @@ static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot
         pack_s->dtype != DT_I64 || meta_s->dtype != DT_I32 || !pack_s->host_ptr || !meta_s->host_ptr ||
         k_draft < 0 || k_draft >= RT_LV_MAX_M || max_new < 1 || max_new > 65536)
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid CPU_LLAMA_SPEC_RUN args");
-    if (pack_s->numel < 40 || meta_s->numel < 9)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN descriptor too short");
-    const int64_t *DD = (const int64_t *)pack_s->host_ptr;
-    int64_t nl = DD[0];
-    if (nl < 1 || nl > RT_LV_MAX_LAYERS || pack_s->numel != 36 + 29 * nl)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN packed descriptor size mismatch");
-    const int64_t *TD = DD + 19 + 16 * nl;
-    const int64_t *dkv = TD + 17 + 9 * nl;
-    const int64_t *tkv = dkv + 2 * nl;
-    const int32_t *M0 = (const int32_t *)meta_s->host_ptr;
-    int64_t pending0 = M0[0], base_pos = M0[1], d_base = M0[2], d_plen = M0[3];
-    int64_t t_base = M0[4], t_plen = M0[5], d_w = M0[6], t_w = M0[7], n_eos = M0[8];
-    if (base_pos < 0 || d_base < 0 || d_plen < 0 || d_plen > 64 || d_base + d_plen != base_pos ||
-        (k_draft == 0 && d_plen != 0) ||
-        t_base < 0 || t_plen < 0 || t_plen > 1 || t_base + t_plen != base_pos ||
-        d_w < 1 || t_w < 1 || n_eos < 0 || n_eos > 64 ||
-        meta_s->numel != 9 + d_plen + t_plen + n_eos + d_w + t_w)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "CPU_LLAMA_SPEC_RUN metadata mismatch");
-    int64_t d = TD[1], ff = TD[2], nh = TD[3], nk = TD[4], hd = TD[5];
-    int64_t v = TD[6], t_npos = TD[7], t_bs = TD[9];
-    int64_t d_mode = DD[12], d_npos = DD[7], d_bs = DD[9];
-    int64_t nh_hd = 0, kw = 0, vd = 0, dd = 0, kwd = 0, ffd = 0, dn_hd = 0, tn_hd = 0;
-    bool mode_ok = k_draft == 0 ? (d_mode == 0) : (d_mode == 1 || d_mode == 2 || d_mode == 3);
-    if (TD[0] != nl || DD[1] != d || DD[2] != ff || DD[3] != nh || DD[4] != nk || DD[5] != hd || DD[6] != v ||
-        !mode_ok ||
-        d < 32 || d > INT32_MAX || (d % 32) != 0 || ff < 32 || ff > INT32_MAX || (ff % 32) != 0 ||
-        nh < 1 || nk < 1 || (nh % nk) != 0 || hd < 2 || hd > INT32_MAX || (hd & 1) != 0 ||
-        !rt_lv_mul_i64(nh, hd, &nh_hd) || d != nh_hd || !rt_lv_mul_i64(nk, hd, &kw) ||
-        !rt_lv_mul_i64(v, d, &vd) || !rt_lv_mul_i64(d, d, &dd) || !rt_lv_mul_i64(kw, d, &kwd) ||
-        !rt_lv_mul_i64(ff, d, &ffd) || !rt_lv_mul_i64(d_npos, hd, &dn_hd) || !rt_lv_mul_i64(t_npos, hd, &tn_hd) ||
-        v < 1 || v > 16777216 || d_npos < 1 || d_npos > INT32_MAX || t_npos < 1 || t_npos > INT32_MAX ||
-        (t_plen == 0 && (pending0 < 0 || pending0 >= v)) || t_bs < 1 || t_bs > 64 || d_bs < 1 || d_bs > 64)
-        return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "invalid CPU_LLAMA_SPEC_RUN geometry");
-#if !defined(__AVX512F__)
-    if (k_draft > 0 && d_mode == 3) return rt_op_err(errcode, errbuf, errsz, "UNSUPPORTED", "q4_g32 spec fast path needs AVX-512");
+#if defined(__AVX512F__)
+    int64_t has_avx = 1;
+#else
+    int64_t has_avx = 0;
 #endif
-    uint32_t te_u = (uint32_t)(uint64_t)TD[10], tsc_u = (uint32_t)(uint64_t)TD[11];
-    uint32_t de_u = (uint32_t)(uint64_t)DD[10], dsc_u = (uint32_t)(uint64_t)DD[11];
-    float te_f = 0, tsc_f = 0, de_f = 0, dsc_f = 0;
-    memcpy(&te_f, &te_u, 4); memcpy(&tsc_f, &tsc_u, 4); memcpy(&de_f, &de_u, 4); memcpy(&dsc_f, &dsc_u, 4);
-    if (!isfinite(te_f) || te_f < 0.0f || !isfinite(tsc_f) || !(tsc_f > 0.0f) ||
-        (k_draft > 0 && (!isfinite(de_f) || de_f < 0.0f || !isfinite(dsc_f) || !(dsc_f > 0.0f))))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "invalid eps/scale in CPU_LLAMA_SPEC_RUN");
-    /* Exact KV write extent: when max_new == 1 no post-prefill KV row is written; k_draft == 0 writes no draft KV. */
-    int64_t t_end = max_new > 1 ? (base_pos + max_new - 1) : (t_plen > 0 ? base_pos : t_base);
-    int64_t d_end = (k_draft > 0 && max_new > 1) ? (base_pos + max_new - 1) : d_base;
-    if ((t_end > t_base && (t_end - 1 > INT32_MAX || t_end - 1 >= t_npos || (t_end - 1) / t_bs >= t_w)) ||
-        (d_end > d_base && (d_end - 1 > INT32_MAX || d_end - 1 >= d_npos || (d_end - 1) / d_bs >= d_w)))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "CPU_LLAMA_SPEC_RUN exceeds context/block table");
+    W7LsGeom g;
+    int64_t ge = w7cf_ls_validate_geom((const uint8_t *)pack_s->host_ptr, (int64_t)pack_s->nbytes, pack_s->numel,
+                                       (const uint8_t *)meta_s->host_ptr, (int64_t)meta_s->nbytes, meta_s->numel,
+                                       k_draft, max_new, has_avx, (uint8_t *)&g, sizeof(g));
+    if (ge != 0)
+        return rt_op_err(errcode, errbuf, errsz,
+                         ge == 4 ? "UNSUPPORTED" : (ge <= 3 ? "BAD_SHAPE" : "BAD_ARGS"),
+                         "invalid CPU_LLAMA_SPEC_RUN descriptor or metadata");
 
-    /* Validate all tokens, model/layer/KV handles, and writable block tables BEFORE scratch allocation. */
-    const int32_t *d_pref = M0 + 9;
-    const int32_t *t_pref = M0 + 9 + d_plen;
-    const int32_t *eos_ids = M0 + 9 + d_plen + t_plen;
-    const int32_t *d_bt = M0 + 9 + d_plen + t_plen + n_eos;
-    const int32_t *t_bt = d_bt + d_w;
-    for (int64_t i = 0; i < d_plen; ++i)
-        if (d_pref[i] < 0 || d_pref[i] >= v) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "draft prefix token OOB");
-    for (int64_t i = 0; i < t_plen; ++i)
-        if (t_pref[i] < 0 || t_pref[i] >= v) return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "target prefix token OOB");
+    const int64_t *DD = (const int64_t *)pack_s->host_ptr;
+    const int64_t *TD = DD + 19 + 16 * g.nl;
+    const int64_t *dkv = TD + 17 + 9 * g.nl, *tkv = dkv + 2 * g.nl;
+    const int32_t *M0 = (const int32_t *)meta_s->host_ptr;
+    const int32_t *d_pref = M0 + 9, *t_pref = d_pref + g.d_plen;
+    const int32_t *eos_ids = t_pref + g.t_plen, *d_bt = eos_ids + g.n_eos, *t_bt = d_bt + g.d_w;
 
-    const RtSlot *t_emb = rt_lv_slot(st, TD[12], DT_F32, vd), *t_fn = rt_lv_slot(st, TD[13], DT_F32, d);
-    const RtSlot *t_lm = rt_lv_slot(st, TD[14], DT_F32, vd);
-    const RtSlot *t_cos = rt_lv_slot(st, TD[15], DT_F64, tn_hd), *t_sin = rt_lv_slot(st, TD[16], DT_F64, tn_hd);
+    /* Validate all model/layer/KV handles and writable block tables BEFORE scratch allocation. */
+    const RtSlot *t_emb = rt_lv_slot(st, TD[12], DT_F32, g.vd), *t_fn = rt_lv_slot(st, TD[13], DT_F32, g.d);
+    const RtSlot *t_lm = rt_lv_slot(st, TD[14], DT_F32, g.vd);
+    const RtSlot *t_cos = rt_lv_slot(st, TD[15], DT_F64, g.tn_hd), *t_sin = rt_lv_slot(st, TD[16], DT_F64, g.tn_hd);
     const RtSlot *d_emb = NULL, *d_fn = NULL, *d_cos = NULL, *d_sin = NULL;
     int d_lm_kind = 0;
     const float *d_lm_fp = NULL, *d_lm_sc = NULL;
@@ -5191,20 +4704,18 @@ static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot
     const uint16_t *d_lm_f16 = NULL;
     bool lm_ok = (k_draft == 0);
     if (k_draft > 0) {
-        d_emb = rt_lv_slot(st, DD[13], DT_F32, vd);
-        d_fn = rt_lv_slot(st, DD[14], DT_F32, d);
-        d_cos = rt_lv_slot(st, DD[17], DT_F64, dn_hd);
-        d_sin = rt_lv_slot(st, DD[18], DT_F64, dn_hd);
+        d_emb = rt_lv_slot(st, DD[13], DT_F32, g.vd); d_fn = rt_lv_slot(st, DD[14], DT_F32, g.d);
+        d_cos = rt_lv_slot(st, DD[17], DT_F64, g.dn_hd); d_sin = rt_lv_slot(st, DD[18], DT_F64, g.dn_hd);
         if (DD[16] == -1) {
-            const RtSlot *dl16 = rt_lv_slot(st, DD[15], DT_F16, vd);
+            const RtSlot *dl16 = rt_lv_slot(st, DD[15], DT_F16, g.vd);
             if (dl16) { d_lm_kind = 2; d_lm_f16 = (const uint16_t *)dl16->host_ptr; lm_ok = true; }
         } else if (DD[16] > 0) {
 #if defined(__AVX512F__)
-            const RtSlot *dlw = rt_lv_slot(st, DD[15], DT_U8, vd), *dls = rt_lv_slot(st, DD[16], DT_F32, v);
+            const RtSlot *dlw = rt_lv_slot(st, DD[15], DT_U8, g.vd), *dls = rt_lv_slot(st, DD[16], DT_F32, g.v);
             if (dlw && dls) { d_lm_kind = 1; d_lm_qw = (const uint8_t *)dlw->host_ptr; d_lm_sc = (const float *)dls->host_ptr; lm_ok = true; }
 #endif
         } else {
-            const RtSlot *dlf = rt_lv_slot(st, DD[15], DT_F32, vd);
+            const RtSlot *dlf = rt_lv_slot(st, DD[15], DT_F32, g.vd);
             if (dlf) { d_lm_kind = 0; d_lm_fp = (const float *)dlf->host_ptr; lm_ok = true; }
         }
     }
@@ -5212,235 +4723,196 @@ static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot
         (k_draft > 0 && (!d_emb || !d_fn || !d_cos || !d_sin)))
         return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid model handle in CPU_LLAMA_SPEC_RUN");
 
-    RtLvHSet tkv_seen, dkv_seen;
-    memset(&tkv_seen, 0, sizeof(tkv_seen));
-    for (int i = 0; i < 2 * nl; ++i) {
-        if (tkv[i] <= 0)
-            return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle");
-        if (!rt_lv_hset_insert(&tkv_seen, (uint64_t)tkv[i]))
-            return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
-    }
-    if (k_draft > 0) {
-        memset(&dkv_seen, 0, sizeof(dkv_seen));
-        for (int i = 0; i < 2 * nl; ++i) {
-            if (dkv[i] <= 0)
-                return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "bad KV handle");
-            if (rt_lv_hset_contains(&tkv_seen, (uint64_t)dkv[i]))
-                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "shared draft/target KV pool");
-            if (!rt_lv_hset_insert(&dkv_seen, (uint64_t)dkv[i]))
-                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "duplicate KV pool");
-        }
-    }
+    uint64_t kv_ht[8192];
+    int64_t ke = w7cf_lv_check_kv_handles((const uint8_t *)tkv, g.nl * 16, g.nl,
+                                          (const uint8_t *)dkv, k_draft > 0 ? g.nl * 16 : 0, k_draft > 0 ? 1 : 0,
+                                          (uint8_t *)kv_ht, sizeof(kv_ht));
+    if (ke != 0)
+        return rt_op_err(errcode, errbuf, errsz, ke == 1 ? "BAD_HANDLE" : "BAD_ARGS", "bad or aliased KV pool");
+
     int64_t t_min_blocks = INT64_MAX, d_min_blocks = INT64_MAX;
-    for (int li = 0; li < nl; ++li) {
-        const int64_t *dl = DD + 19 + 16 * li, *tl = TD + 17 + 9 * li;
-        const RtSlot *tn1 = rt_lv_slot(st, tl[0], DT_F32, d), *tn2 = rt_lv_slot(st, tl[5], DT_F32, d);
-        const RtSlot *twq = rt_lv_slot(st, tl[1], DT_F32, dd), *twk = rt_lv_slot(st, tl[2], DT_F32, kwd);
-        const RtSlot *twv = rt_lv_slot(st, tl[3], DT_F32, kwd), *two = rt_lv_slot(st, tl[4], DT_F32, dd);
-        const RtSlot *twg = rt_lv_slot(st, tl[6], DT_F32, ffd), *twu = rt_lv_slot(st, tl[7], DT_F32, ffd);
-        const RtSlot *twd = rt_lv_slot(st, tl[8], DT_F32, ffd);
-        const RtSlot *tkp = rt_lookup_handle(st, (uint64_t)tkv[2 * li]);
-        const RtSlot *tvp = rt_lookup_handle(st, (uint64_t)tkv[2 * li + 1]);
-        if (!tn1 || !tn2 || !twq || !twk || !twv || !two || !twg || !twu || !twd ||
-            !tkp || !tvp || tkp->is_cuda || tvp->is_cuda || !tkp->is_kv_pool || !tvp->is_kv_pool ||
-            tkp->dtype != DT_F32 || tvp->dtype != DT_F32 || !tkp->host_ptr || !tvp->host_ptr ||
-            tkp->kv_meta.n_kv_heads != nk || tvp->kv_meta.n_kv_heads != nk ||
-            tkp->kv_meta.block_size != t_bs || tvp->kv_meta.block_size != t_bs ||
-            tkp->kv_meta.head_dim != hd || tvp->kv_meta.head_dim != hd ||
-            tkp->kv_meta.num_blocks < 1 || tvp->kv_meta.num_blocks != tkp->kv_meta.num_blocks)
+    for (int li = 0; li < g.nl; ++li) {
+        if (rt_lv_resolve_target_layer(st, TD + 17 + 9 * li, tkv + 2 * li, g.d, g.ff, g.kw,
+                                       g.dd, g.kwd, g.ffd, g.nk, g.t_bs, g.hd, false, NULL, &t_min_blocks) != 0 ||
+            (k_draft > 0 && !rt_ls_resolve_draft_layer(st, (int)g.d_mode, DD + 19 + 16 * li, dkv + 2 * li,
+                                                       &g, NULL, &d_min_blocks)))
             return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid layer/KV in CPU_LLAMA_SPEC_RUN");
-        if (tkp->kv_meta.num_blocks < t_min_blocks) t_min_blocks = tkp->kv_meta.num_blocks;
-        if (k_draft > 0) {
-            const uint8_t *tw_dummy = NULL;
-            const void *ts_dummy = NULL;
-            const RtSlot *dn1 = rt_lv_slot(st, dl[0], DT_F32, d), *dn2 = rt_lv_slot(st, dl[9], DT_F32, d);
-            const RtSlot *dkp = rt_lookup_handle(st, (uint64_t)dkv[2 * li]);
-            const RtSlot *dvp = rt_lookup_handle(st, (uint64_t)dkv[2 * li + 1]);
-            if (!dn1 || !dn2 || !dkp || !dvp || dkp->is_cuda || dvp->is_cuda ||
-                !dkp->is_kv_pool || !dvp->is_kv_pool || dkp->dtype != DT_F32 || dvp->dtype != DT_F32 ||
-                !dkp->host_ptr || !dvp->host_ptr ||
-                dkp->kv_meta.n_kv_heads != nk || dvp->kv_meta.n_kv_heads != nk ||
-                dkp->kv_meta.block_size != d_bs || dvp->kv_meta.block_size != d_bs ||
-                dkp->kv_meta.head_dim != hd || dvp->kv_meta.head_dim != hd ||
-                dkp->kv_meta.num_blocks < 1 || dvp->kv_meta.num_blocks != dkp->kv_meta.num_blocks ||
-                !rt_ls_qslot(st, (int)d_mode, dl[1], dl[2], d, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[3], dl[4], kw, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[5], dl[6], kw, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[7], dl[8], d, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[10], dl[11], ff, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[12], dl[13], ff, d, &tw_dummy, &ts_dummy) ||
-                !rt_ls_qslot(st, (int)d_mode, dl[14], dl[15], d, ff, &tw_dummy, &ts_dummy))
-                return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid draft layer/KV in CPU_LLAMA_SPEC_RUN");
-            if (dkp->kv_meta.num_blocks < d_min_blocks) d_min_blocks = dkp->kv_meta.num_blocks;
-        }
     }
-    if (k_draft > 0 && d_end > d_base && !rt_lv_check_writable_bt(d_bt, d_bs, d_base, d_end, d_min_blocks))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "draft block OOB or aliased");
-    if (t_end > t_base && !rt_lv_check_writable_bt(t_bt, t_bs, t_base, t_end, t_min_blocks))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "target block OOB or aliased");
+    if ((k_draft > 0 && g.d_end > g.d_base && !rt_lv_check_writable_bt(d_bt, g.d_w, g.d_bs, g.d_base, g.d_end, d_min_blocks)) ||
+        (g.t_end > g.t_base && !rt_lv_check_writable_bt(t_bt, g.t_w, g.t_bs, g.t_base, g.t_end, t_min_blocks)))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "block OOB or aliased");
 
     rt_pool_init(&st->pool);
-    int64_t max_m = k_draft + 1;
-    if (t_plen > max_m) max_m = t_plen;
-    if (d_plen > max_m) max_m = d_plen;
-    int pool_nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
-    int nt_d = ((double)d * (double)ff < 131072.0) ? 1 : pool_nt;
-    if (nt_d > RT_POOL_MAX_THREADS) nt_d = RT_POOL_MAX_THREADS;
-    int nt_t = nt_d;
-    int nt_max = nt_d;
-    bool need_ubuf = (d_plen >= 2 && d_plen <= 16 && d_mode == 3 && ff <= 1024);
+    W7LsWsReq wreq = {
+        g.d, g.kw, g.ff, g.v, g.hd, k_draft, g.t_plen, g.d_plen, g.d_mode,
+        max_new, st->pool.nthreads, (int64_t)sizeof(RtLsDraftSpec), (int64_t)sizeof(RtLvSpec), (int64_t)RT_MAX_SLOT_BYTES
+    };
+    W7LsWsPlan wp;
+    if (!w7cf_ls_plan_workspace((const uint8_t *)&wreq, sizeof(wreq), (uint8_t *)&wp, sizeof(wp)))
+        return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_SPEC_RUN workspace overflow");
 
-    size_t t1 = 0, t2 = 0, sz_md = 0, sz_mk = 0, sz_mf = 0, sz_lg = 0, sz_ub = 0;
-    size_t sz_qad = 0, sz_dad = 0, sz_qaf = 0, sz_daf = 0, sz_as = 0, sz_af = 0, tot = 0;
-    size_t sz_ds = 0, sz_ts = 0, sz_em = 0, scr_tot = 0;
-    bool ws_ok = rt_lv_mul_sz((size_t)max_m, (size_t)d, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_md) &&
-                 rt_lv_mul_sz((size_t)max_m, (size_t)kw, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mk) &&
-                 rt_lv_mul_sz((size_t)max_m, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_mf) &&
-                 rt_lv_mul_sz((size_t)max_m, (size_t)v, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_lg) &&
-                 (!need_ubuf || (rt_lv_mul_sz((size_t)d_plen, (size_t)ff, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_ub))) &&
-                 rt_lv_align64_sz((size_t)d * 2u, &sz_qad) &&
-                 rt_lv_mul_sz((size_t)(d / 32) * 2u, 4u, &t1) && rt_lv_align64_sz(t1, &sz_dad) &&
-                 rt_lv_align64_sz((size_t)ff * 2u, &sz_qaf) &&
-                 rt_lv_mul_sz((size_t)(ff / 32) * 2u, 4u, &t1) && rt_lv_align64_sz(t1, &sz_daf) &&
-                 (hd <= 256 || (rt_lv_mul_sz((size_t)nt_max, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 4u, &t2) && rt_lv_align64_sz(t2, &sz_as))) &&
-                 (hd <= 128 || (rt_lv_mul_sz((size_t)nt_max, (size_t)hd, &t1) && rt_lv_mul_sz(t1, 8u, &t2) && rt_lv_align64_sz(t2, &sz_af))) &&
-                 rt_lv_mul_sz(5u, sz_md, &tot) && rt_lv_mul_sz(2u, sz_mk, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
-                 rt_lv_add_sz(tot, sz_mf, &tot) && rt_lv_add_sz(tot, sz_lg, &tot) && rt_lv_add_sz(tot, sz_ub, &tot) &&
-                 rt_lv_add_sz(tot, sz_qad, &tot) && rt_lv_mul_sz(2u, sz_dad, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
-                 rt_lv_add_sz(tot, sz_qaf, &tot) && rt_lv_mul_sz(2u, sz_daf, &t1) && rt_lv_add_sz(tot, t1, &tot) &&
-                 rt_lv_add_sz(tot, sz_as, &tot) && rt_lv_add_sz(tot, sz_af, &tot) &&
-                 rt_lv_align64_sz(sizeof(RtLsDraftSpec), &sz_ds) && rt_lv_align64_sz(sizeof(RtLvSpec), &sz_ts) &&
-                 rt_lv_mul_sz((size_t)max_new, sizeof(int64_t), &t1) && rt_lv_align64_sz(t1, &sz_em) &&
-                 rt_lv_add_sz(sz_ds, sz_ts, &scr_tot) && rt_lv_add_sz(scr_tot, sz_em, &scr_tot) &&
-                 rt_lv_add_sz(scr_tot, tot, &scr_tot) && rt_lv_add_sz(scr_tot, 64u, &scr_tot) &&
-                 scr_tot <= RT_MAX_SLOT_BYTES;
-    if (!ws_ok) return rt_op_err(errcode, errbuf, errsz, "OVERFLOW", "CPU_LLAMA_SPEC_RUN workspace overflow");
-
-    uint8_t *scr_base = (uint8_t *)rt_qd_scratch(st, scr_tot);
+    uint8_t *scr_base = (uint8_t *)rt_qd_scratch(st, (size_t)wp.scr_tot);
     if (!scr_base) return rt_op_err(errcode, errbuf, errsz, "OOM", "CPU_LLAMA_SPEC_RUN scratch");
     RtLsDraftSpec *ds = (RtLsDraftSpec *)(void *)scr_base;
-    RtLvSpec *ts = (RtLvSpec *)(void *)(scr_base + sz_ds);
-    int64_t *emitted = (int64_t *)(void *)(scr_base + sz_ds + sz_ts);
-    uint8_t *p = scr_base + sz_ds + sz_ts + sz_em;
+    RtLvSpec *ts = (RtLvSpec *)(void *)(scr_base + wp.sz_ds);
+    int64_t *emitted = (int64_t *)(void *)(scr_base + wp.sz_ds + wp.sz_ts);
+    uint8_t *p = scr_base + wp.sz_ds + wp.sz_ts + wp.sz_em;
 
-    memset(ds, 0, offsetof(RtLsDraftSpec, layers) + (size_t)nl * sizeof(RtLsDraftLayer));
+    uint32_t te_u = (uint32_t)g.te_u32, tsc_u = (uint32_t)g.tsc_u32;
+    uint32_t de_u = (uint32_t)g.de_u32, dsc_u = (uint32_t)g.dsc_u32;
+    memset(ds, 0, offsetof(RtLsDraftSpec, layers) + (size_t)g.nl * sizeof(RtLsDraftLayer));
     if (k_draft > 0) {
-        ds->n_layers = (int)nl; ds->mode = (int)d_mode; ds->d = d; ds->ff = ff; ds->nh = nh; ds->nk = nk;
-        ds->hd = hd; ds->kw = kw; ds->v = v; ds->n_pos = d_npos; ds->width = d_w; ds->bs = d_bs;
-        ds->invd = 1.0f / (float)d; ds->eps = de_f; ds->attn_scale = dsc_f;
-        ds->lm_kind = d_lm_kind; ds->lm_fp = d_lm_fp; ds->lm_qw = d_lm_qw; ds->lm_sc = d_lm_sc; ds->lm_f16 = d_lm_f16;
-        ds->emb = (const float *)d_emb->host_ptr; ds->final_norm_w = (const float *)d_fn->host_ptr;
-        ds->cos_tab = (const double *)d_cos->host_ptr; ds->sin_tab = (const double *)d_sin->host_ptr;
+        ds->n_layers = (int)g.nl;
+        ds->mode = (int)g.d_mode;
+        ds->d = g.d;
+        ds->ff = g.ff;
+        ds->nh = g.nh;
+        ds->nk = g.nk;
+        ds->hd = g.hd;
+        ds->kw = g.kw;
+        ds->v = g.v;
+        ds->n_pos = g.d_npos;
+        ds->width = g.d_w;
+        ds->bs = g.d_bs;
+        ds->invd = 1.0f / (float)g.d;
+        memcpy(&ds->eps, &de_u, 4);
+        memcpy(&ds->attn_scale, &dsc_u, 4);
+        ds->lm_kind = d_lm_kind;
+        ds->lm_fp = d_lm_fp;
+        ds->lm_qw = d_lm_qw;
+        ds->lm_sc = d_lm_sc;
+        ds->lm_f16 = d_lm_f16;
+        ds->emb = (const float *)d_emb->host_ptr;
+        ds->final_norm_w = (const float *)d_fn->host_ptr;
+        ds->cos_tab = (const double *)d_cos->host_ptr;
+        ds->sin_tab = (const double *)d_sin->host_ptr;
         ds->bt = d_bt;
     }
-
-    memset(ts, 0, offsetof(RtLvSpec, layers) + (size_t)nl * sizeof(RtLvLayer));
-    ts->n_layers = (int)nl; ts->M = 1; ts->d = d; ts->ff = ff; ts->nh = nh; ts->nk = nk;
-    ts->hd = hd; ts->kw = kw; ts->v = v; ts->n_pos = t_npos; ts->width = t_w; ts->bs = t_bs;
-    ts->invd = 1.0f / (float)d; ts->eps = te_f; ts->attn_scale = tsc_f;
-    ts->emb = (const float *)t_emb->host_ptr; ts->final_norm_w = (const float *)t_fn->host_ptr;
+    memset(ts, 0, offsetof(RtLvSpec, layers) + (size_t)g.nl * sizeof(RtLvLayer));
+    ts->n_layers = (int)g.nl;
+    ts->M = 1;
+    ts->d = g.d;
+    ts->ff = g.ff;
+    ts->nh = g.nh;
+    ts->nk = g.nk;
+    ts->hd = g.hd;
+    ts->kw = g.kw;
+    ts->v = g.v;
+    ts->n_pos = g.t_npos;
+    ts->width = g.t_w;
+    ts->bs = g.t_bs;
+    ts->invd = 1.0f / (float)g.d;
+    memcpy(&ts->eps, &te_u, 4);
+    memcpy(&ts->attn_scale, &tsc_u, 4);
+    ts->emb = (const float *)t_emb->host_ptr;
+    ts->final_norm_w = (const float *)t_fn->host_ptr;
     ts->lm_w = (const float *)t_lm->host_ptr;
-    ts->cos_tab = (const double *)t_cos->host_ptr; ts->sin_tab = (const double *)t_sin->host_ptr;
+    ts->cos_tab = (const double *)t_cos->host_ptr;
+    ts->sin_tab = (const double *)t_sin->host_ptr;
     ts->bt = t_bt;
-
-    for (int li = 0; li < nl; ++li) {
-        const int64_t *dl = DD + 19 + 16 * li, *tl = TD + 17 + 9 * li;
-        RtLvLayer *TL = &ts->layers[li];
-        if (k_draft > 0) {
-            RtLsDraftLayer *DL = &ds->layers[li];
-            DL->norm1_w = (const float *)rt_lookup_handle(st, (uint64_t)dl[0])->host_ptr;
-            DL->norm2_w = (const float *)rt_lookup_handle(st, (uint64_t)dl[9])->host_ptr;
-            (void)rt_ls_qslot(st, ds->mode, dl[1], dl[2], d, d, &DL->qw_q, &DL->sc_q);
-            (void)rt_ls_qslot(st, ds->mode, dl[3], dl[4], kw, d, &DL->qw_k, &DL->sc_k);
-            (void)rt_ls_qslot(st, ds->mode, dl[5], dl[6], kw, d, &DL->qw_v, &DL->sc_v);
-            (void)rt_ls_qslot(st, ds->mode, dl[7], dl[8], d, d, &DL->qw_o, &DL->sc_o);
-            (void)rt_ls_qslot(st, ds->mode, dl[10], dl[11], ff, d, &DL->qw_g, &DL->sc_g);
-            (void)rt_ls_qslot(st, ds->mode, dl[12], dl[13], ff, d, &DL->qw_u, &DL->sc_u);
-            (void)rt_ls_qslot(st, ds->mode, dl[14], dl[15], d, ff, &DL->qw_d, &DL->sc_d);
-            const RtSlot *dkp = rt_lookup_handle(st, (uint64_t)dkv[2 * li]);
-            const RtSlot *dvp = rt_lookup_handle(st, (uint64_t)dkv[2 * li + 1]);
-            DL->k_pool = (float *)dkp->host_ptr; DL->v_pool = (float *)dvp->host_ptr; DL->num_blocks = dkp->kv_meta.num_blocks;
-        }
-        const RtSlot *tkp = rt_lookup_handle(st, (uint64_t)tkv[2 * li]);
-        const RtSlot *tvp = rt_lookup_handle(st, (uint64_t)tkv[2 * li + 1]);
-        const RtSlot *swq = rt_lookup_handle(st, (uint64_t)tl[1]);
-        const RtSlot *swk = rt_lookup_handle(st, (uint64_t)tl[2]);
-        const RtSlot *swv = rt_lookup_handle(st, (uint64_t)tl[3]);
-        const RtSlot *swo = rt_lookup_handle(st, (uint64_t)tl[4]);
-        const RtSlot *swg = rt_lookup_handle(st, (uint64_t)tl[6]);
-        const RtSlot *swu = rt_lookup_handle(st, (uint64_t)tl[7]);
-        const RtSlot *swd = rt_lookup_handle(st, (uint64_t)tl[8]);
-        TL->norm1_w = (const float *)rt_lookup_handle(st, (uint64_t)tl[0])->host_ptr;
-        TL->norm2_w = (const float *)rt_lookup_handle(st, (uint64_t)tl[5])->host_ptr;
-        TL->wq = (const float *)swq->host_ptr;
-        TL->wk = (const float *)swk->host_ptr;
-        TL->wv = (const float *)swv->host_ptr;
-        TL->wo = (const float *)swo->host_ptr;
-        TL->wg = (const float *)swg->host_ptr;
-        TL->wu = (const float *)swu->host_ptr;
-        TL->wd = (const float *)swd->host_ptr;
-        TL->k_pool = (float *)tkp->host_ptr; TL->v_pool = (float *)tvp->host_ptr; TL->num_blocks = tkp->kv_meta.num_blocks;
+    for (int li = 0; li < g.nl; ++li) {
+        (void)rt_lv_resolve_target_layer(st, TD + 17 + 9 * li, tkv + 2 * li, g.d, g.ff, g.kw,
+                                         g.dd, g.kwd, g.ffd, g.nk, g.t_bs, g.hd, false, &ts->layers[li], NULL);
+        if (k_draft > 0)
+            (void)rt_ls_resolve_draft_layer(st, ds->mode, DD + 19 + 16 * li, dkv + 2 * li, &g, &ds->layers[li], NULL);
     }
 
-    float *buf_x = (float *)(void *)p; p += sz_md;
-    float *buf_h = (float *)(void *)p; p += sz_md;
-    float *buf_r = (float *)(void *)p; p += sz_md;
-    float *buf_q = (float *)(void *)p; p += sz_md;
-    float *buf_att = (float *)(void *)p; p += sz_md;
-    float *buf_k = (float *)(void *)p; p += sz_mk;
-    float *buf_v = (float *)(void *)p; p += sz_mk;
-    float *buf_mlp = (float *)(void *)p; p += sz_mf;
-    float *buf_lg = (float *)(void *)p; p += sz_lg;
-    float *buf_ub = sz_ub ? (float *)(void *)p : NULL; p += sz_ub;
-    int8_t *buf_qad = (int8_t *)p; p += sz_qad;
-    float *buf_dad = (float *)(void *)p; p += sz_dad;
-    int32_t *buf_cod = (int32_t *)(void *)p; p += sz_dad;
-    int8_t *buf_qaf = (int8_t *)p; p += sz_qaf;
-    float *buf_daf = (float *)(void *)p; p += sz_daf;
-    int32_t *buf_cof = (int32_t *)(void *)p; p += sz_daf;
-    float *buf_as = sz_as ? (float *)(void *)p : NULL; p += sz_as;
-    double *buf_af = sz_af ? (double *)(void *)p : NULL; p += sz_af;
+    float *buf_x = (float *)(void *)p; p += wp.sz_md;
+    float *buf_h = (float *)(void *)p; p += wp.sz_md;
+    float *buf_r = (float *)(void *)p; p += wp.sz_md;
+    float *buf_q = (float *)(void *)p; p += wp.sz_md;
+    float *buf_att = (float *)(void *)p; p += wp.sz_md;
+    float *buf_k = (float *)(void *)p; p += wp.sz_mk;
+    float *buf_v = (float *)(void *)p; p += wp.sz_mk;
+    float *buf_mlp = (float *)(void *)p; p += wp.sz_mf;
+    float *buf_lg = (float *)(void *)p; p += wp.sz_lg;
+    float *buf_ub = wp.sz_ub ? (float *)(void *)p : NULL; p += wp.sz_ub;
+    int8_t *buf_qad = (int8_t *)p; p += wp.sz_qad;
+    float *buf_dad = (float *)(void *)p; p += wp.sz_dad;
+    int32_t *buf_cod = (int32_t *)(void *)p; p += wp.sz_dad;
+    int8_t *buf_qaf = (int8_t *)p; p += wp.sz_qaf;
+    float *buf_daf = (float *)(void *)p; p += wp.sz_daf;
+    int32_t *buf_cof = (int32_t *)(void *)p; p += wp.sz_daf;
+    float *buf_as = wp.sz_as ? (float *)(void *)p : NULL; p += wp.sz_as;
+    double *buf_af = wp.sz_af ? (double *)(void *)p : NULL; p += wp.sz_af;
 
     RtLsDraftCtx dctx;
     memset(&dctx, 0, sizeof(dctx));
-    dctx.ds = ds; dctx.tier = rt_qd_tier();
-    dctx.x = buf_x; dctx.h = buf_h; dctx.r = buf_r; dctx.q = buf_q; dctx.att = buf_att;
-    dctx.k = buf_k; dctx.v = buf_v; dctx.mlp = buf_mlp; dctx.u_buf = buf_ub;
-    dctx.qa_d = buf_qad; dctx.da_d = buf_dad; dctx.corr_d = buf_cod;
-    dctx.qa_ff = buf_qaf; dctx.da_ff = buf_daf; dctx.corr_ff = buf_cof;
-    dctx.attn_scratch = buf_as; dctx.attn_scratch_f64 = buf_af;
+    dctx.ds = ds;
+    dctx.tier = rt_qd_tier();
+    dctx.x = buf_x;
+    dctx.h = buf_h;
+    dctx.r = buf_r;
+    dctx.q = buf_q;
+    dctx.att = buf_att;
+    dctx.k = buf_k;
+    dctx.v = buf_v;
+    dctx.mlp = buf_mlp;
+    dctx.u_buf = buf_ub;
+    dctx.qa_d = buf_qad;
+    dctx.da_d = buf_dad;
+    dctx.corr_d = buf_cod;
+    dctx.qa_ff = buf_qaf;
+    dctx.da_ff = buf_daf;
+    dctx.corr_ff = buf_cof;
+    dctx.attn_scratch = buf_as;
+    dctx.attn_scratch_f64 = buf_af;
 
     RtLvCtx tctx;
     memset(&tctx, 0, sizeof(tctx));
     tctx.sp = ts;
-    tctx.x = buf_x; tctx.h = buf_h; tctx.r = buf_r; tctx.q = buf_q; tctx.att = buf_att;
-    tctx.k = buf_k; tctx.v = buf_v; tctx.mlp = buf_mlp; tctx.logits = buf_lg;
-    tctx.attn_scratch = buf_as; tctx.attn_scratch_f64 = buf_af;
+    tctx.x = buf_x;
+    tctx.h = buf_h;
+    tctx.r = buf_r;
+    tctx.q = buf_q;
+    tctx.att = buf_att;
+    tctx.k = buf_k;
+    tctx.v = buf_v;
+    tctx.mlp = buf_mlp;
+    tctx.logits = buf_lg;
+    tctx.attn_scratch = buf_as;
+    tctx.attn_scratch_f64 = buf_af;
 
     RtLsSpecLoop loop;
     memset(&loop, 0, sizeof(loop));
-    loop.dctx = &dctx; loop.tctx = &tctx; loop.ts = ts;
-    loop.d_pref = d_pref; loop.t_pref = t_pref; loop.eos_ids = eos_ids;
-    loop.pending0 = pending0; loop.base_pos = base_pos;
-    loop.d_base = d_base; loop.d_plen = d_plen;
-    loop.t_base = t_base; loop.t_plen = t_plen;
-    loop.n_eos = n_eos; loop.k_draft = k_draft; loop.max_new = max_new; loop.t_bs = t_bs;
+    loop.dctx = &dctx;
+    loop.tctx = &tctx;
+    loop.ts = ts;
+    loop.d_pref = d_pref;
+    loop.t_pref = t_pref;
+    loop.eos_ids = eos_ids;
+    loop.d_plen = g.d_plen;
+    loop.t_plen = g.t_plen;
+    loop.n_eos = g.n_eos;
+    loop.t_w = g.t_w;
     loop.emitted = emitted;
+    loop.st.pending0 = g.pending0;
+    loop.st.base_pos = g.base_pos;
+    loop.st.d_base = g.d_base;
+    loop.st.t_base = g.t_base;
+    loop.st.k_draft = k_draft;
+    loop.st.max_new = max_new;
+    loop.st.t_bs = g.t_bs;
     atomic_init(&tctx.bar.arrived, 0);
     atomic_init(&tctx.bar.gen, 0u);
     atomic_init(&tctx.bar.waiters, 0u);
 
-    if (nt_t == 1) rt_ls_spec_worker(&loop, 0, 1);
-    else rt_pool_run(&st->pool, nt_t, rt_ls_spec_worker, &loop);
+    if (wp.nt == 1) rt_ls_spec_worker(&loop, 0, 1);
+    else rt_pool_run(&st->pool, (int)wp.nt, rt_ls_spec_worker, &loop);
 
-    int64_t out_n = loop.status == 0 ? (8 + loop.n_emit) : 8;
+    int64_t out_n = loop.st.status == 0 ? (8 + loop.st.n_emit) : 8;
     int out_slot = rt_alloc_slot_ex(st, DT_I64, out_n, false, out_h, errbuf, errsz);
     if (out_slot < 0) return rt_op_err(errcode, NULL, 0, "OOM", "");
     int64_t *o = (int64_t *)st->slots[out_slot].host_ptr;
-    o[0] = loop.status; o[1] = loop.n_emit; o[2] = loop.accepted; o[3] = loop.drafted;
-    o[4] = loop.rounds; o[5] = loop.finish_code;
-    o[6] = loop.d_kv_committed; o[7] = loop.t_kv_committed;
-    if (loop.status == 0) memcpy(o + 8, emitted, (size_t)loop.n_emit * sizeof(int64_t));
+    o[0] = loop.st.status;
+    o[1] = loop.st.n_emit;
+    o[2] = loop.st.accepted;
+    o[3] = loop.st.drafted;
+    o[4] = loop.st.rounds;
+    o[5] = loop.st.finish_code;
+    o[6] = loop.st.d_kv_committed;
+    o[7] = loop.st.t_kv_committed;
+    if (loop.st.status == 0) memcpy(o + 8, emitted, (size_t)loop.st.n_emit * sizeof(int64_t));
     return true;
 }
 
