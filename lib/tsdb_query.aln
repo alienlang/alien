@@ -374,8 +374,8 @@
            (scaled (f64* result (f64/ (f64+ (f64+ sampled g1) g2) sampled))))
       (if is-rate (f64/ scaled win-sec) scaled)))
 
-  ;; @opt-hot 100% __pwf non-negative fixnum eval-steps loop with 2-FP register footprint,
-  ;; single-read ts[a2]/ts[b2-1], stride-6-first cursor advance, and exact integer thr shortcut.
+  ;; @opt-hot Non-negative fixnum eval-steps loop with 2-FP register footprint,
+  ;; single-read ts[a2]/ts[b2-1], stride-6-first cursor advance, single va<0 check, and exact integer thr shortcut.
   (def- steps-fast-fx ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec) (rs i64-vec)
                        (te i64) (step i64) (win i64) (abk i64) (krem i64) (pkey i64)
                        (win-sec f64) (c-fac f64))
@@ -399,15 +399,16 @@
               (steps-fast-fx vso tso ts vs rs te2 step win abk2 (fx- krem 4194304) pkey win-sec c-fac)
               (let* ((k (fxand (fxshr krem 1) 2097151)) (is-rate (fx= (fxand krem 1) 1)) (krem2 (fx- krem 4194302))
                      (va (f64-vec-ref vs a2))
+                     (va-neg (f64< va 0.0))
                      (r0 (f64- (f64-vec-ref vs bm1) va))
-                     (r1 (if (f64< va 0.0) (f64+ r0 0.0) r0))
+                     (r1 (if va-neg (f64+ r0 0.0) r0))
                      (result (if (and (fx< rk2 nr) (fx< (rs-at rs rk2) b2)) (reset-add-fx vs rs rk2 nr b2 r1) r1))
                      (dts (u64->fx57 (u64- tlu tfu)))
                      (cnt1 (fx- bm1 a2))
                      (dd0 (u64->fx57 (u64- tfu twu)))
                      (dde (u64->fx57 (u64- teu tlu)))
                      (key (step-geo-key dts cnt1 dd0 dde))
-                     (no-dz (not (and (f64> result 0.0) (not (f64< va 0.0)) (or (fx> dd0 dts) (f64< va result))))))
+                     (no-dz (or va-neg (not (f64> result 0.0)) (and (fx<= dd0 dts) (not (f64< va result))))))
                 (cond
                   ((and no-dz (fx>= key 0) (fx= key pkey))
                    (let* ((scaled (f64* result c-fac))
@@ -878,7 +879,9 @@
     (values -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
 
   ;; @opt-hot Single-pass 100% call-free __pwf tumbling-bucket rollup for non-negative [0, 2^57) timestamps:
-  ;; zero bias adds, deferred k/cnt unpack, and inline leading-NaN handling without restarting on NaN buckets.
+  ;; invariant mx is non-NaN eliminates per-sample and bucket-close NaN checks (IEEE f64> naturally ignores NaN x!).
+  ;; A rare bucket starting with NaN transitions one-way into self-tail-recursive bkt-scan-neg! (or bkt-bail >= 2^56),
+  ;; keeping O(1) stack even under --wasm-no-tail-call with zero mutual recursion.
   (def- bkt-scan-fx! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
                       (ts i64-vec) (vs f64-vec) (i i64) (size i64) (lim i64)
                       (kc i64) (sum f64) (mx f64)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
@@ -889,12 +892,12 @@
             (bkt-bail)
             (bkt-finish (fx+ k 1) cap
                         (i64-vec-set bs k (fx- lim size)) (i64-vec-set bc k cnt)
-                        (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k (if (f64= mx mx) mx (qnan))))))
+                        (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx))))
         (let ((raw (u64-ts-pos ts i))
               (x (f64-vec-ref vs i)))
           (if (u64< raw (u64 lim))
             (bkt-scan-fx! bs bc ba bm ts vs (fx+ i 1) size lim (fx+ kc 268435456)
-                          (f64+ sum x) (if (f64> x mx) x (if (f64= mx mx) mx x)))
+                          (f64+ sum x) (if (f64> x mx) x mx))
             (let ((cap (i64-vec-len bs)) (k (fxand kc 268435455)) (cnt (fxshr kc 28)))
               (if (or (fx>= k cap) (not (u64= (u64-shr raw 57) 0)))
                 (bkt-bail)
@@ -903,10 +906,16 @@
                        (lim2 (fx+ bt2 size)))
                   (if (fx>= lim2 144115188075855872)
                     (bkt-bail)
-                    (bkt-scan-fx! (i64-vec-set bs k (fx- lim size)) (i64-vec-set bc k cnt)
-                                  (f64-vec-set ba k (f64/ sum (f64 cnt)))
-                                  (f64-vec-set bm k (if (f64= mx mx) mx (qnan)))
-                                  ts vs (fx+ i 1) size lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x))))))))))
+                    (let (((bs1 !i64-vec) (i64-vec-set bs k (fx- lim size)))
+                          ((bc1 !i64-vec) (i64-vec-set bc k cnt))
+                          ((ba1 !f64-vec) (f64-vec-set ba k (f64/ sum (f64 cnt))))
+                          ((bm1 !f64-vec) (f64-vec-set bm k mx)))
+                      (cond
+                        ((f64= x x)
+                         (bkt-scan-fx! bs1 bc1 ba1 bm1 ts vs (fx+ i 1) size lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x))
+                        ((fx< lim2 72057594037927936)
+                         (bkt-scan-neg! bs1 bc1 ba1 bm1 ts vs (fx+ i 1) size lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x))
+                        (t (bkt-bail)))))))))))))
 
   ;; @opt-hot Single-pass 100% call-free __pwf tumbling-bucket rollup for signed [-2^56, 2^56) timestamps
   ;; (pre-epoch and epoch-crossing series): mirrors bkt-scan-fx! using +2^56-biased u64 compares and floor-to-fx.
@@ -961,9 +970,16 @@
                (let* ((est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
                       (cap (if (and (fx> est 0) (fx< est n)) est n)))
                  (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
-                   (bkt-scan-fx! (i64-vec-make cap 0) (i64-vec-make cap 0)
-                                 (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
-                                 ts vs 1 sz lim0 268435456 (f64+ 0.0 x0) x0)
+                   (cond
+                     ((f64= x0 x0)
+                      (bkt-scan-fx! (i64-vec-make cap 0) (i64-vec-make cap 0)
+                                    (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                    ts vs 1 sz lim0 268435456 (f64+ 0.0 x0) x0))
+                     ((fx< lim0 72057594037927936)
+                      (bkt-scan-neg! (i64-vec-make cap 0) (i64-vec-make cap 0)
+                                     (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                     ts vs 1 sz lim0 268435456 (f64+ 0.0 x0) x0))
+                     (t (bkt-bail)))
                    (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size)))))))
           ((and (fixnump size) (> size 0) (<= size 72057594037927936) (fx<= n 268435455)
                 (u64< (u64-ts-s56 ts 0) 144115188075855872)

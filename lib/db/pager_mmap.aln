@@ -21,6 +21,7 @@
     pager-ix-mmap-pages pager-ix-mmap-served pager-mmap-run pager-mmap-scan-mask)
 
   (import db.pager :as pg)
+  (import db.pager_gap :as gp)
   (import db.pager_wb :as wb)
 
   ;; Read state word i (a borrow of the affine state).
@@ -88,44 +89,9 @@
   ;; 2. In-page lower bound (resident-only fast path and mapped/mixed path)
   ;; ---------------------------------------------------------------------------
 
-  ;; Halving lower bound over entries [base, base + n) of resident frame p (entry 0 at word eb) into register ix.
-  (def- rbin ((st !i64-vec) (p i64) (eb i64) (base i64) (n i64) (key i64)) -> !i64-vec
-    (if (fx<= n 1)
-      (wr st (mx ix) (if (and (fx= n 1) (fx< (rd st (fx+ p (fx+ eb (fx* base 2)))) key)) (fx+ base 1) base))
-      (let* ((half (fxshr n 1))
-             (nb (if (fx< (rd st (fx+ p (fx+ eb (fx* (fx+ base half) 2)))) key) (fx+ base half) base)))
-        (rbin st p eb nb (fx- n half) key))))
-
-  ;; Gallop upward from slot g (key[g] < key) in resident frame p, then finish with rbin.
-  (def- rup ((st !i64-vec) (p i64) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> !i64-vec
-    (let ((hi (fx+ g step)))
-      (cond
-        ((fx>= hi n) (rbin st p eb (fx+ g 1) (fx- (fx- n 1) g) key))
-        ((fx>= (rd st (fx+ p (fx+ eb (fx* hi 2)))) key) (rbin st p eb (fx+ g 1) step key))
-        (t (rup st p eb n key hi (fx* step 2))))))
-
-  ;; Gallop downward from slot g (key[g] >= key) in resident frame p, then finish with rbin.
-  (def- rdown ((st !i64-vec) (p i64) (eb i64) (key i64) (g i64) (step i64)) -> !i64-vec
-    (let ((lo (fx- g step)))
-      (cond
-        ((fx< lo 0) (rbin st p eb 0 g key))
-        ((fx< (rd st (fx+ p (fx+ eb (fx* lo 2)))) key) (rbin st p eb (fx+ lo 1) (fx- step 1) key))
-        (t (rdown st p eb key lo (fx* step 2))))))
-
-  ;; Lower bound of key over the n entries of resident frame p into register ix (zero allocations, direct rd st).
+  ;; Lower bound of key over the n entries of resident frame p into register ix (delegates to db.pager_gap/lb-bounded-ix).
   (def- rlb ((st !i64-vec) (p i64) (eb i64) (n i64) (key i64) (lo0 i64) (hi0 i64)) -> !i64-vec
-    (let* ((open (and (fx>= n 8) (or (fx= lo0 (FIXMIN)) (fx= hi0 (FIXMAX)))))
-           (lo (if open (rd st (fx+ p eb)) lo0))
-           (kl (if open (rd st (fx+ p (fx+ eb (fx* (fx- n 1) 2)))) 0))
-           (hi (cond ((not open) hi0) ((fx< kl (FIXMAX)) (fx+ kl 1)) (t kl)))
-           (hint (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
-                      (fx<= (fx- hi lo) 1125899906842624)))
-           (g0 (if hint (fx/ (fx* (fx- key lo) n) (fx- hi lo)) 0))
-           (g (if (fx>= g0 n) (fx- n 1) g0)))
-      (cond
-        ((not hint) (rbin st p eb 0 n key))
-        ((fx< (rd st (fx+ p (fx+ eb (fx* g 2)))) key) (rup st p eb n key g 1))
-        (t (rdown st p eb key g 1)))))
+    (let ((pos (gp/lb-bounded-ix st (fx+ p eb) n key lo0 hi0))) (wr st (mx ix) pos)))
 
   ;; Halving lower bound over entries [base, base + n) of page ref p (entry 0 at word eb) into register ix.
   (def- mbin ((st !i64-vec) (h i64) (p i64) (eb i64) (base i64) (n i64) (key i64)) -> !i64-vec (!fs-ro)
