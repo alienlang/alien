@@ -399,6 +399,7 @@
                        "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"))
      2)
     ((member arm (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c"
+                       "aw-5v3q-spsc-8c" "aw-6v2q-spsc-8c"
                        "uk-4v-poll" "uk-4v-poll-hash"
                        "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
      8)
@@ -413,6 +414,9 @@
   (cond
     ((s/contains arm "1v3q") 3)
     ((s/contains arm "2v6q") 6)
+    ((s/contains arm "3v1q") 1)
+    ((s/contains arm "5v3q") 3)
+    ((s/contains arm "6v2q") 2)
     (t (arm-vcpus arm))))
 
 ;; Server argv of `arm` for workload `wl`.
@@ -438,6 +442,13 @@
       ((equal arm "aw-8v-halt-8c") (aw-cmd work 8 8 "halt" amode cl cl cl nil))
       ((equal arm "aw-2v6q-poll-8c")
        (aw-cmd work 2 6 "poll" amode (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
+      ;; Pure-Alien guest-RAM SPSC render-worker topologies: Q I/O vCPUs + (V - Q) helper render vCPUs + Q dedicated vhost cores.
+      ((equal arm "aw-3v1q-spsc-4c")
+       (aw-cmd work 3 1 "poll" amode (string-join (take-n cpus 3) ",") (nth 3 cpus) cl nil))
+      ((equal arm "aw-5v3q-spsc-8c")
+       (aw-cmd work 5 3 "poll" amode (string-join (take-n cpus 5) ",") (string-join (drop-n cpus 5) ",") cl nil))
+      ((equal arm "aw-6v2q-spsc-8c")
+       (aw-cmd work 6 2 "poll" amode (string-join (take-n cpus 6) ",") (string-join (drop-n cpus 6) ",") cl nil))
       ;; Asymmetric vCPU:vhost poll layouts: N polling vCPUs (zero HLT exits) plus fewer dedicated vhost cores, each
       ;; driving several TAP queues.
       ((equal arm "aw-3v1h-poll-4c")
