@@ -19,11 +19,8 @@ static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc,
 
 /* Keep chrome outside the clipped body. The outer scroll view exposes
  * overflow without changing the engine's viewport for any nested list. */
-static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
-                                UIView *card, CGFloat top, CGFloat bottom) {
-  CGRect bounds = card.bounds;
-  UIScrollView *body = [[UIScrollView alloc] initWithFrame:CGRectMake(
-      0, top, bounds.size.width, MAX(0, bounds.size.height - top - bottom))];
+static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n, UIView *card, CGRect frame) {
+  UIScrollView *body = [[UIScrollView alloc] initWithFrame:frame];
   body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
   body.scrollsToTop = NO;
   body.autoresizingMask = UIViewAutoresizingFlexibleWidth |
@@ -102,10 +99,110 @@ static void animateNavPop(UIView *hostView, UIView *departing, UIView *underlay,
   }];
   [anim startAnimation];
 }
+/* Default title + Back bar for AM_PRES_NAV screens without a chrome:nav node (Typed Alien-S layout). */
+static void addDefaultNavBar(AMUIKitViewController *vc, UIView *overlay, const AmIosPresentation *e, uint32_t i,
+                             uint32_t ep) {
+  double L[12] = {overlay.bounds.size.width, overlay.bounds.size.height};
+  (void)am_uikit_s_pres_layout(1, L);
+  UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(L[0], L[1], L[2], L[3])];
+  bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+  double K[12] = {bar.bounds.size.width, bar.bounds.size.height, 0.0};
+  (void)am_uikit_s_pres_layout(1 | 16, K);
+  UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(K[0], K[1], K[2], K[3])];
+  label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  label.textAlignment = NSTextAlignmentCenter;
+  label.text = S(e->title_utf8, e->title_len);
+  AMUIKitDismissControl *dismiss = dismissControl(vc, e, i, @"Back");
+  dismiss.viewEpoch = ep;
+  dismiss.frame = CGRectMake(K[4], K[5], K[6], K[7]);
+  [bar addSubview:label];
+  [bar addSubview:dismiss];
+  [overlay addSubview:bar];
+}
+
+/* Push one AM_PRES_NAV overlay; shared by the append-only fast path and the full rebuild. */
+static int pushNavOverlay(AMUIKitViewController *vc, const AmIosPresentation *e, uint32_t i, uint8_t depth,
+                          uint32_t ep, BOOL animate) {
+  AMUIKitNode *n = N(vc, e->root_node_id);
+  if (!n) return AM_ERR_INVALID;
+  id underObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
+  UIView *underlay = [underObj isKindOfClass:UIView.class] ? (UIView *)underObj : vc.rootNodeView;
+  UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
+  overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  overlay.accessibilityViewIsModal = (i + 1U == depth);
+  overlay.backgroundColor = UIColor.systemBackgroundColor;
+  uint8_t tx = effectiveNavTx(n);
+  overlay.tag = tx;
+  [overlay addSubview:n.view];
+  applyFrame(vc, n);
+  if (!nodeHasChromeNav(n)) addDefaultNavBar(vc, overlay, e, i, ep);
+  [vc.view addSubview:overlay];
+  [vc.modalViews addObject:overlay];
+  [vc.modalScreenIds addObject:@(e->screen_id)];
+  if (animate) {
+    [overlay layoutIfNeeded];
+    animateNavPush(overlay, underlay, tx, vc.view.bounds.size.width);
+  }
+  return AM_OK;
+}
+
+/* Overlay sheet (pre-iOS-16 / detached AM_PRES_SHEET) or alert card: frames, masks, backdrop alpha, radius and the
+ * entry spring all come from the Typed Alien-S am_uikit_s_pres_layout spec for e->pres_kind. */
+static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
+                            uint8_t depth, uint32_t ep, BOOL animate) {
+  UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
+  overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  overlay.accessibilityViewIsModal = i + 1U == depth;
+  double L[12] = {overlay.bounds.size.width, overlay.bounds.size.height};
+  int64_t masks = am_uikit_s_pres_layout(e->pres_kind, L);
+  overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:L[4]];
+  AMUIKitDismissControl *backdrop = dismissControl(vc, e, i, @"");
+  backdrop.viewEpoch = ep;
+  backdrop.frame = overlay.bounds;
+  backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  [overlay addSubview:backdrop];
+  UIView *card = [[UIView alloc] initWithFrame:CGRectMake(L[0], L[1], L[2], L[3])];
+  card.autoresizingMask = (UIViewAutoresizing)(masks & 255);
+  card.backgroundColor = UIColor.systemBackgroundColor;
+  card.layer.cornerRadius = L[5];
+  double K[12] = {card.bounds.size.width, card.bounds.size.height, L[10]};
+  (void)am_uikit_s_pres_layout(e->pres_kind | 16, K);
+  UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(K[0], K[1], K[2], K[3])];
+  label.autoresizingMask = (UIViewAutoresizing)((masks >> 8) & 255);
+  if (masks >> 24) label.textAlignment = NSTextAlignmentCenter;
+  label.text = S(e->title_utf8, e->title_len);
+  AMUIKitDismissControl *dismiss = dismissControl(vc, e, i, @"Dismiss");
+  dismiss.viewEpoch = ep;
+  dismiss.frame = CGRectMake(K[4], K[5], K[6], K[7]);
+  dismiss.autoresizingMask = (UIViewAutoresizing)((masks >> 16) & 255);
+  attachPresentedBody(vc, n, card, CGRectMake(K[8], K[9], K[10], K[11]));
+  [card addSubview:label];
+  [card addSubview:dismiss];
+  [overlay addSubview:card];
+  [vc.view addSubview:overlay];
+  [vc.modalViews addObject:overlay];
+  [vc.modalScreenIds addObject:@(e->screen_id)];
+  if (animate) {
+    [overlay layoutIfNeeded];
+    overlay.alpha = 0.0;
+    card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]); /* sheet: slide up by H; alert: 1.08x */
+    UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:L[6]
+                                                                          initialVelocity:CGVectorMake(0, 0)];
+    UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:L[7] timingParameters:tp];
+    [anim addAnimations:^{
+      overlay.alpha = 1.0;
+      card.transform = CGAffineTransformIdentity;
+    }];
+    [anim startAnimation];
+  }
+}
 
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                       uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
+  BOOL hostAllowsAnim = !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
+                        !am_ios_host_is_full_reset(vc.alienHost);
   NSUInteger oldNavCount = vc.modalViews.count;
   id lastModal = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
   UIView *prevTop = [lastModal isKindOfClass:UIView.class] ? (UIView *)lastModal : nil;
@@ -127,43 +224,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       }
     }
     for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
-      AMUIKitNode *n = N(vc, es[i].root_node_id);
-      if (!n) return AM_ERR_INVALID;
-      id pushUnderObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
-      UIView *underlay = [pushUnderObj isKindOfClass:UIView.class] ? (UIView *)pushUnderObj : vc.rootNodeView;
-      UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-      overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-      overlay.accessibilityViewIsModal = (i + 1U == depth);
-      overlay.backgroundColor = UIColor.systemBackgroundColor;
-      uint8_t tx = effectiveNavTx(n);
-      overlay.tag = tx;
-      [overlay addSubview:n.view];
-      applyFrame(vc, n);
-      if (!nodeHasChromeNav(n)) {
-        NSString *title = S(es[i].title_utf8, es[i].title_len);
-        AMUIKitDismissControl *dismiss = dismissControl(vc, &es[i], i, @"Back");
-        dismiss.viewEpoch = ep;
-        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144), 56)];
-        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.text = title;
-        dismiss.frame = CGRectMake(8, 8, 64, 40);
-        [bar addSubview:label];
-        [bar addSubview:dismiss];
-        [overlay addSubview:bar];
-      }
-      [vc.view addSubview:overlay];
-      [vc.modalViews addObject:overlay];
-      [vc.modalScreenIds addObject:@(es[i].screen_id)];
-      if (!vc.suppressAnimations &&
-          !am_ios_host_is_bulk_update(vc.alienHost) &&
-          !am_ios_host_is_full_reset(vc.alienHost)) {
-        [overlay layoutIfNeeded];
-        animateNavPush(overlay, underlay, tx, vc.view.bounds.size.width);
-      }
+      int rc = pushNavOverlay(vc, &es[i], i, depth, ep, hostAllowsAnim);
+      if (rc != AM_OK) return rc;
     }
     for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
       id mv = vc.modalViews[i];
@@ -177,9 +239,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
   if (navPlan == 2 && prevTop) {
     id popUnderObj = depth > 0 ? vc.modalViews[depth - 1] : nil;
     UIView *underlay = [popUnderObj isKindOfClass:UIView.class] ? (UIView *)popUnderObj : vc.rootNodeView;
-    if (!vc.suppressAnimations &&
-        !am_ios_host_is_bulk_update(vc.alienHost) &&
-        !am_ios_host_is_full_reset(vc.alienHost)) {
+    if (hostAllowsAnim) {
       animateNavPop(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width);
     } else if (underlay) {
       underlay.transform = CGAffineTransformIdentity;
@@ -211,196 +271,68 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     AMUIKitNode *n = N(vc, es[i].root_node_id);
     if (!n)
       return AM_ERR_INVALID;
-    UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                               UIViewAutoresizingFlexibleHeight;
-    overlay.accessibilityViewIsModal = i + 1U == depth;
-    NSString *title = S(es[i].title_utf8, es[i].title_len);
-    AMUIKitDismissControl *dismiss =
-        dismissControl(vc, &es[i], i, @"Dismiss");
-    dismiss.viewEpoch = ep;
-    BOOL isNewTop = (i + 1U == depth) && (depth > prevDepth);
-    BOOL hostAllowsAnim = !vc.suppressAnimations &&
-                          !am_ios_host_is_bulk_update(vc.alienHost) &&
-                          !am_ios_host_is_full_reset(vc.alienHost);
-    BOOL canAnimate = hostAllowsAnim && !UIAccessibilityIsReduceMotionEnabled();
-
+    BOOL animate = hostAllowsAnim && (i + 1U == depth) && (depth > prevDepth);
     if (es[i].pres_kind == AM_PRES_NAV) {
-      overlay.backgroundColor = UIColor.systemBackgroundColor;
-      uint8_t tx = effectiveNavTx(n);
-      overlay.tag = tx;
-      [overlay addSubview:n.view];
-      applyFrame(vc, n);
-      if (!nodeHasChromeNav(n)) {
-        UIView *bar = [[UIView alloc]
-            initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-        UILabel *label = [[UILabel alloc]
-            initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144),
-                                     56)];
-        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.text = title;
-        dismiss.frame = CGRectMake(8, 8, 64, 40);
-        [dismiss setTitle:@"Back" forState:UIControlStateNormal];
-        [bar addSubview:label];
-        [bar addSubview:dismiss];
-        [overlay addSubview:bar];
-      }
-      id prevObj = (i > 0 && vc.modalViews.count > 0) ? vc.modalViews.lastObject : nil;
-      UIView *underlay = [prevObj isKindOfClass:UIView.class] ? (UIView *)prevObj : vc.rootNodeView;
-      [vc.view addSubview:overlay];
-      [vc.modalViews addObject:overlay];
-      [vc.modalScreenIds addObject:@(es[i].screen_id)];
-      if (isNewTop && hostAllowsAnim) {
-        [overlay layoutIfNeeded];
-        animateNavPush(overlay, underlay, tx, vc.view.bounds.size.width);
-      }
+      int rc = pushNavOverlay(vc, &es[i], i, depth, ep, animate);
+      if (rc != AM_OK) return rc;
       continue;
-    } else if (es[i].pres_kind == AM_PRES_SHEET) {
-      /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
-       * native UISheetPresentationController (custom detent + dismiss guard).
-       * Pre-iOS-16 or pre-window-attachment frames fall through to the overlay
-       * sheet container below so presentation state stays deterministic. */
-      if (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
-        if (@available(iOS 16.0, *)) {
-          AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
-          sc.hostVC = vc;
-          sc.screenId = es[i].screen_id;
-          sc.viewEpoch = ep;
-          sc.resultingDepth = i;
-          sc.modalPresentationStyle = UIModalPresentationPageSheet;
-          sc.modalInPresentation = YES;
-          sc.view.backgroundColor = UIColor.systemBackgroundColor;
-          UIScrollView *body = [[UIScrollView alloc] initWithFrame:sc.view.bounds];
-          body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-          body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-          [sc.view addSubview:body];
-          sc.bodyScroll = body;
-          n.presentationContent = body;
-          [body addSubview:n.view];
-          applyFrame(vc, n);
-          UISheetPresentationController *sp = sc.sheetPresentationController;
-          if (sp) {
-            sp.delegate = sc;
-            CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
-            UISheetPresentationControllerDetent *largeDetent =
-                [UISheetPresentationControllerDetent
-                    customDetentWithIdentifier:@"alien.sheet.large"
-                                      resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                                        return MIN(largeH, ctx.maximumDetentValue);
-                                      }];
-            UISheetPresentationControllerDetent *medDetent =
-                [UISheetPresentationControllerDetent mediumDetent];
-            if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM) {
-              sp.detents = @[medDetent];
-            } else if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM_AND_LARGE) {
-              sp.detents = @[medDetent, largeDetent];
-              sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-            } else {
-              sp.detents = @[largeDetent];
-            }
-            sp.prefersGrabberVisible = YES;
-          }
-          UIViewController *presenter = vc;
-          while (presenter.presentedViewController) presenter = presenter.presentedViewController;
-          [presenter presentViewController:sc animated:YES completion:nil];
-          [vc.presentedSheets addObject:sc];
-          [vc.modalViews addObject:(UIView *)[NSNull null]];
-          [vc.modalScreenIds addObject:@(es[i].screen_id)];
-          continue;
-        }
-      }
-      overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
-      AMUIKitDismissControl *backdrop =
-          dismissControl(vc, &es[i], i, @"");
-      backdrop.viewEpoch = ep;
-      backdrop.frame = overlay.bounds;
-      backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                  UIViewAutoresizingFlexibleHeight;
-      [overlay addSubview:backdrop];
-      UIView *card = [[UIView alloc]
-          initWithFrame:CGRectInset(overlay.bounds, 20, 48)];
-      card.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-      card.backgroundColor = UIColor.systemBackgroundColor;
-      card.layer.cornerRadius = 16;
-      UILabel *label = [[UILabel alloc]
-          initWithFrame:CGRectMake(20, 8, MAX(0, card.bounds.size.width - 100),
-                                   44)];
-      label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-      label.text = title;
-      dismiss.frame = CGRectMake(MAX(0, card.bounds.size.width - 80), 8, 72, 44);
-      dismiss.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-      attachPresentedBody(vc, n, card, 56, 0);
-      [card addSubview:label];
-      [card addSubview:dismiss];
-      [overlay addSubview:card];
-      [vc.view addSubview:overlay];
-      [vc.modalViews addObject:overlay];
-      [vc.modalScreenIds addObject:@(es[i].screen_id)];
-      if (isNewTop && canAnimate) {
-        [overlay layoutIfNeeded];
-        overlay.alpha = 0.0;
-        card.transform = CGAffineTransformMakeTranslation(0, overlay.bounds.size.height);
-        UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.90 initialVelocity:CGVectorMake(0, 0)];
-        UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.34 timingParameters:tp];
-        [anim addAnimations:^{
-          overlay.alpha = 1.0;
-          card.transform = CGAffineTransformIdentity;
-        }];
-        [anim startAnimation];
-      }
-      continue;
-    } else if (es[i].pres_kind == AM_PRES_ALERT) {
-      overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-      AMUIKitDismissControl *backdrop =
-          dismissControl(vc, &es[i], i, @"");
-      backdrop.viewEpoch = ep;
-      backdrop.frame = overlay.bounds;
-      backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                  UIViewAutoresizingFlexibleHeight;
-      [overlay addSubview:backdrop];
-      CGFloat width = MIN(320, MAX(200, overlay.bounds.size.width - 48));
-      UIView *card = [[UIView alloc]
-          initWithFrame:CGRectMake((overlay.bounds.size.width - width) / 2,
-                                   (overlay.bounds.size.height - 240) / 2,
-                                   width, 240)];
-      card.autoresizingMask = UIViewAutoresizingFlexibleTopMargin |
-                              UIViewAutoresizingFlexibleBottomMargin |
-                              UIViewAutoresizingFlexibleLeftMargin |
-                              UIViewAutoresizingFlexibleRightMargin;
-      card.backgroundColor = UIColor.systemBackgroundColor;
-      card.layer.cornerRadius = 14;
-      UILabel *label = [[UILabel alloc]
-          initWithFrame:CGRectMake(20, 12, width - 40, 44)];
-      label.textAlignment = NSTextAlignmentCenter;
-      label.text = title;
-      dismiss.frame = CGRectMake(20, 188, width - 40, 40);
-      attachPresentedBody(vc, n, card, 56, 52);
-      [card addSubview:label];
-      [card addSubview:dismiss];
-      [overlay addSubview:card];
-      [vc.view addSubview:overlay];
-      [vc.modalViews addObject:overlay];
-      [vc.modalScreenIds addObject:@(es[i].screen_id)];
-      if (isNewTop && canAnimate) {
-        [overlay layoutIfNeeded];
-        overlay.alpha = 0.0;
-        card.transform = CGAffineTransformMakeScale(1.08, 1.08);
-        UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.86 initialVelocity:CGVectorMake(0, 0)];
-        UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.24 timingParameters:tp];
-        [anim addAnimations:^{
-          overlay.alpha = 1.0;
-          card.transform = CGAffineTransformIdentity;
-        }];
-        [anim startAnimation];
-      }
-      continue;
-    } else {
-      return AM_ERR_INVALID;
     }
+    /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
+     * native UISheetPresentationController (custom detent + dismiss guard).
+     * Pre-iOS-16 or pre-window-attachment frames fall through to the overlay
+     * sheet container below so presentation state stays deterministic. */
+    if (es[i].pres_kind == AM_PRES_SHEET && vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
+      if (@available(iOS 16.0, *)) {
+        AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
+        sc.hostVC = vc;
+        sc.screenId = es[i].screen_id;
+        sc.viewEpoch = ep;
+        sc.resultingDepth = i;
+        sc.modalPresentationStyle = UIModalPresentationPageSheet;
+        sc.modalInPresentation = YES;
+        sc.view.backgroundColor = UIColor.systemBackgroundColor;
+        UIScrollView *body = [[UIScrollView alloc] initWithFrame:sc.view.bounds];
+        body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        [sc.view addSubview:body];
+        sc.bodyScroll = body;
+        n.presentationContent = body;
+        [body addSubview:n.view];
+        applyFrame(vc, n);
+        UISheetPresentationController *sp = sc.sheetPresentationController;
+        if (sp) {
+          sp.delegate = sc;
+          CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
+          UISheetPresentationControllerDetent *largeDetent =
+              [UISheetPresentationControllerDetent
+                  customDetentWithIdentifier:@"alien.sheet.large"
+                                    resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                                      return MIN(largeH, ctx.maximumDetentValue);
+                                    }];
+          UISheetPresentationControllerDetent *medDetent =
+              [UISheetPresentationControllerDetent mediumDetent];
+          if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM) {
+            sp.detents = @[medDetent];
+          } else if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM_AND_LARGE) {
+            sp.detents = @[medDetent, largeDetent];
+            sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+          } else {
+            sp.detents = @[largeDetent];
+          }
+          sp.prefersGrabberVisible = YES;
+        }
+        UIViewController *presenter = vc;
+        while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+        [presenter presentViewController:sc animated:YES completion:nil];
+        [vc.presentedSheets addObject:sc];
+        [vc.modalViews addObject:(UIView *)[NSNull null]];
+        [vc.modalScreenIds addObject:@(es[i].screen_id)];
+        continue;
+      }
+    }
+    if (es[i].pres_kind != AM_PRES_SHEET && es[i].pres_kind != AM_PRES_ALERT)
+      return AM_ERR_INVALID;
+    pushCardOverlay(vc, n, &es[i], i, depth, ep, animate && !UIAccessibilityIsReduceMotionEnabled());
   }
   return AM_OK;
 }
@@ -531,20 +463,14 @@ static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
   if (n.kind != AM_VIEW_TEXT_FIELD || ![n.view isKindOfClass:[UITextField class]]) return;
   UITextField *tf = (UITextField *)n.view;
   if (p == AM_PROP_INPUT_TYPE) {
-    tf.secureTextEntry = (x == AM_INPUT_PASSWORD);
-    tf.keyboardType = (x == AM_INPUT_EMAIL)    ? UIKeyboardTypeEmailAddress
-                    : (x == AM_INPUT_NUMBER)   ? UIKeyboardTypeNumberPad
-                    : (x == AM_INPUT_SEARCH)   ? UIKeyboardTypeWebSearch
-                                               : UIKeyboardTypeDefault;
-    BOOL noAuto = (x == AM_INPUT_EMAIL || x == AM_INPUT_PASSWORD);
+    int64_t ip = am_uikit_s_ui_enum(2, x); /* UIKeyboardType | secure << 8 | no autocorrect/capitalize << 9 */
+    tf.secureTextEntry = (ip & 256) != 0;
+    tf.keyboardType = (UIKeyboardType)(ip & 255);
+    BOOL noAuto = (ip & 512) != 0;
     tf.autocapitalizationType = noAuto ? UITextAutocapitalizationTypeNone : UITextAutocapitalizationTypeSentences;
     tf.autocorrectionType = noAuto ? UITextAutocorrectionTypeNo : UITextAutocorrectionTypeDefault;
   } else if (p == AM_PROP_RETURN_KEY) {
-    tf.returnKeyType = (x == AM_RETURN_DONE)   ? UIReturnKeyDone
-                     : (x == AM_RETURN_NEXT)   ? UIReturnKeyNext
-                     : (x == AM_RETURN_SEARCH) ? UIReturnKeySearch
-                     : (x == AM_RETURN_SEND)   ? UIReturnKeySend
-                                               : UIReturnKeyDefault;
+    tf.returnKeyType = (UIReturnKeyType)am_uikit_s_ui_enum(3, x);
   } else if (p == AM_PROP_FOCUSED) {
     n.desiredFocused = (x != 0);
     if (x != 0) {

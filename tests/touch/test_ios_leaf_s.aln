@@ -5,6 +5,8 @@
 ;;; plus AMUIKitMockRuntime leaf-parity (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
 ;;; Wave 10I: `ext/touch/ios/am_uikit_leaf_s.aln` (--allow-fp-simd) 7-target ELF64 + Mach-O64 audit, header parity,
 ;;; and hosted ASan/UBSan/Valgrind + qemu-aarch64 differential parity vs the exact replaced AMUIKitHost* ObjC/C math.
+;;; Wave 11C: 12 more leaves (UIKit enum plans, text revision, a11y role/traits, deep-link split, presentation +
+;;; chrome + hero geometry, image cost, batch Q4, scroll sample, color) with exact-transliteration parity oracles.
 
 (import sh :as sh)
 (import str :as s)
@@ -53,13 +55,16 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 17 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 29 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4" "am_uikit_s_clamp_finite" "am_uikit_s_clamp_round" "am_uikit_s_pinch_q8"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
         "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
         "am_uikit_s_nav_plan" "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
-        "am_uikit_s_photo_key"))
+        "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
+        "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame"
+        "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
+        "am_uikit_s_scroll_sample" "am_uikit_s_rgba_unit"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -847,6 +852,7 @@
     "#include <stdio.h>\n"
     "#include <string.h>\n"
     "#include \"am_ios_reconciler.h\"\n"
+    "#include \"am_anim.h\"\n"
     "#include \"" emit-h "\"\n"
     "#include \"am_ios_leaf_s.h\"\n"
     "#include \"" emit-h "\"\n"
@@ -1177,6 +1183,138 @@
     "  return val | ((int64_t)n << 32) | ((int64_t)zeroPadded << 40);\n"
     "}\n"))
 
+;; am_uikit_s_* parity driver C source (Wave 11C exact transliterations of the replaced AMUIKitHost* code, part 4).
+(def- uikit-drv-ref-4 () -> str
+  (cat
+    "/* Foundation NSObjCRuntime.h MAX / MIN (`a < b ? b : a`, `a < b ? a : b`), as used by AMUIKitHost*.{m,h}. */\n"
+    "#define FMAX(a, b) ((a) < (b) ? (b) : (a))\n"
+    "#define FMIN(a, b) ((a) < (b) ? (a) : (b))\n"
+    "static int t_w11_int(int64_t iters);\n"
+    "static int t_w11_str(int64_t iters);\n"
+    "static int t_w11_fp(int64_t iters);\n"
+    "static int t_w11_misc(int64_t iters);\n"
+    "typedef struct { float x, y, w, h, radius, opacity; } MirrorHero;\n"
+    "_Static_assert(sizeof(MirrorHero) == 24U && offsetof(MirrorHero, h) == 12U &&"
+    " offsetof(MirrorHero, opacity) == 20U,"
+    " \"AmHeroRect mirror\");\n"
+    "#ifdef AM_HOSTED_ABI\n"
+    "_Static_assert(sizeof(AmHeroRect) == 24U && offsetof(AmHeroRect, x) == 0U && offsetof(AmHeroRect, w) == 8U &&\n"
+    "               offsetof(AmHeroRect, radius) == 16U && offsetof(AmHeroRect, opacity) == 20U &&\n"
+    "               AM_INPUT_EMAIL == 1 && AM_INPUT_NUMBER == 2 && AM_INPUT_SEARCH == 3 && AM_INPUT_PASSWORD == 4 &&\n"
+    "               AM_RETURN_DONE == 1 && AM_RETURN_NEXT == 2 && AM_RETURN_SEARCH == 3 && AM_RETURN_SEND == 4 &&\n"
+    "               AM_GEST_PHASE_BEGIN == 0 && AM_GEST_PHASE_CHANGE == 1 && AM_GEST_PHASE_END == 2 &&\n"
+    "               AM_GEST_PHASE_CANCEL == 3 && AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_EVENT_BUF_MAX_BYTES ==\n"
+    "               1048576U && AM_AMEV_HDR_SIZE == 20U && AM_AMEV_REC_HDR_SIZE == 44U, \"Wave 11C wire ABI\");\n"
+    "#endif\n"
+    "/* UIKit enum values (pinned against the real SDK by the AMUIKitHost.m _Static_asserts). */\n"
+    "enum { NS_L = 0, NS_C = 1, NS_R = 2, CM_FILL = 0, CM_FIT = 1, CM_AFILL = 2, KB_DEF = 0, KB_NUM = 4, KB_MAIL = 7,\n"
+    "       KB_WEB = 10, RK_DEF = 0, RK_NEXT = 4, RK_SRCH = 6, RK_SEND = 7, RK_DONE = 9, GS_BEGAN = 1, GS_ENDED = 3,\n"
+    "       GS_CANCEL = 4, GS_FAILED = 5, SW_LEFT = 2, SW_UP = 4, SW_DOWN = 8 };\n"
+    "/* Removed ui_i32 / ui_str / applyTextFieldFormProp / gesture* enum ternaries. */\n"
+    "static int64_t ref_enum(int64_t sel, int32_t x) {\n"
+    "  if (sel == 0) return x == 1 ? NS_C : x == 2 ? NS_R : NS_L;\n"
+    "  if (sel == 1) return (x == 1) ? CM_AFILL : (x == 2) ? CM_FILL : CM_FIT;\n"
+    "  if (sel == 2) {\n"
+    "    int64_t kb = (x == 1) ? KB_MAIL : (x == 2) ? KB_NUM : (x == 3) ? KB_WEB : KB_DEF;\n"
+    "    int secure = (x == 4), noAuto = (x == 1 || x == 4);\n"
+    "    return kb | ((int64_t)secure << 8) | ((int64_t)noAuto << 9);\n"
+    "  }\n"
+    "  if (sel == 3)\n"
+    "    return (x == 1) ? RK_DONE : (x == 2) ? RK_NEXT : (x == 3) ? RK_SRCH : (x == 4) ? RK_SEND : RK_DEF;\n"
+    "  uint32_t phase = 1;\n"
+    "  if (x == GS_BEGAN) phase = 0;\n"
+    "  else if (x == GS_ENDED) phase = 2;\n"
+    "  else if (x == GS_CANCEL || x == GS_FAILED) phase = 3;\n"
+    "  return phase;\n"
+    "}\n"
+    "static void ref_swipe(int64_t d, uint32_t *dir, int32_t *dx, int32_t *dy) {\n"
+    "  *dir = 2; *dx = 1024; *dy = 0;\n"
+    "  if (d == SW_LEFT) { *dir = 1; *dx = -1024; *dy = 0; }\n"
+    "  else if (d == SW_UP) { *dir = 3; *dx = 0; *dy = -1024; }\n"
+    "  else if (d == SW_DOWN) { *dir = 4; *dx = 0; *dy = 1024; }\n"
+    "}\n"
+    "/* Removed textChanged MAX(textRev, oldRev) rollover / length / even-revision logic. */\n"
+    "static int64_t ref_text_rev(uint32_t textRev, uint32_t oldRev, int has_d, uint64_t len) {\n"
+    "  uint32_t base = FMAX(textRev, oldRev);\n"
+    "  if (base >= 0xFFFFFF00U - 2U) return -1;\n"
+    "  if (has_d && len <= UINT16_MAX && len <= (1024U * 1024U) - 20U - 44U) return (base + 2U) & ~1U;\n"
+    "  return 0;\n"
+    "}\n"
+    "/* Removed A11Y_ROLE isEqualToString chain and both traits merges. */\n"
+    "static int64_t ref_role(const uint8_t *s, size_t n) {\n"
+    "  if (str_eq(s, n, \"button\")) return 1;\n"
+    "  if (str_eq(s, n, \"image\")) return 2;\n"
+    "  if (str_eq(s, n, \"header\")) return 3;\n"
+    "  if (str_eq(s, n, \"link\")) return 4;\n"
+    "  if (str_eq(s, n, \"text\")) return 5;\n"
+    "  if (str_eq(s, n, \"progress\") || str_eq(s, n, \"progressbar\")) return 6;\n"
+    "  return 0;\n"
+    "}\n"
+    "static uint64_t ref_traits(uint64_t t, int32_t x, uint64_t hd, uint64_t sl, int prop) {\n"
+    "  if (!prop) { if (x & 1) t |= hd; if (x & 2) t |= sl; return t; }\n"
+    "  if (x & 1) t |= hd;\n"
+    "  else t &= ~hd;\n"
+    "  if (x & 2) t |= sl;\n"
+    "  else t &= ~sl;\n"
+    "  return t;\n"
+    "}\n"
+    "/* Removed handleDeepLinkURL hasPrefix / rangeOfCharacterFromSet / rangeOfString split (ASCII delimiters). */\n"
+    "static int64_t ref_deep(const uint8_t *s, size_t n) {\n"
+    "  if (!s || n < 8 || memcmp(s, \"https://\", 8) != 0) return -1;\n"
+    "  for (size_t i = 8; i < n; i++)\n"
+    "    if (s[i] == '?' || s[i] == '#' || s[i] == '%' || s[i] == '@' || s[i] == ':' || s[i] == '\\\\') return -1;\n"
+    "  for (size_t i = 8; i < n; i++) if (s[i] == '/') return (int64_t)i;\n"
+    "  return (int64_t)n;\n"
+    "}\n"
+    "/* CGRectInset on the non-negative overlay/bounds sizes used here: CGRectNull when width/height go negative. */\n"
+    "static void ref_inset(double r[4], double dx, double dy) {\n"
+    "  r[0] += dx; r[1] += dy; r[2] -= 2.0 * dx; r[3] -= 2.0 * dy;\n"
+    "  if (r[2] < 0 || r[3] < 0) { r[0] = RINF; r[1] = RINF; r[2] = 0.0; r[3] = 0.0; }\n"
+    "}\n"
+    "/* Removed ui_present nav bar / sheet / alert geometry: o = card[4], alpha, radius, damping, dur, scale, ty,\n"
+    " * width, then (from the real card bounds cw, ch) label[4], dismiss[4], body[4]. Returns autoresizing masks. */\n"
+    "static int64_t ref_pres(int kind, double W, double H, double o[11], double cw, double ch, double width,\n"
+    "                        double k[12]) {\n"
+    "  int64_t m = 0;\n"
+    "  memset(o, 0, 11 * sizeof(double));\n"
+    "  if (kind == 1) {\n"
+    "    o[0] = 0; o[1] = 0; o[2] = W; o[3] = 56; m = 2;\n"
+    "    double lab[4] = {72, 0, FMAX(0.0, cw - 144), 56}, dis[4] = {8, 8, 64, 40};\n"
+    "    memcpy(k, lab, sizeof(lab)); memcpy(k + 4, dis, sizeof(dis));\n"
+    "    k[8] = 0; k[9] = 56; k[10] = cw; k[11] = FMAX(0.0, ch - 56.0 - 0.0);\n"
+    "    return m;\n"
+    "  }\n"
+    "  if (kind == 2) {\n"
+    "    o[0] = 0; o[1] = 0; o[2] = W; o[3] = H; ref_inset(o, 20, 48);\n"
+    "    o[4] = 0.35; o[5] = 16; o[6] = 0.90; o[7] = 0.34; o[8] = 1.0; o[9] = H;\n"
+    "    double lab[4] = {20, 8, FMAX(0.0, cw - 100), 44}, dis[4] = {FMAX(0.0, cw - 80), 8, 72, 44};\n"
+    "    memcpy(k, lab, sizeof(lab)); memcpy(k + 4, dis, sizeof(dis));\n"
+    "    k[8] = 0; k[9] = 56; k[10] = cw; k[11] = FMAX(0.0, ch - 56.0 - 0.0);\n"
+    "    return 18 | (2 << 8) | (1 << 16);\n"
+    "  }\n"
+    "  CGFloat aw = FMIN(320.0, FMAX(200.0, W - 48));\n"
+    "  o[0] = (W - aw) / 2; o[1] = (H - 240) / 2; o[2] = aw; o[3] = 240; o[10] = aw;\n"
+    "  o[4] = 0.45; o[5] = 14; o[6] = 0.86; o[7] = 0.24; o[8] = 1.08; o[9] = 0.0;\n"
+    "  double lab[4] = {20, 12, width - 40, 44}, dis[4] = {20, 188, width - 40, 40};\n"
+    "  memcpy(k, lab, sizeof(lab)); memcpy(k + 4, dis, sizeof(dis));\n"
+    "  k[8] = 0; k[9] = 56; k[10] = cw; k[11] = FMAX(0.0, ch - 56.0 - 52.0);\n"
+    "  return 45 | (1 << 24);\n"
+    "}\n"
+    "/* Removed syncChromeLayout nav / tabbar blur-frame geometry. */\n"
+    "static int64_t ref_chrome_frame(int64_t id, double f[4], double top, double bot, double *rad) {\n"
+    "  if (id == 2) { f[1] -= top; f[3] += top; return 1; }\n"
+    "  if (id != 3) return 0;\n"
+    "  if (f[2] >= 200.0 && f[3] >= 44.0) { ref_inset(f, 12.0, 4.0); *rad = FMIN(26.0, f[3] * 0.5); return 3; }\n"
+    "  f[3] += bot;\n"
+    "  return 2;\n"
+    "}\n"
+    "/* Removed onAnimDisplayLink hero bounds / center / radius / alpha clamps. */\n"
+    "static void ref_hero(const MirrorHero *hr, double o[6]) {\n"
+    "  CGFloat hw = FMAX(0.0, (CGFloat)hr->w), hh = FMAX(0.0, (CGFloat)hr->h);\n"
+    "  o[0] = hw; o[1] = hh; o[2] = (CGFloat)hr->x + hw * 0.5; o[3] = (CGFloat)hr->y + hh * 0.5;\n"
+    "  o[4] = FMAX(0.0, (CGFloat)hr->radius); o[5] = FMAX(0.0, FMIN(1.0, (CGFloat)hr->opacity));\n"
+    "}\n"))
+
 ;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 1).
 (def- uikit-drv-chk-1 () -> str
   (cat
@@ -1304,6 +1442,131 @@
     "      ng += 4;\n"
     "    }\n"))
 
+;; am_uikit_s_* parity driver C source (Wave 11C differential checks + fail-closed guards, part 3).
+(def- uikit-drv-chk-3 () -> str
+  (cat
+    "static int t_w11_int(int64_t iters) {\n"
+    "  for (int64_t sel = 0; sel <= 4; sel++) {\n"
+    "    for (int32_t x = -40; x <= 300; x++) CHK(am_uikit_s_ui_enum(sel, x) == ref_enum(sel, x), 60);\n"
+    "    CHK(am_uikit_s_ui_enum(sel, INT32_MIN) == ref_enum(sel, INT32_MIN), 61);\n"
+    "    CHK(am_uikit_s_ui_enum(sel, INT32_MAX) == ref_enum(sel, INT32_MAX), 61);\n"
+    "  }\n"
+    "  for (int64_t d = -2; d <= 300; d++) {\n"
+    "    uint32_t dir; int32_t dx, dy; ref_swipe(d, &dir, &dx, &dy);\n"
+    "    int64_t sw = am_uikit_s_ui_enum(5, d);\n"
+    "    CHK((uint32_t)(sw & 255) == dir && (int16_t)(uint16_t)(sw >> 8) == dx && (int16_t)(uint16_t)(sw >> 24) == dy,"
+    " 62);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_ui_enum(6, 1) == -1 && am_uikit_s_ui_enum(-1, 1) == -1, 63);\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    uint32_t a = (uint32_t)rnd(), b = (uint32_t)rnd();\n"
+    "    if ((i & 3) == 0) { a = 0xFFFFFEF0U + (uint32_t)(rnd() % 32U); b = (uint32_t)(rnd() % 8U); }\n"
+    "    if ((i & 7) == 1) { a = (uint32_t)(rnd() % 64U); b = 0xFFFFFEF0U + (uint32_t)(rnd() % 32U); }\n"
+    "    uint64_t len = (i & 1) ? rnd() % 70000U : (uint64_t)(rnd() % 4U) + 65534U;\n"
+    "    int has_d = (rnd() % 9U) != 0U;\n"
+    "    CHK(am_uikit_s_text_rev(a, b, has_d ? (int64_t)len : -1) == ref_text_rev(a, b, has_d, len), 64);\n"
+    "    uint64_t t0 = rnd(), hd = (i & 1) ? rnd() : (1ULL << (rnd() % 64U)), sl = (i & 2) ? rnd() : (1ULL << 3);\n"
+    "    int32_t mx = (int32_t)rnd();\n"
+    "    CHK((uint64_t)am_uikit_s_a11y_traits((int64_t)t0, mx, (int64_t)hd, (int64_t)sl, 0) ==\n"
+    "        ref_traits(t0, mx, hd, sl, 0), 65);\n"
+    "    CHK((uint64_t)am_uikit_s_a11y_traits((int64_t)t0, mx, (int64_t)hd, (int64_t)sl, 1) ==\n"
+    "        ref_traits(t0, mx, hd, sl, 1), 66);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_text_rev(0xFFFFFEFDU, 0, 0) == 0xFFFFFEFELL, 67);\n"
+    "  CHK(am_uikit_s_text_rev(0, 0xFFFFFEFEU, 0) == -1, 67);\n"
+    "  CHK(am_uikit_s_text_rev(7, 3, 65535) == 8 && am_uikit_s_text_rev(7, 3, 65536) == 0, 68);\n"
+    "  return 0;\n"
+    "}\n"
+    "static int t_w11_str(int64_t iters) {\n"
+    "  static const char *const R[8] = {\"button\", \"image\", \"header\", \"link\", \"text\", \"progress\",\n"
+    "                                   \"progressbar\", \"https://h.example/a/b\"};\n"
+    "  static const char alpha[] = \"https:/?#%@:\\\\buttonimagehdrlkxpgsb.ex\";\n"
+    "  uint8_t s[48];\n"
+    "  for (int r = 0; r < 8; r++) {\n"
+    "    size_t n = 0;\n"
+    "    while (R[r][n] != 0) n++;\n"
+    "    memcpy(s, R[r], n);\n"
+    "    for (size_t cut = 0; cut <= n; cut++) {\n"
+    "      CHK(am_uikit_s_a11y_role(s, (int64_t)cut) == ref_role(s, cut), 70);\n"
+    "      CHK(am_uikit_s_deep_link(s, (int64_t)cut) == ref_deep(s, cut), 71);\n"
+    "    }\n"
+    "    for (size_t p = 0; p < n; p++) {\n"
+    "      uint8_t keep = s[p];\n"
+    "      s[p] = (uint8_t)(keep ^ (uint8_t)(1U << (rnd() % 8U)));\n"
+    "      CHK(am_uikit_s_a11y_role(s, (int64_t)n) == ref_role(s, n), 72);\n"
+    "      CHK(am_uikit_s_deep_link(s, (int64_t)n) == ref_deep(s, n), 73);\n"
+    "      s[p] = keep;\n"
+    "    }\n"
+    "  }\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    size_t n = (size_t)(rnd() % 48U);\n"
+    "    int mode = (int)(rnd() % 3U);\n"
+    "    for (size_t k = 0; k < n; k++)\n"
+    "      s[k] = (uint8_t)(mode == 2 ? rnd() : (uint64_t)alpha[rnd() % (sizeof(alpha) - 1U)]);\n"
+    "    if (mode == 0 && n >= 8) memcpy(s, \"https://\", 8);\n"
+    "    CHK(am_uikit_s_deep_link(s, (int64_t)n) == ref_deep(s, n), 74);\n"
+    "    CHK(am_uikit_s_a11y_role(s, (int64_t)n) == ref_role(s, n), 75);\n"
+    "  }\n"
+    "  CHK(am_uikit_s_deep_link(NULL, 0) == -1 && am_uikit_s_deep_link(NULL, 20) == -1, 76);\n"
+    "  CHK(am_uikit_s_deep_link((const uint8_t *)\"https://a\", -1) == -1, 77);\n"
+    "  CHK(am_uikit_s_a11y_role(NULL, 0) == 0 && am_uikit_s_a11y_role(NULL, 6) == 0, 78);\n"
+    "  CHK(am_uikit_s_a11y_role((const uint8_t *)\"button\", -6) == 0, 79);\n"
+    "  return 0;\n"
+    "}\n"
+    "static double rnd_size(void) {\n"
+    "  static const double SZ[] = {0.0, 1.0, 39.0, 40.0, 95.5, 96.0, 199.5, 200.0, 247.0, 248.0, 368.0,\n"
+    "                              390.0, 844.0};\n"
+    "  uint64_t r = rnd();\n"
+    "  if ((r & 3U) == 0U) return SZ[(r >> 2) % (sizeof(SZ) / sizeof(SZ[0]))];\n"
+    "  double v = rnd_d();\n"
+    "  return (isfinite(v) && v >= 0.0) ? v : (double)(r % 20000U) / 8.0;\n"
+    "}\n"
+    "static int same_v(const double *a, const double *b, int n) {\n"
+    "  for (int i = 0; i < n; i++) if (!same_d(a[i], b[i])) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int t_w11_fp(int64_t iters) {\n"
+    "  float fv[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    double W = rnd_size(), H = rnd_size(), cw = rnd_size(), ch = rnd_size();\n"
+    "    for (int kind = 1; kind <= 3; kind++) {\n"
+    "      double o[11], k[12], L[12] = {W, H}, K[12];\n"
+    "      int64_t m = am_uikit_s_pres_layout(kind, L);\n"
+    "      double wd = kind == 3 ? L[10] : 0.0;\n"
+    "      double rcw = (i & 1) ? cw : L[2], rch = (i & 1) ? ch : L[3];\n"
+    "      int64_t rm = ref_pres(kind, W, H, o, rcw, rch, wd, k);\n"
+    "      CHK(m == rm && same_v(L, o, kind == 1 ? 4 : 11), 80 + kind);\n"
+    "      K[0] = rcw; K[1] = rch; K[2] = wd;\n"
+    "      CHK(am_uikit_s_pres_layout(kind | 16, K) == 0 && same_v(K, k, kind == 1 ? 8 : 12), 84 + kind);\n"
+    "    }\n"
+    "    double b[4] = {rnd_d(), rnd_d(), (i & 1) ? rnd_size() : rnd_d(), (i & 2) ? rnd_size() : rnd_d()};\n"
+    "    double top = rnd_d(), bot = rnd_d();\n"
+    "    for (int64_t id = 0; id <= 12; id++) {\n"
+    "      double io[6] = {b[0], b[1], b[2], b[3], top, bot}, f[4] = {b[0], b[1], b[2], b[3]}, rad = top;\n"
+    "      int64_t lm = am_uikit_s_chrome_frame(id, io), rm = ref_chrome_frame(id, f, top, bot, &rad);\n"
+    "      CHK(lm == rm && same_v(io, f, 4) && same_d(io[4], rad), 88);\n"
+    "    }\n"
+    "    MirrorHero hr;\n"
+    "    for (int q = 0; q < 6; q++) {\n"
+    "      uint32_t u = (uint32_t)rnd();\n"
+    "      if ((rnd() & 1U) != 0U) { float t = (float)rnd_d(); memcpy(&u, &t, 4); }\n"
+    "      memcpy(&fv[q], &u, 4);\n"
+    "    }\n"
+    "    memcpy(&hr, fv, sizeof(hr));\n"
+    "    double lo[6], ro[6];\n"
+    "    ref_hero(&hr, ro);\n"
+    "    CHK(am_uikit_s_hero_geom((const float *)(const void *)&hr, lo) == 0 && same_v(lo, ro, 6), 89);\n"
+    "  }\n"
+    "  double z[12] = {0};\n"
+    "  CHK(am_uikit_s_pres_layout(1, NULL) == -1 && am_uikit_s_pres_layout(4, z) == -1, 90);\n"
+    "  CHK(am_uikit_s_pres_layout(0, z) == -1 && am_uikit_s_pres_layout(20, z) == -1, 91);\n"
+    "  CHK(am_uikit_s_pres_layout(49, z) == -1 && am_uikit_s_pres_layout(16, z) == -1, 911);\n"
+    "  CHK(am_uikit_s_pres_layout(-15, z) == -1 && am_uikit_s_pres_layout(INT64_MAX, z) == -1, 912);\n"
+    "  CHK(am_uikit_s_chrome_frame(2, NULL) == -1 && am_uikit_s_hero_geom(NULL, z) == -1, 92);\n"
+    "  CHK(am_uikit_s_hero_geom((const float *)(const void *)fv, NULL) == -1, 93);\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 2).
 (def- uikit-drv-chk-2 () -> str
   (cat
@@ -1386,13 +1649,81 @@
     "  if (r == 0) r = t_bytes(BYTE_ITERS);\n"
     "  if (r == 0) r = t_nav(BYTE_ITERS);\n"
     "  if (r == 0) r = t_str(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w11_int(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w11_str(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w11_fp(FP_ITERS / 4);\n"
+    "  if (r == 0) r = t_w11_misc(BYTE_ITERS);\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (17 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (29 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; am_uikit_s_* parity driver C source (Wave 11C img_cost / q4_vec / scroll_sample / rgba_unit, part 4).
+(def- uikit-drv-chk-4 () -> str
+  (cat
+    "/* Removed `NSUInteger cost = (NSUInteger)(w * h * s * s * 4.0); cost > 0 ? cost : 1` (domain: [0, 2^63)). */\n"
+    "static int64_t ref_cost(double w, double h, double s) {\n"
+    "  double c = w * h * s * s * 4.0;\n"
+    "  uint64_t cost = (uint64_t)c;\n"
+    "  return cost > 0 ? (int64_t)cost : 1;\n"
+    "}\n"
+    "/* Removed sendScrollForNode epoch / rollover / clamp (`n.contentHeight - h` kept in range by the caller). */\n"
+    "static int64_t am_clamp_ref(int64_t x, int64_t lo, int64_t hi) { return x < lo ? lo : (x > hi ? hi : x); }\n"
+    "static int64_t ref_sample(uint32_t ep, uint32_t *last, uint32_t *seq, int64_t *y, int64_t ch, int32_t h) {\n"
+    "  if (*last != ep) { *last = ep; *seq = 0; }\n"
+    "  if (*seq >= 0xFFFFFF00U - 1U) return -1;\n"
+    "  *y = am_clamp_ref(*y, 0, FMAX(INT64_C(0), ch - h));\n"
+    "  return ++*seq;\n"
+    "}\n"
+    "/* Removed color() slot hash + UIColor channel divisions. */\n"
+    "static int64_t ref_color(int32_t rgba, double o[4]) {\n"
+    "  uint32_t u = (uint32_t)rgba;\n"
+    "  o[0] = ((u >> 24) & 255) / 255.0; o[1] = ((u >> 16) & 255) / 255.0; o[2] = ((u >> 8) & 255) / 255.0;\n"
+    "  o[3] = (u & 255) / 255.0;\n"
+    "  return (u ^ (u >> 8) ^ (u >> 16) ^ (u >> 24)) & 63U;\n"
+    "}\n"
+    "static int t_w11_misc(int64_t iters) {\n"
+    "  for (int64_t i = 0; i < iters; i++) {\n"
+    "    uint32_t ep = (uint32_t)(rnd() % 3U), le = (uint32_t)(rnd() % 3U), sq = (uint32_t)rnd();\n"
+    "    if ((i & 3) == 0) sq = 0xFFFFFEF0U + (uint32_t)(rnd() % 32U);\n"
+    "    int64_t yy = (int64_t)(rnd() >> 20) - (int64_t)(1LL << 43), cht = (int64_t)(rnd() >> 21);\n"
+    "    int32_t hh = (int32_t)(rnd() % 40000U) - 2000;\n"
+    "    int64_t st[6] = {ep, le, sq, yy, cht, hh};\n"
+    "    int64_t got = am_uikit_s_scroll_sample(st), want = ref_sample(ep, &le, &sq, &yy, cht, hh);\n"
+    "    CHK(got == want && st[1] == le && st[2] == sq && (want < 0 || st[3] == yy), 114);\n"
+    "    int32_t cv = (int32_t)rnd();\n"
+    "    double cu[4], cr[4];\n"
+    "    CHK(am_uikit_s_rgba_unit(cv, cu) == ref_color(cv, cr) && same_v(cu, cr, 4), 115);\n"
+    "    CHK(am_uikit_s_rgba_unit(cv, NULL) == ref_color(cv, cr), 116);\n"
+    "    double w = (double)(rnd() % 8193U) / (double)(1U + rnd() % 4U), h = (double)(rnd() % 8193U) / 3.0;\n"
+    "    double sc = (double)(1U + rnd() % 3U);\n"
+    "    if ((i & 7) == 0) { w = rnd_d(); h = rnd_d(); sc = rnd_d(); }\n"
+    "    double c = w * h * sc * sc * 4.0;\n"
+    "    if (c >= 0.0 && c < 9223372036854775807.0) CHK(am_uikit_s_img_cost(w, h, sc) == ref_cost(w, h, sc), 104);\n"
+    "    else CHK(am_uikit_s_img_cost(w, h, sc) == (c >= 1.0 ? INT64_MAX : 1), 105);\n"
+    "    double in[64];\n"
+    "    int32_t out[64];\n"
+    "    int vn = (int)(rnd() % 65U);\n"
+    "    for (int k = 0; k < vn; k++) in[k] = rnd_d();\n"
+    "    memset(out, 0xA5, sizeof(out));\n"
+    "    CHK(am_uikit_s_q4_vec(in, (uint32_t *)(void *)out, vn) == vn, 106);\n"
+    "    for (int k = 0; k < vn; k++) CHK(out[k] == ref_q4(in[k]), 107);\n"
+    "    for (int k = vn; k < 64; k++) CHK((uint32_t)out[k] == 0xA5A5A5A5U, 108);\n"
+    "  }\n"
+    "  double one = 1.0;\n"
+    "  uint32_t o1 = 7U;\n"
+    "  CHK(am_uikit_s_q4_vec(&one, &o1, 65) == -1 && am_uikit_s_q4_vec(&one, &o1, -1) == -1 && o1 == 7U, 109);\n"
+    "  CHK(am_uikit_s_q4_vec(NULL, &o1, 1) == -1 && am_uikit_s_q4_vec(&one, NULL, 1) == -1, 110);\n"
+    "  CHK(am_uikit_s_q4_vec(NULL, NULL, 0) == 0 && am_uikit_s_q4_vec(&one, &o1, 1) == 1 && o1 == 16U, 111);\n"
+    "  int64_t s1[6] = {1, 1, 0, INT64_MAX, INT64_MAX, -1}, s2[6] = {1, 1, 0, INT64_MIN, INT64_MIN, 1};\n"
+    "  CHK(am_uikit_s_scroll_sample(NULL) == -1 && am_uikit_s_scroll_sample(s1) == 1 && s1[3] == INT64_MAX, 112);\n"
+    "  CHK(am_uikit_s_scroll_sample(s2) == 1 && s2[3] == 0, 1121);\n"
+    "  CHK(am_uikit_s_img_cost(0.0, 0.0, 0.0) == 1 && am_uikit_s_img_cost(10.0, 10.0, 2.0) == 1600, 113);\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1413,7 +1744,7 @@
   (if (null protos) miss
     (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 17 hidden.
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 29 hidden.
 (def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
@@ -1435,7 +1766,7 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 17 hidden, header parity)"))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 29 hidden, header parity)"))
            (uikit-target-loop alien src wd (cdr xs))))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
@@ -1457,19 +1788,20 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 17))
-       (progn (print-err (cat "[FAIL] uikit header: expected 17 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 29))
+       (progn (print-err (cat "[FAIL] uikit header: expected 29 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (17 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (29 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
 (def- uikit-drv-src ((prelude str)) -> str
-  (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-chk-1) (uikit-drv-chk-2)))
+  (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (uikit-drv-chk-1)
+       (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
 (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -1686,7 +2018,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 17 hidden, AMC header scan,"
+                                " am_uikit_leaf_s 7 targets, 29 hidden, AMC header scan,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
