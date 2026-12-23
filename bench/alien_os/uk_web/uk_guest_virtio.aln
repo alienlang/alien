@@ -228,7 +228,7 @@
                       (put-u16! q bo 0)
                       (field-put! VirtqDesc addr q (+ K-TXD (shl id 4))
                                   (+ (load-u64 q K-BP-QGPA) (+ K-TXB (shl id K-BUFSH))))))))
-              (if (!= zc 0)
+              (if (and (!= zc 0) (!= (load-u16 q (+ K-ZCOWN (shl id 1))) 0))
                 (let ((pd i64 (call-leaf zc_done q id)))
                   (if (> pd 0)
                     (progn
@@ -354,30 +354,59 @@
           (progn (mmio-put-u32! mmio K-M-NOTIFY 0) (cnt! q K-S-KICK) (set! kicked (+ kicked 1))))
         (if (> txp 0)
           (if (= (bit-and (load-u16 q K-TXU) 1) 0)
-            (let ((skip i64 0))
-              (if (and (= (load-u64 q K-H-KICKMODE) 2) (> (load-u64 q K-S-RX) 0))
-                (let ((end16 i64 (bit-and (load-u64 q K-H-TXAV) 65535))
-                      (t0 i64 (x64-rdtsc)))
-                  (while (= skip 0)
-                    (if (or (!= (bit-and (load-u16 q K-TXU) 1) 0) (= (load-u16 q (+ K-TXU 2)) end16))
-                      (set! skip 1)
-                      (if (>= (- (x64-rdtsc) t0) 8000) (set! skip -1))))))
-              (if (= skip 1)
-                (cnt! q K-S-KSKIP)
-                (progn (mmio-put-u32! mmio K-M-NOTIFY 1) (cnt! q K-S-KICK) (set! kicked (+ kicked 1)))))
-            (cnt! q K-S-KSKIP)))
+            (if (and (= (load-u64 q K-H-KICKMODE) 2) (!= (load-u64 q K-H-ZC) 0)
+                     (> (load-u64 q K-S-RX) 0) (>= (load-u64 q K-H-TXNFREE) 64))
+              ;; Non-blocking dedicated-poll deferral (uk_os.o): record TSC and let the vCPU serve other queues
+              ;; while busy-polling vhost picks up TXA.idx; aos_net_poll_dev kicks via MMIO if still unconsumed at 8000 cyc.
+              (let ((td i64 (load-u64 q K-H-TXDEFER))
+                    (end16 i64 (bit-and (load-u64 q K-H-TXAV) 65535)))
+                (if (= (load-u16 q (+ K-TXU 2)) end16)
+                  (progn
+                    (if (!= td 0) (put-u64! q K-H-TXDEFER 0))
+                    (cnt! q K-S-KSKIP))
+                  (let ((now i64 (x64-rdtsc)))
+                    (if (= td 0)
+                      (put-u64! q K-H-TXDEFER (if (= now 0) 1 now))
+                      (if (>= (- now td) 8000)
+                        (progn
+                          (put-u64! q K-H-TXDEFER 0)
+                          (mmio-put-u32! mmio K-M-NOTIFY 1)
+                          (cnt! q K-S-KICK)
+                          (set! kicked (+ kicked 1))))))))
+              (let ((skip i64 0))
+                (if (and (= (load-u64 q K-H-KICKMODE) 2) (> (load-u64 q K-S-RX) 0))
+                  (let ((end16 i64 (bit-and (load-u64 q K-H-TXAV) 65535))
+                        (t0 i64 (x64-rdtsc)))
+                    (while (= skip 0)
+                      (if (or (!= (bit-and (load-u16 q K-TXU) 1) 0) (= (load-u16 q (+ K-TXU 2)) end16))
+                        (set! skip 1)
+                        (if (>= (- (x64-rdtsc) t0) 8000) (set! skip -1))))))
+                (if (= skip 1)
+                  (cnt! q K-S-KSKIP)
+                  (progn
+                    (if (!= (load-u64 q K-H-TXDEFER) 0) (put-u64! q K-H-TXDEFER 0))
+                    (mmio-put-u32! mmio K-M-NOTIFY 1)
+                    (cnt! q K-S-KICK)
+                    (set! kicked (+ kicked 1))))))
+            (progn
+              (if (and (= (load-u64 q K-H-KICKMODE) 2) (!= (load-u64 q K-H-TXDEFER) 0))
+                (put-u64! q K-H-TXDEFER 0))
+              (cnt! q K-S-KSKIP))))
         (return kicked)))))
 
 ;; Multi-queue-per-vCPU ring helpers across `ndev` (1..8) contiguous K-QLEN device regions.
 (def uk-multiq-src () -> list
-  '(;; 1 when any of the `ndev` contiguous devices has unconsumed RX completions (or TX completions while blocked on
-    ;; TX descriptors or on in-flight zero-copy frames).
+  '(;; 1 when any of the `ndev` contiguous devices has queued K-H-RDY work, unconsumed RX completions, or TX
+    ;; completions while blocked on TX descriptors or on in-flight zero-copy frames.
     (def vnet_rings_pending ((q (slice u8)) (ndev i64)) -> i64
       (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
       (fence-acq)
       (let ((d i64 0))
         (while (< d ndev)
           (let ((base i64 (* d K-QLEN)))
+            (if (!= (bit-or (bit-or (load-u64 q (+ base K-H-RDY)) (load-u64 q (+ base (+ K-H-RDY 8))))
+                            (bit-or (load-u64 q (+ base (+ K-H-RDY 16))) (load-u64 q (+ base (+ K-H-RDY 24))))) 0)
+              (return 1))
             (if (!= (load-u16 q (+ base (+ K-RXU 2))) (load-u64 q (+ base K-H-RXLAST))) (return 1))
             (if (and (!= (bit-or (load-u64 q (+ base K-H-TXBLK)) (load-u64 q (+ base K-H-ZCWAIT))) 0)
                      (!= (load-u16 q (+ base (+ K-TXU 2))) (load-u64 q (+ base K-H-TXLAST))))

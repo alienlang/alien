@@ -36,11 +36,12 @@
     ;; copy); segments of at most one MSS are still copied behind the headers (one descriptor per frame).
     ;; Each connection counts its in-flight ZC frames (K-CF-ZCINFL); a closed slot with frames in flight is
     ;; quarantined (K-H-ZCNPEND counts them) and a writer refused while its frames are in flight is marked
-    ;; K-FL-ZCWAIT (K-H-ZCWAIT counts them) until the last completion (zc_done).
-    (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544)
+    ;; K-FL-ZCWAIT (K-H-ZCWAIT counts them) until the last completion (zc_done). K-H-RDYCUR is the rotating
+    ;; ready-bitmap scan cursor (0..255) used by rdy_pop_view to prevent higher-CID starvation across chain caps.
+    (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544) (K-H-RDYCUR 1552)
     ;; Per-descriptor ZC head owner (connection index + 1, 0 = none) and chained payload descriptor (id + 1, 0 =
-    ;; none), K-Q u16 each, after the TSO slots.
-    (K-ZCOWN 8192000) (K-ZCTAIL 8192512)
+    ;; none), K-Q u16 each, after the TSO slots; 64-byte per-connection TX header/checksum templates at K-CONN-TPL.
+    (K-ZCOWN 8192000) (K-ZCTAIL 8192512) (K-CONN-TPL 8200192)
     ;; Statistics block (32 u64 counters; order matches uk_vmm.c print_stats).
     (K-S-RX 256) (K-S-TX 264) (K-S-ARP 272) (K-S-HTTP 280) (K-S-OPEN 288) (K-S-CLOSE 296) (K-S-RSTTX 304)
     (K-S-RSTRX 312) (K-S-DCSUM 320) (K-S-DIP 328) (K-S-DTCP 336) (K-S-DETH 344) (K-S-HBAD 352) (K-S-RETX 360)
@@ -78,8 +79,9 @@
     ;; TCP flag bits and limits.
     (K-TF-FIN 1) (K-TF-SYN 2) (K-TF-RST 4) (K-TF-PSH 8) (K-TF-ACK 16) (K-MSS 1460) (K-RWND 65535)
     (K-MAXRETRY 8) (K-MINMSS 88) (K-RTO-MIN-MS 200) (K-RTO-MAX-MS 8000) (K-RTO-SYN-MS 1000) (K-IDLE-MS 60000) (K-TW-MS 1000)
-    ;; Shared region: KV-ready flag and 10,000 fixed 16-byte KV slots (length byte + value).
+    ;; Shared region: KV-ready / boot-ready flag, boot barrier counter, Wave 2 KV store, and Wave 6 SPSC render pool.
     (K-SH-READY 0) (K-SH-UP 8) (K-KV 4096) (K-KVN 10000)
+    (K-SPSC-CTRL 4096) (K-SPSC-META 8192) (K-SPSC-RING 4) (K-SPSC-RMASK 3) (K-SPSC-SLAB 65536) (K-SPSC-SLABSZ 32768)
     ;; virtio-mmio v2 register offsets.
     (K-M-MAGIC 0) (K-M-VER 4) (K-M-DEV 8) (K-M-DFEAT 16) (K-M-DFSEL 20) (K-M-GFEAT 32) (K-M-GFSEL 36)
     (K-M-QSEL 48) (K-M-QMAX 52) (K-M-QNUM 56) (K-M-QREADY 68) (K-M-NOTIFY 80) (K-M-STATUS 112)
@@ -93,13 +95,13 @@
     ;; PAL_META layout (64 KiB at 0x10000; exact byte offsets mirrored by uk_vmm.c, plus u64 word indices K-PMW-*).
     (K-PM-MAGIC-VAL 83843404222273)
     (K-PM-MAGIC 0) (K-PM-NCPU 8) (K-PM-STACK-BASE 16) (K-PM-STACK-SHIFT 24) (K-PM-TSC-KHZ 32)
-    (K-PM-NS-Q20 40) (K-PM-TSC-BOOT 48) (K-PM-WALL-BOOT 56) (K-PM-MAX-NS 64) (K-PM-HEAP-BASE 72)
+    (K-PM-NS-Q20 40) (K-PM-TSC-BOOT 48) (K-PM-WALL-BOOT 56) (K-PM-MAX-NS 3968) (K-PM-HEAP-BASE 72)
     (K-PM-SHARD-SZ 80) (K-PM-SEED-READY 88) (K-PM-HAS-RDRAND 96)
     (K-PM-TC 128) (K-PM-BOOT-TSC 192) (K-PM-SEEDS 256) (K-PM-DRBG 512)
     (K-PM-SHARD-META 4096) (K-PM-LOCKS 4608) (K-PM-BITMAP 8192)
     ;; u64 word indices (byte offset / 8) for (ptr u64 mut) PAL access.
     (K-PMW-MAGIC 0) (K-PMW-NCPU 1) (K-PMW-STACK-BASE 2) (K-PMW-STACK-SHIFT 3) (K-PMW-TSC-KHZ 4)
-    (K-PMW-NS-Q20 5) (K-PMW-TSC-BOOT 6) (K-PMW-WALL-BOOT 7) (K-PMW-MAX-NS 8) (K-PMW-HEAP-BASE 9)
+    (K-PMW-NS-Q20 5) (K-PMW-TSC-BOOT 6) (K-PMW-WALL-BOOT 7) (K-PMW-MAX-NS 496) (K-PMW-HEAP-BASE 9)
     (K-PMW-SHARD-SZ 10) (K-PMW-SEED-READY 11) (K-PMW-HAS-RDRAND 12)
     (K-PMW-TC 16) (K-PMW-BOOT-TSC 24) (K-PMW-SEEDS 32) (K-PMW-DRBG 64)
     (K-PMW-SHARD-META 512) (K-PMW-LOCKS 576) (K-PMW-CRED-META 768) (K-PMW-BITMAP 1024) (K-PMW-SEGTREE 3072)
