@@ -440,7 +440,7 @@
         (strbuf-push-str! sb "#blocked-url")
         (let ((b0 (byte u 0)))
           (cond
-            ((and (fx= b0 104) (fx>= n 8) (fx= (bytes-u56-at u 0) 13293591387731048) (fx= (byte u 7) 47))
+            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64 3400000511170344040)))
              (cond
                ((if (fx<= n 29) (https-short-clean-p u n) (url-clean-swar-p u 8 n)) (strbuf-push-str! sb u))
                ((url-has-bad-fast-p u n) (strbuf-push-str! sb "#blocked-url"))
