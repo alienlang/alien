@@ -506,17 +506,16 @@
         (xav-pol-nhr-lane-dump "xfn_s1n100" '((95 11 5 -36) (34 11 32) (36 11 32))) (cat "xfn_s1n100@9: " u))
       (list "s1-neg-nhr-lane-label-after-shl" t
         (xav-pol-nhr-lane-dump "xfn_s1n101" '((2 11 5 -36) (34 11 32) (0 98) (36 11 32))) (cat "xfn_s1n101@9: " u))
-      ;; S1-N102 / S1-N103: jo after the sar (a multi-bit shift leaves OF undefined, so it rewrites no flag for good)
-      ;; and cmovo right after the shl
+      ;; S1-N102 / S1-N103: jo after the sar (a multi-bit shift leaves OF undefined) and cmove right after the shl
       (list "s1-neg-nhr-lane-jo-after-sar" t
         (xav-pol-nhr-lane-dump "xfn_s1n102" '((2 11 5 -36) (34 11 32) (36 11 32) (5 "o" 99) (0 99)))
-        (cat "xfn_s1n102@9: " u))
+        "xfn_s1n102@12: condition code 'o' reads undefined OF flag")
       (list "s1-neg-nhr-lane-cmov-after-shl" t
-        (xav-pol-nhr-lane-dump "xfn_s1n103" '((2 11 5 -36) (34 11 32) (76 "o" 0 11) (36 11 32)))
+        (xav-pol-nhr-lane-dump "xfn_s1n103" '((2 11 5 -36) (34 11 32) (76 "e" 0 11) (36 11 32)))
         (cat "xfn_s1n103@9: " u))
-      ;; S1-N104 / S1-N105: jo, and adc, between the shl and the cmp that would rewrite the flags
+      ;; S1-N104 / S1-N105: je, and adc, between the shl and the cmp that would rewrite the flags
       (list "s1-neg-nhr-lane-jcc-before-cmp" t
-        (xav-pol-nhr-lane-dump "xfn_s1n104" '((2 11 5 -36) (34 11 32) (5 "o" 99) (10 11 0) (0 99) (36 11 32)))
+        (xav-pol-nhr-lane-dump "xfn_s1n104" '((2 11 5 -36) (34 11 32) (5 "e" 99) (10 11 0) (0 99) (36 11 32)))
         (cat "xfn_s1n104@9: " u))
       (list "s1-neg-nhr-lane-adc-before-cmp" t
         (xav-pol-nhr-lane-dump "xfn_s1n105" '((2 11 5 -36) (34 11 32) (29 0 0) (10 11 0) (36 11 32)))
@@ -2610,12 +2609,14 @@
         '((0 "xfn_pfp5") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (10 7 0) (5 "e" ".Lm")
           (263 11 6) (7 ".Lj") (0 ".Lm") (77 0 6 8) (0 ".Lj") (5 "b" ".Ld")
           (4 0 8) (1 4 5) (19 5) (21) (0 ".Ld") (4 0 16) (1 4 5) (19 5) (21))))
-    ;; Exact i64-ctz / i64-clz pattern: imul -> bsf/bsr -> cmove/cmovne/je/jne (bit 58 -> bit 59, ZF defined).
+    ;; Exact i64-ctz / i64-clz pattern: imul/bt-rr -> bsf/bsr -> cmove/cmovne/je/jne (ZF defined).
     (list "pf-pos-imul-bsf-bsr-cmove" nil
       (xav-pol-dump "xfn_pfp6" 0
         '((0 "xfn_pfp6") (18 5) (1 5 4) (20 0) (4 6 8) (4 11 64)
           (77 0 6 8) (78 0 6) (76 "e" 0 11) (5 "e" ".L1")
           (77 0 6 8) (139 0 6) (76 "ne" 0 11) (5 "ne" ".L1")
+          (263 11 6) (78 0 6) (76 "e" 0 11) (5 "e" ".L1")
+          (263 11 6) (139 0 6) (5 "ne" ".L1")
           (4 0 8) (1 4 5) (19 5) (21) (0 ".L1") (4 0 16) (1 4 5) (19 5) (21))))
     ;; 1-bit shifts, imul, cmp, and rdseed clear bit 59 (OF defined again).
     (list "pf-pos-shl1-rdseed-clear-b59" nil
@@ -2683,13 +2684,9 @@
       (xav-pol-pf-cc-cases "b58" '((18 5) (1 5 4) (20 0) (4 6 8) (77 0 6 8))
         '("e" "ne" "l" "ge" "le" "g" "s" "ns" "a" "be")
         6 "reads non-CF/OF flag after mul/imul" nil)
-      (append
-        (xav-pol-pf-cc-cases "b59s" '((18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (34 6 2))
-          '("o" "no" "l" "ge" "le" "g")
-          8 "reads undefined OF flag" nil)
-        (xav-pol-pf-cc-cases "b59b" '((18 5) (1 5 4) (20 0) (4 6 8) (77 0 6 8) (78 0 6))
-          '("o" "no" "l" "ge" "le" "g")
-          7 "reads undefined OF flag" nil)))))
+      (xav-pol-pf-cc-cases "b59s" '((18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (34 6 2))
+        '("o" "no" "l" "ge" "le" "g")
+        8 "reads undefined OF flag" nil))))
 
 ;; Negative MIR fixtures pinning partial-RFLAGS taint for 32-bit ops `283`/`284` (`imul32`), `285`/`286` (count 2..31
 ;; `shl32`/`shr32`), and taint preservation across `287`/`288` (`lea32`).
@@ -2811,23 +2808,23 @@
         (xav-pol-dump "xfn_pfn14" 0
           '((0 "xfn_pfn14") (18 5) (1 5 4) (20 0) (4 6 8) (77 0 6 8) (139 0 6) (5 "l" ".L1")
             (4 0 8) (1 4 5) (19 5) (21) (0 ".L1") (4 0 16) (1 4 5) (19 5) (21)))
-        "xfn_pfn14@7: condition code 'l' reads undefined OF flag")
-      ;; bsf/bsr keep bit 57 sticky (only turn bit 58 into bit 59), and bt-rr clears bit 58.
-      (list "pf-neg-bt-bsf-je" nil
+        "xfn_pfn14@7: condition-flag consumer reads non-ZF syscall-clobbered flags")
+      ;; bsf/bsr define ZF only (leaving CF/OF/SF/PF undefined), clearing prior bt-rr CF-only bit 57.
+      (list "pf-neg-bt-bsf-jb" nil
         (xav-pol-dump "xfn_pfn15" 0
-          '((0 "xfn_pfn15") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (78 0 6) (5 "e" ".L1")
+          '((0 "xfn_pfn15") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (78 0 6) (5 "b" ".L1")
             (4 0 8) (1 4 5) (19 5) (21) (0 ".L1") (4 0 16) (1 4 5) (19 5) (21)))
-        "xfn_pfn15@8: condition code 'e' reads non-CF flag after bt-rr (op 263)")
+        "xfn_pfn15@8: condition-flag consumer reads non-ZF syscall-clobbered flags")
       (list "pf-neg-bt-bsr-js" nil
         (xav-pol-dump "xfn_pfn16" 0
           '((0 "xfn_pfn16") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (139 0 6) (5 "s" ".L1")
             (4 0 8) (1 4 5) (19 5) (21) (0 ".L1") (4 0 16) (1 4 5) (19 5) (21)))
-        "xfn_pfn16@8: condition code 's' reads non-CF flag after bt-rr (op 263)")
-      (list "pf-neg-imul-bt-bsf-je" nil
+        "xfn_pfn16@8: condition-flag consumer reads non-ZF syscall-clobbered flags")
+      (list "pf-neg-imul-bt-bsf-jb" nil
         (xav-pol-dump "xfn_pfn17" 0
-          '((0 "xfn_pfn17") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (77 0 6 8) (263 11 6) (78 0 6) (5 "e" ".L1")
+          '((0 "xfn_pfn17") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (77 0 6 8) (263 11 6) (78 0 6) (5 "b" ".L1")
             (4 0 8) (1 4 5) (19 5) (21) (0 ".L1") (4 0 16) (1 4 5) (19 5) (21)))
-        "xfn_pfn17@9: condition code 'e' reads non-CF flag after bt-rr (op 263)")
+        "xfn_pfn17@9: condition-flag consumer reads non-ZF syscall-clobbered flags")
       (list "pf-neg-bt-shl4-shl0-jo" nil
         (xav-pol-dump "xfn_pfn18" 0
           '((0 "xfn_pfn18") (18 5) (1 5 4) (20 0) (4 11 15) (4 6 2) (263 11 6) (34 6 4) (34 6 0) (5 "o" ".L1")

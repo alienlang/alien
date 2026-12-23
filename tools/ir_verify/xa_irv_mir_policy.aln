@@ -32,6 +32,84 @@
 (def xav-rt-with-allow-priv-isa ((rt-tbls list)) -> list
   (append rt-tbls (list 'allow-priv-isa)))
 
+;; True only for the explicit raw syscall verifier policy installed by the CLI.
+(def xav-rt-allow-syscall-p ((rt-tbls list)) -> bool
+  (and (xav-rt-strict-unpriv-p rt-tbls) (not (null (member 'allow-syscall rt-tbls)))))
+
+;; Read the x86-64 per-function flag after CLI and raw MIR gating.
+(def xav-rt-syscall-dataflow-p (rt-tbls) -> bool
+  (not (null (xav-rt-tbl rt-tbls 29 nil))))
+
+;; Reject raw x86-64 op 53 under --strict-unpriv or in standalone MIR without --allow-syscall.
+(def xav-amir-op53-err ((fn-name str) (idx i64) (strict-p bool) (bopts i64)) -> (? str)
+  (cond
+    ((and strict-p (fx= (fxand bopts 4) 0)) (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv"))
+    ((and (not (fx= (fxand bopts 8) 0)) (fx= (fxand bopts 4) 0))
+     (cat fn-name "@" (str idx) ": raw syscall in standalone MIR dump requires --strict-unpriv --allow-syscall"))
+    (t nil)))
+
+;; Keep syscall-specific dead-read checks out of functions that do not execute raw syscalls.
+(def xav-amir-fn-has-syscall-p (insts) -> bool
+  (and (pairp insts) (or (equal (car insts) '(53)) (xav-amir-fn-has-syscall-p (cdr insts)))))
+
+;; Both x86-64 syscall ABIs read RAX, RDI, RSI, RDX, R10, R8 and R9 and additionally kill RCX/R11.
+(defmacro xav-amir-syscall-read-mask () 1989)
+(defmacro xav-amir-syscall-kill-mask () 4039)
+
+;; Forget the old RAX and define it with the result; the other eight registers are dead.
+(def xav-amir-syscall-clobbers ((cd i64)) -> i64
+  (fxor (fxand cd (fxxor (xav-amir-syscall-kill-mask) -1)) (fx- (xav-amir-syscall-kill-mask) 1)))
+
+;; These adjacent same-block pairs fully define their destination regardless of its incoming value.
+;; For the bit scans the source registers remain real reads and must still be live.
+(def- xav-amir-syscall-def-pair-dst ((ins list) prev next) -> i64
+  (cond
+    ((and (pairp next) (xav-amir-setcc-zext-p next ins)) (xav-bitm (xav-i2 ins)))
+    ((xav-amir-setcc-zext-p ins prev) (xav-bitm (xav-i1 ins)))
+    ((and (pairp next) (xav-amir-bsx-cmove-p next ins)) (xav-bitm (xav-i1 ins)))
+    ((xav-amir-bsx-cmove-p ins prev) (xav-bitm (xav-i2 ins)))
+    (t 0)))
+
+;; Reject reads of dead syscall/spilled registers; self-subtraction/XOR define zero, and bsf/bsr only read their source.
+(def xav-amir-syscall-dead-read-p ((ins list) prev next (rmask i64) (cd i64)) -> bool
+  (let* ((op (car ins))
+         (rm (cond ((or (fx= op 78) (fx= op 139)) (xav-bitm (xav-i2 ins))) ((fx= op 21) 1) (t rmask)))
+         (dead (fxand rm (xav-cd-dead cd))))
+    (and (not (fx= dead 0))
+         (not (and (member op '(24 27 163)) (equal (xav-i1 ins) (xav-i2 ins))))
+         (not (fx= (fxand dead (fxxor (xav-amir-syscall-def-pair-dst ins prev next) -1)) 0)))))
+
+;; Derive the full svc kill mask from the CLI target, never from the dump's target record.
+(def xav-a64-syscall-kill-mask ((rt-tbls list)) -> i64
+  (if (not (xav-rt-allow-syscall-p rt-tbls)) 0
+    (let* ((target (xav-rt-a64-target rt-tbls)) (triple (if (pairp target) (car target) "")))
+      (cond ((equal triple "aarch64-none") 524287) ;; x0..x18
+            ((or (equal triple "aarch64-linux") (equal triple "aarch64-linux-android")) 319) ;; x0..x5, x8
+            (t 0)))))
+
+;; Both svc ABIs use x8; the EL0 projection takes four arguments instead of six.
+(def xav-a64-syscall-read-mask ((kill i64)) -> i64 (if (fx= kill 524287) 271 319))
+
+;; Read the CLI-selected syscall kill mask of the AArch64 per-function worklist context.
+(def xav-a64-ctx-syscall-kill ((ctx vec)) -> i64
+  (if (fx> (vec-len ctx) 16) (xav-a64-sys-info-kill (at ctx 16)) 0))
+
+;; Check value operands, branch operands and memory addresses against the dedicated svc-killed mask (slot 34).
+(def xav-a64-syscall-dead-read-p ((ins list) (st vec) (ctx vec)) -> bool
+  (let ((sd (at st 34)) (op (car ins)))
+    (and (not (fx= sd 0)) (not (eq op 'svc))
+         (not (and (or (eq op 'eor-r) (eq op 'sub-r)) (equal (xav-i2 ins) (xav-i3 ins))))
+         (not (fx= (fxand sd (xav-a64-arg-read-mask ins)) 0)))))
+
+;; Refuse dead registers and private frame, thread-context, or label words as kernel inputs.
+(def xav-a64-syscall-arg-err ((st vec) (fn-name str) (idx i64) (rmask i64)) -> str
+  (let ((sa (at st 25)))
+    (cond
+      ((not (fx= (fxand (fxor (at st 33) (at st 34)) rmask) 0)) (cat fn-name "@" (str idx) ": call-clobbered input to svc"))
+      ((not (fx= (fxand rmask (fxor (xav-a64-all-ptr-mask st) (fxor (fxand sa 1073741823) (fxshr sa 30)))) 0))
+       (cat fn-name "@" (str idx) ": frame, thread-context or static address passed to svc"))
+      (t ""))))
+
 ;; Return the `(canon-triple . minos-str)` pair attached to `rt-tbls` via `xav-rt-with-a64-target`, or nil.
 (def xav-rt-a64-target ((rt-tbls any)) -> (? (pair str str))
   (if (pairp rt-tbls)

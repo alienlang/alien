@@ -929,6 +929,34 @@
                         (symbolp ae) (eq (nth 2 be) ae))))
         (list 'select c a b)
         (xa-air-rt-s-if-value c a b)))))
+;; Recognize only the raw syscall forms admitted by Typed Alien-S.
+(def xa-air-rt-s-syscall-op-p (op)
+  (or (eq op 'linux-syscall) (eq op 'a64-svc0) (eq op 'x64-syscall0)))
+;; Expand syscall arguments left to right and zero-fill unused ABI argument registers.
+(def- xa-air-rt-s-syscall-args (args env fs left acc)
+  (cond
+    ((fx= left 0) (reverse acc))
+    ((null args) (xa-air-rt-s-syscall-args nil env fs (fx- left 1) (cons 0 acc)))
+    (t (let* ((x (car args))
+              (b (if (and (symbolp x) (not (null x)) (not (eq x t))
+                          (not (xa-air-rt-s-hex-str-p (symbol-to-string x))))
+                   (xa-air-rt-s-binding x env) nil))
+              (word (if (xa-air-rt-s-ptr-b-p b) (nth 3 b) (xa-air-rt-s-expr x 'i64 env fs))))
+         (xa-air-rt-s-syscall-args (cdr args) env fs (fx- left 1) (cons word acc))))))
+;; Require the driver-authorized ABI, independently of source attributes and ISA privilege opt-ins.
+(def- xa-air-rt-s-expand-syscall (x op env fs)
+  (let* ((abi (str op)) (permit (xa-sb-get-val "xa-s-syscall-abi" env))
+         (a64 (eq op 'a64-svc0)) (n (xa-list-len x))
+         (prefix (cat "Alien-S: " abi)))
+    (cond
+      ((xa-sb-get-val "xa-s-isr" env) (error (cat prefix " is forbidden in (attrs isr) leaves")))
+      ((null permit) (error (cat prefix " requires --allow-syscall")))
+      ((not (equal abi permit)) (error (cat prefix " is not permitted on this target")))
+      ((and a64 (not (fx= n 6))) (error (cat prefix " expects a number and four arguments")))
+      ((and (not a64) (or (fx< n (if (eq op 'x64-syscall0) 3 2)) (fx> n 8)))
+       (error (cat prefix " expects a number and " (if (eq op 'x64-syscall0) "one to six arguments" "up to six arguments"))))
+      (t (cons 'xa-s-raw-syscall (cons abi (cons (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)
+           (xa-air-rt-s-syscall-args (cddr x) env fs (if a64 4 6) nil))))))))
 ;; Infers type ('i64, 'f32, 'f64, 'v128-f32, 'v128-u8, or 'bool) and expands a whitelisted typed Alien-S expression.
 (def- xa-air-rt-s-expr-type-want (x exp-ty env fs)
   (cond
@@ -1015,6 +1043,7 @@
                (xa-air-rt-s-form-p x 3))
           (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
          ((xa-air-rt-s-isa-expr-p op) (cons 'i64 (xa-air-rt-s-expand-isa-expr x env fs)))
+         ((xa-air-rt-s-syscall-op-p op) (cons 'i64 (xa-air-rt-s-expand-syscall x op env fs)))
          ((or (and (or (eq op 'atomic-load-acq-u64) (eq op 'atomic-load-acq-u32)) (xa-air-rt-s-form-p x 3))
               (and (xa-air-rt-in-list-p op '(atomic-xadd-u64! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32!))
                    (xa-air-rt-s-form-p x 4))
@@ -2575,7 +2604,7 @@
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
         (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
-(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size)
+(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-air-rt-s-scalar-ty-p (nth 4 form))))
@@ -2590,7 +2619,8 @@
                    (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p))))
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
            (env2 (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
-           (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2) env2))
+           (env2a (if allow-sys (xa-sb-put "xa-s-syscall-abi" allow-sys env2) env2))
+           (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2a) env2a))
            (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
            (hro (if (and (null ctbl) (null lmap))
@@ -2614,15 +2644,15 @@
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> (list ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil))
+(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil))
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size acc)
+(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size allow-sys acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size
-      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size) acc))))
-;; Expands a typed Alien-S module with explicit `-Os` size-optimization toggle (`opt-size`).
-(def xa-air-rt-s-expand-mod-opts (forms opt-size)
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys) acc))))
+;; Expand a native Typed Alien-S module with driver-validated syscall permission and size policy.
+(def xa-air-rt-s-expand-mod-native (forms opt-size allow-sys)
   (let* ((ro (xa-air-rt-s-collect-rodata forms))
          (ctbl (nth 1 ro))
          (lmap (nth 2 ro))
@@ -2633,7 +2663,9 @@
          (defs (nth 3 sc))
          (names (nth 4 sc))
          (syncs (xa-air-rt-s-check-dag names edges (map))))
-    (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size nil)))
+    (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys nil)))
+;; Expand without a native syscall capability (used by proof extraction and runtime leaves).
+(def xa-air-rt-s-expand-mod-opts (forms opt-size) (xa-air-rt-s-expand-mod-native forms opt-size nil))
 ;; Expands a typed Alien-S module containing `struct-layout`, `const-table`, `const-bytes`, and `def` leaves.
 (def xa-air-rt-s-expand-mod (forms) (xa-air-rt-s-expand-mod-opts forms nil))
 ;; Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).

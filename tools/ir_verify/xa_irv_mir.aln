@@ -49,13 +49,15 @@
 (def xav-mir-dump-root-of (form (arch str)) -> any
   (let ((ri (if (pairp form) (xav-mir-dump-root-info (car form)) nil))) (if (and (pairp ri) (equal (car ri) arch)) ri nil)))
 
-;; Constrain the root to five elements, except x86-64 v2 linked-image or AArch64 v2 `(a64-target <triple> <minos>)`.
+;; Constrain the root to five elements, except x86-64 v2 linked-image, AArch64 v2 `(a64-target ...)`, or `(syscall-abi ...)`.
 (def xav-mir-dump-len-ok-p (ri form) -> bool
   (let ((n (xav-list-len form)))
     (or (fx= n 5)
-        (and (pairp ri) (equal (nth 1 ri) 2) (fx= n 6)
-             (or (equal (car ri) "x64")
-                 (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form))))))))
+        (and (pairp ri) (fx= n 6)
+             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
+                 (and (equal (nth 1 ri) 2)
+                      (or (equal (car ri) "x64")
+                          (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form))))))))))
 
 ;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
 (def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
@@ -358,6 +360,23 @@
 (def- xav-bopts-fpx-p (bopts) -> bool
   (or (eq bopts t) (and (fixnump bopts) (not (fx= (fxand bopts 1) 0)))))
 
+;; Analysis 1 checks of one MIR function entry: bind its entry label, verify its stack guard and operand bounds.
+(def xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (bopts i64))
+  (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
+    (if (not (or (fx= flen 5) (fx= flen 6)))
+      "malformed AIR MIR function entry"
+      (let* ((fn-name (str (nth 0 fent))) (tot-bytes (nth 2 fent)) (insts (nth 4 fent))
+             (mode (nth 3 fent)) (fopts (if (eq mode t) bopts (fxand bopts -5)))
+             (req-frame (if (and (numberp tot-bytes) (not (f64p tot-bytes)) (> tot-bytes 0)) (+ tot-bytes 16) 0)))
+        (cond
+          ((or (not (pairp insts)) (not (pairp (car insts))) (not (eq (car (car insts)) 0))
+               (not (pairp (cdr (car insts))))
+               (not (equal (xav-lbl-key (xav-i1 (car insts))) (xav-lbl-key fn-name))))
+           (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
+          ((and (null mode) (not (xav-amir-has-guard-p insts req-frame)))
+           (cat fn-name ": missing entry stack guard (gs:[504])"))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p fopts (apply vec insts))))))))
+
 ;; True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
 (def- xav-bopts-priv-p (bopts) -> bool
   (and (fixnump bopts) (not (fx= (fxand bopts 2) 0))))
@@ -566,10 +585,7 @@
           (163
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid xor-rr32 operands")))
-          (53
-           (if strict-p
-             (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv")
-             (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
+          (53 (or (xav-amir-op53-err fn-name idx strict-p bopts) (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
           ((227 228 229 230 231 232 233 234 235 236 237)
            (xav-amir-check-d4a-isa ins fn-name idx strict-p (xav-bopts-priv-p bopts) op alen))
           (183
@@ -1321,7 +1337,7 @@
 ;; Scan MIR `insts` for no-heap-regs eligibility, returning `(values deps trap-kind)` (`0` none, `1` pure fatal, `2` framed).
 ;; Rejects bad/syscall/`rep`/indirect-call/FSGSBASE/cross-blk `op 60`/unframed `tk=2` (except entry `rt_sb_stack_err` at idx 3).
 (def- xav-amir-nhr-scan-insts ((insts list) (idx i64) (blk-start i64) imap (l2b xai-str-set) (strict-noalloc xai-str-set)
-                               (allow-r1213 i64) (has-framed-hdr bool) (has-entry-sg bool) jtbls deps (tk i64))
+                               (allow-r1213 i64) (has-framed-hdr bool) (has-entry-sg bool) jtbls deps (tk i64) (allow-sys bool))
   (cond
     ((or (null deps) (null insts)) (values deps tk))
     ((not (pairp (car insts))) (values nil 0))
@@ -1337,7 +1353,7 @@
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
              (cond
-               ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59) (fx= op 177) (fx= op 178)) (values nil 0))
+               ((or (and (fx= op 53) (not allow-sys)) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59) (fx= op 177) (fx= op 178)) (values nil 0))
                ((fx= op 60)
                 (let ((tlbl (if (and (pairp jtbls) (not (null imap)))
                               (xav-amir-jtbl-find-mov imap blk-start (fx- idx 1) (xav-i1 ins) 3)
@@ -1367,13 +1383,13 @@
                        (values nil 0)))
                     (t (values (cons tgt (if (eq deps t) nil deps)) tk)))))
                (t (values deps tk)))
-             (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1))))))))
+             (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1 allow-sys))))))))
 
 ;; Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> body trap-kind `0`/`1`/`2`), user-callee edges,
 ;; `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header), and
 ;; `entry-sg-set` (compact candidates with a canonical pre-prologue `rt_sb_stack_err` guard, caller-visible `tk=2`).
 (def- xav-amir-nhr-init ((fents list) (strict-noalloc xai-str-set) (icache map) (cands xai-str-int-map)
-                         (edges list) (compact-set xai-str-set) (entry-sg-set xai-str-set))
+                         (edges list) (compact-set xai-str-set) (entry-sg-set xai-str-set) (allow-sys bool))
   -> (values xai-str-int-map list xai-str-set xai-str-set)
   (if (null fents)
     (values cands edges compact-set entry-sg-set)
@@ -1385,19 +1401,19 @@
            (jtbls (if (fx= flen 6) (nth 5 fe) nil))
            (imap (if (and (not (null nm)) (not (null icache)) (has icache nm)) (nth 1 (get icache nm)) nil)))
       (if (or (null nm) (not (fx= ngc 0)))
-        (xav-amir-nhr-init (cdr fents) strict-noalloc icache cands edges compact-set entry-sg-set)
+        (xav-amir-nhr-init (cdr fents) strict-noalloc icache cands edges compact-set entry-sg-set allow-sys)
         (let* ((has-framed-hdr (fx> (xav-amir-nhr-pro-hdr insts) 0))
                (allow-r1213 (xav-amir-nhr-allowed-mask insts))
                (is-compact (and (not has-framed-hdr) (not (fx= allow-r1213 0))))
                (has-entry-sg (and is-compact (xav-amir-nhr-entry-sguard-p insts nm))))
           (bind (deps tk)
             (xav-amir-nhr-scan-insts insts 0 0 imap (xav-amir-nhr-local-lbls insts (map))
-              strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls t 0)
+              strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls t 0 allow-sys)
             (xav-amir-nhr-init (cdr fents) strict-noalloc icache
               (if deps (put cands nm tk) cands)
               (if (pairp deps) (cons (cons nm deps) edges) edges)
               (if (and deps is-compact) (put compact-set nm t) compact-set)
-              (if (and deps has-entry-sg) (put entry-sg-set nm t) entry-sg-set))))))))
+              (if (and deps has-entry-sg) (put entry-sg-set nm t) entry-sg-set) allow-sys)))))))
 
 ;; True when every callee label in `ds` remains in `cands`.
 (def- xav-amir-nhr-deps-ok-p ((ds list) (cands xai-str-int-map)) -> bool
@@ -1483,8 +1499,8 @@
 ;; `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
 ;; `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps or pre-prologue entry stack guard). Compact unframed
 ;; `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
-(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map)) -> xai-str-int-map
-  (bind (c0 e0 cmp0 esg0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map) (map))
+(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map) (allow-sys bool)) -> xai-str-int-map
+  (bind (c0 e0 cmp0 esg0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map) (map) allow-sys)
     (let ((res (if (null e0)
                  (if (fx= (map-len cmp0) 0)
                    c0
@@ -2366,16 +2382,14 @@
           "rep stos writes through a read-only .rodata address in rdi")
          (t "")))
       (53
-       (cond
-         ((not (fx= (fxand (xav-fp-mask fpm) 1988) 0)) "frame-derived address passed to syscall")
-         ((xav-tc-any-p fpm 1988 0) "thread-context address passed to syscall")
-         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 36 0) 1988) 0)))
-          "local code label passed to syscall")
-         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 1988) 0)))
-          "rip-relative label address passed to syscall")
-         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 47 0) 1988) 0)))
-          "read-only .rodata address passed to syscall")
-         (t "")))
+       (let ((inputs (xav-amir-syscall-read-mask)))
+         (cond
+           ((not (fx= (fxand (xav-fp-mask fpm) inputs) 0)) "frame-derived address passed to syscall")
+           ((xav-tc-any-p fpm inputs 0) "thread-context address passed to syscall")
+           ((not (fx= (fxand (get-or fpm 36 0) inputs) 0)) "local code label passed to syscall")
+           ((not (fx= (fxand (get-or fpm 37 0) inputs) 0)) "rip-relative label address passed to syscall")
+           ((not (fx= (fxand (get-or fpm 47 0) inputs) 0)) "read-only .rodata address passed to syscall")
+           (t ""))))
       ((71 150)
        (let ((off (xav-i1 ins)))
          (cond

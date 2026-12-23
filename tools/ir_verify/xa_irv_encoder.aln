@@ -1426,7 +1426,7 @@
       (fxand (at st 11) keep) (fxand (at st 12) keep) c2 ntc nstk (fxand (at st 16) keep)
       (fxand (at st 17) keep) (fxand (at st 18) keep) (fxand (at st 19) keep)
       (fxand (at st 20) (fxxor 9 67108863)) (at st 21) (fxand (at st 22) keep) (at st 23) (at st 24)
-      nsa (at st 26) (fxand (at st 27) keep) (at st 28) (fxand (at st 29) keep) 0 (at st 31) (at st 32) ncd)))
+      nsa (at st 26) (fxand (at st 27) keep) (at st 28) (fxand (at st 29) keep) 0 (at st 31) (at st 32) ncd (at st 34))))
 
 ;; Post-state of the AArch64 R1-R4 GC-root verifier after stepping `xav-a64-otel-catch-uw-bracket-p`:
 ;; preserves `x0..x7`, callee-saved roots, and frame; marks `x8..x17` (mask 261888) raw/clobbered.

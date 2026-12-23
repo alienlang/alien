@@ -1832,6 +1832,7 @@
       (xrt-cmd-job "gc-trim-ring-rss" "" (xrt-aln-script repo "tests/multi_target/gc_trim_ring_rss_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-os-size-and-tramp" "" (xrt-aln-script repo "tests/multi_target/a64_os_size_and_tramp_test.aln" nil) env wd 180)
       (xrt-cmd-job "crypto-cabi-zero-copy" "" (xrt-aln-script repo "tests/crypto/cabi_zero_copy_test.aln" nil) env wd 240)
+      (xrt-cmd-job "alien-s-s3-syscall" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_core_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_e2e_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wave-a-macho" "" (xrt-aln-script repo "tests/multi_target/alien_s_wave_a_macho_test.aln" nil) env wd 180)

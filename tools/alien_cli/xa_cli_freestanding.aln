@@ -12,6 +12,7 @@
     ((equal a "--alien-s") "alien-s")
     ((equal a "--allow-priv-isa") "allow-priv-isa")
     ((equal a "--allow-fp-simd") "allow-fp-simd")
+    ((equal a "--allow-syscall") "allow-syscall")
     ((equal a "--allow-crc32") "allow-crc32")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
@@ -53,6 +54,7 @@
     (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
     (print "  --allow-priv-isa          Permit target-matching privileged ISA intrinsics (off by default)")
     (print "  --allow-fp-simd           Permit unboxed f32/f64, portable v128 SIMD, and hardware popcnt in non-ISR leaves (off by default)")
+    (print "  --allow-syscall           Permit target-specific raw syscalls in non-ISR Typed Alien-S leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
@@ -114,7 +116,7 @@
       (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
-      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32")
+      (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -134,14 +136,17 @@
   (let ((fs-f (xac-first-active-key opts
                 (list "out-bin" "header-size-t" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
-                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "ir-verify-bin")))
+                      "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
                       "check" "verify-lean" "lean-exe"))))
     (cond
       ((not (null fs-f))
-       (cons "cli" (cat fs-f " is only valid with freestanding targets (--target x86-64-none or --target aarch64-none)")))
+       (cons "cli"
+         (if (equal fs-f "--allow-syscall")
+           "--allow-syscall is only valid with --alien-s on Linux/Android targets or freestanding --target x86-64-none / aarch64-none"
+           (cat fs-f " is only valid with freestanding targets (--target x86-64-none or --target aarch64-none)"))))
       ((get opts "alien-s")
        (cons "cli" "--alien-s requires a freestanding target (--target x86-64-none / aarch64-none) or --lean --alien-s"))
       ((not (null (get opts "quoted-defs-rev")))
@@ -209,6 +214,8 @@
        (cat "--alien-s is not supported on target " tgt))
       ((not (null badk))
        (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
+      ((and (get opts "allow-syscall") (not (get opts "target-set")))
+       "--allow-syscall requires an explicit --target")
       ((and (not (null caps)) (not (equal caps "none")))
        (cat "freestanding target " tgt " only supports --caps none (got --caps " caps ")"))
       ((null (get opts "file")) "freestanding compilation requires --file <path>")
@@ -455,6 +462,7 @@
               (cons "hidden" "--hidden")
               (cons "header-size-t" "--header-size-t")
               (cons "allow-crc32" "--allow-crc32")
+              (cons "allow-syscall" "--allow-syscall")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 
@@ -503,7 +511,8 @@
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
            (r4 (xac-push-opt-flag r3 "--allow-fp-simd" (get opts "allow-fp-simd")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32"))) ""))
+           (r5 (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32")))
+           (ex (sys-exec (reverse (xac-push-opt-flag r5 "--allow-syscall" (get opts "allow-syscall"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))

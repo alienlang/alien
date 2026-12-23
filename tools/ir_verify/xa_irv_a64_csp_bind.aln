@@ -1887,7 +1887,7 @@
   (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
               (let* ((va (get-or a k 0))
                      (vb (get-or b k 0))
-                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 63)))))
+                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 127)))))
                 (cond ((fx= v 0) (if (has m k) (del m k) m)) ((fx= (get-or m k -1) v) m) (t (put m k v)))))
     acc src))
 
@@ -1926,7 +1926,7 @@
                         (fpw nil)
                         (t (not (fx= (fxand (get-or old w 0) 32) 0))))))
            (v (fxor (fxor (if (eq e es-p) 1 0) (fxor (if s-lo 2 0) (fxor (if s-hi 16 0) (if s-xt 32 0))))
-                (if whole 0 (fxand (get-or old w 0) 12)))))
+                (if whole 0 (fxand (get-or old w 0) 76)))))
       (xav-a64-word-mark-loop ins (if (fx= v 0) m (put m w v)) old (fx+ w 8) elo ehi em sa-raw dsa es-p xm))))
 
 ;; True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
@@ -1939,7 +1939,7 @@
 ;; stores re-mark every word they overlap (xav-a64-word-mark-loop), while a call (the callee's frame) and raising sp
 ;; release the stack words below sp (xav-a64-del-below: no longer eligible, still tainted); a call with `csa` bit 40
 ;; (`tc-out`) marks sentinel `-16` in `tcf` so subsequent reloads from TC extra-arg words stay static-address tainted.
-(def xav-a64-step-words ((ins list) (st vec) (nsp i64) (csa i64) (tco-p bool)) -> (values xai-int-int-map xai-int-int-map)
+(def xav-a64-step-words ((ins list) (st vec) (nsp i64) (csa i64) (tco-p bool) (ctx vec) (fn-name str)) -> (values xai-int-int-map xai-int-int-map)
   (let ((op (car ins))
         (es (at st 23))
         (tcf (at st 24)))
@@ -1960,11 +1960,13 @@
                                                            (if (or (eq op 'stp-d-off) (eq op 'stp-q-off))
                                                              (xav-a64-vbit (xav-i2 ins)) 0))) 0))
                              (xav-a64-store-data-sa-p ins sa)))
-                      (es1 (if is-stk
-                             (let ((elo (fx+ boff lo)) (ehi (fx+ boff hi)))
-                               (xav-a64-word-mark-loop ins (xav-a64-del-overlap es elo ehi) es
-                                 (fxand elo -8) elo ehi em sa-raw dsa t (get-or (at st 13) 900 0)))
-                             es))
+                      (es1 (cond
+                             (is-stk
+                              (let ((elo (fx+ boff lo)) (ehi (fx+ boff hi)))
+                                (xav-a64-word-mark-loop ins (xav-a64-del-overlap es elo ehi) es
+                                  (fxand elo -8) elo ehi em sa-raw dsa t (get-or (at st 13) 900 0))))
+                             (dsa (xav-a64-step-dyn-sa-words ins st es ctx fn-name))
+                             (t es)))
                       (tcf0 (if is-tc
                               (let* ((elo (fx+ toff lo)) (ehi (fx+ toff hi))
                                      (m0 (xav-a64-word-mark-loop ins (xav-a64-del-overlap tcf elo ehi) tcf
@@ -2188,7 +2190,7 @@
     (if (and (fx= ns sa) (not clr-es))
       st
       (let* ((st1 (put (xav-a64-st-clone st) 25 ns))
-             (nv (fxand ov 13))
+             (nv (fxand ov 77))
              (es1 (if clr-es (if (fx= nv 0) (del es slot-w) (put es slot-w nv)) es)))
         (put st1 23 es1)))))
 

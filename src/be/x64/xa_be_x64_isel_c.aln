@@ -886,7 +886,9 @@
          (xa-be-x64-emit-sub64-atomic "store" "i16" nil rem loc-map vmap fr data-map st)
          (xa-be-x64-emit-store args (equal opstr "l.store.sc") loc-map vmap fr data-map st))))
     ((equal opstr "l.sys")
-     (let* ((sys-regs '("rax" "rdi" "rsi" "rdx" "r10" "r8" "r9"))
+     (let* ((td (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
+            (_target (if (eq (xa-air-v-op-tag (car args)) 'imm-sym) nil (xa-fs-check-syscall-target ins td)))
+            (sys-regs '("rax" "rdi" "rsi" "rdx" "r10" "r8" "r9"))
             (a0 (car args))
             (sys-args
               (if (eq (xa-air-v-op-tag a0) 'imm-sym)
