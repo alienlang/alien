@@ -331,8 +331,8 @@
 ;; Lossless sharded page-bitmap mmap, munmap (whole/partial/tail/cross-vCPU), and mprotect.
 (def uk-pal-mm-src () -> list
   '(;; Zeroes `npages` recycled 4 KiB pages at physical address `addr` relative to `ctx`. The word range is checked
-    ;; once up front (fail-closed -1 outside [0, 2^59)), so masking each 64-byte group base with 2^59 - 1 is the
-    ;; identity and lets the compiler prove all 8 constant-displacement stores in range: zero per-store checks.
+    ;; once up front (fail-closed -1 outside [0, 2^59)), so masking each 512-byte group base with 2^59 - 1 is the
+    ;; identity and lets the compiler prove all 64 constant-displacement stores in range: zero per-store checks.
     (def pal_zero_pages ((ctx (ptr u64 mut)) (addr i64) (npages i64)) -> i64
       (let ((woff i64 (shr (- addr (ptr-addr ctx)) 3))
             (nwords i64 (shl npages 9))
@@ -341,16 +341,41 @@
           (return -1))
         (while (< i nwords)
           (let ((b i64 (bit-and (+ woff i) 576460752303423487)))
-            (ptr-put-u64! ctx b 0)
-            (ptr-put-u64! ctx (+ b 1) 0)
-            (ptr-put-u64! ctx (+ b 2) 0)
-            (ptr-put-u64! ctx (+ b 3) 0)
-            (ptr-put-u64! ctx (+ b 4) 0)
-            (ptr-put-u64! ctx (+ b 5) 0)
-            (ptr-put-u64! ctx (+ b 6) 0)
-            (ptr-put-u64! ctx (+ b 7) 0))
-          (set! i (+ i 8)))
+            (ptr-put-u64! ctx b 0) (ptr-put-u64! ctx (+ b 1) 0) (ptr-put-u64! ctx (+ b 2) 0) (ptr-put-u64! ctx (+ b 3) 0)
+            (ptr-put-u64! ctx (+ b 4) 0) (ptr-put-u64! ctx (+ b 5) 0) (ptr-put-u64! ctx (+ b 6) 0) (ptr-put-u64! ctx (+ b 7) 0)
+            (ptr-put-u64! ctx (+ b 8) 0) (ptr-put-u64! ctx (+ b 9) 0) (ptr-put-u64! ctx (+ b 10) 0) (ptr-put-u64! ctx (+ b 11) 0)
+            (ptr-put-u64! ctx (+ b 12) 0) (ptr-put-u64! ctx (+ b 13) 0) (ptr-put-u64! ctx (+ b 14) 0) (ptr-put-u64! ctx (+ b 15) 0)
+            (ptr-put-u64! ctx (+ b 16) 0) (ptr-put-u64! ctx (+ b 17) 0) (ptr-put-u64! ctx (+ b 18) 0) (ptr-put-u64! ctx (+ b 19) 0)
+            (ptr-put-u64! ctx (+ b 20) 0) (ptr-put-u64! ctx (+ b 21) 0) (ptr-put-u64! ctx (+ b 22) 0) (ptr-put-u64! ctx (+ b 23) 0)
+            (ptr-put-u64! ctx (+ b 24) 0) (ptr-put-u64! ctx (+ b 25) 0) (ptr-put-u64! ctx (+ b 26) 0) (ptr-put-u64! ctx (+ b 27) 0)
+            (ptr-put-u64! ctx (+ b 28) 0) (ptr-put-u64! ctx (+ b 29) 0) (ptr-put-u64! ctx (+ b 30) 0) (ptr-put-u64! ctx (+ b 31) 0)
+            (ptr-put-u64! ctx (+ b 32) 0) (ptr-put-u64! ctx (+ b 33) 0) (ptr-put-u64! ctx (+ b 34) 0) (ptr-put-u64! ctx (+ b 35) 0)
+            (ptr-put-u64! ctx (+ b 36) 0) (ptr-put-u64! ctx (+ b 37) 0) (ptr-put-u64! ctx (+ b 38) 0) (ptr-put-u64! ctx (+ b 39) 0)
+            (ptr-put-u64! ctx (+ b 40) 0) (ptr-put-u64! ctx (+ b 41) 0) (ptr-put-u64! ctx (+ b 42) 0) (ptr-put-u64! ctx (+ b 43) 0)
+            (ptr-put-u64! ctx (+ b 44) 0) (ptr-put-u64! ctx (+ b 45) 0) (ptr-put-u64! ctx (+ b 46) 0) (ptr-put-u64! ctx (+ b 47) 0)
+            (ptr-put-u64! ctx (+ b 48) 0) (ptr-put-u64! ctx (+ b 49) 0) (ptr-put-u64! ctx (+ b 50) 0) (ptr-put-u64! ctx (+ b 51) 0)
+            (ptr-put-u64! ctx (+ b 52) 0) (ptr-put-u64! ctx (+ b 53) 0) (ptr-put-u64! ctx (+ b 54) 0) (ptr-put-u64! ctx (+ b 55) 0)
+            (ptr-put-u64! ctx (+ b 56) 0) (ptr-put-u64! ctx (+ b 57) 0) (ptr-put-u64! ctx (+ b 58) 0) (ptr-put-u64! ctx (+ b 59) 0)
+            (ptr-put-u64! ctx (+ b 60) 0) (ptr-put-u64! ctx (+ b 61) 0) (ptr-put-u64! ctx (+ b 62) 0) (ptr-put-u64! ctx (+ b 63) 0))
+          (set! i (+ i 64)))
         (return 0)))
+
+    ;; Idle virgin-page EPT warmer: touches one virgin page >= hwm (up to `cap_pages`) in vCPU `v`'s own shard with a
+    ;; zero-preserving store, returning the next page cursor (or `cap_pages` once warmed). Called only by vCPU `v`.
+    (def aos_heap_warm ((ctx (ptr u64 mut)) (v i64) (p i64) (cap_pages i64)) -> i64
+      (if (or (ptr-null? ctx) (!= (ptr-load-u64 ctx K-PMW-MAGIC) K-PM-MAGIC-VAL) (< v 0) (>= v 8)) (return cap_pages))
+      (let* ((heap-base i64 (ptr-load-u64 ctx K-PMW-HEAP-BASE))
+             (shard-sz i64 (ptr-load-u64 ctx K-PMW-SHARD-SZ))
+             (tpages i64 (shr shard-sz 12))
+             (lim i64 (if (< cap_pages tpages) cap_pages tpages))
+             (hwm i64 (ptr-load-u64 ctx (+ (+ K-PMW-SHARD-META (* v 8)) 1)))
+             (cur i64 (if (< p hwm) hwm p)))
+        (if (or (<= shard-sz 0) (= heap-base 0) (u< heap-base (ptr-addr ctx)) (>= cur lim)) (return lim))
+        (let* ((addr i64 (+ (+ heap-base (* v shard-sz)) (shl cur 12)))
+               (woff i64 (shr (- addr (ptr-addr ctx)) 3)))
+          (if (u> woff 576460752303423487) (return lim))
+          (ptr-put-u64! ctx (bit-and woff 576460752303423487) 0)
+          (return (+ cur 1)))))
 
     ;; Allocates ceil(sz/4096) contiguous 4 KiB zeroed pages from vCPU v's own 64 MiB shard in O(log P); returns addr or -12.
     ;; Zero elision: shard word mbase+1 is the monotonic fresh high-water page hwm, the end of the highest run ever

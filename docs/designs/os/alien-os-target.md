@@ -1,6 +1,6 @@
 # AlienOS Hosted Target (`x86-64-alienos`, `aarch64-alienos`) & AlienWeb-on-AlienOS Design
 
-Status: approved (v5.1; 5-round 3-LLM adversarial design review closed under docs/DESIGN-REVIEW.md Section 2, Round 5 APPROVE 0C/0H/0M/0L; final findings folded into v5.1 with named wave tests).
+Status: approved (v5.1; 5-round 3-LLM adversarial design review closed under docs/DESIGN-REVIEW.md Section 2, Round 5 APPROVE 0C/0H/0M/0L; final findings folded into v5.1 with named wave tests). For the consolidated Waves 1-6 shipped architecture summary (VMM diet, BCFG v1, zero-copy TX quarantine, fail-closed TSC calibration, cold-start anatomy, and live AArch64 AlienWeb), see [`alien-os-uk-web-architecture.md`](alien-os-uk-web-architecture.md).
 
 ## 1. Motivation & Scope
 
