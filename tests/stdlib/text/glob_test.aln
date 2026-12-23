@@ -1,10 +1,10 @@
-;;; tests/stdlib/text/glob_test.aln -- Pure zero-caps conformance suite for lib/glob.aln
+;;; tests/stdlib/text/glob_test.aln -- Pure zero-caps conformance suite for lib/text/glob.aln
 ;;; Run with: build/alien --caps none --strict-types --lib-dir lib -O2 --file tests/stdlib/text/glob_test.aln --run main
 ;;; Covers POSIX/fnmatch + path-aware globs (*, ?, **, [...], POSIX classes, escapes, bounded braces),
 ;;; ReDoS-free matching, exact Git .gitignore semantics (comments, trailing spaces, negation, dir-only,
 ;;; anchored/unanchored, hierarchical parent-dir checks, explain, filter), and +/-2^62 BigInt option clamping.
 
-(import glob :as g)
+(import text.glob :as g)
 (import result :as r)
 
 ;; Repeats string s n times in O(n * len(s)) using strbuf.

@@ -8,8 +8,8 @@
 ;;;   arith.pegbc    Exact compiled bytecode tables from peg for the left-recursive arithmetic grammar
 
 (import result :as r)
-(import peg :as peg)
-(import peg_vm :as vm)
+(import text.peg :as peg)
+(import text.peg_vm :as vm)
 
 ;; Deterministic 31-bit LCG step.
 (def- rng-next ((s i64)) -> i64

@@ -4,7 +4,7 @@
 ;;; Usage: build/alien -O2 --strict-types --caps try --lib-dir lib --file tests/stdlib/text/peg_r74_regress_test.aln --run main
 
 (import result :as r)
-(import peg :as peg)
+(import text.peg :as peg)
 
 ;; Builds n copies of byte b without per-byte allocation.
 (def- fill ((b i64) (n i64)) -> str

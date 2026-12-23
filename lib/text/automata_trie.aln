@@ -1,8 +1,8 @@
 ;;; Internal sorted-key trie shared by the FST and Aho-Corasick. IDs are breadth first.
-(module automata_trie
+(module text.automata_trie
   (export Trie preflight-count build node-count trie-shape trie-max-depth first-child end-child parent label lower upper terminal child walk)
   (import result :as res)
-  (import automata_limits :as lim)
+  (import text.automata_limits :as lim)
 
   ;; Five lanes per prefix: child interval, packed parent/label, and sorted dictionary interval.
   (struct Trie (shape i32-vec) (max-depth i64))

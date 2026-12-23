@@ -1,5 +1,5 @@
 ;;; Greedy WordPiece and the uncased BERT basic tokenization pipeline.
-(module wordpiece
+(module text.wordpiece
   (export WordPiece wordpiece-new wordpiece-encode-word wordpiece-encode)
   (import result :as res)
   (import unicode :as uc)

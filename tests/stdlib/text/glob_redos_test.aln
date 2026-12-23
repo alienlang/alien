@@ -1,8 +1,8 @@
-;;; tests/stdlib/text/glob_redos_test.aln -- Wall-clock anti-ReDoS timing guard for lib/glob.aln
+;;; tests/stdlib/text/glob_redos_test.aln -- Wall-clock anti-ReDoS timing guard for lib/text/glob.aln
 ;;; Run with --strict-types --caps io. Verifies 100-star adversarial globs on 10,000-byte paths
 ;;; finish in < 5 ms, multi-globstar NFAs stay strictly linear, and brace bombs fail in < 5 ms.
 
-(import glob :as g)
+(import text.glob :as g)
 (import result :as r)
 
 ;; Repeats string s n times in O(n * len(s)) using strbuf.

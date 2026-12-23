@@ -1,11 +1,11 @@
-;;; lib/merge3.aln -- Pure git-grade 3-way text merge (git xdiff `xdl_merge` semantics) built on diff
+;;; lib/text/merge3.aln -- Pure git-grade 3-way text merge (git xdiff `xdl_merge` semantics) built on text.diff
 ;;; Usage:
-;;;   (import merge3 :as m3)
+;;;   (import text.merge3 :as m3)
 ;;;   (m3/merge3 base ours theirs)               ; -> (res/Ok MergeResult) like `git merge-file -p`
 ;;;   (m3/merge3-with (m3/merge3-opts 'diff3 'none) base ours theirs)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`). The line hunks of base->ours and base->theirs (diff's exact Myers
+;;; 100% pure (`--caps none --strict-types`). The line hunks of base->ours and base->theirs (text.diff's exact Myers
 ;;; scripts; lines keep their terminators so CRLF, NUL bytes and a missing final newline are compared byte for byte)
 ;;; are combined exactly as git's xdiff does: hunks that overlap or touch become one block, a block changed on one
 ;;; side takes that side, the same change made on both sides is not a conflict (level >= 1), conflicts are refined by
@@ -17,9 +17,9 @@
 ;;; binary: identical or one-side-unchanged inputs merge cleanly, anything else is one conflict keeping ours (theirs
 ;;; under 'theirs). Every entry point returns (res/Ok v) or (res/Err "merge3: ...") and never raises.
 
-(module merge3
+(module text.merge3
   (import result :as res)
-  (import diff :as df)
+  (import text.diff :as df)
   (export MergeHunk MergeClean MergeConflict MergeResult mergeresult-text mergeresult-conflicts mergeresult-hunks
           mergeresult-binary MergeOpts make-mergeopts mergeopts-level mergeopts-style mergeopts-favor
           mergeopts-marker-size mergeopts-ours-label mergeopts-base-label mergeopts-theirs-label mergeopts-text

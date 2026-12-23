@@ -11,7 +11,7 @@ mkdir -p /tmp/json-web
 `CPU` is the idle CPU every timed process is pinned to with `taskset`, `REPS` (9 to 101, default 9) is the number of interleaved rounds, and `WORK` selects workloads (default: all). `ALIEN_BEFORE` adds a previously built `driver.aln` executable to the same rotation, so a library change can be measured against its parent:
 
 ```sh
-build/alien --lib-dir OLD_TREE/lib --caps io,fs -O2 --file bench/json_web/driver.aln --bin /tmp/json-web-before
+build/alien --lib-dir OLD_TREE/lib --caps io,fs -O2 --file OLD_TREE/bench/json_web/driver.aln --bin /tmp/json-web-before
 ./bench/json_web/run.aln 4 /tmp/json-web /tmp/json-web-before 9
 ```
 
@@ -59,7 +59,7 @@ Measurements include process startup and one input read from a warm page cache, 
 ./bench/json_web/difftest.aln OLD_TREE/lib /tmp/json-web-diff 600
 ```
 
-It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, a quarter as many for the slow Ed25519 and EdDSA JWT families) against both trees, each beside its own `diffcompat/{ref,new}/jwdiff_compat.aln` adapter (the reference side expresses the newer `parse-range`, `fold-lines` and `stringify-lines` through the APIs it already has), runs `-O1`, `-O2` and `-O2` with a 64 KiB GC heap, and AArch64 `-O2` with and without the small heap under `qemu-aarch64` (`[SKIP]` without it), and fails on any line that differs from the reference or between modes. Every result is rendered canonically (maps in `map-keys` order, raw bytes escaped, long strings hashed), raised errors included.
+It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, an integer in `4..1000000`, a quarter as many for the slow Ed25519 and EdDSA JWT families) against both trees, each beside its own `diffcompat/{ref,new}/jwdiff_compat.aln` adapter (the reference side expresses the newer `parse-range`, `fold-lines` and `stringify-lines` through the APIs it already has), runs `-O1`, `-O2` and `-O2` with a 64 KiB GC heap, and AArch64 `-O2` with and without the small heap under `qemu-aarch64` (`[SKIP]` without it), and fails on any line that differs from the reference or between modes. Every result is rendered canonically (maps in `map-keys` order, raw bytes escaped, long strings hashed), raised errors included.
 
 ## Profiling
 

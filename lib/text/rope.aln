@@ -1,6 +1,6 @@
-;;; lib/rope.aln -- Pure persistent balanced rope (AVL of UTF-8 chunks) with byte, char and line indexes
+;;; lib/text/rope.aln -- Pure persistent balanced rope (AVL of UTF-8 chunks) with byte, char and line indexes
 ;;; Usage:
-;;;   (import rope :as rp)
+;;;   (import text.rope :as rp)
 ;;;   (rp/rope-from-str "hello\nworld\n")        ; -> (res/Ok rope)
 ;;;   (rp/rope-insert r 5 ", there")             ; -> (res/Ok rope'); r itself is unchanged (O(1) snapshots)
 ;;;   (rp/rope-line r 1)                         ; -> (res/Ok "world\n") in O(log N + line length)
@@ -15,7 +15,7 @@
 ;;; RopeLimits max-bytes (at most 64 MiB, the runtime string cap), checked before anything is allocated. Every
 ;;; fallible entry point returns (res/Ok v) or (res/Err "rope: ...") and never raises.
 
-(module rope
+(module text.rope
   (import result :as res)
   (import common_util :as _cu)
   (export Rope RopeLimits make-ropelimits ropelimits-max-bytes rope-default-limits rope-empty rope-from-str

@@ -7,7 +7,7 @@
 (import result :as res)
 (import dw.schema :as s)
 (import dw.multimodal :as mm)
-(import search :as srch)
+(import text.search :as srch)
 (import tsdb :as tsdb)
 (import tsdb_index :as tix)
 

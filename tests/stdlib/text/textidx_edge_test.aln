@@ -1,8 +1,8 @@
 ;;; Pure validation stress: boxed signed-64 lanes, BigInts, malformed LF, budget and forged handles.
 (import result :as r)
-(import textidx_sais :as s)
-(import textidx_fm :as f)
-(import textidx_myers :as m)
+(import text.textidx_sais :as s)
+(import text.textidx_fm :as f)
+(import text.textidx_myers :as m)
 
 ;; The high bits of a deterministic LCG vary every category across repeated trials.
 (def- rng ((v i64)) -> i64 (fxand (fx+ (fx* v 1664525) 1013904223) 4294967295))
@@ -22,13 +22,13 @@
 ;; Supply wrong packed-field types, arities, budget ranges and integer representations.
 (def- (forge a) ((i i64)) -> (list a)
   (case (fxand i 7)
-    ((0) (parse-lisp "#(__struct_textidx_sais/textidxlimits)"))
-    ((1) (parse-lisp "#(__struct_textidx_sais/textidxlimits 80)"))
-    ((2) (parse-lisp "#(__struct_textidx_sais/textidxlimits 80 321 333)"))
-    ((3) (parse-lisp "#(__struct_textidx_sais/textidxlimits 80 33554433)"))
-    ((4) (parse-lisp "#(__struct_textidx_sais/textidxlimits 1152921504606846976 333)"))
-    ((5) (parse-lisp "#(__struct_textidx_sais/textidxlimits 80 -9223372036854775808)"))
-    ((6) (parse-lisp "#(__struct_textidx_sais/textidxlimits 80 bad)"))
+    ((0) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits)"))
+    ((1) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 80)"))
+    ((2) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 80 321 333)"))
+    ((3) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 80 33554433)"))
+    ((4) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 1152921504606846976 333)"))
+    ((5) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 80 -9223372036854775808)"))
+    ((6) (parse-lisp "#(__struct_text.textidx_sais/textidxlimits 80 bad)"))
     (t (parse-lisp "#(__struct_unknown 80 1000)"))))
 
 ;; Populate two complete alphabets to force a checkpoint allocation above a small cap.
@@ -85,8 +85,8 @@
       ((26) (r/err-p (m/textidx-myers-search "aa" "aa" 1 lim)))
       ((27) (r/err-p (m/textidx-myers-traceback "aa" "aa" 1 lim)))
       ((28) (not (s/textidx-budget? (car (parse-lisp "0")) 0 0)))
-      ((29) (not (s/textidx-budget? (car (parse-lisp "#(__struct_textidx_fm/rank bad 3 #() #() 0 #())")) 0 0)))
-      ((30) (not (s/textidx-budget? (car (parse-lisp "(__struct_textidx_sais/textidxlimits 80 1000)")) 0 0)))
+      ((29) (not (s/textidx-budget? (car (parse-lisp "#(__struct_text.textidx_fm/rank bad 3 #() #() 0 #())")) 0 0)))
+      ((30) (not (s/textidx-budget? (car (parse-lisp "(__struct_text.textidx_sais/textidxlimits 80 1000)")) 0 0)))
       (t (and (not (s/textidx-budget? lim 0 0)) (s/textidx-budget? valid 2 2))))))
 
 ;; Mutate valid length arrays, including in-range permutations with incorrect lexical ordering.

@@ -3,7 +3,7 @@
 (import bpe_hf_guard :as bhg)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
-(import wordpiece :as wp)
+(import text.wordpiece :as wp)
 (import crypto :as crypto)
 (import result :as res)
 
