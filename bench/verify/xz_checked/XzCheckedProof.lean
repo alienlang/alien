@@ -705,32 +705,43 @@ theorem xz_footer_magic_padding_and_trailing_policy_universal
 
 /-- Universal Theorem 7: Forward LZMA2 chunk-header walk (`lzma2-chunk-next`, `scan-lzma2-chunks`)
     and Pass-2 lockstep Block-vs-Index verification (`verify-one-block-lockstep`,
-    `verify-blocks-lockstep`): invalid control bytes (`0x03..0x7F`), `lc/lp/pb >= 225`,
-    truncated chunks -> `-9`, `0x00` terminates with exact `(cur+1, acc_u)`, bomb cap
-    `u_len > rem_u` -> `-6`, and any Block-vs-Index `(unp, unc)` or final `bcur != idx_off`
-    mismatch -> `-9`. -/
+    `verify-blocks-lockstep`): invalid control bytes (`0x03..0x7F`), invalid `lc/lp/pb`
+    (`lzma-props-ok?` is exactly `p < 225` and `lc + lp <= 4`), a skipped LZMA2 dictionary or
+    properties reset (`lzma2-reset-next`), truncated chunks -> `-9`, `0x00` terminates with
+    exact `(cur+1, acc_u)`, bomb cap `u_len > rem_u` -> `-6`, and any Block-vs-Index
+    `(unp, unc)` or final `bcur != idx_off` mismatch -> `-9`. -/
 theorem xz_footer_flags_crc_and_backward_size_bounds_universal
-    (buf mt : List Int) (cur end_v acc_u rem_u rem bcur rcur idx_off crc_pos check_sz max_u : Int)
+    (buf mt : List Int)
+    (cur end_v st acc_u rem_u rem bcur rcur idx_off crc_pos check_sz max_u : Int)
     (hrem : rem ≥ 0) :
     ((rem = 0 ∨ cur ≥ end_v) →
-      xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem =
+      xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem =
         xz_checked_meta_fail_typed mt (-9)) ∧
     (0 < rem → cur < end_v → xz_checked_get_u8_typed buf cur = 0 →
-      xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem =
+      xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem =
         xz_checked_put_i64_typed (xz_checked_put_i64_typed mt 0 (cur + 1)) 3 acc_u) ∧
     (0 < rem → cur < end_v → xz_checked_get_u8_typed buf cur ≠ 0 →
-      (xz_checked_lzma2_chunk_next_typed buf cur end_v < 0 →
-        xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem =
+      (xz_checked_lzma2_chunk_next_typed buf cur end_v st < 0 →
+        xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem =
           xz_checked_meta_fail_typed mt (-9)) ∧
-      (0 ≤ xz_checked_lzma2_chunk_next_typed buf cur end_v →
+      (0 ≤ xz_checked_lzma2_chunk_next_typed buf cur end_v st →
        xz_checked_lzma2_chunk_ulen_typed buf cur > rem_u →
-        xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem =
+        xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem =
           xz_checked_meta_fail_typed mt (-6))) ∧
     ((3 ≤ xz_checked_get_u8_typed buf cur ∧ xz_checked_get_u8_typed buf cur < 128) →
-      xz_checked_lzma2_chunk_next_typed buf cur end_v = -9) ∧
+      xz_checked_lzma2_chunk_next_typed buf cur end_v st = -9) ∧
     (192 ≤ xz_checked_get_u8_typed buf cur → 6 ≤ end_v - cur →
-     225 ≤ xz_checked_get_u8_typed buf (cur + 5) →
-      xz_checked_lzma2_chunk_next_typed buf cur end_v = -9) ∧
+     xz_checked_lzma_props_ok_p_typed (xz_checked_get_u8_typed buf (cur + 5)) = false →
+      xz_checked_lzma2_chunk_next_typed buf cur end_v st = -9) ∧
+    (xz_checked_lzma2_reset_next_typed (xz_checked_get_u8_typed buf cur) st < 0 →
+      xz_checked_lzma2_chunk_next_typed buf cur end_v st = -9) ∧
+    (∀ c : Int, aFxAndInt st 1 ≠ 0 → c ≠ 1 → c < 224 →
+      xz_checked_lzma2_reset_next_typed c st = -1) ∧
+    (∀ c : Int, aFxAndInt st 2 ≠ 0 → 128 ≤ c → c < 192 →
+      xz_checked_lzma2_reset_next_typed c st = -1) ∧
+    (∀ n : Nat, n < 256 →
+      (xz_checked_lzma_props_ok_p_typed (n : Int) = true ↔
+        (n < 225 ∧ n % 9 + (n / 9) % 5 ≤ 4))) ∧
     (bcur ≠ idx_off →
       xz_checked_verify_blocks_lockstep_typed buf bcur rcur idx_off crc_pos 0 check_sz max_u mt (by omega) =
         xz_checked_meta_fail_typed mt (-9)) ∧
@@ -746,7 +757,7 @@ theorem xz_footer_flags_crc_and_backward_size_bounds_universal
      0 ≤ dend → (unp ≠ (hsz + comp_len) + check_sz ∨ unc ≠ uncomp_len) →
       xz_checked_verify_one_block_lockstep_typed buf bcur rcur idx_off crc_pos check_sz max_u mt =
         xz_checked_meta_fail_typed m1 (-9)) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hstop
     unfold xz_checked_scan_lzma2_chunks_typed
     rcases hstop with hr0 | hge
@@ -765,21 +776,46 @@ theorem xz_footer_flags_crc_and_backward_size_bounds_universal
     · intro hge hgt
       unfold xz_checked_scan_lzma2_chunks_typed; dsimp only
       simp only [show ¬ (rem ≤ 0) by omega, show ¬ (cur ≥ end_v) by omega, hne0,
-                 show ¬ (xz_checked_lzma2_chunk_next_typed buf cur end_v < 0) by omega, hgt, ↓reduceDIte]
+                 show ¬ (xz_checked_lzma2_chunk_next_typed buf cur end_v st < 0) by omega,
+                 hgt, ↓reduceDIte]
   · intro ⟨h3, h128⟩
     unfold xz_checked_lzma2_chunk_next_typed; dsimp only
-    simp only [show ¬ (xz_checked_get_u8_typed buf cur = 1) by omega,
-               show ¬ (xz_checked_get_u8_typed buf cur = 2) by omega,
-               show ¬ (xz_checked_get_u8_typed buf cur ≥ 128) by omega,
-               decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceDIte]
-  · intro h192 h6 h225
+    by_cases hr : xz_checked_lzma2_reset_next_typed (xz_checked_get_u8_typed buf cur) st < 0
+    · simp only [hr, ↓reduceDIte]
+    · simp only [hr, show ¬ (xz_checked_get_u8_typed buf cur = 1) by omega,
+                 show ¬ (xz_checked_get_u8_typed buf cur = 2) by omega,
+                 show ¬ (xz_checked_get_u8_typed buf cur ≥ 128) by omega,
+                 decide_false, Bool.false_or, Bool.false_eq_true, ↓reduceDIte]
+  · intro h192 h6 hp
     unfold xz_checked_lzma2_chunk_next_typed; dsimp only
-    simp only [show ¬ (xz_checked_get_u8_typed buf cur = 1) by omega,
-               show ¬ (xz_checked_get_u8_typed buf cur = 2) by omega,
-               show xz_checked_get_u8_typed buf cur ≥ 128 by omega,
-               show xz_checked_get_u8_typed buf cur ≥ 192 by omega,
-               decide_false, decide_true, Bool.false_or, Bool.false_eq_true, ↓reduceDIte,
-               show ¬ (end_v - cur < 6) by omega, h225]
+    by_cases hr : xz_checked_lzma2_reset_next_typed (xz_checked_get_u8_typed buf cur) st < 0
+    · simp only [hr, ↓reduceDIte]
+    · simp only [hr, show ¬ (xz_checked_get_u8_typed buf cur = 1) by omega,
+                 show ¬ (xz_checked_get_u8_typed buf cur = 2) by omega,
+                 show xz_checked_get_u8_typed buf cur ≥ 128 by omega,
+                 show xz_checked_get_u8_typed buf cur ≥ 192 by omega,
+                 decide_false, decide_true, Bool.false_or, Bool.false_eq_true, ↓reduceDIte,
+                 show ¬ (end_v - cur < 6) by omega, hp, Bool.not_false]
+  · intro hr
+    unfold xz_checked_lzma2_chunk_next_typed; dsimp only
+    simp only [hr, ↓reduceDIte]
+  · intro c h1 hne1 hlt
+    simp only [xz_checked_lzma2_reset_next_typed, decide_eq_false hne1,
+               decide_eq_false (show ¬ (c ≥ 224) by omega), decide_eq_false h1,
+               Bool.false_or, Bool.not_false, Bool.and_self, ↓reduceDIte]
+  · intro c h2 h128 h192
+    by_cases h1 : aFxAndInt st 1 = 0
+    · simp only [xz_checked_lzma2_reset_next_typed, h1, decide_true, Bool.not_true,
+                 Bool.and_false,
+                 Bool.false_eq_true, ↓reduceDIte, show ¬ (c < 128) by omega,
+                 show ¬ (c ≥ 192) by omega, decide_eq_false h2, Bool.not_false]
+    · by_cases hd : c ≥ 224
+      · omega
+      · simp only [xz_checked_lzma2_reset_next_typed,
+                   decide_eq_false (show ¬ (c = 1) by omega),
+                   decide_eq_false hd, decide_eq_false h1, Bool.false_or, Bool.not_false,
+                   Bool.and_self, ↓reduceDIte]
+  · decide +kernel
   · intro hne
     unfold xz_checked_verify_blocks_lockstep_typed
     simp only [show (0 : Int) ≤ 0 by omega, hne, ↓reduceDIte]
@@ -1444,12 +1480,14 @@ private theorem scan_index_records_hygiene (buf : List Int)
           · exact ih _ (rem - 1) _ _ (by omega) (by omega) (by omega)
 
 private theorem scan_lzma2_chunks_hygiene (buf : List Int)
-    (cur end_v acc_u rem_u rem : Int) (mt : List Int) (hrem : rem ≥ 0)
+    (cur end_v st acc_u rem_u rem : Int) (mt : List Int) (hrem : rem ≥ 0)
     (hm : 10 ≤ aI64VecLenTyped mt) (hcur : 0 ≤ cur) :
-    aI64VecLenTyped (xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem) =
+    aI64VecLenTyped
+        (xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem) =
       aI64VecLenTyped mt ∧
-    MetaErrClean (xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem mt hrem) := by
-  induction hn : rem.toNat generalizing cur acc_u rem_u rem
+    MetaErrClean
+      (xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem mt hrem) := by
+  induction hn : rem.toNat generalizing cur st acc_u rem_u rem
   · have hle : rem ≤ 0 := by omega
     unfold xz_checked_scan_lzma2_chunks_typed
     simp only [hle, ↓reduceDIte]
@@ -1469,7 +1507,7 @@ private theorem scan_lzma2_chunks_hygiene (buf : List Int)
         · exact ⟨meta_fail_len _ _, meta_fail_clean _ _ hm⟩
         · split
           · exact ⟨meta_fail_len _ _, meta_fail_clean _ _ hm⟩
-          · exact ih _ _ _ (rem - 1) (by omega) (by omega) (by omega)
+          · exact ih _ _ _ _ (rem - 1) (by omega) (by omega) (by omega)
 
 private theorem scan_lzma2_from_hygiene (buf : List Int)
     (dstart end_v rem_u : Int) (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt) (hd : 0 ≤ dstart) :
@@ -1477,7 +1515,7 @@ private theorem scan_lzma2_from_hygiene (buf : List Int)
       aI64VecLenTyped mt ∧
     MetaErrClean (xz_checked_scan_lzma2_from_typed buf dstart end_v rem_u mt) := by
   unfold xz_checked_scan_lzma2_from_typed
-  exact scan_lzma2_chunks_hygiene buf dstart end_v 0 rem_u _ mt _ hm hd
+  exact scan_lzma2_chunks_hygiene buf dstart end_v 3 0 rem_u _ mt _ hm hd
 
 private theorem get_u8_nonneg (buf : List Int) (i : Int) :
     0 ≤ xz_checked_get_u8_typed buf i := by
@@ -1969,11 +2007,11 @@ private theorem scan_index_records_metaEq (buf : List Int)
           · exact ih _ (rem - 1) _ _ (by omega) h (by omega)
 
 private theorem scan_lzma2_chunks_metaEq (buf : List Int)
-    (cur end_v acc_u rem_u rem : Int) (hrem : rem ≥ 0)
+    (cur end_v st acc_u rem_u rem : Int) (hrem : rem ≥ 0)
     {m1 m2 : List Int} (h : MetaEq m1 m2) :
-    MetaEq (xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem m1 hrem)
-           (xz_checked_scan_lzma2_chunks_typed buf cur end_v acc_u rem_u rem m2 hrem) := by
-  induction hn : rem.toNat generalizing cur acc_u rem_u rem
+    MetaEq (xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem m1 hrem)
+           (xz_checked_scan_lzma2_chunks_typed buf cur end_v st acc_u rem_u rem m2 hrem) := by
+  induction hn : rem.toNat generalizing cur st acc_u rem_u rem
   · have hle : rem ≤ 0 := by omega
     unfold xz_checked_scan_lzma2_chunks_typed
     simp only [hle, ↓reduceDIte]; exact metaEq_fail _ _ h.1 h.2.1 (-9)
@@ -1989,14 +2027,14 @@ private theorem scan_lzma2_chunks_metaEq (buf : List Int)
         · exact metaEq_fail _ _ h.1 h.2.1 (-9)
         · split
           · exact metaEq_fail _ _ h.1 h.2.1 (-6)
-          · exact ih _ _ _ (rem - 1) (by omega) (by omega)
+          · exact ih _ _ _ _ (rem - 1) (by omega) (by omega)
 
 private theorem scan_lzma2_from_metaEq (buf : List Int)
     (dstart end_v rem_u : Int) {m1 m2 : List Int} (h : MetaEq m1 m2) :
     MetaEq (xz_checked_scan_lzma2_from_typed buf dstart end_v rem_u m1)
            (xz_checked_scan_lzma2_from_typed buf dstart end_v rem_u m2) := by
   unfold xz_checked_scan_lzma2_from_typed
-  exact scan_lzma2_chunks_metaEq buf dstart end_v 0 rem_u _ _ h
+  exact scan_lzma2_chunks_metaEq buf dstart end_v 3 0 rem_u _ _ h
 
 private theorem validate_footer_fwd_metaEq (buf : List Int)
     (end_v idx_off foff c_next ct flags : Int) {m1 m2 : List Int} (h : MetaEq m1 m2) :
@@ -3824,9 +3862,11 @@ theorem witness_encode_raw_roundtrip :
       xz_checked_scan_lzma2_from_typed witnessEncHi 24 end_v 1024 mt =
         xz_checked_put_i64_typed (xz_checked_put_i64_typed mt 0 30) 3 2 := by
     intro end_v mt he
-    have hnxt : xz_checked_lzma2_chunk_next_typed witnessEncHi 24 end_v = 29 := by
+    have hnxt : xz_checked_lzma2_chunk_next_typed witnessEncHi 24 end_v 3 = 29 := by
+      have hrn : xz_checked_lzma2_reset_next_typed 1 3 = 2 := by decide
       unfold xz_checked_lzma2_chunk_next_typed xz_checked_get_be16_typed
-      simp only [hlz.1, show (24 + 1 : Int) = 25 by omega, show (25 + 1 : Int) = 26 by omega,
+      simp only [hlz.1, hrn, show ¬ ((2 : Int) < 0) by omega,
+                 show (24 + 1 : Int) = 25 by omega, show (25 + 1 : Int) = 26 by omega,
                  hlz.2.1, hlz.2.2.1, decide_true, Bool.true_or,
                  show ¬ (end_v - 24 < 3) by omega, show ¬ (0 * 256 + 1 + 1 > end_v - 24 - 3) by omega, ↓reduceDIte]
       omega

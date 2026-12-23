@@ -753,8 +753,8 @@
           "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -11)"
           "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -2)")
     (list "X43_lzma2_ctrl_allow_bad_props" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
-          "((and has-props (>= (get-u8 buf (+ cur 5)) 225)) -9)"
-          "((and has-props (>= (get-u8 buf (+ cur 5)) 226)) -9)")
+          "(cond ((< r 9) (<= r 4)) ((< r 18) (<= r 12))"
+          "(cond ((< r 9) (<= r 5)) ((< r 18) (<= r 12))")
     (list "X44_lzma2_allow_ctrl_5" "xz_checked.aln" "xz_footer_flags_crc_and_backward_size_bounds_universal"
           "((or (= ctrl 1) (= ctrl 2))"
           "((or (= ctrl 1) (= ctrl 2) (= ctrl 5))")
