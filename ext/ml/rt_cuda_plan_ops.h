@@ -261,8 +261,6 @@ extern int64_t w7_po_topk_check(const uint8_t *sl, int64_t slen, int64_t is_cuda
                                 uint8_t *out, int64_t olen);
 extern int64_t w7_po_topk_row(const uint8_t *x, int64_t xlen, int64_t n, int64_t k,
                               uint8_t *heap, int64_t hlen, uint8_t *vals, int64_t vlen, uint8_t *idx, int64_t ilen);
-extern int64_t w7_po_emb_multi_build_blk(const uint8_t *descs, int64_t dlen, int64_t k, int64_t is_bwd,
-                                         uint8_t *blk, int64_t blen, uint8_t *out, int64_t olen);
 extern int64_t w7_po_rwad_multi_build_blk(const uint8_t *descs, int64_t dlen, int64_t k,
                                           uint8_t *blk, int64_t blen, uint8_t *out, int64_t olen);
 extern int64_t w7_po_philox4x32_u32(int64_t c0, int64_t c1, int64_t c2, int64_t c3, int64_t k0, int64_t k1);
