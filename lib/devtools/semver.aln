@@ -16,9 +16,9 @@
   ;; Non-negative SemVer numeric component bounded by Alien's 61-bit fixnum ceiling.
   (type SemVerComp (i64 n (and (>= n 0) (<= n 1152921504606846975))))
 
-  ;; A compact 4-field version: packed >= 0 holds (major<<39)|(minor<<20)|(patch<<1)|no-pre for <524288;
-  ;; packed == -1 is parsed big (>=524288) with full raw text in tail; packed == -2 is synthetic big with "ma.mi.pa" in tail.
-  (struct SemVer (packed i64) (pre-key i64) (pre-raw (list str)) (tail (? str)))
+  ;; A compact 3-field (32 B, 1 GC ptr) version: packed >= 0 holds (major<<39)|(minor<<20)|(patch<<1)|no-pre for <524288;
+  ;; packed == -1 is big (>=524288) with full canonical/raw text in tail; packed == -2 is synthetic big with "ma.mi.pa" in tail.
+  (struct SemVer (packed i64) (pre-key i64) (tail (? str)))
 
   ;; Scans the k-th (0=major, 1=minor, 2=patch) dot-separated numeric component from a big version's tail text.
   (def- big-comp-at ((s str) (i i64) (n i64) (skip i64)) -> SemVerComp
@@ -27,9 +27,9 @@
       (let ((dot (bytes-find-byte s i 46)))
         (if (fx< dot 0) 0 (big-comp-at s (fx+ dot 1) n (fx- skip 1))))))
 
-  ;; Zero-allocation predicate: t iff v carries any pre-release identifiers (eager, fast-packed, or lazy raw).
+  ;; Zero-allocation predicate: t iff v carries any pre-release identifiers (fast-packed >= 0 or lazy raw <= -2).
   (def- has-pre? ((v SemVer)) -> bool
-    (or (not (fx= (semver-pre-key v) -1)) (not (null (semver-pre-raw v)))))
+    (not (fx= (semver-pre-key v) -1)))
 
   ;; Zero-allocation predicate: t iff v carries build metadata.
   (def- has-build? ((v SemVer)) -> bool
@@ -38,19 +38,16 @@
 
   ;; Returns pre-release identifiers of v (lazily parsed from tail when pre-key != -1 skipped eager list allocation).
   (def semver-pre ((v SemVer)) -> (list str)
-    (let ((pr (semver-pre-raw v)))
-      (if (not (null pr))
-        pr
-        (let ((pk (semver-pre-key v)))
-          (if (fx= pk -1)
+    (let ((pk (semver-pre-key v)))
+      (if (fx= pk -1)
+        nil
+        (let ((rw (semver-tail v)))
+          (if (null rw)
             nil
-            (let ((rw (semver-tail v)))
-              (if (null rw)
-                nil
-                (let ((start (if (fx<= pk -2) (fx- -2 pk)
-                               (let ((d (bytes-find-byte rw 0 45))) (if (fx< d 0) -1 (fx+ d 1))))))
-                  (if (fx< start 0) nil
-                    (bind (ids _end _err) (scan-ids-v rw start (len rw) t nil) ids))))))))))
+            (let ((start (if (fx<= pk -2) (fx- -2 pk)
+                           (let ((d (bytes-find-byte rw 0 45))) (if (fx< d 0) -1 (fx+ d 1))))))
+              (if (fx< start 0) nil
+                (bind (ids _end _err) (scan-ids-v rw start (len rw) t nil) ids))))))))
 
   ;; Returns build metadata identifiers of v (lazily parsed from tail when validated zero-alloc during semver-parse).
   (def semver-build ((v SemVer)) -> (list str)
@@ -235,19 +232,26 @@
       (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if no-pre 1 0))))
       -1))
 
-  ;; Constructs a compact 4-field SemVer with optional cached canonical raw text and pre-key (-1 = none/pre-raw, >=0 = packed, <=-2 = raw offset).
-  (def- mk-semver-ex ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pk i64)
-                      (pre (list str)) (rw (? str))) -> SemVer
-    (let* ((no-pre (and (null pre) (fx= pk -1)))
-           (k (pack-mmp ma mi pa no-pre)))
+  ;; Constructs a compact 3-field SemVer from parsed raw text rw and pre-key (-1 = none, >=0 = packed, <=-2 = raw offset).
+  (def- mk-semver-ex ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pk i64) (rw (? str))) -> SemVer
+    (let ((k (pack-mmp ma mi pa (fx= pk -1))))
       (cond
-        ((fx>= k 0) (make-semver k pk pre rw))
-        ((not (null rw)) (make-semver -1 pk pre rw))
-        (t (make-semver -2 pk pre (cat (str ma) "." (str mi) "." (str pa)))))))
+        ((fx>= k 0) (make-semver k pk rw))
+        ((not (null rw)) (make-semver -1 pk rw))
+        (t (make-semver -2 -1 (cat (str ma) "." (str mi) "." (str pa)))))))
 
-  ;; Release version with optional pre-release and no build metadata.
+  ;; Release version with optional pre-release and no build metadata (synthetic pre-release materializes canonical tail once).
   (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer
-    (mk-semver-ex ma mi pa -1 pre nil))
+    (if (null pre)
+      (mk-semver-ex ma mi pa -1 nil)
+      (let* (((sb0 !strbuf) (push-comp! (strbuf-new 32) ma))
+             ((sb1 !strbuf) (push-comp! (strbuf-push-byte! sb0 46) mi))
+             ((sb2 !strbuf) (push-comp! (strbuf-push-byte! sb1 46) pa))
+             ((sb3 !strbuf) (strbuf-push-byte! sb2 45))
+             (pre-off (strbuf-len sb3))
+             (rw (strbuf-to-str (push-dot-ids (strbuf-push-str! sb3 (car pre)) (cdr pre)))))
+        (bind (pk _end _err) (scan-strict-pre rw pre-off (len rw))
+          (mk-semver-ex ma mi pa (if (fx= pk -1) (fx- -2 pre-off) pk) rw)))))
 
   ;; Validates dot-separated build identifiers in s[i..n) with zero allocations, returning (values end err).
   (def- check-build-ids ((s str) (i i64) (n i64)) -> (values i64 str)
@@ -285,20 +289,50 @@
     (if (fx>= i j) acc (parse-small-id s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
   ;; Parses optional +build (zero-alloc validation, cached in raw=s) and checks EOF after major.minor.patch[-pre].
-  (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64) (pre (list str))) -> (r/Result SemVer str)
+  (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64)) -> (r/Result SemVer str)
     (cond
-      ((fx= i n) (r/Ok (mk-semver-ex ma mi pa pk pre s)))
+      ((fx= i n) (r/Ok (mk-semver-ex ma mi pa pk s)))
       ((fx= (byte s i) 43)
        (bind (i2 err) (check-build-ids s (fx+ i 1) n)
          (cond
            ((fx> (len err) 0) (r/Err err))
            ((fx< i2 n) (r/Err (cat "semver: unexpected character at offset " (str i2))))
-           (t (r/Ok (mk-semver-ex ma mi pa pk pre s))))))
+           (t (r/Ok (mk-semver-ex ma mi pa pk s))))))
       (t (r/Err (cat "semver: unexpected character at offset " (str i))))))
 
   ;; Validates remaining dot-separated pre-release idents in s[i..n) and returns (values -(i1+2) end err).
   (def- finish-raw-pre ((s str) (i1 i64) (i i64) (n i64)) -> (values i64 i64 str)
     (bind (end err) (check-pre-ids s i n) (values (fx- -2 i1) end err)))
+
+  ;; Scans 2nd and optional 3rd numeric pre-release identifiers after a numeric 1st id v1 <= 524287 (packs bits 39..0).
+  (def- scan-strict-pre-num ((s str) (i1 i64) (i2 i64) (n i64) (base i64)) -> (values i64 i64 str)
+    (bind (j2 all-d2) (scan-ident s i2 n t)
+      (let ((l2 (fx- j2 i2)) (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
+        (cond
+          ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
+          ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
+           (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
+          ((and all-d2 (fx<= l2 6))
+           (let ((v2 (parse-small-id s i2 j2 0)))
+             (cond
+               ((fx> v2 524287) (if dot2 (finish-raw-pre s i1 (fx+ j2 1) n) (values (fx- -2 i1) j2 "")))
+               ((not dot2) (values (fxor base (fxshl (fx+ v2 1) 20)) j2 ""))
+               (t (let ((i3 (fx+ j2 1)))
+                    (bind (j3 all-d3) (scan-ident s i3 n t)
+                      (let ((l3 (fx- j3 i3)) (dot3 (and (fx< j3 n) (fx= (byte s j3) 46))))
+                        (cond
+                          ((fx= l3 0) (values -1 i3 "semver: empty pre-release identifier"))
+                          ((and all-d3 (fx> l3 1) (fx= (byte s i3) 48))
+                           (values -1 i3 "semver: leading zero in numeric pre-release identifier"))
+                          ((and all-d3 (fx<= l3 6) (not dot3))
+                           (let ((v3 (parse-small-id s i3 j3 0)))
+                             (values (if (fx<= v3 524287)
+                                       (fxor base (fxor (fxshl (fx+ v2 1) 20) (fx+ v3 1)))
+                                       (fx- -2 i1)) j3 "")))
+                          (dot3 (finish-raw-pre s i1 (fx+ j3 1) n))
+                          (t (values (fx- -2 i1) j3 ""))))))))))
+          (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
+          (t (values (fx- -2 i1) j2 ""))))))
 
   ;; Scans and validates strict -pre starting at i1 (after '-'), returning (values pk end err) with zero allocations.
   (def- scan-strict-pre ((s str) (i1 i64) (n i64)) -> (values i64 i64 str)
@@ -309,9 +343,12 @@
           ((fx= l1 0) (values -1 i1 "semver: empty pre-release identifier"))
           ((and all-d1 (fx> l1 1) (fx= (byte s i1) 48))
            (values -1 i1 "semver: leading zero in numeric pre-release identifier"))
-          ((and all-d1 (not dot1) (fx<= l1 6))
+          ((and all-d1 (fx<= l1 6))
            (let ((v1 (parse-small-id s i1 j1 0)))
-             (values (if (fx<= v1 524287) (fxshl v1 40) (fx- -2 i1)) j1 "")))
+             (cond
+               ((fx> v1 524287) (if dot1 (finish-raw-pre s i1 (fx+ j1 1) n) (values (fx- -2 i1) j1 "")))
+               ((not dot1) (values (fxshl v1 40) j1 ""))
+               (t (scan-strict-pre-num s i1 (fx+ j1 1) n (fxshl v1 40))))))
           ((and (not all-d1) (fx<= l1 8) (not dot1))
            (values (pack-alnum8 s i1 j1 53 576460752303423488) j1 ""))
           ((and (not all-d1) (fx<= l1 8) dot1)
@@ -337,8 +374,8 @@
   (def- finish-strict-ver ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64)) -> (r/Result SemVer str)
     (if (and (fx< i n) (fx= (byte s i) 45))
       (bind (pk end err) (scan-strict-pre s (fx+ i 1) n)
-        (if (fx> (len err) 0) (r/Err err) (finish-strict-build s end n ma mi pa pk nil)))
-      (finish-strict-build s i n ma mi pa -1 nil)))
+        (if (fx> (len err) 0) (r/Err err) (finish-strict-build s end n ma mi pa pk)))
+      (finish-strict-build s i n ma mi pa -1)))
 
   ;; Appends a non-negative SemVer component into sb using inline 1-byte / 2-byte fast paths for 0..99.
   (def- push-comp! ((sb !strbuf) (v i64)) -> !strbuf
@@ -406,7 +443,7 @@
                                (let ((i3 (fxand r3 511))
                                      (ma (fxshr r1 9)) (mi (fxshr r2 9)) (pa (fxshr r3 9)))
                                  (if (fx= i3 n)
-                                   (r/Ok (mk-semver-ex ma mi pa -1 nil s))
+                                   (r/Ok (mk-semver-ex ma mi pa -1 s))
                                    (finish-strict-ver s i3 n ma mi pa)))))))))))))))))
 
   ;; True for valid SemVer 2.0.0 text.
@@ -599,22 +636,6 @@
                   (mb -1)
                   (t 0)))))))))
 
-  ;; Zero-allocation SemVer 11.4 comparison of a validated raw pre-release tail sa[ia..na) against a pre-release list bs.
-  (def- cmp-pre-raw-list ((sa str) (ia i64) (na i64) (bs (list str))) -> i64
-    (if (null bs)
-      1
-      (bind (ja da) (scan-pre-span sa ia na t)
-        (let* ((sb (car bs)) (nb (len sb))
-               (c (cmp-id-span sa ia ja da sb 0 nb (and (fx> nb 0) (all-digits? sb 0 nb)))))
-          (if (not (fx= c 0))
-            c
-            (let ((ma (and (fx< ja na) (fx= (byte sa ja) 46))) (bt (cdr bs)))
-              (cond
-                ((and ma (not (null bt))) (cmp-pre-raw-list sa (fx+ ja 1) na bt))
-                (ma 1)
-                ((not (null bt)) -1)
-                (t 0))))))))
-
   ;; Raw pre-release start offset in tail r given pre-key p, or -1 if r is absent.
   (def- raw-pre-off ((r (? str)) (p i64)) -> i64
     (cond
@@ -624,17 +645,10 @@
 
   ;; Zero-allocation pre-release comparison for two versions known to both carry pre-release identifiers.
   (def- cmp-pre-fallback ((a SemVer) (b SemVer) (pa i64) (pb i64)) -> i64
-    (let ((la (semver-pre-raw a)) (lb (semver-pre-raw b))
-          (ra (semver-tail a)) (rb (semver-tail b)))
-      (cond
-        ((and (not (null la)) (not (null lb))) (cmp-pre-list la lb))
-        ((and (null la) (null lb) (not (null ra)) (not (null rb)))
-         (cmp-pre-raw ra (raw-pre-off ra pa) (len ra) rb (raw-pre-off rb pb) (len rb)))
-        ((and (null la) (not (null ra)))
-         (cmp-pre-raw-list ra (raw-pre-off ra pa) (len ra) lb))
-        ((and (null lb) (not (null rb)))
-         (fx- 0 (cmp-pre-raw-list rb (raw-pre-off rb pb) (len rb) la)))
-        (t (cmp-pre-list (semver-pre a) (semver-pre b))))))
+    (let ((ra (semver-tail a)) (rb (semver-tail b)))
+      (if (and (not (null ra)) (not (null rb)))
+        (cmp-pre-raw ra (raw-pre-off ra pa) (len ra) rb (raw-pre-off rb pb) (len rb))
+        (cmp-pre-list (semver-pre a) (semver-pre b)))))
 
   ;; Slow-path SemVer precedence comparison for components >= 524288.
   (def- semver-cmp-slow ((a SemVer) (b SemVer)) -> i64
@@ -656,23 +670,22 @@
                              ((not hb) -1)
                              (t (cmp-pre-fallback a b (semver-pre-key a) (semver-pre-key b)))))))))))))))
 
-  ;; SemVer 2.0.0 precedence as -1, 0 or 1; branchless core-key + 60-bit pre-key + zero-alloc raw-tail comparison.
+  ;; SemVer 2.0.0 precedence as -1, 0 or 1; 1-branch sign test + 60-bit pre-key + zero-alloc raw-tail comparison.
   (def semver-cmp ((a SemVer) (b SemVer)) -> i64
     (let ((ka (semver-packed a))
           (kb (semver-packed b)))
       (cond
-        ((or (fx< ka 0) (fx< kb 0)) (semver-cmp-slow a b))
+        ((fx< (fxor ka kb) 0) (semver-cmp-slow a b))
         ((not (fx= ka kb)) (if (fx< ka kb) -1 1))
         ((not (fx= (fxand ka 1) 0)) 0)
         (t
          (let ((pa (semver-pre-key a))
                (pb (semver-pre-key b)))
-           (if (and (fx>= pa 0) (fx>= pb 0))
-             (cond
-               ((fx= pa pb) 0)
-               ((fx< pa pb) -1)
-               (t 1))
-             (cmp-pre-fallback a b pa pb)))))))
+           (cond
+             ((fx< (fxor pa pb) 0) (cmp-pre-fallback a b pa pb))
+             ((fx= pa pb) 0)
+             ((fx< pa pb) -1)
+             (t 1)))))))
 
   ;; Equal precedence (build metadata ignored).
   (def semver-eq? ((a SemVer) (b SemVer)) -> bool (fx= (semver-cmp a b) 0))

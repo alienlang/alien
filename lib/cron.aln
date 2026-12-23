@@ -447,7 +447,7 @@
 
   ;; Exact unsigned quotient floor(x / m) for 0 <= x < 2^30 and 2 <= m <= 10000 via unboxed u64-mulhi (IR-verify clean!).
   (defmacro b59-div (x r59)
-    `(let ((q# (u64-mulhi (u64-shl (u64 ,x) (u64 5)) (u64 ,r59)))) (if (fixnump q#) q# 0)))
+    `(let ((q# (u64-mulhi (u64-shl ,x 5) ,r59))) (if (fixnump q#) q# 0)))
 
   ;; 6-register zero-spill, division-free inner loop over bitmask `mask` for g == 1, pp >= 2.
   ;; cfg packs: pp (0..13), ustep (14..27), ubm (28..41), dir_neg (42), shape (43..44: 0->24/1, 1->1440/1, 2->86400/60, 3->86400/1).
@@ -1027,23 +1027,41 @@
       (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (fx< (at v mid) sod) (daily-start v sod (fx+ mid 1) hi) (daily-start v sod lo mid)))))
 
-  ;; Copy a suffix of matching days' offsets into the reversed result list (self-tail-recursive for Wasm32 O(1) stack).
-  (def- weekly-emit ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((fx= left 0) (reverse acc))
-      ((fx= i (len v))
-       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
-              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-         (weekly-emit v w (fx+ z1 delta) 0 left acc)))
-      (t (let ((c (fx+ (fx* z 86400) (at v i))))
-           (if (fx> c (cron-max-time)) (reverse acc)
-             (weekly-emit v w z (fx+ i 1) (fx- left 1) (cons c acc)))))))
+  ;; Next weekday delta in 1..7 strictly after wd (0..6) for non-zero 7-bit mask w (division-free via i64-ctz).
+  (def- next-wday-step ((w i64) (wd i64)) -> i64
+    (fx+ 1 (i64-ctz (fxshr (fxor w (fxshl w 7)) (fx+ wd 1)))))
+
+  ;; Emit timestamps for one safe day slice v[i..lim) into reversed list acc (zero multiply, zero per-elem max-time check).
+  (def- weekly-day-list ((v i32-vec) (base i64) (i i64) (lim i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i lim) acc
+      (weekly-day-list v base (fx+ i 1) lim (cons (fx+ base (i32-vec-ref v i)) acc))))
+
+  ;; Emit timestamps for a boundary day slice near cron-max-time, stopping early on overflow.
+  (def- weekly-day-list-chk ((v i32-vec) (base i64) (i i64) (lim i64) (acc (list i64))) -> (values bool (list i64))
+    (if (fx>= i lim) (values t acc)
+      (let ((c (fx+ base (i32-vec-ref v i))))
+        (if (fx> c (cron-max-time)) (values nil acc)
+          (weekly-day-list-chk v base (fx+ i 1) lim (cons c acc))))))
+
+  ;; Copy a suffix of matching days' offsets into the reversed result list (hoisted day-base, division-free weekday step).
+  (def- weekly-emit ((v i32-vec) (w i64) (base i64) (wd i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
+    (if (fx<= left 0) (reverse acc)
+      (let* ((vlen (len v)) (avail (fx- vlen i))
+             (cnt (if (fx< avail left) avail left)) (lim (fx+ i cnt))
+             (step (next-wday-step w wd))
+             (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0)))
+             (nbase (fx+ base (fx* step 86400))))
+        (if (fx<= base 253402214399)
+          (weekly-emit v w nbase nwd 0 (fx- left cnt) (weekly-day-list v base i lim acc))
+          (bind ((ok bool) (acc1 (list i64))) (weekly-day-list-chk v base i lim acc)
+            (if ok (weekly-emit v w nbase nwd 0 (fx- left cnt) acc1) (reverse acc1)))))))
 
   ;; Jump at most a week via the weekday mask and reset the daily index after a jump.
   (def- weekly-day ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
     (let* ((day (wday z)) (next (seek w day 1))
-           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-      (weekly-emit v w (fx+ z delta) (if (fx= delta 0) i 0) left acc)))
+           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day)))
+           (wd0 (let ((t0 (fx+ day delta))) (if (fx>= t0 7) (fx- t0 7) t0))))
+      (weekly-emit v w (fx* (fx+ z delta) 86400) wd0 (if (fx= delta 0) i 0) left acc)))
 
   ;; These bounded batches have at most seven days between results, no expensive
   ;; day filters, and cannot exhaust either legacy work budget or a 400-year gap.
@@ -1053,17 +1071,30 @@
            (z (fx/ start 86400)) (i (daily-start v (fxmod start 86400) 0 (len v))))
       (weekly-day v w z i n nil)))
 
-  ;; Copy a suffix of matching days' offsets directly into an !i64-vec (zero cons cells, zero reverse).
-  (def- weekly-emit-vec ((out !i64-vec) (v i32-vec) (w i64) (z i64) (i i64) (idx i64) (k i64)) -> (values i64 i64-vec)
-    (cond
-      ((fx= idx k) (values idx out))
-      ((fx= i (len v))
-       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
-              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-         (weekly-emit-vec out v w (fx+ z1 delta) 0 idx k)))
-      (t (let ((c (fx+ (fx* z 86400) (at v i))))
-           (if (fx> c (cron-max-time)) (values idx out)
-             (weekly-emit-vec (i64-vec-set out idx c) v w z (fx+ i 1) (fx+ idx 1) k))))))
+  ;; Write one safe day slice v[i..lim) directly into !i64-vec out starting at idx (6 regs, zero multiply/overflow checks).
+  (def- weekly-day-vec ((out !i64-vec) (v i32-vec) (base i64) (i i64) (lim i64) (idx i64)) -> !i64-vec
+    (if (fx>= i lim) out
+      (weekly-day-vec (i64-vec-set out idx (fx+ base (i32-vec-ref v i))) v base (fx+ i 1) lim (fx+ idx 1))))
+
+  ;; Boundary day slice writer near cron-max-time, stopping early on overflow and returning final (values count out).
+  (def- weekly-day-vec-chk ((out !i64-vec) (v i32-vec) (base i64) (i i64) (lim i64) (idx i64)) -> (values i64 i64-vec)
+    (if (fx>= i lim) (values idx out)
+      (let ((c (fx+ base (i32-vec-ref v i))))
+        (if (fx> c (cron-max-time)) (values idx out)
+          (weekly-day-vec-chk (i64-vec-set out idx c) v base (fx+ i 1) lim (fx+ idx 1))))))
+
+  ;; Copy a suffix of matching days' offsets directly into an !i64-vec (zero cons cells, zero reverse, hoisted day-base).
+  (def- weekly-emit-vec ((out !i64-vec) (v i32-vec) (w i64) (base i64) (wd i64) (i i64) (idx i64) (k i64)) -> (values i64 i64-vec)
+    (if (fx>= idx k) (values idx out)
+      (let* ((vlen (len v)) (left (fx- k idx)) (avail (fx- vlen i))
+             (cnt (if (fx< avail left) avail left)) (lim (fx+ i cnt))
+             (step (next-wday-step w wd))
+             (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0)))
+             (nbase (fx+ base (fx* step 86400))))
+        (if (fx<= base 253402214399)
+          (weekly-emit-vec (weekly-day-vec out v base i lim idx) v w nbase nwd 0 (fx+ idx cnt) k)
+          ;; Base > 253402214399 is the very last Gregorian day (9999-12-31), so no later day can ever fit.
+          (weekly-day-vec-chk out v base i lim idx)))))
 
   ;; Copy first cnt elements of src into a trimmed !i64-vec when calendar end truncates a batch.
   (def- trim-i64-vec ((dst !i64-vec) (src i64-vec) (i i64) (cnt i64)) -> i64-vec
@@ -1079,8 +1110,9 @@
            (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
            (z0 (fx/ start 86400)) (i0 (daily-start v (fxmod start 86400) 0 (len v)))
            (day (wday z0)) (next (seek w day 1))
-           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-      (bind (got out) (weekly-emit-vec (i64-vec-make k 0) v w (fx+ z0 delta) (if (fx= delta 0) i0 0) 0 k)
+           (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day)))
+           (wd0 (let ((t0 (fx+ day delta))) (if (fx>= t0 7) (fx- t0 7) t0))))
+      (bind (got out) (weekly-emit-vec (i64-vec-make k 0) v w (fx* (fx+ z0 delta) 86400) wd0 (if (fx= delta 0) i0 0) 0 k)
         (if (fx= got k) out (trim-i64-vec (i64-vec-make got 0) out 0 got)))))
 
   ;; Restore out to its first start-len bytes on error without affecting the hot path.
@@ -1089,18 +1121,39 @@
       (let ((snap (strbuf-to-str out)))
         (strbuf-push-slice! (strbuf-new (fx+ start-len 16)) snap 0 start-len))))
 
-  ;; Append matching days' timestamps directly as little-endian u32 into out (zero intermediate vec/list).
-  ;; Fails closed (rewinding out to start-len) if any occurrence exceeds 2^32 - 1.
-  (def- weekly-emit-u32! ((out !strbuf) (v i32-vec) (w i64) (z i64) (i i64) (left i64) (start-len i64)) -> !strbuf
+  ;; 6-register zero-spill fast emitter for safe batches (caller proved base + left * 604800 <= 4294880895).
+  ;; wwd packs (w << 16) | (vlen << 3) | wd; zero strbuf-rewind! keeps PWF writable across all days (0 rt_x64_wr_slow).
+  (def- weekly-emit-u32-fast! ((out !strbuf) (v i32-vec) (wwd i64) (base i64) (i i64) (left i64)) -> !strbuf
+    (let ((vlen (fxand (fxshr wwd 3) 8191)))
+      (cond
+        ((fx<= left 0) out)
+        ((and (fx<= (fx+ i 4) vlen) (fx>= left 4))
+         (let* ((w0 (u64-or (fx+ base (i32-vec-ref v i)) (u64-shl (fx+ base (i32-vec-ref v (fx+ i 1))) 32)))
+                (w1 (u64-or (fx+ base (i32-vec-ref v (fx+ i 2))) (u64-shl (fx+ base (i32-vec-ref v (fx+ i 3))) 32)))
+                ((o1 !strbuf) (strbuf-push-u64! out w0)))
+           (weekly-emit-u32-fast! (strbuf-push-u64! o1 w1) v wwd base (fx+ i 4) (fx- left 4))))
+        ((and (fx<= (fx+ i 2) vlen) (fx>= left 2))
+         (let ((w0 (u64-or (fx+ base (i32-vec-ref v i)) (u64-shl (fx+ base (i32-vec-ref v (fx+ i 1))) 32))))
+           (weekly-emit-u32-fast! (strbuf-push-u64! out w0) v wwd base (fx+ i 2) (fx- left 2))))
+        ((fx< i vlen)
+         (weekly-emit-u32-fast! (strbuf-push-u32! out (fx+ base (i32-vec-ref v i))) v wwd base (fx+ i 1) (fx- left 1)))
+        (t
+         (let* ((w (fxshr wwd 16)) (wd (fxand wwd 7))
+                (step (next-wday-step w wd))
+                (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0))))
+           (weekly-emit-u32-fast! out v (fxor (fxand wwd -8) nwd) (fx+ base (fx* step 86400)) 0 left))))))
+
+  ;; Cold checked emitter for batches near the year-2106 32-bit boundary; fails closed rewinding out to start-len.
+  (def- weekly-emit-u32-chk! ((out !strbuf) (v i32-vec) (w i64) (base i64) (wd i64) (i i64) (left i64) (start-len i64)) -> !strbuf
     (cond
-      ((fx= left 0) out)
-      ((fx= i (len v))
-       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
-              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-         (weekly-emit-u32! out v w (fx+ z1 delta) 0 left start-len)))
-      (t (let ((c (fx+ (fx* z 86400) (at v i))))
+      ((fx<= left 0) out)
+      ((fx>= i (len v))
+       (let* ((step (next-wday-step w wd))
+              (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0))))
+         (weekly-emit-u32-chk! out v w (fx+ base (fx* step 86400)) nwd 0 left start-len)))
+      (t (let ((c (fx+ base (i32-vec-ref v i))))
            (if (fx> c 4294967295) (strbuf-rewind! out start-len)
-             (weekly-emit-u32! (strbuf-push-u32! out c) v w z (fx+ i 1) (fx- left 1) start-len))))))
+             (weekly-emit-u32-chk! (strbuf-push-u32! out c) v w base wd (fx+ i 1) (fx- left 1) start-len))))))
 
   ;; Append a list of timestamps as little-endian u32 into out for non-weekly schedules, failing closed above 2^32 - 1.
   (def- push-list-u32! ((out !strbuf) (xs (list i64)) (start-len i64)) -> !strbuf
@@ -1117,11 +1170,17 @@
             (t (let* ((r (cast e)) (w (weekly-mask r)))
                  (if (fx> w 0)
                    (let* ((pa (sched-a r)) (h (pa-hr pa)) (m (pa-mn pa)) (stride (pop m))
-                          (v (daily-hours h m stride 0 (i32-vec-make (fx* (pop h) stride) 0)))
-                          (st (fx+ s 1)) (z0 (fx/ st 86400)) (i0 (daily-start v (fxmod st 86400) 0 (len v)))
+                          (vlen (fx* (pop h) stride))
+                          (v (daily-hours h m stride 0 (i32-vec-make vlen 0)))
+                          (st (fx+ s 1)) (z0 (fx/ st 86400)) (i0 (daily-start v (fxmod st 86400) 0 vlen))
                           (day (wday z0)) (next (seek w day 1))
-                          (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-                     (weekly-emit-u32! out v w (fx+ z0 delta) (if (fx= delta 0) i0 0) k start-len))
+                          (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day)))
+                          (wd0 (let ((t0 (fx+ day delta))) (if (fx>= t0 7) (fx- t0 7) t0)))
+                          (base0 (fx* (fx+ z0 delta) 86400))
+                          (istart (if (fx= delta 0) i0 0)))
+                     (if (fx<= (fx+ base0 (fx* (fx+ k 1) 604800)) 4294880895)
+                       (weekly-emit-u32-fast! out v (fxor (fxshl w 16) (fxor (fxshl vlen 3) wd0)) base0 istart k)
+                       (weekly-emit-u32-chk! out v w base0 wd0 istart k start-len)))
                    (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
                      ((res/Err _) out)
                      ((res/Ok xs) (push-list-u32! out xs start-len)))))))))
