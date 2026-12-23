@@ -14,7 +14,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
-(import vision_core :as vc)
+(import vision.vision_core :as vc)
 
 ;; One benchmark shape: M x K x N and transpose-B flag (t = NT, nil = NN).
 (struct Bshape (m i64) (k i64) (n i64) (tb bool))

@@ -9,7 +9,7 @@
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
-(import vision :as vis)
+(import vision.vision :as vis)
 
 ;; Unwraps Ok GrayImg or raises.
 (def- ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg

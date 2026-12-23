@@ -1,10 +1,10 @@
 ;;; Pure QR Model 2 matrix decoder. Input is a sampled binary matrix, not a raster or photograph.
-(module qr_decode
+(module qr.qr_decode
   (export qr-decode-matrix qr-decode-matrix-opts)
   (import result :as res)
-  (import qr_layout :as q)
-  (import qr_mask :as mask)
-  (import qr_segments :as seg)
+  (import qr.qr_layout :as q)
+  (import qr.qr_mask :as mask)
+  (import qr.qr_segments :as seg)
   (import reed_solomon :as rs)
 
   ;; Exposes the unrotated coordinate view using precomputed magic reciprocal inv = ceil(2^26/n) (zero idiv).

@@ -18,7 +18,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 - `lib/ml/math_pure.aln`
 - `lib/ml_mobile/ref_sample.aln`
 - `lib/num/ode_core.aln`
-- `lib/vision_core.aln`
+- `lib/vision/vision_core.aln`
 - `lib/doc/xlsx_types.aln`
 
 Original notice preserved verbatim:

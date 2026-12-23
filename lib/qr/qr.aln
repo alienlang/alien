@@ -1,12 +1,12 @@
 ;;; Pure QR Model 2 encoder for versions 1..40 with Numeric, Alphanumeric and Byte segments.
-(module qr
+(module qr.qr
   (export QrCode qrcode-version qrcode-size qrcode-level qrcode-mode qrcode-mask qrcode-modules
           QrOptions qr-options qr-encode qr-encode-opts QrLimits qr-limits qr-default-limits
           qr-to-ascii qr-to-svg qr-to-png)
   (import result :as res)
-  (import qr_layout :as q)
-  (import qr_mask :as mask)
-  (import qr_render :as render)
+  (import qr.qr_layout :as q)
+  (import qr.qr_mask :as mask)
+  (import qr.qr_render :as render)
   (import reed_solomon :as rs)
 
   ;; One complete row-major matrix of bytes 0 (light) and 1 (dark), without its quiet zone.
@@ -15,7 +15,7 @@
   ;; Zero version and negative-one mask select automatic placement and mask selection.
   (struct QrOptions (version i64) (level sym) (mode sym) (mask i64) (limits q/QrLimits))
 
-  ;; Aliases the shared bounded policy so encoders need only import qr.
+  ;; Aliases the shared bounded policy so encoders need only import qr.qr.
   (type QrLimits q/QrLimits)
 
   ;; Checks user limits before constructing the shared policy.

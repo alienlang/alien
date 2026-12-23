@@ -1,6 +1,6 @@
 # Pure Computer Vision 2048x2048 Benchmark
 
-Pinned, interleaved five-language benchmark comparing Alien `-O2` (`vision`, 1-core and 8-core `pmap-vec`) against C (`gcc -O3 -march=native`), Go (`go build`), Node.js (V8), and Python/NumPy across four full-frame 2048x2048 pipelines.
+Pinned, interleaved five-language benchmark comparing Alien `-O2` (`vision.vision`, 1-core and 8-core `pmap-vec`) against C (`gcc -O3 -march=native`), Go (`go build`), Node.js (V8), and Python/NumPy across four full-frame 2048x2048 pipelines.
 
 ## Running
 

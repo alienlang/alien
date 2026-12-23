@@ -5,9 +5,9 @@
 ;;; mutated inputs under xa-try across -O2 and -O2 GC64K (0 raises, 0 hangs, bounded RSS).
 
 (import result :as res)
-(import vision :as vis)
-(import vision_core :as vc)
-(import vision_conv :as vconv)
+(import vision.vision :as vis)
+(import vision.vision_core :as vc)
+(import vision.vision_conv :as vconv)
 (import media_stdlib_helpers :only (is-err? lcg))
 
 ;; Asserts cond is true or raises.
@@ -280,7 +280,7 @@
         ((fx= r 1) (fuzz-loop (fx+ i 1) n (lcg st) lim oks (fx+ errs 1) raises))
         (t (fuzz-loop (fx+ i 1) n (lcg st) lim oks errs (fx+ raises 1)))))))
 
-;; Regression checks for vision_conv strip vector-ceiling and 61-bit wraparound bounds.
+;; Regression checks for vision.vision_conv strip vector-ceiling and 61-bit wraparound bounds.
 (def- test-conv-strip-bounds () -> bool
   (let* ((col (f64-vec-make 1000 0.0))
          (cols (vec-make 100000 col))
