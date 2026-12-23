@@ -2806,7 +2806,7 @@
         (s8c-r13-a64-cbz 2 56 tgt) 3506455551 (s8c-r13-a64-cbz 3 64 tgt) 3506455551
         (s8c-r13-a64-cbz 4 72 tgt) 3506455551 (s8c-r13-a64-b 80 tgt) 3596551104))
 
-;; Section 9n: Wave S8c Round-15 seal regressions (Neon M1A/M1B/M1C, M2, L2 + Opus M1/L1 + real `lib/sql.aln`).
+;; Section 9n: Wave S8c Round-15 seal regressions (Neon M1A/M1B/M1C, M2, L2 + Opus M1/L1 + real `lib/store/sql.aln`).
 (def- s8c-r15-synth-chk ((alien str) (wd str) (dd (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* (;; R15-1A (Neon M1A `S5_overflow_disagree_rev`): F1 fills 6 vis slots + F2 overflows named C@0x58 -> W19/W20 suppressed!
          (w1a (append (list 2847898621 2432697341 3506471935 2839501749 3506537471 (s8c-r13-a64-b 20 88))
@@ -2880,10 +2880,10 @@
                          (s/contains (at p3 0) "0x24: CFA=W29+16: W19=[CFA-32], W20=[CFA-24], W29=[CFA-16], W30=[CFA-8]")
                          (s/contains (at p3 1) "0x4: CFA=W29+16: W19=[CFA-32], W20=[CFA-24], W29=[CFA-16], W30=[CFA-8]")
                          (s/contains (at p3 1) "0x24: CFA=W29+16: W19=[CFA-32], W20=[CFA-24], W29=[CFA-16], W30=[CFA-8]"))))
-         ;; R15-4 (Opus M1): real `lib/sql.aln` iOS `-O2 -g` `rt_unwind_return`/`rt_bad_ret`/`rt_fatal_str`/`rt_fatal_str_ex`!
+         ;; R15-4 (Opus M1): real `lib/store/sql.aln` iOS `-O2 -g` `rt_unwind_return`/`rt_bad_ret`/`rt_fatal_str`/`rt_fatal_str_ex`!
          (so (cat wd "/r15_sql.o"))
          (rs (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-O2" "-g" "--lib-dir" "lib"
-               "--file" "lib/sql.aln" "--out-obj" so) ""))
+               "--file" "lib/store/sql.aln" "--out-obj" so) ""))
          (ok-sql (or (not (stringp dd))
                      (and (fx= (at rs 0) 0)
                           (let* ((dv (sh/exec-cmd (list dd "--verify" so) ""))
@@ -2904,7 +2904,7 @@
           (cat (at p2 0) "\n" (at p2b 0)))
         (chk ok-l2 "Neon R15 L2 (S3_sub_sp_ext_pro): fp-d>=0 guard preserves W19/W20 across sub sp, sp, x9 in DF & EF"
           (cat (at p3 0) "\n" (at p3 1)))
-        (chk ok-sql "Opus R15 M1: real lib/sql.aln iOS -O2 -g keeps rt_unwind_return/rt_bad_ret W30=[CFA-8] & rt_fatal_str/rt_fatal_str_ex CFA=WSP (0 W30=undefined)"
+        (chk ok-sql "Opus R15 M1: real lib/store/sql.aln iOS -O2 -g keeps rt_unwind_return/rt_bad_ret W30=[CFA-8] & rt_fatal_str/rt_fatal_str_ex CFA=WSP (0 W30=undefined)"
           (cat "rs=" (str (at rs 0))))))))
 
 ;; Build 16-word F1 at `base` saving W19/W20 with 6 distinct `sp` branches to `tgt`.

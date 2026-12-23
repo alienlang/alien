@@ -18,14 +18,14 @@
 ;;;      --file-arg tests/data/sqlite/fixture.db --file-arg tests/data/sqlite/wal.db
 ;;;      --file-arg tests/data/sqlite/wal.db-wal --file-arg tests/data/sqlite/utf16be.db --file-arg tests/data/sqlite/regress.db
 (import result :as res)
-(import sqlite :as sq)
-(import sqlite_record :as sv)
-(import sqlite_hdr :as h)
-(import sqlite_ddl :as ddl)
-(import sqlite_schema :as sc)
-(import sqlite_wal :as wl)
-(import sqlite_btree :as bt)
-(import sqlite_num :as nm)
+(import store.sqlite :as sq)
+(import store.sqlite_record :as sv)
+(import store.sqlite_hdr :as h)
+(import store.sqlite_ddl :as ddl)
+(import store.sqlite_schema :as sc)
+(import store.sqlite_wal :as wl)
+(import store.sqlite_btree :as bt)
+(import store.sqlite_num :as nm)
 (import data_test_helpers :as th)
 
 ;; Assertions and byte helpers
@@ -524,7 +524,7 @@
           (if (= rid 100) (h/be32 fx (fx+ q2 (bt-local plen)))
             (find-ovfl fx lb (fx+ i 1) n)))))))
 
-;; sqlite_btree/local-size for 512-byte table leaves (U-35 = 477, M = 39).
+;; store.sqlite_btree/local-size for 512-byte table leaves (U-35 = 477, M = 39).
 (def- bt-local ((plen i64)) -> i64
   (if (fx<= plen 477) plen (let ((k (fx+ 39 (fxmod (fx- plen 39) 508)))) (if (fx<= k 477) k 39))))
 
@@ -926,7 +926,7 @@
                        (fx= (h/page-base wrap-pg 35184372088833) -1)
                        (fx= (h/page-base wrap-pg 17592186044417) -1)))))))
 
-;; Regression: sqlite_ddl/text-to-number handles oversized (> 4 KiB and near-64-MiB) digit strings without raising.
+;; Regression: store.sqlite_ddl/text-to-number handles oversized (> 4 KiB and near-64-MiB) digit strings without raising.
 (def- test-long-text-to-number () -> bool
   (let* ((z8k (th/rep-byte 48 8192 (strbuf-new 8192)))
          (z5k (th/rep-byte 48 5000 (strbuf-new 5000)))
