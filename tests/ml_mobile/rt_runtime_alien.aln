@@ -3,7 +3,7 @@
 ;;; --evidence (worker kernel stack depth & Linux RssAnon+VmSwap memory evidence), and --ffi (handle-table
 ;;; generation ABA, atomic prefill, sNaN FP-env invariance, error clearing, and 24-round concurrent race).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs-ro,actors and linked against ext/ml_mobile/*.o
-;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/run_sanitizers_test.aln.
+;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/tooling/run_sanitizers_test.aln.
 
 (import rt_ffi_common :as fc)
 

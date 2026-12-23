@@ -195,7 +195,7 @@
       (list "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
             "bench/verify/alien_s/RuntimeLeavesProofs.lean"
             "bench/verify/alien_s/DualBodyLeafContract.lean")
-      "tests/alien_s_data_diff.aln" "bit-exact" "make verify-alien-s-extract")))
+      "tests/alien_s/alien_s_data_diff.aln" "bit-exact" "make verify-alien-s-extract")))
 
 ;; Return t if `x` appears in `xs`.
 (def- str-member-p ((x str) (xs (list str))) -> bool
@@ -2134,7 +2134,7 @@
 ;;   verification that `auto` enters `rt_w1x_cmp_bytes_avx` + `rt_w1x_eq_bytes_avx_val` while forced-off legs do not.
 ;; - Native sandboxed JIT (`test-u8-vec-find-sandbox-fuel`) directly exercises `rt_w1d_find_byte_raw`.
 (def- run-family-alien-s ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !fs !fs-ro !exec)
-  (let* ((diff-src (sh/path-join root "tests/alien_s_data_diff.aln"))
+  (let* ((diff-src (sh/path-join root "tests/alien_s/alien_s_data_diff.aln"))
          (diff-x64 (sh/path-join tmp "as_diff_x64"))
          (probe-src (sh/path-join tmp "alien_s_probe.aln"))
          (probe-x64 (sh/path-join tmp "as_probe_x64"))

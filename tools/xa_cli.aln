@@ -392,7 +392,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Reader-parity self-test (--reader-self-test): every reader this CLI uses for source must agree with the compiler's
-;; own reader (builtin parse-lisp) on tests/reader_corpus.aln and the embedded snippets below.
+;; own reader (builtin parse-lisp) on tests/tooling/reader_corpus.aln and the embedded snippets below.
 ;; ---------------------------------------------------------------------------
 
 ;; Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
@@ -493,11 +493,11 @@
         (xac-rc-check-all (cdr items) (fx+ i 1))
         (cat "snippet " (str i) ": " e)))))
 
-;; Locate tests/reader_corpus.aln from the repo root or one directory below.
+;; Locate tests/tooling/reader_corpus.aln from the repo root or one directory below.
 (def xac-rc-corpus-path () -> any (!fs-ro !try)
   (cond
-    ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
-    ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
+    ((not (null (sys-stat "tests/tooling/reader_corpus.aln"))) "tests/tooling/reader_corpus.aln")
+    ((not (null (sys-stat "../tests/tooling/reader_corpus.aln"))) "../tests/tooling/reader_corpus.aln")
     (t nil)))
 
 ;; Handle --reader-self-test: verify CLI reader parity and import prescan against the compiler's builtin reader.
@@ -553,7 +553,7 @@
                   (null (funcall p (list "--setup-git-diff" "py" "--dry-run")))))))
     (progn
       (if (null cp)
-        (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        (print "[SKIP] reader-corpus: tests/tooling/reader_corpus.aln not found (run from the repo root)")
         (print (cat (if (null e2) "[PASS] " "[FAIL] ") "reader-corpus " cp (if (null e2) "" (cat ": " e2)))))
       (print (cat (if (null e1) "[PASS] " "[FAIL] ") "reader-snippets" (if (null e1) "" (cat ": " e1))))
       (print (cat (if (null e3) "[PASS] " "[FAIL] ") "reader-agreed-syntax" (if (null e3) "" (cat ": " e3))))

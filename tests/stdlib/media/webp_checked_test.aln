@@ -1,0 +1,586 @@
+;;; tests/stdlib/media/webp_checked_test.aln -- RFC 9649 WebP Anti-CVE Checked Validator,
+;;; Canonical 1x1 VP8L RGBA Encoder, Bidirectional lib/webp.aln + lib/webp_encode.aln
+;;; + lib/webp_vp8_enc.aln + lib/webp_anim_enc.aln Interop, Zero-Alloc Reuse &
+;;; Multi-Target Test Suite (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import webp :as webp_ref)
+(import webp_lossless :as webp_ll)
+(import webp_encode :as webp_enc)
+(import webp_vp8_enc :as webp_vp8)
+(import webp_anim_enc :as webp_anim)
+(import webp_checked :as webp)
+
+;; Copy binary string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert binary string `s` into a `u8-vec`.
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/webp.aln` decoding.
+(def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+;; Convert `buf[pos..pos+n)` into a binary `str`.
+(def- u8-slice-to-str ((buf u8-vec) (pos i64) (n i64)) -> str
+  (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff `a` and `b` have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; True iff all `n` slots of `v` equal `-1`.
+(def- all-i64-neg1? ((v i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) -1)) nil)
+    (t (all-i64-neg1? v (fx+ i 1) n))))
+
+;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+;; Clone a `u8-vec` into a mutable `!u8-vec`.
+(def- clone-u8 ((src u8-vec)) -> !u8-vec
+  (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Concatenate a list of `u8-vec` chunks into one `u8-vec`.
+(def- concat-len ((parts (list u8-vec)) (acc i64)) -> i64
+  (if (null parts) acc (concat-len (cdr parts) (fx+ acc (u8-vec-len (car parts))))))
+
+(def- concat-loop ((out !u8-vec) (p i64) (parts (list u8-vec))) -> !u8-vec
+  (if (null parts)
+    out
+    (let* ((c (car parts))
+           (n (u8-vec-len c)))
+      (concat-loop (copy-bytes out p c 0 n) (fx+ p n) (cdr parts)))))
+
+(def- u8-concat ((parts (list u8-vec))) -> u8-vec
+  (concat-loop (u8-vec-make (concat-len parts 0) 0) 0 parts))
+
+;; Build a 4-byte LE32 `u8-vec`.
+(def- le32 ((v i64)) -> u8-vec
+  (u8-of (list (fxand v 255) (fxand (fxshr v 8) 255)
+               (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255))))
+
+;; Build a 3-byte LE24 `u8-vec`.
+(def- le24 ((v i64)) -> u8-vec
+  (u8-of (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255))))
+
+;; Wrap `payload` in a RIFF chunk with FourCC `tag` and automatic 0 pad byte if odd.
+(def- mk-chunk ((tag str) (payload u8-vec)) -> u8-vec
+  (let* ((sz (u8-vec-len payload))
+         (pad (if (fx= (fxand sz 1) 1) (u8-of (list 0)) (u8-vec-make 0 0))))
+    (u8-concat (list (u8-from-str tag) (le32 sz) payload pad))))
+
+;; Wrap chunk list `chunks` in a `"RIFF" <size> "WEBP"` container.
+(def- mk-riff ((chunks (list u8-vec))) -> u8-vec
+  (let* ((body (u8-concat chunks))
+         (rsz (fx+ 4 (u8-vec-len body))))
+    (u8-concat (list (u8-from-str "RIFF") (le32 rsz) (u8-from-str "WEBP") body))))
+
+;; Build a valid minimal 10-byte `VP8 ` keyframe payload of dimensions `(w, h)`.
+(def- mk-vp8-pay ((w i64) (h i64)) -> u8-vec
+  (u8-of (list 16 0 0 157 1 42
+               (fxand w 255) (fxand (fxshr w 8) 63)
+               (fxand h 255) (fxand (fxshr h 8) 63))))
+
+;; Build a valid minimal 6-byte `VP8L` payload of dimensions `(w, h)` and `alpha` (`0|1`).
+(def- mk-vp8l-pay ((w i64) (h i64) (alpha i64)) -> u8-vec
+  (let ((hd (fxor (fxor (fx- w 1) (fxshl (fx- h 1) 14)) (fxshl alpha 28))))
+    (u8-concat (list (u8-of (list 47)) (le32 hd) (u8-of (list 0))))))
+
+;; Build a 10-byte `VP8X` payload with `fl` byte and canvas `(cw, ch)`.
+(def- mk-vp8x-pay ((fl i64) (cw i64) (ch i64)) -> u8-vec
+  (u8-concat (list (u8-of (list fl 0 0 0)) (le24 (fx- cw 1)) (le24 (fx- ch 1)))))
+
+;; Build a 6-byte `ANIM` payload.
+(def- mk-anim-pay () -> u8-vec
+  (u8-of (list 0 0 0 255 0 0)))
+
+;; Build an `ANMF` chunk with `(x2, y2, fw, fh, flags_byte)` and nested sub-chunks.
+(def- mk-anmf ((x2 i64) (y2 i64) (fw i64) (fh i64) (af i64) (subs (list u8-vec))) -> u8-vec
+  (let ((hdr (u8-concat (list (le24 x2) (le24 y2) (le24 (fx- fw 1)) (le24 (fx- fh 1))
+                              (le24 50) (u8-of (list af))))))
+    (mk-chunk "ANMF" (u8-concat (cons hdr subs)))))
+
+;; Default permissive validation helper over full buffer `buf`.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (webp/webp-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1024 268435456 4096))
+
+;; Verify flipping any byte in `"RIFF"` (0..3) or `"WEBP"` (8..11) returns `-2`.
+(def- check-magic-flips ((base u8-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 12) t)
+    ((and (fx>= i 4) (fx< i 8)) (check-magic-flips base (fx+ i 1)))
+    (t
+     (let* (((mut !u8-vec) (clone-u8 base))
+            ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+       (and (fx= (val-def bad 0) -2)
+            (check-magic-flips base (fx+ i 1)))))))
+
+;; Verify undersized `0..9`-slot `meta` filled with `777` is cleared to ALL `-1`.
+(def- check-short-metas ((ok u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let (((sm !i64-vec) (webp/webp-validate-into ok 0 (u8-vec-len ok) 0 16384 268435456 16 268435456 64
+                                                  (i64-vec-make k 777))))
+      (and (fx= (webp/webp-meta-rc sm) -1)
+           (all-i64-neg1? sm 0 k)
+           (check-short-metas ok (fx+ k 1))))))
+
+;; Test primitives, short-meta clearing, and error codes -1..-5.
+(def- test-errors-1-to-5 () -> bool
+  (let* ((ok32 (webp/webp-encode-vp8l-1x1-into 10 20 30 255 (u8-vec-make 32 170) 0))
+         (ok-vp8 (mk-riff (list (mk-chunk "VP8 " (mk-vp8-pay 4 3)))))
+         ;; -2 cases: <20B, riff_size < 12, riff_size > 2^32-10, riff_size > avail-8
+         (short19 (u8-vec-make 19 0))
+         (rsz-small (u8-concat (list (u8-from-str "RIFF") (le32 8) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+         (rsz-over (u8-concat (list (u8-from-str "RIFF") (le32 99) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+         (rsz-rfc-max (u8-concat (list (u8-from-str "RIFF") (le32 4294967287) (u8-from-str "WEBP") (u8-vec-make 8 0))))
+         ;; -3 cases: chunk exceeds riff_end, odd missing pad, odd nonzero pad under STRICT-PAD, bad first chunk
+         (c-over (u8-concat (list (u8-from-str "RIFF") (le32 16) (u8-from-str "WEBP")
+                                  (u8-from-str "VP8L") (le32 9) (u8-vec-make 4 0))))
+         (odd-nopad (u8-concat (list (u8-from-str "RIFF") (le32 17) (u8-from-str "WEBP")
+                                     (u8-from-str "VP8L") (le32 5) (u8-of (list 47 0 0 0 0)))))
+         (odd-nzpad (u8-concat (list (u8-from-str "RIFF") (le32 18) (u8-from-str "WEBP")
+                                     (u8-from-str "VP8L") (le32 5) (u8-of (list 47 0 0 0 0 99)))))
+         (bad-first (mk-riff (list (mk-chunk "JUNK" (u8-vec-make 4 0)))))
+         ;; -4 cases: VP8 < 10B, non-keyframe, ver > 3, show=0, bad sync, w=0, h=0, p0 past end
+         (vp8-short (mk-riff (list (mk-chunk "VP8 " (u8-vec-make 9 0)))))
+         (vp8-inter (mk-riff (list (mk-chunk "VP8 " (u8-of (list 17 0 0 157 1 42 4 0 3 0))))))
+         (vp8-ver4 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 24 0 0 157 1 42 4 0 3 0))))))
+         (vp8-noshow (mk-riff (list (mk-chunk "VP8 " (u8-of (list 0 0 0 157 1 42 4 0 3 0))))))
+         (vp8-sync (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 2 42 4 0 3 0))))))
+         (vp8-w0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 1 42 0 0 3 0))))))
+         (vp8-h0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 16 0 0 157 1 42 4 0 0 0))))))
+         (vp8-p0 (mk-riff (list (mk-chunk "VP8 " (u8-of (list 48 0 0 157 1 42 4 0 3 0))))))
+         ;; -5 cases: VP8L < 5B, bad sig != 0x2F, reserved version != 0
+         (vp8l-short (mk-riff (list (mk-chunk "VP8L" (u8-of (list 47 0 0 0))))))
+         (vp8l-sig (mk-riff (list (mk-chunk "VP8L" (u8-of (list 46 0 0 0 0))))))
+         (vp8l-ver (mk-riff (list (mk-chunk "VP8L" (u8-of (list 47 0 0 0 32)))))))
+    (and (webp/webp-flags-valid? 0) (webp/webp-flags-valid? 31)
+         (not (webp/webp-flags-valid? -1)) (not (webp/webp-flags-valid? 32))
+         (webp/webp-has-magic? ok32 0 32) (not (webp/webp-has-magic? short19 0 19))
+         (check-short-metas ok32 0)
+         ;; -1 bad args/bounds/flags/caps
+         (fx= (webp/webp-validate ok32 -1 32 0 16 256 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 33 0 16 256 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 5 4 0 16 256 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 32 16 256 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 0 -1 256 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 0 16 -1 4 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 0 16 256 -1 256 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 0 16 256 4 -1 16) -1)
+         (fx= (webp/webp-validate ok32 0 32 0 16 256 4 256 -1) -1)
+         ;; -2 magic/truncation
+         (check-magic-flips ok32 0)
+         (fx= (val-def short19 0) -2)
+         (fx= (val-def rsz-small 0) -2)
+         (fx= (val-def rsz-over 0) -2)
+         (not (webp/webp-has-magic? rsz-rfc-max 0 20))
+         (fx= (val-def rsz-rfc-max 0) -2)
+         ;; -3 chunk / pad / unknown first
+         (fx= (val-def c-over 0) -3)
+         (fx= (val-def odd-nopad 0) -3)
+         (fx= (val-def odd-nzpad 0) 26)
+         (fx= (val-def odd-nzpad 2) -3)
+         (fx= (val-def bad-first 0) -3)
+         ;; -4 VP8 header
+         (fx= (val-def ok-vp8 0) (u8-vec-len ok-vp8))
+         (fx= (val-def vp8-short 0) -4)
+         (fx= (val-def vp8-inter 0) -4)
+         (fx= (val-def vp8-ver4 0) -4)
+         (fx= (val-def vp8-noshow 0) -4)
+         (fx= (val-def vp8-sync 0) -4)
+         (fx= (val-def vp8-w0 0) -4)
+         (fx= (val-def vp8-h0 0) -4)
+         (fx= (val-def vp8-p0 0) -4)
+         ;; -5 VP8L header
+         (fx= (val-def vp8l-short 0) -5)
+         (fx= (val-def vp8l-sig 0) -5)
+         (fx= (val-def vp8l-ver 0) -5))))
+
+;; Test VP8X errors -6..-7 (header, overflow bomb, flags/chunks, policy flags).
+(def- test-errors-6-and-7 () -> bool
+  (let* (;; -6 cases: bad VP8X len, reserved bits, w*h > 2^32-1, dup VP8X, simple + extra chunk
+         (x-len (mk-riff (list (mk-chunk "VP8X" (u8-vec-make 8 0)))))
+         (x-rsv0 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 1 4 4)))))
+         (x-rsv1 (mk-riff (list (mk-chunk "VP8X" (u8-of (list 0 1 0 0 3 0 0 3 0 0))))))
+         (x-ovf (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 65536 65536)))))
+         (x-dup (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                               (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                               (mk-chunk "VP8 " (mk-vp8-pay 4 4)))))
+         (vp8-extra (mk-riff (list (mk-chunk "VP8 " (mk-vp8-pay 4 4)) (mk-chunk "JUNK" (u8-vec-make 2 0)))))
+         (vp8l-extra (mk-riff (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)) (mk-chunk "JUNK" (u8-vec-make 2 0)))))
+         ;; -7 cases: flag/chunk consistency & policy flags
+         (x-no-img (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4)))))
+         (x-anim-no-anim (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)))))
+         (x-anim-no-anmf (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)) (mk-chunk "ANIM" (mk-anim-pay)))))
+         (x-anim-no-flag (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4)) (mk-chunk "ANIM" (mk-anim-pay)))))
+         (x-iccp-no-chunk (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 32 4 4)) (mk-chunk "VP8 " (mk-vp8-pay 4 4)))))
+         (x-iccp-late (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 32 4 4))
+                                     (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                     (mk-chunk "ICCP" (u8-vec-make 4 0)))))
+         (x-exif-no-flag (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                        (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                        (mk-chunk "EXIF" (u8-vec-make 4 0)))))
+         (x-xmp-dup (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 4 4 4))
+                                   (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                   (mk-chunk "XMP " (u8-vec-make 4 0))
+                                   (mk-chunk "XMP " (u8-vec-make 4 0)))))
+         (x-alph-dangle (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                       (mk-chunk "ALPH" (u8-of (list 1 0))))))
+         (x-alph-vp8l (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                     (mk-chunk "ALPH" (u8-of (list 1 0)))
+                                     (mk-chunk "VP8L" (mk-vp8l-pay 4 4 1)))))
+         (x-dim-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                   (mk-chunk "VP8 " (mk-vp8-pay 4 5)))))
+         (x-alpha-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                     (mk-chunk "VP8L" (mk-vp8l-pay 4 4 1)))))
+         ;; Still VP8X(alpha=1) + VP8 without ALPH -> -7; VP8X(alpha=1) + VP8L -> ok
+         (x-alpha1-vp8-no-alph (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                              (mk-chunk "VP8 " (mk-vp8-pay 4 4)))))
+         (x-alpha1-vp8l-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                          (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))
+         ;; Interleaved EXIF or XMP between ALPH and VP8 -> -7 (canonical RFC 9649 s2.7 pairing)
+         (x-alph-exif-vp8 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 24 2 2))
+                                         (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                         (mk-chunk "EXIF" (u8-vec-make 4 0))
+                                         (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         (x-alph-xmp-vp8 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 20 2 2))
+                                        (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                        (mk-chunk "XMP " (u8-vec-make 4 0))
+                                        (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         ;; Animated VP8X(alpha=0) + ANMF(ALPH + VP8) -> -7; ANMF(VP8L alpha=1) -> -7
+         (x-anim-a0-alph (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 2 2))
+                                        (mk-chunk "ANIM" (mk-anim-pay))
+                                        (mk-anmf 0 0 2 2 0
+                                                 (list (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                                       (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))))
+         (x-anim-a0-vp8la (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 2 2))
+                                         (mk-chunk "ANIM" (mk-anim-pay))
+                                         (mk-anmf 0 0 2 2 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 2 2 1)))))))
+         ;; Animated VP8X(alpha=1) with opaque frame (no ALPH) -> ok
+         (x-anim-a1-opaque-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 18 2 2))
+                                             (mk-chunk "ANIM" (mk-anim-pay))
+                                             (mk-anmf 0 0 2 2 0 (list (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))))
+         ;; Valid VP8X still with ICCP + ALPH + VP8 + EXIF + XMP + unknown chunk
+         (x-full-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 60 2 2))
+                                   (mk-chunk "ICCP" (u8-vec-make 4 1))
+                                   (mk-chunk "ALPH" (u8-of (list 0 255 128 64 0)))
+                                   (mk-chunk "VP8 " (mk-vp8-pay 2 2))
+                                   (mk-chunk "EXIF" (u8-vec-make 4 2))
+                                   (mk-chunk "XMP " (u8-vec-make 4 3))
+                                   (mk-chunk "JUNK" (u8-vec-make 2 0)))))
+         ;; Valid VP8X animated 1-frame
+         (x-anim-ok (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                   (mk-chunk "ANIM" (mk-anim-pay))
+                                   (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0))))))))
+    (and (fx= (val-def x-len 0) -6)
+         (fx= (val-def x-rsv0 0) -6)
+         (fx= (val-def x-rsv1 0) -6)
+         (fx= (webp/webp-validate x-ovf 0 (u8-vec-len x-ovf) 0 1000000 10000000000 16 10000000000 64) -6)
+         (fx= (val-def x-dup 0) -6)
+         (fx= (val-def vp8-extra 0) -6)
+         (fx= (val-def vp8l-extra 0) -6)
+         (fx= (val-def x-no-img 0) -7)
+         (fx= (val-def x-anim-no-anim 0) -7)
+         (fx= (val-def x-anim-no-anmf 0) -7)
+         (fx= (val-def x-anim-no-flag 0) -7)
+         (fx= (val-def x-iccp-no-chunk 0) -7)
+         (fx= (val-def x-iccp-late 0) -7)
+         (fx= (val-def x-exif-no-flag 0) -7)
+         (fx= (val-def x-xmp-dup 0) -7)
+         (fx= (val-def x-alph-dangle 0) -7)
+         (fx= (val-def x-alph-vp8l 0) -7)
+         (fx= (val-def x-dim-mis 0) -7)
+         (fx= (val-def x-alpha-mis 0) -7)
+         (fx= (val-def x-alpha1-vp8-no-alph 0) -7)
+         (fx= (val-def x-alpha1-vp8l-ok 0) (u8-vec-len x-alpha1-vp8l-ok))
+         (fx= (val-def x-alph-exif-vp8 0) -7)
+         (fx= (val-def x-alph-xmp-vp8 0) -7)
+         (fx= (val-def x-anim-a0-alph 0) -7)
+         (fx= (val-def x-anim-a0-vp8la 0) -7)
+         (fx= (val-def x-anim-a1-opaque-ok 0) (u8-vec-len x-anim-a1-opaque-ok))
+         ;; Valid VP8X still + policy flags
+         (fx= (val-def x-full-ok 0) (u8-vec-len x-full-ok))
+         (fx= (val-def x-full-ok 4) -3)
+         (fx= (val-def x-full-ok 16) -7)
+         ;; Valid VP8X anim + FLAG-FORBID-ANIMATION
+         (fx= (val-def x-anim-ok 0) (u8-vec-len x-anim-ok))
+         (fx= (val-def x-anim-ok 8) -7))))
+
+;; Test ANIM/ANMF/ALPH (-8), bomb caps (-9), chunk storm (-10), trailing (-11), encoder (-12).
+(def- test-errors-8-to-12 () -> bool
+  (let* (;; -8 ANIM/ANMF/ALPH errors
+         (anim-len (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)) (mk-chunk "ANIM" (u8-vec-make 4 0)))))
+         (anim-dup (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                  (mk-chunk "ANIM" (mk-anim-pay))
+                                  (mk-chunk "ANIM" (mk-anim-pay)))))
+         (anmf-short (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-chunk "ANMF" (u8-vec-make 12 0)))))
+         (anmf-rsv (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                  (mk-chunk "ANIM" (mk-anim-pay))
+                                  (mk-anmf 0 0 4 4 4 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-esc-x (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-anmf 2 0 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-esc-y (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-anmf 0 2 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-empty (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-anmf 0 0 4 4 0 nil))))
+         (anmf-dim-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 2 2 0)))))))
+         (alph-rsv (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                  (mk-chunk "ALPH" (u8-of (list 65 0)))
+                                  (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         (alph-comp2 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                    (mk-chunk "ALPH" (u8-of (list 2 0)))
+                                    (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         (alph-raw-bad (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                      (mk-chunk "ALPH" (u8-of (list 0 255 255)))
+                                      (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         ;; Empty compressed ALPH (comp == 1, sz == 1) -> -8
+         (alph-comp1-empty (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                          (mk-chunk "ALPH" (u8-of (list 1)))
+                                          (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+         ;; Known top-level FourCCs inside ANMF -> -8 regardless of FLAG-FORBID-UNKNOWN
+         (anmf-top-vp8x (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                       (mk-chunk "ANIM" (mk-anim-pay))
+                                       (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                                                (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-top-iccp (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                       (mk-chunk "ANIM" (mk-anim-pay))
+                                       (mk-anmf 0 0 4 4 0 (list (mk-chunk "ICCP" (u8-vec-make 4 0))
+                                                                (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-top-anim (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                       (mk-chunk "ANIM" (mk-anim-pay))
+                                       (mk-anmf 0 0 4 4 0 (list (mk-chunk "ANIM" (mk-anim-pay))
+                                                                (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-top-anmf (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                       (mk-chunk "ANIM" (mk-anim-pay))
+                                       (mk-anmf 0 0 4 4 0 (list (mk-chunk "ANMF" (u8-vec-make 16 0))
+                                                                (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-top-exif (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                       (mk-chunk "ANIM" (mk-anim-pay))
+                                       (mk-anmf 0 0 4 4 0 (list (mk-chunk "EXIF" (u8-vec-make 4 0))
+                                                                (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         (anmf-top-xmp (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-anmf 0 0 4 4 0 (list (mk-chunk "XMP " (u8-vec-make 4 0))
+                                                               (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         ;; Multi-frame valid animation for -9 / -10 tests (2 frames of 4x4 = 32 total pixels, 5 chunks)
+         (anim2 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                               (mk-chunk "ANIM" (mk-anim-pay))
+                               (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8 " (mk-vp8-pay 4 4))))
+                               (mk-anmf 0 0 4 4 1 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+         ;; -11 trailing bytes
+         (ok32 (webp/webp-encode-vp8l-1x1-into 1 2 3 255 (u8-vec-make 32 170) 0))
+         (trailing (u8-concat (list ok32 (u8-of (list 0 1 2)))))
+         ;; -12 & -1 encoder 0xAA canary checks
+         (c31 (u8-vec-make 31 170))
+         (e-small (webp/webp-encode-vp8l-1x1-into 1 2 3 4 (clone-u8 c31) 0))
+         (c40 (u8-vec-make 40 170))
+         (e-badarg (webp/webp-encode-vp8l-1x1-into 256 2 3 4 (clone-u8 c40) 0))
+         (e-wp7 (webp/webp-encode-vp8l-1x1-into 77 155 233 128 (clone-u8 c40) 7)))
+    (and (fx= (val-def anim-len 0) -8)
+         (fx= (val-def anim-dup 0) -8)
+         (fx= (val-def anmf-short 0) -8)
+         (fx= (val-def anmf-rsv 0) -8)
+         (fx= (val-def anmf-esc-x 0) -8)
+         (fx= (val-def anmf-esc-y 0) -8)
+         (fx= (val-def anmf-empty 0) -8)
+         (fx= (val-def anmf-dim-mis 0) -8)
+         (fx= (val-def alph-rsv 0) -8)
+         (fx= (val-def alph-comp2 0) -8)
+         (fx= (val-def alph-raw-bad 0) -8)
+         (fx= (val-def alph-comp1-empty 0) -8)
+         (fx= (val-def anmf-top-vp8x 0) -8)
+         (fx= (val-def anmf-top-iccp 0) -8)
+         (fx= (val-def anmf-top-anim 0) -8)
+         (fx= (val-def anmf-top-anmf 0) -8)
+         (fx= (val-def anmf-top-exif 0) -8)
+         (fx= (val-def anmf-top-xmp 0) -8)
+         ;; -9 bomb caps (dim, canvas pixels, max-frames, max-total-pixels)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 3 256 4 256 64) -9)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 15 4 256 64) -9)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 1 256 64) -9)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 31 64) -9)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 4 16 2 32 6) (u8-vec-len anim2))
+         ;; -10 chunk-count storm (anim2 has 6 chunks: VP8X + ANIM + ANMF + VP8 + ANMF + VP8L)
+         (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 5) -10)
+         (fx= (webp/webp-validate ok32 0 32 0 16 256 4 256 0) -10)
+         ;; -11 trailing bytes
+         (fx= (val-def trailing 0) -11)
+         (fx= (val-def trailing 1) 32)
+         ;; -12 / -1 encoder canaries
+         (fx= (webp/webp-encode-vp8l-1x1-size) 32)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 31 0) -12)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 38 7) -12)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 39 7) 32)
+         (fx= (webp/webp-encode-vp8l-1x1-check -1 2 3 4 40 0) -1)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 256 40 0) -1)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 40 -1) -1)
+         (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 40 41) -1)
+         (u8-eq? e-small c31)
+         (u8-eq? e-badarg c40)
+         (fx= (u8-vec-ref e-wp7 0) 170) (fx= (u8-vec-ref e-wp7 6) 170)
+         (fx= (u8-vec-ref e-wp7 39) 170)
+         (fx= (webp/webp-validate e-wp7 7 39 0 16 256 4 256 16) 39))))
+
+;; Build a solid RGBA `img/Image` of size `w x h`.
+(def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((off (fx* i 4))
+           ((o0 !u8-vec) (u8-vec-set out off r))
+           ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g))
+           ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 2) b)))
+      (fill-rgba-loop (u8-vec-set o2 (fx+ off 3) a) (fx+ i 1) n r g b a))))
+
+(def- make-solid-img ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
+  (let* ((bs (fill-rgba-loop (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b a))
+         (ir (img/image-make w h 4 8 bs)))
+    (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
+
+;; Build a solid RGB8 (3-channel) `img/Image` of size `w x h` for `webp-encode-vp8`.
+(def- fill-rgb-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((off (fx* i 3))
+           ((o0 !u8-vec) (u8-vec-set out off r))
+           ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g)))
+      (fill-rgb-loop (u8-vec-set o1 (fx+ off 2) b) (fx+ i 1) n r g b))))
+
+(def- make-solid-rgb-img ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+  (let* ((bs (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* w h) r g b))
+         (ir (img/image-make w h 3 8 bs)))
+    (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-rgb-img failed"))))
+
+;; Verify decoded 1x1 `img/Image` matches exact `(r, g, b, a)`.
+(def- check-1x1-rgba ((dec (res/Result img/Image str)) (r i64) (g i64) (b i64) (a i64)) -> bool
+  (if (not (res/ok-p dec))
+    nil
+    (let* ((im (res/ok-val dec))
+           (bs (img/image-bytes im)))
+      (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
+           (fx= (u8-vec-ref bs 0) r) (fx= (u8-vec-ref bs 1) g)
+           (fx= (u8-vec-ref bs 2) b) (fx= (u8-vec-ref bs 3) a)))))
+
+;; Test real bidirectional interop with `lib/webp.aln`, `lib/webp_encode.aln`,
+;; `lib/webp_vp8_enc.aln`, and `lib/webp_anim_enc.aln`.
+(def- test-lib-webp-interop () -> bool
+  (let* ((im1 (make-solid-img 8 6 24 180 96 255))
+         (im2 (make-solid-img 8 6 210 40 160 200))
+         ;; Direction A1: lib/webp_encode.aln (VP8L lossless) -> webp_checked
+         (r-ll (webp_enc/encode im1 t (ic/codec-default-limits)))
+         (b-ll (if (res/ok-p r-ll) (u8-from-str (res/ok-val r-ll)) (u8-vec-make 0 0)))
+         ((m-ll !i64-vec) (webp/webp-validate-into b-ll 0 (u8-vec-len b-ll) 0 64 4096 8 4096 64 (webp/webp-meta-new)))
+         (rc-ll (webp/webp-meta-rc m-ll)) (k-ll (i64-vec-ref m-ll 1))
+         (w-ll (i64-vec-ref m-ll 2)) (h-ll (i64-vec-ref m-ll 3))
+         ;; Direction A2: lib/webp_vp8_enc.aln (VP8 lossy) -> webp_checked
+         (im-rgb (make-solid-rgb-img 8 6 24 180 96))
+         (r-v8 (webp_vp8/webp-encode-vp8 im-rgb 75))
+         (b-v8 (if (res/ok-p r-v8) (u8-from-str (res/ok-val r-v8)) (u8-vec-make 0 0)))
+         ((m-v8 !i64-vec) (webp/webp-validate-into b-v8 0 (u8-vec-len b-v8) 0 64 4096 8 4096 64 m-ll))
+         (rc-v8 (webp/webp-meta-rc m-v8)) (k-v8 (i64-vec-ref m-v8 1))
+         (w-v8 (i64-vec-ref m-v8 2)) (h-v8 (i64-vec-ref m-v8 3))
+         ;; Direction A3: lib/webp_anim_enc.aln (2-frame VP8X/ANIM/ANMF) -> webp_checked
+         (f1 (webp_anim/anim-frame-spec im1 0 0 100 nil nil nil 75))
+         (f2 (webp_anim/anim-frame-spec im2 0 0 120 t nil nil 75))
+         (r-an (webp_anim/webp-encode-anim (list f1 f2) (webp_anim/webp-anim-enc-default-opts 8 6)))
+         (b-an (if (res/ok-p r-an) (u8-from-str (res/ok-val r-an)) (u8-vec-make 0 0)))
+         ((m-an !i64-vec) (webp/webp-validate-into b-an 0 (u8-vec-len b-an) 0 64 4096 8 4096 64 m-v8))
+         (rc-an (webp/webp-meta-rc m-an)) (k-an (i64-vec-ref m-an 1))
+         (w-an (i64-vec-ref m-an 2)) (h-an (i64-vec-ref m-an 3)) (fc-an (i64-vec-ref m-an 4))
+         ;; Direction B1: webp_checked opaque 1x1 VP8L at wp=7 -> lib/webp.aln & lib/webp_lossless.aln
+         (e1 (webp/webp-encode-vp8l-1x1-into 77 155 233 255 (u8-vec-make 45 170) 7))
+         (s1 (u8-slice-to-str e1 7 32))
+         (d1a (webp_ref/webp-decode s1))
+         (d1b (webp_ll/webp-lossless-decode s1))
+         ;; Direction B2: webp_checked translucent 1x1 VP8L at wp=5 -> lib/webp.aln & lib/webp_lossless.aln
+         (e2 (webp/webp-encode-vp8l-1x1-into 19 137 241 128 (u8-vec-make 40 170) 5))
+         (s2 (u8-slice-to-str e2 5 32))
+         (d2a (webp_ref/webp-decode s2))
+         (d2b (webp_ll/webp-lossless-decode s2)))
+    (and (res/ok-p r-ll) (fx= rc-ll (u8-vec-len b-ll)) (fx= k-ll 2) (fx= w-ll 8) (fx= h-ll 6)
+         (res/ok-p r-v8) (fx= rc-v8 (u8-vec-len b-v8)) (fx= k-v8 1) (fx= w-v8 8) (fx= h-v8 6)
+         (res/ok-p r-an) (fx= rc-an (u8-vec-len b-an)) (fx= k-an 4) (fx= w-an 8) (fx= h-an 6) (fx= fc-an 2)
+         (check-1x1-rgba d1a 77 155 233 255)
+         (check-1x1-rgba d1b 77 155 233 255)
+         (check-1x1-rgba d2a 19 137 241 128)
+         (check-1x1-rgba d2b 19 137 241 128))))
+
+;; Spin zero-alloc encode-vp8l-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (webp/webp-encode-vp8l-1x1-into (fxand i 255) 128 64 200 buf 0))
+           ((m1 !i64-vec) (webp/webp-validate-into b1 0 32 0 16 256 4 256 16 meta)))
+      (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
+(def- test-meta-reuse () -> bool
+  (let* ((ok32 (webp/webp-encode-vp8l-1x1-into 12 34 56 128 (u8-vec-make 32 170) 0))
+         ((m0 !i64-vec) (webp/webp-validate-into ok32 0 32 0 16 256 4 256 16 (webp/webp-meta-new)))
+         (rc0 (webp/webp-meta-rc m0)) (k0 (i64-vec-ref m0 1)) (w0 (i64-vec-ref m0 2))
+         (h0 (i64-vec-ref m0 3)) (f0 (i64-vec-ref m0 4)) (c0 (i64-vec-ref m0 5))
+         (px0 (i64-vec-ref m0 6)) (a0 (i64-vec-ref m0 7)) (re0 (i64-vec-ref m0 8)) (fs0 (i64-vec-ref m0 9))
+         ;; Error overwrites all 10 slots cleanly
+         ((m1 !i64-vec) (webp/webp-validate-into (u8-from-str "not-webp") 0 8 0 16 256 4 256 16 m0))
+         (rc1 (webp/webp-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
+         ;; 500-iteration zero-alloc spin
+         ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 32 170) m1))
+         (rc2 (webp/webp-meta-rc m2)))
+    (and (fx= rc0 32) (fx= k0 2) (fx= w0 1) (fx= h0 1) (fx= f0 1)
+         (fx= c0 1) (fx= px0 1) (fx= a0 1) (fx= re0 32) (fx= fs0 0)
+         (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
+         (fx= rc2 32)
+         (webp/webp-valid? ok32 0 32 0 16 256 4 256 16)
+         (not (webp/webp-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 16)))))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* (((buf !u8-vec) (u8-vec-make 32 170))
+         ((meta !i64-vec) (webp/webp-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
+    (webp/webp-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-errors-1-to-5)) (error "webp_checked_test: errors -1..-5 failed"))
+    ((not (test-errors-6-and-7)) (error "webp_checked_test: errors -6..-7 failed"))
+    ((not (test-errors-8-to-12)) (error "webp_checked_test: errors -8..-12 failed"))
+    ((not (test-lib-webp-interop)) (error "webp_checked_test: lib/webp.aln bidirectional interop failed"))
+    ((not (test-meta-reuse)) (error "webp_checked_test: meta reuse failed"))
+    (t "WEBP_CHECKED_OK ALL_TESTS_PASSED")))

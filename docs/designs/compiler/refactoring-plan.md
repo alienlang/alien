@@ -85,7 +85,7 @@ Enforced by `AGENTS.md` and a fast (~50 ms) pure-Alien static check (`xat-phase0
 ## 3. Splitting Architecture & Repo-Wide Invariants
 
 ### 3.1 Core Compiler (`src/xa_*.aln`)
-- **Single Make-3.81-safe declaration + zero-drift parity check**: `Makefile` keeps a single-line `COMPILER_MODULES := $(addprefix src/xa_,...)` (100% GNU Make 3.81 compatible for macOS and compatible with `tests/tooling_harness_check.aln` and `tests/air_m6_features_test.aln`). Phase 0 adds `xat-phase0-modlist-sync` asserting exact ordered parity between `Makefile` `COMPILER_MODULES`, `xat-compiler-modules`, `tools/xa_cli.aln` (`xac-compiler-modules`, followed into `tools/alien_cli/` after R2), `tools/xa_run_tests.aln` (`xrt-compiler-modules`), `tests/run_air_m5b_selftest.aln`, and `tests/run_alien_s_num_selftest.aln` (replacing hardcoded `"48-module"` literals with dynamic counts). `--assemble <dir>` and `--help` remain disk-free outside repo roots.
+- **Single Make-3.81-safe declaration + zero-drift parity check**: `Makefile` keeps a single-line `COMPILER_MODULES := $(addprefix src/xa_,...)` (100% GNU Make 3.81 compatible for macOS and compatible with `tests/tooling/tooling_harness_check.aln` and `tests/air/air_m6_features_test.aln`). Phase 0 adds `xat-phase0-modlist-sync` asserting exact ordered parity between `Makefile` `COMPILER_MODULES`, `xat-compiler-modules`, `tools/xa_cli.aln` (`xac-compiler-modules`, followed into `tools/alien_cli/` after R2), `tools/xa_run_tests.aln` (`xrt-compiler-modules`), `tests/air/run_air_m5b_selftest.aln`, and `tests/alien_s/run_alien_s_num_selftest.aln` (replacing hardcoded `"48-module"` literals with dynamic counts). `--assemble <dir>` and `--help` remain disk-free outside repo roots.
 - **`alien-compiler-fast` (`def-` visibility) rule**: `Makefile` builds `build/alien-compiler-fast` by compiling each file in `COMPILER_MODULES` as an independent `.xao` unit via `alien-link --manifest` (where `def-` is unit-private and not exported in XAO1). Therefore every `src/` split MUST either:
   1. Keep every `def-` helper in the same shard as all its callers (preserving both `make compiler-fast` and 0-byte ELF diff on contiguous-slice splits), OR
   2. Explicitly promote cross-shard helpers from `def-` to `def` (annotated as a visibility change in the commit message, dropping the 0-byte ELF diff claim for that commit while keeping full behavioral + fixed-point parity).
@@ -116,10 +116,10 @@ Enforced by `AGENTS.md` and a fast (~50 ms) pure-Alien static check (`xat-phase0
 ### 3.4 Complete Inventory of Direct Source-Path Callers & Benchmark Corpus
 Every direct file-path reader/compiler in `tests/`, `tools/`, and `bench/` MUST be migrated in the **same commit** as the split that touches its target file (never silently downgraded to `[SKIP]`):
 
-- **`tests/tooling_harness_check.aln` (`tr-build`, `tr-derived`):**
+- **`tests/tooling/tooling_harness_check.aln` (`tr-build`, `tr-derived`):**
   - **Hardcoded Targets:** Single-line `COMPILER_MODULES`, `RENDER_MODULES`, 13 `tools/$f.aln`
   - **Required Action & Wave:** **R0**: parse/stub all `*_MODULES` variables generically from `Makefile`; verify clean parallel Make 3.81 plan.
-- **`tests/air_m6_features_test.aln:654`:**
+- **`tests/air/air_m6_features_test.aln:654`:**
   - **Hardcoded Targets:** Single-line `COMPILER_MODULES`
   - **Required Action & Wave:** **R0**: keep single-line `Makefile` format & verify test green.
 - **`tools/xa_run_tests.aln:876,944,978,1132,1662`:**
@@ -143,16 +143,16 @@ Every direct file-path reader/compiler in `tests/`, `tools/`, and `bench/` MUST 
 - **[`macos_host_test.aln`](../../../tests/multi_target/macos_host_test.aln) & `Makefile`:**
   - **Hardcoded Targets:** `tools/eval/` and the CLI, runner, and formatter prelude shards
   - **Required Action & Wave:** **R1b / R2**: point the evaluator compile at `build/xa_eval_all.aln` and keep [`mh-eval-shards`](../../../tests/multi_target/macos_host_test.aln#L158) in `EVAL_MODULES` order for Make-free runs. Prelude checks read the shards that define `*-sh-portable-fns`.
-- **`tests/run_air_m4b_jit_selftest.aln:678` (`Makefile:602`), `tests/run_alien_s_num_selftest.aln:245,280` (`tools/xa_run_tests.aln:1763`), `tests/multi_target/elf_stream_and_acr_android_r16_test.aln:200,216,244,249`:**
+- **`tests/air/run_air_m4b_jit_selftest.aln:678` (`Makefile:602`), `tests/alien_s/run_alien_s_num_selftest.aln:245,280` (`tools/xa_run_tests.aln:1763`), `tests/multi_target/elf_stream_and_acr_android_r16_test.aln:200,216,244,249`:**
   - **Hardcoded Targets:** `tools/xa_cli.aln` (both CLI object builds at lines 244 & 249), `src/xa_ir_asm.aln` (full assembler read at lines 200 & 216)
   - **Required Action & Wave:** **R2 / R4**: add `build/xa_cli_all.aln` prereq to `air-m4b-jit-selftest` in `Makefile`, wire `tools/xa_run_tests.aln:1763` to ensure `build/xa_cli_all.aln` (plus Make-free in-process assembly fallback via `lib/testkit.aln` for direct script callers), migrate **both** CLI object builds (`:244` & `:249`) in `elf_stream_and_acr_android_r16_test.aln` to `build/xa_cli_all.aln`; in R4 keep `src/xa_ir_asm.aln` as shard 1 AND update `:200,216` to concatenate all `src/xa_ir_asm*.aln` shards.
 - **`tools/xa_self_test.aln:12607` (Phase 19):**
   - **Hardcoded Targets:** `src/xa_comp_mac.aln` (`xa-builtin-info-a`, `xa-builtin-arity-range`)
   - **Required Action & Wave:** **R4**: update Phase 19 in the same commit as the `xa_comp_mac` split to read all ordered `src/xa_comp_mac*.aln` shards (or assembled `src/xa_compiler_all.aln`) and verify Phase 19 passes.
-- **`tests/ml/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln`:**
+- **`tests/ml/recsys/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln`:**
   - **Hardcoded Targets:** `recsys_serve.aln`, `tensor.aln`, `sql.aln`
   - **Required Action & Wave:** **R3a**: widen `!dyn` / render / grep checks to cover all internal sub-modules of split libraries.
-- **`tests/multi_target/win64_coff_test.aln:153-154` & `tests/run_air_m5b_selftest.aln:825`:**
+- **`tests/multi_target/win64_coff_test.aln:153-154` & `tests/air/run_air_m5b_selftest.aln:825`:**
   - **Hardcoded Targets:** `src/xa_air_rt_pal.aln` (`rt_pal_madvise`), `src/xa_air_rt_w2_sb.aln` (AArch64 seccomp constants)
   - **Required Action & Wave:** **R5**: update both callers in the same commit to read the owning shard(s) or assembled source, and run `win64_coff_test.aln` explicitly in the R5 gate.
 
@@ -160,7 +160,7 @@ Every direct file-path reader/compiler in `tests/`, `tools/`, and `bench/` MUST 
 
 - **R0:**
   - **Scope:** **Guardrails, Linter & Multi-Shard Infra** (0 file moves)
-  - **Files:** `AGENTS.md`, `docs/designs/compiler/refactoring-plan.md`, `tools/size_ratchet.sexp`, `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`, `tools/scripts/{render-src,sync-doc-links,split-file}.aln`, `tests/tooling_harness_check.aln`
+  - **Files:** `AGENTS.md`, `docs/designs/compiler/refactoring-plan.md`, `tools/size_ratchet.sexp`, `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`, `tools/scripts/{render-src,sync-doc-links,split-file}.aln`, `tests/tooling/tooling_harness_check.aln`
   - **Primary Active Peer Overlap:** Low (0 file moves; +100/+10 transition grace protects active PRs)
   - **Exit Gate:** Phase 0 size-lint + modlist-sync + negative unit tests PASS; `tooling_harness_check` PASS
 - **R1a:**

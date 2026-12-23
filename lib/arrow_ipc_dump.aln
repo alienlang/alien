@@ -1,7 +1,7 @@
 ;;; arrow_ipc_dump: canonical text rendering of Arrow schemas and record batches for differential testing.
 ;;; Floats print as their exact IEEE bits, integers in exact decimal (UINT64 and INT64 extremes included),
 ;;; byte strings and names in hex, decimals as unscaled integers, nested values in brackets and dictionary-encoded
-;;; entries as their dictionary values. tests/arrow_ipc_oracle_test.aln prints the same text from PyArrow.
+;;; entries as their dictionary values. tests/stdlib/formats/arrow_ipc_oracle_test.aln prints the same text from PyArrow.
 ;;; Meant for test-sized data: a dump must fit the runtime's 64 MiB string limit.
 (module arrow_ipc_dump
   (import arrow_ipc_meta :as m)

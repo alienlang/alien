@@ -1190,17 +1190,17 @@
   (let* ((cc (cfg-compiler cfg))
          (ffi-env (list (cons "ALIEN_BIN" cc) (cons "ALIEN_ML_RT_LIBDIR" (cfg-rtlib cfg)))))
     (assert! (sh/exec-p cc) (cat "missing executable compiler for recsys_layers purity test: " cc))
-    (run-ml-test 60 nil cc "tests/ml/m14_recsys_layers_test.aln" t "main"
+    (run-ml-test 60 nil cc "tests/ml/recsys/m14_recsys_layers_test.aln" t "main"
                  "M14_RECSYS_LAYERS_OK" "pure recsys_layers (--caps none)")
-    (run-ml-test 60 nil cc "tests/ml/m15_quant_ptq_test.aln" t "main"
+    (run-ml-test 60 nil cc "tests/ml/cpu/m15_quant_ptq_test.aln" t "main"
                  "M15_QUANT_PTQ_OK" "pure quant_ptq (--caps none)")
-    (run-ml-test 60 nil cc "tests/ml/m15_dmp_shard_test.aln" t "main"
+    (run-ml-test 60 nil cc "tests/ml/core/m15_dmp_shard_test.aln" t "main"
                  "M15_DMP_SHARD_OK" "pure dmp_shard (--caps none)")
-    (run-ml-test 300 ffi-env cc "tests/ml/m16_swish_ln_ffi_test.aln" nil "xa-cli-main"
+    (run-ml-test 300 ffi-env cc "tests/ml/ffi/m16_swish_ln_ffi_test.aln" nil "xa-cli-main"
                  "M16_SWISH_LN_FFI_OK" "swish_ln + fp8 quant FFI (CPU + Mock CUDA/capture + Alien driver)")
-    (run-ml-test 300 ffi-env cc "tests/ml/m17_sm90a_wgmma_ffi_test.aln" nil "xa-cli-main"
+    (run-ml-test 300 ffi-env cc "tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln" nil "xa-cli-main"
                  "M17_SM90A_WGMMA_FFI_OK" "sm90a wgmma jagged attn + grouped gemm FFI (CPU + Mock CUDA/capture + Alien driver)")
-    (run-ml-test 300 ffi-env cc "tests/ml/m18_fp8_lt_ffi_test.aln" nil "xa-cli-main"
+    (run-ml-test 300 ffi-env cc "tests/ml/ffi/m18_fp8_lt_ffi_test.aln" nil "xa-cli-main"
                  "M18_FP8_LT_FFI_OK" "cublaslt fp8 gemm FFI (CPU + Mock CUDA/cuBLASLt/capture + Alien driver)")
     t))
 

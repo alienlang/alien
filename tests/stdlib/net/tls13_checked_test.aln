@@ -1,0 +1,227 @@
+;;; tests/stdlib/net/tls13_checked_test.aln -- Pure RFC 8446 conformance, context-aware extension enforcement,
+;;; reusable zero-alloc scratch API, 1000-entry Certificate, canonical encoder roundtrip, and
+;;; Wasm32 O(1)-stack test suite for lib/tls13_checked.aln (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import tls13_checked :as t13)
+
+(def- u8-from-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-from-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+(def- u8-from-list ((xs (list i64))) -> u8-vec
+  (u8-from-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+(def- make-rec ((ct i64) (vhi i64) (vlo i64) (plen i64) (b0 i64)) -> u8-vec
+  (let* (((v !u8-vec) (u8-vec-make (fx+ 5 plen) 0))
+         ((v !u8-vec) (u8-vec-set v 0 ct)) ((v !u8-vec) (u8-vec-set v 1 vhi))
+         ((v !u8-vec) (u8-vec-set v 2 vlo)) ((v !u8-vec) (u8-vec-set v 3 (fx/ plen 256)))
+         ((v !u8-vec) (u8-vec-set v 4 (fxmod plen 256))))
+    (if (fx> plen 0) (u8-vec-set v 5 b0) v)))
+
+(def- make-rec-stream ((v !u8-vec) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt)
+    v
+    (let* ((p (fx* i 6))
+           ((v !u8-vec) (u8-vec-set v p 20)) ((v !u8-vec) (u8-vec-set v (fx+ p 1) 3))
+           ((v !u8-vec) (u8-vec-set v (fx+ p 2) 3)) ((v !u8-vec) (u8-vec-set v (fx+ p 4) 1))
+           ((v !u8-vec) (u8-vec-set v (fx+ p 5) 1)))
+      (make-rec-stream v (fx+ i 1) cnt))))
+
+;; Build a valid 1000-entry Certificate message (each entry: 1B cert + 1 custom ext 0xBEEF, 10B/entry).
+(def- fill-cert-entries ((v !u8-vec) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt)
+    v
+    (let* ((p (fx+ 8 (fx* i 10)))
+           ((v !u8-vec) (u8-vec-set v (fx+ p 2) 1)) ((v !u8-vec) (u8-vec-set v (fx+ p 3) 99))
+           ((v !u8-vec) (u8-vec-set v (fx+ p 5) 4)) ((v !u8-vec) (u8-vec-set v (fx+ p 6) 190))
+           ((v !u8-vec) (u8-vec-set v (fx+ p 7) 239)))
+      (fill-cert-entries v (fx+ i 1) cnt))))
+
+(def- make-cert-n ((cnt i64)) -> u8-vec
+  (let* ((llen (fx* cnt 10)) (blen (fx+ 4 llen))
+         ((v !u8-vec) (u8-vec-make (fx+ 4 blen) 0))
+         ((v !u8-vec) (u8-vec-set v 0 11))
+         ((v !u8-vec) (u8-vec-set v 2 (fx/ blen 256))) ((v !u8-vec) (u8-vec-set v 3 (fxmod blen 256)))
+         ((v !u8-vec) (u8-vec-set v 6 (fx/ llen 256))) ((v !u8-vec) (u8-vec-set v 7 (fxmod llen 256))))
+    (fill-cert-entries v 0 cnt)))
+
+(def- write-bytes ((v !u8-vec) (pos i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) v (write-bytes (u8-vec-set v pos (car xs)) (fx+ pos 1) (cdr xs))))
+
+;; Test 1: RFC 8446 Section 5.1/5.2 records (0x0301..0x0303 HS compat, exact -2/-3/-4/-5 codes, bounds).
+(def- test-records () -> bool
+  (let* ((ccs-ok (u8-from-list (list 20 3 3 0 1 1))) (ccs-bad (u8-from-list (list 20 3 3 0 1 2)))
+         (ccs-v31 (u8-from-list (list 20 3 1 0 1 1))) (ccs-len2 (u8-from-list (list 20 3 3 0 2 1 1)))
+         (al-ok (u8-from-list (list 21 3 3 0 2 2 40))) (al-bad (u8-from-list (list 21 3 3 0 2 3 40)))
+         (al-len1 (u8-from-list (list 21 3 3 0 1 2)))
+         (hs-v31-frag (u8-from-list (list 22 3 1 0 1 1 22 3 1 0 1 9 22 3 2 0 1 2)))
+         (hs-v30 (u8-from-list (list 22 3 0 0 1 1))) (hs-v34 (u8-from-list (list 22 3 4 0 1 1)))
+         (hs-16384 (make-rec 22 3 3 16384 1)) (hs-16385 (make-rec 22 3 3 16385 1))
+         (hs-zero (make-rec 22 3 3 0 0)) (ad-16640 (make-rec 23 3 3 16640 7))
+         (ad-16641 (make-rec 23 3 3 16641 7)) (ad-v31 (u8-from-list (list 23 3 1 0 1 7)))
+         (bad-ct (u8-from-list (list 24 3 3 0 1 1)))
+         (stream-ok (u8-from-list (list 22 3 1 0 1 1 20 3 3 0 1 1 23 3 3 0 2 9 8)))
+         (deep (make-rec-stream (u8-vec-make 3072 0) 0 512)))
+    (and (t13/tls13-valid-records? ccs-ok 0 6) (fx= (t13/tls13-validate-record ccs-bad 0 6) -5)
+         (fx= (t13/tls13-validate-record ccs-v31 0 6) -3) (fx= (t13/tls13-validate-record ccs-len2 0 7) -4)
+         (t13/tls13-valid-records? al-ok 0 7) (fx= (t13/tls13-validate-record al-bad 0 7) -5)
+         (fx= (t13/tls13-validate-record al-len1 0 6) -4) (t13/tls13-valid-records? hs-v31-frag 0 18)
+         (fx= (t13/tls13-validate-record hs-v30 0 6) -3) (fx= (t13/tls13-validate-record hs-v34 0 6) -3)
+         (t13/tls13-valid-records? hs-16384 0 16389) (fx= (t13/tls13-validate-record hs-16385 0 16390) -4)
+         (fx= (t13/tls13-validate-record hs-zero 0 5) -4) (t13/tls13-valid-records? ad-16640 0 16645)
+         (fx= (t13/tls13-validate-record ad-16641 0 16646) -4) (fx= (t13/tls13-validate-record ad-v31 0 6) -3)
+         (fx= (t13/tls13-validate-record bad-ct 0 6) -2) (t13/tls13-valid-records? stream-ok 0 19)
+         (t13/tls13-valid-records? deep 0 3072) (not (t13/tls13-valid-records? ccs-ok -1 6))
+         (not (t13/tls13-valid-records? ccs-ok -2 1)) (not (t13/tls13-valid-records? ccs-ok 0 0))
+         (not (t13/tls13-valid-records? ccs-ok 0 7)))))
+
+;; Test 2: RFC 8446 Section 4.2 Table 1 ext-ctx policy, SNI/ALPN/SV/KS/PSK framing, OOB guard & bitset reuse.
+(def- test-extensions () -> bool
+  (let* ((sni-ok (u8-from-list (list 0 7 0 0 4 97 46 99 111))) (sni-dot (u8-from-list (list 0 7 0 0 4 97 46 99 46)))
+         (sni-two (u8-from-list (list 0 10 0 0 2 97 98 0 0 2 99 100))) (sni-spc (u8-from-list (list 0 7 0 0 4 97 32 99 111)))
+         (sni-nt1 (u8-from-list (list 0 7 1 0 4 97 46 99 111))) (sig-ok (u8-from-list (list 0 2 4 3)))
+         (sig-odd (u8-from-list (list 0 3 4 3 1))) (alpn-1 (u8-from-list (list 0 3 2 104 50)))
+         (alpn-2 (u8-from-list (list 0 6 2 104 50 2 104 51))) (sv-ch-ok (u8-from-list (list 4 3 3 3 4)))
+         (sv-ch-no13 (u8-from-list (list 2 3 3))) (sv-sh-ok (u8-from-list (list 3 4))) (sv-sh-bad (u8-from-list (list 3 3)))
+         (ks-ch-ok (u8-from-list (list 0 10 0 29 0 1 42 0 23 0 1 43))) (ks-ch-dup (u8-from-list (list 0 10 0 29 0 1 42 0 29 0 1 43)))
+         (ks-sh-ok (u8-from-list (list 0 29 0 1 42))) (ks-hrr (u8-from-list (list 0 29)))
+         (psk-ch-ok (write-bytes (u8-vec-make 44 0) 0 (list 0 7 0 1 65 0 0 0 1 0 33 32)))
+         (psk-ch-shortb (write-bytes (u8-vec-make 44 0) 0 (list 0 7 0 1 65 0 0 0 1 0 33 31)))
+         (psk-ch-mis (write-bytes (u8-vec-make 51 0) 0 (list 0 14 0 1 65 0 0 0 1 0 1 66 0 0 0 2 0 33 32)))
+         (psk-ch-noid (write-bytes (u8-vec-make 37 0) 0 (list 0 0 0 33 32)))
+         (ch-psk-ok (write-bytes (u8-vec-make 55 0) 0 (list 0 43 0 3 2 3 4 0 41 0 44 0 7 0 1 65 0 0 0 1 0 33 32)))
+         (ch-psk-mid (u8-from-list (list 0 41 0 0 0 43 0 3 2 3 4))) (ch-no-sv (u8-from-list (list 0 13 0 4 0 2 4 3)))
+         (ee-sv (u8-from-list (list 0 43 0 2 3 4))) (ee-sni-empty (u8-from-list (list 0 0 0 0)))
+         (hi-ext (u8-from-list (list 255 255 0 0 0 59 0 0 0 60 0 0))) (hi-dup (u8-from-list (list 255 255 0 0 255 255 0 0)))
+         ((s0 !i64-vec) (t13/tls13-seen-make))
+         ((s1 !i64-vec) (t13/tls13-seen-set (t13/tls13-seen-set s0 0) 65535))
+         (has-ok (and (t13/tls13-seen-has? s1 0) (t13/tls13-seen-has? s1 65535) (not (t13/tls13-seen-has? s1 1))
+                      (t13/tls13-seen-has? s1 -1) (t13/tls13-seen-has? s1 65536)))
+         ((s2 !i64-vec) (t13/tls13-seen-clear s1))
+         ((s3 !i64-vec) (t13/tls13-validate-extensions-into hi-ext 0 12 4 s2)) (rc3 (t13/tls13-seen-rc s3))
+         ((s4 !i64-vec) (t13/tls13-validate-extensions-into hi-ext 0 12 4 s3)) (rc4 (t13/tls13-seen-rc s4)))
+    (and has-ok (fx= rc3 12) (fx= rc4 12)
+         (t13/tls13-validate-ext-body sni-ok 0 0 9 1) (not (t13/tls13-validate-ext-body sni-dot 0 0 9 1))
+         (not (t13/tls13-validate-ext-body sni-two 0 0 12 1)) (not (t13/tls13-validate-ext-body sni-spc 0 0 9 1))
+         (not (t13/tls13-validate-ext-body sni-nt1 0 0 9 1)) (not (t13/tls13-validate-ext-body sni-ok 0 0 0 2))
+         (t13/tls13-validate-ext-body sig-ok 13 0 4 1) (not (t13/tls13-validate-ext-body sig-odd 13 0 5 1))
+         (not (t13/tls13-validate-ext-body sig-ok 13 0 4 4)) (t13/tls13-validate-ext-body alpn-2 16 0 8 1)
+         (t13/tls13-validate-ext-body alpn-1 16 0 5 4) (not (t13/tls13-validate-ext-body alpn-2 16 0 8 4))
+         (not (t13/tls13-validate-ext-body alpn-1 16 0 5 2)) (t13/tls13-validate-ext-body sv-ch-ok 43 0 5 1)
+         (not (t13/tls13-validate-ext-body sv-ch-no13 43 0 3 1)) (t13/tls13-validate-ext-body sv-sh-ok 43 0 2 2)
+         (not (t13/tls13-validate-ext-body sv-sh-bad 43 0 2 2)) (not (t13/tls13-validate-ext-body sv-sh-ok 43 0 2 4))
+         (t13/tls13-validate-ext-body ks-ch-ok 51 0 12 1) (not (t13/tls13-validate-ext-body ks-ch-dup 51 0 12 1))
+         (t13/tls13-validate-ext-body ks-sh-ok 51 0 5 2) (not (t13/tls13-validate-ext-body ks-hrr 51 0 2 2))
+         (t13/tls13-validate-ext-body ks-hrr 51 0 2 3) (not (t13/tls13-validate-ext-body ks-sh-ok 51 0 5 3))
+         (t13/tls13-validate-ext-body psk-ch-ok 41 0 44 1) (t13/tls13-validate-ext-body ks-hrr 41 0 2 2)
+         (not (t13/tls13-validate-ext-body ks-hrr 41 0 0 2)) (not (t13/tls13-validate-ext-body ks-hrr 41 0 1 2))
+         (not (t13/tls13-validate-ext-body sig-ok 41 0 3 2)) (not (t13/tls13-validate-ext-body psk-ch-ok 41 0 0 1))
+         (not (t13/tls13-validate-ext-body psk-ch-noid 41 0 37 1)) (not (t13/tls13-validate-ext-body psk-ch-mis 41 0 51 1))
+         (not (t13/tls13-validate-ext-body psk-ch-shortb 41 0 44 1))
+         (not (t13/tls13-validate-ext-body sni-ok 45 0 0 4)) (not (t13/tls13-validate-ext-body sni-ok 44 0 0 4))
+         (not (t13/tls13-validate-ext-body sni-ok 10 0 0 5)) (not (t13/tls13-validate-ext-body sni-ok 42 0 0 6))
+         (not (t13/tls13-validate-ext-body sni-ok 42 0 0 2)) (not (t13/tls13-ext-allowed-in-ctx? 48 1))
+         (t13/tls13-ext-allowed-in-ctx? 48879 4) (not (t13/tls13-validate-ext-body sni-ok 0 -1 9 1))
+         (not (t13/tls13-validate-ext-body sni-ok 0 0 10 1)) (not (t13/tls13-validate-ext-body sni-ok 99 0 0 0))
+         (not (t13/tls13-validate-ext-body sni-ok 99 0 0 7)) (fx= (t13/tls13-validate-extensions ch-psk-ok 0 55 1) 55)
+         (fx= (t13/tls13-validate-extensions ch-psk-mid 0 11 1) -7) (fx= (t13/tls13-validate-extensions ch-no-sv 0 8 1) -7)
+         (fx= (t13/tls13-validate-extensions ee-sv 0 6 4) -7) (fx= (t13/tls13-validate-extensions ee-sni-empty 0 4 4) 4)
+         (fx= (t13/tls13-validate-extensions hi-dup 0 8 4) -6))))
+
+(def- make-ch ((ver-lo i64) (cm i64) (sv-lo i64)) -> u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 65 0))
+         ((v !u8-vec) (u8-vec-set v 0 1)) ((v !u8-vec) (u8-vec-set v 3 61))
+         ((v !u8-vec) (u8-vec-set v 4 3)) ((v !u8-vec) (u8-vec-set v 5 ver-lo))
+         ((v !u8-vec) (u8-vec-set v 40 2)) ((v !u8-vec) (u8-vec-set v 41 19))
+         ((v !u8-vec) (u8-vec-set v 42 1)) ((v !u8-vec) (u8-vec-set v 43 1))
+         ((v !u8-vec) (u8-vec-set v 44 cm)) ((v !u8-vec) (u8-vec-set v 46 18))
+         ((v !u8-vec) (u8-vec-set v 48 43)) ((v !u8-vec) (u8-vec-set v 50 3))
+         ((v !u8-vec) (u8-vec-set v 51 2)) ((v !u8-vec) (u8-vec-set v 52 3))
+         ((v !u8-vec) (u8-vec-set v 53 sv-lo)) ((v !u8-vec) (u8-vec-set v 55 51))
+         ((v !u8-vec) (u8-vec-set v 57 7)) ((v !u8-vec) (u8-vec-set v 59 5))
+         ((v !u8-vec) (u8-vec-set v 61 29)) ((v !u8-vec) (u8-vec-set v 63 1)))
+    (u8-vec-set v 64 42)))
+
+(def- make-sh-or-hrr ((hrr bool) (ks-hrr-form bool)) -> u8-vec
+  (let* ((elen (if ks-hrr-form 12 15)) (blen (fx+ 40 elen))
+         ((v !u8-vec) (u8-vec-make (fx+ 4 blen) 0))
+         ((v !u8-vec) (u8-vec-set v 0 2)) ((v !u8-vec) (u8-vec-set v 3 blen))
+         ((v !u8-vec) (u8-vec-set v 4 3)) ((v !u8-vec) (u8-vec-set v 5 3))
+         ((v !u8-vec) (if hrr
+                        (write-bytes v 6 (list 207 33 173 116 229 154 97 17 190 29 140 2 30 101 184 145
+                                               194 162 17 22 122 187 140 94 7 158 9 226 200 168 51 156))
+                        v))
+         ((v !u8-vec) (u8-vec-set v 43 elen)) ((v !u8-vec) (u8-vec-set v 45 43))
+         ((v !u8-vec) (u8-vec-set v 47 2)) ((v !u8-vec) (u8-vec-set v 48 3))
+         ((v !u8-vec) (u8-vec-set v 49 4)) ((v !u8-vec) (u8-vec-set v 51 51)))
+    (if ks-hrr-form
+      (write-bytes v 52 (list 0 2 0 29))
+      (write-bytes v 52 (list 0 5 0 29 0 1 42)))))
+
+;; Test 3: All 8 RFC 8446 handshakes, HRR, consecutive scratch reuse & 1000-entry Certificate.
+(def- test-handshakes () -> bool
+  (let* ((ch-ok (make-ch 3 0 4)) (ch-bad-cm (make-ch 3 1 4))
+         (ch-bad-ver (make-ch 1 0 4)) (ch-no13 (make-ch 3 0 3))
+         (sh-ok (make-sh-or-hrr nil nil)) (sh-hrr-ks (make-sh-or-hrr nil t))
+         (hrr-ok (make-sh-or-hrr t t)) (hrr-sh-ks (make-sh-or-hrr t nil))
+         (nst-ok (u8-from-list (list 4 0 0 16 0 9 58 128 1 2 3 4 1 9 0 2 65 66 0 0)))
+         (nst-bad-lt (u8-from-list (list 4 0 0 16 0 9 58 129 1 2 3 4 1 9 0 2 65 66 0 0)))
+         (ee-ok (u8-from-list (list 8 0 0 11 0 9 0 16 0 5 0 3 2 104 50)))
+         (ee-alpn2 (u8-from-list (list 8 0 0 14 0 12 0 16 0 8 0 6 2 104 50 2 104 51)))
+         (cert-1000 (make-cert-n 1000)) (cert-zero (u8-from-list (list 11 0 0 9 0 0 0 5 0 0 0 0 0)))
+         (cv-ok (u8-from-list (list 15 0 0 6 4 3 0 2 17 34)))
+         (fin32 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 36 7) 0 20) 1 0) 2 0) 3 32))
+         (fin48 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 52 7) 0 20) 1 0) 2 0) 3 48))
+         (fin64 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 68 7) 0 20) 1 0) 2 0) 3 64))
+         (ku0 (u8-from-list (list 24 0 0 1 0))) (ku2 (u8-from-list (list 24 0 0 1 2)))
+         (ku-len2 (u8-from-list (list 24 0 0 2 0 0))) (unk (u8-from-list (list 99 0 0 0)))
+         ((st0 !i64-vec) (t13/tls13-seen-make))
+         ((st1 !i64-vec) (t13/tls13-validate-handshake-into ch-ok 0 65 st0))
+         (rc1 (t13/tls13-seen-rc st1))
+         ((st2 !i64-vec) (t13/tls13-validate-handshake-into cert-1000 0 10008 st1))
+         (rc2 (t13/tls13-seen-rc st2))
+         ((st3 !i64-vec) (t13/tls13-validate-handshake-into ch-ok 0 65 st2))
+         (rc3 (t13/tls13-seen-rc st3))
+         ((st4 !i64-vec) (t13/tls13-validate-handshake-into hrr-ok 0 56 st3))
+         (rc4 (t13/tls13-seen-rc st4)))
+    (and (fx= rc1 65) (fx= rc2 10008) (fx= rc3 65) (fx= rc4 56)
+         (not (t13/tls13-valid-handshake? ch-bad-cm 0 65))
+         (not (t13/tls13-valid-handshake? ch-bad-ver 0 65))
+         (not (t13/tls13-valid-handshake? ch-no13 0 65))
+         (t13/tls13-valid-handshake? sh-ok 0 59) (not (t13/tls13-valid-handshake? sh-hrr-ks 0 56))
+         (t13/tls13-valid-handshake? hrr-ok 0 56) (not (t13/tls13-valid-handshake? hrr-sh-ks 0 59))
+         (t13/tls13-valid-handshake? nst-ok 0 20) (not (t13/tls13-valid-handshake? nst-bad-lt 0 20))
+         (t13/tls13-valid-handshake? ee-ok 0 15) (not (t13/tls13-valid-handshake? ee-alpn2 0 18))
+         (not (t13/tls13-valid-handshake? cert-zero 0 13)) (t13/tls13-valid-handshake? cv-ok 0 10)
+         (t13/tls13-valid-handshake? fin32 0 36) (t13/tls13-valid-handshake? fin48 0 52)
+         (not (t13/tls13-valid-handshake? fin64 0 68)) (t13/tls13-valid-handshake? ku0 0 5)
+         (fx= (t13/tls13-validate-handshake ku2 0 5) -5) (fx= (t13/tls13-validate-handshake ku-len2 0 6) -4)
+         (fx= (t13/tls13-validate-handshake unk 0 4) -2) (not (t13/tls13-valid-handshake? ku0 -2 1)))))
+
+;; Test 4: Canonical Result-returning encoders & validator roundtrips.
+(def- test-encoders () -> bool
+  (let* ((r-ok (t13/tls13-encode-record-hdr-checked 23 771 16640))
+         (r-v31 (t13/tls13-encode-record-hdr-checked 22 769 10))
+         (r-bad (t13/tls13-encode-record-hdr-checked 23 771 16641))
+         (h-ok (t13/tls13-encode-hs-hdr-checked 20 32))
+         (h-bad (t13/tls13-encode-hs-hdr-checked 99 32))
+         (ku-ok (t13/tls13-encode-key-update-checked 1))
+         (ku-bad (t13/tls13-encode-key-update-checked 2))
+         (sv-ok (t13/tls13-encode-supported-versions-sh-checked))
+         (alpn-ok (t13/tls13-encode-alpn-ext-checked (u8-from-list (list 104 50))))
+         (alpn-empty (t13/tls13-encode-alpn-ext-checked (u8-vec-make 0 0))))
+    (and (res/ok-p r-ok) (res/err-p r-v31) (res/err-p r-bad)
+         (res/ok-p h-ok) (res/err-p h-bad) (res/err-p ku-bad) (res/err-p alpn-empty)
+         (match ku-ok ((res/Ok b) (and (fx= (u8-vec-ref b 4) 1) (t13/tls13-valid-handshake? b 0 5))) ((res/Err _) nil))
+         (match sv-ok ((res/Ok b) (fx= (t13/tls13-validate-extensions b 0 6 2) 6)) ((res/Err _) nil))
+         (match alpn-ok ((res/Ok b) (fx= (t13/tls13-validate-extensions b 0 9 4) 9)) ((res/Err _) nil)))))
+
+(def main () -> str
+  (cond
+    ((not (test-records)) (error "tls13_checked_test: records failed"))
+    ((not (test-extensions)) (error "tls13_checked_test: extensions failed"))
+    ((not (test-handshakes)) (error "tls13_checked_test: handshakes failed"))
+    ((not (test-encoders)) (error "tls13_checked_test: encoders failed"))
+    (t "TLS13_CHECKED_OK ALL_TESTS_PASSED")))

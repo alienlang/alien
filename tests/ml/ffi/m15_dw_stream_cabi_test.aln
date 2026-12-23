@@ -1,0 +1,1210 @@
+;;; tests/ml/ffi/m15_dw_stream_cabi_test.aln
+;;; Pure-Alien FFI C-ABI verification suite for ALDW streaming dataloader (ext/ml/rt_dw_stream.h):
+;;;   - Exact scalar reference checks (rt_dw_dense_ref, rt_dw_hash_ref incl. rows==0, rt_dw_uhm_ref)
+;;;   - Independent LE ALDW wire-frame generator (RAW, RLE, 3-bit BITPACK, i32/i64 CSR offsets)
+;;;   - CPU 2-slot rotation, BUSY/AGAIN/stale/double-release/EOF lifecycle checks
+;;;   - File, fragmented-pipe (forked writer), repeat-mem, UNIX socketpair partial-header, and pipe O_NONBLOCK checks
+;;;   - All 13 corrupted wire frames, 6 RT_DW_LIMIT overflow config rejections, and minimal 124B frame
+;;;   - Custom source vtable callbacks (borrow/copy, rewind/EOF/IO/AGAIN, lifecycle counts)
+;;; Replaces ext/ml/test_rt_dw_stream.c with 100% parity.
+
+(import str :as s)
+(import ml.bin_codec :as bc)
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (ext/ml/rt_dw_stream.h + by-pointer ABI shim + POSIX)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-mkstemp "mkstemp" ((tmpl c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
+
+(extern-c c-dw-hash-ref "dw_shim_hash_ref" ((id u64) (seed u64) (rows u64)) -> u64)
+(extern-c c-dw-uhm-ref "dw_shim_uhm_ref" ((out c-ptr) (max-len u64) (ids c-ptr) (len u64)) -> void)
+(extern-c c-dw-start "dw_shim_start" ((st c-ptr)) -> i32)
+(extern-c c-dw-acquire "dw_shim_acquire"
+          ((st c-ptr) (stream i64) (slab-out c-ptr)) -> i32)
+(extern-c c-dw-release "dw_shim_release"
+          ((st c-ptr) (slab c-ptr)) -> i32)
+(extern-c c-dw-destroy "dw_shim_destroy" ((st c-ptr)) -> i32)
+
+(extern-c c-shim-dense-ref "dw_shim_dense_ref" ((xb u32) (mb u32) (ib u32)) -> i32)
+(extern-c c-shim-open-file "dw_shim_open_file" ((path c-str) (out-src c-ptr)) -> i32)
+(extern-c c-shim-open-fd "dw_shim_open_fd" ((fd i32) (out-src c-ptr)) -> i32)
+(extern-c c-shim-open-mem "dw_shim_open_mem" ((buf c-ptr) (n u64) (out-src c-ptr)) -> i32)
+(extern-c c-shim-close-src "dw_shim_close_src" ((src c-ptr)) -> void)
+(extern-c c-shim-create "dw_shim_stream_create" ((out-st c-ptr) (src c-ptr) (cfg c-ptr)) -> i32)
+(extern-c c-shim-fd-nonblock "dw_shim_fd_nonblock" ((fd i32)) -> i32)
+(extern-c c-shim-yield "dw_shim_yield" () -> i32)
+(extern-c c-shim-write-all "dw_shim_write_all" ((fd i32) (p c-ptr) (len u64) (frag u64)) -> i32)
+(extern-c c-shim-now-sec "dw_shim_now_sec" () -> f64)
+(extern-c c-shim-cuda-init "dw_shim_cuda_init"
+          ((out-h c-ptr) (s0 c-ptr) (s1 c-ptr) (why c-ptr) (why-sz u64)) -> i32)
+(extern-c c-shim-cuda-host-alloc "dw_shim_cuda_host_alloc"
+          ((h c-ptr) (out c-ptr) (n u64)) -> i32)
+(extern-c c-shim-cuda-host-free "dw_shim_cuda_host_free" ((h c-ptr) (m c-ptr)) -> i32)
+(extern-c c-shim-cuda-dtoh-async "dw_shim_cuda_dtoh_async"
+          ((h c-ptr) (dst c-ptr) (src i64) (n u64) (stream i64)) -> i32)
+(extern-c c-shim-cuda-fini "dw_shim_cuda_fini" ((h c-ptr)) -> i32)
+(extern-c c-shim-custom-open "dw_shim_custom_open"
+          ((data c-ptr) (n u64) (borrow i32) (terminal i32) (out-src c-ptr) (out-fix c-ptr)) -> void)
+(extern-c c-shim-custom-stats "dw_shim_custom_stats"
+          ((fix c-ptr) (out-reads c-ptr) (out-rewinds c-ptr) (out-closes c-ptr)) -> void)
+(extern-c c-shim-custom-free "dw_shim_custom_free" ((fix c-ptr)) -> void)
+
+;; ---------------------------------------------------------------------------
+;; Constants & low-level helpers
+;; ---------------------------------------------------------------------------
+
+;; RT_DW_OK status code.
+(def- dw-ok () -> i64 0)
+;; RT_DW_AGAIN status code.
+(def- dw-again () -> i64 1)
+;; RT_DW_EOF status code.
+(def- dw-eof () -> i64 2)
+;; RT_DW_INVALID status code.
+(def- dw-invalid () -> i64 -1)
+;; RT_DW_IO status code.
+(def- dw-io () -> i64 -2)
+;; RT_DW_FORMAT status code.
+(def- dw-format () -> i64 -3)
+;; RT_DW_LIMIT status code.
+(def- dw-limit () -> i64 -4)
+;; RT_DW_BUSY status code.
+(def- dw-busy () -> i64 -8)
+
+;; ALDW wire magic constant.
+(def- dw-magic () -> i64 1464093761)
+;; ALDW wire header size in bytes.
+(def- dw-hdr-bytes () -> i64 120)
+;; ALDW CPU backend constant.
+(def- dw-cpu () -> i64 1)
+;; ALDW CUDA backend constant.
+(def- dw-cuda () -> i64 2)
+;; RT_FFI_F32 dtype constant.
+(def- dt-f32 () -> i64 0)
+;; RT_FFI_I32 dtype constant.
+(def- dt-i32 () -> i64 2)
+;; RT_FFI_I64 dtype constant.
+(def- dt-i64 () -> i64 4)
+;; RT_FFI_BF16 dtype constant.
+(def- dt-bf16 () -> i64 8)
+;; Test frame buffer capacity in bytes.
+(def- dw-cap () -> i64 1024)
+;; Number of test frames per streaming sequence.
+(def- dw-frames () -> i64 8)
+
+;; Fixed test hash seed 0xfedcba9876543210 as signed i64 (-81985529216486896).
+(def- dw-seed () -> i64 -81985529216486896)
+
+;; Asserts cond, aborting with message on failure.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Writes u16 little-endian at p+off.
+(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  t)
+
+;; Reads u16 little-endian at p+off.
+(def- get-u16-le ((p i64) (off i64)) -> i64 !ffi
+  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+;; Writes u32 little-endian at p+off.
+(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
+  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
+  t)
+
+;; Reads u32 little-endian at p+off.
+(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
+  (let ((b0 (ffi-read-u8 p off))
+        (b1 (ffi-read-u8 p (fx+ off 1)))
+        (b2 (ffi-read-u8 p (fx+ off 2)))
+        (b3 (ffi-read-u8 p (fx+ off 3))))
+    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+
+;; Reads signed i32 little-endian at p+off.
+(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
+  (let ((u (get-u32-le p off)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Writes width bytes (1..8) of integer x in little-endian order at p+off.
+(def- put-le! ((p i64) (off i64) (x i64) (w i64)) -> bool !ffi
+  (cond
+    ((fx= w 8) (progn (ffi-write-i64 p off x) t))
+    ((fx= w 4) (put-u32-le! p off x))
+    ((fx= w 3)
+     (ffi-write-u8 p off (fxand x 255))
+     (ffi-write-u8 p (fx+ off 1) (fxand (fxshr x 8) 255))
+     (ffi-write-u8 p (fx+ off 2) (fxand (fxshr x 16) 255))
+     t)
+    ((fx= w 2) (put-u16-le! p off x))
+    (t (progn (ffi-write-u8 p off (fxand x 255)) t))))
+
+;; Rounds f64 to single-precision IEEE-754 bit pattern u32.
+(def- fbits ((x f64)) -> i64 (bc/f32-to-bits x))
+
+;; Computes exact 2^e as f64.
+(def- pow2-f64 ((e i64)) -> f64 (bits->f64 (u64-shl (fx+ e 1023) 52)))
+
+;; ---------------------------------------------------------------------------
+;; Independent test fixtures and golden expectations
+;; ---------------------------------------------------------------------------
+
+;; Table row counts for T=3 tables.
+(def- tab-rows () -> (list i64) (list 17 1 1000000033))
+
+;; Normalization means for D=5 dense columns (raw f32 bit patterns).
+(def- mean-bits () -> (list i64)
+  (list (fbits 0.0) (fbits 0.75) (fbits -19.0) (fbits -0.5) 8388608))
+
+;; Normalization inverse stds for D=5 dense columns (raw f32 bit patterns).
+(def- inv-bits () -> (list i64)
+  (list (fbits 1.0) (fbits 0.125) (fbits 1.0) (fbits -2.0) (fbits 0.5)))
+
+;; Returns the raw f32 bit pattern of feature[i] for variant 0 or 1 (features[i] + 1).
+(def- feature-bits ((i i64) (variant i64)) -> i64
+  (let* ((raw-list (list 2143289344 2139095040 4286578688 2147483648 1
+                         (fbits -10.0) (fbits 0.49999997) (fbits 0.5) (fbits 1.0) (fbits 1000001.0)
+                         (fbits 1000000.0) (fbits 0.00000001) (fbits 137.5) (fbits 2.0) 8421376))
+         (b (at raw-list i)))
+    (if (fx= variant 0)
+      b
+      (let ((f (bc/bits-to-f32 b)))
+        (cond
+          ((not (f64= f f)) 2143289344)
+          ((and (f64> f 1e300) (f64= f (f64* f 2.0))) 2139095040)
+          ((and (f64< f -1e300) (f64= f (f64* f 2.0))) 4286578688)
+          (t (fbits (f64+ f 1.0))))))))
+
+;; Sparse IDs for variant 0 (with 0, UINT64_MAX, 12345, 2^63, 7).
+(def- sparse0 () -> (list i64) (list 0 -1 12345 (- -9223372036854775807 1) 7))
+
+;; Sparse IDs for variant 1 (3-bit bitpacked).
+(def- sparse1 () -> (list i64) (list 0 1 7 6 4 3))
+
+;; CSR offsets for variant 0.
+(def- off0 () -> (list i64) (list 0 0 2 2 2 2 2 2 4 5))
+;; CSR offsets for variant 1.
+(def- off1 () -> (list i64) (list 0 1 2 3 3 3 3 4 4 6))
+
+;; UHM sequence lengths.
+(def- uhm-lengths () -> (list i64) (list 0 1 6 3 4 2))
+;; UHM sequence event IDs.
+(def- uhm-events () -> (list i64) (list -1 17 18 19 20 21 22 30 31 32 41 42 43 44 50 51))
+
+;; Independent golden BF16 dense outputs for variant 0 and 1.
+(def- dense-gold ((variant i64)) -> (list i64)
+  (if (fx= variant 0)
+    (list 0 48576 16672 49024 32832 0 48432 16672 49177 16605 16672 48576 16672 49229 0)
+    (list 0 48576 16672 49177 16049 0 15530 16672 49229 16605 16672 48105 16672 49265 16049)))
+
+;; Independent golden hashed sparse outputs for variant 0 and 1.
+(def- hash-gold ((variant i64)) -> (list i64)
+  (if (fx= variant 0)
+    (list 3 2 381898363 602107588 905537241)
+    (list 3 2 7 403305769 504550216 134459416)))
+
+;; Independent golden UHM chronological tail outputs for variant 0 and 1.
+(def- event-gold ((variant i64)) -> (list i64)
+  (if (fx= variant 0)
+    (list 0 0 0 -1 0 0 20 21 22 30 31 32 42 43 44 50 51 0)
+    (list 0 0 0 0 0 0 21 22 23 31 32 33 43 44 45 51 52 0)))
+
+;; ---------------------------------------------------------------------------
+;; Config and LE wire-frame construction
+;; ---------------------------------------------------------------------------
+
+;; Writes a list of u32 bit patterns to native buffer p.
+(def- write-u32-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (put-u32-le! p (fx* i 4) (car xs)) (write-u32-list! p (cdr xs) (fx+ i 1)))))
+
+;; Writes a list of i64 values to native buffer p.
+(def- write-i64-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-i64 p (fx* i 8) (car xs)) (write-i64-list! p (cdr xs) (fx+ i 1)))))
+
+;; Allocates an rt_dw_stream_config_t (96B) plus backing tab/mean/inv arrays in one 256B block.
+(def- make-config! ((backend i64) (repeat i64) (dtype i64)) -> i64 (!io !ffi)
+  (let ((blk (c-calloc 1 256)))
+    (check! "calloc cfg" (not (fx= blk 0)))
+    (let ((tab-p (fx+ blk 96))
+          (mu-p (fx+ blk 128))
+          (iv-p (fx+ blk 160)))
+      (write-i64-list! tab-p (tab-rows) 0)
+      (write-u32-list! mu-p (mean-bits) 0)
+      (write-u32-list! iv-p (inv-bits) 0)
+      (put-u32-le! blk 0 3)
+      (put-u32-le! blk 4 5)
+      (put-u32-le! blk 8 3)
+      (put-u32-le! blk 12 2)
+      (put-u32-le! blk 16 3)
+      (put-u32-le! blk 20 2)
+      (put-u32-le! blk 24 backend)
+      (put-u32-le! blk 28 repeat)
+      (put-u32-le! blk 32 dtype)
+      (ffi-write-i64 blk 40 6)
+      (ffi-write-i64 blk 48 16)
+      (ffi-write-i64 blk 56 (dw-cap))
+      (ffi-write-i64 blk 64 tab-p)
+      (ffi-write-i64 blk 72 (dw-seed))
+      (ffi-write-i64 blk 80 mu-p)
+      (ffi-write-i64 blk 88 iv-p)
+      blk)))
+
+;; Writes the 120-byte ALDW frame header at p.
+(def- write-frame-hdr! ((p i64) (cfg i64) (flags i64) (nnz i64) (ev i64)) -> bool !ffi
+  (put-u32-le! p 0 (dw-magic))
+  (put-u32-le! p 4 1)
+  (put-u32-le! p 8 (dw-hdr-bytes))
+  (put-u32-le! p 12 flags)
+  (put-u32-le! p 16 (get-u32-le cfg 0))
+  (put-u32-le! p 20 (get-u32-le cfg 4))
+  (put-u32-le! p 24 (get-u32-le cfg 8))
+  (put-u32-le! p 28 (get-u32-le cfg 12))
+  (put-u32-le! p 32 (get-u32-le cfg 16))
+  (put-u32-le! p 36 (get-u32-le cfg 20))
+  (ffi-write-i64 p 40 nnz)
+  (ffi-write-i64 p 48 ev)
+  t)
+
+;; Records frame column offset mark for column col.
+(def- mark-col! ((p i64) (col i64) (off i64)) -> bool !ffi
+  (ffi-write-i64 p (fx+ 64 (fx* col 8)) off)
+  t)
+
+;; Writes B*D=15 dense feature f32 values for variant starting at p+n.
+(def- emit-dense-loop! ((p i64) (n i64) (variant i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 15)
+    n
+    (progn
+      (put-u32-le! p n (feature-bits i variant))
+      (emit-dense-loop! p (fx+ n 4) variant (fx+ i 1)))))
+
+;; Writes CSR offset list xs with element byte width w starting at p+n.
+(def- emit-offs-loop! ((p i64) (n i64) (xs (list i64)) (w i64)) -> i64 !ffi
+  (if (null xs)
+    n
+    (progn
+      (put-le! p n (car xs) w)
+      (emit-offs-loop! p (fx+ n w) (cdr xs) w))))
+
+;; Packs 6 3-bit sparse1 values into a 24-bit integer.
+(def- pack-sparse1-loop ((xs (list i64)) (i i64) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (pack-sparse1-loop (cdr xs) (fx+ i 1) (fxor acc (fxshl (car xs) (fx* 3 i))))))
+
+;; Writes raw u64 sparse0 values starting at p+n.
+(def- emit-i64-list! ((p i64) (n i64) (xs (list i64)) (delta i64)) -> i64 !ffi
+  (if (null xs)
+    n
+    (progn
+      (ffi-write-i64 p n (+ (car xs) delta))
+      (emit-i64-list! p (fx+ n 8) (cdr xs) delta))))
+
+;; Writes B*L=6 label floats (i - variant) starting at p+n.
+(def- emit-labels-loop! ((p i64) (n i64) (variant i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 6)
+    n
+    (progn
+      (put-u32-le! p n (fbits (f64- (f64 i) (f64 variant))))
+      (emit-labels-loop! p (fx+ n 4) variant (fx+ i 1)))))
+
+;; Generates one complete independent ALDW wire frame at p and returns its byte length.
+(def- make-frame! ((p i64) (cfg i64) (variant i64)) -> i64 (!io !ffi)
+  (let* ((w (if (fx= (get-i32-le cfg 32) (dt-i32)) 4 8))
+         ;; RT_DW_CODEC(6, RLE=1) = 1 << 18 = 262144; RT_DW_CODEC(2, BITPACK=4) = 4 << 6 = 256; OFFSET_I32 = 1 << 24
+         (f0 (fxor 262144 (if (fx= variant 1) 256 0)))
+         (flags (fxor f0 (if (fx= w 4) 16777216 0))))
+    (write-frame-hdr! p cfg flags (fx+ 5 variant) 16)
+    (mark-col! p 0 (dw-hdr-bytes))
+    (let* ((n1 (emit-dense-loop! p (dw-hdr-bytes) variant 0))
+           (_m1 (mark-col! p 1 n1))
+           (n2 (emit-offs-loop! p n1 (if (fx= variant 1) (off1) (off0)) w))
+           (_m2 (mark-col! p 2 n2))
+           (n3 (if (fx= variant 1)
+                 (progn
+                   (ffi-write-u8 p n2 3)
+                   (put-le! p (fx+ n2 1) (pack-sparse1-loop (sparse1) 0 0) 3)
+                   (fx+ n2 4))
+                 (emit-i64-list! p n2 (sparse0) 0)))
+           (_m3 (mark-col! p 3 n3))
+           (n4 (emit-offs-loop! p n3 (uhm-lengths) 4))
+           (_m4 (mark-col! p 4 n4))
+           (n5 (emit-i64-list! p n4 (uhm-events) variant))
+           (_m5 (mark-col! p 5 n5))
+           (n6 (emit-labels-loop! p n5 variant 0))
+           (_m6 (mark-col! p 6 n6))
+           (wv (fbits (f64+ 0.5 (f64 variant)))))
+      (put-u32-le! p n6 2)
+      (put-u32-le! p (fx+ n6 4) 2)
+      (put-u32-le! p (fx+ n6 8) wv)
+      (put-u32-le! p (fx+ n6 12) 4)
+      (put-u32-le! p (fx+ n6 16) wv)
+      (let ((tot (fx+ n6 20)))
+        (ffi-write-i64 p 56 tot)
+        (check! "frame <= CAP" (fx<= tot (dw-cap)))
+        tot))))
+
+;; Polls rt_dw_stream_acquire_gpu_batch with sched_yield until non-AGAIN status (10s monotonic deadline).
+(def- next-batch-until! ((st i64) (stream i64) (slab i64) (deadline f64)) -> i64 (!io !ffi)
+  (let ((rc (c-dw-acquire st stream slab)))
+    (if (not (fx= rc (dw-again)))
+      rc
+      (progn
+        (check! "acquire timeout" (f64< (c-shim-now-sec) deadline))
+        (c-shim-yield)
+        (next-batch-until! st stream slab deadline)))))
+
+;; Acquires next batch from stream st within a 10-second monotonic deadline.
+(def- next-batch! ((st i64) (stream i64) (slab i64)) -> i64 (!io !ffi)
+  (next-batch-until! st stream slab (f64+ (c-shim-now-sec) 10.0)))
+
+;; Opens and starts a stream from pointer-held source src and config cfg.
+(def- open-stream! ((src i64) (cfg i64)) -> i64 (!io !ffi)
+  (let ((stp (c-calloc 1 8)))
+    (check! "calloc stp" (not (fx= stp 0)))
+    (check! "src valid" (not (= (ffi-read-i64 src 0) 0)))
+    (check! "stream create" (fx= (c-shim-create stp src cfg) (dw-ok)))
+    (let ((st (ffi-read-i64 stp 0)))
+      (c-free stp)
+      (check! "stream start" (fx= (c-dw-start st) (dw-ok)))
+      st)))
+
+;; ---------------------------------------------------------------------------
+;; Slab validation & golden comparison
+;; ---------------------------------------------------------------------------
+
+;; Checks slab layout, 256B alignment, monotonic disjoint slices, and RtDlPtrArg fields for i in [0..6).
+(def- check-slab-args-loop! ((v i64) (types (list i64)) (counts (list i64)) (widths (list i64))
+                             (i i64) (prev-end i64)) -> bool (!io !ffi)
+  (if (fx>= i 6)
+    t
+    (let* ((base (ffi-read-i64 v 0))
+           (vbytes (ffi-read-i64 v 8))
+           (ptr (ffi-read-i64 v (fx+ 24 (fx* i 8))))
+           (off (ffi-read-i64 v (fx+ 72 (fx* i 8))))
+           (arg-base (fx+ v (fx+ 120 (fx* i 24))))
+           (adev (ffi-read-i64 arg-base 0))
+           (anum (ffi-read-i64 arg-base 8))
+           (adt (get-i32-le arg-base 16))
+           (aflg (get-u32-le arg-base 20))
+           (cnt (at counts i))
+           (nb (fx* cnt (at widths i))))
+      (check! "slab slice bounds & 256B align"
+              (and (fx<= off vbytes) (fx<= nb (fx- vbytes off)) (fx= (fxmod off 256) 0)))
+      (check! "slab slice disjoint monotonic" (or (fx= i 0) (fx>= off prev-end)))
+      (check! "slab ptr == base+off == arg.dev_ptr" (and (= ptr (+ base off)) (= ptr adev)))
+      (check! "slab arg numel/dtype/flags" (and (fx= anum cnt) (fx= adt (at types i)) (fx= aflg 0)))
+      (check-slab-args-loop! v types counts widths (fx+ i 1) (fx+ off nb)))))
+
+;; Verifies CSR offsets slice against expected list.
+(def- check-offs-loop! ((p i64) (xs (list i64)) (w i64) (i i64)) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let ((got (if (fx= w 4) (get-u32-le p (fx* i 4)) (ffi-read-i64 p (fx* i 8)))))
+      (check! "slab csr offset" (= got (car xs)))
+      (check-offs-loop! p (cdr xs) w (fx+ i 1)))))
+
+;; Verifies BF16 dense slice against dense_gold and rt_dw_dense_ref.
+(def- check-dense-loop! ((p i64) (gold (list i64)) (variant i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 15)
+    t
+    (let* ((got (get-u16-le p (fx* i 2)))
+           (exp (at gold i))
+           (col (fxmod i 5))
+           (ref (c-shim-dense-ref (feature-bits i variant) (at (mean-bits) col) (at (inv-bits) col))))
+      (check! "dense gold & ref" (and (fx= got exp) (fx= got ref)))
+      (check-dense-loop! p gold variant (fx+ i 1)))))
+
+;; Verifies hashed sparse IDs for one table range [lo..hi).
+(def- check-hash-range! ((p i64) (sp (list i64)) (gold (list i64)) (rows i64) (i i64) (hi i64)) -> bool (!io !ffi)
+  (if (fx>= i hi)
+    t
+    (let ((got (ffi-read-i64 p (fx* i 8)))
+          (exp (at gold i))
+          (ref (c-dw-hash-ref (u64 (at sp i)) (u64 (dw-seed)) (u64 rows))))
+      (check! "hash gold & ref" (and (= got exp) (u64= (u64 got) ref)))
+      (check-hash-range! p sp gold rows (fx+ i 1) hi))))
+
+;; Verifies hashed sparse IDs across all T=3 tables.
+(def- check-hash-tables! ((p i64) (offs (list i64)) (sp (list i64)) (gold (list i64)) (t-idx i64)) -> bool (!io !ffi)
+  (if (fx>= t-idx 3)
+    t
+    (progn
+      (check-hash-range! p sp gold (at (tab-rows) t-idx) (at offs (fx* t-idx 3)) (at offs (fx* (fx+ t-idx 1) 3)))
+      (check-hash-tables! p offs sp gold (fx+ t-idx 1)))))
+
+;; Verifies UHM output against event_gold and rt_dw_uhm_ref.
+(def- check-uhm-rows! ((p i64) (gold (list i64)) (variant i64) (row i64) (start i64)) -> bool (!io !ffi)
+  (if (fx>= row 6)
+    t
+    (let* ((l (at (uhm-lengths) row))
+           (xbuf (c-calloc 6 8))
+           (wbuf (c-calloc 3 8))
+           (_fill (fill-uhm-row-input! xbuf (uhm-events) start 0 l variant)))
+      (c-dw-uhm-ref wbuf 3 xbuf l)
+      (check-uhm-row-cells! p wbuf gold (fx* row 3) 0)
+      (c-free wbuf)
+      (c-free xbuf)
+      (check-uhm-rows! p gold variant (fx+ row 1) (fx+ start l)))))
+
+;; Copies l shifted events from evs[start..start+l) into xbuf.
+(def- fill-uhm-row-input! ((xbuf i64) (evs (list i64)) (start i64) (i i64) (l i64) (variant i64)) -> bool !ffi
+  (if (fx>= i l)
+    t
+    (progn
+      (ffi-write-i64 xbuf (fx* i 8) (+ (at evs (fx+ start i)) variant))
+      (fill-uhm-row-input! xbuf evs start (fx+ i 1) l variant))))
+
+;; Verifies 3 UHM output cells of one row against both gold and rt_dw_uhm_ref output.
+(def- check-uhm-row-cells! ((p i64) (wbuf i64) (gold (list i64)) (base i64) (j i64)) -> bool (!io !ffi)
+  (if (fx>= j 3)
+    t
+    (let ((got (ffi-read-i64 p (fx* (fx+ base j) 8)))
+          (want (ffi-read-i64 wbuf (fx* j 8)))
+          (exp (at gold (fx+ base j))))
+      (check! "uhm gold & ref" (and (= got exp) (= got want)))
+      (check-uhm-row-cells! p wbuf gold base (fx+ j 1)))))
+
+;; Verifies labels and weights slices.
+(def- check-lw-loop! ((lp i64) (wp i64) (variant i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 6)
+    t
+    (let ((gl (get-u32-le lp (fx* i 4)))
+          (gw (get-u32-le wp (fx* i 4)))
+          (el (fbits (f64- (f64 i) (f64 variant))))
+          (ew (fbits (f64+ 0.5 (f64 variant)))))
+      (check! "label & weight exact" (and (fx= gl el) (fx= gw ew)))
+      (check-lw-loop! lp wp variant (fx+ i 1)))))
+
+;; Validates a leased CPU slab layout and compares all 6 columns against independent golden references.
+(def- verify-cpu-slab! ((v i64) (variant i64) (dtype i64)) -> bool (!io !ffi)
+  (let* ((base (ffi-read-i64 v 0))
+         (vbytes (ffi-read-i64 v 8))
+         (backend (get-u32-le v 264))
+         (w (if (fx= dtype (dt-i32)) 4 8))
+         (types (list (dt-bf16) dtype (dt-i64) (dt-i64) (dt-f32) (dt-f32)))
+         (counts (list 15 10 (fx+ 5 variant) 18 6 6))
+         (widths (list 2 w 8 8 4 4)))
+    (check! "slab base/bytes 256B align"
+            (and (fx> vbytes 0) (= (u64-and base 255) 0) (fx= (fxmod vbytes 256) 0)))
+    (check! "slab backend CPU" (fx= backend (dw-cpu)))
+    (check-slab-args-loop! v types counts widths 0 0)
+    (let ((offs (if (fx= variant 1) (off1) (off0))))
+      (check-offs-loop! (ffi-read-i64 v 32) offs w 0)
+      (check-dense-loop! (ffi-read-i64 v 24) (dense-gold variant) variant 0)
+      (check-hash-tables! (ffi-read-i64 v 40) offs (if (fx= variant 1) (sparse1) (sparse0)) (hash-gold variant) 0)
+      (check-uhm-rows! (ffi-read-i64 v 48) (event-gold variant) variant 0 0)
+      (check-lw-loop! (ffi-read-i64 v 56) (ffi-read-i64 v 64) variant 0))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Scalar reference checks
+;; ---------------------------------------------------------------------------
+
+;; Verifies rt_dw_dense_ref, rt_dw_hash_ref (incl. rows==0), and rt_dw_uhm_ref.
+(def- test-refs! () -> bool (!io !ffi)
+  (check! "dense NAN" (fx= (c-shim-dense-ref 2143289344 (fbits 1.0) (fbits 2.0)) 49152))
+  (check! "dense -1" (fx= (c-shim-dense-ref (fbits -1.0) (fbits 0.0) (fbits 1.0)) 0))
+  (check! "dense 1e6+1" (fx= (c-shim-dense-ref (fbits 1000001.0) (fbits 0.0) (fbits 1.0)) 16672))
+  (check! "dense 1e6 neg" (fx= (c-shim-dense-ref (fbits 1000000.0) (fbits 0.0) (fbits -1.0)) 49440))
+  ;; -0x1.01p0f = 0xbf808000 = 3212869632; -0x1.03p0f = 0xbf818000 = 3212935168
+  (check! "dense tie-even 1" (fx= (c-shim-dense-ref (fbits 0.0) 3212869632 (fbits 1.0)) 16256))
+  (check! "dense tie-even 2" (fx= (c-shim-dense-ref (fbits 0.0) 3212935168 (fbits 1.0)) 16258))
+  (check! "dense log1p(1)" (fx= (c-shim-dense-ref (fbits 1.0) (fbits 0.0) (fbits 1.0)) 16177))
+  (check! "hash 1/100" (u64= (c-dw-hash-ref (u64 1) (u64 0) (u64 100)) (u64 4)))
+  (check! "hash u64max/100" (u64= (c-dw-hash-ref (u64- (u64 0) (u64 1)) (u64 0) (u64 100)) (u64 89)))
+  (check! "hash rows==0 no SIGFPE"
+          (and (u64= (c-dw-hash-ref (u64 1) (u64 0) (u64 0)) (u64 0))
+               (u64= (c-dw-hash-ref (u64- (u64 0) (u64 1)) (u64 (dw-seed)) (u64 0)) (u64 0))))
+  (let ((out (c-calloc 4 8))
+        (ev (c-calloc 16 8)))
+    (write-i64-list! ev (uhm-events) 0)
+    (c-dw-uhm-ref out 4 ev 6)
+    (check! "uhm tail" (and (= (ffi-read-i64 out 0) 18) (= (ffi-read-i64 out 24) 21)))
+    (c-dw-uhm-ref out 4 0 0)
+    (check! "uhm empty" (and (= (ffi-read-i64 out 0) 0) (= (ffi-read-i64 out 24) 0)))
+    (c-free ev)
+    (c-free out))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 2. CPU 2-slot rotation & sources checks
+;; ---------------------------------------------------------------------------
+
+;; Reads a NUL-terminated C string from native memory into an Alien string.
+(def- read-cstr ((p i64)) -> str !ffi
+  (if (= p 0) "" (let ((m (ffi-read-cstr p 4096))) (if (null m) "" m))))
+
+;; Writes an Alien ASCII string + NUL terminator into native buffer dst.
+(def- write-cstr-loop! ((dst i64) (st str) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    (progn (ffi-write-u8 dst n 0) t)
+    (progn (ffi-write-u8 dst i (byte st i)) (write-cstr-loop! dst st (fx+ i 1) n))))
+
+;; Returns environment variable value as Alien string, or "" if unset.
+(def- getenv-str ((name str)) -> str !ffi
+  (read-cstr (c-getenv name)))
+
+;; Writes len bytes to fd in fragments of at most frag bytes (atomic EINTR retry in C).
+(def- write-all! ((fd i64) (p i64) (len i64) (frag i64)) -> bool (!io !ffi)
+  (check! "write_all syscall failed" (fx= (c-shim-write-all fd p len frag) 0)))
+
+;; Runs 4 pairs of 2-slot slab acquire/verify/release cycles over FRAMES=8 batches.
+(def- check-cpu-pairs! ((st i64) (cfg i64) (repeat bool) (v0 i64) (v1 i64) (stale i64)
+                        (i i64) (b0 i64) (b1 i64)) -> bool (!io !ffi)
+  (if (fx>= i (dw-frames))
+    t
+    (let ((dt (get-i32-le cfg 32)))
+      (check! "acquire k=0" (and (fx= (next-batch! st 0 v0) (dw-ok)) (= (ffi-read-i64 v0 16) i)))
+      (check! "acquire k=1" (and (fx= (next-batch! st 0 v1) (dw-ok)) (= (ffi-read-i64 v1 16) (fx+ i 1))))
+      (let ((nb0 (if (fx> i 0) (progn (check! "base0 stable" (= (ffi-read-i64 v0 0) b0)) b0) (ffi-read-i64 v0 0)))
+            (nb1 (if (fx> i 0) (progn (check! "base1 stable" (= (ffi-read-i64 v1 0) b1)) b1) (ffi-read-i64 v1 0))))
+        (check! "two distinct slabs" (not (= nb0 nb1)))
+        (check! "destroy while leased BUSY" (fx= (c-dw-destroy st) (dw-busy)))
+        (if (or repeat (fx< (fx+ i 2) (dw-frames)))
+          (check! "3rd acquire AGAIN" (fx= (c-dw-acquire st 0 v0) (dw-again)))
+          nil)
+        (c-memcpy stale v0 272)
+        (ffi-write-i64 stale 16 (+ (ffi-read-i64 stale 16) 2))
+        (check! "stale sequence reject" (fx= (c-dw-release st stale) (dw-invalid)))
+        (verify-cpu-slab! v1 1 dt)
+        (check! "release v1" (fx= (c-dw-release st v1) (dw-ok)))
+        (check! "double release v1" (fx= (c-dw-release st v1) (dw-invalid)))
+        (verify-cpu-slab! v0 0 dt)
+        (check! "release v0" (fx= (c-dw-release st v0) (dw-ok)))
+        (check! "double release v0" (fx= (c-dw-release st v0) (dw-invalid)))
+        (check-cpu-pairs! st cfg repeat v0 v1 stale (fx+ i 2) nb0 nb1)))))
+
+;; Exercises a CPU stream across FRAMES=8 batches, verifying slab rotation and EOF/destroy.
+(def- check-cpu! ((src i64) (cfg i64) (repeat bool)) -> bool (!io !ffi)
+  (let ((st (open-stream! src cfg))
+        (v0 (c-calloc 1 272))
+        (v1 (c-calloc 1 272))
+        (stale (c-calloc 1 272)))
+    (check-cpu-pairs! st cfg repeat v0 v1 stale 0 0 0)
+    (if (not repeat)
+      (check! "final EOF" (fx= (next-batch! st 0 v0) (dw-eof)))
+      nil)
+    (check! "destroy ok" (fx= (c-dw-destroy st) (dw-ok)))
+    (c-free stale)
+    (c-free v1)
+    (c-free v0)
+    t))
+
+;; Appends FRAMES alternating frames into data buffer and returns total bytes.
+(def- build-frames-loop! ((data i64) (cfg i64) (i i64) (off i64)) -> i64 (!io !ffi)
+  (if (fx>= i (dw-frames))
+    off
+    (let ((sz (make-frame! (+ data off) cfg (fxmod i 2))))
+      (build-frames-loop! data cfg (fx+ i 1) (fx+ off sz)))))
+
+;; Tests file, fragmented-pipe (forked writer), repeat-mem, socketpair partial header, and pipe O_NONBLOCK.
+(def- test-sources! () -> bool (!io !ffi)
+  (let* ((c64 (make-config! (dw-cpu) 0 (dt-i64)))
+         (data (c-calloc (dw-frames) (dw-cap)))
+         (n (build-frames-loop! data c64 0 0))
+         (src (c-calloc 1 32))
+         (tdir (let ((d (getenv-str "DW_TEST_TMPDIR"))) (if (fx> (len d) 0) d "/tmp")))
+         (tmpl (cat tdir "/alien-dw-stream-XXXXXX"))
+         (tbuf (c-calloc 1 (fx+ (len tmpl) 4))))
+    ;; 1. Unlinked regular file source created exclusively via mkstemp (0600, O_EXCL)
+    (write-cstr-loop! tbuf tmpl 0 (len tmpl))
+    (let ((fd (c-mkstemp tbuf)))
+      (check! "mkstemp file fixture" (fx>= fd 0))
+      (let ((path (read-cstr tbuf)))
+        (write-all! fd data n n)
+        (check! "close file fixture" (fx= (c-close fd) 0))
+        (check! "file open" (fx= (c-shim-open-file path src) 0))
+        (check! "unlink file fixture" (fx= (c-unlink path) 0))))
+    (c-free tbuf)
+    (check-cpu! src c64 nil)
+    ;; 2. Fragmented 7-byte pipe source via forked writer process
+    (let ((pfds (c-calloc 2 4)))
+      (check! "pipe" (fx= (c-pipe pfds) 0))
+      (let ((rfd (get-i32-le pfds 0))
+            (wfd (get-i32-le pfds 4)))
+        (check! "fd open pipe" (fx= (c-shim-open-fd rfd src) 0))
+        (check! "close rfd dup" (fx= (c-close rfd) 0))
+        (c-fflush 0)
+        (let ((pid (c-fork)))
+          (check! "fork pipe writer" (fx>= pid 0))
+          (if (fx= pid 0)
+            (let* ((w-ok (write-all! wfd data n 7))
+                   (c-ok (fx= (c-close wfd) 0)))
+              (c-exit (if (and w-ok c-ok) 0 1))
+              t)
+            (progn
+              (check! "parent close wfd" (fx= (c-close wfd) 0))
+              (check-cpu! src c64 nil)
+              (let* ((ws (c-calloc 1 4))
+                     (wp (c-waitpid pid ws 0))
+                     (sv (get-i32-le ws 0)))
+                (c-free ws)
+                (check! "pipe writer exited 0"
+                        (and (fx= wp pid) (fx= (fxand sv 127) 0) (fx= (fxand (fxshr sv 8) 255) 0))))))))
+      (c-free pfds))
+    ;; 3. Repeat memory source (i32 offsets)
+    (let* ((c32 (make-config! (dw-cpu) 1 (dt-i32)))
+           (n0 (make-frame! data c32 0))
+           (n2 (fx+ n0 (make-frame! (+ data n0) c32 1))))
+      (check! "mem open repeat" (fx= (c-shim-open-mem data n2 src) 0))
+      (check-cpu! src c32 t)
+      ;; 4. Socketpair complete frames + 3B partial trailing header, destroy while writer open
+      (put-u32-le! c32 28 0)
+      (let ((sfds (c-calloc 2 4))
+            (v (c-calloc 1 272)))
+        ;; AF_UNIX = 1, SOCK_STREAM = 1
+        (check! "socketpair" (fx= (c-socketpair 1 1 0 sfds) 0))
+        (let ((s0 (get-i32-le sfds 0))
+              (s1 (get-i32-le sfds 4)))
+          (check! "fd open sock" (fx= (c-shim-open-fd s0 src) 0))
+          (check! "close s0" (fx= (c-close s0) 0))
+          (let ((st (open-stream! src c32)))
+            (check! "sock initial AGAIN" (fx= (c-dw-acquire st 0 v) (dw-again)))
+            (c-memset (+ data n2) 0 3)
+            (write-all! s1 data (fx+ n2 3) 11)
+            (check! "sock frame 0" (fx= (next-batch! st 0 v) (dw-ok)))
+            (check! "sock rel 0" (fx= (c-dw-release st v) (dw-ok)))
+            (check! "sock frame 1" (fx= (next-batch! st 0 v) (dw-ok)))
+            (check! "sock rel 1" (fx= (c-dw-release st v) (dw-ok)))
+            (check! "sock destroy with open writer" (fx= (c-dw-destroy st) (dw-ok)))
+            (check! "close s1" (fx= (c-close s1) 0))))
+        ;; 5. Pipe stop_fd wake & O_NONBLOCK flag non-mutation
+        (check! "pipe2" (fx= (c-pipe sfds) 0))
+        (let ((pr (get-i32-le sfds 0))
+              (pw (get-i32-le sfds 4)))
+          (check! "pipe O_NONBLOCK 0 before" (fx= (c-shim-fd-nonblock pr) 0))
+          (check! "fd open p2" (fx= (c-shim-open-fd pr src) 0))
+          (check! "pipe O_NONBLOCK 0 after" (fx= (c-shim-fd-nonblock pr) 0))
+          (check! "close pr" (fx= (c-close pr) 0))
+          (let ((st2 (open-stream! src c32))
+                (part (c-calloc 1 4)))
+            (check! "p2 initial AGAIN" (fx= (c-dw-acquire st2 0 v) (dw-again)))
+            (ffi-write-u8 part 0 65)
+            (ffi-write-u8 part 1 76)
+            (ffi-write-u8 part 2 68)
+            (write-all! pw part 3 3)
+            (check! "p2 destroy wakes cleanly" (fx= (c-dw-destroy st2) (dw-ok)))
+            (c-free part)
+            (check! "close pw" (fx= (c-close pw) 0))))
+        (c-free v)
+        (c-free sfds))
+      (c-free c32))
+    (c-free src)
+    (c-free data)
+    (c-free c64)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Invalid frames (13 corruptions), config overflow limits, and minimal 124B frame
+;; ---------------------------------------------------------------------------
+
+;; Asserts memory stream terminates with expected status (optionally after 1 valid prefix batch).
+(def- expect-end! ((p i64) (n i64) (cfg i64) (expected i64) (prefix bool)) -> bool (!io !ffi)
+  (let ((src (c-calloc 1 32))
+        (v (c-calloc 1 272)))
+    (check! "expect-end mem open" (fx= (c-shim-open-mem p n src) 0))
+    (let ((st (open-stream! src cfg)))
+      (if prefix
+        (progn
+          (check! "prefix ok" (fx= (next-batch! st 0 v) (dw-ok)))
+          (check! "prefix rel" (fx= (c-dw-release st v) (dw-ok))))
+        nil)
+      (check! "expected status 1" (fx= (next-batch! st 0 v) expected))
+      (check! "expected status 2" (fx= (next-batch! st 0 v) expected))
+      (check! "expect-end destroy" (fx= (c-dw-destroy st) (dw-ok))))
+    (c-free v)
+    (c-free src)
+    t))
+
+;; Tests all 13 single-field corrupted wire frames k=0..12.
+(def- check-corrupt-loop! ((data i64) (cfg i64) (k i64)) -> bool (!io !ffi)
+  (if (fx>= k 13)
+    t
+    (let* ((n (make-frame! data cfg 1))
+           (offsets (get-u32-le data (fx+ 64 (fx* 8 1))))
+           (ids (get-u32-le data (fx+ 64 (fx* 8 2))))
+           (lens (get-u32-le data (fx+ 64 (fx* 8 3))))
+           (weights (get-u32-le data (fx+ 64 (fx* 8 6)))))
+      (cond
+        ((fx= k 0) (put-u32-le! data 12 2147483648))
+        ((fx= k 1) (ffi-write-i64 data offsets 1))
+        ((fx= k 2) (ffi-write-u8 data (fx+ ids 3) (fxor (ffi-read-u8 data (fx+ ids 3)) 128)))
+        ((fx= k 3) (put-u32-le! data lens 17))
+        ((fx= k 4) (put-u32-le! data (fx+ weights 4) 7))
+        ((fx= k 5) (ffi-write-i64 data (fx+ 64 (fx* 8 3)) -1))
+        ((fx= k 6) (put-u32-le! data 16 4294967295))
+        ((fx= k 7) (put-u32-le! data 0 0))
+        ((fx= k 8) (put-u32-le! data 4 2))
+        ((fx= k 9) (ffi-write-i64 data 40 7))
+        ((fx= k 10) (ffi-write-i64 data (fx+ offsets 16) 0))
+        ((fx= k 11) (put-u32-le! data (fx+ weights 4) 0))
+        (t (put-u32-le! data 12 4)))
+      (expect-end! data n cfg (if (fx= k 9) (dw-limit) (dw-format)) nil)
+      (check-corrupt-loop! data cfg (fx+ k 1)))))
+
+;; Verifies all invalid frames, RT_DW_LIMIT overflow rejections, and 124B minimal zero-optional frame.
+(def- test-invalid! () -> bool (!io !ffi)
+  (let* ((c (make-config! (dw-cpu) 0 (dt-i64)))
+         (data (c-calloc 2 (dw-cap)))
+         (n (make-frame! data c 0))
+         (m (make-frame! (+ data n) c 1)))
+    (expect-end! data (fx- (fx+ n m) 1) c (dw-format) t)
+    (expect-end! data 1 c (dw-format) nil)
+    (expect-end! 0 0 c (dw-eof) nil)
+    (put-u32-le! c 28 1)
+    (expect-end! 0 0 c (dw-eof) nil)
+    (put-u32-le! c 28 0)
+    (ffi-write-i64 c 56 (fx- n 1))
+    (expect-end! data n c (dw-limit) nil)
+    (ffi-write-i64 c 56 (dw-cap))
+    (check-corrupt-loop! data c 0)
+    ;; 6 RT_DW_LIMIT config overflow checks
+    (let ((src (c-calloc 1 32))
+          (stp (c-calloc 1 8)))
+      (check! "limit mem open" (fx= (c-shim-open-mem data n src) 0))
+      (ffi-write-i64 c 40 4294967306)
+      (put-u32-le! c 32 (dt-i32))
+      (check! "limit i32 max_sparse" (and (fx= (c-shim-create stp src c) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+      (put-u32-le! c 32 (dt-i64))
+      (ffi-write-i64 c 40 -1)
+      (check! "limit u64max sparse" (and (fx= (c-shim-create stp src c) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+      (ffi-write-i64 c 40 6)
+      (ffi-write-i64 c 48 -1)
+      (check! "limit u64max uhm" (and (fx= (c-shim-create stp src c) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+      (ffi-write-i64 c 48 16)
+      (put-u32-le! c 0 4294967295)
+      (check! "limit u32max batch" (and (fx= (c-shim-create stp src c) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+      (put-u32-le! c 0 65536)
+      (put-u32-le! c 12 65536)
+      (put-u32-le! c 16 4294967295)
+      (check! "limit uhm mul ovf" (and (fx= (c-shim-create stp src c) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+      (let ((c2 (make-config! (dw-cpu) 0 (dt-i64))))
+        (put-u32-le! c2 0 4294967295)
+        (put-u32-le! c2 4 4294967295)
+        (check! "limit dense mul ovf" (and (fx= (c-shim-create stp src c2) (dw-limit)) (= (ffi-read-i64 stp 0) 0)))
+        (c-free c2))
+      (c-shim-close-src src)
+      (c-free stp)
+      (c-free src))
+    ;; Zero-optional-dimension config with minimal 124-byte frame
+    (let ((zc (c-calloc 1 96))
+          (zf (c-calloc 1 124))
+          (zsrc (c-calloc 1 32))
+          (zv (c-calloc 1 272)))
+      (put-u32-le! zc 0 2)
+      (put-u32-le! zc 24 (dw-cpu))
+      (put-u32-le! zc 32 (dt-i32))
+      (ffi-write-i64 zc 56 124)
+      (write-frame-hdr! zf zc 16777216 0 0)
+      (ffi-write-i64 zf 56 124)
+      (mark-col! zf 0 120)
+      (mark-col! zf 1 120)
+      (mark-col! zf 2 124)
+      (mark-col! zf 3 124)
+      (mark-col! zf 4 124)
+      (mark-col! zf 5 124)
+      (mark-col! zf 6 124)
+      (check! "zframe mem open" (fx= (c-shim-open-mem zf 124 zsrc) 0))
+      (let ((zst (open-stream! zsrc zc)))
+        (check! "zframe ok"
+                (and (fx= (next-batch! zst 0 zv) (dw-ok))
+                     (= (ffi-read-i64 zv 16) 0)
+                     (= (ffi-read-i64 zv (fx+ 120 (fx+ 24 8))) 1)))
+        (check! "zframe rel" (fx= (c-dw-release zst zv) (dw-ok)))
+        (check! "zframe eof" (fx= (next-batch! zst 0 zv) (dw-eof)))
+        (check! "zframe destroy" (fx= (c-dw-destroy zst) (dw-ok))))
+      (c-free zv)
+      (c-free zsrc)
+      (c-free zf)
+      (c-free zc))
+    (c-free data)
+    (c-free c)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Custom source vtable callbacks (borrow/copy, rewind/IO/AGAIN)
+;; ---------------------------------------------------------------------------
+
+;; Tests all 3 custom source vtable modes k=0..2.
+(def- test-custom-loop! ((k i64)) -> bool (!io !ffi)
+  (if (fx>= k 3)
+    t
+    (let* ((c (make-config! (dw-cpu) (if (fx= k 0) 1 0) (dt-i32)))
+           (frame (c-calloc 1 (dw-cap)))
+           (flen (make-frame! frame c 0))
+           (src (c-calloc 1 32))
+           (fixp (c-calloc 1 8))
+           (stp (c-calloc 1 8))
+           (v (c-calloc 1 272))
+           (rds (c-calloc 1 4))
+           (rws (c-calloc 1 4))
+           (cls (c-calloc 1 4))
+           (term (cond ((fx= k 0) (dw-eof)) ((fx= k 1) (dw-io)) (t (dw-again)))))
+      (c-shim-custom-open frame flen (if (fx= k 0) 1 0) term src fixp)
+      (let ((fix (ffi-read-i64 fixp 0)))
+        (check! "custom create" (fx= (c-shim-create stp src c) (dw-ok)))
+        ;; Zero caller's table_rows buffer after create to confirm deep copy
+        (c-memset (ffi-read-i64 c 64) 0 24)
+        (let ((st (ffi-read-i64 stp 0)))
+          (check! "acquire before start INVALID" (fx= (c-dw-acquire st 0 v) (dw-invalid)))
+          (check! "start 1" (fx= (c-dw-start st) (dw-ok)))
+          (check! "start 2 INVALID" (fx= (c-dw-start st) (dw-invalid)))
+          (check! "custom frame 0 ok" (fx= (next-batch! st 0 v) (dw-ok)))
+          (verify-cpu-slab! v 0 (dt-i32))
+          (check! "custom rel" (fx= (c-dw-release st v) (dw-ok)))
+          (check! "custom err 1 IO" (fx= (next-batch! st 0 v) (dw-io)))
+          (check! "custom err 2 IO" (fx= (next-batch! st 0 v) (dw-io)))
+          (check! "custom destroy" (fx= (c-dw-destroy st) (dw-ok))))
+        (c-shim-custom-stats fix rds rws cls)
+        (check! "custom counts"
+                (and (fx= (get-i32-le cls 0) 1)
+                     (fx= (get-i32-le rds 0) 2)
+                     (fx= (get-i32-le rws 0) (if (fx= k 0) 1 0))))
+        (c-shim-custom-free fix))
+      (c-free cls)
+      (c-free rws)
+      (c-free rds)
+      (c-free v)
+      (c-free stp)
+      (c-free fixp)
+      (c-free src)
+      (c-free frame)
+      (c-free c)
+      (test-custom-loop! (fx+ k 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Live CUDA parity (2 compute streams, async D2H, destroy drain) & 128-batch bench
+;; ---------------------------------------------------------------------------
+
+;; Snapshot record layout (512 bytes per batch):
+;;   0..29: dense[15] u16, 32..111: offsets[10] u64/u32, 112..159: ids[6] i64,
+;;   160..303: uhm[18] i64, 304..327: labels[6] f32, 328..351: weights[6] f32.
+(def- snap-stride () -> i64 512)
+
+;; Validates GPU slab layout & enqueues async D2H copies into pinned host snapshot snap.
+(def- snapshot-gpu! ((cu i64) (snap i64) (v i64) (variant i64) (dtype i64) (stream i64)) -> bool (!io !ffi)
+  (let* ((base (ffi-read-i64 v 0))
+         (vbytes (ffi-read-i64 v 8))
+         (backend (get-u32-le v 264))
+         (w (if (fx= dtype (dt-i32)) 4 8))
+         (types (list (dt-bf16) dtype (dt-i64) (dt-i64) (dt-f32) (dt-f32)))
+         (counts (list 15 10 (fx+ 5 variant) 18 6 6))
+         (widths (list 2 w 8 8 4 4)))
+    (check! "gpu slab base/bytes 256B align"
+            (and (fx> vbytes 0) (= (u64-and base 255) 0) (fx= (fxmod vbytes 256) 0)))
+    (check! "gpu slab backend CUDA" (fx= backend (dw-cuda)))
+    (check-slab-args-loop! v types counts widths 0 0)
+    (check! "dtoh dense" (fx= (c-shim-cuda-dtoh-async cu snap (ffi-read-i64 v 24) 30 stream) 0))
+    (check! "dtoh offsets" (fx= (c-shim-cuda-dtoh-async cu (+ snap 32) (ffi-read-i64 v 32) (fx* 10 w) stream) 0))
+    (check! "dtoh sparse" (fx= (c-shim-cuda-dtoh-async cu (+ snap 112) (ffi-read-i64 v 40) (fx* (fx+ 5 variant) 8) stream) 0))
+    (check! "dtoh uhm" (fx= (c-shim-cuda-dtoh-async cu (+ snap 160) (ffi-read-i64 v 48) 144 stream) 0))
+    (check! "dtoh labels" (fx= (c-shim-cuda-dtoh-async cu (+ snap 304) (ffi-read-i64 v 56) 24 stream) 0))
+    (check! "dtoh weights" (fx= (c-shim-cuda-dtoh-async cu (+ snap 328) (ffi-read-i64 v 64) 24 stream) 0))
+    t))
+
+;; Verifies one drained pinned-host GPU snapshot against exact golden references.
+(def- verify-gpu-snap! ((snap i64) (variant i64) (dtype i64)) -> bool (!io !ffi)
+  (let ((w (if (fx= dtype (dt-i32)) 4 8))
+        (offs (if (fx= variant 1) (off1) (off0))))
+    (check-offs-loop! (+ snap 32) offs w 0)
+    (check-dense-loop! snap (dense-gold variant) variant 0)
+    (check-hash-tables! (+ snap 112) offs (if (fx= variant 1) (sparse1) (sparse0)) (hash-gold variant) 0)
+    (check-uhm-rows! (+ snap 160) (event-gold variant) variant 0 0)
+    (check-lw-loop! (+ snap 304) (+ snap 328) variant 0)))
+
+;; Runs FRAMES=8 GPU batches across two alternating compute streams (reusing slabs across streams).
+(def- gpu-run-batches! ((cu i64) (st i64) (snaps i64) (v i64) (dtype i64) (s0 i64) (s1 i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i (dw-frames))
+    t
+    (let ((stream (if (fx= (fxmod (fx/ i 2) 2) 0) s0 s1)))
+      (check! "gpu acquire" (and (fx= (next-batch! st stream v) (dw-ok)) (= (ffi-read-i64 v 16) i)))
+      (snapshot-gpu! cu (+ snaps (fx* i (snap-stride))) v (fxmod i 2) dtype stream)
+      (check! "gpu release" (fx= (c-dw-release st v) (dw-ok)))
+      (gpu-run-batches! cu st snaps v dtype s0 s1 (fx+ i 1)))))
+
+;; Verifies all FRAMES=8 drained GPU snapshots after stream destroy.
+(def- gpu-verify-snaps! ((snaps i64) (dtype i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i (dw-frames))
+    t
+    (progn
+      (verify-gpu-snap! (+ snaps (fx* i (snap-stride))) (fxmod i 2) dtype)
+      (gpu-verify-snaps! snaps dtype (fx+ i 1)))))
+
+;; Tests GPU streaming for offset width mode k (0 -> i32, 1 -> i64).
+(def- gpu-check-mode! ((cu i64) (snaps i64) (s0 i64) (s1 i64) (k i64)) -> bool (!io !ffi)
+  (if (fx>= k 2)
+    t
+    (let* ((dt (if (fx= k 0) (dt-i32) (dt-i64)))
+           (c (make-config! (dw-cuda) 1 dt))
+           (data (c-calloc 2 (dw-cap)))
+           (n0 (make-frame! data c 0))
+           (n2 (fx+ n0 (make-frame! (+ data n0) c 1)))
+           (src (c-calloc 1 32))
+           (v (c-calloc 1 272)))
+      (check! "gpu mem open" (fx= (c-shim-open-mem data n2 src) 0))
+      (let ((st (open-stream! src c)))
+        (gpu-run-batches! cu st snaps v dt s0 s1 0)
+        (check! "gpu destroy drains consumer" (fx= (c-dw-destroy st) (dw-ok))))
+      (gpu-verify-snaps! snaps dt 0)
+      (c-free v)
+      (c-free src)
+      (c-free data)
+      (c-free c)
+      (gpu-check-mode! cu snaps s0 s1 (fx+ k 1)))))
+
+;; Writes count entries of one benchmark column at data+off and returns updated byte offset.
+(def- bench-fill-col! ((data i64) (off i64) (col i64) (cnt i64) (w i64) (i i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    off
+    (let ((val (cond
+                 ((fx= col 0) (fbits (f64 (fxmod i 512))))
+                 ((fx= col 1) (fx* i 2))
+                 ((fx= col 3) 12)
+                 ((or (fx= col 5) (fx= col 6)) (fbits 1.0))
+                 (t i))))
+      (put-le! data off val w)
+      (bench-fill-col! data (fx+ off w) col cnt w (fx+ i 1)))))
+
+;; Fills all 7 columns of the 4096x32 GPU benchmark frame.
+(def- bench-fill-all-cols! ((data i64) (off i64) (counts (list i64)) (widths (list i64)) (col i64)) -> i64 !ffi
+  (if (fx>= col 7)
+    off
+    (progn
+      (mark-col! data col off)
+      (let ((next-off (bench-fill-col! data off col (car counts) (car widths) 0)))
+        (bench-fill-all-cols! data next-off (cdr counts) (cdr widths) (fx+ col 1))))))
+
+;; Runs 128 GPU batches on stream for the ALDW benchmark.
+(def- bench-gpu-loop! ((st i64) (stream i64) (v i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 128)
+    t
+    (progn
+      (check! "bench acquire" (fx= (next-batch! st stream v) (dw-ok)))
+      (check! "bench release" (fx= (c-dw-release st v) (dw-ok)))
+      (bench-gpu-loop! st stream v (fx+ i 1)))))
+
+;; Runs the 128-batch 4096x32 GPU streaming benchmark matching test_rt_dw_stream.c:bench_gpu.
+(def- bench-gpu! ((stream i64)) -> bool (!io !ffi)
+  (let* ((rows 4096)
+         (cols 32)
+         (tables 4)
+         (events 12)
+         (counts (list (fx* rows cols) (fx+ (fx* rows tables) 1) (fx* (fx* rows tables) 2)
+                       rows (fx* rows events) rows rows))
+         (widths (list 4 4 8 4 8 4 4))
+         (n (fx+ (dw-hdr-bytes)
+                 (fx+ (fx* (fx* rows cols) 4)
+                      (fx+ (fx* (fx+ (fx* rows tables) 1) 4)
+                           (fx+ (fx* (fx* (fx* rows tables) 2) 8)
+                                (fx+ (fx* rows 4)
+                                     (fx+ (fx* (fx* rows events) 8)
+                                          (fx+ (fx* rows 4) (fx* rows 4)))))))))
+         (blk (c-calloc 1 512))
+         (tab-p (+ blk 96))
+         (mu-p (+ blk 128))
+         (iv-p (+ blk 256))
+         (data (c-calloc 1 n))
+         (src (c-calloc 1 32))
+         (v (c-calloc 1 272)))
+    (check! "bench alloc" (and (not (= blk 0)) (not (= data 0))))
+    (write-i64-list! tab-p (list 257 8191 131071 1048573) 0)
+    (let ((_fill-iv (fill-f32-const! iv-p (fbits 1.0) 0 cols)))
+      (put-u32-le! blk 0 rows)
+      (put-u32-le! blk 4 cols)
+      (put-u32-le! blk 8 tables)
+      (put-u32-le! blk 12 1)
+      (put-u32-le! blk 16 8)
+      (put-u32-le! blk 20 1)
+      (put-u32-le! blk 24 (dw-cuda))
+      (put-u32-le! blk 28 1)
+      (put-u32-le! blk 32 (dt-i32))
+      (ffi-write-i64 blk 40 (fx* (fx* rows tables) 2))
+      (ffi-write-i64 blk 48 (fx* rows events))
+      (ffi-write-i64 blk 56 n)
+      (ffi-write-i64 blk 64 tab-p)
+      (ffi-write-i64 blk 72 0)
+      (ffi-write-i64 blk 80 mu-p)
+      (ffi-write-i64 blk 88 iv-p)
+      (write-frame-hdr! data blk 16777216 (fx* (fx* rows tables) 2) (fx* rows events))
+      (ffi-write-i64 data 56 n)
+      (let ((end-off (bench-fill-all-cols! data (dw-hdr-bytes) counts widths 0)))
+        (check! "bench frame exact len" (fx= end-off n)))
+      (check! "bench mem open" (fx= (c-shim-open-mem data n src) 0))
+      (let* ((t0 (c-shim-now-sec))
+             (st (open-stream! src blk))
+             (setup (f64- (c-shim-now-sec) t0))
+             (t1 (c-shim-now-sec)))
+        (bench-gpu-loop! st stream v 0)
+        (check! "bench destroy" (fx= (c-dw-destroy st) (dw-ok)))
+        (let* ((sec (f64- (c-shim-now-sec) t1))
+               (bps (if (f64> sec 0.0) (f64/ 128.0 sec) 0.0)))
+          (print (cat "[GPU] " (str (f64->int bps)) " batches/s (4096 rows x 32 columns, setup=" (str setup) "s)")))))
+    (c-free v)
+    (c-free src)
+    (c-free data)
+    (c-free blk)
+    t))
+
+;; Writes count copies of raw f32 bit pattern bits into dst.
+(def- fill-f32-const! ((dst i64) (bits i64) (i i64) (cnt i64)) -> bool !ffi
+  (if (fx>= i cnt)
+    t
+    (progn (put-u32-le! dst (fx* i 4) bits) (fill-f32-const! dst bits (fx+ i 1) cnt))))
+
+;; Exercises live CUDA backend if sm_80+ device is present; returns true if CUDA ran, nil if skipped.
+(def- test-gpu! () -> bool (!io !ffi)
+  (let ((hp (c-calloc 1 8))
+        (s0p (c-calloc 1 8))
+        (s1p (c-calloc 1 8))
+        (why (c-calloc 1 256)))
+    (let ((rc (c-shim-cuda-init hp s0p s1p why 256)))
+      (cond
+        ((fx= rc 0)
+         (let ((reason (read-cstr why)))
+           (print (cat "[SKIP] live CUDA: " reason))
+           (c-free why)
+           (c-free s1p)
+           (c-free s0p)
+           (c-free hp)
+           nil))
+        ((fx= rc 1)
+         (let* ((cu (ffi-read-i64 hp 0))
+                (s0 (ffi-read-i64 s0p 0))
+                (s1 (ffi-read-i64 s1p 0))
+                (snp (c-calloc 1 8)))
+           (check! "cuMemHostAlloc" (fx= (c-shim-cuda-host-alloc cu snp (fx* (dw-frames) (snap-stride))) 0))
+           (let ((snaps (ffi-read-i64 snp 0)))
+             (gpu-check-mode! cu snaps s0 s1 0)
+             (check! "cuMemFreeHost" (fx= (c-shim-cuda-host-free cu snaps) 0)))
+           (print "[PASS] live CUDA: exact dense/hash/UHM parity, two compute streams")
+           (bench-gpu! s0)
+           (check! "cuda fini" (fx= (c-shim-cuda-fini cu) 0))
+           (c-free snp)
+           (c-free why)
+           (c-free s1p)
+           (c-free s0p)
+           (c-free hp)
+           t))
+        (t
+         (c-free why)
+         (c-free s1p)
+         (c-free s0p)
+         (c-free hp)
+         (check! "cuda init driver error" nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Writes HI_N+1 sequential i64 offsets into buf at off.
+(def- write-hi-offs! ((buf i64) (off i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx> i n)
+    t
+    (progn
+      (ffi-write-u64 buf (fx+ off (fx* i 8)) (u64 i))
+      (write-hi-offs! buf off (fx+ i 1) n))))
+
+;; Writes n 1-element RLE runs with >= 2^60 u64 values (0xE000000000000000 + i*7919) into buf at off.
+(def- write-hi-rle-runs! ((buf i64) (off i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((base (u64-shl (u64 14) (u64 60)))
+           (val (u64+ base (u64 (fx* i 7919))))
+           (ro (fx+ off (fx* i 12))))
+      (put-u32-le! buf ro 1)
+      (ffi-write-u64 buf (fx+ ro 4) val)
+      (write-hi-rle-runs! buf off (fx+ i 1) n))))
+
+;; Verifies n hashed >= 2^60 sparse IDs in slab bk against rt_dw_hash_ref (full 64-bit u64 parity).
+(def- check-hi-hashed! ((bk i64) (seed int) (rows int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((base (u64-shl (u64 14) (u64 60)))
+           (id (u64+ base (u64 (fx* i 7919))))
+           (got (ffi-read-u64 bk (fx* i 8)))
+           (want (c-dw-hash-ref id seed rows)))
+      (check! "hi-u64 RLE+hash parity" (u64= got want))
+      (check-hi-hashed! bk seed rows (fx+ i 1) n))))
+
+;; Pure-Alien regression: >= 128 RLE runs & >= 128 >= 2^60 sparse IDs + rows > 2^61 through public rt_dw_stream
+;; (guards against freestanding scratch-arena exhaustion on high-bit u64 values in loops).
+(def- test-hi-u64-rle-and-hash! () -> bool (!io !ffi)
+  (let* ((hi-n 128)
+         (o1 (dw-hdr-bytes))
+         (o2 (fx+ o1 (fx* (fx+ hi-n 1) 8)))
+         (rle-bytes (fx+ 4 (fx* hi-n 12)))
+         (fsz (fx+ o2 rle-bytes))
+         (hf (c-calloc 1 fsz))
+         (cfg (c-calloc 1 96))
+         (tr (c-calloc 1 8))
+         (src (c-calloc 1 32))
+         (v (c-calloc 1 280))
+         (rows (u64+ (u64-shl (u64 1) (u64 61)) (u64 7)))
+         (seed (u64-or (u64-shl (u64 3405691582) (u64 32)) (u64 305419896))))
+    (ffi-write-u64 tr 0 rows)
+    (put-u32-le! cfg 0 hi-n)
+    (put-u32-le! cfg 8 1)
+    (put-u32-le! cfg 24 0)
+    (put-u32-le! cfg 32 (dt-i64))
+    (ffi-write-i64 cfg 40 hi-n)
+    (ffi-write-i64 cfg 56 1048576)
+    (ffi-write-i64 cfg 64 tr)
+    (ffi-write-u64 cfg 72 seed)
+    ;; flags: col 2 (sparse_ids) encoded with RT_DW_CODEC(2, RT_DW_RLE=1) = 1 << 6 = 64.
+    (write-frame-hdr! hf cfg 64 hi-n 0)
+    (ffi-write-i64 hf 56 fsz)
+    (mark-col! hf 0 o1)
+    (mark-col! hf 1 o1)
+    (mark-col! hf 2 o2)
+    (mark-col! hf 3 fsz)
+    (mark-col! hf 4 fsz)
+    (mark-col! hf 5 fsz)
+    (mark-col! hf 6 fsz)
+    (write-hi-offs! hf o1 0 hi-n)
+    (put-u32-le! hf o2 hi-n)
+    (write-hi-rle-runs! hf (fx+ o2 4) 0 hi-n)
+    (check! "hi-u64 mem open" (fx= (c-shim-open-mem hf fsz src) 0))
+    (let ((st (open-stream! src cfg)))
+      (check! "hi-u64 acquire ok" (fx= (next-batch! st 0 v) (dw-ok)))
+      (check-hi-hashed! (ffi-read-i64 v 40) seed rows 0 hi-n)
+      (check! "hi-u64 release ok" (fx= (c-dw-release st v) (dw-ok)))
+      (check! "hi-u64 destroy ok" (fx= (c-dw-destroy st) (dw-ok))))
+    (c-free v)
+    (c-free src)
+    (c-free tr)
+    (c-free cfg)
+    (c-free hf)
+    t))
+
+;; Main entrypoint: runs CPU + live CUDA (honoring RT_DW_REQUIRE_CUDA=1) verification suites.
+(def main () -> i64 (!io !ffi)
+  (test-refs!)
+  (test-sources!)
+  (test-hi-u64-rle-and-hash!)
+  (test-invalid!)
+  (test-custom-loop! 0)
+  (print "[PASS] CPU: references, file/pipe/mem/socket/custom sources, hi-u64 RLE+hash, invalid frames, limits")
+  (let ((ran-cuda (test-gpu!))
+        (req (getenv-str "RT_DW_REQUIRE_CUDA")))
+    (if (and (not ran-cuda) (equal req "1"))
+      (progn
+        (print-err "[FAIL] live CUDA is required (RT_DW_REQUIRE_CUDA=1)")
+        1)
+      0)))

@@ -1,0 +1,881 @@
+;;; tests/ml/ffi/m17_ffi_rt_public_cabi_test.aln
+;;; Pure-Alien C-ABI public API regression suite for libalien_ml_rt.so.
+;;; Retires the pure public-API selftests from ext/ml/alien_ml_rt_lib.c
+;;; (st_session, st_mmap_truncated, st_large_plan, st_large_batch,
+;;; st_dlpack_mode, st_dlpack_edges, st_bmm_ex; ~600 C LOC) with full assertion parity
+;;; (run under plain -O3, ASan+UBSan+LSan when available, and Valgrind in m13_ffi_inproc_rt_test).
+
+(import str :as s)
+
+;; C shim for DLManagedTensor->deleter invocation and O_NOFOLLOW/O_EXCL POSIX file helpers.
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-unlink "unlink" ((p c-str)) -> i32)
+(extern-c c-ftruncate "rtp_ftruncate_file" ((p c-str) (len i64)) -> i32)
+(extern-c c-dlp-del "rtp_call_deleter" ((mt c-ptr)) -> void)
+(extern-c c-write-f32-file "rtp_write_f32_file" ((path c-str) (vals c-ptr) (n i32)) -> i32)
+(extern-c c-pread-f32-file "rtp_pread_f32_file" ((path c-str) (out c-ptr) (n i32)) -> i32)
+(extern-c c-copy-u32 "rtp_copy_u32" ((dst c-ptr) (src c-ptr) (n i64)) -> void)
+(extern-c c-load-u32 "rtp_load_u32" ((p c-ptr) (idx i64)) -> u32)
+(extern-c c-store-u32 "rtp_store_u32" ((p c-ptr) (idx i64) (v u32)) -> void)
+
+;; Public libalien_ml_rt.so C-ABI entrypoints (ext/ml/rt_ffi_api.h).
+(extern-c ffi-abi-ver "alien_ml_ffi_abi_version" () -> u32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-sess-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload-f32-f64 "alien_ml_ffi_upload_f32_from_f64" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-write "alien_ml_ffi_write" ((st c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+(extern-c ffi-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-download-f64 "alien_ml_ffi_download_f32_as_f64" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (v c-ptr)) -> i32)
+(extern-c ffi-ptr "alien_ml_ffi_tensor_ptr" ((st c-ptr) (h u64) (odt c-ptr) (on c-ptr)) -> c-ptr)
+(extern-c ffi-dlp-export "alien_ml_ffi_dlpack_export" ((st c-ptr) (h u64) (nd i32) (shp c-ptr) (omt c-ptr)) -> i32)
+(extern-c ffi-dlp-stats "alien_ml_ffi_dlpack_stats" ((ol c-ptr) (od c-ptr) (ob c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c ffi-plan-run "alien_ml_ffi_plan_run"
+  ((st c-ptr) (pid i64) (ins c-ptr) (nin i32) (don c-ptr) (ndon i32) (outs c-ptr) (ocap i32) (nout c-ptr)) -> i32)
+(extern-c ffi-plan-handles "alien_ml_ffi_plan_run_handles"
+  ((st c-ptr) (pid i32) (ins c-ptr) (nin i32) (outs c-ptr) (mout i32) (on c-ptr) (fl u32)) -> i32)
+(extern-c ffi-plan-sync-io "alien_ml_ffi_plan_sync_io"
+  ((st c-ptr) (pid i32) (ins c-ptr) (ih c-ptr) (inb c-ptr) (nin i32)
+   (outs c-ptr) (oh c-ptr) (oc c-ptr) (onb c-ptr) (mout i32) (on c-ptr) (fl u32)) -> i32)
+(extern-c ffi-pa-step "alien_ml_ffi_paged_attn_step"
+  ((st c-ptr) (hs c-ptr) (nnew i64) (b i64) (nh i64) (nkv i64) (mb i64) (cau i32) (sc f64) (oh c-ptr)) -> i32)
+(extern-c ffi-qgemm-step "alien_ml_ffi_qgemm_step"
+  ((st c-ptr) (mode c-str) (ha u64) (hqw u64) (hs u64) (m i64) (n i64) (k i64) (oh c-ptr)) -> i32)
+(extern-c ffi-up-multi "alien_ml_ffi_upload_multi"
+  ((st c-ptr) (cnt i32) (dts c-ptr) (ps c-ptr) (ns c-ptr) (oh c-ptr)) -> i32)
+(extern-c ffi-up-multi-into "alien_ml_ffi_upload_multi_into"
+  ((st c-ptr) (cnt i32) (hs c-ptr) (ps c-ptr) (nb c-ptr)) -> i32)
+(extern-c ffi-dn-multi "alien_ml_ffi_download_multi"
+  ((st c-ptr) (cnt i32) (hs c-ptr) (ds c-ptr) (cs c-ptr) (onb c-ptr)) -> i32)
+
+;; Fail-closed assertion helper.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "FAIL m17_ffi_rt_public: " msg)) (error msg))))
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (check! (not (= p 0)) (cat "calloc " what))
+    p))
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Calls alien_ml_ffi_rpc on Alien string `line` (supporting embedded NUL bytes) with explicit out buffer/cap.
+(def- rpc-str-raw! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int)) -> i64 (!io !ffi)
+  (let* ((n (len line))
+         (cb (alloc! (if (fx> n 0) n 1) 1 "rpc_cmd")))
+    (if (fx> n 0) (ffi-write-bytes cb n line) nil)
+    (let ((rc (ffi-rpc st cb n out-buf out-cap olen-p)))
+      (c-free cb)
+      rc)))
+
+;; Runs one V1 RPC line and returns (rc . response-string).
+(def- rpc! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int)) -> (pair i64 str) (!io !ffi)
+  (let* ((rc (rpc-str-raw! st line out-buf out-cap olen-p))
+         (n (ffi-read-i64-fx olen-p 0))
+         (cap (if (fx< n out-cap) n out-cap)))
+    (cons rc (if (fx> cap 0) (ffi-read-str out-buf cap) ""))))
+
+;; Runs one V1 RPC line asserting BOTH transport rc == RT_FFI_OK (0) and expected wire reply prefix.
+(def- rpc-expect! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int) (pfx str) (msg str)) -> str (!io !ffi)
+  (let* ((r (rpc! st line out-buf out-cap olen-p))
+         (rc (car r))
+         (resp (cdr r)))
+    (check! (and (fx= rc 0) (s/starts-with resp pfx))
+            (cat msg " (rc=" (str rc) ", got=" resp ")"))
+    resp))
+
+;; Runs one V1 RPC line expecting "OK <id> <u64>" and returns the parsed u64 handle/id.
+(def- rpc-op! ((st int) (line str) (out-buf int) (out-cap i64) (olen-p int)) -> int (!io !ffi)
+  (let* ((r (rpc! st line out-buf out-cap olen-p))
+         (rc (car r))
+         (resp (cdr r)))
+    (check! (and (fx= rc 0) (s/starts-with resp "OK ")) (cat "rpc-op expected OK for " line " got=" resp))
+    (let* ((sp1 (string-find resp " " 3))
+           (tail (if (fx>= sp1 0) (s/trim (sub resp (fx+ sp1 1) (len resp))) ""))
+           (sp2 (string-find tail " " 0))
+           (tok (if (fx>= sp2 0) (sub tail 0 sp2) tail)))
+      (check! (fx> (len tok) 0) (cat "rpc-op missing handle in " resp))
+      (int tok))))
+
+;; Reads process-wide DLPack stats as #(live detached detached_bytes), seeding nonzero sentinels and asserting rc == 0.
+(def- dlp-stats! () -> (vec i64) (!io !ffi)
+  (let ((b (alloc! 3 8 "dlp_stats")))
+    (ffi-write-i64 b 0 -777)
+    (ffi-write-i64 b 8 -778)
+    (ffi-write-i64 b 16 -779)
+    (check! (fx= (ffi-dlp-stats b (+ b 8) (+ b 16)) 0) "alien_ml_ffi_dlpack_stats rc == 0")
+    (let ((v (vec (ffi-read-i64-fx b 0) (ffi-read-i64-fx b 8) (ffi-read-i64-fx b 16))))
+      (c-free b)
+      v)))
+
+;; Converts an f32 IEEE-754 bit pattern (u32) to BF16 (u16, round-to-nearest-even).
+(def- f32-bits->bf16 ((u i64)) -> i64
+  (if (fx> (fxand u 2147483647) 2139095040)
+    (fxor (fxshr u 16) 64)
+    (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16)))
+
+;; Converts an f32 IEEE-754 bit pattern (u32) to F16 (u16, normal values used in BMM_EX).
+(def- f32-bits->f16 ((u i64)) -> i64
+  (let* ((s16 (fxand (fxshr u 16) 32768))
+         (e32 (fxand (fxshr u 23) 255))
+         (m23 (fxand u 8388607)))
+    (cond
+      ((fx= e32 0) s16)
+      ((fx= e32 255) (fxor s16 (if (fx= m23 0) 31744 (fxor 32256 (fxshr m23 13)))))
+      (t
+       (let ((e (fx- e32 127)))
+         (cond
+           ((fx> e 15) (fxor s16 31744))
+           ((fx< e -14) s16)
+           (t
+            (let* ((sig (fxor 8388608 m23))
+                   (q (fxshr sig 13))
+                   (rem (fxand sig 8191))
+                   (q2 (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q 1) 0)))) (fx+ q 1) q)))
+              (if (fx= q2 2048)
+                (fxor s16 (fxshl (fx+ e 16) 10))
+                (fxor s16 (fxor (fxshl (fx+ e 15) 10) (fxand q2 1023))))))))))))
+
+;; Renormalizes a non-zero F16 subnormal mantissa (1..1023) to IEEE-754 binary32 bits with sign s.
+(def- f16-subnorm->f32 ((s i64) (m i64) (exp i64)) -> i64
+  (if (not (fx= (fxand m 1024) 0))
+    (fxor s (fxor (fxshl exp 23) (fxshl (fxand m 1023) 13)))
+    (f16-subnorm->f32 s (fxshl m 1) (fx- exp 1))))
+
+;; Converts an F16 (u16) bit pattern to an F32 IEEE-754 u32 bit pattern (exact for all 65536 values).
+(def- f16->f32-bits ((h i64)) -> i64
+  (let* ((s (fxshl (fxand h 32768) 16))
+         (e (fxand (fxshr h 10) 31))
+         (m (fxand h 1023)))
+    (cond
+      ((fx= e 0) (if (fx= m 0) s (f16-subnorm->f32 s m 113)))
+      ((fx= e 31) (fxor s (if (fx= m 0) 2139095040 (fxor 2143289344 (fxshl m 13)))))
+      (t (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+;; Pure-Alien IEEE-754 binary32 non-fused multiply-add (acc + (float)(a * b)) via hardware cvtsd2ss/cvtss2sd.
+(def- f32-mul-add ((ab i64) (bb i64) (accb i64)) -> i64
+  (let* ((prod (f32-bits->f64 (f64->f32-bits (f64* (f32-bits->f64 ab) (f32-bits->f64 bb))))))
+    (f64->f32-bits (f64+ (f32-bits->f64 accb) prod))))
+
+;; Pure-Alien IEEE-754 binary32 scale ((float)(s * x)); mathematically exact (24x24 = 48 <= 53 f64 bits).
+(def- f32-scale ((sb i64) (xb i64)) -> i64
+  (f64->f32-bits (f64* (f32-bits->f64 sb) (f32-bits->f64 xb))))
+
+;; Compares nbytes of raw memory at p1 and p2 byte-for-byte.
+(def- mem-eq? ((p1 int) (p2 int) (n i64)) -> bool !ffi
+  (ffi-memeq p1 0 p2 0 n))
+
+;; Fills an array of n f32 slots with (float)i * step + bias.
+(def- fill-f32-lin! ((p int) (i i64) (n i64) (step f64) (bias f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64+ (f64* (f64 i) step) bias)))
+      (fill-f32-lin! p (fx+ i 1) n step bias))))
+
+;; Fills an array of n f32 slots with a constant f32 bit pattern.
+(def- fill-f32-const! ((p int) (i i64) (n i64) (bits i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) bits)
+      (fill-f32-const! p (fx+ i 1) n bits))))
+
+;; Adds delta (f64) to every f32 element in p[0..n) and returns the f64 sum.
+(def- add-and-sum-f32! ((p int) (i i64) (n i64) (delta f64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((v (f64+ (f32-bits->f64 (ffi-read-u32 p (fx* i 4))) delta)))
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits v))
+      (add-and-sum-f32! p (fx+ i 1) n delta (f64+ acc (f32-bits->f64 (ffi-read-u32 p (fx* i 4))))))))
+
+;; Counts how many f32 elements in p[0..n) differ from want-bits.
+(def- count-ne-f32 ((p int) (i i64) (n i64) (want-bits i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i n)
+    bad
+    (count-ne-f32 p (fx+ i 1) n want-bits
+                  (if (fx= (ffi-read-u32 p (fx* i 4)) want-bits) bad (fx+ bad 1)))))
+
+;; Fills n f32 slots with ((i * mul) mod modv) * 0.1 - bias (matching st_session qgemm inputs).
+(def- fill-qgemm-buf! ((p int) (i i64) (n i64) (mul i64) (modv i64) (bias f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64- (f64* (f64 (fxmod (fx* i mul) modv)) 0.1) bias)))
+      (fill-qgemm-buf! p (fx+ i 1) n mul modv bias))))
+
+;; Computes f64 dot product of the first n f32 elements at pa and pb.
+(def- dot-f32-ref ((pa int) (pb int) (k i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k n)
+    acc
+    (dot-f32-ref pa pb (fx+ k 1) n
+                 (f64+ acc (f64* (f32-bits->f64 (ffi-read-u32 pa (fx* k 4)))
+                                 (f32-bits->f64 (ffi-read-u32 pb (fx* k 4))))))))
+
+;; Fills u64 array `uarr` and i64 array `sarr` with `n` copies of handle `h`.
+(def- fill-handle-pair! ((uarr int) (sarr int) (h int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-u64 uarr (fx* i 8) h)
+      (ffi-write-i64 sarr (fx* i 8) h)
+      (fill-handle-pair! uarr sarr h (fx+ i 1) n))))
+
+;; Frees `n` handles stored as u64 elements in `arr`.
+(def- free-handle-arr! ((st int) (arr int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! (fx= (ffi-free st (ffi-read-u64 arr (fx* i 8))) 0) "free large-plan output")
+      (free-handle-arr! st arr (fx+ i 1) n))))
+
+;; Populates the 4096-element multi-upload/download descriptor arrays for test-large-batch!.
+(def- init-large-batch! ((dts int) (srcs int) (dsts int) (nums int) (caps int)
+                         (vals int) (cnst int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 dts (fx* i 4) 9)
+      (ffi-write-ptr srcs (fx* i 8) cnst)
+      (ffi-write-ptr dsts (fx* i 8) (+ vals i))
+      (ffi-write-i64 nums (fx* i 8) 1)
+      (ffi-write-u64 caps (fx* i 8) 1)
+      (init-large-batch! dts srcs dsts nums caps vals cnst (fx+ i 1) n))))
+
+;; Verifies all n downloaded u8 batch payloads and copied byte counts match expected values.
+(def- check-large-batch ((cop int) (vals int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((want (if (fx= i (fx- n 1)) 231 17)))
+      (if (and (= (ffi-read-u64 cop (fx* i 8)) 1) (fx= (ffi-read-u8 vals i) want))
+        (check-large-batch cop vals (fx+ i 1) n)
+        nil))))
+
+;; Populates A_bf16[12] and B_f16[12] from f64 reference vectors for test-bmm-ex!.
+(def- init-bmm-ab! ((abf int) (bf16 int) (av (vec f64)) (bv (vec f64)) (i i64)) -> bool !ffi
+  (if (fx>= i 12)
+    t
+    (progn
+      (ffi-write-u16 abf (fx* i 2) (f32-bits->bf16 (f64->f32-bits (at av i))))
+      (ffi-write-u16 bf16 (fx* i 2) (f32-bits->f16 (f64->f32-bits (at bv i))))
+      (init-bmm-ab! abf bf16 av bv (fx+ i 1)))))
+
+;; Creates a 16-float file at path and opens it via TBE_MMAP_OPEN (writable: 0 or 1).
+(def- map-fixture! ((st int) (path str) (writable i64) (ob int) (olen int)) -> int (!io !ffi)
+  (let ((w (alloc! 16 4 "map_fix")))
+    (fill-f32-lin! w 0 16 1.0 0.0)
+    (check! (fx= (c-write-f32-file path w 16) 0) (cat "write fixture " path))
+    (c-free w)
+    (rpc-op! st (cat "V1 14 TBE_MMAP_OPEN " path " f32 16 " (str writable)) ob 4096 olen)))
+
+;; Exact port of st_mmap_truncated: verifies caught SIGBUS -> RT_FFI_E_RPC "ERR_IO ..." on all copy APIs.
+(def- test-mmap-truncated! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> bool (!io !ffi)
+  (let* ((ro (cat tmp-dir "/trunc_ro_" (str rnd) ".bin"))
+         (rw (cat tmp-dir "/trunc_rw_" (str rnd) ".bin"))
+         (hro (map-fixture! st ro 0 ob olen))
+         (hrw (map-fixture! st rw 1 ob olen))
+         (y (alloc! 16 4 "trunc_y"))
+         (yd (alloc! 16 8 "trunc_yd"))
+         (got-p (alloc! 2 8 "trunc_got")))
+    (check! (and (fx= (ffi-download-f32 st hro y 16 got-p) 0)
+                 (fx= (ffi-read-i64-fx got-p 0) 16)
+                 (f64= (f32-bits->f64 (ffi-read-u32 y 60)) 15.0)
+                 (fx= (ffi-write st hrw y 64) 0))
+            "copies of intact mappings")
+    (check! (and (fx= (c-ftruncate ro 0) 0) (fx= (c-ftruncate rw 0) 0)) "truncate mapped files")
+    (check! (and (fx= (ffi-download st hro y 64 (+ got-p 8)) -5) (s/starts-with (last-err) "ERR_IO "))
+            "download of truncated mapping fails with ERR_IO")
+    (check! (and (fx= (ffi-download-f32 st hro y 16 got-p) -5) (s/starts-with (last-err) "ERR_IO "))
+            "download_f32 of truncated mapping fails with ERR_IO")
+    (check! (and (fx= (ffi-download-f64 st hro yd 16 got-p) -5) (s/starts-with (last-err) "ERR_IO "))
+            "download_f32_as_f64 of truncated mapping fails with ERR_IO")
+    (check! (and (fx= (ffi-write st hrw y 64) -5) (s/starts-with (last-err) "ERR_IO "))
+            "write into truncated shared mapping fails with ERR_IO")
+    (let ((pr (rpc! st "V1 15 PING" ob 4096 olen)))
+      (check! (and (fx= (car pr) 0) (equal (cdr pr) "OK 15 PONG\n"))
+              "session keeps working after caught SIGBUS faults"))
+    (check! (and (fx= (ffi-free st hro) 0) (fx= (ffi-free st hrw) 0)) "free truncated mappings")
+    (c-unlink ro)
+    (c-unlink rw)
+    (c-free y)
+    (c-free yd)
+    (c-free got-p)
+    t))
+
+;; Exercises protocol framing, typed upload/download, zero-copy views, DLPack export, and mmap RO/truncation.
+(def- test-session-basics! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> (pair int int) (!io !ffi)
+  (let* ((r-ping (rpc! st "V1 7 PING\n" ob 4096 olen))
+         (r-shmi (rpc! st "V1 8 SHM_INIT" ob 4096 olen))
+         (cr-cmd "V1 9 PING\r")
+         (rc-cr (rpc-str-raw! st cr-cmd ob 4096 olen))
+         (n-cr (ffi-read-i64-fx olen 0))
+         (s-cr (ffi-read-str ob n-cr))
+         (nul-buf (alloc! 16 1 "nul_cmd")))
+    (check! (and (fx= (car r-ping) 0) (equal (cdr r-ping) "OK 7 PONG\n")) "PING round trip")
+    (check! (and (fx= (car r-shmi) 0) (s/starts-with (cdr r-shmi) "ERR 8 0 ERR_UNSUPPORTED ")) "SHM_INIT refused")
+    (check! (and (fx= rc-cr 0) (fx= n-cr (len "ERR 0 0 ERR_PARSE CR not allowed\n"))
+                 (s/starts-with s-cr "ERR 0 0 ERR_PARSE CR"))
+            "CR framing error text matches SHM ring")
+    (ffi-write-bytes nul-buf 7 "V1 9 PI")
+    (ffi-write-u8 nul-buf 7 0)
+    (ffi-write-bytes (+ nul-buf 8) 2 "NG")
+    (check! (and (fx= (ffi-rpc st nul-buf 10 ob 4096 olen) 0)
+                 (s/starts-with (ffi-read-str ob (ffi-read-i64-fx olen 0)) "ERR 0 0 ERR_PARSE NUL"))
+            "NUL framing error")
+    (c-free nul-buf)
+    (check! (and (fx= (rpc-str-raw! st "V1 10 INFO" ob 8 olen) -4) (fx<= (ffi-read-i64-fx olen 0) 8))
+            "short out_cap reports overflow")
+    (check! (fx= (rpc-str-raw! st "V1 10 PING" 0 8 olen) -1) "NULL out rejected")
+    (check! (and (fx= (rpc-str-raw! st cr-cmd ob 8 olen) -4) (fx= (ffi-read-i64-fx olen 0) 8))
+            "truncated framing error reports overflow")
+    (rpc-expect! st "V1 11 SHM_BOGUS" ob 4096 olen "ERR 11 0 ERR_UNSUPPORTED " "SHM_BOGUS refused")
+    (rpc-expect! st "V1 12 SHM_DETACH" ob 4096 olen "ERR 12 0 ERR_UNSUPPORTED " "SHM_DETACH refused")
+    (rpc-expect! st "V1 0000000000000000000000000000000000000013 SHM_ENTER" ob 4096 olen
+                 "ERR 13 0 ERR_UNSUPPORTED " "zero-padded req_id SHM_ENTER refused")
+    (rpc-expect! st "garbage" ob 4096 olen "ERR 0 0 ERR_PARSE" "garbage -> ERR_PARSE"))
+  ;; Typed upload/download, zero-copy views, DLPack exports, mmap RO + truncation, writes & zero-elem.
+  (let ((x (alloc! 48 4 "sess_x"))
+        (y (alloc! 48 4 "sess_y"))
+        (xd (alloc! 48 8 "sess_xd"))
+        (z (alloc! 48 4 "sess_z"))
+        (sc (alloc! 16 8 "sess_sc"))
+        (view (alloc! 64 1 "sess_view")))
+    (fill-f32-lin! x 0 48 0.25 -3.0)
+    (check! (and (fx= (ffi-upload-f32 st x 48 sc) 0) (not (= (ffi-read-u64 sc 0) 0))) "upload_f32")
+    (let ((hx (ffi-read-u64 sc 0)))
+      (check! (and (fx= (ffi-download-f32 st hx y 48 (+ sc 8)) 0)
+                   (fx= (ffi-read-i64-fx sc 8) 48) (mem-eq? x y 192))
+              "download_f32 round trip")
+      (check! (and (fx= (ffi-download-f32 st hx y 47 (+ sc 8)) -4) (fx= (ffi-read-i64-fx sc 8) 48))
+              "short f32 dst overflows")
+      (check! (and (fx= (ffi-download-f64 st hx xd 48 (+ sc 8)) 0)
+                   (f64= (ffi-read-f64 xd 40) (f32-bits->f64 (ffi-read-u32 x 20))))
+              "download_f32_as_f64 widens exactly")
+      (check! (fx= (ffi-upload-f32-f64 st xd 48 (+ sc 16)) 0) "upload_f32_from_f64")
+      (let* ((hxd (ffi-read-u64 sc 16))
+             (px (ffi-ptr st hxd (+ sc 24) (+ sc 32))))
+        (check! (and (not (= px 0)) (fx= (ffi-read-i32 sc 24) 0)
+                     (fx= (ffi-read-i64-fx sc 32) 48) (mem-eq? px x 192))
+                "tensor_ptr zero-copy view of narrowed upload")
+        (check! (and (fx= (ffi-view st hx view) 0)
+                     (= (ffi-read-u64 view 32) 192) (fx= (ffi-read-i32 view 44) 4)
+                     (fx= (ffi-read-i32 view 48) 1) (= (ffi-read-u64 view 16) hx))
+                "tensor_view fields")
+        (ffi-write-i64 sc 40 6) (ffi-write-i64 sc 48 8) (ffi-write-u64 sc 56 0)
+        (check! (fx= (ffi-dlp-export st hx 2 (+ sc 40) (+ sc 56)) 0) "DLPack 2D export")
+        (let ((mt (ffi-read-ptr sc 56)))
+          (check! (and (not (= mt 0)) (fx= (ffi-read-i32 mt 16) 2)
+                       (= (ffi-read-i64 (ffi-read-ptr mt 24) 8) 8)
+                       (fx= (ffi-read-u8 mt 20) 2) (fx= (ffi-read-u8 mt 21) 32)
+                       (= (ffi-read-ptr mt 0) (ffi-read-ptr view 0)))
+                  "DLPack 2D fields")
+          (c-dlp-del mt))
+        (ffi-write-i64 sc 40 5) (ffi-write-i64 sc 48 8) (ffi-write-u64 sc 56 0)
+        (check! (and (fx= (ffi-dlp-export st hx 2 (+ sc 40) (+ sc 56)) -1) (= (ffi-read-ptr sc 56) 0))
+                "DLPack shape mismatch rejected")
+        (check! (fx= (ffi-dlp-export st hx 2 0 (+ sc 56)) -1) "NULL shape with ndim 2")
+        (check! (and (fx= (ffi-upload-f32 st x 1 (+ sc 64)) 0)
+                     (fx= (ffi-dlp-export st (ffi-read-u64 sc 64) 0 0 (+ sc 56)) 0))
+                "0-D DLPack scalar export")
+        (let ((mts (ffi-read-ptr sc 56)))
+          (check! (and (not (= mts 0)) (fx= (ffi-read-i32 mts 16) 0) (= (ffi-read-ptr mts 24) 0)) "0-D scalar fields")
+          (c-dlp-del mts))
+        (check! (fx= (ffi-free st (ffi-read-u64 sc 64)) 0) "free scalar")
+        (let* ((rop (cat tmp-dir "/ro_" (str rnd) ".bin"))
+               (_wro (check! (fx= (c-write-f32-file rop x 16) 0) "write RO fixture"))
+               (hm (rpc-op! st (cat "V1 13 TBE_MMAP_OPEN " rop " f32 16") ob 4096 olen)))
+          (check! (and (fx= (ffi-view st hm view) 0) (fx= (ffi-read-i32 view 56) 1)) "mmap view read-only")
+          (ffi-write-u64 sc 56 0)
+          (check! (and (fx= (ffi-dlp-export st hm 1 0 (+ sc 56)) -9) (= (ffi-read-ptr sc 56) 0))
+                  "RO mapping refused for writable DLPack")
+          (check! (fx= (ffi-write st hm x 64) -9) "write into RO mapping refused")
+          (check! (fx= (ffi-free st hm) 0) "free RO mapping")
+          (c-unlink rop))
+        (test-mmap-truncated! st tmp-dir rnd ob olen)
+        (check! (and (fx= (ffi-write st hxd z 192) 0) (fx= (ffi-read-u32 px 28) 0)) "in-place write")
+        (check! (fx= (ffi-write st hxd z 4) -1) "short write rejected")
+        (check! (and (fx= (ffi-write st hx (ffi-ptr st hx 0 0) 192) 0)
+                     (fx= (ffi-download-f32 st hx y 48 (+ sc 8)) 0) (mem-eq? x y 192))
+                "self-aliasing write no-op")
+        (check! (fx= (ffi-upload st 42 x 1 (+ sc 72)) -8) "unknown dtype code")
+        (check! (fx= (ffi-upload st 9 0 0 (+ sc 72)) 0) "zero-element upload")
+        (let ((he (ffi-read-u64 sc 72)))
+          (ffi-write-u64 sc 80 99)
+          (check! (and (fx= (ffi-download st he 0 0 (+ sc 80)) 0) (= (ffi-read-u64 sc 80) 0)) "zero-element download")
+          (check! (fx= (ffi-free st he) 0) "free zero-element tensor")
+          (check! (fx= (ffi-free st he) -7) "double free is stale")
+          (check! (fx= (ffi-download st he y 192 (+ sc 80)) -7) "download of freed handle")
+          (check! (= (ffi-ptr st he 0 0) 0) "tensor_ptr of freed handle"))
+        (c-free x) (c-free y) (c-free xd) (c-free z) (c-free sc) (c-free view)
+        (cons hx hxd)))))
+
+;; Exercises plan_run, paged_attn_step, qgemm_step, stats, SHUTDOWN, and destroy in one session round.
+(def- test-session-ops! ((st int) (hx int) (hxd int) (rnd i64) (ob int) (olen int)) -> bool (!io !ffi)
+  (let* ((pid (rpc-op! st "V1 20 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:1;EW_UNARY relu r:0"
+                       ob 4096 olen))
+         (sc (alloc! 32 8 "ops_sc"))
+         (y (alloc! 48 4 "ops_y"))
+         (view (alloc! 64 1 "ops_v")))
+    (ffi-write-u64 sc 0 hx) (ffi-write-u64 sc 8 hxd)
+    (check! (and (fx= (ffi-plan-run st pid sc 2 0 0 (+ sc 16) 4 (+ sc 48)) 0)
+                 (fx= (ffi-read-i32 sc 48) 1))
+            "plan_run")
+    (let ((ho (ffi-read-u64 sc 16)))
+      (check! (and (fx= (ffi-download-f32 st ho y 48 (+ sc 56)) 0)
+                   (f64= (f32-bits->f64 (ffi-read-u32 y 0)) 0.0)
+                   (f64= (f32-bits->f64 (ffi-read-u32 y 188)) (f64- (f64* 47.0 0.25) 3.0)))
+              "plan output relu(x + 0)")
+      (check! (fx= (ffi-free st ho) 0) "free plan output"))
+    (check! (and (fx= (ffi-plan-run st pid sc 1 0 0 (+ sc 16) 4 (+ sc 48)) -5)
+                 (s/contains (last-err) "input count"))
+            "plan_run input count mismatch")
+    (ffi-write-i64 sc 64 -777)
+    (ffi-write-i64 sc 80 -778)
+    (check! (fx= (ffi-stats st (+ sc 64) 0 0) 0) "pre-donation ffi_stats rc == 0")
+    (ffi-write-u64 sc 72 hxd)
+    (check! (and (fx= (ffi-plan-run st pid sc 2 (+ sc 72) 1 (+ sc 16) 0 (+ sc 48)) -4)
+                 (fx= (ffi-read-i32 sc 48) 1)
+                 (fx= (ffi-stats st (+ sc 80) 0 0) 0)
+                 (not (= (ffi-read-i64 sc 64) -777))
+                 (= (ffi-read-i64 sc 80) (ffi-read-i64 sc 64))
+                 (fx= (ffi-view st hxd view) 0))
+            "too-small plan_run out buffer reports count without consuming donations")
+    (rpc-expect! st (cat "V1 21 PLAN_FREE " (str pid)) ob 4096 olen "OK 21" "PLAN_FREE")
+    ;; Paged attention decode step (GQA 2:1, block size 4, head dim 8).
+    (let* ((kp (rpc-op! st "V1 30 KV_POOL_ALLOC f32 2 1 4 8" ob 4096 olen))
+           (vp (rpc-op! st "V1 31 KV_POOL_ALLOC f32 2 1 4 8" ob 4096 olen))
+           (kn (alloc! 8 4 "pa_kn")) (vn (alloc! 8 4 "pa_vn"))
+           (q (alloc! 16 4 "pa_q")) (pa (alloc! 16 4 "pa_out"))
+           (ib (alloc! 8 4 "pa_i32")) (hs (alloc! 10 8 "pa_hs")))
+      (fill-f32-lin! kn 0 8 0.1 0.0)
+      (fill-f32-lin! vn 0 8 1.0 1.0)
+      (fill-f32-lin! q 0 16 0.05 0.0)
+      (ffi-write-i32 ib 0 0) (ffi-write-i32 ib 4 1) (ffi-write-i32 ib 8 1)
+      (ffi-write-i32 ib 12 1) (ffi-write-i32 ib 16 0) (ffi-write-i32 ib 20 0)
+      (check! (fx= (ffi-upload-f32 st q 16 hs) 0) "pa upload q")
+      (ffi-write-u64 hs 8 kp) (ffi-write-u64 hs 16 vp)
+      (check! (fx= (ffi-upload st 2 ib 2 (+ hs 24)) 0) "pa upload bt")
+      (check! (fx= (ffi-upload st 2 (+ ib 8) 1 (+ hs 32)) 0) "pa upload ctx")
+      (check! (fx= (ffi-upload st 2 (+ ib 12) 1 (+ hs 40)) 0) "pa upload pos")
+      (check! (fx= (ffi-upload-f32 st kn 8 (+ hs 48)) 0) "pa upload kn")
+      (check! (fx= (ffi-upload-f32 st vn 8 (+ hs 56)) 0) "pa upload vn")
+      (check! (fx= (ffi-upload st 2 (+ ib 16) 2 (+ hs 64)) 0) "pa upload slots")
+      (check! (fx= (ffi-pa-step st hs 1 1 2 1 2 1 0.35355339 (+ hs 72)) 0) "paged_attn_step")
+      (let ((hy (ffi-read-u64 hs 72)))
+        (check! (and (fx= (ffi-download-f32 st hy pa 16 (+ sc 56)) 0)
+                     (fx= (ffi-read-i64-fx sc 56) 16)
+                     (fx= (ffi-read-u32 pa 0) (ffi-read-u32 vn 0))
+                     (fx= (ffi-read-u32 pa 60) (ffi-read-u32 vn 28)))
+                "single-token attention returns V")
+        (check! (fx= (ffi-free st hy) 0) "free attention output"))
+      (check! (fx= (ffi-pa-step st hs 1 1 3 1 2 1 0.5 (+ hs 72)) -5) "bad head count reported")
+      (check! (and (fx= (ffi-free st (ffi-read-u64 hs 0)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 24)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 32)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 40)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 48)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 56)) 0)
+                   (fx= (ffi-free st (ffi-read-u64 hs 64)) 0))
+              "free paged_attn_step inputs")
+      ;; Quantized GEMM step (q8_0 2x4x64).
+      (let ((wb (alloc! 256 4 "qg_w")) (ab (alloc! 128 4 "qg_a")) (qo (alloc! 8 4 "qg_o")))
+        (fill-qgemm-buf! wb 0 256 7 13 0.6)
+        (fill-qgemm-buf! ab 0 128 5 11 0.5)
+        (check! (and (fx= (ffi-upload-f32 st wb 256 (+ sc 88)) 0)
+                     (fx= (ffi-upload-f32 st ab 128 (+ sc 96)) 0))
+                "qgemm upload w/a")
+        (let* ((hw (ffi-read-u64 sc 88)) (ha (ffi-read-u64 sc 96))
+               (qw (rpc-op! st (cat "V1 40 QUANT_PACK_W q8_0 " (str hw) " 4 64 0") ob 4096 olen))
+               (qs (rpc-op! st (cat "V1 41 QUANT_PACK_S q8_0 " (str hw) " 4 64 0") ob 4096 olen)))
+          (check! (fx= (ffi-qgemm-step st "q8_0" ha qw qs 2 4 64 (+ sc 104)) 0) "qgemm_step")
+          (let* ((hq (ffi-read-u64 sc 104))
+                 (ref-dot (dot-f32-ref ab wb 0 64 0.0)))
+            (check! (and (fx= (ffi-download-f32 st hq qo 8 (+ sc 56)) 0) (fx= (ffi-read-i64-fx sc 56) 8)) "qgemm out")
+            (let ((diff (f64- (f32-bits->f64 (ffi-read-u32 qo 0)) ref-dot)))
+              (check! (f64< (if (f64< diff 0.0) (f64- 0.0 diff) diff) 0.05)
+                      "qgemm approximates f32 dot product"))
+            (check! (fx= (ffi-qgemm-step st "q8 0" ha qw qs 2 4 64 (+ sc 104)) -1) "mode with space rejected")
+            (check! (and (fx= (ffi-free st hw) 0) (fx= (ffi-free st ha) 0) (fx= (ffi-free st qw) 0)
+                         (fx= (ffi-free st qs) 0) (fx= (ffi-free st hq) 0) (fx= (ffi-free st kp) 0)
+                         (fx= (ffi-free st vp) 0) (fx= (ffi-free st hx) 0) (fx= (ffi-free st hxd) 0))
+                    "free typed-helper tensors")))
+        (c-free wb) (c-free ab) (c-free qo))
+      (c-free kn) (c-free vn) (c-free q) (c-free pa) (c-free ib) (c-free hs))
+    (check! (and (fx= (ffi-stats st (+ sc 112) (+ sc 120) (+ sc 128)) 0)
+                 (= (ffi-read-i64 sc 112) 0) (= (ffi-read-i64 sc 120) 0) (= (ffi-read-i64 sc 128) 0))
+            "active_handles == 0 before destroy")
+    (if (fx= rnd 2)
+      (let ((rs (rpc! st "V1 99 SHUTDOWN" ob 4096 olen)))
+        (check! (and (fx= (car rs) 1) (equal (cdr rs) "OK 99 BYE\n")) "SHUTDOWN acknowledged")
+        (check! (fx= (car (rpc! st "V1 100 PING" ob 4096 olen)) -3) "calls after SHUTDOWN")
+        (check! (fx= (ffi-upload-f32 st y 1 (+ sc 136)) -3) "typed calls after SHUTDOWN"))
+      t)
+    (check! (fx= (ffi-destroy st) 0) "destroy")
+    (check! (fx= (ffi-destroy st) -3) "double destroy refused")
+    (check! (= (ffi-sess-id st) 0) "destroyed session has id 0")
+    (check! (fx= (rpc-str-raw! st "V1 1 PING" ob 4096 olen) -3) "use after destroy")
+    (c-free sc) (c-free y) (c-free view)
+    t))
+
+;; Runs all 3 sequential session rounds verifying monotonic non-reused session IDs and ERR_BUSY.
+(def- test-sessions! ((tmp-dir str) (rnd i64) (prev-sid int)) -> bool (!io !ffi)
+  (if (fx>= rnd 3)
+    t
+    (let* ((st (ffi-create "cpu" (if (fx= rnd 1) 2 0)))
+           (ob (alloc! 4096 1 "sess_ob"))
+           (olen (alloc! 1 8 "sess_olen")))
+      (check! (not (= st 0)) "alien_ml_ffi_create(cpu)")
+      (check! (and (= (ffi-create "cpu" 0) 0) (s/contains (last-err) "ERR_BUSY")) "second live runtime -> ERR_BUSY")
+      (let ((sid (ffi-sess-id st)))
+        (check! (and (not (= sid 0)) (not (= sid prev-sid))) "session id live and never reused")
+        (let ((hh (test-session-basics! st tmp-dir rnd ob olen)))
+          (test-session-ops! st (car hh) (cdr hh) rnd ob olen))
+        (c-free ob) (c-free olen)
+        (test-sessions! tmp-dir (fx+ rnd 1) sid)))))
+
+;; Appends integers lo..hi-1 separated by spaces to sb in O(N).
+(def- push-range! ((sb !strbuf) (i i64) (hi i64)) -> !strbuf
+  (if (fx>= i hi)
+    sb
+    (push-range! (strbuf-push-str! (strbuf-push-byte! sb 32) (str i)) (fx+ i 1) hi)))
+
+;; Appends `rep` copies of `tok` to sb in O(N).
+(def- push-repeat! ((sb !strbuf) (tok str) (rep i64)) -> !strbuf
+  (if (fx<= rep 0)
+    sb
+    (push-repeat! (strbuf-push-str! sb tok) tok (fx- rep 1))))
+
+;; Exact port of st_large_plan: 4096 inputs, 4096 outputs, 16384 ops across plan_run, plan_run_handles, plan_sync_io.
+(def- test-large-plan! () -> bool (!io !ffi)
+  (let* ((nio 4096) (nops 16384)
+         (line (let* (((sb0 !strbuf) (strbuf-new 262144))
+                      ((sb1 !strbuf) (strbuf-push-str! sb0 "V1 1 PLAN_CREATE_INLINE INPUTS 4096;OUTPUTS 4096"))
+                      ((sb2 !strbuf) (push-range! sb1 (fx- nops nio) nops))
+                      ((sb3 !strbuf) (strbuf-push-str! sb2 ";NOPS 16384"))
+                      ((sb4 !strbuf) (push-repeat! sb3 ";ALLOC f32 0" (fx- nops 1)))
+                      ((sb5 !strbuf) (strbuf-push-str! sb4 ";EW_UNARY relu p:4095")))
+                 (strbuf-to-str sb5)))
+         (st (ffi-create "cpu" 1))
+         (ob (alloc! 4096 1 "lp_ob")) (olen (alloc! 1 8 "lp_ol"))
+         (ins (alloc! nio 8 "lp_ins")) (outs (alloc! nio 8 "lp_outs"))
+         (ins-s (alloc! nio 8 "lp_inss")) (outs-s (alloc! nio 8 "lp_outss"))
+         (sc (alloc! 8 8 "lp_sc")))
+    (check! (not (= st 0)) "large plan create")
+    (let* ((pid (rpc-op! st line ob 4096 olen))
+           (pid32 (progn (ffi-write-u64 sc 0 pid) (ffi-read-i32 sc 0))))
+      (ffi-write-i32 sc 0 (f64->f32-bits 42.0))
+      (check! (fx= (ffi-upload-f32 st sc 1 (+ sc 8)) 0) "large plan upload x")
+      (let ((h (ffi-read-u64 sc 8)))
+        (fill-handle-pair! ins ins-s h 0 nio)
+        (check! (and (fx= (ffi-plan-run st pid ins nio 0 0 outs nio (+ sc 16)) 0)
+                     (fx= (ffi-read-i32 sc 16) nio))
+                "run plan with 4096 inputs, 4096 outputs, 16384 ops")
+        (check! (and (fx= (ffi-download-f32 st (ffi-read-u64 outs (fx* (fx- nio 1) 8)) (+ sc 24) 1 (+ sc 32)) 0)
+                     (fx= (ffi-read-i64-fx sc 32) 1)
+                     (fx= (ffi-read-u32 sc 24) (ffi-read-u32 sc 0)))
+                "read final large-plan output")
+        (free-handle-arr! st outs 0 nio)
+        (check! (and (fx= (ffi-plan-handles st pid32 ins-s nio outs-s nio (+ sc 16) 0) 0)
+                     (fx= (ffi-read-i32 sc 16) nio))
+                "plan_run_handles at 4096 IO")
+        (free-handle-arr! st outs-s 0 nio)
+        (check! (and (fx= (ffi-plan-sync-io st pid32 ins-s 0 0 nio outs-s 0 0 0 nio (+ sc 16) 0) 0)
+                     (fx= (ffi-read-i32 sc 16) nio))
+                "plan_sync_io at 4096 IO")
+        (ffi-write-i32 sc 24 0)
+        (check! (and (fx= (ffi-download-f32 st (ffi-read-u64 outs-s (fx* (fx- nio 1) 8)) (+ sc 24) 1 (+ sc 32)) 0)
+                     (fx= (ffi-read-i64-fx sc 32) 1)
+                     (fx= (ffi-read-u32 sc 24) (ffi-read-u32 sc 0)))
+                "read final 4096-IO plan_sync_io output")
+        (free-handle-arr! st outs-s 0 nio)))
+    (check! (fx= (ffi-destroy st) 0) "large plan teardown")
+    (c-free ob) (c-free olen) (c-free ins) (c-free outs) (c-free ins-s) (c-free outs-s) (c-free sc)
+    t))
+
+;; Exact port of st_large_batch: 4096-tensor upload_multi, upload_multi_into, download_multi + N+1 rejection.
+(def- test-large-batch! () -> bool (!io !ffi)
+  (let* ((n 4096)
+         (st (ffi-create "cpu" 1))
+         (dts (alloc! n 4 "lb_dts")) (srcs (alloc! n 8 "lb_srcs")) (dsts (alloc! n 8 "lb_dsts"))
+         (nums (alloc! n 8 "lb_nums")) (hs (alloc! n 8 "lb_hs")) (caps (alloc! n 8 "lb_caps"))
+         (cop (alloc! n 8 "lb_cop")) (vals (alloc! n 1 "lb_vals")) (cnst (alloc! 2 1 "lb_cnst")))
+    (check! (not (= st 0)) "large batch create")
+    (ffi-write-u8 cnst 0 17)
+    (ffi-write-u8 cnst 1 231)
+    (init-large-batch! dts srcs dsts nums caps vals cnst 0 n)
+    (check! (fx= (ffi-up-multi st (fx+ n 1) dts srcs nums hs) -1) "upload_multi rejects N+1")
+    (check! (fx= (ffi-up-multi st n dts srcs nums hs) 0) "upload 4096 tensor handles")
+    (check! (fx= (ffi-up-multi-into st (fx+ n 1) hs srcs caps) -1) "upload_multi_into rejects N+1")
+    (ffi-write-ptr srcs (fx* (fx- n 1) 8) (+ cnst 1))
+    (check! (fx= (ffi-up-multi-into st n hs srcs caps) 0) "update 4096 tensor handles")
+    (check! (fx= (ffi-dn-multi st (fx+ n 1) hs dsts caps cop) -1) "download_multi rejects N+1")
+    (check! (fx= (ffi-dn-multi st n hs dsts caps cop) 0) "download 4096 tensor handles")
+    (check! (check-large-batch cop vals 0 n) "all 4096 batch payloads and sizes match")
+    (check! (fx= (ffi-destroy st) 0) "large batch teardown")
+    (c-free dts) (c-free srcs) (c-free dsts) (c-free nums)
+    (c-free hs) (c-free caps) (c-free cop) (c-free vals) (c-free cnst)
+    t))
+
+;; Sums binary32 values in buf[i..n).
+(def- sum-f32 ((buf int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (sum-f32 buf (fx+ i 1) n (f64+ acc (f32-bits->f64 (ffi-read-u32 buf (fx* i 4)))))))
+
+;; Reads detached DLPack data[0..n) via ASan-instrumented rtp_copy_u32, adds delta in Pure Alien,
+;; writes back to data[0..n), clears buf, reads back from data[0..n), and sums the readback.
+(def- dlp-add-and-sum! ((data int) (buf int) (n i64) (delta f64)) -> f64 !ffi
+  (c-copy-u32 buf data n)
+  (add-and-sum-f32! buf 0 n delta 0.0)
+  (c-copy-u32 data buf n)
+  (fill-f32-const! buf 0 n 0)
+  (c-copy-u32 buf data n)
+  (sum-f32 buf 0 n 0.0))
+
+;; Exact port of st_dlpack_mode for one (mode in 0..4, n in {1024, 5*1024*1024}).
+(def- test-dlpack-one-mode! ((mode i64) (n i64)) -> bool (!io !ffi)
+  (let* ((st0 (ffi-create "cpu" 2))
+         (src (alloc! n 4 "dl_src"))
+         (tmp (alloc! n 4 "dl_tmp"))
+         (ob (alloc! 512 1 "dl_ob")) (olen (alloc! 1 8 "dl_ol"))
+         (sc (alloc! 8 8 "dl_sc"))
+         (b1 (f64->f32-bits 1.0)) (b7 (f64->f32-bits 7.0)))
+    (check! (not (= st0 0)) (cat "H1 create mode=" (str mode)))
+    (fill-f32-const! src 0 n b1)
+    (if (fx= mode 1)
+      (let ((ep (rpc! st0 "V1 1 EPOCH_PUSH" ob 512 olen)))
+        (check! (and (fx= (car ep) 0) (s/starts-with (cdr ep) "OK 1 1")) "H1 EPOCH_PUSH"))
+      t)
+    (check! (fx= (ffi-upload-f32 st0 src n sc) 0) "H1 upload")
+    (let ((h (ffi-read-u64 sc 0)))
+      (ffi-write-i64 sc 8 n) (ffi-write-u64 sc 16 0)
+      (check! (fx= (ffi-dlp-export st0 h 1 (+ sc 8) (+ sc 16)) 0) "H1 export")
+      (let* ((mt (ffi-read-ptr sc 16))
+             (data (ffi-read-ptr mt 0))
+             (st-live
+               (cond
+                 ((fx= mode 0) (check! (fx= (ffi-free st0 h) 0) "H1 FREE") st0)
+                 ((fx= mode 1)
+                  (rpc-expect! st0 "V1 2 EPOCH_POP 0" ob 512 olen "OK 2" "H1 EPOCH_POP")
+                  st0)
+                 ((fx= mode 2)
+                  (let ((pid (rpc-op! st0 "V1 3 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY relu p:0"
+                                      ob 512 olen)))
+                    (ffi-write-u64 sc 24 h)
+                    (check! (and (fx= (ffi-plan-run st0 pid (+ sc 24) 1 (+ sc 24) 1 (+ sc 32) 2 (+ sc 48)) 0)
+                                 (fx= (ffi-read-i32 sc 48) 1))
+                            "H1 plan donate")
+                    (let* ((ho (ffi-read-u64 sc 32))
+                           (po (ffi-ptr st0 ho 0 0)))
+                      (check! (and (not (= po 0)) (fx= (ffi-read-u32 po 0) b1)
+                                   (fx= (ffi-read-u32 po (fx* (fx- n 1) 4)) b1))
+                              "H1 plan donate values")
+                      (check! (fx= (ffi-free st0 ho) 0) "H1 plan donate free out"))
+                    (rpc-expect! st0 (cat "V1 4 PLAN_FREE " (str pid)) ob 512 olen "OK 4"
+                                 "H1 plan donate PLAN_FREE")
+                    st0))
+                 ((fx= mode 3)
+                  (let ((ho (rpc-op! st0 (cat "V1 5 BATCH_INLINE DONATE 1 " (str h)
+                                              ";OUTPUTS 1 0;NOPS 1;EW_UNARY relu h:" (str h))
+                                     ob 512 olen)))
+                    (check! (and (not (= ho 0)) (fx= (ffi-free st0 ho) 0)) "H1 batch donate")
+                    st0))
+                 (t (check! (fx= (ffi-destroy st0) 0) "H1 destroy") 0))))
+        (check! (or (= st-live 0) (= (ffi-ptr st-live h 0 0) 0)) "H1 handle gone")
+        (let ((ds (dlp-stats!)))
+          (check! (and (fx= (at ds 0) 1) (fx= (at ds 1) 1) (fx>= (at ds 2) (fx* n 4)))
+                  "H1 buffer detached, not freed"))
+        (let ((sum
+                (if (not (= st-live 0))
+                  (progn
+                    (fill-f32-const! src 0 n b7)
+                    (check! (fx= (ffi-upload-f32 st-live src n (+ sc 56)) 0) "H1 upload after free")
+                    (let* ((h2 (ffi-read-u64 sc 56))
+                           (p2 (ffi-ptr st-live h2 0 0)))
+                      (check! (and (not (= p2 0)) (not (= p2 data))) "H1 new tensor never reuses exported buf")
+                      (let ((s (dlp-add-and-sum! data tmp n 1000.0)))
+                        (c-copy-u32 tmp p2 n)
+                        (check! (fx= (count-ne-f32 tmp 0 n b7 0) 0) "H1 writes never reach unrelated tensor")
+                        (check! (fx= (ffi-free st-live h2) 0) "H1 free h2")
+                        s)))
+                  (dlp-add-and-sum! data tmp n 1000.0))))
+          (check! (f64= sum (f64* (f64 n) 1001.0)) "H1 export reads and writes its own data"))
+        (c-dlp-del mt)
+        (let ((ds2 (dlp-stats!)))
+          (check! (and (fx= (at ds2 0) 0) (fx= (at ds2 1) 0) (fx= (at ds2 2) 0)) "H1 last deleter frees buf"))
+        (if (not (= st-live 0))
+          (progn
+            (check! (fx= (ffi-stats st-live sc 0 0) 0) "H1 stats")
+            (check! (= (ffi-read-i64 sc 0) 0) "H1 active_handles == 0")
+            (check! (fx= (ffi-destroy st-live) 0) "H1 destroy"))
+          t)))
+    (c-free src) (c-free tmp) (c-free ob) (c-free olen) (c-free sc)
+    t))
+
+;; Exact port of st_dlpack_edges: deleter before FREE, duplicate export sharing pin, writable mmap export.
+(def- test-dlpack-edges! ((tmp-dir str)) -> bool (!io !ffi)
+  (let* ((st (ffi-create "cpu" 2))
+         (x (alloc! 256 4 "de_x"))
+         (sc (alloc! 8 8 "de_sc"))
+         (ob (alloc! 256 1 "de_ob")) (olen (alloc! 1 8 "de_ol")))
+    (check! (not (= st 0)) "H1 edges create")
+    (fill-f32-lin! x 0 256 1.0 0.0)
+    (ffi-write-i64 sc 0 256)
+    ;; Deleter before FREE
+    (check! (fx= (ffi-upload-f32 st x 256 (+ sc 8)) 0) "H1 edges upload 1")
+    (let ((h (ffi-read-u64 sc 8)))
+      (check! (fx= (ffi-dlp-export st h 1 sc (+ sc 16)) 0) "H1 edges export 1")
+      (c-dlp-del (ffi-read-ptr sc 16))
+      (check! (fx= (ffi-free st h) 0) "H1 edges free 1")
+      (let ((d (dlp-stats!)))
+        (check! (and (fx= (at d 0) 0) (fx= (at d 1) 0)) "H1 deleter before FREE leaves nothing detached")))
+    ;; Two exports of one tensor share one pin
+    (check! (fx= (ffi-upload-f32 st x 256 (+ sc 8)) 0) "H1 edges upload 2")
+    (let ((h (ffi-read-u64 sc 8)))
+      (check! (and (fx= (ffi-dlp-export st h 1 sc (+ sc 16)) 0)
+                   (fx= (ffi-dlp-export st h 1 sc (+ sc 24)) 0))
+              "H1 two exports")
+      (let ((m1 (ffi-read-ptr sc 16)) (m2 (ffi-read-ptr sc 24)))
+        (check! (and (not (= m1 0)) (not (= m2 0)) (= (ffi-read-ptr m1 0) (ffi-read-ptr m2 0)))
+                "H1 two exports alias one buffer")
+        (check! (fx= (ffi-free st h) 0) "H1 free shared export handle")
+        (c-dlp-del m1)
+        (let ((p (ffi-read-ptr m2 0)) (d1 (dlp-stats!)))
+          (check! (and (f64= (f32-bits->f64 (c-load-u32 p 255)) 255.0)
+                       (fx= (at d1 0) 1) (fx= (at d1 1) 1))
+                  "H1 buffer survives first of two deleters"))
+        (c-dlp-del m2)
+        (let ((d2 (dlp-stats!)))
+          (check! (and (fx= (at d2 0) 0) (fx= (at d2 1) 0)) "H1 second deleter frees buffer"))))
+    ;; Writable TBE_MMAP_OPEN outlives handle for DLPack export, writes reach file
+    (let* ((rwp (cat tmp-dir "/dlpack_rw.bin"))
+           (_w (check! (fx= (c-write-f32-file rwp x 256) 0) "H1 writable mmap fixture"))
+           (hm (rpc-op! st (cat "V1 6 TBE_MMAP_OPEN " rwp " f32 256 1") ob 256 olen)))
+      (check! (fx= (ffi-dlp-export st hm 1 sc (+ sc 16)) 0) "H1 writable mapping exports as DLPack")
+      (let ((m1 (ffi-read-ptr sc 16)))
+        (check! (fx= (ffi-free st hm) 0) "H1 free rw mapping")
+        (let ((p (ffi-read-ptr m1 0)))
+          (c-store-u32 p 3 (f64->f32-bits 42.0))
+          (check! (and (f64= (f32-bits->f64 (c-load-u32 p 255)) 255.0)
+                       (f64= (f32-bits->f64 (c-load-u32 p 3)) 42.0))
+                  "H1 mapping outlives handle"))
+        (c-dlp-del m1)
+        (check! (fx= (at (dlp-stats!) 1) 0) "H1 deleter unmaps rw mapping")
+        (let ((back (alloc! 4 4 "de_back")))
+          (check! (and (fx= (c-pread-f32-file rwp back 4) 0)
+                       (f64= (f32-bits->f64 (ffi-read-u32 back 12)) 42.0))
+                  "H1 writes through exported mapping reach file")
+          (c-free back)))
+      (c-unlink rwp))
+    (rpc-expect! st "V1 7 PING" ob 256 olen "OK 7 PONG" "H1 edges PING")
+    (check! (fx= (ffi-destroy st) 0) "H1 edges destroy")
+    (c-free x) (c-free sc) (c-free ob) (c-free olen)
+    t))
+
+;; Computes Pure-Alien binary32 reference C = -0.5 * A_bf16[2,2,3] @ B_f16[2,3,2] into ref[8].
+(def- bmm-ex-ref! ((abf int) (bf16 int) (ref int) (bi i64) (i i64) (j i64)) -> bool !ffi
+  (cond
+    ((fx>= bi 2) t)
+    ((fx>= i 2) (bmm-ex-ref! abf bf16 ref (fx+ bi 1) 0 0))
+    ((fx>= j 2) (bmm-ex-ref! abf bf16 ref bi (fx+ i 1) 0))
+    (t
+     (let* ((a0 (fxshl (ffi-read-u16 abf (fx* (fx+ (fx* bi 6) (fx* i 3)) 2)) 16))
+            (a1 (fxshl (ffi-read-u16 abf (fx* (fx+ (fx+ (fx* bi 6) (fx* i 3)) 1) 2)) 16))
+            (a2 (fxshl (ffi-read-u16 abf (fx* (fx+ (fx+ (fx* bi 6) (fx* i 3)) 2) 2)) 16))
+            (b0 (f16->f32-bits (ffi-read-u16 bf16 (fx* (fx+ (fx* bi 6) j) 2))))
+            (b1 (f16->f32-bits (ffi-read-u16 bf16 (fx* (fx+ (fx+ (fx* bi 6) 2) j) 2))))
+            (b2 (f16->f32-bits (ffi-read-u16 bf16 (fx* (fx+ (fx+ (fx* bi 6) 4) j) 2))))
+            (s0 (f32-mul-add a0 b0 0))
+            (s1 (f32-mul-add a1 b1 s0))
+            (s2 (f32-mul-add a2 b2 s1))
+            (res (f32-scale (f64->f32-bits -0.5) s2)))
+       (ffi-write-i32 ref (fx* (fx+ (fx* bi 4) (fx+ (fx* i 2) j)) 4) res)
+       (bmm-ex-ref! abf bf16 ref bi i (fx+ j 1))))))
+
+;; Exact port of st_bmm_ex: mixed bf16/f16 BMM_EX RPC + compiled plan + exact binary32 parity + rejections.
+(def- test-bmm-ex! () -> bool (!io !ffi)
+  (let* ((st (ffi-create "cpu" 2))
+         (abf (alloc! 12 2 "bmm_a")) (bf16 (alloc! 12 2 "bmm_b"))
+         (got (alloc! 8 4 "bmm_g")) (pgot (alloc! 8 4 "bmm_pg")) (ref (alloc! 8 4 "bmm_r"))
+         (sc (alloc! 10 8 "bmm_sc"))
+         (ob (alloc! 256 1 "bmm_ob")) (olen (alloc! 1 8 "bmm_ol"))
+         (av (vec 1.0 2.0 -1.0 0.5 -2.0 3.0 2.0 -1.0 0.5 -0.5 1.5 2.0))
+         (bv (vec 0.5 -1.0 1.5 2.0 -0.5 0.25 1.0 0.5 -2.0 1.5 0.25 -1.0)))
+    (check! (not (= st 0)) "bmm_ex create")
+    (check! (and (fx= (f16->f32-bits 0) 0) (fx= (f16->f32-bits 32768) 2147483648)
+                 (fx= (f16->f32-bits 1) 864026624) (fx= (f16->f32-bits 1023) 947896320)
+                 (fx= (f16->f32-bits 32769) 3011510272))
+            "f16->f32-bits exact zero and subnormal renormalization")
+    (init-bmm-ab! abf bf16 av bv 0)
+    (check! (and (fx= (ffi-upload st 8 abf 12 sc) 0) (fx= (ffi-upload st 7 bf16 12 (+ sc 8)) 0)) "bmm_ex upload")
+    (let* ((ha (ffi-read-u64 sc 0)) (hb (ffi-read-u64 sc 8))
+           (hc (rpc-op! st (cat "V1 1 BMM_EX " (str ha) " " (str hb) " 2 2 2 3 0 0 f32 -0.5") ob 256 olen)))
+      (check! (and (not (= hc 0)) (fx= (ffi-download-f32 st hc got 8 (+ sc 16)) 0)
+                   (fx= (ffi-read-i64-fx sc 16) 8))
+              "bmm_ex download")
+      (bmm-ex-ref! abf bf16 ref 0 0 0)
+      (check! (mem-eq? got ref 32) "bmm_ex rpc bit-exact match")
+      (let ((pid (rpc-op! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 2 2 3 0 0 f32 -0.5"
+                          ob 256 olen)))
+        (ffi-write-u64 sc 24 ha) (ffi-write-u64 sc 32 hb)
+        (check! (and (fx= (ffi-plan-run st pid (+ sc 24) 2 0 0 (+ sc 40) 1 (+ sc 48)) 0)
+                     (fx= (ffi-read-i32 sc 48) 1))
+                "bmm_ex plan run")
+        (let ((ho (ffi-read-u64 sc 40)))
+          (check! (and (fx= (ffi-download-f32 st ho pgot 8 (+ sc 16)) 0)
+                       (fx= (ffi-read-i64-fx sc 16) 8) (mem-eq? pgot ref 32))
+                  "bmm_ex plan bit-exact match")
+          (rpc-expect! st (cat "V1 3 BMM_EX " (str ha) " " (str hb) " 2 2 2 3 2 0 f32 1.0")
+                       ob 256 olen "ERR " "bmm_ex reject bad trans_a")
+          (rpc-expect! st (cat "V1 4 BMM_EX " (str ha) " " (str hb) " 2 2 2 3 0 0 f32 0x7fc00000")
+                       ob 256 olen "ERR " "bmm_ex reject nan alpha")
+          (rpc-expect! st (cat "V1 5 PLAN_FREE " (str pid)) ob 256 olen "OK " "bmm_ex plan free")
+          (check! (and (fx= (ffi-free st ha) 0) (fx= (ffi-free st hb) 0)
+                       (fx= (ffi-free st hc) 0) (fx= (ffi-free st ho) 0))
+                  "bmm_ex free handles"))))
+    (check! (and (fx= (ffi-stats st (+ sc 56) 0 0) 0) (= (ffi-read-i64 sc 56) 0)) "bmm_ex zero leaks")
+    (check! (fx= (ffi-destroy st) 0) "bmm_ex destroy")
+    (c-free abf) (c-free bf16) (c-free got) (c-free pgot) (c-free ref) (c-free sc) (c-free ob) (c-free olen)
+    t))
+
+;; Runs all 5 DLPack detach modes for one tensor size n.
+(def- run-dlpack-modes! ((n i64) (mode i64)) -> bool (!io !ffi)
+  (if (fx>= mode 5)
+    t
+    (progn
+      (test-dlpack-one-mode! mode n)
+      (run-dlpack-modes! n (fx+ mode 1)))))
+
+;; Returns true iff s contains ASCII whitespace (disallowed in whitespace-delimited TBE_MMAP_OPEN RPC paths).
+(def- has-ws? ((sv str)) -> bool
+  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
+
+;; Entrypoint: requires 1 CLI argument (non-empty private, whitespace-free temp dir for mmap fixtures).
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (_has (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required (no /tmp fallback)"))
+         (tmp-dir (car (cdr av))))
+    (check! (and (fx> (len tmp-dir) 0) (not (has-ws? tmp-dir)))
+            (cat "fixture dir must be non-empty and contain no whitespace: " tmp-dir))
+    (check! (fx= (ffi-abi-ver) 1) "ABI version == 1")
+    (check! (and (= (ffi-create "tpu" 0) 0) (s/contains (last-err) "invalid backend")) "unknown backend rejected")
+    (test-sessions! tmp-dir 0 0)
+    (test-large-plan!)
+    (test-large-batch!)
+    (test-bmm-ex!)
+    (run-dlpack-modes! 1024 0)
+    (run-dlpack-modes! 5242880 0)
+    (test-dlpack-edges! tmp-dir)
+    (print "[PASS] m17_ffi_rt_public: sessions, mmap-trunc, large-plan(16384), large-batch(4096), bmm_ex, dlpack(10+edges)")
+    0))

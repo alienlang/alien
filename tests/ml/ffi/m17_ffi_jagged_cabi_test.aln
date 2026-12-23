@@ -1,0 +1,489 @@
+;;; tests/ml/ffi/m17_ffi_jagged_cabi_test.aln
+;;; Alien C-ABI mock-CUDA dispatch, bounds, and lifecycle suite for ext/ml/rt_ffi_jagged.h.
+;;; Replaces ext/ml/test_rt_ffi_jagged.c with 1:1 parity across attention matrix, offsets,
+;;; handle validation, copy-on-enqueue, mid-launch failure, SM89 FP8 upgrade, poison teardown,
+;;; and callback fault injection. All kernel launch, dim, argument, offset, and phase assertions
+;;; run in Alien against typed observations captured by the minimal C ABI mock callbacks.
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (thin typed-capture mock-CUDA callback shim jrpc_abi.o)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-jrpc-setup "jrpc_setup_driver" () -> void)
+(extern-c c-jrpc-set-ctx "jrpc_set_ctx" ((other i32)) -> void)
+(extern-c c-jrpc-set-cap "jrpc_set_capturing" ((b i32)) -> void)
+(extern-c c-jrpc-set-dlp "jrpc_set_dlpack_stream" ((b i32)) -> void)
+(extern-c c-jrpc-set-sm-minor "jrpc_set_sm_minor" ((m i32)) -> void)
+(extern-c c-jrpc-set-chg "jrpc_set_change_source" ((b i32)) -> void)
+(extern-c c-jrpc-set-fail-l "jrpc_set_fail_launch" ((n i32)) -> void)
+(extern-c c-jrpc-set-fail-s "jrpc_set_fail_sync" ((b i32)) -> void)
+(extern-c c-jrpc-set-fail-a "jrpc_set_fail_alloc" ((b i32)) -> void)
+(extern-c c-jrpc-set-off-q "jrpc_set_off_q" ((a i32) (b i32) (c i32)) -> void)
+(extern-c c-jrpc-set-off-k "jrpc_set_off_k" ((a i32) (b i32) (c i32)) -> void)
+(extern-c c-jrpc-off-q "jrpc_get_off_q" ((idx i32)) -> i32)
+(extern-c c-jrpc-slot "jrpc_set_slot" ((idx i32) (dt i32) (n i64) (src-kind i32) (data-idx i32) (byte-off i32)) -> i32)
+(extern-c c-jrpc-slot-gen "jrpc_slot_gen_add" ((idx i32) (delta i32)) -> void)
+(extern-c c-jrpc-slot-ext "jrpc_slot_set_external" ((idx i32) (b i32)) -> void)
+(extern-c c-jrpc-slot-alloc "jrpc_slot_alloc_add" ((idx i32) (delta i32)) -> void)
+(extern-c c-jrpc-call "jrpc_call" ((verb c-str) (args c-str) (code-out c-ptr) (code-sz u64)) -> i32)
+(extern-c c-jrpc-shutdown "jrpc_shutdown" () -> void)
+(extern-c c-jrpc-cleanup-poisoned "jrpc_cleanup_poisoned" () -> void)
+(extern-c c-jrpc-stat "jrpc_stat" ((which i32)) -> i32)
+(extern-c c-jrpc-clear-err "jrpc_clear_err" () -> void)
+(extern-c c-jrpc-log-clear "jrpc_log_clear" () -> void)
+(extern-c c-jrpc-log-count "jrpc_log_count" () -> i32)
+(extern-c c-jrpc-log-field "jrpc_log_field" ((idx i32) (field i32)) -> i64)
+(extern-c c-jrpc-log-f32 "jrpc_log_f32" ((idx i32) (slot i32)) -> f64)
+(extern-c c-jrpc-test-bad-kernel "jrpc_test_bad_kernel" () -> i32)
+(extern-c c-jrpc-test-null-params "jrpc_test_null_params" () -> i32)
+(extern-c c-jrpc-test-slot-wrap "jrpc_test_slot_wrap" () -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Constants & helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns RT_DTYPE_F32 constant (0).
+(def- dt-f32 () -> i64 0)
+
+;; Returns RT_DTYPE_I32 constant (2).
+(def- dt-i32 () -> i64 2)
+
+;; Returns RT_DTYPE_BF16 constant (8).
+(def- dt-bf16 () -> i64 8)
+
+;; Returns RT_DTYPE_U8 constant (9).
+(def- dt-u8 () -> i64 9)
+
+;; Returns captured kernel phase tag for attention forward (1).
+(def- ph-fwd () -> i64 1)
+
+;; Returns captured kernel phase tag for attention backward delta (2).
+(def- ph-delta () -> i64 2)
+
+;; Returns captured kernel phase tag for attention backward dQ (3).
+(def- ph-dq () -> i64 3)
+
+;; Returns captured kernel phase tag for attention backward dKV (4).
+(def- ph-dkv () -> i64 4)
+
+;; Returns captured kernel phase tag for dense BMM (5).
+(def- ph-bmm () -> i64 5)
+
+;; Returns jrpc_stat selector for callback error flag (0 means no error).
+(def- st-err () -> i64 0)
+
+;; Returns jrpc_stat selector for module load count (1).
+(def- st-loads () -> i64 1)
+
+;; Returns jrpc_stat selector for module unload count (2).
+(def- st-unloads () -> i64 2)
+
+;; Returns jrpc_stat selector for device allocation count (3).
+(def- st-allocs () -> i64 3)
+
+;; Returns jrpc_stat selector for device free count (4).
+(def- st-frees () -> i64 4)
+
+;; Returns jrpc_stat selector for stream drain count (5).
+(def- st-drains () -> i64 5)
+
+;; Returns jrpc_stat selector for kernel launch count (6).
+(def- st-launches () -> i64 6)
+
+;; Returns jrpc_stat selector for pending async work count (7).
+(def- st-pending () -> i64 7)
+
+;; Returns jrpc_stat selector for session poisoned flag (8).
+(def- st-poisoned () -> i64 8)
+
+;; Returns jrpc_stat selector for live jba_state flag (9).
+(def- st-has-state () -> i64 9)
+
+;; Returns jrpc_stat selector for last call payload-empty flag (10).
+(def- st-pay-empty () -> i64 10)
+
+;; Returns jrpc_stat selector for last error message non-empty flag (11).
+(def- st-eb-nonempty () -> i64 11)
+
+;; Returns canonical JBA_ATTN_FWD argument string.
+(def- fwd-args () -> str "32769 32770 32771 32772 32773 32774 32775 bf16 bf16 2 1 32 0 0.25 0.5")
+
+;; Returns canonical JBA_ATTN_BWD argument string.
+(def- bwd-args () -> str "32769 32770 32771 32772 32773 32774 32775 32776 32777 32778 32779 32780 bf16 2 1 32 0 1 2 3 4 5 6")
+
+;; Returns canonical JBA_DENSE_BMM argument string.
+(def- bmm-args () -> str "32781 32782 32772 32783 bf16 bf16 0 3 0 0 1 1")
+
+;; Fails immediately when cond is false.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL m17_ffi_jagged: " msg))))
+
+;; Sets a mock tensor slot and asserts the shim accepted the slot index.
+(def- set-slot! ((idx i64) (dt i64) (n i64) (sk i64) (di i64) (bo i64)) -> bool (!io !ffi)
+  (check! (cat "jrpc_set_slot idx=" (str idx)) (fx= (c-jrpc-slot idx dt n sk di bo) 0)))
+
+;; Invokes rt_jba_try_dispatch and returns (rc . errcode) while checking callback and payload invariants.
+(def- call-jrpc! ((verb str) (args str)) -> (pair i64 str) (!io !ffi)
+  (let* ((cbuf (c-calloc 1 64))
+         (_cb (check! "calloc cbuf non-null" (not (= cbuf 0))))
+         (_cl (c-jrpc-log-clear))
+         (rc (c-jrpc-call verb args cbuf 64))
+         (ec (let ((m (ffi-read-cstr cbuf 64))) (if (null m) "" m))))
+    (c-free cbuf)
+    (check! (cat "jrpc_call overflow on " verb) (not (fx= rc -2)))
+    (check! (cat "callback error on " verb " err=" (str (c-jrpc-stat (st-err))))
+            (fx= (c-jrpc-stat (st-err)) 0))
+    (if (not (fx= rc 0))
+      (check! (cat "non-zero rc cleared payload on " verb) (fx= (c-jrpc-stat (st-pay-empty)) 1))
+      t)
+    (if (fx< rc 0)
+      (check! (cat "error rc populated code+msg on " verb)
+              (and (fx> (len ec) 0) (fx= (c-jrpc-stat (st-eb-nonempty)) 1)))
+      t)
+    (cons rc ec)))
+
+;; Asserts that verb/args fails with exact error code, zero new launches, and zero pending ops.
+(def- reject! ((verb str) (args str) (want str)) -> bool (!io !ffi)
+  (let* ((before (c-jrpc-stat (st-launches)))
+         (res (call-jrpc! verb args)))
+    (check! (cat "reject " verb " want=" want " got=" (cdr res) " rc=" (str (car res)))
+            (and (fx= (car res) -1)
+                 (equal (cdr res) want)
+                 (fx= (c-jrpc-stat (st-launches)) before)
+                 (fx= (c-jrpc-log-count) 0)
+                 (fx= (c-jrpc-stat (st-pending)) 0)))))
+
+;; Asserts common CUDA launch envelope (gy=1, gz=1, by=1, bz=1, sm=0) plus phase, format, gx, bx.
+(def- check-launch-hdr! ((lbl str) (idx i64) (ph i64) (fmt i64) (gx i64) (bx i64)) -> bool (!io !ffi)
+  ;; fields: 0=ph, 1=fmt, 2=gx, 3=gy, 4=gz, 5=bx, 6=by, 7=bz, 8=sm
+  (check! (cat lbl " hdr")
+          (and (fx= (c-jrpc-log-field idx 0) ph)
+               (fx= (c-jrpc-log-field idx 1) fmt)
+               (fx= (c-jrpc-log-field idx 2) gx)
+               (fx= (c-jrpc-log-field idx 3) 1)
+               (fx= (c-jrpc-log-field idx 4) 1)
+               (fx= (c-jrpc-log-field idx 5) bx)
+               (fx= (c-jrpc-log-field idx 6) 1)
+               (fx= (c-jrpc-log-field idx 7) 1)
+               (fx= (c-jrpc-log-field idx 8) 0))))
+
+;; Asserts copied offset snapshots for Q ([0,1,3]) and optionally K ([0,2,2]) on launch idx.
+(def- check-launch-offsets! ((lbl str) (idx i64) (need-k bool)) -> bool (!io !ffi)
+  ;; fields: 16=oq_copy, 17=oq0, 18=oq1, 19=oq2, 20=ok_copy, 21=ok0, 22=ok1, 23=ok2
+  (check! (cat lbl " off_q copy [0,1,3]")
+          (and (fx= (c-jrpc-log-field idx 16) 1)
+               (fx= (c-jrpc-log-field idx 17) 0)
+               (fx= (c-jrpc-log-field idx 18) 1)
+               (fx= (c-jrpc-log-field idx 19) 3)))
+  (if need-k
+    (check! (cat lbl " off_k copy [0,2,2]")
+            (and (fx= (c-jrpc-log-field idx 20) 1)
+                 (fx= (c-jrpc-log-field idx 21) 0)
+                 (fx= (c-jrpc-log-field idx 22) 2)
+                 (fx= (c-jrpc-log-field idx 23) 2)))
+    t))
+
+;; Asserts exact float equality while failing closed on NaN.
+(def- f64-eq-exact? ((a f64) (b f64)) -> bool
+  (and (f64= (f64- a a) 0.0) (f64= a b)))
+
+;; Verifies captured JBA_ATTN_FWD launch observation at log index idx.
+(def- check-fwd-launch! ((lbl str) (idx i64) (fp8 i64) (mode i64)) -> bool (!io !ffi)
+  (check-launch-hdr! lbl idx (ph-fwd) fp8 4 128)
+  ;; fields: 9=mode, 10..14 = B, total_q, max_q, total_k, max_k
+  (check! (cat lbl " fwd args")
+          (and (fx= (c-jrpc-log-field idx 9) mode)
+               (fx= (c-jrpc-log-field idx 10) 2)
+               (fx= (c-jrpc-log-field idx 11) 3)
+               (fx= (c-jrpc-log-field idx 12) 2)
+               (fx= (c-jrpc-log-field idx 13) 2)
+               (fx= (c-jrpc-log-field idx 14) 1)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 0) 0.25)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 1) 0.5)))
+  (check-launch-offsets! lbl idx t))
+
+;; Verifies captured JBA_ATTN_BWD delta launch observation at log index idx.
+(def- check-bwd-delta-launch! ((lbl str) (idx i64) (fp8 i64)) -> bool (!io !ffi)
+  (check-launch-hdr! (cat lbl " delta") idx (ph-delta) fp8 1 256)
+  ;; fields: 24=p0_eq_s6, 25=p2_eq_s9
+  (check! (cat lbl " delta ptrs+scale")
+          (and (fx= (c-jrpc-log-field idx 24) 1)
+               (fx= (c-jrpc-log-field idx 25) 1)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 0) 6.0))))
+
+;; Verifies captured JBA_ATTN_BWD dQ launch observation at log index idx.
+(def- check-bwd-dq-launch! ((lbl str) (idx i64) (fp8 i64) (mode i64)) -> bool (!io !ffi)
+  (check-launch-hdr! (cat lbl " dq") idx (ph-dq) fp8 4 128)
+  (check! (cat lbl " dq args")
+          (and (fx= (c-jrpc-log-field idx 9) mode)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 0) 1.0)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 1) 2.0)
+               (f64-eq-exact? (c-jrpc-log-f32 idx 2) 3.0)
+               (if (fx>= mode 2)
+                 (and (fx= (c-jrpc-log-field idx 26) 1) (fx= (c-jrpc-log-field idx 27) 1))
+                 t)))
+  (check-launch-offsets! (cat lbl " dq") idx t))
+
+;; Verifies captured JBA_ATTN_BWD launch sequence (optional DELTA -> DQ -> DKV).
+(def- check-bwd-launches! ((lbl str) (fp8 i64) (mode i64)) -> bool (!io !ffi)
+  (let* ((has-delta (fx< mode 2))
+         (dq-i (if has-delta 1 0))
+         (dkv-i (if has-delta 2 1)))
+    (check! (cat lbl " bwd log count") (fx= (c-jrpc-log-count) (if has-delta 3 2)))
+    (if has-delta (check-bwd-delta-launch! lbl 0 fp8) t)
+    (check-bwd-dq-launch! lbl dq-i fp8 mode)
+    (check-launch-hdr! (cat lbl " dkv") dkv-i (ph-dkv) fp8 2 128)
+    (check! (cat lbl " dkv args")
+            (and (fx= (c-jrpc-log-field dkv-i 9) mode)
+                 (f64-eq-exact? (c-jrpc-log-f32 dkv-i 0) 1.0)
+                 (f64-eq-exact? (c-jrpc-log-f32 dkv-i 1) 2.0)
+                 (f64-eq-exact? (c-jrpc-log-f32 dkv-i 2) 4.0)
+                 (f64-eq-exact? (c-jrpc-log-f32 dkv-i 3) 5.0)
+                 (if (fx>= mode 2)
+                   (and (fx= (c-jrpc-log-field dkv-i 26) 1) (fx= (c-jrpc-log-field dkv-i 27) 1))
+                   t)))
+    (check-launch-offsets! (cat lbl " dkv") dkv-i t)))
+
+;; Verifies captured JBA_DENSE_BMM launch observation at log index 0.
+(def- check-bmm-launch! ((lbl str) (fp8 i64) (bk i64) (bn i64)) -> bool (!io !ffi)
+  (check! (cat lbl " bmm log count") (fx= (c-jrpc-log-count) 1))
+  (check-launch-hdr! lbl 0 (ph-bmm) fp8 2 128)
+  ;; fields: 10=B(2), 11=total_q(3), 12=K, 13=N
+  (check! (cat lbl " bmm dims")
+          (and (fx= (c-jrpc-log-field 0 10) 2)
+               (fx= (c-jrpc-log-field 0 11) 3)
+               (fx= (c-jrpc-log-field 0 12) bk)
+               (fx= (c-jrpc-log-field 0 13) bn)))
+  (check-launch-offsets! lbl 0 nil))
+
+;; Runs one mode (0..3) of FWD + BWD attention for format fmt (bf16/e4m3).
+(def- run-attn-modes! ((fp8 i64) (fmt str) (mode i64)) -> bool (!io !ffi)
+  (if (fx>= mode 4)
+    t
+    (let* ((fa (cat "32769 32770 32771 32772 32773 32774 32775 " fmt " bf16 2 1 32 " (str mode) " 0.25 0.5"))
+           (b1 (c-jrpc-stat (st-launches)))
+           (r1 (call-jrpc! "JBA_ATTN_FWD" fa))
+           (lbl (cat fmt " mode=" (str mode)))
+           (_c1 (check! (cat "attn fwd " lbl)
+                        (and (fx= (car r1) 1)
+                             (fx= (c-jrpc-stat (st-launches)) (fx+ b1 1))
+                             (fx= (c-jrpc-log-count) 1)
+                             (fx= (c-jrpc-stat (st-pending)) 0))))
+           (_l1 (check-fwd-launch! (cat "fwd " lbl) 0 fp8 mode))
+           (saved (if (fx< mode 2) "32774 32775 32776 32777" "0 0 32776 0"))
+           (ba (cat "32769 32770 32771 32772 32773 " saved " 32778 32779 32780 " fmt " 2 1 32 " (str mode) " 1 2 3 4 5 6"))
+           (b2 (c-jrpc-stat (st-launches)))
+           (r2 (call-jrpc! "JBA_ATTN_BWD" ba))
+           (need (if (fx< mode 2) 3 2)))
+      (check! (cat "attn bwd " lbl)
+              (and (fx= (car r2) 1)
+                   (fx= (c-jrpc-stat (st-launches)) (fx+ b2 need))
+                   (fx= (c-jrpc-stat (st-pending)) 0)))
+      (check-bwd-launches! (cat "bwd " lbl) fp8 mode)
+      (run-attn-modes! fp8 fmt (fx+ mode 1)))))
+
+;; Exercises the full BF16 + FP8 x 4-mode FWD/BWD attention dispatch matrix.
+(def- attention-matrix! () -> bool (!io !ffi)
+  (set-slot! 1 (dt-bf16) 192 0 1 0)
+  (set-slot! 2 (dt-bf16) 64 0 2 0)
+  (set-slot! 3 (dt-bf16) 64 0 3 0)
+  (set-slot! 8 (dt-bf16) 192 0 8 0)
+  (run-attn-modes! 0 "bf16" 0)
+  (set-slot! 1 (dt-u8) 192 0 1 0)
+  (set-slot! 2 (dt-u8) 64 0 2 0)
+  (set-slot! 3 (dt-u8) 64 0 3 0)
+  (set-slot! 8 (dt-u8) 192 0 8 0)
+  (run-attn-modes! 1 "e4m3" 0)
+  (set-slot! 1 (dt-bf16) 192 0 1 0)
+  (set-slot! 2 (dt-bf16) 64 0 2 0)
+  (set-slot! 3 (dt-bf16) 64 0 3 0)
+  (set-slot! 8 (dt-bf16) 192 0 8 0)
+  t)
+
+;; Rejects each hostile offset triple in xs against JBA_ATTN_FWD.
+(def- check-bad-offsets! ((xs (list (list i64)))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let ((tr (car xs)))
+      (c-jrpc-set-off-q (at tr 0) (at tr 1) (at tr 2))
+      (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_INVALID_ARG")
+      (check-bad-offsets! (cdr xs)))))
+
+;; Runs handle, offset, dtype, aliasing, overflow, copy-on-enqueue, and failure tests.
+(def- check-validation-and-failures! () -> bool (!io !ffi)
+  (check-bad-offsets! (list (list -1 1 3) (list 1 1 3) (list 0 -1 3)
+                            (list 0 3 2) (list 0 1 4) (list 0 1 2)))
+  (c-jrpc-set-off-q 0 1 3)
+  (c-jrpc-set-off-k 0 2 1)
+  (reject! "JBA_ATTN_BWD" (bwd-args) "ERR_INVALID_ARG")
+  (c-jrpc-set-off-k 0 2 2)
+
+  (c-jrpc-slot-gen 1 1)
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_STALE_HANDLE")
+  (c-jrpc-slot-gen 1 -1)
+
+  (c-jrpc-slot-ext 1 1)
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_INVALID_ARG")
+  (c-jrpc-slot-ext 1 0)
+
+  (reject! "JBA_ATTN_FWD" "32769 32770 32771 32772 32773 32774 32775 e4m3 bf16 2 1 32 0 1 1" "ERR_DTYPE")
+  (reject! "JBA_ATTN_FWD" "32769 32770 32771 32772 32773 32774 32775 bf16 bf16 2 1 32 4 1 1" "ERR_INVALID_ARG")
+  (reject! "JBA_ATTN_FWD" "32769 32770 32771 32772 32773 32774 32775 bf16 bf16 3 2 32 0 1 1" "ERR_INVALID_ARG")
+  (reject! "JBA_ATTN_FWD" "32769 32770 32771 32772 32773 32774 32775 bf16 bf16 2 1 32 0 1e400 1" "ERR_INVALID_ARG")
+  (reject! "JBA_ATTN_FWD" "32769 32770 32771 32772 32773 32769 32775 bf16 bf16 2 1 32 0 1 1" "ERR_INVALID_ARG")
+
+  (set-slot! 12 (dt-bf16) 64 0 11 2)
+  (reject! "JBA_ATTN_BWD" (bwd-args) "ERR_INVALID_ARG")
+  (set-slot! 12 (dt-bf16) 64 0 12 0)
+
+  (c-jrpc-slot-alloc 6 -1)
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_INVALID_ARG")
+  (c-jrpc-slot-alloc 6 1)
+
+  (set-slot! 7 (dt-f32) 5 0 7 0)
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_INVALID_ARG")
+  (set-slot! 7 (dt-f32) 6 0 7 0)
+
+  ;; Copy-on-enqueue snapshots off_q before source mutation sets off_q[1] = -100
+  (c-jrpc-set-chg 1)
+  (let ((r (call-jrpc! "JBA_ATTN_FWD" (fwd-args))))
+    (check! "change_source fwd" (and (fx= (car r) 1) (fx= (c-jrpc-off-q 1) -100)))
+    (check-fwd-launch! "change_source" 0 0 0))
+  (c-jrpc-set-chg 0)
+  (c-jrpc-set-off-q 0 1 3)
+
+  ;; Mid-sequence BWD failure: delta enqueued, dQ launch fails -> ERR_CUDA, !pending;
+  ;; reuse typed delta + dQ assertions on the partial sequence before the injected failure.
+  (let* ((fl (fx+ (c-jrpc-stat (st-launches)) 2))
+         (_sf (c-jrpc-set-fail-l fl))
+         (rf (call-jrpc! "JBA_ATTN_BWD" (bwd-args))))
+    (check! "mid-bwd fail"
+            (and (fx= (car rf) -1)
+                 (equal (cdr rf) "ERR_CUDA")
+                 (fx= (c-jrpc-stat (st-launches)) fl)
+                 (fx= (c-jrpc-log-count) 2)
+                 (fx= (c-jrpc-stat (st-pending)) 0)))
+    (check-bwd-delta-launch! "mid-bwd fail" 0 0)
+    (check-bwd-dq-launch! "mid-bwd fail" 1 0 0))
+  (c-jrpc-set-fail-l 0)
+  t)
+
+;; Verifies mock callback fail-closed behavior independently for unknown kernel, NULL params, bounds, and failed alloc.
+(def- check-callback-fault-injection! () -> bool (!io !ffi)
+  ;; 1. Unknown CUfunction with valid non-NULL params must fail closed without dereferencing params
+  (check! "bad kernel with valid params fails closed"
+          (and (fx= (c-jrpc-test-bad-kernel) 1)
+               (not (fx= (c-jrpc-stat (st-err)) 0))))
+  (c-jrpc-clear-err)
+  ;; 2. Valid CUfunction with NULL params must fail closed before dereferencing NULL
+  (check! "valid kernel with NULL params fails closed"
+          (and (fx= (c-jrpc-test-null-params) 1)
+               (not (fx= (c-jrpc-stat (st-err)) 0))))
+  (c-jrpc-clear-err)
+  ;; 3. jrpc_set_slot rejects data overflow, size wraparound, offset overflow, and nonzero offset-array bo
+  (check! "jrpc_set_slot rejects data overflow" (fx= (c-jrpc-slot 1 (dt-f32) 100 0 1 0) -1))
+  (check! "jrpc_set_slot rejects INT64_MAX*2+2 wraparound" (fx= (c-jrpc-test-slot-wrap) -1))
+  (check! "jrpc_set_slot rejects offset overflow" (fx= (c-jrpc-slot 1 (dt-i32) 4 1 0 0) -1))
+  (check! "jrpc_set_slot rejects nonzero bo on offset array" (fx= (c-jrpc-slot 1 (dt-i32) 3 1 0 4) -1))
+  ;; 4. Injected cuMemAlloc failure must fail closed with ERR_OOM without advancing alloc count
+  (c-jrpc-shutdown)
+  (let ((allocs-before (c-jrpc-stat (st-allocs))))
+    (c-jrpc-set-fail-a 1)
+    (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_OOM")
+    (check! "failed alloc did not increment allocs" (fx= (c-jrpc-stat (st-allocs)) allocs-before))
+    (c-jrpc-set-fail-a 0))
+  (c-jrpc-shutdown)
+  t)
+
+;; Runs BMM, SM89 FP8 upgrade, module reuse, and poisoned teardown tests.
+(def- check-bmm-and-lifecycle! () -> bool (!io !ffi)
+  (set-slot! 13 (dt-bf16) 0 0 13 0)
+  (set-slot! 14 (dt-bf16) 0 0 14 0)
+  (set-slot! 15 (dt-bf16) 9 0 15 0)
+  (let ((r1 (call-jrpc! "JBA_DENSE_BMM" (bmm-args))))
+    (check! "bmm K=0 odd N=3" (and (fx= (car r1) 1) (fx= (c-jrpc-stat (st-pending)) 0)))
+    (check-bmm-launch! "bmm K=0 N=3" 0 0 3))
+  (reject! "JBA_DENSE_BMM" "32781 32782 32772 32783 bf16 bf16 0 3 1 1 1 1" "ERR_DTYPE")
+  (reject! "JBA_DENSE_BMM" "32781 32782 32772 32783 bf16 bf16 1 3 0 0 1 1" "ERR_INVALID_ARG")
+
+  (set-slot! 13 (dt-u8) 6 0 13 0)
+  (set-slot! 14 (dt-u8) 12 0 14 0)
+  (set-slot! 15 (dt-u8) 9 0 15 0)
+  (let ((fp8-bmm "32781 32782 32772 32783 e4m3 e4m3 2 3 0 0 1 1"))
+    (reject! "JBA_DENSE_BMM" fp8-bmm "ERR_UNSUPPORTED")
+    (c-jrpc-shutdown)
+    (check! "clean shutdown"
+            (and (fx= (c-jrpc-stat (st-err)) 0)
+                 (fx= (c-jrpc-stat (st-has-state)) 0)
+                 (fx= (c-jrpc-stat (st-frees)) (c-jrpc-stat (st-allocs)))
+                 (fx= (c-jrpc-stat (st-loads)) (c-jrpc-stat (st-unloads)))))
+    (c-jrpc-set-sm-minor 9)
+    (let* ((lb (c-jrpc-stat (st-loads)))
+           (r2 (call-jrpc! "JBA_DENSE_BMM" fp8-bmm)))
+      (check! "sm89 fp8 bmm"
+              (and (fx= (car r2) 1)
+                   (fx= (c-jrpc-stat (st-pending)) 0)
+                   (fx= (c-jrpc-stat (st-loads)) (fx+ lb 2))))
+      (check-bmm-launch! "sm89 fp8 bmm" 1 2 3)
+      (set-slot! 1 (dt-u8) 192 0 1 0)
+      (set-slot! 2 (dt-u8) 64 0 2 0)
+      (set-slot! 6 (dt-u8) 192 0 6 0)
+      (let ((r3 (call-jrpc! "JBA_ATTN_FWD" "32769 32770 32770 32772 32773 32774 0 e4m3 e4m3 2 1 32 0 0.25 0.5")))
+        (check! "sm89 reuse mod + grow scratch"
+                (and (fx= (car r3) 1)
+                     (fx= (c-jrpc-stat (st-loads)) (fx+ lb 2))
+                     (fx= (c-jrpc-stat (st-pending)) 0)))
+        (check-fwd-launch! "sm89 reuse" 0 1 0)))
+    (c-jrpc-set-fail-s 1)
+    (let ((fbp (c-jrpc-stat (st-frees)))
+          (ubp (c-jrpc-stat (st-unloads))))
+      (reject! "JBA_DENSE_BMM" fp8-bmm "ERR_SESSION_POISONED")
+      (check! "poisoned set" (fx= (c-jrpc-stat (st-poisoned)) 1))
+      (c-jrpc-shutdown)
+      (c-jrpc-shutdown)
+      (check! "poisoned double shutdown preserves frees/unloads"
+              (and (fx= (c-jrpc-stat (st-err)) 0)
+                   (fx= (c-jrpc-stat (st-has-state)) 0)
+                   (fx= (c-jrpc-stat (st-frees)) fbp)
+                   (fx= (c-jrpc-stat (st-unloads)) ubp)))
+      (c-jrpc-cleanup-poisoned)
+      t)))
+
+;; Entrypoint: runs all handle-based Tensor Core jagged RPC dispatch, bounds & lifecycle checks.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (check! "other verb passes through" (fx= (car (call-jrpc! "FLASH_ATTN_VARLEN_FWD" "")) 0))
+  (reject! "JBA_ATTN_FWD" "0" "ERR_PARSE")
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_UNSUPPORTED")
+  (c-jrpc-setup)
+  (c-jrpc-set-ctx 1)
+  (reject! "JBA_ATTN_FWD" (fwd-args) "ERR_CUDA")
+  (c-jrpc-set-ctx 0)
+  (c-jrpc-set-cap 1)
+  (reject! "JBA_ATTN_BWD" (bwd-args) "ERR_INVALID_ARG")
+  (c-jrpc-set-cap 0)
+  (c-jrpc-set-dlp 1)
+  (reject! "JBA_DENSE_BMM" (bmm-args) "ERR_INVALID_ARG")
+  (c-jrpc-set-dlp 0)
+  (check! "no drains/loads/allocs yet"
+          (and (fx= (c-jrpc-stat (st-drains)) 0)
+               (fx= (c-jrpc-stat (st-loads)) 0)
+               (fx= (c-jrpc-stat (st-allocs)) 0)))
+  ;; src-kind 1=off_q, 2=off_k, 0=data[idx]+off
+  (set-slot! 4 (dt-i32) 3 1 0 0)
+  (set-slot! 5 (dt-i32) 3 2 0 0)
+  (set-slot! 6 (dt-bf16) 192 0 6 0)
+  (set-slot! 7 (dt-f32) 6 0 7 0)
+  (set-slot! 9 (dt-f32) 6 0 9 0)
+  (set-slot! 10 (dt-bf16) 192 0 10 0)
+  (set-slot! 11 (dt-bf16) 64 0 11 0)
+  (set-slot! 12 (dt-bf16) 64 0 12 0)
+  (attention-matrix!)
+  (check! "matrix loads==1 allocs==1"
+          (and (fx= (c-jrpc-stat (st-loads)) 1) (fx= (c-jrpc-stat (st-allocs)) 1)))
+  (check-validation-and-failures!)
+  (check-callback-fault-injection!)
+  (check-bmm-and-lifecycle!)
+  (print "PASS: handle-based Tensor Core jagged RPC dispatch, bounds and lifecycle (mock CUDA)")
+  0)

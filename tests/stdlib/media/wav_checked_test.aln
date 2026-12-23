@@ -1,0 +1,445 @@
+;;; tests/stdlib/media/wav_checked_test.aln -- RIFF/WAVE Audio Header & Chunk Anti-CVE
+;;; Validator (PCM, IEEE-Float, WAVE_FORMAT_EXTENSIBLE), Checked Canonical
+;;; PCM16 LE Encoder, Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import wav_checked :as wav)
+
+;; Copy ASCII string s into !u8-vec starting at index i.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert ASCII string s into a u8-vec.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Compare two u8-vecs byte-for-byte over [i..n).
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff a and b have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Write little-endian u16 v at out[p..p+2).
+(def- set-le16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+
+;; Write little-endian u32 v at out[p..p+4).
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand v 255))
+        (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Copy src[0..n) into dst[dp..dp+n).
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+;; Allocate an immutable zero-filled u8-vec of length n.
+(def- u8-zeros ((n i64)) -> u8-vec
+  (u8-vec-make n 0))
+
+;; Allocate an immutable u8-vec of length n filled with byte v.
+(def- u8-fill ((n i64) (v i64)) -> u8-vec
+  (u8-vec-make n v))
+
+;; Build 4-byte LE FourCC from four ASCII byte codes.
+(def- mk-fcc ((a i64) (b i64) (c i64) (d i64)) -> i64
+  (fx+ (fx+ a (fx* b 256)) (fx+ (fx* c 65536) (fx* d 16777216))))
+
+;; Build a 16-byte standard PCM or IEEE_FLOAT fmt chunk payload.
+(def- make-fmt16 ((tag i64) (ch i64) (rate i64) (avg i64) (align i64) (bits i64)) -> u8-vec
+  (let* (((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 16 0) 0 tag) 2 ch))
+         ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg)))
+    (set-le16 (set-le16 d1 12 align) 14 bits)))
+
+;; Build an 18-byte PCM/Float fmt chunk payload with explicit cbSize.
+(def- make-fmt18 ((tag i64) (ch i64) (rate i64) (bits i64) (cb-size i64)) -> u8-vec
+  (let* ((align (fx* ch (/ bits 8)))
+         (avg (fx* rate align))
+         ((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 18 0) 0 tag) 2 ch))
+         ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg))
+         ((d2 !u8-vec) (set-le16 (set-le16 d1 12 align) 14 bits)))
+    (set-le16 d2 16 cb-size)))
+
+;; Build a 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk payload.
+(def- make-fmt-ext ((ch i64) (rate i64) (bits i64) (cb-size i64) (vbits i64)
+                    (sub-w0 i64) (sub-w1 i64) (sub-w2 i64) (sub-w3 i64)) -> u8-vec
+  (let* ((align (fx* ch (/ bits 8)))
+         (avg (fx* rate align))
+         ((d0 !u8-vec) (set-le16 (set-le16 (u8-vec-make 40 0) 0 65534) 2 ch))
+         ((d1 !u8-vec) (set-le32 (set-le32 d0 4 rate) 8 avg))
+         ((d2 !u8-vec) (set-le16 (set-le16 d1 12 align) 14 bits))
+         ((d3 !u8-vec) (set-le16 (set-le16 d2 16 cb-size) 18 vbits))
+         ((d4 !u8-vec) (set-le32 d3 20 3))
+         ((d5 !u8-vec) (set-le32 (set-le32 d4 24 sub-w0) 28 sub-w1)))
+    (set-le32 (set-le32 d5 32 sub-w2) 36 sub-w3)))
+
+;; Compute total RIFF byte length for a list of (fcc . payload) chunks with word-alignment pads.
+(def- chunks-total-len ((cs (list (pair i64 u8-vec))) (acc i64)) -> i64
+  (if (null cs)
+    acc
+    (let* ((dlen (u8-vec-len (cdr (car cs))))
+           (pad (fxand dlen 1)))
+      (chunks-total-len (cdr cs) (fx+ acc (fx+ (fx+ 8 dlen) pad))))))
+
+;; Write list of (fcc . payload) chunks sequentially with 0x00 word-alignment pad bytes.
+(def- write-chunks-loop ((out !u8-vec) (p i64) (cs (list (pair i64 u8-vec)))) -> !u8-vec
+  (if (null cs)
+    out
+    (let* ((ch (car cs))
+           (d (cdr ch))
+           (dlen (u8-vec-len d))
+           (pad (fxand dlen 1))
+           ((o0 !u8-vec) (set-le32 (set-le32 out p (car ch)) (fx+ p 4) dlen))
+           ((o1 !u8-vec) (copy-bytes o0 (fx+ p 8) d 0 dlen))
+           ((o2 !u8-vec) (if (fx= pad 1) (u8-vec-set o1 (fx+ (fx+ p 8) dlen) 0) o1)))
+      (write-chunks-loop o2 (fx+ p (fx+ (fx+ 8 dlen) pad)) (cdr cs)))))
+
+;; Assemble a complete RIFF/WAVE byte buffer from a list of (fcc . payload) chunks.
+(def- build-wav ((cs (list (pair i64 u8-vec)))) -> u8-vec
+  (let* ((tot (chunks-total-len cs 12))
+         ((o0 !u8-vec) (set-le32 (set-le32 (set-le32 (u8-vec-make tot 0) 0 1179011410)
+                                           4 (fx- tot 8))
+                                 8 1163280727)))
+    (write-chunks-loop o0 12 cs)))
+
+;; Default permissive validation helper over full buffer buf.
+(def- val-def ((buf u8-vec) (flags i64)) -> i64
+  (wav/wav-validate buf 0 (u8-vec-len buf) flags 64 768000 100000000 1073741824 64))
+
+;; Build a minimal valid stereo PCM16 44100 Hz WAV with 4 frames (16 data bytes, 60 total bytes).
+(def- sample-pcm16-wav () -> u8-vec
+  (let ((pcm (u8-vec-make 16 17)))
+    (wav/wav-encode-pcm16-into 2 44100 4 pcm 0 (u8-vec-make 60 170) 0)))
+
+;; Verify flipping any byte in "RIFF" (0..3) or "WAVE" (8..11) returns -2.
+(def- check-magic-flips ((base u8-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 12) t)
+    ((and (fx>= i 4) (fx< i 8)) (check-magic-flips base (fx+ i 1)))
+    (t
+     (let* (((mut !u8-vec) (copy-bytes (u8-vec-make (u8-vec-len base) 0) 0 base 0 (u8-vec-len base)))
+            ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+       (and (fx= (val-def bad 0) -2)
+            (check-magic-flips base (fx+ i 1)))))))
+
+;; Verify all slots [i..n) of an i64-vec equal val.
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+;; Verify undersized meta lengths 0..9 filled with 170 (0xAA) are cleared to -1
+;; by both wav-parse-fmt-into and wav-validate-into while wav-meta-rc returns -1.
+(def- check-short-meta-loop ((n i64) (fmt u8-vec) (wav-buf u8-vec)) -> bool
+  (if (fx>= n 10)
+    t
+    (let* (((m0 !i64-vec) (wav/wav-parse-fmt-into fmt 0 16 0 64 48000 (i64-vec-make n 170)))
+           (ok-fmt (and (fx= (i64-vec-len m0) n)
+                        (fx= (wav/wav-meta-rc m0) -1)
+                        (i64-all-eq? m0 0 n -1)))
+           ((m1 !i64-vec) (wav/wav-validate-into wav-buf 0 (u8-vec-len wav-buf) 0 64 768000 1000 4096 64
+                                                 (i64-vec-make n 170)))
+           (ok-val (and (fx= (i64-vec-len m1) n)
+                        (fx= (wav/wav-meta-rc m1) -1)
+                        (i64-all-eq? m1 0 n -1))))
+      (and ok-fmt ok-val (check-short-meta-loop (fx+ n 1) fmt wav-buf)))))
+
+;; Test flags, bit-depth predicates, GUID subtype inspection, standalone fmt parser & valid formats.
+(def- test-formats-and-primitives () -> bool
+  (let* ((f-pcm8 (make-fmt16 1 1 8000 8000 1 8))
+         (f-pcm16 (make-fmt16 1 2 44100 176400 4 16))
+         (f-pcm24 (make-fmt16 1 2 48000 288000 6 24))
+         (f-pcm32 (make-fmt16 1 6 96000 2304000 24 32))
+         (f-pcm18 (make-fmt18 1 1 16000 16 0))
+         (f-flt32 (make-fmt16 3 2 48000 384000 8 32))
+         (f-flt64 (make-fmt16 3 1 192000 1536000 8 64))
+         (f-ext-pcm (make-fmt-ext 2 48000 24 22 20 1 1048576 2852126848 1905997824))
+         (f-ext-flt (make-fmt-ext 2 96000 32 22 32 3 1048576 2852126848 1905997824))
+         (f-ext-f64 (make-fmt-ext 1 48000 64 22 64 3 1048576 2852126848 1905997824))
+         (w-pcm8 (build-wav (list (cons 544501094 f-pcm8) (cons 1635017060 (u8-fill 3 9)))))
+         (w-pcm16 (build-wav (list (cons 544501094 f-pcm16) (cons 1635017060 (u8-fill 16 1)))))
+         (w-pcm24 (build-wav (list (cons 544501094 f-pcm24) (cons 1635017060 (u8-fill 18 2)))))
+         (w-pcm32 (build-wav (list (cons 544501094 f-pcm32) (cons 1635017060 (u8-fill 48 3)))))
+         (w-pcm18 (build-wav (list (cons 544501094 f-pcm18) (cons 1635017060 (u8-fill 8 4)))))
+         (w-flt32 (build-wav (list (cons 544501094 f-flt32) (cons 1635017060 (u8-zeros 16)))))
+         (w-flt64 (build-wav (list (cons 544501094 f-flt64) (cons 1635017060 (u8-zeros 16)))))
+         (w-ext-pcm (build-wav (list (cons 544501094 f-ext-pcm) (cons 1635017060 (u8-fill 12 5)))))
+         (w-ext-flt (build-wav (list (cons 544501094 f-ext-flt) (cons 1635017060 (u8-zeros 16)))))
+         (w-ext-f64 (build-wav (list (cons 544501094 f-ext-f64) (cons 1635017060 (u8-zeros 16)))))
+         ((m0 !i64-vec) (wav/wav-parse-fmt-into f-ext-pcm 0 40 0 64 768000 (wav/wav-meta-new)))
+         (r0 (wav/wav-meta-rc m0))
+         (t0 (i64-vec-ref m0 1)) (c0 (i64-vec-ref m0 2)) (sr0 (i64-vec-ref m0 3))
+         (b0 (i64-vec-ref m0 4)) (a0 (i64-vec-ref m0 5))
+         ((m1 !i64-vec) (wav/wav-parse-fmt-into f-ext-pcm 0 40 16 64 768000 m0))
+         (r1 (wav/wav-meta-rc m1)) (s1 (i64-vec-ref m1 1)))
+    (and
+      ;; Flags & bit-depth helpers
+      (wav/wav-flags-valid? 0) (wav/wav-flags-valid? 31)
+      (not (wav/wav-flags-valid? -1)) (not (wav/wav-flags-valid? 32))
+      (wav/wav-bits-valid? 1 8) (wav/wav-bits-valid? 1 16)
+      (wav/wav-bits-valid? 1 24) (wav/wav-bits-valid? 1 32)
+      (not (wav/wav-bits-valid? 1 64)) (not (wav/wav-bits-valid? 1 12))
+      (wav/wav-bits-valid? 3 32) (wav/wav-bits-valid? 3 64)
+      (not (wav/wav-bits-valid? 3 16)) (not (wav/wav-bits-valid? 0 16))
+      ;; GUID subtype inspection
+      (fx= (wav/wav-extensible-subtype f-ext-pcm 24) 1)
+      (fx= (wav/wav-extensible-subtype f-ext-flt 24) 3)
+      (fx= (wav/wav-extensible-subtype f-ext-pcm 30) 0)
+      ;; Standalone fmt parser & stale-slot clear on error
+      (fx= r0 40) (fx= t0 65534) (fx= c0 2) (fx= sr0 48000) (fx= b0 24) (fx= a0 6)
+      (fx= r1 -5) (fx= s1 -1)
+      (fx= (wav/wav-meta-rc (wav/wav-parse-fmt-into f-pcm16 0 16 0 65 48000 (wav/wav-meta-new))) -1)
+      (fx= (wav/wav-meta-rc (wav/wav-parse-fmt-into f-pcm16 0 16 0 64 768001 (wav/wav-meta-new))) -1)
+      (fx= (wav/wav-meta-rc (wav/wav-parse-fmt-into f-pcm16 0 16 0 64 48000 (i64-vec-make 9 0))) -1)
+      ;; All valid PCM, IEEE-Float, and WAVE_FORMAT_EXTENSIBLE containers pass
+      (fx= (val-def w-pcm8 0) (u8-vec-len w-pcm8))
+      (fx= (val-def w-pcm16 0) (u8-vec-len w-pcm16))
+      (fx= (val-def w-pcm24 0) (u8-vec-len w-pcm24))
+      (fx= (val-def w-pcm32 0) (u8-vec-len w-pcm32))
+      (fx= (val-def w-pcm18 0) (u8-vec-len w-pcm18))
+      (fx= (val-def w-flt32 0) (u8-vec-len w-flt32))
+      (fx= (val-def w-flt64 0) (u8-vec-len w-flt64))
+      (fx= (val-def w-ext-pcm 0) (u8-vec-len w-ext-pcm))
+      (fx= (val-def w-ext-flt 0) (u8-vec-len w-ext-flt))
+      (fx= (val-def w-ext-f64 0) (u8-vec-len w-ext-f64))
+      (fx= (val-def w-ext-pcm 16) -5))))
+
+;; Test error codes -1 through -6 (bounds/caps, RIFF header, framing/pad, ordering, fmt, CVE consistency).
+(def- test-errors-1-to-6 () -> bool
+  (let* ((ok (sample-pcm16-wav))
+         (f16 (make-fmt16 1 2 44100 176400 4 16))
+         (f8 (make-fmt16 1 1 8000 8000 1 8))
+         (d16 (u8-fill 16 1))
+         ;; -2: riff_size < 4, riff_size > avail; minimal 12-byte RIFF/WAVE (riff_size == 4 -> -4)
+         (rsize-3 (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 4 3))
+         (rsize-big (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 4 53))
+         (min-riff12 (set-le32 (set-le32 (set-le32 (u8-vec-make 12 0) 0 1179011410) 4 4) 8 1163280727))
+         ;; -3: truncated 3-byte chunk tail inside riff_end, payload overflow, unpadded odd EOF
+         (w-tail (let* (((b !u8-vec) (copy-bytes (u8-vec-make 63 0) 0 ok 0 60)))
+                   (set-le32 b 4 55)))
+         (w-ck-ovf (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 40 17))
+         ;; Unpadded odd-size final data chunk (3 bytes PCM8, riff_size = 4 + 24 + 8 + 3 = 39, total = 47)
+         (w-odd-padded (build-wav (list (cons 544501094 f8) (cons 1635017060 (u8-fill 3 7)))))
+         (w-odd-unpadded (let* (((b !u8-vec) (copy-bytes (u8-vec-make 47 0) 0 w-odd-padded 0 47)))
+                           (set-le32 b 4 39)))
+         ;; -4: duplicate fmt, fmt after data, data before fmt, duplicate data, missing fmt, missing data
+         (dup-fmt (build-wav (list (cons 544501094 f16) (cons 544501094 f16) (cons 1635017060 d16))))
+         (fmt-after-data (build-wav (list (cons 1635017060 d16) (cons 544501094 f16))))
+         (dup-data (build-wav (list (cons 544501094 f16) (cons 1635017060 d16) (cons 1635017060 d16))))
+         (no-fmt (build-wav (list (cons (mk-fcc 74 85 78 75) (u8-zeros 4)))))
+         (no-data (build-wav (list (cons 544501094 f16))))
+         ;; -5: bad tag, bad fmt size, bad cbSize, bad bits, bad extensible fields/GUID
+         (bad-tag (build-wav (list (cons 544501094 (make-fmt16 2 2 44100 176400 4 16)) (cons 1635017060 d16))))
+         (bad-f15 (build-wav (list (cons 544501094 (u8-zeros 15)) (cons 1635017060 d16))))
+         (bad-f17 (build-wav (list (cons 544501094 (u8-zeros 17)) (cons 1635017060 d16))))
+         (bad-cb18 (build-wav (list (cons 544501094 (make-fmt18 1 1 16000 16 2)) (cons 1635017060 d16))))
+         (bad-pcm64 (build-wav (list (cons 544501094 (make-fmt16 1 1 48000 384000 8 64)) (cons 1635017060 d16))))
+         (bad-flt16 (build-wav (list (cons 544501094 (make-fmt16 3 1 48000 96000 2 16)) (cons 1635017060 d16))))
+         (bad-ext-cb (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 20 24 1 1048576 2852126848 1905997824))
+                                      (cons 1635017060 (u8-zeros 12)))))
+         (bad-ext-vb0 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 0 1 1048576 2852126848 1905997824))
+                                       (cons 1635017060 (u8-zeros 12)))))
+         (bad-ext-vb25 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 25 1 1048576 2852126848 1905997824))
+                                        (cons 1635017060 (u8-zeros 12)))))
+         (bad-ext-guid (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 24 1 1048576 2852126848 1905997825))
+                                        (cons 1635017060 (u8-zeros 12)))))
+         (bad-ext-f16 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 16 22 16 3 1048576 2852126848 1905997824))
+                                       (cons 1635017060 (u8-zeros 16)))))
+         ;; -6: CVE channel/rate/blockAlign/avgBytesPerSec consistency
+         (ch0 (build-wav (list (cons 544501094 (make-fmt16 1 0 44100 0 0 16)) (cons 1635017060 d16))))
+         (rate0 (build-wav (list (cons 544501094 (make-fmt16 1 2 0 0 4 16)) (cons 1635017060 d16))))
+         (bad-align0 (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176400 0 16)) (cons 1635017060 d16))))
+         (bad-align5 (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176400 5 16)) (cons 1635017060 d16))))
+         (bad-avg (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176401 4 16)) (cons 1635017060 d16)))))
+    (and
+      ;; -1 bad bounds/flags/caps/meta
+      (fx= (wav/wav-validate ok -1 60 0 64 768000 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 10 5 0 64 768000 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 61 0 64 768000 1000 4096 64) -1)
+      (fx= (val-def ok -1) -1) (fx= (val-def ok 32) -1)
+      (fx= (wav/wav-validate ok 0 60 0 -1 768000 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 65 768000 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 64 -1 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 64 768001 1000 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 -1 4096 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 1000 -1 64) -1)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 1000 4096 -1) -1)
+      (fx= (wav/wav-meta-rc (wav/wav-validate-into ok 0 60 0 64 768000 1000 4096 64 (i64-vec-make 9 0))) -1)
+      (check-short-meta-loop 0 f16 ok)
+      ;; -2 bad RIFF/WAVE header or truncated riff_size; minimal 12-byte RIFF/WAVE (riff_size == 4 -> -4)
+      (fx= (val-def (u8-vec-make 0 0) 0) -2)
+      (fx= (val-def (u8-vec-make 11 0) 0) -2)
+      (check-magic-flips ok 0)
+      (fx= (val-def rsize-3 0) -2)
+      (fx= (val-def rsize-big 0) -2)
+      (wav/wav-has-riff-wave? min-riff12 0 12)
+      (fx= (val-def min-riff12 0) -4)
+      ;; -3 malformed chunk framing & odd-size pad policy
+      (fx= (val-def w-tail 0) -3)
+      (fx= (val-def w-ck-ovf 0) -3)
+      (fx= (val-def w-odd-padded 0) 48)
+      (fx= (val-def w-odd-unpadded 0) -3)
+      (fx= (val-def w-odd-unpadded 2) 47)
+      ;; -4 chunk structure/ordering errors
+      (fx= (val-def dup-fmt 0) -4)
+      (fx= (val-def fmt-after-data 0) -4)
+      (fx= (val-def dup-data 0) -4)
+      (fx= (val-def no-fmt 0) -4)
+      (fx= (val-def no-data 0) -4)
+      ;; -5 fmt format tag / size / bits / extensible errors
+      (fx= (val-def bad-tag 0) -5)
+      (fx= (val-def bad-f15 0) -5)
+      (fx= (val-def bad-f17 0) -5)
+      (fx= (val-def bad-cb18 0) -5)
+      (fx= (val-def bad-pcm64 0) -5)
+      (fx= (val-def bad-flt16 0) -5)
+      (fx= (val-def bad-ext-cb 0) -5)
+      (fx= (val-def bad-ext-vb0 0) -5)
+      (fx= (val-def bad-ext-vb25 0) -5)
+      (fx= (val-def bad-ext-guid 0) -5)
+      (fx= (val-def bad-ext-f16 0) -5)
+      ;; -6 CVE channel/rate/blockAlign/avgBytesPerSec consistency
+      (fx= (val-def ch0 0) -6)
+      (fx= (wav/wav-validate ok 0 60 0 1 768000 1000 4096 64) -6)
+      (fx= (val-def rate0 0) -6)
+      (fx= (wav/wav-validate ok 0 60 0 64 44099 1000 4096 64) -6)
+      (fx= (val-def bad-align0 0) -6)
+      (fx= (val-def bad-align5 0) -6)
+      (fx= (val-def bad-avg 0) -6))))
+
+;; Test error codes -7 through -12 (alignment/empty data, bomb caps, strict chunks, dst small, chunk storm, trailing).
+(def- test-errors-7-to-12 () -> bool
+  (let* ((ok (sample-pcm16-wav))
+         (f16 (make-fmt16 1 2 44100 176400 4 16))
+         (d16 (u8-fill 16 1))
+         ;; -7: empty data & misaligned partial sample frame (5 bytes for 4-byte blockAlign)
+         (empty-data (build-wav (list (cons 544501094 f16) (cons 1635017060 (u8-zeros 0)))))
+         (misaligned (build-wav (list (cons 544501094 f16) (cons 1635017060 (u8-fill 5 1)))))
+         ;; -9: auxiliary chunks (odd-size JUNK before fmt + LIST after data)
+         (junk3 (cons (mk-fcc 74 85 78 75) (u8-fill 3 33)))
+         (list4 (cons (mk-fcc 76 73 83 84) (u8-fill 4 44)))
+         (with-aux (build-wav (list junk3 (cons 544501094 f16) (cons 1635017060 d16) list4)))
+         ;; -10: encoder dst too small leaves 0xAA-filled buffer untouched
+         (pcm16 (u8-vec-make 16 55))
+         (small-dst (wav/wav-encode-pcm16-into 2 44100 4 pcm16 0 (u8-vec-make 59 170) 0))
+         (off-dst (wav/wav-encode-pcm16-into 2 44100 4 pcm16 0 (u8-vec-make 66 170) 7))
+         ;; -12: trailing bytes + chained two WAVs in one buffer
+         (trail (copy-bytes (u8-vec-make 65 99) 0 ok 0 60))
+         ((chain0 !u8-vec) (copy-bytes (u8-vec-make 120 0) 0 ok 0 60))
+         (chain (copy-bytes chain0 60 ok 0 60)))
+    (and
+      ;; -7 empty data (rejected by default, accepted with FLAG-ALLOW-EMPTY-DATA=4) & misaligned data
+      (fx= (val-def empty-data 0) -7)
+      (fx= (val-def empty-data 4) (u8-vec-len empty-data))
+      (fx= (val-def misaligned 0) -7)
+      (fx= (val-def misaligned 4) -7)
+      ;; -8 max-frames & max-data-bytes exact boundary accept vs reject
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 4 16 64) 60)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 3 16 64) -8)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 4 15 64) -8)
+      ;; -9 auxiliary chunks skipped by default, rejected under FLAG-STRICT-CHUNKS=8
+      (fx= (val-def with-aux 0) (u8-vec-len with-aux))
+      (fx= (val-def with-aux 8) -9)
+      ;; -10 encoder dst too small + bad encoder args -> -1 + dst untouched
+      (fx= (wav/wav-encode-pcm16-size 2 4) 60)
+      (fx= (wav/wav-encode-pcm16-size 0 4) -1)
+      (fx= (wav/wav-encode-pcm16-size 65 4) -1)
+      (fx= (wav/wav-encode-pcm16-size 2 -1) -1)
+      (fx= (wav/wav-encode-pcm16-size 2 1073741824) -1)
+      (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 59 0) -10)
+      (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 66 7) -10)
+      (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 67 7) 60)
+      (fx= (wav/wav-encode-pcm16-check 2 0 4 16 0 60 0) -1)
+      (fx= (wav/wav-encode-pcm16-check 2 768001 4 16 0 60 0) -1)
+      (fx= (wav/wav-encode-pcm16-check 2 44100 4 15 0 60 0) -1)
+      (u8-eq? small-dst (u8-vec-make 59 170))
+      (u8-eq? off-dst (u8-vec-make 66 170))
+      ;; -11 max-chunks DoS cap exact boundary accept vs reject
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 2) 60)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 1) -11)
+      (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 0) -11)
+      (fx= (wav/wav-validate with-aux 0 (u8-vec-len with-aux) 0 64 768000 100 4096 4) (u8-vec-len with-aux))
+      (fx= (wav/wav-validate with-aux 0 (u8-vec-len with-aux) 0 64 768000 100 4096 3) -11)
+      ;; -12 trailing bytes rejected without FLAG-ALLOW-TRAILING=1, allowed with flag=1 + chaining
+      (fx= (val-def trail 0) -12)
+      (fx= (val-def trail 1) 60)
+      (fx= (wav/wav-validate chain 0 120 1 64 768000 100 4096 64) 60)
+      (fx= (wav/wav-validate chain 60 120 0 64 768000 100 4096 64) 120)
+      ;; wav-err-msg non-empty for all codes
+      (fx> (len (wav/wav-err-msg -1)) 0)
+      (fx> (len (wav/wav-err-msg -12)) 0)
+      (fx> (len (wav/wav-err-msg -99)) 0))))
+
+;; Spin zero-alloc encode-into + validate-into for n iterations reusing buf and meta.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (wav/wav-encode-pcm16-into 2 48000 4 src 0 buf 0))
+           ((m1 !i64-vec) (wav/wav-validate-into b1 0 60 0 64 768000 1000 4096 16 meta)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+
+;; Test 0xAA-filled encoder buffers at wp=0 and non-zero wp=7, all-0x00/0xFF PCM, and meta reuse/clear.
+(def- test-0xaa-encoder-and-meta-reuse () -> bool
+  (let* ((pcm-00 (u8-vec-make 16 0))
+         (pcm-ff (u8-vec-make 16 255))
+         (enc-00 (wav/wav-encode-pcm16-into 2 48000 4 pcm-00 0 (u8-vec-make 60 170) 0))
+         (enc-ff (wav/wav-encode-pcm16-into 2 48000 4 pcm-ff 0 (u8-vec-make 74 170) 7))
+         ((m0 !i64-vec) (wav/wav-validate-into enc-ff 7 67 0 64 768000 1000 4096 16 (wav/wav-meta-new)))
+         (rc0 (wav/wav-meta-rc m0))
+         (tag0 (i64-vec-ref m0 1)) (ch0 (i64-vec-ref m0 2)) (sr0 (i64-vec-ref m0 3))
+         (bps0 (i64-vec-ref m0 4)) (ba0 (i64-vec-ref m0 5)) (doff0 (i64-vec-ref m0 6))
+         (dsz0 (i64-vec-ref m0 7)) (nf0 (i64-vec-ref m0 8)) (cend0 (i64-vec-ref m0 9))
+         ;; Error overwrites all 10 slots of reused meta cleanly
+         ((m1 !i64-vec) (wav/wav-validate-into (u8-str "not-a-wav") 0 9 0 64 768000 1000 4096 16 m0))
+         (rc1 (wav/wav-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s6 (i64-vec-ref m1 6)) (s9 (i64-vec-ref m1 9))
+         ;; 500-iteration zero-alloc spin into 0xAA-filled buffer
+         ((m2 !i64-vec) (spin-zero-alloc 0 500 pcm-00 (u8-vec-make 60 170) m1))
+         (rc2 (wav/wav-meta-rc m2)))
+    (and
+      ;; enc-00 into 0xAA buffer kills any dropped 0x00 writes
+      (fx= (val-def enc-00 0) 60)
+      (fx= (u8-vec-ref enc-00 17) 0) (fx= (u8-vec-ref enc-00 21) 0)
+      (fx= (u8-vec-ref enc-00 44) 0) (fx= (u8-vec-ref enc-00 59) 0)
+      ;; enc-ff at wp=7 preserves prefix [0..6] and suffix [67..73] 0xAA canaries
+      (fx= (u8-vec-ref enc-ff 0) 170) (fx= (u8-vec-ref enc-ff 6) 170)
+      (fx= (u8-vec-ref enc-ff 67) 170) (fx= (u8-vec-ref enc-ff 73) 170)
+      (fx= (u8-vec-ref enc-ff 51) 255) (fx= (u8-vec-ref enc-ff 66) 255)
+      ;; Exact 10-slot meta verification at non-zero offset wp=7
+      (fx= rc0 67) (fx= tag0 1) (fx= ch0 2) (fx= sr0 48000) (fx= bps0 16)
+      (fx= ba0 4) (fx= doff0 51) (fx= dsz0 16) (fx= nf0 4) (fx= cend0 67)
+      (wav/wav-valid? enc-ff 7 67 0 64 768000 1000 4096 16)
+      ;; Error clears all stale slots
+      (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
+      ;; Zero-alloc spin succeeds
+      (fx= rc2 60))))
+
+;; Zero-alloc GC-stats probe entrypoint (n iterations of encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (u8-vec-make 16 42))
+         ((buf !u8-vec) (u8-vec-make 60 170))
+         ((meta !i64-vec) (wav/wav-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
+    (wav/wav-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-formats-and-primitives)) (error "wav_checked_test: formats/primitives failed"))
+    ((not (test-errors-1-to-6)) (error "wav_checked_test: errors -1..-6 failed"))
+    ((not (test-errors-7-to-12)) (error "wav_checked_test: errors -7..-12 failed"))
+    ((not (test-0xaa-encoder-and-meta-reuse)) (error "wav_checked_test: 0xAA encoder / meta reuse failed"))
+    (t "WAV_CHECKED_OK ALL_TESTS_PASSED")))

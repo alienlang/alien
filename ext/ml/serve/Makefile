@@ -153,7 +153,7 @@ $(BUILD_DIR)/libalien_serve_pure.so: $(PURE_OBJS) $(BUILD_DIR)/as_exports.map $(
 	  -L$(CUDA_HOME)/lib64 -L$(CUDA_STUBS) $(CUDA_LIBS) -lpthread -ldl -lm -o "$$tmp"; then mv -f "$$tmp" "$@"; else rm -f "$$tmp"; exit 1; fi
 
 test-pure: ptx-check
-	cd ../../.. && $(CURDIR)/$(ALIEN_RUN) --lib-dir lib tests/ml/m40_serve_cuda_pure_aln_test.aln
+	cd ../../.. && $(CURDIR)/$(ALIEN_RUN) --lib-dir lib tests/ml/llm/m40_serve_cuda_pure_aln_test.aln
 
 define ZERO_SPILL_CHECK_PY
 import re, sys

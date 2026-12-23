@@ -1240,7 +1240,7 @@ CUresult cuMemFreeHost(void *p) {
                   nil
                   (list
                     (vec "Pure-Alien public FFI suite TSan (m18_ffi_rt_cpu_selftest)"
-                         "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                         "tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln"
                          (list (cons "ALIEN_ML_RT_LIBDIR" tdir)
                                (cons "RT_CPU_ST_CC" san-cc)
                                (cons "RT_CPU_ST_VALGRIND" "")
@@ -1267,11 +1267,11 @@ CUresult cuMemFreeHost(void *p) {
                                (cons "TSAN_OPTIONS" "halt_on_error=1"))
                          "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800))))
               (j17 (build-public-memcheck-jobs cc san-cc "m17_ffi_rt_public"
-                                               "tests/ml/m17_ffi_rt_public_ffi_test.aln"
+                                               "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
                                                "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:"
                                                adir vdir has-noavx base-asan-cf "" has-vg))
               (j18 (build-public-memcheck-jobs cc san-cc "m18_ffi_rt_cpu_selftest"
-                                               "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                                               "tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln"
                                                "RT_CPU_ST" "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:"
                                                adir vdir has-noavx base-asan-cf "" has-vg))
               (j19 (build-public-memcheck-jobs cc san-cc "m19_w32b_bigo"
@@ -1444,11 +1444,11 @@ CUresult cuMemFreeHost(void *p) {
                     (run-parallel-ffi-jobs
                       (list
                         (vec "Pure-Alien public FFI suite (m17_ffi_rt_public)"
-                             "tests/ml/m17_ffi_rt_public_ffi_test.aln"
+                             "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
                              (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_PUBLIC_CC" cc))
                              "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" 1800)
                         (vec "Pure-Alien CPU selftest FFI suite (m18_ffi_rt_cpu_selftest)"
-                             "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                             "tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln"
                              (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_CPU_ST_CC" cc))
                              "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" 1800)
                         (vec "Pure-Alien W32B Big-O & parity FFI suite (m19_w32b_bigo)"

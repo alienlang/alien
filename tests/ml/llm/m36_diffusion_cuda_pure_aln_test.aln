@@ -1,0 +1,658 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/m36_diffusion_cuda_pure_aln_test.aln -- GPU-free Pure-Alien AlienDiffusion PTX + C11 ABI Test Suite.
+;;;
+;;; Verifies:
+;;; 1. Zero .cu/.cuh files remain in ext/ml/diffusion/, zero nvcc/libcudart in Makefile.
+;;; 2. All 11 PTX emitter modules in lib/diffusion_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
+;;; 3. All 67 kernels compile with 0 bytes stack frame & 0 spills under ptxas -O3 (when ptxas is available).
+;;; 4. Pure-Alien libalien_diffusion_cuda.so links cleanly with exact 19 ad_* symbols, DF_1_NODELETE, zero libcudart.
+;;; 5. Live C11 ABI + mock CUDA Driver + mock cuBLASLt test exercises ad_validate_slab_plan, ad_validate_schedule,
+;;;    ad_ffi_read_model_file, ad_ffi_create/prepare_run/set_latents_host/set_class_ids/run_e2e/run_step/run_vae/
+;;;    copy_tensor_out/get_stat_*/last_error/destroy + error paths (instrumented with ASan+UBSan when available).
+
+(import sh :as sh)
+(import diffusion_ptx_all :as dptx)
+
+;; Counts non-overlapping occurrences of sub in s.
+(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find s sub pos)))
+    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+;; True iff s contains sub.
+(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+
+;; Fails the test with msg unless ok; returns 0 on success.
+(def- check! ((msg str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
+
+;; Helper scanning candidate tool paths/commands.
+(def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
+  (if (null cands) ""
+    (let ((c (car cands)))
+      (cond
+        ((sh/exec-p c) c)
+        ((not (null (sh/which c))) (or (sh/which c) ""))
+        (t (resolve-cands (cdr cands)))))))
+
+;; Resolves an executable from env override or standard public fallback list.
+(def- resolve-tool ((env-k str) (cands (list str))) -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev
+      (let ((w (resolve-cands cands)))
+        (if (equal w "") (car cands) w)))))
+
+;; Checks --caps none --check-only on every module path in files.
+(def- check-caps-none ((alien str) (files (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null files) 0
+    (let* ((f (car files))
+           (res (sh/exec-timeout 60 nil
+                  (list alien "--lib-dir" "ext/ml/diffusion" "--lib-dir" "lib"
+                        "--caps" "none" "--check-only" "--file" f) "")))
+      (check! (cat "--caps none failed on " f ": " (at res 2)) (fx= (at res 0) 0))
+      (check-caps-none alien (cdr files)))))
+
+;; Compiles one PTX file with ptxas -O3 -arch=<arch> -v and asserts exact 0-stack / 0-spill count.
+(def- check-ptxas-one ((ptxas str) (ptx-p str) (cubin-p str) (arch str) (want i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 180 nil (list ptxas "-O3" (cat "-arch=" arch) "-v" ptx-p "-o" cubin-p) ""))
+         (log (cat (at r 1) (at r 2)))
+         (n0 (count-sub log "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0))
+         (nt (count-sub log "bytes stack frame," 0 0)))
+    (check! (cat "ptxas " arch " " ptx-p " failed: " log) (fx= (at r 0) 0))
+    (check! (cat "ptxas " arch " " ptx-p " 0-spill count " (str n0) "/" (str nt) " != " (str want))
+      (and (fx= n0 want) (fx= nt want)))
+    0))
+
+;; Mock CUDA driver + cuBLASLt + h100_cu_driver shim compiled into libalien_diffusion_cuda.so.
+(def- mock-drv-c-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+    "static atomic_int g_launches = 0, g_gemms = 0, g_graphs = 0, g_ctx_bad = 0;\n"
+    "static atomic_int g_block_sync = 0, g_in_sync = 0, g_fast_alloc = 0, g_last_prim_dev = -1;\n"
+    "static atomic_int g_fail_stream_del = 0, g_zero_heur = 0, g_fail_desc_n = 0, g_desc_dfree = 0;\n"
+    "static atomic_int g_block_pread = 0, g_in_pread = 0, g_fail_ge_del = 0, g_fail_mem_free = 0;\n"
+    "static atomic_int g_fail_ctx_pop = 0, g_live_dev_allocs = 0, g_strip_heur_hits = 0;\n"
+    "static atomic_int g_live_graphs = 0, g_inject_node_type = 0, g_fail_g_del = 0;\n"
+    "static void *g_last_freed_desc = NULL;\n"
+    "static void *g_eng_ctx = (void*)0x1000;\n"
+    "static _Thread_local void *t_ctx_stk[16];\n"
+    "static _Thread_local int t_ctx_sp = 0;\n"
+    "static pthread_mutex_t g_mock_reg_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+    "static pthread_cond_t g_mock_reg_cv = PTHREAD_COND_INITIALIZER;\n"
+    "static _Alignas(8) unsigned char g_mock_reg_buf[8192];\n"
+    "void *h100_cu_reg_mu(void){return &g_mock_reg_mu;}\n"
+    "void *h100_cu_reg_cv(void){return &g_mock_reg_cv;}\n"
+    "void *h100_cu_reg_buf(void){return g_mock_reg_buf;}\n"
+    "int32_t h100_cu_cancel_off(void){int old=0;pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&old);return (int32_t)old;}\n"
+    "void h100_cu_cancel_on(int32_t old){int tmp=0;pthread_setcancelstate((int)old,&tmp);}\n"
+    "int ad_mock_get_stats(int *l,int *g,int *gr,int *cb){*l=atomic_load(&g_launches);*g=atomic_load(&g_gemms);*gr=atomic_load(&g_graphs);*cb=atomic_load(&g_ctx_bad);return 0;}\n"
+    "void ad_mock_set_ctx(void *c){t_ctx_stk[0]=c;t_ctx_sp=0;}\n"
+    "int ad_mock_check_ctx(void *c){return t_ctx_sp==0 && t_ctx_stk[0]==c;}\n"
+    "void ad_mock_block_sync(int v){atomic_store(&g_block_sync,v);}\n"
+    "int ad_mock_in_sync(void){return atomic_load(&g_in_sync);}\n"
+    "void ad_mock_block_pread(int v){atomic_store(&g_block_pread,v);}\n"
+    "int ad_mock_in_pread(void){return atomic_load(&g_in_pread);}\n"
+    "void ad_mock_fast_alloc(int v){atomic_store(&g_fast_alloc,v);}\n"
+    "int ad_mock_last_prim_dev(void){return atomic_load(&g_last_prim_dev);}\n"
+    "void ad_mock_fail_stream_del(int v){atomic_store(&g_fail_stream_del,v);}\n"
+    "void ad_mock_fail_ge_del(int v){atomic_store(&g_fail_ge_del,v);}\n"
+    "void ad_mock_fail_mem_free(int v){atomic_store(&g_fail_mem_free,v);}\n"
+    "void ad_mock_fail_ctx_pop(int n){atomic_store(&g_fail_ctx_pop,n);}\n"
+    "int ad_mock_live_dev_allocs(void){return atomic_load(&g_live_dev_allocs);}\n"
+    "int ad_mock_live_graphs(void){return atomic_load(&g_live_graphs);}\n"
+    "void ad_mock_inject_node_type(int ty){atomic_store(&g_inject_node_type,ty);}\n"
+    "void ad_mock_fail_g_del(int v){atomic_store(&g_fail_g_del,v);}\n"
+    "void ad_mock_inject_desc_fail(int zero_h,int fail_n){atomic_store(&g_zero_heur,zero_h);atomic_store(&g_fail_desc_n,fail_n);}\n"
+    "int ad_mock_desc_dfree(void){return atomic_load(&g_desc_dfree);}\n"
+    "int ad_mock_strip_hits(void){return atomic_load(&g_strip_heur_hits);}\n"
+    "ssize_t pread(int fd,void *buf,size_t cnt,off_t off){\n"
+    "  static ssize_t (*real_pread)(int,void*,size_t,off_t)=NULL;\n"
+    "  if(!real_pread) real_pread=(ssize_t(*)(int,void*,size_t,off_t))dlsym(RTLD_NEXT,\"pread\");\n"
+    "  if(atomic_load(&g_block_pread)){atomic_store(&g_in_pread,1);while(atomic_load(&g_block_pread))usleep(500);atomic_store(&g_in_pread,0);}\n"
+    "  return real_pread(fd,buf,cnt,off);\n"
+    "}\n"
+    "int cuInit(unsigned f){(void)f;return 0;}\n"
+    "int cuDeviceGet(int *d,int o){*d=o;return 0;}\n"
+    "int cuDeviceGetAttribute(int *v,int a,int d){(void)d;*v=(a==75)?8:0;return 0;}\n"
+    "int cuDevicePrimaryCtxRetain(void **c,int d){atomic_store(&g_last_prim_dev,d);*c=g_eng_ctx;return 0;}\n"
+    "int cuDevicePrimaryCtxRelease_v2(int d){(void)d;return 0;}\n"
+    "int cuCtxGetCurrent(void **c){*c=t_ctx_stk[t_ctx_sp];return 0;}\n"
+    "int cuCtxGetDevice(int *d){*d=(t_ctx_stk[t_ctx_sp]==(void*)0xCAFE0001)?1:0;return 0;}\n"
+    "int cuCtxSetCurrent(void *c){t_ctx_stk[t_ctx_sp]=c;return 0;}\n"
+    "int cuCtxPushCurrent_v2(void *c){if(t_ctx_sp>=15)return 201;t_ctx_stk[++t_ctx_sp]=c;return 0;}\n"
+    "int cuCtxPopCurrent_v2(void **c){if(t_ctx_sp<=0)return 201;if(c)*c=t_ctx_stk[t_ctx_sp];t_ctx_sp--;int fp=atomic_load(&g_fail_ctx_pop);if(fp>0 && atomic_fetch_sub(&g_fail_ctx_pop,1)==1)return 201;return 0;}\n"
+    "static void chk_ctx(void){if(t_ctx_stk[t_ctx_sp]!=g_eng_ctx)atomic_fetch_add(&g_ctx_bad,1);}\n"
+    "static const uint64_t MOCK_FAST_DEV = 0x555500000000ULL;\n"
+    "int cuMemAlloc_v2(uint64_t *p,size_t n){chk_ctx();if(atomic_load(&g_fast_alloc)){*p=MOCK_FAST_DEV;return 0;}void *m=calloc(1,n?n:16);if(!m)return 2;atomic_fetch_add(&g_live_dev_allocs,1);*p=(uint64_t)(uintptr_t)m;return 0;}\n"
+    "int cuMemFree_v2(uint64_t p){chk_ctx();if(atomic_exchange(&g_fail_mem_free,0))return 1;if(p && p!=MOCK_FAST_DEV){atomic_fetch_sub(&g_live_dev_allocs,1);free((void*)(uintptr_t)p);}return 0;}\n"
+    "int cuMemAllocHost_v2(void **p,size_t n){chk_ctx();*p=calloc(1,n?n:16);return *p?0:2;}\n"
+    "int cuMemFreeHost(void *p){chk_ctx();free(p);return 0;}\n"
+    "int cuMemcpyHtoD_v2(uint64_t d,const void *s,size_t n){chk_ctx();if(d>=MOCK_FAST_DEV&&d<MOCK_FAST_DEV+(1ULL<<36))return 0;if(n&&d&&s)memcpy((void*)(uintptr_t)d,s,n);return 0;}\n"
+    "int cuMemcpyHtoDAsync_v2(uint64_t d,const void *s,size_t n,void *st){(void)st;chk_ctx();if(d>=MOCK_FAST_DEV&&d<MOCK_FAST_DEV+(1ULL<<36))return 0;if(n&&d&&s)memcpy((void*)(uintptr_t)d,s,n);return 0;}\n"
+    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){(void)st;chk_ctx();if(n&&d&&s)memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
+    "int cuMemcpyDtoDAsync_v2(uint64_t d,uint64_t s,size_t n,void *st){(void)st;chk_ctx();if(n&&d&&s)memcpy((void*)(uintptr_t)d,(const void*)(uintptr_t)s,n);return 0;}\n"
+    "int cuMemsetD8Async(uint64_t d,unsigned char v,size_t n,void *st){(void)st;chk_ctx();if(n&&d)memset((void*)(uintptr_t)d,v,n);return 0;}\n"
+    "int cuStreamCreate(void **s,unsigned f){(void)f;chk_ctx();*s=calloc(1,16);return 0;}\n"
+    "int cuStreamDestroy_v2(void *s){chk_ctx();free(s);return atomic_exchange(&g_fail_stream_del,0)?700:0;}\n"
+    "int cuStreamSynchronize(void *s){(void)s;chk_ctx();return 0;}\n"
+    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)s;(void)e;(void)f;chk_ctx();return 0;}\n"
+    "int cuEventCreate(void **e,unsigned f){(void)f;chk_ctx();*e=calloc(1,16);return 0;}\n"
+    "int cuEventDestroy_v2(void *e){chk_ctx();free(e);return 0;}\n"
+    "int cuEventRecord(void *e,void *s){(void)e;(void)s;chk_ctx();return 0;}\n"
+    "int cuEventSynchronize(void *e){(void)e;chk_ctx();if(atomic_load(&g_block_sync)){atomic_store(&g_in_sync,1);while(atomic_load(&g_block_sync))usleep(500);atomic_store(&g_in_sync,0);}return 0;}\n"
+    "int cuEventElapsedTime(float *ms,void *a,void *b){(void)a;(void)b;chk_ctx();*ms=1.25f;return 0;}\n"
+    "int cuStreamBeginCapture_v2(void *s,int m){(void)s;(void)m;chk_ctx();return 0;}\n"
+    "int cuStreamEndCapture(void *s,void **g){(void)s;chk_ctx();*g=calloc(1,16);atomic_fetch_add(&g_graphs,1);atomic_fetch_add(&g_live_graphs,1);return 0;}\n"
+    "int cuGraphGetNodes(void *g,void **nd,size_t *cnt){(void)g;if(!nd){*cnt=2;return 0;}nd[0]=(void*)1;nd[1]=(void*)2;*cnt=2;return 0;}\n"
+    "int cuGraphNodeGetType(void *nd,int *ty){(void)nd;*ty=atomic_load(&g_inject_node_type);return 0;}\n"
+    "int cuGraphInstantiateWithFlags(void **ge,void *g,uint64_t f){(void)g;(void)f;chk_ctx();*ge=calloc(1,16);atomic_fetch_add(&g_live_graphs,1);return 0;}\n"
+    "int cuGraphUpload(void *ge,void *s){(void)ge;(void)s;chk_ctx();return 0;}\n"
+    "int cuGraphLaunch(void *ge,void *s){(void)ge;(void)s;chk_ctx();return 0;}\n"
+    "int cuGraphExecDestroy(void *ge){chk_ctx();if(atomic_exchange(&g_fail_ge_del,0))return 1;if(ge){atomic_fetch_sub(&g_live_graphs,1);free(ge);}return 0;}\n"
+    "int cuGraphDestroy(void *g){chk_ctx();int k=atomic_load(&g_fail_g_del);if(k>0&&atomic_compare_exchange_strong(&g_fail_g_del,&k,k-1))return 1;if(g){atomic_fetch_sub(&g_live_graphs,1);free(g);}return 0;}\n"
+    "int64_t h100_cu_pin_mod(int32_t m,const char *p,void *s){(void)p;(void)s;chk_ctx();return (int64_t)m;}\n"
+    "int32_t h100_cu_launch(int64_t t,const char *fn,uint32_t gx,uint32_t gy,uint32_t gz,"
+    "uint32_t bx,uint32_t by,uint32_t bz,uint32_t sm,void *s,void *pp){(void)t;(void)fn;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)s;(void)pp;chk_ctx();atomic_fetch_add(&g_launches,1);return 0;}\n"
+    "int cublasLtCreate(void **h){chk_ctx();*h=calloc(1,16);return 0;}\n"
+    "int cublasLtDestroy(void *h){chk_ctx();free(h);return 0;}\n"
+    "int cublasLtMatmulDescCreate(void **d,int c,int s){(void)c;(void)s;chk_ctx();int fn=atomic_load(&g_fail_desc_n);if(fn>0 && atomic_fetch_sub(&g_fail_desc_n,1)==1)return 13;*d=calloc(1,16);g_last_freed_desc=NULL;return 0;}\n"
+    "int cublasLtMatmulDescDestroy(void *d){chk_ctx();if(d && d==g_last_freed_desc){atomic_fetch_add(&g_desc_dfree,1);return 0;}g_last_freed_desc=d;free(d);return 0;}\n"
+    "int cublasLtMatmulDescSetAttribute(void *d,int a,const void *b,size_t n){(void)d;(void)a;(void)b;(void)n;return 0;}\n"
+    "int cublasLtMatrixLayoutCreate(void **l,int dt,uint64_t r,uint64_t c,int64_t ld){(void)r;(void)c;(void)ld;int *m=calloc(1,16);if(!m)return 3;*m=dt;*l=m;return 0;}\n"
+    "int cublasLtMatrixLayoutDestroy(void *l){free(l);return 0;}\n"
+    "int cublasLtMatmulPreferenceCreate(void **p){*p=calloc(1,16);return 0;}\n"
+    "int cublasLtMatmulPreferenceDestroy(void *p){free(p);return 0;}\n"
+    "int cublasLtMatmulPreferenceSetAttribute(void *p,int a,const void *b,size_t n){(void)p;(void)a;(void)b;(void)n;return 0;}\n"
+    "int cublasLtMatmulAlgoGetHeuristic(void *h,void *d,void *a,void *b,void *c,void *dd,void *p,int req,void *res,int *ret){"
+    "(void)h;(void)d;(void)a;(void)b;(void)c;(void)p;int zh=atomic_load(&g_zero_heur);"
+    "if(zh==1){*ret=0;return 0;}if(zh==2 && dd && *(int*)dd==14){*ret=0;return 0;}"
+    "if(zh==2 && dd && *(int*)dd==0) atomic_fetch_add(&g_strip_heur_hits,1);"
+    "int k=req>=2?2:1;memset(res,0,(size_t)k*96);*ret=k;return 0;}\n"
+    "int cublasLtMatmulAlgoCheck(void *h,void *d,void *a,void *b,void *c,void *dd,const void *al,void *res){"
+    "(void)h;(void)d;(void)a;(void)b;(void)c;(void)dd;(void)al;memset(res,0,96);return 0;}\n"
+    "int cublasLtMatmulAlgoCapGetAttribute(const void *al,int a,void *b,size_t n,size_t *w){"
+    "(void)al;(void)a;if(b&&n>=4)*(uint32_t*)b=16;if(w)*w=4;return 0;}\n"
+    "int cublasLtMatmul(void *h,void *d,const void *al,const void *A,void *ad,const void *B,void *bd,const void *be,"
+    "const void *C,void *cd,void *D,void *dd,const void *algo,void *ws,size_t wsz,void *s){"
+    "(void)h;(void)d;(void)al;(void)A;(void)ad;(void)B;(void)bd;(void)be;(void)C;(void)cd;(void)D;(void)dd;(void)algo;(void)ws;(void)wsz;(void)s;chk_ctx();atomic_fetch_add(&g_gemms,1);return 0;}\n"))
+
+;; Dynamic-DSO C11 ABI test driver: links -lalien_diffusion_cuda directly and verifies all 19 exports, Gate Z,
+;; cross-thread handoff, caller ctx restore, concurrent destroy, slot-255 capacity, and pthread_cancel safety.
+(def- abi-driver-c-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <dirent.h>\n#include <dlfcn.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+    "#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+    "#include \"alien_diffusion_cuda.h\"\n"
+    "extern int ad_mock_get_stats(int*,int*,int*,int*);\n"
+    "extern void ad_mock_set_ctx(void*); extern int ad_mock_check_ctx(void*);\n"
+    "extern void ad_mock_block_sync(int); extern int ad_mock_in_sync(void); extern void ad_mock_fast_alloc(int);\n"
+    "extern void ad_mock_block_pread(int); extern int ad_mock_in_pread(void);\n"
+    "extern int ad_mock_last_prim_dev(void); extern void ad_mock_fail_stream_del(int);\n"
+    "extern void ad_mock_fail_ge_del(int); extern void ad_mock_fail_mem_free(int); extern void ad_mock_fail_ctx_pop(int);\n"
+    "extern int ad_mock_live_dev_allocs(void); extern int ad_mock_live_graphs(void); extern int ad_mock_strip_hits(void);\n"
+    "extern void ad_mock_inject_node_type(int); extern void ad_mock_fail_g_del(int);\n"
+    "extern void ad_mock_inject_desc_fail(int,int); extern int ad_mock_desc_dfree(void);\n"
+    "extern int32_t ad_build_canonical_slab_plan_gate(const AdModelConfig*,const AdRunConfig*,AdSlabPlan*);\n"
+    "static int count_open_fds(void){DIR *d=opendir(\"/proc/self/fd\");if(!d)return -1;int n=0;while(readdir(d))n++;closedir(d);return n;}\n"
+    "typedef struct { const char *wd; int ok; } ReadArg;\n"
+    "static void *read_cancel_worker(void *vp){ReadArg *a=(ReadArg*)vp;uint8_t b[256]={0};int64_t ol=0;\n"
+    "  a->ok=(ad_ffi_read_model_file(a->wd,\"tokenizer\",\"vocab.json\",4096,b,sizeof(b),&ol)==AD_OK && ol>10);return NULL;}\n"
+    "typedef struct { const char *wd; int64_t h; int completed; } PendingCancelArg;\n"
+    "static void *pending_cancel_worker(void *vp){\n"
+    "  PendingCancelArg *a=(PendingCancelArg*)vp; char eb[64]={0}; uint8_t fb[256]={0}; int64_t ol=0; AdModelConfig mc={0};\n"
+    "  pthread_cancel(pthread_self()); /* queue pending deferred cancellation BEFORE entering C-ABI calls */\n"
+    "  int ok=(ad_ffi_last_error(0,eb,sizeof(eb))==AD_OK && ad_ffi_get_model_config(a->h,&mc)==AD_OK\n"
+    "    && ad_ffi_read_model_file(a->wd,\"tokenizer\",\"vocab.json\",4096,fb,sizeof(fb),&ol)==AD_OK && ol>10);\n"
+    "  a->completed=ok;\n"
+    "  pthread_testcancel(); /* must now cancel cleanly AFTER all locks/refs/fds are released */\n"
+    "  return NULL;\n"
+    "}\n"
+    "#define C(x,m) do{if(!(x)){fprintf(stderr,\"ABI_FAIL: %s (line %d)\\n\",(m),__LINE__);return 1;}}while(0)\n"
+    "typedef struct { int64_t h; atomic_int started; int ok; } ThrArg;\n"
+    "static void *handoff_worker(void *vp){\n"
+    "  ThrArg *a=(ThrArg*)vp; ad_mock_set_ctx((void*)0xBEEF);\n"
+    "  AdModelConfig mc={0}; uint8_t rgb[256*256*3]; char err[128]={0};\n"
+    "  a->ok=(ad_ffi_get_model_config(a->h,&mc)==AD_OK && mc.num_layers==1\n"
+    "    && ad_ffi_run_e2e(a->h)==AD_OK && ad_ffi_run_step(a->h,0,1)==AD_OK\n"
+    "    && ad_ffi_run_vae(a->h)==AD_OK && ad_ffi_copy_tensor_out(a->h,AD_SLOT_RGB8,rgb,sizeof(rgb))==AD_OK\n"
+    "    && ad_ffi_last_error(0,err,sizeof(err))==AD_OK && strlen(err)>0\n"
+    "    && ad_mock_check_ctx((void*)0xBEEF));\n"
+    "  return NULL;\n"
+    "}\n"
+    "static void *race_worker(void *vp){\n"
+    "  ThrArg *a=(ThrArg*)vp; ad_mock_set_ctx(NULL); int ok=1;\n"
+    "  for(int i=0;i<2000;i++){\n"
+    "    int r=ad_ffi_run_e2e(a->h);\n"
+    "    if(i==0) atomic_store(&a->started,1);\n"
+    "    if(r==AD_ERR_INVALID_ARG) break;\n"
+    "    if(r!=AD_OK){ok=0;break;}\n"
+    "  }\n"
+    "  if(!ad_mock_check_ctx(NULL)) ok=0;\n"
+    "  a->ok=ok; return NULL;\n"
+    "}\n"
+    "static void *hold_worker(void *vp){ ThrArg *a=(ThrArg*)vp; a->ok=(ad_ffi_run_e2e(a->h)==AD_OK); return NULL; }\n"
+    "static void *cancel_destroy_worker(void *vp){ ThrArg *a=(ThrArg*)vp; atomic_store(&a->started,1); a->ok=(ad_ffi_destroy(a->h)==AD_OK); return NULL; }\n"
+    "static void build_slab(AdSlabPlan *pl){\n"
+    "  pl->abi_version=1; pl->num_regions=AD_REG_COUNT;\n"
+    "  uint64_t req[AD_REG_COUNT]={0}; req[0]=16384; req[1]=16384; req[2]=8192; req[5]=8; req[8]=256*1152*2;\n"
+    "  req[9]=sizeof(AdScheduleTables); req[10]=256; req[11]=32ULL<<20; req[12]=16ULL<<20; req[13]=256*256*3;\n"
+    "  req[14]=65536; req[15]=16384; req[25]=2*256*1152*2; req[26]=2*256*1152*2; req[27]=2*256*1152*2;\n"
+    "  req[28]=2*256*3*1152*2; req[29]=req[30]=req[31]=2*256*1152*2; req[32]=2*256*1152*2;\n"
+    "  req[33]=2*256*4*1152*2; req[34]=2*12*1152; req[35]=2*1152*2; req[36]=256*256*512;\n"
+    "  req[37]=req[38]=256*256*256; req[39]=48ULL<<20; req[40]=256*1024*6; req[41]=4ULL<<20; req[42]=256*256*6;\n"
+    "  uint64_t cur=0; for(int i=0;i<=16;i++){uint64_t o=(cur+255)&~255ULL; pl->regions[i]=(AdSlabRegion){i,7,o,req[i]}; cur=o+((req[i]+255)&~255ULL);}\n"
+    "  uint64_t base=(cur+255)&~255ULL, mx=base;\n"
+    "  for(int i=17;i<=23;i++){pl->regions[i]=(AdSlabRegion){i,1,base,0};}\n"
+    "  {uint64_t c=base; for(int i=24;i<=35;i++){uint64_t o=(c+255)&~255ULL; pl->regions[i]=(AdSlabRegion){i,2,o,req[i]}; c=o+((req[i]+255)&~255ULL);} if(c>mx)mx=c;}\n"
+    "  {uint64_t c=base; for(int i=36;i<=42;i++){uint64_t o=(c+255)&~255ULL; pl->regions[i]=(AdSlabRegion){i,4,o,req[i]}; c=o+((req[i]+255)&~255ULL);} if(c>mx)mx=c;}\n"
+    "  pl->total_work_bytes=(mx+255)&~255ULL;\n"
+    "}\n"
+    "int main(int argc,char **argv){\n"
+    "  C(argc==2,\"argv\"); const char *wd=argv[1];\n"
+    "  ad_mock_set_ctx((void*)0xCAFE); char err[256]={0}; int64_t h=0;\n"
+    "  C(ad_ffi_create(NULL,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<34,&h)==AD_ERR_INVALID_ARG,\"null model_dir\");\n"
+    "  C(ad_ffi_last_error(0,err,sizeof(err))==AD_OK && strlen(err)>0,\"global last_error\");\n"
+    "  C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_W4A16,0,1LL<<34,&h)==AD_ERR_UNSUPPORTED,\"w4a16 unsupported\");\n"
+    "  C(ad_ffi_destroy(99999)==AD_ERR_INVALID_ARG,\"bad handle destroy\");\n"
+    "  C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&h)==AD_OK && h>=256,\"dit create\");\n"
+    "  C(ad_mock_check_ctx((void*)0xCAFE),\"caller ctx preserved after create\");\n"
+    "  AdModelConfig mc={0}; C(ad_ffi_get_model_config(h,&mc)==AD_OK && mc.arch==AD_ARCH_DIT && mc.num_layers==1,\"get_mc\");\n"
+    "  AdRunConfig rc={0}; rc.abi_version=1; rc.height=256; rc.width=256; rc.batch_size=1; rc.num_steps=2;\n"
+    "  rc.sched_kind=AD_SCHED_DDIM; rc.state_dtype=AD_STATE_BF16; rc.use_cuda_graph=1; rc.deterministic_plan=0; rc.cfg_scale=4.0f;\n"
+    "  AdScheduleTables sc={0}; sc.abi_version=1; sc.num_steps=2; sc.sched_kind=AD_SCHED_DDIM;\n"
+    "  sc.timesteps[0]=900.0f; sc.timesteps[1]=450.0f; sc.step_order[0]=1; sc.step_order[1]=1; sc.alpha_t[0]=0.5f; sc.alpha_t[1]=0.8f;\n"
+    "  C(ad_validate_schedule(&mc,&rc,&sc,err,sizeof(err))==AD_OK,\"validate_schedule\");\n"
+    "  AdSlabPlan pl={0}; build_slab(&pl);\n"
+    "  C(ad_validate_slab_plan(&mc,&rc,&pl,1LL<<36,err,sizeof(err))==AD_OK,\"validate_slab\");\n"
+    "  C(ad_ffi_prepare_run(h,&rc,&sc,&pl)==AD_OK,\"prepare_run autotune\");\n"
+    "  int64_t gn=0, at_n=0;\n"
+    "  C(ad_ffi_get_stat_i64(h,AD_STAT_GRAPH_NODES,&gn)==AD_OK && gn==2,\"graph_nodes==2\");\n"
+    "  C(ad_ffi_get_stat_i64(h,AD_STAT_AUTOTUNE_SHAPES,&at_n)==AD_OK && at_n>0,\"autotune_shapes>0 when det=0\");\n"
+    "  rc.deterministic_plan=1; C(ad_ffi_prepare_run(h,&rc,&sc,&pl)==AD_OK,\"prepare_run det\");\n"
+    "  C(ad_ffi_get_stat_i64(h,AD_STAT_AUTOTUNE_SHAPES,&at_n)==AD_OK && at_n==0,\"autotune_shapes==0 when det=1\");\n"
+    "  float z0[4096]={0}; int32_t cls[1]={42};\n"
+    "  C(ad_ffi_set_latents_host(h,z0,4096)==AD_OK && ad_ffi_set_class_ids(h,cls,1)==AD_OK,\"inputs\");\n"
+    "  C(ad_ffi_run_e2e(h)==AD_OK && ad_ffi_run_step(h,0,1)==AD_OK && ad_ffi_run_vae(h)==AD_OK,\"runs\");\n"
+    "  void (*arm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_reset_and_arm\");\n"
+    "  void (*disarm)(void)=(void(*)(void))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_disarm\");\n"
+    "  uint64_t (*hits)(int)=(uint64_t(*)(int))dlsym(RTLD_DEFAULT,\"ad_host_alloc_guard_hits\");\n"
+    "  C(arm && disarm && hits,\"LD_PRELOAD libad_malloc_interpose active\");\n"
+    "  arm(); void *pc=calloc(1,16); disarm(); C(pc!=NULL && hits(1)>=1,\"Gate Z positive control calloc\"); free(pc);\n"
+    "  arm(); for(int i=0;i<10;i++){ C(ad_ffi_run_e2e(h)==AD_OK,\"e2e\"); C(ad_ffi_run_vae(h)==AD_OK,\"vae\"); } disarm();\n"
+    "  uint64_t tot_h=0; for(int f=0;f<7;f++) tot_h+=hits(f);\n"
+    "  C(tot_h==0,\"Gate Z 0 libc host allocs across 10 e2e+vae replays\");\n"
+    "  ThrArg ta={h,0,0}; pthread_t th;\n"
+    "  C(pthread_create(&th,NULL,handoff_worker,&ta)==0 && pthread_join(th,NULL)==0 && ta.ok,\"cross-thread handoff\");\n"
+    "  ThrArg ra={h,0,0}; pthread_t rth;\n"
+    "  C(pthread_create(&rth,NULL,race_worker,&ra)==0,\"spawn race\");\n"
+    "  while(!atomic_load(&ra.started)) sched_yield();\n"
+    "  C(ad_ffi_destroy(h)==AD_OK && ad_ffi_destroy(h)==AD_ERR_INVALID_ARG,\"concurrent destroy\");\n"
+    "  C(pthread_join(rth,NULL)==0 && ra.ok,\"concurrent destroy drained\");\n"
+    "  /* Multi-GPU device ordinal test: caller on GPU 1 must retain primary ctx on GPU 1 (not GPU 0) */\n"
+    "  ad_mock_set_ctx((void*)0xCAFE0001); int64_t hg1=0;\n"
+    "  C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hg1)==AD_OK && ad_mock_last_prim_dev()==1,\"honors GPU 1\");\n"
+    "  C(ad_mock_check_ctx((void*)0xCAFE0001) && ad_ffi_destroy(hg1)==AD_OK,\"gpu1 ctx preserved + destroy\");\n"
+    "  ad_mock_set_ctx((void*)0xCAFE);\n"
+    "  /* Cancellation safety on BOTH in-flight holder and waiting destroy + teardown failure propagation */\n"
+    "  int64_t hc=0; C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hc)==AD_OK,\"create cancel test\");\n"
+    "  C(ad_ffi_prepare_run(hc,&rc,&sc,&pl)==AD_OK && ad_ffi_set_latents_host(hc,z0,4096)==AD_OK && ad_ffi_set_class_ids(hc,cls,1)==AD_OK,\"prep cancel\");\n"
+    "  ad_mock_block_sync(1); ThrArg ha={hc,0,0}, da={hc,0,0}; pthread_t hth, dth;\n"
+    "  C(pthread_create(&hth,NULL,hold_worker,&ha)==0,\"spawn hold\");\n"
+    "  while(!ad_mock_in_sync()) usleep(500);\n"
+    "  pthread_cancel(hth); /* cancel in-flight caller holding ENG_MU + reg ref */\n"
+    "  C(pthread_create(&dth,NULL,cancel_destroy_worker,&da)==0,\"spawn cancel destroy\");\n"
+    "  while(!atomic_load(&da.started)){usleep(500);}\n"
+    "  usleep(3000);\n"
+    "  pthread_cancel(dth); usleep(3000); ad_mock_block_sync(0);\n"
+    "  C(pthread_join(hth,NULL)==0 && ha.ok,\"canceled in-flight holder finished cleanly\");\n"
+    "  C(pthread_join(dth,NULL)==0 && da.ok,\"canceled destroy drained cleanly with 0 deadlock\");\n"
+    "  /* FP32 strip fallback second-desc failure (0 double-destroy) + teardown error propagation */\n"
+    "  int64_t hf=0; C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hf)==AD_OK,\"create fault test\");\n"
+    "  rc.use_cuda_graph=0; C(ad_ffi_prepare_run(hf,&rc,&sc,&pl)==AD_OK && ad_ffi_set_latents_host(hf,z0,4096)==AD_OK && ad_ffi_set_class_ids(hf,cls,1)==AD_OK,\"prep fault\");\n"
+    "  ad_mock_inject_desc_fail(1,2); C(ad_ffi_run_step(hf,0,1)==AD_ERR_CUDA && ad_mock_desc_dfree()==0,\"strip fallback 0 double-destroy\");\n"
+    "  ad_mock_inject_desc_fail(0,0); ad_mock_fail_stream_del(1);\n"
+    "  C(ad_ffi_destroy(hf)==AD_ERR_CUDA,\"teardown failure surfaced\");\n"
+    "  rc.use_cuda_graph=1;\n"
+    "  /* Reprepare release-failure tests (cuGraphExecDestroy retains live handle + cuMemFree retains ownership) + forced strip-fallback + MEM_ALLOC/FREE rejection */\n"
+    "  int64_t hr=0; C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hr)==AD_OK,\"create reprepare test\");\n"
+    "  AdSlabPlan pl_gate={0}; C(ad_build_canonical_slab_plan_gate(&mc,&rc,&pl_gate)==1 && ad_validate_slab_plan(&mc,&rc,&pl_gate,1LL<<36,err,sizeof(err))==AD_OK,\"Pure-Alien slab bridge valid\");\n"
+    "  ad_mock_inject_node_type(10); ad_mock_fail_g_del(2);\n"
+    "  C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_ERR_GRAPH && ad_ffi_run_e2e(hr)==AD_ERR_STATE && ad_mock_live_graphs()>0,\"capture rollback retains graph when cuGraphDestroy fails\");\n"
+    "  ad_mock_inject_node_type(11); C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_ERR_GRAPH && ad_ffi_run_e2e(hr)==AD_ERR_STATE && ad_mock_live_graphs()==0,\"prepare_run rejects MEM_FREE (11) and reclaims retained rollback graph\");\n"
+    "  ad_mock_inject_node_type(0);\n"
+    "  C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_OK,\"initial prepare\");\n"
+    "  ad_mock_fail_ge_del(1); C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_ERR_CUDA && ad_ffi_run_e2e(hr)==AD_ERR_STATE,\"reprepare ge_del fail not READY\");\n"
+    "  C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_OK,\"reprepare retry reclaims retained graph_exec\");\n"
+    "  AdSlabPlan pl2=pl; pl2.regions[42].size+=4096; pl2.total_work_bytes+=4096;\n"
+    "  ad_mock_fail_mem_free(1); C(ad_ffi_prepare_run(hr,&rc,&sc,&pl2)==AD_ERR_CUDA,\"reprepare cuMemFree fail propagated\");\n"
+    "  ad_mock_inject_desc_fail(2,0); C(ad_ffi_prepare_run(hr,&rc,&sc,&pl)==AD_OK && ad_mock_strip_hits()>0,\"forced FP32 strip fallback capture OK\");\n"
+    "  ad_mock_inject_desc_fail(0,0); C(ad_ffi_destroy(hr)==AD_OK && ad_mock_live_dev_allocs()==0 && ad_mock_live_graphs()==0,\"reprepare ownership preserved -> 0 dev + 0 graph leaks\");\n"
+    "  /* Pre-queued pending cancellation across gerr + handle acquire/release + pread: completes cleanly, then cancels at testcancel */\n"
+    "  int64_t ha2=0; C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&ha2)==AD_OK,\"create pending cancel\");\n"
+    "  PendingCancelArg pca={wd,ha2,0}; pthread_t pth; void *pres=NULL;\n"
+    "  C(pthread_create(&pth,NULL,pending_cancel_worker,&pca)==0 && pthread_join(pth,&pres)==0,\"join pending cancel\");\n"
+    "  C(pca.completed==1 && pres==PTHREAD_CANCELED,\"pending cancel masked through C-ABI then delivered after release\");\n"
+    "  C(ad_ffi_last_error(0,err,sizeof(err))==AD_OK && ad_ffi_get_model_config(ha2,&mc)==AD_OK && ad_ffi_destroy(ha2)==AD_OK,\"reg mutex unstranded after pending cancel\");\n"
+    "  /* ad_ffi_create cuCtxPopCurrent failure must surface diagnostic via ad_ffi_last_error(0, ...) */\n"
+    "  int64_t hp=0; char perr[256]={0}; ad_mock_fail_ctx_pop(2);\n"
+    "  C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hp)==AD_ERR_CUDA,\"create pop fail returns AD_ERR_CUDA\");\n"
+    "  C(ad_ffi_last_error(0,perr,sizeof(perr))==AD_OK && strstr(perr,\"cuCtxPopCurrent\")!=NULL,\"create pop err surfaced\");\n"
+    "  ad_mock_fail_ctx_pop(0);\n"
+    "  /* Cancellation safety during blocked pread in ad_ffi_read_model_file (0 leaked fds) */\n"
+    "  int fd0=count_open_fds(); ReadArg rfa={wd,0}; pthread_t rfth;\n"
+    "  ad_mock_block_pread(1); C(pthread_create(&rfth,NULL,read_cancel_worker,&rfa)==0,\"spawn read cancel\");\n"
+    "  while(!ad_mock_in_pread()){usleep(500);}\n"
+    "  pthread_cancel(rfth); usleep(3000); ad_mock_block_pread(0);\n"
+    "  C(pthread_join(rfth,NULL)==0 && rfa.ok && count_open_fds()==fd0,\"read_model_file cancel-safe + 0 leaked fds\");\n"
+    "  /* 256-slot registry boundary test: fill all 256 slots, use slot 255, reject 257th, destroy & reuse */\n"
+    "  ad_mock_fast_alloc(1);\n"
+    "  int64_t hs[256]={0}; int64_t h257=0;\n"
+    "  for(int i=0;i<256;i++){ C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hs[i])==AD_OK && hs[i]>=256,\"fill slot\"); }\n"
+    "  C(ad_ffi_get_model_config(hs[255],&mc)==AD_OK && mc.num_layers==1,\"slot 255 usable\");\n"
+    "  C(ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&h257)==AD_ERR_OOM,\"257th rejected OOM\");\n"
+    "  C(ad_ffi_destroy(hs[255])==AD_OK && ad_ffi_create(wd,AD_ARCH_DIT,AD_QUANT_BF16,0,1LL<<36,&hs[255])==AD_OK,\"slot 255 destroy + reuse\");\n"
+    "  for(int i=0;i<256;i++){ C(ad_ffi_destroy(hs[i])==AD_OK,\"destroy all 256\"); }\n"
+    "  ad_mock_fast_alloc(0);\n"
+    "  int nl=0,ng=0,ngr=0,ncb=0; ad_mock_get_stats(&nl,&ng,&ngr,&ncb);\n"
+    "  C(nl>50 && ng>30 && ngr>=3 && ncb==0 && ad_mock_check_ctx((void*)0xCAFE),\"stats + ctx invariant\");\n"
+    "  return 0;\n}\n"))
+
+;; Builds a string of 2^k zero bytes by repeated doubling in O(2^k) time.
+(def- zero-pow2 ((k i64) (acc str)) -> str
+  (if (fx<= k 0) acc (zero-pow2 (fx- k 1) (cat acc acc))))
+
+;; Appends n zero bytes to sb using 64 KiB chunks in O(n) time and finalizes to str.
+(def- finish-zeros! ((sb !strbuf) (z64k str) (rem i64)) -> str
+  (cond
+    ((fx<= rem 0) (strbuf-to-str sb))
+    ((fx>= rem 65536) (finish-zeros! (strbuf-push-str! sb z64k) z64k (fx- rem 65536)))
+    (t (strbuf-to-str (strbuf-push-str! sb (sub z64k 0 rem))))))
+
+;; Encodes v as an 8-byte little-endian unsigned integer string.
+(def- u64-le-go ((sb !strbuf) (v i64) (k i64)) -> str
+  (if (fx>= k 8) (strbuf-to-str sb)
+    (u64-le-go (strbuf-push-byte! sb (fxand v 255)) (fx/ v 256) (fx+ k 1))))
+
+;; Formats a shape list (d0 d1 ...) as JSON array text "[d0,d1,...]".
+(def- fmt-shape-go ((dims (list i64)) (first bool) (sb !strbuf)) -> str
+  (cond
+    ((null dims) (strbuf-to-str (strbuf-push-byte! sb 93)))
+    (first (fmt-shape-go (cdr dims) nil (strbuf-push-str! sb (str (car dims)))))
+    (t (fmt-shape-go (cdr dims) nil (strbuf-push-str! (strbuf-push-byte! sb 44) (str (car dims)))))))
+
+;; Product of shape dimensions.
+(def- shape-elems ((dims (list i64)) (acc i64)) -> i64
+  (if (null dims) acc (shape-elems (cdr dims) (fx* acc (car dims)))))
+
+;; Builds a BF16 safetensors JSON header and total payload byte size from ((name . dims) ...).
+(def- build-st-hdr ((specs (list any)) (first bool) (cur i64) (sb !strbuf)) -> any
+  (if (null specs) (cons (strbuf-to-str (strbuf-push-byte! sb 125)) cur)
+    (let* ((sp (car specs))
+           (nm (car sp))
+           (dims (cdr sp))
+           (nb (fx* (shape-elems dims 1) 2))
+           (nxt (fx+ cur nb))
+           (sh-s (fmt-shape-go dims t (strbuf-push-byte! (strbuf-new 32) 91)))
+           (entry (cat (if first "" ",") "\"" nm "\":{\"dtype\":\"BF16\",\"shape\":" sh-s
+                       ",\"data_offsets\":[" (str cur) "," (str nxt) "]}")))
+      (build-st-hdr (cdr specs) nil nxt (strbuf-push-str! sb entry)))))
+
+;; Writes one valid BF16 zero-filled safetensors file in Pure Alien.
+(def- write-st-file! ((path str) (specs (list any)) (z64k str)) -> i64 !fs
+  (let* ((res (build-st-hdr specs t 0 (strbuf-push-byte! (strbuf-new 2048) 123)))
+         (hdr (car res))
+         (pay (cdr res))
+         (hdr-le (u64-le-go (strbuf-new 8) (len hdr) 0)))
+    (write-file path
+      (finish-zeros!
+        (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ (fx+ 8 (len hdr)) pay)) hdr-le) hdr)
+        z64k pay))
+    0))
+
+;; Builds ResNet block tensor specs for VAE decoder.
+(def- vae-res-specs ((p str) (ci i64) (co i64)) -> (list any)
+  (let ((base (list (cons (cat p ".norm1.weight") (list ci))
+                    (cons (cat p ".norm1.bias") (list ci))
+                    (cons (cat p ".conv1.weight") (list co ci 3 3))
+                    (cons (cat p ".conv1.bias") (list co))
+                    (cons (cat p ".norm2.weight") (list co))
+                    (cons (cat p ".norm2.bias") (list co))
+                    (cons (cat p ".conv2.weight") (list co co 3 3))
+                    (cons (cat p ".conv2.bias") (list co)))))
+    (if (fx= ci co) base
+      (append base (list (cons (cat p ".conv_shortcut.weight") (list co ci 1 1))
+                         (cons (cat p ".conv_shortcut.bias") (list co)))))))
+
+;; Builds VAE up-block tensor specs recursively.
+(def- vae-up-specs ((u i64) (prev i64) (ocs (list i64))) -> (list any)
+  (if (null ocs) nil
+    (let* ((oc (car ocs))
+           (p (cat "decoder.up_blocks." (str u)))
+           (r0 (vae-res-specs (cat p ".resnets.0") prev oc))
+           (r1 (vae-res-specs (cat p ".resnets.1") oc oc))
+           (r2 (vae-res-specs (cat p ".resnets.2") oc oc))
+           (up (if (fx< u 3)
+                 (list (cons (cat p ".upsamplers.0.conv.weight") (list oc oc 3 3))
+                       (cons (cat p ".upsamplers.0.conv.bias") (list oc)))
+                 nil)))
+      (append r0 (append r1 (append r2 (append up (vae-up-specs (fx+ u 1) oc (cdr ocs)))))))))
+
+;; Writes minimal valid 1-layer synthetic DiT-XL/2 checkpoint dir in Pure Alien (zero Python).
+(def- mk-synth-dit! ((d str)) -> i64 (!fs !exec)
+  (let* ((z1 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+         (z64k (zero-pow2 16 z1))
+         (td (sh/path-join d "transformer"))
+         (vd (sh/path-join d "vae"))
+         (sd (sh/path-join d "scheduler"))
+         (ap "decoder.mid_block.attentions.0.")
+         (tf (list (cons "pos_embed.proj.weight" (list 1152 4 2 2))
+                   (cons "pos_embed.proj.bias" (list 1152))
+                   (cons "transformer_blocks.0.norm1.emb.timestep_embedder.linear_1.weight" (list 1152 256))
+                   (cons "transformer_blocks.0.norm1.emb.timestep_embedder.linear_1.bias" (list 1152))
+                   (cons "transformer_blocks.0.norm1.emb.timestep_embedder.linear_2.weight" (list 1152 1152))
+                   (cons "transformer_blocks.0.norm1.emb.timestep_embedder.linear_2.bias" (list 1152))
+                   (cons "transformer_blocks.0.norm1.emb.class_embedder.embedding_table.weight" (list 1001 1152))
+                   (cons "transformer_blocks.0.norm1.linear.weight" (list 6912 1152))
+                   (cons "transformer_blocks.0.norm1.linear.bias" (list 6912))
+                   (cons "transformer_blocks.0.attn1.to_q.weight" (list 1152 1152))
+                   (cons "transformer_blocks.0.attn1.to_q.bias" (list 1152))
+                   (cons "transformer_blocks.0.attn1.to_k.weight" (list 1152 1152))
+                   (cons "transformer_blocks.0.attn1.to_k.bias" (list 1152))
+                   (cons "transformer_blocks.0.attn1.to_v.weight" (list 1152 1152))
+                   (cons "transformer_blocks.0.attn1.to_v.bias" (list 1152))
+                   (cons "transformer_blocks.0.attn1.to_out.0.weight" (list 1152 1152))
+                   (cons "transformer_blocks.0.attn1.to_out.0.bias" (list 1152))
+                   (cons "transformer_blocks.0.ff.net.0.proj.weight" (list 4608 1152))
+                   (cons "transformer_blocks.0.ff.net.0.proj.bias" (list 4608))
+                   (cons "transformer_blocks.0.ff.net.2.weight" (list 1152 4608))
+                   (cons "transformer_blocks.0.ff.net.2.bias" (list 1152))
+                   (cons "proj_out_1.weight" (list 2304 1152))
+                   (cons "proj_out_1.bias" (list 2304))
+                   (cons "proj_out_2.weight" (list 32 1152))
+                   (cons "proj_out_2.bias" (list 32))))
+         (va-head (list (cons "post_quant_conv.weight" (list 4 4 1 1))
+                        (cons "post_quant_conv.bias" (list 4))
+                        (cons "decoder.conv_in.weight" (list 512 4 3 3))
+                        (cons "decoder.conv_in.bias" (list 512))))
+         (va-att (list (cons (cat ap "group_norm.weight") (list 512))
+                       (cons (cat ap "group_norm.bias") (list 512))
+                       (cons (cat ap "to_q.weight") (list 512 512))
+                       (cons (cat ap "to_q.bias") (list 512))
+                       (cons (cat ap "to_k.weight") (list 512 512))
+                       (cons (cat ap "to_k.bias") (list 512))
+                       (cons (cat ap "to_v.weight") (list 512 512))
+                       (cons (cat ap "to_v.bias") (list 512))
+                       (cons (cat ap "to_out.0.weight") (list 512 512))
+                       (cons (cat ap "to_out.0.bias") (list 512))))
+         (va-tail (list (cons "decoder.conv_norm_out.weight" (list 128))
+                        (cons "decoder.conv_norm_out.bias" (list 128))
+                        (cons "decoder.conv_out.weight" (list 3 128 3 3))
+                        (cons "decoder.conv_out.bias" (list 3))))
+         (va (append va-head
+               (append (vae-res-specs "decoder.mid_block.resnets.0" 512 512)
+                 (append (vae-res-specs "decoder.mid_block.resnets.1" 512 512)
+                   (append va-att
+                     (append (vae-up-specs 0 512 (list 512 512 256 128)) va-tail)))))))
+    (sh/mkdir-p td)
+    (sh/mkdir-p vd)
+    (sh/mkdir-p sd)
+    (sh/mkdir-p (sh/path-join d "tokenizer"))
+    (write-file (sh/path-join (sh/path-join d "tokenizer") "vocab.json") "{\"hello\":1,\"world\":2}")
+    (write-file (sh/path-join td "config.json")
+      "{\"num_layers\":1,\"num_attention_heads\":16,\"attention_head_dim\":72,\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,\"norm_eps\":1e-5}")
+    (write-file (sh/path-join vd "config.json")
+      "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,\"use_post_quant_conv\":true,\"scaling_factor\":0.18215,\"shift_factor\":0.0,\"block_out_channels\":[128,256,512,512]}")
+    (write-file (sh/path-join sd "scheduler_config.json") "{\"num_train_timesteps\":1000}")
+    (write-st-file! (sh/path-join td "diffusion_pytorch_model.safetensors") tf z64k)
+    (write-st-file! (sh/path-join vd "diffusion_pytorch_model.safetensors") va z64k)
+    0))
+
+;; Checks zero .cu/.cuh in ext/ml/diffusion, --caps none purity, pure PTX properties, and optional ptxas 0-spill.
+(def- check-static-and-ptx-hygiene ((alien str) (ptxas str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fcu (sh/exec-timeout 30 nil (list "find" "ext/ml/diffusion" "-name" "*.cu" "-o" "-name" "*.cuh") ""))
+         (mk (read-file "ext/ml/diffusion/Makefile"))
+         (p1 (dptx/diffusion-core-ptx-str))
+         (p2 (dptx/diffusion-vae-text-ptx-str))
+         (p3 (dptx/diffusion-flash-ptx-str))
+         (p4 (dptx/diffusion-sm90-ptx-str))
+         (pall (cat p1 (cat p2 (cat p3 p4)))))
+    (check! "zero .cu/.cuh in ext/ml/diffusion" (fx= (len (at fcu 1)) 0))
+    (check! "zero nvcc in ext/ml/diffusion/Makefile" (and (not (has? mk "nvcc")) (not (has? mk "NVCC"))))
+    (check! "libalien_diffusion_cuda.so uses driver API only"
+      (fx<= (count-sub mk "cudart" 0 0) 1))
+    (check-caps-none alien
+      (list "lib/diffusion_ptx_norm.aln" "lib/diffusion_ptx_ops.aln" "lib/diffusion_ptx_sched.aln"
+            "lib/diffusion_ptx_text.aln" "lib/diffusion_ptx_vae.aln" "lib/diffusion_ptx_vae2.aln"
+            "lib/diffusion_ptx_flash.aln" "lib/diffusion_ptx_flash_d128.aln" "lib/diffusion_ptx_sm90.aln"
+            "lib/diffusion_ptx_sm90_d72.aln" "lib/diffusion_ptx_all.aln"
+            "ext/ml/diffusion/ad_json_strict.aln"))
+    (check! "core PTX has 38 entries" (fx= (count-sub p1 ".visible .entry " 0 0) 38))
+    (check! "vae_text PTX has 20 entries" (fx= (count-sub p2 ".visible .entry " 0 0) 20))
+    (check! "flash PTX has 5 entries" (fx= (count-sub p3 ".visible .entry " 0 0) 5))
+    (check! "sm90 PTX has 4 entries" (fx= (count-sub p4 ".visible .entry " 0 0) 4))
+    (check! "zero bra.uni" (not (has? pall "bra.uni")))
+    (check! "zero .local" (not (has? pall ".local")))
+    (check! "zero %pm0/%pm1" (and (not (has? pall "%pm0")) (not (has? pall "%pm1"))))
+    (if (sh/exec-p ptxas)
+      (let ((f1 (sh/path-join dir "core.ptx"))
+            (f2 (sh/path-join dir "vt.ptx"))
+            (f3 (sh/path-join dir "fl.ptx"))
+            (f4 (sh/path-join dir "sm90.ptx")))
+        (write-file f1 p1)
+        (write-file f2 p2)
+        (write-file f3 p3)
+        (write-file f4 p4)
+        (check-ptxas-one ptxas f1 (sh/path-join dir "c80.cubin") "sm_80" 38)
+        (check-ptxas-one ptxas f1 (sh/path-join dir "c90.cubin") "sm_90a" 38)
+        (check-ptxas-one ptxas f2 (sh/path-join dir "vt80.cubin") "sm_80" 20)
+        (check-ptxas-one ptxas f2 (sh/path-join dir "vt90.cubin") "sm_90a" 20)
+        (check-ptxas-one ptxas f3 (sh/path-join dir "fl80.cubin") "sm_80" 5)
+        (check-ptxas-one ptxas f3 (sh/path-join dir "fl90.cubin") "sm_90a" 5)
+        (check-ptxas-one ptxas f4 (sh/path-join dir "s90.cubin") "sm_90a" 4))
+      (print "[SKIP] ptxas not installed; structural PTX checks passed"))
+    0))
+
+;; Builds Pure-Alien libalien_diffusion_cuda.so + mock-driver C11 ABI suite inside a temp dir.
+(def- run-abi-and-compile-checks ((alien str) (cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((eng-o (sh/path-join dir "ad_engine.o"))
+         (gates-o (sh/path-join dir "test_gpu_gates.o"))
+         (slab-o (sh/path-join dir "ad_slab_c_bridge.o"))
+         (so-p (sh/path-join dir "libalien_diffusion_cuda.so"))
+         (drv-c (sh/path-join dir "mock_drv.c"))
+         (drv-so (sh/path-join dir "libad_mock_drv.so"))
+         (c-src (sh/path-join dir "test_abi.c"))
+         (c-bin (sh/path-join dir "test_abi"))
+         (dit-d (sh/path-join dir "synth_dit"))
+         (mk-txt (read-file "ext/ml/diffusion/Makefile"))
+         (_ (check! "Makefile links DSO with -Wl,-z,nodelete" (has? mk-txt "-Wl,-z,nodelete")))
+         (_ (check! "Makefile uses ad_exports.map" (has? mk-txt "--version-script=ad_exports.map")))
+         (r1 (sh/exec-timeout 120 nil
+               (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "ad_"
+                     "--lib-dir" "ext/ml/diffusion" "--lib-dir" "lib"
+                     "--out-obj" eng-o "--file" "ext/ml/diffusion/ad_engine.aln") ""))
+         (r1b (sh/exec-timeout 120 nil
+                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "ad_"
+                      "--lib-dir" "ext/ml/diffusion" "--lib-dir" "lib"
+                      "--out-obj" gates-o "--file" "ext/ml/diffusion/test_gpu_gates.aln") ""))
+         (make-bin (or (sh/which "make") ""))
+         (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
+         (r1c (if (not (equal make-bin ""))
+                (sh/exec-timeout 120 nil
+                  (list make-bin "-C" "ext/ml/diffusion" (cat "ALIEN=" alien-abs) (cat "BUILD_DIR=" dir) slab-o) "")
+                (progn
+                  (print "[SKIP] make not installed; using direct ad_slab_c_bridge.o build")
+                  (sh/exec-timeout 120 nil
+                    (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "ad_slab_"
+                          "--lib-dir" "ext/ml/diffusion" "--lib-dir" "lib"
+                          "--out-obj" slab-o "--file" "ext/ml/diffusion/ad_slab_c_bridge.aln") ""))))
+         (drv-o (sh/path-join dir "ad_cu_drv_prod.o"))
+         (r1d (sh/exec-timeout 60 nil
+                (list cc "-std=c11" "-O2" "-pthread" "-fPIC" "-Wall" "-Wextra" "-Werror"
+                      "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-o) ""))
+         (san-p (sh/exec-timeout 30 nil
+                  (list cc "-x" "c" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                        "-shared" "-fPIC" "-o" (sh/path-join dir "p.so") "/dev/null") ""))
+         (san-f (if (fx= (at san-p 0) 0) (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") nil))
+         (san-e (if (null san-f) nil
+                  (list (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
+                        (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))))
+         (_ (print (if (null san-f) "[m36] sanitizers=OFF (probe failed)" "[m36] sanitizers=ON (ASan+UBSan fatal)"))))
+    (check! (cat "build ad_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
+    (check! (cat "build test_gpu_gates.o: " (at r1b 2)) (fx= (at r1b 0) 0))
+    (check! (cat "make ad_slab_c_bridge.o: " (at r1c 2)) (fx= (at r1c 0) 0))
+    (check! (cat "build prod h100_cu_driver.c: " (at r1d 2)) (fx= (at r1d 0) 0))
+    (write-file drv-c (mock-drv-c-src))
+    (write-file c-src (abi-driver-c-src))
+    (mk-synth-dit! dit-d)
+    (let* ((imp-so (sh/path-join dir "libad_malloc_interpose.so"))
+           (imp-lv (sh/path-join dir "ad_interpose_leaves.o"))
+           (r-lv (sh/exec-timeout 120 nil
+                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                         "--src" "ext/ml/diffusion/ad_interpose_leaves.aln" "--quoted-def" "xa-ad-interpose-leaves-src"
+                         "--out" imp-lv "--alien" alien-abs "--verifier" (sh/path-join (sh/cwd) "build/alien-ir-verify")
+                         "--visibility" "hidden") ""))
+           (r-imp (sh/exec-timeout 60 nil
+                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/diffusion/ad_malloc_interpose.c" imp-lv "-ldl" "-o" imp-so) ""))
+           (nm-imp (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" imp-so) ""))
+           (r-drv (sh/exec-timeout 60 nil
+                    (append (list cc "-std=c11" "-O2" "-fPIC" "-shared")
+                            (append san-f (list drv-c "-lpthread" "-ldl" "-o" drv-so))) ""))
+           (r-so (sh/exec-timeout 60 nil
+                   (append (list cc "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_diffusion_cuda.so"
+                                 "-Wl,--version-script=ext/ml/diffusion/ad_exports.map")
+                           (append san-f (list eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lad_mock_drv"
+                                               "-lpthread" "-ldl" "-lm" "-o" so-p))) ""))
+           (r-bn (sh/exec-timeout 180 nil
+                   (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
+                           (append san-f (list "-Iext/ml/diffusion" c-src slab-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                                               "-lalien_diffusion_cuda" "-lad_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin))) "")))
+      (check! (cat "build interposer leaves: " (at r-lv 2)) (fx= (at r-lv 0) 0))
+      (check! (cat "link interpose so: " (at r-imp 2)) (fx= (at r-imp 0) 0))
+      (check! (cat "interposer exports zero ad_ia_* leaf symbols: " (at nm-imp 1))
+              (and (fx= (at nm-imp 0) 0) (not (has? (at nm-imp 1) "ad_ia_")) (has? (at nm-imp 1) "ad_host_alloc_guard_hits")))
+      (check! (cat "link mock drv so: " (at r-drv 2)) (fx= (at r-drv 0) 0))
+      (check! (cat "link mock so: " (at r-so 2)) (fx= (at r-so 0) 0))
+      (check! (cat "link test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0))
+      (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
+             (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
+             (ns (count-sub (at nm 1) " T ad_" 0 0))
+             (run-env (if (null san-f) (list (cons "LD_PRELOAD" imp-so)) (cons (cons "LD_PRELOAD" imp-so) san-e)))
+             (rr (sh/exec-timeout 180 run-env (list c-bin dit-d) "")))
+        (check! (cat "exported ad_* symbols == 19 (got " (str ns) ")") (fx= ns 19))
+        (check! "DF_1_NODELETE present" (has? (at re 1) "NODELETE"))
+        (check! "zero libcudart NEEDED" (not (has? (at re 1) "libcudart")))
+        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2)) (fx= (at rr 0) 0))
+        0))))
+
+;; Main test entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (resolve-tool "ALIEN" (list "./build/alien" "build/alien")))
+        (cc (resolve-tool "CC" (list "cc" "clang" "gcc")))
+        (ptxas (resolve-tool "PTXAS" (list "/usr/local/cuda/bin/ptxas" "ptxas"))))
+    (sh/with-temp-dir "m36_diff_pure_aln_"
+      (lambda ((d str))
+        (check-static-and-ptx-hygiene alien ptxas d)
+        (run-abi-and-compile-checks alien cc d)))
+    (print "M36_DIFFUSION_CUDA_PURE_ALN_OK")
+    0))

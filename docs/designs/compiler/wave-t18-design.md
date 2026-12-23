@@ -1716,8 +1716,8 @@ reserved-name parity only:
 5. `pack-dyn`, record patterns and type patterns are not evaluated by Stage-0; reaching one raises
    `Stage-0: <form> is not supported (compiler modules may not use Wave-T18 forms)`.
 
-Test: `tests/stage0_t18_parse.aln` (every Section 2.1, 3.1, 4.1 and 5.1 form is accepted or rejected exactly as
-above), plus cold `make bootstrap`. Neither it nor the existing `tests/stage0_t15_smoke.aln` is run by any gate
+Test: `tests/stage0/stage0_t18_parse.aln` (every Section 2.1, 3.1, 4.1 and 5.1 form is accepted or rejected exactly as
+above), plus cold `make bootstrap`. Neither it nor the existing `tests/stage0/stage0_t15_smoke.aln` is run by any gate
 today, so this wave adds a `make stage0-smoke` target that builds `stage0_vm` with `$(CC)` into a session-unique
 scratch directory and runs both files against their expected output (`[SKIP] stage0-smoke: cc not found` without a
 C compiler), wires it into `make check`, and documents it in `docs/cli-and-tooling.md` (doc-sync rule 4).
@@ -1780,10 +1780,10 @@ function under 150 LOC (target 80), and add zero ratchet entries.
   - **File:** `tools/xa_run_tests.aln`
 - **5:**
   - **List:** module list
-  - **File:** `tests/run_air_m5b_selftest.aln`
+  - **File:** `tests/air/run_air_m5b_selftest.aln`
 - **6:**
   - **List:** module list
-  - **File:** `tests/run_alien_s_num_selftest.aln`
+  - **File:** `tests/alien_s/run_alien_s_num_selftest.aln`
 
 Phase 0 (`xat-phase0-modlist-sync`) checks exact ordered parity. Result: 176 entries (156 core + 20 ACR). Then
 `make -B assemble`, `make templates-check` (expected clean: no runtime routine changes outside `18db3f48c`),
@@ -2042,7 +2042,7 @@ therefore never needs Stage-0 evaluation support for any Wave-T18 form.
   - **Depends on:** A1, B1
   - **Gates:** opt self-test, fuzz smoke
 - **S0:**
-  - **Owner scope:** `tools/bootstrap/stage0_vm.c`, `tests/stage0_t18_parse.aln`
+  - **Owner scope:** `tools/bootstrap/stage0_vm.c`, `tests/stage0/stage0_t18_parse.aln`
   - **Depends on:** B1
   - **Gates:** cold `make bootstrap`
 - **D:**
@@ -2240,8 +2240,8 @@ lists. Value cases list `modes=o1,o2,gc64k,eval,notc` (AArch64 runs automaticall
   `XAO7` object decoding with empty borrow slots; (h) two `__xat_` COMDAT duplicates that differ only in a borrow
   mask, rejected by `xal-check-dup-syms`; (i) a `&` parameter at index 60, which is not published and is consumed by
   a cross-unit caller.
-- Stage-0: cold `make bootstrap`; `make stage0-smoke` (Section 10.3) runs `tests/stage0_t15_smoke.aln` and
-  `tests/stage0_t18_parse.aln`, `[SKIP]` without a C compiler.
+- Stage-0: cold `make bootstrap`; `make stage0-smoke` (Section 10.3) runs `tests/stage0/stage0_t15_smoke.aln` and
+  `tests/stage0/stage0_t18_parse.aln`, `[SKIP]` without a C compiler.
 - Compiler: Stage-2 == Stage-3, `make templates-check`, Phase 0 (size lint, modlist sync, sibling collisions,
   `xat-phase0-t18-selfcheck`), `make check`.
 

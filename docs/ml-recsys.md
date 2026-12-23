@@ -56,7 +56,7 @@
     - `seq_bar_silu_f16` (`1.01x` tie): `+0.25%` above bare `host1x50` 2R+1W floor (standalone `bar_silu`: `+0.11%` / `+0.08%`).
     - `seq_ams_silu_bf16` (`1.02x` tie): `+0.43%` above bare `host1x50` 3R+1W floor (standalone `ams_silu`: `+0.36%` / `+0.32%`).
     - `seq_ams_silu_f16` (`1.03x` tie): `+0.37%` above bare `host1x50` 3R+1W floor.
-  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/m13_cr13_seq_peak_test.aln`](../tests/ml/m13_cr13_seq_peak_test.aln).
+  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/recsys_perf/m13_cr13_seq_peak_test.aln`](../tests/ml/recsys_perf/m13_cr13_seq_peak_test.aln).
   - Attribution: isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results/results_a100_recsys_cross.json)):**
@@ -158,7 +158,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 ## Formal Verification, Adversarial Security & Binary Footprint
 
 - **Lean 4.36.0 Machine-Checked RecSys Proofs (`0 sorry`, `0 axiom`):**
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into [`Makefile`](../Makefile) `verify-ml` and [`tests/ml/m13_lean_ml_proofs_test.aln`](../tests/ml/m13_lean_ml_proofs_test.aln)):
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134` public theorems across Sections 1-6, pure `Init`, `lean -DwarningAsError=true` exit `0`, wired into [`Makefile`](../Makefile) `verify-ml` and [`tests/ml/core/m13_lean_ml_proofs_test.aln`](../tests/ml/core/m13_lean_ml_proofs_test.aln)):
     - TBE & Jagged-HSTU CSR offset-table monotonicity, zero-OOB segment bounds, telescoping sum, and serving-pool bucket routing & exact unpadding (`14` theorems).
     - PTX 64-bit byte-span overflow (grid/host bounded) and pointer-disjointness trap guards (`cuda_dcn_tc_dw`, `cuda_mmoe_tower_fused`, `cuda_recsys_cross` 2-bit `accum_dx0` & 4 KB SMEM `colsum_s2` bank-distinct indexing) (`16` theorems).
     - Abstract 4-GPU `AllToAllV` exclusive-prefix partition conservation, disjointness, and unique rank ownership (`12` theorems).
@@ -167,9 +167,9 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     - Fisher-Yates epoch shuffle permutation soundness, raw-permutation and live `floor(N/B)` dropped-tail (`emittedEpoch` / `droppedTail`) checkpoint resume conservation, and abstract multi-shard stride-partition invariants (`26` theorems).
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19` compiler-extracted theorems) covering TBE sharding adjacency, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile invariants.
   - Across all six `bench/verify/ml/*.lean` files (`503` hand-modeled ML Lean proofs), Alien-ML carries **`712` Lean 4 `0 sorry` theorems** (`209` extracted + `503` hand-modeled).
-- **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/m32_recsys_security_fuzz_test.aln`](../tests/ml/m32_recsys_security_fuzz_test.aln), `118` checks):**
+- **Adversarial Codec, Bundle & Dataloader Hardening ([`tests/ml/recsys/m32_recsys_security_fuzz_test.aln`](../tests/ml/recsys/m32_recsys_security_fuzz_test.aln), `118` checks):**
   - Aligned binary scanner/decoder `table_sizes` validation, multi-task MMoE response preservation (`batch_size >= 1`), explicit NaN rejection in probability checks, `4 MiB` manifest cap, strict 64-char hex SHA-256 verification, path-traversal/control-char/duplicate rejection in shard & table names, and `2^28` per-table / `2^31` total embedding bounds.
-- **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/m32_recsys_binary_size_test.aln`](../tests/ml/m32_recsys_binary_size_test.aln)):**
+- **Stripped Binary Footprint & Symbol Ratchet ([`tests/ml/recsys/m32_recsys_binary_size_test.aln`](../tests/ml/recsys/m32_recsys_binary_size_test.aln)):**
   - [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln): **2.15 MB** stripped raw (**703 KB** gzip; `~3.1x` smaller than prior `6.45 MiB`), `0` banned symbols.
   - [`examples/ml/recsys_multitask_pipeline.aln`](../examples/ml/recsys_multitask_pipeline.aln): **962 KB** stripped raw (**328 KB** gzip; `~3.7x` smaller), `0` banned symbols.
   - `examples/ml/loadgen_recsys.aln` (`--acr`): **1.22 MB** stripped raw (**428 KB** gzip; `~4.9x` smaller), `0` banned symbols, plus 6 live loopback HTTP/1.1 tests (`ok`, `chunked`, `eof`, `stale-retry`, `garbage` under `ulimit -n 96`, and `mixed` alternating garbage/EOF for `300` requests under `ulimit -n 64` -> `150` ok / `150` err, `0` FD leaks).
@@ -182,20 +182,20 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 
 ```bash
 # Lean 4 RecSys & ML proof corpus (6 files / 503 theorems, 0 sorry)
-./build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
+./build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean
 
 # Adversarial codec, bundle & dataloader security fuzzing (118 checks)
-./build/alien -O2 --lib-dir lib --run main --file tests/ml/m32_recsys_security_fuzz_test.aln
+./build/alien -O2 --lib-dir lib --run main --file tests/ml/recsys/m32_recsys_security_fuzz_test.aln
 
 # Stripped binary size, gzip, banned-symbol & RFC 9112 loopback HTTP/1.1 ratchet
-./build/alien --lib-dir lib --run main --file tests/ml/m32_recsys_binary_size_test.aln
+./build/alien --lib-dir lib --run main --file tests/ml/recsys/m32_recsys_binary_size_test.aln
 
 # Serving E2E (17 gates) & v2.5 multi-worker pool / quantization / 2-stage recommend (16 gates)
-./build/alien --lib-dir lib --run main --file tests/ml/m10_serve_recsys_e2e_test.aln
-./build/alien --lib-dir lib --run main --file tests/ml/m11_serve_v2_test.aln
+./build/alien --lib-dir lib --run main --file tests/ml/recsys/m10_serve_recsys_e2e_test.aln
+./build/alien --lib-dir lib --run main --file tests/ml/llm/m11_serve_v2_test.aln
 
 # Live CUDA GPU RecSys parity, CUDA Graph replay & 719 trap guards
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/m30_cuda_bfm_tc_test.aln
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/m24_cuda_recsys_cross_test.aln
-./build/alien -O1 --lib-dir lib --run main --file tests/ml/m32_recsys_realworld_e2e_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m30_cuda_bfm_tc_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m24_cuda_recsys_cross_test.aln
+./build/alien -O1 --lib-dir lib --run main --file tests/ml/recsys/m32_recsys_realworld_e2e_test.aln
 ```

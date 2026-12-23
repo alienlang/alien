@@ -51,13 +51,13 @@ Set `ALIEN_OUT_JSON=bench/wire/results.json` or pass `--out-json bench/wire/resu
 
 ## Byte-for-byte regression
 
-The [differential corpus](../../tests/wire_diff_test.aln) emits exact Result diagnostics, decoded values and re-encoded bytes. It exercises 5,200 distinct framed inputs and their unframed variants per format, plus BigInt constructor cases. It includes short and overlong varints, malformed group ends, incompatible packing, UTF-8 boundaries, reserved tags, non-preferred float widths, indefinite CBOR, duplicate keys, and nesting and size caps.
+The [differential corpus](../../tests/core/wire_diff_test.aln) emits exact Result diagnostics, decoded values and re-encoded bytes. It exercises 5,200 distinct framed inputs and their unframed variants per format, plus BigInt constructor cases. It includes short and overlong varints, malformed group ends, incompatible packing, UTF-8 boundaries, reserved tags, non-preferred float widths, indefinite CBOR, duplicate keys, and nesting and size caps.
 
 Build the corpus twice with the same compiler and compare stdout, once with `--lib-dir "$scratch/reference/lib"` and once with `--lib-dir lib`:
 
 ```sh
 build/alien --lib-dir lib --strict-types --caps io -O2 \
-  --file tests/wire_diff_test.aln --bin "$scratch/diff-current"
+  --file tests/core/wire_diff_test.aln --bin "$scratch/diff-current"
 "$scratch/diff-current" > "$scratch/current.out"
 ```
 

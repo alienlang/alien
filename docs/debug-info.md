@@ -409,7 +409,7 @@ and without the `-g` support compiled in:
 - For each of those 1,295 programs and builds, the `-g` image equals the plain image in every loaded byte (only the
   four ELF header fields above differ).
 - The Stage-2 == Stage-3 fixed point holds, and
-  [`tests/dwarf_debuginfo_test.aln`](../tests/dwarf_debuginfo_test.aln) checks image identity at `-O1`, `-O2` and on
+  [`tests/tooling/dwarf_debuginfo_test.aln`](../tests/tooling/dwarf_debuginfo_test.aln) checks image identity at `-O1`, `-O2` and on
   AArch64, and that a `-g` object keeps the plain object's `.text` and `.data` on both targets.
 
 ## 9. Tool Results

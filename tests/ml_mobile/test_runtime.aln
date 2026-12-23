@@ -1461,7 +1461,7 @@
         fo)
       1)))
 
-;; Main test suite runner (supports `--emit DIR` for tests/run_sanitizers_test.aln).
+;; Main test suite runner (supports `--emit DIR` for tests/tooling/run_sanitizers_test.aln).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))

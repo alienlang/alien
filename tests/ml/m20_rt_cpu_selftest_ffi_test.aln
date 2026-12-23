@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m20_rt_cpu_selftest_ffi_test.aln
 ;;; Standalone Pure-Alien FFI runner for the Wave C6A CPU/whitebox rt_lib selftest retirement suites:
-;;;   tests/ml/m20_rt_cpu_dma_cabi_test.aln   (DMA / control-page / host-reduce guards)
+;;;   tests/ml/ffi/m20_rt_cpu_dma_cabi_test.aln   (DMA / control-page / host-reduce guards)
 ;;;   tests/ml/m20_rt_cpu_ws_cabi_test.aln    (cuBLASLt graph-workspace lease, PR1 invariants, ZERO_ONCE, BF16 workspace)
-;;;   tests/ml/m20_rt_cpu_sess_cabi_test.aln  (multi-session concurrency, scratch OOM, small stacks, fork/ext ownership)
+;;;   tests/ml/ffi/m20_rt_cpu_sess_cabi_test.aln  (multi-session concurrency, scratch OOM, small stacks, fork/ext ownership)
 ;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o and every W2 / W3 / W4 / W5A leaf object, with each -D macro
 ;;; the leaf builder reports forwarded to the shim compile), compiles mock_libcuda.so, and
 ;;; generates ONE minimal C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
@@ -711,9 +711,9 @@
 
 ;; The three Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source).
 (def- suites () -> (list (vec str))
-  (list (vec "dma" "tests/ml/m20_rt_cpu_dma_cabi_test.aln")
+  (list (vec "dma" "tests/ml/ffi/m20_rt_cpu_dma_cabi_test.aln")
         (vec "ws" "tests/ml/m20_rt_cpu_ws_cabi_test.aln")
-        (vec "sess" "tests/ml/m20_rt_cpu_sess_cabi_test.aln")))
+        (vec "sess" "tests/ml/ffi/m20_rt_cpu_sess_cabi_test.aln")))
 
 ;; Alien's runtime spawns every `spawn`ed actor with rt_pal_spawn_thread and never joins it, so a finished actor thread keeps its
 ;; glibc DTV block "possibly lost" (Valgrind) and shows up as a thread leak (TSan). These two suppressions name ONLY that spawn site;
