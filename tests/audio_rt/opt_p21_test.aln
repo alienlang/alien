@@ -1293,6 +1293,289 @@
          (k (ir/make-kernel "rt_finp" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-st) (list st))))
     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
 
+;; True when `expr-non-nan-p` proves `select(x == y, x, +0.0)` non-NaN under empty facts:
+;; `x` alone has no facts, so this holds only when the budgeted matcher finds `x` equal to `y`.
+(def- dn-eq-p ((x ir/Expr) (y ir/Expr)) -> bool
+  (let* ((f32 (ir/TF32))
+         (_d (need (not (eq x y)) "dn-eq-p operands must be distinct allocations")))
+    (ecom/expr-non-nan-p (map) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 x y) x (ir/XF32 0)))))
+
+;; Budgeted-equality pin: `a` must match its distinct copy `b` but not near-miss `c`.
+(def- dn-pin-ok ((a ir/Expr) (b ir/Expr) (c ir/Expr)) -> bool
+  (and (dn-eq-p a b) (not (dn-eq-p a c))))
+
+;; Fresh `XIdx (IVar s)` index probe.
+(def- xiv ((s str)) -> ir/Expr (ir/XIdx (ir/IVar s)))
+
+;; Fresh `XIdx (op k (IVar s))` probe for unary index op `op` (0 = `IMulc`, 1 = `IMask`).
+(def- xiu ((op i64) (k i64) (s str)) -> ir/Expr
+  (ir/XIdx (if (fx= op 0) (ir/IMulc k (ir/IVar s)) (ir/IMask k (ir/IVar s)))))
+
+;; Fresh `XIdx (IAdd (IVar s) (IConst c))` probe.
+(def- xia ((s str) (c i64)) -> ir/Expr (ir/XIdx (ir/IAdd (ir/IVar s) (ir/IConst c))))
+
+;; Fresh `XIdx (IClamp lo hi (IVar s))` probe.
+(def- xic ((lo i64) (hi i64) (s str)) -> ir/Expr (ir/XIdx (ir/IClamp lo hi (ir/IVar s))))
+
+;; Fresh `XLoad ty rn (IVar s)` probe.
+(def- xld ((ty ir/Ty) (rn str) (s str)) -> ir/Expr (ir/XLoad ty rn (ir/IVar s)))
+
+;; Fresh `XF64` holding the IEEE-754 binary64 pattern `bits`.
+(def- xf64b ((bits int)) -> ir/Expr (ir/XF64 (bits->f64 bits)))
+
+;; Fresh `n`-node `FNeg` chain over leaf `XVar "q"` (control kind for budget thresholds).
+(def- neg-chain ((n i64)) -> ir/Expr
+  (if (fx<= n 1) (ir/XVar "q") (ir/XFUn (ir/FNeg) (ir/TF32) (neg-chain (fx- n 1)))))
+
+;; Fresh `n`-node `IMulc 3` chain over leaf `IVar "i"`.
+(def- imul-chain ((n i64)) -> ir/IExpr
+  (if (fx<= n 1) (ir/IVar "i") (ir/IMulc 3 (imul-chain (fx- n 1)))))
+
+;; Fresh `n`-node tree rooted at budget kind `k` (an `XIdx` and its root index node count as
+;; one); the tested node is visited before a chain.
+(def- budget-root ((k i64) (n i64)) -> ir/Expr
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (w (ir/XVar "w")))
+    (cond
+      ((fx= k 0) (ir/XLoad f32 "r" (imul-chain (fx- n 1))))
+      ((fx= k 1) (ir/XIdx (imul-chain n)))
+      ((fx= k 2) (ir/XBlockIn 0 (imul-chain (fx- n 1))))
+      ((fx= k 3) (ir/XDelayRead "d" (neg-chain (fx- n 1))))
+      ((fx= k 4) (ir/XHadd v4 (neg-chain (fx- n 1))))
+      ((fx= k 5) (ir/XIUn (ir/INot) i32 (neg-chain (fx- n 1))))
+      ((fx= k 6) (ir/XCvt (ir/CvtFI32) f32 i32 (neg-chain (fx- n 1))))
+      ((fx= k 7) (ir/XIBin (ir/IAddW) i32 (neg-chain (fx- n 2)) w))
+      ((fx= k 8) (ir/XICmp (ir/ILtS) i32 (neg-chain (fx- n 2)) w))
+      ((fx= k 9) (ir/XFCmp (ir/FLt) f32 (neg-chain (fx- n 2)) w))
+      ((fx= k 10) (ir/XInsert v4 1 (neg-chain (fx- n 2)) w))
+      ((fx= k 11) (ir/XFma f32 (neg-chain (fx- n 3)) w (ir/XVar "w")))
+      ((fx= k 12) (ir/XSelect f32 (neg-chain (fx- n 3)) w (ir/XVar "w")))
+      ((fx= k 13) (ir/XIBin (ir/IAddW) i32 (xf64b 9221120237041090560) (neg-chain (fx- n 3))))
+      ((fx= k 14) (ir/XIdx (ir/IAdd (imul-chain (fx- n 2)) (ir/IConst 1))))
+      ((fx= k 15) (ir/XIdx (ir/IAdd (ir/IConst 1) (imul-chain (fx- n 2)))))
+      ((fx= k 16) (ir/XIdx (ir/IAdd (ir/IVar "v") (imul-chain (fx- n 2)))))
+      ((fx= k 17) (ir/XIdx (ir/IMask 7 (imul-chain (fx- n 1)))))
+      ((fx= k 18) (ir/XIdx (ir/IClamp 0 9 (imul-chain (fx- n 1)))))
+      (t (neg-chain n)))))
+
+;; Largest `n <= lim` whose control `FNeg` chain still fits the shared node budget.
+(def- budget-cap ((n i64) (lim i64)) -> i64
+  (cond
+    ((fx> n lim) lim)
+    ((dn-eq-p (neg-chain n) (neg-chain n)) (budget-cap (fx+ n 1) lim))
+    (t (fx- n 1))))
+
+;; First budget kind in `k..18` that misses an exact `cap`-node fit (`2k`) or fits at `cap + 1`
+;; (`2k + 1`), or `-1` when every kind charges each visited node exactly once.
+(def- budget-kind-fail ((k i64) (cap i64)) -> i64
+  (cond
+    ((fx> k 18) -1)
+    ((not (dn-eq-p (budget-root k cap) (budget-root k cap))) (fx* k 2))
+    ((dn-eq-p (budget-root k (fx+ cap 1)) (budget-root k (fx+ cap 1))) (fx+ (fx* k 2) 1))
+    (t (budget-kind-fail (fx+ k 1) cap))))
+
+;; Largest `k <= lim` keeping `select(p == q, FNeg^(k-1)(1.0), +0.0)` provably non-NaN: the
+;; select-arm budget left after the failed `p == q` match.
+(def- mismatch-cap ((p ir/Expr) (q ir/Expr) (k i64) (lim i64)) -> i64
+  (let ((f32 (ir/TF32)))
+    (cond
+      ((fx> k lim) lim)
+      ((ecom/expr-non-nan-p (map) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 p q) (neg-one-chain k)
+                                              (ir/XF32 0)))
+       (mismatch-cap p q (fx+ k 1) lim))
+      (t (fx- k 1)))))
+
+;; Fresh kind-`k` node whose first child names `pn` and whose later children are 6-node chains.
+(def- first-kid-node ((k i64) (pn str)) -> ir/Expr
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (p (ir/XVar pn)) (c (neg-chain 6)) (c2 (neg-chain 6)))
+    (cond
+      ((fx= k 0) (ir/XFBin (ir/FAdd) f32 p c))
+      ((fx= k 1) (ir/XFma f32 p c c2))
+      ((fx= k 2) (ir/XFCmp (ir/FLt) f32 p c))
+      ((fx= k 3) (ir/XIBin (ir/IAddW) i32 p c))
+      ((fx= k 4) (ir/XICmp (ir/ILtS) i32 p c))
+      ((fx= k 5) (ir/XSelect f32 p c c2))
+      ((fx= k 6) (ir/XGuard f32 p c))
+      ((fx= k 7) (ir/XInsert (ir/TF32x4) 1 p c))
+      (t (ir/XIdx (ir/IAdd (ir/IVar pn) (imul-chain 6)))))))
+
+;; First kind in `k..8` whose first-child mismatch is not charged exactly root plus first child
+;; (children compared in field order), or `-1`.
+(def- kid-order-fail ((k i64) (cap i64)) -> i64
+  (cond
+    ((fx> k 8) -1)
+    ((fx= (mismatch-cap (first-kid-node k "p") (first-kid-node k "q") 1 64) (fx- cap 2))
+     (kid-order-fail (fx+ k 1) cap))
+    (t k)))
+
+;; Fresh `n`-node `FNeg` chain over the finite leaf `XF32 1.0`.
+(def- neg-one-chain ((n i64)) -> ir/Expr
+  (if (fx<= n 1) (ir/XF32 1065353216) (ir/XFUn (ir/FNeg) (ir/TF32) (neg-one-chain (fx- n 1)))))
+
+;; Fresh probe of kind `k` in same-signature head group `g` sharing scalar field value `v`.
+(def- group-mk ((g i64) (k i64) (v i64)) -> ir/Expr
+  (let ((x (ir/XVar "x")) (y (ir/XVar "y")) (z (ir/XVar "z")) (f32 (ir/TF32)) (i32 (ir/TI32)))
+    (cond
+      ((fx= g 0)
+       (cond ((fx= k 0) (ir/XF32 v)) ((fx= k 1) (ir/XIn v))
+             ((fx= k 2) (ir/XBlockIn v (ir/IVar "i"))) ((fx= k 3) (ir/XIdx (ir/IConst v)))
+             ((fx= k 4) (ir/XIdx (ir/IMulc v (ir/IVar "i"))))
+             ((fx= k 5) (ir/XIdx (ir/IMask v (ir/IVar "i")))) (t (ir/XF64 (bits->f64 v)))))
+      ((fx= g 1)
+       (cond ((fx= k 0) (ir/XVar "s")) ((fx= k 1) (ir/XDelayRead "s" x))
+             (t (ir/XIdx (ir/IVar "s")))))
+      ((fx= g 2)
+       (cond ((fx= k 0) (ir/XFma f32 x y z)) ((fx= k 1) (ir/XSelect f32 x y z))
+             ((fx= k 2) (ir/XGuard f32 x y)) ((fx= k 3) (ir/XSplat f32 x))
+             (t (ir/XHadd f32 x))))
+      (t (cond ((fx= k 0) (ir/XInt i32 1)) ((fx= k 1) (ir/XExtract i32 1 x))
+               (t (ir/XInsert i32 1 x y)))))))
+
+;; True when no two kinds `i < j < n` of head group `g` are equal at shared field value `v`.
+(def- group-distinct-p ((g i64) (i i64) (j i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx>= j n) (group-distinct-p g (fx+ i 1) (fx+ i 2) n v))
+    ((dn-eq-p (group-mk g i v) (group-mk g j v)) nil)
+    (t (group-distinct-p g i (fx+ j 1) n v))))
+
+;; Budgeted pins for scalar leaves, unary/binary float forms and cross-kind head collisions.
+(def- facts-eq-base-ok () -> bool
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64t (ir/TI64)) (v4 (ir/TF32x4))
+         (vi4 (ir/TI32x4)) (x1 (ir/XVar "x")) (x2 (ir/XVar "x")) (y1 (ir/XVar "y"))
+         (y2 (ir/XVar "y")) (qn 2143289344) (ng (ir/FNeg)) (fa (ir/FAdd)) (sb (ir/FSub)))
+    (and (dn-pin-ok (ir/XF32 qn) (ir/XF32 (fx+ qn 4294967296)) (ir/XF32 (fx+ qn 1)))
+         (dn-pin-ok (ir/XInt i32 7) (ir/XInt i32 7) (ir/XInt i64t 7))
+         (not (dn-eq-p (ir/XInt i32 7) (ir/XInt i32 8)))
+         (dn-pin-ok x1 x2 y1)
+         (dn-pin-ok (ir/XIn 0) (ir/XIn 0) (ir/XIn 1))
+         (dn-pin-ok (ir/XSplat v4 x1) (ir/XSplat v4 x2) (ir/XSplat vi4 x1))
+         (not (dn-eq-p (ir/XSplat v4 x1) (ir/XSplat v4 y1)))
+         (dn-pin-ok (ir/XExtract v4 1 x1) (ir/XExtract v4 1 x2) (ir/XExtract vi4 1 x1))
+         (not (dn-eq-p (ir/XExtract v4 1 x1) (ir/XExtract v4 2 x1)))
+         (not (dn-eq-p (ir/XExtract v4 1 x1) (ir/XExtract v4 1 y1)))
+         (dn-pin-ok (ir/XFUn ng f32 x1) (ir/XFUn ng f32 x2) (ir/XFUn (ir/FAbs) f32 x1))
+         (not (dn-eq-p (ir/XFUn ng f32 x1) (ir/XFUn ng f64 x1)))
+         (not (dn-eq-p (ir/XFUn ng f32 x1) (ir/XFUn ng f32 y1)))
+         (dn-pin-ok (ir/XFBin fa f32 x1 y1) (ir/XFBin fa f32 x2 y2) (ir/XFBin sb f32 x1 y1))
+         (not (dn-eq-p (ir/XFBin fa f32 x1 y1) (ir/XFBin fa f64 x1 y1)))
+         (not (dn-eq-p (ir/XFBin fa f32 x1 y1) (ir/XFBin fa f32 y1 y1)))
+         (not (dn-eq-p (ir/XFBin fa f32 x1 y1) (ir/XFBin fa f32 x1 x1)))
+         (dn-pin-ok (ir/XGuard f32 x1 y1) (ir/XGuard f32 x2 y2) (ir/XGuard f64 x1 y1))
+         (not (dn-eq-p (ir/XGuard f32 x1 y1) (ir/XGuard f32 y1 y1)))
+         (not (dn-eq-p (ir/XGuard f32 x1 y1) (ir/XGuard f32 x1 x1)))
+         (group-distinct-p 0 0 1 7 qn) (group-distinct-p 1 0 1 3 0)
+         (group-distinct-p 2 0 1 5 0) (group-distinct-p 3 0 1 3 0))))
+
+;; Budgeted `IExpr` and leaf-`Expr` pins: equal distinct copies match; one-field near-misses
+;; and cross-constructor pairs do not.
+(def- facts-eq-ix-leaf-ok () -> bool
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (x1 (ir/XVar "x")) (x2 (ir/XVar "x"))
+         (y1 (ir/XVar "y")) (nan0 9221120237041090560))
+    (and (dn-pin-ok (ir/XIdx (ir/IConst 3)) (ir/XIdx (ir/IConst 3)) (ir/XIdx (ir/IConst 4)))
+         (not (dn-eq-p (ir/XIdx (ir/IConst 3)) (xiv "i")))
+         (dn-pin-ok (xiv "i") (xiv "i") (xiv "j"))
+         (not (dn-eq-p (xiv "i") (ir/XIdx (ir/IConst 3))))
+         (dn-pin-ok (xia "i" 1) (xia "i" 1) (xia "j" 1))
+         (not (dn-eq-p (xia "i" 1) (xia "i" 2)))
+         (not (dn-eq-p (xia "i" 1) (ir/XIdx (ir/IConst 1))))
+         (not (dn-eq-p (ir/XIdx (ir/IMulc 0 (ir/IVar "i"))) (xia "i" 1)))
+         (dn-pin-ok (xiu 0 2 "i") (xiu 0 2 "i") (xiu 0 3 "i"))
+         (not (dn-eq-p (xiu 0 2 "i") (xiu 0 2 "j")))
+         (not (dn-eq-p (xiu 0 2 "i") (xiu 1 2 "i")))
+         (dn-pin-ok (xiu 1 4 "i") (xiu 1 4 "i") (xiu 1 5 "i"))
+         (not (dn-eq-p (xiu 1 4 "i") (xiu 1 4 "j")))
+         (not (dn-eq-p (xiu 1 4 "i") (xiu 0 4 "i")))
+         (dn-pin-ok (xic 0 8 "i") (xic 0 8 "i") (xic 1 8 "i"))
+         (not (dn-eq-p (xic 0 8 "i") (xic 0 9 "i")))
+         (not (dn-eq-p (xic 0 8 "i") (xic 0 8 "j")))
+         (not (dn-eq-p (xic 0 8 "i") (xiv "i")))
+         (dn-pin-ok (xf64b nan0) (xf64b nan0) (xf64b (+ nan0 1)))
+         (not (dn-eq-p (xf64b nan0) x1))
+         (dn-pin-ok (xld f32 "r1" "i") (xld f32 "r1" "i") (xld f32 "r2" "i"))
+         (not (dn-eq-p (xld f32 "r1" "i") (xld v4 "r1" "i")))
+         (not (dn-eq-p (xld f32 "r1" "i") (xld f32 "r1" "j")))
+         (not (dn-eq-p (xld f32 "r1" "i") (xiv "i")))
+         (not (dn-eq-p (xiv "i") (xld f32 "r1" "i")))
+         (dn-pin-ok (ir/XBlockIn 0 (ir/IVar "i")) (ir/XBlockIn 0 (ir/IVar "i"))
+                    (ir/XBlockIn 1 (ir/IVar "i")))
+         (not (dn-eq-p (ir/XBlockIn 0 (ir/IVar "i")) (ir/XBlockIn 0 (ir/IVar "j"))))
+         (not (dn-eq-p (ir/XBlockIn 0 (ir/IVar "i")) (ir/XIn 0)))
+         (dn-pin-ok (ir/XDelayRead "d0" x1) (ir/XDelayRead "d0" x2) (ir/XDelayRead "d1" x1))
+         (not (dn-eq-p (ir/XDelayRead "d0" x1) (ir/XDelayRead "d0" y1)))
+         (not (dn-eq-p (ir/XDelayRead "d0" x1) x1)))))
+
+;; Budgeted operator-node pins: every op/type/lane/child field and cross-constructor near-miss.
+(def- facts-eq-ops-ok () -> bool
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64t (ir/TI64)) (v4 (ir/TF32x4))
+         (vi4 (ir/TI32x4)) (x1 (ir/XVar "x")) (x2 (ir/XVar "x")) (y1 (ir/XVar "y"))
+         (y2 (ir/XVar "y")) (z1 (ir/XVar "z")) (z2 (ir/XVar "z")) (m1 (ir/XVar "m"))
+         (m2 (ir/XVar "m")) (nt (ir/INot)) (fi (ir/CvtFI32)) (ad (ir/IAddW)) (lt (ir/ILtS))
+         (fl (ir/FLt)) (bf (ir/BitsFI)) (sb (ir/ISubW)) (le (ir/ILeS)) (fe (ir/FLe)))
+    (and (dn-pin-ok (ir/XHadd v4 x1) (ir/XHadd v4 x2) (ir/XHadd vi4 x1))
+         (not (dn-eq-p (ir/XHadd v4 x1) (ir/XHadd v4 y1)))
+         (not (dn-eq-p (ir/XHadd v4 x1) (ir/XSplat v4 x1)))
+         (dn-pin-ok (ir/XIUn nt i32 x1) (ir/XIUn nt i32 x2) (ir/XIUn (ir/IClz) i32 x1))
+         (not (dn-eq-p (ir/XIUn nt i32 x1) (ir/XIUn nt i64t x1)))
+         (not (dn-eq-p (ir/XIUn nt i32 x1) (ir/XIUn nt i32 y1)))
+         (not (dn-eq-p (ir/XIUn nt i32 x1) x1))
+         (dn-pin-ok (ir/XCvt fi f32 i32 x1) (ir/XCvt fi f32 i32 x2) (ir/XCvt bf f32 i32 x1))
+         (not (dn-eq-p (ir/XCvt fi f32 i32 x1) (ir/XCvt fi f64 i32 x1)))
+         (not (dn-eq-p (ir/XCvt fi f32 i32 x1) (ir/XCvt fi f32 i64t x1)))
+         (not (dn-eq-p (ir/XCvt fi f32 i32 x1) (ir/XCvt fi f32 i32 y1)))
+         (not (dn-eq-p (ir/XCvt fi f32 i32 x1) x1))
+         (dn-pin-ok (ir/XIBin ad i32 x1 y1) (ir/XIBin ad i32 x2 y2) (ir/XIBin sb i32 x1 y1))
+         (not (dn-eq-p (ir/XIBin ad i32 x1 y1) (ir/XIBin ad i64t x1 y1)))
+         (not (dn-eq-p (ir/XIBin ad i32 x1 y1) (ir/XIBin ad i32 z1 y1)))
+         (not (dn-eq-p (ir/XIBin ad i32 x1 y1) (ir/XIBin ad i32 x1 z1)))
+         (not (dn-eq-p (ir/XIBin ad i32 x1 y1) (ir/XICmp lt i32 x1 y1)))
+         (dn-pin-ok (ir/XICmp lt i32 x1 y1) (ir/XICmp lt i32 x2 y2) (ir/XICmp le i32 x1 y1))
+         (not (dn-eq-p (ir/XICmp lt i32 x1 y1) (ir/XICmp lt i64t x1 y1)))
+         (not (dn-eq-p (ir/XICmp lt i32 x1 y1) (ir/XICmp lt i32 z1 y1)))
+         (not (dn-eq-p (ir/XICmp lt i32 x1 y1) (ir/XICmp lt i32 x1 z1)))
+         (not (dn-eq-p (ir/XICmp lt i32 x1 y1) (ir/XIBin ad i32 x1 y1)))
+         (dn-pin-ok (ir/XFCmp fl f32 x1 y1) (ir/XFCmp fl f32 x2 y2) (ir/XFCmp fe f32 x1 y1))
+         (not (dn-eq-p (ir/XFCmp fl f32 x1 y1) (ir/XFCmp fl f64 x1 y1)))
+         (not (dn-eq-p (ir/XFCmp fl f32 x1 y1) (ir/XFCmp fl f32 z1 y1)))
+         (not (dn-eq-p (ir/XFCmp fl f32 x1 y1) (ir/XFCmp fl f32 x1 z1)))
+         (not (dn-eq-p (ir/XFCmp fl f32 x1 y1) (ir/XICmp lt f32 x1 y1)))
+         (dn-pin-ok (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 x2 y2) (ir/XInsert vi4 1 x1 y1))
+         (not (dn-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 2 x1 y1)))
+         (not (dn-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 z1 y1)))
+         (not (dn-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 x1 z1)))
+         (not (dn-eq-p (ir/XInsert v4 1 x1 y1) x1))
+         (dn-pin-ok (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x2 y2 z2) (ir/XFma f64 x1 y1 z1))
+         (not (dn-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 m1 y1 z1)))
+         (not (dn-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x1 m1 z1)))
+         (not (dn-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x1 y1 m1)))
+         (not (dn-eq-p (ir/XFma f32 x1 y1 z1) x1))
+         (dn-pin-ok (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m2 x2 y2)
+                    (ir/XSelect f64 m1 x1 y1))
+         (not (dn-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 z1 x1 y1)))
+         (not (dn-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m1 z1 y1)))
+         (not (dn-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m1 x1 z1)))
+         (not (dn-eq-p (ir/XSelect f32 m1 x1 y1) x1)))))
+
+;; Budgeted fact matching (`expr-facts-mask` denan, floor, and div forms) must recognize equal
+;; copies of every `Expr` / `IExpr` form, reject one-field near-misses, and charge nodes once.
+(def- test-facts-eq-budget-pins () -> i64
+  (let* ((cap (budget-cap 2 64))
+         (bkf (budget-kind-fail 0 cap))
+         (_1 (need (fx= bkf -1) (cat "budget kind charge mismatch, code " (str bkf))))
+         ;; A shared (`eq`) subtree costs nothing, an equal distinct copy costs in full, and a
+         ;; failed match charges exactly one node.
+         (sh (neg-chain 12)) (i32 (ir/TI32)) (ad (ir/IAddW))
+         (ok-budget (and (fx>= cap 8) (fx< cap 64)
+                         (fx= (mismatch-cap (ir/XVar "p") (ir/XVar "q") 1 64) (fx- cap 1))
+                         (fx= (kid-order-fail 0 cap) -1)
+                         (dn-eq-p (ir/XIBin ad i32 sh (neg-chain (fx- cap 1)))
+                                  (ir/XIBin ad i32 sh (neg-chain (fx- cap 1))))
+                         (not (dn-eq-p (ir/XIBin ad i32 sh (neg-chain (fx- cap 1)))
+                                       (ir/XIBin ad i32 (neg-chain 12)
+                                                 (neg-chain (fx- cap 1)))))))
+         (_2 (need (and (facts-eq-base-ok) (facts-eq-ix-leaf-ok) (facts-eq-ops-ok) ok-budget)
+                   "budgeted fact equality must match every Expr/IExpr copy within budget")))
+    0))
+
 ;; Analysis + emitter near-miss pins covering every conjunct of `denan-match-bound`, `prog-finite-regions`,
 ;; `expr-nonnan-f32-p`, `expr-i32-bounds`, `expr-single-fp-load`, `eval-select-to`, `emit_wasm_expr`, and `x64_audit`.
 (def- test-dag-pass-nearmiss-pins () -> i64
@@ -1411,5 +1694,6 @@
          (_20 (test-x64-soc-audit-regressions))
          (_21 (test-x64-soc-peephole-and-o1-eq))
          (_22 (test-bit-eq-full-field-pins))
-         (_23 (test-dag-pass-nearmiss-pins)))
+         (_23 (test-dag-pass-nearmiss-pins))
+         (_24 (test-facts-eq-budget-pins)))
     0))
