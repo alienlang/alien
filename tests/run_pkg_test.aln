@@ -1722,6 +1722,7 @@
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
+      (run-opt-fallback-dual repo-dir alien "lzma" "lib/lzma.aln")
       (run-named-checked-codec repo-dir alien tmp-dir "bzip2_checked")
       (run-named-checked-codec repo-dir alien tmp-dir "xz_checked"))))
 
@@ -3418,7 +3419,9 @@
     (run-pure-a64 repo-dir alien tmp-dir "jpeg" "tests/jpeg_test.aln")
     (run-modes repo-dir alien "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates"
       "tests/stdlib/media/image_scale_test.aln"
-      (list "--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (list 'o2))))
+      (list "--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (list 'o2))
+    (run-opt-fallback-dual repo-dir alien "jpeg_color" "lib/jpeg_color.aln")
+    (run-opt-fallback-dual repo-dir alien "jpeg_thumb" "lib/jpeg_thumb.aln")))
 
 ;; Section image: zero-caps strict compile of image, pure suite across all modes and AArch64, plus resize/normalize scale gate.
 (def run-image ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5396,7 +5399,10 @@
     (run-gif-oracle-mode repo-dir alien 'o2gc "main-fast")
     (run-gif-oracle-a64 repo-dir alien tmp-dir)
     (run-named-checked-codec repo-dir alien tmp-dir "gif_checked")
-    (run-named-checked-codec repo-dir alien tmp-dir "webp_checked")))
+    (run-named-checked-codec repo-dir alien tmp-dir "webp_checked")
+    (run-opt-fallback-dual repo-dir alien "webp_pixels" "lib/webp_pixels.aln")
+    (run-opt-fallback-dual repo-dir alien "webp_vp8_decode" "lib/webp_vp8_decode.aln")
+    (run-opt-fallback-dual repo-dir alien "webp_vp8_enc" "lib/webp_vp8_enc.aln")))
 
 ;; The 60,000-mutant OBJ/STL/PLY campaign of tests/stdlib/media/raytrace_hostile_test.aln in one mode (-O2 or -O2 GC64K).
 (def- run-raytrace-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
