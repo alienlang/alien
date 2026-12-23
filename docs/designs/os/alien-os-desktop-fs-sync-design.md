@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell Persistent AlienFS and Cross-Node Merkle Space Sync over AlienNet
 
-- **Status:** Shipped / Archived Historical Design Record (Approved v9, 3/3 unanimous adversarial review; implemented in `51eeefd1a` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
+- **Status:** Shipped / Archived Historical Design Record (implemented in `51eeefd1a` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
 - **Target Project:** AlienOS (`T3-Wasm` Desktop Shell + `T2`/`T3-HW` Verified Sync).
 - **Companion Specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md), [AlienOS Desktop Shell](alien-os-desktop-shell-design.md), [AlienOS Networking & Proven Egress](alien-os-networking-design.md).
 
@@ -18,7 +18,11 @@ Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui
 
 ## 2. Layered Architecture, Trust Boundaries, and Storage Threat Model
 
-Four concentric layers: (1) six pure `--caps none` production apps (`examples/alien_os/desktop/apps/`) talking strictly via `os-trap`, (2) pure kernel-side `lib/os/fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`, (3) browser host shim (`desktop_host.mjs` holding ES-private `#hostToken` + `desktop_fs_bridge.mjs` over OPFS `AOSOPFS1` A/B / IndexedDB strict / Memory fallback), and (4) opt-in pure `lib/os/fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
+Four concentric layers:
+1. Six pure `--caps none` production apps (`examples/alien_os/desktop/apps/`) talking strictly via `os-trap`.
+2. Pure kernel-side `lib/os/fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`.
+3. Browser host shim (`desktop_host.mjs` holding ES-private `#hostToken` + `desktop_fs_bridge.mjs` over OPFS `AOSOPFS1` A/B / IndexedDB strict / Memory fallback).
+4. Opt-in pure `lib/os/fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
 
 ### 2.1 Browser Storage Threat Model (v1 Plaintext `T3-Wasm`)
 
@@ -98,11 +102,14 @@ Pure sans-I/O `--caps none --strict-types` (`<= 1,200` LOC); exact 13-module dir
 
 ### 5.2 `AOSYNC1` Length-Framed Versioned Wire Protocol
 
-36-byte header (`"AOSYNC1"`, `ver = 1`, `msg_type in 1..8`, `flags`, `reserved = 0`, 16-byte `session_nonce` checked via `ct/ct-eq`, per-direction monotonic `frame_seq`, `payload_len <= 262,104 B`) + typed payload (`MSG-HELLO`, `MSG-HELLO-ACK`, `MSG-MANIFEST-REQ`, `MSG-MANIFEST-RESP`, `MSG-CID-DIFF-REQ`, `MSG-BLOB-CHUNK <= 65,536 B`, `MSG-SYNC-ACK`, `MSG-ERROR`) + 4-byte Castagnoli CRC-32C trailer. Strict lockstep round progression, partial-frame EOF failure (`ERR_NET_RESET`/`ERR_NET_PROTO`), and fresh `session_nonce` reset on reconnect.
+Each frame is a 36-byte header (`"AOSYNC1"`, `ver = 1`, `msg_type in 1..8`, `flags`, `reserved = 0`, 16-byte `session_nonce` checked via `ct/ct-eq`, per-direction monotonic `frame_seq`, `payload_len <= 262,104 B`),
+followed by a typed payload (`MSG-HELLO`, `MSG-HELLO-ACK`, `MSG-MANIFEST-REQ`, `MSG-MANIFEST-RESP`, `MSG-CID-DIFF-REQ`, `MSG-BLOB-CHUNK <= 65,536 B`, `MSG-SYNC-ACK`, `MSG-ERROR`) + 4-byte Castagnoli CRC-32C trailer.
+Strict lockstep round progression, partial-frame EOF failure (`ERR_NET_RESET`/`ERR_NET_PROTO`), and fresh `session_nonce` reset on reconnect.
 
 ### 5.3 Peer Authentication, Authoritative Broker Gates, and Joint Provenance Lattice
 
-Establishes peer identity via supervisor-owned `SyncPairedChannelFixture` / `SyncChannelBinding` (`auth_verified == t`, `net-source-live-p`, refusing `OP-KIND-FLOW` handles and loopback sync in v1), derives authoritative `sink_bit` strictly from `connrecord-sink` (never peer `MSG-HELLO`), enforces `tls_mode == 2` and `SINK-NET-EXTERNAL = 16` on external zones (refusing `CLS-SENSITIVE` external sync across four independent defense layers), and propagates provenance monotonically through `os-acc-hwm-recv`.
+Establishes peer identity via supervisor-owned `SyncPairedChannelFixture` / `SyncChannelBinding` (`auth_verified == t`, `net-source-live-p`, refusing `OP-KIND-FLOW` handles and loopback sync in v1) and derives authoritative `sink_bit` strictly from `connrecord-sink` (never peer `MSG-HELLO`).
+Enforces `tls_mode == 2` and `SINK-NET-EXTERNAL = 16` on external zones (refusing `CLS-SENSITIVE` external sync across four independent defense layers) and propagates provenance monotonically through `os-acc-hwm-recv`.
 
 ### 5.4 Protocol State Machine, Canonical Manifest Decoding, Iterative Merkle Walk, and Crash-Safe ACK Recovery
 
