@@ -1,5 +1,5 @@
 ;;; tests/web/am_web_ref_test.aln -- Pure-Alien Alien-UI v1 golden math oracle tests.
-;;; Verifies tests/touch/golden_ui_v1_vectors.json directly in pure Alien:
+;;; Verifies tests/touch/fixtures/golden_ui_v1_vectors.json directly in pure Alien:
 ;;;   - 91-entry Q16 cos table + checksum 126575869 + full 360-deg cos/sin symmetry
 ;;;   - T*R*S golden point transform (140.000, 12.679)
 ;;;   - rgba signed i32 packing
@@ -182,9 +182,9 @@
       (chk (= (at r 6) (j/jget-int exp "sin_q16" -999999)) (cat name ".sin_q16"))
       (verify-pinch tbl xs (fx+ i 1)))))
 
-;; Entry point verifying all golden math oracles against tests/touch/golden_ui_v1_vectors.json.
+;; Entry point verifying all golden math oracles against tests/touch/fixtures/golden_ui_v1_vectors.json.
 (def main () -> i64 (!fs-ro !io)
-  (let* ((dec (j/decode (read-file "tests/touch/golden_ui_v1_vectors.json")))
+  (let* ((dec (j/decode (read-file "tests/touch/fixtures/golden_ui_v1_vectors.json")))
          (_ (chk (eq (car dec) 'ok) "golden_ui_v1_vectors.json parse"))
          (doc (cdr dec))
          (tbl (build-cos-q16 0 (i64-vec-make 91 0)))

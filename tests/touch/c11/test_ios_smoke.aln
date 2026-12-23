@@ -1,0 +1,1087 @@
+;;; tests/touch/c11/test_ios_smoke.aln -- Full Pure-Alien Linux smoke suite for the AMBP v1
+;;; iOS adapter (ext/touch/ios/am_ios_reconciler.c) and mock UIKit runtime
+;;; (ext/touch/ios/AMUIKitMockRuntime.c). Retires ext/touch/ios/test_ios_smoke.c.
+
+;; ---- Libc allocators & memory ----
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+;; ---- Direct C-ABI imports: mock UIKit, AMBP patch writer, and AmIosHost ----
+(extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+(extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
+(extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+(extern-c c-host-load-bc "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
+(extern-c c-host-viewport "am_ios_host_send_viewport"
+          ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
+(extern-c c-host-tap "am_ios_host_send_tap"
+          ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+(extern-c c-host-scroll "am_ios_host_send_scroll"
+          ((h c-ptr) (nid u32) (hid u32) (ep u32) (gen u32) (seq u32)
+           (y i64) (vh i32) (vel i32) (ts u32)) -> i32)
+(extern-c c-host-scroll-prov "am_ios_host_send_scroll_provenance"
+          ((h c-ptr) (nid u32) (hid u32) (ep u32) (inc u64) (gen u32)
+           (jmp u32) (seq u32) (y i64) (vh i32) (vel i32) (ts u32)) -> i32)
+(extern-c c-host-lifecycle "am_ios_host_send_lifecycle" ((h c-ptr) (kind u32) (ts u32)) -> i32)
+(extern-c c-host-read-eff "am_ios_host_read_effects" ((h c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+(extern-c c-host-ack-eff "am_ios_host_ack_effects" ((h c-ptr)) -> i32)
+(extern-c c-host-inv-env "am_ios_host_invalidate_measure_env" ((h c-ptr)) -> i32)
+(extern-c c-host-env-gen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)
+(extern-c c-host-live "am_ios_host_live_count" ((h c-ptr)) -> u32)
+(extern-c c-host-fseq "am_ios_host_frame_seq" ((h c-ptr)) -> u32)
+(extern-c c-host-root "am_ios_host_root_id" ((h c-ptr)) -> u32)
+
+(extern-c c-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)
+(extern-c c-pw-finish "ios_smoke_pw_finish" ((w c-ptr) (fl u32) (ve u32) (sq u32)) -> void)
+(extern-c c-pw-create "ios_smoke_pw_create" ((w c-ptr) (id u32) (k u32)) -> void)
+(extern-c c-pw-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
+(extern-c c-pw-present-begin "ios_smoke_pw_present_begin" ((w c-ptr) (d u32) (tot u32)) -> void)
+(extern-c c-pw-present-entry "ios_smoke_pw_present_entry"
+          ((w c-ptr) (sid u32) (rid u32) (pk u32) (t c-ptr) (tl u32)) -> void)
+(extern-c c-pw-remove-child "am_pw_remove_child" ((w c-ptr) (p u32) (c u32)) -> void)
+(extern-c c-pw-destroy "am_pw_destroy" ((w c-ptr) (id u32)) -> void)
+(extern-c c-pw-move-child "am_pw_move_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
+(extern-c c-pw-insert-child "am_pw_insert_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
+(extern-c c-pw-set-i32 "ios_smoke_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
+(extern-c c-pw-set-str "ios_smoke_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
+(extern-c c-pw-bind "ios_smoke_pw_bind" ((w c-ptr) (id u32) (ek u32) (hid u32)) -> void)
+(extern-c c-pw-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
+(extern-c c-pw-list-win "am_pw_list_window"
+          ((w c-ptr) (id u32) (lid u32) (tot u32) (fi u32) (en u32) (ih i32)
+           (ch i64) (orig i64) (rest i64) (sg u32) (js u32)) -> void)
+(extern-c c-pw-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (tgt i64) (js u32)) -> void)
+
+;; ---- On-demand emitted razor-thin C11 boundary forwarder (ios_smoke_abi_emit.aln) ----
+(extern-c c-mock-alloc "ios_smoke_mock_alloc" () -> c-ptr)
+(extern-c c-mock-free "ios_smoke_mock_free" ((m c-ptr)) -> void)
+(extern-c c-host-create "ios_smoke_host_create" ((m c-ptr)) -> c-ptr)
+(extern-c c-host-create-cfg "ios_smoke_host_create_cfg" ((m c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-host-create-cfg-prof "ios_smoke_host_create_cfg_prof"
+          ((prof u32) (m c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-host-create-frame-cb "ios_smoke_host_create_frame_cb"
+          ((m c-ptr) (cb (c-fn ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32))) -> c-ptr)
+(extern-c c-mock-orig-frame "ios_smoke_mock_orig_set_frame"
+          ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32)
+(extern-c c-ops-create-view "ios_smoke_ops_create_view" ((m c-ptr) (id u32) (kind u32)) -> i32)
+(extern-c c-ops-set-i32 "ios_smoke_ops_set_prop_i32"
+          ((m c-ptr) (id u32) (prop u32) (val i32)) -> i32)
+(extern-c c-ops-unset "ios_smoke_ops_unset_prop" ((m c-ptr) (id u32) (prop u32)) -> i32)
+(extern-c c-apply-patch "ios_smoke_apply_patch"
+          ((h c-ptr) (b c-ptr) (n u32) (gen u32) (out-r c-ptr)) -> i32)
+(extern-c c-get-scroll "ios_smoke_get_scroll_state"
+          ((h c-ptr) (nid u32) (inc c-ptr) (gen c-ptr) (jmp c-ptr) (py c-ptr) (hp c-ptr)) -> i32)
+(extern-c c-wrong-thread-tap "ios_smoke_wrong_thread_tap"
+          ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+(extern-c c-pw-sizeof "ios_smoke_pw_sizeof" () -> u64)
+(extern-c c-pw-len "ios_smoke_pw_len" ((w c-ptr)) -> u32)
+(extern-c c-slab-sizeof "ios_smoke_slab_sizeof" () -> u64)
+(extern-c c-slab-preset "ios_smoke_slab_preset" ((id i32)) -> c-ptr)
+(extern-c c-slab-set-snap "ios_smoke_slab_set_tree_snap" ((c c-ptr) (v u32)) -> void)
+(extern-c c-mock-u32 "ios_smoke_mock_u32" ((m c-ptr) (id i32)) -> u32)
+(extern-c c-mock-pres-title "ios_smoke_mock_pres_title"
+          ((m c-ptr) (idx u32) (out-len c-ptr)) -> c-ptr)
+(extern-c c-mock-set-fail "ios_smoke_mock_set_fail_n" ((m c-ptr) (n u32)) -> void)
+(extern-c c-mock-set-reent "ios_smoke_mock_set_reentrant"
+          ((m c-ptr) (h c-ptr) (destroy-on-frame bool)) -> void)
+(extern-c c-mock-reent-host "ios_smoke_mock_reentrant_host" ((m c-ptr)) -> c-ptr)
+(extern-c c-view-i64 "ios_smoke_view_i64" ((v c-ptr) (id i32)) -> i64)
+(extern-c c-view-child "ios_smoke_view_child" ((v c-ptr) (idx u32)) -> u32)
+(extern-c c-view-prop "ios_smoke_view_prop" ((v c-ptr) (prop u32)) -> i32)
+(extern-c c-view-handler "ios_smoke_view_handler" ((v c-ptr) (ev u32)) -> u32)
+(extern-c c-view-handler-ep "ios_smoke_view_handler_epoch" ((v c-ptr) (ev u32)) -> u32)
+(extern-c c-view-text "ios_smoke_view_text" ((v c-ptr) (out-len c-ptr)) -> c-ptr)
+
+;; ---- Small error-string and C-buffer helpers ----
+
+;; Return empty string on pass or msg on failure.
+(def- chk ((ok bool) (msg str)) -> str (if ok "" msg))
+
+;; Convert an integer to signed 32-bit two's-complement range matching C (int32_t).
+(def- to-i32 ((x int)) -> i64
+  (let* ((m (mod x 4294967296))
+         (u (if (< m 0) (+ m 4294967296) m))
+         (uf (if (fixnump u) u 0)))
+    (if (fx>= uf 2147483648) (fx- uf 4294967296) uf)))
+
+;; Allocate a zeroed C heap buffer (full ASan redzone + Valgrind tracking).
+(def- xalloc ((n i64)) -> int !ffi (c-calloc 1 (if (fx> n 0) n 1)))
+
+;; Free a C heap buffer when non-null.
+(def- xfree ((p int)) -> i64 !ffi (if (not (= p 0)) (progn (c-free p) 0) 0))
+
+;; Copy Alien string bytes into a freshly allocated C heap buffer.
+(def- alloc-str-bytes ((s str)) -> int !ffi
+  (let* ((n (len s))
+         (p (xalloc (if (fx> n 0) n 1))))
+    (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
+    p))
+
+;; Read bounded UTF-8 text from an AmMockView after validating text_len <= 1024.
+(def- view-text-eq? ((v int) (want str)) -> bool !ffi
+  (if (= v 0)
+    nil
+    (let ((lp (xalloc 4)))
+      (if (= lp 0)
+        nil
+        (let* ((tp (c-view-text v lp))
+               (tl (ffi-read-u32 lp 0))
+               (ok (and (fx>= tl 0) (fx<= tl 1024) (fx= tl (len want))
+                        (or (fx= tl 0) (and (not (= tp 0)) (equal (ffi-read-str tp tl) want))))))
+          (xfree lp)
+          ok)))))
+
+;; Read bounded presentation title at idx after validating title_len <= 1024.
+(def- pres-title-eq? ((m int) (idx i64) (want str)) -> bool !ffi
+  (let ((lp (xalloc 4)))
+    (if (= lp 0)
+      nil
+      (let* ((tp (c-mock-pres-title m idx lp))
+             (tl (ffi-read-u32 lp 0))
+             (ok (and (fx>= tl 0) (fx<= tl 1024) (fx= tl (len want))
+                      (or (fx= tl 0) (and (not (= tp 0)) (equal (ffi-read-str tp tl) want))))))
+        (xfree lp)
+        ok))))
+
+;; Loop sys-fd-read-ptr into buf[0..cap) without trapping on EIO; returns bytes read or -1.
+(def- fd-read-loop ((fd i64) (buf int) (off i64) (cap i64)) -> i64 (!io !ffi)
+  (if (fx>= off cap)
+    off
+    (let ((r (sys-fd-read-ptr fd (ffi-ptr-add buf off) (fx- cap off))))
+      (cond
+        ((fx< r 0) -1)
+        ((fx= r 0) off)
+        (t (fd-read-loop fd buf (fx+ off r) cap))))))
+
+;; Bounded single-fd O_RDONLY|O_NONBLOCK|REGONLY (384) AMBC file read into (cons buf len) or (cons 0 0).
+(def- read-ambc-bounded ((path str) (max-b i64)) -> (pair int i64) (!io !fs !fs-ro !ffi)
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0)
+      (cons 0 0)
+      (let ((fsz (fd-size fd)))
+        (if (or (fx<= fsz 0) (fx> fsz max-b))
+          (progn (fd-close fd) (cons 0 0))
+          (let ((buf (xalloc fsz))
+                (probe (xalloc 1)))
+            (if (or (= buf 0) (= probe 0))
+              (progn (fd-close fd) (xfree probe) (xfree buf) (cons 0 0))
+              (let* ((got (fd-read-loop fd buf 0 fsz))
+                     (eof-rc (if (fx>= got 0) (sys-fd-read-ptr fd probe 1) -1))
+                     (cl-rc (fd-close fd))
+                     (_fp (xfree probe)))
+                (if (and (fx= got fsz) (fx= eof-rc 0) (fx= cl-rc 0))
+                  (cons buf got)
+                  (progn (xfree buf) (cons 0 0)))))))))))
+
+;; Apply patch buffer p[0..n) with measure_env_gen gen; returns (cons rc reset-flag).
+(def- apply-patch ((h int) (p int) (n i64) (gen i64)) -> (pair i64 i64) !ffi
+  (let ((rp (xalloc 4)))
+    (if (= rp 0)
+      (cons -7 0)
+      (let ((rc (c-apply-patch h p n gen rp))
+            (rv (ffi-read-i32 rp 0)))
+        (xfree rp)
+        (cons rc rv)))))
+
+;; Finish AmPw w and apply its buffer to host h; returns (cons rc reset-flag).
+(def- finish-apply ((h int) (w int) (p int) (flags i64) (ep i64) (seq i64) (gen i64))
+  -> (pair i64 i64) !ffi
+  (c-pw-finish w flags ep seq)
+  (apply-patch h p (c-pw-len w) gen))
+
+;; Initialize mock UIKit and create a default AmIosHost, or return 0 on failure.
+(def- make-host ((m int)) -> int !ffi
+  (c-mock-init m)
+  (c-host-create m))
+
+;; Boot an AMBC fixture into an AmIosHost, cleaning up buf and host on any error.
+(def- boot-ambc ((m int) (path str) (profile i64) (cfg int)) -> int (!io !fs !fs-ro !ffi)
+  (let* ((rd (read-ambc-bounded path 4096))
+         (bc (car rd))
+         (n (cdr rd)))
+    (if (= bc 0)
+      0
+      (progn
+        (c-mock-init m)
+        (let ((h (if (= cfg 0) (c-host-create m) (c-host-create-cfg-prof profile m cfg))))
+          (if (= h 0)
+            (progn (xfree bc) 0)
+            (let* ((rc1 (c-host-load-bc h bc n))
+                   (_fb (xfree bc))
+                   (rc2 (if (fx= rc1 0) (c-host-viewport h (fx* 390 16) (fx* 844 16) 0 0 48) -1)))
+              (if (and (fx= rc1 0) (fx= rc2 0))
+                h
+                (progn (c-host-destroy h) 0)))))))))
+
+;; Emit a LazyList window op for node 2 (list_id 42, 10000 items, item_h 65536).
+(def- pw-list-win! ((w int) (first i64) (gen i64) (jump i64)) -> i64 !ffi
+  (let ((o (fx* first 65536)))
+    (c-pw-list-win w 2 42 10000 first (fx+ first 2) 65536 (fx* 10000 65536) o o gen jump)
+    0))
+
+;; Emit remove_child + destroy for child c under parent p.
+(def- pw-rm-destroy! ((w int) (p i64) (c i64)) -> i64 !ffi
+  (c-pw-remove-child w p c)
+  (c-pw-destroy w c)
+  0)
+
+;; Emit a string property using a temporary C buffer freed immediately.
+(def- pw-set-str! ((w int) (nid i64) (prop i64) (s str)) -> i64 !ffi
+  (let ((sb (alloc-str-bytes s)))
+    (if (= sb 0)
+      -7
+      (progn (c-pw-set-str w nid prop sb (len s)) (xfree sb) 0))))
+
+;; Emit a present_entry op using a temporary title buffer freed immediately.
+(def- pw-present-entry! ((w int) (sid i64) (rid i64) (pk i64) (title str)) -> i64 !ffi
+  (let ((tb (alloc-str-bytes title)))
+    (if (= tb 0)
+      -7
+      (progn (c-pw-present-entry w sid rid pk tb (len title)) (xfree tb) 0))))
+
+;; ---- Test 1: counter.ambc ----
+
+;; Exercise 12 counter taps and verify label text after each step.
+(def- counter-tap-loop ((h int) (m int) (label i64) (button i64) (i i64)) -> str !ffi
+  (if (fx> i 12)
+    ""
+    (let* ((l (c-mock-find m label))
+           (b (c-mock-find m button))
+           (want (cat "Count: " (str i))))
+      (cond
+        ((not (view-text-eq? l want)) "counter label")
+        ((and (fx< i 12)
+              (or (= b 0)
+                  (not (fx= (c-host-tap h button (c-view-i64 b 11) (c-view-i64 b 12) i) 0))))
+         "counter tap")
+        (t (counter-tap-loop h m label button (fx+ i 1)))))))
+
+;; Verify counter.ambc mount, 12 taps, stale-event rejection, and effects API.
+(def- test-counter ((m int) (path str)) -> str (!io !fs !fs-ro !ffi)
+  (let ((h (boot-ambc m path 0 0)))
+    (if (= h 0)
+      "boot counter AMBC"
+      (let* ((r (c-mock-find m (c-mock-u32 m 0)))
+             (e1 (chk (and (not (= r 0)) (fx= (c-view-i64 r 1) 1) (fx= (c-view-i64 r 2) 2))
+                      "counter tree"))
+             (err (if (not (equal e1 ""))
+                    e1
+                    (let* ((label (c-view-child r 0))
+                           (button (c-view-child r 1))
+                           (e2 (counter-tap-loop h m label button 0)))
+                      (if (not (equal e2 ""))
+                        e2
+                        (let ((efp (xalloc 8))
+                              (elp (xalloc 4)))
+                          (if (or (= efp 0) (= elp 0))
+                            (progn (xfree elp) (xfree efp) "counter eff alloc")
+                            (let ((ok (and (fx= (c-host-tap h button 1 0 0) -102)
+                                           (fx= (c-host-read-eff h efp elp) 0)
+                                           (fx= (c-host-ack-eff h) 0))))
+                              (xfree elp)
+                              (xfree efp)
+                              (chk ok "stale+effects")))))))))
+        (c-host-destroy h)
+        (if (equal err "")
+          (print "[PASS] counter.ambc: mount, 12 taps, stale-event rejection, effects API")
+          nil)
+        err))))
+
+;; ---- Test 2: pulse_feed.ambc ----
+
+;; Verify projected y_q4 frames for all child rows in a LazyList window.
+(def- pulse-row-loop ((m int) (v int) (k i64) (cnt i64)) -> str !ffi
+  (if (fx>= k cnt)
+    ""
+    (let* ((row (c-mock-find m (c-view-child v k)))
+           (want (to-i32 (+ (- (c-view-i64 v 20) (c-view-i64 v 19))
+                            (* k (c-view-i64 v 17))))))
+      (if (and (not (= row 0)) (fx= (c-view-i64 row 4) want))
+        (pulse-row-loop m v (fx+ k 1) cnt)
+        "pulse projected frame"))))
+
+;; Drive 120 committed scroll frames across the 10,000-row LazyList.
+(def- pulse-scroll-loop ((h int) (m int) (i i64)) -> str !ffi
+  (if (fx> i 120)
+    ""
+    (let ((v (c-mock-find m (c-mock-u32 m 0))))
+      (if (not (and (not (= v 0)) (fx= (c-view-i64 v 1) 9) (fx= (c-view-i64 v 13) 10000)))
+        "pulse list"
+        (let* ((y (fx/ (fx* i (fx- (c-view-i64 v 18) (c-view-i64 v 6))) 120))
+               (rc (c-host-scroll h (c-view-i64 v 0) (c-view-handler v 6)
+                                  (c-view-handler-ep v 6) (c-view-i64 v 16)
+                                  i y (c-view-i64 v 6) 512 i)))
+          (if (not (fx= rc 0))
+            "pulse scroll"
+            (let ((v2 (c-mock-find m (c-mock-u32 m 0))))
+              (if (not (and (not (= v2 0))
+                            (fx> (c-view-i64 v2 15) (c-view-i64 v2 14))
+                            (fx= (c-view-i64 v2 2) (fx- (c-view-i64 v2 15) (c-view-i64 v2 14)))))
+                "pulse window rows"
+                (let ((er (pulse-row-loop m v2 0 (c-view-i64 v2 2))))
+                  (if (equal er "") (pulse-scroll-loop h m (fx+ i 1)) er))))))))))
+
+;; Verify pulse_feed.ambc 10,000 rows and 120 committed scroll frames.
+(def- test-pulse ((m int) (path str)) -> str (!io !fs !fs-ro !ffi)
+  (let ((h (boot-ambc m path 0 0)))
+    (if (= h 0)
+      "boot pulse AMBC"
+      (let ((err (pulse-scroll-loop h m 1)))
+        (c-host-destroy h)
+        (if (equal err "")
+          (print "[PASS] pulse_feed.ambc: 10,000 rows and 120 committed scroll frames")
+          nil)
+        err))))
+
+;; ---- Test 3: crafted AMBP (pairing, rebase, scroll provenance, roles, cycles, depth) ----
+
+;; Build the full 8-node crafted AMBP patch into buffer p[0..65536); returns encoded length or -7 on OOM.
+(def- make-full-patch ((w int) (p int) (paired bool) (deep bool)) -> i64 !ffi
+  (c-pw-begin w p 65536 nil)
+  (c-pw-create w 1 0)
+  (c-pw-create w 2 9)
+  (c-pw-create w 3 4)
+  (c-pw-create w 4 4)
+  (c-pw-create w 5 10)
+  (c-pw-create w 6 8)
+  (c-pw-create w 7 6)
+  (c-pw-create w 8 0)
+  (c-pw-set-root w 1)
+  (c-pw-present-begin w 1 5)
+  (let ((e-pe (pw-present-entry! w 77 8 2 "Sheet")))
+    (c-pw-insert-child w 1 2 0)
+    (c-pw-insert-child w 1 5 1)
+    (c-pw-insert-child w 1 6 2)
+    (c-pw-insert-child w 1 7 3)
+    (c-pw-insert-child w 2 3 0)
+    (c-pw-insert-child w 2 4 1)
+    (c-pw-set-i32 w 5 10 1)
+    (c-pw-set-i32 w 6 17 20000)
+    (c-pw-set-i32 w 7 16 99)
+    (let ((e-tx (if paired (pw-set-str! w 7 100 "abc") 0)))
+      (c-pw-set-i32 w 7 13 1)
+      (let ((e-ph (pw-set-str! w 7 101 "type")))
+        (c-pw-bind w 5 5 9)
+        (c-pw-bind w 6 6 10)
+        (c-pw-bind w 7 4 11)
+        (c-pw-frame w 1 0 0 4000 8000)
+        (c-pw-frame w 2 0 0 4000 131072)
+        (c-pw-frame w 3 0 0 4000 65536)
+        (c-pw-frame w 4 0 65536 4000 65536)
+        (c-pw-frame w 5 0 0 816 496)
+        (c-pw-frame w 6 0 0 4000 1000)
+        (c-pw-frame w 7 0 0 4000 500)
+        (c-pw-frame w 8 0 0 4000 4000)
+        (pw-list-win! w (if deep 5000 0) 3 4)
+        (c-pw-finish w 1 1 1)
+        (if (and (fx= e-pe 0) (fx= e-tx 0) (fx= e-ph 0)) (c-pw-len w) -7)))))
+
+;; Query scroll state into a 32-byte scratch buffer [0:inc 8:gen 12:jmp 16:py 24:hp].
+(def- query-scroll ((h int) (nid i64) (sb int)) -> i64 !ffi
+  (c-get-scroll h nid sb (ffi-ptr-add sb 8) (ffi-ptr-add sb 12)
+                (ffi-ptr-add sb 16) (ffi-ptr-add sb 24)))
+
+;; Emit 3 LazyLists + text rows for swap-delete index consistency check.
+(def- emit-3-lists ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 3)
+    0
+    (let ((lid (fx+ 2 i))
+          (tid (fx+ 10 i)))
+      (c-pw-create w lid 9)
+      (c-pw-create w tid 4)
+      (c-pw-insert-child w 1 lid i)
+      (c-pw-insert-child w lid tid 0)
+      (c-pw-frame w lid 0 0 4000 65536)
+      (c-pw-frame w tid 0 0 4000 65536)
+      (c-pw-list-win w lid (fx+ 101 i) 100 0 1 65536 (fx* 100 65536) 0 0 1 1)
+      (emit-3-lists w (fx+ i 1)))))
+
+;; Record pending scrolls on lists 2, 3, 4 and verify non-OK return.
+(def- record-3-pending ((h int) (sb int) (i i64)) -> str !ffi
+  (if (fx>= i 3)
+    ""
+    (let* ((lid (fx+ 2 i))
+           (rc (query-scroll h lid sb))
+           (inc (ffi-read-u64 sb 0))
+           (src (c-host-scroll-prov h lid 0 1 inc 1 1 1 (fx* (fx+ i 1) 16) 65536 0 0)))
+      (if (and (fx= rc 0) (not (fx= src 0)))
+        (record-3-pending h sb (fx+ i 1))
+        "3-list pending record"))))
+
+;; Emit 257 chained boxes to test Pass 1 depth limit rejection.
+(def- emit-depth-257 ((w int) (i i64)) -> i64 !ffi
+  (if (fx> i 257)
+    0
+    (progn (c-pw-create w i 0) (emit-depth-257 w (fx+ i 1)))))
+
+;; Insert child links i -> i+1 for i in 1..256.
+(def- link-depth-257 ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 257)
+    0
+    (progn (c-pw-insert-child w i (fx+ i 1) 0) (link-depth-257 w (fx+ i 1)))))
+
+;; Verify multi-list swap-delete pending-scroll index and depth-257 Pass 1 rejection.
+(def- test-crafted-multilist-and-depth ((m int) (w int) (p int) (sb int)) -> str !ffi
+  (let ((h (make-host m)))
+    (if (= h 0)
+      "3-list host create"
+      (let* ((_b (progn (c-pw-begin w p 65536 nil) (c-pw-create w 1 0) (c-pw-set-root w 1)
+                        (c-pw-frame w 1 0 0 4000 8000) (emit-3-lists w 0)))
+             (r1 (finish-apply h w p 1 1 1 1))
+             (e1 (if (not (fx= (car r1) 0))
+                   "3-list init"
+                   (let ((er (record-3-pending h sb 0)))
+                     (if (not (equal er ""))
+                       er
+                       (progn
+                         (c-pw-begin w p 65536 nil)
+                         (c-pw-list-win w 2 101 100 0 1 65536 (fx* 100 65536) 0 0 2 2)
+                         (let* ((r2 (finish-apply h w p 0 1 2 1))
+                                (q2 (query-scroll h 2 sb))
+                                (hp2 (ffi-read-i32 sb 24))
+                                (q4 (query-scroll h 4 sb))
+                                (py4 (ffi-read-i64-fx sb 16))
+                                (hp4 (ffi-read-i32 sb 24)))
+                           (chk (and (fx= (car r2) 0) (fx= q2 0) (fx= hp2 0)
+                                     (fx= q4 0) (not (fx= hp4 0)) (fx= py4 48))
+                                "swap-delete updates moved list index"))))))))
+        (c-host-destroy h)
+        (if (not (equal e1 ""))
+          e1
+          (let ((hd (make-host m)))
+            (if (= hd 0)
+              "depth host create"
+              (let* ((_d (progn (c-pw-begin w p 65536 nil) (emit-depth-257 w 1)
+                                (c-pw-set-root w 1) (link-depth-257 w 1)))
+                     (rd (finish-apply hd w p 1 1 1 1))
+                     (ed (chk (and (fx= (car rd) -1) (fx= (c-mock-u32 m 1) 0)) "depth 257")))
+                (c-host-destroy hd)
+                ed))))))))
+
+;; Verify role isolation, dismiss+destroy, root/non-root cycle rejection, and jump drag lifecycle.
+(def- test-crafted-roles ((m int) (h int) (w int) (p int) (sb int) (new-jump i64)) -> str !ffi
+  (let* ((origin (fx* 6000 65536))
+         (rmut (c-mock-u32 m 1))
+         (_p1 (progn (c-pw-begin w p 65536 nil) (c-pw-present-begin w 0 0) (c-pw-set-root w 8)))
+         (r1 (finish-apply h w p 0 1 4 1))
+         (m1 (c-mock-u32 m 1))
+         (_p2 (progn (c-pw-begin w p 65536 nil) (c-pw-remove-child w 1 5) (c-pw-set-root w 5)))
+         (r2 (finish-apply h w p 0 1 4 1))
+         (m2 (c-mock-u32 m 1))
+         (_p3 (progn (c-pw-begin w p 65536 nil) (c-pw-present-begin w 0 0) (c-pw-destroy w 8)))
+         (r3 (finish-apply h w p 0 1 4 1))
+         (ok1 (and (fx= (car r1) -1) (fx= m1 rmut)
+                   (fx= (car r2) -1) (fx= m2 rmut)
+                   (fx= (car r3) 0) (fx= (c-mock-u32 m 3) 0) (= (c-mock-find m 8) 0)))
+         (mut (c-mock-u32 m 1))
+         (_p4 (progn (c-pw-begin w p 65536 nil) (c-pw-insert-child w 2 1 2)))
+         (r4 (finish-apply h w p 0 1 5 1))
+         (m4 (c-mock-u32 m 1))
+         (_p5 (progn (c-pw-begin w p 65536 nil) (c-pw-create w 90 0) (c-pw-create w 91 0)
+                     (c-pw-insert-child w 1 90 4) (c-pw-insert-child w 90 91 0)
+                     (c-pw-remove-child w 1 90) (c-pw-insert-child w 91 90 0)))
+         (r5 (finish-apply h w p 0 1 5 1))
+         (ok2 (and (fx= (car r4) -1) (fx= m4 mut)
+                   (fx= (car r5) -1) (fx= (c-mock-u32 m 1) mut)))
+         (_p6 (progn (c-pw-begin w p 65536 nil) (pw-list-win! w 6000 5 new-jump)))
+         (r6 (finish-apply h w p 0 1 5 1))
+         (q6 (query-scroll h 2 sb))
+         (ok3 (and (fx= (car r6) 0) (fx= q6 0)
+                   (not (fx= (ffi-read-i32 sb 24) 0)) (fx= (ffi-read-i64-fx sb 16) origin)))
+         (_p7 (progn (c-pw-begin w p 65536 nil) (pw-list-win! w 6000 6 (fx+ new-jump 1))))
+         (r7 (finish-apply h w p 0 1 6 1))
+         (q7 (query-scroll h 2 sb))
+         (ok4 (and (fx= (car r7) 0) (fx= q7 0) (fx= (ffi-read-i32 sb 24) 0))))
+    (cond
+      ((not (and ok1 (fx>= mut rmut))) "pres/child cross-role or dismiss+destroy")
+      ((not ok2) "root-under-child or non-root cycle")
+      ((not ok3) "same-jump keeps drag")
+      ((not ok4) "jump retires drag")
+      (t ""))))
+
+;; Verify scroll provenance rejection, OOO blocking, row-only invalid frame, and clamp+modal.
+(def- test-crafted-scroll-and-modal ((m int) (h int) (w int) (p int) (sb int)
+                                     (old-inc int) (old-gen i64) (old-jmp i64) (new-inc int)
+                                     (new-gen i64) (new-jump i64)) -> str !ffi
+  (let* ((origin (fx* 6000 65536))
+         (s1 (c-host-scroll-prov h 2 0 1 old-inc old-gen old-jmp 1 origin 131072 0 0))
+         (s2 (c-host-scroll-prov h 2 0 1 new-inc new-gen (fx- new-jump 1) 1 origin 131072 0 0))
+         (s3 (c-host-scroll-prov h 2 0 1 new-inc new-gen new-jump 2 origin 131072 0 0))
+         (q3 (query-scroll h 2 sb))
+         (hp3 (ffi-read-i32 sb 24))
+         (py3 (ffi-read-i64-fx sb 16))
+         (s4 (c-host-scroll-prov h 2 0 1 new-inc new-gen new-jump 1 (fx+ origin 1) 131072 0 0))
+         (q4 (query-scroll h 2 sb))
+         (hp4 (ffi-read-i32 sb 24))
+         (py4 (ffi-read-i64-fx sb 16))
+         (row (c-mock-find m 3)))
+    (cond
+      ((not (and (fx= s1 -102) (fx= s2 -102))) "stale scroll rejected")
+      ((not (and (not (fx= s3 0)) (fx= q3 0) (not (fx= hp3 0)) (fx= py3 origin)))
+       "failed scroll retains pending")
+      ((not (and (fx= s4 -102) (fx= q4 0) (not (fx= hp4 0)) (fx= py4 origin)))
+       "ooo scroll blocked")
+      ((= row 0) "row view missing")
+      (t
+       (let* ((proj (c-view-i64 row 4))
+              (b-row (c-mock-u32 m 1))
+              (_f1 (progn (c-pw-begin w p 65536 nil) (c-pw-frame w 3 12 1 4000 65536)))
+              (rf1 (finish-apply h w p 0 1 3 1))
+              (ok-bad-f (and (fx= (car rf1) -1) (fx= (cdr rf1) 0)
+                             (fx= (c-mock-u32 m 1) b-row) (fx= (c-view-i64 row 4) proj)))
+              (_f2 (progn (c-pw-begin w p 65536 nil) (c-pw-frame w 3 12 0 4000 65536)
+                          (c-pw-scroll-to w 6 9223372036854775807 1)))
+              (rf2 (finish-apply h w p 0 1 3 1))
+              (v6 (c-mock-find m 6)))
+         (cond
+           ((not ok-bad-f) "row-only invalid frame")
+           ((not (and (fx= (car rf2) 0) (fx= (c-view-i64 row 3) 12) (fx= (c-view-i64 row 4) proj)
+                      (not (= v6 0)) (fx= (c-view-i64 v6 21) 19000) (pres-title-eq? m 0 "Sheet")))
+            "row+clamp+modal")
+           (t (test-crafted-roles m h w p sb new-jump))))))))
+
+;; Verify crafted AMBP pairing, rebase, scroll provenance, roles, cycles, and depth checks.
+(def- test-crafted-body ((m int) (h int) (w int) (p int) (sb int)) -> str !ffi
+  (let* ((n0 (make-full-patch w p nil t))
+         (r0 (if (fx>= n0 0) (apply-patch h p n0 1) (cons -7 0)))
+         (n1 (if (and (fx>= n0 0) (fx= (car r0) -1) (fx= (cdr r0) 0) (fx= (c-mock-u32 m 1) 0))
+               (make-full-patch w p t t)
+               -99))
+         (r1 (if (fx>= n1 0) (apply-patch h p n1 1) (cons n1 0))))
+    (cond
+      ((or (fx< n0 0) (fx= n1 -7)) "crafted patch str alloc")
+      ((not (fx= (car r1) 0)) "unpaired TEXT/REV or full crafted patch")
+      (t
+       (let* ((lv (c-mock-find m 2))
+              (rv (c-mock-find m 3))
+              (fv (c-mock-find m 7))
+              (tv (c-mock-find m 5))
+              (ok-inv (and (not (= lv 0)) (fx> (c-view-i64 lv 19) 0)
+                           (not (= rv 0))
+                           (fx= (c-view-i64 rv 4) (to-i32 (- (c-view-i64 lv 20) (c-view-i64 lv 19))))
+                           (not (= fv 0)) (fx= (c-view-prop fv 13) 1) (fx= (c-view-i64 fv 10) 3)
+                           (not (= tv 0)) (fx= (c-view-prop tv 10) 1)
+                           (fx= (c-mock-u32 m 3) 1)
+                           (fx> (c-mock-u32 m 4) (c-mock-u32 m 5))
+                           (fx> (c-mock-u32 m 4) (c-mock-u32 m 6))))
+              (q0 (query-scroll h 2 sb))
+              (old-inc (ffi-read-u64 sb 0))
+              (old-gen (ffi-read-u32 sb 8))
+              (old-jmp (ffi-read-u32 sb 12)))
+         (cond
+           ((not ok-inv) "crafted invariants")
+           ((not (and (fx= q0 0) (not (= old-inc 0)) (fx= old-gen 3) (fx= old-jmp 4)))
+            "initial scroll provenance")
+           (t
+            (let* ((before (c-mock-u32 m 1))
+                   (_rb (progn (c-pw-begin w p 65536 nil) (pw-list-win! w 6000 4 4)))
+                   (rr (finish-apply h w p 0 1 2 1))
+                   (lv2 (c-mock-find m 2))
+                   (rv2 (c-mock-find m 3))
+                   (q1 (query-scroll h 2 sb))
+                   (new-inc (ffi-read-u64 sb 0))
+                   (new-gen (ffi-read-u32 sb 8))
+                   (new-jmp (ffi-read-u32 sb 12)))
+              (if (not (and (fx= (car rr) 0) (fx= (c-mock-u32 m 1) (fx+ before 3))
+                            (not (= lv2 0)) (not (= rv2 0))
+                            (fx= (c-view-i64 rv2 4) (to-i32 (- (c-view-i64 lv2 20) (c-view-i64 lv2 19))))
+                            (fx= q1 0) (> new-inc old-inc) (fx= new-gen 4) (fx= new-jmp old-jmp)))
+                "rebase+incarnation"
+                (test-crafted-scroll-and-modal m h w p sb old-inc old-gen old-jmp new-inc new-gen new-jmp))))))))))
+
+;; Run full crafted AMBP test suite with guaranteed buffer/host cleanup on every path.
+(def- test-crafted ((m int)) -> str (!io !ffi)
+  (let* ((p (xalloc 65536))
+         (w (xalloc (c-pw-sizeof)))
+         (sb (xalloc 32)))
+    (if (or (= p 0) (= w 0) (= sb 0))
+      (progn (xfree sb) (xfree w) (xfree p) "crafted alloc")
+      (let ((h (make-host m)))
+        (if (= h 0)
+          (progn (xfree sb) (xfree w) (xfree p) "crafted host")
+          (let* ((e1 (test-crafted-body m h w p sb))
+                 (_dh (c-host-destroy h))
+                 (err (if (equal e1 "") (test-crafted-multilist-and-depth m w p sb) e1)))
+            (xfree sb)
+            (xfree w)
+            (xfree p)
+            (if (equal err "")
+              (print "[PASS] crafted AMBP: TEXT-before-REV pairing, toggle, scroll/list, modal, cycle/depth, atomic rebase")
+              nil)
+            err))))))
+
+;; ---- Test 4: owner-thread and measure-environment generation guards ----
+
+;; Verify foreign-pthread tap rejection (-20) and stale measure-environment generation (-15).
+(def- test-env-and-thread-guards ((m int)) -> str (!io !ffi)
+  (let ((p (xalloc 65536))
+        (w (xalloc (c-pw-sizeof))))
+    (if (or (= p 0) (= w 0))
+      (progn (xfree w) (xfree p) "guard alloc")
+      (let ((h (make-host m)))
+        (if (= h 0)
+          (progn (xfree w) (xfree p) "guard host")
+          (let* ((n0 (make-full-patch w p t nil))
+                 (r0 (if (fx>= n0 0) (apply-patch h p n0 1) (cons -7 0)))
+                 (trc (if (and (fx>= n0 0) (fx= (car r0) 0)) (c-wrong-thread-tap h 1 1 1 0) -999))
+                 (old-gen (c-host-env-gen h))
+                 (before (c-mock-u32 m 1))
+                 (irc (c-host-inv-env h))
+                 (new-gen (c-host-env-gen h))
+                 (_ep (c-pw-begin w p 65536 nil))
+                 (rs (finish-apply h w p 0 1 2 old-gen))
+                 (err (cond
+                        ((fx< n0 0) "guard patch str alloc")
+                        ((not (fx= (car r0) 0)) "guard patch")
+                        ((not (fx= trc -20)) "wrong-thread guard")
+                        ((not (and (fx= irc 0) (not (fx= new-gen old-gen)))) "invalidate gen")
+                        ((not (and (fx= (car rs) -15) (fx= (c-mock-u32 m 1) before))) "stale gen")
+                        (t ""))))
+            (c-host-destroy h)
+            (xfree w)
+            (xfree p)
+            (if (equal err "")
+              (print "[PASS] owner-thread and measure-environment generation guards")
+              nil)
+            err))))))
+
+;; ---- Test 5: Pass 2 fault rollback and destroy-inside-callback guard ----
+
+;; Verify Pass 2 mutation failure rollback and reentrant destroy-inside-set_frame safety.
+(def- test-faults ((m int)) -> str (!io !ffi)
+  (let ((p (xalloc 65536))
+        (w (xalloc (c-pw-sizeof))))
+    (if (or (= p 0) (= w 0))
+      (progn (xfree w) (xfree p) "fault alloc")
+      (let ((n (make-full-patch w p t nil)))
+        (if (fx< n 0)
+          (progn (xfree w) (xfree p) "fault patch str alloc")
+          (let ((h1 (make-host m)))
+            (if (= h1 0)
+              (progn (xfree w) (xfree p) "fault host1")
+              (let* ((_sf (c-mock-set-fail m 8))
+                     (r1 (apply-patch h1 p n 1))
+                     (e1 (chk (and (fx= (car r1) -101) (not (fx= (cdr r1) 0))
+                                   (fx= (c-mock-u32 m 2) 0))
+                              "Pass 2 rollback"))
+                     (_d1 (c-host-destroy h1))
+                     (err (if (not (equal e1 ""))
+                            e1
+                            (let ((h2 (make-host m)))
+                              (if (= h2 0)
+                                "fault host2"
+                                (progn
+                                  (c-mock-set-reent m h2 t)
+                                  (let ((r2 (apply-patch h2 p n 1)))
+                                    (if (and (fx= (car r2) -101) (fx= (c-mock-u32 m 7) 0))
+                                      ""
+                                      (progn
+                                        (if (not (fx= (c-mock-u32 m 7) 0)) (c-host-destroy h2) nil)
+                                        "deferred destroy")))))))))
+                (xfree w)
+                (xfree p)
+                (if (equal err "")
+                  (print "[PASS] Pass 2 fault rollback and destroy-inside-callback guard")
+                  nil)
+                err))))))))
+
+;; ---- Test 6: sparse IDs, COW rollback, identity reuse, committed callback reads ----
+
+;; Compute sparse node ID matching UINT32_MAX - i * 1048573U.
+(def- sparse-id ((i i64)) -> i64 (fx- 4294967295 (fx* i 1048573)))
+
+;; Pass 2 set_frame observer verifying reentrant host queries see the committed shadow tree.
+(def observe-frame-cb ((ctx int) (id i64) (x i64) (y i64) (w i64) (ht i64)) -> i64 (!io !ffi)
+  (let* ((host (c-mock-reent-host ctx))
+         (ok (and (not (= host 0))
+                  (fx= (c-host-live host) 49)
+                  (fx= (c-host-fseq host) 1)
+                  (fx= (c-host-root host) (sparse-id 0))))
+         (prev (ffi-state-get))
+         (cnt (if (fixnump prev) prev 0)))
+    (if (not ok)
+      (progn
+        (ffi-state-set -1)
+        (print-err "iOS smoke: Pass 2 sees committed shadow")
+        -101)
+      (progn
+        (ffi-state-set (if (fx>= cnt 0) (fx+ cnt 1) -1))
+        (c-mock-orig-frame ctx id x y w ht)))))
+
+;; Create 48 sparse child nodes (1 = TEXT_FIELD, 2..48 = TEXT) under parent.
+(def- emit-sparse-kids ((w int) (parent i64) (i i64)) -> i64 !ffi
+  (if (fx> i 48)
+    0
+    (let ((nid (sparse-id i)))
+      (c-pw-create w nid (if (fx= i 1) 6 4))
+      (c-pw-insert-child w parent nid (fx- i 1))
+      (emit-sparse-kids w parent (fx+ i 1)))))
+
+;; Emit frames on sparse nodes 2..16 before failing duplicate FIELD_ID rollback.
+(def- emit-sparse-frames ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 17)
+    0
+    (progn (c-pw-frame w (sparse-id i) 0 0 100 100) (emit-sparse-frames w (fx+ i 1)))))
+
+;; Verify remaining indexed-delta transitions: child-to-root, Pass 2 reset, barred-until-reset, recovery.
+(def- test-indexed-delta-tail ((m int) (h int) (w int) (p int) (parent i64)) -> str !ffi
+  (c-pw-begin w p 4096 nil)
+  (c-pw-create w (sparse-id 50) 0)
+  (c-pw-insert-child w parent (sparse-id 50) 0)
+  (c-pw-remove-child w parent (sparse-id 50))
+  (c-pw-set-root w (sparse-id 50))
+  (let* ((b1 (c-mock-u32 m 1))
+         (r4 (finish-apply h w p 0 1 3 1))
+         (ok4 (and (fx= (car r4) -1) (fx= (c-mock-u32 m 1) b1) (fx= (cdr r4) 0))))
+    (if (not ok4)
+      "child-to-root"
+      (progn
+        (c-pw-begin w p 4096 nil)
+        (if (not (fx= (pw-set-str! w (sparse-id 48) 100 "ok") 0))
+          "indexed tail str alloc"
+          (progn
+            (c-pw-move-child w parent (sparse-id 48) 0)
+            (c-mock-set-fail m (fx+ b1 2))
+            (let* ((r5 (finish-apply h w p 0 1 3 1))
+                   (ok5 (and (fx= (car r5) -101) (not (fx= (cdr r5) 0))
+                             (fx= (c-mock-u32 m 2) 0) (fx= (c-host-live h) 0)
+                             (fx= (c-host-fseq h) 2)))
+                   (b2 (c-mock-u32 m 1))
+                   (_p6 (c-pw-begin w p 4096 nil))
+                   (r6 (finish-apply h w p 0 1 3 1))
+                   (ok6 (and (fx= (car r6) -1) (fx= (c-mock-u32 m 1) b2)))
+                   (_p7 (progn (c-pw-begin w p 4096 nil) (c-pw-create w parent 0)
+                               (c-pw-set-root w parent)))
+                   (r7 (finish-apply h w p 1 2 1 1)))
+              (cond
+                ((not ok5) "inc Pass 2 reset")
+                ((not ok6) "barred until reset")
+                ((not (and (fx= (car r7) 0) (fx= (c-host-live h) 1))) "recovery")
+                (t "")))))))))
+
+;; Execute indexed-delta patch sequence with live Pass 2 shadow observer callback.
+(def- test-indexed-delta-body ((m int) (h int) (w int) (p int)) -> str !ffi
+  (let ((parent (sparse-id 0))
+        (old-f (sparse-id 1))
+        (new-f (sparse-id 49)))
+    (c-pw-begin w p 4096 nil)
+    (c-pw-create w parent 0)
+    (c-pw-set-root w parent)
+    (emit-sparse-kids w parent 1)
+    (c-pw-set-i32 w old-f 16 12345)
+    (let* ((r1 (finish-apply h w p 1 1 1 1))
+           (before (c-mock-u32 m 1)))
+      (if (not (and (fx= (car r1) 0) (fx= (c-host-live h) 49)))
+        "indexed reset"
+        (progn
+          (c-pw-begin w p 4096 nil)
+          (emit-sparse-frames w 2)
+          (pw-rm-destroy! w parent (sparse-id 17))
+          (c-pw-create w new-f 6)
+          (c-pw-set-i32 w new-f 16 12345)
+          (let ((r2 (finish-apply h w p 0 1 2 1)))
+            (if (not (and (fx= (car r2) -13) (fx= (cdr r2) 0)
+                          (fx= (c-mock-u32 m 1) before) (fx= (c-host-live h) 49)))
+              "dup field rollback"
+              (progn
+                (c-pw-begin w p 4096 nil)
+                (c-pw-create w new-f 6)
+                (c-pw-set-i32 w new-f 16 12345)
+                (c-pw-set-i32 w new-f 13 1)
+                (let* ((e-s1 (pw-set-str! w new-f 100 "first"))
+                       (e-s2 (if (fx= e-s1 0) (pw-set-str! w new-f 100 "final") e-s1)))
+                  (if (not (fx= e-s2 0))
+                    "reuse str alloc"
+                    (progn
+                      (pw-rm-destroy! w parent old-f)
+                      (pw-rm-destroy! w parent (sparse-id 17))
+                      (c-pw-insert-child w parent new-f 0)
+                      (c-pw-frame w (sparse-id 48) 7 9 100 100)
+                      (let* ((r3 (finish-apply h w p 0 1 2 1))
+                             (obs (ffi-state-get))
+                             (obs-n (if (fixnump obs) obs 0))
+                             (fv (c-mock-find m new-f)))
+                        (cond
+                          ((not (and (fx= (car r3) 0) (fx= (cdr r3) 0)
+                                     (fx= (c-host-live h) 48) (= (c-mock-find m old-f) 0)
+                                     (fx>= obs-n 1)))
+                           "reuse+compact")
+                          ((not (and (not (= fv 0)) (view-text-eq? fv "final")
+                                     (fx= (c-view-prop fv 13) 1)
+                                     (fx= (c-mock-u32 m 1) (fx+ before 10))))
+                           "final TEXT/REV")
+                          (t (test-indexed-delta-tail m h w p parent)))))))))))))))
+
+;; Run sparse-ID, COW rollback, identity reuse, and committed-callback observation test.
+(def- test-indexed-delta ((m int)) -> str (!io !ffi)
+  (let ((p (xalloc 4096))
+        (w (xalloc (c-pw-sizeof))))
+    (if (or (= p 0) (= w 0))
+      (progn (xfree w) (xfree p) "indexed alloc")
+      (progn
+        (c-mock-init m)
+        (ffi-state-set 0)
+        (let ((h (c-host-create-frame-cb m
+                   (ffi-callback observe-frame-cb
+                     ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (ht i32)) -> i32))))
+          (if (= h 0)
+            (progn (xfree w) (xfree p) "indexed host")
+            (progn
+              (c-mock-set-reent m h nil)
+              (let* ((e1 (test-indexed-delta-body m h w p))
+                     (obs (ffi-state-get))
+                     (err (if (not (equal e1 ""))
+                            e1
+                            (chk (and (fixnump obs) (fx>= obs 1)) "observe_frame invoked"))))
+                (c-host-destroy h)
+                (xfree w)
+                (xfree p)
+                (if (equal err "")
+                  (print "[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads")
+                  nil)
+                err))))))))
+
+;; ---- Test 7: frame replay and bad UTF-8 prefix rollback ----
+
+;; Emit 48 repeated frame updates on node 2 to populate the frame journal before abort.
+(def- emit-48-frames ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 48)
+    0
+    (progn (c-pw-frame w 2 0 99 4000 640) (emit-48-frames w (fx+ i 1)))))
+
+;; Verify single decode, frame journal publication, bad UTF-8 rollback, and flushed geometry.
+(def- test-frame-replay ((m int)) -> str (!io !ffi)
+  (let ((p (xalloc 2048))
+        (w (xalloc (c-pw-sizeof)))
+        (bad (xalloc 1)))
+    (if (or (= p 0) (= w 0) (= bad 0))
+      (progn (xfree bad) (xfree w) (xfree p) "replay alloc")
+      (let ((h (make-host m)))
+        (if (= h 0)
+          (progn (xfree bad) (xfree w) (xfree p) "replay host")
+          (progn
+            (ffi-write-u8 bad 0 255)
+            (c-pw-begin w p 2048 nil)
+            (c-pw-create w 1 0)
+            (c-pw-set-root w 1)
+            (c-pw-create w 2 4)
+            (c-pw-insert-child w 1 2 0)
+            (c-pw-create w 3 4)
+            (c-pw-insert-child w 1 3 1)
+            (let* ((r1 (finish-apply h w p 1 1 1 1))
+                   (_p2 (progn (c-pw-begin w p 2048 nil)
+                               (c-pw-frame w 2 0 1 4000 640)
+                               (c-pw-frame w 2 0 0 4000 640)))
+                   (r2 (finish-apply h w p 0 1 2 1))
+                   (before (c-mock-u32 m 1))
+                   (_p3 (progn (c-pw-begin w p 2048 nil)
+                               (emit-48-frames w 0)
+                               (c-pw-set-str w 2 100 bad 1)))
+                   (r3 (finish-apply h w p 0 1 3 1))
+                   (ok3 (and (fx= (car r3) -24) (fx= (cdr r3) 0)
+                             (fx= (c-mock-u32 m 1) before) (fx= (c-host-fseq h) 2)))
+                   (_p4 (progn (c-pw-begin w p 2048 nil)
+                               (c-pw-frame w 3 0 640 4000 640)
+                               (c-pw-create w 4 9)
+                               (c-pw-remove-child w 1 2)
+                               (c-pw-remove-child w 1 3)
+                               (c-pw-insert-child w 1 4 0)
+                               (c-pw-insert-child w 4 2 0)
+                               (c-pw-insert-child w 4 3 1)
+                               (c-pw-frame w 4 0 0 4000 1280)
+                               (c-pw-list-win w 4 42 2 0 2 640 1280 0 0 0 0)))
+                   (r4 (finish-apply h w p 0 1 3 1))
+                   (err (cond
+                          ((not (fx= (car r1) 0)) "replay setup")
+                          ((not (and (fx= (car r2) 0) (fx= (cdr r2) 0))) "commit frame run")
+                          ((not ok3) "bad UTF-8 aborts prefix")
+                          ((not (and (fx= (car r4) 0) (fx= (cdr r4) 0))) "lazy-list sees flushed geometry")
+                          (t ""))))
+              (c-host-destroy h)
+              (xfree bad)
+              (xfree w)
+              (xfree p)
+              (if (equal err "")
+                (print "[PASS] single decode, frame journal publication and rollback")
+                nil)
+              err)))))))
+
+;; ---- Test 8: same-patch node incarnations ----
+
+;; Verify text replay preserves same-patch destroy/recreate node incarnations.
+(def- test-text-replay-incarnations ((m int)) -> str (!io !ffi)
+  (let ((p (xalloc 256))
+        (w (xalloc (c-pw-sizeof))))
+    (if (or (= p 0) (= w 0))
+      (progn (xfree w) (xfree p) "incarnation alloc")
+      (let ((h (make-host m)))
+        (if (= h 0)
+          (progn (xfree w) (xfree p) "incarnation host")
+          (progn
+            (c-pw-begin w p 256 nil)
+            (c-pw-create w 1 6)
+            (let ((e-old (pw-set-str! w 1 100 "old")))
+              (c-pw-set-i32 w 1 13 1)
+              (c-pw-destroy w 1)
+              (c-pw-create w 1 6)
+              (c-pw-set-root w 1)
+              (c-pw-set-i32 w 1 16 42)
+              (let ((e-new (if (fx= e-old 0) (pw-set-str! w 1 100 "new") e-old)))
+                (c-pw-set-i32 w 1 13 3)
+                (let* ((r (if (fx= e-new 0) (finish-apply h w p 1 1 1 1) (cons -7 0)))
+                       (fv (c-mock-find m 1))
+                       (err (cond
+                              ((not (fx= e-new 0)) "incarnation str alloc")
+                              ((not (and (fx= (car r) 0) (fx= (c-mock-u32 m 1) 9))) "incarnations")
+                              ((not (and (not (= fv 0)) (view-text-eq? fv "new")
+                                         (fx= (c-view-prop fv 13) 3)))
+                               "new pair")
+                              (t ""))))
+                  (c-host-destroy h)
+                  (xfree w)
+                  (xfree p)
+                  (if (equal err "")
+                    (print "[PASS] text replay preserves same-patch node incarnations")
+                    nil)
+                  err)))))))))
+
+;; ---- Test 9: compact/feed slab tiers, UI_V1 lifecycle, and mock props 30..32 ----
+
+;; Verify mock runtime props 30..32 set/unset bounds without overflowing AmMockView.props[].
+(def- test-mock-props-30-32 ((m int)) -> str !ffi
+  (c-mock-init m)
+  (let* ((bg 287454207)
+         (fg 1146447615)
+         (ok-set (and (fx= (c-ops-create-view m 99 6) 0)
+                      (fx= (c-ops-set-i32 m 99 1 bg) 0)
+                      (fx= (c-ops-set-i32 m 99 2 fg) 0)
+                      (fx= (c-ops-set-i32 m 99 3 320) 0)
+                      (fx= (c-ops-set-i32 m 99 30 4) 0)
+                      (fx= (c-ops-set-i32 m 99 31 4) 0)
+                      (fx= (c-ops-set-i32 m 99 32 1) 0)))
+         (mv (c-mock-find m 99)))
+    (if (not ok-set)
+      "mock props 30..32 set"
+      (chk (and (not (= mv 0))
+                (fx= (c-view-prop mv 30) 4)
+                (fx= (c-view-prop mv 31) 4)
+                (fx= (c-view-prop mv 32) 1)
+                (fx= (c-view-i64 mv 7) bg)
+                (fx= (c-view-i64 mv 8) fg)
+                (fx= (c-view-i64 mv 9) 320)
+                (fx= (c-ops-unset m 99 30) 0)
+                (fx= (c-ops-unset m 99 31) 0)
+                (fx= (c-ops-unset m 99 32) 0)
+                (fx= (c-view-prop mv 30) 0)
+                (fx= (c-view-prop mv 31) 0)
+                (fx= (c-view-prop mv 32) 0)
+                (fx= (c-view-i64 mv 7) bg)
+                (fx= (c-view-i64 mv 9) 320))
+           "mock props 30..32 bounds"))))
+
+;; Verify COMPACT counter tier, FEED pulse tier, and UI_V1 lifecycle tier.
+(def- test-slab-tiers-live ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
+  (let* ((compact (c-slab-preset 0))
+         (feed (c-slab-preset 1))
+         (hc (boot-ambc m counter-path 0 compact)))
+    (if (= hc 0)
+      "compact boot"
+      (let* ((r (c-mock-find m (c-mock-u32 m 0)))
+             (e1 (cond
+                   ((not (and (not (= r 0)) (fx= (c-view-i64 r 1) 1) (fx= (c-view-i64 r 2) 2)))
+                    "compact tree")
+                   (t
+                    (let* ((btn (c-view-child r 1))
+                           (b (c-mock-find m btn)))
+                      (if (or (= b 0)
+                              (not (fx= (c-host-tap hc btn (c-view-i64 b 11) (c-view-i64 b 12) 0) 0)))
+                        "compact tap"
+                        (chk (view-text-eq? (c-mock-find m (c-view-child r 0)) "Count: 1")
+                             "compact text"))))))
+             (_dc (c-host-destroy hc)))
+        (if (not (equal e1 ""))
+          e1
+          (let ((hf (boot-ambc m pulse-path 0 feed)))
+            (if (= hf 0)
+              "feed boot"
+              (let* ((e2 (chk (and (not (fx= (c-mock-u32 m 0) 0))
+                                   (fx= (c-host-lifecycle hf 5 100) -1))
+                              "feed+invalid lifecycle"))
+                     (_df (c-host-destroy hf)))
+                (if (not (equal e2 ""))
+                  e2
+                  (let ((hu (boot-ambc m counter-path 2 compact)))
+                    (if (= hu 0)
+                      "UI_V1 boot"
+                      (let* ((e3 (chk (and (fx= (c-host-lifecycle hu 1 2) 0)
+                                           (fx= (c-host-lifecycle hu 4 3) 0)
+                                           (fx= (c-host-lifecycle hu 5 4) -1))
+                                      "UI_V1 lifecycle"))
+                             (_du (c-host-destroy hu)))
+                        e3))))))))))))
+
+;; Verify invalid slab fail-closed, COMPACT/FEED/UI_V1 tiers, and mock props 30..32.
+(def- test-compact-slab-tiers ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
+  (c-mock-init m)
+  (let* ((ssz (c-slab-sizeof))
+         (bad (xalloc ssz)))
+    (if (= bad 0)
+      "bad slab alloc"
+      (progn
+        (c-memcpy bad (c-slab-preset 0) ssz)
+        (c-slab-set-snap bad 4097)
+        (let* ((h-null (c-host-create-cfg m 0))
+               (h-bad (c-host-create-cfg m bad))
+               (_fb (xfree bad)))
+          (if (or (not (= h-null 0)) (not (= h-bad 0)))
+            (progn
+              (if (not (= h-null 0)) (c-host-destroy h-null) nil)
+              (if (not (= h-bad 0)) (c-host-destroy h-bad) nil)
+              "bad slab")
+            (let* ((e1 (test-slab-tiers-live m counter-path pulse-path))
+                   (err (if (equal e1 "") (test-mock-props-30-32 m) e1)))
+              (if (equal err "")
+                (print "[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + mock props 30..32 + fail-closed")
+                nil)
+              err)))))))
+
+;; Run all 9 iOS smoke suites sequentially, short-circuiting on the first failure.
+(def- run-all-ios-smoke ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
+  (let ((e1 (test-counter m counter-path)))
+    (if (not (equal e1 ""))
+      e1
+      (let ((e2 (test-pulse m pulse-path)))
+        (if (not (equal e2 ""))
+          e2
+          (let ((e3 (test-crafted m)))
+            (if (not (equal e3 ""))
+              e3
+              (let ((e4 (test-env-and-thread-guards m)))
+                (if (not (equal e4 ""))
+                  e4
+                  (let ((e5 (test-faults m)))
+                    (if (not (equal e5 ""))
+                      e5
+                      (let ((e6 (test-indexed-delta m)))
+                        (if (not (equal e6 ""))
+                          e6
+                          (let ((e7 (test-frame-replay m)))
+                            (if (not (equal e7 ""))
+                              e7
+                              (let ((e8 (test-text-replay-incarnations m)))
+                                (if (not (equal e8 ""))
+                                  e8
+                                  (test-compact-slab-tiers m counter-path pulse-path))))))))))))))))))
+
+;; CLI entrypoint: test_ios_smoke COUNTER.ambc PULSE_FEED.ambc.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (let ((args (sys-argv)))
+    (if (not (fx= (len args) 3))
+      (progn (print-err "iOS smoke: usage: test_ios_smoke counter.ambc pulse_feed.ambc") 1)
+      (let ((m (c-mock-alloc)))
+        (if (= m 0)
+          (progn (print-err "iOS smoke: mock alloc") 1)
+          (let ((err (run-all-ios-smoke m (nth 1 args) (nth 2 args))))
+            (c-mock-free m)
+            (if (equal err "")
+              (progn (print "[PASS] full iOS host-adapter smoke suite") 0)
+              (progn (print-err (cat "iOS smoke: " err)) 1))))))))

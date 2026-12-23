@@ -1,0 +1,296 @@
+;;; tests/touch/c11/test_phase1_diff_fuzz_c.aln -- Pure-Alien Phase 1 kernel
+;;; differential test driver (generate 600-case corpus + compare C11 core vs
+;;; Pure-Alien replay byte-for-byte; retires tests/touch/test_phase1_diff_fuzz_c.c).
+
+(import touch_ffi_core :as fc)
+(import phase1_fuzz_gen :as fg)
+
+;; Libc stdio FFI for exact streaming binary corpus and line-by-line comparison.
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
+(extern-c c-fread "fread" ((buf c-ptr) (sz u64) (n u64) (fp c-ptr)) -> u64)
+(extern-c c-fwrite "fwrite" ((buf c-ptr) (sz u64) (n u64) (fp c-ptr)) -> u64)
+(extern-c c-fgetc "fgetc" ((fp c-ptr)) -> i32)
+(extern-c c-ferror "ferror" ((fp c-ptr)) -> i32)
+(extern-c c-fgets "fgets" ((buf c-ptr) (n i32) (fp c-ptr)) -> c-ptr)
+
+;; Generate all frames of case `id` into corpus FILE* out.
+(def- gen-frames-loop ((out int) (w int) (wbuf int) (rng int) (id i64) (frame i64) (nf i64)) -> i64 (!io !ffi)
+  (if (fx>= frame nf)
+    0
+    (progn
+      (fc/wr-u32! w 12 4)
+      (fg/write-case-frame! w rng id frame)
+      (let ((wlen (fc/rd-u32 w 12)))
+        (fc/wr-u32! wbuf 0 (fx- wlen 4))
+        (fc/require! (= (c-fwrite wbuf 1 wlen out) wlen) "fwrite frame"))
+      (gen-frames-loop out w wbuf rng id (fx+ frame 1) nf))))
+
+(def- gen-cases-loop ((out int) (w int) (wbuf int) (rng int) (id i64)) -> i64 (!io !ffi)
+  (if (fx>= id 600)
+    0
+    (progn
+      (fc/rng-rand-u32 rng 1)
+      (gen-frames-loop out w wbuf rng id 0 (fg/frames-in-case id))
+      (gen-cases-loop out w wbuf rng (fx+ id 1)))))
+
+(def- cmd-generate ((path str)) -> i64 (!io !ffi)
+  (let* ((out (c-fopen path "wb"))
+         (_ (fc/require! (not (= out 0)) "fopen generate"))
+         (w (fc/xalloc 16))
+         (wbuf (fc/xalloc 131072))
+         (rng (fc/rng-new 2321340297 1667051007)))
+    (ffi-write-ptr w 0 wbuf) (fc/wr-u32! w 8 131072)
+    (gen-cases-loop out w wbuf rng 0)
+    (fc/require! (fx= (c-fclose out) 0) "fclose generate")
+    (fc/rng-free rng) (fc/xfree wbuf) (fc/xfree w)
+    0))
+
+;; Reader state in g_t_slots: 24=r_p, 25=r_end, 26=view_err.
+(def- r-take ((n i64)) -> int (!io !ffi)
+  (let ((p (fc/c-slot-get-u64 24)) (en (fc/c-slot-get-u64 25)))
+    (fc/require! (<= (+ p n) en) "reader bounds")
+    (fc/c-slot-set-u64 24 (+ p n))
+    p))
+
+(def- r-get () -> i64 (!io !ffi) (fc/rd-i32 (r-take 4) 0))
+
+(def- r-count ((mx i64)) -> i64 (!io !ffi)
+  (let ((n (fc/i32->u32 (r-get))))
+    (fc/require! (fx<= n mx) "reader count")
+    n))
+
+(def- mk-v ((ctx int) (el int) (n i64) (ep int)) -> int (!io !ffi)
+  (if (not (fx= (fc/c-slot-get 26) 0))
+    1
+    (let ((v (fc/c-rt-mk-vec ctx el n ep)))
+      (fc/require! (fx= (fc/rd-i32 ep 0) 0) "mk_vec")
+      v)))
+
+(def- mk-p ((ctx int) (a int) (b int) (ep int)) -> int (!io !ffi)
+  (if (not (fx= (fc/c-slot-get 26) 0))
+    1
+    (let ((v (fc/c-rt-mk-pair ctx a b ep)))
+      (fc/require! (fx= (fc/rd-i32 ep 0) 0) "mk_pair")
+      v)))
+
+(def- read-text ((ctx int) (ep int)) -> int (!io !ffi)
+  (let* ((n (r-count 65535)) (bs (r-take n)))
+    (if (not (fx= (fc/c-slot-get 26) 0))
+      1
+      (let ((v (fc/c-rt-mk-str ctx bs n ep)) (e (fc/rd-i32 ep 0)))
+        (if (not (fx= e 0)) (fc/c-slot-set 26 e) 0)
+        v))))
+
+(def- read-i59-arr! ((dst int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (ffi-write-u64 dst (fx* i 8) (fc/val-from-i59 (r-get))) (read-i59-arr! dst (fx+ i 1) n))))
+
+(def- read-pairs-ii! ((ctx int) (dst int) (ep int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (let* ((id (fc/val-from-i59 (r-get))) (v (fc/val-from-i59 (r-get))))
+      (ffi-write-u64 dst (fx* i 8) (mk-p ctx id v ep))
+      (read-pairs-ii! ctx dst ep (fx+ i 1) n))))
+
+(def- read-pairs-is! ((ctx int) (dst int) (ep int) (i i64) (end i64)) -> i64 (!io !ffi)
+  (if (fx>= i end)
+    0
+    (let* ((id (fc/val-from-i59 (r-get))) (s (read-text ctx ep)))
+      (ffi-write-u64 dst (fx* i 8) (mk-p ctx id s ep))
+      (read-pairs-is! ctx dst ep (fx+ i 1) end))))
+
+(def- read-kids! ((ctx int) (kids int) (ep int) (i i64) (nc i64) (depth i64)) -> i64 (!io !ffi)
+  (if (fx>= i nc)
+    0
+    (progn
+      (ffi-write-u64 kids (fx* i 8) (read-node ctx ep (fx+ depth 1)))
+      (read-kids! ctx kids ep (fx+ i 1) nc depth))))
+
+(def- read-node ((ctx int) (ep int) (depth i64)) -> int (!io !ffi)
+  (progn
+    (fc/require! (fx< depth 256) "depth")
+    (let* ((args (fc/xalloc 56))
+           (vals (fc/xalloc 512))
+           (kids (fc/xalloc 128))
+           (kind (r-get))
+           (key (r-get))
+           (ne
+             (cond
+               ((fx= kind 9) 7)
+               ((fx= kind 8) 2)
+               (t 0))))
+      (ffi-write-u64 args 0 (fc/val-from-i59 kind))
+      (ffi-write-u64 args 8 (fc/val-from-i59 key))
+      (read-i59-arr! vals 0 17)
+      (ffi-write-u64 args 40 (mk-v ctx vals 17 ep))
+      (read-i59-arr! vals 0 ne)
+      (ffi-write-u64 args 48 (if (fx> ne 0) (mk-v ctx vals ne ep) 1))
+      (let* ((ni (r-count 64))
+             (_ (read-pairs-ii! ctx vals ep 0 ni))
+             (ns (r-count (fx- 64 ni)))
+             (_ (read-pairs-is! ctx vals ep ni (fx+ ni ns))))
+        (ffi-write-u64 args 16 (mk-v ctx vals (fx+ ni ns) ep)))
+      (let ((nb (r-count 16)))
+        (read-pairs-ii! ctx vals ep 0 nb)
+        (ffi-write-u64 args 24 (mk-v ctx vals nb ep)))
+      (let ((nc (r-count 16)))
+        (read-kids! ctx kids ep 0 nc depth)
+        (ffi-write-u64 args 32 (mk-v ctx kids nc ep)))
+      (let ((res
+             (if (not (fx= (fc/c-slot-get 26) 0))
+               1
+               (let ((v (fc/c-rt-mk-vnode ctx args 7 ep)) (e (fc/rd-i32 ep 0)))
+                 (if (not (fx= e 0)) (fc/c-slot-set 26 e) 0)
+                 v))))
+        (fc/xfree kids) (fc/xfree vals) (fc/xfree args)
+        res))))
+
+(def- read-screens! ((ctx int) (roots int) (ep int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx> i n)
+    0
+    (let ((s (fc/xalloc 32)))
+      (ffi-write-u64 s 0 (fc/val-from-i59 (r-get)))
+      (ffi-write-u64 s 8 (fc/val-from-i59 (r-get)))
+      (ffi-write-u64 s 16 (read-text ctx ep))
+      (ffi-write-u64 s 24 (read-node ctx ep 0))
+      (ffi-write-u64 roots (fx* i 8) (mk-v ctx s 4 ep))
+      (fc/xfree s)
+      (read-screens! ctx roots ep (fx+ i 1) n))))
+
+;; AOT callbacks: init->nil, update->AM_ERR_INVALID, view->decode corpus frame, row->default BOX.
+(def- cb-init-nil ((ctx int) (out int)) -> i64 !ffi (progn (ffi-write-u64 out 0 1) 0))
+(def- cb-upd-inv ((ctx int) (st int) (ev int) (out int)) -> i64 !ffi -1)
+
+(def- cb-view ((ctx int) (st int) (out int)) -> i64 (!io !ffi)
+  (let ((ep (fc/xalloc 4)) (roots (fc/xalloc 24)))
+    (fc/c-slot-set 26 0)
+    (ffi-write-u64 roots 0 (read-node ctx ep 0))
+    (let ((n (r-count 2)))
+      (read-screens! ctx roots ep 1 n)
+      (fc/require! (= (fc/c-slot-get-u64 24) (fc/c-slot-get-u64 25)) "view exact eof")
+      (ffi-write-u64 out 0 (mk-v ctx roots (fx+ n 1) ep))
+      (let ((ve (fc/c-slot-get 26)))
+        (fc/xfree roots) (fc/xfree ep)
+        ve))))
+
+(def- cb-row ((ctx int) (st int) (lid i64) (idx i64) (out int)) -> i64 (!io !ffi)
+  (let ((ep (fc/xalloc 4)) (sv (fc/xalloc 136)) (args (fc/xalloc 48)))
+    (ffi-write-u64 sv 0 (fc/val-from-i59 -1)) (ffi-write-u64 sv 8 (fc/val-from-i59 -1))
+    (ffi-write-u64 sv 24 (fc/val-from-i59 536870911)) (ffi-write-u64 sv 40 (fc/val-from-i59 536870911))
+    (ffi-write-u64 sv 104 (fc/val-from-i59 -1)) (ffi-write-u64 sv 128 (fc/val-from-i59 255))
+    (let ((stv (fc/c-rt-mk-vec ctx sv 17 ep)))
+      (ffi-write-u64 args 0 (fc/val-from-i59 0)) (ffi-write-u64 args 8 (fc/val-from-i59 0))
+      (ffi-write-u64 args 16 1) (ffi-write-u64 args 24 1) (ffi-write-u64 args 32 1) (ffi-write-u64 args 40 stv)
+      (ffi-write-u64 out 0 (fc/c-rt-mk-vnode ctx args 6 ep))
+      (let ((e (fc/rd-i32 ep 0))) (fc/xfree args) (fc/xfree sv) (fc/xfree ep) e))))
+
+;; Parse leading 3 space-separated signed ints from Alien line `s` -> #(a b c).
+(def- parse-int-at ((s str) (i i64) (n i64) (neg bool) (acc i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons (if neg (fx- 0 acc) acc) i)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-int-at s (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- c 48)))
+        (cons (if neg (fx- 0 acc) acc) i)))))
+
+(def- parse-3-ints ((s str)) -> (vec i64)
+  (let* ((n (len s))
+         (n1 (and (fx> n 0) (fx= (byte s 0) 45)))
+         (p1 (parse-int-at s (if n1 1 0) n n1 0))
+         (i2 (fx+ (cdr p1) 1))
+         (n2 (and (fx< i2 n) (fx= (byte s i2) 45)))
+         (p2 (parse-int-at s (if n2 (fx+ i2 1) i2) n n2 0))
+         (i3 (fx+ (cdr p2) 1))
+         (n3 (and (fx< i3 n) (fx= (byte s i3) 45)))
+         (p3 (parse-int-at s (if n3 (fx+ i3 1) i3) n n3 0)))
+    (vec (car p1) (car p2) (car p3))))
+
+;; Replay all frames of case `id` updating stats buffer [0:total 4:eq_frames 8:eq_cases 12:bad_status].
+(def- cmp-frames-loop ((app int) (corpus int) (alien int) (abuf int) (lcap i64) (hist int)
+                       (patch int) (stats int) (id i64) (frame i64) (nf i64) (used i64) (eq-case bool)) -> bool (!io !ffi)
+  (if (fx>= frame nf)
+    eq-case
+    (let ((rec (fc/ptr-add hist used)))
+      (fc/require! (= (c-fread rec 1 4 corpus) 4) "fread sz")
+      (let ((sz (fc/rd-u32 rec 0)))
+        (fc/require! (and (fx<= sz 131068) (= (c-fread (fc/ptr-add rec 4) 1 sz corpus) sz)) "fread frame")
+        (fc/c-slot-set-u64 24 (fc/ptr-add rec 4))
+        (fc/c-slot-set-u64 25 (fc/ptr-add rec (fx+ 4 sz)))
+        (fc/require! (and (fx= (r-get) id) (fx= (r-get) frame) (fx= (fc/c-am-turn-begin app 0) 0)) "frame hdr")
+        (fc/c-app-set app 9 (r-get)) (fc/c-app-set app 10 (r-get)) (fc/c-app-set app 11 (r-get))
+        (fc/c-app-set app 12 (fx+ frame 1))
+        (let* ((smp (r-get)) (yy (r-get)) (vel (r-get)) (exp (r-get))
+               (_ (if (not (fx= smp 0)) (fc/c-app-stage-scroll app 7 yy vel frame) 0))
+               (rc (fc/run-cell-turn app 1 nil t patch))
+               (ok (fx= rc 2))
+               (st (if ok 0 rc))
+               (hx (if ok (fc/bytes-to-hex (ffi-read-ptr patch 16) (fc/rd-u32 patch 24)) ""))
+               (cline (cat (str id) " " (str frame) " " (str st) " " hx)))
+          (print cline)
+          (if ok (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 patch 0)) 0) "cmp commit") t)
+          (fc/require! (not (= (c-fgets abuf lcap alien) 0)) "fgets alien")
+          (let* ((araw (or (ffi-read-cstr abuf lcap) ""))
+                 (an (len araw))
+                 (_ (fc/require! (and (fx> an 0) (fx= (byte araw (fx- an 1)) 10)) "alien nl"))
+                 (aline (sub araw 0 (fx- an 1)))
+                 (same (equal aline cline))
+                 (a3 (parse-3-ints aline))
+                 (_ (fc/require! (and (fx= (at a3 0) id) (fx= (at a3 1) frame)) "alien id/frame"))
+                 (valid (and (fx= (at a3 2) exp) (fx= st exp))))
+            (fc/wr-u32! stats 0 (fx+ (fc/rd-u32 stats 0) 1))
+            (if same (fc/wr-u32! stats 4 (fx+ (fc/rd-u32 stats 4) 1)) 0)
+            (if (not valid) (fc/wr-u32! stats 12 (fx+ (fc/rd-u32 stats 12) 1)) 0)
+            (if (or (not same) (not valid))
+              (print-err (cat "case=" (str id) " frame=" (str frame) " expected=" (str exp)
+                              "\n  Alien: " aline "\n  C11:   " cline))
+              nil)
+            (cmp-frames-loop app corpus alien abuf lcap hist patch stats id (fx+ frame 1) nf (fx+ used (fx+ 4 sz)) (and eq-case same))))))))
+
+(def- cmp-cases-loop ((corpus int) (alien int) (slab int) (ssz int) (vt int) (abuf int) (lcap i64)
+                      (hist int) (patch int) (stats int) (id i64)) -> i64 (!io !ffi)
+  (if (fx>= id 600)
+    0
+    (let* ((prof (if (fx>= id 520) 2 0))
+           (app (fc/c-am-init-cfg-prof prof 0 slab ssz (fc/c-slab-preset 3))))
+      (fc/require! (and (not (= app 0)) (fx= (fc/c-am-reg-aot app vt) 0)) "cmp init")
+      (let ((eqc (cmp-frames-loop app corpus alien abuf lcap hist patch stats id 0 (fg/frames-in-case id) 0 t)))
+        (if eqc (fc/wr-u32! stats 8 (fx+ (fc/rd-u32 stats 8) 1)) 0)
+        (fc/c-am-destroy app)
+        (cmp-cases-loop corpus alien slab ssz vt abuf lcap hist patch stats (fx+ id 1))))))
+
+(def- cmd-compare ((cpath str) (apath str)) -> i64 (!io !ffi)
+  (let* ((corpus (c-fopen cpath "rb")) (alien (c-fopen apath "r"))
+         (_ (fc/require! (and (not (= corpus 0)) (not (= alien 0))) "fopen compare"))
+         (desc (fc/alloc-u8-list (list 0 0 0))) (vt (fc/xalloc 72))
+         (ssz (fc/c-am-req-bytes)) (lcap (fx+ (fx* 2 4194304) 80))
+         (slab (fc/c-malloc ssz)) (abuf (fc/c-malloc lcap)) (hist (fc/c-malloc (fx* 6 131072)))
+         (patch (fc/xalloc 72)) (stats (fc/xalloc 16)))
+    (fc/require! (and (not (= slab 0)) (not (= abuf 0)) (not (= hist 0))) "cmp alloc")
+    (fc/wr-u32! vt 0 1) (ffi-write-u64 vt 8 (fc/c-am-schema-hash desc 3))
+    (ffi-write-ptr vt 16 desc) (fc/wr-u32! vt 24 3)
+    (ffi-write-ptr vt 32 (ffi-callback cb-init-nil ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback cb-upd-inv ((ctx c-ptr) (st u64) (ev u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback cb-view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 56 (ffi-callback cb-row ((ctx c-ptr) (st u64) (lid i64) (idx i64) (out c-ptr)) -> i32))
+    (cmp-cases-loop corpus alien slab ssz vt abuf lcap hist patch stats 0)
+    (fc/require! (and (fx= (c-fgetc corpus) -1) (fx= (c-ferror corpus) 0)
+                      (fx= (c-fgetc alien) -1) (fx= (c-ferror alien) 0)) "cmp eof")
+    (let* ((tot (fc/rd-u32 stats 0)) (eqf (fc/rd-u32 stats 4))
+           (eqc (fc/rd-u32 stats 8)) (bads (fc/rd-u32 stats 12))
+           (pass (and (fx= eqc 600) (fx= bads 0))))
+      (print-err (cat "[" (if pass "PASS" "FAIL") "] Phase 1 Kernel Differential Fuzzing: "
+                      (str eqc) "/600 cases byte-for-byte identical\n"
+                      (str eqf) "/" (str tot) " frame records identical; "
+                      (str bads) " frames with unexpected status"))
+      (c-fclose alien) (c-fclose corpus)
+      (fc/xfree stats) (fc/xfree patch) (fc/c-free hist) (fc/c-free abuf) (fc/c-free slab)
+      (fc/xfree vt) (fc/xfree desc)
+      (if pass 0 1))))
+
+;; CLI entrypoint: generate CORPUS | compare CORPUS ALIEN_OUTPUT.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (ac (len av)))
+    (cond
+      ((and (fx= ac 3) (equal (nth 1 av) "generate")) (cmd-generate (nth 2 av)))
+      ((and (fx= ac 4) (equal (nth 1 av) "compare")) (cmd-compare (nth 2 av) (nth 3 av)))
+      (t (progn (print-err "usage: test_phase1_diff_fuzz_c generate CORPUS | compare CORPUS ALIEN_OUTPUT") 1)))))

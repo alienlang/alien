@@ -1329,7 +1329,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/touch_kit/run_touch_kit_tests.aln` (AlienTouch Kit opt-in UI & App Services unit, parity, zero-bloat, and Web companion adapter suite)
   - **Parallelism & Tier Knobs:** none
 - **`make test-touch-native-codegen`:**
-  - **Runner / Behavior:** [`tests/touch/test_native_codegen_parity.aln`](../tests/touch/test_native_codegen_parity.aln) (4-engine `ATOB v2` semantic parity across `AMBC v1`, `C11 AOT`, `swiftc` Swift 6, and `kotlinc`/JVM 21 Kotlin, compiled-C constant drift check, multi-unit coexistence, binary `.class` checks, and atomic eject/asset containment security tests)
+  - **Runner / Behavior:** [`tests/touch/aot/test_native_codegen_parity.aln`](../tests/touch/aot/test_native_codegen_parity.aln) (4-engine `ATOB v2` semantic parity across `AMBC v1`, `C11 AOT`, `swiftc` Swift 6, and `kotlinc`/JVM 21 Kotlin, compiled-C constant drift check, multi-unit coexistence, binary `.class` checks, and atomic eject/asset containment security tests)
   - **Parallelism & Tier Knobs:** none
 - **`make bench-media`:**
   - **Runner / Behavior:** [`bench/media/run.aln`](../bench/media/run.aln) (pinned libpng, Wuffs, and libwebp arms against Alien on the 18-row baseline scored set: parity, then rotated pinned rounds into `results.json`; `--oracles` and charts per [`bench/media/README.md`](../bench/media/README.md))

@@ -1351,14 +1351,14 @@
         (if (null (Pre-javac p)) nil
           (list (run-c4-java-run (Pre-javac p) (Pre-java p) out-dir trials)))))))
 
-;; C4 headless Alien test: alien-run --fast tests/touch/test_wave1a_alien.aln.
+;; C4 headless Alien test: alien-run --fast tests/touch/unit/test_wave1a_alien.aln.
 (def- run-c4-alien-fast ((out-dir str) (trials i64)) -> CR (!io !exec)
   (let* ((trs (c4-alien-loop trials nil))
          (ns-list (map-trs trs nil))
          (med (median-i64 ns-list))
          (ok (all-ok? trs t)))
     (make-CR "alien-warm-fast" "headless-test" ok ns-list med 0
-             "alien-run --fast tests/touch/test_wave1a_alien.aln")))
+             "alien-run --fast tests/touch/unit/test_wave1a_alien.aln")))
 
 ;; Alien headless test inner loop: time alien-run --fast per trial.
 (def- c4-alien-loop ((left i64) (acc (list (pair bool i64))))
@@ -1367,7 +1367,7 @@
     (reverse-pairs acc nil)
     (let* ((t0 (sys-time-ns))
            (res (sh/exec-cmd (list "build/alien-run" "--fast" "--lib-dir" "lib"
-                                   "tests/touch/test_wave1a_alien.aln") nil))
+                                   "tests/touch/unit/test_wave1a_alien.aln") nil))
            (t1 (sys-time-ns))
            (ok (= (at res 0) 0))
            (_ (if ok nil (print (cat "[alien-warm-fast] trial failed rc="
