@@ -15,11 +15,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, uint8_t *dur_base, int64_t dur_len,
-                                              int64_t op, int64_t a0, int64_t a1, int64_t *io);
+ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int64_t a0, int64_t a1,
+                                              int64_t *io);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_valid_jstr(const uint8_t *s_base, int64_t s_len, int64_t mode);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c, int64_t d);
-ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_claim_owner(uint64_t *tl, uint64_t *last);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,
                                                 int64_t *io);
 ADM_JNI_LEAF_HIDDEN int64_t adm_jni_s_open_pre(int64_t mode, int64_t out_len, int64_t mmap, int64_t verify,
