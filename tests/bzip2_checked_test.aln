@@ -80,10 +80,12 @@
 
 ;; Write `k` MSB-first bits of `v` starting at bit `bp` into `!u8-vec`.
 (def- put-bits-loop ((buf !u8-vec) (bp i64) (v i64) (k i64)) -> !u8-vec
-  (if (fx<= k 0)
+  (if (or (fx<= k 0) (fx>= (fxshr bp 3) (u8-vec-len buf)))
     buf
-    (let ((bit (fxand (fxshr v (fx- k 1)) 1)))
-      (put-bits-loop (set-bit buf bp bit) (fx+ bp 1) v (fx- k 1)))))
+    (let* ((k1 (fx- k 1)) (bi (fxshr bp 3)) (mask (fxshl 1 (fx- 7 (fxand bp 7))))
+           (cur (u8-vec-ref buf bi))
+           (nxt (if (fx= (fxand (fxshr v k1) 1) 0) (fxand cur (fxxor mask 255)) (fxor cur mask))))
+      (put-bits-loop (u8-vec-set buf bi nxt) (fx+ bp 1) v k1))))
 
 ;; Build a synthetic deterministic byte payload of length `n`.
 (def- make-payload-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf

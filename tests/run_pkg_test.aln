@@ -1478,13 +1478,26 @@
       ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
 
-;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, bzip2_checked, and xz_checked.
+;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, WASI, opt-notes, and checked codecs.
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/stdlib/codec/bzip2_xz_test.aln")
-         (edge "tests/stdlib/codec/bzip2_xz_edge_test.aln"))
+         (regress "tests/stdlib/codec/bzip2_xz_regress_test.aln")
+         (edge "tests/stdlib/codec/bzip2_xz_edge_test.aln")
+         (wsrc (sh/path-join tmp-dir "bzip2_xz_wasi.aln"))
+         (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir suite)) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (wrsrc (sh/path-join tmp-dir "bzip2_xz_regress_wasi.aln"))
+         (_wr (write-file wrsrc (cat (s/replace-all (read-file (sh/path-join repo-dir regress)) "(def main () -> str"
+                                       "(def wasm-test-main () -> str")
+                                  "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
     (->> tally
       (run-modes repo-dir alien "bzip2/lzma/xz strict pure" suite pure "BZIP2_XZ_PURE_OK" (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "bzip2_xz" suite (list "main") "BZIP2_XZ_PURE_OK")
+      (run-wasm32-compact-marker repo-dir alien tmp-dir "bzip2_xz" wsrc (list "--strict-types" "--caps" "io" "--verify-ir") "BZIP2_XZ_PURE_OK")
+      (run-modes repo-dir alien "bzip2/lzma/xz regressions & golden wire pins" regress pure "BZIP2_XZ_REGRESS_OK" (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "bzip2_xz_regress" regress (list "main") "BZIP2_XZ_REGRESS_OK")
+      (run-wasm32-compact-marker repo-dir alien tmp-dir "bzip2_xz_regress" wrsrc (list "--strict-types" "--caps" "io" "--verify-ir") "BZIP2_XZ_REGRESS_OK")
       (run-modes repo-dir alien "bzip2/lzma/xz 60k malformed or truncated inputs" edge pure
         "BZIP2_XZ_EDGE_OK 60000 mutations, zero raises" (list 'o2 'o2gc))
       (run-peak-live-cases repo-dir alien tmp-dir "lzma empty range model allocation" edge pure
@@ -1494,6 +1507,9 @@
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK")
+      (run-opt-fallback-dual repo-dir alien "compress.bzip2" "lib/compress/bzip2.aln")
+      (run-opt-fallback-dual repo-dir alien "compress.bzip2_decode" "lib/compress/bzip2_decode.aln")
+      (run-opt-fallback-dual repo-dir alien "compress.xz_wire" "lib/compress/xz_wire.aln")
       (run-opt-fallback-dual repo-dir alien "compress.lzma" "lib/compress/lzma.aln")
       (run-named-checked-codec repo-dir alien tmp-dir "bzip2_checked")
       (run-named-checked-codec repo-dir alien tmp-dir "xz_checked"))))
