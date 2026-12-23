@@ -378,11 +378,8 @@ public final class AlienPulseFeedActivity extends Activity {
      * while timing each turn synchronously and emitting honest multi-run JSON stats.
      */
     private void startScrollBenchmark() {
-        final int totalFrames = BENCH_RUNS * BENCH_FRAMES;
-        final long[] allSamplesNs = new long[totalFrames];
-        final double[] runP50Us = new double[BENCH_RUNS];
-        final long[] totalNsBox = new long[1];
-        final int[] globalIdxBox = new int[1];
+        final long[] allSamplesNs = new long[BENCH_RUNS * BENCH_FRAMES];
+        final long[] runP50Ns = new long[BENCH_RUNS];
 
         Runnable warmupStep = new Runnable() {
             @Override
@@ -416,8 +413,7 @@ public final class AlienPulseFeedActivity extends Activity {
                     backend.syncScrollViewPosition(listNodeId, y);
                 }
 
-                scheduleBenchRun(0, listNodeId, listVpHQ4, maxScroll,
-                    allSamplesNs, runP50Us, totalNsBox, globalIdxBox);
+                scheduleBenchRun(0, listNodeId, listVpHQ4, maxScroll, allSamplesNs, runP50Ns);
             }
         };
         activeBenchStep = warmupStep;
@@ -425,9 +421,7 @@ public final class AlienPulseFeedActivity extends Activity {
     }
 
     private void scheduleBenchRun(final int run, final long listNodeId, final int listVpHQ4,
-                                  final long maxScroll, final long[] allSamplesNs,
-                                  final double[] runP50Us, final long[] totalNsBox,
-                                  final int[] globalIdxBox) {
+                                  final long maxScroll, final long[] allSamplesNs, final long[] runP50Ns) {
         Runnable runStep = new Runnable() {
             @Override
             public void run() {
@@ -459,17 +453,17 @@ public final class AlienPulseFeedActivity extends Activity {
                         return;
                     }
                     runSamplesNs[i] = dt;
-                    allSamplesNs[globalIdxBox[0]++] = dt;
-                    totalNsBox[0] += dt;
+                    allSamplesNs[run * BENCH_FRAMES + i] = dt;
                 }
-                Arrays.sort(runSamplesNs);
-                runP50Us[run] = runSamplesNs[(BENCH_FRAMES * 50) / 100] / 1000.0;
+                /* In-place heapsort + nearest-rank percentiles run in Typed Alien-S (am_sdk_s_bench_stats). */
+                long[] stats = new long[6];
+                TextMeasureCache.benchStats(runSamplesNs, BENCH_FRAMES, stats);
+                runP50Ns[run] = stats[0];
 
                 if (run + 1 < BENCH_RUNS) {
-                    scheduleBenchRun(run + 1, listNodeId, listVpHQ4, maxScroll,
-                        allSamplesNs, runP50Us, totalNsBox, globalIdxBox);
+                    scheduleBenchRun(run + 1, listNodeId, listVpHQ4, maxScroll, allSamplesNs, runP50Ns);
                 } else {
-                    emitBenchReport(allSamplesNs, runP50Us, totalNsBox[0]);
+                    emitBenchReport(allSamplesNs, runP50Ns);
                 }
             }
         };
@@ -477,20 +471,13 @@ public final class AlienPulseFeedActivity extends Activity {
         rootContainer.post(runStep);
     }
 
-    private void emitBenchReport(long[] allSamplesNs, double[] runP50Us, long totalNs) {
+    /** Stats words (ns): [0..5] = p50, p95, p99, min, max, sum over all frames / per-run p50 medians. */
+    private void emitBenchReport(long[] allSamplesNs, long[] runP50Ns) {
         int totalFrames = BENCH_RUNS * BENCH_FRAMES;
-        Arrays.sort(allSamplesNs);
-        Arrays.sort(runP50Us);
-        double p50Us = allSamplesNs[(totalFrames * 50) / 100] / 1000.0;
-        double p95Us = allSamplesNs[(totalFrames * 95) / 100] / 1000.0;
-        double p99Us = allSamplesNs[(totalFrames * 99) / 100] / 1000.0;
-        double meanUs = (totalNs / (double) totalFrames) / 1000.0;
-        double minUs = allSamplesNs[0] / 1000.0;
-        double maxUs = allSamplesNs[totalFrames - 1] / 1000.0;
-        double runP50MedianUs = runP50Us[BENCH_RUNS / 2];
-        double runP50MinUs = runP50Us[0];
-        double runP50MaxUs = runP50Us[BENCH_RUNS - 1];
-
+        long[] a = new long[6];
+        long[] r = new long[6];
+        TextMeasureCache.benchStats(allSamplesNs, totalFrames, a);
+        TextMeasureCache.benchStats(runP50Ns, BENCH_RUNS, r);
         String json = String.format(
             Locale.US,
             "{\"bench\":\"%s\",\"workload\":\"pulse_feed_10k_scroll\",\"mode\":\"%s\","
@@ -499,8 +486,9 @@ public final class AlienPulseFeedActivity extends Activity {
                 + "\"run_p50_median_us\":%.2f,\"run_p50_min_us\":%.2f,\"run_p50_max_us\":%.2f,"
                 + "\"mean_us\":%.2f,\"min_us\":%.2f,\"max_us\":%.2f}",
             BENCH_LABEL, modeName, BENCH_WARMUP, BENCH_RUNS, BENCH_FRAMES, totalFrames,
-            backend.getMountedViewCount(), p50Us, p95Us, p99Us,
-            runP50MedianUs, runP50MinUs, runP50MaxUs, meanUs, minUs, maxUs);
+            backend.getMountedViewCount(), a[0] / 1000.0, a[1] / 1000.0, a[2] / 1000.0,
+            r[0] / 1000.0, r[3] / 1000.0, r[4] / 1000.0, (a[5] / (double) totalFrames) / 1000.0,
+            a[3] / 1000.0, a[4] / 1000.0);
         Log.i(BENCH_TAG, json);
     }
 

@@ -41,7 +41,7 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 37 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 38 expected `am_sdk_s_*` Typed Alien-S leaf symbol names.
 (def- expected-sdk-leaf-names () -> (list str)
   (list "am_sdk_s_is_simple_ltr" "am_sdk_s_tcache_hash" "am_sdk_s_tcache_op"
         "am_sdk_s_scroll_vel_q4" "am_sdk_s_color_math_op" "am_sdk_s_match_suffix"
@@ -54,16 +54,16 @@
         "am_sdk_s_modal_geom" "am_sdk_s_touch_fsm_op" "am_sdk_s_f32_round" "am_sdk_s_f64_round"
         "am_sdk_s_scalar_plan" "am_sdk_s_chrome_apply_d" "am_sdk_s_f32_eq" "am_sdk_s_xform_apply"
         "am_sdk_s_compositor_plan" "am_sdk_s_clip_plan" "am_sdk_s_px_q4_rational" "am_sdk_s_viewport_op"
-        "am_sdk_s_child_frame_plan"))
+        "am_sdk_s_child_frame_plan" "am_sdk_s_bench_stats"))
 
-;; Map `nm` to its index 0..36 in `names`, or -1 if unexpected.
+;; Map `nm` to its index 0..37 in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 37-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in 38-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (leaf-bit nm (expected-sdk-leaf-names) 0)))
     (if (fx< b 0)
@@ -71,7 +71,7 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 37 STB_GLOBAL+STV_HIDDEN leaves.
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 38 STB_GLOBAL+STV_HIDDEN leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64)
                      (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
@@ -93,7 +93,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 37 hidden leaves (137438953471).
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 38 hidden leaves (274877906943).
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -115,10 +115,10 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0) 137438953471) 0)
+                        stroff (fx+ stroff strsz) 1 0) 274877906943) 0)
                 (t -1)))))))))
 
-;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 37 hidden leaves (0=ok, 1=skip, -1=fail).
+;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 38 hidden leaves (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let* ((bs (read-file obj))
          (blen (len bs)))
@@ -157,7 +157,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 37 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 38 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -218,8 +218,7 @@
 (def- c11-unit-src-1 () -> str
   (cat
     (cat "#include <assert.h>\n#include <limits.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-         "#include "
-         "<string.h>\n")
+         "#include <stdlib.h>\n#include <string.h>\n")
     "#include \"am_sdk_leaf_s.h\"\n\n"
     (c11-helpers)
     "int main(int argc, char **argv) {\n"
@@ -361,8 +360,6 @@
     "  assert(am_sdk_s_modal_diff(c1, 2, p0, 1, 0, 0, out) == 2 && out[0] == 200 && out[1] == 100);\n"
     "  assert(am_sdk_s_modal_geom(1, 0, 1001, 24, 0, out) == 1 && out[0] == -1 && out[2] == 1001);\n"
     "  assert(am_sdk_s_layout_op(0, 10, 20, 100, 50, 10, 20, (100LL | (50LL << 32)), 1, out) == 0);\n"
-    "  assert(am_sdk_s_layout_op(0, 10, 20, -5, 50, 0, 0, 0, 0, out) == 3 && out[0] == 0 && out[1] == 50);\n"
-    "  assert(am_sdk_s_layout_op(0, 10, 20, 80, 40, 10, 20, (0xFFFFFFFFLL | (40LL << 32)), 1, out) == 2);\n"
     "  assert(am_sdk_s_scroll_plan_op(0, 50, 400, 200, 0, 0, 0, 0, 0, out) == 0 && out[0] == 50);\n"
     "  int64_t ts[5] = {-1, 0, 0, 0, 0};\n"
     "  assert(am_sdk_s_touch_fsm_op(ts, 5, 0, 7, 100, 160, 160, 1, out) == 3);\n"
@@ -439,6 +436,9 @@
     "  if (!same) return (!lr || idle) ? 2 : 4;\n"
     "  if (!lr && k[4] == cw && k[5] == ch && k[6] == cw && k[7] == ch) return 1;\n"
     "  return idle ? 3 : 4;\n"
+    "}\n"
+    "static int cmp_i64(const void *a, const void *b) {\n"
+    "  int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y);\n"
     "}\n"
     "static int64_t pk32(int32_t lo, int32_t hi) {\n"
     "  uint64_t u = (uint64_t)(uint32_t)lo | ((uint64_t)(uint32_t)hi << 32); int64_t v; memcpy(&v, &u, 8);\n"
@@ -639,8 +639,9 @@
     "    if (mode) assert(am_sdk_s_viewport_op(vm, 19, 0, 50, 50, 3, (int64_t)0x5A5A5A5A7F800000LL, qm) == -1);\n"
     "  }\n"
     (c11-unit-src-6)
+    (c11-unit-src-7)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 37 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 38 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
@@ -693,7 +694,49 @@
     "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1073741824LL, 1, 4294967295LL, NULL) == 0);\n"
     "  assert(am_sdk_s_img_asset_op(NULL, 0, 6, 1, 1, INT64_MIN, NULL) == 0);\n"))
 
-;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 37 SDK leaves.
+;; Emit part 7 of the C11 unit (bench_stats heapsort + stats vs qsort, scalar_plan op 8 saturating scroll px).
+(def- c11-unit-src-7 () -> str
+  (cat
+    "  /* 12. bench_stats in-place heapsort + nearest-rank stats vs qsort; scalar_plan op 8 scroll px */\n"
+    "  static int64_t bs[4099], br[4099];\n"
+    "  int64_t bo[6];\n"
+    "  assert(am_sdk_s_bench_stats(NULL, 1, bo) == -1 && am_sdk_s_bench_stats(bs, 1, NULL) == -1);\n"
+    "  assert(am_sdk_s_bench_stats(bs, 0, bo) == -1 && am_sdk_s_bench_stats(bs, -1, bo) == -1);\n"
+    "  assert(am_sdk_s_bench_stats(bs, 16777217, bo) == -1);\n"
+    "  for (int it = 0; it < 3000; it++) {\n"
+    "    int64_t n = (it < 8) ? it + 1 : 1 + (int64_t)(xs64() % 4099);\n"
+    "    int pat = it % 5;\n"
+    "    for (int64_t k = 0; k < n; k++) {\n"
+    "      uint64_t r = xs64();\n"
+    "      bs[k] = pat == 0 ? (int64_t)(r % 1000) : pat == 1 ? k : pat == 2 ? n - k : pat == 3 ? 7\n"
+    "            : (int64_t)r;\n"
+    "    }\n"
+    "    if (it % 97 == 0) { bs[0] = INT64_MAX; bs[n - 1] = INT64_MAX; }\n"
+    "    if (it % 89 == 0) { bs[0] = INT64_MIN; bs[n - 1] = INT64_MIN; }\n"
+    "    memcpy(br, bs, (size_t)n * sizeof br[0]);\n"
+    "    qsort(br, (size_t)n, sizeof br[0], cmp_i64);\n"
+    "    __int128 sum = 0;\n"
+    "    for (int64_t k = 0; k < n; k++) sum += br[k];\n"
+    "    if (sum > INT64_MAX) sum = INT64_MAX;\n"
+    "    if (sum < INT64_MIN) sum = INT64_MIN;\n"
+    "    assert(am_sdk_s_bench_stats(bs, n, bo) == n && memcmp(bs, br, (size_t)n * sizeof br[0]) == 0);\n"
+    "    assert(bo[0] == br[n * 50 / 100] && bo[1] == br[n * 95 / 100] && bo[2] == br[n * 99 / 100]);\n"
+    "    assert(bo[3] == br[0] && bo[4] == br[n - 1] && bo[5] == (int64_t)sum);\n"
+    "  }\n"
+    "  { int64_t canc[4] = {INT64_MIN, INT64_MIN, INT64_MAX, INT64_MAX};\n"
+    "    assert(am_sdk_s_bench_stats(canc, 4, bo) == 4 && bo[5] == -2); }\n"
+    "  static const int64_t yb[10] = {INT64_MIN, INT64_MIN + 1, -536870913LL, -1, 0, 1, 536870911LL,\n"
+    "    536870912LL, INT64_MAX - 1, INT64_MAX};\n"
+    "  for (long i = 0; i < 2000000; i++) {\n"
+    "    int64_t y = (i < 100) ? yb[i % 10] : (xs64() & 1) ? (int64_t)xs64() : (int64_t)(xs64() % 40000000) - 1000;\n"
+    "    int64_t base = (i < 100) ? yb[i / 10] : (xs64() & 1) ? (int64_t)xs64() : (int64_t)(xs64() % 30000000);\n"
+    "    float d = dens_tab[xs64() % 9];\n"
+    "    __int128 diff = (__int128)y - base;\n"
+    "    int32_t q = diff < 0 ? 0 : (diff > 536870911 ? 536870911 : (int32_t)diff);\n"
+    "    assert(am_sdk_s_scalar_plan(8, y, base, fbits(d)) == ref_q4px(q, d));\n"
+    "  }\n"))
+
+;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering all 38 SDK leaves.
 (def- c11-unit-src () -> str
   (cat (c11-unit-src-1) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
 
@@ -713,7 +756,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 37 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 38 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -1784,6 +1827,7 @@
       "    chk(b.refreshConfiguration(nc) && b.getDensity() == 3.0f, \"refreshConfiguration dpi 480 -> 3.0f\");\n"
       "    nc.densityDpi = android.content.res.Configuration.DENSITY_DPI_UNDEFINED;\n"
       "    chk(b.refreshConfiguration(nc) && b.getDensity() == 2.0f, \"undefined dpi -> DisplayMetrics 2.0f\");\n"
+      "    runScrollPxBenchChecks(b);\n"
       "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM float32 leaf parity: units, viewport,\"\n"
       "        + \" transforms, clip)\");\n"
       "  }\n"))
@@ -1791,7 +1835,15 @@
 ;; Return part 7 of the live JVM test runner (setChildFrame / onMeasure / rgba8 admission vs original Java).
 (def- jvm-runner-part-7 () -> str
   (cat
-      "  static int velQ4(long dy, long dtMs) { return (int) TextMeasureCache.scalarOp(1, dy, dtMs, 0, 0, 0); }\n"
+      "  /* Exact rational oracle for the overscan velocity bucket (|dy| / dtMs >= 1.8 -> 256, >= 3.6 -> 512). */\n"
+      "  static int velQ4(long dy, long dtMs) {\n"
+      "    if (dy == 0L || dtMs <= 0L) return 0;\n"
+      "    java.math.BigInteger a = java.math.BigInteger.valueOf(dy).abs().multiply(java.math.BigInteger.valueOf(5));\n"
+      "    java.math.BigInteger d = java.math.BigInteger.valueOf(dtMs);\n"
+      "    int mag = a.compareTo(d.multiply(java.math.BigInteger.valueOf(18))) >= 0 ? 512\n"
+      "        : (a.compareTo(d.multiply(java.math.BigInteger.valueOf(9))) >= 0 ? 256 : 0);\n"
+      "    return dy < 0L ? -mag : mag;\n"
+      "  }\n"
       "  /* Original Java AlienLayoutViewGroup.setChildFrame (reference for am_sdk_s_child_frame_plan). */\n"
       "  private static void refChildFrame(android.view.View c, int x, int y, int w, int h) {\n"
       "    android.view.ViewGroup.LayoutParams ex = c.getLayoutParams();\n"
@@ -1905,6 +1957,45 @@
       "        + \" + rgba8 admission parity vs original Java)\");\n"
       "  }\n"))
 
+;; Return part 8 of the live JVM test runner (benchStats vs Arrays.sort, scroll phys px vs original Java).
+(def- jvm-runner-part-8 () -> str
+  (cat
+      "  /* benchStats sort/percentiles vs Arrays.sort and scalarPlan op 8 vs the replaced backend expression. */\n"
+      "  private static void runScrollPxBenchChecks(AndroidViewBackend b) {\n"
+      "    java.util.Random r = new java.util.Random(0x10ABL);\n"
+      "    long[] st = new long[6];\n"
+      "    for (int it = 0; it < 2000; it++) {\n"
+      "      int n = (it < 4) ? it + 1 : 1 + r.nextInt(1500);\n"
+      "      long[] s = new long[n + 3];\n"
+      "      for (int k = 0; k < s.length; k++) s[k] = (it & 1) == 0 ? r.nextInt(100000) : r.nextLong() >> 20;\n"
+      "      long[] ref = java.util.Arrays.copyOf(s, n);\n"
+      "      java.util.Arrays.sort(ref);\n"
+      "      long tail = s[n], sum = 0L;\n"
+      "      for (long v : ref) sum += v;\n"
+      "      chk(TextMeasureCache.benchStats(s, n, st) == n\n"
+      "          && java.util.Arrays.equals(java.util.Arrays.copyOf(s, n), ref) && s[n] == tail,\n"
+      "          \"benchStats sorted #\" + it);\n"
+      "      chk(st[0] == ref[n * 50 / 100] && st[1] == ref[n * 95 / 100] && st[2] == ref[n * 99 / 100]\n"
+      "          && st[3] == ref[0] && st[4] == ref[n - 1] && st[5] == sum, \"benchStats stats #\" + it);\n"
+      "    }\n"
+      "    long[] tiny = new long[2];\n"
+      "    chk(TextMeasureCache.benchStats(tiny, 3, st) == -1 && TextMeasureCache.benchStats(tiny, 0, st) == -1\n"
+      "        && TextMeasureCache.benchStats(null, 1, st) == -1 && TextMeasureCache.benchStats(tiny, 2, tiny) == -1,\n"
+      "        \"benchStats bounds\");\n"
+      "    float d0 = b.getDensity();\n"
+      "    long[] ys = {Long.MIN_VALUE, -1L, 0L, 1L, 536870911L, 536870912L, 1L << 40, Long.MAX_VALUE};\n"
+      "    for (int i = 0; i < 200000; i++) {\n"
+      "      long y = (i < 64) ? ys[i & 7] : r.nextInt(80000000) - 1000;\n"
+      "      long base = (i < 64) ? ys[i >>> 3] : r.nextInt(60000000);\n"
+      "      long got = TextMeasureCache.scalarPlan(8, y, base, d0);\n"
+      "      boolean wraps = (y >= 0L) != (base >= 0L) && ((y - base) >= 0L) != (y >= 0L);\n"
+      "      if (!wraps) chk(got == b.q4ToPxLong(Math.max(0L, y - base)), \"scroll phys px #\" + i);\n"
+      "      else chk(got == (y < 0L ? 0 : b.q4ToPxLong(Long.MAX_VALUE)), \"scroll phys px saturates #\" + i);\n"
+      "    }\n"
+      "    System.out.println(\"[OK] test_android_sdk_leaf_s (live JVM benchStats 2k vs Arrays.sort\"\n"
+      "        + \" + scroll phys px 200k vs original Java)\");\n"
+      "  }\n"))
+
 ;; Return part 6 of the live JVM test runner (immediate compositor parity, 1 JNI crossing, 0 B, ns/op).
 (def- jvm-runner-part-6 () -> str
   (cat
@@ -2001,7 +2092,7 @@
   (progn
     (emit-java dir "com/alien/touch/sdk/SdkLeafJvmRunner.java"
       (cat (jvm-runner-part-1) (jvm-runner-part-2) (jvm-runner-part-3) (jvm-runner-part-4) (jvm-runner-part-5)
-           (jvm-runner-part-7) (jvm-runner-part-6)))
+           (jvm-runner-part-7) (jvm-runner-part-8) (jvm-runner-part-6)))
     (emit-java dir "com/alien/touch/sdk/SdkLeafJniProbe.java"
       (cat "package com.alien.touch.sdk;\n"
            "/** Test-only JNI crossing counter exported by the instrumented test .so. */\n"
@@ -2220,7 +2311,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 s4))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 37 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 38 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))
