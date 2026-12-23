@@ -23,17 +23,11 @@ public final class AlienAccessibility {
         }
     }
 
+    /** PROP_A11Y_ROLE grammar (am_and_s_role, nativeLeafUri mode 7): null for an unknown role. */
     public static Role parseRole(String role) {
         if (role == null || role.isEmpty()) return Role.NATURAL;
-        switch (role) {
-            case "button": return Role.BUTTON;
-            case "image":  return Role.IMAGE;
-            case "header": return Role.HEADER;
-            case "link":   return Role.LINK;
-            case "text":   return Role.TEXT;
-            case "progress": case "progressbar": return Role.PROGRESS;
-            default:       return null;
-        }
+        int r = (int) AlienJniBridge.leafUri(role, 7);
+        return (r > 0 && r <= ROLES.length) ? ROLES[r - 1] : null;
     }
 
     public static boolean isValidTraitMask(int mask) { return (mask & ~A11Y_TRAIT_VALID_MASK) == 0; }

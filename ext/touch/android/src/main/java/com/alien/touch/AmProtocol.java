@@ -382,16 +382,12 @@ public final class AmProtocol {
             || kind == VIEW_ZSTACK || kind == VIEW_SCROLL_VIEW || kind == VIEW_LAZY_LIST;
     }
 
-    /** Strict ASCII identifier validator ([a-z0-9._-]+, 1..maxLen) matching C11 am_ascii_id_valid. */
+    /** Strict ASCII identifier [a-z0-9._-]{1,maxLen} (C11 am_ascii_id_valid; am_and_s_ascii_id via mode 8). */
     public static boolean isValidAsciiId(String s, int maxLen) {
-        if (s == null || maxLen <= 0) return false;
-        int n = s.length();
-        if (n == 0 || n > maxLen) return false;
-        for (int i = 0; i < n; i++) {
-            char c = s.charAt(i);
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
-                return false;
-            }
+        if (s == null || maxLen <= 0 || s.length() > maxLen || s.isEmpty()) return false;
+        for (int o = 0, n = s.length(); o < n; o += 2048) {
+            int e = Math.min(n, o + 2048);
+            if (AlienJniBridge.leafUri(o == 0 && e == n ? s : s.substring(o, e), 8) != 1L) return false;
         }
         return true;
     }
