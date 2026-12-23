@@ -29,6 +29,7 @@
 ;; True iff filename is a runnable AlienDB test suite (excluding this runner).
 (def- runnable-db-test-p ((name str) (filt str)) -> bool
   (and (s/ends-with name ".aln")
+       (not (s/ends-with name "_helpers.aln"))
        (not (equal name "run_all_db_tests.aln"))
        (or (equal filt "") (s/contains name filt))))
 

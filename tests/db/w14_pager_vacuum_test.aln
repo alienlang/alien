@@ -17,17 +17,10 @@
 (import db.pager_vacuum :as pv)
 (import db.pager_inline :as il)
 (import db.types :as dbt)
+(import pager_helpers :only (chk-failure scratch))
 
-;; Print a failure line for name when ok is false; returns ok.
-(def- chk ((name str) (ok bool)) -> bool !io
-  (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
-
-;; Create a unique mktemp -d scratch directory, or "" on failure.
-(def- scratch () -> str !exec
-  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_w14v.XXXXXXXX") ""))
-         (raw (nth 1 mk))
-         (n (len raw)))
-    (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+;; Log only failed checks in this suite.
+(def- chk ((name str) (ok bool)) -> bool !io (chk-failure name ok))
 
 ;; Size of path in bytes, or -1 when it is missing.
 (def- fsize ((path str)) -> i64 (!fs-ro)
@@ -650,7 +643,7 @@
 
 ;; Every case of the test (the parent process).
 (def- run-all () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((dir (scratch))
+  (let* ((dir (scratch "/tmp/aliendb_w14v.XXXXXXXX"))
          (ok (if (fx= (len dir) 0)
                (chk "mktemp" nil)
                (let* ((a (and (codec-case) (main-case dir)))

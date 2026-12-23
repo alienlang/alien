@@ -12,23 +12,10 @@
 (import db.jsonb :as jb)
 (import db.types :as dbt)
 (import result :as res)
+(import pager_helpers :only (chk-failure rnd scratch))
 
-;; Print a failure line for name when ok is false; returns ok.
-(def- chk ((name str) (ok bool)) -> bool !io
-  (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
-
-;; The i-th pseudo-random number in 0..n-1 (LCG with xorshift mixing).
-(def- rnd ((i i64) (n i64)) -> i64
-  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
-         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
-    (fxmod (fxxor h2 (fxshr h2 13)) n)))
-
-;; Create a unique mktemp -d scratch directory, or "" on failure.
-(def- scratch () -> str !exec
-  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_w12.XXXXXXXX") ""))
-         (raw (nth 1 mk))
-         (n (len raw)))
-    (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+;; Log only failed checks in this suite.
+(def- chk ((name str) (ok bool)) -> bool !io (chk-failure name ok))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Inline codec
@@ -512,7 +499,7 @@
            (il/inl-head-ok-p h-base-edge)))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (scratch))
+  (let* ((root (scratch "/tmp/aliendb_w12.XXXXXXXX"))
          (tr (if (fx= (len root) 0)
                (vec 'ok (chk "mktemp" nil))
                (xa-try

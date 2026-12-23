@@ -1,0 +1,79 @@
+;;; Shared process and result handling for the constant-time audit suites.
+
+(module ct_audit_common
+  (export str-has cwd-abs reg-file-p exe-p in-temp-dir run cli-chk chk sum-groups
+          make-CommandCheck run-command-checks)
+
+  ;; A command assertion checks both exit status and its required diagnostic, if any.
+  (struct CommandCheck (args (list str)) (exit-code (? i64)) (needle (? str)) (label str))
+
+  ;; Match a diagnostic without interpreting it as a pattern.
+  (def str-has ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; Resolve suite-relative paths from the actual working directory.
+  (def cwd-abs () -> (? str) !fs-ro
+    (let ((out (sys-getcwd)))
+      (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47)) out nil)))
+
+  ;; Require a regular file for a repository-root sentinel.
+  (def reg-file-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
+
+  ;; Require a non-directory with an execute bit for a tool preflight.
+  (def exe-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+  ;; Isolate generated fixtures and remove them even when the suite raises.
+  (def (in-temp-dir !e) ((template str) (failure str) (thunk (fn (str) (pair (list str) i64) !e))) -> (pair (list str) i64) (!exec !try !e)
+    (let* ((ex (sys-exec (list "/usr/bin/env" "mktemp" "-d" "-t" template) ""))
+           (out (cadr ex))
+           (dir (if (and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 10)) (sub out 0 (fx- (len out) 1)) out)))
+      (if (or (not (fx= (car ex) 0)) (fx= (len dir) 0))
+        (error failure)
+        (let* ((tr (xa-try (lambda () (funcall thunk dir))))
+               (_rm (sys-exec (list "/usr/bin/env" "rm" "-rf" "--" dir) "")))
+          (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
+
+  ;; Keep the exit code alongside stdout followed by stderr for diagnostics.
+  (def run ((argv (list str))) -> (pair str i64) !exec
+    (let ((r (sys-exec argv "")))
+      (cons (cat (cadr r) (nth 2 r)) (car r))))
+
+  ;; Preserve each failure label; the suite controls when to display it.
+  (def cli-chk ((ok bool) (label str) (fails (list str))) -> (list str)
+    (if ok fails (cons label fails)))
+
+  ;; Run the declared invocations in order. A nil exit-code means any nonzero exit.
+  (def run-command-checks ((tool str) (rows (list CommandCheck)) (fails (list str)) (n i64))
+    -> (pair (list str) i64) !exec
+    (if (null rows)
+      (cons fails n)
+      (let* ((row (car rows))
+             (result (run (cons tool (CommandCheck-args row))))
+             (rc (CommandCheck-exit-code row))
+             (needle (CommandCheck-needle row))
+             (ok (and (if (null rc) (not (fx= (cdr result) 0)) (fx= (cdr result) rc))
+                      (or (null needle) (str-has (car result) needle)))))
+        (run-command-checks tool (cdr rows) (cli-chk ok (CommandCheck-label row) fails) (fx+ n 1)))))
+
+  ;; Expose the same recorder under the leaf suite's local name.
+  (def chk ((ok bool) (label str) (fails (list str))) -> (list str)
+    (cli-chk ok label fails))
+
+  ;; Reverse-append a group's failures to avoid recopying earlier groups.
+  (def- collect-fails ((xs (list str)) (rev-fails (list str))) -> (list str)
+    (if (null xs) rev-fails (collect-fails (cdr xs) (cons (car xs) rev-fails))))
+
+  ;; Accumulate group results in linear time, restoring the original failure order.
+  (def- collect-groups ((gs (list (pair (list str) i64))) (rev-fails (list str)) (n i64)) -> (pair (list str) i64)
+    (if (null gs)
+      (cons (reverse rev-fails) n)
+      (let ((g (car gs)))
+        (collect-groups (cdr gs) (collect-fails (car g) rev-fails) (fx+ n (cdr g))))))
+
+  ;; Sum assertion counts and concatenate failure lists in group order.
+  (def sum-groups ((gs (list (pair (list str) i64))) (fails (list str)) (n i64)) -> (pair (list str) i64)
+    (collect-groups gs (reverse fails) n)))
