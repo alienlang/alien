@@ -4263,8 +4263,16 @@
     ;; the 80,000-mutant hostile wire/state suite across all modes plus 20,000 mutants on AArch64, and the bench/raft C
     ;; baseline under ASan/LSan/UBSan.
     (sec "raft" '((rat run-pdf-compiles ("store.raft_log" "store.raft" "store.raft_sim"))
+      (r run-marker-check "raft hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--lib-dir" "lib" "--file" "bench/raft/driver.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "store.raft_log/decode-append-req-gf2,store.raft_log/decode-append-resp-gf2,store.raft_log/encode-append-req,store.raft_log/encode-append-resp,store.raft_log/encode-req-emit-16,store.raft_log/encode-resp-emit,store.raft_log/raft-decode-rpc,store.raft_log/pack-u16-loop,store.raft_log/raft-log-propose-one,store.raft_log/raft-log-try-append-rpc,store.raft/raft-step,store.raft/handle-append-req,store.raft/fast-ack-peer,store.raft/handle-propose")
+        nil nil)
       (ra run-modes "raft Figure-8 + 2,048 Jepsen chaos runs --strict-types --caps none" "tests/stdlib/net/raft_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raft" "tests/stdlib/net/raft_test.aln")
+      (ra run-modes "raft_opt 32-entry chunk + wire/conf/restart/introselect/dc0/O(1)-stack regressions --strict-types --caps none"
+        "tests/stdlib/net/raft_opt_regress_test.aln" strict "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "raft_opt" "tests/stdlib/net/raft_opt_regress_test.aln")
+      (rat run-wasm32-compact-marker "raft_opt" "tests/stdlib/net/raft_opt_regress_test.aln" strict nil)
       (ra run-modes "raft_r64 non-member clock + 1,212-run PersistAction-replay chaos oracle --strict-types --caps none"
         "tests/stdlib/net/raft_r64_regress_test.aln" strict "RAFT_R64_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raft_r64" "tests/stdlib/net/raft_r64_regress_test.aln")
