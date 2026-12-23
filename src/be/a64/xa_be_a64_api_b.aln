@@ -329,13 +329,14 @@
     (let* ((ins (car xs)) (op (car ins)))
       (case op
         (bl
-         (let ((tgt (nth 1 ins)))
+         (let ((tgt (cadr ins)))
            (if (and (stringp tgt) (xa-be-a64-str-pfx-p tgt "rt_acr_"))
              nil
-             (let ((cand (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                              (or (xa-be-x64-tco-rt-ok-p tgt)
-                                  (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
-               (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m (or has-cand cand))))))
+             (let ((cand (or has-cand
+                             (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
+                                  (or (xa-be-x64-tco-rt-ok-p tgt)
+                                      (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt)))))))
+               (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m cand)))))
         ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
          (if (equal (nth 2 ins) 29) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
         ((add-r sub-r adds-r subs-r add-ext sub-ext
@@ -1663,7 +1664,11 @@
 (def- xa-be-a64-ipra-patch-cuse (cuse ipra-lbl-m)
   (if (or (null cuse) (null ipra-lbl-m) (fx= (map-len ipra-lbl-m) 0))
     cuse
-    (xa-be-a64-ipra-patch-cuse-loop (map-keys cuse) cuse ipra-lbl-m cuse)))
+    (map-fold
+      (lambda (acc k u)
+        (if (and (not (pairp u)) (has ipra-lbl-m k))
+          (put acc k (cons u (fxor (fxor (get ipra-lbl-m k) 1) 196608))) acc))
+      cuse cuse)))
 
 ;; True when GPR `r` is dead at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map) from AArch64 liveness.
 (def xa-be-a64-pp-dead-at-lbl-p (r lbl lbl-m lin-m)
@@ -1707,9 +1712,9 @@
                  (u (fxand ud 536870911))
                  (d (fxshr ud 29))
                  (sr1 (cond
-                        ((and (not raw-mv-p) (equal ins '(str-x 31 28 224))) t)
+                        ((and (eq op 'str-x) (not raw-mv-p) (equal (cadr ins) 31) (equal (car (cddr ins)) 28) (equal (nth 3 ins) 224)) t)
                         ((or (eq op 'bl) (eq op 'blr)
-                             (and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) 28))
+                             (and (or (eq op 'str-x) (eq op 'stur-x)) (equal (car (cddr ins)) 28))
                              (and (eq op 'stp-off) (equal (nth 3 ins) 28)))
                          orig-sr)
                         (t single-ret-p))))
@@ -1989,7 +1994,11 @@
            (if (not (null rw))
              (xa-be-a64-post-peep-loop (cdr rw) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx (cons (car rw) acc) t)
              (xa-be-a64-post-peep-tail ins op r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx acc chg))))
-        (else (xa-be-a64-post-peep-tail ins op r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx acc chg))))))
+        (else
+         (if (or (and (pairp r1) (eq (car (car r1)) 'mov-rr))
+                 (case op ((orr-bm orr-bm0 sub-i mul tst-bm mov-rr) t) (else nil)))
+           (xa-be-a64-post-peep-tail ins op r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx acc chg)
+           (xa-be-a64-post-peep-loop r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p m32-ctx (cons ins acc) chg)))))))
 
 ;; True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 (def xa-be-a64-compact-exit-trap-p (tgt)
@@ -2053,10 +2062,15 @@
            (ir4 (xa-be-a64-rot-run ir3)))
       (if (not (xa-be-a64-has-add16-regoff-p ir4))
         ir4
-        (let* ((sp2 (xa-be-a64-peep-split-blks-ex ir4 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
-               (rb2 (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp2) nil) (nth 0 sp2)))
-               (lm2 (nth 1 sp2))
-               (li2 (xa-be-a64-peep-live-solve rb2 lm2 (map) 477626369 call-use-m 8))
+        (let* ((same0 (eq ir4 ir0))
+               (sp2 (if same0 sp (xa-be-a64-peep-split-blks-ex ir4 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
+               (rb2
+                 (cond
+                   (same0 rev-blks)
+                   (single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp2) nil))
+                   (t (nth 0 sp2))))
+               (lm2 (if same0 lbl-m (nth 1 sp2)))
+               (li2 (if same0 lin-m (xa-be-a64-peep-live-solve rb2 lm2 (map) 477626369 call-use-m 8)))
                (ir5 (xa-be-a64-pp-hoist-base-off ir4 lm2 li2 call-use-m single-ret-p raw-mv-p))
                (sp3 (if (eq ir5 ir4) sp2
                       (xa-be-a64-peep-split-blks-ex ir5 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
@@ -2151,17 +2165,18 @@
 
 ;; Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
 (def- xa-be-a64-fmls-candidate-p ((is vec) i)
-  (and (fx<= (fx+ i 10) (vec-len is)) (equal (xa-air-inst-op (vec-ref is i)) "v.extract")
-       (equal (xa-air-inst-op (vec-ref is (fx+ i 3))) "l.fmsub")))
+  (let ((op0 (xa-air-inst-op (vec-ref is i))))
+    (and (stringp op0) (fx= (len op0) 9) (fx= (byte op0 0) 118) (equal op0 "v.extract")
+         (equal (xa-air-inst-op (vec-ref is (fx+ i 3))) "l.fmsub"))))
 
 ;; Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate.
 (def- xa-be-a64-fmls-walk (bs b i vt uses tid changed)
   (cond
     ((fx= b (vec-len bs)) (if changed bs nil))
     (t
-     (let* ((blk (vec-ref bs b)) (is (xa-air-blk-insts blk)))
+     (let* ((blk (vec-ref bs b)) (is (xa-air-blk-insts blk)) (lim (fx- (vec-len is) 10)))
        (cond
-         ((fx= i (vec-len is)) (xa-be-a64-fmls-walk bs (fx+ b 1) 0 vt uses tid changed))
+         ((fx> i lim) (xa-be-a64-fmls-walk bs (fx+ b 1) 0 vt uses tid changed))
          ((not (xa-be-a64-fmls-candidate-p is i)) (xa-be-a64-fmls-walk bs b (fx+ i 1) vt uses tid changed))
          (t
           (let* ((um (if uses uses (xa-air-opt-count-uses-blks bs 0 (vec-len bs) (map))))
@@ -2171,7 +2186,7 @@
                      (out (xa-be-a64-fmls-replace is i r))
                      (bb (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                            out (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
-                (xa-be-a64-fmls-walk (vec-set bs b bb) b (fx+ i (xa-list-len (cdr r))) vt um (car gr) t))))))))))
+                (xa-be-a64-fmls-walk (vec-set bs b bb) b (fx+ i (length (cdr r))) vt um (car gr) t))))))))))
 
 ;; Replace the verified run and retain the surrounding instruction order.
 (def- xa-be-a64-fmls-replace (is i r)

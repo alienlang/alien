@@ -239,21 +239,30 @@
   (let* ((nm (put (vec-ref pm 0) k v)) (nlog (vec k nm (vec-ref pm 1))))
     (vec nm nlog (fx+ (vec-ref pm 2) 1))))
 
-;; Intersects the shorter delta key list since the LCA of two append-only unique-key persistent scalar maps
-;; directly against the partner HAMT `mb` (zero `lca-to-set`/`seen` map allocations, O(min(d1-bd, d2-bd))).
-(def- xa-air-opt-pmap-inter-delta ((ks xa-air-opt-str-list) (ma map) (mb map) (acc vec)) -> vec
+;; True when string `k` matches any element of small key list `ks` (avoids HAMT probes on disjoint diamond deltas).
+(def- xa-air-opt-str-in-list-p ((k str) (kl i64) (kb0 i64) ks) -> bool
+  (cond
+    ((null ks) nil)
+    ((let ((s (car ks))) (and (fx= (len s) kl) (or (fx= kl 0) (fx= (byte s 0) kb0)) (equal s k))) t)
+    (t (xa-air-opt-str-in-list-p k kl kb0 (cdr ks)))))
+
+;; Intersects the shorter delta key list since the LCA of two append-only unique-key persistent scalar maps:
+;; when `other-ks` has `<= 4` keys, checks `other-ks` directly before any HAMT lookup; otherwise probes `mb` once.
+(def- xa-air-opt-pmap-inter-delta ((ks xa-air-opt-str-list) other-ks (small-p bool) (ma map) (mb map) (acc vec)) -> vec
   (if (null ks)
     acc
-    (let* ((k (car ks)) (h2 (xa-sb-get k mb)))
-      (if (and (not (null h2)) (equal (get ma k) (cdr h2)))
-        (xa-air-opt-pmap-inter-delta (cdr ks) ma mb (xa-air-opt-pmap-add acc k (cdr h2)))
-        (xa-air-opt-pmap-inter-delta (cdr ks) ma mb acc)))))
+    (let* ((k (car ks))
+           (maybe (or (not small-p) (xa-air-opt-str-in-list-p k (len k) (if (fx> (len k) 0) (byte k 0) 0) other-ks)))
+           (v2 (if maybe (get mb k) nil)))
+      (if (and (or (not (null v2)) (and maybe (has mb k))) (equal (get ma k) v2))
+        (xa-air-opt-pmap-inter-delta (cdr ks) other-ks small-p ma mb (xa-air-opt-pmap-add acc k v2))
+        (xa-air-opt-pmap-inter-delta (cdr ks) other-ks small-p ma mb acc)))))
 
 ;; Intersects two scalar maps via unordered `map-fold` over `m1` when LCA fallback triggers.
 (def- xa-air-opt-pmap-inter-fold ((m1 map) (m2 map)) -> vec
   (map-fold (lambda (acc k v1)
-              (let ((h2 (xa-sb-get k m2)))
-                (if (and (not (null h2)) (equal v1 (cdr h2))) (xa-air-opt-pmap-add acc k v1) acc)))
+              (let ((v2 (get m2 k)))
+                (if (and (or (not (null v2)) (has m2 k)) (equal v1 v2)) (xa-air-opt-pmap-add acc k v1) acc)))
     (xa-air-opt-pmap-empty) m1))
 
 ;; Intersects two persistent-LCA scalar maps at a CFG join point.
@@ -275,10 +284,11 @@
                     ((or (null k1s) (null k2s))
                      (if (null blog) (xa-air-opt-pmap-empty) (vec (vec-ref blog 1) blog bd)))
                     (t
-                     (let ((base (if (null blog) (xa-air-opt-pmap-empty) (vec (vec-ref blog 1) blog bd))))
-                       (if (fx<= (fx- d1 bd) (fx- d2 bd))
-                         (xa-air-opt-pmap-inter-delta k1s m1 m2 base)
-                         (xa-air-opt-pmap-inter-delta k2s m2 m1 base))))))
+                     (let ((base (if (null blog) (xa-air-opt-pmap-empty) (vec (vec-ref blog 1) blog bd)))
+                           (l1 (fx- d1 bd)) (l2 (fx- d2 bd)))
+                       (if (fx<= l1 l2)
+                         (xa-air-opt-pmap-inter-delta k1s k2s (fx<= l2 4) m1 m2 base)
+                         (xa-air-opt-pmap-inter-delta k2s k1s (fx<= l1 4) m2 m1 base))))))
                 (let ((n1 (map-len m1)) (n2 (map-len m2)))
                   (cond
                     ((or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
@@ -776,36 +786,11 @@
 
 ;; Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
 ;; vector of successor lists indexed by block id, or a block -> successors map).
-(def- xa-air-opt-succs-at (succs s blocks blkidx scan-insts-p)
+(def xa-air-opt-succs-at (succs s blocks blkidx scan-insts-p)
   (cond
     ((null succs) (xa-air-opt-blk-succs-opt (vec-ref blocks s) blkidx scan-insts-p))
     ((vecp succs) (vec-ref succs s))
     (t (get succs s))))
-
-;; Iterative postorder DFS with dense visitation marks. Fast-paths `jump`/`br` directly when `succs` is nil and
-;; `scan-insts-p` is nil, avoiding `blk-succs-opt` overhead while keeping a single compact DFS implementation.
-(def- xa-air-opt-rpo-dfs-dense (b edges parents (seen !i64-vec) post blocks blkidx scan-insts-p succs)
-  (if (null edges)
-    (let ((next (cons b post)))
-      (if (null parents)
-        next
-        (let ((frame (car parents)))
-          (if (pairp frame)
-            (xa-air-opt-rpo-dfs-dense (car frame) (cdr frame) (cdr parents) seen next blocks blkidx scan-insts-p succs)
-            (xa-air-opt-rpo-dfs-dense frame nil (cdr parents) seen next blocks blkidx scan-insts-p succs)))))
-    (let ((s (car edges)) (more (cdr edges)))
-      (if (fx= (i64-vec-ref seen s) 0)
-        (let* (((seen1 !i64-vec) (i64-vec-set seen s 1))
-               (ss (if (and (null succs) (not scan-insts-p))
-                     (let* ((blk (vec-ref blocks s)) (term (vec-ref blk 5))
-                            (fast (if (null term) nil (xa-air-opt-term-succs-fast term blkidx))))
-                       (if (not (eq fast 'slow)) fast (xa-air-opt-blk-succs-opt blk blkidx nil)))
-                     (xa-air-opt-succs-at succs s blocks blkidx scan-insts-p))))
-          (if (null ss)
-            (xa-air-opt-rpo-dfs-dense b more parents seen1 (cons s post) blocks blkidx scan-insts-p succs)
-            (xa-air-opt-rpo-dfs-dense s ss (cons (if (null more) b (cons b more)) parents)
-              seen1 post blocks blkidx scan-insts-p succs)))
-        (xa-air-opt-rpo-dfs-dense b more parents seen post blocks blkidx scan-insts-p succs)))))
 
 ;; For large CFGs, build a sparse successor table instead of copying a large visitation vector in Stage 0.
 (def- xa-air-opt-rpo-succs (blocks b nb blkidx scan-insts-p acc)
