@@ -275,9 +275,18 @@
            v
            nil)))))
 
+  ;; Returns t iff expression e and all its child expressions are well-formed GIR nodes (checked once per expr).
+  (def- expr-tree-ok-p ((e any)) -> bool
+    (let ((ks (gir-expr-kids e)))
+      (and (not (eq ks 'unknown)) (expr-list-ok-p ks))))
+
+  ;; Returns t iff every expression in ks is well-formed.
+  (def- expr-list-ok-p ((ks (list any))) -> bool
+    (or (null ks) (and (expr-tree-ok-p (car ks)) (expr-list-ok-p (cdr ks)))))
+
   ;; Evaluate an integer expression concretely for one warp lane l, or nil when unknown or the value could wrap.
   (def- eval-lane ((st BankState) (e any) (l i64)) -> any
-    (if (eq (gir-expr-kids e) 'unknown) nil (lane-fit (ir/expr-ty e) (eval-lane-exact st e l))))
+    (lane-fit (ir/expr-ty e) (eval-lane-exact st e l)))
 
   ;; Compute one node's exact lane value from its children's range-checked lane values (div/rem truncate like PTX), or nil.
   (def- eval-lane-exact ((st BankState) (e any) (l i64)) -> any
@@ -358,20 +367,22 @@
              (t (eval-lane st (nth 3 e) l)))))
         (t nil))))
 
-  ;; Fill an affine i64-vec of length active-lanes with concrete lane values, returning (ok . vec) or nil.
+  ;; Fill an affine i64-vec of length active-lanes with concrete lane values, returning an i64-vec or nil.
   (def- eval-all-lanes-loop ((st BankState) (e any) (l i64) (n i64) (v !i64-vec)) -> any
     (if (fx>= l n)
       v
       (let ((val (eval-lane st e l)))
         (if (null val)
           nil
-          (eval-all-lanes-loop st e (fx+ l 1) n (put v l val))))))
+          (eval-all-lanes-loop st e (fx+ l 1) n (i64-vec-set v l val))))))
 
-  ;; Evaluate expression e across all active warp lanes, returning an i64-vec or nil if symbolic.
+  ;; Evaluate expression e across all active warp lanes, returning an i64-vec or nil if symbolic or malformed.
   (def- eval-all-lanes ((st BankState) (e any)) -> any
-    (let* ((n (bankstate-active-lanes st))
-           ((v !i64-vec) (i64-vec-make n 0)))
-      (eval-all-lanes-loop st e 0 n v)))
+    (if (not (expr-tree-ok-p e))
+      nil
+      (let* ((n (bankstate-active-lanes st))
+             ((v !i64-vec) (i64-vec-make n 0)))
+        (eval-all-lanes-loop st e 0 n v))))
 
   ;; ---------------------------------------------------------------------------
   ;; Loop induction variables: a variable entering with known lanes and stepping by one constant is kept as a
@@ -562,10 +573,19 @@
     (let ((q (fx/ byte-addr 4)))
       (if (fx> (fx* q 4) byte-addr) (fx- q 1) q)))
 
-  ;; Count distinct 32-bit word addresses per bank and raw hits per bank across active lanes.
-  ;; Both histograms are length-indexed to the hardware's 32 shared-memory banks.
+  ;; Returns t iff word-addr appears in seen[0..n-seen) (n-seen <= 32, unboxed zero-alloc warp dedup).
+  ;; @opt-hot
+  (def- seen-word-p ((seen &i64-vec) (i i64) (n-seen i64) (w i64)) -> bool
+    (cond
+      ((fx>= i n-seen) nil)
+      ((fx= (i64-vec-ref seen i) w) t)
+      (t (seen-word-p seen (fx+ i 1) n-seen w))))
+
+  ;; Count distinct 32-bit word addresses per bank and raw hits per bank across <= 32 warp lanes (zero HAMT alloc).
+  ;; @opt-hot
   (def- fill-bank-hists ((lane-idxs i64-vec) (l i64) (n i64) (elem-bytes i64)
-                         (seen-words any) (distinct-hist (!i64-vec 32)) (raw-hist (!i64-vec 32))
+                         (seen (!i64-vec 32)) (n-seen i64)
+                         (distinct-hist (!i64-vec 32)) (raw-hist (!i64-vec 32))
                          (first-word i64) (all-same bool)) -> (list any)
     (if (fx>= l n)
       (list distinct-hist raw-hist all-same)
@@ -573,14 +593,14 @@
              (byte-addr (fx* idx elem-bytes))
              (word-addr (signed-word-addr byte-addr))
              (bank (byte-addr-bank byte-addr))
-             (raw-next (fx+ (i64-vec-ref raw-hist bank) 1))
-             ((raw1 (!i64-vec 32)) (put raw-hist bank raw-next))
-             (is-new (not (has seen-words word-addr)))
-             (seen1 (if is-new (put seen-words word-addr t) seen-words))
-             (dist-next (if is-new (fx+ (i64-vec-ref distinct-hist bank) 1) (i64-vec-ref distinct-hist bank)))
-             ((dist1 (!i64-vec 32)) (put distinct-hist bank dist-next))
+             ((raw1 (!i64-vec 32)) (i64-vec-set raw-hist bank (fx+ (i64-vec-ref raw-hist bank) 1)))
+             (is-new (not (seen-word-p seen 0 n-seen word-addr)))
+             ((seen1 (!i64-vec 32)) (if is-new (i64-vec-set seen n-seen word-addr) seen))
+             (ns1 (if is-new (fx+ n-seen 1) n-seen))
+             ((dist1 (!i64-vec 32))
+               (if is-new (i64-vec-set distinct-hist bank (fx+ (i64-vec-ref distinct-hist bank) 1)) distinct-hist))
              (same1 (and all-same (fx= word-addr first-word))))
-        (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 dist1 raw1 first-word same1))))
+        (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 ns1 dist1 raw1 first-word same1))))
 
   ;; Folds the 32-bank analysis over every warp in the block: returns (max-degree all-broadcast max-raw-hits).
   (def- warp-bank-loop ((lane-idxs i64-vec) (w i64) (n i64) (elem-bytes i64)
@@ -589,10 +609,11 @@
       (if (fx>= l0 n)
         (list deg bcast rmax)
         (let* ((l1 (min2 n (fx+ l0 32)))
+               ((seen0 (!i64-vec 32)) (i64-vec-make 32 0))
                ((dh0 (!i64-vec 32)) (i64-vec-make 32 0))
                ((rh0 (!i64-vec 32)) (i64-vec-make 32 0))
                (w0 (signed-word-addr (fx* (i64-vec-ref lane-idxs l0) elem-bytes)))
-               (hr (fill-bank-hists lane-idxs l0 l1 elem-bytes (map) dh0 rh0 w0 t))
+               (hr (fill-bank-hists lane-idxs l0 l1 elem-bytes seen0 0 dh0 rh0 w0 t))
                (wdeg (vgpu/bank-hist-degree (nth 0 hr)))
                (wraw (vgpu/bank-hist-degree (nth 1 hr)))
                (wsame (and (nth 2 hr) (fx> (fx- l1 l0) 1))))
@@ -631,20 +652,27 @@
       (let ((lv (eval-all-lanes (with-assignment st (car envs)) e)))
         (if (null lv) nil (lanes-per-env st e (cdr envs) (cons lv acc))))))
 
-  ;; Adds the words of lanes l..l1-1 of every vector in lvs to the per-bank distinct-word histogram.
+  ;; Increments 32-bank histogram counts for each distinct bank id in banks (PWF-clean, zero map calls).
+  ;; @opt-hot
+  (def- bump-bank-hist ((banks (list i64)) (hist (!i64-vec 32))) -> (!i64-vec 32)
+    (if (null banks)
+      hist
+      (let ((b (car banks)))
+        (bump-bank-hist (cdr banks) (i64-vec-set hist b (fx+ (i64-vec-ref hist b) 1))))))
+
+  ;; Collects distinct word addresses and their bank ids across lanes l..l1-1 of every vector in lvs.
   (def- union-words-loop ((lvs (list any)) (rest (list any)) (l i64) (l0 i64) (l1 i64) (eb i64)
-                          (seen any) (hist (!i64-vec 32))) -> (list any)
+                          (seen any) (banks (list i64))) -> (pair any (list i64))
     (cond
-      ((null rest) (list seen hist))
-      ((fx>= l l1) (union-words-loop lvs (cdr rest) l0 l0 l1 eb seen hist))
+      ((null rest) (cons seen banks))
+      ((fx>= l l1) (union-words-loop lvs (cdr rest) l0 l0 l1 eb seen banks))
       (t
        (let* ((byte-addr (fx* (i64-vec-ref (car rest) l) eb))
-              (waddr (signed-word-addr byte-addr))
-              (bank (byte-addr-bank byte-addr)))
+              (waddr (signed-word-addr byte-addr)))
          (if (has seen waddr)
-           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb seen hist)
+           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb seen banks)
            (union-words-loop lvs rest (fx+ l 1) l0 l1 eb (put seen waddr t)
-                             (put hist bank (fx+ (i64-vec-ref hist bank) 1))))))))
+                             (cons (byte-addr-bank byte-addr) banks)))))))
 
   ;; Folds every warp of the union of the word sets of lvs: (max-degree all-broadcast); a warp's degree is
   ;; its largest per-bank count of possible words, at most its lane count.
@@ -653,10 +681,11 @@
       (if (fx>= l0 n)
         (list deg bcast)
         (let* ((l1 (min2 n (fx+ l0 32)))
+               (r (union-words-loop lvs lvs l0 l0 l1 eb (map) nil))
                ((h0 (!i64-vec 32)) (i64-vec-make 32 0))
-               (r (union-words-loop lvs lvs l0 l0 l1 eb (map) h0))
-               (wdeg (min2 (fx- l1 l0) (vgpu/bank-hist-degree (nth 1 r))))
-               (wsame (and (fx= (len (nth 0 r)) 1) (fx> (fx- l1 l0) 1))))
+               (hist (bump-bank-hist (cdr r) h0))
+               (wdeg (min2 (fx- l1 l0) (vgpu/bank-hist-degree hist)))
+               (wsame (and (fx= (len (car r)) 1) (fx> (fx- l1 l0) 1))))
           (union-warp-loop lvs (fx+ w 1) n eb (max2 deg wdeg) (and bcast wsame))))))
 
   ;; Folds the bank analysis over each uniform assignment env, taking for each the union over the free ids
@@ -1109,10 +1138,9 @@
              (exprs-has-load-shared-p (nth 8 s)) (if (nth 10 s) (expr-has-load-shared-p (nth 11 s)) nil)))
         (t nil))))
 
-  ;; Applies the sync transfer of one non-compound statement at divergence depth dd, mirroring analyze-stmt.
-  (def- sync-step-simple ((x0 i64) (s any) (dd i64)) -> i64
-    (let* ((x (if (stmt-has-smem-rw-p s) (sync-check-drain x0) x0))
-           (tag (ir/stmt-tag s))
+  ;; Applies the sync transfer of one pre-classified non-compound statement at divergence depth dd (pure integer math).
+  (def- sync-step-simple ((x0 i64) (drain-p bool) (tag sym) (w-nonneg i64) (dd i64)) -> i64
+    (let* ((x (if drain-p (sync-check-drain x0) x0))
            (u (sync-u x))
            (c (sync-c x)))
       (cond
@@ -1124,9 +1152,7 @@
         ((eq tag 's-cp-async-commit)
          (sync-make 0 (cp-sat (vgpu/cp-async-commit u c)) (sync-ok-p x) (sync-bar-p x) (sync-dret-p x)))
         ((eq tag 's-cp-async-wait)
-         (let* ((wn (nth 1 s))
-                (w-nonneg (if (fx< wn 0) 0 wn)))
-           (sync-make u (cp-sat (vgpu/cp-async-wait c w-nonneg)) (sync-ok-p x) (sync-bar-p x) (sync-dret-p x))))
+         (sync-make u (cp-sat (vgpu/cp-async-wait c w-nonneg)) (sync-ok-p x) (sync-bar-p x) (sync-dret-p x)))
         ((eq tag 's-sync)
          (sync-make u c
                     (and (sync-ok-p x) (fx= (vgpu/cp-async-outstanding-safe u c) 1))
@@ -1162,83 +1188,77 @@
       (let (((out !i64-vec) (i64-vec-make 32 0)))
         (sync-map-drain tbl 0 out))))
 
-  ;; Joins loop-head code head with end-of-body code pass and re-runs body table bt (built lazily from b-ss when nil)
-  ;; until counts and div-returned settle; at most two re-runs, after which cp-async-ok fails closed.
-  (def- loop-sync-iter ((head i64) (pass i64) (bt any) (b-ss (list any)) (dd-in i64) (cond-smem-p bool) (fuel i64)) -> i64
-    (let* ((u1 (max2 (sync-u head) (sync-u pass)))
-           (c1 (max2 (sync-c head) (sync-c pass)))
-           (d1 (or (sync-dret-p head) (sync-dret-p pass))))
+  ;; Joins loop-head code h with end-of-body code p; marks ok=nil if final-p is t before convergence.
+  (def- loop-sync-join ((h i64) (p i64) (final-p bool)) -> i64
+    (let* ((u1 (max2 (sync-u h) (sync-u p)))
+           (c1 (max2 (sync-c h) (sync-c p)))
+           (d1 (or (sync-dret-p h) (sync-dret-p p)))
+           (same (and (fx= u1 (sync-u h)) (fx= c1 (sync-c h)) (eq d1 (sync-dret-p h)))))
       (cond
-        ((and (fx= u1 (sync-u head)) (fx= c1 (sync-c head)) (eq d1 (sync-dret-p head)))
-         (sync-make u1 c1 (sync-ok-p pass) (sync-bar-p pass) d1))
-        ((fx<= fuel 0)
-         (sync-make u1 c1 nil (sync-bar-p pass) d1))
-        (t
-         (let ((tbl (if (null bt) (sync-table-stmts (sync-table-maybe-drain (sync-table-id) cond-smem-p) b-ss dd-in) bt))
-               (head1 (sync-make u1 c1 (sync-ok-p head) (sync-bar-p head) d1)))
-           (loop-sync-iter head1 (i64-vec-ref tbl head1) tbl b-ss dd-in cond-smem-p (fx- fuel 1)))))))
+        (same (sync-make u1 c1 (sync-ok-p p) (sync-bar-p p) d1))
+        (final-p (sync-make u1 c1 nil (sync-bar-p p) d1))
+        (t (sync-make u1 c1 (sync-ok-p h) (sync-bar-p h) d1)))))
 
-  ;; Final sync code of an s-while from entry code x, first-pass code p1 and body table bt (nil until needed).
-  (def- loop-sync-code ((x i64) (p1 i64) (bt any) (b-ss (list any)) (dd-in i64) (cond-smem-p bool)) -> i64
-    (let ((fix (loop-sync-iter x p1 bt b-ss dd-in cond-smem-p 2)))
+  ;; Two-step fixed-point join for an s-while body table bt (non-recursive, PWF-clean).
+  (def- loop-sync-code-tbl ((x i64) (p1 i64) (bt i64-vec)) -> i64
+    (let* ((h1 (loop-sync-join x p1 nil))
+           (s1 (and (fx= (sync-u h1) (sync-u x)) (fx= (sync-c h1) (sync-c x)) (eq (sync-dret-p h1) (sync-dret-p x))))
+           (fix (if s1 h1
+                  (let* ((p2 (i64-vec-ref bt h1))
+                         (h2 (loop-sync-join h1 p2 nil))
+                         (s2 (and (fx= (sync-u h2) (sync-u h1)) (fx= (sync-c h2) (sync-c h1)) (eq (sync-dret-p h2) (sync-dret-p h1)))))
+                    (if s2 h2 (loop-sync-join h2 (i64-vec-ref bt h2) t))))))
       (sync-make (sync-u fix) (sync-c fix) (sync-ok-p fix)
                  (and (sync-bar-p p1) (sync-bar-p fix)) (sync-dret-p fix))))
 
+  ;; Final sync code of an s-while from entry code x, first-pass code p1 and lazy body statements b-ss.
+  (def- loop-sync-code ((x i64) (p1 i64) (bt any) (b-ss (list any)) (dd-in i64) (cond-smem-p bool)) -> i64
+    (let* ((u1 (max2 (sync-u x) (sync-u p1)))
+           (c1 (max2 (sync-c x) (sync-c p1)))
+           (d1 (or (sync-dret-p x) (sync-dret-p p1))))
+      (if (and (fx= u1 (sync-u x)) (fx= c1 (sync-c x)) (eq d1 (sync-dret-p x)))
+        (sync-make u1 c1 (sync-ok-p p1) (sync-bar-p p1) d1)
+        (let ((tbl (if (null bt) (sync-table-stmts (sync-table-maybe-drain (sync-table-id) cond-smem-p) b-ss dd-in) bt)))
+          (loop-sync-code-tbl x p1 tbl)))))
+
   ;; Fills entries x..31 of the identity sync table.
   (def- sync-id-loop ((x i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= x 32)
-      out
-      (sync-id-loop (fx+ x 1) (put out x x))))
-
+    (if (fx>= x 32) out (sync-id-loop (fx+ x 1) (i64-vec-set out x x))))
   ;; Builds the identity sync table (every code maps to itself).
-  (def- sync-table-id () -> i64-vec
-    (let (((v !i64-vec) (i64-vec-make 32 0)))
-      (sync-id-loop 0 v)))
-
-  ;; Maps entries x..31 of tbl through one non-compound statement.
-  (def- sync-map-simple ((tbl i64-vec) (s any) (dd i64) (x i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= x 32)
-      out
-      (sync-map-simple tbl s dd (fx+ x 1) (put out x (sync-step-simple (i64-vec-ref tbl x) s dd)))))
-
+  (def- sync-table-id () -> i64-vec (sync-id-loop 0 (i64-vec-make 32 0)))
+  ;; Maps entries x..31 of tbl through one pre-classified non-compound statement.
+  ;; @opt-hot
+  (def- sync-map-simple ((tbl i64-vec) (drain-p bool) (tag sym) (wn i64) (dd i64) (x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32) out
+      (sync-map-simple tbl drain-p tag wn dd (fx+ x 1) (i64-vec-set out x (sync-step-simple (i64-vec-ref tbl x) drain-p tag wn dd)))))
   ;; Maps entries x..31 of tbl through an s-if with then/else tables tt and et.
+  ;; @opt-hot
   (def- sync-map-if ((tbl i64-vec) (tt i64-vec) (et i64-vec) (x i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= x 32)
-      out
-      (sync-map-if tbl tt et (fx+ x 1) (put out x (sync-if-code (i64-vec-ref tbl x) tt et)))))
-
+    (if (fx>= x 32) out (sync-map-if tbl tt et (fx+ x 1) (i64-vec-set out x (sync-if-code (i64-vec-ref tbl x) tt et)))))
   ;; Maps entries x..31 of tbl through an s-while whose body table is bt.
-  (def- sync-map-loop ((tbl i64-vec) (bt i64-vec) (b-ss (list any)) (dd-in i64) (cond-smem-p bool) (x i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= x 32)
-      out
-      (let ((y (i64-vec-ref tbl x)))
-        (sync-map-loop tbl bt b-ss dd-in cond-smem-p (fx+ x 1) (put out x (loop-sync-code y (i64-vec-ref bt y) bt b-ss dd-in cond-smem-p))))))
-
+  ;; @opt-hot
+  (def- sync-map-loop ((tbl i64-vec) (bt i64-vec) (x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32) out
+      (let ((y (i64-vec-ref tbl x))) (sync-map-loop tbl bt (fx+ x 1) (i64-vec-set out x (loop-sync-code-tbl y (i64-vec-ref bt y) bt))))))
   ;; Threads sync table tbl through statement s at divergence depth dd, tabulating each nested body once.
   (def- sync-table-stmt ((tbl i64-vec) (s any) (dd i64)) -> i64-vec
     (let ((tag (ir/stmt-tag s)))
       (cond
         ((eq tag 's-if)
          (let* ((dd-in (if (nth 4 s) dd (vgpu/bar-enter-div dd)))
-                (tbl0 (sync-table-maybe-drain tbl (expr-has-load-shared-p (nth 1 s))))
-                (tt (sync-table-stmts (sync-table-id) (nth 2 s) dd-in))
-                (et (sync-table-stmts (sync-table-id) (nth 3 s) dd-in))
-                ((out !i64-vec) (i64-vec-make 32 0)))
-           (sync-map-if tbl0 tt et 0 out)))
+                (tbl0 (sync-table-maybe-drain tbl (expr-has-load-shared-p (nth 1 s)))))
+           (sync-map-if tbl0 (sync-table-stmts (sync-table-id) (nth 2 s) dd-in) (sync-table-stmts (sync-table-id) (nth 3 s) dd-in) 0 (i64-vec-make 32 0))))
         ((eq tag 's-while)
-         (let* ((dd-in (if (nth 3 s) dd (vgpu/bar-enter-div dd)))
-                (csm (expr-has-load-shared-p (nth 1 s)))
-                (tbl0 (sync-table-maybe-drain tbl csm))
-                (b-ss (nth 2 s))
-                (bt (sync-table-stmts (sync-table-maybe-drain (sync-table-id) csm) b-ss dd-in))
-                ((out !i64-vec) (i64-vec-make 32 0)))
-           (sync-map-loop tbl0 bt b-ss dd-in csm 0 out)))
-        ((or (eq tag 's-cp-async) (eq tag 's-cp-async-commit) (eq tag 's-cp-async-wait) (eq tag 's-cp-async-v2)
-             (eq tag 's-cp-async-wait-all) (eq tag 's-ldmatrix) (eq tag 's-sync) (eq tag 's-return)
-             (stmt-has-smem-rw-p s))
-         (let (((out !i64-vec) (i64-vec-make 32 0)))
-           (sync-map-simple tbl s dd 0 out)))
-        (t tbl))))
+         (let* ((dd-in (if (nth 3 s) dd (vgpu/bar-enter-div dd))) (csm (expr-has-load-shared-p (nth 1 s))))
+           (sync-map-loop (sync-table-maybe-drain tbl csm)
+                          (sync-table-stmts (sync-table-maybe-drain (sync-table-id) csm) (nth 2 s) dd-in) 0 (i64-vec-make 32 0))))
+        (t
+         (let ((drain-p (stmt-has-smem-rw-p s)))
+           (if (or drain-p (eq tag 's-cp-async) (eq tag 's-cp-async-commit) (eq tag 's-cp-async-wait)
+                   (eq tag 's-cp-async-v2) (eq tag 's-cp-async-wait-all) (eq tag 's-ldmatrix) (eq tag 's-sync) (eq tag 's-return))
+             (let ((wn0 (if (eq tag 's-cp-async-wait) (nth 1 s) 0)))
+               (sync-map-simple tbl drain-p tag (if (fx< wn0 0) 0 wn0) dd 0 (i64-vec-make 32 0)))
+             tbl))))))
 
   ;; Threads sync table tbl through statement list ss at divergence depth dd.
   (def- sync-table-stmts ((tbl i64-vec) (ss (list any)) (dd i64)) -> i64-vec
