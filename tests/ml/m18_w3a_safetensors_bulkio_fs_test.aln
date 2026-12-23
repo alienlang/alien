@@ -144,6 +144,7 @@
                                "-DALIEN_ML_HAVE_W5A_LEAVES"
                                "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                                "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                               "-DALIEN_ML_HAVE_W6_PLAN_LEAVES"
                                "-c" probe "-o" obj) "")))
     (chk! "build without -DALIEN_ML_HAVE_W3A_LEAVES must fail closed with #error"
           (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W3A_LEAVES")))

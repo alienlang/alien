@@ -129,7 +129,7 @@ static int64_t rt_ds_plan(const W4cReq *req, RtSlot *const *s, int ns, int tag_i
                           W4cPlan *out, char *errcode, char *errbuf, size_t errsz, const char *msg) {
     memset(out, 0, sizeof(*out));
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
-    W4cSlot ws[11];
+    W4cSlot ws[11] = {{0}};
     for (int i = 0; i < ns; ++i) ws[i] = w4c_pack_slot(s[i], i == tag_i && s[i] && s[i] == tag_ref);
     int64_t rc = w4c_ds_plan_op((const uint8_t *)req, (int64_t)sizeof(*req),
                                 (const uint8_t *)ws, (int64_t)((size_t)ns * sizeof(W4cSlot)),
