@@ -4,7 +4,7 @@
 ;;;
 ;;; Gates (no physical GPU required):
 ;;;   1. Purity + emission: emit_plan_ops_multi --caps none, check-pure-aln-gpu, RT_CUDA_PLAN_OPS_PTX carries 17
-;;;      entries, verify-cabi-ptx on the 4 Muon kernels (.reqntid 256/128, 8 bf16 mma.m16n8k16, f64 Frobenius partials,
+;;;      entries, verify-cabi-ptx on the 4 Muon kernels (.reqntid 256/128, 16 bf16 mma.m16n8k16 + 1 bar.sync k=32 ping-pong, f64 Frobenius partials,
 ;;;      f64 1 / (||U||_F + eps), LR_FROM_STATE range check + FLT_MAX saturation, 0 .local, 0 atomics).
 ;;;   2. Leaf objects: x86-64 + aarch64 ELF64 built via build_fs_leaf_obj (--allow-fp-simd,
 ;;;      --strict-unpriv) with exactly 5 GLOBAL HIDDEN exports, 0 UND, and 0 relocations.
@@ -353,10 +353,10 @@
     (check! "0 atomics / reductions in Muon kernels" (and (fx= (count-sub mod4 "atom.") 0) (fx= (count-sub mod4 "red.global") 0) (fx= (count-sub mod4 "\nred.") 0)))
     (check! ".reqntid 256 (pre_sum / pre_norm / post)"
             (and (s/contains k-sum ".reqntid 256, 1, 1") (s/contains k-nrm ".reqntid 256, 1, 1") (s/contains k-post ".reqntid 256, 1, 1")))
-    (check! ".reqntid 128 + 8 bf16 mma.m16n8k16 + 2 bar.sync in the GEMM"
+    (check! ".reqntid 128 + 16 bf16 mma.m16n8k16 + 1 bar.sync in the k=32 ping-pong GEMM"
             (and (s/contains k-mm ".reqntid 128, 1, 1")
-                 (fx= (count-sub k-mm "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") 8)
-                 (fx= (count-sub k-mm "bar.sync 0;") 2)))
+                 (fx= (count-sub k-mm "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") 16)
+                 (fx= (count-sub k-mm "bar.sync 0;") 1)))
     (check! "f64 partial sums: warp down-shuffle (hi / lo halves) + SMEM fold in pre_sum, f64 partial stores"
             (and (fx= (count-sub k-sum "shfl.sync.down.b32") 10) (s/contains k-sum "st.global.f64") (s/contains k-sum "mul.rn.f64")))
     (check! "pre_norm: f64 fold, f64 sqrt, 1 / (||U||_F + eps) in f64, f64 -> f32 -> bf16 X0"
@@ -366,7 +366,7 @@
             (and (s/contains k-post "ld.global.f64") (s/contains k-post "setp.ge.f64") (s/contains k-post "setp.le.f64")
                  (fx= (count-sub k-post "setp.lt.f32") 2) (s/contains k-post "cvt.rn.bf16.f32")))
     (print (cat "[PASS] Gate 1: purity + 17-entry RT_CUDA_PLAN_OPS_PTX + verify-cabi-ptx 4/4 Muon kernels ("
-                (str (len mod4)) " B, 8 mma.m16n8k16, 0 .local, 0 atomics)"))
+                (str (len mod4)) " B, 16 mma.m16n8k16, 1 bar.sync, 0 .local, 0 atomics)"))
     (map-list-mod ks)))
 
 ;; Slices each named entry from ptx.
@@ -1053,6 +1053,28 @@
     "    printf(\"\\n\");"
     "    free(blob);"
     "}"
+    "/* Aligned multi-tile 64x68 (ns=2) blob exercising u64 fast paths (p_vok & q_vok across q_kc=1/0), both ping-pong"
+    " * pages (k0=0, 32), kd%32!=0 scalar tail (k0=64), mixed tile edge (j0=64), and +2B unaligned fallback. */"
+    "static void interp_case2(void) {"
+    "    const uint64_t BA = 1ULL << 52;"
+    "    setup(1, 4 | 32, 0.5, 0.9, 2.0, 1e-7, 0.1, 1);"
+    "    uint64_t p = tens(0, 0x10000, 64, 68, 0, 0);"
+    "    io[8] = p; io[9] = 256;"
+    "    if (pml_muon_plan(io, ion(1), NULL, 0) != 1) { printf(\"IBLOB2 fail\\n\"); return; }"
+    "    uint64_t tb = al(io[11] + 256); p = tens(0, BA + tb, 64, 68, 0, 0);"
+    "    io[8] = p; io[9] = 256;"
+    "    uint64_t *blob = calloc(1, io[10] + 8);"
+    "    if (!blob || pml_muon_plan(io, ion(1), NULL, 0) != 1 || pml_muon_plan(io, ion(1), blob, (I)io[10]) != 1) { printf(\"IBLOB2 fail\\n\"); return; }"
+    "    printf(\"IBLOB2 %llu %llu %llu\", (unsigned long long)io[10], (unsigned long long)io[11], (unsigned long long)(p + 256 - BA));"
+    "    for (uint64_t i = 0; i < io[10] / 8; ++i) printf(\" %u %u\", (unsigned)(blob[i] & 0xFFFFFFFFu), (unsigned)(blob[i] >> 32));"
+    "    printf(\"\\nITOFF2 %llu\", (unsigned long long)(io[8] - BA));"
+    "    for (int j = 0; j < 4; ++j) printf(\" %llu\", (unsigned long long)(io[96 + 4 * j] - BA));"
+    "    printf(\"\\nILAUNCH2\");"
+    "    const uint32_t *L = (const uint32_t *)(io + 17);"
+    "    for (uint64_t i = 0; i < io[16]; ++i) printf(\" %u:%u:%u:%u\", L[4 * i], L[4 * i + 1], L[4 * i + 2], L[4 * i + 3]);"
+    "    printf(\"\\n\");"
+    "    free(blob);"
+    "}"
     "/* Valid layouts (K = 1, K = 17 mixed incl. r > c and non-multiple-of-64, 4096^2 sizing, CPU + state) and the"
     " * max(R, C) = 2^30 column-tile boundary (2^24 column tiles in the 26-bit field) on both sides. */"
     "static void layout_cases(void) {"
@@ -1141,6 +1163,7 @@
     "    radix_cases();"
     "    null_probes();"
     "    interp_case();"
+    "    interp_case2();"
     "    parity();"
     "    parity_emb();"
     "    return 0;"
@@ -1539,11 +1562,48 @@
           (d2 (interp-check! wp ws (nth 2 ts) h (nth-tail toffs 8) (desc-of bl 2) t 2))
           (d3 (interp-check! wp ws (nth 3 ts) h (nth-tail toffs 12) (desc-of bl 3) t 3)))
       (check! "zero-gradient tensor: X stays exactly 0 (||U||_F = 0)" (f64= (maxabs (read-vec ws (nth 7 (desc-of bl 2)) 6 t 0 (f64-vec-make 6 0.0))) 0.0))
-      (print (cat "[PASS] Gate 4: ptx_interp full Muon step (K = 4: 3x5, bf16 7x2 r > c, zero-grad 2x3, 66x65 multi-tile; "
-                  "bit-exact momentum, X0 <= 1 bf16 ulp, max |dX| " (str d0) " / " (str d1) " / " (str d2) " / " (str d3)
-                  "; USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV step with clip 0.25 / eps 0.25: bit-exact momentum,"
-                  " X0 <= 1 bf16 ulp (clip + eps verified), W from X, model, zeroed grads; found_inf + ZERO_GRAD skip"
-                  " over 18 launches)"))
+      ;; Aligned 64x68 (ns=2) u64 fast paths (q_kc=1/0, ping-pong k0=0/32, kd%32!=0 tail k0=64, edge j0=64)
+      ;; + 2-byte-unaligned pointer offset fallback (+2B on xa/xb/a_p/b_p -> scalar staging, bit-exact parity).
+      (let* ((bl2 (find-tag ls "IBLOB2")) (buflen2 (tok-i bl2 3))
+             (offs2 (find-tag ls "ITOFF2")) (st2-off (tok-i offs2 1)) (toffs2 (cdr (cdr offs2)))
+             (launch2 (cdr (find-tag ls "ILAUNCH2")))
+             (tn2 (make-muten 64 68 nil (prand 4352 51 1.0 nil) (prand 4352 52 1.5 nil) (prand 4352 53 0.1 nil)))
+             (h2 (make-muhyp lr-st 0.9 2 1e-7 0.1 36 1.0))
+             (desc2 (desc-of bl2 0))
+             (m2a0 (interp-fill (wput-blob (make-map) (nth-tail bl2 4) 0) (list tn2) toffs2))
+             (m2a (wput (wput (wput (wput m2a0 (fx+ st2-off 24) (f64->f32-bits 1.0)) (fx+ st2-off 20) 0)
+                              (fx+ st2-off 88) 0) (fx+ st2-off 92) 1070596096))
+             (st2-addr (fx+ (interp-base) st2-off))
+             (_l2 (check! "aligned 64x68 ns=2 launch count = 9" (fx= (length launch2) 9)))
+             (b2p (interp-run! mods (list (nth 0 launch2) (nth 1 launch2))
+                               (sim/make-simbuf -1 'i32 (to-simbuf-lp m2a 0 (fxshr buflen2 2) (pvec-empty))) st2-addr))
+             (w2p (sim/simbuf-data b2p))
+             (w2a (sim/simbuf-data (interp-run! mods (cdr (cdr launch2)) b2p st2-addr)))
+             (da (interp-check! w2p w2a tn2 h2 toffs2 desc2 nil 4))
+             ;; Shift xa, xb, a_p, b_p workspace offsets in descriptor 0 by +2 bytes (2B-aligned, NOT 8B-aligned)
+             ;; to force p_vok=0 & q_vok=0 scalar fallback on every tile and phase, then verify bit-exact parity.
+             (m2u (wput64 (wput64 (wput64 (wput64 m2a 176 (fx+ (nth 6 desc2) 2)) 184 (fx+ (nth 7 desc2) 2))
+                                  192 (fx+ (nth 8 desc2) 2)) 200 (fx+ (nth 9 desc2) 2)))
+             (b2up (interp-run! mods (list (nth 0 launch2) (nth 1 launch2))
+                                (sim/make-simbuf -1 'i32 (to-simbuf-lp m2u 0 (fxshr buflen2 2) (pvec-empty))) st2-addr))
+             (w2up (sim/simbuf-data b2up))
+             (w2u (sim/simbuf-data (interp-run! mods (cdr (cdr launch2)) b2up st2-addr)))
+             (x-aln (read-vec w2a (nth 6 desc2) 4352 t 0 (f64-vec-make 4352 0.0)))
+             (x-una (read-vec w2u (fx+ (nth 6 desc2) 2) 4352 t 0 (f64-vec-make 4352 0.0)))
+             (w-aln (read-vec w2a (to-i (nth 0 toffs2)) 4352 nil 0 (f64-vec-make 4352 0.0)))
+             (w-una (read-vec w2u (to-i (nth 0 toffs2)) 4352 nil 0 (f64-vec-make 4352 0.0)))
+             (x0-una (read-vec w2up (fx+ (nth 6 desc2) 2) 4352 t 0 (f64-vec-make 4352 0.0)))
+             (x0-aln (read-vec w2p (nth 6 desc2) 4352 t 0 (f64-vec-make 4352 0.0))))
+        (check! "aligned 64x68 vs +2B unaligned fallback: X0 bit-exact" (fx= (ndiff x0-aln x0-una) 0))
+        (check! "aligned 64x68 vs +2B unaligned fallback: NS X bit-exact" (fx= (ndiff x-aln x-una) 0))
+        (check! "aligned 64x68 vs +2B unaligned fallback: master W bit-exact" (fx= (ndiff w-aln w-una) 0))
+        (print (cat "[PASS] Gate 4: ptx_interp full Muon step (K = 4: 3x5, bf16 7x2 r > c, zero-grad 2x3, 66x65 multi-tile; "
+                    "aligned 64x68 ns=2 u64 row/col ping-pong + k0=64 tail + +2B unaligned fallback bit-exact; "
+                    "bit-exact momentum, X0 <= 1 bf16 ulp, max |dX| " (str d0) " / " (str d1) " / " (str d2) " / " (str d3)
+                    " / 64x68=" (str da)
+                    "; USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV step with clip 0.25 / eps 0.25: bit-exact momentum,"
+                    " X0 <= 1 bf16 ulp (clip + eps verified), W from X, model, zeroed grads; found_inf + ZERO_GRAD skip"
+                    " over 18 launches)")))
       t)))
 
 ;; ---------------------------------------------------------------------------
