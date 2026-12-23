@@ -460,13 +460,13 @@
     "}\n"))
 
 ;; Compiles and executes the Gate 3 C11 probe under one (compiler, ISA flags) combination.
-(def- run-gate3-one! ((tmpdir str) (src str) (mmf str) (tag str) (cc str) (isa-flags (list str))) -> bool (!io !fs !fs-ro !exec)
+(def- run-gate3-one! ((tmpdir str) (src str) (mmf str) (tag str) (cc str) (isa-flags (list str)) (w7-flags (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((bin (sh/path-join tmpdir (cat "r16_fp_trap_" tag)))
          (argv (append (list cc "-std=c11" "-O3")
                        (append isa-flags
-                               (list "-ffp-contract=off" "-fno-fast-math"
-                                     "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I."
-                                     src "-o" bin "-pthread" "-lm"))))
+                               (append (list "-ffp-contract=off" "-fno-fast-math"
+                                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." src)
+                                       (append w7-flags (list "-o" bin "-pthread" "-lm"))))))
          (comp (sh/exec-cmd argv "")))
     (if (not (fx= (at comp 0) 0))
       (error (cat "Gate 3 compile failed (" tag "): " (at comp 2)))
@@ -485,20 +485,22 @@
       (progn (print "[SKIP] Gate 3: C compiler not found") t)
       (let* ((src (sh/path-join tmpdir "r16_fp_trap.c"))
              (mmf (sh/path-join tmpdir "r16_trunc.bin"))
+             (w7-flags (append (ok! "w7 leaves" (rb/emit-ptx-overlays-into "." tmpdir "w7-dlpack-feat"))
+                               (ok! "common leaves" (rb/emit-ptx-overlays-into "." tmpdir "common"))))
              (_w (write-file src (fp-trap-c-src))))
         (cond
           ((not (null gcc-p))
            (progn
-             (run-gate3-one! tmpdir src mmf "gcc_native" (str gcc-p) (list "-march=native"))
-             (run-gate3-one! tmpdir src mmf "gcc_avx2" (str gcc-p) (list "-mavx2" "-mno-avx512f"))
+             (run-gate3-one! tmpdir src mmf "gcc_native" (str gcc-p) (list "-march=native") w7-flags)
+             (run-gate3-one! tmpdir src mmf "gcc_avx2" (str gcc-p) (list "-mavx2" "-mno-avx512f") w7-flags)
              t))
           ((null clang-p)
-           (run-gate3-one! tmpdir src mmf "cc_native" (str cc-fb) (list "-march=native")))
+           (run-gate3-one! tmpdir src mmf "cc_native" (str cc-fb) (list "-march=native") w7-flags))
           (t t))
         (if (not (null clang-p))
           (progn
-            (run-gate3-one! tmpdir src mmf "clang_native" (str clang-p) (list "-march=native"))
-            (run-gate3-one! tmpdir src mmf "clang_avx2" (str clang-p) (list "-mavx2" "-mno-avx512f"))
+            (run-gate3-one! tmpdir src mmf "clang_native" (str clang-p) (list "-march=native") w7-flags)
+            (run-gate3-one! tmpdir src mmf "clang_avx2" (str clang-p) (list "-mavx2" "-mno-avx512f") w7-flags)
             t)
           t)
         (print "  [OK] Gate 3 passed (0 FP traps across 725 shapes x native/AVX2, GCC+Clang, 4/4 SIGBUS recoveries)")

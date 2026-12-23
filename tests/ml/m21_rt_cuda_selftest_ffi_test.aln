@@ -587,7 +587,7 @@
       "  KO(RtCompiledPlan, cg_n_scratch), KO(RtCompiledPlan, cg_patch_enable), KO(RtCompiledPlan, cg_patch_release),"
       "  KO(RtCompiledPlan, cg_replays), KO(RtCompiledPlan, cg_scratch_bufs), KO(RtCompiledPlan, id),"
       "  KO(RtCompiledPlan, ops), KO(RtCublasLt, destroy), KO(RtCublasLt, handle), KO(RtCublasLt, n_spare_graph_ws),"
-      "  KO(RtCublasLt, plan_ws), KO(RtCublasLt, spare_graph_ws), KO(RtCudaCastEnt, ctx), KO(RtCudaCastEnt, mod),"
+      "  KO(RtCublasLt, plan_ws), { \"RtCublasLt.spare_graph_ws\", (uint64_t)offsetof(RtCublasLt, lease.spare_graph_ws), NULL }, { \"RtCublasLt.spare_graph_ws#\", (uint64_t)sizeof(((RtCublasLt *)0)->lease.spare_graph_ws), NULL }, KO(RtCudaCastEnt, ctx), KO(RtCudaCastEnt, mod),"
       "  KO(RtCudaCastEnt, st), KO(RtCudaGraph, engine_owned), KO(RtCudaGraph, exec), KO(RtCudaGraph, failed_capture),"
       "  KO(RtCudaGraph, id), KO(RtCudaGraph, in_use), KO(RtCudaGraph, lora_ws), KO(RtCudaGraph, lora_ws.count),"
       "  KO(RtCudaGraph, lora_ws.entries[0].stream), KO(RtCudaGraph, lora_ws.entries[1].stream),"

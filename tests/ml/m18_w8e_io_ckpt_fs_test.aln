@@ -582,7 +582,7 @@
                       "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                       "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                       "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                      "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                      "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
                       "-Iext/ml/build" "-Iext/ml"))
          (jobs (list (vec "rt_o2" (append (cons l-cc cdefs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil 300)
                      (vec "lib_o2" (append (cons l-cc cdefs) (list "-fPIC" "-c" "ext/ml/alien_ml_rt_lib.c" "-o" lib-o)) nil nil 300)
@@ -1311,7 +1311,7 @@
                         "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                         "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                         "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
                         "-Iext/ml/build" "-Iext/ml"))
            (rcm (sh/exec-cmd (append (cons (str clang) mdefs)
                                      (append (list msrc) (append link-objs (list "-o" m-exe "-pthread" "-ldl" "-lm")))) "")))
