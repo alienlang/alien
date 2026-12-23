@@ -4,7 +4,7 @@
 ;;; lib/ml_mobile/ampk_plan_check.aln and lib/ml_mobile/ampk_plan_ops_check.aln over all predicates 1 to 7 and
 ;;; canonical/tight layouts, full positive plans across all four model kinds, 1,024-buffer scale fixtures,
 ;;; encoder refusals, 50,000 random plan mutants in --full under MemoryMax=4G, and mutation self-checks over
-;;; ampk_plan.c, ampk_plan_ops.c and ampk_internal.h.
+;;; ampk_plan.c, ampk_plan_ops.c, ampk_internal.h and the shared ampk_view_s.aln geometry.
 ;;; Usage: test_plan.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_plan.aln --emit DIR   (writes DIR/plan_fixtures.bin and DIR/plan_expected.txt)
 
@@ -415,18 +415,11 @@
         (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? 0 : rows != 0")
         (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? rows == 0 : 0")
         (cons " || (mode == AMPK_ROWS_N && !has_step) ||" " ||") (cons "(tensor && mode != AMPK_ROWS_CONST)) {" "0) {")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb <= stride && off < AMPK_VALUE_LIMIT;")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && off < AMPK_VALUE_LIMIT;")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && rb <= stride;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return stride == 0 && rb == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && rb == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rb == 0;")
-        (cons "return stride == row_size && rb == row_size && " "return rb == row_size && ") (cons "&& rb == row_size && off % row_size == 0" "&& off % row_size == 0")
-        (cons " && off % row_size == 0 && " " && ") (cons " && off / row_size <= trows && " " && ")
-        (cons " && rows <= trows - off / row_size;" ";") (cons "AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) {" "AMPK_TENSOR_ENTRY * id + 4) != AMPK_LAYOUT_GGUF) {")
-        (cons "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);" "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24);")
-        (cons "*row_bytes = (uint64_t)(ampk_le32(e + 16) / elems) * bytes;" "*row_bytes = (uint64_t)ampk_le32(e + 16) * bytes;")
+        ;; Pin the C record selection and forwarding. mlm_view mutates the byte geometry itself.
+        (cons "AMPK_TENSOR_ENTRY * id : NULL" "AMPK_TENSOR_ENTRY * 0 : NULL")
+        (cons "tensor ? AMPK_TENSOR_ENTRY : 0" "0")
+        (cons "v, AMPK_VIEW_ENTRY)) return" "v, 0)) return")
+        (cons "if (ampk_view_check(" "if (0 && ampk_view_check(")
         (cons "opcode < AMPK_OP_EMBED || " "") (cons "opcode > AMPK_OP_MAX || " "")
         (cons "opcode > AMPK_OP_MAX || " "opcode >= AMPK_OP_MAX || ") (cons "n > AMPK_OP_SLOTS || " "")
         (cons "o[AMPK_O_RESERVED8] != 0 ||" "0 ||") (cons "ampk_le16(o + AMPK_O_RESERVED16) != 0) {" "0) {")
@@ -497,9 +490,9 @@
         (cons "uint32_t need_samples = (i0 - 1u) * 160u + 400u;" "uint32_t need_samples = 400u;")
         (cons "(bs->row_end_ovf || bs->stride != bs->max_row_end))" "0)")))
 
-;; Shared block-geometry mutation in ext/ml_mobile/ampk_internal.h exercised by tensor_rows in ampk_plan.c.
+;; The C boundary must retain the first bad view's exact position.
 (def- internal-mutations () -> (list (pair str str))
-  (list (cons "case AMPK_DT_Q8_0: *elems = 32; *bytes = 34;" "case AMPK_DT_Q8_0: *elems = 32; *bytes = 36;")))
+  (list (cons "d->where = where;" "d->where = check == 87 ? 0 : where;")))
 
 ;; Build and run every plan, plan-ops and internal-helper mutation; returns failures.
 (def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)

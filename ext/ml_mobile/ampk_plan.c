@@ -28,19 +28,6 @@ static int check_programs(const uint8_t *p, const ampk_prefix_info *pi, ampk_dia
     uint32_t want = kind_programs(ampk_meta32(pi, AMPK_M_MODEL_KIND)); for (uint32_t k = 1; k <= 4; k++) if (((seen ^ want) & (1u << (k - 1))) != 0) return REJ(PROGRAM_SET, k);
     return AMPK_OK;
 }
-static void tensor_rows(const uint8_t *ts, uint32_t id, uint64_t *rows, uint64_t *row_bytes) {
-    const uint8_t *e = ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id; uint32_t elems = 1, bytes = 1; ampk_block_geometry(ampk_le16(e + 4), &elems, &bytes);
-    *rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);
-    *row_bytes = (uint64_t)(ampk_le32(e + 16) / elems) * bytes;
-}
-static int view_bytes_ok(const uint8_t *v, const uint8_t *ts, int tensor, uint32_t id, uint32_t rows) {
-    uint32_t stride = ampk_le32(v + AMPK_V_STRIDE), rb = ampk_le32(v + AMPK_V_ROW_BYTES); uint64_t off = ampk_le64(v + AMPK_V_OFFSET), trows, row_size;
-    if (!tensor) return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;
-    tensor_rows(ts, id, &trows, &row_size);
-    if (ampk_le16(ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) { return off == 0 && stride == 0 && rb == 0 && rows == trows; }
-    if (row_size == 0) return 0;
-    return stride == row_size && rb == row_size && off % row_size == 0 && off / row_size <= trows && rows <= trows - off / row_size;
-}
 static int check_views(const uint8_t *p, const uint8_t *ts, const ampk_prefix_info *pi, ampk_diag *d) {
     uint32_t np = ampk_le32(p + AMPK_P_PROGRAMS), nv = ampk_le32(p + AMPK_P_VIEWS), nt = ampk_le32(ts), nbuf = ampk_meta32(pi, AMPK_M_BUFFER_COUNT);
     int has_step = (kind_programs(ampk_meta32(pi, AMPK_M_MODEL_KIND)) & 1u) != 0; const uint8_t *v0 = p + 16 + 16u * np;
@@ -50,7 +37,8 @@ static int check_views(const uint8_t *p, const uint8_t *ts, const ampk_prefix_in
         int tensor = (target & AMPK_VIEW_TENSOR) != 0; uint32_t id = target & ~AMPK_VIEW_TENSOR;
         if (tensor ? id >= nt : id >= nbuf) return REJ(VIEW_TARGET, i);
         if ((mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0) || (mode == AMPK_ROWS_N && !has_step) || (tensor && mode != AMPK_ROWS_CONST)) { return REJ(VIEW_ROWS, i); }
-        if (!view_bytes_ok(v, ts, tensor, id, rows)) return REJ(VIEW_BYTES, i);
+        const uint8_t *e = tensor ? ts + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * id : NULL;
+        if (ampk_view_check(e, tensor ? AMPK_TENSOR_ENTRY : 0, v, AMPK_VIEW_ENTRY)) return REJ(VIEW_BYTES, i);
     }
     return AMPK_OK;
 }
