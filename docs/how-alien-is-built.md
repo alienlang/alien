@@ -30,8 +30,8 @@ lives in [`AGENTS.md`](../AGENTS.md) (plus domain playbooks under [`docs/agents/
   ([`docs/agents/review.md`](agents/review.md#1-mandatory-3-frontier-llm-adversarial-review-protocol)):**
   Zero unreviewed code is pushed to `main`. Full independent read-only 3-model adversarial
   `APPROVE (0C/0H/0M)` across all three frontier model families (Gemini `gemini-4-neon`, Claude
-  `claude-opus-5-5`, and GPT `gpt-6.2-sol` with OpenAI frontier sibling fallback
-  `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` only on false-positive `cyber_policy` refusal or outage) is
+  `claude-opus-5-6`, and GPT `gpt-6.3-astra`, with [same-family fallbacks](agents/review.md)
+  only during an outage or rate limit) is
   mandatory for all [`src/`](../src/), [`ext/`](../ext/), proof/security/crypto/vault/TLS/session/ACR
   changes, hooks/CI/`Makefile`, external PRs, and wave consolidations; even small
   `lib/`/`tools/`/[`tests/`](../tests/)/`examples/` commits require at least one independent cross-family
