@@ -274,7 +274,8 @@
                      (r6 (if (fx= r5 0) (run-fault-crash-matrix root wd cc hc-obj) r5))
                      (r7 (if (fx= r6 0) (run-wave5a-fence-check root wd cc hc-obj) r6))
                      (r8 (if (fx= r7 0) (run-wave5a-wipe-check root wd cc hc-obj) r7))
-                     (r9 (if (fx= r8 0) (run-w6a-r3-cabi-check root wd cc) r8)))
+                     (r8b (if (fx= r8 0) (run-w11m-rot-check root wd cc hc-obj) r8))
+                     (r9 (if (fx= r8b 0) (run-w6a-r3-cabi-check root wd cc) r8b)))
                 r9))))))))
 
 ;; Build Pure-Alien C-ABI driver source verifying adm_store_destroy_name no-valid-slot durability gating.
@@ -719,6 +720,184 @@
         (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] wave5a_wipe_probe (67 checks, 0 failures)"))
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] wave5a_wipe_probe run: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Emit the Wave 11M white-box rotation/obsolete driver part 1: shared helpers plus a mock R1 executor that answers
+;; the OP-MAINTAIN rotate-start (op 70) with a crafted ADMR naming g_bad and swallows OP-MANIFEST-FAILED (op 69).
+(def- w11m-rot-src-a () -> str
+  (cat "#if !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif\n"
+       "#include \"adm_core.c\"\n"
+       "static int g_checks, g_fails, g_arm, g_mf;\n"
+       "static char g_bad[64];\n"
+       "static size_t g_bad_len;\n"
+       "#define CHECK(ok, label) \\\n"
+       "  do { ++g_checks; if (!(ok)) { ++g_fails; fprintf(stderr, \"[FAIL] %s\\n\", (label)); } } while (0)\n"
+       (wipe/render)
+       "static void w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }\n"
+       "static void w64(uint8_t *p, int64_t v) { memcpy(p, &v, 8u); }\n"
+       "static int64_t rot_mock(int64_t h, void *req, int64_t rl, void *dst, int64_t cap) {\n"
+       "  uint32_t op = (req != NULL && rl >= 16) ? adm_get_le32((const uint8_t *)req + 12u) : 0u;\n"
+       "  uint8_t *d = (uint8_t *)dst, *p = d + 16; size_t ln = g_bad_len;\n"
+       "  size_t n = 16u + 10u + ln + 41u + 18u + 5u + 65536u + 4u;\n"
+       "  if (!g_arm || (op != 69u && op != 70u)) return adm_exec_into_r1(h, req, rl, dst, cap);\n"
+       "  if (op == 69u) n = 21u;\n"
+       "  if (cap < (int64_t)n) return -1;\n"
+       "  memset(d, 0, n); memcpy(d, \"ADMR\", 4u); w32(d + 4, 1u); w32(d + 8, (uint32_t)n);\n"
+       "  if (op == 69u) { g_mf++; w32(d + 17, adm_crc32c(d, 17u)); return 21; }\n"
+       "  p[0] = 7u; w32(p + 1, 5u); p[5] = 5u; w32(p + 6, (uint32_t)ln); memcpy(p + 10, g_bad, ln); p += 10u + ln;\n"
+       "  p[0] = 6u; w32(p + 1, 36u); p += 41; p[0] = 3u; w64(p + 1, 1); p[9] = 3u; w64(p + 10, 77); p += 18;\n"
+       "  p[0] = 6u; w32(p + 1, 65536u); w32(d + n - 4u, adm_crc32c(d, n - 4u)); return (int64_t)n;\n"
+       "}\n"
+       "static int32_t wr(AdmDbHandle *db, int pk, uint8_t *resp) {\n"
+       "  size_t rlen = 0u; const uint8_t *req = wp_writes[pk - 1];\n"
+       "  return adm_db_write_raw(db, req, adm_get_le32(req + 8), 0, resp, 262144u, &rlen);\n"
+       "}\n"
+       "static bool fex(AdmDbHandle *db, const char *nm, uint64_t *sz) {\n"
+       "  uint64_t z = 0u; bool ok = adm_store_handle_file_size(&db->store_h, nm, &z) == ADM_OK;\n"
+       "  if (sz != NULL) *sz = z;\n"
+       "  return ok;\n"
+       "}\n"
+       "static int32_t rotate(AdmDbHandle *db) {\n"
+       "  pthread_mutex_lock(&db->op_mu); int32_t st = pump_rotate_log_locked(db); pthread_mutex_unlock(&db->op_mu);\n"
+       "  return st;\n"
+       "}\n"
+       "static AdmDbHandle *dopen(AdmShell *sh, const char *nm, const AdmSealKeyConfig *sc) {\n"
+       "  AdmDbHandle *db = NULL; int32_t w = 0, d = 0;\n"
+       "  int32_t st = (sc != NULL) ? adm_db_open_sealed(sh, nm, 1, sc, &db, &w, &d)\n"
+       "                             : adm_db_open(sh, nm, 1, &db, &w, &d);\n"
+       "  CHECK(st == ADM_OK && db != NULL, \"w11m: open\");\n"
+       "  return (st == ADM_OK) ? db : NULL;\n"
+       "}\n"))
+
+;; Emit part 2: in-place rotation (unsealed 36-byte / sealed 100-byte log headers), failed-unlink retry reclamation
+;; through adm_s_obs_name, and fail-closed rejection of non-canonical rotate-start log names (no write, poisoned).
+(def- w11m-rot-src-b () -> str
+  (cat "static void rot_ok(AdmShell *sh, const char *nm, const AdmSealKeyConfig *sc, int pk, uint64_t hb,\n"
+       "                   uint8_t *resp) {\n"
+       "  AdmDbHandle *db = dopen(sh, nm, sc); char exp[64], old[64]; uint64_t sz = 0u;\n"
+       "  if (db == NULL) return;\n"
+       "  CHECK(wr(db, pk, resp) == ADM_OK, \"rot: write before\");\n"
+       "  uint64_t s0 = db->active_log_seq, g0 = db->manifest_gen;\n"
+       "  uint64_t nx = (db->next_log_seq > s0) ? db->next_log_seq : s0 + 1u;\n"
+       "  snprintf(old, sizeof(old), \"%s\", db->active_log_name);\n"
+       "  snprintf(exp, sizeof(exp), \"log-%llu.adml\", (unsigned long long)nx);\n"
+       "  CHECK(rotate(db) == ADM_OK, \"rot: pump_rotate_log_locked\");\n"
+       "  CHECK(db->active_log_seq == nx && strcmp(db->active_log_name, exp) == 0 && db->manifest_gen > g0,\n"
+       "        \"rot: canonical active log + manifest generation\");\n"
+       "  CHECK(fex(db, exp, &sz) && sz == hb && fex(db, old, NULL), \"rot: new log header written, old log kept\");\n"
+       "  CHECK(wr(db, pk + 1, resp) == ADM_OK && adm_db_close(db) == ADM_OK, \"rot: write after + close\");\n"
+       "  db = dopen(sh, nm, sc); if (db == NULL) return;\n"
+       "  CHECK(db->active_log_seq >= nx && fex(db, exp, NULL), \"rot: reopen recovers the rotated log\");\n"
+       "  CHECK(wr(db, pk + 2, resp) == ADM_OK, \"rot: write after reopen\");\n"
+       "  CHECK(adm_db_close(db) == ADM_OK, \"rot: close reopened\");\n"
+       "}\n"
+       "static void obs_retry(AdmShell *sh, uint8_t *resp) {\n"
+       "  AdmDbHandle *db = dopen(sh, \"w11m_u\", NULL); char old[64]; size_t rlen = 0u;\n"
+       "  if (db == NULL) return;\n"
+       "  CHECK(wr(db, 7, resp) == ADM_OK, \"obs: write\");\n"
+       "  snprintf(old, sizeof(old), \"%s\", db->active_log_name);\n"
+       "  CHECK(rotate(db) == ADM_OK && strcmp(db->active_log_name, old) != 0, \"obs: rotate away from old log\");\n"
+       "  AdmFaultHooks *f = &adm_shell_store(sh)->faults;\n"
+       "  f->fail_op = ADM_FAULT_UNLINK; f->fail_match_name = old; f->fail_errno = EIO; f->fail_countdown = 0;\n"
+       "  f->fail_once = true;\n"
+       "  CHECK(wr(db, 8, resp) == ADM_OK, \"obs: write 2\");\n"
+       "  CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK, \"obs: ckpt 1\");\n"
+       "  CHECK(f->fail_op == ADM_FAULT_NONE && db->retry_obs.cnt == 1u &&\n"
+       "        strcmp(db->retry_obs.items[0], old) == 0 &&\n"
+       "        db->has_more_obsolete && fex(db, old, NULL), \"obs: failed unlink retained in retry_obs\");\n"
+       "  f->fail_match_name = NULL;\n"
+       "  CHECK(wr(db, 9, resp) == ADM_OK, \"obs: write 3\");\n"
+       "  CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK, \"obs: ckpt 2\");\n"
+       "  CHECK(db->retry_obs.cnt == 0u && !fex(db, old, NULL) && fex(db, db->active_log_name, NULL),\n"
+       "        \"obs: retry reclaimed old log, active log kept\");\n"
+       "  CHECK(adm_db_close(db) == ADM_OK, \"obs: close\");\n"
+       "}\n"
+       "static void rot_reject(AdmShell *sh, int v, uint8_t *resp) {\n"
+       "  AdmDbHandle *db = dopen(sh, \"w11m_u\", NULL); char old[64];\n"
+       "  if (db == NULL) return;\n"
+       "  CHECK(wr(db, 10 + (v & 1), resp) != ADM_ERR_POISONED, \"rej: write\");\n"
+       "  uint64_t s0 = db->active_log_seq, nx = (db->next_log_seq > s0) ? db->next_log_seq : s0 + 1u;\n"
+       "  unsigned long long b = (unsigned long long)nx;\n"
+       "  if (v == 0) g_bad_len = (size_t)snprintf(g_bad, sizeof(g_bad), \"log-%llu.adml\", b + 7u);\n"
+       "  else if (v == 1) g_bad_len = (size_t)snprintf(g_bad, sizeof(g_bad), \"seg-1-0.adms\");\n"
+       "  else if (v == 2) g_bad_len = (size_t)snprintf(g_bad, sizeof(g_bad), \"log-0%llu.adml\", b);\n"
+       "  else if (v == 3) g_bad_len = (size_t)snprintf(g_bad, sizeof(g_bad), \"log-%llu.admx\", b);\n"
+       "  else { size_t pl = (size_t)snprintf(g_bad, sizeof(g_bad), \"log-%llu.adml\", b);\n"
+       "         memcpy(g_bad + pl + 1u, \"suffix\", 6u); g_bad_len = pl + 7u; }\n"
+       "  snprintf(old, sizeof(old), \"%s\", db->active_log_name);\n"
+       "  g_arm = 1; g_mf = 0; int32_t st = rotate(db); g_arm = 0;\n"
+       "  CHECK(st == ADM_ERR_POISONED && g_mf == 1 && atomic_load(&db->state) == (int32_t)ADM_DB_POISONED,\n"
+       "        \"rej: non-canonical rotate-start name poisons after OP-MANIFEST-FAILED\");\n"
+       "  CHECK(strcmp(db->active_log_name, old) == 0 && db->active_log_seq == s0 && !fex(db, g_bad, NULL),\n"
+       "        \"rej: no log written, active log unchanged\");\n"
+       "  (void)adm_db_close(db);\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  char tmp[1024], root[1100];\n"
+       "  if (argc != 2 || snprintf(tmp, sizeof(tmp), \"%s/w11m_rot_XXXXXX\", argv[1]) >= (int)sizeof(tmp)) return 1;\n"
+       "  if (mkdtemp(tmp) == NULL) return 1;\n"
+       "  snprintf(root, sizeof(root), \"%s/AlienDB-Mobile-v1\", tmp);\n"
+       "  AdmConfig cfg = { .root_dir = root, .container_dir = tmp }; AdmShell *sh = NULL;\n"
+       "  if (adm_shell_create(&cfg, &sh) != ADM_OK || sh == NULL) return 1;\n"
+       "  adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;\n"
+       "  sh->r1_exec_into = rot_mock;\n"
+       "  uint8_t kd[32], ka[32], ks[32];\n"
+       "  for (int i = 0; i < 32; i++) {\n"
+       "    kd[i] = (uint8_t)(16 + i); ka[i] = (uint8_t)(48 + i); ks[i] = (uint8_t)(80 + i);\n"
+       "  }\n"
+       "  AdmSealKeyConfig sc = { .db_id = kd, .db_id_len = 32u, .dek_atrest = ka, .dek_atrest_len = 32u,\n"
+       "                          .group_id = 1u, .dek_sync = ks, .dek_sync_len = 32u };\n"
+       "  uint8_t *resp = (uint8_t *)malloc(262144u); size_t rlen = 0u, csz = adm_get_le32(wp_create[0] + 8);\n"
+       "  if (resp == NULL) return 1;\n"
+       "  uint64_t hb8 = UINT64_C(8) * 1024u * 1024u;\n"
+       "  CHECK(adm_db_create(sh, \"w11m_u\", ADM_DUR_MODE_FULL, hb8, wp_create[0], csz, resp, 262144u,\n"
+       "                      &rlen) == ADM_OK, \"create unsealed\");\n"
+       "  CHECK(adm_db_create_sealed(sh, \"w11m_s\", ADM_DUR_MODE_FULL, hb8, &sc, wp_create[0], csz, resp, 262144u,\n"
+       "                             &rlen) == ADM_OK, \"create sealed\");\n"
+       "  rot_ok(sh, \"w11m_u\", NULL, 1, ADM_ADML_HEADER_BYTES, resp);\n"
+       "  rot_ok(sh, \"w11m_s\", &sc, 1, ADM_ADME_LOG_HEADER_BYTES, resp);\n"
+       "  obs_retry(sh, resp);\n"
+       "  for (int v = 0; v < 5; v++) rot_reject(sh, v, resp);\n"
+       "  AdmDbHandle *db = dopen(sh, \"w11m_u\", NULL);\n"
+       "  if (db != NULL) CHECK(wr(db, 12, resp) == ADM_OK && adm_db_close(db) == ADM_OK, \"reopen after rejects\");\n"
+       "  CHECK(adm_db_destroy(sh, \"w11m_u\") == ADM_OK && adm_db_destroy(sh, \"w11m_s\") == ADM_OK, \"destroy\");\n"
+       "  CHECK(adm_shell_destroy(sh) == ADM_OK, \"shell_destroy\");\n"
+       "  free(resp);\n"
+       "  if (g_fails != 0) {\n"
+       "    fprintf(stderr, \"[FAIL] w11m_rot_drv: %d/%d failed\\n\", g_fails, g_checks); return 1;\n"
+       "  }\n"
+       "  printf(\"[PASS] w11m_rot_drv (%d checks: in-place unsealed + sealed WAL rotation, failed-unlink retry \"\n"
+       "         \"reclaim, 4 non-canonical rotate-start names rejected)\\n\", g_checks);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Compile and run the Wave 11M white-box rotation/obsolete driver (real engine + seal profiles) under ASan/UBSan.
+(def- run-w11m-rot-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((drv-c (sh/path-join wd "w11m_rot_drv.c"))
+         (drv-exe (sh/path-join wd "w11m_rot_drv"))
+         (_w (write-file drv-c (cat (w11m-rot-src-a) (w11m-rot-src-b))))
+         (asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+         (_sk (if (not (eq (car p-asan) 'ok)) (print "[SKIP] w11m_rot_drv sanitizers: ASan/UBSan unavailable") nil))
+         (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+         (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c") drv-c
+                     (sh/path-join wd "profile_full_native.o") (sh/path-join wd "profile_seal_native.o") hc-obj
+                     (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                     (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_core_s.o")))
+         (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DADM_HAS_SEAL"
+                            (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                      (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] w11m_rot_drv link: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list drv-exe wd) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] w11m_rot_drv"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] w11m_rot_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
 ;; Compile and execute a Pure-Alien C-ABI regression driver verifying adm_s_adrs_verify_step mode 2/3 bounds.
 (def- run-hc-adrs-step-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -2108,6 +2287,12 @@
        "  if (rb_at(ws, rq, ft, 14, 1) != -1 || ws[32] != -1) return 60;\n"
        "  memset(ws, 0, sizeof(ws)); ws[0] = 3; ws[1] = 100; ws[2] = 1; ws[14] = 2; ws[15] = -500;\n"
        "  if (rb_at(ws, rq, ft, 14, 1) != -1 || ws[32] != -1) return 61;\n"
+       "  for (int ph = 5; ph <= 12; ph += 7) {\n"
+       "    memset(ws, 0, sizeof(ws)); ws[43] = 65537; ws[44] = 32;\n"
+       "    if (rb_at(ws, rq, ft, ph, 1) != -1 || ws[32] != -1) return 62;\n"
+       "    memset(ws, 0, sizeof(ws)); ws[43] = 65536; ws[44] = 32;\n"
+       "    if (rb_at(ws, rq, ft, ph, 1) != 1 || rq[0] != 1 || rq[1] != 1 || rq[3] != 65536) return 63; }\n"
+       "  memset(ws, 0, sizeof(ws)); ws[44] = 4116; ws[40] = 1024; if (rb_at(ws, rq, ft, 9, 1) != 1) return 64;\n"
        "  return 0;\n}\n"))
 
 ;; Build part 5c: 20,000-case adm_s_hc_adrs_io load/store differential and direct fail-closed io edges.
@@ -2143,7 +2328,18 @@
        "      if (adm_s_hc_adrs_io(d, m, NULL, ln, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln - 1, ab, v) != 0 ||\n"
        "          adm_s_hc_adrs_io(d, m, g, -1, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln, NULL, v) != 0 ||\n"
        "          adm_s_hc_adrs_io(d, m, g, ln, ab, NULL) != 0) return 14;\n"
-       "    if (adm_s_hc_adrs_io(-1, m, g, ln, ab, v) != 0 || adm_s_hc_adrs_io(2, m, g, ln, ab, v) != 0) return 15; }\n"
+       "    if (adm_s_hc_adrs_io(-1, m, g, ln, ab, v) != 0 || adm_s_hc_adrs_io(3, m, g, ln, ab, v) != 0) return 15;\n"
+       "    int64_t a5[5] = { 0, 1, 1, 0, 67108948 };\n"
+       "    if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != ln ||\n"
+       "        adm_s_hc_adrs_io(2, m, g, ln, a5, v) != ln) return 18;\n"
+       "    a5[0] = 67108948; a5[4] = 0; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != ln) return 18;\n"
+       "    a5[0] = 67108949; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+       "    a5[0] = -1; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+       "    a5[0] = 0; a5[4] = 67108949; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19;\n"
+       "    a5[4] = INT64_MIN; if (adm_s_hc_adrs_io(2, m, NULL, 0, a5, NULL) != 0) return 19; }\n"
+       "  int64_t a6[5] = { 0, 0, 0, 0, 0 };\n"
+       "  if (adm_s_hc_adrs_io(2, 4, NULL, 0, a6, NULL) != 0 || adm_s_hc_adrs_io(2, -1, NULL, 0, a6, NULL) != 0 ||\n"
+       "      adm_s_hc_adrs_io(2, 0, NULL, 0, NULL, NULL) != 0) return 19;\n"
        "  for (size_t i = 0; i < sizeof(g); i++) if (g[i] != 165) return 16;\n"
        "  if (v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4 || v[4] != 5 || v[5] != 6) return 17;\n"
        "  (void)f; return 0;\n}\n"))
@@ -2359,12 +2555,92 @@
        "}\n"
        "int main(void) {\n"
        "  int r = names(); if (r == 0) r = ckpt(); if (r == 0) r = edges();\n"
+       "  if (r == 0) r = obs0(); if (r == 0) r = obs1(); if (r == 0) r = obs_edges();\n"
        "  if (r != 0) { printf(\"[FAIL] core_s name check %d\\n\", r); return r; }\n"
        "  printf(\"[PASS] adm_core_s engine-name differential (400000 names: %ld valid, %ld log-seq, \"\n"
        "         \"%ld canonical logs, %ld segs; 60000 ckpt name sets: %ld valid, %ld with new log, \"\n"
-       "         \"%ld rejects; fail-closed edges)\\n\", g_ok[0], g_ok[1], g_ok[2], g_ok[6], g_ok[3], g_ok[4],\n"
-       "         g_ok[5]);\n"
+       "         \"%ld rejects; 200000 obsolete-name classes: %ld deletable, %ld active; 20000 obsolete \"\n"
+       "         \"MvStr lists: %ld names, %ld NUL-cut, %ld long, %ld malformed; fail-closed edges)\\n\",\n"
+       "         g_ok[0], g_ok[1], g_ok[2], g_ok[6], g_ok[3], g_ok[4], g_ok[5], g_ob[0], g_ob[1], g_ob[2], g_ob[3],\n"
+       "         g_ob[4], g_ob[5]);\n"
        "  for (int i = 0; i < 7; i++) if (g_ok[i] < (i == 4 ? 100 : 1000)) return 20;\n"
+       "  for (int i = 0; i < 6; i++) if (g_ob[i] < 500) return 21;\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Build part 3: Wave 11M adm_s_obs_name differential. Mode 0 must match the pre-11M obsolete filter
+;; (adm_engine_file_name_valid && strcmp(name, active) != 0) over C strings with embedded NULs; mode 1 must match
+;; the pre-11M adm_s_rd_span_into + memcpy MvStr walk (C-string prefix, 64+ byte stop, malformed stop), keeping dst
+;; zero-padded on success and untouched (with io untouched on -1) otherwise.
+(def- core-s-obs-src () -> str
+  (cat "static long g_ob[6];\n"
+       "static int obs0(void) {\n"
+       "  char b[128], a[128];\n"
+       "  for (int it = 0; it < 200000; it++) {\n"
+       "    size_t p = gen(b); int k = (int)(rnd() % 4u); const char *act = a;\n"
+       "    memset(a, 0, sizeof(a));\n"
+       "    if (k == 0) memcpy(a, b, sizeof(a)); else if (k == 1) (void)gen(a); else if (k == 3) act = NULL;\n"
+       "    int64_t al = (act == NULL) ? 0 : (int64_t)(rnd() % 2u ? 64u : strlen(a));\n"
+       "    int64_t want = (adm_engine_file_name_valid(b) && (act == NULL || strcmp(b, act) != 0)) ? 1 : 0;\n"
+       "    int64_t got = adm_s_obs_name(0, (const uint8_t *)b, (int64_t)p, (const uint8_t *)act, al, NULL, 0, NULL);\n"
+       "    if (got != want) { printf(\"[FAIL] core_s obs_name mode 0 '%s' (%ld)\\n\", b, (long)got); return 30; }\n"
+       "    g_ob[0] += got; g_ob[1] += (act != NULL && adm_engine_file_name_valid(b) && strcmp(b, act) == 0); }\n"
+       "  return 0;\n"
+       "}\n"
+       "static int obs_step(const uint8_t *body, size_t bl, int64_t *pos) {\n"
+       "  char nm[64], rn[64]; int64_t sp[2] = { 0 }, want, io = *pos;\n"
+       "  int64_t np = adm_s_rd_span_into(body, (int64_t)bl, *pos, 5, sp, 0);\n"
+       "  memset(rn, 0, sizeof(rn)); memset(nm, 0x5a, sizeof(nm));\n"
+       "  if (np < 0) want = -1; else if (sp[1] >= 64) want = -2;\n"
+       "  else { memcpy(rn, body + sp[0], (size_t)sp[1]); want = (int64_t)strlen(rn); }\n"
+       "  int64_t got = adm_s_obs_name(1, body, (int64_t)bl, NULL, 0, (uint8_t *)nm, 64, &io);\n"
+       "  if (got != want || io != (want == -1 ? *pos : np)) return 31;\n"
+       "  for (int j = 0; j < 64; j++)\n"
+       "    if ((want < 0 && (uint8_t)nm[j] != 0x5au) || (want >= 0 && j >= want && nm[j] != 0)) return 32;\n"
+       "  if (want >= 0 && strcmp(nm, rn) != 0) return 33;\n"
+       "  g_ob[2] += (want > 0); g_ob[3] += (want >= 0 && want < sp[1]); g_ob[4] += (want == -2);\n"
+       "  g_ob[5] += (want == -1 && *pos < (int64_t)bl); *pos = np;\n"
+       "  return (want == -1) ? 1 : 0;\n"
+       "}\n"
+       "static int obs1(void) {\n"
+       "  uint8_t body[2048]; char b[128];\n"
+       "  for (int it = 0; it < 20000; it++) {\n"
+       "    size_t bl = 0; int cnt = 1 + (int)(rnd() % 12u);\n"
+       "    for (int k = 0; k < cnt && bl + 90u < sizeof(body); k++) {\n"
+       "      uint32_t n = (uint32_t)gen(b);\n"
+       "      if (rnd() % 9u == 0u) n = 60u + (uint32_t)(rnd() % 12u); else if (rnd() % 11u == 0u) n = 0u;\n"
+       "      body[bl] = 5u; memcpy(body + bl + 1u, &n, 4u); memcpy(body + bl + 5u, b, n); bl += 5u + n; }\n"
+       "    if (rnd() % 5u == 0u && bl > 0u) body[rnd() % bl] ^= (uint8_t)(1u << (rnd() % 8u));\n"
+       "    if (rnd() % 7u == 0u && bl > 0u) bl = (size_t)(rnd() % bl);\n"
+       "    int64_t pos = 0; int r = 0;\n"
+       "    for (int k = 0; k < cnt + 2 && r == 0; k++) r = obs_step(body, bl, &pos);\n"
+       "    if (r > 1) { printf(\"[FAIL] core_s obs_name mode 1 it=%d (%d)\\n\", it, r); return r; } }\n"
+       "  return 0;\n"
+       "}\n"
+       "static int obs_edges(void) {\n"
+       "  uint8_t body[16] = { 5, 3, 0, 0, 0, 'a', 'b', 'c' }, d[64]; int64_t io = 0;\n"
+       "  const uint8_t *ln = (const uint8_t *)\"log-7.adml\";\n"
+       "  char act[64] = \"log-7.adml\", act2[64] = \"log-70.adml\"; memset(d, 0xa5, sizeof(d));\n"
+       "  if (adm_s_obs_name(2, body, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+       "      adm_s_obs_name(-1, body, 8, NULL, 0, d, 64, &io) != -1) return 40;\n"
+       "  if (adm_s_obs_name(1, NULL, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+       "      adm_s_obs_name(1, body, 8, NULL, 0, NULL, 64, &io) != -1 ||\n"
+       "      adm_s_obs_name(1, body, 8, NULL, 0, d, 63, &io) != -1 ||\n"
+       "      adm_s_obs_name(1, body, 8, NULL, 0, d, 64, NULL) != -1) return 41;\n"
+       "  io = -1; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != -1) return 42;\n"
+       "  io = 4; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != 4) return 43;\n"
+       "  io = 0; if (adm_s_obs_name(1, body, 7, NULL, 0, d, 64, &io) != -1 || io != 0) return 44;\n"
+       "  if (adm_s_obs_name(1, body, -8, NULL, 0, d, 64, &io) != -1 || io != 0) return 45;\n"
+       "  for (int j = 0; j < 64; j++) if (d[j] != 0xa5) return 46;\n"
+       "  if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != 3 || io != 8 ||\n"
+       "      strcmp((char *)d, \"abc\") != 0) return 47;\n"
+       "  if (adm_s_obs_name(0, NULL, 10, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+       "      adm_s_obs_name(0, ln, -1, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+       "      adm_s_obs_name(0, ln, 10, NULL, 0, NULL, 0, NULL) != 1 ||\n"
+       "      adm_s_obs_name(0, ln, 10, ln, 10, NULL, 0, NULL) != 0 ||\n"
+       "      adm_s_obs_name(0, ln, 10, ln, -1, NULL, 0, NULL) != 1) return 48;\n"
+       "  if (adm_s_obs_name(0, ln, 10, (const uint8_t *)act, 64, NULL, 0, NULL) != 0 ||\n"
+       "      adm_s_obs_name(0, ln, 10, (const uint8_t *)act2, 64, NULL, 0, NULL) != 1) return 49;\n"
        "  return 0;\n"
        "}\n"))
 
@@ -2372,7 +2648,7 @@
 (def- run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((drv-c (sh/path-join wd "core_s_name_drv.c"))
          (drv-exe (sh/path-join wd "core_s_name_drv"))
-         (_w (write-file drv-c (cat (core-s-name-src-a) (core-s-name-src-b))))
+         (_w (write-file drv-c (cat (core-s-name-src-a) (core-s-obs-src) (core-s-name-src-b))))
          (asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
          (p-asan (sp/probe-sanitizer-flags asan-fl nil))
          (_sk (if (not (eq (car p-asan) 'ok)) (print "[SKIP] core_s_name_drv: ASan/UBSan runtime unavailable") nil))
