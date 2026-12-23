@@ -401,6 +401,64 @@
                    ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 64))))))
     (chk (and ok-t ok-big) "gif-valid-trans-and-lzw12" e0)))
 
+;; Sets index 3 at every in-range position of hits in an n-pixel frame of index 1.
+(def- set-hits ((v !u8-vec) (hits (list i64)) (n i64)) -> u8-vec
+  (cond
+    ((null hits) v)
+    ((fx< (car hits) n) (set-hits (u8-vec-set v (car hits) 3) (cdr hits) n))
+    (t (set-hits v (cdr hits) n))))
+
+;; Builds an n x 1 two-frame GIF: frame 1 all red (index 0), frame 2 green (index 1) with transparent index 3 at hits.
+(def- mk-gif-scan ((n i64) (hits (list i64))) -> str
+  (let* ((e1 (lzw/lzw-encode (u8-vec-make n 0) 2))
+         (e2 (lzw/lzw-encode (set-hits (u8-vec-make n 1) hits n) 2))
+         (gce (cat (u8 33) (u8 249) (u8 4) (u8 1) (u16le 0) (u8 3) (u8 0)))
+         (f2 (cat gce (u8 44) (u16le 0) (u16le 0) (u16le n) (u16le 1) (u8 0) (u8 2)
+                  (gif-subblocks e2 0 (len e2) (strbuf-new 256))))
+         (g1 (mk-gif-one n 1 0 0 n 1 0 2 (gif-subblocks e1 0 (len e1) (strbuf-new 256)) "")))
+    (cat (sub g1 0 (fx- (len g1) 1)) f2 (u8 59))))
+
+;; True when RGBA pixels [i, n) are red at hit positions (prior frame shows through) and green elsewhere.
+(def- scan-pixels-ok? ((bs u8-vec) (i i64) (n i64) (hits (list i64))) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((hit (not (null (member i hits))))
+           (p (fxshl i 2))
+           (ok (and (fx= (u8-vec-ref bs p) (if hit 255 0)) (fx= (u8-vec-ref bs (fx+ p 1)) (if hit 0 255))
+                    (fx= (u8-vec-ref bs (fx+ p 2)) 0) (fx= (u8-vec-ref bs (fx+ p 3)) 255))))
+      (and ok (scan-pixels-ok? bs (fx+ i 1) n hits)))))
+
+;; Decodes the n-pixel transparent-index scan GIF and checks that frame 2 composites exactly at hits.
+(def- scan-case-ok? ((n i64) (hits (list i64))) -> bool
+  (match (gif/gif-decode-frames (mk-gif-scan n hits))
+    ((res/Err _) nil)
+    ((res/Ok anim)
+     (let ((fs (gif/gifanimation-frames anim)))
+       (and (fx= (len fs) 2)
+            (scan-pixels-ok? (img/image-bytes (gif/gifframe-image (car (cdr fs)))) 0 n hits))))))
+
+;; Checks single hits at each probe offset below n, plus same-lane multi-block hits that must not cancel out.
+(def- check-scan-hits ((n i64) (probes (list i64)) (errs (list str))) -> (list str)
+  (cond
+    ((null probes)
+     (let ((e1 (chk (scan-case-ok? n (list (fx- n 1))) (cat "gif-scan-hit-last-n" (str n)) errs)))
+       (if (fx< n 64)
+         e1
+         (chk (and (scan-case-ok? n (list 5 21)) (scan-case-ok? n (list 0 16 32 48)))
+              (cat "gif-scan-hit-same-lane-n" (str n)) e1))))
+    ((fx< (car probes) n)
+     (check-scan-hits n (cdr probes)
+                      (chk (scan-case-ok? n (list (car probes))) (cat "gif-scan-hit-" (str (car probes)) "-n" (str n)) errs)))
+    (t (check-scan-hits n (cdr probes) errs))))
+
+;; Covers the 64/16/1-byte transparent-index scan at boundary lengths with an absent index and probe hits.
+(def- test-gif-trans-scan ((lens (list i64)) (errs (list str))) -> (list str)
+  (if (null lens)
+    (chk (is-err? (gif/gif-decode-frames (mk-gif-scan 0 nil))) "gif-scan-zero-area-rejected" errs)
+    (let* ((n (car lens))
+           (e1 (chk (scan-case-ok? n nil) (cat "gif-scan-absent-n" (str n)) errs)))
+      (test-gif-trans-scan (cdr lens) (check-scan-hits n (list 0 15 16 47 48 63 64) e1)))))
+
 ;; Deterministic xorshift-like PRNG step in 61-bit fixnum space.
 (def- prng-next ((st i64)) -> i64
   (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
@@ -462,7 +520,8 @@
          (e3 (test-valid-bmp e2))
          (e4 (test-malformed-gif e3))
          (e5 (test-valid-gif e4))
-         (e6 (test-adversarial-fuzz e5)))
-    (if (null e6)
+         (e6 (test-adversarial-fuzz e5))
+         (e7 (test-gif-trans-scan (list 1 15 16 17 63 64 65 127 128 129) e6)))
+    (if (null e7)
       "MEDIA_GIF_BMP_HARDENING_OK"
-      (cat "FAIL: " (car (reverse e6))))))
+      (cat "FAIL: " (car (reverse e7))))))

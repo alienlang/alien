@@ -11,7 +11,6 @@
 
   (import result :as res)
   (import db_mobile.ffi_slot :as sl)
-  (import db.types :as dbt)
 
   ;; Block on the C host command queue, write 24 bytes LE [op:i64, handle:i64, len_or_cap:i64] into out_cmd_24b,
   ;; and return 1 if a command was written or 0 for clean shutdown. Uses i32 return so extern-c never traps.
@@ -25,19 +24,6 @@
 
   ;; Deliver the i64 result code to the waiting producer thread on ctx.
   (extern-c host-post-reply "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
-
-  ;; Decode an 8-byte LE signed 64-bit integer from raw[off..off+8); returns (values val ok-i61?).
-  ;; Rejects any value outside [-2^60, 2^60 - 1] cleanly without BigInt promotion or trapping.
-  (def- read-cmd-i61 ((raw str) (off i64)) -> (values i64 bool)
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4)))
-           (top4 (fxand hi 4026531840)))
-      (cond
-        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top4 4026531840)
-         (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
-           (values (fx+ (dbt/DB-I61-MIN) low60) t)))
-        (t (values 0 nil)))))
 
   ;; Execute one ADM-CMD-EXEC command on tbl and return (updated-table . reply-code).
   (def- (run-exec s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (ptr int) (n i64) (n-ok bool)
@@ -91,9 +77,9 @@
     (if (fx= (host-wait-cmd ctx scratch) 0)
       (progn (host-post-reply ctx 0) 0)
       (let ((cmd-raw (ffi-read-str scratch 24)))
-        (bind (op op-ok) (read-cmd-i61 cmd-raw 0)
-          (bind (h h-ok) (read-cmd-i61 cmd-raw 8)
-            (bind (n n-ok) (read-cmd-i61 cmd-raw 16)
+        (bind (op op-ok) (sl/ffi-read-i61 cmd-raw 0)
+          (bind (h h-ok) (sl/ffi-read-i61 cmd-raw 8)
+            (bind (n n-ok) (sl/ffi-read-i61 cmd-raw 16)
               (if (and op-ok (fx= op (sl/ADM-CMD-SHUTDOWN)))
                 (progn (host-post-reply ctx 0) 0)
                 (let ((pr0 (if op-ok (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)
@@ -110,22 +96,6 @@
         (if (ffi-ptr-null? scratch)
           (sl/ADM-ABI-ERR-SPAN)
           (serve-loop ctx scratch (sl/ffi-table-empty 64) init-fn step-fn)))))
-
-  ;; Decode fixed 36-byte header + `imp-id` metadata buffer for serve-loop vector heap attach (opcode 23).
-  (def- srv-decode-vec-meta ((raw str)) -> (values bool i64 i64 i64 i64 i64 str)
-    (let ((n (len raw)))
-      (if (or (fx< n 47) (fx> n 292))
-        (values nil 0 0 0 0 0 "")
-        (bind (inc ok0) (read-cmd-i61 raw 0)
-          (bind (sid ok1) (read-cmd-i61 raw 8)
-            (bind (tid ok2) (read-cmd-i61 raw 16)
-              (bind (mb ok3) (read-cmd-i61 raw 24)
-                (let ((fl (bytes-u32-at raw 32))
-                      (imp (sub raw 36 n)))
-                  (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (fx>= (len imp) 11)
-                           (equal (sub imp 0 11) "vec-import-"))
-                    (values t inc sid tid mb fl imp)
-                    (values nil 0 0 0 0 0 ""))))))))))
 
   ;; Update payload of idle handle `h` inside `tbl` (used for bind-inc and export lanes-certified cache).
   (def- (srv-replace-idle s) ((tbl (sl/FfiSlotTable s)) (h i64) (new-p s)) -> (sl/FfiSlotTable s)
@@ -168,7 +138,7 @@
                       (mlen (bytes-u32-at sc-raw 24)))
                  (if (or (fx< mlen 47) (fx> mlen 292))
                    (cons tbl (sl/ADM-ABI-ERR-SPAN))
-                   (bind (mok inc sid tid mb fl imp) (srv-decode-vec-meta (sub sc-raw 28 (fx+ 28 mlen)))
+                   (bind (mok inc sid tid mb fl imp) (sl/ffi-decode-vec-meta (sub sc-raw 28 (fx+ 28 mlen)))
                      (if (or (not mok) (not (funcall owner-fn (sl/ffislot-payload slot) inc imp)))
                        (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
                        (let* ((eb (ext-bytes-from-str (ffi-read-str raw-ptr raw-len)))
@@ -204,7 +174,7 @@
           (let ((slot (cdr chk)))
             (if (null slot)
               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-              (bind (sid s-ok) (read-cmd-i61 (ffi-read-str scratch 32) 24)
+              (bind (sid s-ok) (sl/ffi-read-i61 (ffi-read-str scratch 32) 24)
                 (if (not s-ok)
                   (cons tbl (sl/ADM-ABI-ERR-RANGE))
                   (let* ((er (funcall export-fn (sl/ffislot-payload slot) sid))
@@ -232,9 +202,9 @@
     (if (fx= (host-wait-cmd ctx scratch) 0)
       (progn (host-post-reply ctx 0) 0)
       (let ((cmd-raw (ffi-read-str scratch 24)))
-        (bind (op op-ok) (read-cmd-i61 cmd-raw 0)
-          (bind (h h-ok) (read-cmd-i61 cmd-raw 8)
-            (bind (n n-ok) (read-cmd-i61 cmd-raw 16)
+        (bind (op op-ok) (sl/ffi-read-i61 cmd-raw 0)
+          (bind (h h-ok) (sl/ffi-read-i61 cmd-raw 8)
+            (bind (n n-ok) (sl/ffi-read-i61 cmd-raw 16)
               (if (and op-ok (fx= op (sl/ADM-CMD-SHUTDOWN)))
                 (progn (host-post-reply ctx 0) 0)
                 (let ((pr0 (cond
