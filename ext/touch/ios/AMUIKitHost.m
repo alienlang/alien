@@ -21,8 +21,8 @@ _Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, s
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
-/* am_uikit_s_ui_enum / text_rev / pres_layout / pres_plan / sf_symbol (template weights) mirror these UIKit + wire
- * values. */
+/* am_uikit_s_ui_enum / text_rev / pres_layout / pres_plan / sf_symbol (template weights) / img_src (content modes)
+ * mirror these UIKit + wire values. */
 _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2 &&
                UIViewContentModeScaleToFill == 0 && UIViewContentModeScaleAspectFit == 1 &&
                UIViewContentModeScaleAspectFill == 2 && UIKeyboardTypeDefault == 0 && UIKeyboardTypeNumberPad == 4 &&
@@ -216,18 +216,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
   (void)session; (void)task; (void)response;
-  AMUIKitViewController *vc = self.controller;
   NSURL *u = request.URL;
-  NSSet<NSString *> *hosts = [vc allowedImageHostSet];
-  NSString *raw = u.absoluteString;
-  NSData *ud = raw ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
-  BOOL allowed = (vc != nil && u != nil && u.host != nil &&
-                  u.port == nil && u.user == nil && u.password == nil &&
-                  u.query == nil && u.fragment == nil &&
-                  [u.scheme isEqualToString:@"https"] &&
-                  ud != nil && am_ios_valid_image_uri(ud.bytes, ud.length) &&
-                  hosts != nil && [hosts containsObject:u.host]);
-  completionHandler(allowed ? request : nil);
+  NSData *ud = [u.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+  /* am_ios_valid_image_uri admits only bundle:// keys and https://<lowercase LDH host>/<[A-Za-z0-9_.-] segments> (no
+   * ":@?#%"), so a Typed Alien-S route 5 (https fetch) redirect has no port, user, password, query or fragment. */
+  BOOL ok = ud && am_ios_valid_image_uri(ud.bytes, ud.length) &&
+            (am_uikit_s_img_src(ud.bytes, (int64_t)ud.length, 5, 0) & 7) == 5 && u.host &&
+            [[self.controller allowedImageHostSet] containsObject:u.host];
+  completionHandler(ok ? request : nil);
 }
 @end
 
@@ -290,17 +286,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 @property(nonatomic) BOOL suppressAnimations;
 @property(nonatomic) BOOL themeSwitching;
 @property(nonatomic) int32_t displayScaleQ4;
-/* ui_measure font + NSStringDrawing attribute cache. Keys are packed
- * (fid,fw,fs) NSNumbers (NSCache requires reference-type keys); values are
- * immutable NSDictionary attribute bags that boundingRectWithSize re-uses
- * so every repeated label on a scrolling feed skips the UIFontMetrics
- * scaling + UIFont construction + NSDictionary allocation (w6 hot-path
- * PERF). The cache is flushed on every Dynamic Type content size change
- * (contentSizeCategoryDidChange:) so a user bumping Dynamic Type never
- * sees a stale font. NSCache additionally evicts automatically under
- * memory pressure, so zero unbounded growth on long sessions. */
-@property(nonatomic, strong)
-    NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
+/* ui_measure caches: packed (fid, fw, fs) -> immutable NSStringDrawing attribute bag (the scaled UIFont), so repeated
+ * feed labels skip font construction, and measure key -> packed size. contentSizeCategoryDidChange: flushes both;
+ * NSCache also evicts under memory pressure. */
+@property(nonatomic, strong) NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
 @property(nonatomic, strong) UILabel *devErrorHudLabel;
 - (int)sendViewportRequestReset:(BOOL)reset;
@@ -407,9 +396,9 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
   }
 }
 
-static void applyVisualPropsWithCompletion(AMUIKitViewController *vc, AMUIKitNode *n,
-                                           void (^changes)(void), BOOL isColorOrAlpha,
-                                           void (^completion)(void)) {
+/* Applies changes now or inside the Typed Alien-S am_uikit_s_anim_plan animator of n, then the optional completion. */
+static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n, void (^changes)(void), BOOL isColorOrAlpha,
+                             void (^completion)(void)) {
   BOOL skip = vc.suppressAnimations || vc.themeSwitching || am_ios_host_is_bulk_update(vc.alienHost) ||
               am_ios_host_is_full_reset(vc.alienHost) || !n.hasAppliedInitialFrame ||
               PS_VAL(n, AM_PROP_ANIM_DURATION_MS) <= 0;
@@ -442,11 +431,6 @@ static void applyVisualPropsWithCompletion(AMUIKitViewController *vc, AMUIKitNod
   [anim startAnimation];
 }
 
-static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
-                             void (^changes)(void), BOOL isColorOrAlpha) {
-  applyVisualPropsWithCompletion(vc, n, changes, isColorOrAlpha, nil);
-}
-
 static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGAffineTransform target = am_uikit_build_transform(PS_VAL(n, AM_PROP_TRANSLATE_X_Q4),
       PS_VAL(n, AM_PROP_TRANSLATE_Y_Q4), PS_VAL(n, AM_PROP_ROTATE_Q4), PS_VAL(n, AM_PROP_SCALE_Q8));
@@ -462,7 +446,9 @@ static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
   uint64_t gen = ++n.appTransformGen;
   n.appTransformAnimating = YES;
   __weak AMUIKitNode *wn = n;
-  applyVisualPropsWithCompletion(vc, n, ^{ n.view.transform = target; }, NO, ^{
+  applyVisualProps(vc, n, ^{
+    n.view.transform = target;
+  }, NO, ^{
     AMUIKitNode *sn = wn;
     if (sn && sn.appTransformGen == gen) sn.appTransformAnimating = NO;
   });
@@ -582,14 +568,9 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     [btn setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
     [btn setTitleColor:UIColor.tertiaryLabelColor forState:UIControlStateDisabled];
-    [btn addTarget:vc
-                  action:@selector(buttonTouchDown:)
-        forControlEvents:UIControlEventTouchDown];
-    [btn addTarget:vc
-                  action:@selector(buttonTouchUp:)
-        forControlEvents:UIControlEventTouchUpInside |
-                         UIControlEventTouchUpOutside |
-                         UIControlEventTouchCancel];
+    [btn addTarget:vc action:@selector(buttonTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:vc action:@selector(buttonTouchUp:)
+        forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     v = btn;
     break;
   }
@@ -597,20 +578,14 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     UITextField *x = [UITextField new];
     x.enabled = NO;
     x.delegate = vc;
-    [x addTarget:vc
-                  action:@selector(textChanged:)
-        forControlEvents:UIControlEventEditingChanged];
-    [x addTarget:vc
-                  action:@selector(textSubmitted:)
-        forControlEvents:UIControlEventEditingDidEndOnExit];
+    [x addTarget:vc action:@selector(textChanged:) forControlEvents:UIControlEventEditingChanged];
+    [x addTarget:vc action:@selector(textSubmitted:) forControlEvents:UIControlEventEditingDidEndOnExit];
     v = x;
     break;
   }
   case AM_VIEW_TOGGLE: {
     UISwitch *x = [UISwitch new];
-    [x addTarget:vc
-                  action:@selector(toggleChanged:)
-        forControlEvents:UIControlEventValueChanged];
+    [x addTarget:vc action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
     v = x;
     break;
   }
@@ -801,7 +776,9 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (n.chromeBits & AMC_OWNS_BG)
       break;
     UIColor *bg = color(x);
-    applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES); /* applies immediately when not animating */
+    applyVisualProps(vc, n, ^{
+      v.backgroundColor = bg;
+    }, YES, nil); /* applies immediately when not animating */
     break;
   }
   case AM_PROP_FG_RGBA:
@@ -832,7 +809,9 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_OPACITY_Q8: {
     CGFloat alpha = (CGFloat)x / 255.0;
     if (v.layer.animationKeys.count != 0 || v.alpha != alpha)
-      applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
+      applyVisualProps(vc, n, ^{
+        v.alpha = alpha;
+      }, YES, nil);
     break;
   }
   case AM_PROP_Z_INDEX: { /* changed: ps | 4 = was 0, | 8 = now 0 */
@@ -921,12 +900,11 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   return AM_OK;
 }
 static NSString *S(const uint8_t *s, uint16_t n) {
-  if (!n)
-    return @"";
-  return [[NSString alloc] initWithBytes:s
-                                  length:n
-                                encoding:NSUTF8StringEncoding]
-             ?: @"";
+  return n ? [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding] ?: @"" : @"";
+}
+/* n while it is still vc's live image node owning request generation gen, else nil (a stale async image apply). */
+static AMUIKitNode *imageGenOwner(AMUIKitViewController *vc, AMUIKitNode *n, uint64_t gen) {
+  return n && N(vc, n.nodeId) == n && n.kind == AM_VIEW_IMAGE && n.imageRequestGen == gen ? n : nil;
 }
 /* Off-main bundled JPEG/PNG decode into photoAssetCache(); the main-queue apply runs only while node n still owns
  * its current image request generation (placeholder applies fill an empty, non-icon view for the same key).
@@ -937,7 +915,6 @@ static BOOL decodeBundledOffMain(AMUIKitViewController *vc, AMUIKitNode *n, NSSt
   if (!bp) return NO;
   NSString *keyCopy = [key copy];
   NSString *pathCopy = [bp copy];
-  uint32_t nodeId = n.nodeId;
   uint64_t reqGen = n.imageRequestGen;
   __weak AMUIKitViewController *wvc = vc;
   __weak AMUIKitNode *wn = n;
@@ -953,63 +930,93 @@ static BOOL decodeBundledOffMain(AMUIKitViewController *vc, AMUIKitNode *n, NSSt
     }
     if (bn.imageRequestGen != reqGen) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-      AMUIKitViewController *svc = wvc;
-      AMUIKitNode *sn = wn;
-      if (!svc || !sn || N(svc, nodeId) != sn || sn.kind != AM_VIEW_IMAGE ||
-          sn.imageRequestGen != reqGen) return;
+      AMUIKitNode *sn = imageGenOwner(wvc, wn, reqGen);
       UIImageView *siv = (UIImageView *)sn.view;
-      if (!placeholder || (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:keyCopy]))
+      if (sn && (!placeholder || (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:keyCopy])))
         siv.image = ready;
     });
   }];
   return YES;
 }
-static void loadBundledPlaceholderOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
-                                          UIImageView *iv, NSString *phKey) {
-  if (!phKey.length || n.isIcon) return;
-  UIImage *cached = [photoAssetCache() objectForKey:phKey];
-  if (cached) {
-    if (!iv.image) iv.image = cached;
-    return;
-  }
-  UIImage *named = [UIImage imageNamed:phKey];
-  if (named) {
-    cachePhoto(named, phKey);
-    if (!iv.image) iv.image = named;
-    return;
-  }
-  (void)decodeBundledOffMain(vc, n, phKey, YES);
+/* Shows n's bundled placeholder (none for an icon): a photoAssetCache() or UIImage imageNamed hit now, else the view
+ * clears while decodeBundledOffMain decodes it off main (applied only into a still-empty view). */
+static void showPlaceholder(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv) {
+  NSString *k = n.isIcon ? nil : n.imagePlaceholder;
+  UIImage *ph = k.length ? [photoAssetCache() objectForKey:k] : nil;
+  UIImage *named = ph || !k.length ? nil : [UIImage imageNamed:k];
+  if (named)
+    cachePhoto(named, k);
+  ph = ph ?: named;
+  if (iv.image != ph || iv.layer.contents == nil) /* same check as the cached asset: refresh missing contents */
+    iv.image = ph;
+  if (!ph && k.length)
+    (void)decodeBundledOffMain(vc, n, k, YES);
 }
+/* Bundled asset `key` (non-empty; the caller cancelled the previous load): a photoAssetCache() hit, else UIImage
+ * imageNamed when tryNamed, else the placeholder while decodeBundledOffMain decodes the asset off main. */
 static void loadBundledImageOffMain(AMUIKitViewController *vc, AMUIKitNode *n,
                                     UIImageView *iv, NSString *assetKey, BOOL tryNamed) {
-  (void)cancelImageLoad(vc, n);
-  if (assetKey.length == 0) {
-    UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
-    iv.image = ph;
-    if (!ph && n.imagePlaceholder.length) loadBundledPlaceholderOffMain(vc, n, iv, n.imagePlaceholder);
-    return;
-  }
   UIImage *im = [photoAssetCache() objectForKey:assetKey];
-  if (im) {
-    BOOL imgChanged = (iv.image != im || iv.layer.contents == nil);
-    if (imgChanged) iv.image = im;
-    if (imgChanged) prefetchBundledPhotoSiblings(assetKey);
+  UIImage *named = im || !tryNamed ? nil : [UIImage imageNamed:assetKey];
+  if (named)
+    cachePhoto(named, assetKey);
+  if (named || (im && (iv.image != im || iv.layer.contents == nil))) {
+    iv.image = named ?: im;
+    prefetchBundledPhotoSiblings(assetKey);
+  }
+  if (im || named)
+    return;
+  showPlaceholder(vc, n, iv);
+  if (decodeBundledOffMain(vc, n, assetKey, NO))
+    prefetchBundledPhotoSiblings(assetKey);
+}
+/* Allowlisted fetch of x (am_uikit_s_img_src route 5: a valid https:// URI) for n's request generation reqGen: an
+ * unparsable URL or a host outside the image allowlist shows the placeholder, a photoAssetCache() hit applies now,
+ * else the gated, decoded body applies on main while n still owns reqGen. */
+static void fetchRemoteImage(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv, NSString *x,
+                             uint64_t reqGen) {
+  NSURL *url = [NSURL URLWithString:x];
+  if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {
+    showPlaceholder(vc, n, iv);
     return;
   }
-  if (tryNamed) {
-    UIImage *named = [UIImage imageNamed:assetKey];
-    if (named) {
-      cachePhoto(named, assetKey);
-      iv.image = named;
-      prefetchBundledPhotoSiblings(assetKey);
-      return;
-    }
+  UIImage *cached = [photoAssetCache() objectForKey:x];
+  if (cached) {
+    iv.image = cached;
+    return;
   }
-  UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
-  if (iv.image != ph) iv.image = ph;
-  if (!ph && n.imagePlaceholder.length) loadBundledPlaceholderOffMain(vc, n, iv, n.imagePlaceholder);
-  if (!decodeBundledOffMain(vc, n, assetKey, NO)) return;
-  prefetchBundledPhotoSiblings(assetKey);
+  if (!vc.imageSession) {
+    NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    sc.URLCache = nil;
+    AMAllowlistedImageSessionDelegate *del = [[AMAllowlistedImageSessionDelegate alloc] init];
+    del.controller = vc;
+    vc.imageSession = [NSURLSession sessionWithConfiguration:sc delegate:del delegateQueue:nil];
+  }
+  __weak AMUIKitViewController *wvc = vc;
+  __weak AMUIKitNode *wn = n;
+  NSURLSessionDataTask *task = [vc.imageSession dataTaskWithURL:url
+      completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        /* Typed Alien-S: check status/length before data.bytes (avoids O(n) NSData flatten on reject). */
+        NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        NSUInteger dl = data.length;
+        if (err || sc != 200 || dl == 0 || dl > (4U << 20) || !am_uikit_s_img_gate(data.bytes, (int64_t)dl, 0, sc, 0))
+          return;
+        UIImage *decoded = [UIImage imageWithData:data];
+        CGImageRef cg = decoded.CGImage;
+        int64_t cost = cg ? am_uikit_s_img_gate(NULL, 0, 1, (int64_t)CGImageGetWidth(cg),
+                                                (int64_t)CGImageGetHeight(cg)) : 0;
+        if (cost <= 0)
+          return;
+        UIImage *ready = preparedForDisplay(decoded);
+        [photoAssetCache() setObject:ready forKey:x cost:(NSUInteger)cost];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          UIImageView *siv = (UIImageView *)imageGenOwner(wvc, wn, reqGen).view; /* nil once stale */
+          siv.image = ready;
+        });
+      }];
+  n.imageTask = task;
+  [task resume];
 }
 static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
                   uint16_t z) {
@@ -1034,95 +1041,54 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     }
   } else if (p == AM_PROP_PLACEHOLDER && n.kind == AM_VIEW_TEXT_FIELD)
     ((UITextField *)n.view).placeholder = x;
-  else if (p == AM_PROP_ASSET_ID && n.kind == AM_VIEW_IMAGE) {
-    UIImageView *iv = (UIImageView *)n.view;
-    if ([x hasPrefix:@"icon:"]) {
-      (void)cancelImageLoad(vc, n);
-      n.isIcon = YES;
-      UIImage *tmpl = sfTemplate([x substringFromIndex:5], CHROME_ID(n) == AMC_HEART_BURST); /* 68 pt burst */
-      if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil)) iv.image = tmpl;
-      iv.contentMode = UIViewContentModeScaleAspectFit;
-      iv.clipsToBounds = NO;
-      UIColor *chromeTint = activeTintedChromeColorForNode(n);
-      iv.tintColor = chromeTint ?: (PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor);
-    } else {
-      n.isIcon = NO;
-      UIViewContentMode cm = PS_HAS(n, AM_PROP_IMAGE_FIT) ? (UIViewContentMode)am_uikit_s_ui_enum(1,
-          PS_VAL(n, AM_PROP_IMAGE_FIT)) : UIViewContentModeScaleAspectFill;
-      if (iv.contentMode != cm) iv.contentMode = cm;
-      if (!iv.clipsToBounds) iv.clipsToBounds = YES;
-      iv.tintColor = nil;
-      loadBundledImageOffMain(vc, n, iv, x, YES);
-    }
-  } else if (p == AM_PROP_IMAGE_PLACEHOLDER && n.kind == AM_VIEW_IMAGE) {
+  else if (p == AM_PROP_IMAGE_PLACEHOLDER && n.kind == AM_VIEW_IMAGE) {
     n.imagePlaceholder = x;
+    if (!((UIImageView *)n.view).image)
+      showPlaceholder(vc, n, (UIImageView *)n.view);
+  } else if ((p == AM_PROP_ASSET_ID || p == AM_PROP_IMAGE_URI) && n.kind == AM_VIEW_IMAGE) {
+    /* Every source write cancels the remote fetch and bumps the request generation, so any in-flight bundled asset or
+     * placeholder decode / apply goes stale, also when an empty URI keeps an icon. */
+    uint64_t reqGen = cancelImageLoad(vc, n);
+    BOOL uri = p == AM_PROP_IMAGE_URI;
+    /* Route (b, bl) = the UTF-8 bytes of x: S() drops one leading BOM, and invalid UTF-8 decodes to @"". */
+    int bom = z >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF ? 3 : 0;
+    const uint8_t *b = bom ? s + 3 : s;
+    uint16_t bl = x.length ? (uint16_t)(z - bom) : 0;
+    int64_t f = (uri ? 1 : 0) | (n.isIcon ? 2 : 0) | (uri && am_ios_valid_image_uri(b, bl) ? 4 : 0) |
+                (PS_HAS(n, AM_PROP_IMAGE_FIT) ? 8 : 0);
+    /* Typed Alien-S route: 0 keep, 1 icon, 2 / 3 bundled asset (2 tries imageNamed), 4 placeholder, 5 https fetch |
+     * 8 set the content mode (bits 4..5) and clip unless an icon | key offset << 8 (icon name / bundle key). */
+    int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));
+    if (r <= 0)
+      return AM_OK;
     UIImageView *iv = (UIImageView *)n.view;
-    if (!iv.image && x.length) {
-      loadBundledPlaceholderOffMain(vc, n, iv, x);
+    uint16_t off = (uint16_t)(r >> 8);
+    NSString *key = off ? [x substringFromIndex:off] : x; /* ASCII icon: / bundle:// prefix: off bytes == off units */
+    n.isIcon = (r & 7) == 1;
+    if ((r & 8) && iv.contentMode != (UIViewContentMode)((r >> 4) & 3))
+      iv.contentMode = (UIViewContentMode)((r >> 4) & 3);
+    if ((r & 8) && iv.clipsToBounds == n.isIcon)
+      iv.clipsToBounds = !n.isIcon;
+    UIColor *chromeTint = n.isIcon ? activeTintedChromeColorForNode(n) : nil;
+    iv.tintColor = !n.isIcon ? nil : chromeTint ?: (PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor);
+    switch (r & 7) {
+    case 1: {
+      UIImage *tmpl = sfTemplate(key, CHROME_ID(n) == AMC_HEART_BURST); /* 68 pt burst */
+      if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil))
+        iv.image = tmpl;
+      break;
     }
-  } else if (p == AM_PROP_IMAGE_URI && n.kind == AM_VIEW_IMAGE) {
-    uint64_t reqGen = cancelImageLoad(vc, n); /* no decode or fetch holds an icon's generation */
-    if (x.length == 0 && n.isIcon)
-      return AM_OK;
-    n.isIcon = NO;
-    UIImageView *iv = (UIImageView *)n.view;
-    iv.tintColor = nil;
-    NSData *ud = [x dataUsingEncoding:NSUTF8StringEncoding];
-    if (!ud || !am_ios_valid_image_uri(ud.bytes, ud.length)) {
-      UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
-      iv.image = ph;
-      if (!ph && n.imagePlaceholder.length) loadBundledPlaceholderOffMain(vc, n, iv, n.imagePlaceholder);
-      return AM_OK;
+    case 2:
+    case 3:
+      loadBundledImageOffMain(vc, n, iv, key, (r & 7) == 2);
+      break;
+    case 4:
+      showPlaceholder(vc, n, iv);
+      break;
+    case 5:
+      fetchRemoteImage(vc, n, iv, x, reqGen);
+      break;
     }
-    if ([x hasPrefix:@"bundle://"]) {
-      loadBundledImageOffMain(vc, n, iv, [x substringFromIndex:9], NO);
-      return AM_OK;
-    }
-    NSURL *url = [NSURL URLWithString:x];
-    if (!url.host || ![url.scheme.lowercaseString isEqualToString:@"https"] ||
-        !vc.allowedImageHostSet || ![vc.allowedImageHostSet containsObject:url.host]) {
-      UIImage *ph = n.imagePlaceholder.length ? [photoAssetCache() objectForKey:n.imagePlaceholder] : nil;
-      iv.image = ph;
-      if (!ph && n.imagePlaceholder.length) loadBundledPlaceholderOffMain(vc, n, iv, n.imagePlaceholder);
-      return AM_OK;
-    }
-    UIImage *cached = [photoAssetCache() objectForKey:x];
-    if (cached) { iv.image = cached; return AM_OK; }
-    if (!vc.imageSession) {
-      NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-      sc.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-      sc.URLCache = nil;
-      AMAllowlistedImageSessionDelegate *del = [[AMAllowlistedImageSessionDelegate alloc] init];
-      del.controller = vc;
-      vc.imageSession = [NSURLSession sessionWithConfiguration:sc delegate:del delegateQueue:nil];
-    }
-    uint32_t nodeId = n.nodeId;
-    __weak AMUIKitViewController *wvc = vc;
-    __weak AMUIKitNode *wn = n;
-    NSURLSessionDataTask *task = [vc.imageSession dataTaskWithURL:url
-        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-          /* Typed Alien-S: check status/length before data.bytes (avoids O(n) NSData flatten on reject). */
-          NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-          NSUInteger dl = data.length;
-          if (err || sc != 200 || dl == 0 || dl > (4U << 20) || !am_uikit_s_img_gate(data.bytes, (int64_t)dl, 0, sc, 0))
-            return;
-          UIImage *decoded = [UIImage imageWithData:data];
-          CGImageRef cg = decoded.CGImage;
-          int64_t cost = cg ? am_uikit_s_img_gate(NULL, 0, 1, (int64_t)CGImageGetWidth(cg),
-                                                  (int64_t)CGImageGetHeight(cg)) : 0;
-          if (cost <= 0) return;
-          UIImage *ready = preparedForDisplay(decoded);
-          [photoAssetCache() setObject:ready forKey:x cost:(NSUInteger)cost];
-          dispatch_async(dispatch_get_main_queue(), ^{
-            AMUIKitViewController *svc = wvc;
-            AMUIKitNode *sn = wn;
-            if (!svc || !sn || N(svc, nodeId) != sn || sn.kind != AM_VIEW_IMAGE ||
-                sn.imageRequestGen != reqGen) return;
-            ((UIImageView *)sn.view).image = ready;
-          });
-        }];
-    n.imageTask = task;
-    [task resume];
   } else if (p == AM_PROP_A11Y_LABEL)
     n.view.accessibilityLabel = x;
   else if (p == AM_PROP_A11Y_ROLE) {
@@ -1185,13 +1151,9 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
   int64_t gb = am_uikit_s_gesture_bind(ev, n.kind, gc);
   if (ev == AM_EV_TAP && n.kind == AM_VIEW_BUTTON) {
     UIButton *b = (UIButton *)n.view;
-    [b removeTarget:vc
-                  action:@selector(touchFired:)
-        forControlEvents:UIControlEventTouchUpInside];
+    [b removeTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
     if (hd)
-      [b addTarget:vc
-                    action:@selector(touchFired:)
-          forControlEvents:UIControlEventTouchUpInside];
+      [b addTarget:vc action:@selector(touchFired:) forControlEvents:UIControlEventTouchUpInside];
   } else if (gb > 0 && ((gb >> 8) & 15) >= 1 && ((gb >> 8) & 15) <= 5 && (gb & 15) + ((gb >> 4) & 15) <= AMG_SLOTS &&
              ((gb >> 12) & 15) <= AMG_SLOTS) {
     Class cls[5] = {UITapGestureRecognizer.class, UIPinchGestureRecognizer.class, UIPanGestureRecognizer.class,
@@ -1263,11 +1225,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     _nativeEffectHandlers = [NSMutableDictionary new];
     _displayScaleQ4 = AM_SCALE_Q4_MIN;
     _measureAttrCache = [NSCache new];
-    /* Bound the cached (fid,fw,fs) tuples. In practice feeds and chats
-     * stay well under a few dozen distinct font variants; this matches
-     * the per-view font attachment path and NSCache will also evict
-     * automatically under memory pressure. */
-    _measureAttrCache.countLimit = 128;
+    _measureAttrCache.countLimit = 128; /* feeds and chats stay well under a few dozen font variants */
     _measureAttrCache.name = @"com.alien.touch.ui_measure.attrs";
     _measureSizeCache = [NSCache new];
     _measureSizeCache.countLimit = 256;
@@ -1278,21 +1236,12 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
     _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o,
                                                         (__bridge void *)self, effective);
-    [NSNotificationCenter.defaultCenter
-        addObserver:self
-           selector:@selector(contentSizeCategoryDidChange:)
-               name:UIContentSizeCategoryDidChangeNotification
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(contentSizeCategoryDidChange:)
+               name:UIContentSizeCategoryDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification
              object:nil];
-    [NSNotificationCenter.defaultCenter
-        addObserver:self
-           selector:@selector(keyboardWillChangeFrame:)
-               name:UIKeyboardWillChangeFrameNotification
-             object:nil];
-    [NSNotificationCenter.defaultCenter
-        addObserver:self
-           selector:@selector(keyboardWillHide:)
-               name:UIKeyboardWillHideNotification
-             object:nil];
+    [nc addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
   }
   return self;
 }
@@ -1613,18 +1562,11 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)contentSizeCategoryDidChange:(NSNotification *)notification {
   (void)notification;
   NSCAssert([NSThread isMainThread], @"Dynamic Type off main thread");
-  /* Dynamic Type changes every scaled font size so the cached attribute
-   * bags (which hold the pre-scaled UIFont) must go first. Flushing
-   * before applyFont avoids every subsequent ui_measure call feeding a
-   * stale bag into NSStringDrawing. */
+  /* Every scaled font changes: flush the attribute bags (pre-scaled UIFont) before applyFont and ui_measure. */
   [_measureAttrCache removeAllObjects];
   [_measureSizeCache removeAllObjects];
-  /* A Dynamic Type event implies the user has moved past any earlier
-   * style transition, so clear any stuck themeSwitching latch as a
-   * defense in depth against the main-queue async never firing (for
-   * example a zombie VC still receiving notifications). The regular
-   * dispatch_async path still clears it on the next runloop tick in the
-   * common case. */
+  /* A Dynamic Type event implies any style transition is over: clear a stuck themeSwitching latch (defense in depth
+   * should its main-queue async never fire, e.g. a zombie VC still receiving notifications). */
   _themeSwitching = NO;
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&_nodes, &i));)

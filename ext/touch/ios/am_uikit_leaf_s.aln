@@ -1186,3 +1186,35 @@ expand=arrow.up.left.and.arrow.down.right
        (ptr-put-f64! o 3 width)
        (ptr-put-f64! o 4 par)
        (return (bit-or (bit-or 1 64) (bit-or 128 (if (= tx 2) 16 0))))))))
+
+;; 1 when s starts with the k (1..8) little-endian ASCII bytes packed in w, else 0 (also when s is shorter than k).
+(def- am_uikit_pfx ((s (slice u8)) (w i64) (k i64)) -> i64
+  (let ((v i64 0) (i i64 0))
+    (if (< (len s) k) (return 0))
+    (while (< i k)
+      (set! v (bit-or v (shl (at s i) (shl i 3))))
+      (set! i (+ i 1)))
+    (return (if (= v w) 1 0))))
+
+;; ui_str image source route of an AM_PROP_ASSET_ID (flags bit 0 clear) or AM_PROP_IMAGE_URI (bit 0) string s; flags
+;; 2 the node shows an icon, 4 am_ios_valid_image_uri(s) (URIs only), 8 AM_PROP_IMAGE_FIT committed with value fit.
+;; Route: 0 keep (empty URI on an icon), 1 `icon:` template, 2 bundled asset id (UIImage imageNamed first), 3 valid
+;; `bundle://` key, 4 placeholder (empty asset id, empty / invalid URI, empty bundle key), 5 valid `https://` fetch;
+;; asset ids add 8 = set the content mode in bits 4..5 (icon 1 aspect fit, else fit ? am_uikit_s_ui_enum(1, fit) : 2
+;; aspect fill) and clip unless an icon; | key offset << 8 (5 icon name, 9 bundle key, else 0). A NULL s with len > 0,
+;; len outside 0..65535 or flags outside 0..15 -> -1.
+(def am_uikit_s_img_src ((s (slice u8)) (flags i64) (fit i64)) -> i64
+  (let ((n i64 (len s)))
+    (if (or (< n 0) (> n 65535) (and (> n 0) (slice-null? s)) (< flags 0) (> flags 15)) (return -1))
+    (if (!= (bit-and flags 1) 0)
+      (return
+        (cond
+          ((= n 0) (if (= (bit-and flags 2) 0) 4 0))
+          ((= (bit-and flags 4) 0) 4)
+          ((and (= (call-leaf am_uikit_pfx s 3403143984647664994 8) 1) (> n 8) (= (at s 8) 47))
+           (if (> n 9) (bit-or 3 (shl 9 8)) 4))
+          ((= (call-leaf am_uikit_pfx s 3400000511170344040 8) 1) 5)
+          (t 4))))
+    (if (= (call-leaf am_uikit_pfx s 250960896873 5) 1) (return (bit-or (bit-or 1 8) (bit-or (shl 1 4) (shl 5 8)))))
+    (return (bit-or (if (= n 0) 12 10)
+                    (shl (if (= (bit-and flags 8) 0) 2 (call-leaf am_uikit_s_ui_enum 1 fit)) 4)))))

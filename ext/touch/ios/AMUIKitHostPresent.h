@@ -20,8 +20,7 @@ static UIScrollView *attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode 
   UIScrollView *body = [[UIScrollView alloc] initWithFrame:frame];
   body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
   body.scrollsToTop = NO;
-  body.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                          UIViewAutoresizingFlexibleHeight;
+  body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   body.clipsToBounds = YES;
   [card addSubview:body];
   n.presentationContent = body;
@@ -359,24 +358,20 @@ static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
   }
 }
 
-static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
-                      int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
-                      int32_t *ow, int32_t *oh) {
+static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw, uint16_t ml, const uint8_t *s,
+                      uint16_t z, int32_t *ow, int32_t *oh) {
   AMUIKitViewController *vc = VC(c);
   NSString *x = S(s, z);
   NSString *skey = (z <= 160U) ? [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x] : nil;
   NSNumber *cached = skey ? [vc.measureSizeCache objectForKey:skey] : nil;
   uint64_t packed = cached.unsignedLongLongValue;
   if (!cached) {
-    NSDictionary<NSAttributedStringKey, id> *attrs =
-        measureAttrsFor(vc, fid, fw, fs);
+    NSDictionary<NSAttributedStringKey, id> *attrs = measureAttrsFor(vc, fid, fw, fs);
     UIFont *font = attrs[NSFontAttributeName];
-    CGRect r =
-        [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
-                        options:NSStringDrawingUsesLineFragmentOrigin |
-                                NSStringDrawingUsesFontLeading
-                     attributes:attrs
-                        context:nil];
+    CGRect r = [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
+                               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                            attributes:attrs
+                               context:nil];
     /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
     packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height, font.lineHeight, ml, mw);
     if (skey) [vc.measureSizeCache setObject:@(packed) forKey:skey];
