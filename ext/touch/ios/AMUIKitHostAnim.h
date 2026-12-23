@@ -22,16 +22,8 @@
 }
 - (void)onAnimDisplayLink:(CADisplayLink *)link {
   CFTimeInterval ts = link.timestamp;
-  uint32_t dtUs = 8333U;
-  if (isfinite(ts)) {
-    if (_animLastTs > 0.0 && ts > _animLastTs) {
-      double d = (ts - _animLastTs) * 1e6;
-      if (d < 1000.0) d = 1000.0;
-      if (d > 33333.0) d = 33333.0;
-      dtUs = (uint32_t)d;
-    }
-    _animLastTs = ts;
-  }
+  uint32_t dtUs = (uint32_t)am_uikit_s_anim_dt_us(ts, _animLastTs); /* [1000, 33333] us, else 8333 */
+  if (isfinite(ts)) _animLastTs = ts;
   AmAnimOut outs[AM_ANIM_MAX_SLOTS];
   uint32_t n = am_anim_tick(&_animEngine, dtUs, outs, AM_ANIM_MAX_SLOTS);
   if (n > 0U) {
@@ -49,20 +41,14 @@
       if (!node || !node.view) continue;
       UIView *v = node.view;
       switch (outs[i].prop_kind) {
-        case AM_ANIM_PROP_OPACITY_Q8: {
-          CGFloat a = (CGFloat)outs[i].value / 256.0;
-          if (a < 0.0) a = 0.0;
-          if (a > 1.0) a = 1.0;
-          v.alpha = a;
+        case AM_ANIM_PROP_OPACITY_Q8:
+          v.alpha = am_uikit_s_clamp_finite((CGFloat)outs[i].value / 256.0, 0.0, 1.0, 0.0);
           node.hasOpacityQ8 = NO;
           break;
-        }
-        case AM_ANIM_PROP_RADIUS_Q4: {
-          CGFloat r = (CGFloat)outs[i].value / 16.0;
-          v.layer.cornerRadius = (r < 0.0) ? 0.0 : r;
+        case AM_ANIM_PROP_RADIUS_Q4:
+          v.layer.cornerRadius = am_uikit_s_clamp_finite((CGFloat)outs[i].value / 16.0, 0.0, INFINITY, 0.0);
           node.hasRadiusQ4 = NO;
           break;
-        }
         case AM_ANIM_PROP_SCALE_Q8: {
           int32_t sc = outs[i].value;
           node.scaleQ8 = (sc < 1) ? 1 : sc;
