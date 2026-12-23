@@ -735,23 +735,23 @@
            (m/walk-edge-safe-rows! delta stride sy0 bx0 bx1 (f64 bx0) (f64 bx1)
                                    ax0 ay0 bx0p by0p ay by dir y0 y1))))))
 
-  ;; Accumulates all edges intersecting strip [fsy0, fsy1) (syp = sy0 | sy1 << 28) into delta (single call site to
-  ;; accum-one-edge! keeps x86-64 I-cache and Wasm32 Code section compact while forwarding y0/y1/dir in XMM0..XMM2).
-  (def- accum-edges-strip! ((delta !f64-vec) (edata f64-vec) (k i64) (n i64) (stride i64)
+  ;; Accumulates all edges intersecting strip [fsy0, fsy1) via direct base (+4) stepping and early out-of-strip reject.
+  (def- accum-edges-strip! ((delta !f64-vec) (edata f64-vec) (base i64) (end i64) (stride i64)
                             (syp i64) (bxp i64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
-    (if (fx>= k n)
+    (if (fx>= base end)
       delta
-      (let* ((base (fx+ 5 (fxshl k 2)))
-             (y0 (f64-vec-ref edata (fx+ base 1)))
+      (let* ((y0 (f64-vec-ref edata (fx+ base 1)))
              (y1 (f64-vec-ref edata (fx+ base 3)))
-             (down (f64> y1 y0))
-             (ay (if down y0 y1))
-             (by (if down y1 y0))
              ((delta !f64-vec)
-              (if (and (f64> by ay) (f64> by fsy0) (f64< ay fsy1))
-                (accum-one-edge! delta stride syp bxp edata base ay by (if down 1.0 -1.0))
+              (if (and (or (f64> y0 fsy0) (f64> y1 fsy0)) (or (f64< y0 fsy1) (f64< y1 fsy1)))
+                (let* ((down (f64> y1 y0))
+                       (ay (if down y0 y1))
+                       (by (if down y1 y0)))
+                  (if (f64> by ay)
+                    (accum-one-edge! delta stride syp bxp edata base ay by (if down 1.0 -1.0))
+                    delta))
                 delta)))
-        (accum-edges-strip! delta edata (fx+ k 1) n stride syp bxp fsy0 fsy1))))
+        (accum-edges-strip! delta edata (fx+ base 4) end stride syp bxp fsy0 fsy1))))
 
   ;; Zeros v[i .. n) in place so one delta buffer is reused across all strips (#505 BCE + AVX-512 zmm).
   (def- zero-f64! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -768,44 +768,29 @@
       ((not (f64= (f64-vec-ref delta di) z)) di)
       (t (find-nz-1 delta (fx+ di 1) end z))))
 
-  ;; Finds the first non-zero cell inside a known-non-zero 4-cell block delta[di .. di+4).
-  (def- find-nz-hit4 ((delta &f64-vec) (di i64) (z f64)) -> i64
-    (cond
-      ((not (f64= (f64-vec-ref delta di) z)) di)
-      ((not (f64= (f64-vec-ref delta (fx+ di 1)) z)) (fx+ di 1))
-      ((not (f64= (f64-vec-ref delta (fx+ di 2)) z)) (fx+ di 2))
-      (t (fx+ di 3))))
+  ;; AVX2/NEON/SIMD128 bitmask of non-zero lanes i in [0, cnt) (cnt <= 56) in delta[base+i] (exact +-0.0 and NaN).
+  (def- find-nz-mask ((delta &f64-vec) (base i64) (i i64) (cnt i64) (z f64) (acc i64)) -> i64
+    (if (fx>= i cnt) acc
+      (find-nz-mask delta base (fx+ i 1) cnt z
+        (if (not (f64= (f64-vec-ref delta (fx+ base i)) z)) (fxor acc (fxshl 1 i)) acc))))
 
-  ;; 4-wide bitwise #505-BCE scan of delta[di .. end) using f64->bits (0 FP mul/add, exact for +-0.0/subnormals/NaN).
-  (def- find-nz-4 ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
-    (if (fx>= (fx+ di 3) end)
-      (find-nz-1 delta di end z)
-      (let ((b0 (u64-or (u64-or (f64->bits (f64-vec-ref delta di)) (f64->bits (f64-vec-ref delta (fx+ di 1))))
-                        (u64-or (f64->bits (f64-vec-ref delta (fx+ di 2))) (f64->bits (f64-vec-ref delta (fx+ di 3)))))))
-        (if (u64= (u64-shl b0 1) 0)
-          (find-nz-4 delta (fx+ di 4) end z)
-          (find-nz-hit4 delta di z)))))
+  ;; Vectorized 56-cell chunk scanner returning exact first non-zero index via O(1) i64-ctz (zero spills).
+  (def- find-nz-simd ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
+    (if (fx>= di end)
+      end
+      (let* ((rem (fx- end di))
+             (cnt (if (fx< rem 56) rem 56))
+             (m (find-nz-mask delta di 0 cnt z 0)))
+        (if (fx= m 0)
+          (find-nz-simd delta (fx+ di cnt) end z)
+          (fx+ di (i64-ctz m))))))
 
-  ;; 8-wide sequential bitwise #505-BCE scan of delta[di .. end) using f64->bits (0 FP ops, 0 stack spills!).
-  (def- find-nz-8 ((delta &f64-vec) (di i64) (end7 i64) (end i64) (z f64)) -> i64
-    (if (fx>= di end7)
-      (find-nz-4 delta di end z)
-      (let* ((a0 (u64-or (f64->bits (f64-vec-ref delta di)) (f64->bits (f64-vec-ref delta (fx+ di 1)))))
-             (a1 (u64-or (u64-or a0 (f64->bits (f64-vec-ref delta (fx+ di 2)))) (f64->bits (f64-vec-ref delta (fx+ di 3)))))
-             (a2 (u64-or (u64-or a1 (f64->bits (f64-vec-ref delta (fx+ di 4)))) (f64->bits (f64-vec-ref delta (fx+ di 5)))))
-             (a3 (u64-or (u64-or a2 (f64->bits (f64-vec-ref delta (fx+ di 6)))) (f64->bits (f64-vec-ref delta (fx+ di 7))))))
-        (cond
-          ((u64= (u64-shl a3 1) 0) (find-nz-8 delta (fx+ di 8) end7 end z))
-          ((not (u64= (u64-shl a1 1) 0)) (find-nz-hit4 delta di z))
-          (t (find-nz-hit4 delta (fx+ di 4) z))))))
-
-  ;; Dispatches delta[di .. end) non-zero scan with thresholds matching find-nz-8 (>=24) and find-nz-4 (>=12) BCE guards.
+  ;; Dispatches delta[di .. end) non-zero scan to AVX2 bitmask (>= 16 cells) or compact scalar tail.
   (def- find-nz-delta ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
     (cond
       ((fx>= di end) end)
       ((not (f64= (f64-vec-ref delta di) z)) di)
-      ((fx>= (fx- end di) 25) (find-nz-8 delta (fx+ di 1) (fx- end 7) end z))
-      ((fx>= (fx- end di) 13) (find-nz-4 delta (fx+ di 1) end z))
+      ((fx>= (fx- end di) 17) (find-nz-simd delta (fx+ di 1) end z))
       (t (find-nz-1 delta (fx+ di 1) end z))))
 
   ;; Non-inlined active local column interval packed as rlo | (rhi << 28) in [0, bw] from delta[row-off - 2 .. row-off - 1];
@@ -845,25 +830,56 @@
        (blend-rbg ,dp (fxand bcp 4294967295) (fxand (fxshr bcp 32) 65535) (fxshr bcp 48))))
 
   ;; Module-private closed-world SIMD kernels (zero cross-module tag-check prologues on hot spans).
-  ;; Packs m pairs of opaque i32 pixels px[pi + 2k .. pi + 2k + 1] into 64-bit i64-vec tmp[0..m) (unboxed u64 + #505 BCE).
-  (def- pack-px32-64! ((tmp !i64-vec) (px &i32-vec) (pi i64) (k i64) (m i64)) -> !i64-vec
-    (if (fx>= k m)
-      tmp
+  ;; 4x-unrolled (8 px/iter) packer of opaque i32 pairs into i64-vec tmp[0..m4) (unboxed u64 + #505 BCE).
+  (def- pack-px32-64-4! ((tmp !i64-vec) (px &i32-vec) (pi i64) (k i64) (m4 i64)) -> !i64-vec
+    (if (fx>= k m4) tmp
       (let* ((j (fx+ pi (fxshl k 1)))
-             (p0 (u64-and (i32-vec-ref px j) 4294967295))
-             (p1 (u64-shl (i32-vec-ref px (fx+ j 1)) 32)))
-        (pack-px32-64! (i64-vec-set tmp k (u64->i64 (u64-or p0 p1))) px pi (fx+ k 1) m))))
+             (w0 (u64->i64 (u64-or (u64-and (i32-vec-ref px j) 4294967295) (u64-shl (i32-vec-ref px (fx+ j 1)) 32))))
+             (w1 (u64->i64 (u64-or (u64-and (i32-vec-ref px (fx+ j 2)) 4294967295) (u64-shl (i32-vec-ref px (fx+ j 3)) 32))))
+             (w2 (u64->i64 (u64-or (u64-and (i32-vec-ref px (fx+ j 4)) 4294967295) (u64-shl (i32-vec-ref px (fx+ j 5)) 32))))
+             (w3 (u64->i64 (u64-or (u64-and (i32-vec-ref px (fx+ j 6)) 4294967295) (u64-shl (i32-vec-ref px (fx+ j 7)) 32))))
+             ((t1 !i64-vec) (i64-vec-set (i64-vec-set tmp k w0) (fx+ k 1) w1)))
+        (pack-px32-64-4! (i64-vec-set (i64-vec-set t1 (fx+ k 2) w2) (fx+ k 3) w3) px pi (fx+ k 4) m4))))
 
-  ;; Unpacks m 64-bit opaque pixel pairs from tmp[0..m) back into px[pi .. pi + 2m) (#505 BCE, zero i32 range checks).
+  ;; Scalar tail packing remaining 0..3 opaque i32 pairs into i64-vec tmp[k..m).
+  (def- pack-px32-64-1! ((tmp !i64-vec) (px &i32-vec) (pi i64) (k i64) (m i64)) -> !i64-vec
+    (if (fx>= k m) tmp
+      (let* ((j (fx+ pi (fxshl k 1)))
+             (w (u64->i64 (u64-or (u64-and (i32-vec-ref px j) 4294967295) (u64-shl (i32-vec-ref px (fx+ j 1)) 32)))))
+        (pack-px32-64-1! (i64-vec-set tmp k w) px pi (fx+ k 1) m))))
+
+  ;; Packs m pairs of opaque i32 pixels px[pi .. pi + 2m) into 64-bit i64-vec tmp[0..m).
+  (def- pack-px32-64! ((tmp !i64-vec) (px &i32-vec) (pi i64) (k i64) (m i64)) -> !i64-vec
+    (let* ((m4 (fx+ k (fxand (fx- m k) -4)))
+           ((t1 !i64-vec) (if (fx> m4 k) (pack-px32-64-4! tmp px pi k m4) tmp)))
+      (if (fx< m4 m) (pack-px32-64-1! t1 px pi m4 m) t1)))
+
+  ;; 4x-unrolled (8 px/iter) unpacker of opaque 64-bit pixel pairs from tmp[0..m4) back into px.
+  (def- unpack-64-px32-4! ((px !i32-vec) (tmp &i64-vec) (pi i64) (k i64) (m4 i64)) -> !i32-vec
+    (if (fx>= k m4) px
+      (let* ((j (fx+ pi (fxshl k 1)))
+             (w0 (i64-vec-ref tmp k))
+             ((p1 !i32-vec) (i32-vec-set (i32-vec-set px j (fx- (fxand w0 16777215) 16777216)) (fx+ j 1) (fxshr w0 32)))
+             (w1 (i64-vec-ref tmp (fx+ k 1)))
+             ((p2 !i32-vec) (i32-vec-set (i32-vec-set p1 (fx+ j 2) (fx- (fxand w1 16777215) 16777216)) (fx+ j 3) (fxshr w1 32)))
+             (w2 (i64-vec-ref tmp (fx+ k 2)))
+             ((p3 !i32-vec) (i32-vec-set (i32-vec-set p2 (fx+ j 4) (fx- (fxand w2 16777215) 16777216)) (fx+ j 5) (fxshr w2 32)))
+             (w3 (i64-vec-ref tmp (fx+ k 3))))
+        (unpack-64-px32-4! (i32-vec-set (i32-vec-set p3 (fx+ j 6) (fx- (fxand w3 16777215) 16777216)) (fx+ j 7) (fxshr w3 32))
+                           tmp pi (fx+ k 4) m4))))
+
+  ;; Scalar tail unpacking remaining 0..3 opaque 64-bit pixel pairs into px.
+  (def- unpack-64-px32-1! ((px !i32-vec) (tmp &i64-vec) (pi i64) (k i64) (m i64)) -> !i32-vec
+    (if (fx>= k m) px
+      (let* ((w (i64-vec-ref tmp k)) (j (fx+ pi (fxshl k 1)))
+             ((p1 !i32-vec) (i32-vec-set px j (fx- (fxand w 16777215) 16777216))))
+        (unpack-64-px32-1! (i32-vec-set p1 (fx+ j 1) (fxshr w 32)) tmp pi (fx+ k 1) m))))
+
+  ;; Unpacks m 64-bit opaque pixel pairs from tmp[0..m) back into px[pi .. pi + 2m).
   (def- unpack-64-px32! ((px !i32-vec) (tmp &i64-vec) (pi i64) (k i64) (m i64)) -> !i32-vec
-    (if (fx>= k m)
-      px
-      (let* ((w (i64-vec-ref tmp k))
-             (j (fx+ pi (fxshl k 1)))
-             (p0 (fx- (fxand w 16777215) 16777216))
-             (p1 (fxshr w 32))
-             ((px !i32-vec) (i32-vec-set px j p0)))
-        (unpack-64-px32! (i32-vec-set px (fx+ j 1) p1) tmp pi (fx+ k 1) m))))
+    (let* ((m4 (fx+ k (fxand (fx- m k) -4)))
+           ((p1 !i32-vec) (if (fx> m4 k) (unpack-64-px32-4! px tmp pi k m4) px)))
+      (if (fx< m4 m) (unpack-64-px32-1! p1 tmp pi m4 m) p1)))
 
   ;; 8-wide 512-bit AVX-512 zmm (16 RGBA pixels/iter) solid Porter-Duff blend over opaque 2px/lane tmp[0..m).
   (def- blend-solid-zmm64! ((tmp !i64-vec) (k i64) (m i64) (rb32 i64) (ga32 i64) (inv i64)) -> !i64-vec
@@ -898,14 +914,21 @@
              (out (u64->i64 (u64-or orb oga))))
         (blend-grad-zmm128! (i64-vec-set tmp k out) sg (fx+ k 1) m inv))))
 
-  ;; 8-wide 512-bit AVX-512 zmm (4-wide AVX2 fallback) bit-exact radial LUT index floats for [0..n).
-  (def- rad-u-vec! ((dst !f64-vec) (iota &f64-vec) (i i64) (n i64) (dx f64) (dy2 f64) (r f64)) -> !f64-vec
+  ;; Vectorized bit-exact floor(sqrt(x^2 + dy^2)/r * 255 + 0.5) + 2^23 so gather/store read low 8 bits via f64->f32-bits!
+  (def- rad-u-vec-go! ((dst !f64-vec) (iota &f64-vec) (i i64) (n i64) (dx f64) (dy2 f64) (r f64)
+                       (c255 f64) (c05 f64) (cm52 f64) (c1 f64) (cm23 f64)) -> !f64-vec
     (if (fx>= i n)
       dst
-      (let ((x (f64+ dx (f64-vec-ref iota i))))
-        (rad-u-vec! (f64-vec-set dst i
-                      (f64+ (f64* (f64/ (f64sqrt (f64+ (f64* x x) dy2)) r) 255.0) 0.5))
-                    iota (fx+ i 1) n dx dy2 r))))
+      (let* ((x (f64+ dx (f64-vec-ref iota i)))
+             (y (f64+ (f64* (f64/ (f64sqrt (f64+ (f64* x x) dy2)) r) c255) c05))
+             (rm (f64+ y cm52))
+             (rf (f64- rm cm52))
+             (k (if (f64> rf y) (f64- rf c1) rf)))
+        (rad-u-vec-go! (f64-vec-set dst i (f64+ k cm23)) iota (fx+ i 1) n dx dy2 r c255 c05 cm52 c1 cm23))))
+
+  ;; Computes pre-floored (+2^23) radial LUT index floats for interior chord [0..n).
+  (def- rad-u-vec! ((dst !f64-vec) (iota &f64-vec) (i i64) (n i64) (dx f64) (dy2 f64) (r f64)) -> !f64-vec
+    (rad-u-vec-go! dst iota i n dx dy2 r 255.0 0.5 4503599627370496.0 1.0 8388608.0))
 
   ;; 6-GPR zero-jo KB-LUT-BCE gather of m linear pairs from cpl[0..255] into sg[0..m) and sg[128..128+m).
   (def- gather-lin-64! ((sg !i64-vec) (cpl &i64-vec) (k i64) (m i64) (u i64) (du i64)) -> !i64-vec
@@ -919,13 +942,13 @@
              ((sg !i64-vec) (i64-vec-set sg k rb)))
         (gather-lin-64! (i64-vec-set sg (fx+ k 128) ga) cpl (fx+ k 1) m (fx+ u1 du) du))))
 
-  ;; 5-GPR zero-jo KB-LUT-BCE gather of m radial pairs from rad-u[0..2m) and cpl[0..255] into sg[0..m)/sg[128..].
+  ;; 5-GPR zero-overflow/zero-tag-check KB-LUT-BCE gather of m radial pairs via pre-floored rad-u + f64->f32-bits.
   (def- gather-rad-64! ((sg !i64-vec) (rad-u &f64-vec) (cpl &i64-vec) (k i64) (m i64)) -> !i64-vec
     (if (fx>= k m)
       sg
       (let* ((j (fxshl k 1))
-             (c0 (i64-vec-ref cpl (fxand (f64->int (f64-vec-ref rad-u j)) 255)))
-             (c1 (i64-vec-ref cpl (fxand (f64->int (f64-vec-ref rad-u (fx+ j 1))) 255)))
+             (c0 (i64-vec-ref cpl (fxand (f64->f32-bits (f64-vec-ref rad-u j)) 255)))
+             (c1 (i64-vec-ref cpl (fxand (f64->f32-bits (f64-vec-ref rad-u (fx+ j 1))) 255)))
              (rb (u64->i64 (u64-or (u64-and c0 4294967295) (u64-shl c1 32))))
              (ga (u64->i64 (u64-or (u64-shr c0 32) (u64-shl (u64-shr c1 32) 32))))
              ((sg !i64-vec) (i64-vec-set sg k rb)))
@@ -939,11 +962,11 @@
         (store-lin-opq! (i32-vec-set px pi (fx- (fxand pw 16777215) 16777216))
                         lut (fx+ pi 1) pend (fx+ u du) du))))
 
-  ;; Direct store of an all-opaque radial interior chord using precomputed 8-wide zmm rad-u[0..n) + KB-LUT-BCE on lut.
+  ;; Direct store of an all-opaque radial interior chord using pre-floored rad-u[0..n) + f64->f32-bits + KB-LUT-BCE.
   (def- store-rad-opq! ((px !i32-vec) (rad-u &f64-vec) (lut &i64-vec) (p0 i64) (j i64) (n i64)) -> !i32-vec
     (if (fx>= j n)
       px
-      (let ((pw (i64-vec-ref lut (fxand (f64->int (f64-vec-ref rad-u j)) 255))))
+      (let ((pw (i64-vec-ref lut (fxand (f64->f32-bits (f64-vec-ref rad-u j)) 255))))
         (store-rad-opq! (i32-vec-set px (fx+ p0 j) (fx- (fxand pw 16777215) 16777216))
                         rad-u lut p0 (fx+ j 1) n))))
 
@@ -1864,7 +1887,7 @@
            (fresh (fx< (f64-vec-len delta) need))
            ((delta !f64-vec) (if fresh (f64-vec-make need 0.0) delta))
            ((delta !f64-vec) (if (and need-zero (not fresh)) (zero-f64! delta 0 need) delta)))
-      (accum-edges-strip! delta edata 0 ecnt stride (fxor sy0 (fxshl sy1 28))
+      (accum-edges-strip! delta edata 5 (fx+ 5 (fxshl ecnt 2)) stride (fxor sy0 (fxshl sy1 28))
                           (fxor bx0 (fxshl bx1 28)) (f64 sy0) (f64 sy1))))
 
   ;; Strictly self-tail-recursive strip+op engine: O(1) stack on Wasm32 --wasm-no-tail-call with reused delta & iota.

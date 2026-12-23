@@ -23,7 +23,7 @@
           safe-floor-i64 safe-ceil-i64 safe-round-i64 safe-round-u8 clamp-i64 min-i64 max-i64 checked-mul-max align4
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
           make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
-          pack-u8-4cols-span quant-row-u8-c
+          pack-u8-4cols-span quant-row-u8-c clamp-quant-row! store-quant-row!
           fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64)
 
   (import result :as res)
@@ -747,28 +747,72 @@
        (f64->int (f64+ v2# ,c05))))
 
   ;; Scalar tail quantization of row[x..w) into affine dst at roff.
-  (def- quant-row-u8-tail ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
+  (def- quant-row-u8-tail ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w i64)
                             (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
     (if (fx>= x w) dst
-      (quant-row-u8-tail row (u8-vec-set dst (fx+ roff x) (fast-u8-c (f64-vec-ref row x) c0 c255 c05))
-                         roff (fx+ x 1) w c0 c255 c05)))
+      (quant-row-u8-tail (u8-vec-set dst (fx+ roff x) (fast-u8-c (f64-vec-ref row x) c0 c255 c05))
+                         row roff (fx+ x 1) w c0 c255 c05)))
 
-  ;; Quantizes four f64 pixels per iteration into one u8-vec-set-u32 store (4x fewer stores, bit-exact).
-  (def- quant-row-u8-4 ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w4 i64) (w i64)
+  ;; Quantizes four f64 pixels per iteration into one u8-vec-set-u32 store (dst at param 0 + direct return for BCE/PWF).
+  (def- quant-row-u8-4 ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w4 i64)
                          (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
     (if (fx>= x w4)
-      (quant-row-u8-tail row dst roff x w c0 c255 c05)
+      dst
       (let* ((b0 (fast-u8-c (f64-vec-ref row x) c0 c255 c05))
              (b1 (fast-u8-c (f64-vec-ref row (fx+ x 1)) c0 c255 c05))
              (b2 (fast-u8-c (f64-vec-ref row (fx+ x 2)) c0 c255 c05))
              (b3 (fast-u8-c (f64-vec-ref row (fx+ x 3)) c0 c255 c05))
              (word (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-        (quant-row-u8-4 row (u8-vec-set-u32 dst (fx+ roff x) word) roff (fx+ x 4) w4 w c0 c255 c05))))
+        (quant-row-u8-4 (u8-vec-set-u32 dst (fx+ roff x) word) row roff (fx+ x 4) w4 c0 c255 c05))))
 
-  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff (shared by vision.vision_conv and vision.vision_geom).
+  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff (non-mutating borrowed row API).
   (def quant-row-u8-c ((row &f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
                        (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
-    (quant-row-u8-4 row dst roff x (fx+ x (fxand (fx- w x) -4)) w c0 c255 c05))
+    (let* ((w4 (fx+ x (fxand (fx- w x) -4)))
+           ((d1 !u8-vec) (quant-row-u8-4 dst row roff x w4 c0 c255 c05)))
+      (quant-row-u8-tail d1 row roff w4 w c0 c255 c05)))
+
+  ;; Vectorized (AVX2/NEON/SIMD128) bit-exact IEEE-754 floor(clamp(v, 0, 255) + 0.5) + 2^52 in-place on row[0..w).
+  ;; Exact for every IEEE-754 f64 including NaN (-> 0), infinities, negative values, 0.5 - 2^-54, and exact half-integers.
+  (def- clamp-quant-go ((row !f64-vec) (x i64) (w i64) (c0 f64) (c255 f64) (c05 f64) (cm f64) (c1 f64)) -> !f64-vec
+    (if (fx>= x w) row
+      (let* ((v0 (f64-vec-ref row x))
+             (v1 (if (f64> v0 c0) v0 c0))
+             (v2 (if (f64< v1 c255) v1 c255))
+             (y (f64+ v2 c05))
+             (rm (f64+ y cm))
+             (r (f64- rm cm))
+             (q (if (f64> r y) (f64- rm c1) rm)))
+        (clamp-quant-go (f64-vec-set row x q) (fx+ x 1) w c0 c255 c05 cm c1))))
+
+  ;; In-place SIMD quantization step preparing reusable !f64-vec row[0..w) for store-quant-row!.
+  (def clamp-quant-row! ((row !f64-vec) (w i64)) -> !f64-vec
+    (clamp-quant-go row 0 w 0.0 255.0 0.5 4503599627370496.0 1.0))
+
+  ;; Zero-spill 8-pixel/store packer extracting low 8 bits of pre-quantized (k + 2^52) f64 lanes via u8-vec-set-u64.
+  (def- store-quant-u64 ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w8 i64)) -> !u8-vec
+    (if (fx>= x w8) dst
+      (let* ((w0 (u64-and (f64->bits (f64-vec-ref row x)) 255))
+             (w1 (u64-or w0 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 1))) 255) 8)))
+             (w2 (u64-or w1 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 2))) 255) 16)))
+             (w3 (u64-or w2 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 3))) 255) 24)))
+             (w4 (u64-or w3 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 4))) 255) 32)))
+             (w5 (u64-or w4 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 5))) 255) 40)))
+             (w6 (u64-or w5 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 6))) 255) 48)))
+             (w7 (u64->i64 (u64-or w6 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 7))) 255) 56)))))
+        (store-quant-u64 (u8-vec-set-u64 dst (fx+ roff x) w7) row roff (fx+ x 8) w8))))
+
+  ;; Scalar tail storing remaining 0..7 pre-quantized (k + 2^52) f64 lanes into dst.
+  (def- store-quant-tail ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w) dst
+      (store-quant-tail (u8-vec-set dst (fx+ roff x) (f64->int (f64- (f64-vec-ref row x) 4503599627370496.0)))
+                        row roff (fx+ x 1) w)))
+
+  ;; Stores w pre-quantized (k + 2^52) f64 lanes from row[0..w) into affine dst[roff..roff+w).
+  (def store-quant-row! ((dst !u8-vec) (row &f64-vec) (roff i64) (w i64)) -> !u8-vec
+    (let* ((w8 (fxand w -8))
+           ((d1 !u8-vec) (store-quant-u64 dst row roff 0 w8)))
+      (store-quant-tail d1 row roff w8 w)))
 
   ;; Shared zero-spill 8-wide ZMM 3-pair symmetric vertical seed with 2-accumulator ILP (Gaussian, Canny, Harris, Lanczos).
   ;; For odd-tap Gaussian center k0*o0, callers pass m0=o0, p0=o0, w0=0.5*k0 (bit-exact IEEE-754 identity).
@@ -806,24 +850,29 @@
     (if (fx>= i end) dst (fill-f64-span (f64-vec-set dst i v) (fx+ i 1) end v)))
 
   ;; Scalar tail converting u8 bytes src[soff+x .. soff+w) to f64 inside dst[doff+x .. doff+w).
-  (def- unpack-u8-tail ((src u8-vec) (soff i64) (dst !f64-vec) (doff i64) (x i64) (w i64)) -> !f64-vec
+  (def- unpack-u8-tail ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w i64)) -> !f64-vec
     (if (fx>= x w) dst
-      (unpack-u8-tail src soff (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) doff (fx+ x 1) w)))
+      (unpack-u8-tail (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) src soff doff (fx+ x 1) w)))
 
-  ;; Unpacks 4 u8 pixels per 32-bit load into affine f64-vec dst[doff .. doff+w).
-  (def- unpack-u8-4 ((src u8-vec) (soff i64) (dst !f64-vec) (doff i64) (x i64) (w4 i64) (w i64)) -> !f64-vec
-    (if (fx>= x w4)
-      (unpack-u8-tail src soff dst doff x w)
-      (let* ((wd (u8-vec-u32-at src (fx+ soff x)))
-             (d0 (fx+ doff x))
-             ((a1 !f64-vec) (f64-vec-set dst d0 (f64 (fxand wd 255))))
-             ((a2 !f64-vec) (f64-vec-set a1 (fx+ d0 1) (f64 (fxand (fxshr wd 8) 255))))
-             ((a3 !f64-vec) (f64-vec-set a2 (fx+ d0 2) (f64 (fxand (fxshr wd 16) 255)))))
-        (unpack-u8-4 src soff (f64-vec-set a3 (fx+ d0 3) (f64 (fxshr wd 24))) doff (fx+ x 4) w4 w))))
+  ;; Unpacks 8 u8 pixels per iter via BCE-hoisted byte loads (zero shift/mask ALU ops, dst at param 0 for PWF).
+  (def- unpack-u8-8 ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w8 i64)) -> !f64-vec
+    (if (fx>= x w8)
+      dst
+      (let* ((s (fx+ soff x)) (d (fx+ doff x))
+             ((a1 !f64-vec) (f64-vec-set dst d (f64 (u8-vec-ref src s))))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ d 1) (f64 (u8-vec-ref src (fx+ s 1)))))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ d 2) (f64 (u8-vec-ref src (fx+ s 2)))))
+             ((a4 !f64-vec) (f64-vec-set a3 (fx+ d 3) (f64 (u8-vec-ref src (fx+ s 3)))))
+             ((a5 !f64-vec) (f64-vec-set a4 (fx+ d 4) (f64 (u8-vec-ref src (fx+ s 4)))))
+             ((a6 !f64-vec) (f64-vec-set a5 (fx+ d 5) (f64 (u8-vec-ref src (fx+ s 5)))))
+             ((a7 !f64-vec) (f64-vec-set a6 (fx+ d 6) (f64 (u8-vec-ref src (fx+ s 6))))))
+        (unpack-u8-8 (f64-vec-set a7 (fx+ d 7) (f64 (u8-vec-ref src (fx+ s 7)))) src soff doff (fx+ x 8) w8))))
 
   ;; Converts w contiguous u8 bytes from src[soff .. soff+w) to f64 in dst[doff .. doff+w).
   (def unpack-u8-row ((src u8-vec) (soff i64) (dst !f64-vec) (doff i64) (w i64)) -> !f64-vec
-    (unpack-u8-4 src soff dst doff 0 (fxand w -4) w))
+    (let* ((w8 (fxand w -8))
+           ((d1 !f64-vec) (unpack-u8-8 dst src soff doff 0 w8)))
+      (unpack-u8-tail d1 src soff doff w8 w)))
 
   ;; Fills border-mapped u8 pixels for halo span [k, kend) into rbuf[doff+k ..] around source row soff of width w.
   (def- pad-u8-halo ((src u8-vec) (soff i64) (w i64) (hx0 i64) (k i64) (kend i64)

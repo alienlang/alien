@@ -80,11 +80,11 @@
   ;; Single shared 128-byte RO 3x5 ASCII (32..95) 16-bit glyph mask table.
   (def- g3x5-ro () -> str (glyph3x5-ro-bytes))
 
-  ;; Lookup 15-bit 3x5 glyph mask for ASCII byte `ch` from 128-byte RO table `ro` (uppercasing `a..z`).
+  ;; Lookup 15-bit 3x5 glyph mask for ASCII byte `ch` from 128-byte RO table `ro` (single u16 load, uppercasing `a..z`).
   (def- g3x5-mask ((ro str) (ch i64)) -> i64
     (let ((c (if (and (fx>= ch 97) (fx<= ch 122)) (fx- ch 32) ch)))
       (if (and (fx>= c 32) (fx<= c 95))
-        (let ((o (fxshl (fx- c 32) 1))) (fxor (lim/lim-b-at ro o) (fxshl (lim/lim-b-at ro (fx+ o 1)) 8)))
+        (bytes-u16-at ro (fxshl (fx- c 32) 1))
         11114)))
 
   ;; Fill 128-entry ASCII lookup table from the packed 128-byte RO table.
@@ -132,14 +132,18 @@
   ;; Out-of-line monomorphic `pvec` lookup on `(vec (? AtlasGlyph))`.
   (def- ag-at ((v (vec (? AtlasGlyph))) (i i64)) -> (? AtlasGlyph) (at v i))
 
+  ;; Inline 2-row glyph pattern blitter (`pat[idx]` of exact byte length `expect` into `buf` at byte offset `y`).
+  (defmacro pat-row-m! (buf y stride pat idx expect)
+    `(let ((pr--s (vec-ref ,pat ,idx)))
+       (if (fx= (len pr--s) ,expect) (u8-vec-copy-str-2d ,buf ,y ,stride 2 pr--s) ,buf)))
   ;; Copy one non-zero `pat[idx]` 2-row glyph pattern of exact byte length `expect` into `buf` at byte offset `y`.
   (def- pat-row! ((buf !u8-vec) (y i64) (stride i64) (pat (vec str)) (idx i64) (expect i64)) -> !u8-vec
-    (let ((s (vs pat idx))) (if (fx= (len s) expect) (u8-vec-copy-str-2d buf y stride 2 s) buf)))
+    (pat-row-m! buf y stride pat idx expect))
   ;; Unrolled 5-row sc=2 interior text loop over known solid background using pre-baked 24-byte pattern lookup.
   (def- draw-str-pat8-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (ro str)
                                  (pat8 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n) buf
-      (let ((mask (g3x5-mask ro (lim/lim-b-at txt i))))
+      (let ((mask (g3x5-mask ro (byte txt i))))
         (if (fx= mask 0) (draw-str-pat8-sc2-loop! buf (fx+ base 32) stride s2 ro pat8 txt (fx+ i 1) n)
           (let* ((p0 (fxand (fxshr mask 12) 7)) ((b0 !u8-vec) (if (fx= p0 0) buf (pat-row! buf base stride pat8 p0 24))) (y1 (fx+ base s2))
                  (p1 (fxand (fxshr mask 9) 7)) ((b1 !u8-vec) (if (fx= p1 0) b0 (pat-row! b0 y1 stride pat8 p1 24))) (y2 (fx+ y1 s2))
@@ -174,34 +178,33 @@
       (lim/lim-rev->vec acc)
       (fill-pat64-tail p8 (fx+ idx 1) (cons (vs p8 idx) acc))))
 
-  ;; Build 72-entry (3.7 KiB L1-resident) 2-character-pair table: `0..63` = 56-byte pair cells (`6px + 2px bg + 6px`),
-  ;; `64..71` = 24-byte single-char tail cells (`6px`). Cuts `u8-vec-copy-str` calls in HALF with ZERO per-string allocs!
-  (def- fill-pat64-loop ((p8 (vec str)) (b0 str) (bg-gap str) (idx i64) (acc (list str))) -> (vec str)
+  ;; Build 72-entry (3.7 KiB L1-resident) 2-character-pair table using pre-gapped left cells `pa` (halves string `cat` allocs!).
+  (def- fill-pat64-loop ((p8 (vec str)) (pa (vec str)) (b0 str) (idx i64) (acc (list str))) -> (vec str)
     (if (fx>= idx 64)
       (fill-pat64-tail p8 0 acc)
-      (let* ((a (fxshr idx 3))
-             (c (fxand idx 7))
-             (sa (if (fx= a 0) b0 (vs p8 a)))
-             (sc (if (fx= c 0) b0 (vs p8 c)))
-             (cell (if (fx= idx 0) "" (cat (cat sa bg-gap) sc))))
-        (fill-pat64-loop p8 b0 bg-gap (fx+ idx 1) (cons cell acc)))))
+      (let* ((a (fxshr idx 3)) (c (fxand idx 7))
+             (sc (if (fx= c 0) b0 (vec-ref p8 c)))
+             (cell (if (fx= idx 0) "" (cat (vec-ref pa a) sc))))
+        (fill-pat64-loop p8 pa b0 (fx+ idx 1) (cons cell acc)))))
 
   ;; Build the 72-entry sc=2 character-pair pattern table for opaque `fg` text on a known solid opaque `bg`.
   (def make-text-pat64-sc2 ((fg-rgba i64) (bg-rgba i64)) -> (vec str)
     (let* ((p8 (make-text-pat8-sc2 fg-rgba bg-rgba))
            (b (make-px-run 2 (fxand (fxshr bg-rgba 24) 255) (fxand (fxshr bg-rgba 16) 255)
                 (fxand (fxshr bg-rgba 8) 255) 255 (strbuf-new 8)))
-           (b0 (cat (cat b b) b)))
-      (fill-pat64-loop p8 b0 b 0 nil)))
+           (b0 (cat (cat b b) b))
+           (pa (vec (cat b0 b) (cat (vec-ref p8 1) b) (cat (vec-ref p8 2) b) (cat (vec-ref p8 3) b)
+                    (cat (vec-ref p8 4) b) (cat (vec-ref p8 5) b) (cat (vec-ref p8 6) b) (cat (vec-ref p8 7) b))))
+      (fill-pat64-loop p8 pa b0 0 nil)))
 
-  ;; Emit 5 unrolled rows of a 2-char pair `(m0, m1)` from `pat64`.
+  ;; Emit 5 unrolled rows of a 2-char pair `(m0, m1)` from `pat64` (zero per-row call overhead).
   (def- draw-str-pat64-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (ro str)
                                   (pat64 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
     (cond
       ((fx>= i n) buf)
       ((fx< (fx+ i 1) n)
-       (let ((m0 (g3x5-mask ro (lim/lim-b-at txt i)))
-             (m1 (g3x5-mask ro (lim/lim-b-at txt (fx+ i 1)))))
+       (let ((m0 (g3x5-mask ro (byte txt i)))
+             (m1 (g3x5-mask ro (byte txt (fx+ i 1)))))
          (if (fx= (fxor m0 m1) 0)
            (draw-str-pat64-sc2-loop! buf (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)
            (let* ((k0 (fxor (fxshl (fxand (fxshr m0 12) 7) 3) (fxand (fxshr m1 12) 7)))
@@ -209,14 +212,14 @@
                   (k2 (fxor (fxshl (fxand (fxshr m0 6) 7) 3) (fxand (fxshr m1 6) 7)))
                   (k3 (fxor (fxshl (fxand (fxshr m0 3) 7) 3) (fxand (fxshr m1 3) 7)))
                   (k4 (fxor (fxshl (fxand m0 7) 3) (fxand m1 7)))
-                  ((b0 !u8-vec) (if (fx= k0 0) buf (pat-row! buf base stride pat64 k0 56))) (y1 (fx+ base s2))
-                  ((b1 !u8-vec) (if (fx= k1 0) b0 (pat-row! b0 y1 stride pat64 k1 56))) (y2 (fx+ y1 s2))
-                  ((b2 !u8-vec) (if (fx= k2 0) b1 (pat-row! b1 y2 stride pat64 k2 56))) (y3 (fx+ y2 s2))
-                  ((b3 !u8-vec) (if (fx= k3 0) b2 (pat-row! b2 y3 stride pat64 k3 56))) (y4 (fx+ y3 s2))
-                  ((b4 !u8-vec) (if (fx= k4 0) b3 (pat-row! b3 y4 stride pat64 k4 56))))
+                  ((b0 !u8-vec) (if (fx= k0 0) buf (pat-row-m! buf base stride pat64 k0 56))) (y1 (fx+ base s2))
+                  ((b1 !u8-vec) (if (fx= k1 0) b0 (pat-row-m! b0 y1 stride pat64 k1 56))) (y2 (fx+ y1 s2))
+                  ((b2 !u8-vec) (if (fx= k2 0) b1 (pat-row-m! b1 y2 stride pat64 k2 56))) (y3 (fx+ y2 s2))
+                  ((b3 !u8-vec) (if (fx= k3 0) b2 (pat-row-m! b2 y3 stride pat64 k3 56))) (y4 (fx+ y3 s2))
+                  ((b4 !u8-vec) (if (fx= k4 0) b3 (pat-row-m! b3 y4 stride pat64 k4 56))))
              (draw-str-pat64-sc2-loop! b4 (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)))))
       (t
-       (let ((m0 (g3x5-mask ro (lim/lim-b-at txt i))))
+       (let ((m0 (g3x5-mask ro (byte txt i))))
          (if (fx= m0 0) buf (pat64-tail-5rows! buf base stride s2 pat64 m0 12))))))
 
   ;; Rare odd-length final character 5-row emitter (keeps the 2-char pair hot loop unrolled while compacting Wasm32).
@@ -304,7 +307,7 @@
   (def- draw-str-spans-int! ((buf !u8-vec) (base i64) (stride i64) (rstep i64) (advb i64) (sc i64) (scb i64)
                              (ro str) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (if (fx>= i n) buf
-      (let ((mask (g3x5-mask ro (lim/lim-b-at txt i))))
+      (let ((mask (g3x5-mask ro (byte txt i))))
         (if (fx= mask 0)
           (draw-str-spans-int! buf (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3)
           (let* ((p0 (fxand (fxshr mask 12) 7)) (p1 (fxand (fxshr mask 9) 7))
