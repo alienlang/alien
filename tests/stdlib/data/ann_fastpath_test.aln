@@ -1,7 +1,7 @@
 ;;; tests/stdlib/data/ann_fastpath_test.aln -- Regression pins for exact AVX2 subspace/v.movemask/tiled-norm,
 ;;; PQ16 split-(w0s,w123)/radial-shell/max-l/tiny-scale, and HNSW zero-alloc build/insert fast paths & guards.
 (import result :as res)
-(import ann :as ann)
+(import ann.ann :as ann)
 
 ;; Deterministic 60-bit PRNG step.
 (def- rng-step ((s i64)) -> (pair i64 i64)

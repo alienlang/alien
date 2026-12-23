@@ -1,14 +1,14 @@
-;;; lib/git_pack.aln -- Pure Git Packfile v2 (.pack), Pack Index v2 (.idx), and Delta Engine
+;;; lib/git/git_pack.aln -- Pure Git Packfile v2 (.pack), Pack Index v2 (.idx), and Delta Engine
 ;;;
 ;;; 100% pure (--caps none --strict-types). Implements zero-copy fanout binary search on raw .idx
 ;;; bytes, 64-bit large offset decoding, exact-cap zlib inflation, OFS_DELTA and REF_DELTA
 ;;; resolution with cycle and depth guards, and strbuf-based delta application.
 
-(module git_pack
+(module git.git_pack
   (import result :as res)
   (import deflate :as zlib)
   (import crypto_hash :as ch)
-  (import git_obj :as obj)
+  (import git.git_obj :as obj)
   (export GitIdx make-gitidx gitidx-raw gitidx-count gitidx-pack-checksum gitidx-idx-checksum
           idx-parse-with idx-parse idx-find-index idx-offset-at idx-find-offset idx-oid-at idx-crc-at
           apply-delta

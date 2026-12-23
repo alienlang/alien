@@ -1,4 +1,4 @@
-;;; lib/hnsw.aln -- Native pure Hierarchical Navigable Small World (HNSW) Vector ANN & Exact SIMD Flat Search Engine.
+;;; lib/ann/hnsw.aln -- Native pure Hierarchical Navigable Small World (HNSW) Vector ANN & Exact SIMD Flat Search Engine.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero C dependencies, zero raises on untrusted/hostile inputs.
 ;;; Supports Cosine, Dot Product (IP), and Squared L2 over a contiguous row-major f32 slab via native
@@ -6,7 +6,7 @@
 ;;; (512-row exact flat search), zero-per-query-allocation generation-stamped beam scratch, bit-exact
 ;;; f32-vec-dot final hit distances, lazy metadata filtering, and pmap-vec parallel batches.
 
-(module hnsw
+(module ann.hnsw
   (export SearchLimits make-searchlimits default-search-limits sanitize-limits
           HnswMetric HnswConfig make-hnswconfig default-hnsw-config hnsw-config hnsw-validate-config
           hnswconfig-metric hnswconfig-m hnswconfig-ef-construction hnswconfig-ef-search
@@ -26,10 +26,10 @@
           hnsw-recall-at-k)
   (import result :as res)
   (import text.search_limits :as lim)
-  (import hnsw_core :as core)
-  (import hnsw_build :as bld)
+  (import ann.hnsw_core :as core)
+  (import ann.hnsw_build :as bld)
 
-  ;; Public type aliases for convenient single-import usage via (import hnsw :as hnsw).
+  ;; Public type aliases for convenient single-import usage via (import ann.hnsw :as hnsw).
   (type SearchLimits lim/SearchLimits)
   (type HnswMetric core/HnswMetric)
   (type HnswConfig core/HnswConfig)

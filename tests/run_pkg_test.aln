@@ -188,7 +188,7 @@
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/stdlib/data/sqlite_oracle_test.aln: a Python sqlite3
 ;;;            corpus generated once, then checked in every mode and on AArch64; [SKIP] without python3 sqlite3) and the
 ;;;            mutation-fuzz, cycle/bomb and C SQLite head-to-head gates (tests/stdlib/data/sqlite_scale_test.aln, -O1/-O2).
-;;;   git      git (--caps none --strict-types) and git_fs (--caps fs-ro,try --strict-types) compile checks, pure
+;;;   git      git.git (--caps none --strict-types) and git.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
 ;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
 ;;;         bomb/cycle/deep-chain and scale timing gates (tests/stdlib/net/git_scale_test.aln), and live system git
 ;;;         differential oracle (tests/stdlib/net/git_oracle_test.aln, [SKIP] only if git is missing).
@@ -203,7 +203,7 @@
 ;;;   fft      num.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
 ;;;   linalg   num.linalg and num.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
-;;;   ann      ann, ann_hnsw, ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/stdlib/data/ann_dos_time.aln, -O1/-O2).
+;;;   ann      ann.ann, ann.ann_hnsw, ann.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/stdlib/data/ann_dos_time.aln, -O1/-O2).
 ;;;   stats    stats / num.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), the Wave-T22 ported-library suite, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   trees    trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/stdlib/codec/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
@@ -234,7 +234,7 @@
 ;;;         per-input bound, bounded peak RSS) in every mode with 20,000 mutants on AArch64 -O2 under qemu-aarch64,
 ;;;         and the bench/tsdb C baseline under AddressSanitizer, LeakSanitizer and UBSan on every workload
 ;;;         (compiler from ALIEN_SANITIZER_CC, else clang, cc or gcc; [SKIP] when none links a sanitizer build).
-;;;   search   text.bm25, hnsw, and text.search pure hybrid full-text (Block-Max WAND) + HNSW vector ANN suite:
+;;;   search   text.bm25, ann.hnsw, and text.search pure hybrid full-text (Block-Max WAND) + HNSW vector ANN suite:
 ;;;         zero-caps strict compile checks of all search modules, tests/stdlib/text/search_test.aln (--strict-types --caps none)
 ;;;         in every mode and AArch64 -O2 under qemu-aarch64, the 10,000 x 128d HNSW Recall@10 >= 0.97 gate across
 ;;;         Cosine/IP/L2, and tests/stdlib/text/search_hostile_test.aln (--strict-types --caps io,try, crafted hostile snapshots,
@@ -2687,7 +2687,7 @@
               ((s/contains out "[SKIP]") tally)
               (t (progn (print "[FAIL] audio oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
-;; Checks that one search / bm25 / hnsw module compiles with --caps none --strict-types -O2.
+;; Checks that one text.search / text.bm25 / ann.hnsw module compiles with --caps none --strict-types -O2.
 (def- search-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
     (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
@@ -4091,11 +4091,11 @@
         (o1 o2))
       (rat run-sqlite-checked)))
     (only "sqlite_checked" run-sqlite-checked)
-    ;; Section git: strict zero-capability compile of git and !fs-ro !try compile of git_fs, pure unit/synthetic
+    ;; Section git: strict zero-capability compile of git.git and !fs-ro !try compile of git.git_fs, pure unit/synthetic
     ;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
-    (sec "git" '((rat run-pdf-compiles ("git"))
-      (r run-marker-check "git_fs compiles with --caps fs-ro,try --strict-types -O2"
-        (alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/git_fs.aln" "--bin" (tmp "git_fs")) nil nil)
+    (sec "git" '((rat run-pdf-compiles ("git.git"))
+      (r run-marker-check "git.git_fs compiles with --caps fs-ro,try --strict-types -O2"
+        (alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/git/git_fs.aln" "--bin" (tmp "git_fs")) nil nil)
       (ra run-modes "git --strict-types --caps none" "tests/stdlib/net/git_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "git" "tests/stdlib/net/git_test.aln")
       (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io")
@@ -4126,15 +4126,15 @@
       (rat run-caps-a64 "arrow_ipc_file" "tests/stdlib/formats/arrow_ipc_file_test.aln" "io,fs-ro,fs,exec,try") (rat run-arrow-oracle)))
     (sec "pdf" run-pdf)))
 
-;; Section ann: zero-caps strict compiles of {ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, fuzz, fastpaths, and dual-target opt-notes.
+;; Section ann: zero-caps strict compiles of ann.{ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, fuzz, fastpaths, and dual-target opt-notes.
 (def- ann-section () (!io !fs !exec !dyn)
-  (sec "ann" '((r run-catalog-count) (rat run-pdf-compiles ("ann_hnsw" "ann_pq" "ann"))
-    (rat run-reject-check "ann_opaque_hnsw.aln" "ann_hnsw hides raw make-hnswindex constructor"
-      "(import ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n" "not exported")
-    (rat run-reject-check "ann_opaque_pq.aln" "ann_pq hides raw make-pqindex constructor"
-      "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-pqindex)) 0))\n" "not exported")
-    (rat run-reject-check "ann_opaque_ivfpq.aln" "ann_pq hides raw make-ivfpqindex constructor"
-      "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-ivfpqindex)) 0))\n" "not exported")
+  (sec "ann" '((r run-catalog-count) (rat run-pdf-compiles ("ann.ann_hnsw" "ann.ann_pq" "ann.ann"))
+    (rat run-reject-check "ann_opaque_hnsw.aln" "ann.ann_hnsw hides raw make-hnswindex constructor"
+      "(import ann.ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n" "not exported")
+    (rat run-reject-check "ann_opaque_pq.aln" "ann.ann_pq hides raw make-pqindex constructor"
+      "(import ann.ann_pq :as p)\n(def main () -> int (let ((_x p/make-pqindex)) 0))\n" "not exported")
+    (rat run-reject-check "ann_opaque_ivfpq.aln" "ann.ann_pq hides raw make-ivfpqindex constructor"
+      "(import ann.ann_pq :as p)\n(def main () -> int (let ((_x p/make-ivfpqindex)) 0))\n" "not exported")
     (ra run-modes "ann exact, HNSW, PQ, IVF-PQ, H3/M4 conditioning oracles" "tests/stdlib/data/ann_test.aln" strict "ANN_ORACLES_OK" all)
     (rat oracle-parity "ann")
     (ra run-modes "ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/stdlib/data/ann_edge_test.aln" strict
@@ -4148,10 +4148,10 @@
       "tests/stdlib/data/ann_fastpath_test.aln" strict "ANN_FASTPATH_OK ALL_TESTS_PASSED" all)
     (ra run-opt-fallback-check "ann hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback" "tests/stdlib/data/ann_test.aln"
       ("--target" "x86-64-linux" "--opt-notes" "--opt-notes-fn"
-       "ann/sq-tile-f32!,ann/mask-le-128,ann/add-col-sq-f32!,ann/init-axpy4-f32!,ann/axpy4-f32!,ann_hnsw/compute-all-norms,ann_hnsw/assign-levels,ann_hnsw/validate-query-batch,ann_hnsw/hb-node,ann_pq/best-ball-6,ann_pq/eval-cw-seq!,ann_pq/eval-cw-leaf!,ann_pq/fill-lut-zmm!,ann_pq/fill-query-balls!,ann_pq/finish-balls!,ann_pq/ff-update-mind!,ann_pq/fill-raw-norms!"))
+       "ann.ann/sq-tile-f32!,ann.ann/mask-le-128,ann.ann/add-col-sq-f32!,ann.ann/init-axpy4-f32!,ann.ann/axpy4-f32!,ann.ann_hnsw/compute-all-norms,ann.ann_hnsw/assign-levels,ann.ann_hnsw/validate-query-batch,ann.ann_hnsw/hb-node,ann.ann_pq/best-ball-6,ann.ann_pq/eval-cw-seq!,ann.ann_pq/eval-cw-leaf!,ann.ann_pq/fill-lut-zmm!,ann.ann_pq/fill-query-balls!,ann.ann_pq/finish-balls!,ann.ann_pq/ff-update-mind!,ann.ann_pq/fill-raw-norms!"))
     (ra run-opt-fallback-check "ann hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback" "tests/stdlib/data/ann_test.aln"
       ("--target" "aarch64-linux" "--opt-notes" "--opt-notes-fn"
-       "ann/sq-tile-f32!,ann/mask-le-128,ann/add-col-sq-f32!,ann/init-axpy4-f32!,ann/axpy4-f32!,ann_hnsw/compute-all-norms,ann_hnsw/assign-levels,ann_hnsw/validate-query-batch,ann_hnsw/hb-node,ann_pq/best-ball-6,ann_pq/eval-cw-seq!,ann_pq/eval-cw-leaf!,ann_pq/fill-lut-zmm!,ann_pq/fill-query-balls!,ann_pq/finish-balls!,ann_pq/ff-update-mind!,ann_pq/fill-raw-norms!")))))
+       "ann.ann/sq-tile-f32!,ann.ann/mask-le-128,ann.ann/add-col-sq-f32!,ann.ann/init-axpy4-f32!,ann.ann/axpy4-f32!,ann.ann_hnsw/compute-all-norms,ann.ann_hnsw/assign-levels,ann.ann_hnsw/validate-query-batch,ann.ann_hnsw/hb-node,ann.ann_pq/best-ball-6,ann.ann_pq/eval-cw-seq!,ann.ann_pq/eval-cw-leaf!,ann.ann_pq/fill-lut-zmm!,ann.ann_pq/fill-query-balls!,ann.ann_pq/finish-balls!,ann.ann_pq/ff-update-mind!,ann.ann_pq/fill-raw-norms!")))))
 
 ;; Section rows, part 7 of 10, in `all` execution order (see section-table).
 (def- section-rows-7 () (!io !fs !exec !dyn)
@@ -4341,12 +4341,12 @@
       (ra run-modes "tsdb_hostile crafted cases + 150,000 mutants (no raise, < 50 ms each)" "tests/stdlib/data/tsdb_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-tsdb-hostile-a64) (rat run-tsdb-c-sanitizer)))
-    ;; Section search: zero-caps strict compile checks of text.bm25/hnsw/text.search modules, the pure correctness and
+    ;; Section search: zero-caps strict compile checks of text.bm25/ann.hnsw/text.search modules, the pure correctness and
     ;; 220-query BMW/HNSW/Hybrid suite in every mode and AArch64, the 10k x 128d Recall@10 >= 0.97 gate, and the
     ;; hostile snapshot/API/mutation fuzz suite in every mode and on AArch64.
     (sec "search" '((rat search-core-check "text.search_limits") (rat search-core-check "text.bm25_tok") (rat search-core-check "text.bm25_core")
-      (rat search-core-check "text.bm25_build") (rat search-core-check "text.bm25_bmw") (rat search-core-check "text.bm25") (rat search-core-check "hnsw_core")
-      (rat search-core-check "hnsw_build") (rat search-core-check "hnsw") (rat search-core-check "text.search") (rat search-core-check "text.posting_set")
+      (rat search-core-check "text.bm25_build") (rat search-core-check "text.bm25_bmw") (rat search-core-check "text.bm25") (rat search-core-check "ann.hnsw_core")
+      (rat search-core-check "ann.hnsw_build") (rat search-core-check "ann.hnsw") (rat search-core-check "text.search") (rat search-core-check "text.posting_set")
       (rat search-core-check "text.posting_query")
       (ra run-modes "search --strict-types --caps none" "tests/stdlib/text/search_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "search" "tests/stdlib/text/search_test.aln")

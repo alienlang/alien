@@ -1,5 +1,5 @@
 ;;; tests/stdlib/text/search_hostile_test.aln -- Hostile/corrupt snapshot, API edge-case, cycle/NaN/Inf,
-;;; truncation-sweep, and >= 100,000-mutant fuzz suite for bm25, hnsw, and search.
+;;; truncation-sweep, and >= 100,000-mutant fuzz suite for text.bm25, ann.hnsw, and text.search.
 ;;;
 ;;; Capabilities: --strict-types --caps io,try (xa-try proves zero raises across all crafted and mutated inputs).
 ;;; Usage:
@@ -12,7 +12,7 @@
 (import text.bm25 :as bm25)
 (import text.bm25_core :as bm25c)
 (import text.bm25_tok :as bt)
-(import hnsw :as hnsw)
+(import ann.hnsw :as hnsw)
 (import text.search :as srch)
 (import ml.bin_codec :as bc)
 

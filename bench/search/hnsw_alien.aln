@@ -6,7 +6,7 @@
 
 (import result :as res)
 (import text.search_limits :as lim)
-(import hnsw :as hnsw)
+(import ann.hnsw :as hnsw)
 (import ml.bin_codec :as bc)
 
 ;; Formats non-negative float with 1 decimal place.

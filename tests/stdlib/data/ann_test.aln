@@ -1,6 +1,6 @@
 ;;; tests/stdlib/data/ann_test.aln -- Exact oracles, HNSW/PQ/IVF-PQ recall, filtering, tombstones, serialization & SHA-256 parity.
 (import result :as res)
-(import ann :as ann)
+(import ann.ann :as ann)
 (import data_test_helpers :as th)
 
 ;; Uniform f64 in (0, 1] derived from rng-step.

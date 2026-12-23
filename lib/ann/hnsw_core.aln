@@ -1,9 +1,9 @@
-;;; lib/hnsw_core.aln -- Core HNSW data structures, AVX2/NEON SIMD distance kernels, flat f32 slab builders, and hardened binary snapshot codec.
+;;; lib/ann/hnsw_core.aln -- Core HNSW data structures, AVX2/NEON SIMD distance kernels, flat f32 slab builders, and hardened binary snapshot codec.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). All reported distances use Alien's bit-identical f32-vec-dot kernel.
 ;;; Snapshot decoding validates all dimensions, limits, finite IEEE-754 floats, and graph invariants before allocation.
 
-(module hnsw_core
+(module ann.hnsw_core
   (export HnswMetric metric-to-code code-to-metric
           HnswConfig make-hnswconfig hnswconfig-p
           hnswconfig-metric hnswconfig-m hnswconfig-ef-construction hnswconfig-ef-search
