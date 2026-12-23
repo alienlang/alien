@@ -512,6 +512,7 @@
                       (hc-obj (sh/path-join wd "host_codec_native.o"))
                       (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
                       (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
+                      (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
                       (c-exe (sh/path-join wd "bench_r2_vector"))
                       (heap-aln (sh/path-join wd "arm_admv_heap.aln"))
                       (heap-exe (sh/path-join wd "arm_admv_heap")))
@@ -539,15 +540,22 @@
                                                      "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                                      "--out-obj" sleaf-obj) "")
                                   rc1c))
+                          (rc1e (if (fx= (at rc1d 0) 0)
+                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
+                                                     "--file"
+                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                                                     "--out-obj" pleaf-obj) "")
+                                  rc1d))
                           (_hsrc (emit-admv-heap-arm-src heap-aln))
-                          (rc2 (if (fx= (at rc1d 0) 0)
+                          (rc2 (if (fx= (at rc1e 0) 0)
                                  (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                                     (cat "-I" (sh/path-join root "ext/db_mobile/core"))
                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                                     (sh/path-join root "bench/db_mobile/bench_r2_vector.c")
-                                                    full-obj hc-obj leaf-obj sleaf-obj "-pthread" "-lm" "-o" c-exe) "")
-                                 rc1d))
+                                                    full-obj hc-obj leaf-obj sleaf-obj pleaf-obj
+                                                    "-pthread" "-lm" "-o" c-exe) "")
+                                 rc1e))
                           (rc3 (if (fx= (at rc2 0) 0)
                                  (sh/exec-cmd (list alien-bin "-O2" "--lib-dir" lib-dir
                                                     "--file" heap-aln "--out-elf" heap-exe) "")
