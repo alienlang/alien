@@ -46,7 +46,6 @@ public final class AlienTouchHost implements AutoCloseable {
     private EffectHandler effectHandler;
     private long staleScrollDropCount;
     private RuntimeException lastApplyError;
-    private Throwable pass2Failure;
     private AmProtocol.AmEffectPacket lastEffects;
 
     /* Owner-thread reusable scratch buffers (zero per-frame JNI/encoding allocations). */
@@ -76,6 +75,10 @@ public final class AlienTouchHost implements AutoCloseable {
     public AlienTouchHost(int hostPolicyMask, AlienViewBackend backend, int slabTier, int profile) {
         if (backend == null) throw new IllegalArgumentException("backend must not be null");
         if (!AmProtocol.isValidProfile(profile)) throw new IllegalArgumentException("Invalid profile: " + profile);
+        /* Fail closed before am_app_create on a stale prebuilt leaf: its op 26 returns 0, never valid bit 1024. */
+        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) >> 32) & 1024L) == 0L) {
+            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
+        }
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();
@@ -693,83 +696,69 @@ public final class AlienTouchHost implements AutoCloseable {
         return payloadBuf;
     }
 
-    private int applyAndCommitPass2(AlienViewReconciler.ValidatedPatch validated, long pendingToken) {
-        pass2Failure = null;
-        int guard = AlienJniBridge.nativeSetApplyInProgress(handle, true);
-        if (guard != AmProtocol.AM_OK) {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-            return guard;
-        }
-        applyInProgress = true;
-        boolean applyFinishedInCommit = false;
-        int commitRes = AmProtocol.AM_OK;
-        try {
-            reconciler.applyValidated(validated, backend);
-            applyInProgress = false;
-            applyFinishedInCommit = true;
-            commitRes = AlienJniBridge.nativeFinishApplyAndCommit(handle, pendingToken);
-        } catch (RuntimeException | Error e) {
-            pass2Failure = e;
-            discardFailedApply(pendingToken, e);
-        } finally {
-            applyInProgress = false;
-            if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);
-        }
-        return commitRes;
+    private int finishTransactionScratch(byte[] payloadBuf, int payloadLen, int targetScaleQ4, long expectedGen) {
+        byte[] buf = drainMeasureRounds(payloadBuf, payloadLen, expectedGen);
+        return commitPatch(buf, (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN], targetScaleQ4, expectedGen, 0);
     }
 
-    private int finishTransactionScratch(byte[] payloadBuf, int payloadLen,
-                                         int targetScaleQ4, long expectedMeasureEnvGen) {
-        payloadBuf = drainMeasureRounds(payloadBuf, payloadLen, expectedMeasureEnvGen);
-        if (!turn(4, 0L, expectedMeasureEnvGen, scratchMeta[AlienJniBridge.META_TOKEN])) {
-            return (int) scratchMeta[AlienJniBridge.META_STATUS];
-        }
-        payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
-        long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
-        long codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
-        long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
+    /** Past the am_and_s_turn patch gate, validate (Pass 1), apply and commit (Pass 2) the pending patch of a turn
+     *  (mode 0) or a recovery reset (mode 1); a Pass-2 Error propagates as is, and am_and_s_commit picks every other
+     *  outcome (record the failure, clean up, recover, rethrow, publish, code epoch, effects) and the status. */
+    private int commitPatch(byte[] buf, int len, int scaleQ4, long expectedGen, int mode) {
+        long token = scratchMeta[AlienJniBridge.META_TOKEN], codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
+        long gen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
+        if (!turn(4, 0L, expectedGen, token)) return (int) scratchMeta[AlienJniBridge.META_STATUS];
         AlienViewReconciler.ValidatedPatch validated;
         try {
-            validated = reconciler.validatePatch(payloadBuf, payloadLen, targetScaleQ4);
+            validated = reconciler.validatePatch(buf, len, scaleQ4);
         } catch (RuntimeException | Error e) {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
+            if (mode == 1 && e instanceof AlienViewReconciler.PatchValidationException) {
+                return AmProtocol.AM_ERR_INVALID;
+            }
             throw e;
         }
-        int commitRes = applyAndCommitPass2(validated, pendingToken);
-        Throwable failure = pass2Failure;
-        pass2Failure = null;
-        if (failure != null) {
-            if (failure instanceof Error) throw (Error) failure;
-            lastApplyError = (RuntimeException) failure;
-            if (!closeRequested && autoRecoverOnApplyFailure && recoverFromSnapshotInternal() == AmProtocol.AM_OK) {
-                recoveryCount++;
-                return AmProtocol.AM_ERR_DISPATCH_FAILED;
+        Throwable failure = null;
+        int rc = AlienJniBridge.nativeSetApplyInProgress(handle, true);
+        if (rc != AmProtocol.AM_OK) {
+            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
+        } else {
+            applyInProgress = true;
+            boolean applyFinishedInCommit = false;
+            try {
+                reconciler.applyValidated(validated, backend);
+                applyInProgress = false;
+                applyFinishedInCommit = true;
+                rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);
+            } catch (RuntimeException | Error e) {
+                failure = e;
+                discardFailedApply(token, e);
+            } finally {
+                applyInProgress = false;
+                if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);
             }
-            throw (RuntimeException) failure;
         }
-        if (closeRequested) return AmProtocol.AM_OK;
-        if (commitRes < 0) {
-            cleanupFailedDirectApply(null);
-            if (!closeRequested && autoRecoverOnApplyFailure && recoverFromSnapshotInternal() == AmProtocol.AM_OK) {
-                recoveryCount++;
-            }
-            return commitRes;
+        if (failure instanceof Error) throw (Error) failure;
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, mode | ((failure != null) ? 2 : 0)
+            | (closeRequested ? 4 : 0) | (deepLinkQueue.isMounted() ? 8 : 0), rc, codeEpoch, activeCodeEpoch,
+            reconciler.getCommittedViewEpoch(), 0L, 0L);
+        long a = v >> 32;
+        if ((a & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
+        if ((a & 1L) != 0L) lastApplyError = (RuntimeException) failure;
+        if ((a & 2L) != 0L) cleanupFailedDirectApply(null);
+        if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure
+                && recoverFromSnapshotInternal() == AmProtocol.AM_OK) {
+            recoveryCount++;
+            a &= ~8L;
         }
-        /* am_and_s_epoch: 1 = first commit once a view is committed, 2 = code epoch advance, else 0. */
-        long ep = AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, codeEpoch, activeCodeEpoch,
-            deepLinkQueue.isMounted() ? 1L : 0L, reconciler.getCommittedViewEpoch(), 0L, 0L, 0L);
-        activeCodeEpoch = codeEpoch;
-        if (ep == 1L) deepLinkQueue.markFirstMountCommitted(codeEpoch);
-        if (ep == 2L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
-        if (ep == 2L) insetsTracker.clearFaultedEnv();
-        publishCommit(measureEnvGen, validated);
-        return (commitRes > 0) ? deliverEffectsIfPending() : AmProtocol.AM_OK;
-    }
-
-    private void publishCommit(long measureEnvGen, AlienViewReconciler.ValidatedPatch validated) {
-        committedMeasureEnvGen = measureEnvGen;
-        syncCommittedStateAfterCommitScratch(validated);
-        backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq());
+        if ((a & 8L) != 0L) throw (RuntimeException) failure;
+        if ((a & 16L) != 0L) backend.onCandidateAborted();
+        if ((a & 32L) != 0L) activeCodeEpoch = codeEpoch;
+        if ((a & 64L) != 0L) deepLinkQueue.markFirstMountCommitted(codeEpoch);
+        if ((a & 128L) != 0L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
+        if ((a & 128L) != 0L) insetsTracker.clearFaultedEnv();
+        if ((a & 256L) != 0L) publishCommit(gen, validated);
+        return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;
     }
 
     private int deliverEffectsIfPending() {
@@ -810,31 +799,7 @@ public final class AlienTouchHost implements AutoCloseable {
 
     private int recoverFromSnapshotInternal() {
         byte[] payload = AlienJniBridge.nativeEmitRecoveryReset(handle, scratchMeta, scratchReceipts);
-        long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
-        long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
-        if (!turn(4, 0L, hostMeasureEnvGen, pendingToken)) return (int) scratchMeta[AlienJniBridge.META_STATUS];
-        AlienViewReconciler.ValidatedPatch validated;
-        try {
-            validated = reconciler.validatePatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4);
-        } catch (RuntimeException | Error e) {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
-            if (e instanceof AlienViewReconciler.PatchValidationException) return AmProtocol.AM_ERR_INVALID;
-            throw e;
-        }
-        int commitRc = applyAndCommitPass2(validated, pendingToken);
-        Throwable failure = pass2Failure;
-        pass2Failure = null;
-        if (failure != null) {
-            if (failure instanceof Error) throw (Error) failure;
-            return AmProtocol.AM_ERR_DISPATCH_FAILED;
-        }
-        if (closeRequested) return AmProtocol.AM_OK;
-        if (commitRc >= 0) {
-            publishCommit(measureEnvGen, validated);
-            return AmProtocol.AM_OK;
-        }
-        backend.onCandidateAborted();
-        return commitRc;
+        return commitPatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4, hostMeasureEnvGen, 1);
     }
 
     private ScrollTrack getOrCreateTrack(long id) {
@@ -843,7 +808,9 @@ public final class AlienTouchHost implements AutoCloseable {
         return t;
     }
 
-    private void syncCommittedStateAfterCommitScratch(AlienViewReconciler.ValidatedPatch validated) {
+    /** Publish a commit at measure-env gen gen: sync the host tracking tables, consume the core receipts, notify. */
+    private void publishCommit(long gen, AlienViewReconciler.ValidatedPatch validated) {
+        committedMeasureEnvGen = gen;
         boolean isFullReset = validated.header.isFullReset();
         if (isFullReset) {
             clearTrackingTables();
@@ -908,6 +875,8 @@ public final class AlienTouchHost implements AutoCloseable {
             if (n != null) committedCheckedByNode.put(id, n.checked ? Boolean.TRUE : Boolean.FALSE);
         }
         consumeCoreReceipts(validated);
+        backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(),
+            reconciler.getCommittedFrameSeq());
     }
 
     private void consumeCoreReceipts(AlienViewReconciler.ValidatedPatch validated) {

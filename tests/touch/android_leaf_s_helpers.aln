@@ -1,16 +1,18 @@
-;;; tests/touch/android_leaf_s_helpers.aln -- Tool probes, the am_and_s_ev / am_and_s_turn leaf mutant gate (raw
-;;; exit status, unmutated baseline first), the direct-pin JNI harness, the fake-runtime AlienTouchHost JVM probes
-;;; (HostProbe: re-entrant sendScroll, O(1)-before-O(n) text cap; TurnProbe: the turn state machine, with host Java
-;;; mutants), the am_and_s_plan staging unit C (vectors + plan-vs-leaf fuzz), the column 4 staging JVM probe, the
-;;; direct C-ABI AMBP / AMMQ overlap unit C (+ AMMQ overlap fuzz), the turn / commit epoch unit C and the JNI hardening
-;;; mutant tables shared by tests/touch/test_android_leaf_s.aln.
+;;; tests/touch/android_leaf_s_helpers.aln -- Tool probes, the am_and_s_ev / am_and_s_turn / am_and_s_commit leaf
+;;; mutant gate (raw exit status, unmutated baseline first), the direct-pin JNI harness, the fake-runtime
+;;; AlienTouchHost JVM probes (HostProbe: re-entrant sendScroll, O(1)-before-O(n) text cap; TurnProbe: the turn state
+;;; machine; CommitProbe: the patch commit / recovery outcome; StaleProbe: a real stale prebuilt leaf object; all with
+;;; host Java mutants), the am_and_s_plan staging unit C (vectors + plan-vs-leaf fuzz), the column 4 staging JVM probe,
+;;; the direct C-ABI AMBP / AMMQ overlap unit C (+ AMMQ overlap fuzz), the turn / commit epoch and patch commit outcome
+;;; unit C and the JNI hardening mutant tables shared by tests/touch/test_android_leaf_s.aln.
 
 (module android_leaf_s_helpers
   (import sh :as sh)
   (import str :as s)
   (export find-tool java-home build-leaf-so jni-clean host-probe-java check-leaf-gates check-host-probe unit-c-plan
-          unit-c-plan-fuzz unit-c-overlap unit-c-turn jvm-probe-staging jni-base-mutants jni-staging-mutants
-          turn-probe-java check-turn-probe check-turn-mutants)
+          unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging jni-base-mutants
+          jni-staging-mutants turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
+          check-commit-mutants stale-probe-java check-stale-leaf)
 
   ;; Probe a host binary on PATH.
   (def find-tool ((name str)) -> (? str) !exec
@@ -519,9 +521,13 @@
           (vec "commit epoch advances on an equal epoch" "((> ce prev) (return 2))" "((>= ce prev) (return 2))" "475"
                ", 475);")))
 
-  ;; Host leaf C gates: the raw exit-status self-test, the unmutated `unit ev` baseline, 4 am_and_s_ev and 6
-  ;; am_and_s_turn / am_and_s_epoch mutants (each with an exact raw exit status and diagnostic) and the direct-pin JNI
-  ;; harness; 0 ok, 1 skip, -1 failure.
+  ;; The am_and_s_turn / am_and_s_epoch and am_and_s_commit leaf mutants.
+  (def- verdict-leaf-mutants () -> (list (vec str))
+    (append (turn-leaf-mutants) (commit-leaf-mutants)))
+
+  ;; Host leaf C gates: the raw exit-status self-test, the unmutated `unit ev` baseline, 4 am_and_s_ev, 6
+  ;; am_and_s_turn / am_and_s_epoch and 12 am_and_s_commit mutants (each with an exact raw exit status and diagnostic)
+  ;; and the direct-pin JNI harness; 0 ok, 1 skip, -1 failure.
   (def check-leaf-gates ((root str) (wd str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
       (if (null cc)
@@ -540,7 +546,7 @@
           (cond
             ((< (check-exit-raw) 0) -1)
             ((< (check-baseline alien cc htgt wd lsrc) 0) -1)
-            ((> (leaf-mutants alien cc htgt wd lsrc usrc (append ms (turn-leaf-mutants)) 0) 0) -1)
+            ((> (leaf-mutants alien cc htgt wd lsrc usrc (append ms (verdict-leaf-mutants)) 0) 0) -1)
             (t (check-direct-pin cc root wd (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))))))))
 
   ;; com.alien.touch.HostProbe Java source: real AlienTouchHost over the fake runtime of host-fake-c, with committed
@@ -1206,6 +1212,95 @@
       "  return 0;\n"
       "}\n"))
 
+  ;; Host leaf unit C, patch commit outcome: C port of the pre-port AlienTouchHost finishTransactionScratch /
+  ;; recoverFromSnapshotInternal tails after applyAndCommitPass2 in the am_and_s_commit action encoding, exact vectors
+  ;; (each commit mutant of the leaf mutation gate dies at its own CHK), the fail-closed flag words no Java caller
+  ;; passes, the valid bit 1024 on every verdict (0 from a stale dispatcher's unknown op) and a 1,000,000-case
+  ;; differential of am_and_s_commit (via am_and_s_scalar op 26) against it.
+  (def unit-c-commit () -> str
+    (cat
+      "#define COMMIT(fl, rc, ce, pv, ve) am_and_s_scalar(26, (fl), (rc), (ce), (pv), (ve), 0, 0)\n"
+      "/* A pre-port verdict plus the op 26 valid action bit 1024; VALID(v) reads that bit alone. */\n"
+      "#define CV(f, s) TV((int64_t)(f) | 1024, (s))\n"
+      "#define VALID(v) ((int)(((uint64_t)(v) >> 42) & 1))\n"
+      "/* fl: 1 recovery reset, 2 Pass-2 RuntimeException (an Error was already rethrown), 4 closeRequested,\n"
+      " * 8 deep-link FIFO mounted; rc = the commit status as a Java int. */\n"
+      "static int64_t ref_commit(int64_t fl, int64_t rc64, int64_t ce, int64_t prev, int64_t ve) {\n"
+      "  const int32_t rc = (int32_t)(uint32_t)rc64;\n"
+      "  if (fl < 0 || fl > 15) return TV(0, -1);\n"
+      "  if (fl & 1) {\n"
+      "    /* recover: failure -> DISPATCH_FAILED; close -> OK; rc >= 0 -> publish, OK; else onCandidateAborted. */\n"
+      "    if (fl & 2) return TV(0, -26);\n"
+      "    if (fl & 4) return 0;\n"
+      "    return rc >= 0 ? TV(256, 0) : TV(16, rc);\n"
+      "  }\n"
+      "  /* turn: lastApplyError = failure; (!closeRequested && auto && recover() == OK) ? DISPATCH_FAILED\n"
+      "   * : throw. */\n"
+      "  if (fl & 2) return TV(1 | 4 | 8, -26);\n"
+      "  if (fl & 4) return 0;\n"
+      "  /* cleanupFailedDirectApply(null); recover (counted on AM_OK); return rc. */\n"
+      "  if (rc < 0) return TV(2 | 4, rc);\n"
+      "  const int64_t ep = ref_epoch(ce, prev, (fl >> 3) & 1, ve);\n"
+      "  return TV(32 | (ep == 1 ? 64 : ep == 2 ? 128 : 0) | 256 | (rc > 0 ? 512 : 0), 0);\n"
+      "}\n"
+      "static int test_commit(void) {\n"
+      "  /* Every op 26 verdict carries the valid bit (close, INVALID flag words included); an op the dispatcher\n"
+      "   * does not know returns 0, the stale prebuilt leaf case the host rejects at create and at commit. */\n"
+      "  CHK(VALID(COMMIT(4, 0, 3, 1, 4)) && VALID(COMMIT(16, 0, 3, 1, 4)) && VALID(COMMIT(0, 0, 0, 0, 0)) &&\n"
+      "      VALID(COMMIT(3, -7, 3, 1, 4)) && am_and_s_scalar(27, 0, 0, 0, 0, 0, 0, 0) == 0, 492);\n"
+      "  /* A turn's Pass-2 failure is recorded, recovered from or rethrown (closing still records it). */\n"
+      "  CHK(COMMIT(2, 0, 3, 1, 4) == CV(13, -26) && COMMIT(6, -7, 3, 1, 4) == CV(13, -26), 480);\n"
+      "  /* A recovery's Pass-2 failure only returns DISPATCH_FAILED. */\n"
+      "  CHK(COMMIT(3, 0, 3, 1, 4) == CV(0, -26) && COMMIT(15, 5, 3, 1, 4) == CV(0, -26), 481);\n"
+      "  /* A close during Pass 2 returns AM_OK with no other action. */\n"
+      "  CHK(COMMIT(4, 0, 3, 1, 4) == CV(0, 0) && COMMIT(5, -7, 3, 1, 4) == CV(0, 0) &&\n"
+      "      COMMIT(12, 1, 3, 1, 4) == CV(0, 0), 482);\n"
+      "  /* A failed turn commit cleans up, tries a recovery and returns its own status. */\n"
+      "  CHK(COMMIT(0, -7, 3, 1, 4) == CV(6, -7) && COMMIT(8, INT32_MIN, 3, 1, 4) == CV(6, INT32_MIN), 483);\n"
+      "  /* A failed recovery commit only reports the candidate abort. */\n"
+      "  CHK(COMMIT(1, -3, 3, 1, 4) == CV(16, -3) && COMMIT(9, -21, 3, 1, 4) == CV(16, -21), 484);\n"
+      "  /* Effects are delivered only after a turn commit with rc > 0; a recovery never delivers them. */\n"
+      "  CHK(COMMIT(8, 0, 5, 5, 0) == CV(288, 0) && COMMIT(8, 1, 5, 5, 0) == CV(800, 0), 485);\n"
+      "  /* Code epoch: advance on a strictly newer epoch, first mount once a view is committed. */\n"
+      "  CHK(COMMIT(0, 0, 6, 5, 0) == CV(416, 0) && COMMIT(0, 0, 3, 1, 4) == CV(352, 0), 486);\n"
+      "  /* A recovery commit never adopts its code epoch. */\n"
+      "  CHK(COMMIT(1, 0, 9, 1, 4) == CV(256, 0) && COMMIT(9, 2, 9, 1, 4) == CV(256, 0) &&\n"
+      "      COMMIT(1, 1, 9, 1, 4) == CV(256, 0), 487);\n"
+      "  /* rc is read as a Java int. */\n"
+      "  CHK(COMMIT(0, 0xFFFFFFFFLL, 3, 1, 4) == CV(6, -1) && COMMIT(0, 0x100000000LL, 3, 3, 0) == CV(288, 0), 488);\n"
+      "  /* Flag bits above 3 (no Java caller passes them) fail closed to INVALID with no action. */\n"
+      "  CHK(COMMIT(16, 0, 3, 1, 4) == CV(0, -1) && COMMIT(-1, 0, 3, 1, 4) == CV(0, -1) &&\n"
+      "      COMMIT(INT64_MIN, 0, 3, 1, 4) == CV(0, -1), 489);\n"
+      "  /* The mounted bit selects advance over a first mount. */\n"
+      "  CHK(COMMIT(8, 0, 3, 1, 4) == CV(416, 0) && COMMIT(8, 0, 3, 3, 4) == CV(288, 0), 490);\n"
+      "  for (int it = 0; it < 1000000; ++it) {\n"
+      "    int64_t fl = (nx() & 7) ? (int64_t)(nx() % 16) : turn_pick(), rc = turn_pick(), ce = turn_pick();\n"
+      "    int64_t pv = (nx() & 1) ? (int64_t)((uint64_t)ce + nx() % 3 - 1) : turn_pick(), ve = turn_pick();\n"
+      "    int64_t v = COMMIT(fl, rc, ce, pv, ve);\n"
+      "    CHK(v == (ref_commit(fl, rc, ce, pv, ve) | CV(0, 0)) && v == am_and_s_commit(fl, rc, ce, pv, ve), 491);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Patch commit outcome leaf mutants [label needle replacement code chk], each killed by its own `unit ev` vector.
+  (def- commit-leaf-mutants () -> (list (vec str))
+    (list (vec "turn Pass-2 failure never rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 0 5)" "480" ", 480);")
+          (vec "recovery Pass-2 failure rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 8 13)" "481" ", 481);")
+          (vec "op 26 valid bit dropped" "(bit-or (shl 1024 32)" "(bit-or 0" "492" ", 492);")
+          (vec "close during Pass 2 still publishes" "((!= (bit-and fl 4) 0) 0)" "((= (bit-and fl 5) 5) 0)" "482"
+               ", 482);")
+          (vec "failed turn commit not recovered" "(if (= rec 1) 16 6)" "(if (= rec 1) 16 2)" "483" ", 483);")
+          (vec "failed recovery commit cleaned up like a turn" "(if (= rec 1) 16 6)" "(if (= rec 1) 6 6)" "484"
+               ", 484);")
+          (vec "effects delivered on rc == 0" "(if (> st 0) 512 0)" "(if (>= st 0) 512 0)" "485" ", 485);")
+          (vec "code epoch advance bit lost" "(shl 32 ep)" "(shl 32 (bit-and ep 1))" "486" ", 486);")
+          (vec "recovery adopts its code epoch" "((= rec 1) (call-leaf am_and_s_tv 256 0))"
+               "((= rec 1) (call-leaf am_and_s_tv 288 0))" "487" ", 487);")
+          (vec "commit rc not read as a Java int" "(st i64 (call-leaf am_and_s_w32 rc))" "(st i64 rc)" "488"
+               ", 488);")
+          (vec "unknown flag bits accepted" "(bit-and fl -16)" "(bit-and fl -32)" "489" ", 489);")
+          (vec "mounted bit ignored" "(if (!= (bit-and fl 8) 0) 1 0)" "0" "490" ", 490);")))
+
   ;; com.alien.touch.TurnProbe Java source, part 1: the pre-port AlienTouchHost turn checks in the am_and_s_turn
   ;; verdict encoding, the fake-runtime scenario driver and a 200,000-case JNI parity loop of leaf ops 24 / 25.
   (def- turn-probe-java-1 () -> str
@@ -1566,7 +1661,8 @@
                "malformed AMMQ: Malformed AMMQ payload (reason 2)")
           (vec "post-measure gate dropped" "            if (!turn(2, 0L, expectedGen, token)) return payloadBuf;\n" ""
                "env bump inside measureText")
-          (vec "code epoch advance dropped" "        if (ep == 2L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);\n" ""
+          (vec "code epoch advance dropped"
+               "        if ((a & 128L) != 0L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);\n" ""
                "code epoch advance")))
 
   ;; Copy Java sources srcs into dir, AlienTouchHost.java with mutant m's needle replaced; ok stays true iff that needle
@@ -1587,33 +1683,709 @@
   (def- staged-paths ((dir str) (fs (list str))) -> (list str)
     (if (null fs) nil (cons (sh/path-join dir (sh/basename (car fs))) (staged-paths dir (cdr fs)))))
 
-  ;; Compile the Java sources srcs (AlienTouchHost.java mutated per turn-host-mutants) with TurnProbe source probe
-  ;; under wd/turn-mut and run each against the TurnProbe DSO in wd/jvm-turn; returns the surviving count.
-  (def- turn-host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (ms (list (vec str)))
-                               (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Compile the Java sources srcs (AlienTouchHost.java mutated per mutant) with probe source probe of class pc[0] under
+  ;; wd/<pc[0]>-mut and run each against the probe DSO in wd/<pc[1]>; returns the surviving count.
+  (def- host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
+                          (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null ms)
       bad
       (let* ((m (car ms))
-             (dir (sh/path-join wd "turn-mut"))
+             (dir (sh/path-join wd (cat (at pc 0) "-mut")))
              (cls (sh/path-join dir "cls"))
              (_ (sh/mkdir-p cls))
              (ok (stage-mutant-srcs dir srcs m t))
-             (_w (write-file (sh/path-join dir "TurnProbe.java") (read-file probe)))
+             (pj (sh/path-join dir (cat (at pc 0) ".java")))
+             (_w (write-file pj (read-file probe)))
              (js (staged-paths dir srcs))
-             (jc (sh/exec-cmd (append (list javac "-d" cls (sh/path-join dir "TurnProbe.java")) js) ""))
+             (jc (sh/exec-cmd (append (list javac "-d" cls pj) js) ""))
              (r (if (= (at jc 0) 0)
-                  (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd "jvm-turn")) "-cp"
-                                     cls "com.alien.touch.TurnProbe") "")
+                  (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd (at pc 1))) "-cp"
+                                     cls (cat "com.alien.touch." (at pc 0))) "")
                   jc))
-             (want (cat "[FAIL] TurnProbe " (at m 3))))
+             (want (cat "[FAIL] " (at pc 0) " " (at m 3))))
         (if (and ok (= (at jc 0) 0) (not (= (at r 0) 0)) (equal (s/trim (at r 1)) want))
           (progn (print (cat "[OK] test_android_leaf_s host mutant killed: " (at m 0) " (" want ")"))
-                 (turn-host-mutant-runs javac java srcs probe wd (cdr ms) bad))
+                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) bad))
           (progn (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n"
                                  (at r 1) (at r 2)))
-                 (turn-host-mutant-runs javac java srcs probe wd (cdr ms) (+ bad 1)))))))
+                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) (+ bad 1)))))))
 
   ;; Host Java mutant gate over TurnProbe (run after check-turn-probe built wd/jvm-turn); returns 0 ok, -1 failure.
   (def check-turn-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (if (= (turn-host-mutant-runs javac java srcs probe wd (turn-host-mutants) 0) 0) 0 -1))
+    (if (= (host-mutant-runs javac java srcs probe wd (vec "TurnProbe" "jvm-turn") (turn-host-mutants) 0) 0) 0 -1))
+
+  ;; com.alien.touch.CommitProbe Java source, part 1: the pre-port AlienTouchHost commit tails in the am_and_s_commit
+  ;; action encoding, a 200,000-case JNI parity loop of leaf op 26 and the fake-runtime knob / counter accessors.
+  (def- commit-probe-java-1 () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "import java.util.Random;\n"
+      "\n"
+      "/** AlienTouchHost patch commit outcome probe over a fake runtime DSO: nativeTapeStart(k << 56 | v) sets\n"
+      " *  fake knob k (0 / 1 turn / recovery commit status, 2 apply guard, 3 recovery reply, 4 / 6 turn /\n"
+      " *  recovery code epoch, 5 the token whose commit throws commitBoom, 7 a one-record AMEF effect, 8 the\n"
+      " *  ack status, 9 a stale op 26; 15 resets the counters), nativeTapeCount(k) reads fake counter k (0\n"
+      " *  aborts, 1 / 2 last and 3 / 4 first aborted token / reason, 6 recovery resets, 7 / 8 apply guard on /\n"
+      " *  off, 9 commits, 10 effect reads, 11 acks, 13 creates). */\n"
+      "public final class CommitProbe {\n"
+      "    static AlienTouchHost host;\n"
+      "    static int boom, cand, clears, pubs, effPubs;\n"
+      "    static long pubEpoch;\n"
+      "    static Throwable thrown, caught;\n"
+      "    static RuntimeException commitBoom;\n"
+      "    static AmProtocol.AmEffectPacket eff;\n"
+      "    static final long[] EDGE = {0L, 1L, 2L, 3L, -1L, -2L, -7L, -26L, 16L, 0xFFFFFF00L, 0x100000001L,\n"
+      "        0xFFFFFFFFL, Long.MAX_VALUE, Long.MIN_VALUE, Integer.MIN_VALUE};\n"
+      "\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] CommitProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    static long tv(long f, long s) {\n"
+      "        return f << 32 | (s & 0xFFFFFFFFL);\n"
+      "    }\n"
+      "\n"
+      "    static boolean stale(Throwable t) {\n"
+      "        return t instanceof IllegalStateException\n"
+      "            && t.getMessage().equals(\"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\");\n"
+      "    }\n"
+      "\n"
+      "    /** Pre-port finishTransactionScratch / recoverFromSnapshotInternal tails after applyAndCommitPass2\n"
+      "     *  (fl: 1 recovery, 2 Pass-2 RuntimeException, 4 closeRequested, 8 mounted). */\n"
+      "    static long refCommit(long fl, long rc64, long ce, long prev, long ve) {\n"
+      "        int rc = (int) rc64;\n"
+      "        if (fl < 0 || fl > 15) return tv(0, -1);\n"
+      "        if ((fl & 1) != 0) {\n"
+      "            return ((fl & 2) != 0) ? tv(0, -26) : ((fl & 4) != 0) ? 0L : (rc >= 0) ? tv(256, 0) : tv(16, rc);\n"
+      "        }\n"
+      "        if ((fl & 2) != 0) return tv(13, -26);\n"
+      "        if ((fl & 4) != 0) return 0L;\n"
+      "        if (rc < 0) return tv(6, rc);\n"
+      "        long a = 288 | ((rc > 0) ? 512 : 0);\n"
+      "        if (ce > 0 && (fl & 8) == 0 && ve > 0) return tv(a | 64, 0);\n"
+      "        return tv((ce > 0 && ce > prev) ? a | 128 : a, 0);\n"
+      "    }\n"
+      "\n"
+      "    static long pick(Random r) {\n"
+      "        return r.nextBoolean() ? EDGE[r.nextInt(EDGE.length)] : r.nextInt(7) - 2;\n"
+      "    }\n"
+      "\n"
+      "    static void parity() {\n"
+      "        Random r = new Random(26);\n"
+      "        for (int i = 0; i < 200000; i++) {\n"
+      "            long fl = (r.nextInt(8) != 0) ? r.nextInt(16) : pick(r), rc = pick(r), ce = pick(r);\n"
+      "            long pv = r.nextBoolean() ? ce + r.nextInt(3) - 1 : pick(r), ve = pick(r);\n"
+      "            long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, fl, rc, ce, pv, ve, 0L, 0L);\n"
+      "            check(v == (refCommit(fl, rc, ce, pv, ve) | 1L << 42),\n"
+      "                \"op 26 parity \" + fl + \" \" + rc + \" \" + ce + \" \" + pv + \" \" + ve);\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    static void set(int k, long v) {\n"
+      "        AlienJniBridge.nativeTapeStart((long) k << 56 | (v & 0xFFFFFFFFL));\n"
+      "    }\n"
+      "\n"
+      "    static long stat(int k) {\n"
+      "        return AlienJniBridge.nativeTapeCount(k);\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 2: the scripted backend (Pass-2 throws, close / auto-recovery flips
+  ;; inside apply or cleanup), the scenario runner and the abort ledger check.
+  (def- commit-probe-java-2 () -> str
+    (cat
+      "\n"
+      "    /** Backend hooks: boom 1 / 2 throws a fresh RuntimeException from the first / every\n"
+      "     *  beginApplyBatch, 3 an Error, 4 closes the host there (5 then throws), 6 closes it in\n"
+      "     *  onCandidateAborted, 7 re-enables auto recovery there. */\n"
+      "    static Object hook(String n, Object[] a) {\n"
+      "        if (n.equals(\"beginApplyBatch\")) {\n"
+      "            if (boom == 4 || boom == 5) host.close();\n"
+      "            if (boom == 3) {\n"
+      "                boom = 0;\n"
+      "                throw (Error) (thrown = new AssertionError(\"apply error\"));\n"
+      "            }\n"
+      "            if (boom == 1 || boom == 2 || boom == 5) {\n"
+      "                boom = (boom == 2) ? 2 : 0;\n"
+      "                throw (RuntimeException) (thrown = new IllegalStateException(\"apply boom\"));\n"
+      "            }\n"
+      "        }\n"
+      "        if (n.equals(\"onCandidateAborted\")) {\n"
+      "            cand++;\n"
+      "            if (boom == 6) host.close();\n"
+      "            if (boom == 7) host.setAutoRecoverOnApplyFailure(true);\n"
+      "        }\n"
+      "        if (n.equals(\"clearAll\")) clears++;\n"
+      "        if (n.equals(\"onCommitPublished\")) {\n"
+      "            pubs++;\n"
+      "            pubEpoch = (Long) a[0];\n"
+      "        }\n"
+      "        return null;\n"
+      "    }\n"
+      "\n"
+      "    static AlienTouchHost newHost() {\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(CommitProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                Object o = hook(m.getName(), a);\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : o;\n"
+      "            });\n"
+      "        return host = new AlienTouchHost(0, b);\n"
+      "    }\n"
+      "\n"
+      "    /** Reset the counters and run one turn (rec: one recovery reset) with turn / recovery commit\n"
+      "     *  statuses tc / rc under hook b; returns its status (Integer.MIN_VALUE once it threw caught). */\n"
+      "    static int run(boolean rec, int b, long tc, long rc) {\n"
+      "        set(15, 0L);\n"
+      "        set(0, tc);\n"
+      "        set(1, rc);\n"
+      "        boom = b;\n"
+      "        cand = clears = pubs = 0;\n"
+      "        pubEpoch = -1L;\n"
+      "        thrown = caught = null;\n"
+      "        try {\n"
+      "            return rec ? host.emitRecoveryReset() : host.runTurn(new byte[20]);\n"
+      "        } catch (RuntimeException | Error e) {\n"
+      "            caught = e;\n"
+      "            return Integer.MIN_VALUE;\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    /** 1 iff exactly n tokens were aborted, the first as t0 for reason r0 and the last as t1 for r1. */\n"
+      "    static boolean aborts(int n, long t0, int r0, long t1, int r1) {\n"
+      "        return stat(0) == n && (n == 0 || (stat(3) == t0 && stat(4) == r0 && stat(1) == t1 && stat(2) == r1));\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 3: every am_and_s_commit outcome driven through the real
+  ;; AlienTouchHost (status, exception identity, lastApplyError, recovery count, aborts, publishes, code epochs,
+  ;; effect reads); passes against the pre-port host too, bar part 4's stale-leaf checks (any argument skips the op 26
+  ;; parity loop).
+  (def- commit-probe-java-3 () -> str
+    (cat
+      "\n"
+      "    public static void main(String[] args) throws Exception {\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        if (args.length == 0) parity();\n"
+      "        newHost();\n"
+      "        AlienInsetsTracker ins = host.getInsetsTracker();\n"
+      "        AlienDeepLinkQueue dl = host.getDeepLinkQueue();\n"
+      "        ins.markEnvGenFaulted(3L, 1L);\n"
+      "        set(4, 3L);\n"
+      "        check(run(false, 0, 0L, 0L) == 0 && aborts(0, 0L, 0, 0L, 0) && stat(9) == 1 && stat(10) == 0,\n"
+      "            \"plain commit\");\n"
+      "        check(pubs == 1 && clears == 1 && cand == 0, \"commit published\");\n"
+      "        check(host.getActiveCodeEpoch() == 3L && pubEpoch == 3L, \"commit adopts its code epoch\");\n"
+      "        check(dl.isMounted() && dl.getCommittedCodeEpoch() == 3L && ins.isEnvGenFaulted(3L, 1L),\n"
+      "            \"first mounted commit\");\n"
+      "        set(4, 5L);\n"
+      "        check(run(false, 0, 1L, 0L) == 0 && stat(10) == 1 && pubs == 1 && pubEpoch == 5L,\n"
+      "            \"effects after rc > 0\");\n"
+      "        check(host.getActiveCodeEpoch() == 5L && dl.getCommittedCodeEpoch() == 5L\n"
+      "            && !ins.isEnvGenFaulted(3L, 1L), \"code epoch advance\");\n"
+      "        set(4, 7L);\n"
+      "        set(6, 9L);\n"
+      "        int n = host.getRecoveryCount();\n"
+      "        check(run(false, 0, -7L, 0L) == -7 && host.getRecoveryCount() == n + 1, \"failed commit recovers\");\n"
+      "        check(cand == 1 && clears == 3 && stat(6) == 1 && stat(9) == 2 && aborts(0, 0L, 0, 0L, 0),\n"
+      "            \"failed commit cleanup\");\n"
+      "        check(pubs == 1 && pubEpoch == 5L && host.getActiveCodeEpoch() == 5L,\n"
+      "            \"recovery keeps the code epoch\");\n"
+      "        check(run(false, 0, -7L, -3L) == -7 && host.getRecoveryCount() == n + 1 && cand == 2 && pubs == 0,\n"
+      "            \"failed commit and recovery commit\");\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        check(run(false, 0, -7L, 0L) == -7 && stat(6) == 0 && cand == 1 && host.getRecoveryCount() == n + 1,\n"
+      "            \"failed commit, auto recovery off\");\n"
+      "        check(run(false, 7, -7L, 0L) == -7 && stat(6) == 1 && host.getRecoveryCount() == n + 2,\n"
+      "            \"auto recovery re-enabled during cleanup\");\n"
+      "        check(run(false, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && caught == null,\n"
+      "            \"Pass-2 failure recovers\");\n"
+      "        check(thrown != null && host.getLastApplyError() == thrown, \"Pass-2 failure recorded\");\n"
+      "        check(host.getRecoveryCount() == n + 3 && aborts(1, 500L, 2, 500L, 2) && stat(6) == 1\n"
+      "            && stat(9) == 1 && pubs == 1, \"Pass-2 failure discarded\");\n"
+      "        set(3, 1L);\n"
+      "        check(run(false, 1, 0L, 0L) == Integer.MIN_VALUE && caught != null,\n"
+      "            \"Pass-2 failure, recovery fails\");\n"
+      "        check(caught == thrown && host.getLastApplyError() == thrown, \"Pass-2 failure rethrown\");\n"
+      "        check(aborts(2, 500L, 2, 600L, 1) && host.getRecoveryCount() == n + 3,\n"
+      "            \"invalid recovery patch aborted\");\n"
+      "        set(3, 0L);\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        check(run(false, 1, 0L, 0L) == Integer.MIN_VALUE && caught == thrown && stat(6) == 0\n"
+      "            && host.getLastApplyError() == thrown, \"Pass-2 failure, auto recovery off\");\n"
+      "        host.setAutoRecoverOnApplyFailure(true);\n"
+      "        RuntimeException last = host.getLastApplyError();\n"
+      "        check(run(false, 3, 0L, 0L) == Integer.MIN_VALUE && caught == thrown\n"
+      "            && caught instanceof AssertionError, \"Pass-2 Error\");\n"
+      "        check(host.getLastApplyError() == last && stat(6) == 0 && aborts(1, 500L, 2, 500L, 2),\n"
+      "            \"Pass-2 Error as is\");\n"
+      "        set(2, -21L);\n"
+      "        check(run(false, 0, 0L, 0L) == -21 && aborts(2, 500L, 1, 600L, 1) && cand == 2 && pubs == 0\n"
+      "            && stat(9) == 0 && host.getRecoveryCount() == n + 3, \"apply guard reject\");\n"
+      "        set(2, 5L);\n"
+      "        check(run(false, 0, 0L, 0L) == 0 && aborts(1, 500L, 1, 500L, 1) && pubs == 1 && stat(10) == 1,\n"
+      "            \"positive apply guard\");\n"
+      "        set(2, 0L);\n"
+      "        long ae = host.getActiveCodeEpoch();\n"
+      "        set(6, ae + 4L);\n"
+      "        check(run(true, 0, 0L, 1L) == 0 && pubs == 1 && pubEpoch == ae && stat(10) == 0\n"
+      "            && host.getActiveCodeEpoch() == ae, \"recovery commit\");\n"
+      "        check(run(true, 0, 0L, -3L) == -3 && cand == 1 && clears == 1 && pubs == 0,\n"
+      "            \"failed recovery commit\");\n"
+      "        last = host.getLastApplyError();\n"
+      "        check(run(true, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && host.getLastApplyError() == last\n"
+      "            && aborts(1, 600L, 2, 600L, 2) && pubs == 0, \"recovery Pass-2 failure\");\n"
+      "        check(run(true, 3, 0L, 0L) == Integer.MIN_VALUE && caught == thrown, \"recovery Pass-2 Error\");\n"
+      "        set(3, 1L);\n"
+      "        check(run(true, 0, 0L, 0L) == AmProtocol.AM_ERR_INVALID && aborts(1, 600L, 1, 600L, 1),\n"
+      "            \"invalid recovery\");\n"
+      "        set(3, 2L);\n"
+      "        check(run(true, 0, 0L, 0L) == 0 && stat(0) == 0 && pubs == 0, \"nothing to recover\");\n"
+      "        set(3, 0L);\n"
+      "        check(run(true, 4, 0L, 0L) == 0 && pubs == 0 && host.isClosed(), \"close inside a recovery apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 4, 0L, 0L) == 0 && pubs == 0 && stat(10) == 0 && host.isClosed()\n"
+      "            && host.getActiveCodeEpoch() == 1L, \"close inside a turn apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 5, 0L, 0L) == Integer.MIN_VALUE && caught == thrown && stat(6) == 0\n"
+      "            && host.isClosed(), \"close inside a throwing turn apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 6, -7L, 0L) == -7 && stat(6) == 0 && host.isClosed(), \"close inside cleanup\");\n"
+      "        edges();\n"
+      "        String par = (args.length == 0) ? \"200,000-case op 26 JNI parity; \" : \"\";\n"
+      "        System.out.println(\"[OK] CommitProbe (\" + par\n"
+      "            + \"turn / recovery commits, rc > 0 effects, first mount / advance, failed commit cleanup +\"\n"
+      "            + \" recovery, auto recovery off / re-enabled in cleanup, Pass-2 RuntimeException recover /\"\n"
+      "            + \" rethrow / record, Pass-2 Error, apply guard, invalid / empty recovery, close inside apply /\"\n"
+      "            + \" cleanup, throwing commit, apply guard release, publish before a one-record effect)\");\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 4: on a fresh host, the apply guard release after a throwing
+  ;; apply, the Pass-2 commit abort boundary (a throwing nativeFinishApplyAndCommit) and publish before effects.
+  (def- commit-probe-java-4 () -> str
+    (cat
+      "\n"
+      "    static void onFx(AmProtocol.AmEffectPacket p) {\n"
+      "        effPubs = pubs;\n"
+      "        eff = p;\n"
+      "    }\n"
+      "\n"
+      "    static void edges() {\n"
+      "        final int hr = AmProtocol.AM_ABORT_HOST_RESET;\n"
+      "        newHost();\n"
+      "        int n = host.getRecoveryCount();\n"
+      "        check(run(false, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && stat(7) == 2 && stat(8) == 1,\n"
+      "            \"throwing apply releases the apply guard\");\n"
+      "        set(5, 500L);\n"
+      "        RuntimeException b = commitBoom = new IllegalStateException(\"commit boom\");\n"
+      "        check(run(false, 0, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && caught == null && stat(9) == 2,\n"
+      "            \"throwing commit recovers\");\n"
+      "        check(host.getLastApplyError() == b && b.getMessage().equals(\"commit boom\")\n"
+      "            && b.getSuppressed().length == 0, \"throwing commit recorded\");\n"
+      "        check(aborts(1, 500L, hr, 500L, hr) && stat(8) == 0 && stat(6) == 1 && pubs == 1 && cand == 1\n"
+      "            && host.getRecoveryCount() == n + 2, \"throwing commit aborted\");\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        b = commitBoom = new IllegalStateException(\"commit boom 2\");\n"
+      "        check(run(false, 0, 0L, 0L) == Integer.MIN_VALUE && caught == b && host.getLastApplyError() == b\n"
+      "            && b.getMessage().equals(\"commit boom 2\"), \"throwing commit rethrown\");\n"
+      "        check(aborts(1, 500L, hr, 500L, hr) && stat(8) == 0 && stat(6) == 0 && stat(9) == 1 && pubs == 0\n"
+      "            && host.getRecoveryCount() == n + 2, \"throwing commit discarded\");\n"
+      "        host.setAutoRecoverOnApplyFailure(true);\n"
+      "        set(5, 0L);\n"
+      "        set(7, 1L);\n"
+      "        set(8, -9L);\n"
+      "        host.setEffectHandler(CommitProbe::onFx);\n"
+      "        effPubs = -1;\n"
+      "        eff = null;\n"
+      "        check(run(false, 0, 1L, 0L) == -9 && stat(10) == 1 && stat(11) == 1 && pubs == 1 && effPubs == 1,\n"
+      "            \"publish before effects\");\n"
+      "        check(eff != null && eff.codeEpoch == 9L && eff.effects.size() == 1\n"
+      "            && eff.effects.get(0).effectId == 41L && eff.effects.get(0).kind == 3\n"
+      "            && eff.effects.get(0).payloadUtf8.equals(\"fx\"), \"one-record effect payload\");\n"
+      "        set(7, 0L);\n"
+      "        set(8, 0L);\n"
+      "        /* A stale op 26 (0 for the unknown op): no host is created, and a commit fails closed unpublished. */\n"
+      "        set(9, 1L);\n"
+      "        AlienTouchHost h = host;\n"
+      "        long made = stat(13);\n"
+      "        caught = null;\n"
+      "        try {\n"
+      "            newHost();\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            caught = e;\n"
+      "        }\n"
+      "        check(host == h && stat(13) == made && stale(caught), \"stale leaf rejected at create\");\n"
+      "        long ae = host.getActiveCodeEpoch();\n"
+      "        set(4, ae + 2L);\n"
+      "        check(run(false, 0, 1L, 0L) == Integer.MIN_VALUE && stale(caught) && pubs == 0 && stat(10) == 0\n"
+      "            && host.getActiveCodeEpoch() == ae, \"stale leaf commit\");\n"
+      "        set(9, 0L);\n"
+      "    }\n"
+      "}\n"))
+
+  ;; Fake runtime C for CommitProbe: nativeTapeStart(k << 56 | v) sets knob k (0 / 1 turn token 500 / recovery token
+  ;; 600 commit status, 2 the nativeSetApplyInProgress(true) status, 3 the recovery reply, 4 / 6 the turn / recovery
+  ;; META_CODE_EPOCH, 5 the token whose commit throws CommitProbe.commitBoom, 7 a one-record AMEF effect, 8 the ack
+  ;; status, 9 a stale op 26) or resets every counter (k = 15); nativeTapeCount(k) reads counter k (0 aborts, 1 / 2
+  ;; the last and 3 / 4 the first aborted token / reason, 5 steps, 6 recovery resets, 7 / 8 apply guard on / off, 9
+  ;; commits, 10 effect reads, 11 acks, 12 destroys, 13 creates).
+  (def- commit-fake-c () -> str
+    (cat
+      "#include <jni.h>\n"
+      "#include <stdint.h>\n"
+      "#include <string.h>\n"
+      "\n"
+      "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
+      "\n"
+      "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n"
+      "static jlong cfg[16], st[16], vctr;\n"
+      "static void le(uint8_t *p, uint64_t v, int n) {\n"
+      "  for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));\n"
+      "}\n"
+      "static void meta(JNIEnv *env, jlongArray m, jlong s, jlong tok, jlong ce, jlong ve, jlong plen) {\n"
+      "  jlong w[10] = {s, tok, ce, 1, 0, ve, 0, 0, 0, plen};\n"
+      "  (*env)->SetLongArrayRegion(env, m, 0, 10, w);\n"
+      "}\n"
+      "/* A 0-op FULL_RESET AMBP at the next view epoch (bad: AMBX magic). */\n"
+      "static jlong ambp(uint8_t *b, int bad) {\n"
+      "  memset(b, 0, 20);\n"
+      "  memcpy(b, bad ? \"AMBX\" : \"AMBP\", 4);\n"
+      "  le(b + 4, 1, 2);\n"
+      "  le(b + 6, 1, 2);\n"
+      "  le(b + 8, (uint64_t)++vctr, 4);\n"
+      "  le(b + 12, 1, 4);\n"
+      "  return vctr;\n"
+      "}\n"
+      "FN(jlong, nativeCreateWithTier)(JNIEnv *env, jclass k, jint p, jint t) {\n"
+      "  st[13]++;\n"
+      "  return 1;\n"
+      "}\n"
+      "FN(jint, nativeDestroy)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  st[12]++;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeStart)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  int key = (int)((uint64_t)h >> 56);\n"
+      "  if (key == 15) memset(st, 0, sizeof st);\n"
+      "  else if (key >= 0 && key < 15) cfg[key] = (jlong)(int32_t)(uint32_t)h;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeCount)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  return (h >= 0 && h < 16) ? (jint)st[h] : -1;\n"
+      "}\n"
+      "FN(jint, nativeAbort)(JNIEnv *env, jclass k, jlong h, jlong tok, jint reason) {\n"
+      "  if (++st[0] == 1) {\n"
+      "    st[3] = tok;\n"
+      "    st[4] = reason;\n"
+      "  }\n"
+      "  st[1] = tok;\n"
+      "  st[2] = reason;\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Fake runtime C for CommitProbe, part 2: every turn step is a pending 0-op FULL_RESET patch (token 500) at the next
+  ;; view epoch; recovery replies a pending patch (token 600), a pending AMBX patch or nothing pending; the apply guard,
+  ;; commit (throwing CommitProbe.commitBoom for token cfg[5]), effect (one AMEF record when cfg[7]) and ack entry
+  ;; points report their knob and count their calls; the op 26 leaf answers 0 (a stale dispatcher) when cfg[9].
+  (def- commit-fake-c-2 () -> str
+    (cat
+      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
+      "                               jintArray rc, jbyteArray out) {\n"
+      "  uint8_t b[20];\n"
+      "  st[5]++;\n"
+      "  jlong ve = ambp(b, 0);\n"
+      "  (*env)->SetByteArrayRegion(env, out, 0, 20, (const jbyte *)b);\n"
+      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 500, cfg[4], ve, 20);\n"
+      "  return NULL;\n"
+      "}\n"
+      "/* Recovery reply cfg[3]: 0 a pending 0-op FULL_RESET patch, 1 a pending AMBX patch, 2 nothing pending. */\n"
+      "FN(jbyteArray, nativeEmitRecoveryReset)(JNIEnv *env, jclass k, jlong h, jlongArray m, jintArray rc) {\n"
+      "  uint8_t b[20];\n"
+      "  st[6]++;\n"
+      "  if (cfg[3] == 2) {\n"
+      "    meta(env, m, 0, 0, cfg[6], 0, 0);\n"
+      "    return NULL;\n"
+      "  }\n"
+      "  jlong ve = ambp(b, cfg[3] == 1);\n"
+      "  jbyteArray p = (*env)->NewByteArray(env, 20);\n"
+      "  if (p == NULL) return NULL;\n"
+      "  (*env)->SetByteArrayRegion(env, p, 0, 20, (const jbyte *)b);\n"
+      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 600, cfg[6], ve, 20);\n"
+      "  return p;\n"
+      "}\n"
+      "FN(jint, nativeSetApplyInProgress)(JNIEnv *env, jclass k, jlong h, jboolean on) {\n"
+      "  st[on ? 7 : 8]++;\n"
+      "  return on ? (jint)cfg[2] : 0;\n"
+      "}\n"
+      "FN(jint, nativeFinishApplyAndCommit)(JNIEnv *env, jclass k, jlong h, jlong tok) {\n"
+      "  st[9]++;\n"
+      "  if (cfg[5] != 0 && tok == cfg[5]) {\n"
+      "    jclass p = (*env)->FindClass(env, \"com/alien/touch/CommitProbe\");\n"
+      "    const char *sig = \"Ljava/lang/RuntimeException;\";\n"
+      "    jfieldID f = (p != NULL) ? (*env)->GetStaticFieldID(env, p, \"commitBoom\", sig) : NULL;\n"
+      "    jobject t = (f != NULL) ? (*env)->GetStaticObjectField(env, p, f) : NULL;\n"
+      "    if (t != NULL) (*env)->Throw(env, (jthrowable)t);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  return (jint)(tok == 600 ? cfg[1] : cfg[0]);\n"
+      "}\n"
+      "/* Effects: cfg[7] != 0 writes one AMEF v1 record (code epoch 9, effect 41, kind 3, payload \"fx\"). */\n"
+      "FN(jbyteArray, nativeReadEffectsInto)(JNIEnv *env, jclass k, jlong h, jbyteArray buf, jintArray len) {\n"
+      "  uint8_t e[26];\n"
+      "  jint n = (cfg[7] != 0 && (*env)->GetArrayLength(env, buf) >= 26) ? 26 : 0;\n"
+      "  st[10]++;\n"
+      "  memset(e, 0, sizeof e);\n"
+      "  memcpy(e, \"AMEF\", 4);\n"
+      "  le(e + 4, 1, 2);\n"
+      "  le(e + 8, 9, 4);\n"
+      "  le(e + 12, 1, 4);\n"
+      "  le(e + 16, 41, 4);\n"
+      "  e[20] = 3;\n"
+      "  le(e + 22, 2, 2);\n"
+      "  memcpy(e + 24, \"fx\", 2);\n"
+      "  if (n > 0) (*env)->SetByteArrayRegion(env, buf, 0, n, (const jbyte *)e);\n"
+      "  if (!(*env)->ExceptionCheck(env)) (*env)->SetIntArrayRegion(env, len, 0, 1, &n);\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jint, nativeAckEffects)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  st[11]++;\n"
+      "  return (jint)cfg[8];\n"
+      "}\n"
+      "/* cfg[9] != 0: op 26 returns 0 like the dispatcher of a stale prebuilt leaf that predates it. */\n"
+      "#undef Java_com_alien_touch_AlienJniBridge_nativeLeafScalar\n"
+      "jlong commit_real_leaf_scalar(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                              jlong f, jlong g);\n"
+      "FN(jlong, nativeLeafScalar)(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                            jlong f, jlong g) {\n"
+      "  if (op == 26 && cfg[9] != 0) return 0;\n"
+      "  return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);\n"
+      "}\n"))
+
+  ;; Fresh -Xcheck:jni JVM run of CommitProbe (sources written and compiled into cls by the caller) against
+  ;; wd/jvm-commit: the generated wrappers + host leaf + commit-fake-c; returns 0 ok, -1 failure.
+  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+                          (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-commit"))
+           (fc (sh/path-join wd "commit_fake.c"))
+           (_ (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
+           (b (build-leaf-so cc jh root jc obj dir (list "-O2" (commit-ren) fc)))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.CommitProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out "[OK] CommitProbe") (jni-clean (s/split-lines out)))
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni CommitProbe: 200,000-case op 26 JNI parity"
+                           " with the pre-port Java commit tails; the real AlienTouchHost publishes turn / recovery"
+                           " commits (rc > 0 effects, first mount / advance, recovery keeps the code epoch), cleans up"
+                           " and recovers a failed commit (auto recovery re-read after cleanup), records / recovers /"
+                           " rethrows the exact Pass-2 RuntimeException, propagates a Pass-2 Error as is, aborts the"
+                           " exact tokens on an apply guard reject or invalid recovery patch, returns AM_OK on a"
+                           " close inside apply, releases the apply guard after a throwing apply, aborts a throwing"
+                           " commit HOST_RESET and recovers / rethrows it by identity, and publishes before a"
+                           " one-record effect delivery returning the ack status)"))
+               0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s CommitProbe:\n" out)) -1))))
+
+  ;; com.alien.touch.CommitProbe Java source.
+  (def commit-probe-java () -> str
+    (cat (commit-probe-java-1) (commit-probe-java-2) (commit-probe-java-3) (commit-probe-java-4)))
+
+  ;; The AlienTouchHost commitPatch Pass-2 catch / finally tail (the apply guard release), shared by the commit
+  ;; boundary mutant's needle and replacement.
+  (def- pass2-catch-java () -> str
+    (cat
+      "            } catch (RuntimeException | Error e) {\n"
+      "                failure = e;\n"
+      "                discardFailedApply(token, e);\n"
+      "            } finally {\n"
+      "                applyInProgress = false;\n"
+      "                if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);\n"
+      "            }\n"))
+
+  ;; Host Java mutants of the am_and_s_commit integration [label needle replacement diag]: each must match
+  ;; AlienTouchHost.java exactly once and make CommitProbe exit non-zero printing exactly "[FAIL] CommitProbe <diag>".
+  (def- commit-host-mutants () -> (list (vec str))
+    (list (vec "auto recovery re-read dropped"
+               "        if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure\n"
+               "        if ((a & 4L) != 0L && !closeRequested\n" "failed commit, auto recovery off")
+          (vec "recovered failure still rethrown" "            a &= ~8L;\n" "" "Pass-2 failure recovers")
+          (vec "Pass-2 Error not rethrown first" "        if (failure instanceof Error) throw (Error) failure;\n" ""
+               "Pass-2 Error")
+          (vec "closeRequested flag dropped" "            | (closeRequested ? 4 : 0) | " "            | "
+               "close inside a recovery apply")
+          (vec "recovery not counted" "            recoveryCount++;\n" "" "failed commit recovers")
+          (vec "failed commit cleanup dropped" "        if ((a & 2L) != 0L) cleanupFailedDirectApply(null);\n" ""
+               "failed commit cleanup")
+          (vec "candidate abort dropped" "        if ((a & 16L) != 0L) backend.onCandidateAborted();\n" ""
+               "failed commit and recovery commit")
+          (vec "effects not delivered" "        return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n"
+               "        return (int) v;\n" "effects after rc > 0")
+          (vec "mounted bit dropped" "(deepLinkQueue.isMounted() ? 8 : 0)" "0" "code epoch advance")
+          (vec "lastApplyError not recorded"
+               "        if ((a & 1L) != 0L) lastApplyError = (RuntimeException) failure;\n" ""
+               "Pass-2 failure recorded")
+          (vec "recovery patch reject not mapped" "            if (mode == 1 && e instanceof"
+               "            if (mode == 2 && e instanceof" "Pass-2 failure rethrown")
+          (vec "apply guard abort dropped"
+               (cat "            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);\n"
+                    "        } else {\n")
+               "        } else {\n" "apply guard reject")
+          (vec "code epoch not adopted" "        if ((a & 32L) != 0L) activeCodeEpoch = codeEpoch;\n" ""
+               "commit adopts its code epoch")
+          (vec "first mount dropped" "        if ((a & 64L) != 0L) deepLinkQueue.markFirstMountCommitted(codeEpoch);\n"
+               "" "first mounted commit")
+          (vec "publish dropped" "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n" "" "commit published")
+          (vec "rethrow dropped" "        if ((a & 8L) != 0L) throw (RuntimeException) failure;\n" ""
+               "Pass-2 failure, recovery fails")
+          (vec "recovery run as a turn" "LEAF_COMMIT, mode | " "LEAF_COMMIT, 0 | " "recovery keeps the code epoch")
+          (vec "Pass-2 failure not discarded" "                discardFailedApply(token, e);\n" ""
+               "Pass-2 failure discarded")
+          (vec "commit outside the abort try/catch"
+               (cat "                rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);\n"
+                    (pass2-catch-java))
+               (cat (pass2-catch-java) "            if (applyFinishedInCommit)\n"
+                    "                rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);\n")
+               "throwing commit recovers")
+          (vec "apply guard release dropped"
+               "                if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);\n"
+               "" "throwing apply releases the apply guard")
+          (vec "effects delivered before publish"
+               (cat "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n"
+                    "        return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n")
+               (cat "        int fx = ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n"
+                    "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n"
+                    "        return fx;\n")
+               "publish before effects")
+          (vec "stale-leaf create probe dropped" (create-probe-java) "" "stale leaf rejected at create")
+          (vec "stale-leaf commit check dropped"
+               (cat "        if ((a & 1024L) == 0L) throw new IllegalStateException(\"Stale am_android_leaf_s: no"
+                    " LEAF_COMMIT (op 26)\");\n")
+               "" "stale leaf commit")))
+
+  ;; Host Java mutant gate over CommitProbe (run after check-commit-probe built wd/jvm-commit); returns 0 ok, -1
+  ;; failure.
+  (def check-commit-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
+                            (!io !fs !fs-ro !exec)
+    (let ((pc (vec "CommitProbe" "jvm-commit")))
+      (if (= (host-mutant-runs javac java srcs probe wd pc (commit-host-mutants) 0) 0) 0 -1)))
+
+  ;; The generated wrapper's nativeLeafScalar renamed so the CommitProbe fake runtime can interpose on op 26.
+  (def- commit-ren () -> str
+    "-DJava_com_alien_touch_AlienJniBridge_nativeLeafScalar=commit_real_leaf_scalar")
+
+  ;; The AlienTouchHost constructor's stale-leaf probe, shared by the stale-leaf host mutants' needles.
+  (def- create-probe-java () -> str
+    (cat
+      "        /* Fail closed before am_app_create on a stale prebuilt leaf: its op 26 returns 0, never valid bit 1024."
+      " */\n"
+      "        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) >> 32) & 1024L) == 0L) {\n"
+      "            throw new IllegalStateException(\"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\");\n"
+      "        }\n"))
+
+  ;; The AlienTouchHost constructor from the stale-leaf probe through am_app_create (its handle check).
+  (def- create-java () -> str
+    (cat
+      "        this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();\n"
+      "        this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);\n"
+      "        this.ownerThread = Thread.currentThread();\n"
+      "        this.backend = backend;\n"
+      "        this.reconciler = new AlienViewReconciler(profile);\n"
+      "        this.handle = (profile == AmProtocol.PROFILE_LEGACY_V1)\n"
+      "            ? AlienJniBridge.nativeCreateWithTier(hostPolicyMask, slabTier)\n"
+      "            : AlienJniBridge.nativeCreateWithTierProfile(hostPolicyMask, slabTier, profile);\n"
+      "        if (this.handle == 0L) throw new IllegalStateException(\"am_app_create failed (handle == 0)\");\n"))
+
+  ;; com.alien.touch.StaleProbe Java source: the real AlienTouchHost over a REAL stale leaf object (op 26 answers 0,
+  ;; other ops still work) and the CommitProbe fake runtime must fail closed before am_app_create, any step or commit.
+  (def stale-probe-java () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "\n"
+      "/** AlienTouchHost over a stale prebuilt leaf object (no op 26 dispatch) and the CommitProbe fake runtime\n"
+      " *  (nativeTapeCount(k): 5 steps, 9 commits, 13 creates): no host, no transaction. */\n"
+      "public final class StaleProbe {\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] StaleProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    public static void main(String[] args) {\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        check(AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) == 0L\n"
+      "            && AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, 3L, 1L, 0L, 4L, 0L, 0L, 0L) == 1L,\n"
+      "            \"leaf object is not a stale op 26 leaf\");\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(StaleProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : null;\n"
+      "            });\n"
+      "        AlienTouchHost host = null;\n"
+      "        Throwable caught = null;\n"
+      "        try {\n"
+      "            host = new AlienTouchHost(0, b);\n"
+      "            host.runTurn(new byte[20]);\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            caught = e;\n"
+      "        }\n"
+      "        check(host == null && caught != null\n"
+      "            && \"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\".equals(caught.getMessage()),\n"
+      "            \"stale leaf rejected at create\");\n"
+      "        check(AlienJniBridge.nativeTapeCount(13L) == 0 && AlienJniBridge.nativeTapeCount(5L) == 0\n"
+      "            && AlienJniBridge.nativeTapeCount(9L) == 0, \"stale leaf reached am_app_create\");\n"
+      "        System.out.println(\"[OK] StaleProbe (stale prebuilt leaf rejected before am_app_create)\");\n"
+      "    }\n"
+      "}\n"))
+
+  ;; Host Java mutants of the stale-leaf create probe over StaleProbe [label needle replacement diag].
+  (def- stale-host-mutants () -> (list (vec str))
+    (list (vec "stale-leaf create probe dropped" (create-probe-java) "" "stale leaf rejected at create")
+          (vec "stale-leaf probe after am_app_create" (cat (create-probe-java) (create-java))
+               (cat (create-java) (create-probe-java)) "stale leaf reached am_app_create")))
+
+  ;; Build am_android_leaf_s.aln minus its op 26 dispatch (op 26 falls through to 0, exactly like any prebuilt leaf
+  ;; object older than op 26) for host target tl[4], link it with the generated wrappers jc and the CommitProbe fake
+  ;; runtime into wd/jvm-stale and run StaleProbe (compiled into cls), then its host mutants over the Java sources srcs
+  ;; and pdir/StaleProbe.java; tl = [cc jh java javac target]. Returns 0 ok, -1 failure.
+  (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
+                        (!io !fs !fs-ro !exec)
+    (let* ((lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
+           (op26 "  (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))\n")
+           (i (string-find lsrc op26 0))
+           (once (and (>= i 0) (< (string-find lsrc op26 (+ i 1)) 0)))
+           (sa (sh/path-join wd "stale_leaf.aln"))
+           (so (sh/path-join wd "stale_leaf.o"))
+           (fc (sh/path-join wd "stale_fake.c"))
+           (dir (sh/path-join wd "jvm-stale"))
+           (_ (write-file sa (if once (cat (sub lsrc 0 i) (sub lsrc (+ i (len op26)) (len lsrc))) lsrc)))
+           (_f (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
+           (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2"
+                                 "--file" sa "--out-obj" so) ""))
+           (b (if (= (at c 0) 0) (build-leaf-so (at tl 0) (at tl 1) root jc so dir (list "-O2" (commit-ren) fc)) c))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list (at tl 2) "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.StaleProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (cond
+        ((not (and once (= (at r 0) 0) (s/contains out "[OK] StaleProbe") (jni-clean (s/split-lines out))))
+         (progn (print-err (cat "[FAIL] test_android_leaf_s StaleProbe (op 26 dispatch found once: " (str once) "):\n"
+                                out))
+                -1))
+        (t (progn
+             (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni StaleProbe: a real stale leaf object whose"
+                         " op 26 returns 0 makes AlienTouchHost fail closed before am_app_create, any step or commit)"))
+             (if (= (host-mutant-runs (at tl 3) (at tl 2) srcs (sh/path-join pdir "StaleProbe.java") wd
+                                      (vec "StaleProbe" "jvm-stale")
+                                      (stale-host-mutants) 0)
+                    0)
+               0
+               -1))))))
 )
