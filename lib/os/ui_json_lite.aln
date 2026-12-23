@@ -439,19 +439,16 @@
                   (strbuf-push-byte! out b)))))
         (write-lossy-loop s (fx+ i 1) n o1))))
 
-  ;; Append s as a double-quoted JSON string literal into !strbuf.
+  ;; Append s as a double-quoted JSON string literal into !strbuf using single-pass SIMD ASCII fast path.
   (def- write-quoted ((s str) (out !strbuf)) -> !strbuf
     (let ((n (len s)))
-      (cond
-        ((fx> (fx+ n 2) (fx- (max-str-bytes) (strbuf-len out)))
-         (error "String length limit exceeded (limit 67108864 bytes)\n"))
-        ((not (valid-utf8-p s))
-         (write-lossy-loop s 0 n (check-out-cap! (strbuf-push-byte! out 34))))
-        (t
-         (let* ((j (scan-str s 0 n)) ((o1 !strbuf) (strbuf-push-byte! out 34)))
-           (if (fx= j n)
-             (check-out-cap! (strbuf-push-byte! (strbuf-push-str! o1 s) 34))
-             (write-esc-loop s 0 j n o1)))))))
+      (if (fx> (fx+ n 2) (fx- (max-str-bytes) (strbuf-len out)))
+        (error "String length limit exceeded (limit 67108864 bytes)\n")
+        (let* ((j (bytes-find-json-special s 0 n)) ((o1 !strbuf) (strbuf-push-byte! out 34)))
+          (cond
+            ((fx= j n) (check-out-cap! (strbuf-push-byte! (strbuf-push-str! o1 s) 34)))
+            ((not (utf8-loop s j n)) (write-lossy-loop s 0 n (check-out-cap! o1)))
+            (t (write-esc-loop s 0 (if (fx< (byte s j) 128) j (scan-str s (fx+ j 1) n)) n o1)))))))
 
   ;; Decode lossy-escaped invalid UTF-8 bytes into their canonical UTF-8 key string for collision checks.
   (def- lossy-key-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str

@@ -36,7 +36,7 @@
     ;; Table operations
     os-ui-caps-empty os-ui-caps-kind-rights-ok-p os-ui-caps-mint-allowed-p os-ui-caps-mint os-ui-caps-mint-surface
     os-ui-caps-resolve os-ui-caps-anc-alive-p os-ui-caps-check os-ui-caps-derive-sub os-ui-caps-revoke
-    os-ui-caps-reclaim-target os-ui-caps-dom-slots)
+    os-ui-caps-revoke-slots os-ui-caps-reclaim-target os-ui-caps-reclaim-targets os-ui-caps-dom-slots)
 
   (import result :as res)
   (import os.ui_access :as ui)
@@ -409,41 +409,48 @@
     (let* ((ik (inst-key dom gen)) (cur (sget-or cs ik 0)))
       (put cs ik (if (fx> cur 0) (fx- cur 1) 0))))
 
-  ;; Deactivate every active slot in ks matching predicate (either descendant of anc-sid, or a SURFACE/INPUT cap
-  ;; targeting destroyed surface dead-tid -- never retiring unrelated DESKTOP-ROOT/SPEAKER/CAMERA/MIC caps whose
-  ;; target-id happens to share numeric id 1 or 2).
-  (def- retire-slots-loop ((orig (map i64 UiCapRecord)) (ks (list i64)) (anc-sid i64) (dead-tid i64)
-                           (slots (map i64 UiCapRecord)) (eps (map i64 i64)) (cs (map str i64))
-                           (si (map i64 i64))) -> UiCapTable
-    (if (null ks)
-      (make-uicaptable 0 slots eps (map) (map) cs si)
-      (let* ((sid (car ks)) (r (get orig sid))
-             (is-surf-cap (or (fx= (uicaprecord-cap-kind r) (ui/CAP-SURFACE))
-                              (fx= (uicaprecord-cap-kind r) (ui/CAP-INPUT))))
-             (hit (and (uicaprecord-active r)
-                       (or (and (fx> anc-sid 0) (descends-from-p orig r anc-sid 0))
-                           (and (fx> dead-tid 0) is-surf-cap (fx= (uicaprecord-target-id r) dead-tid))))))
-        (if (not hit)
-          (retire-slots-loop orig (cdr ks) anc-sid dead-tid slots eps cs si)
-          (let ((si2 (if (and (fx= (uicaprecord-cap-kind r) (ui/CAP-INPUT))
-                              (has si (uicaprecord-target-id r))
-                              (fx= (get si (uicaprecord-target-id r)) sid))
-                       (del si (uicaprecord-target-id r))
-                       si)))
-            (retire-slots-loop orig (cdr ks) anc-sid dead-tid
-                               (put slots sid (with-active r nil))
-                               (put eps sid (fx+ (get-or eps sid 0) 1))
-                               (dec-count cs (uicaprecord-owner-dom r) (uicaprecord-owner-gen r))
-                               si2))))))
+  ;; Deactivate one slot sid on tab (updating slots, live-epochs, dom-counts, surf-inputs) in O(log C).
+  (def- retire-one-slot ((tab UiCapTable) (sid i64) (r UiCapRecord)) -> UiCapTable
+    (let* ((si (uicaptable-surf-inputs tab))
+           (si2 (if (and (fx= (uicaprecord-cap-kind r) (ui/CAP-INPUT))
+                         (has si (uicaprecord-target-id r))
+                         (fx= (get si (uicaprecord-target-id r)) sid))
+                  (del si (uicaprecord-target-id r))
+                  si)))
+      (make-uicaptable (uicaptable-next-slot tab)
+                       (put (uicaptable-slots tab) sid (with-active r nil))
+                       (put (uicaptable-live-epochs tab) sid (fx+ (get-or (uicaptable-live-epochs tab) sid 0) 1))
+                       (uicaptable-handles tab) (uicaptable-next-handles tab)
+                       (dec-count (uicaptable-dom-counts tab) (uicaprecord-owner-dom r) (uicaprecord-owner-gen r))
+                       si2)))
 
-  ;; Apply retirement helper preserving next-slot, handles and next-handles.
-  (def- apply-retire ((tab UiCapTable) (anc-sid i64) (dead-tid i64)) -> UiCapTable
-    (let ((tmp (retire-slots-loop (uicaptable-slots tab) (map-keys (uicaptable-slots tab)) anc-sid dead-tid
-                                  (uicaptable-slots tab) (uicaptable-live-epochs tab)
-                                  (uicaptable-dom-counts tab) (uicaptable-surf-inputs tab))))
-      (make-uicaptable (uicaptable-next-slot tab) (uicaptable-slots tmp) (uicaptable-live-epochs tmp)
-                       (uicaptable-handles tab) (uicaptable-next-handles tab) (uicaptable-dom-counts tmp)
-                       (uicaptable-surf-inputs tmp))))
+  ;; Retire every active slot descending from anc-sid in one O(C) unordered map-fold pass.
+  (def- apply-retire ((tab UiCapTable) (anc-sid i64)) -> UiCapTable
+    (let ((orig (uicaptable-slots tab)))
+      (map-fold (lambda ((acc UiCapTable) (sid i64) (r UiCapRecord)) -> UiCapTable
+                  (if (and (uicaprecord-active r) (descends-from-p orig r anc-sid 0))
+                    (retire-one-slot acc sid r)
+                    acc))
+                tab orig)))
+
+  ;; True when any slot id in ancs appears in record r's ancestor chain (or equals r's slot-id).
+  (def- descends-from-any-p ((slots (map i64 UiCapRecord)) (r UiCapRecord) (ancs (map i64 bool)) (steps i64)) -> bool
+    (cond
+      ((has ancs (uicaprecord-slot-id r)) t)
+      ((or (fx= (uicaprecord-parent-slot-id r) 0) (fx> steps (fx+ (ui/UI-MAX-DERIVE-DEPTH) 2))) nil)
+      ((not (has slots (uicaprecord-parent-slot-id r))) nil)
+      (t (descends-from-any-p slots (get slots (uicaprecord-parent-slot-id r)) ancs (fx+ steps 1)))))
+
+  ;; Batch-revoke every active slot in dead-sids and all of their descendants in one O(C) unordered map-fold pass.
+  (def os-ui-caps-revoke-slots ((tab UiCapTable) (dead-sids (map i64 bool))) -> UiCapTable
+    (if (fx= (len dead-sids) 0)
+      tab
+      (let ((orig (uicaptable-slots tab)))
+        (map-fold (lambda ((acc UiCapTable) (sid i64) (r UiCapRecord)) -> UiCapTable
+                    (if (and (uicaprecord-active r) (descends-from-any-p orig r dead-sids 0))
+                      (retire-one-slot acc sid r)
+                      acc))
+                  tab orig))))
 
   ;; Revoke the slot instance (dom, gen) names by handle: deactivates it and every descendant derived through it,
   ;; advancing their live epochs and reclaiming every affected instance's live-slot quota without reusing slot ids
@@ -455,20 +462,35 @@
         (let ((r (res/ok-val rr)))
           (if (not (uicaprecord-active r))
             (res/Ok tab)
-            (res/Ok (apply-retire tab (uicaprecord-slot-id r) 0)))))))
+            (res/Ok (apply-retire tab (uicaprecord-slot-id r))))))))
+
+  ;; Reclaim any remaining active slot whose ancestor is inactive in one O(C) unordered map-fold pass.
+  (def- sweep-orphans ((t1 UiCapTable)) -> UiCapTable
+    (map-fold (lambda ((acc UiCapTable) (sid i64) (r UiCapRecord)) -> UiCapTable
+                (if (and (uicaprecord-active r) (not (os-ui-caps-anc-alive-p t1 r)))
+                  (retire-one-slot acc sid r)
+                  acc))
+              t1 (uicaptable-slots t1)))
+
+  ;; Reclaim all active caps targeting ANY destroyed surface in dead-tids (and all their descendants) in two O(C)
+  ;; unordered map-fold passes (no per-surface rescan and no O(C^2) orphan cascade).
+  (def os-ui-caps-reclaim-targets ((tab UiCapTable) (dead-tids (map i64 bool))) -> UiCapTable
+    (if (fx= (len (uicaptable-slots tab)) 0)
+      tab
+      (let* ((t1 (if (fx= (len dead-tids) 0)
+                   tab
+                   (map-fold (lambda ((acc UiCapTable) (sid i64) (r UiCapRecord)) -> UiCapTable
+                               (if (and (uicaprecord-active r)
+                                        (or (fx= (uicaprecord-cap-kind r) (ui/CAP-SURFACE))
+                                            (fx= (uicaprecord-cap-kind r) (ui/CAP-INPUT)))
+                                        (has dead-tids (uicaprecord-target-id r)))
+                                 (retire-one-slot acc sid r)
+                                 acc))
+                             tab (uicaptable-slots tab)))))
+        (sweep-orphans t1))))
 
   ;; Reclaim all active caps targeting destroyed surface/target dead-tid (and their descendants), preserving
-  ;; non-reused handles and slot ids while freeing live-slot counts.
+  ;; non-reused handles and slot ids while freeing live-slot counts (always sweeps orphans even when dead-tid <= 0).
   (def os-ui-caps-reclaim-target ((tab UiCapTable) (dead-tid i64)) -> UiCapTable
-    (let* ((t1 (apply-retire tab 0 dead-tid)))
-      (reclaim-orphans t1 (map-keys (uicaptable-slots t1)))))
-
-  ;; Deactivate any remaining active slot whose ancestor is now inactive.
-  (def- reclaim-orphans ((tab UiCapTable) (ks (list i64))) -> UiCapTable
-    (if (null ks)
-      tab
-      (let ((r (get (uicaptable-slots tab) (car ks))))
-        (if (and (uicaprecord-active r) (not (os-ui-caps-anc-alive-p tab r)))
-          (reclaim-orphans (apply-retire tab (uicaprecord-slot-id r) 0) (cdr ks))
-          (reclaim-orphans tab (cdr ks))))))
+    (os-ui-caps-reclaim-targets tab (if (fx<= dead-tid 0) (map) (put (map) dead-tid t))))
 )
