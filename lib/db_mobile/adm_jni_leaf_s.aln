@@ -23,30 +23,36 @@
     (if (or (= idx1 0) (= gen 0) (!= (bit-and gen 2147483648) 0) (> idx1 limit)) (return 0))
     (ptr-put-u32! out 0 (- idx1 1)) (ptr-put-u32! out 1 gen) (return 1)))
 
-;; Strict RFC 3629 UTF-8 validator rejecting NUL, Modified UTF-8 overlong 0xC0 0x80, surrogates, and > U+10FFFF.
+;; Strict RFC 3629 UTF-8 validator rejecting NUL, Modified UTF-8 overlong 0xC0 0x80, surrogates, and > U+10FFFF:
+;; each lead byte fixes its continuation count and the [lo, hi] range of its first continuation byte. A NULL base
+;; (any length) or a negative length returns 0; an empty non-NULL string ("", 0) is valid and returns 1.
 (def adm_jni_s_valid_utf8_no_nul ((s (slice u8))) -> i64
   (let ((n i64 (len s)) (i i64 0))
-    (if (< n 0) (return 0))
+    (if (or (slice-null? s) (< n 0)) (return 0))
     (while (< i n)
-      (let ((b0 i64 (at s i)) (step i64 0))
-        (if (= b0 0) (return 0))
-        (if (<= b0 127) (set! step 1))
-        (if (and (= step 0) (>= b0 194) (<= b0 223))
-          (progn (if (or (< (- n i) 2) (!= (bit-and (at s (+ i 1)) 192) 128)) (return 0)) (set! step 2)))
-        (if (and (= step 0) (>= b0 224) (<= b0 239))
-          (progn (if (< (- n i) 3) (return 0))
-            (let ((b1 i64 (at s (+ i 1))) (b2 i64 (at s (+ i 2))))
-              (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128)) (return 0))
-              (if (or (and (= b0 224) (< b1 160)) (and (= b0 237) (>= b1 160))) (return 0))
-              (set! step 3))))
-        (if (and (= step 0) (>= b0 240) (<= b0 244))
-          (progn (if (< (- n i) 4) (return 0))
-            (let ((b1 i64 (at s (+ i 1))) (b2 i64 (at s (+ i 2))) (b3 i64 (at s (+ i 3))))
-              (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128) (!= (bit-and b3 192) 128)) (return 0))
-              (if (or (and (= b0 240) (< b1 144)) (and (= b0 244) (> b1 143))) (return 0))
-              (set! step 4))))
-        (if (= step 0) (return 0))
-        (set! i (+ i step))))
+      (let ((b0 i64 (at s i)) (need i64 0) (lo i64 128) (hi i64 191) (j i64 1))
+        (cond
+          ((= b0 0) (return 0))
+          ((< b0 128) (set! need 0))
+          ((< b0 194) (return 0))
+          ((< b0 224) (set! need 1))
+          ((< b0 240)
+           (set! need 2)
+           (if (= b0 224) (set! lo 160))
+           (if (= b0 237) (set! hi 159)))
+          ((< b0 245)
+           (set! need 3)
+           (if (= b0 240) (set! lo 144))
+           (if (= b0 244) (set! hi 143)))
+          (t (return 0)))
+        (if (<= (- n i) need) (return 0))
+        (while (<= j need)
+          (let ((c i64 (at s (+ i j))))
+            (if (or (< c lo) (> c hi)) (return 0))
+            (set! lo 128)
+            (set! hi 191)
+            (set! j (+ j 1))))
+        (set! i (+ i (+ need 1)))))
     (return 1)))
 
 ;; Validate bridge store_id (allow_tag=0) or query_tag (allow_tag!=0: permits '.' and ':', rejects ".."), 1..64 B.
@@ -62,9 +68,10 @@
         (set! prev c) (set! i (+ i 1))))
     (return 1)))
 
-;; AdmJniDurLossState (24B: from@0, to@8, rec@16): mode 0=record unsigned [a,b], 1=poll&clear into out[0..1].
+;; AdmJniDurLossState (24B: from@0, to@8, rec@16): mode 0=record unsigned [a,b], 1=poll&clear into out[0..1];
+;; a NULL or short `st` returns -1.
 (def adm_jni_s_dur_loss_op ((st (slice u8 mut)) (mode i64) (a i64) (b i64) (out (ptr i64 mut))) -> i64
-  (if (< (len st) 24) (return -1))
+  (if (or (slice-null? st) (< (len st) 24)) (return -1))
   (if (= mode 0)
     (progn
       (if (= (at st 16) 0) (progn (put-u64! st 0 a) (put-u64! st 8 b) (put! st 16 1))
@@ -154,18 +161,58 @@
       (put-u64! dbs off 0) (put-u64! dbs (+ off 8) 0) (put-u64! dbs (+ off 16) 0)
       (put-u64! dbs (+ off 24) 0) (put-u64! dbs (+ off 32) 0) (put-u64! dbs (+ off 40) 0) (return 0))))
 
-;; Pure validators & clamps: mode 0=bytes,1=key32,2=u60,3=open_opts,4=resp,5=sh_create,6=sync,7=u64->i64,8=u32->i32,9=jstr,10=segfmt,11=rand.
+;; Pin (op 16: shell handle h; op 17: DB handle h for owner thread tid) or unpin (op 18) via AdmJniPin
+;; p[0..4] = { slot idx, shell or dbh, resp, dur, shell gen } in tables `st`: pins zero p, then return 0, -1 for a
+;; stale shell, or the DB acquire rc; unpin drops a live pin (p[1] != 0) exactly once, clearing p[1], and returns 0.
+;; A NULL or short `st`, a NULL `p`, or a bad op returns -1.
+(def adm_jni_s_pin ((st (slice u8 mut)) (op i64) (h i64) (tid i64) (p (ptr i64 mut))) -> i64
+  (if (or (slice-null? st) (< (len st) 3456) (ptr-null? p) (< op 16) (> op 18)) (return -1))
+  (if (= op 18)
+    (let ((idx i64 (ptr-load-i64 p 0)) (g i64 (ptr-load-i64 p 4)))
+      (if (= (ptr-load-i64 p 1) 0) (return 0))
+      (ptr-put-i64! p 1 0)
+      (if (!= g 0)
+        (let ((shells (slice u8 mut) (slice-sub st 0 384)))
+          (call-leaf adm_jni_s_shell_op shells 2 idx g p))
+        (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
+          (call-leaf adm_jni_s_db_op dbs 1 idx 0 p)))
+      (return 0)))
+  (ptr-put-i64! p 0 0)
+  (ptr-put-i64! p 1 0)
+  (ptr-put-i64! p 2 0)
+  (ptr-put-i64! p 3 0)
+  (ptr-put-i64! p 4 0)
+  (if (= op 17)
+    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
+      (return (call-leaf adm_jni_s_db_op dbs 0 h tid p))))
+  (let ((shells (slice u8 mut) (slice-sub st 0 384)))
+    (let ((sh i64 (call-leaf adm_jni_s_shell_op shells 1 h 0 p)))
+      (if (= sh 0) (return -1))
+      (ptr-put-i64! p 4 (ptr-load-i64 p 1))
+      (ptr-put-i64! p 1 sh)
+      (return 0))))
+
+;; adm_jni.c slot-table entry over tables `st` (16 shell slots of 24B, then 64 DB slots of 48B; 3,456B): op 0..7 =
+;; adm_jni_s_shell_op, 8..15 = adm_jni_s_db_op (op - 8), 16..19 = adm_jni_s_pin, 20.. = adm_jni_s_dur_loss_op mode
+;; op - 20 on `dur` (20 record [a0, a1], 21 poll into io[0..1]); a NULL or short `st` gives 0 for ops 0, 1, 12, and
+;; 14 (handles and pointers) and -1 otherwise, and every unknown op fails closed in its callee.
+(def adm_jni_s_slot_op ((st (slice u8 mut)) (dur (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut)))
+  -> i64
+  (if (or (slice-null? st) (< (len st) 3456)) (return (if (or (= op 0) (= op 1) (= op 12) (= op 14)) 0 -1)))
+  (if (>= op 20) (return (call-leaf adm_jni_s_dur_loss_op dur (- op 20) a0 a1 io)))
+  (if (>= op 16) (return (call-leaf adm_jni_s_pin st op a0 a1 io)))
+  (if (>= op 8)
+    (let ((dbs (slice u8 mut) (slice-sub st 384 3072)))
+      (return (call-leaf adm_jni_s_db_op dbs (- op 8) a0 a1 io))))
+  (let ((shells (slice u8 mut) (slice-sub st 0 384)))
+    (return (call-leaf adm_jni_s_shell_op shells op a0 a1 io))))
+
+;; Pure validators: mode 0=bytes, 4=resp, 5=sh_create, 9=jstr, 11=rand; the retired modes 1..3, 6..8, and 10 (now
+;; decided by the seal, open, byte-op, and scalar plans) and any other mode fail closed with -1.
 (def adm_jni_s_check_args ((mode i64) (a i64) (b i64) (c i64) (d i64)) -> i64
   (if (= mode 0) (progn (if (= d 0) (return (if (= b 0) 0 -1))) (return (if (or (< a 0) (< b 0) (< c b) (< a b) (> a c)) -1 0))))
-  (if (= mode 1) (progn (if (= c 0) (return (if (!= b 0) 0 -19))) (if (and (= a 0) (!= b 0)) (return 0)) (return (if (= a 32) 1 -19))))
-  (if (= mode 2) (return (if (or (< a 0) (> a 1152921504606846975) (< b 0) (> b 1152921504606846975)) -1 0)))
-  (if (= mode 3) (return (if (or (< a 0) (> a 2) (and (!= d 0) (or (< b 0) (> b 2) (< c 0) (> c 2)))) -1 0)))
   (if (= mode 4) (progn (if (or (< a 0) (> a 4194304)) (return d)) (return (if (and (> a 0) (= b 0)) c 0))))
   (if (= mode 5) (return (if (or (< a 0) (<= b 0)) -1 0)))
-  (if (= mode 6) (return (if (or (and (!= a 0) (!= a 1)) (< b 0) (< c 0)) -1 0)))
-  (if (= mode 7) (return (if (u> a 9223372036854775807) 9223372036854775807 a)))
-  (if (= mode 8) (let ((u i64 (bit-and a 4294967295))) (return (if (> u 2147483647) 2147483647 u))))
   (if (= mode 9) (return (if (or (< c 2) (< a 0) (< b 0) (>= b c)) -1 0)))
-  (if (= mode 10) (return (if (or (= a 1) (= a 2)) 0 -1)))
   (if (= mode 11) (return (if (or (<= a 0) (<= b 0) (> a b)) -1 0)))
   (return -1))
