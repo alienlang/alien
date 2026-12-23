@@ -3828,6 +3828,14 @@
     (sec "parquet" '((r run-marker-check "parquet_write (with the parquet reader) compiles with --caps none --strict-types -O2"
                        (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/data/parquet_write.aln" "--bin"
                          (tmp "parquet_core")) nil nil)
+      (r run-marker-check "parquet hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+          "--opt-notes-fn" "data.parquet/fused-w12-i64" "--opt-notes-fn" "data.parquet/fused-w12-f64"
+          "--opt-notes-fn" "data.parquet/fused-w12-i32" "--opt-notes-fn" "data.parquet_values/dense64-loop"
+          "--opt-notes-fn" "data.parquet_values/dense-double-loop" "--opt-notes-fn" "data.parquet_values/u8-to-i64-loop"
+          "--opt-notes-fn" "data.parquet_values/u8-to-f64-loop" "--opt-notes-fn" "data.parquet_values/str-to-i32v-loop"
+          "--opt-notes-fn" "data.parquet_values/u8-to-i32v-loop" "--opt-notes-fn" "data.parquet_bytes/plain-offsets-dense"
+          "--lib-dir" "lib" "--file" "lib/data/parquet.aln") nil nil)
       (rat run-pdf-compiles ("data.parquet_dump"))
       (ra run-modes "parquet --strict-types --caps fs-ro" "tests/stdlib/formats/parquet_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED"
         all)
@@ -3839,6 +3847,8 @@
         ("--strict-types" "--caps" "io") "PARQUET_SCALE_OK" (o2))
       (ra run-modes "parquet_fuzz 1,500 mutants: no raise, <2 s each" "tests/stdlib/formats/parquet_fuzz_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (o2 o2gc))
+      (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")
+        "PARQUET_WASM_ZSTD_OK")
       (ra run-parquet-oracle)))))
 
 ;; Section rows, part 6 of 10, in `all` execution order (see section-table).
