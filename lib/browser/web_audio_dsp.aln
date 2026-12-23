@@ -14,7 +14,7 @@
 ;;; and audited Wasm32 SIMD128 compilation.
 (module browser.web_audio_dsp
   (export
-    WEB-AUDIO-MAX-ASSET-FRAMES WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES WEB-AUDIO-MAX-DAG-NODES WEB-AUDIO-MAX-IIR-ORDER WEB-AUDIO-MAX-IIR-SECTIONS WEB-AUDIO-MAX-CALLBACK-FRAMES WEB-AUDIO-DEFAULT-CALLBACK-FRAMES WEB-AUDIO-POLE-MARGIN WEB-AUDIO-COEF-BOUND WebAudioNodeKind WAGain WABiquad WAIir WACompressor WAConvolver WAPannerHrtf WebAudioNode make-webaudionode WebAudioGraph make-webaudiograph StageKind StageGraph StageConvolver StagePannerHrtf WebAudioStage webaudiostage-program WebAudioSchedule webaudioschedule-total-latency webaudioschedule-stages WebAudioWasmStage webaudiowasmstage-program webaudiowasmstage-wasm-bytes web-audio-validate-asset iir-schur-cohn-stable-p iir-factor-sos web-audio-lower-graph web-audio-compile-wasm)
+    WEB-AUDIO-MAX-ASSET-FRAMES WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES WEB-AUDIO-MAX-DAG-NODES WEB-AUDIO-MAX-IIR-ORDER WEB-AUDIO-MAX-IIR-SECTIONS WEB-AUDIO-MAX-CALLBACK-FRAMES WEB-AUDIO-DEFAULT-CALLBACK-FRAMES WEB-AUDIO-POLE-MARGIN WEB-AUDIO-COEF-BOUND WebAudioNodeKind WAGain WABiquad WAIir WACompressor WAConvolver WAPannerHrtf WebAudioNode make-webaudionode WebAudioGraph make-webaudiograph StageKind StageGraph StageConvolver StagePannerHrtf WebAudioStage webaudiostage-program WebAudioSchedule webaudioschedule-total-latency webaudioschedule-stages WebAudioWasmStage webaudiowasmstage-program webaudiowasmstage-wasm-bytes web-audio-validate-asset iir-schur-cohn-stable-p iir-factor-sos web-audio-kahn-topo-sort web-audio-lower-graph web-audio-compile-wasm)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -554,7 +554,7 @@
   ;; ---- DAG Validation, Topological Sort & Cycle Rejection ----
 
   ;; Build `id -> WebAudioNode` map while checking unique non-negative IDs and valid C-ident names.
-  (def- index-nodes ((ns (list WebAudioNode)) (m (map i64 WebAudioNode)) (names (list str)))
+  (def- index-nodes ((ns (list WebAudioNode)) (m (map i64 WebAudioNode)) (names (map str bool)))
       -> (res/Result (map i64 WebAudioNode) str)
     (if (null ns) (res/Ok m)
       (let* ((nd (car ns)) (nid (webaudionode-id nd)) (nm (webaudionode-name nd)))
@@ -562,9 +562,9 @@
           ((fx< nid 0) (res/Err "ERR_WEB_AUDIO_NODE: node id must be non-negative"))
           ((has m nid) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node id " (str nid))))
           ((not (c-ident-p nm)) (res/Err (cat "ERR_WEB_AUDIO_NODE: invalid C identifier name " nm)))
-          ((not (null (member nm names))) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node name " nm)))
+          ((has names nm) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node name " nm)))
           ((null (webaudionode-inputs nd)) (res/Err (cat (cat "ERR_WEB_AUDIO_NODE: node " nm) " has zero inputs")))
-          (t (index-nodes (cdr ns) (put m nid nd) (cons nm names)))))))
+          (t (index-nodes (cdr ns) (put m nid nd) (put names nm t)))))))
 
   ;; Check that every input reference in `ins` is `-1` (graph input) or an existing node ID.
   (def- inputs-valid-p ((ins (list i64)) (nm (map i64 WebAudioNode))) -> bool
@@ -578,46 +578,74 @@
           ((not (inputs-valid-p (webaudionode-inputs (car ns)) nm)) nil)
           (t (all-inputs-valid-p (cdr ns) nm))))
 
-  ;; Count upstream in-graph node dependencies of `ins` (ignoring `-1` graph input and duplicates).
-  (def- count-in-deg ((ins (list i64)) (seen (list i64)) (acc i64)) -> i64
-    (cond
-      ((null ins) acc)
-      ((or (fx= (car ins) -1) (not (null (member (car ins) seen))))
-       (count-in-deg (cdr ins) seen acc))
-      (t (count-in-deg (cdr ins) (cons (car ins) seen) (fx+ acc 1)))))
+  ;; Register deduplicated upstream edges `src -> nid` into `adj` and count `nid`'s unique in-graph dependencies.
+  (def- add-node-edges ((nid i64) (ins (list i64)) (seen (map i64 bool))
+                        (deg i64) (adj (map i64 (list i64))))
+      -> (pair i64 (map i64 (list i64)))
+    (if (null ins) (cons deg adj)
+      (let ((src (car ins)))
+        (if (or (fx= src -1) (has seen src))
+          (add-node-edges nid (cdr ins) seen deg adj)
+          (add-node-edges nid (cdr ins) (put seen src t) (fx+ deg 1)
+                          (put adj src (cons nid (get-or adj src nil))))))))
 
-  ;; Build initial in-degree map for Kahn's topological sort.
-  (def- init-indeg ((ns (list WebAudioNode)) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null ns) acc
-      (let ((nd (car ns)))
-        (init-indeg (cdr ns) (put acc (webaudionode-id nd) (count-in-deg (webaudionode-inputs nd) nil 0))))))
-
-  ;; Collect node IDs whose in-degree is zero (preserving declaration order).
-  (def- zero-indeg-ids ((ns (list WebAudioNode)) (indeg (map i64 i64)) (acc (list i64))) -> (list i64)
-    (if (null ns) (reverse acc)
-      (let ((nid (webaudionode-id (car ns))))
-        (zero-indeg-ids (cdr ns) indeg (if (fx= (get indeg nid) 0) (cons nid acc) acc)))))
-
-  ;; Decrement in-degree of every downstream node reading `src-id`, appending newly ready nodes to `q`.
-  (def- kahn-relax ((ns (list WebAudioNode)) (src-id i64) (indeg (map i64 i64)) (q (list i64)))
-      -> (pair (map i64 i64) (list i64))
-    (if (null ns) (cons indeg q)
-      (let* ((nd (car ns))
+  ;; Build `(adj, indeg, q0)` in one O(V+E) reverse pass so `adj[src]` and `q0` preserve exact `ns` declaration order.
+  (def- build-kahn-tables ((rev-ns (list WebAudioNode)) (adj (map i64 (list i64)))
+                           (indeg (map i64 i64)) (q0 (list i64)))
+      -> (pair (map i64 (list i64)) (pair (map i64 i64) (list i64)))
+    (if (null rev-ns) (cons adj (cons indeg q0))
+      (let* ((nd (car rev-ns))
              (nid (webaudionode-id nd))
-             (has-edge (not (null (member src-id (webaudionode-inputs nd))))))
-        (if (not has-edge)
-          (kahn-relax (cdr ns) src-id indeg q)
-          (let* ((d1 (fx- (get indeg nid) 1))
-                 (indeg1 (put indeg nid d1))
-                 (q1 (if (fx= d1 0) (append q (list nid)) q)))
-            (kahn-relax (cdr ns) src-id indeg1 q1))))))
+             (er (add-node-edges nid (webaudionode-inputs nd) (map) 0 adj))
+             (deg (car er))
+             (adj1 (cdr er))
+             (indeg1 (put indeg nid deg))
+             (q1 (if (fx= deg 0) (cons nid q0) q0)))
+        (build-kahn-tables (cdr rev-ns) adj1 indeg1 q1))))
 
-  ;; Kahn's topological sort loop over `ns`.
-  (def- kahn-loop ((ns (list WebAudioNode)) (q (list i64)) (indeg (map i64 i64)) (out (list i64))) -> (list i64)
-    (if (null q) (reverse out)
-      (let* ((u (car q))
-             (res-p (kahn-relax ns u indeg (cdr q))))
-        (kahn-loop ns (cdr res-p) (car res-p) (cons u out)))))
+  ;; Decrement in-degree of downstream neighbors `dsts` of a popped node, pushing newly ready IDs onto `back-rev`.
+  (def- kahn-relax ((dsts (list i64)) (indeg (map i64 i64)) (back-rev (list i64)))
+      -> (pair (map i64 i64) (list i64))
+    (if (null dsts) (cons indeg back-rev)
+      (let* ((nid (car dsts))
+             (d1 (fx- (get indeg nid) 1))
+             (indeg1 (put indeg nid d1))
+             (back1 (if (fx= d1 0) (cons nid back-rev) back-rev)))
+        (kahn-relax (cdr dsts) indeg1 back1))))
+
+  ;; Kahn's topological sort loop over pre-built `adj` using an Okasaki two-list queue `(front, back-rev)` in O(V+E).
+  (def- kahn-loop ((adj (map i64 (list i64))) (front (list i64)) (back-rev (list i64))
+                   (indeg (map i64 i64)) (out (list i64))) -> (list i64)
+    (cond
+      ((null front)
+       (if (null back-rev) (reverse out)
+         (kahn-loop adj (reverse back-rev) nil indeg out)))
+      (t
+       (let* ((u (car front))
+              (res-p (kahn-relax (get-or adj u nil) indeg back-rev)))
+         (kahn-loop adj (cdr front) (cdr res-p) (car res-p) (cons u out))))))
+
+  ;; Run O(V+E) Kahn topological sort over already-validated `ns` preserving declaration-order tie-breaking.
+  (def- kahn-sort-validated ((ns (list WebAudioNode))) -> (res/Result (list i64) str)
+    (let* ((tbl (build-kahn-tables (reverse ns) (map) (map) nil))
+           (adj (car tbl))
+           (indeg (car (cdr tbl)))
+           (q0 (cdr (cdr tbl)))
+           (ord (kahn-loop adj q0 nil indeg nil)))
+      (if (fx= (len ord) (len ns))
+        (res/Ok ord)
+        (res/Err "ERR_WEB_AUDIO_CYCLE: cycle detected in Web Audio DAG"))))
+
+  ;; Validate `ns` and compute deterministic O(V+E) Kahn topological order (declaration-order tie-breaking).
+  (def web-audio-kahn-topo-sort ((ns (list WebAudioNode))) -> (res/Result (list i64) str)
+    (if (null ns)
+      (res/Err "ERR_WEB_AUDIO_DAG_SIZE: DAG must contain at least one node")
+      (match (index-nodes ns (map) (map))
+        ((res/Err e) (res/Err e))
+        ((res/Ok nm)
+         (if (not (all-inputs-valid-p ns nm))
+           (res/Err "ERR_WEB_AUDIO_EDGE: node references unknown input id")
+           (kahn-sort-validated ns))))))
 
   ;; Compute topological order of `g` via Kahn's algorithm, rejecting cycles and bound violations fail-closed.
   (def- web-audio-topo-order ((g WebAudioGraph)) -> (res/Result (list i64) str)
@@ -634,7 +662,7 @@
         ((or (null ns) (fx> (len ns) (WEB-AUDIO-MAX-DAG-NODES)))
          (res/Err "ERR_WEB_AUDIO_DAG_SIZE: DAG node count must be in 1..32"))
         (t
-         (match (index-nodes ns (map) nil)
+         (match (index-nodes ns (map) (map))
            ((res/Err e) (res/Err e))
            ((res/Ok nm)
             (cond
@@ -642,13 +670,7 @@
                (res/Err "ERR_WEB_AUDIO_OUTPUT: output-node id not found in DAG"))
               ((not (all-inputs-valid-p ns nm))
                (res/Err "ERR_WEB_AUDIO_EDGE: node references unknown input id"))
-              (t
-               (let* ((indeg (init-indeg ns (map)))
-                      (q0 (zero-indeg-ids ns indeg nil))
-                      (ord (kahn-loop ns q0 indeg nil)))
-                 (if (fx= (len ord) (len ns))
-                   (res/Ok ord)
-                   (res/Err "ERR_WEB_AUDIO_CYCLE: cycle detected in Web Audio DAG")))))))))))
+              (t (kahn-sort-validated ns)))))))))
 
   ;; ---- Node Validation & Path-Latency Accounting ----
 
@@ -754,10 +776,11 @@
         (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))
       (list (gr/GIn 0) (gr/GIn 1))))
 
-  ;; Concatenate resolved stereo ports for multiple fan-in sources.
+  ;; Concatenate resolved stereo ports for multiple fan-in sources in O(F) preserving exact order.
   (def- collect-fan-in ((ins (list i64)) (pmap (map i64 i64)) (acc (list gr/GPort))) -> (list gr/GPort)
-    (if (null ins) acc
-      (collect-fan-in (cdr ins) pmap (append acc (resolve-stereo-in (car ins) pmap)))))
+    (if (null ins) (reverse acc)
+      (let ((p (resolve-stereo-in (car ins) pmap)))
+        (collect-fan-in (cdr ins) pmap (cons (car (cdr p)) (cons (car p) acc))))))
 
   ;; If `nd` has >= 2 inputs, insert an `NMix` bus sum node first; return `(acc1 . stereo-in-ports)`.
   (def- prepare-node-ins ((acc SubAcc) (nd WebAudioNode)) -> (pair SubAcc (list gr/GPort))
@@ -770,7 +793,7 @@
                (mn (gr/make-gnode gid (cat (webaudionode-name nd) "_mix") (gr/NMix (len ins) 2) ports))
                (acc1 (make-subacc (fx+ gid 1) (subacc-next-pid acc) (subacc-next-bid acc)
                                   (subacc-params acc) (subacc-banks acc)
-                                  (append (subacc-gnodes acc) (list mn)) pm)))
+                                  (cons mn (subacc-gnodes acc)) pm)))
           (cons acc1 (list (gr/GNodePort gid 0) (gr/GNodePort gid 1)))))))
 
   ;; Append one graph-lowerable Web Audio node (`Gain`/`Biquad`/`IIR`/`Compressor`) into `SubAcc`.
@@ -791,14 +814,14 @@
         ((WAGain g)
          (let ((p0 (gr/make-gparam pid (cat nm "_gain") 0.0 4.0 g 0.0))
                (gn (gr/make-gnode gid nm (gr/NGain 2 pid) in-ports)))
-           (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 1) bid (append ps (list p0)) bs (append gs (list gn)) pm))))
+           (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 1) bid (cons p0 ps) bs (cons gn gs) pm))))
         ((WABiquad bt f q gdb)
          (match (biquad-rbj-coeffs bt sr f q gdb)
            ((res/Err e) (res/Err e))
            ((res/Ok sos)
             (let ((b0 (gr/make-gbank bid (cat nm "_bq") 1 nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
                   (gn (gr/make-gnode gid nm (gr/NBiquad 2 1 bid) in-ports)))
-              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (append bs (list b0)) (append gs (list gn)) pm))))))
+              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))))
         ((WAIir ff fb)
          (match (iir-factor-sos ff fb (WEB-AUDIO-POLE-MARGIN))
            ((res/Err e) (res/Err e))
@@ -806,7 +829,7 @@
             (let* ((nsec (fx/ (len sos) 5))
                    (b0 (gr/make-gbank bid (cat nm "_iir") nsec nil (WEB-AUDIO-COEF-BOUND) (biquad-tri-margin) sos 0 0))
                    (gn (gr/make-gnode gid nm (gr/NBiquad 2 nsec bid) in-ports)))
-              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (append bs (list b0)) (append gs (list gn)) pm))))))
+              (res/Ok (make-subacc (fx+ gid 1) pid (fx+ bid 1) ps (cons b0 bs) (cons gn gs) pm))))))
         ((WACompressor thr-db rat atk-s rel-s mk-db la)
          (let* ((thr (clamp64 (mp/pow 10.0 (f64/ thr-db 20.0)) 0.001 1.0))
                 (mk (clamp64 (mp/pow 10.0 (f64/ mk-db 20.0)) 0.1 16.0))
@@ -821,7 +844,7 @@
                 (gn (gr/make-gnode gid nm (gr/NComp 2 la-cap la pid (fx+ pid 1) (fx+ pid 2) (fx+ pid 3) (fx+ pid 4))
                                    in-ports)))
            (res/Ok (make-subacc (fx+ gid 1) (fx+ pid 5) bid
-                                (append ps (list p0 p1 p2 p3 p4)) bs (append gs (list gn)) pm))))
+                                (cons p4 (cons p3 (cons p2 (cons p1 (cons p0 ps))))) bs (cons gn gs) pm))))
         (_ (res/Err "ERR_WEB_AUDIO_STAGE: unexpected standalone node inside graph subgraph")))))
 
   ;; Count distinct external upstream input IDs referenced by `run` (outside `run-id-set`).
@@ -908,8 +931,8 @@
                  (out-gid (get pm out-id))
                  (sname (cat (cat (cat "adsp_" gname) "_s") (str sidx)))
                  (grph (gr/make-graph sname mf 2 2 (list sr) 7 64 64 fused 67108864
-                                      (subacc-params acc) (subacc-banks acc)
-                                      (subacc-gnodes acc)
+                                      (reverse (subacc-params acc)) (reverse (subacc-banks acc))
+                                      (reverse (subacc-gnodes acc))
                                       (list (gr/GNodePort out-gid 0) (gr/GNodePort out-gid 1)))))
             (match (lo/lower-graph grph)
               ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_LOWER: " e)))
@@ -988,7 +1011,7 @@
        (match (validate-all-nodes (webaudiograph-sample-rate g) (webaudiograph-nodes g))
          ((res/Err e) (res/Err e))
          ((res/Ok _)
-          (match (index-nodes (webaudiograph-nodes g) (map) nil)
+          (match (index-nodes (webaudiograph-nodes g) (map) (map))
             ((res/Err e) (res/Err e))
             ((res/Ok nm)
              (let* ((lm (compute-latencies ord nm (map)))

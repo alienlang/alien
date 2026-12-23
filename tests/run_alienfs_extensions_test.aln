@@ -5847,6 +5847,63 @@
     ((equal mode "--audit-ckpt-m1-hex") (audit-ckpt-parts-m1-hex arg))
     (t (audit-ckpt-parts-base-hex arg))))
 
+;; Helper pinning concrete cs/GcmSiv256Key type for trait method key-ct-eq.
+(def- dek-ct-eq ((a cs/GcmSiv256Key) (b cs/GcmSiv256Key)) -> bool (cs/key-ct-eq a b))
+
+;; Verify O(N) os-fs-crypto-unwrap-all-slots & os-fs-crypto-cands-from-cc-deks preserve exact Cut-1 ordering
+;; (new ACTIVE reversed ++ initial acc ++ new staged in encounter order), skip corrupt WIPED, propagate STAGED errors,
+;; and prefer cached DEK on exact slot_gen match.
+(def- test-crypto-unwrap-slots-order () -> bool !io
+  (let* ((kek (res/ok-val (cs/gcm-siv256-key (s/repeat "K" 32))))
+         (su (s/repeat "U" 16))
+         (dek-a (s/repeat "A" 32))
+         (dek-b (s/repeat "B" 32))
+         (dek-c (s/repeat "C" 32))
+         (k-a (res/ok-val (cs/gcm-siv256-key dek-a)))
+         (k-b (res/ok-val (cs/gcm-siv256-key dek-b)))
+         (k-c (res/ok-val (cs/gcm-siv256-key dek-c)))
+         (w1 (res/ok-val (aosk/os-fs-crypto-wrap-dek kek su 7 1 1 dek-a)))
+         (w2 (res/ok-val (aosk/os-fs-crypto-wrap-dek kek su 7 2 1 dek-a)))
+         (w4 (res/ok-val (aosk/os-fs-crypto-wrap-dek kek su 7 4 1 dek-b)))
+         (w5 (res/ok-val (aosk/os-fs-crypto-wrap-dek kek su 7 5 1 dek-a)))
+         (w8 (res/ok-val (aosk/os-fs-crypto-wrap-dek kek su 8 10 1 dek-b)))
+         (bad-w (s/repeat "X" 48))
+         (s-seed (make-keyslot 7 99 99 1 (AOSK-SLOT-ACTIVE) 0 0 w1))
+         (s-cr1 (make-keyslot 7 1 1 1 (AOSK-SLOT-STAGED-CREATE) 0 0 w1))
+         (s-act1 (make-keyslot 7 2 2 1 (AOSK-SLOT-ACTIVE) 0 0 w2))
+         (s-wiped-bad (make-keyslot 7 3 3 1 (AOSK-SLOT-WIPED) 0 0 bad-w))
+         (s-rk1 (make-keyslot 7 4 4 1 (AOSK-SLOT-STAGED-REKEY) 0 0 w4))
+         (s-act2 (make-keyslot 7 5 5 1 (AOSK-SLOT-ACTIVE) 0 0 w5))
+         (s-sp8 (make-keyslot 8 10 10 1 (AOSK-SLOT-STAGED-REKEY) 0 0 w8))
+         (s-rk-bad (make-keyslot 7 6 6 1 (AOSK-SLOT-STAGED-REKEY) 0 0 bad-w))
+         ;; Seeded acc has space 7 -> [99]; input has space 7 [STAGED(1), ACTIVE(2), corrupt WIPED(3), STAGED(4), ACTIVE(5)] + space 8 [STAGED(10)].
+         ;; Exact Cut-1 order for space 7: [5, 2, 99, 1, 4]; space 8: [10].
+         (acc0 (put (map) 7 (list (cons s-seed k-a))))
+         (r (aosk/os-fs-crypto-unwrap-all-slots (list s-cr1 s-act1 s-wiped-bad s-rk1 s-act2 s-sp8) kek su acc0))
+         (c7 (if (res/ok-p r) (get-or (res/ok-val r) 7 nil) nil))
+         (c8 (if (res/ok-p r) (get-or (res/ok-val r) 8 nil) nil))
+         ;; Corrupt STAGED_REKEY must propagate unwrap error.
+         (r-bad (aosk/os-fs-crypto-unwrap-all-slots (list s-act1 s-rk-bad) kek su (map)))
+         ;; Cached DEK path: cc.deks maps space 7 -> k-c; ACTIVE slot 2 uses cached k-c while STAGED_REKEY slot 4 unwraps k-b.
+         (kt-dummy (make-keyslottable 1 1 1 1 (list s-act1 s-rk1) nil (s/repeat (bytes-byte 0) 16)))
+         (cc-test (make-cryptocontext kek kek kek su kt-dummy (put (map) 7 k-c) 1 nil nil (map) (map) 0))
+         (r-cc (aosk/os-fs-crypto-cands-from-cc-deks (list s-act1 s-wiped-bad s-rk1) cc-test (map)))
+         (cc7 (if (res/ok-p r-cc) (get-or (res/ok-val r-cc) 7 nil) nil))
+         (ok (and (res/ok-p r) (fx= (len c7) 5) (fx= (len c8) 1)
+                  (fx= (keyslot-slot-gen (car (nth 0 c7))) 5)
+                  (fx= (keyslot-slot-gen (car (nth 1 c7))) 2)
+                  (fx= (keyslot-slot-gen (car (nth 2 c7))) 99)
+                  (fx= (keyslot-slot-gen (car (nth 3 c7))) 1)
+                  (fx= (keyslot-slot-gen (car (nth 4 c7))) 4)
+                  (fx= (keyslot-slot-gen (car (nth 0 c8))) 10)
+                  (res/err-p r-bad)
+                  (res/ok-p r-cc) (fx= (len cc7) 2)
+                  (fx= (keyslot-slot-gen (car (nth 0 cc7))) 2)
+                  (dek-ct-eq k-c (cdr (nth 0 cc7)))
+                  (fx= (keyslot-slot-gen (car (nth 1 cc7))) 4)
+                  (dek-ct-eq k-b (cdr (nth 1 cc7))))))
+    (if ok t (progn (print-err "[FAIL] test-crypto-unwrap-slots-order: Cut-1 ordering/error/cached-DEK mismatch") nil))))
+
 ;; Run the extension suites, R2..R14 regressions, or isolated --audit-hex/--audit-ckpt-hex/--audit-isolated-frame modes.
 ;; --r8-stream-hwm retries isolated --gc-size 65536 children. --r8-stream-sample runs one measurement.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
@@ -5914,7 +5971,8 @@
               (p33b (test-crypto-r12-hot-oneshot-sync))
               (p34 (test-crypto-r13-final-regressions))
               (p35 (test-crypto-r14-regressions))
-              (all (and p1 p2 p3a p3b p3c p3d p3e p3f p3g p3h p3i p3j p3k p4 p5 p5b p5c p5d p5e p6 p6b p6c p6d p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33a p33b p34 p35)))
+              (p36 (test-crypto-unwrap-slots-order))
+              (all (and p1 p2 p3a p3b p3c p3d p3e p3f p3g p3h p3i p3j p3k p4 p5 p5b p5c p5d p5e p6 p6b p6c p6d p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33a p33b p34 p35 p36)))
          (if all
            (progn (print "[PASS] run_alienfs_extensions_test: all 6 suites + R2..R14 regressions passed (A.3 KATs, T1-Enc caps+scratch, crypto R1-R14, query R1-R4, sync R1-R14, compat R1-R6)") 0)
            (progn (print-err "[FAIL] run_alienfs_extensions_test: one or more suites failed") 1)))))))

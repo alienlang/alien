@@ -493,7 +493,7 @@
                     (g2 (if (has (halreg-groups g) grp) g1 (put-group g1 (fresh-group grp (GS-DETACHED) 0 0))))
                     (g3 (if (has (halreg-gate-cells g2) grp)
                           g2
-                          (let ((cid (fx+ (length (map-keys (halreg-gate-cells g2))) 1)))
+                          (let ((cid (fx+ (len (halreg-gate-cells g2)) 1)))
                             (halreg-with-gate-cells g2
                               (put (halreg-gate-cells g2) grp
                                    (make-gatecell cid grp (hal-gate-pack t nil nil nil 0 0 0) nil)))))))

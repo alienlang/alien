@@ -200,14 +200,11 @@
     (loop-with-tx lp (nativeloopstate-pipe lp) drv (nativeloopstate-arp lp) (nativeloopstate-fs lp)
                   (nativeloopstate-next-ip-id lp) (nativeloopstate-pending-dns lp)
                   (nativeloopstate-tx-tokens lp) desc))
-  ;; Replace NetPipeState's broker, tuple-tables, and ifcs maps preserving all other pipe fields.
+  ;; Replace NetPipeState's broker, tuple-tables, and ifcs maps in O(1) preserving all other pipe fields.
   (def- pipe-with-ifcs-tuples ((p pipe/NetPipeState) (st cs/NetBrokerState)
                                (ttm (map i64 ifc/TupleTable))
                                (ifcs (map i64 ifc/IfcLifecycle))) -> pipe/NetPipeState
-    (pipe/make-netpipestate
-      st (pipe/netpipestate-dns-cache p) (pipe/netpipestate-dns-rates p) ttm ifcs
-      (pipe/netpipestate-tx-queues p) (pipe/netpipestate-read-permits p)
-      (pipe/netpipestate-redirects p) (pipe/netpipestate-op-stages p) (pipe/netpipestate-next-ticket-id p)))
+    (pipe/net-pipe-with-broker-tuples-ifcs p st ttm ifcs))
 
   ;; Pull AlienFS DomainState provenance monotonically into NativeLoopState's broker for dom-id,
   ;; failing closed with ERR_STALE on domain generation mismatch (Section 0, A.1).
