@@ -79,8 +79,9 @@ private theorem meta_write_len (mt : List Int) (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 : 
   · repeat rw [put_i64_len]
 
 private theorem meta_fail_len (mt : List Int) (e : Int) :
-    aI64VecLenTyped (webp_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-  meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    aI64VecLenTyped (webp_checked_meta_fail_typed mt e) = aI64VecLenTyped mt := by
+  unfold webp_checked_meta_fail_typed
+  exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 i : Int) (hi0 : 0 ≤ i) (hi1 : i < 10) :
@@ -105,8 +106,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    webp_checked_webp_meta_rc_typed (webp_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    webp_checked_webp_meta_rc_typed (webp_checked_meta_fail_typed mt e) = e := by
+  unfold webp_checked_meta_fail_typed
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt)
     (j : Int) (hj1 : 1 ≤ j) (hj10 : j < 10) :
@@ -344,8 +346,11 @@ theorem webp_meta_undersized_and_reuse_hygiene_universal
     simp only [hlt, ↓reduceDIte]
   · intro hge
     dsimp only
-    refine ⟨meta_fail_len mt err, meta_fail_rc_typed mt err hge,
-            fun j hj1 hj10 => meta_fail_ref_tail mt err hge j hj1 hj10⟩
+    refine And.intro (meta_fail_len mt err) (And.intro (meta_fail_rc_typed mt err hge) (fun j hj1 hj10 => ?_))
+    unfold webp_checked_meta_fail_typed
+    rw [meta_write_ref mt hge err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+    have hcases : j = 9 \/ j = 8 \/ j = 7 \/ j = 6 \/ j = 5 \/ j = 4 \/ j = 3 \/ j = 2 \/ j = 1 := by omega
+    rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
 /-- Universal Theorem 3: exact `-1` rejection for invalid args/bounds/flags/caps, exact `-2`
     rejection for missing `"RIFF"`/`"WEBP"` magic, `< 20` B truncation, `riff_size < 12`,
@@ -2147,7 +2152,7 @@ private theorem handle_vp8x_still_inv
     simp only [h4, Bool.false_eq_true, ↓reduceDIte]
     have hand := aFxAndInt_small_left st (-513) hst0 hst1
     have hsm := aFxOrInt_small (aFxAndInt st (-513)) 2048 hand.1 hand.2 (by omega) (by omega)
-    exact hok (aFxOrInt (aFxAndInt st (-513)) 2048) 1 (cw * ch) fseen hsm.1 hsm.2
+    exact hok (aFxOrInt (aFxAndInt st (-513)) 2048) _ (cw * ch) fseen hsm.1 hsm.2
   simp only [ht2, ↓reduceDIte]
   by_cases h1 : ((!decide (aFxAndInt st 16 = 0)) || !decide (aFxAndInt st 6144 = 0) ||
                  !decide (aFxAndInt st 1024 = 0)) = true
@@ -2328,7 +2333,7 @@ private theorem handle_vp8x_chunk_inv
     · simp only [h6b, ↓reduceDIte]; exact hfail (-8) (by omega)
     simp only [h6b, Bool.false_eq_true, ↓reduceDIte]
     have hsm := aFxOrInt_small st 256 hst0 hst1 (by omega) (by omega)
-    exact hok6 nxt_v (aFxOrInt st 256) frames c1 tpx (aFxOrInt fs1_v 16) (by omega) hsm.1 hsm.2
+    exact hok6 nxt_v (aFxOrInt st 256) frames c1 tpx _ (by omega) hsm.1 hsm.2
   simp only [h6, ↓reduceDIte]
   by_cases h7 : webp_checked_get_le32_typed buf cur = 1179471425
   · simp only [h7, ↓reduceDIte]
@@ -2806,7 +2811,11 @@ theorem webp_validate_into_error_hygiene_universal
       unfold webp_checked_meta_fail_typed
       rw [meta_write_ref mt hmt _ _ _ _ _ _ _ _ _ _ j hj0 hj10,
           meta_write_ref mt2 hmt2 _ _ _ _ _ _ _ _ _ _ j hj0 hj10],
-      fun _ j hj1 hj10 => meta_fail_ref_tail mt e hmt j hj1 hj10,
+      fun _ j hj1 hj10 => by
+        unfold webp_checked_meta_fail_typed
+        rw [meta_write_ref mt hmt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j (by omega) hj10]
+        have hcases : j = 9 \/ j = 8 \/ j = 7 \/ j = 6 \/ j = 5 \/ j = 4 \/ j = 3 \/ j = 2 \/ j = 1 := by omega
+        rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl,
       fun hge => by rw [meta_fail_rc_typed mt e hmt] at hge; omega⟩
   by_cases hbad : (if _h : (!webp_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true then true
     else if _h : (!webp_checked_webp_flags_valid_p_typed flags) = true then true
@@ -2820,13 +2829,15 @@ theorem webp_validate_into_error_hygiene_universal
     refine ⟨hf.1, fun mt2 hmt2 j hj0 hj10 => ?_, hf.2.2.1, hf.2.2.2⟩
     simp only [show ¬ (aI64VecLenTyped mt2 < 10) by omega, hbad, ↓reduceDIte]
     exact hf.2.1 mt2 hmt2 j hj0 hj10
-  simp only [hbad, ↓reduceDIte]
+  simp only [hbad, Bool.false_eq_true, dite_true, dite_false]
   cases hmag : webp_checked_webp_has_magic_p_typed buf pos end_
   · simp only [Bool.not_false, ↓reduceDIte]
-    have hf := hfail (-2) (by omega)
-    refine ⟨hf.1, fun mt2 hmt2 j hj0 hj10 => ?_, hf.2.2.1, hf.2.2.2⟩
-    simp only [show ¬ (aI64VecLenTyped mt2 < 10) by omega, hbad, hmag, Bool.not_false, ↓reduceDIte]
-    exact hf.2.1 mt2 hmt2 j hj0 hj10
+    refine And.intro (by with_reducible refine (hfail _ ?_).1; omega)
+      (And.intro (fun mt2 hmt2 j hj0 hj10 => ?_)
+        (And.intro (by with_reducible refine (hfail _ ?_).2.2.1; omega)
+                   (by with_reducible refine (hfail _ ?_).2.2.2; omega)))
+    simp only [show Not (aI64VecLenTyped mt2 < 10) by omega, hbad, Bool.false_eq_true, hmag, Bool.not_false, dite_true, dite_false]
+    with_reducible refine (hfail _ ?_).2.1 mt2 hmt2 j hj0 hj10; omega
   simp only [Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
   by_cases hmc : mc < 1
   · simp only [hmc, ↓reduceDIte]
@@ -3705,7 +3716,7 @@ theorem witness_vp8x_still_alph_vp8_accepted :
                show ¬ ((2048 : Int) = 0) by omega, show ¬ ((1024 : Int) = 0) by omega,
                decide_true, decide_false, Bool.not_true, Bool.not_false, Bool.false_and,
                Bool.and_false, Bool.false_eq_true, ↓reduceDIte]
-    rfl
+    with_reducible rfl
   have hm_len : 10 ≤ aI64VecLenTyped (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
         (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
           (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
@@ -4072,7 +4083,7 @@ theorem witness_vp8x_anim_anmf_vp8l_accepted :
                show ¬ ((1 : Int) < 1) by omega, show ¬ ((82 : Int) < 82) by omega,
                decide_true, decide_false, Bool.not_true, Bool.not_false, Bool.false_and,
                Bool.false_or, Bool.and_false, Bool.false_eq_true, ↓reduceDIte]
-    rfl
+    with_reducible rfl
   have hm_len : 10 ≤ aI64VecLenTyped (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
         (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
           (webp_checked_put_i64_typed (webp_checked_put_i64_typed (webp_checked_put_i64_typed
