@@ -248,7 +248,7 @@
     "            if ((*env)->ExceptionCheck(env)) return 0;\n"
     "            r = am_sdk_s_img_asset_op(hdr, 8, 0, off, n, 0, ob);\n        }\n"
     "        return (r > 0) ? 1 : 0;\n    }\n"
-    "    if (op == 1 || op == 2 || op == 3) {\n"
+    "    if (op == 1 || op == 2 || op == 3 || op == 6) {\n"
     "        int64_t r = am_sdk_s_img_asset_op(NULL, 0, op, a0, a1, a2, ob);\n"
     "        if (on > 0) write_out(env, out, ob, on);\n        return (jint)r;\n    }\n"
     "    if (data == NULL) return 0;\n"
@@ -267,9 +267,21 @@
     "        (*env)->ReleaseByteArrayElements(env, data, dp, JNI_ABORT);\n    }\n"
     "    if (on > 0) write_out(env, out, ob, on);\n    return (jint)r;\n}\n"))
 
-;; Return part 4 of the generated C11 JNI bridge (float32 compositor/transform planners, Activity viewport op).
+;; Return part 4 of the generated C11 JNI bridge (child frame, float32 compositor/transform, Activity viewport).
 (def- jni-part-4 () -> str
   (cat
+    "\n/* Two int32 values packed (lo, hi) into one leaf word with no signed-shift UB. */\n"
+    "static int64_t pk32(jint lo, jint hi) {\n"
+    "    uint64_t u = (uint64_t)(uint32_t)lo | ((uint64_t)(uint32_t)hi << 32);\n"
+    "    int64_t v;\n    memcpy(&v, &u, sizeof v);\n    return v;\n}\n\n"
+    "/* Pure scalar planner for AlienLayoutViewGroup.setChildFrame: no arrays, no exception-raising calls. */\n"
+    "JNIEXPORT jint JNICALL\n"
+    "Java_com_alien_touch_sdk_TextMeasureCache_childFramePlan(\n"
+    "    JNIEnv *env, jclass cls, jint x, jint y, jint w, jint h, jint lp_x, jint lp_y, jint lp_w, jint lp_h,\n"
+    "    jint meas_w, jint meas_h, jint bounds_w, jint bounds_h, jint flags) {\n"
+    "    (void)env; (void)cls;\n"
+    "    return (jint)am_sdk_s_child_frame_plan(x, y, w, h, pk32(lp_x, lp_y), pk32(lp_w, lp_h),\n"
+    "        pk32(meas_w, meas_h), pk32(bounds_w, bounds_h), flags);\n}\n"
     "\nJNIEXPORT jint JNICALL\n"
     "Java_com_alien_touch_sdk_TextMeasureCache_xformApply(\n"
     "    JNIEnv *env, jclass cls, jfloat tx, jfloat ty, jfloat rot, jfloat sc, jfloat cx, jfloat cy,\n"
