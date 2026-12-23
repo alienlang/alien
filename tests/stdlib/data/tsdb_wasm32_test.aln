@@ -1,0 +1,110 @@
+;;; Dedicated Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton & 2-growth TSDB regression suite.
+(import store.tsdb_bits :as tb)
+(import store.tsdb_gorilla :as tg)
+(import result :as r)
+
+;; Aborts with diagnostic label what when predicate p is false.
+(def- check ((p bool) (what str)) -> bool
+  (if p t (error what)))
+
+;; Builds a 32-bit LCG step for deterministic noisy float64 fixtures.
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; Fills ts/vs of length n with true sig=64 (m3=67>63) noisy float64s and periodic repeated values every zmod samples.
+(def- fill-noisy ((i i64) (n i64) (zmod i64) (st i64) (ts !i64-vec) (vs !f64-vec)) -> (values i64-vec f64-vec)
+  (if (fx>= i n)
+    (values ts vs)
+    (let* ((s1 (lcg-next st))
+           (s2 (lcg-next s1))
+           (raw (u64-and (u64-or (u64-shl (u64 s1) 32) (u64 s2)) (u64-not (u64-shl (u64 1) 61))))
+           (b (cond ((fx= i 0) (u64 0)) ((fx= i 1) (u64-or (u64-shl (u64 1) 63) (u64 1))) (t raw)))
+           (v (if (and (fx> i 2) (fx= (fxmod i zmod) 0)) (f64-vec-ref vs (fx- i 1)) (bits->f64 b))))
+      (fill-noisy (fx+ i 1) n zmod s2 (i64-vec-set ts i (fx+ 1700000000 (fx* i 15))) (f64-vec-set vs i v)))))
+
+;; Fills late-wide-timestamp-delta fixture of length n=2400 forcing >=2 buffer growths (cap0=7280 -> cap1=14560 -> cap2=29120).
+(def- fill-late-grow2 ((i i64) (n i64) (tprev i64) (st i64) (ts !i64-vec) (vs !f64-vec)) -> (values i64-vec f64-vec)
+  (if (fx>= i n)
+    (values ts vs)
+    (let* ((s1 (lcg-next st))
+           (s2 (lcg-next s1))
+           (raw (u64-and (u64-or (u64-shl (u64 s1) 32) (u64 s2)) (u64-not (u64-shl (u64 1) 61))))
+           (ti (cond
+                 ((fx= i 0) 1000000)
+                 ((fx< i 1700) (fx+ tprev 1000))
+                 ((fx= (fxand i 1) 0) (fx+ tprev 5000000000))
+                 (t (fx- tprev 4999999000))))
+           (vi (cond
+                 ((fx< i 1700) 0.0)
+                 ((fx= i 1700) (bits->f64 (u64-or (u64-shl (u64 1) 63) (u64 1))))
+                 (t (bits->f64 raw)))))
+      (fill-late-grow2 (fx+ i 1) n ti s2 (i64-vec-set ts i ti) (f64-vec-set vs i vi)))))
+
+;; Packs f64-vec values into raw little-endian 8-byte string buffer for gorilla-enc-raw-u8.
+(def- pack-vals ((i i64) (n i64) (vs f64-vec) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (pack-vals (fx+ i 1) n vs (strbuf-push-f64! sb (f64-vec-ref vs i)))))
+
+;; Verifies bit-exact timestamp and IEEE-754 float64 parity between decoded and expected vectors.
+(def- check-vecs ((i i64) (n i64) (et i64-vec) (ev f64-vec) (gt i64-vec) (gv f64-vec)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (fx= (i64-vec-ref et i) (i64-vec-ref gt i))
+          (u64= (f64->bits (f64-vec-ref ev i)) (f64->bits (f64-vec-ref gv i))))
+     (check-vecs (fx+ i 1) n et ev gt gv))
+    (t nil)))
+
+;; Verifies both gorilla-enc-vec-u8 and gorilla-enc-raw-u8 wire parity, min-bytes growth threshold, and bit-exact decode.
+(def- check-pair-roundtrip ((ts i64-vec) (vs f64-vec) (n i64) (min-bytes i64) (tag str)) -> bool
+  (let* ((vr (pack-vals 0 n vs (strbuf-new (fxshl n 3))))
+         (cv (tb/gorilla-enc-vec-u8 ts vs n))
+         (cr (tb/gorilla-enc-raw-u8 ts vr n)))
+    (check (equal cv cr) (cat tag ": raw/vec wire parity"))
+    (check (fx>= (len cv) min-bytes) (cat tag ": growth threshold"))
+    (match (tg/gorilla-decode cv (tg/default-limits))
+      ((r/Err e) (error (cat tag ": decode err " e)))
+      ((r/Ok sm)
+       (let ((dt (tg/samples-ts sm)) (dv (tg/samples-vals sm)))
+         (check (and (fx= (i64-vec-len dt) n) (check-vecs 0 n ts vs dt dv))
+                (cat tag ": bit-exact values")))))))
+
+;; Round-trips a true sig=64 held-noisy fixture through both raw and vec encoders.
+(def- check-noisy-roundtrip ((n i64) (zmod i64) (min-bytes i64) (tag str)) -> bool
+  (bind ((ts i64-vec) (vs f64-vec)) (fill-noisy 0 n zmod 12345 (i64-vec-make n 0) (f64-vec-make n 0.0))
+    (check-pair-roundtrip ts vs n min-bytes tag)))
+
+;; Builds a list of k valid 24-byte singleton Gorilla chunks to test O(1) Wasm32 stack depth in gorilla-dec-many.
+(def- build-singletons ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx>= i k)
+    (reverse acc)
+    (let* ((t1 (i64-vec-set (i64-vec-make 1 0) 0 (fx+ 1700000000 (fx* i 10))))
+           (v1 (f64-vec-set (f64-vec-make 1 0.0) 0 (+ 1.5 (f64 i)))))
+      (build-singletons (fx+ i 1) k (cons (tb/gorilla-enc-vec-u8 t1 v1 1) acc)))))
+
+;; Verifies every decoded singleton timestamp and value matches build-singletons.
+(def- check-singletons ((i i64) (k i64) (ts i64-vec) (vs f64-vec)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((and (fx= (i64-vec-ref ts i) (fx+ 1700000000 (fx* i 10)))
+          (u64= (f64->bits (f64-vec-ref vs i)) (f64->bits (+ 1.5 (f64 i)))))
+     (check-singletons (fx+ i 1) k ts vs))
+    (t nil)))
+
+;; Runs all Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton, real >=2-growth, and sig=64 held-noisy checks.
+(def main () -> str
+  (let* ((k 320)
+         (chunks (build-singletons 0 k nil)))
+    (bind ((st i64) (ts i64-vec) (vs f64-vec)) (tb/gorilla-dec-many chunks k)
+      (check (and (fx= st 1) (fx= (i64-vec-len ts) k) (check-singletons 0 k ts vs)) "320 singleton chunks"))
+    (let ((bad (list (cat (car chunks) "X"))))
+      (bind ((st i64) (_ts i64-vec) (_vs f64-vec)) (tb/gorilla-dec-many bad 1)
+        (check (fx= st -3) "singleton trailing-byte -3")))
+    (bind ((ts i64-vec) (vs f64-vec)) (fill-late-grow2 0 2400 1000000 17 (i64-vec-make 2400 0) (f64-vec-make 2400 0.0))
+      (check-pair-roundtrip ts vs 2400 14561 "late-grow2-raw-vec"))
+    (check-noisy-roundtrip 256 2 1000 "held-noisy-zmod2")
+    (check-noisy-roundtrip 256 3 1000 "held-noisy-zmod3")
+    (check-noisy-roundtrip 256 5 1000 "held-noisy-zmod5")
+    (check-noisy-roundtrip 256 10 1000 "held-noisy-zmod10")
+    (check-noisy-roundtrip 256 20 1000 "held-noisy-zmod20")
+    "TSDB_WASM32_OK"))
