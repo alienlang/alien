@@ -17,6 +17,16 @@
 #include "rt_cuda_plan_ops_ptx.h"
 #endif
 
+#define CP_E errcode, errbuf, errsz
+static inline bool rt_cuda_plan_err(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
+    if (errcode) strcpy(errcode, code);
+    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
+    return false;
+}
+#define CP_ERR(c, m) rt_cuda_plan_err(errcode, errbuf, errsz, (c), (m))
+#define CP_CODE(c) rt_cuda_plan_err(errcode, NULL, 0, (c), "")
+#define CP_OOM() CP_CODE("ERR_OOM")
+
 typedef struct {
     CUfunction *fn;
     const char *name;
@@ -27,17 +37,12 @@ __attribute__((unused))
 static bool rt_po_bind_mod(RtState *st, CUmodule mod, CUresult load_r, CUmodule *dst_mod,
                            const RtPoModSym *tab, size_t n, const char *tag,
                            char *errcode, char *errbuf, size_t errsz) {
-    if (load_r != CUDA_SUCCESS || !mod) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(%s) failed: %d", tag, load_r);
-        return false;
-    }
+    if (load_r != CUDA_SUCCESS || !mod)
+        return rt_op_errf(CP_E, "ERR_CUDA", "cuModuleLoadDataEx(%s) failed: %d", tag, load_r);
     for (size_t i = 0; i < n; ++i) {
         if (st->cu.cuModuleGetFunction(tab[i].fn, mod, tab[i].name) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
-            if (errcode) strcpy(errcode, "ERR_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed", tab[i].name);
-            return false;
+            return rt_op_errf(CP_E, "ERR_CUDA", "cuModuleGetFunction(%s) failed", tab[i].name);
         }
     }
     *dst_mod = mod;
@@ -47,36 +52,29 @@ static bool rt_po_bind_mod(RtState *st, CUmodule mod, CUresult load_r, CUmodule 
 __attribute__((unused))
 static bool rt_cuda_ensure_plan_ops_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.plan_ops_mod) return true;
-    if (!st->is_cuda || !st->cu.loaded) {
-        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-        return false;
-    }
+    if (!st->is_cuda || !st->cu.loaded) return CP_ERR("ERR_NO_CUDA", "CUDA not initialized");
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "plan_ops: built without generated PTX overlay");
-    return false;
+    return CP_ERR("ERR_NO_CUDA", "plan_ops: built without generated PTX overlay");
 #else
+    CudaApi *c = &st->cu;
     RtPoModSym tab[9] = {
-        { &st->cu.fn_plan_emb_bag,     "alien_plan_embedding_bag_f32" },
-        { &st->cu.fn_plan_emb_bag_bwd, "alien_plan_embedding_bag_bwd_f32" },
-        { &st->cu.fn_plan_rwad_state,  "alien_plan_rowwise_adagrad_state_f32" },
-        { &st->cu.fn_plan_rwad_param,  "alien_plan_rowwise_adagrad_param_f32" },
-        { &st->cu.fn_plan_j2p,         "alien_plan_jagged_to_padded_f32" },
-        { &st->cu.fn_plan_p2j,         "alien_plan_padded_to_jagged_f32" },
-        { &st->cu.fn_plan_bucketize,   "alien_plan_bucketize_f32_i64" },
-        { &st->cu.fn_plan_argsort,     "alien_plan_argsort_i64_rank" },
-        { &st->cu.fn_plan_unique_cons, "alien_plan_unique_consecutive_i64" }
+        { &c->fn_plan_emb_bag, "alien_plan_embedding_bag_f32" },
+        { &c->fn_plan_emb_bag_bwd, "alien_plan_embedding_bag_bwd_f32" },
+        { &c->fn_plan_rwad_state, "alien_plan_rowwise_adagrad_state_f32" },
+        { &c->fn_plan_rwad_param, "alien_plan_rowwise_adagrad_param_f32" },
+        { &c->fn_plan_j2p, "alien_plan_jagged_to_padded_f32" }, { &c->fn_plan_p2j, "alien_plan_padded_to_jagged_f32" },
+        { &c->fn_plan_bucketize, "alien_plan_bucketize_f32_i64" },
+        { &c->fn_plan_argsort, "alien_plan_argsort_i64_rank" },
+        { &c->fn_plan_unique_cons, "alien_plan_unique_consecutive_i64" }
     };
     memset(st->fn_plan_muon, 0, sizeof(st->fn_plan_muon));
     CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_OPS_PTX, 0, NULL, NULL);
-    return rt_po_bind_mod(st, mod, r, &st->cu.plan_ops_mod, tab, 9, "plan_ops", errcode, errbuf, errsz);
+    CUresult r = c->cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_OPS_PTX, 0, NULL, NULL);
+    return rt_po_bind_mod(st, mod, r, &c->plan_ops_mod, tab, 9, "plan_ops", CP_E);
 #endif
 }
 
-/* CR2-W3 / CR3-W1: built-in PTX 7.0 GPU RecSys plan kernels (TBE, interaction, GEMM epilogue,
- * P2J, HSTU, TOPK_F32, replay batch copy, plus fast TBE/HSTU/TOPK bodies). */
+/* Built-in PTX 7.0 GPU RecSys plan kernels (TBE, interaction, GEMM epilogue, P2J, HSTU, TOPK, bcopy). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     RT_CUDA_PLAN_RECSYS_CORE_PTX
@@ -87,51 +85,31 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
 __attribute__((unused))
 static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.plan_recsys_mod) return true;
-    if (!st->is_cuda || !st->cu.loaded) {
-        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-        return false;
-    }
-    if (st->cu.is_capturing) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "plan_recsys module must load before stream capture");
-        return false;
-    }
+    if (!st->is_cuda || !st->cu.loaded) return CP_ERR("ERR_NO_CUDA", "CUDA not initialized");
+    if (st->cu.is_capturing) return CP_ERR("ERR_CUDA", "plan_recsys module must load before stream capture");
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "plan_recsys: built without generated PTX overlay");
-    return false;
+    return CP_ERR("ERR_NO_CUDA", "plan_recsys: built without generated PTX overlay");
 #else
-    CUfunction topk_fn = NULL, bcopy_fn = NULL;
+    CudaApi *c = &st->cu;
     RtPoModSym tab[17] = {
-        { &st->cu.fn_pr_tbe_fwd, "alien_pr_tbe_fwd" },
-        { &st->cu.fn_pr_tbe_insert, "alien_pr_tbe_insert" },
-        { &st->cu.fn_pr_tbe_assign, "alien_pr_tbe_assign" },
-        { &st->cu.fn_pr_tbe_accum, "alien_pr_tbe_accum" },
-        { &st->cu.fn_pr_tbe_adagrad, "alien_pr_tbe_adagrad" },
-        { &st->cu.fn_pr_tbe_qfwd, "alien_pr_tbe_quant_fwd" },
-        { &st->cu.fn_pr_interact_fwd, "alien_pr_interact_fwd" },
-        { &st->cu.fn_pr_interact_bwd, "alien_pr_interact_bwd" },
-        { &st->cu.fn_pr_interact_fwd_smem, "alien_pr_interact_fwd_smem" },
-        { &st->cu.fn_pr_interact_bwd_smem, "alien_pr_interact_bwd_smem" },
-        { &st->cu.fn_pr_gemm_epi, "alien_pr_gemm_epi" },
-        { &st->cu.fn_pr_p2j, "alien_pr_p2j_bsearch" },
-        { &st->cu.fn_pr_hstu_fwd, "alien_pr_hstu_fwd" },
-        { &st->cu.fn_pr_hstu_dq, "alien_pr_hstu_dq" },
-        { &st->cu.fn_pr_hstu_dkv, "alien_pr_hstu_dkv" },
-        { &topk_fn, "alien_topk_f32_radix" },
-        { &bcopy_fn, "alien_plan_batch_copy" }
+        { &c->fn_pr_tbe_fwd, "alien_pr_tbe_fwd" }, { &c->fn_pr_tbe_insert, "alien_pr_tbe_insert" },
+        { &c->fn_pr_tbe_assign, "alien_pr_tbe_assign" }, { &c->fn_pr_tbe_accum, "alien_pr_tbe_accum" },
+        { &c->fn_pr_tbe_adagrad, "alien_pr_tbe_adagrad" }, { &c->fn_pr_tbe_qfwd, "alien_pr_tbe_quant_fwd" },
+        { &c->fn_pr_interact_fwd, "alien_pr_interact_fwd" }, { &c->fn_pr_interact_bwd, "alien_pr_interact_bwd" },
+        { &c->fn_pr_interact_fwd_smem, "alien_pr_interact_fwd_smem" },
+        { &c->fn_pr_interact_bwd_smem, "alien_pr_interact_bwd_smem" },
+        { &c->fn_pr_gemm_epi, "alien_pr_gemm_epi" }, { &c->fn_pr_p2j, "alien_pr_p2j_bsearch" },
+        { &c->fn_pr_hstu_fwd, "alien_pr_hstu_fwd" }, { &c->fn_pr_hstu_dq, "alien_pr_hstu_dq" },
+        { &c->fn_pr_hstu_dkv, "alien_pr_hstu_dkv" }, { &c->fn_pr_topk, "alien_topk_f32_radix" },
+        { &c->fn_pr_bcopy, "alien_plan_batch_copy" }
     };
     CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_RECSYS_PTX, 0, NULL, NULL);
-    if (!rt_po_bind_mod(st, mod, r, &st->cu.plan_recsys_mod, tab, 17, "plan_recsys", errcode, errbuf, errsz))
-        return false;
-    st->cu.fn_pr_topk = topk_fn;
-    st->cu.fn_pr_bcopy = bcopy_fn;
-    st->cu.bcopy_probe_state = 0;
-    (void)rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, NULL);
-    (void)rt_hstu_fast_bind(st, st->cu.plan_recsys_mod, NULL);
-    (void)rt_topk_fast_bind(st, st->cu.plan_recsys_mod, NULL);
+    CUresult r = c->cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_RECSYS_PTX, 0, NULL, NULL);
+    if (!rt_po_bind_mod(st, mod, r, &c->plan_recsys_mod, tab, 17, "plan_recsys", CP_E)) return false;
+    c->bcopy_probe_state = 0;
+    rt_tbe_fast_bind(st, c->plan_recsys_mod, NULL);
+    rt_hstu_fast_bind(st, c->plan_recsys_mod, NULL);
+    rt_topk_fast_bind(st, c->plan_recsys_mod, NULL);
     return true;
 #endif
 }
@@ -226,7 +204,7 @@ _Static_assert(RT_CUDA_BCOPY_MAX == 128 && RT_CUDA_BCOPY_BIG == 1048576ULL &&
                RT_EPI_NONE == 0 && RT_EPI_RELU == 1 && RT_EPI_SILU == 2 && RT_EPI_GELU_TANH == 4 && RT_EPI_RELU_BWD == 6 &&
                RT_LT_NONE == 1 && RT_LT_RELU == 2 && RT_LT_BIAS == 4 && RT_LT_RELU_BIAS == 6 &&
                RT_LT_GELU == 32 && RT_LT_GELU_BIAS == 36 && RT_LT_DRELU_BGRAD == 152 && RT_LT_BGRADB == 256 &&
-               RT_LT_SILU == 65537 && RT_LT_SILU_BIAS == 65540,
+               RT_LT_BGRADA == 512 && RT_LT_DGELU_BGRAD == 208 && RT_LT_SILU == 65537 && RT_LT_SILU_BIAS == 65540,
                "plan_ops enum/constant ABI pin");
 
 extern int64_t w7_po_plan_emb_bag(const uint8_t *sl, int64_t slen, int64_t v, int64_t b, int64_t d, int64_t mode,
@@ -286,15 +264,6 @@ static inline int64_t rt_po_f32b(float v) {
     return (int64_t)u;
 }
 
-static inline bool rt_cuda_plan_err(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
-    if (errcode) strcpy(errcode, code);
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
-    return false;
-}
-#define CP_E errcode, errbuf, errsz
-#define CP_ERR(c, m) rt_cuda_plan_err(errcode, errbuf, errsz, (c), (m))
-#define CP_OOM() rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "")
-
 /* Stream-ordered fill of a device f32 buffer via cuMemsetD32Async (CUDA-Graph-capturable). */
 static bool rt_cuda_plan_fill_f32(RtState *st, CUdeviceptr dst, int64_t n, float v,
                                   char *errcode, char *errbuf, size_t errsz) {
@@ -312,11 +281,7 @@ static bool rt_pr_launch(RtState *st, CUfunction fn, unsigned int gx, unsigned i
                          const char *what, char *errcode, char *errbuf, size_t errsz) {
     if (gx == 0 || gy == 0 || gz == 0) return true;
     CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, gz, bx, by, 1u, smem, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s launch failed: %d", what, r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_op_errf(CP_E, "ERR_CUDA", "%s launch failed: %d", what, r);
     st->cuda_launches++;
     return true;
 }
@@ -635,21 +600,11 @@ static bool rt_pr_zero_bytes(RtState *st, CUdeviceptr p, size_t nbytes,
 }
 
 static bool rt_pr_tbe_csr_err(const char *op, int64_t code, char *errcode, char *errbuf, size_t errsz) {
-    char msg[160];
-    if (code == -1) {
-        snprintf(msg, sizeof(msg), "stale %s CSR handle", op);
-        return CP_ERR("ERR_STALE_HANDLE", msg);
-    }
-    if (code == -2) {
-        snprintf(msg, sizeof(msg), "%s index/offset tensors must be CUDA i64 or i32", op);
-        return CP_ERR("ERR_INVALID_ARG", msg);
-    }
-    if (code == -3) {
-        snprintf(msg, sizeof(msg), "%s per_sample_weights must be f32 with numel >= indices.numel", op);
-        return CP_ERR("ERR_INVALID_ARG", msg);
-    }
-    snprintf(msg, sizeof(msg), "%s invalid B/T or short table_row_offsets / bag_offsets", op);
-    return CP_ERR("ERR_RANGE", msg);
+    if (code == -1) return rt_op_errf(CP_E, "ERR_STALE_HANDLE", "stale %s CSR handle", op);
+    if (code == -2) return rt_op_errf(CP_E, "ERR_INVALID_ARG", "%s index/offset tensors must be CUDA i64 or i32", op);
+    if (code == -3)
+        return rt_op_errf(CP_E, "ERR_INVALID_ARG", "%s per_sample_weights must be f32 with numel >= indices.numel", op);
+    return rt_op_errf(CP_E, "ERR_RANGE", "%s invalid B/T or short table_row_offsets / bag_offsets", op);
 }
 
 /* CR5-W3: fast TBE dispatch (warp-per-bag forward, sort-based deterministic backward). */
@@ -1015,12 +970,8 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     char bufs_eb[256] = { 0 };
     RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, bufs_eb, sizeof(bufs_eb));
     if (!bufs) return 0;
-    RtLtEntry *hit = NULL, *oldest = &lt->entries[0];
-    for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
-        RtLtEntry *e = &lt->entries[i];
-        if (e->used && rt_lt_key_equal(e->key, key)) { hit = e; break; }
-        if (e->used < oldest->used) oldest = e;
-    }
+    RtLtEntry *oldest = NULL;
+    RtLtEntry *hit = rt_lt_cache_lookup(lt, key, &oldest);
     if (!hit) {
         if (st->cu.is_capturing) return 0;
         char ec[64] = { 0 }, eb[256] = { 0 };
@@ -1031,11 +982,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
                                                ec, eb, sizeof(eb));
         rt_sym_gemm_note_stall(&lt->sym, t0);
         if (!prepared) {
-            if (st->poisoned) {
-                if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", eb);
-                return -1;
-            }
+            if (st->poisoned) { (void)rt_op_errf(CP_E, "ERR_SESSION_POISONED", "%s", eb); return -1; }
             return 0;
         }
         hit = oldest;
@@ -1049,8 +996,7 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
         status = rt_lt_matmul(st, bufs, hit, (const void *)(uintptr_t)b->dev_ptr, a, (void *)(uintptr_t)out->dev_ptr,
                               &hit->algo, hit->workspace_size);
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "GEMM_EPI cublasLtMatmul failed: status=%d", status);
+        (void)rt_op_errf(CP_E, "ERR_CUDA", "GEMM_EPI cublasLtMatmul failed: status=%d", status);
         return -1;
     }
     st->cublas_calls++;
@@ -1074,7 +1020,7 @@ static bool rt_cuda_op_gemm_epi(RtState *st, const char *act_str, const RtSlot *
     if (!st->cublas.loaded) return CP_ERR("ERR_CUDA", "GEMM_EPI on CUDA requires cuBLAS");
     if (!rt_cuda_ensure_plan_recsys_mod(st, CP_E)) return false;
     int slot = rt_alloc_slot_ex(st, DT_F32, (int64_t)po[0], false, out_h, errbuf, errsz);
-    if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    if (slot < 0) return CP_CODE("ALLOC_FAIL");
     if (po[0] == 0) return true;
     RtSlot *out = &st->slots[slot];
     bool k1 = (K == 1);
@@ -1111,64 +1057,48 @@ static inline RtGemmEpiAct rt_pr_lt_epi_act(RtLtEpilogue ep) {
     return RT_EPI_NONE;
 }
 
-/* Device temporaries for POP_LT_GEMM / BMM_EX (plan-owned scratch or pooled slots). */
 typedef struct {
-    RtState *st;        /* owning runtime session */
-    RtCudaScratch *sc;  /* optional plan-owned scratch buffer */
-    bool pooled;        /* true => allocate temporary RtSlots instead of slicing sc */
-    size_t off;         /* current 256B-aligned bump offset inside sc */
-    int n;              /* number of live temporaries in hs[]/views[] */
-    uint64_t hs[4];     /* pooled temporary handles (0 for scratch views) */
-    RtSlot views[4];    /* synthetic slot views backed by sc */
+    RtState *st;
+    RtCudaScratch *sc;
+    bool pooled;
+    size_t off;
+    int n;
+    uint64_t hs[4];
+    RtSlot views[4];
 } RtPrLtTmp;
 
-static size_t rt_pr_lt_tmp_bytes(RtDtype dt, int64_t n) {
-    return ((size_t)n * rt_dtype_size(dt) + 255u) & ~(size_t)255u;
+static bool rt_pr_lt_tmp_add(size_t *acc, RtDtype dt, int64_t n, char *errcode, char *errbuf, size_t errsz) {
+    int64_t b = lt_as_tmp_bytes_checked((int64_t)dt, n);
+    if (b < 0 || (size_t)b > SIZE_MAX - *acc) return CP_ERR("ERR_INVALID_ARG", "LT_GEMM scratch size overflow");
+    *acc += (size_t)b;
+    return true;
 }
 
 static bool rt_pr_lt_tmp_begin(RtPrLtTmp *t, RtState *st, RtCudaScratch *sc, size_t need,
                                char *errcode, char *errbuf, size_t errsz) {
-    memset(t, 0, sizeof(*t));
-    t->st = st;
-    t->sc = sc;
-    t->pooled = !sc || (st->cu.is_capturing && !st->plan_own_capture);
-    if (t->pooled || need == 0) return true;
+    *t = (RtPrLtTmp){ .st = st, .sc = sc, .pooled = !sc || (st->cu.is_capturing && !st->plan_own_capture) };
     bool fresh = false;
-    return rt_cuda_scratch_ensure(st, sc, need, &fresh, CP_E);
+    return (t->pooled || need == 0) ? true : rt_cuda_scratch_ensure(st, sc, need, &fresh, CP_E);
 }
 
 static RtSlot *rt_pr_tmp_get_ctx(RtPrLtTmp *t, RtDtype dt, int64_t n, const char *what,
                                  char *errcode, char *errbuf, size_t errsz) {
-    if (t->n >= 4) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s temporary overflow", what);
-        return NULL;
-    }
+    if (t->n >= 4) { (void)rt_op_errf(CP_E, "ERR_INVALID_ARG", "%s temporary overflow", what); return NULL; }
     if (t->pooled) {
         int s = rt_alloc_slot(t->st, dt, n, &t->hs[t->n], errbuf, errsz);
-        if (s < 0) {
-            rt_cuda_plan_err(errcode, NULL, 0, t->st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "");
-            return NULL;
-        }
-        t->n++;
-        return &t->st->slots[s];
+        if (s < 0) { CP_CODE(t->st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return NULL; }
+        return &t->st->slots[(t->n++, s)];
     }
-    size_t bytes = rt_pr_lt_tmp_bytes(dt, n);
+    size_t bytes = 0;
+    if (!rt_pr_lt_tmp_add(&bytes, dt, n, CP_E)) return NULL;
     if (!t->sc->ptr || bytes > t->sc->bytes || t->off > t->sc->bytes - bytes) {
         if (t->st->cu.is_capturing) rt_cgraph_mark_failed(t->st);
-        if (errcode) strcpy(errcode, "ERR_CAPTURE");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s scratch is cold; run the plan eagerly first", what);
+        (void)rt_op_errf(CP_E, "ERR_CAPTURE", "%s scratch is cold; run the plan eagerly first", what);
         return NULL;
     }
     RtSlot *v = &t->views[t->n++];
-    memset(v, 0, sizeof(*v));
-    v->in_use = true;
-    v->dtype = dt;
-    v->numel = n;
-    v->nbytes = (size_t)n * rt_dtype_size(dt);
-    v->alloc_bytes = bytes;
-    v->is_cuda = true;
-    v->dev_ptr = t->sc->ptr + t->off;
+    *v = (RtSlot){ .in_use = true, .dtype = dt, .numel = n, .nbytes = (size_t)n * rt_dtype_size(dt),
+                   .alloc_bytes = bytes, .is_cuda = true, .dev_ptr = t->sc->ptr + t->off };
     t->off += bytes;
     return v;
 }
@@ -1180,18 +1110,16 @@ static void rt_pr_lt_tmp_end(RtPrLtTmp *t) {
 
 static bool rt_pr_cast_into_ctx(RtState *st, const RtSlot *src, RtSlot *dst, const char *what,
                                 char *errcode, char *errbuf, size_t errsz) {
-    if (src->numel < dst->numel) {
-        if (errcode) strcpy(errcode, "SHAPE_MISMATCH");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s: cast source too small", what);
-        return false;
-    }
+    if (src->numel < dst->numel) return rt_op_errf(CP_E, "SHAPE_MISMATCH", "%s: cast source too small", what);
     int rc = rt_cuda_cast_launch(st, src->dtype, dst->dtype, src->dev_ptr, dst->dev_ptr, (uint64_t)dst->numel, CP_E);
     if (rc == 0) {
+        if (st->cu.is_capturing && !st->cu.half_mod) {
+            rt_cgraph_mark_failed(st);
+            return CP_ERR("ERR_CAPTURE", "cast module not loaded before capture");
+        }
         if (((src->dev_ptr | dst->dev_ptr) & (CUdeviceptr)15) != 0) {
             if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s: unaligned legacy cast", what);
-            return false;
+            return rt_op_errf(CP_E, "ERR_UNSUPPORTED", "%s: unaligned legacy cast", what);
         }
         rc = rt_cuda_half_legacy_launch(st, src->dtype, dst->dtype, src->dev_ptr, dst->dev_ptr, (uint64_t)dst->numel,
                                         CP_E) ? 1 : -1;
@@ -1205,25 +1133,43 @@ typedef struct {
     int tf32;
     RtSlot *a, *b, *bias, *c_in, *aux, *out;
     int64_t M, N, K;
-    bool ta, tb;
+    bool ta, tb, bias_ext;
     RtCudaScratch *sc;
     uint64_t plan[5];
 } RtPrLtReq;
+
+static bool rt_pr_lt_ensure_cast(RtState *st) {
+    if (rt_cuda_cast_enabled() && rt_cuda_cast_ensure(st)) return true;
+    if (!st->cu.is_capturing && !st->cu.half_mod) {
+        char hc[64] = { 0 }, hb[160] = { 0 };
+        (void)rt_cuda_ensure_half_mod(st, hc, hb, sizeof(hb));
+    }
+    return false;
+}
 
 static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char *errbuf, size_t errsz) {
     const char *no_lt = getenv("ALIEN_ML_PLAN_LT_GEMM_NO_LT");
     if (st->cu.is_mock || (no_lt && no_lt[0] && strcmp(no_lt, "0") != 0)) return 0;
     RtDtype dt = q->a->dtype;
     if (q->c_in && q->c_in->dtype != dt) return 0;
-    bool is_bgrad = q->ep == RT_LT_BGRADB || q->ep == RT_LT_DRELU_BGRAD;
-    bool dry_bgrad = is_bgrad && st->plan_warmup_dry;
-    bool cast_bias = q->bias && (q->bias->dtype != dt || dry_bgrad);
+    bool is_bgrad = rt_lt_ep_is_bgrad(q->ep);
+    if ((q->ep == RT_LT_BGRADB || q->ep == RT_LT_BGRADA) && q->bias && q->bias->dtype != dt) return 0;
+    if (is_bgrad && q->bias && q->bias->dtype == dt && (q->bias->dev_ptr & (CUdeviceptr)255) != 0) return 0;
+    bool dry_bgrad = is_bgrad && st->plan_warmup_dry && q->bias_ext;
+    int64_t blen = rt_lt_ep_bias_is_m(q->ep) ? q->M : q->N;
+    bool bias_cast_dt = q->bias && q->bias->dtype != dt;
+    bool cast_bias = q->bias && (bias_cast_dt || dry_bgrad);
     bool cast_out = q->out->dtype != dt;
-    size_t need = (cast_bias ? rt_pr_lt_tmp_bytes(dt, q->N) : 0) +
-                  (cast_out ? rt_pr_lt_tmp_bytes(dt, (int64_t)q->plan[0]) : 0);
+    if ((bias_cast_dt || cast_out) && !rt_pr_lt_ensure_cast(st)) {
+        if ((bias_cast_dt && (q->bias->dev_ptr & (CUdeviceptr)15) != 0) ||
+            (cast_out && (q->out->dev_ptr & (CUdeviceptr)15) != 0) || !st->cu.half_mod) return 0;
+    }
+    size_t need = 0;
+    if ((cast_bias && !rt_pr_lt_tmp_add(&need, dt, blen, CP_E)) ||
+        (cast_out && !rt_pr_lt_tmp_add(&need, dt, (int64_t)q->plan[0], CP_E))) return -1;
     RtPrLtTmp t;
     if (!rt_pr_lt_tmp_begin(&t, st, q->sc, need, CP_E)) return -1;
-    RtSlot *lb = cast_bias ? rt_pr_tmp_get_ctx(&t, dt, q->N, "LT_GEMM", CP_E) : q->bias;
+    RtSlot *lb = cast_bias ? rt_pr_tmp_get_ctx(&t, dt, blen, "LT_GEMM", CP_E) : q->bias;
     RtSlot *d = cast_out ? rt_pr_tmp_get_ctx(&t, dt, (int64_t)q->plan[0], "LT_GEMM", CP_E) : q->out;
     if ((cast_bias && !lb) || !d ||
         (cast_bias && !is_bgrad && !rt_pr_cast_into_ctx(st, q->bias, lb, "LT_GEMM", CP_E))) {
@@ -1246,29 +1192,33 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, char *errcode, char
     }
     rt_pr_lt_tmp_end(&t);
     if (launched || st->poisoned || st->cu.is_capturing) {
-        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : (ec[0] ? ec : "ERR_CUDA"));
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "LT_GEMM: %s", eb);
+        (void)rt_op_errf(CP_E, st->poisoned ? "ERR_SESSION_POISONED" : (ec[0] ? ec : "ERR_CUDA"), "LT_GEMM: %s", eb);
         return -1;
     }
     return 0;
 }
 
 static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, char *errcode, char *errbuf, size_t errsz) {
-    if (q->ep == RT_LT_BGRADB || q->ep == RT_LT_DRELU_BGRAD)
-        return CP_ERR("ERR_UNSUPPORTED", "LT_GEMM bgradb/drelu_bgrad requires cuBLASLt");
+    if (q->ep == RT_LT_DRELU_BGRAD || q->ep == RT_LT_DGELU_BGRAD)
+        return CP_ERR("ERR_UNSUPPORTED", "LT_GEMM drelu_bgrad/dgelu_bgrad requires cuBLASLt");
     RtDtype dt = q->a->dtype, odt = q->out->dtype;
     int64_t mn = (int64_t)q->plan[0];
     uint64_t fl = q->plan[2];
     if ((fl & 32u) != 0)
         return CP_ERR("SHAPE_MISMATCH", "LT_GEMM classic scratch size overflow");
+    bool bg = rt_lt_ep_is_bgrad(q->ep), is_a = rt_lt_ep_bias_is_m(q->ep);
+    bool dry = bg && st->plan_warmup_dry && q->bias_ext;
     bool epi = (fl & 1u) != 0, g_tmp = (fl & 2u) != 0;
-    bool b_tmp = (fl & 8u) != 0, c_tmp = (fl & 16u) != 0;
-    if (epi && !st->cu.fn_pr_gemm_epi) return CP_ERR("ERR_CAPTURE", "LT_GEMM epilogue module is not loaded");
+    bool b_tmp = (fl & 8u) != 0 || dry, c_tmp = (fl & 16u) != 0;
+    int64_t blen = is_a ? q->M : q->N;
+    if ((epi || bg) && !st->cu.fn_pr_gemm_epi) return CP_ERR("ERR_CAPTURE", "LT_GEMM epilogue module is not loaded");
     RtPrLtTmp t;
-    if (!rt_pr_lt_tmp_begin(&t, st, q->sc, (size_t)q->plan[3], CP_E)) return false;
+    size_t need = (size_t)q->plan[3];
+    if (dry && !rt_pr_lt_tmp_add(&need, DT_F32, blen, CP_E)) return false;
+    if (!rt_pr_lt_tmp_begin(&t, st, q->sc, need, CP_E)) return false;
     RtSlot *g = g_tmp ? rt_pr_tmp_get_ctx(&t, dt, mn, "LT_GEMM", CP_E) : q->out;
     RtSlot *w = !epi ? NULL : dt == DT_F32 ? g : odt == DT_F32 ? q->out : rt_pr_tmp_get_ctx(&t, DT_F32, mn, "LT_GEMM", CP_E);
-    RtSlot *bf = b_tmp ? rt_pr_tmp_get_ctx(&t, DT_F32, q->N, "LT_GEMM", CP_E) : q->bias;
+    RtSlot *bf = b_tmp ? rt_pr_tmp_get_ctx(&t, DT_F32, blen, "LT_GEMM", CP_E) : q->bias;
     RtSlot *cf = c_tmp ? rt_pr_tmp_get_ctx(&t, DT_F32, mn, "LT_GEMM", CP_E) : q->c_in;
     bool ok = g && (!epi || w) && (!b_tmp || bf) && (!c_tmp || cf);
     if (ok && !rt_cublas_gemm(st, q->a, q->b, g, q->M, q->N, q->K, q->ta, q->tb, errbuf, errsz)) {
@@ -1276,7 +1226,7 @@ static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, char *errcode
         ok = false;
     }
     if (ok && epi && w != g) ok = rt_pr_cast_into_ctx(st, g, w, "LT_GEMM", CP_E);
-    if (ok && b_tmp) ok = rt_pr_cast_into_ctx(st, q->bias, bf, "LT_GEMM", CP_E);
+    if (ok && b_tmp && !bg) ok = rt_pr_cast_into_ctx(st, q->bias, bf, "LT_GEMM", CP_E);
     if (ok && c_tmp) ok = rt_pr_cast_into_ctx(st, q->c_in, cf, "LT_GEMM", CP_E);
     if (ok && epi) {
         CUdeviceptr pc = w->dev_ptr, pb = bf ? bf->dev_ptr : (CUdeviceptr)0;
@@ -1289,18 +1239,30 @@ static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, char *errcode
     }
     RtSlot *res = epi ? w : g;
     if (ok && res != q->out) ok = rt_pr_cast_into_ctx(st, res, q->out, "LT_GEMM", CP_E);
+    if (ok && bg) {
+        const RtSlot *src = is_a ? q->a : q->b;
+        bool row_sum = is_a ? !q->ta : q->tb;
+        CUdeviceptr pc = src->dev_ptr, pb = bf->dev_ptr, pr = 0;
+        CUdeviceptr pa = dt == DT_F32 ? 0 : dt == DT_BF16 ? 1 : 2;
+        CUdeviceptr pbb = bf->dtype == DT_F32 ? 0 : bf->dtype == DT_BF16 ? 1 : 2;
+        int64_t rm = row_sum ? blen : q->K, rn = row_sum ? q->K : blen;
+        int32_t ai = row_sum ? 7 : 8;
+        void *params[8] = { &pc, &pb, &pr, &rm, &rn, &ai, &pa, &pbb };
+        ok = rt_pr_launch(st, st->cu.fn_pr_gemm_epi, rt_cuda_grid_1d_capped((uint64_t)blen, 256u), 1u, 1u, 256u,
+                          1u, 0u, params, "LT_GEMM bgrad", CP_E);
+    }
     rt_pr_lt_tmp_end(&t);
     return ok;
 }
 
 static bool rt_cuda_op_lt_gemm(RtState *st, RtLtEpilogue ep, int tf32, RtDtype odt, RtSlot *a, RtSlot *b,
                                RtSlot *bias, RtSlot *c_in, RtSlot *aux, bool has_odt, int64_t M, int64_t N,
-                               int64_t K, bool ta, bool tb, int *route, RtCudaScratch *sc, uint64_t *out_h,
-                               char *errcode, char *errbuf, size_t errsz) {
+                               int64_t K, bool ta, bool tb, bool bias_ext, int *route, RtCudaScratch *sc,
+                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!has_odt) odt = a ? a->dtype : DT_F32;
     RtPoSlotMeta ms[5] = { rt_po_meta(a), rt_po_meta(b), rt_po_meta(bias), rt_po_meta(c_in), rt_po_meta(aux) };
     RtPrLtReq q = { .ep = ep, .tf32 = tf32, .a = a, .b = b, .bias = bias, .c_in = c_in, .aux = aux,
-                    .out = NULL, .M = M, .N = N, .K = K, .ta = ta, .tb = tb, .sc = sc };
+                    .out = NULL, .M = M, .N = N, .K = K, .ta = ta, .tb = tb, .bias_ext = bias_ext, .sc = sc };
     int64_t vrc = w7_po_plan_lt_gemm((const uint8_t *)ms, (int64_t)sizeof(ms), (int64_t)ep, (int64_t)odt, M, N, K,
                                      (uint8_t *)q.plan, (int64_t)sizeof(q.plan));
     if (vrc == -1) return CP_ERR("BAD_DTYPE", "LT_GEMM needs matching f32 / bf16 / f16 CUDA A and B");
@@ -1309,17 +1271,30 @@ static bool rt_cuda_op_lt_gemm(RtState *st, RtLtEpilogue ep, int tf32, RtDtype o
     if (vrc == -4) return CP_ERR("SHAPE_MISMATCH", "LT_GEMM drelu_bgrad aux mask mismatch");
     if (!st->cublas.loaded) return CP_ERR("ERR_CUDA", "LT_GEMM on CUDA requires cuBLAS");
     if (!st->cu.is_capturing && !rt_cuda_ensure_plan_recsys_mod(st, CP_E)) return false;
+    bool need_cast = odt != DT_F32 || a->dtype != DT_F32 || (bias && bias->dtype != DT_F32) ||
+                     (c_in && c_in->dtype != DT_F32);
+    bool has_cast = need_cast && rt_pr_lt_ensure_cast(st);
     int slot = rt_alloc_slot(st, odt, (int64_t)q.plan[0], out_h, errbuf, errsz);
-    if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "");
+    if (slot < 0) return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
     q.out = &st->slots[slot];
-    int rc = *route == 2 ? 0 : rt_pr_lt_gemm_lt(st, &q, CP_E);
-    if (rc == 0 && st->cu.is_capturing && *route == 1) {
+    if (rt_lt_ep_is_bgrad(ep) && rt_slots_overlap(q.out, bias)) {
+        rt_free_slot_idx(st, slot); *out_h = 0;
+        return CP_ERR("ERR_INVALID_ARG", "LT_GEMM output aliases bias");
+    }
+    int rtag = ((int)a->dtype & 15) | (((int)odt & 15) << 4) | (((bias ? (int)bias->dtype : 15) & 15) << 8) |
+               (((c_in ? (int)c_in->dtype : 15) & 15) << 12) | ((bias && !(bias->dev_ptr & 255u)) << 16) |
+               ((bias && !(bias->dev_ptr & 15u)) << 17) | ((!(q.out->dev_ptr & 15u)) << 18) |
+               ((has_cast ? 1 : 0) << 19) | ((st->cu.half_mod ? 1 : 0) << 20) |
+               ((!(a->dev_ptr & 255u) && !(b->dev_ptr & 255u) && (!c_in || !(c_in->dev_ptr & 255u))) << 21);
+    int memo = *route, mr = (memo && (memo >> 2) == rtag) ? (memo & 3) : 0;
+    int rc = mr == 2 ? 0 : rt_pr_lt_gemm_lt(st, &q, CP_E);
+    if (rc == 0 && st->cu.is_capturing && (memo & 3) == 1) {
         CP_ERR("ERR_CAPTURE", "LT_GEMM cuBLASLt route changed inside capture");
         rc = -1;
     }
     if (rc == 0) rc = rt_pr_lt_gemm_classic(st, &q, CP_E) ? 2 : -1;
     if (rc < 0) { rt_free_slot_idx(st, slot); *out_h = 0; return false; }
-    if (!st->cu.is_capturing) *route = rc;
+    if (!st->cu.is_capturing) *route = (rtag << 2) | (rc & 3);
     return true;
 }
 
@@ -1347,7 +1322,7 @@ static bool rt_cuda_op_bmm_ex(RtState *st, RtSlot *a, RtSlot *b,
     int out_slot = rt_alloc_slot_ex(st, out_dt, bmn, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        return rt_cuda_plan_err(errcode, NULL, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "");
+        return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
     }
     RtSlot *out = &st->slots[out_slot];
     if (bmn == 0) return true;
@@ -1360,14 +1335,14 @@ static bool rt_cuda_op_bmm_ex(RtState *st, RtSlot *a, RtSlot *b,
     if (zero_out) {
         if (!rt_cublas_zero_slot(st, out, out->nbytes, errbuf, errsz)) {
             rt_free_slot_idx(st, out_slot); *out_h = 0;
-            return rt_cuda_plan_err(errcode, NULL, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "");
+            return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
         }
         return true;
     }
     if (!need_f32_ab && !need_f32_out) {
         if (!rt_cublas_bmm_ex_raw(st, a, b, out, B, M, N, K, ta, tb, alpha, errbuf, errsz)) {
             rt_free_slot_idx(st, out_slot); *out_h = 0;
-            return rt_cuda_plan_err(errcode, NULL, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "");
+            return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
         }
         return true;
     }
@@ -1477,7 +1452,7 @@ static bool rt_cuda_op_hstu_fwd(RtState *st, const RtSlot *Q, const RtSlot *K, c
                           &g, CP_E)) return false;
     if (!rt_cuda_ensure_plan_recsys_mod(st, CP_E)) return false;
     int slot = rt_alloc_slot_ex(st, Q->dtype, g.n_qkv, false, out_h, errbuf, errsz);
-    if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    if (slot < 0) return CP_CODE("ALLOC_FAIL");
     if (g.n_qkv == 0) return true;
     RtSlot *out = &st->slots[slot];
     RtHstuFastArgs fa = { NULL, Q, K, V, offs, bias, &g, B, total_L, H, D, max_S, scale, norm_mode, causal };
@@ -1516,7 +1491,7 @@ static bool rt_cuda_op_hstu_bwd(RtState *st, const RtSlot *dO, const RtSlot *Q, 
     int fr = total > 0 ? rt_hstu_fast_bwd(st, &fa, total, out_h, CP_E) : 0;
     if (fr != 0) return fr > 0;
     int slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
-    if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    if (slot < 0) return CP_CODE("ALLOC_FAIL");
     if (total == 0) return true;
     if (!rt_pr_hstu_launch_ref(st, &fa, &st->slots[slot], three, (int32_t)bp[2], (unsigned int)bp[3], true, CP_E)) {
         rt_free_slot_idx(st, slot);
@@ -1578,7 +1553,7 @@ static bool rt_op_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, i
     uint64_t *heaps = (uint64_t *)malloc(hbytes);
     if (!heaps) return CP_ERR("ALLOC_FAIL", "TOPK_F32 scratch OOM");
     int slot = rt_alloc_slot_ex(st, DT_F32, B * K, false, out_h, errbuf, errsz);
-    if (slot < 0) { free(heaps); return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", ""); }
+    if (slot < 0) { free(heaps); return CP_CODE("ALLOC_FAIL"); }
     if (B * K > 0) {
         RtTopkTask t = { (const float *)x->host_ptr, (float *)st->slots[slot].host_ptr,
                          (int64_t *)idx->host_ptr, heaps, B, N, K };

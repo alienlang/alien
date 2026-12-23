@@ -117,7 +117,7 @@
            0))
         (t 0))))
 
-  ;; Matches alien_vec_* (26..30) and alien_cr9_cast_* (31..36) kernels.
+  ;; Matches alien_vec_* (26..30), alien_cr9_cast_* (31..36), and legacy half_ops casts (38..43).
   (def- match-vec-cast-kernel ((p int)) -> i64 !ffi
     (let ((c6 (ffi-read-u8 p 6)))
       (cond
@@ -136,25 +136,25 @@
          (if (and (c4= p 6 99 114 57 95) (c4= p 10 99 97 115 116) (cb= p 14 95))
            (cond
              ((c4= p 15 102 51 50 95)
-              (cond
-                ((cz4 p 19 98 102 49 54) 31)
-                ((cz3 p 19 102 49 54) 32)
-                (t 0)))
+              (cond ((cz4 p 19 98 102 49 54) 31) ((cz3 p 19 102 49 54) 32) (t 0)))
              ((and (c4= p 15 98 102 49 54) (cb= p 19 95))
-              (cond
-                ((cz3 p 20 102 51 50) 33)
-                ((cz3 p 20 102 49 54) 35)
-                (t 0)))
+              (cond ((cz3 p 20 102 51 50) 33) ((cz3 p 20 102 49 54) 35) (t 0)))
              ((c4= p 15 102 49 54 95)
-              (cond
-                ((cz3 p 19 102 51 50) 34)
-                ((cz4 p 19 98 102 49 54) 36)
-                (t 0)))
+              (cond ((cz3 p 19 102 51 50) 34) ((cz4 p 19 98 102 49 54) 36) (t 0)))
              (t 0))
            0))
+        ((fx= c6 102)
+         (cond
+           ((and (c4= p 6 102 51 50 95) (cb= p 10 116) (cb= p 11 111) (cb= p 12 95))
+            (cond ((cz4 p 13 98 102 49 54) 38) ((cz3 p 13 102 49 54) 39) (t 0)))
+           ((and (c4= p 6 102 49 54 95) (cb= p 10 116) (cb= p 11 111) (cb= p 12 95))
+            (cond ((cz3 p 13 102 51 50) 41) ((cz4 p 13 98 102 49 54) 43) (t 0)))
+           (t 0)))
+        ((and (fx= c6 98) (c4= p 6 98 102 49 54) (c4= p 10 95 116 111 95))
+         (cond ((cz3 p 14 102 51 50) 40) ((cz3 p 14 102 49 54) 42) (t 0)))
         (t 0))))
 
-  ;; Classifies a NUL-terminated kernel name into ID 1..36, or 0 for unknown kernels.
+  ;; Classifies a NUL-terminated kernel name into ID 1..43, or 0 for unknown kernels.
   (def kernel-id ((p int)) -> i64 !ffi
     (if (or (u64= p 0) (not (c4= p 0 97 108 105 101)) (not (cb= p 4 110)) (not (cb= p 5 95)))
       0
@@ -167,7 +167,7 @@
              (t 0)))
           ((fx= c6 102)
            (if (and (c4= p 6 102 112 56 95) (c4= p 10 113 103 101 109) (cb= p 14 109) (cb= p 15 0))
-             12 0))
+             12 (match-vec-cast-kernel p)))
           ((fx= c6 116)
            (if (and (c4= p 6 116 111 112 107) (c4= p 10 95 102 51 50)
                     (c4= p 14 95 114 97 100) (cz2 p 18 105 120))
@@ -204,6 +204,7 @@
       ((fx= kid 25) (fxor (fxshl 6 24) 7))
       ((and (fx>= kid 26) (fx<= kid 36)) (fxor (fxshl 4 24) 15))
       ((fx= kid 37) (fxor (fxshl 15 24) 255))
+      ((and (fx>= kid 38) (fx<= kid 43)) (fxor (fxshl 3 24) 7))
       (t 0)))
 
   ;; Populates out_sizes[0..min(n,max_sizes)-1] with parameter byte widths (4 or 8) for kernel name.

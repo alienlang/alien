@@ -957,12 +957,20 @@
             (set! i (+ i 1)))
           (return 1))))
 
+    ;; 1 for LT_GEMM epilogues that write the bias operand (lt_as_ep_info bit 21 is_bgrad: bgradb 256, bgrada 512,
+    ;; drelu_bgrad 152, dgelu_bgrad 208), else 0.
+    (def- w6e_ep_bgrad ((ep i64)) -> i64
+      (return (if (or (= ep 256) (= ep 512) (= ep 152) (= ep 208)) 1 0)))
+
     ;; Chunked zero-alloc collector of resident REF_HANDLE slot indices mutated in place by non-multi ops.
     ;; wr_io (>= 48 B): [0]=start_op(i64 in/out), [8]=n_written(i64 out), [16..]=int32 slot_idx[] (cap >= 8).
-    ;; Returns 1 when all ops scanned, 2 when more ops remain (caller flushes batch and resumes), -1 on error.
+    ;; Returns 1 when all ops scanned, 2 when more ops remain (caller flushes batch and resumes), -1 on error
+    ;; (including NULL-base slices; ops may be (NULL, 0) for an empty plan).
     (def w6e_pl_collect_wr_slots ((ops (slice u8)) (st_slots (slice u8)) (wr_io (slice u8 mut))) -> i64
       (let ((on i64 (len ops)) (sn i64 (len st_slots)) (wn_b i64 (len wr_io)))
-        (if (or (< on 0) (> on 9043968) (< sn 7340032) (< wn_b 48)) (return -1))
+        (if (or (< on 0) (> on 9043968) (< sn 7340032) (< wn_b 48) (and (slice-null? ops) (!= on 0))
+                (slice-null? st_slots) (slice-null? wr_io))
+          (return -1))
         (let ((n_ops i64 0) (rem i64 on) (sh i64 (if (>= on 552) (- (clz 552) (clz on)) -1)))
           (if (u>= on 552)
             (while (>= sh 0)
@@ -980,7 +988,7 @@
                                    (if (or (= k 45) (= k 48)) 2
                                      (if (= k 46) 13
                                        (if (= k 47) 5 0)))))))
-                (if (and (= k 43) (or (= (load-u64 ops (+ oo 232)) 256) (= (load-u64 ops (+ oo 232)) 152)))
+                (if (and (= k 43) (!= (call-leaf w6e_ep_bgrad (load-u64 ops (+ oo 232))) 0))
                   (set! mask (bit-or mask 4)))
                 (if (!= mask 0)
                   (let ((r i64 0))
@@ -1081,8 +1089,10 @@
 
     ;; Returns 1 iff single RtPlanOp (552 B) mutates an external (non-register) tensor.
     ;; am_meta: for multi-op with adamw_multi!=NULL, pass (k | (is_gnorm<<16) | (zg<<17) | (state_kind<<20)),
-    ;;   and am_refs holds am->refs[0..nrefs); for non-multi op, am_meta = 0.
+    ;;   and am_refs holds am->refs[0..nrefs); for non-multi op, am_meta = 0. A NULL-base slice with a non-zero
+    ;;   length fails closed (1).
     (def w6e_op_mutates_ext ((op (slice u8)) (am_refs (slice u8)) (am_meta i64)) -> i64
+      (if (or (and (slice-null? op) (!= (len op) 0)) (and (slice-null? am_refs) (!= (len am_refs) 0))) (return 1))
       (if (or (< (len op) 552) (< (len am_refs) 0)) (return 0))
       (let ((k i64 (load-u32 op 0)))
         (if (and (or (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56) (= k 57)) (!= (load-u64 op 544) 0))
@@ -1123,7 +1133,7 @@
                             (if (or (= k 45) (= k 48)) 2
                               (if (= k 46) 13
                                 (if (= k 47) 5 0)))))))
-          (if (and (= k 43) (or (= (load-u64 op 232) 256) (= (load-u64 op 232) 152))) (set! mask (bit-or mask 4)))
+          (if (and (= k 43) (!= (call-leaf w6e_ep_bgrad (load-u64 op 232)) 0)) (set! mask (bit-or mask 4)))
           (let ((r i64 0))
             (while (< r 8)
               (if (and (!= (bit-and mask (shl 1 r)) 0) (!= (at op (+ 32 (shl r 4))) 1)) (return 1))
