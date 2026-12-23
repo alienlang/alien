@@ -580,104 +580,141 @@
   ;; Unpacks high signed i16 from packed i32 word via arithmetic shift.
   (defmacro unpack-hi16 (w) `(fxshr ,w 16))
 
-  ;; Pass 1: top-to-bottom sweep filling packed N (slot 0 lo), W (slot 1 lo), and E (slot 1 hi) (4*pn i32s).
-  (def- jpsp-pass-nwe ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (rev bool) (out !i32-vec)) -> !i32-vec
+  ;; Pass 1a row helper (6 GP params, out at param 0 -> __pwf + Loop-BCE): sweeps p in [p..end) left-to-right filling N & W with register-carried vw!
+  (def- jpsp-row-nw ((out !i32-vec) (pad u8-vec) (p i64) (end i64) (s i64) (vw i64)) -> !i32-vec
     (cond
-      ((fx> y h) out)
-      ((and (not rev) (fx> x w)) (jpsp-pass-nwe pad w h s y w t out))
-      ((and rev (fx< x 1)) (jpsp-pass-nwe pad w h s (fx+ y 1) 1 nil out))
-      ((not rev)
-       (let ((p (fx+ (fx* y s) x)))
-         (if (not (fx= (u8-vec-ref pad p) 0))
-           (jpsp-pass-nwe pad w h s y (fx+ x 1) nil out)
-           (let* ((o (fxshl p 2))
-                  (vn (if (not (fx= (u8-vec-ref pad (fx- p s)) 0)) 0
-                        (let ((q (fx- p s)))
-                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
-                                  (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
-                            1 (let ((d (unpack-lo16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
-                  (vw (if (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) 0
-                        (let ((q (fx- p 1)))
-                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
-                                  (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
-                            1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ (fxshl q 2) 1))))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))))
-             (jpsp-pass-nwe pad w h s y (fx+ x 1) nil
-               (i32-vec-set (i32-vec-set out o (fxand vn 65535)) (fx+ o 1) (fxand vw 65535)))))))
+      ((fx>= p end) out)
+      ((not (fx= (u8-vec-ref pad p) 0))
+       (jpsp-row-nw out pad (fx+ p 1) end s 0))
       (t
-       (let ((p (fx+ (fx* y s) x)))
-         (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)))
-           (jpsp-pass-nwe pad w h s y (fx- x 1) t out)
-           (let* ((q (fx+ p 1))
-                  (ve (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
-                              (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
-                        1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ (fxshl q 2) 1))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                  (o1 (fx+ (fxshl p 2) 1))
-                  (lo (i32-vec-ref out o1)))
-             (jpsp-pass-nwe pad w h s y (fx- x 1) t (i32-vec-set out o1 (pack-i16-pair lo ve)))))))))
+       (let* ((o (fxshl p 2))
+              (q (fx- p s))
+              (bn (u8-vec-ref pad q))
+              (bw (u8-vec-ref pad (fx- p 1)))
+              (vn
+                (cond
+                  ((not (fx= bn 0)) 0)
+                  ((or (and (not (fx= bw 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                       (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
+                   1)
+                  (t
+                   (let ((d (unpack-lo16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))
+              (vw1
+                (cond
+                  ((not (fx= bw 0)) 0)
+                  ((or (and (not (fx= bn 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                       (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx- (fx+ p s) 1)) 0)))
+                   1)
+                  ((fx> vw 0) (fx+ vw 1))
+                  (t (fx- vw 1)))))
+         (jpsp-row-nw (i32-vec-set (i32-vec-set out o (fxand vn 65535)) (fx+ o 1) (fxand vw1 65535))
+           pad (fx+ p 1) end s vw1)))))
 
-  ;; Pass 2: bottom-to-top sweep filling S (slot 0 hi), SW (slot 3 lo), and SE (slot 3 hi).
-  (def- jpsp-pass-s-dn ((pad u8-vec) (w i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
+  ;; Pass 1b row helper (6 GP params, out at param 0 -> __pwf + Loop-BCE): sweeps p down from p to lo filling E with register-carried ve!
+  (def- jpsp-row-e ((out !i32-vec) (pad u8-vec) (p i64) (lo i64) (s i64) (ve i64)) -> !i32-vec
     (cond
-      ((fx< y 1) out)
-      ((fx> x w) (jpsp-pass-s-dn pad w s (fx- y 1) 1 out))
+      ((fx< p lo) out)
+      ((or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)))
+       (jpsp-row-e out pad (fx- p 1) lo s 0))
       (t
-       (let ((p (fx+ (fx* y s) x)))
-         (if (not (fx= (u8-vec-ref pad p) 0))
-           (jpsp-pass-s-dn pad w s y (fx+ x 1) out)
-           (let* ((o (fxshl p 2)) (sok (fx= (u8-vec-ref pad (fx+ p s)) 0))
-                  (vs (if (not sok) 0
-                        (let ((q (fx+ p s)))
-                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
-                                  (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
-                            1 (let ((d (unpack-hi16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
-                  (vsw (if (and sok (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx+ p s) 1)) 0))
-                         (let ((qo (fxshl (fx- (fx+ p s) 1) 2)))
-                           (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
-                                   (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
-                             1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                         0))
-                  (vse (if (and sok (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx+ p s) 1)) 0))
-                         (let ((qo (fxshl (fx+ (fx+ p s) 1) 2)))
-                           (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
-                                   (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
-                             1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                         0))
-                  (old0 (i32-vec-ref out o)))
-             (jpsp-pass-s-dn pad w s y (fx+ x 1)
-               (i32-vec-set (i32-vec-set out o (pack-i16-pair old0 vs)) (fx+ o 3) (pack-i16-pair vsw vse)))))))))
+       (let* ((q (fx+ p 1))
+              (ve1
+                (cond
+                  ((or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
+                       (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
+                   1)
+                  ((fx> ve 0) (fx+ ve 1))
+                  (t (fx- ve 1))))
+              (o1 (fx+ (fxshl p 2) 1))
+              (lo16 (i32-vec-ref out o1)))
+         (jpsp-row-e (i32-vec-set out o1 (pack-i16-pair lo16 ve1)) pad (fx- p 1) lo s ve1)))))
 
-  ;; Pass 3: top-to-bottom sweep filling NW (slot 2 lo) and NE (slot 2 hi) in one packed i32 store.
-  (def- jpsp-pass-diag-up ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
+  ;; Pass 1 outer row driver: top-to-bottom sweep filling packed N (slot 0 lo), W (slot 1 lo), and E (slot 1 hi).
+  (def- jpsp-pass-nwe ((out !i32-vec) (pad u8-vec) (w i64) (h i64) (s i64) (y i64) (base i64)) -> !i32-vec
+    (if (fx> y h) out
+      (let* ((lo (fx+ base 1)) (end (fx+ lo w))
+             ((o1 !i32-vec) (jpsp-row-nw out pad lo end s 0))
+             ((o2 !i32-vec) (jpsp-row-e o1 pad (fx- end 1) lo s 0)))
+        (jpsp-pass-nwe o2 pad w h s (fx+ y 1) (fx+ base s)))))
+
+  ;; Pass 2 row helper (5 GP params, out at param 0 -> __pwf + Loop-BCE): sweeps p in [p..end) filling S, SW, and SE.
+  (def- jpsp-row-sdn ((out !i32-vec) (pad u8-vec) (p i64) (end i64) (s i64)) -> !i32-vec
     (cond
-      ((fx> y h) out)
-      ((fx> x w) (jpsp-pass-diag-up pad w h s (fx+ y 1) 1 out))
+      ((fx>= p end) out)
+      ((not (fx= (u8-vec-ref pad p) 0))
+       (jpsp-row-sdn out pad (fx+ p 1) end s))
       (t
-       (let ((p (fx+ (fx* y s) x)))
-         (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx- p s)) 0)))
-           (jpsp-pass-diag-up pad w h s y (fx+ x 1) out)
-           (let* ((o (fxshl p 2))
-                  (vnw (if (and (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx- p s) 1)) 0))
-                         (let ((qo (fxshl (fx- (fx- p s) 1) 2)))
-                           (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
-                                   (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
-                             1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                         0))
-                  (vne (if (and (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx- p s) 1)) 0))
-                         (let ((qo (fxshl (fx+ (fx- p s) 1) 2)))
-                           (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
-                                   (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
-                             1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                         0)))
-             (jpsp-pass-diag-up pad w h s y (fx+ x 1)
-               (i32-vec-set out (fx+ o 2) (pack-i16-pair vnw vne)))))))))
+       (let* ((o (fxshl p 2))
+              (q (fx+ p s))
+              (sok (fx= (u8-vec-ref pad q) 0))
+              (bw (u8-vec-ref pad (fx- p 1)))
+              (be (u8-vec-ref pad (fx+ p 1)))
+              (vs
+                (cond
+                  ((not sok) 0)
+                  ((or (and (not (fx= bw 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                       (and (not (fx= be 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
+                   1)
+                  (t
+                   (let ((d (unpack-hi16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))
+              (vsw (if (and sok (fx= bw 0) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                     (let ((qo (fxshl (fx- q 1) 2)))
+                       (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
+                               (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
+                         1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                     0))
+              (vse (if (and sok (fx= be 0) (fx= (u8-vec-ref pad (fx+ q 1)) 0))
+                     (let ((qo (fxshl (fx+ q 1) 2)))
+                       (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
+                               (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
+                         1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                     0))
+              (old0 (i32-vec-ref out o)))
+         (jpsp-row-sdn (i32-vec-set (i32-vec-set out o (pack-i16-pair old0 vs)) (fx+ o 3) (pack-i16-pair vsw vse))
+           pad (fx+ p 1) end s)))))
+
+  ;; Pass 2 outer row driver: bottom-to-top sweep filling S (slot 0 hi), SW (slot 3 lo), and SE (slot 3 hi).
+  (def- jpsp-pass-s-dn ((out !i32-vec) (pad u8-vec) (w i64) (s i64) (y i64) (base i64)) -> !i32-vec
+    (if (fx< y 1) out
+      (let ((lo (fx+ base 1)))
+        (jpsp-pass-s-dn (jpsp-row-sdn out pad lo (fx+ lo w) s) pad w s (fx- y 1) (fx- base s)))))
+
+  ;; Pass 3 row helper (5 GP params, out at param 0 -> __pwf + Loop-BCE): sweeps p in [p..end) filling NW and NE.
+  (def- jpsp-row-dup ((out !i32-vec) (pad u8-vec) (p i64) (end i64) (s i64)) -> !i32-vec
+    (if (fx>= p end) out
+      (let ((q (fx- p s)))
+        (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad q) 0)))
+          (jpsp-row-dup out pad (fx+ p 1) end s)
+          (let* ((o (fxshl p 2))
+                 (vnw (if (and (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                        (let ((qo (fxshl (fx- q 1) 2)))
+                          (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                  (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
+                            1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                        0))
+                 (vne (if (and (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ q 1)) 0))
+                        (let ((qo (fxshl (fx+ q 1) 2)))
+                          (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                  (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
+                            1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                        0)))
+            (jpsp-row-dup (i32-vec-set out (fx+ o 2) (pack-i16-pair vnw vne)) pad (fx+ p 1) end s))))))
+
+  ;; Pass 3 outer row driver: top-to-bottom sweep filling NW (slot 2 lo) and NE (slot 2 hi) in one packed i32 store.
+  (def- jpsp-pass-diag-up ((out !i32-vec) (pad u8-vec) (w i64) (h i64) (s i64) (y i64) (base i64)) -> !i32-vec
+    (if (fx> y h) out
+      (let ((lo (fx+ base 1)))
+        (jpsp-pass-diag-up (jpsp-row-dup out pad lo (fx+ lo w) s) pad w h s (fx+ y 1) (fx+ base s)))))
 
   ;; Builds 16B/cell packed i16-pair strict JPS+ jump table (4*pn i32s = 4.2MB for 512x512), or empty if grid > 32766.
   (def build-jps-plus ((pad u8-vec) (w i64) (h i64) (s i64)) -> i32-vec
     (let ((tot (fxshl (len pad) 2)))
       (if (or (fx> w 32766) (fx> h 32766) (fx> tot 33554432)) (i32-vec-make 0 0)
-        (jpsp-pass-diag-up pad w h s 1 1
-          (jpsp-pass-s-dn pad w s h 1
-            (jpsp-pass-nwe pad w h s 1 1 nil (i32-vec-make tot 0)))))))
+        (jpsp-pass-diag-up
+          (jpsp-pass-s-dn
+            (jpsp-pass-nwe (i32-vec-make tot 0) pad w h s 1 s)
+            pad w s h (fx* h s))
+          pad w h s 1 s))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fast Unidirectional Bucket-Draining Dial & 4-Landmark ALT Builder
