@@ -375,14 +375,24 @@
   ;; Frame & Packet Encoding (CELT, SILK, Hybrid)
   ;; ===========================================================================
 
-  ;; True when every float sample in `pcm[i..n)` is finite (not NaN or +/-Inf).
+  ;; True when every float sample in `pcm[i..n)` is finite (4x-unrolled sum check: finite sum of 4 guarantees all 4 finite; zero extra Wasm32 runtime pull-in).
   (def- pcm-all-finite-p ((pcm f64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((v (f64-vec-ref pcm i)))
-        (if (and (f64= v v) (f64= (f64- v v) 0.0))
-          (pcm-all-finite-p pcm (fx+ i 1) n)
-          nil))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((s (f64+ (f64+ (f64-vec-ref pcm i) (f64-vec-ref pcm (fx+ i 1)))
+                      (f64+ (f64-vec-ref pcm (fx+ i 2)) (f64-vec-ref pcm (fx+ i 3))))))
+         (if (f64= (f64- s s) 0.0)
+           (pcm-all-finite-p pcm (fx+ i 4) n)
+           (let ((v0 (f64-vec-ref pcm i)) (v1 (f64-vec-ref pcm (fx+ i 1)))
+                 (v2 (f64-vec-ref pcm (fx+ i 2))) (v3 (f64-vec-ref pcm (fx+ i 3))))
+             (if (and (f64= (f64- v0 v0) 0.0) (f64= (f64- v1 v1) 0.0)
+                      (f64= (f64- v2 v2) 0.0) (f64= (f64- v3 v3) 0.0))
+               (pcm-all-finite-p pcm (fx+ i 4) n)
+               nil)))))
+      ((fx>= i n) t)
+      (t
+       (let ((v (f64-vec-ref pcm i)))
+         (if (f64= (f64- v v) 0.0) (pcm-all-finite-p pcm (fx+ i 1) n) nil)))))
 
   ;; Map 48 kHz frame sample count (`120, 240, 480, 960`) to half-ms duration (`5, 10, 20, 40`).
   (def- samples-to-half-ms ((nsam i64)) -> i64

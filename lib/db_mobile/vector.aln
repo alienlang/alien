@@ -279,14 +279,28 @@
                    (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
             (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0))))))))))
 
-  ;; Validate an already-canonical `f32-vec` (length == dim, finite, |x| <= 2^30, no -0.0, unit norm if cosine).
+  ;; Validate an already-canonical `f32-vec` (4x-unrolled, zero cross-module calls, exact left-to-right `n2` accumulation).
+  ;; Note: binary32 ULP at 2^30 is 128, so `(-2^30 - 1 < x < 2^30 + 1)` rejects NaN, +-Inf, and |x| > 2^30 exactly.
   (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
-    (if (fx>= i dim)
-      (res/Ok n2)
-      (let ((x (f32-vec-ref fv i)))
-        (if (or (not (vsv/f64-finite-p x)) (vsv/neg-zero-p x) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
-          (res/Err (VecBadLane))
-          (check-canon-f32-loop fv (fx+ i 1) dim (f64+ n2 (f64* x x)))))))
+    (cond
+      ((fx<= (fx+ i 4) dim)
+       (let ((x0 (f32-vec-ref fv i)) (x1 (f32-vec-ref fv (fx+ i 1)))
+             (x2 (f32-vec-ref fv (fx+ i 2))) (x3 (f32-vec-ref fv (fx+ i 3))))
+         (if (or (not (and (f64> x0 -1073741825.0) (f64< x0 1073741825.0))) (and (f64= x0 0.0) (f64< (f64/ 1.0 x0) 0.0))
+                 (not (and (f64> x1 -1073741825.0) (f64< x1 1073741825.0))) (and (f64= x1 0.0) (f64< (f64/ 1.0 x1) 0.0))
+                 (not (and (f64> x2 -1073741825.0) (f64< x2 1073741825.0))) (and (f64= x2 0.0) (f64< (f64/ 1.0 x2) 0.0))
+                 (not (and (f64> x3 -1073741825.0) (f64< x3 1073741825.0))) (and (f64= x3 0.0) (f64< (f64/ 1.0 x3) 0.0)))
+           (res/Err (VecBadLane))
+           (let* ((a0 (f64+ n2 (f64* x0 x0)))
+                  (a1 (f64+ a0 (f64* x1 x1)))
+                  (a2 (f64+ a1 (f64* x2 x2))))
+             (check-canon-f32-loop fv (fx+ i 4) dim (f64+ a2 (f64* x3 x3)))))))
+      ((fx>= i dim) (res/Ok n2))
+      (t
+       (let ((x (f32-vec-ref fv i)))
+         (if (or (not (and (f64> x -1073741825.0) (f64< x 1073741825.0))) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+           (res/Err (VecBadLane))
+           (check-canon-f32-loop fv (fx+ i 1) dim (f64+ n2 (f64* x x))))))))
 
   ;; True iff f64 squared norm `n2` matches binary32 unit-vector rounding for `dim` (exact 1.0 when dim == 1,
   ;; within 1e-6 of 1.0 when dim >= 2; rejects impossible canonical cosine states without re-normalizing).
