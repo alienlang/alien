@@ -97,13 +97,12 @@ public final class AlienJniBridge {
             this.viewEpoch = meta[META_VIEW_EPOCH];
             this.payload = payload;
 
-            int consumedCount = receiptCount(meta, META_CONSUMED_COUNT);
-            int textRevCount = receiptCount(meta, META_TEXT_REV_COUNT);
-            int scrollAckCount = receiptCount(meta, META_SCROLL_ACK_COUNT);
-            if (consumedCount + textRevCount + scrollAckCount > AmProtocol.AM_MAX_EVENTS_PER_BATCH
-                    || (receipts != null && consumedCount * 2 + textRevCount * 2 + scrollAckCount * 3 > receipts.length)) {
-                throw new IllegalArgumentException("Invalid receipt counts or truncated receipt buffer");
-            }
+            /* am_and_s_rcpt: snapshot counts once (no TOCTOU), validate [0, 1,024], sum <= 1,024 & buffer length. */
+            long c0 = meta[META_CONSUMED_COUNT], c1 = meta[META_TEXT_REV_COUNT], c2 = meta[META_SCROLL_ACK_COUNT];
+            long rc = leaf(LEAF_RCPT, c0, c1, c2, (receipts != null) ? receipts.length : -1L, 0L, 0L, 0L);
+            if (rc != 0L) throw new IllegalArgumentException((rc == 1L) ? "Invalid receipt count"
+                : "Invalid receipt counts or truncated receipt buffer");
+            int consumedCount = (int) c0, textRevCount = (int) c1, scrollAckCount = (int) c2;
             this.consumedAsync = (consumedCount > 0) ? new AsyncReceipt[consumedCount] : EMPTY_ASYNC;
             this.committedTextRevs = (textRevCount > 0) ? new TextRevReceipt[textRevCount] : EMPTY_TEXT_REV;
             this.committedScrollAcks = (scrollAckCount > 0) ? new ScrollAckReceipt[scrollAckCount] : EMPTY_SCROLL_ACK;
@@ -121,12 +120,6 @@ public final class AlienJniBridge {
                 }
             }
         }
-    }
-
-    private static int receiptCount(long[] meta, int field) {
-        long count = (meta.length > field) ? meta[field] : 0L;
-        if (count < 0 || count > AmProtocol.AM_MAX_EVENTS_PER_BATCH) throw new IllegalArgumentException("Invalid receipt count");
-        return (int) count;
     }
 
     /* Roll back if Java cannot adopt a response that JNI already staged. */
@@ -234,10 +227,12 @@ public final class AlienJniBridge {
     static final int LEAF_LAZY_SPAN = 4, LEAF_LAZY_ROWS = 5, LEAF_LAZY_BASE = 6, LEAF_LAZY_COVERED = 7;
     static final int LEAF_MEASURE = 8, LEAF_SWIPE_DIR = 9, LEAF_SWIPE_OK = 10, LEAF_REFRESH_OK = 11;
     static final int LEAF_ADMIT = 12, LEAF_PX_Q4 = 13, LEAF_IME = 14, LEAF_IMG_SIDE = 15, LEAF_IMG_SRC_OK = 16;
-    static final int LEAF_LAZY_CHECK = 17, LEAF_A11Y = 18, LEAF_W3_NODE = 19, LEAF_PT_Q4 = 20;
+    static final int LEAF_LAZY_CHECK = 17, LEAF_A11Y = 18, LEAF_W3_NODE = 19, LEAF_PT_Q4 = 20, LEAF_W3_PROP = 21;
+    static final int LEAF_VP = 22, LEAF_RCPT = 23;
     static final int LEAF_UTF8 = 0, LEAF_AMEF = 1, LEAF_AMBP = 2, LEAF_GESTURE = 3, LEAF_AMMQ = 4;
     static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8, LEAF_IMG = 9;
     static final int LEAF_DRAW_RECT = 10, LEAF_NAV = 11, LEAF_INSETS = 12, LEAF_ENV = 13, LEAF_DEEP_LINK = 14;
+    static final int LEAF_U16 = 15;
 
     private static native long nativeLeafScalar(int op, long a, long b, long c, long d, long e, long f, long g);
     private static native long nativeLeafCall(int op, Object a, int aOff, int aLen, Object b, Object c,

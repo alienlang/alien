@@ -199,21 +199,22 @@ public final class AlienTouchHost implements AutoCloseable {
         return Math.max(0, n);
     }
 
+    /** Advance hostMeasureEnvGen (synced into the insets tracker); false at the rollover limit. */
+    private boolean bumpMeasureEnvGen() {
+        if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) return false;
+        insetsTracker.syncMinimumGen(++hostMeasureEnvGen);
+        return true;
+    }
+
     public long invalidateMeasureEnvDeferred() {
         checkOwnerAndOpen();
-        if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) {
-            throw new IllegalStateException("measureEnvGen rollover limit reached");
-        }
-        hostMeasureEnvGen++;
-        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
+        if (!bumpMeasureEnvGen()) throw new IllegalStateException("measureEnvGen rollover limit reached");
         return hostMeasureEnvGen;
     }
 
     public int invalidateMeasureEnv() {
         checkOwnerAndOpen();
-        if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) return AmProtocol.AM_ERR_INVALID;
-        hostMeasureEnvGen++;
-        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
+        if (!bumpMeasureEnvGen()) return AmProtocol.AM_ERR_INVALID;
         if (hasViewport && !turnInProgress && !applyInProgress) {
             if (reconciler.getProfile() == AmProtocol.PROFILE_WAVE3_V1 && insetsTracker.getCommitted() != null) {
                 AlienInsetsTracker.Env c = insetsTracker.getCommitted();
@@ -228,9 +229,7 @@ public final class AlienTouchHost implements AutoCloseable {
     public int invalidateMeasureEnv(int displayScaleQ4, int widthQ4, int heightQ4, int safeTopQ4, int safeBotQ4) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
-        if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) return AmProtocol.AM_ERR_INVALID;
-        hostMeasureEnvGen++;
-        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
+        if (!bumpMeasureEnvGen()) return AmProtocol.AM_ERR_INVALID;
         return sendViewport(displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
     }
 
@@ -268,11 +267,9 @@ public final class AlienTouchHost implements AutoCloseable {
     public int sendViewport(int displayScaleQ4, int widthQ4, int heightQ4, int safeTopQ4, int safeBotQ4) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
-        boolean scaleChanged = reconciler.getCommittedViewEpoch() > 0L && committedScaleQ4 != displayScaleQ4;
-        boolean envChanged = scaleChanged || (hostMeasureEnvGen != committedMeasureEnvGen);
-        long gen = (scaleChanged && hostMeasureEnvGen <= committedMeasureEnvGen) ? (hostMeasureEnvGen + 1L) : hostMeasureEnvGen;
-        if (gen >= AmProtocol.AM_ROLLOVER_LIMIT) return AmProtocol.AM_ERR_INVALID;
-        int flags = (envChanged && reconciler.getCommittedViewEpoch() > 0L) ? AmProtocol.AM_EV_FLAG_REQUEST_RESET : 0;
+        long plan = viewportPlan(displayScaleQ4, hostMeasureEnvGen, 1L), gen = plan >> 1;
+        if (plan < 0L) return AmProtocol.AM_ERR_INVALID;
+        int flags = (int) (plan & 1L);
         int amevLen = encodeSingleEventScratch(reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(),
             flags, AmProtocol.EV_VIEWPORT, 0L, 0L, 0L, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4, gen, null);
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
@@ -294,9 +291,8 @@ public final class AlienTouchHost implements AutoCloseable {
         if (vr != AmProtocol.AM_OK) return vr;
         long gen = staged.measureEnvGen;
         if (insetsTracker.isEnvGenFaulted(activeCodeEpoch, gen)) return AmProtocol.AM_ERR_INVALID;
-        int flags = (reconciler.getCommittedViewEpoch() > 0L
-            && (committedScaleQ4 != displayScaleQ4 || gen != committedMeasureEnvGen))
-            ? AmProtocol.AM_EV_FLAG_REQUEST_RESET : 0;
+        long vp = viewportPlan(displayScaleQ4, gen, 0L);
+        int flags = (vp >= 0L) ? (int) (vp & 1L) : 0;
         int need = AmProtocol.AM_AMEV_HDR_SIZE + 2 * AmProtocol.AM_AMEV_REC_HDR_SIZE;
         if (scratchAmev.length < need) scratchAmev = new byte[Math.max(need, scratchAmev.length * 2)];
         int amevLen = AmProtocol.encodeViewportAndInsetsInto(scratchAmev, reconciler.getCommittedViewEpoch(),
@@ -313,10 +309,16 @@ public final class AlienTouchHost implements AutoCloseable {
         return status;
     }
 
+    /** am_and_s_vp: gen' << 1 | AM_EV_FLAG_REQUEST_RESET (a committed view seeing a new scale or measure-env gen),
+     *  bump 1 moving a stale gen past the committed one on a scale change; -1 at the rollover limit. */
+    private long viewportPlan(int displayScaleQ4, long gen, long bump) {
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_VP, reconciler.getCommittedViewEpoch(), committedScaleQ4,
+            displayScaleQ4, gen, committedMeasureEnvGen, bump, 0L);
+    }
+
+    /** OVERFLOW (-2), DIV_ZERO, SHIFT, FUEL, STACK through OOM (-7): deterministic traps of the app itself. */
     private static boolean isDeterministicAppTrap(int s) {
-        return s == AmProtocol.AM_ERR_OVERFLOW || s == AmProtocol.AM_ERR_DIV_ZERO
-            || s == AmProtocol.AM_ERR_SHIFT || s == AmProtocol.AM_ERR_FUEL
-            || s == AmProtocol.AM_ERR_STACK || s == AmProtocol.AM_ERR_OOM;
+        return s <= AmProtocol.AM_ERR_OVERFLOW && s >= AmProtocol.AM_ERR_OOM;
     }
 
     private boolean isBoundNodeValid(long nodeId, int evKind, long handlerId, long originEpoch, boolean needEnabled) {

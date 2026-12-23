@@ -484,13 +484,17 @@ public final class AmProtocol {
         return new String(b, off, len, StandardCharsets.UTF_8);
     }
 
-    /** Zero-allocation bounded UTF-8 byte-length check matching StandardCharsets.UTF_8 exactly. */
+    /* am_and_s_u16 counts UTF-16 units as StandardCharsets.UTF_8 encodes them; its state is bytes | PEND while a high
+     * surrogate awaits its pair. Units stream through a per-thread 256-unit buffer (0 heap bytes once warm). */
+    private static final long PEND = 1L << 62;
+    private static final ThreadLocal<char[]> U16_BUF = ThreadLocal.withInitial(() -> new char[256]);
+
+    /** Bounded UTF-8 byte-length check matching StandardCharsets.UTF_8 (0 heap allocs once warm). */
     public static boolean utf8Exceeds(CharSequence cs, int start, int end, int maxBytes) {
         if (maxBytes < 0) return true;
         if (cs == null || end <= start) return false;
-        if (end - start > maxBytes) return true;
-        long st = countUtf8Seg(cs, start, end, 0L, (long) maxBytes);
-        return ((st & Long.MAX_VALUE) + (st < 0L ? 1L : 0L)) > (long) maxBytes;
+        if (start >= 0 && end <= cs.length() && (long) end - (long) start > (long) maxBytes) return true;
+        return utf8Over(countUtf8Seg(cs, start, end, 0L, maxBytes), maxBytes);
     }
 
     /** Zero-allocation bounded UTF-8 check for replacing dest[dstart..dend] with source[start..end]. */
@@ -499,40 +503,30 @@ public final class AmProtocol {
         if (maxBytes < 0) return true;
         int leftLen = Math.max(0, dstart), midLen = Math.max(0, end - start);
         int rightLen = (dest != null) ? Math.max(0, dest.length() - dend) : 0;
-        long lim = (long) maxBytes;
-        if ((long) leftLen + (long) midLen + (long) rightLen > lim) return true;
-        long st = countUtf8Seg(dest, 0, leftLen, 0L, lim);
-        if ((st & Long.MAX_VALUE) > lim) return true;
-        st = countUtf8Seg(source, start, end, st, lim);
-        if ((st & Long.MAX_VALUE) > lim) return true;
-        st = countUtf8Seg(dest, dend, (dest != null) ? dest.length() : 0, st, lim);
-        return ((st & Long.MAX_VALUE) + (st < 0L ? 1L : 0L)) > lim;
+        if ((long) leftLen + (long) midLen + (long) rightLen > (long) maxBytes) return true;
+        long st = countUtf8Seg(dest, 0, leftLen, 0L, maxBytes);
+        st = countUtf8Seg(source, start, end, st, maxBytes);
+        return utf8Over(countUtf8Seg(dest, dend, (dest != null) ? dest.length() : 0, st, maxBytes), maxBytes);
     }
 
-    private static long countUtf8Seg(CharSequence cs, int start, int end, long state, long maxBytes) {
-        if (cs == null || end <= start) return state;
-        long bytes = state & Long.MAX_VALUE;
-        boolean pendHi = (state < 0L);
-        for (int i = start; i < end; i++) {
-            char c = cs.charAt(i);
-            if (pendHi) {
-                pendHi = false;
-                if (Character.isLowSurrogate(c)) {
-                    bytes += 4L;
-                    if (bytes > maxBytes) break;
-                    continue;
-                }
-                bytes += 1L;
-                if (bytes > maxBytes) break;
+    /** State st (a pending high surrogate is 1 byte) exceeds maxBytes; a failed leaf call (< 0) fails closed. */
+    private static boolean utf8Over(long st, int maxBytes) { return st < 0L || (st & ~PEND) + (st >>> 62) > maxBytes; }
+
+    private static long countUtf8Seg(CharSequence cs, int start, int end, long st, int maxBytes) {
+        if (cs == null || start >= end || st < 0L || (st & ~PEND) > maxBytes) return st;
+        char[] buf = U16_BUF.get();
+        boolean custom = !(cs instanceof String);
+        if (custom) U16_BUF.set(null);
+        try {
+            for (int i = start; i < end && st >= 0L && (st & ~PEND) <= maxBytes; ) {
+                int avail = (i >= 0) ? cs.length() - i : 0;
+                if (avail <= 0) cs.charAt(i);
+                int k = (int) Math.min(buf.length, Math.min((long) end - (long) i, avail));
+                for (int j = 0; j < k; j++) buf[j] = cs.charAt(i++);
+                st = AlienJniBridge.leafCall(AlienJniBridge.LEAF_U16, buf, 0, k, null, null, st, maxBytes, 0L, 0L, 0L, 0L);
             }
-            if (c < 0x80) bytes += 1L;
-            else if (c < 0x800) bytes += 2L;
-            else if (Character.isHighSurrogate(c)) pendHi = true;
-            else if (Character.isLowSurrogate(c)) bytes += 1L;
-            else bytes += 3L;
-            if (bytes > maxBytes) break;
-        }
-        return (pendHi ? Long.MIN_VALUE : 0L) | (bytes & Long.MAX_VALUE);
+            return st;
+        } finally { if (custom) U16_BUF.set(buf); }
     }
 
     public static byte[] encodeUtf8(String s) {
