@@ -415,27 +415,27 @@
     (lim/tbl-has? ";id;class;title;alt;aria-label;role;data-value;placeholder;" (bytes-ascii-downcase k)))
   ;; Safe bounds-checked token lookup returning EOF sentinel on out-of-range index.
   (def tok-at ((toks (vec JTok)) (i i64)) -> JTok
-    (if (or (fx< i 0) (fx>= i (len toks))) (make-jtok "eof" "" t) (at toks i)))
-  ;; Kind-aware token tests (as js_compile.aln's tok-sym? / tok-id?): only the lexer's kind says what a token is, so
-  ;; a string literal such as "{", ";", "=", "if", "var" or "for" never acts as punctuation, an operator or a keyword.
-  ;; They are macros so every value and kind compare stays a fast compare against a literal, and the value is compared
-  ;; first, so a mismatch (the common case in dispatch chains) costs no kind compare.
-  (def- kind-is? ((tk JTok) (k str)) -> bool (equal (jtok-kind tk) k))
+    (if (or (fx< i 0) (fx>= i (len toks))) (make-jtok "eof" "" t) (vec-ref toks i)))
+  ;; Exact kind test for JTok kinds ("id", "punc", "op", "eof", etc.).
+  (def- kind-is? ((tk JTok) (k str)) -> bool (lim/lim-se? (jtok-kind tk) k))
+  ;; Inline word-compare test for JTok kind "id".
+  (def- id-kind? ((k str)) -> bool (and (fx= (len k) 2) (fx= (bytes-u16-at k 0) 25705)))
+  ;; Inline word-compare test for JTok kind "punc".
+  (def- punc-kind? ((k str)) -> bool (and (fx= (len k) 4) (fx= (bytes-u32-at k 0) 1668183408)))
   ;; Match punctuation without mistaking a string literal for syntax.
-  (def- punc-tok? ((tk JTok) (s str)) -> bool (and (equal (jtok-val tk) s) (lim/lim-se? (jtok-kind tk) "punc")))
+  (def- punc-tok? ((tk JTok) (s str)) -> bool (and (punc-kind? (jtok-kind tk)) (lim/lim-se? (jtok-val tk) s)))
   ;; Match punctuation at a possibly out-of-range token index.
   (def- tok-punc? ((toks (vec JTok)) (i i64) (s str)) -> bool (punc-tok? (tok-at toks i) s))
   ;; Match a keyword or name without accepting quoted text.
   (def- tok-id? ((toks (vec JTok)) (i i64) (s str)) -> bool
-    (let ((itok (tok-at toks i))) (and (equal (jtok-val itok) s) (lim/lim-se? (jtok-kind itok) "id"))))
+    (let ((itok (tok-at toks i))) (and (id-kind? (jtok-kind itok)) (lim/lim-se? (jtok-val itok) s))))
   ;; True when tk is a punctuation or operator token (not a string literal spelling one).
-  (def- sym-tok? ((tk JTok)) -> bool (let ((k (jtok-kind tk))) (or (lim/lim-se? k "punc") (lim/lim-se? k "op"))))
+  (def- sym-tok? ((tk JTok)) -> bool
+    (let ((k (jtok-kind tk))) (or (punc-kind? k) (and (fx= (len k) 2) (fx= (bytes-u16-at k 0) 28783)))))
   ;; Text of the token at i when it is punctuation or an operator ("" otherwise), for separator dispatch.
-  (def tok-sym ((toks (vec JTok)) (i i64)) -> str
-    (let ((tk (tok-at toks i))) (if (sym-tok? tk) (jtok-val tk) "")))
+  (def tok-sym ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at toks i))) (if (sym-tok? tk) (jtok-val tk) "")))
   ;; Text of the token at i when it is an identifier ("" otherwise), for names and member/method names.
-  (def tok-name ((toks (vec JTok)) (i i64)) -> str
-    (let ((tk (tok-at toks i))) (if (kind-is? tk "id") (jtok-val tk) "")))
+  (def tok-name ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at toks i))) (if (id-kind? (jtok-kind tk)) (jtok-val tk) "")))
   ;; Copy JArr elements [lo, hi) into a new vec.
   (def (jarr-slice-go Elem) ((xs (vec Elem)) (i i64) (hi i64) (acc (list Elem))) -> (vec Elem)
     (if (fx>= i hi) (apply vec (reverse acc)) (jarr-slice-go xs (fx+ i 1) hi (cons (at xs i) acc))))

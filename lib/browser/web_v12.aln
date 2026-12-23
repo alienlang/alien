@@ -381,7 +381,7 @@
           (clip-pars-go! cs 0 e0 (fx- e0 1) nc nil (i64-vec-make nc -1))))))
 
   ;; Out-of-line `(get-or offs k (cons 0 0))` lookup for active-clip scroll offsets.
-  (def- off-get12 ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (get-or offs k (cons 0 0)))
+  (def- off-get12 ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (let ((v (get offs k))) (if (null v) (cons 0 0) v)))
   ;; Preorder O(C) pass filling `aself[k]` (innermost active scrolled clip) and full-precision 61-bit interleaved cumulative `coff[2*k..2*k+1]`.
   (def- active-clips-go! ((cs (vec PaintClip)) (cpar i64-vec) (offs (map i64 (pair i64 i64)))
                           (s i64) (e i64) (k i64) (nc i64) (aself !i64-vec) (coff !i64-vec)) -> (pair i64-vec i64-vec)

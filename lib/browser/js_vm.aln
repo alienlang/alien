@@ -71,10 +71,10 @@
   (def js-realm-origin ((r JsRealm)) -> str (var-str r " orig" "null"))
   (def- web? ((r JsRealm)) -> bool (jm-has (jsrealm-vars r) " web"))
   (def- realm-vars ((r JsRealm) (vars (map str JsVal))) -> JsRealm (make-jsrealm vars (jsrealm-dom r) (jsrealm-logs r) (jsrealm-effects r) (jsrealm-fuel-used r) (jsrealm-heap-bytes r) (jsrealm-dom-mutations r) (jsrealm-listeners r)))
-  ;; Out-of-line monomorphic `(map str JsVal)` lookup with default `d`.
-  (def- jm-go ((m (map str JsVal)) (k str) (d JsVal)) -> JsVal (if (fx< (len k) 0) (jm-go m k d) (get-or m k d)))
+  ;; Out-of-line monomorphic `(map str JsVal)` single-lookup with default `d`.
+  (def- jm-go ((m (map str JsVal)) (k str) (d JsVal)) -> JsVal (if (fx< (len k) 0) (jm-go m k d) (let ((v (get m k))) (if (null v) d v))))
   ;; Out-of-line monomorphic `(map str JsVal)` optional lookup returning `nil` on miss.
-  (def- jm-opt ((m (map str JsVal)) (k str)) -> (? JsVal) (if (fx< (len k) 0) (jm-opt m k) (get-or m k nil)))
+  (def- jm-opt ((m (map str JsVal)) (k str)) -> (? JsVal) (if (fx< (len k) 0) (jm-opt m k) (get m k)))
   ;; Out-of-line monomorphic `(map str JsVal)` required lookup.
   (def- jm-get ((m (map str JsVal)) (k str)) -> JsVal (if (fx< (len k) 0) (jm-get m k) (get m k)))
   ;; Out-of-line monomorphic `(map str JsVal)` insert.
