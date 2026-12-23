@@ -134,49 +134,48 @@
       (a/x-add-ri (a/RSP) 56)
       (a/x-pop (a/R14)) (a/x-pop (a/R13)) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)))
 
+  ;; Prepend reversed items from xs onto acc in O(|xs|).
+  (def- rev-prepend ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Generate sequential cmp-ri / jne / lea-rip dispatch chain for register r from idx..end in O(n-i).
+  (def- emit-idx-lea-chain ((r i64) (pfx str) (i i64) (n i64) (eb i64) (tail (list any)) (acc (list any))) -> (list any)
+    (if (fx> i n)
+      (reverse acc)
+      (let* ((nxt (cat pfx (str (fx+ i 1))))
+             (a1 (cons (a/x-lea-rip (a/RAX) (fx+ eb i) 0)
+                   (cons (a/x-jne nxt)
+                     (cons (a/x-cmp-ri r i)
+                       (cons (a/lbl (cat pfx (str i))) acc))))))
+        (emit-idx-lea-chain r pfx (fx+ i 1) n eb tail (rev-prepend tail a1)))))
+
   ;; Emit local helper cap_bp_fn(rdi=f, rsi=vm, rdx=b, rcx=off) -> rax.
   ;; Preserves rbx, r12..r15; clobbers rax only.
   (def- emit-cap-bp ((eb i64)) -> (list any)
-    (list
-      (a/lbl "cap_bp_fn")
-      (a/x-test-rr (a/RDX) (a/RDX)) (a/x-jne "bp_nz") (a/x-zero (a/RAX)) (a/x-ret)
-      (a/lbl "bp_nz")
-      (a/x-cmp-ri (a/RDX) 21) (a/x-jne "bp_20") (a/x-mov-rr (a/RAX) (a/RCX)) (a/x-ret)
-      (a/lbl "bp_20")
-      (a/x-cmp-ri (a/RDX) 20) (a/x-jne "bp_19") (a/x-lea-idx (a/RAX) (a/RSI) (a/RCX) 1 0) (a/x-ret)
-      (a/lbl "bp_19")
-      (a/x-cmp-ri (a/RDX) 19) (a/x-jne "bp_1") (a/x-lea-idx (a/RAX) (a/RDI) (a/RCX) 1 0) (a/x-ret)
-      (a/lbl "bp_1") (a/x-cmp-ri (a/RDX) 1) (a/x-jne "bp_2") (a/x-lea-rip (a/RAX) eb 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_2") (a/x-cmp-ri (a/RDX) 2) (a/x-jne "bp_3") (a/x-lea-rip (a/RAX) (fx+ eb 1) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_3") (a/x-cmp-ri (a/RDX) 3) (a/x-jne "bp_4") (a/x-lea-rip (a/RAX) (fx+ eb 2) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_4") (a/x-cmp-ri (a/RDX) 4) (a/x-jne "bp_5") (a/x-lea-rip (a/RAX) (fx+ eb 3) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_5") (a/x-cmp-ri (a/RDX) 5) (a/x-jne "bp_6") (a/x-lea-rip (a/RAX) (fx+ eb 4) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_6") (a/x-cmp-ri (a/RDX) 6) (a/x-jne "bp_7") (a/x-lea-rip (a/RAX) (fx+ eb 5) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_7") (a/x-cmp-ri (a/RDX) 7) (a/x-jne "bp_8") (a/x-lea-rip (a/RAX) (fx+ eb 6) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_8") (a/x-cmp-ri (a/RDX) 8) (a/x-jne "bp_9") (a/x-lea-rip (a/RAX) (fx+ eb 7) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_9") (a/x-cmp-ri (a/RDX) 9) (a/x-jne "bp_10") (a/x-lea-rip (a/RAX) (fx+ eb 8) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_10") (a/x-cmp-ri (a/RDX) 10) (a/x-jne "bp_11") (a/x-lea-rip (a/RAX) (fx+ eb 9) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_11") (a/x-cmp-ri (a/RDX) 11) (a/x-jne "bp_12") (a/x-lea-rip (a/RAX) (fx+ eb 10) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_12") (a/x-cmp-ri (a/RDX) 12) (a/x-jne "bp_13") (a/x-lea-rip (a/RAX) (fx+ eb 11) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_13") (a/x-cmp-ri (a/RDX) 13) (a/x-jne "bp_14") (a/x-lea-rip (a/RAX) (fx+ eb 12) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_14") (a/x-cmp-ri (a/RDX) 14) (a/x-jne "bp_15") (a/x-lea-rip (a/RAX) (fx+ eb 13) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_15") (a/x-cmp-ri (a/RDX) 15) (a/x-jne "bp_16") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 8) (a/x-jmp "bp_add")
-      (a/lbl "bp_16") (a/x-cmp-ri (a/RDX) 16) (a/x-jne "bp_17") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 16) (a/x-jmp "bp_add")
-      (a/lbl "bp_17") (a/x-cmp-ri (a/RDX) 17) (a/x-jne "bp_18") (a/x-lea-rip (a/RAX) (fx+ eb 14) 0) (a/x-jmp "bp_add")
-      (a/lbl "bp_18") (a/x-lea-rip (a/RAX) (fx+ eb 15) 0)
-      (a/lbl "bp_add") (a/x-add-rr (a/RAX) (a/RCX)) (a/x-ret)))
+    (append
+      (list
+        (a/lbl "cap_bp_fn")
+        (a/x-test-rr (a/RDX) (a/RDX)) (a/x-jne "bp_nz") (a/x-zero (a/RAX)) (a/x-ret)
+        (a/lbl "bp_nz")
+        (a/x-cmp-ri (a/RDX) 21) (a/x-jne "bp_20") (a/x-mov-rr (a/RAX) (a/RCX)) (a/x-ret)
+        (a/lbl "bp_20")
+        (a/x-cmp-ri (a/RDX) 20) (a/x-jne "bp_19") (a/x-lea-idx (a/RAX) (a/RSI) (a/RCX) 1 0) (a/x-ret)
+        (a/lbl "bp_19")
+        (a/x-cmp-ri (a/RDX) 19) (a/x-jne "bp_1") (a/x-lea-idx (a/RAX) (a/RDI) (a/RCX) 1 0) (a/x-ret))
+      (emit-idx-lea-chain (a/RDX) "bp_" 1 14 (fx- eb 1) (list (a/x-jmp "bp_add")) nil)
+      (list
+        (a/lbl "bp_15") (a/x-cmp-ri (a/RDX) 15) (a/x-jne "bp_16") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 8) (a/x-jmp "bp_add")
+        (a/lbl "bp_16") (a/x-cmp-ri (a/RDX) 16) (a/x-jne "bp_17") (a/x-ld64-rip (a/RAX) (fx+ eb 27) 16) (a/x-jmp "bp_add")
+        (a/lbl "bp_17") (a/x-cmp-ri (a/RDX) 17) (a/x-jne "bp_18") (a/x-lea-rip (a/RAX) (fx+ eb 14) 0) (a/x-jmp "bp_add")
+        (a/lbl "bp_18") (a/x-lea-rip (a/RAX) (fx+ eb 15) 0)
+        (a/lbl "bp_add") (a/x-add-rr (a/RAX) (a/RCX)) (a/x-ret))))
 
   ;; Emit local helper cap_lock_ptr(rdi=idx 0..6) -> rax=&locks[idx].
   (def- emit-lock-ptr ((eb i64)) -> (list any)
-    (list
-      (a/lbl "cap_lock_ptr")
-      (a/x-cmp-ri (a/RDI) 0) (a/x-jne "lp_1") (a/x-lea-rip (a/RAX) (fx+ eb 18) 0) (a/x-ret)
-      (a/lbl "lp_1") (a/x-cmp-ri (a/RDI) 1) (a/x-jne "lp_2") (a/x-lea-rip (a/RAX) (fx+ eb 19) 0) (a/x-ret)
-      (a/lbl "lp_2") (a/x-cmp-ri (a/RDI) 2) (a/x-jne "lp_3") (a/x-lea-rip (a/RAX) (fx+ eb 20) 0) (a/x-ret)
-      (a/lbl "lp_3") (a/x-cmp-ri (a/RDI) 3) (a/x-jne "lp_4") (a/x-lea-rip (a/RAX) (fx+ eb 21) 0) (a/x-ret)
-      (a/lbl "lp_4") (a/x-cmp-ri (a/RDI) 4) (a/x-jne "lp_5") (a/x-lea-rip (a/RAX) (fx+ eb 22) 0) (a/x-ret)
-      (a/lbl "lp_5") (a/x-cmp-ri (a/RDI) 5) (a/x-jne "lp_6") (a/x-lea-rip (a/RAX) (fx+ eb 23) 0) (a/x-ret)
-      (a/lbl "lp_6") (a/x-lea-rip (a/RAX) (fx+ eb 24) 0) (a/x-ret)))
+    (append
+      (list (a/lbl "cap_lock_ptr"))
+      (emit-idx-lea-chain (a/RDI) "lp_" 0 5 (fx+ eb 18) (list (a/x-ret)) nil)
+      (list (a/lbl "lp_6") (a/x-lea-rip (a/RAX) (fx+ eb 24) 0) (a/x-ret))))
 
   ;; cap_run_fsm frame (5 pushes + ret = 48 -> 0 mod 16; sub rsp, 320 -> 0 mod 16):
   ;;   [rsp+0..31]   outgoing stack args (7th..10th)

@@ -4,437 +4,249 @@
 ;;; (u_{bench,fpu,spawner,child,irqio,mover,rogue}.o), with 0 SIMD/x87/SSE instructions.
 
 (module x64_el0_emit
+  (import x64_asm_lib :as a)
   (export emit-kshell-obj emit-uapp-rt-obj emit-cap-svc-obj emit-user-prog-obj)
 
-  ;; Encode a 16-bit little-endian integer as 2 bytes.
-  (def- u16le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
-
-  ;; Encode a 32-bit little-endian integer as 4 bytes.
-  (def- u32le ((v i64)) -> str
-    (cat (u16le v) (u16le (fxshr v 16))))
-
-  ;; Encode a 64-bit little-endian integer as 8 bytes.
-  (def- u64le ((v i64)) -> str
-    (cat (u32le v) (u32le (fxshr v 32))))
-
-  ;; Build raw byte string from a list of byte integers 0..255.
-  (def- bs-loop ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs) (bytes-concat (reverse acc))
-      (bs-loop (cdr xs) (cons (bytes-byte (fxand (car xs) 255)) acc))))
-
-  ;; Encode a list of byte values into a raw byte string.
-  (def- bs ((xs (list i64))) -> str (bs-loop xs nil))
-
-  ;; Binary-exponentiation zero-byte padding helper.
-  (def- rep-zero ((chunk str) (n i64) (acc str)) -> str
-    (cond
-      ((fx<= n 0) acc)
-      ((fx= (fxand n 1) 1) (rep-zero (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
-      (t (rep-zero (cat chunk chunk) (fxshr n 1) acc))))
-
-  ;; Return a string of n zero bytes.
-  (def- zero-bytes ((n i64)) -> str (rep-zero (bytes-byte 0) n ""))
-
-  ;; Align byte offset up to a multiple of 8.
-  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
-
-  ;; Encode one ELF64 section header (64 B).
-  (def- enc-shdr ((nm i64) (ty i64) (fl i64) (off i64) (sz i64)
-                  (lnk i64) (inf i64) (al i64) (es i64)) -> str
-    (bytes-concat (list (u32le nm) (u32le ty) (u64le fl) (u64le 0)
-                        (u64le off) (u64le sz) (u32le lnk) (u32le inf)
-                        (u64le al) (u64le es))))
-
-  ;; Encode one ELF64 symbol entry (24 B).
-  (def- enc-sym ((nm i64) (bind i64) (ty i64) (shndx i64) (val i64) (sz i64)) -> str
-    (bytes-concat (list (u32le nm) (bytes-byte (fxor (fxshl bind 4) ty)) (bytes-byte 0)
-                        (u16le shndx) (u64le val) (u64le sz))))
-
-  ;; Encode one ELF64 RELA entry (24 B).
-  (def- enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
-    (bytes-concat (list (u64le off) (u64le (fxor (fxshl sym 32) rtype)) (u64le add))))
-
-  ;; Encode ELF64 relocatable header (64 B, EM_X86_64=62, ET_REL=1).
-  (def- enc-ehdr ((shoff i64) (shnum i64) (shstr i64)) -> str
-    (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
-                        (zero-bytes 9) (u16le 1) (u16le 62) (u32le 1)
-                        (u64le 0) (u64le 0) (u64le shoff) (u32le 0) (u16le 64)
-                        (u16le 0) (u16le 0) (u16le 64) (u16le shnum) (u16le shstr))))
-
-  ;; Build NUL-terminated string table bytes and return (bytes . offset-map).
-  (def- build-strtab-loop ((names (list str)) (off i64) (acc (list str))
-                           (m (map str i64))) -> (pair str (map str i64))
-    (if (null names) (cons (bytes-concat (reverse acc)) m)
-      (let ((nm (car names)))
-        (build-strtab-loop (cdr names) (fx+ off (fx+ (len nm) 1))
-                           (cons (cat nm (bytes-byte 0)) acc) (put m nm off)))))
-
-  ;; Build NUL-prefixed ELF string table from names.
-  (def- build-strtab ((names (list str))) -> (pair str (map str i64))
-    (build-strtab-loop names 1 (list (bytes-byte 0)) (map)))
-
-  ;; Serialize a list of symbol tuples #(name bind type shndx val sz) using strtab map sm.
-  (def- encode-syms ((syms (list (vec any))) (sm (map str i64)) (acc (list str))) -> str
-    (if (null syms) (bytes-concat (reverse acc))
-      (let* ((s (car syms))
-             (nm (str (at s 0)))
-             (noff (if (equal nm "") 0 (get sm nm))))
-        (encode-syms (cdr syms) sm
-          (cons (enc-sym noff (int (at s 1)) (int (at s 2)) (int (at s 3))
-                         (int (at s 4)) (int (at s 5))) acc)))))
-
-  ;; Serialize a list of RELA tuples #(off sym-idx rtype addend).
-  (def- encode-relas ((rs (list (vec i64))) (acc (list str))) -> str
-    (if (null rs) (bytes-concat (reverse acc))
-      (let ((r (car rs)))
-        (encode-relas (cdr rs) (cons (enc-rela (at r 0) (at r 1) (at r 2) (at r 3)) acc)))))
-
-  ;; Write a 9-section EM_X86_64 ET_REL object:
-  ;; 0:null 1:.text 2:.data.ctrl 3:.bss 4:.rela.text 5:.note.GNU-stack 6:.symtab 7:.strtab 8:.shstrtab.
-  (def- write-rel-obj ((out-path str) (text str) (ctrl str) (bss-sz i64) (r-tx str)
-                       (symtab str) (first-globl i64) (strtab str)) -> bool !fs
-    (let* ((sh-names (list ".text" ".data.ctrl" ".bss" ".rela.text" ".note.GNU-stack"
-                           ".symtab" ".strtab" ".shstrtab"))
-           (sh-pr (build-strtab sh-names))
-           (shstr (car sh-pr))
-           (shm (cdr sh-pr))
-           (o-tx 64)
-           (o-ct (align8 (fx+ o-tx (len text))))
-           (o-rt (align8 (fx+ o-ct (len ctrl))))
-           (o-sym (align8 (fx+ o-rt (len r-tx))))
-           (o-str (align8 (fx+ o-sym (len symtab))))
-           (o-shs (align8 (fx+ o-str (len strtab))))
-           (shoff (align8 (fx+ o-shs (len shstr))))
-           (ct-al (if (fx> (len ctrl) 0) 4096 1))
-           (body (bytes-concat
-                   (list (enc-ehdr shoff 9 8)
-                         text (zero-bytes (fx- o-ct (fx+ o-tx (len text))))
-                         ctrl (zero-bytes (fx- o-rt (fx+ o-ct (len ctrl))))
-                         r-tx (zero-bytes (fx- o-sym (fx+ o-rt (len r-tx))))
-                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
-                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
-                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
-                         (enc-shdr 0 0 0 0 0 0 0 0 0)
-                         (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
-                         (enc-shdr (get shm ".data.ctrl") 1 3 o-ct (len ctrl) 0 0 ct-al 0)
-                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 16 0)
-                         (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) 6 1 8 24)
-                         (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
-                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 7 first-globl 8 24)
-                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
-                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
-      (write-file out-path body)
-      t))
-
-  ;; Construct assembly stream items: label, rel32 branch/jump, or symbol relocation.
-  (def- lbl ((nm str)) -> any (vec 'lbl nm))
-  (def- rel32 ((op (list i64)) (dst str)) -> any (vec 'rel32 (bs op) dst))
-  (def- sym-rel ((pfx (list i64)) (sidx i64) (rtype i64) (add i64)) -> any
-    (vec 'sym (bs pfx) sidx rtype add))
-
-  ;; Common x86-64 branch/call constructors using rel32 displacements.
-  (def- x-jmp ((dst str)) -> any (rel32 (list 233) dst))
-  (def- x-je ((dst str)) -> any (rel32 (list 15 132) dst))
-  (def- x-jne ((dst str)) -> any (rel32 (list 15 133) dst))
-  (def- x-jae ((dst str)) -> any (rel32 (list 15 131) dst))
-  (def- x-call-sym ((sidx i64)) -> any (sym-rel (list 232) sidx 4 -4))
-  (def- x-jmp-sym ((sidx i64)) -> any (sym-rel (list 233) sidx 4 -4))
-
-  ;; Pass 1 of mini-assembler: record byte offsets of all labels.
-  (def- asm-pass1 ((items (list any)) (off i64) (m (map str i64))) -> (map str i64)
-    (if (null items) m
-      (let ((it (car items)))
-        (cond
-          ((stringp it) (asm-pass1 (cdr items) (fx+ off (len it)) m))
-          ((eq (at it 0) 'lbl) (asm-pass1 (cdr items) off (put m (str (at it 1)) off)))
-          (t (asm-pass1 (cdr items) (fx+ off (fx+ (len (str (at it 1))) 4)) m))))))
-
-  ;; Pass 2 of mini-assembler: emit code bytes and collect RELA tuples.
-  (def- asm-pass2 ((items (list any)) (off i64) (lbls (map str i64))
-                   (acc (list str)) (relas (list (vec i64)))) -> (pair str (list (vec i64)))
-    (if (null items) (cons (bytes-concat (reverse acc)) (reverse relas))
-      (let ((it (car items)))
-        (cond
-          ((stringp it)
-           (asm-pass2 (cdr items) (fx+ off (len it)) lbls (cons it acc) relas))
-          ((eq (at it 0) 'lbl)
-           (asm-pass2 (cdr items) off lbls acc relas))
-          ((eq (at it 0) 'rel32)
-           (let* ((op (str (at it 1)))
-                  (next-off (fx+ off (fx+ (len op) 4)))
-                  (disp (fx- (get lbls (str (at it 2))) next-off)))
-             (asm-pass2 (cdr items) next-off lbls (cons (cat op (u32le disp)) acc) relas)))
-          (t
-           (let* ((pfx (str (at it 1)))
-                  (roff (fx+ off (len pfx)))
-                  (r (vec roff (int (at it 2)) (int (at it 3)) (int (at it 4)))))
-             (asm-pass2 (cdr items) (fx+ roff 4) lbls
-                        (cons (cat pfx (zero-bytes 4)) acc) (cons r relas))))))))
-
-  ;; Assemble an instruction stream into (text-bytes . encoded-rela-bytes).
-  (def- asm-link ((items (list any))) -> (pair str str)
-    (let* ((lbls (asm-pass1 items 0 (map)))
-           (res (asm-pass2 items 0 lbls nil nil)))
-      (cons (car res) (encode-relas (cdr res) nil))))
-
   ;; Common x86-64 helper instruction encodings for compact readable emitters.
-  (def- x-cmp-rax-i8 ((v i64)) -> str (bs (list 72 131 248 v)))
-  (def- x-mov-rbx-off-reg ((op i64) (off i64)) -> str (bs (list 72 139 op off)))
-  (def- x-mov-reg-rbx-off ((op i64) (off i64)) -> str (bs (list 72 137 op off)))
-  (def- x-mov-imm32-r ((op i64) (v i64)) -> str (cat (bytes-byte op) (u32le v)))
+  (def- x-cmp-rax-i8 ((v i64)) -> str (a/bs (list 72 131 248 v)))
+  (def- x-mov-rbx-off-reg ((op i64) (off i64)) -> str (a/bs (list 72 139 op off)))
+  (def- x-mov-reg-rbx-off ((op i64) (off i64)) -> str (a/bs (list 72 137 op off)))
 
   ;; Emit k_kshell.o: shell_loop() calls kern_exec(18, 0, 0, 0, 0, 0, 0) then cli; hlt loop.
   (def emit-kshell-obj ((out-path str)) -> bool !fs
     (let* ((insns (list
                     ;; pushq $0 (aligns rsp to 0 mod 16 & places 7th arg=0 at [rsp])
-                    (bs (list 106 0))
+                    (a/bs (list 106 0))
                     ;; mov $18,%edi; xor %esi,%esi; xor %edx,%edx; xor %ecx,%ecx
-                    (x-mov-imm32-r 191 18)
-                    (bs (list 49 246 49 210 49 201))
+                    (a/x-mov-imm32 191 18)
+                    (a/bs (list 49 246 49 210 49 201))
                     ;; xor %r8d,%r8d; xor %r9d,%r9d
-                    (bs (list 69 49 192 69 49 201))
+                    (a/bs (list 69 49 192 69 49 201))
                     ;; call kern_exec (sym 2)
-                    (x-call-sym 2)
+                    (a/x-call-sym 2)
                     ;; cli; hlt; jmp .-2
-                    (bs (list 250 244 235 252))))
-           (built (asm-link insns))
-           (text (car built))
-           (r-tx (cdr built))
-           (st-pr (build-strtab (list "shell_loop" "kern_exec")))
+                    (a/bs (list 250 244 235 252))))
+           (built (a/asm-link insns))
+           (text (str (at built 0)))
+           (r-tx (str (at built 1)))
            (syms (list (vec "" 0 0 0 0 0)
                        (vec "shell_loop" 1 2 1 0 (len text))
-                       (vec "kern_exec" 1 2 0 0 0)))
-           (symtab (encode-syms syms (cdr st-pr) nil)))
-      (write-rel-obj out-path text "" 0 r-tx symtab 1 (car st-pr))))
+                       (vec "kern_exec" 1 2 0 0 0))))
+      (a/write-elf-obj-ctrl out-path text "" 0 r-tx syms 1)))
 
   ;; Emit u_cap_<svc>.o: static u8 g_st[st-sz]; user_main(a0,a1,a2) -> uapp_run_machine(step, g_st, st-sz, a0, a1, a2).
   (def emit-cap-svc-obj ((step-sym str) (st-sz i64) (out-path str)) -> bool !fs
     (let* ((insns (list
                     ;; mov %rdx,%r9; mov %rsi,%r8; mov %rdi,%rcx
-                    (bs (list 73 137 209 73 137 240 72 137 249))
+                    (a/bs (list 73 137 209 73 137 240 72 137 249))
                     ;; mov $st-sz, %edx
-                    (x-mov-imm32-r 186 st-sz)
+                    (a/x-mov-imm32 186 st-sz)
                     ;; lea g_st(%rip), %rsi (sym 1); lea step(%rip), %rdi (sym 3)
-                    (sym-rel (list 72 141 53) 1 2 -4)
-                    (sym-rel (list 72 141 61) 3 2 -4)
+                    (a/sym-rel-bs (list 72 141 53) 1 2 -4)
+                    (a/sym-rel-bs (list 72 141 61) 3 2 -4)
                     ;; jmp uapp_run_machine (sym 4)
-                    (x-jmp-sym 4)))
-           (built (asm-link insns))
-           (text (car built))
-           (r-tx (cdr built))
-           (st-pr (build-strtab (list "g_st" "user_main" step-sym "uapp_run_machine")))
+                    (a/x-jmp-sym 4)))
+           (built (a/asm-link insns))
+           (text (str (at built 0)))
+           (r-tx (str (at built 1)))
            (syms (list (vec "" 0 0 0 0 0)
                        (vec "g_st" 0 1 3 0 st-sz)
                        (vec "user_main" 1 2 1 0 (len text))
                        (vec step-sym 1 2 0 0 0)
-                       (vec "uapp_run_machine" 1 2 0 0 0)))
-           (symtab (encode-syms syms (cdr st-pr) nil)))
-      (write-rel-obj out-path text "" st-sz r-tx symtab 2 (car st-pr))))
+                       (vec "uapp_run_machine" 1 2 0 0 0))))
+      (a/write-elf-obj-ctrl out-path text "" st-sz r-tx syms 2)))
 
   ;; Build prologue, guard/step call, and dispatch table for uapp_run_machine.
   ;; Registers: r12=step, r13=st, r14=sl, rbx=io[16]@rsp, rbp=meta[4]@(rsp+128).
   (def- uapp-rt-head () -> (list any)
     (list
       ;; push rbx,rbp,r12,r13,r14; sub $160,%rsp
-      (bs (list 83 85 65 84 65 85 65 86 72 129 236 160 0 0 0))
+      (a/bs (list 83 85 65 84 65 85 65 86 72 129 236 160 0 0 0))
       ;; mov rdi->r12, rsi->r13, rdx->r14, rcx->r10
-      (bs (list 73 137 252 73 137 245 73 137 214 73 137 202))
+      (a/bs (list 73 137 252 73 137 245 73 137 214 73 137 202))
       ;; zero 20 qwords at rsp: mov rsp->rdi; xor eax,eax; mov $20,%ecx; rep stosq
-      (bs (list 72 137 231 49 192 185 20 0 0 0 243 72 171))
+      (a/bs (list 72 137 231 49 192 185 20 0 0 0 243 72 171))
       ;; mov rsp->rbx; lea 128(rsp)->rbp
-      (bs (list 72 137 227 72 141 172 36 128 0 0 0))
+      (a/bs (list 72 137 227 72 141 172 36 128 0 0 0))
       ;; io[0]=r10(a0), io[1]=r8(a1), io[2]=r9(a2), meta[0]=r13(st)
-      (bs (list 76 137 19 76 137 67 8 76 137 75 16 76 137 109 0))
+      (a/bs (list 76 137 19 76 137 67 8 76 137 75 16 76 137 109 0))
       ;; meta[1] = sl > 0 ? sl : 0
-      (bs (list 49 192 77 133 246 73 15 79 198 72 137 69 8))
-      (lbl "loop")
+      (a/bs (list 49 192 77 133 246 73 15 79 198 72 137 69 8))
+      (a/lbl "loop")
       ;; meta[3] = 0; uapp2_rt_guard(io, 128, meta, 32) (sym 2)
-      (bs (list 72 199 69 24 0 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
-      (x-call-sym 2)
-      (bs (list 72 133 192)) (x-je "efault")
+      (a/bs (list 72 199 69 24 0 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
+      (a/x-call-sym 2)
+      (a/bs (list 72 133 192)) (a/x-je "efault")
       ;; mem = io[11] ? io[11] : st; ml = io[11] ? io[12] : 0
-      (bs (list 76 139 67 88 76 139 75 96 77 133 192)) (x-jne "has_mem")
-      (bs (list 77 137 232 69 49 201))
-      (lbl "has_mem")
+      (a/bs (list 76 139 67 88 76 139 75 96 77 133 192)) (a/x-jne "has_mem")
+      (a/bs (list 77 137 232 69 49 201))
+      (a/lbl "has_mem")
       ;; act = step(st, sl, io, 128, mem, ml)
-      (bs (list 76 137 239 76 137 246 72 137 218 185 128 0 0 0 65 255 212))
+      (a/bs (list 76 137 239 76 137 246 72 137 218 185 128 0 0 0 65 255 212))
       ;; Dispatch act == 0..9
-      (bs (list 72 133 192)) (x-je "ret_io0")
-      (x-cmp-rax-i8 1) (x-je "act1")
-      (x-cmp-rax-i8 2) (x-je "act2")
-      (x-cmp-rax-i8 3) (x-je "act3")
-      (x-cmp-rax-i8 4) (x-je "act4")
-      (x-cmp-rax-i8 5) (x-je "act5")
-      (x-cmp-rax-i8 6) (x-je "act6")
-      (x-cmp-rax-i8 7) (x-je "act78")
-      (x-cmp-rax-i8 8) (x-je "act78")
-      (x-cmp-rax-i8 9) (x-je "loop")
+      (a/bs (list 72 133 192)) (a/x-je "ret_io0")
+      (x-cmp-rax-i8 1) (a/x-je "act1")
+      (x-cmp-rax-i8 2) (a/x-je "act2")
+      (x-cmp-rax-i8 3) (a/x-je "act3")
+      (x-cmp-rax-i8 4) (a/x-je "act4")
+      (x-cmp-rax-i8 5) (a/x-je "act5")
+      (x-cmp-rax-i8 6) (a/x-je "act6")
+      (x-cmp-rax-i8 7) (a/x-je "act78")
+      (x-cmp-rax-i8 8) (a/x-je "act78")
+      (x-cmp-rax-i8 9) (a/x-je "loop")
       ;; default: return AOS_EINVAL (-22)
-      (bs (list 72 199 192 234 255 255 255)) (x-jmp "epilogue")))
+      (a/bs (list 72 199 192 234 255 255 255)) (a/x-jmp "epilogue")))
 
   ;; Build act 1..8 handlers and epilogue for uapp_run_machine.
   (def- uapp-rt-body () -> (list any)
     (list
-      (lbl "ret_io0") (bs (list 72 139 3)) (x-jmp "epilogue")
-      (lbl "efault") (bs (list 72 199 192 242 255 255 255)) (x-jmp "epilogue")
+      (a/lbl "ret_io0") (a/bs (list 72 139 3)) (a/x-jmp "epilogue")
+      (a/lbl "efault") (a/bs (list 72 199 192 242 255 255 255)) (a/x-jmp "epilogue")
       ;; act 1: sys6(io[0..5]) -> io[6]; uapp2_rt_guard(meta[3]=1)
-      (lbl "act1")
-      (bs (list 72 139 3 72 139 123 8 72 139 115 16 72 139 83 24 76 139 83 32 76 139 67 40
+      (a/lbl "act1")
+      (a/bs (list 72 139 3 72 139 123 8 72 139 115 16 72 139 83 24 76 139 83 32 76 139 67 40
                 15 5 72 137 67 48))
-      (bs (list 72 199 69 24 1 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
-      (x-call-sym 2) (x-jmp "loop")
+      (a/bs (list 72 199 69 24 1 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
+      (a/x-call-sym 2) (a/x-jmp "loop")
       ;; act 2: cap_sys_send (SYS_IPC_SEND_MOVE=6, r8=0, r9=0) -> io[6]=rax, io[7]=rdx
-      (lbl "act2")
-      (bs (list 184 6 0 0 0 72 139 59 72 139 115 8 72 139 83 16 76 139 83 24
+      (a/lbl "act2")
+      (a/bs (list 184 6 0 0 0 72 139 59 72 139 115 8 72 139 83 16 76 139 83 24
                 69 49 192 69 49 201 15 5 72 137 67 48 72 137 83 56))
-      (x-jmp "loop")
+      (a/x-jmp "loop")
       ;; act 3: cap_sys_recv (nr=(int)io[0]?8:7, rdi=8, rdx=r8=r9=r10=0) -> io[6..10]; guard(3)
-      (lbl "act3")
-      (bs (list 184 7 0 0 0 185 8 0 0 0 131 59 0 15 69 193
+      (a/lbl "act3")
+      (a/bs (list 184 7 0 0 0 185 8 0 0 0 131 59 0 15 69 193
                 191 8 0 0 0 49 210 69 49 192 69 49 201 69 49 210 15 5
                 72 137 67 48 72 137 83 56 76 137 67 64 76 137 75 72 76 137 83 80))
-      (bs (list 72 199 69 24 3 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
-      (x-call-sym 2) (x-jmp "loop")
+      (a/bs (list 72 199 69 24 3 0 0 0 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
+      (a/x-call-sym 2) (a/x-jmp "loop")
       ;; act 4: cap_sys_floor (SYS_FLOOR_OP=24) -> io[6]=rax, io[7]=rdx
-      (lbl "act4")
-      (bs (list 184 24 0 0 0 72 139 59 72 139 115 8 49 210 69 49 210 69 49 192 69 49 201
+      (a/lbl "act4")
+      (a/bs (list 184 24 0 0 0 72 139 59 72 139 115 8 49 210 69 49 210 69 49 192 69 49 201
                 15 5 72 137 67 48 72 137 83 56))
-      (x-jmp "loop")
+      (a/x-jmp "loop")
       ;; act 5: cap_sys_keystore (SYS_KEYSTORE_OP=27, rdx=r10=0, r8=io[2], r9=io[3]) -> io[6..7]
-      (lbl "act5")
-      (bs (list 184 27 0 0 0 72 139 59 72 139 115 8 49 210 69 49 210 76 139 67 16 76 139 75 24
+      (a/lbl "act5")
+      (a/bs (list 184 27 0 0 0 72 139 59 72 139 115 8 49 210 69 49 210 76 139 67 16 76 139 75 24
                 15 5 72 137 67 48 72 137 83 56))
-      (x-jmp "loop")
+      (a/x-jmp "loop")
       ;; act 6: 512x pause + sys0(SYS_YIELD=14)
-      (lbl "act6")
-      (bs (list 185 0 2 0 0))
-      (lbl "pause_l") (bs (list 243 144 255 201)) (x-jne "pause_l")
-      (bs (list 184 14 0 0 0 49 255 49 246 49 210 69 49 210 69 49 192 15 5))
-      (x-jmp "loop")
+      (a/lbl "act6")
+      (a/bs (list 185 0 2 0 0))
+      (a/lbl "pause_l") (a/bs (list 243 144 255 201)) (a/x-jne "pause_l")
+      (a/bs (list 184 14 0 0 0 49 255 49 246 49 210 69 49 210 69 49 192 15 5))
+      (a/x-jmp "loop")
       ;; act 7/8: guard(act), then uapp2_mem_op (sym 3)
-      (lbl "act78")
-      (bs (list 72 137 69 24 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
-      (x-call-sym 2)
-      (bs (list 72 133 192)) (x-je "efault")
-      (bs (list 72 131 125 24 7)) (x-jne "act8")
+      (a/lbl "act78")
+      (a/bs (list 72 137 69 24 72 137 223 190 128 0 0 0 72 137 234 185 32 0 0 0))
+      (a/x-call-sym 2)
+      (a/bs (list 72 133 192)) (a/x-je "efault")
+      (a/bs (list 72 131 125 24 7)) (a/x-jne "act8")
       ;; act 7: uapp2_mem_op(io[0], io[2], io[1], io[2], 1)
-      (bs (list 72 139 59 72 139 115 16 72 139 83 8 72 137 241 65 184 1 0 0 0))
-      (x-call-sym 3) (x-jmp "loop")
+      (a/bs (list 72 139 59 72 139 115 16 72 139 83 8 72 137 241 65 184 1 0 0 0))
+      (a/x-call-sym 3) (a/x-jmp "loop")
       ;; act 8: uapp2_mem_op(io[0], io[2], 0, 0, ((u8)io[1]) << 8)
-      (lbl "act8")
-      (bs (list 72 139 59 72 139 115 16 49 210 49 201 68 15 182 67 8 65 193 224 8))
-      (x-call-sym 3) (x-jmp "loop")
+      (a/lbl "act8")
+      (a/bs (list 72 139 59 72 139 115 16 49 210 49 201 68 15 182 67 8 65 193 224 8))
+      (a/x-call-sym 3) (a/x-jmp "loop")
       ;; Epilogue
-      (lbl "epilogue")
-      (bs (list 72 129 196 160 0 0 0 65 94 65 93 65 92 93 91 195))))
+      (a/lbl "epilogue")
+      (a/bs (list 72 129 196 160 0 0 0 65 94 65 93 65 92 93 91 195))))
 
   ;; Build Ring-3 syscall and scalar memory/LE-load-store helpers for x64_uapp_rt.o (0 SIMD/x87).
   ;; Calls uapp2_mem_op (sym 3) via tail-jump for u_memset/u_memcpy/u_memeq.
   (def- uapp-rt-files-helpers () -> (list any)
     (list
       ;; sys6(rdi=n, rsi=a, rdx=b, rcx=c, r8=d, r9=e)
-      (lbl "sys6")
-      (bs (list 72 137 248 72 137 247 72 137 214 72 137 202
+      (a/lbl "sys6")
+      (a/bs (list 72 137 248 72 137 247 72 137 214 72 137 202
                 77 137 194 77 137 200 69 49 201 15 5 195))
       ;; cap_sys_send(cap, msg, va, rtok, out_tok)
-      (lbl "cap_sys_send")
-      (bs (list 65 80 184 6 0 0 0 73 137 202 69 49 192 69 49 201 15 5
+      (a/lbl "cap_sys_send")
+      (a/bs (list 65 80 184 6 0 0 0 73 137 202 69 49 192 69 49 201 15 5
                 89 72 133 201 116 3 72 137 17 195))
       ;; cap_sys_send_desc(cap, msg, va, rtok, desc)
-      (lbl "cap_sys_send_desc")
-      (bs (list 184 6 0 0 0 73 137 202 69 49 201 15 5 195))
+      (a/lbl "cap_sys_send_desc")
+      (a/bs (list 184 6 0 0 0 73 137 202 69 49 201 15 5 195))
       ;; cap_sys_keystore(ks_cap, op, buf_va, buf_len, out_outcome)
-      (lbl "cap_sys_keystore")
-      (bs (list 65 80 184 27 0 0 0 73 137 208 73 137 201 49 210 69 49 210 15 5
+      (a/lbl "cap_sys_keystore")
+      (a/bs (list 65 80 184 27 0 0 0 73 137 208 73 137 201 49 210 69 49 210 15 5
                 89 72 133 201 116 3 72 137 17 195))
       ;; cap_sys_recv(wait, out_rdx, out_page, out_src_gen, out_rtok)
-      (lbl "cap_sys_recv")
-      (bs (list 86 82 81 65 80 184 7 0 0 0 185 8 0 0 0 133 255 15 69 193
+      (a/lbl "cap_sys_recv")
+      (a/bs (list 86 82 81 65 80 184 7 0 0 0 185 8 0 0 0 133 255 15 69 193
                 191 8 0 0 0 49 210 69 49 192 69 49 201 69 49 210 15 5
                 89 72 133 201 116 3 76 137 17
                 89 72 133 201 116 3 76 137 9
                 89 72 133 201 116 3 76 137 1
                 89 72 133 201 116 3 72 137 17 195))
       ;; u_g16/u_g32/u_g64/u_p16/u_p32/u_p64
-      (lbl "u_g16") (bs (list 15 183 4 55 195))
-      (lbl "u_g32") (bs (list 139 4 55 195))
-      (lbl "u_g64") (bs (list 72 139 4 55 195))
-      (lbl "u_p16") (bs (list 102 137 20 55 195))
-      (lbl "u_p32") (bs (list 137 20 55 195))
-      (lbl "u_p64") (bs (list 72 137 20 55 195))
+      (a/lbl "u_g16") (a/bs (list 15 183 4 55 195))
+      (a/lbl "u_g32") (a/bs (list 139 4 55 195))
+      (a/lbl "u_g64") (a/bs (list 72 139 4 55 195))
+      (a/lbl "u_p16") (a/bs (list 102 137 20 55 195))
+      (a/lbl "u_p32") (a/bs (list 137 20 55 195))
+      (a/lbl "u_p64") (a/bs (list 72 137 20 55 195))
       ;; u_memset(d, v, n) -> uapp2_mem_op(d, n, 0, 0, ((u8)v) << 8)
-      (lbl "u_memset")
-      (bs (list 68 15 182 198 65 193 224 8 72 137 214 49 210 49 201))
-      (x-jmp-sym 3)
+      (a/lbl "u_memset")
+      (a/bs (list 68 15 182 198 65 193 224 8 72 137 214 49 210 49 201))
+      (a/x-jmp-sym 3)
       ;; u_memcpy(d, s, n) -> uapp2_mem_op(d, n, s, n, 1)
-      (lbl "u_memcpy")
-      (bs (list 72 137 209 72 137 242 72 137 206 65 184 1 0 0 0))
-      (x-jmp-sym 3)
+      (a/lbl "u_memcpy")
+      (a/bs (list 72 137 209 72 137 242 72 137 206 65 184 1 0 0 0))
+      (a/x-jmp-sym 3)
       ;; u_memeq(a, b, n) -> uapp2_mem_op(a, n, b, n, 2)
-      (lbl "u_memeq")
-      (bs (list 72 137 209 72 137 242 72 137 206 65 184 2 0 0 0))
-      (x-jmp-sym 3)
+      (a/lbl "u_memeq")
+      (a/bs (list 72 137 209 72 137 242 72 137 206 65 184 2 0 0 0))
+      (a/x-jmp-sym 3)
       ;; uapp_files_sys(rdi=act, rsi=io, rdx=rep): dispatches files_fsm act 1/2/6 in Ring-3.
-      (lbl "uapp_files_sys")
-      (bs (list 83 72 137 243 72 131 255 1)) (x-jne "fs_a2")
+      (a/lbl "uapp_files_sys")
+      (a/bs (list 83 72 137 243 72 131 255 1)) (a/x-jne "fs_a2")
       ;; act 1: sys6(io[0..5]) -> io[6]
-      (bs (list 72 139 59 72 139 115 8 72 139 83 16 72 139 75 24 76 139 67 32 76 139 75 40))
-      (rel32 (list 232) "sys6")
-      (bs (list 72 137 67 48 91 195))
-      (lbl "fs_a2")
-      (bs (list 72 131 255 2)) (x-jne "fs_a6")
+      (a/bs (list 72 139 59 72 139 115 8 72 139 83 16 72 139 75 24 76 139 67 32 76 139 75 40))
+      (a/rel32 (list 232) "sys6")
+      (a/bs (list 72 137 67 48 91 195))
+      (a/lbl "fs_a2")
+      (a/bs (list 72 131 255 2)) (a/x-jne "fs_a6")
       ;; act 2: cap_sys_recv(1, &io[7], &io[8], &io[9], &io[10]) -> io[6]
-      (x-mov-imm32-r 191 1)
-      (bs (list 72 141 115 56 72 141 83 64 72 141 75 72 76 141 67 80))
-      (rel32 (list 232) "cap_sys_recv")
-      (bs (list 72 137 67 48 91 195))
-      (lbl "fs_a6")
+      (a/x-mov-imm32 191 1)
+      (a/bs (list 72 141 115 56 72 141 83 64 72 141 75 72 76 141 67 80))
+      (a/rel32 (list 232) "cap_sys_recv")
+      (a/bs (list 72 137 67 48 91 195))
+      (a/lbl "fs_a6")
       ;; act 6: if (rep && io[3]>0) u_memcpy(U_HEAP+12360, rep, io[3]); cap_sys_send_desc(0, io[0], U_HEAP+12288, io[1], io[2])
-      (bs (list 72 133 210)) (x-je "fs_a6s")
-      (bs (list 72 139 67 24 72 133 192)) (x-je "fs_a6s")
-      (x-mov-imm32-r 191 1074802760)
-      (bs (list 72 137 214 72 137 194))
-      (rel32 (list 232) "u_memcpy")
-      (lbl "fs_a6s")
-      (bs (list 49 255 72 139 51))
-      (x-mov-imm32-r 186 1074802688)
-      (bs (list 72 139 75 8 76 139 67 16))
-      (rel32 (list 232) "cap_sys_send_desc")
-      (bs (list 72 137 67 48 91 195))
-      (lbl "rt_end")))
-
-  ;; Build ELF64 function symbol entries from ordered label names and pass-1 offset map.
-  (def- fn-syms-from-lbls ((names (list str)) (lbls (map str i64)) (acc (list (vec any)))) -> (list (vec any))
-    (if (or (null names) (null (cdr names))) (reverse acc)
-      (let* ((nm (car names))
-             (nx (car (cdr names)))
-             (off (get lbls nm))
-             (sz (fx- (get lbls nx) off)))
-        (fn-syms-from-lbls (cdr names) lbls (cons (vec nm 1 2 1 off sz) acc)))))
+      (a/bs (list 72 133 210)) (a/x-je "fs_a6s")
+      (a/bs (list 72 139 67 24 72 133 192)) (a/x-je "fs_a6s")
+      (a/x-mov-imm32 191 1074802760)
+      (a/bs (list 72 137 214 72 137 194))
+      (a/rel32 (list 232) "u_memcpy")
+      (a/lbl "fs_a6s")
+      (a/bs (list 49 255 72 139 51))
+      (a/x-mov-imm32 186 1074802688)
+      (a/bs (list 72 139 75 8 76 139 67 16))
+      (a/rel32 (list 232) "cap_sys_send_desc")
+      (a/bs (list 72 137 67 48 91 195))
+      (a/lbl "rt_end")))
 
   ;; Emit shared x64_uapp_rt.o exporting uapp_run_machine + Ring-3 syscall/mem helpers.
   (def emit-uapp-rt-obj ((out-path str)) -> bool !fs
-    (let* ((items (append (cons (lbl "uapp_run_machine") (uapp-rt-head))
+    (let* ((items (append (cons (a/lbl "uapp_run_machine") (uapp-rt-head))
                           (append (uapp-rt-body) (uapp-rt-files-helpers))))
-           (lbls (asm-pass1 items 0 (map)))
-           (res (asm-pass2 items 0 lbls nil nil))
-           (text (car res))
-           (r-tx (encode-relas (cdr res) nil))
+           (lnk (a/asm-link items))
+           (text (str (at lnk 0)))
+           (r-tx (str (at lnk 1)))
+           (lbls (at lnk 2))
            (fn-names (list "uapp_run_machine" "sys6" "cap_sys_send" "cap_sys_send_desc"
                            "cap_sys_keystore" "cap_sys_recv" "u_g16" "u_g32" "u_g64"
                            "u_p16" "u_p32" "u_p64" "u_memset" "u_memcpy" "u_memeq"
                            "uapp_files_sys"))
-           (st-pr (build-strtab (append (list "uapp_run_machine" "uapp2_rt_guard" "uapp2_mem_op")
-                                        (cdr fn-names))))
-           (fn-syms (fn-syms-from-lbls (append fn-names (list "rt_end")) lbls nil))
+           (fn-syms (a/fn-syms-from-lbls (append fn-names (list "rt_end")) lbls nil))
            (syms (append (list (vec "" 0 0 0 0 0)
                                (car fn-syms)
                                (vec "uapp2_rt_guard" 1 2 0 0 0)
                                (vec "uapp2_mem_op" 1 2 0 0 0))
-                         (cdr fn-syms)))
-           (symtab (encode-syms syms (cdr st-pr) nil)))
-      (write-rel-obj out-path text "" 0 r-tx symtab 1 (car st-pr))))
+                         (cdr fn-syms))))
+      (a/write-elf-obj-ctrl out-path text "" 0 r-tx syms 1)))
 
   ;; Build common prologue, mem selector, uprog_leaf_run call, and act 0..4/9 handlers for user_program.
   ;; Symbols: 1=g_st, 2=ctrl, 3=user_main, 4=uprog_leaf_run, 5=entry_fpu, 6=fpu_stress (when kind==1).
@@ -443,150 +255,150 @@
     (append
       (list
         ;; push rbx,rbp,r12,r13,r14; sub $96,%rsp; save a0->r12, a1->r13, a2->r14
-        (bs (list 83 85 65 84 65 85 65 86 72 131 236 96
+        (a/bs (list 83 85 65 84 65 85 65 86 72 131 236 96
                   73 137 252 73 137 245 73 137 214))
         ;; zero io[0..11] (12 qwords)
-        (bs (list 72 137 231 49 192 185 12 0 0 0 243 72 171))
+        (a/bs (list 72 137 231 49 192 185 12 0 0 0 243 72 171))
         ;; rbx=rsp, rbp=g_st (sym 1)
-        (bs (list 72 137 227))
-        (sym-rel (list 72 141 45) 1 2 -4)
+        (a/bs (list 72 137 227))
+        (a/sym-rel-bs (list 72 141 45) 1 2 -4)
         ;; io[0]=kind, io[1]=r12, io[2]=r13, io[3]=r14
-        (cat (bs (list 72 199 3)) (u32le kind))
-        (bs (list 76 137 99 8 76 137 107 16 76 137 115 24))
-        (lbl "loop")
+        (cat (a/bs (list 72 199 3)) (a/u32le kind))
+        (a/bs (list 76 137 99 8 76 137 107 16 76 137 115 24))
+        (a/lbl "loop")
         ;; s = io[10] (80(%rbx)) -> mem(%r8), ml(%r9)
         (x-mov-rbx-off-reg 67 80)
-        (bs (list 72 133 192)) (x-jne "s1")
-        (bs (list 73 137 232 69 49 201)) (x-jmp "do_call")
-        (lbl "s1") (x-cmp-rax-i8 1) (x-jne "s2")
-        (sym-rel (list 76 141 5) 5 2 -4)
-        (cat (bs (list 65 185)) (u32le 528)) (x-jmp "do_call")
-        (lbl "s2") (x-cmp-rax-i8 2) (x-jne "s3")
-        (cat (bs (list 65 184)) (u32le 1075380224))
-        (cat (bs (list 65 185)) (u32le 8192)) (x-jmp "do_call")
-        (lbl "s3") (x-cmp-rax-i8 3) (x-jne "s4")
-        (cat (bs (list 65 184)) (u32le 1074790400))
-        (cat (bs (list 65 185)) (u32le 4096)) (x-jmp "do_call")
-        (lbl "s4")
+        (a/bs (list 72 133 192)) (a/x-jne "s1")
+        (a/bs (list 73 137 232 69 49 201)) (a/x-jmp "do_call")
+        (a/lbl "s1") (x-cmp-rax-i8 1) (a/x-jne "s2")
+        (a/sym-rel-bs (list 76 141 5) 5 2 -4)
+        (cat (a/bs (list 65 185)) (a/u32le 528)) (a/x-jmp "do_call")
+        (a/lbl "s2") (x-cmp-rax-i8 2) (a/x-jne "s3")
+        (cat (a/bs (list 65 184)) (a/u32le 1075380224))
+        (cat (a/bs (list 65 185)) (a/u32le 8192)) (a/x-jmp "do_call")
+        (a/lbl "s3") (x-cmp-rax-i8 3) (a/x-jne "s4")
+        (cat (a/bs (list 65 184)) (a/u32le 1074790400))
+        (cat (a/bs (list 65 185)) (a/u32le 4096)) (a/x-jmp "do_call")
+        (a/lbl "s4")
         ;; mem = U_MOVE(0x40180000) + ((s - 4) << 12), ml = 4096
-        (bs (list 72 131 232 4 72 193 224 12))
-        (cat (bs (list 72 5)) (u32le 1075314688))
-        (bs (list 73 137 192))
-        (cat (bs (list 65 185)) (u32le 4096))
-        (lbl "do_call")
+        (a/bs (list 72 131 232 4 72 193 224 12))
+        (cat (a/bs (list 72 5)) (a/u32le 1075314688))
+        (a/bs (list 73 137 192))
+        (cat (a/bs (list 65 185)) (a/u32le 4096))
+        (a/lbl "do_call")
         ;; act = uprog_leaf_run(st, 1280, io, 96, mem, ml) (sym 4)
-        (bs (list 72 137 239)) (x-mov-imm32-r 190 1280)
-        (bs (list 72 137 218)) (x-mov-imm32-r 185 96)
-        (x-call-sym 4)
+        (a/bs (list 72 137 239)) (a/x-mov-imm32 190 1280)
+        (a/bs (list 72 137 218)) (a/x-mov-imm32 185 96)
+        (a/x-call-sym 4)
         ;; Common act dispatch
-        (bs (list 72 133 192)) (x-je "ret_io0")
-        (x-cmp-rax-i8 1) (x-je "act1")
-        (x-cmp-rax-i8 2) (x-je "act2")
-        (x-cmp-rax-i8 3) (x-je "act3")
-        (x-cmp-rax-i8 4) (x-je "act4"))
+        (a/bs (list 72 133 192)) (a/x-je "ret_io0")
+        (x-cmp-rax-i8 1) (a/x-je "act1")
+        (x-cmp-rax-i8 2) (a/x-je "act2")
+        (x-cmp-rax-i8 3) (a/x-je "act3")
+        (x-cmp-rax-i8 4) (a/x-je "act4"))
       (cond
-        ((fx= kind 0) (list (x-cmp-rax-i8 6) (x-je "act6") (x-cmp-rax-i8 7) (x-je "act7")))
-        ((fx= kind 1) (list (x-cmp-rax-i8 5) (x-je "act5")))
-        ((fx= kind 6) (list (x-cmp-rax-i8 8) (x-je "act8")))
+        ((fx= kind 0) (list (x-cmp-rax-i8 6) (a/x-je "act6") (x-cmp-rax-i8 7) (a/x-je "act7")))
+        ((fx= kind 1) (list (x-cmp-rax-i8 5) (a/x-je "act5")))
+        ((fx= kind 6) (list (x-cmp-rax-i8 8) (a/x-je "act8")))
         (t nil))
       (list
-        (x-cmp-rax-i8 9) (x-je "loop")
-        (bs (list 72 199 192 234 255 255 255)) (x-jmp "epilogue")
-        (lbl "ret_io0") (bs (list 72 139 3)) (x-jmp "epilogue")
+        (x-cmp-rax-i8 9) (a/x-je "loop")
+        (a/bs (list 72 199 192 234 255 255 255)) (a/x-jmp "epilogue")
+        (a/lbl "ret_io0") (a/bs (list 72 139 3)) (a/x-jmp "epilogue")
         ;; act 1: sys6(io[0..5]) -> io[6]
-        (lbl "act1")
-        (bs (list 72 139 3 72 139 123 8 72 139 115 16 72 139 83 24 76 139 83 32 76 139 67 40
+        (a/lbl "act1")
+        (a/bs (list 72 139 3 72 139 123 8 72 139 115 16 72 139 83 24 76 139 83 32 76 139 67 40
                   15 5 72 137 67 48))
-        (x-jmp "loop")
+        (a/x-jmp "loop")
         ;; act 2: sys_recv(io[0], io[1], &io[7], &io[8])
-        (lbl "act2")
-        (bs (list 72 139 3 72 139 123 8 49 210 69 49 192 15 5
+        (a/lbl "act2")
+        (a/bs (list 72 139 3 72 139 123 8 49 210 69 49 192 15 5
                   72 137 67 48 72 137 83 56 76 137 67 64))
-        (x-jmp "loop")
+        (a/x-jmp "loop")
         ;; act 3: sys3(SYS_CONSOLE_WRITE=15, 0, st+io[0], io[1]) -> io[6]
-        (lbl "act3")
-        (bs (list 184 15 0 0 0 49 255 72 139 51 72 1 238 72 139 83 8
+        (a/lbl "act3")
+        (a/bs (list 184 15 0 0 0 49 255 72 139 51 72 1 238 72 139 83 8
                   69 49 210 69 49 192 15 5 72 137 67 48))
-        (x-jmp "loop")
+        (a/x-jmp "loop")
         ;; act 4: return *(volatile u64 *)U_HEAP(0x40100000)
-        (lbl "act4")
-        (x-mov-imm32-r 184 1074790400) (bs (list 72 139 0)) (x-jmp "epilogue"))))
+        (a/lbl "act4")
+        (a/x-mov-imm32 184 1074790400) (a/bs (list 72 139 0)) (a/x-jmp "epilogue"))))
 
   ;; Build KIND_BENCH (0) act 6 (spin/flag-leak/sgdt) and act 7 (rdtsc syscall timing) handlers.
   (def- uprog-bench-ext () -> (list any)
     (list
-      (lbl "act6")
-      (bs (list 72 139 3 72 133 192)) (x-jne "b1")
-      (lbl "b0") (bs (list 235 254))
-      (lbl "b1") (x-cmp-rax-i8 1) (x-jne "b2")
-      (sym-rel (list 72 141 13) 2 2 -4)
-      (lbl "b1l") (bs (list 72 255 1 235 251))
-      (lbl "b2") (x-cmp-rax-i8 2) (x-jne "b10")
-      (sym-rel (list 72 141 13) 2 2 -4)
-      (x-mov-imm32-r 186 1075445760)
-      (lbl "b2l") (bs (list 72 139 2 72 137 65 8 72 255 1 235 244))
-      (lbl "b10") (x-cmp-rax-i8 10) (x-jne "b11")
-      (bs (list 253 156 72 129 12 36 0 0 4 0 157 15 11))
-      (lbl "b11") (x-cmp-rax-i8 11) (x-jne "b12")
-      (x-mov-imm32-r 185 1075445760)
-      (bs (list 253 156 72 129 12 36 0 0 4 0 157 72 139 1 15 11))
-      (lbl "b12") (x-cmp-rax-i8 12) (x-jne "b13")
-      (bs (list 253 156 72 129 12 36 0 0 4 0 157 244 15 11))
-      (lbl "b13") (x-cmp-rax-i8 13) (x-jne "loop")
+      (a/lbl "act6")
+      (a/bs (list 72 139 3 72 133 192)) (a/x-jne "b1")
+      (a/lbl "b0") (a/bs (list 235 254))
+      (a/lbl "b1") (x-cmp-rax-i8 1) (a/x-jne "b2")
+      (a/sym-rel-bs (list 72 141 13) 2 2 -4)
+      (a/lbl "b1l") (a/bs (list 72 255 1 235 251))
+      (a/lbl "b2") (x-cmp-rax-i8 2) (a/x-jne "b10")
+      (a/sym-rel-bs (list 72 141 13) 2 2 -4)
+      (a/x-mov-imm32 186 1075445760)
+      (a/lbl "b2l") (a/bs (list 72 139 2 72 137 65 8 72 255 1 235 244))
+      (a/lbl "b10") (x-cmp-rax-i8 10) (a/x-jne "b11")
+      (a/bs (list 253 156 72 129 12 36 0 0 4 0 157 15 11))
+      (a/lbl "b11") (x-cmp-rax-i8 11) (a/x-jne "b12")
+      (a/x-mov-imm32 185 1075445760)
+      (a/bs (list 253 156 72 129 12 36 0 0 4 0 157 72 139 1 15 11))
+      (a/lbl "b12") (x-cmp-rax-i8 12) (a/x-jne "b13")
+      (a/bs (list 253 156 72 129 12 36 0 0 4 0 157 244 15 11))
+      (a/lbl "b13") (x-cmp-rax-i8 13) (a/x-jne "loop")
       ;; lea ctrl+16(%rip), %rcx; sgdt (%rcx); ud2
-      (sym-rel (list 72 141 13) 2 2 12)
-      (bs (list 15 1 1 15 11))
+      (a/sym-rel-bs (list 72 141 13) 2 2 12)
+      (a/bs (list 15 1 1 15 11))
       ;; act 7: lfence; rdtsc; loop io[0] * sys0(SYS_CLOCK_NS=13); io[6] = (rdtsc()-t0)/io[0]
-      (lbl "act7")
-      (bs (list 15 174 232 15 49 72 193 226 32 72 9 208 73 137 196
+      (a/lbl "act7")
+      (a/bs (list 15 174 232 15 49 72 193 226 32 72 9 208 73 137 196
                 76 139 43 69 49 246))
-      (lbl "bt_chk")
-      (bs (list 77 57 238)) (x-jae "bt_done")
-      (bs (list 184 13 0 0 0 49 255 49 246 49 210 69 49 210 69 49 192 15 5 73 255 198))
-      (x-jmp "bt_chk")
-      (lbl "bt_done")
-      (bs (list 15 174 232 15 49 72 193 226 32 72 9 208
+      (a/lbl "bt_chk")
+      (a/bs (list 77 57 238)) (a/x-jae "bt_done")
+      (a/bs (list 184 13 0 0 0 49 255 49 246 49 210 69 49 210 69 49 192 15 5 73 255 198))
+      (a/x-jmp "bt_chk")
+      (a/lbl "bt_done")
+      (a/bs (list 15 174 232 15 49 72 193 226 32 72 9 208
                 76 41 224 49 210 73 247 245 72 137 67 48))
-      (x-jmp "loop")))
+      (a/x-jmp "loop")))
 
   ;; Build KIND_FPU (1) act 5 (fpu_stress call, sym 6) handler.
   (def- uprog-fpu-ext () -> (list any)
     (list
-      (lbl "act5")
-      (bs (list 72 137 239 72 139 51 72 139 83 8 72 139 75 16))
-      (x-call-sym 6)
+      (a/lbl "act5")
+      (a/bs (list 72 137 239 72 139 51 72 139 83 8 72 139 75 16))
+      (a/x-call-sym 6)
       (x-mov-reg-rbx-off 67 48)
-      (x-jmp "loop")))
+      (a/x-jmp "loop")))
 
   ;; Build KIND_ROGUE (6) act 8 fault-injection cases 1..12.
   (def- uprog-rogue-ext () -> (list any)
     (list
-      (lbl "act8")
-      (bs (list 72 139 3))
-      (x-cmp-rax-i8 1) (x-jne "r2")
-      (x-mov-imm32-r 185 2097152) (bs (list 72 199 1 1 0 0 0)) (x-jmp "loop")
-      (lbl "r2") (x-cmp-rax-i8 2) (x-jne "r3")
-      (bs (list 49 201 72 139 1)) (x-jmp "epilogue")
-      (lbl "r3") (x-cmp-rax-i8 3) (x-jne "r4")
-      (x-mov-imm32-r 184 1074266112) (bs (list 255 208)) (x-jmp "loop")
-      (lbl "r4") (x-cmp-rax-i8 4) (x-jne "r5")
-      (x-mov-imm32-r 184 1073741824) (bs (list 198 0 204)) (x-jmp "loop")
-      (lbl "r5") (x-cmp-rax-i8 5) (x-jne "r6")
-      (bs (list 15 11)) (x-jmp "loop")
-      (lbl "r6") (x-cmp-rax-i8 6) (x-jne "r7")
-      (bs (list 49 201)) (x-mov-imm32-r 184 1000) (bs (list 49 210 72 247 241)) (x-jmp "epilogue")
-      (lbl "r7") (x-cmp-rax-i8 7) (x-jne "r8")
-      (bs (list 250)) (x-jmp "loop")
-      (lbl "r8") (x-cmp-rax-i8 8) (x-jne "r9")
-      (bs (list 72 185 0 0 0 0 0 128 0 0 72 139 1)) (x-jmp "epilogue")
-      (lbl "r9") (x-cmp-rax-i8 9) (x-jne "r10")
-      (bs (list 73 137 228 72 188 0 0 0 0 0 128 0 0 184 14 0 0 0 15 5 76 137 228)) (x-jmp "loop")
-      (lbl "r10") (x-cmp-rax-i8 10) (x-jne "r11")
-      (bs (list 205 48)) (x-jmp "loop")
-      (lbl "r11") (x-cmp-rax-i8 11) (x-jne "r12")
-      (x-mov-imm32-r 185 1048576) (bs (list 72 139 1)) (x-jmp "epilogue")
-      (lbl "r12") (x-cmp-rax-i8 12) (x-jne "loop")
-      (bs (list 156 72 129 12 36 0 1 0 0 157 184 14 0 0 0 15 5)) (x-jmp "loop")))
+      (a/lbl "act8")
+      (a/bs (list 72 139 3))
+      (x-cmp-rax-i8 1) (a/x-jne "r2")
+      (a/x-mov-imm32 185 2097152) (a/bs (list 72 199 1 1 0 0 0)) (a/x-jmp "loop")
+      (a/lbl "r2") (x-cmp-rax-i8 2) (a/x-jne "r3")
+      (a/bs (list 49 201 72 139 1)) (a/x-jmp "epilogue")
+      (a/lbl "r3") (x-cmp-rax-i8 3) (a/x-jne "r4")
+      (a/x-mov-imm32 184 1074266112) (a/bs (list 255 208)) (a/x-jmp "loop")
+      (a/lbl "r4") (x-cmp-rax-i8 4) (a/x-jne "r5")
+      (a/x-mov-imm32 184 1073741824) (a/bs (list 198 0 204)) (a/x-jmp "loop")
+      (a/lbl "r5") (x-cmp-rax-i8 5) (a/x-jne "r6")
+      (a/bs (list 15 11)) (a/x-jmp "loop")
+      (a/lbl "r6") (x-cmp-rax-i8 6) (a/x-jne "r7")
+      (a/bs (list 49 201)) (a/x-mov-imm32 184 1000) (a/bs (list 49 210 72 247 241)) (a/x-jmp "epilogue")
+      (a/lbl "r7") (x-cmp-rax-i8 7) (a/x-jne "r8")
+      (a/bs (list 250)) (a/x-jmp "loop")
+      (a/lbl "r8") (x-cmp-rax-i8 8) (a/x-jne "r9")
+      (a/bs (list 72 185 0 0 0 0 0 128 0 0 72 139 1)) (a/x-jmp "epilogue")
+      (a/lbl "r9") (x-cmp-rax-i8 9) (a/x-jne "r10")
+      (a/bs (list 73 137 228 72 188 0 0 0 0 0 128 0 0 184 14 0 0 0 15 5 76 137 228)) (a/x-jmp "loop")
+      (a/lbl "r10") (x-cmp-rax-i8 10) (a/x-jne "r11")
+      (a/bs (list 205 48)) (a/x-jmp "loop")
+      (a/lbl "r11") (x-cmp-rax-i8 11) (a/x-jne "r12")
+      (a/x-mov-imm32 185 1048576) (a/bs (list 72 139 1)) (a/x-jmp "epilogue")
+      (a/lbl "r12") (x-cmp-rax-i8 12) (a/x-jne "loop")
+      (a/bs (list 156 72 129 12 36 0 1 0 0 157 184 14 0 0 0 15 5)) (a/x-jmp "loop")))
 
   ;; Emit u_<kind>.o for USER_KIND in 0..6 (bench, fpu, spawner, child, irqio, mover, rogue).
   (def emit-user-prog-obj ((kind i64) (out-path str)) -> bool !fs
@@ -594,20 +406,16 @@
                       ((fx= kind 1) (uprog-fpu-ext))
                       ((fx= kind 6) (uprog-rogue-ext))
                       (t nil)))
-           (epi (list (lbl "epilogue")
-                      (bs (list 72 131 196 96 65 94 65 93 65 92 93 91 195))))
-           (built (asm-link (append (uprog-common kind) (append ext epi))))
-           (text (car built))
-           (r-tx (cdr built))
-           (names (append (list "g_st" "ctrl" "user_main" "uprog_leaf_run" "entry_fpu")
-                          (if (fx= kind 1) (list "fpu_stress") nil)))
-           (st-pr (build-strtab names))
+           (epi (list (a/lbl "epilogue")
+                      (a/bs (list 72 131 196 96 65 94 65 93 65 92 93 91 195))))
+           (built (a/asm-link (append (uprog-common kind) (append ext epi))))
+           (text (str (at built 0)))
+           (r-tx (str (at built 1)))
            (syms (append (list (vec "" 0 0 0 0 0)
                                (vec "g_st" 0 1 3 0 1280)
                                (vec "ctrl" 1 1 2 0 4096)
                                (vec "user_main" 1 2 1 0 (len text))
                                (vec "uprog_leaf_run" 1 2 0 0 0)
                                (vec "entry_fpu" 1 1 0 0 0))
-                         (if (fx= kind 1) (list (vec "fpu_stress" 1 2 0 0 0)) nil)))
-           (symtab (encode-syms syms (cdr st-pr) nil)))
-      (write-rel-obj out-path text (zero-bytes 4096) 1280 r-tx symtab 2 (car st-pr)))))
+                         (if (fx= kind 1) (list (vec "fpu_stress" 1 2 0 0 0)) nil))))
+      (a/write-elf-obj-ctrl out-path text (a/zero-bytes 4096) 1280 r-tx syms 2))))
