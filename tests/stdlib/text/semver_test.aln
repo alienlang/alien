@@ -1,5 +1,5 @@
 ;;; Pure SemVer 2.0.0, requirement and resolver regressions for semver.
-(import semver :as sv)
+(import devtools.semver :as sv)
 (import result :as r)
 (import text_test_helpers :as th)
 

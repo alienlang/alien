@@ -1,12 +1,12 @@
-;;; lib/lsp_sx.aln -- Internal position-tracked reader tree, definition-header helpers and local scope walk
+;;; lib/devtools/lsp_sx.aln -- Internal position-tracked reader tree, definition-header helpers and local scope walk
 ;;;
-;;; Macro-free, 100% pure helper module imported only by lib/lsp.aln: the module-private reader node types and
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/lsp.aln: the module-private reader node types and
 ;;; frames, the binder found by the scope walk, and every walk over them that needs no public lsp type (the
 ;;; constructor test of match patterns arrives as a closure).
 
-(module lsp_sx
+(module devtools.lsp_sx
   (import result :as r)
-  (import lsp_util)
+  (import devtools.lsp_util)
   (export Sx SAtom SStr SBar pfx-s Frm make-frm frm-kind frm-s frm-items frm-pfx RErr make-rerr rerr-msg rerr-at
           rerr-soft LB lb-found lb-s lb-e lb-ss lb-se lb-what sx-start sx-end sx-sym sx-sym-p sx-kids sx-head
           rerr-none rerr-set frm-add frm-quote frm-node dot-penult-p map-syms header-end name-node form-text
