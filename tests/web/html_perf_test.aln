@@ -7,6 +7,7 @@
 ;;; Every fast path is compared against byte-at-a-time reference escapers defined here, against the HtmlNode tree
 ;;; renderer, and against the unchanged html-safe-url allowlist. main returns 42 when every check passes.
 
+(import result :as res)
 (import web.html :as wh)
 (import web.html_escape :as whe)
 (import web_unit_helpers :only (chk repeat-into))
@@ -556,9 +557,363 @@
       (chk "dx-128-nested-repeats" (equal (dx-nest-run 128) "x"))
       (chk "dx-140-nested-repeats-fail-closed" (equal (dx-nest-run 140) "")))))
 
+;; ---------------------------------------------------------------------------
+;; 6. SWAR short-span escaper, i64-digit-word, html-render-id-table-safe & affine builder
+;; ---------------------------------------------------------------------------
+
+;; Check strbuf-push-html-text! and html-escape-text against byte-at-a-time ref-text (with non-empty prefix).
+(def- swar-one-p ((s str)) -> bool
+  (let ((want (ref-text s)))
+    (and (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 4) "PFX") s)) (cat "PFX" want))
+         (equal (wh/html-escape-text s) want))))
+
+;; Single special byte k (0..4) placed at every position p (0..n-1) in a clean string of length n.
+(def- swar-singles-p ((n i64) (p i64) (k i64)) -> bool
+  (cond
+    ((fx>= p n) t)
+    ((fx>= k 5) (swar-singles-p n (fx+ p 1) 0))
+    (t (let* ((clean "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghij")
+              (s (cat (sub clean 0 p) (sub "\"&'<>" k (fx+ k 1)) (sub clean 0 (fx- n (fx+ p 1))))))
+         (and (swar-one-p s) (swar-singles-p n p (fx+ k 1)))))))
+
+;; Seeded random strings of length n with dense/sparse specials, controls and high bytes.
+(def- swar-rand-p ((n i64) (j i64)) -> bool
+  (if (fx>= j 8) t
+    (let* ((a "\"&'<>ab09 \t=/")
+           (s (rand-str a (fx+ (fx* n 97) (fx+ j 13)) n (strbuf-new (fx+ n 1)))))
+      (and (swar-one-p s) (swar-rand-p n (fx+ j 1))))))
+
+;; Exhaustive SWAR differential across lengths 0..40 plus 63/64/127/128.
+(def- swar-lens-p ((n i64)) -> bool
+  (if (fx> n 40)
+    (and (swar-singles-p 63 0 0) (swar-singles-p 64 0 0) (swar-rand-p 127 0) (swar-rand-p 128 0))
+    (and (swar-one-p (rep-str "a" n (strbuf-new (fx+ n 1))))
+         (swar-singles-p n 0 0) (swar-rand-p n 0) (swar-lens-p (fx+ n 1)))))
+
+;; Verify strbuf-push-i64-fast! and i64-digit-word across [lo..hi].
+(def- i64-fast-range-p ((v i64) (hi i64)) -> bool
+  (let* ((want (str v))
+         (got (strbuf-to-str (whe/strbuf-push-i64-fast! (strbuf-new 2) v)))
+         (d (whe/i64-digit-word v))
+         (d-ok (if (and (fx>= v 0) (fx< v 10000))
+                 (and (fx>= d 0) (equal (strbuf-to-str (whe/strbuf-push-digit-word! (strbuf-new 2) d)) want))
+                 (fx= d -1))))
+    (and (equal got want) d-ok (if (fx>= v hi) t (i64-fast-range-p (fx+ v 1) hi)))))
+
+;; Compare html-render-id-table-safe against html-render-table-page-safe (and tree-page).
+(def- id-table-eq-p ((label str) (tpre str) (tid (? i64)) (base i64) (cnt i64)
+                     (npre str) (npost str) (upfx str) (astr i64) (aurl str) (ltxt str)) -> bool
+  (let* ((doc (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+         (title (if (null tid) tpre (cat tpre (str tid))))
+         (ref-doc (wh/html-render-table-page-safe title base cnt
+                    (lambda ((uid i64)) -> str (cat npre (str uid) npost))
+                    (lambda ((uid i64)) -> str
+                      (let ((idx (fx- uid base)))
+                        (if (and (fx> astr 0) (fx= (fxmod idx astr) 0)) aurl (cat upfx (str uid)))))
+                    ltxt))
+         (got (wh/safehtml-bytes doc))
+         (want (wh/safehtml-bytes ref-doc)))
+    (and (chk (cat "id-tbl-" label) (equal got want))
+         (chk (cat "id-tbl-parts-" label) (fx= (wh/safehtml-part-count doc) 1))
+         (chk (cat "id-tbl-len-" label) (fx= (wh/safehtml-byte-len doc) (len got))))))
+
+;; Build a 2-row table via the affine SafeHtml streaming table builder (zero raw HTML).
+(def- affine-table-ok-p () -> bool
+  (let* ((upfx (wh/html-safe-url-int-prefix "https://ex.test/u/"))
+         (bad1 (wh/html-safe-url-int-prefix "javascript:alert("))
+         (bad2 (wh/html-safe-url-int-prefix "//evil.test/"))
+         ((tb0 wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-int! (wh/html-title-text! (wh/html-table-begin 512) "T<") 7)))
+         ((c0 wh/HtmlCellBuf) (wh/html-table-row-begin! tb0))
+         (d0 (wh/html-digits 42))
+         ((c1 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-digits! c0 d0 42)))
+         ((c2 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-text! c1 "A & <B>")))
+         ((c3 wh/HtmlCellBuf) (if (null upfx) c2 (wh/html-cell-link-pfx! c2 upfx d0 42 "go<1>")))
+         ((c4 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-int! (wh/html-cell-next-row! c3) 10005)))
+         ((c5 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-text! c4 "\"x\"'y'")))
+         ((tb1 wh/HtmlTableBuf) (wh/html-cell-end-row! (wh/html-cell-link! c5 "java\tscript:alert(1)" "bad")))
+         (doc (wh/html-table-finish! tb1))
+         ((eb wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-text! (wh/html-table-begin 64) "Empty")))
+         (edoc (wh/html-table-finish! eb))
+         (want (cat "<!doctype html><html><head><title>T&lt;7</title></head><body><table><tbody>"
+                    "<tr><td>42</td><td>A &amp; &lt;B&gt;</td><td><a href=\"https://ex.test/u/42\">go&lt;1&gt;</a></td></tr>"
+                    "<tr><td>10005</td><td>&quot;x&quot;&#x27;y&#x27;</td><td><a href=\"#blocked-url\">bad</a></td></tr>"
+                    "</tbody></table></body></html>")))
+    (and (chk "affine-pfx-ok" (not (null upfx)))
+         (chk "affine-pfx-reject-js" (null bad1))
+         (chk "affine-pfx-reject-proto-rel" (null bad2))
+         (chk "affine-table-bytes" (equal (wh/safehtml-bytes doc) want))
+         (chk "affine-empty-bytes" (equal (wh/safehtml-bytes edoc)
+                                     "<!doctype html><html><head><title>Empty</title></head><body><table><tbody></tbody></table></body></html>")))))
+
+;; SWAR escaper, i64-digit-word, direct-streaming ID table, 16 MiB cap, metadata and affine builder checks.
+(def- test-swar-and-id-table () -> bool
+  (let* ((w4-100 (wh/html-render-id-table-safe "Page " 100 10000 100
+                   "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile"))
+         (over (wh/html-render-id-table-safe "Big" nil 0 500000 "a" "b" "https://e.test/" 0 "" "x"))
+         (frag-res (wh/safehtml-to-fragment w4-100))
+         (emb-res (wh/html-sb-embed-checked (wh/html-sb-open (wh/html-builder-new) 'div) w4-100)))
+    (and (chk "swar-exhaustive-0..40+63+64+128" (swar-lens-p 0))
+         (chk "i64-fast-range--100..10200" (i64-fast-range-p -100 10200))
+         (chk "i64-fast-61bit-edges" (and (i64-fast-range-p 1152921504606846970 1152921504606846975)
+                                          (i64-fast-range-p -1152921504606846975 -1152921504606846970)))
+         (id-table-eq-p "w4-pg0" "Page " 0 0 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+         (id-table-eq-p "w4-pg100" "Page " 100 10000 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+         (id-table-eq-p "w4-pg150" "Page " 150 15000 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+         (id-table-eq-p "zero-rows" "Empty <x>" nil 0 0 "a" "b" "https://e.test/" 8 "javascript:x" "go")
+         (id-table-eq-p "neg-rows" "Neg" -7 0 -3 "a" "b" "https://e.test/" 0 "" "go")
+         (id-table-eq-p "stride-0" "Uniform " 5 -10 12 "<" ">" "https://e.test/?a=1&u=" 0 "" "view & go")
+         (id-table-eq-p "stride-1" "AllAlt" nil 0 4 "p" "q" "https://e.test/" 1 "javascript:alert(1)" "x")
+         (id-table-eq-p "stride-3" "Mod3" nil 998 9 "\"" "'" "/u/" 3 "https://ok.test/a&b" "<b>k</b>")
+         (id-table-eq-p "unsafe-pfx" "</title><script>" 1 0 5 "a" "b" "javascript:alert(" 0 "" "x")
+         (id-table-eq-p "proto-rel-pfx" "P" nil 0 5 "a" "b" "//evil.test/" 2 "/ok" "x")
+         (chk "id-tbl-over-16m-empty" (and (equal (wh/safehtml-bytes over) "") (fx= (wh/safehtml-byte-len over) 0)))
+         (chk "id-tbl-meta-refuses-fragment" (match frag-res ((res/Err _) t) (_ nil)))
+         (chk "id-tbl-meta-refuses-embed-doc-root" (match emb-res ((res/Err _) t) (_ nil)))
+         (affine-table-ok-p))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Streaming 16 MiB cap, bounded escaping, one-time alternate URL and overflow-free row budget
+;; ---------------------------------------------------------------------------
+
+;; Every string in xs has html-escaped-len equal to its escaped length, and escaping html-safe-url of it (the
+;; one-time alternate URL and the exact URL count) equals strbuf-push-safe-url!.
+(def- escaped-len-match-p ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((s (car xs)))
+        (and (chk (cat "escaped-len: " s) (fx= (whe/html-escaped-len s) (len (wh/html-escape-text s))))
+             (chk (cat "url-escaped-len: " s)
+               (equal (wh/html-escape-text (wh/html-safe-url s)) (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) s))))
+             (escaped-len-match-p (cdr xs))))))
+
+;; s doubled k times (2^k copies) in O(2^k) bytes.
+(def- dbl ((s str) (k i64)) -> str (if (fx<= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; A 1-row affine table whose title, cell text, link label or link url (by mode 0..3) is the oversized string q,
+;; followed by more steps that must keep the poisoned document empty.
+(def- affine-over ((q str) (mode i64)) -> str
+  (let* (((tb wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-text! (wh/html-table-begin 64) (if (fx= mode 0) q "T"))))
+         ((c0 wh/HtmlCellBuf) (wh/html-cell-int! (wh/html-table-row-begin! tb) 7))
+         ((c1 wh/HtmlCellBuf) (cond ((fx= mode 1) (wh/html-cell-text! c0 q))
+                                    ((fx= mode 2) (wh/html-cell-link! c0 "https://e.test/" q))
+                                    ((fx= mode 3) (wh/html-cell-link! c0 (cat "https://e.test/" q) "go"))
+                                    (t c0)))
+         ((c2 wh/HtmlCellBuf) (wh/html-cell-text! (wh/html-cell-next! c1) "ok"))
+         ((c3 wh/HtmlCellBuf) (wh/html-cell-digits! (wh/html-cell-next-row! c2) (wh/html-digits 42) 42)))
+    (wh/safehtml-bytes (wh/html-table-finish! (wh/html-cell-end-row! c3)))))
+
+;; Escape bounded by max-bytes into a "PFX" buffer: the escaped text when it fits, else "" (the emptied buffer).
+(def- bounded-esc ((s str) (max-bytes i64)) -> str
+  (strbuf-to-str (whe/strbuf-push-html-escaped-bounded! (strbuf-push-str! (strbuf-new 8) "PFX") s max-bytes)))
+
+;; Sol #2 / #3 and Neon #3 regressions plus the exact bounded-escape boundaries.
+(def- test-caps () -> bool
+  (let* ((q (dbl "\"" 24))
+         (p16 (dbl "a" 24))
+         (long-bad (cat "https://e.test/" (dbl "a" 18) (bs (list 9))))
+         (fat (dbl "<" 17))
+         (ok-pfx (wh/html-safe-url-int-prefix "https://e.test/u/"))
+         (sb-huge (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") 2000000000000 0 fat "b"
+                    "https://e.test/" 0 "" "</td></tr><tr><td>" "</td></tr>" 16777216))
+         (sb-small (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") 2000000000000 0 "a" "b"
+                     "https://e.test/" 0 "" "</td></tr><tr><td>" "</td></tr>" 65536))
+         (alt-long (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 1 long-bad "x"))
+         (alt-short (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 1 "javascript:x" "x"))
+         (alt3-long (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 3 long-bad "x"))
+         (alt3-short (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 3 "javascript:x" "x")))
+    (and (escaped-len-match-p (edge-cases))
+         (escaped-len-match-p (random-cases 0 120 nil))
+         (escaped-len-match-p (url-cases))
+         ;; Exact boundaries: "PFX" + "&lt;&gt;" is 11 bytes; the 6x worst case of 1000 clean bytes (6000) misses a
+         ;; 1003-byte cap, so the exact count decides; an emptied buffer stays empty.
+         (chk "bounded-fits-exact" (equal (bounded-esc "<>" 11) "PFX&lt;&gt;"))
+         (chk "bounded-over-by-1" (equal (bounded-esc "<>" 10) ""))
+         (chk "bounded-exact-count" (fx= (len (bounded-esc (dbl "a" 10) 1027)) 1027))
+         (chk "bounded-exact-count-over" (equal (bounded-esc (dbl "a" 10) 1026) ""))
+         (chk "bounded-empty-sticky" (equal (strbuf-to-str (whe/strbuf-push-html-escaped-bounded! (strbuf-new 8) "x" 100)) ""))
+         (chk "escape-text-bounded" (and (equal (whe/html-escape-text-bounded "a<b" 6) "a&lt;b")
+                                         (null (whe/html-escape-text-bounded "a<b" 5))))
+         ;; Sol #2: a 16 MiB string of '"' (96 MiB escaped) as title, link label or name is the empty document
+         ;; without raising the 64 MiB string error; a 16 MiB clean name overflows too, and a 48 MiB '"' title (288 MiB
+         ;; escaped, past the 256 MiB strbuf limit) is rejected before any buffer grows.
+         (chk "cap-id-title-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe q nil 0 1 "a" "b" "https://e.test/" 0 "" "x")) ""))
+         (chk "cap-id-title-48m-quotes-no-buffer" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe (cat q q q) nil 0 0 "a" "b" "/u/" 0 "" "x")) ""))
+         (chk "cap-id-label-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 "a" "b" "https://e.test/" 0 "" q)) ""))
+         (chk "cap-id-name-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 q "b" "https://e.test/" 0 "" "x")) ""))
+         (chk "cap-id-name-16m-clean" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 2 p16 "b" "/u/" 3 "" "x")) ""))
+         (chk "cap-id-pfx-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 "a" "b" (cat "/" q) 0 "" "x")) ""))
+         ;; The deferred html-render-table-page-safe bounds its escaped title and link text the same way.
+         (chk "cap-page-title-16m-quotes"
+           (equal (wh/safehtml-bytes (wh/html-render-table-page-safe q 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") "x")) ""))
+         (chk "cap-page-label-16m-quotes"
+           (equal (wh/safehtml-bytes (wh/html-render-table-page-safe "T" 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q)) ""))
+         (chk "cap-id-alt-16m-quotes-blocked"
+           (let ((b (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 2 "a" "b" "https://e.test/" 1 q "x"))))
+             (and (fx> (len b) 0) (fx>= (string-find b "\"#blocked-url\"" 0) 0))))
+         (chk "cap-affine-title-16m-quotes" (equal (affine-over q 0) ""))
+         (chk "cap-affine-cell-16m-quotes" (equal (affine-over q 1) ""))
+         (chk "cap-affine-label-16m-quotes" (equal (affine-over q 2) ""))
+         (chk "cap-affine-url-16m-quotes" (equal (affine-over q 3) ""))
+         (chk "cap-affine-pfx-label-16m-quotes"
+           (and (not (null ok-pfx))
+                (equal (wh/safehtml-bytes (wh/html-table-finish! (wh/html-cell-end-row!
+                         (wh/html-cell-link-pfx! (wh/html-table-row-begin! (wh/html-title-end! (wh/html-table-begin 64)))
+                           ok-pfx (wh/html-digits 5) 5 q))))
+                       "")))
+         (chk "cap-affine-pfx-16m-quotes-rejected" (null (wh/html-safe-url-int-prefix (cat "/" q))))
+         (chk "cap-affine-small-unchanged"
+           (equal (affine-over "" 9) (cat "<!doctype html><html><head><title>T</title></head><body><table><tbody>"
+                                          "<tr><td>7</td><td>ok</td></tr><tr><td>42</td></tr></tbody></table></body></html>")))
+         ;; Neon #3: 2 * 10^12 rows never take the static fast path through a wrapped 61-bit rows * row-max product
+         ;; (a 131072-byte '<' name puts row-max near 800000); the checked loop stops at the cap and empties sb.
+         (chk "rows-2e12-fat-row-overflow-free" (fx= (strbuf-len sb-huge) 0))
+         (chk "rows-2e12-small-row-overflow-free" (fx= (strbuf-len sb-small) 0))
+         ;; Sol #3: a 256 KiB rejected alternate URL on every row (and every 3rd row) of 40,000 rows is validated
+         ;; once and renders exactly like a short rejected URL.
+         (chk "alt-url-once-stride-1" (and (fx> (wh/safehtml-byte-len alt-long) 0) (equal (wh/safehtml-bytes alt-long) (wh/safehtml-bytes alt-short))))
+         (chk "alt-url-once-stride-3" (and (fx> (wh/safehtml-byte-len alt3-long) 0) (equal (wh/safehtml-bytes alt3-long) (wh/safehtml-bytes alt3-short)))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. R3: rejected primary URL prefix classified once, cumulative deferred table page budget
+;; ---------------------------------------------------------------------------
+
+;; Every prefix in ps fails safe-url-int-prefix-p, and the ID table with that primary prefix (30 rows from uid -15,
+;; plain and with a valid alternate URL every 3rd row) equals the reference that runs strbuf-push-safe-url! on
+;; pfx + digits for every row.
+(def- rejected-pfx-p ((ps (list str)) (k i64)) -> bool
+  (or (null ps)
+      (let ((p (car ps)) (lbl (cat "rej-pfx-" (str k))))
+        (and (chk (cat lbl "-rejected") (not (whe/safe-url-int-prefix-p p)))
+             (id-table-eq-p lbl "R" nil -15 30 "a<" ">b" p 0 "" "x")
+             (id-table-eq-p (cat lbl "-alt3") "R" nil -15 30 "a" "b" p 3 "/ok" "x")
+             (rejected-pfx-p (cdr ps) (fx+ k 1))))))
+
+;; Deferred table page of rows rows with name nm and url u on every row (title "t", link text "go").
+(def- page-nu ((rows i64) (nm str) (u str)) -> wh/SafeHtml
+  (wh/html-render-table-page-safe "t" 0 rows (lambda ((i i64)) -> str nm) (lambda ((i i64)) -> str u) "go"))
+
+;; Sol M2 (primary prefix once) and Sol M3 / Opus (cumulative 16 MiB deferred page budget) regressions.
+(def- test-r3-budget () -> bool
+  (let* ((q2 (dbl "\"" 21))
+         (long-js (cat "javascript:" (dbl "a" 18)))
+         (long-bad (cat "https://e.test/" (dbl "a" 18) (bs (list 9))))
+         (short (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" "javascript:x" 0 "" "x"))
+         (short3 (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" "javascript:x" 3 "/ok" "x"))
+         (opus (wh/html-render-table-page-safe q2 0 2 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q2))
+         (at-max (page-nu 197377 "a" "/u"))
+         (at-max-bytes (wh/safehtml-bytes at-max))
+         (fat (dbl "\"" 23))
+         (fat-row (page-nu 2 fat "/u"))
+         (clean4 (dbl "a" 22)))
+    (and (rejected-pfx-p (list "" "javascript:" "//e.test/" "h" "http" "https:" "https:/" "HTTP:/" "mailto" "." ".."
+                               ".a/" "x" "/\\" "\\/" "java\tscript:" "1" "-" "ftp://e.test/" "data:" " /u/" "/\t"
+                               (cat "https://e.test/" (bs (list 127))) (cat "/u" (bs (list 0))))
+                         0)
+         ;; 40,000 rows with a 256 KiB rejected primary prefix: classified once (O(prefix + rows)), byte-identical
+         ;; to a short rejected prefix, with and without the alternate URL.
+         (chk "pfx-once-js-256k" (and (fx> (wh/safehtml-byte-len short) 0)
+                                      (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-js 0 "" "x"))
+                                             (wh/safehtml-bytes short))))
+         (chk "pfx-once-bad-byte-256k" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-bad 0 "" "x"))
+                                              (wh/safehtml-bytes short)))
+         (chk "pfx-once-js-256k-alt3" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 40000 "a" "b" long-js 3 "/ok" "x"))
+                                             (wh/safehtml-bytes short3)))
+         ;; The exported row streamer never classifies the prefix again: a nil upfx (rejected by the caller) gives
+         ;; #blocked-url primary rows, a validated escaped upfx its digits.
+         (chk "rows-api-nil-upfx-blocked"
+           (let ((b (id-rows 20 -5 nil 3 65536)))
+             (and (fx>= (string-find b "\"#blocked-url\"" 0) 0) (fx>= (string-find b "\"/ok\"" 0) 0)
+                  (fx< (string-find b "/u/" 0) 0))))
+         (chk "rows-api-upfx-digits" (fx>= (string-find (id-rows 20 -5 "/u/&amp;" 3 65536) "\"/u/&amp;-4\"" 0) 0))
+         ;; Opus: a 2 MiB '"' title and link text over 2 rows (12 MiB escaped each, 36 MiB in total) is the empty
+         ;; document at mint time, never a 37 MiB serialization.
+         (chk "page-budget-opus-2m-title-link-2-rows"
+           (and (fx= (wh/safehtml-part-count opus) 1) (equal (wh/safehtml-bytes opus) "")))
+         ;; Static budget boundary for title "t" and link "go": 107 + 1 + 197377 * 85 <= 16 MiB, one more row is over.
+         (chk "page-budget-197377-rows-mints" (fx= (wh/safehtml-part-count at-max) 49347))
+         (chk "page-budget-197377-rows-fits" (and (fx<= (len at-max-bytes) 16777216) (fx> (len at-max-bytes) 10000000)))
+         (chk "page-budget-197378-rows-empty" (equal (wh/safehtml-bytes (page-nu 197378 "a" "/u")) ""))
+         ;; A callback whose escaped name passes its row's share renders an empty name and #blocked-url (8 MiB '"' =
+         ;; 48 MiB escaped), identically in safehtml-bytes and part by part; a 4 MiB clean name fits its share.
+         (chk "page-budget-fat-row-blocked"
+           (equal (wh/safehtml-bytes fat-row) (wh/safehtml-bytes (page-nu 2 "" "javascript:x"))))
+         (parts-ok-p "page-budget-fat-row-parts" fat-row)
+         (chk "page-budget-4m-clean-names-fit" (fx> (len (wh/safehtml-bytes (page-nu 2 clean4 "/u"))) 8388608)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. R4: per-row URL budget of the bytes a row can emit, zero-row deferred page head-only budget
+;; ---------------------------------------------------------------------------
+
+;; rows rows from uid base of the exported row streamer (names "a" uid "b", link text "x") with escaped primary
+;; prefix upfx and alternate URL /ok every stride rows, within max-bytes.
+(def- id-rows ((rows i64) (base i64) (upfx (? str)) (stride i64) (max-bytes i64)) -> str
+  (strbuf-to-str (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") rows base "a" "b" upfx
+                   stride "/ok" "\">x</a></td></tr><tr><td>" "\">x</a></td></tr>" max-bytes)))
+
+;; ID table "P" of rows rows (names "a" uid "b", link text "go") with primary prefix pfx and alternate URL /ok every
+;; stride rows.
+(def- id-p ((rows i64) (pfx str) (stride i64)) -> str
+  (wh/safehtml-bytes (wh/html-render-id-table-safe "P" nil 0 rows "a" "b" pfx stride "/ok" "go")))
+
+;; Sol R3 M (a rejected primary prefix budgets #blocked-url, not 6 * len(pfx) + 20) and Sol R3 L (a deferred page
+;; without rows never measures or escapes its link text) regressions.
+(def- test-r4-budget () -> bool
+  (let* ((js4 (cat "javascript:" (dbl "a" 22)))
+         (bad4 (cat "https://e.test/" (dbl "a" 22) (bs (list 9))))
+         (one-short (id-p 1 "javascript:x" 0))
+         (one-alt-short (id-p 1 "javascript:x" 1))
+         (up8k (dbl "a" 13))
+         (q2 (dbl "\"" 21))
+         (page0 (wh/html-render-table-page-safe q2 0 0 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q2))
+         (page1 (wh/html-render-table-page-safe q2 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u")
+                  q2)))
+    (and (chk "r4-pfx-short-1-row-169"
+           (and (fx= (len one-short) 169) (fx>= (string-find one-short "\"#blocked-url\"" 0) 0)))
+         ;; Sol repro 1: a 4 MiB rejected primary prefix on 1 row renders the 169-byte page, not the empty document.
+         (chk "r4-pfx-4m-js-1-row" (equal (id-p 1 js4 0) one-short))
+         (chk "r4-pfx-4m-bad-byte-1-row" (equal (id-p 1 bad4 0) one-short))
+         ;; Sol repro 2: with a valid alternate URL on every row (stride 1) the 4 MiB prefix is never emitted.
+         (chk "r4-pfx-4m-alt1-1-row" (and (fx>= (string-find one-alt-short "<a href=\"/ok\">go</a>" 0) 0)
+                                          (equal (id-p 1 js4 1) one-alt-short)))
+         (chk "r4-pfx-4m-alt1-3-rows" (equal (id-p 3 bad4 1) (id-p 3 "javascript:x" 1)))
+         (chk "r4-pfx-4m-alt2-2-rows" (equal (id-p 2 js4 2) (id-p 2 "javascript:x" 2)))
+         ;; An 8 KiB escaped upfx counts only where a primary row exists: row 0 (of 1 row at stride 2 or 3, of every
+         ;; row at stride 1) is alternate and fits 4 KiB, while row 1 at stride 2 and a stride-0 row are primary.
+         (chk "r4-rows-api-unused-upfx"
+           (and (fx>= (string-find (id-rows 1 0 up8k 2 4096) "\"/ok\"" 0) 0) (fx> (len (id-rows 1 0 up8k 3 4096)) 0)
+                (fx> (len (id-rows 3 0 up8k 1 4096)) 0) (equal (id-rows 2 0 up8k 2 4096) "")
+                (equal (id-rows 1 0 up8k 0 4096) "")))
+         ;; Sol R3 L: 0 rows with a 2 MiB '"' title and link label is the 12,583,011-byte head (the link is never
+         ;; measured), whole and part by part; 1 row with the same inputs still passes 16 MiB and is empty.
+         (chk "r4-page-0-rows-2m-title-link"
+           (and (fx= (wh/safehtml-part-count page0) 2) (fx= (len (wh/safehtml-bytes page0)) 12583011)))
+         (parts-ok-p "r4-page-0-rows-2m-parts" page0)
+         (chk "r4-page-1-row-2m-title-link-empty" (equal (wh/safehtml-bytes page1) "")))))
+
+;; Sol R4 M (an unused primary prefix is never validated or escaped) and Opus R4 note 1 (a page without rows never
+;; escapes its link text) regressions through the public html-render-id-table-safe API: "/" + 4 MiB of '&' passes
+;; safe-url-int-prefix-p but escapes to 20 MiB, and 4 MiB of '"' link text escapes to 24 MiB, both past 16 MiB.
+(def- test-r5-unused-inputs () -> bool
+  (let* ((amp4 (cat "/" (dbl "&" 22)))
+         (q4 (dbl "\"" 22))
+         (one-alt (cat "<!doctype html><html><head><title>P</title></head><body><table><tbody><tr><td>0</td><td>a0b</td>"
+                       "<td><a href=\"/ok\">go</a></td></tr></tbody></table></body></html>"))
+         (r1 (id-p 1 amp4 1))
+         (r2 (id-p 1 amp4 2))
+         (r3 (wh/safehtml-bytes (wh/html-render-id-table-safe "P" 7 0 0 "a" "b" amp4 0 "/ok" q4))))
+    (and (chk "r5-one-alt-160" (fx= (len one-alt) 160))
+         (chk "r5-pfx-4m-amp-1-row-stride-1" (equal r1 one-alt))
+         (chk "r5-pfx-4m-amp-1-row-stride-2" (equal r2 one-alt))
+         (chk "r5-pfx-4m-amp-3-rows-stride-1" (equal (id-p 3 amp4 1) (id-p 3 "/u/" 1)))
+         (chk "r5-0-rows-4m-link-and-pfx-head"
+           (equal r3 "<!doctype html><html><head><title>P7</title></head><body><table><tbody></tbody></table></body></html>"))
+         ;; A primary row still validates and escapes the prefix, so the 20 MiB escaped prefix stays empty.
+         (chk "r5-pfx-4m-amp-2-rows-stride-2-empty" (equal (id-p 2 amp4 2) ""))
+         (chk "r5-pfx-4m-amp-1-row-stride-0-empty" (equal (id-p 1 amp4 0) "")))))
+
 ;; Entry point: 42 when every check passes (any failure raises a FAIL error).
 (def main () -> i64
   (if (and (test-escapers) (test-escaper-words) (test-attr-linear-scaling) (test-urls) (test-url-schemes) (test-table)
-           (test-builder-attrs) (test-builder-structure) (test-parts) (test-dx-adversarial))
+           (test-builder-attrs) (test-builder-structure) (test-parts) (test-dx-adversarial) (test-swar-and-id-table)
+           (test-caps) (test-r3-budget) (test-r4-budget) (test-r5-unused-inputs))
     42
     1))

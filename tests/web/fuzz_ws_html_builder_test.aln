@@ -11,6 +11,7 @@
 (import web.rpc_net :as rnet)
 (import web.rpc_dsl :as rpc)
 (import web.types :as wt)
+(import json :as json)
 
 ;; Fail immediately with the property that did not hold.
 (def- check ((ok bool) (label str)) -> bool
@@ -421,7 +422,25 @@
     0))
 
 ;; Run the local properties and socket-lifecycle checks under one strict ACR gate.
-(def main () -> i64 (!io !fs-ro !actors)
+(def- forge-cell () -> html/HtmlCellBuf (html/html-table-row-begin! (html/html-title-end! (html/html-table-begin 64))))
+(def- forge-doc ((c html/HtmlCellBuf)) -> str (html/safehtml-bytes (html/html-table-finish! (html/html-cell-end-row! c))))
+
+;; Opus R2 M1: SafeDigits and SafeUrlPrefix are tag-checked structs, so a json-parse value typed as one (a raw digit
+;; word spelling "<scr", a javascript: prefix) is a Runtime type error, never HTML; the real tokens still render.
+(def- token-forgery-cases () -> bool !try
+  (let* ((d (xa-try (lambda () -> str (forge-doc (html/html-cell-digits! (forge-cell) (cdr (json/json-parse "19098989372")) 0)))))
+         (p (xa-try (lambda () -> str
+                      (forge-doc (html/html-cell-link-pfx! (forge-cell) (cdr (json/json-parse "\"javascript:alert(1)//\""))
+                                   (html/html-digits 5) 5 "x")))))
+         (ok-pfx (html/html-safe-url-int-prefix "/u/"))
+         (ok (if (null ok-pfx) ""
+               (forge-doc (html/html-cell-link-pfx! (html/html-cell-digits! (forge-cell) (html/html-digits 42) 42) ok-pfx
+                            (html/html-digits 7) 7 "go")))))
+    (and (check (and (eq (at d 0) 'err) (equal (at d 1) "Runtime type error\n")) "json-parse SafeDigits forgery rejected")
+         (check (and (eq (at p 0) 'err) (equal (at p 1) "Runtime type error\n")) "json-parse SafeUrlPrefix forgery rejected")
+         (check (fx>= (string-find ok "<tr><td>42<a href=\"/u/7\">go</a></td></tr>" 0) 0) "real SafeDigits/SafeUrlPrefix render"))))
+
+(def main () -> i64 (!io !fs-ro !actors !try)
   (frame-cases 2048 29)
   (length-cases)
   (check (and (fx= (wire/ws-fast-plen "" 126 2 65536) -1)
@@ -440,6 +459,7 @@
   (depth-case 127 'title)
   (depth-case 127 'div)
   (depth-case 128 'textarea)
+  (token-forgery-cases)
   (lifecycle-test)
   (print "PASS: WebSocket, SSE, HTML and socket lifecycle")
   0)
