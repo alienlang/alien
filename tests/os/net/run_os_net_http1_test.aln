@@ -1,0 +1,857 @@
+#!/usr/bin/env alien-run
+;;; tests/os/net/run_os_net_http1_test.aln -- Standalone test suite for lib/os_net_http1.aln (Section 6.4, 13.1 item 4).
+;;;
+;;; Verifies request construction, strict HTTP/1.1 response framing, HEAD/204/304/FLOW rules,
+;;; 1xx informational limits, duplicate Content-Length / Location / Content-Encoding rules,
+;;; chunk trailers at 8 KiB, 32 MiB Content-Length, candidate redirect 64 KiB drain & exhaustive
+;;; chunk-size precedence, split-invariance across arbitrary read boundaries, RX 262,144 B framing
+;;; ledger cap, TLS close_notify truncation, and redirect driver integration.
+
+(import result :as res)
+(import http1 :as http)
+(import os_net_abi :as abi)
+(import os_net_url :as url)
+(import os_net_core_pipe :as pipe)
+(import os_net_http1 :as h1)
+(import os_net_http1_codec :as h1c)
+(import os_net_h2 :as h2)
+
+;; Assert ok is true; print [FAIL] and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_http1: " msg)) nil)))
+
+;; Repeat string s n times using a linear string buffer.
+(def- repeat-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Build a string repeating s exactly n times.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-loop s n (strbuf-new (fx* (len s) n))))
+
+;; Parse a known-valid URL for tests.
+(def- must-url ((u str)) -> url/ParsedUrl
+  (match (url/os-net-url-parse u)
+    ((res/Ok pu) pu)
+    ((res/Err _) (url/make-parsedurl "" 0 "" 0 nil 0 "" "" "" "" ""))))
+
+;; Feed wire bytes into parser in fixed chunk-size slices, then signal EOF if still NeedMore.
+(def- feed-split-loop ((p h1/Http1RespParser) (raw str) (pos i64) (n i64)
+                       (step-sz i64) (close-notify bool)) -> h1/Http1RespStep
+  (if (fx>= pos n)
+    (h1/os-net-http1-resp-eof p close-notify)
+    (let* ((end (if (fx< (fx+ pos step-sz) n) (fx+ pos step-sz) n))
+           (slice (sub raw pos end)))
+      (match (h1/os-net-http1-resp-feed p slice)
+        ((h1/Http1NeedMore p2) (feed-split-loop p2 raw end n step-sz close-notify))
+        (done done)))))
+
+;; Run incremental response parser over raw split into step-sz byte chunks.
+(def- parse-split ((is-head bool) (is-flow bool) (is-tls bool) (max-resp i64)
+                   (rctx h1/Http1RedirectCtx) (raw str) (step-sz i64)
+                   (close-notify bool)) -> h1/Http1RespStep
+  (let ((p0 (h1/os-net-http1-resp-new is-head is-flow is-tls max-resp rctx)))
+    (feed-split-loop p0 raw 0 (len raw) step-sz close-notify)))
+
+;; Summarize an Http1RespStep into a canonical comparison string for split-invariance checks.
+(def- step-tag ((st h1/Http1RespStep)) -> str
+  (match st
+    ((h1/Http1NeedMore _) "NEED_MORE")
+    ((h1/Http1Complete hd body rxf cand drain _tr)
+     (cat "OK:" (str (abi/netresponsehead-status hd)) ":" (str (len body)) ":"
+          (str rxf) ":" (if cand "1" "0") ":" (str drain)))
+    ((h1/Http1HeadOnlyRedirect hd rxf code)
+     (cat "HEAD_ONLY:" (str (abi/netresponsehead-status hd)) ":" (str rxf) ":" code))
+    ((h1/Http1Error code nres)
+     (let ((rt (match nres
+                 ((abi/NetErrIndeterminate) "INDET")
+                 ((abi/NetErrReset) "RESET")
+                 ((abi/NetErrClean) "CLEAN")
+                 ((abi/NetErrCall) "CALL")
+                 ((abi/NetOk) "OK")
+                 ((abi/NetPending) "PEND"))))
+       (cat "ERR:" code ":" rt)))))
+
+;; True iff step is Http1Error with exact error code.
+(def- err-code-p ((st h1/Http1RespStep) (expected str)) -> bool
+  (match st
+    ((h1/Http1Error code _r) (equal code expected))
+    ((h1/Http1NeedMore _) nil)
+    ((h1/Http1Complete _h _b _f _c _d _t) nil)
+    ((h1/Http1HeadOnlyRedirect _h _f _c) nil)))
+
+;; Build a valid candidate redirect context for https://example.com/start.
+(def- cand-rctx () -> h1/Http1RedirectCtx
+  (h1/make-http1redirectctx t 0 5 1 "https://example.com" t "GET" ""))
+
+;; Extract error string from a build-request Result (returns "" on Ok).
+(def- req-err ((r (res/Result h1/Http1BuiltRequest str))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) e)))
+
+;; 1. Request construction: allowlist, rejected caller headers, 8 KiB cap, canonical Host, 32 KiB TX cap, max_req_bytes.
+(def- test-request-construction () -> bool !io
+  (let* ((ok t)
+         (pu-https (must-url "https://example.com/path?a=1"))
+         (pu-https-port (must-url "https://example.com:8443/p"))
+         (pu-http (must-url "http://example.com/p"))
+         (pu-http-port (must-url "http://example.com:8080/p"))
+         (pu-v6 (must-url "https://[2001:db8::1]/v6"))
+         (pu-v6-port (must-url "https://[2001:db8::1]:8443/v6"))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-https) "example.com") "default https Host omits :443" ok))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-https-port) "example.com:8443") "non-default https Host" ok))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-http) "example.com") "default http Host omits :80" ok))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-http-port) "example.com:8080") "non-default http Host" ok))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-v6) "[2001:db8::1]") "IPv6 Host bracketed" ok))
+         (ok (chk (equal (h1/os-net-http1-format-host pu-v6-port) "[2001:db8::1]:8443") "IPv6 non-default port" ok))
+         ;; Method allowlist
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "GET" pu-https nil "" 0)) "GET with max_req=0 ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "HEAD" pu-https nil "" 0)) "HEAD ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "POST" pu-https nil "hi" 10)) "POST ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "PUT" pu-https nil "hi" 10)) "PUT ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "PATCH" pu-https nil "hi" 10)) "PATCH ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "DELETE" pu-https nil "" 0)) "DELETE ok" ok))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "OPTIONS" pu-https nil "" 0)) "OPTIONS ok" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "CONNECT" pu-https nil "" 0)) "ERR_ARG")
+                  "CONNECT rejected ERR_ARG" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "TRACE" pu-https nil "" 0)) "ERR_ARG")
+                  "TRACE rejected ERR_ARG" ok))
+         ;; Rejected caller headers (all Section 6.4 forbidden names)
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Host" "x")) "" 0))
+                         "ERR_ARG") "caller Host rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Content-Length" "0")) "" 0))
+                         "ERR_ARG") "caller Content-Length rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Transfer-Encoding" "chunked")) "" 0))
+                         "ERR_ARG") "caller Transfer-Encoding rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Connection" "keep-alive")) "" 0))
+                         "ERR_ARG") "caller Connection rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Keep-Alive" "timeout=5")) "" 0))
+                         "ERR_ARG") "caller Keep-Alive rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Upgrade" "h2c")) "" 0))
+                         "ERR_ARG") "caller Upgrade rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "TE" "trailers")) "" 0))
+                         "ERR_ARG") "caller TE rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Trailer" "X-A")) "" 0))
+                         "ERR_ARG") "caller Trailer rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Expect" "100-continue")) "" 0))
+                         "ERR_ARG") "caller Expect rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Accept-Encoding" "gzip")) "" 0))
+                         "ERR_ARG") "caller Accept-Encoding rejected" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https (list (cons "Proxy-Authorization" "Basic x")) "" 0))
+                         "ERR_ARG") "caller Proxy-* rejected" ok))
+         ;; 8 KiB caller header cap (4 B overhead for ": " + "\r\n", name "X-A" = 3 B -> 8185 B val = 8192 B total)
+         (hdr-exact (list (cons "X-A" (repeat-str "a" 8185))))
+         (hdr-over (list (cons "X-A" (repeat-str "a" 8186))))
+         (ok (chk (res/ok-p (h1/os-net-http1-build-request "GET" pu-https hdr-exact "" 0))
+                  "exact 8 KiB caller header ok" ok))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-https hdr-over "" 0)) "ERR_SIZE")
+                  "8193 B caller header rejected ERR_SIZE" ok))
+         ;; max_req_bytes quota
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "POST" pu-https nil "hello" 4)) "ERR_QUOTA")
+                  "body > max_req_bytes rejected ERR_QUOTA" ok))
+         ;; 32 KiB TX framing cap via long target URL (> 32768 B head)
+         (pu-long (url/make-parsedurl "https" 1 "example.com" 1 nil 443 (cat "/" (repeat-str "p" 32700))
+                                      "" (cat "/" (repeat-str "p" 32700)) "https://example.com:443"
+                                      (cat "https://example.com/" (repeat-str "p" 32700))))
+         (ok (chk (equal (req-err (h1/os-net-http1-build-request "GET" pu-long nil "" 0)) "ERR_SIZE")
+                  "head > 32 KiB rejected ERR_SIZE" ok))
+         ;; Error-precedence regressions (T1-TLS: ARG -> SIZE -> QUOTA; standard: QUOTA -> ARG -> SIZE)
+         (body-5k (repeat-str "a" 5000))
+         (pu-bad-tgt (url/make-parsedurl "https" 1 "example.com" 1 nil 443 "/bad tgt" "" "/bad tgt"
+                                         "https://example.com:443" "https://example.com/bad tgt"))
+         (ok (chk (equal (match (h1c/os-net-http1-codec-build-request-t1-tls "POST" pu-https nil body-5k 4500)
+                           ((res/Ok _) "") ((res/Err e) e))
+                         "ERR_SIZE")
+                  "T1-TLS 5000B body with max_req=4500 -> ERR_SIZE before ERR_QUOTA" ok))
+         (ok (chk (equal (match (h1c/os-net-http1-codec-build-request-t1-tls "POST" pu-https nil body-5k -1)
+                           ((res/Ok _) "") ((res/Err e) e))
+                         "ERR_SIZE")
+                  "T1-TLS 5000B body with max_req=-1 -> ERR_SIZE before ERR_QUOTA" ok))
+         (ok (chk (equal (match (h1c/os-net-http1-codec-build-request-t1-tls "POST" pu-bad-tgt nil body-5k -1)
+                           ((res/Ok _) "") ((res/Err e) e))
+                         "ERR_ARG")
+                  "T1-TLS invalid target + 5000B body + max_req=-1 -> ERR_ARG first" ok))
+         (ok (chk (equal (match (h1c/os-net-http1-codec-build-request "POST" pu-bad-tgt nil body-5k 4500)
+                           ((res/Ok _) "") ((res/Err e) e))
+                         "ERR_QUOTA")
+                  "standard invalid target + 5000B body + max_req=4500 -> ERR_QUOTA before ERR_ARG" ok))
+         (ok (chk (equal (match (h1c/os-net-http1-codec-build-request "POST" pu-bad-tgt nil body-5k 10000)
+                           ((res/Ok _) "") ((res/Err e) e))
+                         "ERR_ARG")
+                  "standard invalid target + valid quota -> ERR_ARG" ok)))
+    ok))
+
+;; 2. Response head framing: HEAD/204/304/FLOW, 1xx limits, duplicate CL/Location, Content-Encoding, 32 MiB CL.
+(def- test-response-head-rules () -> bool !io
+  (let* ((ok t)
+         (nr (h1/os-net-http1-redirect-ctx-none))
+         (opts (h1/os-net-http1-head-opts))
+         ;; Exact Section 6.4 HttpOpts
+         (ok (chk (and (fx= (http/httpopts-max-header-bytes opts) 139264)
+                       (fx= (http/httpopts-max-headers opts) 192)
+                       (fx= (http/httpopts-max-body-bytes opts) 67108864)
+                       (fx= (http/httpopts-max-line-bytes opts) 8448)
+                       (fx= (http/httpopts-max-chunks opts) 1000000))
+                  "exact Section 6.4 HttpOpts" ok))
+         ;; HEAD declaring 65,537 B (and > 64 MiB) accepted with empty body
+         (r-head1 (h1/os-net-http1-parse-response-all t nil t 1024 nr
+                    "HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n" t))
+         (ok (chk (h1/http1complete-p r-head1) "HEAD declaring 65537 B accepted" ok))
+         (r-head2 (h1/os-net-http1-parse-response-all t nil t 1024 nr
+                    "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n" t))
+         (ok (chk (h1/http1complete-p r-head2) "HEAD declaring 67108865 B accepted" ok))
+         ;; 304 declaring 67,108,865 B accepted (normal and FLOW)
+         (r-304 (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                  "HTTP/1.1 304 Not Modified\r\nContent-Length: 67108865\r\n\r\n" t))
+         (ok (chk (h1/http1complete-p r-304) "304 declaring 67108865 B accepted" ok))
+         (r-flow-304 (h1/os-net-http1-parse-response-all nil t t 1024 nr
+                       "HTTP/1.1 304 Not Modified\r\nContent-Length: 67108865\r\n\r\n" t))
+         (ok (chk (h1/http1complete-p r-flow-304) "FLOW 304 declaring 67108865 B accepted" ok))
+         ;; FLOW body-bearing > 64 MiB rejected; FLOW F6 elects status at final head with zero body reads
+         (r-flow-over (h1/os-net-http1-parse-response-all nil t t 65536 nr
+                        "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n" t))
+         (ok (chk (err-code-p r-flow-over "ERR_NET_PROTO") "FLOW body-bearing > 64 MiB rejected" ok))
+         (r-flow-nobody (h1/os-net-http1-resp-feed
+                          (h1/os-net-http1-resp-new nil t t 65536 nr)
+                          "HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n"))
+         (ok (chk (and (h1/http1complete-p r-flow-nobody)
+                       (match r-flow-nobody
+                         ((h1/Http1Complete hd b _ _ _ tr)
+                          (and (fx= (abi/netresponsehead-status hd) 200)
+                               (equal b "")
+                               (not tr)))
+                         (_ nil)))
+                  "FLOW 200 CL 65537 head-only (no body bytes) -> Http1Complete(200, empty)" ok))
+         (r-flow-coal (h1/os-net-http1-resp-feed
+                        (h1/os-net-http1-resp-new nil t t 65536 nr)
+                        "HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\nabc"))
+         (ok (chk (and (h1/http1complete-p r-flow-coal)
+                       (match r-flow-coal
+                         ((h1/Http1Complete hd b _ _ _ tr)
+                          (and (fx= (abi/netresponsehead-status hd) 200)
+                               (equal b "")
+                               tr))
+                         (_ nil)))
+                  "FLOW 200 CL 65537 coalesced body bytes -> Http1Complete(200, empty)" ok))
+         (r-flow-chunked (h1/os-net-http1-resp-feed
+                           (h1/os-net-http1-resp-new nil t t 65536 nr)
+                           "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"))
+         (ok (chk (and (h1/http1complete-p r-flow-chunked)
+                       (match r-flow-chunked
+                         ((h1/Http1Complete hd b _ _ _ _)
+                          (and (fx= (abi/netresponsehead-status hd) 200)
+                               (equal b "")))
+                         (_ nil)))
+                  "FLOW 200 chunked head-only -> Http1Complete(200, empty)" ok))
+         (r-flow-close (h1/os-net-http1-resp-feed
+                         (h1/os-net-http1-resp-new nil t t 65536 nr)
+                         "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"))
+         (ok (chk (and (h1/http1complete-p r-flow-close)
+                       (match r-flow-close
+                         ((h1/Http1Complete hd b _ _ _ _)
+                          (and (fx= (abi/netresponsehead-status hd) 200)
+                               (equal b "")))
+                         (_ nil)))
+                  "FLOW 200 close-delimited head-only -> Http1Complete(200, empty)" ok))
+         ;; 204 clean ok; 204 with CL or TE rejected
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                                        "HTTP/1.1 204 No Content\r\n\r\n" t))
+                  "204 clean ok" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n" t) "ERR_NET_PROTO")
+                  "204 with CL rejected" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                                "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" t) "ERR_NET_PROTO")
+                  "204 with TE rejected" ok))
+         ;; 103 informational + final head in one read; 4x 1xx ok; 5x 1xx rejected; 101 rejected; 1xx+CL rejected
+         (w-103 "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr w-103 t))
+                  "103 + 200 in one read ok" ok))
+         (four-1xx (cat (repeat-str "HTTP/1.1 103 Early Hints\r\n\r\n" 4)
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+         (five-1xx (cat (repeat-str "HTTP/1.1 103 Early Hints\r\n\r\n" 5)
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr four-1xx t))
+                  "4x 1xx ok" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr five-1xx t) "ERR_NET_PROTO")
+                  "5x 1xx rejected" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                                "HTTP/1.1 101 Switching Protocols\r\n\r\n" t) "ERR_NET_PROTO")
+                  "101 rejected" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                                "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\n\r\n" t)
+                              "ERR_NET_PROTO")
+                  "1xx with CL rejected" ok))
+         ;; Duplicate Content-Length: identical ok, "05" vs "5" rejected
+         (ok (chk (h1/http1complete-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello" t))
+                  "duplicate identical CL ok" ok))
+         (ok (chk (err-code-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\nhello" t)
+                    "ERR_NET_PROTO")
+                  "duplicate CL 05 vs 5 rejected" ok))
+         ;; Duplicate Location rejected
+         (ok (chk (err-code-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.1 302 Found\r\nLocation: https://a.test/1\r\nLocation: https://a.test/2\r\nContent-Length: 0\r\n\r\n" t)
+                    "ERR_NET_PROTO")
+                  "duplicate Location rejected" ok))
+         ;; Non-identity Content-Encoding rejected; identity accepted
+         (ok (chk (h1/http1complete-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 2\r\n\r\nhi" t))
+                  "Content-Encoding identity ok" ok))
+         (ok (chk (err-code-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nhi" t)
+                    "ERR_NET_PROTO")
+                  "Content-Encoding gzip rejected" ok))
+         ;; HTTP/1.0 rejected
+         (ok (chk (err-code-p
+                    (h1/os-net-http1-parse-response-all nil nil t 1024 nr
+                      "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n" t)
+                    "ERR_NET_PROTO")
+                  "HTTP/1.0 rejected" ok))
+         ;; 32 MiB Content-Length head parse accepted under 32 MiB budget, ERR_QUOTA under 1 MiB budget
+         (p-32m (h1/os-net-http1-resp-feed
+                  (h1/os-net-http1-resp-new nil nil t 33554432 nr)
+                  "HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n"))
+         (ok (chk (h1/http1needmore-p p-32m) "32 MiB CL head accepted into PHASE-FIXED" ok))
+         (ok (chk (err-code-p
+                    (h1/os-net-http1-resp-feed
+                      (h1/os-net-http1-resp-new nil nil t 1048576 nr)
+                      "HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n")
+                    "ERR_QUOTA")
+                  "32 MiB CL under 1 MiB max_resp_bytes -> ERR_QUOTA" ok)))
+    ok))
+
+;; 3. Chunked trailers at 8 KiB cap, RX 262,144 B framing ledger cap, and TLS close_notify truncation.
+(def- test-chunked-trailers-and-close () -> bool !io
+  (let* ((ok t)
+         (nr (h1/os-net-http1-redirect-ctx-none))
+         ;; Trailer at exact 8 KiB cap (8192 B = "X-T: " (5) + 8185*'a' + "\r\n" (2) = 8192 B), plus final "\r\n"
+         (tr-exact (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: "
+                        (repeat-str "a" 8185) "\r\n\r\n"))
+         (tr-over (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: "
+                       (repeat-str "a" 8186) "\r\n\r\n"))
+         (ok (chk (h1/http1complete-p (parse-split nil nil t 1024 nr tr-exact 1 t))
+                  "exact 8 KiB trailer split 1-byte ok" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr tr-over t) "ERR_NET_PROTO")
+                  "8193 B trailer rejected" ok))
+         ;; RX framing ledger 262,144 B cap: 50,000 chunks of "1\r\na\r\n" = 5 B framing * 50,000 = 250,000 B (fits);
+         ;; 53,000 chunks = 265,000 B > 262,144 B (rejected ERR_NET_PROTO)!
+         (ch-head "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (ch-fit (cat ch-head (repeat-str "1\r\na\r\n" 52000) "0\r\n\r\n"))
+         (ch-over (cat ch-head (repeat-str "1\r\na\r\n" 52600) "0\r\n\r\n"))
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil t 100000 nr ch-fit t))
+                  "RX framing <= 262144 B ok" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 100000 nr ch-over t) "ERR_NET_PROTO")
+                  "RX framing > 262144 B rejected" ok))
+         ;; Close-delimited completion: TLS needs close_notify; PLAIN completes on FIN
+         (raw-close "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil t 1024 nr raw-close t))
+                  "TLS close-delimited with close_notify ok" ok))
+         (r-trunc (h1/os-net-http1-parse-response-all nil nil t 1024 nr raw-close nil))
+         (ok (chk (equal (step-tag r-trunc) "ERR:ERR_NET_RESET:INDET")
+                  "TLS close-delimited without close_notify -> NetErrIndeterminate" ok))
+         (ok (chk (h1/http1complete-p (h1/os-net-http1-parse-response-all nil nil nil 1024 nr raw-close nil))
+                  "PLAIN close-delimited completes at FIN" ok)))
+    ok))
+
+;; Verify identical outcomes across split sizes 1, 2, 3, 7, 13, and full buffer.
+(def- check-splits ((is-head bool) (is-flow bool) (is-tls bool) (max-resp i64)
+                    (rctx h1/Http1RedirectCtx) (raw str) (close-notify bool)
+                    (expected-tag str) (label str) (passed bool)) -> bool !io
+  (let* ((t-full (step-tag (h1/os-net-http1-parse-response-all is-head is-flow is-tls max-resp rctx raw close-notify)))
+         (t-1 (step-tag (parse-split is-head is-flow is-tls max-resp rctx raw 1 close-notify)))
+         (t-2 (step-tag (parse-split is-head is-flow is-tls max-resp rctx raw 2 close-notify)))
+         (t-3 (step-tag (parse-split is-head is-flow is-tls max-resp rctx raw 3 close-notify)))
+         (t-7 (step-tag (parse-split is-head is-flow is-tls max-resp rctx raw 7 close-notify)))
+         (t-13 (step-tag (parse-split is-head is-flow is-tls max-resp rctx raw 13 close-notify)))
+         (ok (chk (equal t-full expected-tag) (cat label " full=" t-full " exp=" expected-tag) passed))
+         (ok (chk (equal t-1 expected-tag) (cat label " split1=" t-1) ok))
+         (ok (chk (equal t-2 expected-tag) (cat label " split2=" t-2) ok))
+         (ok (chk (equal t-3 expected-tag) (cat label " split3=" t-3) ok))
+         (ok (chk (equal t-7 expected-tag) (cat label " split7=" t-7) ok))
+         (ok (chk (equal t-13 expected-tag) (cat label " split13=" t-13) ok)))
+    ok))
+
+;; 4. Candidate redirect 64 KiB drain, chunk-size 16/17 digits, grammar/limit precedence & split invariance.
+(def- test-candidate-redirect-and-splits () -> bool !io
+  (let* ((ok t)
+         (rc (cand-rctx))
+         (h302-pfx "HTTP/1.1 302 Found\r\nLocation: https://example.com/next\r\n")
+         ;; Fixed CL candidate at 65,536 B vs 65,537 B, plus CL above max_resp_bytes=1024 and <= 64 KiB
+         (body-64k (repeat-str "x" 65536))
+         (body-4k (repeat-str "y" 4096))
+         (r-fix-ok (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                     (cat h302-pfx "Content-Length: 65536\r\n\r\n" body-64k) t))
+         (ok (chk (and (h1/http1complete-p r-fix-ok)
+                       (equal (h1/http1complete-body r-fix-ok) "")
+                       (h1/http1complete-is-candidate r-fix-ok)
+                       (fx= (h1/http1complete-drain-bytes r-fix-ok) 65536))
+                  "fixed candidate 65536 B drained with empty body" ok))
+         (r-fix-4k (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                     (cat h302-pfx "Content-Length: 4096\r\n\r\n" body-4k) t))
+         (ok (chk (and (h1/http1complete-p r-fix-4k) (fx= (h1/http1complete-drain-bytes r-fix-4k) 4096))
+                  "fixed candidate 4096 B > max_resp_bytes=1024 accepted" ok))
+         (r-fix-over (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                       (cat h302-pfx "Content-Length: 65537\r\n\r\n") t))
+         (ok (chk (and (h1/http1headonlyredirect-p r-fix-over)
+                       (equal (h1/http1headonlyredirect-code r-fix-over) (h1/HTTP1-HEAD-ONLY-REDIRECT-CODE)))
+                  "fixed candidate 65537 B -> head-only redirect event" ok))
+         ;; Close-delimited candidate at 65,536 B vs 65,537 B (1-byte lookahead)
+         (r-cl-ok (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                    (cat h302-pfx "Connection: close\r\n\r\n" body-64k) t))
+         (ok (chk (and (h1/http1complete-p r-cl-ok) (fx= (h1/http1complete-drain-bytes r-cl-ok) 65536))
+                  "close-delimited candidate 65536 B ok" ok))
+         (r-cl-over (parse-split nil nil t 1024 rc
+                      (cat h302-pfx "Connection: close\r\n\r\n" body-64k "z") 4096 t))
+         (ok (chk (h1/http1headonlyredirect-p r-cl-over) "close-delimited candidate 65537 B -> head-only" ok))
+         ;; Chunked candidate at 65,536 B vs 65,537 B, under small max_resp_bytes=1024
+         (h302-ch (cat h302-pfx "Transfer-Encoding: chunked\r\n\r\n"))
+         (r-ch-4k (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                    (cat h302-ch "1000\r\n" body-4k "\r\n0\r\n\r\n") t))
+         (ok (chk (and (h1/http1complete-p r-ch-4k) (fx= (h1/http1complete-drain-bytes r-ch-4k) 4096))
+                  "chunked candidate 4096 B under small max_resp_bytes ok" ok))
+         (r-ch-64k (h1/os-net-http1-parse-response-all nil nil t 1024 rc
+                     (cat h302-ch "10000\r\n" body-64k "\r\n0\r\n\r\n") t))
+         (ok (chk (and (h1/http1complete-p r-ch-64k) (fx= (h1/http1complete-drain-bytes r-ch-64k) 65536))
+                  "chunked candidate 65536 B ok" ok))
+         ;; 16-digit overflow (valid grammar -> head-only) vs 17-digit (syntax error -> ERR_NET_PROTO), split-invariant
+         (w-16d (cat h302-ch "0000000000010001\r\n"))
+         (exp-16d (cat "HEAD_ONLY:302:" (str (fx+ (len h302-ch) 18)) ":" (h1/HTTP1-HEAD-ONLY-REDIRECT-CODE)))
+         (ok (check-splits nil nil t 1024 rc w-16d t exp-16d "16-digit candidate overflow" ok))
+         (w-max16 (cat h302-ch "ffffffffffffffff\r\n"))
+         (ok (check-splits nil nil t 1024 rc w-max16 t exp-16d "16-digit ffffffffffffffff saturating" ok))
+         (w-17d (cat h302-ch "00000000000010001\r\n"))
+         (ok (check-splits nil nil t 1024 rc w-17d t "ERR:ERR_NET_PROTO:RESET" "17-digit candidate syntax error" ok))
+         (w-17d-sm (cat h302-ch "00000000000000001\r\na\r\n0\r\n\r\n"))
+         (ok (check-splits nil nil t 1024 rc w-17d-sm t "ERR:ERR_NET_PROTO:RESET" "17-digit small value syntax error" ok))
+         ;; Precedence (1) invalid extension (trailing WS) on oversized chunk -> ERR_NET_PROTO, split-invariant
+         (w-bad-ext (cat h302-ch "10001;foo=bar \r\n"))
+         (ok (check-splits nil nil t 1024 rc w-bad-ext t "ERR:ERR_NET_PROTO:RESET" "invalid ext on oversized line" ok))
+         ;; Precedence (2) 257-byte extension on oversized chunk -> ERR_NET_PROTO, split-invariant
+         (w-ext257 (cat h302-ch "10001;" (repeat-str "a" 256) "\r\n"))
+         (ok (check-splits nil nil t 1024 rc w-ext257 t "ERR:ERR_NET_PROTO:RESET" "257B ext on oversized line" ok))
+         ;; Precedence (2) cumulative 64 KiB extension cap crossed on syntactically valid 10001 overflow line
+         ;; 256 chunks each with 256 B ext (";a=" + 253*'b' = 256 B) = 65,536 B ext; next line adds 4 B ext -> 65,540 > 65,536!
+         (ext-chunk (cat "1;a=" (repeat-str "b" 253) "\r\nx\r\n"))
+         (w-cum-ext (cat h302-ch (repeat-str ext-chunk 256) "10001;c=1\r\n"))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 1024 rc w-cum-ext t) "ERR_NET_PROTO")
+                  "cumulative 64 KiB ext cap on valid overflow line -> ERR_NET_PROTO" ok))
+         (ok (chk (err-code-p (parse-split nil nil t 1024 rc w-cum-ext 97 t) "ERR_NET_PROTO")
+                  "cumulative 64 KiB ext cap split-97 -> ERR_NET_PROTO" ok))
+         ;; Split invariance for 103 + 200 + chunked + ext + trailer
+         (w-combo (cat "HTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\n"
+                       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       "5;k=\"v\"\r\nhello\r\n0;end=1\r\nX-Tr: ok\r\n\r\n"))
+         (exp-combo (step-tag (h1/os-net-http1-parse-response-all nil nil t 1024 (h1/os-net-http1-redirect-ctx-none) w-combo t)))
+         (ok (check-splits nil nil t 1024 (h1/os-net-http1-redirect-ctx-none) w-combo t exp-combo "103+200+chunked+ext+trailer" ok)))
+    ok))
+
+;; 5. Redirect classification (fragment stripping, query preservation, method conversion) & hop request builder.
+(def- test-redirect-driver-wrapper () -> bool !io
+  (let* ((ok t)
+         (rc-post (h1/make-http1redirectctx t 0 5 1 "https://example.com" t "POST" "payload"))
+         ;; Relative Location not followed
+         (h-rel (abi/make-netresponsehead 302 (list (cons "Location" "/rel/path")) -1))
+         (d-rel (h1/os-net-http1-classify-redirect-head h-rel rc-post))
+         (ok (chk (and (not (h1/http1redirectdecision-is-candidate d-rel))
+                       (equal (h1/http1redirectdecision-reason d-rel) "redirect_not_followed: location"))
+                  "relative Location not followed" ok))
+         ;; Non-https Location not followed
+         (h-http (abi/make-netresponsehead 302 (list (cons "Location" "http://example.com/p")) -1))
+         (d-http (h1/os-net-http1-classify-redirect-head h-http rc-post))
+         (ok (chk (not (h1/http1redirectdecision-is-candidate d-http)) "http Location not followed" ok))
+         ;; Same-origin 302 POST -> GET without body, fragment stripped, query preserved
+         (h-same (abi/make-netresponsehead 302 (list (cons "Location" "https://example.com/next?q=1#frag")) -1))
+         (d-same (h1/os-net-http1-classify-redirect-head h-same rc-post))
+         (ok (chk (and (h1/http1redirectdecision-is-candidate d-same)
+                       (fx= (h1/http1redirectdecision-step d-same) 1)
+                       (equal (h1/http1redirectdecision-next-url d-same) "https://example.com/next?q=1")
+                       (equal (h1/http1redirectdecision-next-method d-same) "GET")
+                       (equal (h1/http1redirectdecision-next-body d-same) "")
+                       (h1/http1redirectdecision-next-same-origin d-same))
+                  "same-origin 302 POST->GET, fragment stripped, query preserved" ok))
+         ;; Cross-origin 302 POST -> GET (step = 2, fresh broker headers)
+         (h-xorig (abi/make-netresponsehead 302 (list (cons "Location" "https://other.test:8443/dest?x=2#top")) -1))
+         (d-xorig (h1/os-net-http1-classify-redirect-head h-xorig rc-post))
+         (ok (chk (and (h1/http1redirectdecision-is-candidate d-xorig)
+                       (fx= (h1/http1redirectdecision-step d-xorig) 2)
+                       (not (h1/http1redirectdecision-next-same-origin d-xorig)))
+                  "cross-origin 302 POST->GET step=2" ok))
+         ;; Cross-origin 307 POST with body -> step=0 (not followed)
+         (h-307 (abi/make-netresponsehead 307 (list (cons "Location" "https://other.test/dest")) -1))
+         (d-307 (h1/os-net-http1-classify-redirect-head h-307 rc-post))
+         (ok (chk (not (h1/http1redirectdecision-is-candidate d-307)) "cross-origin 307 POST not followed" ok))
+         ;; Build hop request from cross-origin RedirectState (strips broker headers, builds valid wire req)
+         (rs-xorig (pipe/make-redirectstate
+                     1 5 "https://example.com:443" nil "https://other.test:8443/dest?x=2" "GET"
+                     (list (cons "Accept" "*/*") (cons "Accept-Encoding" "identity") (cons "Connection" "close"))
+                     "" nil 0))
+         (hop-res (h1/os-net-http1-build-hop-request rs-xorig 0))
+         (ok (chk (res/ok-p hop-res) "cross-origin hop request builds cleanly" ok))
+         (ok (chk (match hop-res
+                    ((res/Ok br) (equal (h1/http1builtrequest-host-header br) "other.test:8443"))
+                    ((res/Err _) nil))
+                  "cross-origin hop Host includes non-default :8443" ok))
+         ;; Request-target & Host smuggling via constructed ParsedUrl rejected fail-closed ERR_ARG.
+         (pu-bad-tgt (url/make-parsedurl "https" 2 "example.com" 1 nil 443 "/a HTTP/1.1\r\nHost: evil\r\n\r\nGET /x"
+                                         "" "/a HTTP/1.1\r\nHost: evil\r\n\r\nGET /x" "https://example.com"
+                                         "https://example.com/a"))
+         (pu-empty-tgt (url/make-parsedurl "https" 2 "example.com" 1 nil 443 "" "" "" "https://example.com"
+                                           "https://example.com"))
+         (pu-bad-host (url/make-parsedurl "https" 2 "example.com\r\nX-Inject: 1" 1 nil 443 "/" "" "/"
+                                          "https://example.com" "https://example.com/"))
+         (ok (chk (and (equal (req-err (h1/os-net-http1-build-request "GET" pu-bad-tgt nil "" 0)) "ERR_ARG")
+                       (equal (req-err (h1/os-net-http1-build-request "GET" pu-empty-tgt nil "" 0)) "ERR_ARG")
+                       (equal (req-err (h1/os-net-http1-build-request "GET" pu-bad-host nil "" 0)) "ERR_ARG"))
+                  "constructed ParsedUrl with CRLF/SP/empty target or CRLF host rejected ERR_ARG" ok)))
+    ok))
+
+;; 6. Zero-alloc SWAR/SIMD HTTP/1.1 span codec (RFC 9112/9110 positive, negative & parity checks).
+(def- span-str ((raw str) (sp &i64-vec) (idx i64) (val-p bool)) -> str
+  (let* ((base (fx+ 4 (fxshl idx 2)))
+         (off (i64-vec-ref sp (if val-p (fx+ base 2) base)))
+         (ln (i64-vec-ref sp (if val-p (fx+ base 3) (fx+ base 1)))))
+    (sub raw off (fx+ off ln))))
+
+;; Run all RFC 9112/9110 positive, negative, and parity tests for the zero-alloc HTTP/1.1 span parser.
+(def- test-zero-alloc-span-codec () -> bool !io
+  (let* ((ok t)
+         (b0 (bytes-byte 0))
+         (b7f (bytes-byte 127))
+         (b80 (bytes-byte 128))
+         ;; Positive span parse with 2 padded OWS fields, quotes, HTAB, rare tchar name, and comma CL
+         (raw-ok (cat "HTTP/1.1 200 OK\r\n"
+                      "Content-Type:   application/json  \r\n"
+                      "Content-Length: 5, 5\r\n"
+                      "ETag: \"v3-0123456789\"\r\n"
+                      "X-Custom_1.2!#$%&'*+^`|~: \tok\tval\t \r\n"
+                      "Content-Encoding: Identity\r\n"
+                      "Location: https://api.lan/next\r\n\r\n"
+                      "hello"))
+         ((sp !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 68 0)))
+         (st-ok (i64-vec-ref sp 0)) (hc-ok (i64-vec-ref sp 1))
+         (bo-ok (i64-vec-ref sp 2)) (bl-ok (i64-vec-ref sp 3))
+         (h0-n (span-str raw-ok sp 0 nil)) (h0-v (span-str raw-ok sp 0 t))
+         (h3-n (span-str raw-ok sp 3 nil)) (h3-v (span-str raw-ok sp 3 t))
+         (ok (chk (and (fx= st-ok 200) (fx= hc-ok 6) (fx= bl-ok 5)
+                       (equal (sub raw-ok bo-ok (fx+ bo-ok bl-ok)) "hello")
+                       (equal h0-n "Content-Type") (equal h0-v "application/json")
+                       (equal h3-n "X-Custom_1.2!#$%&'*+^`|~") (equal h3-v "ok\tval"))
+                  "parse-spans! extracts exact spans, 2-field OWS trim, rare tchar, HTAB, and comma CL" ok))
+         ;; 0 and 1 padded OWS field parity
+         (raw-ows1 "HTTP/1.1 200 OK\r\nX-Pad:   val1  \r\nContent-Length: 2\r\n\r\nhi")
+         ((sp-o1 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ows1 (i64-vec-make 32 0)))
+         (ok (chk (and (fx= (i64-vec-ref sp-o1 0) 200) (equal (span-str raw-ows1 sp-o1 0 t) "val1"))
+                  "parse-spans! trims 1 padded OWS field cleanly" ok))
+         ;; Short body (< 7 B) exercises bitset fallback safely (no OOB bytes-u56-at)
+         (raw-204 "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n")
+         ((sp204 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-204 (i64-vec-make 32 0)))
+         (ok (chk (and (fx= (i64-vec-ref sp204 0) 204) (fx= (i64-vec-ref sp204 1) 1)
+                       (fx= (i64-vec-ref sp204 3) 0))
+                  "parse-spans! 204 empty-body bitset fallback passes with body_len=0" ok))
+         ;; Negative security checks (all must fail closed with spans[0] == -1)
+         (bad-cases
+           (list
+             (cons "HTTP/1.0 rejected" "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+             (cons "101 Switching rejected" "HTTP/1.1 101 Switching\r\n\r\n")
+             (cons "DEL in reason phrase" (cat "HTTP/1.1 200 O" b7f "K\r\nContent-Length: 0\r\n\r\n"))
+             (cons "NUL in reason phrase" (cat "HTTP/1.1 200 O" b0 "K\r\nContent-Length: 0\r\n\r\n"))
+             (cons "obs-text 0x80 rejected" (cat "HTTP/1.1 200 OK\r\nX-A: a" b80 "b\r\nContent-Length: 0\r\n\r\n"))
+             (cons "obs-fold rejected" "HTTP/1.1 200 OK\r\nX-A: 1\r\n b\r\nContent-Length: 0\r\n\r\n")
+             (cons "missing colon rejected" "HTTP/1.1 200 OK\r\nBadLine\r\nGood: 1\r\n\r\n")
+             (cons "invalid tchar SP in name" "HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n")
+             (cons "bare LF in value" "HTTP/1.1 200 OK\r\nX-A: 1\n2\r\n\r\n")
+             (cons "bare CR in value" "HTTP/1.1 200 OK\r\nX-A: 1\r2\r\n\r\n")
+             (cons "DEL in header value" (cat "HTTP/1.1 200 OK\r\nX-A: a" b7f "b\r\n\r\n"))
+             (cons "Transfer-Encoding rejected in fixed-span" "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+             (cons "conflicting duplicate CL" "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc")
+             (cons "duplicate CL leading-zero mismatch (01 vs 1)" "HTTP/1.1 200 OK\r\nContent-Length: 01\r\nContent-Length: 1\r\n\r\na")
+             (cons "mismatching comma CL" "HTTP/1.1 200 OK\r\nContent-Length: 2, 3\r\n\r\nabc")
+             (cons "leading-zero mismatch comma CL" "HTTP/1.1 200 OK\r\nContent-Length: 02, 2\r\n\r\nab")
+             (cons "CL on 204 rejected" "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+             (cons "Content-Encoding gzip rejected" "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n")
+             (cons "duplicate Location rejected" "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n")
+             (cons "truncated body rejected" "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")
+             (cons "invalid Connection token rejected" "HTTP/1.1 200 OK\r\nConnection: keep-alive/bad\r\nContent-Length: 2\r\n\r\nhi")
+             (cons "space in Connection value rejected" "HTTP/1.1 200 OK\r\nConnection: keep alive\r\nContent-Length: 2\r\n\r\nhi")
+             (cons "oversized unterminated status line" (cat "HTTP/1.1 200 " (repeat-str "A" 9000)))))
+         (ok (test-bad-span-cases bad-cases ok))
+         ;; Head > 57 KiB followed by malformed header without colon and large trailing body must fail closed within 64 KiB cap
+         (h8-pad (repeat-str (cat "X-H: " (repeat-str "C" 7300) "\r\n") 8))
+         (raw-over-cap (cat "HTTP/1.1 200 OK\r\n" h8-pad (repeat-str "A" 200000)))
+         ((sp-oc !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-over-cap (i64-vec-make 64 0)))
+         (ok (chk (fx= (i64-vec-ref sp-oc 0) -1) "parse-spans! bounds colon scan at 64 KiB head cap on large bodies" ok))
+         ;; Undersized 1-elem spans vec initialized to 200 must write -1 sentinel
+         ((sp-small !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 1 200)))
+         (ok (chk (fx= (i64-vec-ref sp-small 0) -1) "parse-spans! writes -1 for undersized 1-elem spans" ok))
+         ;; Capacity overflow: 6 headers into 2-header spans vec (len = 4 + 2*4 = 12) must fail closed -1
+         ((sp-cap !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 12 0)))
+         (ok (chk (fx= (i64-vec-ref sp-cap 0) -1) "parse-spans! rejects header count exceeding spans capacity" ok))
+         ;; Parity: os-net-http1-codec-parse-all preserves wire-case header names & rejects invalid Connection token
+         (raw-case "HTTP/1.1 200 OK\r\nX-Trace: Abc\r\nContent-Length: 2\r\n\r\nhi")
+         (pa-case (h1c/os-net-http1-codec-parse-all nil nil t 1024 raw-case t))
+         (rf-case (h1c/os-net-http1-codec-resp-feed (h1c/os-net-http1-codec-resp-new nil nil t 1024) raw-case))
+         (ok (chk (and (match pa-case
+                         ((h1c/CodecComplete hd1 b1 _ _ _ _)
+                          (match rf-case
+                            ((h1c/CodecComplete hd2 b2 _ _ _ _)
+                             (and (equal b1 b2) (equal (abi/netresponsehead-headers hd1) (abi/netresponsehead-headers hd2))))
+                            (_ nil)))
+                         (_ nil)))
+                  "parse-all fast path matches resp-feed wire-case header list exactly" ok))
+         (raw-bad-conn "HTTP/1.1 200 OK\r\nConnection: keep-alive/bad\r\nContent-Length: 2\r\n\r\nhi")
+         ((sp-bc !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-bad-conn (i64-vec-make 68 0)))
+         (ok (chk (fx= (i64-vec-ref sp-bc 0) -1)
+                  "parse-spans! directly rejects invalid Connection token value (RFC 9110 §7.6.1)" ok))
+         (pa-bc (h1c/os-net-http1-codec-parse-all nil nil t 1024 raw-bad-conn t))
+         (ok (chk (match pa-bc ((h1c/CodecError c _) (equal c "ERR_NET_PROTO")) (_ nil))
+                  "parse-all rejects invalid Connection token value matching streaming parser" ok))
+         ;; O(N) fragmented 1-byte-at-a-time streaming head parse completes cleanly
+         (st-1b (feed-codec-1b (h1c/os-net-http1-codec-resp-new nil nil t 1024) raw-case 0 (len raw-case)))
+         (ok (chk (match st-1b
+                    ((h1c/CodecComplete hd b _ _ _ _)
+                     (and (fx= (abi/netresponsehead-status hd) 200) (equal b "hi")))
+                    (_ nil))
+                  "O(N) 1-byte-at-a-time streaming HTTP/1.1 head feed completes cleanly" ok))
+         ;; Parity: os-net-http1-codec-parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes
+         (st-pa (h1c/os-net-http1-codec-parse-all nil nil t 4 raw-ok t))
+         (ok (chk (match st-pa ((h1c/CodecError c _) (equal c "ERR_QUOTA")) (_ nil))
+                  "parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes" ok))
+         ;; Post-100 Continue fragmented header line exceeding max-line fails closed immediately (T1-TLS + standard)
+         (t1-c1 (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: " (rep-byte "a" 300 (strbuf-new 300))))
+         (t1-c2 (rep-byte "a" 300 (strbuf-new 300)))
+         (t1-s1 (h1c/os-net-http1-codec-resp-feed-t1-tls (h1c/os-net-http1-codec-resp-new nil nil t 65536) t1-c1))
+         (t1-ok (match t1-s1
+                  ((h1c/CodecNeedMore p1)
+                   (match (h1c/os-net-http1-codec-resp-feed-t1-tls p1 t1-c2)
+                     ((h1c/CodecError c _) (equal c "ERR_LIMIT"))
+                     (_ nil)))
+                  (_ nil)))
+         (ok (chk t1-ok "T1-TLS rejects post-100 Continue cross-chunk header line > 512 B immediately" ok))
+         (std-c1 (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX: " (rep-byte "a" 6000 (strbuf-new 6000))))
+         (std-c2 (rep-byte "a" 5000 (strbuf-new 5000)))
+         (std-s1 (h1c/os-net-http1-codec-resp-feed (h1c/os-net-http1-codec-resp-new nil nil nil 65536) std-c1))
+         (std-ok (match std-s1
+                   ((h1c/CodecNeedMore p1)
+                    (match (h1c/os-net-http1-codec-resp-feed p1 std-c2)
+                      ((h1c/CodecError c _) (equal c "ERR_NET_PROTO"))
+                      (_ nil)))
+                   (_ nil)))
+         (ok (chk std-ok "HTTP/1.1 rejects post-100 Continue cross-chunk header line > 8192 B immediately" ok)))
+    ok))
+
+;; Repeat string s n times into !strbuf for fragmented line-limit regressions.
+(def- rep-byte ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Feed raw into os-net-http1-codec-resp-feed 1 byte at a time to exercise O(N) chunk head accumulation.
+(def- feed-codec-1b ((p h1c/Http1CodecParser) (raw str) (i i64) (n i64)) -> h1c/Http1CodecStep
+  (if (fx>= i n)
+    (h1c/os-net-http1-codec-resp-eof p t)
+    (match (h1c/os-net-http1-codec-resp-feed p (sub raw i (fx+ i 1)))
+      ((h1c/CodecNeedMore p2) (feed-codec-1b p2 raw (fx+ i 1) n))
+      (done done))))
+
+;; Helper loop checking every malformed HTTP/1.1 response fails closed with spans[0] == -1.
+(def- test-bad-span-cases ((cases (list (pair str str))) (ok bool)) -> bool !io
+  (if (null cases)
+    ok
+    (let* ((c (car cases))
+           ((sp !i64-vec) (h1c/os-net-http1-codec-parse-spans! (cdr c) (i64-vec-make 68 0)))
+           (ok2 (chk (fx= (i64-vec-ref sp 0) -1) (cat "parse-spans! " (car c)) ok)))
+      (test-bad-span-cases (cdr cases) ok2))))
+
+;; Regression suite covering packed span 61-bit fixnum safety (vl >= 4096 reject), special-header fallback
+;; parity (duplicate Location, Content-Encoding: identity, >18-digit CL, 2-header OWS), fast-feed empty CL
+;; + 1xx cumulative framing accounting + ext-rem=139264, and H2 zero-alloc frame-into!/check-len/decode-into!.
+(def- test-packed-span-fast-feed-and-h2-regressions () -> bool (!io !try)
+  (let* ((ok t)
+         ;; 1. Empty Content-Length MUST be rejected by fast-feed (falls back to incremental which rejects)
+         (bad-cl "HTTP/1.1 200 OK\r\nContent-Length:   \r\n\r\n")
+         (ok (chk (null (h1c/os-net-http1-codec-try-fast-feed nil nil 65536 bad-cl nil))
+                  "fast-feed rejects empty Content-Length" ok))
+         (ok (chk (err-code-p (h1/os-net-http1-parse-response-all nil nil t 65536 (h1/os-net-http1-redirect-ctx-none) bad-cl t)
+                              "ERR_NET_PROTO")
+                  "incremental parser also rejects empty Content-Length" ok))
+         ;; 2. os-net-http1-resp-new restores http-ext-rem=139264 and preserves 1xx cumulative framing
+         (p0 (h1/os-net-http1-resp-new nil nil t 65536 (h1/os-net-http1-redirect-ctx-none)))
+         (ok (chk (fx= (h1/http1respparser-http-ext-rem p0) 139264)
+                  "os-net-http1-resp-new initializes http-ext-rem=139264" ok))
+         (st-103 (h1/os-net-http1-resp-feed p0 "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"))
+         (ok (chk (match st-103
+                    ((h1/Http1NeedMore p1)
+                     (match (h1/os-net-http1-resp-feed p1 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                       ((h1/Http1Complete _ body rxf _ _ _)
+                        (and (equal body "ok") (fx> rxf 50)))
+                       (_ nil)))
+                    (_ nil))
+                  "1xx followed by 200 preserves cumulative rx-framing bytes" ok))
+         ;; 3. Packed spans: 61-bit fixnum wrap protection (vl >= 4096 MUST fail closed, never wrap/smuggle!)
+         (v5000 (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-byte "a" 5000 (strbuf-new 5000)) "\r\nContent-Length: 0\r\n\r\n"))
+         (v8200 (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-byte "a" 8200 (strbuf-new 8200)) "\r\nContent-Length: 0\r\n\r\n"))
+         (cl-smug (cat "HTTP/1.1 200 OK\r\nContent-Length: " (rep-byte "0" 5000 (strbuf-new 5000)) "5\r\n\r\nhello"))
+         ((sp1 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v5000 (i64-vec-make 64 0)))
+         ((sp2 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v8200 (i64-vec-make 64 0)))
+         ((sp3 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! cl-smug (i64-vec-make 64 0)))
+         (ok (chk (and (fx= (at sp1 0) -1) (fx= (at sp2 0) -1) (fx= (at sp3 0) -1))
+                  "parse-spans-packed! rejects vl >= 4096 fail-closed (no 61-bit fixnum wrap)" ok))
+         ;; 4. Packed spans: exact special-header fallback parity (Location, Content-Encoding: identity, >18-digit CL, 2 OWS headers)
+         ((sp-loc !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed!
+                              "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
+                              (i64-vec-make 64 0)))
+         ((sp-ce !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed!
+                             "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 2\r\n\r\nok"
+                             (i64-vec-make 64 0)))
+         ((sp-cl20 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed!
+                               "HTTP/1.1 200 OK\r\nContent-Length: 00000000000000000005\r\n\r\nhello"
+                               (i64-vec-make 64 0)))
+         ((sp-ows2 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed!
+                               "HTTP/1.1 200 OK\r\nX-A:  foo  \r\nX-B:\tbar\t\r\nContent-Length: 0\r\n\r\n"
+                               (i64-vec-make 64 0)))
+         (w-xa (at sp-ows2 4)) (w-xb (at sp-ows2 5))
+         (ok (chk (and (fx= (at sp-loc 0) -1)
+                       (fx= (at sp-ce 0) 200) (fx= (fxand (at sp-ce 3) 4294967295) 2)
+                       (fx= (at sp-cl20 0) 200) (fx= (fxand (at sp-cl20 3) 4294967295) 5)
+                       (fx= (at sp-ows2 0) 200)
+                       (fx= (fxand (fxshr w-xa 48) 4095) 3)
+                       (fx= (fxand (fxshr w-xb 48) 4095) 3))
+                  "parse-spans-packed! matches unpacked reference on Location/CE/long-CL/2-header-OWS" ok))
+         ;; 5. HTTP/2 zero-alloc frame-into! / check-len / decode-into! bounds & roundtrip
+         ((pay !u8-vec) (u8-vec-copy-str (u8-vec-make 12 0) 0 "hello-h2-v3!"))
+         ((fbuf !u8-vec) (h2/os-net-h2-encode-frame-into! (u8-vec-make 21 0) 0 1 7 pay 12))
+         (chk-ok (h2/os-net-h2-frame-check-len fbuf 0 21 16384))
+         (chk-oob (h2/os-net-h2-frame-check-len fbuf 0 99 16384))
+         ((out !u8-vec) (h2/os-net-h2-decode-frame-into! fbuf 0 chk-ok (u8-vec-make 12 0)))
+         (dec-wrap-rej (not (eq (at (xa-try (lambda () -> i64
+                                              (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) 1152921504606846971 4 (u8-vec-make 8 0))))) 0) 'ok)))
+         (dec-big-rej (not (eq (at (xa-try (lambda () -> i64
+                                             (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) 0 16777216 (u8-vec-make 12 0))))) 0) 'ok)))
+         (dec-neg-rej (not (eq (at (xa-try (lambda () -> i64
+                                             (len (h2/os-net-h2-decode-frame-into! (u8-vec-make 21 0) -1 4 (u8-vec-make 12 0))))) 0) 'ok)))
+         (ok (chk (and (fx= chk-ok 12) (fx= chk-oob -1) (u8-vec-eq-range out 0 pay 0 12)
+                       dec-wrap-rej dec-big-rej dec-neg-rej)
+                  "os-net-h2-encode/check/decode-frame-into! roundtrip, slen>len(src) & 61-bit/OOB reject" ok)))
+    ok))
+
+;; Verify exact parity between parse-spans-packed! and unpacked parse-spans! on every header tuple.
+(def- packed-matches-unpacked-p ((raw str)) -> bool
+  (let* (((u !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw (i64-vec-make 520 0)))
+         ((p !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! raw (i64-vec-make 132 0)))
+         (ust (at u 0)) (pst (at p 0)))
+    (cond
+      ((fx< ust 0) (fx< pst 0))
+      ((not (and (fx= ust pst) (fx= (at u 1) (at p 1))
+                 (fx= (at u 2) (at p 2)) (fx= (at u 3) (fxand (at p 3) 4294967295))))
+       nil)
+      (t (packed-hdrs-eq-loop u p 0 (at u 1) 0)))))
+
+;; Compare every header span (pos, nl, vs, vl) and header-byte sum between unpacked u and packed p.
+(def- packed-hdrs-eq-loop ((u &i64-vec) (p &i64-vec) (i i64) (cnt i64) (hb i64)) -> bool
+  (if (fx>= i cnt)
+    (fx= hb (fxshr (at p 3) 32))
+    (let* ((b (fx+ 4 (fxshl i 2)))
+           (w (at p (fx+ 4 i)))
+           (upos (at u b)) (unl (at u (fx+ b 1))) (uvs (at u (fx+ b 2))) (uvl (at u (fx+ b 3))))
+      (if (and (fx= upos (fxand w 65535))
+               (fx= unl (fxand (fxshr w 16) 65535))
+               (fx= uvs (fxand (fxshr w 32) 65535))
+               (fx= uvl (fxshr w 48)))
+        (packed-hdrs-eq-loop u p (fx+ i 1) cnt (fx+ hb (fx+ unl uvl)))
+        nil))))
+
+;; Verify single-pass SWAR span-packed boundaries, lane positions 0..6, sh==48 CRLF edge, and smuggling parity.
+(def- test-packed-span-swar-boundaries-and-smuggling () -> bool (!io)
+  (let* ((ok t)
+         ;; 1. Short/empty status reason phrases (n=16..20, sh==40, sh==48 edge, HTAB in reason, >7B reason)
+         (v-min "HTTP/1.1 200 \r\n\r\n")
+         (v-sh48 "HTTP/1.1 200 123456\r\nX-A: 1\r\n\r\n")
+         (v-rtab "HTTP/1.1 200 O\tK\r\nX-B: a\tb\r\n\r\n")
+         (v-rlong "HTTP/1.1 200 Long Reason Phrase Here\r\nX-1234567: 12345\r\n\r\n")
+         ;; 2. Rare tchars across 7/14B boundaries, CRLF on byte 6 (sh==48), HTAB at lane 6, quotes/backslash, OWS edges
+         (v-tchars "HTTP/1.1 200 OK\r\n!#$%&'*+.^_`|~09: 12345\r\nX-Edge6: 12345\r\nX-Tab6: 12345\t7\r\nETag: \"a\\b\"\r\nX-Empty:\r\nX-NoSp:1\r\nX-One: 1\r\nX-SpTab: \tfoo\t \r\n\r\n")
+         ;; 3. Valid special headers: identical CL, comma CL, 304 long CL, mixed-case Connection token list, single Location
+         (v-dupcl "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nabcd")
+         (v-comcl "HTTP/1.1 200 OK\r\nContent-Length: 4, 4\r\n\r\nabcd")
+         (v-304cl "HTTP/1.1 304 Not Modified\r\nContent-Length: 100000\r\n\r\n")
+         (v-conn "HTTP/1.1 200 OK\r\nConnection: Keep-Alive, upgrade\r\nConnection: CLOSE\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
+         (ok (chk (and (packed-matches-unpacked-p v-min) (packed-matches-unpacked-p v-sh48)
+                       (packed-matches-unpacked-p v-rtab) (packed-matches-unpacked-p v-rlong)
+                       (packed-matches-unpacked-p v-tchars) (packed-matches-unpacked-p v-dupcl)
+                       (packed-matches-unpacked-p v-comcl) (packed-matches-unpacked-p v-304cl)
+                       (packed-matches-unpacked-p v-conn))
+                  "parse-spans-packed! exact unpacked parity across SWAR lane/sh==48/tchar/HTAB/OWS/specials" ok))
+         ;; 4. Hostile smuggling & CTL/DEL/obs-text rejection across lanes 0..6, sh==48, and tail (<14B from EOF)
+         (s-nul (cat "HTTP/1.1 200 OK\r\nX-A: 12345" (bytes-byte 0) "7\r\n\r\n"))
+         (s-del-val (cat "HTTP/1.1 200 OK\r\nX-A: 12345" (bytes-byte 127) "\r\n\r\n"))
+         (s-del-rsn (cat "HTTP/1.1 200 O" (bytes-byte 127) "\r\n\r\n"))
+         (s-del-tail (cat "HTTP/1.1 200 OK\r\nA: " (bytes-byte 127) "\r\n\r\n"))
+         (s-obs (cat "HTTP/1.1 200 OK\r\nX-Long-Header: 123456" (bytes-byte 128) "8\r\n\r\n"))
+         (s-obsff (cat "HTTP/1.1 200 OK\r\nX-A: " (bytes-byte 255) "\r\n\r\n"))
+         (s-barelf "HTTP/1.1 200 OK\r\nX-A: foo\nX-B: bar\r\n\r\n")
+         (s-barecr "HTTP/1.1 200 OK\r\nX-A: 12345\rX\r\n\r\n")
+         (s-obsfold "HTTP/1.1 200 OK\r\nX-A: 1\r\n obs: 2\r\n\r\n")
+         (s-spcol "HTTP/1.1 200 OK\r\nX-A : 1\r\n\r\n")
+         (s-empty-nm "HTTP/1.1 200 OK\r\n: 1\r\n\r\n")
+         (s-bad-tchar "HTTP/1.1 200 OK\r\nX@Bad: 1\r\n\r\n")
+         (s-te "HTTP/1.1 200 OK\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n0\r\n\r\n")
+         (s-clte "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (s-cl042 "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 042\r\n\r\n")
+         (s-cl204 "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+         (s-cegz "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n")
+         (s-badconn "HTTP/1.1 200 OK\r\nConnection: keep alive\r\nContent-Length: 0\r\n\r\n")
+         (ok (chk (and (packed-matches-unpacked-p s-nul) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-nul (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-del-val) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-del-val (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-del-rsn) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-del-rsn (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-del-tail) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-del-tail (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-obs) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-obs (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-obsff) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-obsff (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-barelf) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-barelf (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-barecr) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-barecr (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-obsfold) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-obsfold (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-spcol) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-spcol (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-empty-nm) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-empty-nm (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-bad-tchar) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-bad-tchar (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-te) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-te (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-clte) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-clte (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-cl042) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-cl042 (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-cl204) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-cl204 (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-cegz) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-cegz (i64-vec-make 16 0)) 0) -1)
+                       (packed-matches-unpacked-p s-badconn) (fx= (at (h1c/os-net-http1-codec-parse-spans-packed! s-badconn (i64-vec-make 16 0)) 0) -1))
+                  "parse-spans-packed! rejects NUL/DEL/obs-text/bare-LF/CR/obs-fold/TE/CL-smuggle/bad-Conn across lanes & tail" ok))
+         ;; 5. Capacity bounds: slen==0, slen==3, slen==4 with 0 vs 1 header, vl==4095 pass vs 4096 fail
+         ((sp0 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v-min (i64-vec-make 0 0)))
+         ((sp3 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v-min (i64-vec-make 3 0)))
+         ((sp4-0 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v-min (i64-vec-make 4 0)))
+         ((sp4-1 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v-sh48 (i64-vec-make 4 0)))
+         (v4095 (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-byte "a" 4095 (strbuf-new 4095)) "\r\nContent-Length: 0\r\n\r\n"))
+         (v4096 (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-byte "a" 4096 (strbuf-new 4096)) "\r\nContent-Length: 0\r\n\r\n"))
+         ((sp4095 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v4095 (i64-vec-make 16 0)))
+         ((sp4096 !i64-vec) (h1c/os-net-http1-codec-parse-spans-packed! v4096 (i64-vec-make 16 0)))
+         (ok (chk (and (fx= (len sp0) 0) (fx= (at sp3 0) -1)
+                       (fx= (at sp4-0 0) 200) (fx= (at sp4-0 1) 0) (fx= (at sp4-1 0) -1)
+                       (fx= (at sp4095 0) 200) (fx= (fxshr (at sp4095 4) 48) 4095)
+                       (fx= (at sp4096 0) -1))
+                  "parse-spans-packed! enforces slen=0/3/4 capacity and vl=4095 pass vs 4096 fail-closed" ok)))
+    ok))
+
+;; Entrypoint running all Section 6.4 and Section 13.1 item 4 HTTP/1.1 adapter tests.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((ok (test-request-construction))
+         (ok (and ok (test-response-head-rules)))
+         (ok (and ok (test-chunked-trailers-and-close)))
+         (ok (and ok (test-candidate-redirect-and-splits)))
+         (ok (and ok (test-redirect-driver-wrapper)))
+         (ok (and ok (test-zero-alloc-span-codec)))
+         (ok (and ok (test-packed-span-fast-feed-and-h2-regressions)))
+         (ok (and ok (test-packed-span-swar-boundaries-and-smuggling))))
+    (if ok
+      (progn (print "[PASS] os_net_http1: all Section 6.4 / 13.1 HTTP/1.1 checks passed") 0)
+      (progn (print-err "[FAIL] os_net_http1: one or more checks failed") 1))))

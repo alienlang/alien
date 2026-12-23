@@ -198,11 +198,11 @@
     (script-job root runner env "os/run_alienfs_test" "tests/run_alienfs_test.aln" nil "[PASS] run_alienfs_test:" 120)
     (aln-job root alien env "os/run_alienfs_net_sync_live_test" (list "--acr" "-O1")
              "tests/run_alienfs_net_sync_live_test.aln" "xa-cli-main" "[PASS] run_alienfs_net_sync_live_test:" 120)
-    (script-job root runner env "net/run_aliennet_test" "tests/run_aliennet_test.aln" nil "[PASS] run_aliennet_test:" 120)
-    (script-job root runner env "net/run_aliennet_dns_test" "tests/run_aliennet_dns_test.aln" nil "[PASS] run_aliennet_dns_test:" 120)
-    (script-job root runner env "net/run_os_net_tcp_test" "tests/run_os_net_tcp_test.aln" nil "[PASS] run_os_net_tcp_test:" 120)
+    (script-job root runner env "net/run_aliennet_test" "tests/os/net/run_aliennet_test.aln" nil "[PASS] run_aliennet_test:" 120)
+    (script-job root runner env "net/run_aliennet_dns_test" "tests/os/net/run_aliennet_dns_test.aln" nil "[PASS] run_aliennet_dns_test:" 120)
+    (script-job root runner env "net/run_os_net_tcp_test" "tests/os/net/run_os_net_tcp_test.aln" nil "[PASS] run_os_net_tcp_test:" 120)
     (aln-job root alien env "net/run_os_net_v2_transports_test" (list "--acr" "-O1")
-             "tests/run_os_net_v2_transports_test.aln" "main" "[PASS] run_os_net_v2_transports_test:" 120)))
+             "tests/os/net/run_os_net_v2_transports_test.aln" "main" "[PASS] run_os_net_v2_transports_test:" 120)))
 
 ;; Execute all quick-suite jobs plus the full AlienDB runner and return exit code.
 (def- run-quick-suite ((root-in str) (jobs i64)) -> i64 (!io !fs-ro !exec !actors !try)

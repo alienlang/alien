@@ -34,14 +34,14 @@
         "OsFsFlashJournalSafety"))
 
 ;; AlienOS boot, package and keystore Lean 4 modules audited separately by `make verify-alienboot`
-;; (tests/run_os_boot_access_test.aln).
+;; (tests/os/run_os_boot_access_test.aln).
 (def- alienboot-lean-modules () -> (list str)
   (list "OsBootAccessExtracted" "OsBootAccessSafety" "OsBootAccessObligations" "AlienOsBootCert"
         "OsBootSmExtracted" "OsBootCtlSafety" "OsBootCommitSafety" "OsKeystoreSafety" "OsInitSafety"
         "OsBootM5SmExtracted" "OsBootM5Safety"))
 
 ;; HW-HAL Proven Device Access Lean 4 modules audited separately by `make verify-alienhal`
-;; (tests/run_os_dev_access_test.aln).
+;; (tests/os/run_os_dev_access_test.aln).
 (def- alienhal-lean-modules () -> (list str)
   (list "OsDevAccessExtracted" "OsDevAccessSafety" "OsDevAccessObligations" "AlienOsDevCert"))
 
@@ -70,12 +70,12 @@
         "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
-;; (tests/run_os_whole_access_test.aln, docs/designs/os/alien-os-proven-access-composed-design.md Section 2.3).
+;; (tests/os/run_os_whole_access_test.aln, docs/designs/os/alien-os-proven-access-composed-design.md Section 2.3).
 (def- whole-os-lean-modules () -> (list str)
   (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
 
 ;; AlienOS Capstone compositional bridge Lean 4 module audited separately by `make verify-os-capstone`
-;; (tests/run_os_capstone_verify_test.aln, docs/designs/os/alien-os-capstone-design.md Section 5.2).
+;; (tests/os/run_os_capstone_verify_test.aln, docs/designs/os/alien-os-capstone-design.md Section 5.2).
 (def- capstone-lean-modules () -> (list str)
   (list "OsCapstoneBridge"))
 
