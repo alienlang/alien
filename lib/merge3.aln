@@ -26,6 +26,7 @@
           mergeopts-limits mergeopts-with-level mergeopts-with-style mergeopts-with-favor mergeopts-with-marker-size
           mergeopts-with-ours-label mergeopts-with-base-label mergeopts-with-theirs-label mergeopts-with-text
           mergeopts-with-limits merge3-default-opts merge3-opts merge3 merge3-with merge3-binary-p)
+  (import macros :only (let-result))
 
   ;; ---------------------------------------------------------------------------
   ;; Types
@@ -72,16 +73,6 @@
   (def- out-cap ((o MergeOpts)) -> i64
     (let ((x (df/difflimits-max-output-bytes (mergeopts-limits o))))
       (cond ((fx< x 0) 0) ((fx> x (str-cap)) (str-cap)) (t x))))
-
-  ;; Sequential Result binder (as in diff): binds each res/Ok payload in order, returning the first res/Err.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
-                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
 
   ;; ---------------------------------------------------------------------------
   ;; Diff changes
@@ -190,7 +181,7 @@
       (let ((m (car es)))
         (if (or (not (fx= (ent-mode m) 0)) (fx= (ent-c1 m) 0) (fx= (ent-c2 m) 0))
           (refine fs lim (cdr es) (cons m acc))
-          (ok-let ((cs (diff-chg lim (sub-vec (files-ov fs) (ent-i1 m) (ent-c1 m))
+          (let-result ((cs (diff-chg lim (sub-vec (files-ov fs) (ent-i1 m) (ent-c1 m))
                                  (sub-vec (files-tv fs) (ent-i2 m) (ent-c2 m)))))
             (refine fs lim (cdr es)
                     (if (null cs) (cons (ent-with-mode m 4) acc) (refined-ents m cs acc))))))))
@@ -526,7 +517,7 @@
                ((eq st 'merge) (mergeopts-level o))
                ((fx> (mergeopts-level o) 1) 1)
                (t (mergeopts-level o)))))
-      (ok-let ((x1 (diff-chg lim (files-bv fs) (files-ov fs)))
+      (let-result ((x1 (diff-chg lim (files-bv fs) (files-ov fs)))
                (x2 (diff-chg lim (files-bv fs) (files-tv fs))))
         (cond
           ((null x1)
@@ -541,7 +532,7 @@
                (cond
                  ((eq st 'zdiff3) (finish-entries o fs fv (zdiff3-trim fs es nil)))
                  ((fx< lvl 2) (finish-entries o fs fv es))
-                 (t (ok-let ((rs (refine fs lim es nil)))
+                 (t (let-result ((rs (refine fs lim es nil)))
                       (finish-entries o fs fv (simplify (files-ov fs) (fx> lvl 2) rs nil)))))))))))
 
   ;; True when s has more than ml lines, counted without allocating (stops once past ml).

@@ -60,6 +60,7 @@
           init-hstu-stack hstu-stack-fwd hstu-jagged-forward
           flatten-param-tree unflatten-param-tree
           kernel-embedding-bag-sum-f32)
+  (import common_util :as _cu)
 
   ;; Jagged variable-length bag batch descriptor for EmbeddingBag lookup and pooling.
   (struct JaggedBag
@@ -174,12 +175,6 @@
       ((not (and (float-dtype-p (ten/tensor-dtype p)) (float-dtype-p (ten/tensor-dtype g))))
        (error "recsys: optimizer parameters and gradients must have floating-point dtype"))
       (t (cast-if-needed g target-dt))))
-
-  ;; Returns the element at index idx in a list of i64.
-  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
-    (if (fx= idx 0)
-      (car xs)
-      (nth-i64 (cdr xs) (fx- idx 1))))
 
   ;; Returns the last element of a non-empty list of i64.
   (def- last-i64 ((xs (list i64))) -> i64
@@ -335,7 +330,7 @@
         ((and (not (null w-opt)) (not (equal (ten/tensor-shape w-opt) (list n-vals 1))))
          (error "embedding-bag-fwd: bag weights must have shape (L, 1)"))
         (t
-         (let ((d (nth-i64 tsh 1))
+         (let ((d (_cu/nth-i64 tsh 1))
                (cdt (opmath-dtype dt)))
            (if (fx= n-vals 0)
              (ten/tensor-zeros (list b d) dt)
@@ -1289,18 +1284,18 @@
            (r (ten/tensor-rank bias)))
       (cond
         ((or (not (eq (ten/tensor-dtype bias) 'f32)) (fx< b 1)) nil)
-        ((and (fx= r 2) (fx= (car bsh) s) (fx= (nth-i64 bsh 1) s))
+        ((and (fx= r 2) (fx= (car bsh) s) (fx= (_cu/nth-i64 bsh 1) s))
          (ten/t-reshape (ten/t-contiguous bias) (list 1 1 s s)))
         ((fx= r 2)
-         (if (and (or (fx= (car bsh) 1) (fx= (car bsh) h)) (fx= (nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
+         (if (and (or (fx= (car bsh) 1) (fx= (car bsh) h)) (fx= (_cu/nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
            bias
            nil))
         ((and (fx= r 3) (or (fx= (car bsh) 1) (fx= (car bsh) h))
-              (fx= (nth-i64 bsh 1) s) (fx= (nth-i64 bsh 2) s))
+              (fx= (_cu/nth-i64 bsh 1) s) (fx= (_cu/nth-i64 bsh 2) s))
          (ten/t-reshape (ten/t-contiguous bias) (list 1 (car bsh) s s)))
         ((and (fx= r 4) (or (fx= (car bsh) 1) (fx= (car bsh) b))
-              (or (fx= (nth-i64 bsh 1) 1) (fx= (nth-i64 bsh 1) h))
-              (fx= (nth-i64 bsh 2) s) (fx= (nth-i64 bsh 3) s))
+              (or (fx= (_cu/nth-i64 bsh 1) 1) (fx= (_cu/nth-i64 bsh 1) h))
+              (fx= (_cu/nth-i64 bsh 2) s) (fx= (_cu/nth-i64 bsh 3) s))
          (ten/t-contiguous bias))
         (t nil))))
 
@@ -1318,9 +1313,9 @@
   (def- hstu-composed-bias ((bias ten/Tensor) (h i64) (s i64)) -> ten/Tensor
     (let ((bsh (ten/tensor-shape bias)))
       (if (and (fx= (ten/tensor-rank bias) 2)
-               (not (and (fx= (car bsh) s) (fx= (nth-i64 bsh 1) s)))
+               (not (and (fx= (car bsh) s) (fx= (_cu/nth-i64 bsh 1) s)))
                (or (fx= (car bsh) 1) (fx= (car bsh) h))
-               (fx= (nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
+               (fx= (_cu/nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
         (let* ((ids (ten/tensor-from-i64-list (list s s) (hstu-toeplitz-idx 0 0 s nil)))
                (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose bias 0 1)) ids)))
           (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1))) (list 1 (car bsh) s s)))
@@ -1346,13 +1341,13 @@
       (cond
         ((not (fx= (ten/tensor-rank x) 3))
          (error "hstu-layer-fwd: input x must have rank 3 (B, S, D)"))
-        ((fx<= (nth-i64 xsh 1) 0)
+        ((fx<= (_cu/nth-i64 xsh 1) 0)
          (error "hstu-layer-fwd: sequence length S must be positive"))
-        ((not (fx= (nth-i64 xsh 2) (hstucfg-d-model cfg)))
+        ((not (fx= (_cu/nth-i64 xsh 2) (hstucfg-d-model cfg)))
          (error "hstu-layer-fwd: last dim of x must match hstucfg-d-model"))
         (t
-         (let* ((b (nth-i64 xsh 0))
-                (s (nth-i64 xsh 1))
+         (let* ((b (_cu/nth-i64 xsh 0))
+                (s (_cu/nth-i64 xsh 1))
                 (h (hstucfg-num-heads cfg))
                 (dq (hstucfg-qk-dim cfg))
                 (dv (hstucfg-v-dim cfg))
@@ -1479,7 +1474,7 @@
                             (attn-mask-opt (? ten/Tensor))) -> bool
     (and (eq (ten/tensor-dtype jagged-x) 'f32)
          (fx= (ten/tensor-rank jagged-x) 2)
-         (fx= (nth-i64 (ten/tensor-shape jagged-x) 1) (hstucfg-d-model cfg))
+         (fx= (_cu/nth-i64 (ten/tensor-shape jagged-x) 1) (hstucfg-d-model cfg))
          (fx= (ten/tensor-rank offsets) 1)
          (fx>= (car (ten/tensor-shape offsets)) 2)
          (hstucfg-causal-p cfg)

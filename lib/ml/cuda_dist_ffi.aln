@@ -14,6 +14,7 @@
           dist-ffi-open dist-ffi-wrap dist-ffi-live-p dist-ffi-close
           dist-ffi-upload-bytes dist-ffi-download-bytes dist-ffi-free dist-ffi-stats
           dist-nccl-alltoall! dist-nccl-alltoallv! dist-nccl-comm-wait! dist-nccl-comm-sync!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_dist.h)
@@ -85,13 +86,6 @@
   (def- i32-range-p ((x i64)) -> bool
     (and (fx>= x -2147483648) (fx<= x 2147483647)))
 
-  ;; Returns t if string s contains an embedded NUL byte (unsafe for C NUL-terminated strings).
-  (def- has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-byte-loop s (fx+ i 1) n))))
-
   ;; Checks whether ctx still refers to a live runtime session with a positive handle and original id.
   (def dist-ffi-live-p ((ctx DistFfiCtx)) -> bool !ffi
     (let ((st (distffictx-st ctx))
@@ -158,7 +152,7 @@
   ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
   (def dist-ffi-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
     (cond
-      ((has-nul-byte-loop backend 0 (len backend)) (cons 'err "dist-ffi-open: backend contains NUL byte"))
+      ((_iu/has-nul-byte-loop backend 0 (len backend)) (cons 'err "dist-ffi-open: backend contains NUL byte"))
       ((not (i32-range-p device-id)) (cons 'err "dist-ffi-open: device-id out of i32 range"))
       ((not (i32-range-p threads)) (cons 'err "dist-ffi-open: threads out of i32 range"))
       (t

@@ -33,6 +33,7 @@
           rt-tbe-fwd rt-tbe-bwd-adagrad rt-tbe-quant-pack rt-tbe-quant-fwd rt-tbe-mmap-open
           rt-jagged-to-padded rt-padded-to-jagged rt-argsort rt-bucketize rt-unique-consecutive
           rt-hstu-attn-fwd rt-hstu-attn-bwd)
+  (import internal_util :as _iu)
   ;; Active daemon session holding process handle, AF_UNIX socket, cached device capabilities,
   ;; and optional POSIX shared-memory SPSC ring handle/capacity (0 when using AF_UNIX).
   (struct RtSession
@@ -48,12 +49,6 @@
   (def- u16-to-hex4 ((v i64)) -> str
     (let ((u (fxand v 65535)))
       (cat (hex-nibble-lo (fxshr u 12)) (hex-nibble-lo (fxshr u 8)) (hex-nibble-lo (fxshr u 4)) (hex-nibble-lo u))))
-  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (hex-nibble-lo (fxshr u 28)) (hex-nibble-lo (fxshr u 24)) (hex-nibble-lo (fxshr u 20))
-           (hex-nibble-lo (fxshr u 16)) (hex-nibble-lo (fxshr u 12)) (hex-nibble-lo (fxshr u 8))
-           (hex-nibble-lo (fxshr u 4)) (hex-nibble-lo u))))
   ;; Returns t iff s contains NUL (0), LF (10), or CR (13) using native string-find.
   (def- has-ctl-char-p ((s str)) -> bool (or (fx>= (string-find s "\n" 0) 0) (fx>= (string-find s "\r" 0) 0)
         (fx>= (string-find s (bytes-byte 0) 0) 0)))
@@ -75,8 +70,8 @@
   (def- scalar-float-hex ((dt sym) (fv f64)) -> str
     (cond
       ((eq dt 'f16) (u16-to-hex4 (bc/f16-to-bits fv))) ((eq dt 'bf16) (u16-to-hex4 (bc/bf16-to-bits fv)))
-      ((eq dt 'f32) (u32-to-hex8 (bc/f32-to-bits fv)))
-      (t (let ((bits (bc/f64-to-bits fv))) (cat (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))))
+      ((eq dt 'f32) (_iu/u32-to-hex8 (bc/f32-to-bits fv)))
+      (t (let ((bits (bc/f64-to-bits fv))) (cat (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits)))))))
   ;; Coerces numeric float inputs and rejects nonnumeric values before wire encoding.
   (def- format-float-scalar ((dt sym) (val any)) -> (pair sym any)
     (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
@@ -463,12 +458,6 @@
                 (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
                   (cons 'err (cat "blob write-file failed: " (str (at wr 1)))))
                 (cons 'ok blob-id))))))))
-  ;; Maps a V1 dtype name string to its binary SHM RtDtype code, or -1 if unknown.
-  (def- shm-dtype-code ((dt-s str)) -> i64
-    (cond
-      ((equal dt-s "f32") 0) ((equal dt-s "f64") 1) ((equal dt-s "i32") 2) ((equal dt-s "u32") 3)
-      ((equal dt-s "i64") 4) ((equal dt-s "u64") 5) ((equal dt-s "bool") 6) ((equal dt-s "f16") 7)
-      ((equal dt-s "bf16") 8) ((equal dt-s "u8") 9) (t -1)))
   ;; Encodes a non-negative fixnum as an 8-byte little-endian unsigned integer string.
   (def- shm-encode-u64-le ((n i64)) -> str
     (let ((u (num/u64-from-fixnum n))) (cat (bytes-u32 (car u)) (bytes-u32 (cdr u)))))
@@ -490,7 +479,7 @@
       (if (null raw-str) (cons 'err "rt-upload-bytes: expected str or u8-vec")
         (let* ((rlen (len raw-str))
                (dt-s (sym-or-str dtype)) (shm-h (rtsession-shm-handle sess)) (shm-cap (rtsession-shm-cap sess))
-               (dt-code (if (fx> shm-h 0) (shm-dtype-code dt-s) -1)))
+               (dt-code (if (fx> shm-h 0) (_iu/ml-dtype-code dt-s) -1)))
           (cond
             ((and (fx> shm-h 0) (fx>= dt-code 0) (fx>= numel 0) (fx<= (fx+ 12 rlen) (fx- shm-cap 64)))
              (rt-upload-bytes-shm sess dt-code numel raw-str))

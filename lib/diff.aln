@@ -28,6 +28,7 @@
           unified-apply unified-apply-reverse unified-apply-with
           MChunk MClean MConflict Merge3 merge3-clean merge3-conflicts merge3-chunks merge3 merge3-with
           merge3-format)
+  (import macros :only (let-result))
 
   ;; ---------------------------------------------------------------------------
   ;; Types and limits
@@ -63,17 +64,6 @@
   ;; Error text when a result would pass the output cap.
   (def- out-msg () -> str
     "diff: output exceeds max-output-bytes")
-
-  ;; Sequential Result binder: each (var expr) binds the res/Ok payload of expr to var in order, and the first res/Err
-  ;; is returned as is; expands to the nested match forms it replaces.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
-                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
 
   ;; Appends each string piece to strbuf sb in order, expanding to the nested strbuf-push-str! chain.
   (defmacro sb-push (sb &rest pieces)
@@ -273,7 +263,7 @@
 
   ;; Edit script between token vectors a and b: mode 0 exact Myers, 1 patience anchors, 2 GNU diff with horizon h.
   (def- diff-core ((lim DiffLimits) (a (vec str)) (b (vec str)) (mode i64) (h i64)) -> (res/Result Diff str)
-    (ok-let ((m2 (diff-marks lim a b mode h)))
+    (let-result ((m2 (diff-marks lim a b mode h)))
       (res/Ok (make-diff a b (build-edits m2 (len a) (len b) 0 0 nil)))))
 
   ;; Exact shortest edit script (Myers) between two token vectors.
@@ -364,7 +354,7 @@
     (let ((a (diff-a d))
           (b (diff-b d))
           (es (diff-edits d)))
-      (ok-let ((n (replay-check a b es 0 0 0)))
+      (let-result ((n (replay-check a b es 0 0 0)))
         (sized-str (replay-emit a b es (strbuf-new (fx+ n 1))) n))))
 
   ;; Contents of sb when it holds exactly the n bytes its size pass computed, otherwise an internal error.
@@ -647,7 +637,7 @@
       ((or (has-nl (patch-old-label p)) (has-nl (patch-new-label p))) (res/Err "diff: label contains a newline"))
       (t
        (let ((cap (imin (imax max-bytes 0) (max-str-bytes))))
-         (ok-let ((n (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)))
+         (let-result ((n (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)))
            (if (fx> n cap)
              (res/Err (out-msg))
              (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) p) (patch-hunks p)) n)))))))
@@ -839,7 +829,7 @@
                 (ln (fx+ (count-lines text 0 h 0) 1)))
            (if (fx< e2 0)
              (res/Err (line-err "patch ends without a newline" (fx+ ln 1)))
-             (ok-let ((hs (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)))
+             (let-result ((hs (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)))
                (res/Ok (make-patch (sub text (fx+ h 4) (fx- e1 1)) (sub text (fx+ e1 4) (fx- e2 1)) hs)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -990,12 +980,12 @@
                        (fill-line-offs text 0 (len text) 1 (i64-vec-make (fx+ nlines 1) 0))))
                (hs (patch-hunks p))
                (cap (out-cap lim)))
-          (ok-let ((n (ap-check-hunks text offs nlines hs rev 1 0 0 0 cap nil nil)))
+          (let-result ((n (ap-check-hunks text offs nlines hs rev 1 0 0 0 cap nil nil)))
             (sized-str (ap-emit-hunks text offs nlines hs rev 0 (strbuf-new (fx+ n 1))) n))))))
 
   ;; Parses patch and applies it to text (rev set: maps the new text back to the old one) under lim.
   (def unified-apply-with ((lim DiffLimits) (rev bool) (text str) (patch str)) -> (res/Result str str)
-    (ok-let ((p (unified-parse patch)))
+    (let-result ((p (unified-parse patch)))
       (patch-apply p text rev lim)))
 
   ;; Applies a unified diff to the old text, giving the new text; fails closed on any mismatch.
@@ -1098,17 +1088,17 @@
         (let* ((bv (split-lines base))
                (same-o (and (limits-nonneg-p lim) (equal ours base)))
                (ov (if same-o bv (split-lines-sharing ours bv))))
-          (ok-let ((h0 (if same-o
+          (let-result ((h0 (if same-o
                          (res/Ok nil)
-                         (ok-let ((m0 (diff-marks lim ov bv 2 100)))
+                         (let-result ((m0 (diff-marks lim ov bv 2 100)))
                            (res/Ok (marks-changes m0 (len ov) (len bv) 0 0 t nil))))))
             (if (lines-over-p theirs ml)
               (res/Err "diff: input exceeds max-lines")
               (let* ((same-t (and (limits-nonneg-p lim) (equal theirs base)))
                      (tv (if same-t bv (split-lines-sharing theirs bv))))
-                (ok-let ((h1 (if same-t
+                (let-result ((h1 (if same-t
                                (res/Ok nil)
-                               (ok-let ((m1 (diff-marks lim tv bv 2 100)))
+                               (let-result ((m1 (diff-marks lim tv bv 2 100)))
                                  (res/Ok (marks-changes m1 (len tv) (len bv) 0 0 t nil))))))
                   (let* ((cap (out-cap lim))
                          (init-cap (imin (imax (len base) 256) (imin cap 1048576))))

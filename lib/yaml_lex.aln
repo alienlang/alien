@@ -11,6 +11,7 @@
           scan-plain-line scan-squote skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
           validate-source-checked)
   (import json_scan :as jscan)
+  (import internal_util :as _iu)
 
   ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
   (defmacro swar4 (b)
@@ -108,22 +109,6 @@
       -1
       (let ((v (byte (hex-lut) b)))
         (if (fx< v 16) v -1))))
-
-  ;; Encodes a validated Unicode scalar value into UTF-8 bytes directly onto a strbuf.
-  (def- push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048)
-       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
-      (t
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 12) 63))))
-              ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
 
   ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (folds to one movabs; zero BigInt literals).
   (defmacro swar8-u64 (c)
@@ -641,7 +626,7 @@
   ;; Appends decoded escape payload cp (>= 0 UTF-8 scalar, -1 noop, <= -2 repeats (- -1 cp) newlines) onto sb.
   (def- push-dquote-esc! ((sb !strbuf) (cp i64)) -> !strbuf
     (cond
-      ((fx>= cp 0) (push-utf8! sb cp))
+      ((fx>= cp 0) (_iu/push-utf8! sb cp))
       ((fx= cp -1) sb)
       (t (push-repeat-byte! sb 10 (fx- -1 cp)))))
 

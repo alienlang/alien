@@ -326,19 +326,14 @@
     (let ((sp (hdr-span hdrs pos end want-k)))
       (if (null sp) "" (sub hdrs (car sp) (cdr sp)))))
 
-  ;; Value of hex digit byte b, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond ((_cu/digit? b) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
-
   ;; End of the run of hex digits starting at i (at most e).
   (def- hex-run-end ((s str) (i i64) (e i64)) -> i64
-    (if (and (fx< i e) (fx>= (hex-val (byte s i)) 0)) (hex-run-end s (fx+ i 1) e) i))
+    (if (and (fx< i e) (fx>= (_cu/hex-val (byte s i)) 0)) (hex-run-end s (fx+ i 1) e) i))
 
   ;; Value of the hex digits s[i..e) (validated by hex-run-end; dechunk passes at most 15 after the leading zeros, so no
   ;; overflow).
   (def- hex-num ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (if (fx>= i e) acc (hex-num s (fx+ i 1) e (fx+ (fx* acc 16) (hex-val (byte s i))))))
+    (if (fx>= i e) acc (hex-num s (fx+ i 1) e (fx+ (fx* acc 16) (_cu/hex-val (byte s i))))))
 
   ;; True when the rest s[i..e) of a chunk-size line is empty or optional spaces/tabs and a `;` chunk extension of field
   ;; bytes.

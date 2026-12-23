@@ -16,14 +16,7 @@
   (import ml.tp4_awq_engine :as tp4)
   (export q3tp4-load-gptq! q3tp4-model-free!
           q3tp4-engine-new! q3tp4-engine-free! q3tp4-step!)
-
-  ;; Expands body for ranks 0..3 into a 4-element command list without closure allocation.
-  (defmacro cmds4 (r body)
-    (list 'list
-          (list 'let (list (list r 0)) body)
-          (list 'let (list (list r 1)) body)
-          (list 'let (list (list r 2)) body)
-          (list 'let (list (list r 3)) body)))
+  (import internal_util :only (cmds4))
 
   ;; Returns minimum of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))

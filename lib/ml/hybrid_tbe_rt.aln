@@ -11,8 +11,7 @@
 ;;; an accumulator path is accepted only for 'rw backing (see hybrid_tbe).
 
 (module ml.hybrid_tbe_rt
-  (import ml.num :as num)
-  (import common_util :as _cu)
+  (import internal_util :as _iu)
   (import ml.bin_codec :as bc)
   (import ml.runtime :as rt)
   (import ml.hybrid_tbe :as ht)
@@ -28,21 +27,9 @@
           hybrid-tbe-dense!
           hybrid-tbe-qcomms!)
 
-  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (_cu/hex-nibble (fxshr u 28))
-           (_cu/hex-nibble (fxshr u 24))
-           (_cu/hex-nibble (fxshr u 20))
-           (_cu/hex-nibble (fxshr u 16))
-           (_cu/hex-nibble (fxshr u 12))
-           (_cu/hex-nibble (fxshr u 8))
-           (_cu/hex-nibble (fxshr u 4))
-           (_cu/hex-nibble u))))
-
   ;; Formats an f64 scalar as an exact 32-bit IEEE-754 hex token ("0xXXXXXXXX").
   (def- f32-hex-wire ((val f64)) -> str
-    (cat "0x" (u32-to-hex8 (bc/f32-to-bits val))))
+    (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits val))))
 
   ;; Returns t iff h is a usable (non-negative) daemon handle.
   (def- handle-ok-p ((h i64)) -> bool

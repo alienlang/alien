@@ -30,6 +30,7 @@
   (import result :as res)
   (import deflate :as z)
   (import archive_crc :as crc)
+  (import internal_util :only (u64->fx))
 
   ;; ---------------------------------------------------------------------------
   ;; Public data types and defaults
@@ -138,10 +139,6 @@
   ;; Appends k NUL bytes (0 <= k <= 1024) directly onto sb without allocating a slice string.
   (def- push-zeros! ((sb !strbuf) (k i64)) -> !strbuf
     (if (fx<= k 0) sb (strbuf-push-slice! sb (tar-zero-block) 0 k)))
-
-  ;; Narrow a masked small u64 value (< 2^60) to i64 with zero runtime cost under --strict-types.
-  (defmacro u64->fx (x)
-    `(let ((__u ,x)) (if (fixnump __u) __u 0)))
 
   ;; Returns t when every byte in s[i .. end) is zero, checking 32-byte and 8-byte u64 spans.
   (def- all-zero-loop ((s str) (i i64) (end i64)) -> bool

@@ -1,0 +1,192 @@
+;;; lib/internal_util.aln -- Shared pure internal stdlib helpers and compile-time macros (zero imports).
+;;;
+;;; Every exported function is pure, strictly typed, non-float (preserving same-module unboxed
+;;; f64/f32 RCC), and zero-dependency. Whole-program reachability DCE strips unused exports
+;;; automatically, so importing this module adds zero binary bloat.
+
+(module internal_util
+  (export u64->fx cmds4
+          push-utf8! utf8-cp parse-hex4 find-json-arr-end float-mant-loop moe-tp
+          ml-dtype-code ml-dtype-bytes u32-to-hex8
+          fill-i32 join-any proper-list-p has-nul-byte-loop hex-i32s)
+
+  ;; Narrows an integer expression to fixnum, returning 0 if outside fixnum range.
+  (defmacro u64->fx (v)
+    `(let ((x# ,v)) (if (fixnump x#) x# 0)))
+
+  ;; Expands a 4-rank TP4 command list binding symbol r to 0, 1, 2, 3.
+  (defmacro cmds4 (r body)
+    (list 'list
+          (list 'let (list (list r 0)) body)
+          (list 'let (list (list r 1)) body)
+          (list 'let (list (list r 2)) body)
+          (list 'let (list (list r 3)) body)))
+
+  ;; Lowercase ASCII hex byte code for nibble v in [0..15].
+  (def- iu-hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Numeric hex value for ASCII byte c, or -1 if not a hex digit.
+  (def- iu-hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; Decodes an ASCII hex digit byte using common_util/hexdig's exact formula.
+  (def- iu-hexdig ((b i64)) -> i64
+    (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))
+
+  ;; Validates float exponent digits in raw[i..n).
+  (def- iu-float-exp-loop ((raw str) (i i64) (n i64) (seen bool)) -> bool
+    (if (fx>= i n)
+      seen
+      (let ((c (byte raw i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (iu-float-exp-loop raw (fx+ i 1) n t)
+          nil))))
+
+  ;; Encodes Unicode scalar value cp into !strbuf out as 1..4 UTF-8 bytes.
+  (def push-utf8! ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048)
+       (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8))))
+      ((fx< cp 65536)
+       (let ((w16 (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))))
+         (strbuf-push-byte! (strbuf-push-u16! out w16) (fxor 128 (fxand cp 63)))))
+      (t
+       (strbuf-push-u32! out
+         (fxor (fxor (fxor 240 (fxand (fxshr cp 18) 7)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
+               (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
+
+  ;; Encodes Unicode scalar value cp into a 1..4-byte UTF-8 string.
+  (def utf8-cp ((cp i64)) -> str
+    (if (fx< cp 128) (bytes-byte cp) (strbuf-to-str (push-utf8! (strbuf-new 4) cp))))
+
+  ;; Parses 4 hex digits at txt[i..i+4) into [0..65535], or -1 if out of bounds or invalid.
+  (def parse-hex4 ((txt str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((h0 (iu-hex-val (byte txt i)))
+            (h1 (iu-hex-val (byte txt (fx+ i 1))))
+            (h2 (iu-hex-val (byte txt (fx+ i 2))))
+            (h3 (iu-hex-val (byte txt (fx+ i 3)))))
+        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
+          -1
+          (fx+ (fx* h0 4096) (fx+ (fx* h1 256) (fx+ (fx* h2 16) h3)))))))
+
+  ;; Scans forward in JSON text from i (after opening '[') to the index past the matching ']'.
+  (def find-json-arr-end ((txt str) (i i64) (n i64) (depth i64) (in-str bool) (esc bool)) -> i64
+    (cond
+      ((or (fx>= i n) (fx<= depth 0)) i)
+      (esc (find-json-arr-end txt (fx+ i 1) n depth in-str nil))
+      (in-str
+       (let ((c (byte txt i)))
+         (cond ((fx= c 92) (find-json-arr-end txt (fx+ i 1) n depth t t))
+               ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth nil nil))
+               (t (find-json-arr-end txt (fx+ i 1) n depth t nil)))))
+      (t
+       (let ((c (byte txt i)))
+         (cond ((fx= c 34) (find-json-arr-end txt (fx+ i 1) n depth t nil))
+               ((fx= c 91) (find-json-arr-end txt (fx+ i 1) n (fx+ depth 1) nil nil))
+               ((fx= c 93) (find-json-arr-end txt (fx+ i 1) n (fx- depth 1) nil nil))
+               (t (find-json-arr-end txt (fx+ i 1) n depth nil nil)))))))
+
+  ;; Validates float mantissa and optional exponent syntax in raw[i..n).
+  (def float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
+          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
+          ((and digits (or (fx= c 101) (fx= c 69)))
+           (let* ((j (fx+ i 1))
+                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
+             (iu-float-exp-loop raw k n nil)))
+          (t nil)))))
+
+  ;; Tests candidate tp and halves it on failure until <= 1 or tp divides world and mf, 128 divides mf/tp, and world/tp divides ne.
+  (def moe-tp ((mf i64) (ne i64) (world i64) (tp i64)) -> i64
+    (cond ((fx<= tp 1) 1)
+          ((and (fx= (fxmod world tp) 0) (fx= (fxmod mf tp) 0) (fx= (fxmod (fx/ mf tp) 128) 0)
+                (fx= (fxmod ne (fx/ world tp)) 0))
+           tp)
+          (t (moe-tp mf ne world (fx/ tp 2)))))
+
+  ;; Maps an ML wire dtype name ("f32".."u8") to its numeric runtime code (0..9), or -1 if unknown.
+  (def ml-dtype-code ((dt str)) -> i64
+    (case dt
+      ("f32" 0) ("f64" 1) ("i32" 2) ("u32" 3) ("i64" 4)
+      ("u64" 5) ("bool" 6) ("f16" 7) ("bf16" 8) ("u8" 9)
+      (else -1)))
+
+  ;; Returns the element width in bytes for an ML numeric dtype code (0..9).
+  (def ml-dtype-bytes ((code i64)) -> i64
+    (cond
+      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
+      ((or (fx= code 6) (fx= code 9)) 1)
+      ((or (fx= code 7) (fx= code 8)) 2)
+      (t 4)))
+
+  ;; Formats the low 32 bits of fixnum v as an 8-character lowercase hex string.
+  (def u32-to-hex8 ((v i64)) -> str
+    (let* ((u (fxand v 4294967295))
+           ((sb !strbuf) (strbuf-new 8))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 28) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 24) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 20) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 16) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 12) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 8) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand (fxshr u 4) 15))))
+           ((sb !strbuf) (strbuf-push-byte! sb (iu-hex-nib (fxand u 15)))))
+      (strbuf-to-str sb)))
+
+  ;; Writes list xs into affine !i32-vec v starting at index i.
+  (def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Appends space-separated string representations of xs into !strbuf sb in one forward pass.
+  (def- (join-any-sb a) ((xs a) (sb !strbuf) (first bool)) -> !strbuf
+    (cond
+      ((null xs) sb)
+      ((pairp xs)
+       (let* ((h (car xs))
+              ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 32)))
+              ((sb2 !strbuf) (cond
+                               ((stringp h) (strbuf-push-str! sb1 h))
+                               ((fixnump h) (strbuf-push-i64! sb1 h))
+                               (t (strbuf-push-str! sb1 (str h))))))
+         (join-any-sb (cdr xs) sb2 nil)))
+      (t (error "join-any: expected proper list"))))
+
+  ;; Joins elements of list xs with single spaces in one forward pass (raises on improper list).
+  (def (join-any a) ((xs a)) -> str
+    (if (null xs)
+      ""
+      (strbuf-to-str (join-any-sb xs (strbuf-new 64) t))))
+
+  ;; True iff xs is a nil-terminated proper list.
+  (def (proper-list-p a) ((xs a)) -> bool
+    (cond ((null xs) t) ((pairp xs) (proper-list-p (cdr xs))) (t nil)))
+
+  ;; True iff s[i..n) contains a NUL (0) byte.
+  (def has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-byte-loop s (fx+ i 1) n))))
+
+  ;; Decodes one two-character hex byte at offset o in h.
+  (def- iu-hexbyte ((h str) (o i64)) -> i64
+    (fx+ (fx* 16 (iu-hexdig (byte h o))) (iu-hexdig (byte h (fx+ o 1)))))
+
+  ;; Decodes n little-endian signed 32-bit integers from hex string starting at index i.
+  (def hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((o (fx* i 8))
+             (u (fxor (fxor (iu-hexbyte hex o) (fxshl (iu-hexbyte hex (fx+ o 2)) 8))
+                      (fxor (fxshl (iu-hexbyte hex (fx+ o 4)) 16) (fxshl (iu-hexbyte hex (fx+ o 6)) 24)))))
+        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+)

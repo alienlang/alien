@@ -10,6 +10,7 @@
     m-sb-push-esc-byte m-sb-push-escaped-range m-sb-push-escaped m-sb-push-str-c m-sb-push-esc-c
     m-escape-html-simd m-normalize-input
     scan-entity-fast push-entity-fast! safe-simple-url-range?)
+  (import common_util :as _cu)
 
   ;; Hard runtime string ceiling (64 MiB) enforced on every bounded HTML write.
   (def- hard-max-output-bytes () -> i64
@@ -154,14 +155,6 @@
   (def- lower-byte ((c i64)) -> i64
     (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
 
-  ;; Decodes an ASCII hex nibble to 0..15, or returns -1 when not hex.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((digit-p c) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t -1)))
-
   ;; True for ASCII space or horizontal tab.
   (def- hws-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9)))
@@ -217,7 +210,7 @@
   ;; Scans hex digits for a numeric HTML entity, accumulating up to a safe cap.
   (def- scan-hex-entity ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (tuple i64 i64 i64)
     (if (and (fx< i n) (fx< cnt max-d))
-      (let ((hv (hex-val (byte s i))))
+      (let ((hv (_cu/hex-val (byte s i))))
         (if (fx>= hv 0)
           (let ((next-acc (if (fx> acc 1114111) acc (fx+ (fx* acc 16) hv))))
             (scan-hex-entity s (fx+ i 1) n (fx+ cnt 1) next-acc max-d))
@@ -682,7 +675,7 @@
   ;; Unboxed hex entity digit scanner returning (values end-pos digit-count codepoint).
   (def- scan-hex-vals ((s str) (i i64) (n i64) (cnt i64) (acc i64) (max-d i64)) -> (values i64 i64 i64)
     (if (and (fx< i n) (fx< cnt max-d))
-      (let ((hv (hex-val (byte s i))))
+      (let ((hv (_cu/hex-val (byte s i))))
         (if (fx>= hv 0)
           (let ((next-acc (if (fx> acc 1114111) acc (fx+ (fx* acc 16) hv))))
             (scan-hex-vals s (fx+ i 1) n (fx+ cnt 1) next-acc max-d))

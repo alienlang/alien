@@ -35,6 +35,7 @@
           ot-build-inputs! ot-prefill-embeds! ot-set-trailing! ot-frame-eager! ot-run-frames! ot-generate! ot-frame-count!
           ot-teacher-force! ot-decode! ot-decode-ops! ot-decode-profile! ot-decode-first! ot-save-wav! ot-resample-16k! ot-pcm-len
           ot-download-i32 ot-download-f32 ot-vram-used!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -179,14 +180,10 @@
   ;; Frees handles (ignoring stale ones).
   (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try) (tts/tts-free-all! sess hs))
 
-  ;; Fills a mutable i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; Uploads ints as a new i32 slot (at least one element).
   (def- upload-ints! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
     (let* ((n (length xs)) ((v !i32-vec) (i32-vec-make (if (fx> n 0) n 1) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+      (ok! "upload i32" (rt/rt-upload-i32 sess (_iu/fill-i32 xs v 0)))))
 
   ;; First n entries of an i32 slot.
   (def ot-download-i32 ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)

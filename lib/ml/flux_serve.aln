@@ -35,6 +35,7 @@
           FxEngine fxengine-cfg fxengine-model fxengine-size fxengine-buf fxengine-gid fxengine-nimg fxengine-seq
           fx-engine-new! fx-engine-free! fx-set-cond! fx-run-eager! fx-run-prep! fx-run-step! fx-run-vae!
           fx-capture! fx-capture-part! fx-replay! fx-replay-gid! fx-save-png! fx-compare! fx-compare-buf! fx-sigma fx-steps)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -79,17 +80,9 @@
   ;; Small helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts each element to a string.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
   ;; Issues one runtime verb and raises on error.
   (def- call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
-    (l3/l3-call! sess (j xs)))
+    (l3/l3-call! sess (_iu/join-any xs)))
 
   ;; Pointer token "h+off" (or "h").
   (def- po ((h i64) (off i64)) -> str

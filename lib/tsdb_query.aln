@@ -17,6 +17,7 @@
           bucket-bounds bucket-values bucket-counts bucket-avg-max range-summary
           quantile-of ewma roll-stddev zscore-anomalies Anomaly make-anomaly anomaly-ts anomaly-value anomaly-z
           floor-to iv-slice fv-slice samples-len)
+  (import internal_util :only (u64->fx))
 
   ;; Reinterprets a value after runtime shape and tag checks succeed.
   (def- (unsafe-cast a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
@@ -32,10 +33,6 @@
   ;; Number of samples in sm (0 on forged or length-mismatched Samples).
   (def samples-len ((sm g/Samples)) -> i64
     (if (samples-ok? sm) (i64-vec-len (g/samples-ts sm)) 0))
-
-  ;; Narrow a fixnum-safe u64 result (< 2^60) to i64 with zero call.rt.
-  (defmacro u64->fx (x)
-    `(let ((uf# ,x)) (if (fixnump uf#) uf# 0)))
 
   ;; Reads ts[i] as a raw u64 biased by +2^57 (zero rt_b_i64_vec_ref!; monotonic on [-2^57, 2^57-1]).
   (defmacro u64-ts-bias (ts i)

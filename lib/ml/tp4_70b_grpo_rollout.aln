@@ -9,14 +9,7 @@
   (import ml.runtime :as rt)
   (import ml.tp4_awq_engine :as tp4)
   (export grpo70-rollout-new! grpo70-rollout-free! grpo70-rollout-generate!)
-
-  ;; Expands body for ranks 0..3 into a 4-element command list.
-  (defmacro cmds4 (r body)
-    (list 'list
-          (list 'let (list (list r 0)) body)
-          (list 'let (list (list r 1)) body)
-          (list 'let (list (list r 2)) body)
-          (list 'let (list (list r 3)) body)))
+  (import internal_util :only (cmds4))
 
   ;; Returns minimum of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
