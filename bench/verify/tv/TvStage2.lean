@@ -3728,6 +3728,14 @@ private theorem evalSymTree_rename_s2
                   cases rvs with | nil => rfl | cons rv rt => cases rt with | nil => exact ih _ _ _ _ _ | cons _ _ => rfl
       | callRt sym eargs => dsimp only; cases List.mapM (evalSym slots effEnv) eargs with | none => rfl | some _ => exact ih _ _ _ _ _
       | printI64 ev | allocFresh ev | reuseInPlace ev _ => dsimp only; cases evalSym slots effEnv ev with | none => rfl | some _ => exact ih _ _ _ _ _
+      | tvecLen _ ev _ =>
+          dsimp only; cases evalSym slots effEnv ev with
+          | none => rfl
+          | some _ => dsimp only; split <;> exact ih _ _ _ _ _
+      | i64Clz ev =>
+          dsimp only; cases evalSym slots effEnv ev with
+          | none => rfl
+          | some _ => dsimp only; split <;> exact ih _ _ _ _ _
 
 private noncomputable def mirCutOracle (abi : TargetAbi) (mod : MirMod) (fn : MirFn) (cuts : List Stage2CutSpec)
     (mid : BlockId) (as : List Int64) (ast : AirState) (_ : Nat) : EvalRes :=

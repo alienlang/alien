@@ -1144,6 +1144,355 @@ theorem symTreeEqModBypass_linear_scaling_pinned :
     checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true :=
   by decide
 
+/-- Gap 3 (`h.check` subtags `i32-vec`=184 + `rt_b_i32_vec_len`):
+    - Positive: `checkSubtag v 184` followed by `callRt "rt_b_i32_vec_len" [v]` lowers to a single
+      tag-5 check, single header subtag-184 load, and length load (redundant check+load eliminated).
+    - Negative 1: mutating lowered subtag `184` (`i32-vec`) -> `136` (`i64-vec`) MUST be rejected (`= false`).
+    - Negative 2: dropping the header subtag check (checking only tag 5) MUST be rejected (`= false`). -/
+theorem gap3_checksubtag_positive_and_mutants :
+    let srcM : AirMod := { funcs := [{ name := "vlen", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .checkSubtag 0 184 },
+          { dst := 2, op := .callRt "rt_b_i32_vec_len" [1] }], term := .ret [2] }] }] }
+    let mkOpt (subtag : Int64) (dropSub : Bool) : AirMod := { funcs := [{ name := "vlen", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 7 }, { dst := 2, op := .bin .bitAnd 0 1 },
+          { dst := 3, op := .const64 5 }, { dst := 4, op := .bin .eq 2 3 }], term := .br 4 (if dropSub then 2 else 1) 3 },
+      { blkId := 1, params := [], insts := [
+          { dst := 5, op := .load 0 (-5) 8 }, { dst := 6, op := .const64 248 },
+          { dst := 7, op := .bin .bitAnd 5 6 }, { dst := 8, op := .const64 subtag },
+          { dst := 9, op := .bin .eq 7 8 }], term := .br 9 2 3 },
+      { blkId := 2, params := [], insts := [
+          { dst := 10, op := .load 0 3 8 }, { dst := 11, op := .const64 3 },
+          { dst := 12, op := .bin .shl 10 11 }], term := .ret [12] },
+      { blkId := 3, params := [], insts := [], term := .trap .tagFail }] }] }
+    checkStage1Mod srcM (mkOpt 184 false) {} = true ∧
+    checkStage1Mod srcM (mkOpt 136 false) {} = false ∧
+    checkStage1Mod srcM (mkOpt 184 true) {} = false :=
+  by decide
+
+/-- Gap 4 (`l.clz`, `h.is`, and x86-64 sign-flag `sfSet`/`sfClr` for `cmovs`/`cmovns`/`js`/`jns`):
+    - Exact `tvClz64` boundary values (`0 -> 64`, `1 -> 63`, `16 -> 59`, `-1 -> 0`, `INT64_MIN -> 0`).
+    - Exact `sfSet` vs `ltS` hardware distinction on signed overflow (`cmp INT64_MIN 1`: `SF=0`, `ltS=1`).
+    - Stage 1 `rt_b_i64_clz` -> `l.clz` positive + wrong-shift mutant rejected.
+    - Stage 1 `isSubtag 184` -> `l.select` positive + wrong-subtag & inverted-polarity mutants rejected.
+    - Stage 2 `cmovs`/`cmovns` (`sfSet`/`sfClr` after `testReg x x`) positive + inverted-sign & `cmpReg` `sfSet`-vs-`ltS` overflow mutants rejected. -/
+theorem gap4_clz_is_signflag_positive_and_mutants :
+    let clzSrc : AirMod := { funcs := [{ name := "f", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .checkTag 0 0 },
+          { dst := 2, op := .callRt "rt_b_i64_clz" [1] }], term := .ret [2] }] }] }
+    let mkClzOpt (sh : Int64) : AirMod := { funcs := [{ name := "f", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 7 }, { dst := 2, op := .bin .bitAnd 0 1 },
+          { dst := 3, op := .const64 0 }, { dst := 4, op := .bin .eq 2 3 }], term := .br 4 1 2 },
+      { blkId := 1, params := [], insts := [
+          { dst := 5, op := .const64 3 }, { dst := 6, op := .bin .shrS 0 5 },
+          { dst := 7, op := .un .clz 6 }, { dst := 8, op := .const64 sh },
+          { dst := 9, op := .bin .shl 7 8 }], term := .ret [9] },
+      { blkId := 2, params := [], insts := [], term := .trap .tagFail }] }] }
+    let isSrc : AirMod := { funcs := [{ name := "p", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .isSubtag 0 184 }], term := .br 1 1 2 },
+      { blkId := 1, params := [], insts := [{ dst := 2, op := .const64 8 }], term := .ret [2] },
+      { blkId := 2, params := [], insts := [{ dst := 3, op := .const64 0 }], term := .ret [3] }] }] }
+    let mkIsOpt (subtag tVal fVal : Int64) : AirMod := { funcs := [{ name := "p", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 7 }, { dst := 2, op := .bin .bitAnd 0 1 },
+          { dst := 3, op := .const64 5 }, { dst := 4, op := .bin .eq 2 3 }], term := .br 4 1 2 },
+      { blkId := 1, params := [], insts := [
+          { dst := 5, op := .load 0 (-5) 8 }, { dst := 6, op := .const64 248 },
+          { dst := 7, op := .bin .bitAnd 5 6 }, { dst := 8, op := .const64 subtag },
+          { dst := 9, op := .bin .eq 7 8 }, { dst := 10, op := .const64 tVal },
+          { dst := 11, op := .const64 fVal }, { dst := 12, op := .select 9 10 11 }], term := .ret [12] },
+      { blkId := 2, params := [], insts := [{ dst := 13, op := .const64 0 }], term := .ret [13] }] }] }
+    let sgnOpt : AirMod := { funcs := [{ name := "s", params := [0, 1, 2], blks := [
+      { blkId := 0, params := [0, 1, 2], insts := [
+          { dst := 3, op := .const64 0 }, { dst := 4, op := .bin .ltS 0 3 },
+          { dst := 5, op := .select 4 1 2 }], term := .ret [5] }] }] }
+    let mkSgnMir (cop : PureBinOp) (rt rf : RegId) : MirMod := { funcs := [{ name := "s", paramRegs := [7, 6, 2], frameBytes := 8, blks := [
+      { blkId := 0, paramRegs := [7, 6, 2], insts := [
+          .movReg 0 2, .movReg 97 7, .testReg 7 7,
+          .aluImm cop 99 97 0 false, .select 0 99 rt rf], term := .ret 0 }] }] }
+    let cmpLtOpt : AirMod := { funcs := [{ name := "c", params := [0, 1], blks := [
+      { blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .bin .ltS 0 1 }], term := .br 2 1 2 },
+      { blkId := 1, params := [], insts := [{ dst := 3, op := .const64 1 }], term := .ret [3] },
+      { blkId := 2, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] }] }] }
+    let cmpSfBadMir : MirMod := { funcs := [{ name := "c", paramRegs := [7, 6], frameBytes := 8, blks := [
+      { blkId := 0, paramRegs := [7, 6], insts := [.cmpReg 7 6], term := .jcc .sfSet 1 2 },
+      { blkId := 1, paramRegs := [], insts := [.movImm 0 1 false], term := .ret 0 },
+      { blkId := 2, paramRegs := [], insts := [.movImm 0 0 false], term := .ret 0 }] }] }
+    tvClz64 0 = 64 ∧ tvClz64 1 = 63 ∧ tvClz64 16 = 59 ∧ tvClz64 (-1) = 0 ∧ tvClz64 (-9223372036854775808) = 0 ∧
+    evalPureBin .sfSet (-9223372036854775808) 1 = 0 ∧ evalPureBin .ltS (-9223372036854775808) 1 = 1 ∧
+    checkStage1Mod clzSrc (mkClzOpt 3) {} = true ∧
+    checkStage1Mod clzSrc (mkClzOpt 2) {} = false ∧
+    checkStage1Mod isSrc (mkIsOpt 184 8 0) {} = true ∧
+    checkStage1Mod isSrc (mkIsOpt 136 8 0) {} = false ∧
+    checkStage1Mod isSrc (mkIsOpt 184 0 8) {} = false ∧
+    checkStage2Mod sgnOpt (mkSgnMir .sfSet 6 0) x64Abi {} = true ∧
+    checkStage2Mod sgnOpt (mkSgnMir .sfClr 0 6) x64Abi {} = true ∧
+    checkStage2Mod sgnOpt (mkSgnMir .sfClr 6 0) x64Abi {} = false ∧
+    checkStage2Mod cmpLtOpt cmpSfBadMir x64Abi {} = false :=
+  by decide
+
+/-- Gap 5 (Multi-branch `cond` folding -> chained `l.select` + `l.shl` in Stage 1):
+    - Positive: 4-branch `cond` (`x == 0 -> 10`, `x == 1 -> 20`, `x < 10 -> 50`, else `60`) folded to
+      chained `l.select` + factored `l.shl 3` passes `checkStage1Mod = true`.
+    - Negative 1: mutating a single arm constant (`50 -> 51`) MUST be rejected (`= false`).
+    - Negative 2: swapping two arm conditions (`0` vs `8`) MUST be rejected (`= false`). -/
+theorem gap5_multibranch_cond_positive_and_mutants :
+    let srcM : AirMod := { funcs := [{ name := "cls", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [{ dst := 1, op := .const64 0 }, { dst := 2, op := .bin .eq 0 1 }], term := .br 2 1 2 },
+      { blkId := 1, params := [], insts := [{ dst := 3, op := .const64 80 }], term := .ret [3] },
+      { blkId := 2, params := [], insts := [{ dst := 4, op := .const64 8 }, { dst := 5, op := .bin .eq 0 4 }], term := .br 5 3 4 },
+      { blkId := 3, params := [], insts := [{ dst := 6, op := .const64 160 }], term := .ret [6] },
+      { blkId := 4, params := [], insts := [{ dst := 7, op := .const64 80 }, { dst := 8, op := .bin .ltS 0 7 }], term := .br 8 5 6 },
+      { blkId := 5, params := [], insts := [{ dst := 9, op := .const64 400 }], term := .ret [9] },
+      { blkId := 6, params := [], insts := [{ dst := 10, op := .const64 480 }], term := .ret [10] }] }] }
+    let mkOpt (k0 k1 v50 : Int64) : AirMod := { funcs := [{ name := "cls", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 80 }, { dst := 2, op := .bin .ltS 0 1 },
+          { dst := 3, op := .const64 v50 }, { dst := 4, op := .const64 60 },
+          { dst := 5, op := .select 2 3 4 },
+          { dst := 6, op := .const64 k1 }, { dst := 7, op := .bin .eq 0 6 },
+          { dst := 8, op := .const64 20 }, { dst := 9, op := .select 7 8 5 },
+          { dst := 10, op := .const64 k0 }, { dst := 11, op := .bin .eq 0 10 },
+          { dst := 12, op := .const64 10 }, { dst := 13, op := .select 11 12 9 },
+          { dst := 14, op := .const64 3 }, { dst := 15, op := .bin .shl 13 14 }], term := .ret [15] }] }] }
+    checkStage1Mod srcM (mkOpt 0 8 50) {} = true ∧
+    checkStage1Mod srcM (mkOpt 0 8 51) {} = false ∧
+    checkStage1Mod srcM (mkOpt 8 0 50) {} = false :=
+  by decide
+
+private def mkIsSubtagChain : Nat → VarId → VarId → Nat → List AirInst
+  | 0, _, _, _ => []
+  | n + 1, nxt, acc, st =>
+      { dst := nxt, op := .isSubtag 0 st } ::
+      { dst := nxt + 1, op := .bin .add acc nxt } ::
+      mkIsSubtagChain n (nxt + 2) (nxt + 1) st
+
+private def mkTvecLenChain : Nat → VarId → VarId → String → List AirInst
+  | 0, _, _, _ => []
+  | n + 1, nxt, acc, sym =>
+      { dst := nxt, op := .callRt sym [0] } ::
+      { dst := nxt + 1, op := .bin .add acc nxt } ::
+      mkTvecLenChain n (nxt + 2) (nxt + 1) sym
+
+private def mkDistinctLoadChain : Nat → Nat → VarId → VarId → List AirInst
+  | 0, _, _, _ => []
+  | n + 1, off, nxt, acc =>
+      { dst := nxt, op := .load 0 (Int64.ofNat off) 8 } ::
+      { dst := nxt + 1, op := .bin .add acc nxt } ::
+      mkDistinctLoadChain n (off + 8) (nxt + 2) (nxt + 1)
+
+/-- Round 4 MEDIUM-2 (`O(n)` `.isSubtag` via `.letJoin` + `O(n)` typed-vector length via `.tvecLen`):
+    - 16 chained `.isSubtag` ops (`2^16 = 65,536` leaves before -> 16 linear `.letJoin` nodes now) + wrong-subtag mutant rejected.
+    - 12 chained `rt_b_i32_vec_len` ops (`3^12 = 531,441` leaves before -> 12 linear `.tvecLen` nodes now) + wrong-rt mutant rejected. -/
+theorem r4_m2_isSubtag_tvecLen_linear_scaling :
+    let mkIsMod (st : Nat) : AirMod := { funcs := [{ name := "is16", params := [0], blks := [
+      { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkIsSubtagChain 16 2 1 st, term := .ret [33] }] }] }
+    let mkLenMod (sym : String) : AirMod := { funcs := [{ name := "len12", params := [0], blks := [
+      { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkTvecLenChain 12 2 1 sym, term := .ret [25] }] }] }
+    checkStage1Mod (mkIsMod 184) (mkIsMod 184) {} = true ∧
+    checkStage1Mod (mkIsMod 184) (mkIsMod 136) {} = false ∧
+    checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i32_vec_len") {} = true ∧
+    checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i64_vec_len") {} = false :=
+  by decide
+
+/-- Round 4 MEDIUM-3 (`O(N log N)` `NatTrie` + deferred `substH`, zero `shiftDropTree`):
+    1,024 distinct loads followed by 1 redundant repeat of load #0 in `tH` (eliminated in `tL`),
+    plus wrong-replacement negative mutant rejected! -/
+theorem r4_m3_redundant_load_1024_scaling :
+    let baseInsts := { dst := 1, op := .const64 0 } :: mkDistinctLoadChain 1024 0 2 1
+    let lastAcc : VarId := 2049
+    let srcM : AirMod := { funcs := [{ name := "ld1024", params := [0], blks := [
+      { blkId := 0, params := [0],
+        insts := baseInsts ++ [{ dst := 2050, op := .load 0 0 8 }, { dst := 2051, op := .bin .add lastAcc 2050 }],
+        term := .ret [2051] }] }] }
+    let mkOpt (reuseVar : VarId) : AirMod := { funcs := [{ name := "ld1024", params := [0], blks := [
+      { blkId := 0, params := [0],
+        insts := baseInsts ++ [{ dst := 2051, op := .bin .add lastAcc reuseVar }],
+        term := .ret [2051] }] }] }
+    checkStage1Mod srcM (mkOpt 2) {} = true ∧
+    checkStage1Mod srcM (mkOpt 4) {} = false :=
+  by decide
+
+private def mkBranchChainH : Nat → Nat → Int64 → Int64 → Int64 → SymTree
+  | 0, _, _, _, defVal => .ret [.const defVal]
+  | n + 1, i, k0, k1, defVal =>
+      let ki := if i == 0 then k0 else if i == 1 then k1 else Int64.ofNat i
+      .branch (.bin .eq (.slot 0) (.const ki)) (.ret [.const (Int64.ofNat i)])
+        (mkBranchChainH n (i + 1) k0 k1 defVal)
+
+private def mkSelectChainL : Nat → Nat → Int64 → SymExpr
+  | 0, _, defVal => .const defVal
+  | n + 1, i, defVal =>
+      .select (.bin .eq (.slot 0) (.const (Int64.ofNat i))) (.const (Int64.ofNat i))
+        (mkSelectChainL n (i + 1) defVal)
+
+private def mkBranchSelectChain (n : Nat) (k0 k1 badLeaf : Int64) : SymTree × SymTree :=
+  (mkBranchChainH n 0 k0 k1 (Int64.ofNat (n + 1)), .ret [mkSelectChainL n 0 badLeaf])
+
+/-- Round 5 MEDIUM-1 (`O(n)` `rt_b_i64_clz` via single-continuation `SymEff.i64Clz`):
+    - 12 chained unknown-tag `rt_b_i64_clz` calls (`2^12 = 4,096` leaves before -> 12 linear `.i64Clz` nodes now)
+      plus wrong-rt mutant rejected.
+    - Outer-branch tag-proven `.i64Clz` -> pure `l.clz` optimization accepted, wrong-shift mutant rejected. -/
+theorem r5_m1_i64Clz_linear_scaling :
+    let mkClzMod (sym : String) : AirMod := { funcs := [{ name := "clz12", params := [0], blks := [
+      { blkId := 0, params := [0], insts := { dst := 1, op := .const64 0 } :: mkTvecLenChain 12 2 1 sym, term := .ret [25] }] }] }
+    let outerSrc : AirMod := { funcs := [{ name := "clz_br", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 7 }, { dst := 2, op := .bin .bitAnd 0 1 },
+          { dst := 3, op := .const64 0 }, { dst := 4, op := .bin .eq 2 3 }], term := .br 4 1 2 },
+      { blkId := 1, params := [], insts := [{ dst := 5, op := .callRt "rt_b_i64_clz" [0] }], term := .ret [5] },
+      { blkId := 2, params := [], insts := [{ dst := 6, op := .const64 0 }], term := .ret [6] }] }] }
+    let mkOuterOpt (sh : Int64) : AirMod := { funcs := [{ name := "clz_br", params := [0], blks := [
+      { blkId := 0, params := [0], insts := [
+          { dst := 1, op := .const64 7 }, { dst := 2, op := .bin .bitAnd 0 1 },
+          { dst := 3, op := .const64 0 }, { dst := 4, op := .bin .eq 2 3 }], term := .br 4 1 2 },
+      { blkId := 1, params := [], insts := [
+          { dst := 5, op := .const64 3 }, { dst := 6, op := .bin .shrS 0 5 },
+          { dst := 7, op := .un .clz 6 }, { dst := 8, op := .const64 sh },
+          { dst := 9, op := .bin .shl 7 8 }], term := .ret [9] },
+      { blkId := 2, params := [], insts := [{ dst := 10, op := .const64 0 }], term := .ret [10] }] }] }
+    checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_i64_clz") {} = true ∧
+    checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_len") {} = false ∧
+    checkStage1Mod outerSrc (mkOuterOpt 3) {} = true ∧
+    checkStage1Mod outerSrc (mkOuterOpt 2) {} = false :=
+  by decide
+
+/-- Round 5 MEDIUM-2 (`O(n)` branch-vs-nested-select chain via `peelSelectTop` + one-time `leafDef` caching):
+    - 1,024-branch `cond` tree vs 1,024-deep nested `.select` leaf passes in linear time.
+    - Negative mutant 1: corrupting the 1,024th fallback leaf (`1025 -> 1026`) is rejected.
+    - Negative mutant 2: swapping conditions `0` and `1` is rejected.
+    - Reordered conditions (`branch c1 (branch c0 ...)`) vs `select c0 (select c1 ...)` accepted, wrong arm rejected. -/
+theorem r5_m2_branch_vs_select_1024_scaling :
+    let (hPos, lPos) := mkBranchSelectChain 1024 0 1 1025
+    let (_, lBadLeaf) := mkBranchSelectChain 1024 0 1 1026
+    let (hSwap, _) := mkBranchSelectChain 128 1 0 129
+    let (_, lNorm128) := mkBranchSelectChain 128 0 1 129
+    let c0 := SymExpr.bin .eq (.slot 0) (.const 0)
+    let c1 := SymExpr.bin .eq (.slot 0) (.const 1)
+    let hReord : SymTree := .branch c1 (.branch c0 (.ret [.const 10]) (.ret [.const 20]))
+                                       (.branch c0 (.ret [.const 30]) (.ret [.const 40]))
+    let lReord (v30 : Int64) : SymTree := .ret [.select c0 (.select c1 (.const 10) (.const v30))
+                                                           (.select c1 (.const 20) (.const 40))]
+    let emptyMod : AirMod := { funcs := [] }
+    let emptyFns := buildAirFnMap []
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hPos lPos = true ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hPos lBadLeaf = false ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hSwap lNorm128 = false ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 30) = true ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 31) = false :=
+  by decide
+
+/-- Build a 256-branch reordered tree where an unmatched outer `.select cu L R` wraps two `n`-branch
+    `.select` chains (`L` and `R`) while `tH` tests `c_0..c_{n-1}` first and `cu` at every leaf. -/
+private def mkOuterReordChain (n : Nat) (badTail : Bool) : SymTree × SymTree :=
+  let cu := SymExpr.bin .eq (.slot 1) (.const 99)
+  let rec goH : Nat → SymTree
+    | 0 => .branch cu (.ret [.const 9000]) (.ret [.const 9001])
+    | k + 1 =>
+      let idx := n - (k + 1)
+      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      .branch ci (.branch cu (.ret [.const (Int64.ofInt idx)]) (.ret [.const (Int64.ofInt (idx + 1000))])) (goH k)
+  let rec goL (off : Int) (tail : Int) : Nat → SymExpr
+    | 0 => .const (Int64.ofInt tail)
+    | k + 1 =>
+      let idx := n - (k + 1)
+      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      .select ci (.const (Int64.ofInt (idx + off))) (goL off tail k)
+  (goH n, .ret [.select cu (goL 0 9000 n) (goL 1000 (if badTail then 9002 else 9001) n)])
+
+/-- Build a completely reversed `n`-branch conjunction chain (`c_0..c_{n-1}` in `tH` vs `c_{n-1}..c_0` in `tL`). -/
+private def mkRevConjChain (n : Nat) (badLeaf : Bool) (flipLast : Bool) : SymTree × SymTree :=
+  let rec goH : Nat → SymTree
+    | 0 => .ret [.const 42]
+    | k + 1 =>
+      let idx := n - (k + 1)
+      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      .branch ci (goH k) (.ret [.const 0])
+  let rec goL : Nat → SymExpr
+    | 0 => .const (if badLeaf then 43 else 42)
+    | k + 1 =>
+      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt k))
+      if flipLast && k == 0 then .select ci (.const 0) (goL k)
+      else .select ci (goL k) (.const 0)
+  (goH n, .ret [goL n])
+
+/-- Helper for Round 7 MEDIUM-1: shared outer condition `c_s` above an `n`-branch reversed conjunction chain. -/
+private def mkSharedPrefixRevChain (n : Nat) (corruptLeaf : Bool) (outerDef : Int64) : SymTree × SymTree :=
+  let (hInner, lInner) := mkRevConjChain n corruptLeaf false
+  let cs : SymExpr := .bin .eq (.slot 1) (.const 777)
+  let lExpr : SymExpr := match lInner with | .ret [e] => e | _ => .const 0
+  (.branch cs hInner (.ret [.const outerDef]), .ret [.select cs lExpr (.const outerDef)])
+
+/-- Helper for Round 7 MEDIUM-2: `.un .zext32`-wrapped `.select` arms under an unmatched outer `.select cu`. -/
+private def mkZextWrappedOuterChain (n : Nat) (diffFinal corruptLast : Bool) : SymTree × SymTree :=
+  let cu : SymExpr := .bin .eq (.slot 1) (.const 999)
+  let leaf := fun (k : Nat) => SymExpr.bin .add (.slot 0) (.const (Int64.ofNat k))
+  let rec goH : Nat → SymTree
+    | 0 =>
+        if diffFinal then .ret [.select cu (.un .zext32 (leaf 0)) (.un .zext32 (leaf 10000))]
+        else .ret [.un .zext32 (leaf 0)]
+    | k + 1 =>
+        let c : SymExpr := .bin .eq (.slot 0) (.const (Int64.ofNat (k + 1)))
+        .branch c (.ret [.un .zext32 (leaf (k * 3 + 1))]) (goH k)
+  let rec goL : Nat → Nat → SymExpr
+    | 0, off => leaf (if corruptLast then off + 999 else off)
+    | k + 1, off =>
+        let c : SymExpr := .bin .eq (.slot 0) (.const (Int64.ofNat (k + 1)))
+        .select c (leaf (k * 3 + 1)) (goL k off)
+  let lA := SymExpr.un .zext32 (goL n 0)
+  let lB := SymExpr.un .zext32 (goL n (if diffFinal then 10000 else 0))
+  (goH n, .ret [.select cu lA lB])
+
+/-- Round 6 MEDIUM-1 (`O(n)` / `O(n log n)` reordered branch-vs-select chains):
+    - 256-branch tree with unmatched outer `.select cu L R` above `c_0..c_255` passes via depth-bounded `peelSelectTop`
+      + O(1) `normSelectPeel` (and rejects corrupted 256th leaf).
+    - 256-branch completely reversed conjunction chain (`c_0..c_255` vs `c_255..c_0`) passes via `checkFlatCondChain`
+      (and rejects corrupted body leaf AND flipped condition polarity). -/
+theorem r6_m1_reordered_branch_vs_select_256_scaling :
+    let (hOut, lOutPos) := mkOuterReordChain 256 false
+    let (_, lOutBad) := mkOuterReordChain 256 true
+    let (hRev, lRevPos) := mkRevConjChain 256 false false
+    let (_, lRevBadLeaf) := mkRevConjChain 256 true false
+    let (_, lRevFlip) := mkRevConjChain 256 false true
+    let emptyMod : AirMod := { funcs := [] }
+    let emptyFns := buildAirFnMap []
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hOut lOutPos = true ∧
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hOut lOutBad = false ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevPos = true ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevBadLeaf = false ∧
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevFlip = false :=
+  by decide
+
+/-- Round 7 MEDIUM-1: shared outer prefix condition(s) above a 128-branch completely reversed conjunction chain
+    peel in O(1) and trigger one-shot O(n log n) `checkFlatCondChain` at first divergence (same or distinct outer default,
+    and corrupted leaf rejects in O(n log n)). -/
+theorem r7_m1_shared_prefix_reversed_chain_128_scaling :
+    let (hPos, lPos) := mkSharedPrefixRevChain 128 false 0
+    let (_, lBad) := mkSharedPrefixRevChain 128 true 0
+    let (hDiff, lDiff) := mkSharedPrefixRevChain 128 false 999
+    let emptyMod : AirMod := { funcs := [] }
+    let emptyFns := buildAirFnMap []
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lPos = true ∧
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lBad = false ∧
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiff = true :=
+  by decide
+
+/-- Round 7 MEDIUM-2: `.un .zext32`-wrapped `.select` arms under an unmatched outer `.select cu`
+    peel in strict O(n) via `isSmallExpr 4`-guarded `normSelectPeel` (same-arm, distinct-final-leaf, and corrupted-leaf mutant). -/
+theorem r7_m2_zext_wrapped_outer_select_128_scaling :
+    let (hSame, lSamePos) := mkZextWrappedOuterChain 128 false false
+    let (_, lSameBad) := mkZextWrappedOuterChain 128 false true
+    let (hDiff, lDiffPos) := mkZextWrappedOuterChain 128 true false
+    let emptyMod : AirMod := { funcs := [] }
+    let emptyFns := buildAirFnMap []
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSamePos = true ∧
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSameBad = false ∧
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiffPos = true :=
+  by decide
+
 end
 
 #print axioms closed_native_pipeline_refines
@@ -1192,5 +1541,15 @@ end
 #print axioms wasm_validator_blocktype_and_select_pinned
 #print axioms fx_worker_and_bypass_guards_pinned
 #print axioms symTreeEqModBypass_linear_scaling_pinned
+#print axioms gap3_checksubtag_positive_and_mutants
+#print axioms gap4_clz_is_signflag_positive_and_mutants
+#print axioms gap5_multibranch_cond_positive_and_mutants
+#print axioms r4_m2_isSubtag_tvecLen_linear_scaling
+#print axioms r4_m3_redundant_load_1024_scaling
+#print axioms r5_m1_i64Clz_linear_scaling
+#print axioms r5_m2_branch_vs_select_1024_scaling
+#print axioms r6_m1_reordered_branch_vs_select_256_scaling
+#print axioms r7_m1_shared_prefix_reversed_chain_128_scaling
+#print axioms r7_m2_zext_wrapped_outer_select_128_scaling
 
 end AlienTV
