@@ -374,7 +374,12 @@
       (list "bench/verify/pcap_checked/PcapCheckedExtracted.lean")
       (list "lib/pcap_checked.aln" "bench/verify/pcap_checked/pcap_roots.txt")
       (list "bench/verify/pcap_checked/PcapCheckedProof.lean")
-      "./bench/verify/pcap_checked/check-pcap-extraction.aln --update")))
+      "./bench/verify/pcap_checked/check-pcap-extraction.aln --update")
+    (script-entry "net-pkt-checked" "bench/verify/net_pkt_checked/check-net-pkt-extraction.aln" (list "--check")
+      (list "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean")
+      (list "lib/net_pkt_checked.aln" "bench/verify/net_pkt_checked/net_pkt_roots.txt")
+      (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean")
+      "./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
