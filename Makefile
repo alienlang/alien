@@ -1081,7 +1081,8 @@ ML_W6_PLAN_PARSE_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_parse.o
 ML_W6_PLAN_GRAPH_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_graph.o
 ML_W6_PLAN_VALID_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_valid.o
 ML_W6_PLAN_EXEC_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_exec.o
-ML_W6_PLAN_LEAVES_OBJS := $(ML_W6_PLAN_PARSE_LEAVES_O) $(ML_W6_PLAN_GRAPH_LEAVES_O) $(ML_W6_PLAN_VALID_LEAVES_O) $(ML_W6_PLAN_EXEC_LEAVES_O)
+ML_W6_PLAN_MULTI_LEAVES_O := $(ML_RT_BUILD)/rt_plan_multi_leaves.o
+ML_W6_PLAN_LEAVES_OBJS := $(ML_W6_PLAN_PARSE_LEAVES_O) $(ML_W6_PLAN_GRAPH_LEAVES_O) $(ML_W6_PLAN_VALID_LEAVES_O) $(ML_W6_PLAN_EXEC_LEAVES_O) $(ML_W6_PLAN_MULTI_LEAVES_O)
 ML_W7_CF_CORE_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_core_leaves.o
 ML_W7_CF_WPACK_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_wpack_leaves.o
 ML_W7_CF_LLAMA_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_llama_leaves.o
@@ -1641,7 +1642,7 @@ define ML_BUILD_FS_LEAF_CMD
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache \
+		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
 		--out $@ --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
 	touch -c -h -- "$@"
@@ -1807,6 +1808,9 @@ $(ML_W8A_CUBLAS_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_b.aln $(M
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-b-layout-src xa-w8a-b-heur-a-src xa-w8a-b-heur-b-src xa-w8a-b-heur-c-src xa-w8a-b-fam-src xa-w8a-b-verb-src)
 $(ML_W8A_CUBLAS_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-c-layout-src xa-w8a-c-fp8-util-src xa-w8a-c-fp8-pool-src xa-w8a-c-fp8-ws-src xa-w8a-c-fp8-desc-a-src xa-w8a-c-fp8-desc-b-src xa-w8a-c-fp4-a-src xa-w8a-c-fp4-b-src)
+# Multi-tensor Muon plan leaves (validation, blob/table sizing, launch list, CPU step; --allow-fp-simd).
+$(ML_W6_PLAN_MULTI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_multi_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-pml-muon-src xa-pml-port-src,--allow-fp-simd)
 
 # Freestanding Typed Alien-S Wave 7-CPU-Fused leaves (ext/ml/rt_cpu_fused_{ops,verbs}.h, 53 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W7_CF_CORE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_core_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -1818,7 +1822,7 @@ $(ML_W7_CF_LLAMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_llama_leaves.aln
 $(ML_W7_CF_VERBS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_verbs_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave 7-PostPTX-CUDA leaves (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops, 70 hidden globals, --strict-unpriv, 0 UND).
+# Freestanding Typed Alien-S Wave 7-PostPTX-CUDA leaves (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops, 66 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W7_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_OPTIM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_optim_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -1921,6 +1925,7 @@ $(ML_W6_PLAN_PARSE_LEAVES_O): $(if $(filter $(ML_W6_PLAN_PARSE_LEAVES_O),$(ML_W4
 $(ML_W6_PLAN_GRAPH_LEAVES_O): $(if $(filter $(ML_W6_PLAN_GRAPH_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_VALID_LEAVES_O): $(if $(filter $(ML_W6_PLAN_VALID_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_EXEC_LEAVES_O): $(if $(filter $(ML_W6_PLAN_EXEC_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W6_PLAN_MULTI_LEAVES_O): $(if $(filter $(ML_W6_PLAN_MULTI_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_CORE_LEAVES_O): $(if $(filter $(ML_W7_CF_CORE_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_WPACK_LEAVES_O): $(if $(filter $(ML_W7_CF_WPACK_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_LLAMA_LEAVES_O): $(if $(filter $(ML_W7_CF_LLAMA_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)

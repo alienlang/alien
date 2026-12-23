@@ -686,9 +686,10 @@
          (if (fx> (len src-p) 0) (file-sha256 src-p) "nosrc"))))
 
 ;; Computes the cryptographic input key for a single leaf build (source, optional prelude, tools, target, format, visibility, ABI).
-(def- leaf-input-hash ((src str) (qdef str) (prelude str) (hidden bool) (meta-key str)) -> str (!fs-ro)
+(def- leaf-input-hash ((src str) (qdef str) (prelude str) (hidden bool) (allow-fp-simd bool) (meta-key str)) -> str (!fs-ro)
   (let ((ph (if (fx> (len prelude) 0) (file-sha256 prelude) "")))
-    (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" qdef "\n" ph "\n" (file-sha256 src))))))
+    (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" (if allow-fp-simd "fp-simd" "int")
+                                 "\n" qdef "\n" ph "\n" (file-sha256 src))))))
 
 ;; Refuses symlink or directory target paths via sys-lstat.
 (def- refuse-bad-dst! ((path str) (label str)) -> i64 !fs-ro
@@ -900,7 +901,7 @@
                 (t t)))
          (in-hash (if (fx> (len stamp-key) 0)
                     stamp-key
-                    (leaf-input-hash src qdef prelude hidden meta-key)))
+                    (leaf-input-hash src qdef prelude hidden allow-fp-simd meta-key)))
          (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
     (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
@@ -1160,7 +1161,9 @@
                 "rt_plan_leaves_valid.o")
           (list "ext/ml/kernels/rt_plan_leaves_exec.aln"
                 "xa-w6e-layout-src,xa-w6e-exec-src,xa-w6e-ops-src,xa-w6e-plan-src"
-                "rt_plan_leaves_exec.o"))
+                "rt_plan_leaves_exec.o")
+          (list "ext/ml/kernels/rt_plan_multi_leaves.aln" "xa-pml-muon-src,xa-pml-port-src"
+                "rt_plan_multi_leaves.o" "" "fp-simd"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave 7-CPU-Fused freestanding Typed Alien-S leaves.
@@ -1407,8 +1410,10 @@
     (let* ((sp (car rem))
            (src (sh/path-join repo (nth 0 sp)))
            (out (sh/path-join out-dir (nth 2 sp)))
-           (pre (if (fx>= (length sp) 4) (sh/path-join repo (nth 3 sp)) "")))
-      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache)
+           (pre-rel (if (fx>= (length sp) 4) (nth 3 sp) ""))
+           (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
+           (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
+      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp plat-id minos-opt minos-u32 meta-key no-cache)
       (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
 
 ;; Walks up directory ancestors from dir looking for the repository root containing ext/ml/kernels/build_fs_leaf_obj.aln.
@@ -1559,7 +1564,7 @@
          (minos-opt (map-get-or opts "--minos" (if (equal plat-opt "macos") "14.0" "15.0")))
          (minos-u32 (parse-minos-u32 minos-opt))
          (self-h (resolve-builder-hash repo (car (sys-argv))))
-         (meta-key (string-join (list "fs-leaf-v3" tgt fmt plat-opt minos-opt (if allow-fp-simd "fp-simd" "int")
+         (meta-key (string-join (list "fs-leaf-v3" tgt fmt plat-opt minos-opt
                                       self-h (file-sha256 alien) (file-sha256 comp) (file-sha256 verifier)) ":")))
     (if (fx> (len batch) 0)
       (let ((raw-out-dir (map-get-or opts "--out-dir" "")))
