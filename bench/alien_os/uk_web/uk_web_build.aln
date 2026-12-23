@@ -105,6 +105,10 @@
     ((eq (car x) 'lit-len) (len (cadr x)))
     ((eq (car x) 'lit-word) (signed64 (le-bytes (cadr x) 0 (len (cadr x)) 0)))
     ((eq (car x) 'le-word) (signed64 (le-list (cdr x) 1 0)))
+    ((eq (car x) 'bswap16!) (list 'bswap64 (list 'shl (subst (cadr x) consts) 48)))
+    ((eq (car x) 'bswap32!) (list 'bswap64 (list 'shl (subst (cadr x) consts) 32)))
+    ((eq (car x) 'sdiff!) (list 'sar (list 'shl (list '- (subst (cadr x) consts) (subst (nth 2 x) consts)) 32) 32))
+    ((eq (car x) 'sadd!) (list 'bit-and (list '+ (subst (cadr x) consts) (subst (nth 2 x) consts)) 4294967295))
     (t (subst-list x consts nil))))
 
 ;; Maps subst over a list form.
