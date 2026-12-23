@@ -37,7 +37,7 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Compile host_codec_native.aln and Typed Alien-S adm_{core,store}_leaf_s.aln into wd once for all C11 test links.
+;; Compile host_codec_native.aln and Typed Alien-S adm_{core,store,store_posix}_leaf_s.aln into wd once for all C11 links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
@@ -48,6 +48,7 @@
          (hc-src (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
          (leaf-src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-src (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
+         (pleaf-src (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
          (rc (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "--strict-c-abi"
                                 "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                 "--file" hc-src "--out-obj" hc-obj) ""))
@@ -58,10 +59,14 @@
          (rc3 (if (fx= (at rc2 0) 0)
                 (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" sleaf-src "--out-obj" sleaf-obj) "")
-                rc2)))
-    (if (fx= (at rc3 0) 0)
+                rc2))
+         (rc4 (if (fx= (at rc3 0) 0)
+                (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--file" pleaf-src
+                                   "--out-obj" (sh/path-join wd "adm_store_posix_leaf_s.o")) "")
+                rc3)))
+    (if (fx= (at rc4 0) 0)
       hc-obj
-      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s compile: " (at rc3 2))) nil))))
+      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s compile: " (at rc4 2))) nil))))
 
 ;; Compile one Pure-Alien test suite .aln file to a native object file in wd.
 (def- compile-suite-obj ((root str) (wd str) (name str) (aln-rel str)) -> (? str) (!io !fs-ro !exec)
@@ -112,7 +117,8 @@
                                  (sh/path-join root "ext/db_mobile/core/adm_core.c"))
                            (append unit-srcs
                                    (list hc-obj (sh/path-join wd "adm_core_leaf_s.o")
-                                         (sh/path-join wd "adm_store_leaf_s.o")))))
+                                         (sh/path-join wd "adm_store_leaf_s.o")
+                                         (sh/path-join wd "adm_store_posix_leaf_s.o")))))
              (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                     "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                               (append init-fl extra-defs)))
@@ -148,7 +154,8 @@
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_shim.c")
-                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                                  (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -175,7 +182,8 @@
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                          (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_shim.c")
-                         wb-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         wb-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                                 (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append srcs (list "-pthread" "-lm" "-o" exe))))
@@ -214,7 +222,8 @@
                           (sh/path-join root "ext/db_mobile/core/adm_core.c")
                           (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                           (sh/path-join root "tests/db_mobile/posix_fault_test.c") suite-obj
-                          core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                          core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                                         (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
@@ -352,7 +361,8 @@
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                              (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -499,7 +509,8 @@
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                                       (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -675,7 +686,8 @@
          (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
          (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                                            (sh/path-join wd "adm_store_posix_leaf_s.o")))
          (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))
@@ -1585,7 +1597,8 @@
                                                        (cat (leaf-s-unit-src-store-bounds)
                                                             (leaf-s-unit-src-f2)))))))))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                (cat "-I" core-dir) drv-c store-c leaf-obj sleaf-obj hc-obj "-lpthread" "-o" drv-exe) "")))
+                                (cat "-I" core-dir) drv-c store-c leaf-obj sleaf-obj
+                                                    (sh/path-join wd "adm_store_posix_leaf_s.o") hc-obj "-lpthread" "-o" drv-exe) "")))
     (if (not (fx= (at rc 0) 0))
       (progn (print-err (cat "[FAIL] adm_leaf_s unit build: " (at rc 2))) 1)
       (let ((rr (sh/exec-cmd (list drv-exe wd) "")))
@@ -1593,7 +1606,8 @@
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] adm_leaf_s unit run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
-;; Build a Linux shared .so linking adm_{store_posix,core}.c + adm_{core,store}_leaf_s.o and verify 0 JUMP_SLOT & 0 .dynsym adm_s_* exports.
+;; Build a Linux shared .so linking adm_{store_posix,core}.c + adm_{core,store,store_posix}_leaf_s.o; verify 0 JUMP_SLOT
+;; and 0 .dynsym adm_s_* / adm_sp_s_* exports.
 (def- run-leaf-s-so-vis-check ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
   (let* ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (re (sh/sys-which "readelf")))
@@ -1606,19 +1620,21 @@
                                     (sh/path-join core-dir "adm_store_posix.c")
                                     (sh/path-join core-dir "adm_core.c")
                                     (sh/path-join wd "adm_core_leaf_s.o")
-                                    (sh/path-join wd "adm_store_leaf_s.o")
+                                    (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
                                     (sh/path-join wd "host_codec_native.o")
                                     "-lpthread" "-o" so) "")))
         (if (not (fx= (at rc 0) 0))
           (progn (print-err (cat "[FAIL] adm_leaf_s .so link: " (at rc 2))) 1)
           (let* ((rr (sh/exec-cmd (list re "-rW" so) ""))
                  (rd (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
-                 (has-plt (and (s/contains (at rr 1) "JUMP_SLOT") (s/contains (at rr 1) "adm_s_")))
-                 (has-dyn (s/contains (at rd 1) "adm_s_")))
+                 (has-plt (and (s/contains (at rr 1) "JUMP_SLOT")
+                               (or (s/contains (at rr 1) "adm_s_") (s/contains (at rr 1) "adm_sp_s_"))))
+                 (has-dyn (or (s/contains (at rd 1) "adm_s_") (s/contains (at rd 1) "adm_sp_s_"))))
             (if (or (not (fx= (at rr 0) 0)) (not (fx= (at rd 0) 0)) has-plt has-dyn)
               (progn (print-err (cat "[FAIL] adm_leaf_s .so visibility leak: plt="
                                      (if has-plt "1" "0") " dynsym=" (if has-dyn "1" "0"))) 1)
-              (progn (print "[PASS] adm_{core,store}_leaf_s .so hidden visibility (0 JUMP_SLOT, 0 .dynsym adm_s_* exports)") 0))))))))
+              (progn (print "[PASS] adm_{core,store,store_posix}_leaf_s .so hidden visibility (0 JUMP_SLOT, 0 .dynsym adm_s_*/adm_sp_s_*)")
+                     0))))))))
 
 ;; Build part 1 of C11 whitebox check for Wave 6A R3/R4 (ADRS modes 1/2/3, bounded strnlen, and mock R1 vector reopen).
 (def- w6a-r3-cabi-src-a () -> str
@@ -1710,7 +1726,7 @@
                                 (sh/path-join core-dir "adm_store_posix.c")
                                 (sh/path-join wd "profile_full_native.o")
                                 (sh/path-join wd "adm_core_leaf_s.o")
-                                (sh/path-join wd "adm_store_leaf_s.o")
+                                (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
                                 (sh/path-join wd "host_codec_native.o")
                                 "-lpthread" "-lm" "-o" drv-exe) "")))
     (if (not (fx= (at rc 0) 0))
@@ -1720,13 +1736,15 @@
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] w6a_r3_cabi_drv run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2)))) 1))))))
 
-;; Compile and audit adm_{core,store}_leaf_s.aln across all 7 native ELF64 + Apple Mach-O64 targets.
+;; Compile and audit adm_{core,store,store_posix}_leaf_s.aln across all 7 native ELF64 + Apple Mach-O64 targets.
 (def- run-leaf-s-6target-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (ssrc (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (hdr (sh/path-join wd "adm_core_leaf_s.h"))
          (shdr (sh/path-join wd "adm_store_leaf_s.h"))
+         (psrc (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
+         (phdr (sh/path-join wd "adm_store_posix_leaf_s.h"))
          (specs (list (vec "x86-64-linux" nil 62 0)
                       (vec "aarch64-linux" nil 183 0)
                       (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
@@ -1736,16 +1754,18 @@
                       (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 917504)))
          (r1 (run-leaf-s-specs alien-bin src wd hdr "core_" specs t))
          (r1b (if (fx= r1 0) (run-leaf-s-specs alien-bin ssrc wd shdr "store_" specs t) r1))
-         (r2 (if (fx= r1b 0)
+         (r1c (if (fx= r1b 0) (run-leaf-s-specs alien-bin psrc wd phdr "posix_" specs t) r1b))
+         (r2 (if (fx= r1c 0)
                (let ((rc (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
-                     (rc2 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" shdr) "")))
-                 (if (and (fx= (at rc 0) 0) (fx= (at rc2 0) 0)) 0
-                   (progn (print-err (cat "[FAIL] adm_*_leaf_s --emit-header: " (cat (at rc 2) (at rc2 2)))) 1)))
-               r1b))
+                     (rc2 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" shdr) ""))
+                     (rc3 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" phdr) "")))
+                 (if (and (fx= (at rc 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0)) 0
+                   (progn (print-err (cat "[FAIL] adm_*_leaf_s --emit-header: " (cat (at rc 2) (at rc2 2) (at rc3 2)))) 1)))
+               r1c))
          (r3 (if (fx= r2 0) (run-leaf-s-unit-check root wd cc hdr shdr) r2))
          (r4 (if (fx= r3 0) (run-leaf-s-so-vis-check root wd cc) r3)))
     (if (fx= r4 0)
-      (progn (print "[PASS] adm_{core,store}_leaf_s 7-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)") 0)
+      (progn (print "[PASS] adm_{core,store,store_posix}_leaf_s 7-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)") 0)
       1)))
 
 ;; Iterate over 7-target spec list compiling and verifying each object file.
@@ -1816,7 +1836,8 @@
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
-                         drv obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
+                         drv obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
+                                                                              (sh/path-join wd "adm_store_posix_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_NO_NATIVE_ENGINE" "-DADM_FUZZ_LIBFUZZER"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
