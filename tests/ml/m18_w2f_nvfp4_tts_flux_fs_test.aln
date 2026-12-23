@@ -275,9 +275,10 @@
              (w1b (rb/emit-ptx-overlays-into "." tmp "w1b"))
              (w7a (rb/emit-ptx-overlays-into "." tmp "w7a"))
              (w7c (rb/emit-ptx-overlays-into "." tmp "w7c"))
-             (_ok (wa/chk! "emit w2e/w2h/w2b2/w5a/w3/w1b/w7a/w7c"
-                           (and (eq (car w2e) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok))))
-             (extra (wa/dedup-strs (append w2f-objs (append (cdr w2e) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (cdr w7c)))))))))))
+             (w6p (rb/emit-ptx-overlays-into "." tmp "w6-plan"))
+             (_ok (wa/chk! "emit w2e/w2h/w2b2/w5a/w3/w1b/w7a/w7c/w6-plan"
+                           (and (eq (car w2e) 'ok) (eq (car w2h) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok) (eq (car w6p) 'ok))))
+             (extra (wa/dedup-strs (append w2f-objs (append (cdr w2e) (append (cdr w2h) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7c) (cdr w6p))))))))))))
              (csrc (sh/path-join tmp "w2f_ubsan.c"))
              (exe (sh/path-join tmp "w2f_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
