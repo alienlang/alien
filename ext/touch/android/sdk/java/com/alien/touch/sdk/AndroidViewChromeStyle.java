@@ -652,7 +652,7 @@ final class AndroidViewChromeStyle {
                 AlienGestureClassifier.Binding rfB = (rec.refreshHandlerId != 0L)
                     ? new AlienGestureClassifier.Binding(
                         id, rec.refreshHandlerId, rec.refreshViewEpoch, 0L, enabled, true) : null;
-                long logicalY = (rec.scrollView != null) ? rec.scrollView.committedLogicalScrollYQ4 : 0L;
+                long logicalY = (rec.scrollView != null) ? rec.scrollView.ss[TextMeasureCache.SS_COMMITTED_Y] : 0L;
                 AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null)
                     ? AlienGestureClassifier.NativeScrollAxis.VERTICAL : AlienGestureClassifier.NativeScrollAxis.NONE;
                 AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
