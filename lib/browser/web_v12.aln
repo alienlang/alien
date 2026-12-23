@@ -5,7 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_v12
-  (export css-media-query-matches? css-eval-media-sheets details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-pt-vis? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c v12-grid-occ-axis v12-grid-jc->al v12-grid-axis-pos v12-grid-span v12-grid-has-af-rows? v12-grid-row-h v12-grid-row-pos v12-flex-line-count v12-flex-lines-pos v12-longest-word v12-flex-col-align v12-table-col-widths v12-table-cell-sty v12-blk-tr-rect LcState make-lcstate lcstate-rem lcstate-clamped lcstate-ell lcstate-last-bi lcstate-xy lcstate-wa lcstate-meta lcstate-fg lcstate-maxy v12-lc-mode v12-lc-ellipsis v12-lc-shift v12-lc-snap-wrap v12-lc-upd v12-lc-set-cm v12-ws-text? v12-tab-adv v12-inh-ws-sty v12-ws-mode v12-apply-margin-trim v12-tdsp-of v12-norm-table-sty v12-table-row-cells v12-has-br? v12-tbl-cellpad v12-tbl-prop-bdr v12-tbl-apply-cols v12-col-span-sum v12-tbl-col-widths-bc v12-body-can-collapse?)
+  (export css-media-query-matches? css-eval-media-sheets details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-pt-vis? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c v12-grid-occ-axis v12-grid-jc->al v12-grid-axis-pos v12-grid-span v12-grid-has-af-rows? v12-grid-row-h v12-grid-row-pos v12-flex-line-count v12-flex-lines-pos v12-longest-word v12-flex-col-align v12-table-col-widths v12-table-cell-sty v12-blk-tr-rect LcState make-lcstate lcstate-rem lcstate-clamped lcstate-ell lcstate-last-bi lcstate-xy lcstate-wa lcstate-meta lcstate-fg lcstate-maxy v12-lc-mode v12-lc-ellipsis v12-lc-shift v12-lc-snap-wrap v12-lc-upd v12-lc-set-cm v12-ws-text? v12-tab-adv v12-inh-ws-sty v12-ws-mode v12-apply-margin-trim v12-tdsp-of v12-norm-table-sty v12-table-row-cells v12-has-br? v12-tbl-cellpad v12-tbl-prop-bdr v12-tbl-apply-cols v12-col-span-sum v12-tbl-col-widths-bc v12-body-can-collapse? v12-self-col-blk? v12-expl-bw)
 
   (import raster_scan :as r)
   (import common_util :as _cu)
@@ -27,6 +27,7 @@
   (def- s0-pr ((s ws/Sty)) -> i64 (ws/sg0 s "pr"))
   (def- s0-flt ((s ws/Sty)) -> i64 (ws/sg0 s "flt"))
   (def- s0-bbox ((s ws/Sty)) -> i64 (ws/sg0 s "bbox"))
+  (def- sp2 ((s ws/Sty) (k1 str) (v1 i64) (k2 str) (v2 i64)) -> ws/Sty (ws/sp (ws/sp s k1 v1) k2 v2))
   ;; Lightweight box record for standalone Find-in-Page callers.
   (struct FindBox (x i64) (y i64) (w i64) (h i64) (text str))
 
@@ -708,11 +709,6 @@
   ;; Return the longest non-whitespace word of `s` (empty when whitespace-only).
   (def v12-longest-word ((s str)) -> str (lword-go s 0 (len s) 0 0))
 
-  ;; True when no item in horizontal run `its` is a float (`flt > 0`).
-  (def- no-flts-go ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool
-    (cond ((null its) t) ((fx> (ws/sg0 (cdr (car its)) "flt") 0) nil) (t (no-flts-go (cdr its)))))
-  (def- v12-no-floats? ((its (list (pair lh/LegacyNode ws/Sty)))) -> bool (no-flts-go its))
-
   ;; Horizontal padding + borders of a box style `st`.
   (def- tbl-padh ((st ws/Sty)) -> i64
     (fx+ (s0-pl st) (fx+ (s0-pr st) (fx+ (ws/eff-bw st 3) (ws/eff-bw st 1)))))
@@ -726,7 +722,7 @@
                      (cond ((and (fx< sw 0) (fx= (ws/sg0 s "wp") 0) (fx>= eff 1) (fx<= eff 3) (fx> (len (ws/svar s " __v17_ar")) 0)) (ws/sp s "w" -2))
                            ((or (fx< sw 0) (not (fx= ml 0)) (fx< eff 2) (fx> eff 3)) s)
                            (t (let ((ow (if (fx= (s0-bbox s) 1) sw (fx+ sw (tbl-padh s)))))
-                                (cond ((and (fx= eff 2) (fx= mr 0)) (if (fx<= ow cw) (ws/sp (ws/sp s "ml" au) "mr" au) (ws/sp s "ml" (lim/lim-fxd (fx- cw ow) 2))))
+                                (cond ((and (fx= eff 2) (fx= mr 0)) (if (fx<= ow cw) (sp2 s "ml" au "mr" au) (ws/sp s "ml" (lim/lim-fxd (fx- cw ow) 2))))
                                       ((and (fx= eff 3) (fx<= ow cw)) (ws/sp s "ml" au)) (t s)))))))))
         (fca-go (cdr its) ai-eff cw (cons (if (eq s1 s) it (cons (car it) s1)) acc)))))
 
@@ -805,13 +801,13 @@
   ;; Normalize a table cell's style to its assigned border-box column width `cell-w` (clamping horizontal padding/border when overconstrained).
   (def v12-table-cell-sty ((st ws/Sty) (cell-w i64)) -> ws/Sty
     (let* ((z? (fx<= cell-w 0))
-           (s0 (cond (z? (ws/sp (ws/sp (ws/sp4 st "p" (s0-pt st) 0 (s0-pb st) 0) "bl" 0) "br" 0))
+           (s0 (cond (z? (sp2 (ws/sp4 st "p" (s0-pt st) 0 (s0-pb st) 0) "bl" 0 "br" 0))
                      ((and (fx= (s0-bbox st) 0) (fx> (tbl-padh st) cell-w))
                       (let* ((rem (ws/pos0 (fx- cell-w (fx+ (ws/eff-bw st 3) (ws/eff-bw st 1))))) (pl (ws/imin (s0-pl st) rem)))
                         (ws/sp4 st "p" (s0-pt st) (ws/imin (s0-pr st) (fx- rem pl)) (s0-pb st) pl)))
                      (t st)))
            (cw (cond (z? 0) ((fx= (s0-bbox s0) 1) cell-w) (t (ws/pos0 (fx- cell-w (tbl-padh s0)))))))
-      (ws/sp (ws/sp (ws/sp s0 "wp" 0) "w" cw) "tdsp" 5)))
+      (ws/sp (sp2 s0 "wp" 0 "w" cw) "tdsp" 5)))
 
   ;; Resolve 2D transform `TrRect` for `st` against viewport `(vw, vh)`, or `nil` when identity.
   (def- tr-axis ((st ws/Sty) (k str) (kp str) (sz i64)) -> i64
@@ -832,24 +828,18 @@
   ;; Active line-clamp state threaded across same-BFC block and inline layout (`xy`: `pk2(x0, y)`; `wa`: `pk2(endx, availw)`; `meta`: `lh | slot<<12 | px<<16 | op<<28 | wrp<<36`; `maxy`: height-clamp limit or `0`).
   (struct LcState (rem i64) (clamped bool) (ell str) (last-bi i64) (xy i64) (wa i64) (meta i64) (fg i64) (maxy i64))
 
-  ;; Combined line-clamp query for block container style `st`: low 20 bits = explicit line limit, bit 20 = height-based `line-clamp: auto` (`0` = inactive).
+  ;; Combined line-clamp query for block container style `st`: low 20 bits = explicit line limit, bit 20 = height-based `line-clamp: auto` / `continue: discard` (`0` = inactive).
   (def v12-lc-mode ((st ws/Sty)) -> i64
     (if (fx= (fxand (fxshl 1 (ws/sty-disp st)) 97) 0) 0
       (let* ((wlc (ws/sg0 st "wlc"))
              (n (if (fx> wlc 0) (if (and (fx= (ws/sg0 st "wbox") 1) (fx= (ws/sg0 st "wbo") 1)) wlc 0) (ws/pos0 (ws/sg0 st "lc")))))
-        (fxor (ws/imin n 1048575) (if (fx= (ws/sg0 st "lca") 1) 1048576 0)))))
+        (fxor (ws/imin n 1048575) (if (or (fx= (ws/sg0 st "lca") 1) (fx= (ws/sg0 st "cont") 1)) 1048576 0)))))
 
-  ;; Effective positive line-clamp line count for block container style `st`, or `0` when inactive.
-  (def- v12-lc-limit ((st ws/Sty)) -> i64 (fxand (v12-lc-mode st) 1048575))
-
-  ;; True when block container style `st` declares height-based `line-clamp: auto` (or `line-clamp: N auto`).
-  (def- v12-lc-auto? ((st ws/Sty)) -> bool
-    (and (fx> (fxand (fxshl 1 (ws/sty-disp st)) 97) 0) (fx= (ws/sg0 st "lca") 1)))
-
-  ;; Resolve `block-ellipsis` string for line-clamp container style `st` (`"…"` default, `""` for `none`/`no-ellipsis`).
+  ;; Resolve `block-ellipsis` string for line-clamp container style `st` (`"…"` default, `""` for `none`/`no-ellipsis` or bare `continue: discard`).
   (def v12-lc-ellipsis ((st ws/Sty)) -> str
     (let* ((raw (ws/trim (ws/svar st " __v19_bel"))) (n (len raw)) (lo (css/css-fast-lo raw)))
-      (cond ((or (fx= n 0) (lim/lim-se? lo "auto")) "…")
+      (cond ((and (fx= n 0) (fx= (ws/sg0 st "cont") 1) (fx= (ws/sg0 st "lc") 0) (fx= (ws/sg0 st "wlc") 0) (fx= (ws/sg0 st "lca") 0)) "")
+            ((or (fx= n 0) (lim/lim-se? lo "auto")) "…")
             ((lim/tbl-has? ";none;no-ellipsis;" lo) "")
             ((and (fx>= n 2) (or (fx= (lim/lim-b-at raw 0) 34) (fx= (lim/lim-b-at raw 0) 39)))
              (let* ((q (lim/lim-b-at raw 0)) (e (css/css-skip-str raw 1 n q))
@@ -878,12 +868,6 @@
           (if (fx< n0 0) (fxor (fxand xy 536870911) (fxshl (fx+ (fxshr xy 29) d) 29)) xy)
           (lcstate-wa lc) (lcstate-meta lc) (lcstate-fg lc) (lcstate-maxy lc)))))
 
-  ;; Shift `LcState.last-bi` by `+dk` when `last-bi >= n0` after under-inserting decoration boxes.
-  (def- v12-lc-shift-bi ((lc (? LcState)) (n0 i64) (dk i64)) -> (? LcState) (v12-lc-shift lc (ws/pos0 n0) dk))
-
-  ;; Shift `LcState` recorded line Y coordinate by `+dy`.
-  (def- v12-lc-shift-y ((lc (? LcState)) (dy i64)) -> (? LcState) (v12-lc-shift lc -1 dy))
-
   ;; Snap character truncation offset `k` back to the last soft-wrap opportunity (space) in `txt[0..k]` when wrapping is allowed.
   (def- snap-sp-l ((s str) (k i64)) -> i64
     (if (and (fx> k 0) (fx= (lim/lim-b-at s (fx- k 1)) 32)) (snap-sp-l s (fx- k 1)) k))
@@ -911,17 +895,17 @@
   (def- inh-k ((ps (map str i64)) (cs (map str i64)) (st ws/Sty) (k str)) -> ws/Sty
     (if (and (ws/hi ps k) (not (ws/hi cs k))) (ws/sp st k (ws/gi ps k 0)) st))
 
-  ;; Propagate inherited CSS Text/White-Space `sty-s` keys (`tabsz`, `twrp`, `twrs`, `wscol`, `ws`, `wsnw`) from `par` to `cst`.
+  ;; Propagate inherited CSS Text/White-Space `sty-s` keys (`twrp` nowrap override, `ws`/`wsnw`, `ocm`) from `par` to `cst`.
   (def v12-inh-ws-sty ((par ws/Sty) (cst ws/Sty)) -> ws/Sty
     (if (not (ws/sty-has-box par)) cst
       (let* ((ps (ws/sty-s par)) (cs (ws/sty-s cst))
-             (s1 (inh-k ps cs cst "tabsz"))
-             (s2 (if (or (fx= (ws/gi ps "twrp" 0) 1) (not (ws/hi cs "twrs"))) (inh-k ps cs s1 "twrp") s1))
-             (s3 (inh-k ps cs (inh-k ps cs s2 "twrs") "wscol")))
+             (s2 (if (and (fx= (ws/gi ps "twrp" 0) 1) (not (ws/hi cs "twrp"))) (ws/sp cst "twrp" 1) cst))
+             (po (ws/gi ps "ocm" 0))
+             (s4 (if (and (fx> po 0) (fx= (ws/gi ps "ovcl" 0) 0) (fx> (ws/gi cs "ovcl" 0) 0) (fx= (ws/gi cs "ocm" 0) 0)) (ws/sp s2 "ocm" po) s2)))
         (if (and (or (ws/hi ps "ws") (ws/hi ps "wsnw")) (not (ws/hi cs "ws"))
                  (fx= (fxand (ws/sty-flags cst) 8) (fxand (ws/sty-flags par) 8)))
-          (ws/sp (ws/sp s3 "ws" (ws/gi ps "ws" 0)) "wsnw" (ws/gi ps "wsnw" 0))
-          s3))))
+          (sp2 s4 "ws" (ws/gi ps "ws" 0) "wsnw" (ws/gi ps "wsnw" 0))
+          s4))))
 
   ;; White-space layout mode bitmask: bit0=nowrap, bit1=preserve-newlines, bit2=preserve-spaces, bit3=break-spaces, bit4=discard.
   (def v12-ws-mode ((st ws/Sty)) -> i64
@@ -955,7 +939,7 @@
       (let ((it (car its)))
         (if (trim-skip? it) (mtrim-edge-go (cdr its) start? (cons it acc))
           (let* ((s (cdr it)) (sc? (self-col-blk? it))
-                 (s1 (if sc? (ws/sp (ws/sp s "mt" 0) "mb" 0) (ws/sp s (if start? "mt" "mb") 0)))
+                 (s1 (if sc? (sp2 s "mt" 0 "mb" 0) (ws/sp s (if start? "mt" "mb") 0)))
                  (prop? (and (not sc?) (fx= (fxor (ws/sty-disp s1) (fxor (ws/sg0 s1 "ovfy") (fxor (if start? (s0-pt s1) (s0-pb s1)) (ws/eff-bw s1 (if start? 0 2))))) 0)))
                  (it1 (cons (car it) (if prop? (ws/sp s1 "mtrim" (fxor (ws/sg0 s1 "mtrim") (if start? 1 2))) s1))))
             (if sc? (mtrim-edge-go (cdr its) start? (cons it1 acc)) (lim/lim-rev-cat (cons it1 acc) (cdr its))))))))
@@ -981,7 +965,7 @@
         (let ((s1 (ws/sp4 st "m" 0 0 0 0)))
           (if (or (fx= td 5) (ws/widget-tag? tg)) s1
             (let ((s2 (ws/sp4 s1 "p" 0 0 0 0)))
-              (if (or (fx= td 7) (fx= td 8)) s2 (ws/sp (ws/sp s2 "w" -1) "wp" 0))))))))
+              (if (or (fx= td 7) (fx= td 8)) s2 (sp2 s2 "w" -1 "wp" 0))))))))
 
   ;; Propagate collapsed borders from `src` onto `dst` for sides enabled in 4-bit `mask` (`bit 0=t, 1=r, 2=b, 3=l`; `hidden` overrides per CSS2.1 §17.6.2.1; else thicker wins).
   (def- prop-bsides ((dst ws/Sty) (src ws/Sty) (mask i64) (side i64)) -> ws/Sty
@@ -991,9 +975,9 @@
                           (sw (ws/eff-bw src side)) (dw (ws/eff-bw dst side))
                           (wk (sub "btbrbbbl" sh (fx+ sh 2))) (ck (cat wk "c"))
                           (bs0 (fxand (ws/sg0 dst "bs") (fx- -1 (fxshl 3 sh)))))
-                     (cond ((and (fx= sbs 1) (fx> dw 0)) (ws/sp (ws/sp dst wk 0) "bs" (fxor bs0 (fxshl 1 sh))))
+                     (cond ((and (fx= sbs 1) (fx> dw 0)) (sp2 dst wk 0 "bs" (fxor bs0 (fxshl 1 sh))))
                            ((fx<= sw dw) dst)
-                           (t (ws/sp (ws/sp (ws/sp dst wk sw) ck (ws/eff-bc src side)) "bs" (fxor bs0 (fxshl 2 sh)))))))))
+                           (t (ws/sp (sp2 dst wk sw ck (ws/eff-bc src side)) "bs" (fxor bs0 (fxshl 2 sh)))))))))
         (prop-bsides d1 src mask (fx+ side 1)))))
 
   ;; Read HTML `colspan`/`rowspan`/`span` attribute clamped to `[1, 64]` (defaults to `1`).
@@ -1035,9 +1019,9 @@
   (def- any-bw? ((src ws/Sty) (s i64)) -> bool
     (cond ((fx>= s 4) nil) ((fx> (ws/eff-bw src s) 0) t) (t (any-bw? src (fx+ s 1)))))
 
-  ;; True when `src` carries any column-effective style (background, explicit width, or collapsed border when `bcol != 0`).
+  ;; True when `src` carries any column-effective style (background, explicit width, `position: relative` when `!w-ok?`, or collapsed border when `bcol != 0`).
   (def- col-has-sty? ((src ws/Sty) (bcol i64) (w-ok? bool)) -> bool
-    (or (not (fx= (s0-bg src) 0))
+    (or (not (fx= (s0-bg src) 0)) (and (not w-ok?) (fx= (s0-pos src) 4))
         (and w-ok? (or (fx>= (ws/sg1 src "w") 0) (fx> (ws/sg0 src "wp") 0)))
         (and (not (fx= bcol 0)) (or (not (fx= (ws/sg0 src "bs") 0)) (any-bw? src 0)))))
 
@@ -1048,12 +1032,20 @@
              (add (if (or (fx= td 7) (and cg? (fx= td 8) (fx= (ws/sg0 st " _cg") 0))) (attr-span1 nd "span") 0)))
         (col-span-go (cdr ks) cg? (fx+ acc add)))))
 
-  ;; Apply one column/colgroup style `src` (with edge mask `ef`: 1=left, 2=right, 4=width-ok) onto cell style `s0`.
+  ;; Resolve relative offset along one axis (`k1` positive, `k2` negative) from `st`.
+  (def- rel-ax ((st ws/Sty) (k1 str) (k2 str)) -> i64
+    (let ((v1 (ws/sg st k1 -9999))) (if (not (fx= v1 -9999)) v1 (let ((v2 (ws/sg st k2 -9999))) (if (not (fx= v2 -9999)) (fx- 0 v2) 0)))))
+
+  ;; Apply one column/colgroup/section/row style `src` (with edge mask `ef`: 1=left, 2=right, 4=width-ok) onto cell style `s0`.
   (def- apply-col1 ((s0 ws/Sty) (src ws/Sty) (fr? bool) (lr? bool) (bcol i64) (ef i64)) -> ws/Sty
     (let* ((sbg (s0-bg src)) (sb (if (and (not (fx= sbg 0)) (fx= (s0-bg s0) 0)) (ws/sp s0 "bg" sbg) s0))
-           (sw (if (and fr? (not (fx= (fxand ef 4) 0)) (fx< (ws/sg1 sb "w") 0) (fx= (ws/sg0 sb "wp") 0))
+           (sr (if (not (fx= (s0-pos src) 4)) sb
+                 (let* ((cp (s0-pos sb)) (s1 (if (fx= cp 0) (ws/sp sb "pos" 4) sb))
+                        (ol (if (fx= cp 4) (rel-ax sb "left" "right") 0)) (ot (if (fx= cp 4) (rel-ax sb "top" "bottom") 0)))
+                   (sp2 (sp2 s1 "left" (fx+ ol (rel-ax src "left" "right")) "right" -9999) "top" (fx+ ot (rel-ax src "top" "bottom")) "bottom" -9999))))
+           (sw (if (and fr? (not (fx= (fxand ef 4) 0)) (fx< (ws/sg1 sr "w") 0) (fx= (ws/sg0 sr "wp") 0))
                  (let ((cw (ws/sg1 src "w")) (cwp (ws/sg0 src "wp")))
-                   (cond ((fx>= cw 0) (ws/sp sb "w" cw)) ((fx> cwp 0) (ws/sp sb "wp" cwp)) (t sb))) sb)))
+                   (cond ((fx>= cw 0) (ws/sp sr "w" cw)) ((fx> cwp 0) (ws/sp sr "wp" cwp)) (t sr))) sr)))
       (if (fx= bcol 0) sw
         (prop-bsides sw src (fxor (if fr? 1 0) (fxor (if (not (fx= (fxand ef 2) 0)) 2 0) (fxor (if lr? 4 0) (if (not (fx= (fxand ef 1) 0)) 8 0)))) 0))))
 
@@ -1149,4 +1141,14 @@
 
   ;; Check & propagate `<body>` top-margin `bmt` (`cdr < 0` means no collapse needed, keep `body` at `iy`).
   (def v12-body-can-collapse? ((its (list (pair lh/LegacyNode ws/Sty))) (bmt i64) (wrap-ok? bool)) -> (pair (list (pair lh/LegacyNode ws/Sty)) i64)
-    (if (fx<= bmt 0) (cons its -1) (bmt-prop-go its bmt wrap-ok? nil))))
+    (if (fx<= bmt 0) (cons its -1) (bmt-prop-go its bmt wrap-ok? nil)))
+
+  ;; Exported self-collapsing zero-height empty block predicate for CSS 2.1 §8.3.1 pass-through (excludes BFCs, cleared, aspect-ratio, contain-intrinsic).
+  (def v12-self-col-blk? ((it (pair lh/LegacyNode ws/Sty))) -> bool
+    (let ((s (cdr it))) (and (fx= (s0-flt s) 0) (fx= (ws/sg0 s "ovfx") 0) (fx= (ws/sg0 s "ovfy") 0) (fx= (ws/sg0 s "clr") 0) (fx= (ws/sg0 s "ar") 0) (fx= (ws/sg0 s "cish") 0) (self-col-blk? it))))
+
+  ;; Resolve explicit border-box width of `st` within `fw`, or `-1` when `width` is `auto`.
+  (def v12-expl-bw ((st ws/Sty) (fw i64)) -> i64
+    (let ((sw (ws/sg1 st "w")) (wp (ws/sg0 st "wp")))
+      (cond ((fx>= sw 0) (if (fx= (s0-bbox st) 1) sw (fx+ sw (tbl-padh st))))
+            ((fx> wp 0) (let ((p0 (lim/lim-fxd (fx* fw wp) 100))) (if (fx= (s0-bbox st) 1) p0 (fx+ p0 (tbl-padh st))))) (t -1)))))
