@@ -100,7 +100,7 @@
            (nw (if ok (fxor w bit) (fxand w (fxxor 72057594037927935 bit)))))
       (i64-vec-set bm wi nw)))
 
-  ;; Count set bits in a 56-bit unsigned integer via SWAR bit-counting.
+  ;; @opt-hot Count set bits in a 56-bit unsigned integer via SWAR bit-counting.
   (def- popcnt56 ((x i64)) -> i64
     (let* ((a (fx- x (fxand (fxshr x 1) 24019198012642645)))
            (b (fx+ (fxand a 14411518807585587) (fxand (fxshr a 2) 14411518807585587)))
@@ -110,7 +110,7 @@
            (f (fx+ e (fxshr e 32))))
       (fxand f 63)))
 
-  ;; Sum set bits over words [wi..nw) of validity bitmap bm.
+  ;; @opt-hot Sum set bits over words [wi..nw) of validity bitmap bm.
   (def- valid-count-loop ((bm i64-vec) (wi i64) (nw i64) (acc i64)) -> i64
     (if (fx>= wi nw)
       acc
@@ -298,7 +298,7 @@
     (idx i32-vec)
     (len i64))
 
-  ;; Fill identity selection vector [0..n).
+  ;; @opt-hot Fill identity selection vector [0..n).
   (def- sel-all-loop ((v !i32-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n)
       v
@@ -511,7 +511,7 @@
   (def- f32-to-f64-list ((d f32-vec) (i i64) (acc (list f64))) -> (list f64)
     (if (fx< i 0) acc (f32-to-f64-list d (fx- i 1) (cons (f32-vec-ref d i) acc))))
 
-  ;; Copy u8-vec[i..n) into affine !i64-vec out.
+  ;; @opt-hot Copy u8-vec[i..n) into affine !i64-vec out.
   (def- u8-to-i64-vec ((d u8-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n) out (u8-to-i64-vec d (i64-vec-set out i (u8-vec-ref d i)) (fx+ i 1) n)))
 
@@ -767,7 +767,7 @@
       ""
       (_cu/pack-u32-span (dwsbbf-words bf) 0 (fxshl (dwsbbf-n-blocks bf) 3) nil)))
 
-  ;; Decode u32 LE lane words [i..n) from s into affine !i64-vec ws.
+  ;; @opt-hot Decode u32 LE lane words [i..n) from s into affine !i64-vec ws.
   (def- sbbf-dec-loop ((s str) (ws !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
       ws
