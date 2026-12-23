@@ -6,12 +6,14 @@
 ;;; generated C shim (walker bridge, plus the independent legacy C oracle for load and persist; the rotate-walk and
 ;;; open-scan oracles are Pure Alien in their drivers), then its mutant check. Section 11 adds the durable reply
 ;;; transition matrix (c_core_durable_suite.aln) and rotation retry injections in the real-engine driver.
+;;; Section 12 checks vector heap admission and export reservations (c_core_vec_reserve_suite.aln).
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
-  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks durable-mock durable-retries)
+  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks durable-mock durable-retries
+          vec-export-probe vec-oom-prelude)
 
   ;; Build drv-c plus objs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
   ;; it exits 0 printing tag, else print a diagnostic and return nil.
@@ -618,6 +620,125 @@
          "int64_t durable_step(int64_t op, int64_t phase, int64_t rc, int64_t bl, const int64_t *v) {\n"
          "    return adm_s_durable_plan(op, phase, rc, bl, v);\n}\n"))
 
+  ;; Include adm_core.c with malloc, close and staged unlink redirected to the probes defined after it.
+  (def vec-oom-prelude () -> str
+    (cat "#define _GNU_SOURCE\n"
+         "#include <stdlib.h>\n"
+         "#include <unistd.h>\n"
+         "#include \"adm_store.h\"\n"
+         "static void *probe_malloc(size_t n);\n"
+         "static int probe_close(int fd);\n"
+         "static void probe_unlink(AdmStoreHandle *h, const char *name);\n"
+         "#define malloc(n) probe_malloc(n)\n"
+         "#define close(fd) probe_close(fd)\n"
+         "#define adm_store_vec_unlink_staged(h, name) probe_unlink(h, name)\n"
+         "#include \"adm_core.c\"\n"))
+
+  ;; Fail the heap buffer malloc, then admit an unrelated full-size request inside close() and staged unlink.
+  ;; Both must succeed, so the failed reopen has to refund its reservation before either cleanup call.
+  (def- vec-oom-probe () -> str
+    (cat "static AdmShell *oom_sh;\n"
+         "static uint64_t oom_room;\n"
+         "static int oom_cleanups, oom_denied;\n"
+         "static void oom_admit(void) {\n"
+         "  if (!oom_sh) return;\n"
+         "  ++oom_cleanups;\n"
+         "  if (admit_reserve(oom_sh, 0u, oom_room, oom_room, true) != ADM_OK) ++oom_denied;\n"
+         "  else admit_release(oom_sh, 0u, oom_room);\n}\n"
+         "static void *probe_malloc(size_t n) { return oom_sh && n == 256 ? NULL : (malloc)(n); }\n"
+         "static int probe_close(int fd) { oom_admit(); return (close)(fd); }\n"
+         "static void probe_unlink(AdmStoreHandle *h, const char *name) {\n"
+         "  oom_admit();\n"
+         "  (adm_store_vec_unlink_staged)(h, name);\n}\n"
+         "static bool check_reopen_oom(AdmDbHandle *h, const char *path) {\n"
+         "  AdmShell *sh = h->shell;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh), keep = 0, res = 0;\n"
+         "  int64_t bres[2];\n"
+         "  if (!adm_s_vec_heap_budget_check(256, 1048576, (int64_t)h->reserved_bytes,\n"
+         "                                   (int64_t)h->vec_heap_retained_bytes, bres)) return false;\n"
+         "  ExtVecReopenArg rarg = {0};\n"
+         "  int mfd = open(path, O_RDONLY);\n"
+         "  if (mfd < 0) return false;\n"
+         "  char stage[96] = \"oom-stage\";\n"
+         "  uint8_t meta[8] = {0};\n"
+         "  sh->process_mem_budget = base + (uint64_t)bres[1];\n"
+         "  oom_room = (uint64_t)bres[1];\n"
+         "  oom_sh = sh;\n"
+         "  int rc = vec_reopen_try_heap_locked(h, &rarg, &mfd, 1, 256, 1048576, meta, 8, stage, &keep, &res);\n"
+         "  oom_sh = NULL;\n"
+         "  return rc == ADM_ERR_CAPACITY_EXCEEDED && oom_cleanups == 2 && !oom_denied && mfd == -1 && !stage[0] &&\n"
+         "         adm_shell_reserved_bytes(sh) == base;\n}\n"))
+
+  ;; Inject short R1 replies into the 448-SID C-ABI fixture. Verify the actual cap and reservation
+  ;; on each dispatch, the one-retry limit, no commit on error and an exact refund after every outcome.
+  (def vec-export-probe () -> str
+    (cat (vec-oom-probe)
+         "static int exports, repeat_short;\n"
+         "static int64_t export_probe(int64_t h, int64_t sid, void *dst, int64_t cap) {\n"
+         "  if (h != 1 || sid != 2 || ++exports > 2 || cap != (exports == 1 ? 64 : 128)) return -1;\n"
+         "  if (exports == 1 || repeat_short) return -192;\n"
+         "  memset(dst, 42, 128);\n"
+         "  return 128;\n}\n"
+         "static bool seed_heap(AdmDbHandle *h) {\n"
+         "  for (int64_t s = 1; s <= (int64_t)ADM_MAX_SEG_META; s++)\n"
+         "    if (!vec_heap_prepare(h, s, false) || !vec_heap_record_sid(h, s, 64)) return false;\n"
+         "  return true;\n}\n"
+         "static bool check_exports(AdmDbHandle *h, const char *path) {\n"
+         "  AdmShell *sh = h->shell;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
+         "  sh->r1_vec_export = export_probe;\n"
+         "  struct stat info;\n"
+         "  for (int i = 0; i < 3; ++i) {\n"
+         "    exports = 0;\n"
+         "    repeat_short = i == 1;\n"
+         "    sh->process_mem_budget = base + (i == 0 ? 127 : 128);\n"
+         "    int rc = adm_db_vec_export_file(h, 2, path);\n"
+         "    if (rc != (i == 0 ? -11 : i == 1 ? -16 : 0) || exports != (i == 0 ? 1 : 2) ||\n"
+         "        adm_shell_reserved_bytes(sh) != base || stat(path, &info) ||\n"
+         "        info.st_size != (i == 2 ? 128 : 256)) return false;\n"
+         "  }\n"
+         "  return check_reopen_oom(h, path);\n}\n"))
+
+  ;; Name the precise first failed oracle edge, including the matrix it belongs to.
+  (def- vec-mut ((kind str) (before str) (after str) (id i64)) -> (vec str)
+    (vec before after (cat "[FAIL] core_s vector " kind " edge " (str id))))
+
+  ;; Exercise full-table fallback, replacement, stride and guards, then retry precedence and exact refunds.
+  (def- vec-mutants () -> (list (vec str))
+    (list (vec-mut "heap" "(< cnt cap) (return 0)" "(<= cnt cap) (return 0)" 1)
+          (vec-mut "heap" "(< cnt cap) (return 0)" "(< cnt cap) (return 1)" 2)
+          (vec-mut "heap" "(< cnt 448) (return (+ cnt 1))" "(< cnt 448) (return cnt)" 1)
+          (vec-mut "heap" "(< cnt 448) (return (+ cnt 1))" "(< cnt 447) (return (+ cnt 1))" 4)
+          (vec-mut "heap" "(= mapped 1) (return 0)" "(= mapped 0) (return 0)" 5)
+          (vec-mut "heap" "(= mapped 1) (return 0)" "(= mapped 1) (return -11)" 6)
+          (vec-mut "heap" "(< off (* cnt 16))" "(< off (* (- cnt 1) 16))" 7)
+          (vec-mut "heap" "(= (load-u64 rows off) sid)" "(= (load-u64 rows (+ off 8)) sid)" 7)
+          (vec-mut "heap" "(off i64 0))\n    (while (< off (* cnt 16))"
+                   "(off i64 16))\n    (while (< off (* cnt 16))" 8)
+          (vec-mut "heap" "(while (< off (* cnt 16))" "(while (<= off (* cnt 16))" 9)
+          (vec-mut "heap" "(< (len rows) (* cap 16))" "(< (len rows) (* cap 15))" 10)
+          (vec-mut "heap" "(and (> cap 0) (slice-null? rows))" "(< cap 0)" 11)
+          (vec-mut "heap" "(< cnt 0) (> cnt cap)" "(> cnt cap)" 12)
+          (vec-mut "heap" "(< cnt 0) (> cnt cap)" "(< cnt 0)" 13)
+          (vec-mut "heap" "(> cnt cap) (> cap 448)" "(> cnt cap) (> cap 449)" 14)
+          (vec-mut "heap" "(u> mapped 1)" "(u> mapped 2)" 15)
+          (vec-mut "heap" "(u> mapped 1)" "(> mapped 1)" 16)
+          (vec-mut "export" "(- need held) 0" "need 0" 1)
+          (vec-mut "export" "(- need held) 0" "(- need held) 1" 2)
+          (vec-mut "export" "(= attempt 1) (return -16)" "(= attempt 1) (return -11)" 3)
+          (vec-mut "export" "(< need 1) (> need 67108864)" "(< need 0) (> need 67108864)" 5)
+          (vec-mut "export" "(< need 1) (> need 67108864)" "(<= need 1) (> need 67108864)" 6)
+          (vec-mut "export" "(> need 67108864)" "(>= need 67108864)" 7)
+          (vec-mut "export" "(> need 67108864)" "(> need 67108865)" 8)
+          (vec-mut "export" "(<= cls 0) (return cls)" "(< cls 0) (return cls)" 9)
+          (vec-mut "export" "(<= cls 0) (return cls)" "(<= cls 0) (return 0)" 10)
+          (vec-mut "export" "(!= cls 1) (return -1)" "(> cls 2) (return -1)" 11)
+          (vec-mut "export" "(u> attempt 1)" "(u> attempt 2)" 12)
+          (vec-mut "export" "(u> attempt 1)" "(> attempt 1)" 13)
+          (vec-mut "export" "(< held 1)" "(< held 0)" 14)
+          (vec-mut "export" "(> held 67108864)" "(> held 67108865)" 15)
+          (vec-mut "export" "(ptr-null? extra) (< held 1)" "(< held 1)" 16)))
+
   ;; Each mutation must fail its particular edge before the cross-product runs.
   (def- durable-mut ((before str) (after str) (id i64)) -> (vec str)
     (vec before after (cat "[FAIL] core_s durable edge " (str id))))
@@ -843,7 +964,7 @@
                               "[PASS] adm_core.c ckpt persist heap wipe")))
       (if (null out) 1 (progn (print out) 0))))
 
-  ;; Run the load, checkpoint, rotation, open and durable plans before the checkpoint heap wipe check.
+  ;; Run load, checkpoint, rotation, open, durable and vector plans before the checkpoint heap wipe check.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((r (run-core-s-walk-check root wd cc tgt
                                      (vec "load" "core_s_load" "tests/db_mobile/c_core_load_walk_suite.aln"
@@ -878,8 +999,14 @@
                                         (vec "durable" "core_s_durable" "tests/db_mobile/c_core_durable_suite.aln"
                                              (durable-shim) nil "[PASS] adm_core_s durable differential" "Section 11"
                                              (durable-mutants)))
-                 r4)))
-      (if (fx= r5 0) (run-core-s-persist-wipe-check root wd cc) r5)))
+                 r4))
+           (r6 (if (fx= r5 0)
+                 (run-core-s-walk-check root wd cc tgt
+                                        (vec "vector" "core_s_vector" "tests/db_mobile/c_core_vec_reserve_suite.aln"
+                                             "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
+                                             "[PASS] adm_core_s vector differential" "Section 12" (vec-mutants)))
+                 r5)))
+      (if (fx= r6 0) (run-core-s-persist-wipe-check root wd cc) r6)))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
   (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)

@@ -685,56 +685,31 @@ static bool db_ensure_mapped_cap(AdmDbHandle *db, uint32_t need) {
     if (p == NULL) return false;
     db->mapped_segs = p; return true;
 }
-static bool db_ensure_vec_heap_cap(AdmDbHandle *db, uint32_t need) {
-    AdmVecHeapEntry *p = (AdmVecHeapEntry *)db_grow_arr(db->vec_heap_sids, &db->vec_heap_cap, need, sizeof(*p));
+
+_Static_assert(sizeof(AdmVecHeapEntry) == 16u && offsetof(AdmVecHeapEntry, sid) == 0u &&
+               offsetof(AdmVecHeapEntry, retained_bytes) == 8u, "AdmVecHeapEntry layout");
+
+/* Grow the heap table before engine dispatch; reject a new SID once the table is full. */
+static bool vec_heap_prepare(AdmDbHandle *db, int64_t sid, bool mapped) {
+    int64_t need = adm_s_vec_heap_need((const uint8_t *)db->vec_heap_sids, (int64_t)db->vec_heap_cap * 16,
+                                       db->vec_heap_count, db->vec_heap_cap, sid, mapped);
+    if (need <= 0) return need == 0;
+    AdmVecHeapEntry *p = db_grow_arr(db->vec_heap_sids, &db->vec_heap_cap, (uint32_t)need, sizeof(*p));
     if (p == NULL) return false;
-    db->vec_heap_sids = p; return true;
-}
-
-_Static_assert(sizeof(AdmVecHeapEntry) == 16u && offsetof(AdmVecHeapEntry, sid) == 0u && offsetof(AdmVecHeapEntry, retained_bytes) == 8u, "AdmVecHeapEntry layout");
-
-/* Heap-fallback per-SID vector memory accounting helpers (Sol #4). */
-static bool vec_heap_has_sid(const AdmDbHandle *db, int64_t sid) {
-    if (db == NULL || db->vec_heap_sids == NULL) return false;
-    for (uint32_t i = 0u; i < db->vec_heap_count; i++) if (db->vec_heap_sids[i].sid == sid) return true;
-    return false;
-}
-
-static uint64_t vec_heap_find_bytes(const AdmDbHandle *db, int64_t sid) {
-    if (db == NULL || db->vec_heap_sids == NULL || db->vec_heap_count == 0u) return 0u;
-    return (uint64_t)adm_s_vec_heap_op((uint8_t *)db->vec_heap_sids, (int64_t)((size_t)db->vec_heap_count * 16u), (int64_t)db->vec_heap_count, sid, 0, NULL);
-}
-
-static void vec_heap_drop_sid(AdmDbHandle *db, int64_t sid) {
-    if (db == NULL || db->shell == NULL || db->vec_heap_sids == NULL || db->vec_heap_count == 0u) return;
-    int64_t vst[5] = { (int64_t)db->vec_heap_count, (int64_t)db->vec_heap_cap,
-                       (int64_t)db->vec_heap_retained_bytes, (int64_t)db->vec_heap_extra_reserved, 0 };
-    if (adm_s_vec_heap_upsert((uint8_t *)db->vec_heap_sids, (int64_t)((size_t)db->vec_heap_cap * 16u), sid, -1, vst) == 0) return;
-    db->vec_heap_count = (uint32_t)vst[0]; db->vec_heap_retained_bytes = (uint64_t)vst[2]; db->vec_heap_extra_reserved = (uint64_t)vst[3];
-    if (vst[4] > 0) admit_release(db->shell, 0u, (uint64_t)vst[4]);
-}
-
-static bool vec_heap_record_sid(AdmDbHandle *db, int64_t sid, uint64_t new_b) {
-    if (db == NULL) return false;
-    if (db->vec_heap_count >= db->vec_heap_cap && db->vec_heap_cap < ADM_MAX_SEG_META) {
-        (void)db_ensure_vec_heap_cap(db, db->vec_heap_count + 1u);
-    }
-    int64_t vst[5] = { (int64_t)db->vec_heap_count, (int64_t)db->vec_heap_cap,
-                       (int64_t)db->vec_heap_retained_bytes, (int64_t)db->vec_heap_extra_reserved, 0 };
-    if (adm_s_vec_heap_upsert((uint8_t *)db->vec_heap_sids, (int64_t)((size_t)db->vec_heap_cap * 16u), sid, (int64_t)new_b, vst) == 0) return false;
-    db->vec_heap_count = (uint32_t)vst[0]; db->vec_heap_retained_bytes = (uint64_t)vst[2]; db->vec_heap_extra_reserved = (uint64_t)vst[3];
-    if (vst[4] > 0 && db->shell != NULL) admit_release(db->shell, 0u, (uint64_t)vst[4]);
+    db->vec_heap_sids = p;
     return true;
 }
 
-static void vec_heap_release_all(AdmDbHandle *db) {
-    if (db == NULL || db->shell == NULL) return;
-    if (db->vec_heap_extra_reserved > 0u) {
-        admit_release(db->shell, 0u, db->vec_heap_extra_reserved);
-        db->vec_heap_extra_reserved = 0u;
-    }
-    db->vec_heap_retained_bytes = 0u;
-    db->vec_heap_count = 0u;
+/* Commit a preflighted replacement or drop (-1) under op_mu, refunding the previous reservation once. */
+static bool vec_heap_record_sid(AdmDbHandle *db, int64_t sid, int64_t bytes) {
+    int64_t v[5] = { db->vec_heap_count, db->vec_heap_cap, (int64_t)db->vec_heap_retained_bytes,
+                     (int64_t)db->vec_heap_extra_reserved, 0 };
+    if (!adm_s_vec_heap_upsert((uint8_t *)db->vec_heap_sids, v[1] * 16, sid, bytes, v)) return false;
+    db->vec_heap_count = (uint32_t)v[0];
+    db->vec_heap_retained_bytes = (uint64_t)v[2];
+    db->vec_heap_extra_reserved = (uint64_t)v[3];
+    if (v[4] > 0) admit_release(db->shell, 0u, (uint64_t)v[4]);
+    return true;
 }
 
 /* Force-revoke all host mappings belonging to db->db_incarnation_tag BEFORE releasing flock.
@@ -925,7 +900,10 @@ static int32_t db_teardown_resources_locked(AdmDbHandle *db, bool do_force_revok
         db_mark_unmap_quar(&db->store_h, &sh->store);
         rst = ADM_ERR_UNMAP_FAILED;
     }
-    vec_heap_release_all(db);
+    if (db->vec_heap_extra_reserved) admit_release(sh, 0u, db->vec_heap_extra_reserved);
+    db->vec_heap_extra_reserved = 0;
+    db->vec_heap_retained_bytes = 0;
+    db->vec_heap_count = 0;
     if (do_seal_cleanup) (void)seal_cleanup_db_handle(db);
     adm_store_handle_close(&db->store_h);
     if (db->slot_reserved || db->reserved_bytes > 0u) {
@@ -3943,40 +3921,35 @@ static int32_t vec_reopen_try_heap_locked(AdmDbHandle *h, ExtVecReopenArg *rarg,
                                           char stage_name[96], uint64_t *out_retain, uint64_t *out_reserved) {
     AdmShell *sh = h->shell;
     int64_t bres[2] = {0};
-    uint8_t *hbuf = NULL;
-    bool reserved = false;
-    int32_t err = ADM_ERR_CAPACITY_EXCEEDED;
-    if ((h->vec_heap_count >= ADM_MAX_SEG_META && !vec_heap_has_sid(h, sid)) ||
-        adm_s_vec_heap_budget_check((int64_t)fsz, (int64_t)max_bytes, (int64_t)h->reserved_bytes,
-                                    (int64_t)h->vec_heap_retained_bytes, bres) == 0 ||
-        admit_reserve(sh, 0u, (uint64_t)bres[1], (uint64_t)bres[1], true) != ADM_OK) goto fail;
-    reserved = true;
-    uint64_t new_retain = (uint64_t)bres[0];
-    if ((hbuf = (uint8_t *)malloc((size_t)fsz)) == NULL) goto fail;
-    bool rok = read_all_fd_exact(*mfd, hbuf, (size_t)fsz);
-    close(*mfd); *mfd = -1;
-    if (stage_name[0] != '\0') { adm_store_vec_unlink_staged(&h->store_h, stage_name); stage_name[0] = '\0'; }
-    if (!rok) { err = ADM_ERR_IO; goto fail; }
-    if (sh->use_r1_direct) {
-        rarg->use_mmap = false; rarg->heap_buf = hbuf;
-        int64_t cb_rc = 0;
-        err = shell_call_ext(sh, ext_cb_vec_reopen, rarg, &cb_rc);
+    bool reserved = vec_heap_prepare(h, sid, false) &&
+                    adm_s_vec_heap_budget_check((int64_t)fsz, (int64_t)max_bytes, (int64_t)h->reserved_bytes,
+                                                (int64_t)h->vec_heap_retained_bytes, bres) &&
+                    admit_reserve(sh, 0u, (uint64_t)bres[1], (uint64_t)bres[1], true) == ADM_OK;
+    uint8_t *hbuf = reserved ? malloc((size_t)fsz) : NULL;
+    if (reserved && !hbuf) { admit_release(sh, 0u, (uint64_t)bres[1]); reserved = false; }
+    bool rok = hbuf && read_all_fd_exact(*mfd, hbuf, (size_t)fsz);
+    if (*mfd >= 0) close(*mfd);
+    *mfd = -1;
+    if (stage_name[0]) adm_store_vec_unlink_staged(&h->store_h, stage_name);
+    stage_name[0] = '\0';
+    int32_t err;
+    if (!rok) err = hbuf ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED;
+    else if (sh->use_r1_direct) {
+        rarg->use_mmap = false;
+        rarg->heap_buf = hbuf;
+        err = shell_call_ext(sh, ext_cb_vec_reopen, rarg, NULL);
         if (err == ADM_OK && rarg->out_poison) { db_poison_handle_locked(h); err = ADM_ERR_UNKNOWN_OUTCOME; }
         else if (err == ADM_OK) err = rarg->out_status;
     } else {
         err = serve_vec_exec_and_read(h, ADM_CMD_VEC_REOPEN_HEAP, hbuf, (int64_t)fsz, meta_buf, (int64_t)meta_len,
                                       rarg->rbuf, sizeof(rarg->rbuf), &rarg->rlen);
     }
-    free(hbuf); hbuf = NULL;
-    if (err != ADM_OK) goto fail;
-    admit_release(sh, 0u, fsz);
-    *out_retain = *out_reserved = new_retain;
-    return ADM_OK;
-fail:
     free(hbuf);
-    if (reserved) admit_release(sh, 0u, (uint64_t)bres[1]);
-    if (*mfd >= 0) { close(*mfd); *mfd = -1; }
-    if (stage_name[0] != '\0') { adm_store_vec_unlink_staged(&h->store_h, stage_name); stage_name[0] = '\0'; }
+    if (reserved) admit_release(sh, 0u, err == ADM_OK ? fsz : (uint64_t)bres[1]);
+    if (err == ADM_OK) {
+        *out_retain = (uint64_t)bres[0];
+        *out_reserved = (uint64_t)bres[0];
+    }
     return err;
 }
 
@@ -4011,7 +3984,7 @@ static int32_t vec_reopen_commit_receipt_locked(AdmDbHandle *h, const ExtVecReop
     }
     if ((act & 16) != 0 && !vec_heap_record_sid(h, sid, heap_retain)) { admit_release(h->shell, 0u, heap_res); db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME; }
     if ((act & 32) != 0) admit_release(h->shell, 0u, heap_res);
-    if ((act & 8) != 0) vec_heap_drop_sid(h, sid);
+    if ((act & 8) != 0) (void)vec_heap_record_sid(h, sid, -1);
     if ((act & 64) != 0) { int32_t rst = db_revoke_mapped_seg_by_name(h, retired_id); if (rst != ADM_OK && rc == ADM_OK) rc = rst; }
     if (out_live_count != NULL) *out_live_count = live_cnt;
     if (out_shard_count != NULL) *out_shard_count = shard_cnt;
@@ -4042,9 +4015,10 @@ int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const c
     if (rc != ADM_OK) goto unlock;
     bool copy_mode = (vp_out[0] != 0), want_mmap = (vp_out[1] != 0);
     if ((want_mmap && !db_ensure_mapped_cap(h, cur_mapped_n + 1u)) ||
-        (!want_mmap && h->vec_heap_count >= ADM_MAX_SEG_META && !vec_heap_has_sid(h, sid)) ||
-        (h->vec_heap_count >= h->vec_heap_cap && h->vec_heap_cap < ADM_MAX_SEG_META &&
-         !db_ensure_vec_heap_cap(h, h->vec_heap_count + 1u))) { rc = ADM_ERR_CAPACITY_EXCEEDED; goto unlock; }
+        !vec_heap_prepare(h, sid, want_mmap)) {
+        rc = ADM_ERR_CAPACITY_EXCEEDED;
+        goto unlock;
+    }
 
     char expected_old_map[96], stage_name[96] = {0}, imp_id[96];
     bool had_old_map = db_find_mapped_name_for_sid_locked(h, sid, expected_old_map, sizeof(expected_old_map));
@@ -4101,15 +4075,6 @@ static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reje
     return st;
 }
 
-static int32_t vec_dispatch_export(AdmShell *sh, int64_t sid, ExtVecExportArg *earg) {
-    if (sh->use_r1_direct) {
-        int64_t cb_rc = 0;
-        return shell_call_ext(sh, ext_cb_vec_export, earg, &cb_rc);
-    }
-    return shell_call_serve_vec(sh, ADM_CMD_VEC_EXPORT, earg->engine_handle,
-                                earg->dst, (int64_t)earg->cap, NULL, 0, sid, &earg->out_rc);
-}
-
 static int32_t db_vec_rebuild_or_drop(AdmDbHandle *h, int64_t sid, bool is_rebuild,
                                       uint32_t *out_shards, uint64_t *out_live) {
     int64_t av[4] = { 1, sid, ADM_I61_MAX, 0 };
@@ -4141,7 +4106,7 @@ static int32_t db_vec_rebuild_or_drop(AdmDbHandle *h, int64_t sid, bool is_rebui
     if (!body_ok || !vec_check_retired_id(h, ret_ptr, ret_len, had_old_map, expected_old_map, retired_id)) {
         db_poison_handle_locked(h); pthread_mutex_unlock(&h->op_mu); return ADM_ERR_UNKNOWN_OUTCOME;
     }
-    vec_heap_drop_sid(h, sid);
+    (void)vec_heap_record_sid(h, sid, -1);
     int32_t rc = (ret_len > 0u) ? db_revoke_mapped_seg_by_name(h, retired_id) : ADM_OK;
     if (is_rebuild) { if (out_shards != NULL) *out_shards = (uint32_t)rv[0]; if (out_live != NULL) *out_live = (uint64_t)rv[1]; }
     pthread_mutex_unlock(&h->op_mu);
@@ -4161,40 +4126,37 @@ int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path
     AdmStatus pst = adm_store_vec_export_preflight(&h->store_h, out_path, &pfd, leaf, sizeof(leaf));
     if (pst != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return (int32_t)pst; }
     uint32_t cur_n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
-    int64_t midx = (cur_n > 0u) ? adm_s_mapped_find_sid((const uint8_t *)h->mapped_segs, (int64_t)((size_t)cur_n * 224u), (int64_t)cur_n, sid, 2) : -1;
-    int64_t ec_in[3] = { midx >= 0, (midx >= 0) ? (int64_t)h->mapped_segs[(uint32_t)midx].byte_len : (int64_t)vec_heap_find_bytes(h, sid), (int64_t)ADM_ADMH_MAX_FILE_BYTES };
-    size_t cap = (size_t)adm_s_core_op_plan(3, NULL, 0, ec_in, NULL);
-    if (admit_reserve(sh, 0u, (uint64_t)cap, (uint64_t)cap, true) != ADM_OK) { close(pfd); pthread_mutex_unlock(&h->op_mu); return ADM_ERR_CAPACITY_EXCEEDED; }
-    uint64_t res_cap = (uint64_t)cap;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    int32_t ret = ADM_ERR_CAPACITY_EXCEEDED;
-    if (buf != NULL) {
-        ExtVecExportArg earg = { .engine_handle = h->engine_handle, .sid = sid, .dst = buf, .cap = cap };
-        int32_t cst = vec_dispatch_export(sh, sid, &earg);
-        int64_t er_v[2] = { earg.out_rc, (int64_t)earg.cap }, need64 = 0, add_res = 0;
-        int64_t er_c = (cst == ADM_OK) ? adm_s_classify_abi_reply(3, er_v, &need64) : (int64_t)cst;
-        int64_t ev[4] = { cst, er_c, need64, (int64_t)res_cap };
-        int64_t dec = adm_s_core_lifecycle_plan(3, ev, &add_res);
-        if (dec == 1) {
-            if (add_res > 0 && admit_reserve(sh, 0u, (uint64_t)add_res, (uint64_t)add_res, true) != ADM_OK) dec = ADM_ERR_CAPACITY_EXCEEDED;
-            else {
-                res_cap += (uint64_t)add_res;
-                uint8_t *nbuf = (uint8_t *)realloc(buf, (size_t)need64);
-                if (nbuf == NULL) dec = ADM_ERR_CAPACITY_EXCEEDED;
-                else {
-                    buf = nbuf; earg.dst = buf; earg.cap = (size_t)need64; earg.out_rc = 0;
-                    cst = vec_dispatch_export(sh, sid, &earg);
-                    er_v[0] = earg.out_rc; er_v[1] = (int64_t)earg.cap;
-                    er_c = (cst == ADM_OK) ? adm_s_classify_abi_reply(3, er_v, &need64) : (int64_t)cst;
-                    dec = (cst != ADM_OK) ? (int64_t)cst : ((er_c == 1) ? (int64_t)map_abi_error(earg.out_rc) : er_c);
-                }
-            }
-        }
-        ret = (dec == 0) ? (int32_t)adm_store_vec_export_commit(pfd, leaf, buf, (size_t)earg.out_rc) : (int32_t)dec;
-        free(buf);
+    int64_t idx = adm_s_mapped_find_sid((const uint8_t *)h->mapped_segs, (int64_t)cur_n * 224, cur_n, sid, 2);
+    int64_t cnt = h->vec_heap_sids ? h->vec_heap_count : 0;
+    int64_t hint = idx >= 0 ? (int64_t)h->mapped_segs[idx].byte_len
+                            : adm_s_vec_heap_op((uint8_t *)h->vec_heap_sids, cnt * 16, cnt, sid, 0, NULL);
+    int64_t sizes[] = { idx >= 0, hint, ADM_ADMH_MAX_FILE_BYTES };
+    int64_t cap = adm_s_core_op_plan(3, NULL, 0, sizes, NULL), extra = cap, held = 0;
+    uint8_t *buf = NULL;
+    st = ADM_ERR_CAPACITY_EXCEEDED;
+    for (int attempt = 0; cap > 0; attempt++) {
+        st = ADM_ERR_CAPACITY_EXCEEDED;
+        if (extra && admit_reserve(sh, 0, (uint64_t)extra, (uint64_t)extra, true) != ADM_OK) break;
+        held += extra;
+        uint8_t *next = realloc(buf, (size_t)cap);
+        if (!next) break;
+        buf = next;
+        ExtVecExportArg arg = { h->engine_handle, sid, buf, (size_t)cap, 0 };
+        st = sh->use_r1_direct ? shell_call_ext(sh, ext_cb_vec_export, &arg, NULL)
+                               : shell_call_serve_vec(sh, ADM_CMD_VEC_EXPORT, h->engine_handle, buf, cap,
+                                                      NULL, 0, sid, &arg.out_rc);
+        if (st != ADM_OK) break;
+        int64_t reply[] = { arg.out_rc, cap }, need = 0;
+        int64_t cls = adm_s_classify_abi_reply(3, reply, &need);
+        cap = adm_s_vec_export_next(attempt, cls, need, held, &extra);
+        if (cap < 0) st = (int32_t)cap;
+        if (cap == 0) st = (int32_t)adm_store_vec_export_commit(pfd, leaf, buf, (size_t)arg.out_rc);
     }
-    admit_release(sh, 0u, res_cap); close(pfd); pthread_mutex_unlock(&h->op_mu);
-    return ret;
+    free(buf);
+    if (held) admit_release(sh, 0, (uint64_t)held);
+    close(pfd);
+    pthread_mutex_unlock(&h->op_mu);
+    return st;
 }
 
 /* C-ABI compatibility shims preserving public adm_types.h adm_hc_* exports via hidden Typed Alien-S leaves. */
