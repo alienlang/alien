@@ -148,7 +148,7 @@
                          "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                          "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
                          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
-                         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"))
+                         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"))
          (r-err (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX")
                                      (append w3-other (list "-Iext/ml/build" "-fsyntax-only" "ext/ml/alien_ml_rt.c"))) ""))
          (out-e (cat (at r-err 1) (at r-err 2)))
