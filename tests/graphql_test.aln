@@ -2,10 +2,10 @@
 ;;; printer parity, schema-free validation counts, expanded security analysis, resource limits, and the no-raise
 ;;; option contract. Run with `--strict-types --caps none`; prints ALL_TESTS_PASSED.
 
-(import graphql :as g)
-(import graphql_ast :as ast)
-(import graphql_lex :as gx)
-(import graphql_print :as gp)
+(import query.graphql :as g)
+(import query.graphql_ast :as ast)
+(import query.graphql_lex :as gx)
+(import query.graphql_print :as gp)
 (import result :as res)
 
 ;; Doubles s up to k copies.
@@ -754,7 +754,7 @@
            (ok-err (err-has q-err "line 2, column 3")))
       (if (and ok-nm ok-cm ok-bcm ok-blk ok-num ok-err) (gql-swar-loop (fx+ k 1)) nil))))
 
-;; Reference scalar name-end over [A-Za-z0-9_] for direct parity verification of graphql_lex/name-end.
+;; Reference scalar name-end over [A-Za-z0-9_] for direct parity verification of query.graphql_lex/name-end.
 (def- ref-name-end ((s str) (i i64) (n i64)) -> i64
   (if (fx>= i n) i
     (let ((b (byte s i)))
@@ -762,7 +762,7 @@
               (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
         (ref-name-end s (fx+ i 1) n) i))))
 
-;; Reference scalar 1-based line and column (Unicode scalars; CR, LF, CRLF) for graphql_lex/line-col parity.
+;; Reference scalar 1-based line and column (Unicode scalars; CR, LF, CRLF) for query.graphql_lex/line-col parity.
 (def- ref-line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
   (if (fx>= i pos) (values line col)
     (let ((b (byte s i)))
@@ -774,7 +774,7 @@
         ((fx= (fxand b 192) 128) (ref-line-col s (fx+ i 1) pos line col))
         (t (ref-line-col s (fx+ i 1) pos line (fx+ col 1)))))))
 
-;; Tests every ASCII/high boundary stopper byte b at lane offset k in graphql_lex/name-end.
+;; Tests every ASCII/high boundary stopper byte b at lane offset k in query.graphql_lex/name-end.
 (def- gx-name-stoppers ((p str) (bs (list i64))) -> bool
   (if (null bs) t
     (let* ((s (cat p (bytes-byte (car bs)) "xyz"))

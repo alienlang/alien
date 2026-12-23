@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (--caps none --strict-types) procedural one-thumb swipe Alien roguelite:
 ;;; Explore procedural Kepler Night-Market & Europa Ice-Cavern sectors (11x17 grid via
-;;; lib/game/procgen + lib/pathfind_grid A*), collect 4 Star-Map Relics to ignite the
+;;; lib/game/procgen + lib/query/pathfind_grid A*), collect 4 Star-Map Relics to ignite the
 ;;; Warp Portal, eat Blue Ramen Bowls, evade/stun A*-patrolling Security Probes with
 ;;; Phase-Shield bursts, tune 16 live AGOV v1 parameters, render via AGDL v1, and
 ;;; persist fail-closed SHA-256 AGST v1 snapshots.
