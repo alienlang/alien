@@ -98,15 +98,16 @@
 
   ;; Zero length disables dictionary decoding; a nonempty unformatted dictionary needs eight bytes.
   ;; Pads raw dictionaries up to `pad-cap` bytes into `content-u8` for fast SIMD leaf execution while keeping large one-shot dicts zero-copy.
-  (def- dict-of ((s str) (pad-cap i64)) -> (res/Result Dictionary str)
-    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
-          ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
-          ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
-          ((fx<= (len s) pad-cap)
-           (let* ((du8 (seq/pad-dict-range s 0 (len s)))
-                  (content (if (fx> (u8-vec-len du8) 0) "" s)))
-             (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
-          (t (res/Ok (make-dictionary 0 s 0 (u8-vec-make 0 0) (seq/empty-entropy))))))
+  (def- dict-of ((s0 str) (pad-cap i64)) -> (res/Result Dictionary str)
+    (cond ((fx= (len s0) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
+          ((fx< (len s0) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
+          (t (let ((s (cat s0 "")))
+               (cond ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
+                     ((fx<= (len s) pad-cap)
+                      (let* ((du8 (seq/pad-dict-range-init s 0 (len s) 0))
+                             (content (if (fx> (u8-vec-len du8) 0) "" s)))
+                        (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
+                     (t (res/Ok (make-dictionary 0 s 0 (u8-vec-make 0 0) (seq/empty-entropy)))))))))
 
   ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
   ;; block-max is 131072 for single-segment frames (RFC 8878 compressed block bound) else min(window, 131072).
@@ -153,23 +154,24 @@
   (def- block-step ((s str) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
     (block-step-in s (len s) p o hd entropy budget))
 
-  ;; Checks the frame trailer within s[..send), using the low 32 bits of XXH64 as specified in RFC 8878.
-  (def- trailer-in ((s str) (send i64) (p i64) (hd Header) (data str)) -> out/BudgetEmit
-    (cond ((and (fx>= (header-content-size hd) 0) (not (fx= (len data) (header-content-size hd))))
-           (out/BInvalid "zstd: content size mismatch"))
-          ((not (header-checksum hd)) (out/BDecoded data p))
+  ;; Checks the frame trailer within s[..send) without allocating a `Header` struct.
+  (def- trailer-in-raw ((s str) (send i64) (p i64) (fcs i64) (chk bool) (data str)) -> out/BudgetEmit
+    (cond ((and (fx>= fcs 0) (not (fx= (len data) fcs))) (out/BInvalid "zstd: content size mismatch"))
+          ((not chk) (out/BDecoded data p))
           ((fx> (fx+ p 4) send) (out/BInvalid "zstd: truncated content checksum"))
           ((not (fx= (xx/xxh64-low data) (bytes-u32-at s p))) (out/BInvalid "zstd: content checksum mismatch"))
           (t (out/BDecoded data (fx+ p 4)))))
 
-  ;; Decodes one direct (non-empty-budget) frame within s[..send) without linking the legacy `Cursor`/`Step` block streamer.
+  ;; Decodes one direct frame within s[..send) loading `(header-message hd)` from heap `Header` (AArch64 `-O2` `tc` clean).
   (def- body-in-direct ((s str) (send i64) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/BudgetEmit
     (let* ((declared (header-content-size hd))
+           (c0 (dictionary-content dict))
+           (dc (if (fx= (len c0) 0) "" (cat c0 "")))
            (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- send p) 8))))))
-      (match (seq/expand-frame-direct s send (dictionary-content dict) (dictionary-content-start dict)
+      (match (seq/expand-frame-direct s send dc (dictionary-content-start dict)
                (dictionary-content-u8 dict) (header-window hd) (header-block-max hd) (header-cap hd) (header-message hd)
                p (dictionary-entropy dict) hint budget)
-        ((out/BDecoded data next) (trailer-in s send next hd data))
+        ((out/BDecoded data next) (trailer-in-raw s send next declared (header-checksum hd) data))
         (failure failure))))
 
   ;; Decodes one frame within s[..send) after the caller's window and content limits have been checked.
@@ -181,7 +183,7 @@
                       (block-step-in s send q o hd e left))))
           (match (seq/expand-budget s win open p (dictionary-entropy dict)
                    (b/min-size cap (if (fx< send 16) 64 (fx* 4 send))) budget (fx+ 1 (fx/ cap 1024)) empty)
-            ((out/BDecoded data next) (trailer-in s send next hd data))
+            ((out/BDecoded data next) (trailer-in-raw s send next (header-content-size hd) (header-checksum hd) data))
             (failure failure))))))
 
   ;; Reads the window descriptor into a fixnum without allocating the advertised window.
@@ -220,9 +222,11 @@
                    (cond ((fx= st 2) (out/BInvalid msg))
                          ((fx= st 4) (out/BInvalid "zstd: window exceeds limit"))
                          ((fx= st 5) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
-                         (t (body-in-direct s send end (make-header win (block-max-for-frame one win) n (if (fx< n 0) cap n)
-                                                                    (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
-                                                                    (fx> (fxand flags 4) 0) nil cap) dict budget)))))))))
+                         (t (body-in-direct s send end
+                            (make-header win (block-max-for-frame one win) n (if (fx< n 0) cap n)
+                                         (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
+                                         (fx> (fxand flags 4) 0) nil cap)
+                            dict budget)))))))))
 
   ;; Parses optional fields within s[..send) and enforces the aggregate output and per-frame window budgets.
   (def- frame-in ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
@@ -257,68 +261,118 @@
       (let ((n (bytes-u32-at s (fx+ p 4))))
         (if (fx> n (fx- send (fx+ p 8))) -1 (fx+ (fx+ p 8) n)))))
 
-  ;; Decodes the next nonempty standard frame within s[p..send), skipping skippable and zero-byte frames.
-  (def- next-frame-in ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64))
-    -> (values str str i64)
-    (cond ((fx= p send) (values "" "" send))
-          ((fx> (fx+ p 4) send) (values "zstd: truncated frame magic" "" -1))
+  ;; Decodes 0, 1, or more standard/skippable frames (`acc` nil until 2nd nonempty frame -> `0` strbuf alloc on 0/1 frames).
+  (def- frames-in ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)
+                   (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (cond ((fx= p send) (res/Ok (cond ((fx= k 0) "") ((fx= k 1) first) (t (strbuf-to-str acc)))))
+          ((fx> (fx+ p 4) send) (res/Err "zstd: truncated frame magic"))
           (t (let ((magic (bytes-u32-at s p)))
                (cond ((fx= magic 4247762216)
                       (match (frame-in-direct s send (fx+ p 4) cap win msg dict budget)
-                        ((out/BInvalid err) (values err "" -1))
-                        ((out/Stopped _) (values "zstd: unexpected resource refusal" "" -1))
+                        ((out/BInvalid err) (res/Err err))
+                        ((out/Stopped _) (res/Err "zstd: unexpected resource refusal"))
                         ((out/BDecoded data q)
-                         (if (fx= (len data) 0) (next-frame-in s send q cap win msg dict budget)
-                           (values "" data q)))))
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (frames-in s send q cap win msg dict budget first k acc))
+                                 ((fx= k 0) (frames-in s send q left win msg dict budget data 1 acc))
+                                 ((fx= k 1)
+                                  (let* ((d12 (fx+ (len first) (len data)))
+                                         (icap (b/min-size cap (if (fx<= d12 536870912) (fxshl d12 1) d12))))
+                                    (frames-in s send q left win msg dict budget "" 2
+                                               (strbuf-push-str! (strbuf-push-str! (strbuf-new (if (fx> icap d12) icap d12)) first) data))))
+                                 (t (frames-in s send q left win msg dict budget "" k (strbuf-push-str! acc data))))))))
                      ((fx= (fxand magic 4294967280) 407710288)
                       (let ((q (skip-frame-in s p send)))
-                        (if (fx< q 0) (values "zstd: truncated skippable frame" "" -1)
-                          (next-frame-in s send q cap win msg dict budget))))
-                     (t (values "zstd: invalid frame magic" "" -1)))))))
+                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame")
+                          (frames-in s send q cap win msg dict budget first k acc))))
+                     (t (res/Err "zstd: invalid frame magic")))))))
 
-  ;; Appends remaining nonempty frames directly into one affine `strbuf` (`O(total)` live memory, zero intermediate list).
-  (def- frames-acc ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64) (acc !strbuf))
-    -> (res/Result str str)
-    (if (fx= p send) (res/Ok (strbuf-to-str acc))
-      (bind ((err str) (data str) (q i64)) (next-frame-in s send p cap win msg dict budget)
-        (cond ((fx< q 0) (res/Err err))
-              ((fx= (len data) 0) (res/Ok (strbuf-to-str acc)))
-              (t (frames-acc s send q (fx- cap (len data)) win msg dict budget (strbuf-push-str! acc data)))))))
-
-  ;; Decodes one or more standard/skippable frames: zero builder alloc on 0/1 nonempty frames, pre-sized affine `strbuf` on 2+.
-  (def- frames-start ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64))
-    -> (res/Result str str)
-    (bind ((err str) (first str) (q i64)) (next-frame-in s send p cap win msg dict budget)
-      (cond ((fx< q 0) (res/Err err))
-            ((fx= (len first) 0) (res/Ok ""))
-            ((fx= q send) (res/Ok first))
-            (t (let ((left (fx- cap (len first))))
-                 (bind ((err2 str) (second str) (q2 i64)) (next-frame-in s send q left win msg dict budget)
-                   (cond ((fx< q2 0) (res/Err err2))
-                         ((fx= (len second) 0) (res/Ok first))
-                         (t (let* ((d1 (len first)) (d2 (len second)) (d12 (fx+ d1 d2))
-                                   (init-cap (b/min-size cap (if (fx<= d12 536870912) (fxshl d12 1) d12))))
-                              (frames-acc s send q2 (fx- left d2) win msg dict budget
-                                          (strbuf-push-str! (strbuf-push-str! (strbuf-new (if (fx> init-cap d12) init-cap d12)) first) second)))))))))))
+  ;; Zero-alloc fast-path for 0/1 frames, allocating `strbuf` only when a 2nd frame follows.
+  (defmacro frames-start (s send p cap win msg dict budget)
+    `(frames-in ,s ,send ,p ,cap ,win ,msg ,dict ,budget "" 0 (strbuf-new 0)))
 
   ;; Decodes with a per-frame sequence ceiling, charged before executing a compressed block.
   (def decompress-budgets ((s str) (dictionary str) (output-limit i64) (window-limit i64) (sequence-limit i64)) -> (res/Result str str)
     (let* ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
            (budget (if (fx< sequence-limit 0) 0 (b/min-size sequence-limit 22369621))))
       (if (fx= (len s) 0) (res/Err "zstd: missing frame")
-        (match (dict-of dictionary (b/min-size 8388608 (let ((m (fxshl (len s) 4))) (if (fx> m 65536) m 65536))))
-          ((res/Err err) (res/Err err))
-          ((res/Ok dict) (frames-start s (len s) 0 cap win (b/limit-message cap) dict budget))))))
+        (let ((s1 (cat s "")))
+          (match (dict-of dictionary (b/min-size 8388608 (let ((m (fxshl (len s1) 4))) (if (fx> m 65536) m 65536))))
+            ((res/Err err) (res/Err err))
+            ((res/Ok dict) (frames-start s1 (len s1) 0 cap win (b/limit-message cap) dict budget)))))))
+
+  ;; Dictionary-free direct frame decoder shaking `Dictionary`, `Entropy`, and `seq-u8-dict-leaf` from `(z/decompress "")`.
+  (def- frame-in-0 ((s str) (send i64) (p i64) (cap i64) (window-cap i64) (msg str) (budget i64)) -> out/BudgetEmit
+    (if (fx>= p send) (out/BInvalid "zstd: missing frame descriptor")
+      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
+             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+        (cond ((fx> (fxand flags 8) 0) (out/BInvalid "zstd: reserved frame descriptor bit"))
+              ((fx> end send) (out/BInvalid "zstd: truncated frame header"))
+              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                 ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
+                        (st (validate-frame-params nil one n win cap window-cap id 0)))
+                   (cond ((fx= st 2) (out/BInvalid msg))
+                         ((fx= st 4) (out/BInvalid "zstd: window exceeds limit"))
+                         ((fx= st 5) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
+                         (t (let* ((hcap (if (fx< n 0) cap n))
+                                   (hd (make-header win (block-max-for-frame one win) n hcap
+                                                    (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
+                                                    (fx> (fxand flags 4) 0) nil cap))
+                                   (hint (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8))))))
+                              (match (seq/expand-frame-direct-0 s send win (header-block-max hd) hcap (header-message hd) end hint budget)
+                                ((out/BDecoded data next) (trailer-in-raw s send next (header-content-size hd) (header-checksum hd) data))
+                                (failure failure)))))))))))
+
+  ;; Joins dictionary-free frames within `s[p..send)` without linking `Dictionary`, `Entropy`, or `seq-u8-dict-leaf`.
+  (def- frames-in-0 ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str)
+                     (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (cond ((fx= p send) (res/Ok (cond ((fx= k 0) "") ((fx= k 1) first) (t (strbuf-to-str acc)))))
+          ((fx> (fx+ p 4) send) (res/Err "zstd: truncated frame magic"))
+          (t (let ((magic (bytes-u32-at s p)))
+               (cond ((fx= magic 4247762216)
+                      (match (frame-in-0 s send (fx+ p 4) cap win msg 4194304)
+                        ((out/BInvalid err) (res/Err err))
+                        ((out/Stopped _) (res/Err "zstd: unexpected resource refusal"))
+                        ((out/BDecoded data q)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (frames-in-0 s send q cap win msg first k acc))
+                                 ((fx= k 0) (frames-in-0 s send q left win msg data 1 acc))
+                                 ((fx= k 1)
+                                  (let* ((d12 (fx+ (len first) (len data)))
+                                         (icap (b/min-size cap (if (fx<= d12 536870912) (fxshl d12 1) d12))))
+                                    (frames-in-0 s send q left win msg "" 2
+                                                 (strbuf-push-str! (strbuf-push-str! (strbuf-new (if (fx> icap d12) icap d12)) first) data))))
+                                 (t (frames-in-0 s send q left win msg "" k (strbuf-push-str! acc data))))))))
+                     ((fx= (fxand magic 4294967280) 407710288)
+                      (let ((q (skip-frame-in s p send)))
+                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame")
+                          (frames-in-0 s send q cap win msg first k acc))))
+                     (t (res/Err "zstd: invalid frame magic")))))))
+
+  ;; Zero-alloc fast-path for 0/1 dictionary-free frames.
+  (def- frames-start-0 ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str)) -> (res/Result str str)
+    (if (and (fx<= (fx+ p 4) send) (fx= (bytes-u32-at s p) 4247762216))
+      (match (frame-in-0 s send (fx+ p 4) cap win msg 4194304)
+        ((out/BInvalid err) (res/Err err))
+        ((out/Stopped _) (res/Err "zstd: unexpected resource refusal"))
+        ((out/BDecoded data q)
+         (cond ((fx= q send) (res/Ok data))
+               ((fx= (len data) 0) (frames-in-0 s send q cap win msg "" 0 (strbuf-new 0)))
+               (t (frames-in-0 s send q (fx- cap (len data)) win msg data 1 (strbuf-new 0))))))
+      (frames-in-0 s send p cap win msg "" 0 (strbuf-new 0))))
 
   ;; Zero-sub range decompressor over s[start..end) without a dictionary under custom output and window caps.
   (def decompress-range ((s str) (start i64) (end i64) (output-limit i64) (window-limit i64)) -> (res/Result str str)
     (cond
       ((or (fx< start 0) (fx< end start) (fx> end (len s))) (res/Err "zstd: invalid input range"))
       ((fx= start end) (res/Err "zstd: missing frame"))
-      (t (let ((cap (b/clamp-output output-limit))
+      (t (let ((s1 (cat s ""))
+               (cap (b/clamp-output output-limit))
                (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-           (frames-start s end start cap win (b/limit-message cap)
-                         (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy)) 4194304)))))
+           (frames-start-0 s1 end start cap win (b/limit-message cap))))))
 
   ;; Maps an output-ceiling violation in budgeted stream/frame mode to `mf-stamp` code (`40` = OutputLimit, `6` = block max, `32` = FCS mismatch).
   (def- budget-lim-code ((out-lim? bool) (blk-cap? bool)) -> i64
@@ -341,34 +395,12 @@
         ((44) (res/Err (ZstdUnsupported "zstd: window exceeds limit")))
         (else (res/Err (ZstdCorrupt (dctx-err out)))))))
 
-  ;; Fast zero-bsr wbt FSE lane builder for budgeted workspace streams (`lg in 5..9` LL/ML & `lg == 8` OF).
-  (def- budget-fill-lane ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (coff i64) (meta i64) (cb-id i64)
-                          (fscr (&i32-vec 320)) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
-    (cond
-      ((and (fx= mode 2) (fx= lg 9) (fx>= cb-id 0) (not (fx= kind 1)))
-       (if (fx>= cb-id 4) (build-len-lg9-hi fscr coff meta kind off cb-id dst) (build-len-lg9-disj fscr coff meta kind off cb-id dst)))
-      ((and (fx= mode 2) (fx>= lg 5) (fx<= lg 8) (not (fx= kind 1)))
-       (build-len-lg8-disj fscr coff meta kind off lg dst))
-      ((and (fx= mode 2) (fx= kind 1) (fx= lg 8) (fx> cb-id 0))
-       (if (fx= cb-id 1) (build-off-lg8-disj fscr coff meta dst) (build-off-lg8-hi fscr coff meta dst)))
-      (t (seq/fill-lane-scratch-wksp mode kind off lg rle coff meta fscr dst))))
-
-  ;; Builds LL/OF/ML FSE tables in `ftab` (`ML -> LL -> OF` disjoint order when non-repeat) for budgeted streams.
+  ;; Builds LL/OF/ML FSE tables in `ftab` for budgeted streams without pulling unrolled wksp builders into `-Os` binaries.
   (def- budget-build-ftab! ((mode i64) (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3))
-           (ll-lg (i32-vec-ref fscr 260)) (of-lg (i32-vec-ref fscr 264)) (ml-lg (i32-vec-ref fscr 268)))
-      (if (and (not (fx= m0 3)) (not (fx= m1 3)) (not (fx= m2 3)))
-        (let* ((cb-of (if (fx<= ml-lg 8) 1 2))
-               ((d1 (!i64-vec 1280)) (budget-fill-lane m2 2 768 ml-lg (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) 0 fscr ftab))
-               ((d2 (!i64-vec 1280)) (budget-fill-lane m0 0 0 ll-lg (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) 1 fscr d1)))
-          (budget-fill-lane m1 1 512 of-lg (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) cb-of fscr d2))
-        (let* ((ml-free? (or (not (fx= m2 3)) (fx<= ml-lg 8)))
-               (cb-ll (cond ((fx<= of-lg 7) 1) (ml-free? 2) (t 5)))
-               (cb-of (if ml-free? 1 2))
-               (cb-ml (cond ((fx<= of-lg 7) 1) ((fx<= ll-lg 8) 3) (t 4)))
-               ((d1 (!i64-vec 1280)) (budget-fill-lane m0 0 0 ll-lg (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) cb-ll fscr ftab))
-               ((d2 (!i64-vec 1280)) (budget-fill-lane m1 1 512 of-lg (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) cb-of fscr d1)))
-          (budget-fill-lane m2 2 768 ml-lg (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) cb-ml fscr d2)))))
+           ((d1 (!i64-vec 1280)) (seq/fill-lane-scratch-wksp m0 0 0 (i32-vec-ref fscr 260) (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) fscr ftab))
+           ((d2 (!i64-vec 1280)) (seq/fill-lane-scratch-wksp m1 1 512 (i32-vec-ref fscr 264) (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) fscr d1)))
+      (seq/fill-lane-scratch-wksp m2 2 768 (i32-vec-ref fscr 268) (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) fscr d2)))
 
   ;; Pure non-recursive frame-header parser for budgeted streams (`err == 0` on valid Zstd frame; `err == -1` on skippable frame).
   (def- budget-parse-hdr ((s str) (send i64) (p i64) (o0 i64) (total-cap i64) (win-cap i64))
@@ -560,12 +592,13 @@
     (cond ((fx< (len s) 4) (res/Err (ZstdCorrupt "zstd: truncated frame magic")))
           ((fx= (fxand (bytes-u32-at s 0) 4294967280) 407710288) (res/Err (ZstdCorrupt "zstd: skippable frame")))
           ((not (fx= (bytes-u32-at s 0) 4247762216)) (res/Err (ZstdCorrupt "zstd: invalid frame magic")))
-          (t (let ((limit (b/clamp-output cap))
+          (t (let ((s1 (cat s ""))
+                   (limit (b/clamp-output cap))
                    (win (if (fx< window 0) 0 (b/min-size window 134217728)))
                    (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
                    (emp (if (fx< empty-blocks 0) 0 empty-blocks)))
                (budget-unwrap!
-                 (budget-loop! s (len s) t limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
+                 (budget-loop! s1 (len s1) t limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
                                seqs (fx+ 1 (fx/ limit 1024)) emp 1 0
                                (i64-vec-make 1280 0) (i32-vec-make 320 0)
                                (i32-vec-make 2048 0) (i32-vec-make 2048 0) (u8-vec-make 0 0)))))))
@@ -575,13 +608,14 @@
     -> (res/Result str ZstdErr)
     (if (fx= (len s) 0)
       (res/Err (ZstdCorrupt "zstd: missing frame"))
-      (let ((limit (b/clamp-output cap))
+      (let ((s1 (cat s ""))
+            (limit (b/clamp-output cap))
             (win (if (fx< window 0) 0 (b/min-size window 134217728)))
             (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
             (emp (if (fx< empty-blocks 0) 0 empty-blocks))
             (mf (if (fx< max-frames 1) 1 max-frames)))
         (budget-unwrap!
-          (budget-loop! s (len s) nil limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
+          (budget-loop! s1 (len s1) nil limit win (u8-vec-make 0 0) 0 -1 -1 0 0 0 nil 0 0 0 1 4 8
                         seqs -1 emp mf 0
                         (i64-vec-make 1280 0) (i32-vec-make 320 0)
                         (i32-vec-make 2048 0) (i32-vec-make 2048 0) (u8-vec-make 0 0))))))
@@ -592,9 +626,7 @@
 
   ;; Decodes standard and skippable frames using a pre-parsed Dictionary without re-parsing entropy tables.
   (def decompress-prepared-dict ((s str) (dict Dictionary) (output-limit i64) (window-limit i64)) -> (res/Result str str)
-    (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-      (if (fx= (len s) 0) (res/Err "zstd: missing frame")
-        (frames-start s (len s) 0 cap win (b/limit-message cap) dict 4194304))))
+    (decompress-prepared-range s 0 (len s) dict output-limit window-limit))
 
   ;; Zero-sub range decompressor over s[start..end) using a pre-parsed Dictionary.
   (def decompress-prepared-range ((s str) (start i64) (end i64) (dict Dictionary) (output-limit i64) (window-limit i64))
@@ -602,8 +634,10 @@
     (cond
       ((or (fx< start 0) (fx< end start) (fx> end (len s))) (res/Err "zstd: invalid input range"))
       ((fx= start end) (res/Err "zstd: missing frame"))
-      (t (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-           (frames-start s end start cap win (b/limit-message cap) dict 4194304)))))
+      (t (let ((s1 (cat s ""))
+               (cap (b/clamp-output output-limit))
+               (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
+           (frames-start s1 end start cap win (b/limit-message cap) dict 4194304)))))
 
   ;; First-class zero-allocation reusable decompression context (`ZSTD_DCtx*` parity, backed by affine `!u8-vec` workspace).
   (type ZCtx !u8-vec)
@@ -616,82 +650,101 @@
   ;; Zero-cost typed conversion from bounded u64 (< 2^59) to fixnum i64.
   (defmacro u64-fx (x mask) `(let ((v# (u64-and ,x ,mask))) (if (fixnump v#) v# 0)))
 
-  ;; 8x/4x/2x-unrolled PWF leaf spreader for `lg == 9` (`size = 512, mask = 511, stride = 323`) with unpacked `top1` & `o7`.
-  ;; Handles `n == 1`, `n == 2` inline and `n >= 8` (8 stores/iter) / `n >= 4` (4 stores/iter); `cfg = coff | clen<<8 | (loff>>6)<<30`.
-  (def- spread-lg9 ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (top1 i64) (o7 i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (if (fx> n 0)
-      (cond
-        ((fx>= pos top1) (spread-lg9 fscr i n val (fxand (fx+ pos 323) 511) top1 o7 cfg tab))
-        ((fx= n 1)
-         (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ (fxand o7 768) (fxand pos 511)) val))
-                (p1 (fxand (fx+ pos 323) 511)) (j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
-           (if (fx>= j clen) t1
-             (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
-               (if (fx<= nj 0)
-                 (spread-lg9 fscr j nj val p1 top1 o7 cfg t1)
-                 (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                        (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                   (spread-lg9 fscr j nj vj p1 top1 o7 cfg t1)))))))
-        ((fx>= n 8)
-         (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)) (p2 (fxand (fx+ p1 323) 511)) (p3 (fxand (fx+ p2 323) 511))
-                (p4 (fxand (fx+ p3 323) 511)) (p5 (fxand (fx+ p4 323) 511)) (p6 (fxand (fx+ p5 323) 511)) (p7 (fxand (fx+ p6 323) 511)))
-           (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1) (fx< p4 top1) (fx< p5 top1) (fx< p6 top1) (fx< p7 top1))
-             (let* ((b (fxand o7 768))
-                    ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
-                    ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ b p3) val))
-                    ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ b p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ b p5) val))
-                    ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ b p6) val)))
-               (spread-lg9 fscr i (fx- n 8) val (fxand (fx+ p7 323) 511) top1 o7 cfg (i64-vec-set t7 (fx+ b p7) val)))
-             (spread-lg9 fscr i (fx- n 1) val p1 top1 o7 cfg (i64-vec-set tab (fx+ (fxand o7 768) p0) val)))))
-        ((fx>= n 4)
-         (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
-                (p2 (fxand (fx+ p1 323) 511)) (p3 (fxand (fx+ p2 323) 511)))
-           (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
-             (let* ((b (fxand o7 768))
-                    ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val))
-                    ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
-                    ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
-               (spread-lg9 fscr i (fx- n 4) val (fxand (fx+ p3 323) 511) top1 o7 cfg (i64-vec-set t3 (fx+ b p3) val)))
-             (spread-lg9 fscr i (fx- n 1) val p1 top1 o7 cfg (i64-vec-set tab (fx+ (fxand o7 768) p0) val)))))
-        ((fx= n 2)
-         (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)))
-           (if (fx< p1 top1)
-             (let* ((b (fxand o7 768))
-                    ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val))
-                    ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
-                    (p2 (fxand (fx+ p1 323) 511)) (j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
-               (if (fx>= j clen) t2
-                 (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
-                   (if (fx<= nj 0)
-                     (spread-lg9 fscr j nj val p2 top1 o7 cfg t2)
-                     (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                            (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                       (spread-lg9 fscr j nj vj p2 top1 o7 cfg t2))))))
-             (spread-lg9 fscr i 1 val p1 top1 o7 cfg (i64-vec-set tab (fx+ (fxand o7 768) p0) val)))))
-        (t (spread-lg9 fscr i (fx- n 1) val (fxand (fx+ pos 323) 511) top1 o7 cfg (i64-vec-set tab (fx+ (fxand o7 768) (fxand pos 511)) val))))
-      (let ((j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
-        (if (fx>= j clen) tab
-          (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
-            (if (fx<= nj 0)
-              (spread-lg9 fscr j nj val pos top1 o7 cfg tab)
-              (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                     (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                (spread-lg9 fscr j nj vj pos top1 o7 cfg tab))))))))
+  ;; 6-GPR-arg (`0` TLS args!) 8x-unrolled PWF leaf spreader for `lg == 9` (`in = i | (n << 6)`).
+  (def- spread-lg9 ((fscr (&i32-vec 320)) (in i64) (val i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((top1 (fxand (fxshr cfg 16) 1023)) (b (fxshl (fxand (fxshr cfg 28) 3) 8)))
+      (if (fx>= in 64)
+        (cond
+          ((fx>= pos top1) (spread-lg9 fscr in val (fxand (fx+ pos 323) 511) cfg tab))
+          ((fx>= in 512)
+           (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)) (p2 (fxand (fx+ p0 134) 511)) (p3 (fxand (fx+ p0 457) 511))
+                  (p4 (fxand (fx+ p0 268) 511)) (p5 (fxand (fx+ p0 79) 511)) (p6 (fxand (fx+ p0 402) 511)) (p7 (fxand (fx+ p0 213) 511))
+                  (m13 (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))))
+                  (m47 (fxand (fxand (fx- p4 top1) (fx- p5 top1)) (fxand (fx- p6 top1) (fx- p7 top1)))))
+             (cond
+               ((fx< (fxand m13 m47) 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ b p3) val))
+                       ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ b p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ b p5) val))
+                       ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ b p6) val)))
+                  (spread-lg9 fscr (fx- in 512) val (fxand (fx+ p0 24) 511) cfg (i64-vec-set t7 (fx+ b p7) val))))
+               ((fx< m13 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
+                  (spread-lg9 fscr (fx- in 256) val p4 cfg (i64-vec-set t3 (fx+ b p3) val))))
+               (t (spread-lg9 fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ b p0) val))))))
+          ((fx>= in 256)
+           (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)) (p2 (fxand (fx+ p0 134) 511)) (p3 (fxand (fx+ p0 457) 511)))
+             (if (fx< (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))) 0)
+               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
+                 (spread-lg9 fscr (fx- in 256) val (fxand (fx+ p0 268) 511) cfg (i64-vec-set t3 (fx+ b p3) val)))
+               (spread-lg9 fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ b p0) val)))))
+          ((fx< in 128)
+           (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b (fxand pos 511)) val))
+                  (p1 (fxand (fx+ pos 323) 511)) (j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
+             (if (fx>= j clen) t1
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-lg9 fscr j val p1 cfg t1)
+                   (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
+                          (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
+                     (spread-lg9 fscr (fxor j (fxshl (fxand nj 1023) 6)) vj p1 cfg t1)))))))
+          ((and (fx< in 192) (fx< (fxand (fx+ pos 323) 511) top1))
+           (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
+                  ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                  (p2 (fxand (fx+ p0 134) 511)) (j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
+             (if (fx>= j clen) t2
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-lg9 fscr j val p2 cfg t2)
+                   (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
+                          (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
+                     (spread-lg9 fscr (fxor j (fxshl (fxand nj 1023) 6)) vj p2 cfg t2)))))))
+          ((fx< (fxand (fx- (fxand (fx+ pos 323) 511) top1) (fx- (fxand (fx+ pos 134) 511) top1)) 0)
+           (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511)) (p2 (fxand (fx+ p0 134) 511))
+                  ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                  ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val))
+                  (p3 (fxand (fx+ p0 457) 511)) (j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
+             (if (fx>= j clen) t3
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-lg9 fscr j val p3 cfg t3)
+                   (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
+                          (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
+                     (spread-lg9 fscr (fxor j (fxshl (fxand nj 1023) 6)) vj p3 cfg t3)))))))
+          (t (spread-lg9 fscr (fx- in 64) val (fxand (fx+ pos 323) 511) cfg (i64-vec-set tab (fx+ b (fxand pos 511)) val))))
+        (let ((j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
+          (if (fx>= j clen) tab
+            (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
+              (if (fx<= nj 0)
+                (spread-lg9 fscr j val pos cfg tab)
+                (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
+                       (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
+                  (spread-lg9 fscr (fxor j (fxshl (fxand nj 1023) 6)) vj pos cfg tab)))))))))
 
-  ;; Strips temporary bit-25..39 wbt cursors/sentinels from `tab[base..base+clen)` after `cb-id >= 4` `lg == 9` or `OF` `hi` build.
+  ;; Strips temporary bit-25..39 wbt cursors/sentinels from `tab[base..base+clen)` (4x-unrolled PWF leaf).
   (def- clear-lo-hi40 ((tab (!i64-vec 1280)) (base i64) (i i64) (clen i64)) -> (!i64-vec 1280)
-    (if (fx>= i clen)
-      tab
-      (let ((k (fx+ (fxand base 768) (fxand i 63))))
-        (clear-lo-hi40 (i64-vec-set tab k (f/fse-hi-clear-m (i64-vec-ref tab k))) base (fx+ i 1) clen))))
+    (let ((b (fxand base 768)))
+      (cond
+        ((fx<= (fx+ i 4) clen)
+         (let* ((k (fx+ b (fxand i 60)))
+                ((t1 (!i64-vec 1280)) (i64-vec-set tab k (f/fse-hi-clear-m (i64-vec-ref tab k))))
+                ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ k 1) (f/fse-hi-clear-m (i64-vec-ref t1 (fx+ k 1)))))
+                ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ k 2) (f/fse-hi-clear-m (i64-vec-ref t2 (fx+ k 2))))))
+           (clear-lo-hi40 (i64-vec-set t3 (fx+ k 3) (f/fse-hi-clear-m (i64-vec-ref t3 (fx+ k 3)))) b (fx+ i 4) clen)))
+        ((fx< i clen)
+         (let ((k (fx+ b (fxand i 63))))
+           (clear-lo-hi40 (i64-vec-set tab k (f/fse-hi-clear-m (i64-vec-ref tab k))) b (fx+ i 1) clen)))
+        (t tab))))
 
   ;; Zero-spill 2x-unrolled wbt step for disjoint cursor tables (`cbase` disjoint from `p0..p1`, 0 BCEs, 0 overflow checks).
   (defmacro trans-wbt-2x-disj (tab wbt p0 cbase sym-sh sym-msk n-msk out-msk t-out body)
     `(let* ((p0# ,p0) (p1# (fx+ p0# 1))
             (e0# (u64 (i64-vec-ref ,tab p0#))) (e1# (u64 (i64-vec-ref ,tab p1#)))
-            (k0# (fx+ ,cbase (u64-fx (u64-shr e0# ,sym-sh) ,sym-msk))) (n0# (u64-fx (u64 (i64-vec-ref ,tab k0#)) ,n-msk))
+            (k0# (fx+ ,cbase (u64-fx (u64-shr e0# ,sym-sh) ,sym-msk))) (n0# (fxand (u64-fx (u64 (i64-vec-ref ,tab k0#)) ,n-msk) ,n-msk))
             ((t1# (!i64-vec 1280)) (i64-vec-set ,tab k0# (fx+ n0# 4)))
-            (k1# (fx+ ,cbase (u64-fx (u64-shr e1# ,sym-sh) ,sym-msk))) (n1# (u64-fx (u64 (i64-vec-ref t1# k1#)) ,n-msk))
+            (k1# (fx+ ,cbase (u64-fx (u64-shr e1# ,sym-sh) ,sym-msk))) (n1# (fxand (u64-fx (u64 (i64-vec-ref t1# k1#)) ,n-msk) ,n-msk))
             ((t2# (!i64-vec 1280)) (i64-vec-set t1# k1# (fx+ n1# 4)))
             (wb0# (u64 (bytes-u32-at ,wbt n0#))) (wb1# (u64 (bytes-u32-at ,wbt n1#)))
             ((t3# (!i64-vec 1280)) (i64-vec-set t2# p0# (u64-fx (u64+ e0# wb0#) ,out-msk)))
@@ -703,35 +756,38 @@
     `(let* ((p0# ,p0) (p1# (fx+ p0# 1))
             (e0# (u64 (i64-vec-ref ,tab p0#))) (e1# (u64 (i64-vec-ref ,tab p1#)))
             (k0# (fx+ ,cb (u64-fx (u64-shr e0# ,sym-sh) ,sym-msk)))
-            (sc0# (u64 (i64-vec-ref ,tab k0#))) (n0# (u64-fx (u64-shr sc0# 25) ,n-msk))
+            (sc0# (u64 (i64-vec-ref ,tab k0#))) (n0# (fxand (u64-fx (u64-shr sc0# 25) ,n-msk) ,n-msk))
             ((t1# (!i64-vec 1280)) (i64-vec-set ,tab k0# (u64-fx (u64+ sc0# 134217728) 576460752303423487)))
             (k1# (fx+ ,cb (u64-fx (u64-shr e1# ,sym-sh) ,sym-msk)))
-            (sc1# (u64 (i64-vec-ref t1# k1#))) (n1# (u64-fx (u64-shr sc1# 25) ,n-msk))
+            (sc1# (u64 (i64-vec-ref t1# k1#))) (n1# (fxand (u64-fx (u64-shr sc1# 25) ,n-msk) ,n-msk))
             ((t2# (!i64-vec 1280)) (i64-vec-set t1# k1# (u64-fx (u64+ sc1# 134217728) 576460752303423487)))
             (wb0# (u64 (bytes-u32-at ,wbt n0#))) (wb1# (u64 (bytes-u32-at ,wbt n1#)))
             ((t3# (!i64-vec 1280)) (i64-vec-set t2# p0# (u64-fx (u64+ e0# wb0#) ,out-msk)))
             ((,t-out (!i64-vec 1280)) (i64-vec-set t3# p1# (u64-fx (u64+ e1# wb1#) ,out-msk))))
        ,body))
 
-  ;; Zero-spill 4x-unrolled PWF leaf `lg == 9` (`size = 512`) transition decorator over disjoint `cbase` in `{0, 448, 704, 1216}` (hoisted `wbt`).
-  (def- trans-lg9-disj ((tab (!i64-vec 1280)) (wbt str) (pos i64) (o7 i64) (cb-lo i64) (cb-hi i64)) -> (!i64-vec 1280)
-    (if (fx>= pos 512) tab
-      (let ((off (fxand o7 768)) (cbase (fx+ (fxand cb-lo 448) (fxand cb-hi 768))) (p0 (fx+ (fxand o7 768) (fxand pos 508))))
+  ;; Shared 8x-unrolled PWF leaf `lg in 5..9` (`sz in {32,64,128,256,512}`) transition decorator over disjoint `cbase` (`2` callers -> `__pwf`!).
+  (def- trans-len-disj ((tab (!i64-vec 1280)) (wbt str) (pos i64) (sz i64) (o7 i64) (cb-lo i64) (cb-hi i64)) -> (!i64-vec 1280)
+    (if (or (fx>= pos sz) (fx< (len wbt) 8192)) tab
+      (let ((off (fxand o7 768)) (cbase (fx+ (fxand cb-lo 448) (fxand cb-hi 768))) (p0 (fx+ (fxand o7 768) (fxand pos 504))))
         (trans-wbt-2x-disj tab wbt p0 cbase 25 63 8188 576460750189494271 t2
           (trans-wbt-2x-disj t2 wbt (fx+ p0 2) cbase 25 63 8188 576460750189494271 t4
-            (trans-lg9-disj t4 wbt (fx+ pos 4) off cb-lo cb-hi))))))
+            (trans-wbt-2x-disj t4 wbt (fx+ p0 4) cbase 25 63 8188 576460750189494271 t6
+              (trans-wbt-2x-disj t6 wbt (fx+ p0 6) cbase 25 63 8188 576460750189494271 t8
+                (trans-len-disj t8 wbt (fx+ pos 8) sz off cb-lo cb-hi))))))))
 
-  ;; Zero-spill 4x-unrolled PWF leaf `lg == 9` decorator with cursors in free bits `25..38` of `tab[cb..cb+clen)` (hoisted `wbt`).
+  ;; Zero-spill 8x-unrolled (`64` iters, `0` calls -> `uiv2`!) PWF leaf `lg == 9` decorator with cursors in bits `25..38` of `tab[cb..cb+clen)`.
   (def- trans-ml-lg9-hi40 ((tab (!i64-vec 1280)) (wbt str) (pos i64) (o7 i64) (cb0 i64)) -> (!i64-vec 1280)
-    (if (fx>= pos 512) tab
-      (let ((off (fxand o7 768)) (cb (fxand cb0 768)) (p0 (fx+ (fxand o7 768) (fxand pos 508))))
+    (if (or (fx>= pos 512) (fx< (len wbt) 8192)) tab
+      (let ((off (fxand o7 768)) (cb (fxand cb0 768)) (p0 (fx+ (fxand o7 768) (fxand pos 504))))
         (trans-wbt-2x-hi tab wbt p0 cb 25 63 8188 576460750189494271 t2
           (trans-wbt-2x-hi t2 wbt (fx+ p0 2) cb 25 63 8188 576460750189494271 t4
-            (trans-ml-lg9-hi40 t4 wbt (fx+ pos 4) off cb))))))
+            (trans-wbt-2x-hi t4 wbt (fx+ p0 4) cb 25 63 8188 576460750189494271 t6
+              (trans-wbt-2x-hi t6 wbt (fx+ p0 6) cb 25 63 8188 576460750189494271 t8
+                (trans-ml-lg9-hi40 t8 wbt (fx+ pos 8) off cb))))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for disjoint `lg == 9` (`cb-id 0..3`)!
-  ;; `cfg = coff | clen<<8 | (off>>8)<<28 | (loff>>6)<<30 | cb-id<<32`; `ar = acc | rc<<18`; `szr = 512 | rcnt<<18`; stamps `tab[cb+63] = -1` on bad counts.
-  (def- prep-lg9-disj ((fscr (&i32-vec 320)) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
+  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for disjoint `lg == 9` (`0` calls -> `uiv2`!).
+  (def- prep-lg9-disj ((fscr (&i32-vec 320)) (sct str) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
                        (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((clen (fxand (fxshr cfg 8) 255))
            (cb-id (fxshr cfg 32))
@@ -746,16 +802,15 @@
             ((fx= c -1)
              (let* ((o7 (fxshl (fxand (fxshr cfg 28) 3) 8))
                     (loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                    (v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
+                    (v (u64-fx (bytes-u64-at sct (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
                     ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand top 511)) v))
                     ((t2 (!i64-vec 1280)) (i64-vec-set t1 k (f/fse-wbt-off 512 1))))
-               (prep-lg9-disj fscr cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
+               (prep-lg9-disj fscr sct cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
             (t
-             (prep-lg9-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off 512 c)))))))))
+             (prep-lg9-disj fscr sct cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off 512 c)))))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for disjoint `OF` `lg == 8` (`tab[1216..1248)`).
-  ;; Stamps `tab[1279] = -1` on bad counts (replaces 3 separate loops `valid-fse-sc?` + `rare-disj` + `seed-off-lg8`).
-  (def- prep-off-lg8-disj ((fscr (&i32-vec 320)) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
+  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for disjoint `OF` `lg == 8` (`0` calls -> `uiv2`!).
+  (def- prep-off-lg8-disj ((fscr (&i32-vec 320)) (sct str) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
                            (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((clen (fxand (fxshr cfg 8) 255)))
       (if (fx>= i clen)
@@ -766,15 +821,14 @@
           (cond
             ((or (fx< c -1) (fx> c 256)) (i64-vec-set tab 1279 -1))
             ((fx= c -1)
-             (let* ((v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 i) 255) 3)) 576460752303423487))
+             (let* ((v (u64-fx (bytes-u64-at sct (fxshl (fxand (fx+ 128 i) 255) 3)) 576460752303423487))
                     ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 (fxand top 255)) v))
                     ((t2 (!i64-vec 1280)) (i64-vec-set t1 k (f/fse-wbt-off 256 1))))
-               (prep-off-lg8-disj fscr cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
+               (prep-off-lg8-disj fscr sct cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
             (t
-             (prep-off-lg8-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off 256 c)))))))))
+             (prep-off-lg8-disj fscr sct cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off 256 c)))))))))
 
-  ;; Builds an `lg == 9` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using disjoint `cb-id` (`1..3`, fused prep + spread + wbt!).
-  ;; For `cb-id >= 4`, delegates to separate `build-len-lg9-hi` so `trans-lg9-disj` stays tiny & zero-spill in L1i!
+  ;; Builds an `lg == 9` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using disjoint `cb-id` (`0..3`, fused prep + spread + wbt!).
   (def build-len-lg9-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (cb-id i64)
                            (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx>= cb-id 4)
@@ -782,24 +836,25 @@
       (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)) (max-sym (if (fx= kind 0) 36 53)))
         (if (or (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt 512))
           dst
-          (let* ((top1 (fx- 512 rcnt))
+          (let* ((sct (f/fse-sym-code-1280-tab))
+                 (top1 (fx- 512 rcnt))
                  (loff (if (fx= kind 0) 0 64))
                  (cb-lo (cond ((fx= cb-id 0) 0) ((fx= cb-id 1) 192) (t 448)))
                  (cb-hi (cond ((fx= cb-id 1) 512) ((fx= cb-id 2) 768) (t 0)))
                  (cbase (fx+ (fxand cb-lo 448) (fxand cb-hi 768)))
                  (cfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl top1 16)
                         (fxor (fxshl (fxshr off 8) 28) (fxor (fxshl (fxshr loff 6) 30) (fxshl cb-id 32)))))))
-                 ((t1 (!i64-vec 1280)) (prep-lg9-disj fscr cfg 0 0 511 (fxor 512 (fxshl rcnt 18)) dst)))
+                 ((t1 (!i64-vec 1280)) (prep-lg9-disj fscr sct cfg 0 0 511 (fxor 512 (fxshl rcnt 18)) dst)))
             (if (fx< (i64-vec-ref t1 (fx+ cbase 63)) 0)
               t1
               (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                     (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
-                     ((t2 (!i64-vec 1280)) (spread-lg9 fscr 0 n0 v0 0 top1 off cfg t1)))
-                (trans-lg9-disj t2 (f/fse-wb-len-tab) 0 off cb-lo cb-hi))))))))
+                     (in0 (if (fx> n0 0) (fxshl (fxand n0 1023) 6) 0))
+                     (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at sct (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
+                     ((t2 (!i64-vec 1280)) (spread-lg9 fscr in0 v0 0 cfg t1)))
+                (trans-len-disj t2 (f/fse-wb-len-tab) 0 512 off cb-lo cb-hi))))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for `lg in 5..8` LL/ML (`tab[off+448..off+512)`).
-  ;; `cfg = coff | clen<<8 | (off>>8)<<28 | (loff>>6)<<30 | lg<<32`; stamps `tab[off+511] = -1` on bad counts.
-  (def- prep-lg-small-disj ((fscr (&i32-vec 320)) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
+  ;; Fused 1-pass PWF validator + rare (-1) placer + pre-scaled 4x wbt cursor seeder for `lg in 5..8` LL/ML (`0` calls -> `uiv2`!).
+  (def- prep-lg-small-disj ((fscr (&i32-vec 320)) (sct str) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
                             (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((clen (fxand (fxshr cfg 8) 255))
            (o7 (fxshl (fxand (fxshr cfg 28) 3) 8))
@@ -814,77 +869,106 @@
             ((or (fx< c -1) (fx> c sz)) (i64-vec-set tab (fx+ cbase 63) -1))
             ((fx= c -1)
              (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                    (v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
+                    (v (u64-fx (bytes-u64-at sct (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
                     ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand top 255)) v))
                     ((t2 (!i64-vec 1280)) (i64-vec-set t1 k (f/fse-wbt-off sz 1))))
-               (prep-lg-small-disj fscr cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
+               (prep-lg-small-disj fscr sct cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr t2)))
             (t
-             (prep-lg-small-disj fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off sz c)))))))))
+             (prep-lg-small-disj fscr sct cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k (f/fse-wbt-off sz c)))))))))
 
-  ;; 4x-unrolled PWF leaf spreader for `lg in 5..8` (`sz in {32,64,128,256}`) with pre-packed `msk` (bits 36..43) & `strd` (bits 44..51).
-  (def- spread-lg-small ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (top1 i64) (o7 i64) (cfg i64)
+  ;; 6-GPR-arg (`0` TLS args!) 8x-unrolled PWF leaf spreader for `lg in 5..8` (`sz in {32,64,128,256}`, `in = i | (n << 6)`).
+  ;; `cfg = coff | clen<<8 | top1<<16 | (o7>>8)<<28 | (loff>>6)<<30 | lg<<32 | msk<<36 | strd<<44`.
+  (def- spread-lg-small ((fscr (&i32-vec 320)) (in i64) (val i64) (pos i64) (cfg i64)
                          (tab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (let* ((msk (fxand (fxshr cfg 36) 255))
+    (let* ((top1 (fxand (fxshr cfg 16) 1023))
+           (msk (fxand (fxshr cfg 36) 255))
            (strd (fxand (fxshr cfg 44) 255))
-           (b (fxand o7 768)))
-      (if (fx> n 0)
+           (b (fxshl (fxand (fxshr cfg 28) 3) 8)))
+      (if (fx>= in 64)
         (cond
-          ((fx>= pos top1) (spread-lg-small fscr i n val (fxand (fx+ pos strd) msk) top1 o7 cfg tab))
-          ((fx= n 1)
+          ((fx>= pos top1) (spread-lg-small fscr in val (fxand (fx+ pos strd) msk) cfg tab))
+          ((fx>= in 512)
+           (let* ((p0 (fxand pos msk)) (p1 (fxand (fx+ p0 strd) msk)) (p2 (fxand (fx+ p1 strd) msk)) (p3 (fxand (fx+ p2 strd) msk))
+                  (p4 (fxand (fx+ p3 strd) msk)) (p5 (fxand (fx+ p4 strd) msk)) (p6 (fxand (fx+ p5 strd) msk)) (p7 (fxand (fx+ p6 strd) msk))
+                  (m13 (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))))
+                  (m47 (fxand (fxand (fx- p4 top1) (fx- p5 top1)) (fxand (fx- p6 top1) (fx- p7 top1)))))
+             (cond
+               ((fx< (fxand m13 m47) 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ b p3) val))
+                       ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ b p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ b p5) val))
+                       ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ b p6) val)))
+                  (spread-lg-small fscr (fx- in 512) val (fxand (fx+ p7 strd) msk) cfg (i64-vec-set t7 (fx+ b p7) val))))
+               ((fx< m13 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
+                  (spread-lg-small fscr (fx- in 256) val p4 cfg (i64-vec-set t3 (fx+ b p3) val))))
+               (t (spread-lg-small fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ b p0) val))))))
+          ((fx>= in 256)
+           (let* ((p0 (fxand pos msk)) (p1 (fxand (fx+ p0 strd) msk)) (p2 (fxand (fx+ p1 strd) msk)) (p3 (fxand (fx+ p2 strd) msk)))
+             (if (fx< (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))) 0)
+               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
+                 (spread-lg-small fscr (fx- in 256) val (fxand (fx+ p3 strd) msk) cfg (i64-vec-set t3 (fx+ b p3) val)))
+               (spread-lg-small fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ b p0) val)))))
+          ((fx< in 128)
            (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b (fxand pos msk)) val))
-                  (p1 (fxand (fx+ pos strd) msk)) (j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
+                  (p1 (fxand (fx+ pos strd) msk)) (j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
              (if (fx>= j clen) t1
                (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
                  (if (fx<= nj 0)
-                   (spread-lg-small fscr j nj val p1 top1 o7 cfg t1)
+                   (spread-lg-small fscr j val p1 cfg t1)
                    (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
                           (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                     (spread-lg-small fscr j nj vj p1 top1 o7 cfg t1)))))))
-          ((fx>= n 4)
+                     (spread-lg-small fscr (fxor j (fxshl (fxand nj 511) 6)) vj p1 cfg t1)))))))
+          ((and (fx< in 192) (fx< (fxand (fx+ pos strd) msk) top1))
            (let* ((p0 (fxand pos msk)) (p1 (fxand (fx+ p0 strd) msk))
-                  (p2 (fxand (fx+ p1 strd) msk)) (p3 (fxand (fx+ p2 strd) msk)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
-               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val))
-                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ b p2) val)))
-                 (spread-lg-small fscr i (fx- n 4) val (fxand (fx+ p3 strd) msk) top1 o7 cfg (i64-vec-set t3 (fx+ b p3) val)))
-               (spread-lg-small fscr i (fx- n 1) val p1 top1 o7 cfg (i64-vec-set tab (fx+ b p0) val)))))
-          (t (spread-lg-small fscr i (fx- n 1) val (fxand (fx+ pos strd) msk) top1 o7 cfg (i64-vec-set tab (fx+ b (fxand pos msk)) val))))
-        (let ((j (fx+ i 1)) (clen (fxand (fxshr cfg 8) 255)))
+                  ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ b p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ b p1) val))
+                  (p2 (fxand (fx+ p1 strd) msk)) (j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
+             (if (fx>= j clen) t2
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-lg-small fscr j val p2 cfg t2)
+                   (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
+                          (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
+                     (spread-lg-small fscr (fxor j (fxshl (fxand nj 511) 6)) vj p2 cfg t2)))))))
+          (t (spread-lg-small fscr (fx- in 64) val (fxand (fx+ pos strd) msk) cfg (i64-vec-set tab (fx+ b (fxand pos msk)) val))))
+        (let ((j (fx+ (fxand in 63) 1)) (clen (fxand (fxshr cfg 8) 255)))
           (if (fx>= j clen) tab
             (let ((nj (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) j) 255))))
               (if (fx<= nj 0)
-                (spread-lg-small fscr j nj val pos top1 o7 cfg tab)
+                (spread-lg-small fscr j val pos cfg tab)
                 (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
                        (vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff j) 255) 3)) 576460752303423487)))
-                  (spread-lg-small fscr j nj vj pos top1 o7 cfg tab)))))))))
+                  (spread-lg-small fscr (fxor j (fxshl (fxand nj 511) 6)) vj pos cfg tab)))))))))
 
-  ;; Builds an `lg in 5..8` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using always-free `tab[off+448..off+512)` & 4x-unrolled wbt.
+  ;; Builds an `lg in 5..8` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using always-free `tab[off+448..off+512)` & 8x-unrolled wbt.
   (def build-len-lg8-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (lg i64)
                            (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)) (max-sym (if (fx= kind 0) 36 53))
           (sz (fxshl 1 (fxand lg 15))))
       (if (or (fx< lg 5) (fx> lg 8) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt sz))
         dst
-        (let* ((top1 (fx- sz rcnt))
+        (let* ((sct (f/fse-sym-code-1280-tab))
+               (top1 (fx- sz rcnt))
                (loff (if (fx= kind 0) 0 64))
                (o7 (fxand off 768))
                (msk (fx- sz 1))
                (strd (fx+ (fx+ (fxshr sz 1) (fxshr sz 3)) 3))
-               (cfg (fxor coff (fxor (fxshl clen 8)
+               (cfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl top1 16)
                       (fxor (fxshl (fxshr o7 8) 28) (fxor (fxshl (fxshr loff 6) 30)
-                        (fxor (fxshl lg 32) (fxor (fxshl msk 36) (fxshl strd 44))))))))
-               ((t1 (!i64-vec 1280)) (prep-lg-small-disj fscr cfg 0 0 msk (fxor sz (fxshl rcnt 18)) dst)))
+                        (fxor (fxshl lg 32) (fxor (fxshl msk 36) (fxshl strd 44)))))))))
+               ((t1 (!i64-vec 1280)) (prep-lg-small-disj fscr sct cfg 0 0 msk (fxor sz (fxshl rcnt 18)) dst)))
           (if (fx< (i64-vec-ref t1 (fx+ o7 511)) 0)
             t1
             (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
-                   ((t2 (!i64-vec 1280)) (spread-lg-small fscr 0 n0 v0 0 top1 o7 cfg t1)))
-              (f/transitions-len-1280-disj t2 0 sz o7)))))))
+                   (in0 (if (fx> n0 0) (fxshl (fxand n0 511) 6) 0))
+                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at sct (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
+                   ((t2 (!i64-vec 1280)) (spread-lg-small fscr in0 v0 0 cfg t1)))
+              (trans-len-disj t2 (f/fse-wb-len-tab) 0 sz o7 448 o7)))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + bit-25..38 pre-scaled 4x wbt cursor seeder for `cb-id >= 4` (`ML`/`LL` `lg == 9`).
-  ;; Stamps `tab[cb+63]` bit 39 = 1 (`549755813888`) on bad counts (disjoint from max `c=512` bit-38 cursor carry).
-  (def- prep-lg9-hi ((fscr (&i32-vec 320)) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
+  ;; Fused 1-pass PWF validator + rare (-1) placer + bit-25..38 pre-scaled 4x wbt cursor seeder for `cb-id >= 4` (`0` calls -> `uiv2`!).
+  (def- prep-lg9-hi ((fscr (&i32-vec 320)) (sct str) (cfg i64) (i i64) (ar i64) (top i64) (szr i64)
                      (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((clen (fxand (fxshr cfg 8) 255))
            (cb (if (fx= (fxshr cfg 32) 4) 0 768)))
@@ -899,124 +983,144 @@
             ((fx= c -1)
              (let* ((o7 (fxshl (fxand (fxshr cfg 28) 3) 8))
                     (loff (fxshl (fxand (fxshr cfg 30) 3) 6))
-                    (v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
+                    (v (u64-fx (bytes-u64-at sct (fxshl (fxand (fx+ loff i) 255) 3)) 576460752303423487))
                     ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand top 511)) v))
                     (nv (fxor (f/fse-hi-clear-m (i64-vec-ref t1 k)) (fxshl (f/fse-wbt-off 512 1) 25))))
-               (prep-lg9-hi fscr cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr (i64-vec-set t1 k nv))))
+               (prep-lg9-hi fscr sct cfg (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr (i64-vec-set t1 k nv))))
             (t
              (let ((nv (fxor (f/fse-hi-clear-m (i64-vec-ref tab k)) (fxshl (f/fse-wbt-off 512 c) 25))))
-               (prep-lg9-hi fscr cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k nv)))))))))
+               (prep-lg9-hi fscr sct cfg (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k nv)))))))))
 
-  ;; Builds an `lg == 9` LL (`cb-id=5`) or ML (`cb-id=4`) FSE table using free bits `25..39` of the opposite half (`0` calls).
+  ;; Builds an `lg == 9` LL (`cb-id=5`) or ML (`cb-id=4`) FSE table using free bits `25..39` of the opposite half (`0` in-loop calls!).
   (def build-len-lg9-hi ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (cb-id i64)
                          (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)) (max-sym (if (fx= kind 0) 36 53)))
       (if (or (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt 512))
         dst
-        (let* ((top1 (fx- 512 rcnt))
+        (let* ((sct (f/fse-sym-code-1280-tab))
+               (top1 (fx- 512 rcnt))
                (loff (if (fx= kind 0) 0 64))
                (cb (fxand (if (fx= cb-id 4) 0 768) 768))
                (cfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl top1 16)
                       (fxor (fxshl (fxshr off 8) 28) (fxor (fxshl (fxshr loff 6) 30) (fxshl cb-id 32)))))))
                ((t0 (!i64-vec 1280)) (i64-vec-set dst (fx+ cb 63) (f/fse-hi-clear-m (i64-vec-ref dst (fx+ cb 63)))))
-               ((t1 (!i64-vec 1280)) (prep-lg9-hi fscr cfg 0 0 511 (fxor 512 (fxshl rcnt 18)) t0)))
+               ((t1 (!i64-vec 1280)) (prep-lg9-hi fscr sct cfg 0 0 511 (fxor 512 (fxshl rcnt 18)) t0)))
           (if (f/fse-hi-test-m (i64-vec-ref t1 (fx+ cb 63)))
             (clear-lo-hi40 (i64-vec-set t1 (fx+ cb 63) (f/fse-hi-clear-m (i64-vec-ref t1 (fx+ cb 63)))) cb 0 clen)
             (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
-                   ((t2 (!i64-vec 1280)) (spread-lg9 fscr 0 n0 v0 0 top1 off cfg t1)))
+                   (in0 (if (fx> n0 0) (fxshl (fxand n0 1023) 6) 0))
+                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at sct (fxshl (fxand loff 255) 3)) 576460752303423487) 0))
+                   ((t2 (!i64-vec 1280)) (spread-lg9 fscr in0 v0 0 cfg t1)))
               (clear-lo-hi40 (trans-ml-lg9-hi40 t2 (f/fse-wb-len-tab) 0 off cb) cb 0 clen)))))))
 
-  ;; 8x/4x/2x-unrolled PWF leaf spreader for `OF` `lg == 8` (`size = 256, mask = 255, stride = 163`) writing `code|(sym<<51)` into `tab[512..768)`.
-  (def- spread-off-lg8 ((fscr (&i32-vec 320)) (i i64) (n i64) (val i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+  ;; 6-GPR-arg (`0` TLS args!) 8x-unrolled PWF leaf spreader for `OF` `lg == 8` (`in = i | (n << 6)`).
+  (def- spread-off-lg8 ((fscr (&i32-vec 320)) (in i64) (val i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255)) (top1 (fxshr cfg 16)))
-      (if (fx> n 0)
+      (if (fx>= in 64)
         (cond
-          ((fx>= pos top1) (spread-off-lg8 fscr i n val (fxand (fx+ pos 163) 255) cfg tab))
-          ((fx= n 1)
+          ((fx>= pos top1) (spread-off-lg8 fscr in val (fxand (fx+ pos 163) 255) cfg tab))
+          ((fx>= in 512)
+           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)) (p2 (fxand (fx+ p0 70) 255)) (p3 (fxand (fx+ p0 233) 255))
+                  (p4 (fxand (fx+ p0 140) 255)) (p5 (fxand (fx+ p0 47) 255)) (p6 (fxand (fx+ p0 210) 255)) (p7 (fxand (fx+ p0 117) 255))
+                  (m13 (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))))
+                  (m47 (fxand (fxand (fx- p4 top1) (fx- p5 top1)) (fxand (fx- p6 top1) (fx- p7 top1)))))
+             (cond
+               ((fx< (fxand m13 m47) 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ 512 p3) val))
+                       ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ 512 p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ 512 p5) val))
+                       ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ 512 p6) val)))
+                  (spread-off-lg8 fscr (fx- in 512) val (fxand (fx+ p0 24) 255) cfg (i64-vec-set t7 (fx+ 512 p7) val))))
+               ((fx< m13 0)
+                (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
+                       ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)))
+                  (spread-off-lg8 fscr (fx- in 256) val p4 cfg (i64-vec-set t3 (fx+ 512 p3) val))))
+               (t (spread-off-lg8 fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ 512 p0) val))))))
+          ((fx>= in 256)
+           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)) (p2 (fxand (fx+ p0 70) 255)) (p3 (fxand (fx+ p0 233) 255)))
+             (if (fx< (fxand (fx- p1 top1) (fxand (fx- p2 top1) (fx- p3 top1))) 0)
+               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)))
+                 (spread-off-lg8 fscr (fx- in 256) val (fxand (fx+ p0 140) 255) cfg (i64-vec-set t3 (fx+ 512 p3) val)))
+               (spread-off-lg8 fscr (fx- in 64) val p1 cfg (i64-vec-set tab (fx+ 512 p0) val)))))
+          ((fx< in 128)
            (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 (fxand pos 255)) val))
-                  (p1 (fxand (fx+ pos 163) 255)) (j (fx+ i 1)))
+                  (p1 (fxand (fx+ pos 163) 255)) (j (fx+ (fxand in 63) 1)))
              (if (fx>= j clen) t1
                (let ((nj (i32-vec-ref fscr (fxand (fx+ coff j) 255))))
                  (if (fx<= nj 0)
-                   (spread-off-lg8 fscr j nj val p1 cfg t1)
+                   (spread-off-lg8 fscr j val p1 cfg t1)
                    (let ((vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 j) 255) 3)) 576460752303423487)))
-                     (spread-off-lg8 fscr j nj vj p1 cfg t1)))))))
-          ((fx>= n 8)
-           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)) (p2 (fxand (fx+ p1 163) 255)) (p3 (fxand (fx+ p2 163) 255))
-                  (p4 (fxand (fx+ p3 163) 255)) (p5 (fxand (fx+ p4 163) 255)) (p6 (fxand (fx+ p5 163) 255)) (p7 (fxand (fx+ p6 163) 255)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1) (fx< p4 top1) (fx< p5 top1) (fx< p6 top1) (fx< p7 top1))
-               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)) ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ 512 p3) val))
-                      ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ 512 p4) val)) ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ 512 p5) val))
-                      ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ 512 p6) val)))
-                 (spread-off-lg8 fscr i (fx- n 8) val (fxand (fx+ p7 163) 255) cfg (i64-vec-set t7 (fx+ 512 p7) val)))
-               (spread-off-lg8 fscr i (fx- n 1) val p1 cfg (i64-vec-set tab (fx+ 512 p0) val)))))
-          ((fx>= n 4)
+                     (spread-off-lg8 fscr (fxor j (fxshl (fxand nj 511) 6)) vj p1 cfg t1)))))))
+          ((and (fx< in 192) (fx< (fxand (fx+ pos 163) 255) top1))
            (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255))
-                  (p2 (fxand (fx+ p1 163) 255)) (p3 (fxand (fx+ p2 163) 255)))
-             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
-               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val))
-                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
-                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val)))
-                 (spread-off-lg8 fscr i (fx- n 4) val (fxand (fx+ p3 163) 255) cfg (i64-vec-set t3 (fx+ 512 p3) val)))
-               (spread-off-lg8 fscr i (fx- n 1) val p1 cfg (i64-vec-set tab (fx+ 512 p0) val)))))
-          ((fx= n 2)
-           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)))
-             (if (fx< p1 top1)
-               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val))
-                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
-                      (p2 (fxand (fx+ p1 163) 255)) (j (fx+ i 1)))
-                 (if (fx>= j clen) t2
-                   (let ((nj (i32-vec-ref fscr (fxand (fx+ coff j) 255))))
-                     (if (fx<= nj 0)
-                       (spread-off-lg8 fscr j nj val p2 cfg t2)
-                       (let ((vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 j) 255) 3)) 576460752303423487)))
-                         (spread-off-lg8 fscr j nj vj p2 cfg t2))))))
-               (spread-off-lg8 fscr i 1 val p1 cfg (i64-vec-set tab (fx+ 512 p0) val)))))
-          (t (spread-off-lg8 fscr i (fx- n 1) val (fxand (fx+ pos 163) 255) cfg (i64-vec-set tab (fx+ 512 (fxand pos 255)) val))))
-        (let ((j (fx+ i 1)))
+                  ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
+                  (p2 (fxand (fx+ p0 70) 255)) (j (fx+ (fxand in 63) 1)))
+             (if (fx>= j clen) t2
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ coff j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-off-lg8 fscr j val p2 cfg t2)
+                   (let ((vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 j) 255) 3)) 576460752303423487)))
+                     (spread-off-lg8 fscr (fxor j (fxshl (fxand nj 511) 6)) vj p2 cfg t2)))))))
+          ((fx< (fxand (fx- (fxand (fx+ pos 163) 255) top1) (fx- (fxand (fx+ pos 70) 255) top1)) 0)
+           (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255)) (p2 (fxand (fx+ p0 70) 255))
+                  ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) val)) ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) val))
+                  ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) val))
+                  (p3 (fxand (fx+ p0 233) 255)) (j (fx+ (fxand in 63) 1)))
+             (if (fx>= j clen) t3
+               (let ((nj (i32-vec-ref fscr (fxand (fx+ coff j) 255))))
+                 (if (fx<= nj 0)
+                   (spread-off-lg8 fscr j val p3 cfg t3)
+                   (let ((vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 j) 255) 3)) 576460752303423487)))
+                     (spread-off-lg8 fscr (fxor j (fxshl (fxand nj 511) 6)) vj p3 cfg t3)))))))
+          (t (spread-off-lg8 fscr (fx- in 64) val (fxand (fx+ pos 163) 255) cfg (i64-vec-set tab (fx+ 512 (fxand pos 255)) val))))
+        (let ((j (fx+ (fxand in 63) 1)))
           (if (fx>= j clen) tab
             (let ((nj (i32-vec-ref fscr (fxand (fx+ coff j) 255))))
               (if (fx<= nj 0)
-                (spread-off-lg8 fscr j nj val pos cfg tab)
+                (spread-off-lg8 fscr j val pos cfg tab)
                 (let ((vj (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 j) 255) 3)) 576460752303423487)))
-                  (spread-off-lg8 fscr j nj vj pos cfg tab)))))))))
+                  (spread-off-lg8 fscr (fxor j (fxshl (fxand nj 511) 6)) vj pos cfg tab)))))))))
 
-  ;; Zero-spill 4x-unrolled PWF leaf `OF` `lg == 8` decorator using free bits `25..38` of `ML` `tab[768..800)` (hoisted `wbt`).
+  ;; Zero-spill 8x-unrolled (`32` iters, `0` calls -> `uiv2`!) PWF leaf `OF` `lg == 8` decorator using bits `25..38` of `ML` `tab[768..800)`.
   (def- trans-off-lg8-hi ((tab (!i64-vec 1280)) (wbt str) (pos i64)) -> (!i64-vec 1280)
-    (if (fx>= pos 256) tab
-      (let ((p0 (fx+ 512 (fxand pos 252))))
+    (if (or (fx>= pos 256) (fx< (len wbt) 4096)) tab
+      (let ((p0 (fx+ 512 (fxand pos 248))))
         (trans-wbt-2x-hi tab wbt p0 768 51 31 4092 2251799813685247 t2
           (trans-wbt-2x-hi t2 wbt (fx+ p0 2) 768 51 31 4092 2251799813685247 t4
-            (trans-off-lg8-hi t4 wbt (fx+ pos 4)))))))
+            (trans-wbt-2x-hi t4 wbt (fx+ p0 4) 768 51 31 4092 2251799813685247 t6
+              (trans-wbt-2x-hi t6 wbt (fx+ p0 6) 768 51 31 4092 2251799813685247 t8
+                (trans-off-lg8-hi t8 wbt (fx+ pos 8)))))))))
 
-  ;; Zero-spill 4x-unrolled PWF leaf `OF` `lg == 8` (`off = 512, size = 256`) decorator using disjoint `tab[1216..1248)` (hoisted `wbt`).
+  ;; Zero-spill 8x-unrolled (`32` iters, `0` calls -> `uiv2`!) PWF leaf `OF` `lg == 8` decorator using disjoint `tab[1216..1248)`.
   (def- trans-off-lg8 ((tab (!i64-vec 1280)) (wbt str) (pos i64)) -> (!i64-vec 1280)
-    (if (fx>= pos 256) tab
-      (let ((p0 (fx+ 512 (fxand pos 252))))
+    (if (or (fx>= pos 256) (fx< (len wbt) 4096)) tab
+      (let ((p0 (fx+ 512 (fxand pos 248))))
         (trans-wbt-2x-disj tab wbt p0 1216 51 31 4092 2251799813685247 t2
           (trans-wbt-2x-disj t2 wbt (fx+ p0 2) 1216 51 31 4092 2251799813685247 t4
-            (trans-off-lg8 t4 wbt (fx+ pos 4)))))))
+            (trans-wbt-2x-disj t4 wbt (fx+ p0 4) 1216 51 31 4092 2251799813685247 t6
+              (trans-wbt-2x-disj t6 wbt (fx+ p0 6) 1216 51 31 4092 2251799813685247 t8
+                (trans-off-lg8 t8 wbt (fx+ pos 8)))))))))
 
-  ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table using disjoint `tab[1216..1248)` (fused prep + spread + wbt!).
+  ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table using disjoint `tab[1216..1248)` (`0` in-loop calls!).
   (def build-off-lg8-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)))
       (if (or (fx< clen 1) (fx> clen 32) (fx< rcnt 0) (fx> rcnt 256))
         dst
-        (let* ((top1 (fx- 256 rcnt))
+        (let* ((sct (f/fse-sym-code-1280-tab))
+               (top1 (fx- 256 rcnt))
                (cfg (fxor coff (fxor (fxshl clen 8) (fxshl top1 16))))
-               ((t1 (!i64-vec 1280)) (prep-off-lg8-disj fscr cfg 0 0 255 (fxor 256 (fxshl rcnt 18)) dst)))
+               ((t1 (!i64-vec 1280)) (prep-off-lg8-disj fscr sct cfg 0 0 255 (fxor 256 (fxshl rcnt 18)) dst)))
           (if (fx< (i64-vec-ref t1 1279) 0)
             t1
             (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) 1024) 576460752303423487) 0))
-                   ((t2 (!i64-vec 1280)) (spread-off-lg8 fscr 0 n0 v0 0 cfg t1)))
+                   (in0 (if (fx> n0 0) (fxshl (fxand n0 511) 6) 0))
+                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at sct 1024) 576460752303423487) 0))
+                   ((t2 (!i64-vec 1280)) (spread-off-lg8 fscr in0 v0 0 cfg t1)))
               (trans-off-lg8 t2 (f/fse-wb-off-tab) 0)))))))
 
-  ;; Fused 1-pass PWF validator + rare (-1) placer + bit-25..37 pre-scaled 4x wbt cursor seeder for `OF` `lg == 8` into `tab[768..800)`.
-  ;; Stamps `tab[799]` bit 39 = 1 (`549755813888`) on bad counts (disjoint from cursor bits `25..38`).
-  (def- prep-off-lg8-hi ((fscr (&i32-vec 320)) (coff i64) (clen i64) (i i64) (ar i64) (top i64) (szr i64)
+  ;; Fused 1-pass PWF validator + rare (-1) placer + bit-25..37 pre-scaled 4x wbt cursor seeder for `OF` `lg == 8` (`0` calls -> `uiv2`!).
+  (def- prep-off-lg8-hi ((fscr (&i32-vec 320)) (sct str) (coff i64) (clen i64) (i i64) (ar i64) (top i64) (szr i64)
                          (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx>= i clen)
       (if (fx= ar szr) tab (i64-vec-set tab 799 (f/fse-hi-stamp-m (i64-vec-ref tab 799))))
@@ -1026,28 +1130,30 @@
           ((or (fx< c -1) (fx> c 256))
            (i64-vec-set tab 799 (f/fse-hi-stamp-m (i64-vec-ref tab 799))))
           ((fx= c -1)
-           (let* ((v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 i) 255) 3)) 576460752303423487))
+           (let* ((v (u64-fx (bytes-u64-at sct (fxshl (fxand (fx+ 128 i) 255) 3)) 576460752303423487))
                   ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 (fxand top 255)) v))
                   (nv (fxor (f/fse-hi-clear-m (i64-vec-ref t1 k)) (fxshl (f/fse-wbt-off 256 1) 25))))
-             (prep-off-lg8-hi fscr coff clen (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr (i64-vec-set t1 k nv))))
+             (prep-off-lg8-hi fscr sct coff clen (fx+ i 1) (fx+ ar 262145) (fx- top 1) szr (i64-vec-set t1 k nv))))
           (t
            (let ((nv (fxor (f/fse-hi-clear-m (i64-vec-ref tab k)) (fxshl (f/fse-wbt-off 256 c) 25))))
-             (prep-off-lg8-hi fscr coff clen (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k nv))))))))
+             (prep-off-lg8-hi fscr sct coff clen (fx+ i 1) (fx+ ar c) top szr (i64-vec-set tab k nv))))))))
 
-  ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table storing cursors in free bits `25..39` of `ML` `tab[768..800)` (fused 1-pass!).
+  ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table storing cursors in free bits `25..39` of `ML` `tab[768..800)` (`0` in-loop calls!).
   (def build-off-lg8-hi ((fscr (&i32-vec 320)) (coff i64) (meta i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)))
       (if (or (fx< clen 1) (fx> clen 32) (fx< rcnt 0) (fx> rcnt 256))
         dst
-        (let* ((top1 (fx- 256 rcnt))
+        (let* ((sct (f/fse-sym-code-1280-tab))
+               (top1 (fx- 256 rcnt))
                (cfg (fxor coff (fxor (fxshl clen 8) (fxshl top1 16))))
                ((t0 (!i64-vec 1280)) (i64-vec-set dst 799 (f/fse-hi-clear-m (i64-vec-ref dst 799))))
-               ((t1 (!i64-vec 1280)) (prep-off-lg8-hi fscr coff clen 0 0 255 (fxor 256 (fxshl rcnt 18)) t0)))
+               ((t1 (!i64-vec 1280)) (prep-off-lg8-hi fscr sct coff clen 0 0 255 (fxor 256 (fxshl rcnt 18)) t0)))
           (if (f/fse-hi-test-m (i64-vec-ref t1 799))
             (clear-lo-hi40 (i64-vec-set t1 799 (f/fse-hi-clear-m (i64-vec-ref t1 799))) 768 0 clen)
             (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) 1024) 576460752303423487) 0))
-                   ((t2 (!i64-vec 1280)) (spread-off-lg8 fscr 0 n0 v0 0 cfg t1)))
+                   (in0 (if (fx> n0 0) (fxshl (fxand n0 511) 6) 0))
+                   (v0 (if (fx> n0 0) (u64-fx (bytes-u64-at sct 1024) 576460752303423487) 0))
+                   ((t2 (!i64-vec 1280)) (spread-off-lg8 fscr in0 v0 0 cfg t1)))
               (clear-lo-hi40 (trans-off-lg8-hi t2 (f/fse-wb-off-tab) 0) 768 0 clen)))))))
 
   ;; Returns an empty `Dictionary` (`dict-id = 0`) for dictionary-free workspace callers.
@@ -1221,12 +1327,17 @@
                          (dict-id i64) (content str) (cstart i64) (content-u8 (? u8-vec)) (entropy (? seq/Entropy))
                          (output-limit i64) (window-limit i64)) -> !u8-vec
     (let* ((cap (b/clamp-output output-limit))
-           (cf (if (fx= cap 67108864) 1 0))
-           (win-cap (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
-           ((d0 !u8-vec) (dctx-try-fast-1blk! dst s start send dict-id content cstart content-u8 entropy cap cf win-cap)))
-      (if (not (fx= (u8-vec-u32-at d0 (fx- (u8-vec-len d0) 8)) 99))
-        d0
-        (seq/decode-frames-into-u8! d0 0 s start send dict-id content cstart content-u8 entropy cap cf win-cap 4194304))))
+           (cf (if (fx= cap 67108864) 1 0)))
+      (cond
+        ((or (fx< start 0) (fx< send start) (fx> send (len s))) (seq/mf-stamp dst 0 22 cf))
+        ((fx= start send) (seq/mf-stamp dst 0 23 cf))
+        (t (let* ((s1 (cat s ""))
+                  (c1 (if (fx= (len content) 0) "" (cat content "")))
+                  (win-cap (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
+                  ((d0 !u8-vec) (dctx-try-fast-1blk! dst s1 start send dict-id c1 cstart content-u8 entropy cap cf win-cap)))
+             (if (not (fx= (u8-vec-u32-at d0 (fx- (u8-vec-len d0) 8)) 99))
+               d0
+               (seq/decode-frames-into-u8! d0 0 s1 start send dict-id c1 cstart content-u8 entropy cap cf win-cap 4194304)))))))
 
   ;; Decompresses `s[start..end)` with a prepared `Dictionary` directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-prepared-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
