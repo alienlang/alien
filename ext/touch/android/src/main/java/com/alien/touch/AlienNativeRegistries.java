@@ -1,10 +1,14 @@
 package com.alien.touch;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
-/** Per-instance native registries and flat-JSON / https_url validators for AM_PROFILE_UI_V1. */
+/** Per-instance native registries for AM_PROFILE_UI_V1; flat-JSON / https_url grammars run in am_android_leaf_s. */
 public final class AlienNativeRegistries {
     private AlienNativeRegistries() {}
 
@@ -54,124 +58,20 @@ public final class AlienNativeRegistries {
 
     public static final class ServiceArgs { public String title, text, url; }
 
-    private static int hexVal(int c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    }
-
-    private static boolean isUrlRestChar(int c) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
-        switch (c) {
-            case '-': case '.': case '_': case '~': case '!': case '$': case '&': case '\'':
-            case '(': case ')': case '*': case '+': case ',': case ';': case '=':
-            case ':': case '@': case '/': case '?': case '#': return true;
-            default: return false;
-        }
-    }
-
     /** Common https_url component grammar (fail-closed lowercase DNS authority >= 2 labels; rejects @, :, [, ], IP literals). */
     public static boolean isValidHttpsUrl(String url) {
-        if (url == null || !url.startsWith("https://")) return false;
+        if (url == null || url.length() > 2048 || !url.startsWith("https://")) return false;
         byte[] s = url.getBytes(StandardCharsets.UTF_8);
-        int len = s.length;
-        if (len < 11 || len > 2048) return false;
-        int split = len;
-        for (int i = 0; i < len; i++) {
-            int c = s[i] & 0xFF;
-            if (c <= 0x20 || c == 0x7F || c == '\\') return false;
-            if (split == len && i >= 8 && (c == '/' || c == '?' || c == '#')) split = i;
-        }
-        int authLen = split - 8;
-        if (authLen <= 0 || authLen > 253) return false;
-        int labels = 0, lblLen = 0, lastFirst = 0, prev = 0;
-        for (int i = 8; i < split; i++) {
-            int c = s[i] & 0xFF;
-            if (c == '.') {
-                if (lblLen == 0 || lblLen > 63 || prev == '-') return false;
-                labels++; lblLen = 0; continue;
-            }
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-            if (lblLen == 0) { if (c == '-') return false; lastFirst = c; }
-            if (++lblLen > 63) return false;
-            prev = c;
-        }
-        if (lblLen == 0 || prev == '-' || labels + 1 < 2 || lastFirst < 'a' || lastFirst > 'z') return false;
-        for (int i = split; i < len; i++) {
-            int c = s[i] & 0xFF;
-            if (c == '%') {
-                if (i + 2 >= len || hexVal(s[i + 1] & 0xFF) < 0 || hexVal(s[i + 2] & 0xFF) < 0) return false;
-                i += 2;
-            } else if (!isUrlRestChar(c)) {
-                return false;
-            }
-        }
-        return true;
+        return AlienJniBridge.leafCall(AlienJniBridge.LEAF_URL, s, s.length, null, null, 0L, 0L, 0L, 0L) == 1;
     }
 
-    private static int skipWs(String s, int i) {
-        for (int n = s.length(); i < n; i++) {
-            char c = s.charAt(i);
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
-        }
-        return i;
-    }
-
-    private static int parseHex4(String s, int i) {
-        if (i + 4 > s.length()) return -1;
-        int v = 0;
-        for (int k = 0; k < 4; k++) {
-            int h = hexVal(s.charAt(i + k));
-            if (h < 0) return -1;
-            v = (v << 4) | h;
-        }
-        return v;
-    }
-
-    private static String decodeJsonString(String s, int[] posRef) {
-        int i = posRef[0], n = s.length();
-        if (i >= n || s.charAt(i) != '"') return null;
-        i++;
-        StringBuilder sb = new StringBuilder();
-        while (i < n) {
-            char c = s.charAt(i++);
-            if (c == '"') { posRef[0] = i; return sb.toString(); }
-            if (c < 0x20 || Character.isLowSurrogate(c)) return null;
-            if (Character.isHighSurrogate(c)) {
-                if (i >= n || !Character.isLowSurrogate(s.charAt(i))) return null;
-                sb.append(c).append(s.charAt(i++));
-                continue;
-            }
-            if (c != '\\') { sb.append(c); continue; }
-            if (i >= n) return null;
-            char e = s.charAt(i++);
-            switch (e) {
-                case '"': case '\\': case '/': sb.append(e); break;
-                case 'b': sb.append('\b'); break;
-                case 'f': sb.append('\f'); break;
-                case 'n': sb.append('\n'); break;
-                case 'r': sb.append('\r'); break;
-                case 't': sb.append('\t'); break;
-                case 'u': {
-                    int u1 = parseHex4(s, i);
-                    if (u1 <= 0 || (u1 >= 0xDC00 && u1 <= 0xDFFF)) return null;
-                    i += 4;
-                    if (u1 >= 0xD800 && u1 <= 0xDBFF) {
-                        if (i + 6 > n || s.charAt(i) != '\\' || s.charAt(i + 1) != 'u') return null;
-                        int u2 = parseHex4(s, i + 2);
-                        if (u2 < 0xDC00 || u2 > 0xDFFF) return null;
-                        i += 6;
-                        sb.append((char) u1).append((char) u2);
-                    } else {
-                        sb.append((char) u1);
-                    }
-                    break;
-                }
-                default: return null;
-            }
-        }
-        return null;
+    /** Strict UTF-8 encoding of s into one fixed AM_NATIVE_EFF_BODY_MAX buffer (bytes [0, position)), or null on
+     * a lone surrogate (which the flat-JSON grammar rejects) or overflow (> 8,192 bytes, before any copy). */
+    private static ByteBuffer strictUtf8(String s) {
+        CharsetEncoder enc = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        ByteBuffer bb = ByteBuffer.allocate(AmProtocol.AM_NATIVE_EFF_BODY_MAX);
+        return (enc.encode(CharBuffer.wrap(s), bb, true).isUnderflow() && enc.flush(bb).isUnderflow()) ? bb : null;
     }
 
     /** Validate a v1 AM_EFF_NATIVE flat-JSON body (rejects lone surrogates, dup/unknown keys, over-cap lengths). */
@@ -180,44 +80,19 @@ public final class AlienNativeRegistries {
         out.title = null; out.text = null; out.url = null;
         int svc = "native.share".equals(serviceId) ? 1
             : "native.clipboard".equals(serviceId) ? 2 : "native.open_url".equals(serviceId) ? 3 : 0;
-        if (svc == 0) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-        int n = body.length(), i = skipWs(body, 0);
-        if (i >= n || body.charAt(i) != '{') return AmProtocol.AM_ERR_DISPATCH_FAILED;
-        i = skipWs(body, i + 1);
-        if (i < n && body.charAt(i) == '}') return AmProtocol.AM_ERR_DISPATCH_FAILED;
-        int seen = 0;
-        int[] posRef = new int[] { i };
-        for (;;) {
-            String key = decodeJsonString(body, posRef);
-            if (key == null) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-            i = skipWs(body, posRef[0]);
-            if (i >= n || body.charAt(i) != ':') return AmProtocol.AM_ERR_DISPATCH_FAILED;
-            posRef[0] = skipWs(body, i + 1);
-            String val = decodeJsonString(body, posRef);
-            if (val == null) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-            int vBytes = val.getBytes(StandardCharsets.UTF_8).length;
-            if (svc == 1 && "title".equals(key)) {
-                if ((seen & 1) != 0 || vBytes > 120) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-                seen |= 1; out.title = val;
-            } else if ((svc == 1 || svc == 2) && "text".equals(key)) {
-                if ((seen & 2) != 0 || vBytes > ((svc == 1) ? 1024 : 7800) || (svc == 2 && vBytes == 0)) {
-                    return AmProtocol.AM_ERR_DISPATCH_FAILED;
-                }
-                seen |= 2; out.text = val;
-            } else if ((svc == 1 || svc == 3) && "url".equals(key)) {
-                if ((seen & 4) != 0 || !isValidHttpsUrl(val)) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-                seen |= 4; out.url = val;
-            } else {
-                return AmProtocol.AM_ERR_DISPATCH_FAILED;
-            }
-            i = skipWs(body, posRef[0]);
-            if (i >= n) return AmProtocol.AM_ERR_DISPATCH_FAILED;
-            char sep = body.charAt(i);
-            if (sep == ',') { posRef[0] = skipWs(body, i + 1); continue; }
-            if (sep == '}' && skipWs(body, i + 1) == n) break;
+        /* 8,192-byte body cap: O(1) on UTF-16 length (<= UTF-8 length) before encoding, then exact on bytes. */
+        ByteBuffer src = (svc == 0 || body.length() > AmProtocol.AM_NATIVE_EFF_BODY_MAX) ? null : strictUtf8(body);
+        if (src == null) return AmProtocol.AM_ERR_DISPATCH_FAILED;
+        /* am_and_s_svc_json decodes escapes into dst (never longer than src) and reports [off, len] per field. */
+        int n = src.position();
+        byte[] dst = new byte[n];
+        long[] f = new long[6];
+        if (AlienJniBridge.leafCall(AlienJniBridge.LEAF_SVC_JSON, src.array(), n, dst, f, svc, 0L, 0L, 0L) != 0) {
             return AmProtocol.AM_ERR_DISPATCH_FAILED;
         }
-        boolean ok = (svc == 1) ? (out.text != null || out.url != null) : (svc == 2 ? out.text != null : out.url != null);
-        return ok ? AmProtocol.AM_OK : AmProtocol.AM_ERR_DISPATCH_FAILED;
+        out.title = (f[0] < 0L) ? null : new String(dst, (int) f[0], (int) f[1], StandardCharsets.UTF_8);
+        out.text = (f[2] < 0L) ? null : new String(dst, (int) f[2], (int) f[3], StandardCharsets.UTF_8);
+        out.url = (f[4] < 0L) ? null : new String(dst, (int) f[4], (int) f[5], StandardCharsets.UTF_8);
+        return AmProtocol.AM_OK;
     }
 }

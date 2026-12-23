@@ -1851,6 +1851,7 @@
                        (sh/path-join jcore "AlienImageLruCache.java")
                        (sh/path-join jcore "AlienImageUriValidator.java")
                        (sh/path-join jcore "AlienInsetsTracker.java")
+                       (sh/path-join jcore "AlienJniBridge.java")
                        (sh/path-join jcore "AlienNavTransition.java")
                        (sh/path-join jcore "AlienViewBackend.java")
                        (sh/path-join jcore "AmProtocol.java")
@@ -1861,6 +1862,7 @@
       (progn (print-err (cat "[FAIL] javac Wave3Loader:\n" (at r-lc 1) (at r-lc 2))) -1)
       (let ((r-lr (sh/exec-cmd
                     (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so)
+                          (cat "-Djava.library.path=" (sh/dirname so))
                           "-cp" lcls "com.alien.touch.sdk.AndroidWave3ImageLoaderTest") "")))
         (if (fx= (at r-lr 0) 0)
           (progn (print (s/trim (at r-lr 1))) 0)
@@ -1893,19 +1895,37 @@
        (let ((jh (find-java-home javac)))
          (if (null jh)
            (progn (print "[SKIP] test_android_sdk_leaf_s (live JVM): jni.h not found") 1)
-           (let* ((so (sh/path-join wd "libalien_touch_sdk_leaf.so"))
+           (let* ((jni-dir (sh/path-join wd "jni"))
+                  (_ (sh/mkdir-p jni-dir))
+                  ;; Named like the production DSO so AlienJniBridge.ensureLoaded() finds it on java.library.path.
+                  (so (sh/path-join jni-dir "libalien_touch_jni.so"))
                   (sdk-dir (sh/path-join root "ext/touch/android/sdk"))
                   (jni-c (sh/path-join wd "am_sdk_jni.c"))
-                  (r-gen (sh/exec-cmd
-                           (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                 (sh/path-join sdk-dir "gen_sdk_jni.aln") jni-c) ""))
+                  (and-obj (sh/path-join wd "am_android_leaf_s_host.o"))
+                  (r-and (sh/exec-cmd
+                           (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target"
+                                 (host-linux-target) "-O2" "--verify-ir" "--file"
+                                 (sh/path-join root "ext/touch/android/am_android_leaf_s.aln") "--out-obj" and-obj) ""))
+                  (and-c (sh/path-join wd "am_android_leaf_jni.c"))
+                  (r-andc (if (fx= (at r-and 0) 0)
+                            (sh/exec-cmd
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") and-c) "")
+                            r-and))
+                  (r-gen (if (fx= (at r-andc 0) 0)
+                           (sh/exec-cmd
+                             (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                   (sh/path-join sdk-dir "gen_sdk_jni.aln") jni-c) "")
+                           r-andc))
                   (r-gen (if (fx= (at r-gen 0) 0) (count-jni-crossings jni-c) r-gen))
                   (r-so (if (fx= (at r-gen 0) 0)
                           (sh/exec-cmd
                             (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                   "-fvisibility=hidden" "-fPIC" "-shared"
                                   (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
-                                  (cat "-I" wd) jni-c host-obj "-o" so) "")
+                                  (cat "-I" wd) (cat "-I" (sh/path-join root "ext/touch/core"))
+                                  jni-c host-obj and-c and-obj
+                                  "-o" so) "")
                           r-gen)))
              (if (not (fx= (at r-so 0) 0))
                (progn (print-err (cat "[FAIL] JNI .so compile:\n" (at r-so 1) (at r-so 2))) -1)

@@ -1,0 +1,1100 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_android_leaf_s.aln -- 4-target ELF64 symbol audit (0 UND, every leaf GLOBAL+HIDDEN),
+;;; AArch64 x18/x28 disassembly check, --emit-header parity with the prototypes inside the generated JNI wrapper
+;;; C (gen_android_leaf_jni.aln), jni.h + off-NDK shim compiles of that C, shared-object visibility, an
+;;; O2 + ASan/UBSan + Valgrind unit/fuzz suite (incl. NULL-slice / negative-length C-ABI rejects) for
+;;; `ext/touch/android/am_android_leaf_s.aln`, fresh-JVM -Xcheck:jni (plain + ASan/UBSan) lazy-bind,
+;;; mismatched-array-class and AMBP allocation probes, and a prebuilt-only CMake configure.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for the Android host leaf module.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/touch/android/am_android_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Count `(def am_and_s_` leaf definitions in the module source text.
+(def- count-leaf-defs ((text str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find text "(def am_and_s_" pos)))
+    (if (< i 0) acc (count-leaf-defs text (+ i 1) (+ acc 1)))))
+
+;; Audit `readelf -sW` lines: 0 named UND symbols and every am_and_s_* symbol GLOBAL + HIDDEN; returns leaf count or -1.
+(def- audit-sym-lines ((ls (list str)) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let* ((ln (car ls))
+           (toks (s/split-ws ln))
+           (nm (if (>= (len toks) 8) (at toks 7) "")))
+      (cond
+        ((and (s/contains ln " UND ") (not (equal nm ""))) -1)
+        ((s/starts-with nm "am_and_s_")
+         (if (and (s/contains ln " GLOBAL ") (s/contains ln " HIDDEN ")) (audit-sym-lines (cdr ls) (+ acc 1)) -1))
+        (t (audit-sym-lines (cdr ls) acc))))))
+
+;; Compile every `(tgt extra)` spec with --verify-ir and audit its symbol table; returns -1 on failure, else 0.
+(def- run-targets ((alien str) (src str) (wd str) (re str) (want i64) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    0
+    (let* ((sp (car xs))
+           (tgt (at sp 0))
+           (obj (sh/path-join wd (cat "am_android_leaf_s_" tgt ".o")))
+           (rc (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                                    (append (at sp 1) (list "--file" src "--out-obj" obj))) ""))
+           (rs (if (= (at rc 0) 0) (sh/exec-cmd (list re "-sW" obj) "") (list 1 "" (at rc 2))))
+           (n (if (= (at rs 0) 0) (audit-sym-lines (s/split-lines (at rs 1)) 0) -1)))
+      (if (= n want)
+        (progn
+          (print (cat "[OK] test_android_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, "
+                      (str n) " hidden)"))
+          (run-targets alien src wd re want (cdr xs)))
+        (progn
+          (print-err (cat "[FAIL] test_android_leaf_s target " tgt ": leaves=" (str n) " want=" (str want) "\n"
+                          (at rc 2) (at rs 2)))
+          -1)))))
+
+;; Collapse runs of whitespace to single spaces and drop the hidden-visibility macro.
+(def- norm-proto ((p str)) -> str
+  (s/join-nonempty (s/split-ws (s/replace-all p "AM_AND_LEAF_HIDDEN " "")) " "))
+
+;; Collect every `AM_AND_LEAF_HIDDEN ... ;` prototype from the generated wrapper C lines.
+(def- header-protos ((ls (list str)) (cur str) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((ln (car ls))
+           (in (or (not (equal cur "")) (s/starts-with ln "AM_AND_LEAF_HIDDEN int64_t")))
+           (nxt (if in (cat cur " " ln) "")))
+      (cond
+        ((not in) (header-protos (cdr ls) "" acc))
+        ((s/ends-with (s/trim ln) ";") (header-protos (cdr ls) "" (cons (norm-proto nxt) acc)))
+        (t (header-protos (cdr ls) nxt acc))))))
+
+;; First prototype of ps absent from normalized header text em, or nil when all are present.
+(def- first-missing ((em str) (ps (list str))) -> (list str)
+  (cond
+    ((null ps) nil)
+    ((not (s/contains em (car ps))) ps)
+    (t (first-missing em (cdr ps)))))
+
+;; 0 iff every wrapper prototype appears verbatim (whitespace-normalized) in the --emit-header output.
+(def- check-header-parity ((priv str) (emitted str)) -> i64 (!io !fs-ro)
+  (let* ((ps (header-protos (s/split-lines (read-file priv)) "" nil))
+         (em (norm-proto (s/replace-all (read-file emitted) "\n" " ")))
+         (missing (first-missing em ps)))
+    (cond
+      ((< (len ps) 3) (progn (print-err "[FAIL] test_android_leaf_s: wrapper C has < 3 prototypes") -1))
+      ((null missing)
+       (progn (print (cat "[OK] test_android_leaf_s (--emit-header parity: " (str (len ps)) " protos)")) 0))
+      (t (progn (print-err (cat "[FAIL] test_android_leaf_s header drift: " (car missing))) -1)))))
+
+;; op 8 (AMBP header gate) must copy only the header via GetByteArrayRegion into a stack buffer and dispatch before
+;; any leaf_pin, so it never pins (or lets JNI copy) the whole packet; returns 0 ok, -1 on failure.
+(def- check-op8-region ((jc str)) -> i64 (!io !fs-ro)
+  (let* ((c (read-file jc))
+         (i (string-find c "static jlong leaf_ambp_hdr(" 0))
+         (j (if (< i 0) -1 (string-find c "\n}\n" i)))
+         (body (if (< j 0) "" (sub c i j)))
+         (d (string-find c "if (op == 8) return leaf_ambp_hdr(" 0))
+         (pin (string-find c "if (!leaf_pin(env, a, aoff, alen, ea, &pa))" 0)))
+    (if (and (null (missing-needles body (list "jbyte hdr[AM_AMBP_HDR_SIZE]" "GetByteArrayRegion"
+                                               "SetLongArrayRegion")))
+             (not (s/contains body "GetPrimitiveArrayCritical")) (not (s/contains body "leaf_pin"))
+             (> d 0) (> pin d))
+      (progn (print "[OK] test_android_leaf_s (op 8 AMBP header: GetByteArrayRegion, 0 GetPrimitiveArrayCritical)") 0)
+      (progn (print-err "[FAIL] test_android_leaf_s: op 8 must copy only the header (GetByteArrayRegion)") -1))))
+
+;; nativeLeafAmev must check the mode, the 65,535-byte payload cap and the destination size before its first array
+;; transfer and move bytes only via Get/SetByteArrayRegion (0 GetPrimitiveArrayCritical); returns 0 ok, -1 failure.
+(def- check-amev-region ((jc str)) -> i64 (!io !fs-ro)
+  (let* ((c (read-file jc))
+         (i (string-find c "AM_LEAF_FN(jint, nativeLeafAmev)(" 0))
+         (j (if (< i 0) -1 (string-find c "\n}\n" i)))
+         (body (if (< j 0) "" (sub c i j)))
+         (cap (string-find body "sl > 65535) return -1;" 0))
+         (dst (string-find body "if (dl < need) return -need;" 0))
+         (get (string-find body "GetByteArrayRegion" 0)))
+    (if (and (> cap 0) (> dst cap) (> get dst) (s/contains body "SetByteArrayRegion")
+             (not (s/contains body "GetPrimitiveArrayCritical")) (not (s/contains body "leaf_pin")))
+      (progn (print "[OK] test_android_leaf_s (AMEV: cap + destination checks before transfer, 0 critical regions)") 0)
+      (progn (print-err "[FAIL] test_android_leaf_s: AMEV must bounds-check before Get/SetByteArrayRegion") -1))))
+
+;; Compile the generated JNI wrapper C with -Wall -Wextra -Werror against real jni.h (when a JDK is found) and the
+;; off-NDK shim; returns 0 ok, 1 when no C compiler is available, -1 on failure.
+(def- check-wrapper-compiles ((root str) (wd str) (jc str)) -> i64 (!io !exec !fs-ro)
+  (let* ((cc (or (find-tool "clang") (find-tool "gcc")))
+         (jh (java-home))
+         (base (list "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-c"
+                     (cat "-I" (sh/path-join root "ext/touch/core"))))
+         (shim (if (null cc) nil
+                 (sh/exec-cmd (append (cons cc base) (list "-DALIEN_TOUCH_ANDROID_SHIM" jc "-o"
+                                                           (sh/path-join wd "jni_shim.o"))) "")))
+         (real (if (or (null cc) (equal jh "")) nil
+                 (sh/exec-cmd (append (cons cc base)
+                                      (list (cat "-I" jh "/include") (cat "-I" jh "/include/linux") jc "-o"
+                                            (sh/path-join wd "jni_real.o"))) ""))))
+    (cond
+      ((null cc) (progn (print "[SKIP] test_android_leaf_s (wrapper compile): no C compiler found") 1))
+      ((not (= (at shim 0) 0)) (progn (print-err (cat "[FAIL] wrapper shim compile:\n" (at shim 2))) -1))
+      ((null real) (progn (print "[SKIP] test_android_leaf_s (wrapper jni.h compile): no JDK jni.h found") 1))
+      ((not (= (at real 0) 0)) (progn (print-err (cat "[FAIL] wrapper jni.h compile:\n" (at real 2))) -1))
+      (t (progn (print "[OK] test_android_leaf_s (generated JNI wrappers: jni.h + off-NDK shim, -Werror)") 0)))))
+
+;; Plain `objdump` when its BFD build lists an aarch64 target, else nil.
+(def- find-gnu-a64-objdump () -> (? str) !exec
+  (let ((od (find-tool "objdump")))
+    (if (null od)
+      nil
+      (let ((ir (sh/exec-cmd (list od "--info") "")))
+        (if (and (= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil)))))
+
+;; Audit AArch64 disassembly for 0 x18/x28 register tokens; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64 ((wd str)) -> i64 (!io !exec)
+  (let ((od (or (find-tool "llvm-objdump") (find-tool "aarch64-linux-gnu-objdump") (find-gnu-a64-objdump))))
+    (if (null od)
+      (progn (print "[SKIP] test_android_leaf_s (AArch64 disasm): no AArch64-capable objdump found") 1)
+      (let* ((r (sh/exec-cmd (list od "-d" (sh/path-join wd "am_android_leaf_s_aarch64-linux.o")) ""))
+             (txt (at r 1))
+             (bad (or (s/contains txt " x18") (s/contains txt ",x18") (s/contains txt " w18")
+                      (s/contains txt " x28") (s/contains txt ",x28") (s/contains txt " w28"))))
+        (if (and (= (at r 0) 0) (not bad))
+          (progn (print "[OK] test_android_leaf_s (AArch64 disasm: 0 x18/x28)") 0)
+          (progn (print-err "[FAIL] test_android_leaf_s: AArch64 disassembly touches x18/x28") -1))))))
+
+;; Unit C source part 1: harness macros, scalar geometry/prop/gesture math, strict UTF-8 and AMEV layout.
+(def- unit-c-part1 () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"am_android_leaf_s.h\"\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } "
+    "while (0)\n"
+    "static int64_t S(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d) { return am_and_s_scalar(op, a, b, c, d, "
+    "0, 0, 0); }\n"
+    "static int64_t C(int op, const void *a, int64_t an, void *b, int64_t bn, void *c, int64_t cn,\n"
+    "                 int64_t s0, int64_t s1, int64_t s2, int64_t s3) {\n"
+    "  return am_and_s_call(op, (const uint8_t *)a, an, (uint8_t *)b, bn, (uint8_t *)c, cn, s0, s1, s2, s3, 0, 0);\n}\n"
+    "static void w16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }\n"
+    "static void w32(uint8_t *p, uint32_t v) { w16(p, v & 0xFFFF); w16(p + 2, v >> 16); }\n"
+    "static void w64(uint8_t *p, uint64_t v) { w32(p, (uint32_t)v); w32(p + 4, (uint32_t)(v >> 32)); }\n"
+    "static uint32_t r32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | "
+    "((uint32_t)p[3] << 24); }\n"
+    "static int test_scalar(void) {\n"
+    "  CHK(S(0, 3, 16, 0, 0) == 1 && S(0, 3, 15, 0, 0) == 0 && S(0, 22, 7, 0, 0) == 1 && S(0, 22, 8, 0, 0) == 0, 1);\n"
+    "  CHK(S(0, 22, -1, 0, 0) == 0 && S(0, 26, -5760, 0, 0) == 1 && S(0, 99, 0, 0, 0) == 0 && S(0, 1, -1, 0, 0) == 1, "
+    "2);\n"
+    "  CHK(S(1, 3, 0, 0, 0) == 224 && S(1, 23, 0, 0, 0) == 256 && S(1, 50, 0, 0, 0) == 0, 3);\n"
+    "  CHK(S(2, INT64_MAX, 1, 0, 0) == INT64_MAX && S(2, INT64_MIN, -1, 0, 0) == INT64_MIN, 4);\n"
+    "  CHK(S(3, INT64_MIN, 1, 0, 0) == INT64_MIN && S(3, 5, 7, 0, 0) == -2, 5);\n"
+    "  CHK(S(4, 16, 0, 0, 0) == 33554432 && S(4, 0, 0, 0, 0) == 0 && S(5, 16, 16, 0, 0) == 256, 6);\n"
+    "  CHK(S(5, 128, 65536, 0, 0) == 64 && S(5, 16, 0, 0, 0) == 0, 7);\n"
+    "  CHK(S(6, 50000000, 1000, 100000000, 128) == 45806196 && S(6, 0, 1000, 5000, 128) == 0, 8);\n"
+    "  CHK(am_and_s_scalar(7, 0, 1000, 500, 0, 8388608, 0, 1000) == 1, 9);\n"
+    "  CHK(am_and_s_scalar(7, 600, 1000, 500, 0, 8388608, 0, 1000) == 0, 10);\n"
+    "  CHK(S(8, 160, 0, 0, 5) == (480 | ((int64_t)200 << 32)) && S(8, 160, 200, 2, 5) == (200 | ((int64_t)400 << 32)), "
+    "11);\n"
+    "  CHK(S(9, -1000, 10, 0, 0) == 1 && S(9, 1000, 10, 0, 0) == 2 && S(9, 10, -1000, 0, 0) == 3 && S(9, 0, 0, 0, 0) "
+    "== 4, 12);\n"
+    "  CHK(S(10, 1000, 0, 2, 100) == 1 && S(10, 1000, 0, 1, 100) == 0 && S(10, 700, 0, 2, 100) == 0, 13);\n"
+    "  CHK(S(10, 1000, 600, 2, 100) == 0 && S(11, 1024, 0, 0, 0) == 1 && S(11, 1023, 0, 0, 0) == 0, 14);\n"
+    "  CHK(S(12, 2, 0, 12, 0) == 1 && S(12, 1, 0, 12, 0) == 0 && S(12, 0, 1, 17, 0) == 1 && S(12, 0, 1, 18, 0) == 0, "
+    "15);\n"
+    "  CHK(S(12, 1, 2, 107, 0) == 1 && S(12, 1, 2, 108, 0) == 0 && S(12, 2, 1, 32, 0) == 1 && S(12, 3, 0, 0, 0) == 0, "
+    "16);\n"
+    "  CHK(S(12, 0, 2, 100, 0) == 1 && S(12, 0, 3, 100, 0) == 0 && S(12, 0, -1, 100, 0) == 0, 16);\n"
+    "  CHK(S(13, 100, 32, 0, 0) == 800 && S(13, 800, 32, 1, 0) == 100 && S(13, -7, 32, 0, 0) == -56, 18);\n"
+    "  CHK(S(13, 1, 48, 0, 0) == 5 && S(13, -1, 48, 0, 0) == -5 && S(13, 24, 128, 1, 0) == 12, 18);\n"
+    "  CHK(S(13, 100, 15, 0, 0) == ((INT64_C(1) << 40) | 1) && S(13, 500000000, 16, 0, 0) == ((INT64_C(1) << 40) | 3), "
+    "18);\n"
+    "  CHK(S(13, INT64_MAX / 128, 16, 0, 0) == ((INT64_C(1) << 40) | 2), 18);\n"
+    "  CHK(S(13, 536870912, 16, 1, 0) == ((INT64_C(1) << 40) | 2) && S(13, 536870911, 128, 1, 0) == 268435456, 18);\n"
+    "  CHK(am_and_s_scalar(14, 0, 900, 1080, 1280, 1080, 1280, 0) == 380, 19);\n"
+    "  CHK(am_and_s_scalar(14, 40, 900, 1040, 1280, 1080, 1280, 0) == 0, 19);\n"
+    "  CHK(am_and_s_scalar(14, -1, 900, 1080, 1280, 1080, 1280, 0) == -2, 19);\n"
+    "  CHK(am_and_s_scalar(14, 0, 0, 0, 380, 1080, 1280, 1) == 380 && am_and_s_scalar(14, 0, 5, 0, 380, 1080, 1280, 1) "
+    "== 0, 19);\n"
+    "  CHK(am_and_s_scalar(14, 0, 0, 0, 1281, 1080, 1280, 1) == -3 && am_and_s_scalar(14, 0, 0, 0, 0, 0, 1280, 1) == "
+    "-1, 19);\n"
+    "  CHK(S(99, 0, 0, 0, 0) == 0, 17);\n"
+    "  return 0;\n}\n"
+    "static int test_utf8_amev(void) {\n"
+    "  CHK(C(0, \"\\xF0\\x9F\\x91\\xBD\", 4, NULL, 0, NULL, 0, 0, 0, 0, 0) == 1 && C(0, \"\\xC0\\x80\", 2, NULL, 0, "
+    "NULL, 0, 0, 0, 0, 0) == 0, 20);\n"
+    "  CHK(C(0, \"\\xED\\xA0\\x80\", 3, NULL, 0, NULL, 0, 0, 0, 0, 0) == 0 && C(0, \"\\xF4\\x90\\x80\\x80\", 4, NULL, "
+    "0, NULL, 0, 0, 0, 0, 0) == 0, 21);\n"
+    "  CHK(C(0, \"\\xE2\\x82\", 2, NULL, 0, NULL, 0, 0, 0, 0, 0) == 0 && C(0, \"abc\", 3, NULL, 0, NULL, 0, 0, 0, 0, "
+    "0) == 1, 22);\n"
+    "  CHK(C(0, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == 1 && C(99, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, "
+    "23);\n"
+    "  int64_t f[13] = {9, 8, 0x10001, 2, 77, 66, 1234, -5, -1, 2, 3, 4, 55}; uint8_t d[128];\n"
+    "  CHK(am_and_s_amev(d, 80, (const uint8_t *)\"hi\", 2, (const uint8_t *)f, sizeof(f), 1) == 66, 24);\n"
+    "  CHK(memcmp(d, \"AMEV\", 4) == 0 && d[4] == 1 && d[6] == 1 && d[7] == 0 && r32(d + 8) == 9 && r32(d + 16) == 1, "
+    "25);\n"
+    "  CHK(d[20] == 2 && d[22] == 2 && r32(d + 24) == 77 && r32(d + 28) == 66 && r32(d + 32) == 1234, 26);\n"
+    "  CHK(r32(d + 36) == 0xFFFFFFFBu && r32(d + 40) == 0xFFFFFFFFu && r32(d + 44) == 0xFFFFFFFFu && r32(d + 60) == "
+    "55, 27);\n"
+    "  CHK(d[64] == 'h' && d[65] == 'i', 28);\n"
+    "  CHK(am_and_s_amev(d, 60, (const uint8_t *)\"hi\", 2, (const uint8_t *)f, sizeof(f), 1) == -66, 29);\n"
+    "  uint8_t *big = (uint8_t *)calloc(1, 65536); CHK(big != NULL, 30);\n"
+    "  CHK(am_and_s_amev(d, 128, big, 65536, (const uint8_t *)f, sizeof(f), 1) == -1, 31); free(big);\n"
+    "  int64_t g[13] = {3, 4, 0, 999, 32, 100, 200, 10, 20, 30, 40, 50, 6};\n"
+    "  CHK(am_and_s_amev(d, 128, NULL, 0, (const uint8_t *)g, sizeof(g), 2) == 108, 32);\n"
+    "  CHK(r32(d + 16) == 2 && d[20] == 1 && r32(d + 36) == 32 && r32(d + 44) == 100 && r32(d + 56) == 20 && r32(d + "
+    "60) == 6, 33);\n"
+    "  CHK(d[64] == 13 && r32(d + 80) == 0 && r32(d + 88) == 30 && r32(d + 92) == 40 && r32(d + 96) == 50 && r32(d + "
+    "104) == 6, 34);\n"
+    "  CHK(am_and_s_amev(d, 19, NULL, 0, (const uint8_t *)g, sizeof(g), 0) == -20 && am_and_s_amev(d, 20, NULL, 0, "
+    "(const uint8_t *)g, sizeof(g), 0) == 20, 35);\n"
+    "  CHK(am_and_s_amev(d, 128, NULL, 0, (const uint8_t *)g, 96, 0) == -1 && am_and_s_amev(d, 128, NULL, 0, (const "
+    "uint8_t *)g, sizeof(g), 3) == -1, 36);\n"
+    "  return 0;\n}\n"))
+
+;; Unit C source part 2: AMEF scan, AMBP header/op tape, gesture classifier and AMMQ pre-pass.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_amef_ambp(void) {\n"
+    "  uint8_t p[40]; memset(p, 0, sizeof(p)); memcpy(p, \"AMEF\", 4); w16(p + 4, 1); w32(p + 8, 7); w32(p + 12, 2);\n"
+    "  w32(p + 16, 5); p[20] = 2; w16(p + 22, 3); memcpy(p + 24, \"abc\", 3); w32(p + 27, 6); p[31] = 4; int64_t "
+    "o[5];\n"
+    "  CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == 2 && o[0] == 7 && o[1] == 5 && o[3] == 6, 40);\n"
+    "  CHK(o[2] == (2 | (24 << 8) | ((int64_t)3 << 40)) && o[4] == (4 | (35 << 8)), 41);\n"
+    "  CHK(C(1, p, 36, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -9 && C(1, p, 35, o, 24, NULL, 0, 0, 0, 0, 0) == -5, "
+    "42);\n"
+    "  p[21] = 1; CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -7, 43); p[21] = 0;\n"
+    "  p[24] = 0xC0; p[25] = 0x80; CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -8, 44); p[24] = 'a'; p[25] = "
+    "'b';\n"
+    "  w32(p + 12, 300); CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -4, 45); w32(p + 12, 2);\n"
+    "  p[0] = 'X'; CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -2 && C(1, p, 15, o, sizeof(o), NULL, 0, 0, "
+    "0, 0, 0) == -1, 46);\n"
+    "  uint8_t b[160]; memset(b, 0, sizeof(b)); memcpy(b, \"AMBP\", 4); w16(b + 4, 1); w16(b + 6, 1); w32(b + 8, 1); "
+    "w32(b + 12, 1); w32(b + 16, 4);\n"
+    "  uint8_t *q = b + 20; q[0] = 1; w32(q + 1, 1); q[5] = 1; q += 6; q[0] = 2; w32(q + 1, 1); q += 5;\n"
+    "  q[0] = 12; w32(q + 1, 1); w32(q + 13, 100); w32(q + 17, 200); q += 21; q[0] = 8; w32(q + 1, 1); w16(q + 5, 3); "
+    "w32(q + 7, 224); q += 11;\n"
+    "  int64_t t[64]; int64_t n = (int64_t)(q - b);\n"
+    "  CHK(n == 63 && C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == 4, 47);\n"
+    "  CHK(C(8, b, n, t, 32, NULL, 0, 16, 0, 0, n) == 4 && t[3] == 4 && C(8, b, n, t, 24, NULL, 0, 16, 0, 0, n) == -9, "
+    "47);\n"
+    "  CHK(C(8, b, n, t, 32, NULL, 0, 15, 0, 0, n) == -1 && C(8, b, n, NULL, 0, NULL, 0, 16, 0, 0, n) == -9, 47);\n"
+    "  /* op 8 sees only the 20-byte header (JNI GetByteArrayRegion) and checks the exact packet length s3. */\n"
+    "  CHK(C(8, b, 20, t, 32, NULL, 0, 16, 0, 0, n) == 4 && C(8, b, 20, t, 32, NULL, 0, 16, 0, 0, 28) == 4, 47);\n"
+    "  CHK(C(8, b, 20, t, 32, NULL, 0, 16, 0, 0, 27) == -6 && C(8, b, 20, t, 32, NULL, 0, 16, 0, 0, 19) == -2, 47);\n"
+    "  CHK(C(8, b, 21, t, 32, NULL, 0, 16, 0, 0, 20) == -2 && C(8, b, 19, t, 32, NULL, 0, 16, 0, 0, n) == -2, 47);\n"
+    "  CHK(C(8, b, 20, t, 32, NULL, 0, 16, 0, 0, 4194305) == -2 && C(8, b, n, t, 32, NULL, 0, 16, 0, 0, 0) == -2, "
+    "47);\n"
+    "  CHK(t[0] == 1 && t[1] == 1 && t[2] == 1 && t[3] == 4 && t[4] == (1 | (1 << 8) | ((int64_t)1 << 32)) && t[5] == "
+    "(2 | ((int64_t)1 << 32)), 48);\n"
+    "  CHK(t[6] == (12 | ((int64_t)1 << 32)) && t[7] == 0 && t[8] == (100 | ((int64_t)200 << 32)) && t[9] == (8 | (3 "
+    "<< 8) | ((int64_t)1 << 32)) && t[10] == 224, 49);\n"
+    "  CHK(C(2, b, n + 1, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(25 | (4 << 8)) && C(2, b, n, t, 40, NULL, 0, 0, 16, "
+    "0, 0) == -26, 50);\n"
+    "  CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 15, 0, 0) == -1 && C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 1, 0) == "
+    "-7, 51);\n"
+    "  w32(q - 4, 5); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(16 | (3 << 8)), 52); w32(q - 4, 224);\n"
+    "  w16(b + 6, 0); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -8 && C(2, b, n, t, sizeof(t), NULL, 0, 0, "
+    "16, 1, 5) == -8, 53);\n"
+    "  w32(b + 12, 2); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 1, 1) == 4, 54); w16(b + 6, 1); w32(b + 12, 1);\n"
+    "  b[20] = 0x20; CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -11, 55); b[20] = 1; b[25] = 12;\n"
+    "  CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -12, 56); b[25] = 1;\n"
+    "  memset(b + 20, 0, 140); w32(b + 16, 2); q = b + 20; q[0] = 1; w32(q + 1, 2); q[5] = 9; q += 6; q[0] = 13; w32(q "
+    "+ 1, 2); w32(q + 5, 7);\n"
+    "  w32(q + 9, 100); w32(q + 17, 10); w32(q + 21, 64); w64(q + 25, 6400); w32(q + 49, 3); w32(q + 53, 4); q += 57; "
+    "n = (int64_t)(q - b);\n"
+    "  CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == 2 && t[5] == (13 | ((int64_t)2 << 32)) && t[6] == (7 | "
+    "((int64_t)100 << 32)), 57);\n"
+    "  CHK(t[7] == ((int64_t)10 << 32) && t[8] == 64 && t[9] == 6400 && t[12] == (3 | ((int64_t)4 << 32)) && t[13] == "
+    "0, 58);\n"
+    "  w64(b + 20 + 6 + 25, 6401); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(22 | (1 << 8)), 59);\n"
+    "  return 0;\n}\n"
+    "static int test_gesture_ammq(void) {\n"
+    "  int64_t s[8] = {0, 0, 1000, 1, 2000, 0, 1100, 1 | ((int64_t)1 << 32)}, o[6];\n"
+    "  CHK(C(3, s, sizeof(s), o, sizeof(o), NULL, 0, 0, 9, 0, 0) == 1 && o[0] == 1 && o[1] == 9 && o[2] == 2 && o[3] "
+    "== 2000 && o[5] == 100, 60);\n"
+    "  CHK(C(3, s, sizeof(s), o, sizeof(o), NULL, 0, 0, 9, 0, 2) == 3 && o[0] == 3 && o[5] == 0, 61);\n"
+    "  int64_t lp[8] = {0, 0, 0, 1, 10, 10, 600, 1 | ((int64_t)1 << 32)};\n"
+    "  CHK(C(3, lp, sizeof(lp), o, sizeof(o), NULL, 0, 5, 0, 0, 0) == 0 && o[1] == 5 && o[5] == 600, 62);\n"
+    "  int64_t rf[8] = {0, 0, 0, 1, 0, 2000, 300, 1 | ((int64_t)1 << 32)};\n"
+    "  CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, 0, 0, 3, 0) == 2 && o[1] == 3 && o[3] == 2000, 63);\n"
+    "  CHK(am_and_s_call(3, (const uint8_t *)rf, sizeof(rf), (uint8_t *)o, sizeof(o), NULL, 0, 0, 0, 3, 0, 0, 1) == 3, "
+    "64);\n"
+    "  rf[7] |= (int64_t)1 << 33; CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, 0, 0, 3, 0) == 3, 65);\n"
+    "  rf[7] = 2 | ((int64_t)1 << 32); CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, 0, 0, 3, 0) == 3 && C(3, rf, "
+    "sizeof(rf), o, 40, NULL, 0, 0, 0, 3, 0) == -1, 66);\n"
+    "  uint8_t m[46]; memset(m, 0, sizeof(m)); memcpy(m, \"AMMQ\", 4); w16(m + 4, 1); w16(m + 6, 2); w64(m + 8, "
+    "0x1122334455667788ull);\n"
+    "  w32(m + 16, 5); w32(m + 20, 1); w32(m + 24, 9); w16(m + 28, 1); w16(m + 30, 400); w32(m + 32, 224); w32(m + 36, "
+    "1000);\n"
+    "  w16(m + 40, 3); w16(m + 42, 2); m[44] = 'h'; m[45] = 'i'; uint8_t r[40]; int64_t rec[3];\n"
+    "  CHK(C(4, m, 46, r, sizeof(r), rec, sizeof(rec), 0x1122334455667788ll, 2, 5, 5) == 1, 67);\n"
+    "  CHK(r32(r) == 0x524D4D41u && r[6] == 2 && r32(r + 8) == 0x55667788u && r32(r + 16) == 5 && r32(r + 20) == 1 && "
+    "r32(r + 24) == 9, 68);\n"
+    "  CHK(rec[0] == (9 | ((int64_t)44 << 32)) && rec[1] == (1 | (400 << 16) | ((int64_t)3 << 32) | ((int64_t)2 << "
+    "48)) && rec[2] == (224 | ((int64_t)1000 << 32)), 69);\n"
+    "  CHK(C(4, m, 46, r, sizeof(r), rec, sizeof(rec), 0x1122334455667788ll, 2, 6, 5) == -5 && C(4, m, 46, r, "
+    "sizeof(r), rec, sizeof(rec), 0x1122334455667788ll, 2, 5, 6) == -5, 70);\n"
+    "  CHK(C(4, m, 46, r, sizeof(r), rec, sizeof(rec), 1, 2, 5, 5) == -4 && C(4, m, 45, r, sizeof(r), rec, "
+    "sizeof(rec), 0x1122334455667788ll, 2, 5, 5) == -9, 71);\n"
+    "  CHK(C(4, m, 46, r, 30, rec, sizeof(rec), 0x1122334455667788ll, 2, 5, 5) == -6 && C(4, m, 46, r, sizeof(r), rec, "
+    "16, 0x1122334455667788ll, 2, 5, 5) == -7, 72);\n"
+    "  return 0;\n}\n"))
+
+;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
+(def- unit-c-part3 () -> str
+  (cat
+    "static int64_t J(const char *body, int64_t svc, uint8_t *dst, int64_t *o) {\n"
+    "  return C(5, body, (int64_t)strlen(body), dst, 512, o, 48, svc, 0, 0, 0);\n}\n"
+    "static int64_t U(const char *s, int64_t mode) { return C(7, s, (int64_t)strlen(s), NULL, 0, NULL, 0, mode, 0, 0, "
+    "0); }\n"
+    "static int64_t L(const char *s) { return C(6, s, (int64_t)strlen(s), NULL, 0, NULL, 0, 0, 0, 0, 0); }\n"
+    "/* 1 iff streaming p through am_and_s_path_step in two chunks split at every index matches am_and_s_path_ok. */\n"
+    "static int split_eq(const char *p, int64_t dots) {\n"
+    "  const uint8_t *b = (const uint8_t *)p;\n"
+    "  int64_t n = (int64_t)strlen(p), want = am_and_s_path_ok(b, n, 0, n, dots);\n"
+    "  for (int64_t k = 0; k <= n; ++k) {\n"
+    "    int64_t st = am_and_s_path_step(b, k, 0, dots);\n"
+    "    if (st >= 0) st = am_and_s_path_step(b + k, n - k, st, dots);\n"
+    "    if ((st < 0 ? 0 : am_and_s_path_end(st, dots)) != want) return 0;\n"
+    "  }\n"
+    "  return 1;\n}\n"
+    "static int test_json_uri(void) {\n"
+    "  uint8_t d[512]; int64_t o[6];\n"
+    "  CHK(J(\"{\\\"title\\\":\\\"T\\\\u00e9\\\","
+    "\\\"text\\\":\\\"x\\\\uD83D\\\\uDC7D\\\",\\\"url\\\":\\\"https://a.example/p\\\"}\", 1, d, o) == 0, 80);\n"
+    "  CHK(o[1] == 3 && memcmp(d + o[0], \"T\\xC3\\xA9\", 3) == 0 && o[3] == 5 && memcmp(d + o[2], "
+    "\"x\\xF0\\x9F\\x91\\xBD\", 5) == 0, 81);\n"
+    "  CHK(o[5] == 19 && memcmp(d + o[4], \"https://a.example/p\", 19) == 0, 82);\n"
+    "  CHK(J(\"{\\\"text\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}\", 1, d, o) == -26 && "
+    "J(\"{\\\"title\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}\", 2, d, o) == -26, 83);\n"
+    "  CHK(J(\"{}\", 1, d, o) == -26 && J(\"{\\\"text\\\":\\\"\\\"}\", 2, d, o) == -26 && "
+    "J(\"{\\\"url\\\":\\\"http://x.com/\\\"}\", 3, d, o) == -26, 84);\n"
+    "  CHK(J(\"{\\\"text\\\":\\\"\\\\u0000\\\"}\", 1, d, o) == -26 && J(\"{\\\"text\\\":\\\"\\\\uDC00\\\"}\", 1, d, o) "
+    "== -26, 85);\n"
+    "  CHK(J(\"{\\\"text\\\":\\\"a\\\"} x\", 1, d, o) == -26 && J(\" { \\\"url\\\" : \\\"https://ab.cd/\\\" } \", 3, "
+    "d, o) == 0 && o[0] == -1, 86);\n"
+    "  CHK(J(\"{\\\"t\\\\u0065xt\\\":\\\"\\\\n\\\\\\\"\\\"}\", 2, d, o) == 0 && o[3] == 2 && d[o[2]] == 10 && d[o[2] + "
+    "1] == 34, 87);\n"
+    "  CHK(J(\"{\\\"text\\\":\\\"a\\\"}\", 4, d, o) == -26 && J(\"{\\\"text\\\":\\\"a\\x01\\\"}\", 1, d, o) == -26, "
+    "88);\n"
+    "  CHK(L(\"https://a.example/p\") == 1 && L(\"https://Example.com/\") == 0 && L(\"https://a.b\") == 1 && "
+    "L(\"https://1.2/\") == 0, 89);\n"
+    "  CHK(L(\"https://ex.com/%zz\") == 0 && L(\"https://ex.com/%2F\") == 1 && L(\"https://u@ex.com/\") == 0 && "
+    "L(\"http://ex.com/\") == 0, 90);\n"
+    "  CHK(U(\"abc_1\", 0) == 1 && U(\"ABC\", 0) == 0 && U(\"bundle://abc\", 1) == 1 && U(\"bundle://\", 1) == 0, "
+    "91);\n"
+    "  CHK(U(\"cdn.example\", 2) == 1 && U(\"-a.com\", 2) == 0 && U(\"/a/b.png\", 3) == 1 && U(\"/a/../b\", 3) == 0 && "
+    "U(\"/a/\", 3) == 0, 92);\n"
+    "  CHK(U(\"/a/b\", 4) == 1 && U(\"/a.b\", 4) == 0 && U(\"https://cdn.example/a.png\", 5) == 19 && "
+    "U(\"https://cdn.example/a.png\", 6) == 0, 93);\n"
+    "  CHK(U(\"https://cdn.example/ab\", 6) == 19 && U(\"https://cdn.example/ab\", 7) == 0 && "
+    "U(\"https://cdn.example/ab\", -1) == 0, 93);\n"
+    "  char ids[70]; memset(ids, 'a', 65); ids[65] = 0; CHK(U(ids, 0) == 0 && U(ids + 1, 0) == 1, 94);\n"
+    "  const char *ps[] = {\"/\", \"/a/b.png\", \"/a/../b\", \"/a/\", \"/.\", \"/..\", \"/...\", \"/a/./b\", \"//\",\n"
+    "                      \"\", \"a/b\", \"/a.b\", \"/.a/..b\", \"/A-z_9\", \"/a//b\", \"/a/b/\", \"/a?\"};\n"
+    "  for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); ++i)\n"
+    "    CHK(split_eq(ps[i], 1) && split_eq(ps[i], 0), 95);\n"
+    "  const uint8_t *sl = (const uint8_t *)\"/\";\n"
+    "  CHK(am_and_s_path_step(NULL, 1, 0, 1) == -1 && am_and_s_path_step(sl, 1, -1, 1) == -1, 96);\n"
+    "  CHK(am_and_s_path_step(sl, 1, 32, 1) == -1 && am_and_s_path_end(0, 1) == 0 && am_and_s_path_end(32, 1) == 0, "
+    "96);\n"
+    "  return 0;\n}\n"
+    "static int test_bad_slices(void) {\n"
+    "  const uint8_t *z = NULL, *abc = (const uint8_t *)\"abc\"; uint8_t d[128]; int64_t f[13] = {0}, t[64], o[6];\n"
+    "  const uint8_t *fb = (const uint8_t *)f;\n"
+    "  CHK(am_and_s_ok(z, 0) == 1 && am_and_s_ok(z, 1) == 0 && am_and_s_ok(abc, -1) == 0 && am_and_s_ok(abc, 3) == 1, "
+    "110);\n"
+    "  CHK(am_and_s_utf8_ok(z, 4) == 0 && am_and_s_utf8_ok(abc, -1) == 0 && am_and_s_utf8_ok(z, 0) == 1, 111);\n"
+    "  CHK(am_and_s_ascii_id(z, 3, 64) == 0 && am_and_s_ascii_id(abc, -3, 64) == 0, 112);\n"
+    "  CHK(am_and_s_amev(NULL, 128, z, 0, fb, sizeof(f), 0) == -1 && am_and_s_amev(d, -5, z, 0, fb, sizeof(f), 0) == "
+    "-1, 113);\n"
+    "  CHK(am_and_s_amev(d, 128, z, 4, fb, sizeof(f), 1) == -1 && am_and_s_amev(d, 128, abc, -2, fb, sizeof(f), 1) == "
+    "-1, 114);\n"
+    "  CHK(am_and_s_amev(d, 128, z, 0, NULL, 104, 0) == -1 && am_and_s_amev(d, 128, z, 0, fb, -104, 0) == -1, 115);\n"
+    "  CHK(am_and_s_amev_rec(NULL, 44, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == -1, 116);\n"
+    "  CHK(am_and_s_amef(z, 16, (uint8_t *)o, 48) == -1 && am_and_s_amef(abc, -3, (uint8_t *)o, 48) == -1, 117);\n"
+    "  CHK(am_and_s_amef(abc, 3, NULL, 48) == -1, 117);\n"
+    "  CHK(am_and_s_ambp_hdr(z, 20, (uint8_t *)t, 512, 20, 16, 0, 0) == -2 && am_and_s_ambp_hdr(abc, -20, (uint8_t "
+    "*)t, 512, 20, 16, 0, 0) == -2, 118);\n"
+    "  CHK(am_and_s_ambp_hdr(abc, 3, NULL, 32, 20, 16, 0, 0) == -2 && am_and_s_ambp(z, 20, (uint8_t *)t, 512, 0, 16, "
+    "0, 0) == -2, 118);\n"
+    "  CHK(am_and_s_ambp_tree(z, 9, (uint8_t *)t, 512, 0, 4, 1, 0) == -10 && am_and_s_ambp_prop(z, 9, (uint8_t *)t, "
+    "512, 0, 4, 8, 0) == -10, 119);\n"
+    "  CHK(am_and_s_ambp_geom(abc, -1, (uint8_t *)t, 512, 0, 4, 12, 0, 16) == -10, 119);\n"
+    "  CHK(am_and_s_within(z, 32, 0, 0, 128) == 0 && am_and_s_gesture(z, 64, (uint8_t *)o, 48, 1, 2, 3, 0, 0, 0) == "
+    "-1, 120);\n"
+    "  CHK(am_and_s_gesture(fb, -32, (uint8_t *)o, 48, 1, 2, 3, 0, 0, 0) == -1 && am_and_s_gesture(fb, 32, NULL, 48, "
+    "1, 2, 3, 0, 0, 0) == -1, 120);\n"
+    "  CHK(am_and_s_ammq(z, 24, d, 128, (uint8_t *)t, 512, 0, 0, 0, 0) == -1 && am_and_s_ammq(abc, 3, d, -1, (uint8_t "
+    "*)t, 512, 0, 0, 0, 0) == -1, 121);\n"
+    "  CHK(am_and_s_hex4(z, 4, 0) == -1 && am_and_s_put_utf8(NULL, 4, 0, 65) == -1 && am_and_s_ws(z, 3, 0) == -1, "
+    "122);\n"
+    "  CHK(am_and_s_json_str(z, 3, d, 8, 0, 0) == -1 && am_and_s_json_str(abc, 3, NULL, 8, 0, 0) == -1, 122);\n"
+    "  CHK(am_and_s_url_ok(z, 20) == 0 && am_and_s_key_id(z, 5, 0, 5) == 0 && am_and_s_uri(z, 12, 5) == 0, 123);\n"
+    "  CHK(am_and_s_path_ok(z, 1, 0, 1, 0) == 0 && am_and_s_host_ok(z, 5, 0, 5) == 0 && am_and_s_asset_ok(z, 3, 0, 3) "
+    "== 0, 123);\n"
+    "  CHK(am_and_s_svc_json(z, 2, d, 128, (uint8_t *)o, 48, 1) == -26 && am_and_s_svc_json(abc, 3, d, -1, (uint8_t "
+    "*)o, 48, 1) == -26, 124);\n"
+    "  CHK(C(0, NULL, 5, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && C(0, abc, -1, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, "
+    "125);\n"
+    "  CHK(C(1, abc, 3, NULL, 8, NULL, 0, 0, 0, 0, 0) == -1 && C(4, abc, 3, d, 64, NULL, 24, 0, 0, 0, 0) == -1, 125);\n"
+    "  return 0;\n}\n"
+    "static uint64_t rng = 0x9E3779B97F4A7C15ull;\n"
+    "static uint64_t nx(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }\n"
+    "static int fuzz(void) {\n"
+    "  uint8_t buf[320], dst[320], r[6400]; int64_t tape[176], o[520], rec[1536];\n"
+    "  for (int it = 0; it < 20000; ++it) {\n"
+    "    int64_t n = (int64_t)(nx() % 321);\n"
+    "    for (int64_t i = 0; i < n; ++i) buf[i] = (uint8_t)((nx() & 3) ? (nx() % 16) : nx());\n"
+    "    if (n >= 20 && (it & 1)) { memcpy(buf, \"AMBP\", 4); w16(buf + 4, 1); w16(buf + 6, 1); w32(buf + 8, 1); "
+    "w32(buf + 12, 1);\n"
+    "      w32(buf + 16, (uint32_t)(nx() % (uint64_t)((n - 20) / 2 + 1))); }\n"
+    "    int64_t a = C(2, buf, n, tape, sizeof(tape), NULL, 0, (int64_t)(nx() % 3), 16 + (int64_t)(nx() % 113), 0, "
+    "0);\n"
+    "    CHK(a >= -((int64_t)26 | ((int64_t)65536 << 8)) && a <= 65536, 100);\n"
+    "    if (n >= 16 && (it & 2)) { memcpy(buf, \"AMEF\", 4); w16(buf + 4, 1); w16(buf + 6, 0); w32(buf + 12, "
+    "(uint32_t)(nx() % 4)); }\n"
+    "    CHK(C(1, buf, n, o, sizeof(o), NULL, 0, 0, 0, 0, 0) >= -9, 101);\n"
+    "    if (n >= 24 && (it & 4)) { memcpy(buf, \"AMMQ\", 4); w16(buf + 4, 1); w64(buf + 8, 7); w32(buf + 16, 1); "
+    "w32(buf + 20, (uint32_t)(nx() % 4)); }\n"
+    "    CHK(C(4, buf, n, r, sizeof(r), rec, sizeof(rec), 7, buf[6] | (n > 7 ? buf[7] << 8 : 0), 1, 1) >= -11, 102);\n"
+    "    if (n >= 1 && (it & 8)) buf[0] = '{';\n"
+    "    CHK(C(5, buf, n, dst, n, o, 48, 1 + (int64_t)(nx() % 3), 0, 0, 0) >= -26, 103);\n"
+    "    CHK(C(7, buf, n, NULL, 0, NULL, 0, (int64_t)(nx() % 7), 0, 0, 0) >= 0 && C(6, buf, n, NULL, 0, NULL, 0, 0, 0, "
+    "0, 0) >= 0, 104);\n"
+    "    CHK(C(3, buf, n & ~(int64_t)31, o, 48, NULL, 0, 1, 2, 3, (int64_t)(nx() % 3)) >= 0, 105);\n"
+    "    CHK(C(0, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 106);\n"
+    "  }\n"
+    "  return 0;\n}\n"
+    "int main(void) {\n"
+    "  int r = test_scalar(); if (r) return r;\n"
+    "  r = test_utf8_amev(); if (r) return r;\n"
+    "  r = test_amef_ambp(); if (r) return r;\n"
+    "  r = test_gesture_ammq(); if (r) return r;\n"
+    "  r = test_json_uri(); if (r) return r;\n"
+    "  r = test_bad_slices(); if (r) return r;\n"
+    "  r = fuzz(); if (r) return r;\n"
+    "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
+    "fuzz)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Build + run the unit binary with `extra` flags; returns 0 ok or -1 (prints diagnostics).
+(def- build-run ((cc str) (label str) (src str) (obj str) (inc str) (bin str) (extra (list str))) -> i64 (!io !exec)
+  (let* ((cb (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                                  (append extra (list src obj "-o" bin))) ""))
+         (er (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cb 2)))))
+    (if (= (at er 0) 0)
+      (progn (print (cat "[OK] test_android_leaf_s (" label ")")) 0)
+      (progn (print-err (cat "[FAIL] test_android_leaf_s " label ":\n" (at er 1) (at er 2))) -1))))
+
+;; Link a -nostdlib shared object around the freestanding leaf: 0 exported am_and_s_* and 0 JUMP_SLOT relocations.
+(def- check-shared ((cc str) (re str) (wd str) (obj str) (inc str)) -> i64 (!io !fs !exec)
+  (let* ((c (sh/path-join wd "use_leaf.c"))
+         (so (sh/path-join wd "libuse_leaf.so"))
+         (_ (write-file c (cat "#include <stdint.h>\n#include \"am_android_leaf_s.h\"\n"
+                               "int64_t use_leaf(int64_t a) { return am_and_s_scalar(2, a, 1, 0, 0, 0, 0, 0); }\n")))
+         (cb (sh/exec-cmd (list cc "-std=c11" "-shared" "-fPIC" "-nostdlib" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                               c obj "-o" so) ""))
+         (ds (if (= (at cb 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at cb 2))))
+         (rl (if (= (at ds 0) 0) (sh/exec-cmd (list re "-rW" so) "") ds)))
+    (if (and (= (at rl 0) 0) (not (s/contains (at ds 1) "am_and_s_")) (s/contains (at ds 1) "use_leaf")
+             (not (s/contains (at rl 1) "JUMP_SLOT")))
+      (progn (print "[OK] test_android_leaf_s (shared -fPIC .so: 0 exported am_and_s_*, 0 JUMP_SLOT)") 0)
+      (progn (print-err (cat "[FAIL] test_android_leaf_s shared visibility / PLT:\n" (at ds 1) (at rl 1) (at rl 2)))
+             -1))))
+
+;; Host C11 checks: shared visibility, O2 unit run, ASan/UBSan run and Valgrind Memcheck.
+(def- run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
+    (if (null cc)
+      (progn (print "[SKIP] test_android_leaf_s (host C11 checks): no C compiler found") 1)
+      (let* ((inc wd)
+             (obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
+             (src (sh/path-join wd "am_android_leaf_unit.c"))
+             (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part3))))
+             (bin (sh/path-join wd "unit_o2"))
+             (r0 (check-shared cc re wd obj inc))
+             (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
+             (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                        "-fno-omit-frame-pointer"))
+             (r2 (cond
+                   ((< r1 0) -1)
+                   ((probe-san cc wd san) (build-run cc "ASan + UBSan" src obj inc (sh/path-join wd "unit_san") san))
+                   (t (progn (print "[SKIP] test_android_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))))
+             (vg (find-tool "valgrind"))
+             (r3 (cond
+                   ((< r2 0) -1)
+                   ((null vg) (progn (print "[SKIP] test_android_leaf_s (Valgrind): valgrind not found") 1))
+                   (t (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin) "")))
+                        (if (= (at ev 0) 0)
+                          (progn (print "[OK] test_android_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                          (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))))))
+        (if (or (< r1 0) (< r2 0) (< r3 0)) -1 (+ r2 r3))))))
+
+;; Text of the top-level `(def- name ...)` form in src up to the next top-level def ("" when absent).
+(def- def-body ((src str) (name str)) -> str
+  (let ((i (string-find src (cat "\n(def- " name " ") 0)))
+    (if (< i 0)
+      ""
+      (let ((j (string-find src "\n(def" (+ i 1))))
+        (sub src i (if (< j 0) (len src) j))))))
+
+;; Every needle of xs absent from hay, in order (nil when all are present).
+(def- missing-needles ((hay str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((s/contains hay (car xs)) (missing-needles hay (cdr xs)))
+    (t (cons (car xs) (missing-needles hay (cdr xs))))))
+
+;; Source wiring: touch_cli's android-apk builder and Android Studio export both compile the hidden host leaf,
+;; emit its JNI wrappers and link both, right alongside the am_sdk_leaf_s / am_jni_leaf_s leaves.
+(def- check-cli-wiring ((root str)) -> i64 (!io !fs-ro)
+  (let* ((cli (read-file (sh/path-join root "examples/touch/touch_cli.aln")))
+         (helper (def-body cli "android-host-leaf"))
+         (apk (def-body cli "apk-native"))
+         (studio (def-body cli "pack-android"))
+         (at-link (string-find apk "\"ext/touch/android/am_jni_bridge.c\"" 0))
+         (link (if (< at-link 0) "" (sub apk at-link (len apk))))
+         (call "(android-host-leaf alien alien-run host-o host-c)")
+         (miss (append (missing-needles helper (list "\"--alien-s\" \"--hidden\"" "\"aarch64-linux-android\""
+                                                     "\"ext/touch/android/am_android_leaf_s.aln\""
+                                                     "\"ext/touch/android/gen_android_leaf_jni.aln\""))
+                       (missing-needles apk (list "am_sdk_leaf_s.aln" "gen_sdk_jni.aln" call
+                                                  "(host-o (cat dir \"/am_android_leaf_s.o\"))"
+                                                  "(host-c (cat dir \"/am_android_leaf_jni.c\"))"))
+                       (missing-needles link (list " sdk-c host-c" " sdk-o host-o "))
+                       (missing-needles studio (list "lib/touch/am_jni_leaf_s.aln" call
+                                                     "(safe-copy-file host-c (cat cpp-dir \"/am_android_leaf_jni.c\"))"
+                                                     "\" am_android_leaf_jni.c\""
+                                                     "/am_android_leaf_s_android_arm64.o\""
+                                                     "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \"")))))
+    (if (and (null miss) (not (equal helper "")))
+      (progn (print "[OK] test_android_leaf_s (touch_cli wiring: android-apk + Studio export link host leaf + JNI)") 0)
+      (progn (print-err (cat "[FAIL] test_android_leaf_s touch_cli wiring missing: "
+                             (if (null miss) "android-host-leaf" (car miss))))
+             -1))))
+
+;; Java method names of every `native ... nativeLeaf*(` declaration in AlienJniBridge.java lines.
+(def- leaf-natives ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((ln (car ls))
+           (i (if (s/contains ln " native ") (string-find ln "nativeLeaf" 0) -1))
+           (j (if (< i 0) -1 (string-find ln "(" i))))
+      (leaf-natives (cdr ls) (if (< j 0) acc (cons (sub ln i j) acc))))))
+
+;; Exact `readelf --dyn-syms` line suffixes for the JNI symbols of method names ns.
+(def- jni-syms ((ns (list str))) -> (list str)
+  (if (null ns) nil (cons (cat " Java_com_alien_touch_AlienJniBridge_" (car ns) "\n") (jni-syms (cdr ns)))))
+
+;; 0 iff shared object `so` exports a JNI symbol for every nativeLeaf* method in ns (>= 3), else -1.
+(def- check-exports ((re str) (so str) (ns (list str)) (label str)) -> i64 (!io !exec)
+  (let* ((ds (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+         (miss (if (= (at ds 0) 0) (missing-needles (at ds 1) (jni-syms ns)) (list "readelf failed"))))
+    (if (and (>= (len ns) 3) (null miss))
+      (progn (print (cat "[OK] test_android_leaf_s (" label ": " (str (len ns)) " nativeLeaf* JNI exports)")) 0)
+      (progn (print-err (cat "[FAIL] test_android_leaf_s " label " missing JNI export (UnsatisfiedLinkError): "
+                             (if (null miss) "< 3 nativeLeaf* natives" (s/trim (car miss))) "\n" (at ds 2)))
+             -1))))
+
+;; Run touch_cli with argv `args` from the repository root (paths passed positionally, never interpolated).
+(def- run-cli ((root str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "build/alien-run" "--lib-dir" "lib"
+                             "examples/touch/touch_cli.aln")
+                       args) ""))
+
+;; First line of ls starting with prefix ("" when absent).
+(def- line-with ((ls (list str)) (prefix str)) -> str
+  (cond
+    ((null ls) "")
+    ((s/starts-with (car ls) prefix) (car ls))
+    (t (line-with (cdr ls) prefix))))
+
+;; `touch_cli pack --target android` (Android Studio export): CMake compiles am_android_leaf_jni.c and links
+;; am_android_leaf_s; the exported wrapper + leaf link `--no-undefined` into an AArch64 .so exporting nativeLeaf*.
+(def- check-studio-export ((root str) (wd str) (re str) (ns (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((out (sh/path-join wd "studio"))
+         (pk (run-cli root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
+                                 "--name" "LeafWire")))
+         (main (sh/path-join out "android/src/main"))
+         (cm-path (sh/path-join main "cpp/CMakeLists.txt"))
+         (cm (if (sh/file-p cm-path) (s/split-lines (read-file cm-path)) nil))
+         (host-o (sh/path-join main "jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
+         (jc (sh/path-join main "cpp/am_android_leaf_jni.c"))
+         (ok-cm (and (= (at pk 0) 0) (sh/file-p host-o) (sh/file-p jc)
+                     (s/contains (line-with cm "add_library(alientouch SHARED ") " am_android_leaf_jni.c")
+                     (s/contains (line-with cm "target_link_libraries(alientouch ")
+                                 "/am_android_leaf_s_android_arm64.o ")))
+         (cc (find-tool "clang"))
+         (lld (find-tool "ld.lld")))
+    (cond
+      ((not ok-cm)
+       (progn (print-err (cat "[FAIL] test_android_leaf_s Studio export wiring:\n" (at pk 1) (at pk 2))) -1))
+      ((or (null cc) (null lld))
+       (progn (print "[SKIP] test_android_leaf_s (Studio export link): clang or ld.lld not found") 1))
+      (t
+       (let* ((obj (sh/path-join wd "studio_jni.o"))
+              (so (sh/path-join wd "libstudio_leaf.so"))
+              (tgt "--target=aarch64-linux-gnu")
+              (c1 (sh/exec-cmd (list cc tgt "-std=c11" "-O2" "-fPIC" "-ffreestanding" "-Wall" "-Wextra" "-Werror"
+                                     "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" main "/cpp") "-c" jc "-o" obj) ""))
+              (c2 (if (= (at c1 0) 0)
+                    (sh/exec-cmd (list cc tgt "-fuse-ld=lld" "-shared" "-nostdlib" "-Wl,--no-undefined" obj host-o
+                                       "-o" so) "")
+                    c1)))
+         (if (= (at c2 0) 0)
+           (check-exports re so ns "Studio export --no-undefined AArch64 link")
+           (progn (print-err (cat "[FAIL] test_android_leaf_s Studio export link:\n" (at c2 2))) -1)))))))
+
+;; With a real SDK 35/NDK/JDK, build a debug `android-apk` and check its libalien_touch_jni.so exports nativeLeaf*.
+(def- check-apk-export ((root str) (wd str) (re str) (ns (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((uz (find-tool "unzip")))
+    (if (or (equal (sh/getenv-or "ANDROID_HOME" "") "") (equal (sh/getenv-or "ANDROID_NDK_HOME" "") "")
+            (equal (sh/getenv-or "JAVA_HOME" "") "") (null uz))
+      (progn (print "[SKIP] test_android_leaf_s (android-apk link): SDK 35/NDK/JDK env or unzip missing") 1)
+      (let* ((out (sh/path-join wd "apk"))
+             (b (run-cli root (list "build" "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out)))
+             (x (if (= (at b 0) 0)
+                  (sh/exec-cmd (list uz "-o" (sh/path-join out "app.apk") "lib/arm64-v8a/libalien_touch_jni.so"
+                                     "-d" out) "")
+                  b)))
+        (if (= (at x 0) 0)
+          (check-exports re (sh/path-join out "lib/arm64-v8a/libalien_touch_jni.so") ns "android-apk debug APK")
+          (progn (print-err (cat "[FAIL] test_android_leaf_s android-apk build:\n" (at x 1) (at x 2))) -1))))))
+
+;; touch_cli wiring gate: source-level wiring, Studio export link, and the SDK-gated android-apk link.
+(def- run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
+  (let* ((jb "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java")
+         (ns (leaf-natives (s/split-lines (read-file (sh/path-join root jb))) nil))
+         (w (check-cli-wiring root))
+         (st (if (= w 0) (check-studio-export root wd re ns) -1))
+         (ap (if (>= st 0) (check-apk-export root wd re ns) -1)))
+    (if (< ap 0) -1 (+ st ap))))
+
+;; Java source of the fresh-JVM probe, part 1: reflection helper, lazy-bind entry points, O(1) length caps.
+(def- jvm-probe-1 () -> str
+  (cat
+    "package com.alien.touch;\n"
+    "import java.lang.reflect.Method;\n"
+    "import com.sun.management.ThreadMXBean;\n"
+    "public final class LeafJvmProbe {\n"
+    "  private static Method m;\n"
+    "  private static void chk(boolean c, String msg) { if (!c) throw new AssertionError(msg); }\n"
+    "  private static long call(int op, Object a, int off, int len, Object b, Object c, long s1) throws Exception {\n"
+    "    return (Long) m.invoke(null, op, a, off, len, b, c, 0L, s1, 0L, 0L, 0L, 0L);\n"
+    "  }\n"
+    "  private static long alloc(ThreadMXBean t) { return t.getThreadAllocatedBytes(Thread.currentThread().getId()); "
+    "}\n"
+    "  /* Entry point k of the four leaf-backed helpers that must bind libalien_touch_jni lazily on first call. */\n"
+    "  private static boolean first(int k) {\n"
+    "    if (k == 0) return AmProtocol.satAddLong(Long.MAX_VALUE, 1L) == Long.MAX_VALUE;\n"
+    "    if (k == 1) return AlienImageUriValidator.isValidAssetId(\"abc_1\") && "
+    "!AlienImageUriValidator.isValidAssetId(\"A\");\n"
+    "    if (k == 2) return AlienGestureClassifier.dominantDirection(-1000L, 10L) == 1;\n"
+    "    return AlienNativeRegistries.isValidHttpsUrl(\"https://a.example/p\");\n"
+    "  }\n"
+    "  /* True iff r rejects patch p with < 64 KiB allocated on this thread (no length-sized tape). */\n"
+    "  private static boolean rejectsSmall(AlienViewReconciler r, byte[] p, ThreadMXBean t) {\n"
+    "    long a0 = alloc(t);\n"
+    "    try {\n"
+    "      r.validatePatch(p, p.length, 16);\n"
+    "      return false;\n"
+    "    } catch (AlienViewReconciler.PatchValidationException expected) {\n"
+    "      return alloc(t) - a0 < 65536L;\n"
+    "    }\n"
+    "  }\n"
+    "  /* Oversized strings reject in O(1) (no UTF-8 encoding), measured after one warm-up pass. */\n"
+    "  private static void checkCaps(ThreadMXBean t) {\n"
+    "    char[] big = new char[1 << 20];\n"
+    "    java.util.Arrays.fill(big, 'a');\n"
+    "    String huge = new String(big), hugeUrl = \"https://\" + huge;\n"
+    "    for (int w = 0; w < 2; w++) {\n"
+    "      long a0 = alloc(t);\n"
+    "      chk(!AlienImageUriValidator.isValidAssetId(huge) && !AlienImageUriValidator.isValidDeepLinkRoute(huge)\n"
+    "          && !AlienNativeRegistries.isValidHttpsUrl(hugeUrl), \"oversized strings rejected\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"O(1) caps allocate nothing: \" + (alloc(t) - a0));\n"
+    "    }\n"
+    "  }\n"))
+
+;; Java source of the fresh-JVM probe, part 3: JNI op 8 header gate and O(1) / pre-allocation body and path caps.
+(def- jvm-probe-3 () -> str
+  (cat
+    "  private static long hdr(byte[] p, int off, int len, long[] tape) throws Exception {\n"
+    "    return (Long) m.invoke(null, AlienJniBridge.LEAF_AMBP_HDR, p, off, len, tape, null, 16L, 0L, 0L, 0L, 0L,\n"
+    "        0L);\n"
+    "  }\n"
+    "  private static boolean img(String s) { return AlienImageUriValidator.isValidHttpsImagePath(s); }\n"
+    "  private static boolean clip(String body, AlienNativeRegistries.ServiceArgs out) {\n"
+    "    return AlienNativeRegistries.validateServiceJson(\"native.clipboard\", body, out) == AmProtocol.AM_OK;\n"
+    "  }\n"
+    "  /* op 8 copies only the 20-byte header yet checks the exact packet length (op_count <= (len - 20) / 2). */\n"
+    "  private static void checkAmbpHdr(byte[] one) throws Exception {\n"
+    "    long[] t4 = new long[4], t3 = {7, 7, 7};\n"
+    "    chk(hdr(one, 0, one.length, t4) == 1L && t4[0] == 1 && t4[1] == 1 && t4[2] == 1 && t4[3] == 1, \"4 MiB\");\n"
+    "    chk(hdr(one, 0, 19, t4) == -2L && hdr(one, 0, 21, t4) == -6L && hdr(one, 0, 22, t4) == 1L, \"exact len\");\n"
+    "    chk(hdr(one, 0, 22, t3) == -9L && t3[0] == 7 && hdr(one, 0, 22, null) == -9L, \"short tape untouched\");\n"
+    "    byte[] at5 = new byte[64], big = java.util.Arrays.copyOf(one, one.length + 1);\n"
+    "    System.arraycopy(one, 0, at5, 5, 22);\n"
+    "    chk(hdr(at5, 5, 22, t4) == 1L && hdr(at5, 5, 60, t4) == -1L, \"header region at aoff\");\n"
+    "    chk(hdr(big, 0, big.length, t4) == -2L, \"> 4 MiB header\");\n"
+    "    big[0] = 0;\n"
+    "    chk(hdr(big, 0, one.length, t4) == -3L, \"bad-magic 4 MiB header\");\n"
+    "  }\n"
+    "  /* 1 MiB whitespace-padded clipboard JSON and 1 MiB bad-shape image paths reject in O(1); an 8,193-byte\n"
+    "   * multi-byte body rejects inside the fixed 8 KiB encode buffer, before any copy or output allocation. */\n"
+    "  private static void checkBodyCaps(ThreadMXBean t) {\n"
+    "    char[] ws = new char[1 << 20];\n"
+    "    java.util.Arrays.fill(ws, ' ');\n"
+    "    String pad = new String(ws), x = \"{\\\"text\\\":\\\"x\\\"}\", padded = x + pad, path = \"a\" + pad;\n"
+    "    String tail = \"/a\" + pad.replace(' ', 'b') + \"/\", fit = x + pad.substring(0, 8180);\n"
+    "    StringBuilder mb = new StringBuilder(\"{\\\"text\\\":\\\"\");\n"
+    "    for (int i = 0; i < 4091; i++) mb.append('\\u00e9');\n"
+    "    String multi = mb.append(\"\\\"}\").toString(), ok = multi.substring(0, 3009) + \"\\\"}\";\n"
+    "    AlienNativeRegistries.ServiceArgs out = new AlienNativeRegistries.ServiceArgs();\n"
+    "    chk(clip(fit, out) && !clip(fit + \" \", out) && clip(ok, out) && out.text.length() == 3000\n"
+    "        && out.text.charAt(2999) == '\\u00e9', \"8,192-byte body boundary\");\n"
+    "    chk(img(\"/a/b.png\") && img(\"/\") && !img(\"/a\\u00e9\") && !img(\"/a/\"), \"image path grammar\");\n"
+    "    for (int w = 0; w < 2; w++) {\n"
+    "      long a0 = alloc(t);\n"
+    "      chk(!clip(padded, out) && !img(path) && !img(tail) && !img(\"\"), \"1 MiB body / bad-shape path\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"O(1) body / path rejects allocate nothing: \" + (alloc(t) - a0));\n"
+    "      a0 = alloc(t);\n"
+    "      chk(!clip(multi, out), \"8,193-byte multi-byte body rejected\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < AmProtocol.AM_NATIVE_EFF_BODY_MAX + 4096L, \"no output allocation: \"\n"
+    "          + (alloc(t) - a0));\n"
+    "    }\n"
+    "  }\n"))
+
+;; Java source of the fresh-JVM probe, part 4: streamed mode-3 paths, pre-allocation gesture rejects, AMEV bounds.
+(def- jvm-probe-4 () -> str
+  (cat
+    "  /* Mode-3 paths stream through 256-unit GetStringRegion chunks: a 1 MiB path with a bad 2nd char rejects in\n"
+    "   * chunk 0 and a 1 MiB valid path passes, both with 0 heap bytes, and dot segments split across a chunk\n"
+    "   * boundary still reject. A 1M-entry trace with a broken head rejects before the O(n) sample packing. */\n"
+    "  private static void checkStreams(ThreadMXBean t) {\n"
+    "    char[] big = new char[1 << 20];\n"
+    "    java.util.Arrays.fill(big, 'a');\n"
+    "    big[0] = '/'; big[1] = '~';\n"
+    "    String bad = new String(big);\n"
+    "    big[1] = 'a';\n"
+    "    for (int i = 4096; i < big.length; i += 4096) big[i] = '/';\n"
+    "    String good = new String(big), a253 = good.substring(0, 254);\n"
+    "    chk(img(good.substring(0, 5000)) && !img(a253 + \"/../b\") && img(a253 + \"/.a/b\") && !img(a253 + \"/./b\")\n"
+    "        && !img(\"/a\\uD83D\\uDC7D\") && !img(good.substring(0, 300) + \"~b\"), \"streamed mode-3 grammar\");\n"
+    "    String[] hp = AlienImageUriValidator.parseHttpsImage(\"https://cdn.example/a.png\");\n"
+    "    chk(hp != null && hp[0].equals(\"cdn.example\") && hp[1].equals(\"/a.png\")\n"
+    "        && \"abc\".equals(AlienImageUriValidator.parseBundleUri(\"bundle://abc\"))\n"
+    "        && AlienImageUriValidator.parseHttpsImage(\"https://c\\u00e9.example/a\") == null, \"index parity\");\n"
+    "    AlienGestureClassifier.Sample[] nul = new AlienGestureClassifier.Sample[1 << 20];\n"
+    "    AlienGestureClassifier.Sample[] gap = new AlienGestureClassifier.Sample[1 << 20];\n"
+    "    AlienGestureClassifier.Sample[] ok = new AlienGestureClassifier.Sample[1 << 20];\n"
+    "    gap[0] = new AlienGestureClassifier.Sample(1, 0L, 0L, 0L, false, false);\n"
+    "    java.util.Arrays.fill(ok, gap[0]);\n"
+    "    AlienGestureClassifier.Binding live = new AlienGestureClassifier.Binding(1L, 1L, 1L, 1L, true, true);\n"
+    "    AlienGestureClassifier.Result NONE = AlienGestureClassifier.Result.NONE;\n"
+    "    for (int w = 0; w < 2; w++) {\n"
+    "      long a0 = alloc(t);\n"
+    "      chk(!img(bad) && img(good), \"1 MiB mode-3 paths\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < 8192L, \"streamed mode-3 heap: \" + (alloc(t) - a0));\n"
+    "      a0 = alloc(t);\n"
+    "      chk(AlienGestureClassifier.classify(nul, live, null, null, null, 0L, false) == NONE\n"
+    "          && AlienGestureClassifier.classify(gap, live, null, null, null, 0L, false) == NONE\n"
+    "          && AlienGestureClassifier.classify(ok, null, null, null, null, 0L, false) == NONE, \"fast trace\");\n"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"fast trace heap: \" + (alloc(t) - a0));\n"
+    "    }\n"
+    "  }\n"
+    "  private static int enc(byte[] d, byte[] s) {\n"
+    "    return AmProtocol.encodeSingleEventInto(d, 1L, 2L, 0, 4, 5L, 6L, 7L, 8L, 0, 0, 0, 0, 9L, s);\n"
+    "  }\n"
+    "  /* AMEV checks the payload cap before the destination size and leaves a short destination untouched. */\n"
+    "  private static void checkAmev() {\n"
+    "    byte[] s3 = new byte[3000], s64 = new byte[65535], d = new byte[20 + 44 + 65535], sm = new byte[100];\n"
+    "    s3[0] = 1; s3[2999] = 2; s64[65534] = 3;\n"
+    "    java.util.Arrays.fill(sm, (byte) 7);\n"
+    "    chk(enc(d, s3) == 3064 && d[0] == 'A' && d[3] == 'V' && d[64] == 1 && d[3063] == 2, \"3,000-byte payload\");\n"
+    "    chk(enc(d, s64) == 65599 && d[65598] == 3 && enc(d, null) == 64, \"65,535-byte payload\");\n"
+    "    chk(enc(sm, s3) == -3064 && sm[0] == 7 && sm[99] == 7, \"short destination untouched\");\n"
+    "    chk(AmProtocol.encodeEmptyAmevInto(new byte[20], 1L, 2L, 0) == 20, \"header only\");\n"
+    "    try {\n"
+    "      enc(sm, new byte[65536]);\n"
+    "      chk(false, \"65,536-byte payload accepted\");\n"
+    "    } catch (IllegalArgumentException expected) {\n"
+    "      chk(sm[0] == 7, \"cap rejects before any transfer\");\n"
+    "    }\n"
+    "  }\n"))
+
+;; Java source of the fresh-JVM probe, part 2: mismatched array classes and AMBP pre-allocation rejects.
+(def- jvm-probe-2 () -> str
+  (cat
+    "  /* Array classes come from the native op table: every mismatch fails closed with -1. */\n"
+    "  private static void checkArrayKinds() throws Exception {\n"
+    "    m = AlienJniBridge.class.getDeclaredMethod(\"nativeLeafCall\", int.class, Object.class, int.class, "
+    "int.class,\n"
+    "        Object.class, Object.class, long.class, long.class, long.class, long.class, long.class, long.class);\n"
+    "    m.setAccessible(true);\n"
+    "    byte[] abc = {'a', 'b', 'c'};\n"
+    "    long[] gs = {0, 0, 1000, 1, 2000, 0, 1100, 1 | (1L << 32)};\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, abc, 0, 3, null, null, 0) == 1L, \"byte[] utf8\");\n"
+    "    chk(call(AlienJniBridge.LEAF_GESTURE, gs, 0, 8, new long[6], null, 9) == 1L, \"long[] gesture\");\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, new long[1], 0, 1, null, null, 0) == -1L, \"long[] as byte[]\");\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, new int[1], 0, 1, null, null, 0) == -1L, \"int[] as byte[]\");\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, \"abc\", 0, 3, null, null, 0) == -1L, \"String as byte[]\");\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, abc, 0, 3, new byte[8], null, 0) == -1L, \"operand b must be null\");\n"
+    "    chk(call(AlienJniBridge.LEAF_GESTURE, new byte[64], 0, 64, new long[6], null, 9) == -1L, \"byte[] "
+    "samples\");\n"
+    "    chk(call(AlienJniBridge.LEAF_GESTURE, gs, 0, 8, new byte[48], null, 9) == -1L, \"byte[] gesture out\");\n"
+    "    chk(call(AlienJniBridge.LEAF_AMBP, new byte[20], 0, 20, new byte[4096], null, 0) == -1L, \"byte[] tape\");\n"
+    "    chk(call(AlienJniBridge.LEAF_AMMQ, new byte[24], 0, 24, new byte[64], new int[16], 0) == -1L, \"int[] "
+    "recs\");\n"
+    "    chk(call(9, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
+    "    chk(call(AlienJniBridge.LEAF_UTF8, abc, 1, 3, null, null, 0) == -1L, \"region overflow\");\n"
+    "  }\n"
+    "  public static void main(String[] args) throws Exception {\n"
+    "    int k0 = Integer.parseInt(args[0]);\n"
+    "    chk(first(k0), \"first call \" + k0);\n"
+    "    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);\n"
+    "    ThreadMXBean t = (ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();\n"
+    "    t.setThreadAllocatedMemoryEnabled(true);\n"
+    "    checkCaps(t);\n"
+    "    checkArrayKinds();\n"
+    "    AlienViewReconciler r = new AlienViewReconciler();\n"
+    "    byte[] over = new byte[AmProtocol.AM_PATCH_BUF_BYTES + 1], bad = new byte[AmProtocol.AM_PATCH_BUF_BYTES];\n"
+    "    byte[] one = new byte[AmProtocol.AM_PATCH_BUF_BYTES];\n"
+    "    AmProtocol.wrU32(one, 0, 0x50424D41L);\n"
+    "    one[4] = 1; one[6] = 1; one[8] = 1; one[12] = 1; one[16] = 1;\n"
+    "    checkAmbpHdr(one);\n"
+    "    checkBodyCaps(t);\n"
+    "    checkStreams(t);\n"
+    "    checkAmev();\n"
+    "    for (int w = 0; w < 2; w++) {\n"
+    "      chk(rejectsSmall(r, over, t) || w == 0, \"> 4 MiB AMBP rejected before tape allocation\");\n"
+    "      chk(rejectsSmall(r, bad, t) || w == 0, \"bad-magic AMBP rejected before tape allocation\");\n"
+    "      chk(rejectsSmall(r, one, t) || w == 0, \"1-op 4 MiB AMBP sizes its tape from opCount\");\n"
+    "    }\n"
+    "    System.out.println(\"[OK] LeafJvmProbe \" + k0);\n"
+    "  }\n"
+    "}\n"))
+
+;; JDK root (two parents above the resolved javac), or "" when no JDK with jni.h is found.
+(def- java-home () -> str (!fs-ro !exec)
+  (let* ((javac (find-tool "javac"))
+         (jh (if (null javac) "" (sh/dirname (sh/dirname (s/trim (at (sh/exec-cmd (list "readlink" "-f" javac) "")
+                                                                       1)))))))
+    (if (and (not (equal jh "")) (sh/file-p (sh/path-join jh "include/jni.h"))) jh "")))
+
+;; Each name of ns joined under dir.
+(def- prefix-paths ((dir str) (ns (list str))) -> (list str)
+  (if (null ns) nil (cons (sh/path-join dir (car ns)) (prefix-paths dir (cdr ns)))))
+
+;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name).
+(def- build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (extra (list str)))
+                    -> (tuple i64 str str) (!fs !exec)
+  (progn
+    (sh/mkdir-p dir)
+    (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
+                               (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
+                               (cat "-I" (sh/path-join root "ext/touch/core")))
+                         (append extra (list jc obj "-o" (sh/path-join dir "libalien_touch_jni.so")))) "")))
+
+;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
+(def- jni-clean ((ls (list str))) -> bool
+  (cond
+    ((null ls) t)
+    ((and (s/contains (car ls) "WARNING") (not (s/contains (car ls) "CallStaticObjectMethod"))) nil)
+    (t (jni-clean (cdr ls)))))
+
+;; Run LeafJvmProbe with first entry point k in a fresh -Xcheck:jni JVM (env = leading `env` assignments).
+(def- run-probe ((java str) (cls str) (dir str) (env (list str)) (k i64) (label str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (append (cons "env" env)
+                                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                       "com.alien.touch.LeafJvmProbe" (str k))) ""))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (s/contains out (cat "[OK] LeafJvmProbe " (str k))) (jni-clean (s/split-lines out)))
+      0
+      (progn (print-err (cat "[FAIL] test_android_leaf_s JVM probe " label " " (str k) ":\n" out)) -1))))
+
+;; Run the probe once per lazy-bind entry point (0..3) against the DSO in dir; returns 0 or -1.
+(def- run-probes ((java str) (cls str) (dir str) (env (list str)) (k i64) (label str)) -> i64 (!io !exec)
+  (cond
+    ((> k 3) 0)
+    ((< (run-probe java cls dir env k label) 0) -1)
+    (t (run-probes java cls dir env (+ k 1) label))))
+
+;; Fresh JVM whose java.library.path holds ONLY libalientouch.so (the exported AAR DSO name, a copy of the plain
+;; build): lazy binding must fall back from alien_touch_jni to alientouch with no preload; returns 0 or -1.
+(def- run-aar-probe ((java str) (cls str) (wd str) (plain str)) -> i64 (!io !fs !exec)
+  (let* ((dir (sh/path-join wd "jvm-aar"))
+         (_ (sh/mkdir-p dir))
+         (cp (sh/exec-cmd (list "cp" (sh/path-join plain "libalien_touch_jni.so")
+                                (sh/path-join dir "libalientouch.so")) "")))
+    (if (= (at cp 0) 0)
+      (run-probe java cls dir nil 1 "AAR libalientouch-only")
+      (progn (print-err (cat "[FAIL] test_android_leaf_s AAR DSO copy:\n" (at cp 2))) -1))))
+
+;; Fresh JVM probes with NO AlienJniBridge.loadLibrary* call: plain -O2 DSO, then an ASan/UBSan DSO with the
+;; dynamic ASan runtime preloaded. Returns 0 ok, >= 1 skips, -1 failure.
+(def- run-jvm-checks ((root str) (wd str) (jc str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((jh (java-home)) (javac (or (find-tool "javac") "")) (java (or (find-tool "java") ""))
+        (cc (or (find-tool "clang") (find-tool "gcc") "")))
+    (if (or (equal jh "") (equal javac "") (equal java "") (equal cc ""))
+      (progn (print "[SKIP] test_android_leaf_s (fresh JVM probes): JDK (javac/java/jni.h) or cc not found") 1)
+      (let* ((jdir (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
+             (pdir (sh/path-join wd "probe/com/alien/touch"))
+             (_ (sh/mkdir-p pdir))
+             (_ (write-file (sh/path-join pdir "LeafJvmProbe.java")
+                            (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-2))))
+             (srcs (prefix-paths jdir
+                        (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
+                              "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
+                              "AlienJniBridge.java" "AlienNativeRegistries.java" "AlienNavTransition.java"
+                              "AlienReconcilerSupport.java" "AlienTouchHost.java" "AlienViewBackend.java"
+                              "AlienViewReconciler.java" "AmProtocol.java" "HeadlessAndroidBackend.java")))
+             (cls (sh/path-join wd "probe-classes"))
+             (_ (sh/mkdir-p cls))
+             (jc-r (sh/exec-cmd (append (list javac "-Xlint:all" "-Werror" "-d" cls)
+                                        (append srcs (list (sh/path-join pdir "LeafJvmProbe.java")))) ""))
+             (plain (sh/path-join wd "jvm-plain"))
+             (b1 (if (= (at jc-r 0) 0) (build-leaf-so cc jh root jc obj plain (list "-O2")) jc-r))
+             (p1 (if (= (at b1 0) 0) (run-probes java cls plain nil 0 "plain") -1))
+             (p2 (if (= p1 0) (run-aar-probe java cls wd plain) -1)))
+      (cond
+        ((not (= (at b1 0) 0)) (progn (print-err (cat "[FAIL] JVM probe build:\n" (at b1 1) (at b1 2))) -1))
+        ((< p2 0) -1)
+        (t (progn
+             (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
+                         " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
+                         " rejects, body/path caps, streamed mode-3 paths, broken-trace and AMEV bounds)"))
+             (run-jvm-san root wd jc obj cc jh java cls))))))))
+
+;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.
+(def- run-jvm-san ((root str) (wd str) (jc str) (obj str) (cc str) (jh str) (java str) (cls str)) -> i64
+                  (!io !fs !fs-ro !exec)
+  (let* ((clang (s/contains (sh/basename cc) "clang"))
+         (rtn (if clang "libclang_rt.asan.so" "libasan.so"))
+         (rt (s/trim (at (sh/exec-cmd (list cc (cat "-print-file-name=" rtn)) "") 1)))
+         (dir (sh/path-join wd "jvm-san"))
+         (fl (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
+                     (if clang (list "-shared-libsan") nil)))
+         (b (if (sh/file-p rt) (build-leaf-so cc jh root jc obj dir fl) (list 1 "" "no runtime"))))
+    (cond
+      ((not (= (at b 0) 0))
+       (progn (print (cat "[SKIP] test_android_leaf_s (JVM ASan/UBSan): dynamic ASan runtime unavailable")) 1))
+      ((< (run-probes java cls dir (list (cat "LD_PRELOAD=" rt) "UBSAN_OPTIONS=halt_on_error=1"
+                                         "ASAN_OPTIONS=detect_leaks=0:handle_segv=0:allow_user_segv_handler=1")
+                      0 "ASan/UBSan") 0)
+       -1)
+      (t (progn (print "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni under ASan/UBSan: 4 entry points)") 0)))))
+
+;; Empty placeholder file wd/name for a prebuilt CMake input; returns `-D<var>=<path>`.
+(def- prebuilt-arg ((wd str) (var str) (name str)) -> str !fs
+  (let ((p (sh/path-join wd name)))
+    (progn (write-file p "") (cat "-D" var "=" p))))
+
+;; Prebuilt-only CMake configure: every leaf object, both pre-generated JNI C files and NO ALIEN_COMPILER /
+;; ALIEN_RUNNER must configure; dropping the host JNI C must fail closed naming ALIEN_TOUCH_HOST_LEAF_JNI_C.
+(def- check-cmake-prebuilt ((root str) (wd str)) -> i64 (!io !fs !exec)
+  (let ((cm (find-tool "cmake")))
+    (if (null cm)
+      (progn (print "[SKIP] test_android_leaf_s (prebuilt-only CMake configure): cmake not found") 1)
+      (let* ((pd (sh/path-join wd "prebuilt"))
+             (_ (sh/mkdir-p pd))
+             (_ (write-file (sh/path-join pd "am_sdk_leaf_s.h") ""))
+             (base (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
+                         (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien"))
+                         (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run"))
+                         (prebuilt-arg pd "ALIEN_TOUCH_JNI_LEAF_OBJ" "am_jni_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_SDK_LEAF_OBJ" "am_sdk_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_CORE_LEAF_OBJ" "am_core_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_CORE_AOT_LEAF_OBJ" "am_core_aot_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ" "am_core_reload_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_SDK_JNI_C" "am_sdk_jni.c")))
+             (host-c (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_JNI_C" "am_android_leaf_jni.c"))
+             (ok (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-ok") host-c)) ""))
+             (no (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-no"))) "")))
+        (cond
+          ((not (= (at ok 0) 0))
+           (progn (print-err (cat "[FAIL] test_android_leaf_s prebuilt-only CMake configure:\n" (at ok 1) (at ok 2)))
+                  -1))
+          ((or (= (at no 0) 0) (not (s/contains (cat (at no 1) (at no 2)) "ALIEN_TOUCH_HOST_LEAF_JNI_C")))
+           (progn (print-err (cat "[FAIL] test_android_leaf_s CMake without host JNI C must fail closed:\n"
+                                  (at no 1) (at no 2)))
+                  -1))
+          (t (progn (print "[OK] test_android_leaf_s (prebuilt-only CMake configure: no ALIEN_COMPILER/ALIEN_RUNNER)")
+                    0)))))))
+
+;; Map the host to its Linux ELF64 Alien target ("" when unsupported).
+(def- host-target () -> str !exec
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+    (cond
+      ((not (equal os "Linux")) "")
+      ((equal arch "x86_64") "x86-64-linux")
+      ((equal arch "aarch64") "aarch64-linux")
+      (t ""))))
+
+;; Entry point: 4 ELF64 targets, AArch64 disasm, header parity, shared visibility, unit + fuzz + sanitizers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (sh/cwd)))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "ext/touch/android/am_android_leaf_s.aln"))
+         (want (count-leaf-defs (read-file src) 0 0))
+         (re (find-tool "readelf"))
+         (htgt (host-target))
+         (specs (list (vec "x86-64-linux" nil) (vec "aarch64-linux" nil)
+                      (vec "aarch64-linux-android" (list "--android-api" "29"))
+                      (vec "x86-64-linux-android" (list "--android-api" "29")))))
+    (cond
+      ((null re) (progn (print "[SKIP] test_android_leaf_s: readelf not found") 0))
+      ((equal htgt "") (progn (print "[SKIP] test_android_leaf_s: unsupported host") 0))
+      (t
+       (sh/with-temp-dir "am-android-leaf-s"
+         (lambda ((tmp str)) -> i64
+           (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+                  (hdr (sh/path-join wd "am_android_leaf_s.h"))
+                  (jc (sh/path-join wd "am_android_leaf_jni.c"))
+                  (e0 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--emit-header" hdr
+                                         "--file" src "--out-obj" (sh/path-join wd "hdr.o")) ""))
+                  (g0 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                         (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) ""))
+                  (s0 (cond
+                        ((not (= (at e0 0) 0)) (progn (print-err (cat "[FAIL] --emit-header:\n" (at e0 2))) -1))
+                        ((not (= (at g0 0) 0)) (progn (print-err (cat "[FAIL] wrapper emit:\n" (at g0 2))) -1))
+                        (t (let ((p (check-header-parity jc hdr)))
+                             (if (or (< p 0) (< (check-op8-region jc) 0) (< (check-amev-region jc) 0))
+                               -1
+                               (check-wrapper-compiles root wd jc))))))
+                  (s1 (if (>= s0 0) (run-targets alien src wd re want specs) -1))
+                  (s2 (if (>= s1 0) (audit-a64 wd) -1))
+                  (s3 (if (>= s2 0) (run-host-checks root wd re htgt) -1))
+                  (s4 (if (>= s3 0) (run-cli-checks root wd re) -1))
+                  (s5 (if (>= s4 0)
+                        (run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
+                        -1))
+                  (s6 (if (>= s5 0) (check-cmake-prebuilt root wd) -1))
+                  (what (cat "4 ELF64 targets, " (str want) " hidden leaves, wrapper/header parity, ASan/UBSan +"
+                             " Valgrind + fuzz, fresh-JVM probes, prebuilt CMake, touch_cli wiring")))
+             (cond
+               ((< s6 0) (progn (print-err "[FAIL] test_android_leaf_s") 1))
+               ((> (+ s0 (+ s2 (+ s3 (+ s4 (+ s5 s6))))) 0)
+                (progn
+                  (print (cat "PASSED-WITH-SKIPS test_android_leaf_s (" what "; see [SKIP] lines above)"))
+                  (print "TOUCH_ANDROID_LEAF_S_OK")
+                  0))
+               (t (progn
+                    (print (cat "[PASS] test_android_leaf_s (" what ")"))
+                    (print "TOUCH_ANDROID_LEAF_S_OK")
+                    0))))))))))

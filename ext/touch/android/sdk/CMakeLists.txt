@@ -22,6 +22,8 @@ set(ALIEN_TOUCH_SDK_JNI_C "" CACHE FILEPATH "Optional pre-generated am_sdk_jni.c
 set(ALIEN_TOUCH_CORE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_leaf_s.o")
 set(ALIEN_TOUCH_CORE_AOT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_aot_leaf_s.o")
 set(ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_reload_leaf_s.o (dev only)")
+set(ALIEN_TOUCH_HOST_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_android_leaf_s.o (Java host leaves)")
+set(ALIEN_TOUCH_HOST_LEAF_JNI_C "" CACHE FILEPATH "Optional pre-generated am_android_leaf_jni.c")
 
 set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(ALIEN_REPO_ROOT "${AM_ROOT}/../..")
@@ -37,7 +39,7 @@ set(AM_LEAF_OBJS "")
 set(AM_LEAF_TGTS "")
 set(AM_NEED_BUILD OFF)
 if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_SDK_LEAF_OBJ}" STREQUAL "" OR
-   "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR
+   "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_HOST_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" STREQUAL "" OR (AM_NEED_RELOAD AND "${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" STREQUAL ""))
     set(AM_NEED_BUILD ON)
 endif()
@@ -90,6 +92,9 @@ function(am_configure_leaf prebuilt stem)
             add_custom_target(${stem}_obj DEPENDS "${_obj}" "${_hdr}")
         else()
             set(_src "${ALIEN_REPO_ROOT}/lib/touch/${stem}.aln")
+            if(ARGC GREATER 2)
+                set(_src "${ARGV2}/${stem}.aln")
+            endif()
             set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
             add_custom_command(
                 OUTPUT "${_obj}"
@@ -151,16 +156,38 @@ else()
         VERBATIM
     )
 endif()
+if(NOT "${ALIEN_TOUCH_HOST_LEAF_JNI_C}" STREQUAL "")
+    if(NOT EXISTS "${ALIEN_TOUCH_HOST_LEAF_JNI_C}")
+        message(FATAL_ERROR "ALIEN_TOUCH_HOST_LEAF_JNI_C not found at '${ALIEN_TOUCH_HOST_LEAF_JNI_C}'.")
+    endif()
+    set(AM_HOST_LEAF_JNI_C "${ALIEN_TOUCH_HOST_LEAF_JNI_C}")
+else()
+    if(NOT EXISTS "${ALIEN_RUNNER}")
+        message(FATAL_ERROR "ALIEN_RUNNER not found at '${ALIEN_RUNNER}'; build Alien ('make') or pass "
+                "-DALIEN_TOUCH_HOST_LEAF_JNI_C=<path>.")
+    endif()
+    set(AM_HOST_LEAF_JNI_C "${CMAKE_CURRENT_BINARY_DIR}/am_android_leaf_jni.c")
+    add_custom_command(
+        OUTPUT "${AM_HOST_LEAF_JNI_C}"
+        COMMAND "${ALIEN_RUNNER}" --lib-dir "${ALIEN_REPO_ROOT}/lib"
+                "${AM_ROOT}/android/gen_android_leaf_jni.aln" "${AM_HOST_LEAF_JNI_C}"
+        DEPENDS "${AM_ROOT}/android/gen_android_leaf_jni.aln" "${ALIEN_RUNNER}"
+        COMMENT "Generating C11 JNI wrappers am_android_leaf_jni.c"
+        VERBATIM
+    )
+endif()
 am_configure_leaf("${ALIEN_TOUCH_JNI_LEAF_OBJ}" am_jni_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_SDK_LEAF_OBJ}" am_sdk_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_LEAF_OBJ}" am_core_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" am_core_aot_leaf_s)
+am_configure_leaf("${ALIEN_TOUCH_HOST_LEAF_OBJ}" am_android_leaf_s "${AM_ROOT}/android")
 if(AM_NEED_RELOAD)
     am_configure_leaf("${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" am_core_reload_leaf_s)
 endif()
 
 set(AM_SOURCES
     "${AM_ROOT}/android/am_jni_bridge.c"
+    "${AM_HOST_LEAF_JNI_C}"
     "${AM_SDK_JNI_C}"
     "${AM_ROOT}/core/am_ambp_stream.c"
     "${AM_ROOT}/core/am_layout_v2.c"

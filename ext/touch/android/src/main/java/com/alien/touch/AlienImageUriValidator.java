@@ -1,6 +1,7 @@
 package com.alien.touch;
 
-/** Pure Wave 3 URI, asset-ID, and deep-link route grammar validator (O(n), zero Android SDK deps). */
+/** Wave 3 URI, asset-ID, and deep-link route grammar validator (O(n), zero Android SDK deps); the byte grammar
+ * runs in the Typed Alien-S leaf am_and_s_uri, which binds libalien_touch_jni lazily on first call. */
 public final class AlienImageUriValidator {
     private AlienImageUriValidator() {}
 
@@ -12,25 +13,23 @@ public final class AlienImageUriValidator {
     public static final String BUNDLE_SCHEME = "bundle://";
     public static final String HTTPS_SCHEME  = "https://";
 
-    private static boolean isLowerAlNum(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
-    private static boolean isAsciiAlNum(char c) { return (c >= 'A' && c <= 'Z') || isLowerAlNum(c); }
-
-    /** Match lowercase ASCII asset id [a-z0-9_]{1,64} exactly. */
-    public static boolean isValidAssetId(String id) {
-        if (id == null) return false;
-        int n = id.length();
-        if (n < 1 || n > MAX_ASSET_ID_BYTES) return false;
-        for (int i = 0; i < n; i++) {
-            char c = id.charAt(i);
-            if (!isLowerAlNum(c) && c != '_') return false;
-        }
-        return true;
+    /* Every grammar is ASCII-only. nativeLeafUri reads the String's UTF-16 units in 256-unit GetStringRegion chunks
+     * (0 Java heap bytes) and maps each non-ASCII unit, including each half of a surrogate pair, to one rejected
+     * byte, so byte index == char index. Modes are documented on am_and_s_uri; capped modes reject > 2,048 units in
+     * O(1) and uncapped mode 3 streams. The path modes 3 / 4 first apply the O(1) shape gate (non-empty, leading
+     * '/', no trailing '/' unless exactly "/"). */
+    private static long uri(String s, int mode) {
+        if (s == null) return 0L;
+        int n = s.length();
+        if ((mode == 3 || mode == 4) && (n == 0 || s.charAt(0) != '/' || (n > 1 && s.charAt(n - 1) == '/'))) return 0L;
+        return AlienJniBridge.leafUri(s, mode);
     }
 
+    /** Match lowercase ASCII asset id [a-z0-9_]{1,64} exactly. */
+    public static boolean isValidAssetId(String id) { return uri(id, 0) == 1L; }
+
     public static String parseBundleUri(String uri) {
-        if (uri == null || uri.length() > MAX_URI_BYTES || !uri.startsWith(BUNDLE_SCHEME)) return null;
-        String id = uri.substring(BUNDLE_SCHEME.length());
-        return isValidAssetId(id) ? id : null;
+        return (uri(uri, 1) == 1L) ? uri.substring(BUNDLE_SCHEME.length()) : null;
     }
 
     public static String canonicalBundleAssetKey(String assetId) {
@@ -38,72 +37,16 @@ public final class AlienImageUriValidator {
     }
 
     /** Lowercase ASCII DNS name (<= 253 bytes, >= 2 labels, final label starts with a letter). */
-    public static boolean isValidHttpsHost(String host) {
-        if (host == null) return false;
-        int n = host.length();
-        if (n < 3 || n > MAX_HOST_BYTES) return false;
-        int labelStart = 0, labelCount = 0, lastLabelStart = 0;
-        for (int i = 0; i <= n; i++) {
-            char c = (i == n) ? '.' : host.charAt(i);
-            if (c == '.') {
-                int len = i - labelStart;
-                if (len < 1 || len > MAX_HOST_LABEL_BYTES
-                        || !isLowerAlNum(host.charAt(labelStart)) || !isLowerAlNum(host.charAt(i - 1))) {
-                    return false;
-                }
-                lastLabelStart = labelStart;
-                labelCount++;
-                labelStart = i + 1;
-            } else if (!isLowerAlNum(c) && c != '-') {
-                return false;
-            }
-        }
-        char first = host.charAt(lastLabelStart);
-        return labelCount >= 2 && first >= 'a' && first <= 'z';
-    }
+    public static boolean isValidHttpsHost(String host) { return uri(host, 2) == 1L; }
 
-    private static boolean isValidPath(String path, boolean allowDots) {
-        if (path == null || path.isEmpty() || path.charAt(0) != '/') return false;
-        int n = path.length();
-        if (n == 1) return true;
-        if (path.charAt(n - 1) == '/') return false;
-        int segStart = 1;
-        for (int i = 1; i <= n; i++) {
-            char c = (i == n) ? '/' : path.charAt(i);
-            if (c == '/') {
-                int segLen = i - segStart;
-                if (segLen < 1) return false;
-                if (allowDots && ((segLen == 1 && path.charAt(segStart) == '.')
-                        || (segLen == 2 && path.charAt(segStart) == '.' && path.charAt(segStart + 1) == '.'))) {
-                    return false;
-                }
-                segStart = i + 1;
-            } else if (!isAsciiAlNum(c) && c != '_' && c != '-' && !(allowDots && c == '.')) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    public static boolean isValidHttpsImagePath(String path) { return isValidPath(path, true); }
+    public static boolean isValidHttpsImagePath(String path) { return uri(path, 3) == 1L; }
 
     /* Strict Wave 3 deep-link route grammar: "/" or "/seg(/seg)*" over [A-Za-z0-9_-], <= MAX_URI_BYTES. */
-    public static boolean isValidDeepLinkRoute(String route) {
-        return route != null && route.length() <= MAX_URI_BYTES && isValidPath(route, false);
-    }
+    public static boolean isValidDeepLinkRoute(String route) { return uri(route, 4) == 1L; }
 
     private static String[] parseHttpsHostPath(String uri, boolean allowDots) {
-        if (uri == null) return null;
-        int n = uri.length();
-        if (n < HTTPS_SCHEME.length() + 4 || n > MAX_URI_BYTES || !uri.startsWith(HTTPS_SCHEME)) return null;
-        int slash = uri.indexOf('/', HTTPS_SCHEME.length());
-        if (slash < 0) return null;
-        String host = uri.substring(HTTPS_SCHEME.length(), slash), path = uri.substring(slash);
-        if (host.indexOf('@') >= 0 || host.indexOf(':') >= 0 || !isValidHttpsHost(host)) return null;
-        if (path.indexOf('?') >= 0 || path.indexOf('#') >= 0 || path.indexOf('%') >= 0 || !isValidPath(path, allowDots)) {
-            return null;
-        }
-        return new String[]{host, path};
+        int slash = (int) uri(uri, allowDots ? 5 : 6);
+        return (slash <= 0) ? null : new String[]{uri.substring(HTTPS_SCHEME.length(), slash), uri.substring(slash)};
     }
 
     public static String[] parseHttpsImage(String uri)      { return parseHttpsHostPath(uri, true); }

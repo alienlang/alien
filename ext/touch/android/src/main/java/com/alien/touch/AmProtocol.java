@@ -1,11 +1,8 @@
 package com.alien.touch;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -409,56 +406,13 @@ public final class AmProtocol {
         return !((evKind == EV_LONG_PRESS || evKind == EV_SWIPE) && viewKind == VIEW_SPACER);
     }
 
+    /* Prop defaults/envelopes, saturating LazyList geometry, strict UTF-8, AMEV/AMEF codecs: am_android_leaf_s.aln. */
     public static int i32PropDefault(int propId) {
-        switch (propId) {
-            case PROP_FG_RGBA:      return 0x000000FF;
-            case PROP_FONT_SIZE_Q4: return 224;
-            case PROP_FONT_WEIGHT:  return 400;
-            case PROP_OPACITY_Q8:   return 255;
-            case PROP_ENABLED:      return 1;
-            case PROP_SCALE_Q8:     return 256;
-            default:                return 0;
-        }
+        return (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_PROP_DEFAULT, propId, 0L);
     }
 
     public static boolean isValidI32PropValue(int propId, int val) {
-        switch (propId) {
-            case PROP_BG_RGBA: case PROP_FG_RGBA: case PROP_BORDER_RGBA:
-            case PROP_TEXT_REV: case PROP_FIELD_ID: case PROP_Z_INDEX:
-                return true;
-            case PROP_FONT_SIZE_Q4: case PROP_SCALE_Q8:
-                return val >= 16 && val <= 4096;
-            case PROP_FONT_WEIGHT:
-                return val >= 100 && val <= 900;
-            case PROP_RADIUS_Q4: case PROP_BORDER_W_Q4: case PROP_SCROLL_CONTENT_H:
-                return val >= 0 && val <= AM_Q4_COORD_MAX;
-            case PROP_OPACITY_Q8:
-                return val >= 0 && val <= 255;
-            case PROP_CHECKED: case PROP_ENABLED: case PROP_CLIP:
-            case PROP_REFRESHING: case PROP_FOCUSED:
-                return val == 0 || val == 1;
-            case PROP_MAX_LINES:
-                return val >= 0 && val <= 65535;
-            case PROP_TEXT_ALIGN: case PROP_IMAGE_FIT:
-            case PROP_NAV_TRANSITION: case PROP_SHEET_DETENT:
-                return val >= 0 && val <= 2;
-            case PROP_IMAGE_ASPECT_Q4:
-                return val >= 0 && val <= 256;
-            case PROP_A11Y_TRAITS:
-                return (val & ~0x07) == 0;
-            case PROP_TRANSLATE_X_Q4: case PROP_TRANSLATE_Y_Q4:
-                return val >= AM_Q4_COORD_MIN && val <= AM_Q4_COORD_MAX;
-            case PROP_ROTATE_Q4:
-                return val >= -5760 && val <= 5760;
-            case PROP_ANIM_DURATION_MS:
-                return val >= 0 && val <= 10000;
-            case PROP_ANIM_CURVE:
-                return val >= 0 && val <= 3;
-            case PROP_INPUT_TYPE: case PROP_RETURN_KEY:
-                return val >= 0 && val <= 4;
-            default:
-                return false;
-        }
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_PROP_OK, propId, val) != 0L;
     }
 
     public static String viewKindName(int kind) {
@@ -468,45 +422,33 @@ public final class AmProtocol {
     public static long clampLong(long v, long lo, long hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
     /** Saturating signed 64-bit addition (mirrors C am_sat_add_i64). */
-    public static long satAddLong(long a, long b) {
-        long r = a + b;
-        return (((a ^ r) & (b ^ r)) < 0L) ? ((a >= 0L) ? Long.MAX_VALUE : Long.MIN_VALUE) : r;
-    }
+    public static long satAddLong(long a, long b) { return AlienJniBridge.leaf(AlienJniBridge.LEAF_SAT_ADD, a, b); }
 
     /** Saturating signed 64-bit subtraction (mirrors C am_sat_sub_i64). */
-    public static long satSubLong(long a, long b) {
-        long r = a - b;
-        return (((a ^ b) & (a ^ r)) < 0L) ? ((a >= 0L) ? Long.MAX_VALUE : Long.MIN_VALUE) : r;
+    public static long satSubLong(long a, long b) { return AlienJniBridge.leaf(AlienJniBridge.LEAF_SAT_SUB, a, b); }
+
+    /** Max LazyList window span in Q4 at the live scale (0 for a non-positive scale). */
+    public static long lazyMaxWindowSpanQ4(long displayScaleQ4) {
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_SPAN, displayScaleQ4, 0L);
     }
 
-    public static long lazyMaxWindowSpanQ4(long displayScaleQ4) { return (AM_WINDOW_SPAN_MAX_PX * 256L) / displayScaleQ4; }
-    public static long lazyPhysSurfaceQ4(long displayScaleQ4)   { return 2L * lazyMaxWindowSpanQ4(displayScaleQ4); }
+    public static long lazyPhysSurfaceQ4(long displayScaleQ4) { return 2L * lazyMaxWindowSpanQ4(displayScaleQ4); }
 
     public static int lazyMaxRows(long displayScaleQ4, int itemHQ4) {
-        long bySpan = lazyMaxWindowSpanQ4(displayScaleQ4) / (long) itemHQ4;
-        return (bySpan > AM_MAX_LAZY_ROWS) ? AM_MAX_LAZY_ROWS : (bySpan < 0L ? 0 : (int) bySpan);
+        return (int) AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_ROWS, displayScaleQ4, itemHQ4);
     }
 
     public static long lazyLogicalBaseQ4(long windowOriginYQ4, long windowSpanQ4,
                                          long contentHQ4, long displayScaleQ4) {
-        long sPhys = lazyPhysSurfaceQ4(displayScaleQ4);
-        if (contentHQ4 <= sPhys) return 0L;
-        long ideal = satSubLong(windowOriginYQ4, satSubLong(sPhys, windowSpanQ4) / 2L);
-        return clampLong(ideal, 0L, satSubLong(contentHQ4, sPhys));
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_BASE, windowOriginYQ4, windowSpanQ4,
+            contentHQ4, displayScaleQ4, 0L, 0L, 0L);
     }
 
     public static boolean lazyIsViewportCovered(long y, long contentHQ4, long listFrameHQ4,
                                                 long logicalBaseYQ4, long sPhys,
                                                 long windowOriginYQ4, long windowSpanQ4) {
-        long maxScroll = Math.max(0L, satSubLong(contentHQ4, listFrameHQ4));
-        if (y < 0L || y > maxScroll) return false;
-        long yEnd = satAddLong(y, listFrameHQ4);
-        long needStart = clampLong(y, 0L, contentHQ4);
-        long needEnd = clampLong(yEnd, 0L, contentHQ4);
-        if (needStart >= needEnd) return true;
-        boolean surfaceOk = (contentHQ4 <= sPhys)
-            || (y >= logicalBaseYQ4 && yEnd <= satAddLong(logicalBaseYQ4, sPhys));
-        return surfaceOk && needStart >= windowOriginYQ4 && needEnd <= satAddLong(windowOriginYQ4, windowSpanQ4);
+        return AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_COVERED, y, contentHQ4, listFrameHQ4,
+            logicalBaseYQ4, sPhys, windowOriginYQ4, windowSpanQ4) != 0L;
     }
 
     public static int rdU8(byte[] b, int off)  { return b[off] & 0xFF; }
@@ -532,30 +474,18 @@ public final class AmProtocol {
     public static void wrI64(byte[] b, int off, long v) { wrU32(b, off, v & 0xFFFFFFFFL); wrU32(b, off + 4, (v >>> 32) & 0xFFFFFFFFL); }
 
     private static final byte[] EMPTY_BYTES = new byte[0];
-    private static final ThreadLocal<CharsetDecoder> STRICT_UTF8_DECODER =
-        ThreadLocal.withInitial(() -> StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT));
 
-    /** Strictly decode UTF-8 bytes, throwing IllegalArgumentException on malformed UTF-8. */
+    /** Strictly decode UTF-8 bytes (Alien-S RFC 3629 validator); throws IllegalArgumentException when malformed. */
     public static String decodeUtf8Strict(byte[] b, int off, int len) {
         if (b == null || off < 0 || len < 0 || off > b.length - len) {
             throw new IllegalArgumentException("Invalid UTF-8 slice");
         }
         if (len == 0) return "";
-        int end = off + len;
-        boolean ascii = true;
-        for (int i = off; i < end; i++) {
-            if (b[i] < 0) { ascii = false; break; }
+        if (AlienJniBridge.leafCall(AlienJniBridge.LEAF_UTF8, b, off, len, null, null, 0L, 0L, 0L, 0L, 0L, 0L)
+                != 1L) {
+            throw new IllegalArgumentException("Invalid UTF-8 sequence in wire payload");
         }
-        if (ascii) return new String(b, off, len, StandardCharsets.US_ASCII);
-        CharsetDecoder dec = STRICT_UTF8_DECODER.get();
-        dec.reset();
-        try {
-            return dec.decode(ByteBuffer.wrap(b, off, len)).toString();
-        } catch (CharacterCodingException e) {
-            throw new IllegalArgumentException("Invalid UTF-8 sequence in wire payload", e);
-        }
+        return new String(b, off, len, StandardCharsets.UTF_8);
     }
 
     /** Zero-allocation bounded UTF-8 byte-length check matching StandardCharsets.UTF_8 exactly. */
@@ -613,42 +543,27 @@ public final class AmProtocol {
         return (s == null || s.isEmpty()) ? EMPTY_BYTES : s.getBytes(StandardCharsets.UTF_8);
     }
 
-    /* AMEV v1 Encoders & AMEF v1 Decoder */
+    /* AMEV v1 Encoders & AMEF v1 Decoder (wire layout owned by am_and_s_amev / am_and_s_amef) */
 
-    private static void wrAmevHeader(byte[] dst, long viewEpoch, long lastFrameSeq, int flags, long count) {
-        wrU32(dst, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
-        wrU16(dst, 4, AM_PROTO_VERSION);
-        wrU16(dst, 6, flags);
-        wrU32(dst, 8, viewEpoch);
-        wrU32(dst, 12, lastFrameSeq);
-        wrU32(dst, 16, count);
-    }
-
-    private static void wrAmevRec(byte[] dst, int r, int kind, int strLen, long targetNodeId,
-                                  long handlerId, long timestampMs, long arg0,
-                                  int arg1, int arg2, int arg3, int arg4, long auxSeq) {
-        dst[r] = (byte) (kind & 0xFF);
-        dst[r + 1] = 0;
-        wrU16(dst, r + 2, strLen);
-        wrU32(dst, r + 4, targetNodeId);
-        wrU32(dst, r + 8, handlerId);
-        wrU32(dst, r + 12, timestampMs);
-        wrI64(dst, r + 16, arg0);
-        wrI32(dst, r + 24, arg1);
-        wrI32(dst, r + 28, arg2);
-        wrI32(dst, r + 32, arg3);
-        wrI32(dst, r + 36, arg4);
-        wrU32(dst, r + 40, auxSeq);
+    private static int amev(int mode, byte[] dst, byte[] str, long viewEpoch, long lastFrameSeq, int flags,
+                            long f3, long f4, long f5, long f6, long f7, long f8, long f9, long f10,
+                            long f11, long f12) {
+        int r = AlienJniBridge.leafAmev(mode, dst, str, viewEpoch, lastFrameSeq, flags,
+            f3, f4, f5, f6, f7, f8, f9, f10, f11, f12);
+        if (r == -1) throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
+        return r;
     }
 
     public static int encodeEmptyAmevInto(byte[] dst, long viewEpoch, long lastFrameSeq, int flags) {
-        wrAmevHeader(dst, viewEpoch, lastFrameSeq, flags, 0L);
+        if (amev(0, dst, null, viewEpoch, lastFrameSeq, flags, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L) < 0) {
+            throw new IllegalArgumentException("AMEV destination shorter than 20 bytes");
+        }
         return AM_AMEV_HDR_SIZE;
     }
 
     public static byte[] encodeEmptyAmev(long viewEpoch, long lastFrameSeq, int flags) {
         byte[] buf = new byte[AM_AMEV_HDR_SIZE];
-        wrAmevHeader(buf, viewEpoch, lastFrameSeq, flags, 0L);
+        encodeEmptyAmevInto(buf, viewEpoch, lastFrameSeq, flags);
         return buf;
     }
 
@@ -658,15 +573,8 @@ public final class AmProtocol {
                                             long timestampMs, long arg0,
                                             int arg1, int arg2, int arg3, int arg4,
                                             long auxSeq, byte[] strBytes) {
-        int strLen = (strBytes == null) ? 0 : strBytes.length;
-        if (strLen > AM_STR_MAX_BYTES) throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
-        int total = AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE + strLen;
-        if (dst == null || dst.length < total) return -total;
-        wrAmevHeader(dst, viewEpoch, lastFrameSeq, flags, 1L);
-        wrAmevRec(dst, AM_AMEV_HDR_SIZE, kind, strLen, targetNodeId, handlerId, timestampMs,
+        return amev(1, dst, strBytes, viewEpoch, lastFrameSeq, flags, kind, targetNodeId, handlerId, timestampMs,
             arg0, arg1, arg2, arg3, arg4, auxSeq);
-        if (strLen > 0) System.arraycopy(strBytes, 0, dst, AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE, strLen);
-        return total;
     }
 
     public static byte[] encodeSingleEvent(long viewEpoch, long lastFrameSeq, int flags,
@@ -674,8 +582,10 @@ public final class AmProtocol {
                                            long timestampMs, long arg0,
                                            int arg1, int arg2, int arg3, int arg4,
                                            long auxSeq, String optUtf8Text) {
-        byte[] strBytes = encodeUtf8(optUtf8Text);
-        if (strBytes.length > AM_STR_MAX_BYTES) {
+        /* O(1) pre-cap: a String of > 65,535 UTF-16 units always encodes to > 65,535 UTF-8 bytes. */
+        byte[] strBytes = (optUtf8Text != null && optUtf8Text.length() > AM_STR_MAX_BYTES) ? null
+            : encodeUtf8(optUtf8Text);
+        if (strBytes == null || strBytes.length > AM_STR_MAX_BYTES) {
             throw new IllegalArgumentException("AMEV string payload exceeds 65535 bytes");
         }
         byte[] buf = new byte[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE + strBytes.length];
@@ -691,14 +601,8 @@ public final class AmProtocol {
                                                   int safeTopQ4, int safeBotQ4,
                                                   int safeLeftQ4, int safeRightQ4,
                                                   int keyboardBotQ4, long measureEnvGen) {
-        int total = AM_AMEV_HDR_SIZE + 2 * AM_AMEV_REC_HDR_SIZE;
-        if (dst == null || dst.length < total) return -total;
-        wrAmevHeader(dst, viewEpoch, lastFrameSeq, flags, 2L);
-        wrAmevRec(dst, AM_AMEV_HDR_SIZE, EV_VIEWPORT, 0, 0L, 0L, timestampMs,
-            displayScaleQ4, wQ4, hQ4, safeTopQ4, safeBotQ4, measureEnvGen);
-        wrAmevRec(dst, AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE, EV_INSETS, 0, 0L, 0L, timestampMs,
-            0L, safeLeftQ4, safeRightQ4, keyboardBotQ4, 0, measureEnvGen);
-        return total;
+        return amev(2, dst, null, viewEpoch, lastFrameSeq, flags, timestampMs, displayScaleQ4, wQ4, hQ4,
+            safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4, measureEnvGen);
     }
 
     public static byte[] encodeViewportAndInsets(long viewEpoch, long lastFrameSeq, int flags,
@@ -746,37 +650,18 @@ public final class AmProtocol {
         if (len > bytes.length || len < AM_AMEF_HDR_SIZE || len > AM_EFFECT_BUF_BYTES) {
             throw new IllegalArgumentException("Invalid AMEF length: " + len);
         }
-        int magic = rdI32(bytes, 0);
-        if (magic != AM_MAGIC_AMEF) throw new IllegalArgumentException("Bad AMEF magic: 0x" + Integer.toHexString(magic));
-        if (rdU16(bytes, 4) != AM_PROTO_VERSION || rdU16(bytes, 6) != 0) {
-            throw new IllegalArgumentException("Invalid AMEF version/flags");
-        }
-        long codeEpoch = rdU32(bytes, 8);
-        long countLong = rdU32(bytes, 12);
-        if (countLong > AM_MAX_EFFECTS_LIVE) {
-            throw new IllegalArgumentException("AMEF effect count exceeds cap: " + countLong);
-        }
-        int count = (int) countLong;
+        /* recs = [code_epoch, (effect_id, kind | off << 8 | len << 40)...]; every record is >= 8 bytes. */
+        long[] recs = new long[1 + 2 * Math.min(AM_MAX_EFFECTS_LIVE, (len - AM_AMEF_HDR_SIZE) / 8)];
+        int count = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMEF, bytes, len, recs, null, 0L, 0L, 0L, 0L);
+        if (count < 0) throw new IllegalArgumentException("Malformed AMEF packet (reason " + (-count) + ")");
         List<AmEffectRecord> list = new ArrayList<AmEffectRecord>(count);
-        int pos = AM_AMEF_HDR_SIZE;
         for (int i = 0; i < count; i++) {
-            if (pos > len - 8) throw new IllegalArgumentException("Truncated AMEF record");
-            long effId = rdU32(bytes, pos);
-            int kind = rdU8(bytes, pos + 4);
-            int reserved = rdU8(bytes, pos + 5);
-            int payloadLen = rdU16(bytes, pos + 6);
-            pos += 8;
-            if (reserved != 0 || pos > len - payloadLen) {
-                throw new IllegalArgumentException("Malformed AMEF record header/payload");
-            }
-            byte[] payload = new byte[payloadLen];
-            System.arraycopy(bytes, pos, payload, 0, payloadLen);
-            String utf8 = decodeUtf8Strict(bytes, pos, payloadLen);
-            pos += payloadLen;
-            list.add(new AmEffectRecord(effId, kind, payload, utf8));
+            long w = recs[2 + 2 * i];
+            int off = (int) ((w >>> 8) & 0xFFFFFFFFL), plen = (int) (w >>> 40);
+            list.add(new AmEffectRecord(recs[1 + 2 * i], (int) (w & 0xFF), Arrays.copyOfRange(bytes, off, off + plen),
+                new String(bytes, off, plen, StandardCharsets.UTF_8)));
         }
-        if (pos != len) throw new IllegalArgumentException("Trailing bytes in AMEF packet");
-        return new AmEffectPacket(codeEpoch, list);
+        return new AmEffectPacket(recs[0], list);
     }
 
     /* Unboxed Primitive O(1) Hash Containers (Zero Long Boxing on Hot Path) */
