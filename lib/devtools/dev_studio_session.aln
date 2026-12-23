@@ -10,6 +10,7 @@
   (import touch.devtools :as dt)
   (import devtools.dev_studio_lint :as lint)
   (import devtools.dev_studio_render :as ru)
+  (import devtools.dev_studio_diff :as sdiff)
   (import devtools.dev_studio_touch :as trt)
   (import devtools.dev_studio_game :as grt)
   (import devtools.dev_studio_browser :as brt)
@@ -20,9 +21,11 @@
           session-start session-reload session-input-tap session-input-drag
           session-input-scroll session-input-key session-input-text session-input-resize
           session-step session-inspect session-inspect-json session-inspect-human
-          session-capture-png session-capture-gif
+          session-mark-inspect session-inspect-diff
+          session-capture-png session-capture-gif session-capture-diff
           session-snapshot-save session-snapshot-restore session-snapshot-list
-          session-replay-json session-export-test session-reload-json
+          session-replay-json session-replay-filmstrip session-export-test session-reload-json
+          session-amdp-export session-amdp-meta session-live-rev session-retained-bytes
           session-state-hash session-has-secret?
           session-with-measured-us session-status-json session-error-json)
 
@@ -32,6 +35,12 @@
   (def- MAX-TAPE-BYTES () -> i64 524288)
   ;; Maximum labeled snapshots stored concurrently per session.
   (def- MAX-SNAPS () -> i64 32)
+  ;; Maximum cumulative retained snapshot visual+state bytes per session (32 MiB).
+  (def- MAX-SNAP-BYTES () -> i64 33554432)
+  ;; Maximum single key input byte length.
+  (def- MAX-KEY-BYTES () -> i64 64)
+  ;; Maximum single text input byte length.
+  (def- MAX-TEXT-BYTES () -> i64 4096)
   ;; Maximum replay JSON turns accepted per replay call.
   (def- MAX-REPLAY-TURNS () -> i64 1000)
   ;; Maximum cumulative simulated ticks per replay call.
@@ -48,6 +57,15 @@
     (SnapTouch (sn trt/TouchSnap))
     (SnapGame (sn grt/GameSnap))
     (SnapBrowser (sn brt/BrowserSnap)))
+
+  ;; Complete immutable snapshot entry capturing restorable engine state plus exact snapshot-time
+  ;; InspectBaseline and lossless RLE-encoded RGBA8 frame (so diffs compare true historical visuals).
+  (struct SnapEntry
+    (payload SnapPayload)
+    (base sdiff/InspectBaseline)
+    (vw i64)
+    (vh i64)
+    (frame-rle str))
 
   ;; One recorded deterministic session transition (input, step, reload, snapshot save/restore).
   (struct TapeTurn
@@ -66,7 +84,7 @@
     (init-vw i64)
     (init-vh i64)
     (eng EngineState)
-    (snaps (map str SnapPayload))
+    (snaps (map str SnapEntry))
     (tape (list TapeTurn))
     (tape-len i64)
     (tape-bytes i64)
@@ -77,7 +95,9 @@
     (last-recompiled-fns i64)
     (last-ambc-bytes i64)
     (last-amdp-bytes i64)
-    (last-diffs (list dt/DevStateDiff)))
+    (last-diffs (list dt/DevStateDiff))
+    (last-inspect (res/Option sdiff/InspectBaseline))
+    (state-rev i64))
 
   ;; Return current viewport width in logical pixels.
   (def devsession-vw ((s DevSession)) -> i64
@@ -116,7 +136,7 @@
     (match eng ((EngBrowser rt) (brt/browser-rt-focus-password? rt)) (_ nil)))
 
   ;; Append one TapeTurn in O(1), marking tape-truncated on overflow and sticking tape-has-secret across clears/restores.
-  (def- push-turn-sec ((s DevSession) (eng EngineState) (snaps (map str SnapPayload))
+  (def- push-turn-sec ((s DevSession) (eng EngineState) (snaps (map str SnapEntry))
                        (turn TapeTurn) (rel-us i64) (rel-mode str) (rec-fns i64)
                        (ambc i64) (amdp i64) (diffs (list dt/DevStateDiff)) (sec-in bool)) -> DevSession
     (let* ((tlen (devsession-tape-len s))
@@ -125,19 +145,20 @@
            (over (or (devsession-tape-truncated s)
                      (fx>= tlen (MAX-TAPE-TURNS))
                      (fx> (fx+ tbytes add-b) (MAX-TAPE-BYTES))))
-           (sec1 (or (devsession-tape-has-secret s) sec-in (eng-has-secret? eng))))
+           (sec1 (or (devsession-tape-has-secret s) sec-in (eng-has-secret? eng)))
+           (rev1 (fx+ (devsession-state-rev s) 1)))
       (if over
         (make-devsession (devsession-mode s) (devsession-app s) (devsession-init-src s)
                          (devsession-init-vw s) (devsession-init-vh s) eng snaps
                          (devsession-tape s) tlen tbytes t sec1
-                         rel-us rel-mode rec-fns ambc amdp diffs)
+                         rel-us rel-mode rec-fns ambc amdp diffs (devsession-last-inspect s) rev1)
         (make-devsession (devsession-mode s) (devsession-app s) (devsession-init-src s)
                          (devsession-init-vw s) (devsession-init-vh s) eng snaps
                          (cons turn (devsession-tape s)) (fx+ tlen 1) (fx+ tbytes add-b) nil sec1
-                         rel-us rel-mode rec-fns ambc amdp diffs))))
+                         rel-us rel-mode rec-fns ambc amdp diffs (devsession-last-inspect s) rev1))))
 
   ;; Append one non-secret TapeTurn in O(1), still observing sticky secret flags and post-step secret state.
-  (def- push-turn ((s DevSession) (eng EngineState) (snaps (map str SnapPayload))
+  (def- push-turn ((s DevSession) (eng EngineState) (snaps (map str SnapEntry))
                    (turn TapeTurn) (rel-us i64) (rel-mode str) (rec-fns i64)
                    (ambc i64) (amdp i64) (diffs (list dt/DevStateDiff))) -> DevSession
     (push-turn-sec s eng snaps turn rel-us rel-mode rec-fns ambc amdp diffs nil))
@@ -172,14 +193,14 @@
             (res/Ok (make-devsession "touch" app isrc (trt/touchrt-vw rt) (trt/touchrt-vh rt)
                                      (EngTouch rt) (map) nil 0 (len isrc) trunc0 nil 0 "cold"
                                      (trt/touchrt-recompiled-fns rt) (trt/touchrt-ambc-bytes rt)
-                                     (trt/touchrt-amdp-bytes rt) nil)))))
+                                     (trt/touchrt-amdp-bytes rt) nil (res/None) 1)))))
         ((equal mode "game")
          (match (grt/game-rt-init app src vw vh)
            ((res/Err e) (res/Err e))
            ((res/Ok rt)
             (res/Ok (make-devsession "game" app isrc (grt/gamert-vw rt) (grt/gamert-vh rt)
                                      (EngGame rt) (map) nil 0 (len isrc) trunc0 nil 0 "cold"
-                                     0 (grt/gamert-agdl-bytes rt) 0 nil)))))
+                                     0 (grt/gamert-agdl-bytes rt) 0 nil (res/None) 1)))))
         ((equal mode "browser")
          (match (brt/browser-rt-init app src vw vh)
            ((res/Err e) (res/Err e))
@@ -188,7 +209,7 @@
                    (init-s (if sec "" isrc)))
               (res/Ok (make-devsession "browser" app init-s (brt/browserrt-vw rt) (brt/browserrt-vh rt)
                                        (EngBrowser rt) (map) nil 0 (len init-s) trunc0 sec 0 "cold"
-                                       0 0 0 nil))))))
+                                       0 0 0 nil (res/None) 1))))))
         (t (res/Err (cat "unknown mode (expected touch|game|browser): " mode))))))
 
   ;; ---------------------------------------------------------------------------
@@ -209,7 +230,7 @@
                        (if is-reload u (devsession-last-reload-us s))
                        (devsession-last-reload-mode s) (devsession-last-recompiled-fns s)
                        (devsession-last-ambc-bytes s) (devsession-last-amdp-bytes s)
-                       (devsession-last-diffs s))))
+                       (devsession-last-diffs s) (devsession-last-inspect s) (devsession-state-rev s))))
 
   ;; Hot-reload app source in place preserving live state, computing DevStateDiff, and recording tape turn.
   (def session-reload ((s DevSession) (src str) (elapsed-us i64)) -> (res/Result DevSession str)
@@ -268,35 +289,39 @@
         ((EngGame rt) (res/Ok (with-eng s (EngGame rt) turn)))
         ((EngBrowser rt) (match (brt/browser-rt-scroll rt dy-px) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngBrowser r) turn))))))))
 
-  ;; Dispatch key input event, classifying password targets at input time and scrubbing password keystrokes from tape.
+  ;; Dispatch key input event, enforcing MAX-KEY-BYTES and scrubbing password keystrokes from tape.
   (def session-input-key ((s DevSession) (key str)) -> (res/Result DevSession str)
-    (let* ((pwd-pre (eng-focus-pwd? (devsession-eng s)))
-           (turn (make-tapeturn "key" 0 0 0 0 (if pwd-pre "[REDACTED]" key))))
-      (match (devsession-eng s)
-        ((EngTouch rt) (match (trt/touch-rt-key rt key) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngTouch r) turn)))))
-        ((EngGame rt) (match (grt/game-rt-key rt key) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngGame r) turn)))))
-        ((EngBrowser rt)
-         (match (brt/browser-rt-key rt key)
-           ((res/Err e) (res/Err e))
-           ((res/Ok r)
-            (let* ((sec (or pwd-pre (brt/browser-rt-focus-password? r) (brt/browser-rt-has-secret? r)))
-                   (t1 (if sec (make-tapeturn "key" 0 0 0 0 "[REDACTED]") turn)))
-              (res/Ok (with-eng-sec s (EngBrowser r) t1 sec)))))))))
+    (if (fx> (len key) (MAX-KEY-BYTES))
+      (res/Err "key input exceeds 64-byte cap")
+      (let* ((pwd-pre (eng-focus-pwd? (devsession-eng s)))
+             (turn (make-tapeturn "key" 0 0 0 0 (if pwd-pre "[REDACTED]" key))))
+        (match (devsession-eng s)
+          ((EngTouch rt) (match (trt/touch-rt-key rt key) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngTouch r) turn)))))
+          ((EngGame rt) (match (grt/game-rt-key rt key) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngGame r) turn)))))
+          ((EngBrowser rt)
+           (match (brt/browser-rt-key rt key)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r)
+              (let* ((sec (or pwd-pre (brt/browser-rt-focus-password? r) (brt/browser-rt-has-secret? r)))
+                     (t1 (if sec (make-tapeturn "key" 0 0 0 0 "[REDACTED]") turn)))
+                (res/Ok (with-eng-sec s (EngBrowser r) t1 sec))))))))))
 
-  ;; Dispatch text input event, classifying password targets at input time and scrubbing password bytes from tape.
+  ;; Dispatch text input event, enforcing MAX-TEXT-BYTES and scrubbing password bytes from tape.
   (def session-input-text ((s DevSession) (node-id i64) (txt str)) -> (res/Result DevSession str)
-    (let* ((pwd-pre (eng-focus-pwd? (devsession-eng s)))
-           (turn (make-tapeturn "text" node-id 0 0 0 (if pwd-pre "[REDACTED]" txt))))
-      (match (devsession-eng s)
-        ((EngTouch rt) (match (trt/touch-rt-text rt node-id txt) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngTouch r) turn)))))
-        ((EngGame rt) (match (grt/game-rt-key rt txt) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngGame r) turn)))))
-        ((EngBrowser rt)
-         (match (brt/browser-rt-text rt txt)
-           ((res/Err e) (res/Err e))
-           ((res/Ok r)
-            (let* ((sec (or pwd-pre (brt/browser-rt-focus-password? r) (brt/browser-rt-has-secret? r)))
-                   (t1 (if sec (make-tapeturn "text" node-id 0 0 0 "[REDACTED]") turn)))
-              (res/Ok (with-eng-sec s (EngBrowser r) t1 sec)))))))))
+    (if (fx> (len txt) (MAX-TEXT-BYTES))
+      (res/Err "text input exceeds 4096-byte cap")
+      (let* ((pwd-pre (eng-focus-pwd? (devsession-eng s)))
+             (turn (make-tapeturn "text" node-id 0 0 0 (if pwd-pre "[REDACTED]" txt))))
+        (match (devsession-eng s)
+          ((EngTouch rt) (match (trt/touch-rt-text rt node-id txt) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngTouch r) turn)))))
+          ((EngGame rt) (match (grt/game-rt-key rt txt) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (with-eng s (EngGame r) turn)))))
+          ((EngBrowser rt)
+           (match (brt/browser-rt-text rt txt)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r)
+              (let* ((sec (or pwd-pre (brt/browser-rt-focus-password? r) (brt/browser-rt-has-secret? r)))
+                     (t1 (if sec (make-tapeturn "text" node-id 0 0 0 "[REDACTED]") turn)))
+                (res/Ok (with-eng-sec s (EngBrowser r) t1 sec))))))))))
 
   ;; Resize viewport to validated vw x vh and record turn onto tape.
   (def session-input-resize ((s DevSession) (vw i64) (vh i64)) -> (res/Result DevSession str)
@@ -344,6 +369,198 @@
   ;; Build concise human-readable summary of current session inspection payload.
   (def session-inspect-human ((s DevSession)) -> str
     (lint/format-inspect-human (session-inspect s)))
+
+  ;; Store current InspectPayload as the session's last-inspect watermark for subsequent --diff-only calls.
+  (def session-mark-inspect ((s DevSession)) -> DevSession
+    (let ((base (sdiff/baseline-from-payload (session-inspect s))))
+      (make-devsession (devsession-mode s) (devsession-app s) (devsession-init-src s)
+                       (devsession-init-vw s) (devsession-init-vh s) (devsession-eng s)
+                       (devsession-snaps s) (devsession-tape s) (devsession-tape-len s)
+                       (devsession-tape-bytes s) (devsession-tape-truncated s)
+                       (devsession-tape-has-secret s) (devsession-last-reload-us s)
+                       (devsession-last-reload-mode s) (devsession-last-recompiled-fns s)
+                       (devsession-last-ambc-bytes s) (devsession-last-amdp-bytes s)
+                       (devsession-last-diffs s) (res/Some base) (devsession-state-rev s))))
+
+  ;; Sum key + value byte lengths across a string map for memory quota accounting.
+  (def- str-map-bytes ((ks (list str)) (m (map str str)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (str-map-bytes (cdr ks) m (fx+ acc (fx+ (len k) (fx+ (len (get m k)) 32)))))))
+
+  ;; Sum retained string & struct bytes across a StudioBox list.
+  (def- s-boxes-bytes ((bs (list lint/StudioBox)) (acc i64)) -> i64
+    (if (null bs)
+      acc
+      (let ((b (car bs)))
+        (s-boxes-bytes (cdr bs)
+          (fx+ acc (fx+ 160 (fx+ (len (lint/studiobox-kind b))
+                                 (fx+ (len (lint/studiobox-key b)) (len (lint/studiobox-text b))))))))))
+
+  ;; Sum retained string & struct bytes across a LintWarn list.
+  (def- s-warns-bytes ((ws (list lint/LintWarn)) (acc i64)) -> i64
+    (if (null ws)
+      acc
+      (let ((w (car ws)))
+        (s-warns-bytes (cdr ws)
+          (fx+ acc (fx+ 64 (fx+ (len (lint/lintwarn-code w))
+                                (fx+ (len (lint/lintwarn-severity w))
+                                     (fx+ (len (lint/lintwarn-key w)) (len (lint/lintwarn-detail w)))))))))))
+
+  ;; Estimate retained bytes of one InspectBaseline (boxes + warnings + state-map).
+  (def- baseline-retained-bytes ((b sdiff/InspectBaseline)) -> i64
+    (let ((sm (sdiff/inspectbaseline-state-map b)))
+      (fx+ 128
+           (fx+ (str-map-bytes (map-keys sm) sm 0)
+                (fx+ (s-boxes-bytes (sdiff/inspectbaseline-boxes b) 0)
+                     (s-warns-bytes (sdiff/inspectbaseline-warnings b) 0))))))
+
+  ;; Estimate retained bytes of one SnapPayload (cloned engine snapshot state).
+  (def- snap-payload-bytes ((pl SnapPayload)) -> i64
+    (match pl
+      ((SnapTouch sn) (trt/touch-snap-retained-bytes sn))
+      ((SnapGame sn) (grt/game-snap-retained-bytes sn))
+      ((SnapBrowser sn) (brt/browser-snap-retained-bytes sn))))
+
+  ;; Sum retained bytes across all stored SnapEntries (engine payload + baseline + RLE frame + label).
+  (def- snap-map-bytes ((ks (list str)) (snaps (map str SnapEntry)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (e (get snaps k)))
+        (snap-map-bytes (cdr ks) snaps
+          (fx+ acc (fx+ 256
+                        (fx+ (len k)
+                             (fx+ (len (snapentry-frame-rle e))
+                                  (fx+ (snap-payload-bytes (snapentry-payload e))
+                                       (baseline-retained-bytes (snapentry-base e)))))))))))
+
+  ;; Estimate live engine retained bytes directly from struct storage (O(fields), zero layout/lint recomputation).
+  (def- engine-retained-bytes ((eng EngineState)) -> i64
+    (match eng
+      ((EngTouch rt) (trt/touch-rt-retained-bytes rt))
+      ((EngGame rt) (grt/game-rt-retained-bytes rt))
+      ((EngBrowser rt) (brt/browser-rt-retained-bytes rt))))
+
+  ;; Estimate total retained bytes for a DevSession (init-src + live engine + tape + snapshots + last-inspect baseline).
+  (def session-retained-bytes ((s DevSession)) -> i64
+    (let ((li-b (match (devsession-last-inspect s)
+                  ((res/None) 0)
+                  ((res/Some b) (baseline-retained-bytes b)))))
+      (fx+ (len (devsession-init-src s))
+           (fx+ (engine-retained-bytes (devsession-eng s))
+                (fx+ (devsession-tape-bytes s)
+                     (fx+ li-b (snap-map-bytes (map-keys (devsession-snaps s)) (devsession-snaps s) 0)))))))
+
+  ;; Diff current inspect state against either immutable saved snapshot `against-label` or previous watermark.
+  ;; Updates session last-inspect watermark and returns (updated-session . formatted-output).
+  (def session-inspect-diff ((s DevSession) (against-label str) (human? bool))
+      -> (res/Result (pair DevSession str) str)
+    (let* ((curr-ip (session-inspect s))
+           (curr-b (sdiff/baseline-from-payload curr-ip))
+           (s1 (make-devsession (devsession-mode s) (devsession-app s) (devsession-init-src s)
+                                (devsession-init-vw s) (devsession-init-vh s) (devsession-eng s)
+                                (devsession-snaps s) (devsession-tape s) (devsession-tape-len s)
+                                (devsession-tape-bytes s) (devsession-tape-truncated s)
+                                (devsession-tape-has-secret s) (devsession-last-reload-us s)
+                                (devsession-last-reload-mode s) (devsession-last-recompiled-fns s)
+                                (devsession-last-ambc-bytes s) (devsession-last-amdp-bytes s)
+                                (devsession-last-diffs s) (res/Some curr-b) (devsession-state-rev s))))
+      (if (fx> (len against-label) 0)
+        (if (not (has (devsession-snaps s) against-label))
+          (res/Err (cat "unknown snapshot label: " against-label))
+          (let ((prev-b (snapentry-base (get (devsession-snaps s) against-label))))
+            (res/Ok (cons s1 (if human?
+                               (sdiff/inspect-diff-human prev-b curr-b (devsession-mode s) against-label)
+                               (sdiff/inspect-diff-json prev-b curr-b (devsession-mode s) against-label))))))
+        (match (devsession-last-inspect s)
+          ((res/None)
+           (res/Ok (cons s1 (if human?
+                              (lint/format-inspect-human curr-ip)
+                              (lint/format-inspect-json curr-ip)))))
+          ((res/Some prev-b)
+           (res/Ok (cons s1 (if human?
+                              (sdiff/inspect-diff-human prev-b curr-b (devsession-mode s) "previous")
+                              (sdiff/inspect-diff-json prev-b curr-b (devsession-mode s) "previous")))))))))
+
+  ;; Format clustered PixelDiffBox list into JSON array string.
+  (def- diff-regions-json-loop ((rs (list ru/PixelDiffBox)) (first? bool) (sb !strbuf)) -> str
+    (if (null rs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((r (car rs))
+             ((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+             (item (cat "{\"x\":" (str (ru/pixeldiffbox-x r))
+                        ",\"y\":" (str (ru/pixeldiffbox-y r))
+                        ",\"w\":" (str (ru/pixeldiffbox-w r))
+                        ",\"h\":" (str (ru/pixeldiffbox-h r))
+                        ",\"changed\":" (str (ru/pixeldiffbox-changed r)) "}")))
+        (diff-regions-json-loop (cdr rs) nil (strbuf-push-str! s1 item)))))
+
+  ;; Encode diff overlay PNG at full resolution when within codec & 12 MiB cap, else downscale to <= 2048px.
+  (def- encode-diff-overlay ((cw i64) (ch i64) (ov u8-vec)) -> (res/Result (pair str bool) str)
+    (match (ru/rgba-encode-png cw ch ov)
+      ((res/Ok png)
+       (if (fx<= (len png) 12000000)
+         (res/Ok (cons png nil))
+         (let ((ds-t (ru/rgba-downscale-frame ov cw ch 2048)))
+           (match (ru/rgba-encode-png (at ds-t 1) (at ds-t 2) (at ds-t 0))
+             ((res/Err e) (res/Err e))
+             ((res/Ok png2) (res/Ok (cons png2 t)))))))
+      ((res/Err _)
+       (let ((ds-t (ru/rgba-downscale-frame ov cw ch 2048)))
+         (match (ru/rgba-encode-png (at ds-t 1) (at ds-t 2) (at ds-t 0))
+           ((res/Err e) (res/Err e))
+           ((res/Ok png2) (res/Ok (cons png2 t))))))))
+
+  ;; Compute visual pixel diff between immutable saved snapshot `snap-label` and current frame (non-destructive).
+  ;; Compares exact snapshot-time pixels (catching pure-view hot reloads!) and returns Ok (meta-json . png-bytes).
+  (def session-capture-diff ((s DevSession) (snap-label str) (threshold i64))
+      -> (res/Result (pair str str) str)
+    (if (not (has (devsession-snaps s) snap-label))
+      (res/Err (cat "unknown snapshot label: " snap-label))
+      (let* ((ent (get (devsession-snaps s) snap-label))
+             (pw (snapentry-vw ent)) (ph (snapentry-vh ent))
+             (cw (devsession-vw s)) (ch (devsession-vh s)))
+        (if (or (not (fx= pw cw)) (not (fx= ph ch)))
+          (res/Err (cat "snapshot viewport " (str pw) "x" (str ph)
+                        " differs from current viewport " (str cw) "x" (str ch)))
+          (match (ru/rgba-rle-decode (snapentry-frame-rle ent) pw ph)
+            ((res/Err e) (res/Err e))
+            ((res/Ok before-rgba)
+             (match (render-rgba s)
+               ((res/Err e) (res/Err e))
+               ((res/Ok after-rgba)
+                (match (ru/rgba-diff-frames cw ch before-rgba after-rgba threshold)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok dr)
+                   (match (encode-diff-overlay cw ch (ru/pixeldiffresult-overlay-rgba dr))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok png-pr)
+                      (let* ((png (car png-pr))
+                             (down? (cdr png-pr))
+                             (tot (ru/pixeldiffresult-total-pixels dr))
+                             (chg (ru/pixeldiffresult-changed-pixels dr))
+                             (pct-x100 (if (fx> tot 0) (fx/ (fx* chg 10000) tot) 0))
+                             (tot-reg (ru/pixeldiffresult-total-regions dr))
+                             (regs (ru/pixeldiffresult-regions dr))
+                             (rjson (diff-regions-json-loop regs t
+                                                            (strbuf-push-byte! (strbuf-new 64) 91)))
+                             (meta (cat "\"against\":\"" (dt/devtools-json-escape snap-label)
+                                        "\",\"viewport\":[" (str cw) "," (str ch) "]"
+                                        ",\"total_pixels\":" (str tot)
+                                        ",\"changed_pixels\":" (str chg)
+                                        ",\"changed_pct_x100\":" (str pct-x100)
+                                        ",\"max_delta\":" (str (ru/pixeldiffresult-max-delta dr))
+                                        ",\"bbox\":[" (str (ru/pixeldiffresult-bbox-x dr)) ","
+                                        (str (ru/pixeldiffresult-bbox-y dr)) ","
+                                        (str (ru/pixeldiffresult-bbox-w dr)) ","
+                                        (str (ru/pixeldiffresult-bbox-h dr)) "]"
+                                        ",\"total_regions\":" (str tot-reg)
+                                        ",\"regions_truncated\":" (if (fx> tot-reg (len regs)) "true" "false")
+                                        ",\"overlay_downscaled\":" (if down? "true" "false")
+                                        ",\"regions\":" rjson)))
+                        (res/Ok (cons meta png)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Verb 5: capture --png / --gif (checked pixel quotas before allocation)
@@ -412,7 +629,8 @@
   ;; Verb 6: snapshot save / restore (bounded & tape-recorded) + strict replay
   ;; ---------------------------------------------------------------------------
 
-  ;; Save current live simulation/app state under label (enforcing MAX-SNAPS=32 and recording on tape).
+  ;; Save current live simulation/app state + immutable InspectBaseline + RLE frame under label
+  ;; (enforcing MAX-SNAPS=32 and MAX-SNAP-BYTES=32MiB and recording on tape).
   (def session-snapshot-save ((s DevSession) (label str)) -> (res/Result DevSession str)
     (cond
       ((or (fx= (len label) 0) (fx> (len label) 64))
@@ -420,21 +638,31 @@
       ((and (not (has (devsession-snaps s) label)) (fx>= (len (devsession-snaps s)) (MAX-SNAPS)))
        (res/Err "snapshot quota reached (max 32 labeled snapshots)"))
       (t
-       (let ((pl (match (devsession-eng s)
-                   ((EngTouch rt) (SnapTouch (trt/touch-rt-snapshot rt)))
-                   ((EngGame rt) (SnapGame (grt/game-rt-snapshot rt)))
-                   ((EngBrowser rt) (SnapBrowser (brt/browser-rt-snapshot rt)))))
-             (turn (make-tapeturn "snapshot_save" 0 0 0 0 label)))
-         (res/Ok (push-turn s (devsession-eng s) (put (devsession-snaps s) label pl) turn
-                            (devsession-last-reload-us s) (devsession-last-reload-mode s)
-                            (devsession-last-recompiled-fns s) (devsession-last-ambc-bytes s)
-                            (devsession-last-amdp-bytes s) (devsession-last-diffs s)))))))
+       (match (render-rgba s)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rgba)
+          (let* ((pl (match (devsession-eng s)
+                       ((EngTouch rt) (SnapTouch (trt/touch-rt-snapshot rt)))
+                       ((EngGame rt) (SnapGame (grt/game-rt-snapshot rt)))
+                       ((EngBrowser rt) (SnapBrowser (brt/browser-rt-snapshot rt)))))
+                 (base (sdiff/baseline-from-payload (session-inspect s)))
+                 (rle (ru/rgba-rle-encode rgba))
+                 (ent (make-snapentry pl base (devsession-vw s) (devsession-vh s) rle))
+                 (snaps1 (put (devsession-snaps s) label ent))
+                 (tot-b (snap-map-bytes (map-keys snaps1) snaps1 0)))
+            (if (fx> tot-b (MAX-SNAP-BYTES))
+              (res/Err "snapshot retained memory budget (32 MiB) exceeded")
+              (let ((turn (make-tapeturn "snapshot_save" 0 0 0 0 label)))
+                (res/Ok (push-turn s (devsession-eng s) snaps1 turn
+                                   (devsession-last-reload-us s) (devsession-last-reload-mode s)
+                                   (devsession-last-recompiled-fns s) (devsession-last-ambc-bytes s)
+                                   (devsession-last-amdp-bytes s) (devsession-last-diffs s)))))))))))
 
   ;; Restore saved snapshot by label (migrating across reloads and recording restore turn on tape).
   (def session-snapshot-restore ((s DevSession) (label str)) -> (res/Result DevSession str)
     (if (not (has (devsession-snaps s) label))
       (res/Err (cat "unknown snapshot label: " label))
-      (let ((pl (get (devsession-snaps s) label))
+      (let ((pl (snapentry-payload (get (devsession-snaps s) label)))
             (turn (make-tapeturn "snapshot_restore" 0 0 0 0 label)))
         (match (devsession-eng s)
           ((EngTouch rt)
@@ -706,6 +934,188 @@
                          ((res/Err e) (res/Err e))
                          ((res/Ok _) (replay-vec-loop s arr 0 (len arr) 0))))))))
               (t (res/Err "replay JSON must be an array or an object with a 'turns' array"))))))))
+
+  ;; Scale interactive StudioBox visual, clip, and resolved hit coordinates proportionally into downscaled thumbnail (dw x dh).
+  (def- scale-boxes-for-thumb ((bs (list lint/StudioBox)) (vw i64) (vh i64) (dw i64) (dh i64)
+                                (acc (list lint/StudioBox))) -> (list lint/StudioBox)
+    (if (null bs)
+      (reverse acc)
+      (let ((b (car bs)))
+        (if (not (lint/studiobox-interactive b))
+          (scale-boxes-for-thumb (cdr bs) vw vh dw dh acc)
+          (let* ((cw (lint/studiobox-clip-w b)) (ch (lint/studiobox-clip-h b))
+                 (has-clip (and (fx>= cw 0) (fx>= ch 0)))
+                 (hw (lint/studiobox-hit-w b)) (hh (lint/studiobox-hit-h b))
+                 (has-hit (and (fx>= hw 0) (fx>= hh 0)))
+                 (hcx (lint/studiobox-hit-cx b)) (hcy (lint/studiobox-hit-cy b)))
+            (scale-boxes-for-thumb (cdr bs) vw vh dw dh
+              (cons (lint/make-studiobox
+                      (lint/studiobox-id b) (lint/studiobox-kind b) (lint/studiobox-key b) (lint/studiobox-text b)
+                      (fx/ (fx* (lint/studiobox-x b) dw) vw)
+                      (fx/ (fx* (lint/studiobox-y b) dh) vh)
+                      (if (fx> (lint/studiobox-w b) 0) (fx/ (fx* (lint/studiobox-w b) dw) vw) 0)
+                      (if (fx> (lint/studiobox-h b) 0) (fx/ (fx* (lint/studiobox-h b) dh) vh) 0)
+                      (lint/studiobox-z-order b) t (lint/studiobox-handler-id b) (lint/studiobox-parent-id b)
+                      12 0 0
+                      (if has-clip (fx/ (fx* (lint/studiobox-clip-x b) dw) vw) 0)
+                      (if has-clip (fx/ (fx* (lint/studiobox-clip-y b) dh) vh) 0)
+                      (if has-clip (fx/ (fx* cw dw) vw) -1)
+                      (if has-clip (fx/ (fx* ch dh) vh) -1)
+                      (lint/studiobox-vnode-key b) (lint/studiobox-in-scroll b)
+                      (if has-hit (fx/ (fx* (lint/studiobox-hit-x b) dw) vw) 0)
+                      (if has-hit (fx/ (fx* (lint/studiobox-hit-y b) dh) vh) 0)
+                      (if has-hit (fx/ (fx* hw dw) vw) -1)
+                      (if has-hit (fx/ (fx* hh dh) vh) -1)
+                      (lint/studiobox-screen-id b)
+                      (if (fx>= hcx 0) (fx/ (fx* hcx dw) vw) -1)
+                      (if (fx>= hcy 0) (fx/ (fx* hcy dh) vh) -1))
+                    acc)))))))
+
+  ;; Sample one FilmFrame from current DevSession, immediately downscaling to thumb-max to bound peak RAM.
+  (def- sample-film-frame ((s DevSession) (slot i64) (turn-idx i64) (thumb-max i64))
+      -> (res/Result (pair ru/FilmFrame str) str)
+    (match (render-rgba s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rgba)
+       (let* ((vw (devsession-vw s))
+              (vh (devsession-vh s))
+              (ds-tup (ru/rgba-downscale-frame rgba vw vh thumb-max))
+              (thumb (at ds-tup 0)) (dw (at ds-tup 1)) (dh (at ds-tup 2))
+              (ip (session-inspect s))
+              (raw-bs (lint/inspectpayload-boxes ip))
+              (bs (if (and (fx= dw vw) (fx= dh vh)) raw-bs (scale-boxes-for-thumb raw-bs vw vh dw dh nil)))
+              (lc (len (lint/inspectpayload-warnings ip)))
+              (clk (devsession-clock-ms s))
+              (lbl (cat "#" (str slot) " T=" (str clk) "MS L=" (str lc)))
+              (ff (ru/make-filmframe thumb dw dh lbl bs lc))
+              (mj (cat "{\"slot\":" (str slot) ",\"turn\":" (str turn-idx)
+                       ",\"clock_ms\":" (str clk) ",\"lint_count\":" (str lc)
+                       ",\"boxes\":" (str (len raw-bs)) "}")))
+         (res/Ok (cons ff mj))))))
+
+  ;; Build sorted target turn indices [0 .. n] for K evenly spaced filmstrip keyframes (always includes 0 and n).
+  (def- film-targets ((n i64) (k i64) (i i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i k) (reverse acc))
+      ((fx<= k 1) (list n))
+      (t
+       (let ((t-idx (fx/ (fx* i n) (fx- k 1))))
+         (film-targets n k (fx+ i 1)
+           (if (and (not (null acc)) (fx= (car acc) t-idx)) acc (cons t-idx acc)))))))
+
+  ;; Replay validated tape vector while streaming-downscaling sampled FilmFrames (bounded <= 16 MiB total RAM).
+  (def- (replay-film-loop a) ((s DevSession) (items (vec a)) (i i64) (n i64) (cum-ticks i64)
+                              (tgts (list i64)) (slot i64) (thumb-max i64)
+                              (fs (list ru/FilmFrame)) (ms (list str)))
+      -> (res/Result (tuple DevSession (list ru/FilmFrame) (list str)) str)
+    (let ((samp-now (and (not (null tgts)) (fx= (car tgts) i))))
+      (cond
+        (samp-now
+         (match (sample-film-frame s slot i thumb-max)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (if (fx>= i n)
+              (res/Ok (vec s (reverse (cons (car pr) fs)) (reverse (cons (cdr pr) ms))))
+              (match (replay-one-item s (at items i) cum-ticks)
+                ((res/Err e) (res/Err e))
+                ((res/Ok r1)
+                 (replay-film-loop (car r1) items (fx+ i 1) n (cdr r1) (cdr tgts)
+                                   (fx+ slot 1) thumb-max (cons (car pr) fs) (cons (cdr pr) ms))))))))
+        ((fx>= i n) (res/Ok (vec s (reverse fs) (reverse ms))))
+        (t
+         (match (replay-one-item s (at items i) cum-ticks)
+           ((res/Err e) (res/Err e))
+           ((res/Ok r1) (replay-film-loop (car r1) items (fx+ i 1) n (cdr r1) tgts slot thumb-max fs ms)))))))
+
+  ;; Join JSON metadata objects into `[...]` array string.
+  (def- film-meta-json ((ms (list str)) (first? bool) (sb !strbuf)) -> str
+    (if (null ms)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let (((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44))))
+        (film-meta-json (cdr ms) nil (strbuf-push-str! s1 (car ms))))))
+
+  ;; Replay tape vector and compose K evenly spaced keyframes into a single contact-sheet PNG.
+  (def- (run-filmstrip-vec a) ((s DevSession) (arr (vec a)) (k-in i64) (cols-in i64) (overlays? bool) (is-html bool))
+      -> (res/Result (tuple DevSession str str) str)
+    (let ((n (len arr)))
+      (if (fx> n (MAX-REPLAY-TURNS))
+        (res/Err "replay tape exceeds 1000-turn limit")
+        (match (preflight-replay-vec arr 0 n 0 is-html)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let* ((k (cond ((fx< k-in 2) 2) ((fx> k-in 16) 16) (t k-in)))
+                  (cols (cond ((fx< cols-in 1) (if (fx< k 3) k 3)) ((fx> cols-in 8) 8) (t (if (fx< k cols-in) k cols-in))))
+                  (thumb-max (let ((raw (fx/ 2048 cols))) (cond ((fx> raw 512) 512) ((fx< raw 64) 64) (t raw))))
+                  (tgts (if (fx= n 0) (list 0) (film-targets n k 0 nil))))
+             (match (replay-film-loop s arr 0 n 0 tgts 0 thumb-max nil nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tup)
+                (let ((sf (at tup 0)) (frames (at tup 1)) (metas (at tup 2)))
+                  (match (ru/rgba-compose-filmstrip frames cols overlays?)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok comp)
+                     (let* ((png (at comp 0)) (sw (at comp 1)) (sh (at comp 2)) (div (at comp 3))
+                            (mj (cat "\"frames\":" (str (len frames))
+                                     ",\"sheet_viewport\":[" (str sw) "," (str sh) "]"
+                                     ",\"scale_div\":" (str div)
+                                     ",\"overlays\":" (if overlays? "true" "false")
+                                     ",\"keyframes\":" (film-meta-json metas t (strbuf-push-byte! (strbuf-new 128) 91)))))
+                       (res/Ok (vec sf mj png))))))))))))))
+
+  ;; Replay JSON tape and emit a multi-frame filmstrip contact-sheet PNG + keyframe metadata JSON.
+  ;; Returns Ok #(final-session meta-json-fields png-bytes).
+  (def session-replay-filmstrip ((s DevSession) (tape-json str) (k-frames i64) (cols i64) (overlays? bool))
+      -> (res/Result (tuple DevSession str str) str)
+    (if (fx> (len tape-json) 4194304)
+      (res/Err "replay JSON exceeds 4 MiB byte cap")
+      (let ((dec (j/decode tape-json))
+            (is-html (session-is-html? s)))
+        (if (not (eq (car dec) 'ok))
+          (res/Err (cat "replay JSON decode error: " (str (cdr dec))))
+          (let ((v (cdr dec)))
+            (cond
+              ((vecp v) (run-filmstrip-vec s v k-frames cols overlays? is-html))
+              ((mapp v)
+               (let ((arr-opt (j/jget-vec v "turns" nil)))
+                 (if (null arr-opt)
+                   (res/Err "replay JSON object must contain a 'turns' array")
+                   (run-filmstrip-vec s (j/jget-vec v "turns" (vec)) k-frames cols overlays? is-html))))
+              (t (res/Err "replay JSON must be an array or an object with a 'turns' array"))))))))
+
+  ;; Return exact live session revision matching /rev.json (strictly monotonic across reloads, inputs, steps, and snapshots!).
+  (def session-live-rev ((s DevSession)) -> i64
+    (devsession-state-rev s))
+
+  ;; Export O(1) revision manifest metadata without base64-encoding binary payloads (for fast HTTP /rev.json polling).
+  ;; Returns #(rev has-delta rev-json). Works in touch, game, and browser modes!
+  (def session-amdp-meta ((s DevSession)) -> (tuple i64 bool str)
+    (let ((rev (devsession-state-rev s)))
+      (match (devsession-eng s)
+        ((EngTouch rt)
+         (let* ((ab (len (trt/touchrt-last-ambc rt)))
+                (db (len (trt/touchrt-last-amdp rt)))
+                (hd (fx>= db 84))
+                (rj (cat "{\"protocol\":\"alien-dev-v1\",\"rev\":" (str rev)
+                         ",\"bytes\":" (str ab) ",\"amdp_bytes\":" (str db)
+                         ",\"has_delta\":" (if hd "true" "false")
+                         ",\"compile_us\":" (str (devsession-last-reload-us s)) "}")))
+           (vec rev hd rj)))
+        (_
+         (let ((rj (cat "{\"protocol\":\"alien-dev-v1\",\"rev\":" (str rev)
+                        ",\"bytes\":0,\"amdp_bytes\":0,\"has_delta\":false,\"compile_us\":"
+                        (str (devsession-last-reload-us s)) "}")))
+           (vec rev nil rj))))))
+
+  ;; Export live Touch AMBC + AMDP v1 delta payloads for Web/Wasm32, iOS Simulator, and Android emulator bridge.
+  ;; Returns Ok #(ambc-bytes amdp-bytes rev-seq compile-us).
+  (def session-amdp-export ((s DevSession)) -> (res/Result (tuple str str i64 i64) str)
+    (match (devsession-eng s)
+      ((EngTouch rt)
+       (let ((ambc (trt/touchrt-last-ambc rt)))
+         (if (fx< (len ambc) 80)
+           (res/Err "touch session has no compiled AMBC payload")
+           (res/Ok (vec ambc (trt/touchrt-last-amdp rt) (devsession-state-rev s) (devsession-last-reload-us s))))))
+      (_ (res/Err "AMDP binary export applies to touch mode (use live HTTP preview /frame.png + /inspect.json for game/browser)"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Verb 7: export-test (faithful self-contained history, sanitized comments)

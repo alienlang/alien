@@ -1201,13 +1201,17 @@
       (max-dir-mtime-go dir (at r 1) 0)
       0)))
 
-;; True iff prebuilt ./build/alien-dev exists and is strictly newer than compiler, CLI, AND ALL transitive lib/**/*.aln!
+;; True iff prebuilt ./build/alien-dev and ./build/alien-dev-daemon exist and are newer than compiler, CLI, daemon, shell, and libs!
 (def- prebuilt-fresh? () -> bool (!fs-ro !try)
-  (let ((bm (file-mtime-ns "./build/alien-dev")))
+  (let* ((bm0 (file-mtime-ns "./build/alien-dev"))
+         (dm0 (file-mtime-ns "./build/alien-dev-daemon"))
+         (bm (if (fx< bm0 dm0) bm0 dm0)))
     (and (fx> bm 0)
          (fx>= bm (file-mtime-ns "./build/alien"))
          (fx>= bm (file-mtime-ns "./build/alien-compiler"))
          (fx>= bm (file-mtime-ns "tools/alien_dev.aln"))
+         (fx>= bm (file-mtime-ns "tools/alien_dev_daemon.aln"))
+         (fx>= bm (file-mtime-ns "tools/dev_studio_shell.aln"))
          (fx>= bm (max-dir-mtime "lib"))
          (fx>= bm (max-dir-mtime "lib/devtools"))
          (fx>= bm (max-dir-mtime "lib/touch"))
@@ -1252,10 +1256,14 @@
     (lambda ((td str)) -> i64
       (let* ((bin (if (prebuilt-fresh?)
                     "./build/alien-dev"
-                    (let* ((tb (cat td "/alien-dev-o2"))
-                           (b (sh/exec-cmd (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib"
-                                                 "--file" "tools/alien_dev.aln" "--out-elf" tb) "")))
-                      (assert-true (fx= (at b 0) 0) (cat "fresh --acr -O2 alien-dev build failed: " (at b 2)))
+                    (let* ((db (cat td "/alien-dev-daemon"))
+                           (tb (cat td "/alien-dev"))
+                           (b0 (sh/exec-cmd (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                                  "--file" "tools/alien_dev_daemon.aln" "--out-elf" db) ""))
+                           (_ (assert-true (fx= (at b0 0) 0) (cat "fresh --acr -O2 alien-dev-daemon build failed: " (at b0 2))))
+                           (b1 (sh/exec-cmd (list "./build/alien" "-O2" "--lib-dir" "lib"
+                                                  "--file" "tools/alien_dev.aln" "--out-elf" tb) "")))
+                      (assert-true (fx= (at b1 0) 0) (cat "fresh -O2 alien-dev build failed: " (at b1 2)))
                       tb)))
              (rdir (cat td "/rt"))
              (real-d (cat td "/real_dir"))

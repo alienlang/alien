@@ -1,0 +1,382 @@
+;;; lib/devtools/dev_studio_amdp.aln -- Pure AMDP v1 / alien-dev-v1 live hot-reload preview bridge protocol.
+;;; Reuses lib/touch/dev_server.aln mutual HMAC-SHA256 framing (AM-RELOAD-C2H-V1 / AM-RELOAD-H2C-V1)
+;;; and alien-dev-v1 Web/Wasm binary frames, plus hardened loopback HTTP/1.1 preview request validation
+;;; (full header framing, Host/Origin DNS-rebinding defense, constant-time bearer/query token auth).
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module devtools.dev_studio_amdp
+  (import result :as res)
+  (import touch.dev_server :as ds)
+  (export amdp-bundle-tag amdp-rev-json amdp-rev-json-tagged amdp-pack-web-frame amdp-pack-web-bundle amdp-build-preview-html
+          amdp-http-parse-route amdp-http-parse-request amdp-http-parse-request-rev amdp-http-response
+          amdp-auth-build-push amdp-auth-verify-reply
+          amdp-hex-decode)
+
+  ;; Read signed 32-bit little-endian integer from buf at offset off.
+  (def- rd-i32-le ((buf str) (off i64)) -> i64
+    (let* ((b0 (byte buf off))
+           (b1 (byte buf (fx+ off 1)))
+           (b2 (byte buf (fx+ off 2)))
+           (b3 (byte buf (fx+ off 3)))
+           (u (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Decode one ASCII hex nibble to [0..15] or -1 if invalid.
+  (def- hex-nib ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Decode even-length ASCII hex string into raw bytes, rejecting odd lengths or non-hex bytes.
+  (def- hex-decode-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((hi (hex-nib (byte s i)))
+            (lo (hex-nib (byte s (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err "invalid hexadecimal character in key")
+          (hex-decode-loop! s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Decode ASCII hex string into raw bytes (used for 64-hex-char 32-byte HMAC keys).
+  (def amdp-hex-decode ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (not (fx= (fxand n 1) 0)))
+        (res/Err "hex string must have non-zero even length")
+        (hex-decode-loop! s 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Escape HTML special characters (&, <, >, ", ') for safe insertion into HTML text nodes.
+  (def- html-esc-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 38) (html-esc-loop! s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= b 60) (html-esc-loop! s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= b 62) (html-esc-loop! s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          ((fx= b 34) (html-esc-loop! s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+          ((fx= b 39) (html-esc-loop! s (fx+ i 1) n (strbuf-push-str! sb "&#39;")))
+          (t (html-esc-loop! s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Escape string for HTML text nodes.
+  (def- html-esc ((s str)) -> str
+    (html-esc-loop! s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+
+  ;; Lowercase ASCII string for case-insensitive HTTP header-name & host comparisons.
+  (def- ascii-lower-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (ascii-lower-loop! s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Lowercase ASCII string.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop! s 0 (len s) (strbuf-new (len s))))
+
+  ;; Trim leading and trailing ASCII space/tab (OWS) from s[lo..hi).
+  (def- trim-ows ((s str) (lo i64) (hi i64)) -> str
+    (cond
+      ((and (fx< lo hi) (or (fx= (byte s lo) 32) (fx= (byte s lo) 9)))
+       (trim-ows s (fx+ lo 1) hi))
+      ((and (fx< lo hi) (or (fx= (byte s (fx- hi 1)) 32) (fx= (byte s (fx- hi 1)) 9)))
+       (trim-ows s lo (fx- hi 1)))
+      (t (sub s lo hi))))
+
+  ;; Encode one nibble [0..15] to lowercase ASCII hex byte.
+  (def- nib-hex-byte ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Encode first k bytes of raw string s as 2*k lowercase ASCII hex characters.
+  (def- bytes-hex-prefix! ((s str) (i i64) (k i64) (sb !strbuf)) -> str
+    (if (fx>= i k)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (nib-hex-byte (fxand (fxshr b 4) 15)))))
+        (bytes-hex-prefix! s (fx+ i 1) k (strbuf-push-byte! sb1 (nib-hex-byte (fxand b 15)))))))
+
+  ;; Compute 16-hex-char SHA-256 content tag over (ambc, wframe, amdp) so exported bundle filenames are immutable across restarts.
+  (def amdp-bundle-tag ((ambc str) (wframe str) (amdp str)) -> str
+    (let ((dig (sha256 (cat (str (len ambc)) ":" ambc ":" (str (len wframe)) ":" wframe ":" (str (len amdp)) ":" amdp))))
+      (bytes-hex-prefix! dig 0 8 (strbuf-new 16))))
+
+  ;; Format O(1) alien-dev-v1 rev.json manifest referencing immutable content-addressed revision artifacts.
+  (def amdp-rev-json-tagged ((rev i64) (ambc-bytes i64) (amdp-bytes i64) (compile-us i64) (tag str)) -> str
+    (let* ((rs (str rev))
+           (has-delta (fx>= amdp-bytes 84))
+           (stem (if (fx> (len tag) 0) (cat "hot.r" rs "." tag) (cat "hot.r" rs))))
+      (cat "{\"protocol\":\"alien-dev-v1\",\"rev\":" rs
+           ",\"bytes\":" (str ambc-bytes)
+           ",\"amdp_bytes\":" (str amdp-bytes)
+           ",\"has_delta\":" (if has-delta "true" "false")
+           ",\"compile_us\":" (str compile-us)
+           ",\"ambc_file\":\"" stem ".ambc\""
+           ",\"frame_file\":\"" stem ".frame\""
+           ",\"amdp_file\":" (if has-delta (cat "\"" stem ".amdp\"") "null") "}")))
+
+  ;; Format O(1) alien-dev-v1 rev.json manifest referencing revision-scoped artifacts.
+  (def amdp-rev-json ((rev i64) (ambc-bytes i64) (amdp-bytes i64) (compile-us i64)) -> str
+    (amdp-rev-json-tagged rev ambc-bytes amdp-bytes compile-us ""))
+
+  ;; Pack one alien-dev-v1 Web/Wasm binary frame without packing unrelated artifacts.
+  (def amdp-pack-web-frame ((rev i64) (payload str)) -> str
+    (ds/reload-pack-web-frame rev payload))
+
+  ;; Pack alien-dev-v1 Web/Wasm binary frame, rev manifest JSON, and optional AMDP delta frame.
+  ;; Returns #(web-frame rev-json delta-frame).
+  (def amdp-pack-web-bundle ((rev i64) (ambc str) (amdp str) (compile-us i64)) -> (tuple str str str)
+    (let* ((wframe (ds/reload-pack-web-frame rev ambc))
+           (has-delta (fx>= (len amdp) 84))
+           (dframe (if has-delta (ds/reload-pack-web-frame rev amdp) ""))
+           (rjson (amdp-rev-json rev (len ambc) (len amdp) compile-us)))
+      (vec wframe rjson dframe)))
+
+  ;; Build self-contained local HTML5 live preview shell (zero external CDN links, authenticated serialized polling).
+  (def amdp-build-preview-html ((mode str) (app str) (port i64) (token str)) -> str
+    (let ((m-esc (html-esc mode))
+          (a-esc (html-esc app))
+          (t-esc (html-esc token)))
+      (cat "<!doctype html><html><head><meta charset='utf-8'><title>alien-dev live preview</title>"
+           "<style>body{margin:0;background:#0d1117;color:#e6edf3;font:13px/1.4 ui-monospace,monospace}"
+           ".top{padding:10px 16px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:16px;align-items:center}"
+           ".badge{padding:2px 8px;border-radius:99px;background:#238636;color:#fff;font-weight:700}"
+           ".warn{background:#da3633}.main{display:flex;gap:16px;padding:16px;align-items:flex-start;flex-wrap:wrap}"
+           "img{border:1px solid #30363d;border-radius:8px;background:#000;max-width:100%}"
+           "pre{margin:0;padding:12px;background:#161b22;border:1px solid #30363d;border-radius:8px;max-width:680px;max-height:80vh;overflow:auto}"
+           "</style></head><body><div class='top'><strong>alien-dev live bridge</strong>"
+           "<span>mode=" m-esc "</span><span>app=" a-esc "</span><span>127.0.0.1:" (str port) "</span>"
+           "<span id='rev' class='badge'>rev 0</span><span id='lint' class='badge'>lints 0</span>"
+           "<span id='amdp'>AMDP 0B</span></div><div class='main'>"
+           "<img id='frm' alt='live frame'/><pre id='ins'>loading...</pre></div>"
+           "<script>const TOK='" t-esc "';let last=-1,busy=false,objUrl=null;async function tick(){"
+           "if(busy)return;busy=true;try{"
+           "const r=await fetch('/rev.json?token='+TOK,{cache:'no-store'});"
+           "if(!r.ok)return;const m=await r.json();if(m.rev===last)return;"
+           "const[fr,ir]=await Promise.all([fetch('/frame.png?token='+TOK+'&rev='+m.rev,{cache:'no-store'}),"
+           "fetch('/inspect.json?token='+TOK+'&rev='+m.rev,{cache:'no-store'})]);"
+           "if(!fr.ok||!ir.ok)return;const[bl,j]=await Promise.all([fr.blob(),ir.json()]);"
+           "const u=URL.createObjectURL(bl);document.getElementById('frm').src=u;"
+           "if(objUrl)URL.revokeObjectURL(objUrl);objUrl=u;"
+           "document.getElementById('rev').textContent='rev '+m.rev;"
+           "document.getElementById('amdp').textContent='AMBC '+m.bytes+'B / AMDP '+m.amdp_bytes+'B';"
+           "const lc=(j.warnings||[]).length;const lb=document.getElementById('lint');"
+           "lb.textContent='lints '+lc;lb.className='badge'+(lc>0?' warn':'');"
+           "document.getElementById('ins').textContent=JSON.stringify(j,null,2);last=m.rev;"
+           "}catch(e){}finally{busy=false;}}"
+           "tick();setInterval(tick,250);</script></body></html>")))
+
+  ;; Scan raw HTTP/1.1 line starting at i for strict CRLF while rejecting bare LF, NUL, and control bytes.
+  (def- find-line-eol ((s str) (i i64) (n i64) (allow-tab? bool)) -> (pair i64 i64)
+    (cond
+      ((fx>= i n) (cons -1 -1))
+      ((fx= (byte s i) 10) (cons -2 -2))
+      ((fx= (byte s i) 13)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
+         (cons i (fx+ i 2))
+         (cons -2 -2)))
+      ((and allow-tab? (fx= (byte s i) 9)) (find-line-eol s (fx+ i 1) n allow-tab?))
+      ((or (fx< (byte s i) 32) (fx= (byte s i) 127)) (cons -2 -2))
+      (t (find-line-eol s (fx+ i 1) n allow-tab?))))
+
+  ;; Find byte ch inside s[i..end), returning index or -1.
+  (def- find-byte-in ((s str) (i i64) (end i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-byte-in s (fx+ i 1) end ch))))
+
+  ;; Find `<key>=<val>` inside query string qs (without leading '?'), returning `(t . val)` if present else `(nil . "")`.
+  (def- find-query-param ((qs str) (key str) (pos i64) (n i64)) -> (pair bool str)
+    (if (fx>= pos n)
+      (cons nil "")
+      (let* ((amp (find-byte-in qs pos n 38))
+             (end (if (fx< amp 0) n amp))
+             (eqp (find-byte-in qs pos end 61))
+             (nxt (if (fx< amp 0) n (fx+ amp 1))))
+        (if (and (fx> eqp pos) (equal (sub qs pos eqp) key))
+          (cons t (sub qs (fx+ eqp 1) end))
+          (find-query-param qs key nxt n)))))
+
+  ;; Parse strictly positive ASCII decimal integer from s[i..n), returning -1 on empty/invalid/overflow/zero.
+  (def- parse-pos-rev-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> acc 0) acc -1)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 900000000000000))
+          -1
+          (parse-pos-rev-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Parse optional `?rev=` query parameter: absent -> 0 (unpinned), present-empty or invalid -> -1 (400), positive int -> N.
+  (def- parse-opt-rev ((found? bool) (s str)) -> i64
+    (cond
+      ((not found?) 0)
+      ((fx= (len s) 0) -1)
+      (t (parse-pos-rev-loop s 0 (len s) 0))))
+
+  ;; True iff route is one of the 7 allowlisted virtual preview routes.
+  (def- allowed-route? ((route str)) -> bool
+    (or (equal route "/") (equal route "/rev.json")
+        (equal route "/hot.ambc") (equal route "/hot.amdp")
+        (equal route "/hot.frame") (equal route "/inspect.json")
+        (equal route "/frame.png")))
+
+  ;; Parse HTTP/1.1 request line strictly against the 7-route allowlist (lightweight unit helper).
+  (def amdp-http-parse-route ((raw-req str)) -> (res/Result (pair str str) str)
+    (let* ((n (len raw-req))
+           (lim (if (fx> n 4096) 4096 n))
+           (er (find-line-eol raw-req 0 lim nil))
+           (eol (car er)))
+      (if (fx< eol 10)
+        (res/Err "malformed or control-byte HTTP request line")
+        (let* ((sp1 (find-byte-in raw-req 0 eol 32))
+               (sp2 (if (fx> sp1 0) (find-byte-in raw-req (fx+ sp1 1) eol 32) -1)))
+          (if (or (fx<= sp1 0) (fx<= sp2 (fx+ sp1 1)))
+            (res/Err "malformed HTTP request line tokens")
+            (let* ((meth (sub raw-req 0 sp1))
+                   (target (sub raw-req (fx+ sp1 1) sp2))
+                   (ver (sub raw-req (fx+ sp2 1) eol))
+                   (qpos (find-byte-in target 0 (len target) 63))
+                   (route (if (fx>= qpos 0) (sub target 0 qpos) target)))
+              (cond
+                ((not (or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0")))
+                 (res/Err "unsupported HTTP version"))
+                ((not (or (equal meth "GET") (equal meth "HEAD")))
+                 (res/Err "method not allowed"))
+                ((allowed-route? route) (res/Ok (cons meth route)))
+                (t (res/Err "not found")))))))))
+
+  ;; Parse bounded HTTP headers from raw[pos..n) up to empty terminator line; rejects framing/duplicate Host/Origin headers.
+  ;; Returns Ok #(host origin auth-bearer host-count origin-count) or Err (status-code . msg).
+  (def- parse-http-headers ((raw str) (pos i64) (n i64) (cnt i64)
+                            (host str) (hcnt i64) (orig str) (ocnt i64) (auth str))
+      -> (res/Result (tuple str str str i64 i64) (pair i64 str))
+    (cond
+      ((fx> cnt 64) (res/Err (cons 400 "too many HTTP headers")))
+      ((fx>= pos n) (res/Err (cons 400 "incomplete HTTP header block")))
+      (t
+       (let* ((er (find-line-eol raw pos n t))
+              (eol (car er)) (nxt (cdr er)))
+         (cond
+           ((fx< eol 0) (res/Err (cons 400 "malformed or control-byte HTTP header")))
+           ((fx= eol pos)
+            (if (fx> ocnt 1)
+              (res/Err (cons 403 "duplicate Origin header rejected"))
+              (res/Ok (vec host orig auth hcnt ocnt))))
+           (t
+            (let ((col (find-byte-in raw pos eol 58)))
+              (if (fx<= col pos)
+                (res/Err (cons 400 "malformed HTTP header line"))
+                (let ((nm (ascii-lower (trim-ows raw pos col)))
+                      (val (trim-ows raw (fx+ col 1) eol)))
+                  (cond
+                    ((or (equal nm "content-length") (equal nm "transfer-encoding"))
+                     (res/Err (cons 400 "request bodies not permitted on preview listener")))
+                    ((equal nm "sec-fetch-site")
+                     (let ((sv (ascii-lower val)))
+                       (if (or (equal sv "same-origin") (equal sv "none"))
+                         (parse-http-headers raw nxt n (fx+ cnt 1) host hcnt orig ocnt auth)
+                         (res/Err (cons 403 "forbidden cross-site Sec-Fetch-Site header")))))
+                    ((equal nm "host")
+                     (parse-http-headers raw nxt n (fx+ cnt 1) (ascii-lower val) (fx+ hcnt 1) orig ocnt auth))
+                    ((equal nm "origin")
+                     (parse-http-headers raw nxt n (fx+ cnt 1) host hcnt (ascii-lower val) (fx+ ocnt 1) auth))
+                    ((equal nm "authorization")
+                     (parse-http-headers raw nxt n (fx+ cnt 1) host hcnt orig ocnt val))
+                    (t (parse-http-headers raw nxt n (fx+ cnt 1) host hcnt orig ocnt auth))))))))))))
+
+  ;; Extract Bearer token from Authorization header value (case-insensitive "bearer " prefix).
+  (def- parse-bearer ((auth str)) -> str
+    (if (and (fx> (len auth) 7) (equal (ascii-lower (sub auth 0 7)) "bearer "))
+      (trim-ows auth 7 (len auth))
+      ""))
+
+  ;; Full hardened HTTP/1.1 preview request validator with optional `?rev=N` revision pinning.
+  ;; Returns Ok #(method route req-rev) (req-rev = 0 if absent) or Err (http-status . reason).
+  (def amdp-http-parse-request-rev ((raw-req str) (port i64) (expected-token str))
+      -> (res/Result (tuple str str i64) (pair i64 str))
+    (let* ((n (len raw-req)))
+      (if (or (fx= n 0) (fx> n 8192))
+        (res/Err (cons 400 "empty or oversized HTTP request head"))
+        (let* ((er (find-line-eol raw-req 0 n nil))
+               (eol (car er)) (hdr-start (cdr er)))
+          (if (fx< eol 10)
+            (res/Err (cons 400 "malformed HTTP request line"))
+            (let* ((sp1 (find-byte-in raw-req 0 eol 32))
+                   (sp2 (if (fx> sp1 0) (find-byte-in raw-req (fx+ sp1 1) eol 32) -1)))
+              (if (or (fx<= sp1 0) (fx<= sp2 (fx+ sp1 1)))
+                (res/Err (cons 400 "malformed HTTP request tokens"))
+                (let* ((meth (sub raw-req 0 sp1))
+                       (target (sub raw-req (fx+ sp1 1) sp2))
+                       (ver (sub raw-req (fx+ sp2 1) eol))
+                       (qpos (find-byte-in target 0 (len target) 63))
+                       (route (if (fx>= qpos 0) (sub target 0 qpos) target))
+                       (qtok (if (fx>= qpos 0) (cdr (find-query-param target "token" (fx+ qpos 1) (len target))) ""))
+                       (qrev-p (if (fx>= qpos 0) (find-query-param target "rev" (fx+ qpos 1) (len target)) (cons nil "")))
+                       (qrev (parse-opt-rev (car qrev-p) (cdr qrev-p))))
+                  (cond
+                    ((not (or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0")))
+                     (res/Err (cons 400 "unsupported HTTP version")))
+                    ((not (or (equal meth "GET") (equal meth "HEAD")))
+                     (res/Err (cons 405 "method not allowed")))
+                    ((fx< qrev 0)
+                     (res/Err (cons 400 "invalid rev query parameter")))
+                    (t
+                     (match (parse-http-headers raw-req hdr-start n 0 "" 0 "" 0 "")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok hs)
+                        (let* ((host (at hs 0)) (orig (at hs 1))
+                               (btok (parse-bearer (at hs 2))) (hcnt (at hs 3)) (ocnt (at hs 4))
+                               (ps (str port))
+                               (h-ip (cat "127.0.0.1:" ps))
+                               (h-lh (cat "localhost:" ps))
+                               (host-ok (and (fx= hcnt 1) (or (equal host h-ip) (equal host h-lh))))
+                               ;; When Origin is present, it MUST be non-empty and match exact validated Host authority!
+                               (orig-ok (or (fx= ocnt 0) (and (fx> (len orig) 0) (equal orig (cat "http://" host)))))
+                               (tok-ok (and (fx> (len expected-token) 0)
+                                            (or (and (fx> (len qtok) 0) (ds/reload-ct-eq qtok expected-token))
+                                                (and (fx> (len btok) 0) (ds/reload-ct-eq btok expected-token))))))
+                          (cond
+                            ((not host-ok) (res/Err (cons 403 "forbidden Host header (loopback exact port required)")))
+                            ((not orig-ok) (res/Err (cons 403 "forbidden cross-origin or empty Origin header")))
+                            ((not tok-ok) (res/Err (cons 401 "unauthorized: valid session token required")))
+                            ((not (allowed-route? route)) (res/Err (cons 404 "not found")))
+                            (t (res/Ok (vec meth route qrev)))))))))))))))))
+
+  ;; Full hardened HTTP/1.1 preview request validator returning Ok (method . route) or Err (http-status . reason).
+  (def amdp-http-parse-request ((raw-req str) (port i64) (expected-token str))
+      -> (res/Result (pair str str) (pair i64 str))
+    (match (amdp-http-parse-request-rev raw-req port expected-token)
+      ((res/Err e) (res/Err e))
+      ((res/Ok t3) (res/Ok (cons (at t3 0) (at t3 1))))))
+
+  ;; Build an HTTP/1.1 response with strict security headers (CSP, X-Frame-Options, nosniff, no-store).
+  (def amdp-http-response ((status-code i64) (status-text str) (ctype str) (body str) (head-only? bool)) -> str
+    (cat "HTTP/1.1 " (str status-code) " " status-text "\r\n"
+         "Content-Type: " ctype "\r\n"
+         "Content-Length: " (str (len body)) "\r\n"
+         "Cache-Control: no-store\r\n"
+         "X-Content-Type-Options: nosniff\r\n"
+         "X-Frame-Options: DENY\r\n"
+         "Referrer-Policy: no-referrer\r\n"
+         "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'\r\n"
+         "Connection: close\r\n\r\n"
+         (if head-only? "" body)))
+
+  ;; Build authenticated mutual-HMAC-SHA256 client-to-host reload packet (AM-RELOAD-C2H-V1).
+  (def amdp-auth-build-push ((key str) (nonce-h str) (nonce-c str) (seq i64) (payload str)) -> ds/ReloadResult
+    (ds/reload-build-request key nonce-h nonce-c seq payload))
+
+  ;; Verify 36-byte host reply (`status:i32_le || host_mac[32]`) in constant time (AM-RELOAD-H2C-V1);
+  ;; fails closed on both MAC mismatch AND authenticated non-zero host rejection status.
+  (def amdp-auth-verify-reply ((key str) (nonce-h str) (nonce-c str) (seq i64) (reply str)) -> (res/Result i64 str)
+    (if (not (fx= (len reply) 36))
+      (res/Err "host reload reply must be exactly 36 bytes")
+      (let ((status (rd-i32-le reply 0))
+            (mac (sub reply 4 36)))
+        (cond
+          ((not (ds/reload-verify-host-reply key nonce-h nonce-c seq status mac))
+           (res/Err "host reload reply HMAC verification failed"))
+          ((not (fx= status 0))
+           (res/Err (cat "AMDP host rejected reload with status " (str status))))
+          (t (res/Ok status)))))))
