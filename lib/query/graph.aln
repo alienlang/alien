@@ -1,5 +1,5 @@
 ;;; Zero-capability graph algorithms over packed compressed sparse rows.
-(module graph
+(module query.graph
   (import result :as res)
   (export Graph graph-n graph-offsets graph-to graph-offsets-i32 graph-to-i32 graph-weights graph-undirected-p
     Paths paths-source paths-distances paths-parents graph-infinity
