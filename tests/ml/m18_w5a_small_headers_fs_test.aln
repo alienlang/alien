@@ -277,16 +277,17 @@
          (r-w3 (if (eq (car r-b2) 'ok) (rb/emit-ptx-overlays-into "." tmp "w3") (cons 'err "")))
          (r-1b (if (eq (car r-w3) 'ok) (rb/emit-ptx-overlays-into "." tmp "w1b") (cons 'err "")))
          (r-7a (if (eq (car r-1b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7a") (cons 'err "")))
+         (r-7c (if (eq (car r-7a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7c") (cons 'err "")))
          (dl-o (sh/path-join tmp "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
          (lib-so (sh/path-join tmp (if (darwin-p) "libalien_ml_rt_test.dylib" "libalien_ml_rt_test.so"))))
     (cond
       ((not (fx= (at r-rt 0) 0))
        (print-err (cat "[FAIL] Gate 2 private rt_lib leaves build: " (at r-rt 2))) nil)
-      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)) (not (eq (car r-1b) 'ok)) (not (eq (car r-7a) 'ok)))
-       (print-err (cat "[FAIL] Gate 2 private W2/W3/W1B/W7A leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)) " " (str (cdr r-1b)) " " (str (cdr r-7a)))) nil)
+      ((or (not (eq (car r-b1) 'ok)) (not (eq (car r-b2) 'ok)) (not (eq (car r-w3) 'ok)) (not (eq (car r-1b) 'ok)) (not (eq (car r-7a) 'ok)) (not (eq (car r-7c) 'ok)))
+       (print-err (cat "[FAIL] Gate 2 private W2/W3/W1B/W7A/W7C leaves build: " (str (cdr r-b1)) " " (str (cdr r-b2)) " " (str (cdr r-w3)) " " (str (cdr r-1b)) " " (str (cdr r-7a)) " " (str (cdr r-7c)))) nil)
       (t
-       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (append (cdr r-w3) (append (cdr r-1b) (cdr r-7a))))))
+       (let* ((w2-all (append (cdr r-b1) (append (cdr r-b2) (append (cdr r-w3) (append (cdr r-1b) (append (cdr r-7a) (cdr r-7c)))))))
               (w2-defs (split-def-flags w2-all t nil))
               (w2-objs (split-def-flags w2-all nil nil))
               (leaf-objs (append (list dl-o dw-o) (append w2-objs w5a-objs)))
@@ -357,6 +358,7 @@
                                                       "-Wl,-unexported_symbol,_de_as_*"
                                                       "-Wl,-unexported_symbol,_pq_as_*"
                                                       "-Wl,-unexported_symbol,_pqa_as_*"
+                                                      "-Wl,-unexported_symbol,_pr1_as_*"
                                                       "-o" lib-so "-framework" "Metal" "-framework" "Foundation")) "")))
                        (let* ((arc (sh/path-join tmp "libml_fs_leaves.a"))
                               (ra (sh/exec-cmd (append (list "ar" "rcs" arc) leaf-objs) "")))
