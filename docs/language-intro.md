@@ -598,7 +598,7 @@ See **[How Alien Is Built](how-alien-is-built.md)** for the full multi-agent wor
 
 - **Authorship & workflow:** Alien is architected and directed by Yariv Sadan using a swarm of AI coding agents paired with independent cross-model adversarial code reviews (Claude, Gemini, and GPT) and automated compiler, differential-fuzz, and Lean 4 gates, which explains the high daily commit pace.
 - **Experimental / rapid-development status:** The stack is under active daily development with rapid API and compiler evolution. Evaluate it inside a sandbox or container before considering production use. Built-in cryptography is not externally audited or FIPS 140-3 validated ([Audit Scope](designs/crypto/crypto-audit-scope.md)).
-- **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on an x86-64 host; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](#quickstart) below).
+- **Building from source:** A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) parallelizes eligible passes via copy-on-write `fork()` workers while serial phases remain single-threaded (~101s total Stage-0..Stage-3 fixed point measured on a 192-core Linux x86-64 host at the 64-worker cap; `make -j` parallelizes the subsequent native tools build, and passing a prebuilt `BOOTSTRAP_BIN` skips Stage-0 altogether; see [Quickstart](#quickstart) below).
 - **Rendered views ([`docs/rendered/`](rendered/README.md)):** Auto-generated read-only views for a curated set of 17 examples (`1.43 MiB` across 170 files in 10 syntaxes starting with `alien-h`: 10 showcase + 7 [Beginner Tutorial](tutorial.md) lessons); render any `.aln` file in the repo on demand via `build/alien-render`.
 ---
 
@@ -606,7 +606,7 @@ See **[How Alien Is Built](how-alien-is-built.md)** for the full multi-agent wor
 
 ### Build & Test
 
-On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`, skipping Stage-0). A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) runs single-threaded (~24 minutes on x86-64); `make -j` parallelizes the subsequent native tools build:
+On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`, skipping Stage-0). A cold Stage-0 C bootstrap (`stage0_vm --bootstrap`) parallelizes eligible passes via copy-on-write `fork()` workers while serial phases remain single-threaded (~101s total Stage-0..Stage-3 fixed point measured on a 192-core Linux x86-64 host at the 64-worker cap); `make -j` parallelizes the subsequent native tools build:
 
 ```bash
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 17 native tools

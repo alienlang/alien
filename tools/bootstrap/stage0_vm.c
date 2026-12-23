@@ -216,6 +216,7 @@ typedef enum {
     OBJ_F64,
     OBJ_VEC,
     OBJ_I64VEC,
+    OBJ_VTREE,
     OBJ_HLEAF,
     OBJ_HBRANCH,
     OBJ_MAP,
@@ -235,7 +236,7 @@ typedef struct ObjHdr {
 } ObjHdr;
 
 #define OBJ_POOL_STEP 16u
-#define OBJ_POOL_MAX 256u
+#define OBJ_POOL_MAX 320u
 #define OBJ_POOL_PAGE (32u * 1024u)
 
 typedef struct ObjPage {
@@ -246,20 +247,12 @@ _Static_assert(OBJ_POOL_STEP % _Alignof(ObjHdr) == 0, "object pool slots must be
 
 static inline Val make_obj_val(void *p) { return ((Val)(uintptr_t)p) | TAG_OBJ; }
 static inline ObjHdr *as_obj(Val v)     { return (ObjHdr *)(uintptr_t)(v - TAG_OBJ); }
-static inline bool is_obj_kind(Val v, ObjKind k) {
-    return is_obj(v) && as_obj(v)->kind == (uint8_t)k;
-}
-static inline bool is_int_val(Val v) {
-    return is_fix(v) || is_obj_kind(v, OBJ_BIGINT);
-}
+static inline bool is_obj_kind(Val v, ObjKind k) { return is_obj(v) && as_obj(v)->kind == (uint8_t)k; }
+static inline bool is_int_val(Val v) { return is_fix(v) || is_obj_kind(v, OBJ_BIGINT); }
 /* `fixnump`: true only for a 61-bit tagged fixnum (tag 0). A heap BigInt, an f64 and every
    non-numeric value answer nil, which is exactly what narrows `int` down to `i64`. */
-static inline bool is_fixnum_val(Val v) {
-    return is_fix(v);
-}
-static inline bool is_num_val(Val v) {
-    return is_fix(v) || is_obj_kind(v, OBJ_BIGINT) || is_obj_kind(v, OBJ_F64);
-}
+static inline bool is_fixnum_val(Val v) { return is_fix(v); }
+static inline bool is_num_val(Val v) { return is_fix(v) || is_obj_kind(v, OBJ_BIGINT) || is_obj_kind(v, OBJ_F64); }
 
 typedef struct {
     ObjHdr h;
@@ -289,9 +282,83 @@ typedef struct {
 
 typedef struct {
     ObjHdr h;
+    uint32_t count;
+    Val slots[];
+} ObjVTree;
+_Static_assert(sizeof(ObjVTree) + 32u * sizeof(Val) <= OBJ_POOL_MAX, "ObjVTree(32) must fit object pool");
+
+typedef struct {
+    ObjHdr h;
     size_t len;
-    Val elems[]; /* guaranteed is_int_val */
+    Val root;
+    uint8_t shift;
+    Val elems[]; /* flat when len <= 32 (root == VAL_NIL); 32-way OBJ_VTREE when len > 32 */
 } ObjI64Vec;
+
+static inline Val i64v_get(const ObjI64Vec *iv, size_t idx) {
+    if (is_nil(iv->root)) return iv->elems[idx];
+    Val cur = iv->root;
+    for (uint32_t sh = iv->shift; sh > 0; sh -= 5u) cur = ((ObjVTree *)as_obj(cur))->slots[(idx >> sh) & 31u];
+    return ((ObjVTree *)as_obj(cur))->slots[idx & 31u];
+}
+
+typedef struct { const ObjVTree *stk[13]; uint8_t idx[13]; int top; const Val *flat; size_t flat_len; } I64VCur;
+
+static inline void i64v_cur_init(I64VCur *c, const ObjI64Vec *iv) {
+    c->top = 0; c->flat = NULL; c->flat_len = 0;
+    if (iv->len == 0) return;
+    if (is_nil(iv->root)) { c->flat = iv->elems; c->flat_len = iv->len; return; }
+    Val node = iv->root;
+    for (int d = (int)(iv->shift / 5u); d >= 0; d--) {
+        const ObjVTree *t = (const ObjVTree *)as_obj(node);
+        c->stk[c->top] = t; c->idx[c->top++] = 0;
+        if (d > 0) node = t->slots[0];
+    }
+}
+
+static inline const Val *i64v_cur_next(I64VCur *c, size_t *out_cnt) {
+    if (c->flat) { const Val *p = c->flat; *out_cnt = c->flat_len; c->flat = NULL; return p; }
+    if (c->top <= 0) return NULL;
+    int lv = c->top - 1, d = lv - 1;
+    const ObjVTree *lf = c->stk[lv]; *out_cnt = lf->count;
+    while (d >= 0 && (uint32_t)(c->idx[d] + 1u) >= c->stk[d]->count) d--;
+    if (d < 0) { c->top = 0; } else {
+        c->idx[d]++; Val node = c->stk[d]->slots[c->idx[d]];
+        for (int k = d + 1; k <= lv; k++) {
+            const ObjVTree *t = (const ObjVTree *)as_obj(node);
+            c->stk[k] = t; c->idx[k] = 0;
+            if (k < lv) node = t->slots[0];
+        }
+    }
+    return lf->slots;
+}
+
+static int int_cmp(Val av, Val bv);
+static int i64v_cmp(const ObjI64Vec *vx, const ObjI64Vec *vy) {
+    if (vx->len != vy->len) return (vx->len < vy->len) ? -1 : 1;
+    if (vx->len == 0) return 0;
+    if (is_nil(vx->root)) {
+        for (size_t i = 0; i < vx->len; i++) {
+            Val a = vx->elems[i], b = vy->elems[i];
+            if (a != b) { int c = int_cmp(a, b); if (c != 0) return c; }
+        }
+        return 0;
+    }
+    if (vx->root == vy->root) return 0;
+    const ObjVTree *sx[13], *sy[13]; uint8_t si[13];
+    int lv = (int)(vx->shift / 5u), sp = 0;
+    sx[0] = (const ObjVTree *)as_obj(vx->root); sy[0] = (const ObjVTree *)as_obj(vy->root); si[0] = 0;
+    while (sp >= 0) {
+        const ObjVTree *tx = sx[sp], *ty = sy[sp]; uint8_t k = si[sp];
+        if (k >= tx->count) { sp--; continue; }
+        si[sp] = (uint8_t)(k + 1u);
+        Val a = tx->slots[k], b = ty->slots[k];
+        if (a == b) continue;
+        if (sp == lv) { int c = int_cmp(a, b); if (c != 0) return c; }
+        else { sp++; sx[sp] = (const ObjVTree *)as_obj(a); sy[sp] = (const ObjVTree *)as_obj(b); si[sp] = 0; }
+    }
+    return 0;
+}
 
 typedef struct {
     ObjHdr h;
@@ -401,12 +468,14 @@ typedef struct CompCleanup {
     void *ptr;
 } CompCleanup;
 
+struct S0ParentCtx;
 typedef struct TrapFrame {
     struct TrapFrame *prev;
     jmp_buf env;
     size_t frame_top, sp, root_top, catch_top, c_depth;
     size_t expand_lex_top, compile_depth, expand_depth, rec_depth;
     CompCleanup *cleanup_head;
+    struct S0ParentCtx *active_pctx;
 } TrapFrame;
 
 /* Pre-interned special symbol IDs */
@@ -424,6 +493,7 @@ typedef struct {
     uint32_t sym_if_some, sym_when_some, sym_if_match, sym_when_match;
     uint32_t sym_record, sym_colon;
     uint32_t sym_trait, sym_impl, sym_super_kw, sym_pack_dyn;
+    uint32_t sym_pairp, sym_null, sym_eq, sym_equal, sym_fx_eq, sym_vec_ref, sym_car, sym_cdr;
 } SpecialSyms;
 
 /* One Wave-T9C `(impl (Trait Type) (def method ...))` method lowered to its global
@@ -475,28 +545,25 @@ typedef struct VM {
     int32_t *sym_ht;
     Val *globals;
     SpecialSyms sp_syms;
-
     /* Builtin metadata */
     const char **builtin_names;
     uint16_t nbuiltins;
     bool builtins_pristine;
-
     /* Pure defmacro registry & hygienic expander state (GC-rooted) */
     MacroEntry *macros;
     size_t nmacros, macro_cap;
     Val macro_mid;
     uint32_t *expand_lex;
     size_t expand_lex_top, expand_lex_cap;
-
     /* Wave-T9C/T15 lowered trait `impl` methods (dispatcher synthesis only; holds no Val) */
     S0Impl *impls;   size_t nimpls, impl_cap;
     S0Trait *traits; size_t ntraits, trait_cap;
-
     /* Heap & GC */
     PairSlab **pair_slabs; /* allocation order; only the last slab can have unused slots */
     size_t npair_slabs, pair_slab_cap;
     Pair *pair_free;
     ObjHdr *young_objs, *old_objs, *pf_old_objs;
+    struct S0ParentCtx *active_pctx;
     ObjPage *obj_pages;
     ObjHdr *obj_free[OBJ_POOL_MAX / OBJ_POOL_STEP];
     ObjHdr **remembered;
@@ -511,15 +578,12 @@ typedef struct VM {
     uint32_t next_obj_id;
     Val *mark_stack;
     size_t mark_top, mark_cap;
-
     /* Compiled prototypes (constant pools rooted by GC) */
     Proto **protos;
     size_t nprotos, proto_cap;
-
     /* Cached singletons (rooted) */
     Val empty_map, empty_str, empty_vec, empty_i64vec;
     Val byte_strs[256]; /* lazily built 1-byte strings shared by bytes-byte (native returns one object per byte) */
-
     /* Execution stacks */
     Val *vstack;       size_t sp, vstack_cap;
     Frame *frames;     size_t frame_top, frame_cap;
@@ -527,7 +591,6 @@ typedef struct VM {
     size_t eval_limit, frame_hwm;
     Val *roots;        size_t root_top, root_cap;
     CatchEntry *catches; size_t catch_top, catch_cap, c_depth;
-
     /* Error / non-local return traps (intrusive C-stack linked list; jmp_buf never moves) */
     TrapFrame *trap_head;
     CompCleanup *cleanup_head;
@@ -541,7 +604,6 @@ typedef struct VM {
     uint64_t fuel_left;
     size_t mem_limit;         /* 0 = unlimited; sandbox cumulative allocation limit */
     size_t total_alloc_bytes; /* cumulative bytes allocated in sandbox */
-
     /* CLI args */
     int cli_argc;
     char **cli_argv;
@@ -584,18 +646,13 @@ static inline void vm_cleanup_push(VM *vm, CompCleanup *cc, void *ptr) {
     vm->cleanup_head = cc;
 }
 
-static inline void vm_cleanup_pop(VM *vm, CompCleanup *cc) {
-    vm->cleanup_head = cc->prev;
-}
+static inline void vm_cleanup_pop(VM *vm, CompCleanup *cc) { vm->cleanup_head = cc->prev; }
 
 static inline void vm_cleanup_unwind(VM *vm, CompCleanup *target) {
     while (vm->cleanup_head && vm->cleanup_head != target) {
         CompCleanup *cc = vm->cleanup_head;
         vm->cleanup_head = cc->prev;
-        if (cc->ptr) {
-            free(cc->ptr);
-            cc->ptr = NULL;
-        }
+        if (cc->ptr) { free(cc->ptr); cc->ptr = NULL; }
     }
 }
 
@@ -610,6 +667,7 @@ static void vm_errorf(VM *vm, const char *fmt, ...) {
         vm->compile_depth = vm->trap_head->compile_depth;
         vm->expand_depth = vm->trap_head->expand_depth;
         vm->rec_depth = vm->trap_head->rec_depth;
+        vm->active_pctx = vm->trap_head->active_pctx;
         longjmp(vm->trap_head->env, JMP_ERROR);
     }
     fprintf(stderr, "LispError: %s\n", vm->err_msg);
@@ -628,12 +686,11 @@ static inline void vm_trap_push(VM *vm, TrapFrame *tf) {
     tf->expand_depth = vm->expand_depth;
     tf->rec_depth = vm->rec_depth;
     tf->cleanup_head = vm->cleanup_head;
+    tf->active_pctx = vm->active_pctx;
     vm->trap_head = tf;
 }
 
-static inline void vm_trap_pop(VM *vm, TrapFrame *tf) {
-    vm->trap_head = tf->prev;
-}
+static inline void vm_trap_pop(VM *vm, TrapFrame *tf) { vm->trap_head = tf->prev; }
 
 static inline void vm_trap_restore(VM *vm, const TrapFrame *tf) {
     vm_cleanup_unwind(vm, tf->cleanup_head);
@@ -646,6 +703,7 @@ static inline void vm_trap_restore(VM *vm, const TrapFrame *tf) {
     vm->compile_depth = tf->compile_depth;
     vm->expand_depth = tf->expand_depth;
     vm->rec_depth = tf->rec_depth;
+    vm->active_pctx = tf->active_pctx;
     vm->trap_head = tf->prev;
 }
 
@@ -746,9 +804,7 @@ static inline Val alloc_pair(VM *vm, Val car, Val cdr) {
 
 /* Fixed-size pages amortize malloc/free for small immutable nodes. Larger
    objects still go directly to libc and can be returned on every collection. */
-static inline size_t obj_pool_class(size_t bytes) {
-    return (bytes - 1u) / OBJ_POOL_STEP;
-}
+static inline size_t obj_pool_class(size_t bytes) { return (bytes - 1u) / OBJ_POOL_STEP; }
 
 static ObjHdr *obj_pool_refill(VM *vm, size_t stride) {
     ObjPage *page = xmalloc(OBJ_POOL_PAGE);
@@ -849,7 +905,13 @@ static void gc_scan_obj(VM *vm, ObjHdr *o, bool major) {
     }
     case OBJ_I64VEC: {
         ObjI64Vec *iv = (ObjI64Vec *)o;
-        for (size_t i = 0; i < iv->len; i++) mark_push_gen(vm, iv->elems[i], major);
+        if (is_nil(iv->root)) { for (size_t i = 0; i < iv->len; i++) mark_push_gen(vm, iv->elems[i], major); }
+        else mark_push_gen(vm, iv->root, major);
+        break;
+    }
+    case OBJ_VTREE: {
+        ObjVTree *vt = (ObjVTree *)o;
+        for (uint32_t i = 0; i < vt->count; i++) mark_push_gen(vm, vt->slots[i], major);
         break;
     }
     case OBJ_HLEAF: {
@@ -929,6 +991,7 @@ static size_t gc_sweep_objects(VM *vm, ObjHdr *o, ObjHdr *stop) {
 /* Minor collections trace only the nursery and promote its survivors in place.
    No pair/object moves, so identity, symbol/global lookups and HAMT roots are
    unchanged. A major collection traces both generations and reclaims old garbage. */
+static void s0_pctx_prune_all(VM *vm);
 static void gc_collect(VM *vm, bool major) {
     /* 1. Mark roots: major scans full registries; minor scans only O(dirty) newly-rooted values. */
     if (major) {
@@ -959,7 +1022,6 @@ static void gc_collect(VM *vm, bool major) {
     mark_push_gen(vm, vm->empty_i64vec, major);
     mark_push_gen(vm, vm->return_signal_val, major);
     mark_push_gen(vm, vm->macro_mid, major);
-
     /* An old container may have acquired young children since promotion. */
     for (size_t i = 0; i < vm->remembered_len; i++) {
         ObjHdr *o = vm->remembered[i];
@@ -968,7 +1030,7 @@ static void gc_collect(VM *vm, bool major) {
     }
     vm->remembered_len = 0;
     gc_drain_mark_stack(vm, major);
-
+    if (major && vm->active_pctx) s0_pctx_prune_all(vm);
     /* Sweep pairs: major scans all slabs; minor visits only dirty slabs in O(dirty_slabs). */
     size_t live_bytes = 0;
     Pair *free_pairs = vm->pair_free;
@@ -998,7 +1060,6 @@ static void gc_collect(VM *vm, bool major) {
     }
     vm->dirty_slabs_len = 0;
     vm->pair_free = free_pairs;
-
     if (major) {
         ObjHdr *old = vm->old_objs, *stop = vm->in_pmap_worker ? vm->pf_old_objs : NULL;
         vm->old_objs = stop;
@@ -1022,7 +1083,7 @@ static void gc_collect(VM *vm, bool major) {
 }
 
 static inline void gc_safepoint(VM *vm) {
-    if (vm->young_bytes >= vm->nursery_limit) {
+    if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) {
         gc_collect(vm, vm->gc_stress || vm->minor_count >= vm->max_minor ||
                    vm->old_bytes >= vm->major_limit);
     }
@@ -1043,10 +1104,7 @@ static inline uint64_t mix64(uint64_t x) {
 
 static uint64_t hash_bytes(const char *s, size_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 0x100000001b3ULL;
-    }
+    for (size_t i = 0; i < len; i++) { h ^= (uint8_t)s[i]; h *= 0x100000001b3ULL; }
     return mix64(h ^ (uint64_t)len);
 }
 
@@ -1075,7 +1133,6 @@ static uint32_t intern_sym_n(VM *vm, const char *raw, size_t len) {
     }
     low[len] = '\0';
     uint64_t h = hash_bytes(low, len);
-
     if (vm->nsyms * 2u >= vm->sym_ht_cap) sym_ht_grow(vm);
     uint32_t mask = vm->sym_ht_cap - 1u;
     uint32_t slot = (uint32_t)(h & mask);
@@ -1088,7 +1145,6 @@ static uint32_t intern_sym_n(VM *vm, const char *raw, size_t len) {
         }
         slot = (slot + 1u) & mask;
     }
-
     if (vm->nsyms == vm->sym_cap) {
         uint32_t nc = vm->sym_cap ? vm->sym_cap * 2u : 2048u;
         vm->syms = xrealloc(vm->syms, nc * sizeof(SymEntry));
@@ -1145,7 +1201,7 @@ static inline Val sym_str_val(VM *vm, uint32_t sid) {
         if (se->len > 0) {
             ObjStr *os = (ObjStr *)as_obj(sv);
             os->hash = se->hash;
-            os->has_hash = 3u; /* bit 0: hash valid, bit 1: canonical sym->str singleton */
+            os->has_hash = 7u; /* bit 0: hash valid, bit 1: sym->str singleton, bit 2: already lowercase */
             gc_dirty_root(vm, sv);
         }
         se->name_str = sv;
@@ -1154,10 +1210,7 @@ static inline Val sym_str_val(VM *vm, uint32_t sid) {
 }
 
 static inline uint64_t str_hash(ObjStr *s) {
-    if (!(s->has_hash & 1u)) {
-        s->hash = hash_bytes(s->data, s->len);
-        s->has_hash |= 1u;
-    }
+    if (!(s->has_hash & 1u)) { s->hash = hash_bytes(s->data, s->len); s->has_hash |= 1u; }
     return s->hash;
 }
 
@@ -1169,24 +1222,105 @@ static Val make_f64(VM *vm, double d) {
 
 static Val make_vec_raw(VM *vm, size_t len) {
     if (len == 0 && vm->empty_vec != VAL_UNDEF) return vm->empty_vec;
-    if (len > (SIZE_MAX - sizeof(ObjVec)) / sizeof(Val)) {
-        vm_errorf(vm, "vec length overflow");
-    }
+    if (len > (SIZE_MAX - sizeof(ObjVec)) / sizeof(Val)) vm_errorf(vm, "vec length overflow");
     ObjVec *v = alloc_obj(vm, OBJ_VEC, sizeof(ObjVec) + len * sizeof(Val));
     v->len = len;
     for (size_t i = 0; i < len; i++) v->elems[i] = VAL_NIL;
     return make_obj_val(v);
 }
 
-static Val make_i64vec_raw(VM *vm, size_t len) {
-    if (len == 0 && vm->empty_i64vec != VAL_UNDEF) return vm->empty_i64vec;
-    if (len > (SIZE_MAX - sizeof(ObjI64Vec)) / sizeof(Val)) {
-        vm_errorf(vm, "i64-vec length overflow");
+static Val vtree_fill(VM *vm, uint32_t cnt, Val v) {
+    ObjVTree *t = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)cnt * sizeof(Val));
+    t->count = cnt; for (uint32_t i = 0; i < cnt; i++) t->slots[i] = v;
+    return make_obj_val(t);
+}
+static Val i64v_finish_leaves(VM *vm, size_t rs, size_t nn, size_t len) {
+    size_t src_base = rs, n = nn; uint8_t sh = 0;
+    while (n > 1u) {
+        sh += 5u; size_t nxt = (n + 31u) >> 5, nbase = vm->root_top;
+        for (size_t b = 0; b < nxt; b++) {
+            size_t off = b << 5; uint32_t cnt = (uint32_t)((n - off < 32u) ? (n - off) : 32u);
+            ObjVTree *t = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)cnt * sizeof(Val));
+            t->count = cnt; memcpy(t->slots, vm->roots + src_base + off, (size_t)cnt * sizeof(Val));
+            root_push(vm, make_obj_val(t));
+        }
+        src_base = nbase; n = nxt;
     }
-    ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec) + len * sizeof(Val));
-    v->len = len;
-    for (size_t i = 0; i < len; i++) v->elems[i] = make_fix(0);
+    ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec));
+    v->len = len; v->root = vm->roots[src_base]; v->shift = sh; vm->root_top = rs; return make_obj_val(v);
+}
+static Val make_i64vec_fill(VM *vm, size_t len, Val fill) {
+    if (len == 0 && vm->empty_i64vec != VAL_UNDEF) return vm->empty_i64vec;
+    if (len > (SIZE_MAX - sizeof(ObjI64Vec)) / sizeof(Val)) vm_errorf(vm, "i64-vec length overflow");
+    size_t logical = sizeof(ObjI64Vec) + len * sizeof(Val);
+    if (len <= 32u) {
+        size_t rs = vm->root_top; root_push(vm, fill);
+        ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, logical);
+        v->len = len; v->root = VAL_NIL; v->shift = 0;
+        for (size_t i = 0; i < len; i++) v->elems[i] = fill;
+        vm->root_top = rs; return make_obj_val(v);
+    }
+    if (vm->mem_limit > 0 && (logical > vm->mem_limit || vm->total_alloc_bytes > vm->mem_limit - logical)) vm_errorf(vm, "Sandbox memory limit exceeded");
+    size_t before = vm->total_alloc_bytes, rs = vm->root_top;
+    root_push(vm, fill); root_push(vm, VAL_NIL); root_push(vm, VAL_NIL);
+    size_t rem = ((len - 1u) & 31u) + 1u, cnt = (len + 31u) >> 5; uint8_t sh = 0;
+    Val full = vtree_fill(vm, 32u, fill); vm->roots[rs + 1u] = full;
+    Val last = (rem == 32u) ? full : vtree_fill(vm, (uint32_t)rem, fill); vm->roots[rs + 2u] = last;
+    while (cnt > 1u) {
+        sh += 5u; size_t lrem = ((cnt - 1u) & 31u) + 1u;
+        Val nlast = vtree_fill(vm, (uint32_t)lrem, full); ((ObjVTree *)as_obj(nlast))->slots[lrem - 1u] = last;
+        vm->roots[rs + 2u] = last = nlast; cnt = (cnt + 31u) >> 5;
+        if (cnt > 1u) { full = vtree_fill(vm, 32u, full); vm->roots[rs + 1u] = full; }
+    }
+    ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec));
+    v->len = len; v->root = last; v->shift = sh; vm->root_top = rs;
+    size_t phys = vm->total_alloc_bytes - before;
+    if (phys < logical) vm_charge_alloc(vm, logical - phys);
     return make_obj_val(v);
+}
+static Val make_i64vec_raw(VM *vm, size_t len) { return make_i64vec_fill(vm, len, make_fix(0)); }
+static Val make_i64vec_from_roots(VM *vm, size_t rbase, size_t len) {
+    if (len == 0 && vm->empty_i64vec != VAL_UNDEF) return vm->empty_i64vec;
+    if (len > (SIZE_MAX - sizeof(ObjI64Vec)) / sizeof(Val)) vm_errorf(vm, "i64-vec length overflow");
+    if (len <= 32u) {
+        ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec) + len * sizeof(Val));
+        v->len = len; v->root = VAL_NIL; v->shift = 0; memcpy(v->elems, vm->roots + rbase, len * sizeof(Val));
+        return make_obj_val(v);
+    }
+    size_t rs = vm->root_top, nn = (len + 31u) >> 5;
+    for (size_t b = 0; b < nn; b++) {
+        size_t off = b << 5; uint32_t cnt = (uint32_t)((len - off < 32u) ? (len - off) : 32u);
+        ObjVTree *t = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)cnt * sizeof(Val));
+        t->count = cnt; memcpy(t->slots, vm->roots + rbase + off, (size_t)cnt * sizeof(Val));
+        root_push(vm, make_obj_val(t));
+    }
+    return i64v_finish_leaves(vm, rs, nn, len);
+}
+static Val i64v_set_val(VM *vm, Val iv_val, size_t idx, Val val) {
+    size_t rs = vm->root_top; root_push(vm, iv_val); root_push(vm, val);
+    ObjI64Vec *iv = (ObjI64Vec *)as_obj(iv_val);
+    if (is_nil(iv->root)) {
+        ObjI64Vec *niv = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec) + iv->len * sizeof(Val));
+        niv->len = iv->len; niv->root = VAL_NIL; niv->shift = 0;
+        memcpy(niv->elems, iv->elems, iv->len * sizeof(Val)); niv->elems[idx] = val;
+        vm->root_top = rs; return make_obj_val(niv);
+    }
+    Val path[13], cur = iv->root; uint32_t pslot[13]; int d = 0;
+    for (uint32_t sh = iv->shift; sh > 0; sh -= 5u) {
+        uint32_t s = (uint32_t)((idx >> sh) & 31u); path[d] = cur; pslot[d++] = s; cur = ((ObjVTree *)as_obj(cur))->slots[s];
+    }
+    ObjVTree *lf = (ObjVTree *)as_obj(cur);
+    ObjVTree *nlf = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)lf->count * sizeof(Val));
+    nlf->count = lf->count; memcpy(nlf->slots, lf->slots, (size_t)lf->count * sizeof(Val)); nlf->slots[idx & 31u] = val;
+    Val child = make_obj_val(nlf); root_push(vm, child);
+    for (int k = d - 1; k >= 0; k--) {
+        ObjVTree *br = (ObjVTree *)as_obj(path[k]);
+        ObjVTree *nbr = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)br->count * sizeof(Val));
+        nbr->count = br->count; memcpy(nbr->slots, br->slots, (size_t)br->count * sizeof(Val));
+        nbr->slots[pslot[k]] = child; child = make_obj_val(nbr); vm->roots[rs + 2u] = child;
+    }
+    ObjI64Vec *niv = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec));
+    niv->len = iv->len; niv->root = child; niv->shift = iv->shift; vm->root_top = rs; return make_obj_val(niv);
 }
 
 /* =========================================================================
@@ -1262,9 +1396,7 @@ static double int_to_double(Val v) {
     if (is_fix(v)) return (double)unbox_fix(v);
     ObjBigInt *b = (ObjBigInt *)as_obj(v);
     double acc = 0.0;
-    for (uint32_t i = b->nlimbs; i > 0; i--) {
-        acc = acc * 4294967296.0 + (double)b->limbs[i - 1];
-    }
+    for (uint32_t i = b->nlimbs; i > 0; i--) acc = acc * 4294967296.0 + (double)b->limbs[i - 1];
     return b->sign < 0 ? -acc : acc;
 }
 
@@ -1399,9 +1531,7 @@ static Val int_mul(VM *vm, Val av, Val bv) {
     if (is_fix(av) && is_fix(bv)) {
         int64_t a = unbox_fix(av), b = unbox_fix(bv);
         if (a == 0 || b == 0) return make_fix(0);
-        if (a >= -(1LL << 30) && a <= (1LL << 30) && b >= -(1LL << 29) && b <= (1LL << 29)) {
-            return make_fix(a * b);
-        }
+        if (a >= -(1LL << 30) && a <= (1LL << 30) && b >= -(1LL << 29) && b <= (1LL << 29)) return make_fix(a * b);
     }
     IntView a, b;
     int_view(av, &a);
@@ -1454,10 +1584,7 @@ static void udivmod_limbs(const uint32_t *a, uint32_t na,
                 carry = next_c;
             }
             if (carry) r[nr++] = carry;
-            if (ucmp_limbs(r, nr, b, nb) >= 0) {
-                nr = usub_limbs(r, r, nr, b, nb);
-                q[wi - 1] |= (1u << bit);
-            }
+            if (ucmp_limbs(r, nr, b, nb) >= 0) { nr = usub_limbs(r, r, nr, b, nb); q[wi - 1] |= (1u << bit); }
         }
     }
     uint32_t nq = na;
@@ -1473,10 +1600,7 @@ static void int_divmod_floor(VM *vm, Val av, Val bv, Val *q_out, Val *r_out) {
         if (b == 0) vm_errorf(vm, "Division by zero");
         int64_t q = a / b;
         int64_t r = a % b;
-        if (r != 0 && ((r < 0) != (b < 0))) {
-            q -= 1;
-            r += b;
-        }
+        if (r != 0 && ((r < 0) != (b < 0))) { q -= 1; r += b; }
         if (q_out) *q_out = int_from_i64(vm, q);
         if (r_out) *r_out = int_from_i64(vm, r);
         return;
@@ -1498,7 +1622,6 @@ static void int_divmod_floor(VM *vm, Val av, Val bv, Val *q_out, Val *r_out) {
     vm_cleanup_push(vm, &cc_r, (r != rbuf) ? r : NULL);
     uint32_t nq = 0, nr = 0;
     udivmod_limbs(a.limbs, a.n, b.limbs, b.n, q, &nq, r, &nr);
-
     int8_t qsign = (int8_t)(a.sign * b.sign);
     int8_t rsign = a.sign;
     Val qv = nq ? bigint_normalize(vm, qsign, q, nq) : make_fix(0);
@@ -1507,7 +1630,6 @@ static void int_divmod_floor(VM *vm, Val av, Val bv, Val *q_out, Val *r_out) {
     vm_cleanup_pop(vm, &cc_q);
     if (q != qbuf) free(q);
     if (r != rbuf) free(r);
-
     if (nr != 0 && (rsign != b.sign)) {
         if (q_out) qv = int_sub(vm, qv, make_fix(1));
         if (r_out) rv = int_add(vm, rv, bv);
@@ -1549,10 +1671,7 @@ static Val parse_int_str(VM *vm, const char *s, size_t len, bool allow_ws_plus) 
         size_t chunk_len = end - pos;
         if (chunk_len > 9) chunk_len = 9;
         uint32_t mult = 1, chunk = 0;
-        for (size_t c = 0; c < chunk_len; c++) {
-            mult *= 10u;
-            chunk = chunk * 10u + (uint32_t)(s[pos + c] - '0');
-        }
+        for (size_t c = 0; c < chunk_len; c++) { mult *= 10u; chunk = chunk * 10u + (uint32_t)(s[pos + c] - '0'); }
         pos += chunk_len;
         uint64_t carry = chunk;
         for (uint32_t k = 0; k < n; k++) {
@@ -1584,10 +1703,7 @@ static char *bigint_to_cstr(const ObjBigInt *b, size_t *out_len) {
             tmp[i - 1] = (uint32_t)(cur / 1000000000ULL);
             rem = cur % 1000000000ULL;
         }
-        if (ng == gcap) {
-            gcap *= 2u;
-            groups = xrealloc(groups, gcap * sizeof(uint32_t));
-        }
+        if (ng == gcap) { gcap *= 2u; groups = xrealloc(groups, gcap * sizeof(uint32_t)); }
         groups[ng++] = (uint32_t)rem;
         while (n > 0 && tmp[n - 1] == 0) n--;
     }
@@ -1597,9 +1713,7 @@ static char *bigint_to_cstr(const ObjBigInt *b, size_t *out_len) {
     size_t p = 0;
     if (b->sign < 0) buf[p++] = '-';
     p += (size_t)snprintf(buf + p, slen_cap - p, "%u", groups[ng - 1]);
-    for (size_t i = ng - 1; i > 0; i--) {
-        p += (size_t)snprintf(buf + p, slen_cap - p, "%09u", groups[i - 1]);
-    }
+    for (size_t i = ng - 1; i > 0; i--) p += (size_t)snprintf(buf + p, slen_cap - p, "%09u", groups[i - 1]);
     free(groups);
     *out_len = p;
     return buf;
@@ -2008,16 +2122,12 @@ static uint64_t lisp_hash(VM *vm, Val v) {
         }
         if (o->kind == OBJ_MAP) return map_get_hash(vm, (ObjMap *)o);
         if (o->kind == OBJ_I64VEC) {
-            ObjI64Vec *iv = (ObjI64Vec *)o;
-            uint64_t h = 0x8888888888888888ULL ^ iv->len;
-            for (size_t i = 0; i < iv->len; i++) {
-                h = (h * 1000003ULL) ^ lisp_hash(vm, iv->elems[i]);
-            }
+            ObjI64Vec *iv = (ObjI64Vec *)o; uint64_t h = 0x8888888888888888ULL ^ iv->len;
+            I64VCur c; i64v_cur_init(&c, iv); const Val *p; size_t cnt;
+            while ((p = i64v_cur_next(&c, &cnt)) != NULL) { for (size_t k = 0; k < cnt; k++) h = (h * 1000003ULL) ^ lisp_hash(vm, p[k]); }
             return mix64(h);
         }
-        if (o->kind != OBJ_VEC) {
-            return mix64(0xaaaaaaaa00000000ULL ^ (uint64_t)obj_stable_id(vm, o));
-        }
+        if (o->kind != OBJ_VEC) return mix64(0xaaaaaaaa00000000ULL ^ (uint64_t)obj_stable_id(vm, o));
     }
     /* Iterative worklist for potentially deep Pair / Vec (heap block tracked for errors raised by fuel) */
     typedef struct { Val item; uint8_t op; } HFrame; /* op=0: hash item, 1: mix marker */
@@ -2030,10 +2140,7 @@ static uint64_t lisp_hash(VM *vm, Val v) {
     stk[top++] = (HFrame){ v, 0 };
     while (top > 0) {
         HFrame f = stk[--top];
-        if (f.op == 1) {
-            acc = (acc * 1000003ULL) ^ f.item;
-            continue;
-        }
+        if (f.op == 1) { acc = (acc * 1000003ULL) ^ f.item; continue; }
         s0_walk_tick(vm);
         Val cur = f.item;
         if (is_pair(cur)) {
@@ -2090,6 +2197,17 @@ static uint64_t lisp_hash(VM *vm, Val v) {
     return mix64(acc);
 }
 
+static inline bool val_equal_fast(VM *vm, Val a, Val b) {
+    if (is_fix(a) || is_sym(a) || is_nil(a)) return a == b;
+    if (is_obj_kind(a, OBJ_STR)) {
+        if (!is_obj_kind(b, OBJ_STR)) return false;
+        if (a == b) return true;
+        ObjStr *sa = (ObjStr *)as_obj(a), *sb = (ObjStr *)as_obj(b);
+        return sa->len == sb->len && memcmp(sa->data, sb->data, sa->len) == 0;
+    }
+    return key_equal(vm, a, b);
+}
+
 static bool hamt_get(VM *vm, Val root, uint64_t h, Val key, Val *out_val) {
     uint32_t shift = 0;
     Val cur = root;
@@ -2100,7 +2218,7 @@ static bool hamt_get(VM *vm, Val root, uint64_t h, Val key, Val *out_val) {
             if (lf->hash != h) return false;
             for (uint32_t i = 0; i < lf->count; i++) {
                 Val ek = lf->kv[i * 2u];
-                if (key_equal(vm, ek, key)) {
+                if (val_equal_fast(vm, ek, key)) {
                     if (out_val) *out_val = lf->kv[i * 2u + 1u];
                     return true;
                 }
@@ -2139,12 +2257,9 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
             return ba->sign == bb->sign && ba->nlimbs == bb->nlimbs &&
                    memcmp(ba->limbs, bb->limbs, (size_t)ba->nlimbs * sizeof(uint32_t)) == 0;
         }
-        if (oa->kind == OBJ_F64) {
-            return ((ObjF64 *)oa)->d == ((ObjF64 *)ob)->d;
-        }
+        if (oa->kind == OBJ_F64) return ((ObjF64 *)oa)->d == ((ObjF64 *)ob)->d;
         if (oa->kind == OBJ_FUTURE || oa->kind == OBJ_CLO) return false;
     }
-
     typedef struct { Val x, y; } EqPair;
     EqPair sbuf[64];
     EqPair *stk = sbuf;
@@ -2158,7 +2273,6 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
     vm_cleanup_push(vm, &cc_mstk, NULL);
     stk[top++] = (EqPair){ a, b };
     bool eq = true;
-
     while (top > 0) {
         EqPair ep = stk[--top];
         Val x = ep.x, y = ep.y;
@@ -2220,13 +2334,7 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
             break;
         }
         case OBJ_I64VEC: {
-            ObjI64Vec *vx = (ObjI64Vec *)ox, *vy = (ObjI64Vec *)oy;
-            if (vx->len != vy->len) { eq = false; goto done; }
-            for (size_t i = 0; i < vx->len; i++) {
-                if (vx->elems[i] != vy->elems[i] && int_cmp(vx->elems[i], vy->elems[i]) != 0) {
-                    eq = false; goto done;
-                }
-            }
+            if (i64v_cmp((ObjI64Vec *)ox, (ObjI64Vec *)oy) != 0) { eq = false; goto done; }
             break;
         }
         case OBJ_MAP: {
@@ -2244,15 +2352,10 @@ static bool lisp_equal(VM *vm, Val a, Val b) {
                     ObjHLeaf *lf = (ObjHLeaf *)no;
                     for (uint32_t i = 0; i < lf->count; i++) {
                         Val k = lf->kv[i * 2u], v1 = lf->kv[i * 2u + 1u], v2 = VAL_NIL;
-                        if (++vm->rec_depth > S0_MAX_REC_DEPTH) {
-                            vm_errorf(vm, "Maximum recursion depth exceeded");
-                        }
+                        if (++vm->rec_depth > S0_MAX_REC_DEPTH) vm_errorf(vm, "Maximum recursion depth exceeded");
                         bool found = hamt_get(vm, my->root, lf->hash, k, &v2);
                         vm->rec_depth--;
-                        if (!found) {
-                            eq = false;
-                            goto done;
-                        }
+                        if (!found) { eq = false; goto done; }
                         if (top + 1 > cap) {
                             size_t nc = cap * 2u;
                             EqPair *ns = xmalloc(nc * sizeof(EqPair));
@@ -2325,10 +2428,7 @@ static Val hamt_merge_leaves(VM *vm, Val l1, Val l2, uint32_t shift) {
 }
 
 static Val hamt_put_rec(VM *vm, Val node, uint64_t h, Val key, Val val, uint32_t shift, int *added) {
-    if (is_nil(node)) {
-        *added = 1;
-        return make_hleaf1(vm, h, key, val);
-    }
+    if (is_nil(node)) { *added = 1; return make_hleaf1(vm, h, key, val); }
     ObjHdr *o = as_obj(node);
     if (o->kind == OBJ_HLEAF) {
         ObjHLeaf *lf = (ObjHLeaf *)o;
@@ -2505,10 +2605,7 @@ static void sb_append_escaped_str(StrBuf *sb, const char *s, size_t n) {
 }
 
 static void format_f64_into(double d, StrBuf *out) {
-    if (isnan(d)) {
-        sb_append_n(out, "nan", 3);
-        return;
-    }
+    if (isnan(d)) { sb_append_n(out, "nan", 3); return; }
     if (isinf(d)) {
         if (d < 0) sb_append_n(out, "-inf", 4);
         else sb_append_n(out, "inf", 3);
@@ -2551,43 +2648,30 @@ static void format_f64_into(double d, StrBuf *out) {
                     size_t pos = 0;
                     cand_up[pos++] = '1';
                     cand_up[pos++] = '.';
-                    for (int k = 0; k < prec && pos + 16 < sizeof(cand_up); k++) {
-                        cand_up[pos++] = '0';
-                    }
+                    for (int k = 0; k < prec && pos + 16 < sizeof(cand_up); k++) cand_up[pos++] = '0';
                     snprintf(cand_up + pos, sizeof(cand_up) - pos, "e%+03ld", exp_val);
                 }
             }
-            if (strtod(cand_up, NULL) == ad) {
-                memcpy(ebuf, cand_up, sizeof(ebuf));
-                break;
-            }
+            if (strtod(cand_up, NULL) == ad) { memcpy(ebuf, cand_up, sizeof(ebuf)); break; }
         }
     }
-    if (prec == 16) {
-        snprintf(ebuf, sizeof(ebuf), "%.16e", ad);
-    }
+    if (prec == 16) snprintf(ebuf, sizeof(ebuf), "%.16e", ad);
     char digs[32];
     size_t nd = 0;
     const char *p = ebuf;
     while (*p && *p != 'e' && *p != 'E') {
-        if (*p >= '0' && *p <= '9' && nd < sizeof(digs) - 1) {
-            digs[nd++] = *p;
-        }
+        if (*p >= '0' && *p <= '9' && nd < sizeof(digs) - 1) digs[nd++] = *p;
         p++;
     }
     while (nd > 1 && digs[nd - 1] == '0') nd--;
     digs[nd] = '\0';
     long e10 = 0;
-    if (*p == 'e' || *p == 'E') {
-        e10 = strtol(p + 1, NULL, 10);
-    }
+    if (*p == 'e' || *p == 'E') e10 = strtol(p + 1, NULL, 10);
     if (neg) sb_putc(out, '-');
     if (e10 >= -4 && e10 < 15) {
         if (e10 >= 0) {
             size_t ip_len = (size_t)e10 + 1u;
-            for (size_t k = 0; k < ip_len; k++) {
-                sb_putc(out, (k < nd) ? digs[k] : '0');
-            }
+            for (size_t k = 0; k < ip_len; k++) sb_putc(out, (k < nd) ? digs[k] : '0');
             sb_putc(out, '.');
             if (nd > ip_len) {
                 sb_append_n(out, digs + ip_len, nd - ip_len);
@@ -2649,7 +2733,6 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
     if (vm->mem_limit > 0) {
         budget = (vm->total_alloc_bytes < vm->mem_limit) ? vm->mem_limit - vm->total_alloc_bytes : 0u;
     }
-
     #define FPUSH(item) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -2660,7 +2743,6 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
         } \
         stk[top++] = (item); \
     } while (0)
-
     while (top > 0) {
         if (out->len > budget) {
             if (stk != sbuf) free(stk);
@@ -2671,10 +2753,7 @@ static void format_sexp_into(VM *vm, Val val, StrBuf *out) {
             vm_errorf(vm, "Sandbox memory limit exceeded");
         }
         FItem it = stk[--top];
-        if (it.kind == 1) {
-            sb_append(out, it.lit);
-            continue;
-        }
+        if (it.kind == 1) { sb_append(out, it.lit); continue; }
         Val v = it.val;
         if (is_nil(v)) {
             sb_append_n(out, "nil", 3);
@@ -2860,10 +2939,7 @@ static Val map_vals_for_keys(VM *vm, ObjMap *m, Val keys) {
         cur = as_pair(cur)->cdr;
     }
     Val vals = VAL_NIL;
-    while (is_pair(rvals)) {
-        vals = alloc_pair(vm, as_pair(rvals)->car, vals);
-        rvals = as_pair(rvals)->cdr;
-    }
+    while (is_pair(rvals)) { vals = alloc_pair(vm, as_pair(rvals)->car, vals); rvals = as_pair(rvals)->cdr; }
     return vals;
 }
 
@@ -2874,7 +2950,6 @@ static int key_cmp(VM *vm, Val a, Val b) {
     size_t top = 0, cap = 64;
     CompCleanup cc_stk;
     vm_cleanup_push(vm, &cc_stk, NULL);
-
     #define KPUSH(vx, vy) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -2886,7 +2961,6 @@ static int key_cmp(VM *vm, Val a, Val b) {
         } \
         stk[top++] = (KPair){ (vx), (vy) }; \
     } while (0)
-
     KPUSH(a, b);
     int cmp_res = 0;
     while (top > 0) {
@@ -2896,10 +2970,7 @@ static int key_cmp(VM *vm, Val a, Val b) {
         if (x == y) continue;
         int rx = key_rank(x);
         int ry = key_rank(y);
-        if (rx != ry) {
-            cmp_res = (rx < ry) ? -1 : 1;
-            break;
-        }
+        if (rx != ry) { cmp_res = (rx < ry) ? -1 : 1; break; }
         if (rx == 0) {
             cmp_res = int_cmp(x, y);
             if (cmp_res != 0) break;
@@ -2922,19 +2993,11 @@ static int key_cmp(VM *vm, Val a, Val b) {
             KPUSH(px->car, py->car);
         } else if (rx == 6) {
             ObjVec *vx = (ObjVec *)as_obj(x), *vy = (ObjVec *)as_obj(y);
-            if (vx->len != vy->len) {
-                cmp_res = (vx->len < vy->len) ? -1 : 1;
-                break;
-            }
-            for (size_t i = vx->len; i > 0; i--) {
-                KPUSH(vx->elems[i - 1], vy->elems[i - 1]);
-            }
+            if (vx->len != vy->len) { cmp_res = (vx->len < vy->len) ? -1 : 1; break; }
+            for (size_t i = vx->len; i > 0; i--) KPUSH(vx->elems[i - 1], vy->elems[i - 1]);
         } else if (rx == 7) {
             ObjMap *mx = (ObjMap *)as_obj(x), *my = (ObjMap *)as_obj(y);
-            if (mx->len != my->len) {
-                cmp_res = (mx->len < my->len) ? -1 : 1;
-                break;
-            }
+            if (mx->len != my->len) { cmp_res = (mx->len < my->len) ? -1 : 1; break; }
             if (mx->len == 0) continue;
             /* map_keys_list sorts with key_cmp again: cap the nesting of map-valued keys */
             if (++vm->rec_depth > S0_MAX_REC_DEPTH) vm_errorf(vm, "Maximum recursion depth exceeded");
@@ -2946,18 +3009,7 @@ static int key_cmp(VM *vm, Val a, Val b) {
             KPUSH(vx_vals, vy_vals);
             KPUSH(kx, ky);
         } else if (rx == 9) {
-            ObjI64Vec *vx = (ObjI64Vec *)as_obj(x), *vy = (ObjI64Vec *)as_obj(y);
-            if (vx->len != vy->len) {
-                cmp_res = (vx->len < vy->len) ? -1 : 1;
-                break;
-            }
-            for (size_t i = 0; i < vx->len; i++) {
-                int c = int_cmp(vx->elems[i], vy->elems[i]);
-                if (c != 0) {
-                    cmp_res = c;
-                    break;
-                }
-            }
+            cmp_res = i64v_cmp((ObjI64Vec *)as_obj(x), (ObjI64Vec *)as_obj(y));
             if (cmp_res != 0) break;
         } else {
             /* format_sexp_into frees its own buffer if it raises, so each cleanup is registered only
@@ -3030,7 +3082,6 @@ static Val map_keys_list(VM *vm, ObjMap *m) {
     Val *arr = (cap_arr <= 64) ? abuf : xmalloc(cap_arr * sizeof(Val));
     CompCleanup cc_arr;
     vm_cleanup_push(vm, &cc_arr, (arr != abuf) ? arr : NULL);
-
     Val sbuf[64];
     Val *stk = sbuf;
     size_t top = 0, cap = 64, count = 0;
@@ -3070,12 +3121,9 @@ static Val map_keys_list(VM *vm, ObjMap *m) {
     }
     vm_cleanup_pop(vm, &cc_stk);
     if (stk != sbuf) free(stk);
-
     sort_keys_array(vm, arr, count);
     Val res = VAL_NIL;
-    for (size_t i = count; i > 0; i--) {
-        res = alloc_pair(vm, arr[i - 1], res);
-    }
+    for (size_t i = count; i > 0; i--) res = alloc_pair(vm, arr[i - 1], res);
     vm_cleanup_pop(vm, &cc_arr);
     if (arr != abuf) free(arr);
     return res;
@@ -3129,10 +3177,7 @@ static Val format_program_val(VM *vm, Val forms) {
         first = false;
         cur = as_pair(cur)->cdr;
     }
-    if (!is_nil(cur)) {
-        free(sb.data);
-        vm_errorf(vm, "format-program expects proper list");
-    }
+    if (!is_nil(cur)) { free(sb.data); vm_errorf(vm, "format-program expects proper list"); }
     if (!first) sb_putc(&sb, '\n');
     CompCleanup cc_sb;
     vm_cleanup_push(vm, &cc_sb, sb.data);
@@ -3239,21 +3284,16 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
         size_t start;
         size_t pfx_start;
     } PFrame;
-
     PFrame *fstack = xmalloc(64 * sizeof(PFrame));
     size_t ftop = 1, fcap = 64;
     fstack[0] = (PFrame){ 0, 0, 0 };
-
     Val *items = xmalloc(4096 * sizeof(Val));
     size_t nitems = 0, icap = 4096;
-
     uint32_t *pfxs = xmalloc(64 * sizeof(uint32_t));
     size_t npfxs = 0, pfx_cap = 64;
-
     /* Item indices of BARE '.' tokens (a |.| symbol is an ordinary symbol, not the dotted-pair marker). */
     size_t *dots = xmalloc(16 * sizeof(size_t));
     size_t ndots = 0, dots_cap = 16;
-
     #define PUSH_PFX(sym_u32) do { \
         if (npfxs == pfx_cap) { \
             pfx_cap *= 2u; \
@@ -3261,7 +3301,6 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
         } \
         pfxs[npfxs++] = (sym_u32); \
     } while (0)
-
     #define ATTACH(v_in) do { \
         Val _v = (v_in); \
         while (npfxs > fstack[ftop - 1].pfx_start) { \
@@ -3275,7 +3314,6 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
         } \
         items[nitems++] = _v; \
     } while (0)
-
     size_t i = 0;
     /* Unix #! shebang line at byte offset 0 only: skip up to and including first '\n' (or EOF). */
     if (len >= 2u && src[0] == '#' && src[1] == '!') {
@@ -3306,17 +3344,11 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
         } else if (c == '(' || (c == '#' && i + 1 < len && src[i + 1] == '(')) {
             uint8_t isv = (c == '#') ? 1 : 0;
             i += isv ? 2u : 1u;
-            if (ftop == fcap) {
-                fcap *= 2u;
-                fstack = xrealloc(fstack, fcap * sizeof(PFrame));
-            }
+            if (ftop == fcap) { fcap *= 2u; fstack = xrealloc(fstack, fcap * sizeof(PFrame)); }
             fstack[ftop++] = (PFrame){ isv, nitems, npfxs };
         } else if (c == ')') {
             i++;
-            if (ftop == 1) {
-                free(fstack); free(items); free(pfxs); free(dots);
-                vm_errorf(vm, "Unexpected ')'");
-            }
+            if (ftop == 1) { free(fstack); free(items); free(pfxs); free(dots); vm_errorf(vm, "Unexpected ')'"); }
             PFrame fr = fstack[--ftop];
             if (npfxs > fr.pfx_start) {
                 free(fstack); free(items); free(pfxs); free(dots);
@@ -3344,14 +3376,10 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
                 if (cnt > 0) memcpy(((ObjVec *)as_obj(res))->elems, base, cnt * sizeof(Val));
             } else if (has_dot) {
                 res = base[cnt - 1];
-                for (size_t k = cnt - 2; k > 0; k--) {
-                    res = alloc_pair(vm, base[k - 1], res);
-                }
+                for (size_t k = cnt - 2; k > 0; k--) res = alloc_pair(vm, base[k - 1], res);
             } else {
                 res = VAL_NIL;
-                for (size_t k = cnt; k > 0; k--) {
-                    res = alloc_pair(vm, base[k - 1], res);
-                }
+                for (size_t k = cnt; k > 0; k--) res = alloc_pair(vm, base[k - 1], res);
             }
             nitems = fr.start;
             ATTACH(res);
@@ -3485,7 +3513,6 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
     }
     #undef PUSH_PFX
     #undef ATTACH
-
     if (ftop != 1 || npfxs != 0) {
         free(fstack); free(items); free(pfxs); free(dots);
         vm_errorf(vm, "Unclosed '(' or '#(' or dangling quote");
@@ -3577,7 +3604,13 @@ typedef enum {
     OP_FAST_FX_LE, OP_FAST_FX_GE, OP_FAST_FXAND, OP_FAST_FXOR, OP_FAST_FXSHL,
     OP_FAST_ADD2, OP_FAST_SUB2, OP_FAST_AT, OP_FAST_VEC_REF, OP_FAST_I64V_REF,
     OP_FAST_CHAR_CODE_AT, OP_FAST_MAP_GET, OP_FAST_MAP_HAS,
-    OP_SHIFT_BIGLIT    /* uarg24 sym_id: (fxshl|fxshr x <bigint literal>); masks the literal while the global is the builtin */
+    OP_SHIFT_BIGLIT,   /* uarg24 sym_id: (fxshl|fxshr x <bigint literal>); masks the literal while the global is the builtin */
+    /* Peephole-fused super-instructions */
+    OP_GLOBAL_LOCAL, OP_GLOBAL_LOCAL_CAR, OP_GLOBAL_LOCAL_CDR,
+    OP_GET_LOCAL2, OP_LOCAL_INT, OP_LOCAL_CONST, OP_LOCAL_JF,
+    OP_LOCAL_CAR, OP_LOCAL_CDR, OP_LOCAL_PAIRP, OP_LOCAL_NULL,
+    OP_LOCAL_VEC_REF, OP_LOCAL_CONST_EQ, OP_LOCAL_CONST_EQUAL, OP_LOCAL_INT_FX_EQ,
+    OP_CONST_EQ, OP_INT_FX_EQ
 } OpCode;
 
 static inline uint32_t enc_u(OpCode op, uint32_t arg) {
@@ -3587,9 +3620,7 @@ static inline uint32_t enc_u(OpCode op, uint32_t arg) {
     }
     return ((uint32_t)op) | (arg << 8);
 }
-static inline uint32_t enc_s(OpCode op, int32_t arg) {
-    return ((uint32_t)op) | (((uint32_t)arg) << 8);
-}
+static inline uint32_t enc_s(OpCode op, int32_t arg) { return ((uint32_t)op) | (((uint32_t)arg) << 8); }
 static inline OpCode dec_op(uint32_t ins)   { return (OpCode)(ins & 0xFFu); }
 static inline uint32_t dec_u(uint32_t ins)  { return ins >> 8; }
 static inline int32_t dec_s(uint32_t ins)   {
@@ -3684,7 +3715,112 @@ static void comp_init(Compiler *c, VM *vm, Compiler *parent, Proto *pr) {
     vm_cleanup_push(vm, &c->locals_cc, NULL);
 }
 
+static void s0_peephole(const VM *vm, Proto *pr) {
+    uint32_t n = pr->code_len;
+    if (n < 2u) return;
+    const SpecialSyms *ss = &vm->sp_syms;
+    uint8_t *is_tgt = xcalloc((size_t)n + 1u, 1);
+    uint32_t *o2n = xmalloc(((size_t)n + 1u) * sizeof(uint32_t));
+    uint32_t *nc = xmalloc((size_t)n * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n; i++) {
+        OpCode op = dec_op(pr->code[i]);
+        if (op == OP_JMP || op == OP_JMP_FALSE || op == OP_JMP_TRUE_KEEP || op == OP_JMP_FALSE_KEEP || op == OP_CATCH_PUSH) {
+            uint32_t t = dec_u(pr->code[i]); if (t <= n) is_tgt[t] = 1;
+        }
+    }
+    for (uint32_t j = 0; j < pr->njtables; j++) {
+        JumpTable *jt = &pr->jtables[j];
+        if (jt->default_pc <= n) is_tgt[jt->default_pc] = 1;
+        for (uint32_t k = 0; k < jt->span; k++) if (jt->targets[k] <= n) is_tgt[jt->targets[k]] = 1;
+    }
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; ) {
+        o2n[i] = out;
+        uint32_t ins0 = pr->code[i]; OpCode op0 = dec_op(ins0);
+        if (i + 1u < n && !is_tgt[i + 1u]) {
+            uint32_t ins1 = pr->code[i + 1u]; OpCode op1 = dec_op(ins1);
+            if (op0 == OP_GET_LOCAL) {
+                uint32_t loc = dec_u(ins0);
+                if (i + 2u < n && !is_tgt[i + 2u]) {
+                    uint32_t ins2 = pr->code[i + 2u]; OpCode op2 = dec_op(ins2);
+                    if (op1 == OP_INT && op2 == OP_FAST_VEC_REF) {
+                        int32_t idx = dec_s(ins1); uint32_t raw2 = dec_u(ins2);
+                        if (loc <= 0xfffu && idx >= 0 && idx <= 0xfff && (raw2 & 0x800000u) == 0 && raw2 == ss->sym_vec_ref) {
+                            o2n[i + 1u] = o2n[i + 2u] = out; nc[out++] = enc_u(OP_LOCAL_VEC_REF, loc | ((uint32_t)idx << 12)); i += 3u; continue;
+                        }
+                    } else if (op1 == OP_CONST && (op2 == OP_FAST_EQ || op2 == OP_FAST_EQUAL) && loc <= 0xffu && dec_u(ins1) <= 0xffffu) {
+                        uint32_t raw2 = dec_u(ins2), want = (op2 == OP_FAST_EQ) ? ss->sym_eq : ss->sym_equal;
+                        if ((raw2 & 0x800000u) == 0 && raw2 == want) {
+                            o2n[i + 1u] = o2n[i + 2u] = out;
+                            nc[out++] = enc_u(op2 == OP_FAST_EQ ? OP_LOCAL_CONST_EQ : OP_LOCAL_CONST_EQUAL, loc | (dec_u(ins1) << 8));
+                            i += 3u; continue;
+                        }
+                    } else if (op1 == OP_INT && op2 == OP_FAST_FX_EQ && loc <= 0xffu && dec_s(ins1) >= -32768 && dec_s(ins1) <= 32767) {
+                        uint32_t raw2 = dec_u(ins2);
+                        if ((raw2 & 0x800000u) == 0 && raw2 == ss->sym_fx_eq) {
+                            o2n[i + 1u] = o2n[i + 2u] = out;
+                            nc[out++] = enc_u(OP_LOCAL_INT_FX_EQ, loc | ((uint32_t)(uint16_t)(int16_t)dec_s(ins1) << 8));
+                            i += 3u; continue;
+                        }
+                    }
+                }
+                if (op1 == OP_JMP_FALSE && loc <= 0xffu && dec_u(ins1) <= 0xffffu) {
+                    o2n[i + 1u] = out; nc[out++] = enc_u(OP_LOCAL_JF, loc | (dec_u(ins1) << 8)); i += 2u; continue;
+                }
+                if ((op1 == OP_FAST_CAR || op1 == OP_FAST_CDR || op1 == OP_FAST_PAIRP || op1 == OP_FAST_NULL) &&
+                    loc <= 0xffu && (dec_u(ins1) & 0x800000u) == 0 && dec_u(ins1) <= 0xffffu) {
+                    OpCode fop = (op1 == OP_FAST_CAR) ? OP_LOCAL_CAR : (op1 == OP_FAST_CDR) ? OP_LOCAL_CDR :
+                                 (op1 == OP_FAST_PAIRP) ? OP_LOCAL_PAIRP : OP_LOCAL_NULL;
+                    o2n[i + 1u] = out; nc[out++] = enc_u(fop, loc | (dec_u(ins1) << 8)); i += 2u; continue;
+                }
+                if (op1 == OP_GET_LOCAL && loc <= 0xfffu && dec_u(ins1) <= 0xfffu) {
+                    o2n[i + 1u] = out; nc[out++] = enc_u(OP_GET_LOCAL2, loc | (dec_u(ins1) << 12)); i += 2u; continue;
+                }
+                if (op1 == OP_INT && loc <= 0xffu && dec_s(ins1) >= -32768 && dec_s(ins1) <= 32767) {
+                    o2n[i + 1u] = out; nc[out++] = enc_u(OP_LOCAL_INT, loc | ((uint32_t)(uint16_t)(int16_t)dec_s(ins1) << 8)); i += 2u; continue;
+                }
+                if (op1 == OP_CONST && loc <= 0xffu && dec_u(ins1) <= 0xffffu) {
+                    o2n[i + 1u] = out; nc[out++] = enc_u(OP_LOCAL_CONST, loc | (dec_u(ins1) << 8)); i += 2u; continue;
+                }
+            } else if (op0 == OP_GET_GLOBAL && op1 == OP_GET_LOCAL && dec_u(ins0) <= 0xffffu && dec_u(ins1) <= 0xffu) {
+                if (i + 2u < n && !is_tgt[i + 2u]) {
+                    uint32_t ins2 = pr->code[i + 2u]; OpCode op2 = dec_op(ins2); uint32_t raw2 = dec_u(ins2);
+                    if ((op2 == OP_FAST_CAR || op2 == OP_FAST_CDR) && (raw2 & 0x800000u) == 0 &&
+                        raw2 == (op2 == OP_FAST_CAR ? ss->sym_car : ss->sym_cdr)) {
+                        o2n[i + 1u] = o2n[i + 2u] = out;
+                        nc[out++] = enc_u(op2 == OP_FAST_CAR ? OP_GLOBAL_LOCAL_CAR : OP_GLOBAL_LOCAL_CDR, dec_u(ins0) | (dec_u(ins1) << 16));
+                        i += 3u; continue;
+                    }
+                }
+                o2n[i + 1u] = out; nc[out++] = enc_u(OP_GLOBAL_LOCAL, dec_u(ins0) | (dec_u(ins1) << 16)); i += 2u; continue;
+            } else if (op0 == OP_CONST && op1 == OP_FAST_EQ && (dec_u(ins1) & 0x800000u) == 0 && dec_u(ins1) == ss->sym_eq) {
+                o2n[i + 1u] = out; nc[out++] = enc_u(OP_CONST_EQ, dec_u(ins0)); i += 2u; continue;
+            } else if (op0 == OP_INT && op1 == OP_FAST_FX_EQ && (dec_u(ins1) & 0x800000u) == 0 && dec_u(ins1) == ss->sym_fx_eq) {
+                o2n[i + 1u] = out; nc[out++] = enc_s(OP_INT_FX_EQ, dec_s(ins0)); i += 2u; continue;
+            }
+        }
+        nc[out++] = ins0; i++;
+    }
+    o2n[n] = out;
+    for (uint32_t i = 0; i < out; i++) {
+        OpCode op = dec_op(nc[i]);
+        if (op == OP_JMP || op == OP_JMP_FALSE || op == OP_JMP_TRUE_KEEP || op == OP_JMP_FALSE_KEEP || op == OP_CATCH_PUSH) {
+            nc[i] = enc_u(op, o2n[dec_u(nc[i])]);
+        } else if (op == OP_LOCAL_JF) {
+            uint32_t u = dec_u(nc[i]); nc[i] = enc_u(op, (u & 0xffu) | (o2n[u >> 8] << 8));
+        }
+    }
+    for (uint32_t j = 0; j < pr->njtables; j++) {
+        JumpTable *jt = &pr->jtables[j];
+        jt->default_pc = o2n[jt->default_pc];
+        for (uint32_t k = 0; k < jt->span; k++) jt->targets[k] = o2n[jt->targets[k]];
+    }
+    free(pr->code); pr->code = nc; pr->code_len = out; pr->code_cap = n;
+    free(is_tgt); free(o2n);
+}
+
 static void comp_free(Compiler *c) {
+    s0_peephole(c->vm, c->proto);
     vm_cleanup_pop(c->vm, &c->locals_cc);
     free(c->locals);
     c->locals = NULL;
@@ -3790,18 +3926,14 @@ static uint32_t extract_bind_sym(VM *vm, Val lhs, const char *form_name) {
 static uint32_t extract_param_sym(VM *vm, Val p, const char *form_name) {
     if (is_sym(p)) {
         uint32_t sid = sym_id(p);
-        if (sid == vm->sp_syms.sym_rest) {
-            vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
-        }
+        if (sid == vm->sp_syms.sym_rest) vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
         return sid;
     }
     if (is_pair(p) && is_sym(as_pair(p)->car) && is_pair(as_pair(p)->cdr)) {
         Val tl2 = as_pair(as_pair(p)->cdr)->cdr;
         if (is_nil(tl2) || (is_pair(tl2) && is_nil(as_pair(tl2)->cdr))) {
             uint32_t sid = sym_id(as_pair(p)->car);
-            if (sid == vm->sp_syms.sym_rest) {
-                vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
-            }
+            if (sid == vm->sp_syms.sym_rest) vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
             return sid;
         }
     }
@@ -3809,20 +3941,12 @@ static uint32_t extract_param_sym(VM *vm, Val p, const char *form_name) {
 }
 
 static bool s0_type_is_unique(VM *vm, Val typ) {
-    if (is_sym(typ)) {
-        return vm->syms[sym_id(typ)].name[0] == '!';
-    }
-    if (is_obj_kind(typ, OBJ_STR)) {
-        ObjStr *s = (ObjStr *)as_obj(typ);
-        return s->len > 0 && s->data[0] == '!';
-    }
+    if (is_sym(typ)) return vm->syms[sym_id(typ)].name[0] == '!';
+    if (is_obj_kind(typ, OBJ_STR)) { ObjStr *s = (ObjStr *)as_obj(typ); return s->len > 0 && s->data[0] == '!'; }
     if (is_pair(typ)) {
         Val hd = as_pair(typ)->car;
         if (is_sym(hd)) return vm->syms[sym_id(hd)].name[0] == '!';
-        if (is_obj_kind(hd, OBJ_STR)) {
-            ObjStr *s = (ObjStr *)as_obj(hd);
-            return s->len > 0 && s->data[0] == '!';
-        }
+        if (is_obj_kind(hd, OBJ_STR)) { ObjStr *s = (ObjStr *)as_obj(hd); return s->len > 0 && s->data[0] == '!'; }
     }
     return false;
 }
@@ -3830,17 +3954,13 @@ static bool s0_type_is_unique(VM *vm, Val typ) {
 static uint32_t s0_extract_lambda_or_bind_sym(VM *vm, Val spec, const char *err_msg) {
     if (is_sym(spec)) {
         uint32_t sid = sym_id(spec);
-        if (sid == vm->sp_syms.sym_rest) {
-            vm_errorf(vm, "Invalid parameter name &rest");
-        }
+        if (sid == vm->sp_syms.sym_rest) vm_errorf(vm, "Invalid parameter name &rest");
         return sid;
     }
     if (is_pair(spec) && is_sym(as_pair(spec)->car) &&
         is_pair(as_pair(spec)->cdr) && is_nil(as_pair(as_pair(spec)->cdr)->cdr)) {
         uint32_t sid = sym_id(as_pair(spec)->car);
-        if (sid == vm->sp_syms.sym_rest) {
-            vm_errorf(vm, "Invalid parameter name &rest");
-        }
+        if (sid == vm->sp_syms.sym_rest) vm_errorf(vm, "Invalid parameter name &rest");
         Val typ = as_pair(as_pair(spec)->cdr)->car;
         if (s0_type_is_unique(vm, typ)) {
             vm_errorf(vm, "Type error: uniqueness annotation ! is not supported in lambda/bind");
@@ -3900,16 +4020,10 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
         uint32_t psid;
         if (is_sym(pe) && sym_id(pe) == ss->sym_rest) {
             Val rrem = as_pair(pc)->cdr;
-            if (is_nil(rrem)) {
-                vm_errorf(vm, "Malformed &rest in %s: missing rest parameter", form_name);
-            }
-            if (!is_pair(rrem)) {
-                vm_errorf(vm, "Malformed %s params", form_name);
-            }
+            if (is_nil(rrem)) vm_errorf(vm, "Malformed &rest in %s: missing rest parameter", form_name);
+            if (!is_pair(rrem)) vm_errorf(vm, "Malformed %s params", form_name);
             Val rspec = as_pair(rrem)->car;
-            if (is_sym(rspec) && sym_id(rspec) == ss->sym_rest) {
-                vm_errorf(vm, "Duplicate &rest in %s", form_name);
-            }
+            if (is_sym(rspec) && sym_id(rspec) == ss->sym_rest) vm_errorf(vm, "Duplicate &rest in %s", form_name);
             if (is_lambda) {
                 psid = s0_extract_lambda_or_bind_sym(vm, rspec, "Malformed lambda params");
             } else {
@@ -3920,14 +4034,10 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
                 Val ac = after;
                 while (is_pair(ac)) {
                     Val ae = as_pair(ac)->car;
-                    if (is_sym(ae) && sym_id(ae) == ss->sym_rest) {
-                        vm_errorf(vm, "Duplicate &rest in %s", form_name);
-                    }
+                    if (is_sym(ae) && sym_id(ae) == ss->sym_rest) vm_errorf(vm, "Duplicate &rest in %s", form_name);
                     ac = as_pair(ac)->cdr;
                 }
-                if (is_pair(after)) {
-                    vm_errorf(vm, "Parameters are not allowed after &rest in %s", form_name);
-                }
+                if (is_pair(after)) vm_errorf(vm, "Parameters are not allowed after &rest in %s", form_name);
                 vm_errorf(vm, "Malformed %s params", form_name);
             }
             if (is_pair(rspec)) {
@@ -3960,9 +4070,7 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
         }
         params[np++] = psid;
     }
-    if (!is_nil(pc)) {
-        vm_errorf(vm, "Malformed %s params", form_name);
-    }
+    if (!is_nil(pc)) vm_errorf(vm, "Malformed %s params", form_name);
     s0_check_param_duplicates(vm, params, np, form_name);
     *out_np = np;
     *out_rest = has_rest;
@@ -4018,13 +4126,9 @@ static bool s0_proper_list_p(Val xs);
 static bool s0_is_impl_eff_arg(VM *vm, Val x) {
     if (s0_is_eff_tok_sym(vm, x)) return true;
     if (is_pair(x) && s0_is_eff_tok_sym(vm, as_pair(x)->car)) {
-        if (!s0_proper_list_p(x)) {
-            vm_errorf(vm, "Malformed impl effect argument");
-        }
+        if (!s0_proper_list_p(x)) vm_errorf(vm, "Malformed impl effect argument");
         for (Val cur = as_pair(x)->cdr; is_pair(cur); cur = as_pair(cur)->cdr) {
-            if (!s0_is_eff_tok_sym(vm, as_pair(cur)->car)) {
-                vm_errorf(vm, "Malformed impl effect argument");
-            }
+            if (!s0_is_eff_tok_sym(vm, as_pair(cur)->car)) vm_errorf(vm, "Malformed impl effect argument");
         }
         return true;
     }
@@ -4032,10 +4136,7 @@ static bool s0_is_impl_eff_arg(VM *vm, Val x) {
 }
 
 static bool s0_is_eff_clause(VM *vm, Val c0) {
-    if (is_sym(c0)) {
-        const SymEntry *se = &vm->syms[sym_id(c0)];
-        return se->len > 0 && se->name[0] == '!';
-    }
+    if (is_sym(c0)) { const SymEntry *se = &vm->syms[sym_id(c0)]; return se->len > 0 && se->name[0] == '!'; }
     if (!is_pair(c0)) return false;
     Val cur = c0;
     while (is_pair(cur)) {
@@ -4060,9 +4161,7 @@ static bool s0_proper_list_p(Val xs);
 
 static void s0_validate_tp_constraints(VM *vm, Val cs, const char *ctx, const char *pname) {
     SpecialSyms *ss = &vm->sp_syms;
-    if (!is_pair(cs)) {
-        vm_errorf(vm, "Type parameter %s in %s requires at least one trait constraint", pname, ctx);
-    }
+    if (!is_pair(cs)) vm_errorf(vm, "Type parameter %s in %s requires at least one trait constraint", pname, ctx);
     while (is_pair(cs)) {
         Val cn = as_pair(cs)->car;
         if (!is_sym(cn) || is_nil(cn) || sym_id(cn) == ss->t) {
@@ -4074,9 +4173,7 @@ static void s0_validate_tp_constraints(VM *vm, Val cs, const char *ctx, const ch
         }
         cs = as_pair(cs)->cdr;
     }
-    if (!is_nil(cs)) {
-        vm_errorf(vm, "Malformed trait constraint list in %s", ctx);
-    }
+    if (!is_nil(cs)) vm_errorf(vm, "Malformed trait constraint list in %s", ctx);
 }
 
 /* True for a keyword symbol `:name` (at least one byte after the colon). */
@@ -4097,9 +4194,7 @@ static bool s0_where_sym_p(VM *vm, Val x) {
    list `(Trait T ...)` headed by a plain symbol or an equality constraint `(= (Assoc T ...) T)`. Stage-0 checks
    the shape only; the trait passes of the compiler resolve the constraints. */
 static void s0_validate_where_tail(VM *vm, Val cs, const char *ctx) {
-    if (!is_pair(cs)) {
-        vm_errorf(vm, "Type error: :where needs at least one constraint");
-    }
+    if (!is_pair(cs)) vm_errorf(vm, "Type error: :where needs at least one constraint");
     while (is_pair(cs)) {
         Val c = as_pair(cs)->car;
         if (!is_pair(c) || !s0_proper_list_p(c) || !is_sym(as_pair(c)->car) || is_nil(as_pair(c)->car) ||
@@ -4108,9 +4203,7 @@ static void s0_validate_where_tail(VM *vm, Val cs, const char *ctx) {
         }
         cs = as_pair(cs)->cdr;
     }
-    if (!is_nil(cs)) {
-        vm_errorf(vm, "Malformed :where constraint list in %s", ctx);
-    }
+    if (!is_nil(cs)) vm_errorf(vm, "Malformed :where constraint list in %s", ctx);
 }
 
 /* A trait header or supertrait application takes plain parameters only: `:where` and other keywords belong to
@@ -4125,9 +4218,7 @@ static void s0_reject_kw_tparams(VM *vm, Val tps, const char *ctx) {
 
 static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx, bool allow_eff) {
     SpecialSyms *ss = &vm->sp_syms;
-    if (!is_pair(tp_start)) {
-        vm_errorf(vm, "%s generic header requires at least one type parameter", ctx);
-    }
+    if (!is_pair(tp_start)) vm_errorf(vm, "%s generic header requires at least one type parameter", ctx);
     Val tp = tp_start;
     while (is_pair(tp)) {
         Val raw = as_pair(tp)->car;
@@ -4156,28 +4247,20 @@ static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx, bool allo
             }
             s0_validate_tp_constraints(vm, as_pair(raw)->cdr, ctx, tname);
         } else if (tse->len > 0 && tname[0] == '!') {
-            if (!allow_eff) {
-                vm_errorf(vm, "%s type parameter %s cannot start with !", ctx, tname);
-            }
-            if (!s0_is_valid_eff_param_name(tse)) {
-                vm_errorf(vm, "Invalid effect parameter %s in %s", tname, ctx);
-            }
+            if (!allow_eff) vm_errorf(vm, "%s type parameter %s cannot start with !", ctx, tname);
+            if (!s0_is_valid_eff_param_name(tse)) vm_errorf(vm, "Invalid effect parameter %s in %s", tname, ctx);
         } else if (tse->len == 0 || memchr(tname, '/', tse->len) != NULL) {
             vm_errorf(vm, "Invalid type parameter %s in %s", tname, ctx);
         }
         Val prev = tp_start;
         while (prev != tp) {
             Val pb = s0_hdr_tp_bare(as_pair(prev)->car);
-            if (is_sym(pb) && sym_id(pb) == tid) {
-                vm_errorf(vm, "Duplicate type parameter %s in %s", tname, ctx);
-            }
+            if (is_sym(pb) && sym_id(pb) == tid) vm_errorf(vm, "Duplicate type parameter %s in %s", tname, ctx);
             prev = as_pair(prev)->cdr;
         }
         tp = as_pair(tp)->cdr;
     }
-    if (!is_nil(tp)) {
-        vm_errorf(vm, "Malformed %s generic header", ctx);
-    }
+    if (!is_nil(tp)) vm_errorf(vm, "Malformed %s generic header", ctx);
 }
 
 static void s0_validate_type_decl(VM *vm, Val args) {
@@ -4187,9 +4270,7 @@ static void s0_validate_type_decl(VM *vm, Val args) {
     }
     Val thdr = as_pair(args)->car;
     if (is_sym(thdr)) {
-        if (sym_id(thdr) == vm->sp_syms.t) {
-            vm_errorf(vm, "Malformed type declaration header");
-        }
+        if (sym_id(thdr) == vm->sp_syms.t) vm_errorf(vm, "Malformed type declaration header");
         return;
     }
     if (!is_pair(thdr) || !is_sym(as_pair(thdr)->car) ||
@@ -4232,7 +4313,6 @@ static const char *s0_pat_find_t18a(VM *vm, Val pat) {
     Val *stk = sbuf;
     size_t top = 0, cap = 64;
     const char *found = NULL;
-
     #define T18P_PUSH(v_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -4243,7 +4323,6 @@ static const char *s0_pat_find_t18a(VM *vm, Val pat) {
         } \
         stk[top++] = (v_in); \
     } while (0)
-
     T18P_PUSH(pat);
     while (top > 0) {
         Val p = stk[--top];
@@ -4252,20 +4331,11 @@ static const char *s0_pat_find_t18a(VM *vm, Val pat) {
         if (!is_sym(hd)) continue;
         uint32_t hid = sym_id(hd);
         if (hid == ss->quote || hid == ss->sym_xa_vec_lit) continue;
-        if (hid == ss->sym_record) {
-            found = "record pattern";
-            break;
-        }
-        if (hid == ss->sym_colon) {
-            found = "type pattern";
-            break;
-        }
+        if (hid == ss->sym_record) { found = "record pattern"; break; }
+        if (hid == ss->sym_colon) { found = "type pattern"; break; }
         size_t mark = top;
         Val cur = as_pair(p)->cdr;
-        while (is_pair(cur)) {
-            T18P_PUSH(as_pair(cur)->car);
-            cur = as_pair(cur)->cdr;
-        }
+        while (is_pair(cur)) { T18P_PUSH(as_pair(cur)->car); cur = as_pair(cur)->cdr; }
         if (!is_nil(cur)) T18P_PUSH(cur);
         for (size_t lo = mark, hi = top; lo + 1u < hi; lo++, hi--) {
             Val tmp = stk[lo];
@@ -4310,9 +4380,7 @@ static void validate_thread_step(VM *vm, Val step) {
         while (is_pair(cur)) cur = as_pair(cur)->cdr;
         if (is_nil(cur)) {
             Val shd = as_pair(step)->car;
-            if (is_pair(shd) || (is_sym(shd) && !is_thread_bad_head(&vm->syms[sym_id(shd)]))) {
-                return;
-            }
+            if (is_pair(shd) || (is_sym(shd) && !is_thread_bad_head(&vm->syms[sym_id(shd)]))) return;
         }
     }
     Val s = format_sexp_val(vm, step);
@@ -4331,7 +4399,6 @@ static Val materialize_vec_lit(VM *vm, Val v) {
     CompCleanup cc_ws;
     vm_cleanup_push(vm, &cc_ws, NULL);
     Val result = VAL_NIL;
-
     #define MW_PUSH(src_in, dst_in) do { \
         if (wtop == wcap) { \
             size_t nc = wcap * 2u; \
@@ -4343,7 +4410,6 @@ static Val materialize_vec_lit(VM *vm, Val v) {
         } \
         ws[wtop++] = (MWork){ (src_in), (dst_in) }; \
     } while (0)
-
     MW_PUSH(v, &result);
     while (wtop > 0) {
         MWork w = ws[--wtop];
@@ -4359,9 +4425,7 @@ static Val materialize_vec_lit(VM *vm, Val v) {
                 *w.dst = vec;
                 ObjVec *ov = (ObjVec *)as_obj(vec);
                 cur = p->cdr;
-                for (size_t i = 0; i < cnt; i++, cur = as_pair(cur)->cdr) {
-                    MW_PUSH(as_pair(cur)->car, &ov->elems[i]);
-                }
+                for (size_t i = 0; i < cnt; i++, cur = as_pair(cur)->cdr) MW_PUSH(as_pair(cur)->car, &ov->elems[i]);
                 continue;
             }
             Val np = alloc_pair(vm, VAL_NIL, VAL_NIL);
@@ -4393,9 +4457,7 @@ static Val materialize_vec_lit(VM *vm, Val v) {
 
 static void compile_expr(Compiler *c, Val expr, uint8_t ctx);
 
-static inline void compile_expr_val(Compiler *c, Val expr) {
-    compile_expr(c, expr, C_VAL);
-}
+static inline void compile_expr_val(Compiler *c, Val expr) { compile_expr(c, expr, C_VAL); }
 
 /* Length of a proper list, or -1 when the spine ends in a non-nil atom (special-form shape checks). */
 static int64_t s0_list_len(Val v) {
@@ -4419,9 +4481,7 @@ static void compile_body(Compiler *c, Val body, uint8_t ctx) {
         c->stack_depth--;
         cur = as_pair(cur)->cdr;
     }
-    if (!is_pair(cur) || !is_nil(as_pair(cur)->cdr)) {
-        vm_errorf(c->vm, "Malformed body list");
-    }
+    if (!is_pair(cur) || !is_nil(as_pair(cur)->cdr)) vm_errorf(c->vm, "Malformed body list");
     compile_expr(c, as_pair(cur)->car, ctx);
 }
 
@@ -4450,9 +4510,7 @@ static Proto *compile_top_fn_proto(VM *vm, const char *name, size_t name_len,
     Proto *sub = new_proto(vm, name, name_len, arity);
     Compiler sc;
     comp_init(&sc, vm, NULL, sub);
-    for (uint16_t i = 0; i < arity; i++) {
-        comp_push_local(&sc, params[i], i);
-    }
+    for (uint16_t i = 0; i < arity; i++) comp_push_local(&sc, params[i], i);
     comp_bump_depth(&sc, arity);
     compile_body(&sc, body, C_TAIL);
     comp_free(&sc);
@@ -4464,9 +4522,7 @@ static Proto *compile_fn_proto(Compiler *parent, const char *name, size_t name_l
     Proto *sub = new_proto(parent->vm, name, name_len, arity);
     Compiler sc;
     comp_init(&sc, parent->vm, parent, sub);
-    for (uint16_t i = 0; i < arity; i++) {
-        comp_push_local(&sc, params[i], i);
-    }
+    for (uint16_t i = 0; i < arity; i++) comp_push_local(&sc, params[i], i);
     comp_bump_depth(&sc, arity);
     compile_body(&sc, body, C_TAIL);
     comp_free(&sc);
@@ -4479,7 +4535,6 @@ static bool qq_is_const(VM *vm, Val form, int depth) {
     QQItem *stk = sbuf;
     size_t top = 0, cap = 64;
     SpecialSyms *ss = &vm->sp_syms;
-
     #define QPUSH(val_in, d_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -4490,7 +4545,6 @@ static bool qq_is_const(VM *vm, Val form, int depth) {
         } \
         stk[top++] = (QQItem){ (val_in), (d_in) }; \
     } while (0)
-
     QPUSH(form, depth);
     bool is_c = true;
     while (top > 0) {
@@ -4507,16 +4561,12 @@ static bool qq_is_const(VM *vm, Val form, int depth) {
                 uint32_t hid = sym_id(hd);
                 if (d == 0 && hid == ss->sym_xa_vec_lit) { is_c = false; break; }
                 if (hid == ss->sym_unquote || hid == ss->sym_unquote_splicing) {
-                    if (d == 0 || !is_pair(tl) || !is_nil(as_pair(tl)->cdr)) {
-                        is_c = false; break;
-                    }
+                    if (d == 0 || !is_pair(tl) || !is_nil(as_pair(tl)->cdr)) { is_c = false; break; }
                     QPUSH(as_pair(tl)->car, d - 1);
                     continue;
                 }
                 if (hid == ss->sym_quasiquote) {
-                    if (!is_pair(tl) || !is_nil(as_pair(tl)->cdr)) {
-                        is_c = false; break;
-                    }
+                    if (!is_pair(tl) || !is_nil(as_pair(tl)->cdr)) { is_c = false; break; }
                     QPUSH(as_pair(tl)->car, d + 1);
                     continue;
                 }
@@ -4548,9 +4598,7 @@ static void compile_quasiquote_inner(Compiler *c, Val form, int depth);
 
 static void compile_quasiquote(Compiler *c, Val form, int depth) {
     VM *vm = c->vm;
-    if (++vm->compile_depth > S0_MAX_DEPTH) {
-        vm_errorf(vm, "Quasiquote nesting depth limit exceeded");
-    }
+    if (++vm->compile_depth > S0_MAX_DEPTH) vm_errorf(vm, "Quasiquote nesting depth limit exceeded");
     compile_quasiquote_inner(c, form, depth);
     vm->compile_depth--;
 }
@@ -4579,23 +4627,15 @@ static void compile_qq_emit_elem(Compiler *c, Val elem, int depth) {
 static void compile_quasiquote_inner(Compiler *c, Val form, int depth) {
     VM *vm = c->vm;
     SpecialSyms *ss = &vm->sp_syms;
-
     if (is_obj_kind(form, OBJ_VEC)) {
         ObjVec *ov = (ObjVec *)as_obj(form);
         proto_emit(c->proto, enc_u(OP_NIL, 0));
         comp_bump_depth(c, c->stack_depth + 1);
-        for (size_t i = 0; i < ov->len; i++) {
-            compile_qq_emit_elem(c, ov->elems[i], depth);
-        }
+        for (size_t i = 0; i < ov->len; i++) compile_qq_emit_elem(c, ov->elems[i], depth);
         proto_emit(c->proto, enc_u(OP_QQ_REV_TO_VEC, 0));
         return;
     }
-
-    if (!is_pair(form)) {
-        compile_const(c, form);
-        return;
-    }
-
+    if (!is_pair(form)) { compile_const(c, form); return; }
     Val hd = as_pair(form)->car;
     Val tl = as_pair(form)->cdr;
     if (is_sym(hd)) {
@@ -4603,17 +4643,11 @@ static void compile_quasiquote_inner(Compiler *c, Val form, int depth) {
         if (depth == 0 && hid == ss->sym_xa_vec_lit) {
             Val chk = tl;
             while (is_pair(chk)) chk = as_pair(chk)->cdr;
-            if (!is_nil(chk)) {
-                compile_emit_errf(c, false, "Malformed __xa_vec_lit");
-                return;
-            }
+            if (!is_nil(chk)) { compile_emit_errf(c, false, "Malformed __xa_vec_lit"); return; }
             proto_emit(c->proto, enc_u(OP_NIL, 0));
             comp_bump_depth(c, c->stack_depth + 1);
             Val cur = tl;
-            while (is_pair(cur)) {
-                compile_qq_emit_elem(c, as_pair(cur)->car, 0);
-                cur = as_pair(cur)->cdr;
-            }
+            while (is_pair(cur)) { compile_qq_emit_elem(c, as_pair(cur)->car, 0); cur = as_pair(cur)->cdr; }
             proto_emit(c->proto, enc_u(OP_QQ_REV_TO_VEC, 0));
             return;
         }
@@ -4622,10 +4656,7 @@ static void compile_quasiquote_inner(Compiler *c, Val form, int depth) {
                 compile_emit_errf(c, false, "Malformed unquote: expects 1 argument");
                 return;
             }
-            if (depth == 0) {
-                compile_expr_val(c, as_pair(tl)->car);
-                return;
-            }
+            if (depth == 0) { compile_expr_val(c, as_pair(tl)->car); return; }
             compile_const(c, make_sym(ss->sym_unquote));
             compile_quasiquote(c, as_pair(tl)->car, depth - 1);
             proto_emit(c->proto, enc_u(OP_NIL, 0));
@@ -4671,7 +4702,6 @@ static void compile_quasiquote_inner(Compiler *c, Val form, int depth) {
             return;
         }
     }
-
     /* O(1) VM-stack, O(N) time spine compilation (preserves left-to-right eval) */
     proto_emit(c->proto, enc_u(OP_NIL, 0));
     comp_bump_depth(c, c->stack_depth + 1);
@@ -4726,9 +4756,7 @@ static bool s0_expr_no_call(const SpecialSyms *ss, Val e, int depth) {
 
 static void compile_expr(Compiler *c, Val expr, uint8_t ctx) {
     VM *vm = c->vm;
-    if (++vm->compile_depth > S0_MAX_DEPTH) {
-        vm_errorf(vm, "AST nesting depth limit exceeded");
-    }
+    if (++vm->compile_depth > S0_MAX_DEPTH) vm_errorf(vm, "AST nesting depth limit exceeded");
     compile_expr_inner(c, expr, ctx);
     vm->compile_depth--;
 }
@@ -4737,7 +4765,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
     bool tail = (ctx == C_TAIL);
     VM *vm = c->vm;
     SpecialSyms *ss = &vm->sp_syms;
-
     if (is_sym(expr)) {
         uint32_t sid = sym_id(expr);
         int loc = comp_resolve_local(c, sid);
@@ -4752,19 +4779,15 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
         if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
         return;
     }
-
     if (!is_pair(expr)) {
         compile_const(c, expr);
         if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
         return;
     }
-
     Val head = as_pair(expr)->car;
     Val args = as_pair(expr)->cdr;
-
     if (is_sym(head)) {
         uint32_t hid = sym_id(head);
-
         /* (quote x) */
         if (hid == ss->quote) {
             if (!is_pair(args) || !is_nil(as_pair(args)->cdr)) {
@@ -4775,7 +4798,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (quasiquote x) */
         if (hid == ss->sym_quasiquote) {
             if (!is_pair(args) || !is_nil(as_pair(args)->cdr)) {
@@ -4788,13 +4810,11 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* Bare unquote / unquote-splicing outside quasiquote */
         if (hid == ss->sym_unquote || hid == ss->sym_unquote_splicing) {
             compile_emit_errf(c, tail, "%s outside quasiquote", vm->syms[hid].name);
             return;
         }
-
         /* Internal (__s0_mg mid_expr "pfx") generated by defmacro var# rewrite */
         if (hid == ss->sym_s0_mg) {
             if (!is_pair(args) || !is_pair(as_pair(args)->cdr) ||
@@ -4809,13 +4829,8 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (defmacro ...) is only valid at top level */
-        if (hid == ss->sym_defmacro) {
-            compile_emit_errf(c, tail, "defmacro is only allowed at top level");
-            return;
-        }
-
+        if (hid == ss->sym_defmacro) { compile_emit_errf(c, tail, "defmacro is only allowed at top level"); return; }
         /* Wave-T18A optional binding forms: not evaluated by Stage-0 */
         if (s0_is_t18a_reserved_form(vm, hid)) {
             compile_emit_errf(c, tail,
@@ -4823,7 +4838,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                               vm->syms[hid].name);
             return;
         }
-
         /* Wave-T18A record/type patterns in match/recv-match pattern position: not evaluated by Stage-0.
            Preserve ordinary call precedence when `match`/`recv-match` is bound locally or globally. */
         if ((hid == ss->sym_match || hid == ss->sym_recv_match) &&
@@ -4836,13 +4850,11 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 return;
             }
         }
-
         /* Wave-T18: pack-dyn is never evaluated by Stage-0 */
         if (hid == ss->sym_pack_dyn) {
             compile_emit_errf(c, tail, "Stage-0: pack-dyn is not supported (compiler modules may not use Wave-T18 forms)");
             return;
         }
-
         /* (__xa_vec_lit ...) */
         if (hid == ss->sym_xa_vec_lit) {
             Val v = materialize_vec_lit(vm, expr);
@@ -4850,7 +4862,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (if cond then [else]) */
         if (hid == ss->sym_if) {
             int64_t nargs = s0_list_len(args);
@@ -4862,25 +4873,18 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             Val rest2 = as_pair(rest1)->cdr;
             Val else_e = is_pair(rest2) ? as_pair(rest2)->car : VAL_NIL;
             uint32_t saved_d = c->stack_depth;
-
             compile_expr(c, cond_e, C_VAL);
             uint32_t j_else = proto_emit(c->proto, enc_u(OP_JMP_FALSE, 0));
             c->stack_depth = saved_d;
-
             compile_expr(c, then_e, ctx);
             uint32_t j_end = 0;
             if (!tail) j_end = proto_emit(c->proto, enc_u(OP_JMP, 0));
-
             c->proto->code[j_else] = enc_u(OP_JMP_FALSE, c->proto->code_len);
             c->stack_depth = saved_d;
             compile_expr(c, else_e, ctx);
-            if (!tail) {
-                c->proto->code[j_end] = enc_u(OP_JMP, c->proto->code_len);
-                c->stack_depth = saved_d + 1;
-            }
+            if (!tail) { c->proto->code[j_end] = enc_u(OP_JMP, c->proto->code_len); c->stack_depth = saved_d + 1; }
             return;
         }
-
         /* (and ...) */
         if (hid == ss->sym_and) {
             /* An improper tail such as (and . 1) must never reach as_pair() below */
@@ -4913,21 +4917,16 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             uint32_t end_pc = c->proto->code_len;
             if (tail && np > 0) {
                 /* Short-circuit jumps land on OP_RET (top is already NIL) */
-                for (uint32_t i = 0; i < np; i++) {
-                    c->proto->code[patches[i]] = enc_u(OP_JMP_FALSE_KEEP, end_pc);
-                }
+                for (uint32_t i = 0; i < np; i++) c->proto->code[patches[i]] = enc_u(OP_JMP_FALSE_KEEP, end_pc);
                 proto_emit(c->proto, enc_u(OP_RET, 0));
             } else {
-                for (uint32_t i = 0; i < np; i++) {
-                    c->proto->code[patches[i]] = enc_u(OP_JMP_FALSE_KEEP, end_pc);
-                }
+                for (uint32_t i = 0; i < np; i++) c->proto->code[patches[i]] = enc_u(OP_JMP_FALSE_KEEP, end_pc);
                 c->stack_depth = saved_d + 1;
             }
             vm_cleanup_pop(vm, &cc_p);
             free(patches);
             return;
         }
-
         /* (or ...) */
         if (hid == ss->sym_or) {
             /* An improper tail such as (or . 1) must never reach as_pair() below */
@@ -4959,27 +4958,20 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             compile_expr(c, as_pair(cur)->car, ctx);
             uint32_t end_pc = c->proto->code_len;
             if (tail && np > 0) {
-                for (uint32_t i = 0; i < np; i++) {
-                    c->proto->code[patches[i]] = enc_u(OP_JMP_TRUE_KEEP, end_pc);
-                }
+                for (uint32_t i = 0; i < np; i++) c->proto->code[patches[i]] = enc_u(OP_JMP_TRUE_KEEP, end_pc);
                 proto_emit(c->proto, enc_u(OP_RET, 0));
             } else {
-                for (uint32_t i = 0; i < np; i++) {
-                    c->proto->code[patches[i]] = enc_u(OP_JMP_TRUE_KEEP, end_pc);
-                }
+                for (uint32_t i = 0; i < np; i++) c->proto->code[patches[i]] = enc_u(OP_JMP_TRUE_KEEP, end_pc);
                 c->stack_depth = saved_d + 1;
             }
             vm_cleanup_pop(vm, &cc_p);
             free(patches);
             return;
         }
-
         /* (let ((x e)...) body...) / (par-let ...) */
         if (hid == ss->sym_let || hid == ss->sym_par_let) {
             const char *fname = (hid == ss->sym_let) ? "let" : "par-let";
-            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
-                vm_errorf(vm, "Malformed %s", fname);
-            }
+            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) vm_errorf(vm, "Malformed %s", fname);
             uint32_t saved_nloc = c->nlocals;
             uint32_t saved_d = c->stack_depth;
             uint32_t *bsym_buf = NULL;
@@ -4988,7 +4980,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             CompCleanup cc_sym, cc_slot;
             vm_cleanup_push(vm, &cc_sym, NULL);
             vm_cleanup_push(vm, &cc_slot, NULL);
-
             /* Pass 1: validate every binding (shape, binder, duplicates) before any RHS is compiled, so a
                malformed later binding raises before earlier RHS side effects or return-val escapes run.
                A bad or duplicate binder stays a deferred (catchable) raise, but the rest of the list, its
@@ -5007,14 +4998,8 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 for (uint32_t i = 0; !bad && i < nb; i++) {
                     if (bsym_buf[i] == bsym) dup = true;
                 }
-                if ((bad || dup) && defer == 0) {
-                    defer = bad ? 1 : 2;
-                    defer_sym = bsym;
-                }
-                if (bad) {
-                    bcur = as_pair(bcur)->cdr;
-                    continue;
-                }
+                if ((bad || dup) && defer == 0) { defer = bad ? 1 : 2; defer_sym = bsym; }
+                if (bad) { bcur = as_pair(bcur)->cdr; continue; }
                 if (nb == bcap) {
                     bcap = bcap ? bcap * 2u : 8u;
                     bsym_buf = xrealloc(bsym_buf, bcap * sizeof(uint32_t));
@@ -5026,9 +5011,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 nb++;
                 bcur = as_pair(bcur)->cdr;
             }
-            if (!is_nil(bcur)) {
-                vm_errorf(vm, "Malformed %s bindings list", fname);
-            }
+            if (!is_nil(bcur)) vm_errorf(vm, "Malformed %s bindings list", fname);
             if (defer != 0) {
                 c->stack_depth = saved_d;
                 if (defer == 1) compile_emit_errf(c, tail, "Invalid %s binding", fname);
@@ -5053,7 +5036,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             for (uint32_t i = 0; i < nb; i++) comp_push_local(c, bsym_buf[i], bslot_buf[i]);
             vm_cleanup_pop(vm, &cc_slot); vm_cleanup_pop(vm, &cc_sym);
             free(bsym_buf); free(bslot_buf);
-
             compile_body(c, as_pair(args)->cdr, ctx);
             c->nlocals = saved_nloc;
             if (!tail) {
@@ -5062,16 +5044,12 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
             return;
         }
-
         /* (let* ((x e)...) body...) */
         if (hid == ss->sym_let_star) {
-            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
-                vm_errorf(vm, "let* requires bindings and body");
-            }
+            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) vm_errorf(vm, "let* requires bindings and body");
             uint32_t saved_nloc = c->nlocals;
             uint32_t saved_d = c->stack_depth;
             uint32_t nb = 0;
-
             Val bcur = as_pair(args)->car;
             while (is_pair(bcur)) {
                 Val b = as_pair(bcur)->car;
@@ -5086,7 +5064,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 bcur = as_pair(bcur)->cdr;
             }
             if (!is_nil(bcur)) vm_errorf(vm, "Malformed let* bindings list");
-
             compile_body(c, as_pair(args)->cdr, ctx);
             c->nlocals = saved_nloc;
             if (!tail) {
@@ -5095,7 +5072,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
             return;
         }
-
         /* (->> init step1 step2 ...) */
         if (hid == ss->sym_thread_last) {
             if (!is_pair(args)) vm_errorf(vm, "Syntax error: ->> requires at least 1 argument");
@@ -5110,15 +5086,11 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 scur = as_pair(scur)->cdr;
             }
             if (!is_nil(scur)) vm_errorf(vm, "Malformed ->> steps");
-            if (nsteps == 0) {
-                compile_expr(c, init_e, ctx);
-                return;
-            }
+            if (nsteps == 0) { compile_expr(c, init_e, ctx); return; }
             uint32_t saved_d = c->stack_depth;
             uint16_t tmp_slot = (uint16_t)saved_d;
             compile_expr_val(c, init_e);
             /* tmp_slot now holds current threaded value; stack_depth == saved_d + 1 */
-
             scur = steps;
             for (size_t si = 0; si < nsteps; si++) {
                 Val step = as_pair(scur)->car;
@@ -5143,10 +5115,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                     comp_bump_depth(c, c->stack_depth + 1);
                     argc++;
                 }
-                if (call_tail) {
-                    proto_emit(c->proto, enc_u(OP_TAILCALL, argc));
-                    return;
-                }
+                if (call_tail) { proto_emit(c->proto, enc_u(OP_TAILCALL, argc)); return; }
                 proto_emit(c->proto, enc_u((last && ctx == C_MV) ? OP_CALL_MV : OP_CALL, argc));
                 c->stack_depth -= argc;
                 /* Slide new value over tmp_slot */
@@ -5156,7 +5125,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
             return;
         }
-
         /* (cond (test body...) ...) */
         if (hid == ss->sym_cond) {
             uint32_t saved_d = c->stack_depth;
@@ -5167,9 +5135,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             Val clcur = args;
             while (is_pair(clcur)) {
                 Val cl = as_pair(clcur)->car;
-                if (!is_pair(cl)) {
-                    vm_errorf(vm, "Empty cond clause");
-                }
+                if (!is_pair(cl)) vm_errorf(vm, "Empty cond clause");
                 Val tst = as_pair(cl)->car;
                 Val body = as_pair(cl)->cdr;
                 bool is_def_kw = is_sym(tst) &&
@@ -5177,7 +5143,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 bool lex_bound = is_def_kw &&
                                  (comp_resolve_local(c, sym_id(tst)) >= 0 ||
                                   comp_resolve_upval(c, sym_id(tst)) >= 0);
-
                 if (is_def_kw && !lex_bound) {
                     /* Match Python: if not globally bound -> unconditional default; else test global */
                     uint32_t sid = sym_id(tst);
@@ -5196,7 +5161,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                         j_miss = proto_emit(c->proto, enc_u(OP_JMP_FALSE, 0));
                         j_hit = proto_emit(c->proto, enc_u(OP_JMP, 0));
                     }
-
                     /* Default (not bound) case */
                     c->proto->code[j_default] = enc_u(OP_JMP_FALSE, c->proto->code_len);
                     c->stack_depth = saved_d;
@@ -5273,22 +5237,17 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 }
                 clcur = as_pair(clcur)->cdr;
             }
-            if (!is_nil(clcur)) {
-                vm_errorf(vm, "Malformed cond clauses");
-            }
+            if (!is_nil(clcur)) vm_errorf(vm, "Malformed cond clauses");
             proto_emit(c->proto, enc_u(OP_NIL, 0));
             comp_bump_depth(c, saved_d + 1);
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             uint32_t end_pc = c->proto->code_len;
-            for (uint32_t i = 0; i < nej; i++) {
-                c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
-            }
+            for (uint32_t i = 0; i < nej; i++) c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
             vm_cleanup_pop(vm, &cc_ej);
             free(end_jumps);
             if (!tail) c->stack_depth = saved_d + 1;
             return;
         }
-
         /* (case key (datum body...) ...) with O(1) dense integer jump table! */
         if (hid == ss->sym_case) {
             int64_t nargs = s0_list_len(args);
@@ -5310,7 +5269,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             uint32_t saved_d = c->stack_depth;
             Val key_e = as_pair(args)->car;
             Val cl_list = as_pair(args)->cdr;
-
             /* Analyze clauses for O(1) dense integer jump table eligibility */
             bool can_jtable = true;
             bool has_default = false;
@@ -5350,7 +5308,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 clcur = as_pair(clcur)->cdr;
             }
             if (!has_default && !is_nil(clcur)) vm_errorf(vm, "Malformed case clauses");
-
             if (can_jtable && nclauses >= 3 && min_k <= max_k &&
                 (uint64_t)(max_k - min_k) <= 512ULL) {
                 uint32_t span = (uint32_t)(max_k - min_k) + 1u;
@@ -5358,21 +5315,18 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 for (uint32_t i = 0; i < span; i++) targets[i] = UINT32_MAX;
                 CompCleanup cc_tgt;
                 vm_cleanup_push(vm, &cc_tgt, targets);
-
                 compile_expr(c, key_e, C_VAL);
                 JumpTable jt = { min_k, span, 0, targets };
                 uint32_t jt_idx = proto_add_jtable(c->proto, jt);
                 vm_cleanup_pop(vm, &cc_tgt); /* owned by c->proto->jtables now */
                 proto_emit(c->proto, enc_u(OP_JMP_TABLE, jt_idx));
                 c->stack_depth = saved_d;
-
                 uint32_t *end_jumps = xmalloc((nclauses + 1u) * sizeof(uint32_t));
                 CompCleanup cc_ej;
                 vm_cleanup_push(vm, &cc_ej, end_jumps);
                 uint32_t nej = 0;
                 uint32_t def_pc = 0;
                 bool set_def = false;
-
                 clcur = cl_list;
                 for (size_t ci = 0; ci < nclauses; ci++, clcur = as_pair(clcur)->cdr) {
                     Val cl = as_pair(clcur)->car;
@@ -5409,15 +5363,12 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                     if (targets[i] == UINT32_MAX) targets[i] = def_pc;
                 }
                 uint32_t end_pc = c->proto->code_len;
-                for (uint32_t i = 0; i < nej; i++) {
-                    c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
-                }
+                for (uint32_t i = 0; i < nej; i++) c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
                 vm_cleanup_pop(vm, &cc_ej);
                 free(end_jumps);
                 if (!tail) c->stack_depth = saved_d + 1;
                 return;
             }
-
             /* General case (symbols, strings, lists, arbitrary values) */
             compile_expr(c, key_e, C_VAL);
             /* Key sits on stack at saved_d during matching */
@@ -5468,21 +5419,14 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             }
             uint32_t end_pc = c->proto->code_len;
-            for (uint32_t i = 0; i < nej; i++) {
-                c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
-            }
+            for (uint32_t i = 0; i < nej; i++) c->proto->code[end_jumps[i]] = enc_u(OP_JMP, end_pc);
             vm_cleanup_pop(vm, &cc_ej);
             free(end_jumps);
             if (!tail) c->stack_depth = saved_d + 1;
             return;
         }
-
         /* (progn ...) */
-        if (hid == ss->sym_progn) {
-            compile_body(c, args, ctx);
-            return;
-        }
-
+        if (hid == ss->sym_progn) { compile_body(c, args, ctx); return; }
         /* (values ...) */
         if (hid == ss->sym_values) {
             uint32_t n = 0;
@@ -5507,7 +5451,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (mv-let (vars...) producer body...) / (bind ...) */
         if (hid == ss->sym_mv_let || hid == ss->sym_bind) {
             if (!is_pair(args) || !is_pair(as_pair(args)->cdr) ||
@@ -5519,7 +5462,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             Val vars = as_pair(args)->car;
             Val prod = as_pair(as_pair(args)->cdr)->car;
             Val body = as_pair(as_pair(args)->cdr)->cdr;
-
             uint32_t *vbuf = NULL;
             uint32_t nv = 0, vcap = 0;
             CompCleanup cc_v;
@@ -5544,16 +5486,12 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 vc = as_pair(vc)->cdr;
             }
             if (!is_nil(vc)) vm_errorf(vm, "Malformed %s vars", vm->syms[hid].name);
-
             compile_expr(c, prod, C_MV);
             proto_emit(c->proto, enc_u(OP_MV_UNPACK, nv));
             comp_bump_depth(c, saved_d + nv);
-            for (uint32_t i = 0; i < nv; i++) {
-                comp_push_local(c, vbuf[i], (uint16_t)(saved_d + i));
-            }
+            for (uint32_t i = 0; i < nv; i++) comp_push_local(c, vbuf[i], (uint16_t)(saved_d + i));
             vm_cleanup_pop(vm, &cc_v);
             free(vbuf);
-
             compile_body(c, body, ctx);
             c->nlocals = saved_nloc;
             if (!tail) {
@@ -5562,7 +5500,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
             return;
         }
-
         /* (catch-return body...) */
         if (hid == ss->sym_catch_return) {
             uint32_t saved_d = c->stack_depth;
@@ -5575,26 +5512,19 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (return-val [expr]) */
         if (hid == ss->sym_return_val) {
             int64_t nargs = s0_list_len(args);
             if (nargs < 0) vm_errorf(vm, "Malformed return-val: improper argument list");
             if (nargs > 1) vm_errorf(vm, "return-val expects at most 1 arg");
             if (is_pair(args)) compile_expr(c, as_pair(args)->car, C_MV);
-            else {
-                proto_emit(c->proto, enc_u(OP_NIL, 0));
-                comp_bump_depth(c, c->stack_depth + 1);
-            }
+            else { proto_emit(c->proto, enc_u(OP_NIL, 0)); comp_bump_depth(c, c->stack_depth + 1); }
             proto_emit(c->proto, enc_u(OP_RETURN_VAL, 0));
             return;
         }
-
         /* (future expr) */
         if (hid == ss->sym_future) {
-            if (!is_pair(args) || !is_nil(as_pair(args)->cdr)) {
-                vm_errorf(vm, "future expects 1 arg");
-            }
+            if (!is_pair(args) || !is_nil(as_pair(args)->cdr)) vm_errorf(vm, "future expects 1 arg");
             Val body = alloc_pair(vm, as_pair(args)->car, VAL_NIL);
             Proto *sub = compile_fn_proto(c, "<future>", 8u, NULL, 0, body);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
@@ -5603,12 +5533,9 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (lambda (params...) [-> RetType] body...) */
         if (hid == ss->sym_lambda) {
-            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
-                vm_errorf(vm, "lambda requires params and body");
-            }
+            if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) vm_errorf(vm, "lambda requires params and body");
             Val plist = as_pair(args)->car;
             Val body = as_pair(args)->cdr;
             uint32_t pbuf[64];
@@ -5619,9 +5546,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             uint32_t *params = s0_parse_fn_params(vm, plist, "lambda", true, pbuf, 64, &cc_par, &np, &has_rest);
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
                 sym_id(as_pair(body)->car) == ss->sym_arrow) {
-                if (!is_pair(as_pair(body)->cdr)) {
-                    vm_errorf(vm, "lambda requires body after -> return type");
-                }
+                if (!is_pair(as_pair(body)->cdr)) vm_errorf(vm, "lambda requires body after -> return type");
                 Val ret_type = as_pair(as_pair(body)->cdr)->car;
                 if (s0_type_is_unique(vm, ret_type)) {
                     vm_errorf(vm, "Type error: uniqueness annotation ! is not supported in lambda/bind");
@@ -5641,7 +5566,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             if (tail) proto_emit(c->proto, enc_u(OP_RET, 0));
             return;
         }
-
         /* (def / defun / def- / defun-local name|(name tp1 ...) (params...) [-> T] [!eff] [(requires...)] body...) */
         if (hid == ss->sym_def || hid == ss->sym_defun ||
             hid == ss->sym_def_local || hid == ss->sym_defun_local) {
@@ -5664,14 +5588,12 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
             Val plist = as_pair(as_pair(args)->cdr)->car;
             Val body = as_pair(as_pair(args)->cdr)->cdr;
-
             uint32_t pbuf[64];
             uint32_t np = 0;
             bool has_rest;
             CompCleanup cc_par;
             vm_cleanup_push(vm, &cc_par, NULL);
             uint32_t *params = s0_parse_fn_params(vm, plist, vm->syms[hid].name, false, pbuf, 64, &cc_par, &np, &has_rest);
-
             /* Strip optional return type (-> T), effect (!eff), and contracts */
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
                 sym_id(as_pair(body)->car) == ss->sym_arrow &&
@@ -5679,9 +5601,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                 body = as_pair(as_pair(body)->cdr)->cdr;
             }
             if (is_pair(body) && is_pair(as_pair(body)->cdr)) {
-                if (s0_is_eff_clause(vm, as_pair(body)->car)) {
-                    body = as_pair(body)->cdr;
-                }
+                if (s0_is_eff_clause(vm, as_pair(body)->car)) body = as_pair(body)->cdr;
             }
             while (is_pair(body) && is_pair(as_pair(body)->cdr) && is_pair(as_pair(body)->car)) {
                 Val ch = as_pair(as_pair(body)->car)->car;
@@ -5691,7 +5611,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
                     body = as_pair(body)->cdr;
                 } else break;
             }
-
             Proto *sub = compile_fn_proto(c, vm->syms[fn_sym].name, vm->syms[fn_sym].len,
                                           np ? params : NULL, (uint16_t)np, body);
             sub->has_rest = has_rest;
@@ -5705,13 +5624,11 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             return;
         }
     }
-
     /* Normal function call (with guarded super-op fast path for unshadowed builtins) */
     uint32_t argc = 0;
     Val ac = args;
     while (is_pair(ac)) { argc++; ac = as_pair(ac)->cdr; }
     if (!is_nil(ac)) vm_errorf(vm, "Malformed call argument list");
-
     /* Native masks a bigint LITERAL shift count to its low 6 bits (two's complement); a dynamic bigint count raises.
        Capture head before evaluating arg0 so arg0 rebinding fxshl/fxshr does not alter the callee, and carry ctx
        explicitly (0=C_VAL, 1=C_MV, 2=C_TAIL) so fallback preserves exact single/multi-value and tail semantics. */
@@ -5729,7 +5646,6 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             return;
         }
     }
-
     if (ctx != C_MV && is_sym(head) && vm->builtins_pristine && (argc == 1 || argc == 2)) {
         uint32_t hid = sym_id(head);
         if (hid < 0x800000u && comp_resolve_local(c, hid) < 0 && comp_resolve_upval(c, hid) < 0 &&
@@ -5765,13 +5681,9 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
             }
         }
     }
-
     compile_expr_val(c, head);
     ac = args;
-    while (is_pair(ac)) {
-        compile_expr_val(c, as_pair(ac)->car);
-        ac = as_pair(ac)->cdr;
-    }
+    while (is_pair(ac)) { compile_expr_val(c, as_pair(ac)->car); ac = as_pair(ac)->cdr; }
     if (tail) {
         proto_emit(c->proto, enc_u(OP_TAILCALL, argc));
     } else {
@@ -5790,10 +5702,7 @@ static void vm_init(VM *vm, bool gc_stress);
 static void vm_destroy(VM *vm);
 
 static inline Val unwrap_mv(Val v) {
-    if (is_obj_kind(v, OBJ_MV)) {
-        ObjMV *mv = (ObjMV *)as_obj(v);
-        return mv->count > 0 ? mv->vals[0] : VAL_NIL;
-    }
+    if (is_obj_kind(v, OBJ_MV)) { ObjMV *mv = (ObjMV *)as_obj(v); return mv->count > 0 ? mv->vals[0] : VAL_NIL; }
     return v;
 }
 
@@ -5810,9 +5719,7 @@ static void map_fold_node(VM *vm, Val node, Val fn, size_t acc_slot) {
     } else {
         ObjHBranch *br = (ObjHBranch *)o;
         int n = __builtin_popcount(br->bitmap);
-        for (int i = 0; i < n; i++) {
-            map_fold_node(vm, br->children[i], fn, acc_slot);
-        }
+        for (int i = 0; i < n; i++) map_fold_node(vm, br->children[i], fn, acc_slot);
     }
 }
 
@@ -5867,19 +5774,16 @@ static void vmemo_put(ValMemo *m, Val k, Val v) {
    cloned once and shared (memoized), preserving eq-identity like native and keeping a small DAG (e.g.
    2^26 paths over 26 pairs) linear instead of exploding into the unbounded destination VM. */
 static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size_t err_cap) {
-    enum { CF_EVAL = 0, CF_CONS = 1, CF_VEC = 2, CF_MAP = 3 };
+    if (is_obj_kind(root_v, OBJ_VTREE)) { snprintf(err, err_cap, "Unsupported value across xa-jit-sandbox boundary"); return false; }
+    enum { CF_EVAL = 0, CF_CONS = 1, CF_VEC = 2, CF_MAP = 3, CF_I64VEC = 4, CF_VTREE = 5 };
     typedef struct { uint8_t kind; size_t aux; Val v; } CFrame;
-
     CFrame cf_sbuf[64];
     CFrame *cf = cf_sbuf;
     size_t ctop = 0, ccap = 64;
-
     Val v_sbuf[64];
     Val *vs = v_sbuf;
     size_t vtop = 0, vcap = 64;
-
     ValMemo memo = { NULL, NULL, 0, 0 };
-
     #define CF_PUSH(k_in, aux_in, val_in) do { \
         if (ctop == ccap) { \
             size_t nc = ccap * 2u; \
@@ -5890,7 +5794,6 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
         } \
         cf[ctop++] = (CFrame){ (uint8_t)(k_in), (aux_in), (val_in) }; \
     } while (0)
-
     #define VS_PUSH(val_in) do { \
         if (vtop == vcap) { \
             size_t nc = vcap * 2u; \
@@ -5901,7 +5804,6 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
         } \
         vs[vtop++] = (val_in); \
     } while (0)
-
     CF_PUSH(CF_EVAL, 0, root_v);
     bool ok = true;
     while (ctop > 0) {
@@ -5935,7 +5837,23 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
             VS_PUSH(m);
             continue;
         }
-
+        if (fr.kind == CF_VTREE) {
+            size_t n = fr.aux; vtop -= n;
+            ObjVTree *nt = alloc_obj(dst, OBJ_VTREE, sizeof(ObjVTree) + n * sizeof(Val));
+            nt->count = (uint32_t)n; memcpy(nt->slots, vs + vtop, n * sizeof(Val));
+            Val vt = make_obj_val(nt); vmemo_put(&memo, fr.v, vt); VS_PUSH(vt); continue;
+        }
+        if (fr.kind == CF_I64VEC) {
+            ObjI64Vec *siv = (ObjI64Vec *)as_obj(fr.v), *niv;
+            if (fr.aux == 0) {
+                vtop -= siv->len; niv = alloc_obj(dst, OBJ_I64VEC, sizeof(ObjI64Vec) + siv->len * sizeof(Val));
+                niv->len = siv->len; niv->root = VAL_NIL; niv->shift = 0; memcpy(niv->elems, vs + vtop, siv->len * sizeof(Val));
+            } else {
+                Val crt = vs[--vtop]; niv = alloc_obj(dst, OBJ_I64VEC, sizeof(ObjI64Vec));
+                niv->len = siv->len; niv->root = crt; niv->shift = siv->shift;
+            }
+            Val ivv = make_obj_val(niv); vmemo_put(&memo, fr.v, ivv); VS_PUSH(ivv); continue;
+        }
         Val v = fr.v;
         Val hit = VAL_NIL;
         if ((is_pair(v) || is_obj(v)) && vmemo_get(&memo, v, &hit)) {
@@ -5972,17 +5890,15 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                 break;
             case OBJ_I64VEC: {
                 ObjI64Vec *iv = (ObjI64Vec *)o;
-                Val nv = make_i64vec_raw(dst, iv->len);
-                ObjI64Vec *niv = (ObjI64Vec *)as_obj(nv);
-                for (size_t i = 0; i < iv->len; i++) {
-                    Val ev = iv->elems[i];
-                    if (is_fix(ev)) niv->elems[i] = ev;
-                    else {
-                        ObjBigInt *bi = (ObjBigInt *)as_obj(ev);
-                        niv->elems[i] = bigint_normalize(dst, bi->sign, bi->limbs, bi->nlimbs);
-                    }
-                }
-                leaf = nv;
+                if (iv->len == 0) { leaf = dst->empty_i64vec; }
+                else if (is_nil(iv->root)) { CF_PUSH(CF_I64VEC, 0, v); for (size_t i = iv->len; i > 0; i--) CF_PUSH(CF_EVAL, 0, iv->elems[i - 1u]); }
+                else { CF_PUSH(CF_I64VEC, 1, v); CF_PUSH(CF_EVAL, 0, iv->root); }
+                break;
+            }
+            case OBJ_VTREE: {
+                ObjVTree *vt = (ObjVTree *)o;
+                CF_PUSH(CF_VTREE, vt->count, v);
+                for (uint32_t i = vt->count; i > 0; i--) CF_PUSH(CF_EVAL, 0, vt->slots[i - 1u]);
                 break;
             }
             case OBJ_VEC: {
@@ -5991,9 +5907,7 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                     leaf = dst->empty_vec;
                 } else {
                     CF_PUSH(CF_VEC, ov->len, v);
-                    for (size_t i = ov->len; i > 0; i--) {
-                        CF_PUSH(CF_EVAL, 0, ov->elems[i - 1]);
-                    }
+                    for (size_t i = ov->len; i > 0; i--) CF_PUSH(CF_EVAL, 0, ov->elems[i - 1]);
                 }
                 break;
             }
@@ -6045,17 +5959,13 @@ static bool vm_clone_val(VM *dst, VM *src, Val root_v, Val *out, char *err, size
                 break;
             }
             if (!ok) break;
-            if (leaf != VAL_UNDEF) {
-                vmemo_put(&memo, v, leaf);
-                VS_PUSH(leaf);
-            }
+            if (leaf != VAL_UNDEF) { vmemo_put(&memo, v, leaf); VS_PUSH(leaf); }
         } else {
             snprintf(err, err_cap, "Unsupported non-data value across xa-jit-sandbox boundary");
             ok = false;
             break;
         }
     }
-
     #undef CF_PUSH
     #undef VS_PUSH
     if (ok) *out = (vtop > 0) ? vs[vtop - 1] : VAL_NIL;
@@ -6076,7 +5986,6 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
     size_t ntdecls = 0, tdcap = 16;
     bool defines_type = false;
     SpecialSyms *ss = &vm->sp_syms;
-
     #define DPUSH_T(val_in, qd_in, top_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -6087,9 +5996,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
         } \
         stk[top++] = (DItem){ (val_in), (qd_in), (uint8_t)(top_in) }; \
     } while (0)
-
     #define DPUSH(val_in, qd_in) DPUSH_T((val_in), (qd_in), 0)
-
     #define DPUSH_ELEMS_T(list_in, qd_in, top_in) do { \
         Val _c = (list_in); \
         while (is_pair(_c)) { \
@@ -6097,9 +6004,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
             _c = as_pair(_c)->cdr; \
         } \
     } while (0)
-
     #define DPUSH_ELEMS(list_in, qd_in) DPUSH_ELEMS_T((list_in), (qd_in), 0)
-
     DPUSH_ELEMS_T(forms, 0, 1);
     bool found = false;
     while (top > 0) {
@@ -6114,10 +6019,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                 uint32_t hid = sym_id(hd);
                 if (hid == ss->sym_defmacro) { found = true; break; }
                 if (hid == ss->quote || hid == ss->sym_xa_vec_lit) continue;
-                if (it.top && hid == ss->sym_progn) {
-                    DPUSH_ELEMS_T(tl, 0, 1);
-                    continue;
-                }
+                if (it.top && hid == ss->sym_progn) { DPUSH_ELEMS_T(tl, 0, 1); continue; }
                 if (it.top && hid == ss->sym_type && !defines_type) {
                     if (ntdecls == tdcap) {
                         size_t nc = tdcap * 2u;
@@ -6140,9 +6042,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                         Val fsym = is_pair(fhdr) ? as_pair(fhdr)->car : fhdr;
                         if (is_sym(fsym) && sym_id(fsym) == ss->sym_type && !defines_type) {
                             defines_type = true;
-                            for (size_t di = 0; di < ntdecls; di++) {
-                                DPUSH_ELEMS(tdecls[di], 0);
-                            }
+                            for (size_t di = 0; di < ntdecls; di++) DPUSH_ELEMS(tdecls[di], 0);
                             ntdecls = 0;
                         }
                     }
@@ -6154,9 +6054,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                             rest = as_pair(as_pair(rest)->cdr)->cdr;
                         }
                         if (is_pair(rest) && is_pair(as_pair(rest)->cdr)) {
-                            if (s0_is_eff_clause(vm, as_pair(rest)->car)) {
-                                rest = as_pair(rest)->cdr;
-                            }
+                            if (s0_is_eff_clause(vm, as_pair(rest)->car)) rest = as_pair(rest)->cdr;
                         }
                         DPUSH_ELEMS(rest, 0);
                     }
@@ -6183,9 +6081,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                         Val bc = as_pair(tl)->car;
                         while (is_pair(bc)) {
                             Val b = as_pair(bc)->car;
-                            if (is_pair(b) && is_pair(as_pair(b)->cdr)) {
-                                DPUSH(as_pair(as_pair(b)->cdr)->car, 0);
-                            }
+                            if (is_pair(b) && is_pair(as_pair(b)->cdr)) DPUSH(as_pair(as_pair(b)->cdr)->car, 0);
                             bc = as_pair(bc)->cdr;
                         }
                         DPUSH_ELEMS(as_pair(tl)->cdr, 0);
@@ -6243,10 +6139,7 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                 Val tl = as_pair(x)->cdr;
                 if (is_sym(hd)) {
                     uint32_t hid = sym_id(hd);
-                    if (qd == 1 && hid == ss->sym_xa_vec_lit) {
-                        DPUSH_ELEMS(tl, 1);
-                        continue;
-                    }
+                    if (qd == 1 && hid == ss->sym_xa_vec_lit) { DPUSH_ELEMS(tl, 1); continue; }
                     if ((hid == ss->sym_unquote || hid == ss->sym_unquote_splicing) &&
                         is_pair(tl) && is_nil(as_pair(tl)->cdr)) {
                         DPUSH(as_pair(tl)->car, qd - 1);
@@ -6296,7 +6189,6 @@ static bool s0_apply_sandbox_caps(VM *sb, const char *caps, size_t len, char *er
     for (size_t i = 0; i < sizeof(imp_names) / sizeof(imp_names[0]); i++) {
         sb->globals[intern_sym(sb, imp_names[i])] = VAL_UNDEF;
     }
-
     if (len == 0) {
         snprintf(err, err_cap, "Invalid empty sandbox capabilities (use \"none\" for pure sandbox)");
         return false;
@@ -6342,9 +6234,7 @@ static bool s0_apply_sandbox_caps(VM *sb, const char *caps, size_t len, char *er
         sb->globals[intern_sym(sb, "read-file")] = make_builtin(B_READ_FILE);
         sb->globals[intern_sym(sb, "mmap-file")] = make_builtin(B_MMAP_FILE);
     }
-    if (allow_fs_rw) {
-        sb->globals[intern_sym(sb, "write-file")] = make_builtin(B_WRITE_FILE);
-    }
+    if (allow_fs_rw) sb->globals[intern_sym(sb, "write-file")] = make_builtin(B_WRITE_FILE);
     return true;
 }
 
@@ -6360,9 +6250,7 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
         sb->total_alloc_bytes = 0;
         /* memoized cloning keeps shared forms shared: bound the code as a tree before any walker sees it */
         if (!s0_tree_within(sb_forms, S0_MAX_CODE_NODES)) vm_errorf(sb, "Sandbox memory limit exceeded");
-        if (s0_has_defmacro_p(sb, sb_forms)) {
-            vm_errorf(sb, "defmacro is not allowed inside xa-jit-sandbox");
-        }
+        if (s0_has_defmacro_p(sb, sb_forms)) vm_errorf(sb, "defmacro is not allowed inside xa-jit-sandbox");
         size_t sb_rsave = sb->root_top;
         size_t sb_todo_slot = sb->root_top;
         Val todo = sb_forms;
@@ -6375,17 +6263,9 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
                 sym_id(as_pair(form)->car) == sb->sp_syms.sym_progn) {
                 Val sc = as_pair(form)->cdr;
                 size_t sub_start = sb->root_top;
-                while (is_pair(sc)) {
-                    root_push(sb, as_pair(sc)->car);
-                    sc = as_pair(sc)->cdr;
-                }
-                if (!is_nil(sc)) {
-                    sb->root_top = sub_start;
-                    vm_errorf(sb, "Malformed top-level progn");
-                }
-                for (size_t k = sb->root_top; k > sub_start; k--) {
-                    todo = alloc_pair(sb, sb->roots[k - 1], todo);
-                }
+                while (is_pair(sc)) { root_push(sb, as_pair(sc)->car); sc = as_pair(sc)->cdr; }
+                if (!is_nil(sc)) { sb->root_top = sub_start; vm_errorf(sb, "Malformed top-level progn"); }
+                for (size_t k = sb->root_top; k > sub_start; k--) todo = alloc_pair(sb, sb->roots[k - 1], todo);
                 sb->root_top = sub_start;
                 sb->roots[sb_todo_slot] = todo;
                 continue;
@@ -6401,7 +6281,6 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
         }
         Val sb_res = unwrap_mv(vm_call(sb, fn_obj, sb_call_args, sb_argc));
         vm_trap_pop(sb, &sb_tf);
-
         char cerr[256];
         Val parent_res = VAL_NIL;
         bool cloned = vm_clone_val(parent, sb, sb_res, &parent_res, cerr, sizeof(cerr));
@@ -6454,25 +6333,20 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
     if (!is_int_val(a[5]) || int_cmp(a[5], make_fix(0)) <= 0) {
         vm_errorf(vm, "xa-jit-sandbox expects positive integer fuel limit");
     }
-
     ObjStr *fn_str = (ObjStr *)as_obj(a[1]);
-
     vm->in_sandbox = true;
     VM sb;
     vm_init(&sb, vm->gc_stress);
     sb.in_sandbox = true;
-
     int64_t mem_i64 = 0;
     size_t sb_mem_limit = (val_to_i64_exact(a[4], &mem_i64) && mem_i64 > 0)
                               ? (size_t)mem_i64
                               : SIZE_MAX;
-
     int64_t fuel_i64 = 0;
     sb.has_fuel = true;
     sb.fuel_left = (val_to_i64_exact(a[5], &fuel_i64) && fuel_i64 > 0)
                        ? (uint64_t)fuel_i64
                        : UINT64_MAX;
-
     char cerr[256];
     if (!s0_apply_sandbox_caps(&sb, caps_data, caps_len, cerr, sizeof(cerr))) {
         vm_destroy(&sb);
@@ -6483,7 +6357,6 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
         ov->elems[1] = make_str(vm, cerr);
         return vec;
     }
-
     Val sb_forms = VAL_NIL;
     Val sb_args = VAL_NIL;
     if (!vm_clone_val(&sb, vm, a[0], &sb_forms, cerr, sizeof(cerr)) ||
@@ -6496,7 +6369,6 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
         ov->elems[1] = make_str(vm, cerr);
         return vec;
     }
-
     Val chk = sb_forms;
     while (is_pair(chk)) chk = as_pair(chk)->cdr;
     if (!is_nil(chk)) {
@@ -6508,7 +6380,6 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
         ov->elems[1] = make_str(vm, "xa-jit-sandbox expects proper list of forms");
         return vec;
     }
-
     uint32_t sb_argc = 0;
     chk = sb_args;
     while (is_pair(chk)) {
@@ -6533,16 +6404,11 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
         ov->elems[1] = make_str(vm, "xa-jit-sandbox expects proper args list");
         return vec;
     }
-
     Val *sb_call_args = sb_argc ? xmalloc((size_t)sb_argc * sizeof(Val)) : NULL;
     chk = sb_args;
-    for (uint32_t i = 0; i < sb_argc; i++, chk = as_pair(chk)->cdr) {
-        sb_call_args[i] = as_pair(chk)->car;
-    }
-
+    for (uint32_t i = 0; i < sb_argc; i++, chk = as_pair(chk)->cdr) sb_call_args[i] = as_pair(chk)->car;
     root_push(&sb, sb_forms);
     root_push(&sb, sb_args);
-
     Val out_vec = exec_sandbox_vm(vm, &sb, sb_forms, fn_str->data, fn_str->len, sb_call_args, sb_argc, sb_mem_limit);
     free(sb_call_args);
     vm_destroy(&sb);
@@ -6583,13 +6449,9 @@ static double parse_f64_ctor_str(VM *vm, ObjStr *os) {
     while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     while (end > i && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r')) end--;
     if (i >= end) goto bad;
-
     size_t tok_start = i;
     bool neg = false;
-    if (s[i] == '+' || s[i] == '-') {
-        neg = (s[i] == '-');
-        i++;
-    }
+    if (s[i] == '+' || s[i] == '-') { neg = (s[i] == '-'); i++; }
     if (i >= end) goto bad;
     size_t rem = end - i;
     if (rem == 3 &&
@@ -6630,7 +6492,6 @@ static double parse_f64_ctor_str(VM *vm, ObjStr *os) {
         if (i == d3) goto bad;
     }
     if (i != end) goto bad;
-
     size_t tlen = end - tok_start;
     char sbuf[128];
     char *buf = (tlen < sizeof(sbuf)) ? sbuf : xmalloc(tlen + 1);
@@ -6697,9 +6558,7 @@ static double *alloc_f64_vec_buf(Val v, size_t n, bool is_str) {
 }
 
 static Val pack_f64_vec(VM *vm, const double *arr, size_t n, bool as_str) {
-    if (as_str) {
-        return make_str_n(vm, (const char *)arr, n * 8u);
-    }
+    if (as_str) return make_str_n(vm, (const char *)arr, n * 8u);
     Val v = make_vec_raw(vm, n);
     ObjVec *ov = (ObjVec *)as_obj(v);
     for (size_t i = 0; i < n; i++) ov->elems[i] = make_f64(vm, arr[i]);
@@ -6722,10 +6581,7 @@ static char *read_whole_file(VM *vm, const char *path, size_t *out_len) {
     size_t cap = 4096, len = 0;
     char *buf = xmalloc(cap);
     for (;;) {
-        if (len + 4096 > cap) {
-            cap *= 2u;
-            buf = xrealloc(buf, cap);
-        }
+        if (len + 4096 > cap) { cap *= 2u; buf = xrealloc(buf, cap); }
         size_t got = fread(buf + len, 1, cap - len - 1, f);
         len += got;
         if (got == 0) {
@@ -6795,13 +6651,13 @@ static void bootstrap_signal_handler(int sig);
 
 enum {
     S0V_NIL = 0, S0V_FIX, S0V_SYM_ID, S0V_SYM_NEW, S0V_BUILTIN,
-    S0V_EMPTY, S0V_BSTR, S0V_SYM_STR, S0V_PARENT, S0V_PARENT_HAMT, S0V_REF,
+    S0V_EMPTY, S0V_BSTR, S0V_SYM_STR, S0V_PARENT, S0V_PARENT_HAMT, S0V_PARENT_VTREE, S0V_REF,
     S0V_STR, S0V_BIGINT, S0V_F64, S0V_PAIR, S0V_VEC, S0V_I64VEC,
-    S0V_HLEAF, S0V_HBRANCH, S0V_MAP
+    S0V_HLEAF, S0V_HBRANCH, S0V_MAP, S0V_VTREE, S0V_I64VEC_TRIE
 };
 enum {
     S0_SER_MAX_BYTES = (128u << 20), S0_PMAP_WIRE_CAP = (512u << 20),
-    S0_SER_MAX_STK = (1u << 22), S0_MAX_JOBS = 64, S0_AUTO_MAX_JOBS = 32
+    S0_SER_MAX_STK = (1u << 22), S0_MAX_JOBS = 64, S0_AUTO_MAX_JOBS = 64
 };
 
 typedef struct { uint8_t *data; size_t len, cap; } S0SerBuf;
@@ -6809,9 +6665,13 @@ typedef struct { Val v; uint32_t n; uint8_t op, shift; } S0SerItem;
 typedef struct { uint8_t tag, pad[3]; uint32_t idx, len; } S0PmapHdr;
 typedef struct { uint64_t next_idx; uint32_t err_idx; uint32_t active[S0_MAX_JOBS]; } S0PmapShared;
 typedef struct { uint64_t hash; uint32_t entries; uint8_t shift; } S0HMeta;
-typedef struct {
-    PairSlab **pf_slabs;
-    size_t n_pf_slabs, obj_set_major_gc, nan_major_gc, pf_bm_len, pf_bm_cap;
+typedef struct { uint32_t entries; uint8_t shift; } S0VMeta;
+typedef struct { PairSlab *slab; uint64_t live[PAIR_SLAB_WORDS]; } S0PfSlab;
+typedef struct S0ParentCtx {
+    VM *vm;
+    struct S0ParentCtx *next_active;
+    S0PfSlab *pf_slabs;
+    size_t n_pf_slabs, nan_major_gc, pf_bm_len, pf_bm_cap;
     ValMemo obj_set, pf_bm_idx, pf_nan_memo;
     S0HMeta *pf_bmeta;
     bool obj_set_built;
@@ -6819,70 +6679,107 @@ typedef struct {
 typedef struct { S0PmapHdr hdr; uint8_t hbuf[sizeof(S0PmapHdr)]; uint8_t *pay; uint32_t hgot, pgot, skip_rem; bool has_hdr; } S0PipeRx;
 
 static void s0_pctx_free(S0ParentCtx *pctx) {
+    if (pctx->vm) {
+        S0ParentCtx **pp = &pctx->vm->active_pctx;
+        while (*pp && *pp != pctx) pp = &(*pp)->next_active;
+        if (*pp == pctx) *pp = pctx->next_active;
+        pctx->vm = NULL; pctx->next_active = NULL;
+    }
     free(pctx->pf_slabs); free(pctx->obj_set.keys); free(pctx->obj_set.vals);
     free(pctx->pf_bm_idx.keys); free(pctx->pf_bm_idx.vals); free(pctx->pf_bmeta);
     free(pctx->pf_nan_memo.keys); free(pctx->pf_nan_memo.vals);
 }
-
-static inline bool s0_is_hamt_val(Val v) {
-    return is_obj(v) && (as_obj(v)->kind == OBJ_HLEAF || as_obj(v)->kind == OBJ_HBRANCH);
+static void s0_pctx_prune_all(VM *vm) {
+    for (S0ParentCtx *pc = vm->active_pctx; pc; pc = pc->next_active) {
+        for (size_t s = 0; s < pc->n_pf_slabs; s++) {
+            const uint64_t *mk = pc->pf_slabs[s].slab->marked;
+            for (size_t w = 0; w < PAIR_SLAB_WORDS; w++) pc->pf_slabs[s].live[w] &= mk[w];
+        }
+        ValMemo next = { NULL, NULL, 0, 0 };
+        for (size_t i = 0; i < pc->obj_set.cap; i++) {
+            Val k = pc->obj_set.keys[i];
+            if (k != 0 && as_obj(k)->marked) vmemo_put(&next, k, pc->obj_set.vals[i]);
+        }
+        free(pc->obj_set.keys); free(pc->obj_set.vals); pc->obj_set = next;
+        free(pc->pf_bm_idx.keys); free(pc->pf_bm_idx.vals); pc->pf_bm_idx = (ValMemo){ NULL, NULL, 0, 0 };
+        pc->pf_bm_len = 0;
+    }
 }
+
+static inline bool s0_is_hamt_val(Val v) { return is_obj(v) && (as_obj(v)->kind == OBJ_HLEAF || as_obj(v)->kind == OBJ_HBRANCH); }
+static inline bool s0_is_internal_val(Val v) { return s0_is_hamt_val(v) || is_obj_kind(v, OBJ_VTREE); }
 static inline bool s0_is_pf_obj_kind(uint8_t k) {
-    return k != OBJ_CLO && k != OBJ_FUTURE && k != OBJ_MV && k != OBJ_HLEAF && k != OBJ_HBRANCH;
+    return k != OBJ_CLO && k != OBJ_FUTURE && k != OBJ_MV && k != OBJ_HLEAF && k != OBJ_HBRANCH && k != OBJ_VTREE;
 }
 
-static int s0_cmp_ptr(const void *a, const void *b) {
-    uintptr_t pa = (uintptr_t)(*(PairSlab *const *)a);
-    uintptr_t pb = (uintptr_t)(*(PairSlab *const *)b);
+static int s0_cmp_pf_slab(const void *a, const void *b) {
+    uintptr_t pa = (uintptr_t)((const S0PfSlab *)a)->slab;
+    uintptr_t pb = (uintptr_t)((const S0PfSlab *)b)->slab;
     return (pa > pb) - (pa < pb);
 }
 
-static bool s0_find_pf_slab(PairSlab *const *slabs, size_t n, PairSlab *target) {
+static const S0PfSlab *s0_find_pf_slab(const S0PfSlab *slabs, size_t n, PairSlab *target) {
     size_t lo = 0, hi = n;
     uintptr_t t = (uintptr_t)target;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2u;
-        uintptr_t m = (uintptr_t)slabs[mid];
-        if (m == t) return true;
+        uintptr_t m = (uintptr_t)slabs[mid].slab;
+        if (m == t) return &slabs[mid];
         if (m < t) lo = mid + 1u; else hi = mid;
     }
-    return false;
+    return NULL;
+}
+
+static void s0_pctx_init_slabs(VM *vm, S0ParentCtx *pctx) {
+    if (pctx->pf_slabs || vm->npair_slabs == 0) return;
+    pctx->n_pf_slabs = vm->npair_slabs;
+    pctx->pf_slabs = xmalloc(pctx->n_pf_slabs * sizeof(S0PfSlab));
+    for (size_t i = 0; i < pctx->n_pf_slabs; i++) {
+        pctx->pf_slabs[i].slab = vm->pair_slabs[i];
+        memcpy(pctx->pf_slabs[i].live, vm->pair_slabs[i]->old, sizeof(pctx->pf_slabs[i].live));
+    }
+    qsort(pctx->pf_slabs, pctx->n_pf_slabs, sizeof(S0PfSlab), s0_cmp_pf_slab);
 }
 
 static bool s0_is_pf_val(const S0ParentCtx *pctx, Val v) {
     if (!pctx) return false;
-    if (is_pair(v)) return s0_find_pf_slab(pctx->pf_slabs, pctx->n_pf_slabs, pair_slab(as_pair(v)));
+    if (is_pair(v)) {
+        Pair *p = as_pair(v);
+        const S0PfSlab *ps = s0_find_pf_slab(pctx->pf_slabs, pctx->n_pf_slabs, pair_slab(p));
+        if (!ps) return false;
+        size_t idx = (size_t)(p - ps->slab->pairs);
+        return idx < PAIR_SLAB_CAP && ((ps->live[idx >> 6] >> (idx & 63u)) & 1u) != 0;
+    }
     if (is_obj(v)) { ObjHdr *o = as_obj(v); return o->old == 1 && s0_is_pf_obj_kind(o->kind); }
     return false;
 }
 
 static void s0_pctx_ensure_objs(VM *vm, S0ParentCtx *pctx) {
-    if (pctx->obj_set_built && pctx->obj_set_major_gc == vm->major_gc_count) return;
-    free(pctx->obj_set.keys); free(pctx->obj_set.vals); pctx->obj_set = (ValMemo){ NULL, NULL, 0, 0 };
-    free(pctx->pf_bm_idx.keys); free(pctx->pf_bm_idx.vals); pctx->pf_bm_idx = (ValMemo){ NULL, NULL, 0, 0 };
-    pctx->pf_bm_len = 0;
+    if (pctx->obj_set_built) return;
+    s0_pctx_init_slabs(vm, pctx);
     for (ObjHdr *o = vm->old_objs; o; o = o->next) {
         if (o->old != 1) continue;
         if (s0_is_pf_obj_kind(o->kind)) vmemo_put(&pctx->obj_set, make_obj_val(o), 1);
         else if (o->kind == OBJ_HLEAF || o->kind == OBJ_HBRANCH) vmemo_put(&pctx->obj_set, make_obj_val(o), 2);
+        else if (o->kind == OBJ_VTREE) vmemo_put(&pctx->obj_set, make_obj_val(o), 3);
     }
-    pctx->obj_set_major_gc = vm->major_gc_count;
+    pctx->vm = vm; pctx->next_active = vm->active_pctx; vm->active_pctx = pctx;
     pctx->obj_set_built = true;
 }
 
 static bool s0_validate_pf_val(VM *vm, S0ParentCtx *pctx, Val v) {
     if (!pctx) return false;
+    s0_pctx_ensure_objs(vm, pctx);
     if (is_pair(v)) {
         Pair *p = as_pair(v);
-        PairSlab *ps = pair_slab(p);
-        if (!s0_find_pf_slab(pctx->pf_slabs, pctx->n_pf_slabs, ps)) return false;
-        uintptr_t base = (uintptr_t)ps->pairs, addr = (uintptr_t)p;
-        if (addr < base || addr >= (uintptr_t)(ps->pairs + ps->used) || (addr - base) % sizeof(Pair) != 0) return false;
-        size_t idx = (size_t)(p - ps->pairs);
-        return ((ps->allocated[idx >> 6] >> (idx & 63u)) & 1u) != 0;
+        const S0PfSlab *ps = s0_find_pf_slab(pctx->pf_slabs, pctx->n_pf_slabs, pair_slab(p));
+        if (!ps) return false;
+        uintptr_t base = (uintptr_t)ps->slab->pairs, addr = (uintptr_t)p;
+        if (addr < base || addr >= (uintptr_t)(ps->slab->pairs + PAIR_SLAB_CAP) || (addr - base) % sizeof(Pair) != 0) return false;
+        size_t idx = (size_t)(p - ps->slab->pairs);
+        return ((ps->live[idx >> 6] >> (idx & 63u)) & 1u) != 0;
     }
     if (is_obj(v)) {
-        s0_pctx_ensure_objs(vm, pctx);
         Val kind = 0; return vmemo_get(&pctx->obj_set, v, &kind) && kind == 1;
     }
     return false;
@@ -6892,6 +6789,29 @@ static bool s0_validate_pf_hamt(VM *vm, S0ParentCtx *pctx, Val v) {
     if (!pctx || !is_obj(v)) return false;
     s0_pctx_ensure_objs(vm, pctx);
     Val kind = 0; return vmemo_get(&pctx->obj_set, v, &kind) && kind == 2;
+}
+static bool s0_validate_pf_vtree(VM *vm, S0ParentCtx *pctx, Val v) {
+    if (!pctx || !is_obj(v)) return false;
+    s0_pctx_ensure_objs(vm, pctx);
+    Val kind = 0; return vmemo_get(&pctx->obj_set, v, &kind) && kind == 3;
+}
+static bool s0_pf_vtree_meta(Val v, S0VMeta *out) {
+    if (!is_obj_kind(v, OBJ_VTREE)) return false;
+    uint32_t counts[8]; int d = 0;
+    const ObjVTree *cur = (const ObjVTree *)as_obj(v);
+    while (true) {
+        if (cur->count == 0 || cur->count > 32u) return false;
+        if (is_int_val(cur->slots[0])) break;
+        if (d >= 7 || !is_obj_kind(cur->slots[cur->count - 1u], OBJ_VTREE)) return false;
+        counts[d++] = cur->count; cur = (const ObjVTree *)as_obj(cur->slots[cur->count - 1u]);
+    }
+    uint64_t e = cur->count;
+    for (int k = d - 1; k >= 0; k--) {
+        uint64_t add = (uint64_t)(counts[k] - 1u) * (UINT64_C(1) << ((d - k) * 5u));
+        if (add > UINT32_MAX - e) return false;
+        e += add;
+    }
+    out->entries = (uint32_t)e; out->shift = (uint8_t)(d * 5u); return true;
 }
 
 typedef struct { Val v; size_t idx; uint8_t pass; } S0WalkIt;
@@ -7069,8 +6989,10 @@ static bool s0_fn_quick_pure(const VM *vm, Val fn) {
     for (uint32_t i = 0; i < pr->code_len; i++) {
         OpCode op = dec_op(pr->code[i]);
         if (op == OP_DEF_GLOBAL) return false;
-        if (op == OP_GET_GLOBAL && is_builtin(vm->globals[dec_u(pr->code[i])]) &&
-            s0_is_impure_builtin((BuiltinId)builtin_id(vm->globals[dec_u(pr->code[i])]))) return false;
+        if (op == OP_GET_GLOBAL || op == OP_GLOBAL_LOCAL || op == OP_GLOBAL_LOCAL_CAR || op == OP_GLOBAL_LOCAL_CDR) {
+            uint32_t sid = (op == OP_GET_GLOBAL) ? dec_u(pr->code[i]) : (dec_u(pr->code[i]) & 0xffffu);
+            if (is_builtin(vm->globals[sid]) && s0_is_impure_builtin((BuiltinId)builtin_id(vm->globals[sid]))) return false;
+        }
     }
     return true;
 }
@@ -7152,7 +7074,6 @@ static bool s0_ser_val(const VM *vm, Val root, uint32_t parent_nsyms, const S0Pa
             stk = _ns; cap = _nc; \
         } \
     } while (0)
-
     stk[top++] = (S0SerItem){ root, 0, 0, 0 };
     while (top > 0) {
         S0SerItem it = stk[--top];
@@ -7160,6 +7081,10 @@ static bool s0_ser_val(const VM *vm, Val root, uint32_t parent_nsyms, const S0Pa
             if (!s0_sb_u8(sb, it.op)) { ok = false; goto done; }
             if (it.op == S0V_HBRANCH) {
                 if (!s0_sb_u8(sb, it.shift) || !s0_sb_u32(sb, it.n)) { ok = false; goto done; }
+            } else if (it.op == S0V_VTREE) {
+                if (!s0_sb_u8(sb, it.shift) || !s0_sb_u8(sb, (uint8_t)it.n)) { ok = false; goto done; }
+            } else if (it.op == S0V_I64VEC_TRIE) {
+                if (!s0_sb_u32(sb, it.n) || !s0_sb_u8(sb, it.shift)) { ok = false; goto done; }
             } else if (it.op == S0V_VEC || it.op == S0V_I64VEC || it.op == S0V_HLEAF || it.op == S0V_MAP) {
                 if (!s0_sb_u32(sb, it.n)) { ok = false; goto done; }
             }
@@ -7197,6 +7122,8 @@ static bool s0_ser_val(const VM *vm, Val root, uint32_t parent_nsyms, const S0Pa
             if (!s0_sb_u8(sb, S0V_PARENT) || !s0_sb_u64(sb, (uint64_t)v)) { ok = false; goto done; }
         } else if (pctx && s0_is_hamt_val(v) && as_obj(v)->old == 1) {
             if (!s0_sb_u8(sb, S0V_PARENT_HAMT) || !s0_sb_u64(sb, (uint64_t)v)) { ok = false; goto done; }
+        } else if (pctx && is_obj_kind(v, OBJ_VTREE) && as_obj(v)->old == 1) {
+            if (!s0_sb_u8(sb, S0V_PARENT_VTREE) || !s0_sb_u64(sb, (uint64_t)v)) { ok = false; goto done; }
         } else if (is_pair(v) || is_obj(v)) {
             Val idv = 0;
             if (vmemo_get(&seen, v, &idv)) {
@@ -7237,17 +7164,41 @@ static bool s0_ser_val(const VM *vm, Val root, uint32_t parent_nsyms, const S0Pa
                 vmemo_put(&seen, v, (Val)(next_id++) + 1u);
                 break;
             }
-            case OBJ_VEC:
-            case OBJ_I64VEC: {
-                bool is_v = (o->kind == OBJ_VEC);
-                size_t elen = is_v ? ((ObjVec *)o)->len : ((ObjI64Vec *)o)->len;
-                const Val *els = is_v ? ((ObjVec *)o)->elems : ((ObjI64Vec *)o)->elems;
-                if (elen == 0) { if (!s0_sb_u8(sb, S0V_EMPTY) || !s0_sb_u8(sb, is_v ? 1u : 2u)) { ok = false; goto done; } break; }
-                if (elen > UINT32_MAX) { ok = false; goto done; }
+            case OBJ_VEC: {
+                ObjVec *ov = (ObjVec *)o;
+                if (ov->len == 0) { if (!s0_sb_u8(sb, S0V_EMPTY) || !s0_sb_u8(sb, 1u)) { ok = false; goto done; } break; }
+                if (ov->len > UINT32_MAX) { ok = false; goto done; }
                 vmemo_put(&seen, v, UINT64_MAX);
-                SER_ENSURE(elen + 1u);
-                stk[top++] = (S0SerItem){ v, (uint32_t)elen, is_v ? S0V_VEC : S0V_I64VEC, 0 };
-                for (size_t i = elen; i > 0; i--) stk[top++] = (S0SerItem){ els[i - 1u], 0, 0, 0 };
+                SER_ENSURE(ov->len + 1u);
+                stk[top++] = (S0SerItem){ v, (uint32_t)ov->len, S0V_VEC, 0 };
+                for (size_t i = ov->len; i > 0; i--) stk[top++] = (S0SerItem){ ov->elems[i - 1u], 0, 0, 0 };
+                break;
+            }
+            case OBJ_I64VEC: {
+                ObjI64Vec *iv = (ObjI64Vec *)o;
+                if (iv->len == 0) { if (!s0_sb_u8(sb, S0V_EMPTY) || !s0_sb_u8(sb, 2u)) { ok = false; goto done; } break; }
+                if (iv->len > UINT32_MAX) { ok = false; goto done; }
+                vmemo_put(&seen, v, UINT64_MAX);
+                if (is_nil(iv->root)) {
+                    SER_ENSURE(iv->len + 1u);
+                    stk[top++] = (S0SerItem){ v, (uint32_t)iv->len, S0V_I64VEC, 0 };
+                    for (size_t i = iv->len; i > 0; i--) stk[top++] = (S0SerItem){ iv->elems[i - 1u], 0, 0, 0 };
+                } else {
+                    if (iv->shift < 5u || iv->shift > 30u || (iv->shift % 5u) != 0) { ok = false; goto done; }
+                    SER_ENSURE(2u);
+                    stk[top++] = (S0SerItem){ v, (uint32_t)iv->len, S0V_I64VEC_TRIE, iv->shift };
+                    stk[top++] = (S0SerItem){ iv->root, 0, 0, iv->shift };
+                }
+                break;
+            }
+            case OBJ_VTREE: {
+                ObjVTree *vt = (ObjVTree *)o;
+                if (vt->count == 0 || vt->count > 32u || it.shift > 30u || (it.shift % 5u) != 0) { ok = false; goto done; }
+                vmemo_put(&seen, v, UINT64_MAX);
+                SER_ENSURE((size_t)vt->count + 1u);
+                stk[top++] = (S0SerItem){ v, vt->count, S0V_VTREE, it.shift };
+                uint8_t csh = (it.shift > 0) ? (uint8_t)(it.shift - 5u) : 0;
+                for (uint32_t i = vt->count; i > 0; i--) stk[top++] = (S0SerItem){ vt->slots[i - 1u], 0, 0, csh };
                 break;
             }
             case OBJ_MAP: {
@@ -7306,9 +7257,9 @@ static inline void s0_deser_obj_push(VM *vm, Val v) {
 /* Iterative GC-safe binary deserializer: operand stack lives on vm->roots, backrefs on vm->deser_objs. */
 static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pctx, Val *out) {
     if (!buf || len == 0) return false;
-    size_t rbase = vm->root_top, dbase = vm->deser_objs_len, pos = 0, ops = 0, bm_len = 0, bm_cap = 0;
-    S0HMeta *bmeta = NULL;
-    ValMemo bm_idx = { NULL, NULL, 0, 0 }, nan_memo = { NULL, NULL, 0, 0 };
+    size_t rbase = vm->root_top, dbase = vm->deser_objs_len, pos = 0, ops = 0, bm_len = 0, bm_cap = 0, vm_len = 0, vm_cap = 0;
+    S0HMeta *bmeta = NULL; S0VMeta *vmeta = NULL;
+    ValMemo bm_idx = { NULL, NULL, 0, 0 }, vm_idx = { NULL, NULL, 0, 0 }, nan_memo = { NULL, NULL, 0, 0 };
     #define RD_BYTES(DST, N) do { \
         if (len - pos < (N)) goto fail; \
         memcpy((DST), buf + pos, (N)); \
@@ -7333,6 +7284,7 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
         case S0V_BSTR: { uint8_t b = 0; RD_BYTES(&b, 1); root_push(vm, s0_byte_str(vm, b)); break; }
         case S0V_PARENT: { uint64_t raw = 0; RD_BYTES(&raw, 8); Val pv = (Val)raw; if (!s0_validate_pf_val(vm, pctx, pv)) goto fail; root_push(vm, pv); break; }
         case S0V_PARENT_HAMT: { uint64_t raw = 0; RD_BYTES(&raw, 8); Val pv = (Val)raw; if (!s0_validate_pf_hamt(vm, pctx, pv)) goto fail; root_push(vm, pv); break; }
+        case S0V_PARENT_VTREE: { uint64_t raw = 0; RD_BYTES(&raw, 8); Val pv = (Val)raw; if (!s0_validate_pf_vtree(vm, pctx, pv)) goto fail; root_push(vm, pv); break; }
         case S0V_REF: { uint32_t id = 0; RD_BYTES(&id, 4); if ((size_t)id >= vm->deser_objs_len - dbase) goto fail; root_push(vm, vm->deser_objs[dbase + id]); break; }
         case S0V_STR:
         case S0V_SYM_STR: {
@@ -7359,13 +7311,13 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
         case S0V_PAIR: {
             if (vm->root_top - rbase < 2u) goto fail;
             Val d = vm->roots[vm->root_top - 1u], a = vm->roots[vm->root_top - 2u];
-            if (s0_is_hamt_val(a) || s0_is_hamt_val(d)) goto fail;
+            if (s0_is_internal_val(a) || s0_is_internal_val(d)) goto fail;
             Val p = alloc_pair(vm, a, d); vm->root_top -= 2u; root_push(vm, p); s0_deser_obj_push(vm, p); break;
         }
         case S0V_VEC: {
             uint32_t n = 0; RD_BYTES(&n, 4); if (n == 0 || vm->root_top - rbase < (size_t)n) goto fail;
             size_t base = vm->root_top - (size_t)n;
-            for (uint32_t i = 0; i < n; i++) if (s0_is_hamt_val(vm->roots[base + i])) goto fail;
+            for (uint32_t i = 0; i < n; i++) if (s0_is_internal_val(vm->roots[base + i])) goto fail;
             Val v = make_vec_raw(vm, n); memcpy(((ObjVec *)as_obj(v))->elems, vm->roots + base, (size_t)n * sizeof(Val));
             vm->root_top = base; root_push(vm, v); s0_deser_obj_push(vm, v); break;
         }
@@ -7374,15 +7326,14 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
             if (n == 0 || vm->root_top - rbase < (size_t)n) goto fail;
             size_t base = vm->root_top - (size_t)n;
             for (uint32_t i = 0; i < n; i++) if (!is_int_val(vm->roots[base + i])) goto fail;
-            Val v = make_i64vec_raw(vm, n);
-            memcpy(((ObjI64Vec *)as_obj(v))->elems, vm->roots + base, (size_t)n * sizeof(Val));
+            Val v = make_i64vec_from_roots(vm, base, n);
             vm->root_top = base; root_push(vm, v); s0_deser_obj_push(vm, v); break;
         }
         case S0V_HLEAF: {
             uint32_t c = 0; RD_BYTES(&c, 4);
             if (c == 0 || c > UINT32_MAX / 2u || vm->root_top - rbase < (size_t)c * 2u) goto fail;
             size_t base = vm->root_top - (size_t)c * 2u;
-            for (size_t i = 0; i < (size_t)c * 2u; i++) if (s0_is_hamt_val(vm->roots[base + i])) goto fail;
+            for (size_t i = 0; i < (size_t)c * 2u; i++) if (s0_is_internal_val(vm->roots[base + i])) goto fail;
             uint64_t h = lisp_hash(vm, vm->roots[base]);
             uint32_t refl[64], nrefl = 0;
             if (c > 1u && !s0_val_has_nan_memo(vm, vm->roots[base], &nan_memo, pctx)) refl[nrefl++] = 0;
@@ -7420,7 +7371,7 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
                 } else if (is_obj_kind(ch, OBJ_HBRANCH)) {
                     S0HMeta hm; Val midx = 0;
                     if (vmemo_get(&bm_idx, ch, &midx)) hm = bmeta[(size_t)(midx - 1u)];
-                    else if (!pctx || as_obj(ch)->old != 1 || !s0_pf_hamt_meta(pctx, ch, &hm)) goto fail;
+                    else if (!s0_validate_pf_hamt(vm, pctx, ch) || !s0_pf_hamt_meta(pctx, ch, &hm)) goto fail;
                     if (hm.shift != (uint8_t)(sh + 5u)) goto fail;
                     ch_h = hm.hash; ch_n = hm.entries;
                 } else { goto fail; }
@@ -7443,7 +7394,7 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
             else if (is_obj_kind(rt, OBJ_HBRANCH)) {
                 S0HMeta hm; Val midx = 0;
                 if (vmemo_get(&bm_idx, rt, &midx)) hm = bmeta[(size_t)(midx - 1u)];
-                else if (!pctx || as_obj(rt)->old != 1 || !s0_pf_hamt_meta(pctx, rt, &hm)) goto fail;
+                else if (!s0_validate_pf_hamt(vm, pctx, rt) || !s0_pf_hamt_meta(pctx, rt, &hm)) goto fail;
                 if (hm.shift != 0 || hm.entries != n) goto fail;
             } else { goto fail; }
             ObjMap *m = alloc_obj(vm, OBJ_MAP, sizeof(ObjMap));
@@ -7451,18 +7402,59 @@ static bool s0_deser_val(VM *vm, const uint8_t *buf, size_t len, S0ParentCtx *pc
             Val mv = make_obj_val(m);
             vm->root_top--; root_push(vm, mv); s0_deser_obj_push(vm, mv); break;
         }
+        case S0V_VTREE: {
+            uint8_t sh = 0, c = 0; RD_BYTES(&sh, 1); RD_BYTES(&c, 1);
+            if (c == 0 || c > 32u || sh > 30u || (sh % 5u) != 0 || vm->root_top - rbase < (size_t)c) goto fail;
+            size_t base = vm->root_top - (size_t)c; uint64_t tot = 0;
+            if (sh == 0) {
+                for (uint32_t i = 0; i < c; i++) if (!is_int_val(vm->roots[base + i])) goto fail;
+                tot = c;
+            } else {
+                uint64_t fsz = UINT64_C(1) << sh;
+                for (uint32_t i = 0; i < c; i++) {
+                    Val ch = vm->roots[base + i]; if (!is_obj_kind(ch, OBJ_VTREE)) goto fail;
+                    S0VMeta cm; Val midx = 0;
+                    if (vmemo_get(&vm_idx, ch, &midx)) cm = vmeta[(size_t)(midx - 1u)];
+                    else if (!s0_validate_pf_vtree(vm, pctx, ch) || !s0_pf_vtree_meta(ch, &cm)) goto fail;
+                    if (cm.shift != (uint8_t)(sh - 5u) || cm.entries == 0 || cm.entries > fsz) goto fail;
+                    if (i + 1u < c && cm.entries != fsz) goto fail;
+                    if (cm.entries > UINT32_MAX - tot) goto fail;
+                    tot += cm.entries;
+                }
+            }
+            ObjVTree *vt = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)c * sizeof(Val));
+            vt->count = c; memcpy(vt->slots, vm->roots + base, (size_t)c * sizeof(Val));
+            Val vv = make_obj_val(vt);
+            if (vm_len == vm_cap) { vm_cap = vm_cap ? vm_cap * 2u : 64u; vmeta = xrealloc(vmeta, vm_cap * sizeof(*vmeta)); }
+            vmeta[vm_len++] = (S0VMeta){ (uint32_t)tot, sh }; vmemo_put(&vm_idx, vv, (Val)vm_len);
+            vm->root_top = base; root_push(vm, vv); s0_deser_obj_push(vm, vv); break;
+        }
+        case S0V_I64VEC_TRIE: {
+            uint32_t n = 0; uint8_t sh = 0; RD_BYTES(&n, 4); RD_BYTES(&sh, 1);
+            if (n <= 32u || sh < 5u || sh > 30u || (sh % 5u) != 0 || vm->root_top - rbase < 1u) goto fail;
+            if ((uint64_t)n <= (UINT64_C(1) << sh) || (uint64_t)n > (UINT64_C(1) << (sh + 5u))) goto fail;
+            Val rt = vm->roots[vm->root_top - 1u]; if (!is_obj_kind(rt, OBJ_VTREE)) goto fail;
+            S0VMeta vm_m; Val midx = 0;
+            if (vmemo_get(&vm_idx, rt, &midx)) vm_m = vmeta[(size_t)(midx - 1u)];
+            else if (!s0_validate_pf_vtree(vm, pctx, rt) || !s0_pf_vtree_meta(rt, &vm_m)) goto fail;
+            if (vm_m.shift != sh || vm_m.entries != n) goto fail;
+            ObjI64Vec *iv = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec));
+            iv->len = n; iv->root = rt; iv->shift = sh;
+            Val ivv = make_obj_val(iv);
+            vm->root_top--; root_push(vm, ivv); s0_deser_obj_push(vm, ivv); break;
+        }
         default: goto fail;
         }
     }
     #undef RD_BYTES
-    if (vm->root_top != rbase + 1u || s0_is_hamt_val(vm->roots[rbase])) goto fail;
+    if (vm->root_top != rbase + 1u || s0_is_internal_val(vm->roots[rbase])) goto fail;
     *out = vm->roots[rbase];
     vm->root_top = rbase; vm->deser_objs_len = dbase;
-    free(bmeta); free(bm_idx.keys); free(bm_idx.vals); free(nan_memo.keys); free(nan_memo.vals);
+    free(bmeta); free(bm_idx.keys); free(bm_idx.vals); free(vmeta); free(vm_idx.keys); free(vm_idx.vals); free(nan_memo.keys); free(nan_memo.vals);
     return true;
 fail:
     vm->root_top = rbase; vm->deser_objs_len = dbase;
-    free(bmeta); free(bm_idx.keys); free(bm_idx.vals); free(nan_memo.keys); free(nan_memo.vals);
+    free(bmeta); free(bm_idx.keys); free(bm_idx.vals); free(vmeta); free(vm_idx.keys); free(vm_idx.vals); free(nan_memo.keys); free(nan_memo.vals);
     return false;
 }
 
@@ -7503,12 +7495,7 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
     if (nw > S0_MAX_JOBS) nw = S0_MAX_JOBS;
     gc_collect(vm, true);
     S0ParentCtx pctx; memset(&pctx, 0, sizeof(pctx));
-    pctx.n_pf_slabs = vm->npair_slabs;
-    if (pctx.n_pf_slabs > 0) {
-        pctx.pf_slabs = xmalloc(pctx.n_pf_slabs * sizeof(PairSlab *));
-        memcpy(pctx.pf_slabs, vm->pair_slabs, pctx.n_pf_slabs * sizeof(PairSlab *));
-        qsort(pctx.pf_slabs, pctx.n_pf_slabs, sizeof(PairSlab *), s0_cmp_ptr);
-    }
+    s0_pctx_init_slabs(vm, &pctx);
     S0PmapShared *sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (sh == MAP_FAILED) { s0_pctx_free(&pctx); return false; }
     sh->next_idx = 0; sh->err_idx = UINT32_MAX;
@@ -7523,17 +7510,13 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
         if (sigaction(SIGINT, NULL, &old_int) == 0 && old_int.sa_handler != SIG_IGN) { sigaction(SIGINT, &sa, NULL); inst_int = true; }
         if (sigaction(SIGTERM, NULL, &old_term) == 0 && old_term.sa_handler != SIG_IGN) { sigaction(SIGTERM, &sa, NULL); inst_term = true; }
     }
-
     for (int w = 0; w < nw; w++) {
         int pfd[2];
         if (pipe(pfd) != 0) { fork_ok = false; break; }
         sigset_t oset;
         s0_sigmask_ctl(SIG_BLOCK, &oset);
         pid_t pid = fork();
-        if (pid < 0) {
-            sigprocmask(SIG_SETMASK, &oset, NULL);
-            close(pfd[0]); close(pfd[1]); fork_ok = false; break;
-        }
+        if (pid < 0) { sigprocmask(SIG_SETMASK, &oset, NULL); close(pfd[0]); close(pfd[1]); fork_ok = false; break; }
         if (pid == 0) {
             for (int k = 0; k < spawned; k++) close(rfds[k]);
             close(pfd[0]);
@@ -7623,6 +7606,8 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
         if (inst_term) sigaction(SIGTERM, &old_term, NULL);
         munmap(sh, sizeof(*sh)); s0_pctx_free(&pctx); return false;
     }
+    /* Freeze the fork-time old-gen allowlist BEFORE decoding any post-fork worker results. */
+    s0_pctx_ensure_objs(vm, &pctx);
     /* Stream worker pipes via poll() with strict global in-flight cap, early error cancel, and EOF reaping. */
     uint8_t *slot_state = xcalloc(n, 1); char err_buf[2048]; err_buf[0] = '\0';
     uint32_t earliest_err = UINT32_MAX; size_t prefix_done = 0, total_wire = 0, inflight_bytes = 0;
@@ -7730,9 +7715,7 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
     if (inst_term) sigaction(SIGTERM, &old_term, NULL);
     munmap(sh, sizeof(*sh));
     s0_pctx_free(&pctx);
-
     if (saw_impure || proto_err) { free(slot_state); return false; }
-
     CompCleanup cc_slots;
     vm_cleanup_push(vm, &cc_slots, slot_state);
     for (size_t i = 0; i < n; i++) {
@@ -7891,7 +7874,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_LE: if (argc != 2) vm_errorf(vm, "<= expects 2 args"); return (num_cmp(vm, a[0], a[1], "<=") <= 0) ? T : VAL_NIL;
     case B_GE: if (argc != 2) vm_errorf(vm, ">= expects 2 args"); { int c = num_cmp(vm, a[0], a[1], ">="); return (c == 0 || c == 1) ? T : VAL_NIL; }
     case B_NUMEQ: if (argc != 2) vm_errorf(vm, "= expects 2 args"); return (num_cmp(vm, a[0], a[1], "=") == 0) ? T : VAL_NIL;
-
     /* 61-bit wrapping fixnum & bitwise */
     B_FX_BIT(B_FX_ADD, "fx+", +);
     case B_FX_SUB:
@@ -7906,7 +7888,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     B_FX_BIT(B_FXAND, "fxand", &); B_FX_BIT(B_FXOR, "fxor", |); B_FX_BIT(B_FXXOR, "fxxor", ^);
     case B_FXSHL: if (argc != 2) vm_errorf(vm, "fxshl expects 2 args"); { uint64_t x = (uint64_t)val_to_fx61(vm, a[0], "fxshl"); unsigned s = (unsigned)(val_to_fx61(vm, a[1], "fxshl") & 63); return make_fix(s >= 61u ? 0 : to_fx61_i64((int64_t)(x << s))); }
     case B_FXSHR: if (argc != 2) vm_errorf(vm, "fxshr expects 2 args"); { int64_t x = val_to_fx61(vm, a[0], "fxshr"); unsigned s = (unsigned)(val_to_fx61(vm, a[1], "fxshr") & 63); if (s >= 61u) return make_fix(x < 0 ? -1 : 0); return make_fix(to_fx61_i64((x < 0) ? (int64_t)(~((~(uint64_t)x) >> s)) : (int64_t)((uint64_t)x >> s))); }
-
     /* Strings */
     case B_STR_LEN: if (argc != 1) vm_errorf(vm, "string-length expects 1 arg"); return int_from_u64(vm, expect_str(vm, a[0], "string-length")->len);
     case B_STR_REF: {
@@ -7947,11 +7928,12 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (argc != 1) vm_errorf(vm, "string-downcase expects 1 arg");
         ObjStr *s = expect_str(vm, a[0], "string-downcase");
         if (s->len == 0) return vm->empty_str;
+        if (s->has_hash & 4u) return a[0];
         bool has_upper = false;
         for (size_t i = 0; i < s->len; i++) { unsigned char c = (unsigned char)s->data[i]; if (c >= 'A' && c <= 'Z') { has_upper = true; break; } }
-        if (!has_upper) return a[0];
+        if (!has_upper) { if (!(vm->in_pmap_worker && s->h.old == 1)) s->has_hash |= 4u; return a[0]; }
         ObjStr *out = alloc_obj(vm, OBJ_STR, sizeof(ObjStr) + s->len + 1);
-        out->len = s->len; out->hash = 0; out->has_hash = 0;
+        out->len = s->len; out->hash = 0; out->has_hash = 4u;
         for (size_t i = 0; i < s->len; i++) { unsigned char c = (unsigned char)s->data[i]; out->data[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c; }
         out->data[s->len] = '\0'; return make_obj_val(out);
     }
@@ -8048,7 +8030,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         if (is_int_val(a[0])) return int_to_str_val(vm, a[0]);
         if (is_obj_kind(a[0], OBJ_F64)) return format_sexp_val(vm, a[0]);
         vm_errorf(vm, "number-to-string expects number");
-
     /* Vectors */
     case B_VEC: { Val v = make_vec_raw(vm, argc); if (argc > 0) memcpy(((ObjVec *)as_obj(v))->elems, a, argc * sizeof(Val)); return v; }
     case B_VEC_REF: if (argc != 2) vm_errorf(vm, "vec-ref expects 2 args"); { ObjVec *ov = expect_vec(vm, a[0], "vec-ref"); return ov->elems[resolve_index(vm, expect_i64(vm, a[1], "vec-ref"), ov->len, "vec-ref")]; }
@@ -8073,38 +8054,63 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         for (size_t i = 0; i < (size_t)n; i++) ov->elems[i] = fill;
         return v;
     }
-
     /* i64-vec */
     case B_I64V_MAKE: {
         if (argc != 2) vm_errorf(vm, "i64-vec-make expects 2 args");
         int64_t n = expect_i64(vm, a[0], "i64-vec-make");
         if (n < 0) vm_errorf(vm, "i64-vec-make length must be non-negative");
+        if (n > 67108864) vm_errorf(vm, "i64-vec-make length out of range");
         if (!is_int_val(a[1])) vm_errorf(vm, "i64-vec-make expects integer fill");
-        Val v = make_i64vec_raw(vm, (size_t)n); ObjI64Vec *iv = (ObjI64Vec *)as_obj(v);
-        for (size_t i = 0; i < (size_t)n; i++) iv->elems[i] = a[1];
-        return v;
+        return make_i64vec_fill(vm, (size_t)n, a[1]);
     }
     case B_I64V_FROM_LIST: {
         if (argc != 1) vm_errorf(vm, "i64-vec-from-list expects 1 arg");
         size_t n = 0; Val cur = a[0];
         while (is_pair(cur)) { if (!is_int_val(as_pair(cur)->car)) vm_errorf(vm, "i64-vec-from-list expects integer"); n++; cur = as_pair(cur)->cdr; }
         if (!is_nil(cur)) vm_errorf(vm, "i64-vec-from-list expects proper list");
-        Val v = make_i64vec_raw(vm, n); ObjI64Vec *iv = (ObjI64Vec *)as_obj(v);
-        cur = a[0]; for (size_t i = 0; i < n; i++, cur = as_pair(cur)->cdr) iv->elems[i] = as_pair(cur)->car;
-        return v;
+        if (n == 0) return vm->empty_i64vec;
+        if (n > (SIZE_MAX - sizeof(ObjI64Vec)) / sizeof(Val)) vm_errorf(vm, "i64-vec length overflow");
+        if (n <= 32u) {
+            ObjI64Vec *v = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec) + n * sizeof(Val));
+            v->len = n; v->root = VAL_NIL; v->shift = 0; cur = a[0];
+            for (size_t i = 0; i < n; i++, cur = as_pair(cur)->cdr) v->elems[i] = as_pair(cur)->car;
+            return make_obj_val(v);
+        }
+        if (vm->mem_limit > 0) {
+            size_t phys = sizeof(ObjI64Vec), lv = n;
+            while (lv > 1u) {
+                size_t nxt = (lv + 31u) >> 5;
+                if (nxt > (SIZE_MAX - phys) / sizeof(ObjVTree)) vm_errorf(vm, "Sandbox memory limit exceeded");
+                phys += nxt * sizeof(ObjVTree);
+                if (lv > (SIZE_MAX - phys) / sizeof(Val)) vm_errorf(vm, "Sandbox memory limit exceeded");
+                phys += lv * sizeof(Val); lv = nxt;
+            }
+            if (phys > vm->mem_limit || vm->total_alloc_bytes > vm->mem_limit - phys) vm_errorf(vm, "Sandbox memory limit exceeded");
+        }
+        size_t rs = vm->root_top, nn = (n + 31u) >> 5; cur = a[0];
+        for (size_t b = 0; b < nn; b++) {
+            uint32_t cnt = (uint32_t)((n - (b << 5) < 32u) ? (n - (b << 5)) : 32u);
+            ObjVTree *t = alloc_obj(vm, OBJ_VTREE, sizeof(ObjVTree) + (size_t)cnt * sizeof(Val));
+            t->count = cnt; for (uint32_t k = 0; k < cnt; k++, cur = as_pair(cur)->cdr) t->slots[k] = as_pair(cur)->car;
+            root_push(vm, make_obj_val(t));
+        }
+        return i64v_finish_leaves(vm, rs, nn, n);
     }
     case B_I64V_LEN: if (argc != 1) vm_errorf(vm, "i64-vec-len expects 1 arg"); return int_from_u64(vm, expect_i64vec(vm, a[0], "i64-vec-len")->len);
-    case B_I64V_REF: if (argc != 2) vm_errorf(vm, "i64-vec-ref expects 2 args"); { ObjI64Vec *iv = expect_i64vec(vm, a[0], "i64-vec-ref"); return iv->elems[resolve_index(vm, expect_i64(vm, a[1], "i64-vec-ref"), iv->len, "i64-vec-ref")]; }
+    case B_I64V_REF: if (argc != 2) vm_errorf(vm, "i64-vec-ref expects 2 args"); { ObjI64Vec *iv = expect_i64vec(vm, a[0], "i64-vec-ref"); return i64v_get(iv, resolve_index(vm, expect_i64(vm, a[1], "i64-vec-ref"), iv->len, "i64-vec-ref")); }
     case B_I64V_SET: {
         if (argc != 3) vm_errorf(vm, "i64-vec-set expects 3 args");
         ObjI64Vec *iv = expect_i64vec(vm, a[0], "i64-vec-set"); size_t idx = resolve_index(vm, expect_i64(vm, a[1], "i64-vec-set"), iv->len, "i64-vec-set");
         if (!is_int_val(a[2])) vm_errorf(vm, "i64-vec-set expects integer value");
-        Val nv = make_i64vec_raw(vm, iv->len); ObjI64Vec *niv = (ObjI64Vec *)as_obj(nv);
-        memcpy(niv->elems, iv->elems, iv->len * sizeof(Val)); niv->elems[idx] = a[2]; return nv;
+        return i64v_set_val(vm, a[0], idx, a[2]);
     }
-    case B_I64V_SUM: if (argc != 1) vm_errorf(vm, "i64-vec-sum expects 1 arg"); { ObjI64Vec *iv = expect_i64vec(vm, a[0], "i64-vec-sum"); Val acc = make_fix(0); for (size_t i = 0; i < iv->len; i++) acc = int_add(vm, acc, iv->elems[i]); return acc; }
+    case B_I64V_SUM: if (argc != 1) vm_errorf(vm, "i64-vec-sum expects 1 arg"); {
+        ObjI64Vec *iv = expect_i64vec(vm, a[0], "i64-vec-sum"); Val acc = make_fix(0);
+        I64VCur c; i64v_cur_init(&c, iv); const Val *p; size_t cnt;
+        while ((p = i64v_cur_next(&c, &cnt)) != NULL) { for (size_t k = 0; k < cnt; k++) acc = int_add(vm, acc, p[k]); }
+        return acc;
+    }
     B_PRED1(B_I64VP, "i64-vecp", is_obj_kind(a[0], OBJ_I64VEC));
-
     /* scalar f64 */
     case B_F64:
         if (argc != 1) vm_errorf(vm, "f64 expects 1 arg");
@@ -8127,7 +8133,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_F64_LT: if (argc != 2) vm_errorf(vm, "f64< expects 2 args"); { double x = expect_double(vm, a[0], "f64<"), y = expect_double(vm, a[1], "f64<"); return isless(x, y) ? T : VAL_NIL; }
     case B_F64_GT: if (argc != 2) vm_errorf(vm, "f64> expects 2 args"); { double x = expect_double(vm, a[0], "f64>"), y = expect_double(vm, a[1], "f64>"); return isgreater(x, y) ? T : VAL_NIL; }
     case B_F64_EQ: if (argc != 2) vm_errorf(vm, "f64= expects 2 args"); { double x = expect_double(vm, a[0], "f64="), y = expect_double(vm, a[1], "f64="); return (x == y) ? T : VAL_NIL; }
-
     /* f64-vec (all inputs validated before any heap buffer allocation -> zero leaks on longjmp) */
     case B_F64V_LEN: if (argc != 1) vm_errorf(vm, "f64-vec-len expects 1 arg"); { size_t n; bool is_s; validate_f64_vec(vm, a[0], "f64-vec-len", &n, &is_s); return int_from_u64(vm, n); }
     case B_F64V_REF: if (argc != 2) vm_errorf(vm, "f64-vec-ref expects 2 args"); { size_t n; bool is_s; validate_f64_vec(vm, a[0], "f64-vec-ref", &n, &is_s); return make_f64(vm, f64_vec_elem_unchecked(a[0], resolve_index(vm, expect_i64(vm, a[1], "f64-vec-ref"), n, "f64-vec-ref"), is_s)); }
@@ -8153,7 +8158,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         free(vy); return s0_pack_free_f64v(vm, vx, nx, sx);
     }
     case B_F64V_SET: if (argc != 3) vm_errorf(vm, "f64-vec-set expects 3 args"); { size_t n; bool is_s; validate_f64_vec(vm, a[0], "f64-vec-set", &n, &is_s); size_t idx = resolve_index(vm, expect_i64(vm, a[1], "f64-vec-set"), n, "f64-vec-set"); double val = expect_double(vm, a[2], "f64-vec-set"), *va = alloc_f64_vec_buf(a[0], n, is_s); va[idx] = val; return s0_pack_free_f64v(vm, va, n, is_s); }
-
     /* HAMT maps */
     case B_MAKE_MAP: if (argc != 0) vm_errorf(vm, "make-map expects 0 args"); return vm->empty_map;
     case B_MAP: if (argc % 2u != 0) vm_errorf(vm, "map expects an even number of key/value args"); { Val m = vm->empty_map; for (uint32_t i = 0; i < argc; i += 2u) m = map_put_val(vm, (ObjMap *)as_obj(m), a[i], a[i + 1]); return m; }
@@ -8323,7 +8327,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         root_push(vm, coll);
         size_t acc_slot = vm->root_top;
         root_push(vm, acc);
-
         if (is_obj_kind(coll, OBJ_VEC)) {
             ObjVec *ov = (ObjVec *)as_obj(coll);
             for (size_t i = 0; i < ov->len; i++) {
@@ -8333,12 +8336,13 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
                 vm->roots[acc_slot] = unwrap_mv(vm_call(vm, comb, pair_a, 2));
             }
         } else if (is_obj_kind(coll, OBJ_I64VEC)) {
-            ObjI64Vec *iv = (ObjI64Vec *)as_obj(coll);
-            for (size_t i = 0; i < iv->len; i++) {
-                Val el = iv->elems[i];
-                Val m = unwrap_mv(vm_call(vm, fn, &el, 1));
-                Val pair_a[2] = { vm->roots[acc_slot], m };
-                vm->roots[acc_slot] = unwrap_mv(vm_call(vm, comb, pair_a, 2));
+            ObjI64Vec *iv = (ObjI64Vec *)as_obj(coll); I64VCur c; i64v_cur_init(&c, iv); const Val *p; size_t cnt;
+            while ((p = i64v_cur_next(&c, &cnt)) != NULL) {
+                for (size_t k = 0; k < cnt; k++) {
+                    Val el = p[k], m = unwrap_mv(vm_call(vm, fn, &el, 1));
+                    Val pair_a[2] = { vm->roots[acc_slot], m };
+                    vm->roots[acc_slot] = unwrap_mv(vm_call(vm, comb, pair_a, 2));
+                }
             }
         } else if (is_nil(coll) || is_pair(coll)) {
             Val cur = coll;
@@ -8373,7 +8377,6 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         vm->root_top = rsave;
         return res;
     }
-
     /* I/O, formatting, xa-try, error */
     case B_READ_FILE:
     case B_MMAP_FILE: {
@@ -8552,12 +8555,9 @@ static Val pack_rest_args(VM *vm, const Proto *pr, const Val *args, uint32_t arg
 }
 
 static Val vm_run(VM *vm, size_t target_frame_top) {
-    if (vm->c_depth >= S0_MAX_C_DEPTH) {
-        vm_errorf(vm, "Call nesting depth limit exceeded");
-    }
+    if (vm->c_depth >= S0_MAX_C_DEPTH) vm_errorf(vm, "Call nesting depth limit exceeded");
     vm->c_depth++;
     Val T = make_sym(vm->sp_syms.t);
-
     Frame *fr;
     Proto *proto;
     ObjClo *clo;
@@ -8570,7 +8570,6 @@ static Val vm_run(VM *vm, size_t target_frame_top) {
     bool call_is_tail = false;
     bool call_unwrap = false;
     uint32_t call_argc = 0;
-
     #define SYNC_ALL() do { fr->pc = pc; vm->sp = sp; } while (0)
     #define LOAD_ALL() do { \
         fr = &vm->frames[vm->frame_top - 1]; \
@@ -8579,7 +8578,6 @@ static Val vm_run(VM *vm, size_t target_frame_top) {
         pc = fr->pc; fp = fr->fp; \
         vstack = vm->vstack; sp = vm->sp; \
     } while (0)
-
     TrapFrame run_tf;
     vm_trap_push(vm, &run_tf);
     int jcode = setjmp(run_tf.env);
@@ -8615,7 +8613,6 @@ static Val vm_run(VM *vm, size_t target_frame_top) {
         fprintf(stderr, "LispError: %s\n", vm->err_msg);
         exit(1);
     }
-
     LOAD_ALL();
 start_dispatch:;
 
@@ -8649,6 +8646,15 @@ start_dispatch:;
         [OP_FAST_VEC_REF] = &&L_OP_FAST_VEC_REF, [OP_FAST_I64V_REF] = &&L_OP_FAST_I64V_REF,
         [OP_FAST_CHAR_CODE_AT] = &&L_OP_FAST_CHAR_CODE_AT, [OP_FAST_MAP_GET] = &&L_OP_FAST_MAP_GET,
         [OP_FAST_MAP_HAS] = &&L_OP_FAST_MAP_HAS, [OP_SHIFT_BIGLIT] = &&L_OP_SHIFT_BIGLIT,
+        [OP_GLOBAL_LOCAL] = &&L_OP_GLOBAL_LOCAL, [OP_GLOBAL_LOCAL_CAR] = &&L_OP_GLOBAL_LOCAL_CAR,
+        [OP_GLOBAL_LOCAL_CDR] = &&L_OP_GLOBAL_LOCAL_CDR, [OP_GET_LOCAL2] = &&L_OP_GET_LOCAL2,
+        [OP_LOCAL_INT] = &&L_OP_LOCAL_INT, [OP_LOCAL_CONST] = &&L_OP_LOCAL_CONST,
+        [OP_LOCAL_JF] = &&L_OP_LOCAL_JF, [OP_LOCAL_CAR] = &&L_OP_LOCAL_CAR,
+        [OP_LOCAL_CDR] = &&L_OP_LOCAL_CDR, [OP_LOCAL_PAIRP] = &&L_OP_LOCAL_PAIRP,
+        [OP_LOCAL_NULL] = &&L_OP_LOCAL_NULL, [OP_LOCAL_VEC_REF] = &&L_OP_LOCAL_VEC_REF,
+        [OP_LOCAL_CONST_EQ] = &&L_OP_LOCAL_CONST_EQ, [OP_LOCAL_CONST_EQUAL] = &&L_OP_LOCAL_CONST_EQUAL,
+        [OP_LOCAL_INT_FX_EQ] = &&L_OP_LOCAL_INT_FX_EQ, [OP_CONST_EQ] = &&L_OP_CONST_EQ,
+        [OP_INT_FX_EQ] = &&L_OP_INT_FX_EQ,
     };
     uint32_t ins;
     #define DISPATCH() do { ins = code[pc++]; goto *dispatch_tbl[dec_op(ins)]; } while (0)
@@ -8739,10 +8745,7 @@ start_dispatch:;
             if (is_pair(datum)) {
                 Val dc = datum;
                 while (is_pair(dc)) {
-                    if (key_equal(vm, key, as_pair(dc)->car)) {
-                        hit = true;
-                        break;
-                    }
+                    if (key_equal(vm, key, as_pair(dc)->car)) { hit = true; break; }
                     dc = as_pair(dc)->cdr;
                 }
             } else {
@@ -8780,7 +8783,6 @@ start_dispatch:;
             vstack[sp++] = make_obj_val(fut);
             DISPATCH();
         }
-
         /* Fast super-instructions (guarded by vm->builtins_pristine) */
         #define FAST_FALLBACK(NARGS) do { \
             uint32_t _raw = dec_u(ins), _sid = _raw & 0x7fffffu; \
@@ -8794,7 +8796,6 @@ start_dispatch:;
             call_is_tail = _fbtail; call_unwrap = !_fbtail; call_argc = (NARGS); \
             goto do_call_common; \
         } while (0)
-
         #define FAST_PRED1(OPN, EXPR) CASE_OP(OPN) { \
             if (!vm->builtins_pristine) FAST_FALLBACK(1); \
             Val _x = vstack[sp - 1]; vstack[sp - 1] = (EXPR) ? T : VAL_NIL; DISPATCH(); }
@@ -8804,7 +8805,76 @@ start_dispatch:;
             if (((a | b) & TAG_MASK) == 0) vstack[sp - 1] = (EXPR); \
             else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, BID, tmp, 2); } \
             DISPATCH(); }
-
+        #define GLOCAL_PAIR(OPN, FOP, SIDF, FLD, WHO) CASE_OP(OPN) { \
+            uint32_t u = dec_u(ins), sid = u & 0xffffu; Val v = vm->globals[sid], a0 = vstack[fp + (u >> 16)]; \
+            if (__builtin_expect(v == VAL_UNDEF, 0)) { SYNC_ALL(); vm_errorf(vm, "Unbound symbol: %s", vm->syms[sid].name); } \
+            vstack[sp++] = v; \
+            if (!vm->builtins_pristine) { vstack[sp++] = a0; ins = enc_u(FOP, vm->sp_syms.SIDF); FAST_FALLBACK(1); } \
+            if (is_pair(a0)) vstack[sp++] = as_pair(a0)->FLD; else if (is_nil(a0)) vstack[sp++] = VAL_NIL; \
+            else { SYNC_ALL(); vm_errorf(vm, WHO " on non-pair"); } DISPATCH(); }
+        #define LOCAL_PAIR(OPN, FOP, FLD, WHO) CASE_OP(OPN) { \
+            uint32_t u = dec_u(ins); Val a0 = vstack[fp + (u & 0xffu)]; \
+            if (!vm->builtins_pristine) { vstack[sp++] = a0; ins = enc_u(FOP, u >> 8); FAST_FALLBACK(1); } \
+            if (is_pair(a0)) vstack[sp++] = as_pair(a0)->FLD; else if (is_nil(a0)) vstack[sp++] = VAL_NIL; \
+            else { SYNC_ALL(); vm_errorf(vm, WHO " on non-pair"); } DISPATCH(); }
+        #define LOCAL_PRED(OPN, FOP, EXPR) CASE_OP(OPN) { \
+            uint32_t u = dec_u(ins); Val a0 = vstack[fp + (u & 0xffu)]; \
+            if (!vm->builtins_pristine) { vstack[sp++] = a0; ins = enc_u(FOP, u >> 8); FAST_FALLBACK(1); } \
+            vstack[sp++] = (EXPR) ? T : VAL_NIL; DISPATCH(); }
+        CASE_OP(OP_GLOBAL_LOCAL) {
+            uint32_t u = dec_u(ins), sid = u & 0xffffu; Val v = vm->globals[sid];
+            if (__builtin_expect(v == VAL_UNDEF, 0)) { SYNC_ALL(); vm_errorf(vm, "Unbound symbol: %s", vm->syms[sid].name); }
+            vstack[sp] = v; vstack[sp + 1] = vstack[fp + (u >> 16)]; sp += 2; DISPATCH();
+        }
+        GLOCAL_PAIR(OP_GLOBAL_LOCAL_CAR, OP_FAST_CAR, sym_car, car, "car")
+        GLOCAL_PAIR(OP_GLOBAL_LOCAL_CDR, OP_FAST_CDR, sym_cdr, cdr, "cdr")
+        CASE_OP(OP_GET_LOCAL2)  { uint32_t u = dec_u(ins); vstack[sp] = vstack[fp + (u & 0xfffu)]; vstack[sp + 1] = vstack[fp + (u >> 12)]; sp += 2; DISPATCH(); }
+        CASE_OP(OP_LOCAL_INT)   { uint32_t u = dec_u(ins); vstack[sp] = vstack[fp + (u & 0xffu)]; vstack[sp + 1] = make_fix((int64_t)(int16_t)(uint16_t)(u >> 8)); sp += 2; DISPATCH(); }
+        CASE_OP(OP_LOCAL_CONST) { uint32_t u = dec_u(ins); vstack[sp] = vstack[fp + (u & 0xffu)]; vstack[sp + 1] = consts[u >> 8]; sp += 2; DISPATCH(); }
+        CASE_OP(OP_LOCAL_JF)    { uint32_t u = dec_u(ins); if (is_nil(vstack[fp + (u & 0xffu)])) pc = u >> 8; DISPATCH(); }
+        LOCAL_PAIR(OP_LOCAL_CAR, OP_FAST_CAR, car, "car")
+        LOCAL_PAIR(OP_LOCAL_CDR, OP_FAST_CDR, cdr, "cdr")
+        LOCAL_PRED(OP_LOCAL_PAIRP, OP_FAST_PAIRP, is_pair(a0))
+        LOCAL_PRED(OP_LOCAL_NULL, OP_FAST_NULL, is_nil(a0))
+        #undef GLOCAL_PAIR
+        #undef LOCAL_PAIR
+        #undef LOCAL_PRED
+        CASE_OP(OP_LOCAL_VEC_REF) {
+            uint32_t u = dec_u(ins); Val v = vstack[fp + (u & 0xfffu)]; uint32_t ix = u >> 12;
+            if (!vm->builtins_pristine) { vstack[sp++] = v; vstack[sp++] = make_fix((int64_t)ix); ins = enc_u(OP_FAST_VEC_REF, vm->sp_syms.sym_vec_ref); FAST_FALLBACK(2); }
+            if (is_obj_kind(v, OBJ_VEC) && ix < ((ObjVec *)as_obj(v))->len) { vstack[sp++] = ((ObjVec *)as_obj(v))->elems[ix]; DISPATCH(); }
+            Val tmp[2] = { v, make_fix((int64_t)ix) }; SYNC_ALL(); vstack[sp++] = call_builtin(vm, B_VEC_REF, tmp, 2); DISPATCH();
+        }
+        CASE_OP(OP_LOCAL_CONST_EQ) {
+            uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = consts[u >> 8];
+            if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_EQ, vm->sp_syms.sym_eq); FAST_FALLBACK(2); }
+            vstack[sp++] = (a == b) ? T : VAL_NIL; DISPATCH();
+        }
+        CASE_OP(OP_LOCAL_CONST_EQUAL) {
+            uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = consts[u >> 8];
+            if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_EQUAL, vm->sp_syms.sym_equal); FAST_FALLBACK(2); }
+            vstack[sp++] = val_equal_fast(vm, a, b) ? T : VAL_NIL; DISPATCH();
+        }
+        CASE_OP(OP_LOCAL_INT_FX_EQ) {
+            uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = make_fix((int64_t)(int16_t)(uint16_t)(u >> 8));
+            if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_FX_EQ, vm->sp_syms.sym_fx_eq); FAST_FALLBACK(2); }
+            if (is_fix(a)) vstack[sp++] = (a == b) ? T : VAL_NIL;
+            else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp++] = call_builtin(vm, B_FX_EQ, tmp, 2); }
+            DISPATCH();
+        }
+        CASE_OP(OP_CONST_EQ) {
+            Val b = consts[dec_u(ins)];
+            if (!vm->builtins_pristine) { vstack[sp++] = b; ins = enc_u(OP_FAST_EQ, vm->sp_syms.sym_eq); FAST_FALLBACK(2); }
+            vstack[sp - 1] = (vstack[sp - 1] == b) ? T : VAL_NIL; DISPATCH();
+        }
+        CASE_OP(OP_INT_FX_EQ) {
+            Val b = make_fix((int64_t)dec_s(ins));
+            if (!vm->builtins_pristine) { vstack[sp++] = b; ins = enc_u(OP_FAST_FX_EQ, vm->sp_syms.sym_fx_eq); FAST_FALLBACK(2); }
+            Val a = vstack[sp - 1];
+            if (is_fix(a)) vstack[sp - 1] = (a == b) ? T : VAL_NIL;
+            else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, B_FX_EQ, tmp, 2); }
+            DISPATCH();
+        }
         CASE_OP(OP_FAST_CAR) {
             if (!vm->builtins_pristine) FAST_FALLBACK(1);
             Val a0 = vstack[sp - 1];
@@ -8857,7 +8927,7 @@ start_dispatch:;
             Val tmp[2] = { seq, idxv }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, BID, tmp, 2); DISPATCH(); }
         FAST_BIN2(OP_FAST_CONS, alloc_pair(vm, a, b))
         FAST_BIN2(OP_FAST_EQ, (a == b) ? T : VAL_NIL)
-        FAST_BIN2(OP_FAST_EQUAL, key_equal(vm, a, b) ? T : VAL_NIL)
+        FAST_BIN2(OP_FAST_EQUAL, val_equal_fast(vm, a, b) ? T : VAL_NIL)
         CASE_OP(OP_FAST_NTH) {
             if (!vm->builtins_pristine) FAST_FALLBACK(2);
             Val lst = vstack[--sp], idxv = vstack[sp - 1];
@@ -8903,7 +8973,7 @@ start_dispatch:;
                     if (idx >= 0 && (uint64_t)idx < s->len) { vstack[sp - 1] = make_fix((unsigned char)s->data[idx]); DISPATCH(); }
                 } else if (is_obj_kind(seq, OBJ_I64VEC)) {
                     ObjI64Vec *iv = (ObjI64Vec *)as_obj(seq);
-                    if (idx >= 0 && (uint64_t)idx < iv->len) { vstack[sp - 1] = iv->elems[idx]; DISPATCH(); }
+                    if (idx >= 0 && (uint64_t)idx < iv->len) { vstack[sp - 1] = i64v_get(iv, (size_t)idx); DISPATCH(); }
                 }
             }
             Val tmp[2] = { seq, idxv }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, B_AT, tmp, 2); DISPATCH();
@@ -8929,7 +8999,7 @@ start_dispatch:;
             SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, B_STR, &x, 1); DISPATCH();
         }
         FAST_IDX(OP_FAST_VEC_REF, B_VEC_REF, OBJ_VEC, ObjVec, obj->elems[idx])
-        FAST_IDX(OP_FAST_I64V_REF, B_I64V_REF, OBJ_I64VEC, ObjI64Vec, obj->elems[idx])
+        FAST_IDX(OP_FAST_I64V_REF, B_I64V_REF, OBJ_I64VEC, ObjI64Vec, i64v_get(obj, (size_t)idx))
         CASE_OP(OP_FAST_VEC_LEN) {
             if (!vm->builtins_pristine) FAST_FALLBACK(1);
             Val x = vstack[sp - 1];
@@ -8991,21 +9061,59 @@ start_dispatch:;
             goto do_call_common;
         }
         #undef FAST_FALLBACK
-
-        CASE_OP(OP_CALL)
-        CASE_OP(OP_CALL_MV)
+        #define TAIL_COPY_ARGS(ARGC, ARGS) do { \
+            switch (ARGC) { \
+            case 5: vstack[fp + 0] = (ARGS)[0]; vstack[fp + 1] = (ARGS)[1]; vstack[fp + 2] = (ARGS)[2]; vstack[fp + 3] = (ARGS)[3]; vstack[fp + 4] = (ARGS)[4]; break; \
+            case 4: vstack[fp + 0] = (ARGS)[0]; vstack[fp + 1] = (ARGS)[1]; vstack[fp + 2] = (ARGS)[2]; vstack[fp + 3] = (ARGS)[3]; break; \
+            case 3: vstack[fp + 0] = (ARGS)[0]; vstack[fp + 1] = (ARGS)[1]; vstack[fp + 2] = (ARGS)[2]; break; \
+            case 2: vstack[fp + 0] = (ARGS)[0]; vstack[fp + 1] = (ARGS)[1]; break; \
+            case 1: vstack[fp + 0] = (ARGS)[0]; break; \
+            case 0: break; \
+            default: for (uint32_t _i = 0; _i < (ARGC); _i++) vstack[fp + _i] = (ARGS)[_i]; break; \
+            } } while (0)
+        CASE_OP(OP_CALL) {
+            uint32_t argc = dec_u(ins); size_t fn_pos = sp - argc - 1; Val fn = vstack[fn_pos];
+            if (__builtin_expect(is_obj_kind(fn, OBJ_CLO), 1)) {
+                ObjClo *tc = (ObjClo *)as_obj(fn); Proto *tp = tc->proto;
+                if (__builtin_expect(!tp->has_rest && argc == tp->arity && !vm->has_fuel &&
+                                     vm->frame_top < vm->eval_limit && vm->frame_top + 1 <= vm->frame_cap &&
+                                     sp + (size_t)tp->max_stack + 16u <= vm->vstack_cap, 1)) {
+                    fr->pc = pc; if (vm->frame_hwm < vm->frame_top) vm->frame_hwm = vm->frame_top;
+                    Frame *nf = &vm->frames[vm->frame_top++];
+                    nf->clo = tc; nf->proto = tp; nf->pc = 0; nf->unwrap_ret = 1u; nf->fp = fn_pos + 1; nf->fn_slot = fn_pos;
+                    fr = nf; clo = tc; proto = tp; code = tp->code; consts = tp->consts; pc = 0; fp = nf->fp;
+                    if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) { vm->sp = sp; gc_safepoint(vm); }
+                    DISPATCH();
+                }
+            }
+            call_is_tail = false; call_unwrap = true; call_argc = argc; goto do_call_common;
+        }
         CASE_OP(OP_TAILCALL) {
-            OpCode cop = dec_op(ins);
-            call_is_tail = (cop == OP_TAILCALL);
-            call_unwrap = (cop == OP_CALL);
-            call_argc = dec_u(ins);
+            uint32_t argc = dec_u(ins); size_t fn_pos = sp - argc - 1; Val fn = vstack[fn_pos];
+            if (__builtin_expect(is_obj_kind(fn, OBJ_CLO), 1)) {
+                ObjClo *tc = (ObjClo *)as_obj(fn); Proto *tp = tc->proto;
+                if (__builtin_expect(!tp->has_rest && argc == tp->arity && !vm->has_fuel, 1)) {
+                    TAIL_COPY_ARGS(argc, vstack + fn_pos + 1); sp = fp + argc;
+                    if (tc == clo) {
+                        pc = 0; if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) { fr->pc = 0; vm->sp = sp; gc_safepoint(vm); }
+                        DISPATCH();
+                    }
+                    if (__builtin_expect(sp + (size_t)tp->max_stack + 16u > vm->vstack_cap, 0)) { vm->sp = sp; vstack_ensure(vm, (size_t)tp->max_stack + 16u); vstack = vm->vstack; }
+                    fr->clo = tc; fr->proto = tp; fr->pc = 0; clo = tc; proto = tp; code = tp->code; consts = tp->consts; pc = 0;
+                    if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) { vm->sp = sp; gc_safepoint(vm); }
+                    DISPATCH();
+                }
+            }
+            call_is_tail = true; call_unwrap = false; call_argc = argc; goto do_call_common;
+        }
+        CASE_OP(OP_CALL_MV) {
+            call_is_tail = false; call_unwrap = false; call_argc = dec_u(ins);
         do_call_common:;
             bool is_tail = call_is_tail;
             uint32_t argc = call_argc;
             size_t fn_pos = sp - argc - 1;
             Val fn = vstack[fn_pos];
             Val *args = vstack + fn_pos + 1;
-
             /* Unwind funcall / apply in a loop for true TCO! */
             while (is_builtin(fn)) {
                 BuiltinId bid = (BuiltinId)builtin_id(fn);
@@ -9040,9 +9148,7 @@ start_dispatch:;
                     while (is_pair(cur)) { tlen++; cur = as_pair(cur)->cdr; }
                     if (!is_nil(cur)) { SYNC_ALL(); vm_errorf(vm, "apply expects proper list"); }
                     uint32_t prefix = argc - 2u;
-                    if (tlen > UINT32_MAX - prefix) {
-                        SYNC_ALL(); vm_errorf(vm, "apply argument list too long");
-                    }
+                    if (tlen > UINT32_MAX - prefix) { SYNC_ALL(); vm_errorf(vm, "apply argument list too long"); }
                     uint32_t new_argc = prefix + (uint32_t)tlen;
                     vm->sp = sp;
                     vstack_ensure(vm, (size_t)new_argc + 32u);
@@ -9060,7 +9166,6 @@ start_dispatch:;
                     args = vstack + fn_pos + 1;
                     continue;
                 }
-
                 /* Hot inline fast-paths (also keeps nested builtin calls fast when s0_expr_no_call skips OP_FAST_*) */
                 Val res;
                 switch (bid) {
@@ -9068,50 +9173,77 @@ start_dispatch:;
                 case B_CONS: if (argc != 2) goto slow_bi; res = alloc_pair(vm, args[0], args[1]); break;
                 case B_CAR: if (argc != 1 || (!is_pair(args[0]) && !is_nil(args[0]))) goto slow_bi; res = is_pair(args[0]) ? as_pair(args[0])->car : VAL_NIL; break;
                 case B_CDR: if (argc != 1 || (!is_pair(args[0]) && !is_nil(args[0]))) goto slow_bi; res = is_pair(args[0]) ? as_pair(args[0])->cdr : VAL_NIL; break;
+                case B_CADR: if (argc != 1) goto slow_bi; { Val _x = args[0]; if (is_nil(_x)) res = VAL_NIL; else if (is_pair(_x)) { Val _d = as_pair(_x)->cdr; if (is_pair(_d)) res = as_pair(_d)->car; else if (is_nil(_d)) res = VAL_NIL; else goto slow_bi; } else goto slow_bi; } break;
+                case B_CDDR: if (argc != 1) goto slow_bi; { Val _x = args[0]; if (is_nil(_x)) res = VAL_NIL; else if (is_pair(_x)) { Val _d = as_pair(_x)->cdr; if (is_pair(_d)) res = as_pair(_d)->cdr; else if (is_nil(_d)) res = VAL_NIL; else goto slow_bi; } else goto slow_bi; } break;
                 case B_NULL: case B_NOT: if (argc != 1) goto slow_bi; res = is_nil(args[0]) ? T : VAL_NIL; break;
                 case B_PAIRP: if (argc != 1) goto slow_bi; res = is_pair(args[0]) ? T : VAL_NIL; break;
                 case B_SYMBOLP: if (argc != 1) goto slow_bi; res = is_sym(args[0]) ? T : VAL_NIL; break;
                 case B_VECP: if (argc != 1) goto slow_bi; res = is_obj_kind(args[0], OBJ_VEC) ? T : VAL_NIL; break;
+                case B_I64VP: if (argc != 1) goto slow_bi; res = is_obj_kind(args[0], OBJ_I64VEC) ? T : VAL_NIL; break;
                 case B_EQ: if (argc != 2) goto slow_bi; res = (args[0] == args[1]) ? T : VAL_NIL; break;
+                case B_EQUAL:
+                    if (argc != 2) goto slow_bi;
+                    res = val_equal_fast(vm, args[0], args[1]) ? T : VAL_NIL; break;
+                case B_STR:
+                    if (argc != 1) goto slow_bi;
+                    if (is_obj_kind(args[0], OBJ_STR)) { res = args[0]; break; }
+                    if (is_sym(args[0])) { res = sym_str_val(vm, sym_id(args[0])); break; }
+                    goto slow_bi;
+                case B_STR_DOWNCASE:
+                    if (argc == 1 && is_obj_kind(args[0], OBJ_STR) && (((ObjStr *)as_obj(args[0]))->has_hash & 4u)) { res = args[0]; break; }
+                    goto slow_bi;
                 case B_FX_ADD: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = args[0] + args[1]; break;
                 case B_FX_SUB: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = args[0] - args[1]; break;
-                case B_FX_EQ: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = (args[0] == args[1]) ? T : VAL_NIL; break;
-                case B_FX_LT: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] < (int64_t)args[1]) ? T : VAL_NIL; break;
-                case B_FX_LE: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] <= (int64_t)args[1]) ? T : VAL_NIL; break;
-                case B_FX_GT: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] > (int64_t)args[1]) ? T : VAL_NIL; break;
-                case B_FX_GE: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] >= (int64_t)args[1]) ? T : VAL_NIL; break;
+                case B_FX_MUL: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = make_fix(to_fx61_i64((int64_t)((uint64_t)unbox_fix(args[0]) * (uint64_t)unbox_fix(args[1])))); break;
+                case B_FXAND:  if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = args[0] & args[1]; break;
+                case B_FXOR:   if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = args[0] | args[1]; break;
+                case B_FXXOR:  if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = args[0] ^ args[1]; break;
+                case B_FXSHL:  if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; { uint64_t _sh = (uint64_t)unbox_fix(args[1]) & 63u; res = (_sh >= 61u) ? 0 : make_fix(to_fx61_i64((int64_t)((uint64_t)unbox_fix(args[0]) << _sh))); } break;
+                case B_FXSHR:  if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; { int64_t _x = unbox_fix(args[0]); unsigned _sh = (unsigned)(unbox_fix(args[1]) & 63); res = (_sh >= 61u) ? make_fix(_x < 0 ? -1 : 0) : make_fix(to_fx61_i64((_x < 0) ? (int64_t)(~((~(uint64_t)_x) >> _sh)) : (int64_t)((uint64_t)_x >> _sh))); } break;
+                case B_FX_EQ:  case B_NUMEQ: if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = (args[0] == args[1]) ? T : VAL_NIL; break;
+                case B_FX_LT:  case B_LT:    if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] < (int64_t)args[1]) ? T : VAL_NIL; break;
+                case B_FX_LE:  case B_LE:    if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] <= (int64_t)args[1]) ? T : VAL_NIL; break;
+                case B_FX_GT:  case B_GT:    if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] > (int64_t)args[1]) ? T : VAL_NIL; break;
+                case B_FX_GE:  case B_GE:    if (argc != 2 || ((args[0] | args[1]) & TAG_MASK) != 0) goto slow_bi; res = ((int64_t)args[0] >= (int64_t)args[1]) ? T : VAL_NIL; break;
                 case B_VEC_REF:
                     if (argc != 2 || !is_obj_kind(args[0], OBJ_VEC) || !is_fix(args[1])) goto slow_bi;
-                    {
-                        ObjVec *ov = (ObjVec *)as_obj(args[0]); int64_t ix = unbox_fix(args[1]);
-                        if (ix < 0 || (uint64_t)ix >= ov->len) goto slow_bi;
-                        res = ov->elems[ix];
-                    }
-                    break;
+                    { ObjVec *ov = (ObjVec *)as_obj(args[0]); int64_t ix = unbox_fix(args[1]); if (ix < 0 || (uint64_t)ix >= ov->len) goto slow_bi; res = ov->elems[ix]; } break;
+                case B_I64V_REF:
+                    if (argc != 2 || !is_obj_kind(args[0], OBJ_I64VEC) || !is_fix(args[1])) goto slow_bi;
+                    { ObjI64Vec *iv = (ObjI64Vec *)as_obj(args[0]); int64_t ix = unbox_fix(args[1]); if (ix < 0 || (uint64_t)ix >= iv->len) goto slow_bi; res = i64v_get(iv, (size_t)ix); } break;
+                case B_AT:
+                    if (argc != 2 || !is_fix(args[1]) || !is_obj(args[0])) goto slow_bi;
+                    { int64_t ix = unbox_fix(args[1]); ObjHdr *oh = as_obj(args[0]);
+                      if (ix < 0) goto slow_bi;
+                      if (oh->kind == OBJ_VEC && (uint64_t)ix < ((ObjVec *)oh)->len) { res = ((ObjVec *)oh)->elems[ix]; break; }
+                      if (oh->kind == OBJ_I64VEC && (uint64_t)ix < ((ObjI64Vec *)oh)->len) { res = i64v_get((ObjI64Vec *)oh, (size_t)ix); break; }
+                      if (oh->kind == OBJ_STR && (uint64_t)ix < ((ObjStr *)oh)->len) { res = make_fix((unsigned char)((ObjStr *)oh)->data[ix]); break; }
+                      goto slow_bi; }
+                case B_CHAR_CODE_AT:
+                    if (argc != 2 || !is_obj_kind(args[0], OBJ_STR) || !is_fix(args[1])) goto slow_bi;
+                    { ObjStr *os = (ObjStr *)as_obj(args[0]); int64_t ix = unbox_fix(args[1]); if (ix < 0 || (uint64_t)ix >= os->len) goto slow_bi; res = make_fix((unsigned char)os->data[ix]); } break;
+                case B_I64V_LEN: if (argc != 1 || !is_obj_kind(args[0], OBJ_I64VEC)) goto slow_bi; res = make_fix((int64_t)((ObjI64Vec *)as_obj(args[0]))->len); break;
+                case B_MAP_LEN:  if (argc != 1 || !is_obj_kind(args[0], OBJ_MAP)) goto slow_bi; res = make_fix((int64_t)((ObjMap *)as_obj(args[0]))->len); break;
                 case B_LEN:
                     if (argc != 1 || !is_obj(args[0])) goto slow_bi;
-                    {
-                        ObjHdr *oh = as_obj(args[0]);
-                        if (oh->kind == OBJ_STR) res = make_fix((int64_t)((ObjStr *)oh)->len);
-                        else if (oh->kind == OBJ_VEC) res = make_fix((int64_t)((ObjVec *)oh)->len);
-                        else if (oh->kind == OBJ_MAP) res = make_fix((int64_t)((ObjMap *)oh)->len);
-                        else goto slow_bi;
-                    }
-                    break;
+                    { ObjHdr *oh = as_obj(args[0]);
+                      if (oh->kind == OBJ_STR) res = make_fix((int64_t)((ObjStr *)oh)->len);
+                      else if (oh->kind == OBJ_VEC) res = make_fix((int64_t)((ObjVec *)oh)->len);
+                      else if (oh->kind == OBJ_I64VEC) res = make_fix((int64_t)((ObjI64Vec *)oh)->len);
+                      else if (oh->kind == OBJ_MAP) res = make_fix((int64_t)((ObjMap *)oh)->len);
+                      else goto slow_bi; } break;
                 case B_FORCE: case B_PMAP: case B_PMAP_VEC: case B_PFOLD:
                 case B_XA_TRY: case B_XA_JIT_SANDBOX:
                     SYNC_ALL(); res = call_builtin(vm, bid, args, argc); LOAD_ALL(); break;
                 default: slow_bi:
                     SYNC_ALL(); res = call_builtin(vm, bid, args, argc); break;
                 }
-
                 if (call_unwrap && is_obj_kind(res, OBJ_MV)) res = unwrap_mv(res);
                 vstack[fn_pos] = res;
                 sp = fn_pos + 1;
                 if (is_tail) goto do_ret;
                 DISPATCH();
             }
-
             if (!is_obj_kind(fn, OBJ_CLO)) {
                 SYNC_ALL();
                 Val fs = format_sexp_val(vm, fn);
@@ -9132,14 +9264,10 @@ start_dispatch:;
                           target_proto->name ? target_proto->name : "<lambda>",
                           (uint32_t)target_proto->arity - 1u, argc);
             }
-            if (vm->has_fuel) {
-                if (vm->fuel_left == 0) {
-                    SYNC_ALL();
-                    vm_errorf(vm, "Sandbox fuel limit exceeded");
-                }
+            if (__builtin_expect(vm->has_fuel, 0)) {
+                if (vm->fuel_left == 0) { SYNC_ALL(); vm_errorf(vm, "Sandbox fuel limit exceeded"); }
                 vm->fuel_left--;
             }
-
             if (target_proto->has_rest) {
                 SYNC_ALL();
                 Val rest = pack_rest_args(vm, target_proto, args, argc);
@@ -9153,33 +9281,20 @@ start_dispatch:;
                 args[argc - 1u] = rest;
                 sp = fn_pos + 1u + argc;
             }
-
             if (is_tail) {
-                /* fn_pos >= fp so args = vstack + fn_pos + 1 > vstack + fp: forward copy is overlap-safe. */
-                for (uint32_t i = 0; i < argc; i++) vstack[fp + i] = args[i];
-                sp = fp + argc;
-                vm->sp = sp;
-                if (sp + (size_t)target_proto->max_stack + 16u > vm->vstack_cap) {
-                    vstack_ensure(vm, (size_t)target_proto->max_stack + 16u);
-                    vstack = vm->vstack;
-                }
-                fr->clo = target_clo;
-                fr->proto = target_proto;
-                fr->pc = 0;
-                clo = target_clo;
-                proto = target_proto;
-                code = proto->code;
-                consts = proto->consts;
-                pc = 0;
-                gc_safepoint(vm);
-                DISPATCH();
+                TAIL_COPY_ARGS(argc, args); sp = fp + argc; vm->sp = sp;
+                if (target_clo == clo) { pc = 0; gc_safepoint(vm); DISPATCH(); }
+                if (sp + (size_t)target_proto->max_stack + 16u > vm->vstack_cap) { vstack_ensure(vm, (size_t)target_proto->max_stack + 16u); vstack = vm->vstack; }
+                fr->clo = target_clo; fr->proto = target_proto; fr->pc = 0;
+                clo = target_clo; proto = target_proto; code = proto->code; consts = proto->consts;
+                pc = 0; gc_safepoint(vm); DISPATCH();
             }
-
+            #undef TAIL_COPY_ARGS
             SYNC_ALL();
-            if (vm->frame_top >= vm->eval_limit) vm_errorf(vm, "Stack overflow");
+            if (__builtin_expect(vm->frame_top >= vm->eval_limit, 0)) vm_errorf(vm, "Stack overflow");
             if (vm->frame_hwm < vm->frame_top) vm->frame_hwm = vm->frame_top;
-            if (vm->frame_top + 1 > vm->frame_cap) frames_ensure(vm, 1);
-            if (sp + (size_t)target_proto->max_stack + 16u > vm->vstack_cap) {
+            if (__builtin_expect(vm->frame_top + 1 > vm->frame_cap, 0)) frames_ensure(vm, 1);
+            if (__builtin_expect(sp + (size_t)target_proto->max_stack + 16u > vm->vstack_cap, 0)) {
                 vstack_ensure(vm, (size_t)target_proto->max_stack + 16u);
                 vstack = vm->vstack;
             }
@@ -9242,10 +9357,7 @@ start_dispatch:;
         }
         CASE_OP(OP_RETURN_VAL) {
             Val rv = vstack[--sp];
-            if (vm->catch_top == 0) {
-                SYNC_ALL();
-                vm_errorf(vm, "return-val outside catch-return");
-            }
+            if (vm->catch_top == 0) { SYNC_ALL(); vm_errorf(vm, "return-val outside catch-return"); }
             CatchEntry ce = vm->catches[--vm->catch_top];
             if (ce.c_depth < vm->c_depth) {
                 vm->return_signal_val = rv;
@@ -9272,10 +9384,7 @@ start_dispatch:;
             Val lst = vstack[--sp];
             Val acc = vstack[--sp];
             Val cur = lst;
-            while (is_pair(cur)) {
-                acc = alloc_pair(vm, as_pair(cur)->car, acc);
-                cur = as_pair(cur)->cdr;
-            }
+            while (is_pair(cur)) { acc = alloc_pair(vm, as_pair(cur)->car, acc); cur = as_pair(cur)->cdr; }
             if (!is_nil(cur)) {
                 StrBuf spb;
                 char smsg[2048];
@@ -9293,10 +9402,7 @@ start_dispatch:;
             Val tail = vstack[--sp];
             Val rev = vstack[--sp];
             Val res = tail;
-            while (is_pair(rev)) {
-                res = alloc_pair(vm, as_pair(rev)->car, res);
-                rev = as_pair(rev)->cdr;
-            }
+            while (is_pair(rev)) { res = alloc_pair(vm, as_pair(rev)->car, res); rev = as_pair(rev)->cdr; }
             vstack[sp++] = res;
             DISPATCH();
         }
@@ -9311,19 +9417,14 @@ start_dispatch:;
                 Val vec = make_vec_raw(vm, cnt);
                 ObjVec *ov = (ObjVec *)as_obj(vec);
                 cur = rev;
-                for (size_t i = cnt; i > 0; i--, cur = as_pair(cur)->cdr) {
-                    ov->elems[i - 1] = as_pair(cur)->car;
-                }
+                for (size_t i = cnt; i > 0; i--, cur = as_pair(cur)->cdr) ov->elems[i - 1] = as_pair(cur)->car;
                 vstack[sp++] = vec;
             }
             DISPATCH();
         }
         CASE_OP(OP_MAKE_MG_SYM) {
             Val mid = vstack[--sp];
-            if (!is_int_val(mid)) {
-                SYNC_ALL();
-                vm_errorf(vm, "Invalid macro gensym id");
-            }
+            if (!is_int_val(mid)) { SYNC_ALL(); vm_errorf(vm, "Invalid macro gensym id"); }
             ObjStr *pfx = (ObjStr *)as_obj(consts[dec_u(ins)]);
             Val msv = int_to_str_val(vm, mid);
             ObjStr *ms = (ObjStr *)as_obj(msv);
@@ -9481,9 +9582,7 @@ static uint32_t s0_impl_fn_sym(VM *vm, uint32_t trait_sym, uint32_t type_sym, ui
     static const char pfx[] = "__xat_impl_";
     size_t need = (sizeof(pfx) - 1u) + tr->len + 1u + ty->len + 1u + me->len;
     char buf[512];
-    if (need >= sizeof(buf)) {
-        vm_errorf(vm, "impl method name too long for %s", me->name);
-    }
+    if (need >= sizeof(buf)) vm_errorf(vm, "impl method name too long for %s", me->name);
     size_t pos = sizeof(pfx) - 1u;
     memcpy(buf, pfx, pos);
     pos = s0_impl_name_part(buf, pos, tr->name, tr->len);
@@ -9520,9 +9619,7 @@ static void s0_check_one_trait_eff(VM *vm, Val ef, const char *mname, const char
     if (ese->len >= 2 && ese->name[0] == '!') {
         const char *suf = ese->name + 1;
         size_t suf_len = ese->len - 1;
-        if ((suf_len == 4 && memcmp(suf, "pure", 4) == 0) || s0_is_cap_name(suf, suf_len)) {
-            return;
-        }
+        if ((suf_len == 4 && memcmp(suf, "pure", 4) == 0) || s0_is_cap_name(suf, suf_len)) return;
         for (size_t i = 0; i < neparams; i++) {
             if (eparams[i] == eid) return;
         }
@@ -9534,10 +9631,7 @@ static void s0_check_one_trait_eff(VM *vm, Val ef, const char *mname, const char
 /* Validate a trait method's effect clause (`!e`, `!cap`, `!pure`, or a list of them) against `eparams`. */
 static void s0_validate_trait_method_effs(VM *vm, Val eff_clause, const char *mname, const char *tname,
                                           const uint32_t *eparams, size_t neparams) {
-    if (is_sym(eff_clause)) {
-        s0_check_one_trait_eff(vm, eff_clause, mname, tname, eparams, neparams);
-        return;
-    }
+    if (is_sym(eff_clause)) { s0_check_one_trait_eff(vm, eff_clause, mname, tname, eparams, neparams); return; }
     for (Val cur = eff_clause; is_pair(cur); cur = as_pair(cur)->cdr) {
         s0_check_one_trait_eff(vm, as_pair(cur)->car, mname, tname, eparams, neparams);
     }
@@ -9556,9 +9650,7 @@ static void s0_validate_trait_default(VM *vm, Val m, const char *tname, const ui
     if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == ss->t) {
         vm_errorf(vm, "Malformed trait default method name");
     }
-    if (is_pair(mhdr)) {
-        s0_validate_tparams(vm, as_pair(mhdr)->cdr, "trait default method", true);
-    }
+    if (is_pair(mhdr)) s0_validate_tparams(vm, as_pair(mhdr)->cdr, "trait default method", true);
     Val params_cell = as_pair(mrest)->cdr;
     if (!s0_proper_list_p(as_pair(params_cell)->car)) {
         vm_errorf(vm, "Malformed trait default method parameter list in %s", vm->syms[sym_id(mname)].name);
@@ -9591,13 +9683,9 @@ static bool s0_plain_name_sym_p(VM *vm, Val x) {
 /* Validate one supertrait specification entry: a bare name or an applied `(Super a ...)` header of any arity. */
 static void s0_validate_super_entry(VM *vm, Val sp) {
     Val sn = is_pair(sp) ? as_pair(sp)->car : sp;
-    if (!s0_plain_name_sym_p(vm, sn)) {
-        vm_errorf(vm, "Malformed trait supertrait specification");
-    }
+    if (!s0_plain_name_sym_p(vm, sn)) vm_errorf(vm, "Malformed trait supertrait specification");
     if (is_pair(sp)) {
-        if (!s0_proper_list_p(sp)) {
-            vm_errorf(vm, "Malformed trait supertrait specification");
-        }
+        if (!s0_proper_list_p(sp)) vm_errorf(vm, "Malformed trait supertrait specification");
         s0_reject_kw_tparams(vm, as_pair(sp)->cdr, "trait supertrait");
         s0_validate_tparams(vm, as_pair(sp)->cdr, "trait supertrait", true);
     }
@@ -9706,18 +9794,14 @@ static S0Trait *s0_find_trait(VM *vm, uint32_t trait_sym) {
    stays cold-bootstrappable (impls supply the code, and `(def (f (a Ord)) ...)` headers carry the constraint). */
 static void s0_validate_trait_decl(VM *vm, Val args) {
     SpecialSyms *ss = &vm->sp_syms;
-    if (!is_pair(args)) {
-        vm_errorf(vm, "Malformed trait declaration: expects a trait header");
-    }
+    if (!is_pair(args)) vm_errorf(vm, "Malformed trait declaration: expects a trait header");
     Val hdr = as_pair(args)->car;
     uint32_t eparams[64];
     size_t neparams = 0;
     const char *tdisp = "";
     if (is_pair(hdr)) {
         Val tn = as_pair(hdr)->car;
-        if (!is_sym(tn) || is_nil(tn) || sym_id(tn) == ss->t) {
-            vm_errorf(vm, "Malformed trait header");
-        }
+        if (!is_sym(tn) || is_nil(tn) || sym_id(tn) == ss->t) vm_errorf(vm, "Malformed trait header");
         tdisp = vm->syms[sym_id(tn)].name;
         s0_reject_kw_tparams(vm, as_pair(hdr)->cdr, "trait");
         s0_validate_tparams(vm, as_pair(hdr)->cdr, "trait", true);
@@ -9740,17 +9824,11 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
             /* `:super <spec>`: a bare supertrait name, an applied `(Eq a)` header, or (Wave-T11/T15) a list of
                applied headers `((Convert a b) (Convert b a))`, each of any arity. */
             Val rest = as_pair(ms)->cdr;
-            if (!is_pair(rest)) {
-                vm_errorf(vm, "Malformed trait supertrait specification");
-            }
+            if (!is_pair(rest)) vm_errorf(vm, "Malformed trait supertrait specification");
             Val sp = as_pair(rest)->car;
             if (is_pair(sp) && is_pair(as_pair(sp)->car)) {
-                if (!s0_proper_list_p(sp)) {
-                    vm_errorf(vm, "Malformed trait supertrait specification");
-                }
-                for (Val e = sp; is_pair(e); e = as_pair(e)->cdr) {
-                    s0_validate_super_entry(vm, as_pair(e)->car);
-                }
+                if (!s0_proper_list_p(sp)) vm_errorf(vm, "Malformed trait supertrait specification");
+                for (Val e = sp; is_pair(e); e = as_pair(e)->cdr) s0_validate_super_entry(vm, as_pair(e)->car);
             } else {
                 s0_validate_super_entry(vm, sp);
             }
@@ -9762,9 +9840,7 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
             ms = as_pair(ms)->cdr;
             continue;
         }
-        if (!is_pair(m) || !s0_proper_list_p(m)) {
-            vm_errorf(vm, "Malformed trait method signature");
-        }
+        if (!is_pair(m) || !s0_proper_list_p(m)) vm_errorf(vm, "Malformed trait method signature");
         if (s0_trait_def_head_sym_p(ss, as_pair(m)->car)) {
             s0_validate_trait_default(vm, m, tdisp, eparams, neparams);
             ms = as_pair(ms)->cdr;
@@ -9775,12 +9851,8 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
         }
         Val mh = as_pair(m)->car;
         Val mname = is_pair(mh) ? as_pair(mh)->car : mh;
-        if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == ss->t) {
-            vm_errorf(vm, "Malformed trait method name");
-        }
-        if (is_pair(mh)) {
-            s0_validate_tparams(vm, as_pair(mh)->cdr, "trait method", true);
-        }
+        if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == ss->t) vm_errorf(vm, "Malformed trait method name");
+        if (is_pair(mh)) s0_validate_tparams(vm, as_pair(mh)->cdr, "trait method", true);
         Val mrest = as_pair(m)->cdr;
         if (!is_pair(mrest) || !s0_proper_list_p(as_pair(mrest)->car)) {
             vm_errorf(vm, "Malformed trait method parameter list in %s", vm->syms[sym_id(mname)].name);
@@ -9796,9 +9868,7 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
         }
         ms = as_pair(ms)->cdr;
     }
-    if (!is_nil(ms)) {
-        vm_errorf(vm, "Malformed trait declaration");
-    }
+    if (!is_nil(ms)) vm_errorf(vm, "Malformed trait declaration");
     s0_record_trait(vm, args);
 }
 
@@ -9876,7 +9946,6 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
         else if (vm->impls[i].nparams != arity) return;
     }
     if (!have_arity || arity == 0) return;
-
     char src[8192];
     size_t pos = 0;
     int w = snprintf(src, sizeof(src), "(def %s (", mse->name);
@@ -9890,7 +9959,6 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
     w = snprintf(src + pos, sizeof(src) - pos, ") (cond");
     if (w < 0 || (size_t)w >= sizeof(src) - pos) return;
     pos += (size_t)w;
-
     unsigned arms = 0;
     for (size_t i = 0; i < vm->nimpls; i++) {
         if (vm->impls[i].method_sym != method_sym) continue;
@@ -9915,7 +9983,6 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
                  mse->name);
     if (w < 0 || (size_t)w >= sizeof(src) - pos) return;
     pos += (size_t)w;
-
     vm_run_source(vm, src, pos, NULL);
     for (size_t i = 0; i < vm->nimpls; i++) {
         if (vm->impls[i].method_sym == method_sym) vm->impls[i].dispatched = 1;
@@ -9926,10 +9993,7 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
 static void s0_impl_record(VM *vm, uint32_t trait_sym, uint32_t type_sym, uint32_t method_sym,
                            uint32_t fn_sym, int nparams, const uint32_t *tys, uint8_t ntys) {
     for (size_t i = 0; i < vm->nimpls; i++) {
-        if (vm->impls[i].fn_sym == fn_sym) {
-            vm->impls[i].nparams = (uint16_t)(nparams < 0 ? 0 : nparams);
-            return;
-        }
+        if (vm->impls[i].fn_sym == fn_sym) { vm->impls[i].nparams = (uint16_t)(nparams < 0 ? 0 : nparams); return; }
     }
     if (vm->nimpls == vm->impl_cap) {
         vm->impl_cap = vm->impl_cap ? vm->impl_cap * 2u : 8u;
@@ -9998,9 +10062,7 @@ static uint32_t s0_impl_fn_sym_n(VM *vm, uint32_t trait_sym, const uint32_t *tys
     } else {
         pos = 0;
     }
-    if (pos == 0) {
-        vm_errorf(vm, "impl method name too long for %s", vm->syms[method_sym].name);
-    }
+    if (pos == 0) vm_errorf(vm, "impl method name too long for %s", vm->syms[method_sym].name);
     *tuple_key = intern_sym_n(vm, buf + kstart, kend - kstart);
     return intern_sym_n(vm, buf, pos);
 }
@@ -10114,10 +10176,7 @@ static void s0_impl_emit_dispatcher_n(VM *vm, uint32_t trait_sym, uint32_t metho
             ok = dis;
         }
     }
-    if (!ok) {
-        s0_impl_withdraw(vm, method_sym);
-        return;
-    }
+    if (!ok) { s0_impl_withdraw(vm, method_sym); return; }
     char src[16384];
     size_t pos = 0;
     int w = snprintf(src, sizeof(src), "(def %s (", mse->name);
@@ -10149,10 +10208,7 @@ static void s0_impl_emit_dispatcher_n(VM *vm, uint32_t trait_sym, uint32_t metho
             if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
             pos += (size_t)w;
         }
-        if (!tested) {
-            s0_impl_withdraw(vm, method_sym);
-            return;
-        }
+        if (!tested) { s0_impl_withdraw(vm, method_sym); return; }
         w = snprintf(src + pos, sizeof(src) - pos, ") (%s", vm->syms[im->fn_sym].name);
         if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
         pos += (size_t)w;
@@ -10209,13 +10265,8 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
     bool seen_eff = false;
     for (Val tl = as_pair(hdr)->cdr; is_pair(tl); tl = as_pair(tl)->cdr) {
         Val t0 = as_pair(tl)->car;
-        if (s0_is_impl_eff_arg(vm, t0)) {
-            seen_eff = true;
-            continue;
-        }
-        if (seen_eff) {
-            vm_errorf(vm, "Malformed impl header: type target cannot follow effect argument");
-        }
+        if (s0_is_impl_eff_arg(vm, t0)) { seen_eff = true; continue; }
+        if (seen_eff) vm_errorf(vm, "Malformed impl header: type target cannot follow effect argument");
         Val t1 = is_pair(t0) ? as_pair(t0)->car : t0;
         if (!is_sym(t1) || is_nil(t1) || sym_id(t1) == ss->t || s0_kw_sym_p(vm, t1)) {
             vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
@@ -10223,14 +10274,9 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
         if (ntys < S0_MAX_TUPLE) tys[ntys++] = sym_id(t1);
         ntargets++;
     }
-    if (ntargets == 0) {
-        vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
-    }
-    if (ntargets > S0_MAX_TUPLE) {
-        vm_errorf(vm, "Malformed impl header: more than %d target types", S0_MAX_TUPLE);
-    }
+    if (ntargets == 0) vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
+    if (ntargets > S0_MAX_TUPLE) vm_errorf(vm, "Malformed impl header: more than %d target types", S0_MAX_TUPLE);
     bool multi = ntys > 1;
-
     size_t rsave = vm->root_top;
     root_push(vm, args);
     Val ms = body;
@@ -10266,7 +10312,6 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
                                 : s0_impl_fn_sym(vm, sym_id(trait), tys[0], sym_id(mname));
         s0_impl_chk_owner(vm, fn_sym, sym_id(trait), type_sym, sym_id(mname));
         int nparams = s0_impl_param_count(vm, as_pair(as_pair(mrest)->cdr)->car);
-
         /* Rebuild the method as a top-level def of its lowered name, keeping any generic header tail,
            the parameter list, the return type, the effects and the body exactly as written. */
         size_t msave = vm->root_top;
@@ -10279,7 +10324,6 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
         root_push(vm, lowered);
         vm_eval_top(vm, lowered);
         vm->root_top = msave;
-
         s0_impl_record(vm, sym_id(trait), type_sym, sym_id(mname), fn_sym, nparams, tys, ntys);
         if (multi) {
             s0_impl_emit_dispatcher_n(vm, sym_id(trait), sym_id(mname));
@@ -10318,7 +10362,6 @@ static Val vm_eval_top(VM *vm, Val form) {
     comp_init(&c, vm, NULL, pr);
     compile_expr(&c, form, C_TAIL);
     comp_free(&c);
-
     vstack_ensure(vm, (size_t)pr->max_stack + 32u);
     frames_ensure(vm, 1);
     size_t fn_slot = vm->sp;
@@ -10363,14 +10406,12 @@ static void vm_init(VM *vm, bool gc_stress) {
     vm->empty_i64vec = VAL_UNDEF;
     vm->return_signal_val = VAL_NIL;
     vm->macro_mid = make_fix(1);
-
     vm->vstack_cap = 8192;
     vm->vstack = xmalloc(vm->vstack_cap * sizeof(Val));
     vm->frame_cap = 2048;
     vm->frames = xmalloc(vm->frame_cap * sizeof(Frame));
     vm->root_cap = 1024;
     vm->roots = xmalloc(vm->root_cap * sizeof(Val));
-
     /* Pre-allocate empty singletons */
     ObjMap *em = alloc_obj(vm, OBJ_MAP, sizeof(ObjMap));
     em->root = VAL_NIL; em->len = 0; em->hash = 0; em->has_hash = 0;
@@ -10382,9 +10423,8 @@ static void vm_init(VM *vm, bool gc_stress) {
     ev->len = 0;
     vm->empty_vec = make_obj_val(ev);
     ObjI64Vec *eiv = alloc_obj(vm, OBJ_I64VEC, sizeof(ObjI64Vec));
-    eiv->len = 0;
+    eiv->len = 0; eiv->root = VAL_NIL; eiv->shift = 0;
     vm->empty_i64vec = make_obj_val(eiv);
-
     /* Special symbols */
     SpecialSyms *ss = &vm->sp_syms;
     static const struct { size_t off; const char *name; } k_sp_syms[] = {
@@ -10416,13 +10456,16 @@ static void vm_init(VM *vm, bool gc_stress) {
         {offsetof(SpecialSyms, sym_when_match), "when-match"}, {offsetof(SpecialSyms, sym_record), "record"},
         {offsetof(SpecialSyms, sym_colon), ":"}, {offsetof(SpecialSyms, sym_trait), "trait"},
         {offsetof(SpecialSyms, sym_impl), "impl"}, {offsetof(SpecialSyms, sym_super_kw), ":super"},
-        {offsetof(SpecialSyms, sym_pack_dyn), "pack-dyn"}
+        {offsetof(SpecialSyms, sym_pack_dyn), "pack-dyn"},
+        {offsetof(SpecialSyms, sym_pairp), "pairp"}, {offsetof(SpecialSyms, sym_null), "null"},
+        {offsetof(SpecialSyms, sym_eq), "eq"}, {offsetof(SpecialSyms, sym_equal), "equal"},
+        {offsetof(SpecialSyms, sym_fx_eq), "fx="}, {offsetof(SpecialSyms, sym_vec_ref), "vec-ref"},
+        {offsetof(SpecialSyms, sym_car), "car"}, {offsetof(SpecialSyms, sym_cdr), "cdr"}
     };
     for (size_t i = 0; i < sizeof(k_sp_syms) / sizeof(k_sp_syms[0]); i++) {
         *(uint32_t *)((char *)ss + k_sp_syms[i].off) = intern_sym(vm, k_sp_syms[i].name);
     }
     vm->globals[ss->t] = make_sym(ss->t);
-
     /* Register all builtins (parity with the native builtins).
      * Note: xa-jit-sandbox-stats shares B_XA_JIT_SANDBOX (alias only; the VM sandbox meters its own
      * bytecode-step fuel so it returns a 2-element result; only native enforces the macro CPU pool). */
@@ -10535,7 +10578,6 @@ static void s0_max_mg(VM *vm, Val form) {
     Val sbuf[64];
     Val *stk = sbuf;
     size_t top = 0, cap = 64;
-
     #define MPUSH(v_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -10546,7 +10588,6 @@ static void s0_max_mg(VM *vm, Val form) {
         } \
         stk[top++] = (v_in); \
     } while (0)
-
     MPUSH(form);
     while (top > 0) {
         Val x = stk[--top];
@@ -10562,9 +10603,7 @@ static void s0_max_mg(VM *vm, Val form) {
                     }
                     if (all_dig) {
                         Val n = parse_int_str(vm, se->name + 5u, us - 5u, false);
-                        if (int_cmp(n, vm->macro_mid) >= 0) {
-                            vm->macro_mid = int_add(vm, n, make_fix(1));
-                        }
+                        if (int_cmp(n, vm->macro_mid) >= 0) vm->macro_mid = int_add(vm, n, make_fix(1));
                     }
                 }
             }
@@ -10583,9 +10622,7 @@ static void s0_max_mg(VM *vm, Val form) {
 static Val s0_rw_gs_inner(VM *vm, Val form, bool in_qq, int depth);
 
 static Val s0_rw_gs(VM *vm, Val form, bool in_qq, int depth) {
-    if (++vm->expand_depth > S0_MAX_DEPTH) {
-        vm_errorf(vm, "AST nesting depth limit exceeded");
-    }
+    if (++vm->expand_depth > S0_MAX_DEPTH) vm_errorf(vm, "AST nesting depth limit exceeded");
     Val r = s0_rw_gs_inner(vm, form, in_qq, depth);
     vm->expand_depth--;
     return r;
@@ -10612,13 +10649,10 @@ static Val s0_rw_gs_inner(VM *vm, Val form, bool in_qq, int depth) {
         if (ov->len == 0) return form;
         Val nv = make_vec_raw(vm, ov->len);
         ObjVec *nov = (ObjVec *)as_obj(nv);
-        for (size_t i = 0; i < ov->len; i++) {
-            nov->elems[i] = s0_rw_gs(vm, ov->elems[i], true, depth);
-        }
+        for (size_t i = 0; i < ov->len; i++) nov->elems[i] = s0_rw_gs(vm, ov->elems[i], true, depth);
         return nv;
     }
     if (!is_pair(form)) return form;
-
     Val hd = as_pair(form)->car;
     Val tl = as_pair(form)->cdr;
     if (!in_qq) {
@@ -10642,9 +10676,7 @@ static Val s0_rw_gs_inner(VM *vm, Val form, bool in_qq, int depth) {
                     cur = as_pair(cur)->cdr;
                 }
                 Val res = is_nil(cur) ? VAL_NIL : s0_rw_gs(vm, cur, true, 0);
-                for (size_t k = vm->root_top; k > rsave; k--) {
-                    res = alloc_pair(vm, vm->roots[k - 1], res);
-                }
+                for (size_t k = vm->root_top; k > rsave; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
                 vm->root_top = rsave;
                 return alloc_pair(vm, hd, res);
             }
@@ -10660,7 +10692,6 @@ static Val s0_rw_gs_inner(VM *vm, Val form, bool in_qq, int depth) {
             }
         }
     }
-
     /* Iterative spine rewrite (zero GC inside s0_rw_gs; only break on dotted special tails inside qq) */
     size_t rsave = vm->root_top;
     Val cur = form;
@@ -10680,9 +10711,7 @@ static Val s0_rw_gs_inner(VM *vm, Val form, bool in_qq, int depth) {
     }
     Val tail = is_nil(cur) ? VAL_NIL : s0_rw_gs(vm, cur, in_qq, depth);
     Val res = tail;
-    for (size_t k = vm->root_top; k > rsave; k--) {
-        res = alloc_pair(vm, vm->roots[k - 1], res);
-    }
+    for (size_t k = vm->root_top; k > rsave; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
     vm->root_top = rsave;
     return res;
 }
@@ -10695,34 +10724,24 @@ static Val s0_apply_macro(VM *vm, MacroEntry *m, Val args, Val mid) {
     uint32_t m_sym = m->sym_id;
     uint16_t nfix = m->nfix;
     bool has_rest = m->has_rest;
-
     size_t rsave = vm->root_top;
     root_push(vm, args);
     root_push(vm, mid);
-
     uint32_t nargs = 0;
     Val cur = args;
     while (is_pair(cur)) { nargs++; cur = as_pair(cur)->cdr; }
-    if (!is_nil(cur)) {
-        vm_errorf(vm, "Malformed call to macro %s", vm->syms[m_sym].name);
-    }
+    if (!is_nil(cur)) vm_errorf(vm, "Malformed call to macro %s", vm->syms[m_sym].name);
     if (!has_rest) {
-        if (nargs != nfix) {
-            vm_errorf(vm, "Macro %s expects %u arg(s), got %u", vm->syms[m_sym].name, nfix, nargs);
-        }
+        if (nargs != nfix) vm_errorf(vm, "Macro %s expects %u arg(s), got %u", vm->syms[m_sym].name, nfix, nargs);
     } else if (nargs < nfix) {
         vm_errorf(vm, "Macro %s expects at least %u arg(s), got %u", vm->syms[m_sym].name, nfix, nargs);
     }
-
     uint32_t arity = (uint32_t)nfix + (has_rest ? 1u : 0u) + 1u;
     size_t arg_base = vm->root_top;
     cur = args;
-    for (uint16_t i = 0; i < nfix; i++, cur = as_pair(cur)->cdr) {
-        root_push(vm, as_pair(cur)->car);
-    }
+    for (uint16_t i = 0; i < nfix; i++, cur = as_pair(cur)->cdr) root_push(vm, as_pair(cur)->car);
     if (has_rest) root_push(vm, cur);
     root_push(vm, mid);
-
     Val res = unwrap_mv(vm_call(vm, clo, vm->roots + arg_base, arity));
     vm->root_top = rsave;
     /* An expansion is code: a shared (DAG) result would blow up every later walker exponentially.
@@ -10738,7 +10757,6 @@ static void s0_pat_lex(VM *vm, Val pat) {
     Val sbuf[64];
     Val *stk = sbuf;
     size_t top = 0, cap = 64;
-
     #define PPUSH(v_in) do { \
         if (top == cap) { \
             size_t nc = cap * 2u; \
@@ -10749,25 +10767,17 @@ static void s0_pat_lex(VM *vm, Val pat) {
         } \
         stk[top++] = (v_in); \
     } while (0)
-
     PPUSH(pat);
     while (top > 0) {
         Val p = stk[--top];
         if (is_sym(p)) {
             uint32_t sid = sym_id(p);
-            if (sid != ss->sym_underscore && sid != ss->sym_else && sid != ss->t) {
-                s0_lex_push(vm, sid);
-            }
+            if (sid != ss->sym_underscore && sid != ss->sym_else && sid != ss->t) s0_lex_push(vm, sid);
         } else if (is_pair(p)) {
             Val hd = as_pair(p)->car;
-            if (is_sym(hd) && (sym_id(hd) == ss->quote || sym_id(hd) == ss->sym_xa_vec_lit)) {
-                continue;
-            }
+            if (is_sym(hd) && (sym_id(hd) == ss->quote || sym_id(hd) == ss->sym_xa_vec_lit)) continue;
             Val cur = as_pair(p)->cdr;
-            while (is_pair(cur)) {
-                PPUSH(as_pair(cur)->car);
-                cur = as_pair(cur)->cdr;
-            }
+            while (is_pair(cur)) { PPUSH(as_pair(cur)->car); cur = as_pair(cur)->cdr; }
             if (!is_nil(cur)) PPUSH(cur);
         } else if (is_obj_kind(p, OBJ_VEC)) {
             ObjVec *ov = (ObjVec *)as_obj(p);
@@ -10791,13 +10801,9 @@ static Val s0_expand_list_items(VM *vm, Val list, bool is_qq, int qq_depth) {
         root_push(vm, ne);
     }
     Val tail = VAL_NIL;
-    if (!is_nil(cur)) {
-        tail = is_qq ? s0_expand_qq(vm, cur, qq_depth) : cur;
-    }
+    if (!is_nil(cur)) tail = is_qq ? s0_expand_qq(vm, cur, qq_depth) : cur;
     Val res = tail;
-    for (size_t k = vm->root_top; k > start; k--) {
-        res = alloc_pair(vm, vm->roots[k - 1], res);
-    }
+    for (size_t k = vm->root_top; k > start; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
     vm->root_top = rsave;
     return res;
 }
@@ -10812,10 +10818,7 @@ static Val s0_expand_match_cls(VM *vm, Val cls, bool is_recv) {
         Val cl = as_pair(cur)->car;
         cur = as_pair(cur)->cdr;
         vm->roots[rsave] = cur;
-        if (!is_pair(cl) || !is_pair(as_pair(cl)->cdr)) {
-            root_push(vm, cl);
-            continue;
-        }
+        if (!is_pair(cl) || !is_pair(as_pair(cl)->cdr)) { root_push(vm, cl); continue; }
         size_t cl_rsave = vm->root_top;
         root_push(vm, cl);
         Val pat = as_pair(cl)->car;
@@ -10846,9 +10849,7 @@ static Val s0_expand_match_cls(VM *vm, Val cls, bool is_recv) {
         root_push(vm, ncl);
     }
     Val res = cur;
-    for (size_t k = vm->root_top; k > out_start; k--) {
-        res = alloc_pair(vm, vm->roots[k - 1], res);
-    }
+    for (size_t k = vm->root_top; k > out_start; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
     vm->root_top = rsave;
     return res;
 }
@@ -10856,9 +10857,7 @@ static Val s0_expand_match_cls(VM *vm, Val cls, bool is_recv) {
 static Val s0_expand_qq_inner(VM *vm, Val form, int depth);
 
 static Val s0_expand_qq(VM *vm, Val form, int depth) {
-    if (++vm->expand_depth > S0_MAX_DEPTH) {
-        vm_errorf(vm, "AST nesting depth limit exceeded");
-    }
+    if (++vm->expand_depth > S0_MAX_DEPTH) vm_errorf(vm, "AST nesting depth limit exceeded");
     Val r = s0_expand_qq_inner(vm, form, depth);
     vm->expand_depth--;
     return r;
@@ -10868,7 +10867,6 @@ static Val s0_expand_qq_inner(VM *vm, Val form, int depth) {
     SpecialSyms *ss = &vm->sp_syms;
     size_t rsave = vm->root_top;
     root_push(vm, form);
-
     if (is_obj_kind(form, OBJ_VEC)) {
         ObjVec *ov = (ObjVec *)as_obj(form);
         size_t len = ov->len;
@@ -10884,11 +10882,7 @@ static Val s0_expand_qq_inner(VM *vm, Val form, int depth) {
         vm->root_top = rsave;
         return nv;
     }
-    if (!is_pair(form)) {
-        vm->root_top = rsave;
-        return form;
-    }
-
+    if (!is_pair(form)) { vm->root_top = rsave; return form; }
     Val hd = as_pair(form)->car;
     Val tl = as_pair(form)->cdr;
     if (is_sym(hd)) {
@@ -10914,7 +10908,6 @@ static Val s0_expand_qq_inner(VM *vm, Val form, int depth) {
             return res;
         }
     }
-
     /* Iterative spine expansion (handles dotted tails & special tails cleanly) */
     size_t start = vm->root_top;
     Val cur = form;
@@ -10940,9 +10933,7 @@ static Val s0_expand_qq_inner(VM *vm, Val form, int depth) {
     }
     Val tail = is_nil(cur) ? VAL_NIL : s0_expand_qq(vm, cur, depth);
     Val res = tail;
-    for (size_t k = vm->root_top; k > start; k--) {
-        res = alloc_pair(vm, vm->roots[k - 1], res);
-    }
+    for (size_t k = vm->root_top; k > start; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
     vm->root_top = rsave;
     return res;
 }
@@ -10950,9 +10941,7 @@ static Val s0_expand_qq_inner(VM *vm, Val form, int depth) {
 static Val s0_expand_expr_inner(VM *vm, Val expr, int step);
 
 static Val s0_expand_expr(VM *vm, Val expr, int step) {
-    if (++vm->expand_depth > S0_MAX_DEPTH) {
-        vm_errorf(vm, "AST nesting depth limit exceeded");
-    }
+    if (++vm->expand_depth > S0_MAX_DEPTH) vm_errorf(vm, "AST nesting depth limit exceeded");
     Val r = s0_expand_expr_inner(vm, expr, step);
     vm->expand_depth--;
     return r;
@@ -10962,21 +10951,13 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
     SpecialSyms *ss = &vm->sp_syms;
     size_t rsave = vm->root_top;
     root_push(vm, expr);
-
     for (;;) {
-        if (!is_pair(expr)) {
-            vm->root_top = rsave;
-            return expr;
-        }
+        if (!is_pair(expr)) { vm->root_top = rsave; return expr; }
         Val hd = as_pair(expr)->car;
         Val args = as_pair(expr)->cdr;
-
         if (is_sym(hd)) {
             uint32_t hid = sym_id(hd);
-            if (hid == ss->quote || hid == ss->sym_xa_vec_lit) {
-                vm->root_top = rsave;
-                return expr;
-            }
+            if (hid == ss->quote || hid == ss->sym_xa_vec_lit) { vm->root_top = rsave; return expr; }
             if (hid == ss->sym_quasiquote && is_pair(args) && is_nil(as_pair(args)->cdr)) {
                 Val inner = s0_expand_qq(vm, as_pair(args)->car, 0);
                 Val res = alloc_pair(vm, hd, alloc_pair(vm, inner, VAL_NIL));
@@ -10986,9 +10967,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
             if (!s0_lex_has(vm, hid)) {
                 MacroEntry *m = s0_find_macro(vm, hid);
                 if (m) {
-                    if (step >= 256) {
-                        vm_errorf(vm, "Macro expansion depth limit exceeded in %s", vm->syms[hid].name);
-                    }
+                    if (step >= 256) vm_errorf(vm, "Macro expansion depth limit exceeded in %s", vm->syms[hid].name);
                     Val mid = vm->macro_mid;
                     vm->macro_mid = int_add(vm, mid, make_fix(1));
                     expr = s0_apply_macro(vm, m, args, mid);
@@ -10997,7 +10976,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     continue;
                 }
             }
-
             if ((hid == ss->sym_let || hid == ss->sym_let_star || hid == ss->sym_par_let) && is_pair(args)) {
                 bool is_star = (hid == ss->sym_let_star);
                 Val bnds = as_pair(args)->car;
@@ -11032,12 +11010,9 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     cur = as_pair(cur)->cdr;
                 }
                 Val nbnds = cur;
-                for (size_t k = vm->root_top; k > bnds_start; k--) {
-                    nbnds = alloc_pair(vm, vm->roots[k - 1], nbnds);
-                }
+                for (size_t k = vm->root_top; k > bnds_start; k--) nbnds = alloc_pair(vm, vm->roots[k - 1], nbnds);
                 vm->root_top = bnds_start;
                 root_push(vm, nbnds);
-
                 if (!is_star) {
                     cur = bnds;
                     while (is_pair(cur)) {
@@ -11059,7 +11034,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 vm->root_top = rsave;
                 return res;
             }
-
             if ((hid == ss->sym_bind || hid == ss->sym_mv_let) &&
                 is_pair(args) && is_pair(as_pair(args)->cdr)) {
                 Val vars = as_pair(args)->car;
@@ -11078,7 +11052,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_lambda && is_pair(args)) {
                 Val plist = as_pair(args)->car;
                 Val rest = as_pair(args)->cdr;
@@ -11111,7 +11084,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_cond) {
                 size_t start = vm->root_top;
                 Val cur = args;
@@ -11122,14 +11094,11 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     cur = as_pair(cur)->cdr;
                 }
                 Val ncls = cur;
-                for (size_t k = vm->root_top; k > start; k--) {
-                    ncls = alloc_pair(vm, vm->roots[k - 1], ncls);
-                }
+                for (size_t k = vm->root_top; k > start; k--) ncls = alloc_pair(vm, vm->roots[k - 1], ncls);
                 Val res = alloc_pair(vm, hd, ncls);
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_case && is_pair(args)) {
                 Val scr = s0_expand_expr(vm, as_pair(args)->car, 0);
                 root_push(vm, scr);
@@ -11148,20 +11117,14 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     cur = as_pair(cur)->cdr;
                 }
                 Val ncls = cur;
-                for (size_t k = vm->root_top; k > start; k--) {
-                    ncls = alloc_pair(vm, vm->roots[k - 1], ncls);
-                }
+                for (size_t k = vm->root_top; k > start; k--) ncls = alloc_pair(vm, vm->roots[k - 1], ncls);
                 Val res = alloc_pair(vm, hd, alloc_pair(vm, scr, ncls));
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_match && is_pair(args) &&
                 !s0_lex_has(vm, hid) && vm->globals[hid] == VAL_UNDEF) {
-                if (s0_match_find_t18a(vm, args, false)) {
-                    vm->root_top = rsave;
-                    return expr;
-                }
+                if (s0_match_find_t18a(vm, args, false)) { vm->root_top = rsave; return expr; }
                 Val scr = s0_expand_expr(vm, as_pair(args)->car, 0);
                 root_push(vm, scr);
                 Val ncls = s0_expand_match_cls(vm, as_pair(args)->cdr, false);
@@ -11169,24 +11132,15 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_recv_match &&
                 !s0_lex_has(vm, hid) && vm->globals[hid] == VAL_UNDEF) {
-                if (s0_match_find_t18a(vm, args, true)) {
-                    vm->root_top = rsave;
-                    return expr;
-                }
+                if (s0_match_find_t18a(vm, args, true)) { vm->root_top = rsave; return expr; }
                 Val ncls = s0_expand_match_cls(vm, args, true);
                 Val res = alloc_pair(vm, hd, ncls);
                 vm->root_top = rsave;
                 return res;
             }
-
-            if (s0_is_t18a_reserved_form(vm, hid)) {
-                vm->root_top = rsave;
-                return expr;
-            }
-
+            if (s0_is_t18a_reserved_form(vm, hid)) { vm->root_top = rsave; return expr; }
             if (hid == ss->sym_thread_last && is_pair(args)) {
                 Val first = s0_expand_expr(vm, as_pair(args)->car, 0);
                 root_push(vm, first);
@@ -11207,14 +11161,11 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     cur = as_pair(cur)->cdr;
                 }
                 Val nsteps = cur;
-                for (size_t k = vm->root_top; k > start; k--) {
-                    nsteps = alloc_pair(vm, vm->roots[k - 1], nsteps);
-                }
+                for (size_t k = vm->root_top; k > start; k--) nsteps = alloc_pair(vm, vm->roots[k - 1], nsteps);
                 Val res = alloc_pair(vm, hd, alloc_pair(vm, first, nsteps));
                 vm->root_top = rsave;
                 return res;
             }
-
             if (hid == ss->sym_def || hid == ss->sym_defun ||
                 hid == ss->sym_def_local || hid == ss->sym_defun_local) {
                 if (is_pair(args) && is_pair(as_pair(args)->cdr) &&
@@ -11222,7 +11173,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     Val fn_name = as_pair(args)->car;
                     Val ps = as_pair(as_pair(args)->cdr)->car;
                     Val rest = as_pair(as_pair(args)->cdr)->cdr;
-
                     size_t lex_save = vm->expand_lex_top;
                     Val pc = ps;
                     while (is_pair(pc)) {
@@ -11231,7 +11181,6 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                         if (is_sym(s) && sym_id(s) != ss->sym_rest) s0_lex_push(vm, sym_id(s));
                         pc = as_pair(pc)->cdr;
                     }
-
                     /* Preserve optional (-> T) and (!eff) header items unexpanded */
                     size_t hdr_start = vm->root_top;
                     root_push(vm, hd);
@@ -11246,24 +11195,18 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     }
                     if (is_pair(rest) && is_pair(as_pair(rest)->cdr)) {
                         Val c0 = as_pair(rest)->car;
-                        if (s0_is_eff_clause(vm, c0)) {
-                            root_push(vm, c0);
-                            rest = as_pair(rest)->cdr;
-                        }
+                        if (s0_is_eff_clause(vm, c0)) { root_push(vm, c0); rest = as_pair(rest)->cdr; }
                     }
                     size_t hdr_end = vm->root_top;
                     Val nbody = s0_expand_list_items(vm, rest, false, 0);
                     vm->expand_lex_top = lex_save;
                     Val res = nbody;
-                    for (size_t k = hdr_end; k > hdr_start; k--) {
-                        res = alloc_pair(vm, vm->roots[k - 1], res);
-                    }
+                    for (size_t k = hdr_end; k > hdr_start; k--) res = alloc_pair(vm, vm->roots[k - 1], res);
                     vm->root_top = rsave;
                     return res;
                 }
             }
         }
-
         Val res = s0_expand_list_items(vm, expr, false, 0);
         vm->root_top = rsave;
         return res;
@@ -11306,7 +11249,6 @@ static Val s0_register_defmacro(VM *vm, Val form) {
     SpecialSyms *ss = &vm->sp_syms;
     size_t rsave = vm->root_top;
     root_push(vm, form);
-
     Val r1 = is_pair(form) ? as_pair(form)->cdr : VAL_NIL;
     Val r2 = is_pair(r1) ? as_pair(r1)->cdr : VAL_NIL;
     Val raw_body = is_pair(r2) ? as_pair(r2)->cdr : VAL_NIL;
@@ -11315,17 +11257,13 @@ static Val s0_register_defmacro(VM *vm, Val form) {
     }
     uint32_t m_sym = sym_id(as_pair(r1)->car);
     const char *mname = vm->syms[m_sym].name;
-    if (s0_is_reserved_macro_name(vm, m_sym)) {
-        vm_errorf(vm, "Cannot define macro with reserved name %s", mname);
-    }
+    if (s0_is_reserved_macro_name(vm, m_sym)) vm_errorf(vm, "Cannot define macro with reserved name %s", mname);
     Val ps = as_pair(r2)->car;
-
     /* Validate proper raw_body list */
     Val bc = raw_body;
     uint32_t nbody = 0;
     while (is_pair(bc)) { nbody++; bc = as_pair(bc)->cdr; }
     if (!is_nil(bc)) vm_errorf(vm, "Malformed defmacro body in %s", mname);
-
     uint32_t params[256];
     uint16_t nfix = 0;
     bool has_rest = false;
@@ -11346,9 +11284,7 @@ static Val s0_register_defmacro(VM *vm, Val form) {
             rest_sym = rid;
             break;
         }
-        if (!is_pair(cur) || !is_sym(as_pair(cur)->car)) {
-            vm_errorf(vm, "Invalid defmacro parameter in %s", mname);
-        }
+        if (!is_pair(cur) || !is_sym(as_pair(cur)->car)) vm_errorf(vm, "Invalid defmacro parameter in %s", mname);
         uint32_t pid = sym_id(as_pair(cur)->car);
         if (pid == ss->sym_rest) {
             Val rrem = as_pair(cur)->cdr;
@@ -11372,15 +11308,12 @@ static Val s0_register_defmacro(VM *vm, Val form) {
             vm_errorf(vm, "Invalid defmacro parameter %s in %s", vm->syms[pid].name, mname);
         }
         for (uint16_t i = 0; i < nfix; i++) {
-            if (params[i] == pid) {
-                vm_errorf(vm, "Duplicate defmacro parameter %s in %s", vm->syms[pid].name, mname);
-            }
+            if (params[i] == pid) vm_errorf(vm, "Duplicate defmacro parameter %s in %s", vm->syms[pid].name, mname);
         }
         if (nfix >= 254u) vm_errorf(vm, "Too many parameters in defmacro %s", mname);
         params[nfix++] = pid;
         cur = as_pair(cur)->cdr;
     }
-
     Val body0 = (nbody == 1u) ? as_pair(raw_body)->car : alloc_pair(vm, make_sym(ss->sym_progn), raw_body);
     if (vm->nmacros > 0) {
         size_t lex_save = vm->expand_lex_top;
@@ -11391,11 +11324,9 @@ static Val s0_register_defmacro(VM *vm, Val form) {
     }
     Val body1 = s0_rw_gs(vm, body0, false, 0);
     root_push(vm, body1);
-
     uint16_t arity = nfix;
     if (has_rest) params[arity++] = rest_sym;
     params[arity++] = ss->sym_xam_mid;
-
     Val body_list = alloc_pair(vm, body1, VAL_NIL);
     root_push(vm, body_list);
     Proto *sub = compile_top_fn_proto(vm, vm->syms[m_sym].name, vm->syms[m_sym].len, params, arity, body_list);
@@ -11403,7 +11334,6 @@ static Val s0_register_defmacro(VM *vm, Val form) {
     clo->proto = sub;
     clo->nupvals = 0;
     Val clo_v = make_obj_val(clo);
-
     MacroEntry *existing = s0_find_macro(vm, m_sym);
     if (existing) {
         existing->clo = clo_v;
@@ -11417,7 +11347,6 @@ static Val s0_register_defmacro(VM *vm, Val form) {
         vm->macros[vm->nmacros++] = (MacroEntry){ m_sym, clo_v, nfix, has_rest };
     }
     gc_dirty_root(vm, clo_v);
-
     vm->root_top = rsave;
     return make_sym(m_sym);
 }
@@ -11441,7 +11370,6 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
         Val form = as_pair(todo)->car;
         todo = as_pair(todo)->cdr;
         vm->roots[todo_slot] = todo;
-
         if (is_pair(form) && is_sym(as_pair(form)->car)) {
             uint32_t fhid = sym_id(as_pair(form)->car);
             if (s0_sym_is_newtype(vm, fhid)) {
@@ -11467,21 +11395,11 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
             }
             if (fhid == ss->sym_progn) {
                 Val sc = as_pair(form)->cdr;
-                if (is_nil(sc)) {
-                    last = VAL_NIL; vm->roots[last_slot] = last; continue;
-                }
+                if (is_nil(sc)) { last = VAL_NIL; vm->roots[last_slot] = last; continue; }
                 size_t sub_start = vm->root_top;
-                while (is_pair(sc)) {
-                    root_push(vm, as_pair(sc)->car);
-                    sc = as_pair(sc)->cdr;
-                }
-                if (!is_nil(sc)) {
-                    vm->root_top = sub_start;
-                    vm_errorf(vm, "Malformed top-level progn");
-                }
-                for (size_t k = vm->root_top; k > sub_start; k--) {
-                    todo = alloc_pair(vm, vm->roots[k - 1], todo);
-                }
+                while (is_pair(sc)) { root_push(vm, as_pair(sc)->car); sc = as_pair(sc)->cdr; }
+                if (!is_nil(sc)) { vm->root_top = sub_start; vm_errorf(vm, "Malformed top-level progn"); }
+                for (size_t k = vm->root_top; k > sub_start; k--) todo = alloc_pair(vm, vm->roots[k - 1], todo);
                 vm->root_top = sub_start;
                 vm->roots[todo_slot] = todo;
                 continue;
@@ -11514,7 +11432,6 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
                 continue;
             }
         }
-
         bool s0stub = s0_stage0_stub_p(vm, form); /* decided before expansion/eval: a macro-made `form` is unrooted there */
         Val exp = (vm->nmacros > 0) ? s0_expand_expr(vm, form, 0) : form;
         last = vm_eval_top(vm, exp);
@@ -11545,7 +11462,6 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
     size_t tot_b = (size_t)tot_i64;
     uint8_t *buf = xcalloc(1, tot_b ? tot_b : 1);
     size_t pos = 0;
-
     Val cur = as_pair(packed)->cdr;
     while (is_pair(cur)) {
         Val ch = as_pair(cur)->car;
@@ -11565,10 +11481,7 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
             }
             if (iv < 0) {
                 uint64_t z = (uint64_t)(-(iv + 1)) + 1ULL;
-                if (z > tot_b - pos) {
-                    free(buf);
-                    vm_errorf(vm, "Packed ELF zero run overflows declared size");
-                }
+                if (z > tot_b - pos) { free(buf); vm_errorf(vm, "Packed ELF zero run overflows declared size"); }
                 pos += (size_t)z; /* buf is already zero-initialized */
             } else {
                 uint64_t u = (uint64_t)iv;
@@ -11577,9 +11490,7 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
                     free(buf);
                     vm_errorf(vm, "Packed ELF invalid packed-byte count %" PRIu64, cnt);
                 }
-                for (uint64_t b = 0; b < cnt; b++) {
-                    buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
-                }
+                for (uint64_t b = 0; b < cnt; b++) buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
             }
         } else if (is_obj_kind(ch, OBJ_VEC)) {
             ObjVec *ov = (ObjVec *)as_obj(ch);
@@ -11594,58 +11505,40 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
                 free(buf);
                 vm_errorf(vm, "Packed ELF invalid i64-vec chunk length");
             }
-            size_t ri = 0;
-            for (size_t pi = 0; pi < pv->len; pi++) {
-                int64_t iv;
-                Val ev = pv->elems[pi];
-                if (ri < rv->len) {
-                    int64_t ridx;
-                    if (!val_to_i64_exact(rv->elems[ri], &ridx)) {
-                        free(buf);
-                        vm_errorf(vm, "Packed ELF reloc index out of range");
+            I64VCur cp, cr; i64v_cur_init(&cp, pv); i64v_cur_init(&cr, rv);
+            const Val *pp = NULL, *rp = NULL; size_t pn = 0, rn = 0, rk = 0, pi = 0, ri = 0;
+            while ((pp = i64v_cur_next(&cp, &pn)) != NULL) {
+                for (size_t pk = 0; pk < pn; pk++, pi++) {
+                    int64_t iv; Val ev = pp[pk];
+                    if (ri < rv->len) {
+                        if (rk == rn) { rp = i64v_cur_next(&cr, &rn); rk = 0; }
+                        int64_t ridx;
+                        if (!val_to_i64_exact(rp[rk], &ridx)) { free(buf); vm_errorf(vm, "Packed ELF reloc index out of range"); }
+                        if (ridx == (int64_t)pi) {
+                            rk++; if (rk == rn) { rp = i64v_cur_next(&cr, &rn); rk = 0; }
+                            ev = rp[rk++]; ri += 2;
+                        }
                     }
-                    if (ridx == (int64_t)pi) {
-                        ev = rv->elems[ri + 1];
-                        ri += 2;
-                    }
-                }
-                if (!val_to_i64_exact(ev, &iv)) {
-                    free(buf);
-                    vm_errorf(vm, "Packed ELF vector integer out of int64 range");
-                }
-                if (iv < 0) {
-                    uint64_t z = (uint64_t)(-(iv + 1)) + 1ULL;
-                    if (z > tot_b - pos) {
-                        free(buf);
-                        vm_errorf(vm, "Packed ELF zero run overflows declared size");
-                    }
-                    pos += (size_t)z;
-                } else {
-                    uint64_t u = (uint64_t)iv;
-                    uint64_t cnt = u >> 56;
-                    if (cnt > 7 || cnt > tot_b - pos) {
-                        free(buf);
-                        vm_errorf(vm, "Packed ELF invalid vector packed-byte count %" PRIu64, cnt);
-                    }
-                    for (uint64_t b = 0; b < cnt; b++) {
-                        buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
+                    if (!val_to_i64_exact(ev, &iv)) { free(buf); vm_errorf(vm, "Packed ELF vector integer out of int64 range"); }
+                    if (iv < 0) {
+                        uint64_t z = (uint64_t)(-(iv + 1)) + 1ULL;
+                        if (z > tot_b - pos) { free(buf); vm_errorf(vm, "Packed ELF zero run overflows declared size"); }
+                        pos += (size_t)z;
+                    } else {
+                        uint64_t u = (uint64_t)iv, cnt = u >> 56;
+                        if (cnt > 7 || cnt > tot_b - pos) { free(buf); vm_errorf(vm, "Packed ELF invalid vector packed-byte count %" PRIu64, cnt); }
+                        for (uint64_t b = 0; b < cnt; b++) buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
                     }
                 }
             }
-            if (ri != rv->len) {
-                free(buf);
-                vm_errorf(vm, "Packed ELF unconsumed chunk relocations");
-            }
+            if (ri != rv->len) { free(buf); vm_errorf(vm, "Packed ELF unconsumed chunk relocations"); }
         } else {
             free(buf);
             vm_errorf(vm, "Packed ELF unexpected chunk type");
         }
         cur = as_pair(cur)->cdr;
     }
-    if (!is_nil(cur)) {
-        free(buf);
-        vm_errorf(vm, "Packed ELF chunks list is improper");
-    }
+    if (!is_nil(cur)) { free(buf); vm_errorf(vm, "Packed ELF chunks list is improper"); }
     if (pos != tot_b) {
         free(buf);
         vm_errorf(vm, "Packed ELF length mismatch: produced %zu, expected %zu", pos, tot_b);
@@ -11750,7 +11643,6 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
         entry_name = "xa-compile-air-m4b-elf-packed";
     }
     double t0 = now_sec();
-
     /* Validate the output location and create the staging dir BEFORE the heavy work. */
     char parent_dir[PATH_MAX];
     if (ensure_parent_dir(out_bin, parent_dir, sizeof(parent_dir)) != 0) return 1;
@@ -11788,7 +11680,6 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
     const char *stage1 = g_stage_p1, *stage2 = g_stage_p2, *stage3 = g_stage_p3;
     int rc = 1;
     uint8_t *s1_bytes = NULL;
-
     VM vm;
     vm_init(&vm, gc_stress);
     vm.pmap_jobs = pmap_jobs;
@@ -11953,7 +11844,7 @@ static bool s0_st_sexp(bool gc_stress, const char *tag, const char *src, size_t 
    fork()-parallel pmap/pmap-vec (parity vs jobs=1, error ordering, serial fallback, nested pmap),
    nested xa-try, and OP_CALL vs OP_CALL_MV multi-value unwrapping. */
 static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress) {
-    bool ok = true;
+    volatile bool ok = true;
     /* 1. Direct C codec round-trip across every Val wire tag + DAG S0V_REF + GC inside s0_deser_val. */
     {
         VM a, b;
@@ -12074,6 +11965,13 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
         Val w1 = alloc_pair(&b, wb, dnv); root_push(&b, w1); Val w2 = alloc_pair(&b, nv, wb); root_push(&b, w2);
         Val ks[64];
         for (int k = 0; k < 64; k++) { Val ip = alloc_pair(&b, make_fix(k), dnv2); root_push(&b, ip); ks[k] = alloc_pair(&b, sm, ip); b.roots[b.root_top - 1u] = ks[k]; }
+        Val dm2 = map_put_val(&b, (ObjMap *)as_obj(dm), make_fix(31), nv); root_push(&b, dm2);
+        Val dnv3 = nv;
+        for (int i = 0; i < 70; i++) { root_push(&b, dnv3); dnv3 = alloc_pair(&b, make_fix(i + 200), dnv3); b.root_top--; }
+        root_push(&b, dnv3);
+        Val wb2 = alloc_pair(&b, make_fix(1), dm2); root_push(&b, wb2);
+        Val w2d = alloc_pair(&b, wb2, dnv3); root_push(&b, w2d);
+        Val w2q = alloc_pair(&b, make_fix(0), wb2); root_push(&b, w2q);
         S0ParentCtx pc; memset(&pc, 0, sizeof(pc)); pc.nan_major_gc = b.major_gc_count;
         ValMemo nm = { NULL, NULL, 0, 0 }, nm2 = { NULL, NULL, 0, 0 }; Val mv = 0;
         if (!s0_val_has_nan_memo(&b, sh1, &nm, &pc) || !s0_val_has_nan_memo(&b, sh2, &nm, &pc) || vmemo_get(&pc.pf_nan_memo, sm, &mv)) ok = false;
@@ -12081,6 +11979,8 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
             !vmemo_get(&nm, wb, &mv) || mv != 3u || vmemo_get(&pc.pf_nan_memo, dm, &mv)) ok = false;
         if (s0_val_has_nan_memo(&b, wb, &nm, &pc) || !vmemo_get(&nm, wb, &mv) || mv != 1u ||
             !vmemo_get(&pc.pf_nan_memo, dm, &mv) || mv != 1u) ok = false;
+        if (!s0_val_has_nan_memo(&b, w2d, &nm, &pc) || !vmemo_get(&nm, wb2, &mv) || mv != 3u ||
+            !s0_val_has_nan_memo(&b, w2q, &nm, &pc)) ok = false;
         if (!s0_val_has_nan_memo(&b, ks[0], &nm, &pc) || !vmemo_get(&pc.pf_nan_memo, sm, &mv) || mv != 1u ||
             !vmemo_get(&pc.pf_nan_memo, tr, &mv) || mv != 1u) ok = false;
         size_t pf0 = pc.pf_nan_memo.n, nm0 = nm.n;
@@ -12088,6 +11988,92 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
         if (pc.pf_nan_memo.n != pf0 || nm.n != nm0 + 63u * 2u || s0_val_has_nan_memo(&b, tr, &nm2, &pc) || pc.pf_nan_memo.n != pf0) ok = false;
         free(nm.keys); free(nm.vals); free(nm2.keys); free(nm2.vals); s0_pctx_free(&pc); b.root_top = rs;
         free(sb.data); free(sb2.data);
+        /* Verify vm_clone_val & binary codec preserve OBJ_VTREE sharing, lockstep i64v_cmp works on late edits,
+           make_i64vec_fill charges max(logical, phys), and i64-vec-from-list checks budget before growing roots. */
+        {
+            Val bi = int_from_u64(&a, UINT64_C(1) << 62); bi = int_add(&a, bi, bi);
+            Val v1 = make_i64vec_fill(&a, 65536u, bi); root_push(&a, v1);
+            Val v2 = i64v_set_val(&a, v1, 32768u, make_fix(99)); root_push(&a, v2);
+            Val v3 = i64v_set_val(&a, v1, 65535u, make_fix(7)); root_push(&a, v3);
+            if (i64v_cmp((ObjI64Vec *)as_obj(v1), (ObjI64Vec *)as_obj(v1)) != 0 ||
+                i64v_cmp((ObjI64Vec *)as_obj(v1), (ObjI64Vec *)as_obj(v3)) <= 0 ||
+                i64v_cmp((ObjI64Vec *)as_obj(v3), (ObjI64Vec *)as_obj(v1)) >= 0) ok = false;
+            Val pr = alloc_pair(&a, v1, v2); root_push(&a, pr);
+            b.mem_limit = (1u << 30); size_t yb0 = b.total_alloc_bytes; Val cloned = VAL_NIL; char cerr[64];
+            if (!vm_clone_val(&b, &a, pr, &cloned, cerr, sizeof(cerr)) || b.total_alloc_bytes == yb0 || b.total_alloc_bytes - yb0 >= 16384u ||
+                !is_pair(cloned) || !is_obj_kind(as_pair(cloned)->car, OBJ_I64VEC) ||
+                !is_obj_kind(as_pair(cloned)->cdr, OBJ_I64VEC) ||
+                i64v_get((ObjI64Vec *)as_obj(as_pair(cloned)->cdr), 32768u) != make_fix(99)) ok = false;
+            root_push(&b, cloned);
+            S0SerBuf sbv = { NULL, 0, 0 }; Val dpr = VAL_NIL; size_t yb1 = b.total_alloc_bytes;
+            if (!s0_ser_val(&a, pr, a.nsyms, NULL, &sbv) || sbv.len >= 4096u ||
+                !s0_deser_val(&b, sbv.data, sbv.len, NULL, &dpr) || b.total_alloc_bytes == yb1 || b.total_alloc_bytes - yb1 >= 16384u ||
+                !is_pair(dpr) || i64v_cmp((ObjI64Vec *)as_obj(as_pair(dpr)->car), (ObjI64Vec *)as_obj(as_pair(cloned)->car)) != 0 ||
+                i64v_cmp((ObjI64Vec *)as_obj(as_pair(dpr)->cdr), (ObjI64Vec *)as_obj(as_pair(cloned)->cdr)) != 0) ok = false;
+            root_push(&b, dpr);
+            /* Reject bare S0V_VTREE and malformed S0V_I64VEC_TRIE frames. */
+            uint8_t bad_vt[] = { S0V_FIX, 1, 0, 0, 0, 0, 0, 0, 0, S0V_VTREE, 0, 1 };
+            uint8_t bad_tr[] = { S0V_FIX, 1, 0, 0, 0, 0, 0, 0, 0, S0V_VTREE, 0, 1, S0V_I64VEC_TRIE, 33, 0, 0, 0, 5 };
+            Val ign = VAL_NIL;
+            if (s0_deser_val(&b, bad_vt, sizeof(bad_vt), NULL, &ign) || s0_deser_val(&b, bad_tr, sizeof(bad_tr), NULL, &ign)) ok = false;
+            /* Also verify S0V_PARENT_VTREE & S0V_PARENT (object + pair slot) reject post-fork & reused slots. */
+            Val pre_p = alloc_pair(&b, make_fix(11), make_fix(22)); root_push(&b, pre_p);
+            Val dead_p = alloc_pair(&b, make_fix(33), make_fix(44)); size_t dead_slot = b.root_top; root_push(&b, dead_p);
+            Val dead_vt = vtree_fill(&b, 32u, make_fix(8)); size_t dead_vslot = b.root_top; root_push(&b, dead_vt);
+            gc_collect(&b, true);
+            S0ParentCtx pcv; memset(&pcv, 0, sizeof(pcv));
+            s0_pctx_ensure_objs(&b, &pcv);
+            Val post_vt = vtree_fill(&b, 32u, make_fix(6)); root_push(&b, post_vt);
+            Val post_st = make_str(&b, "post-fork"); root_push(&b, post_st);
+            Val post_p = alloc_pair(&b, make_fix(55), make_fix(66)); root_push(&b, post_p);
+            Val pre_lf = ((ObjVTree *)as_obj(((ObjVTree *)as_obj(((ObjVTree *)as_obj(((ObjI64Vec *)as_obj(as_pair(dpr)->car))->root))->slots[0]))->slots[0]))->slots[0];
+            uint8_t pf_tr[30] = { S0V_PARENT_VTREE, 0,0,0,0,0,0,0,0, S0V_FIX, 7,0,0,0,0,0,0,0, S0V_VTREE, 0, 1, S0V_VTREE, 5, 2, S0V_I64VEC_TRIE, 33,0,0,0, 5 };
+            uint8_t pf_st[9], pf_pr[9]; pf_st[0] = S0V_PARENT; memcpy(pf_st + 1, &post_st, 8);
+            pf_pr[0] = S0V_PARENT; memcpy(pf_pr + 1, &pre_p, 8);
+            memcpy(pf_tr + 1, &pre_lf, 8);
+            if (!s0_deser_val(&b, pf_tr, sizeof(pf_tr), &pcv, &ign) || !is_obj_kind(ign, OBJ_I64VEC) ||
+                !s0_deser_val(&b, pf_pr, sizeof(pf_pr), &pcv, &ign) || ign != pre_p) ok = false;
+            memcpy(pf_tr + 1, &post_vt, 8); memcpy(pf_pr + 1, &post_p, 8);
+            if (s0_deser_val(&b, pf_tr, sizeof(pf_tr), &pcv, &ign) || s0_deser_val(&b, pf_st, sizeof(pf_st), &pcv, &ign) ||
+                s0_deser_val(&b, pf_pr, sizeof(pf_pr), &pcv, &ign)) ok = false;
+            gc_collect(&b, false);
+            if (s0_deser_val(&b, pf_pr, sizeof(pf_pr), &pcv, &ign)) ok = false;
+            b.roots[dead_slot] = VAL_NIL; b.roots[dead_vslot] = VAL_NIL;
+            gc_collect(&b, true);
+            Val reuse_p = alloc_pair(&b, make_fix(77), make_fix(88)); b.roots[dead_slot] = reuse_p;
+            Val reuse_vt = vtree_fill(&b, 32u, make_fix(9)); b.roots[dead_vslot] = reuse_vt;
+            gc_collect(&b, true);
+            uint8_t pf_rp[9]; pf_rp[0] = S0V_PARENT; memcpy(pf_rp + 1, &reuse_p, 8);
+            if (reuse_p != dead_p || reuse_vt != dead_vt || as_obj(post_vt)->old != 1 || as_obj(post_st)->old != 1 ||
+                s0_deser_val(&b, pf_tr, sizeof(pf_tr), &pcv, &ign) || s0_deser_val(&b, pf_st, sizeof(pf_st), &pcv, &ign) ||
+                s0_deser_val(&b, pf_pr, sizeof(pf_pr), &pcv, &ign) || s0_deser_val(&b, pf_rp, sizeof(pf_rp), &pcv, &ign)) ok = false;
+            memcpy(pf_tr + 1, &reuse_vt, 8);
+            if (s0_deser_val(&b, pf_tr, sizeof(pf_tr), &pcv, &ign)) ok = false;
+            memcpy(pf_tr + 1, &pre_lf, 8); memcpy(pf_pr + 1, &pre_p, 8);
+            if (!s0_deser_val(&b, pf_tr, sizeof(pf_tr), &pcv, &ign) || !is_obj_kind(ign, OBJ_I64VEC) ||
+                !s0_deser_val(&b, pf_pr, sizeof(pf_pr), &pcv, &ign) || ign != pre_p) ok = false;
+            Val v2p = i64v_set_val(&b, as_pair(dpr)->car, 32768u, make_fix(123)); root_push(&b, v2p);
+            S0SerBuf sbv2 = { NULL, 0, 0 }; Val dv2p = VAL_NIL; size_t yb2 = b.total_alloc_bytes;
+            if (!s0_ser_val(&b, v2p, b.nsyms, &pcv, &sbv2) || sbv2.len >= 2048u ||
+                !s0_deser_val(&b, sbv2.data, sbv2.len, &pcv, &dv2p) || b.total_alloc_bytes == yb2 || b.total_alloc_bytes - yb2 >= 4096u ||
+                !is_obj_kind(dv2p, OBJ_I64VEC) || i64v_cmp((ObjI64Vec *)as_obj(v2p), (ObjI64Vec *)as_obj(dv2p)) != 0) ok = false;
+            b.mem_limit = 0; free(sbv2.data); s0_pctx_free(&pcv); b.root_top -= 9u;
+            free(sbv.data);
+            Val bigl = VAL_NIL; for (int i = 0; i < 4096; i++) bigl = alloc_pair(&a, make_fix(i), bigl);
+            size_t rcap0 = a.root_cap, ab0 = a.total_alloc_bytes;
+            a.mem_limit = a.total_alloc_bytes + 4096u;
+            TrapFrame tf; vm_trap_push(&a, &tf);
+            if (setjmp(tf.env) == 0) { call_builtin(&a, B_I64V_FROM_LIST, &bigl, 1); vm_trap_pop(&a, &tf); ok = false; }
+            else { vm_trap_pop(&a, &tf); if (a.root_cap != rcap0) ok = false; }
+            a.mem_limit = a.total_alloc_bytes + 600u;
+            vm_trap_push(&a, &tf);
+            if (setjmp(tf.env) == 0) {
+                Val mv = make_i64vec_fill(&a, 64u, make_fix(7));
+                vm_trap_pop(&a, &tf);
+                if (a.total_alloc_bytes - ab0 > 600u || i64v_get((ObjI64Vec *)as_obj(mv), 63u) != make_fix(7)) ok = false;
+            } else { vm_trap_pop(&a, &tf); ok = false; }
+            a.mem_limit = 0;
+        }
         vm_destroy(&a); vm_destroy(&b);
     }
     /* 2. Parallel pmap/pmap-vec parity (jobs=8 vs jobs=1), identity, DAG, error cancel, impure fallback, VM audits. */
@@ -12135,6 +12121,12 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
             "       (sb-mg (xa-jit-sandbox '((def f () (list (funcall map-get (map) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))\n"
             "                                                (apply map-has (list (map) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))))))\n"
             "                              \"f\" '() \"none\" 1000000 18))\n"
+            "       (iv0 (i64-vec-make 1057 3))\n"
+            "       (iv1 (i64-vec-set (i64-vec-set (i64-vec-set iv0 0 1152921504606846977) 32 77) 1024 88))\n"
+            "       (iv-fl (i64-vec-from-list (mk-range 65 nil)))\n"
+            "       (iv-par (pmap-vec (lambda (i) (let ((u (i64-vec-set iv1 (+ 1020 i) (+ 500 i)))) (list (i64-vec-ref u 0) (i64-vec-ref u -1) (i64-vec-ref iv1 (+ 1020 i)) (i64-vec-sum u) (i64-vec-ref iv-fl 64)))) #(0 1 2 3)))\n"
+            "       (iv-ord (list (equal iv0 (i64-vec-make 1057 3)) (equal iv0 iv1) (len (map iv0 1 iv1 2)) (pfold (lambda (x) x) (lambda (a b) (+ a b)) 0 iv-fl)\n"
+            "                     (eq (string-downcase (str 'abc)) (str 'abc)) (equal (string-downcase \"AbC\") \"abc\")))\n"
             "       (mv-ok (list (let ((a (mv2 7))) a) (funcall mv2 8) (apply mv2 '(9))\n"
             "                    (bind (p q) (funcall mv2 3) (list p q)) (mv-let (p q) (apply mv2 '(4)) (list p q))\n"
             "                    (if (mv2 nil) 'bad 'ok))))\n"
@@ -12142,7 +12134,7 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
             "        (eq (car (at r-id 0)) k-par) (eq (car (cadr (at r-id 1))) (cdr (cadr (at r-id 1))))\n"
             "        (eq (nth 3 (at r-id 0)) (nth 3 (at r-id 1))) (eq (nth 3 (at r-id 0)) (str 'psym-eq))\n"
             "        (eq (car (map-keys (at (at r-nan 0) 0))) (at (at r-nan 0) 1)) e-f64s e-seqa pf-fr c-hash c-fresh c-first\n"
-            "        e-ord e-can imp-r (imp-x) (funcall (at clov 3) 23) (at clov 4) cr nt1 nt2 nt3 nan-cmp sh-mv sb-mg mv-ok))\n";
+            "        e-ord e-can imp-r (imp-x) (funcall (at clov 3) 23) (at clov 4) cr nt1 nt2 nt3 nan-cmp sh-mv sb-mg iv-par iv-ord mv-ok))\n";
         VM v1, v8;
         vm_init(&v1, gc_stress); vm_init(&v8, gc_stress);
         v1.pmap_jobs = 1; v8.pmap_jobs = 8;
@@ -12155,6 +12147,7 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
             !strstr(s8, "#(1 2 3 4) 4") || !strstr(s8, "(nil nil nil nil nil nil) (2 nil) #(ok (nil nil))") ||
             !strstr(s8, "#(ok #(ok 42))") || !strstr(s8, "#(ok #(err \"inner-e\"))") ||
             !strstr(s8, "#(err \"Nested sandbox calls are not allowed\")") ||
+            !strstr(s8, "(t nil 2 2080 t t)") ||
             !strstr(s8, "(7 8 9 (3 13) (4 14) ok)")) {
             fprintf(stderr, "[stage0_vm --self-test] pmap/codec parity FAILED\n  j1=%s\n  j8=%s\n", s1, s8);
             ok = false;
@@ -12165,12 +12158,15 @@ static __attribute__((noinline)) bool s0_selftest_pmap_and_codec(bool gc_stress)
             "(def f-val (x) (values (car x)))\n"
             "(def f-qq (x) `,(car x))\n"
             "(def f-if (x) (values (if nil 0 (car x))))\n"
+            "(def f-peep (x y) (list (car x) (cdr x) (pairp x) (null x) (eq x 'k) (equal x \"s\") (fx= y 7) (vec-ref x 0) (list (car x) (cdr x))))\n"
             "(def r-ord () (len (progn (def len (x) (values 42 99)) (list 1))))\n"
             "(let ((r-ord-v (r-ord)))\n"
-            "  (def car (x) (values x 99))\n"
+            "  (def car (x) (values x 99)) (def cdr (x) (+ x 1)) (def pairp (x) 'pp) (def null (x) 'nn)\n"
+            "  (def eq (a b) 'eqr) (def equal (a b) 'eqlr) (def fx= (a b) 'fxeqr) (def vec-ref (v i) (+ v i))\n"
             "  (list r-ord-v (mv-let (a b) (f-val 1) (list a b)) (mv-let (a b) (f-qq 2) (list a b))\n"
-            "        (mv-let (a b) (f-if 3) (list a b))))\n";
-        if (!s0_st_sexp(gc_stress, "redef-mv-ord", redef_src, sizeof(redef_src) - 1u, "(1 (1 nil) (2 nil) (3 nil))")) ok = false;
+            "        (mv-let (a b) (f-if 3) (list a b)) (f-peep 10 7)))\n";
+        if (!s0_st_sexp(gc_stress, "redef-mv-ord", redef_src, sizeof(redef_src) - 1u,
+                        "(1 (1 nil) (2 nil) (3 nil) (10 11 pp nn eqr eqlr fxeqr 10 (10 11)))")) ok = false;
     }
     return ok;
 }
