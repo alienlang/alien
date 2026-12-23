@@ -39,9 +39,9 @@
   (def- max-i64 ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
 
-  ;; Returns the cached O(1) S-expression nesting depth of a PNode.
+  ;; Returns the cached O(1) S-expression nesting depth of a PNode (inline vec-len, zero rt_b_len).
   (def pnode-depth ((pn any)) -> i64
-    (if (fx> (len pn) 10) (at pn 10) 1))
+    (if (fx> (vec-len pn) 10) (vec-ref pn 10) 1))
 
   ;; Tail-recursively computes the maximum pnode-depth across a list of child PNodes.
   (def- max-pnode-depth ((items (list any)) (acc i64)) -> i64
@@ -91,22 +91,22 @@
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
     (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil (fx+ 1 (max-pnode-depth args 0)) nil nil))
 
-  ;; Converts a PNode tree into an EmitNode tree via em/mk-emit-node, enforcing depth <= 512.
+  ;; Converts a PNode tree into an EmitNode tree reusing cached depth and leaf nodes directly, enforcing depth <= 512.
   (def pnode->emit ((pn any)) -> any
-    (if (fx> (pnode-depth pn) 512)
-      (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
-      (let ((tag (at pn 0)))
-        (cond
-          ((eq tag 'emit) (at pn 1))
-          ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt))
-           (em/mk-emit-node tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
-          ((eq tag 'quote)
-           (p-let* ((inner (pnode->emit (at pn 1))))
-             (em/mk-emit-node 'quote inner (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
-          ((or (eq tag 'list) (eq tag 'vec))
-           (p-let* ((items (pnodes->emits (at pn 1))))
-             (em/mk-emit-node tag items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
-          (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder"))))))
+    (let ((d (pnode-depth pn)))
+      (if (fx> d 512)
+        (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
+        (let ((tag (at pn 0)))
+          (cond
+            ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
+            ((eq tag 'emit) (at pn 1))
+            ((eq tag 'quote)
+             (p-let* ((inner (pnode->emit (at pn 1))))
+               (em/mk-emit-node-depth 'quote inner (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9) d)))
+            ((or (eq tag 'list) (eq tag 'vec))
+             (p-let* ((items (pnodes->emits (at pn 1))))
+               (em/mk-emit-node-depth tag items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9) d)))
+            (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder")))))))
 
   ;; Tail-recursively converts PNodes in xs to EmitNodes in reverse accumulator acc.
   (def- pnodes->emits-loop ((xs (list any)) (acc (list any))) -> any
