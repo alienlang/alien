@@ -148,6 +148,7 @@ int64_t adm_s_hc_adrs_io(int64_t dir, int64_t m, uint8_t *io_base, int64_t io_le
 int64_t adm_s_eng_name(int64_t mode, const uint8_t *src_base, int64_t src_len, uint8_t *dst_base, int64_t dst_len);
 int64_t adm_s_ckpt_names(const uint8_t *body_base, int64_t body_len, const int64_t *cv, uint8_t *nm_base, int64_t nm_len, uint8_t *hdr_base, int64_t hdr_len);
 int64_t adm_s_obs_name(int64_t mode, const uint8_t *src_base, int64_t src_len, const uint8_t *act_base, int64_t act_len, uint8_t *dst_base, int64_t dst_len, int64_t *io);
+int64_t adm_s_load_walk(int64_t *ws, int64_t rc, int64_t *rq);
 
 #ifdef __cplusplus
 }
