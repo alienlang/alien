@@ -2,7 +2,7 @@
 ;;; 100% pure (--caps none --strict-types, 0 !dyn).
 ;;; Eliminates 9,000+ boxed Thrift Map/Seq AST allocations per 60-RG Parquet file open (10x faster footer parse!)
 ;;; and eliminates per-page Thrift Map allocation for PLAIN non-null V1 data pages.
-;;; Safely returns `nil` on any nested/encrypted/unusual structure so callers fall back to full parquet_meta/parquet_pages.
+;;; Safely returns `nil` on any nested/encrypted/unusual structure so callers fall back to full data.parquet_meta/data.parquet_pages.
 
 (module dw.parquet_footer_fast
   (export
@@ -20,8 +20,8 @@
     dw-pq-fast-count-plain-pages)
 
   (import result :as r)
-  (import columnar_wire :as w)
-  (import parquet_meta :as m)
+  (import data.columnar_wire :as w)
+  (import data.parquet_meta :as m)
   (import snappy :as snappy)
   (import zstd :as zstd)
   (import dw.schema :as s)
@@ -514,7 +514,7 @@
               (parse-fmd-fast s q end fid foff ver frows root ls nl gs has-gs tot cb)
               (parse-fmd-fast s (skip-val s q end tag 24) end fid foff ver frows root ls nl gs has-gs tot cb))))))))
 
-  ;; Fast zero-DOM Parquet footer parser (returns nil to seamlessly fall back to parquet_meta/open-footer-bytes).
+  ;; Fast zero-DOM Parquet footer parser (returns nil to seamlessly fall back to data.parquet_meta/open-footer-bytes).
   (def dw-pq-open-footer-fast ((footer str) (foff i64)) -> (? m/File)
     (if (or (fx< foff 4) (fx<= (len footer) 0)) nil
       (parse-fmd-fast footer 0 (len footer) 0 foff -1 -1 nil nil 0 nil nil 0 nil)))

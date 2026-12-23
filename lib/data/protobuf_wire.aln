@@ -1,0 +1,462 @@
+;;; lib/data/protobuf_wire.aln -- Primitive wire I/O, scalar kind metadata, and byte handling.
+
+(module data.protobuf_wire
+  (export vsize32 vsize64 put-varint put-v32 put-v64 put-tag-fast put-len-fast put-u32 rd-varint rd-len rd-tag code-msg skip-wire skip-group utf8-ok?
+          clip perr kind-wire kind-width packable? scalar-kind kind-name sat+ len-c be32 unlen tag-size put-tag
+          quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
+          small-nth small-set tx-fail-code tx-room tx-line tx-open tx-close tx-empty-block tx-empty-repeat
+          tx-quoted-slice tx-quoted proto-validate-wire proto-validate-wire-strict)
+  (import result :as res)
+  (import json_scan :as scan)
+  (import proto_checked :as pc)
+
+  ;; Varint length of a 32-bit unsigned value (1..5).
+  (def- vsize32 ((v i64)) -> i64
+    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
+
+  ;; Varint length of a (hi, lo) 64-bit value (1..10), backed by Lean-verified proto_checked/proto-varint-size.
+  (def- vsize64 ((hi i64) (lo i64)) -> i64
+    (pc/proto-varint-size hi lo))
+
+  ;; Appends the common 1- and 2-byte forms without a loop, then continues by whole limbs.
+  (def- put-varint ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
+    (cond
+      ((and (fx= hi 0) (fx< lo 128)) (strbuf-push-byte! sb lo))
+      ((and (fx= hi 0) (fx< lo 16384))
+       (strbuf-push-u16! sb (fxor 128 (fxor (fxand lo 127) (fxshl (fxshr lo 7) 8)))))
+      (t (put-varint (strbuf-push-byte! sb (fxor (fxand lo 127) 128))
+                     (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25))))))
+
+  ;; Appends the 4 little-endian bytes of a 32-bit value.
+  (def- put-u32 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! sb v))
+
+  ;; Fast 1..5 byte unsigned 32-bit varint append using inline word pushes (zero recursion).
+  (def- put-v32 ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor 128 (fxor (fxand v 127) (fxshl (fxshr v 7) 8)))))
+      ((fx< v 2097152)
+       (strbuf-push-byte! (strbuf-push-u16! sb (fxor 32896 (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))))
+                          (fxshr v 14)))
+      ((fx< v 268435456)
+       (strbuf-push-u32! sb (fxor 8421504 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxshr v 21) 24))))))
+      (t (strbuf-push-byte!
+           (strbuf-push-u32! sb (fxor 2155905152 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                       (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxand (fxshr v 21) 127) 24)))))
+           (fxshr v 28)))))
+
+  ;; Fast 1..10 byte unsigned 64-bit (hi32, lo32) varint append using word pushes.
+  (def- put-v64 ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
+    (if (fx= hi 0)
+      (put-v32 sb lo)
+      (let* ((w0 (fxor 2155905152 (fxor (fxor (fxand lo 127) (fxshl (fxand (fxshr lo 7) 127) 8))
+                                        (fxor (fxshl (fxand (fxshr lo 14) 127) 16) (fxshl (fxand (fxshr lo 21) 127) 24)))))
+             (rem (fxor (fxshr lo 28) (fxshl hi 4)))
+             ((s1 !strbuf) (strbuf-push-u32! sb w0)))
+        (if (fx< rem 268435456)
+          (put-v32 s1 rem)
+          (let* ((w1 (fxor 2155905152 (fxor (fxor (fxand rem 127) (fxshl (fxand (fxshr rem 7) 127) 8))
+                                            (fxor (fxshl (fxand (fxshr rem 14) 127) 16) (fxshl (fxand (fxshr rem 21) 127) 24)))))
+                 (r2 (fxshr rem 28))
+                 ((s2 !strbuf) (strbuf-push-u32! s1 w1)))
+            (if (fx< r2 128) (strbuf-push-byte! s2 r2)
+              (strbuf-push-u16! s2 (fxor 128 (fxor (fxand r2 127) (fxshl (fxshr r2 7) 8))))))))))
+
+  ;; Appends field tag (num << 3 | wt) via fast word-packed varint.
+  (def- put-tag-fast ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
+    (put-v32 sb (fxor (fxshl num 3) wt)))
+
+  ;; Appends varint byte length followed by string x without copying the builder.
+  (def- put-len-fast ((sb !strbuf) (x str)) -> !strbuf
+    (let (((r !strbuf) (put-v32 sb (len x)))) (strbuf-push-str! r x)))
+
+  ;; Reads the common one- and two-byte varints without entering the general loop.
+  ;; Returns (values hi lo next): next -1 if truncated, -2 if malformed or past 2^64.
+  (def- rd-varint ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (if (fx>= p end) (values 0 0 -1)
+      (let* ((b (byte s p)) (q (fx+ p 1)))
+        (cond
+          ((fx< b 128) (values 0 b q))
+          ((fx>= q end) (values 0 0 -1))
+          (t (let* ((b2 (byte s q)) (r (fx+ q 1))
+                    (acc (fxor (fxand b 127) (fxshl (fxand b2 127) 7))))
+               (if (fx< b2 128) (values 0 acc r) (rd-varint-word s p r end acc))))))))
+
+  ;; Peeks at bytes 3 and 4 only if the entire word fits this field's bound.
+  (def- rd-varint-word ((s str) (p i64) (q i64) (end i64) (acc i64)) -> (values i64 i64 i64)
+    (if (fx> (fx+ q 2) end) (rd-varint-loop s q end 2 acc)
+      (let* ((w (bytes-u32-at s p)) (b (fxand (fxshr w 16) 255))
+             (c (fxor acc (fxshl (fxand b 127) 14))))
+        (if (fx< b 128) (values 0 c (fx+ q 1))
+          (let* ((b2 (fxshr w 24)) (c2 (fxor c (fxshl (fxand b2 127) 21))) (r (fx+ q 2)))
+            (if (fx< b2 128) (values 0 c2 r) (rd-varint-loop s r end 4 c2)))))))
+
+  ;; Accumulates up to 8 varint bytes (56 bits) in one fixnum, then hands over to the 9th and 10th byte reader.
+  (def- rd-varint-loop ((s str) (p i64) (end i64) (i i64) (acc i64)) -> (values i64 i64 i64)
+    (if (fx>= p end)
+      (values 0 0 -1)
+      (let* ((b (byte s p))
+             (acc2 (fxor acc (fxshl (fxand b 127) (fx* 7 i)))))
+        (cond
+          ((fx< b 128) (values (fxshr acc2 32) (fxand acc2 4294967295) (fx+ p 1)))
+          ((fx< i 7) (rd-varint-loop s (fx+ p 1) end (fx+ i 1) acc2))
+          (t (rd-varint-tail s (fx+ p 1) end acc2))))))
+
+  ;; Reads varint bytes 9 (bits 56..62) and 10 (bit 63, which must be 0 or 1 with no continuation).
+  (def- rd-varint-tail ((s str) (p i64) (end i64) (acc i64)) -> (values i64 i64 i64)
+    (if (fx>= p end)
+      (values 0 0 -1)
+      (let* ((b8 (byte s p))
+             (hi (fxor (fxshr acc 32) (fxshl (fxand b8 127) 24))))
+        (cond
+          ((fx< b8 128) (values hi (fxand acc 4294967295) (fx+ p 1)))
+          ((fx>= (fx+ p 1) end) (values 0 0 -1))
+          ((fx> (byte s (fx+ p 1)) 1) (values 0 0 -2))
+          (t (values (fxor hi (fxshl (byte s (fx+ p 1)) 31)) (fxand acc 4294967295) (fx+ p 2)))))))
+
+  ;; Reads a length prefix at p; the common one-byte length needs neither a varint nor a limb check.
+  ;; Returns (values start end), or (values 0 code) when malformed or truncated.
+  (def- rd-len ((s str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx>= p end) (values 0 -1)
+      (let* ((b (byte s p)) (q (fx+ p 1)))
+        (if (fx< b 128) (len-end 0 b q end)
+          (bind ((hi i64) (lo i64) (next i64)) (rd-varint s p end) (len-end hi lo next end))))))
+
+  ;; Bounds the claimed payload against the current message, not the backing string.
+  (def- len-end ((hi i64) (lo i64) (q i64) (end i64)) -> (values i64 i64)
+    (cond
+      ((fx< q 0) (values 0 q))
+      ((or (fx> hi 0) (fx> lo (fx- end q))) (values 0 -1))
+      (t (values q (fx+ q lo)))))
+
+  ;; Reads a tag (a 32-bit varint of at most 5 bytes, as the C++ and upb parsers require) at p:
+  ;; (values field-number wire-type next), next -5 for a longer tag or a field number of 0 or above 2^29 - 1.
+  (def- rd-tag ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (if (fx>= p end) (values 0 0 -1)
+      (let ((b (byte s p)))
+        (cond ((fx< b 8) (values 0 0 -5))
+              ((fx< b 128) (values (fxshr b 3) (fxand b 7) (fx+ p 1)))
+              (t (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
+                   (cond
+                     ((fx< q 0) (values 0 0 q))
+                     ((or (fx> hi 0) (fx< lo 8) (fx> (fx- q p) 5)) (values 0 0 -5))
+                     (t (values (fxshr lo 3) (fxand lo 7) q)))))))))
+
+  ;; Error text of a negative reader code.
+  (def- code-msg ((c i64)) -> str
+    (case c
+      (-1 "protobuf: truncated input")
+      (-2 "protobuf: malformed varint (over 10 bytes or past 2^64)")
+      (-3 "protobuf: invalid UTF-8 in string field")
+      (-5 "protobuf: invalid tag (over 5 bytes, or field number 0 or above 536870911)")
+      (-6 "protobuf: max depth exceeded")
+      (-7 "protobuf: max fields exceeded")
+      (-8 "protobuf: mismatched end-group tag")
+      (-9 "protobuf: invalid wire type")
+      (-10 "protobuf: unexpected end-group tag")
+      (-11 "protobuf: group wire types are not supported")
+      (else "protobuf: malformed input")))
+
+  ;; Skips a value of wire type wt (0, 1, 2 or 5) at p, returning the next offset or a negative code.
+  (def- skip-wire ((s str) (p i64) (end i64) (wt i64)) -> i64
+    (case wt
+      (0 (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end) q))
+      (1 (if (fx> (fx+ p 8) end) -1 (fx+ p 8)))
+      (5 (if (fx> (fx+ p 4) end) -1 (fx+ p 4)))
+      (else (bind ((a i64) (q i64)) (rd-len s p end) q))))
+
+  ;; Strictly self-tail-recursive group skipper with explicit open-group field-number stack (O(1) stack on Wasm32).
+  (def- skip-group-loop ((s str) (p i64) (end i64) (num i64) (stk (list i64)) (depth i64) (maxd i64) (budget i64))
+      -> (values i64 i64)
+    (if (fx>= p end)
+      (values -1 budget)
+      (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
+        (cond
+          ((fx< q 0) (values q budget))
+          ((fx= wt 4)
+           (cond
+             ((not (fx= n num)) (values -8 budget))
+             ((null stk) (values q budget))
+             (t (skip-group-loop s q end (car stk) (cdr stk) (fx- depth 1) maxd budget))))
+          ((fx< budget 1) (values -7 budget))
+          ((fx= wt 3)
+           (let ((d2 (fx+ depth 1)))
+             (if (fx> d2 maxd)
+               (values -6 (fx- budget 1))
+               (skip-group-loop s q end n (cons num stk) d2 maxd (fx- budget 1)))))
+          ((fx> wt 5) (values -9 budget))
+          (t (let ((q2 (skip-wire s q end wt)))
+               (if (fx< q2 0) (values q2 budget) (skip-group-loop s q2 end num stk depth maxd (fx- budget 1)))))))))
+
+  ;; Skips the rest of a group of field num (depth is its nesting level) in O(1) stack: (values next budget), next < 0 on error.
+  (def- skip-group ((s str) (p i64) (end i64) (num i64) (depth i64) (maxd i64) (budget i64)) -> (values i64 i64)
+    (if (fx> depth maxd)
+      (values -6 budget)
+      (skip-group-loop s p end num nil depth maxd budget)))
+
+  ;; True for RFC 3629 UTF-8, including when the field ends before the input does.
+  (def- utf8-ok? ((s str) (p i64) (end i64)) -> bool
+    (if (and (fx= p 0) (fx= end (len s))) (scan/valid-utf8-p s)
+      (scan/valid-utf8-range-p s p end)))
+
+  ;; Retreats cut past trailing UTF-8 continuation bytes (at most 3 bytes) so clipping never splits a code point.
+  (def- clip-cut ((s str) (cut i64)) -> i64
+    (if (and (fx> cut 125) (let ((b (byte s cut))) (and (fx>= b 128) (fx<= b 191))))
+      (clip-cut s (fx- cut 1))
+      cut))
+
+  ;; A caller- or schema-supplied name shortened to at most 128 bytes on a UTF-8 boundary for error messages.
+  (def- clip ((s str)) -> str
+    (if (fx> (len s) 128) (cat (sub s 0 (clip-cut s 128)) "...") s))
+
+  ;; Error result with the "protobuf: " prefix.
+  (def- (perr a) ((msg str)) -> (res/Result a str)
+    (res/Err (cat "protobuf: " msg)))
+
+  ;; Wire type carrying a kind: 0 varint, 1 fixed64, 2 length-delimited, 5 fixed32.
+  (def- kind-wire ((k i64)) -> i64
+    (case k
+      ((1 6 16) 1)
+      ((2 7 15) 5)
+      ((9 11 12) 2)
+      (else 0)))
+
+  ;; Fixed element width of a packable kind (4 or 8), 0 for varint kinds.
+  (def- kind-width ((k i64)) -> i64
+    (case k
+      ((1 6 16) 8)
+      ((2 7 15) 4)
+      (else 0)))
+
+  ;; True for kinds that may use packed encoding (every scalar except string and bytes).
+  (def- packable? ((k i64)) -> bool
+    (not (fx= (kind-wire k) 2)))
+
+  ;; Kind number of a proto3 scalar type name, or 0.
+  (def- scalar-kind ((nm str)) -> i64
+    (cond
+      ((equal nm "double") 1) ((equal nm "float") 2) ((equal nm "int64") 3) ((equal nm "uint64") 4)
+      ((equal nm "int32") 5) ((equal nm "fixed64") 6) ((equal nm "fixed32") 7) ((equal nm "bool") 8)
+      ((equal nm "string") 9) ((equal nm "bytes") 12) ((equal nm "uint32") 13) ((equal nm "sfixed32") 15)
+      ((equal nm "sfixed64") 16) ((equal nm "sint32") 17) ((equal nm "sint64") 18)
+      (t 0)))
+
+  ;; Proto type name of a kind number in 1..18.
+  (def- kind-name ((k i64)) -> str
+    (case k
+      (1 "double") (2 "float") (3 "int64") (4 "uint64") (5 "int32") (6 "fixed64") (7 "fixed32") (8 "bool")
+      (9 "string") (11 "message") (12 "bytes") (13 "uint32") (14 "enum") (15 "sfixed32") (16 "sfixed64")
+      (17 "sint32") (18 "sint64") (else "unknown")))
+
+  ;; Saturating sum of two cached sizes.
+  (def- sat+ ((a i64) (b i64)) -> i64
+    (let ((s (fx+ a b)))
+      (if (fx>= s 72057594037927936) 72057594037927936 s)))
+
+  ;; Varint length of a non-negative size below 2^60.
+  (def- vsize-n ((n i64)) -> i64
+    (vsize64 (fxshr n 32) (fxand n 4294967295)))
+
+  ;; Size of a length-delimited record: its tag bytes, the varint of n and the n payload bytes (saturating).
+  (def- len-c ((tag i64) (n i64)) -> i64
+    (if (fx>= n 72057594037927936) 72057594037927936 (sat+ tag (sat+ (vsize-n n) n))))
+
+  ;; Big-endian bytes of the low 32 bits of v.
+  (def- be32 ((v i64)) -> str
+    (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+  ;; The b with b + varint-length(b) = x (k is the candidate varint length).
+  (def- unlen ((x i64) (k i64)) -> i64
+    (if (or (fx> k 10) (fx= (vsize-n (fx- x k)) k)) (fx- x k) (unlen x (fx+ k 1))))
+
+  ;; Size of the tag of field num with wire type wt.
+  (def- tag-size ((num i64) (wt i64)) -> i64
+    (vsize32 (fxor (fxshl num 3) wt)))
+
+  ;; Appends the tag of field num with wire type wt.
+  (def- put-tag ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
+    (put-varint sb 0 (fxor (fxshl num 3) wt)))
+
+  ;; Appends the C-style escape of s[i, n): \n \r \t \" \' \\ and three-digit octal for other bytes < 32 or >= 127.
+  (def- cesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((b (byte s i)))
+        (cesc-loop s (fx+ i 1) n
+                   (cond
+                     ((fx= b 10) (strbuf-push-str! sb "\\n"))
+                     ((fx= b 13) (strbuf-push-str! sb "\\r"))
+                     ((fx= b 9) (strbuf-push-str! sb "\\t"))
+                     ((fx= b 34) (strbuf-push-str! sb "\\\""))
+                     ((fx= b 39) (strbuf-push-str! sb "\\'"))
+                     ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+                     ((or (fx< b 32) (fx>= b 127))
+                      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92)
+                                                                                (fx+ 48 (fxshr b 6)))
+                                                            (fx+ 48 (fxand (fxshr b 3) 7)))
+                                         (fx+ 48 (fxand b 7))))
+                     (t (strbuf-push-byte! sb b)))))))
+
+  ;; Double-quoted C-escaped text of bytes (the escaped buffer is bound to a `!strbuf` variable so the closing quote
+  ;; is pushed in place instead of copying the buffer).
+  (def- quoted ((s str)) -> str
+    (let (((r !strbuf) (cesc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34))))
+      (strbuf-to-str (strbuf-push-byte! r 34))))
+
+  ;; Lowercase hex of the low 4*n bits of v, zero-padded to n digits.
+  (def- hex-pad ((v i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0)
+      acc
+      (hex-pad (fxshr v 4) (fx- n 1) (cat (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)) acc))))
+
+  ;; Length of the C-style escape of s[i, n) (computed before building, so oversized text fails cleanly).
+  (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (esc-len s (fx+ i 1) n
+                 (fx+ acc (cond
+                            ((or (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 34) (fx= b 39) (fx= b 92)) 2)
+                            ((or (fx< b 32) (fx>= b 127)) 4)
+                            (t 1)))))))
+
+  ;; Appends the varint length of x and then its bytes. The prefixed buffer is bound to a `!strbuf` variable first:
+  ;; a call result passed straight into strbuf-push-str! copied the whole buffer, so encoding k strings cost O(k * n).
+  (def- put-len-str ((sb !strbuf) (x str)) -> !strbuf
+    (let (((r !strbuf) (put-varint sb 0 (len x))))
+      (strbuf-push-str! r x)))
+
+  ;; Applies f to every element of xs, in order.
+  (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Field numbers of the given insertion stamps, in order.
+  (def- stamp-nums ((order (map i64 i64)) (seqs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null seqs) (reverse acc) (stamp-nums order (cdr seqs) (cons (map-get-or order (car seqs) 0) acc))))
+
+  ;; Pushes xs onto acc in order.
+  (def- (push-all a) ((xs (list a)) (acc (pvec a))) -> (pvec a)
+    (if (null xs) acc (push-all (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Elements of a pvec as a list (call with i = length - 1).
+  (def- (pvec-to-list a) ((v (pvec a)) (i i64) (acc (list a))) -> (list a)
+    (if (fx< i 0) acc (pvec-to-list v (fx- i 1) (cons (pvec-ref v i) acc))))
+
+  ;; Elements of pv newest first (the last element first), prepended to acc.
+  (def- (pvec-rev a) ((pv (pvec a)) (i i64) (n i64) (acc (list a))) -> (list a)
+    (if (fx>= i n) acc (pvec-rev pv (fx+ i 1) n (cons (pvec-ref pv i) acc))))
+
+  ;; True for 64-bit integer kinds.
+  (def- kind64? ((k i64)) -> bool
+    (case k
+      ((3 4 6 16 18) t)
+      (else nil)))
+
+  ;; Element k (from the head) of a list, or dflt past its end.
+  (def- (small-nth a) ((es (list a)) (k i64) (dflt a)) -> a
+    (cond
+      ((null es) dflt)
+      ((fx<= k 0) (car es))
+      (t (small-nth (cdr es) (fx- k 1) dflt))))
+
+  ;; es with element k (from the head, so at most 15 cells deep) replaced by e.
+  (def- (small-set a) ((es (list a)) (k i64) (e a)) -> (list a)
+    (cond
+      ((null es) nil)
+      ((fx<= k 0) (cons e (cdr es)))
+      (t (cons (car es) (small-set (cdr es) (fx- k 1) e)))))
+
+  ;; Marks sb with a 1-byte error code (1=max-bytes, 2=max-depth, 3=semantic); valid text is always 0 or >= 2 bytes.
+  (def- tx-fail-code ((sb !strbuf) (code i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-clear! sb) code))
+
+  ;; Fails with code 1 unless k more bytes fit under cap (preserving any prior 1-byte failure sentinel).
+  (def- tx-room ((cap i64) (sb !strbuf) (k i64)) -> !strbuf
+    (let ((n (strbuf-len sb)))
+      (cond
+        ((fx= n 1) sb)
+        ((fx> (fx+ n k) cap) (tx-fail-code sb 1))
+        (t sb))))
+
+  ;; Appends one `ind label: text` line, returning a 1-byte sentinel on cap overflow.
+  (def- tx-line ((cap i64) (sb !strbuf) (ind str) (label str) (text str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (len text) 3)))))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") text) 10))))
+
+  ;; Appends `ind label {` and a newline, returning a 1-byte sentinel on cap overflow.
+  (def- tx-open ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) 3))))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n"))))
+
+  ;; Appends `ind }` and a newline, returning a 1-byte sentinel on cap overflow.
+  (def- tx-close ((cap i64) (sb !strbuf) (ind str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (len ind) 2))))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! r ind) "}\n"))))
+
+  ;; Appends `ind label {\nind }\n` in one capacity check (empty submessage fast path).
+  (def- tx-empty-block ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (fxshl (len ind) 1) (len label)) 5))))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n") ind) "}\n"))))
+
+  ;; Appends k copies of prebuilt block blk into sb (O(1) stack).
+  (def- tx-empty-repeat-loop ((sb !strbuf) (blk str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (tx-empty-repeat-loop (strbuf-push-str! sb blk) blk (fx- k 1))))
+
+  ;; Appends k empty `ind label {\nind }\n` blocks after one overflow-free upfront capacity check.
+  (def- tx-empty-repeat ((cap i64) (sb !strbuf) (ind str) (label str) (k i64)) -> !strbuf
+    (let ((n0 (strbuf-len sb)))
+      (if (or (fx<= k 0) (fx= n0 1)) sb
+        (let ((unit (fx+ (fx+ (fxshl (len ind) 1) (len label)) 5)) (rem (fx- cap n0)))
+          (if (fx> k (fx/ rem unit))
+            (tx-fail-code sb 1)
+            (tx-empty-repeat-loop sb (cat ind label " {\n" ind "}\n") k))))))
+
+  ;; Appends `ind label: "escaped x[off..end)"`, checking escaped size against cap first.
+  (def- tx-quoted-slice ((cap i64) (sb !strbuf) (ind str) (label str) (x str) (off i64) (end i64)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x off end 0) 5)))))
+      (if (fx= (strbuf-len r) 1) r
+        (let (((q !strbuf) (cesc-loop x off end (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
+          (strbuf-push-byte! (strbuf-push-byte! q 34) 10)))))
+
+  ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.
+  (def- tx-quoted ((cap i64) (sb !strbuf) (ind str) (label str) (x str)) -> !strbuf
+    (tx-quoted-slice cap sb ind label x 0 (len x)))
+
+  ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
+  (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-slice-u8 s off (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ off i))))))
+
+  ;; Validate a Protobuf v2/v3 wire slice s[off..off+n) via Lean-verified proto_checked/proto-validate-checked.
+  ;; Enforces <=10-byte varints, 10th-byte overflow, field range 1..2^29-1, wire types 0/1/2/5 (+ optional
+  ;; balanced groups 3/4), reserved field range 19000..19999, optional canonical minimal varints, and budgets.
+  ;; Returns (Ok (off + n)) in caller cursor coordinates on success.
+  (def proto-validate-wire ((s str) (off i64) (n i64) (max-fields i64) (max-bytes i64) (max-depth i64)
+                            (strict-canon bool) (strict-reserved bool) (allow-groups bool)) -> (res/Result i64 str)
+    (let ((slen (len s)))
+      (cond
+        ((or (fx< off 0) (fx< n 0) (fx> off slen) (fx> n (fx- slen off)) (fx< max-fields 0) (fx< max-bytes 0))
+         (res/Err "proto_checked: invalid bounds or parameters"))
+        ((fx> n max-bytes)
+         (res/Err "proto_checked: max-fields or max-bytes budget exceeded"))
+        ((and allow-groups (or (fx< max-depth 1) (fx> max-depth 128)))
+         (res/Err "proto_checked: invalid bounds or parameters"))
+        ((and (fx> n 0) (fx= max-fields 0))
+         (res/Err "proto_checked: max-fields or max-bytes budget exceeded"))
+        (t
+         (let ((ub (if (and (fx= off 0) (fx= n slen))
+                     (u8-vec-copy-str (u8-vec-make n 0) 0 s)
+                     (copy-slice-u8 s off 0 n (u8-vec-make n 0)))))
+           (match (pc/proto-validate-checked ub 0 n max-fields max-bytes max-depth
+                                             strict-canon strict-reserved allow-groups)
+             ((res/Ok end) (res/Ok (fx+ off end)))
+             ((res/Err e) (res/Err e))))))))
+
+  ;; Strict proto3 wire validator (canonical minimal varints, reserved 19000..19999 rejected, groups forbidden).
+  (def proto-validate-wire-strict ((s str) (max-fields i64) (max-bytes i64)) -> (res/Result i64 str)
+    (proto-validate-wire s 0 (len s) max-fields max-bytes 16 t t nil)))

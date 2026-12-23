@@ -6,7 +6,7 @@
 ;;; decode, the 100,000-entry map must decode, encode, and print in under 1 s each, and deeply nested map keys must
 ;;; decode and encode in under 50 ms (best of 3). Run with `--strict-types --caps io`.
 
-(import cbor :as c)
+(import data.cbor :as c)
 (import result :as res)
 
 ;; Repeats s k times by doubling.

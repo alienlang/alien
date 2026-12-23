@@ -4,7 +4,7 @@
 ;;; input close to the 64 MiB string limit whose encoding would exceed it is refused with the string-limit error).
 (module snappy
   (import result :as r)
-  (import columnar_wire :as w)
+  (import data.columnar_wire :as w)
   (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress)
 
   ;; Loads up to four little-endian length or offset bytes whose extent was checked.

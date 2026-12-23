@@ -16,7 +16,7 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out
 - **C-1:** AlienLive lives in `lib/mvc/live*.aln` with a closed server+browser HTML grammar; `lib/web/live.aln` (`web.live`) is untouched.
 - **C-2:** AlienLive reuses the H1 `/mvc/stream` SSE path (`mvc.stream`) via an opt-in live-namespace broker lane (`lib/mvc/stream_live.aln`) without editing `lib/mvc/app.aln`.
 - **C-3 & C-4:** ECDSA P-256 uses `x509_crypto/{p256-verify,ecdsa-sig-decode-der}`; TOTP uses `webauth/totp-verify-sha256` with `skew = 0` over `{s-1, s, s+1}` to recover the exact matched step.
-- **C-5:** `lib/cbor.aln` uses `h.catch.enter`, so WebAuthn ships a closed wasm32-clean CBOR subset reader (`mvc.auth_cbor`).
+- **C-5:** `lib/data/cbor.aln` uses `h.catch.enter`, so WebAuthn ships a closed wasm32-clean CBOR subset reader (`mvc.auth_cbor`).
 - **C-6:** `web.client` composes `web.webhook_core` URL/CIDR validation with `acr_http_pool/http-pool-request-pinned-ex`.
 - **C-7 & C-8:** `zstd` and `brotli` are decode-only; dynamic chunked-TE responses are a non-goal (offline `RespAssetId` sidecars give O(1) memory). Brotli safety mirrors [Wave 7 Section 3.6](alien-web-wave7-design.md#36-bounded-request-body-decoding-webcompress_req).
 - **C-9 & C-10:** controllers cannot emit `Set-Cookie`, so Track D binds challenges to the session via HMAC-keyed single-use rows consumed under `RowPrecondition (expected-ver > 0)`.
@@ -197,7 +197,7 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
   - `tests/web/w8_brotli_pure_test.aln` & `tests/web/w8_stream_compress_pure_test.aln`: RFC 7932 conformance, reference vectors, work/aux budgets, trailing bytes, chunk bit-carry, inflate split-at-every-offset parity, E4 digest.
   - `tests/web/w8_client_core_pure_test.aln`: URL/SSRF, redirect stripping, retry accounting, breaker transitions, `traceparent`.
   - `tests/mvc/mvc_w8_live_pure_test.aln`: HTML grammar, ancestor-stack scan, keyed diff DOM-equivalence oracle, framing budgets, event validation, replay cache, channel MACs.
-  - `tests/mvc/mvc_w8_auth_pure_test.aln`: CBOR subset + differential vs `lib/cbor.aln`, ES256/EdDSA software authenticator vectors, TOTP step replay, GCRA lockout, OIDC PKCE/callback, `auth-transition` table, `w8_vectors.sexp` conformance.
+  - `tests/mvc/mvc_w8_auth_pure_test.aln`: CBOR subset + differential vs `lib/data/cbor.aln`, ES256/EdDSA software authenticator vectors, TOTP step replay, GCRA lockout, OIDC PKCE/callback, `auth-transition` table, `w8_vectors.sexp` conformance.
   - `tests/mvc/mvc_w8_admin_pure_test.aln`: registry validation, secret noninterference, keyset cursors, `If-Match`, redacted audit diffs.
 - **10.2 ACR and Integration Suites (`--acr`, each at `-O1` and `-O2`; AArch64 under `qemu-aarch64` with `[SKIP] <suite>: qemu-aarch64 not found` when absent):**
   - `tests/mvc/mvc_w8_live_acr_test.aln`: registry caps, live-ns enable purge, multi-tab `live-patch`, quiescent revocation, `BootCell` boot/rollback, applier integration.

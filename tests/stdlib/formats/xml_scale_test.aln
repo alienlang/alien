@@ -1,5 +1,5 @@
 ;;; Time pure DOM construction independently of fixture generation and compiler startup.
-(import xml :as xml)
+(import data.xml :as xml)
 (import result :as res)
 
 ;; Build wide XML in logarithmic construction depth without per-element concatenation.

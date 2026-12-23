@@ -1,7 +1,7 @@
 ;;; tests/stdlib/formats/yaml_test.aln -- Zero-capability strict conformance suite for yaml
 ;;; Compile & run: build/alien --caps none --strict-types --lib-dir lib -O2 --file tests/stdlib/formats/yaml_test.aln --run main
 
-(import yaml :as y)
+(import data.yaml :as y)
 (import json :as j)
 (import result :as res)
 

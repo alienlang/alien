@@ -6,9 +6,9 @@
 ;;; data/*.parquet files (informational, not gating). Python comes from ALIEN_PYTHON_BIN, else python3 on PATH;
 ;;; without Python or pyarrow the test prints [SKIP] lines and PARQUET_ORACLE_SKIP.
 ;;; Usage: build/alien -O2 --lib-dir lib --file tests/stdlib/formats/parquet_oracle_test.aln --run main
-(import parquet :as pq)
-(import parquet_dump :as pd)
-(import parquet_write :as pw)
+(import data.parquet :as pq)
+(import data.parquet_dump :as pd)
+(import data.parquet_write :as pw)
 (import sh :as sh)
 (import result :as r)
 

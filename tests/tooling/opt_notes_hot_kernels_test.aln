@@ -71,7 +71,7 @@
     (list "db-pager-lib-all" "bench/db/bench_pager_alndb.aln"
           (list "--opt-notes-fn" "db.pager/pager-get,db.pager/pager-put,db.pager_gap/lb-find-ix,db.pager_gap/dir-find-ix,db.pager_gap/gap-insert,db.pager_gap/entry-insert"))
     (list "regcsv-lib-pwf" "bench/regcsv/driver.aln"
-          (list "--opt-notes-fn" "csv/parse-flat-bytes,regex/regex-find-all,regex/regex-replace-all"
+          (list "--opt-notes-fn" "data.csv/parse-flat-bytes,regex/regex-find-all,regex/regex-replace-all"
                 "--opt-notes-pass" "pwf"))
     (list "wasm-lib-all" "bench/wasm/driver.aln"
           (list "--opt-notes-fn" "wasm/compile-module,wasm_comp/compile-module-raw"))
@@ -86,7 +86,7 @@
     (list "fvm-euler-powk-pwf" "bench/fvm_euler/alien.aln"
           (list "--opt-notes-fn" "vortex-seed" "--opt-notes-pass" "pwf"))
     (list "parquet-lib-bw" "bench/parquet/driver.aln"
-          (list "--opt-notes-fn" "parquet/read-selected,parquet/fused-unpack-i64,parquet/fused-unpack-f64,parquet_bits/unpack-w12,parquet_bits/unpack-groups"
+          (list "--opt-notes-fn" "data.parquet/read-selected,data.parquet/fused-unpack-i64,data.parquet/fused-unpack-f64,data.parquet_bits/unpack-w12,data.parquet_bits/unpack-groups"
                 "--opt-notes-pass" "bw"))
     (list "db-fts-gin-all" "tests/db/fts_jsonb_test.aln"
           (list "--opt-notes-fn"

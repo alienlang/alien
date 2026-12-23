@@ -13,7 +13,7 @@
   (import result :as r)
   (import common_util :as _cu)
   (import archive :as arc)
-  (import xml :as xml)
+  (import data.xml :as xml)
   (import doc.xlsx_types :as t)
   (import doc.xlsx_xml_stream :as xs)
 
