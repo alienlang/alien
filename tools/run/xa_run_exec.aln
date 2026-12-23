@@ -180,10 +180,16 @@
                       ((equal want (xar-sha256-hex (cdr br))) (cons t entry))
                       (t nil))))))))))))
 
+;; `--lib-dir <d>` pairs for every root, preserving search order.
+(def- xar-lib-dir-args ((dirs xar-StrList) (acc xar-StrList)) -> xar-StrList
+  (if (null dirs)
+    (reverse acc)
+    (xar-lib-dir-args (cdr dirs) (cons (car dirs) (cons "--lib-dir" acc)))))
+
 ;; Build the argv list for invoking the alien CLI to compile a script with all safety, typecheck, and optimization flags.
-(def xar-build-alien-cmd ((cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-StrList
+(def xar-build-alien-cmd ((cli str) (compiler str) (lib-dirs xar-StrList) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-StrList
   (let* ((p0 (list cli "--compiler" compiler))
-         (p1 (if (not (null lib-dir)) (append p0 (list "--lib-dir" lib-dir)) p0))
+         (p1 (append p0 (xar-lib-dir-args lib-dirs nil)))
          (p2 (if (get-or opts "o2" nil) (append p1 (list "-O2")) p1))
          (p3 (cond
                ((get-or opts "no-typecheck" nil) (append p2 (list "--no-typecheck")))
@@ -201,8 +207,8 @@
     (append p7 (list "--file" safe-script "--bin" out-bin))))
 
 ;; Invoke the alien CLI to compile script-path into out-bin, returning #(ok nil) or #(err rc out err).
-(def xar-compile-to-bin ((cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-VecRes !exec
-  (let* ((cmd (xar-build-alien-cmd cli compiler lib-dir opts script-path out-bin))
+(def xar-compile-to-bin ((cli str) (compiler str) (lib-dirs xar-StrList) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-VecRes !exec
+  (let* ((cmd (xar-build-alien-cmd cli compiler lib-dirs opts script-path out-bin))
          (argv (xar-shell-argv (append (list "exec \"$@\"" "_") cmd)))
          (ex (sys-exec argv ""))
          (rc (nth 0 ex))
@@ -254,8 +260,8 @@
 
 ;; True when the script and every transitively imported module still hash to key after compilation, proving the
 ;; compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
-(def- xar-sources-still-match-p ((key str) (opts xar-Opts) (tool-fp str) (script-path str) (lib-dir any)) -> bool (!fs-ro !try)
-  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+(def- xar-sources-still-match-p ((key str) (opts xar-Opts) (tool-fp str) (script-path str) (lib-dirs xar-StrList)) -> bool (!fs-ro !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dirs)))
     (and (car dr)
          (equal (xar-compute-cache-key opts tool-fp (vec-get-or (cdr dr) 0 "") (vec-get-or (cdr dr) 1 nil)) key))))
 
@@ -271,8 +277,8 @@
 ;; after a compile prove no source changed in between, even an edit undone before the content re-hash (an A-B-A edit
 ;; that a content check alone would miss): such a compile is retried on the new sources. Directories are not stamped:
 ;; unrelated files coming and going in a busy script directory such as /tmp must not force recompiles.
-(def- xar-source-stamps ((script-path str) (lib-dir any)) -> any (!fs-ro !exec !try)
-  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+(def- xar-source-stamps ((script-path str) (lib-dirs xar-StrList)) -> any (!fs-ro !exec !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dirs)))
     (if (not (car dr))
       nil
       (let ((sr (xar-stat-batch t (xar-stamp-mod-paths (vec-get-or (cdr dr) 1 nil) (list script-path)))))
@@ -367,7 +373,7 @@
 ;; cached under `key` is always built from the sources `key` names. Returns #(changed) without publishing when a user
 ;; source changed while compiling (its content no longer hashes to key, or its stamps moved or could not be read, see
 ;; xar-source-stamps), so the caller re-hashes and compiles the new sources.
-(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (tool-fp str) (src str) (mods (list xar-VecRes))) -> xar-VecRes (!fs !exec !try)
+(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dirs xar-StrList) (opts xar-Opts) (script-path str) (tool-fp str) (src str) (mods (list xar-VecRes))) -> xar-VecRes (!fs !exec !try)
   (xar-let-ok-with (e (vec 'sys-err e))
     ((stage-dir (xar-mktemp-dir-in cache-dir ".tmp.stage")))
     (let* ((_sw (xar-sweep-stale-temps cache-dir stage-dir))
@@ -375,10 +381,10 @@
            (staged-sha (xar-path-join stage-dir "script.sha256"))
            (entry (xar-path-join cache-dir (cat "script-" key)))
            (sidecar (cat entry ".sha256"))
-           (stamps (xar-source-stamps script-path lib-dir))
+           (stamps (xar-source-stamps script-path lib-dirs))
            (snap (xar-write-snapshot stage-dir src mods))
            (cres (if (car snap)
-                   (xar-compile-to-bin cli compiler lib-dir opts (cdr snap) staged-bin)
+                   (xar-compile-to-bin cli compiler lib-dirs opts (cdr snap) staged-bin)
                    (vec 'sys-err (cdr snap)))))
       (cond
         ((not (eq (vec-get-or cres 0 'err) 'ok))
@@ -386,8 +392,8 @@
            (xar-rm-temp-dir stage-dir)
            cres))
         ((not (and (not (null stamps))
-                   (xar-sources-still-match-p key opts tool-fp script-path lib-dir)
-                   (equal (xar-source-stamps script-path lib-dir) stamps)))
+                   (xar-sources-still-match-p key opts tool-fp script-path lib-dirs)
+                   (equal (xar-source-stamps script-path lib-dirs) stamps)))
          (progn
            (xar-rm-temp-dir stage-dir)
            (vec 'changed nil)))
@@ -501,24 +507,24 @@
 
 ;; Entrypoint diagnostic for --no-cache runs, which compile without alien-run's import resolver: when that resolver
 ;; fails, only the import-independent cases are diagnosed and the compiler still reports the real error.
-(def- xar-no-cache-entry-diagnostic ((script-path str) (lib-dir any)) -> any (!fs-ro !try)
-  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+(def- xar-no-cache-entry-diagnostic ((script-path str) (lib-dirs xar-StrList)) -> any (!fs-ro !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dirs)))
     (if (car dr)
       (xar-entry-diagnostic script-path (vec-get-or (cdr dr) 0 "") (vec-get-or (cdr dr) 1 nil) t)
       (let ((sr (xar-try-read-file script-path)))
         (if (car sr) (xar-entry-diagnostic script-path (cdr sr) nil nil) nil)))))
 
 ;; Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
-(def xar-run-no-cache ((opts xar-Opts) (cli str) (compiler str) (lib-dir any)) -> i64 (!io !fs !exec !try)
+(def xar-run-no-cache ((opts xar-Opts) (cli str) (compiler str) (lib-dirs xar-StrList)) -> i64 (!io !fs !exec !try)
   (let* ((script-path (get-or opts "script" ""))
          (script-args (get-or opts "script-args" nil))
-         (diag (xar-no-cache-entry-diagnostic script-path lib-dir)))
+         (diag (xar-no-cache-entry-diagnostic script-path lib-dirs)))
     (if (not (null diag))
       (xar-err diag 1)
       (xar-let-ok-with (e (xar-err e 1))
         ((tmp-dir (xar-mktemp-dir "alien-run")))
         (let* ((tmp-bin (xar-path-join tmp-dir "script"))
-               (cres (xar-compile-to-bin cli compiler lib-dir opts script-path tmp-bin)))
+               (cres (xar-compile-to-bin cli compiler lib-dirs opts script-path tmp-bin)))
           (if (not (eq (vec-get-or cres 0 'err) 'ok))
             (progn
               (xar-rm-temp-dir tmp-dir)
@@ -672,16 +678,16 @@
                            cand-key opts body-sha uid-str))))))))))))))
 
 ;; Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
-(def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)
-  (xar-run-cached-try opts cli compiler lib-dir repo-root proc-env proc-st mnts 1))
+(def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dirs xar-StrList) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)
+  (xar-run-cached-try opts cli compiler lib-dirs repo-root proc-env proc-st mnts 1))
 
 ;; One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation.
-(def- xar-run-cached-try ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any) (attempt i64)) -> i64 (!io !fs !exec !try)
+(def- xar-run-cached-try ((opts xar-Opts) (cli str) (compiler str) (lib-dirs xar-StrList) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any) (attempt i64)) -> i64 (!io !fs !exec !try)
   (let ((script-path (get-or opts "script" ""))
         (script-args (get-or opts "script-args" nil))
         (build-only (get-or opts "build-only" nil)))
     (xar-let-ok-with (e (xar-err e 1))
-      ((deps (xar-collect-script-deps script-path lib-dir)))
+      ((deps (xar-collect-script-deps script-path lib-dirs)))
       (let* ((src (vec-get-or deps 0 ""))
              (mods (vec-get-or deps 1 nil))
              (raw-cdir (xar-pick-fast-cache-dir (get-or opts "cache-dir" nil) repo-root proc-env proc-st))
@@ -709,7 +715,7 @@
                  (let ((diag (xar-entry-diagnostic script-path src mods t)))
                    (if (not (null diag))
                      (xar-err diag 1)
-                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dir opts script-path tool-fp src mods)))
+                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dirs opts script-path tool-fp src mods)))
                        (cond
                          ((eq (vec-get-or sres 0 'sys-err) 'ok)
                           (let ((bin-path (vec-get-or sres 1 "")))
@@ -719,7 +725,7 @@
                          ((eq (vec-get-or sres 0 'sys-err) 'err)
                           (xar-report-compile-fail sres))
                          ((and (eq (vec-get-or sres 0 'sys-err) 'changed) (fx< attempt 3))
-                          (xar-run-cached-try opts cli compiler lib-dir repo-root proc-env proc-st mnts (fx+ attempt 1)))
+                          (xar-run-cached-try opts cli compiler lib-dirs repo-root proc-env proc-st mnts (fx+ attempt 1)))
                          ((eq (vec-get-or sres 0 'sys-err) 'changed)
                           (xar-err (cat "script or imported module sources kept changing during compilation ("
                                         (str attempt) " attempts); refusing to cache a binary that does not match them")
@@ -756,7 +762,7 @@
   (progn
     (print "Usage: alien-run [options] [--] <script.aln> [script-args...]")
     (print "Options:")
-    (print "  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)")
+    (print "  --lib-dir <dir>       Module library root; repeatable, searched in order after the script dir (default: auto-detected <repo>/lib from runner/CLI build/ parent)")
     (print "  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)")
     (print "  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)")
     (print "  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)")
@@ -783,6 +789,12 @@
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xar-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Consume a repeatable `--lib-dir <dir>` and continue parsing alien-run options.
+(def- xar-take-lib-dir ((rest xar-StrList) (opts xar-Opts)) -> xar-Result
+  (if (null rest)
+    (cons nil "missing value for --lib-dir")
+    (xar-parse-args-loop (cdr rest) (put opts "lib-dir" (xar-lib-dir-add (get-or opts "lib-dir" nil) (car rest))))))
 
 ;; Consume, lowercase, and validate a --caps argument before continuing option parsing.
 (def xar-take-caps (rest opts)
@@ -846,7 +858,7 @@
         ((equal a "--caps")
          (xar-take-caps rest opts))
         ((equal a "--lib-dir")
-         (xar-take-opt a rest opts "lib-dir"))
+         (xar-take-lib-dir rest opts))
         ((equal a "--compiler")
          (xar-take-opt a rest opts "compiler"))
         ((equal a "--cli")
