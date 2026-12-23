@@ -1012,14 +1012,16 @@
         (list "w32b_bigo" "tests/ml/m19_w32b_bigo_ffi_test.aln"
               "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" "")
         (list "rt_cpu_wb_selftest" "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
-              "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" "")))
+              "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" "")
+        (list "rt_cuda_wb_selftest" "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+              "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" "")))
 
 ;; Report whether either captured child stream emitted a [SKIP] diagnostic.
 (def- output-has-skip? ((out str) (err str)) -> bool
   (or (s/contains out "[SKIP]") (s/contains err "[SKIP]")))
 
-;; Build sh/run-parallel job specs for standalone Alien FFI suites (CC forwarded from M10_CC when set); the m20 job limit is 600 s,
-;; strictly above its 300 s M20_TIMEOUT_SEC, other suites keep 300 s.
+;; Build sh/run-parallel job specs for standalone Alien FFI suites (CC forwarded from M10_CC when set); the m20 / m21 job limit is
+;; 600 s, strictly above their 300 s M20_TIMEOUT_SEC / M21_TIMEOUT_SEC, other suites keep 300 s.
 (def- build-aln-ffi-specs ((ptx-dir str) (m10-cc str) (ss (list (list str)))) -> (list (vec any))
   (if (null ss)
     nil
@@ -1045,10 +1047,13 @@
                     (cons (cons "M20_PTX_DIR" "")
                           (cons (cons "M20_VALGRIND" "")
                                 (cons (cons "M20_TIMEOUT_SEC" "300") env0))))
+                   ((equal label "rt_cuda_wb_selftest")
+                    (cons (cons "M21_VALGRIND" "")
+                          (cons (cons "M21_TIMEOUT_SEC" "300") env0)))
                    (t env0)))
            (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env1) env1)))
       (cons (vec label (list "./build/alien-run" "--lib-dir" "lib" script) env nil
-                 (if (equal label "rt_cpu_wb_selftest") 600 300))
+                 (if (or (equal label "rt_cpu_wb_selftest") (equal label "rt_cuda_wb_selftest")) 600 300))
             (build-aln-ffi-specs ptx-dir m10-cc (cdr ss))))))
 
 ;; Evaluate ordered parallel FFI suite results, returning #(passed partial-skipped full-skipped).
