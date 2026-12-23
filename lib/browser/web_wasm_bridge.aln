@@ -501,7 +501,7 @@
   (def wb-build-pboxes-page ((pg we/WebPage) (sy i64) (vw i64) (vh i64)) -> (vec wl17/PresentedBoxV17)
     (wb-build-pboxes-page-dpr pg sy (w17/v17-viewport-desc vw vh 16) vh))
   ;; Out-of-line `(get-or offs k (cons 0 0))` lookup for scroll offset maps.
-  (def- off-get ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (get-or offs k (cons 0 0)))
+  (def- off-get ((offs (map i64 (pair i64 i64))) (k i64)) -> (pair i64 i64) (let ((v (get offs k))) (if (null v) (cons 0 0) v)))
   ;; Look up `PaintFixed` at index `fi` on `pg`, or `nil`.
   (def- owner-fx ((pg we/WebPage) (fi i64)) -> (? wp/PaintFixed) (if (fx< fi 0) nil (wp/at-f (we/webpage-fixeds pg) fi)))
   ;; Look up `AbsLayer` at index `ki0` on `pg` compatible with `fx` (optionally requiring non-empty `esc-depths`).

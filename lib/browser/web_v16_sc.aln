@@ -65,13 +65,13 @@
   ;; Out-of-line monomorphic `(map str bool)` membership helper.
   (def- mb-h ((m (map str bool)) (k str)) -> bool (has m k))
   ;; Out-of-line monomorphic `(map i64 i64)` lookup helper with default `d`.
-  (def- mi-g ((m (map i64 i64)) (k i64) (d i64)) -> i64 (get-or m k d))
+  (def- mi-g ((m (map i64 i64)) (k i64) (d i64)) -> i64 (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line monomorphic `(map i64 i64)` update helper.
   (def- mi-p ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64) (put m k v))
   ;; True when flat HTML5 node `c` in arena `m` is an element node (`kind == 1`).
   (def- nd-el? ((m i64-vec) (c i64)) -> bool (fx= (nd m c 0) 1))
   ;; Out-of-line monomorphic `(map i64 SelNode)` lookup in `sd`.
-  (def- sn-g ((sd SelDoc) (k i64)) -> (? SelNode) (if (fx< (len (seldoc-nodes sd)) 0) (sn-g sd k) (get-or (seldoc-nodes sd) k nil)))
+  (def- sn-g ((sd SelDoc) (k i64)) -> (? SelNode) (if (fx< (len (seldoc-nodes sd)) 0) (sn-g sd k) (get (seldoc-nodes sd) k)))
   ;; Construct an empty SibCache with `hcnt = 0`, `next-sid = 1`, and `ecnt = 0`.
   (def empty-sibcache () -> SibCache (make-sibcache (map) (map) (map) 1048576))
   ;; Return the next suffix/has intern ID allocated in `sc` (1..32768).
@@ -854,7 +854,7 @@
              (ok (and (fx<= prev-comb 2) (fx< (bytes-find-byte s1 0 92) 0) (fx< (bytes-find-byte s1 0 124) 0))))
         (cpx-pf-arms hdoc q? (cdr ps) cb (if ok (cpx-pf-comp hdoc q? (not (fx= prev-comb 0)) s1 0 (len s1) pf) pf)))))
   ;; Out-of-line lookup on complex-rule bucket map `idx`.
-  (def- idx-g ((idx (map str (list CpxRule))) (k str)) -> (list CpxRule) (get-or idx k nil))
+  (def- idx-g ((idx (map str (list CpxRule))) (k str)) -> (list CpxRule) (let ((v (get idx k))) (if (null v) nil v)))
   ;; Launch `cpx-walk` after `cpx-prep-run` finishes compiling all complex rules.
   (def- cpx-launch ((hdoc h5/HtmlDoc) (fl1 i64) (mw i64) (idx (map str (list CpxRule))) (sc SibCache) (want (map str bool)))
       -> (map i64 (pair (list css/CssRule) i64))

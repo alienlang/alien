@@ -1111,7 +1111,7 @@
 
   ;; --- Table & Grid 64-column occupancy helpers (shared by browser.web_grid_table) ---
   ;; Out-of-line `(map i64 i64)` read helper for table/grid occupancy maps.
-  (def- ogi ((m (map i64 i64)) (k i64) (d i64)) -> i64 (get-or m k d))
+  (def- ogi ((m (map i64 i64)) (k i64) (d i64)) -> i64 (let ((v (get m k))) (if (null v) d v)))
   ;; Out-of-line `(map i64 i64)` insert helper for table/grid occupancy maps.
   (def- opi ((m (map i64 i64)) (k i64) (v i64)) -> (map i64 i64) (put m k v))
   ;; True when all `rem` columns starting at `c` are strictly inside `[0, 64)` and unoccupied in `occ`.

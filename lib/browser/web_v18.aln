@@ -29,7 +29,8 @@
                       (layout-affecting bool) (frames (list AnimKeyframeV18)))
   (def- isqrt-go ((n i64) (x i64)) -> i64
     (let ((y (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= y x) x (isqrt-go n y))))
-  (def- isqrt-u ((n i64)) -> i64 (if (fx<= n 0) 0 (isqrt-go n n)))
+  (def- isqrt-u ((n i64)) -> i64
+    (cond ((fx<= n 0) 0) ((fx< n 4) 1) ((fx< n 4503599627370496) (let ((r (f64->int (f64sqrt (f64 n))))) (cond ((fx> (fx* r r) n) (fx- r 1)) ((fx<= (fx* (fx+ r 1) (fx+ r 1)) n) (fx+ r 1)) (t r)))) (t (isqrt-go n (fxshr n 26)))))
   ;; Deterministic Q12 Bhaskara-I integer sine/cosine (zero float, exact at 0/90/180/270 deg).
   (def- sin-q12-0-180 ((d i64)) -> i64
     (let* ((a (if (fx> d 90) (fx- 180 d) d))
