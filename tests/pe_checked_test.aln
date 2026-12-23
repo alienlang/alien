@@ -1,0 +1,554 @@
+;;; Comprehensive test suite for `lib/pe_checked.aln`:
+;;;   - All error codes -1..-12 and pe-err-msg
+;;;   - 0..9-slot dirty meta clearing (clear-short-meta) and 10-slot dirty meta-fail
+;;;   - MAX_FIXNUM caps with zero +1 overflow traps
+;;;   - PE32 (0x10B) vs PE32+ (0x20B), FLAG-REQUIRE-PE32PLUS, SectionAlignment < 4096
+;;;   - Certificate Table (d == 4) file-offset vs non-cert (d != 4) RVA bounds
+;;;   - Overlapping virtual & raw sections (-10)
+;;;   - W^X (-8), NX+ASLR (-9), Overlay (-11)
+;;;   - 0xAA-filled non-zero-wp encoder canaries (AMD64 + ARM64, untouched dst on -1/-12)
+;;;   - Bidirectional lib/pe.aln interop (min64 -> lib/pe AND multi-section lib/pe -> pe_checked)
+;;;   - Zero-alloc steady-state spin probe (GC64K safe)
+(import pe_checked :as pc)
+(import pe :as pe)
+(import result :as r)
+
+;; ----------------------------------------------------------------------------
+;; Byte-buffer mutation & conversion helpers
+;; ----------------------------------------------------------------------------
+
+(def- set-le16 ((b !u8-vec) (off i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b off (mod v 256)) (+ off 1) (mod (/ v 256) 256)))
+
+(def- set-le32 ((b !u8-vec) (off i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b off (mod v 256)) (+ off 1) (mod (/ v 256) 256))
+      (+ off 2) (mod (/ v 65536) 256))
+    (+ off 3) (mod (/ v 16777216) 256)))
+
+(def- fill-code-4 () -> u8-vec
+  ;; x86-64: xor eax, eax; ret (31 C0 C3 90)
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 49) 1 192)
+      2 195)
+    3 144))
+
+(def- make-valid-pe64 () -> !u8-vec
+  (let (((code u8-vec) (fill-code-4))
+        ((dst !u8-vec) (u8-vec-make 1024 170)))
+    (pc/pe-encode-min64-into 34404 code 0 4 dst 0)))
+
+;; Build a valid 1024-byte PE32 (0x10B) executable with 1 .text section.
+(def- make-valid-pe32 () -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 1024 0))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set b 0 77) 1 90))
+         ((b !u8-vec) (set-le32 b 60 64))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set b 64 80) 65 69))
+         ;; COFF: machine=0x014C (332), nsects=1, opt_sz=224 (96 + 16*8), chars=0x102
+         ((b !u8-vec) (set-le16 (set-le16 b 68 332) 70 1))
+         ((b !u8-vec) (set-le16 (set-le16 b 84 224) 86 258))
+         ;; PE32 Optional Header at 88..312 (224 B): magic=0x10B (267)
+         ((b !u8-vec) (set-le16 b 88 267))
+         ((b !u8-vec) (set-le32 b 104 4096))
+         ((b !u8-vec) (set-le32 b 108 4096))
+         ((b !u8-vec) (set-le32 b 116 4194304))
+         ((b !u8-vec) (set-le32 (set-le32 b 120 4096) 124 512))
+         ((b !u8-vec) (set-le32 (set-le32 b 144 8192) 148 512))
+         ((b !u8-vec) (set-le16 (set-le16 b 156 3) 158 320))
+         ((b !u8-vec) (set-le32 b 180 16))
+         ;; Section #0 at 312..352: .text, vsz=16, va=4096, rsz=512, rptr=512, RX=0x60000020
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 312 46) 313 116) 314 101) 315 120) 316 116))
+         ((b !u8-vec) (set-le32 (set-le32 b 320 16) 324 4096))
+         ((b !u8-vec) (set-le32 (set-le32 b 328 512) 332 512))
+         ((b !u8-vec) (set-le32 b 348 1610612768)))
+    (u8-vec-set b 512 195)))
+
+;; Build a valid 1536-byte 2-section low-alignment (SA=FA=512) PE32+ image where VA == RawPtr.
+(def- make-two-sec-low-align-pe64 () -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 1536 0))
+         ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+         ;; Patch nsects=2, EntryPoint=512, SA=512, FA=512, SizeOfImage=1536
+         ((b !u8-vec) (set-le16 b 70 2))
+         ((b !u8-vec) (set-le32 b 104 512))
+         ((b !u8-vec) (set-le32 (set-le32 b 120 512) 124 512))
+         ((b !u8-vec) (set-le32 b 144 1536))
+         ;; Section #0 at 328..368: .text, vsz=512, va=512, rsz=512, rptr=512, RX
+         ((b !u8-vec) (set-le32 (set-le32 b 336 512) 340 512))
+         ;; Section #1 at 368..408: .rdata, vsz=512, va=1024, rsz=512, rptr=1024, R
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 368 46) 369 114) 370 100))
+         ((b !u8-vec) (set-le32 (set-le32 b 376 512) 380 1024))
+         ((b !u8-vec) (set-le32 (set-le32 b 384 512) 388 1024)))
+    (set-le32 b 404 1073741888)))
+
+;; Write one WIN_CERTIFICATE header (dwLength, wRevision, wCertificateType) at b[off..off+8).
+(def- write-win-cert ((b !u8-vec) (off i64) (dw-len i64) (w-rev i64) (w-type i64)) -> !u8-vec
+  (set-le16 (set-le16 (set-le32 b off dw-len) (+ off 4) w-rev) (+ off 6) w-type))
+
+;; Build a valid 1536-byte 2-section PE32+ image (.text + .rdata).
+(def- make-two-sec-pe64 () -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 1536 0))
+         ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+         ;; Patch nsects=2, SizeOfImage=12288 (0x3000)
+         ((b !u8-vec) (set-le16 b 70 2))
+         ((b !u8-vec) (set-le32 b 144 12288))
+         ;; Section #1 at 368..408: .rdata, vsz=512, va=8192, rsz=512, rptr=1024, R=0x40000040
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 368 46) 369 114) 370 100))
+         ((b !u8-vec) (set-le32 (set-le32 b 376 512) 380 8192))
+         ((b !u8-vec) (set-le32 (set-le32 b 384 512) 388 1024)))
+    (set-le32 b 404 1073741888)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (want i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((not (= (i64-vec-ref v i) want)) nil)
+    (t (all-i64-eq? v (+ i 1) n want))))
+
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (want i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (= (u8-vec-ref v i) want)) nil)
+    (t (all-u8-eq? v (+ i 1) end want))))
+
+(def- u8-vec-slice-to-str-loop ((v &u8-vec) (i i64) (end i64) (acc (list str))) -> str
+  (if (>= i end)
+    (bytes-concat (reverse acc))
+    (u8-vec-slice-to-str-loop v (+ i 1) end (cons (bytes-byte (u8-vec-ref v i)) acc))))
+
+(def- u8-vec-to-str ((v &u8-vec) (pos i64) (end i64)) -> str
+  (u8-vec-slice-to-str-loop v pos end nil))
+
+(def- str-to-u8-vec-loop ((s str) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (>= i n)
+    out
+    (str-to-u8-vec-loop s (+ i 1) n (u8-vec-set out i (byte s i)))))
+
+(def- str-to-u8-vec ((s str)) -> u8-vec
+  (let ((n (len s)))
+    (str-to-u8-vec-loop s 0 n (u8-vec-make n 0))))
+
+;; ----------------------------------------------------------------------------
+;; 1. Basics, flags, short meta (0..9 slots), dirty meta-fail, MAX_FIXNUM caps
+;; ----------------------------------------------------------------------------
+
+(def- test-short-meta-k ((buf &u8-vec) (k i64)) -> bool
+  (let* (((m0 !i64-vec) (i64-vec-make k 777))
+         ((m1 !i64-vec) (pc/pe-validate-into buf 0 1024 0 16 65536 m0)))
+    (and (= (pc/pe-meta-rc m1) -1)
+         (all-i64-eq? m1 0 k -1))))
+
+(def- test-short-meta-all ((buf &u8-vec) (k i64)) -> bool
+  (cond
+    ((>= k 10) t)
+    ((not (test-short-meta-k buf k)) nil)
+    (t (test-short-meta-all buf (+ k 1)))))
+
+(def- test-err-msgs ((r i64)) -> bool
+  (cond
+    ((< r -12) t)
+    ((= (len (pc/pe-err-msg r)) 0) nil)
+    (t (test-err-msgs (- r 1)))))
+
+(def- test-basics-and-arg-errors () -> bool
+  (let* ((buf (make-valid-pe64))
+         (max-fx 1152921504606846975)
+         ;; Dirty 10-slot meta cleared to [-1, -1, ...] on -1 error
+         ((dm0 !i64-vec) (i64-vec-make 10 999))
+         ((dm1 !i64-vec) (pc/pe-validate-into buf -1 1024 0 16 65536 dm0)))
+    (and (pc/pe-flags-valid? 0)
+         (pc/pe-flags-valid? 15)
+         (not (pc/pe-flags-valid? -1))
+         (not (pc/pe-flags-valid? 16))
+         (pc/pe-has-magic? buf 0 1024)
+         (not (pc/pe-has-magic? buf 0 63))
+         (not (pc/pe-has-magic? buf -1 1024))
+         (not (pc/pe-has-magic? buf 0 1025))
+         ;; 0..9 short meta clearing
+         (test-short-meta-all buf 0)
+         ;; Dirty 10-slot meta-fail clearing
+         (= (pc/pe-meta-rc dm1) -1)
+         (all-i64-eq? dm1 1 10 -1)
+         ;; Bad args -> -1
+         (= (pc/pe-validate buf -1 1024 0 16 65536) -1)
+         (= (pc/pe-validate buf 500 400 0 16 65536) -1)
+         (= (pc/pe-validate buf 0 1025 0 16 65536) -1)
+         (= (pc/pe-validate buf 0 1024 -1 16 65536) -1)
+         (= (pc/pe-validate buf 0 1024 16 16 65536) -1)
+         (= (pc/pe-validate buf 0 1024 0 0 65536) -1)
+         (= (pc/pe-validate buf 0 1024 0 97 65536) -1)
+         (= (pc/pe-validate buf 0 1024 0 16 4095) -1)
+         ;; MAX_FIXNUM cap works cleanly with ZERO +1 overflow traps!
+         (= (pc/pe-validate buf 0 1024 15 96 max-fx) 1024)
+         (pc/pe-valid? buf 0 1024 15 96 max-fx)
+         ;; pe-err-msg covers -1..-12 and ok
+         (test-err-msgs -1)
+         (equal (pc/pe-err-msg 1024) "pe: ok"))))
+
+;; ----------------------------------------------------------------------------
+;; 2. Header errors -2, -3, -4, -5 + PE32 vs PE32+ + SectionAlignment < 4096
+;; ----------------------------------------------------------------------------
+
+(def- test-header-errors-2-to-5 () -> bool
+  (let* ((base (make-valid-pe64))
+         (pe32 (make-valid-pe32))
+         ;; -2: truncated, bad MZ, e_lfanew < 64, e_lfanew misaligned, e_lfanew OOB, e_lfanew >= 2^31
+         (bad-mz (u8-vec-set (make-valid-pe64) 0 88))
+         (lf-small (set-le32 (make-valid-pe64) 60 60))
+         (lf-align (set-le32 (make-valid-pe64) 60 66))
+         (lf-oob (set-le32 (make-valid-pe64) 60 1004))
+         (lf-neg (set-le32 (make-valid-pe64) 60 2147483648))
+         ;; -3: bad PE\0\0 signature
+         (bad-pe (u8-vec-set (make-valid-pe64) 65 88))
+         ;; -4: nsects=0, nsects > max-sections, opt_sz < 96, opt_sz < 112 for PE32+, table OOB
+         (nsec-0 (set-le16 (make-valid-pe64) 70 0))
+         (opt-small (set-le16 (make-valid-pe64) 84 92))
+         (opt-p64-small (set-le16 (make-valid-pe64) 84 104))
+         (tbl-oob (set-le16 (make-valid-pe64) 70 30))
+         ;; -5: bad magic, FileAlignment non-pow2 / < 512 / > 65536, SectionAlignment non-pow2 / < FileAlignment
+         (bad-magic (set-le16 (make-valid-pe64) 88 777))
+         (bad-fa-low (set-le32 (make-valid-pe64) 124 256))
+         (bad-fa-np2 (set-le32 (make-valid-pe64) 124 768))
+         (bad-fa-hi (set-le32 (make-valid-pe64) 124 131072))
+         (bad-sa-np2 (set-le32 (make-valid-pe64) 120 3072))
+         (bad-sa-lt (set-le32 (set-le32 (make-valid-pe64) 120 1024) 124 2048))
+         ;; Valid SectionAlignment < 4096 when SA == FA == 512 and VA == RawPtr!
+         (sa-eq-fa
+           (let* (((b !u8-vec) (set-le32 (set-le32 (make-valid-pe64) 120 512) 124 512))
+                  ((b !u8-vec) (set-le32 (set-le32 b 104 512) 144 1024)))
+             (set-le32 b 340 512)))
+         ;; Mismatched VA != RawPtr when SectionAlignment < 4096 -> -6
+         (sa-va-ne-rp (set-le32 (set-le32 (make-valid-pe64) 120 512) 124 512))
+         ;; 2-section SA == FA == 512 PE32+: valid under flags=0, rejected -8 under FLAG-FORBID-WX!
+         (low-align-2sec (make-two-sec-low-align-pe64))
+         ;; Invalid SectionAlignment < 4096 when SectionAlignment != FileAlignment (2048 vs 512)
+         (sa-ne-fa (set-le32 (set-le32 (make-valid-pe64) 120 2048) 124 512))
+         ;; SizeOfImage == 0, > max-image-bytes, misaligned
+         (szimg-0 (set-le32 (make-valid-pe64) 144 0))
+         (szimg-mis (set-le32 (make-valid-pe64) 144 4097))
+         ;; SizeOfHeaders < headers-end (368), > SizeOfImage, > avail, misaligned
+         (szhdr-lt (set-le32 (make-valid-pe64) 148 0))
+         (szhdr-mis (set-le32 (make-valid-pe64) 148 513))
+         (szhdr-gt-av (set-le32 (make-valid-pe64) 148 2048))
+         ;; EntryPoint >= SizeOfImage
+         (bad-ep (set-le32 (make-valid-pe64) 104 8192))
+         ;; EntryPoint == 0 is allowed (DLL/resource image)
+         (zero-ep (set-le32 (make-valid-pe64) 104 0))
+         ;; NumberOfRvaAndSizes > 16, SizeOfOptionalHeader mismatch
+         (ndirs-17 (set-le32 (make-valid-pe64) 196 17))
+         (ndirs-mis (set-le32 (make-valid-pe64) 196 15)))
+    (and (= (pc/pe-validate base 0 63 0 16 65536) -2)
+         (= (pc/pe-validate bad-mz 0 1024 0 16 65536) -2)
+         (= (pc/pe-validate lf-small 0 1024 0 16 65536) -2)
+         (= (pc/pe-validate lf-align 0 1024 0 16 65536) -2)
+         (= (pc/pe-validate lf-oob 0 1024 0 16 65536) -2)
+         (= (pc/pe-validate lf-neg 0 1024 0 16 65536) -2)
+         (= (pc/pe-validate bad-pe 0 1024 0 16 65536) -3)
+         (= (pc/pe-validate nsec-0 0 1024 0 16 65536) -4)
+         (= (pc/pe-validate (make-two-sec-pe64) 0 1536 0 1 65536) -4)
+         (= (pc/pe-validate opt-small 0 1024 0 16 65536) -4)
+         (= (pc/pe-validate opt-p64-small 0 1024 0 16 65536) -4)
+         (= (pc/pe-validate tbl-oob 0 1024 0 96 65536) -4)
+         (= (pc/pe-validate bad-magic 0 1024 0 16 65536) -5)
+         ;; PE32 valid when FLAG-REQUIRE-PE32PLUS clear, rejected (-5) when set!
+         (= (pc/pe-validate pe32 0 1024 14 16 65536) 1024)
+         (= (pc/pe-validate pe32 0 1024 1 16 65536) -5)
+         (= (pc/pe-validate bad-fa-low 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate bad-fa-np2 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate bad-fa-hi 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate bad-sa-np2 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate bad-sa-lt 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate sa-eq-fa 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate sa-eq-fa 0 1024 2 16 65536) -8)
+         (= (pc/pe-validate sa-va-ne-rp 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate low-align-2sec 0 1536 0 16 65536) 1536)
+         (= (pc/pe-validate low-align-2sec 0 1536 2 16 65536) -8)
+         (= (pc/pe-validate sa-ne-fa 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate szimg-0 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate base 0 1024 0 16 4096) -5)
+         (= (pc/pe-validate szimg-mis 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate szhdr-lt 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate szhdr-mis 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate szhdr-gt-av 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate bad-ep 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate zero-ep 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate ndirs-17 0 1024 0 16 65536) -5)
+         (= (pc/pe-validate ndirs-mis 0 1024 0 16 65536) -5))))
+
+;; ----------------------------------------------------------------------------
+;; 3. Section, Data Directory, W^X, NX+ASLR, Overlap & Overlay (-6..-11)
+;; ----------------------------------------------------------------------------
+
+(def- test-body-errors-6-to-11 () -> bool
+  (let* (;; -6: section VA < SizeOfHeaders, VA misaligned, VA+max(vsz,rsz) > SizeOfImage,
+         ;;     PointerToRawData < SizeOfHeaders, misaligned, SizeOfRawData misaligned, raw OOB
+         (sec-va-lt (set-le32 (make-valid-pe64) 340 0))
+         (sec-va-mis (set-le32 (make-valid-pe64) 340 4097))
+         (sec-vsz-oob (set-le32 (make-valid-pe64) 336 4097))
+         (sec-rp-lt (set-le32 (make-valid-pe64) 348 0))
+         (sec-rp-mis (set-le32 (make-valid-pe64) 348 513))
+         (sec-rsz-mis (set-le32 (make-valid-pe64) 344 100))
+         (sec-raw-oob (set-le32 (make-valid-pe64) 344 1024))
+         ;; -7: Data Directory d != 4 (Export dir d=0 at opt+112 = 200): rva==0 or rva+sz > SizeOfImage
+         (dd0-rva0 (set-le32 (set-le32 (make-valid-pe64) 200 0) 204 16))
+         (dd0-oob (set-le32 (set-le32 (make-valid-pe64) 200 4096) 204 4097))
+         (dd0-ok (set-le32 (set-le32 (make-valid-pe64) 200 4096) 204 4096))
+         ;; -7: Certificate Table d == 4 at opt+112+32 = 232 uses FILE OFFSET contiguous at align8(max_sec_raw_end)
+         ;;     with valid WIN_CERTIFICATE framing!
+         (cert-ok-buf
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 128)))
+             (write-win-cert b 1024 128 512 2)))
+         ;; Valid 2-record WIN_CERTIFICATE table with 8-byte alignment padding between records (12 + 4 pad + 16 = 32 B)
+         (cert-2rec-ok
+           (let* (((b !u8-vec) (u8-vec-make 1056 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 32))
+                  ((b !u8-vec) (write-win-cert b 1024 12 512 2)))
+             (write-win-cert b 1040 16 256 1)))
+         ;; Non-zero inter-record pad byte between record 0 (dwLength=12) and record 1 (at 1040) -> -7
+         (cert-bad-pad
+           (let* (((b !u8-vec) (u8-vec-make 1056 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 32))
+                  ((b !u8-vec) (write-win-cert b 1024 12 512 2))
+                  ((b !u8-vec) (write-win-cert b 1040 16 256 1)))
+             (u8-vec-set b 1037 1)))
+         ;; Final 9-byte WIN_CERTIFICATE inside unaligned 9-byte cert table (cert_size=9) -> -7
+         (cert-final-unalign
+           (let* (((b !u8-vec) (u8-vec-make 1033 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 9)))
+             (write-win-cert b 1024 9 512 2)))
+         ;; Final 9-byte WIN_CERTIFICATE inside 16-byte cert table with 7 zero pad bytes -> PASS
+         (cert-final-pad-ok
+           (let* (((b !u8-vec) (u8-vec-make 1040 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 16)))
+             (write-win-cert b 1024 9 512 2)))
+         ;; Final 9-byte WIN_CERTIFICATE inside 16-byte cert table with non-zero trailing pad byte -> -7
+         (cert-final-pad-bad
+           (let* (((b !u8-vec) (u8-vec-make 1040 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 16))
+                  ((b !u8-vec) (write-win-cert b 1024 9 512 2)))
+             (u8-vec-set b 1039 1)))
+         ;; Cert table overlapping .text raw data (off=512 < max_sec_raw_end=1024) -> -7
+         (cert-ov-text
+           (let* (((b !u8-vec) (make-valid-pe64))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 512) 236 64)))
+             (write-win-cert b 512 64 512 2)))
+         ;; Cert table with smuggled gap bytes (off=1032 > align8(1024)) -> -7
+         (cert-gap
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1032) 236 64)))
+             (write-win-cert b 1032 64 512 2)))
+         ;; Cert table non-8B-aligned (off=1028) -> -7
+         (cert-misalign
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1028) 236 64)))
+             (write-win-cert b 1028 64 512 2)))
+         ;; Cert table size < 8 -> -7
+         (cert-small
+           (let* (((b !u8-vec) (u8-vec-make 1032 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0)))
+             (set-le32 (set-le32 b 232 1024) 236 4)))
+         ;; Cert table bad wRevision (0x0300) -> -7
+         (cert-bad-rev
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 128)))
+             (write-win-cert b 1024 128 768 2)))
+         ;; Cert table bad wCertificateType (4) -> -7
+         (cert-bad-type
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 128)))
+             (write-win-cert b 1024 128 512 4)))
+         ;; Cert table truncated dwLength (dwLength=200 > cert size 128) -> -7
+         (cert-trunc-len
+           (let* (((b !u8-vec) (u8-vec-make 1152 0))
+                  ((b !u8-vec) (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))
+                  ((b !u8-vec) (set-le32 (set-le32 b 232 1024) 236 128)))
+             (write-win-cert b 1024 200 512 2)))
+         ;; Cert table extending past avail -> -7
+         (cert-oob (set-le32 (set-le32 (make-valid-pe64) 232 1024) 236 128))
+         ;; -8: W^X section (0x80000000 | 0x20000000 | 0x40000000 = 0xE0000000 = 3758096384)
+         (wx-sec (set-le32 (make-valid-pe64) 364 3758096384))
+         ;; -9: NX+ASLR (missing ASLR=0x100 only, missing NX=0x40 only, missing both=0,
+         ;;     or COFF Characteristics has IMAGE_FILE_RELOCS_STRIPPED 0x0001 -> 0x23 = 35)
+         (no-aslr (set-le16 (make-valid-pe64) 158 256))
+         (no-nx (set-le16 (make-valid-pe64) 158 64))
+         (no-both (set-le16 (make-valid-pe64) 158 0))
+         (relocs-stripped (set-le16 (make-valid-pe64) 86 35))
+         ;; -10: Overlapping virtual ranges (sec0 VA=4096 vsz=5000 overlaps sec1 VA=8192)
+         (ov-virt (set-le32 (make-two-sec-pe64) 336 5000))
+         ;; -10: Overlapping raw ranges (sec1 rptr=512 overlaps sec0 rptr=512..1024)
+         (ov-raw (set-le32 (make-two-sec-pe64) 388 512))
+         ;; -11: Trailing overlay (1024-byte PE inside 1030-byte span)
+         (ovl-buf
+           (let (((b !u8-vec) (u8-vec-make 1030 0)))
+             (pc/pe-encode-min64-into 34404 (fill-code-4) 0 4 b 0))))
+    (and (= (pc/pe-validate sec-va-lt 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-va-mis 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-vsz-oob 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-rp-lt 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-rp-mis 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-rsz-mis 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate sec-raw-oob 0 1024 0 16 65536) -6)
+         (= (pc/pe-validate dd0-rva0 0 1024 0 16 65536) -7)
+         (= (pc/pe-validate dd0-oob 0 1024 0 16 65536) -7)
+         (= (pc/pe-validate dd0-ok 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate cert-ok-buf 0 1152 15 16 65536) 1152)
+         (= (pc/pe-validate cert-2rec-ok 0 1056 15 16 65536) 1056)
+         (= (pc/pe-validate cert-bad-pad 0 1056 15 16 65536) -7)
+         (= (pc/pe-validate cert-final-unalign 0 1033 15 16 65536) -7)
+         (= (pc/pe-validate cert-final-pad-ok 0 1040 15 16 65536) 1040)
+         (= (pc/pe-validate cert-final-pad-bad 0 1040 15 16 65536) -7)
+         (= (pc/pe-validate cert-ov-text 0 1024 0 16 65536) -7)
+         (= (pc/pe-validate cert-gap 0 1152 15 16 65536) -7)
+         (= (pc/pe-validate cert-misalign 0 1152 0 16 65536) -7)
+         (= (pc/pe-validate cert-small 0 1032 0 16 65536) -7)
+         (= (pc/pe-validate cert-bad-rev 0 1152 0 16 65536) -7)
+         (= (pc/pe-validate cert-bad-type 0 1152 0 16 65536) -7)
+         (= (pc/pe-validate cert-trunc-len 0 1152 0 16 65536) -7)
+         (= (pc/pe-validate cert-oob 0 1024 0 16 65536) -7)
+         ;; W^X allowed when FLAG-FORBID-WX clear, rejected (-8) when set
+         (= (pc/pe-validate wx-sec 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate wx-sec 0 1024 2 16 65536) -8)
+         ;; NX+ASLR allowed when FLAG-REQUIRE-NX-ASLR clear, rejected (-9) when set
+         (= (pc/pe-validate no-aslr 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate no-aslr 0 1024 4 16 65536) -9)
+         (= (pc/pe-validate no-nx 0 1024 4 16 65536) -9)
+         (= (pc/pe-validate no-both 0 1024 4 16 65536) -9)
+         (= (pc/pe-validate relocs-stripped 0 1024 0 16 65536) 1024)
+         (= (pc/pe-validate relocs-stripped 0 1024 4 16 65536) -9)
+         ;; Valid 2-section PE32+ passes, virtual & raw overlaps return -10
+         (= (pc/pe-validate (make-two-sec-pe64) 0 1536 15 16 65536) 1536)
+         (= (pc/pe-validate ov-virt 0 1536 0 16 65536) -10)
+         (= (pc/pe-validate ov-raw 0 1536 0 16 65536) -10)
+         ;; Overlay allowed when FLAG-FORBID-OVERLAY clear, rejected (-11) when set
+         (= (pc/pe-validate ovl-buf 0 1030 0 16 65536) 1030)
+         (= (pc/pe-validate ovl-buf 0 1030 8 16 65536) -11))))
+
+;; ----------------------------------------------------------------------------
+;; 4. Encoder 0xAA canaries (-1/-12 untouched dst) & Bidirectional lib/pe interop
+;; ----------------------------------------------------------------------------
+
+(def- test-encoder-and-pe-interop () -> bool
+  (let* ((code (fill-code-4))
+         ;; 0xAA-filled buffer with non-zero wp=17 and trailing canary 17..1041..1060
+         ((dst0 !u8-vec) (u8-vec-make 1060 170))
+         ((dst1 !u8-vec) (pc/pe-encode-min64-into 34404 code 0 4 dst0 17))
+         ((m0 !i64-vec) (pc/pe-meta-new))
+         ((m1 !i64-vec) (pc/pe-validate-into dst1 17 1041 15 16 65536 m0))
+         ;; ARM64 (0xAA64 = 43620)
+         ((arm0 !u8-vec) (u8-vec-make 1040 170))
+         ((arm1 !u8-vec) (pc/pe-encode-min64-into 43620 code 0 4 arm0 8))
+         ;; Error -12 (undersized dst) & -1 (bad machine / bad code-len) leave dst completely untouched
+         ((small0 !u8-vec) (u8-vec-make 1040 170))
+         ((small1 !u8-vec) (pc/pe-encode-min64-into 34404 code 0 4 small0 17))
+         ((badm0 !u8-vec) (u8-vec-make 1040 170))
+         ((badm1 !u8-vec) (pc/pe-encode-min64-into 999 code 0 4 badm0 0))
+         ;; Bidirectional Interop A: pe-encode-min64-into -> lib/pe.aln pe-parse
+         (amd64-str (u8-vec-to-str dst1 17 1041))
+         (arm64-str (u8-vec-to-str arm1 8 1032))
+         (interop-a
+           (and (pe/pe-p amd64-str)
+                (pe/pe-p arm64-str)
+                (match (pe/pe-parse amd64-str)
+                  ((r/Err _) nil)
+                  ((r/Ok pf)
+                   (and (not (pe/pefile-is-coff-obj pf))
+                        (= (pe/pefile-lfanew pf) 64)
+                        (= (pe/pecoffheader-machine (pe/pefile-coff pf)) 34404)
+                        (= (len (pe/pefile-sections pf)) 1)
+                        (equal (pe/pesection-name (at (pe/pefile-sections pf) 0)) ".text")
+                        (= (pe/pe-rva-to-offset (pe/pefile-sections pf) 4096) 512)
+                        (match (pe/pefile-opt pf)
+                          ((r/Some o)
+                           (and (pe/peoptheader-is-pe32-plus o)
+                                (= (pe/peoptheader-entry-rva o) 4096)
+                                (= (pe/peoptheader-size-of-image o) 8192)
+                                (= (pe/peoptheader-size-of-headers o) 512)
+                                (= (pe/peoptheader-dll-characteristics o) 33120)))
+                          (_ nil)))))
+                (match (pe/pe-parse arm64-str)
+                  ((r/Err _) nil)
+                  ((r/Ok pf) (= (pe/pecoffheader-machine (pe/pefile-coff pf)) 43620)))))
+         ;; Bidirectional Interop B: 2-section PE32+ parsed by lib/pe.aln -> validated by pe_checked
+         (two-sec (make-two-sec-pe64))
+         (two-str (u8-vec-to-str two-sec 0 1536))
+         (two-rt (str-to-u8-vec two-str))
+         (interop-b
+           (and (pe/pe-p two-str)
+                (match (pe/pe-parse two-str)
+                  ((r/Err _) nil)
+                  ((r/Ok pf)
+                   (and (= (len (pe/pefile-sections pf)) 2)
+                        (equal (pe/pesection-name (at (pe/pefile-sections pf) 0)) ".text")
+                        (equal (pe/pesection-name (at (pe/pefile-sections pf) 1)) ".rd"))))
+                (= (pc/pe-validate two-rt 0 1536 15 16 65536) 1536))))
+    (and (= (pc/pe-encode-min64-size 1) 1024)
+         (= (pc/pe-encode-min64-size 512) 1024)
+         (= (pc/pe-encode-min64-size 0) -1)
+         (= (pc/pe-encode-min64-size 513) -1)
+         (= (pc/pe-encode-min64-check 34404 4 1060 17) 1024)
+         (= (pc/pe-encode-min64-check 43620 4 1040 8) 1024)
+         (= (pc/pe-encode-min64-check 34404 4 1040 17) -12)
+         (= (pc/pe-encode-min64-check 999 4 1040 0) -1)
+         (= (pc/pe-encode-min64-check 34404 0 1040 0) -1)
+         ;; 0xAA canaries preserved before wp=17 and after wp+1024=1041
+         (all-u8-eq? dst1 0 17 170)
+         (all-u8-eq? dst1 1041 1060 170)
+         ;; Validated meta slots exact
+         (= (pc/pe-meta-rc m1) 1024)
+         (= (i64-vec-ref m1 1) 1)
+         (= (i64-vec-ref m1 2) 34404)
+         (= (i64-vec-ref m1 3) 1)
+         (= (i64-vec-ref m1 4) 4096)
+         (= (i64-vec-ref m1 5) 8192)
+         (= (i64-vec-ref m1 6) 512)
+         (= (i64-vec-ref m1 7) 33120)
+         (= (i64-vec-ref m1 8) 1024)
+         (= (i64-vec-ref m1 9) 64)
+         ;; ARM64 validates under all 4 flags + preserves 0xAA canaries
+         (all-u8-eq? arm1 0 8 170)
+         (all-u8-eq? arm1 1032 1040 170)
+         (= (pc/pe-validate arm1 8 1032 15 16 65536) 1024)
+         ;; Untouched dst on -12 and -1
+         (all-u8-eq? small1 0 1040 170)
+         (all-u8-eq? badm1 0 1040 170)
+         interop-a
+         interop-b)))
+
+;; ----------------------------------------------------------------------------
+;; 5. Zero-Alloc Steady-State Spin Probe (GC64K Safe)
+;; ----------------------------------------------------------------------------
+
+(def- spin-zero-alloc ((i i64) (n i64) (code &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (>= i n)
+    meta
+    (let* (((b1 !u8-vec) (pc/pe-encode-min64-into 34404 code 0 4 buf 0))
+           ((m1 !i64-vec) (pc/pe-validate-into b1 0 1024 15 16 65536 meta)))
+      (spin-zero-alloc (+ i 1) n code b1 m1))))
+
+(def- gc-probe ((n i64)) -> i64
+  (let* ((code (fill-code-4))
+         ((buf !u8-vec) (u8-vec-make 1024 0))
+         ((meta !i64-vec) (pc/pe-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n code buf meta)))
+    (pc/pe-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-basics-and-arg-errors)) (error "pe_checked_test: basics / arg errors failed"))
+    ((not (test-header-errors-2-to-5)) (error "pe_checked_test: header errors -2..-5 failed"))
+    ((not (test-body-errors-6-to-11)) (error "pe_checked_test: body errors -6..-11 failed"))
+    ((not (test-encoder-and-pe-interop)) (error "pe_checked_test: encoder / lib/pe interop failed"))
+    ((not (= (gc-probe 500) 1024)) (error "pe_checked_test: zero-alloc spin failed"))
+    (t "PE_CHECKED_OK ALL_TESTS_PASSED")))

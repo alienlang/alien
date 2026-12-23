@@ -1,0 +1,671 @@
+;;; Pure, zero-alloc Microsoft PE/COFF (PE32 0x10B & PE32+ 0x20B) Anti-CVE
+;;; Executable Structural Validator & Canonical Minimal PE32+ Checked Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Error codes (-1..-12):
+;;;   -1  bad args (pos < 0, end < pos, end > len(buf), len(meta) < 10,
+;;;       bad flags not in 0..15, max-sections not in 1..96,
+;;;       max-image-bytes < 4096)
+;;;   -2  truncated (< 64 B) or invalid DOS "MZ" header, or e_lfanew < 64,
+;;;       e_lfanew >= 2^31, e_lfanew > avail - 24, or (e_lfanew & 3) != 0
+;;;   -3  invalid PE signature ("PE\0\0" at e_lfanew)
+;;;   -4  COFF File Header invalid (NumberOfSections == 0 || > max-sections,
+;;;       SizeOfOptionalHeader < 96 for PE32 or < 112 for PE32+, or
+;;;       e_lfanew + 24 + SizeOfOptionalHeader + 40 * NumberOfSections > avail)
+;;;   -5  Optional Header invalid (magic not 0x10B/0x20B, FLAG-REQUIRE-PE32PLUS
+;;;       on PE32, FileAlignment not pow2 in 512..65536, SectionAlignment not
+;;;       pow2 or < FileAlignment (or != FileAlignment when < 4096),
+;;;       SizeOfImage == 0 / > max-image-bytes / misaligned,
+;;;       SizeOfHeaders < headers-end / > SizeOfImage / > avail / misaligned,
+;;;       AddressOfEntryPoint >= SizeOfImage when non-zero,
+;;;       NumberOfRvaAndSizes > 16, or SizeOfOptionalHeader mismatch)
+;;;   -6  Section Table invalid (VirtualAddress < SizeOfHeaders / misaligned /
+;;;       >= SizeOfImage, VirtualAddress + max(VirtualSize, SizeOfRawData) >
+;;;       SizeOfImage, or for SizeOfRawData > 0: PointerToRawData <
+;;;       SizeOfHeaders / misaligned, SizeOfRawData not aligned to FileAlignment,
+;;;       PointerToRawData != VirtualAddress when SectionAlignment < 4096, or
+;;;       PointerToRawData + SizeOfRawData > avail)
+;;;   -7  Data Directory invalid (for size > 0: Certificate Table d==4 requires
+;;;       off == align8(max_sec_raw_end), zero pad in [max_sec_raw_end..off),
+;;;       off + size <= avail, size >= 8, and valid WIN_CERTIFICATE framing;
+;;;       all other directories d!=4 require rva != 0 and rva + size <= SizeOfImage)
+;;;   -8  W^X policy violation under FLAG-FORBID-WX (SectionAlignment < 4096,
+;;;       or section has both IMAGE_SCN_MEM_WRITE 0x80000000 and
+;;;       IMAGE_SCN_MEM_EXECUTE 0x20000000)
+;;;   -9  NX / ASLR policy violation under FLAG-REQUIRE-NX-ASLR (COFF
+;;;       Characteristics has IMAGE_FILE_RELOCS_STRIPPED 0x0001, or missing
+;;;       DYNAMIC_BASE 0x0040 or NX_COMPAT 0x0100 in DllCharacteristics)
+;;;  -10  Overlapping sections (virtual [VA, VA+max(VSz,RSz)) or raw
+;;;       [PtrRaw, PtrRaw+RSz) overlap across distinct sections)
+;;;  -11  Unexpected trailing overlay bytes past max_raw_end under
+;;;       FLAG-FORBID-OVERLAY
+;;;  -12  Encoder destination buffer too small (leaving dst untouched)
+;;;
+;;; Flags (0..15):
+;;;   1=FLAG-REQUIRE-PE32PLUS, 2=FLAG-FORBID-WX,
+;;;   4=FLAG-REQUIRE-NX-ASLR, 8=FLAG-FORBID-OVERLAY.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both
+;;; success and error; undersized < 10-slot meta has slots 0..len(meta)-1
+;;; cleared to -1):
+;;;   [0]=rc (avail = end - pos >= 64 on ok, -1..-11 on fail),
+;;;   [1]=is_pe32_plus (0|1), [2]=machine, [3]=num_sections,
+;;;   [4]=entry_rva, [5]=size_of_image, [6]=size_of_headers,
+;;;   [7]=dll_characteristics, [8]=max_raw_end, [9]=e_lfanew.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module pe_checked
+  (export pe-flags-valid? pe-has-magic? pe-meta-new pe-meta-rc
+          pe-validate-into pe-validate pe-valid?
+          pe-encode-min64-size pe-encode-min64-check pe-encode-min64-into
+          pe-err-msg)
+
+  ;; --------------------------------------------------------------------------
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & 10-Slot Metadata Helpers
+  ;; --------------------------------------------------------------------------
+
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 16-bit integer `v` into `dst[p..p+2)`.
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (mod v 256)) (+ p 1) (mod (/ v 256) 256)))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 dst p (mod v 256)) (+ p 1) (mod (/ v 256) 256))
+        (+ p 2) (mod (/ v 65536) 256))
+      (+ p 3) (mod (/ v 16777216) 256)))
+
+  ;; True iff `x` is a positive power of two in 32-bit unsigned range.
+  (def- pow2-u32? ((x i64)) -> bool
+    (case x
+      ((1 2 4 8 16 32 64 128 256 512 1024 2048 4096 8192 16384 32768
+        65536 131072 262144 524288 1048576 2097152 4194304 8388608
+        16777216 33554432 67108864 134217728 268435456 536870912
+        1073741824 2147483648)
+       t)
+      (else nil)))
+
+  ;; True iff `x` is divisible by positive `align`.
+  (def- aligned? ((x i64) (align i64)) -> bool
+    (if (<= align 0) nil (= (mod x align) 0)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def pe-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def pe-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / validated image span from `meta[0]` (`-1` if `< 10` slots).
+  (def pe-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear slots `1..9` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` to `-1` for short `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every available slot of an undersized `meta` (`0..len(meta)-1`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; --------------------------------------------------------------------------
+  ;; 2. DOS Header, PE Signature, COFF Header & Optional Header Validation
+  ;; --------------------------------------------------------------------------
+
+  ;; True iff `buf[pe-off..pe-off+4)` equals `"PE\0\0"`.
+  (def- pe-sig-ok? ((buf &u8-vec) (pe-off i64)) -> bool
+    (and (= (get-u8 buf pe-off) 80)
+         (= (get-u8 buf (+ pe-off 1)) 69)
+         (= (get-u8 buf (+ pe-off 2)) 0)
+         (= (get-u8 buf (+ pe-off 3)) 0)))
+
+  ;; True iff `buf[pos..end)` begins with DOS `"MZ"` and valid `e_lfanew` -> `"PE\0\0"`.
+  (def pe-has-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (< (- end pos) 64)
+            (not (= (get-u8 buf pos) 77))
+            (not (= (get-u8 buf (+ pos 1)) 90)))
+      nil
+      (let ((lf (get-le32 buf (+ pos 60)))
+            (avail (- end pos)))
+        (and (>= lf 64)
+             (< lf 2147483648)
+             (<= lf (- avail 24))
+             (= (mod lf 4) 0)
+             (pe-sig-ok? buf (+ pos lf))))))
+
+  ;; Validate DOS header, PE signature, and COFF header (`0` on ok, `-2..-4` on fail).
+  (def- validate-dos-coff ((buf &u8-vec) (pos i64) (avail i64) (max-sections i64)) -> i64
+    (cond
+      ((< avail 64) -2)
+      ((or (not (= (get-u8 buf pos) 77)) (not (= (get-u8 buf (+ pos 1)) 90))) -2)
+      (t
+       (let ((lf (get-le32 buf (+ pos 60))))
+         (cond
+           ((or (< lf 64) (>= lf 2147483648) (> lf (- avail 24)) (not (= (mod lf 4) 0))) -2)
+           ((not (pe-sig-ok? buf (+ pos lf))) -3)
+           (t
+            (let* ((coff-off (+ (+ pos lf) 4))
+                   (nsects (get-le16 buf (+ coff-off 2)))
+                   (opt-sz (get-le16 buf (+ coff-off 16)))
+                   (after-coff (- (- avail lf) 24)))
+              (cond
+                ((or (= nsects 0) (> nsects max-sections)) -4)
+                ((< opt-sz 96) -4)
+                ((> (+ opt-sz (* nsects 40)) after-coff) -4)
+                (t 0)))))))))
+
+  ;; Validate PE32/PE32+ Optional Header fields (`0` on ok, `-4` or `-5` on fail).
+  (def- validate-opt-hdr ((buf &u8-vec) (opt-off i64) (opt-sz i64) (hdrs-end i64)
+                          (avail i64) (flags i64) (max-image-bytes i64)) -> i64
+    (let ((magic (get-le16 buf opt-off)))
+      (cond
+        ((and (not (= magic 267)) (not (= magic 523))) -5)
+        ((and (= magic 523) (< opt-sz 112)) -4)
+        ((and (= magic 267) (flag-set? flags 1)) -5)
+        (t
+         (let* ((p64 (= magic 523))
+                (base-sz (if p64 112 96))
+                (entry-rva (get-le32 buf (+ opt-off 16)))
+                (sec-align (get-le32 buf (+ opt-off 32)))
+                (file-align (get-le32 buf (+ opt-off 36)))
+                (sz-image (get-le32 buf (+ opt-off 56)))
+                (sz-hdrs (get-le32 buf (+ opt-off 60)))
+                (ndirs (get-le32 buf (+ opt-off (if p64 108 92)))))
+           (cond
+             ((or (< file-align 512) (> file-align 65536) (not (pow2-u32? file-align))) -5)
+             ((not (pow2-u32? sec-align)) -5)
+             ((if (< sec-align 4096) (not (= sec-align file-align)) (< sec-align file-align)) -5)
+             ((or (= sz-image 0) (> sz-image max-image-bytes) (not (aligned? sz-image sec-align))) -5)
+             ((or (< sz-hdrs hdrs-end) (> sz-hdrs sz-image) (> sz-hdrs avail)
+                  (not (aligned? sz-hdrs file-align)))
+              -5)
+             ((and (> entry-rva 0) (>= entry-rva sz-image)) -5)
+             ((or (> ndirs 16) (not (= opt-sz (+ base-sz (* ndirs 8))))) -5)
+             (t 0)))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; 3. Section Table, Pairwise Overlap & Data Directory Validation
+  ;; --------------------------------------------------------------------------
+
+  ;; Return `max(a, b)` for `i64`.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Validate one 40-byte section header (`>= 0` updated max-raw-end, or `-6`/`-8`).
+  (def- validate-one-sec ((buf &u8-vec) (so i64) (avail i64) (flags i64)
+                          (sec-align i64) (file-align i64)
+                          (sz-image i64) (sz-hdrs i64) (max-raw i64)) -> i64
+    (let* ((vsz (get-le32 buf (+ so 8)))
+           (va (get-le32 buf (+ so 12)))
+           (rsz (get-le32 buf (+ so 16)))
+           (rptr (get-le32 buf (+ so 20)))
+           (chars (get-le32 buf (+ so 36)))
+           (vspan (max-i64 vsz rsz)))
+      (cond
+        ((or (< va sz-hdrs) (not (aligned? va sec-align)) (>= va sz-image)) -6)
+        ((> vspan (- sz-image va)) -6)
+        ((and (> rsz 0)
+              (or (< rptr sz-hdrs) (not (aligned? rptr file-align))
+                  (not (aligned? rsz file-align))
+                  (and (< sec-align 4096) (not (= rptr va)))
+                  (> rptr avail) (> rsz (- avail rptr))))
+         -6)
+        ((and (flag-set? flags 2)
+              (or (< sec-align 4096)
+                  (and (= (mod (/ chars 2147483648) 2) 1)
+                       (= (mod (/ chars 536870912) 2) 1))))
+         -8)
+        (t (if (> rsz 0) (max-i64 max-raw (+ rptr rsz)) max-raw)))))
+
+  ;; Tail-recursive section table validator returning `max-raw-end >= 0` or `-6`/`-8`.
+  (def- scan-secs-loop ((buf &u8-vec) (sec-off i64) (i i64) (nsects i64)
+                        (avail i64) (flags i64) (sec-align i64) (file-align i64)
+                        (sz-image i64) (sz-hdrs i64) (max-raw i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i nsects) max-raw)
+      ((<= rem 0) max-raw)
+      (t
+       (let ((rc (validate-one-sec buf (+ sec-off (* i 40)) avail flags
+                                   sec-align file-align sz-image sz-hdrs max-raw)))
+         (if (< rc 0)
+           rc
+           (scan-secs-loop buf sec-off (+ i 1) nsects avail flags
+                           sec-align file-align sz-image sz-hdrs rc (- rem 1)))))))
+
+  ;; Wrapper for `scan-secs-loop` discharging `nsects >= 0` locally.
+  (def- scan-secs ((buf &u8-vec) (sec-off i64) (nsects i64) (avail i64) (flags i64)
+                   (sec-align i64) (file-align i64) (sz-image i64) (sz-hdrs i64)) -> i64
+    (if (<= nsects 0)
+      sz-hdrs
+      (scan-secs-loop buf sec-off 0 nsects avail flags
+                      sec-align file-align sz-image sz-hdrs sz-hdrs nsects)))
+
+  ;; True iff sections `i` and `j` overlap in virtual or raw address space.
+  (def- secs-overlap? ((buf &u8-vec) (si i64) (sj i64)) -> bool
+    (let* ((vsz-i (get-le32 buf (+ si 8)))
+           (va-i (get-le32 buf (+ si 12)))
+           (rsz-i (get-le32 buf (+ si 16)))
+           (rptr-i (get-le32 buf (+ si 20)))
+           (vspan-i (max-i64 vsz-i rsz-i))
+           (vsz-j (get-le32 buf (+ sj 8)))
+           (va-j (get-le32 buf (+ sj 12)))
+           (rsz-j (get-le32 buf (+ sj 16)))
+           (rptr-j (get-le32 buf (+ sj 20)))
+           (vspan-j (max-i64 vsz-j rsz-j))
+           (v-ov (and (> vspan-i 0) (> vspan-j 0)
+                      (< va-i (+ va-j vspan-j))
+                      (< va-j (+ va-i vspan-i))))
+           (r-ov (and (> rsz-i 0) (> rsz-j 0)
+                      (< rptr-i (+ rptr-j rsz-j))
+                      (< rptr-j (+ rptr-i rsz-i)))))
+      (or v-ov r-ov)))
+
+  ;; Inner pairwise overlap loop checking section `i` against `j..nsects-1`.
+  (def- overlap-inner-loop ((buf &u8-vec) (sec-off i64) (si i64)
+                            (j i64) (nsects i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= j nsects) 0)
+      ((<= rem 0) 0)
+      ((secs-overlap? buf si (+ sec-off (* j 40))) -10)
+      (t (overlap-inner-loop buf sec-off si (+ j 1) nsects (- rem 1)))))
+
+  ;; Outer pairwise overlap loop over `0 <= i < j < nsects` (`nsects <= 96`).
+  (def- overlap-outer-loop ((buf &u8-vec) (sec-off i64) (i i64)
+                            (nsects i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= (+ i 1) nsects) 0)
+      ((<= rem 0) 0)
+      (t
+       (let ((rc (overlap-inner-loop buf sec-off (+ sec-off (* i 40))
+                                     (+ i 1) nsects (if (> nsects 0) nsects 0))))
+         (if (< rc 0)
+           rc
+           (overlap-outer-loop buf sec-off (+ i 1) nsects (- rem 1)))))))
+
+  ;; Wrapper for `overlap-outer-loop` discharging `nsects >= 0` locally.
+  (def- check-overlaps ((buf &u8-vec) (sec-off i64) (nsects i64)) -> i64
+    (if (<= nsects 1) 0 (overlap-outer-loop buf sec-off 0 nsects nsects)))
+
+  ;; Round non-negative `x` up to the next 8-byte boundary.
+  (def- align8 ((x i64)) -> i64
+    (* (/ (+ x 7) 8) 8))
+
+  ;; Tail-recursive check that all `rem` bytes in `buf[base..base+rem)` are `0x00`.
+  (def- all-zero-loop ((buf &u8-vec) (base i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf base) 0)) nil)
+      (t (all-zero-loop buf (+ base 1) (- rem 1)))))
+
+  ;; Wrapper for `all-zero-loop` discharging `n >= 0` locally.
+  (def- all-zero? ((buf &u8-vec) (base i64) (n i64)) -> bool
+    (if (<= n 0) t (all-zero-loop buf base n)))
+
+  ;; True iff `wRevision` is a valid `WIN_CERTIFICATE` revision (`0x0100` or `0x0200`).
+  (def- win-cert-rev-ok? ((rev i64)) -> bool
+    (or (= rev 256) (= rev 512)))
+
+  ;; True iff `wCertificateType` is a valid `WIN_CERT_TYPE_*` (`1`, `2`, `3`, or `9`).
+  (def- win-cert-type-ok? ((ct i64)) -> bool
+    (or (= ct 1) (= ct 2) (= ct 3) (= ct 9)))
+
+  ;; Validate one `WIN_CERTIFICATE` record at `buf[cur..cert-end)`.
+  ;; Returns next cursor (`> cur`, `<= cert-end`) on valid record + zero pad, or `-1` on error.
+  (def- win-cert-step ((buf &u8-vec) (cur i64) (cert-end i64)) -> i64
+    (if (or (> cur cert-end) (< (- cert-end cur) 8))
+      -1
+      (let* ((dw-len (get-le32 buf cur))
+             (w-rev (get-le16 buf (+ cur 4)))
+             (w-type (get-le16 buf (+ cur 6))))
+        (if (or (< dw-len 8)
+                (> dw-len (- cert-end cur))
+                (not (win-cert-rev-ok? w-rev))
+                (not (win-cert-type-ok? w-type)))
+          -1
+          (let* ((rec-end (+ cur dw-len))
+                 (next-al (+ cur (align8 dw-len))))
+            (if (and (<= next-al cert-end)
+                     (all-zero? buf rec-end (- next-al rec-end)))
+              next-al
+              -1))))))
+
+  ;; Tail-recursive `WIN_CERTIFICATE` record walker over `buf[cur..cert-end)`.
+  (def- scan-win-certs-loop ((buf &u8-vec) (cur i64) (cert-end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur cert-end) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((nxt (win-cert-step buf cur cert-end)))
+         (if (< nxt 0) nil (scan-win-certs-loop buf nxt cert-end (- rem 1)))))))
+
+  ;; Validate `WIN_CERTIFICATE` table over `buf[off..off+sz)` (`sz >= 8`).
+  (def- scan-win-certs ((buf &u8-vec) (off i64) (sz i64)) -> bool
+    (if (< sz 8)
+      nil
+      (scan-win-certs-loop buf off (+ off sz) (/ sz 8))))
+
+  ;; Validate one Data Directory entry `d` returning updated `max-raw >= 0` or `-7`.
+  ;; Certificate Table (`d == 4`) requires `off == align8(max-raw)` with zero pad bytes in
+  ;; `[max-raw..off)`, `off + sz <= avail`, `sz >= 8`, and valid `WIN_CERTIFICATE` records;
+  ;; all other directories (`d != 4`) require `rva != 0` and `rva + sz <= SizeOfImage`.
+  (def- validate-one-ddir ((buf &u8-vec) (pos i64) (dd-off i64) (d i64)
+                           (avail i64) (sz-image i64) (max-raw i64)) -> i64
+    (let* ((do (+ dd-off (* d 8)))
+           (rva (get-le32 buf do))
+           (sz (get-le32 buf (+ do 4))))
+      (cond
+        ((= sz 0) max-raw)
+        ((= d 4)
+         (let ((al-end (align8 max-raw)))
+           (if (or (not (= rva al-end))
+                   (> rva avail)
+                   (> sz (- avail rva))
+                   (not (all-zero? buf (+ pos max-raw) (- rva max-raw)))
+                   (not (scan-win-certs buf (+ pos rva) sz)))
+             -7
+             (+ rva sz))))
+        (t
+         (if (or (= rva 0) (> rva sz-image) (> sz (- sz-image rva)))
+           -7
+           max-raw)))))
+
+  ;; Tail-recursive Data Directory validator returning updated `max-raw-end >= 0` or `-7`.
+  (def- scan-ddirs-loop ((buf &u8-vec) (pos i64) (dd-off i64) (d i64) (ndirs i64)
+                         (avail i64) (sz-image i64)
+                         (max-raw i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= d ndirs) max-raw)
+      ((<= rem 0) max-raw)
+      (t
+       (let ((rc (validate-one-ddir buf pos dd-off d avail sz-image max-raw)))
+         (if (< rc 0)
+           rc
+           (scan-ddirs-loop buf pos dd-off (+ d 1) ndirs avail sz-image rc (- rem 1)))))))
+
+  ;; Wrapper for `scan-ddirs-loop` discharging `ndirs >= 0` locally.
+  (def- scan-ddirs ((buf &u8-vec) (pos i64) (dd-off i64) (ndirs i64) (avail i64)
+                    (sz-image i64) (max-raw i64)) -> i64
+    (if (<= ndirs 0)
+      max-raw
+      (scan-ddirs-loop buf pos dd-off 0 ndirs avail sz-image max-raw ndirs)))
+
+  ;; Core validator after DOS/COFF/Optional header checks have passed.
+  (def- validate-pe-body ((buf &u8-vec) (pos i64) (avail i64) (flags i64)
+                          (lf i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((coff-off (+ (+ pos lf) 4))
+           (machine (get-le16 buf coff-off))
+           (nsects (get-le16 buf (+ coff-off 2)))
+           (opt-sz (get-le16 buf (+ coff-off 16)))
+           (coff-chars (get-le16 buf (+ coff-off 18)))
+           (opt-off (+ (+ pos lf) 24))
+           (p64 (= (get-le16 buf opt-off) 523))
+           (base-sz (if p64 112 96))
+           (entry-rva (get-le32 buf (+ opt-off 16)))
+           (sec-align (get-le32 buf (+ opt-off 32)))
+           (file-align (get-le32 buf (+ opt-off 36)))
+           (sz-image (get-le32 buf (+ opt-off 56)))
+           (sz-hdrs (get-le32 buf (+ opt-off 60)))
+           (dll-chars (get-le16 buf (+ opt-off 70)))
+           (ndirs (get-le32 buf (+ opt-off (if p64 108 92))))
+           (sec-off (+ opt-off opt-sz))
+           (sec-rc (scan-secs buf sec-off nsects avail flags
+                              sec-align file-align sz-image sz-hdrs)))
+      (if (< sec-rc 0)
+        (meta-fail meta sec-rc)
+        (let ((ov-rc (check-overlaps buf sec-off nsects)))
+          (if (< ov-rc 0)
+            (meta-fail meta ov-rc)
+            (let ((dd-rc (scan-ddirs buf pos (+ opt-off base-sz) ndirs
+                                     avail sz-image sec-rc)))
+              (cond
+                ((< dd-rc 0) (meta-fail meta dd-rc))
+                ((and (flag-set? flags 4)
+                      (or (= (mod coff-chars 2) 1)
+                          (not (= (mod (/ dll-chars 64) 2) 1))
+                          (not (= (mod (/ dll-chars 256) 2) 1))))
+                 (meta-fail meta -9))
+                ((and (flag-set? flags 8) (< dd-rc avail))
+                 (meta-fail meta -11))
+                (t
+                 (meta-write meta avail (if p64 1 0) machine nsects entry-rva
+                             sz-image sz-hdrs dll-chars dd-rc lf)))))))))
+
+  ;; --------------------------------------------------------------------------
+  ;; 4. Public Validator APIs (`-into`, `validate`, `valid?`, `err-msg`)
+  ;; --------------------------------------------------------------------------
+
+  ;; Zero-alloc PE32 / PE32+ anti-CVE structural validator writing all 10 slots into `meta`.
+  ;; Steady-state reuse performs `0` GC allocations.
+  (def pe-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                         (max-sections i64) (max-image-bytes i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (pe-flags-valid? flags))
+           (< max-sections 1) (> max-sections 96)
+           (< max-image-bytes 4096))
+       (meta-fail meta -1))
+      (t
+       (let* ((avail (- end pos))
+              (dc-rc (validate-dos-coff buf pos avail max-sections)))
+         (if (< dc-rc 0)
+           (meta-fail meta dc-rc)
+           (let* ((lf (get-le32 buf (+ pos 60)))
+                  (coff-off (+ (+ pos lf) 4))
+                  (nsects (get-le16 buf (+ coff-off 2)))
+                  (opt-sz (get-le16 buf (+ coff-off 16)))
+                  (opt-off (+ (+ pos lf) 24))
+                  (hdrs-end (+ (+ (+ lf 24) opt-sz) (* nsects 40)))
+                  (opt-rc (validate-opt-hdr buf opt-off opt-sz hdrs-end
+                                            avail flags max-image-bytes)))
+             (if (< opt-rc 0)
+               (meta-fail meta opt-rc)
+               (validate-pe-body buf pos avail flags lf meta))))))))
+
+  ;; Convenience PE32 / PE32+ validator returning `avail >= 64` or `-1..-11`.
+  (def pe-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-sections i64) (max-image-bytes i64)) -> i64
+    (pe-meta-rc
+      (pe-validate-into buf pos end flags max-sections max-image-bytes (pe-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `pe-validate` returns `> 0`.
+  (def pe-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                  (max-sections i64) (max-image-bytes i64)) -> bool
+    (> (pe-validate buf pos end flags max-sections max-image-bytes) 0))
+
+  ;; Human-readable error message for `pe_checked` status codes `-1..-12`.
+  (def pe-err-msg ((r i64)) -> str
+    (case r
+      (-1 "pe: bad args, bounds, flags, caps, or meta")
+      (-2 "pe: truncated or invalid DOS MZ header or e_lfanew")
+      (-3 "pe: invalid PE signature")
+      (-4 "pe: invalid COFF file header or section table bounds")
+      (-5 "pe: invalid PE32/PE32+ optional header")
+      (-6 "pe: invalid section header alignment or bounds")
+      (-7 "pe: invalid data directory bounds")
+      (-8 "pe: W+X section forbidden under FLAG-FORBID-WX")
+      (-9 "pe: missing NX or ASLR under FLAG-REQUIRE-NX-ASLR")
+      (-10 "pe: overlapping section virtual or raw ranges")
+      (-11 "pe: trailing overlay forbidden under FLAG-FORBID-OVERLAY")
+      (-12 "pe: encoder destination buffer too small")
+      (else "pe: ok")))
+
+  ;; --------------------------------------------------------------------------
+  ;; 5. Canonical Minimal PE32+ Checked Encoder (Zero-Alloc, 1024 B Output)
+  ;; --------------------------------------------------------------------------
+
+  ;; Zero `n` bytes in `dst[wp..wp+n)` via tail recursion.
+  (def- zero-range-loop ((dst !u8-vec) (wp i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (zero-range-loop (put-u8 dst (+ wp i) 0) wp (+ i 1) n (- rem 1)))))
+
+  ;; Copy `n` bytes from `src[sp..sp+n)` into `dst[dp..dp+n)` via tail recursion.
+  (def- copy-u8-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (copy-u8-loop (put-u8 dst (+ dp i) (get-u8 src (+ sp i)))
+                       dp src sp (+ i 1) n (- rem 1)))))
+
+  ;; True iff `machine` is AMD64 (`0x8664 = 34404`) or ARM64 (`0xAA64 = 43620`).
+  (def- valid-min64-machine? ((machine i64)) -> bool
+    (or (= machine 34404) (= machine 43620)))
+
+  ;; Exact encoded size (`1024` B) of canonical minimal PE32+ image for `code-len` in `1..512`, or `-1`.
+  (def pe-encode-min64-size ((code-len i64)) -> i64
+    (if (and (>= code-len 1) (<= code-len 512)) 1024 -1))
+
+  ;; Pre-validate canonical minimal PE32+ encoder args and `dst[wp..dst-len)` capacity.
+  ;; Returns `1024` on ok, `-1` on invalid args/bounds, or `-12` on undersized `dst`.
+  (def pe-encode-min64-check ((machine i64) (code-len i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (valid-min64-machine? machine))
+           (< code-len 1) (> code-len 512)
+           (< dst-len 0) (< wp 0) (> wp dst-len))
+       -1)
+      ((< (- dst-len wp) 1024) -12)
+      (t 1024)))
+
+  ;; Write DOS header (`0..64`), PE signature (`64..68`), and COFF header (`68..88`).
+  (def- write-min64-dos-coff ((dst !u8-vec) (wp i64) (machine i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 dst wp 77) (+ wp 1) 90))
+           ((d1 !u8-vec) (put-le32 d0 (+ wp 60) 64))
+           ((d2 !u8-vec) (put-u8 (put-u8 d1 (+ wp 64) 80) (+ wp 65) 69))
+           ((d3 !u8-vec) (put-le16 (put-le16 d2 (+ wp 68) machine) (+ wp 70) 1)))
+      (put-le16 (put-le16 d3 (+ wp 84) 240) (+ wp 86) 34)))
+
+  ;; Write PE32+ Optional Header (`88..328`) with NX+ASLR (`0x8160`), `FileAlignment=512`, `SectionAlignment=4096`.
+  (def- write-min64-opt ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-le16 dst (+ wp 88) 523) (+ wp 90) 14))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 (+ wp 92) 512) (+ wp 104) 4096))
+           ((d2 !u8-vec) (put-le32 (put-le32 d1 (+ wp 108) 4096) (+ wp 112) 1073741824))
+           ((d3 !u8-vec) (put-le32 (put-le32 d2 (+ wp 116) 1) (+ wp 120) 4096))
+           ((d4 !u8-vec) (put-le16 (put-le32 d3 (+ wp 124) 512) (+ wp 128) 6))
+           ((d5 !u8-vec) (put-le32 (put-le16 d4 (+ wp 136) 6) (+ wp 144) 8192))
+           ((d6 !u8-vec) (put-le16 (put-le32 d5 (+ wp 148) 512) (+ wp 156) 3)))
+      (put-le32 (put-le16 d6 (+ wp 158) 33120) (+ wp 196) 16)))
+
+  ;; Write `.text` section header (`328..368`) at RVA `0x1000`, Raw `0x200`, Size `512`, RX (`0x60000020`).
+  (def- write-min64-text-sec ((dst !u8-vec) (wp i64) (code-len i64)) -> !u8-vec
+    (let* (((d0 !u8-vec)
+            (put-u8
+              (put-u8
+                (put-u8 (put-u8 (put-u8 dst (+ wp 328) 46) (+ wp 329) 116) (+ wp 330) 101)
+                (+ wp 331) 120)
+              (+ wp 332) 116))
+           ((d1 !u8-vec) (put-le32 (put-le32 d0 (+ wp 336) code-len) (+ wp 340) 4096))
+           ((d2 !u8-vec) (put-le32 (put-le32 d1 (+ wp 344) 512) (+ wp 348) 512)))
+      (put-le32 d2 (+ wp 364) 1610612768)))
+
+  ;; Zero-alloc canonical minimal PE32+ executable encoder (AMD64 or ARM64, 1024 B) into `dst[wp..)`.
+  ;; Emits W^X-clean, NX+ASLR-enabled PE32+ with `FileAlignment=512`, `SectionAlignment=4096`,
+  ;; `SizeOfHeaders=512`, and 1 `.text` section (RVA `0x1000`, Raw `0x200`, Size `512`).
+  ;; Leaves `dst` completely untouched on any invalid argument (`-1`) or undersized `dst` (`-12`).
+  (def pe-encode-min64-into ((machine i64) (code &u8-vec) (code-pos i64) (code-len i64)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len code) code-pos code-len))
+            (< (pe-encode-min64-check machine code-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d0 !u8-vec) (zero-range-loop dst wp 0 1024 1024))
+             ((d1 !u8-vec) (write-min64-dos-coff d0 wp machine))
+             ((d2 !u8-vec) (write-min64-opt d1 wp))
+             ((d3 !u8-vec) (write-min64-text-sec d2 wp code-len)))
+        (copy-u8-loop d3 (+ wp 512) code code-pos 0 code-len code-len)))))
