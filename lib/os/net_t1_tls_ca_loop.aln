@@ -30,7 +30,8 @@
     t1-tls-ca-roughtime-relay-ok-p t1-tls-ca-apply-roughtime-replies
     t1-tls-ca-query-fresh-interval t1-tls-ca-verify-cert-chain
     ;; Boot, live peer exchange & 4-metric qualification report
-    t1-tls-ca-boot-production t1-tls-ca-run-peer-exchange t1-tls-ca-measure-metrics)
+    t1-tls-ca-boot-production t1-tls-ca-run-peer-exchange t1-tls-ca-measure-metrics
+    t1-tls-ca-read-smaps-rss-bytes-at)
 
   (import os.net_abi :as abi)
   (import os.net_profiles :as prof)
@@ -304,40 +305,44 @@
                        (t1tlscaloopstate-production-mode st))))
             (res/Ok (cons st1 (cdr pr)))))))))
 
-  ;; Parse first non-negative decimal integer in s starting at idx.
-  (def- parse-uint-at ((s str) (i i64) (started bool) (acc i64)) -> i64
-    (if (fx>= i (len s))
+  ;; Parse first non-negative decimal integer in s[i..end) (zero allocation).
+  (def- parse-uint-at ((s str) (i i64) (end i64) (started bool) (acc i64)) -> i64
+    (if (fx>= i end)
       acc
       (let ((c (byte s i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
-           (parse-uint-at s (fx+ i 1) t (fx+ (fx* acc 10) (fx- c 48))))
+           (parse-uint-at s (fx+ i 1) end t (fx+ (fx* acc 10) (fx- c 48))))
           (started acc)
-          (t (parse-uint-at s (fx+ i 1) nil 0))))))
+          (t (parse-uint-at s (fx+ i 1) end nil 0))))))
 
-  ;; Sum all Rss: kB lines in /proc/self/smaps for whole-process RSS attribution.
+  ;; Sum all Rss: kB lines in /proc/self/smaps for whole-process RSS attribution. Zero
+  ;; allocation, so a read needs no more arena than the T1-TLS anon GC reader's.
   (def- sum-total-rss-loop ((txt str) (pos i64) (rss-kb i64)) -> i64
     (let ((n (len txt)))
       (if (fx>= pos n)
         (fx* rss-kb 1024)
         (let* ((nl (string-find txt "\n" pos))
                (end (if (fx< nl 0) n nl))
-               (line (sub txt pos end))
                (nxt (if (fx< nl 0) n (fx+ nl 1))))
-          (if (and (fx>= (len line) 4) (equal (sub line 0 4) "Rss:"))
-            (sum-total-rss-loop txt nxt (fx+ rss-kb (parse-uint-at line 4 nil 0)))
+          (if (and (fx>= (fx- end pos) 4) (string-eq-at txt pos "Rss:"))
+            (sum-total-rss-loop txt nxt (fx+ rss-kb (parse-uint-at txt (fx+ pos 4) end nil 0)))
             (sum-total-rss-loop txt nxt rss-kb))))))
+
+  ;; Sum every Rss line of smaps file `path` (-1 if absent), off the GC heap. No xa-try: its
+  ;; result tag interns a symbol, mapping the lazy runtime symbol table mid-sample.
+  (def t1-tls-ca-read-smaps-rss-bytes-at ((path str)) -> i64 !fs-ro
+    (with-arena
+      (if (null (sys-stat path))
+        -1
+        (sum-total-rss-loop (read-file path) 0 0))))
 
   ;; Measure all four honest T1-TLS-CA qualification metrics (Section 4.2):
   ;;   1. logical static buffers (174,576 B <= 192 KiB),
   ;;   2. host-Linux --gc-size 64K anonymous rw-p GC mmap bytes,
   ;;   3. whole-process RSS from /proc/self/smaps,
   ;;   4. bare-metal hard RAM qualification (always nil until target-board qualification).
-  (def t1-tls-ca-measure-metrics () -> T1TlsCaQualMetrics (!fs-ro !try)
+  (def t1-tls-ca-measure-metrics () -> T1TlsCaQualMetrics !fs-ro
     (let* ((gc-b (t1tls/t1-tls-read-smaps-anon-gc-bytes))
-           (rss-b (with-arena
-                    (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/smaps")))))
-                      (if (at tr 0)
-                        (sum-total-rss-loop (at tr 1) 0 0)
-                        -1)))))
+           (rss-b (t1-tls-ca-read-smaps-rss-bytes-at "/proc/self/smaps")))
       (make-t1tlscaqualmetrics (T1-TLS-CA-LOGICAL-TOTAL-BYTES) gc-b rss-b nil))))
