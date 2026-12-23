@@ -773,6 +773,25 @@
 (def- fill-q ((q inp/UiQueue) (kind i64) (n i64)) -> inp/UiQueue
   (if (fx<= n 0) q (fill-q (inp/os-input-enqueue q (pev kind 1 1 1 0)) kind (fx- n 1))))
 
+;; Alternate enqueueing a replacement PTR-MOVE and calling recv(0, 1) n times; returns `(ok? . final-queue)`.
+(def- alt-move-recv ((q inp/UiQueue) (n i64) (acc-ok bool)) -> (pair bool inp/UiQueue)
+  (if (or (fx<= n 0) (not acc-ok)) (cons acc-ok q)
+    (let* ((q1 (inp/os-input-enqueue q (pev 1 1 1 1 0)))
+           (r (inp/os-input-recv q1 0 1)))
+      (if (res/err-p r) (cons nil q1)
+        (let* ((rr (res/ok-val r)) (evs (inp/uirecvresult-events rr)))
+          (alt-move-recv (inp/uirecvresult-queue rr) (fx- n 1)
+                         (and (fx= (len evs) 1) (fx= (inp/uiqueued-ev-seq (car evs)) 1))))))))
+
+;; Replay recv(0, 25) n times verifying exact identical output on every retry.
+(def- replay-recv-25 ((q inp/UiQueue) (n i64) (want (list inp/UiQueued)) (acc-ok bool)) -> bool
+  (if (or (fx<= n 0) (not acc-ok)) acc-ok
+    (let ((r (inp/os-input-recv q 0 25)))
+      (if (res/err-p r) nil
+        (let ((rr (res/ok-val r)))
+          (replay-recv-25 (inp/uirecvresult-queue rr) (fx- n 1) want
+                          (equal (inp/uirecvresult-events rr) want)))))))
+
 ;; Queue cases: PTR-MOVE dropped first; incoming PTR-MOVE on all-edge full drops move without reset;
 ;; cursor recv retires acknowledged events and rejects future cursors with ERR_ARG; all-edge overflow resets.
 (def- test-input-queue () -> bool !io
@@ -794,7 +813,74 @@
          (stale-evs (if (res/ok-p rstale) (inp/uirecvresult-events (res/ok-val rstale)) nil))
          (qr (inp/os-input-endpoint-reset q3 t))
          (rqr (inp/os-input-recv qr 0 4))
+         ;; Okasaki back-rev oldest-move drop + interleaved cursor recv across front/back-rev boundary.
+         (qb0 (inp/os-input-enqueue (inp/os-input-queue-new) (pev 2 1 1 1 0)))
+         (qb1 (inp/os-input-enqueue qb0 (pev 1 1 1 1 0)))
+         (qb2 (fill-q qb1 2 254))
+         (qb3 (inp/os-input-enqueue qb2 (pev 3 1 1 1 0)))
+         (qbevs (inp/uiqueue-events qb3))
+         (qbr1 (inp/os-input-recv qb3 1 3))
+         (qbr1-evs (if (res/ok-p qbr1) (inp/uirecvresult-events (res/ok-val qbr1)) nil))
+         (qbr1-q (if (res/ok-p qbr1) (inp/uirecvresult-queue (res/ok-val qbr1)) qb3))
+         (qbr1-last (if (res/ok-p qbr1) (inp/os-input-recv qbr1-q 256 4) qbr1))
+         (qbr1-last-evs (if (res/ok-p qbr1-last) (inp/uirecvresult-events (res/ok-val qbr1-last)) nil))
+         ;; Sustained overflow stress: 255 edges + 600 consecutive PTR-MOVEs across multiple lazy compactions.
+         (qs0 (fill-q (inp/os-input-queue-new) 2 255))
+         (qs1 (fill-q qs0 1 600))
+         (qsevs (inp/uiqueue-events qs1))
+         (qsr (inp/os-input-recv qs1 255 4))
+         (qsr-evs (if (res/ok-p qsr) (inp/uirecvresult-events (res/ok-val qsr)) nil))
+         ;; Sequence saturation at UI-MAX-ID: unique internal slot IDs prevent tombstone collision & count drift.
+         (qsat0 (inp/make-uiqueue 1 (ui/UI-MAX-ID) (inp/uiqueue-events qs0) 0 0))
+         (qsat1 (fill-q qsat0 1 300))
+         (qsatevs (inp/uiqueue-events qsat1))
+         ;; Interior tombstones behind leading edge: recv compacts once and replays identical 25 live events cleanly.
+         (qint0 (fill-q (inp/os-input-enqueue (inp/os-input-queue-new) (pev 2 1 1 1 0)) 1 255))
+         (qint1 (fill-q qint0 2 255))
+         (qir1 (inp/os-input-recv qint1 0 25))
+         (qir1-q (if (res/ok-p qir1) (inp/uirecvresult-queue (res/ok-val qir1)) qint1))
+         (qir1-evs (if (res/ok-p qir1) (inp/uirecvresult-events (res/ok-val qir1)) nil))
+         (qir2 (inp/os-input-recv qir1-q 0 25))
+         (qir2-evs (if (res/ok-p qir2) (inp/uirecvresult-events (res/ok-val qir2)) nil))
+         ;; Interleaved 255-edge + 1-move replacement + recv(0, 1) x 2000 & interior-tombstone replay x 500:
+         ;; prefix-only unlinking avoids full-queue scans on both workloads (< 500 ms combined).
+         (qalt0 (inp/os-input-enqueue qs0 (pev 1 1 1 1 0)))
+         (t-alt0 (sys-time-ns))
+         (alt-r (alt-move-recv qalt0 2000 t))
+         (rep-ok (replay-recv-25 qir1-q 500 qir1-evs t))
+         (alt-ms (fx/ (fx- (sys-time-ns) t-alt0) 1000000))
+         (alt-evs (inp/uiqueue-events (cdr alt-r)))
          (ok t)
+         (ok (chk (and (fx= (len qsevs) 256)
+                       (fx= (inp/uiqueued-ev-seq (nth 0 qsevs)) 1)
+                       (fx= (inp/uiqueued-ev-seq (nth 254 qsevs)) 255)
+                       (fx= (inp/uiqueued-ev-seq (nth 255 qsevs)) 855)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (nth 255 qsevs))) 1)
+                       (res/ok-p qsr) (fx= (len qsr-evs) 1)
+                       (fx= (inp/uiqueued-ev-seq (car qsr-evs)) 855)
+                       (fx= (len qsatevs) 256)
+                       (fx= (inp/uiqueued-ev-seq (nth 255 qsatevs)) (ui/UI-MAX-ID))
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (nth 255 qsatevs))) 1)
+                       (res/ok-p qir1) (res/ok-p qir2)
+                       (fx= (len qir1-evs) 25) (equal qir1-evs qir2-evs)
+                       (fx= (inp/uiqueued-ev-seq (nth 0 qir1-evs)) 1)
+                       (fx= (inp/uiqueued-ev-seq (nth 1 qir1-evs)) 257)
+                       (car alt-r) (fx= (len alt-evs) 256)
+                       (fx= (inp/uiqueued-ev-seq (nth 255 alt-evs)) 2256)
+                       rep-ok (fx< alt-ms 500))
+                  "queue: sustained 255-edge+600-move, UI-MAX-ID saturation, interleaved O(1) recv & interior replay" ok))
+         (ok (chk (and (fx= (len qbevs) 256)
+                       (fx= (inp/uiqueued-ev-seq (nth 0 qbevs)) 1)
+                       (fx= (inp/uiqueued-ev-seq (nth 1 qbevs)) 3)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (nth 1 qbevs))) 2)
+                       (res/ok-p qbr1) (fx= (len qbr1-evs) 3)
+                       (fx= (inp/uiqueued-ev-seq (nth 0 qbr1-evs)) 3)
+                       (fx= (inp/uiqueued-ev-seq (nth 1 qbr1-evs)) 4)
+                       (fx= (inp/uiqueued-ev-seq (nth 2 qbr1-evs)) 5)
+                       (res/ok-p qbr1-last) (fx= (len qbr1-last-evs) 1)
+                       (fx= (inp/uiqueued-ev-seq (car qbr1-last-evs)) 257)
+                       (fx= (inp/uievent-kind (inp/uiqueued-event (car qbr1-last-evs))) 3))
+                  "queue: Okasaki back-rev oldest PTR-MOVE drop + interleaved cursor recv FIFO parity" ok))
          (ok (chk (and (fx= (len (inp/uiqueue-events q2)) 256)
                        (fx= (inp/uievent-kind (inp/uiqueued-event (car (inp/uiqueue-events q2)))) 2)
                        (fx= (inp/uiqueue-epoch q2) 1)

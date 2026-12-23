@@ -1804,7 +1804,7 @@
         (t
          (let* ((sid (fx* cum 4))
                 (sm0 (quicconn-streams c))
-                (sm1 (if (fx>= (len (map-keys sm0)) 16)
+                (sm1 (if (fx>= (len sm0) 16)
                        (prune-closed-bidi-loop sm0 (map-keys sm0))
                        sm0))
                 (st (make-quicstreamstate sid 0 (quicflowstate-peer-init-stream-data fl) 0

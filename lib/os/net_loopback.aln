@@ -80,12 +80,55 @@
     (src-conn-gen i64) (dst-conn-gen i64)
     (is-dst-listener bool) (payload str) (floor ProvFloor))
 
-  ;; Bounded per-connection loopback queue with live incarnation bindings, stored bind-key, and abort state.
-  (struct LoopbackConnQueue
+  ;; Internal per-connection loopback queue backed by an Okasaki two-list FIFO queue `(events-front, events-back-rev)` + O(1) count.
+  (struct LoopbackConnQueueRec
     (conn-id i64) (client-dom i64) (server-dom i64)
     (client-rec-id i64) (server-rec-id i64)
     (client-conn-gen i64) (server-conn-gen i64) (listen-gen i64)
-    (queued-bytes i64) (events (list LoopbackEvent)) (aborted bool) (bind-key str))
+    (queued-bytes i64) (events-front (list LoopbackEvent)) (events-back-rev (list LoopbackEvent))
+    (event-count i64) (aborted bool) (bind-key str))
+
+  ;; Public LoopbackConnQueue alias preserving exact 12-argument constructor and all field accessors.
+  (type LoopbackConnQueue LoopbackConnQueueRec)
+
+  ;; Construct a LoopbackConnQueue with an initial FIFO events list (exact 12-argument public API).
+  (def make-loopbackconnqueue ((conn-id i64) (client-dom i64) (server-dom i64)
+                               (client-rec-id i64) (server-rec-id i64)
+                               (client-conn-gen i64) (server-conn-gen i64) (listen-gen i64)
+                               (queued-bytes i64) (events (list LoopbackEvent))
+                               (aborted bool) (bind-key str)) -> LoopbackConnQueue
+    (make-loopbackconnqueuerec conn-id client-dom server-dom client-rec-id server-rec-id
+                               client-conn-gen server-conn-gen listen-gen
+                               queued-bytes events nil (len events) aborted bind-key))
+
+  ;; True iff x is a LoopbackConnQueue record.
+  (def (loopbackconnqueue-p a) ((x a)) -> bool (loopbackconnqueuerec-p x))
+  ;; Return conn-id of LoopbackConnQueue.
+  (def loopbackconnqueue-conn-id ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-conn-id q))
+  ;; Return client-dom of LoopbackConnQueue.
+  (def loopbackconnqueue-client-dom ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-client-dom q))
+  ;; Return server-dom of LoopbackConnQueue.
+  (def loopbackconnqueue-server-dom ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-server-dom q))
+  ;; Return client-rec-id of LoopbackConnQueue.
+  (def loopbackconnqueue-client-rec-id ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-client-rec-id q))
+  ;; Return server-rec-id of LoopbackConnQueue.
+  (def loopbackconnqueue-server-rec-id ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-server-rec-id q))
+  ;; Return client-conn-gen of LoopbackConnQueue.
+  (def loopbackconnqueue-client-conn-gen ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-client-conn-gen q))
+  ;; Return server-conn-gen of LoopbackConnQueue.
+  (def loopbackconnqueue-server-conn-gen ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-server-conn-gen q))
+  ;; Return listen-gen of LoopbackConnQueue.
+  (def loopbackconnqueue-listen-gen ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-listen-gen q))
+  ;; Return queued-bytes of LoopbackConnQueue.
+  (def loopbackconnqueue-queued-bytes ((q LoopbackConnQueue)) -> i64 (loopbackconnqueuerec-queued-bytes q))
+  ;; Return queued events in exact FIFO order (oldest first).
+  (def loopbackconnqueue-events ((q LoopbackConnQueue)) -> (list LoopbackEvent)
+    (let ((fr (loopbackconnqueuerec-events-front q)) (br (loopbackconnqueuerec-events-back-rev q)))
+      (cond ((null br) fr) ((null fr) (reverse br)) (t (append fr (reverse br))))))
+  ;; Return aborted flag of LoopbackConnQueue.
+  (def loopbackconnqueue-aborted ((q LoopbackConnQueue)) -> bool (loopbackconnqueuerec-aborted q))
+  ;; Return bind-key of LoopbackConnQueue.
+  (def loopbackconnqueue-bind-key ((q LoopbackConnQueue)) -> str (loopbackconnqueuerec-bind-key q))
 
   ;; Pure TCP-only loopback peer-domain binding registry and bounded queue table.
   (struct LoopbackRegistry (binds (list v6/LoopbackBindSpec)) (queues (map i64 LoopbackConnQueue))
@@ -136,16 +179,16 @@
                (cur (get-or (loopbackregistry-active-bind-conns reg) k 0)))
           (fx< cur (v6/loopbackbindspec-max-conns b))))))
 
-  ;; Consolidated non-acyclic LoopbackConnQueue updater for queued-bytes, events, and aborted flag.
-  (def- queue-with-state ((q LoopbackConnQueue) (qb i64) (evs (list LoopbackEvent))
-                          (aborted bool)) -> LoopbackConnQueue
+  ;; Consolidated non-acyclic LoopbackConnQueue updater for queued-bytes, Okasaki queue fields, and aborted flag.
+  (def- queue-with-state ((q LoopbackConnQueue) (qb i64) (fr (list LoopbackEvent))
+                          (br (list LoopbackEvent)) (cnt i64) (aborted bool)) -> LoopbackConnQueue
     (if (fx< (len (loopbackconnqueue-bind-key q)) 0)
-      (queue-with-state q qb evs aborted)
-      (make-loopbackconnqueue
+      (queue-with-state q qb fr br cnt aborted)
+      (make-loopbackconnqueuerec
         (loopbackconnqueue-conn-id q) (loopbackconnqueue-client-dom q) (loopbackconnqueue-server-dom q)
         (loopbackconnqueue-client-rec-id q) (loopbackconnqueue-server-rec-id q)
         (loopbackconnqueue-client-conn-gen q) (loopbackconnqueue-server-conn-gen q)
-        (loopbackconnqueue-listen-gen q) qb evs aborted (loopbackconnqueue-bind-key q))))
+        (loopbackconnqueue-listen-gen q) qb fr br cnt aborted (loopbackconnqueue-bind-key q))))
 
   ;; Private non-acyclic worker for loopback-open-queue (1 uncloned copy at -O2).
   (def- open-queue-impl ((reg LoopbackRegistry) (conn-id i64) (client-dom i64) (server-dom i64)
@@ -201,7 +244,7 @@
         ((fx< (len (loopbackregistry-queues reg)) 0) (loopback-teardown-confined (at (vec reg) 0) conn-id))
         ((null q) reg)
         (t (make-loopbackregistry (loopbackregistry-binds reg)
-                                  (put (loopbackregistry-queues reg) conn-id (queue-with-state q 0 nil t))
+                                  (put (loopbackregistry-queues reg) conn-id (queue-with-state q 0 nil nil 0 t))
                                   (loopbackregistry-active-bind-conns reg))))))
 
   ;; True iff event-class is one of the 4 total classes (or payload-bearing DATA-FIN = 5).
@@ -209,7 +252,7 @@
     (and (fx>= cls (LB-CLASS-ADMISSION)) (fx<= cls (LB-CLASS-DATA-FIN))))
 
   ;; Private non-acyclic worker for loopback-enqueue (1 uncloned copy at -O2).
-  ;; Bounded <= 256 events keeps length/append O(1) worst-case; normal traffic uses empty-queue fused path.
+  ;; Okasaki two-list FIFO queue `(events-front, events-back-rev)` + cached event-count gives O(1) enqueue.
   (def- enqueue-impl ((reg LoopbackRegistry) (conn-id i64)
                       (ev LoopbackEvent)) -> (res/Result LoopbackRegistry str)
     (let ((q (get-or (loopbackregistry-queues reg) conn-id nil)))
@@ -221,12 +264,16 @@
          (lb-err "ERR_ARG: unclassified loopback event dropped fail-closed"))
         (t
          (let ((qb (loopbackconnqueue-queued-bytes q)) (plen (len (loopbackevent-payload ev)))
-               (evs (loopbackconnqueue-events q)))
+               (fr (loopbackconnqueuerec-events-front q))
+               (br (loopbackconnqueuerec-events-back-rev q))
+               (cnt (loopbackconnqueuerec-event-count q)))
            (if (or (fx< qb 0) (fx> plen (LOOPBACK-MAX-QUEUE-BYTES))
                    (fx> qb (fx- (LOOPBACK-MAX-QUEUE-BYTES) plen))
-                   (fx>= (length evs) (LOOPBACK-MAX-QUEUE-EVENTS)))
+                   (fx>= cnt (LOOPBACK-MAX-QUEUE-EVENTS)))
              (lb-err "ERR_LIMIT: loopback queue exceeds 64 KiB or event bound")
-             (let ((q2 (queue-with-state q (fx+ qb plen) (append evs (list ev)) nil)))
+             (let ((q2 (if (null fr)
+                         (queue-with-state q (fx+ qb plen) (list ev) nil 1 nil)
+                         (queue-with-state q (fx+ qb plen) fr (cons ev br) (fx+ cnt 1) nil))))
                (res/Ok (make-loopbackregistry (loopbackregistry-binds reg)
                                               (put (loopbackregistry-queues reg) conn-id q2)
                                               (loopbackregistry-active-bind-conns reg))))))))))
@@ -363,10 +410,16 @@
         ((not (fx= (cs/netbrokerstate-quar-state st) (cs/NET-QUAR-NORMAL)))
          (pub-fail "ERR_STATE" st reg nil nil))
         ((or (null q) (loopbackconnqueue-aborted q)) (pub-fail "ERR_NET_RESET" st reg nil nil))
-        ((null (loopbackconnqueue-events q)) (pub-fail "ERR_ENOENT" st reg nil nil))
+        ((null (loopbackconnqueuerec-events-front q))
+         (pub-fail "ERR_ENOENT" st reg nil nil))
         (t
-         (let* ((ev (car (loopbackconnqueue-events q)))
-                (rest-evs (cdr (loopbackconnqueue-events q)))
+         ;; Head-normalized invariant: `(null fr) => (null br)`, so head is always O(1) ready with zero
+         ;; pre-validation reversal (failed publishes like ERR_STALE / ERR_ARG never repeat an O(n) flip).
+         (let* ((fr (loopbackconnqueuerec-events-front q))
+                (br (loopbackconnqueuerec-events-back-rev q))
+                (ev (car fr))
+                (rest-fr (cdr fr))
+                (cnt1 (fx- (loopbackconnqueuerec-event-count q) 1))
                 (sdom (loopbackevent-src-dom ev)) (ddom (loopbackevent-dst-dom ev))
                 (rl (loopback-ordered-lock-ids (loopbackevent-src-rec-id ev) (loopbackevent-dst-rec-id ev)))
                 (dl (loopback-ordered-lock-ids sdom ddom))
@@ -404,7 +457,9 @@
                                   (cs/netbrokerstate-next-gen st))))
                          (plen (len (loopbackevent-payload ev)))
                          (qb (loopbackconnqueue-queued-bytes q))
-                         (q2 (queue-with-state q (if (fx<= qb plen) 0 (fx- qb plen)) rest-evs nil))
+                         (fr2 (if (and (null rest-fr) (not (null br))) (reverse br) rest-fr))
+                         (br2 (if (null rest-fr) nil br))
+                         (q2 (queue-with-state q (if (fx<= qb plen) 0 (fx- qb plen)) fr2 br2 cnt1 nil))
                          (reg2 (make-loopbackregistry (loopbackregistry-binds reg)
                                                       (put (loopbackregistry-queues reg) conn-id q2)
                                                       (loopbackregistry-active-bind-conns reg))))
@@ -433,7 +488,7 @@
         ((loopbackconnqueue-aborted q) (pub-fail "ERR_NET_RESET: loopback queue aborted" st reg nil nil))
         ((not (valid-event-class-p (loopbackevent-event-class ev)))
          (pub-fail "ERR_ARG: unclassified loopback event dropped fail-closed" st reg nil nil))
-        ((or (not (null (loopbackconnqueue-events q))) (not (fx= (loopbackconnqueue-queued-bytes q) 0)))
+        ((or (fx> (loopbackconnqueuerec-event-count q) 0) (not (fx= (loopbackconnqueue-queued-bytes q) 0)))
          (match (enqueue-impl reg conn-id ev)
            ((res/Err ec) (pub-fail ec st reg nil nil))
            ((res/Ok reg1)

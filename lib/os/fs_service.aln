@@ -707,10 +707,10 @@
                                  (fsstore-emerg-q-pending st) (guardstate-delivery-shared g)
                                  (fxand (superblock-flags (fsstore-sb st)) 4)
                                  (guardstate-acq-count g) (guardstate-rel-count g)
-                                 (len (map-keys lm))
+                                 (len lm)
                                  (svcstate-emerg-outcome ss)
-                                 (len (map-keys (fsstore-broker-resvs st)))
-                                 (count-cancel-req (map-keys lm) lm 0) (len (map-keys (fsstore-cap-table st))))))))
+                                 (len (fsstore-broker-resvs st))
+                                 (count-cancel-req (map-keys lm) lm 0) (len (fsstore-cap-table st)))))))
         (t (cons ss (res/Err "ERR_ARG: invalid supervisor op or arguments"))))))
 
   (def- dispatch-client-stream ((ss0 SvcState) (did i64) (op str) (args (list any))) -> (pair SvcState (res/Result any str))
@@ -728,7 +728,7 @@
              ((fx> now-ms (fx- (MAX-CLOCK-MS) (STREAM-TTL-MS)))
               (cons ss (res/Err "ERR_STATE: service clock lacks stream TTL headroom")))
              ;; Enforce store-wide & per-domain stream caps BEFORE calling os-fs-open-stream (never burns ONESHOT on ERR_LIMIT!)
-             ((or (fx>= (len (map-keys so)) (MAX-STREAMS-TOTAL))
+             ((or (fx>= (len so) (MAX-STREAMS-TOTAL))
                   (fx>= (count-dom-streams (map-keys so) so did 0) (MAX-STREAMS-PER-DOM)))
               (cons ss (res/Err "ERR_LIMIT: max active streams reached")))
              (t
@@ -958,7 +958,7 @@
               (cons ss (res/Err "ERR_RIGHTS: broker reservation policy-tightened, revoked or expired")))
              ((fx> now-ms (fx- (MAX-CLOCK-MS) (HANDOFF-TTL-MS)))
               (cons ss (res/Err "ERR_STATE: service clock lacks handoff TTL headroom")))
-             ((not (null (map-keys (svcstate-pending-revokes ss))))
+             ((fx> (len (svcstate-pending-revokes ss)) 0)
               (cons ss (res/Err "ERR_STATE: handoff admission closed while Space revocation drains")))
              (t
               (let* ((resv (get (fsstore-broker-resvs st) rid))
@@ -1034,8 +1034,8 @@
 
   (def- can-stop-p ((ss SvcState)) -> bool
     (let ((st (svcstate-st ss)) (eo (svcstate-emerg-outcome ss)))
-      (and (null (map-keys (svcstate-leases ss)))
-           (null (map-keys (svcstate-pending-revokes ss)))
+      (and (fx= (len (svcstate-leases ss)) 0)
+           (fx= (len (svcstate-pending-revokes ss)) 0)
            (not (fsstore-emerg-q-pending st))
            (or (svcstate-emerg-acked ss) (null eo) (res/ok-p eo)))))
 

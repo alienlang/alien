@@ -190,10 +190,71 @@
   (struct UiQueued
     (ev-seq i64) (event UiEvent))
 
-  ;; An endpoint queue: input epoch, next ev_seq, queued events oldest first, out-of-band reset marker (0 when
-  ;; clear), and monotonic cursor retirement floor (all ev_seq <= retired-floor are retired).
-  (struct UiQueue
-    (epoch i64) (next-seq i64) (events (list UiQueued)) (marker i64) (retired-floor i64))
+  ;; Internal tagged entry giving every enqueued event a strictly monotonic unique slot ID (immune to UI-MAX-ID seq saturation).
+  (struct UiSlot
+    (slot i64) (ev UiQueued))
+
+  ;; Internal endpoint queue backed by an Okasaki two-list FIFO queue `(front, back-rev)` + O(1) count,
+  ;; head-normalized live PTR-MOVE FIFO index `(move-front, move-back-rev)` of `(slot . ev-seq)` pairs,
+  ;; and lazy `dropped` tombstones keyed by unique `slot` (compacted on `len(dropped) >= UI-INPUT-QUEUE` and on recv).
+  (struct UiQueueRec
+    (epoch i64) (next-seq i64) (next-slot i64) (front (list UiSlot)) (back-rev (list UiSlot))
+    (count i64) (move-front (list (pair i64 i64))) (move-back-rev (list (pair i64 i64)))
+    (dropped (map i64 bool)) (marker i64) (retired-floor i64))
+
+  ;; Public UiQueue alias preserving exact 5-argument constructor and all field accessors.
+  (type UiQueue UiQueueRec)
+
+  ;; Tag a public UiQueued list with unique slot IDs and collect `(slot . ev-seq)` for EV-PTR-MOVE entries in O(N).
+  (def- seed-slots ((qs (list UiQueued)) (sl i64) (sacc (list UiSlot)) (macc (list (pair i64 i64))))
+    -> (pair i64 (pair (list UiSlot) (list (pair i64 i64))))
+    (if (null qs) (cons sl (cons (reverse sacc) (reverse macc)))
+      (let* ((e (car qs))
+             (m1 (if (fx= (uievent-kind (uiqueued-event e)) (EV-PTR-MOVE))
+                   (cons (cons sl (uiqueued-ev-seq e)) macc) macc)))
+        (seed-slots (cdr qs) (fx+ sl 1) (cons (make-uislot sl e) sacc) m1))))
+
+  ;; Prepend non-dropped UiSlot entries of xs in reverse order onto tail (O(len xs)).
+  (def- filter-slots-rev-onto ((xs (list UiSlot)) (dr (map i64 bool)) (tail (list UiSlot))) -> (list UiSlot)
+    (if (null xs) tail
+      (let ((s (car xs)))
+        (filter-slots-rev-onto (cdr xs) dr (if (has dr (uislot-slot s)) tail (cons s tail))))))
+
+  ;; Compact live UiSlot entries from `(fr, br, dr)` into one oldest-first list without append (O(N)).
+  (def- compact-slots ((fr (list UiSlot)) (br (list UiSlot)) (dr (map i64 bool))) -> (list UiSlot)
+    (let ((tail (filter-slots-rev-onto br dr nil)))
+      (cond
+        ((null fr) tail)
+        ((fx= (len dr) 0) (if (null tail) fr (append fr tail)))
+        (t (filter-slots-rev-onto (reverse fr) dr tail)))))
+
+  ;; Prepend public UiQueued values of non-dropped UiSlot entries in reverse order onto tail (O(len xs)).
+  (def- slots-to-events-rev ((xs (list UiSlot)) (dr (map i64 bool)) (tail (list UiQueued))) -> (list UiQueued)
+    (if (null xs) tail
+      (let ((s (car xs)))
+        (slots-to-events-rev (cdr xs) dr (if (has dr (uislot-slot s)) tail (cons (uislot-ev s) tail))))))
+
+  ;; Construct a UiQueue from an oldest-first events list (exact 5-argument public API).
+  (def make-uiqueue ((epoch i64) (next-seq i64) (events (list UiQueued)) (marker i64) (retired-floor i64)) -> UiQueue
+    (let* ((sd (seed-slots events 1 nil nil))
+           (nsl (car sd)) (fr (car (cdr sd))) (mf (cdr (cdr sd))))
+      (make-uiqueuerec epoch next-seq nsl fr nil (len events) mf nil (map) marker retired-floor)))
+
+  ;; True iff x is a UiQueue record.
+  (def (uiqueue-p a) ((x a)) -> bool (uiqueuerec-p x))
+  ;; Return input epoch of UiQueue.
+  (def uiqueue-epoch ((q UiQueue)) -> i64 (uiqueuerec-epoch q))
+  ;; Return next ev_seq of UiQueue.
+  (def uiqueue-next-seq ((q UiQueue)) -> i64 (uiqueuerec-next-seq q))
+  ;; Return queued events in exact oldest-first FIFO order.
+  (def uiqueue-events ((q UiQueue)) -> (list UiQueued)
+    (let* ((fr (uiqueuerec-front q)) (br (uiqueuerec-back-rev q)) (dr (uiqueuerec-dropped q))
+           (tail (slots-to-events-rev br dr nil)))
+      (if (null fr) tail (slots-to-events-rev (reverse fr) dr tail))))
+  ;; Return out-of-band OVERFLOW reset marker of UiQueue.
+  (def uiqueue-marker ((q UiQueue)) -> i64 (uiqueuerec-marker q))
+  ;; Return monotonic cursor retirement floor of UiQueue.
+  (def uiqueue-retired-floor ((q UiQueue)) -> i64 (uiqueuerec-retired-floor q))
 
   ;; Result of ui_input_recv: queue with retired events pruned, received events, epoch and retirement floor.
   (struct UiRecvResult
@@ -441,39 +502,58 @@
 
   ;; An empty queue at input epoch 1 with retirement floor 0.
   (def os-input-queue-new () -> UiQueue
-    (make-uiqueue 1 1 nil 0 0))
+    (make-uiqueuerec 1 1 1 nil nil 0 nil nil (map) 0 0))
 
-  ;; Reverse-prepend queued events rev onto tail in O(1) stack.
-  (def- rev-app-queued ((rev (list UiQueued)) (tail (list UiQueued))) -> (list UiQueued)
-    (if (null rev) tail (rev-app-queued (cdr rev) (cons (car rev) tail))))
+  ;; Push a live PTR-MOVE `(slot . ev-seq)` into head-normalized Okasaki queue `(mf, mb)` in O(1).
+  (def- mv-push ((mf (list (pair i64 i64))) (mb (list (pair i64 i64))) (entry (pair i64 i64)))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null mf) (cons (list entry) nil) (cons mf (cons entry mb))))
 
-  ;; Tail-recursive loop behind drop-oldest-move (O(1) stack).
-  (def- drop-oldest-move-loop ((qs (list UiQueued)) (pre (list UiQueued))) -> (list UiQueued)
+  ;; Pop oldest live PTR-MOVE entry from non-empty head-normalized `(mf, mb)` in O(1) amortized.
+  (def- mv-pop ((mf (list (pair i64 i64))) (mb (list (pair i64 i64))))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (let ((r (cdr mf)))
+      (if (and (null r) (not (null mb))) (cons (reverse mb) nil) (cons r mb))))
+
+  ;; Drop leading move entries with `ev-seq <= fl` from head-normalized `(mf, mb)` in O(1) amortized per drop.
+  (def- mv-prune ((mf (list (pair i64 i64))) (mb (list (pair i64 i64))) (fl i64))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
     (cond
-      ((null qs) (reverse pre))
-      ((fx= (uievent-kind (uiqueued-event (car qs))) (EV-PTR-MOVE)) (rev-app-queued pre (cdr qs)))
-      (t (drop-oldest-move-loop (cdr qs) (cons (car qs) pre)))))
+      ((null mf) (if (null mb) (cons nil nil) (mv-prune (reverse mb) nil fl)))
+      ((fx<= (cdr (car mf)) fl) (mv-prune (cdr mf) mb fl))
+      (t (cons mf mb))))
 
-  ;; The queued events without their oldest PTR-MOVE.
-  (def- drop-oldest-move ((qs (list UiQueued))) -> (list UiQueued)
-    (drop-oldest-move-loop qs nil))
-
-  ;; True when some queued event is a PTR-MOVE.
-  (def- any-move-p ((qs (list UiQueued))) -> bool
-    (and (not (null qs)) (or (fx= (uievent-kind (uiqueued-event (car qs))) (EV-PTR-MOVE)) (any-move-p (cdr qs)))))
-
-  ;; Enqueue ev with endpoint focus state has-focus: within UI-INPUT-QUEUE takes next ev_seq; when full drops
-  ;; oldest PTR-MOVE first; if full of edges and incoming ev is a PTR-MOVE, drops incoming move; otherwise
-  ;; performs atomic endpoint reset via os-input-endpoint-reset (OVERFLOW followed by FOCUS-IN or FOCUS-OUT).
+  ;; Enqueue ev with endpoint focus state has-focus: within UI-INPUT-QUEUE takes next ev_seq in O(1); when full
+  ;; drops oldest PTR-MOVE in O(1) amortized via unique-slot indexed move queue + lazy tombstone compaction; if full
+  ;; of edges and incoming ev is a PTR-MOVE, drops incoming move; otherwise performs atomic endpoint reset.
   (def os-input-enqueue-ex ((q UiQueue) (ev UiEvent) (has-focus bool)) -> UiQueue
-    (let ((qs (uiqueue-events q)) (n (uiqueue-next-seq q)) (fl (uiqueue-retired-floor q)))
+    (let ((fr (uiqueuerec-front q)) (br (uiqueuerec-back-rev q))
+          (cnt (uiqueuerec-count q)) (mf (uiqueuerec-move-front q)) (mb (uiqueuerec-move-back-rev q))
+          (dr (uiqueuerec-dropped q)) (n (uiqueuerec-next-seq q)) (sl (uiqueuerec-next-slot q))
+          (fl (uiqueuerec-retired-floor q))
+          (is-mv (fx= (uievent-kind ev) (EV-PTR-MOVE))))
       (cond
-        ((fx< (len qs) (UI-INPUT-QUEUE))
-         (make-uiqueue (uiqueue-epoch q) (next-id n) (append qs (list (make-uiqueued n ev))) (uiqueue-marker q) fl))
-        ((any-move-p qs)
-         (make-uiqueue (uiqueue-epoch q) (next-id n)
-                       (append (drop-oldest-move qs) (list (make-uiqueued n ev))) (uiqueue-marker q) fl))
-        ((fx= (uievent-kind ev) (EV-PTR-MOVE)) q)
+        ((fx< cnt (UI-INPUT-QUEUE))
+         (let* ((item (make-uislot sl (make-uiqueued n ev)))
+                (mp (if is-mv (mv-push mf mb (cons sl n)) (cons mf mb))))
+           (if (and (null fr) (null br))
+             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) (list item) nil 1 (car mp) (cdr mp)
+                              dr (uiqueuerec-marker q) fl)
+             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) fr (cons item br) (fx+ cnt 1)
+                              (car mp) (cdr mp) dr (uiqueuerec-marker q) fl))))
+        ((not (null mf))
+         (let* ((item (make-uislot sl (make-uiqueued n ev)))
+                (drop-slot (car (car mf)))
+                (mp1 (mv-pop mf mb))
+                (mp2 (if is-mv (mv-push (car mp1) (cdr mp1) (cons sl n)) mp1))
+                (dr1 (put dr drop-slot t))
+                (br1 (cons item br)))
+           (if (fx>= (len dr1) (UI-INPUT-QUEUE))
+             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) (compact-slots fr br1 dr1) nil cnt
+                              (car mp2) (cdr mp2) (map) (uiqueuerec-marker q) fl)
+             (make-uiqueuerec (uiqueuerec-epoch q) (next-id n) (fx+ sl 1) fr br1 cnt
+                              (car mp2) (cdr mp2) dr1 (uiqueuerec-marker q) fl))))
+        (is-mv q)
         (t (os-input-endpoint-reset q has-focus)))))
 
   ;; Convenience enqueue defaulting has-focus to nil (FOCUS-OUT on reset).
@@ -483,43 +563,95 @@
   ;; Atomic endpoint reset (Section 6.3): advances epoch, clears unretired queued events, sets the out-of-band
   ;; OVERFLOW marker, and enqueues a fresh FOCUS-IN or FOCUS-OUT state event right after it.
   (def os-input-endpoint-reset ((q UiQueue) (has-focus bool)) -> UiQueue
-    (let* ((m (uiqueue-next-seq q)) (fseq (next-id m))
+    (let* ((m (uiqueuerec-next-seq q)) (fseq (next-id m)) (sl (uiqueuerec-next-slot q))
            (fev (make-uievent (if has-focus (EV-FOCUS-IN) (EV-FOCUS-OUT)) 0 0 0 0 0 0 0 "")))
-      (make-uiqueue (next-id (uiqueue-epoch q)) (next-id fseq) (list (make-uiqueued fseq fev)) m
-                    (uiqueue-retired-floor q))))
+      (make-uiqueuerec (next-id (uiqueuerec-epoch q)) (next-id fseq) (fx+ sl 1)
+                       (list (make-uislot sl (make-uiqueued fseq fev))) nil 1
+                       nil nil (map) m (uiqueuerec-retired-floor q))))
 
-  ;; Drop events with ev_seq <= floor.
-  (def- prune-retired ((qs (list UiQueued)) (fl i64)) -> (list UiQueued)
-    (cond
-      ((null qs) nil)
-      ((fx<= (uiqueued-ev-seq (car qs)) fl) (prune-retired (cdr qs) fl))
-      (t qs)))
+  ;; Prepend UiSlot entries of rev in reverse onto tail in O(1) stack.
+  (def- rev-app-slots ((rev (list UiSlot)) (tail (list UiSlot))) -> (list UiSlot)
+    (if (null rev) tail (rev-app-slots (cdr rev) (cons (car rev) tail))))
 
-  ;; Up to n queued events with ev_seq > after-seq, oldest first.
-  (def- after-loop ((qs (list UiQueued)) (after-seq i64) (n i64) (acc (list UiQueued))) -> (list UiQueued)
+  ;; Internal result of Okasaki prefix pruning.
+  (struct UiPruned (front (list UiSlot)) (back-rev (list UiSlot)) (count i64) (dropped (map i64 bool)))
+
+  ;; Internal result of crossing one Okasaki half during recv:
+  ;; remaining budget, collected events (rev), live crossed slots (rev), untouched suffix, updated dropped map.
+  (struct UiScanHalf
+    (rem i64) (ev-rev (list UiQueued)) (kept-rev (list UiSlot)) (rest (list UiSlot)) (dropped (map i64 bool)))
+
+  ;; Internal result of Okasaki event collection (sharing untouched suffix and persisting unlinked tombstones).
+  (struct UiCollected
+    (front (list UiSlot)) (back-rev (list UiSlot)) (dropped (map i64 bool)) (events (list UiQueued)))
+
+  ;; Drop leading retired (ev_seq <= fl) and tombstoned slots from Okasaki `(fr, br)` in O(1) amortized.
+  (def- prune-okasaki ((fr (list UiSlot)) (br (list UiSlot)) (fl i64) (cnt i64)
+                        (dr (map i64 bool))) -> UiPruned
     (cond
-      ((or (null qs) (fx<= n 0)) (reverse acc))
-      ((fx> (uiqueued-ev-seq (car qs)) after-seq) (after-loop (cdr qs) after-seq (fx- n 1) (cons (car qs) acc)))
-      (t (after-loop (cdr qs) after-seq n acc))))
+      ((null fr)
+       (if (null br) (make-uipruned nil nil 0 (map))
+         (prune-okasaki (reverse br) nil fl cnt dr)))
+      (t
+       (let* ((sl (car fr)) (sid (uislot-slot sl)) (seq (uiqueued-ev-seq (uislot-ev sl))))
+         (cond
+           ((has dr sid) (prune-okasaki (cdr fr) br fl cnt (del dr sid)))
+           ((fx<= seq fl) (prune-okasaki (cdr fr) br fl (fx- cnt 1) dr))
+           (t (make-uipruned fr br cnt dr)))))))
+
+  ;; Scan qs until rem == 0 or end, unlinking ONLY tombstoned slots actually crossed and leaving the suffix shared.
+  (def- scan-half ((qs (list UiSlot)) (dr (map i64 bool)) (after-seq i64) (rem i64)
+                   (ev-rev (list UiQueued)) (kept-rev (list UiSlot))) -> UiScanHalf
+    (cond
+      ((or (null qs) (fx<= rem 0)) (make-uiscanhalf rem ev-rev kept-rev qs dr))
+      (t
+       (let* ((sl (car qs)) (sid (uislot-slot sl)))
+         (if (has dr sid)
+           (scan-half (cdr qs) (del dr sid) after-seq rem ev-rev kept-rev)
+           (let* ((e (uislot-ev sl)) (s (uiqueued-ev-seq e)))
+             (if (fx> s after-seq)
+               (scan-half (cdr qs) dr after-seq (fx- rem 1) (cons e ev-rev) (cons sl kept-rev))
+               (scan-half (cdr qs) dr after-seq rem ev-rev (cons sl kept-rev)))))))))
+
+  ;; Collect up to lim live events with ev_seq > after-seq, unlinking only crossed tombstones, sharing the
+  ;; untouched suffix, and flipping br only when front did not satisfy lim.
+  (def- collect-okasaki ((fr (list UiSlot)) (br (list UiSlot)) (dr (map i64 bool))
+                         (after-seq i64) (lim i64)) -> UiCollected
+    (let* ((h1 (scan-half fr dr after-seq lim nil nil))
+           (rem1 (uiscanhalf-rem h1))
+           (fr1 (rev-app-slots (uiscanhalf-kept-rev h1) (uiscanhalf-rest h1)))
+           (dr1 (uiscanhalf-dropped h1)))
+      (if (or (fx<= rem1 0) (null br))
+        (make-uicollected fr1 br dr1 (reverse (uiscanhalf-ev-rev h1)))
+        (let* ((h2 (scan-half (reverse br) dr1 after-seq rem1 (uiscanhalf-ev-rev h1) nil))
+               (br-clean (rev-app-slots (uiscanhalf-kept-rev h2) (uiscanhalf-rest h2)))
+               (fr2 (if (null fr1) br-clean (rev-app-slots (uiscanhalf-kept-rev h1) br-clean))))
+          (make-uicollected fr2 nil (uiscanhalf-dropped h2) (reverse (uiscanhalf-ev-rev h2)))))))
 
   ;; Cursor-based ui_input_recv (Section 3.3, 6.3, Appendix C): validates after_seq and max_n (1..32), advances
-  ;; monotonic retirement floor fl = max(retired-floor, after-seq), prunes retired events, and never re-emits
-  ;; an already-retired OVERFLOW marker (checks mk > fl, not mk > after-seq).
+  ;; monotonic retirement floor fl = max(retired-floor, after-seq), prunes retired events, unlinks only crossed
+  ;; tombstones while sharing untouched suffixes (O(max_n) amortized), and never re-emits a retired OVERFLOW.
   (def os-input-recv ((q UiQueue) (after-seq i64) (max-n i64)) -> (res/Result UiRecvResult str)
     (cond
-      ((or (fx< after-seq 0) (fx>= after-seq (uiqueue-next-seq q))
+      ((or (fx< after-seq 0) (fx>= after-seq (uiqueuerec-next-seq q))
            (fx< max-n 1) (fx> max-n (UI-RECV-MAX-EVENTS)))
        (res/Err "ERR_ARG: invalid receive cursor or max count"))
       (t (let* ((lim (if (fx> max-n 25) 25 max-n))
-                (fl (max-i (uiqueue-retired-floor q) after-seq))
-                (pruned (prune-retired (uiqueue-events q) fl))
-                (mk (uiqueue-marker q))
-                (evs (if (fx> mk fl)
-                       (cons (make-uiqueued mk (make-uievent (EV-OVERFLOW) 0 0 0 0 0 0 0 ""))
-                             (after-loop pruned mk (fx- lim 1) nil))
-                       (after-loop pruned fl lim nil)))
-                (q2 (make-uiqueue (uiqueue-epoch q) (uiqueue-next-seq q) pruned mk fl)))
-           (res/Ok (make-uirecvresult q2 evs (uiqueue-epoch q2) fl))))))
+                (fl (max-i (uiqueuerec-retired-floor q) after-seq))
+                (pr (prune-okasaki (uiqueuerec-front q) (uiqueuerec-back-rev q) fl
+                                   (uiqueuerec-count q) (uiqueuerec-dropped q)))
+                (mp (mv-prune (uiqueuerec-move-front q) (uiqueuerec-move-back-rev q) fl))
+                (mk (uiqueuerec-marker q))
+                (emit-ov (fx> mk fl))
+                (col (collect-okasaki (uipruned-front pr) (uipruned-back-rev pr) (uipruned-dropped pr)
+                                      (if emit-ov mk fl) (if emit-ov (fx- lim 1) lim)))
+                (evs (if emit-ov
+                       (cons (make-uiqueued mk (make-uievent (EV-OVERFLOW) 0 0 0 0 0 0 0 "")) (uicollected-events col))
+                       (uicollected-events col)))
+                (q2 (make-uiqueuerec (uiqueuerec-epoch q) (uiqueuerec-next-seq q) (uiqueuerec-next-slot q)
+                                     (uicollected-front col) (uicollected-back-rev col)
+                                     (uipruned-count pr) (car mp) (cdr mp) (uicollected-dropped col) mk fl)))
+           (res/Ok (make-uirecvresult q2 evs (uiqueuerec-epoch q2) fl))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Focus record and keyboard routing (Sections 6.3 and 6.4)

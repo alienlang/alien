@@ -56,6 +56,7 @@
     piperesult-res-id piperesult-conn-id piperesult-ticket-id
     ;; Initialization & state updaters
     net-pipe-new net-pipe-with-broker net-pipe-with-now
+    net-pipe-with-broker-tuples-ifcs net-pipe-tx-queue net-pipe-tx-queues-empty-p
     ;; Naming, DNS cache, source tickets, S1, H-DNS, UDP rollover & S3 (Sections 4.3, 5.3, 5.4)
     net-dns-cache-key net-dns-cache-put net-dns-cache-put-at net-dns-cache-get net-dns-cache-get-at
     net-dns-cache-drop-ifc net-dns-cache-drop-all
@@ -278,18 +279,91 @@
     (cur-url str) (cur-method str) (cur-headers (list (pair str str))) (cur-body str)
     (retained-snap (? cs/NetSnapshotAuth)) (drain-bytes i64))
 
-  ;; Full pure Phase 2A pipeline state wrapping NetBrokerState.
-  (struct NetPipeState
+  ;; Okasaki two-list FIFO queue `(front, back-rev)` + O(1) count for per-connection TX tickets.
+  (struct TxTicketQueue (front (list TxTicket)) (back-rev (list TxTicket)) (count i64))
+
+  ;; Push a TxTicket onto the tail of a TxTicketQueue in strict O(1).
+  (def- txq-push ((tq TxTicketQueue) (tkt TxTicket)) -> TxTicketQueue
+    (if (and (null (txticketqueue-front tq)) (null (txticketqueue-back-rev tq)))
+      (make-txticketqueue (list tkt) nil 1)
+      (make-txticketqueue (txticketqueue-front tq) (cons tkt (txticketqueue-back-rev tq))
+                          (fx+ (txticketqueue-count tq) 1))))
+
+  ;; Convert a TxTicketQueue to its canonical oldest-first FIFO list.
+  (def- txq-to-list ((tq TxTicketQueue)) -> (list TxTicket)
+    (let ((fr (txticketqueue-front tq)) (br (txticketqueue-back-rev tq)))
+      (cond ((null br) fr) ((null fr) (reverse br)) (t (append fr (reverse br))))))
+
+  ;; Internal Phase 2A pipeline state wrapping NetBrokerState with O(1) Okasaki TX ticket queues.
+  (struct NetPipeStateRec
     (broker cs/NetBrokerState)
     (dns-cache (map str DnsCacheEntry))
     (dns-rates (map str ifc/NetRateWindow))
     (tuple-tables (map i64 ifc/TupleTable))
     (ifcs (map i64 ifc/IfcLifecycle))
-    (tx-queues (map i64 (list TxTicket)))
+    (tx-queues (map i64 TxTicketQueue))
     (read-permits (map i64 ReadPermit))
     (redirects (map i64 RedirectState))
     (op-stages (map i64 i64))
     (next-ticket-id i64))
+
+  ;; Public NetPipeState alias preserving exact 10-argument constructor and all field accessors.
+  (type NetPipeState NetPipeStateRec)
+
+  ;; Construct a NetPipeState from public `(map i64 (list TxTicket))` TX queues (exact 10-arg public API).
+  (def make-netpipestate ((broker cs/NetBrokerState) (dns-cache (map str DnsCacheEntry))
+                          (dns-rates (map str ifc/NetRateWindow)) (tuple-tables (map i64 ifc/TupleTable))
+                          (ifcs (map i64 ifc/IfcLifecycle)) (tx-queues (map i64 (list TxTicket)))
+                          (read-permits (map i64 ReadPermit)) (redirects (map i64 RedirectState))
+                          (op-stages (map i64 i64)) (next-ticket-id i64)) -> NetPipeState
+    (let ((tqm (if (fx= (len tx-queues) 0) (map)
+                 (map-fold (lambda ((m (map i64 TxTicketQueue)) (cid i64) (qs (list TxTicket)))
+                             -> (map i64 TxTicketQueue)
+                             (put m cid (make-txticketqueue qs nil (len qs))))
+                           (map) tx-queues))))
+      (make-netpipestaterec broker dns-cache dns-rates tuple-tables ifcs tqm
+                            read-permits redirects op-stages next-ticket-id)))
+
+  ;; True iff x is a NetPipeState record.
+  (def (netpipestate-p a) ((x a)) -> bool (netpipestaterec-p x))
+  ;; Return NetBrokerState of NetPipeState.
+  (def netpipestate-broker ((p NetPipeState)) -> cs/NetBrokerState (netpipestaterec-broker p))
+  ;; Return DNS cache map of NetPipeState.
+  (def netpipestate-dns-cache ((p NetPipeState)) -> (map str DnsCacheEntry) (netpipestaterec-dns-cache p))
+  ;; Return DNS rate windows map of NetPipeState.
+  (def netpipestate-dns-rates ((p NetPipeState)) -> (map str ifc/NetRateWindow) (netpipestaterec-dns-rates p))
+  ;; Return tuple tables map of NetPipeState.
+  (def netpipestate-tuple-tables ((p NetPipeState)) -> (map i64 ifc/TupleTable) (netpipestaterec-tuple-tables p))
+  ;; Return interface lifecycle map of NetPipeState.
+  (def netpipestate-ifcs ((p NetPipeState)) -> (map i64 ifc/IfcLifecycle) (netpipestaterec-ifcs p))
+  ;; Return per-connection TX queues in exact oldest-first FIFO list order.
+  (def netpipestate-tx-queues ((p NetPipeState)) -> (map i64 (list TxTicket))
+    (let ((tqm (netpipestaterec-tx-queues p)))
+      (if (fx= (len tqm) 0) (map)
+        (map-fold (lambda ((m (map i64 (list TxTicket))) (cid i64) (tq TxTicketQueue))
+                    -> (map i64 (list TxTicket))
+                    (put m cid (txq-to-list tq)))
+                  (map) tqm))))
+  ;; Return O(1) per-connection TX queue for cid in oldest-first FIFO order (empty if absent).
+  (def net-pipe-tx-queue ((p NetPipeState) (cid i64)) -> (list TxTicket)
+    (let ((tqm (netpipestaterec-tx-queues p)))
+      (if (has tqm cid) (txq-to-list (get tqm cid)) nil)))
+  ;; True iff no connection has any pending TX tickets (O(1)).
+  (def net-pipe-tx-queues-empty-p ((p NetPipeState)) -> bool
+    (fx= (len (netpipestaterec-tx-queues p)) 0))
+  ;; Replace broker, tuple-tables, and ifcs in O(1) without rebuilding tx-queues.
+  (def net-pipe-with-broker-tuples-ifcs ((p NetPipeState) (st cs/NetBrokerState)
+                                         (ttm (map i64 ifc/TupleTable))
+                                         (ifcs (map i64 ifc/IfcLifecycle))) -> NetPipeState
+    (netpipestaterec-with-ifcs (netpipestaterec-with-tuple-tables (netpipestaterec-with-broker p st) ttm) ifcs))
+  ;; Return read permits map of NetPipeState.
+  (def netpipestate-read-permits ((p NetPipeState)) -> (map i64 ReadPermit) (netpipestaterec-read-permits p))
+  ;; Return redirects map of NetPipeState.
+  (def netpipestate-redirects ((p NetPipeState)) -> (map i64 RedirectState) (netpipestaterec-redirects p))
+  ;; Return op-stages map of NetPipeState.
+  (def netpipestate-op-stages ((p NetPipeState)) -> (map i64 i64) (netpipestaterec-op-stages p))
+  ;; Return next-ticket-id counter of NetPipeState.
+  (def netpipestate-next-ticket-id ((p NetPipeState)) -> i64 (netpipestaterec-next-ticket-id p))
 
   ;; Uniform result of a pure pipeline step.
   (struct PipeResult
@@ -307,11 +381,11 @@
   (def net-pipe-new ((broker cs/NetBrokerState) (hw-hal-present bool)) -> NetPipeState
     (let ((init (route/route-init-ifcs (map-keys (cs/netbrokerstate-ifcs broker))
                                        (cs/netbrokerstate-ifcs broker) hw-hal-present (map) (map))))
-      (make-netpipestate broker (map) (map) (car init) (cdr init) (map) (map) (map) (map) 1)))
+      (make-netpipestaterec broker (map) (map) (car init) (cdr init) (map) (map) (map) (map) 1)))
 
   ;; Return a copy of pipe with updated NetBrokerState via single-slot vec-set.
   (def net-pipe-with-broker ((pipe NetPipeState) (broker cs/NetBrokerState)) -> NetPipeState
-    (netpipestate-with-broker pipe broker))
+    (netpipestaterec-with-broker pipe broker))
 
   ;; Advance broker monotonic clock to now-ms inside pipe.
   (def net-pipe-with-now ((pipe NetPipeState) (now-ms i64)) -> NetPipeState
@@ -342,7 +416,7 @@
 
   ;; Return a copy of pipe with updated dns-cache map via single-slot vec-set.
   (def- pipe-with-dns-cache ((pipe NetPipeState) (cm (map str DnsCacheEntry))) -> NetPipeState
-    (netpipestate-with-dns-cache pipe cm))
+    (netpipestaterec-with-dns-cache pipe cm))
 
   ;; Return current hop sequence number for op-id (0 for non-redirect ops, hop-count for HTTP redirects).
   (def pipe-op-hop-seq ((pipe NetPipeState) (op-id i64)) -> i64
@@ -449,7 +523,7 @@
   (def- dns-rate-try ((pipe NetPipeState) (dom i64) (gen i64)) -> (pair bool NetPipeState)
     (let ((rm2 (dns-rate-try-map (netpipestate-dns-rates pipe)
                                  (cs/netbrokerstate-now-ms (netpipestate-broker pipe)) dom gen)))
-      (if (null rm2) (cons nil pipe) (cons t (netpipestate-with-dns-rates pipe rm2)))))
+      (if (null rm2) (cons nil pipe) (cons t (netpipestaterec-with-dns-rates pipe rm2)))))
 
   ;; Build a fresh active S1 ResolveRecord stamped with query-net-ep and admission deadline.
   (def- mk-s1-rrec ((st cs/NetBrokerState) (op cs/OpRecord) (op-id i64) (sid i64)
@@ -463,9 +537,9 @@
   ;; Update broker and dns-rates on NetPipeState in one copy.
   (def- pipe-with-br-rates ((p NetPipeState) (st cs/NetBrokerState)
                             (rm (map str ifc/NetRateWindow))) -> NetPipeState
-    (make-netpipestate st (netpipestate-dns-cache p) rm (netpipestate-tuple-tables p)
-                       (netpipestate-ifcs p) (netpipestate-tx-queues p) (netpipestate-read-permits p)
-                       (netpipestate-redirects p) (netpipestate-op-stages p) (netpipestate-next-ticket-id p)))
+    (make-netpipestaterec st (netpipestate-dns-cache p) rm (netpipestate-tuple-tables p)
+                          (netpipestate-ifcs p) (netpipestaterec-tx-queues p) (netpipestate-read-permits p)
+                          (netpipestate-redirects p) (netpipestate-op-stages p) (netpipestate-next-ticket-id p)))
 
   ;; Evaluate os-net-resolve-allowed-core for (op, slot, pu, needs-query) (Sections 4.1, 4.3, 5.3).
   (def- eval-resolve-allowed ((st cs/NetBrokerState) (op cs/OpRecord) (slot cs/NetCapRecord)
@@ -666,10 +740,10 @@
                                (st2 (cs/net-broker-with-conns-resolves
                                       st1 (cs/netbrokerstate-conns st1)
                                       (put (cs/netbrokerstate-resolves st1) res-id r2)))
-                               (pipe2 (make-netpipestate
+                               (pipe2 (make-netpipestaterec
                                         st2 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
                                         (put ttm iid (ifc/tupleallocresult-table ta))
-                                        (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+                                        (netpipestate-ifcs pipe) (netpipestaterec-tx-queues pipe)
                                         (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                                         (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
                           (pipe-ok pipe2 "hdns_udp_claimed" 0 res-id 0 (ifc/tupleallocresult-token-id ta)))))))))))))))
@@ -713,9 +787,9 @@
                     (ttm2 (if (has ttm iid)
                             (put ttm iid (ifc/net-tuple-add-tx (get ttm iid) (cs/resolverecord-attempt-token r)))
                             ttm))
-                    (pipe2 (make-netpipestate
+                    (pipe2 (make-netpipestaterec
                              st2 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                             ttm2 (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+                             ttm2 (netpipestate-ifcs pipe) (netpipestaterec-tx-queues pipe)
                              (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                              (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
                (pipe-ok pipe2 "udp_query_posted" 0 res-id 0 (cs/resolverecord-attempt-token r)))))))))
@@ -774,9 +848,9 @@
                     (st1 (cs/net-broker-with-conns-resolves
                            st (cs/netbrokerstate-conns st)
                            (put (cs/netbrokerstate-resolves st) res-id r-bumped)))
-                    (pipe1 (make-netpipestate
+                    (pipe1 (make-netpipestaterec
                              st1 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                             ttm1 (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+                             ttm1 (netpipestate-ifcs pipe) (netpipestaterec-tx-queues pipe)
                              (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                              (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
                ;; Step 2: check admission budget, authority, then rate limit, then claim attempt 2.
@@ -1032,9 +1106,9 @@
                                     (ttm2 (if (null ta-opt) ttm
                                             (put ttm iid (ifc/tupleallocresult-table ta-opt))))
                                     (tid (if (null ta-opt) 0 (ifc/tupleallocresult-token-id ta-opt)))
-                                    (pipe2 (make-netpipestate
+                                    (pipe2 (make-netpipestaterec
                                              st5 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                                             ttm2 (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+                                             ttm2 (netpipestate-ifcs pipe) (netpipestaterec-tx-queues pipe)
                                              (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                                              (netpipestate-op-stages pipe-chk) (netpipestate-next-ticket-id pipe-chk))))
                                (pipe-ok pipe2 "s4_committed" 1 0 cid tid)))))))))))))))))))))
@@ -1079,9 +1153,9 @@
                               (cs/net-conn-with-state c (cs/CONN-STATE-CLOSING)))
                       (cs/netbrokerstate-resolves st)))
                (st2 (core/net-conn-retire st1 conn-id)))
-          (make-netpipestate
+          (make-netpipestaterec
             st2 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe) ttm2
-            (netpipestate-ifcs pipe) (del (netpipestate-tx-queues pipe) conn-id)
+            (netpipestate-ifcs pipe) (del (netpipestaterec-tx-queues pipe) conn-id)
             (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
             (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
 
@@ -1099,9 +1173,9 @@
                        (put ttm iid (ifc/net-tuple-close (get ttm iid) tok now-ms))
                        ttm))
                (st2 (core/net-resolve-retire st res-id)))
-          (make-netpipestate
+          (make-netpipestaterec
             st2 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe) ttm2
-            (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+            (netpipestate-ifcs pipe) (netpipestaterec-tx-queues pipe)
             (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
             (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
 
@@ -1238,8 +1312,8 @@
                (sid (cs/connrecord-slot-id c))
                (iid (cs/connrecord-ifc-id c))
                (iep (cs/connrecord-ifc-epoch c))
-               (qmap (netpipestate-tx-queues pipe))
-               (cur-q (if (has qmap conn-id) (get qmap conn-id) nil)))
+               (qmap (netpipestaterec-tx-queues pipe))
+               (cur-q (get-or qmap conn-id (make-txticketqueue nil nil 0))))
           (cond
             ((or (not (fx= (cs/connrecord-state c) (cs/CONN-STATE-READY)))
                  (not (core/net-source-live-p st oid sid (cs/connrecord-slot-epoch c)
@@ -1247,7 +1321,7 @@
                                               (if (fx> iid 0) iid -1) iep (cs/CONN-STATE-READY))))
              (pipe-fail pipe (core/net-source-invalidation-reason
                                st oid sid (if (fx> iid 0) iid -1) iep)))
-            ((fx>= (len cur-q) 4) (pipe-fail pipe "ERR_LIMIT"))
+            ((fx>= (txticketqueue-count cur-q) 4) (pipe-fail pipe "ERR_LIMIT"))
             (t
              (let* ((s (get (cs/netbrokerstate-slots st) sid))
                     (p (get (cs/netbrokerstate-principals st) (cs/connrecord-owner-dom c)))
@@ -1301,10 +1375,10 @@
                          (st1 (cs/net-broker-with-conns-resolves
                                 st (put (cs/netbrokerstate-conns st) conn-id c2)
                                 (cs/netbrokerstate-resolves st)))
-                         (pipe2 (make-netpipestate
+                         (pipe2 (make-netpipestaterec
                                   st1 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
                                   (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                                  (put qmap conn-id (append cur-q (list tkt)))
+                                  (put qmap conn-id (txq-push cur-q tkt))
                                   (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                                   (netpipestate-op-stages pipe) (fx+ tid 1))))
                     (pipe-ok pipe2 "tx_reserved" (cs/connrecord-milestone c2) 0 conn-id tid)))))))))))
@@ -1342,11 +1416,14 @@
              (pipe-fail pipe (core/net-source-invalidation-reason
                                st oid sid (if (fx> iid 0) iid -1) iep)))
             (t
-             (let* ((qmap (netpipestate-tx-queues pipe))
-                    (cur-q (if (has qmap conn-id) (get qmap conn-id) nil))
-                    (cr (consume-tx-ticket-loop cur-q ticket-id (cs/connrecord-conn-gen c) nil nil))
-                    (found (car cr))
-                    (q2 (cdr cr)))
+             (let* ((qmap (netpipestaterec-tx-queues pipe))
+                    (cur-q (get-or qmap conn-id (make-txticketqueue nil nil 0)))
+                    (c1 (consume-tx-ticket-loop (txticketqueue-front cur-q) ticket-id (cs/connrecord-conn-gen c) nil nil))
+                    (c2 (if (null (car c1))
+                          (consume-tx-ticket-loop (txticketqueue-back-rev cur-q) ticket-id (cs/connrecord-conn-gen c) nil nil)
+                          (cons nil (txticketqueue-back-rev cur-q))))
+                    (found (if (null (car c1)) (car c2) (car c1)))
+                    (q2 (make-txticketqueue (cdr c1) (cdr c2) (txticketqueue-count cur-q))))
                (if (null found)
                  (pipe-fail pipe "ERR_STATE")
                  (let* ((ms2 (if (fx< (cs/connrecord-milestone c) 2) 2 (cs/connrecord-milestone c)))
@@ -1361,7 +1438,7 @@
                         (st2 (core/net-op-record-progress
                                st1 oid ms2 (fx+ (cs/oprecord-payload-claimed op-cur) add-cl)
                                (cs/oprecord-payload-delivered op-cur)))
-                        (pipe2 (make-netpipestate
+                        (pipe2 (make-netpipestaterec
                                  st2 (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
                                  (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
                                  (put qmap conn-id q2) (netpipestate-read-permits pipe)
@@ -1369,28 +1446,29 @@
                                  (netpipestate-next-ticket-id pipe))))
                    (pipe-ok pipe2 "htx_claimed" ms2 0 conn-id ticket-id))))))))))
 
-  ;; Remove one spent TxTicket by ticket-id from a connection's TX queue.
-  (def- retire-tx-ticket-loop ((qs (list TxTicket)) (tid i64)
-                               (acc-rev (list TxTicket))) -> (list TxTicket)
+  ;; Remove one spent TxTicket by ticket-id from a ticket list, returning `(removed-count . updated-list)`.
+  (def- retire-tx-ticket-loop ((qs (list TxTicket)) (tid i64) (rem i64)
+                               (acc-rev (list TxTicket))) -> (pair i64 (list TxTicket))
     (if (null qs)
-      (reverse acc-rev)
+      (cons rem (reverse acc-rev))
       (let ((tkt (car qs)))
         (if (fx= (txticket-ticket-id tkt) tid)
-          (retire-tx-ticket-loop (cdr qs) tid acc-rev)
-          (retire-tx-ticket-loop (cdr qs) tid (cons tkt acc-rev))))))
+          (retire-tx-ticket-loop (cdr qs) tid (fx+ rem 1) acc-rev)
+          (retire-tx-ticket-loop (cdr qs) tid rem (cons tkt acc-rev))))))
 
   ;; Retire a spent TxTicket from tx-queues[conn-id] once its last transport write returns (Section 4.6).
   (def net-s8-tx-retire ((pipe NetPipeState) (conn-id i64) (ticket-id i64)) -> NetPipeState
-    (let ((qmap (netpipestate-tx-queues pipe)))
+    (let ((qmap (netpipestaterec-tx-queues pipe)))
       (if (not (has qmap conn-id))
         pipe
-        (let* ((q2 (retire-tx-ticket-loop (get qmap conn-id) ticket-id nil))
-               (qmap2 (if (null q2) (del qmap conn-id) (put qmap conn-id q2))))
-          (make-netpipestate
-            (netpipestate-broker pipe) (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-            qmap2 (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
+        (let* ((tq (get qmap conn-id))
+               (r1 (retire-tx-ticket-loop (txticketqueue-front tq) ticket-id 0 nil))
+               (r2 (retire-tx-ticket-loop (txticketqueue-back-rev tq) ticket-id 0 nil))
+               (cnt2 (fx- (txticketqueue-count tq) (fx+ (car r1) (car r2))))
+               (qmap2 (if (and (null (cdr r1)) (null (cdr r2)))
+                        (del qmap conn-id)
+                        (put qmap conn-id (make-txticketqueue (cdr r1) (cdr r2) (if (fx< cnt2 0) 0 cnt2))))))
+          (netpipestaterec-with-tx-queues pipe qmap2)))))
 
   ;; Atomic net-send reservation-and-merge (Sections 4.1, 4.2, K17): adds DEP-PEER, reserves TX unit,
   ;; merges into caller provenance; on merge failure, refunds reservation BEFORE any claim sees it!
@@ -1527,10 +1605,10 @@
             (let* ((pid (netpipestate-next-ticket-id pipe))
                    (pm (make-readpermit pid op-id rec-id rec-gen (READ-PERMIT-ADMITTED)
                                         buf-credit is-doh phase-gen deadline-ms))
-                   (pipe2 (make-netpipestate
+                   (pipe2 (make-netpipestaterec
                             st (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
                             (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                            (netpipestate-tx-queues pipe)
+                            (netpipestaterec-tx-queues pipe)
                             (put (netpipestate-read-permits pipe) pid pm)
                             (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
                             (fx+ pid 1))))
@@ -1568,10 +1646,10 @@
                                          new-st (if (fx= new-st (READ-PERMIT-ABANDONED)) 0 (readpermit-buf-credit pm))
                                          (readpermit-is-doh pm) (readpermit-phase-gen pm)
                                          (readpermit-deadline-ms pm)))
-                   (pipe2 (make-netpipestate
+                   (pipe2 (make-netpipestaterec
                             st (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
                             (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                            (netpipestate-tx-queues pipe) (put pmap permit-id pm2)
+                            (netpipestaterec-tx-queues pipe) (put pmap permit-id pm2)
                             (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
                             (netpipestate-next-ticket-id pipe))))
               (if (fx= new-st (READ-PERMIT-DISPATCHED))
@@ -1590,12 +1668,7 @@
                                          (readpermit-rec-gen pm) (READ-PERMIT-ABANDONED) 0
                                          (readpermit-is-doh pm) (readpermit-phase-gen pm)
                                          (readpermit-deadline-ms pm)))
-                   (pipe2 (make-netpipestate
-                            (netpipestate-broker pipe) (netpipestate-dns-cache pipe)
-                            (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                            (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                            (put pmap permit-id pm2) (netpipestate-redirects pipe)
-                            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
+                   (pipe2 (netpipestaterec-with-read-permits pipe (put pmap permit-id pm2))))
               (pipe-ok pipe2 "permit_abandoned" 0 0 0 permit-id)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1613,12 +1686,7 @@
                      ((res/Ok pu) (url/parsedurl-origin pu))
                      ((res/Err _) "")))
              (rs (make-redirectstate 0 redirect-limit orig t orig-url method headers body nil 0)))
-        (make-netpipestate (netpipestate-broker pipe) (netpipestate-dns-cache pipe)
-                           (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                           (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                           (netpipestate-read-permits pipe)
-                           (put (netpipestate-redirects pipe) op-id rs)
-                           (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe)))))
+        (netpipestaterec-with-redirects pipe (put (netpipestate-redirects pipe) op-id rs)))))
 
   ;; Apply Section 6.4 redirect method conversion: 301/302 POST->GET, 303->GET except HEAD, 307/308 keep.
   (def net-redirect-convert-method ((status i64) (method str) (body str)) -> (pair str str)
@@ -1753,11 +1821,11 @@
                                           (redirectstate-orig-origin rs)
                                           same-orig (url/parsedurl-canonical next-pu)
                                           next-m next-hdrs next-b snap body-drain-bytes))
-                                   (pipe2 (make-netpipestate
+                                   (pipe2 (make-netpipestaterec
                                             (cs/net-zero-ttl-reclaim-for-hop st-ret op-id (redirectstate-hop-count rs))
                                             (netpipestate-dns-cache pipe-ret) (netpipestate-dns-rates pipe-ret)
                                             (netpipestate-tuple-tables pipe-ret) (netpipestate-ifcs pipe-ret)
-                                            (netpipestate-tx-queues pipe-ret)
+                                            (netpipestaterec-tx-queues pipe-ret)
                                             (netpipestate-read-permits pipe-ret)
                                             (put rmap op-id rs2) (netpipestate-op-stages pipe-ret)
                                             (netpipestate-next-ticket-id pipe-ret))))
@@ -1825,11 +1893,7 @@
 
   ;; Update the stage cursor for op-id in NetPipeState.
   (def- pipe-with-stage ((pipe NetPipeState) (op-id i64) (stage i64)) -> NetPipeState
-    (make-netpipestate
-      (netpipestate-broker pipe) (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-      (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-      (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-      (put (netpipestate-op-stages pipe) op-id stage) (netpipestate-next-ticket-id pipe)))
+    (netpipestaterec-with-op-stages pipe (put (netpipestate-op-stages pipe) op-id stage)))
 
   ;; Extract 4-byte IPv4 strings from a host-map NetAddr list for local S3 stepping.
   (def- hm-addrs-v4-loop ((as (list prof/NetAddr)) (acc-rev (list str))) -> (list str)

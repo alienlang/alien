@@ -1324,7 +1324,7 @@
                              (boot-grants (list prof/AppGrantSpec)) (boot-sealed (list prof/BootSealedSpec))
                              (boot-chunk i64)) -> FsOutcome
     (cond
-      ((or (fx> (superblock-durable-seq (fsstore-sb st)) 0) (not (null (map-keys (fsstore-spaces st)))))
+      ((or (fx> (superblock-durable-seq (fsstore-sb st)) 0) (fx> (len (fsstore-spaces st)) 0))
        (os-fs-err-clean st "ERR_STATE: invalid"))
       (t
        (let* ((rs (prof/os-prof-validate-spaces boot-spaces))
