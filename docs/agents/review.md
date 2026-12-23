@@ -21,8 +21,26 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
 4. **Perf-vs-Size, Compile-Time Pareto ROI & Tradeoff Framework ([`docs/tradeoff-framework.md`](../tradeoff-framework.md)):**
    - Require clear `-O2` speed-vs-size Pareto ROI vs `-Os` whenever `-O2` size grows, and reject uncompensated compile-time regressions or sloppy compiler code (`O(N^2)` walks, redundant CFG/HAMT rebuilds, ungated prescans).
    - Verify non-Pareto commits clear Layers 1-5 (`bench/perf_guard/tradeoff.json`, `make score-tradeoff`) with valid `Tradeoff:` / `Perf-Exempt:` / `Perf-Policy-Change:` / `Perf-Budget-Reconcile:` / `Maintainer-Approval:` trailers checked by `check_pre_push.aln`.
-   - Enforce strict downward-only (`+0`) budgets on `-Os`, mobile `*_a64`, Wasm32 `*_wasm32`, `hello_*`, `-Os` `app_media_full_x64`, `-O0`/`-O1` compile guards, `size.ext_ml*`, `size.tools_non_aln.loc`, `size.tests_non_aln.loc`, and `size.examples_non_aln.loc` (with `-O2` emitted sizes `deltablue_*`/`symbolic_lisp_*`/`app_*_x64` excluding `-Os` `app_media_full_x64`, `size.rt_templates.bytes`, and `-O2` compile/runtime rows ineligible for compiler-size re-baselining and strictly zero-budget-raise outside a reviewed Layer 3 Tradeoff gate).
-   - Allow compiler code-size re-baselining ONLY in a **standalone re-baselining commit** raising only the five compiler self-size / pure-`.aln` tools metrics (`size.src.loc`, `size.compiler.text`, `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`; live policy for `budgets.json`) via a 3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer (enforced by both `--score-tradeoff` and `check_pre_push.aln`, with `abs_limit_bytes.size.tools.loc` locked) when measured against each metric's pre-growth baseline (last re-baseline commit, or matched per-commit before/after deltas of the commits being re-baselined since then when unrelated commits intervened): (1) zero `-O0`/`-O1` and `<= +0.10%` `-O2` compile regression introduced by those commits (pre-existing unrelated Gate 2 compile `FAIL`s stay untouched as visible `FAIL`s on their own budgets when their budgets are unchanged, Gate 1 passes, and they did not regress vs the matched baseline), (2) zero runtime regression (`runtime.*.insns` or `#1` surrenders), and (3) `src/*.aln` and `tools/**/*.aln <= 3,000` LOC, functions `<= 150` LOC, and `Stage-2 == Stage-3` verified.
+   - Enforce strict downward-only (`+0`) budgets on `-Os`, mobile `*_a64`, Wasm32 `*_wasm32`, `hello_*`,
+     `-Os` `app_media_full_x64`, `-O0`/`-O1` compile guards, `size.ext_ml*`, `size.tools_non_aln.loc`,
+     `size.tests_non_aln.loc`, and `size.examples_non_aln.loc` (with `-O2` emitted sizes
+     `deltablue_*`/`symbolic_lisp_*`/`app_*_x64` excluding `-Os` `app_media_full_x64`,
+     `size.rt_templates.bytes`, and `-O2` compile/runtime rows ineligible for compiler-size re-baselining
+     and strictly zero-budget-raise outside a reviewed Layer 3 Tradeoff gate).
+   - Allow compiler code-size re-baselining ONLY in a **standalone re-baselining commit** raising only the
+     five compiler self-size / pure-`.aln` tools metrics (`size.src.loc`, `size.compiler.text`,
+     `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with
+     `size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`; live policy for
+     `budgets.json`) via a 3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:`
+     trailer (enforced by both `--score-tradeoff` and `check_pre_push.aln`, with
+     `abs_limit_bytes.size.tools.loc` locked) when measured against each metric's pre-growth baseline (last
+     re-baseline commit, or matched per-commit before/after deltas of the commits being re-baselined since
+     then when unrelated commits intervened): (1) zero `-O0`/`-O1` and `<= +0.10%` `-O2` compile regression
+     introduced by those commits (pre-existing unrelated Gate 2 compile `FAIL`s stay untouched as visible
+     `FAIL`s on their own budgets when their budgets are unchanged, Gate 1 passes, and they did not regress
+     vs the matched baseline), (2) zero runtime regression (`runtime.*.insns` or `#1` surrenders), and (3)
+     `src/*.aln` and `tools/**/*.aln <= 3,000` LOC, functions `<= 150` LOC, and `Stage-2 == Stage-3`
+     verified.
 5. **Algorithmic Complexity (Big-O), OSS Hygiene & Verification Gates:** Reject ANY avoidable asymptotic Big-O inefficiency across the full spectrum:
    - `O(n^2+) -> O(n)`: nested scans, quadratic `strbuf`/struct COW or repeated `list-append`/`str-concat` loops, linear membership scans inside loops, repeated collection rebuilds.
    - `O(n log n) -> O(n)`: unnecessary full sorts where single-pass scans, linear selection/top-k, or counting/radix passes apply.
@@ -35,11 +53,32 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
 ## 3. Resolution Gate & 5-Round Empirical Short-Circuit Rule
 
 - **Resolution Gate:** Fix every valid CRITICAL/HIGH/MEDIUM finding, add a regression test, and re-verify (`make test` + fixed point + `make check-pre-push` + Lean 4 where applicable) **before committing and pushing**. When `gemini-4-neon` drives the workstream, Neon decides review outcomes (validity, disposition, approval/escalation) directly without asking the maintainer.
-- **5-Round Empirical Short-Circuit Rule:** Cap multi-round design reviews, adversarial code audits, and agent deliberations at **5 rounds** whenever remaining open issue(s) can be resolved empirically (executable repro, unit/differential test, benchmark, PMU/disassembly counter check, hardware/RTL run, throwaway spike, or simplifying away speculative non-core harness complexity). Once the core deliverable is empirically verified, do NOT loop past round 5 chasing speculative edge cases in secondary scripts or harnesses; after round 5's reports arrive, run the concrete test or measurement and record the result: refuted findings close with the evidence, confirmed findings are fixed and regression-tested per the Resolution Gate, and speculative non-core harness complexity may be simplified away. This stops redundant review loops without waiving verified correctness or `0C/0H/0M` on core code (`src/`, `ext/`, security, crypto, or proofs). When `gemini-4-neon` drives the workstream, Neon decides the wrap-up outcome directly without asking the maintainer; otherwise the recorded empirical result closes the disputed findings (escalating only remaining approvals or genuinely non-empirical architecture, policy, or safety tradeoffs concisely to the maintainer). A review already past round 5 applies the short-circuit after its next round.
+- **5-Round Empirical Short-Circuit Rule:** Cap multi-round design reviews, adversarial code audits, and
+  agent deliberations at **5 rounds** whenever remaining open issue(s) can be resolved empirically
+  (executable repro, unit/differential test, benchmark, PMU/disassembly counter check, hardware/RTL run,
+  throwaway spike, or simplifying away speculative non-core harness complexity). Once the core deliverable
+  is empirically verified, do NOT loop past round 5 chasing speculative edge cases in secondary scripts or
+  harnesses; after round 5's reports arrive, run the concrete test or measurement and record the result:
+  refuted findings close with the evidence, confirmed findings are fixed and regression-tested per the
+  Resolution Gate, and speculative non-core harness complexity may be simplified away. This stops redundant
+  review loops without waiving verified correctness or `0C/0H/0M` on core code (`src/`, `ext/`, security,
+  crypto, or proofs). When `gemini-4-neon` drives the workstream, Neon decides the wrap-up outcome directly
+  without asking the maintainer; otherwise the recorded empirical result closes the disputed findings
+  (escalating only remaining approvals or genuinely non-empirical architecture, policy, or safety tradeoffs
+  concisely to the maintainer). A review already past round 5 applies the short-circuit after its next
+  round.
 
 ## 4. Design Review Gate
 
-- **Design Doc First ([`docs/design-review.md`](../design-review.md)):** Every new subsystem or redesign lands a 3-way adversarially reviewed `docs/ALIEN-*-DESIGN.md` on `main` before implementation starts (read `docs/design-review.md` only for design work; design reviews are distinct from implementation code reviews). Unanimous approval is required on core semantics, safety/proof plan, public contracts, and benchmark claims (or a decision after escalation); integration details close with stated invariants and named wave tests, remaining non-core MEDIUM items move into the wave plan, empirically resolvable disputes short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When `gemini-4-neon` drives the workstream, Neon decides the review/escalation outcome directly without asking the maintainer and records the decision in the doc; otherwise escalate a concise tradeoff to the maintainer.
+- **Design Doc First ([`docs/design-review.md`](../design-review.md)):** Every new subsystem or redesign
+  lands a 3-way adversarially reviewed `docs/ALIEN-*-DESIGN.md` on `main` before implementation starts (read
+  `docs/design-review.md` only for design work; design reviews are distinct from implementation code
+  reviews). Unanimous approval is required on core semantics, safety/proof plan, public contracts, and
+  benchmark claims (or a decision after escalation); integration details close with stated invariants and
+  named wave tests, remaining non-core MEDIUM items move into the wave plan, empirically resolvable disputes
+  short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When `gemini-4-neon`
+  drives the workstream, Neon decides the review/escalation outcome directly without asking the maintainer
+  and records the decision in the doc; otherwise escalate a concise tradeoff to the maintainer.
 
 ## 5. `Reviewed-By:` Commit Trailers & Mechanical Git Hooks
 
@@ -47,24 +86,62 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - `Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)` (3-LLM panel)
   - `Reviewed-By: claude-opus-5-5 (0C/0H/0M)` (single cross-family review on small `lib/`/`tools/`/`tests/`/`examples/` edits)
 - **Install & Run Mechanical Hooks (`make install-hooks`, `make check-pre-push`):** `make install-hooks` installs immutable hook copies, the full 4-binary toolchain (`alien-compiler`/`alien`/`alien-run`/`alien-fmt`), and a trusted `lib/`+`tools/scripts/` snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, smoke-tests under `PATH=/usr/bin:/bin`, and sets `--worktree`-aware `core.hooksPath` there.
-  - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`, `src/`, non-exempt `bench/`), brand-new frozen non-`.aln` files (allowing only exact 1:1 same-bucket `git mv` by OID or cumulative `<= 60` LOC & `<= 4096` B `.c`/`.h` C-ABI stubs inside strictly shrinking `tests/` buckets), `160000` gitlinks (with `--ignore-submodules=none`), symlinks under code trees, non-`alien-run` `#!` shebang scripts on any regular blob (`100644`/`100755`), newly tracked `/node_modules/` or `/build/` paths, binary blobs, OSS leaks, Unicode dashes (`U+2013`/`U+2014`), Markdown/HTML tables, `alien-fmt` drift, LOC caps, unapproved `budgets.json` raises, and direct `README.md` edits/deletions at `git commit` time.
+  - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte
+    growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`,
+    `src/`, non-exempt `bench/`), brand-new frozen non-`.aln` files (allowing only exact 1:1 same-bucket
+    `git mv` by OID or cumulative `<= 60` LOC & `<= 4096` B `.c`/`.h` C-ABI stubs inside strictly shrinking
+    `tests/` buckets), `160000` gitlinks (with `--ignore-submodules=none`), symlinks under code trees,
+    non-`alien-run` `#!` shebang scripts on any regular blob (`100644`/`100755`), newly tracked
+    `/node_modules/` or `/build/` paths, binary blobs, OSS leaks, Unicode dashes (`U+2013`/`U+2014`),
+    Markdown/HTML tables, `alien-fmt` drift, LOC caps, unapproved `budgets.json` raises, and direct
+    `README.md` edits/deletions at `git commit` time.
   - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and strict per-trailer `Reviewed-By:` validation on pushes to `main`. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
-- **3-LLM Enforcement, Narrow Exemption & CI Template:** External PRs and wave consolidations pass `--require-3-llm` to [`tools/scripts/check_pre_push.aln`](../../tools/scripts/check_pre_push.aln). Regular `100644` text-only generated benchmark refreshes under `bench/` matching the explicit positive allowlist (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json` outside `bench/perf_guard/` and `bench/verify/`, excluding specs like `bench/SPEC.md`, oracle/pin/fixture/config JSONs, and SHA-256-audited `bench/ml/results_*.json` parity scorecards) skip `Reviewed-By:` while still running all hygiene, IP, blob, symlink, and doc checks. [`tools/ci/pre-push-gate.yml`](../../tools/ci/pre-push-gate.yml) provides the ready-to-copy base-controlled `pull_request_target` GitHub Actions template pending maintainer activation under `.github/workflows/`. Never pass `--no-verify` unless explicitly authorized by the project owner.
+- **3-LLM Enforcement, Narrow Exemption & CI Template:** External PRs and wave consolidations pass
+  `--require-3-llm` to [`tools/scripts/check_pre_push.aln`](../../tools/scripts/check_pre_push.aln).
+  Regular `100644` text-only generated benchmark refreshes under `bench/` matching the explicit positive
+  allowlist (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`,
+  `*_measurements.json`, `*_timings*.json` outside `bench/perf_guard/` and `bench/verify/`, excluding specs
+  like `bench/SPEC.md`, oracle/pin/fixture/config JSONs, and SHA-256-audited `bench/ml/results_*.json`
+  parity scorecards) skip `Reviewed-By:` while still running all hygiene, IP, blob, symlink, and doc checks.
+  [`tools/ci/pre-push-gate.yml`](../../tools/ci/pre-push-gate.yml) provides the ready-to-copy
+  base-controlled `pull_request_target` GitHub Actions template pending maintainer activation under
+  `.github/workflows/`. Never pass `--no-verify` unless explicitly authorized by the project owner.
 
 ## 6. Workstream Maturity & Certification Gate (All 4 Required)
 
 Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must pass on the final landed commit without exception:
 
 1. **`100% #1` Benchmark Win-Rate (or Proven Ceiling):** Every owned metric ranks `#1` against matched baselines or carries a disassembly-/counter-proven language-design or hardware/OS ceiling, with zero unresolved compiler, runtime, or algorithmic gaps remaining and no weakened baselines.
-2. **Fresh Final-Commit Benchmarks, Visual Assets & Docs:** Re-measure all owned `bench/<domain>/results*.json` quietly against the final landed commit, regenerate SVGs and showcase GIFs (verified via `--check` and visual keyframe inspection), sync `README.md`, `docs/benchmarks.md`, `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and `./tools/scripts/sync-doc-links.aln --check`.
+2. **Fresh Final-Commit Benchmarks, Visual Assets & Docs:** Re-measure all owned
+   `bench/<domain>/results*.json` quietly against the final landed commit, regenerate SVGs and showcase GIFs
+   (verified via `--check` and visual keyframe inspection), sync `README.md`, `docs/benchmarks.md`,
+   `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and
+   `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and
+   `./tools/scripts/sync-doc-links.aln --check`.
 3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from Gemini (`gemini-4-neon`), OpenAI, and Claude Opus over the final diff, sealing every valid finding with regression tests and fresh verification.
-4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/` changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where reachable, `make check-test-hygiene` clean, zero unwired Lean proofs (`0 sorry` / `0 sorryAx`, 100% `#print axioms` audited), clean `git diff --stat origin/main...HEAD`, and zero internal identifiers, local home paths, or Unicode dashes.
+4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/`
+   changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for
+   missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where
+   reachable, `make check-test-hygiene` clean, zero unwired Lean proofs (`0 sorry` / `0 sorryAx`, 100%
+   `#print axioms` audited), clean `git diff --stat origin/main...HEAD`, and zero internal identifiers,
+   local home paths, or Unicode dashes.
 
 ## 7. GitHub Pull Requests & Issues Triage Policy
 
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
-- **Full Verification & 3-Model Audit on Every New or Updated PR:** Verify locally in an isolated worktree (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the 3-family panel (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) checking correctness, security, edge cases, Big-O, bloat, test coverage, and Alien coding rules on every new or updated PR. Merge (preserving full contributor attribution) only once all 3 approve (`0C/0H/0M`), local verification passes, and CI is green.
-- **External PR Fix-and-Merge Rule:** When an external contributor submits a PR whose direction is sound and the 3-LLM adversarial review identifies straightforward, self-contained issues to fix (security hardening, edge-case guards, formatting, tests, or manifest wiring), fix them directly on the PR or merge commit (preserving full contributor attribution via git authorship / `Co-authored-by:` and `docs/CHANGELOG.md` credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and merge rather than bouncing easy fixes back to the author (summarizing the polish fixes warmly in the merge reply). Still request changes from the author when the PR needs major redesign, is oversized and needs splitting, or requires the author's design intent.
+- **Full Verification & 3-Model Audit on Every New or Updated PR:** Verify locally in an isolated worktree
+  (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the 3-family panel
+  (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) checking correctness, security, edge cases, Big-O,
+  bloat, test coverage, and Alien coding rules on every new or updated PR. Merge (preserving full
+  contributor attribution) only once all 3 approve (`0C/0H/0M`), local verification passes, and CI is green.
+- **External PR Fix-and-Merge Rule:** When an external contributor submits a PR whose direction is sound and
+  the 3-LLM adversarial review identifies straightforward, self-contained issues to fix (security hardening,
+  edge-case guards, formatting, tests, or manifest wiring), fix them directly on the PR or merge commit
+  (preserving full contributor attribution via git authorship / `Co-authored-by:` and `docs/CHANGELOG.md`
+  credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and
+  merge rather than bouncing easy fixes back to the author (summarizing the polish fixes warmly in the merge
+  reply). Still request changes from the author when the PR needs major redesign, is oversized and needs
+  splitting, or requires the author's design intent.
 - **Direct Merge for Internal Agent Changes:** Internal agent-authored changes merge directly to `main`, without opening GitHub PRs, after passing required adversarial review and verification gates.
 - **Small Issues Autonomous; Escalate Bloating Feature Proposals:** Triage and fix clear bugs, regressions, CI flakes, doc gaps, and usage questions autonomously, linking the fixing commit when closing. Escalate large feature requests or language/type-system changes risking core bloat to the maintainer with a concise tradeoff assessment first.
 - **Warm, Transparent Contributor Communication:** Always thank PR/issue authors, follow up on originating issues/PRs with a concise link whenever a fix, design doc, or requested feature lands on `main` (crediting contributors in `docs/CHANGELOG.md` and daily changelogs), explicitly disclose AI-agent authorship on outbound public comments/reviews, avoid em/en dashes and Markdown tables, and stay strictly pure OSS.

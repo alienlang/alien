@@ -175,12 +175,29 @@ Run it directly with `alien-run`:
   - **Encode:** Lossless DEFLATE + adaptive Paeth/Sub/Up/Average row filtering (`png/png-encode`).
 - **WebP ([`lib/webp.aln`](../lib/webp.aln), [`lib/webp_vp8_decode.aln`](../lib/webp_vp8_decode.aln), [`lib/webp_vp8_enc.aln`](../lib/webp_vp8_enc.aln), [`lib/webp_encode.aln`](../lib/webp_encode.aln)):**
   - **Decode:** Lossless VP8L (RFC 9649), lossy VP8 keyframes (RFC 6386), animated `ANIM`/`ANMF`/`ALPH` canvas compositing with `O(1)`-stack span blending and fast Huffman/transform paths, and embedded `EXIF` chunk orientation.
-  - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`, `webp_vp8_enc/webp-encode-vp8-opts`) with `I4x4` (`B_PRED`) 10-mode intra prediction, content-adaptive loop filtering (`filter-strength` in `-1..63` where `-1` is auto; `sharpness` in `-1..7` where `-1` is default auto when `filter-strength = -1` and `0..7` emits an explicit header sharpness verbatim), chroma RD mode selection, and zero-copy `u8-vec` entrypoints (`webp_vp8_enc/webp-encode-vp8-u8`, `webp_vp8_enc/webp-encode-vp8-u8-opts`). Packed Gray8 (`ch=1`), RGB8 (`ch=3`), and RGBA8 (`ch=4`, dropping alpha) `u8-vec` frames scale up to `256 MiB` within RFC 6386 `16383x16383` dimensions (including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) without hitting the `64 MiB` `str` ceiling, while enforcing the 19-bit Partition 0 cap (`524,287 B`) and `max-output-bytes` (`1024..67108864 B`).
+  - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache
+    (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`,
+    `webp_vp8_enc/webp-encode-vp8-opts`) with `I4x4` (`B_PRED`) 10-mode intra prediction, content-adaptive
+    loop filtering (`filter-strength` in `-1..63` where `-1` is auto; `sharpness` in `-1..7` where `-1` is
+    default auto when `filter-strength = -1` and `0..7` emits an explicit header sharpness verbatim), chroma
+    RD mode selection, and zero-copy `u8-vec` entrypoints (`webp_vp8_enc/webp-encode-vp8-u8`,
+    `webp_vp8_enc/webp-encode-vp8-u8-opts`). Packed Gray8 (`ch=1`), RGB8 (`ch=3`), and RGBA8 (`ch=4`,
+    dropping alpha) `u8-vec` frames scale up to `256 MiB` within RFC 6386 `16383x16383` dimensions
+    (including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`)
+    without hitting the `64 MiB` `str` ceiling, while enforcing the 19-bit Partition 0 cap (`524,287 B`) and
+    `max-output-bytes` (`1024..67108864 B`).
 - **JPEG ([`lib/jpeg.aln`](../lib/jpeg.aln), [`lib/jpeg_enc.aln`](../lib/jpeg_enc.aln), [`lib/jpeg_fdct.aln`](../lib/jpeg_fdct.aln), [`lib/jpeg_idct.aln`](../lib/jpeg_idct.aln)):**
   - **Decode:** Baseline and progressive DCT, grayscale and YCbCr subsampling, restart markers, and APP1 EXIF orientation.
   - **Strict `DHT`/`DQT` Fail-Closed Policy:** Alien's JPEG decoder intentionally fails closed on JPEGs missing a `DHT` segment (such as MJPEG or webcam frames where `libjpeg` falls back to standard Annex K tables) and on `DQT` entries equal to `0`.
   - **Host `pthread` Stack Sizing:** On `pthread` hosts, `-Os` JPEG decode (and all non-JPEG codecs) fit within a `16 KiB` thread stack, while `-O2` baseline and progressive JPEG decode can exceed `16 KiB` (`>= 20 KiB` recommended; `18 KiB` passed all tested files).
-  - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, strict Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`, `jpeg_enc/jpeg-encode-fast`, `jpeg_enc/jpeg-encode-opts`), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`, `jpeg_enc/jpeg-encode-fast-u8`, `jpeg_enc/jpeg-encode-u8-opts`). Packed Gray8 and RGB8 `u8-vec` frames scale up to `256 MiB` (`89.48 MP` / `85.33 Mi pixels` RGB8, including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) with periodic token-budget projection and without hitting the `64 MiB` `str` ceiling, failing closed when compressed output exceeds `max-output-bytes` (`1024..67108864 B`).
+  - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, strict
+    Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`, `jpeg_enc/jpeg-encode-fast`,
+    `jpeg_enc/jpeg-encode-opts`), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`,
+    `jpeg_enc/jpeg-encode-fast-u8`, `jpeg_enc/jpeg-encode-u8-opts`). Packed Gray8 and RGB8 `u8-vec` frames
+    scale up to `256 MiB` (`89.48 MP` / `85.33 Mi pixels` RGB8, including 24 MP `6000x4000` at `72 MB` /
+    `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) with periodic token-budget projection and
+    without hitting the `64 MiB` `str` ceiling, failing closed when compressed output exceeds
+    `max-output-bytes` (`1024..67108864 B`).
 - **GIF ([`lib/gif.aln`](../lib/gif.aln), [`lib/gif_encode.aln`](../lib/gif_encode.aln)):**
   - **Decode:** GIF87a and GIF89a still images and multi-frame disposal-aware animations.
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
@@ -206,11 +223,28 @@ All native and web targets share one frozen 10-code error contract (`AMM_OK = 0`
 
 - **Decode-Only Profile (`AMM_PROFILE=0`, default):** PNG, WebP (lossless, VP8 lossy, animated), JPEG, GIF, and BMP decoding plus unified EXIF D4 auto-orient. Statically isolated with zero transitive dependency on encoder or camera-grading modules.
 - **Full Profile (`AMM_PROFILE=1`):** Adds PNG, WebP VP8L, WebP VP8 lossy, and Baseline JPEG encoding, NV21 camera grading (`amm_wasm_camera_grade`), header-only container probing (`probe`), bounded region-of-interest decoding (`decodeRegion`), aspect-preserving thumbnail decoding (`decodeThumbnail`), and ICC/EXIF/XMP metadata extraction (`extractMeta`).
-  - **Encode FFI Contract:** Native `amm_encode` admits packed pixel buffers up to `256 MiB` for `AMM_FMT_JPEG` (including 48 MP `8000x6000` RGB8 at `144 MB` / `137.3 MiB`) and `AMM_FMT_WEBP_VP8` (within `16383x16383`) when caller `AmmLimits` permit the dimensions and byte size. Format-specific ceilings remain enforced: `AMM_FMT_PNG` caps filtered scanlines at `67,084,288 B`, `AMM_FMT_WEBP_LL` caps at `8 Mi` pixels / `32 MiB`, and the Wasm32 web SDK exchange buffer caps at `64 MiB`. The `quality` (`0..100`, clamping `0` to `1` for JPEG) parameter governs lossy `AMM_FMT_JPEG` and `AMM_FMT_WEBP_VP8`; lossless `AMM_FMT_PNG` and `AMM_FMT_WEBP_LL` ignore `quality`, and `AMM_FMT_WEBP_LL` pins `preset = 0`, `palette = true`, and `exact = true` identically across native and zero-import Wasm32 so both targets produce bit-exact lossless bitstreams without pulling preset `1..6` Meta-Huffman clustering into the Wasm32 bundle.
+  - **Encode FFI Contract:** Native `amm_encode` admits packed pixel buffers up to `256 MiB` for
+    `AMM_FMT_JPEG` (including 48 MP `8000x6000` RGB8 at `144 MB` / `137.3 MiB`) and `AMM_FMT_WEBP_VP8`
+    (within `16383x16383`) when caller `AmmLimits` permit the dimensions and byte size. Format-specific
+    ceilings remain enforced: `AMM_FMT_PNG` caps filtered scanlines at `67,084,288 B`, `AMM_FMT_WEBP_LL`
+    caps at `8 Mi` pixels / `32 MiB`, and the Wasm32 web SDK exchange buffer caps at `64 MiB`.
+    The `quality` (`0..100`, clamping `0` to `1` for JPEG) parameter governs lossy `AMM_FMT_JPEG` and
+    `AMM_FMT_WEBP_VP8`; lossless `AMM_FMT_PNG` and `AMM_FMT_WEBP_LL` ignore `quality`, and `AMM_FMT_WEBP_LL`
+    pins `preset = 0`, `palette = true`, and `exact = true` identically across native and zero-import Wasm32
+    so both targets produce bit-exact lossless bitstreams without pulling preset `1..6` Meta-Huffman
+    clustering into the Wasm32 bundle.
 
 Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
-- **Native C11 ([`ext/media_mobile/core/`](../ext/media_mobile/core/)):** Thread-safe 64-bit little-endian C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h), [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking [`lib/media_ffi_decode_native.aln`](../lib/media_ffi_decode_native.aln) or [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) (compiled via `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`) together with the freestanding Typed Alien-S validation/wire leaf object `amm_core_leaf_s.o` ([`lib/media_core_leaf_s.aln`](../lib/media_core_leaf_s.aln), compiled via `build/alien --alien-s --hidden --target <host> -O2 --verify-ir --out-obj /tmp/amm_core_leaf_s.o`).
+- **Native C11 ([`ext/media_mobile/core/`](../ext/media_mobile/core/)):** Thread-safe 64-bit little-endian
+  C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h),
+  [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking
+  [`lib/media_ffi_decode_native.aln`](../lib/media_ffi_decode_native.aln) or
+  [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) (compiled via
+  `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`) together with the freestanding Typed
+  Alien-S validation/wire leaf object `amm_core_leaf_s.o`
+  ([`lib/media_core_leaf_s.aln`](../lib/media_core_leaf_s.aln), compiled via
+  `build/alien --alien-s --hidden --target <host> -O2 --verify-ir --out-obj /tmp/amm_core_leaf_s.o`).
 - **Apple iOS and macOS ([`ext/media_mobile/ios/`](../ext/media_mobile/ios/), [`ext/media_mobile/Package.swift`](../ext/media_mobile/Package.swift)):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
 - **Android 15 ([`ext/media_mobile/android/`](../ext/media_mobile/android/)):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
 - **Zero-Import Web / Wasm32 ([`ext/media_mobile/web/`](../ext/media_mobile/web/)):**
@@ -224,7 +258,14 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
 - **Mechanized Lean 4 Proofs ([`bench/verify/media/`](../bench/verify/media/)):**
   - **128** public (**242** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
-  - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence, packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity, VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4 orientation transforms over all positive dimensions, VP8 lossy encoder qindex/bool-step/RIFF bounds, GIF87a/89a LZW/interlace/canvas-tile bounds, BMP DIB/`INT32_MIN`-safe height/RLE/bitfield-mask disjointness and contiguity/channel-scaling bounds, and WebP RIFF/VP8X chunk/canvas/ANMF and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds (P1-P25).
+  - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence,
+    packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span
+    disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity,
+    VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4
+    orientation transforms over all positive dimensions, VP8 lossy encoder qindex/bool-step/RIFF bounds,
+    GIF87a/89a LZW/interlace/canvas-tile bounds, BMP DIB/`INT32_MIN`-safe height/RLE/bitfield-mask
+    disjointness and contiguity/channel-scaling bounds, and WebP RIFF/VP8X chunk/canvas/ANMF and VP8L
+    dimensions/subsampling/palette/tile/color-cache/Huffman bounds (P1-P25).
   - Enforces zero extraction drift and strict 14-root decode-only import isolation via [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln).
 - **Fail-Closed Hostile-Input Defense:** Every container parser and codec enforces explicit input, dimension, pixel, byte, frame, and work budgets before allocating output rasters, rejecting decompression bombs, malformed EXIF offsets, and truncated streams deterministically.
 
@@ -233,7 +274,13 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 - **Interactive Wasm32 Mobile Media Studio ([`examples/media/studio/`](../examples/media/studio/README.md)):**
   - Zero-dependency HTML/CSS/ESM web app (with `index.html` generated by pure [`studio_html.aln`](../examples/media/studio/studio_html.aln) into a self-contained `dist/`) powered by compiled `alien_media_full.wasm` and `ext/media_mobile/web/index.mjs` (responsive portrait mobile-first layout, `100dvh` safe-area styling, `>= 44px` touch targets, zero external CDNs).
   - Boots with three live Wasm32-encoded samples (Portrait EXIF-6+XMP JPEG, Alpha Sticker PNG, Gradient Photo WebP) and supports drag-and-drop or file-picker uploads.
-  - Exposes live container probing (`probe` pill with format, stored dimensions, channels, alpha/animated flags, and EXIF orientation), fast thumbnail scaling (`decodeThumbnail` segmented `Full` | `1/2` | `1/4` | `1/8` toggle with latency readout), interactive region cropping (`decodeRegion` presets `Full Frame`, `Center 50%`, `Top-Left 50%`, `Bottom-Right 50%`), a collapsible `<details>` Metadata Inspector (`extractMeta` showing EXIF/ICC/XMP byte counts and sanitized UTF-8 XMP preview), EXIF D4 auto-orient toggle, 6 Wasm32 camera/3D LUT presets, and in-browser JPEG/WebP/PNG re-encoding with one-click download.
+  - Exposes live container probing (`probe` pill with format, stored dimensions, channels, alpha/animated
+    flags, and EXIF orientation), fast thumbnail scaling (`decodeThumbnail` segmented `Full` | `1/2` |
+    `1/4` | `1/8` toggle with latency readout), interactive region cropping (`decodeRegion` presets
+    `Full Frame`, `Center 50%`, `Top-Left 50%`, `Bottom-Right 50%`), a collapsible `<details>` Metadata
+    Inspector (`extractMeta` showing EXIF/ICC/XMP byte counts and sanitized UTF-8 XMP preview), EXIF D4
+    auto-orient toggle, 6 Wasm32 camera/3D LUT presets, and in-browser JPEG/WebP/PNG re-encoding with
+    one-click download.
   - Build and test locally:
 
 ```bash

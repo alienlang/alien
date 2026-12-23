@@ -1,14 +1,30 @@
 # Alien Codebase Weight, Growth Velocity, and Low-Value LOC Audit
 
-Point-in-time read-only codebase weight, growth velocity, and signal-density audit of `github.com/alienlang/alien` at baseline commit `b59960a9b940783ac7fa2c06599cfe90f9733f57` (2026-12-23 UTC). Subsequent follow-through commits on `main` already implemented several top recommendations from this audit, including untracking `src/xa_compiler_all.aln` (`d4eff865`), compacting `bench/**/*.json` (`59477a46`), adding `tools/scripts/loc_hygiene.aln` (`f058441d`), and extracting niche scientific packages to `alienlang/alien-sci` (`61159249`).
+Point-in-time read-only codebase weight, growth velocity, and signal-density audit of
+`github.com/alienlang/alien` at baseline commit `b59960a9b940783ac7fa2c06599cfe90f9733f57` (2026-12-23 UTC).
+Subsequent follow-through commits on `main` already implemented several top recommendations from this audit,
+including untracking `src/xa_compiler_all.aln` (`d4eff865`), compacting `bench/**/*.json` (`59477a46`),
+adding `tools/scripts/loc_hygiene.aln` (`f058441d`), and extracting niche scientific packages to
+`alienlang/alien-sci` (`61159249`).
 
 ## 1. Executive Summary
 
 The Alien repository currently totals 8,192,763 text LOC (521.3 MB of text plus 46.2 MB of binary assets) across 20,490 text files (21,048 total files). Five structural conclusions stand out immediately:
 
 1. Raw LOC overstates hand-written code by roughly 1.05 million LOC (12.8 percent). Checked-in build artifacts, pretty-printed benchmark JSON dumps, mechanically extracted Lean mirrors, curated rendered examples, and external conformance test vectors account for 1,047,067 LOC. The single largest artifact is src/xa_compiler_all.aln (577,949 LOC, 7.05 percent of the entire repo), which is a 1:1 concatenation of the 261 modular src/*.aln files and double-counts every compiler diff.
-2. Underlying organic growth is roughly 280k LOC per day and accelerating, temporarily masked by one-time PTX deletions. Over the recent 72-hour window (893 commits from a90cdb2b74 to b59960a9b9), headline repo LOC appeared to fall by 102,629 LOC ONLY because Pure-Alien GPU burn-down waves retired 1,015,049 LOC of checked-in PTX header monoliths in ext/ml/. Excluding ext/ deletions and src/xa_compiler_all.aln double-counting, organic growth across the rest of the repository was +841,624 LOC in ~72 hours and +383,585 LOC in the last 24 hours alone. Once the remaining 183,866 LOC of ext/ml/*.h finishes retiring, no large deletion windfall will remain to offset this pace.
-3. The repository has remarkably clean core compiler and stdlib function hygiene, but substantial low-value weight has piled up in four concrete pockets: pretty-printed benchmark JSON arrays (262,381 LOC, 94.3 percent reducible losslessly), uncompressed hand-written Lean 4 proofs (411,028 LOC, with -105k to -150k LOC of proven Wave 5B/5C compression upside), copy-pasted test harnesses and manually unrolled test frames in tests/ (1.96M LOC, growing +174k in 24h), and multi-megabyte inline review-log prose in docs/designs/ (77,554 LOC, 15.80 MB, with single lines up to 44,044 characters).
+2. Underlying organic growth is roughly 280k LOC per day and accelerating, temporarily masked by one-time
+   PTX deletions. Over the recent 72-hour window (893 commits from a90cdb2b74 to b59960a9b9), headline repo
+   LOC appeared to fall by 102,629 LOC ONLY because Pure-Alien GPU burn-down waves retired 1,015,049 LOC of
+   checked-in PTX header monoliths in ext/ml/. Excluding ext/ deletions and src/xa_compiler_all.aln
+   double-counting, organic growth across the rest of the repository was +841,624 LOC in ~72 hours and
+   +383,585 LOC in the last 24 hours alone. Once the remaining 183,866 LOC of ext/ml/*.h finishes retiring,
+   no large deletion windfall will remain to offset this pace.
+3. The repository has remarkably clean core compiler and stdlib function hygiene, but substantial low-value
+   weight has piled up in four concrete pockets: pretty-printed benchmark JSON arrays (262,381 LOC, 94.3
+   percent reducible losslessly), uncompressed hand-written Lean 4 proofs (411,028 LOC, with -105k to -150k
+   LOC of proven Wave 5B/5C compression upside), copy-pasted test harnesses and manually unrolled test
+   frames in tests/ (1.96M LOC, growing +174k in 24h), and multi-megabyte inline review-log prose in
+   docs/designs/ (77,554 LOC, 15.80 MB, with single lines up to 44,044 characters).
 4. Between 350k and 450k LOC can be reclaimed at zero-to-low risk without dropping a single feature, test case, benchmark metric, or formal theorem. Including a build-time move for src/xa_compiler_all.aln (-578k LOC, subject to Yariv sign-off) and in-flight ext/ml/ header retirement (-150k LOC), total concrete reduction potential reaches 1.08M to 1.25M LOC (13 to 15 percent of the repo).
 5. Five lightweight, strictly non-blocking soft guardrails (visibility-first effective-LOC telemetry, exit-0 advisory pre-push notices, compact benchmark JSON formatting, reviewer reuse checklists, and periodic cleanup sweeps) can curb low-value boilerplate growth without slowing down compiler, performance, proof, or burn-down work.
 
@@ -74,13 +90,23 @@ Key velocity takeaway: Nearly 65 percent of all organic LOC growth over the last
 
 ### 4.1 tests/ (1,963,989 LOC, 11,707 files, +281.9k / 72h, +174.2k / 24h)
 
-Weight distribution: tests/<flat> (495,183 LOC, 869 files), tests/ml/ (414,922 LOC, 615 files), tests/multi_target/ (184,010 LOC, 350 files), tests/regress/ (166,369 LOC, 8,575 files), tests/compiler/ (97,401 LOC, 94 files), tests/acr/ (89,774 LOC, 195 files), tests/web/ (57,385 LOC), tests/touch/ (56,501 LOC), tests/ml_mobile/ (49,669 LOC), tests/db_mobile/ (47,005 LOC), tests/audio_rt/ (43,313 LOC), tests/crypto/ (41,740 LOC), tests/data/ (34,526 LOC), tests/db/ (34,248 LOC), tests/browser/ (31,995 LOC, only 27 files, averaging 1,185 LOC per file), tests/mvc/ (26,899 LOC), tests/media/ (25,898 LOC).
+Weight distribution: tests/<flat> (495,183 LOC, 869 files), tests/ml/ (414,922 LOC, 615 files),
+tests/multi_target/ (184,010 LOC, 350 files), tests/regress/ (166,369 LOC, 8,575 files), tests/compiler/
+(97,401 LOC, 94 files), tests/acr/ (89,774 LOC, 195 files), tests/web/ (57,385 LOC), tests/touch/ (56,501
+LOC), tests/ml_mobile/ (49,669 LOC), tests/db_mobile/ (47,005 LOC), tests/audio_rt/ (43,313 LOC),
+tests/crypto/ (41,740 LOC), tests/data/ (34,526 LOC), tests/db/ (34,248 LOC), tests/browser/ (31,995 LOC,
+only 27 files, averaging 1,185 LOC per file), tests/mvc/ (26,899 LOC), tests/media/ (25,898 LOC).
 
 What is healthy: Pure-.aln burn-down succeeded decisively; 96.2 percent of tests/ LOC is now Pure Alien (1,888,848 LOC) and only 14,224 LOC is C.
 
 Low-value, duplicate, and over-verbose pockets found:
 
-- Cross-file block and function copy-pasta: 40,624 non-blank lines (2.60 percent of all test .aln code) appear verbatim inside 8-line blocks shared by 2 or more test files, and 690 exact or renamed function definitions (6+ LOC) repeat across files for 11,459 extra LOC. Duplication is concentrated in tests/ml/ (15,715 duplicated lines, 4.7 percent), tests/<flat> (6,375 lines), tests/regress/ (4,958 lines, 4.4 percent), tests/multi_target/ (3,269 lines), tests/acr/ (2,850 lines, 4.0 percent), and tests/compiler/ (2,809 lines, 3.3 percent).
+- Cross-file block and function copy-pasta: 40,624 non-blank lines (2.60 percent of all test .aln code)
+  appear verbatim inside 8-line blocks shared by 2 or more test files, and 690 exact or renamed function
+  definitions (6+ LOC) repeat across files for 11,459 extra LOC. Duplication is concentrated in tests/ml/
+  (15,715 duplicated lines, 4.7 percent), tests/<flat> (6,375 lines), tests/regress/ (4,958 lines, 4.4
+  percent), tests/multi_target/ (3,269 lines), tests/acr/ (2,850 lines, 4.0 percent), and tests/compiler/
+  (2,809 lines, 3.3 percent).
 - Repeated ad-hoc harness boilerplate across hundreds of files:
   - Trampoline and sandbox builders mk-a64-tramp-pkg, mk-x64-tramp-pkg, and xa-jit-compile-sandbox are copy-pasted across 22 to 33 separate test files (1,407 extra LOC).
   - ML GPU harness helpers (load-ptx!, resolve-daemon!, fill-f32!, med3, sanitize-tool!, check-trap-case!) are copy-pasted verbatim across 5 to 17 files inside tests/ml/ (dominated by m13_* with 149 files / 99.6k LOC, m11_* with 86 files / 49.6k LOC, m15_* with 52 files / 36.8k LOC). Several multi-GPU parity tests share 55 to 61 percent of their code verbatim (for example m15_msl_4gpu_ep_moe_train_oss_parity_test.aln and m15_msl_8gpu_ep8_moe_train_oss_parity_test.aln).
@@ -91,18 +117,50 @@ Low-value, duplicate, and over-verbose pockets found:
   - tests/browser/test_browser_regress.aln (8,535 LOC) and test_browser_security.aln (7,384 LOC).
   - tests/compiler/selftest/xa_air_opt_selftest_d.aln (7,872 LOC) and tests/multi_target/freestanding_lib_and_air_opt_test.aln (7,822 LOC).
   - tests/ml/pure_aln_gpu_sm90a_bridge_test.aln (4,356 LOC), m40_serve_cuda_pure_aln_test.aln (3,688 LOC), and ptx_emit_cabi_test.aln (3,540 LOC).
-- Manually unrolled giant synthetic functions: 102 test functions exceed 200 LOC (46,405 LOC combined). The worst cases are literal unrolled local-variable sequences written out line-by-line to force large stack frames: tests/acr/t27_large_frame_stack_guard.aln (6,115 LOC with two 3,000-line functions big-rec and big-leaf), tests/regress/opus_r5-r15/opus_r15_bex64_backend_tables.aln (2,245 LOC, 2,103-line function huge), tests/regress/neon1-4/neon1_r15_a64_sb_guard.aln (2,007-line function big-frame-rec), tests/regress/neon1-4/neon1_r15_a64_frame_abi_edge.aln (2,305 LOC with two 1,125-line functions), and opus_r12_airra_liveness_tiers.aln (1,105-line and 724-line functions). Generating these fixtures at test runtime or via a small macro would shrink ~13.5k LOC down to ~300 LOC with identical stack-frame coverage.
-- tests/regress/ file proliferation: 8,575 files totaling 166,369 LOC consist of 4,286 tiny .aln tests (averaging 37.8 LOC) paired 1:1 with 4,286 .expected files (averaging 1.0 LOC each; 5,088 files in tests/regress/ are 5 LOC or fewer). While each regression test has real value, storing 4,286 one-line .expected files adds inode/git overhead without meaningful code weight; embedding single-line expectations as a header comment or grouping related micro-regressions would cut file count in half if desired later.
+- Manually unrolled giant synthetic functions: 102 test functions exceed 200 LOC (46,405 LOC combined).
+  The worst cases are literal unrolled local-variable sequences written out line-by-line to force large
+  stack frames: tests/acr/t27_large_frame_stack_guard.aln (6,115 LOC with two 3,000-line functions big-rec
+  and big-leaf), tests/regress/opus_r5-r15/opus_r15_bex64_backend_tables.aln (2,245 LOC, 2,103-line function
+  huge), tests/regress/neon1-4/neon1_r15_a64_sb_guard.aln (2,007-line function big-frame-rec),
+  tests/regress/neon1-4/neon1_r15_a64_frame_abi_edge.aln (2,305 LOC with two 1,125-line functions), and
+  opus_r12_airra_liveness_tiers.aln (1,105-line and 724-line functions). Generating these fixtures at test
+  runtime or via a small macro would shrink ~13.5k LOC down to ~300 LOC with identical stack-frame coverage.
+- tests/regress/ file proliferation: 8,575 files totaling 166,369 LOC consist of 4,286 tiny .aln tests
+  (averaging 37.8 LOC) paired 1:1 with 4,286 .expected files (averaging 1.0 LOC each; 5,088 files in
+  tests/regress/ are 5 LOC or fewer). While each regression test has real value, storing 4,286 one-line
+  .expected files adds inode/git overhead without meaningful code weight; embedding single-line expectations
+  as a header comment or grouping related micro-regressions would cut file count in half if desired later.
 - Exact duplicate golden data files: three pairs in tests/data/parquet/ (flat_dict_snappy_v2.expected vs flat_plain_v1.expected, nested_snappy_v1.expected vs nested_v2.expected, lz4_raw_v1.expected vs zstd_v2.expected) are byte-for-byte identical, wasting 2,696 LOC.
 
 ### 4.2 lib/ (1,868,987 LOC, 2,432 files, +143.3k / 72h, +57.2k / 24h)
 
-What is healthy: Function and file hygiene inside lib/ is notably strong. Zero functions exceed 200 LOC (the largest across all 159,394 definitions is 150 LOC), per-file length strictly respects the 2,000-LOC cap (only 4 files sit at exactly 2,000 LOC), cross-file 8-line block duplication is just 0.91 percent (13,452 lines), and truly unreferenced orphan files are virtually nonexistent (only 3 files totaling 287 LOC: lib/lzma_emit_range.aln, lib/lzma_symbol.aln, and lib/db_mobile/profile_local_native.aln).
+What is healthy: Function and file hygiene inside lib/ is notably strong. Zero functions exceed 200 LOC (the
+largest across all 159,394 definitions is 150 LOC), per-file length strictly respects the 2,000-LOC cap
+(only 4 files sit at exactly 2,000 LOC), cross-file 8-line block duplication is just 0.91 percent (13,452
+lines), and truly unreferenced orphan files are virtually nonexistent (only 3 files totaling 287 LOC:
+lib/lzma_emit_range.aln, lib/lzma_symbol.aln, and lib/db_mobile/profile_local_native.aln).
 
 Where the 1.87M LOC is actually distributed:
 
-- Vertical platform and runtime subsystems (~870k LOC, 46.5 percent of lib/): os_*/acr_* OS and actor runtime modules in lib/<flat> (262,091 LOC, 328 files), lib/ml/ (257,523 LOC, 355 files), lib/audio_rt/ (84,539 LOC, 116 files), lib/browser/ (61,634 LOC of .aln, 107 files), lib/dw/ (54,455 LOC, 56 files), lib/touch/ (50,827 LOC of .aln, 67 files), lib/db_mobile/ (46,270 LOC, 59 files), lib/db/ (42,827 LOC, 64 files), lib/mvc/ (36,085 LOC, 58 files), lib/web/ (34,717 LOC, 54 files), lib/ml_mobile/ (14,500 LOC, 28 files), lib/surface/ (11,857 LOC, 12 files, newly added Alien-H transpiler), lib/otel/ (9,099 LOC), lib/game/ (7,901 LOC), lib/touch_kit/ (3,428 LOC), lib/privacy/ (1,115 LOC).
-- Long-tail scientific and engineering domain tier (~465k LOC, 24.9 percent of lib/): 353 domain modules in lib/<flat> (322,296 LOC) plus 170 modules across lib/num/ (78,627 LOC), lib/series/ (35,704 LOC), and lib/stats/ (28,610 LOC). This tier spans highly specialized engineering domains including solar photovoltaics (pv_solar), X-ray crystallography (cryst_xrd), NASA-7 combustion (combust_cea), pharmacokinetics (physio_pk), semiconductor TCAD (semi_tcad), turbomachinery (turbo_cycle), flight dynamics (flight_dyn), rotor vibration (vib_rotor), MHD plasma (plasma_mhd), cosmology (cosmo_star), polymer rheology (rheo_poly), continuum mechanics (mat_constit), battery electrochemistry (echem_battery), power grids (power_grid), SPICE circuits, geotechnical engineering, and acoustics. Paired with ~353k LOC of dedicated tests in tests/ (plus its share of run_pkg_test.aln), this scientific long tail represents roughly 828k LOC (~10.1 percent of the entire repository). It is clean Pure-Alien code rather than copy-pasta, but Yariv should be explicitly aware that one-tenth of repo weight lives in niche scientific domains outside core language, compiler, OS, mobile, web, DB, and ML workloads.
+- Vertical platform and runtime subsystems (~870k LOC, 46.5 percent of lib/): os_*/acr_* OS and actor
+  runtime modules in lib/<flat> (262,091 LOC, 328 files), lib/ml/ (257,523 LOC, 355 files), lib/audio_rt/
+  (84,539 LOC, 116 files), lib/browser/ (61,634 LOC of .aln, 107 files), lib/dw/ (54,455 LOC, 56 files),
+  lib/touch/ (50,827 LOC of .aln, 67 files), lib/db_mobile/ (46,270 LOC, 59 files), lib/db/ (42,827 LOC, 64
+  files), lib/mvc/ (36,085 LOC, 58 files), lib/web/ (34,717 LOC, 54 files), lib/ml_mobile/ (14,500 LOC, 28
+  files), lib/surface/ (11,857 LOC, 12 files, newly added Alien-H transpiler), lib/otel/ (9,099 LOC),
+  lib/game/ (7,901 LOC), lib/touch_kit/ (3,428 LOC), lib/privacy/ (1,115 LOC).
+- Long-tail scientific and engineering domain tier (~465k LOC, 24.9 percent of lib/): 353 domain modules in
+  lib/<flat> (322,296 LOC) plus 170 modules across lib/num/ (78,627 LOC), lib/series/ (35,704 LOC), and
+  lib/stats/ (28,610 LOC). This tier spans highly specialized engineering domains including solar
+  photovoltaics (pv_solar), X-ray crystallography (cryst_xrd), NASA-7 combustion (combust_cea),
+  pharmacokinetics (physio_pk), semiconductor TCAD (semi_tcad), turbomachinery (turbo_cycle), flight
+  dynamics (flight_dyn), rotor vibration (vib_rotor), MHD plasma (plasma_mhd), cosmology (cosmo_star),
+  polymer rheology (rheo_poly), continuum mechanics (mat_constit), battery electrochemistry (echem_battery),
+  power grids (power_grid), SPICE circuits, geotechnical engineering, and acoustics. Paired with ~353k LOC
+  of dedicated tests in tests/ (plus its share of run_pkg_test.aln), this scientific long tail represents
+  roughly 828k LOC (~10.1 percent of the entire repository). It is clean Pure-Alien code rather than
+  copy-pasta, but Yariv should be explicitly aware that one-tenth of repo weight lives in niche scientific
+  domains outside core language, compiler, OS, mobile, web, DB, and ML workloads.
 - Core stdlib, codecs, formats, networking, crypto, and verified anti-CVE codecs (~516k LOC, 27.6 percent of lib/): data formats and parsers (147,114 LOC), core data structures and OS/utility primitives (73,540 LOC), general unclassified helpers (65,960 LOC), media codecs (36,193 LOC), networking/web protocols (33,176 LOC), 33 Lean-verified anti-CVE *_checked codecs (26,546 LOC, very high value per LOC), and crypto/auth (24,703 LOC).
 - Import graph insight: 1,367 lib/ modules (1,178,189 LOC) are imported by production/tooling/example/ext/bench code, 785 modules (539,397 LOC) are internal helpers imported by other lib/ modules (and tests), and 196 modules (111,581 LOC) are imported ONLY by tests/ (largely specialized domain leaves and standalone protocol/runtime facades such as crdt_rga_fast, acr_reload, os_hal_iommu, posting_query, and recsys_emb_cache).
 
@@ -119,30 +177,71 @@ Weight distribution: bench/verify/ (641,978 LOC, 39.4 percent of bench/, +199.6k
 Three massive, concrete bloat and compression centers sit inside bench/:
 
 1. Pretty-printed JSON bloat across bench/**/*.json (262,381 LOC, 361 files, 8.50 MB) is the highest-ROI, zero-risk cleanup in the entire repository:
-   - Giant snapshots print raw numeric measurement arrays with one scalar per line: bench/ml/moe/results_h100_alien_moe.json (18,129 LOC, 15,225 array items), bench/ml/moe/results_a100_alien_moe.json (17,547 LOC, 15,158 array items), bench/pgo/results.json (14,940 LOC added in a single commit 059ea53489, 5,534 array items), bench/ml/results/results_a100_infer.json (11,227 LOC), bench/rattle/results.json (8,179 LOC), bench/db/results_pager_w11.json (8,158 LOC), bench/ml/results_a100_train.json (7,188 LOC), bench/ml/results_a100_vit.json (6,397 LOC), and bench/alien_os/uk_web/results.json (5,188 LOC).
+   - Giant snapshots print raw numeric measurement arrays with one scalar per line:
+     bench/ml/moe/results_h100_alien_moe.json (18,129 LOC, 15,225 array items),
+     bench/ml/moe/results_a100_alien_moe.json (17,547 LOC, 15,158 array items), bench/pgo/results.json
+     (14,940 LOC added in a single commit 059ea53489, 5,534 array items),
+     bench/ml/results/results_a100_infer.json (11,227 LOC), bench/rattle/results.json (8,179 LOC),
+     bench/db/results_pager_w11.json (8,158 LOC), bench/ml/results_a100_train.json (7,188 LOC),
+     bench/ml/results_a100_vit.json (6,397 LOC), and bench/alien_os/uk_web/results.json (5,188 LOC).
    - Byte-for-byte duplicate JSON: bench/alien_os/kvm/results.json and bench/alien_os/results/kvm_results.json are identical (3,475 wasted LOC).
    - Lossless compression proof: formatting all 361 valid bench/**/*.json files with readable shallow-compact JSON (keeping top-level keys and benchmark records on individual lines so git diffs remain clean, while keeping short leaf dicts and numeric arrays on one line up to 120 columns) reduces 262,381 LOC to 14,881 LOC, saving 247,500 LOC (94.3 percent) and ~2.5 MB with 100 percent schema and value fidelity. Even a conservative subset targeting files >= 500 LOC recovers >220k LOC immediately.
 2. Lean 4 proof compression upside across bench/verify/ (and misplaced lib/ proofs):
    - Repo-wide Lean 4 code totals 583,861 LOC across 379 files (563,535 in bench/verify/, 2,578 in bench/u64/U64AluProofs.lean, 17,650 in lib/, 98 in ext/ml/).
    - Removing 131,266 LOC of auto-extracted mirrors (*Extracted.lean) leaves 452,595 LOC of hand-written proofs containing 21,397 theorems/lemmas, 41,134 have steps, 59,068 simp calls, 62,273 omega calls, 47,953 blank/comment lines, and 45,243 lines (8.4 percent) of verbatim 8-line cross-file duplicated Lean code.
    - Wave 5B/5C already proved this compression recipe works at zero soundness risk: 7 recent commits migrating 9 *_checked codecs plus Media, Zstd, and SwissMap proofs onto AlienTypedPrelude and AlienSimp saved 17,787 LOC (1.22x to 2.16x compression, ~1.7x average) while preserving 100 percent of theorems and mutant kills.
-   - Remaining Tier-1 upside (*_checked codecs): 23 of 32 *_checked proof files totaling 56,373 LOC have NOT yet been migrated onto AlienTypedPrelude and AlienSimp (largest: WebpCheckedProof 4,130, Tls13CheckedProof 4,096, JwtCheckedProof 3,559, MsgpackCheckedProof 3,521, FlacCheckedProof 3,058, Lz4CheckedProof 2,725, BmpCheckedProof 2,600, Http1CheckedProof 2,579, PemCheckedProof 2,368, Http2CheckedProof 2,344). Migrating these 23 files at the observed 1.5x to 2.0x ratio yields -19,000 to -28,000 LOC cleanly.
-   - Remaining Tier-2 upside (large domain and translation-validation proof suites): roughly 342k LOC of hand-written proofs sit completely uncompressed, led by bench/verify/os/ (110,722 LOC, 91 files), bench/verify/tv/ (91,852 LOC, 20 files, including X64Bridge.lean 19,122 LOC at 89.4 LOC/theorem, TvCheckAlloc.lean 11,014 LOC at 64.0 LOC/theorem, TvSemantics.lean 10,669 LOC at 80.2 LOC/theorem, TvStage3Wasm.lean 8,125 LOC at 105.5 LOC/theorem, TvCheckReshape.lean 7,965 LOC, TvStage1.lean 7,715 LOC at 85.7 LOC/theorem), bench/verify/acr/ (46,390 LOC), bench/verify/crypto/ (26,405 LOC), bench/verify/web/ (19,873 LOC), bench/verify/db/ (14,194 LOC), bench/verify/db_mobile/ (13,333 LOC), bench/verify/ml/ (11,226 LOC), bench/verify/ml_mobile/ (10,945 LOC), bench/verify/alien_s/ (10,457 LOC), bench/verify/otel/ (8,664 LOC), alien_macro_proofs.lean (8,237 LOC), and lib/touch/verify_touch_theorems.lean (8,186 LOC). Only 2 of 186 uncompressed hand-written Lean files define custom tactic macros. Shared domain preludes and tactic macros targeting a modest 25 to 35 percent compression save an additional -85,000 to -120,000 LOC (total remaining Lean upside: -105,000 to -150,000 LOC).
+   - Remaining Tier-1 upside (*_checked codecs): 23 of 32 *_checked proof files totaling 56,373 LOC have NOT
+     yet been migrated onto AlienTypedPrelude and AlienSimp (largest: WebpCheckedProof 4,130,
+     Tls13CheckedProof 4,096, JwtCheckedProof 3,559, MsgpackCheckedProof 3,521, FlacCheckedProof 3,058,
+     Lz4CheckedProof 2,725, BmpCheckedProof 2,600, Http1CheckedProof 2,579, PemCheckedProof 2,368,
+     Http2CheckedProof 2,344). Migrating these 23 files at the observed 1.5x to 2.0x ratio yields -19,000 to
+     -28,000 LOC cleanly.
+   - Remaining Tier-2 upside (large domain and translation-validation proof suites): roughly 342k LOC of
+     hand-written proofs sit completely uncompressed, led by bench/verify/os/ (110,722 LOC, 91 files),
+     bench/verify/tv/ (91,852 LOC, 20 files, including X64Bridge.lean 19,122 LOC at 89.4 LOC/theorem,
+     TvCheckAlloc.lean 11,014 LOC at 64.0 LOC/theorem, TvSemantics.lean 10,669 LOC at 80.2 LOC/theorem,
+     TvStage3Wasm.lean 8,125 LOC at 105.5 LOC/theorem, TvCheckReshape.lean 7,965 LOC, TvStage1.lean 7,715
+     LOC at 85.7 LOC/theorem), bench/verify/acr/ (46,390 LOC), bench/verify/crypto/ (26,405 LOC),
+     bench/verify/web/ (19,873 LOC), bench/verify/db/ (14,194 LOC), bench/verify/db_mobile/ (13,333 LOC),
+     bench/verify/ml/ (11,226 LOC), bench/verify/ml_mobile/ (10,945 LOC), bench/verify/alien_s/ (10,457
+     LOC), bench/verify/otel/ (8,664 LOC), alien_macro_proofs.lean (8,237 LOC), and
+     lib/touch/verify_touch_theorems.lean (8,186 LOC). Only 2 of 186 uncompressed hand-written Lean files
+     define custom tactic macros. Shared domain preludes and tactic macros targeting a modest 25 to 35
+     percent compression save an additional -85,000 to -120,000 LOC (total remaining Lean upside: -105,000
+     to -150,000 LOC).
    - Non-Lean bench/verify/ scripts (78,443 LOC): bench/verify/run_verify.aln alone is 14,398 LOC (monolithic runner ripe for modularization/table-driving), and 2 mutant test scripts (bench/verify/bzip2_checked/test-bzip2-mutants.aln 1,150 LOC and bench/verify/jpeg_checked/test-jpeg-mutants.aln 1,007 LOC) have not yet migrated onto lib/verify_mutants.aln (34 others already have).
 3. bench/ml/ (293,411 LOC, 445 files) and rival baselines:
    - bench/ml/ consists of 116,241 LOC of JSON (107 files, including 40 flat JSONs and 49 in bench/ml/results/), 91,153 LOC of Python (140 files), 79,395 LOC of .aln (178 files), and 4,920 LOC of .cu.
-   - Python benchmark harnesses inside bench/ml/ exhibit 7.0 percent exact 8-line cross-file duplication (5,552 duplicated code lines across 140 scripts, led by 2k to 4.8k LOC drivers like bench_a100_pt_vs_aln_train.py 4,791 LOC, serve_scale/gate_a_oracle.py 3,208 LOC, ops/bench_cpu_oss_frameworks.py 2,220 LOC, and bench_a100_oss_frameworks.py 2,102 LOC). Factoring common timing, warmup, and JSON-writing utilities into a single shared bench/ml/common module would remove ~4k to 6k LOC of Python boilerplate.
+   - Python benchmark harnesses inside bench/ml/ exhibit 7.0 percent exact 8-line cross-file duplication
+     (5,552 duplicated code lines across 140 scripts, led by 2k to 4.8k LOC drivers like
+     bench_a100_pt_vs_aln_train.py 4,791 LOC, serve_scale/gate_a_oracle.py 3,208 LOC,
+     ops/bench_cpu_oss_frameworks.py 2,220 LOC, and bench_a100_oss_frameworks.py 2,102 LOC). Factoring
+     common timing, warmup, and JSON-writing utilities into a single shared bench/ml/common module would
+     remove ~4k to 6k LOC of Python boilerplate.
    - Across bench/ excluding bench/verify/, external rival baselines (.py, .c, .go, .rs, .js/.mjs/.cjs, .cpp, .cu, .erl) total ~433k LOC. These are essential for honest head-to-head benchmarking and should not be pruned blindly, though duplicate timer helpers (e.g., 3 identical copies of timer.c in bench/{raft,textfmt,tsdb}/) and superseded versioned JSON snapshots (such as *_w10, *_w11, *_w14) should be audited and consolidated.
 
 ### 4.4 src/ (1,155,752 LOC raw; 577,689 LOC modular + 577,949 LOC assembled; +70.8k modular / 72h)
 
 What is healthy: Modular src/ is the highest signal-density directory in the entire repository. Across 261 modular files (42,202 definitions, 483,864 non-blank code lines), there are ZERO exact duplicate functions, only 4 renamed duplicate functions (35 extra LOC), and just 0.47 percent (2,285 lines) of 8-line cross-file duplication. Only 5 functions exceed 200 LOC, and all 5 are mechanically generated x86-64 runtime template shards (src/xa_air_rt_x64_tmpl_*.aln, 4,103 LOC total).
 
-Where the +70,779 LOC of 72-hour modular src/ growth went: legitimate general-purpose compiler capabilities across frontend/types/Alien-S (+20,518 LOC), AIR optimization passes (+18,410 LOC, notably f32 loop vectorization xa_air_opt_loop_vec_f32{,_b,_c}.aln +8,800 LOC, PGO xa_air_pgo.aln +2,527 LOC, SIMD BCE +1,944 LOC, outer-loop vectorization +1,916 LOC), AIR core (+9,254 LOC), shared leaf backend metadata and unwind (+7,712 LOC), x64 backend (+2,995 LOC), AArch64 backend (+2,917 LOC), object linker (+2,269 LOC), and Wasm32 backend (+2,055 LOC). Per Yariv's 2026-12-21 policy, clean zero-copy-pasta compiler growth that preserves compile speed and improves runtime performance should remain unblocked.
+Where the +70,779 LOC of 72-hour modular src/ growth went: legitimate general-purpose compiler capabilities
+across frontend/types/Alien-S (+20,518 LOC), AIR optimization passes (+18,410 LOC, notably f32 loop
+vectorization xa_air_opt_loop_vec_f32{,_b,_c}.aln +8,800 LOC, PGO xa_air_pgo.aln +2,527 LOC, SIMD BCE +1,944
+LOC, outer-loop vectorization +1,916 LOC), AIR core (+9,254 LOC), shared leaf backend metadata and unwind
+(+7,712 LOC), x64 backend (+2,995 LOC), AArch64 backend (+2,917 LOC), object linker (+2,269 LOC), and Wasm32
+backend (+2,055 LOC). Per Yariv's 2026-12-21 policy, clean zero-copy-pasta compiler growth that preserves
+compile speed and improves runtime performance should remain unblocked.
 
 Two structural issues to highlight:
 
-- src/xa_compiler_all.aln double-counting (577,949 LOC, 39.6 MB): built directly by Makefile line 757 by concatenating the 261 modular src/*.aln files in under 0.3 seconds. Checking it into git inflates raw repo LOC by 7.05 percent, doubles every compiler commit diff, adds 39.6 MB of object churn per compiler commit, and requires a dedicated git merge driver (tools/scripts/git-merge-derived.sh). Currently 42 references across Makefile, tools/bootstrap/stage0_vm.c, tools/xa_run_tests.aln, tools/ci/multi-target.yml, and 8 scripts expect src/xa_compiler_all.aln. Generating it into build/xa_compiler_all.aln at build/bootstrap time is a clean medium-effort migration that should be proposed explicitly to Yariv before touching src/ or bootstrap paths.
+- src/xa_compiler_all.aln double-counting (577,949 LOC, 39.6 MB): built directly by Makefile line 757 by
+  concatenating the 261 modular src/*.aln files in under 0.3 seconds. Checking it into git inflates raw repo
+  LOC by 7.05 percent, doubles every compiler commit diff, adds 39.6 MB of object churn per compiler commit,
+  and requires a dedicated git merge driver (tools/scripts/git-merge-derived.sh). Currently 42 references
+  across Makefile, tools/bootstrap/stage0_vm.c, tools/xa_run_tests.aln, tools/ci/multi-target.yml, and 8
+  scripts expect src/xa_compiler_all.aln. Generating it into build/xa_compiler_all.aln at build/bootstrap
+  time is a clean medium-effort migration that should be proposed explicitly to Yariv before touching src/
+  or bootstrap paths.
 - 3,000-LOC cap packing effect: 146 of 261 modular src/*.aln files (56 percent) are 2,500 to 3,000 LOC, with 11 files at exactly 3,000 LOC and over 70 files between 2,950 and 3,000 LOC, forcing mechanical suffix shards (_a, _a2, _b, _c, r2 through r8). This keeps individual files manageable, though new passes should split along clean conceptual boundaries rather than packing existing files to 2,999 LOC.
 
 ### 4.5 ext/ (587,677 LOC, 1,070 files, -1,015.0k / 72h, -214.6k / 24h)
@@ -153,11 +252,21 @@ Key findings:
 
 - Pure-Alien GPU burn-down already delivered over 1.0M LOC of real deletion in 72 hours, bringing ext/ml/ down to 262,454 LOC of Pure .aln (513 files), 183,866 LOC of .h (181 files), 25,387 LOC of .c (18 files), and 22,248 LOC of .cu/.cuh (39 files).
 - Remaining legacy C/PTX monoliths in ext/ml/: 104 header files (79,205 LOC) still show PTX/cubin indicators, and 77 header files (104,661 LOC) are monolithic C runtime headers led by ext/ml/rt_ops.h (15,645 LOC), rt_plan.h (5,766 LOC), rt_cpu_fused_ops.h (5,453 LOC), rt_cpu_fused_verbs.h (4,493 LOC), rt_hstu_ops.h (4,017 LOC), rt_ann_ops.h (3,884 LOC), plus alien_ml_rt_lib.c (12,771 LOC) and alien_ml_rt.c (6,578 LOC).
-- Watch emerging .aln boilerplate inside ext/ml/: as C/PTX moves into Pure .aln, 4,107 lines (1.8 percent) of 8-line cross-file duplicates and 43 giant functions >= 200 LOC (21,163 LOC, mostly inline Alien-S leaf source blobs such as xa-w4d-vlm-vit-rl-leaves-src at 1,218 LOC and xa-w5a-cuda-plan-leaves-src at 1,142 LOC) have appeared, along with tiny PTX builder helpers (ptr-off, smem-off, u64-shl, v-u64, v-f32, unroll-go) redefined verbatim in 20 to 29 separate emitter files. Centralizing a shared PTX IR emitter prelude will stop ext/ml/*.aln from recreating the verbosity it just retired.
+- Watch emerging .aln boilerplate inside ext/ml/: as C/PTX moves into Pure .aln, 4,107 lines (1.8 percent)
+  of 8-line cross-file duplicates and 43 giant functions >= 200 LOC (21,163 LOC, mostly inline Alien-S leaf
+  source blobs such as xa-w4d-vlm-vit-rl-leaves-src at 1,218 LOC and xa-w5a-cuda-plan-leaves-src at 1,142
+  LOC) have appeared, along with tiny PTX builder helpers (ptr-off, smem-off, u64-shl, v-u64, v-f32,
+  unroll-go) redefined verbatim in 20 to 29 separate emitter files. Centralizing a shared PTX IR emitter
+  prelude will stop ext/ml/*.aln from recreating the verbosity it just retired.
 
 ### 4.6 tools/ (541,731 LOC, 389 files, +11.2k net / 72h, +21.8k / 24h)
 
-Weight distribution: tools/ir_verify/ (103,190 LOC, 38 files), tools/scripts/ (73,955 LOC, 72 files, +17.7k in 72h), tools/render/ (53,812 LOC), tools/eval/ (50,583 LOC), tools/lean/ (47,204 LOC), tools/verify/ (36,087 LOC), tools/xao_linker/ (19,900 LOC), tools/<flat> (19,401 LOC), tools/self_test/ (18,629 LOC), tools/alien_cli/ (18,487 LOC), tools/opt/ (18,051 LOC), tools/air_eval/ (14,177 LOC), tools/bootstrap/ (13,578 LOC, stage0_vm.c 13,560 LOC), tools/fmt/ (13,535 LOC), tools/tv/ (13,143 LOC, +7.3k in 24h), tools/py/ (4,235 LOC, down -18.8k in 72h).
+Weight distribution: tools/ir_verify/ (103,190 LOC, 38 files), tools/scripts/ (73,955 LOC, 72 files, +17.7k
+in 72h), tools/render/ (53,812 LOC), tools/eval/ (50,583 LOC), tools/lean/ (47,204 LOC), tools/verify/
+(36,087 LOC), tools/xao_linker/ (19,900 LOC), tools/<flat> (19,401 LOC), tools/self_test/ (18,629 LOC),
+tools/alien_cli/ (18,487 LOC), tools/opt/ (18,051 LOC), tools/air_eval/ (14,177 LOC), tools/bootstrap/
+(13,578 LOC, stage0_vm.c 13,560 LOC), tools/fmt/ (13,535 LOC), tools/tv/ (13,143 LOC, +7.3k in 24h),
+tools/py/ (4,235 LOC, down -18.8k in 72h).
 
 Key findings:
 
@@ -182,7 +291,13 @@ Weight distribution: docs/designs/ (77,554 LOC, 119 files, 15.80 MB), docs/rende
 
 Key findings:
 
-- docs/designs/ hides ~3x more weight in bytes than raw LOC shows: 15.80 MB for 77,554 lines equals 204 bytes per line (262 bytes/line in docs/designs/os/, 254 bytes/line in docs/designs/ml/). Repeated 3-LLM design review rounds appended multi-paragraph reconciliation notes inline onto existing bullets, creating 14,111 lines longer than 300 characters, 2,105 lines longer than 1,000 characters, and extreme single-line paragraphs up to 44,044 characters (docs/designs/os/alien-os-desktop-shell-design.md line 871) and 22,531 characters (docs/designs/web/alien-web-wave7-design.md line 1964). At normal 80 to 100 column prose length, docs/designs/ equals roughly 200k+ effective lines.
+- docs/designs/ hides ~3x more weight in bytes than raw LOC shows: 15.80 MB for 77,554 lines equals 204
+  bytes per line (262 bytes/line in docs/designs/os/, 254 bytes/line in docs/designs/ml/). Repeated 3-LLM
+  design review rounds appended multi-paragraph reconciliation notes inline onto existing bullets, creating
+  14,111 lines longer than 300 characters, 2,105 lines longer than 1,000 characters, and extreme single-line
+  paragraphs up to 44,044 characters (docs/designs/os/alien-os-desktop-shell-design.md line 871) and 22,531
+  characters (docs/designs/web/alien-web-wave7-design.md line 1964). At normal 80 to 100 column prose
+  length, docs/designs/ equals roughly 200k+ effective lines.
 - Lifecycle accumulation in docs/designs/: 48 of 119 design docs are already marked shipped or complete, 1 is marked superseded, and 62 carry no status header at all. Parallel superseded versions sit side by side (for example alien-os-networking-design.md at 3,158 LOC / 449 KB alongside alien-os-networking-v2-design.md at 1,387 LOC / 539 KB; and wave-t15, wave-t18, wave-t21, air-pareto-w13 totaling 12,637 LOC for already-landed compiler waves).
 - docs/rendered/ (36,842 LOC, 1.51 MB) is ALREADY cleanly pruned down to 17 curated examples across 10 syntaxes and directly linked from README.md and docs/language-guide.md. Do NOT delete it; simply exclude it from effective hand-written LOC counts.
 
@@ -198,7 +313,14 @@ Ordered by LOC saved relative to effort and risk:
    - Action: Migrate WebpCheckedProof, Tls13CheckedProof, JwtCheckedProof, MsgpackCheckedProof, FlacCheckedProof, Lz4CheckedProof, BmpCheckedProof, Http1CheckedProof, and the other 15 unmigrated *_checked proofs onto AlienTypedPrelude and AlienSimp, mirroring the proven 1.5x to 2.0x Wave 5B/5C recipe. Verified mechanically by Lean 4 + 100 percent mutant kill gates.
 3. tests/ shared harness extraction, unrolled-frame replacement, and run_pkg_test.aln catalog refactor (Tier: Zero-to-Low Risk, Medium Effort)
    - Estimated savings: -45,000 to -80,000 LOC (100 percent of test cases, assertions, and mutant kills preserved).
-   - Action: (a) Deduplicate 3 exact-duplicate parquet .expected files (-2,696 LOC); (b) migrate the last 2 non-shared mutant harnesses in bench/verify/{bzip2,jpeg}_checked/ onto lib/verify_mutants.aln (-700 LOC); (c) replace ~13,500 LOC of manually unrolled giant stack-frame functions (t27_large_frame_stack_guard.aln, neon1_r15_a64_*, opus_r15_bex64_*) with programmatic/macro generators (-12k to -13k LOC); (d) factor shared helpers for tests/ml/ PTX/daemon/f32 runners, tests/regress/ trampoline/sandbox builders, and tests/multi_target/ driver preambles (-15k to -30k LOC); (e) convert tests/run_pkg_test.aln (10,103 LOC) into a table-driven catalog runner (-6k to -7k LOC); and (f) consolidate duplicated OS extraction test scaffolding (-2k to -4k LOC).
+   - Action: (a) Deduplicate 3 exact-duplicate parquet .expected files (-2,696 LOC); (b) migrate the last 2
+     non-shared mutant harnesses in bench/verify/{bzip2,jpeg}_checked/ onto lib/verify_mutants.aln (-700
+     LOC); (c) replace ~13,500 LOC of manually unrolled giant stack-frame functions
+     (t27_large_frame_stack_guard.aln, neon1_r15_a64_*, opus_r15_bex64_*) with programmatic/macro generators
+     (-12k to -13k LOC); (d) factor shared helpers for tests/ml/ PTX/daemon/f32 runners, tests/regress/
+     trampoline/sandbox builders, and tests/multi_target/ driver preambles (-15k to -30k LOC);
+     (e) convert tests/run_pkg_test.aln (10,103 LOC) into a table-driven catalog runner (-6k to -7k LOC);
+     and (f) consolidate duplicated OS extraction test scaffolding (-2k to -4k LOC).
 4. docs/designs/ archival and inline review-transcript compaction (Tier: Zero Risk, Low Effort)
    - Estimated savings: -30,000 to -50,000 LOC and -8 to -11 MB of text weight.
    - Action: Compact completed/superseded wave design docs by stripping raw multi-round inline review-log chatter (20k to 44k char lines) down to crisp final architecture summaries and explicit status headers, while verifying sync-doc-links --check passes with 0 errors.
@@ -207,7 +329,12 @@ Ordered by LOC saved relative to effort and risk:
    - Action: Introduce shared domain preludes and tactic macros for bench/verify/tv/ (91.9k LOC, 64 to 106 LOC/theorem), bench/verify/os/ (110.7k LOC), bench/verify/acr/ (46.4k LOC), bench/verify/crypto/ (26.4k LOC), bench/verify/web/ (19.9k LOC), bench/verify/db/ (14.2k LOC), and bench/verify/db_mobile/ (13.3k LOC).
 6. Targeted structural dedup across lib/, examples/, tools/, and bench/ml/*.py (Tier: Low Risk, Low-Medium Effort)
    - Estimated savings: -15,000 to -25,000 LOC (plus 17,650 LOC cleaner lib/ accounting).
-   - Action: Relocate the 2 misplaced .lean files from lib/{browser,touch}/ to bench/verify/; delete the 3 truly unreferenced lib/ orphans (-287 LOC); share repeated internal helpers in lib/ (pack-words, ok-let, meta-write, utf8-step, put-le32, hex-digit, -3k to -6k LOC) and ext/ml/ PTX emitter preludes (-2k to -4k LOC); consolidate examples/alien_os/ duplicated x64/ELF emitters (-2k to -4k LOC); factor tools/os_lean_extract.aln onto tools/lean/ (-1k LOC); extract shared bench/ml/ Python harness utilities (-4k to -6k LOC); and modularize bench/verify/run_verify.aln (14.4k LOC).
+   - Action: Relocate the 2 misplaced .lean files from lib/{browser,touch}/ to bench/verify/;
+     delete the 3 truly unreferenced lib/ orphans (-287 LOC); share repeated internal helpers in lib/
+     (pack-words, ok-let, meta-write, utf8-step, put-le32, hex-digit, -3k to -6k LOC) and ext/ml/ PTX
+     emitter preludes (-2k to -4k LOC); consolidate examples/alien_os/ duplicated x64/ELF emitters (-2k to
+     -4k LOC); factor tools/os_lean_extract.aln onto tools/lean/ (-1k LOC); extract shared bench/ml/ Python
+     harness utilities (-4k to -6k LOC); and modularize bench/verify/run_verify.aln (14.4k LOC).
 7. Move src/xa_compiler_all.aln from checked-in git file to build-time generated artifact (Tier: Medium Risk, Medium Effort, REQUIRES YARIV SIGN-OFF)
    - Estimated savings: -577,949 LOC (-7.05 percent of repo, -39.6 MB of git object churn on every compiler commit).
    - Action: Assemble build/xa_compiler_all.aln on demand in Makefile (takes < 0.3s via cat), update the ~12 script/CI/stage0_vm references, and retire the custom merge driver for xa_compiler_all.aln. Keep src/ untouched until Yariv explicitly approves.
@@ -226,7 +353,13 @@ To stop an endless slide into low-value boilerplate WITHOUT adding rigid caps or
    - Track and display BOTH Raw Repo LOC and Effective Hand-Written LOC (excluding src/xa_compiler_all.aln, bench/**/*.json, *Extracted.lean, docs/rendered/, tests/data/, and generated runtime template shards), broken down by directory and explicitly separating the scientific/engineering long-tail tier (~828k LOC across lib/ + tests/).
    - Report rolling 72-hour and 7-day organic net LOC delta excluding one-time deletion windfalls (such as ext/ml/ PTX retirements) so high-velocity bloat in tests/, bench/, or docs/designs/ is immediately visible every week.
 2. Exit-0 Advisory LOC-Hygiene Notices in tools/scripts/check_pre_push.aln (Strictly Non-Blocking)
-   - Print brief informational [LOC-ADVISORY] notices during pre-push checks without ever returning a non-zero exit code when a commit: (a) adds > 1,500 net LOC in tests/ or docs/designs/; (b) introduces or grows any bench/**/*.json file above 500 LOC with low byte density (< 45 bytes/line, signaling pretty-printed scalar arrays); (c) adds a single test .aln file over 2,500 LOC or a design doc line over 500 characters; or (d) introduces > 40 lines of verbatim 8-line cross-file duplicated code inside tests/ or lib/. Agents see bloat feedback immediately at push time while legitimate large waves land unhindered.
+   - Print brief informational [LOC-ADVISORY] notices during pre-push checks without ever returning a
+     non-zero exit code when a commit: (a) adds > 1,500 net LOC in tests/ or docs/designs/; (b) introduces
+     or grows any bench/**/*.json file above 500 LOC with low byte density (< 45 bytes/line, signaling
+     pretty-printed scalar arrays); (c) adds a single test .aln file over 2,500 LOC or a design doc line
+     over 500 characters; or (d) introduces > 40 lines of verbatim 8-line cross-file duplicated code inside
+     tests/ or lib/. Agents see bloat feedback immediately at push time while legitimate large waves land
+     unhindered.
 3. Shallow-Compact Default Formatter for All Benchmark JSON Writers
    - Ship one small shared shallow-compact JSON formatting helper (top-level keys and benchmark records on separate lines, short leaf objects and numeric arrays compact up to 120 columns) and wire it into bench/ emitters and update-bench-docs. This prevents bench/**/*.json from re-inflating back to 260k+ LOC automatically, with zero human friction.
 4. Lightweight Reuse and Proof-Density Prompts in Reviewer Checklists (AGENTS.md and docs/design-review.md)

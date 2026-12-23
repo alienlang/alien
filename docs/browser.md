@@ -107,10 +107,28 @@ Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.
   - **Pure Modules (`--caps none --strict-types`):** [`aml_vm.aln`](../lib/browser/aml_vm.aln), `js_vm.aln`, `js_compile.aln`, [`wasm_plugin.aln`](../lib/browser/wasm_plugin.aln)
   - **Formal & Runtime Guarantees:** O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`68 ns` JBC / `53 ns` AMLV1, `5.17x` V8 & `9.66x` Bun), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox
 - **Layout, Text, Paint, A11y & Media:**
-  - **Pure Modules (`--caps none --strict-types`):** `layout.aln`, [`text_engine.aln`](../lib/browser/text_engine.aln), [`paint.aln`](../lib/browser/paint.aln), [`paint_band.aln`](../lib/browser/paint_band.aln), [`glyph_atlas.aln`](../lib/browser/glyph_atlas.aln), [`a11y.aln`](../lib/browser/a11y.aln), [`reader.aln`](../lib/browser/reader.aln), [`widgets.aln`](../lib/browser/widgets.aln), [`render_rich.aln`](../lib/browser/render_rich.aln), [`touch_bridge.aln`](../lib/browser/touch_bridge.aln), [`decode.aln`](../lib/browser/decode.aln), [`media_strict.aln`](../lib/browser/media_strict.aln), [`pdf_view.aln`](../lib/browser/pdf_view.aln)
-  - **Formal & Runtime Guarantees:** Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`), zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`101 us`, `#1` 2.23x C11 / 2.73x Rust) + viewport-culled DL + `TileGrid` (`7 us`, `#1` 1.57x flat C11/Rust), ARIA A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br` (Brotli)/`zstd`/`gzip`/`deflate`
+  - **Pure Modules (`--caps none --strict-types`):** `layout.aln`,
+    [`text_engine.aln`](../lib/browser/text_engine.aln), [`paint.aln`](../lib/browser/paint.aln),
+    [`paint_band.aln`](../lib/browser/paint_band.aln), [`glyph_atlas.aln`](../lib/browser/glyph_atlas.aln),
+    [`a11y.aln`](../lib/browser/a11y.aln), [`reader.aln`](../lib/browser/reader.aln),
+    [`widgets.aln`](../lib/browser/widgets.aln), [`render_rich.aln`](../lib/browser/render_rich.aln),
+    [`touch_bridge.aln`](../lib/browser/touch_bridge.aln), [`decode.aln`](../lib/browser/decode.aln),
+    [`media_strict.aln`](../lib/browser/media_strict.aln), [`pdf_view.aln`](../lib/browser/pdf_view.aln)
+  - **Formal & Runtime Guarantees:** Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout
+    (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`),
+    zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`101 us`,
+    `#1` 2.23x C11 / 2.73x Rust) + viewport-culled DL + `TileGrid` (`7 us`, `#1` 1.57x flat C11/Rust), ARIA
+    A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br`
+    (Brotli)/`zstd`/`gzip`/`deflate`
 - **Shell, Storage, Cache & Network:**
-  - **Pure Modules (`--caps none --strict-types`):** [`browser_shell.aln`](../lib/browser/browser_shell.aln), [`omnibox_search.aln`](../lib/browser/omnibox_search.aln), `storage.aln`, [`storage_wal.aln`](../lib/browser/storage_wal.aln), [`storage_sync.aln`](../lib/browser/storage_sync.aln), `session.aln`, [`subresource.aln`](../lib/browser/subresource.aln), [`net.aln`](../lib/browser/net.aln), [`net_cache.aln`](../lib/browser/net_cache.aln), [`net_live.aln`](../lib/browser/net_live.aln), [`bipc.aln`](../lib/browser/bipc.aln), [`os_browser.aln`](../lib/browser/os_browser.aln)
+  - **Pure Modules (`--caps none --strict-types`):**
+    [`browser_shell.aln`](../lib/browser/browser_shell.aln),
+    [`omnibox_search.aln`](../lib/browser/omnibox_search.aln), `storage.aln`,
+    [`storage_wal.aln`](../lib/browser/storage_wal.aln),
+    [`storage_sync.aln`](../lib/browser/storage_sync.aln), `session.aln`,
+    [`subresource.aln`](../lib/browser/subresource.aln), [`net.aln`](../lib/browser/net.aln),
+    [`net_cache.aln`](../lib/browser/net_cache.aln), [`net_live.aln`](../lib/browser/net_live.aln),
+    [`bipc.aln`](../lib/browser/bipc.aln), [`os_browser.aln`](../lib/browser/os_browser.aln)
   - **Multi-Tab Isolation & Storage:** Pure multi-tab `BrowserShell` with chrome, BM25 Omnibox, and isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln`, `ADML` v1 WAL + 4-peer Merkle sync, and `ALST1` CRC-32 snapshots over `os.vfs`.
   - **HTTP Cache & Live Transports:** Origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, and 20-domain AlienOS isolation.
 
@@ -148,11 +166,23 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ### 1. Zero-Server `wasm32-web` Interactive Canvas Browser (7 Stripped Zero-Import Profiles)
 - **Lean Split Live Web ([`examples/alien_browser/browser_wasm_web.aln`](../examples/alien_browser/browser_wasm_web.aln) + dedicated 64 MiB [`browser_wasm_imgdec.aln`](../examples/alien_browser/browser_wasm_imgdec.aln) + lazy [`browser_wasm_js.aln`](../examples/alien_browser/browser_wasm_js.aln) + lazy [`browser_wasm_media.aln`](../examples/alien_browser/browser_wasm_media.aln)):**
-  - Primary cold boot module (`alien_browser_web.wasm`): **`751.2 KiB` raw (`307.2 KiB` gz9)** with **0** Wasm imports, **0** polymorphic runtime fns, **`0/52`** banned cold modules, CSS Color Level 4 (148 named + system colors, `hwb`/`oklab`/`oklch`/`lab`/`lch`/`color()`), CSS Flexbox/Grid named lines & `display: contents`, atomic `PresentedFrame`, live CSS LUT-DDA gradients/1-pass hollow multi-shadows/circular SDF, live Unicode 15.1 BiDi visual reordering & chrome `Bidi_Control` stripping, and zero cold lazy-shard fetches (verified live on iPhone 17 Pro iOS 26.5 Simulator Mobile Safari `?v=18.1`).
+  - Primary cold boot module (`alien_browser_web.wasm`): **`751.2 KiB` raw (`307.2 KiB` gz9)** with **0**
+    Wasm imports, **0** polymorphic runtime fns, **`0/52`** banned cold modules, CSS Color Level 4 (148
+    named + system colors, `hwb`/`oklab`/`oklch`/`lab`/`lch`/`color()`), CSS Flexbox/Grid named lines &
+    `display: contents`, atomic `PresentedFrame`, live CSS LUT-DDA gradients/1-pass hollow
+    multi-shadows/circular SDF, live Unicode 15.1 BiDi visual reordering & chrome `Bidi_Control` stripping,
+    and zero cold lazy-shard fetches (verified live on iPhone 17 Pro iOS 26.5 Simulator Mobile Safari
+    `?v=18.1`).
   - Dedicated **64 MiB (`--wasm-max-pages 1024 --wasm-no-eh`)** zero-HTML5 stateless image/SVG/animated-GIF decode sandbox (`alien_browser_imgdec.wasm`): **`681.0 KiB` raw (`275.9 KiB` gz9)**, `0` imports.
   - Lazy on-demand JS worker (`alien_browser_js.wasm`): **`754.7 KiB` raw (`292.5 KiB` gz9)** covering ES6 desugaring across `<script>` & REPL, fuel-bounded Event Loop, `MutationObserver`, `URL`/`Headers`/`FormData`, origin-isolated Storage (1 MiB partition / 4 MiB global), `CAP_CANVAS` 2D, and Pike VM RegExp.
   - Lazy on-demand Media & Tools module (`alien_browser_media.wasm`): **`1.32 MiB` raw (`512.2 KiB` gz9)** covering PDF, FLAC/WAV, Zstd, ADML WAL, AlienOS 60-object status, BM25 Omnibox, Safe Reader Mode, AML Studio, AlienAudio PCM, and ADMC v2 3-table sync.
-- **Unified Full Playground ([`examples/alien_browser/browser_wasm.aln`](../examples/alien_browser/browser_wasm.aln)):** **`2.66 MiB` (`2,792,801 B`) raw (`1.03 MiB` / `1,080,055 B` gz9)** exporting **66 Wasm fn exports (+ memory)** (`50` `browser_*` C-ABI functions + `16` runtime exports) (core/audit/render/shell/CORS/SRI, HiDPI TrueType, media/CSS/forms/Find, PDF/WAV/FLAC/hover/selection, Reader Mode/focus/ADML v1 WAL, and BM25 Omnibox; 4-peer Merkle sync is a pure library capability in `lib/browser/storage_sync.aln`, not a Full Wasm export).
+- **Unified Full Playground
+  ([`examples/alien_browser/browser_wasm.aln`](../examples/alien_browser/browser_wasm.aln)):** **`2.66 MiB`
+  (`2,792,801 B`) raw (`1.03 MiB` / `1,080,055 B` gz9)** exporting **66 Wasm fn exports (+ memory)** (`50`
+  `browser_*` C-ABI functions + `16` runtime exports) (core/audit/render/shell/CORS/SRI, HiDPI TrueType,
+  media/CSS/forms/Find, PDF/WAV/FLAC/hover/selection, Reader Mode/focus/ADML v1 WAL, and BM25 Omnibox;
+  4-peer Merkle sync is a pure library capability in `lib/browser/storage_sync.aln`, not a Full Wasm
+  export).
 - **Slim AML+Paint ([`examples/alien_browser/browser_wasm_slim.aln`](../examples/alien_browser/browser_wasm_slim.aln)):** **`358.8 KiB` (`367,382 B`) raw (`146.3 KiB` / `149,780 B` gz9)** shipping strictly pure AML + `.amlb` v2 + `AMLP1` + incremental layout + RGBA paint + A11y + Find + CSP3.
 - **Ultra-Slim Binary AML & Security Core ([`examples/alien_browser/browser_wasm_core.aln`](../examples/alien_browser/browser_wasm_core.aln)):** **`180.9 KiB` (`185,192 B`) raw (`73.3 KiB` / `75,042 B` gz9, `14.4x` gz / `15.1x` raw smaller than Full)** shipping SSRF URL audit + fused `.amlb` v2 + `AMLP1` + CORS/CORP + W3C SRI `sha256` with zero raster/legacy bloat (stripped via `--wasm-strip --wasm-compact`). See [`examples/alien_browser/README.md`](../examples/alien_browser/README.md).
 - **Lean Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols):** Direct native iOS `arm64` Mach-O **`37,454 B`** (`14,390 B` gz9, `-19.4%` raw / `-21.9%` gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2` (iPhoneOS/iPhoneSimulator SDK)), Android `AArch64` ELF64 **`43,320 B`** (`14,913 B` gz9), Wasm32 AOT **`16,714 B`** (`7,168 B` gz9), `app.c` **`179,571 B`** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **`11,659 B`** (`5,740 B` gz9).
@@ -177,8 +207,17 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 Run the complete **25-gate** AlienBrowser verification suite:
 - **850** public / **871** total Lean 4.36.0 machine-checked proofs (`81` extracted from `verify_sec.aln`, `9` from [`verify_sec_v18.aln`](../lib/browser/verify_sec_v18.aln), and `760` public / `781` total in `verify_sec_theorems.lean` pinned by Gate 24 zero-drift SHA-256 manifest & `9/9` production caller checks).
 - **1,729/1,729** adversarial security assertions across [`test_browser_security.aln`](../tests/browser/test_browser_security.aln) (`1,375`) and [`test_browser_security_v18.aln`](../tests/browser/test_browser_security_v18.aln) (`354`) under `-O2` and `-O1 --check-contracts` (historical physical Android 17 `arm64-v8a` snapshot verified at `328/328` V18 assertions).
-- **Gate 25 spec conformance & monotonic layout ratchet ([`test_browser_wpt_reftests.aln`](../tests/browser/test_browser_wpt_reftests.aln), `285/285`):** `69` official WPT CSS reftests across all `14` core CSS suites (`800x600` RGBA, `0`-pixel diff and `>= 100` non-white pixels), `24` official `html5lib-tests` tokenizer/entity/quirks conformance vectors, WPT Acid2 parse/layout/paint smoke & non-regression check, and `191` Ladybird/Blink-style serialized layout-tree box-dump snapshots and CSS/security/codec invariants under `-O2` and `-O1 --check-contracts`.
-- **25,000,000**-trial hostile + differential fuzzing, **180-page** offline corpus, **4-tier zero-import Wasm32 profiles** (`307.2 KiB` cold gz with `0` polymorphic runtime fns + `0/52` banned cold modules + `64 MiB` `275.9 KiB` `alien_browser_imgdec.wasm` sandbox), live CSS/BiDi/ES6/WS-SSE/WebAuthn/Desktop V2 suites, native Apple Silicon (`72/72` cold & `72/72` warm vs WebKit) and Android (`0.37-0.93 ms` 720p on Galaxy S23) checks, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E:
+- **Gate 25 spec conformance & monotonic layout ratchet
+  ([`test_browser_wpt_reftests.aln`](../tests/browser/test_browser_wpt_reftests.aln), `285/285`):** `69`
+  official WPT CSS reftests across all `14` core CSS suites (`800x600` RGBA, `0`-pixel diff and `>= 100`
+  non-white pixels), `24` official `html5lib-tests` tokenizer/entity/quirks conformance vectors, WPT Acid2
+  parse/layout/paint smoke & non-regression check, and `191` Ladybird/Blink-style serialized layout-tree
+  box-dump snapshots and CSS/security/codec invariants under `-O2` and `-O1 --check-contracts`.
+- **25,000,000**-trial hostile + differential fuzzing, **180-page** offline corpus, **4-tier zero-import
+  Wasm32 profiles** (`307.2 KiB` cold gz with `0` polymorphic runtime fns + `0/52` banned cold modules +
+  `64 MiB` `275.9 KiB` `alien_browser_imgdec.wasm` sandbox), live CSS/BiDi/ES6/WS-SSE/WebAuthn/Desktop V2
+  suites, native Apple Silicon (`72/72` cold & `72/72` warm vs WebKit) and Android (`0.37-0.93 ms` 720p on
+  Galaxy S23) checks, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E:
 
 ```bash
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln

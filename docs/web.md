@@ -154,7 +154,12 @@ The builder applies the same tag and attribute allowlists, void and RCDATA rules
 - **`html-sb-text` / `html-sb-int`:** Escaped text and decimal integers.
 - **`html-sb-close` / `html-sb-finish`:** Close the innermost element; close everything and seal to `SafeHtml`.
 
-`html-render-table-page-safe` mints an escaped table page whose rows come from name and URL callbacks when the document is serialized, whole or part by part, within one 16 MiB budget: a page whose markup, escaped title and per-row link tails alone pass it is the empty document, and a row whose escaped name and URL pass its equal share of the rest renders an empty name and `#blocked-url`. `html-render-id-table-safe` streams a whole escaped ID table page into one presized `!strbuf` with zero closures and zero per-row temporary strings (the W4 benchmark path).
+`html-render-table-page-safe` mints an escaped table page whose rows come from name and URL callbacks when
+the document is serialized, whole or part by part, within one 16 MiB budget: a page whose markup, escaped
+title and per-row link tails alone pass it is the empty document, and a row whose escaped name and URL pass
+its equal share of the rest renders an empty name and `#blocked-url`. `html-render-id-table-safe` streams a
+whole escaped ID table page into one presized `!strbuf` with zero closures and zero per-row temporary
+strings (the W4 benchmark path).
 
 The streaming table builder writes a custom escaped table into one `!strbuf`, and its types enforce the table grammar (title, then rows of cells):
 
@@ -227,8 +232,23 @@ pub fn main() -> str {
   - Pass a port from 1 to 65535 to add `ws://127.0.0.1`, `ws://localhost` and `ws://[::1]` on that port to `connect-src` for a dev reload socket; `0` adds none. Use `mw-security-headers-opt` or `mw-csp-header-wasm` to apply it, and `csp-policy-str-opt` to inspect the exact string. Enable it only for routes that load Wasm.
 - **JWT:** `mw-jwt-auth` uses a pinned `JwtProfile` and a separate application authorization predicate.
   - Configure nonempty issuer and audience expectations; the verifier requires expiration and a subject, and refuses tokens when trusted Unix time is unavailable. A valid signature is not authorization to access an object.
-- **Cookies & compact sessions:** `cookie-seal` and `cookie-open` use ChaCha20-Poly1305 AEAD. Configure TLS for `__Host-` naming and secure attributes, bind to the expected host, and supply a fresh 12-byte CSPRNG nonce to each seal. For high-throughput session cookies, `cookie-seal-session` and `cookie-open-session` pack `SessionPayload` into a compact `30-81 B` payload (`39 B` typical for anonymous/small-uid sessions, fitting one 64 B ChaCha20 block; up to `81 B` / two blocks for max 18-digit fields) without JSON parsing, and `req-cookie-get-unique` scans request headers in one pass while rejecting duplicate cookies (cookie tossing).
-- **CSRF, Origin & SWAR form decoding:** Wrap cookie-authenticated mutations with `mw-csrf`, or compose `req-origin-same-p` (single-pass singleton `Origin` / `Sec-Fetch-Site: same-origin` check rejecting `Origin: null`), `req-header-unique` / `req-form-content-type-p` (strict singleton header and `application/x-www-form-urlencoded` media-type checks), `web-parse-form` / `web-parse-form-unique` (bounded 7-byte SWAR ASCII form parsers with optional `u-` prefix stripping, spelling-conflict rejection, and strict duplicate-scalar rejection in `web-parse-form-unique`), `csrf-verify-mac` + `csrf-remask` (5-op SWAR `push-xor32!` with single-HMAC 422 re-masking), `static-security-headers` (startup-frozen header lists hitting `web.server`'s `HdrCache` by pointer identity), and `entropy-expand-chacha20` (ChaCha20 CSPRNG batch expansion from a fresh single-use 32-byte seed). Keep `GET`, `HEAD` and `OPTIONS` non-mutating.
+- **Cookies & compact sessions:** `cookie-seal` and `cookie-open` use ChaCha20-Poly1305 AEAD.
+  Configure TLS for `__Host-` naming and secure attributes, bind to the expected host, and supply a fresh
+  12-byte CSPRNG nonce to each seal. For high-throughput session cookies, `cookie-seal-session` and
+  `cookie-open-session` pack `SessionPayload` into a compact `30-81 B` payload (`39 B` typical for
+  anonymous/small-uid sessions, fitting one 64 B ChaCha20 block; up to `81 B` / two blocks for max 18-digit
+  fields) without JSON parsing, and `req-cookie-get-unique` scans request headers in one pass while
+  rejecting duplicate cookies (cookie tossing).
+- **CSRF, Origin & SWAR form decoding:** Wrap cookie-authenticated mutations with `mw-csrf`, or compose
+  `req-origin-same-p` (single-pass singleton `Origin` / `Sec-Fetch-Site: same-origin` check rejecting
+  `Origin: null`), `req-header-unique` / `req-form-content-type-p` (strict singleton header and
+  `application/x-www-form-urlencoded` media-type checks), `web-parse-form` / `web-parse-form-unique`
+  (bounded 7-byte SWAR ASCII form parsers with optional `u-` prefix stripping, spelling-conflict rejection,
+  and strict duplicate-scalar rejection in `web-parse-form-unique`), `csrf-verify-mac` + `csrf-remask` (5-op
+  SWAR `push-xor32!` with single-HMAC 422 re-masking), `static-security-headers` (startup-frozen header
+  lists hitting `web.server`'s `HdrCache` by pointer identity), and `entropy-expand-chacha20` (ChaCha20
+  CSPRNG batch expansion from a fresh single-use 32-byte seed). Keep `GET`, `HEAD` and `OPTIONS`
+  non-mutating.
 - **Compression:** Enable `mw-gzip` only for public byte responses; eligible gzip and identity variants carry `Vary: Accept-Encoding`.
   - Auth state, cookies, credentials, peer certs and recognized sensitive response headers (including `Set-Cookie`, `X-CSRF-Token` and `X-Aw-Grant`) suppress compression.
   - The guard cannot identify a secret embedded only in a body; don't opt such routes in. HTML and asset response variants are not compressed by this middleware.
@@ -857,7 +877,24 @@ Mounting an authenticated live endpoint is also application work, not an implici
 
 ## In-Process Data and MVCC Leases
 
-[`web.data`](../lib/web/data.aln) provides a `LeaseAuthority` actor, an in-memory `MvccStore`, and a replicated MVCC **`DataPool`** (`data-pool-start`, `data-pool-pk-scan-chunks`, `data-pool-preload-fk-chunks`, `data-pool-pk-scan-with-fk-chunks`, `data-pool-get-row`, `data-pool-insert-auto`, `data-pool-put-row`, `data-pool-stop`). `DataPool` pairs one serialized MVCC Writer actor (FIFO group commit, lossless bulk monotonic `db-txn-stage-unindexed-auto-puts` resolving the schema's declared `i64` PK slot, adaptive write-burst `behind-mask` with confirmed-invalidation retries, and an O(1) double-buffered delta log that rotates when the next commit would exceed `8,192` commits or `16,384` ops in the current half (retaining up to `16,384` commits / `32,768` ops across both halves), proactively pushing rotated `PRDeltaRange` batches to recently active behind Readers and falling back to full snapshot only when a Reader falls outside the retained window or fails delta replay) with `W` delta-replicated Reader actors carrying exact-`tx-id` `ReadCache`s, packing-time shared chunk/byte budgets (`<= 16,384` chunks / `<= 64 MiB` across all streams of a call), and receiver-driven `PRStreamAck` backpressure streaming of whole-row / whole-group [`db.rowpack`](../lib/db/rowpack.aln) chunks (`<= 3,840 B` whenever individual rows/groups fit, staying inside ACR's 4 KiB pooled message nodes and avoiding steady-state `mmap`/`munmap` churn). Pair `DataPool` with `db.rowpack/defrowpack` for compile-time single-pass typed decoding and non-throwing budget-checked streaming public-field JSON via `json/strbuf-push-json-field-*` (always call the generated `validate-<Name>-schema` against your `TableSchema` at startup so column-0 PK alignment, column order, and visibility cannot drift).
+[`web.data`](../lib/web/data.aln) provides a `LeaseAuthority` actor, an in-memory `MvccStore`, and a
+replicated MVCC **`DataPool`** (`data-pool-start`, `data-pool-pk-scan-chunks`,
+`data-pool-preload-fk-chunks`, `data-pool-pk-scan-with-fk-chunks`, `data-pool-get-row`,
+`data-pool-insert-auto`, `data-pool-put-row`, `data-pool-stop`). `DataPool` pairs one serialized MVCC Writer
+actor (FIFO group commit, lossless bulk monotonic `db-txn-stage-unindexed-auto-puts` resolving the schema's
+declared `i64` PK slot, adaptive write-burst `behind-mask` with confirmed-invalidation retries, and an O(1)
+double-buffered delta log that rotates when the next commit would exceed `8,192` commits or `16,384` ops in
+the current half (retaining up to `16,384` commits / `32,768` ops across both halves), proactively pushing
+rotated `PRDeltaRange` batches to recently active behind Readers and falling back to full snapshot only when
+a Reader falls outside the retained window or fails delta replay) with `W` delta-replicated Reader actors
+carrying exact-`tx-id` `ReadCache`s, packing-time shared chunk/byte budgets (`<= 16,384` chunks /
+`<= 64 MiB` across all streams of a call), and receiver-driven `PRStreamAck` backpressure streaming of
+whole-row / whole-group [`db.rowpack`](../lib/db/rowpack.aln) chunks (`<= 3,840 B` whenever individual
+rows/groups fit, staying inside ACR's 4 KiB pooled message nodes and avoiding steady-state `mmap`/`munmap`
+churn). Pair `DataPool` with `db.rowpack/defrowpack` for compile-time single-pass typed decoding and
+non-throwing budget-checked streaming public-field JSON via `json/strbuf-push-json-field-*` (always call the
+generated `validate-<Name>-schema` against your `TableSchema` at startup so column-0 PK alignment, column
+order, and visibility cannot drift).
 
 Cross-actor messages may still copy values. The module does not automatically connect to [AlienDB](../lib/db/) shards, enforce application row policies, or ship a durable write adapter.
 
