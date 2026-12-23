@@ -344,7 +344,7 @@
           (w (if (fx> (len world) 0) world "World"))
           (a (if (fx> (len author) 0) author "@nova"))
           (l (if (fx> (len likes) 0) likes "0")))
-      (put (put (put (put (put (map) "ok" (j/json-true))
+      (put (put (put (sk/ok1
         "title" (cat w " " md " Post #" (str pid)))
         "sub" (cat a " " md " " l " likes " md " AlienDB + AlienGraph"))
         "saveText" (if saved "Saved *" "Save"))
@@ -355,7 +355,7 @@
     (let ((md (mdot))
           (t-s (if (fx> (len tx) 0) tx "0"))
           (p-s (if (fx> (len posts) 0) posts "0")))
-      (put (put (put (map) "ok" (j/json-true))
+      (put (sk/ok1
         "left" (cat "AlienDB tx=#" t-s " " md " " p-s " posts"))
         "right" (cat "WAL " (str wal-b) "B " md " 0 server"))))
 
@@ -452,7 +452,7 @@
 
   ;; Build world-card comment nodes (or the empty-state hint when there are none).
   (def live-comment-trees ((xs (vec any))) -> (map str any)
-    (put (put (map) "ok" (j/json-true))
+    (sk/ok1
          "kids" (if (fx= (len xs) 0)
                   (vec (vt/tnode "div" "ap-wc-cmt" "No comments yet. Write one below!" (vec)))
                   (cmt-lp xs 0 (vec-make (len xs) nil)))))

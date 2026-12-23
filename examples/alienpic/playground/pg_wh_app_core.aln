@@ -4,6 +4,7 @@
 (module pg_wh_app_core
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
           app-db-cards app-db-card-trees app-ssr-doc app-ui-status app-vfs-tab app-vfs-files app-tab-vfs-path app-tab-stack
+          app-subtabs app-stack-open
           app-rank-posts app-ml-eval-line app-val-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
           app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
           app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
@@ -139,7 +140,7 @@
            (rev (j/jget-int st "stateRev" 0))
            (acct (keep-epoch-tail (j/jget-vec st "accountDeltas" (vec)) ep max-rows))
            (eng (keep-epoch-tail (j/jget-vec st "engagementDeltas" (vec)) ep max-rows)))
-      (put (put (put (put (put (put (map) "ok" (j/json-true))
+      (put (put (put (put (sk/ok1
         "resetEpoch" ep) "stateRev" rev)
         "accountDeltas" acct) "engagementDeltas" eng)
         "deltaCount" (fx+ (len acct) (len eng)))))
@@ -238,14 +239,15 @@
     (cond ((null tabs) "") ((equal (app-tab-vfs-path (car tabs)) p) (car tabs)) (t (vfs-tab-lp p (cdr tabs)))))
 
   ;; Initial AlienOS VFS files {path: source} for the tab sources in preset dflt.
-  (def app-vfs-files ((dflt (map str any))) -> (map str any) (vfs-files-lp dflt (vfs-tabs) (map)))
+  (def app-vfs-files ((dflt (map str any))) -> (map str any) (vfs-files-lp dflt (vfs-tabs) t (map)))
 
-  ;; Add each tab's canonical VFS path -> dflt[tab] (string sources only) to m.
-  (def- vfs-files-lp ((dflt (map str any)) (tabs (list str)) (m (map str any))) -> (map str any)
+  ;; Add each tab's canonical VFS path (by-path) or tab id -> dflt[tab] (string sources only) to m.
+  (def- vfs-files-lp ((dflt (map str any)) (tabs (list str)) (by-path bool) (m (map str any))) -> (map str any)
     (if (null tabs)
       m
       (let ((x (get-or dflt (car tabs) nil)))
-        (vfs-files-lp dflt (cdr tabs) (if (stringp x) (put m (app-tab-vfs-path (car tabs)) x) m)))))
+        (vfs-files-lp dflt (cdr tabs) by-path
+                      (if (stringp x) (put m (if by-path (app-tab-vfs-path (car tabs)) (car tabs)) x) m)))))
 
   ;; Map editor tab ID to parent workbench stack tab ID.
   (def app-tab-stack ((tab str)) -> str
@@ -255,6 +257,23 @@
       ((equal tab "wh") "warehouse")
       ((equal tab "ml") "ml")
       (t "web")))
+
+  ;; [subtab toolbar id, hidden] for each workbench stack while stack st is active.
+  (def app-subtabs ((st str)) -> (vec any)
+    (vec (vec "pg-web-subtabs" (j/json-bool (not (equal st "web"))))
+         (vec "pg-db-subtabs" (j/json-bool (not (equal st "db"))))
+         (vec "pg-wh-subtabs" (j/json-bool (not (equal st "warehouse"))))
+         (vec "pg-ml-subtabs" (j/json-bool (not (equal st "ml"))))))
+
+  ;; Inspector panel opened alongside editor tab (DB console, Warehouse, ML; "" keeps the current panel).
+  (def- tab-insp ((tab str)) -> str
+    (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t "")))
+
+  ;; Stack tab click: {tab, insp} to open (the web stack keeps backend.aln when it is the current tab).
+  (def app-stack-open ((stack str) (cur str)) -> (map str any)
+    (let ((tab (cond ((equal stack "db") "aql") ((equal stack "warehouse") "wh") ((equal stack "ml") "ml")
+                     ((equal cur "backend") "backend") (t "ui"))))
+      (put (sk/ok1 "tab" tab) "insp" (tab-insp tab))))
 
   ;; Build score lookup map post-id-str -> score_pm from ML scores vector.
   (def- scores-to-map ((scores (vec any)) (i i64) (m (map str any))) -> (map str any)
@@ -362,7 +381,7 @@
        (put (sk/ok1 "tab" "ml") "insp" "ml"))
       ((equal action "set_ml_rank")
        (sk/ok1 "mode" (j/jget-str args "mode" "off")))
-      (t (put (map) "ok" (j/json-true)))))
+      (t (sk/ok-map))))
 
   ;; Build minimal share snapshot (canonical .aln code, omitting the active file when identical to default; syn only for Alien-H).
   (def app-share-diff ((tab str) (ws str) (cur-val str) (def-val str) (syn str)) -> (map str any)
@@ -441,7 +460,7 @@
 
   ;; Build an AlienQL result table (+ export-only rendered SQL details) or error line as DOM view-tree nodes.
   (def app-table-tree ((parsed (map str any))) -> (map str any)
-    (put (put (map) "ok" (j/json-true))
+    (sk/ok1
          "kids" (if (j/jget-bool parsed "ok" nil)
                   (table-ok-trees parsed)
                   (vec (vt/tnode "div" "" (cat "AlienQL error: " (j/jget-str parsed "error" "undefined")) (vec))))))
@@ -536,12 +555,12 @@
       (framed (cat "Share link generated (" (str hash-len) " chars) in framed read-only mode"))
       (t (cat "Share link ready (" (str hash-len) " chars) in URL fragment"))))
 
-  ;; Compute target inspector panel and editor syntax ("al" or "") for a restored share link.
+  ;; Restored share link plan: string tab sources to adopt, target tab / inspector / workspace, and syntax ("al" or "").
   (def app-share-restore-plan ((shared (map str any))) -> (map str any)
-    (let* ((tab (j/jget-str shared "tab" ""))
-           (ws (j/jget-str shared "ws" ""))
-           (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
-      (put (put (put (sk/ok1 "tab" tab) "ws" ws) "insp" insp) "syn" (j/jget-str shared "syn" ""))))
+    (let ((tab (j/jget-str shared "tab" "")))
+      (put (put (put (put (sk/ok1 "tab" tab) "ws" (j/jget-str shared "ws" "")) "insp" (tab-insp tab))
+                "syn" (j/jget-str shared "syn" ""))
+           "files" (vfs-files-lp shared (vfs-tabs) nil (map)))))
 
   ;; Return tab execution metadata (framed-RO block, canonical VFS path, file label, busy message, inspector).
   (def app-tab-meta ((tab str) (framed-ro bool)) -> (map str any)
@@ -553,10 +572,9 @@
                    ((equal tab "aql") "Running OLTP AlienQL (AQL) on AlienDB Wasm...")
                    ((equal tab "wh") "Running Wave 7 AlienQL on AlienDW Worker (5 s watchdog)...")
                    ((equal tab "ml") "Checking model.aln configuration...")
-                   (t "Compiling alienpic.aln in Wasm...")))
-           (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
+                   (t "Compiling alienpic.aln in Wasm..."))))
       (put (put (put (put (sk/ok1 "roBlocked" (j/json-bool ro-blk))
-                "vfsPath" vfs) "label" lbl) "busy" busy) "insp" insp)))
+                "vfsPath" vfs) "label" lbl) "busy" busy) "insp" (tab-insp tab))))
 
   ;; Format UI hot-reload rollback/fallback status messages safely.
   (def app-ui-reload-err ((kind str) (rc i64) (failed-turn i64) (ms f64) (ambc-len i64) (shash str)) -> (map str any)
@@ -581,7 +599,7 @@
   (def app-confirm-card ((summary str) (args str)) -> (map str any)
     (let ((ok-btn (put (vt/tnode "button" "pg-btn pg-btn-sm pg-btn-primary" "Confirm" (vec)) "ref" "okBtn"))
           (cancel-btn (put (vt/tnode "button" "pg-btn pg-btn-sm" "Cancel" (vec)) "ref" "cancelBtn")))
-      (put (put (map) "ok" (j/json-true))
+      (sk/ok1
            "tree" (vt/tnode "div" "pg-ai-confirm" nil
                             (vec (vt/tnode "span" "" (cat "Confirm mutating tool: " summary " (" args ")") (vec))
                                  (vt/tnode "div" "pg-ai-confirm-btns" nil (vec ok-btn cancel-btn)))))))
@@ -616,7 +634,7 @@
           (insp (vec (vec "net" "Network") (vec "db" "AlienDB") (vec "ssr" "SSR") (vec "wh" "Warehouse") (vec "ml" "ML Metrics")
                      (vec "ai" "AlienAI"))))
       (static-ui-more
-       (put (put (put (put (put (put (put (put (map) "ok" (j/json-true))
+       (put (put (put (put (put (put (sk/ok1
                                               "presetOpts" (opts-lp presets 0 (vec-make (len presets) nil)))
                                          "rankOpts" (opts-lp ranks 0 (vec-make (len ranks) nil)))
                                     "dbBtns" (with-pill "console.aql" (btns-lp db "pg-btn pg-btn-sm" "" "db-preset" 0 (vec-make (len db) nil))))
@@ -627,15 +645,20 @@
                                    (put (vt/tnode "button" "pg-btn pg-btn-sm" "Eval Split" (vec)) "attrs" (put (map) "id" "pg-ml-eval-btn"))))
            "osBtns" (vec (os-skin-btn "ios" "iOS 26" t) (os-skin-btn "android" "Android 15" nil))))))
 
-  ;; Merge the editor file subtabs and Warehouse / ML pack action controls, then the host mount plan, into the Workbench trees.
+  ;; Merge the editor file subtabs, Warehouse / ML pack action controls, and the controls disabled in framed read-only
+  ;; previews, then the host mount plan, into the Workbench trees.
   (def- static-ui-more ((m (map str any))) -> (map str any)
     (static-mounts
-     (put (put (put m "webTabs" (btns-lp (vec (vec "ui" "alienpic.aln") (vec "backend" "backend.aln")) "pg-subtab" "pg-subtab-active" "tab" 0
-                                        (vec-make 2 nil)))
-              "whActions" (vec (id-btn "pg-wh-dl50k-btn" "pg-btn pg-btn-sm pg-btn-primary" "Download 50K Pack (692 KiB)")
-                               (file-import "Import .alndw" "pg-wh-import-input" ".alndw")
-                               (id-btn "pg-wh-reset-btn" "pg-btn pg-btn-sm" "Reset Deltas")))
-          "mlActions" (vec (id-btn "pg-ml-export-btn" "pg-btn pg-btn-sm" "Export .alnm") (file-import "Import .alnm" "pg-ml-import-input" ".alnm")))))
+     (put (put (put (put m "webTabs" (btns-lp (vec (vec "ui" "alienpic.aln") (vec "backend" "backend.aln")) "pg-subtab"
+                                             "pg-subtab-active" "tab" 0 (vec-make 2 nil)))
+                   "whActions" (vec (id-btn "pg-wh-dl50k-btn" "pg-btn pg-btn-sm pg-btn-primary"
+                                            "Download 50K Pack (692 KiB)")
+                                    (file-import "Import .alndw" "pg-wh-import-input" ".alndw")
+                                    (id-btn "pg-wh-reset-btn" "pg-btn pg-btn-sm" "Reset Deltas")))
+               "mlActions" (vec (id-btn "pg-ml-export-btn" "pg-btn pg-btn-sm" "Export .alnm")
+                                (file-import "Import .alnm" "pg-ml-import-input" ".alnm")))
+          "framedOff" (vec "pg-preset" "pg-revert-tab-btn" "pg-reset-db-btn" "pg-wh-dl50k-btn" "pg-wh-import-input"
+                           "pg-wh-reset-btn" "pg-ml-train-btn" "pg-ml-import-input" "pg-auto-reload"))))
 
   ;; One mount: append (or prepend) the view trees under key k of m into DOM host id, wiring button clicks to JS act.
   (def- mount ((m (map str any)) (host str) (at str) (act str) (k str)) -> (map str any)
