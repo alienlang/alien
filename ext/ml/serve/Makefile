@@ -66,7 +66,8 @@ NVCC_FLAGS := -O3 -std=c++17 -Xcompiler -fPIC \
 
 AS_PTX_SRCS := as_ptx_common.aln as_ptx_setup.aln as_ptx_signals.aln as_ptx_norms.aln \
                as_ptx_gemv.aln as_ptx_awq.aln as_ptx_attn.aln as_ptx_sample_fsm.aln \
-               as_ptx_tp.aln as_ptx_hopper.aln as_ptx_all.aln
+               as_ptx_tp.aln as_ptx_hopper.aln as_ptx_fq4.aln as_ptx_nvfp4.aln \
+               as_ptx_hybrid_gqa.aln as_ptx_all.aln
 AS_ENG_SRCS := as_cuda_ffi.aln as_quar.aln as_st.aln as_ckpt.aln as_fsm_json.aln as_fsm_nfa.aln as_fsm_dfa.aln as_fsm_host.aln \
                as_launch.aln as_launch_diag.aln as_engine_mem.aln as_engine_step.aln as_host_engine.aln
 AS_LIB_DEPS := $(ALIEN_LIB)/sjson.aln $(ALIEN_LIB)/json_scan.aln \
@@ -90,7 +91,7 @@ pure-lib: $(BUILD_DIR)/libalien_serve_pure.a $(BUILD_DIR)/libalien_serve_pure.so
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-# Statically verifies all 76 Pure-Alien PTX kernels (sm_80 + sm_90a + Hopper WGMMA/TMA)
+# Statically verifies all 92 Pure-Alien PTX kernels (sm_80 + sm_90a + Hopper WGMMA/TMA)
 # and runs ptxas -O3 --verbose zero-spill/zero-warning gate when ptxas is present.
 ptx-check: $(ALIEN_RUN_DEP) $(AS_PTX_SRCS) $(AS_LIB_DEPS) emit_serve_ptx.aln
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_serve_ptx.aln --verify-all

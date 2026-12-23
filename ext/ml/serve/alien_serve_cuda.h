@@ -158,7 +158,7 @@ AsEngine* as_engine_create(
     const char* model_dir,
     float       gpu_mem_util,     /* e.g. 0.90 */
     int32_t     max_kv_blocks,    /* 0 = auto from gpu_mem_util */
-    int32_t     enable_graphs,    /* 1 = decode CUDA graphs (legacy only; pure lib rejects != 0) */
+    int32_t     enable_graphs,    /* 1=CUDA graphs, 2=graphs+L2 window (pure-Alien) */
     AsModelInfo* out_info
 );
 void as_engine_destroy(AsEngine* eng);

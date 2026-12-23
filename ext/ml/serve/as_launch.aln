@@ -36,50 +36,52 @@
           (cu/eng-set-u64 eng (cu/ENG_MOD_HOP) th)
           0))))
 
-  ;; Launches step setup: k_apply_block_deltas, single-thread k_apply_fsm_binds, and k_[tp_]embed_tokens.
-  (def- launch-setup ((eng int) (ddesc int) (prev-samp int) (ntok i64) (ndel i64)
-                      (nfsm i64) (st int)) -> i64 !ffi
+  ;; Launches pre-graph host-dynamic setup: k_apply_block_deltas and single-thread k_apply_fsm_binds.
+  ;; Kept outside captured CUDA Graphs so per-step KV deltas and FSM bindings never force re-capture.
+  (def- launch-pre-graph-setup ((eng int) (ddesc int) (ndel i64) (nfsm i64) (st int)) -> i64 !ffi
     (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
-           (h (cu/info-i32 eng 8))
-           (v (cu/info-i32 eng 32))
            (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0)))
            (r0 (if (fx> ndel 0)
                  (progn
                    (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DBT)))
                    (cu/karg-u64 eng 1 ddesc)
                    (cu/klaunch eng mc "k_apply_block_deltas" (cdiv ndel 256) 1 1 256 1 1 0 st))
-                 0))
-           (r1 (if (and (fx= r0 0) (fx> nfsm 0) (not use-tp))
-                 (progn
-                   (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
-                   (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_ST)))
-                   (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFSM_TAB)))
-                   (cu/karg-u64 eng 3 ddesc)
-                   (cu/klaunch eng mc "k_apply_fsm_binds" 1 1 1 32 1 1 0 st))
-                 r0)))
-      (cond
-        ((not (fx= r1 0)) r1)
-        (use-tp
-         (progn
-           (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
-           (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
-           (cu/karg-u64 eng 2 ddesc)
-           (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DTP_META)))
-           (cu/karg-u64 eng 4 (cu/eng-u64 eng (cu/ENG_DTP_FLAGS)))
-           (cu/karg-u64 eng 5 prev-samp)
-           (cu/karg-u64 eng 6 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))
-           (cu/karg-i32 eng 7 h) (cu/karg-i32 eng 8 v)
-           (cu/karg-u64 eng 9 5000000000) (cu/karg-i32 eng 10 0) (cu/karg-i32 eng 11 ntok)
-           (cu/klaunch eng mc "k_tp_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st)))
-        (t
-         (progn
-           (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
-           (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
-           (cu/karg-u64 eng 2 ddesc)
-           (cu/karg-u64 eng 3 prev-samp)
-           (cu/karg-i32 eng 4 h) (cu/karg-i32 eng 5 v)
-           (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 ntok)
-           (cu/klaunch eng mc "k_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st))))))
+                 0)))
+      (if (and (fx= r0 0) (fx> nfsm 0) (not use-tp))
+        (progn
+          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
+          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_ST)))
+          (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFSM_TAB)))
+          (cu/karg-u64 eng 3 ddesc)
+          (cu/klaunch eng mc "k_apply_fsm_binds" 1 1 1 32 1 1 0 st))
+        r0)))
+
+  ;; Launches token embedding lookup (k_embed_tokens or k_tp_embed_tokens); safe inside CUDA Graph capture.
+  (def- launch-embed ((eng int) (ddesc int) (prev-samp int) (ntok i64) (st int)) -> i64 !ffi
+    (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
+           (h (cu/info-i32 eng 8))
+           (v (cu/info-i32 eng 32))
+           (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))))
+      (if use-tp
+        (progn
+          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
+          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
+          (cu/karg-u64 eng 2 ddesc)
+          (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DTP_META)))
+          (cu/karg-u64 eng 4 (cu/eng-u64 eng (cu/ENG_DTP_FLAGS)))
+          (cu/karg-u64 eng 5 prev-samp)
+          (cu/karg-u64 eng 6 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))
+          (cu/karg-i32 eng 7 h) (cu/karg-i32 eng 8 v)
+          (cu/karg-u64 eng 9 5000000000) (cu/karg-i32 eng 10 0) (cu/karg-i32 eng 11 ntok)
+          (cu/klaunch eng mc "k_tp_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st))
+        (progn
+          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
+          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
+          (cu/karg-u64 eng 2 ddesc)
+          (cu/karg-u64 eng 3 prev-samp)
+          (cu/karg-i32 eng 4 h) (cu/karg-i32 eng 5 v)
+          (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 ntok)
+          (cu/klaunch eng mc "k_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st)))))
 
   ;; Launches k_bf16_to_f16_vec converting src[m * k] BF16 -> ENG_DXF16 FP16 before FP16 AWQ kernels.
   (def- launch-bf16-to-f16 ((eng int) (src int) (n-elem i64) (st int)) -> i64 !ffi
@@ -439,10 +441,184 @@
           (cu/karg-i32 eng 4 v)
           (cu/klaunch eng mc "k_spec_verify_accept" 1 1 1 256 1 1 0 st)))))
 
+  ;; Packs the injective 38-bit CUDA Graph shape signature for a pure-decode step (always non-zero since ntok >= 1).
+  ;; Keyed on the exact cascade dispatch predicate casc = (want-cascade? ndec pure) rather than raw is_pure_decode bits.
+  (def- graph-step-key ((slot i64) (casc i64) (fsm-act i64) (speck i64) (ntok i64) (ndec i64) (nlog i64)) -> i64
+    (fxor (fxand slot 1)
+      (fxor (fxshl (fxand casc 1) 1)
+        (fxor (fxshl (if (fx= fsm-act 0) 0 1) 2)
+          (fxor (fxshl (fxand speck 15) 3)
+            (fxor (fxshl (fxand ntok 8191) 7)
+              (fxor (fxshl (fxand ndec 511) 20)
+                (fxshl (fxand nlog 511) 29))))))))
+
+  ;; Advances and returns the monotonic per-engine LRU clock for CUDA Graph cache entries.
+  (def- graph-tick! ((eng int)) -> i64 !ffi
+    (let ((t-next (fx+ (ffi-read-i64-fx eng (cu/ENG_GRAPH_CLOCK)) 1)))
+      (ffi-write-i64 eng (cu/ENG_GRAPH_CLOCK) t-next)
+      t-next))
+
+  ;; True iff key is present in the 16-entry u64 key ring at base [i..cap).
+  (def- graph-key-in? ((eng int) (base i64) (key i64) (i i64) (cap i64)) -> bool !ffi
+    (cond
+      ((fx>= i cap) nil)
+      ((= (cu/eng-u64 eng (fx+ base (fx* i 8))) key) t)
+      (t (graph-key-in? eng base key (fx+ i 1) cap))))
+
+  ;; Records key in the ENG_GRAPH_CAP-entry u64 key ring at base (cursor at next-off) if not already present.
+  (def- graph-key-add! ((eng int) (base i64) (next-off i64) (key i64)) -> i64 !ffi
+    (let ((cap (cu/ENG_GRAPH_CAP)))
+      (if (graph-key-in? eng base key 0 cap) 0
+        (let* ((raw (cu/eng-i32 eng next-off))
+               (idx (if (or (fx< raw 0) (fx>= raw cap)) 0 raw))
+               (nxt (if (fx>= (fx+ idx 1) cap) 0 (fx+ idx 1))))
+          (cu/eng-set-u64 eng (fx+ base (fx* idx 8)) key)
+          (cu/eng-set-i32 eng next-off nxt)
+          0))))
+
+  ;; Scans the fixed-size LRU CUDA Graph cache (ENG_GRAPH_CAP x 24 B) for key; bumps LRU tick on hit, else returns 0.
+  (def- graph-cache-find ((eng int) (key i64) (i i64) (cap i64)) -> int !ffi
+    (if (fx>= i cap) 0
+      (let ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24))))
+        (if (and (= (cu/eng-u64 eng off) key) (not (= (cu/eng-u64 eng (fx+ off 8)) 0)))
+          (progn
+            (cu/eng-set-u64 eng (fx+ off 16) (graph-tick! eng))
+            (cu/eng-u64 eng (fx+ off 8)))
+          (graph-cache-find eng key (fx+ i 1) cap)))))
+
+  ;; Removes key from ENG_GRAPH_CACHE and destroys its CUgraphExec through process quarantine (used on launch failure).
+  (def- graph-cache-evict-key! ((eng int) (key i64) (i i64) (cap i64)) -> i64 !ffi
+    (if (fx>= i cap) 0
+      (let ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24))))
+        (if (= (cu/eng-u64 eng off) key)
+          (let ((ge (cu/eng-u64 eng (fx+ off 8)))
+                (scr (+ eng (cu/ENG_SCR)))
+                (dev (cu/eng-i32 eng (cu/ENG_DEV_ID))))
+            (cu/eng-set-u64 eng off 0)
+            (cu/eng-set-u64 eng (fx+ off 8) 0)
+            (cu/eng-set-u64 eng (fx+ off 16) 0)
+            (quar/graph-exec-del! scr dev ge))
+          (graph-cache-evict-key! eng key (fx+ i 1) cap)))))
+
+  ;; Finds an empty slot in the CUDA Graph cache [i..cap), or -1 if full.
+  (def- graph-cache-empty ((eng int) (i i64) (cap i64)) -> i64 !ffi
+    (cond
+      ((fx>= i cap) -1)
+      ((= (cu/eng-u64 eng (fx+ (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24)) 8)) 0) i)
+      (t (graph-cache-empty eng (fx+ i 1) cap))))
+
+  ;; Returns the index of the least-recently-used slot in ENG_GRAPH_CACHE[0..cap).
+  (def- graph-cache-lru ((eng int) (i i64) (cap i64) (best-i i64) (best-t i64)) -> i64 !ffi
+    (if (fx>= i cap) best-i
+      (let* ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24)))
+             (ts (ffi-read-i64-fx eng (fx+ off 16))))
+        (if (fx< ts best-t)
+          (graph-cache-lru eng (fx+ i 1) cap i ts)
+          (graph-cache-lru eng (fx+ i 1) cap best-i best-t)))))
+
+  ;; Stores (key, exec) in the LRU CUDA Graph cache; evicts the LRU victim directly without blocking cuStreamSynchronize
+  ;; (cuGraphExecDestroy is asynchronously safe on in-flight graphs per CUDA Driver API spec).
+  ;; Failed CUgraphExec destroys are routed to process quarantine rather than dropped.
+  (def- graph-cache-put! ((eng int) (key i64) (exec int)) -> i64 !ffi
+    (let* ((cap (cu/ENG_GRAPH_CAP))
+           (empty (graph-cache-empty eng 0 cap))
+           (tk (graph-tick! eng)))
+      (if (fx>= empty 0)
+        (let ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* empty 24))))
+          (cu/eng-set-u64 eng off key)
+          (cu/eng-set-u64 eng (fx+ off 8) exec)
+          (ffi-write-i64 eng (fx+ off 16) tk)
+          0)
+        (let* ((t0 (ffi-read-i64-fx eng (fx+ (cu/ENG_GRAPH_CACHE) 16)))
+               (vic (graph-cache-lru eng 1 cap 0 t0))
+               (off (fx+ (cu/ENG_GRAPH_CACHE) (fx* vic 24)))
+               (old (cu/eng-u64 eng (fx+ off 8)))
+               (scr (+ eng (cu/ENG_SCR)))
+               (dev (cu/eng-i32 eng (cu/ENG_DEV_ID))))
+          (quar/graph-exec-del! scr dev old)
+          (cu/eng-set-u64 eng off key)
+          (cu/eng-set-u64 eng (fx+ off 8) exec)
+          (ffi-write-i64 eng (fx+ off 16) tk)
+          0))))
+
+  ;; Launches the capturable forward-pass compute body (embed -> prefix detect -> all layers -> LM-head/sample).
+  (def- launch-step-body ((eng int) (ddesc int) (psamp int) (dsamp int) (dspec int) (dlog int)
+                          (ntok i64) (ndec i64) (npref i64) (nlog i64) (pure i64)
+                          (fsm-act i64) (speck i64) (max-q i64) (nl i64) (st int)) -> i64 !ffi
+    (let* ((r1 (launch-embed eng ddesc psamp ntok st))
+           (r1b (if (and (fx= r1 0) (fx> ntok 0)) (launch-prefix-detect eng ddesc ndec pure st) r1))
+           (r2 (if (and (fx= r1b 0) (fx> ntok 0))
+                 (launch-layers-loop eng 0 nl max-q ddesc ntok ndec npref pure st)
+                 r1b)))
+      (if (or (not (fx= r2 0)) (fx<= nlog 0)) r2
+        (launch-head eng ddesc dsamp dspec dlog nlog fsm-act speck st))))
+
+  ;; Executes the capturable pure-decode body via cached CUDA Graph replay:
+  ;;   1) Bad-key blocklist hits run raw immediately without retrying capture.
+  ;;   2) Cache hits update LRU tick and launch CUgraphExec (falling back to raw + blocklist on launch error).
+  ;;   3) First occurrence of a shape runs raw once as a warmup pass before capture is attempted.
+  ;;   4) Second occurrence captures, instantiates, caches (LRU), and launches; any capture/instantiate failure
+  ;;      quarantines failed handle destroys, blocklists the key, and falls back cleanly to raw eager execution.
+  (def- launch-step-graphed ((eng int) (slot i64) (ddesc int) (psamp int) (dsamp int) (dspec int) (dlog int)
+                             (ntok i64) (ndec i64) (nlog i64) (pure i64)
+                             (fsm-act i64) (speck i64) (nl i64) (st int)) -> i64 !ffi
+    (let* ((cap (cu/ENG_GRAPH_CAP))
+           (casc (if (want-cascade? ndec pure) 1 0))
+           (key (graph-step-key slot casc fsm-act speck ntok ndec nlog))
+           (scr (+ eng (cu/ENG_SCR)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID))))
+      (if (graph-key-in? eng (cu/ENG_GRAPH_BAD) key 0 cap)
+        (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st)
+        (let ((hit (graph-cache-find eng key 0 cap)))
+          (cond
+            ((not (= hit 0))
+             (let ((rc (cu/cu-graph-launch hit st)))
+               (if (fx= rc 0)
+                 (progn (cu/eng-set-i32 eng (cu/ENG_LAST_GRAPH) 1) 0)
+                 (progn
+                   (graph-cache-evict-key! eng key 0 cap)
+                   (graph-key-add! eng (cu/ENG_GRAPH_BAD) (cu/ENG_GRAPH_BAD_NEXT) key)
+                   (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st)))))
+            ((not (graph-key-in? eng (cu/ENG_GRAPH_WARM) key 0 cap))
+             (progn
+               (graph-key-add! eng (cu/ENG_GRAPH_WARM) (cu/ENG_GRAPH_WARM_NEXT) key)
+               (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st)))
+            (t
+             (let ((bc (cu/cu-stream-begin-capture st (cu/CU_STREAM_CAPTURE_MODE_THREAD_LOCAL))))
+               (if (not (fx= bc 0))
+                 (progn
+                   (graph-key-add! eng (cu/ENG_GRAPH_BAD) (cu/ENG_GRAPH_BAD_NEXT) key)
+                   (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st))
+                 (let* ((br (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st))
+                        (er (cu/cu-stream-end-capture st scr))
+                        (gr (cdr er)))
+                   (if (or (not (fx= br 0)) (not (fx= (car er) 0)) (= gr 0))
+                     (progn
+                       (quar/graph-del! scr dev gr)
+                       (graph-key-add! eng (cu/ENG_GRAPH_BAD) (cu/ENG_GRAPH_BAD_NEXT) key)
+                       (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st))
+                     (let ((ir (cu/cu-graph-instantiate scr gr 0)))
+                       (quar/graph-del! scr dev gr)
+                       (if (or (not (fx= (car ir) 0)) (= (cdr ir) 0))
+                         (progn
+                           (graph-key-add! eng (cu/ENG_GRAPH_BAD) (cu/ENG_GRAPH_BAD_NEXT) key)
+                           (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st))
+                         (let ((ge (cdr ir)))
+                           (graph-cache-put! eng key ge)
+                           (let ((lr (cu/cu-graph-launch ge st)))
+                             (if (fx= lr 0)
+                               (progn (cu/eng-set-i32 eng (cu/ENG_LAST_GRAPH) 1) 0)
+                               (progn
+                                 (graph-cache-evict-key! eng key 0 cap)
+                                 (graph-key-add! eng (cu/ENG_GRAPH_BAD) (cu/ENG_GRAPH_BAD_NEXT) key)
+                                 (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec 0 nlog pure fsm-act speck 1 nl st)))))))))))))))))
+
   ;; Dispatches the full num_hidden_layers forward pass for pipeline slot (0 or 1). Per-step work is hoisted out of the layer
   ;; loop: the max prefill length is scanned ONCE (O(P), not O(L*P)) and the shared-prefix detection is launched ONCE after
-  ;; the descriptor / block-table setup (O(D*B), not O(L*D*B)).
+  ;; the descriptor / block-table setup (O(D*B), not O(L*D*B)). When enable_graphs != 0 and the step is pure decode,
+  ;; the compute body runs via cached CUDA Graph capture/replay (ENG_LAST_GRAPH = 1).
   (def as-launch-step-kernels ((eng int) (slot i64)) -> i64 !ffi
+    (cu/eng-set-i32 eng (cu/ENG_LAST_GRAPH) 0)
     (let* ((st (cu/eng-u64 eng (cu/ENG_STREAM)))
            (hdesc (cu/eng-u64 eng (if (fx= slot 0) (cu/ENG_HDESC0) (cu/ENG_HDESC1))))
            (ddesc (cu/eng-u64 eng (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
@@ -461,14 +637,16 @@
            (speck (ffi-read-i32 hdesc 40))
            (nl (cu/info-i32 eng 16))
            (r0 (cu/cu-htod-async ddesc hdesc (cu/AS_STEP_DESC_BYTES) st))
-           (r1 (if (fx= r0 0) (launch-setup eng ddesc psamp ntok ndel nfsm st) r0))
-           (max-q (if (fx> npref 0) (max-prefill-q hdesc 0 npref 1) 1))
-           (r1b (if (and (fx= r1 0) (fx> ntok 0)) (launch-prefix-detect eng ddesc ndec pure st) r1))
-           (r2 (if (and (fx= r1b 0) (fx> ntok 0))
-                 (launch-layers-loop eng 0 nl max-q ddesc ntok ndec npref pure st)
-                 r1b)))
-      (if (or (not (fx= r2 0)) (fx<= nlog 0)) r2
-        (launch-head eng ddesc dsamp dspec dlog nlog fsm-act speck st))))
+           (r1 (if (fx= r0 0) (launch-pre-graph-setup eng ddesc ndel nfsm st) r0))
+           (use-graph (and (not (fx= (cu/eng-i32 eng (cu/ENG_EN_GRAPHS)) 0))
+                           (not (fx= pure 0)) (fx= npref 0) (fx> ntok 0) (fx> ndec 0))))
+      (cond
+        ((not (fx= r1 0)) r1)
+        (use-graph
+         (launch-step-graphed eng slot ddesc psamp dsamp dspec dlog ntok ndec nlog pure fsm-act speck nl st))
+        (t
+         (let ((max-q (if (fx> npref 0) (max-prefill-q hdesc 0 npref 1) 1)))
+           (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec npref nlog pure fsm-act speck max-q nl st))))))
 
   ;; Drains the engine stream. A failed drain means kernels or DMA may still be running: the engine is poisoned and
   ;; the caller MUST leak (quarantine) every buffer it handed to the stream. Returns 0, or -24 when poisoned.

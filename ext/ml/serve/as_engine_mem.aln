@@ -7,7 +7,7 @@
   (import as_ckpt :as ckpt)
   (import as_quar :as quar)
   (import as_fsm_host :as fsmh)
-  (export eng-alloc-host! eng-alloc-scratch! eng-alloc-kv! eng-destroy! eng-destroy-keep-ctx! KV_HEADROOM_BYTES)
+  (export eng-alloc-host! eng-alloc-scratch! eng-alloc-kv! eng-init-l2-persist! eng-destroy! eng-destroy-keep-ctx! KV_HEADROOM_BYTES)
 
   ;; Fixed driver/runtime headroom (512 MiB) kept free in addition to the (1 - gpu_mem_util) reserve.
   (def KV_HEADROOM_BYTES () -> i64 536870912)
@@ -187,6 +187,59 @@
                   (assign-layer-kv! eng 0 nl (cu/eng-u64 eng (cu/ENG_DKV)) (fx* (fx* n nkv) 8192))
                   n))))))))
 
+  ;; Configures opt-in persisting L2 cache limit (refcounted per device) and stream L2 access policy window on the
+  ;; paged KV pool ONLY when enable_graphs == 2 and the device exposes both MAX_PERSISTING_L2_CACHE_SIZE (108) and
+  ;; MAX_ACCESS_POLICY_WINDOW_SIZE (109). Computes exact hitRatio = min(1.0, set_aside / window_bytes) and rolls back
+  ;; the previous L2 limit if cuStreamSetAttribute fails.
+  (def eng-init-l2-persist! ((eng int)) -> i64 !ffi
+    (if (not (fx= (cu/eng-i32 eng (cu/ENG_EN_GRAPHS)) 2))
+      0
+      (let* ((scr (+ eng (cu/ENG_SCR)))
+             (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+             (st (cu/eng-u64 eng (cu/ENG_STREAM)))
+             (kv-ptr (cu/eng-u64 eng (cu/ENG_DKV)))
+             (kv-sz (cu/eng-sized eng (cu/ENG_DKV)))
+             (ar-p (cu/cu-dev-attr scr (cu/CU_DEV_ATTR_MAX_PERSISTING_L2_CACHE_SIZE) dev))
+             (max-p (if (fx= (car ar-p) 0) (cdr ar-p) 0))
+             (ar-w (cu/cu-dev-attr scr (cu/CU_DEV_ATTR_MAX_ACCESS_POLICY_WINDOW_SIZE) dev))
+             (max-w (if (fx= (car ar-w) 0) (cdr ar-w) 0)))
+        (if (or (fx<= max-p 0) (fx<= max-w 0) (= st 0) (= kv-ptr 0) (fx<= kv-sz 0))
+          0
+          (let* ((win-sz (if (fx< kv-sz max-w) kv-sz max-w))
+                 (req-p (if (fx< win-sz max-p) win-sz max-p))
+                 (lr (quar/l2-acquire! scr dev req-p)))
+            (if (not (fx= (car lr) 0))
+              0
+              (let* ((eff-p (cdr lr))
+                     (hr (if (>= eff-p win-sz) 1.0 (f64/ (f64 eff-p) (f64 win-sz))))
+                     (wr (cu/cu-stream-set-l2-window st scr kv-ptr win-sz hr
+                           (cu/CU_ACCESS_PROPERTY_PERSISTING) (cu/CU_ACCESS_PROPERTY_NORMAL))))
+                (if (not (fx= wr 0))
+                  (progn (quar/l2-rollback! dev) 0)
+                  (progn (cu/eng-set-u64 eng (cu/ENG_L2_PERSIST_BYTES) win-sz) 0)))))))))
+
+  ;; Destroys all cached CUgraphExec handles in ENG_GRAPH_CACHE[i..cap) via process quarantine after a confirmed drain.
+  (def- free-graphs-loop! ((eng int) (scr int) (dev i64) (i i64) (cap i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i cap) acc
+      (let* ((off (fx+ (cu/ENG_GRAPH_CACHE) (fx* i 24)))
+             (ge (cu/eng-u64 eng (fx+ off 8)))
+             (q (if (= ge 0) 0 (quar/graph-exec-del! scr dev ge))))
+        (cu/eng-set-u64 eng off 0)
+        (cu/eng-set-u64 eng (fx+ off 8) 0)
+        (cu/eng-set-u64 eng (fx+ off 16) 0)
+        (free-graphs-loop! eng scr dev (fx+ i 1) cap (fx+ acc q)))))
+
+  ;; Resets the stream L2 access policy window and releases this engine's per-device persisting L2 limit refcount.
+  ;; Safe to call on both clean and poisoned teardown whenever the primary context is current.
+  (def- reset-l2-persist! ((eng int) (scr int) (dev i64)) -> i64 !ffi
+    (let ((l2b (cu/eng-u64 eng (cu/ENG_L2_PERSIST_BYTES))))
+      (if (= l2b 0) 0
+        (progn
+          (cu/cu-stream-reset-l2-window (cu/eng-u64 eng (cu/ENG_STREAM)) scr)
+          (quar/l2-release! dev)
+          (cu/eng-set-u64 eng (cu/ENG_L2_PERSIST_BYTES) 0)
+          0))))
+
   ;; Frees the device scratch/control buffers (and the paged KV pool) that remain after weights/FSM are freed.
   (def- dev-buf-offsets () -> (list i64)
     (list (cu/ENG_DDESC0) (cu/ENG_DDESC1) (cu/ENG_DSAMP0) (cu/ENG_DSAMP1) (cu/ENG_DSPEC0) (cu/ENG_DSPEC1)
@@ -268,10 +321,15 @@
            (dev-id (cu/eng-i32 eng (cu/ENG_DEV_ID)))
            (sr (if (= st 0) 0 (cu/cu-stream-sync st))))
       (if (or (not (fx= sr 0)) (cu/quarantined? eng))
-        (progn (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil) (cu/eng-poison! eng -24))
+        (progn
+          (if ctx-cur (reset-l2-persist! eng scr dev-id) nil)
+          (if (and restore ctx-cur) (cu/cu-ctx-set prev) nil)
+          (cu/eng-poison! eng -24))
         (progn
           (if ctx-cur (quar/drain! scr dev-id) nil)
-          (let* ((q-fsm (fsmh/as-free-all-fsm eng))
+          (if ctx-cur (reset-l2-persist! eng scr dev-id) nil)
+          (let* ((q-gr (if ctx-cur (free-graphs-loop! eng scr dev-id 0 (cu/ENG_GRAPH_CAP) 0) 0))
+                 (q-fsm (fsmh/as-free-all-fsm eng))
                  (q-w (ckpt/as-free-layer-weights eng))
                  (q-p (fx+ (free-parked! eng scr dev-id 0 0) (free-handles! eng scr dev-id)))
                  (q-dev (free-dev-bufs! eng)))
@@ -286,7 +344,7 @@
               (cu/c-free eng)
               (cond
                 ((not (fx= rr 0)) -23)
-                ((fx> (fx+ (fx+ q-fsm q-p) (fx+ q-w q-dev)) 0) -25)
+                ((fx> (fx+ (fx+ q-gr q-fsm) (fx+ q-p (fx+ q-w q-dev))) 0) -25)
                 (t 0))))))))
 
   ;; Drains + frees eng, restores the caller's context of the ctx-enter guard result g = (rc . prev), THEN releases the

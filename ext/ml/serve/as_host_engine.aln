@@ -6,10 +6,11 @@
 ;;; restores the caller's context on every driver-calling export, 64B-aligned posix_memalign AsEngine,
 ;;; guard-page safe validation, real diagnostic exports, and a real tokenizer-aware JSON Schema AlienFSM compiler.
 ;;; FAIL-CLOSED SCOPE of libalien_serve_pure.so (the C ABI header is unchanged and stays non-growing): creation with
-;;; enable_graphs != 0 or tp_size != 1 returns NULL (as_engine_create / as_engine_create_ex) or 0 (as_ffi_create /
-;;; as_ffi_create_tp) BEFORE any device or context resource is touched, until live A100/H100 CUDA-graph capture and
-;;; multi-rank P2P TP certification land. Every step runs on raw stream launches, so as_engine_last_step_used_graph
-;;; is always 0 for an engine that exists. The legacy .cu engine keeps serving graph / TP users until cutover.
+;;; tp_size != 1 returns NULL (as_engine_create / as_engine_create_ex) or 0 (as_ffi_create / as_ffi_create_tp) BEFORE
+;;; any device or context resource is touched, until multi-rank P2P TP certification lands. When enable_graphs != 0,
+;;; pure-decode steps run through cached CUDA Graph capture/replay (cuStreamBeginCapture_v2 / cuStreamEndCapture /
+;;; cuGraphInstantiateWithFlags / cuGraphLaunch) with persisting L2 cache policy windows (CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+;;; + CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW), and as_engine_last_step_used_graph accurately reflects graph replay (1 vs 0).
 
 (module as_host_engine
   (import as_cuda_ffi :as cu)
@@ -60,7 +61,7 @@
                      req-tr))
            (mb-en (if (and (fx= tp-sz 2) (not (fx= mb-cfg 0))) 1 0)))
       (cu/eng-set-i32 eng (cu/ENG_USE_TP) (if (fx= tp-sz 2) 1 0))
-      (cu/eng-set-i32 eng (cu/ENG_EN_GRAPHS) (if (not (fx= en-graphs 0)) 1 0))
+      (cu/eng-set-i32 eng (cu/ENG_EN_GRAPHS) (if (fx= en-graphs 2) 2 (if (not (fx= en-graphs 0)) 1 0)))
       (ffi-write-i32 ti 0 (cu/AS_TP_INFO_BYTES))
       (ffi-write-i32 ti 4 (cu/AS_TP_ABI_VERSION))
       (ffi-write-i32 ti 8 tp-sz) (ffi-write-i32 ti 12 req-tr)
@@ -121,7 +122,7 @@
         ((not (fx= (ln/as-pin-all-modules eng (cu/eng-u64 eng (cu/ENG_STREAM))) 0)) -6)
         ((not (fx= (ckpt/as-load-weights eng mdir-s t0) 0)) -7)
         ((fx< (mem/eng-alloc-kv! eng mem-util max-kv-blks) 1) -8)
-        (t 0))))
+        (t (mem/eng-init-l2-persist! eng)))))
 
   ;; Publishes info/tp-info of a created, context-restored single-GPU engine; multi-rank self-test fields stay 0
   ;; (not run / not qualified) because tp_size > 1 fails closed.
@@ -156,14 +157,14 @@
         ((fx= (cu/cu-ctx-set (cdr pg)) 0) (progn (publish-engine! r out-info out-tp-info) r))
         (t (progn (mem/eng-destroy-keep-ctx! r) 0)))))
 
-  ;; Core creator: guard-page safe input checks, fails closed on enable_graphs != 0 and tp_size != 1 BEFORE touching any
-  ;; context, then builds the engine in its primary context and restores the caller's context before publishing.
+  ;; Core creator: guard-page safe input checks, fails closed on tp_size != 1 BEFORE touching any context,
+  ;; enables CUDA Graph capture/replay when en-graphs != 0, then builds the engine in its primary context and
+  ;; restores the caller's context before publishing.
   (def- create-core ((mdir int) (mem-util f64) (max-kv-blks int) (en-graphs int)
                      (tp-cfg int) (out-info int) (out-tp-info int)) -> int !ffi
     (cond
       ((or (= mdir 0) (not (f64= mem-util mem-util)) (not (f64< 0.0 mem-util))
            (f64< 1.0 mem-util) (< max-kv-blks 0) (> max-kv-blks 2147483647)) 0)
-      ((not (= en-graphs 0)) 0)
       ((and (not (= tp-cfg 0)) (not (fx= (cu/leaf-val-tp tp-cfg) 0))) 0)
       ((and (not (= tp-cfg 0)) (not (fx= (ffi-read-i32 tp-cfg 8) 1))) 0)
       ((not (valid-tp-info-hdr? out-tp-info)) 0)
@@ -187,7 +188,7 @@
   ;; Export 12: as_ffi_create(model_dir, mem_util_milli, max_kv_blocks, enable_graphs).
   (def- exp-ffi-create ((mdir int) (umilli int) (mkb int) (eng-g int)) -> int !ffi
     (if (or (<= umilli 0) (> umilli 1000) (< mkb 0) (> mkb 2147483647)) 0
-      (create-core mdir (f64/ (f64 umilli) 1000.0) mkb (if (= eng-g 0) 0 1) 0 0 0)))
+      (create-core mdir (f64/ (f64 umilli) 1000.0) mkb (cond ((= eng-g 2) 2) ((= eng-g 0) 0) (t 1)) 0 0 0)))
 
   ;; Export 2: as_engine_destroy(eng) -- drains, frees every allocation, restores the caller's context and only THEN
   ;; releases the primary context (a failed restore forfeits the release and reports -23). A cuMemFree that fails is
@@ -639,8 +640,8 @@
         (if (not (= om 0)) (ffi-write-i32 om 0 (cu/eng-i32 eng (cu/ENG_MAX_FUSED))) nil)
         0)))
 
-  ;; Export 43: as_engine_last_step_used_graph(eng) -- honest 0: enable_graphs != 0 fails closed at creation, so no
-  ;; engine of this library ever captures or replays a CUDA graph.
+  ;; Export 43: as_engine_last_step_used_graph(eng) -- returns 1 if the most recent launched step replayed a
+  ;; captured CUDA Graph, 0 for raw stream launches, or -1 for NULL eng.
   (def- exp-last-step-graph ((eng int)) -> i64 !ffi
     (if (= eng 0) -1 (cu/eng-i32 eng (cu/ENG_LAST_GRAPH))))
 
@@ -719,12 +720,11 @@
                    ((fx= (fx+ cm 1) n) -1)
                    (t (parse-devices-csv! s (fx+ cm 1) n cfg (fx+ cnt 1))))))))))))
 
-  ;; Export 46: as_ffi_create_tp -- strict 64->32 bounds validation + devices_csv parsing. tp_size must be 1 and
-  ;; enable_graphs must be 0 (multi-rank TP and CUDA-graph capture fail closed until live certification).
+  ;; Export 46: as_ffi_create_tp -- strict 64->32 bounds validation + devices_csv parsing. tp_size must be 1
+  ;; (multi-rank TP fails closed until live certification); enable_graphs != 0 enables CUDA Graph capture/replay.
   (def- exp-ffi-create-tp ((mdir int) (umilli int) (mkb int) (eng-g int)
                            (tp-sz int) (tr int) (mb int) (dcsv int)) -> int !ffi
     (if (or (= mdir 0) (< umilli 1) (> umilli 1000) (< mkb 0) (> mkb 2147483647)
-            (not (= eng-g 0))
             (not (= tp-sz 1))
             (< tr 0) (> tr 3) (< mb -1) (> mb 1))
       0
@@ -743,7 +743,7 @@
                 (ffi-write-i32 cfg 20 nd)
                 (ffi-write-i32 cfg 56 102400)
                 (ffi-write-i32 cfg 60 5000)
-                (let ((eng (create-core mdir (f64/ (f64 umilli) 1000.0) mkb eng-g cfg 0 0)))
+                (let ((eng (create-core mdir (f64/ (f64 umilli) 1000.0) mkb (cond ((= eng-g 2) 2) ((= eng-g 0) 0) (t 1)) cfg 0 0)))
                   (cu/c-free cfg)
                   eng))))))))
 
