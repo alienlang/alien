@@ -1,0 +1,1060 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln
+;;; Standalone Pure-Alien FFI runner for the Wave C6B mock-CUDA rt_lib selftest retirement suites:
+;;;   tests/ml/m21_rt_cuda_mock_cabi_test.aln  (session-id limit, TBE fast-path mutation boundary, st_cuda_mock M5 / H1 / CR12 /
+;;;                                             R167 / Sol / W31C / ZERO_ONCE pins, poisoned-session guards, CUDA ext ownership)
+;;;   tests/ml/m21_rt_cuda_w31d_cabi_test.aln  (st_w31d_cuda_ws_invariants Parts A .. P: capture scratch, stuck-capture teardown)
+;;; Builds the freestanding Alien-S rt_lib leaves and PTX overlays (every -D / -I flag the leaf builder reports is forwarded to
+;;; the shim compile, every object to the link), the context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln), and
+;;; generates ONE C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
+;;; ALIEN_ML_RT_FFI_WHITEBOX_ONLY): a sorted name -> value bridge table (struct offsets, field sizes, sizeofs, constants, global
+;;; addresses, hook function pointers), thin forwarders, a pointer-only scratch arena, and driver-mimic hooks that only record
+;;; raw observations or inject the faults a check arms. No oracle or verdict lives in C: every expected value and assertion is
+;;; in the Pure-Alien suites linked against that shim.
+;;; Environment: M21_CC / M21_CPPFLAGS / M21_CFLAGS / M21_LDFLAGS / M21_LDLIBS (compiler and flags; sanitizer runs pass their
+;;; -fsanitize flags through M21_CFLAGS and M21_LDFLAGS; the CUDA mock is built with the same compiler and sanitizer flags),
+;;; M21_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with --errors-for-leak-kinds=definite,indirect,possible), M21_TIMEOUT_SEC
+;;; (per-suite run timeout). A suite passes only on exit 0 plus its own [PASS] line. Every run generates suppression files
+;;; naming ONLY Alien's unjoined actor threads (rt_b_spawn / rt_w2p_actor_child_entry Valgrind actor-TLS suppressions and a
+;;; TSan `thread:rt_pal_spawn_thread` suppression merged into TSAN_OPTIONS), passed only to the suite that spawns actors.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+(import cuda_ctx_mock_fixture :as cm)
+
+;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
+(def- shim-head-src () -> str
+  (string-join
+    (list
+      "#if !defined(__APPLE__)"
+      "#define _POSIX_C_SOURCE 200809L"
+      "#endif"
+      "#define ALIEN_ML_RT_FFI_SELFTEST 1"
+      "#define ALIEN_ML_RT_FFI_WHITEBOX_ONLY 1"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic push"
+      "#pragma GCC diagnostic ignored \"-Wunused-function\""
+      "#pragma GCC diagnostic ignored \"-Wunused-variable\""
+      "#endif"
+      "#if defined(__GNUC__) && !defined(__clang__)"
+      "#pragma GCC diagnostic ignored \"-Wmaybe-uninitialized\""
+      "#endif"
+      "#include \"alien_ml_rt_lib.c\""
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic pop"
+      "#endif"
+      "typedef struct RtCublasLt RtCublasLt;"
+      "#include <dlfcn.h>"
+      "#include <sys/mman.h>"
+      "#include <sys/wait.h>"
+      "_Static_assert(sizeof(bool) == 1, \"bool must be 1 byte\");"
+      "_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(CUdeviceptr) == 8, \"LP64 pointer width required\");"
+      "_Static_assert(RT_FFI_OK == 0 && RT_FFI_E_POISONED == -10 && RT_FFI_E_UNSUPPORTED == -9, \"RT_FFI status ABI mismatch\");"
+      "_Static_assert(sizeof(RtDlPtrArg) == 24, \"RtDlPtrArg ABI mismatch\");"
+      "typedef struct { const char *n; uint64_t v; const void *p; } C6bK;"
+      "#define C6B_N(a) (sizeof(a) / sizeof((a)[0]))"
+      "#define KC(c) { #c, (uint64_t)(c), NULL }"
+      "#define KS(e) { \"sizeof(\" #e \")\", (uint64_t)sizeof(e), NULL }"
+      "#define KA(g) { \"&\" #g, 0u, (const void *)&(g) }"
+      "#define KF(f) { \"fn:\" #f, 0u, (const void *)(f) }"
+      "#define KO(T, f) { #T \".\" #f, (uint64_t)offsetof(T, f), NULL }, { #T \".\" #f \"#\", (uint64_t)sizeof(((T *)0)->f), NULL }"
+      "#define KOFF(T, f) { #T \".\" #f, (uint64_t)offsetof(T, f), NULL }"
+      "#define KG(g, f) { #g \".\" #f, (uint64_t)offsetof(__typeof__(g), f), NULL }, \\"
+      "                 { #g \".\" #f \"#\", (uint64_t)sizeof(((__typeof__(g) *)0)->f), NULL }")
+    "\n"))
+
+;; Shim hooks A: fork-child wait, module load / unload and memset counters, and the warm-up drain fault hooks (raw observations
+;; and fault injection only).
+(def- shim-hooks-a-src () -> str
+  (string-join
+    (list
+      "int32_t c6b_wait_child(int32_t pid) {"
+      "  int w = 0;"
+      "  while (waitpid((pid_t)pid, &w, 0) < 0) { if (errno != EINTR) return -1; }"
+      "  return WIFEXITED(w) ? (int32_t)WEXITSTATUS(w) : (WIFSIGNALED(w) ? 256 + (int32_t)WTERMSIG(w) : -2);"
+      "}"
+      "static CUresult (*g_c6b_mod_unload_orig)(CUmodule);"
+      "static int g_c6b_mod_unload_calls;"
+      "static CUresult c6b_track_mod_unload(CUmodule m) {"
+      "  g_c6b_mod_unload_calls++;"
+      "  return g_c6b_mod_unload_orig ? g_c6b_mod_unload_orig(m) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult (*g_c6b_mod_load_orig)(CUmodule *, const void *, unsigned int, CUjit_option *, void **);"
+      "static int g_c6b_mod_load_calls;"
+      "static CUresult c6b_count_mod_load(CUmodule *m, const void *img, unsigned int nopt, CUjit_option *opts, void **vals) {"
+      "  g_c6b_mod_load_calls++;"
+      "  return g_c6b_mod_load_orig ? g_c6b_mod_load_orig(m, img, nopt, opts, vals) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult (*g_c6b_memset_orig)(CUdeviceptr, unsigned char, size_t, CUstream);"
+      "static bool g_c6b_memset_fail;"
+      "static CUresult c6b_fail_memset(CUdeviceptr dst, unsigned char v, size_t n, CUstream s) {"
+      "  if (g_c6b_memset_fail) return (CUresult)999;"
+      "  return g_c6b_memset_orig(dst, v, n, s);"
+      "}"
+      "typedef CUresult (*C6bLaunchFn)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,"
+      "                                void **, void **);"
+      "static C6bLaunchFn g_c6b_wu_orig_launch;"
+      "static CUresult (*g_c6b_wu_orig_sync)(CUstream);"
+      "static RtState *g_c6b_wu_rt;"
+      "static RtCompiledPlan *g_c6b_wu_pl;"
+      "static int g_c6b_wu_syncs_before_eager;"
+      "static int g_c6b_wu_active_at_sync = -1;"
+      "static int g_c6b_wu_active_at_eager = -1;"
+      "static bool g_c6b_wu_failed;"
+      "static bool g_c6b_wu_eager_launched;"
+      "static bool g_c6b_wu_fail_drain_sync;"
+      "static CUresult c6b_wu_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                              unsigned smem, CUstream s, void **params, void **extra) {"
+      "  if (!g_c6b_wu_failed && g_c6b_wu_rt && g_c6b_wu_rt->plan_warmup_dry && g_c6b_wu_pl && g_c6b_wu_pl->n_ops >= 2 &&"
+      "      g_c6b_wu_pl->ops[1].dscratch && g_c6b_wu_pl->ops[1].dscratch->ptr != 0) {"
+      "    g_c6b_wu_failed = true;"
+      "    return (CUresult)999;"
+      "  }"
+      "  if (g_c6b_wu_failed) {"
+      "    if (!g_c6b_wu_eager_launched && g_c6b_wu_rt) g_c6b_wu_active_at_eager = g_c6b_wu_rt->active_handles;"
+      "    g_c6b_wu_eager_launched = true;"
+      "  }"
+      "  return g_c6b_wu_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, params, extra);"
+      "}"
+      "static CUresult c6b_wu_sync(CUstream s) {"
+      "  if (g_c6b_wu_failed && !g_c6b_wu_eager_launched) {"
+      "    if (g_c6b_wu_syncs_before_eager == 0 && g_c6b_wu_rt) g_c6b_wu_active_at_sync = g_c6b_wu_rt->active_handles;"
+      "    g_c6b_wu_syncs_before_eager++;"
+      "    if (g_c6b_wu_fail_drain_sync) return (CUresult)999;"
+      "  }"
+      "  return g_c6b_wu_orig_sync(s);"
+      "}"
+      "static bool c6b_wu_fail_dist_sync(RtState *st, bool wait_all, bool sync_all, char *ec, char *eb, size_t esz) {"
+      "  (void)st; (void)wait_all; (void)sync_all; (void)ec; (void)eb; (void)esz;"
+      "  return !g_c6b_wu_failed;"
+      "}")
+    "\n"))
+
+;; Shim hooks B: poisoned-session driver-call counters and the device / graph-exec / module ownership trackers.
+(def- shim-hooks-b-src () -> str
+  (string-join
+    (list
+      "static CUresult (*g_c6b_psn_orig_ev_sync)(CUevent);"
+      "static CUresult (*g_c6b_psn_orig_alloc)(CUdeviceptr *, size_t);"
+      "static CUresult (*g_c6b_psn_orig_memset)(CUdeviceptr, unsigned char, size_t, CUstream);"
+      "static CUresult (*g_c6b_psn_orig_memset32)(CUdeviceptr, unsigned int, size_t, CUstream);"
+      "static C6bLaunchFn g_c6b_psn_orig_launch;"
+      "static bool g_c6b_psn_armed;"
+      "static int g_c6b_psn_drv_calls;"
+      "static CUresult c6b_psn_ev_sync(CUevent ev) { (void)ev; g_c6b_psn_armed = true; return (CUresult)999; }"
+      "static CUresult c6b_psn_alloc(CUdeviceptr *p, size_t n) {"
+      "  if (g_c6b_psn_armed) g_c6b_psn_drv_calls++;"
+      "  return g_c6b_psn_orig_alloc(p, n);"
+      "}"
+      "static CUresult c6b_psn_memset(CUdeviceptr d, unsigned char v, size_t n, CUstream s) {"
+      "  if (g_c6b_psn_armed) g_c6b_psn_drv_calls++;"
+      "  return g_c6b_psn_orig_memset(d, v, n, s);"
+      "}"
+      "static CUresult c6b_psn_memset32(CUdeviceptr d, unsigned int v, size_t n, CUstream s) {"
+      "  if (g_c6b_psn_armed) g_c6b_psn_drv_calls++;"
+      "  return g_c6b_psn_orig_memset32(d, v, n, s);"
+      "}"
+      "static CUresult c6b_psn_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                               unsigned smem, CUstream s, void **params, void **extra) {"
+      "  if (g_c6b_psn_armed) g_c6b_psn_drv_calls++;"
+      "  return g_c6b_psn_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, params, extra);"
+      "}"
+      "#define C6B_Q_MAX 256"
+      "static CUresult (*g_c6b_q_orig_alloc)(CUdeviceptr *, size_t);"
+      "static CUresult (*g_c6b_q_orig_free)(CUdeviceptr);"
+      "static CUresult (*g_c6b_q_orig_ginst)(CUgraphExec *, CUgraph, unsigned long long);"
+      "static CUresult (*g_c6b_q_orig_gexec_free)(CUgraphExec);"
+      "static CUresult (*g_c6b_q_orig_mod_load)(CUmodule *, const void *, unsigned int, CUjit_option *, void **);"
+      "static CUresult (*g_c6b_q_orig_mod_unload)(CUmodule);"
+      "static uint64_t g_c6b_q_dev[C6B_Q_MAX], g_c6b_q_exec[C6B_Q_MAX], g_c6b_q_mod[C6B_Q_MAX];"
+      "static int g_c6b_q_dev_n, g_c6b_q_exec_n, g_c6b_q_mod_n;"
+      "static bool g_c6b_q_overflow;"
+      "static void c6b_q_add(uint64_t *a, int *n, uint64_t v) {"
+      "  if (*n < C6B_Q_MAX) a[(*n)++] = v;"
+      "  else g_c6b_q_overflow = true;"
+      "}"
+      "static void c6b_q_del(uint64_t *a, int *n, uint64_t v) {"
+      "  for (int i = 0; i < *n; ++i) {"
+      "    if (a[i] == v) { a[i] = a[--(*n)]; return; }"
+      "  }"
+      "}"
+      "static CUresult c6b_q_alloc(CUdeviceptr *p, size_t n) {"
+      "  CUresult r = g_c6b_q_orig_alloc(p, n);"
+      "  if (r == CUDA_SUCCESS && p && *p != 0) c6b_q_add(g_c6b_q_dev, &g_c6b_q_dev_n, (uint64_t)*p);"
+      "  return r;"
+      "}"
+      "static CUresult c6b_q_free(CUdeviceptr p) {"
+      "  if (p != 0) c6b_q_del(g_c6b_q_dev, &g_c6b_q_dev_n, (uint64_t)p);"
+      "  return g_c6b_q_orig_free(p);"
+      "}"
+      "static CUresult c6b_q_ginst(CUgraphExec *e, CUgraph g, unsigned long long fl) {"
+      "  CUresult r = g_c6b_q_orig_ginst(e, g, fl);"
+      "  if (r == CUDA_SUCCESS && e && *e != NULL) c6b_q_add(g_c6b_q_exec, &g_c6b_q_exec_n, (uint64_t)(uintptr_t)*e);"
+      "  return r;"
+      "}"
+      "static CUresult c6b_q_gexec_free(CUgraphExec e) {"
+      "  if (e != NULL) c6b_q_del(g_c6b_q_exec, &g_c6b_q_exec_n, (uint64_t)(uintptr_t)e);"
+      "  return g_c6b_q_orig_gexec_free(e);"
+      "}"
+      "static CUresult c6b_q_mod_load(CUmodule *m, const void *img, unsigned int nopt, CUjit_option *opts, void **vals) {"
+      "  CUresult r = g_c6b_q_orig_mod_load(m, img, nopt, opts, vals);"
+      "  if (r == CUDA_SUCCESS && m && *m != NULL) c6b_q_add(g_c6b_q_mod, &g_c6b_q_mod_n, (uint64_t)(uintptr_t)*m);"
+      "  return r;"
+      "}"
+      "static CUresult c6b_q_mod_unload(CUmodule m) {"
+      "  if (m != NULL) c6b_q_del(g_c6b_q_mod, &g_c6b_q_mod_n, (uint64_t)(uintptr_t)m);"
+      "  return g_c6b_q_orig_mod_unload(m);"
+      "}")
+    "\n"))
+
+;; Shim hooks C: extension ownership counters, poisoned-unload trackers, the TBE fast-path launch mimic, and the pointer-only
+;; scratch arena storage.
+(def- shim-hooks-c-src () -> str
+  (string-join
+    (list
+      "static CUresult (*g_c6b_ext_orig_mod_load)(CUmodule *, const void *, unsigned int, CUjit_option *, void **);"
+      "static CUresult (*g_c6b_ext_orig_mod_unload)(CUmodule);"
+      "static CUresult (*g_c6b_ext_orig_mem_free)(CUdeviceptr);"
+      "static int g_c6b_ext_mod_loads, g_c6b_ext_mod_unloads, g_c6b_ext_mem_frees;"
+      "static uint64_t g_c6b_ext_poison_mods[16], g_c6b_ext_poison_awq[4];"
+      "static int g_c6b_ext_poison_nmods, g_c6b_ext_poison_nawq, g_c6b_ext_poison_hits;"
+      "static CUresult c6b_ext_count_mod_load(CUmodule *m, const void *img, unsigned int nopt, CUjit_option *opts, void **vals) {"
+      "  g_c6b_ext_mod_loads++;"
+      "  return g_c6b_ext_orig_mod_load ? g_c6b_ext_orig_mod_load(m, img, nopt, opts, vals) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_ext_count_mod_unload(CUmodule m) {"
+      "  g_c6b_ext_mod_unloads++;"
+      "  return g_c6b_ext_orig_mod_unload ? g_c6b_ext_orig_mod_unload(m) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_ext_count_mem_free(CUdeviceptr p) {"
+      "  g_c6b_ext_mem_frees++;"
+      "  return g_c6b_ext_orig_mem_free ? g_c6b_ext_orig_mem_free(p) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_ext_fail_event_create(CUevent *ev, unsigned int flags) { (void)ev; (void)flags; return (CUresult)1; }"
+      "static CUresult c6b_ext_track_poison_unload(CUmodule m) {"
+      "  for (int i = 0; i < g_c6b_ext_poison_nmods; ++i) {"
+      "    if (g_c6b_ext_poison_mods[i] == (uint64_t)(uintptr_t)m) { g_c6b_ext_poison_hits++; return CUDA_SUCCESS; }"
+      "  }"
+      "  return g_c6b_ext_orig_mod_unload ? g_c6b_ext_orig_mod_unload(m) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_ext_track_poison_free(CUdeviceptr p) {"
+      "  for (int i = 0; i < g_c6b_ext_poison_nawq; ++i) {"
+      "    if (g_c6b_ext_poison_awq[i] == (uint64_t)p) { g_c6b_ext_poison_hits++; return CUDA_SUCCESS; }"
+      "  }"
+      "  return g_c6b_ext_orig_mem_free ? g_c6b_ext_orig_mem_free(p) : CUDA_SUCCESS;"
+      "}"
+      "static uint64_t g_c6b_tbf_fail_fn;"
+      "static int g_c6b_tbf_launches;"
+      "static CUresult c6b_tbf_launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                               unsigned smem, CUstream s, void **args, void **ex) {"
+      "  (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s; (void)args; (void)ex;"
+      "  g_c6b_tbf_launches++;"
+      "  return ((uint64_t)(uintptr_t)fn == g_c6b_tbf_fail_fn) ? (CUresult)700 : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_tbf_memset32(CUdeviceptr d, unsigned int v, size_t n, CUstream s) {"
+      "  (void)d; (void)v; (void)n; (void)s;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      ""
+      "/* Scratch arena storage (pointers only; the Alien kit allocates, records and frees). */"
+      "static void *g_c6b_arena[8192];"
+      "static int g_c6b_arena_n;")
+    "\n"))
+
+;; Shim W31D hooks A: the allocation record / counter globals plus the stream-destroy, staging, cuBLAS / cuBLASLt destroy,
+;; in-capture launch-failure and sync counting mimics.
+(def- shim-w31d-a-src () -> str
+  (string-join
+    (list
+      "typedef struct { uint64_t ptr; bool live; int free_calls; } C6bAllocRec;"
+      "static CUresult (*g_c6b_w31d_orig_alloc)(CUdeviceptr *, size_t);"
+      "static CUresult (*g_c6b_w31d_orig_free)(CUdeviceptr);"
+      "static CUresult (*g_c6b_w31d_orig_exch_mode)(CUstreamCaptureMode *);"
+      "static CUresult (*g_c6b_w31d_orig_end_cap)(CUstream, CUgraph *);"
+      "static CUresult (*g_c6b_w31d_orig_get_cap)(CUstream, int *, uint64_t *, void **, void *const **, size_t *);"
+      "static CUresult (*g_c6b_w31d_orig_stream_sync)(CUstream);"
+      "static CUresult (*g_c6b_w31d_orig_event_sync)(CUevent);"
+      "static C6bLaunchFn g_c6b_w31d_orig_launch;"
+      "static CUresult (*g_c6b_w31d_orig_ev_record)(CUevent, CUstream);"
+      "static CUresult (*g_c6b_w31d_orig_stream_destroy)(CUstream);"
+      "static RtState *g_c6b_w31d_active_rt;"
+      "static C6bAllocRec g_c6b_w31d_recs[512];"
+      "static int g_c6b_w31d_nrecs, g_c6b_w31d_live_allocs, g_c6b_w31d_double_frees, g_c6b_w31d_midcap_frees;"
+      "static int g_c6b_w31d_alloc_calls, g_c6b_w31d_fail_allocs;"
+      "static uint64_t g_c6b_w31d_fail_free_ptr;"
+      "static bool g_c6b_w31d_withhold_free;"
+      "static uint64_t g_c6b_w31d_withheld[128];"
+      "static int g_c6b_w31d_n_withheld, g_c6b_w31d_exch_calls, g_c6b_w31d_exch_fail_on, g_c6b_w31d_stream_sync_calls;"
+      "static int g_c6b_w31d_event_sync_calls, g_c6b_w31d_post_endcap_frees, g_c6b_w31d_post_endcap_syncs, g_c6b_w31d_fail_launch_in_cap;"
+      "static uint64_t g_c6b_w31d_synth_next;"
+      "static int g_c6b_w31d_synth_free_calls, g_c6b_w31d_exec_destroy_calls, g_c6b_w31d_end_cap_mode, g_c6b_w31d_end_cap_calls;"
+      "static int g_c6b_w31d_cap_info_status = 1;"
+      "static uint64_t g_c6b_w31d_cap_stuck_stream;"
+      "static int g_c6b_w31d_cap_info_rc;"
+      "static uint64_t g_c6b_w31d_rejoined_streams[32];"
+      "static int g_c6b_w31d_n_rejoined, g_c6b_w31d_nccl_ag_calls, g_c6b_w31d_nccl_abort_calls, g_c6b_w31d_nccl_destroy_calls;"
+      "static int32_t g_c6b_w31d_nccl_ag_op;"
+      "static uint64_t g_c6b_w31d_lora_dequant_scratch, g_c6b_w31d_lora_gemm_scratch, g_c6b_w31d_lora_last_ws;"
+      "static int g_c6b_w31d_lora_gemm_calls, g_c6b_w31d_lora_simt_launches, g_c6b_w31d_lora_tc_launches;"
+      "static uint64_t g_c6b_w31d_lora_fn_dequant, g_c6b_w31d_lora_fn_project, g_c6b_w31d_lora_fn_linear;"
+      "static RtPagedAttnState *g_c6b_w31d_destroy_check_pa;"
+      "static RtKvQuantState *g_c6b_w31d_destroy_check_kv;"
+      "static int g_c6b_w31d_destroy_calls, g_c6b_w31d_destroy_pa_nsws = -1, g_c6b_w31d_destroy_kv_nsws = -1;"
+      "static int g_c6b_w31d_staging_calls, g_c6b_w31d_cublas_destroy_calls, g_c6b_w31d_cublaslt_destroy_calls;"
+      "static int g_c6b_w31d_host_unreg_calls, g_c6b_w31d_host_free_calls, g_c6b_w31d_mod_unload_calls, g_c6b_w31d_ev_destroy_calls;"
+      "static int g_c6b_w31d_stream_destroy_calls;"
+      "static CUresult c6b_w31d_check_stream_destroy(CUstream s) {"
+      "  g_c6b_w31d_destroy_calls++;"
+      "  g_c6b_w31d_destroy_pa_nsws = g_c6b_w31d_destroy_check_pa ? g_c6b_w31d_destroy_check_pa->n_sws : -1;"
+      "  g_c6b_w31d_destroy_kv_nsws = g_c6b_w31d_destroy_check_kv ? g_c6b_w31d_destroy_check_kv->n_sws : -1;"
+      "  return g_c6b_w31d_orig_stream_destroy ? g_c6b_w31d_orig_stream_destroy(s) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_count_htod_async(CUdeviceptr dst, const void *src, size_t n, CUstream s) {"
+      "  (void)dst; (void)src; (void)n; (void)s;"
+      "  g_c6b_w31d_staging_calls++;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_count_htod(CUdeviceptr dst, const void *src, size_t n) {"
+      "  (void)dst; (void)src; (void)n;"
+      "  g_c6b_w31d_staging_calls++;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6b_w31d_mock_cublas_destroy(cublasHandle_t h) { (void)h; g_c6b_w31d_cublas_destroy_calls++; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t c6b_w31d_mock_cublaslt_destroy(RtLtHandle h) { (void)h; g_c6b_w31d_cublaslt_destroy_calls++; return CUBLAS_STATUS_SUCCESS; }"
+      "static CUresult c6b_w31d_fail_launch_cap(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                                         unsigned smem, CUstream s, void **args, void **extra) {"
+      "  if (g_c6b_w31d_fail_launch_in_cap > 0 && g_c6b_w31d_active_rt && g_c6b_w31d_active_rt->cu.is_capturing) {"
+      "    g_c6b_w31d_fail_launch_in_cap--;"
+      "    return CUDA_ERROR_UNKNOWN;"
+      "  }"
+      "  return g_c6b_w31d_orig_launch ? g_c6b_w31d_orig_launch(f, gx, gy, gz, bx, by, bz, smem, s, args, extra) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_count_stream_sync(CUstream s) {"
+      "  g_c6b_w31d_stream_sync_calls++;"
+      "  if (g_c6b_w31d_end_cap_calls > 0) g_c6b_w31d_post_endcap_syncs++;"
+      "  return g_c6b_w31d_orig_stream_sync ? g_c6b_w31d_orig_stream_sync(s) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_count_event_sync(CUevent e) {"
+      "  g_c6b_w31d_event_sync_calls++;"
+      "  return g_c6b_w31d_orig_event_sync ? g_c6b_w31d_orig_event_sync(e) : CUDA_SUCCESS;"
+      "}")
+    "\n"))
+
+;; Shim W31D hooks B: the synthetic allocator plus the graph-exec / event-record / NCCL / host / module / event / stream
+;; destroy mimics.
+(def- shim-w31d-b-src () -> str
+  (string-join
+    (list
+      "static CUresult c6b_w31d_synth_alloc(CUdeviceptr *p, size_t bytes) {"
+      "  (void)bytes;"
+      "  g_c6b_w31d_synth_next += 0x100u;"
+      "  if (p) *p = (CUdeviceptr)(0x570C0000ULL + g_c6b_w31d_synth_next);"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_synth_free(CUdeviceptr p) { (void)p; g_c6b_w31d_synth_free_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_synth_exec_destroy(CUgraphExec e) { (void)e; g_c6b_w31d_exec_destroy_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_mock_event_record_rejoin(CUevent ev, CUstream s) {"
+      "  if (g_c6b_w31d_n_rejoined < (int)C6B_N(g_c6b_w31d_rejoined_streams)) g_c6b_w31d_rejoined_streams[g_c6b_w31d_n_rejoined++] = (uint64_t)(uintptr_t)s;"
+      "  return g_c6b_w31d_orig_ev_record ? g_c6b_w31d_orig_ev_record(ev, s) : CUDA_SUCCESS;"
+      "}"
+      "static ncclResult_t c6b_w31d_mock_nccl_allgather(const void *sb, void *rb, size_t count, ncclDataType_t dt, ncclComm_t comm, CUstream s) {"
+      "  (void)dt; (void)comm; (void)s;"
+      "  g_c6b_w31d_nccl_ag_calls++;"
+      "  if (sb && count >= sizeof(DistPreflight)) {"
+      "    DistPreflight pf;"
+      "    memcpy(&pf, sb, sizeof(pf));"
+      "    g_c6b_w31d_nccl_ag_op = pf.op_code;"
+      "  }"
+      "  if (sb && rb && count > 0) {"
+      "    memcpy(rb, sb, count);"
+      "    memcpy((uint8_t *)rb + count, sb, count);"
+      "  }"
+      "  return ncclSuccess;"
+      "}"
+      "static ncclResult_t c6b_w31d_mock_nccl_abort(ncclComm_t comm) { (void)comm; g_c6b_w31d_nccl_abort_calls++; return ncclSuccess; }"
+      "static ncclResult_t c6b_w31d_mock_nccl_destroy(ncclComm_t comm) { (void)comm; g_c6b_w31d_nccl_destroy_calls++; return ncclSuccess; }"
+      "static CUresult c6b_w31d_mock_host_unreg(void *p) { (void)p; g_c6b_w31d_host_unreg_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_mock_host_free(void *p) { (void)p; g_c6b_w31d_host_free_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_mock_mod_unload(CUmodule m) { (void)m; g_c6b_w31d_mod_unload_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_mock_ev_destroy(CUevent e) { (void)e; g_c6b_w31d_ev_destroy_calls++; return CUDA_SUCCESS; }"
+      "static CUresult c6b_w31d_mock_stream_destroy(CUstream s) { (void)s; g_c6b_w31d_stream_destroy_calls++; return CUDA_SUCCESS; }")
+    "\n"))
+
+;; Shim W31D hooks C: the EndCapture and GetCaptureInfo mimics and the LoRA cuBLAS / launch recorders.
+(def- shim-w31d-c-src () -> str
+  (string-join
+    (list
+      "static CUresult c6b_w31d_mock_end_cap(CUstream s, CUgraph *ph) {"
+      "  g_c6b_w31d_end_cap_calls++;"
+      "  if (ph) *ph = NULL;"
+      "  if (g_c6b_w31d_end_cap_mode == 1) return (CUresult)908; /* CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD */"
+      "  if (g_c6b_w31d_end_cap_mode == 2) return (CUresult)904; /* CUDA_ERROR_STREAM_CAPTURE_UNJOINED (stays stuck) */"
+      "  if (g_c6b_w31d_end_cap_mode == 3) {"
+      "    if (g_c6b_w31d_end_cap_calls == 1) return (CUresult)904; /* trigger rt_streams_cleanup_unjoined */"
+      "    g_c6b_w31d_cap_info_status = 0;"
+      "  }"
+      "  return g_c6b_w31d_orig_end_cap ? g_c6b_w31d_orig_end_cap(s, ph) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_mock_get_cap_info(CUstream s, int *status, uint64_t *id, void **graph, void *const **deps, size_t *ndeps) {"
+      "  (void)graph; (void)deps; (void)ndeps;"
+      "  if (g_c6b_w31d_cap_info_rc != CUDA_SUCCESS) return (CUresult)g_c6b_w31d_cap_info_rc;"
+      "  if (status) {"
+      "    if (g_c6b_w31d_cap_stuck_stream != 0) *status = ((uint64_t)(uintptr_t)s == g_c6b_w31d_cap_stuck_stream) ? 1 : 0;"
+      "    else *status = g_c6b_w31d_cap_info_status;"
+      "  }"
+      "  if (id) *id = 1u;"
+      "  return CUDA_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6b_w31d_mock_set_math(cublasHandle_t h, cublasMath_t mode) { (void)h; (void)mode; return CUBLAS_STATUS_SUCCESS; }"
+      "static cublasStatus_t c6b_w31d_mock_set_ws(cublasHandle_t h, void *ws, size_t bytes) {"
+      "  (void)h; (void)bytes;"
+      "  g_c6b_w31d_lora_last_ws = (uint64_t)(uintptr_t)ws;"
+      "  return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static cublasStatus_t c6b_w31d_mock_gemm_ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,"
+      "                                            const void *alpha, const void *A, cudaDataType_t at, int lda, const void *B,"
+      "                                            cudaDataType_t bt, int ldb, const void *beta, void *C, cudaDataType_t ct, int ldc,"
+      "                                            cublasComputeType_t comp, cublasGemmAlgo_t algo) {"
+      "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)alpha; (void)at; (void)lda; (void)B; (void)bt; (void)ldb;"
+      "  (void)beta; (void)C; (void)ct; (void)ldc; (void)comp; (void)algo;"
+      "  if (g_c6b_w31d_lora_gemm_calls == 0) g_c6b_w31d_lora_gemm_scratch = (uint64_t)(uintptr_t)A;"
+      "  g_c6b_w31d_lora_gemm_calls++;"
+      "  return CUBLAS_STATUS_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_mock_lora_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
+      "                                          unsigned smem, CUstream s, void **args, void **extra) {"
+      "  (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s; (void)extra;"
+      "  uint64_t fu = (uint64_t)(uintptr_t)f;"
+      "  if (fu == g_c6b_w31d_lora_fn_dequant && args && args[3]) {"
+      "    g_c6b_w31d_lora_dequant_scratch = (uint64_t)*(CUdeviceptr *)args[3];"
+      "    g_c6b_w31d_lora_tc_launches++;"
+      "  } else if (fu == g_c6b_w31d_lora_fn_project || fu == g_c6b_w31d_lora_fn_linear) {"
+      "    g_c6b_w31d_lora_simt_launches++;"
+      "  } else {"
+      "    g_c6b_w31d_lora_tc_launches++;"
+      "  }"
+      "  return CUDA_SUCCESS;"
+      "}")
+    "\n"))
+
+;; Shim W31D hooks D: the capture-mode exchange fault hook and the tracked cuMemAlloc_v2 / cuMemFree_v2 record keepers.
+(def- shim-w31d-d-src () -> str
+  (string-join
+    (list
+      "static CUresult c6b_w31d_exch_mode(CUstreamCaptureMode *mode) {"
+      "  g_c6b_w31d_exch_calls++;"
+      "  if (g_c6b_w31d_exch_fail_on > 0 && g_c6b_w31d_exch_calls == g_c6b_w31d_exch_fail_on) return (CUresult)999;"
+      "  return g_c6b_w31d_orig_exch_mode ? g_c6b_w31d_orig_exch_mode(mode) : CUDA_SUCCESS;"
+      "}"
+      "static CUresult c6b_w31d_mem_alloc(CUdeviceptr *p, size_t bytes) {"
+      "  g_c6b_w31d_alloc_calls++;"
+      "  if (g_c6b_w31d_fail_allocs > 0) {"
+      "    g_c6b_w31d_fail_allocs--;"
+      "    if (p) *p = 0;"
+      "    return CUDA_ERROR_OUT_OF_MEMORY;"
+      "  }"
+      "  CUresult r = g_c6b_w31d_orig_alloc ? g_c6b_w31d_orig_alloc(p, bytes) : (CUresult)999;"
+      "  if (r == CUDA_SUCCESS && p && *p) {"
+      "    int slot = -1;"
+      "    for (int i = 0; i < g_c6b_w31d_nrecs; ++i) {"
+      "      if (g_c6b_w31d_recs[i].ptr == (uint64_t)*p) { slot = i; break; }"
+      "    }"
+      "    if (slot < 0 && g_c6b_w31d_nrecs < (int)C6B_N(g_c6b_w31d_recs)) {"
+      "      slot = g_c6b_w31d_nrecs++;"
+      "      g_c6b_w31d_recs[slot].ptr = (uint64_t)*p;"
+      "    }"
+      "    if (slot >= 0) {"
+      "      g_c6b_w31d_recs[slot].live = true;"
+      "      g_c6b_w31d_recs[slot].free_calls = 0;"
+      "      g_c6b_w31d_live_allocs++;"
+      "    }"
+      "  }"
+      "  return r;"
+      "}"
+      "static CUresult c6b_w31d_mem_free(CUdeviceptr p) {"
+      "  if (g_c6b_w31d_end_cap_calls > 0) g_c6b_w31d_post_endcap_frees++;"
+      "  if (g_c6b_w31d_active_rt && g_c6b_w31d_active_rt->cu.is_capturing) g_c6b_w31d_midcap_frees++;"
+      "  bool inject = (p != 0 && g_c6b_w31d_fail_free_ptr != 0 && (uint64_t)p == g_c6b_w31d_fail_free_ptr);"
+      "  for (int i = 0; p && i < g_c6b_w31d_nrecs; ++i) {"
+      "    if (g_c6b_w31d_recs[i].ptr != (uint64_t)p) continue;"
+      "    g_c6b_w31d_recs[i].free_calls++;"
+      "    if (inject && g_c6b_w31d_withhold_free) {"
+      "      /* Withhold the underlying free so a failed pointer is provably never retried; the suite releases it at the end. */"
+      "      if (g_c6b_w31d_recs[i].free_calls == 1 && g_c6b_w31d_n_withheld < (int)C6B_N(g_c6b_w31d_withheld))"
+      "        g_c6b_w31d_withheld[g_c6b_w31d_n_withheld++] = (uint64_t)p;"
+      "      return (CUresult)999;"
+      "    }"
+      "    if (g_c6b_w31d_recs[i].live) {"
+      "      g_c6b_w31d_recs[i].live = false;"
+      "      g_c6b_w31d_live_allocs--;"
+      "    } else {"
+      "      g_c6b_w31d_double_frees++;"
+      "    }"
+      "    break;"
+      "  }"
+      "  CUresult r = g_c6b_w31d_orig_free ? g_c6b_w31d_orig_free(p) : CUDA_SUCCESS;"
+      "  return inject ? (CUresult)999 : r;"
+      "}")
+    "\n"))
+
+;; Shim W31D hooks E: the RtLlama3Call forwarders and the errno accessors.
+(def- shim-w31d-e-src () -> str
+  (string-join
+    (list
+      "int32_t c6b_llama3_capture(void *st, char *ec, char *eb, uint64_t esz, void *m, int32_t layer, int32_t phase) {"
+      "  RtLlama3Call c = { (RtState *)st, ec, eb, (size_t)esz };"
+      "  return rt_llama3_capture(c, (RtLlama3Model *)m, (int)layer, (int)phase) ? 1 : 0;"
+      "}"
+      "int32_t c6b_llama3_capture_control(void *st, char *ec, char *eb, uint64_t esz, void *m) {"
+      "  RtLlama3Call c = { (RtState *)st, ec, eb, (size_t)esz };"
+      "  return rt_llama3_capture_control(c, (RtLlama3Model *)m) ? 1 : 0;"
+      "}"
+      "int32_t c6b_llama3_agree(void *st, char *ec, char *eb, uint64_t esz, void *m, void *pg, int32_t graphs, int32_t local_ok,"
+      "                         int32_t want, uint8_t *step) {"
+      "  RtLlama3Call c = { (RtState *)st, ec, eb, (size_t)esz };"
+      "  bool s = *step != 0u;"
+      "  bool ok = rt_llama3_agree(c, (RtLlama3Model *)m, (RtDistGroup *)pg, (int)graphs, local_ok != 0, want != 0, &s);"
+      "  *step = s ? 1u : 0u;"
+      "  return ok ? 1 : 0;"
+      "}"
+      "int32_t c6b_llama3_commit(void *st, char *ec, char *eb, uint64_t esz, void *pg, int32_t local_ok) {"
+      "  RtLlama3Call c = { (RtState *)st, ec, eb, (size_t)esz };"
+      "  return rt_llama3_commit(c, (RtDistGroup *)pg, local_ok != 0) ? 1 : 0;"
+      "}"
+      ""
+      "/* errno accessors (no verdicts: the Alien test reads and compares). */"
+      "static int c6b_errno_get(void) { return errno; }"
+      "static void c6b_errno_clear(void) { errno = 0; }")
+    "\n"))
+
+;; Bridge table part A (generated from the m21 suites' names): opens the table.
+(def- shim-tbl-a-src () -> str
+  (string-join
+    (list
+      "static C6bK g_c6b_k[] = {"
+      "  KA(g_c6b_arena), KA(g_c6b_arena_n), KA(g_c6b_ext_mem_frees), KA(g_c6b_ext_mod_loads), KA(g_c6b_ext_mod_unloads),"
+      "  KA(g_c6b_ext_orig_mem_free), KA(g_c6b_ext_orig_mod_load), KA(g_c6b_ext_orig_mod_unload), KA(g_c6b_ext_poison_awq),"
+      "  KA(g_c6b_ext_poison_hits), KA(g_c6b_ext_poison_mods), KA(g_c6b_ext_poison_nawq), KA(g_c6b_ext_poison_nmods),"
+      "  KA(g_c6b_memset_fail), KA(g_c6b_memset_orig), KA(g_c6b_mod_load_calls), KA(g_c6b_mod_load_orig),"
+      "  KA(g_c6b_mod_unload_calls), KA(g_c6b_mod_unload_orig), KA(g_c6b_psn_armed), KA(g_c6b_psn_drv_calls),"
+      "  KA(g_c6b_psn_orig_alloc), KA(g_c6b_psn_orig_ev_sync), KA(g_c6b_psn_orig_launch), KA(g_c6b_psn_orig_memset),"
+      "  KA(g_c6b_psn_orig_memset32), KA(g_c6b_q_dev), KA(g_c6b_q_dev_n), KA(g_c6b_q_exec), KA(g_c6b_q_exec_n),"
+      "  KA(g_c6b_q_mod), KA(g_c6b_q_mod_n), KA(g_c6b_q_orig_alloc), KA(g_c6b_q_orig_free), KA(g_c6b_q_orig_gexec_free),"
+      "  KA(g_c6b_q_orig_ginst), KA(g_c6b_q_orig_mod_load), KA(g_c6b_q_orig_mod_unload), KA(g_c6b_q_overflow),"
+      "  KA(g_c6b_tbf_fail_fn), KA(g_c6b_tbf_launches), KA(g_c6b_w31d_active_rt), KA(g_c6b_w31d_alloc_calls),"
+      "  KA(g_c6b_w31d_cap_info_rc), KA(g_c6b_w31d_cap_info_status), KA(g_c6b_w31d_cap_stuck_stream),"
+      "  KA(g_c6b_w31d_cublas_destroy_calls), KA(g_c6b_w31d_cublaslt_destroy_calls), KA(g_c6b_w31d_destroy_calls),"
+      "  KA(g_c6b_w31d_destroy_check_kv), KA(g_c6b_w31d_destroy_check_pa), KA(g_c6b_w31d_destroy_kv_nsws),"
+      "  KA(g_c6b_w31d_destroy_pa_nsws), KA(g_c6b_w31d_double_frees), KA(g_c6b_w31d_end_cap_calls),"
+      "  KA(g_c6b_w31d_end_cap_mode), KA(g_c6b_w31d_ev_destroy_calls), KA(g_c6b_w31d_event_sync_calls),"
+      "  KA(g_c6b_w31d_exch_calls), KA(g_c6b_w31d_exch_fail_on), KA(g_c6b_w31d_exec_destroy_calls),"
+      "  KA(g_c6b_w31d_fail_allocs), KA(g_c6b_w31d_fail_free_ptr), KA(g_c6b_w31d_fail_launch_in_cap),"
+      "  KA(g_c6b_w31d_host_free_calls), KA(g_c6b_w31d_host_unreg_calls), KA(g_c6b_w31d_live_allocs),"
+      "  KA(g_c6b_w31d_lora_dequant_scratch), KA(g_c6b_w31d_lora_fn_dequant), KA(g_c6b_w31d_lora_fn_linear),"
+      "  KA(g_c6b_w31d_lora_fn_project), KA(g_c6b_w31d_lora_gemm_calls), KA(g_c6b_w31d_lora_gemm_scratch),"
+      "  KA(g_c6b_w31d_lora_last_ws), KA(g_c6b_w31d_lora_simt_launches), KA(g_c6b_w31d_lora_tc_launches),"
+      "  KA(g_c6b_w31d_midcap_frees), KA(g_c6b_w31d_mod_unload_calls), KA(g_c6b_w31d_n_rejoined), KA(g_c6b_w31d_n_withheld),"
+      "  KA(g_c6b_w31d_nccl_abort_calls), KA(g_c6b_w31d_nccl_ag_calls), KA(g_c6b_w31d_nccl_ag_op),"
+      "  KA(g_c6b_w31d_nccl_destroy_calls), KA(g_c6b_w31d_nrecs), KA(g_c6b_w31d_orig_alloc), KA(g_c6b_w31d_orig_end_cap),"
+      "  KA(g_c6b_w31d_orig_ev_record), KA(g_c6b_w31d_orig_event_sync), KA(g_c6b_w31d_orig_exch_mode),"
+      "  KA(g_c6b_w31d_orig_free), KA(g_c6b_w31d_orig_get_cap), KA(g_c6b_w31d_orig_launch),"
+      "  KA(g_c6b_w31d_orig_stream_destroy), KA(g_c6b_w31d_orig_stream_sync), KA(g_c6b_w31d_post_endcap_frees),"
+      "  KA(g_c6b_w31d_post_endcap_syncs), KA(g_c6b_w31d_recs), KA(g_c6b_w31d_rejoined_streams),"
+      "  KA(g_c6b_w31d_staging_calls), KA(g_c6b_w31d_stream_destroy_calls), KA(g_c6b_w31d_stream_sync_calls),"
+      "  KA(g_c6b_w31d_synth_free_calls), KA(g_c6b_w31d_synth_next), KA(g_c6b_w31d_withheld), KA(g_c6b_w31d_withhold_free),"
+      "  KA(g_c6b_wu_active_at_eager), KA(g_c6b_wu_active_at_sync), KA(g_c6b_wu_eager_launched),"
+      "  KA(g_c6b_wu_fail_drain_sync), KA(g_c6b_wu_failed), KA(g_c6b_wu_orig_launch), KA(g_c6b_wu_orig_sync),"
+      "  KA(g_c6b_wu_pl), KA(g_c6b_wu_rt), KA(g_c6b_wu_syncs_before_eager), KA(g_dg_pending), KA(g_dgraph),"
+      "  KA(g_dist_close_gen), KA(g_dist_groups), KA(g_dma), KA(g_dma_cap), KA(g_ep8t), KA(g_ffi_ctxs),"
+      "  KA(g_ffi_next_session_id), KA(g_ffi_pinned), KA(g_ffi_pinned_len), KA(g_fx), KA(g_hr), KA(g_kvx), KA(g_nccl),"
+      "  KA(g_nccl_p2p), KA(g_nccl_pack), KA(g_osg), KA(g_rt_cuda_cast), KA(g_rt_cuda_cast_mu), KA(g_rt_dist_sync_comm_fn),"
+      "  KO(C6bAllocRec, free_calls), KO(C6bAllocRec, live), KO(C6bAllocRec, ptr), KC(DT_F32), KC(DT_I64), KC(ENOMEM),"
+      "  KC(FFI_SESSION_ID_MAX), KO(FfiCtxSlot, st), KC(L3_ATTN), KC(MAP_ANONYMOUS), KC(MAP_PRIVATE), KC(MAP_SHARED),"
+      "  KC(POP_ALLOC), KC(PROT_READ), KC(PROT_WRITE), KC(RTLD_LAZY), KC(RTLD_NOLOAD), KC(RTLD_NOW),"
+      "  KC(RT_CG_MAX_CAP_STREAMS), KC(RT_CUDA_CAST_ENTS), KC(RT_CUDA_INIT_OK), KC(RT_DMA_CAP_CTL_BYTES),"
+      "  KC(RT_DMA_CTL_BYTES), KC(RT_DMA_READY), KC(RT_FFI_DEVICE_CUDA), KC(RT_FFI_F32), KC(RT_FFI_I32),"
+      "  KC(RT_FFI_PLAN_ASYNC), KC(RT_FFI_PLAN_CG_PATCH), KC(RT_FFI_PLAN_REUSE_OUTS), KC(RT_HR_READY),"
+      "  KC(RT_KERNEL_HASH_MASK), KC(RT_KERNEL_HASH_SIZE), KC(RT_LORA_DEQUANT_FN), KC(RT_LORA_FN_COUNT),"
+      "  KC(RT_LORA_LINEAR_FN), KC(RT_LORA_PROJECT_FN), KC(RT_MAX_KERNELS), KC(RT_MAX_PLANS), KC(RT_MAX_POOL),"
+      "  KC(RT_MAX_STREAMS), KO(RtAsyncCkptState, copy_stream), KO(RtAsyncCkptState, cuda_ready),"
+      "  KO(RtAsyncCkptState, pinned_cap), KO(RtCompiledPlan, cg_async_epoch), KO(RtCompiledPlan, cg_async_ev),"
+      "  KO(RtCompiledPlan, cg_async_ev_recorded), KO(RtCompiledPlan, cg_async_pending), KO(RtCompiledPlan, cg_async_stream),"
+      "  KO(RtCompiledPlan, cg_captured), KO(RtCompiledPlan, cg_captures), KO(RtCompiledPlan, cg_disabled),"
+      "  KO(RtCompiledPlan, cg_exec), KO(RtCompiledPlan, cg_in_bufs[0].dev_ptr), KO(RtCompiledPlan, cg_n_in),"
+      "  KO(RtCompiledPlan, cg_n_scratch), KO(RtCompiledPlan, cg_patch_enable), KO(RtCompiledPlan, cg_patch_release),"
+      "  KO(RtCompiledPlan, cg_replays), KO(RtCompiledPlan, cg_scratch_bufs), KO(RtCompiledPlan, id),"
+      "  KO(RtCompiledPlan, ops), KO(RtCublasLt, destroy), KO(RtCublasLt, handle), KO(RtCublasLt, n_spare_graph_ws),"
+      "  KO(RtCublasLt, plan_ws), KO(RtCublasLt, spare_graph_ws), KO(RtCudaCastEnt, ctx), KO(RtCudaCastEnt, mod),"
+      "  KO(RtCudaCastEnt, st), KO(RtCudaGraph, engine_owned), KO(RtCudaGraph, exec), KO(RtCudaGraph, failed_capture),"
+      "  KO(RtCudaGraph, id), KO(RtCudaGraph, in_use), KO(RtCudaGraph, lora_ws), KO(RtCudaGraph, lora_ws.count),"
+      "  KO(RtCudaGraph, lora_ws.entries[0].stream), KO(RtCudaGraph, lora_ws.entries[1].stream),"
+      "  KO(RtCudaGraph, n_pinned_pool), KO(RtCudaGraph, paged_attn_ws.count), KO(RtCudaGraph, private_ws),"
+      "  KO(RtCudaScratch, bytes), KO(RtCudaScratch, dirty), KO(RtCudaScratch, ptr), KO(RtCudaStreamsState, active_sid),"
+      "  KO(RtCudaStreamsState, d2h_stream), KO(RtCudaStreamsState, default_stream), KO(RtCudaStreamsState, dev_meta),"
+      "  KO(RtCudaStreamsState, flat_buf), KO(RtCudaStreamsState, h2d_stream), KO(RtCudaStreamsState, lanes[0].stream),"
+      "  KO(RtCudaStreamsState, streams), KO(RtDLManagedTensor, deleter), KO(RtDLManagedTensor, dl_tensor.data),"
+      "  KO(RtDLManagedTensor, dl_tensor.device.device_type), KO(RtDeferredWsChunk, count), KO(RtDeferredWsChunk, next),"
+      "  KOFF(RtDeferredWsChunk, ptrs), KO(RtDistGraph, declared), KO(RtDistGraph, gen), KO(RtDistGraph, n),"
+      "  KO(RtDistGraph, pg), KO(RtDistGraph, try_gen), KO(RtDistGraph, try_pg), KO(RtDistGraph, used),"
+      "  KO(RtDistGraph, used_gen), KO(RtDistGroup, aborted), KO(RtDistGroup, active), KO(RtDistGroup, graph_seq),"
+      "  KO(RtDistGroup, is_nccl), KO(RtDistGroup, nccl_comm), KO(RtDistGroup, owner), KO(RtDistGroup, p2p_ar_ready),"
+      "  KO(RtDistGroup, p2p_is_shm), KO(RtDistGroup, p2p_order_ev), KO(RtDistGroup, p2p_peer_ptrs[0]),"
+      "  KO(RtDistGroup, p2p_self_ptr), KO(RtDistGroup, p2p_shm_bytes), KO(RtDistGroup, p2p_shm_host),"
+      "  KO(RtDistGroup, pg_id), KO(RtDistGroup, rank), KO(RtDistGroup, recv_fd), KO(RtDistGroup, send_fd),"
+      "  KO(RtDistGroup, world_size), KO(RtDmaCap, bytes), KO(RtDmaCap, map), KO(RtDmaCap, mod), KO(RtDmaCap, reg),"
+      "  KO(RtDmaCap, st), KO(RtDmaCap, state), KO(RtDmaChan, bytes), KO(RtDmaChan, cp_bytes), KO(RtDmaChan, cp_map),"
+      "  KO(RtDmaChan, cp_reg), KO(RtDmaChan, cp_state), KO(RtDmaChan, map), KO(RtDmaChan, rank), KO(RtDmaChan, reg),"
+      "  KO(RtDmaChan, st), KO(RtDmaChan, stage), KO(RtDmaChan, state), KO(RtDsState, mod), KO(RtFfiTensorView, dev_ptr),"
+      "  KO(RtHrChan, bytes), KO(RtHrChan, map), KO(RtHrChan, reg), KO(RtHrChan, st), KO(RtHrChan, stage),"
+      "  KO(RtHrChan, state), KO(RtInteractBmmState, scratch_bytes), KO(RtInteractBmmState, scratch_ptr), KO(RtKernel, bx),")
+    "\n"))
+
+;; Bridge table part B.
+(def- shim-tbl-b-src () -> str
+  (string-join
+    (list
+      "  KO(RtKernel, by), KO(RtKernel, bz), KO(RtKernel, code_sha), KO(RtKernel, configured_max_dyn_smem),"
+      "  KO(RtKernel, dl_handle), KO(RtKernel, ht_pos_plus1), KO(RtKernel, id), KO(RtKernel, in_use), KO(RtKernel, is_ptx),"
+      "  KO(RtKernel, naliases), KO(RtKernel, name), KO(RtKernel, smem_bytes), KO(RtKernel, static_smem_bytes),"
+      "  KO(RtKimiState, mod), KO(RtKvQuantState, n_sws), KO(RtKvQuantState, sws), KO(RtKvqStreamWs, stream),"
+      "  KO(RtKvqStreamWs, ws), KO(RtKvqStreamWs, ws_bytes), KO(RtL3pp, W), KO(RtL3pp, ev[0]), KO(RtL3pp, mod),"
+      "  KO(RtL3pp, part), KO(RtL3pp, per), KO(RtL4State, mod), KO(RtLlama3Model, batch), KO(RtLlama3Model, control),"
+      "  KO(RtLlama3Model, control_ev[0]), KO(RtLlama3Model, final_norm), KO(RtLlama3Model, kernels.mod),"
+      "  KO(RtLlama3Model, layer[0].compute[0]), KO(RtLlama3Model, layer[0].norm[0]), KO(RtLlama3Model, logits_handle),"
+      "  KO(RtLlama3Model, ov_ev[0]), KO(RtLlama3Model, ov_stream), KO(RtLlama3Model, pg_id), KO(RtLlama3Model, pp),"
+      "  KO(RtLlama3Model, shape.dh), KO(RtLlama3Model, shape.dim), KO(RtLlama3Model, shape.heads),"
+      "  KO(RtLlama3Model, shape.kv), KO(RtLlama3Model, shape.layers), KO(RtLlama3Model, shape.vocab),"
+      "  KO(RtLlama3Model, step_graph), KO(RtLlama3Model, timing[0][0]), KO(RtLlama3Model, world), KO(RtLlama3Model, x),"
+      "  KO(RtMigState, pages_reclaimed), KO(RtMlaState, mod), KO(RtMwState, mod), KO(RtOmniState, mod), KO(RtOtState, mod),"
+      "  KO(RtPaStreamWs, stream), KO(RtPaStreamWs, ws), KO(RtPaStreamWs, ws_bytes), KO(RtPagedAttnState, n_sws),"
+      "  KO(RtPagedAttnState, sws), KO(RtPlanCgBuf, dev_ptr), KO(RtPlanMmapCache, plan_id), KO(RtPlanOp, dims),"
+      "  KO(RtPlanOp, dscratch), KO(RtPlanOp, dtype), KO(RtPlanOp, kind), KO(RtQ3EpState, mod), KO(RtQ3VlState, mod),"
+      "  KO(RtScale8Mod, ctx), KO(RtScale8Mod, mod), KO(RtSlot, dev_ptr), KO(RtSlot, dtype), KO(RtSlot, numel),"
+      "  KO(RtState, ackpt_state), KO(RtState, active_handles), KO(RtState, cgraphs), KO(RtState, colred_eager_ws),"
+      "  KO(RtState, colred_ev), KO(RtState, colred_ev_pending), KO(RtState, cu.aux_ev_join), KO(RtState, cu.aux_forked),"
+      "  KO(RtState, cu.aux_saved_stream), KO(RtState, cu.aux_stream), KO(RtState, cu.awq_qw_alloc),"
+      "  KO(RtState, cu.awq_qw_buf), KO(RtState, cu.awq_qz_alloc), KO(RtState, cu.awq_qz_buf), KO(RtState, cu.awq_sc_alloc),"
+      "  KO(RtState, cu.awq_sc_buf), KO(RtState, cu.awq_xperm_alloc), KO(RtState, cu.awq_xperm_buf),"
+      "  KO(RtState, cu.cap_origin_sid), KO(RtState, cu.cap_origin_stream), KO(RtState, cu.cap_rejoin_ev),"
+      "  KO(RtState, cu.capture_stuck), KO(RtState, cu.capturing_gid), KO(RtState, cu.ctx), KO(RtState, cu.cuCtxSetCurrent),"
+      "  KO(RtState, cu.cuEventCreate), KO(RtState, cu.cuEventDestroy_v2), KO(RtState, cu.cuEventRecord),"
+      "  KO(RtState, cu.cuEventSynchronize), KO(RtState, cu.cuFuncGetAttribute), KO(RtState, cu.cuGraphDestroy),"
+      "  KO(RtState, cu.cuGraphExecDestroy), KO(RtState, cu.cuGraphInstantiateWithFlags), KO(RtState, cu.cuLaunchKernel),"
+      "  KO(RtState, cu.cuMemAlloc_v2), KO(RtState, cu.cuMemFree_v2), KO(RtState, cu.cuMemcpyDtoH_v2),"
+      "  KO(RtState, cu.cuMemcpyHtoDAsync_v2), KO(RtState, cu.cuMemcpyHtoD_v2), KO(RtState, cu.cuMemsetD32Async),"
+      "  KO(RtState, cu.cuMemsetD8Async), KO(RtState, cu.cuModuleLoadDataEx), KO(RtState, cu.cuModuleUnload),"
+      "  KO(RtState, cu.cuStreamCreate), KO(RtState, cu.cuStreamDestroy_v2), KO(RtState, cu.cuStreamEndCapture),"
+      "  KO(RtState, cu.cuStreamGetCaptureInfo_v2), KO(RtState, cu.cuStreamSynchronize),"
+      "  KO(RtState, cu.cuThreadExchangeStreamCaptureMode), KO(RtState, cu.deferred_private_ws_head),"
+      "  KO(RtState, cu.deferred_private_ws_tail), KO(RtState, cu.dl_handle), KO(RtState, cu.ev_start),"
+      "  KO(RtState, cu.ev_stop), KO(RtState, cu.interact_bmm), KO(RtState, cu.interact_bmm_teardown),"
+      "  KO(RtState, cu.is_capturing), KO(RtState, cu.is_mock), KO(RtState, cu.loaded), KO(RtState, cu.lora_fn),"
+      "  KO(RtState, cu.lora_mod), KO(RtState, cu.lora_scratch), KO(RtState, cu.max_smem_per_block_optin),"
+      "  KO(RtState, cu.nvfp4_aux_stream), KO(RtState, cu.nvfp4_deq_done[0]), KO(RtState, cu.restore_quarantine_slot),"
+      "  KO(RtState, cu.stream), KO(RtState, cu.sv_gemv_off), KO(RtState, cu.sv_mod), KO(RtState, cu.sv_tc_all),"
+      "  KO(RtState, cu.sv_tc_off), KO(RtState, cu_pool_len), KO(RtState, cublas), KO(RtState, cublas.cublasDestroy_v2),"
+      "  KO(RtState, cublas.cublasGemmEx), KO(RtState, cublas.cublasSetMathMode), KO(RtState, cublas.cublasSetWorkspace_v2),"
+      "  KO(RtState, cublas.handle), KO(RtState, cublas.loaded), KO(RtState, cublas.n_ws), KO(RtState, cublas.ws[0].ptr),"
+      "  KO(RtState, cublas.ws[0].stream), KO(RtState, cublas.ws[1].ptr), KO(RtState, cublas.ws[1].stream),"
+      "  KO(RtState, cublas.ws[2].ptr), KO(RtState, cublas.ws[2].stream), KO(RtState, cublaslt), KO(RtState, dir_fd),"
+      "  KO(RtState, dlpack_pool_ev), KO(RtState, dlpack_pool_ev_pending), KO(RtState, dlpack_saved_stream),"
+      "  KO(RtState, dlpack_stream_active), KO(RtState, ds_state), KO(RtState, is_cuda), KO(RtState, kernel_bump),"
+      "  KO(RtState, kernel_count), KO(RtState, kernel_free_top), KO(RtState, kernel_ht), KO(RtState, kernel_ht_used),"
+      "  KO(RtState, kernels), KO(RtState, km_state), KO(RtState, l4_state), KO(RtState, live_cgraph_count),"
+      "  KO(RtState, live_plan_cgraph_count), KO(RtState, llama3_model), KO(RtState, lock_fd), KO(RtState, mig_state),"
+      "  KO(RtState, mw_state), KO(RtState, mx_state), KO(RtState, omni_state), KO(RtState, ot_state),"
+      "  KO(RtState, plan_async_maybe), KO(RtState, plan_mmap), KO(RtState, plans), KO(RtState, poisoned),"
+      "  KO(RtState, q3ep_state), KO(RtState, q3vl_state), KO(RtState, scale8_state), KO(RtState, sm_arch),"
+      "  KO(RtState, streams_state), KO(RtState, tts_state), KO(RtState, wh_state), KO(RtTbeFastBwdArgs, B),"
+      "  KO(RtTbeFastBwdArgs, D), KO(RtTbeFastBwdArgs, R), KO(RtTbeFastBwdArgs, T), KO(RtTbeFastBwdArgs, acc),"
+      "  KO(RtTbeFastBwdArgs, bo), KO(RtTbeFastBwdArgs, dout), KO(RtTbeFastBwdArgs, eps), KO(RtTbeFastBwdArgs, idx),"
+      "  KO(RtTbeFastBwdArgs, inv_d), KO(RtTbeFastBwdArgs, lr), KO(RtTbeFastBwdArgs, ro), KO(RtTbeFastBwdArgs, w),"
+      "  KO(RtTbeFastFns, heads), KO(RtTbeFastFns, hist), KO(RtTbeFastFns, keys), KO(RtTbeFastFns, long4),"
+      "  KO(RtTbeFastFns, owner), KO(RtTbeFastFns, scan), KO(RtTbeFastFns, scatter), KO(RtTbeFastFns, upd4),"
+      "  KO(RtTtsState, mod), KO(RtWhisperState, mod), KF(c6b_count_mod_load), KF(c6b_errno_clear), KF(c6b_errno_get),"
+      "  KF(c6b_ext_count_mem_free), KF(c6b_ext_count_mod_load), KF(c6b_ext_count_mod_unload), KF(c6b_ext_fail_event_create),"
+      "  KF(c6b_ext_track_poison_free), KF(c6b_ext_track_poison_unload), KF(c6b_fail_memset), KF(c6b_llama3_agree),"
+      "  KF(c6b_llama3_capture), KF(c6b_llama3_capture_control), KF(c6b_llama3_commit), KF(c6b_psn_alloc),"
+      "  KF(c6b_psn_ev_sync), KF(c6b_psn_launch), KF(c6b_psn_memset), KF(c6b_psn_memset32), KF(c6b_q_alloc), KF(c6b_q_free),"
+      "  KF(c6b_q_gexec_free), KF(c6b_q_ginst), KF(c6b_q_mod_load), KF(c6b_q_mod_unload), KF(c6b_tbf_launch),"
+      "  KF(c6b_tbf_memset32), KF(c6b_track_mod_unload), KF(c6b_w31d_check_stream_destroy), KF(c6b_w31d_count_event_sync),"
+      "  KF(c6b_w31d_count_htod), KF(c6b_w31d_count_htod_async), KF(c6b_w31d_count_stream_sync), KF(c6b_w31d_exch_mode),"
+      "  KF(c6b_w31d_fail_launch_cap), KF(c6b_w31d_mem_alloc), KF(c6b_w31d_mem_free), KF(c6b_w31d_mock_cublas_destroy),"
+      "  KF(c6b_w31d_mock_cublaslt_destroy), KF(c6b_w31d_mock_end_cap), KF(c6b_w31d_mock_ev_destroy),"
+      "  KF(c6b_w31d_mock_event_record_rejoin), KF(c6b_w31d_mock_gemm_ex), KF(c6b_w31d_mock_get_cap_info),"
+      "  KF(c6b_w31d_mock_host_free), KF(c6b_w31d_mock_host_unreg), KF(c6b_w31d_mock_lora_launch),"
+      "  KF(c6b_w31d_mock_mod_unload), KF(c6b_w31d_mock_nccl_abort), KF(c6b_w31d_mock_nccl_allgather),"
+      "  KF(c6b_w31d_mock_nccl_destroy), KF(c6b_w31d_mock_set_math), KF(c6b_w31d_mock_set_ws),"
+      "  KF(c6b_w31d_mock_stream_destroy), KF(c6b_w31d_synth_alloc), KF(c6b_w31d_synth_exec_destroy),"
+      "  KF(c6b_w31d_synth_free), KF(c6b_wait_child), KF(c6b_wu_fail_dist_sync), KF(c6b_wu_launch), KF(c6b_wu_sync),"
+      "  KF(exec_compute_op), KF(rt_awq_ensure_buf), KF(rt_blob_find), KF(rt_blob_unlink), KF(rt_cg_capture_stream_ws),"
+      "  KF(rt_cgraph_abort_capture), KF(rt_cgraph_begin), KF(rt_cgraph_begin_decl), KF(rt_cgraph_end), KF(rt_cgraph_lookup),")
+    "\n"))
+
+;; Bridge table part C: closes the table.
+(def- shim-tbl-c-src () -> str
+  (string-join
+    (list
+      "  KF(rt_cgraph_mark_failed), KF(rt_cgraph_shutdown_all_prepare), KF(rt_cleanup_all_ex),"
+      "  KF(rt_cublas_defer_stuck_handle), KF(rt_cublas_stuck_handle_at), KF(rt_cublas_stuck_handle_count),"
+      "  KF(rt_cublas_stuck_handle_dropped), KF(rt_cuda_capture_state), KF(rt_cuda_colred_teardown),"
+      "  KF(rt_cuda_ep8t_try_dispatch), KF(rt_cuda_free_dev), KF(rt_cuda_init_ex), KF(rt_cuda_interact_bmm_graph_scratch),"
+      "  KF(rt_cuda_interact_bmm_teardown), KF(rt_cuda_lora_teardown), KF(rt_cuda_mem_alloc_cap_safe),"
+      "  KF(rt_cuda_serve_try_dispatch), KF(rt_cuda_streams_shutdown), KF(rt_cuda_streams_sync_comm),"
+      "  KF(rt_cuda_unload_mod_safe), KF(rt_dist_close_group_ex), KF(rt_dist_graph_abort_pg_stuck),"
+      "  KF(rt_dist_graph_abort_stuck), KF(rt_dist_graph_declare), KF(rt_ds_ensure_module), KF(rt_ep8t_buf_ensure),"
+      "  KF(rt_ep8t_ensure_module), KF(rt_ep8t_shutdown), KF(rt_fnv1a_bytes), KF(rt_fx_enabled), KF(rt_kernel_free_rebuild),"
+      "  KF(rt_kernel_free_slot), KF(rt_kernel_ht_find), KF(rt_kernel_ht_insert), KF(rt_kernel_ht_rehash),"
+      "  KF(rt_kernel_ht_remove), KF(rt_kernel_identity_hash), KF(rt_kernel_load), KF(rt_kernels_cleanup),"
+      "  KF(rt_km_ensure_module), KF(rt_kvq_ensure), KF(rt_kvq_ensure_ws), KF(rt_kvq_reclaim_dead_streams),"
+      "  KF(rt_kvx_cleanup), KF(rt_kvx_ensure_init), KF(rt_kvx_recv_commit), KF(rt_kvx_recv_poll),"
+      "  KF(rt_kvx_release_staging), KF(rt_kvx_try_dispatch), KF(rt_l4_ensure_module), KF(rt_llama3_close),"
+      "  KF(rt_lookup_handle), KF(rt_lora_qlora), KF(rt_lt_graphs_live), KF(rt_mig_recv_commit), KF(rt_mig_state),"
+      "  KF(rt_mw_ensure_module), KF(rt_mx_ensure_module), KF(rt_nccl_opt_shutdown), KF(rt_nccl_pack_capture_ready),"
+      "  KF(rt_nccl_pack_ensure), KF(rt_nccl_pack_init), KF(rt_nccl_pack_upload_cap), KF(rt_omni_ensure_module),"
+      "  KF(rt_ot_ensure_module), KF(rt_p2p_ar_teardown), KF(rt_pa_ensure), KF(rt_pa_ensure_ws),"
+      "  KF(rt_pa_reclaim_dead_streams), KF(rt_plan_cg_set_exec), KF(rt_plan_exec_alloc), KF(rt_plan_free_with_cg),"
+      "  KF(rt_plan_has_dirty_zero_once), KF(rt_plan_holds_cuda), KF(rt_plan_lookup), KF(rt_plan_scratch_mark_dirty),"
+      "  KF(rt_q3ep_ensure_module), KF(rt_q3vl_ensure_module), KF(rt_scale8_ensure_mod), KF(rt_stream_is_live),"
+      "  KF(rt_streams_cleanup_unjoined), KF(rt_streams_ensure_copy), KF(rt_streams_rejoin_captured),"
+      "  KF(rt_sv_ensure_module), KF(rt_sv_w4_use_tc), KF(rt_tbe_fast_bwd_launch), KF(rt_tbe_fast_layout),"
+      "  KF(rt_tts_ensure_module), KF(rt_wh_ensure_module), KG(g_dg_pending, gen), KG(g_dg_pending, on),"
+      "  KG(g_dg_pending, pg), KG(g_ep8t, a2a_bytes), KG(g_ep8t, a2a_calls), KG(g_ep8t, a2a_ms), KG(g_ep8t, mod),"
+      "  KG(g_ep8t, owner), KG(g_ep8t, plans[0].c_local_x), KG(g_ep8t, plans[0].c_local_x.ptr), KG(g_ep8t, plans[0].c_recv),"
+      "  KG(g_ep8t, plans[0].c_recv.ptr), KG(g_ep8t, plans[0].has_cache), KG(g_ep8t, plans[0].has_comm_cache),"
+      "  KG(g_ep8t, plans[0].valid), KG(g_fx, cuMemFreeHost), KG(g_fx, dbuf), KG(g_fx, enabled), KG(g_fx, hbuf),"
+      "  KG(g_fx, hbuf_pinned), KG(g_fx, mod), KG(g_fx, vd_host), KG(g_kvx, async_pending), KG(g_kvx, ctx), KG(g_kvx, mod),"
+      "  KG(g_kvx, owner), KG(g_kvx, ready), KG(g_kvx, stage_buf), KG(g_kvx, stage_cap), KG(g_nccl, dl_handle),"
+      "  KG(g_nccl, loaded), KG(g_nccl, ncclAllGather), KG(g_nccl, ncclCommAbort), KG(g_nccl, ncclCommDestroy),"
+      "  KG(g_nccl_p2p, bf16_cast_mod), KG(g_nccl_p2p, ctrl_host[0]), KG(g_nccl_p2p, cuMemHostUnregister),"
+      "  KG(g_nccl_p2p, cuStreamQuery), KG(g_nccl_p2p, cu_dl_handle), KG(g_nccl_p2p, cu_tried), KG(g_nccl_p2p, dev_gen[0]),"
+      "  KG(g_nccl_p2p, ncclCommAbort), KG(g_nccl_p2p, p2p_mod), KG(g_nccl_p2p, tried), KG(g_nccl_pack, cuMemFreeHost),"
+      "  KG(g_nccl_pack, dev_desc), KG(g_nccl_pack, host_desc), KG(g_nccl_pack, host_pinned), KG(g_nccl_pack, mod),"
+      "  KG(g_nccl_pack, owner), KG(g_nccl_pack, tried), KG(g_nccl_pack, unsafe), KG(g_nccl_pack, usable),"
+      "  KG(g_osg, cuMemFreeHost), KG(g_osg, cuMemHostUnregister), KS(C6bAllocRec), KS(RtCompiledPlan), KS(RtCublasLt),"
+      "  KS(RtCudaGraph), KS(RtCudaScratch), KS(RtDistGroup), KS(RtFfiTensorView), KS(RtInteractBmmState), KS(RtKernel),"
+      "  KS(RtKvqStreamWs), KS(RtL3pp), KS(RtLlama3Model), KS(RtPaStreamWs), KS(RtPlanCgBuf), KS(RtPlanMmapCache),"
+      "  KS(RtPlanOp), KS(RtSlot), KS(RtState), KS(RtTbeFastBwdArgs), KS(RtTbeFastFns), KS(RtTbeFastLayout), KS(g_c6b_arena),"
+      "  KS(g_c6b_arena_n), KS(g_c6b_ext_mem_frees), KS(g_c6b_ext_mod_loads), KS(g_c6b_ext_mod_unloads),"
+      "  KS(g_c6b_ext_orig_mem_free), KS(g_c6b_ext_orig_mod_load), KS(g_c6b_ext_orig_mod_unload), KS(g_c6b_ext_poison_awq),"
+      "  KS(g_c6b_ext_poison_hits), KS(g_c6b_ext_poison_mods), KS(g_c6b_ext_poison_nawq), KS(g_c6b_ext_poison_nmods),"
+      "  KS(g_c6b_memset_fail), KS(g_c6b_memset_orig), KS(g_c6b_mod_load_calls), KS(g_c6b_mod_load_orig),"
+      "  KS(g_c6b_mod_unload_calls), KS(g_c6b_mod_unload_orig), KS(g_c6b_psn_armed), KS(g_c6b_psn_drv_calls),"
+      "  KS(g_c6b_psn_orig_alloc), KS(g_c6b_psn_orig_ev_sync), KS(g_c6b_psn_orig_launch), KS(g_c6b_psn_orig_memset),"
+      "  KS(g_c6b_psn_orig_memset32), KS(g_c6b_q_dev), KS(g_c6b_q_dev_n), KS(g_c6b_q_exec), KS(g_c6b_q_exec_n),"
+      "  KS(g_c6b_q_mod), KS(g_c6b_q_mod_n), KS(g_c6b_q_orig_alloc), KS(g_c6b_q_orig_free), KS(g_c6b_q_orig_gexec_free),"
+      "  KS(g_c6b_q_orig_ginst), KS(g_c6b_q_orig_mod_load), KS(g_c6b_q_orig_mod_unload), KS(g_c6b_q_overflow),"
+      "  KS(g_c6b_tbf_fail_fn), KS(g_c6b_tbf_launches), KS(g_c6b_w31d_active_rt), KS(g_c6b_w31d_alloc_calls),"
+      "  KS(g_c6b_w31d_cap_info_rc), KS(g_c6b_w31d_cap_info_status), KS(g_c6b_w31d_cap_stuck_stream),"
+      "  KS(g_c6b_w31d_cublas_destroy_calls), KS(g_c6b_w31d_cublaslt_destroy_calls), KS(g_c6b_w31d_destroy_calls),"
+      "  KS(g_c6b_w31d_destroy_check_kv), KS(g_c6b_w31d_destroy_check_pa), KS(g_c6b_w31d_destroy_kv_nsws),"
+      "  KS(g_c6b_w31d_destroy_pa_nsws), KS(g_c6b_w31d_double_frees), KS(g_c6b_w31d_end_cap_calls),"
+      "  KS(g_c6b_w31d_end_cap_mode), KS(g_c6b_w31d_ev_destroy_calls), KS(g_c6b_w31d_event_sync_calls),"
+      "  KS(g_c6b_w31d_exch_calls), KS(g_c6b_w31d_exch_fail_on), KS(g_c6b_w31d_exec_destroy_calls),"
+      "  KS(g_c6b_w31d_fail_allocs), KS(g_c6b_w31d_fail_free_ptr), KS(g_c6b_w31d_fail_launch_in_cap),"
+      "  KS(g_c6b_w31d_host_free_calls), KS(g_c6b_w31d_host_unreg_calls), KS(g_c6b_w31d_live_allocs),"
+      "  KS(g_c6b_w31d_lora_dequant_scratch), KS(g_c6b_w31d_lora_fn_dequant), KS(g_c6b_w31d_lora_fn_linear),"
+      "  KS(g_c6b_w31d_lora_fn_project), KS(g_c6b_w31d_lora_gemm_calls), KS(g_c6b_w31d_lora_gemm_scratch),"
+      "  KS(g_c6b_w31d_lora_last_ws), KS(g_c6b_w31d_lora_simt_launches), KS(g_c6b_w31d_lora_tc_launches),"
+      "  KS(g_c6b_w31d_midcap_frees), KS(g_c6b_w31d_mod_unload_calls), KS(g_c6b_w31d_n_rejoined), KS(g_c6b_w31d_n_withheld),"
+      "  KS(g_c6b_w31d_nccl_abort_calls), KS(g_c6b_w31d_nccl_ag_calls), KS(g_c6b_w31d_nccl_ag_op),"
+      "  KS(g_c6b_w31d_nccl_destroy_calls), KS(g_c6b_w31d_nrecs), KS(g_c6b_w31d_orig_alloc), KS(g_c6b_w31d_orig_end_cap),"
+      "  KS(g_c6b_w31d_orig_ev_record), KS(g_c6b_w31d_orig_event_sync), KS(g_c6b_w31d_orig_exch_mode),"
+      "  KS(g_c6b_w31d_orig_free), KS(g_c6b_w31d_orig_get_cap), KS(g_c6b_w31d_orig_launch),"
+      "  KS(g_c6b_w31d_orig_stream_destroy), KS(g_c6b_w31d_orig_stream_sync), KS(g_c6b_w31d_post_endcap_frees),"
+      "  KS(g_c6b_w31d_post_endcap_syncs), KS(g_c6b_w31d_recs), KS(g_c6b_w31d_rejoined_streams),"
+      "  KS(g_c6b_w31d_staging_calls), KS(g_c6b_w31d_stream_destroy_calls), KS(g_c6b_w31d_stream_sync_calls),"
+      "  KS(g_c6b_w31d_synth_free_calls), KS(g_c6b_w31d_synth_next), KS(g_c6b_w31d_withheld), KS(g_c6b_w31d_withhold_free),"
+      "  KS(g_c6b_wu_active_at_eager), KS(g_c6b_wu_active_at_sync), KS(g_c6b_wu_eager_launched),"
+      "  KS(g_c6b_wu_fail_drain_sync), KS(g_c6b_wu_failed), KS(g_c6b_wu_orig_launch), KS(g_c6b_wu_orig_sync),"
+      "  KS(g_c6b_wu_pl), KS(g_c6b_wu_rt), KS(g_c6b_wu_syncs_before_eager), KS(g_dg_pending), KS(g_dgraph[0]),"
+      "  KS(g_dist_groups[0]), KS(g_dma[0]), KS(g_dma_cap[0]), KS(g_ep8t), KS(g_fx), KS(g_hr[0]), KS(g_kvx), KS(g_nccl),"
+      "  KS(g_nccl_p2p), KS(g_nccl_pack), KS(g_osg), KS(g_rt_cuda_cast[0]),"
+      "};")
+    "\n"))
+
+;; Shim tail: sorted bsearch lookup c6b_k (duplicate names abort), the FFI lock / slot / context-binding forwarders, and the
+;; _Thread_local registry-owner accessors.
+(def- shim-tail-src () -> str
+  (string-join
+    (list
+      "static int c6b_k_cmp(const void *a, const void *b) { return strcmp(((const C6bK *)a)->n, ((const C6bK *)b)->n); }"
+      "static pthread_once_t g_c6b_k_once = PTHREAD_ONCE_INIT;"
+      "static void c6b_k_init(void) {"
+      "  qsort(g_c6b_k, C6B_N(g_c6b_k), sizeof(g_c6b_k[0]), c6b_k_cmp);"
+      "  for (size_t i = 1; i < C6B_N(g_c6b_k); ++i) {"
+      "    if (strcmp(g_c6b_k[i - 1].n, g_c6b_k[i].n) == 0) {"
+      "      fprintf(stderr, \"c6b_k: duplicate bridge table entry %s\\n\", g_c6b_k[i].n);"
+      "      abort();"
+      "    }"
+      "  }"
+      "}"
+      "uint64_t c6b_k(const char *name) {"
+      "  pthread_once(&g_c6b_k_once, c6b_k_init);"
+      "  C6bK key = { name, 0u, NULL };"
+      "  const C6bK *hit = (const C6bK *)bsearch(&key, g_c6b_k, C6B_N(g_c6b_k), sizeof(g_c6b_k[0]), c6b_k_cmp);"
+      "  return hit ? (hit->p ? (uint64_t)(uintptr_t)hit->p : hit->v) : UINT64_MAX;"
+      "}"
+      "void c6b_ffi_lock(void) { ffi_lock(); }"
+      "void c6b_ffi_unlock(void) { ffi_unlock(); }"
+      "void *c6b_find_rt(void *h) { FfiCtxSlot *s = ffi_find_slot((RtFfiState *)h); return s ? s->st : NULL; }"
+      "int32_t c6b_bind_cuda(void *st) { return ffi_bind_cuda((RtState *)st); }"
+      "void c6b_unbind_cuda(void *st) { ffi_unbind_cuda((RtState *)st); }"
+      "void *c6b_owner_get(void) { return (void *)(uintptr_t)g_rt_reg_owner; }"
+      "void c6b_owner_set(void *p) { g_rt_reg_owner = p; }")
+    "\n"))
+
+;; Concatenates all C whitebox bridge shim sections into one C11 translation unit.
+(def- build-shim-src () -> str
+  (string-join
+    (list (shim-head-src) (shim-hooks-a-src) (shim-hooks-b-src) (shim-hooks-c-src) (shim-w31d-a-src) (shim-w31d-b-src)
+          (shim-w31d-c-src) (shim-w31d-d-src) (shim-w31d-e-src) (shim-tbl-a-src) (shim-tbl-b-src) (shim-tbl-c-src) (shim-tail-src))
+    "\n"))
+
+;; The two Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source actors), where actors is
+;; "actors" for the suite that spawns Alien !actors (the M5 worker threads) and "" for a suite that never does.
+(def- suites () -> (list (vec str))
+  (list (vec "mock" "tests/ml/m21_rt_cuda_mock_cabi_test.aln" "actors")
+        (vec "w31d" "tests/ml/m21_rt_cuda_w31d_cabi_test.aln" "")))
+
+;; Alien's runtime spawns every `spawn`ed actor with rt_pal_spawn_thread and never joins it, so a finished actor thread keeps
+;; its glibc DTV block, and the dynamic-TLS entry it allocated for the dlopen'ed CUDA mock, "possibly lost" (Valgrind), and
+;; shows up as a thread leak (TSan). The Valgrind suppressions name ONLY the actor spawn builtin (rt_b_spawn directly above
+;; rt_pal_spawn_thread) and the actor thread entry (rt_w2p_actor_child_entry directly above rt_thr_pthread_start); a
+;; possibly-lost block or leaked thread created anywhere else (the C runtime's own threads included) still fails the run.
+;; Both files apply only to the suite that spawns actors (see suites).
+(def- valgrind-supp-src () -> str
+  (string-join
+    (list "{" "   alien_actor_thread_tls_dtv" "   Memcheck:Leak" "   match-leak-kinds: possible" "   fun:calloc" "   ..."
+          "   fun:allocate_dtv" "   ..." "   fun:pthread_create*" "   fun:rt_pal_spawn_thread" "   fun:rt_b_spawn" "}"
+          "{" "   alien_actor_thread_dynamic_tls" "   Memcheck:Leak" "   match-leak-kinds: possible" "   fun:malloc" "   ..."
+          "   fun:tls_get_addr_tail" "   ..." "   fun:rt_w2p_actor_child_entry" "   fun:rt_thr_pthread_start" "}" "")
+    "\n"))
+
+;; TSan suppression file body: thread-leak reports whose creation stack contains the Alien actor spawn symbol (TSan's
+;; creation stack ends at rt_pal_spawn_thread, so the file is passed only to the suite that spawns actors).
+(def- tsan-supp-src () -> str "thread:rt_pal_spawn_thread\n")
+
+;; Path of the generated Valgrind suppression file (written into the whitespace-free private fixture dir).
+(def- valgrind-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m21_actor_tls.supp"))
+
+;; Path of the generated TSan suppression file (written into the whitespace-free private fixture dir).
+(def- tsan-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m21_actor_threads.tsan.supp"))
+
+;; Returns true on x86_64 hosts (for Valgrind -mno-avx512f and native AVX-512 default flags).
+(def- x86-64-host? () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
+
+;; Returns true when the host path contains ASCII whitespace (fixture paths must be whitespace-free).
+(def- has-ws? ((sv str)) -> bool
+  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
+
+;; Resolves optional M21_TIMEOUT_SEC (positive integer); defaults to 300s (normal) or 900s (Valgrind).
+(def- resolve-timeout-sec ((want-vg bool)) -> i64 !exec
+  (let ((raw (sh/getenv "M21_TIMEOUT_SEC")))
+    (if (or (null raw) (fx= (len raw) 0))
+      (if want-vg 900 300)
+      (let ((v (s/parse-int-strict raw)))
+        (if (and (not (null v)) (fx> v 0)) v -1)))))
+
+;; Resolves effective C flags: Valgrind on x86_64 disables AVX-512; the default is -O3 (plus -march=native on x86_64).
+(def- resolve-eff-cf ((cf (list str)) (want-vg bool) (is-x64 bool)) -> (list str)
+  (cond
+    ((and want-vg is-x64) (append (if (null cf) (list "-O2") cf) (list "-mno-avx512f")))
+    ((not (null cf)) cf)
+    (is-x64 (list "-O3" "-march=native"))
+    (t (list "-O3"))))
+
+;; Allocates a private whitespace-free fixture directory (the suites' CWD); falls back to mktemp under /tmp.
+(def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)
+  (if (not (has-ws? tmp))
+    (let ((d (sh/path-join tmp "fix")))
+      (sh/mkdir-p d)
+      (cons d nil))
+    (let ((r (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_m21_fix_XXXXXX") "")))
+      (if (fx= (at r 0) 0) (cons (s/trim (at r 1)) t) (cons "" nil)))))
+
+;; Writes the Valgrind and TSan actor-thread suppression files into the private fixture dir.
+(def- write-supps! ((fix-dir str)) -> any (!io !fs)
+  (write-file (valgrind-supp-path fix-dir) (valgrind-supp-src))
+  (write-file (tsan-supp-path fix-dir) (tsan-supp-src)))
+
+;; True when out has a line starting with marker.
+(def- has-line-prefix? ((out str) (marker str)) -> bool
+  (or (s/starts-with out marker) (s/contains out (cat "\n" marker))))
+
+;; Mock-CUDA env for one suite run; the TSan actor-thread suppressions are appended to TSAN_OPTIONS only when actors.
+(def- suite-env ((mock-so str) (fix-dir str) (actors bool) (vg (? str))) -> (list (pair str str)) !exec
+  (let* ((tsan-cur (or (sh/getenv "TSAN_OPTIONS") ""))
+         (base (list (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" mock-so)))
+         (env (if actors
+                (cons (cons "TSAN_OPTIONS" (cat tsan-cur (if (fx> (len tsan-cur) 0) ":" "") "suppressions=" (tsan-supp-path fix-dir))) base)
+                base)))
+    (if (null vg) env (cons (cons "ALIEN_ML_VALGRIND" "1") env))))
+
+;; Runs one compiled suite binary (optionally under Valgrind) with the mock-CUDA env, a fixture dir argv, and a hard timeout;
+;; passes only when it exits 0 AND prints its own "[PASS] m21_rt_cuda_<label>:" summary line. The actor-thread suppressions
+;; are passed only when actors.
+(def- run-test-bin! ((label str) (test-bin str) (mock-so str) (fix-dir str) (actors bool) (vg (? str)) (tmo i64))
+    -> bool (!io !fs-ro !exec !try)
+  (let* ((env (suite-env mock-so fix-dir actors vg))
+         (argv (if (null vg)
+                 (list test-bin fix-dir)
+                 (append (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible")
+                         (append (if actors (list (cat "--suppressions=" (valgrind-supp-path fix-dir))) nil) (list test-bin fix-dir)))))
+         (marker (cat "[PASS] m21_rt_cuda_" label ":"))
+         (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
+    (if (not (eq (at r 0) 'ok))
+      (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label ": exec error: " (str (at r 1)))) nil)
+      (let* ((run (at r 1))
+             (rc (at run 0))
+             (has-pass (has-line-prefix? (at run 1) marker))
+             (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+        (cond
+          ((or (fx= rc 124) (fx= rc 137))
+           (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label " timed out after " (str tmo) "s (rc=" (str rc) ")")))
+          ((and (fx= rc 0) (not has-pass))
+           (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " label " exited 0 without its " marker " line")))
+          (t nil))
+        (and (fx= rc 0) has-pass io-ok)))))
+
+;; Compiles one Pure-Alien suite to an object, links it with the shared shim object and leaves, and runs it.
+(def- build-and-run-suite! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
+                            (tmp str) (shim-o str) (leaves (list str)) (suite (vec str))
+                            (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((label (at suite 0))
+         (src (at suite 1))
+         (test-o (sh/path-join tmp (cat "m21_" label "_cabi_test.o")))
+         (test-bin (sh/path-join tmp (cat "m21_" label "_cabi_test")))
+         (actors (equal (at suite 2) "actors"))
+         (ok-aln (ch/run-step! (cat "compile " src)
+                               (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" src "--out-obj" test-o)))
+         (link-cmd (append cc-cmd
+                           (append eff-cf
+                                   (append ldf
+                                           (append (list test-o shim-o)
+                                                   (append leaves (append (list "-o" test-bin "-pthread" "-ldl" "-lm") ldlibs))))))))
+    (and ok-aln
+         (ch/run-step! (cat "link " test-bin) link-cmd)
+         (run-test-bin! label test-bin mock-so fix-dir actors vg tmo))))
+
+;; Runs every suite in order, stopping at the first failure.
+(def- run-suites! ((cc-cmd (list str)) (alien str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
+                   (tmp str) (shim-o str) (leaves (list str)) (ss (list (vec str)))
+                   (mock-so str) (fix-dir str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null ss)
+    t
+    (and (build-and-run-suite! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (car ss) mock-so fix-dir vg tmo)
+         (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o leaves (cdr ss) mock-so fix-dir vg tmo))))
+
+;; Splits the leaf / overlay builder output into (compile-flags . objs): every "-D..." macro and "-I..." overlay dir goes to the
+;; shim compile line, every object path goes to the link line; any other flag fails closed.
+(def- split-leaf-flags ((fs (list str)) (cflags (list str)) (objs (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null fs) (cons (reverse cflags) (reverse objs)))
+    ((or (s/starts-with (car fs) "-D") (s/starts-with (car fs) "-I")) (split-leaf-flags (cdr fs) (cons (car fs) cflags) objs))
+    ((s/starts-with (car fs) "-") (error (cat "m21_rt_cuda_selftest: unexpected leaf / overlay flag: " (car fs))))
+    (t (split-leaf-flags (cdr fs) cflags (cons (car fs) objs)))))
+
+;; Emits the Pure-Alien PTX overlay headers and builds every freestanding leaf they need into tmp (selector "ptx"); returns
+;; the (compile-flags . objs) split; a failed build is an error.
+(def- build-overlay-flags ((tmp str)) -> (pair (list str) (list str)) (!fs !fs-ro !exec)
+  (let ((r (rb/emit-ptx-overlays-into "." tmp "ptx")))
+    (if (eq (car r) 'ok)
+      (split-leaf-flags (cdr r) nil nil)
+      (error (cat "m21_rt_cuda_selftest: PTX overlay / leaf build failed: " (str (cdr r)))))))
+
+;; The sanitizer flags (-fsanitize* / -fno-sanitize*) among cf, in order.
+(def- san-flags ((cf (list str))) -> (list str)
+  (cond
+    ((null cf) nil)
+    ((or (s/starts-with (car cf) "-fsanitize") (s/starts-with (car cf) "-fno-sanitize")) (cons (car cf) (san-flags (cdr cf))))
+    (t (san-flags (cdr cf)))))
+
+;; C flags for the context-tracking CUDA mock: -O2, plus -g -fno-omit-frame-pointer and every active sanitizer flag of the
+;; suites' effective C flags, so the dlopen'ed mock driver is instrumented by the same sanitizers as the shim and the suites.
+(def- mock-cflags ((eff-cf (list str))) -> (list str)
+  (let ((sf (san-flags eff-cf)))
+    (if (null sf) (list "-O2") (append (list "-O2" "-g" "-fno-omit-frame-pointer") sf))))
+
+;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) and mock-cflags (compile and shared-object link).
+(def- build-mock! ((cc-cmd (list str)) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((sh-flag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
+         (r (cm/build-ctx-mock cc-cmd (mock-cflags eff-cf) sh-flag alien-run tmp)))
+    (if (at r 0)
+      t
+      (progn (print-err (cat "[FAIL] build context-tracking CUDA mock:\n" (at r 2))) nil))))
+
+;; Builds the freestanding rt_lib leaves, PTX overlays + leaves, the context-tracking CUDA mock, and the one whitebox shim
+;; object; returns (ok . leaf-objects) where leaf-objects are the objects every suite binary links.
+(def- build-prereqs! ((cc-cmd (list str)) (alien str) (alien-run str) (cppf (list str)) (eff-cf (list str))
+                      (tmp str) (shim-o str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((ok-leaves (ch/run-step! "build rt_lib freestanding leaves"
+                                  (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--alien" alien)))
+         (ovl (if ok-leaves (build-overlay-flags tmp) (cons nil nil)))
+         (ok-mock (and ok-leaves (build-mock! cc-cmd alien-run eff-cf tmp)))
+         (shim-c (sh/path-join tmp "m21_wb_shim.c"))
+         (shim-cmd (append cc-cmd
+                           (append cppf
+                                   (append eff-cf
+                                           (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                                                   (append (car ovl) (list "-Iext/ml" "-c" shim-c "-o" shim-o)))))))
+         (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (cdr ovl))))
+    (write-file shim-c (build-shim-src))
+    (cons (and ok-leaves ok-mock (ch/run-step! "compile m21 whitebox shim (alien_ml_rt_lib.c whitebox-only)" shim-cmd)) leaves)))
+
+;; Builds shared fixtures once, then compiles, links, and runs the two Pure-Alien C-ABI suites.
+(def- run-suite! ((cc-cmd (list str)) (alien str) (alien-run str) (want-vg bool) (tmo i64)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tmp (ch/canonical-temp-dir raw-tmp)))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: cannot canonicalize temp dir: " raw-tmp)) nil)
+      (let ((vg (if want-vg (sh/which "valgrind") nil)))
+        (if (and want-vg (null vg))
+          (progn (print-err "[FAIL] m21_rt_cuda_selftest_ffi_test: M21_VALGRIND=1 requested but valgrind not found") nil)
+          (let* ((eff-cf (resolve-eff-cf cf want-vg (x86-64-host?)))
+                 (shim-o (sh/path-join tmp "m21_wb_shim.o"))
+                 (fp (make-fix-dir! tmp))
+                 (_supp (if (equal (car fp) "") nil (write-supps! (car fp))))
+                 (pre (if (equal (car fp) "") (cons nil nil) (build-prereqs! cc-cmd alien alien-run cppf eff-cf tmp shim-o)))
+                 (ok (and (car pre)
+                          (run-suites! cc-cmd alien eff-cf ldf ldlibs tmp shim-o (cdr pre) (suites)
+                                       (sh/path-join tmp "libcuda_ctxmock.so") (car fp) vg tmo))))
+            (if (cdr fp) (sh/rm-rf (car fp)) nil)
+            ok))))))
+
+;; Entrypoint: runs the Pure-Alien mock-CUDA rt_lib selftest suites (mock, w31d) against alien_ml_rt_lib.c.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((want-vg (equal (or (sh/getenv "M21_VALGRIND") "") "1"))
+         (tmo (resolve-timeout-sec want-vg)))
+    (cond
+      ((fx<= tmo 0)
+       (progn (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: invalid M21_TIMEOUT_SEC: " (or (sh/getenv "M21_TIMEOUT_SEC") ""))) 1))
+      ((null (sh/sys-which "timeout"))
+       (progn (print "[SKIP] m21_rt_cuda_selftest_ffi_test: timeout binary not found") 0))
+      (t (run-with-toolchain! want-vg tmo)))))
+
+;; Resolves the C compiler, flag quad, and Alien tools, then runs run-suite! inside a private temp dir.
+(def- run-with-toolchain! ((want-vg bool) (tmo i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "M21")
+    ((ch/CcErr msg) (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " msg)) 1)
+    ((ch/CcMissing reason) (print (cat "[SKIP] m21_rt_cuda_selftest_ffi_test: " reason)) 0)
+    ((ch/CcOk cc-cmd)
+     (match (ch/resolve-flag-quad "M21")
+       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m21_rt_cuda_selftest_ffi_test: " msg)) 1)
+       ((ch/FlagsOk cppf cf ldf ldlibs)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (alien-run (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+          (cond
+            ((null alien) (print "[SKIP] m21_rt_cuda_selftest_ffi_test: alien not found") 0)
+            ((null alien-run) (print "[SKIP] m21_rt_cuda_selftest_ffi_test: alien-run not found") 0)
+            (t
+             (let ((ok (sh/with-temp-dir "alien_m21_rtcs_"
+                                         (lambda (tmp) (run-suite! cc-cmd alien alien-run want-vg tmo cppf cf ldf ldlibs tmp)))))
+               (if ok
+                 (progn (print "[PASS] m21_rt_cuda_selftest: mock, w31d") 0)
+                 1))))))))))
