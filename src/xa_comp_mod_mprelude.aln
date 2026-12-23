@@ -2506,9 +2506,9 @@
          ;; Preserve the existing dump modes (including CT fixtures), and audit production module facts separately.
          (production-p (and m4b-p o2))
          (target (xa-air-ra-target-x64))
-         (nhr (if production-p (xa-be-x64-mk-nhr-ctx lfuncs target) nil))
+         (nhr (if production-p (xa-be-x64-mk-nhr-ctx-o2 lfuncs target (xa-cmod-o2-strict-p cmod0b)) nil))
          (facts (if production-p
-                  (list target (xa-be-x64-compute-sv-lbls lfuncs fn-lbl-map) (xa-be-x64-compute-nogc-fns lfuncs) nhr)
+                  (list target (xa-be-x64-compute-sv-lbls lfuncs fn-lbl-map) (xa-be-x64-compute-nogc-fns-o2 lfuncs (xa-cmod-o2-strict-p cmod0b)) nhr)
                   nil))
          (smir (xa-dump-air-mir-fns-loop lfuncs fn-lbl-map data-map cmod0b facts
                  (if production-p (xa-be-x64-ipra-init lfuncs nhr) nil) (cons "(\n" nil)))
