@@ -53,72 +53,75 @@ enum {
 #define RT_PTXZ_CUDA_ERROR_OUT_OF_MEMORY 2
 #define RT_PTXZ_CUDA_ERROR_INVALID_IMAGE 200
 
+/* Freestanding Typed Alien-S leaves (ext/ml/rt_ptx_codec_leaves.aln +
+ * ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln). */
+#ifndef ALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES
+#error "ext/ml/rt_ptx_codec.h requires -DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES + rt_w10b_path_cluster_leaves_a.o"
+#endif
+
+typedef struct { int64_t total, orig, crc, comp, scratch_bytes; } W10bPtxzPlan;
+_Static_assert(sizeof(W10bPtxzPlan) == 40 && offsetof(W10bPtxzPlan, total) == 0 && offsetof(W10bPtxzPlan, orig) == 8 &&
+                   offsetof(W10bPtxzPlan, crc) == 16 && offsetof(W10bPtxzPlan, comp) == 24 &&
+                   offsetof(W10bPtxzPlan, scratch_bytes) == 32 && sizeof(uintptr_t) == 8 && sizeof(size_t) == 8,
+               "W10bPtxzPlan layout");
+
+extern int64_t ptxz_as_crc32(const unsigned char *data, int64_t data_len, unsigned char *tab, int64_t tab_len);
+extern int64_t ptxz_lz_decode(const unsigned char *src, int64_t src_len, unsigned char *out, int64_t out_len,
+                              unsigned char *probs, int64_t probs_len);
+extern int64_t w10b_ptxz_plan_hdr(const uint8_t *blob, int64_t blen, int64_t avail, int64_t check_lz, uint8_t *out,
+                                  int64_t olen);
+extern int64_t w10b_ptxz_pool_lookup(int64_t img_addr, int64_t pool_base, int64_t pool_size, const uint8_t *index_bytes,
+                                     int64_t index_bytes_len, int64_t index_count);
+extern int64_t w10b_ptxz_slot_op(const uint8_t *name, int64_t nlen, uint8_t *keys, int64_t klen, uint8_t *vals,
+                                 int64_t vlen, int64_t cap, int64_t key, int64_t val, int64_t add);
+extern int64_t w10b_ptxz_map_rc(int64_t decode_rc, int64_t got_crc, int64_t want_crc, int64_t to_cuda);
+
 static inline uint32_t rt_ptxz_rd32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* True when img starts with the packed-PTX magic. */
-static inline int rt_ptxz_is_packed(const void *img) {
-    return img != NULL && memcmp(img, RT_PTXZ_MAGIC, 8) == 0;
-}
-
-/* Freestanding Typed Alien-S leaves (ext/ml/rt_ptx_codec_leaves.aln -> ext/ml/build/rt_ptx_codec_leaves.o). */
-extern int64_t ptxz_as_crc32(const unsigned char *data, int64_t data_len, unsigned char *tab, int64_t tab_len);
-extern int64_t ptxz_lz_decode(const unsigned char *src, int64_t src_len, unsigned char *out, int64_t out_len,
-                              unsigned char *probs, int64_t probs_len);
-
-/* zlib CRC-32 (polynomial 0xEDB88320) of n bytes; the 1 KiB table lives on the stack, so this is reentrant. */
-static inline uint32_t rt_ptxz_crc32(const unsigned char *p, size_t n) {
-    uint32_t tab[256];
-    static const unsigned char z = 0;
-    return (uint32_t)ptxz_as_crc32(p ? p : &z, (int64_t)n, (unsigned char *)tab, (int64_t)sizeof(tab));
-}
-
-/* Decodes an LZMA-Alone stream src[0, n) into exactly out_len bytes of out via Typed Alien-S ptxz_lz_decode.
- * Enforces strict fail-closed termination (rc.code == 0 and rc.pos == n on all streams; no trailing bytes or
- * superfluous EOS markers on known-size headers). */
-static inline int rt_lz_decode(const unsigned char *src, size_t n, unsigned char *out, size_t out_len) {
-    if (!src || !out || n < 18u || src[0] >= 225u) return RT_PTXZ_EFORMAT;
-    unsigned d = src[0], lc = d % 9u, lp = (d / 9u) % 5u, pb = d / 45u;
-    if (lc + lp > 4u || pb > 4u) return RT_PTXZ_EFORMAT;
-    size_t scratch_bytes = 24u + (1847u + ((size_t)0x300u << (lc + lp))) * sizeof(uint16_t);
-    unsigned char *scratch = (unsigned char *)malloc(scratch_bytes);
-    if (!scratch) return RT_PTXZ_ENOMEM;
-    int rc = (int)ptxz_lz_decode(src, (int64_t)n, out, (int64_t)out_len, scratch, (int64_t)scratch_bytes);
-    free(scratch);
-    return rc;
-}
-
 /* Total byte length (header + payload) a packed blob declares, or 0 when its header is invalid. */
 static inline size_t rt_ptxz_blob_size(const void *blob) {
-    if (!rt_ptxz_is_packed(blob)) return 0;
-    const unsigned char *b = (const unsigned char *)blob;
-    uint32_t orig = rt_ptxz_rd32(b + 8), comp = rt_ptxz_rd32(b + 16);
-    if (orig == 0u || orig > RT_PTXZ_MAX_ORIG || comp < 18u || comp > RT_PTXZ_MAX_COMP) return 0;
-    return (size_t)RT_PTXZ_HDR_BYTES + comp;
+    if (!blob) return 0;
+    W10bPtxzPlan pl;
+    return w10b_ptxz_plan_hdr((const uint8_t *)blob, (int64_t)RT_PTXZ_HDR_BYTES, 0, 0, (uint8_t *)&pl,
+                              (int64_t)sizeof(pl)) == 0
+               ? (size_t)pl.total
+               : 0u;
 }
 
 /* Decodes the packed blob blob[0, avail) into a fresh NUL-terminated heap buffer (*out, *out_len excludes the NUL)
- * after checking the header against avail, the exact decoded length and the CRC-32. The caller frees *out. */
+ * after checking the header against avail, the exact decoded length and the CRC-32. The caller frees *out.
+ * ptxz_lz_decode enforces strict fail-closed termination (rc.code == 0 and rc.pos == n on all streams; no trailing
+ * bytes or superfluous EOS markers on known-size headers), and ptxz_as_crc32 uses a reentrant 1 KiB stack table. */
 static inline int rt_ptxz_decode(const void *blob, size_t avail, char **out, size_t *out_len) {
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
-    if (!blob || !out || !out_len || avail < RT_PTXZ_HDR_BYTES) return RT_PTXZ_EFORMAT;
-    size_t total = rt_ptxz_blob_size(blob);
-    if (total == 0 || total > avail) return RT_PTXZ_EFORMAT;
-    const unsigned char *b = (const unsigned char *)blob;
-    size_t orig = rt_ptxz_rd32(b + 8);
-    unsigned char *buf = (unsigned char *)malloc(orig + 1u);
-    if (!buf) return RT_PTXZ_ENOMEM;
-    int rc = rt_lz_decode(b + RT_PTXZ_HDR_BYTES, total - RT_PTXZ_HDR_BYTES, buf, orig);
-    if (rc == RT_PTXZ_OK && rt_ptxz_crc32(buf, orig) != rt_ptxz_rd32(b + 12)) rc = RT_PTXZ_ECRC;
+    if (!blob || !out || !out_len || avail < RT_PTXZ_HDR_BYTES || avail > (size_t)INT64_MAX) return RT_PTXZ_EFORMAT;
+    W10bPtxzPlan pl;
+    if (w10b_ptxz_plan_hdr((const uint8_t *)blob, (int64_t)avail, (int64_t)avail, 1, (uint8_t *)&pl,
+                           (int64_t)sizeof(pl)) != 0)
+        return RT_PTXZ_EFORMAT;
+    unsigned char *buf = (unsigned char *)malloc((size_t)pl.orig + 1u);
+    unsigned char *scratch = buf ? (unsigned char *)malloc((size_t)pl.scratch_bytes) : NULL;
+    if (!buf || !scratch) {
+        free(scratch);
+        free(buf);
+        return RT_PTXZ_ENOMEM;
+    }
+    int rc = (int)ptxz_lz_decode((const unsigned char *)blob + RT_PTXZ_HDR_BYTES, pl.comp, buf, pl.orig, scratch,
+                                 pl.scratch_bytes);
+    free(scratch);
+    uint32_t tab[256];
+    uint32_t got_crc = rc == RT_PTXZ_OK ? (uint32_t)ptxz_as_crc32(buf, pl.orig, (unsigned char *)tab, sizeof(tab)) : 0u;
+    rc = (int)w10b_ptxz_map_rc(rc, (int64_t)got_crc, pl.crc, 0);
     if (rc != RT_PTXZ_OK) {
         free(buf);
         return rc;
     }
-    buf[orig] = 0;
+    buf[pl.orig] = 0;
     *out = (char *)buf;
-    *out_len = orig;
+    *out_len = (size_t)pl.orig;
     return RT_PTXZ_OK;
 }
 
@@ -146,15 +149,10 @@ extern const size_t rt_ptxz_index_count;
 
 /* Exact byte length of the packer-emitted blob starting at img, or 0 when img is not one. */
 static inline size_t rt_ptxz_registry_len(const void *img) {
-    uintptr_t p = (uintptr_t)img, b = (uintptr_t)rt_ptxz_pool;
-    if (p < b || p - b >= rt_ptxz_pool_size) return 0;
-    size_t off = (size_t)(p - b), lo = 0, hi = rt_ptxz_index_count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2u;
-        if ((size_t)rt_ptxz_index[mid][0] < off) lo = mid + 1u;
-        else hi = mid;
-    }
-    return lo < rt_ptxz_index_count && (size_t)rt_ptxz_index[lo][0] == off ? (size_t)rt_ptxz_index[lo][1] : 0u;
+    return (size_t)w10b_ptxz_pool_lookup((int64_t)(uintptr_t)img, (int64_t)(uintptr_t)rt_ptxz_pool,
+                                         (int64_t)rt_ptxz_pool_size, (const uint8_t *)rt_ptxz_index,
+                                         (int64_t)(rt_ptxz_index_count * sizeof(rt_ptxz_index[0])),
+                                         (int64_t)rt_ptxz_index_count);
 }
 #elif defined(RT_PTXZ_TEST_REGISTRY)
 #define RT_PTXZ_TEST_SLOTS 64
@@ -162,27 +160,24 @@ static inline size_t rt_ptxz_registry_len(const void *img) {
 /* Unit-test registry (ext/ml/test_rt_ptx_codec.c): adds (img, len) when add is set; returns the registered length of
  * img, or 0. */
 static inline size_t rt_ptxz_test_registry(const void *img, size_t len, int add) {
-    static const void *ptrs[RT_PTXZ_TEST_SLOTS];
-    static size_t lens[RT_PTXZ_TEST_SLOTS];
-    static size_t n = 0;
+    static uint64_t ptrs[RT_PTXZ_TEST_SLOTS], lens[RT_PTXZ_TEST_SLOTS];
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    size_t out = 0;
+    uint8_t z = 0;
     pthread_mutex_lock(&mu);
-    for (size_t i = 0; i < n && out == 0; ++i) {
-        if (ptrs[i] == img) out = lens[i];
-    }
-    if (add && out == 0 && n < RT_PTXZ_TEST_SLOTS) {
-        ptrs[n] = img;
-        lens[n++] = len;
-        out = len;
-    }
+    int64_t out = w10b_ptxz_slot_op(&z, 0, (uint8_t *)ptrs, (int64_t)sizeof(ptrs), (uint8_t *)lens,
+                                    (int64_t)sizeof(lens), RT_PTXZ_TEST_SLOTS, (int64_t)(uintptr_t)img, (int64_t)len,
+                                    add ? 1 : 0);
     pthread_mutex_unlock(&mu);
-    return out;
+    return out > 0 ? (size_t)out : 0u;
 }
 
-static inline void rt_ptxz_test_register(const void *img, size_t len) { (void)rt_ptxz_test_registry(img, len, 1); }
+static inline void rt_ptxz_test_register(const void *img, size_t len) {
+    (void)rt_ptxz_test_registry(img, len, 1);
+}
 
-static inline size_t rt_ptxz_registry_len(const void *img) { return rt_ptxz_test_registry(img, 0, 0); }
+static inline size_t rt_ptxz_registry_len(const void *img) {
+    return rt_ptxz_test_registry(img, 0, 0);
+}
 #else
 /* Without a registry nothing is packed: every image passes through. */
 static inline size_t rt_ptxz_registry_len(const void *img) {
@@ -202,7 +197,7 @@ static inline int rt_ptxz_load_with(rt_ptxz_load_fn real, struct CUmod_st **mod,
     char *ptx = NULL;
     size_t len = 0;
     int rc = rt_ptxz_decode(img, avail, &ptx, &len);
-    if (rc != RT_PTXZ_OK) return rc == RT_PTXZ_ENOMEM ? RT_PTXZ_CUDA_ERROR_OUT_OF_MEMORY : RT_PTXZ_CUDA_ERROR_INVALID_IMAGE;
+    if (rc != RT_PTXZ_OK) return (int)w10b_ptxz_map_rc(rc, 0, 0, 1);
     int r = real(mod, ptx, nopt, opts, vals);
     free(ptx);
     return r;
@@ -211,58 +206,53 @@ static inline int rt_ptxz_load_with(rt_ptxz_load_fn real, struct CUmod_st **mod,
 #define RT_PTXZ_SLOTS 4
 
 /* Real cuModuleLoadDataEx pointers seen by dlsym (one per distinct driver library), guarded by *lock. */
-static inline rt_ptxz_load_fn *rt_ptxz_slots(pthread_mutex_t **lock) {
-    static rt_ptxz_load_fn slots[RT_PTXZ_SLOTS];
+static inline uint64_t *rt_ptxz_slots(pthread_mutex_t **lock) {
+    static uint64_t slots[RT_PTXZ_SLOTS];
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     *lock = &mu;
     return slots;
 }
-
 static inline rt_ptxz_load_fn rt_ptxz_slot_get(int i) {
     pthread_mutex_t *mu;
-    rt_ptxz_load_fn *s = rt_ptxz_slots(&mu);
+    uint64_t *s = rt_ptxz_slots(&mu);
     pthread_mutex_lock(mu);
-    rt_ptxz_load_fn f = s[i];
+    uint64_t raw = s[i];
     pthread_mutex_unlock(mu);
+    rt_ptxz_load_fn f = NULL;
+    memcpy(&f, &raw, sizeof(f));
     return f;
 }
 
-static inline int rt_ptxz_shim0(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
-    return rt_ptxz_load_with(rt_ptxz_slot_get(0), m, img, n, o, v);
+static inline int rt_ptxz_shim0(struct CUmod_st **m, const void *i, unsigned int n, int *o, void **v) {
+    return rt_ptxz_load_with(rt_ptxz_slot_get(0), m, i, n, o, v);
 }
-static inline int rt_ptxz_shim1(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
-    return rt_ptxz_load_with(rt_ptxz_slot_get(1), m, img, n, o, v);
+static inline int rt_ptxz_shim1(struct CUmod_st **m, const void *i, unsigned int n, int *o, void **v) {
+    return rt_ptxz_load_with(rt_ptxz_slot_get(1), m, i, n, o, v);
 }
-static inline int rt_ptxz_shim2(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
-    return rt_ptxz_load_with(rt_ptxz_slot_get(2), m, img, n, o, v);
+static inline int rt_ptxz_shim2(struct CUmod_st **m, const void *i, unsigned int n, int *o, void **v) {
+    return rt_ptxz_load_with(rt_ptxz_slot_get(2), m, i, n, o, v);
 }
-static inline int rt_ptxz_shim3(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
-    return rt_ptxz_load_with(rt_ptxz_slot_get(3), m, img, n, o, v);
+static inline int rt_ptxz_shim3(struct CUmod_st **m, const void *i, unsigned int n, int *o, void **v) {
+    return rt_ptxz_load_with(rt_ptxz_slot_get(3), m, i, n, o, v);
 }
 
 /* dlsym wrapper: returns a decoding shim for cuModuleLoadDataEx (keyed by the real function, so every driver
  * library gets its own shim) and the plain symbol for every other name, or when all shim slots are in use. */
 static inline void *rt_ptxz_dlsym(void *handle, const char *name) {
     void *sym = dlsym(handle, name);
-    if (!sym || !name || strcmp(name, "cuModuleLoadDataEx") != 0) return sym;
-    rt_ptxz_load_fn real;
-    memcpy(&real, &sym, sizeof(real));
+    if (!sym || !name || !name[0]) return sym;
+    uint64_t real_bits = 0;
+    memcpy(&real_bits, &sym, sizeof(real_bits));
     static const rt_ptxz_load_fn shims[RT_PTXZ_SLOTS] = {rt_ptxz_shim0, rt_ptxz_shim1, rt_ptxz_shim2, rt_ptxz_shim3};
     pthread_mutex_t *mu;
-    rt_ptxz_load_fn *s = rt_ptxz_slots(&mu);
-    int pick = -1;
+    uint64_t *s = rt_ptxz_slots(&mu);
+    uint8_t z = 0;
     pthread_mutex_lock(mu);
-    for (int i = 0; i < RT_PTXZ_SLOTS && pick < 0; ++i) {
-        if (s[i] == real) pick = i;
-    }
-    for (int i = 0; i < RT_PTXZ_SLOTS && pick < 0; ++i) {
-        if (s[i] == NULL) {
-            s[i] = real;
-            pick = i;
-        }
-    }
+    int64_t pick = w10b_ptxz_slot_op((const uint8_t *)name, (int64_t)strlen(name), (uint8_t *)s,
+                                     (int64_t)(RT_PTXZ_SLOTS * sizeof(uint64_t)), &z, 0, RT_PTXZ_SLOTS,
+                                     (int64_t)real_bits, 0, 1);
     pthread_mutex_unlock(mu);
-    if (pick < 0) return sym;
+    if (pick < 0 || pick >= RT_PTXZ_SLOTS) return sym;
     void *out;
     memcpy(&out, &shims[pick], sizeof(out));
     return out;

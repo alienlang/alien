@@ -1,0 +1,285 @@
+;;; ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln -- Wave 10B freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_path_guard.h (prefix w10b_pg_*) and ext/ml/rt_ptx_codec.h (prefix w10b_ptxz_*).
+;;;
+;;; Strictly complements existing Wave 2C pg_as_* and ptxz_* leaves (zero duplicate exports):
+;;; implements path-guard session slab grow/shrink/empty-op planning, committed-leaf slab walker,
+;;; unsafe-mode dir extraction, fstat identity/walk-step flags, commit replacement policy,
+;;; PTX-codec header/LZMA-props framing planner, pool binary search, dlsym/registry slot ops,
+;;; and CRC/CUDA error mapping.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
+;;; --strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in rt_path_guard.h & rt_ptx_codec.h).
+(def xa-w10b-a-layout-src ()
+  '(
+    ;; PTX-codec decoded header + LZMA scratch plan (40 bytes, 5 x i64).
+    (struct-layout W10bPtxzPlan
+      (total i64) (orig i64) (crc i64) (comp i64) (scratch_bytes i64))))
+
+;; Private helpers for path-guard slab & PTX-codec framing.
+(def xa-w10b-a-priv-src ()
+  '(
+    ;; Validates LZMA-Alone properties byte d in [0, 224] with lc+lp <= 4, pb <= 4; returns scratch bytes or -1.
+    (def- w10b_lz_scratch_core ((d i64) (src_len i64)) -> i64
+      (if (or (< src_len 18) (< d 0) (>= d 225)) (return -1))
+      (let* ((pb i64 (call-leaf w3_udiv64 d 45))
+             (rem i64 (- d (* pb 45)))
+             (lp i64 (call-leaf w3_udiv64 rem 9))
+             (lc i64 (- rem (* lp 9)))
+             (lclp i64 (+ lc lp)))
+        (if (or (> lclp 4) (> pb 4)) (return -1))
+        (return (+ 24 (shl (+ 1847 (shl 768 lclp)) 1)))))
+
+    ;; Matches ASCII slice s of exact length n <= 24 against three LE u64 words.
+    (def- w10b_a_eq_str24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Path-guard session slab policy, committed-leaf walker, unsafe-dir, walk flags & commit policy.
+(def xa-w10b-a-pg-src ()
+  '(
+    ;; Plans session slab sync/grow/empty-op behavior for rt_path_guard.h.
+    ;; out is int64_t[3]: {action, new_ocap, new_lcap}.
+    ;; op_mode=0 (sync): action 0=noop, 1=free, 2=resize; returns clamped nsess (>= 0).
+    ;; op_mode=1 (grow with code): action 0=noop, 2=resize; returns 1 if resize needed else 0 (-1 on err).
+    ;; op_mode=2 (empty-slab fallback rc for op=code): returns 0 for op in {0,3,6,7} else -2.
+    (def w10b_pg_slab_plan ((has_slab i64) (op_mode i64) (code i64)
+                            (hdr (slice u8)) (out (slice u8 mut))) -> i64
+      (if (= op_mode 2)
+        (return (if (or (= code 0) (= code 3) (= code 6) (= code 7)) 0 -2)))
+      (if (< (len out) 24) (return -1))
+      (put-u64! out 0 0)
+      (put-u64! out 8 0)
+      (put-u64! out 16 0)
+      (if (= op_mode 0)
+        (progn
+          (if (= has_slab 0) (return 0))
+          (if (< (len hdr) 104) (return -1))
+          (let ((own_cap i64 (load-u64 hdr 0))
+                (leaf_cap i64 (load-u64 hdr 8))
+                (n_owners i64 (load-u64 hdr 32))
+                (nsess i64 (load-u64 hdr 40)))
+            (if (<= n_owners 0)
+              (progn (put-u64! out 0 1) (return 0)))
+            (let ((toc i64 own_cap) (tlc i64 leaf_cap))
+              (if (and (> own_cap 4) (<= own_cap 1073741824) (<= n_owners (shr own_cap 2)))
+                (set! toc (shr own_cap 1)))
+              (if (and (> leaf_cap 16) (<= leaf_cap 1073741824) (and (>= nsess 0) (<= nsess (shr leaf_cap 2))))
+                (set! tlc (shr leaf_cap 1)))
+              (if (or (!= toc own_cap) (!= tlc leaf_cap))
+                (progn
+                  (put-u64! out 0 2)
+                  (put-u64! out 8 toc)
+                  (put-u64! out 16 tlc)))
+              (return (if (> nsess 0) nsess 0))))))
+      (if (= op_mode 1)
+        (progn
+          (if (= has_slab 0)
+            (progn
+              (put-u64! out 0 2)
+              (put-u64! out 8 4)
+              (put-u64! out 16 16)
+              (return 1)))
+          (if (< (len hdr) 104) (return -1))
+          (let ((own_cap i64 (load-u64 hdr 0))
+                (leaf_cap i64 (load-u64 hdr 8))
+                (n_owners i64 (load-u64 hdr 32))
+                (free_leaf i64 (load-u64 hdr 48))
+                (hi_leaf i64 (load-u64 hdr 56)))
+            (if (or (<= own_cap 0) (> own_cap 536870912) (<= leaf_cap 0) (> leaf_cap 536870912))
+              (return -1))
+            (let ((noc i64 (if (or (= code -2) (and (= code 0) (>= n_owners own_cap))) (shl own_cap 1) own_cap))
+                  (nlc i64 (if (or (= code -3) (and (= code 0) (= free_leaf 0) (>= hi_leaf leaf_cap)))
+                             (shl leaf_cap 1) leaf_cap)))
+              (if (and (= noc own_cap) (= nlc leaf_cap)) (return 0))
+              (put-u64! out 0 2)
+              (put-u64! out 8 noc)
+              (put-u64! out 16 nlc)
+              (return 1)))))
+      (return -1))
+
+    ;; Walks owner_slot's leaf list in RtPgSess slab and writes byte offsets of committed NUL-terminated
+    ;; leaf strings into out_offs (array of i64). Returns count >= 0, or -1 on invalid slab/slot.
+    (def w10b_pg_collect_committed ((slab (slice u8)) (owner_slot i64) (out_offs (slice u8 mut))) -> i64
+      (let ((slen i64 (len slab)) (olen i64 (len out_offs)))
+        (if (or (< slen 104) (< owner_slot 0) (< olen 0)) (return -1))
+        (let ((own_cap i64 (load-u64 slab 0))
+              (leaf_cap i64 (load-u64 slab 8))
+              (off_owners i64 (load-u64 slab 72))
+              (off_leaves i64 (load-u64 slab 88)))
+          (if (or (<= own_cap 0) (>= owner_slot own_cap) (> own_cap 1048576)
+                  (<= leaf_cap 0) (> leaf_cap 1048576)
+                  (< off_owners 104) (< off_leaves 104)
+                  (> off_owners slen) (> off_leaves slen))
+            (return -1))
+          (if (> (+ (* owner_slot 24) 24) (- slen off_owners)) (return -1))
+          (if (> (* leaf_cap 288) (- slen off_leaves)) (return -1))
+          (let ((or_off i64 (+ off_owners (* owner_slot 24))))
+            (let ((cur i64 (load-u64 slab (+ or_off 8)))
+                  (steps i64 0) (cnt i64 0) (max_out i64 (shr olen 3)))
+              (while (and (> cur 0) (<= cur leaf_cap) (< steps leaf_cap))
+                (let ((node_off i64 (+ off_leaves (* (- cur 1) 288))))
+                  (let ((committed i64 (load-u32 slab (+ node_off 12)))
+                        (nxt i64 (load-u32 slab (+ node_off 20))))
+                    (if (and (!= committed 0) (< cnt max_out))
+                      (let ((leaf_off i64 (+ node_off 32)) (j i64 0) (has_nul i64 0))
+                        (while (< j 256)
+                          (if (= (at slab (+ leaf_off j)) 0) (progn (set! has_nul 1) (break)))
+                          (set! j (+ j 1)))
+                        (if (and (!= has_nul 0) (> j 0))
+                          (progn
+                            (put-u64! out_offs (shl cnt 3) leaf_off)
+                            (set! cnt (+ cnt 1))))))
+                    (set! cur nxt)))
+                (set! steps (+ steps 1)))
+              (return cnt))))))))
+
+;; Path-guard unsafe-dir, fstat identity flags, and commit replacement policy.
+(def xa-w10b-a-pg2-src ()
+  '(
+    ;; Extracts NUL-terminated parent directory for unsafe-mode resolution into out_dir.
+    ;; slash_pos < 0 -> ".", slash_pos == 0 -> "/", else path[0..slash_pos). Returns len > 0 or -1.
+    (def w10b_pg_unsafe_dir ((path (slice u8)) (slash_pos i64) (out_dir (slice u8 mut))) -> i64
+      (let ((plen i64 (len path)) (olen i64 (len out_dir)))
+        (if (or (< plen 0) (< olen 2)) (return -1))
+        (if (< slash_pos 0)
+          (progn (put! out_dir 0 46) (put! out_dir 1 0) (return 1)))
+        (if (= slash_pos 0)
+          (progn (put! out_dir 0 47) (put! out_dir 1 0) (return 1)))
+        (if (or (> slash_pos plen) (>= slash_pos olen)) (return -1))
+        (let ((i i64 0))
+          (while (< i slash_pos)
+            (put! out_dir i (at path i))
+            (set! i (+ i 1)))
+          (put! out_dir slash_pos 0)
+          (return slash_pos))))
+
+    ;; Evaluates fstat identity & policy flags from 56-byte int64_t[7]:
+    ;; {cur_dev, cur_ino, sess_dev, sess_ino, cache_dev, cache_ino, flags_in}.
+    ;; Returns bitmask: bit 0=in_sess, bit 1=in_cache, bit 2=for_write, bit 3=init_denied, or -1 on invalid.
+    (def w10b_pg_stat_step ((st_in (slice u8))) -> i64
+      (if (< (len st_in) 56) (return -1))
+      (let ((cur_dev i64 (load-u64 st_in 0))
+            (cur_ino i64 (load-u64 st_in 8))
+            (sess_dev i64 (load-u64 st_in 16))
+            (sess_ino i64 (load-u64 st_in 24))
+            (cache_dev i64 (load-u64 st_in 32))
+            (cache_ino i64 (load-u64 st_in 40))
+            (fl i64 (load-u64 st_in 48)))
+        (let* ((have_sess i64 (bit-and fl 1))
+               (have_cache i64 (bit-and (shr fl 1) 1))
+               (for_write i64 (bit-and (shr fl 2) 1))
+               (cur_ok i64 (bit-and (shr fl 3) 1))
+               (in_sess i64 (if (and (!= cur_ok 0) (!= have_sess 0) (= cur_dev sess_dev) (= cur_ino sess_ino)) 1 0))
+               (in_cache i64 (if (and (!= cur_ok 0) (!= have_cache 0) (= cur_dev cache_dev) (= cur_ino cache_ino)) 1 0))
+               (init_deny i64 (if (and (!= for_write 0) (!= in_cache 0)) 1 0)))
+          (return (bit-or in_sess (bit-or (shl in_cache 1) (bit-or (shl for_write 2) (shl init_deny 3))))))))
+
+    ;; Classifies rt_pg_commit_tmp policy from packed bitmask flags:
+    ;; bit 0=in_unsafe, bit 1=fstat_ok, bit 2=is_reg, bit 3=uid_eq, bit 4=err_enoent, bit 5=rename_ok,
+    ;; bit 6=quota_full, bit 7=grow_oom.
+    ;; Returns: 0=ok, 1=RT_PG_MSG_REPLACE, 2=RT_PG_MSG_WALK, 3=quota_full, 4=oom.
+    (def w10b_pg_commit_verdict ((flags i64)) -> i64
+      (if (!= (bit-and flags 64) 0) (return 3))
+      (if (!= (bit-and flags 128) 0) (return 4))
+      (if (= (bit-and flags 1) 0)
+        (progn
+          (if (!= (bit-and flags 2) 0)
+            (if (or (= (bit-and flags 4) 0) (= (bit-and flags 8) 0)) (return 1))
+            (if (= (bit-and flags 16) 0) (return 2)))))
+      (if (= (bit-and flags 32) 0) (return 1))
+      (return 0))))
+
+;; PTX-codec header/LZMA framing planner, pool binary search, slot table & error mapping.
+(def xa-w10b-a-ptxz-src ()
+  '(
+    ;; Validates packed-PTX 20-byte header (+ optional LZMA props byte at +20 when check_lz != 0).
+    ;; Writes 40-byte W10bPtxzPlan (total, orig, crc, comp, scratch_bytes); returns 0 OK or -1 EFORMAT.
+    (def w10b_ptxz_plan_hdr ((blob (slice u8)) (avail i64) (check_lz i64) (out (slice u8 mut))) -> i64
+      (let ((blen i64 (len blob)))
+        (if (or (< blen 20) (< avail 0) (< (len out) 40)) (return -1))
+        (if (or (!= (at blob 0) 127) (!= (at blob 1) 65) (!= (at blob 2) 80) (!= (at blob 3) 84)
+                (!= (at blob 4) 88) (!= (at blob 5) 90) (!= (at blob 6) 49) (!= (at blob 7) 10))
+          (return -1))
+        (let ((orig i64 (load-u32 blob 8))
+              (crc i64 (load-u32 blob 12))
+              (comp i64 (load-u32 blob 16)))
+          (if (or (<= orig 0) (> orig 67108864) (< comp 18) (> comp 67108864)) (return -1))
+          (let ((total i64 (+ 20 comp)) (scratch i64 0))
+            (if (and (> avail 0) (> total avail)) (return -1))
+            (if (!= check_lz 0)
+              (progn
+                (if (or (< blen 21) (> total blen) (and (> avail 0) (< avail 21))) (return -1))
+                (set! scratch (call-leaf w10b_lz_scratch_core (at blob 20) comp))
+                (if (< scratch 0) (return -1))))
+            (put-u64! out 0 total)
+            (put-u64! out 8 orig)
+            (put-u64! out 16 crc)
+            (put-u64! out 24 comp)
+            (put-u64! out 32 scratch)
+            (return 0)))))
+
+    ;; Binary-searches sorted rt_ptxz_index[][2] (u32 offset, u32 length) for img_addr inside [pool_base, pool_base+pool_size).
+    ;; Returns exact registered byte length, or 0 if not a registered pool blob.
+    (def w10b_ptxz_pool_lookup ((img_addr i64) (pool_base i64) (pool_size i64)
+                                (index_bytes (slice u8)) (index_count i64)) -> i64
+      (if (or (<= pool_size 0) (<= index_count 0) (> index_count 134217728)
+              (u< img_addr pool_base) (< (len index_bytes) (shl index_count 3)))
+        (return 0))
+      (let ((off i64 (- img_addr pool_base)))
+        (if (u>= off pool_size) (return 0))
+        (let ((lo i64 0) (hi i64 index_count))
+          (while (< lo hi)
+            (let* ((mid i64 (+ lo (shr (- hi lo) 1)))
+                   (eoff i64 (load-u32 index_bytes (shl mid 3))))
+              (if (u< eoff off)
+                (set! lo (+ mid 1))
+                (set! hi mid))))
+          (if (and (< lo index_count) (= (load-u32 index_bytes (shl lo 3)) off))
+            (let ((entry_len i64 (load-u32 index_bytes (+ (shl lo 3) 4))))
+              (if (and (>= off 0) (<= off pool_size) (>= entry_len 0) (<= entry_len (- pool_size off)))
+                (return entry_len))))
+          (return 0))))
+
+    ;; Linear slot lookup/insert over uint64_t keys[cap] and optional uint64_t vals[cap].
+    ;; When name is non-empty, requires name == "cuModuleLoadDataEx" first (returns -1 on mismatch).
+    ;; Used by both rt_ptxz_dlsym (cap=4, vals empty) and rt_ptxz_test_registry (cap=64, vals=lens).
+    (def w10b_ptxz_slot_op ((name (slice u8)) (keys (slice u8 mut)) (vals (slice u8 mut))
+                            (cap i64) (key i64) (val i64) (add i64)) -> i64
+      (if (or (< (len name) 0) (< (len vals) 0)) (return -1))
+      (if (> (len name) 0)
+        (if (= (call-leaf w10b_a_eq_str24 name 18 7308345369539999075 7022344665347223372 30789) 0)
+          (return -1)))
+      (if (or (<= cap 0) (> cap 4096) (= key 0) (< (len keys) (shl cap 3)))
+        (return -1))
+      (let ((has_vals i64 (if (>= (len vals) (shl cap 3)) 1 0))
+            (i i64 0) (first_empty i64 -1))
+        (while (< i cap)
+          (let ((k i64 (load-u64 keys (shl i 3))))
+            (if (= k key)
+              (return (if (!= has_vals 0) (load-u64 vals (shl i 3)) i)))
+            (if (and (= k 0) (< first_empty 0)) (set! first_empty i)))
+          (set! i (+ i 1)))
+        (if (and (!= add 0) (>= first_empty 0))
+          (progn
+            (put-u64! keys (shl first_empty 3) key)
+            (if (!= has_vals 0) (put-u64! vals (shl first_empty 3) val))
+            (return (if (!= has_vals 0) val first_empty))))
+        (return (if (!= has_vals 0) 0 -1))))
+
+    ;; Applies CRC check (to_cuda == 0) or maps RT_PTXZ_* error code to CUDA_ERROR_* (to_cuda != 0).
+    (def w10b_ptxz_map_rc ((decode_rc i64) (got_crc i64) (want_crc i64) (to_cuda i64)) -> i64
+      (if (= to_cuda 0)
+        (progn
+          (if (and (= decode_rc 0) (!= (bit-and got_crc 4294967295) (bit-and want_crc 4294967295)))
+            (return -4))
+          (return decode_rc)))
+      (if (= decode_rc 0) (return 0))
+      (if (= decode_rc -3) (return 2))
+      (return 200))))
