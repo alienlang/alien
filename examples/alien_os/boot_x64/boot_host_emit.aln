@@ -6,19 +6,6 @@
   (import boot_x64_asm :as a)
   (export emit-kb-host-shim-obj)
 
-  ;; Build .rodata string table and return #(bytes offset-map).
-  (def- build-rodata-loop ((strs (list str)) (off i64) (acc (list str))
-                          (m (map str i64))) -> (vec any)
-    (if (null strs) (vec (bytes-concat (reverse acc)) m)
-      (let ((s (car strs)))
-        (build-rodata-loop (cdr strs) (fx+ off (fx+ (len s) 1))
-          (cons (cat s (bytes-byte 0)) acc) (put m s off)))))
-
-  ;; Build name -> symtab-index map starting at idx.
-  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
-    (if (null names) m
-      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
-
   ;; Emit lea rodata+off(%rip), reg (sym 2 = .rodata).
   (def- lea-ro ((rex i64) (modrm i64) (rm (map str i64)) (s str)) -> any
     (a/x-lea-rip-sym-off rex modrm 2 (get rm s)))
@@ -157,40 +144,14 @@
           (a/x-call-sym (get sm "execve"))
           (a/x-mov-imm32 191 127) (a/x-call-sym (get sm "_exit"))))
 
-  ;; Append undefined external symbol tuples onto acc.
-  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
-
-  ;; Find the smallest exported offset strictly greater than off, capped at tx-len.
-  (def- next-sym-off ((off i64) (all-names (list str)) (lm (map str i64)) (best i64)) -> i64
-    (if (null all-names) best
-      (let ((o (get lm (car all-names))))
-        (next-sym-off off (cdr all-names) lm (if (and (> o off) (< o best)) o best)))))
-
-  ;; Append exported global function symbol tuples with non-overlapping st_size.
-  (def- push-exp-loop ((names (list str)) (all-names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (let* ((nm (car names)) (off (get lm nm))
-             (nxt (next-sym-off off all-names lm tx-len)))
-        (push-exp-loop (cdr names) all-names lm tx-len
-          (cons (vec nm 1 2 1 off (fx- nxt off)) acc)))))
-
-  ;; Append exported global function symbol tuples onto acc.
-  (def- push-exp-syms ((names (list str)) (lm (map str i64)) (tx-len i64)
-                       (acc (list (vec any)))) -> (list (vec any))
-    (push-exp-loop names names lm tx-len acc))
-
   ;; Emit kb_host_shim.o: Pure-Alien host syscall/signal/RDTSC/fork+clone shims for kvm_boot.
   (def emit-kb-host-shim-obj ((out-path str)) -> bool !fs
     (let* ((ext (list "open" "ioctl" "fcntl" "sigaction" "syscall" "fork"
                       "__errno_location" "write" "close" "dup2" "execve" "_exit"))
-           (sm (build-sym-map ext 4 (map)))
-           (ro-pr (build-rodata-loop
+           (sm (a/build-sym-map ext 4 (map)))
+           (ro-pr (a/build-rodata
                     (list "/proc/self/setgroups" "/proc/self/uid_map"
-                          "/proc/self/gid_map" "deny")
-                    0 nil (map)))
+                          "/proc/self/gid_map" "deny")))
            (ro (str (at ro-pr 0)))
            (rm (at ro-pr 1))
            (insns (append (host-prim-insns sm) (fork-exec-insns rm sm)))
@@ -201,5 +162,5 @@
                        "kb_elf_slot" "kb_stop_ctl" "kb_fork_exec_child"))
            (s0 (list (vec "" 0 3 3 0 0) (vec "" 0 3 2 0 0)
                      (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
-           (syms (reverse (push-exp-syms exps (at lnk 2) (len tx) (push-ext-syms ext s0)))))
+           (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx ro 6320 8 ".bss.cold" 0 1 rt syms 4))))

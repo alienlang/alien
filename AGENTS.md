@@ -49,6 +49,10 @@ Full rationale: [`docs/designs/compiler/refactoring-plan.md`](docs/designs/compi
   - Mechanical splits (`tools/scripts/split-file.aln`) re-key grandfathered entries only via the checked-in split manifest with `new-ceiling <= old-ceiling`, the same entry count, and a non-increasing sum.
   - Decompose by default; only purely declarative data/prelude/test tables that cannot reasonably go below 150 LOC (and still fit the file cap) may carry `;; lint:allow-long-fn <non-empty reason>` inside their contiguous `;;` docblock (a blank line breaks attachment; an empty reason fails) plus a reviewer-justified `(max-waivers N)` increment.
 - **Module Lists:** Update single-line `Makefile` `COMPILER_MODULES` together with `xat-compiler-modules`, `xac-compiler-modules`, `xrt-compiler-modules`, `tests/air/run_air_m5b_selftest.aln`, and `tests/alien_s/run_alien_s_num_selftest.aln` in the same commit.
+- **Advisory Codebase Signal-Density & Soft LOC Hygiene (Non-Blocking):**
+  - Prefer shared test harnesses and table-driven fixtures over copy-pasted helpers, compile-time `defmacro` generators over manually unrolled multi-thousand-line functions, shallow-compact JSON for benchmark result artifacts, Lean 4 `AlienTypedPrelude` / `AlienSimp` / `decide` compression over repetitive proof scripts, and clean architecture prose in `docs/designs/` (keep review reconciliation transcripts out of design docs).
+  - All LOC hygiene signals (`tools/scripts/loc_hygiene.aln` and `[LOC-ADVISORY]` hints) are **strictly non-blocking (exit 0)** and never stall legitimate compiler, perf, proof, or burn-down landings.
+  - **Pause Net-New Niche Scientific Stdlib Domains:** Do not add net-new niche scientific or engineering stdlib domains to `alienlang/alien`; maintain existing modules cleanly, and route niche scientific packages to the sibling `alien-sci` repository.
 
 ## Alien Coding Essentials
 

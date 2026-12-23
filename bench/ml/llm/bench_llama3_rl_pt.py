@@ -26,13 +26,21 @@ import json
 import math
 from pathlib import Path
 import statistics
-import struct
 import sys
 import time
 
-import numpy as np
 import torch
 from torch import nn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import (
+    ShardedCkpt,
+    apply_rope,
+    dequant_w4,
+    llama31_rope_tables,
+    quant_w4_sym_gpu,
+    rms_norm,
+)
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
@@ -111,99 +119,16 @@ GRPO_PROMPT_TMPL = (
 )
 
 
-def load_safetensors_raw(path: Path):
-    data = path.read_bytes()
-    hlen = struct.unpack("<Q", data[:8])[0]
-    header = json.loads(data[8 : 8 + hlen].decode("utf-8"))
-    base = 8 + hlen
-    out = {}
-    for name, info in header.items():
-        if name == "__metadata__":
-            continue
-        dt = info["dtype"]
-        shape = tuple(info["shape"])
-        s0, s1 = info["data_offsets"]
-        raw = data[base + s0 : base + s1]
-        if dt == "F32":
-            out[name] = torch.from_numpy(np.frombuffer(raw, dtype=np.float32).copy()).view(shape)
-        elif dt == "BF16":
-            out[name] = torch.from_numpy(np.frombuffer(raw, dtype=np.uint16).copy()).view(torch.bfloat16).view(shape)
-    return out
-
-
-class ShardedCkpt:
-    def __init__(self, ckpt_dir: Path):
-        self.ckpt_dir = ckpt_dir
-        idx = json.loads((ckpt_dir / "model.safetensors.index.json").read_text())
-        self.wmap = idx["weight_map"]
-        self.cache = {}
-
-    def get(self, name: str) -> torch.Tensor:
-        shard = self.wmap[name]
-        if shard not in self.cache:
-            self.cache.clear()
-            self.cache[shard] = load_safetensors_raw(self.ckpt_dir / shard)
-        return self.cache[shard][name]
-
-
-def llama31_rope_tables(max_pos, cfg):
-    dh = cfg["hidden_size"] // cfg["num_attention_heads"]
-    half = dh // 2
-    theta = float(cfg["rope_theta"])
-    rs = cfg.get("rope_scaling")
-    idx = np.arange(0, half, dtype=np.float64)
-    base_f = theta ** (-2.0 * idx / dh)
-    if rs and rs.get("rope_type") == "llama3":
-        factor = float(rs["factor"])
-        low_f = float(rs["low_freq_factor"])
-        high_f = float(rs["high_freq_factor"])
-        orig = float(rs["original_max_position_embeddings"])
-        wl = 2.0 * math.pi / base_f
-        inv_f = np.empty_like(base_f)
-        for j in range(half):
-            if wl[j] > orig / low_f:
-                inv_f[j] = base_f[j] / factor
-            elif wl[j] < orig / high_f:
-                inv_f[j] = base_f[j]
-            else:
-                sm = (orig / wl[j] - low_f) / (high_f - low_f)
-                inv_f[j] = (1.0 - sm) * (base_f[j] / factor) + sm * base_f[j]
-    else:
-        inv_f = base_f
-    angles = np.arange(max_pos, dtype=np.float64)[:, None] * inv_f[None, :]
-    return torch.from_numpy(np.cos(angles).astype(np.float32)), torch.from_numpy(np.sin(angles).astype(np.float32))
-
-
-def quant_w4_sym_gpu(w_bf16: torch.Tensor, group: int = GROUP):
-    w = w_bf16.cuda().float()
-    n, k = w.shape
-    wg = w.view(n, k // group, group)
-    scales = wg.abs().amax(dim=-1) / 7.0
-    inv_s = torch.where(scales > 0, 1.0 / scales, torch.zeros_like(scales))
-    q = torch.round(wg * inv_s.unsqueeze(-1)).clamp_(-8.0, 7.0).to(torch.int32) + 8
-    shifts = torch.arange(0, 32, 4, device="cuda", dtype=torch.int32)
-    packed = (q.view(n, k // 8, 8) << shifts).sum(dim=-1, dtype=torch.int32)
-    return packed.contiguous(), scales.contiguous()
-
-
-def dequant_w4(packed, scales, shifts, dtype):
-    n, words = packed.shape
-    k = words * 8
-    codes = packed[..., None].bitwise_right_shift(shifts).bitwise_and(15).sub(8).view(n, k)
-    scale_k = scales.repeat_interleave(GROUP, dim=1)[:, :k]
-    return (codes.float() * scale_k).to(dtype)
-
-
 class DequantLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, packed, scales, shifts):
         ctx.save_for_backward(packed, scales, shifts)
-        return F.linear(x, dequant_w4(packed, scales, shifts, x.dtype))
+        return F.linear(x, dequant_w4(packed, scales, shifts, x.dtype, group=GROUP))
 
     @staticmethod
     def backward(ctx, dy):
         packed, scales, shifts = ctx.saved_tensors
-        return dy @ dequant_w4(packed, scales, shifts, dy.dtype), None, None, None
+        return dy @ dequant_w4(packed, scales, shifts, dy.dtype, group=GROUP), None, None, None
 
 
 class RealProj(nn.Module):
@@ -230,16 +155,6 @@ class RealProj(nn.Module):
             return base
         h = F.linear(x, self.a.to(x.dtype))
         return (base.float() + ALPHA * F.linear(h, self.b.to(x.dtype)).float()).to(x.dtype)
-
-
-def rms_norm(x, w):
-    f = x.float()
-    return (f * (f.square().mean(dim=-1, keepdim=True) + EPS).rsqrt() * w.float()).to(x.dtype)
-
-
-def apply_rope(x, cos, sin):
-    a, b = x.float().chunk(2, dim=-1)
-    return torch.cat((a * cos - b * sin, a * sin + b * cos), dim=-1).to(x.dtype)
 
 
 class RealBlock(nn.Module):
@@ -293,7 +208,7 @@ class RealLlama8B(nn.Module):
     def __init__(self, ckpt_dir: Path, mode: str, max_pos: int):
         super().__init__()
         self.cfg = json.loads((ckpt_dir / "config.json").read_text())
-        ckpt = ShardedCkpt(ckpt_dir)
+        ckpt = ShardedCkpt(ckpt_dir, skip_unsupported=True)
         shifts = torch.arange(0, 32, 4, device="cuda", dtype=torch.int32)
         self.register_buffer("embed", ckpt.get("model.embed_tokens.weight").cuda().to(torch.bfloat16))
         self.register_buffer("final_norm", ckpt.get("model.norm.weight").cuda().to(torch.bfloat16))
