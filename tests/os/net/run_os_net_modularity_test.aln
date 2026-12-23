@@ -468,13 +468,31 @@
 ;; 3. Check 1 -- Recursive Import Closure Generator & Fixture Comparator
 ;; ---------------------------------------------------------------------------
 
-;; Check one profile root against its checked-in closure fixture and forbidden module list.
-(def- check-one-profile ((root str) (spec any) (update-p bool)) -> (list (pair str bool)) (!io !fs !fs-ro)
-  (let* ((pname (at-l spec 0))
-         (root-rel (at-l spec 1))
-         (fix-rel (at-l spec 2))
-         (forbid (at-l spec 3))
-         (root-abs (sh/path-join root root-rel))
+;; Extra forbidden patterns locking in pure leaf boundaries (fs/ffi/http/db.types/x509).
+(def- profile-extra-forbid ((pname str)) -> (list str)
+  (cond
+    ((or (equal pname "T3-Wasm-prod") (equal pname "T3-Wasm-browser-v2"))
+     (list "db.types" "fs_safe" "os.fs_*" "db_mobile.ffi_*"))
+    ((equal pname "AlienBrowser-net-svc")
+     (list "db.types" "fs_safe" "os.fs_*" "db_mobile.ffi_*" "http*"))
+    ((or (equal pname "T1-TLS-Live") (equal pname "T1-TLS-CA"))
+     (list "fs_safe" "db_mobile.ffi_*" "http2*" "os.net_http1"))
+    ((equal pname "T2-native-tls-http")
+     (list "fs_safe" "os.fs_*" "db_mobile.ffi_*" "http2*"))
+    ((or (equal pname "T1") (equal pname "T1-HAL") (equal pname "T1-TLS"))
+     (list "x509*" "fs_safe" "db_mobile.ffi_*"))
+    (t nil)))
+
+;; Return the effective forbidden pattern list for a profile spec (base + leaf guards).
+(def- profile-forbid-list ((spec any)) -> (list any)
+  (append (at-l spec 3) (profile-extra-forbid (str (at-l spec 0)))))
+
+;; Evaluate Check 1 assertions for spec on root-abs; quiet-p suppresses diff logs.
+(def- eval-profile-checks ((root str) (spec any) (root-abs str) (update-p bool)
+                           (quiet-p bool)) -> (list (pair str bool)) (!io !fs !fs-ro)
+  (let* ((pname (str (at-l spec 0)))
+         (fix-rel (str (at-l spec 2)))
+         (forbid (profile-forbid-list spec))
          (fix-abs (sh/path-join root fix-rel))
          (closure (file-import-closure root root-abs))
          (manifest (format-manifest closure))
@@ -486,7 +504,7 @@
     (let* ((fix-exists (sh/file-p fix-abs))
            (fix-bytes (if fix-exists (read-file fix-abs) ""))
            (exact-match (and fix-exists (equal manifest fix-bytes))))
-      (if (not exact-match)
+      (if (and (not exact-match) (not quiet-p))
         (print-err (cat "[DIFF] " pname " closure differs from " fix-rel
                         " (live=" (str (length closure)) " modules)"))
         nil)
@@ -497,6 +515,11 @@
         (ck (cat pname ": zero forbidden modules"
                  (if (null hits) "" (cat " [found: " (s/join-nonempty hits ", ") "]")))
             (null hits))))))
+
+;; Check one profile root against its checked-in closure fixture and forbidden module list.
+(def- check-one-profile ((root str) (spec any) (update-p bool))
+    -> (list (pair str bool)) (!io !fs !fs-ro)
+  (eval-profile-checks root spec (sh/path-join root (str (at-l spec 1))) update-p nil))
 
 ;; Run Check 1 across all registered profile closure specs.
 (def- run-check1-closures ((root str) (specs (list any)) (update-p bool) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs !fs-ro)
@@ -599,13 +622,81 @@
 (def- inject-import ((src str) (extra-mod str)) -> str
   (cat "(import " extra-mod " :as neg_probe)\n" (strip-shebang src)))
 
-;; Test that adding extra-mod to a T2-host root copy is rejected by the forbidden-module gate.
-(def- neg-forbidden-probe ((root str) (tmp-dir str) (base-src str) (forbid (list any)) (extra-mod str)) -> (pair str bool) (!fs !fs-ro)
-  (let* ((p (sh/path-join tmp-dir (cat "neg_" extra-mod ".aln")))
-         (_ (write-file p (inject-import base-src extra-mod)))
-         (cl (file-import-closure root p))
-         (hits (find-forbidden cl forbid nil)))
-    (ck (cat "negative fixture: T2-host + " extra-mod " rejected by closure gate") (not (null hits)))))
+;; Look up a profile spec by exact profile name, or nil if absent.
+(def- profile-spec-by-name ((specs (list any)) (pname str)) -> any
+  (cond
+    ((null specs) nil)
+    ((equal (str (at-l (car specs) 0)) pname) (car specs))
+    (t (profile-spec-by-name (cdr specs) pname))))
+
+;; Test that adding extra-mod to profile pname fails both fixture and forbidden-module gates.
+(def- neg-profile-probe ((root str) (tmp-dir str) (specs (list any)) (pname str)
+                         (extra-mod str)) -> (pair str bool) (!io !fs !fs-ro)
+  (let ((sp (profile-spec-by-name specs pname)))
+    (if (null sp)
+      (ck (cat "negative fixture: " pname " spec exists") nil)
+      (let* ((base-src (read-file (sh/path-join root (str (at-l sp 1)))))
+             (tag (s/replace-all (cat pname "_" extra-mod) "." "_"))
+             (p (sh/path-join tmp-dir (cat "neg_" tag ".aln")))
+             (_ (write-file p (inject-import base-src extra-mod)))
+             (cs (eval-profile-checks root sp p nil t))
+             (fix-rejected (not (cdr (at-l cs 2))))
+             (forbid-rejected (not (cdr (at-l cs 3)))))
+        (ck (cat "negative fixture: " pname " + " extra-mod " rejected by closure gate")
+            (and fix-rejected forbid-rejected))))))
+
+;; Negative (profile . forbidden-module) pairs covering base and extra closure guards.
+(def- neg-forbidden-probe-pairs () -> (list (pair str str))
+  (list
+    (cons "T2-host" "os.net_l2l3")
+    (cons "T2-host" "os.net_mock")
+    (cons "T2-host" "os.net_flow_exec")
+    (cons "T3-Wasm-prod" "db.types")
+    (cons "T3-Wasm-prod" "fs_safe")
+    (cons "T3-Wasm-prod" "os.fs_flash_hal")
+    (cons "T3-Wasm-prod" "db_mobile.ffi_slot")
+    (cons "T3-Wasm-prod" "http1")
+    (cons "T3-Wasm-browser-v2" "db.types")
+    (cons "T3-Wasm-browser-v2" "fs_safe")
+    (cons "T3-Wasm-browser-v2" "os.fs_flash_hal")
+    (cons "T3-Wasm-browser-v2" "db_mobile.ffi_slot")
+    (cons "T3-Wasm-browser-v2" "http1")
+    (cons "AlienBrowser-net-svc" "db.types")
+    (cons "AlienBrowser-net-svc" "fs_safe")
+    (cons "AlienBrowser-net-svc" "os.fs_flash_hal")
+    (cons "AlienBrowser-net-svc" "db_mobile.ffi_slot")
+    (cons "AlienBrowser-net-svc" "http1")
+    (cons "T1-TLS-Live" "fs_safe")
+    (cons "T1-TLS-Live" "db_mobile.ffi_slot")
+    (cons "T1-TLS-Live" "http2_checked")
+    (cons "T1-TLS-Live" "os.net_http1")
+    (cons "T1-TLS-CA" "fs_safe")
+    (cons "T1-TLS-CA" "db_mobile.ffi_slot")
+    (cons "T1-TLS-CA" "http2_checked")
+    (cons "T1-TLS-CA" "os.net_http1")
+    (cons "T2-native-tls-http" "fs_safe")
+    (cons "T2-native-tls-http" "os.fs_flash_hal")
+    (cons "T2-native-tls-http" "db_mobile.ffi_slot")
+    (cons "T2-native-tls-http" "http2_checked")
+    (cons "T1" "x509_checked")
+    (cons "T1" "fs_safe")
+    (cons "T1" "db_mobile.ffi_slot")
+    (cons "T1-HAL" "x509_checked")
+    (cons "T1-HAL" "fs_safe")
+    (cons "T1-HAL" "db_mobile.ffi_slot")
+    (cons "T1-TLS" "x509_checked")
+    (cons "T1-TLS" "fs_safe")
+    (cons "T1-TLS" "db_mobile.ffi_slot")))
+
+;; Run neg-profile-probe across all pairs in ps (tail-recursive).
+(def- run-neg-profile-probes ((root str) (tmp-dir str) (specs (list any))
+                              (ps (list (pair str str))) (acc (list (pair str bool))))
+    -> (list (pair str bool)) (!io !fs !fs-ro)
+  (if (null ps)
+    (reverse acc)
+    (let ((pr (car ps)))
+      (run-neg-profile-probes root tmp-dir specs (cdr ps)
+        (cons (neg-profile-probe root tmp-dir specs (car pr) (cdr pr)) acc)))))
 
 ;; Test that a --caps none application calling a forbidden effectful builtin is rejected by the compiler.
 (def- neg-caps-probe ((root str) (alien-bin str) (tmp-dir str) (tag str) (body-src str)) -> (pair str bool) (!fs !fs-ro !exec)
@@ -623,18 +714,15 @@
   (let ((tmp-dir (sh/mktemp-dir "alien-os-net-mod")))
     (if (null tmp-dir)
       (list (ck "negative fixtures: create temp dir" nil))
-      (let* ((t2-spec (car (net-profile-specs)))
-             (t2-src (read-file (sh/path-join root (at-l t2-spec 1))))
-             (forbid (at-l t2-spec 3))
-             (c1 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_l2l3"))
-             (c2 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_mock"))
-             (c3 (neg-forbidden-probe root tmp-dir t2-src forbid "os.net_flow_exec"))
+      (let* ((specs (net-profile-specs))
+             (pairs (neg-forbidden-probe-pairs))
+             (forbid-cs (run-neg-profile-probes root tmp-dir specs pairs nil))
              (c4 (neg-caps-probe root alien-bin tmp-dir "sys-exec"
                    "(import os.net_client :as cli)\n(def main () -> i64 (progn (sys-exec (list \"/bin/true\") \"\") 0))\n"))
              (c5 (neg-caps-probe root alien-bin tmp-dir "node-connect"
                    "(import os.net_client :as cli)\n(def main () -> i64 (progn (node-connect \"127.0.0.1\" 80) 0))\n")))
         (sh/rm-rf tmp-dir)
-        (list c1 c2 c3 c4 c5)))))
+        (append forbid-cs (list c4 c5))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Check 5 -- CRYPTO_HITS = 0 & Live net_t2_host.aln Typecheck / ACR Build
@@ -878,6 +966,62 @@
                                                "exact 3-module v3 leaf delta (+os_net_profiles_v6, +os_net_core_state_v3, +os_net_tls_access)"))))))
 
 ;; ---------------------------------------------------------------------------
+;; 8c. Check 8 -- Refactored Pure Leaf Boundary Gate (x509_checked & db_mobile)
+;; ---------------------------------------------------------------------------
+
+;; True iff file-abs has exact sorted recursive import closure want.
+(def- leaf-closure-exact-p ((root str) (file-abs str) (want (list str))) -> bool !fs-ro
+  (equal (file-import-closure root file-abs) want))
+
+;; Verify pure leaf module m has exact closure want and passes --caps none --strict-types.
+(def- check-one-leaf-boundary ((root str) (alien-bin str) (m str) (want (list str)))
+    -> (list (pair str bool)) (!io !fs-ro !exec)
+  (let* ((f-rel (cat "lib/" (s/replace-all m "." "/") ".aln"))
+         (f-abs (sh/path-join root f-rel))
+         (exact-p (leaf-closure-exact-p root f-abs want))
+         (res (sh/exec-cmd
+                (list alien-bin "--no-macro-cache" "--caps" "none" "--strict-types"
+                      "--check-only" "--lib-dir" (sh/path-join root "lib") "--file" f-abs)
+                ""))
+         (ok-strict (fx= (at res 0) 0)))
+    (if (not exact-p)
+      (print-err (cat "[DIFF] " m " leaf closure mismatch"))
+      nil)
+    (if (not ok-strict)
+      (print-err (cat "[ERR] strict check failed for " f-rel ": " (s/trim (at res 2))))
+      nil)
+    (list
+      (ck (cat m ": exact leaf closure (" (s/join-nonempty want ", ") ")") exact-p)
+      (ck (cat m ": --caps none --strict-types --check-only") ok-strict))))
+
+;; Negative probe: injecting extra-mod into leaf module m must fail leaf-closure-exact-p.
+(def- neg-leaf-probe ((root str) (tmp-dir str) (m str) (want (list str))
+                      (extra-mod str)) -> (pair str bool) (!fs !fs-ro)
+  (let* ((f-abs (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln")))
+         (tag (s/replace-all (cat m "_" extra-mod) "." "_"))
+         (p (sh/path-join tmp-dir (cat "neg_leaf_" tag ".aln")))
+         (_ (write-file p (inject-import (read-file f-abs) extra-mod)))
+         (rejected (not (leaf-closure-exact-p root p want))))
+    (ck (cat "negative leaf probe: " m " + " extra-mod " rejected") rejected)))
+
+;; Run Check 8: exact purity & closure bounds on x509_checked, db_mobile.scalar, db_mobile.log.
+(def- run-check8-leaf-boundaries ((root str) (alien-bin str))
+    -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let* ((w-res (list "result"))
+         (w-log (list "db_mobile.scalar" "result"))
+         (pos (append (check-one-leaf-boundary root alien-bin "x509_checked" w-res)
+                      (append (check-one-leaf-boundary root alien-bin "db_mobile.scalar" w-res)
+                              (check-one-leaf-boundary root alien-bin "db_mobile.log" w-log))))
+         (tmp-dir (sh/mktemp-dir "alien-os-net-leaf")))
+    (if (null tmp-dir)
+      (append pos (list (ck "negative leaf probes: create temp dir" nil)))
+      (let* ((n1 (neg-leaf-probe root tmp-dir "x509_checked" w-res "fs_safe"))
+             (n2 (neg-leaf-probe root tmp-dir "db_mobile.scalar" w-res "db.types"))
+             (n3 (neg-leaf-probe root tmp-dir "db_mobile.log" w-log "db.types")))
+        (sh/rm-rf tmp-dir)
+        (append pos (list n1 n2 n3))))))
+
+;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -902,7 +1046,9 @@
                (section "Check 6: os_net_client application boundary"
                         (run-check6-client-boundary root))
                (section "Check 7: DAG acyclicity & T1/T1-HAL/T1-TLS 2-module leaf delta"
-                        (run-check7-dag-and-t1-delta root))))
+                        (run-check7-dag-and-t1-delta root))
+               (section "Check 8: refactored pure leaf boundaries (x509_checked & db_mobile)"
+                        (run-check8-leaf-boundaries root alien-bin))))
          (total (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "OS_NET_MODULARITY_CHECKS=" (str total) " FAILURES=" (str fails)))
