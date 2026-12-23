@@ -4,28 +4,31 @@
 /* AMUIKitNode.chromeBits layout produced by the Typed Alien-S am_uikit_s_chrome_bits leaf. */
 enum { AMC_ID_MASK = 0xFF, AMC_OWNS_BG = 0x100, AMC_OWNS_BORDER = 0x200, AMC_TINTED = 0x400,
        AMC_NO_CLIP = 0x800, AMC_TAP_POP = 0x1000 };
+/* Role ids: chrome:root, chrome:nav, chrome:tabbar, chrome:glass_pill, chrome:tab_active, chrome:chip,
+ * chrome:chip_active, chrome:action_btn, chrome:fab, chrome:card, chrome:heart_burst. */
 enum { AMC_ROOT = 1, AMC_NAV, AMC_TABBAR, AMC_GLASS_PILL, AMC_TAB_ACTIVE, AMC_CHIP, AMC_CHIP_ACTIVE,
        AMC_ACTION_BTN, AMC_FAB, AMC_CARD, AMC_HEART_BURST };
+/* am_uikit_s_chrome_style flags above the bg / border / shadow color codes (bits 0, 3, 6) and blur style (bit 9). */
+enum { AMS_BORDER_W = 0x800, AMS_SHADOW = 0x1000, AMS_RADIUS = 0x2000, AMS_CONTINUOUS = 0x4000, AMS_NO_CLIP = 0x8000,
+       AMS_SYNC = 0x10000 };
 #define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
 _Static_assert(AMC_NAV == 2 && AMC_TABBAR == 3, "am_uikit_s_chrome_frame role ids");
 
+/* Cached (font, attributes) bag for one (fid, fw, fs) tuple, keyed (fid << 48) | ((u16)fw << 32) | (u32)fs with zero
+ * collisions. Main-thread only (ui_measure, applyFont); Dynamic Type flushes the NSCache, a nil cache still builds. */
+static NSDictionary<NSAttributedStringKey, id> *measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, int32_t fw,
+                                                                 int32_t fs) {
+  NSNumber *key = @(((uint64_t)fid << 48) | ((uint64_t)(uint16_t)fw << 32) | (uint32_t)fs);
+  NSDictionary<NSAttributedStringKey, id> *attrs = [vc.measureAttrCache objectForKey:key];
+  if (attrs) return attrs;
+  CGFloat scaled = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(fs)];
+  attrs = @{NSFontAttributeName : [UIFont systemFontOfSize:scaled weight:weight(fw)]};
+  [vc.measureAttrCache setObject:attrs forKey:key];
+  return attrs;
+}
+
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
-  UIFont *f = nil;
-  if (vc.measureAttrCache) {
-    uint64_t k = ((uint64_t)(uint16_t)n.fontWeight << 32) | (uint32_t)n.fontSize;
-    NSDictionary<NSAttributedStringKey, id> *attrs = [vc.measureAttrCache objectForKey:@(k)];
-    if (!attrs) {
-      CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
-      f = [UIFont systemFontOfSize:size weight:weight(n.fontWeight)];
-      if (f) [vc.measureAttrCache setObject:@{NSFontAttributeName : f} forKey:@(k)];
-    } else {
-      f = attrs[NSFontAttributeName];
-    }
-  }
-  if (!f) {
-    CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
-    f = [UIFont systemFontOfSize:size weight:weight(n.fontWeight)];
-  }
+  UIFont *f = measureAttrsFor(vc, 0, n.fontWeight, n.fontSize)[NSFontAttributeName];
   if (n.kind == AM_VIEW_TEXT) {
     UILabel *lbl = (UILabel *)n.view;
     if (lbl.font != f) lbl.font = f;
@@ -164,18 +167,19 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   });
 }
 
+/* Tint of a tinted (AMC_TINTED) chrome role: systemBlue for AMC_TAB_ACTIVE, white for AMC_CHIP_ACTIVE, else nil. */
+static UIColor *chromeTintFor(AMUIKitNode *n) {
+  return CHROME_ID(n) == AMC_TAB_ACTIVE ? UIColor.systemBlueColor
+         : CHROME_ID(n) == AMC_CHIP_ACTIVE ? UIColor.whiteColor : nil;
+}
+
 static UIColor *activeTintedChromeColorForNode(AMUIKitNode *n) {
-  for (AMUIKitNode *cur = n; cur != nil; cur = cur.parent) {
-    if (CHROME_ID(cur) == AMC_TAB_ACTIVE)
-      return UIColor.systemBlueColor;
-    if (CHROME_ID(cur) == AMC_CHIP_ACTIVE)
-      return UIColor.whiteColor;
-  }
-  return nil;
+  AMUIKitNode *cur = n;
+  while (cur != nil && !(cur.chromeBits & AMC_TINTED)) cur = cur.parent;
+  return chromeTintFor(cur);
 }
 
 static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL setTextColor);
-static void restoreIOSDescendantColors(AMUIKitViewController *vc, UIView *v);
 
 static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UIColor *c) {
   if (n.kind == AM_VIEW_BUTTON) {
@@ -196,14 +200,9 @@ static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UI
 }
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
-  if (!n.chromeTinted) {
-    if (CHROME_ID(n) == AMC_TAB_ACTIVE) {
-      applyTintedChromeColor(vc, n, UIColor.systemBlueColor);
-      n.chromeTinted = YES;
-    } else if (CHROME_ID(n) == AMC_CHIP_ACTIVE) {
-      applyTintedChromeColor(vc, n, UIColor.whiteColor);
-      n.chromeTinted = YES;
-    }
+  if (!n.chromeTinted && (n.chromeBits & AMC_TINTED)) {
+    applyTintedChromeColor(vc, n, chromeTintFor(n));
+    n.chromeTinted = YES;
   }
   if (!n.blurView)
     return;
@@ -249,42 +248,73 @@ static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c,
   }
 }
 
+/* Restore n's own committed fg color (button title, label text, icon tint); NO for non-colored kinds. */
+static BOOL restoreNodeColor(AMUIKitNode *n) {
+  UIColor *fg = n.hasFgColor ? n.fgColor : UIColor.labelColor;
+  if (n.kind == AM_VIEW_BUTTON)
+    [(UIButton *)n.view setTitleColor:fg forState:UIControlStateNormal];
+  else if (n.kind == AM_VIEW_TEXT)
+    ((UILabel *)n.view).textColor = fg;
+  else if (n.kind == AM_VIEW_IMAGE)
+    ((UIImageView *)n.view).tintColor = n.isIcon ? fg : nil;
+  else
+    return NO;
+  return YES;
+}
+
 static void restoreIOSDescendantColors(AMUIKitViewController *vc, UIView *v) {
   for (UIView *sub in v.subviews) {
     AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && (cn.chromeBits & AMC_TINTED)) {
+    if (cn && ((cn.chromeBits & AMC_TINTED) || (restoreNodeColor(cn) && cn.kind == AM_VIEW_BUTTON)))
       continue;
-    }
-    if (cn) {
-      if (cn.kind == AM_VIEW_IMAGE) {
-        ((UIImageView *)sub).tintColor = cn.isIcon ? (cn.hasFgColor ? cn.fgColor : UIColor.labelColor) : nil;
-      } else if (cn.kind == AM_VIEW_TEXT) {
-        ((UILabel *)sub).textColor = cn.hasFgColor ? cn.fgColor : UIColor.labelColor;
-      } else if (cn.kind == AM_VIEW_BUTTON) {
-        [(UIButton *)sub setTitleColor:(cn.hasFgColor ? cn.fgColor : UIColor.labelColor)
-                              forState:UIControlStateNormal];
-        continue;
-      }
-    }
     restoreIOSDescendantColors(vc, sub);
   }
 }
 
-static void updateChromeCardAppearance(AMUIKitNode *n, BOOL dark) {
+/* am_uikit_s_chrome_style color codes: 1 clear, 2 systemBlue, 3 secondarySystemFill, 4 white, 5 separator, 6 black. */
+static UIColor *chromeColor(int64_t code, double alpha) {
+  UIColor *c = code == 1 ? UIColor.clearColor : code == 2 ? UIColor.systemBlueColor
+               : code == 3 ? UIColor.secondarySystemFillColor : code == 4 ? UIColor.whiteColor
+               : code == 5 ? UIColor.separatorColor : UIColor.blackColor;
+  return alpha < 1.0 ? [c colorWithAlphaComponent:alpha] : c;
+}
+
+/* Typed Alien-S semantic style of n's chrome role (dark picks the card variant): blur views are created once,
+ * tinted roles recolor their own subtree and blur-backed roles resync their layout last. */
+static void applyChromeStyle(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dark) {
+  double s[7];
+  int64_t f = am_uikit_s_chrome_style(CHROME_ID(n), dark ? 1 : 0, s);
+  if (f < 0) return;
   UIView *v = n.view;
-  if (@available(iOS 13.0, *))
-    v.layer.cornerCurve = kCACornerCurveContinuous;
-  if (dark) {
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
-    v.layer.shadowOpacity = 0.0f;
-  } else {
-    v.layer.borderWidth = 0.0;
-    v.layer.shadowColor = UIColor.blackColor.CGColor;
-    v.layer.shadowOpacity = 0.06f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 3);
+  CALayer *ly = v.layer;
+  if (f & AMS_NO_CLIP) v.clipsToBounds = NO;
+  if (f & 7) v.backgroundColor = chromeColor(f & 7, s[0]);
+  if (f & AMS_BORDER_W) ly.borderWidth = s[1];
+  if ((f >> 3) & 7) ly.borderColor = chromeColor((f >> 3) & 7, s[2]).CGColor;
+  if ((f >> 6) & 7) {
+    ly.shadowColor = chromeColor((f >> 6) & 7, 1.0).CGColor;
+    ly.shadowRadius = s[4];
+    ly.shadowOffset = CGSizeMake(0, s[5]);
   }
+  if (f & AMS_SHADOW) ly.shadowOpacity = (float)s[3];
+  if (f & AMS_RADIUS) ly.cornerRadius = s[6];
+  if (@available(iOS 13.0, *)) {
+    if (f & AMS_CONTINUOUS) ly.cornerCurve = kCACornerCurveContinuous;
+  }
+  if (((f >> 9) & 3) && !n.blurView) {
+    const UIBlurEffectStyle bs[3] = {UIBlurEffectStyleSystemMaterial, UIBlurEffectStyleSystemChromeMaterial,
+                                     UIBlurEffectStyleSystemUltraThinMaterialDark};
+    UIBlurEffect *fx = [UIBlurEffect effectWithStyle:bs[((f >> 9) & 3) - 1]];
+    UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
+    bv.userInteractionEnabled = NO;
+    [v insertSubview:bv atIndex:0];
+    n.blurView = bv;
+  }
+  if (n.chromeBits & AMC_TINTED) {
+    applyTintedChromeColor(vc, n, chromeTintFor(n));
+    n.chromeTinted = NO;
+  }
+  if (f & AMS_SYNC) syncChromeLayout(vc, n);
 }
 
 static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dark) {
@@ -311,7 +341,7 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
     AMUIKitNode *other;
     for (uint32_t i = 0; (other = node_map_next(&vc->_nodes, &i));) {
       if (other != n && CHROME_ID(other) == AMC_CARD) {
-        updateChromeCardAppearance(other, dark);
+        applyChromeStyle(vc, other, dark);
       }
     }
   }
@@ -319,17 +349,7 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
 }
 
 static void restoreTintedChromeSubtree(AMUIKitViewController *vc, AMUIKitNode *n) {
-  UIView *v = n.view;
-  if (n.kind == AM_VIEW_BUTTON) {
-    [(UIButton *)v setTitleColor:(n.hasFgColor ? n.fgColor : UIColor.labelColor)
-                        forState:UIControlStateNormal];
-  } else if (n.kind == AM_VIEW_TEXT) {
-    ((UILabel *)v).textColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
-  } else if (n.kind == AM_VIEW_IMAGE) {
-    ((UIImageView *)v).tintColor = n.isIcon ? (n.hasFgColor ? n.fgColor : UIColor.labelColor) : nil;
-  } else {
-    restoreIOSDescendantColors(vc, v);
-  }
+  if (!restoreNodeColor(n)) restoreIOSDescendantColors(vc, n.view);
 }
 
 static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
@@ -373,104 +393,14 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     n.chromeBits = am_uikit_s_chrome_bits(rd.bytes, (int64_t)rd.length);
     n.chromeTinted = NO;
   }
-  UIView *v = n.view;
-  switch (CHROME_ID(n)) {
-  case AMC_ROOT: /* "chrome:root" */
-    v.clipsToBounds = NO;
-    if (n.hasBgRgba) {
-      applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(n.lastBgRgba) != 0);
-    }
-    break;
-  case AMC_NAV: /* "chrome:nav" */
-  case AMC_TABBAR: /* "chrome:tabbar" */
-    v.clipsToBounds = NO;
-    v.backgroundColor = UIColor.clearColor;
-    if (!n.blurView) {
-      UIBlurEffectStyle bs = CHROME_ID(n) == AMC_TABBAR
-                                 ? UIBlurEffectStyleSystemMaterial
-                                 : UIBlurEffectStyleSystemChromeMaterial;
-      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:bs];
-      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
-      bv.userInteractionEnabled = NO;
-      [v insertSubview:bv atIndex:0];
-      n.blurView = bv;
-    }
-    if (CHROME_ID(n) == AMC_TABBAR) {
-      v.layer.shadowColor = UIColor.blackColor.CGColor;
-      v.layer.shadowOpacity = 0.14f;
-      v.layer.shadowRadius = 14.0;
-      v.layer.shadowOffset = CGSizeMake(0, 4);
-    }
-    syncChromeLayout(vc, n);
-    break;
-  case AMC_GLASS_PILL: /* "chrome:glass_pill" */
-    v.backgroundColor = UIColor.clearColor;
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.26].CGColor;
-    if (!n.blurView) {
-      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
-      bv.userInteractionEnabled = NO;
-      [v insertSubview:bv atIndex:0];
-      n.blurView = bv;
-    }
-    syncChromeLayout(vc, n);
-    break;
-  case AMC_TAB_ACTIVE: /* "chrome:tab_active" */
-    /* iOS 26 Liquid Glass active tab pill: subtle translucent Cupertino systemBlue glow. */
-    v.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.15];
-    applyTintedChromeColor(vc, n, UIColor.systemBlueColor);
-    n.chromeTinted = NO;
-    v.layer.cornerRadius = 18.0;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    break;
-  case AMC_CHIP: /* "chrome:chip" */
-    v.backgroundColor = UIColor.secondarySystemFillColor;
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor separatorColor] colorWithAlphaComponent:0.22].CGColor;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    break;
-  case AMC_CHIP_ACTIVE: /* "chrome:chip_active" */
-    v.backgroundColor = UIColor.systemBlueColor;
-    v.layer.borderWidth = 0.0;
-    applyTintedChromeColor(vc, n, UIColor.whiteColor);
-    n.chromeTinted = NO;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    break;
-  case AMC_ACTION_BTN: /* "chrome:action_btn" */
-    v.backgroundColor = UIColor.secondarySystemFillColor;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    break;
-  case AMC_FAB: /* "chrome:fab" */
-    v.backgroundColor = UIColor.systemBlueColor;
-    v.layer.shadowColor = UIColor.systemBlueColor.CGColor;
-    v.layer.shadowOpacity = 0.30f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 4);
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-    break;
-  case AMC_CARD: /* "chrome:card" */
-    updateChromeCardAppearance(n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
-    break;
-  case AMC_HEART_BURST: /* "chrome:heart_burst" */
-    v.layer.shadowColor = UIColor.blackColor.CGColor;
-    v.layer.shadowOpacity = 0.42f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 4);
-    if (n.kind == AM_VIEW_IMAGE) {
-      UIImageSymbolConfiguration *cfg =
-          [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];
-      UIImage *sym = [UIImage systemImageNamed:@"heart.fill" withConfiguration:cfg];
-      ((UIImageView *)v).image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    }
-    break;
-  default:
-    break;
+  applyChromeStyle(vc, n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
+  if (CHROME_ID(n) == AMC_ROOT && n.hasBgRgba)
+    applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(n.lastBgRgba) != 0);
+  if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) {
+    UIImageSymbolConfiguration *cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];
+    UIImage *sym = [UIImage systemImageNamed:@"heart.fill" withConfiguration:cfg];
+    ((UIImageView *)n.view).image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
   }
 }
 
