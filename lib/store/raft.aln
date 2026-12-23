@@ -860,55 +860,82 @@
 
   ;; Zero-alloc 4-compare 3rd-largest (2nd-smallest) of 4 integers.
   (def- third-of-4 ((a i64) (b i64) (c i64) (d i64)) -> i64
-    (let ((a1 (if (fx>= a b) a b))
-          (b1 (if (fx>= a b) b a))
-          (c1 (if (fx>= c d) c d))
-          (d1 (if (fx>= c d) d c)))
-      (cond
-        ((fx<= b1 d1) (if (fx<= a1 d1) a1 d1))
-        ((fx<= b1 c1) b1)
-        (t c1))))
+    (let ((a1 (if (fx>= a b) a b)) (b1 (if (fx>= a b) b a)) (c1 (if (fx>= c d) c d)) (d1 (if (fx>= c d) d c)))
+      (cond ((fx<= b1 d1) (if (fx<= a1 d1) a1 d1)) ((fx<= b1 c1) b1) (t c1))))
 
   ;; Zero-alloc 6-compare median (3rd-largest) of 5 integers.
   (def- med5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64
-    (let ((a1 (if (fx>= a b) a b))
-          (b1 (if (fx>= a b) b a))
-          (c1 (if (fx>= c d) c d))
-          (d1 (if (fx>= c d) d c)))
+    (let ((a1 (if (fx>= a b) a b)) (b1 (if (fx>= a b) b a)) (c1 (if (fx>= c d) c d)) (d1 (if (fx>= c d) d c)))
       (if (fx>= a1 c1)
-        (let ((u (if (fx>= b1 e) b1 e))
-              (v (if (fx>= b1 e) e b1)))
-          (cond
-            ((fx>= u c1) (if (fx>= v c1) v c1))
-            ((fx>= u d1) u)
-            (t d1)))
-        (let ((u (if (fx>= d1 e) d1 e))
-              (v (if (fx>= d1 e) e d1)))
-          (cond
-            ((fx>= u a1) (if (fx>= v a1) v a1))
-            ((fx>= u b1) u)
-            (t b1))))))
+        (let ((u (if (fx>= b1 e) b1 e)) (v (if (fx>= b1 e) e b1)))
+          (cond ((fx>= u c1) (if (fx>= v c1) v c1)) ((fx>= u d1) u) (t d1)))
+        (let ((u (if (fx>= d1 e) d1 e)) (v (if (fx>= d1 e) e d1)))
+          (cond ((fx>= u a1) (if (fx>= v a1) v a1)) ((fx>= u b1) u) (t b1))))))
 
-  ;; Shifts v[j] right while v[j] < x, inserting x into descending sorted prefix v[0..i].
-  (def- isort-desc-step ((v !i64-vec) (j i64) (x i64)) -> !i64-vec
-    (if (fx< j 0)
-      (i64-vec-set v 0 x)
-      (let ((cur (let ((c (i64-vec-ref v j))) (if (fixnump c) c 0))))
-        (if (fx< cur x)
-          (isort-desc-step (i64-vec-set v (fx+ j 1) cur) (fx- j 1) x)
-          (i64-vec-set v (fx+ j 1) x)))))
-
-  ;; Copies peer match values from mi into affine v sorted descending in place (zero cons cells for k > 5).
-  (def- fill-sorted-desc ((mi i64-vec) (mi-len i64) (self-slot i64) (last-i i64) (i i64) (k i64) (v !i64-vec)) -> i64-vec
+  ;; Copy peer match values [i..k) from mi into affine buffer v in O(k).
+  (def- fill-match-buf ((mi i64-vec) (mlen i64) (ss i64) (last-i i64) (i i64) (k i64) (v !i64-vec)) -> !i64-vec
     (if (fx>= i k) v
-      (let ((x (cond ((fx= i self-slot) last-i) ((fx< i mi-len) (_cu/ivec-fx mi i)) (t 0))))
-        (fill-sorted-desc mi mi-len self-slot last-i (fx+ i 1) k (isort-desc-step v (fx- i 1) x)))))
+      (fill-match-buf mi mlen ss last-i (fx+ i 1) k (i64-vec-set v i (mv-at mi mlen ss last-i i)))))
+
+  ;; Read fixnum from affine i64-vec slot i (borrows v without consuming it).
+  (def- ivec-get ((v &i64-vec) (i i64)) -> i64
+    (let ((c (i64-vec-ref v i))) (if (fixnump c) c 0)))
+
+  ;; Sift root i down in 0-based max-heap occupying v[lo..lo+n) (O(log n), O(1) stack).
+  (def- heap-sift-dn ((v !i64-vec) (lo i64) (n i64) (i i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l n) v
+        (let* ((r (fx+ l 1)) (vi (ivec-get v (fx+ lo i))) (vl (ivec-get v (fx+ lo l)))
+               (b1 (if (fx> vl vi) l i)) (vb1 (if (fx> vl vi) vl vi))
+               (vr (if (fx< r n) (ivec-get v (fx+ lo r)) vb1))
+               (best (if (and (fx< r n) (fx> vr vb1)) r b1))
+               (vbest (if (and (fx< r n) (fx> vr vb1)) vr vb1)))
+          (if (fx= best i) v
+            (heap-sift-dn (i64-vec-set (i64-vec-set v (fx+ lo i) vbest) (fx+ lo best) vi) lo n best))))))
+
+  ;; Build max-heap on v[lo..lo+n) and extract rank times for worst-case O(n log n) introselect fallback.
+  (def- heap-kth-desc ((v !i64-vec) (lo i64) (n i64) (i i64) (rem i64)) -> i64
+    (cond
+      ((fx>= i 0) (heap-kth-desc (heap-sift-dn v lo n i) lo n (fx- i 1) rem))
+      ((fx<= rem 0) (ivec-get v lo))
+      (t (let ((last (fx+ lo (fx- n 1))) (top (ivec-get v lo)) (bot (ivec-get v (fx+ lo (fx- n 1)))))
+           (heap-kth-desc (heap-sift-dn (i64-vec-set (i64-vec-set v lo bot) last top) lo (fx- n 1) 0)
+                          lo (fx- n 1) -1 (fx- rem 1))))))
+
+  ;; Descending 3-way Dutch National Flag introselect: expected O(k) fast path, worst-case O(k log k) heap fallback, O(1) stack.
+  (def- qsel-3way ((v !i64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64) (piv i64) (target i64) (rem i64)) -> i64
+    (cond
+      ((fx>= lo hi) (ivec-get v lo))
+      ((fx< i 0)
+       (if (fx<= rem 0)
+         (let ((m (fx+ (fx- hi lo) 1))) (heap-kth-desc v lo m (fx- (fxshr m 1) 1) (fx- target lo)))
+         (let ((p (med3 (ivec-get v lo) (ivec-get v (fxshr (fx+ lo hi) 1)) (ivec-get v hi))))
+           (qsel-3way v lo hi lo lo hi p target (fx- rem (fx+ (fx- hi lo) 1))))))
+      ((fx> i gt)
+       (cond
+         ((fx< target lt) (qsel-3way v lo (fx- lt 1) 0 -1 0 0 target rem))
+         ((fx> target gt) (qsel-3way v (fx+ gt 1) hi 0 -1 0 0 target rem))
+         (t piv)))
+      (t
+       (let ((x (ivec-get v i)))
+         (cond
+           ((fx> x piv)
+            (if (fx= i lt)
+              (qsel-3way v lo hi (fx+ lt 1) (fx+ i 1) gt piv target rem)
+              (let ((y (ivec-get v lt)))
+                (qsel-3way (i64-vec-set (i64-vec-set v lt x) i y) lo hi (fx+ lt 1) (fx+ i 1) gt piv target rem))))
+           ((fx< x piv)
+            (if (fx= i gt)
+              (qsel-3way v lo hi lt i (fx- gt 1) piv target rem)
+              (let ((y (ivec-get v gt)))
+                (qsel-3way (i64-vec-set (i64-vec-set v gt x) i y) lo hi lt i (fx- gt 1) piv target rem))))
+           (t (qsel-3way v lo hi lt (fx+ i 1) gt piv target rem)))))))
 
   ;; Slot value helper for quorum-match-vec.
   (def- mv-at ((mi i64-vec) (mlen i64) (ss i64) (last-i i64) (idx i64)) -> i64
     (cond ((fx= idx ss) last-i) ((fx< idx mlen) (_cu/ivec-fx mi idx)) (t 0)))
 
-  ;; Compute majority match index over flat peer vector mi (zero-alloc networks for 1..5 nodes, !i64-vec sort for >5).
+  ;; Compute majority match index over flat peer vector mi (zero-alloc for 1..5 nodes, introselect O(k) exp / O(k log k) worst for >5).
   (def- quorum-match-vec ((mi i64-vec) (ss i64) (last-i i64) (k i64) (q i64)) -> i64
     (let ((mlen (i64-vec-len mi)))
       (case k
@@ -922,7 +949,8 @@
                    (mv-at mi mlen ss last-i 3) (mv-at mi mlen ss last-i 4)))
         (else
          (if (fx< k q) 0
-           (_cu/ivec-fx (fill-sorted-desc mi mlen ss last-i 0 k (i64-vec-make k 0)) (fx- q 1)))))))
+           (qsel-3way (fill-match-buf mi mlen ss last-i 0 k (i64-vec-make k 0))
+                      0 (fx- k 1) 0 -1 0 0 (fx- q 1) (fxshl k 2)))))))
 
   ;; Pop all contiguous prefix entries from FIFO queue (front, back) whose req-seq <= q-seq (O(1) amortized).
   (def- drain-reads-loop ((front (list PendingRead)) (back (list PendingRead)) (cnt i64) (q-seq i64) (ci i64)
@@ -1315,19 +1343,17 @@
   ;; Handle inbound AppendEntries RPC: 6-field (64B) delta-encoded RaftNode + 4-arg direct-hp try-append-rpc.
   (def- handle-append-req ((n RaftNode) (hp i64) (from i64) (req rl/AppendReq))
     -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
-    (if (and (not (fx= (fxand hp 64) 0)) (fx= (fxand (fxshr hp 20) 4095) from))
-      (let ((rterm (raftnode-term n)))
-        (bind ((lg2 rl/RaftLog) (res i64) (ce rl/LogEntry) (rpc rl/RaftRpc))
-          (rl/raft-log-try-append-rpc (raftnode-log-store n) req rterm hp)
-          (cond
-            ((fx> res 0)
-             (values (make-raftnode hp rterm res (raftnode-next-rpc-seq n) lg2 (raftnode-cold n))
-                     (list rpc) (list (ReadyCommit ce)) (list (PersistAppend (rl/appendreq-entries req)))))
-            ((fx= res 0)
-             (values (make-raftnode (fxor hp 288230376151711744) rterm (fx+ (raftnode-last-index n) 1) (raftnode-next-rpc-seq n) lg2 (raftnode-cold n))
-                     (list rpc) nil (list (PersistAppend (rl/appendreq-entries req)))))
-            (t (handle-append-slow n from req)))))
-      (handle-append-slow n from req)))
+    (let ((es (rl/appendreq-entries req)))
+      (if (and (pairp es) (null (cdr es)) (not (fx= (fxand hp 64) 0))
+               (not (fx= (fxand hp 288230376151711744) 0)) (fx= (fxand (fxshr hp 20) 4095) from))
+        (let ((rterm (raftnode-term n)))
+          (bind ((lg2 rl/RaftLog) (res i64) (ce rl/LogEntry) (rpc rl/RaftRpc))
+            (rl/raft-log-try-append-rpc (raftnode-log-store n) req rterm hp)
+            (if (fx> res 0)
+              (values (make-raftnode hp rterm res (raftnode-next-rpc-seq n) lg2 (raftnode-cold n))
+                      (list rpc) (list (ReadyCommit ce)) (list (PersistAppend es)))
+              (handle-append-slow n from req))))
+        (handle-append-slow n from req))))
 
   ;; Compute fast-backtracked next-index after a rejected AppendEntries response.
   (def- backtrack-next-index ((lg rl/RaftLog) (ct i64) (ci i64)) -> i64
@@ -1500,8 +1526,12 @@
            (plen (raftmeta-peers-len m))
            (ss (raftmeta-self-slot m))
            (q (fx+ (fxshr plen 1) 1))
-           (cand (if fast3? (med3 last-i ma2 mb2) (quorum-match-vec mi2 ss last-i plen q)))
            (old-ci (raftnode-commit-index n))
+           (cand
+             (cond
+               ((or (fx<= new-m old-ci) (fx>= old-ci last-i)) old-ci)
+               (fast3? (med3 last-i ma2 mb2))
+               (t (quorum-match-vec mi2 ss last-i plen q))))
            (term (raftmeta-current-term m))
            (has-reads? (fx> (rafttimers-reads-count tm1) 0)))
       (if (and (fx<= cand old-ci) (not has-reads?))
@@ -1942,6 +1972,9 @@
                 (let ((lg2 (rl/raft-log-compact lg idx stm snap-data sps)))
                   (values (raftnode-with-log n lg2) nil nil (list (PersistSnapshot idx stm snap-data sps))))))))))))
 
+  ;; Cold fallback reading server ID from RaftMeta when id >= 4096 (keeps raft-step free of cold struct checks).
+  (def- node-self-id ((node RaftNode)) -> i64 (raftmeta-id (raftnode-meta node)))
+
   ;; Pure Raft state transition: (raft-step node input) -> (values next-node outbound-rpcs ready-commits persist-actions).
   (def raft-step ((node RaftNode) (input RaftInput))
     -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
@@ -1949,7 +1982,7 @@
       ((InRpc rpc)
        (let* ((hp (raftnode-hp node))
               (id0 (fxand (fxshr hp 8) 4095))
-              (self (if (fx> id0 0) id0 (raftmeta-id (raftnode-meta node))))
+              (self (if (fx> id0 0) id0 (node-self-id node)))
               (from (rl/raftrpc-from rpc)))
          (if (or (fx<= from 0) (fx= from self) (not (fx= (rl/raftrpc-to rpc) self)))
            (values node nil nil nil)
