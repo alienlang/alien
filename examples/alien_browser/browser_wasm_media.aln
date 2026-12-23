@@ -9,6 +9,7 @@
 (import result :as res)
 (import macros :only (let-result))
 (import json :as json)
+(import binfmt_wire :as wire)
 (import raster :as r)
 (import ttf :as ttf)
 (import browser.verify_sec :as vs)
@@ -1329,9 +1330,9 @@
 (struct ShScored (idx i64) (score f64))
 
 ;; Score all sentences using lead-position bonus plus TF normalized by sqrt(word_count).
-(def- sh-score-sents-go ((swords (vec (vec str))) (i i64) (n i64) (tf (map str i64)) (acc (list ShScored))) -> (vec ShScored)
+(def- sh-score-sents-go ((swords (vec (vec str))) (i i64) (n i64) (tf (map str i64)) (acc (list ShScored))) -> (list ShScored)
   (if (fx>= i n)
-    (apply vec (reverse acc))
+    (reverse acc)
     (let* ((ws (at swords i))
            (wn (len ws))
            (lead (cond ((fx= i 0) 1.5) ((fx<= i 2) 0.6) (t 0.0)))
@@ -1347,39 +1348,14 @@
         (and (f64= (shscored-score a) (shscored-score b))
              (fx<= (shscored-idx a) (shscored-idx b))))))
 
-;; Merge two sorted ShScored lists into reversed accumulator for O(n log n) bottom-up merge sort.
-(def- sh-merge-go ((a (list ShScored)) (b (list ShScored)) (by-idx bool) (acc (list ShScored))) -> (list ShScored)
-  (cond
-    ((null a) (if (null b) (reverse acc) (sh-merge-go a (cdr b) by-idx (cons (car b) acc))))
-    ((null b) (sh-merge-go (cdr a) b by-idx (cons (car a) acc)))
-    ((sh-scored-before? (car a) (car b) by-idx) (sh-merge-go (cdr a) b by-idx (cons (car a) acc)))
-    (t (sh-merge-go a (cdr b) by-idx (cons (car b) acc)))))
+;; Sort by score or restore document order using the canonical stable merge sort.
+(def- sh-sort-scored ((xs (list ShScored)) (by-idx bool)) -> (list ShScored)
+  (wire/sort-list xs (lambda ((a ShScored) (b ShScored)) (sh-scored-before? a b by-idx))))
 
-;; Merge adjacent sorted runs in one bottom-up pass (tail-recursive, O(1) stack).
-(def- sh-merge-pass ((runs (list (list ShScored))) (by-idx bool) (acc (list (list ShScored))))
-    -> (list (list ShScored))
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (sh-merge-pass (cddr runs) by-idx
-         (cons (sh-merge-go (car runs) (cadr runs) by-idx nil) acc)))))
-
-;; Iterate bottom-up merge passes until one sorted list remains (strictly O(n log n), O(1) stack).
-(def- sh-merge-all ((runs (list (list ShScored))) (by-idx bool)) -> (list ShScored)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (sh-merge-all (sh-merge-pass runs by-idx nil) by-idx))))
-
-;; Convert ShScored vector into singleton runs for bottom-up merge sort.
-(def- sh-vec-to-runs ((v (vec ShScored)) (i i64) (acc (list (list ShScored)))) -> (list (list ShScored))
-  (if (fx< i 0) acc
-    (sh-vec-to-runs v (fx- i 1) (cons (list (at v i)) acc))))
-
-;; Take first k elements of a ShScored list into singleton runs for index re-sorting.
-(def- sh-take-runs ((xs (list ShScored)) (k i64) (acc (list (list ShScored)))) -> (list (list ShScored))
-  (if (or (fx<= k 0) (null xs)) (reverse acc)
-    (sh-take-runs (cdr xs) (fx- k 1) (cons (list (car xs)) acc))))
+;; Take the first k ranked sentences before restoring their document order.
+(def- sh-take-scored ((xs (list ShScored)) (k i64) (acc (list ShScored))) -> (list ShScored)
+  (if (or (fx<= k 0) (null xs)) acc
+    (sh-take-scored (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
 ;; Back up byte index k past UTF-8 continuation bytes (10xxxxxx) so sub never splits a codepoint.
 (def- sh-utf8-cut ((s str) (k i64)) -> i64
@@ -1421,8 +1397,8 @@
                       (btf (sh-build-tf-go sents 0 ns sw nil (map)))
                       (scored (sh-score-sents-go (car btf) 0 ns (cdr btf) nil))
                       (k (clampi max-bullets 1 ns))
-                      (ranked (sh-merge-all (sh-vec-to-runs scored (fx- ns 1) nil) nil))
-                      (top-ordered (sh-merge-all (sh-take-runs ranked k nil) t))
+                      (ranked (sh-sort-scored scored nil))
+                      (top-ordered (sh-sort-scored (sh-take-scored ranked k nil) t))
                       (bjson (sh-bullets-json-go top-ordered sents t (strbuf-push-byte! (strbuf-new 256) 91))))
                  (write-out (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive-offline\",\"title\":" (json/quote-str title)) ",\"sentences\":") (str ns)) ",\"bullets\":") bjson) "}") out-buf out-cap))))))))))
 
@@ -2832,32 +2808,6 @@
         ((fixnump v) (sh-collect-frames arr (fx+ i 1) n (cons (f64 v) acc)))
         (t (sh-collect-frames arr (fx+ i 1) n acc))))))
 
-;; Merge two sorted f64 lists in ascending order (tail-recursive, O(m+n) time, O(1) stack).
-(def- sh-merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
-  (cond
-    ((null a) (if (null b) (reverse acc) (sh-merge-f64 a (cdr b) (cons (car b) acc))))
-    ((null b) (sh-merge-f64 (cdr a) b (cons (car a) acc)))
-    ((not (f64> (car a) (car b))) (sh-merge-f64 (cdr a) b (cons (car a) acc)))
-    (t (sh-merge-f64 a (cdr b) (cons (car b) acc)))))
-
-;; Pairwise-merge adjacent sorted runs for bottom-up O(n log n) merge sort.
-(def- sh-merge-runs ((runs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (sh-merge-runs (cdr (cdr runs)) (cons (sh-merge-f64 (car runs) (car (cdr runs)) nil) acc)))))
-
-;; Bottom-up O(n log n) merge sort over a list of singleton runs (strictly O(1) stack).
-(def- sh-msort-runs ((runs (list (list f64)))) -> (list f64)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (sh-msort-runs (sh-merge-runs runs nil)))))
-
-;; Wrap each f64 in a singleton run for bottom-up merge sort.
-(def- sh-to-runs ((xs (list f64)) (acc (list (list f64)))) -> (list (list f64))
-  (if (null xs) acc (sh-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
 ;; Sum f64 list and count elements in one tail-recursive pass.
 (def- sh-sum-f64 ((xs (list f64)) (s f64) (cnt i64)) -> (pair f64 i64)
   (if (null xs) (cons s cnt) (sh-sum-f64 (cdr xs) (f64+ s (car xs)) (fx+ cnt 1))))
@@ -2873,7 +2823,7 @@
       "{\"count\":0}"
       (let* ((sc (sh-sum-f64 xs 0.0 0))
              (cnt (cdr sc)) (avg (f64/ (car sc) (f64 cnt)))
-             (sorted (sh-msort-runs (sh-to-runs xs nil)))
+             (sorted (wire/sort-list xs (lambda ((a f64) (b f64)) (not (f64> a b)))))
              (p50 (sh-nth-f64 sorted (lim/lim-fxd cnt 2)))
              (mx (sh-nth-f64 sorted (fx- cnt 1))))
         (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"count\":" (str cnt)) ",\"last_ms\":") (sh-fmt-f64-2 last-ms)) ",\"avg_ms\":") (sh-fmt-f64-2 avg)) ",\"p50_ms\":") (sh-fmt-f64-2 p50)) ",\"max_ms\":") (sh-fmt-f64-2 mx)) "}")))))

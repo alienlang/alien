@@ -1,10 +1,10 @@
-;;; examples/alien_os/os_wasm.aln -- Thin !ffi wasm32-web adapter for the zero-server AlienOS demo
-;;; Exposes idempotent snapshot transitions (`os_boot_json`, `os_step_json`) over pure --caps none
-;;; `os_kernel` + `os_shell`, so browser/Node buffer-resize retries are 100% side-effect free.
+;;; Zero-server AlienOS demo: pure snapshot transitions make browser/Node buffer-resize retries side-effect free.
 ;;; Build: build/alien --target wasm32-web -O1 --lib --wasm-strip --wasm-compact --wasm-no-eh \
 ;;;          --wasm-min-pages 16 --lib-dir lib --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm
 
 (import json :as json)
+(import binfmt_wire :as wire)
+(import str :as s)
 (import os_json_lite :as jl)
 (import os_kernel :as k)
 (import os_shell :as sh)
@@ -190,16 +190,8 @@
 (def- map-vals ((m any)) -> (list any)
   (if (mapp m) (map-vals-loop m (map-keys m) nil) nil))
 
-;; Lexicographic byte comparison: true when string `a` <= `b`.
-(def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-  (cond
-    ((fx>= i na) t)
-    ((fx>= i nb) nil)
-    ((fx= (byte a i) (byte b i)) (str-le-loop a b (fx+ i 1) na nb))
-    (t (fx< (byte a i) (byte b i)))))
-
-;; True when string `a` is lexicographically `<=` string `b`.
-(def- str-le ((a str) (b str)) -> bool (str-le-loop a b 0 (len a) (len b)))
+;; True when string a precedes or equals b in byte order.
+(def- str-le ((a str) (b str)) -> bool (fx<= (s/cmp a b) 0))
 
 ;; Parse non-negative decimal integer from `s[i..n)`, returning `acc` on end or non-digit.
 (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -211,27 +203,9 @@
   (let ((s (jtxt (mget x "id" ""))))
     (if (fx> (len s) 1) (parse-uint s 1 (len s) 0) 0)))
 
-;; Split list `xs` into two alternating halves for O(n log n) merge sort.
-;; Split list `xs` into front/back halves of length `n` and `len - n` preserving relative order.
-(def- split-at-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
-  (if (or (fx<= n 0) (null xs))
-    (cons (reverse acc) xs)
-    (split-at-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-;; Merge two sorted lists stably under comparator `le`.
-(def- merge-by ((le any) (a (list any)) (b (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null a) (append (reverse acc) b))
-    ((null b) (append (reverse acc) a))
-    ((le (car a) (car b)) (merge-by le (cdr a) b (cons (car a) acc)))
-    (t (merge-by le a (cdr b) (cons (car b) acc)))))
-
-;; Stably sort list `xs` in O(n log n) using comparator `le`.
-(def- sort-by ((le any) (xs (list any))) -> (list any)
-  (let ((n (length xs)))
-    (if (fx<= n 1) xs
-      (let ((sp (split-at-n xs (fx/ n 2) nil)))
-        (merge-by le (sort-by le (car sp)) (sort-by le (cdr sp)) nil)))))
+;; Preserve snapshot ordering for equal keys.
+(def- sort-by ((le (fn (any any) bool)) (xs (list any))) -> (list any)
+  (wire/sort-list xs le))
 
 ;; Convert a list to a vector in order.
 (def- list->vec ((xs (list any))) -> (vec any)
