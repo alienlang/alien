@@ -15,14 +15,17 @@
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.tok_unicode :as tu)
 (import mlm_test_common :as tc)
+(import mlm_metal_gate :as mg)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))
         (cons "rt-metal" (list "tests/ml_mobile/rt_metal_host.aln"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/rt_metal_host_abi.aln"))
+        (cons "gate-oracle" (list "tests/ml_mobile/rt_metal_gate.aln"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))
+        (cons "metal-qual" (list "lib/ml_mobile/metal_qual.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -407,9 +410,11 @@
              0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
-;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler.
+;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler,
+;; then, when mutants is set, kill the C caller mutants with the same objects.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
-                     (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
+                     (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str) (mutants bool))
+  -> i64 (!io !fs !fs-ro !exec)
   (if (fx= (len rt-obj) 0)
     (tc/skip (cat label ": rt_metal_host.o unavailable"))
     (let* ((h (tc/host-os-arch))
@@ -461,12 +466,14 @@
         (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at l-al 2))))) 1)
         (let ((ra (sh/exec-cmd (list bin-al pq pf16 pf32 pvad) "")))
           (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
-            (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1)))))) 0)
+            (progn
+              (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1))))))
+              (if mutants (mg/c-mutants cc dir base (cons rt-obj shared) (list pq pf16 pf32 pvad)) 0))
             (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at ra 1) (at ra 2)))))) 1)))))))
 
 ;; Verify -ffreestanding (with system headers visible, NO -nostdlibinc and NO -DAMPK_FREESTANDING)
-;; compiles ampk_metal_meta.c and links ampk_metal_qual_table_valid + metal_meta_native.o with -nostdlib
-;; (zero malloc/free/pthread references).
+;; compiles ampk_metal_meta.c and links the row check, the plan gate, and metal_meta_native.o with -nostdlib
+;; (zero libc references).
 (def- run-freestanding-nolibc-canary ((cc (? str)) (dir str) (is-mac bool)) -> i64 (!io !fs !fs-ro !exec)
   (cond
     (is-mac (tc/skip "metal host freestanding no-libc canary: ELF static -nostdlib skipped on Darwin"))
@@ -476,8 +483,9 @@
               (stub-c (cat fdir "/stub.c"))
               (_ (write-file stub-c
                              (cat "#include \"ampk_metal.h\"\n"
-                                  "void _start(void) { "
-                                  "(void)ampk_metal_qual_table_valid((const ampk_metal_qual_entry *)0, 0u); }\n")))
+                                  "void _start(void) { size_t n; "
+                                  "(void)ampk_metal_plan_eligible(NULL, NULL, NULL, NULL);\n"
+                                  "(void)ampk_metal_qual_entry_valid(ampk_metal_qual_table(&n)); }\n")))
               (meta-o (cat fdir "/meta.o"))
               (stub-o (cat fdir "/stub.o"))
               (leaf-o (cat fdir "/metal_meta_native.o"))
@@ -502,7 +510,7 @@
          (if (fx= (at c4 0) 0)
            (progn
              (print (cat "[PASS] metal host freestanding no-libc canary: -ffreestanding (system headers "
-                         "visible) linked ampk_metal_qual_table_valid + metal_{meta,e3}_native.o with -nostdlib"))
+                         "visible) linked the plan gate + metal_{meta,e3}_native.o with -nostdlib"))
              0)
            (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c4 2))) 1))))))
 
@@ -520,6 +528,7 @@
     (if (not (at p 0))
       (progn (print-err "usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR") 2)
       (let* ((dir (at p 2))
+             (full (equal (at p 1) "--full"))
              (_ (sh/mkdir-p dir))
              (pq (cat dir "/metal_q.ampk"))
              (pf16 (cat dir "/metal_f16mat.ampk"))
@@ -546,20 +555,21 @@
                    (ao-skip (tc/skip "metal host clang: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    ((null cl) (tc/skip "metal host clang: clang not found"))
-                   (t (build-and-run cl "metal host clang" "-O2" nil dir "clang" rt-obj pq pf16 pf32 pvad))))
+                   (t (build-and-run cl "metal host clang" "-O2" nil dir "clang" rt-obj pq pf16 pf32 pvad
+                                     (and full (not is-mac))))))
              (r2 (cond
                    (ao-skip (tc/skip "metal host gcc: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    (is-mac (tc/skip "metal host gcc: gcc on Darwin is clang"))
                    ((null gc) (tc/skip "metal host gcc: gcc not found"))
-                   (t (build-and-run gc "metal host gcc" "-O2" nil dir "gcc" rt-obj pq pf16 pf32 pvad))))
+                   (t (build-and-run gc "metal host gcc" "-O2" nil dir "gcc" rt-obj pq pf16 pf32 pvad nil))))
              (r3 (cond
                    (ao-skip (tc/skip "metal host trapping ubsan: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    ((null cl) (tc/skip "metal host trapping ubsan: clang not found"))
                    (t (build-and-run cl "metal host trapping ubsan" "-O1"
                                      (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                                     dir "ubsan" rt-obj pq pf16 pf32 pvad))))
+                                     dir "ubsan" rt-obj pq pf16 pf32 pvad nil))))
              (r4 (cond
                    (ao-skip (tc/skip "metal host asan+ubsan: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
@@ -567,13 +577,15 @@
                    (t (build-and-run (cdr san) "metal host asan+ubsan" "-O1"
                                      (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
                                            "-fno-sanitize-recover=all")
-                                     dir "asan" rt-obj pq pf16 pf32 pvad))))
+                                     dir "asan" rt-obj pq pf16 pf32 pvad nil))))
              (r5 (cond
                    ((or (not ao-ok) (not (fx= (tc/fails-of r1) 0)) (null cl))
                     (tc/skip "metal host valgrind: clang build unavailable"))
                    (t (run-valgrind-check dir rt-obj pq pf16 pf32 pvad))))
              (r6 (run-freestanding-nolibc-canary cl dir is-mac))
-             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 r6)))))
+             (r7 (mg/run (mg/make-sources (input-of "metal-native") (input-of "open-native") (input-of "metal-qual"))
+                         (cat dir "/gate") (input-of "gate-oracle") full))
+             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 (fx+ r6 r7))))))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
         (cond
