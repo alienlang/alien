@@ -114,8 +114,6 @@
           (cu/tp-store! eng 44 sched)
           (cu/c-memcpy (cu/eng-u64 eng (cu/ENG_H_FSM_BOUND)) (+ vs (cu/VS_EFF)) 256)
           (cu/eng-set-i32 eng (if (fx= s-i64 0) (cu/ENG_SLOT_NLOG0) (cu/ENG_SLOT_NLOG1)) nlog)
-          ;; Always raw stream launches: enable_graphs != 0 fails closed at creation, so no graph ever executes.
-          (cu/eng-set-i32 eng (cu/ENG_LAST_GRAPH) 0)
           (cu/eng-set-i32 eng (cu/ENG_LAST_LSLOT) (fx+ s-i64 1))
           (set-slot-state eng slot (cu/AS_SLOT_IN_FLIGHT))
           0))))
