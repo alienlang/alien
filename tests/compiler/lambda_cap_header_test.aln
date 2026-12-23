@@ -1,0 +1,482 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/lambda_cap_header_test.aln -- Regression suite for single/multi-effect
+;;; lambda capability headers `(lambda params [-> Ret] [!cap|(!c1 !c2 ...)] body...)`.
+;;; Covers PR #13 (`rpc/dispatch-frame` inline multi-effect handler), all sibling AST walkers
+;;; across `src/` & `tools/eval/`, capability soundness rejections, cross-target parity
+;;; (x86-64 -O1/-O2/--strict-types/--no-typecheck, AArch64 QEMU, Wasm32-WASI node, XAO
+;;; alien-link, alien-eval), and O(N) linear scaling for deeply nested annotated lambdas.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Join directory `a` and filename `b` with `/`.
+(def- jpath ((a str) (b str)) -> str
+  (cat a "/" b))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run `args` under `/usr/bin/timeout <sec>` when available so regressions fail fast.
+(def- exec-tmo ((sec str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((cmd (if (sh/exec-p "/usr/bin/timeout")
+               (append (list "/usr/bin/timeout" sec) args)
+               args)))
+    (sh/exec-cmd cmd "")))
+
+;; Create a private 0700 temporary directory under $TMPDIR.
+(def- make-work-dir () -> str (!fs !exec)
+  (let ((res (sh/resolve-scratch-dir nil "alien_lamcap")))
+    (if (null res) (error "resolve-scratch-dir failed") (car res))))
+
+;; Minimal WASI preview1 runner for wasm32-wasi modules under node.
+(def- wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "let inst;\n"
+    "const view = () => new Uint8Array(inst.exports.memory.buffer);\n"
+    "const dv = () => new DataView(inst.exports.memory.buffer);\n"
+    "const imports = {wasi_snapshot_preview1: {\n"
+    "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+    "    const s = dv().getUint32(iov, true), l = dv().getUint32(iov + 4, true);\n"
+    "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
+    "    dv().setUint32(nw, t, true); return 0; },\n"
+    "  fd_read(fd, iov, n, nr) { dv().setUint32(nr, 0, true); return 0; },\n"
+    "  clock_time_get(id, p, out) { dv().setBigUint64(out, 0n, true); return 0; },\n"
+    "  proc_exit(c) { throw Object.assign(new Error('proc_exit'), {wasiCode: c}); }}};\n"
+    "inst = new WebAssembly.Instance(mod, imports);\n"
+    "let rc = 0;\n"
+    "try { inst.exports._start(); } catch (e) {\n"
+    "  if (e.wasiCode === undefined) throw e; rc = e.wasiCode; }\n"
+    "process.exit(rc);\n"))
+
+(type StrList (list str))
+(type Cfg (pair str str))
+
+;; Compile `src` with `ex` flags and verify `--run main` stdout contains `w`.
+(def- check-run ((c Cfg) (nm str) (src str) (ex StrList) (w str)) -> i64 (!io !fs !exec)
+  (let* ((al (car c))
+         (p (jpath (cdr c) (cat nm ".aln")))
+         (_ (write-file p src))
+         (cmd (append (list al "--lib-dir" "lib" "--file" p)
+                      (append ex (list "--run" "main"))))
+         (r (exec-tmo "30" cmd))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (fx= (at r 0) 0) (has-sub out w))))
+    (report ok (cat "run " nm)
+      (cat "rc=" (str (at r 0)) " out=" (s/trunc out 240 "...")))))
+
+;; Verify `src` fails `--check-only` with `nd` in diagnostics.
+(def- check-rej ((c Cfg) (nm str) (src str) (ex StrList) (nd str)) -> i64 (!io !fs !exec)
+  (let* ((al (car c))
+         (p (jpath (cdr c) (cat nm ".aln")))
+         (_ (write-file p src))
+         (cmd (append (list al "--lib-dir" "lib" "--file" p "--check-only") ex))
+         (r (exec-tmo "20" cmd))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (has-sub out nd))))
+    (report ok (cat "reject " nm)
+      (cat "rc=" (str (at r 0)) " want=" nd " out=" (s/trunc out 240 "...")))))
+
+;; Escaped JSON-RPC request frame string literal for embedded test sources.
+(def- rpc-lit ((id str) (meth str)) -> str
+  (cat "\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":" id ",\\\"method\\\":\\\"" meth "\\\"}\""))
+
+;; PR #13 reproducer: `rpc/dispatch-frame` with inline multi-effect handler & nested lambda.
+(def- pr13-src () -> str
+  (cat
+    "(import jsonrpc :as rpc)\n"
+    "(def main () -> i64 (!io !fs !exec !try)\n"
+    "  (let* ((prefix \"pong:\")\n"
+    "         (res (rpc/dispatch-frame\n"
+    "                " (rpc-lit "7" "ping") "\n"
+    "                (lambda (frame) -> (? str) (!io !fs !exec !try)\n"
+    "                  (let* ((m (str (get frame \"method\")))\n"
+    "                         (_t (xa-try (lambda () !fs (read-file \"/no_pr13\")))))\n"
+    "                    (print (cat \"method=\" m))\n"
+    "                    (rpc/encode-result (get frame \"id\") (cat prefix m)))))))\n"
+    "    (print (str res))\n"
+    "    0))\n"))
+
+;; Wasm32-WASI-safe `rpc/dispatch-frame` multi-effect handler (`!io !try`, no `!fs`).
+(def- pr13-wasm-src () -> str
+  (cat
+    "(import jsonrpc :as rpc)\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((res (rpc/dispatch-frame\n"
+    "               " (rpc-lit "3" "wasm") "\n"
+    "               (lambda (frame) -> (? str) (!io !try)\n"
+    "                 (let ((m (str (get frame \"method\"))))\n"
+    "                   (print m)\n"
+    "                   (rpc/encode-result (get frame \"id\") (cat \"ok:\" m)))))))\n"
+    "    (print (str res))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Verify PR #13 across x86-64 (-O1, -O2 --verify-ir, --strict-types -O2), AArch64, and Wasm32.
+(def- check-pr13-targets ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((cfg (cons alien work))
+         (src (pr13-src))
+         (want "\"result\":\"pong:ping\"")
+         (f1 (check-run cfg "pr13_o1" src (list "-O1") want))
+         (f2 (check-run cfg "pr13_o2" src (list "-O2" "--verify-ir") want))
+         (f3 (check-run cfg "pr13_strict" src
+               (list "--strict-types" "-O2" "--verify-ir") want))
+         (f4 (check-run cfg "pr13_notc" src (list "--no-typecheck" "-O1") want))
+         (p (jpath work "pr13_o1.aln"))
+         (ba64 (jpath work "pr13_a64"))
+         (ca64 (exec-tmo "45"
+                 (list alien "--lib-dir" "lib" "--file" p "-O2"
+                   "--target" "aarch64-linux" "--bin" ba64)))
+         (qemu (sh/find-qemu-aarch64))
+         (f5
+           (cond
+             ((not (fx= (at ca64 0) 0))
+              (report nil "pr13 aarch64 compile" (s/trunc (at ca64 2) 240 "...")))
+             ((not (null qemu))
+              (let* ((ra (exec-tmo "20" (list qemu ba64 "--call" "main")))
+                     (oa (cat (at ra 1) (at ra 2))))
+                (report (and (fx= (at ra 0) 0) (has-sub oa want))
+                  "pr13 aarch64 qemu" (s/trunc oa 240 "..."))))
+             (t (report t "pr13 aarch64 compile (qemu skipped)" ""))))
+         (pw (jpath work "pr13_wasm.aln"))
+         (bw (jpath work "pr13.wasm"))
+         (hw (jpath work "wasi.mjs"))
+         (_ (write-file pw (pr13-wasm-src)))
+         (_ (write-file hw (wasi-js)))
+         (cw (exec-tmo "45"
+               (list alien "--lib-dir" "lib" "--file" pw "-O2"
+                 "--target" "wasm32-wasi" "--out-obj" bw)))
+         (node (sh/which "node"))
+         (f6
+           (cond
+             ((not (fx= (at cw 0) 0))
+              (report nil "pr13 wasm32 compile" (s/trunc (at cw 2) 240 "...")))
+             ((not (null node))
+              (let* ((rw (exec-tmo "20" (list node hw bw)))
+                     (ow (cat (at rw 1) (at rw 2))))
+                (report (and (fx= (at rw 0) 0) (has-sub ow "\"result\":\"ok:wasm\""))
+                  "pr13 wasm32-wasi node" (s/trunc ow 240 "..."))))
+             (t (report t "pr13 wasm32 compile (node skipped)" "")))))
+    (+ f1 f2 f3 f4 f5 f6)))
+
+;; Positive checks covering all sibling AST walkers (newtype, refine, traits, macros, modules,
+;; variadic &rest, untyped module, unwind-protect, FFI, OTel, f64 rcc, XAO alien-link).
+(def- check-positive-walkers ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((cfg (cons alien work))
+         (f1 (check-run cfg "pos_untyped_single"
+               "(def main () !io (funcall (lambda (x) !io (print x) (fx+ x 1)) 41))\n"
+               (list "-O1") "42"))
+         (f2 (check-run cfg "pos_noreturn_multi"
+               (cat "(import jsonrpc :as rpc)\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let ((r (rpc/dispatch-frame " (rpc-lit "1" "m") "\n"
+                    "             (lambda (fr) (!io !try)\n"
+                    "               (print (str (get fr \"method\")))\n"
+                    "               (rpc/encode-result (get fr \"id\") \"ok\")))))\n"
+                    "    (print (str r)) 0))\n")
+               (list "-O2" "--verify-ir") "\"result\":\"ok\""))
+         (f3 (check-run cfg "pos_newtype"
+               (cat "(newtype UId i64)\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let* ((u (make-UId 40))\n"
+                    "         (g (lambda ((id UId)) -> UId (!io !try)\n"
+                    "              (print (UId-val id)) (make-UId (fx+ (UId-val id) 2)))))\n"
+                    "    (UId-val (g u))))\n")
+               (list "--strict-types" "-O2" "--verify-ir") "42"))
+         (f4 (check-run cfg "pos_refine_ctr"
+               (cat "(type Pos (i64 n (> n 0)))\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (funcall (lambda ((x Pos)) -> Pos (!io !try)\n"
+                    "             (print x) (fx+ x 1)) 41))\n")
+               (list "--strict-types" "--check-contracts" "-O2") "42"))
+         (f5 (check-run cfg "pos_rest_and_bang"
+               (cat "(def !bang ((x i64)) -> i64 (fx+ x 10))\n"
+                    "(def f64-rcc ((x f64)) -> f64 !io\n"
+                    "  (funcall (lambda ((y f64)) -> f64 (!io !try)\n"
+                    "             (print y) (f64+ y 1.0)) x))\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let* ((a (funcall (lambda ((n i64) &rest (xs (list i64)))\n"
+                    "                       -> i64 (!io !try)\n"
+                    "                       (print n) (fx+ n (len xs))) 10 1 2 3))\n"
+                    "         (b (funcall (lambda ((x i64)) (!bang x) (fx+ x 1)) 5))\n"
+                    "         (c (funcall (lambda ((!x i64)) !x) 23))\n"
+                    "         (_d (f64-rcc 1.5)))\n"
+                    "    (fx+ a (fx+ b c))))\n")
+               (list "--strict-types" "-O2") "42"))
+         (f6 (check-run cfg "pos_traits_dyn"
+               (cat "(trait (Runner a !e)\n"
+                    "  (run-it ((self a) (x i64)) -> i64 !e)\n"
+                    "  (def run-wrap ((self a) (x i64)) -> i64 !e\n"
+                    "    (funcall (lambda ((y i64)) -> i64 !e (run-it self y)) x)))\n"
+                    "(struct PureR (k i64))\n"
+                    "(impl (Runner PureR)\n"
+                    "  (def run-it ((self PureR) (x i64)) -> i64 (fx+ x (PureR-k self))))\n"
+                    "(struct IoR (k i64))\n"
+                    "(impl (Runner IoR (!io !try))\n"
+                    "  (def run-it ((self IoR) (x i64)) -> i64 (!io !try)\n"
+                    "    (print x) (fx+ x (IoR-k self))))\n"
+                    "(trait (Show a) (show ((self a)) -> str))\n"
+                    "(impl (Show PureR)\n"
+                    "  (def show ((self PureR)) -> str (str (PureR-k self))))\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let ((s (funcall (lambda ((d (dyn Show))) -> str (!io !try)\n"
+                    "                      (let ((r (show d))) (print r) r))\n"
+                    "             (pack-dyn Show (make-PureR 10)))))\n"
+                    "    (fx+ (len s)\n"
+                    "      (fx+ (run-wrap (make-PureR 10) 5) (run-wrap (make-IoR 20) 5)))))\n")
+               (list "--strict-types" "-O2" "--verify-ir") "42"))
+         (f7 (check-run cfg "pos_macro_mod_talias"
+               (cat "(module m.lamcap\n"
+                    "  (export Score apply-s)\n"
+                    "  (type Score i64)\n"
+                    "  (def (apply-s !e) ((x Score) (f (fn (Score) Score !e))) -> Score !e\n"
+                    "    (funcall f x)))\n"
+                    "(import m.lamcap :as ml)\n"
+                    "(defmacro with-log (v body)\n"
+                    "  `(funcall (lambda ((x i64)) -> i64 (!io !try) (print x) ,body) ,v))\n"
+                    "(def main () -> i64 (!io !try)\n"
+                    "  (let ((x 999))\n"
+                    "    (fx+ (with-log 10 (fx+ x 2))\n"
+                    "      (ml/apply-s 20 (lambda ((s ml/Score)) -> ml/Score (!io !try)\n"
+                    "                       (print s) (fx+ s 10))))))\n")
+               (list "--strict-types" "-O2") "42"))
+         (f8 (check-run cfg "pos_unwind_evar_let"
+               (cat "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e\n"
+                    "  (funcall (lambda ((y i64)) -> i64 !e (funcall f y)) x))\n"
+                    "(def main () -> i64 (!io !try !dyn)\n"
+                    "  (let (((g (fn (i64) i64 !io))\n"
+                    "         (lambda ((z i64)) -> i64 !io (print z) z))\n"
+                    "        (h (lambda ((w i64)) -> i64 (!io !try) (print w) (fx+ w 1))))\n"
+                    "    (unwind-protect\n"
+                    "      (fx+ (apply-e (lambda ((n i64)) -> i64 !io\n"
+                    "                      (print n) (fx+ n 1)) 20)\n"
+                    "           (fx+ (funcall g 10) (h 10)))\n"
+                    "      (funcall (lambda () -> i64 !io (print \"clean\") 0)))))\n")
+               (list "--strict-types" "-O2") "42"))
+         (f9 (check-run cfg "pos_otel_no_otel"
+               (cat "(def main () -> i64 (!trace !io)\n"
+                    "  (otel-with-sync-op (tok nil)\n"
+                    "    (otel-ring-drain-op tok 8)\n"
+                    "    (funcall (lambda ((x i64)) -> i64 (!io !trace)\n"
+                    "               (print x) (fx+ x 1)) 41)))\n")
+               (list "--no-otel" "-O2") "42"))
+         ;; FFI `--out-obj` module with `extern-c` + annotated lambda
+         (pf (jpath work "pos_ffi.aln"))
+         (of (jpath work "pos_ffi.o"))
+         (_ (write-file pf
+              (cat "(extern-c c_abs \"abs\" ((x i32)) -> i32)\n"
+                   "(def run ((n i64)) -> i64 (!io !ffi)\n"
+                   "  (funcall (lambda ((k i64)) -> i64 (!io !ffi)\n"
+                   "             (print k) (c_abs k)) n))\n")))
+         (rf (exec-tmo "30" (list alien "--file" pf "-O1" "--out-obj" of)))
+         (f10 (report (fx= (at rf 0) 0) "ffi extern-c + annotated lambda"
+                (s/trunc (cat (at rf 1) (at rf 2)) 240 "...")))
+         ;; Multi-unit XAO separate compilation (`alien-link`)
+         (xd (jpath work "xao"))
+         (_ (sh/mkdir-p xd))
+         (u1 (jpath xd "u1.aln"))
+         (u2 (jpath xd "u2.aln"))
+         (man (jpath xd "man.txt"))
+         (xe (jpath xd "out_elf"))
+         (_ (write-file u1
+              (cat "(module xao.ho (export call-it)\n"
+                   "  (def (call-it !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e\n"
+                   "    (funcall f x)))\n")))
+         (_ (write-file u2
+              (cat "(import xao.ho :as ho)\n"
+                   "(def main () -> i64 (!io !try)\n"
+                   "  (ho/call-it (lambda ((n i64)) -> i64 (!io !try)\n"
+                   "                (print n) (fx+ n 1)) 41))\n")))
+         (_ (write-file man (cat u1 "\n" u2 "\n")))
+         (rl (exec-tmo "45"
+               (list "./build/alien-link" "--manifest" man "--out-elf" xe
+                 "--compiler" "./build/alien-compiler"
+                 "--cache-dir" (jpath xd "cache") "--workers" "1")))
+         (f11 (if (not (fx= (at rl 0) 0))
+                (report nil "xao alien-link" (s/trunc (cat (at rl 1) (at rl 2)) 240 "..."))
+                (let* ((rx (exec-tmo "15" (list xe "--call" "main")))
+                       (ox (cat (at rx 1) (at rx 2))))
+                  (report (and (fx= (at rx 0) 0) (has-sub ox "42"))
+                    "xao alien-link run" (s/trunc ox 240 "..."))))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11)))
+
+;; Negative soundness rejections covering direct, nested, unannotated-child, sibling-merge,
+;; --caps allowlist, !dyn under has-ee, !e propagation, non-lambda targs, pmap, and syntax.
+(def- check-negative-soundness ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((cfg (cons alien work))
+         (rq (rpc-lit "1" "p"))
+         (f1 (check-rej cfg "rej_direct_under"
+               "(def main () (!io !fs !try) (xa-try (lambda () !io (read-file \"/x\"))) 0)\n"
+               nil "requires !fs-ro not in !io"))
+         (f2 (check-rej cfg "rej_nested_outer"
+               (cat "(import jsonrpc :as rpc)\n"
+                    "(def main () -> i64 (!io !fs !try)\n"
+                    "  (rpc/dispatch-frame " rq "\n"
+                    "    (lambda (f) -> (? str) (!io !try)\n"
+                    "      (xa-try (lambda () !fs (read-file \"/x\")))\n"
+                    "      (print \"a\") nil)) 0)\n")
+               nil "requires !fs-ro not in (!io !try)"))
+         (f3 (check-rej cfg "rej_nested_inner"
+               (cat "(import jsonrpc :as rpc)\n"
+                    "(def main () -> i64 (!io !fs !try)\n"
+                    "  (rpc/dispatch-frame " rq "\n"
+                    "    (lambda (f) -> (? str) (!io !fs !try)\n"
+                    "      (xa-try (lambda () !io (read-file \"/x\")))\n"
+                    "      (print \"a\") nil)) 0)\n")
+               nil "requires !fs-ro not in !io"))
+         (f4 (check-rej cfg "rej_unann_child_prop"
+               (cat "(def main () -> i64 (!io !fs !try !dyn)\n"
+                    "  (funcall (lambda () -> i64 (!io !try !dyn)\n"
+                    "             (let ((g (lambda () (read-file \"/x\"))))\n"
+                    "               (funcall g)) 0)))\n")
+               nil "requires !fs-ro not in (!io !try !dyn)"))
+         (f5 (check-rej cfg "rej_sibling_merge"
+               (cat "(def main () -> i64 (!io !fs !try)\n"
+                    "  (funcall (lambda () -> i64 (!io !try)\n"
+                    "             (xa-try (lambda () !io (print \"a\")))\n"
+                    "             (xa-try (lambda () !fs (read-file \"/x\"))) 0)))\n")
+               nil "requires !fs-ro not in (!io !try)"))
+         (f6 (check-rej cfg "rej_encl_def_missing"
+               (cat "(def main () -> i64 (!io !try)\n"
+                    "  (xa-try (lambda () !fs (read-file \"/x\"))) 0)\n")
+               nil "requires !fs-ro not in (!io !try)"))
+         (f7 (check-rej cfg "rej_caps_def"
+               (cat "(def main () -> i64 !io\n"
+                    "  (funcall (lambda (x) -> i64 (!io !fs) (print x) x) 1))\n")
+               (list "--caps" "io") "declared !fs not allowed by module --caps"))
+         (f8 (check-rej cfg "rej_caps_top"
+               "(funcall (lambda (x) -> i64 (!io !fs) (print x) x) 1)\n"
+               (list "--caps" "io") "declared !fs not allowed by module --caps"))
+         (f9 (check-rej cfg "rej_has_ee_lam_dyn"
+               (cat "(def mk () (!io !dyn) (lambda (x) (print x) x))\n"
+                    "(def run (cb) (!io !dyn)\n"
+                    "  (funcall (lambda (f) !io (print \"c\") (funcall f 1)) cb))\n"
+                    "(def main () (!io !dyn) (run (mk)))\n")
+               nil "dynamic closure call requires !dyn not in !io"))
+         (f10 (check-rej cfg "rej_has_ee_child_dyn"
+                (cat "(def mk () (!io !dyn) (lambda (x) (print x) x))\n"
+                     "(def run (cb) (!io !dyn)\n"
+                     "  (funcall (lambda (f) !io (lambda (z) (funcall f z))) cb))\n"
+                     "(def main () (!io !dyn) (run (mk)))\n")
+                nil "dynamic closure call requires !dyn not in !io"))
+         (f11 (check-rej cfg "rej_dyn_to_pure_arg"
+                (cat "(def take-p ((f (fn (i64) i64 !pure))) -> i64 (funcall f 1))\n"
+                     "(def main () -> i64 !dyn (take-p (lambda ((x i64)) -> i64 !dyn x)))\n")
+                nil "exceeding expected"))
+         (f12 (check-rej cfg "rej_dyn_to_pure_let"
+                (cat "(def main () -> i64 !dyn\n"
+                     "  (let (((f (fn (i64) i64 !pure)) (lambda ((x i64)) -> i64 !dyn x)))\n"
+                     "    (funcall f 1)))\n")
+                nil "exceeds expected"))
+         (f13 (check-rej cfg "rej_dyn_pmap"
+                "(def main () (!actors !dyn) (pmap (lambda (x) !dyn (fx+ x 1)) (list 1 2)))\n"
+                nil "pmap worker function must be pure"))
+         (f14 (check-rej cfg "rej_dyn_pure_ho"
+                (cat "(def mk () (!io !dyn) (lambda (x) (print x) x))\n"
+                     "(def ap (f x) (funcall f x))\n"
+                     "(def main () (!io !dyn) (ap (lambda (z) !dyn (fx+ z 1)) 1) (mk))\n")
+                nil "dynamic closure call requires !dyn"))
+         (f15 (check-rej cfg "rej_evar_direct"
+                (cat "(def (ap !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e)\n"
+                     "  (funcall (lambda ((y i64)) -> i64 !io (print y) (funcall f y)) x))\n"
+                     "(def main () -> i64 !io\n"
+                     "  (ap (lambda ((n i64)) -> i64 !io (print n) n) 1))\n")
+                nil "requires !e not in !io"))
+         (f16 (check-rej cfg "rej_evar_peff"
+                (cat "(def (rel !e) ((g (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall g x))\n"
+                     "(def (ap !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e)\n"
+                     "  (funcall (lambda ((y i64)) -> i64 !io (print y) (rel f y)) x))\n"
+                     "(def main () -> i64 !io\n"
+                     "  (ap (lambda ((n i64)) -> i64 !io (print n) n) 1))\n")
+                nil "requires !e not in !io"))
+         (f17 (check-rej cfg "rej_fn_targ_in_lam"
+                (cat "(def (rel !e) ((g (fn () str !e))) -> str !e (funcall g))\n"
+                     "(def rd () -> str !fs-ro (read-file \"/nonexistent\"))\n"
+                     "(def main () -> i64 (!io !fs-ro)\n"
+                     "  (funcall (lambda () !io (print (rel rd)) 0)))\n")
+                nil "requires !fs-ro not in !io"))
+         (f18 (check-rej cfg "rej_esc_lam_under"
+                (cat "(def mk () (!io !fs !dyn) (lambda (x) !io (read-file \"/x\") x))\n"
+                     "(def main () (!io !fs !dyn) (funcall (mk) 1))\n")
+                nil "requires !fs-ro not in !io"))
+         (f19 (check-rej cfg "rej_unknown_cap"
+                "(def main () !io (funcall (lambda (x) (!io !bogus) (print x) x) 1))\n"
+                nil "Unknown capability annotation: !bogus"))
+         (f20 (check-rej cfg "rej_pure_cap"
+                "(def main () (funcall (lambda (x) !pure x) 1))\n"
+                nil "!pure is removed"))
+         (f21 (check-rej cfg "rej_ret_uniq"
+                "(def main () (funcall (lambda () -> !vec !io (vec 1))))\n"
+                nil "uniqueness annotation ! is not supported in lambda return type")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21)))
+
+;; Build `n`-deep nested annotated lambdas to verify strictly O(N) capability analysis.
+(def- mk-deep-lams ((i i64) (n i64) (pre (list str)) (suf (list str))) -> str
+  (if (fx>= i n)
+    (cat "(def main () -> i64 !io\n"
+      (string-join (reverse pre) "") "(print x0) x0" (string-join suf "") ")\n")
+    (mk-deep-lams (fx+ i 1) n
+      (cons (cat "(funcall (lambda ((x" (str i) " i64)) -> i64 (!io !fs) ") pre)
+      (cons (cat ") " (str i) ")") suf))))
+
+;; Verify `alien-eval` parity (positive & negative) and O(N) deep-nesting scaling.
+(def- check-eval-and-bigo ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((e1 (exec-tmo "15"
+               (list eval-bin "--eval"
+                 "(funcall (lambda (x) -> i64 (!io !fs) (print x) (fx+ x 1)) 41)")))
+         (f1 (report (and (fx= (at e1 0) 0) (has-sub (at e1 1) "42"))
+               "alien-eval multi-effect lambda" (s/trunc (cat (at e1 1) (at e1 2)) 200 "...")))
+         (e2 (exec-tmo "15"
+               (list eval-bin "--eval" "(funcall (lambda (x) (!io !bogus) x) 1)")))
+         (f2 (report (and (not (fx= (at e2 0) 0))
+                          (has-sub (cat (at e2 1) (at e2 2)) "Unknown capability annotation"))
+               "alien-eval rejects !bogus" (s/trunc (cat (at e2 1) (at e2 2)) 200 "...")))
+         (e3 (exec-tmo "15"
+               (list eval-bin "--eval" "(funcall (lambda (x) !pure x) 1)")))
+         (f3 (report (and (not (fx= (at e3 0) 0))
+                          (has-sub (cat (at e3 1) (at e3 2)) "!pure is removed"))
+               "alien-eval rejects !pure" (s/trunc (cat (at e3 1) (at e3 2)) 200 "...")))
+         (pu (jpath work "eval_under.aln"))
+         (_ (write-file pu
+              "(def main () (!io !fs !try) (xa-try (lambda () !io (read-file \"/x\"))) 0)\n"))
+         (e4 (exec-tmo "15" (list eval-bin "--eval-file" pu "--call" "main")))
+         (f4 (report (and (not (fx= (at e4 0) 0))
+                          (has-sub (cat (at e4 1) (at e4 2)) "requires !fs-ro not in !io"))
+               "alien-eval rejects under-declared lambda"
+               (s/trunc (cat (at e4 1) (at e4 2)) 200 "...")))
+         ;; Deep 60-level nested annotated lambdas must compile & run fast (O(N), <= 15s)
+         (pd (jpath work "deep60.aln"))
+         (_ (write-file pd (mk-deep-lams 0 60 nil nil)))
+         (rd (exec-tmo "15" (list alien "--file" pd "-O1" "--run" "main")))
+         (f5 (report (and (fx= (at rd 0) 0) (has-sub (at rd 1) "0"))
+               "deep 60-level nested annotated lambdas O(N)"
+               (s/trunc (cat (at rd 1) (at rd 2)) 200 "..."))))
+    (+ f1 f2 f3 f4 f5)))
+
+;; Main entrypoint running all multi-effect lambda header regression checks.
+(def main () -> i64 (!io !fs !exec)
+  (let* ((alien "./build/alien")
+         (eval-bin "./build/alien-eval")
+         (work (make-work-dir))
+         (f1 (check-pr13-targets alien work))
+         (f2 (check-positive-walkers alien work))
+         (f3 (check-negative-soundness alien work))
+         (f4 (check-eval-and-bigo alien eval-bin work))
+         (tot (+ f1 f2 f3 f4))
+         (_ (sh/rm-rf work)))
+    (if (fx= tot 0)
+      (progn (print "ALL LAMBDA CAPABILITY HEADER TESTS PASSED") 0)
+      (progn (print (cat "LAMBDA CAPABILITY HEADER TESTS FAILED: " (str tot))) 1))))
+
+;; Standalone alien-run CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (main))

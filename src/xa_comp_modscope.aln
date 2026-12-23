@@ -182,11 +182,13 @@
          (xa-mod-uses-loop (xa-nt-gref-push-pol (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
         ((xa-str-in hn "let" "let*" "par-let") (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
         ((xa-str-in hn "lambda" "bind" "mv-let")
-         (xa-mod-uses-loop
-           (xa-nt-gref-push-pol (xa-list-tail-safe x (if (equal hn "lambda") 2 3))
-             (xa-mod-uses-pat-names (list (xa-list-nth-safe x 1)) bnd)
-             (if (equal hn "lambda") rem (xa-nt-gref-push-pol (list (xa-list-nth-safe x 2)) bnd rem)))
-           acc))
+         (let ((is-lam (equal hn "lambda")))
+           (xa-mod-uses-loop
+             (xa-nt-gref-push-pol
+               (if is-lam (nth 4 (xa-parse-lambda-hdr (cdr x))) (xa-list-tail-safe x 3))
+               (xa-mod-uses-pat-names (list (xa-list-nth-safe x 1)) bnd)
+               (if is-lam rem (xa-nt-gref-push-pol (list (xa-list-nth-safe x 2)) bnd rem)))
+             acc)))
         ((equal hn "match")
          (xa-mod-uses-loop
            (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd t nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))

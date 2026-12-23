@@ -1126,12 +1126,14 @@
   (cons (car x)
     (cons (xa-tr-dm-binders (nth 1 x) tp tysym nil) (xa-tr-dm-lam-rest (cdr (cdr x)) tp tysym))))
 
-;; Rewrites a lambda's optional `-> R` return annotation and then everything after it.
+;; Rewrites a lambda's optional `-> R` return type, keeping any capability clause verbatim.
 (def- xa-tr-dm-lam-rest (rest tp tysym)
-  (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
-    (cons (car rest)
-      (cons (xa-tr-subst-tp (nth 1 rest) tp tysym) (xa-tr-dm-list (cdr (cdr rest)) tp tysym nil)))
-    (xa-tr-dm-list rest tp tysym nil)))
+  (let* ((sig (xa-split-lambda-sig rest))
+         (body (xa-tr-dm-list (nth 4 sig) tp tysym nil))
+         (wcap (if (nth 2 sig) (cons (nth 3 sig) body) body)))
+    (if (nth 0 sig)
+      (cons '-> (cons (xa-tr-subst-tp (nth 1 sig) tp tysym) wcap))
+      wcap)))
 
 ;; Capability clause of an inherited default method, or nil when the trait declares it pure: the clause a `def`
 ;; takes, which names no capability at all for a pure method.

@@ -131,7 +131,7 @@
              (nenv (nth 0 al))
              (puvs (nth 1 al))
              (dyn1 (cons (car dyn) (nth 2 al)))
-             (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn1))))
+             (leff (xa-gtyp-lam-eff-hdr lh nenv state (car dyn1))))
         (if hasret
           (let* ((_rv (xa-gtyp-validate-body-type rawret state))
                  (declret (xa-gtyp-raw-eval rawret (vec-ref state 7) (vec-ref state 3) nil))
@@ -746,7 +746,7 @@
           (let* ((br (xa-gtyp-bind-lam-expected rawps fps env state dyn))
                  (nenv (car br))
                  (dyn0 (cdr br))
-                 (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn0)))
+                 (leff (xa-gtyp-lam-eff-hdr lh nenv state (car dyn0)))
                  (_efchk (if (and (not (null deff)) (not (xa-gtyp-eff-sub-p leff deff)))
                            (error (cat "Capability error in " (cat (vec-ref state 0) (cat ": function effect " (cat (xa-gtyp-fmt-eff leff) (cat " exceeds expected " (xa-gtyp-fmt-eff deff)))))))
                            t)))

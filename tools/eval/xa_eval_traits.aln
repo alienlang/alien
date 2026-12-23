@@ -2017,7 +2017,8 @@
             t))
          ((equal hn "lambda")
           (if (pairp rest)
-            (xae-tcall-walk (cdr rest) (xae-tcall-drop-params (car rest) pmap) smap)
+            (xae-tcall-walk (xae-lam-body (cdr rest))
+              (xae-tcall-drop-params (car rest) pmap) smap)
             t))
          (t
           (progn
@@ -2734,13 +2735,8 @@
          ((equal hn "lambda")
           (progn
             (if (pairp rest)
-              (let* ((after (cdr rest))
-                     (body (if (and (pairp after) (symbolp (car after))
-                                    (equal (string-downcase (str (car after))) "->")
-                                    (pairp (cdr after)))
-                             (cddr after)
-                             after)))
-                (xae-xat-audit-seq body (xae-xat-shadow-params (car rest) sh (map) smap) smap chk-impls))
+              (xae-xat-audit-seq (xae-lam-body (cdr rest))
+                (xae-xat-shadow-params (car rest) sh (map) smap) smap chk-impls)
               "")
             ""))
          ((equal hn "->>")

@@ -1255,7 +1255,7 @@
                (let* ((lh (xa-parse-lambda-hdr args))
                       (nb (xa-sym-set-add-list (nth 1 lh) bnd))
                       (body (nth 4 lh))
-                      (pre (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh)))))
+                      (pre (xa-lam-lh-pfx hd lh)))
                  (if (pairp body)
                    (xa-otel-rw-eval (car body) nb ctx mode (cons (list 0 nb (reverse pre) (cdr body) nil nil) kstk))
                    (xa-otel-rw-cont expr ctx mode kstk)))

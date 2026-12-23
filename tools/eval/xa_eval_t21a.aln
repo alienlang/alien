@@ -272,7 +272,7 @@
                    (pairp (cdr e)) (pairp (cddr e)))
               (xae-t21a-chk-nested-list (cdr (cddr e)) maliases))
              ((and (equal hn "lambda") (pairp (cdr e)))
-              (xae-t21a-chk-nested-list (cddr e) maliases))
+              (xae-t21a-chk-nested-list (xae-lam-body (cddr e)) maliases))
              ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr e)))
               (progn
                 (xae-t21a-chk-nested-bnds (cadr e) maliases)
@@ -1302,12 +1302,14 @@
        e))
     ((equal h "lambda")
      (if (pairp args)
-       (let ((env2 (xae-t21n-param-env (car args) env cx))
-             (after (cdr args)))
+       (let* ((env2 (xae-t21n-param-env (car args) env cx))
+              (after (cdr args))
+              (hasr (and (xae-return-arrow-p after) (pairp (cdr after))))
+              (cp (xae-lam-split-cap (if hasr (cddr after) after)))
+              (b0 (xae-t21n-exs (cdr cp) env2 cx nil))
+              (b1 (if (null (car cp)) b0 (cons (car cp) b0))))
          (cons (car e) (cons (car args)
-                             (if (and (xae-return-arrow-p after) (pairp (cdr after)))
-                               (cons (car after) (cons (cadr after) (xae-t21n-exs (cddr after) env2 cx nil)))
-                               (xae-t21n-exs after env2 cx nil)))))
+                             (if hasr (cons (car after) (cons (cadr after) b1)) b1))))
        e))
     ((equal h "match")
      (if (pairp args)
@@ -2345,24 +2347,8 @@
      (car specs))
     (t (xae-t21n-pack-slot-fn (cdr specs) otr key mnm))))
 
-;; Skips leading `!cap` effect markers before an executable `lambda` body.
-(def xae-mfl-skip-caps (xs)
-  (if (and (pairp xs) (pairp (cdr xs)) (symbolp (car xs)) (not (null (car xs)))
-           (let ((s (str (car xs)))) (and (fx> (len s) 1) (fx= (at s 0) 33))))
-    (xae-mfl-skip-caps (cdr xs))
-    xs))
-
-;; Extracts the executable body forms of a `lambda` tail `(params [-> Ret] [!cap ...] body...)`.
-(def xae-mfl-lam-body (tl)
-  (if (null (pairp tl))
-    nil
-    (let* ((a1 (cdr tl))
-           (a2 (if (and (pairp a1) (symbolp (car a1)) (not (null (car a1)))
-                        (equal (string-downcase (str (car a1))) "->")
-                        (pairp (cdr a1)))
-                 (cddr a1)
-                 a1)))
-      (xae-mfl-skip-caps a2))))
+;; Extracts the executable body forms of `(params [-> Ret] [!cap|(!c ...)] body...)`.
+(def xae-mfl-lam-body (tl) (if (pairp tl) (xae-lam-body (cdr tl)) nil))
 
 ;; True when `hn` (no spaces) appears as a space-delimited word inside `tbl`.
 (def xae-mfl-word-in-p (hn tbl)

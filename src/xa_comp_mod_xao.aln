@@ -1083,7 +1083,8 @@
                (let* ((lh (xa-parse-lambda-hdr args))
                       (nshad (xa-sym-set-add-list (nth 1 lh) shad))
                       (body (nth 4 lh))
-                      (pfx (if (nth 2 lh) (list hd (car args) '-> (nth 3 lh)) (list hd (car args)))))
+                      (pfx (xa-lam-hdr-pfx hd (car args) (nth 2 lh) (nth 3 lh)
+                             (nth 5 lh) (nth 6 lh))))
                  (if (null body)
                    (xa-xao-eta-cont expr funs globs stypes kstk)
                    (xa-xao-eta-eval (car body) nshad funs globs stypes

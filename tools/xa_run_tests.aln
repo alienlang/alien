@@ -2104,6 +2104,7 @@
       #("o2-a64-w256-u64peel-r1w" "o2w256u64r1" "tests/multi_target/o2_a64_w256_u64peel_r1w_test.aln")
       #("r434-frontend-soundness-hygiene" "r434fe" "tests/compiler/r434_frontend_soundness_hygiene_test.aln")
       #("frontend-strict-refine-bigo" "fesrb" "tests/compiler/frontend_strict_refine_bigo_test.aln")
+      #("lambda-cap-header" "lamcap" "tests/compiler/lambda_cap_header_test.aln")
       #("o0-target-gating" "o0tgt" "tests/compiler/o0_target_gating_test.aln")
       #("o1-mv-leaf-abi-r4" "o1mvleaf" "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln")
       #("ra-coalesce-loop-spills" "racoal" "tests/multi_target/ra_coalesce_loop_spills_test.aln")

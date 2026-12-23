@@ -151,8 +151,8 @@
 (def xae-t12e-lambda-sty (args env cx)
   (if (not (pairp args))
     nil
-    (let ((ef (xae-t12e-scan (xae-t12e-push-all (xae-t12s-body (cdr args)) (xae-t12s-bind-params (car args) env cx) nil)
-                             cx nil)))
+    (let* ((bs (xae-t12s-bind-params (car args) env cx))
+           (ef (xae-t12e-scan (xae-t12e-push-all (xae-lam-body (cdr args)) bs nil) cx nil)))
       (if (null ef) nil (vec 'fnref ef)))))
 
 ;; Effects one constructor argument lends the struct's effect parameter `ep` through field type `fty`: a `fn`
@@ -296,7 +296,7 @@
          (xae-t12e-scan (if (pairp (cdr e)) (cons (cons (cadr e) env) (xae-t12e-push-arms (cddr e) env rem)) rem) cx acc))
         ((and (equal hn "funcall") (xae-t12s-bi-p hn env cx) (pairp (cdr e)) (equal (xae-t12s-hd (cadr e)) "lambda")
               (pairp (cdr (cadr e))))
-         (xae-t12e-scan (xae-t12e-push-all (xae-t12s-body (cddr (cadr e)))
+         (xae-t12e-scan (xae-t12e-push-all (xae-lam-body (cddr (cadr e)))
                                            (xae-t12s-bind-params (cadr (cadr e)) env cx)
                                            (xae-t12e-push-all (cddr e) env rem))
                         cx acc))

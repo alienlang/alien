@@ -1804,7 +1804,7 @@
                   (xa-cat5 " expected " (xa-gtyp-fmt-eval declt (car dyn) nil) ", got " (str (xa-list-len rawps)) "-arg lambda"))
                 (let* ((br (xa-gtyp-bind-lam-expected rawps fps env state dyn))
                        (nenv (car br)) (dyn0 (cdr br))
-                       (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn0)))
+                       (leff (xa-gtyp-lam-eff-hdr lh nenv state (car dyn0)))
                        (_efchk (if (and (not (null deff)) (not (xa-gtyp-eff-sub-p leff deff)))
                                  (error (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": function effect " (xa-gtyp-fmt-eff leff) " exceeds expected ") (xa-gtyp-fmt-eff deff)))
                                  t))

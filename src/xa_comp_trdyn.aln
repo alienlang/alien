@@ -330,11 +330,11 @@
      (xa-trdyn-col-bnds (list spec) rem))
     (t (xa-trdyn-col-bnds spec rem))))
 
-;; Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+;; Pushes `[-> ret] [!cap] body...` of `def`/`lambda` (`ret` `'ty`, body `'expr`).
 (def- xa-trdyn-col-sig-tail (xs rem)
-  (if (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (equal (str (car xs)) "->") (pairp (cdr xs)))
-    (cons (cons (nth 1 xs) 'ty) (xa-trdyn-push-mode (cdr (cdr xs)) 'expr rem))
-    (xa-trdyn-push-mode xs 'expr rem)))
+  (let* ((sig (xa-split-lambda-sig xs))
+         (r1 (xa-trdyn-push-mode (nth 4 sig) 'expr rem)))
+    (if (nth 0 sig) (cons (cons (nth 1 sig) 'ty) r1) r1)))
 
 ;; Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
 (def- xa-trdyn-col-sfields1 (fs rem) (xa-trdyn-col-sfields fs rem))
@@ -670,11 +670,12 @@
      (car (xa-trdyn-rw-bnds (list spec) ctx nil)))
     (t (xa-trdyn-rw-bnds spec ctx nil))))
 
-;; Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+;; Rewrites `[-> ret] [!cap] body...` of `def`/`lambda`, keeping any cap clause verbatim.
 (def- xa-trdyn-rw-sig-tail (xs ctx)
-  (if (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (equal (str (car xs)) "->") (pairp (cdr xs)))
-    (cons (car xs) (cons (xa-trdyn-rw-ty1 (nth 1 xs) ctx) (xa-trdyn-rw-elems (cdr (cdr xs)) ctx nil)))
-    (xa-trdyn-rw-elems xs ctx nil)))
+  (let* ((sig (xa-split-lambda-sig xs))
+         (body (xa-trdyn-rw-elems (nth 4 sig) ctx nil))
+         (wcap (if (nth 2 sig) (cons (nth 3 sig) body) body)))
+    (if (nth 0 sig) (cons '-> (cons (xa-trdyn-rw-ty1 (nth 1 sig) ctx) wcap)) wcap)))
 
 ;; Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
 (def- xa-trdyn-rw-sfields1 (fs ctx) (xa-trdyn-rw-sfields fs ctx nil))

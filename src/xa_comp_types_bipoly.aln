@@ -1519,8 +1519,12 @@
 (def- xa-gtyp-lam-eff-ho-arg (targ shad env state subst rem mask evs)
   (cond
     ((xa-fncap-is-inline-lam-p targ)
-     (let* ((lh (xa-parse-lambda-hdr (cdr targ))) (nshad (xa-sym-set-add-list (nth 1 lh) shad)))
-       (list (xa-push-exprs-with nshad rem (nth 4 lh)) mask evs)))
+     (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
+            (nshad (xa-sym-set-add-list (nth 1 lh) shad))
+            (m1 (if (and (nth 5 lh) (xa-lam-rawcap-has-dyn-p (nth 6 lh)))
+                  (fxor mask 256)
+                  mask)))
+       (list (xa-push-exprs-with nshad rem (nth 4 lh)) m1 evs)))
     ((symbolp targ)
      (let ((tn (str targ)))
        (cond
@@ -1907,6 +1911,13 @@
 ;; Computes the static capability effect `("eff" mask evars)` of a lambda body (or `nil` if it performs dynamic calls).
 (def xa-gtyp-lam-eff-body (body env state subst)
   (xa-gtyp-lam-eff-loop (xa-push-exprs-with nil nil body) env state subst 0 nil))
+
+;; Computes the static effect of parsed lambda `lh`, ORing `!dyn` (256) when declared on `lh`.
+(def xa-gtyp-lam-eff-hdr (lh env state subst)
+  (let ((leff (xa-gtyp-lam-eff-body (nth 4 lh) env state subst)))
+    (if (and (nth 5 lh) (xa-lam-rawcap-has-dyn-p (nth 6 lh)) (not (null leff)))
+      (list "eff" (fxor 256 (nth 1 leff)) (nth 2 leff))
+      leff)))
 
 ;; Validates an inline surface type annotation inside a `lambda`/`bind`/`mv-let` against `st0`, function type params, and effect vars.
 (def xa-gtyp-validate-body-type (rawt state)

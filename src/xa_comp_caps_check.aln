@@ -64,7 +64,10 @@
     ((xa-fncap-is-inline-lam-p arg)
      (let* ((lh (xa-parse-lambda-hdr (cdr arg)))
             (nbnd (xa-sym-set-add-list (nth 1 lh) all-lex))
-            (lr (xa-fncap-analyze-lam-work (list (list nbnd (nth 4 lh))) funs 0 nil nil nil nil nil nil nil 0 nil nil nil (list stypes (if (null cur-fn) "<top-level>" cur-fn) nil))))
+            (hdyn (and (nth 5 lh) (xa-lam-rawcap-has-dyn-p (nth 6 lh))))
+            (lit (if hdyn (list nbnd (nth 4 lh) 256) (list nbnd (nth 4 lh))))
+            (lr (xa-fncap-analyze-lam-work (list lit) funs 0 nil nil nil nil nil nil nil 0 nil
+                  nil nil (list stypes (if (null cur-fn) "<top-level>" cur-fn) nil))))
        (and (null (nth 1 lr))
          (null (xa-fncap-lam-eff-p lr funs info globs fncaps stypes))
          (null (xa-fncap-has-unknown-ext-p (nth 3 lr) funs globs)))))
@@ -220,9 +223,16 @@
                    (trkd (eq (nth 1 rec) 'tracked))
                    (hasdyn (xa-str-in-list-p "dyn" dcaps)))
               (if has-ee
-                (if (or hasdyn trkd (and (not (null safe-info)) (not (null (xa-sb-get-val fn safe-info)))))
-                  (xa-fncap-pass2-loop (cdr names) fncaps info stypes has-ee pi0 safe-info)
-                  (error (cat "Capability error in " (cat fn ": dynamic closure call requires !dyn when module has escaping effectful closures"))))
+                (let ((is-safe (and (not (null safe-info))
+                                 (not (null (xa-sb-get-val fn safe-info))))))
+                  (if (or hasdyn trkd is-safe)
+                    (let ((_ldk (if is-safe t (xa-fncap-chk-lamcaps-dyn fn (nth 10 rec)))))
+                      (xa-fncap-pass2-loop (cdr names) fncaps info stypes has-ee
+                        pi0 safe-info))
+                    (error (cat "Capability error in "
+                             (cat fn
+                               (cat ": dynamic closure call requires !dyn "
+                                 "when module has escaping effectful closures"))))))
                 (xa-fncap-pass2-loop (cdr names) fncaps info stypes has-ee (or pi0 (and (null hasdyn) (null trkd))) safe-info)))))))))
 
 ;; Collects verified non-escaping `'fn` target names from `targs` (recursing into `'lamrec`) into `globs` as `" ?xcok <name>" -> mask`.
@@ -291,6 +301,9 @@
          (p1 (xa-fncap-pass1-loop names fncaps funs info1 globs0 stypes check-mod-p allowed hasmc nil))
          (ee1 (car p1))
          (globs1 (cdr p1))
+         (_tlk (if (and check-mod-p hasmc)
+                 (xa-fncap-chk-lamcaps-allowed "<top-level>" (nth 10 trec) allowed)
+                 t))
          (_ttg (xa-fncap-check-targs-loop "<top-level>" nil (nth 10 trec) funs fncaps info1 globs0 stypes))
          (_tpf (xa-fncap-check-pmapfns "<top-level>" (nth 6 trec) funs info1 globs0))
          (_tpl (xa-fncap-check-pelams "<top-level>" (nth 7 trec) funs info1 globs0 fncaps stypes))
@@ -303,6 +316,7 @@
                    (xa-fncap-targs-cont-ee-p (nth 10 trec) nil funs info1 globs0 stypes)
                    (xa-fncap-any-cont-ee-p names funs info1 globs0 stypes)))
          (pi0 (xa-fncap-check-pmap-ind "<top-level>" (nth 6 trec) (nth 7 trec) info1 stypes has-ee nil))
+         (_tld (if has-ee (xa-fncap-chk-lamcaps-dyn "<top-level>" (nth 10 trec)) t))
          (_tind (if (and (eq (nth 1 trec) t) has-ee)
                   (error "Capability error: top-level dynamic closure call not allowed when module has escaping effectful closures")
                   (let* ((tmask0 (xa-fncap-merge-deps (nth 2 trec) info1 globs0 (nth 0 trec)))
@@ -1825,7 +1839,7 @@
          (ridx (xa-rest-marker-idx ps 0))
          (_sh (if (< ridx 0) t (xa-chk-rest-tail (xa-nth-cdr-safe (+ ridx 1) ps))))
          (_ty (if (< ridx 0) t (xa-chk-rest-tail-type (xa-nth-cdr-safe (+ ridx 1) ps))))
-         (sig (xa-split-defun-sig (cdr (cdr e))))
+         (sig (xa-split-lambda-sig (cdr (cdr e))))
          (pre0 (list (car e) (xa-rstl-strip-params ps)))
          (pre1 (if (car sig) (xa-append-fast pre0 (list '-> (nth 1 sig))) pre0))
          (pre (if (nth 2 sig) (xa-append-fast pre1 (list (nth 3 sig))) pre1)))

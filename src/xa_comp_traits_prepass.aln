@@ -150,7 +150,7 @@
                 ((xa-rec-kw-put-p hn args) t)
                 ((and (equal hn "lambda") (pairp args))
                  (let ((lh (xa-parse-lambda-hdr args)))
-                   (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh))
+                   (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh) (nth 5 lh))
                      t
                      (xa-scan-pre-has-typed-p (xa-rev-prepend (nth 4 lh) rem)))))
                 ((and (equal hn "mv-let") (pairp args) (pairp (cdr args)))
@@ -214,7 +214,7 @@
                 ((equal hn "lambda")
                  (if (pairp args)
                    (let ((lh (xa-parse-lambda-hdr args)))
-                     (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh))
+                     (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh) (nth 5 lh))
                        3
                        (let ((nlex (xa-scan-pre-add-syms (nth 1 lh) lex)))
                          (xa-scan-pre-ho-loop (xa-nt-gref-push-pol (nth 4 lh) nlex rem) (if (< best 1) 1 best) refp))))

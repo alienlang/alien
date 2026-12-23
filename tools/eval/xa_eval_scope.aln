@@ -78,11 +78,12 @@
          (xae-uses-loop (xae-uses-unquotes (list (cons (xae-list-nth x 1) 0)) bnd rem) acc))
         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-uses-loop (xae-uses-let x hn bnd rem) acc))
         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
-         (xae-uses-loop
-           (xae-uses-push (xae-list-tail x (if (equal hn "lambda") 2 3))
-             (xae-sym-set-loop (list (xae-list-nth x 1)) bnd)
-             (if (equal hn "lambda") rem (xae-uses-push (list (xae-list-nth x 2)) bnd rem)))
-           acc))
+         (let ((is-lam (equal hn "lambda")))
+           (xae-uses-loop
+             (xae-uses-push (if is-lam (xae-lam-body (xae-list-tail x 2)) (xae-list-tail x 3))
+               (xae-sym-set-loop (list (xae-list-nth x 1)) bnd)
+               (if is-lam rem (xae-uses-push (list (xae-list-nth x 2)) bnd rem)))
+             acc)))
         ((or (equal hn "match") (equal hn "recv-match"))
          (xae-uses-loop
            (xae-uses-clauses (xae-list-tail x 2) bnd t (xae-uses-push (list (xae-list-nth x 1)) bnd rem))

@@ -1429,15 +1429,11 @@
 ;; Plan items of a `lambda`, walking its body under parameter scope and returning `(items . cx)`.
 (def- xa-ref-wr-lam-items (x env cx)
   (let* ((ec (xa-ref-wr-env-adds-cx env (nth 1 x) nil cx))
-         (benv (car ec)) (rest (cdr (cdr x)))
-         (arrow (and (pairp rest) (symbolp (car rest)) (equal (xa-ref-low (car rest)) "->") (pairp (cdr rest)))))
-    (cons
-      (cons (cons 'r (car x))
-        (cons (cons 'r (nth 1 x))
-          (if arrow
-            (cons (cons 'r (car rest)) (cons (cons 'r (nth 1 rest)) (xa-ref-wr-items (cdr (cdr rest)) benv nil)))
-            (xa-ref-wr-items rest benv nil))))
-      (cdr ec))))
+         (benv (car ec)) (sig (xa-split-lambda-sig (cdr (cdr x))))
+         (b0 (xa-ref-wr-items (nth 4 sig) benv nil))
+         (b1 (if (nth 2 sig) (cons (cons 'r (nth 3 sig)) b0) b0))
+         (b2 (if (nth 0 sig) (cons (cons 'r '->) (cons (cons 'r (nth 1 sig)) b1)) b1)))
+    (cons (cons (cons 'r (car x)) (cons (cons 'r (nth 1 x)) b2)) (cdr ec))))
 
 ;; Re-attaches an outer `funcall` head when `fhead` is non-nil.
 (def- xa-ref-wr-call (fhead call) (if (null fhead) call (cons fhead call)))
@@ -2107,7 +2103,7 @@
              ((not (and (pairp (cdr x)) (pairp (cdr (cdr x)))))
               (xa-ref-pa-collect-expr (xa-append-fast (cdr x) rem) ratab pfmap acc))
              ((equal hn "lambda")
-              (let ((sig (xa-split-defun-sig (cdr (cdr x)))))
+              (let ((sig (xa-split-lambda-sig (cdr (cdr x)))))
                 (xa-ref-pa-collect-expr (xa-append-fast (nth 4 sig) rem) ratab pfmap
                   (xa-ref-pa-collect-ty (xa-ref-pa-push-bnds (nth 1 x) nil (if (nth 0 sig) (list (nth 1 sig)) nil)) ratab pfmap acc))))
              ((xa-set-has hn " let let* par-let if-some when-some ")

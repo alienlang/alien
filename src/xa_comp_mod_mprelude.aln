@@ -149,8 +149,10 @@
             (xa-xao-arw-ev (nth 1 args) rmap lex
               (cons (list 10 hd (car args) (cdr (cdr args)) rmap nlex) kstk))))
          ((and (equal hn "lambda") (pairp args))
-          (let ((nlex (xa-umac-bind-ps-avl (car args) lex)))
-            (xa-xao-arw-list (cdr args) rmap nlex (xa-cl2 1 (list hd (car args)) kstk))))
+          (let* ((lh (xa-parse-lambda-hdr args))
+                 (nlex (xa-umac-bind-ps-avl (car args) lex))
+                 (pfx (xa-lam-lh-pfx hd lh)))
+            (xa-xao-arw-list (nth 4 lh) rmap nlex (xa-cl2 1 pfx kstk))))
          ((and (equal hn "case") (pairp args))
           (xa-xao-arw-ev (car args) rmap lex (xa-cl5 11 hd (cdr args) rmap lex kstk)))
          ((and (equal hn "match") (pairp args))

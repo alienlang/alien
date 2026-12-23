@@ -188,17 +188,62 @@
     (pairp (cdr rest))
     (pairp (cdr (cdr rest)))))
 
-;; Parses a `lambda` argument tail `(params [-> RetType] body...)` into `(rawps pnames hasret rawret body)`.
+;; Tests whether `x` is a `!`-prefixed capability/effect token of length >= 2 (never bare `!`).
+(def xa-lam-bang-tok-p (x)
+  (and (symbolp x) (let ((s (str x))) (and (> (len s) 1) (equal (at s 0) 33)))))
+
+;; Tests whether proper list `xs` holds only `!`-prefixed capability/effect tokens.
+(def- xa-lam-all-bang-p (xs)
+  (cond ((null xs) t) ((xa-lam-bang-tok-p (car xs)) (xa-lam-all-bang-p (cdr xs))) (t nil)))
+
+;; Tests whether `x` is a `lambda` capability spec: `!cap` or proper non-empty `(!c1 !c2 ...)`
+;; (every list element `!`-prefixed so a body call `(!bang x)` is never misparsed as caps).
+(def xa-lam-cap-spec-p (x)
+  (or (xa-lam-bang-tok-p x)
+    (and (pairp x) (xa-asm-proper-list-p x) (xa-lam-all-bang-p x))))
+
+;; Separates an optional `!cap` or `(!c1 !c2 ...)` capability clause from a `lambda` body.
+(def xa-lam-split-cap (rest)
+  (if (and (pairp rest) (pairp (cdr rest)) (xa-lam-cap-spec-p (car rest)))
+    (list t (car rest) (cdr rest))
+    (list nil nil rest)))
+
+;; Parses a `lambda` tail after params into `(has-ret raw-ret has-cap raw-cap body)`.
+(def xa-split-lambda-sig (rest)
+  (let* ((hasret (xa-defun-has-ret-p rest))
+         (rawret (if hasret (nth 1 rest) nil))
+         (afterret (if hasret (cdr (cdr rest)) rest))
+         (cr (xa-lam-split-cap afterret)))
+    (list hasret rawret (car cr) (nth 1 cr) (nth 2 cr))))
+
+;; Parses a `lambda` argument tail `(params [-> RetType] [!cap|(!c1 ...)] body...)` into
+;; `(rawps pnames hasret rawret body hascap rawcap)`.
 (def xa-parse-lambda-hdr (args)
   (if (null (pairp args))
-    (list nil nil nil nil nil)
+    (list nil nil nil nil nil nil nil)
     (let* ((rawps (car args))
            (pnames (xa-pure-param-names rawps nil))
-           (rest (cdr args))
-           (hasret (xa-defun-has-ret-p rest))
-           (rawret (if hasret (nth 1 rest) nil))
-           (body (if hasret (cdr (cdr rest)) rest)))
-      (list rawps pnames hasret rawret body))))
+           (sig (xa-split-lambda-sig (cdr args))))
+      (list rawps pnames (nth 0 sig) (nth 1 sig) (nth 4 sig) (nth 2 sig) (nth 3 sig)))))
+
+;; Rebuilds a `lambda` header prefix `(hd params [-> rawret] [rawcap])` from parsed fields.
+(def xa-lam-hdr-pfx (hd params hasret rawret hascap rawcap)
+  (let ((t0 (if hascap (list rawcap) nil)))
+    (cons hd (cons params (if hasret (cons '-> (cons rawret t0)) t0)))))
+
+;; Rebuilds a `lambda` header prefix directly from `hd` and `lh = (xa-parse-lambda-hdr args)`.
+(def xa-lam-lh-pfx (hd lh)
+  (xa-lam-hdr-pfx hd (nth 0 lh) (nth 2 lh) (nth 3 lh) (nth 5 lh) (nth 6 lh)))
+
+;; Tests whether raw capability clause `rawcap` (symbol or list) includes `!dyn`.
+(def xa-lam-rawcap-has-dyn-p (rawcap)
+  (cond
+    ((symbolp rawcap) (equal (string-downcase (str rawcap)) "!dyn"))
+    ((pairp rawcap)
+     (if (and (symbolp (car rawcap)) (equal (string-downcase (str (car rawcap))) "!dyn"))
+       t
+       (xa-lam-rawcap-has-dyn-p (cdr rawcap))))
+    (t nil)))
 
 ;; Tests whether a datum is a `!`-prefixed annotation symbol (capability or uniqueness).
 (def xa-sym-bang-p (x) (and (symbolp x) (let ((s (str x))) (and (> (len s) 0) (equal (at s 0) 33)))))

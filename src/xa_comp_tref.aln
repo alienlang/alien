@@ -307,14 +307,15 @@
 ;; Tests whether a datum is the `!pure` symbol, which a definition or lambda clause may not spell out.
 (def xa-tref-pure-sym-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "!pure")))
 
-;; Removes a `!pure` clause written right after `-> R` in a lambda form (left there by substituting a pure set).
-(def- xa-tref-drop-pure-clause (xs acc)
-  (cond
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((and (symbolp (car xs)) (equal (str (car xs)) "->") (pairp (cdr xs)) (pairp (cdr (cdr xs)))
-       (xa-tref-pure-sym-p (nth 2 xs)))
-     (xa-obj-wasm-bs acc (cons (car xs) (cons (nth 1 xs) (cdr (cdr (cdr xs)))))))
-    (t (xa-tref-drop-pure-clause (cdr xs) (cons (car xs) acc)))))
+;; Removes a `!pure` clause after `params` or `-> R` in a lambda (from pure subst).
+(def- xa-tref-drop-pure-clause (x _acc)
+  (if (and (pairp x) (pairp (cdr x)))
+    (let ((sig (xa-split-lambda-sig (cdr (cdr x)))))
+      (if (and (nth 2 sig) (xa-tref-pure-sym-p (nth 3 sig)))
+        (xa-append-fast (xa-lam-hdr-pfx (car x) (nth 1 x) (nth 0 sig) (nth 1 sig) nil nil)
+          (nth 4 sig))
+        x))
+    x))
 
 ;; Indirection keeping `xa-tref-subst` free of non-tail direct self-recursion.
 (def- xa-tref-subst1 (x sigma) (xa-tref-subst x sigma))

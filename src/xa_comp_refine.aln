@@ -195,13 +195,8 @@
            (nm (xa-ref-fv-bnd-name b))
            (nstk (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) sc) stk) stk)))
       (xa-ref-fv-push-inits-seq (cdr bs) (if (symbolp nm) (xa-avl-put (xa-ref-low nm) t sc) sc) nstk))))
-;; Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
-;; tokens are types rather than expressions.
-(def- xa-ref-fv-lam-body (e)
-  (let ((rest (cdr (cdr e))))
-    (if (and (pairp rest) (symbolp (car rest)) (equal (xa-ref-low (car rest)) "->"))
-      (cdr (cdr rest))
-      rest)))
+;; Body forms of a `lambda`, skipping params and optional `-> RetType` / capability clause.
+(def- xa-ref-fv-lam-body (e) (nth 4 (xa-split-lambda-sig (cdr (cdr e)))))
 ;; Worklist scan of an alias predicate rejecting any free value name: only the alias binder, a name bound
 ;; inside the predicate and a call head (a function name) may appear. A refined alias is expanded at every
 ;; use site, so a free name would silently capture whatever the use site happens to bind under that name
@@ -291,7 +286,7 @@
 ;; inside the lambda, so each is scanned like its body, a spec binder in scope on top of the lambda's own parameters (a
 ;; free `y` in `(lambda ((a i64 (= a y))) ...)` read the use site's `y`).
 (def- xa-ref-fv-push-lam-refs (e nsc tn stk)
-  (let ((sig (xa-split-defun-sig (cdr (cdr e)))))
+  (let ((sig (xa-split-lambda-sig (cdr (cdr e)))))
     (xa-ref-fv-push-param-refs (xa-nth-safe 1 e) nsc tn
       (if (nth 0 sig) (xa-ref-fv-push-lam-ret (nth 1 sig) nsc tn stk) stk))))
 ;; Pushes the code of a nested `lambda`'s `->` return: the predicate of a two-element `(T pred)` return over a 0-arity
@@ -712,7 +707,7 @@
 (def- xa-ref-tp-chk-node (x hs tps rtab tn)
   (cond
     ((and (equal hs "lambda") (xa-ref-lam-form-p x))
-     (let ((sig (xa-split-defun-sig (cdr (cdr x)))))
+     (let ((sig (xa-split-lambda-sig (cdr (cdr x)))))
        (and (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn)
          (or (null (nth 0 sig)) (xa-ref-tp-chk-type (xa-ref-tp-ret-head (nth 1 sig) tn tps) tps rtab tn)))))
     ((xa-str-in hs "let" "let*" "par-let") (xa-ref-tp-chk-bnds (xa-nth-safe 1 x) tps rtab tn))
@@ -797,7 +792,7 @@
     (t (xa-ref-hy-chk-vars (cdr vs) hs locals rtab tn tps))))
 ;; Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
 (def- xa-ref-hy-chk-lam (x locs rtab tn tps)
-  (let ((sig (xa-split-defun-sig (cdr (cdr x)))))
+  (let ((sig (xa-split-lambda-sig (cdr (cdr x)))))
     (and (xa-ref-hy-chk-binders (xa-nth-safe 1 x) locs rtab tn tps "lambda")
       (or (null (nth 0 sig))
         (xa-ref-hy-chk (xa-ref-alias-part (nth 1 sig) '__xa_lrr rtab tn tps t) locs "lambda" tn)))))
@@ -917,7 +912,7 @@
 ;; refined lambda's alias call in every build.
 (def- xa-ref-hy-push-lam (x env tn stk)
   (let* ((penv (xa-ref-hy-env-add (xa-nth-safe 1 x) env))
-         (sig (xa-split-defun-sig (xa-ref-tail 2 x)))
+         (sig (xa-split-lambda-sig (xa-ref-tail 2 x)))
          (s1 (xa-ref-hy-push-specs (xa-nth-safe 1 x) penv tn stk))
          (s2 (if (nth 0 sig) (xa-ref-hy-push-ret (nth 1 sig) (xa-ref-hy-env-put "__xa_lrr" penv) tn t s1) s1)))
     (xa-air-l-cw-tself-seq-all (nth 4 sig) penv s2)))
@@ -1423,7 +1418,7 @@
 (def- xa-ref-rw-lam (x rtab tnames tps)
   (let* ((r (xa-ref-lam-params (nth 1 x) rtab tnames tps nil nil))
          (gs (cdr r))
-         (sig (xa-split-defun-sig (cdr (cdr x))))
+         (sig (xa-split-lambda-sig (cdr (cdr x))))
          (rr (if (nth 0 sig) (xa-ref-lam-ret-pred (nth 1 sig) rtab tnames tps) nil)))
     (if (and (null gs) (null rr))
       x

@@ -1384,11 +1384,12 @@
        (xa-nt-rw-params (cdr ps) stbl (cons (cons (car p) (cons (xa-nt-rw-type (nth 1 p) stbl) (cdr (cdr p)))) acc))))
     (t (xa-nt-rw-params (cdr ps) stbl (cons (car ps) acc)))))
 
-;; Rewrites a definition tail `[-> T] body...`: the return type, then the body expressions.
+;; Rewrites a def/lambda tail `[-> T] [!cap] body...`, keeping any capability clause verbatim.
 (def- xa-nt-rw-tail (rest stbl)
-  (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
-    (cons (car rest) (cons (xa-nt-rw-type (nth 1 rest) stbl) (xa-nt-rw-list (cdr (cdr rest)) stbl nil)))
-    (xa-nt-rw-list rest stbl nil)))
+  (let* ((sig (xa-split-lambda-sig rest))
+         (body (xa-nt-rw-list (nth 4 sig) stbl nil))
+         (wcap (if (nth 2 sig) (cons (nth 3 sig) body) body)))
+    (if (nth 0 sig) (cons '-> (cons (xa-nt-rw-type (nth 1 sig) stbl) wcap)) wcap)))
 
 ;; Rewrites the typed bindings `((x T) e)` (and the legacy `(x T e)` spelling) of a `let` / `let*` and the
 ;; initializers of all bindings, so an affine `((b Buf) e)` binder becomes `(__xa_ntu ...)` and is tracked as unique.

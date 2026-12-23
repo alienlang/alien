@@ -2680,7 +2680,7 @@
     (let* ((ps (car args))
            (after (cdr args))
            (has-ret (xae-return-arrow-p after))
-           (body (if has-ret (cddr after) after)))
+           (body (cdr (xae-lam-split-cap (if has-ret (cddr after) after)))))
       (progn
         (xae-t18b-audit-param-tys ps (at ctx 0) tpset effset)
         (if has-ret (xae-t18b-audit-ty-expr (cadr after) (at ctx 0) tpset effset) t)

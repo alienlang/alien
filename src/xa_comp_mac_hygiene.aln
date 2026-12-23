@@ -1834,11 +1834,11 @@
 ;; opaque on exotic shapes.
 (def- xa-mtp-lambda (f sc mlex env tpset)
   (if (and (pairp (cdr f)) (xa-mtp-params-ok (nth 1 f)))
-    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset)) (rest (cdr (cdr f))))
-      (if (xa-defun-has-ret-p rest)
-        (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-ret (nth 1 rest) (cdr pr) mlex env tpset)
-                                                  (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
-        (cons (car f) (cons (car pr) (xa-mtp-list rest (cdr pr) mlex env tpset)))))
+    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset))
+           (sig (xa-split-lambda-sig (cdr (cdr f))))
+           (ret (if (nth 0 sig) (xa-mtp-ret (nth 1 sig) (cdr pr) mlex env tpset) nil))
+           (pfx (xa-lam-hdr-pfx (car f) (car pr) (nth 0 sig) ret (nth 2 sig) (nth 3 sig))))
+      (xa-append-fast pfx (xa-mtp-list (nth 4 sig) (cdr pr) mlex env tpset)))
     (xa-mtp-opaque f mlex env)))
 
 ;; Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
@@ -2458,9 +2458,8 @@
             ((and (equal hn "lambda") (pairp args) (xa-mod-proper-list-p (car args)))
              (let* ((lh (xa-parse-lambda-hdr args))
                     (pr (xa-mod-rw-params (nth 0 lh) lex env))
-                    (pfx (if (nth 2 lh)
-                           (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
-                           (list hd (nth 0 pr)))))
+                    (ret (if (nth 2 lh) (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env) nil))
+                    (pfx (xa-lam-hdr-pfx hd (nth 0 pr) (nth 2 lh) ret (nth 5 lh) (nth 6 lh))))
                (xa-mod-rw-expr-list (nth 4 lh) (nth 1 pr) env (cons (list 1 pfx) kstk))))
             ((and (equal hn "case") (pairp args) (xa-mod-all-proper-pairs-p (cdr args)))
              (xa-mod-rw-expr-eval (car args) lex env (cons (list 4 hd (cdr args) lex) kstk)))
