@@ -7,7 +7,7 @@
 (import yaml :as yaml)
 (import toml :as toml)
 (import xml :as xml)
-(import markdown :as md)
+(import doc.markdown :as md)
 
 ;; Appends 64 evenly spaced bytes of text plus its decimal length as a fast timed signature.
 (def- text-sample ((text str)) -> str

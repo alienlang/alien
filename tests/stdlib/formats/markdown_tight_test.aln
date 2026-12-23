@@ -9,7 +9,7 @@
 ;;; example 300), with and without heading ids. tests/run_pkg_test.aln runs this file with
 ;;; `--strict-types --caps none` in every mode.
 
-(import markdown :as md)
+(import doc.markdown :as md)
 (import result :as r)
 
 ;; Rendered HTML of src under the default options, or an error marker.

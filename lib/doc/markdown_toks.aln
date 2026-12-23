@@ -1,7 +1,7 @@
 ;; Markdown inline token types and zero-pvec pending-text commit helpers of the Stage A inline scanner.
 ;; Tokens accumulate in a reversed (list InlineTok) with a length counter and a sparse patch map used only when a
 ;; previously committed open bracket is converted into a link/image opener (eliminating all pvec-push churn).
-(module markdown_toks
+(module doc.markdown_toks
   (export InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen ITokLinkClose ITokImgOpen
     ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-tok-idx brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks

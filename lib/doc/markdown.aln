@@ -1,6 +1,6 @@
-;;; lib/markdown.aln -- Pure linear-time CommonMark + GFM parser and XSS-safe HTML renderer
+;;; lib/doc/markdown.aln -- Pure linear-time CommonMark + GFM parser and XSS-safe HTML renderer
 ;;; Usage:
-;;;   (import markdown :as md)
+;;;   (import doc.markdown :as md)
 ;;;   (md/md-to-html "# Hello **Alien**")
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
@@ -10,15 +10,15 @@
 ;;; strictly linear-time O(N) delimiter and bracket matching against ReDoS, and enforces
 ;;; explicit max-bytes, max-depth, and <= 64 MiB output limits returning (res/Err "markdown: ...").
 
-(module markdown
+(module doc.markdown
   (import result :as res)
-  (import markdown_text :only (hard-max-output-bytes max-url-bytes encode-utf8-cp digit-p alpha-p hws-p ws-p ctrl-p
+  (import doc.markdown_text :only (hard-max-output-bytes max-url-bytes encode-utf8-cp digit-p alpha-p hws-p ws-p ctrl-p
     ascii-punct-p ltrim-hws rtrim-hws trim-hws skip-hws-fwd join-rev-lines count-byte-run all-hws-p
     slugify alloc-unique-slug first-info-word try-decode-entity unescape-md safe-url-fixedpoint-p
     m-sb-err-cap m-sb-err-depth m-sb-err-delims m-sb-push-byte m-sb-push-str m-sb-push-slice
     m-sb-push-esc-byte m-sb-push-escaped-range m-sb-push-escaped m-sb-push-str-c m-sb-push-esc-c
     m-escape-html-simd m-normalize-input))
-  (import markdown_lines :only (LineView LineBuf lb-len lb-at lb-empty-at? split-lines lv-list->buf
+  (import doc.markdown_lines :only (LineView LineBuf lb-len lb-at lb-empty-at? split-lines lv-list->buf
     lv-blank-p lv-after-indent lv-indent-info lv-strip-cols lv-to-str try-atx-heading thematic-break-p
     setext-underline-level fence-close-p lv-strip-bq try-list-marker has-unescaped-pipe-p split-table-cells
     split-table-cells-range all-dash-p pad-table-row collect-fenced-code collect-indented-code lv-lazy-chunk-p
@@ -26,15 +26,15 @@
     listmarker-ordered listmarker-start listmarker-delim listmarker-content-col listmarker-first-lv
     listmarker-empty-first lineview-vspaces try-fence-open bq-nested-open-para-p para-state st-open? st-closed
     prescan-ref-defs interrupts-paragraph-p try-parse-ref-def))
-  (import markdown_links :only (normalize-label scan-link-label-loop scan-autolink-scheme
+  (import doc.markdown_links :only (normalize-label scan-link-label-loop scan-autolink-scheme
     scan-autolink-uri-end scan-email-autolink skip-link-ws shortcut-label-valid-p parse-link-dest parse-link-title
     try-parse-autolink parse-inline-link-tail))
-  (import markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
+  (import doc.markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
     rfind-byte normalize-code-span inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
     count-trailing-spaces repeat-byte-loop d-base
     match-delims-loop has-inline-syntax-p flat-inline-kind-range
     render-flat-inline-range sb-push-esc-range-cap stream-md-direct all-space-p))
-  (import markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
+  (import doc.markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
     ITokLinkClose ITokImgOpen ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
     drop-dead-brks rebuild scan-next-of))
