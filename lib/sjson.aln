@@ -737,6 +737,22 @@
         (let ((m1 (if (fx< e1 eb) e1 eb)))
           (if (fx< e2 m1) e2 m1)))))
 
+  ;; Estimates serialized capacity for a small root envelope map (e.g. {"data":[...]}) wrapping large child arrays (+37.5% pad).
+  (def- (est-root-map-cap k v) ((m (map k v)) (ks (list k)) (pretty bool) (acc i64)) -> i64
+    (if (null ks) (if (fx> acc 33554432) 33554432 acc)
+      (let ((val (sjson-node (get m (car ks)))))
+        (if (and (vecp val) (fx>= (len val) 32))
+          (let ((n (len val)))
+            (bind (_esh (eb0 i64) (_r i64)) (shape-of (at val 0) 2 8 64)
+              (let* ((eb (sample-est eb0 (at val (fxshr n 1)) (at val (fx- n 1))))
+                     (add (if (and (fx> eb 0) (fx<= eb 65536))
+                            (let* ((raw-est (fx* n (fx+ eb (if pretty 8 1))))
+                                   (pad (fx+ raw-est (fx+ (fxshr raw-est 2) (fx+ (fxshr raw-est 3) 256)))))
+                              (cond ((fx< pad 4096) 4096) ((fx> pad 33554432) 33554432) (t pad)))
+                            4096)))
+                (est-root-map-cap m (cdr ks) pretty (fx+ acc add)))))
+          (est-root-map-cap m (cdr ks) pretty acc)))))
+
   ;; Computes O(1) bounded (values root-shape init-cap) for top-level compact/pretty strbuf pre-sizing.
   (def- (top-shape-and-cap a sh) ((raw a) (plain bool) (pretty bool)) -> (values sh i64)
     (let ((v (sjson-node raw)))
@@ -757,6 +773,8 @@
                        (pretty 8192)
                        (t 4096))))
                (values (sjson-node (vec 1 esh)) cap)))))
+        ((and (mapp v) (fx>= (len v) 1) (fx<= (len v) 4))
+         (values (sjson-node nil) (est-root-map-cap v (map-keys v) pretty (if pretty 2048 1024))))
         (t
          (values (sjson-node nil)
            (cond
