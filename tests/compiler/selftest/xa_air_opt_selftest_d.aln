@@ -797,7 +797,8 @@
           (append (xa-air-ipa-ret-selftest)
             (append (xa-air-ipa-spec-fix-selftest) (xa-air-opt-ipa-inc-parity-selftest)
               (append (xa-air-opt-vt-budget-multi-dst-selftest)
-                (append (xa-air-opt-r3-r5-guard-pins-selftest) (xa-air-opt-hrefine-prefix-selftest))))))))))
+                (append (xa-air-opt-r3-r5-guard-pins-selftest)
+                  (append (xa-air-opt-hrefine-prefix-selftest) (xa-air-opt-ptw-fbox-prefix-selftest)))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -8825,3 +8826,156 @@
               (cat "ipa-sfx-graphs-ref (bad/live/none=" (str (nth 0 g)) "/" (str (nth 1 g)) "/"
                    (str (nth 2 g)) ")")))
           nil)))))
+
+;; Unit tests for Wave-4I Commit 1 (Fix C): generalized cold fbox prefix allowlist + dead-fail reachability.
+(def- xa-air-opt-ptw-fbox-mk-mod (pfx-insts blk-attrs hdl-p)
+  (let ((ce (if hdl-p "      (h.catch.enter (blk fail))\n      (h.catch.exit)\n" "")))
+    (cat "(air-module m_ptw_fbox\n"
+         "  (func f ((v val ((kind f32-vec))) (i i64) (x f32)) -> (val)\n"
+         "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+         "    (block entry ((v val ((kind f32-vec))) (i i64) (x f32)) (attrs loop-header)\n"
+         ce
+         "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
+         "      (= (sbc b1) (l.ne sb (i 2)))\n"
+         "      (br sbc w fail))\n"
+         "    (block w ()\n"
+         "      (= (vb i64) (l.val.bits v))\n"
+         "      (= (ob i64) (l.sub vb (i 5)))\n"
+         "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
+         "      (= (ok b1) (l.ne own (i 0)))\n"
+         "      (br ok fast fail))\n"
+         "    (block fast ()\n"
+         "      (l.storex (type f32) v i (i 4) (i 11) x)\n"
+         "      (jump (join v)))\n"
+         "    (block fail () " blk-attrs "\n"
+         pfx-insts
+         "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n"
+         "      (l.store (type f64) p0 (i 8) fx)\n"
+         "      (= (bx val) (l.tag p0 (i 5)))\n"
+         "      (= (r val) (call.rt (sym rt_fbip_f32_vec_set) v ix bx))\n"
+         "      (jump (join r)))\n"
+         "    (block join ((out val))\n"
+         "      (ret out))))\n")))
+
+;; Helper for `xa-air-opt-ptw-fbox-prefix-selftest`: run PTW cold-fbox check and `__pwf` twin pass on one fixture.
+(def- xa-air-opt-ptw-fbox-run-check (pfx-insts blk-attrs extra-fail-pred-p)
+  (let* ((hdl-p (fx>= (string-find blk-attrs "handler" 0) 0))
+         (ce (if hdl-p "      (h.catch.enter (blk fail))\n      (h.catch.exit)\n" ""))
+         (src (if extra-fail-pred-p
+                (cat "(air-module m_ptw_fbox_live\n"
+                     "  (func f ((v val ((kind f32-vec))) (i i64) (x f32) (c b1)) -> (val)\n"
+                     "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                     "    (block entry ((v val ((kind f32-vec))) (i i64) (x f32) (c b1)) (attrs loop-header)\n"
+                     ce
+                     "      (br c chk fail))\n"
+                     "    (block chk ()\n"
+                     "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
+                     "      (= (sbc b1) (l.ne sb (i 2)))\n"
+                     "      (br sbc w fail))\n"
+                     "    (block w ()\n"
+                     "      (= (vb i64) (l.val.bits v))\n"
+                     "      (= (ob i64) (l.sub vb (i 5)))\n"
+                     "      (= (own i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
+                     "      (= (ok b1) (l.ne own (i 0)))\n"
+                     "      (br ok fast fail))\n"
+                     "    (block fast ()\n"
+                     "      (l.storex (type f32) v i (i 4) (i 11) x)\n"
+                     "      (jump (join v)))\n"
+                     "    (block fail () " blk-attrs "\n"
+                     pfx-insts
+                     "      (= (p0 ptr) (l.alloc (i 16) (i 4312)))\n"
+                     "      (l.store (type f64) p0 (i 8) fx)\n"
+                     "      (= (bx val) (l.tag p0 (i 5)))\n"
+                     "      (= (r val) (call.rt (sym rt_fbip_f32_vec_set) v ix bx))\n"
+                     "      (jump (join r)))\n"
+                     "    (block join ((out val))\n"
+                     "      (ret out))))\n")
+                (xa-air-opt-ptw-fbox-mk-mod pfx-insts blk-attrs hdl-p)))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr)
+      (list nil nil nil)
+      (let* ((mod0 (cdr pr))
+             (v0 (xa-air-verify-mod-opts mod0 t))
+             (fn0 (car (xa-air-mod-funcs mod0)))
+             (blks (xa-air-fn-blocks fn0))
+             (nb (vec-len blks))
+             (uses (xa-air-pwf-uses blks 0 nb (map)))
+             (fblk (vec-ref blks (get (xa-air-fn-blkidx fn0) "fail")))
+             (fok (xa-air-ptw-fbox-blk-ok-p fblk uses))
+             (fns1 (xa-air-l-fix-effects-opts (xa-air-ptw-mod-pass-safe (xa-air-mod-funcs mod0) nil) t))
+             (mod1 (xa-air-mk-mod (xa-air-mod-name mod0) (xa-air-mod-data mod0) fns1 (xa-air-mod-attrs mod0)))
+             (v1 (xa-air-verify-mod-opts mod1 t))
+             (twin (xa-air-rt-find-fn fns1 "f__pwf")))
+        (list (and (pairp v0) (not (null (car v0))) (pairp v1) (not (null (car v1))))
+              fok (not (null twin)))))))
+
+;; Positive and negative AIR unit tests for Wave-4I Commit 1 (Fix C): cold fbox prefix allowlist and dead-fail reachability.
+(def xa-air-opt-ptw-fbox-prefix-selftest ()
+  (let* ((pure-pfx (cat "      (= (ish i64) (l.shl i (i 3)))\n"
+                        "      (= (ix val) (l.fix.word ish) (attr tag0 t))\n"
+                        "      (= (fx f64) (l.cvt.f64.f32 x))\n"))
+         (alloc-pfx (cat pure-pfx
+                         "      (= (extra ptr) (l.alloc (i 16) (i 4312)))\n"
+                         "      (l.store (type f64) extra (i 8) fx)\n"
+                         "      (= (exv val) (l.tag extra (i 5)))\n"))
+         ;; Positive: live cold fbox with sunk pure prefix (`l.shl`, `l.fix.word`, `l.cvt.f64.f32`) gets `__pwf`.
+         (r-pos (xa-air-opt-ptw-fbox-run-check pure-pfx "(attrs cold)" t))
+         ;; Positive: dead-fail reachability marks `fail` dead when preds are strictly `(h w)` so `__pwf` emits even with extra non-fbox op.
+         (r-deadf (xa-air-opt-ptw-fbox-run-check alloc-pfx "(attrs cold)" nil))
+         ;; Negative 0: dead-fail candidate marked `"handler"` MUST NOT be treated as dead.
+         (r-deadf-hdl (xa-air-opt-ptw-fbox-run-check alloc-pfx "(attrs cold handler)" nil))
+         ;; Negative 1: live cold block with intervening allocating op (`l.alloc`) MUST be rejected.
+         (r-alloc (xa-air-opt-ptw-fbox-run-check alloc-pfx "(attrs cold)" t))
+         ;; Negative 2: live cold block with intervening mutating op (`l.store`) MUST be rejected.
+         (r-store (xa-air-opt-ptw-fbox-run-check
+                    (cat pure-pfx "      (l.store (type f32) v (i 11) x)\n") "(attrs cold)" t))
+         ;; Negative 3: live cold block with multi-result overflow-checked ALU op (`l.add.ovf`) MUST be rejected.
+         (r-ovf (xa-air-opt-ptw-fbox-run-check
+                  (cat pure-pfx "      (= ((ov i64) (ovf b1)) (l.add.ovf i (i 1)))\n") "(attrs cold)" t))
+         ;; Negative 4: live cold block with `"handler"` attr MUST be rejected.
+         (r-hdl (xa-air-opt-ptw-fbox-run-check pure-pfx "(attrs cold handler)" t))
+         ;; Negative 5: live cold block with >16 prefix ops (17 prefix ops, ni=21) MUST be rejected.
+         (r-17 (xa-air-opt-ptw-fbox-run-check
+                 (cat pure-pfx
+                      "      (= (t0 i64) (l.add i (i 1))) (= (t1 i64) (l.add t0 (i 1)))\n"
+                      "      (= (t2 i64) (l.add t1 (i 1))) (= (t3 i64) (l.add t2 (i 1)))\n"
+                      "      (= (t4 i64) (l.add t3 (i 1))) (= (t5 i64) (l.add t4 (i 1)))\n"
+                      "      (= (t6 i64) (l.add t5 (i 1))) (= (t7 i64) (l.add t6 (i 1)))\n"
+                      "      (= (t8 i64) (l.add t7 (i 1))) (= (t9 i64) (l.add t8 (i 1)))\n"
+                      "      (= (t10 i64) (l.add t9 (i 1))) (= (t11 i64) (l.add t10 (i 1)))\n"
+                      "      (= (t12 i64) (l.add t11 (i 1))) (= (t13 i64) (l.add t12 (i 1)))\n")
+                 "(attrs cold)" t))
+         ;; Positive: 2-inst u64 cold fbox with sunk `l.fix.word` prefix passes `xa-air-ptw-fbox-blk-ok-p`.
+         (u64-src (cat "(air-module m_ptw_u64\n"
+                       "  (func g ((v val ((kind u8-vec))) (i i64) (u i64)) -> (val)\n"
+                       "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                       "    (block entry ((v val ((kind u8-vec))) (i i64) (u i64))\n"
+                       "      (jump fail))\n"
+                       "    (block fail () (attrs cold)\n"
+                       "      (= (ish i64) (l.shl i (i 3)))\n"
+                       "      (= (ix val) (l.fix.word ish) (attr tag0 t))\n"
+                       "      (= (uv val) (call.rt (sym rt_w1d_u64_to_val) u))\n"
+                       "      (= (r val) (call.rt (sym rt_fbip_u8_vec_set_u64) v ix uv))\n"
+                       "      (jump (join r)))\n"
+                       "    (block join ((out val)) (ret out))))\n"))
+         (u64-pr (xa-air-parse-str u64-src))
+         (u64-ok (if (xa-air-err-p u64-pr) nil
+                   (let* ((m0 (cdr u64-pr))
+                          (v0 (xa-air-verify-mod-opts m0 t))
+                          (fn0 (car (xa-air-mod-funcs m0)))
+                          (blks (xa-air-fn-blocks fn0))
+                          (uses (xa-air-pwf-uses blks 0 (vec-len blks) (map))))
+                     (and (pairp v0) (not (null (car v0)))
+                          (xa-air-ptw-fbox-blk-ok-p (vec-ref blks 1) uses))))))
+    (xa-air-opt-licm-st-fails
+      (list
+        (xa-air-opt-licm-st-check (and (nth 0 r-pos) (nth 1 r-pos) (nth 2 r-pos)) "ptw-fbox-pos-pure-prefix-twin")
+        (xa-air-opt-licm-st-check (and (nth 0 r-deadf) (not (nth 1 r-deadf)) (nth 2 r-deadf)) "ptw-deadf-hw-only-preds-twin")
+        (xa-air-opt-licm-st-check (and (nth 0 r-deadf-hdl) (not (nth 1 r-deadf-hdl)) (not (nth 2 r-deadf-hdl))) "ptw-deadf-neg-handler-rejected")
+        (xa-air-opt-licm-st-check (and (nth 0 r-alloc) (not (nth 1 r-alloc)) (not (nth 2 r-alloc))) "ptw-fbox-neg-alloc-rejected")
+        (xa-air-opt-licm-st-check (and (nth 0 r-store) (not (nth 1 r-store)) (not (nth 2 r-store))) "ptw-fbox-neg-store-rejected")
+        (xa-air-opt-licm-st-check (and (nth 0 r-ovf) (not (nth 1 r-ovf)) (not (nth 2 r-ovf))) "ptw-fbox-neg-ovf-rejected")
+        (xa-air-opt-licm-st-check (and (nth 0 r-hdl) (not (nth 1 r-hdl)) (not (nth 2 r-hdl))) "ptw-fbox-neg-handler-rejected")
+        (xa-air-opt-licm-st-check (and (nth 0 r-17) (not (nth 1 r-17)) (not (nth 2 r-17))) "ptw-fbox-neg-17prefix-rejected")
+        (xa-air-opt-licm-st-check u64-ok "ptw-fbox-pos-u64-prefix"))
+      nil)))
