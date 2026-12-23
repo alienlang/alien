@@ -391,12 +391,12 @@ function createOsScripts(st, rt) {
     } catch (recErr) { return failed(String(recErr?.message || recErr)); } finally { st.inTrapRecovery = false; }
   }
   st.recover = recoverFromTrap;
-  /** Read-only live probe of workbench o_db write authority (never consumes or writes anything). */
-  const probeDbWrite = () => {
-    const boot0 = st.bootId, slot = rt.findSlot("workbench", "o_db", OS_W);
+  /** Read-only live probe of domain dom's o_db write authority (never consumes or writes anything). */
+  const probeDbWrite = (dom = "workbench") => {
+    const boot0 = st.bootId, slot = rt.findSlot(dom, "o_db", OS_W);
     if (!slot || st.roLatched || st.kernelFaulted) return false;
-    if (exec("workbench", "fs_stat", [slot, "/dev/db/tx"]).ok !== true) return false;
-    const w = exec("workbench", "fs_write", []); // ERR_ARG iff admitted by the live, unlatched kernel (else ERR_RO)
+    if (exec(dom, "fs_stat", [slot, "/dev/db/tx"]).ok !== true) return false;
+    const w = exec(dom, "fs_write", []); // ERR_ARG iff admitted by the live, unlatched kernel (else ERR_RO)
     return !w.ok && String(w.error || "").startsWith("ERR_ARG") && !st.kernelFaulted && !st.roLatched
       && st.bootId === boot0; // traps, precommit refusals, and principal errors never fail open
   };

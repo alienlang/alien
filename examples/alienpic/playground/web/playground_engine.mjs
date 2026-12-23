@@ -2,7 +2,7 @@
 // Thin browser/Node Wasm persistence & lock coordinator backed by Pure-Alien pg_engine_core.aln.
 
 import { base64ToBytes, bytesToBase64, compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
-import { pgCoreCall, pgRunScript, pgRunScriptSync } from "./playground_core_bridge.mjs";
+import { pgCoreCall, pgRunScript, pgRunScriptSync, pgRunScriptThen } from "./playground_core_bridge.mjs";
 
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const NUMERIC_OVERRIDES = new Set(["postId", "llmGenId", "liveLlmGenId", "liveAiGen", "liveUiGen", "liveBootId"]);
@@ -179,34 +179,28 @@ function createRequestExecutor(st, io) {
   } = {}) {
     const ownedBytes = bodyBytes == null ? null : (ArrayBuffer.isView(bodyBytes)
       ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).slice() : new Uint8Array(bodyBytes).slice());
-    return (async () => {
-      const t0 = st.nowFn(), ckptLen = base64DecodedLen(st.ckptB64);
-      const isInternal = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
-      if (callerDomain !== undefined && (typeof callerDomain !== "string" || callerDomain.length === 0)) {
-        const entry = mkBlockedEntry(method, path, query, "alienos_cap_denied", "ERR_UNKNOWN_DOMAIN: callerDomain must be a non-empty string", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
-        if (!silent) st.onNetwork?.(entry); return entry;
-      }
-      const rawDom = callerDomain === undefined ? "workbench" : callerDomain;
-      const aqlPayload = (method === "POST" && path === "/api/aql") ? (ownedBytes ? TD.decode(ownedBytes) : body) : "";
-      let pre;
-      try {
-        pre = pgCoreCall("engine_precheck", { method, path, query, payload: aqlPayload, isInternal, framedReadOnly: st.framedReadOnly, callerDomain: rawDom, hasOsGate: Boolean(!skipOsGate && st.osGate), lastTxId: st.lastTxId, walBytes: st.walBytes.length, ckptBytes: ckptLen, ms: st.nowFn() - t0 });
-      } catch (e) { pre = { ok: false, error: String(e?.message || e) }; }
+    const t0 = st.nowFn(), ckptLen = base64DecodedLen(st.ckptB64), g = st.osGate;
+    const isInternal = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
+    const aqlPayload = (method === "POST" && path === "/api/aql") ? (ownedBytes ? TD.decode(ownedBytes) : body) : "";
+    const call = (op, p) => { // a throwing core call fails closed (never an unclassified request)
+      try { return pgCoreCall(op, p); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+    };
+    let wBoot = null, wDom = "workbench", wGen = null; // write-gate boot/domain/gen (commit re-binds to live auth)
+    const liveAuth = () => wBoot === null || (typeof g.getBootId === "function" // missing hooks fail closed
+      && Number(g.getBootId()) === wBoot && typeof g.probeDbWrite === "function" && g.probeDbWrite(wDom) === true
+      && (wGen === null || Number(g.getDomainGen(wDom)) === wGen));
+    const steps = { // Pure-Alien callerDomain check, precheck, persisted reload, and AlienOS DB gate
+      reload: async () => { if (await io.reloadChanged()) st.invalidateConfirmTokens(); },
+      gate: (write, label, dom) => {
+        if (write) { wBoot = Number(g.getBootId?.() ?? 0); wDom = dom; }
+        if (write) wGen = typeof g.getDomainGen === "function" ? Number(g.getDomainGen(dom)) : null;
+        return write ? g.checkDbWrite?.(label, dom) : g.checkDbRead?.(label, dom);
+      },
+    };
+    const finish = async (pre) => { // same JS turn as the gate: a synchronous gate never yields before dispatch
       if (!pre?.ok || pre.blocked) {
         const entry = pre?.entry || mkBlockedEntry(method, path, query, "request_classification_failed", pre?.error || "Request classification failed (fail-closed).", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
         if (!silent) st.onNetwork?.(entry); return entry;
-      }
-      if (!skipReload && !st.framedReadOnly && pre.isMutVerb && !isInternal) {
-        const prevTx = st.lastTxId, prevInc = st.dbIncarnation; await io.loadPersistedDb();
-        if (st.lastTxId !== prevTx || st.dbIncarnation !== prevInc) st.invalidateConfirmTokens();
-      }
-      if (!skipOsGate && !isInternal && st.osGate) {
-        const m = pre.requiresWrite ? st.osGate.checkDbWrite?.(`${method} ${path}`, rawDom) : st.osGate.checkDbRead?.(`${method} ${path}`, rawDom);
-        const gateRes = m && typeof m.then === "function" ? await m : (m ?? { ok: true });
-        if (gateRes && gateRes.ok === false) {
-          const entry = mkBlockedEntry(method, path, query, "alienos_cap_denied", gateRes.error || "ERR_CAP_DENIED", st.lastTxId, st.walBytes.length, ckptLen, st.nowFn() - t0);
-          if (!silent) st.onNetwork?.(entry); return entry;
-        }
       }
       const nowMs = Date.now(), nowUnix = Math.floor(nowMs / 1000);
       while (st.reqTsHead < st.reqTimestamps.length && nowMs - st.reqTimestamps[st.reqTsHead] > 60000) st.reqTsHead++;
@@ -241,7 +235,8 @@ function createRequestExecutor(st, io) {
           if (cr.ok) { const cp = JSON.parse(TD.decode(cr.bytes)); if (cp.ok) cand = { ...cand, manifestB64: cp.manifest_b64, ckptB64: cp.ckpt_b64, walBytes: base64ToBytes(cp.wal_b64) }; }
         }
         const mediaId = parsed.media_id || null, mediaDataUrl = mediaId && parsed.media_b64 ? `data:image/jpeg;base64,${parsed.media_b64}` : null;
-        const commitOpts = { expectedBundleVer: st.bundleVer, mediaId, mediaDataUrl, guard: _commitGuard };
+        const guard = _commitGuard ? () => _commitGuard() && liveAuth() : liveAuth;
+        const commitOpts = { expectedBundleVer: st.bundleVer, mediaId, mediaDataUrl, guard };
         await io.commitStagedBundle(cand, commitOpts);
         st.manifestB64 = cand.manifestB64; st.ckptB64 = cand.ckptB64; st.walBytes = cand.walBytes; st.lastTxId = cand.txId; st.bundleVer = cand.bundleVer;
         if (mediaId && mediaDataUrl) st.mediaCache.set(mediaId, mediaDataUrl);
@@ -250,7 +245,12 @@ function createRequestExecutor(st, io) {
       } else if (parsed.tx_id) st.lastTxId = Number(parsed.tx_id);
       const entry = { ...post.entry, walBytes: st.walBytes.length, ckptBytes: base64DecodedLen(st.ckptB64), stats: parsed.stats };
       if (!silent) st.onNetwork?.(entry); return entry;
-    })();
+    };
+    const live = () => ({ ms: st.nowFn() - t0, lastTxId: st.lastTxId, walBytes: st.walBytes.length,
+      ckptBytes: ckptLen });
+    const args = { method, path, query, payload: aqlPayload, internal: isInternal, dom: callerDomain,
+      framed: st.framedReadOnly, gate: Boolean(!skipOsGate && g), reload: !skipReload };
+    return (async () => pgRunScriptThen("host_script", "engine_req", args, steps, live, call, finish))();
   }
   return { runRequestDirectUnlocked };
 }
@@ -284,10 +284,7 @@ function createConfirmHandlers(st, io, runReq) {
       lock: () => new Promise((acq, rej) => {
         io.withDbLock(() => new Promise((rel) => { release = rel; acq(); })).catch(rej);
       }),
-      reload: async () => {
-        const pTx = st.lastTxId, pInc = st.dbIncarnation; await io.loadPersistedDb();
-        if (st.lastTxId !== pTx || st.dbIncarnation !== pInc) rec.cancelled = true;
-      },
+      reload: async () => { if (await io.reloadChanged()) rec.cancelled = true; },
       like: async () => {
         const path = `/api/posts/${rec.normalizedArgs.post_id}/like`;
         const req = { method: "POST", path, skipReload: true, skipOsGate: true, _commitGuard: guard };
@@ -366,12 +363,16 @@ export async function createPlaygroundEngine({
     else { const sm = await st.store.get("media_map"); if (sm && typeof sm === "object") for (const [k, v] of Object.entries(sm)) st.mediaCache.set(k, v); }
     return true;
   }
+  /** Reload the persisted bundle; true when another tab moved the DB (tx id or incarnation changed). */
+  const reloadChanged = async () => {
+    const tx = st.lastTxId, inc = st.dbIncarnation; await loadPersistedDb();
+    return st.lastTxId !== tx || st.dbIncarnation !== inc;
+  };
   if (!st.framedReadOnly && typeof BroadcastChannel !== "undefined") {
     st.bc = new BroadcastChannel("alienpic-wasm-cdc");
     st.bc.onmessage = (ev) => {
       if (ev.data?.type === "WAL_SYNC") withDbLock(async () => {
-        const pTx = st.lastTxId, pInc = st.dbIncarnation; await loadPersistedDb();
-        if (st.lastTxId !== pTx || st.dbIncarnation !== pInc || ev.data?.reason === "reset") st.invalidateConfirmTokens();
+        if ((await reloadChanged()) || ev.data?.reason === "reset") st.invalidateConfirmTokens();
         st.onCdc?.(ev.data);
       });
     };
@@ -384,7 +385,7 @@ export async function createPlaygroundEngine({
     st.manifestB64 = cand.manifestB64; st.ckptB64 = cand.ckptB64; st.walBytes = cand.walBytes; st.lastTxId = cand.txId; st.dbIncarnation = cand.dbIncarnation; st.bundleVer = cand.bundleVer;
     return parsed.stats;
   }
-  const io = { withDbLock, commitStagedBundle, loadPersistedDb }, ui = createUiCompiler(st);
+  const io = { withDbLock, commitStagedBundle, reloadChanged }, ui = createUiCompiler(st);
   const { runRequestDirectUnlocked } = createRequestExecutor(st, io), conf = createConfirmHandlers(st, io, runRequestDirectUnlocked);
   const ensureSession = async () => { const r = await withDbLock(() => runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN })); if (r.status === 200) try { st.authSession = JSON.parse(r.body); } catch {} return st.authSession; };
   const request = (opts = {}) => {
