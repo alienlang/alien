@@ -42,21 +42,12 @@ def r15 : Reg64 := ⟨15, by decide⟩
   ⟨(if h then 8 else 0) + l.toNat, by
     have hl : l.toNat < 8 := l.isLt
     cases h <;> simp <;> omega⟩
-
 theorem ofHiLo_hi_lo (r : Reg64) : ofHiLo (hi r) (lo r) = r := by
-  ext
-  simp [ofHiLo, hi, lo]
-  have hr := r.isLt
-  split <;> omega
-
+  ext; simp [ofHiLo, hi, lo]; have hr := r.isLt; split <;> omega
 theorem hi_ofHiLo (h : Bool) (l : BitVec 3) : hi (ofHiLo h l) = h := by
-  have hl : l.toNat < 8 := l.isLt
-  cases h <;> simp [ofHiLo, hi] <;> omega
-
+  have hl : l.toNat < 8 := l.isLt; cases h <;> simp [ofHiLo, hi] <;> omega
 theorem lo_ofHiLo (h : Bool) (l : BitVec 3) : lo (ofHiLo h l) = l := by
-  have hl : l.toNat < 8 := l.isLt
-  apply BitVec.eq_of_toNat_eq
-  cases h <;> simp [ofHiLo, lo] <;> omega
+  have hl : l.toNat < 8 := l.isLt; apply BitVec.eq_of_toNat_eq; cases h <;> simp [ofHiLo, lo] <;> omega
 
 end Reg64
 
@@ -81,7 +72,6 @@ def ccL  : CondCode := ⟨12, by decide⟩
 def ccGE : CondCode := ⟨13, by decide⟩
 def ccLE : CondCode := ⟨14, by decide⟩
 def ccG  : CondCode := ⟨15, by decide⟩
-
 def isNonParity (cc : CondCode) : Bool :=
   cc.val ≠ 10 && cc.val ≠ 11
 end CondCode
@@ -110,19 +100,13 @@ def le (prof hw : CpuFeatures) : Prop :=
   (prof.hasPopcnt = true → hw.hasPopcnt = true) ∧
   (prof.hasBmi1   = true → hw.hasBmi1   = true) ∧
   (prof.hasBmi2   = true → hw.hasBmi2   = true)
-
-def leBool (prof hw : CpuFeatures) : Bool :=
-  (!prof.hasPopcnt || hw.hasPopcnt) &&
-  (!prof.hasBmi1   || hw.hasBmi1)   &&
-  (!prof.hasBmi2   || hw.hasBmi2)
-
+def leBool (prof hw : CpuFeatures) : Bool := (!prof.hasPopcnt || hw.hasPopcnt) && (!prof.hasBmi1 || hw.hasBmi1) &&
+  (!prof.hasBmi2 || hw.hasBmi2)
 theorem leBool_iff (prof hw : CpuFeatures) : leBool prof hw = true ↔ le prof hw := by
   cases prof with
-  | mk p1 p2 p3 =>
-    cases hw with
-    | mk h1 h2 h3 =>
-      cases p1 <;> cases p2 <;> cases p3 <;> cases h1 <;> cases h2 <;> cases h3 <;> simp [leBool, le]
-
+  | mk p1 p2 p3 => ?_
+  cases hw with
+  | mk h1 h2 h3 => cases p1 <;> cases p2 <;> cases p3 <;> cases h1 <;> cases h2 <;> cases h3 <;> simp [leBool, le]
 def baseline : CpuFeatures := { hasPopcnt := false, hasBmi1 := false, hasBmi2 := false }
 def full     : CpuFeatures := { hasPopcnt := true,  hasBmi1 := true,  hasBmi2 := true }
 
@@ -307,45 +291,30 @@ namespace X64Inst
 /-- Closed range predicates matching `src/xa_ir_asm_enc.aln` canonical emission rules.
     Written purely on `BitVec.signExtend`/`setWidth` with zero large `Nat` literals so
     Lean 4.36.0's kernel evaluates definitional equalities instantaneously. -/
-def i8Fits32 (v : BitVec 32) : Bool :=
-  BitVec.signExtend 32 (v.setWidth 8) == v
-
-def i8Fits16 (v : BitVec 16) : Bool :=
-  BitVec.signExtend 16 (v.setWidth 8) == v
+def i8Fits32 (v : BitVec 32) : Bool := BitVec.signExtend 32 (v.setWidth 8) == v
+def i8Fits16 (v : BitVec 16) : Bool := BitVec.signExtend 16 (v.setWidth 8) == v
 
 /-- True iff `v : BitVec 32` is strictly greater than `127` unsigned (`test-ri` vs `test8`). -/
-def gt127_32 (v : BitVec 32) : Bool :=
-  v.extractLsb' 7 25 != 0#25
+def gt127_32 (v : BitVec 32) : Bool := v.extractLsb' 7 25 != 0#25
 
 /-- True iff `v : BitVec 32` is strictly less than `2^31` unsigned (`and32-ri` fusion). -/
-def lt2p31 (v : BitVec 32) : Bool :=
-  !v.msb
+def lt2p31 (v : BitVec 32) : Bool := !v.msb
 
 /-- Well-formedness predicate enforced by both `decodeInst` and `encodeInst`.
     Guarantees every `wfInst` instruction has a unique canonical encoding and vice versa. -/
 def wfInst : X64Inst → Bool
-  | .movZX8RM32 dst addr => dst.val < 8 && addr.base.val < 8
-  | .movZX16RM32 dst addr => dst.val < 8 && addr.base.val < 8
-  | .movSIBLoad64 _ addr => addr.wf
-  | .movSIBStore64 addr _ => addr.wf
-  | .movSIBLoad32 _ addr => addr.wf
-  | .movSIBStore32 addr _ => addr.wf
-  | .movSIBStore8 addr _ => addr.wf
-  | .movZX8SIB64 _ addr => addr.wf && addr.sc == 0#2
-  | .movZX16SIB64 _ addr => addr.wf && addr.sc == 0#2
-  | .movSXDSIB64 _ addr => addr.wf && addr.sc == 2#2
-  | .leaSIB64 _ addr => addr.wf
-  | .leaSIB32 _ addr => addr.wf
-  | .aluIdxMR64 _ addr _ => addr.wf && addr.sc == 0#2
-  | .aluRI64_i32 _ _ imm => !i8Fits32 imm
+  | .movZX8RM32 dst addr => dst.val < 8 && addr.base.val < 8 | .movZX16RM32 dst addr => dst.val < 8 && addr.base.val < 8
+  | .movSIBLoad64 _ addr => addr.wf | .movSIBStore64 addr _ => addr.wf
+  | .movSIBLoad32 _ addr => addr.wf | .movSIBStore32 addr _ => addr.wf
+  | .movSIBStore8 addr _ => addr.wf | .movZX8SIB64 _ addr => addr.wf && addr.sc == 0#2
+  | .movZX16SIB64 _ addr => addr.wf && addr.sc == 0#2 | .movSXDSIB64 _ addr => addr.wf && addr.sc == 2#2
+  | .leaSIB64 _ addr => addr.wf | .leaSIB32 _ addr => addr.wf
+  | .aluIdxMR64 _ addr _ => addr.wf && addr.sc == 0#2 | .aluRI64_i32 _ _ imm => !i8Fits32 imm
   | .addRI32_i32 _ imm => !i8Fits32 imm
   | .andRI32_i8 dst imm => dst.val < 8 && imm.toNat ≤ 127
-  | .andRI32_i32 dst imm => dst.val < 8 && !i8Fits32 imm && lt2p31 imm
-  | .imulRRI64_i32 _ _ imm => !i8Fits32 imm
-  | .imulRRI32_i32 _ _ imm => !i8Fits32 imm
-  | .cmpMI64_i32 _ imm => !i8Fits32 imm
-  | .cmpMI32_i32 _ imm => !i8Fits32 imm
-  | .cmpMI16_i16 _ imm => !i8Fits16 imm
+  | .andRI32_i32 dst imm => dst.val < 8 && !i8Fits32 imm && lt2p31 imm | .imulRRI64_i32 _ _ imm => !i8Fits32 imm
+  | .imulRRI32_i32 _ _ imm => !i8Fits32 imm | .cmpMI64_i32 _ imm => !i8Fits32 imm
+  | .cmpMI32_i32 _ imm => !i8Fits32 imm | .cmpMI16_i16 _ imm => !i8Fits16 imm
   | .testRI8 _ imm => imm.toNat ≤ 127
   | .testRI32 _ imm => gt127_32 imm
   | .shiftRI32_imm _ _ cnt => 2 ≤ cnt.toNat && cnt.toNat ≤ 31
@@ -353,51 +322,34 @@ def wfInst : X64Inst → Bool
   | .rorRI32 _ cnt => cnt.toNat ≤ 31
   | .rorRI64 _ cnt => cnt.toNat ≤ 63
   | .btRI64 _ imm => imm.toNat ≤ 63
-  | .pushImm32 imm => !i8Fits32 imm
-  | _ => true
+  | .pushImm32 imm => !i8Fits32 imm | _ => true
 
 /-- Exhaustive memory-write classifier across the entire `X64Inst` grammar,
     including implicit 8-byte stack pushes by `push*` and `call`/`call-r`. -/
 def writesMem : X64Inst → Bool
-  | .movMR64 _ _       => true
-  | .movMR32 _ _       => true
-  | .movMR16 _ _       => true
-  | .movMR8 _ _        => true
-  | .movMI64 _ _       => true
-  | .movSIBStore64 _ _ => true
-  | .movSIBStore32 _ _ => true
-  | .movSIBStore8 _ _  => true
-  | .movRipStore _ _   => true
-  | .aluIdxMR64 _ _ _  => true
-  | .pushReg _         => true
-  | .pushImm8 _        => true
-  | .pushImm32 _       => true
-  | .callRel32 _       => true
-  | .callReg _         => true
-  | .gsStore64 _ _     => true
-  | .gsStoreImm64 _ _  => true
-  | _                  => false
+  | .movMR64 _ _ => true | .movMR32 _ _ => true
+  | .movMR16 _ _ => true | .movMR8 _ _ => true
+  | .movMI64 _ _ => true | .movSIBStore64 _ _ => true
+  | .movSIBStore32 _ _ => true | .movSIBStore8 _ _ => true
+  | .movRipStore _ _ => true | .aluIdxMR64 _ _ _ => true
+  | .pushReg _ => true | .pushImm8 _ => true
+  | .pushImm32 _ => true | .callRel32 _ => true
+  | .callReg _ => true | .gsStore64 _ _ => true
+  | .gsStoreImm64 _ _ => true | _ => false
 
 /-- True strictly for plain overwrite stores (never RMW `aluIdxMR64`) permitted on TC slots. -/
 def isPlainStore : X64Inst → Bool
-  | .movMR64 _ _       => true
-  | .movMR32 _ _       => true
-  | .movMR16 _ _       => true
-  | .movMR8 _ _        => true
-  | .movMI64 _ _       => true
-  | .movSIBStore64 _ _ => true
-  | .movSIBStore32 _ _ => true
-  | .movSIBStore8 _ _  => true
-  | .gsStore64 _ _     => true
-  | .gsStoreImm64 _ _  => true
+  | .movMR64 _ _ => true | .movMR32 _ _ => true
+  | .movMR16 _ _ => true | .movMR8 _ _ => true
+  | .movMI64 _ _ => true | .movSIBStore64 _ _ => true
+  | .movSIBStore32 _ _ => true | .movSIBStore8 _ _ => true
+  | .gsStore64 _ _ => true | .gsStoreImm64 _ _ => true
   | _                  => false
 
 /-- True strictly for RMW memory instructions (`aluIdxMR64`, numeric `190`),
     unconditionally forbidden on TC addresses in v1. -/
 def isRmwMem : X64Inst → Bool
-  | .aluIdxMR64 _ _ _ => true
-  | _                 => false
-
+  | .aluIdxMR64 _ _ _ => true | _ => false
 theorem isRmwMem_not_plainStore (ins : X64Inst) :
     ins.isRmwMem = true → ins.isPlainStore = false := by
   cases ins <;> simp [isRmwMem, isPlainStore]
