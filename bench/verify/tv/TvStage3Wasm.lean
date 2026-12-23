@@ -102,7 +102,10 @@ structure GlobalRoleMap where
   gFp : Nat := 2
   gInEntry : Nat := 8
   gMemlim1 : Nat := 10
+  gMemlim2 : Option Nat := none
+  gMemlim4 : Option Nat := none
   gMemlim8 : Nat := 13
+  gMemlim16 : Option Nat := none
   deriving Repr, BEq, DecidableEq
 
 /-- O(N log N) duplicate check via `mergeSort` + single linear pass! -/
@@ -116,7 +119,8 @@ def allDistinctNats (xs : List Nat) : Bool :=
 def checkGlobalRoleMapInjective (g : GlobalRoleMap) (nGlobals : Nat) : Bool :=
   let core := [g.gHp, g.gMemlim, g.gShSp, g.gInited, g.gOutLen, g.gGcStress, g.gGcStressCount,
                g.gFp, g.gInEntry, g.gMemlim1, g.gMemlim8]
-  let all := match g.gLeafErr with | some le => le :: (core ++ g.gPromoted) | none => core ++ g.gPromoted
+  let optLims := [g.gMemlim2, g.gMemlim4, g.gMemlim16].filterMap id
+  let all := (match g.gLeafErr with | some le => [le] | none => []) ++ core ++ optLims ++ g.gPromoted
   allDistinctNats all && all.all (fun i => i < nGlobals)
 
 def checkGlobalDesc (gs : Array WasmGlobalDesc) (i vt : Nat) (iv : Option Int) : Bool :=
@@ -134,7 +138,10 @@ def checkGlobalRolesSection6 (idx : WasmModuleIndex) (lay : WasmLayoutBounds) (g
   checkGlobalDesc gs g.gShSp 0x7e (some (Int.ofNat lay.shadowHi)) &&
   checkGlobalDesc gs g.gMemlim 0x7e (some lim4k) &&
   checkGlobalDesc gs g.gMemlim1 0x7e (some (lim4k - 1)) &&
+  (match g.gMemlim2 with | some m2 => checkGlobalDesc gs m2 0x7e (some (lim4k - 2)) | none => true) &&
+  (match g.gMemlim4 with | some m4 => checkGlobalDesc gs m4 0x7e (some (lim4k - 4)) | none => true) &&
   checkGlobalDesc gs g.gMemlim8 0x7e (some (lim4k - 8)) &&
+  (match g.gMemlim16 with | some m16 => checkGlobalDesc gs m16 0x7e (some (lim4k - 16)) | none => true) &&
   checkGlobalDesc gs g.gInited 0x7f (some 0) &&
   checkGlobalDesc gs g.gInEntry 0x7f (some 0) &&
   checkGlobalDesc gs g.gOutLen 0x7f (some 0) &&
@@ -470,6 +477,13 @@ def wasmOpToPureBin? : Nat → Option PureBinOp
   | 0x5a => some .geU
   | _ => none
 
+/-- Decode pure `i64` Wasm unary bit-counting opcode into `PureUnOp` (`0x79` clz, `0x7a` ctz, `0x7b` popcnt). -/
+def wasmOpToPureUn? : Nat → Option PureUnOp
+  | 0x79 => some .clz
+  | 0x7a => some .ctz
+  | 0x7b => some .popcnt
+  | _ => none
+
 /-- Decode `i32` comparison opcode into `(PureBinOp, signed?)` (canonical 32-bit comparison!). -/
 def wasmI32Cmp? : Nat → Option (PureBinOp × Bool)
   | 0x46 => some (.eq, false)
@@ -717,6 +731,10 @@ def evalWasmInsts (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List (Nat × 
                 evalWasmInsts bt idx stubs gShSp rest ctls { st with stack := evalWasmI32Bin bop va vb :: stk' } fuel
             | _, _, some bop, vb :: va :: stk' =>
                 evalWasmInsts bt idx stubs gShSp rest ctls { st with stack := evalPureBin bop va vb :: stk' } fuel
+            | none, none, none, va :: stk' =>
+                match wasmOpToPureUn? op with
+                | some uop => evalWasmInsts bt idx stubs gShSp rest ctls { st with stack := evalPureUn uop va :: stk' } fuel
+                | none => .done .ub
             | _, _, _, _ => .done .ub
       | .block btv =>
           match fuel with
@@ -1230,6 +1248,10 @@ def symExecWasmPureRegion (facts : List SymExpr) (stk : List SymExpr) (locs : Na
                 symExecWasmPureRegion facts (wasmNormI32Bin facts bop ea eb :: stk') locs written rest
             | _, _, some bop, eb :: ea :: stk' =>
                 symExecWasmPureRegion facts (wasmNormBin facts bop ea eb :: stk') locs written rest
+            | none, none, none, ea :: stk' =>
+                match wasmOpToPureUn? op with
+                | some uop => symExecWasmPureRegion facts (normUn uop ea :: stk') locs written rest
+                | none => none
             | _, _, _, _ => none
       | _ => none
 
@@ -1356,6 +1378,10 @@ def symExecWasmRoArm (stubMap : NatMap WasmStubRole) (facts : List SymExpr) (out
                 symExecWasmRoArm stubMap facts outMode nextEff (wasmNormI32Bin facts bop ea eb :: stk') locs rest
             | _, _, some bop, eb :: ea :: stk' =>
                 symExecWasmRoArm stubMap facts outMode nextEff (wasmNormBin facts bop ea eb :: stk') locs rest
+            | none, none, none, ea :: stk' =>
+                match wasmOpToPureUn? op with
+                | some uop => symExecWasmRoArm stubMap facts outMode nextEff (normUn uop ea :: stk') locs rest
+                | none => none
             | _, _, _, _ => none
       | _ => none
 
@@ -1582,6 +1608,12 @@ def symExecWasmInstsAux (typesArr : Array WasmFuncType) (funcTypesArr : Array Na
             | _, _, some bop, eb :: ea :: stk' =>
                 symExecWasmInstsAux typesArr funcTypesArr w2a stubMap gShSp loopTgt recDepth
                   (wasmNormBin facts bop ea eb :: stk') locs shSpDelta facts nextEff rest ctls
+            | none, none, none, ea :: stk' =>
+                match wasmOpToPureUn? op with
+                | some uop =>
+                    symExecWasmInstsAux typesArr funcTypesArr w2a stubMap gShSp loopTgt recDepth
+                      (normUn uop ea :: stk') locs shSpDelta facts nextEff rest ctls
+                | none => none
             | _, _, _, _ => none
       | .block btv =>
           match wasmBlockArity btv false, splitBlockEnd 0 [] rest with
@@ -2482,6 +2514,64 @@ def checkWasmBodyTcWrites (tcSize : Nat) : List WasmInst → Bool
       ok && checkWasmBodyTcWrites tcSize rest
   | _ :: rest => checkWasmBodyTcWrites tcSize rest
 
+/-- Total-definedness check for `SymExpr` over `nParams` slots and `effIdx` effects. -/
+def wasmExprDefined (nParams effIdx : Nat) : SymExpr → Bool
+  | .const _ => true
+  | .slot i => i < nParams
+  | .eff j => j < effIdx
+  | .un _ a => wasmExprDefined nParams effIdx a
+  | .bin _ a b => wasmExprDefined nParams effIdx a && wasmExprDefined nParams effIdx b
+  | .select c t f => wasmExprDefined nParams effIdx c && wasmExprDefined nParams effIdx t && wasmExprDefined nParams effIdx f
+
+/-- Strict O(1) condition-polarity normalizer (`(c', flip)`): pure constructor swap with zero `normBin`/`symLt`/child scans! -/
+def normCondPol : SymExpr → SymExpr × Bool
+  | .bin .eq (.const z) b => if z == 0 then (b, true) else (.bin .eq (.const z) b, false)
+  | .bin .eq a (.const z) => if z == 0 then (a, true) else (.bin .eq a (.const z), false)
+  | .bin .ne (.const z) b => if z == 0 then (b, false) else (.bin .eq (.const z) b, true)
+  | .bin .ne a (.const z) => if z == 0 then (a, false) else (.bin .eq a (.const z), true)
+  | .bin .ne a b => (.bin .eq a b, true)
+  | .bin .gtS a b => (.bin .leS a b, true)
+  | .bin .geS a b => (.bin .ltS a b, true)
+  | .bin .gtU a b => (.bin .leU a b, true)
+  | .bin .geU a b => (.bin .ltU a b, true)
+  | .bin .ltS (.const k) b => (.bin .leS b (.const k), true)
+  | .bin .leS (.const k) b => (.bin .ltS b (.const k), true)
+  | .bin .ltU (.const k) b => (.bin .leU b (.const k), true)
+  | .bin .leU (.const k) b => (.bin .ltU b (.const k), true)
+  | c => (c, false)
+
+/-- Strict O(1) polarity-canonicalizing `select` builder (zero `symExprEq` child scans -> strict O(|tree|) branch folding!). -/
+def normSelectPol (c t f : SymExpr) : SymExpr :=
+  match c with
+  | .const k => if k != 0 then t else f
+  | _ => let (c', flip) := normCondPol c; if flip then .select c' f t else .select c' t f
+
+/-- Single-pass O(|tree|) bottom-up pure branch-to-select folding for Stage-3 `SymTree` equivalence.
+    Synthesizes the return-expression definedness bit bottom-up and uses strict O(1) `normSelectPol` so
+    folded children are never rescanned. -/
+def foldPureBranchTreeWasmAux (nParams : Nat) : Nat → SymTree → SymTree × Bool
+  | effIdx, .ret [e] => (.ret [e], wasmExprDefined nParams effIdx e)
+  | effIdx, .branch c t f =>
+      let (t', tDef) := foldPureBranchTreeWasmAux nParams effIdx t
+      let (f', fDef) := foldPureBranchTreeWasmAux nParams effIdx f
+      match t', f' with
+      | .ret [e1], .ret [e2] =>
+          if tDef && fDef && wasmExprDefined nParams effIdx c then
+            (.ret [normSelectPol c e1 e2], true)
+          else (.branch c t' f', false)
+      | _, _ => (.branch c t' f', false)
+  | effIdx, .eff e next => (.eff e (foldPureBranchTreeWasmAux nParams (effIdx + 1) next).1, false)
+  | effIdx, .letJoin l cont => (.letJoin l (foldPureBranchTreeWasmAux nParams (effIdx + 1) cont).1, false)
+  | _, t => (t, false)
+
+/-- Bottom-up pure branch-to-select folding for Stage-3 `SymTree` equivalence (`branch c (ret [e1]) (ret [e2])` <-> `ret [select c e1 e2]`). -/
+def foldPureBranchTreeWasm (nParams effIdx : Nat) (t : SymTree) : SymTree :=
+  (foldPureBranchTreeWasmAux nParams effIdx t).1
+
+/-- Stage-3 `SymTree` equivalence modulo pure branch-to-select folding. -/
+def wasmSymTreeEq (nParams : Nat) (tL tW : SymTree) : Bool :=
+  symTreeEq tL tW || symTreeEq (foldPureBranchTreeWasm nParams 0 tL) (foldPureBranchTreeWasm nParams 0 tW)
+
 /-- Verify one certified AIR-L function against its decoded Wasm32 body via cutpoint `SymTree` equivalence (O(log F) `witMap`!). -/
 def checkWasmFnRefinesFast (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (codesArr : Array WasmCodeSlice) (w2a : NatMap String) (stubMap : NatMap WasmStubRole)
@@ -2505,7 +2595,7 @@ def checkWasmFnRefinesFast (bt : ByteTree) (typesArr : Array WasmFuncType) (func
       let entryOk :=
         match symExecAirTree optMod fL cutsL [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term,
               symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp loopTgt? dep [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] with
-        | some tL, some tW => symTreeEq tL tW
+        | some tL, some tW => wasmSymTreeEq fL.params.length tL tW
         | _, _ => false
       let loopOk :=
         match loopTgt? with
@@ -2519,7 +2609,7 @@ def checkWasmFnRefinesFast (bt : ByteTree) (typesArr : Array WasmFuncType) (func
                 varsDistinct bLc.params && varsDistinct lt.spec.liveLocals &&
                 match symExecAirTree optMod fL cutsL [] dep (initSymMap bLc.params) [] 0 bLc.insts bLc.term,
                       symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp (some lt) dep [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls with
-                | some tLc, some tWc => symTreeEq tLc tWc
+                | some tLc, some tWc => wasmSymTreeEq bLc.params.length tLc tWc
                 | _, _ => false
             | none => false
       entryOk && loopOk
@@ -2563,12 +2653,17 @@ def addrSafeForInit (m : TvManifest) (addr : Int) (w : Nat) : Bool :=
 def protectedRuntimeGlobals (g : GlobalRoleMap) : List Nat :=
   [g.gHp, g.gMemlim, g.gShSp, g.gInited, g.gOutLen, g.gGcStress, g.gGcStressCount,
    g.gFp, g.gInEntry, g.gMemlim1, g.gMemlim8] ++
+  (match g.gMemlim2 with | some x => [x] | none => []) ++
+  (match g.gMemlim4 with | some x => [x] | none => []) ++
+  (match g.gMemlim16 with | some x => [x] | none => []) ++
   (match g.gLeafErr with | some le => [le] | none => []) ++ g.gPromoted
 
 /-- EXACT decoded verification of `rt_wasm_sync_memlim` (`[]->[]`, locals `[0x7e]`):
-    ZERO wildcard tails, ZERO arbitrary `global.set` or `i64.const` (kills Panel A C3 & Panel B R5-C1!). -/
+    ZERO wildcard tails, ZERO arbitrary `global.set` or `i64.const` (kills Panel A C3 & Panel B R5-C1!).
+    When `guardPages? = some gp`, requires `syncF` to update that exact non-protected pages-cache global `gp`. -/
 def checkSyncMemlimFn (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (g : GlobalRoleMap) (fidx : Nat) : Bool :=
+    (bodiesArr : Array (Option WasmFuncBody)) (g : GlobalRoleMap) (fidx : Nat)
+    (guardPages? : Option Nat := none) : Bool :=
   let prot := protectedRuntimeGlobals g
   match funcTypesArr[fidx]? >>= (fun ti => typesArr[ti]?), (bodiesArr[fidx]?).join with
   | some ft, some body =>
@@ -2585,11 +2680,17 @@ def checkSyncMemlimFn (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
           gm1 == g.gMemlim && gm2 == g.gMemlim && gm3 == g.gMemlim &&
           gm4 == g.gMemlim && gm5 == g.gMemlim && gm6 == g.gMemlim && gm7 == g.gMemlim &&
           gl1 == g.gMemlim1 && gl8 == g.gMemlim8 &&
-          !prot.contains gl2 && !prot.contains gl4 && !prot.contains gl16 &&
-          (tail == [.endOp, .endOp] ||
-           match tail with
-           | [.memSize, .globalSet gpg, .endOp, .endOp] => !prot.contains gpg
-           | _ => false)
+          (match g.gMemlim2 with | some m2 => gl2 == m2 | none => !prot.contains gl2) &&
+          (match g.gMemlim4 with | some m4 => gl4 == m4 | none => !prot.contains gl4) &&
+          (match g.gMemlim16 with | some m16 => gl16 == m16 | none => !prot.contains gl16) &&
+          gl2 != gl4 && gl2 != gl16 && gl4 != gl16 &&
+          match guardPages?, tail with
+          | none, [.endOp, .endOp] => true
+          | none, [.memSize, .globalSet gpg, .endOp, .endOp] =>
+              !prot.contains gpg && gpg != gl2 && gpg != gl4 && gpg != gl16
+          | some gp, [.memSize, .globalSet gpg, .endOp, .endOp] =>
+              gpg == gp && !prot.contains gpg && gpg != gl2 && gpg != gl4 && gpg != gl16
+          | _, _ => false
       | _ => false
   | _, _ => false
 
@@ -2811,41 +2912,43 @@ def listLenLe {α : Type} : List α → Nat → Bool
   | _ :: _, 0 => false
   | _ :: rest, k + 1 => listLenLe rest k
 
-/-- Pre-verify every unique `__wasm_rt_init` candidate referenced by `m.certifiedExports` ONCE per module:
-    builds `immIvsArr`/`sortedImmArr` ONCE, deduplicates callees via `seen0` BEFORE inspecting `bodiesArr[f]`,
-    and uses bounded `listLenLe fb.insts 35` so large shared helpers are NEVER length-walked or revisited per export!
-    (Kills Panel B R9-M1 & Panel C R9-M4 / R10-M3!) -/
-def collectVerifiedInitFns (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) : NatMap Unit :=
-  let immIvsArr := buildMergedImmIvsArr m.transcript
-  let sortedImmArr := buildMergedImmRangesArr m.immutableRanges
-  let (_, cand0) :=
-    m.certifiedExports.foldl (fun (acc : NatMap Unit × List Nat) ce =>
-      match (bodiesArr[ce.2.1]?).join with
-      | none => acc
-      | some b =>
-          (collectCallIdxs b.insts).foldl (fun (st : NatMap Unit × List Nat) f =>
-            let (seen0, xs0) := st
-            match seen0.find? f with
-            | some _ => (seen0, xs0)
-            | none =>
-                let seen1 := seen0.insert f ()
-                let xs1 := f :: xs0
-                match (bodiesArr[f]?).join with
-                | some fb =>
-                    if listLenLe fb.insts 35 then (seen1, collectCallIdxs fb.insts ++ xs1)
-                    else (seen1, xs1)
-                | none => (seen1, xs1)) acc) (.empty, [])
-  let (_, okM) := cand0.foldl (fun (acc : NatMap Unit × NatMap Unit) f =>
+/-- Collect every unique direct/2-hop callee candidate referenced by `m.certifiedExports` ONCE per module,
+    using bounded `listLenLe fb.insts 35` so large shared helpers are NEVER length-walked or revisited per export! -/
+def collectExportCalleeCands (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) : List Nat :=
+  (m.certifiedExports.foldl (fun (acc : NatMap Unit × List Nat) ce =>
+    match (bodiesArr[ce.2.1]?).join with
+    | none => acc
+    | some b =>
+        (collectCallIdxs b.insts).foldl (fun (st : NatMap Unit × List Nat) f =>
+          let (seen0, xs0) := st
+          match seen0.find? f with
+          | some _ => (seen0, xs0)
+          | none =>
+              let seen1 := seen0.insert f ()
+              let xs1 := f :: xs0
+              match (bodiesArr[f]?).join with
+              | some fb =>
+                  if listLenLe fb.insts 35 then (seen1, collectCallIdxs fb.insts ++ xs1)
+                  else (seen1, xs1)
+              | none => (seen1, xs1)) acc) (.empty, [])).2
+
+/-- Deduplicated single-pass verification of a helper predicate `p` over `cand0` (each unique callee verified ONCE!). -/
+def collectVerifiedFnsBy (cand0 : List Nat) (p : Nat → Bool) : NatMap Unit :=
+  (cand0.foldl (fun (acc : NatMap Unit × NatMap Unit) f =>
     let (seen, ok) := acc
     match seen.find? f with
     | some _ => (seen, ok)
     | none =>
-        let ok' :=
-          if checkInitFnWith typesArr funcTypesArr bodiesArr m.wasmLayout immIvsArr sortedImmArr g f
-          then ok.insert f () else ok
-        (seen.insert f (), ok')) (.empty, .empty)
-  okM
+        let ok' := if p f then ok.insert f () else ok
+        (seen.insert f (), ok')) (.empty, .empty)).2
+
+/-- Pre-verify every unique `__wasm_rt_init` candidate referenced by `m.certifiedExports` ONCE per module. -/
+def collectVerifiedInitFns (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) : NatMap Unit :=
+  let immIvsArr := buildMergedImmIvsArr m.transcript
+  let sortedImmArr := buildMergedImmRangesArr m.immutableRanges
+  collectVerifiedFnsBy (collectExportCalleeCands bodiesArr m)
+    (checkInitFnWith typesArr funcTypesArr bodiesArr m.wasmLayout immIvsArr sortedImmArr g)
 
 /-- Strip optional c-str scratch save (`74176`) strictly matching `tcSize > 4096` vs compact-TC `tcSize == 4096` (Panel A R8-L2!). -/
 def stripCstrSave? (m : TvManifest) (arity s0 s1 : Nat) (ins : List WasmInst) : Option (Option Nat × List WasmInst) :=
@@ -2861,9 +2964,10 @@ def stripCstrSave? (m : TvManifest) (arity s0 s1 : Nat) (ins : List WasmInst) : 
   else none
 
 /-- Match exact Alien wrapper prefix (`sync_memlim; if gInEntry reset; gInEntry=1; save shSp/fp[/cstrTop]`),
-    verifying BOTH `syncF` and `resetF`, AND requiring non-parameter pairwise-distinct save slots! -/
-def stripWrapperPrefix? (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (arity : Nat) :
+    verifying `syncF` and checking cached `isResetOk resetF`, AND requiring non-parameter pairwise-distinct save slots! -/
+def stripWrapperPrefixWith? (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap)
+    (isResetOk : Nat → Bool) (arity : Nat) :
     List WasmInst → Option (Nat × Nat × Option Nat × List WasmInst)
   | .call syncF :: .globalGet gi1 :: .ifOp (-64) :: .call resetF :: .endOp ::
     .i32Const 1 :: .globalSet gi2 ::
@@ -2871,34 +2975,44 @@ def stripWrapperPrefix? (typesArr : Array WasmFuncType) (funcTypesArr : Array Na
       if gi1 == g.gInEntry && gi2 == g.gInEntry && gss == g.gShSp && gfp == g.gFp &&
          s0 ≥ arity && s1 ≥ arity && s0 != s1 &&
          checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF &&
-         checkResetStateFn typesArr funcTypesArr bodiesArr m g resetF then
+         isResetOk resetF then
         match stripCstrSave? m arity s0 s1 afterFp with
         | some (s2?, rest) => some (s0, s1, s2?, rest)
         | none => none
       else none
   | _ => none
 
-/-- Match exact Alien wrapper restore epilogue (`restoreState; gInEntry=0; end`), verifying `restoreF`! -/
-def checkWrapperEpilogue (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool
+def stripWrapperPrefix? (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (arity : Nat) :
+    List WasmInst → Option (Nat × Nat × Option Nat × List WasmInst) :=
+  stripWrapperPrefixWith? typesArr funcTypesArr bodiesArr m g (checkResetStateFn typesArr funcTypesArr bodiesArr m g) arity
+
+/-- Match exact Alien wrapper restore epilogue (`restoreState; gInEntry=0; end`), using cached `isRestoreOk`! -/
+def checkWrapperEpilogueWith (g : GlobalRoleMap) (isRestoreOk : Nat → Bool) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool
   | [.localGet a0, .localGet a1, .localGet _, .localGet _, .localGet a2, .localGet _,
      .call restoreF, .i32Const 0, .globalSet gi, .endOp] =>
       a0 == s0 && a1 == s1 && (match s2? with | some s2 => a2 == s2 | none => true) && gi == g.gInEntry &&
-      checkRestoreStateFn typesArr funcTypesArr bodiesArr m g restoreF
+      isRestoreOk restoreF
   | _ => false
 
-/-- Match exact Alien wrapper `catch_all` + restore epilogue, verifying `restoreF` ONCE when identical! -/
-def checkWrapperCatchAllEnd (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool
+def checkWrapperEpilogue (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool :=
+  checkWrapperEpilogueWith g (checkRestoreStateFn typesArr funcTypesArr bodiesArr m g) s0 s1 s2?
+
+/-- Match exact Alien wrapper `catch_all` + restore epilogue, using cached `isRestoreOk`! -/
+def checkWrapperCatchAllEndWith (g : GlobalRoleMap) (isRestoreOk : Nat → Bool) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool
   | .catchAll :: .localGet a0 :: .localGet a1 :: .localGet _ :: .localGet _ :: .localGet a2 :: .localGet _ ::
     .call restoreF :: .i32Const 0 :: .globalSet gi1 :: .rethrowOp 0 :: .endOp ::
     [.localGet b0, .localGet b1, .localGet _, .localGet _, .localGet b2, .localGet _,
      .call restoreF2, .i32Const 0, .globalSet gi2, .endOp] =>
       a0 == s0 && a1 == s1 && (match s2? with | some s2 => a2 == s2 | none => true) && gi1 == g.gInEntry &&
       b0 == s0 && b1 == s1 && (match s2? with | some s2 => b2 == s2 | none => true) && gi2 == g.gInEntry &&
-      checkRestoreStateFn typesArr funcTypesArr bodiesArr m g restoreF &&
-      (restoreF2 == restoreF || checkRestoreStateFn typesArr funcTypesArr bodiesArr m g restoreF2)
+      isRestoreOk restoreF && (restoreF2 == restoreF || isRestoreOk restoreF2)
   | _ => false
+
+def checkWrapperCatchAllEnd (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) (s0 s1 : Nat) (s2? : Option Nat) : List WasmInst → Bool :=
+  checkWrapperCatchAllEndWith g (checkRestoreStateFn typesArr funcTypesArr bodiesArr m g) s0 s1 s2?
 
 /-- Match exact sequential `export-c` argument boxing (`k = 0..arity-1`), verifying each distinct `boxF` ONCE! -/
 def checkExportCArgBoxLoop (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
@@ -2920,7 +3034,7 @@ def checkExportCArgLoadLoop (baseLoc : Nat) : Nat → Nat → List WasmInst → 
 
 def checkExportCBodyWith (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (w2a : NatMap String) (userIdx arity s0 s1 : Nat) (s2? : Option Nat) (isEh : Bool) (ins : List WasmInst) : Bool :=
+    (isInitOk isRestoreOk : Nat → Bool) (w2a : NatMap String) (userIdx arity s0 s1 : Nat) (s2? : Option Nat) (isEh : Bool) (ins : List WasmInst) : Bool :=
   let noOtherUser (xs : List WasmInst) : Bool :=
     xs.all (fun i => match i with | .call f | .returnCall f => f == userIdx || (w2a.find? f).isNone | _ => true)
   let checkTail (rest : List WasmInst) : Bool :=
@@ -2930,17 +3044,17 @@ def checkExportCBodyWith (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTy
         checkFfiUnboxFn bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout unboxF &&
         if isEh then
           match afterCall with
-          | .catchOp 0 :: .i64Const 0 :: ca => checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
-          | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
+          | .catchOp 0 :: .i64Const 0 :: ca => checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
+          | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
           | _ => false
-        else checkWrapperEpilogue typesArr funcTypesArr bodiesArr m g s0 s1 s2? afterCall
+        else checkWrapperEpilogueWith g isRestoreOk s0 s1 s2? afterCall
     | .call u :: .i64Const 3 :: .arithOp 0x87 :: .arithOp 0xa7 :: afterCall =>
         u == userIdx &&
         if isEh then
           match afterCall with
-          | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
+          | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
           | _ => false
-        else checkWrapperEpilogue typesArr funcTypesArr bodiesArr m g s0 s1 s2? afterCall
+        else checkWrapperEpilogueWith g isRestoreOk s0 s1 s2? afterCall
     | _ => false
   noOtherUser ins &&
   match ins with
@@ -3007,7 +3121,18 @@ def checkExportCInlineBoxLoop (bt : ByteTree) (typesArr : Array WasmFuncType) (f
       else none
   | _, _ + 1, _ => none
 
-/-- Match exact `-O2 --lib` inline call + exact `>> 3` fixnum unboxing, verifying `unboxF` ONCE AND `tl1` disjoint from `savedLocs`! -/
+/-- EXACT decoded verification of `--wasm-compact` outlined tag-mask helper (`[i64]->[i32]`, locals `[]`):
+    returns `i32.wrap_i64(arg0) & 7`. -/
+def checkTag7HelperFn (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (fidx : Nat) : Bool :=
+  match funcTypesArr[fidx]? >>= (fun ti => typesArr[ti]?), (bodiesArr[fidx]?).join with
+  | some ft, some body =>
+      ft.params == [0x7e] && ft.rets == [0x7f] && body.localTypes == [] &&
+      body.insts == [.localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .endOp]
+  | _, _ => false
+
+/-- Match exact `-O2 --lib` inline call + exact `>> 3` fixnum unboxing (both inline tag mask and `--wasm-compact`
+    outlined `checkTag7HelperFn`), verifying `unboxF` ONCE AND `tl1` disjoint from `savedLocs`! -/
 def stripExportCInlineCallUnbox? (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (g : GlobalRoleMap) (lay : WasmLayoutBounds)
     (w2a : NatMap String) (userIdx : Nat) (savedLocs : List Nat) (seenUnbox : Option Nat) : List WasmInst → Option (Option Nat × List WasmInst)
@@ -3015,6 +3140,15 @@ def stripExportCInlineCallUnbox? (bt : ByteTree) (typesArr : Array WasmFuncType)
     .localGet tl2 :: .call unboxF :: .elseOp ::
     .localGet tl3 :: .i64Const 3 :: .arithOp 0x87 :: .endOp :: rest =>
       if u == userIdx && tl1 == tl2 && tl1 == tl3 && !savedLocs.contains tl1 && (w2a.find? unboxF).isNone &&
+         (seenUnbox == some unboxF || checkFfiUnboxFn bt typesArr funcTypesArr bodiesArr segs g lay unboxF) then
+        some (some unboxF, rest)
+      else none
+  | .call u :: .localTee tl1 :: .call tag7F :: .ifOp (-2) ::
+    .localGet tl2 :: .call unboxF :: .elseOp ::
+    .localGet tl3 :: .i64Const 3 :: .arithOp 0x87 :: .endOp :: rest =>
+      if u == userIdx && tl1 == tl2 && tl1 == tl3 && !savedLocs.contains tl1 &&
+         (w2a.find? tag7F).isNone && (w2a.find? unboxF).isNone &&
+         checkTag7HelperFn typesArr funcTypesArr bodiesArr tag7F &&
          (seenUnbox == some unboxF || checkFfiUnboxFn bt typesArr funcTypesArr bodiesArr segs g lay unboxF) then
         some (some unboxF, rest)
       else none
@@ -3076,15 +3210,21 @@ def stripExpInitGateWith? (typesArr : Array WasmFuncType) (funcTypesArr : Array 
       then some restSlow else none
   | _ => none
 
-/-- Match exact `-O2 --lib` slow-path-only EH `export-c` wrapper (with optional `--wasm-compact` TC & outlined init). -/
+/-- Strip exact `sync_memlim` wrapper prefix (guarded `memSize != gp` returning `some gp` OR unconditional `--wasm-compact` `call syncF`). -/
+def stripSyncMemlimPrefix? : List WasmInst → Option (Option Nat × Nat × List WasmInst)
+  | .memSize :: .globalGet gp :: .arithOp 0x47 :: .ifOp (-64) :: .call syncF :: .endOp :: rest => some (some gp, syncF, rest)
+  | .call syncF :: rest => some (none, syncF, rest)
+  | _ => none
+
+/-- Match exact `-O1`/`-O2 --lib` slow-path-only EH `export-c` wrapper (with optional `--wasm-compact` TC, unconditional `syncF`, & outlined init). -/
 def checkExportCO2SlowOnlyWith (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (w2a : NatMap String) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
-  match ins with
-  | .memSize :: .globalGet _ :: .arithOp 0x47 :: .ifOp (-64) :: .call syncF :: .endOp ::
-    .globalGet gi1 :: .ifOp (-64) :: .call rstF :: .endOp ::
-    .i32Const 1 :: .globalSet gi2 ::
-    .globalGet gss :: .localSet s0 :: .globalGet gfp :: .localSet s1 :: afterFp =>
+    (isInitOk isResetOk isRestoreOk : Nat → Bool) (w2a : NatMap String) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
+  match stripSyncMemlimPrefix? ins with
+  | some (gp?, syncF,
+      .globalGet gi1 :: .ifOp (-64) :: .call rstF :: .endOp ::
+      .i32Const 1 :: .globalSet gi2 ::
+      .globalGet gss :: .localSet s0 :: .globalGet gfp :: .localSet s1 :: afterFp) =>
       gi1 == g.gInEntry && gi2 == g.gInEntry && gss == g.gShSp && gfp == g.gFp &&
       s0 ≥ arity && s1 ≥ arity && s0 != s1 &&
       match stripCstrSave? m arity s0 s1 afterFp with
@@ -3092,12 +3232,12 @@ def checkExportCO2SlowOnlyWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
           match stripExpInitGateWith? typesArr funcTypesArr bodiesArr m g isInitOk afterSave with
           | some restSlow =>
               let savedLocs := match s2? with | some s2 => [s0, s1, s2] | none => [s0, s1]
-              checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF &&
-              checkResetStateFn typesArr funcTypesArr bodiesArr m g rstF &&
+              checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF gp? &&
+              isResetOk rstF &&
               match checkExportCInlineBoxLoop bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout w2a arity savedLocs none 0 arity restSlow with
               | some (_, afterBox) =>
                 match stripExportCInlineCallUnbox? bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout w2a userIdx savedLocs none afterBox with
-                | some (_, .catchOp 0 :: .i64Const 0 :: ca) => checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
+                | some (_, .catchOp 0 :: .i64Const 0 :: ca) => checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
                 | _ => false
               | none => false
           | none => false
@@ -3108,7 +3248,7 @@ def checkExportCO2SlowOnlyWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
     verifying ALL helper callees ONCE each, non-parameter distinct save/temp locals, AND exact `scratch+24`! -/
 def checkExportCO2FastSlowWith (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (w2a : NatMap String) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
+    (isInitOk isResetOk isRestoreOk : Nat → Bool) (w2a : NatMap String) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
   match ins with
   | .memSize :: .globalGet gp1 :: .arithOp 0x47 :: .globalGet gi1 :: .arithOp 0x72 ::
     .globalGet gin1 :: .i32Const 2 :: .arithOp 0x73 :: .arithOp 0x72 :: .arithOp 0x45 ::
@@ -3131,14 +3271,14 @@ def checkExportCO2FastSlowWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
                 match stripExpInitGateWith? typesArr funcTypesArr bodiesArr m g isInitOk afterSave with
                 | some restSlow =>
                     let savedLocs := match s2? with | some s2 => [s0, s1, s2] | none => [s0, s1]
-                    checkResetStateFn typesArr funcTypesArr bodiesArr m g rst1 &&
-                    (rst2 == rst1 || checkResetStateFn typesArr funcTypesArr bodiesArr m g rst2) &&
-                    (rst3 == rst1 || checkResetStateFn typesArr funcTypesArr bodiesArr m g rst3) &&
-                    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF &&
+                    isResetOk rst1 &&
+                    (rst2 == rst1 || isResetOk rst2) &&
+                    (rst3 == rst1 || isResetOk rst3) &&
+                    checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF (some gp1) &&
                     match checkExportCInlineBoxLoop bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout w2a arity savedLocs seenBox 0 arity restSlow with
                     | some (_, afterSlowBox) =>
                       match stripExportCInlineCallUnbox? bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout w2a userIdx savedLocs seenUnbox afterSlowBox with
-                      | some (_, .catchOp 0 :: .i64Const 0 :: ca) => checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
+                      | some (_, .catchOp 0 :: .i64Const 0 :: ca) => checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
                       | _ => false
                     | none => false
                 | none => false
@@ -3150,7 +3290,7 @@ def checkExportCO2FastSlowWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
 /-- EXACT decoded verification of `rt_wasm_leaf_cold` (`[i32]->[]`, locals `[]`), used by `--wasm-no-eh --lib`! -/
 def checkLeafColdFnWith (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (fidx : Nat) : Bool :=
+    (isInitOk isResetOk : Nat → Bool) (fidx : Nat) : Bool :=
   match g.gLeafErr, funcTypesArr[fidx]? >>= (fun ti => typesArr[ti]?), (bodiesArr[fidx]?).join with
   | some gle, some ft, some body =>
       ft.params == [0x7f] && ft.rets == [] && body.localTypes == [] &&
@@ -3168,7 +3308,7 @@ def checkLeafColdFnWith (typesArr : Array WasmFuncType) (funcTypesArr : Array Na
           gin1 == g.gInited && gin2 == g.gInited && gle1 == gle && gle2 == gle &&
           leA == Int.ofNat m.wasmLayout.lasterr &&
           clrA == Int.ofNat (m.wasmLayout.scratch + 24) &&
-          checkResetStateFn typesArr funcTypesArr bodiesArr m g rstF &&
+          isResetOk rstF &&
           isInitOk initF
       | _ => false
   | _, _, _ => false
@@ -3186,7 +3326,7 @@ def checkExportCNoEhBoxLoop (gle : Nat) : Nat → Nat → List WasmInst → Opti
 /-- Match exact `--wasm-no-eh --lib` Route 2 outlined-leaf `export-c` wrapper (`rt_wasm_leaf_cold` + `sync_memlim` + call `userIdx`). -/
 def checkExportCNoEhLeafWith (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
+    (isInitOk isResetOk : Nat → Bool) (userIdx arity : Nat) (ins : List WasmInst) : Bool :=
   match g.gLeafErr with
   | none => false
   | some gle =>
@@ -3205,8 +3345,8 @@ def checkExportCNoEhLeafWith (typesArr : Array WasmFuncType) (funcTypesArr : Arr
           gin1 == g.gInited && gin2 == g.gInited &&
           gi1 == g.gInEntry && gi2 == g.gInEntry && gi3 == g.gInEntry &&
           gle1 == gle && gle2 == gle && gp1 == gp2 &&
-          checkLeafColdFnWith typesArr funcTypesArr bodiesArr m g isInitOk lcF &&
-          checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF &&
+          checkLeafColdFnWith typesArr funcTypesArr bodiesArr m g isInitOk isResetOk lcF &&
+          checkSyncMemlimFn typesArr funcTypesArr bodiesArr g syncF (some gp1) &&
           match checkExportCNoEhBoxLoop gle 0 arity restArgs with
           | some [.call u, .i64Const 3, .arithOp 0x87, .i32Const 0, .globalSet gi4, .endOp] =>
               u == userIdx && gi4 == g.gInEntry
@@ -3358,15 +3498,16 @@ def checkWasmInlinedLeafExport (typesArr : Array WasmFuncType) (funcTypesArr : A
           match symExecAirTree optMod fL [] [] 32 (initSymMap fL.params) low3Facts 0 bL0.insts bL0.term,
                 symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp none 32 []
                   locSym0 0 low3Facts 0 innerInsts [] with
-          | some tL, some tW => symTreeEq tL tW
+          | some tL, some tW => wasmSymTreeEq fL.params.length tL tW
           | _, _ => false
       | none => false
   | _, _, _ => false
 
-/-- Parameterized export wrapper verifier taking `isInitOk : Nat → Bool` so `checkWasmMod` validates `__wasm_rt_init` ONCE! -/
+/-- Parameterized export wrapper verifier taking cached `(isInitOk, isResetOk, isRestoreOk)` so `checkWasmMod`
+    validates shared `__wasm_rt_init`, `rt_wasm_reset_state`, and `rt_wasm_restore_state` bodies ONCE each! -/
 def checkWasmExportWrapperWith (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (isInitOk : Nat → Bool) (userMap : TvStrMap Nat) (w2a : NatMap String) (ce : String × Nat × String) : Bool :=
+    (isInitOk isResetOk isRestoreOk : Nat → Bool) (userMap : TvStrMap Nat) (w2a : NatMap String) (ce : String × Nat × String) : Bool :=
   match userMap.find? ce.2.2 with
   | none => false
   | some userIdx =>
@@ -3374,10 +3515,10 @@ def checkWasmExportWrapperWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
       match funcTypesArr[userIdx]? >>= (fun ti => typesArr[ti]?), (bodiesArr[ce.2.1]?).join with
       | some uft, some body =>
           let arity := uft.params.length
-          if checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk w2a userIdx arity body.insts ||
-             checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk w2a userIdx arity body.insts ||
-             checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g isInitOk userIdx arity body.insts then true
-          else match stripWrapperPrefix? typesArr funcTypesArr bodiesArr m g arity body.insts with
+          if checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk isResetOk isRestoreOk w2a userIdx arity body.insts ||
+             checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk isResetOk isRestoreOk w2a userIdx arity body.insts ||
+             checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g isInitOk isResetOk userIdx arity body.insts then true
+          else match stripWrapperPrefixWith? typesArr funcTypesArr bodiesArr m g isResetOk arity body.insts with
           | some (s0, s1, s2?, rest) =>
               let distinctTmp (tmp : Nat) : Bool :=
                 allDistinctNats (match s2? with | some s2 => [s0, s1, s2, tmp] | none => [s0, s1, tmp])
@@ -3392,7 +3533,7 @@ def checkWasmExportWrapperWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
                     (w2a.find? initF).isNone &&
                     isInitOk initF &&
                     ecAddr == Int.ofNat (m.wasmLayout.scratch + 8) &&
-                    checkWrapperCatchAllEnd typesArr funcTypesArr bodiesArr m g s0 s1 s2? ca
+                    checkWrapperCatchAllEndWith g isRestoreOk s0 s1 s2? ca
                 | _ => false
               let isMainNoEh :=
                 match rest with
@@ -3403,13 +3544,13 @@ def checkWasmExportWrapperWith (bt : ByteTree) (typesArr : Array WasmFuncType) (
                     arity == 0 && u == userIdx && tmp == tmp2 && distinctTmp tmp &&
                     (w2a.find? initF).isNone &&
                     isInitOk initF &&
-                    checkWrapperEpilogue typesArr funcTypesArr bodiesArr m g s0 s1 s2? ep
+                    checkWrapperEpilogueWith g isRestoreOk s0 s1 s2? ep
                 | _ => false
               let isExpCEh :=
                 match rest with
-                | .tryOp _ :: inner => checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk w2a userIdx arity s0 s1 s2? true inner
+                | .tryOp _ :: inner => checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk isRestoreOk w2a userIdx arity s0 s1 s2? true inner
                 | _ => false
-              let isExpCNoEh := checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk w2a userIdx arity s0 s1 s2? false rest
+              let isExpCNoEh := checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g isInitOk isRestoreOk w2a userIdx arity s0 s1 s2? false rest
               isMainEh || isMainNoEh || isExpCEh || isExpCNoEh
           | none => false
       | _, _ => false
@@ -3420,7 +3561,9 @@ def checkWasmExportWrapper (bt : ByteTree) (typesArr : Array WasmFuncType) (func
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
     (userMap : TvStrMap Nat) (w2a : NatMap String) (ce : String × Nat × String) : Bool :=
   checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr segs m g
-    (checkInitFn typesArr funcTypesArr bodiesArr m g) userMap w2a ce
+    (checkInitFn typesArr funcTypesArr bodiesArr m g)
+    (checkResetStateFn typesArr funcTypesArr bodiesArr m g)
+    (checkRestoreStateFn typesArr funcTypesArr bodiesArr m g) userMap w2a ce
 
 /-- Fixed allowlist of Alien runtime Section 7 function exports; in whole-module mode (`!m.isPartial`), EVERY other
     function export MUST be in `m.certifiedExports`; in partial mode (`m.isPartial`, `--verify-compile-fn`),
@@ -3551,8 +3694,15 @@ def checkWasmMod (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
       let stubMap := buildStubMap m.stubRoles.reverse
       let witMap := TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))
       let expMap := TvStrMap.ofList (idx.exports.map (fun e => (e.name, e)))
-      let verifiedInits := collectVerifiedInitFns typesArr funcTypesArr bodiesArr m g
+      let cand0 := collectExportCalleeCands bodiesArr m
+      let verifiedInits := collectVerifiedFnsBy cand0
+        (checkInitFnWith typesArr funcTypesArr bodiesArr m.wasmLayout
+          (buildMergedImmIvsArr m.transcript) (buildMergedImmRangesArr m.immutableRanges) g)
+      let verifiedResets := collectVerifiedFnsBy cand0 (checkResetStateFn typesArr funcTypesArr bodiesArr m g)
+      let verifiedRestores := collectVerifiedFnsBy cand0 (checkRestoreStateFn typesArr funcTypesArr bodiesArr m g)
       let isInitOk := fun f => (verifiedInits.find? f).isSome
+      let isResetOk := fun f => (verifiedResets.find? f).isSome
+      let isRestoreOk := fun f => (verifiedRestores.find? f).isSome
       checkWasmLayoutDisjoint m.wasmLayout &&
       checkWasmExportSchema idx m &&
       checkAllUserExportsCertified idx m &&
@@ -3582,7 +3732,7 @@ def checkWasmMod (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
         | some ex =>
             ex.kind == 0 && ex.idx == ce.2.1 &&
             match userMap.find? ce.2.2 with
-            | some _ => checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr idx.datas m g isInitOk userMap w2a ce
+            | some _ => checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr idx.datas m g isInitOk isResetOk isRestoreOk userMap w2a ce
             | none =>
                 match fnMap.find? ce.2.2 with
                 | some fL =>
@@ -3764,11 +3914,19 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                                       · exact h
                                       · exact ih ctls _ o fuel' hle h
                                 | none =>
-                                    cases hw : wasmOpToPureBin? op <;> cases hs : st.stack <;> simp only [h1, h2, hw, hs] at h ⊢
-                                    all_goals try exact h
-                                    rename_i s1; cases s1 <;> simp only at h ⊢
-                                    · exact h
-                                    · exact ih ctls _ o fuel' hle h
+                                    cases hw : wasmOpToPureBin? op with
+                                    | some bop =>
+                                        cases hs : st.stack <;> simp only [h1, h2, hw, hs] at h ⊢
+                                        · exact h
+                                        · rename_i s1; cases s1 <;> simp only at h ⊢
+                                          · exact h
+                                          · exact ih ctls _ o fuel' hle h
+                                    | none =>
+                                        cases hs : st.stack <;> simp only [h1, h2, hw, hs] at h ⊢
+                                        · exact h
+                                        · cases hpu : wasmOpToPureUn? op <;> simp only [hpu] at h ⊢
+                                          · exact h
+                                          · exact ih ctls _ o fuel' hle h
             | block btv =>
                 cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
                 have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
@@ -4540,7 +4698,21 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                           exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; simp only [hne7f, hne81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, Bool.false_eq_true, ite_false, hst]; exact h7 ctls fuel⟩
                       | none =>
                           cases hpb : wasmOpToPureBin? op with
-                          | none => simp [hcmp, hbin, hpb] at h
+                          | none =>
+                              cases stk with | nil => simp [hcmp, hbin, hpb] at h | cons ea er =>
+                              cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
+                              rw [hst] at hStk; simp only [hcmp, hbin, hpb] at h
+                              cases hpu : wasmOpToPureUn? op with
+                              | none => simp [hpu] at h
+                              | some uop =>
+                                  simp only [hpu] at h
+                                  have hne7f : (op == 0x7f) = false := by cases hop : (op == 0x7f) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpu
+                                  have hne81 : (op == 0x81) = false := by cases hop : (op == 0x81) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpu
+                                  have hres := evalSym_normUn slots effEnv uop ea va hStk.1
+                                  have hSfr' : StkFresh nextEff (normUn uop ea :: er) := by
+                                    intro x hx; cases hx with | head => exact normUn_fresh nextEff uop ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
+                                  obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih (normUn uop ea :: er) stk' locs locs' w0 w' { st with stack := evalPureUn uop va :: vr } ⟨hres, hStk.2⟩ hLoc hSfr' hLfr h
+                                  exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; simp only [hne7f, hne81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, hpb, hpu, Bool.false_eq_true, ite_false, hst]; exact h7 ctls fuel⟩
                           | some bop =>
                               have hne7f : (op == 0x7f) = false := by cases hop : (op == 0x7f) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpb
                               have hne81 : (op == 0x81) = false := by cases hop : (op == 0x81) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpb
@@ -5015,7 +5187,22 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                           exact ⟨rv, ls', h1, h2, h3, fun ctls fuel => by rw [evalWasmInsts]; simp only [hne7f, hne81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, Bool.false_eq_true, ite_false, hst]; exact h4 ctls fuel⟩
                       | none =>
                           cases hpb : wasmOpToPureBin? op with
-                          | none => simp [hcmp, hbin, hpb] at h
+                          | none =>
+                              cases stk with | nil => simp [hcmp, hbin, hpb] at h | cons ea er =>
+                              cases curV with | nil => exact False.elim hStk | cons va vr =>
+                              simp only [hcmp, hbin, hpb] at h
+                              cases hpu : wasmOpToPureUn? op with
+                              | none => simp [hpu] at h
+                              | some uop =>
+                                  simp only [hpu] at h
+                                  have hne7f : (op == 0x7f) = false := by cases hop : (op == 0x7f) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpu
+                                  have hne81 : (op == 0x81) = false := by cases hop : (op == 0x81) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpu
+                                  have hres := evalSym_normUn slots effEnv uop ea va hStk.1
+                                  have hSfr' : StkFresh nextEff (normUn uop ea :: er) := by
+                                    intro x hx; cases hx with | head => exact normUn_fresh nextEff uop ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
+                                  obtain ⟨rv, ls', h1, h2, h3, h4⟩ := ih nextEff effEnv (normUn uop ea :: er) locs arm (evalPureUn uop va :: vr)
+                                    { st with stack := evalPureUn uop va :: (vr ++ outerV) } rfl ⟨hres, hStk.2⟩ hLoc hSfr' hLfr hFacts hFfr h
+                                  exact ⟨rv, ls', h1, h2, h3, fun ctls fuel => by rw [evalWasmInsts]; simp only [hne7f, hne81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, hpb, hpu, Bool.false_eq_true, ite_false, hst]; exact h4 ctls fuel⟩
                           | some bop =>
                               have hne7f : (op == 0x7f) = false := by cases hop : (op == 0x7f) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpb
                               have hne81 : (op == 0x81) = false := by cases hop : (op == 0x81) with | false => rfl | true => have := beq_iff_eq.mp hop; subst this; cases hpb
@@ -5722,7 +5909,21 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                          fun o f2 hOC hOK hEv => by obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv; exact ⟨f1, by simpa [evalWasmInsts, hop7f, hop81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, hst] using hf1⟩⟩
                               | none =>
                                   cases hpb : wasmOpToPureBin? op with
-                                  | none => simp [hcmp, hbin, hpb] at hSym
+                                  | none =>
+                                      cases stk with | nil => simp [hcmp, hbin, hpb] at hSym | cons ea er =>
+                                      cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
+                                      rw [hst] at hStk; simp only [hcmp, hbin, hpb] at hSym
+                                      cases hpu : wasmOpToPureUn? op with
+                                      | none => simp [hpu] at hSym
+                                      | some uop =>
+                                          simp only [hpu] at hSym
+                                          have hres := evalSym_normUn slots effEnv uop ea va hStk.1
+                                          have hSfr' : StkFresh nextEff (normUn uop ea :: er) := by
+                                            intro x hx; cases hx with | head => exact normUn_fresh nextEff uop ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
+                                          obtain ⟨hF, hB⟩ := ih (normUn uop ea :: er) locs shSpDelta facts nextEff sctls tree slots effEnv rctls
+                                            { st with stack := evalPureUn uop va :: vr } ⟨hres, hStk.2⟩ hLoc hShSp hCtl hSfr' hLfr hFacts hFfr hSym onCall onCut hCmono hKmono
+                                          exact ⟨fun o f1 hOC hOK hEv => hF o f1 hOC hOK (by simpa [evalWasmInsts, hop7f, hop81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, hpb, hpu, hst] using hEv),
+                                                 fun o f2 hOC hOK hEv => by obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv; exact ⟨f1, by simpa [evalWasmInsts, hop7f, hop81, hop50, hop45, hopZ32, hopAc, hcmp, hbin, hpb, hpu, hst] using hf1⟩⟩
                                   | some bop =>
                                       cases stk with | nil => simp [hcmp, hbin, hpb] at hSym | cons eb s1 => cases s1 with | nil => simp [hcmp, hbin, hpb] at hSym | cons ea er =>
                                       cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons vb v1 => cases v1 with | nil => rw [hst] at hStk; exact False.elim hStk.2 | cons va vr =>
@@ -6710,6 +6911,411 @@ private noncomputable def airCutOracle (mod : AirMod) (fn : AirFn)
     .done (Classical.choose h)
   else .timeout
 
+private theorem wasmExprDefined_eval (slots effEnv : Nat → Option Int64) (nParams effIdx : Nat)
+    (hs : ∀ i, i < nParams → (slots i).isSome = true)
+    (he : ∀ j, j < effIdx → (effEnv j).isSome = true) :
+    ∀ e, wasmExprDefined nParams effIdx e = true → ∃ v, evalSym slots effEnv e = some v
+  | .const k, _ => ⟨k, rfl⟩
+  | .slot i, h => by
+      have hi : i < nParams := by simpa [wasmExprDefined] using h
+      have hsi := hs i hi
+      cases hsv : slots i with
+      | none => simp [hsv] at hsi
+      | some v => exact ⟨v, by simp [evalSym, hsv]⟩
+  | .eff j, h => by
+      have hj : j < effIdx := by simpa [wasmExprDefined] using h
+      have hej := he j hj
+      cases hev : effEnv j with
+      | none => simp [hev] at hej
+      | some v => exact ⟨v, by simp [evalSym, hev]⟩
+  | .un op a, h => by
+      obtain ⟨va, hva⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he a h
+      exact ⟨evalPureUn op va, by simp [evalSym, hva]⟩
+  | .bin op a b, h => by
+      simp only [wasmExprDefined, Bool.and_eq_true] at h
+      obtain ⟨va, hva⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he a h.1
+      obtain ⟨vb, hvb⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he b h.2
+      exact ⟨evalPureBin op va vb, by simp [evalSym, hva, hvb]⟩
+  | .select c t f, h => by
+      simp only [wasmExprDefined, Bool.and_eq_true] at h
+      obtain ⟨vc, hvc⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he c h.1.1
+      obtain ⟨vt, hvt⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he t h.1.2
+      obtain ⟨vf, hvf⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he f h.2
+      exact ⟨if vc != 0 then vt else vf, by simp [evalSym, hvc, hvt, hvf]⟩
+
+private theorem wasmEffEnv_update_def (effEnv : Nat → Option Int64) (effIdx : Nat) (v : Int64)
+    (he : ∀ j, j < effIdx → (effEnv j).isSome = true) :
+    ∀ j, j < effIdx + 1 → ((fun k => if k == effIdx then some v else effEnv k) j).isSome = true := by
+  intro j hj
+  by_cases hje : j == effIdx
+  · simp [hje]
+  · simp only [hje, Bool.false_eq_true, ↓reduceIte]
+    have hne : j ≠ effIdx := fun h => hje (beq_iff_eq.mpr h)
+    exact he j (by omega)
+
+private theorem evalSym_bin_mk (slots effEnv : Nat → Option Int64) (op : PureBinOp) (a b : SymExpr) (va vb : Int64)
+    (ha : evalSym slots effEnv a = some va) (hb : evalSym slots effEnv b = some vb) :
+    evalSym slots effEnv (.bin op a b) = some (evalPureBin op va vb) := by
+  simp only [evalSym, ha, hb]
+
+private theorem evalSym_normCondPol (slots effEnv : Nat → Option Int64) (c : SymExpr) (vc : Int64)
+    (hc : evalSym slots effEnv c = some vc) :
+    let r := normCondPol c
+    ∃ vc', evalSym slots effEnv r.1 = some vc' ∧
+      (if r.2 then !(vc' != 0) else (vc' != 0)) = (vc != 0) := by
+  have h10 : ((1 : Int64) != 0) = true := by decide
+  have hflip : ∀ (P Q : Prop) [Decidable P] [Decidable Q], (P ↔ ¬Q) →
+      (!((if P then (1 : Int64) else 0) != 0)) = ((if Q then (1 : Int64) else 0) != 0) := by
+    intro P Q _ _ hpq
+    by_cases hq : Q
+    · have hp : ¬P := fun h => hpq.mp h hq
+      simp [hp, hq, h10]
+    · have hp : P := hpq.mpr hq
+      simp [hp, hq, h10]
+  have heq0 : ∀ x : Int64, (!(x != 0)) = (tvEq64 0 x != 0) := fun x => by
+    simp only [tvEq64]; by_cases h : (0 : Int64) == x
+    · have := beq_iff_eq.mp h; subst this; simp [h10]
+    · have hne : x ≠ 0 := fun hx => h (beq_iff_eq.mpr hx.symm)
+      simp [h, bne_iff_ne, hne]
+  have heq0r : ∀ x : Int64, (!(x != 0)) = (tvEq64 x 0 != 0) := fun x => by
+    simp only [tvEq64]; by_cases h : x == (0 : Int64)
+    · have := beq_iff_eq.mp h; subst this; simp [h10]
+    · have hne : x ≠ 0 := fun hx => h (beq_iff_eq.mpr hx)
+      simp [h, bne_iff_ne, hne]
+  have hne0 : ∀ x : Int64, (x != 0) = (tvNe64 0 x != 0) := fun x => by
+    simp only [tvNe64]; cases hx : ((0 : Int64) == x)
+    · have hne : (0 : Int64) ≠ x := fun h => by subst h; simp at hx
+      have hne2 : x ≠ 0 := hne.symm
+      simp [bne, hx, hne2]
+    · have heq : (0 : Int64) = x := beq_iff_eq.mp hx
+      subst heq; simp [bne]
+  have hne0r : ∀ x : Int64, (x != 0) = (tvNe64 x 0 != 0) := fun x => by
+    simp only [tvNe64]; by_cases h : x != (0 : Int64)
+    · simp [h, h10]
+    · simp [h]
+  have hneEq : ∀ x y : Int64, (!(tvEq64 x y != 0)) = (tvNe64 x y != 0) := fun x y => by
+    simp only [tvEq64, tvNe64]; by_cases h : x == y
+    · have hne : (x != y) = false := by simp [bne, h]
+      simp [h, hne, h10]
+    · have hne : (x != y) = true := by simp [bne, h]
+      simp [h, hne, h10]
+  cases c with
+  | bin op a b =>
+      simp only [evalSym] at hc
+      cases ha : evalSym slots effEnv a with
+      | none => simp [ha] at hc
+      | some va =>
+          cases hb : evalSym slots effEnv b with
+          | none => simp [ha, hb] at hc
+          | some vb =>
+              simp only [ha, hb, Option.some.injEq] at hc; subst hc
+              cases op with
+              | eq =>
+                  cases a with
+                  | const z =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      by_cases hz : z == 0
+                      · have hz0 : z = 0 := beq_iff_eq.mp hz; subst hz0
+                        exact ⟨vb, hb, by simp [normCondPol, evalPureBin, heq0 vb]⟩
+                      · exact ⟨evalPureBin .eq z vb, by simp only [normCondPol, hz, Bool.false_eq_true, ↓reduceIte]; exact evalSym_bin_mk _ _ .eq _ _ z vb rfl hb, by simp [normCondPol, hz]⟩
+                  | _ =>
+                      cases b with
+                      | const z =>
+                          simp only [evalSym, Option.some.injEq] at hb; subst hb
+                          by_cases hz : z == 0
+                          · have hz0 : z = 0 := beq_iff_eq.mp hz; subst hz0
+                            exact ⟨va, ha, by simp [normCondPol, evalPureBin, heq0r va]⟩
+                          · exact ⟨evalPureBin .eq va z, by simp only [normCondPol, hz, Bool.false_eq_true, ↓reduceIte]; exact evalSym_bin_mk _ _ .eq _ _ va z ha rfl, by simp [normCondPol, hz]⟩
+                      | _ => exact ⟨evalPureBin .eq va vb, evalSym_bin_mk _ _ .eq _ _ va vb ha hb, by simp [normCondPol]⟩
+              | ne =>
+                  cases a with
+                  | const z =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      by_cases hz : z == 0
+                      · have hz0 : z = 0 := beq_iff_eq.mp hz; subst hz0
+                        exact ⟨vb, hb, by simp [normCondPol, evalPureBin, hne0 vb]⟩
+                      · exact ⟨evalPureBin .eq z vb, by simp only [normCondPol, hz, Bool.false_eq_true, ↓reduceIte]; exact evalSym_bin_mk _ _ .eq _ _ z vb rfl hb, by simp [normCondPol, hz, evalPureBin, hneEq z vb]⟩
+                  | _ =>
+                      cases b with
+                      | const z =>
+                          simp only [evalSym, Option.some.injEq] at hb; subst hb
+                          by_cases hz : z == 0
+                          · have hz0 : z = 0 := beq_iff_eq.mp hz; subst hz0
+                            exact ⟨va, ha, by simp [normCondPol, evalPureBin, hne0r va]⟩
+                          · exact ⟨evalPureBin .eq va z, by simp only [normCondPol, hz, Bool.false_eq_true, ↓reduceIte]; exact evalSym_bin_mk _ _ .eq _ _ va z ha rfl, by simp [normCondPol, hz, evalPureBin, hneEq va z]⟩
+                      | _ => exact ⟨evalPureBin .eq va vb, evalSym_bin_mk _ _ .eq _ _ va vb ha hb, by simp [normCondPol, evalPureBin, hneEq va vb]⟩
+              | gtS =>
+                  refine ⟨evalPureBin .leS va vb, evalSym_bin_mk _ _ .leS _ _ va vb ha hb, ?_⟩
+                  simp only [normCondPol, ↓reduceIte, evalPureBin, tvLeS64, tvGtS64]; exact hflip _ _ (by omega)
+              | geS =>
+                  refine ⟨evalPureBin .ltS va vb, evalSym_bin_mk _ _ .ltS _ _ va vb ha hb, ?_⟩
+                  simp only [normCondPol, ↓reduceIte, evalPureBin, tvLtS64, tvGeS64]; exact hflip _ _ (by omega)
+              | gtU =>
+                  refine ⟨evalPureBin .leU va vb, evalSym_bin_mk _ _ .leU _ _ va vb ha hb, ?_⟩
+                  simp only [normCondPol, ↓reduceIte, evalPureBin, tvLeU64, tvGtU64]; exact hflip _ _ (by simp [UInt64.le_iff_toBitVec_le, UInt64.lt_iff_toBitVec_lt, BitVec.le_def, BitVec.lt_def])
+              | geU =>
+                  refine ⟨evalPureBin .ltU va vb, evalSym_bin_mk _ _ .ltU _ _ va vb ha hb, ?_⟩
+                  simp only [normCondPol, ↓reduceIte, evalPureBin, tvLtU64, tvGeU64]; exact hflip _ _ (by simp [UInt64.le_iff_toBitVec_le, UInt64.lt_iff_toBitVec_lt, BitVec.le_def, BitVec.lt_def])
+              | ltS =>
+                  cases a with
+                  | const k =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      refine ⟨evalPureBin .leS vb k, evalSym_bin_mk _ _ .leS _ _ vb k hb rfl, ?_⟩
+                      simp only [normCondPol, ↓reduceIte, evalPureBin, tvLeS64, tvLtS64]; exact hflip _ _ (by omega)
+                  | _ => exact ⟨evalPureBin .ltS va vb, evalSym_bin_mk _ _ .ltS _ _ va vb ha hb, by simp [normCondPol]⟩
+              | leS =>
+                  cases a with
+                  | const k =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      refine ⟨evalPureBin .ltS vb k, evalSym_bin_mk _ _ .ltS _ _ vb k hb rfl, ?_⟩
+                      simp only [normCondPol, ↓reduceIte, evalPureBin, tvLtS64, tvLeS64]; exact hflip _ _ (by omega)
+                  | _ => exact ⟨evalPureBin .leS va vb, evalSym_bin_mk _ _ .leS _ _ va vb ha hb, by simp [normCondPol]⟩
+              | ltU =>
+                  cases a with
+                  | const k =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      refine ⟨evalPureBin .leU vb k, evalSym_bin_mk _ _ .leU _ _ vb k hb rfl, ?_⟩
+                      simp only [normCondPol, ↓reduceIte, evalPureBin, tvLeU64, tvLtU64]; exact hflip _ _ (by simp [UInt64.le_iff_toBitVec_le, UInt64.lt_iff_toBitVec_lt, BitVec.le_def, BitVec.lt_def])
+                  | _ => exact ⟨evalPureBin .ltU va vb, evalSym_bin_mk _ _ .ltU _ _ va vb ha hb, by simp [normCondPol]⟩
+              | leU =>
+                  cases a with
+                  | const k =>
+                      simp only [evalSym, Option.some.injEq] at ha; subst ha
+                      refine ⟨evalPureBin .ltU vb k, evalSym_bin_mk _ _ .ltU _ _ vb k hb rfl, ?_⟩
+                      simp only [normCondPol, ↓reduceIte, evalPureBin, tvLtU64, tvLeU64]; exact hflip _ _ (by simp [UInt64.le_iff_toBitVec_le, UInt64.lt_iff_toBitVec_lt, BitVec.le_def, BitVec.lt_def])
+                  | _ => exact ⟨evalPureBin .leU va vb, evalSym_bin_mk _ _ .leU _ _ va vb ha hb, by simp [normCondPol]⟩
+              | _ => exact ⟨evalPureBin _ va vb, evalSym_bin_mk _ _ _ _ _ va vb ha hb, by simp [normCondPol]⟩
+  | _ => exact ⟨vc, by simpa [normCondPol] using hc, by simp [normCondPol]⟩
+
+private theorem evalSym_normSelectPol (slots effEnv : Nat → Option Int64) (c t f : SymExpr)
+    (vc vt vf : Int64) (hc : evalSym slots effEnv c = some vc)
+    (ht : evalSym slots effEnv t = some vt) (hf : evalSym slots effEnv f = some vf) :
+    evalSym slots effEnv (normSelectPol c t f) = some (if vc != 0 then vt else vf) := by
+  cases c with
+  | const k =>
+      simp only [evalSym, Option.some.injEq] at hc; subst hc
+      simp only [normSelectPol]; split <;> assumption
+  | _ =>
+      have hnc := evalSym_normCondPol slots effEnv _ vc hc
+      dsimp only [normSelectPol]
+      cases hcp : normCondPol _ with
+      | mk c' flip =>
+          rw [hcp] at hnc; dsimp only at hnc ⊢
+          rcases hnc with ⟨vc', hvc', hpol⟩
+          cases flip with
+          | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte] at hpol ⊢
+              simp only [evalSym, hvc', ht, hf, Option.some.injEq]
+              cases h0 : (vc' != 0) <;> simp [h0] at hpol ⊢ <;> simp [hpol]
+          | true =>
+              simp only [↓reduceIte] at hpol ⊢
+              simp only [evalSym, hvc', ht, hf, Option.some.injEq]
+              cases h0 : (vc' != 0) <;> simp [h0] at hpol ⊢ <;> simp [hpol]
+
+private theorem evalSymTree_foldPureBranchTreeWasmAux
+    (onCall : String → List Int64 → AirState → Nat → EvalRes)
+    (onCut : BlockId → List Int64 → AirState → Nat → EvalRes)
+    (nParams : Nat) (t : SymTree) :
+    ∀ slots effIdx effEnv st fuel,
+      (∀ i, i < nParams → (slots i).isSome = true) →
+      (∀ j, j < effIdx → (effEnv j).isSome = true) →
+      let r := foldPureBranchTreeWasmAux nParams effIdx t
+      evalSymTree onCall onCut slots effIdx effEnv r.1 st fuel =
+        evalSymTree onCall onCut slots effIdx effEnv t st fuel ∧
+      (r.2 = true → ∃ e v, r.1 = .ret [e] ∧ evalSym slots effEnv e = some v) := by
+  induction t with
+  | ret es =>
+      intro slots effIdx effEnv st fuel hs he
+      cases es with
+      | nil => exact ⟨rfl, fun h => by simp [foldPureBranchTreeWasmAux] at h⟩
+      | cons e rest =>
+          cases rest with
+          | nil =>
+              refine ⟨rfl, fun h => ?_⟩
+              simp only [foldPureBranchTreeWasmAux] at h
+              obtain ⟨v, hv⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he e h
+              exact ⟨e, v, rfl, hv⟩
+          | cons _ _ => exact ⟨rfl, fun h => by simp [foldPureBranchTreeWasmAux] at h⟩
+  | trap _ | tailcall _ _ | jmp _ _ =>
+      intro slots effIdx effEnv st fuel hs he
+      exact ⟨rfl, fun h => by simp [foldPureBranchTreeWasmAux] at h⟩
+  | branch c a b iha ihb =>
+      intro slots effIdx effEnv st fuel hs he
+      simp only [foldPureBranchTreeWasmAux]
+      generalize ha' : foldPureBranchTreeWasmAux nParams effIdx a = pa
+      generalize hb' : foldPureBranchTreeWasmAux nParams effIdx b = pb
+      rcases pa with ⟨a', aDef⟩
+      rcases pb with ⟨b', bDef⟩
+      have hPa := iha slots effIdx effEnv st fuel hs he
+      have hPb := ihb slots effIdx effEnv st fuel hs he
+      rw [ha'] at hPa
+      rw [hb'] at hPb
+      obtain ⟨hEa, hDa⟩ := hPa
+      obtain ⟨hEb, hDb⟩ := hPb
+      have hFallback : evalSymTree onCall onCut slots effIdx effEnv (.branch c a' b') st fuel =
+          evalSymTree onCall onCut slots effIdx effEnv (.branch c a b) st fuel := by
+        simp only [evalSymTree]; cases evalSym slots effEnv c with
+        | none => rfl | some vc => cases (vc != 0) <;> simp [hEa, hEb]
+      cases a' with
+      | ret es1 =>
+          cases es1 with
+          | cons e1 r1 =>
+              cases r1 with
+              | nil =>
+                  cases b' with
+                  | ret es2 =>
+                      cases es2 with
+                      | cons e2 r2 =>
+                          cases r2 with
+                          | nil =>
+                              dsimp only
+                              split
+                              · rename_i hdef
+                                simp only [Bool.and_eq_true] at hdef
+                                obtain ⟨⟨hAd, hBd⟩, hdc⟩ := hdef
+                                obtain ⟨vc, hvc⟩ := wasmExprDefined_eval slots effEnv nParams effIdx hs he c hdc
+                                obtain ⟨e1', v1, heq1, hv1⟩ := hDa hAd
+                                obtain ⟨e2', v2, heq2, hv2⟩ := hDb hBd
+                                cases heq1; cases heq2
+                                have hns := evalSym_normSelectPol slots effEnv c e1 e2 vc v1 v2 hvc hv1 hv2
+                                refine ⟨?_, fun _ => ⟨normSelectPol c e1 e2, if vc != 0 then v1 else v2, rfl, hns⟩⟩
+                                simp only [evalSymTree, List.mapM_cons, List.mapM_nil, hns, hvc,
+                                  Option.pure_def, Option.bind_eq_bind, Option.bind_some]
+                                rw [← hEa, ← hEb]
+                                simp only [evalSymTree, List.mapM_cons, List.mapM_nil, hv1, hv2,
+                                  Option.pure_def, Option.bind_eq_bind, Option.bind_some]
+                                cases (vc != 0) <;> rfl
+                              · exact ⟨hFallback, fun h => by cases h⟩
+                          | cons _ _ => exact ⟨hFallback, fun h => by cases h⟩
+                      | nil => exact ⟨hFallback, fun h => by cases h⟩
+                  | _ => exact ⟨hFallback, fun h => by cases h⟩
+              | cons _ _ => exact ⟨hFallback, fun h => by cases h⟩
+          | nil => exact ⟨hFallback, fun h => by cases h⟩
+      | _ => exact ⟨hFallback, fun h => by cases h⟩
+  | eff e next ihn =>
+      intro slots effIdx effEnv st fuel hs he
+      refine ⟨?_, fun h => by simp [foldPureBranchTreeWasmAux] at h⟩
+      simp only [foldPureBranchTreeWasmAux]
+      cases e with
+      | call callee as =>
+          cases fuel with
+          | zero => rfl
+          | succ f' =>
+              simp only [evalSymTree]
+              cases hmap : as.mapM (evalSym slots effEnv) with
+              | none => rfl
+              | some vs =>
+                  simp only
+                  cases hc : onCall callee vs st f' with
+                  | timeout => rfl
+                  | done co =>
+                      cases co with
+                      | ub | trap _ _ => rfl
+                      | ret rvs tr' =>
+                          cases rvs with
+                          | nil => rfl
+                          | cons rv rt =>
+                              cases rt with
+                              | cons _ _ => rfl
+                              | nil => exact (ihn slots (effIdx + 1) _ _ f' hs (wasmEffEnv_update_def effEnv effIdx rv he)).1
+      | divS ea eb | remS ea eb =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ea <;> cases evalSym slots effEnv eb <;> try rfl
+          dsimp only; split <;> try rfl
+          exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | checkBounds ei el =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ei <;> cases evalSym slots effEnv el <;> try rfl
+          dsimp only; split <;> try rfl
+          exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | checkTag ev tg =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ev with
+          | none => rfl
+          | some vv =>
+              dsimp only; split <;> try rfl
+              exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx vv he)).1
+      | load ea w =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ea with
+          | none => rfl
+          | some va => exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | store ea ev w =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ea <;> cases evalSym slots effEnv ev <;> try rfl
+          exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | callRt sym as =>
+          simp only [evalSymTree]
+          cases as.mapM (evalSym slots effEnv) with
+          | none => rfl
+          | some vs => exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | tvecLen sym ev stCode =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ev with
+          | none => rfl
+          | some vv =>
+              dsimp only; split <;> exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | i64Clz ev =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ev with
+          | none => rfl
+          | some vv =>
+              dsimp only; split <;> exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | printI64 ev | allocFresh ev =>
+          simp only [evalSymTree]
+          cases evalSym slots effEnv ev with
+          | none => rfl
+          | some vv => exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx _ he)).1
+      | reuseInPlace eb _ =>
+          simp only [evalSymTree]
+          cases heb : evalSym slots effEnv eb with
+          | none => rfl
+          | some vb => simp only; exact (ihn slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx vb he)).1
+  | letJoin l cont _ ihc =>
+      intro slots effIdx effEnv st fuel hs he
+      refine ⟨?_, fun h => by simp [foldPureBranchTreeWasmAux] at h⟩
+      simp only [foldPureBranchTreeWasmAux, evalSymTree]
+      cases evalSymTree onCall onCut slots effIdx effEnv l st fuel with
+      | timeout => rfl
+      | done lo =>
+          cases lo with
+          | ub | trap _ _ => rfl
+          | ret rvs tr' =>
+              cases rvs with
+              | nil => rfl
+              | cons rv rt =>
+                  cases rt with
+                  | cons _ _ => rfl
+                  | nil => exact (ihc slots (effIdx + 1) _ _ fuel hs (wasmEffEnv_update_def effEnv effIdx rv he)).1
+
+private theorem evalSymTree_foldPureBranchTreeWasm
+    (onCall : String → List Int64 → AirState → Nat → EvalRes)
+    (onCut : BlockId → List Int64 → AirState → Nat → EvalRes)
+    (nParams : Nat) (t : SymTree) :
+    ∀ slots effIdx effEnv st fuel,
+      (∀ i, i < nParams → (slots i).isSome = true) →
+      (∀ j, j < effIdx → (effEnv j).isSome = true) →
+      evalSymTree onCall onCut slots effIdx effEnv (foldPureBranchTreeWasm nParams effIdx t) st fuel =
+      evalSymTree onCall onCut slots effIdx effEnv t st fuel :=
+  fun slots effIdx effEnv st fuel hs he =>
+    (evalSymTree_foldPureBranchTreeWasmAux onCall onCut nParams t slots effIdx effEnv st fuel hs he).1
+
+private theorem wasmSymTreeEq_eval_eq
+    (onCall : String → List Int64 → AirState → Nat → EvalRes)
+    (onCut : BlockId → List Int64 → AirState → Nat → EvalRes)
+    (nParams : Nat) (tL tW : SymTree) (slots : Nat → Option Int64) (st : AirState) (fuel : Nat)
+    (hEq : wasmSymTreeEq nParams tL tW = true)
+    (hs : ∀ i, i < nParams → (slots i).isSome = true) :
+    evalSymTree onCall onCut slots 0 (fun _ => none) tL st fuel =
+    evalSymTree onCall onCut slots 0 (fun _ => none) tW st fuel := by
+  simp only [wasmSymTreeEq, Bool.or_eq_true] at hEq
+  rcases hEq with hDirect | hFold
+  · rw [symTreeEq_eq _ _ hDirect]
+  · have hEqF := symTreeEq_eq _ _ hFold
+    rw [← evalSymTree_foldPureBranchTreeWasm onCall onCut nParams tL slots 0 (fun _ => none) st fuel hs (fun _ hj => by omega),
+        hEqF,
+        evalSymTree_foldPureBranchTreeWasm onCall onCut nParams tW slots 0 (fun _ => none) st fuel hs (fun _ hj => by omega)]
+
 /-- Stage 3 evaluation equivalence for all verified user functions (0 sorry!). -/
 theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
     (g : GlobalRoleMap) (wit : Stage3Witness) (idx : WasmModuleIndex)
@@ -6828,8 +7434,8 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] with
                               | none => dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt; cases hEnt
                               | some tW =>
-                                  dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt
-                                  have hEntEq := symTreeEq_eq _ _ hEnt; subst hEntEq
+                                  dsimp only [fw?, loopTgt?] at hWasmT
+                                  simp only [hAirL, hWasmT] at hEnt
                                   simp only [evalAirFn, hFind, hBlks] at hEv
                                   cases hBind : envBindList emptyEnv fL.params args with
                                   | none =>
@@ -6883,17 +7489,20 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                                   obtain ⟨fa, hfa⟩ := Classical.choose_spec hexO stW0 rfl rfl rfl hm0
                                                   obtain ⟨fb, hfb2⟩ := (ihN f' hlt).2 fnName fidx fL { spec := ls, lbody := lb, lafter := la, outerCtls := oc } as st' o' hmem hFind hlc (by rw [hbod]; exact hfl) ⟨b, e0, e', hfb, hbe, hf⟩ stW0 rfl rfl rfl hm0
                                                   rw [evalWasmInsts_det bt idx m.stubRoles g.gShSp _ _ stW0 _ o' fa fb hfa hfb2]) hEv
+                                      have hft1W : evalSymTree onCallFwd (wasmCutOracle bt idx m.stubRoles g.gShSp loopTgt?) (fun i => args[i]?) 0 (fun _ => none) tW ast ft1 = .done o := by
+                                        rw [← wasmSymTreeEq_eval_eq onCallFwd (wasmCutOracle bt idx m.stubRoles g.gShSp loopTgt?) fL.params.length tL tW (fun i => args[i]?) ast ft1 hEnt (fun i hi => by rw [List.getElem?_eq_getElem (hArEq ▸ hi)]; rfl)]
+                                        exact hft1
                                       have hLocInit : LocAgrees (fun i => args[i]?) (fun _ => none)
                                           (initWasmSymLocals ft.params.length body.localTypes.length) (initLocals args body.localTypes.length) := by
                                         rw [← hArWEq]; exact initWasmSymLocals_agrees args body.localTypes.length
                                       obtain ⟨f2, hf2⟩ := (symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap _
-                                        loopTgt? [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] tL
+                                        loopTgt? [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] tW
                                         (fun i => args[i]?) (fun _ => none) [] { stack := [], locals := initLocals args body.localTypes.length, shSpDelta := 0, ast := ast }
                                         trivial hLocInit rfl trivial (fun _ h => by cases h) (initWasmSymLocals_fresh _ _)
                                         (fun _ h => by cases h) (fun _ h => by cases h) hWasmT
                                         onCallFwd (wasmCutOracle bt idx m.stubRoles g.gShSp loopTgt?) hCallFwdMono (hWasmCutMono loopTgt?)).2 o ft1
                                         (fun nm fi as' st' o' f' hm _ hEvC => hCallFwdElim nm fi as' st' o' f' hm hEvC)
-                                        (fun lt as' stW' o' f' hl hsk hsh' hlm _ hEvK => by rw [hl] at hEvK; exact hWasmCutElim lt as' stW' o' f' hsk hsh' hlm hEvK) hft1
+                                        (fun lt as' stW' o' f' hl hsk hsh' hlm _ hEvK => by rw [hl] at hEvK; exact hWasmCutElim lt as' stW' o' f' hsk hsh' hlm hEvK) hft1W
                                       exact ⟨f2, by simp [evalWasmFuncSt, hft, hbod, hArW, hf2]⟩
             · intro fnName fidx fL lt as ast o hmem hFind hlc hfl hBlkEv stW hskW hshW hastW hlmW
               obtain ⟨bLc, e0, e', hbLc, hbind, hEv⟩ := hBlkEv
@@ -6931,8 +7540,8 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls with
                               | none => dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp [hAirL, hWasmT] at hCut
                               | some tW =>
-                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp only [hAirL, hWasmT] at hCut
-                                  have hCutEq := symTreeEq_eq _ _ hCut; subst hCutEq
+                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT
+                                  simp only [hAirL, hWasmT] at hCut
                                   obtain ⟨hAirSnd, _⟩ := symExecAirTree_sound optMod _ fL [lt.spec.airCut] [] (initSymMap bLc.params) [] 0 bLc.insts bLc.term tL
                                     (fun i => as[i]?) (fun _ => none) e' ast
                                     (initSymMap_agrees_any e0 bLc.params as e' hNd1 hbind) (initSymMap_fresh bLc.params)
@@ -6957,14 +7566,17 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                       obtain ⟨fa, hfa⟩ := Classical.choose_spec hexO stW0 rfl rfl rfl hm0
                                       obtain ⟨fb, hfb2⟩ := (ihN f' hlt).2 fnName fidx fL lt as' st' o' hmem hFind hlc (by simp [hbod, hfl]) ⟨bLc, e1, e1', hbLc, hbe, hf⟩ stW0 rfl rfl rfl hm0
                                       rw [evalWasmInsts_det bt idx m.stubRoles g.gShSp _ _ stW0 _ o' fa fb hfa hfb2]) hEv
+                                  have hft1W : evalSymTree onCallFwd (wasmCutOracle bt idx m.stubRoles g.gShSp (some lt')) (fun i => as[i]?) 0 (fun _ => none) tW ast ft1 = .done o := by
+                                    rw [← wasmSymTreeEq_eval_eq onCallFwd (wasmCutOracle bt idx m.stubRoles g.gShSp (some lt')) bLc.params.length tL tW (fun i => as[i]?) ast ft1 hCut (fun i hi => by rw [List.getElem?_eq_getElem (by omega : i < as.length)]; rfl)]
+                                    exact hft1
                                   have hLocL : LocAgrees (fun i => as[i]?) (fun _ => none) (initSymMap lt.spec.liveLocals) stW.locals :=
                                     locAgrees_of_initSymMap lt.spec.liveLocals as stW.locals hasLen.symm hNd2 hlmW
                                   have hStkNil : StkAgrees (fun i => as[i]?) (fun _ => none) [] stW.stack := by rw [hskW]; trivial
                                   have hCtlL : CtlMatch lctls ({ isLoop := true, labelInsts := lt.lbody, afterInsts := lt.lafter } :: lt.outerCtls.map symCtlToRun) :=
                                     ⟨rfl, rfl, rfl, rfl, rfl, ctlMatch_symToRun lt.outerCtls⟩
-                                  rw [← hastW] at hft1
+                                  rw [← hastW] at hft1W
                                   exact (symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap _
-                                    (some lt') [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls tL
+                                    (some lt') [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls tW
                                     (fun i => as[i]?) (fun _ => none) _ stW
                                     hStkNil hLocL hshW hCtlL (fun _ h => by cases h) (initSymMap_fresh _)
                                     (fun _ h => by cases h) (fun _ h => by cases h) hWasmT
@@ -6972,7 +7584,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                     (fun nm fi as' st' o' f' hm _ hEvC => hCallFwdElim nm fi as' st' o' f' hm hEvC)
                                     (fun lt2 as' stW' o' f' hl hsk' hsh' hlm' _ hEvK => by
                                       have heq2 : lt2 = lt' := Option.some.inj hl.symm; subst heq2
-                                      exact hWasmCutElim lt' as' stW' o' f' hsk' hsh' hlm' hEvK) hft1
+                                      exact hWasmCutElim lt' as' stW' o' f' hsk' hsh' hlm' hEvK) hft1W
       -- Direction 2: Wasm32 -> AIR-L (strong induction on Wasm fuel `N`)!
       have hBwd : ∀ N,
           (∀ fnName fidx args ast o, (fnName, fidx) ∈ m.userFnMap →
@@ -7020,8 +7632,8 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] with
                               | none => dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt; cases hEnt
                               | some tW =>
-                                  dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt
-                                  have hEntEq := symTreeEq_eq _ _ hEnt; subst hEntEq
+                                  dsimp only [fw?, loopTgt?] at hWasmT
+                                  simp only [hAirL, hWasmT] at hEnt
                                   simp only [evalWasmFuncSt, hft, hbod] at hEv
                                   by_cases hAr : args.length != ft.params.length
                                   · simp only [hAr, ite_true] at hEv; cases hEv
@@ -7046,7 +7658,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                             (initWasmSymLocals ft.params.length body.localTypes.length) (initLocals args body.localTypes.length) := by
                                           rw [← hArWEq]; exact initWasmSymLocals_agrees args body.localTypes.length
                                         obtain ⟨ft2, hft2⟩ := (symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap _
-                                          loopTgt? [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] tL
+                                          loopTgt? [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] tW
                                           (fun i => args[i]?) (fun _ => none) [] { stack := [], locals := initLocals args body.localTypes.length, shSpDelta := 0, ast := ast }
                                           trivial hLocInit rfl trivial (fun _ h => by cases h) (initWasmSymLocals_fresh _ _)
                                           (fun _ h => by cases h) (fun _ h => by cases h) hWasmT
@@ -7090,13 +7702,16 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                                           obtain ⟨fa, hfa⟩ := Classical.choose_spec hexO bLc emptyEnv envE hbLc hbEmpty
                                                           obtain ⟨fb, hfb2⟩ := (ihN f' hlt).2 fnName fidx fL { spec := ls, lbody := lb, lafter := la, outerCtls := oc } as' stW' o' hmem hFind hlc (by simp [hbod, hfl]) hsk hsh' hlm hEvK bLc emptyEnv envE hbLc hbEmpty
                                                           rw [evalAirInsts_det optMod fL bLc.insts bLc.term envE stW'.ast _ o' fa fb hfa hfb2]) hEv
+                                        have hft2L : evalSymTree (evalAirFn optMod) (airCutOracle optMod fL) (fun i => args[i]?) 0 (fun _ => none) tL ast ft2 = .done o := by
+                                          rw [wasmSymTreeEq_eval_eq (evalAirFn optMod) (airCutOracle optMod fL) fL.params.length tL tW (fun i => args[i]?) ast ft2 hEnt (fun i hi => by rw [List.getElem?_eq_getElem (hArEq ▸ hi)]; rfl)]
+                                          exact hft2
                                         obtain ⟨hAirSnd, _⟩ := symExecAirTree_sound optMod _ fL _ [] (initSymMap fL.params) [] 0 bL0.insts bL0.term tL
                                           (fun i => args[i]?) (fun _ => none) env0 ast
                                           (initSymMap_agrees fL.params args env0 hNd hBind) (initSymMap_fresh fL.params)
                                           (fun _ h => by cases h) (fun _ h => by cases h) hAirL
                                         obtain ⟨f1, hf1⟩ := (hAirSnd (evalAirFn optMod) (airCutOracle optMod fL) (evalAirFn_mono optMod) (hAirCutMono fL)).2 o ft2
                                           (fun nm as' st' o' f' _ hEvC => ⟨f', hEvC⟩)
-                                          (fun cid b as' e0 e' st' o' f' _ hfb hbe _ hEvK => hAirCutElim fL cid b as' e0 e' st' o' f' hfb hbe hEvK) hft2
+                                          (fun cid b as' e0 e' st' o' f' _ hfb hbe _ hEvK => hAirCutElim fL cid b as' e0 e' st' o' f' hfb hbe hEvK) hft2L
                                         exact ⟨f1, by simp [evalAirFn, hFind, hBlks, hBind, hf1]⟩
             · intro fnName fidx fL lt as stW o hmem hFind hlc hfl hsk hsh hlm hEv bLc e0 e' hbLc hbind
               have .intro fL' (.intro hFind' hRef) := hFnRef fnName fidx hmem; rw [hFind] at hFind'; cases hFind'
@@ -7132,15 +7747,15 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls with
                               | none => dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp [hAirL, hWasmT] at hCut
                               | some tW =>
-                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp only [hAirL, hWasmT] at hCut
-                                  have hCutEq := symTreeEq_eq _ _ hCut; subst hCutEq
+                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT
+                                  simp only [hAirL, hWasmT] at hCut
                                   have hLocL : LocAgrees (fun i => as[i]?) (fun _ => none) (initSymMap lt.spec.liveLocals) stW.locals :=
                                     locAgrees_of_initSymMap lt.spec.liveLocals as stW.locals hasLen.symm hNd2 hlm
                                   have hStkNil : StkAgrees (fun i => as[i]?) (fun _ => none) [] stW.stack := by rw [hsk]; trivial
                                   have hCtlL : CtlMatch lctls ({ isLoop := true, labelInsts := lt.lbody, afterInsts := lt.lafter } :: lt.outerCtls.map symCtlToRun) :=
                                     ⟨rfl, rfl, rfl, rfl, rfl, ctlMatch_symToRun lt.outerCtls⟩
                                   obtain ⟨ft2, hft2⟩ := (symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap _
-                                    (some lt') [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls tL
+                                    (some lt') [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls tW
                                     (fun i => as[i]?) (fun _ => none) _ stW
                                     hStkNil hLocL hsh hCtlL (fun _ h => by cases h) (initSymMap_fresh _)
                                     (fun _ h => by cases h) (fun _ h => by cases h) hWasmT
@@ -7172,13 +7787,16 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                           obtain ⟨fa, hfa⟩ := Classical.choose_spec hexO bLc emptyEnv envE hbLc hbEmpty
                                           obtain ⟨fb, hfb2⟩ := (ihN f' hlt).2 fnName fidx fL lt2 as' stW' o' hmem hFind hlc (by rw [hbod]; exact hfl) hsk' hsh' hlm' hEvK bLc emptyEnv envE hbLc hbEmpty
                                           rw [evalAirInsts_det optMod fL bLc.insts bLc.term envE stW'.ast _ o' fa fb hfa hfb2]) hEv
+                                  have hft2L : evalSymTree (evalAirFn optMod) (airCutOracle optMod fL) (fun i => as[i]?) 0 (fun _ => none) tL stW.ast ft2 = .done o := by
+                                    rw [wasmSymTreeEq_eval_eq (evalAirFn optMod) (airCutOracle optMod fL) bLc.params.length tL tW (fun i => as[i]?) stW.ast ft2 hCut (fun i hi => by rw [List.getElem?_eq_getElem (by omega : i < as.length)]; rfl)]
+                                    exact hft2
                                   obtain ⟨hAirSnd, _⟩ := symExecAirTree_sound optMod _ fL [lt.spec.airCut] [] (initSymMap bLc.params) [] 0 bLc.insts bLc.term tL
                                     (fun i => as[i]?) (fun _ => none) e' stW.ast
                                     (initSymMap_agrees_any e0 bLc.params as e' hNd1 hbind) (initSymMap_fresh bLc.params)
                                     (fun _ h => by cases h) (fun _ h => by cases h) hAirL
                                   exact (hAirSnd (evalAirFn optMod) (airCutOracle optMod fL) (evalAirFn_mono optMod) (hAirCutMono fL)).2 o ft2
                                     (fun nm as' st' o' f' _ hEvC => ⟨f', hEvC⟩)
-                                    (fun cid b as' e1 e1' st' o' f' _ hfb hbe _ hEvK => hAirCutElim fL cid b as' e1 e1' st' o' f' hfb hbe hEvK) hft2
+                                    (fun cid b as' e1 e1' st' o' f' _ hfb hbe _ hEvK => hAirCutElim fL cid b as' e1 e1' st' o' f' hfb hbe hEvK) hft2L
       intro fnName fidx hmem args ast o
       exact ⟨fun ⟨f1, hf1⟩ => (hFwd f1).1 fnName fidx args ast o hmem hf1,
              fun ⟨f2, hf2⟩ => (hBwd f2).1 fnName fidx args ast o hmem hf2⟩
@@ -7211,26 +7829,118 @@ private theorem collectVerifiedInitFns_fold_sound (p : Nat → Bool) (xs : List 
           · simp only [hpx, Bool.false_eq_true, ↓reduceIte] at hk'
             exact hok k' hk'
 
-private theorem collectVerifiedInitFns_sound (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
-    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) :
-    ∀ f, ((collectVerifiedInitFns typesArr funcTypesArr bodiesArr m g).find? f).isSome = true →
-      checkInitFn typesArr funcTypesArr bodiesArr m g f = true := by
-  intro f hf; unfold collectVerifiedInitFns at hf
-  exact collectVerifiedInitFns_fold_sound
-    (checkInitFnWith typesArr funcTypesArr bodiesArr m.wasmLayout
-      (buildMergedImmIvsArr m.transcript) (buildMergedImmRangesArr m.immutableRanges) g)
-    _ .empty .empty (fun x h => by cases x <;> simp [NatMap.find?, NatMap.findAux] at h) f hf
+private theorem collectVerifiedFnsBy_sound (cand0 : List Nat) (p : Nat → Bool) :
+    ∀ f, ((collectVerifiedFnsBy cand0 p).find? f).isSome = true → p f = true := by
+  intro f hf; unfold collectVerifiedFnsBy at hf
+  exact collectVerifiedInitFns_fold_sound p cand0 .empty .empty
+    (fun x h => by cases x <;> simp [NatMap.find?, NatMap.findAux] at h) f hf
+
+private theorem checkWrapperEpilogueWith_mono (g : GlobalRoleMap)
+    (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true)
+    (s0 s1 : Nat) (s2? : Option Nat) (ins : List WasmInst)
+    (h : checkWrapperEpilogueWith g p s0 s1 s2? ins = true) :
+    checkWrapperEpilogueWith g q s0 s1 s2? ins = true := by
+  unfold checkWrapperEpilogueWith at h |-; split at h
+  · simp only [Bool.and_eq_true] at h |-; exact ⟨h.1, hpq _ h.2⟩
+  · cases h
+
+private theorem checkWrapperCatchAllEndWith_mono (g : GlobalRoleMap)
+    (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true)
+    (s0 s1 : Nat) (s2? : Option Nat) (ins : List WasmInst)
+    (h : checkWrapperCatchAllEndWith g p s0 s1 s2? ins = true) :
+    checkWrapperCatchAllEndWith g q s0 s1 s2? ins = true := by
+  unfold checkWrapperCatchAllEndWith at h |-; split at h
+  · simp only [Bool.and_eq_true, Bool.or_eq_true] at h |-
+    exact ⟨⟨h.1.1, hpq _ h.1.2⟩, h.2.imp id (hpq _)⟩
+  · cases h
+
+private theorem stripWrapperPrefixWith_mono (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
+    (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap)
+    (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true)
+    (arity : Nat) (ins : List WasmInst) (res : Nat × Nat × Option Nat × List WasmInst)
+    (h : stripWrapperPrefixWith? typesArr funcTypesArr bodiesArr m g p arity ins = some res) :
+    stripWrapperPrefixWith? typesArr funcTypesArr bodiesArr m g q arity ins = some res := by
+  unfold stripWrapperPrefixWith? at h |-; split at h
+  · split at h
+    · rename_i hc
+      split
+      · exact h
+      · rename_i hneg
+        exact absurd (by simp only [Bool.and_eq_true] at hc |-; exact ⟨hc.1, hpq _ hc.2⟩) hneg
+    · cases h
+  · cases h
 
 private theorem checkExportCBodyWith_mono (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true)
+    (pI qI pR qR : Nat → Bool) (hI : ∀ f, pI f = true → qI f = true) (hR : ∀ f, pR f = true → qR f = true)
     (w2a : NatMap String) (userIdx arity s0 s1 : Nat) (s2? : Option Nat) (isEh : Bool) (ins : List WasmInst)
-    (h : checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g p w2a userIdx arity s0 s1 s2? isEh ins = true) :
-    checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx arity s0 s1 s2? isEh ins = true := by
+    (h : checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g pI pR w2a userIdx arity s0 s1 s2? isEh ins = true) :
+    checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g qI qR w2a userIdx arity s0 s1 s2? isEh ins = true := by
+  have hTail : ∀ (rest : List WasmInst),
+      (match rest with
+       | .call u :: .call unboxF :: afterCall =>
+           u == userIdx && (w2a.find? unboxF).isNone &&
+           checkFfiUnboxFn bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout unboxF &&
+           if isEh then
+             match afterCall with
+             | .catchOp 0 :: .i64Const 0 :: ca => checkWrapperCatchAllEndWith g pR s0 s1 s2? ca
+             | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g pR s0 s1 s2? ca
+             | _ => false
+           else checkWrapperEpilogueWith g pR s0 s1 s2? afterCall
+       | .call u :: .i64Const 3 :: .arithOp 0x87 :: .arithOp 0xa7 :: afterCall =>
+           u == userIdx &&
+           if isEh then
+             match afterCall with
+             | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g pR s0 s1 s2? ca
+             | _ => false
+           else checkWrapperEpilogueWith g pR s0 s1 s2? afterCall
+       | _ => false) = true →
+      (match rest with
+       | .call u :: .call unboxF :: afterCall =>
+           u == userIdx && (w2a.find? unboxF).isNone &&
+           checkFfiUnboxFn bt typesArr funcTypesArr bodiesArr segs g m.wasmLayout unboxF &&
+           if isEh then
+             match afterCall with
+             | .catchOp 0 :: .i64Const 0 :: ca => checkWrapperCatchAllEndWith g qR s0 s1 s2? ca
+             | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g qR s0 s1 s2? ca
+             | _ => false
+           else checkWrapperEpilogueWith g qR s0 s1 s2? afterCall
+       | .call u :: .i64Const 3 :: .arithOp 0x87 :: .arithOp 0xa7 :: afterCall =>
+           u == userIdx &&
+           if isEh then
+             match afterCall with
+             | .catchOp 0 :: .i32Const 0 :: ca => checkWrapperCatchAllEndWith g qR s0 s1 s2? ca
+             | _ => false
+           else checkWrapperEpilogueWith g qR s0 s1 s2? afterCall
+       | _ => false) = true := by
+    intro rest ht; split at ht
+    · simp only [Bool.and_eq_true] at ht |-; refine ⟨ht.1, ?_⟩
+      cases isEh
+      · exact checkWrapperEpilogueWith_mono g pR qR hR s0 s1 s2? _ ht.2
+      · simp only [↓reduceIte] at ht |-; split at ht
+        · exact checkWrapperCatchAllEndWith_mono g pR qR hR s0 s1 s2? _ ht.2
+        · exact checkWrapperCatchAllEndWith_mono g pR qR hR s0 s1 s2? _ ht.2
+        · cases ht.2
+    · simp only [Bool.and_eq_true] at ht |-; refine ⟨ht.1, ?_⟩
+      cases isEh
+      · exact checkWrapperEpilogueWith_mono g pR qR hR s0 s1 s2? _ ht.2
+      · simp only [↓reduceIte] at ht |-; split at ht
+        · exact checkWrapperCatchAllEndWith_mono g pR qR hR s0 s1 s2? _ ht.2
+        · cases ht.2
+    · cases ht
   unfold checkExportCBodyWith at h |-; simp only [Bool.and_eq_true] at h |-; refine .intro h.1 ?_; have h2 := h.2
   split at h2
   · rename_i initF clrA le rest0
-    simp only [Bool.and_eq_true] at h2 |-; exact .intro (.intro (.intro (hpq initF h2.1.1.1) h2.1.1.2) h2.1.2) h2.2
+    simp only [Bool.and_eq_true] at h2 |-; refine ⟨⟨⟨hI initF h2.1.1.1, h2.1.1.2⟩, h2.1.2⟩, ?_⟩
+    have h3 := h2.2
+    by_cases ha : (arity == 0) = true
+    · simp only [ha, ↓reduceIte] at h3 |-; exact hTail _ h3
+    · simp only [ha, Bool.false_eq_true, ↓reduceIte] at h3 |-; split at h3
+      · simp only [Bool.and_eq_true] at h3 |-; refine ⟨h3.1, ?_⟩
+        have h4 := h3.2; split at h4
+        · exact hTail _ h4
+        · cases h4
+      · cases h3
   · cases h2
 
 private theorem checkExpInitColdFnWith_mono (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
@@ -7268,26 +7978,33 @@ private theorem stripExpInitGateWith_mono (typesArr : Array WasmFuncType) (funcT
 
 private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
     (bodiesArr : Array (Option WasmFuncBody)) (segs : List WasmDataSeg) (m : TvManifest) (g : GlobalRoleMap)
-    (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true)
+    (pI qI pS qS pR qR : Nat → Bool)
+    (hI : ∀ f, pI f = true → qI f = true) (hS : ∀ f, pS f = true → qS f = true) (hR : ∀ f, pR f = true → qR f = true)
     (userMap : TvStrMap Nat) (w2a : NatMap String) (ce : String × Nat × String)
-    (h : checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr segs m g p userMap w2a ce = true) :
-    checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr segs m g q userMap w2a ce = true := by
+    (h : checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr segs m g pI pS pR userMap w2a ce = true) :
+    checkWasmExportWrapperWith bt typesArr funcTypesArr bodiesArr segs m g qI qS qR userMap w2a ce = true := by
   have hSlow : ∀ u ar ins,
-      checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g p w2a u ar ins = true →
-      checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a u ar ins = true := by
+      checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g pI pS pR w2a u ar ins = true →
+      checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g qI qS qR w2a u ar ins = true := by
     intro u ar ins hs; unfold checkExportCO2SlowOnlyWith at hs |-; split at hs
     · simp only [Bool.and_eq_true] at hs ⊢
       refine .intro hs.1 ?_; have hs2 := hs.2; split at hs2
       · rename_i s2? afterSave _
         split at hs2
         · rename_i restSlow hgate
-          rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g p q hpq afterSave restSlow hgate]; exact hs2
+          rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g pI qI hI afterSave restSlow hgate]
+          simp only [Bool.and_eq_true] at hs2 |-; refine ⟨⟨hs2.1.1, hS _ hs2.1.2⟩, ?_⟩
+          have hs3 := hs2.2; split at hs3
+          · split at hs3
+            · exact checkWrapperCatchAllEndWith_mono g pR qR hR _ _ _ _ hs3
+            · cases hs3
+          · cases hs3
         · cases hs2
       · cases hs2
     · cases hs
   have hFast : ∀ u ar ins,
-      checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g p w2a u ar ins = true →
-      checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g q w2a u ar ins = true := by
+      checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g pI pS pR w2a u ar ins = true →
+      checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g qI qS qR w2a u ar ins = true := by
     intro u ar ins hs; unfold checkExportCO2FastSlowWith at hs |-; split at hs
     · simp only [Bool.and_eq_true] at hs ⊢
       refine .intro hs.1 ?_; have h1 := hs.2; split at h1
@@ -7297,16 +8014,22 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
           · rename_i s2? afterSave _
             split at h2
             · rename_i restSlow hgate
-              rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g p q hpq afterSave restSlow hgate]
-              exact h2
+              rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g pI qI hI afterSave restSlow hgate]
+              simp only [Bool.and_eq_true, Bool.or_eq_true] at h2 |-
+              refine ⟨⟨⟨⟨hS _ h2.1.1.1.1, h2.1.1.1.2.imp id (hS _)⟩, h2.1.1.2.imp id (hS _)⟩, h2.1.2⟩, ?_⟩
+              have h3 := h2.2; split at h3
+              · split at h3
+                · exact checkWrapperCatchAllEndWith_mono g pR qR hR _ _ _ _ h3
+                · cases h3
+              · cases h3
             · cases h2
           · cases h2
         · cases h1
       · cases h1
     · cases hs
   have hNoEh : ∀ u ar ins,
-      checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g p u ar ins = true →
-      checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g q u ar ins = true := by
+      checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g pI pS u ar ins = true →
+      checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g qI qS u ar ins = true := by
     intro u ar ins hs; unfold checkExportCNoEhLeafWith at hs |-; split at hs
     · cases hs
     · split at hs
@@ -7315,7 +8038,7 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
         unfold checkLeafColdFnWith at hlc |-; split at hlc
         · simp only [Bool.and_eq_true] at hlc ⊢
           refine .intro hlc.1 ?_; have hb := hlc.2; split at hb
-          . simp only [Bool.and_eq_true] at hb |-; exact .intro hb.1 (hpq _ hb.2)
+          · simp only [Bool.and_eq_true] at hb |-; exact ⟨⟨hb.1.1, hS _ hb.1.2⟩, hI _ hb.2⟩
           · cases hb
         · cases hlc
       · cases hs
@@ -7330,12 +8053,12 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
           | none => simp [hft, hbod] at h2
           | some body =>
               simp only [hft, hbod] at h2 ⊢
-              by_cases hc : (checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g p w2a userIdx uft.params.length body.insts ||
-                             checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g p w2a userIdx uft.params.length body.insts ||
-                             checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g p userIdx uft.params.length body.insts) = true
-              · have hcq : (checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx uft.params.length body.insts ||
-                            checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx uft.params.length body.insts ||
-                            checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g q userIdx uft.params.length body.insts) = true := by
+              by_cases hc : (checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g pI pS pR w2a userIdx uft.params.length body.insts ||
+                             checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g pI pS pR w2a userIdx uft.params.length body.insts ||
+                             checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g pI pS userIdx uft.params.length body.insts) = true
+              · have hcq : (checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g qI qS qR w2a userIdx uft.params.length body.insts ||
+                            checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g qI qS qR w2a userIdx uft.params.length body.insts ||
+                            checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g qI qS userIdx uft.params.length body.insts) = true := by
                   simp only [Bool.or_eq_true] at hc |-; rcases hc with (hA | hB) | hC
                   · exact Or.inl (Or.inl (hFast _ _ _ hA))
                   · exact Or.inl (Or.inr (hSlow _ _ _ hB))
@@ -7344,26 +8067,28 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
               · simp only [hc, Bool.false_eq_true, ↓reduceIte] at h2
                 split
                 · rfl
-                · cases hpr : stripWrapperPrefix? typesArr funcTypesArr bodiesArr m g uft.params.length body.insts with
+                · cases hpr : stripWrapperPrefixWith? typesArr funcTypesArr bodiesArr m g pS uft.params.length body.insts with
                   | none => simp [hpr] at h2
                   | some pr =>
                       rcases pr with ⟨s0, s1, s2?, rest⟩
-                      simp only [hpr, Bool.or_eq_true] at h2 |-; rcases h2 with ((hME | hMN) | hCE) | hCN
+                      have hprq := stripWrapperPrefixWith_mono typesArr funcTypesArr bodiesArr m g pS qS hS uft.params.length body.insts (s0, s1, s2?, rest) hpr
+                      simp only [hpr, hprq, Bool.or_eq_true] at h2 |-; rcases h2 with ((hME | hMN) | hCE) | hCN
                       · left; left; left
                         split at hME
                         · simp only [Bool.and_eq_true] at hME ⊢
-                          exact ⟨⟨⟨hME.1.1.1, hpq _ hME.1.1.2⟩, hME.1.2⟩, hME.2⟩
+                          exact ⟨⟨⟨hME.1.1.1, hI _ hME.1.1.2⟩, hME.1.2⟩, checkWrapperCatchAllEndWith_mono g pR qR hR s0 s1 s2? _ hME.2⟩
                         · cases hME
                       · left; left; right
                         split at hMN
-                        . simp only [Bool.and_eq_true] at hMN |-; exact .intro (.intro hMN.1.1 (hpq _ hMN.1.2)) hMN.2
+                        · simp only [Bool.and_eq_true] at hMN |-
+                          exact ⟨⟨hMN.1.1, hI _ hMN.1.2⟩, checkWrapperEpilogueWith_mono g pR qR hR s0 s1 s2? _ hMN.2⟩
                         · cases hMN
                       · left; right
                         split at hCE
-                        · exact checkExportCBodyWith_mono bt typesArr funcTypesArr bodiesArr segs m g p q hpq w2a userIdx uft.params.length s0 s1 s2? true _ hCE
+                        · exact checkExportCBodyWith_mono bt typesArr funcTypesArr bodiesArr segs m g pI qI pR qR hI hR w2a userIdx uft.params.length s0 s1 s2? true _ hCE
                         · cases hCE
                       · right
-                        exact checkExportCBodyWith_mono bt typesArr funcTypesArr bodiesArr segs m g p q hpq w2a userIdx uft.params.length s0 s1 s2? false rest hCN
+                        exact checkExportCBodyWith_mono bt typesArr funcTypesArr bodiesArr segs m g pI qI pR qR hI hR w2a userIdx uft.params.length s0 s1 s2? false rest hCN
 
 private theorem initInlinedLocals_agrees (args : List Int64) (nExtra : Nat) (kl? : Option Nat) (initKl : Int64) :
     LocAgrees (fun i => args[i]?) (fun _ => none)
@@ -7441,8 +8166,8 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
               | some u =>
                   simp only [hu] at hex
                   have hw := checkWasmExportWrapperWith_mono bt idx.types.toArray idx.funcTypes.toArray
-                    (decodeAllWasmBodies bt idx.codes) idx.datas m g _ _
-                    (collectVerifiedInitFns_sound idx.types.toArray idx.funcTypes.toArray (decodeAllWasmBodies bt idx.codes) m g)
+                    (decodeAllWasmBodies bt idx.codes) idx.datas m g _ _ _ _ _ _
+                    (collectVerifiedFnsBy_sound _ _) (collectVerifiedFnsBy_sound _ _) (collectVerifiedFnsBy_sound _ _)
                     (TvStrMap.ofList m.userFnMap) (buildWasmToAirMap m.userFnMap) ce hex.2
                   have hMem := strMap_ofList_find_mem m.userFnMap ce.2.2 u hu
                   exact Or.inl ⟨hw, u, hMem, hUserRef ce.2.2 u hMem⟩
@@ -7486,7 +8211,6 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                           | some tW =>
                                               simp only [low3Facts, locSym0] at hAirT hWasmT
                                               simp only [hAirT, hWasmT] at hSym
-                                              have hTeq := symTreeEq_eq _ _ hSym; subst hTeq
                                               have hArEq : ft.params.length = fL.params.length := beq_iff_eq.mp hInl.1.1.1.1.1
                                               have hNd : varsDistinct fL.params = true := hInl.1.1.2
                                               refine Or.inr ⟨body, kl?, innerInsts, ft.params.length, rfl, hStr, hPure, ?_⟩
@@ -7521,23 +8245,31 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                                   hLow3Hold hLow3Fr hAirT).1
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
                                                 have hWasmS := symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap 32 none []
-                                                  locSym0 0 low3Facts 0 innerInsts [] tL
+                                                  locSym0 0 low3Facts 0 innerInsts [] tW
                                                   (fun i => args[i]?) (fun _ => none) []
                                                   { stack := [], locals := initInlinedLocals args body.localTypes.length kl? initKl, shSpDelta := 0, ast := ast }
                                                   trivial hLocInit rfl trivial (fun _ h => by cases h) (initInlinedSymLocals_fresh _ _ kl?)
                                                   hLow3Hold hLow3Fr hWasmT
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
+                                                have hSlotsDef : ∀ i, i < fL.params.length → (args[i]?).isSome = true := by
+                                                  intro i hi; rw [List.getElem?_eq_getElem (by omega : i < args.length)]; rfl
                                                 constructor
                                                 · rintro ⟨f1, hf1⟩
                                                   have hf1' : evalAirInsts optMod fL bL0.insts bL0.term env0 ast f1 = .done o := by
                                                     simpa [evalAirFn, hFindL, hBlks, hBind] using hf1
                                                   obtain ⟨ft2, hft2⟩ := hAirS.1 o f1 (fun _ _ _ _ _ _ h => ⟨_, h⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) hf1'
+                                                  have hft2W : evalSymTree (evalAirFn optMod) (fun _ _ _ _ => .timeout) (fun i => args[i]?) 0 (fun _ => none) tW ast ft2 = .done o := by
+                                                    rw [← wasmSymTreeEq_eval_eq (evalAirFn optMod) (fun _ _ _ _ => .timeout) fL.params.length tL tW (fun i => args[i]?) ast ft2 hSym hSlotsDef]
+                                                    exact hft2
                                                   exact hWasmS.2 o ft2 (fun nm fi as' st' o' f' hm _ hEv => (hEvalEq nm fi hm as' st' o').mp ⟨f', hEv⟩)
-                                                    (fun _ _ _ _ _ hl => by cases hl) hft2
+                                                    (fun _ _ _ _ _ hl => by cases hl) hft2W
                                                 · rintro ⟨f2, hf2⟩
                                                   obtain ⟨ft2, hft2⟩ := hWasmS.1 o f2 (fun nm fi as' st' o' f' hm _ hEv => (hEvalEq nm fi hm as' st' o').mpr ⟨f', hEv⟩)
                                                     (fun _ _ _ _ _ hl => by cases hl) hf2
-                                                  obtain ⟨f1, hf1⟩ := hAirS.2 o ft2 (fun _ _ _ _ _ _ h => ⟨_, h⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) hft2
+                                                  have hft2L : evalSymTree (evalAirFn optMod) (fun _ _ _ _ => .timeout) (fun i => args[i]?) 0 (fun _ => none) tL ast ft2 = .done o := by
+                                                    rw [wasmSymTreeEq_eval_eq (evalAirFn optMod) (fun _ _ _ _ => .timeout) fL.params.length tL tW (fun i => args[i]?) ast ft2 hSym hSlotsDef]
+                                                    exact hft2
+                                                  obtain ⟨f1, hf1⟩ := hAirS.2 o ft2 (fun _ _ _ _ _ _ h => ⟨_, h⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) hft2L
                                                   exact ⟨f1, by simp [evalAirFn, hFindL, hBlks, hBind, hf1]⟩
                                               refine ⟨tgtObs, ?_, ?_⟩
                                               · cases tgtObs with
@@ -7612,6 +8344,50 @@ theorem checkWrapper_rejects_shift2 :
      | none => true) = false ∧
     stripShadowEpilogue? g.gShSp g.gShSp [.i64Const (-16), .arithOp 0x7c, .globalSet g.gShSp] = none := ⟨by decide, rfl⟩
 
+-- Exact Wasm32 `i64.clz` (`0x79`), `i64.ctz` (`0x7a`), `i64.popcnt` (`0x7b`) operational semantics theorems (incl. 0, -1, INT64_MIN):
+theorem i64_clz_ctz_popcnt_exact :
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 16, .arithOp 0x79, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [59] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 16, .arithOp 0x7a, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [4] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 255, .arithOp 0x7b, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [8] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 0, .arithOp 0x79, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [64] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 0, .arithOp 0x7a, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [64] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const 0, .arithOp 0x7b, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [0] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const (-1), .arithOp 0x79, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [0] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const (-1), .arithOp 0x7b, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [64] []) ∧
+    evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
+      [.i64Const (-9223372036854775808), .arithOp 0x7a, .endOp]
+      [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 4 = .done (.ret [63] []) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+  · simp only [evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, wasmOpToPureUn?, evalPureUn]
+    decide
+
+-- Exact `--wasm-compact` outlined tag-7 helper positive + tampered-mask negative theorems:
+theorem checkTag7HelperFn_exact_and_rejects_bad_mask :
+    let typesArr : Array WasmFuncType := #[{ params := [0x7e], rets := [0x7f] }]
+    let funcTypesArr : Array Nat := #[0, 0]
+    let bodiesArr : Array (Option WasmFuncBody) := #[
+      some { localTypes := [], insts := [.localGet 0, .arithOp 0xa7, .i32Const 7, .arithOp 0x71, .endOp] },
+      some { localTypes := [], insts := [.localGet 0, .arithOp 0xa7, .i32Const 3, .arithOp 0x71, .endOp] }
+    ]
+    checkTag7HelperFn typesArr funcTypesArr bodiesArr 0 = true ∧
+    checkTag7HelperFn typesArr funcTypesArr bodiesArr 1 = false := ⟨rfl, rfl⟩
+
 #print axioms tvZext32_and7
 #print axioms evalSym_wasmNormBin
 #print axioms wasmNormBin_fresh
@@ -7628,5 +8404,7 @@ theorem checkWrapper_rejects_shift2 :
 #print axioms stripShadowEpilogue_rejects_memlim
 #print axioms stripShadowEpilogue_rejects_ghp
 #print axioms checkWrapper_rejects_shift2
+#print axioms i64_clz_ctz_popcnt_exact
+#print axioms checkTag7HelperFn_exact_and_rejects_bad_mask
 
 end AlienTV

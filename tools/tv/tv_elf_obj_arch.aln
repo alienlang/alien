@@ -6,8 +6,7 @@
   (import sh :as sh)
   (import str :as s)
   (import crypto :as cr)
-  (export emit-x64-mir-to-gas
-          verify-x64-tmpl-rt-tail
+  (export verify-x64-tmpl-rt-tail
           verify-a64-code-and-mir
           parse-src-export-c-decls
           verify-exports-vs-source
@@ -47,9 +46,13 @@
                   (ret-ty (cond (has-arr (sym-name (nth 1 r4))) ((pairp r4) (sym-name (car r4))) (t "")))
                   (r6 (if (and has-arr (pairp (cdr (cdr r4)))) (cdr (cdr r4)) nil))
                   (on-err (if (and (pairp r6) (pairp (cdr r6))
-                                   (equal (string-downcase (sym-name (car r6))) ":on-error")
-                                   (numberp (nth 1 r6)))
-                            (nth 1 r6) 0)))
+                                   (equal (string-downcase (sym-name (car r6))) ":on-error"))
+                            (let ((v (nth 1 r6)))
+                              (cond ((numberp v) v)
+                                    ((and (equal ret-ty "bool")
+                                          (or (eq v t) (equal (string-downcase (sym-name v)) "true"))) 1)
+                                    (t 0)))
+                            0)))
              (scan-export-c-forms (cdr forms) (cons (list c-sym afn ptys ret-ty on-err) acc))))
           ((and (pairp f) (or (eq (car f) 'module) (eq (car f) 'progn) (eq (car f) 'do)))
            (let ((inner (scan-export-c-forms (cdr f) nil)))
@@ -107,163 +110,6 @@
   (def verify-exports-vs-source ((exps any) (src-decls (list any)) (flm (map str str))) -> any
     (verify-exps-vs-src-loop exps (index-src-exps-map src-decls (map)) flm (map) (length src-decls)))
 
-  ;; ============================================================================
-  ;; 2. TCB-Owned x86-64 MIR -> Intel-Syntax GNU GAS Printer (Kills C-1 / H5!)
-  ;; ============================================================================
-
-  (def- x64-r64 ((r i64)) -> str
-    (case r
-      (0 "rax") (1 "rcx") (2 "rdx") (3 "rbx") (4 "rsp") (5 "rbp") (6 "rsi") (7 "rdi")
-      (8 "r8") (9 "r9") (10 "r10") (11 "r11") (12 "r12") (13 "r13") (14 "r14") (15 "r15")
-      (else "")))
-
-  (def- x64-r32 ((r i64)) -> str
-    (case r
-      (0 "eax") (1 "ecx") (2 "edx") (3 "ebx") (4 "esp") (5 "ebp") (6 "esi") (7 "edi")
-      (8 "r8d") (9 "r9d") (10 "r10d") (11 "r11d") (12 "r12d") (13 "r13d") (14 "r14d") (15 "r15d")
-      (else "")))
-
-  (def- x64-r8 ((r i64)) -> str
-    (case r
-      (0 "al") (1 "cl") (2 "dl") (3 "bl") (4 "spl") (5 "bpl") (6 "sil") (7 "dil")
-      (8 "r8b") (9 "r9b") (10 "r10b") (11 "r11b") (12 "r12b") (13 "r13b") (14 "r14b") (15 "r15b")
-      (else "")))
-
-  (def- x64-lbl ((x any)) -> str
-    (if (numberp x) (cat ".L" (str x)) (sym-name x)))
-
-  (def- x64-mem ((b i64) (d i64)) -> str
-    (let ((bn (x64-r64 b)))
-      (cond ((= d 0) (cat "[" bn "]"))
-            ((> d 0) (cat "[" bn " + " (str d) "]"))
-            (t (cat "[" bn " - " (str (- 0 d)) "]")))))
-
-  (def- x64-idxmem ((b i64) (ix i64) (sc i64) (d i64)) -> str
-    (let* ((bn (x64-r64 b)) (inm (x64-r64 ix))
-           (ip (if (fx= sc 1) inm (cat inm "*" (str sc))))
-           (dp (cond ((= d 0) "") ((> d 0) (cat " + " (str d))) (t (cat " - " (str (- 0 d)))))))
-      (cat "[" bn " + " ip dp "]")))
-
-  (def- x64-alu-mnem ((op i64)) -> str
-    (case op
-      ((23 11) "add") ((24 12) "sub") ((26 31) "and") ((25 32) "or") ((27 33) "xor")
-      (29 "adc") (30 "sbb") ((22 10) "cmp") ((28 13) "test")
-      (34 "shl") (35 "shr") (36 "sar") (37 "imul") (else "")))
-
-  (def- x64-idx-disp ((it any)) -> i64
-    (if (and (pairp (cdr (cdr (cdr (cdr it))))) (numberp (nth 4 it))) (nth 4 it) 0))
-
-  ;; Format x86-64 SIB vector/scalar-FP move MIR ops `210` (load, kinds `0..8`) and `211` (store, kinds `0..10`),
-  ;; returning `(t . asm-line)` on success or `(nil . err-msg)` on an unsupported/non-fixnum kind.
-  (def- fmt-x64-vsib ((it any)) -> any
-    (let* ((st-p (fx= (car it) 211))
-           (k-raw (if (pairp (cdr (cdr (cdr (cdr (cdr (cdr it))))))) (nth 6 it) -1))
-           (k (if (fixnump k-raw) k-raw -1)))
-      (if (or (fx< k 0) (fx> k (if st-p 10 8)))
-        (cons nil (cat "unsupported x64 SIB vector move kind " (str k-raw) " in op " (str (car it))))
-        (let* ((r (if st-p (nth 3 it) (nth 1 it)))
-               (rn (cond ((and (fx>= k 4) (fx<= k 7)) (cat "zmm" (str r)))
-                         ((or (fx= k 2) (fx= k 3)) (cat "ymm" (str r)))
-                         (t (cat "xmm" (str r)))))
-               (pw (cond ((fx= k 9) "qword ptr ")
-                         ((fx= k 10) "dword ptr ")
-                         ((and (fx>= k 4) (fx<= k 7)) "zmmword ptr ")
-                         ((or (fx= k 2) (fx= k 3)) "ymmword ptr ")
-                         (t "xmmword ptr ")))
-               (m (cat pw (x64-idxmem (if st-p (nth 1 it) (nth 2 it)) (if st-p (nth 2 it) (nth 3 it))
-                            (fxshl 1 (nth 5 it)) (nth 4 it))))
-               (mn (case k (0 "  movupd ") (1 "  movdqu ") ((2 4) "  vmovupd ") (5 "  vmovups ")
-                         (6 "  vmovdqu32 ") (7 "  vmovdqu64 ") (9 "  movsd ") (10 "  movss ")
-                         (else "  vmovdqu "))))
-          (cons t (if st-p (cat mn m ", " rn "\n") (cat mn rn ", " m "\n")))))))
-
-  (def- fmt-x64-mir-inst ((it any)) -> any
-    (if (or (not (pairp it)) (not (numberp (car it))))
-      (cons nil (cat "malformed x64 MIR inst: " (format-sexp it)))
-      (let ((op (car it)))
-        (case op
-          (0 (cons t (cat (x64-lbl (nth 1 it)) ":\n")))
-          (1 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (2 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (3 (cons t (cat "  mov qword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r64 (nth 3 it)) "\n")))
-          (4 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
-          ((5 6) (cons t (cat "  j" (sym-name (nth 1 it)) " " (x64-lbl (nth 2 it)) "\n")))
-          ((7 8) (cons t (cat "  jmp " (x64-lbl (nth 1 it)) "\n")))
-          (9 (cons t (cat "  call " (x64-lbl (nth 1 it)) "\n")))
-          ((10 11 12 13 31 32 33 34 35 36)
-           (cons t (cat "  " (x64-alu-mnem op) " " (x64-r64 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
-          (14 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (15 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", [rip + " (x64-lbl (nth 2 it)) "]\n")))
-          (16 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr [rip + " (x64-lbl (nth 2 it)) "]\n")))
-          (17 (cons t (cat "  mov qword ptr [rip + " (x64-lbl (nth 1 it)) "], " (x64-r64 (nth 2 it)) "\n")))
-          (18 (cons t (cat "  push " (x64-r64 (nth 1 it)) "\n")))
-          (19 (cons t (cat "  pop " (x64-r64 (nth 1 it)) "\n")))
-          (20 (cons t (cat "  push " (str (nth 1 it)) "\n")))
-          (21 (cons t "  ret\n"))
-          ((22 23 24 25 26 27 28 29 30 37)
-           (cons t (cat "  " (x64-alu-mnem op) " " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (38 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", byte ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (39 (cons t (cat "  mov byte ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r8 (nth 3 it)) "\n")))
-          (40 (cons t (cat "  movzx " (x64-r64 (nth 1 it)) ", byte ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
-          (41 (cons t (cat "  mov byte ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r8 (nth 3 it)) "\n")))
-          (42 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", dword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 4 (x64-idx-disp it)) "\n")))
-          (43 (cons t (cat "  mov dword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 4 (x64-idx-disp it)) ", " (x64-r32 (nth 3 it)) "\n")))
-          (44 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 8 (x64-idx-disp it)) "\n")))
-          (45 (cons t (cat "  mov qword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 8 (x64-idx-disp it)) ", " (x64-r64 (nth 3 it)) "\n")))
-          (50 (cons t "  .p2align 3\n"))
-          (51 (cons t "  .p2align 4\n"))
-          (52 (cons t "  cqo\n"))
-          (56 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
-          (57 (cons t (cat "  shl " (x64-r64 (nth 1 it)) ", cl\n")))
-          (58 (cons t (cat "  shr " (x64-r64 (nth 1 it)) ", cl\n")))
-          (61 (cons t (cat "  neg " (x64-r64 (nth 1 it)) "\n")))
-          (62 (cons t (cat "  not " (x64-r64 (nth 1 it)) "\n")))
-          (63 (cons t (cat "  mul " (x64-r64 (nth 1 it)) "\n")))
-          (64 (cons t (cat "  imul " (x64-r64 (nth 1 it)) "\n")))
-          (65 (cons t (cat "  div " (x64-r64 (nth 1 it)) "\n")))
-          (66 (cons t (cat "  idiv " (x64-r64 (nth 1 it)) "\n")))
-          (67 (cons t (cat "  sar " (x64-r64 (nth 1 it)) ", cl\n")))
-          (69 (cons t (cat "  popcnt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (70 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr gs:[" (str (nth 2 it)) "]\n")))
-          (71 (cons t (cat "  mov qword ptr gs:[" (str (nth 1 it)) "], " (x64-r64 (nth 2 it)) "\n")))
-          (75 (cons t "  pause\n"))
-          (76 (cons t (cat "  cmov" (sym-name (nth 1 it)) " " (x64-r64 (nth 2 it)) ", " (x64-r64 (nth 3 it)) "\n")))
-          (77 (cons t (cat "  imul " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) ", " (str (nth 3 it)) "\n")))
-          (78 (cons t (cat "  bsf " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (105 (cons t "  vzeroupper\n"))
-          (120 (cons t (cat "  movsxd " (x64-r64 (nth 1 it)) ", dword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 4 (x64-idx-disp it)) "\n")))
-          (135 (cons t (cat "  mov " (x64-r32 (nth 1 it)) ", dword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (136 (cons t (cat "  mov dword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (x64-r32 (nth 3 it)) "\n")))
-          (139 (cons t (cat "  bsr " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (140 (cons t (cat "  set" (sym-name (nth 1 it)) " " (x64-r8 (nth 2 it)) "\n")))
-          (141 (cons t (cat "  movzx " (x64-r32 (nth 1 it)) ", " (x64-r8 (nth 1 it)) "\n")))
-          (142 (cons t (cat "  mov qword ptr " (x64-mem (nth 1 it) (nth 2 it)) ", " (str (nth 3 it)) "\n")))
-          (148 (cons t (cat "  lea " (x64-r64 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
-          (150 (cons t (cat "  mov qword ptr gs:[" (str (nth 1 it)) "], " (str (nth 2 it)) "\n")))
-          (163 (cons t (cat "  xor " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
-          (187 (cons t (cat "  mov " (x64-r64 (nth 1 it)) ", qword ptr " (x64-idxmem (nth 2 it) (nth 3 it) 1 (x64-idx-disp it)) "\n")))
-          (188 (cons t (cat "  mov qword ptr " (x64-idxmem (nth 1 it) (nth 2 it) 1 (x64-idx-disp it)) ", " (x64-r64 (nth 3 it)) "\n")))
-          (189 (cons t (cat "  tzcnt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (191 (cons t "  .p2align 5\n"))
-          ((210 211) (fmt-x64-vsib it))
-          (261 (cons t (cat "  movsxd " (x64-r64 (nth 1 it)) ", dword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (263 (cons t (cat "  bt " (x64-r64 (nth 1 it)) ", " (x64-r64 (nth 2 it)) "\n")))
-          (267 (cons t "  .p2align 6\n"))
-          ((279 280 281 282 283)
-           (cons t (cat (case op (279 "  add ") (280 "  sub ") (281 "  or ") (282 "  and ") (else "  imul "))
-                        (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) "\n")))
-          (284 (cons t (cat "  imul " (x64-r32 (nth 1 it)) ", " (x64-r32 (nth 2 it)) ", " (str (nth 3 it)) "\n")))
-          ((285 286) (cons t (cat (if (fx= op 285) "  shl " "  shr ") (x64-r32 (nth 1 it)) ", " (str (nth 2 it)) "\n")))
-          (287 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-idxmem (nth 2 it) (nth 3 it) (fxshl 1 (nth 4 it)) (nth 5 it)) "\n")))
-          (288 (cons t (cat "  lea " (x64-r32 (nth 1 it)) ", " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (388 (cons t (cat "  cmp " (x64-r64 (nth 1 it)) ", qword ptr " (x64-mem (nth 2 it) (nth 3 it)) "\n")))
-          (else (cons nil (cat "unsupported x64 MIR opcode in TCB MIR->GAS printer: " (str op))))))))
-
-  (def- emit-x64-mir-insts ((xs any) (acc (list str))) -> any
-    (if (not (pairp xs)) (cons t (string-join (reverse acc) ""))
-      (let ((r (fmt-x64-mir-inst (car xs))))
-        (if (not (car r)) r (emit-x64-mir-insts (cdr xs) (cons (cdr r) acc))))))
-
   (def- check-all-seen ((ks (list str)) (seen (map str bool))) -> any
     (cond ((null ks) (cons t "ok"))
           ((not (has seen (car ks))) (cons nil (cat "verified MIR function missing from tv_x64_obj_mir.sexp: " (car ks))))
@@ -271,33 +117,6 @@
 
   (def- str-list-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (str-list-set (cdr xs) (put m (car xs) t))))
-
-  ;; Pre-index x86-64 MIR functions once into `lbl -> fe` (`O(F)` instead of `O(F^2)`).
-  (def- index-x64-mir-fns ((mfns any) (m (map str any))) -> (map str any)
-    (if (not (pairp mfns)) m
-      (let ((fe (car mfns)))
-        (index-x64-mir-fns (cdr mfns)
-          (if (and (pairp fe) (stringp (nth 0 fe))) (put m (nth 0 fe) fe) m)))))
-
-  (def- emit-x64-mir-req-loop ((req (list str)) (fn-m (map str any)) (acc (list str))) -> any
-    (if (null req) (cons t (string-join (reverse acc) ""))
-      (let ((lbl (car req)))
-        (if (not (has fn-m lbl))
-          (cons nil (cat "required MIR function missing from tv_x64_obj_mir.sexp: " lbl))
-          (let* ((fe (get fn-m lbl))
-                 (insts (nth 4 fe))
-                 (has-lbl0 (and (pairp insts) (pairp (car insts)) (fx= (car (car insts)) 0)
-                                (equal (x64-lbl (nth 1 (car insts))) lbl)))
-                 (hdr (cat ".global " lbl "\n.type " lbl ", @function\n" (if has-lbl0 "" (cat lbl ":\n"))))
-                 (r (emit-x64-mir-insts insts nil)))
-            (if (not (car r)) (cons nil (cat "MIR->GAS failed for " lbl ": " (cdr r)))
-              (emit-x64-mir-req-loop (cdr req) fn-m
-                (cons (cat hdr (cdr r) ".size " lbl ", .-" lbl "\n  .p2align 4\n") acc))))))))
-
-  (def emit-x64-mir-to-gas ((mir-sx any) (req-lbls (list str))) -> any
-    (let* ((mfns (if (and (pairp mir-sx) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx) nil))
-           (fn-m (index-x64-mir-fns mfns (map))))
-      (emit-x64-mir-req-loop req-lbls fn-m (list ".intel_syntax noprefix\n.text\n"))))
 
   ;; ============================================================================
   ;; 3. Authoritative x86-64 Template Runtime Tail Verifier (Kills B-C2 / C-C3!)
@@ -862,7 +681,7 @@
           (cons nil (cat "pinned template runtime symbol placed below rt-base (layout bypass): " nm " at .text+0x" (str sv)))
           (check-no-tmpl-sym-below-rt-base (cdr syms) tx-bs ncode-sz rt-base text-sz rt-va-set rel-m o1 o2)))))
 
-  ;; Verify 100% of `[rt-base, text-sz)` against SHA-256-pinned `src/xa_air_rt_x64_tmpl_*.aln` shards,
+  ;; Verify 100% of `[rt-base, text-sz)` against SHA-256-pinned `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_*.aln` shards,
   ;; AND independently verify ZERO pinned template routines were placed below `rt-base` (even if `rt-base == text-sz`!).
   ;; Returns `(cons 'ok used-rela-offs-map)`, `(cons 'infra err)`, or `(cons 'reject err)`.
   (def verify-x64-tmpl-rt-tail ((root str) (tx-bs str) (ro-bs str) (da-bs str) (ncode-sz i64) (rt-base i64) (text-sz i64)
@@ -2296,20 +2115,25 @@
         ((s/starts-with s "0x")
          (if (fx> n 2) (x64t-parse-digits s 2 n 16 0) nil))
         ((s/starts-with s "-")
-         (let ((r (x64t-parse-digits s 1 n 10 0))) (if (and (fx> n 1) (pairp r)) (cons t (- 0 (cdr r))) nil)))
+         (let ((r (if (and (fx> n 2) (fx= (byte s 1) 48)) nil (x64t-parse-digits s 1 n 10 0))))
+           (if (and (fx> n 1) (pairp r)) (cons t (- 0 (cdr r))) nil)))
+        ((and (fx> n 1) (fx= (byte s 0) 48)) nil)
         (t (x64t-parse-digits s 0 n 10 0)))))
 
-  ;; Extract `[base + off]` slot offset string (`"0"`, `"8"`, `"16"`, ...) for `[rsp...]` or `[r10...]`, or `""`!
+  ;; Extract canonical `QWORD PTR [base + off]` slot offset string (`"0"`, `"8"`, `"16"`, ...), or `""`!
+  ;; Strictly enforces `QWORD PTR ` width and exact closing `]` at end-of-string (zero sub-64-bit / trailing-junk bypass!).
   (def- x64t-extract-slot-off ((mem str) (base str)) -> str
-    (let ((pb (s/index-of mem (cat "[" base))))
-      (if (fx< pb 0) ""
-        (let* ((after (sub mem (fx+ pb (fx+ 1 (len base))) (len mem)))
+    (let ((pfx (cat "QWORD PTR [" base)))
+      (if (not (s/starts-with mem pfx)) ""
+        (let* ((after (sub mem (len pfx) (len mem)))
                (rb (s/index-of after "]")))
-          (if (fx< rb 0) ""
+          (if (not (fx= rb (fx- (len after) 1))) ""
             (let ((mid (s/trim (sub after 0 rb))))
               (cond
                 ((equal mid "") "0")
-                ((s/starts-with mid "+") (s/trim (sub mid 1 (len mid))))
+                ((s/starts-with mid "+")
+                 (let ((v (x64t-parse-imm (sub mid 1 (len mid)))))
+                   (if (and (pairp v) (fixnump (cdr v)) (fx>= (cdr v) 0)) (str (cdr v)) "")))
                 (t ""))))))))
 
   ;; Parse `mov rax,<imm>` / `xor eax,eax` / `xor rax,rax` -> `(cons t val)` or `nil`.
@@ -2331,9 +2155,36 @@
           (if (and (fx> rb 0) (s/starts-with rest "+"))
             (s/trim (sub rest 1 rb)) "")))))
 
+  ;; Virtual incoming stack-arg key `stk<j>` (SysV C param `6 + j`) or the `gs200` extra-arg-count obligation.
+  (def- x64t-stk-arg-p ((r str)) -> bool (and (fx> (len r) 3) (equal (sub r 0 3) "stk")))
+  (def- x64t-stk-idx ((r str)) -> i64 (fx+ 6 (int (sub r 3 (len r)))))
+
+  ;; Register-only C args (excludes virtual `stk<j>` / `gs200` obligations) for the pre-enter spill check.
+  (def- x64t-reg-args ((ks (list str)) (acc (list str))) -> (list str)
+    (cond ((null ks) (reverse acc))
+          ((or (x64t-stk-arg-p (car ks)) (equal (car ks) "gs200")) (x64t-reg-args (cdr ks) acc))
+          (t (x64t-reg-args (cdr ks) (cons (car ks) acc)))))
+
+  ;; Bind each `stk<j>` to its canonical entry-relative depth `-(8 + 8j)` (`-8`, `-16`, ...) when `r10 := rsp` captures the frame.
+  (def- x64t-bind-stk-slots ((ks (list str)) (sp-m (map str str))) -> (map str str)
+    (cond ((null ks) sp-m)
+          ((x64t-stk-arg-p (car ks))
+           (x64t-bind-stk-slots (cdr ks) (put sp-m (car ks) (str (fx- 0 (fx+ 8 (fx* 8 (fx- (x64t-stk-idx (car ks)) 6))))))))
+          (t (x64t-bind-stk-slots (cdr ks) sp-m))))
+
+  (def- x64t-count-stk ((ks (list str)) (n i64)) -> i64
+    (cond ((null ks) n) ((x64t-stk-arg-p (car ks)) (x64t-count-stk (cdr ks) (fx+ n 1))) (t (x64t-count-stk (cdr ks) n))))
+
+  ;; Exact `gs:[off]` displacement of a canonical `QWORD PTR gs:[off]` operand, or -1 (rejects BYTE/DWORD PTR & extra terms!).
+  (def- x64t-gs-off ((op str)) -> i64
+    (if (not (s/starts-with op "QWORD PTR gs:[")) -1
+      (let* ((rest (sub op 14 (len op))) (rb (s/index-of rest "]"))
+             (v (if (and (fx> rb 0) (fx= rb (fx- (len rest) 1))) (x64t-parse-imm (sub rest 0 rb)) nil)))
+        (if (and (pairp v) (fixnump (cdr v)) (fx>= (cdr v) 0)) (cdr v) -1))))
+
   (def- x64t-param-type-of-reg ((r str) (ptys (list str))) -> str
     (let ((idx (cond ((equal r "rdi") 0) ((equal r "rsi") 1) ((equal r "rdx") 2)
-                     ((equal r "rcx") 3) ((equal r "r8") 4) ((equal r "r9") 5) (t -1))))
+                     ((equal r "rcx") 3) ((equal r "r8") 4) ((equal r "r9") 5) ((x64t-stk-arg-p r) (x64t-stk-idx r)) (t -1))))
       (if (and (fx>= idx 0) (fx< idx (length ptys))) (nth idx ptys) "")))
 
   (def- x64t-int-shl-ok-p ((pty str)) -> bool
@@ -2387,11 +2238,93 @@
           ((or (equal pty "str") (equal pty "cstr") (equal pty "c-str")) (equal fn "rt_ffi_cstr_to_val"))
           (t nil)))
 
-  (def- x64t-sort-strs-ins ((x str) (xs (list str))) -> (list str)
-    (cond ((null xs) (list x)) ((fx<= (s/cmp x (car xs)) 0) (cons x xs)) (t (cons (car xs) (x64t-sort-strs-ins x (cdr xs))))))
+  ;; O(k log k) merge sort on string lists (eliminates quadratic sorting in `x64t-state-key`!).
+  (def- x64t-msplit ((xs (list str)) (a (list str)) (b (list str)) (flip bool)) -> any
+    (cond
+      ((null xs) (cons a b))
+      (flip (x64t-msplit (cdr xs) (cons (car xs) a) b nil))
+      (t (x64t-msplit (cdr xs) a (cons (car xs) b) t))))
 
-  (def- x64t-sort-strs ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (x64t-sort-strs (cdr xs) (x64t-sort-strs-ins (car xs) acc))))
+  (def- x64t-mmerge ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((fx<= (s/cmp (car a) (car b)) 0) (x64t-mmerge (cdr a) b (cons (car a) acc)))
+          (t (x64t-mmerge a (cdr b) (cons (car b) acc)))))
+
+  (def- x64t-sort-strs ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (x64t-msplit xs nil nil t)))
+        (x64t-mmerge (x64t-sort-strs (car sp)) (x64t-sort-strs (cdr sp)) nil))))
+
+  ;; Strict 8-byte x86-64 `push` operand whitelist: 64-bit GPR (excl. `rsp`) or signed 32-bit immediate (`-2^31..2^31-1`).
+  ;; Rejects 16-bit `push ax`, segment pushes, and memory pushes so stack depth always advances by exact 8 bytes!
+  (def- x64t-gpr64-p ((r str)) -> bool
+    (or (equal r "rax") (equal r "rcx") (equal r "rdx") (equal r "rbx") (equal r "rbp") (equal r "rsi") (equal r "rdi")
+        (equal r "r8") (equal r "r9") (equal r "r10") (equal r "r11") (equal r "r12") (equal r "r13") (equal r "r14") (equal r "r15")))
+
+  (def- x64t-push-ok-p ((op str)) -> bool
+    (or (x64t-gpr64-p op)
+        (let ((v (x64t-parse-imm op)))
+          (and (pairp v) (fixnump (cdr v)) (>= (cdr v) -2147483648) (<= (cdr v) 2147483647)))))
+
+  ;; Positive non-memory operand classifiers (reject ALL `[...]`, bracketless `gs:N`/`fs:N`, `PTR`, & symbolic operands!).
+  (def- x64t-xmm-p ((r str)) -> bool
+    (or (equal r "xmm0") (equal r "xmm1") (equal r "xmm2") (equal r "xmm3") (equal r "xmm4") (equal r "xmm5")
+        (equal r "xmm6") (equal r "xmm7") (equal r "xmm8") (equal r "xmm9") (equal r "xmm10") (equal r "xmm11")
+        (equal r "xmm12") (equal r "xmm13") (equal r "xmm14") (equal r "xmm15")))
+
+  (def- x64t-reg-p ((r str)) -> bool
+    (let ((c (x64t-canon-reg r))) (or (equal c "rsp") (x64t-gpr64-p c) (x64t-xmm-p r))))
+
+  (def- x64t-nonmem-op-p ((op str)) -> bool
+    (or (x64t-reg-p op) (pairp (x64t-parse-imm op))))
+
+  ;; Seed `raw61` pure-leaf slow-path `rdy-m` ONLY with parameters needing no 61/60-bit range check.
+  (def- x64t-no-rng-args ((ks (list str)) (ptys (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ks) m
+      (let* ((k (car ks)) (p (x64t-param-type-of-reg k ptys))
+             (needs (or (equal p "i64") (equal p "int") (equal p "u64") (equal p "c-ptr"))))
+        (x64t-no-rng-args (cdr ks) ptys (if needs m (put m k t))))))
+
+  ;; Verify every depth string in `ds` lies strictly outside `[lo, hi]`.
+  (def- x64t-depths-outside-p ((ds (list str)) (lo i64) (hi i64)) -> bool
+    (if (null ds) t
+      (let ((d (int (car ds))))
+        (if (and (fx>= d lo) (fx<= d hi)) nil (x64t-depths-outside-p (cdr ds) lo hi)))))
+
+  (def- x64t-map-vals ((m (map str str)) (ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc (x64t-map-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Prove `sysv_entry` 15-slot TC record + saved `r10` `[lo, hi]` is disjoint from GC header, `sp-m`, `fp-m`, and outer `gs_rest` slots `[r10b-144, r10b-112]`.
+  (def- x64t-rec-disjoint-p ((lo i64) (hi i64) (bpb i64) (sp-m (map str str)) (fp-m (map str str)) (r10b i64)) -> bool
+    (and (fx>= r10b 152) (or (fx<= bpb 0) (fx> lo (fx+ bpb 8)))
+         (or (fx< hi (fx- r10b 144)) (fx> lo (fx- r10b 112)))
+         (x64t-depths-outside-p (x64t-map-vals sp-m (map-keys sp-m) nil) lo hi)
+         (x64t-depths-outside-p (map-keys fp-m) lo hi)))
+
+  ;; Verify all `m` GC root slots `[rbp-16 .. rbp-8*(m+1)]` (`depths bpb+16 .. bpb+8*(m+1)`) are nil- or arg-initialized in `fp-m`.
+  (def- x64t-gc-slots-init-p ((bpb i64) (i i64) (m i64) (fp-m (map str str))) -> bool
+    (if (fx> i m) t
+      (and (has fp-m (str (fx+ bpb (fx* 8 (fx+ i 1))))) (x64t-gc-slots-init-p bpb (fx+ i 1) m fp-m))))
+
+  ;; Clear caller/callee context bits in 25-bit `gss` (`0..24`) when any destination register in `ds` is written.
+  ;; Bits: 0..2=gs_rest slots, 3..7=r12/r13/rbx/r14/r15, 8=rdx_gs, 9=tc70032_wr, 10=gs_cond,
+  ;;       11=rsi_catf, 12=rdx_catr, 13=gc_push0, 14=gc_need_cnt, 15=gc_hdr_ok, 16..23=gc_slots_m, 24=sysv_exit_req.
+  (def- x64t-gss-clob ((gss i64) (ds (list str))) -> i64
+    (if (null ds) gss
+      (let* ((r (car ds))
+             (bit (cond ((equal r "r12") 8) ((equal r "r13") 16) ((equal r "rbx") 32)
+                        ((equal r "r14") 64) ((equal r "r15") 128)
+                        ((equal r "rsi") 2048) ((equal r "rdx") 4352) (t 0))))
+        (x64t-gss-clob (if (fx> bit 0) (fxand gss (fx- 33554431 bit)) gss) (cdr ds)))))
+
+  ;; Clear `gs_rest` slot bits `1/2/4` when a generic store writes `[base-112]`, `[base-120]`, or `[base-128]`.
+  (def- x64t-gss-wr ((gss i64) (d i64) (base i64)) -> i64
+    (if (fx< base 152)
+      gss
+      (let* ((g1 (if (fx= d (fx- base 112)) (fxand gss 33554430) gss))
+             (g2 (if (fx= d (fx- base 120)) (fxand g1 33554429) g1)))
+        (if (fx= d (fx- base 128)) (fxand g2 33554427) g2))))
 
   (def- x64t-map-sig ((ks (list str)) (m (map str str)) (acc (list str))) -> str
     (if (null ks) (string-join (reverse acc) ",")
@@ -2401,27 +2334,108 @@
     (if (null ks) (string-join (reverse acc) ",")
       (x64t-bmap-sig (cdr ks) m (if (has m (car ks)) (cons (car ks) acc) acc))))
 
-  ;; Complete 23-field x86-64 trampoline state key (incl. `fp-m`, `echk`, `r10-ok`, `r10-slot`, `rng-m`,
-  ;; `r11-st`, `cmp-rng`, `bool-st`, `rdi-ret`, `sp-bal`, `r10-bal`, `rdi-raw`, `rax-tc`, `ext-m`!).
+  ;; Extract canonical negative `QWORD PTR [base - k]` offset (`k >= 8`, 8-byte aligned, no index/trailing junk), or -1.
+  (def- x64t-extract-neg-slot-off ((mem str) (base str)) -> i64
+    (let ((pfx (cat "QWORD PTR [" base)))
+      (if (not (s/starts-with mem pfx)) -1
+        (let* ((after (sub mem (len pfx) (len mem)))
+               (rb (s/index-of after "]")))
+          (if (not (fx= rb (fx- (len after) 1))) -1
+            (let ((mid (s/trim (sub after 0 rb))))
+              (if (not (s/starts-with mid "-")) -1
+                (let ((v (x64t-parse-imm (sub mid 1 (len mid)))))
+                  (if (and (pairp v) (fixnump (cdr v)) (fx>= (cdr v) 8) (fx= (mod (cdr v) 8) 0)) (cdr v) -1)))))))))
+
+  (def- x64t-cs-reg-p ((r str)) -> bool
+    (or (equal r "rbx") (equal r "rbp") (equal r "r12") (equal r "r13") (equal r "r14") (equal r "r15")))
+
+  (def- x64t-cs-has-p ((r str) (cs (list any))) -> bool
+    (cond ((null cs) nil) ((equal (car (car cs)) r) t) (t (x64t-cs-has-p r (cdr cs)))))
+
+  (def- x64t-p0-hi ((cs (list any))) -> i64 (if (null cs) 0 (cdr (car cs))))
+
+  (def- x64t-cs-clobber-ok-p ((ds (list str)) (cs (list any))) -> bool
+    (cond ((null ds) t)
+          ((and (x64t-cs-reg-p (car ds)) (not (x64t-cs-has-p (car ds) cs))) nil)
+          (t (x64t-cs-clobber-ok-p (cdr ds) cs))))
+
+  ;; Resolve ANY canonical `QWORD PTR [base +/- imm]` (`base` in `rsp`/`rbp`/`r10`, decimal or hex, 8-byte aligned, no index)
+  ;; to its ONE unified entry-relative stack depth `d = entry_rsp - addr` (`(cons t d)`), or `nil`!
+  ;; Eliminates all base-register (`rsp`/`rbp`/`r10`) and decimal-vs-hex string-spelling aliasing.
+  (def- x64t-slot-depth ((op str) (spb i64) (bpb i64) (r10ok bool) (r10b i64)) -> any
+    (let* ((s-sp (x64t-extract-slot-off op "rsp"))
+           (k-sp (x64t-extract-neg-slot-off op "rsp"))
+           (s-bp (if (fx> bpb 0) (x64t-extract-slot-off op "rbp") ""))
+           (k-bp (if (fx> bpb 0) (x64t-extract-neg-slot-off op "rbp") -1))
+           (s-10 (if (and r10ok (fx> r10b 0)) (x64t-extract-slot-off op "r10") ""))
+           (k-10 (if (and r10ok (fx> r10b 0)) (x64t-extract-neg-slot-off op "r10") -1)))
+      (cond
+        ((and (not (equal s-sp "")) (fx= (mod (int s-sp) 8) 0)) (cons t (fx- spb (int s-sp))))
+        ((fx> k-sp 0) (cons t (fx+ spb k-sp)))
+        ((and (not (equal s-bp "")) (fx= (mod (int s-bp) 8) 0)) (cons t (fx- bpb (int s-bp))))
+        ((fx> k-bp 0) (cons t (fx+ bpb k-bp)))
+        ((and (not (equal s-10 "")) (fx= (mod (int s-10) 8) 0)) (cons t (fx- r10b (int s-10))))
+        ((fx> k-10 0) (cons t (fx+ r10b k-10)))
+        (t nil))))
+
+  ;; Extract entry-relative depth `bpb + k` from `lea rdi, [rbp - k]` (`k >= 8`, 8-byte aligned, decimal or hex), or `0`.
+  (def- x64t-lea-rbp-neg-depth ((rhs str) (bpb i64)) -> i64
+    (if (or (fx<= bpb 0) (not (s/starts-with rhs "[rbp"))) 0
+      (let* ((after (sub rhs 4 (len rhs))) (rb (s/index-of after "]")))
+        (if (not (fx= rb (fx- (len after) 1))) 0
+          (let ((mid (s/trim (sub after 0 rb))))
+            (if (not (s/starts-with mid "-")) 0
+              (let ((v (x64t-parse-imm (sub mid 1 (len mid)))))
+                (if (and (pairp v) (fixnump (cdr v)) (fx>= (cdr v) 8) (fx= (mod (cdr v) 8) 0))
+                  (fx+ bpb (cdr v)) 0))))))))
+
+  ;; Unified write-protection guard on canonical entry-relative depth `d`:
+  ;; strictly below caller/retaddr (`d > 0`) & all Phase-0 callee-saved slots (`d > p0-hi`), within own frame (`d <= spb`),
+  ;; never hitting GC root-frame header `[rbp]`/`[rbp-8]` (`bpb`/`bpb+8`) once `r10b > 0`, never hitting saved `r10sl`,
+  ;; never hitting the 15-slot `sysv_entry` TC save record `[srec, srec + 112]`, and never hitting outer `gs_rest` `[r10b-144, r10b-112]`!
+  (def- x64t-wr-depth-ok-p ((d i64) (spb i64) (bpb i64) (cs (list any)) (r10sl i64) (srec i64) (r10b i64)) -> bool
+    (and (fx> d (x64t-p0-hi cs)) (fx<= d spb)
+         (or (fx<= r10b 0) (fx<= bpb 0) (and (not (fx= d bpb)) (not (fx= d (fx+ bpb 8)))))
+         (or (fx<= r10sl 0) (not (fx= d r10sl)))
+         (or (fx<= srec 0)
+             (and (or (fx< d srec) (fx> d (fx+ srec 112)))
+                  (or (fx<= r10b 144) (fx< d (fx- r10b 144)) (fx> d (fx- r10b 112)))))))
+
+  ;; Verify exact LIFO callee-saved restoration on `pop <op>` at depth `spb` -> `(t . cs1)` or `nil`.
+  (def- x64t-pop-cs ((op str) (ds (list str)) (spb i64) (cs (list any))) -> any
+    (cond
+      ((or (not (fx= (length ds) 1)) (not (equal (car ds) op)) (equal op "rsp") (equal op "rax")) nil)
+      ((and (pairp cs) (fx= (cdr (car cs)) spb))
+       (if (equal op (car (car cs))) (cons t (cdr cs)) nil))
+      ((and (fx> spb (x64t-p0-hi cs)) (not (x64t-cs-reg-p op))) (cons t cs))
+      (t nil)))
+
+  (def- x64t-cs-sig ((cs (list any)) (acc (list str))) -> str
+    (if (null cs) (string-join (reverse acc) ",")
+      (x64t-cs-sig (cdr cs) (cons (cat (car (car cs)) "@" (str (cdr (car cs)))) acc))))
+
+  ;; Complete 28-field x86-64 trampoline state key (ALL stack slots keyed by canonical integer depth `entry_rsp - addr`!).
   (def- x64t-state-key ((lbl str) (arg-ks (list str)) (st any)) -> str
     (let ((fp-m (nth 10 st)))
       (cat lbl "|" (str (nth 0 st)) "|" (x64t-map-sig arg-ks (nth 1 st) nil) "|"
            (x64t-bmap-sig arg-ks (nth 2 st) nil) "|" (x64t-bmap-sig arg-ks (nth 3 st) nil) "|"
-           (format-sexp (nth 4 st)) "|" (nth 5 st) "|" (if (nth 6 st) "1" "0") "|"
+           (format-sexp (nth 4 st)) "|" (str (nth 5 st)) "|" (if (nth 6 st) "1" "0") "|"
            (if (nth 7 st) "1" "0") "|" (sym-name (nth 8 st)) "|" (str (nth 9 st)) "|"
-           (x64t-map-sig (x64t-sort-strs (map-keys fp-m) nil) fp-m nil) "|"
-           (if (nth 11 st) "1" "0") "|" (nth 12 st) "|" (x64t-amap-sig arg-ks (nth 13 st) nil) "|"
+           (x64t-map-sig (x64t-sort-strs (map-keys fp-m)) fp-m nil) "|"
+           (if (nth 11 st) "1" "0") "|" (str (nth 12 st)) "|" (x64t-amap-sig arg-ks (nth 13 st) nil) "|"
            (format-sexp (nth 14 st)) "|" (format-sexp (nth 15 st)) "|"
            (str (nth 16 st)) "|" (if (nth 17 st) "1" "0") "|" (str (nth 18 st)) "|" (str (nth 19 st)) "|"
-           (nth 20 st) "|" (if (nth 21 st) "1" "0") "|" (x64t-amap-sig (cons "rax" arg-ks) (nth 22 st) nil))))
+           (nth 20 st) "|" (if (nth 21 st) "1" "0") "|" (x64t-amap-sig (cons "rax" arg-ks) (nth 22 st) nil) "|"
+           (str (nth 23 st)) "|" (x64t-cs-sig (nth 24 st) nil) "|" (str (nth 25 st)) "|" (str (nth 26 st)) "|" (str (nth 27 st)))))
 
-  ;; Build a 23-field x86-64 trampoline verifier state vector concisely.
+  ;; Build a 28-field x86-64 trampoline verifier state vector concisely.
   (def- x64t-mk-st ((ph i64) (sp-m (map str str)) (raw-m (map str bool)) (rdy-m (map str bool))
-                    (rax-s any) (rslot str) (rok bool) (rin bool) (echk any) (eval i64)
-                    (fp-m (map str str)) (r10ok bool) (r10sl str) (rng-m (map str any))
+                    (rax-s any) (rslot i64) (rok bool) (rin bool) (echk any) (eval i64)
+                    (fp-m (map str str)) (r10ok bool) (r10sl i64) (rng-m (map str any))
                     (r11s any) (crng any) (bst i64) (rdir bool) (spb i64) (r10b i64)
-                    (rdiraw str) (raxtc bool) (ext-m (map str any))) -> any
-    (list ph sp-m raw-m rdy-m rax-s rslot rok rin echk eval fp-m r10ok r10sl rng-m r11s crng bst rdir spb r10b rdiraw raxtc ext-m))
+                    (rdiraw str) (raxtc bool) (ext-m (map str any)) (bpb i64) (cs (list any))
+                    (srec i64) (rdibp i64) (gss i64)) -> any
+    (list ph sp-m raw-m rdy-m rax-s rslot rok rin echk eval fp-m r10ok r10sl rng-m r11s crng bst rdir spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss))
 
   ;; Phase-1 ALU/shift/marshaling sub-helper (keeps `x64t-step-p1` <= 120 LOC for Phase 0).
   (def- x64t-step-p1-alu ((ins str) (mn str) (lhs str) (rhs str) (ds (list str))
@@ -2430,29 +2444,31 @@
            (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st)) (rng-m (nth 13 st))
            (r11s (nth 14 st)) (spb (nth 18 st)) (r10b (nth 19 st))
            (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st))
-           (r64-32 (if (and (equal mn "mov") (equal lhs rhs)) (x64t-reg64-of-32 lhs) "")))
+           (bpb (nth 23 st)) (cs (nth 24 st)) (srec (nth 25 st)) (rdibp (nth 26 st)) (gss (nth 27 st))
+           (r64-32 (if (and (equal mn "mov") (equal lhs rhs)) (x64t-reg64-of-32 lhs) ""))
+           (wd (if (and (equal mn "mov") (fx>= (s/index-of lhs "[") 0)) (x64t-slot-depth lhs spb bpb r10ok r10b) nil))
+           (rd (if (and (equal mn "mov") (fx>= (s/index-of rhs "[") 0)) (x64t-slot-depth rhs spb bpb r10ok r10b) nil))
+           (gbase (if (fx> r10b 0) r10b spb)))
       (cond
         ((and (equal mn "mov") (equal lhs "rax")
               (or (and (equal rhs "rdi") (not (equal rdiraw ""))) (has raw-m rhs)))
          (let ((src (if (and (equal rhs "rdi") (not (equal rdiraw ""))) rdiraw rhs)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'raw src) "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil (x64t-drop-ds '("rax") ext-m)) edges)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'raw src) 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil (x64t-drop-ds '("rax") ext-m) bpb cs srec rdibp gss) edges)))
         ((and (equal mn "mov") (equal lhs "rdi") (has raw-m rhs))
          (let ((rdy1 (if (and (not (equal rhs "rdi")) (has rdy-m "rdi")) (x64t-drop-key rdy-m "rdi" (map-keys rdy-m) (map)) rdy-m)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy1 rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rhs raxtc (x64t-drop-ds '("rdi") ext-m)) edges)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy1 rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rhs raxtc (x64t-drop-ds '("rdi") ext-m) bpb cs srec 0 gss) edges)))
         ((and (equal mn "movsxd") (not (equal (x64t-reg32-of lhs) "")) (equal rhs (x64t-reg32-of lhs))
-              (or (has raw-m lhs) (and (equal lhs "rax") (pairp rax-s) (eq (car rax-s) 'raw))))
-         (let ((raxtc1 (if (equal lhs "rax") nil raxtc))
-               (rdir1 (if (equal lhs "rdi")
-                        (if (and (equal rdiraw "rdi") (equal (x64t-param-type-of-reg "rdi" ptys) "i32")) "rdi" "")
-                        rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m lhs 'sext32)) edges)))
+              (or (and (has raw-m lhs) (equal (x64t-param-type-of-reg lhs ptys) "i32"))
+                  (and (equal lhs "rax") (pairp rax-s) (eq (car rax-s) 'raw) (equal (x64t-param-type-of-reg (cdr rax-s) ptys) "i32"))))
+         (let ((raxtc1 (if (equal lhs "rax") nil raxtc)) (rdibp1 (if (equal lhs "rdi") 0 rdibp))
+               (rdir1 (if (equal lhs "rdi") (if (equal rdiraw "rdi") "rdi" "") rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m lhs 'sext32) bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
         ((and (not (equal r64-32 ""))
-              (or (has raw-m r64-32) (and (equal r64-32 "rax") (pairp rax-s) (eq (car rax-s) 'raw))))
-         (let ((raxtc1 (if (equal r64-32 "rax") nil raxtc))
-               (rdir1 (if (equal r64-32 "rdi")
-                        (if (and (equal rdiraw "rdi") (equal (x64t-param-type-of-reg "rdi" ptys) "u32")) "rdi" "")
-                        rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m r64-32 'zext32)) edges)))
+              (or (and (has raw-m r64-32) (equal (x64t-param-type-of-reg r64-32 ptys) "u32"))
+                  (and (equal r64-32 "rax") (pairp rax-s) (eq (car rax-s) 'raw) (equal (x64t-param-type-of-reg (cdr rax-s) ptys) "u32"))))
+         (let ((raxtc1 (if (equal r64-32 "rax") nil raxtc)) (rdibp1 (if (equal r64-32 "rdi") 0 rdibp))
+               (rdir1 (if (equal r64-32 "rdi") (if (equal rdiraw "rdi") "rdi" "") rdiraw)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc1 (put ext-m r64-32 'zext32) bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
         ((and (equal ins "shl rax,3") (pairp rax-s) (eq (car rax-s) 'raw)
               (x64t-int-shl-ok-p (x64t-param-type-of-reg (cdr rax-s) ptys)))
          (let* ((a (cdr rax-s)) (pty (x64t-param-type-of-reg a ptys))
@@ -2462,27 +2478,32 @@
                 (tag (if (or (equal pty "i32") (equal pty "u32")) 'marsh 'shl3)))
            (if (not ok-e)
              (cons nil (cat "x86-64 shl rax,3 missing width extension for " pty " in " ctx))
-             (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons tag a) "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m) edges))))
+             (list t (x64t-mk-st 1 sp-m raw-m rdy-m (cons tag a) 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m bpb cs srec rdibp gss) edges))))
         ((and (equal mn "mov") (equal lhs "r11")
               (or (and (equal rhs "rdi") (not (equal rdiraw ""))) (has raw-m rhs)))
          (let ((src (if (and (equal rhs "rdi") (not (equal rdiraw ""))) rdiraw rhs)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'raw src) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'raw src) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges)))
+        ((and (equal mn "mov") (equal lhs "r11") raxtc (fx= (fxand gss 512) 0) (equal (x64t-extract-slot-off rhs "rax") "70032"))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m 'tc70032 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (equal ins "mov r11,rax") (pairp rax-s) (eq (car rax-s) 'shl3))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr rax-s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr rax-s)) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (equal ins "shl r11,3") (pairp r11s) (eq (car r11s) 'raw))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shl3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (equal ins "sar r11,3") (pairp r11s) (eq (car r11s) 'shl3))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'sar3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'sar3 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (or (equal ins "shr r11,60") (equal ins "shr r11,0x3c")) (pairp r11s) (eq (car r11s) 'raw))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shr60 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'shr60 (cdr r11s)) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (equal ins "test r11,r11") (pairp r11s) (eq (car r11s) 'shr60))
          (let ((is-rax-shl (and (pairp rax-s) (eq (car rax-s) 'shl3) (equal (cdr rax-s) (cdr r11s)))))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 'u60 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 'u60 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges)))
+        ((and (equal mn "cmp") raxtc (fx> (fxand gss 256) 0) (fx= (fxand gss 7) 7)
+              (or (and (equal lhs "rdx") (equal rhs "rax")) (and (equal lhs "rax") (equal rhs "rdx"))))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'rdx-rax 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         ((and (equal mn "cmp") (pairp r11s) (eq (car r11s) 'sar3)
-              (or (and (equal lhs (cdr r11s)) (equal rhs "r11")) (and (equal lhs "r11") (equal rhs (cdr r11s)))
+              (or (and (has raw-m (cdr r11s)) (or (and (equal lhs (cdr r11s)) (equal rhs "r11")) (and (equal lhs "r11") (equal rhs (cdr r11s)))))
                   (and (equal rdiraw (cdr r11s)) (or (and (equal lhs "rdi") (equal rhs "r11")) (and (equal lhs "r11") (equal rhs "rdi"))))))
          (let ((is-rax-shl (and (pairp rax-s) (eq (car rax-s) 'shl3) (equal (cdr rax-s) (cdr r11s)))))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 's61 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m) edges)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s (list 's61 (cdr r11s) is-rax-shl) 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges)))
         ((and (equal mn "shl") (equal rhs "3") (has raw-m lhs) (not (has rdy-m lhs))
               (let ((pty (x64t-param-type-of-reg lhs ptys)))
                 (cond ((or (equal pty "i64") (equal pty "int")) (and (has rng-m lhs) (eq (get rng-m lhs) 's61)))
@@ -2491,158 +2512,294 @@
                       ((equal pty "u32") (and (has ext-m lhs) (eq (get ext-m lhs) 'zext32)))
                       (t nil))))
          (let ((raw1 (x64t-drop-key raw-m lhs (map-keys raw-m) (map)))
-               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc ext-m) edges)))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)) (rdibp1 (if (equal lhs "rdi") 0 rdibp)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc ext-m bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
         ((and (equal mn "mov") (equal rhs "rax") (pairp rax-s) (eq (car rax-s) 'marsh) (equal lhs (cdr rax-s)))
          (let ((raw1 (if (has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map)) raw-m))
-               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m)) edges)))
-        ((and (equal mn "mov") (equal rhs "rax") (pairp rax-s) (eq (car rax-s) 'marsh) (fx>= (s/index-of lhs "[rbp") 0))
-         (let ((r10sl1 (if (equal lhs r10sl) "" r10sl)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m 'none "" nil nil 'done 0 (put fp-m lhs (cdr rax-s)) r10ok r10sl1 rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m) edges)))
-        ((and (equal mn "mov") (has arg-m lhs) (has fp-m rhs) (equal (get fp-m rhs) lhs))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)) (rdibp1 (if (equal lhs "rdi") 0 rdibp)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m) bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
+        ((and (equal mn "mov") (equal rhs "rax") (pairp rax-s) (eq (car rax-s) 'marsh) (pairp wd)
+              (x64t-wr-depth-ok-p (cdr wd) spb bpb cs r10sl srec r10b)
+              (not (x64t-map-has-val sp-m (str (cdr wd)) (map-keys sp-m))))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m 'none 0 nil nil 'done 0 (put fp-m (str (cdr wd)) (cdr rax-s)) r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw nil ext-m bpb cs srec rdibp (x64t-gss-wr gss (cdr wd) gbase)) edges))
+        ((and (equal mn "mov") (has arg-m lhs) (pairp rd) (has fp-m (str (cdr rd))) (equal (get fp-m (str (cdr rd))) lhs))
          (let ((raw1 (if (has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map)) raw-m))
-               (rdir1 (if (equal lhs "rdi") "" rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m)) edges)))
+               (rdir1 (if (equal lhs "rdi") "" rdiraw)) (rdibp1 (if (equal lhs "rdi") 0 rdibp)))
+           (list t (x64t-mk-st 1 sp-m raw1 (put rdy-m lhs t) rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdir1 raxtc (x64t-drop-ds (list lhs) ext-m) bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
         ((and (equal mn "mov") (fx>= (s/index-of lhs "[") 0))
-         (let ((sp-o (x64t-extract-slot-off lhs "rsp")))
-           (cond
-             ((and (not (equal sp-o "")) (not (x64t-map-has-val sp-m sp-o (map-keys sp-m))))
-              (list t st edges))
-             ((and raxtc (fx>= (s/index-of lhs "[rax") 0)) (list t st edges))
-             ((fx>= (s/index-of lhs "[rbp") 0)
-              (let ((fp1 (if (has fp-m lhs) (x64t-drop-key fp-m lhs (map-keys fp-m) (map)) fp-m))
-                    (r10sl1 (if (equal lhs r10sl) "" r10sl)))
-                (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp1 r10ok r10sl1 rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
-             (t (cons nil (cat "forbidden memory store in x86-64 phase-1 trampoline " ctx ": " ins))))))
+         (cond
+           ((and raxtc (fx> (fxand gss 256) 0) (fx= (fxand gss 7) 7)
+                 (equal (x64t-extract-slot-off lhs "rax") "70032") (equal rhs "rdx"))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor gss 1536)) edges))
+           ((and (fx> r10b 0) (fx> bpb 0) (pairp wd) (fx= (cdr wd) (fx+ bpb 8))
+                 (fx> (fxand gss 32768) 0) (fx= (fxand (fxshr gss 16) 255) 0)
+                 (fx<= (length ptys) 64) (equal (x64t-parse-imm rhs) (cons t (length ptys))))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor gss (fxshl (length ptys) 16))) edges))
+           ((and (pairp wd) (x64t-wr-depth-ok-p (cdr wd) spb bpb cs r10sl srec r10b)
+                 (not (x64t-map-has-val sp-m (str (cdr wd)) (map-keys sp-m))))
+            (let* ((d (cdr wd)) (dk (str d)) (gcm (fxand (fxshr gss 16) 255))
+                   (is-gc-nil (and (fx> r10b 0) (fx> bpb 0) (fx> gcm 0)
+                                   (fx>= d (fx+ bpb 16)) (fx<= d (fx+ bpb (fx* 8 (fx+ gcm 1))))
+                                   (equal (x64t-parse-imm rhs) (cons t 7))))
+                   (fp1 (cond (is-gc-nil (put fp-m dk "__nil"))
+                              ((has fp-m dk) (x64t-drop-key fp-m dk (map-keys fp-m) (map)))
+                              (t fp-m)))
+                   (g0 (x64t-gss-wr gss d gbase))
+                   (g1 (cond
+                         ((and (fx<= r10b 0) (fx>= spb 152) (fx= d (fx- spb 112)) raxtc (fx> (fxand gss 256) 0) (equal rhs "rdx")) (fxor g0 1))
+                         ((and (fx<= r10b 0) (fx>= spb 152) (fx= d (fx- spb 120)) raxtc (equal rhs "rax")) (fxor g0 2))
+                         ((and (fx<= r10b 0) (fx>= spb 152) (fx= d (fx- spb 128)) (eq r11s 'tc70032) (equal rhs "r11")) (fxor g0 4))
+                         (t g0))))
+              (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp1 r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp g1) edges)))
+           (t (cons nil (cat "forbidden memory store in x86-64 phase-1 trampoline " ctx ": " ins)))))
         ((and (or (equal mn "mov") (equal mn "lea") (equal mn "cmp") (equal mn "test"))
-              (not (x64t-list-has-p ds "rsp")) (not (x64t-list-has-p ds "rbp"))
+              (x64t-reg-p lhs)
+              (or (equal mn "lea")
+                  (x64t-nonmem-op-p rhs)
+                  (and (equal mn "mov") raxtc
+                       (or (and (equal lhs "r12") (equal (x64t-extract-slot-off rhs "rax") "70016"))
+                           (and (equal lhs "r13") (equal (x64t-extract-slot-off rhs "rax") "70024")))))
+              (not (x64t-list-has-p ds "rsp")) (not (x64t-list-has-p ds "rbp")) (x64t-cs-clobber-ok-p ds cs)
               (equal (x64t-dst-hits-map ds raw-m) "") (equal (x64t-dst-hits-map ds rdy-m) ""))
-         (let ((raxs1 (if (x64t-list-has-p ds "rax") 'none rax-s))
-               (raxtc1 (if (x64t-list-has-p ds "rax") nil raxtc))
-               (r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
-               (r11s1 (if (x64t-list-has-p ds "r11") 'none r11s))
-               (rdir1 (if (x64t-list-has-p ds "rdi") "" rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m raxs1 "" nil nil 'done 0 fp-m r10ok1 r10sl rng-m r11s1 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds ds ext-m)) edges)))
+         (let* ((raxs1 (if (x64t-list-has-p ds "rax") 'none rax-s))
+                (raxtc1 (if (x64t-list-has-p ds "rax") nil raxtc))
+                (r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
+                (r11s1 (if (x64t-list-has-p ds "r11") 'none r11s))
+                (rdir1 (if (x64t-list-has-p ds "rdi") "" rdiraw))
+                (rdibp1 (cond ((and (equal mn "lea") (equal lhs "rdi")) (x64t-lea-rbp-neg-depth rhs bpb))
+                              ((x64t-list-has-p ds "rdi") 0) (t rdibp)))
+                (g0 (x64t-gss-clob gss ds))
+                (g1 (cond
+                      ((and (equal mn "mov") raxtc (equal lhs "r12") (equal (x64t-extract-slot-off rhs "rax") "70016")) (fxor g0 8))
+                      ((and (equal mn "mov") raxtc (equal lhs "r13") (equal (x64t-extract-slot-off rhs "rax") "70024")) (fxor g0 16))
+                      ((and (equal mn "mov") (equal lhs "rbx") (equal (x64t-parse-imm rhs) (cons t 7))) (fxor g0 32))
+                      ((and (equal mn "mov") (equal lhs "r14") (equal (x64t-parse-imm rhs) (cons t 7))) (fxor g0 64))
+                      ((and (equal mn "mov") (equal lhs "r15") (equal (x64t-parse-imm rhs) (cons t 7))) (fxor g0 128))
+                      (t g0))))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m raxs1 0 nil nil 'done 0 fp-m r10ok1 r10sl rng-m r11s1 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds ds ext-m) bpb cs srec rdibp1 g1) edges)))
         (t (cons nil (cat "forbidden or arg/slot-clobbering x86-64 phase-1 op in " ctx ": " ins))))))
 
-  ;; Phase-1 step helper with FULL provenance tracking, mandatory `rt_lib_enter`/`rt_leaf_slow_enter` check,
-  ;; `rdi-raw` FFI input binding, `rax-tc` store guarding, and strict width/signedness rules!
-  ;; (Kills Panel A H-1/H-2/M-1, Panel B C2, Panel C H-1!)
+  ;; Phase-1 step helper with unified entry-relative depth, record-disjointness, live `r10`, and `gs_rest`/context provenance!
   (def- x64t-step-p1 ((ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str)) (cfg (map str any))
                       (want-tgt str) (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
                       (is-fast-tgt bool) (raw61-p bool) (ctx str) (st any) (edges (list any))) -> any
-    (let* ((sp-m (nth 1 st)) (raw-m (nth 2 st)) (rdy-m (nth 3 st)) (rax-s (nth 4 st))
-           (echk (nth 8 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st))
-           (rng-m (nth 13 st)) (r11s (nth 14 st)) (spb (nth 18 st)) (r10b (nth 19 st))
-           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st)))
+    (let* ((sp-m (nth 1 st)) (raw-m (nth 2 st)) (rdy-m (nth 3 st)) (rax-s (nth 4 st)) (echk (nth 8 st))
+           (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st)) (rng-m (nth 13 st)) (r11s (nth 14 st))
+           (spb (nth 18 st)) (r10b (nth 19 st)) (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st))
+           (bpb (nth 23 st)) (cs (nth 24 st)) (srec (nth 25 st)) (rdibp (nth 26 st)) (gss (nth 27 st))
+           (wd (if (and (equal mn "mov") (fx>= (s/index-of lhs "[") 0)) (x64t-slot-depth lhs spb bpb r10ok r10b) nil))
+           (rd (if (and (equal mn "mov") (fx>= (s/index-of rhs "[") 0)) (x64t-slot-depth rhs spb bpb r10ok r10b) nil)))
       (cond
         ((not (eq echk 'done))
          (cond
            ((and (equal ins "test rax,rax") (eq echk 'need-je))
-            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'test-je 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'test-je 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
            ((and (equal ins "test rax,rax") (eq echk 'need-jne))
-            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'test-jne 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'test-jne 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
            (t (cons nil (cat "x86-64 trampoline " ctx " omits mandatory enter check (echk=" (sym-name echk) ") before: " ins)))))
         ((equal mn "call")
          (cond
+           ((not (fx= (mod spb 16) 8))
+            (cons nil (cat "x86-64 trampoline " ctx " violates SysV 16-byte stack alignment at call " op " (spb=" (str spb) ")")))
            ((equal op want-tgt)
-            (if (not (x64t-all-in-map arg-ks rdy-m))
-              (cons nil (cat "x86-64 trampoline " ctx " calls " want-tgt " without marshaling all args from exact spill slots"))
-              (let ((rok0 (or is-fast-tgt (equal rty "void"))))
-                (list t (x64t-mk-st 2 sp-m (map) (map) 'none "" rok0 t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))))
+            (cond
+              ((not (x64t-all-in-map arg-ks rdy-m))
+               (cons nil (cat "x86-64 trampoline " ctx " calls " want-tgt " without marshaling all args from exact spill slots")))
+              ((and (fx> srec 0) (or (not (fx= (fxand gss 33016) 33016))
+                                     (not (x64t-gc-slots-init-p bpb 1 (fxand (fxshr gss 16) 255) fp-m))))
+               (cons nil (cat "x86-64 trampoline " ctx " calls " want-tgt " with uninitialized Alien runtime context or GC root slots")))
+              (t (let ((rok0 (or is-fast-tgt (equal rty "void"))))
+                   (list t (x64t-mk-st 2 sp-m (map) (map) 'none 0 rok0 t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 (fxand gss 33548031)) edges)))))
            ((equal op "__xa_x64_tramp_sysv_entry")
-            (list t (x64t-mk-st 1 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
-           ((and (not (equal rdiraw "")) (x64t-param-ffi-ok-p (x64t-param-type-of-reg rdiraw ptys) op))
-            (list t (x64t-mk-st 1 sp-m (map) (map) (cons 'marsh rdiraw) "" nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
+            (if (not (and r10ok (fx>= r10b 152) (fx= (fxand gss 16777216) 0) (fx= (fxand gss 40191) 40191)
+                          (x64t-gc-slots-init-p bpb 1 (fxand (fxshr gss 16) 255) fp-m)
+                          (fx> r10sl 0) (fx> rdibp 0) (fx= (fx+ rdibp 120) r10sl)
+                          (fx> rdibp (x64t-p0-hi cs)) (fx<= (fx+ rdibp 112) spb)
+                          (x64t-rec-disjoint-p rdibp (fx+ rdibp 120) bpb sp-m fp-m r10b)))
+              (cons nil (cat "x86-64 trampoline " ctx " calls __xa_x64_tramp_sysv_entry with invalid/overlapping record, GC header/slots, catch ptrs, r10, or gs_rest/context state"))
+              (list t (x64t-mk-st 1 sp-m (map) (map) 'none 0 nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs rdibp 0 (fxor (fxand gss 16770815) 16777216)) edges)))
+           ((and (not (equal rdiraw "")) (x64t-param-ffi-ok-p (x64t-param-type-of-reg rdiraw ptys) op)
+                 (or (fx<= r10b 0) (and (fx> (fxand gss 32768) 0)
+                                        (x64t-gc-slots-init-p bpb 1 (fxand (fxshr gss 16) 255) fp-m))))
+            (list t (x64t-mk-st 1 sp-m (map) (map) (cons 'marsh rdiraw) 0 nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 (fxand gss 33548031)) edges))
            (t (cons nil (cat "unauthorized x86-64 phase-1 call in " ctx ": " ins)))))
         ((and (equal mn "lea") (or (equal lhs "rsi") (equal lhs "rdx")) (not (equal (x64t-rip-lea-lbl ins) "")))
-         (let ((clbl (x64t-rip-lea-lbl ins)))
-           (if (not (has cfg clbl))
-             (cons nil (cat "x86-64 catch handler label outside wrapper in " ctx ": " clbl))
-             (list t st (cons (cons clbl (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))) edges)))))
-        ((equal ins "mov r10,rsp")
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb spb rdiraw raxtc ext-m) edges))
-        ((and (equal mn "mov") (equal rhs "r10") r10ok (fx>= (s/index-of lhs "[rbp") 0))
-         (let ((fp1 (if (has fp-m lhs) (x64t-drop-key fp-m lhs (map-keys fp-m) (map)) fp-m)))
-           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp1 t lhs rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges)))
-        ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m) edges))
-        ((and (equal mn "mov") r10ok (not (equal (x64t-extract-slot-off rhs "r10") ""))
-              (or (and (has arg-m lhs) (has sp-m lhs) (equal (x64t-extract-slot-off rhs "r10") (get sp-m lhs)))
+         (let* ((clbl (x64t-rip-lea-lbl ins))
+                (srec-c (cond ((fx> srec 0) srec) ((and (fx> rdibp 0) (fx= (fx+ rdibp 120) r10sl)) rdibp) (t 0)))
+                (cbit (if (equal lhs "rsi") 2048 4096))
+                (ceval (if (equal lhs "rsi") 2 3)))
+           (if (or (not (has cfg clbl)) (fx<= srec-c 0))
+             (cons nil (cat "x86-64 catch handler label outside wrapper or missing record in " ctx ": " clbl))
+             (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor (x64t-gss-clob gss ds) cbit))
+                   (cons (cons clbl (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done ceval fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec-c 0 (fxor (fxand gss 16770815) 16777216))) edges)))))
+        ((and (equal ins "mov r10,rsp") (fx<= r10b 0))
+         (list t (x64t-mk-st 1 (x64t-bind-stk-slots arg-ks sp-m) raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb spb rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
+        ((and (equal mn "mov") (equal rhs "r10") r10ok (pairp wd)
+              (x64t-wr-depth-ok-p (cdr wd) spb bpb cs r10sl srec r10b)
+              (not (x64t-map-has-val sp-m (str (cdr wd)) (map-keys sp-m))))
+         (let* ((dk (str (cdr wd)))
+                (fp1 (if (has fp-m dk) (x64t-drop-key fp-m dk (map-keys fp-m) (map)) fp-m))
+                (g1 (x64t-gss-wr gss (cdr wd) (if (fx> r10b 0) r10b spb))))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp1 t (cdr wd) rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp g1) edges)))
+        ((and (equal mn "mov") (equal lhs "r10") (fx> r10sl 0) (pairp rd) (fx= (cdr rd) r10sl))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m t r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
+        ((and (equal mn "mov") r10ok (pairp rd)
+              (not (equal (x64t-extract-slot-off rhs "r10") ""))
+              (or (and (has arg-m lhs) (has sp-m lhs) (equal (str (cdr rd)) (get sp-m lhs)))
                   (and (or (equal lhs "rdi") (equal lhs "rax"))
-                       (not (equal (x64t-find-spill-by-off sp-m (x64t-extract-slot-off rhs "r10") (map-keys sp-m)) "")))))
-         (let* ((off (x64t-extract-slot-off rhs "r10"))
-                (src (x64t-find-spill-by-off sp-m off (map-keys sp-m)))
+                       (not (equal (x64t-find-spill-by-off sp-m (str (cdr rd)) (map-keys sp-m)) "")))))
+         (let* ((dk (str (cdr rd))) (src (x64t-find-spill-by-off sp-m dk (map-keys sp-m)))
                 (same-p (and (has arg-m lhs) (equal lhs src)))
                 (raw1 (cond (same-p (put raw-m lhs t)) ((has raw-m lhs) (x64t-drop-key raw-m lhs (map-keys raw-m) (map))) (t raw-m)))
                 (rdy0 (if (has rdy-m lhs) (x64t-drop-key rdy-m lhs (map-keys rdy-m) (map)) rdy-m))
                 (rdy1 (if (and same-p raw61-p) (put rdy0 lhs t) rdy0))
                 (rng1 (if (has rng-m lhs) (x64t-drop-key rng-m lhs (map-keys rng-m) (map)) rng-m))
-                (raxs1 (if (equal lhs "rax") (cons 'raw src) rax-s))
-                (raxtc1 (if (equal lhs "rax") nil raxtc))
-                (rdir1 (if (equal lhs "rdi") src rdiraw)))
-           (list t (x64t-mk-st 1 sp-m raw1 rdy1 raxs1 "" nil nil 'done 0 fp-m r10ok r10sl rng1 r11s 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds (list lhs) ext-m)) edges)))
-        ((equal mn "push")
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb 8) r10b rdiraw raxtc ext-m) edges))
-        ((and (equal mn "sub") (equal lhs "rsp") (pairp (x64t-parse-imm rhs)))
-         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) r10b rdiraw raxtc ext-m) edges))
-        ((and (equal ins "mov rbp,rsp") (null (map-keys fp-m)) (equal r10sl ""))
-         (list t st edges))
+                (raxs1 (if (equal lhs "rax") (cons 'raw src) rax-s)) (raxtc1 (if (equal lhs "rax") nil raxtc))
+                (rdir1 (if (equal lhs "rdi") src rdiraw)) (rdibp1 (if (equal lhs "rdi") 0 rdibp)))
+           (list t (x64t-mk-st 1 sp-m raw1 rdy1 raxs1 0 nil nil 'done 0 fp-m r10ok r10sl rng1 r11s 'none 0 nil spb r10b rdir1 raxtc1 (x64t-drop-ds (list lhs) ext-m) bpb cs srec rdibp1 (x64t-gss-clob gss ds)) edges)))
+        ((and (equal mn "push") (x64t-push-ok-p op) (fx<= (fx+ spb 8) 1024))
+         (cond
+           ((fx<= r10b 0)
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb 8) r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxand gss 33554424)) edges))
+           ((and (fx= (fxand gss 57344) 0) (equal (x64t-parse-imm op) (cons t 0)))
+            (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb 8) r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor gss 8192)) edges))
+           ((and (fx> (fxand gss 16384) 0) (pairp (x64t-parse-imm op))
+                 (let ((m (cdr (x64t-parse-imm op))))
+                   (and (fx>= m 0) (fx<= m 64) (or (fx= m 0) (fx= m (length ptys))))))
+            (let ((m (cdr (x64t-parse-imm op))))
+              (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb 8) r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor (fxand gss 33538047) (fxor 32768 (fxshl m 16)))) edges)))
+           (t (cons nil (cat "forbidden GC root-frame push in x86-64 phase-1 trampoline " ctx ": " ins)))))
+        ((and (equal mn "sub") (equal lhs "rsp") (pairp (x64t-parse-imm rhs))
+              (fx> (cdr (x64t-parse-imm rhs)) 0) (fx= (mod (cdr (x64t-parse-imm rhs)) 8) 0)
+              (fx<= (fx+ spb (cdr (x64t-parse-imm rhs))) 1024))
+         (let ((g1 (if (fx<= r10b 0) (fxand gss 33554424) gss)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) r10b rdiraw raxtc ext-m bpb cs srec rdibp g1) edges)))
+        ((and (equal ins "mov rbp,rsp") (x64t-cs-has-p "rbp" cs) (null (map-keys fp-m)) (fx<= r10sl 0) (fx<= srec 0)
+              (or (fx<= r10b 0) (and (fx> (fxand gss 8192) 0) (fx= spb (fx+ r10b 8)))))
+         (let ((g1 (if (fx> r10b 0) (fxor (fxand gss 33546239) 16384) gss)))
+           (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m spb cs srec 0 g1) edges)))
+        ((and (equal mn "mov") (equal lhs "r11") (pairp rd) (has fp-m (str (cdr rd))) (x64t-stk-arg-p (get fp-m (str (cdr rd)))))
+         (list t (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m (cons 'fpv (get fp-m (str (cdr rd)))) 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
+        ((and (equal mn "mov") (equal rhs "r11") (pairp r11s) (eq (car r11s) 'fpv)
+              (fx= (x64t-gs-off lhs) (fx+ 512 (fx* 8 (fx- (x64t-stk-idx (cdr r11s)) 6)))))
+         (list t (x64t-mk-st 1 sp-m raw-m (put rdy-m (cdr r11s) t) rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m 'none 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
+        ((and (equal mn "mov") (fx= (x64t-gs-off lhs) 200) (fx> (x64t-count-stk arg-ks 0) 0)
+              (equal (x64t-parse-imm rhs) (cons t (x64t-count-stk arg-ks 0))))
+         (list t (x64t-mk-st 1 sp-m raw-m (put rdy-m "gs200" t) rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss) edges))
         (t (x64t-step-p1-alu ins mn lhs rhs ds arg-m ptys ctx st edges)))))
 
-  ;; Phase-2 step helper: strict `bool-st` flag invalidation on `cmp`/`test` + `r10sl` clear on `pop rbp`!
-  ;; (Kills Panel B C3 & Panel C H-1.3!)
+  ;; Shared Phase-2/Phase-4 epilogue stack-teardown step (`mov rsp,r10` / `add rsp,k` / `pop`), or `nil` if not matched.
+  (def- x64t-step-ep-sp ((ph i64) (ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str)) (st any)) -> any
+    (let ((sp-m (nth 1 st)) (eval (nth 9 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st))
+          (rdir (nth 17 st)) (spb (nth 18 st)) (r10b (nth 19 st)) (bpb (nth 23 st)) (cs (nth 24 st))
+          (srec (nth 25 st)) (gss (nth 27 st)) (rok (fx= ph 2)))
+      (cond
+        ((and (equal ins "mov rsp,r10") r10ok (fx>= r10b (x64t-p0-hi cs)))
+         (x64t-mk-st ph sp-m (map) (map) 'none 0 rok rok 'done eval fp-m r10ok (if (fx> r10sl r10b) 0 r10sl) (map) 'none 'none 0 rdir r10b r10b "" nil (map) -1 cs (if (fx> srec r10b) 0 srec) 0 gss))
+        ((and (equal mn "add") (equal lhs "rsp") (pairp (x64t-parse-imm rhs))
+              (let ((k (cdr (x64t-parse-imm rhs)))) (and (fx> k 0) (fx= (mod k 8) 0) (fx>= (fx- spb k) (x64t-p0-hi cs)))))
+         (let ((nsp (fx- spb (cdr (x64t-parse-imm rhs)))))
+           (x64t-mk-st ph sp-m (map) (map) 'none 0 rok rok 'done eval fp-m r10ok (if (fx> r10sl nsp) 0 r10sl) (map) 'none 'none 0 rdir nsp r10b "" nil (map) (if (and (fx> bpb 0) (fx< nsp bpb)) -1 bpb) cs (if (fx> srec nsp) 0 srec) 0 gss)))
+        ((and (equal mn "pop") (pairp (x64t-pop-cs op ds spb cs)))
+         (let ((cs1 (cdr (x64t-pop-cs op ds spb cs))) (nsp (fx- spb 8))
+               (r10ok1 (if (equal op "r10") nil r10ok)))
+           (x64t-mk-st ph sp-m (map) (map) 'none 0 rok rok 'done eval fp-m r10ok1 (if (or (equal op "rbp") (fx> r10sl nsp)) 0 r10sl) (map) 'none 'none 0 rdir nsp r10b "" nil (map) (if (equal op "rbp") -1 bpb) cs1 (if (or (equal op "rbp") (fx> srec nsp)) 0 srec) 0 gss)))
+        (t nil))))
+
+  ;; Phase-3/Phase-4 error & catch-path step helper: `eval` state machine (`1`=must call `rt_pl_set_ovf_err`,
+  ;; `2`=must call `sysv_catch_f`, `3`=must call `sysv_catch_r`, `4`=must call `gs_rest`, `0`=ready for `:on-error` sentinel!).
+  (def- x64t-step-p34 ((ph i64) (ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str)) (ctx str) (st any)) -> any
+    (let ((sp-m (nth 1 st)) (eval (nth 9 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st)) (r10sl (nth 12 st))
+          (spb (nth 18 st)) (r10b (nth 19 st)) (bpb (nth 23 st)) (cs (nth 24 st)) (srec (nth 25 st))
+          (rdibp (nth 26 st)) (gss (nth 27 st)))
+      (if (fx= ph 3)
+        (let ((im (x64t-parse-rax-imm ins)))
+          (cond
+            ((and (pairp im) (fx= eval 0) (fx<= srec 0) (fx= (fxand gss 16777728) 0))
+             (cons t (x64t-mk-st 4 sp-m (map) (map) 'none 0 nil nil 'done (cdr im) fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 gss)))
+            ((and (equal mn "call") (not (fx= (mod spb 16) 8)))
+             (cons nil (cat "x86-64 trampoline " ctx " violates SysV 16-byte stack alignment in error/catch call " op " (spb=" (str spb) ")")))
+            ((and (equal mn "call") (equal op "rt_pl_set_ovf_err") (fx= eval 1))
+             (cons t (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 (fxand gss 33548031))))
+            ((and (equal mn "call") (equal op "__xa_x64_tramp_gs_rest") (fx= eval 4) r10ok (fx= (fxand gss 7) 7))
+             (cons t (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs 0 0 (fxand gss 16770303))))
+            ((and (equal mn "call") (fx> r10sl 0) (fx> srec 0) (fx= rdibp srec)
+                  (or (and (fx= eval 2) (equal op "__xa_x64_tramp_sysv_catch_f"))
+                      (and (fx= eval 3) (equal op "__xa_x64_tramp_sysv_catch_r"))))
+             (cons t (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done 4 fp-m t r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 (fxand gss 33548031))))
+            ((and (equal mn "lea") (x64t-reg-p lhs) (not (x64t-list-has-p ds "rax")) (not (x64t-list-has-p ds "rsp"))
+                  (not (x64t-list-has-p ds "rbp")) (x64t-cs-clobber-ok-p ds cs))
+             (let ((r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
+                   (rdibp1 (cond ((equal lhs "rdi") (x64t-lea-rbp-neg-depth rhs bpb))
+                                 ((x64t-list-has-p ds "rdi") 0) (t rdibp))))
+               (cons t (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done eval fp-m r10ok1 r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec rdibp1 (x64t-gss-clob gss ds)))))
+            (t (cons nil (cat "forbidden x86-64 op in error/catch path of " ctx ": " ins)))))
+        (let ((rd (if (and (equal mn "mov") (fx>= (s/index-of rhs "[") 0)) (x64t-slot-depth rhs spb bpb r10ok r10b) nil))
+              (ep (x64t-step-ep-sp 4 ins mn op lhs rhs ds st)))
+          (cond
+            ((and (equal mn "mov") (equal lhs "r10") (fx> r10sl 0) (pairp rd) (fx= (cdr rd) r10sl))
+             (cons t (x64t-mk-st 4 sp-m (map) (map) 'none 0 nil nil 'done eval fp-m t r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 gss)))
+            ((pairp ep) (cons t ep))
+            (t (cons nil (cat "x86-64 error epilogue clobbers :on-error return register rax, callee-saved regs, or stack in " ctx " via: " ins))))))))
+
+  ;; Phase-2 step helper: strict `bool-st` & `i64` fixnum tag-test verification, canonical-depth return-slot & `sysv_exit` binding, and LIFO callee-saved `pop`!
   (def- x64t-step-p2 ((ins str) (mn str) (op str) (lhs str) (rhs str) (ds (list str))
                       (want-tgt str) (rty str) (ctx str) (st any)) -> any
     (let* ((sp-m (nth 1 st)) (fp-m (nth 10 st)) (rslot (nth 5 st)) (rok (nth 6 st)) (rin (nth 7 st))
            (r10ok (nth 11 st)) (r10sl (nth 12 st)) (bst (nth 16 st)) (rdir (nth 17 st))
-           (spb (nth 18 st)) (r10b (nth 19 st)))
+           (spb (nth 18 st)) (r10b (nth 19 st)) (bpb (nth 23 st)) (cs (nth 24 st))
+           (srec (nth 25 st)) (rdibp (nth 26 st)) (gss (nth 27 st))
+           (wd (if (and (equal mn "mov") (fx>= (s/index-of lhs "[") 0)) (x64t-slot-depth lhs spb bpb r10ok r10b) nil))
+           (rd (if (and (equal mn "mov") (fx>= (s/index-of rhs "[") 0)) (x64t-slot-depth rhs spb bpb r10ok r10b) nil))
+           (ep (if (and rok rin) (x64t-step-ep-sp 2 ins mn op lhs rhs ds st) nil)))
       (cond
         ((equal mn "call")
          (cond
+           ((not (fx= (mod spb 16) 8))
+            (cons nil (cat "x86-64 trampoline " ctx " violates SysV 16-byte stack alignment at phase-2 call " op " (spb=" (str spb) ")")))
            ((and (not rok) rdir (x64t-ret-ffi-ok-p rty op))
-            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
-           ((and rok (not (equal rslot "")) (equal op "__xa_x64_tramp_sysv_exit"))
-            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m nil r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 (fxand gss 33548031))))
+           ((and rok (fx> rslot 0) (equal op "__xa_x64_tramp_sysv_exit")
+                 (fx> srec 0) (fx> (fxand gss 16777216) 0) (fx> r10sl 0) (fx= rdibp srec) (fx= (fxand gss 7) 7))
+            (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t nil 'done 0 fp-m t r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs 0 0 (fxand gss 16770303))))
            (t (cons nil (cat "unauthorized x86-64 phase-2 call in " ctx ": " ins)))))
-        ((and (equal ins "sar rax,3") (not rok) rin (or (equal rty "i64") (equal rty "int")))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+        ((and (or (equal ins "test rax,7") (equal ins "test rax,0x7")) (not rok) rin (or (equal rty "i64") (equal rty "int")))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none 10 rdir spb r10b "" nil (map) bpb cs srec rdibp gss)))
+        ((and (equal ins "sar rax,3") (not rok) rin (fx= bst 11) (or (equal rty "i64") (equal rty "int")))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec rdibp gss)))
         ((and (or (equal ins "cmp rax,7") (equal ins "cmp rax,0x7")) (not rok) rin (equal rty "bool"))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none 1 rdir spb r10b "" nil (map))))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none 1 rdir spb r10b "" nil (map) bpb cs srec rdibp gss)))
         ((and (equal ins "setne al") (not rok) (fx= bst 1) (equal rty "bool"))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 2 nil spb r10b "" nil (map))))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 2 nil spb r10b "" nil (map) bpb cs srec rdibp gss)))
         ((and (equal ins "movzx eax,al") (not rok) (fx= bst 2) (equal rty "bool"))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map))))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec rdibp gss)))
         ((and (equal ins "mov rdi,rax") (not rok) rin)
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none bst t spb r10b "" nil (map))))
-        ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m t r10sl (map) 'none 'none bst rdir spb r10b "" nil (map))))
-        ((and (equal mn "mov") (equal rhs "rax") rok rin
-              (or (and r10ok (not (equal (x64t-extract-slot-off lhs "r10") "")))
-                  (not (equal (x64t-extract-slot-off lhs "rsp") ""))))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none lhs t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map))))
-        ((and (equal mn "mov") (equal lhs "rax") rok (not rin) (not (equal rslot "")) (equal rhs rslot)
-              (or r10ok (equal (x64t-extract-slot-off rslot "r10") "")))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map))))
-        ((and (equal ins "mov rsp,r10") rok rin r10ok)
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir r10b r10b "" nil (map))))
-        ((and (equal mn "add") (equal lhs "rsp") rok rin (pairp (x64t-parse-imm rhs)))
-         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir (fx- spb (cdr (x64t-parse-imm rhs))) r10b "" nil (map))))
-        ((and (equal mn "pop") rok rin (not (x64t-list-has-p ds "rax")))
-         (let ((r10sl1 (if (x64t-list-has-p ds "rbp") "" r10sl)))
-           (cons t (x64t-mk-st 2 sp-m (map) (map) 'none "" t t 'done 0 fp-m r10ok r10sl1 (map) 'none 'none 0 rdir (fx- spb 8) r10b "" nil (map)))))
-        ((and (or (equal mn "test") (equal mn "cmp") (equal mn "lea"))
-              (fx< (s/index-of lhs "[") 0) (not (x64t-list-has-p ds "rax")) (not (x64t-list-has-p ds "rsp")))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none bst t spb r10b "" nil (map) bpb cs srec 0 gss)))
+        ((and (equal mn "mov") (equal lhs "r10") (fx> r10sl 0) (pairp rd) (fx= (cdr rd) r10sl))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m t r10sl (map) 'none 'none bst rdir spb r10b "" nil (map) bpb cs srec rdibp gss)))
+        ((and (equal mn "mov") (equal rhs "rax") rok rin (pairp wd)
+              (x64t-wr-depth-ok-p (cdr wd) spb bpb cs r10sl srec r10b))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none (cdr wd) t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map) bpb cs srec rdibp (x64t-gss-wr gss (cdr wd) (if (fx> r10b 0) r10b spb)))))
+        ((and (equal mn "mov") (equal lhs "rax") rok (not rin) (fx> rslot 0) (pairp rd) (fx= (cdr rd) rslot))
+         (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot t t 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 rdir spb r10b "" nil (map) bpb cs srec rdibp gss)))
+        ((pairp ep) (cons t ep))
+        ((and (x64t-reg-p lhs)
+              (or (and (or (equal mn "test") (equal mn "cmp")) (x64t-nonmem-op-p rhs))
+                  (and (equal mn "lea")
+                       (or (x64t-nonmem-op-p rhs)
+                           (and (equal lhs "rdi") (fx> (x64t-lea-rbp-neg-depth rhs bpb) 0)))))
+              (not (x64t-list-has-p ds "rax")) (not (x64t-list-has-p ds "rsp"))
+              (not (x64t-list-has-p ds "rbp")) (x64t-cs-clobber-ok-p ds cs))
          (let ((rdir1 (if (x64t-list-has-p ds "rdi") nil rdir))
                (r10ok1 (if (x64t-list-has-p ds "r10") nil r10ok))
-               ;; `cmp`/`test` clobber EFLAGS -> MUST clear `bool-st`! Only `lea` preserves EFLAGS!
-               (bst1 (if (equal mn "lea") bst 0)))
-           (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m r10ok1 r10sl (map) 'none 'none bst1 rdir1 spb r10b "" nil (map)))))
-        (t (cons nil (cat "x86-64 trampoline " ctx " clobbers return register rax or slot/sp after calling " want-tgt " via: " ins))))))
+               (bst1 (if (equal mn "lea") bst 0))
+               (rdibp1 (cond ((and (equal mn "lea") (equal lhs "rdi")) (x64t-lea-rbp-neg-depth rhs bpb))
+                             ((x64t-list-has-p ds "rdi") 0) (t rdibp))))
+           (cons t (x64t-mk-st 2 sp-m (map) (map) 'none rslot rok rin 'done 0 fp-m r10ok1 r10sl (map) 'none 'none bst1 rdir1 spb r10b "" nil (map) bpb cs srec rdibp1 (x64t-gss-clob gss ds)))))
+        (t (cons nil (cat "x86-64 trampoline " ctx " clobbers return register rax or slot/sp (or callee-saved regs) after calling " want-tgt " via: " ins))))))
 
-  ;; Execute ONE x86-64 trampoline block with TRUE per-branch dataflow propagation (ZERO end-of-block state bugs,
-  ;; ZERO label-name phase shortcuts, exact `ret` form, mandatory enter polarity, `r10ok`/`r10sl` Phase-4 safety!).
+  ;; Execute ONE x86-64 trampoline block with unified entry-relative depth protection, proven-overflow branching,
+  ;; SysV 16-byte call alignment, LIFO callee-saved restoration, and mandatory enter polarity.
   (def- x64t-exec-blk ((xs (list str)) (cur-l str) (ft-l str) (cfg (map str any)) (want-tgt str)
                        (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
                        (on-err i64) (is-fast-tgt bool) (raw61-p bool) (ctx str)
@@ -2652,7 +2809,8 @@
            (echk (nth 8 st)) (eval (nth 9 st)) (fp-m (nth 10 st)) (r10ok (nth 11 st))
            (r10sl (nth 12 st)) (rng-m (nth 13 st)) (r11s (nth 14 st)) (crng (nth 15 st))
            (bst (nth 16 st)) (rdir (nth 17 st)) (spb (nth 18 st)) (r10b (nth 19 st))
-           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st)))
+           (rdiraw (nth 20 st)) (raxtc (nth 21 st)) (ext-m (nth 22 st))
+           (bpb (nth 23 st)) (cs (nth 24 st)) (srec (nth 25 st)) (rdibp (nth 26 st)) (gss (nth 27 st)))
       (if (null xs)
         (if (and (not (equal ft-l "")) (has cfg ft-l))
           (list t (cons (cons ft-l st) edges) nil)
@@ -2667,16 +2825,16 @@
              (cond
                ((not (equal ins "ret"))
                 (cons nil (cat "x86-64 trampoline " ctx " uses non-bare ret with immediate stack pop: " ins)))
-               ((and (fx= ph 2) rok rin (fx= spb 0)) (list t edges t))
-               ((and (fx= ph 4) (= eval on-err) (fx= spb 0)) (list t edges nil))
+               ((and (fx= ph 2) rok rin (fx= spb 0) (null cs) (fx<= srec 0) (fx= (fxand gss 16777728) 0)) (list t edges t))
+               ((and (fx= ph 4) (= eval on-err) (fx= spb 0) (null cs) (fx<= srec 0) (fx= (fxand gss 16777728) 0)) (list t edges nil))
                (t (cons nil (cat "x86-64 trampoline " ctx " reaches ret in invalid state (ph=" (str ph)
-                                 " rok=" (if rok "t" "nil") " err=" (str eval) " sp-bal=" (str spb) ") at " cur-l)))))
+                                 " rok=" (if rok "t" "nil") " err=" (str eval) " sp-bal=" (str spb) " cs=" (x64t-cs-sig cs nil) ") at " cur-l)))))
             ((equal mn "jmp")
              (cond
                ((and (fx= ph 1) (not (eq echk 'done)))
                 (cons nil (cat "x86-64 trampoline " ctx " jumps before completing mandatory enter check: " ins)))
                ((equal op want-tgt)
-                (if (and is-fast-tgt (fx= ph 1) (x64t-all-in-map arg-ks rdy-m) (fx= spb 0)) (list t edges t)
+                (if (and is-fast-tgt (fx= ph 1) (x64t-all-in-map arg-ks rdy-m) (fx= spb 0) (null cs)) (list t edges t)
                   (cons nil (cat "x86-64 trampoline " ctx " invalid tail-jmp to " want-tgt " (is-fast=" (if is-fast-tgt "t" "nil") " sp-bal=" (str spb) ")"))))
                ((not (has cfg op))
                 (cons nil (cat "unauthorized x86-64 trampoline jmp target in " ctx ": " ins)))
@@ -2686,47 +2844,83 @@
                (cons nil (cat "unauthorized x86-64 trampoline branch target in " ctx ": " ins))
                (let* ((is-eq (or (equal mn "je") (equal mn "jz")))
                       (is-ne (or (equal mn "jne") (equal mn "jnz"))))
-                 (if (and (fx= ph 1) (not (eq echk 'done)))
-                   (if (or (and (eq echk 'test-je) is-eq) (and (eq echk 'test-jne) is-ne))
-                     (let ((tst (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)))
-                           (fst (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m)))
-                       (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))
-                     (cons nil (cat "x86-64 trampoline " ctx " wrong enter-check branch polarity (echk=" (sym-name echk) " br=" mn ")")))
-                   (let* ((taken-err (and (fx= ph 1) is-fast-tgt is-ne))
-                          (cr-ok (and (pairp crng) (x64t-rng-kind-matches-p (nth 0 crng) (x64t-param-type-of-reg (nth 1 crng) ptys))))
-                          (tst (cond
-                                 (taken-err (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)))
-                                 ((and (fx= ph 1) is-eq cr-ok (nth 2 crng))
-                                  (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'marsh (nth 1 crng)) "" nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m))
-                                 (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m))))
-                          (fst (cond
-                                 ((and (fx= ph 1) is-ne cr-ok)
-                                  (x64t-mk-st 1 sp-m raw-m rdy-m rax-s "" nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m))
-                                 (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m)))))
-                     (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))))))
+                 (cond
+                   ((and (fx= ph 1) (not (eq echk 'done)))
+                    (if (or (and (eq echk 'test-je) is-eq) (and (eq echk 'test-jne) is-ne))
+                      (let ((tst (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done 0 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 gss))
+                            (fst (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss)))
+                        (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))
+                      (cons nil (cat "x86-64 trampoline " ctx " wrong enter-check branch polarity (echk=" (sym-name echk) " br=" mn ")"))))
+                   ((and (fx= ph 1) (eq crng 'rdx-rax))
+                    (if (not is-eq)
+                      (cons nil (cat "x86-64 trampoline " ctx " inverted host_gs TC branch polarity: " ins))
+                      (let ((tst (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp (fxor gss 1024)))
+                            (fst (x64t-mk-st 1 sp-m raw-m rdy-m rax-s 0 nil nil 'done 0 fp-m r10ok r10sl rng-m r11s 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss)))
+                        (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))))
+                   ((and (fx= ph 2) (fx= bst 10))
+                    (if (not (or is-eq is-ne))
+                      (cons nil (cat "x86-64 trampoline " ctx " invalid return tag-check branch: " ins))
+                      (let ((tst (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none (if is-eq 11 0) rdir spb r10b "" nil (map) bpb cs srec rdibp gss))
+                            (fst (x64t-mk-st 2 sp-m (map) (map) 'none rslot nil t 'done 0 fp-m r10ok r10sl (map) 'none 'none (if is-ne 11 0) rdir spb r10b "" nil (map) bpb cs srec rdibp gss)))
+                        (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges)))))
+                   (t (let* ((cr-ok (and (pairp crng) (x64t-rng-kind-matches-p (nth 0 crng) (x64t-param-type-of-reg (nth 1 crng) ptys))))
+                             (taken-err (and (fx= ph 1) is-fast-tgt is-ne cr-ok))
+                             (tst (cond
+                                    (taken-err (x64t-mk-st 3 sp-m (map) (map) 'none 0 nil nil 'done 1 fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map) bpb cs srec 0 gss))
+                                    ((and (fx= ph 1) is-eq cr-ok (nth 2 crng))
+                                     (x64t-mk-st 1 sp-m raw-m rdy-m (cons 'marsh (nth 1 crng)) 0 nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss))
+                                    (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss))))
+                             (fst (cond
+                                    ((and (fx= ph 1) is-ne cr-ok)
+                                     (let ((rdy1 (if raw61-p (put rdy-m (nth 1 crng) t) rdy-m)))
+                                       (x64t-mk-st 1 sp-m raw-m rdy1 rax-s 0 nil nil 'done 0 fp-m r10ok r10sl (put rng-m (nth 1 crng) (nth 0 crng)) 'none 'none 0 nil spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss)))
+                                    (t (x64t-mk-st ph sp-m raw-m rdy-m rax-s rslot rok rin 'done eval fp-m r10ok r10sl rng-m r11s 'none bst rdir spb r10b rdiraw raxtc ext-m bpb cs srec rdibp gss)))))
+                        (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx fst (cons (cons op tst) edges))))))))
             ((fx= ph 0)
              (cond
                ((and (equal mn "call") (equal op "rt_lib_enter"))
-                (if (not (x64t-all-in-map arg-ks sp-m))
-                  (cons nil (cat "x86-64 trampoline " ctx " calls rt_lib_enter before spilling all C args"))
-                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                    (x64t-mk-st 1 sp-m (map) (map) 'none "" nil nil 'need-je 0 (map) nil "" (map) 'none 'none 0 nil spb 0 "" t (map)) edges)))
+                (cond
+                  ((not (fx= (mod spb 16) 8))
+                   (cons nil (cat "x86-64 trampoline " ctx " violates SysV 16-byte stack alignment at call rt_lib_enter (spb=" (str spb) ")")))
+                  ((not (x64t-all-in-map (x64t-reg-args arg-ks nil) sp-m))
+                   (cons nil (cat "x86-64 trampoline " ctx " calls rt_lib_enter before spilling all C args")))
+                  (t (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                       (x64t-mk-st 1 sp-m (map) (map) 'none 0 nil nil 'need-je 0 (map) nil 0 (map) 'none 'none 0 nil spb 0 "" t (map) bpb cs 0 0 256) edges))))
                ((and (equal mn "call") (equal op "rt_leaf_slow_enter") is-fast-tgt)
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 1 sp-m arg-m (if raw61-p arg-m (map)) 'none "" nil nil 'need-jne 0 (map) nil "" (map) 'none 'none 0 nil spb 0 "" nil (map)) edges))
-               ((and (equal mn "push") (null (map-keys sp-m)))
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil (fx+ spb 8) 0 "" nil (map)) edges))
-               ((and (equal mn "sub") (equal lhs "rsp") (null (map-keys sp-m)) (pairp (x64t-parse-imm rhs)))
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) 0 "" nil (map)) edges))
-               ((and (equal mn "mov") (has arg-m rhs) (not (equal (x64t-extract-slot-off lhs "rsp") "")))
-                (let* ((off (x64t-extract-slot-off lhs "rsp"))
-                       (sp0 (x64t-drop-val sp-m off (map-keys sp-m) (map))))
+                (if (not (fx= (mod spb 16) 8))
+                  (cons nil (cat "x86-64 trampoline " ctx " violates SysV 16-byte stack alignment at call rt_leaf_slow_enter (spb=" (str spb) ")"))
                   (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                    (x64t-mk-st 0 (put sp0 rhs off) raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil "" rng-m 'none 'none 0 nil spb 0 "" nil (map)) edges)))
-               ((and (or (equal ins "mov rbp,rsp") (equal mn "movsd") (equal mn "movq"))
-                     (equal (x64t-dst-hits-map ds arg-m) ""))
+                    (x64t-mk-st 1 sp-m arg-m (if raw61-p (x64t-no-rng-args arg-ks ptys (map)) (map)) 'none 0 nil nil 'need-jne 0 (map) nil 0 (map) 'none 'none 0 nil spb 0 "" nil (map) bpb cs 0 0 0) edges)))
+               ((and (equal mn "push") (x64t-push-ok-p op) (fx<= (fx+ spb 8) 1024) (null (map-keys sp-m))
+                     (or (not (x64t-cs-reg-p op)) (and (fx= spb (x64t-p0-hi cs)) (not (x64t-cs-has-p op cs)))))
+                (let ((cs1 (if (x64t-cs-reg-p op) (cons (cons op (fx+ spb 8)) cs) cs)))
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil 0 rng-m 'none 'none 0 nil (fx+ spb 8) 0 "" nil (map) bpb cs1 0 0 0) edges)))
+               ((and (equal mn "sub") (equal lhs "rsp") (null (map-keys sp-m)) (pairp (x64t-parse-imm rhs))
+                     (fx> (cdr (x64t-parse-imm rhs)) 0) (fx= (mod (cdr (x64t-parse-imm rhs)) 8) 0)
+                     (fx<= (fx+ spb (cdr (x64t-parse-imm rhs))) 1024))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil 0 rng-m 'none 'none 0 nil (fx+ spb (cdr (x64t-parse-imm rhs))) 0 "" nil (map) bpb cs 0 0 0) edges))
+               ((and (equal mn "mov") (has arg-m rhs)
+                     (let ((wd (x64t-slot-depth lhs spb bpb nil 0)))
+                       (and (pairp wd) (x64t-wr-depth-ok-p (cdr wd) spb bpb cs 0 0 0))))
+                (let* ((dk (str (cdr (x64t-slot-depth lhs spb bpb nil 0))))
+                       (sp0 (x64t-drop-val sp-m dk (map-keys sp-m) (map))))
+                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                    (x64t-mk-st 0 (put sp0 rhs dk) raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil 0 rng-m 'none 'none 0 nil spb 0 "" nil (map) bpb cs 0 0 0) edges)))
+               ((and (equal ins "mov rbp,rsp") (x64t-cs-has-p "rbp" cs))
+                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                  (x64t-mk-st 0 sp-m raw-m rdy-m rax-s rslot rok rin 'none 0 fp-m nil 0 rng-m 'none 'none 0 nil spb 0 "" nil (map) spb cs 0 0 0) edges))
+               ((and (or (equal mn "movsd") (equal mn "movq"))
+                     (not (x64t-list-has-p ds "rsp")) (not (x64t-list-has-p ds "rbp"))
+                     (equal (x64t-dst-hits-map ds arg-m) "") (x64t-cs-clobber-ok-p ds cs)
+                     (or (x64t-reg-p rhs)
+                         (let ((rd (x64t-slot-depth rhs spb bpb nil 0)))
+                           (and (pairp rd) (fx> (cdr rd) 0) (fx<= (cdr rd) spb))))
+                     (or (x64t-reg-p lhs)
+                         (let ((wd (x64t-slot-depth lhs spb bpb nil 0)))
+                           (and (pairp wd) (x64t-wr-depth-ok-p (cdr wd) spb bpb cs 0 0 0)
+                                (not (x64t-map-has-val sp-m (str (cdr wd)) (map-keys sp-m)))))))
                 (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx st edges))
                (t (cons nil (cat "forbidden or arg/slot-clobbering x86-64 phase-0 op in " ctx ": " ins)))))
             ((fx= ph 1)
@@ -2739,67 +2933,50 @@
                (if (not (car p2r)) p2r
                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
                    (cdr p2r) edges))))
-            ((fx= ph 3)
-             (let ((im (x64t-parse-rax-imm ins)))
-               (cond
-                 ((pairp im)
-                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                    (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done (cdr im) fp-m r10ok r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
-                 ((or (and (equal mn "call")
-                           (or (equal op "rt_pl_set_ovf_err") (equal op "__xa_x64_tramp_gs_rest")
-                               (equal op "__xa_x64_tramp_sysv_catch_f") (equal op "__xa_x64_tramp_sysv_catch_r")))
-                      (and (equal mn "lea") (not (x64t-list-has-p ds "rax"))))
-                  (let ((r10ok1 (cond ((or (equal op "__xa_x64_tramp_sysv_catch_f") (equal op "__xa_x64_tramp_sysv_catch_r"))
-                                       (not (equal r10sl "")))
-                                      ((equal op "__xa_x64_tramp_gs_rest") r10ok)
-                                      ((or (equal mn "call") (x64t-list-has-p ds "r10")) nil)
-                                      (t r10ok))))
-                    (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                      (x64t-mk-st 3 sp-m (map) (map) 'none "" nil nil 'done 0 fp-m r10ok1 r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges)))
-                 (t (cons nil (cat "forbidden x86-64 op in error/catch path of " ctx ": " ins))))))
-            ((fx= ph 4)
-             (cond
-               ((and (equal mn "mov") (equal lhs "r10") (not (equal r10sl "")) (equal rhs r10sl))
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m t r10sl (map) 'none 'none 0 nil spb r10b "" nil (map)) edges))
-               ((and (equal ins "mov rsp,r10") r10ok)
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl (map) 'none 'none 0 nil r10b r10b "" nil (map)) edges))
-               ((and (equal mn "add") (equal lhs "rsp") (pairp (x64t-parse-imm rhs)))
-                (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                  (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl (map) 'none 'none 0 nil (fx- spb (cdr (x64t-parse-imm rhs))) r10b "" nil (map)) edges))
-               ((and (equal mn "pop") (not (x64t-list-has-p ds "rax")))
-                (let ((r10sl1 (if (x64t-list-has-p ds "rbp") "" r10sl)))
-                  (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
-                    (x64t-mk-st 4 sp-m (map) (map) 'none "" nil nil 'done eval fp-m r10ok r10sl1 (map) 'none 'none 0 nil (fx- spb 8) r10b "" nil (map)) edges)))
-               (t (cons nil (cat "x86-64 error epilogue clobbers :on-error return register rax or stack in " ctx " via: " ins)))))
+            ((or (fx= ph 3) (fx= ph 4))
+             (let ((p34r (x64t-step-p34 ph ins mn op lhs rhs ds ctx st)))
+               (if (not (car p34r)) p34r
+                 (x64t-exec-blk rest cur-l ft-l cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx
+                   (cdr p34r) edges))))
             (t (cons nil "invalid x86-64 trampoline verifier state")))))))
 
-  (def- x64t-dfs ((work (list any)) (vis (map str bool)) (cfg (map str any)) (want-tgt str)
+  ;; True O(V + E) 3-color cycle-rejecting DFS over x86-64 trampoline CFG (`color`: absent=white, 1=grey/active, 2=black/done;
+  ;; post-order `('exit . key)` updates `(put color k 2)` in O(1)/O(log V) with zero map rebuilds!).
+  (def- x64t-dfs ((work (list any)) (color (map str i64)) (cfg (map str any)) (want-tgt str)
                    (arg-ks (list str)) (arg-m (map str bool)) (ptys (list str)) (rty str)
-                   (on-err i64) (is-fast-tgt bool) (raw61-p bool) (ctx str) (saw-norm bool)) -> any
-    (if (null work)
-      (if saw-norm (cons t "ok") (cons nil (cat "x86-64 wrapper " ctx " has no reachable normal return path calling " want-tgt)))
-      (let* ((item (car work))
-             (lbl (car item))
-             (st (cdr item))
-             (k (x64t-state-key lbl arg-ks st)))
-        (cond
-          ((has vis k)
-           (x64t-dfs (cdr work) vis cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx saw-norm))
-          ((not (has cfg lbl))
-           (cons nil (cat "missing local block " lbl " in " ctx)))
-          (t
-           (let* ((ent (get cfg lbl)) (ins (car ent)) (ft (cdr ent))
-                  (r (x64t-exec-blk ins lbl ft cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx st nil)))
-             (if (not (car r)) r
-               (x64t-dfs (append (nth 1 r) (cdr work)) (put vis k t) cfg want-tgt arg-ks arg-m ptys rty
-                 on-err is-fast-tgt raw61-p ctx (or saw-norm (nth 2 r))))))))))
+                   (on-err i64) (is-fast-tgt bool) (raw61-p bool) (ctx str) (saw-norm bool) (fuel i64)) -> any
+    (cond
+      ((null work)
+       (if saw-norm (cons t "ok") (cons nil (cat "x86-64 wrapper " ctx " has no reachable normal return path calling " want-tgt))))
+      ((eq (car (car work)) 'exit)
+       (x64t-dfs (cdr work) (put color (cdr (car work)) 2) cfg want-tgt arg-ks arg-m ptys rty
+         on-err is-fast-tgt raw61-p ctx saw-norm fuel))
+      ((fx<= fuel 0)
+       (cons nil (cat "x86-64 trampoline verifier exhausted state budget (4000) in " ctx)))
+      (t
+       (let* ((item (car work)) (lbl (car item)) (st (cdr item)) (spb (nth 18 st)))
+         (if (or (fx< spb 0) (fx> spb 1024))
+           (cons nil (cat "x86-64 trampoline " ctx " stack depth out of bounds (" (str spb) ")"))
+           (let* ((k (x64t-state-key lbl arg-ks st))
+                  (c (if (has color k) (get color k) 0)))
+             (cond
+               ((fx= c 1)
+                (cons nil (cat "cycle detected in x86-64 trampoline CFG at " lbl " in " ctx)))
+               ((fx= c 2)
+                (x64t-dfs (cdr work) color cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx saw-norm fuel))
+               ((not (has cfg lbl))
+                (cons nil (cat "missing local block " lbl " in " ctx)))
+               (t
+                (let* ((ent (get cfg lbl)) (ins (car ent)) (ft (cdr ent))
+                       (r (x64t-exec-blk ins lbl ft cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx st nil)))
+                  (if (not (car r)) r
+                    (x64t-dfs (append (nth 1 r) (cons (cons 'exit k) (cdr work))) (put color k 1) cfg
+                      want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx (or saw-norm (nth 2 r)) (fx- fuel 1))))))))))))
 
   (def verify-x64-tramp-cfg ((entry-lbl str) (cfg (map str any)) (want-tgt str) (arg-ks (list str))
                              (arg-m (map str bool)) (ptys (list str)) (rty str) (on-err i64)
                              (is-fast-tgt bool) (raw61-p bool) (ctx str)) -> any
-    (let ((st0 (x64t-mk-st 0 (map) (map) (map) 'none "" nil nil 'none 0 (map) nil "" (map) 'none 'none 0 nil 0 0 "" nil (map))))
+    (let ((st0 (x64t-mk-st 0 (map) (map) (map) 'none 0 nil nil 'none 0 (map) nil 0 (map) 'none 'none 0 nil 0 0 "" nil (map) -1 nil 0 0 0)))
       (if (not (has cfg entry-lbl))
         (cons nil (cat "missing entry block " entry-lbl " in " ctx))
-        (x64t-dfs (list (cons entry-lbl st0)) (map) cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx nil)))))
+        (x64t-dfs (list (cons entry-lbl st0)) (map) cfg want-tgt arg-ks arg-m ptys rty on-err is-fast-tgt raw61-p ctx nil 4000)))))

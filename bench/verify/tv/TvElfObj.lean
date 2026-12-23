@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   TvElfObj.lean -- Verified ELF64 `ET_REL` Relocatable Object Decoder & Structural Binder
   Over Balanced 256-Byte GMP Nat ByteTree (O(B/256) slice equality, zero sorry).
@@ -20,7 +21,8 @@
     `checkBtSliceEqTrusted`.
   - Strict `.symtab` validation: null entry 0, `sh_info` local/global split, `STB_LOCAL`/`STB_GLOBAL`
     only (zero `STB_WEAK`), `STT_NOTYPE`/`OBJECT`/`FUNC`/`SECTION` only (zero `STT_GNU_IFUNC`,
-    zero `STT_FILE`), `st_other == 0` (`STV_DEFAULT`) on every symbol, zero `SHN_COMMON`/`SHN_ABS`/
+    zero `STT_FILE`), `st_other == 0` (`STV_DEFAULT`) or explicitly enabled `2` (`STV_HIDDEN`) for
+    defined globals in freestanding leaves, zero `SHN_COMMON`/`SHN_ABS`/
     `SHN_XINDEX`, `st_value == 0` on every `STT_SECTION` symbol, section-relative bounds, NUL-terminated
     `.strtab` validity, O(S log S) duplicate-name rejection across ALL local and global symbols,
     `STT_FUNC` required on every defined global, exact global symbol table match, and O((S+V) log S)
@@ -29,9 +31,11 @@
     relocation type allowlists, AArch64 4-byte instruction alignment, target section bounds, `.bss`
     target `symValue + addend` bounds, O(R log R) non-overlapping patch intervals, and exact 1-to-1
     equality pinning full target symbol identity `(symName, symSecName, symValue, symType, symBind)`.
-  - O(B_names * log N * log |strtab|) `StrBst`-indexed cross-module export binding (zero-copy `.strtab`
+  - O(B) build / O(|q|) lookup bitwise UTF-8 `StrTrie`-indexed cross-module export binding (zero-copy `.strtab`
     byte spans, zero BigNat rebuilding) linking every certified C export to `srcMod`, `mirMod`,
     a global `.text` `STT_FUNC` symbol, and its verified inner body symbol.
+  - Optional scalar C-ABI signature commitments and a freestanding leaf profile excluding undefined
+    externals and writable sections, with text relocations separately opt-in.
 -/
 
 import TvSemantics
@@ -51,6 +55,7 @@ structure Elf64SymExpect where
   symType : Nat    -- 0=NOTYPE, 1=OBJECT, 2=FUNC, 3=SECTION (STT_GNU_IFUNC forbidden)
   value : Nat
   size : Nat
+  stOther : Nat := 0 -- Exact visibility byte, defaulting to STV_DEFAULT in old certificates.
   deriving Repr, BEq, DecidableEq
 
 structure Elf64RelaExpect where
@@ -71,6 +76,38 @@ structure Elf64ExportExpect where
   hasLeafFast : Bool
   deriving Repr, BEq, DecidableEq
 
+/-- One scalar C ABI word per non-void parameter; `cstr` is parameter-only. -/
+inductive AbiType where
+  | i64 | u64 | i32 | u32 | bool | f64 | f32 | cstr | cptr | void
+  deriving Repr, BEq, DecidableEq
+
+/-- Typed error result: runtime exports may override integer/pointer/bool defaults.
+    Freestanding exports admit only the fixed zero/false/+0.0/void defaults. -/
+inductive AbiOnErr where
+  | signed (value : Int)
+  | unsigned (value : Nat)
+  | pointer (value : Nat)
+  | falseVal
+  | trueVal
+  | floatZero
+  | none
+  deriving Repr, BEq, DecidableEq
+
+/-- An optional scalar ABI commitment for one certified C export. -/
+structure ExportAbiSig where
+  cSym : String
+  params : List AbiType
+  retTy : AbiType
+  stackWords : Nat
+  onErr : AbiOnErr
+  isFreestanding : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- The existing runtime-linked profile, or a freestanding Typed Alien-S leaf. -/
+inductive ObjProfile where
+  | libRt | freestandingLeaf
+  deriving Repr, BEq, DecidableEq
+
 structure Elf64ObjSpec where
   eMachine : Nat                  -- 62 (x86-64) or 183 (aarch64)
   textAlign : Nat                 -- exact .text sh_addralign (power of 2, >= 16)
@@ -89,7 +126,16 @@ structure Elf64ObjSpec where
   textRelocs : List Elf64RelaExpect
   dataRelocs : List Elf64RelaExpect
   certifiedExports : List Elf64ExportExpect
+  exportSigs : List ExportAbiSig := []
+  requireFullExportSigs : Bool := false
+  profile : ObjProfile := .libRt
+  allowHiddenVisibility : Bool := false
+  allowTextRelocs : Bool := false -- Only applies to the freestanding profile.
   deriving Repr, BEq, DecidableEq
+
+/-- A runtime-linked object cannot opt into hidden visibility. -/
+def Elf64ObjSpec.hiddenVisibilityAllowed (spec : Elf64ObjSpec) : Bool :=
+  spec.profile == .freestandingLeaf && spec.allowHiddenVisibility
 
 -- ============================================================================
 -- 2. Fast ByteTree Structural Helpers, Multi-Byte Readers & O(leaves) Slice Eq
@@ -267,7 +313,9 @@ def cmpByteListsWithLen (a : List UInt8) (la : Nat) (b : List UInt8) (lb : Nat) 
   if !Nat.beq la lb then if !Nat.ble lb la then .lt else .gt else cmpByteListsEqLenAux (Nat.add (Nat.div la 32) 2) a b
 def cmpByteLists (a b : List UInt8) : Ordering := cmpByteListsWithLen a a.length b b.length
 
-/-- Pure kernel-reducible byte-by-byte strict total order on `String` (`O(min(|a|, |b|))`, zero BigNat!). -/
+/-- Pure kernel-reducible, length-first 32-byte chunk ordering on UTF-8 names.
+    The comparison costs O(|a| + |b|) including byte-list preparation; it does not index
+    arrays repeatedly, which would be quadratic during kernel reduction. -/
 def strKeyLt (a b : String) : Bool :=
   match cmpByteLists a.toByteArray.data.toList b.toByteArray.data.toList with
   | .lt => true | _ => false
@@ -413,6 +461,8 @@ structure Elf64RawSym where
   symType : Nat
   value : Nat
   size : Nat
+  stOther : Nat := 0
+  stShndx : Nat := 0
   deriving Repr, BEq, DecidableEq
 
 /-- Compact raw relocation record pinning FULL target symbol identity (`symStName`, `symNameLen`, `secName`, `value`, `symType`, `symBind`). -/
@@ -456,6 +506,7 @@ structure Elf64ObjDecoded where
   bssSec? : Option Elf64Shdr
   symtabSec : Elf64Shdr
   strtabSec : Elf64Shdr
+  gnuStackSec : Elf64Shdr
   strBT : ByteTree
   relaTextSec? : Option Elf64Shdr
   relaDataSec? : Option Elf64Shdr
@@ -647,14 +698,18 @@ def NulBst.nextGe : NulBst → Nat → Option Nat
         | some lv => some lv | none => some v
       else r.nextGe target
 
+/-- Check the entire visibility byte, including reserved bits. -/
+def checkSymVisibility (allowHidden : Bool) (stOther : Nat) : Bool :=
+  Nat.beq stOther 0 || (allowHidden && Nat.beq stOther 2)
+
 /-- Decode and validate all `.symtab` entries in strict worst-case O(|strtab| + B_names * log S * log |strtab|) time:
     - Uses single-pass `NulBst` so overlapping `.strtab` suffixes are NEVER rescanned (`O(log |strtab|)` per symbol)
-    - `st_other == 0` (`STV_DEFAULT`) on every symbol
+    - Every non-null symbol satisfies `checkSymVisibility`; the null symbol is all zeros
     - `symBind ∈ {0, 1}` (no `STB_WEAK`), `symType ∈ {0, 1, 2, 3}` (no `STT_GNU_IFUNC`, no `STT_FILE`)
     - `STT_SECTION` requires local bind, `stName == 0`, `stValue == 0`, `stSize == 0`, valid section
     - zero duplicate non-empty names across ALL local AND global symbols via zero-BigNat byte-span merge-sort
     - defined global symbols MUST be `STT_FUNC` in `.text` with `size > 0`. -/
-def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo textIdx : Nat)
+def decodeSymtabAux (allowHidden : Bool) (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo textIdx : Nat)
     (secMap : NatMap Elf64Shdr) (idx : Nat) (stream : List (Nat × Nat))
     (allAcc : List Elf64RawSym) (textAcc : List Elf64RawSym)
     (namesAcc : List (Nat × Nat))
@@ -679,16 +734,18 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
             else
               let s0 : Elf64RawSym :=
                 { stName := 0, nameLen := 0, secName := "", symBind := 0, symType := 0, value := 0, size := 0 }
-              decodeSymtabAux strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
+              decodeSymtabAux allowHidden strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
                 (s0 :: allAcc) textAcc namesAcc globAcc rem
           else
             let isLoc := !Nat.ble shInfo idx; let bindOk := if isLoc then Nat.beq bind 0 else Nat.beq bind 1
             let typeOk := Nat.ble symType 3
-            if !bindOk || !typeOk || !Nat.beq stOther 0 || Nat.ble strSize stName then none
+            -- Only defined globals have their visibility pinned by the exact symbol commitment.
+            let hiddenOk := allowHidden && !isLoc && !Nat.beq stShndx 0
+            if !bindOk || !typeOk || !checkSymVisibility hiddenOk stOther || Nat.ble strSize stName then none
             else
               let secName? : Option String :=
                 if Nat.beq stShndx 0 then
-                  if Nat.beq stValue 0 && Nat.beq stSize 0 && !Nat.beq symType 3 then some "" else none
+                  if !isLoc && Nat.beq stValue 0 && Nat.beq stSize 0 && !Nat.beq symType 3 then some "" else none
                 else if !Nat.ble shnum stShndx then
                   match secMap.find? stShndx with
                   | none => none
@@ -707,10 +764,11 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
                   else if Nat.beq symType 3 then
                     let raw : Elf64RawSym :=
                       { stName := stName, nameLen := 0, secName := sName, symBind := bind,
-                        symType := symType, value := stValue, size := stSize }
+                        symType := symType, value := stValue, size := stSize,
+                        stOther := stOther, stShndx := stShndx }
                     let textAcc' := if Nat.beq stShndx textIdx then raw :: textAcc else textAcc
                     let globAcc' := if isLoc then globAcc else raw :: globAcc
-                    decodeSymtabAux strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
+                    decodeSymtabAux allowHidden strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
                       (raw :: allAcc) textAcc' namesAcc globAcc' rem
                   else
                     match strNuls.nextGe stName with
@@ -720,10 +778,11 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
                         else
                           let raw : Elf64RawSym :=
                             { stName := stName, nameLen := n, secName := sName, symBind := bind,
-                              symType := symType, value := stValue, size := stSize }
+                              symType := symType, value := stValue, size := stSize,
+                              stOther := stOther, stShndx := stShndx }
                           let textAcc' := if Nat.beq stShndx textIdx then raw :: textAcc else textAcc
                           let globAcc' := if isLoc then globAcc else raw :: globAcc
-                          decodeSymtabAux strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
+                          decodeSymtabAux allowHidden strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
                             (raw :: allAcc) textAcc' ((stName, n) :: namesAcc) globAcc' rem
 
 /-- Decode and validate all entries of an `SHT_RELA` section from a flattened leaf stream:
@@ -782,8 +841,12 @@ def decodeRelaSection? (bt : ByteTree) (eMachine : Nat) (isData : Bool) (nsyms d
       match decodeRelaEntriesAux eMachine isData tsecSize dataSize rodataSize bssSize nsyms symTree stream [] [] nents with
       | none => none | some (rels, ivs) => if checkIntervalsDisjoint ivs then some rels else none
 
+/-- A GNU stack note must be empty SHT_PROGBITS with no flags, including SHF_EXECINSTR. -/
+def checkNxGnuStack (s : Elf64Shdr) : Bool :=
+  s.name == ".note.GNU-stack" && s.shType == 1 && s.shFlags == 0 && s.shSize == 0
+
 /-- Complete fail-closed ELF64 `ET_REL` object decoder and structural validator. -/
-def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
+def decodeElf64RelObj (bt : ByteTree) (len : Nat) (allowHidden : Bool := false) : Option Elf64ObjDecoded :=
   match bt.checkWF? with
   | none => none | some btLen => if !Nat.beq btLen len || !Nat.ble 64 len then none
   else
@@ -828,7 +891,7 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
                         bt.getByteD (strtabSec.shOff + strtabSec.shSize - 1) == 0
                       let shstrtabOk :=
                         shstrtabSec.idx == eShstrndx && shstrtabSec.shType == 3 && shstrtabSec.shFlags == 0
-                      let gnuStackOk := gnuStackSec.shType == 1 && gnuStackSec.shFlags == 0 && gnuStackSec.shSize == 0
+                      let gnuStackOk := checkNxGnuStack gnuStackSec
                       let alienLeafOk := match cs.alienLeaf? with
                         | none => true | some al => al.shType == 7 && al.shFlags == 0
                       let symtabOk := symtabSec.shType == 2 && symtabSec.shFlags == 0 && symtabSec.shEntsize == 24 &&
@@ -864,8 +927,8 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
                           let strLeaves := collectSliceLeavesAux bt strtabSec.shOff strtabSec.shSize []
                           let strNuls := buildNulBst (collectLeafNulsAux 0 strLeaves [])
                           let strBT := buildSliceByteTree bt strtabSec.shOff strtabSec.shSize
-                          match decodeSymtabAux strBT strNuls strtabSec.shSize eShnum symtabSec.shInfo textSec.idx secMap
-                                  0 symStream [] [] [] [] nsyms with
+                          match decodeSymtabAux allowHidden strBT strNuls strtabSec.shSize eShnum symtabSec.shInfo textSec.idx
+                                  secMap 0 symStream [] [] [] [] nsyms with
                           | none => none
                           | some (allSyms, textSymsRaw, globalSymsRaw) =>
                               let symTree := buildElfSymTree allSyms
@@ -874,12 +937,23 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
                               let bssSize := match cs.bss? with | some b => b.shSize | none => 0
                               match decodeRelaSection? bt eMachine false nsyms dataSize rodataSize bssSize symTree textSec.shSize cs.relaText?,
                                     decodeRelaSection? bt eMachine true nsyms dataSize rodataSize bssSize symTree dataSize cs.relaData? with
-                              | some textRelocsRaw, some dataRelocsRaw => some
-                                    { eMachine := eMachine, shnum := eShnum, textSec := textSec, dataSec? := cs.data?,
-                                      rodataSec? := cs.rodata?, bssSec? := cs.bss?, symtabSec := symtabSec,
-                                      strtabSec := strtabSec, strBT := strBT, relaTextSec? := cs.relaText?,
-                                      relaDataSec? := cs.relaData?, globalSymsRaw := globalSymsRaw,
-                                      textSymsRaw := textSymsRaw, textRelocsRaw := textRelocsRaw,
+                              | some textRelocsRaw, some dataRelocsRaw =>
+                                  some
+                                    { eMachine := eMachine
+                                      shnum := eShnum
+                                      textSec := textSec
+                                      dataSec? := cs.data?
+                                      rodataSec? := cs.rodata?
+                                      bssSec? := cs.bss?
+                                      symtabSec := symtabSec
+                                      strtabSec := strtabSec
+                                      gnuStackSec := gnuStackSec
+                                      strBT := strBT
+                                      relaTextSec? := cs.relaText?
+                                      relaDataSec? := cs.relaData?
+                                      globalSymsRaw := globalSymsRaw
+                                      textSymsRaw := textSymsRaw
+                                      textRelocsRaw := textRelocsRaw
                                       dataRelocsRaw := dataRelocsRaw }
                               | _, _ => none
                   | _, _, _, _, _ => none
@@ -908,9 +982,14 @@ def checkBssSection (sec? : Option Elf64Shdr) (expectedAlign expectedSize : Nat)
   | some s => s.shAddralign == expectedAlign && s.shSize == expectedSize
 
 /-- Exact equality check between a decoded raw symbol and `Elf64SymExpect` via fixed-chunk `.strtab` byte spans. -/
-def rawSymMatchesExpect (strBT : ByteTree) (v : Elf64SymExpect) (r : Elf64RawSym) : Bool := Nat.beq r.symBind
-  v.symBind && Nat.beq r.symType v.symType && Nat.beq r.value v.value && Nat.beq r.size v.size && r.secName == v.secName
-  && spanMatchesString strBT r.stName r.nameLen v.name
+def rawSymMatchesExpect (strBT : ByteTree) (v : Elf64SymExpect) (r : Elf64RawSym) : Bool :=
+  Nat.beq r.symBind v.symBind &&
+  Nat.beq r.symType v.symType &&
+  Nat.beq r.value v.value &&
+  Nat.beq r.size v.size &&
+  Nat.beq r.stOther v.stOther &&
+  r.secName == v.secName &&
+  spanMatchesString strBT r.stName r.nameLen v.name
 
 /-- Exact 1-to-1 equality check between decoded global symbol list and `spec.globalSyms`. -/
 def checkGlobalSymsExact (strBT : ByteTree) : List Elf64RawSym → List Elf64SymExpect → Bool
@@ -980,7 +1059,11 @@ def matchSortedExpAgainstRaw (strBT : ByteTree) : Nat → List BytesSymExpect �
         if !Nat.ble v.value r.value then matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs else false
       else
         match cmpSpanAgainstBytes strBT r.stName r.nameLen vbs vlen with
-        | some .eq => Nat.beq r.symBind v.symBind && Nat.beq r.symType v.symType && Nat.beq r.size v.size &&
+        | some .eq =>
+            Nat.beq r.symBind v.symBind &&
+            Nat.beq r.symType v.symType &&
+            Nat.beq r.size v.size &&
+            Nat.beq r.stOther v.stOther &&
             r.secName == ".text" &&
             matchSortedExpAgainstRaw strBT fuel vs (r :: rs)
         | some .lt => matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs | _ => false
@@ -998,109 +1081,148 @@ def checkVerifiedFnSymsInSymtab (strBT : ByteTree) (textSymsRaw : List Elf64RawS
     let sExp := sortExpSymsByKeyAux (Nat.add pExp.length 1) pExp
     matchSortedExpAgainstRaw strBT (Nat.add (Nat.add sRaw.length sExp.length) 1) sExp sRaw
 
-/-- Balanced string-keyed BST with strict worst-case O(N log N) construction and O(log N) lookup
-    (zero hash collisions). -/
-inductive StrBst (α : Type) where
+/-- Bitwise UTF-8 byte trie: strict worst-case O(B) build (8 binary steps per byte, zero sorting or
+    prefix rescanning) and O(|q|) lookup/update independent of N or shared prefix length. -/
+inductive StrTrie (α : Type) where
   | leaf
-  | node (k : String) (v : α) (l r : StrBst α)
-def StrBst.find? {α : Type} (q : String) : StrBst α → Option α
-  | .leaf => none | .node k v l r => if q == k then some v else if strKeyLt q k then l.find? q else r.find? q
-def mergeStrPairsAux {α : Type} : Nat → List (String × α) → List (String × α) → List (String × α) → List (String × α)
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
-  | _, xs, [], acc => acc.reverse ++ xs
-  | fuel + 1, x :: xs, y :: ys, acc =>
-      if strKeyLe x.1 y.1 then mergeStrPairsAux fuel xs (y :: ys) (x :: acc)
-      else mergeStrPairsAux fuel (x :: xs) ys (y :: acc)
-def sortStrPairsAux {α : Type} : Nat → List (String × α) → List (String × α)
-  | 0, xs => xs | _, [] => []
-  | _, [x] => [x]
-  | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2; let l := sortStrPairsAux fuel (xs.take mid)
-      let r := sortStrPairsAux fuel (xs.drop mid); mergeStrPairsAux (Nat.add (Nat.add l.length r.length) 1) l r []
-def buildStrBstSortedAux {α : Type} : Nat → List (String × α) → StrBst α
-  | 0, _ => .leaf | _, [] => .leaf
-  | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2; let l := xs.take mid; match xs.drop mid with
-      | [] => .leaf | (k, v) :: r => .node k v (buildStrBstSortedAux fuel l) (buildStrBstSortedAux fuel r)
-def buildStrBst {α : Type} (xs : List (String × α)) : StrBst α :=
-  let sorted := sortStrPairsAux (Nat.add xs.length 1) xs; buildStrBstSortedAux (Nat.add sorted.length 1) sorted
-private theorem strBst_find?_imp_mem_aux {α : Type} (fuel : Nat) (xs : List (String × α)) (q : String) (v : α)
-    (h : (buildStrBstSortedAux fuel xs).find? q = some v) : (q, v) ∈ xs := by
-  induction fuel generalizing xs with
-  | zero => simp [buildStrBstSortedAux, StrBst.find?] at h
-  | succ f ih =>
-      cases xs with
-      | nil => simp [buildStrBstSortedAux, StrBst.find?] at h
-      | cons x rest =>
-          simp only [buildStrBstSortedAux] at h
-          have hsplit : (x :: rest).take (Nat.div (x :: rest).length 2) ++
-              (x :: rest).drop (Nat.div (x :: rest).length 2) = x :: rest :=
-            List.take_append_drop (Nat.div (x :: rest).length 2) (x :: rest)
-          cases hd : (x :: rest).drop (Nat.div (x :: rest).length 2) with
-          | nil => rw [hd] at h; simp [StrBst.find?] at h
-          | cons kv r =>
-              rw [hd] at h hsplit; simp only [StrBst.find?] at h; by_cases hqk : (q == kv.1) = true
-              . simp only [hqk, ite_true, Option.some.injEq] at h; have hqeq : q = kv.1 := beq_iff_eq.mp hqk
-                have hmem : (q, v) ∈ kv :: r := by
-                  cases kv; simp only at hqeq h; subst hqeq; subst h; exact List.mem_cons_self
-                rw [← hsplit]; exact List.mem_append_right _ hmem
-              have hqkf : (q == kv.1) = false := Bool.eq_false_iff.mpr hqk
-              simp only [hqkf, Bool.false_eq_true, ite_false] at h; by_cases hlt : strKeyLt q kv.1 = true
-              . simp only [hlt, ite_true] at h; have hm := ih ((x :: rest).take (Nat.div (x :: rest).length 2)) h
-                rw [<- hsplit]; exact List.mem_append_left _ hm
-              have hltf : strKeyLt q kv.1 = false := Bool.eq_false_iff.mpr hlt
-              simp only [hltf, Bool.false_eq_true, ite_false] at h; have hm := ih r h
-              rw [<- hsplit]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hm)
-private theorem mergeStrPairsAux_mem {α : Type} (fuel : Nat) (xs ys acc : List (String × α)) (p : String × α)
-    (h : p ∈ mergeStrPairsAux fuel xs ys acc) : p ∈ acc ∨ p ∈ xs ∨ p ∈ ys := by
-  induction fuel generalizing xs ys acc with
-  | zero =>
-      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with (h1 | h2) | h3
-      · exact Or.inl h1
-      · exact Or.inr (Or.inl h2)
-      exact Or.inr (Or.inr h3)
-  | succ f ih => ?_
-  cases xs with
-  | nil =>
-      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with h1 | h2
-      . exact Or.inl h1
-      exact Or.inr (Or.inr h2)
-  | cons x xt => ?_
-  cases ys with
-  | nil =>
-      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with h1 | h2
-      . exact Or.inl h1
-      exact Or.inr (Or.inl h2)
-  | cons y yt => ?_
-  simp only [mergeStrPairsAux] at h; split at h
-  . rcases ih xt (y :: yt) (x :: acc) h with h1 | h2 | h3
-    . rcases List.mem_cons.mp h1 with rfl | ha
-      . exact Or.inr (Or.inl List.mem_cons_self)
-      exact Or.inl ha
-    . exact Or.inr (Or.inl (List.mem_cons_of_mem _ h2))
-    exact Or.inr (Or.inr h3)
-  rcases ih (x :: xt) yt (y :: acc) h with h1 | h2 | h3
-  . rcases List.mem_cons.mp h1 with rfl | ha
-    . exact Or.inr (Or.inr List.mem_cons_self)
-    exact Or.inl ha
-  . exact Or.inr (Or.inl h2)
-  exact Or.inr (Or.inr (List.mem_cons_of_mem _ h3))
-private theorem sortStrPairsAux_mem {α : Type} (fuel : Nat) (xs : List (String × α)) (p : String × α)
-    (h : p ∈ sortStrPairsAux fuel xs) : p ∈ xs := by
-  induction fuel generalizing xs with
-  | zero => exact h
-  | succ f ih => ?_
-  match xs with
-  | [] => exact h
-  | [x] => exact h
-  | x :: y :: rest => ?_
-  simp only [sortStrPairsAux] at h; rcases mergeStrPairsAux_mem _ _ _ [] p h with h1 | h2 | h3
-  . cases h1
-  . exact List.mem_of_mem_take (ih _ h2)
-  exact List.mem_of_mem_drop (ih _ h3)
-private theorem buildStrBst_find?_mem {α : Type} (xs : List (String × α)) (q : String) (v : α)
-    (h : (buildStrBst xs).find? q = some v) : (q, v) ∈ xs :=
-  sortStrPairsAux_mem _ xs (q, v) (strBst_find?_imp_mem_aux _ _ q v h)
+  | node (val? : Option (String × α)) (lo hi : StrTrie α)
+
+def byteBit (b : UInt8) (sh : Nat) : Bool :=
+  ((b.toNat >>> sh) &&& 1) == 1
+
+private def StrTrie.stepByte {α : Type} (b : UInt8) : Nat → StrTrie α → StrTrie α
+  | 0, t => t
+  | _ + 1, .leaf => .leaf
+  | n + 1, .node _ lo hi => (if byteBit b n then hi else lo).stepByte b n
+
+private def StrTrie.mapByte {α : Type} (b : UInt8) (f : StrTrie α → StrTrie α) : Nat → StrTrie α → StrTrie α
+  | 0, t => f t
+  | n + 1, .leaf =>
+      if byteBit b n then .node none .leaf (StrTrie.leaf.mapByte b f n)
+      else .node none (StrTrie.leaf.mapByte b f n) .leaf
+  | n + 1, .node v lo hi =>
+      if byteBit b n then .node v lo (hi.mapByte b f n)
+      else .node v (lo.mapByte b f n) hi
+
+private def StrTrie.findBytes {α : Type} (q : String) : List UInt8 → StrTrie α → Option α
+  | [], .leaf => none
+  | [], .node none _ _ => none
+  | [], .node (some (k, v)) _ _ => if q == k then some v else none
+  | b :: bs, t => (t.stepByte b 8).findBytes q bs
+
+def StrTrie.find? {α : Type} (q : String) (t : StrTrie α) : Option α :=
+  t.findBytes q q.toByteArray.data.toList
+
+private def StrTrie.insertBytes {α : Type} (k : String) (v : α) : List UInt8 → StrTrie α → StrTrie α
+  | [], .leaf => .node (some (k, v)) .leaf .leaf
+  | [], .node _ lo hi => .node (some (k, v)) lo hi
+  | b :: bs, t => t.mapByte b (StrTrie.insertBytes k v bs) 8
+
+def StrTrie.insert {α : Type} (k : String) (v : α) (t : StrTrie α) : StrTrie α :=
+  t.insertBytes k v k.toByteArray.data.toList
+
+def buildStrTrie {α : Type} (xs : List (String × α)) : StrTrie α :=
+  xs.foldl (fun t kv => t.insert kv.1 kv.2) .leaf
+
+private def StrTrie.replaceBytes {α : Type} (key : String) (value : α) : List UInt8 → StrTrie α → StrTrie α
+  | _, .leaf => .leaf
+  | [], .node (some (k, v)) lo hi => .node (some (k, if key == k then value else v)) lo hi
+  | [], .node none lo hi => .node none lo hi
+  | b :: bs, t => t.mapByte b (StrTrie.replaceBytes key value bs) 8
+
+private def StrTrie.replace {α : Type} (key : String) (value : α) (t : StrTrie α) : StrTrie α :=
+  t.replaceBytes key value key.toByteArray.data.toList
+
+private theorem StrTrie.stepByte_leaf {α : Type} (b : UInt8) : ∀ n, (StrTrie.leaf : StrTrie α).stepByte b n = .leaf
+  | 0 => rfl
+  | _ + 1 => rfl
+
+private theorem StrTrie.stepByte_mapByte_cases {α : Type} (b1 b2 : UInt8) (f : StrTrie α → StrTrie α) :
+    ∀ n (t : StrTrie α),
+      (t.mapByte b1 f n).stepByte b2 n = f (t.stepByte b2 n) ∨
+      (t.mapByte b1 f n).stepByte b2 n = t.stepByte b2 n
+  | 0, _ => Or.inl rfl
+  | n + 1, .leaf => by
+      simp only [StrTrie.mapByte]
+      cases h1 : byteBit b1 n <;> cases h2 : byteBit b2 n <;> simp [StrTrie.stepByte, h2, StrTrie.stepByte_leaf]
+      · simpa [StrTrie.stepByte_leaf] using StrTrie.stepByte_mapByte_cases b1 b2 f n .leaf
+      · simpa [StrTrie.stepByte_leaf] using StrTrie.stepByte_mapByte_cases b1 b2 f n .leaf
+  | n + 1, .node v lo hi => by
+      simp only [StrTrie.mapByte]
+      cases h1 : byteBit b1 n <;> cases h2 : byteBit b2 n <;> simp [StrTrie.stepByte, h2]
+      · exact StrTrie.stepByte_mapByte_cases b1 b2 f n lo
+      · exact StrTrie.stepByte_mapByte_cases b1 b2 f n hi
+
+private theorem StrTrie.stepByte_mapByte_same {α : Type} (b : UInt8) (f : StrTrie α → StrTrie α) :
+    ∀ n (t : StrTrie α), (t.mapByte b f n).stepByte b n = f (t.stepByte b n)
+  | 0, _ => rfl
+  | n + 1, .leaf => by
+      simp only [StrTrie.mapByte]
+      cases h : byteBit b n <;> simp [StrTrie.stepByte, h, StrTrie.stepByte_leaf, StrTrie.stepByte_mapByte_same b f n .leaf]
+  | n + 1, .node v lo hi => by
+      simp only [StrTrie.mapByte]
+      cases h : byteBit b n <;> simp [StrTrie.stepByte, h, StrTrie.stepByte_mapByte_same b f n]
+
+private theorem StrTrie.findBytes_insertBytes_mem {α : Type} (k : String) (v : α) (q : String) (out : α) :
+    ∀ (kbs qbs : List UInt8) (t : StrTrie α),
+      (t.insertBytes k v kbs).findBytes q qbs = some out →
+      (q = k ∧ out = v) ∨ t.findBytes q qbs = some out
+  | [], [], .leaf, h => by
+      simp only [StrTrie.insertBytes, StrTrie.findBytes] at h
+      by_cases hqk : (q == k) = true
+      · simp only [hqk, ↓reduceIte, Option.some.injEq] at h
+        exact Or.inl ⟨beq_iff_eq.mp hqk, h.symm⟩
+      · simp [hqk] at h
+  | [], [], .node _ lo hi, h => by
+      simp only [StrTrie.insertBytes, StrTrie.findBytes] at h
+      by_cases hqk : (q == k) = true
+      · simp only [hqk, ↓reduceIte, Option.some.injEq] at h
+        exact Or.inl ⟨beq_iff_eq.mp hqk, h.symm⟩
+      · simp [hqk] at h
+  | [], b :: qbs, .leaf, h => by
+      simp [StrTrie.insertBytes, StrTrie.findBytes, StrTrie.stepByte, StrTrie.stepByte_leaf] at h
+      exact Or.inr (by simp [StrTrie.findBytes, StrTrie.stepByte_leaf, h])
+  | [], b :: qbs, .node _ lo hi, h => by
+      simp only [StrTrie.insertBytes, StrTrie.findBytes, StrTrie.stepByte] at h ⊢
+      exact Or.inr h
+  | b :: kbs, [], t, h => by
+      cases t with
+      | leaf =>
+          simp only [StrTrie.insertBytes, StrTrie.mapByte] at h
+          cases hbit : byteBit b 7 <;> simp [hbit, StrTrie.findBytes] at h
+      | node val? lo hi =>
+          simp only [StrTrie.insertBytes, StrTrie.mapByte] at h
+          cases hbit : byteBit b 7 <;> simp only [hbit, Bool.false_eq_true, ↓reduceIte] at h <;> (cases val? <;> exact Or.inr h)
+  | b1 :: kbs, b2 :: qbs, t, h => by
+      simp only [StrTrie.insertBytes, StrTrie.findBytes] at h ⊢
+      rcases StrTrie.stepByte_mapByte_cases b1 b2 (StrTrie.insertBytes k v kbs) 8 t with hsame | hdiff
+      · rw [hsame] at h; exact StrTrie.findBytes_insertBytes_mem k v q out kbs qbs (t.stepByte b2 8) h
+      · rw [hdiff] at h; exact Or.inr h
+
+private theorem buildStrTrie_foldl_mem {α : Type} (xs : List (String × α)) (q : String) (v : α) :
+    ∀ (t : StrTrie α),
+      (xs.foldl (fun acc kv => acc.insert kv.1 kv.2) t).find? q = some v →
+      (q, v) ∈ xs ∨ t.find? q = some v := by
+  induction xs with
+  | nil => intro t h; exact Or.inr h
+  | cons kv rest ih =>
+      intro t h
+      rcases ih (t.insert kv.1 kv.2) h with hrest | hcur
+      · exact Or.inl (List.mem_cons_of_mem _ hrest)
+      · rcases StrTrie.findBytes_insertBytes_mem kv.1 kv.2 q v _ _ t hcur with ⟨hq, hv⟩ | ht
+        · subst hq; subst hv; exact Or.inl List.mem_cons_self
+        · exact Or.inr ht
+
+private theorem StrTrie.findBytes_leaf {α : Type} (q : String) : ∀ (bs : List UInt8), (StrTrie.leaf : StrTrie α).findBytes q bs = none
+  | [] => rfl
+  | b :: bs => by simp [StrTrie.findBytes, StrTrie.stepByte_leaf, StrTrie.findBytes_leaf q bs]
+
+private theorem buildStrTrie_find?_mem {α : Type} (xs : List (String × α)) (q : String) (v : α)
+    (h : (buildStrTrie xs).find? q = some v) : (q, v) ∈ xs := by
+  rcases buildStrTrie_foldl_mem xs q v .leaf h with hm | hleaf
+  · exact hm
+  · simp [StrTrie.find?, StrTrie.findBytes_leaf] at hleaf
+
 private theorem list_find?_exists_of_mem {α : Type} (p : α → Bool) :
     ∀ (xs : List α) (a : α), a ∈ xs → p a = true → ∃ b, xs.find? p = some b
   | [], _, h, _ => by cases h
@@ -1112,58 +1234,293 @@ private theorem list_find?_exists_of_mem {α : Type} (p : α → Bool) :
           · rw [hp] at hpx; cases hpx
           exact list_find?_exists_of_mem p xs a hrest hp
 
-/-- Strict worst-case O(E log E) distinctness check for export symbol lists via merge-sort + adjacent scan. -/
-def noAdjDupStrs : List (String × Unit) → Bool
-  | [] => true | [_] => true
-  | a :: b :: rest => if a.1 == b.1 then false else noAdjDupStrs (b :: rest)
+/-- Strict O(B) distinctness check for export symbol lists via single-pass `StrTrie` insertion. -/
+private def exportNamesDistinctAux (seen : StrTrie Unit) : List String → Bool
+  | [] => true
+  | s :: rest =>
+      match seen.find? s with
+      | some _ => false
+      | none => exportNamesDistinctAux (seen.insert s ()) rest
+
 def exportNamesDistinct (ss : List String) : Bool :=
-  let ps := ss.map (fun s => (s, ())); noAdjDupStrs (sortStrPairsAux (Nat.add ps.length 1) ps)
+  exportNamesDistinctAux .leaf ss
 
-/-- Strict worst-case O((E + G + F + V) log N) cross-module export binding check: non-empty distinct `cSym` exports,
-    each bound to a global `.text` `STT_FUNC` symbol with `size > 0`, both `srcMod` and `mirMod`,
-    and its verified inner body symbol in `.text` (zero hash collisions). -/
+private theorem StrTrie.findBytes_replaceBytes_same {α : Type} (key : String) (value : α) :
+    ∀ (bs : List UInt8) (t : StrTrie α),
+      (t.replaceBytes key value bs).findBytes key bs = (t.findBytes key bs).map (fun _ => value)
+  | bs, .leaf => by simp [StrTrie.replaceBytes, StrTrie.findBytes_leaf]
+  | [], .node none _ _ => rfl
+  | [], .node (some (k, v)) _ _ => by
+      simp only [StrTrie.replaceBytes, StrTrie.findBytes]
+      by_cases hk : (key == k) = true <;> simp [hk]
+  | b :: bs, .node val? lo hi => by
+      simp only [StrTrie.replaceBytes, StrTrie.findBytes]
+      rw [StrTrie.stepByte_mapByte_same b (StrTrie.replaceBytes key value bs) 8 (.node val? lo hi)]
+      exact StrTrie.findBytes_replaceBytes_same key value bs ((StrTrie.node val? lo hi).stepByte b 8)
+
+private theorem StrTrie.findBytes_replaceBytes_ne {α : Type} (q key : String) (hne : q ≠ key) (value : α) :
+    ∀ (kbs qbs : List UInt8) (t : StrTrie α),
+      (t.replaceBytes key value kbs).findBytes q qbs = t.findBytes q qbs
+  | _, qbs, .leaf => by simp [StrTrie.replaceBytes, StrTrie.findBytes_leaf]
+  | [], [], .node none _ _ => rfl
+  | [], [], .node (some (k, v)) _ _ => by
+      simp only [StrTrie.replaceBytes, StrTrie.findBytes]
+      by_cases hqk : (q == k) = true
+      · have hqeq : q = k := beq_iff_eq.mp hqk
+        have hkeq : (key == k) = false := Bool.eq_false_iff.mpr (fun hk => hne (hqeq.trans (beq_iff_eq.mp hk).symm))
+        simp [hqk, hkeq]
+      · simp [hqk]
+  | [], b :: qbs, .node none _ _ => rfl
+  | [], b :: qbs, .node (some _) _ _ => rfl
+  | b :: kbs, [], .node val? lo hi => by
+      simp only [StrTrie.replaceBytes, StrTrie.mapByte]
+      cases hbit : byteBit b 7 <;> (cases val? <;> simp [StrTrie.findBytes])
+  | b1 :: kbs, b2 :: qbs, .node val? lo hi => by
+      simp only [StrTrie.replaceBytes, StrTrie.findBytes]
+      rcases StrTrie.stepByte_mapByte_cases b1 b2 (StrTrie.replaceBytes key value kbs) 8 (.node val? lo hi) with hsame | hdiff
+      · rw [hsame]; exact StrTrie.findBytes_replaceBytes_ne q key hne value kbs qbs ((StrTrie.node val? lo hi).stepByte b2 8)
+      · rw [hdiff]
+
+private theorem StrTrie.find_replace {α : Type} (t : StrTrie α) (q key : String) (value : α) :
+    (t.replace key value).find? q =
+      if q == key then (t.find? q).map (fun _ => value) else t.find? q := by
+  by_cases hqk : (q == key) = true
+  · have hEq : q = key := beq_iff_eq.mp hqk
+    subst hEq
+    simp only [hqk, ↓reduceIte, StrTrie.replace, StrTrie.find?]
+    exact StrTrie.findBytes_replaceBytes_same q value _ t
+  · have hne : q ≠ key := fun h => hqk (beq_iff_eq.mpr h)
+    simp only [hqk, Bool.false_eq_true, ↓reduceIte, StrTrie.replace, StrTrie.find?]
+    exact StrTrie.findBytes_replaceBytes_ne q key hne value _ _ t
+
+/-- Floating scalars use the independent FP argument register bank on both ABIs. -/
+def AbiType.isFp : AbiType → Bool
+  | .f64 | .f32 => true
+  | _ => false
+
+/-- Number of occupied eight-byte stack slots, not including call-site alignment padding. -/
+def abiStackWords (eMachine : Nat) (params : List AbiType) : Nat :=
+  let fpCount := params.countP AbiType.isFp
+  let gprCount := params.length - fpCount
+  let gprRegs := if eMachine == 62 then 6 else 8
+  (gprCount - gprRegs) + (fpCount - 8)
+
+/-- Check the normalized error result class and exact integer/pointer range.
+    Freestanding exports use only the fixed zero defaults, not custom error values. -/
+def checkAbiOnErr (isFreestanding : Bool) (retTy : AbiType) (onErr : AbiOnErr) : Bool :=
+  match retTy, onErr with
+  | .i64, .signed v => (!isFreestanding || v == 0) && decide (-2^63 ≤ v ∧ v < 2^63)
+  | .i32, .signed v => (!isFreestanding || v == 0) && decide (-2^31 ≤ v ∧ v < 2^31)
+  | .u64, .unsigned v | .cptr, .pointer v => (!isFreestanding || v == 0) && v < 2^64
+  | .u32, .unsigned v => (!isFreestanding || v == 0) && v < 2^32
+  | .bool, .trueVal => !isFreestanding
+  | .bool, .falseVal | .f64, .floatZero | .f32, .floatZero | .void, .none => true
+  | _, _ => false
+
+/-- Scalar signature constraints, before binding the signature to a certified symbol. -/
+def checkExportAbiSig (eMachine : Nat) (profile : ObjProfile) (sig : ExportAbiSig) : Bool :=
+  (eMachine == 62 || eMachine == 183) &&
+  (sig.params.drop 16).isEmpty && sig.params.all (fun ty => decide (ty ≠ .void)) &&
+  sig.stackWords == abiStackWords eMachine sig.params &&
+  sig.isFreestanding == (profile == .freestandingLeaf) &&
+  checkAbiOnErr sig.isFreestanding sig.retTy sig.onErr
+
+/-- Mathematical ABI facts carried by each accepted signature. -/
+def ExportAbiSig.ValidFor (sig : ExportAbiSig) (eMachine : Nat) (profile : ObjProfile) : Prop :=
+  (eMachine = 62 ∨ eMachine = 183) ∧
+  sig.params.length ≤ 16 ∧ (∀ ty ∈ sig.params, ty ≠ .void) ∧
+  sig.stackWords = abiStackWords eMachine sig.params ∧
+  sig.isFreestanding = (profile == .freestandingLeaf) ∧
+  checkAbiOnErr sig.isFreestanding sig.retTy sig.onErr = true
+
+private theorem checkExportAbiSig_sound (eMachine : Nat) (profile : ObjProfile) (sig : ExportAbiSig)
+    (h : checkExportAbiSig eMachine profile sig = true) : sig.ValidFor eMachine profile := by
+  simp [checkExportAbiSig, ExportAbiSig.ValidFor, List.drop_eq_nil_iff, and_assoc] at h ⊢
+  exact h
+
+private def checkExportSigsAux (eMachine : Nat) (profile : ObjProfile) :
+    StrTrie (Option Elf64ExportExpect) → List ExportAbiSig → Bool
+  | _, [] => true
+  | avail, sig :: rest =>
+      checkExportAbiSig eMachine profile sig &&
+        match avail.find? sig.cSym with
+        | some (some _) => checkExportSigsAux eMachine profile (avail.replace sig.cSym none) rest
+        | _ => false
+
+/-- Build the bitwise UTF-8 `StrTrie` in strict O(B) and consume S signature keys in strict O(B_sigs).
+    When `requireFullExportSigs = true`, rejects stripped or incomplete `exportSigs` lists. -/
+def checkExportSigs (spec : Elf64ObjSpec) : Bool :=
+  (!spec.requireFullExportSigs || spec.exportSigs.length == spec.certifiedExports.length) &&
+  match spec.exportSigs with
+  | [] => true
+  | sig :: rest => checkExportSigsAux spec.eMachine spec.profile
+      (buildStrTrie (spec.certifiedExports.map (fun ce => (ce.cSym, some ce)))) (sig :: rest)
+
+/-- Signature names are distinct, each signature has a matching certified export, and when `requireFullExportSigs = true`
+    the signature commitment covers every certified export. -/
+def ExportSigsValid (spec : Elf64ObjSpec) : Prop :=
+  (spec.requireFullExportSigs = true → spec.exportSigs.length = spec.certifiedExports.length) ∧
+  (spec.exportSigs.map (·.cSym)).Nodup ∧
+  ∀ sig ∈ spec.exportSigs, sig.ValidFor spec.eMachine spec.profile ∧
+    ∃ ce ∈ spec.certifiedExports, ce.cSym = sig.cSym
+
+private theorem checkExportSigsAux_sound (eMachine : Nat) (profile : ObjProfile)
+    (avail : StrTrie (Option Elf64ExportExpect)) (sigs : List ExportAbiSig)
+    (h : checkExportSigsAux eMachine profile avail sigs = true) :
+    (sigs.map (·.cSym)).Nodup ∧
+    ∀ sig ∈ sigs, sig.ValidFor eMachine profile ∧ ∃ ce, avail.find? sig.cSym = some (some ce) := by
+  induction sigs generalizing avail with
+  | nil => simp
+  | cons sig rest ih =>
+      simp only [checkExportSigsAux, Bool.and_eq_true] at h
+      rcases h with ⟨hSig, hBind⟩
+      cases hFind : avail.find? sig.cSym with
+      | none => simp [hFind] at hBind
+      | some hit =>
+          cases hit with
+          | none => simp [hFind] at hBind
+          | some ce =>
+              rw [hFind] at hBind
+              obtain ⟨hDistinct, hRest⟩ := ih _ hBind
+              have hLookup (s : ExportAbiSig) (hs : s ∈ rest) := (hRest s hs).2
+              refine ⟨List.nodup_cons.mpr ⟨?_, hDistinct⟩, ?_⟩
+              · intro hMem
+                obtain ⟨s, hs, hName⟩ := List.mem_map.mp hMem
+                obtain ⟨_, h'⟩ := hLookup s hs
+                simp [StrTrie.find_replace, hName, hFind] at h'
+              · intro s hs
+                rcases List.mem_cons.mp hs with rfl | hs
+                · exact ⟨checkExportAbiSig_sound _ _ _ hSig, ce, hFind⟩
+                · obtain ⟨v, cv, hc⟩ := hRest s hs
+                  rw [StrTrie.find_replace] at hc
+                  split at hc
+                  · cases hf : avail.find? s.cSym <;> simp [hf] at hc
+                  · exact ⟨v, cv, hc⟩
+
+/-- A checked signature is valid for the declared machine/profile and names one certified export. -/
+theorem checkExportSigs_sound (spec : Elf64ObjSpec) (h : checkExportSigs spec = true) : ExportSigsValid spec := by
+  simp only [checkExportSigs, Bool.and_eq_true] at h
+  obtain ⟨hFull, hSigs⟩ := h
+  have hReq : spec.requireFullExportSigs = true → spec.exportSigs.length = spec.certifiedExports.length := by
+    intro hr; simpa [hr] using hFull
+  cases hs : spec.exportSigs with
+  | nil =>
+      refine ⟨hReq, ?_, ?_⟩ <;> simp [hs]
+  | cons sig rest =>
+      rw [hs] at hSigs
+      obtain ⟨hDistinct, hMem⟩ := checkExportSigsAux_sound _ _ _ _ hSigs
+      refine ⟨hReq, ?_, ?_⟩
+      · simpa [hs] using hDistinct
+      · intro s hS
+        rw [hs] at hS
+        obtain ⟨hValid, ce, hc⟩ := hMem s hS
+        obtain ⟨ce', hCe, hEq⟩ := List.mem_map.mp (buildStrTrie_find?_mem _ s.cSym (some ce) hc)
+        exact ⟨hValid, ce', hCe, congrArg Prod.fst hEq⟩
+
+/-- Cross-module export binding check: non-empty distinct `cSym` exports, each bound to a global `.text`
+    `STT_FUNC` symbol with `size > 0`, both `srcMod` and `mirMod`, and its verified inner body symbol in `.text`,
+    plus exact parameter-arity binding for every committed `ExportAbiSig`. -/
 def checkCertifiedExportsBind (srcMod : AirMod) (mirMod : MirMod) (spec : Elf64ObjSpec) : Bool :=
-  let srcMap := buildStrBst (srcMod.funcs.map (fun f => (f.name, f)))
-  let mirMap := buildStrBst (mirMod.funcs.map (fun f => (f.name, f)))
-  let globMap := buildStrBst (spec.globalSyms.map (fun s => (s.name, s)))
-  let verMap := buildStrBst (spec.verifiedFnSyms.map (fun s => (s.name, s))); !spec.certifiedExports.isEmpty &&
-  exportNamesDistinct (spec.certifiedExports.map (·.cSym)) &&
-  spec.certifiedExports.all (fun ce =>
-    let globOk := match globMap.find? ce.cSym with
-      | some gs => gs.secName == ".text" && gs.symBind == 1 && gs.symType == 2 && gs.size > 0 | none => false
-    let srcOk := (srcMap.find? ce.airFn).isSome
-    let mirOk := (mirMap.find? ce.airFn).isSome
-    let innerNm := if ce.hasLeafFast then "xa_lf_fast_" ++ ce.cSym else ce.mirLbl
-    let innerOk := match verMap.find? innerNm with | some s => s.secName == ".text" && s.size > 0 | none => false
-    globOk && srcOk && mirOk && innerOk)
+  let srcMap := buildStrTrie (srcMod.funcs.map (fun f => (f.name, f)))
+  let mirMap := buildStrTrie (mirMod.funcs.map (fun f => (f.name, f)))
+  let globMap := buildStrTrie (spec.globalSyms.map (fun s => (s.name, s)))
+  let verMap := buildStrTrie (spec.verifiedFnSyms.map (fun s => (s.name, s)))
+  let exportsOk :=
+    !spec.certifiedExports.isEmpty &&
+    exportNamesDistinct (spec.certifiedExports.map (·.cSym)) &&
+    spec.certifiedExports.all (fun ce =>
+      let globOk := match globMap.find? ce.cSym with
+        | some gs => gs.secName == ".text" && gs.symBind == 1 && gs.symType == 2 && gs.size > 0
+        | none => false
+      let srcOk := (srcMap.find? ce.airFn).isSome
+      let mirOk := (mirMap.find? ce.airFn).isSome
+      let innerNm := if ce.hasLeafFast then "xa_lf_fast_" ++ ce.cSym else ce.mirLbl
+      let innerOk := match verMap.find? innerNm with
+        | some s => s.secName == ".text" && s.size > 0
+        | none => false
+      globOk && srcOk && mirOk && innerOk)
+  let sigArityOk :=
+    match spec.exportSigs with
+    | [] => true
+    | _ =>
+        let ceMap := buildStrTrie (spec.certifiedExports.map (fun ce => (ce.cSym, ce)))
+        spec.exportSigs.all (fun sig =>
+          match ceMap.find? sig.cSym with
+          | some ce =>
+              match srcMap.find? ce.airFn, mirMap.find? ce.airFn with
+              | some fH, some fM =>
+                  fH.params.length == sig.params.length && fM.paramRegs.length == sig.params.length
+              | _, _ => false
+          | none => false)
+  exportsOk && sigArityOk
 
-/-- Complete fail-closed ELF64 `ET_REL` object binder checking header, strict 12-section allowlist,
-    mandatory NX `.note.GNU-stack`, exact flags/alignments/`.bss` size, exact bytes of `.text`/`.data`/`.rodata`,
-    full `.symtab`, full target-pinned `.rela.text`/`.rela.data`, and all certified exports. -/
-def checkElf64ObjBind (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Bool := checkAbiMachineMatch abi spec.eMachine &&
-  match decodeElf64RelObj bt len with
+/-- Count global SHN_UNDEF entries directly from the decoded st_shndx field.
+    The reserved null symbol is local and does not enter the global list. -/
+def Elf64ObjDecoded.undefinedExternalCount (dec : Elf64ObjDecoded) : Nat :=
+  dec.globalSymsRaw.countP (fun sym => sym.stShndx == 0)
+
+/-- Freestanding leaves have no unresolved externals or writable sections. -/
+def checkElf64ObjProfile (dec : Elf64ObjDecoded) (spec : Elf64ObjSpec) : Bool :=
+  match spec.profile with
+  | .libRt => true
+  | .freestandingLeaf =>
+      dec.undefinedExternalCount == 0 &&
+      dec.dataSec?.isNone && dec.bssSec?.isNone && dec.relaDataSec?.isNone &&
+      (spec.allowTextRelocs || dec.textRelocsRaw.isEmpty) && checkNxGnuStack dec.gnuStackSec
+
+/-- Concrete decoded facts guaranteed by the freestanding leaf policy. -/
+structure Elf64ObjDecoded.FreestandingLeaf (dec : Elf64ObjDecoded) (allowTextRelocs : Bool) : Prop where
+  noUndefinedExternals : dec.undefinedExternalCount = 0
+  noData : dec.dataSec? = none
+  noBss : dec.bssSec? = none
+  noDataRelocs : dec.relaDataSec? = none
+  noTextRelocs : allowTextRelocs = false → dec.textRelocsRaw = []
+  gnuStackName : dec.gnuStackSec.name = ".note.GNU-stack"
+  gnuStackType : dec.gnuStackSec.shType = 1
+  gnuStackFlags : dec.gnuStackSec.shFlags = 0
+  gnuStackSize : dec.gnuStackSec.shSize = 0
+
+private theorem checkElf64ObjProfile_sound (dec : Elf64ObjDecoded) (spec : Elf64ObjSpec)
+    (h : checkElf64ObjProfile dec spec = true) (hLeaf : spec.profile = .freestandingLeaf) :
+    dec.FreestandingLeaf spec.allowTextRelocs := by
+  simp [checkElf64ObjProfile, checkNxGnuStack, hLeaf, and_assoc] at h
+  obtain ⟨hu, hd, hb, hdr, htr, hn, ht, hf, hz⟩ := h
+  exact ⟨hu, hd, hb, hdr, fun he => by simpa [he] using htr, hn, ht, hf, hz⟩
+
+private def checkDecodedElf64ObjSpec (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
+    (dec : Elf64ObjDecoded) : Bool :=
+  dec.textSec.shAddralign == spec.textAlign &&
+  dec.textSec.shSize == spec.expectedTextLen &&
+  checkBtSliceEqTrusted bt len dec.textSec.shOff dec.textSec.shSize spec.expectedTextBT &&
+  checkOptSecBytes bt len dec.dataSec? spec.dataAlign spec.expectedDataBT spec.expectedDataLen &&
+  checkOptSecBytes bt len dec.rodataSec? spec.rodataAlign spec.expectedRodataBT spec.expectedRodataLen &&
+  checkBssSection dec.bssSec? spec.bssAlign spec.expectedBssSize &&
+  checkGlobalSymsExact dec.strBT dec.globalSymsRaw spec.globalSyms &&
+  checkVerifiedFnSymsInSymtab dec.strBT dec.textSymsRaw spec.verifiedFnSyms &&
+  checkRelocsExact dec.strBT dec.textRelocsRaw spec.textRelocs &&
+  checkRelocsExact dec.strBT dec.dataRelocsRaw spec.dataRelocs
+
+/-- Decode and check the ELF64 sections, symbols, relocations, profile and optional signatures. -/
+def checkElf64ObjSpec (abi : TargetAbi) (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Bool :=
+  (checkAbiMachineMatch abi spec.eMachine && checkExportSigs spec) &&
+  match decodeElf64RelObj bt len spec.hiddenVisibilityAllowed with
   | none => false
-  | some dec => dec.eMachine == spec.eMachine && dec.textSec.shAddralign == spec.textAlign &&
-      dec.textSec.shSize == spec.expectedTextLen &&
-      checkBtSliceEqTrusted bt len dec.textSec.shOff dec.textSec.shSize spec.expectedTextBT &&
-      checkOptSecBytes bt len dec.dataSec? spec.dataAlign spec.expectedDataBT spec.expectedDataLen &&
-      checkOptSecBytes bt len dec.rodataSec? spec.rodataAlign spec.expectedRodataBT spec.expectedRodataLen &&
-      checkBssSection dec.bssSec? spec.bssAlign spec.expectedBssSize &&
-      checkGlobalSymsExact dec.strBT dec.globalSymsRaw spec.globalSyms &&
-      checkVerifiedFnSymsInSymtab dec.strBT dec.textSymsRaw spec.verifiedFnSyms &&
-      checkRelocsExact dec.strBT dec.textRelocsRaw spec.textRelocs &&
-      checkRelocsExact dec.strBT dec.dataRelocsRaw spec.dataRelocs &&
-      checkCertifiedExportsBind srcMod mirMod spec
+  | some dec => (dec.eMachine == spec.eMachine && checkElf64ObjProfile dec spec) &&
+      checkDecodedElf64ObjSpec bt len spec dec
 
-/-- A key found in a `buildStrBst` over `fs.map (name, .)` names an element of `fs`. -/
-private theorem find_of_strBst {T : Type} (fs : List T) (name : T -> String) (q : String)
-    (h : ((buildStrBst (fs.map (fun f => (name f, f)))).find? q).isSome = true) :
+/-- Complete ELF64 object commitment, including the cross-module export binding. -/
+def checkElf64ObjBind (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Bool :=
+  checkElf64ObjSpec abi bt len spec && checkCertifiedExportsBind srcMod mirMod spec
+
+/-- A key found in a `buildStrTrie` over `fs.map (name, .)` names an element of `fs`. -/
+private theorem find_of_strTrie {T : Type} (fs : List T) (name : T -> String) (q : String)
+    (h : ((buildStrTrie (fs.map (fun f => (name f, f)))).find? q).isSome = true) :
     exists f, fs.find? (fun f => name f == q) = some f := by
-  cases hf : (buildStrBst (fs.map (fun f => (name f, f)))).find? q with
+  cases hf : (buildStrTrie (fs.map (fun f => (name f, f)))).find? q with
   | none => rw [hf] at h; cases h
   | some fH => ?_
-  cases List.mem_map.mp (buildStrBst_find?_mem _ q fH hf) with | intro g hg => ?_
+  cases List.mem_map.mp (buildStrTrie_find?_mem _ q fH hf) with | intro g hg => ?_
   have hnm : name g = q := congrArg Prod.fst hg.2
   exact list_find?_exists_of_mem (fun f => name f == q) fs g hg.1 (by rw [hnm]; exact beq_self_eq_true _)
 
@@ -1171,26 +1528,101 @@ private theorem find_of_strBst {T : Type} (fs : List T) (name : T -> String) (q 
 -- 6. Structural Extraction Lemmas for `TvCompose`
 -- ============================================================================
 
-theorem checkElf64ObjBind_decoded (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true) :
-    ∃ dec, decodeElf64RelObj bt len = some dec ∧ dec.eMachine = spec.eMachine := by
-  simp only [checkElf64ObjBind, Bool.and_eq_true] at h; cases hdec : decodeElf64RelObj bt len with
-  | none => simp [hdec] at h
+/-- A checked object decodes for the committed visibility policy and machine, with valid
+    signature commitments and, when selected, the concrete freestanding ELF64 invariants. -/
+theorem checkElf64ObjSpec_sound (abi : TargetAbi) (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
+    (h : checkElf64ObjSpec abi bt len spec = true) :
+    ExportSigsValid spec ∧ ∃ dec,
+      decodeElf64RelObj bt len spec.hiddenVisibilityAllowed = some dec ∧ dec.eMachine = spec.eMachine ∧
+      (spec.profile = .freestandingLeaf → dec.FreestandingLeaf spec.allowTextRelocs) := by
+  simp only [checkElf64ObjSpec, Bool.and_eq_true] at h
+  refine ⟨checkExportSigs_sound spec h.1.2, ?_⟩
+  cases hd : decodeElf64RelObj bt len spec.hiddenVisibilityAllowed with
+  | none => simp [hd] at h
   | some dec =>
-      simp only [hdec, Bool.and_eq_true, beq_iff_eq] at h
-      exact ⟨dec, rfl, h.2.1.1.1.1.1.1.1.1.1.1.1⟩
+      simp only [hd, Bool.and_eq_true, beq_iff_eq] at h
+      exact ⟨dec, rfl, h.2.1.1, checkElf64ObjProfile_sound dec spec h.2.1.2⟩
+
+theorem checkElf64ObjBind_decoded (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
+    (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true) :
+    ∃ dec, decodeElf64RelObj bt len spec.hiddenVisibilityAllowed = some dec ∧ dec.eMachine = spec.eMachine := by
+  have hSpec := (Bool.and_eq_true_iff.mp h).1
+  obtain ⟨_, dec, hDec, hMachine, _⟩ := checkElf64ObjSpec_sound abi bt len spec hSpec
+  exact ⟨dec, hDec, hMachine⟩
+
 theorem checkElf64ObjBind_export_in_mods (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
     (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true)
     (ce : Elf64ExportExpect) (hce : ce ∈ spec.certifiedExports) :
     (∃ fH, findFn? srcMod ce.airFn = some fH) ∧ (∃ fM, findMirFn? mirMod ce.airFn = some fM) := by
-  simp only [checkElf64ObjBind, Bool.and_eq_true] at h; cases hdec : decodeElf64RelObj bt len with
-  | none => simp [hdec] at h
-  | some dec =>
-      simp only [hdec, Bool.and_eq_true] at h; have hExp := h.2.2
-      simp only [checkCertifiedExportsBind, Bool.and_eq_true, List.all_eq_true] at hExp; have hceOk := hExp.2 ce hce
-      exact And.intro (find_of_strBst srcMod.funcs (fun f => f.name) ce.airFn hceOk.1.1.2)
-        (find_of_strBst mirMod.funcs (fun f => f.name) ce.airFn hceOk.1.2)
+  have hExp := (Bool.and_eq_true_iff.mp h).2
+  simp only [checkCertifiedExportsBind, Bool.and_eq_true, List.all_eq_true] at hExp
+  have hceOk := hExp.1.2 ce hce
+  constructor
+  · have hSrc : ((buildStrTrie (srcMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn).isSome = true := hceOk.1.1.2
+    cases hf : (buildStrTrie (srcMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn with
+    | none => rw [hf] at hSrc; cases hSrc
+    | some fH =>
+        have hmem := buildStrTrie_find?_mem _ ce.airFn fH hf
+        rcases List.mem_map.mp hmem with ⟨g, hg, heq⟩
+        have hnm : g.name = ce.airFn := congrArg Prod.fst heq
+        exact list_find?_exists_of_mem (fun f => f.name == ce.airFn) srcMod.funcs g hg (by rw [hnm]; exact beq_self_eq_true _)
+  · have hMir : ((buildStrTrie (mirMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn).isSome = true := hceOk.1.2
+    cases hf : (buildStrTrie (mirMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn with
+    | none => rw [hf] at hMir; cases hMir
+    | some fM =>
+        have hmem := buildStrTrie_find?_mem _ ce.airFn fM hf
+        rcases List.mem_map.mp hmem with ⟨g, hg, heq⟩
+        have hnm : g.name = ce.airFn := congrArg Prod.fst heq
+        exact list_find?_exists_of_mem (fun f => f.name == ce.airFn) mirMod.funcs g hg (by rw [hnm]; exact beq_self_eq_true _)
 
+/-- Every committed `ExportAbiSig` has parameter arity matching both the source AIR-H and native MIR definitions. -/
+theorem checkElf64ObjBind_export_sig_arity (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
+    (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true)
+    (sig : ExportAbiSig) (hSig : sig ∈ spec.exportSigs) :
+    ∃ ce ∈ spec.certifiedExports, ce.cSym = sig.cSym ∧
+      (∃ fH ∈ srcMod.funcs, fH.name = ce.airFn ∧ fH.params.length = sig.params.length) ∧
+      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.paramRegs.length = sig.params.length) := by
+  have hExp := (Bool.and_eq_true_iff.mp h).2
+  simp only [checkCertifiedExportsBind, Bool.and_eq_true] at hExp
+  have hAr := hExp.2
+  cases hs : spec.exportSigs with
+  | nil => rw [hs] at hSig; cases hSig
+  | cons s0 rest =>
+      rw [hs] at hAr hSig
+      simp only [List.all_eq_true] at hAr
+      have hOne := hAr sig hSig
+      cases hce : (buildStrTrie (spec.certifiedExports.map (fun ce => (ce.cSym, ce)))).find? sig.cSym with
+      | none => rw [hce] at hOne; cases hOne
+      | some ce =>
+          rw [hce] at hOne; dsimp only at hOne
+          have hCeMem := List.mem_map.mp (buildStrTrie_find?_mem _ sig.cSym ce hce)
+          rcases hCeMem with ⟨ce', hCe', hCeEq⟩
+          have hCeNm : ce'.cSym = sig.cSym := congrArg Prod.fst hCeEq
+          have hCeEq2 : ce' = ce := congrArg Prod.snd hCeEq
+          subst hCeEq2
+          cases hfh : (buildStrTrie (srcMod.funcs.map (fun f => (f.name, f)))).find? ce'.airFn with
+          | none => rw [hfh] at hOne; cases hOne
+          | some fH =>
+              rw [hfh] at hOne
+              cases hfm : (buildStrTrie (mirMod.funcs.map (fun f => (f.name, f)))).find? ce'.airFn with
+              | none => rw [hfm] at hOne; cases hOne
+              | some fM =>
+                  rw [hfm] at hOne; dsimp only at hOne
+                  simp only [Bool.and_eq_true, beq_iff_eq] at hOne
+                  rcases List.mem_map.mp (buildStrTrie_find?_mem _ ce'.airFn fH hfh) with ⟨gH, hgH, heqH⟩
+                  rcases List.mem_map.mp (buildStrTrie_find?_mem _ ce'.airFn fM hfm) with ⟨gM, hgM, heqM⟩
+                  have hgnH : gH.name = ce'.airFn := congrArg Prod.fst heqH
+                  have hgeH : gH = fH := congrArg Prod.snd heqH
+                  have hgnM : gM.name = ce'.airFn := congrArg Prod.fst heqM
+                  have hgeM : gM = fM := congrArg Prod.snd heqM
+                  subst hgeH; subst hgeM
+                  exact ⟨ce', hCe', hCeNm, ⟨gH, hgH, hgnH, hOne.1⟩, ⟨gM, hgM, hgnM, hOne.2⟩⟩
+
+#print axioms checkExportSigs_sound
+#print axioms checkElf64ObjSpec_sound
+#print axioms checkElf64ObjBind_export_sig_arity
 #print axioms checkElf64ObjBind_decoded
 #print axioms checkElf64ObjBind_export_in_mods
 

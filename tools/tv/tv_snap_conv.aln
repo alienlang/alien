@@ -1262,6 +1262,9 @@
          (cons nil "invalid x64 tcStore-imm operand")
          (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 99")
                    (cons (cat ".movImm 99 " (fmt-i64-lean (nth 2 it)) " false") iacc)) lcmp sp-off fp-off)))
+      ((and (fx= op 70) (numberp (nth 2 it)) (>= (nth 2 it) 512))
+       (cons nil (cat "x86-64 stack-arg parameter TC load gs:[" (str (nth 2 it)) "] (C-ABI params >= 7) is not modeled by "
+                      "TvStage2 (paramRegs == x64Abi.argRegs, 6 regs); rejected fail-closed")))
       (t (cons nil (cat "unsupported x64 MIR opcode in faithful TV converter: " (str op))))))
 
   ;; initialized to `nil` and invalidated on ANY write to `rbp` (`reg 5`) other than `mov rbp, rsp`
@@ -2649,7 +2652,10 @@
            (g-gc (gremap-lookup gm unsh 18 ng))
            (g-en (gremap-lookup gm unsh 19 ng))
            (g-m1 (gremap-lookup gm unsh 21 ng))
+           (g-m2 (gremap-lookup gm unsh 22 ng))
+           (g-m4 (gremap-lookup gm unsh 23 ng))
            (g-m8 (gremap-lookup gm unsh 24 ng))
+           (g-m16 (gremap-lookup gm unsh 25 ng))
            (g-ol (gremap-lookup gm unsh 26 ng))
            (g-le (if use-le (gremap-lookup gm unsh 27 ng) -1)))
       (cond
@@ -2663,7 +2669,11 @@
                 ", gLeafErr := " (if (fx>= g-le 0) (cat "some " (str g-le)) "none")
                 ", gOutLen := " (str g-ol) ", gGcStress := " (str g-gs) ", gGcStressCount := " (str g-gc)
                 ", gPromoted := [], gFp := " (str g-fp) ", gInEntry := " (str g-en)
-                ", gMemlim1 := " (str g-m1) ", gMemlim8 := " (str g-m8) " }"))))))
+                ", gMemlim1 := " (str g-m1)
+                ", gMemlim2 := " (if (fx>= g-m2 0) (cat "some " (str g-m2)) "none")
+                ", gMemlim4 := " (if (fx>= g-m4 0) (cat "some " (str g-m4)) "none")
+                ", gMemlim8 := " (str g-m8)
+                ", gMemlim16 := " (if (fx>= g-m16 0) (cat "some " (str g-m16)) "none") " }"))))))
 
   ;; Append 8 little-endian byte strings onto reversed `bacc`.
   (def- push-qword-le ((v any) (k i64) (bacc (list str))) -> (list str)

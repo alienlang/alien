@@ -1,0 +1,22 @@
+;;; tests/tv/oss_mixed_abi_lib.aln -- Mixed-width C-ABI pure-leaf library (`--caps none`)
+;;; Exercises `i32` sign-extension, `u32` zero-extension, and `i64` 61-bit range guards across 2..6
+;;; SysV integer-register parameters for the symbolic leaf-clone equivalence checker.
+
+;; Fold two unsigned 32-bit counters into a 16-bit checksum.
+(def oss-mx-sum16 ((a i64) (b i64)) -> i64 (fxand (fx+ a b) 65535))
+
+;; Scale a signed 32-bit delta and subtract an i64 base plus an unsigned 32-bit bias.
+(def oss-mx-delta ((d i64) (base i64) (bias i64)) -> i64 (fx- (fx* d 3) (fx+ base bias)))
+
+;; Six mixed-width parameters combined into one signed digest.
+(def oss-mx-mix6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64
+  (fx+ (fx- a b) (fx+ (fx* c 2) (fx- d (fx+ e f)))))
+
+;; Clamp a signed 32-bit value into an unsigned 32-bit window `[lo, lo + 4095]`.
+(def oss-mx-clamp ((v i64) (lo i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v (fx+ lo 4095)) (fx+ lo 4095)) (t v)))
+
+(export-c "oss_mx_sum16" oss-mx-sum16 ((a u32) (b u32)) -> u32)
+(export-c "oss_mx_delta" oss-mx-delta ((d i32) (base i64) (bias u32)) -> i64)
+(export-c "oss_mx_mix6" oss-mx-mix6 ((a i32) (b u32) (c i64) (d i32) (e u32) (f i64)) -> i64)
+(export-c "oss_mx_clamp" oss-mx-clamp ((v i32) (lo u32)) -> i64)
