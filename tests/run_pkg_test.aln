@@ -3526,9 +3526,22 @@
                       (run-sqlite-oracle-checks repo-dir alien tmp-dir dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
               (t (progn (print "[FAIL] sqlite oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
+;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
+;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
+(def run-sqlite-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "sqlite_checked --strict-types --caps none" "tests/sqlite_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "SQLITE_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "sqlite_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "lib/sqlite_checked.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/sqlite_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/sqlite_checked_test.aln")))
+
 ;; Section sqlite: zero-caps strict compile, the fixture suite in every mode and on AArch64, the bit-exact C SQLite
-;; oracle and the fuzz, bomb and head-to-head scale gates.
-(def run-sqlite ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; oracle, the fuzz, bomb and head-to-head scale gates, and sqlite_checked.
+(def run-sqlite ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "sqlite"))
     (run-sqlite-modes repo-dir alien tmp-dir "sqlite --strict-types --caps none" "tests/stdlib/data/sqlite_test.aln"
@@ -3536,7 +3549,8 @@
     (run-sqlite-a64 repo-dir alien tmp-dir)
     (run-sqlite-oracle repo-dir alien tmp-dir)
     (run-sqlite-modes repo-dir alien tmp-dir "sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/stdlib/data/sqlite_scale_test.aln"
-      nil "main" "SQLITE_SCALE_OK" (list 'o1 'o2))))
+      nil "main" "SQLITE_SCALE_OK" (list 'o1 'o2))
+    (run-sqlite-checked repo-dir alien tmp-dir)))
 
 ;; Runs the live system git differential oracle in every mode; [SKIP] (git missing) passes through uncounted.
 (def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -7967,7 +7981,8 @@
          (t49c (if (or all-p (equal section "jpeg") (equal section "jpeg_checked")) (run-checked-codec repo-dir alien tmp-dir "jpeg_checked" "tests/stdlib/media/jpeg_checked_test.aln" "JPEG_CHECKED_OK ALL_TESTS_PASSED" t49) t49))
          (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49c) t49c))
          (t51 (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50))
-         (t52 (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51) t51))
+         (t51c (if (equal section "sqlite_checked") (run-sqlite-checked repo-dir alien tmp-dir t51) t51))
+         (t52 (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51c) t51c))
          (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52))
          (t54 (if (or all-p (equal section "arrow")) (run-arrow repo-dir alien tmp-dir t53) t53))
          (t55 (if (or all-p (equal section "pdf")) (run-pdf repo-dir alien tmp-dir t54) t54))
@@ -8405,7 +8420,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked" "snappy_checked" "stack_depth"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked" "snappy_checked" "sqlite_checked" "stack_depth"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)

@@ -354,7 +354,12 @@
       (list "bench/verify/macho_checked/MachoCheckedExtracted.lean")
       (list "lib/macho_checked.aln" "bench/verify/macho_checked/macho_roots.txt")
       (list "bench/verify/macho_checked/MachoCheckedProof.lean")
-      "./bench/verify/macho_checked/check-macho-extraction.aln --update")))
+      "./bench/verify/macho_checked/check-macho-extraction.aln --update")
+    (script-entry "sqlite-checked" "bench/verify/sqlite_checked/check-sqlite-extraction.aln" (list "--check")
+      (list "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean")
+      (list "lib/sqlite_checked.aln" "bench/verify/sqlite_checked/sqlite_roots.txt")
+      (list "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
+      "./bench/verify/sqlite_checked/check-sqlite-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
