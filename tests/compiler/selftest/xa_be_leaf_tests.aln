@@ -1508,7 +1508,7 @@
     (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (cat "w96 dup parse err: " (str (cdr pr)))))))
 ;; Run Wave-96 unit & scaling checks for `xa-air-uiv2-const-fix`, 1-block self-loop cycle guard, malformed ctx fail-closed,
 ;; exact 64-vs-65 store-budget boundary, and duplicate-heavy flow-fuel exhaustion.
-(def- xa-w96-run-unit ()
+(def- xa-w96-run-unit () !try
   (let* ((vt (put (put (put (put (put (put (map)
                "z0" (list "z0" "val" (list "fix" (list 'range 0 0)) 0 -1))
                "n42" (list "n42" "val" (list "fix" (list 'range -42 -42)) 0 -1))
@@ -1568,10 +1568,32 @@
                       "    (block ex ((r f64)) (ret r))))\n"))
          (sw-out (xa-air-opt-l-alg-fold-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sw-src))))))
          (_sw (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn sw-out "l.select") 1) (fx= (xa-o2r2-cnt-op-fn sw-out "l.fmin") 0))
-                "non-default switch-arm recurrence keeps l.select")))
+                "non-default switch-arm recurrence keeps l.select"))
+         ;; Wave-99 safe-indirect effctx vec contract: candidate pure HO fn with inline lambda in body (xa_comp_caps:2307)
+         ;; + pure caller passing inline pure lambda (xa_comp_caps_check:67) passes; effectful inline lambda still rejects.
+         (w99-base (cat "(def mk-io () (!io !dyn) (lambda (x) (print x) x))\n"
+                        "(def ho-body-lam (f x) (let ((g (lambda (y) (fx+ y 1)))) (if (fx> x 0) (funcall f x) (list g x))))\n"))
+         (w99-ok (xa-try (lambda () (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp (cat w99-base "(def use-pure (x) (ho-body-lam (lambda (z) (fx+ z 2)) x))\n")) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))))
+         (w99-bad (xa-try (lambda () (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp (cat w99-base "(def use-io (x) (ho-body-lam (lambda (z) (print z) z) x))\n")) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))))
+         (_w99a (xa-o2r2-assert (eq (vec-ref w99-ok 0) 'ok) (cat "w99 safe-ind pure inline lambda succeeds: " (str (vec-ref w99-ok 1)))))
+         (_w99b (xa-o2r2-assert (and (eq (vec-ref w99-bad 0) 'err) (fx>= (string-find (str (vec-ref w99-bad 1)) "Capability error in use-io:" 0) 0))
+                  (cat "w99 safe-ind effectful inline lambda rejected: " (str (vec-ref w99-bad 1)))))
+         ;; Production `xa-air-rt-clone-umap` (linked from `src/air/rt/xa_air_rt_link.aln`) affine `!map` copy fidelity & non-aliasing,
+         ;; plus public `xa-be-a64-peep-record-edge` non-nil map preservation.
+         (cm0 (put (put (map) "keep" 11) "k" 42))
+         ((cmc !map) (xa-air-rt-clone-umap cm0))
+         (cm1 (put (put cmc "k" 77) "k2" 99))
+         (_w99c (xa-o2r2-assert (and (equal (get cm0 "keep") 11) (equal (get cm0 "k") 42) (null (get cm0 "k2"))
+                                     (equal (get cm1 "keep") 11) (equal (get cm1 "k") 77) (equal (get cm1 "k2") 99))
+                  "production xa-air-rt-clone-umap preserves entries and isolates in-place !map updates"))
+         (em0 (put (map) ".Lkeep" "seed"))
+         (em1 (xa-be-a64-peep-record-edge ".L1" nil nil nil nil (list nil) nil nil nil em0))
+         (_w99d (xa-o2r2-assert (and (equal (get em0 ".Lkeep") "seed") (null (get em0 ".L1"))
+                                     (equal (get em1 ".Lkeep") "seed") (pairp (get em1 ".L1")))
+                  "public xa-be-a64-peep-record-edge records .L1 without mutating caller edge-m")))
     t))
 ;; CLI entrypoint for Wave-96 unit checks and deterministic O(N) `bench-fmm-stores <N>` allocation probe.
-(def xa-o2r2-w96-selftest-cli () !io
+(def xa-o2r2-w96-selftest-cli () (!io !try)
   (let* ((args (xa-obj-cli-after-dd (sys-argv)))
          (mode (if (pairp args) (car args) "unit"))
          (n (if (and (pairp args) (pairp (cdr args))) (int (nth 1 args)) 64)))

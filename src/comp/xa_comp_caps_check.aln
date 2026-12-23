@@ -64,7 +64,7 @@
     ((xa-fncap-is-inline-lam-p arg)
      (let* ((lh (xa-parse-lambda-hdr (cdr arg)))
             (nbnd (xa-sym-set-add-list (nth 1 lh) all-lex))
-            (lr (xa-fncap-analyze-lam-work (list (list nbnd (nth 4 lh))) funs 0 nil nil nil nil nil nil nil 0 nil nil nil (list stypes (if (null cur-fn) "<top-level>" cur-fn) nil))))
+            (lr (xa-fncap-analyze-lam-work (list (list nbnd (nth 4 lh))) funs 0 nil nil nil nil nil nil nil 0 nil nil nil (vec stypes (if (null cur-fn) "<top-level>" cur-fn) nil nil nil nil nil))))
        (and (null (nth 1 lr))
          (null (xa-fncap-lam-eff-p lr funs info globs fncaps stypes))
          (null (xa-fncap-has-unknown-ext-p (nth 3 lr) funs globs)))))
