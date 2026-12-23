@@ -1,4 +1,4 @@
-;;; tests/stdlib/media/dsp_oracle_test.aln -- Live scipy.signal / numpy (+ librosa, pyloudnorm) differential oracle for dsp
+;;; tests/stdlib/media/dsp_oracle_test.aln -- Live scipy.signal / numpy (+ librosa, pyloudnorm) differential oracle for num.dsp
 ;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/stdlib/media/dsp_oracle_test.aln --run main
 ;;;
 ;;; Computes Butterworth SOS designs (orders 1..16), sosfilt/sosfiltfilt/sosfilt_zi, RBJ biquads, BS.1770
@@ -13,8 +13,8 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
-(import dsp :as dsp)
-(import dsp_core :as dc)
+(import num.dsp :as dsp)
+(import num.dsp_core :as dc)
 (import media_stdlib_helpers :only (gen-loop))
 
 ;; Unwraps an Ok vector.

@@ -1,5 +1,5 @@
 ;;; Safeguarded one-dimensional root finding and minimization.
-(module optim_scalar
+(module num.optim_scalar
   (import result :as res)
   (import stats.num :as n)
   (export brent-root brent-min)
