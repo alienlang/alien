@@ -121,20 +121,37 @@
   (def labels-key ((xs (list Label))) -> str
     (key-loop xs (strbuf-new 64)))
 
-  ;; Inline short-string equality in labels-get-len (avoids rt_b_string_eq_at and extra call on 4-byte/8-byte labels).
+  ;; Fast 4-byte label lookup with pre-loaded u32 word (eliminates repeated bytes-u32-at on name inside loop).
+  (def- labels-get-4 ((xs (list Label)) (w4 i64)) -> str
+    (if (null xs) ""
+      (let* ((l (car xs)) (ln (label-name l)))
+        (if (and (fx= (len ln) 4) (fx= (bytes-u32-at ln 0) w4))
+          (label-value l)
+          (labels-get-4 (cdr xs) w4)))))
+
+  ;; Fast 8-byte label lookup with pre-loaded u64 word in f64 (eliminates repeated bytes-u64-at on name inside loop).
+  (def- labels-get-8 ((xs (list Label)) (w8f f64)) -> str
+    (if (null xs) ""
+      (let* ((l (car xs)) (ln (label-name l)))
+        (if (and (fx= (len ln) 8) (u64= (bytes-u64-at ln 0) (f64->bits w8f)))
+          (label-value l)
+          (labels-get-8 (cdr xs) w8f)))))
+
+  ;; General-length label lookup.
   (def- labels-get-len ((xs (list Label)) (name str) (nlen i64)) -> str
     (if (null xs) ""
       (let* ((l (car xs)) (ln (label-name l)))
-        (if (and (fx= (len ln) nlen)
-                 (cond ((fx= nlen 4) (fx= (bytes-u32-at ln 0) (bytes-u32-at name 0)))
-                       ((fx= nlen 8) (u64= (bytes-u64-at ln 0) (bytes-u64-at name 0)))
-                       (t (string-eq-at ln 0 name))))
+        (if (and (fx= (len ln) nlen) (string-eq-at ln 0 name))
           (label-value l)
           (labels-get-len (cdr xs) name nlen)))))
 
   ;; The value of label name in xs, or "" when absent.
   (def labels-get ((xs (list Label)) (name str)) -> str
-    (labels-get-len xs name (len name)))
+    (let ((nlen (len name)))
+      (cond
+        ((fx= nlen 4) (labels-get-4 xs (bytes-u32-at name 0)))
+        ((fx= nlen 8) (labels-get-8 xs (bits->f64 (bytes-u64-at name 0))))
+        (t (labels-get-len xs name nlen)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Matchers
@@ -446,16 +463,16 @@
         (intersect-list-gallop xs pv 0 n nil 0)
         (intersect-list-merge xs pv 0 n nil 0))))
 
-  ;; Two-pointer intersection of comparable-size sorted pvecs a and b; returns (values ids count).
-  (def- intersect-two-merge ((a (pvec i64)) (i i64) (na i64) (b (pvec i64)) (j i64) (nb i64) (acc (list i64)) (cnt i64))
+  ;; Backwards two-pointer intersection of comparable-size sorted pvecs a and b (zero reverse!); returns (values ascending-ids count).
+  (def- intersect-two-merge ((a (pvec i64)) (i i64) (b (pvec i64)) (j i64) (acc (list i64)) (cnt i64))
       -> (values (list i64) i64)
-    (if (or (fx>= i na) (fx>= j nb))
-      (values (reverse acc) cnt)
+    (if (or (fx< i 0) (fx< j 0))
+      (values acc cnt)
       (let ((x (pvec-ref a i)) (y (pvec-ref b j)))
         (cond
-          ((fx= x y) (intersect-two-merge a (fx+ i 1) na b (fx+ j 1) nb (cons x acc) (fx+ cnt 1)))
-          ((fx< x y) (intersect-two-merge a (fx+ i 1) na b j nb acc cnt))
-          (t (intersect-two-merge a i na b (fx+ j 1) nb acc cnt))))))
+          ((fx= x y) (intersect-two-merge a (fx- i 1) b (fx- j 1) (cons x acc) (fx+ cnt 1)))
+          ((fx> x y) (intersect-two-merge a (fx- i 1) b j acc cnt))
+          (t (intersect-two-merge a i b (fx- j 1) acc cnt))))))
 
   ;; Galloping intersection of small sorted pvec a[i..na) into much larger sorted pvec b[j..nb) in O(na log(nb/na)).
   (def- intersect-two-gallop ((a (pvec i64)) (i i64) (na i64) (b (pvec i64)) (j i64) (nb i64) (acc (list i64)) (cnt i64))
@@ -478,7 +495,7 @@
       (cond
         ((fx> nb (fxshl na 2)) (intersect-two-gallop a 0 na b 0 nb nil 0))
         ((fx> na (fxshl nb 2)) (intersect-two-gallop b 0 nb a 0 na nil 0))
-        (t (intersect-two-merge a 0 na b 0 nb nil 0)))))
+        (t (intersect-two-merge a (fx- na 1) b (fx- nb 1) nil 0)))))
 
   ;; Intersects ascending id list ids (length nids) with each posting pvec in pvs.
   (def- intersect-all-pvecs ((ids (list i64)) (nids i64) (pvs (list (pair i64 (pvec i64))))) -> (list i64)
