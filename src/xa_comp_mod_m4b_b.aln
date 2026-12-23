@@ -1522,7 +1522,7 @@
                               nil))
                   (cmodp (if (and (xa-on-cmod-on-p cmodp) (or has-rc (not (null o1-std-ctx))))
                            (xa-on-cmod-add-ev cmodp (list (xa-on-ev-snap 'o1-ch))) cmodp))
-                  (cmodp (if (and (xa-on-cmod-on-p cmodp) (not (null lvsl-ctx)))
+                  (cmodp (if (and (xa-on-cmod-on-p cmodp) (not (null lvsl-ctx)) (not (null (nth 1 lvsl-ctx))))
                            (xa-on-cmod-add-ev cmodp (list (xa-on-ev-snap 'lvsl))) cmodp))
                   (wopts (cond
                            ((not (null o1-std-ctx)) (list pre-jit-p prof inline-p pure-clo bclo-arg target o1-std-ctx))
