@@ -1,7 +1,7 @@
-;;; lib/pathfind_grid.aln -- Pure 2D spatial grid pathfinding: 4-ary heap A*, Jump Point Search (JPS),
+;;; lib/query/pathfind_grid.aln -- Pure 2D spatial grid pathfinding: 4-ary heap A*, Jump Point Search (JPS),
 ;;; any-angle Theta* with integer supercover Bresenham LOS, and multi-agent Dijkstra flow fields.
 ;;; Pure `--caps none --strict-types`; enforces PathLimits before allocation with zero raises.
-(module pathfind_grid
+(module query.pathfind_grid
   (export GridMap gridmap-p grid-width grid-height grid-cells grid-walkable?
           grid-make grid-make-limits grid-from-u8-vec grid-from-u8-vec-limits
           grid-from-str grid-from-str-limits grid-set-blocked
@@ -16,7 +16,7 @@
           grid-theta-star grid-theta-star-opts
           grid-flow-field grid-flow-field-opts grid-flow-next grid-flow-cost grid-flow-trace)
   (import result :as res)
-  (import pathfind_limits :as lim)
+  (import query.pathfind_limits :as lim)
 
   ;; Compact 2D occupancy grid with a 1-cell blocked border in padded and an O(1) 8-direction JPS+ jump table.
   (struct GridMap

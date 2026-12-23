@@ -1,8 +1,8 @@
 ;;; Deterministic validation campaign. Any language-level raise fails the process.
 (import result :as r)
-(import graph_comm :as g)
-(import graph_cent :as c)
-(import graph_spectral :as s)
+(import query.graph_comm :as g)
+(import query.graph_cent :as c)
+(import query.graph_spectral :as s)
 
 ;; Invalid values must return Err, not a sentinel success.
 (def- (reject a) ((x (r/Result a str)) (trial i64)) -> bool

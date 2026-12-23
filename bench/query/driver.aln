@@ -2,7 +2,7 @@
 ;; Alien benchmark driver for sql, jsonpath, graphql, and diff.
 (import store.sql :as sql)
 (import jtools.jsonpath :as jp)
-(import graphql :as gql)
+(import query.graphql :as gql)
 (import text.diff :as df)
 (import crypto :as crypto)
 (import str :as s)
