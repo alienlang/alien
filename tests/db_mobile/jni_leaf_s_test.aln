@@ -3,7 +3,7 @@
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
 ;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
-;;; 12X).
+;;; 12X, 13G).
 
 (import result :as res)
 (import sh :as sh)
@@ -233,6 +233,10 @@
     "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"items.list:v1\", 7L) == 0, 7);\n"
     "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"a..b\", 7L) == -1, 8);\n"
     "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"items\", -1L) == -1, 9);\n"
+    "    /* Wave 13G jstring verdicts: an empty tag, a NUL in a tag, and a ':' / '.' tag over a '-' store id */\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"\", 1L) == -1, 71);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"a\\u0000b\", 1L) == -1, 71);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"n-1\", \"a:b.c\", 0L) == 0, 71);\n"
     "    /* Random bytes bounds */\n"
     "    chk(AlienDBNative.nativeRandomBytes(0) == null && AlienDBNative.nativeRandomBytes(4097) == null, 10);\n"
     "    byte[] rnd = AlienDBNative.nativeRandomBytes(32); chk(rnd != null && rnd.length == 32, 11);\n"
@@ -469,7 +473,7 @@
           (t (let ((jrc (run-jvm-e2e wd (at jdk 0) (at jdk 1))))
                (if (fx< jrc 0) -1 (fx+ vrc jrc)))))))))
 
-;; Unit test C source part 1: header parity, generation wrap, handle pack/unpack, UTF-8 & bridge ident.
+;; Unit test C source part 1: header parity, generation wrap, handle pack and decode, UTF-8 & bridge ident.
 (def- unit-c-part1 ((emit-hdr str) (emit-hdr2 str)) -> str
   (cat
     "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
@@ -507,14 +511,21 @@
     "  CHK(adm_jni_s_next_gen(&g) == 0x7FFFFFFF && g == 1, 3);\n"
     "  g = 0; CHK(adm_jni_s_next_gen(&g) == 1 && g == 2, 4);\n"
     "  g = (int64_t)0x80000000ULL; CHK(adm_jni_s_next_gen(&g) == 1 && g == 2, 5);\n"
-    "  uint32_t out[2] = {0, 0};\n"
     "  CHK(adm_jni_s_pack_handle(-1, 1) == 0 && adm_jni_s_pack_handle(0xFFFFFFFFLL, 1) == 0, 6);\n"
     "  int64_t h = adm_jni_s_pack_handle(15, 0x80000000LL);\n"
     "  CHK(h == ((1LL << 32) | 16LL), 7);\n"
-    "  CHK(adm_jni_s_unpack_handle(h, 16, out) == 1 && out[0] == 15 && out[1] == 1, 8);\n"
-    "  CHK(adm_jni_s_unpack_handle(h, 15, out) == 0 && adm_jni_s_unpack_handle(0, 16, out) == 0, 9);\n"
-    "  CHK(adm_jni_s_unpack_handle(-1, 16, out) == 0 && adm_jni_s_unpack_handle(h, 16, NULL) == 0, 10);\n"
-    "  CHK(adm_jni_s_unpack_handle((1LL << 32), 16, out) == 0 && adm_jni_s_unpack_handle(1, 16, out) == 0, 11);\n"
+    "  /* Handle decode, inline in the slot ops since Wave 13G retired the unused adm_jni_s_unpack_handle leaf: a\n"
+    "     packed handle acquires its shell; gen 0, idx 0, idx > 16, negative, high-bit gen, and empty slots fail. */\n"
+    "  uint8_t sh16[384];\n"
+    "  memset(sh16, 0, sizeof(sh16));\n"
+    "  int64_t g1 = 1, io2[2] = {0, 0}, h1 = adm_jni_s_shell_op(sh16, 384, 0, 0x1234, 0, &g1);\n"
+    "  CHK(h1 == ((1LL << 32) | 1LL) && adm_jni_s_shell_op(sh16, 384, 1, h1, 0, io2) == 0x1234 && io2[1] == 1, 8);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, h1 & 0xFFFFFFFFLL, 0, io2) == 0, 9);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, 1LL << 32, 0, io2) == 0, 9);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, (1LL << 32) | 17LL, 0, io2) == 0, 10);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, -1, 0, io2) == 0, 10);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, (int64_t)0x8000000100000001ULL, 0, io2) == 0, 11);\n"
+    "  CHK(adm_jni_s_shell_op(sh16, 384, 1, h, 0, io2) == 0, 11);\n"
     "  /* Strict UTF-8 (valid, NUL, overlong, surrogates, > U+10FFFF, truncated) */\n"
     "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", 0) == 1, 12);\n"
     "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"hello\", 5) == 1, 13);\n"
@@ -640,11 +651,18 @@
     "  p[4] = sh[1];\n"
     "  return 0;\n"
     "}\n"
-    "/* Pre-Wave-12X locked_op(is_db, ...) / adm_jni_s_dur_loss_op dispatch for the Wave 12X slot-op codes. */\n"
+    "/* Pre-Wave-12X locked_op(is_db, ...) / adm_jni_s_dur_loss_op dispatch for the Wave 12X slot-op codes, with\n"
+    "   op 12 as the pre-Wave-13G adm_jni.c publish block: DB publish, then on success the shell pin move. */\n"
     "static int64_t ref_slot(uint8_t *shells, uint8_t *dbs, uint8_t *dur, int64_t dl, int64_t op, int64_t a0,\n"
     "                        int64_t a1, int64_t *io) {\n"
     "  if (op >= 20) return adm_jni_s_dur_loss_op(dur, dl, op - 20, a0, a1, io);\n"
     "  if (op >= 16) return ref_pin(shells, dbs, op, a0, a1, io);\n"
+    "  if (op == 12) {\n"
+    "    int64_t h = adm_jni_s_db_op(dbs, 3072, 4, a0, a1, io);\n"
+    "    int64_t s_idx = (int64_t)((uint64_t)a1 & 0xFFFFFFFFu), s_gen = (int64_t)((uint64_t)a1 >> 32);\n"
+    "    if (h != 0) (void)adm_jni_s_shell_op(shells, 384, 5, s_idx, s_gen, NULL);\n"
+    "    return h;\n"
+    "  }\n"
     "  if (op >= 8) return adm_jni_s_db_op(dbs, 3072, op - 8, a0, a1, io);\n"
     "  return adm_jni_s_shell_op(shells, 384, op, a0, a1, io);\n"
     "}\n"
@@ -756,8 +774,8 @@
     "  return 0;\n"
     "}\n"))
 
-;; Unit test C source part 7d: NULL-base slices into the four Wave 12X C-ABI slice leaves fail closed without a
-;; dereference (a NULL deref exits 185 with its case tag), and an empty non-NULL UTF-8 string stays valid.
+;; Unit test C source part 7d: NULL-base slices into the four Wave 12X and two Wave 13G C-ABI slice leaves fail closed
+;; without a dereference (a NULL deref exits 185 with its case tag), and an empty non-NULL UTF-8 string stays valid.
 (def- unit-c-part7-null () -> str
   (cat
     "#include <signal.h>\n#include <unistd.h>\n"
@@ -810,6 +828,20 @@
     "  g_null_case = 5;\n"
     "  CHK(adm_jni_s_slot_op(st, 3456, NULL, 24, 20, 1, 2, NULL) == -1, 184);\n"
     "  CHK(adm_jni_s_slot_op(st, 3456, NULL, 24, 21, 0, 0, io) == -1 && io[0] == 7, 184);\n"
+    "  /* Wave 13G bridge ident: a NULL base of any length is invalid (0) without a dereference. */\n"
+    "  g_null_case = 6;\n"
+    "  CHK(adm_jni_s_valid_bridge_ident(NULL, 5, 0) == 0 && adm_jni_s_valid_bridge_ident(NULL, 64, 1) == 0, 186);\n"
+    "  CHK(adm_jni_s_valid_bridge_ident(NULL, 0, 0) == 0, 186);\n"
+    "  /* Wave 13G jstring verdict: a NULL base fails closed with -1 in every mode, before either callee. */\n"
+    "  g_null_case = 7;\n"
+    "  for (int64_t mode = -1; mode <= 1; mode++) {\n"
+    "    for (int64_t n = 0; n <= 2; n++) {\n"
+    "      int64_t got = adm_jni_s_valid_jstr(NULL, n, mode);\n"
+    "      if (got != -1) fprintf(stderr, \"NULL JSTR mode=%lld n=%lld got=%lld\\n\", (long long)mode, (long long)n,\n"
+    "                             (long long)got);\n"
+    "      CHK(got == -1, 187);\n"
+    "    }\n"
+    "  }\n"
     "  signal(SIGSEGV, SIG_DFL);\n"
     "  signal(SIGBUS, SIG_DFL);\n"
     "  return 0;\n"
@@ -870,6 +902,118 @@
     "            (long long)hits[2]);\n"
     "  }\n"
     "  CHK(hits[0] >= 10000 && hits[1] >= 10000 && hits[2] >= 20000, 179);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Unit test C source part 8a: the Wave 13G adm_jni_s_valid_jstr verdict and the guarded bridge ident against the
+;; pre-13G copy_jstring_utf8 decision (strict UTF-8, then a non-empty name or the ident rules), exhaustively over every
+;; string of <= 2 bytes in modes -2..2 plus 1M random ident-biased strings up to 71 bytes.
+(def- unit-c-part8-jstr () -> str
+  (cat
+    "/* Pre-Wave-13G adm_jni_s_valid_bridge_ident: 1..64 bytes of [0-9A-Za-z_-], plus '.' and ':' (no \"..\") for\n"
+    "   query tags. */\n"
+    "static int64_t ref_ident(const uint8_t *s, int64_t n, int64_t tag) {\n"
+    "  if (n <= 0 || n > 64) return 0;\n"
+    "  for (int64_t i = 0; i < n; i++) {\n"
+    "    int c = s[i];\n"
+    "    if (tag != 0 && c == '.' && i > 0 && s[i - 1] == '.') return 0;\n"
+    "    int ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' ||\n"
+    "             c == '_' || (tag != 0 && (c == '.' || c == ':'));\n"
+    "    if (!ok) return 0;\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "/* Pre-Wave-13G copy_jstring_utf8 verdict (strict UTF-8, then a non-empty name or an ident); -1 for a NULL base\n"
+    "   or a mode outside -1..1. */\n"
+    "static int64_t ref_jstr(const uint8_t *s, int64_t n, int64_t mode) {\n"
+    "  if (s == NULL || mode < -1 || mode > 1) return -1;\n"
+    "  if (ref_utf8(s, n) == 0) return 0;\n"
+    "  return mode < 0 ? (n > 0 ? 1 : 0) : ref_ident(s, n, mode);\n"
+    "}\n"
+    "static int chk_jstr(const uint8_t *s, int64_t n, int64_t mode) {\n"
+    "  int64_t got = adm_jni_s_valid_jstr(s, n, mode), want = ref_jstr(s, n, mode);\n"
+    "  int64_t gi = adm_jni_s_valid_bridge_ident(s, n, mode), wi = ref_ident(s, n, mode);\n"
+    "  if (got == want && gi == wi) return 0;\n"
+    "  fprintf(stderr, \"JSTR mode=%lld n=%lld b=%02x,%02x got=%lld want=%lld ident=%lld,%lld\\n\", (long long)mode,\n"
+    "          (long long)n, n > 0 ? s[0] : 0, n > 1 ? s[1] : 0, (long long)got, (long long)want, (long long)gi,\n"
+    "          (long long)wi);\n"
+    "  return 1;\n"
+    "}\n"
+    "/* Wave 13G xorshift64 stream, apart from wx_next so the Wave 12X slot and pin suites keep their sequences. */\n"
+    "static uint64_t g_jx = 0x6A09E667F3BCC909ULL;\n"
+    "static uint64_t jx_next(void) {\n"
+    "  g_jx ^= g_jx << 13;\n"
+    "  g_jx ^= g_jx >> 7;\n"
+    "  g_jx ^= g_jx << 17;\n"
+    "  return g_jx;\n"
+    "}\n"
+    "static int test_valid_jstr(void) {\n"
+    "  static const uint8_t alpha[16] = {'a', 'Z', '0', '9', '-', '_', '.', ':', ' ', 0x00, 0x80, 0xC3, 0xA9, 0xED,\n"
+    "                                    0xFF, 'z'};\n"
+    "  uint8_t b[72];\n"
+    "  for (uint32_t v = 0; v < 65536u; v++) {\n"
+    "    b[0] = (uint8_t)v;\n"
+    "    b[1] = (uint8_t)(v >> 8);\n"
+    "    for (int64_t mode = -2; mode <= 2; mode++) {\n"
+    "      CHK(chk_jstr(b, 0, mode) == 0 && chk_jstr(b, 1, mode) == 0 && chk_jstr(b, 2, mode) == 0, 165);\n"
+    "    }\n"
+    "  }\n"
+    "  for (int i = 0; i < 1000000; i++) {\n"
+    "    uint64_t r = jx_next(), x = 0;\n"
+    "    int64_t n = (int64_t)(r % 72u), mode = (int64_t)((r >> 8) % 5u) - 2;\n"
+    "    unsigned mask = ((r >> 16) & 1u) != 0 ? 7u : 15u;\n"
+    "    for (int64_t k = 0; k < n; k++) {\n"
+    "      if (k % 16 == 0) x = jx_next();\n"
+    "      b[k] = alpha[(x >> (4 * (k % 16))) & mask];\n"
+    "    }\n"
+    "    CHK(chk_jstr(b, n, mode) == 0, 165);\n"
+    "  }\n"
+    "  /* Exact verdicts: empty or negative-length names, UTF-8 names, store vs tag idents, and bad modes. */\n"
+    "  CHK(chk_jstr(b, -1, -1) == 0 && chk_jstr(b, INT64_MIN, 0) == 0 && chk_jstr(b, -1, 1) == 0, 166);\n"
+    "  const uint8_t *cafe = (const uint8_t *)\"caf\\xc3\\xa9\", *dotted = (const uint8_t *)\"a.b:c\";\n"
+    "  CHK(adm_jni_s_valid_jstr(cafe, 0, -1) == 0 && adm_jni_s_valid_jstr(cafe, 5, -1) == 1, 166);\n"
+    "  CHK(adm_jni_s_valid_jstr(cafe, 4, -1) == 0 && adm_jni_s_valid_jstr(cafe, 5, 0) == 0, 166);\n"
+    "  CHK(adm_jni_s_valid_jstr(dotted, 5, 0) == 0 && adm_jni_s_valid_jstr(dotted, 5, 1) == 1, 166);\n"
+    "  CHK(adm_jni_s_valid_jstr(dotted, 1, 0) == 1 && adm_jni_s_valid_jstr(dotted, 5, -1) == 1, 166);\n"
+    "  CHK(adm_jni_s_valid_jstr(dotted, 5, 2) == -1 && adm_jni_s_valid_jstr(dotted, 5, -2) == -1, 166);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Unit test C source part 8b: the Wave 13G publish transaction (slot op 12) moves the pinned shell's in_flight into
+;; open_dbs exactly once on success, keeps the shell pinned and the generation unchanged on a failed publish, and (as
+;; the pre-13G shell code did) still publishes against a stale shell pack without touching any shell.
+(def- unit-c-part8-pub () -> str
+  (cat
+    "/* 1 iff the publish step holds; otherwise print the step, result, generation, and shell slot 0 counters. */\n"
+    "static int pub_ok(int step, int ok, int64_t h, int64_t gen, const uint8_t *st) {\n"
+    "  if (!ok) {\n"
+    "    fprintf(stderr, \"PUB step=%d h=%lld gen=%lld in_flight=%d open_dbs=%d\\n\", step, (long long)h,\n"
+    "            (long long)gen, st[12], st[16]);\n"
+    "  }\n"
+    "  return ok;\n"
+    "}\n"
+    "static int test_publish_txn(void) {\n"
+    "  static uint8_t st[3456];\n"
+    "  int64_t g = 7, p[5] = {0, 0, 0, 0, 0};\n"
+    "  memset(st, 0, sizeof(st));\n"
+    "  int64_t sh = adm_jni_s_slot_op(st, 3456, NULL, 0, 0, 0x7000, 0, &g);\n"
+    "  CHK(sh > 0 && adm_jni_s_slot_op(st, 3456, NULL, 0, 16, sh, 0, p) == 0 && st[12] == 1 && st[16] == 0, 190);\n"
+    "  int64_t pack = (p[4] << 32) | p[0], io[3] = {g, 0x8000, 0x9000};\n"
+    "  /* A zero owner publishes nothing: same generation, the shell stays pinned with no open DB. */\n"
+    "  int64_t h = adm_jni_s_slot_op(st, 3456, NULL, 0, 12, 0, pack, io);\n"
+    "  CHK(pub_ok(1, h == 0 && io[0] == g && st[12] == 1 && st[16] == 0, h, io[0], st), 191);\n"
+    "  h = adm_jni_s_slot_op(st, 3456, NULL, 0, 12, 11, pack, io);\n"
+    "  CHK(pub_ok(2, h > 0 && io[0] == g + 1 && st[12] == 0 && st[16] == 1, h, io[0], st), 192);\n"
+    "  /* A stale shell pack still publishes (as the pre-13G block did) but moves no shell pin. */\n"
+    "  int64_t stale = ((p[4] + 1) << 32) | p[0];\n"
+    "  CHK(adm_jni_s_slot_op(st, 3456, NULL, 0, 16, sh, 0, p) == 0 && st[12] == 1, 193);\n"
+    "  h = adm_jni_s_slot_op(st, 3456, NULL, 0, 12, 11, stale, io);\n"
+    "  CHK(pub_ok(3, h > 0 && st[12] == 1 && st[16] == 1, h, io[0], st), 193);\n"
+    "  for (int k = 2; k < 64; k++) CHK(adm_jni_s_slot_op(st, 3456, NULL, 0, 12, 11, stale, io) > 0, 194);\n"
+    "  /* A full DB table publishes nothing and leaves the generation and the live shell pin alone. */\n"
+    "  int64_t g_full = io[0];\n"
+    "  h = adm_jni_s_slot_op(st, 3456, NULL, 0, 12, 11, pack, io);\n"
+    "  CHK(pub_ok(4, h == 0 && io[0] == g_full && st[12] == 1 && st[16] == 1, h, io[0], st), 195);\n"
     "  return 0;\n"
     "}\n"))
 
@@ -947,6 +1091,8 @@
     "int main(void) {\n"
     "  int r = test_utf8_compact();\n"
     "  if (r) return r;\n"
+    "  r = test_valid_jstr();\n"
+    "  if (r) return r;\n"
     "  r = test_handles_utf8_bridge();\n"
     "  if (r) return r;\n"
     "  r = test_dur_slots_and_args(); if (r) return r;\n"
@@ -958,9 +1104,12 @@
     "  if (r) return r;\n"
     "  r = test_pin_walk();\n"
     "  if (r) return r;\n"
+    "  r = test_publish_txn();\n"
+    "  if (r) return r;\n"
     "  r = test_null_slices();\n"
     "  if (r) return r;\n"
-    "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + u64 + UTF-8 + slots + pins + header parity)\\n\");\n"
+    "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + u64 + UTF-8 + jstr + slots + pins + publish + \"\n"
+    "         \"header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Unit test C source part 3: shell planning leaves (owner claim, byte-op plans, open plans, seal-plan layout).
@@ -1278,6 +1427,11 @@
     "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
     "  int64_t got = adm_jni_s_call_pre(k, env, live, ol, arg, io);\n"
     "  int64_t want = ref_call_pre(k, env, live, ol, arg, &db, &w);\n"
+    "  /* Wave 13G: io[2] flags the DB-name copy (destroy-db only, pre-13G `kind == ADM_JNI_SC_DESTROY_DB`). */\n"
+    "  if (io[2] != (k == 0 ? 1 : 0)) {\n"
+    "    fprintf(stderr, \"CALL NAME k=%lld got=%lld\\n\", (long long)k, (long long)io[2]);\n"
+    "    return 1;\n"
+    "  }\n"
     "  if (got == want && io[0] == w && io[1] == db) return 0;\n"
     "  fprintf(stderr, \"CALL PRE k=%lld env=%lld live=%lld ol=%lld arg=%lld \"\n"
     "          \"got=%lld,%lld,%lld want=%lld,%lld,%lld\\n\",\n"
@@ -1360,7 +1514,7 @@
 ;; Wave 12G/12N/12P shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with
 ;; its diagnostic as one complete stderr line. The u60 mutant moves the u60 check after the key checks (bad u60 + bad
 ;; key gives -19); the Wave 12P mutants drop the create shell-pin bit, widen the sealed-op oversize map to creates,
-;; and loosen the create heap-budget check.
+;; and loosen the create heap-budget check; the Wave 13G mutants misroute or drop the scalar name-copy flag.
 (def- leaf-mutants () -> (list (vec str))
   (list (vec "(1 1 0 1 25 73 6 39 131 139)" "(1 1 0 1 25 9 6 39 131 139)" "85" "PLAN kind=5 got=9,-11,-11")
         (vec "(1 1 0 1 25 73 6 39 131 139)" "(1 1 0 1 25 73 6 39 3 139)" "85" "PLAN kind=8 got=3,-11,-2")
@@ -1395,23 +1549,29 @@
                   "want=0,-9223372036854775808,0,0"))
         (vec "(or (!= rc 0) (u> w 2))" "(u> w 2)" "151"
              (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
-                  "want=0,-9223372036854775808,-17,-17"))))
+                  "want=0,-9223372036854775808,-17,-17"))
+        (vec "(ptr-put-i64! io 2 (if (= kind 0) 1 0))" "(ptr-put-i64! io 2 (if (= kind 1) 1 0))" "150"
+             "CALL NAME k=0 got=0")
+        (vec "  (ptr-put-i64! io 2 0)\n" "" "150" "CALL NAME k=-2 got=-7")))
 
-;; Wave 12X lib-leaf mutants (find replace expected-exit diagnostic "lib"): the compact UTF-8 validator's lead-byte
-;; classes, first-continuation ranges, and range reset; adm_jni_s_pin's unpin clear, table pick, pin zeroing, gen
-;; move, stale-shell rc, and op range; adm_jni_s_slot_op's routing, offsets, and short-table map; and the retired
-;; adm_jni_s_check_args modes.
+;; Wave 12X/13G lib-leaf mutants (find replace expected-exit diagnostic "lib"): the DFA UTF-8 validator's lead-byte
+;; classes, first-continuation ranges, range reset, continuation count, and truncation; adm_jni_s_pin's unpin clear,
+;; table pick, pin zeroing, gen move, stale-shell rc, and op range; adm_jni_s_slot_op's routing, offsets, short-table
+;; map, and op 12 publish pin move; the retired adm_jni_s_check_args modes; every slice-null? guard; and the
+;; adm_jni_s_valid_jstr mode range, dispatch, empty-name, and UTF-8 rules.
 (def- lib-leaf-mutants () -> (list (vec str))
-  (list (vec "((< b0 194) (return 0))" "((< b0 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
+  (list (vec "((< c 194) (return 0))" "((< c 192) (return 0))" "160" "UTF8 n=2 b=c0,80,00,00 got=1 want=0" "lib")
         (vec "(set! hi 159)" "(set! hi 160)" "161" "UTF8 n=3 b=ed,a0,80,00 got=1 want=0" "lib")
         (vec "(set! lo 160)" "(set! lo 159)" "161" "UTF8 n=3 b=e0,9f,80,00 got=1 want=0" "lib")
         (vec "(set! lo 144)" "(set! lo 143)" "162" "UTF8 n=4 b=f0,8f,80,80 got=1 want=0" "lib")
         (vec "(set! hi 143)" "(set! hi 144)" "162" "UTF8 n=4 b=f4,90,80,80 got=1 want=0" "lib")
-        (vec "((< b0 245)" "((< b0 246)" "162" "UTF8 n=4 b=f5,80,80,80 got=1 want=0" "lib")
-        (vec "            (set! lo 128)\n" "" "161" "UTF8 n=3 b=e0,a0,80,00 got=0 want=1" "lib")
-        (vec "((= b0 0) (return 0))" "((= b0 -1) (return 0))" "160" "UTF8 n=1 b=00,00,00,00 got=1 want=0" "lib")
-        (vec "((< b0 224) (set! need 1))" "((< b0 225) (set! need 1))" "160" "UTF8 n=2 b=e0,80,00,00 got=1 want=0"
+        (vec "((< c 245)" "((< c 246)" "162" "UTF8 n=4 b=f5,80,80,80 got=1 want=0" "lib")
+        (vec "           (set! lo 128)\n" "" "161" "UTF8 n=3 b=e0,a0,80,00 got=0 want=1" "lib")
+        (vec "((= c 0) (return 0))" "((= c -1) (return 0))" "160" "UTF8 n=1 b=00,00,00,00 got=1 want=0" "lib")
+        (vec "((< c 224) (set! need 1))" "((< c 225) (set! need 1))" "160" "UTF8 n=2 b=e0,80,00,00 got=1 want=0"
              "lib")
+        (vec "(return (if (= need 0) 1 0))" "(return 1)" "160" "UTF8 n=1 b=c2,00,00,00 got=1 want=0" "lib")
+        (vec "((> need 0)" "((> need 1)" "160" "UTF8 n=2 b=c2,01,00,00 got=1 want=0" "lib")
         (vec "      (ptr-put-i64! p 1 0)\n      (if (!= g 0)" "      (if (!= g 0)" "170"
              "SLOT MISMATCH i=80 op=18 slot=2 got=0 want=0 same=0" "lib")
         (vec "      (if (!= g 0)\n        (let ((shells" "      (if (= g 0)\n        (let ((shells" "170"
@@ -1443,7 +1603,25 @@
         (vec "(or (slice-null? st) (< (len st) 3456) (ptr-null? p)" "(or (< (len st) 3456) (ptr-null? p)" "182"
              "NULL PIN op=16 got=-1 p0=0" "lib")
         (vec "(or (slice-null? st) (< (len st) 3456)) (return (if" "(< (len st) 3456) (return (if" "185"
-             "NULL SLICE TRAP case=4" "lib")))
+             "NULL SLICE TRAP case=4" "lib")
+        (vec "(or (slice-null? s) (<= n 0) (> n 64))" "(or (<= n 0) (> n 64))" "185" "NULL SLICE TRAP case=6" "lib")
+        (vec "(or (slice-null? s) (< mode -1) (> mode 1))" "(or (< mode -1) (> mode 1))" "187"
+             "NULL JSTR mode=-1 n=0 got=0" "lib")
+        (vec "(< mode -1)" "(< mode -2)" "165" "JSTR mode=-2 n=0 b=00,00 got=0 want=-1 ident=0,0" "lib")
+        (vec "(> mode 1)" "(> mode 2)" "165" "JSTR mode=2 n=0 b=00,00 got=0 want=-1 ident=0,0" "lib")
+        (vec "(if (>= mode 0) (return" "(if (> mode 0) (return" "165"
+             "JSTR mode=0 n=1 b=01,00 got=1 want=0 ident=0,0" "lib")
+        (vec "(and (> (len s) 0) (!= (call-leaf" "(and (>= (len s) 0) (!= (call-leaf" "165"
+             "JSTR mode=-1 n=0 b=00,00 got=1 want=0 ident=0,0" "lib")
+        (vec "(call-leaf adm_jni_s_valid_utf8_no_nul s) 0))" "(call-leaf adm_jni_s_valid_utf8_no_nul s) 2))" "165"
+             "JSTR mode=-1 n=1 b=00,00 got=1 want=0 ident=0,0" "lib")
+        (vec "        (if (!= h 0)\n" "        (if (= h 0)\n" "170"
+             "SLOT MISMATCH i=1599 op=12 slot=1 got=34359738369 want=34359738369 same=0" "lib")
+        (vec "(bit-and a1 4294967295) (bit-and (shr a1 32) 4294967295) io)"
+             "(bit-and (shr a1 32) 4294967295) (bit-and a1 4294967295) io)" "170"
+             "SLOT MISMATCH i=1599 op=12 slot=1 got=34359738369 want=34359738369 same=0" "lib")
+        (vec "  (if (= op 12)\n" "  (if (= op 13)\n" "170"
+             "SLOT MISMATCH i=1 op=13 slot=0 got=0 want=-1 same=1" "lib")))
 
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
 ;; followed by one or more ASCII digits (the `UNIT FAIL <id> line <n>` form).
@@ -1518,7 +1696,7 @@
                (src (sh/path-join wd "adm_jni_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4) (unit-c-part5)
                                        (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-walk) (unit-c-part7-null)
-                                       (unit-c-part2))))
+                                       (unit-c-part8-jstr) (unit-c-part8-pub) (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

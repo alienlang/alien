@@ -1,4 +1,4 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-12P).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13G).
 ;;; Byte-op and DB-create dispatch plans and JNI preambles, open-variant prechecks and selection with
 ;;; AdmOpenOpts/AdmOpenOptsV2 layout planning, sealed-key copy planning with AdmSealKeyConfig layout, scalar entrypoint
 ;;; prechecks and result maps, and per-thread owner-id claiming for `ext/db_mobile/android/adm_jni.c`.
@@ -133,17 +133,20 @@
 (const-table AdmJniCallFlags (array u8 11) (6 0 46 118 4 4 83 1 183 5 5))
 
 ;; Scalar entrypoint precheck for kind 0..10 given `has_env`, `live` (no JNI exception pending once the out array
-;; length is read) and out length `out_len` (0 for NULL): io[0] = out write width (0 none, 1 int, 2 long) and
-;; io[1] = 1 for a DB pin (0 shell); returns 0, or -1 on a NULL io, bad kind, NULL env, pending exception,
-;; missing or short required out array, or a seg-fmt format outside 1..2.
+;; length is read) and out length `out_len` (0 for NULL): io[0] = out write width (0 none, 1 int, 2 long),
+;; io[1] = 1 for a DB pin (0 shell), and io[2] = 1 when the kind copies a DB name (destroy-db); returns 0, or -1 on
+;; a NULL io, bad kind, NULL env, pending exception, missing or short required out array, or a seg-fmt format
+;; outside 1..2.
 (def adm_jni_s_call_pre ((kind i64) (has_env i64) (live i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)
   (ptr-put-i64! io 1 0)
+  (ptr-put-i64! io 2 0)
   (if (or (< kind 0) (> kind 10)) (return -1))
   (let ((fl i64 (table-ref AdmJniCallFlags kind))
         (has_out i64 (if (and (!= live 0) (>= out_len 1)) 1 0)))
     (ptr-put-i64! io 1 (bit-and fl 1))
+    (ptr-put-i64! io 2 (if (= kind 0) 1 0))
     (if (and (!= (bit-and fl 2) 0) (= has_env 0)) (return -1))
     (if (and (!= (bit-and fl 4) 0) (!= has_env 0) (= live 0)) (return -1))
     (if (and (!= (bit-and fl 32) 0) (= has_out 0)) (return -1))
