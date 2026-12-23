@@ -103,7 +103,6 @@ int64_t adm_s_mapped_put_entry(uint8_t *segs_base, int64_t segs_len, const int64
 int64_t adm_s_seal_pack_req(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *src_base, int64_t src_len);
 int64_t adm_s_admq_check_op(const uint8_t *buf_base, int64_t buf_len, int64_t mode, int64_t sealed, int64_t allow_sealed);
 int64_t adm_sp_s_ancestry_step(uint8_t *cur_base, int64_t cur_len, int64_t clen, const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len);
-int64_t adm_sp_s_batch_push(uint8_t *batch_base, int64_t batch_len, int64_t cnt, const uint8_t *dname_base, int64_t dname_len, const uint8_t *keep_base, int64_t keep_len);
 int64_t adm_sp_s_row_push(uint8_t *rows_base, int64_t rows_len, int64_t cnt, int64_t stride, const uint8_t *name_base, int64_t name_len);
 int64_t adm_sp_s_seq_name(int64_t mode, const uint8_t *fname_base, int64_t fname_len);
 int64_t adm_sp_s_destroy_actions(const uint8_t *eds_base, int64_t eds_len, int64_t ed_cnt, const uint8_t *mc_base, int64_t mc_len, uint8_t *act_base, int64_t act_len);
