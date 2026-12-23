@@ -2,7 +2,7 @@
 ;;; HW-HAL Typed Alien-S leaves: compiles 8 --strict-unpriv leaves on AArch64 + x86-64, 5 privileged
 ;;; D4a GICv3 leaves + combined 13-leaf Tier-2 EM_AARCH64 object (a64_hal_leaves.S), dumps MIR for
 ;;; alien-ir-verify, and verifies per-symbol byte-for-byte SHA-256 provenance.
-;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, and a64_hal_leaves.aln.
+;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, and a64_hal_leaves.aln.
 
 ;; Extracts ordered routine names from expanded Alien-S routines.
 (def xa-hal-names (routines acc)

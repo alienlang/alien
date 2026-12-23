@@ -158,7 +158,7 @@
                 "         (fn-off (fx- (xa-lbl-get-val \"cap_dyn_pkg_admit\" tbl) 4194304)))\n"
                 "    (xa-write-elf-raw out-bin (cons (nth 1 core) (car core)))\n"
                 "    fn-off))\n"))
-              (_ (write-file em-src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+              (_ (write-file em-src (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                                         (read-file "tests/alien_s_os_selftest.aln") "\n"
                                                         (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln")
                                                         em-wrap))))

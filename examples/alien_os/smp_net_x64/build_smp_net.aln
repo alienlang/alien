@@ -63,7 +63,7 @@
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
          (_ (write-file emit-src
-              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+              (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"

@@ -1,5 +1,5 @@
 ;;; AlienOS SMP + VirtIO-Net guest: Typed Alien-S S1/S2 leaves and their freestanding emitter.
-;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and the KVM bench inliner
+;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and the KVM bench inliner
 ;;; (bench/alien_os/kvm/kvm_os_inline.aln, kvm_os_kernels.aln) by build_smp_net.aln.
 ;;; Every virtio-mmio register access, split-ring update, doorbell and hardware fence of the net driver,
 ;;; the Ethernet/ARP/IPv4/UDP stack with its echo, HTTP/1.0 and framed RPC services, the round-robin

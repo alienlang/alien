@@ -251,7 +251,7 @@
 ;; Emit verified Typed Alien-S K3 kernel image, leaf map/wrapper, and enforce the 20/20 MIR gate.
 (def- emitter ((work str) (compiler str) (verifier str) (src str)) -> bool (!fs-ro !fs !exec !io)
   (let ((combined (bytes-concat
-                    (list (read-file "src/xa_compiler_all.aln") "\n"
+                    (list (read-file "build/xa_compiler_all.aln") "\n"
                           (read-file "tests/alien_s_os_selftest.aln") "\n"
                           (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                           (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"

@@ -884,7 +884,7 @@
 (def find-root-up (dir depth) !fs-ro
   (cond
     ((or (null dir) (fx<= depth 0)) nil)
-    ((and (sh/file-p (sh/path-join dir "src/xa_compiler_all.aln"))
+    ((and (sh/file-p (sh/path-join dir "src/xa_comp_mod.aln"))
           (sh/dir-p (sh/path-join dir "bench")))
      dir)
     (t
@@ -1632,7 +1632,7 @@
 ;; Build the ordered workload specification list, omitting parallel_batch when corpus extraction was skipped.
 (def build-workload-specs (root corpus-dir)
   (let ((w0 (list
-              (vec "parse_audit" (list "parse-audit" (sh/path-join root "src/xa_compiler_all.aln")) 5)
+              (vec "parse_audit" (list "parse-audit" (sh/path-join root "build/xa_compiler_all.aln")) 5)
               (vec "eval_symbolic" (list "eval-symbolic" (sh/path-join root "bench/workload_eval.aln")) 5)))
         (w-par (if (and (stringp corpus-dir) (fx> (len corpus-dir) 0))
                  (list (vec "parallel_batch" (list "parallel-batch" corpus-dir "4") 5))
@@ -1647,7 +1647,7 @@
          (mk-ok (sh/mkdir-p erl-ebin))
          (jit-man (get paths "jit_man"))
          (wman-ok (if mk-ok
-                    (sh/write-atomic jit-man (cat (sh/path-join root "src/xa_compiler_all.aln") "\n" (get paths "src_alien") "\n") 384)
+                    (sh/write-atomic jit-man (cat (sh/path-join root "build/xa_compiler_all.aln") "\n" (get paths "src_alien") "\n") 384)
                     nil)))
     (if (not wman-ok)
       (progn
@@ -1785,7 +1785,7 @@
        (let ((root (locate-repo-root argv0)))
          (if (null root)
            (progn
-             (print-err "ERROR: could not locate Alien repository root (missing src/xa_compiler_all.aln)")
+             (print-err "ERROR: could not locate Alien repository root (missing src/xa_comp_mod.aln)")
              1)
            (let ((crp (ensure-bench-corpus root)))
              (cond
@@ -1802,7 +1802,7 @@
        (let ((root (locate-repo-root argv0)))
          (if (null root)
            (progn
-             (print-err "ERROR: could not locate Alien repository root (missing src/xa_compiler_all.aln)")
+             (print-err "ERROR: could not locate Alien repository root (missing src/xa_comp_mod.aln)")
              1)
            (let* ((comp (sh/path-join root "build/alien-compiler"))
                   (aug-path (build-bench-path))

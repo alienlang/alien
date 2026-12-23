@@ -1,5 +1,5 @@
 ;;; AlienOS Capstone Ring-0 TPM 2.0 freestanding Typed Alien-S leaves (capstone_tpm_leaves.aln).
-;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
+;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
 ;;; bench/alien_os/kvm/kvm_os_{inline,kernels}.aln, examples/alien_os/smp_net_x64/net_emit.aln,
 ;;; and examples/alien_os/unified_x64/capstone_leaves.aln (reusing its SHA-256 core under a private prefix).
 ;;; Pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool) passing

@@ -1,5 +1,5 @@
 ;;; tests/air_m4b_gen_templates.aln -- Generator for the air-m4b x86-64 runtime template shards
-;;; tests/run_air_m4b_gen_templates.aln (make templates) appends this file to src/xa_compiler_all.aln with every
+;;; tests/run_air_m4b_gen_templates.aln (make templates) appends this file to build/xa_compiler_all.aln with every
 ;;; shard table stubbed out, builds the result, and calls xa-air-m4b-gen-templates-to. It compiles every portable
 ;;; runtime routine with the live backend, at -O1 and at -O2, and encodes the format documented in
 ;;; src/xa_air_rt_x64_tmpl.aln, one self-contained table per portable runtime source module so a change to one

@@ -263,12 +263,12 @@
               (let ((acc1 (if first-p acc (cons "\n" acc))))
                 (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
-  ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
+  ;; Verify build/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
   (def check-assembled ((repo-root (? str))) -> AsmCheckResult (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
-            (all-path (path-join repo-root "src/xa_compiler_all.aln")))
+            (all-path (path-join repo-root "build/xa_compiler_all.aln")))
         (cond
           ((not (readable-file-p mk-path))
            (cons nil (cat "check-assembled: missing or unreadable Makefile: " mk-path)))
@@ -300,7 +300,7 @@
                                (let ((actual (cdr act-rd)))
                                  (if (equal expected actual)
                                    (cons t nil)
-                                   (cons nil (cat "check-assembled: src/xa_compiler_all.aln is stale (expected "
+                                   (cons nil (cat "check-assembled: build/xa_compiler_all.aln is stale (expected "
                                                   (str (len expected)) " B, actual " (str (len actual)) " B)")))))))))))))))))))
 
   ;; -------------------------------------------------------------------------
@@ -641,7 +641,7 @@
   ;; Ordered inputs whose mtime invalidates build/alien-compiler-selftest.
   (def- selftest-inputs () -> StrList
     (list "build/alien-compiler"
-          "src/xa_compiler_all.aln"
+          "build/xa_compiler_all.aln"
           "tests/compiler/selftest/xa_air_selftest.aln"
           "tests/compiler/selftest/xa_air_opt_selftest_a.aln"
           "tests/compiler/selftest/xa_air_opt_selftest_b.aln"
@@ -684,7 +684,7 @@
           (inputs-older-than-p (cdr inputs) bin-mt)))))
 
   ;; Resolve SELFTEST_COMPILER (default build/alien-compiler-selftest), rebuilding via make when absent or stale
-  ;; relative to build/alien-compiler, src/xa_compiler_all.aln, and tests/compiler/selftest/*.aln; fails closed with
+  ;; relative to build/alien-compiler, build/xa_compiler_all.aln, and tests/compiler/selftest/*.aln; fails closed with
   ;; full stdout/stderr diagnostics on build failure.
   (def resolve-selftest-compiler () -> str (!io !fs-ro !exec)
     (let* ((env-r (sys-exec (list "printenv" "SELFTEST_COMPILER") ""))

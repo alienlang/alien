@@ -618,7 +618,7 @@
          (qemu (sh/find-qemu-aarch64)))
     (if (or (null work) (not (sh/mkdir-p work)))
       (progn (print-err (cat "FAIL: cannot create " (str work))) 1)
-      (let* ((_ (write-file src-path (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+      (let* ((_ (write-file src-path (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                                          (read-file "tests/alien_s_s1_fuzz_test.aln")))))
              (build-r (sh/exec-cmd (list comp "--call" "xa-compile-air-m4b-elf-packed"
                                          "--aln-file-arg" src-path "--out-elf" st-bin) "")))

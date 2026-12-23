@@ -1177,7 +1177,7 @@
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
-       (print (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk)))
+       (print (cat "FAIL: build/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk)))
        1)
       ((not (and (sh/file-p comp) (sh/exec-p comp)))
        (print (cat "FAIL: missing " comp " (run make compiler)"))

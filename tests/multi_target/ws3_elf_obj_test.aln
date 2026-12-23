@@ -1,5 +1,5 @@
 ;;; tests/multi_target/ws3_elf_obj_test.aln -- WS-3 ELF64 ET_REL, x86-64 call.ext/call.ext.raw & C-export trampoline tests
-;;; Stage-0 compliant. Append to src/xa_compiler_all.aln and run via --call ws3-run-all.
+;;; Stage-0 compliant. Append to build/xa_compiler_all.aln and run via --call ws3-run-all.
 
 ;; Assert predicate ok with descriptive label, failing closed with an error if nil.
 (def ws3-assert (name ok)

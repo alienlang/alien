@@ -1,5 +1,5 @@
 ;; tests/alien_s/alien_s_s2_mmio_test.aln -- Phase S2 Typed Alien-S checked MMIO & hardware fences regression suite
-;; Appended to src/xa_compiler_all.aln + tests/alien_s_os_selftest.aln by tests/alien_s/run_alien_s_s2_mmio_test.aln.
+;; Appended to build/xa_compiler_all.aln + tests/alien_s_os_selftest.aln by tests/alien_s/run_alien_s_s2_mmio_test.aln.
 ;; Covers exact Typed Alien-S forms (fence-acq/fence-rel/fence-seq, mmio-load-u32/u64, mmio-put-u32!/u64!),
 ;; AIR verifier rules (l.load.vol, l.store.vol, l.fence io-acq/io-rel/io-seq), x86-64 + AArch64 optimized
 ;; AIR/native IR/machine-byte volatile non-elision and fence encodings, trap bounds, and Layer-0 UART/virtio.

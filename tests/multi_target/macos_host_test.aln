@@ -134,7 +134,7 @@
            (keep (and (fx> (len ln) 0) (not (equal ln "tools/cli/xa_compiler_main.aln")))))
       (mh-lines s (fx+ eol 1) (if keep (cons ln acc) acc)))))
 
-;; Names in `names` defined as public compiler functions in src/xa_compiler_all.aln (the only `--call` targets).
+;; Names in `names` defined as public compiler functions in build/xa_compiler_all.aln (the only `--call` targets).
 (def mh-compiler-defs ((names (list str)) (all str) (acc (list str))) -> (list str)
   (cond
     ((null names) acc)
@@ -152,7 +152,7 @@
 ;; Compiler entry names any tool (alien, alien-link, alien-run, alien-fuzz, alien-ir-verify, alien-self-test, ...)
 ;; passes to `--call`, restricted to public functions of the compiler.
 (def mh-tool-entry-names () -> (list str) (!fs-ro !exec)
-  (mh-compiler-defs (mh-scan-tools (mh-tool-files) nil) (read-file "src/xa_compiler_all.aln") nil))
+  (mh-compiler-defs (mh-scan-tools (mh-tool-files) nil) (read-file "build/xa_compiler_all.aln") nil))
 
 ;; The evaluator shards in EVAL_MODULES concatenation order, so a Make-free run assembles the same unit.
 (def mh-eval-shards () -> (list str)
@@ -510,7 +510,7 @@
 ;; dispatcher linked into a packed x86-64 ELF and compared against build/alien-compiler (`--args`, --emit-air[-l]).
 (def mh-dispatch ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
   (let* ((man (cat tmp "/disp.manifest"))
-         (_w (write-file man "src/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
+         (_w (write-file man "build/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
          (disp (if macos "build/alien-compiler" (cat tmp "/disp_compiler")))
          (r0 (if macos
                (list 0 "" "")
@@ -902,7 +902,7 @@
     (if (null qemu)
       (mh-skip st0 "AArch64 dispatcher compiler emits the identical Mach-O compiler object" "qemu-aarch64 not found")
       (let* ((man (cat tmp "/compiler.manifest"))
-             (_w (write-file man "src/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
+             (_w (write-file man "build/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
              (a64 (cat tmp "/compiler_a64"))
              (o1 (cat tmp "/stage1_linux.o"))
              (o2 (cat tmp "/stage1_qemu.o"))

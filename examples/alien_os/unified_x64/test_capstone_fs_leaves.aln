@@ -336,7 +336,7 @@
 
 ;; Emitter driver source: the read-only compiler bundle plus the AlienOS emitter helpers and both leaf groups.
 (def- emitter-src () -> str !fs-ro
-  (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n" (read-file "tests/alien_s_os_selftest.aln") "\n"
+  (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n" (read-file "tests/alien_s_os_selftest.aln") "\n"
                       (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                       (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
                       (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"

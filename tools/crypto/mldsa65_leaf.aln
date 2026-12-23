@@ -31,7 +31,7 @@
 ;;;   [9984..10752)  w1_packed[6 * 128 = 768 B] (4-bit packed UseHint(h[i], w'_i))
 ;;;   [10752..12288) h_bits[6 * 256 = 1536 B] (decoded canonical hint bits)
 ;;;
-;;; Self-contained emitter: depends only on `src/xa_compiler_all.aln` (zero examples/ or bench/ imports).
+;;; Self-contained emitter: depends only on `build/xa_compiler_all.aln` (zero examples/ or bench/ imports).
 
 ;; Part 1a: Scratch zeroization and algebraic table initialization (RC[24], pi[24], rho[24], zetas[256]).
 (def xa-mldsa65-init-src ()
@@ -657,7 +657,7 @@
        "                           uint8_t *scratch, uint64_t scratch_len);\n"
        "#endif\n"))
 
-;; --- Self-contained emitter helpers (depend only on src/xa_compiler_all.aln) ---
+;; --- Self-contained emitter helpers (depend only on build/xa_compiler_all.aln) ---
 
 ;; Last '/' index in path at or before i, or -1.
 (def xa-mldsa65-last-slash (path i)
