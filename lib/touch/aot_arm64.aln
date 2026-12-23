@@ -18,6 +18,7 @@
   (import touch.fe :as fe)
   (import touch.aot_arm64_mir :as mir)
   (import touch.aot_arm64_emit :as em)
+  (import touch.aot_c11_emit :as ce)
   (import result :as res)
   (export AotArm64Target TgtIosArm64 TgtIosSimArm64 TgtAndroidArm64 target-eq?
           AotArm64Result AotArm64Ok AotArm64Err
@@ -148,30 +149,6 @@
 
   (def- zeros ((n i64)) -> str
     (if (<= n 0) "" (zeros-sb n (strbuf-new n))))
-
-  ;; True iff s is a valid C identifier (letters, digits, underscore; no leading digit).
-  (def- c-ident-ok? ((s str)) -> bool
-    (let ((n (len s)))
-      (if (= n 0)
-        nil
-        (let ((b0 (byte s 0)))
-          (if (not (or (and (>= b0 97) (<= b0 122))
-                       (and (>= b0 65) (<= b0 90))
-                       (= b0 95)))
-            nil
-            (c-ident-ok-loop s 1 n))))))
-
-  ;; True iff bytes [i, n) of s are all C identifier continuation characters.
-  (def- c-ident-ok-loop ((s str) (i i64) (n i64)) -> bool
-    (if (>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (>= b 97) (<= b 122))
-                (and (>= b 65) (<= b 90))
-                (and (>= b 48) (<= b 57))
-                (= b 95))
-          (c-ident-ok-loop s (+ i 1) n)
-          nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; ARM64 instruction encoding helpers (A64 baseline integer only)
@@ -1133,7 +1110,7 @@
   (def aot-arm64-emit-obj ((m fe/MirMod) (sym-prefix str)
                            (target AotArm64Target) (profile i64)) -> AotArm64Result
     (cond
-      ((or (= (len sym-prefix) 0) (not (c-ident-ok? sym-prefix)))
+      ((or (= (len sym-prefix) 0) (not (ce/c-ident-ok? sym-prefix)))
        (AotArm64Err (p/AM-ERR-INVALID)
                     "aot_arm64: sym-prefix must be a non-empty C identifier"))
       ((and (not (= profile (AM-ARM64-PROFILE-LEGACY-V1)))
