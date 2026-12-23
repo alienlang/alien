@@ -229,6 +229,15 @@ _Static_assert(sizeof(RtFp8GemmDesc)==160 && G(m,0) && G(n,8) && G(k,16) && G(tr
 #ifndef ALIEN_ML_HAVE_W3B_LEAVES
 #error "rt_cublaslt_fp8.h requires -DALIEN_ML_HAVE_W3B_LEAVES and ext/ml/kernels/rt_cublaslt_fp8_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
+#error "ext/ml/rt_cublaslt_fp8.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_fp8_kv_graph_leaves.o"
+#endif
+_Static_assert(CUDA_R_16BF == 14 && CUDA_R_16F == 2 && CUDA_R_32F == 0 && RT_LT_NONE == 1 && RT_LT_BIAS == 4 &&
+               RT_LT_RELU_BIAS == 6 && RT_LT_GELU_BIAS == 36, "W11 fp8 probe enums ABI");
+extern int64_t w11_fk_fp8_tune_gate(int64_t, const uint8_t *, int64_t),
+    w11_fk_fp8_tune_select(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t),
+    w11_fk_fp8_err_code_id(int64_t), w11_fk_fp8_probe_key(int64_t, int64_t, uint8_t *, int64_t),
+    w11_fk_fp8_free_flags(int64_t), w11_fk_fp8_entry_gate(int64_t, const uint8_t *, int64_t);
 
 extern int64_t w8a_fp8_init_caps(int64_t, int64_t, int64_t, const uint8_t *, int64_t);
 extern int64_t w8a_fp8_capture_classify(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
@@ -337,20 +346,18 @@ static inline bool rt_fp8_driver_is_capturing(const RtState *st) {
     return st->cu.cuStreamIsCapturing(st->cu.stream, &cap) != CUDA_SUCCESS || cap != 0;
 }
 
-/* Dry plan warm-up populates this cache and pre-allocates graph workspaces;
- * a cold manual or external capture falls back cleanly to PTX or no_workspace_algo. */
 static const RtLtEntry *rt_fp8_lt_entry(RtState *st, int64_t m, int64_t n, int64_t k) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!st->cu.fn_fp8_lt_pack || !lt || !lt->handle || !lt->plain_enabled || (!lt->pref && !lt->no_workspace_pref) ||
-        !fp8_as_qgemm_valid(m, n, k))
-        return NULL;
+    int64_t ef = (st->cu.fn_fp8_lt_pack ? 1 : 0) | ((lt && lt->handle) ? 2 : 0) | ((lt && lt->plain_enabled) ? 4 : 0) |
+                 ((lt && (lt->pref || lt->no_workspace_pref)) ? 8 : 0) | (fp8_as_qgemm_valid(m, n, k) ? 16 : 0) | 32;
+    if (ef != 63) return NULL;
     const char *opt = getenv("ALIEN_ML_FP8_LT");
-    if (opt && strcmp(opt, "0") == 0) return NULL;
+    int64_t olen = opt ? (opt[0] ? (opt[1] ? 2 : 1) : 0) : 0;
+    if (!w11_fk_fp8_entry_gate(ef, (const uint8_t *)(opt ? opt : ""), olen)) return NULL;
     bool capturing = rt_fp8_driver_is_capturing(st);
     RtLtKey key = {.m = (int)m, .n = (int)n, .k = (int)k, .tb = 1, .lda = (int)k, .ldb = (int)k, .ldc = (int)n,
                    .dtype = DT_U8, .ep = RT_LT_NONE};
-    RtLtEntry *old = NULL;
-    RtLtEntry *hit = rt_lt_plain_lookup(lt, key, &old);
+    RtLtEntry *old = NULL, *hit = rt_lt_plain_lookup(lt, key, &old);
     if (!hit) {
         if (capturing) return NULL;
         if (!old->used) ++lt->n_plain_entries;
@@ -362,10 +369,7 @@ static const RtLtEntry *rt_fp8_lt_entry(RtState *st, int64_t m, int64_t n, int64
     return hit->op ? hit : NULL;
 }
 
-/* Uses persistent per-stream 32 MiB workspace eagerly and a private per-graph
- * 32 MiB workspace lease during capture (rt_lt_matmul internally falls back to
- * e->no_workspace_algo if no graph workspace lease is available; external captures
- * outside st->cu.is_capturing use no_workspace_algo to avoid sharing eager storage). */
+/* Persistent 32 MiB workspace eagerly; private per-graph lease or no_workspace_algo during capture. */
 static bool rt_fp8_lt_run(RtState *st, const RtLtEntry *e, CUdeviceptr a, CUdeviceptr w, CUdeviceptr c,
                           char *ec, char *eb, size_t ez) {
     bool ext_cap = !st->cu.is_capturing && rt_fp8_driver_is_capturing(st);
@@ -493,10 +497,12 @@ static inline void rt_fp8_lt_engine_free(RtState *st, RtFp8LtEngine *eng) {
         if (eng->fp8_pref) lt->pref_destroy(eng->fp8_pref);
         if (eng->fp8_no_ws_pref) lt->pref_destroy(eng->fp8_no_ws_pref);
     }
-    bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
-    bool dev_ok = st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuMemFree_v2 != NULL;
+    int64_t ff = w11_fk_fp8_free_flags((st->cu.loaded ? 1 : 0) | (st->poisoned ? 2 : 0) |
+                                       (st->cu.is_capturing ? 4 : 0) | (st->cu.capture_stuck ? 8 : 0) |
+                                       (st->cu.cuMemFree_v2 ? 16 : 0));
+    bool cap_blocked = (ff & 1) != 0, dev_ok = (ff & 2) != 0, unload_ok = (ff & 4) != 0;
     rt_fp8_free_all_pools(st, eng, dev_ok);
-    if (!cap_blocked && st->cu.loaded && !st->poisoned) {
+    if (unload_ok) {
         if (eng->ev_start && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_start);
         if (eng->ev_stop && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_stop);
         if (eng->aux_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(eng->aux_mod);
@@ -971,11 +977,13 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                                      RtFp8CacheEntry *hit, CUdeviceptr lt_a_ptr, CUdeviceptr lt_b_ptr, float alpha) {
     if (st->deterministic) return;
     hit->tuned = true;
+    int64_t tfl = (eng->has_hw_fp8 ? 1 : 0) | (st->cu.is_mock ? 2 : 0) | (hit->key.has_amax_d ? 4 : 0) |
+                  (eng->ev_start ? 8 : 0) | (eng->ev_stop ? 16 : 0) | (st->cu.cuEventRecord ? 32 : 0) |
+                  (st->cu.cuEventSynchronize ? 64 : 0) | (st->cu.cuEventElapsedTime ? 128 : 0);
+    if ((tfl & 255) != 249) return;
     const char *dis = getenv("ALIEN_ML_FP8_LT_AUTOTUNE");
-    if (!eng->has_hw_fp8 || st->cu.is_mock || hit->key.has_amax_d || !eng->ev_start || !eng->ev_stop ||
-        !st->cu.cuEventRecord || !st->cu.cuEventSynchronize || !st->cu.cuEventElapsedTime ||
-        (dis && dis[0] == '0' && dis[1] == '\0'))
-        return;
+    int64_t dlen = dis ? (dis[0] ? (dis[1] ? 2 : 1) : 0) : 0;
+    if (!w11_fk_fp8_tune_gate(tfl, (const uint8_t *)(dis ? dis : ""), dlen)) return;
     RtFp8TunePlan tp;
     memset(&tp, 0, sizeof(tp));
     if (!fp8_as_tune_plan(hit->key.m, hit->key.n, hit->key.k, hit->key.d_cu_dt, (uint8_t *)&tp, sizeof(tp))) return;
@@ -1029,7 +1037,7 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
         }
         if (!tp.is_large) {
             n_top = fp8_as_top4_ensure((uint8_t *)&top, sizeof(top), n_top, first_i);
-            float best_ms = 1e30f, first_ms = 1e30f;
+            uint32_t meds[4] = {0};
             for (int k = 0; k < (int)n_top; ++k) {
                 int ci = top.idx[k];
                 if (ci < 0) continue;
@@ -1042,17 +1050,16 @@ static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream s
                                             (int)tp.final_rep, &m_s);
                     if (ok_c) memcpy(&su[s], &m_s, 4);
                 }
-                if (!ok_c) continue;
-                uint32_t mu = (uint32_t)fp8_as_median3_u32(su[0], su[1], su[2]);
-                float med = 0.0f;
-                memcpy(&med, &mu, 4);
-                if (ci == first_i && med > 0.0f) first_ms = med;
-                if (med > 0.0f && med < best_ms) {
-                    best_ms = med;
-                    best_i = ci;
-                }
+                if (ok_c) meds[k] = (uint32_t)fp8_as_median3_u32(su[0], su[1], su[2]);
             }
-            if (best_i != first_i && first_ms < 1e29f && !(best_ms < first_ms * 0.996f)) best_i = first_i;
+            int64_t sel[3] = {first_i, 0x7149F2CA, 0x7149F2CA};
+            (void)w11_fk_fp8_tune_select((const uint8_t *)top.idx, sizeof(top.idx), (const uint8_t *)meds, sizeof(meds),
+                                         n_top, first_i, (uint8_t *)sel, sizeof(sel));
+            best_i = (int)sel[0];
+            uint32_t bu = (uint32_t)sel[1], fu = (uint32_t)sel[2];
+            float bms = 1e30f, fms = 1e30f;
+            memcpy(&bms, &bu, 4); memcpy(&fms, &fu, 4);
+            if (best_i != first_i && fms < 1e29f && !(bms < fms * 0.996f)) best_i = first_i;
         } else {
             float top0_ms = 1e30f;
             if (n_top > 0) memcpy(&top0_ms, &top.ms[0], 4);
@@ -1221,9 +1228,9 @@ static inline bool rt_fp8_lt_gemm_ex_cap(RtState *st, RtFp8LtEngine *eng, const 
             "FP8 GEMM bias requires aligned BF16/FP16/F32 bias_ptr",
             "ROWWISE scaling requires non-NULL scale_a_ptr[M] and scale_b_ptr[N]",
             "FP8 scale and amax pointers must be 4-byte aligned", "FP8 GEMM element count overflow"};
-        int eid = (po.err_id >= 1 && po.err_id <= 15) ? (int)po.err_id : 8;
-        const char *code = eid == 1 ? "BAD_SHAPE" : (eid <= 4 ? "BAD_DTYPE" : (eid == 15 ? "OVERFLOW" : "BAD_ARGS"));
-        return rt_fp8_set_err(ec, eb, ez, code, msgs[eid]);
+        static const char *const codes[4] = {"BAD_SHAPE", "BAD_DTYPE", "OVERFLOW", "BAD_ARGS"};
+        int64_t pk = w11_fk_fp8_err_code_id(po.err_id);
+        return rt_fp8_set_err(ec, eb, ez, codes[pk & 3], msgs[(pk >> 8) & 15]);
     }
 
     CUstream stream = st->cu.stream;
@@ -1317,29 +1324,15 @@ static inline bool rt_fp8_lt_gemm_ex(RtState *st, RtFp8LtEngine *eng, const RtFp
     return rt_fp8_lt_gemm_ex_cap(st, eng, desc, false, ec, eb, ez);
 }
 
-/* Live cuBLASLt FP8 ABI self-test: verifies real libcublasLt accepts every FP8
- * descriptor, attribute ID, layout dtype (E4M3, E5M2, BF16, FP16, F32), epilogue,
- * fast_accum, scale/amax pointer attribute, and 32 MiB workspace preference.
- * Runs cleanly on ANY CUDA GPU (Ampere, Ada, Hopper, Blackwell). */
 static inline bool rt_fp8_lt_probe_desc_abi(RtState *st, RtFp8LtEngine *eng, char *errbuf, size_t errsz) {
-    if (!eng || !eng->initialized) {
-        if (!rt_fp8_lt_engine_init(st, eng, errbuf, errsz)) return false;
-    }
+    if ((!eng || !eng->initialized) && !rt_fp8_lt_engine_init(st, eng, errbuf, errsz)) return false;
     struct RtCublasLt *lt = st->cublaslt;
-    const uint32_t epis[4] = {(uint32_t)RT_LT_NONE, (uint32_t)RT_LT_BIAS, (uint32_t)RT_LT_RELU_BIAS,
-                              (uint32_t)RT_LT_GELU_BIAS};
-    const cudaDataType_t a_dts[3] = {RT_FP8_CUDA_R_8F_E4M3, RT_FP8_CUDA_R_8F_E4M3, RT_FP8_CUDA_R_8F_E5M2};
-    const cudaDataType_t b_dts[3] = {RT_FP8_CUDA_R_8F_E4M3, RT_FP8_CUDA_R_8F_E5M2, RT_FP8_CUDA_R_8F_E4M3};
-    const cudaDataType_t d_dts[5] = {CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F, RT_FP8_CUDA_R_8F_E4M3, RT_FP8_CUDA_R_8F_E5M2};
     for (int p = 0; p < 3; ++p) {
         for (int di = 0; di < 5; ++di) {
-            RtLtOp op = NULL;
-            RtLtLayout la = NULL, lb = NULL, ld = NULL;
-            RtFp8CacheKey pk = {.m = 64, .n = 64, .k = 64, .a_cu_dt = (int)a_dts[p], .b_cu_dt = (int)b_dts[p],
-                                .c_cu_dt = (int)d_dts[di], .d_cu_dt = (int)d_dts[di], .bias_cu_dt = (int)CUDA_R_16BF,
-                                .lt_epilogue = epis[di & 3], .fast_accum = 1, .has_a_sc = 1, .has_b_sc = 1,
-                                .has_d_sc = 1, .has_amax_d = 1, .has_bias = 1};
-            bool ok = rt_fp8_apply_desc_plan(lt, &pk, &op, &la, &lb, NULL, &ld, false);
+            RtLtOp op = NULL; RtLtLayout la = NULL, lb = NULL, ld = NULL;
+            RtFp8CacheKey pk;
+            bool ok = w11_fk_fp8_probe_key(p, di, (uint8_t *)&pk, (int64_t)sizeof(pk)) &&
+                      rt_fp8_apply_desc_plan(lt, &pk, &op, &la, &lb, NULL, &ld, false);
             if (ld) lt->layout_destroy(ld);
             if (lb) lt->layout_destroy(lb);
             if (la) lt->layout_destroy(la);

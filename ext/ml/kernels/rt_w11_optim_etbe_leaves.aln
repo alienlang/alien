@@ -1,0 +1,433 @@
+;;; ext/ml/kernels/rt_w11_optim_etbe_leaves.aln -- Freestanding Typed Alien-S leaves for CUDA Optim & Elastic TBE.
+;;;
+;;; Ports pure-integer graph-liveness checks, zombie descriptor reaping & growth planning,
+;;; free-list allocation, OPTIM_LIST_ADD/WD validation, OPTIM_TRAIN sm_>=80 gating, full
+;;; OPTIM_STATE_RESTORE hex/decimal token parsing & RtOptimStateImg packing, CPU/CUDA state
+;;; slot validation, ETBE slot descriptor packing, NCCL PG validation, delta-checkpoint ring
+;;; queue operations, pinned capacity min, and SNAP/APPLY/SHARD argument validation out of
+;;; ext/ml/rt_cuda_optim.h and ext/ml/rt_cuda_elastic_tbe.h (20 hidden w11_oe_* exports).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
+;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+
+;; Shared little-endian slice helpers & strict unsigned/hex token parsers.
+(def xa-w11-oe-util-src ()
+  '(
+    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
+    (def- oe_ld_u32 ((b (slice u8)) (off i64)) -> i64
+      (return (bit-or (at b off)
+                      (bit-or (shl (at b (+ off 1)) 8)
+                              (bit-or (shl (at b (+ off 2)) 16)
+                                      (shl (at b (+ off 3)) 24))))))
+
+    ;; Loads little-endian u32 (zero-extended) from mutable slice b at offset off.
+    (def- oe_mld_u32 ((b (slice u8 mut)) (off i64)) -> i64
+      (return (bit-or (at b off)
+                      (bit-or (shl (at b (+ off 1)) 8)
+                              (bit-or (shl (at b (+ off 2)) 16)
+                                      (shl (at b (+ off 3)) 24))))))
+
+    ;; Loads little-endian u64 from mutable slice b at offset off.
+    (def- oe_mld_u64 ((b (slice u8 mut)) (off i64)) -> i64
+      (let ((v i64 0) (k i64 0))
+        (while (< k 8)
+          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return v)))
+
+    ;; Stores little-endian u32 to mutable slice b at offset off.
+    (def- oe_st_u32 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put-u8! b off (bit-and v 255))
+      (put-u8! b (+ off 1) (bit-and (shr v 8) 255))
+      (put-u8! b (+ off 2) (bit-and (shr v 16) 255))
+      (put-u8! b (+ off 3) (bit-and (shr v 24) 255))
+      (return 0))
+
+    ;; Stores little-endian u64 to mutable slice b at offset off.
+    (def- oe_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 8)
+          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Validates one unsigned decimal u64 in tbuf[off..off+n) (arbitrary leading zeros allowed). Returns 1 if valid, 0 otherwise.
+    (def- oe_scan_u64 ((b (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< off 0) (<= n 0) (> (+ off n) (len b))) (return 0))
+      (let ((i i64 0) (acc i64 0))
+        (while (< i n)
+          (let ((c i64 (at b (+ off i))))
+            (if (or (< c 48) (> c 57)) (return 0))
+            (let ((d i64 (- c 48)))
+              (if (or (u> acc 1844674407370955161)
+                      (and (= acc 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! acc (+ (* acc 10) d))))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Parses a validated unsigned decimal u64 from tbuf[off..off+n).
+    (def- oe_val_u64 ((b (slice u8)) (off i64) (n i64)) -> i64
+      (let ((i i64 0) (acc i64 0))
+        (while (< i n)
+          (set! acc (+ (* acc 10) (- (at b (+ off i)) 48)))
+          (set! i (+ i 1)))
+        (return acc)))
+
+    ;; Validates one hex integer (optional 0x/0X prefix, arbitrary leading zeros, fits u32 if is32!=0 else u64) in b[off..off+n).
+    (def- oe_scan_hex ((b (slice u8)) (off i64) (n i64) (is32 i64)) -> i64
+      (if (or (< off 0) (<= n 0) (> (+ off n) (len b))) (return 0))
+      (let ((i i64 0) (acc i64 0) (lim i64 (if (!= is32 0) 268435455 1152921504606846975)))
+        (if (and (>= n 2) (= (at b off) 48))
+          (let ((c1 i64 (at b (+ off 1))))
+            (if (or (= c1 120) (= c1 88)) (set! i 2))))
+        (if (>= i n) (return 0))
+        (while (< i n)
+          (let* ((c i64 (at b (+ off i)))
+                 (d i64 (if (and (>= c 48) (<= c 57))
+                          (- c 48)
+                          (if (and (>= c 97) (<= c 102))
+                            (- c 87)
+                            (if (and (>= c 65) (<= c 70)) (- c 55) -1)))))
+            (if (or (< d 0) (u> acc lim)) (return 0))
+            (set! acc (bit-or (shl acc 4) d)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Parses a validated hex integer from b[off..off+n).
+    (def- oe_val_hex ((b (slice u8)) (off i64) (n i64)) -> i64
+      (let ((i i64 0) (acc i64 0))
+        (if (and (>= n 2) (= (at b off) 48))
+          (let ((c1 i64 (at b (+ off 1))))
+            (if (or (= c1 120) (= c1 88)) (set! i 2))))
+        (while (< i n)
+          (let ((c i64 (at b (+ off i))) (d i64 0))
+            (if (and (>= c 48) (<= c 57))
+              (set! d (- c 48))
+              (if (and (>= c 97) (<= c 102))
+                (set! d (+ 10 (- c 97)))
+                (set! d (+ 10 (- c 65)))))
+            (set! acc (bit-or (shl acc 4) d)))
+          (set! i (+ i 1)))
+        (return acc)))
+
+    ;; Validates token k in packed tbuf/spans: mode 0=u64, 1=hex32, 2=hex64. Returns 1 if valid, 0 otherwise.
+    (def- oe_tok_ok ((tbuf (slice u8)) (spans (slice u8)) (idx i64) (mode i64)) -> i64
+      (let ((soff i64 (* idx 8)))
+        (if (or (< idx 0) (< (len spans) (+ soff 8))) (return 0))
+        (let ((off i64 (call-leaf oe_ld_u32 spans soff)) (n i64 (call-leaf oe_ld_u32 spans (+ soff 4))))
+          (if (= mode 0)
+            (return (call-leaf oe_scan_u64 tbuf off n))
+            (return (call-leaf oe_scan_hex tbuf off n (if (= mode 1) 1 0)))))))
+
+    ;; Parses validated token k from packed tbuf/spans: mode 0=u64, 1/2=hex.
+    (def- oe_tok_val ((tbuf (slice u8)) (spans (slice u8)) (idx i64) (mode i64)) -> i64
+      (let* ((soff i64 (* idx 8))
+             (off i64 (call-leaf oe_ld_u32 spans soff))
+             (n i64 (call-leaf oe_ld_u32 spans (+ soff 4))))
+        (if (= mode 0)
+          (return (call-leaf oe_val_u64 tbuf off n))
+          (return (call-leaf oe_val_hex tbuf off n)))))))
+
+;; Optimizer graph-liveness, zombie reaping/growth, free-list search, and list validation leaves.
+(def xa-w11-oe-optim-a-src ()
+  '(
+    ;; Returns 1 iff any CUDA Graph bit g in [1, min(max_cg, 64)) set in mask has cgraphs[g].in_use != 0.
+    (def w11_oe_opt_graphs_live ((cgraphs (slice u8)) (cg_stride i64) (in_use_off i64)
+                                 (max_cg i64) (mask i64)) -> i64
+      (if (or (= mask 0) (<= cg_stride 0) (< in_use_off 0) (>= in_use_off cg_stride) (<= max_cg 1))
+        (return 0))
+      (let* ((cap_g i64 (/ (len cgraphs) cg_stride))
+             (lim0 i64 (if (< max_cg 64) max_cg 64))
+             (lim i64 (if (< lim0 cap_g) lim0 cap_g))
+             (g i64 1))
+        (while (< g lim)
+          (let ((off i64 (+ (* g cg_stride) in_use_off)))
+            (if (and (!= (bit-and mask (shl 1 g)) 0) (!= (at cgraphs off) 0))
+              (return 1)))
+          (set! g (+ g 1)))
+        (return 0)))
+
+    ;; Reaps up to out_len/16 dead zombies in baseline swap-with-tail order; writes (dev, alloc) u64 pairs to out_ptrs.
+    ;; Returns n_freed | (live_prefix << 32), or -1 on invalid buffers.
+    (def w11_oe_opt_reap_pick ((zombies (slice u8 mut)) (n_zombies i64) (cgraphs (slice u8))
+                               (cg_stride i64) (in_use_off i64) (max_cg i64)
+                               (out_ptrs (slice u8 mut))) -> i64
+      (if (or (< n_zombies 0) (> n_zombies 2147483647)) (return -1))
+      (let ((out_cap i64 (/ (len out_ptrs) 16)))
+        (if (and (> n_zombies 0) (or (> n_zombies (/ (len zombies) 24)) (<= out_cap 0)))
+          (return -1))
+        (let ((i i64 0) (n i64 n_zombies) (nf i64 0))
+          (while (and (< i n) (< nf out_cap))
+            (let* ((zoff i64 (* i 24))
+                   (gm i64 (call-leaf oe_mld_u64 zombies (+ zoff 16)))
+                   (lv i64 (call-leaf w11_oe_opt_graphs_live cgraphs cg_stride in_use_off max_cg gm)))
+              (if (= lv 0)
+                (let ((dev i64 (call-leaf oe_mld_u64 zombies zoff))
+                      (alc i64 (call-leaf oe_mld_u64 zombies (+ zoff 8)))
+                      (last i64 (- n 1)))
+                  (call-leaf oe_st_u64 out_ptrs (* nf 16) dev)
+                  (call-leaf oe_st_u64 out_ptrs (+ (* nf 16) 8) alc)
+                  (set! nf (+ nf 1))
+                  (if (< i last)
+                    (let ((loff i64 (* last 24)))
+                      (call-leaf oe_st_u64 zombies zoff (call-leaf oe_mld_u64 zombies loff))
+                      (call-leaf oe_st_u64 zombies (+ zoff 8) (call-leaf oe_mld_u64 zombies (+ loff 8)))
+                      (call-leaf oe_st_u64 zombies (+ zoff 16) (call-leaf oe_mld_u64 zombies (+ loff 16)))))
+                  (set! n last))
+                (set! i (+ i 1)))))
+          (return (bit-or nf (shl i 32))))))
+
+    ;; Computes new zombie table capacity: returns new_cap (> 0), 0 (no grow needed), or -1 (overflow/invalid).
+    (def w11_oe_opt_zombie_grow ((n_zombies i64) (cap_zombies i64) (elem_sz i64)) -> i64
+      (if (or (< n_zombies 0) (< cap_zombies 0) (<= elem_sz 0)) (return -1))
+      (if (< n_zombies cap_zombies) (return 0))
+      (if (or (!= n_zombies cap_zombies) (> cap_zombies 1073741823)) (return -1))
+      (let ((nc i64 (if (> cap_zombies 0) (* cap_zombies 2) 16)))
+        (if (> nc (/ 9223372036854775807 elem_sz)) (return -1))
+        (return nc)))
+
+    ;; Finds lowest index i in [1, max_lists) with lists[i].in_use == 0; returns -1 if full or invalid.
+    (def w11_oe_opt_find_free_list ((lists (slice u8)) (stride i64) (in_use_off i64) (max_lists i64)) -> i64
+      (if (or (<= stride 0) (< in_use_off 0) (>= in_use_off stride) (<= max_lists 1)) (return -1))
+      (let* ((cap_i i64 (/ (len lists) stride))
+             (lim i64 (if (< max_lists cap_i) max_lists cap_i))
+             (i i64 1))
+        (while (< i lim)
+          (if (= (at lists (+ (* i stride) in_use_off)) 0) (return i))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Validates OPTIM_LIST_ADD counts: returns base = n_added * arity (>= 0), -1 (parse), or -2 (invalid).
+    (def w11_oe_opt_list_add_check ((ntoks i64) (arity i64) (n_added i64) (n_tensors i64)) -> i64
+      (if (< ntoks 4) (return -1))
+      (if (or (<= arity 0) (< n_added 0) (< n_tensors 0)) (return -2))
+      (if (and (> n_added 0) (> n_added (/ 9223372036854775807 arity))) (return -2))
+      (let* ((nh i64 (- ntoks 4))
+             (q i64 (/ nh arity)))
+        (if (or (!= (* q arity) nh) (> q (- n_tensors n_added))) (return -2))
+        (return (* n_added arity))))
+
+    ;; Validates OPTIM_LIST_WD counts: returns nv = ntoks - 5 (>= 0), -1 (parse), -2 (packed), or -3 (bounds).
+    (def w11_oe_opt_list_wd_check ((ntoks i64) (packed i64) (start i64) (n_tensors i64)) -> i64
+      (if (< ntoks 5) (return -1))
+      (if (!= packed 0) (return -2))
+      (let ((nv i64 (- ntoks 5)))
+        (if (or (< start 0) (< n_tensors 0) (> start n_tensors) (> nv (- n_tensors start))) (return -3))
+        (return nv)))))
+
+;; Optimizer sm_>=80 gate, OPTIM_STATE_RESTORE token parser/packer, and state-slot eligibility leaves.
+(def xa-w11-oe-optim-b-src ()
+  '(
+    ;; Validates OPTIM_TRAIN_* physical sm_>=80 device + required 5-symbol driver mask (0x1f).
+    (def w11_oe_opt_train_sm_ok ((is_mock i64) (arch (slice u8)) (fn_mask i64)) -> i64
+      (if (or (!= is_mock 0) (!= (bit-and fn_mask 31) 31) (< (len arch) 4)) (return 0))
+      (if (or (!= (at arch 0) 115) (!= (at arch 1) 109) (!= (at arch 2) 95)) (return 0))
+      (let ((i i64 3) (v i64 0) (any i64 0) (ovf i64 0) (n i64 (len arch)))
+        (while (and (< i n) (= ovf 0))
+          (let ((c i64 (at arch i)))
+            (if (and (>= c 48) (<= c 57))
+              (progn
+                (set! any 1)
+                (if (> v 1000000) (set! ovf 1) (set! v (+ (* v 10) (- c 48))))
+                (set! i (+ i 1)))
+              (break))))
+        (return (if (and (= any 1) (or (= ovf 1) (>= v 80))) 1 0))))
+
+    ;; Parses OPTIM_STATE_RESTORE tokens [5..ntoks-1] plus pre-parsed step_u32 (toks[4] via w7_opt_parse_hex)
+    ;; into RtOptimStateImg (256 B) + tail_u64[3] = {fi, ai, nf}. Overlap-safe & atomic. Returns 1 on ok, 0 on fail.
+    (def w11_oe_opt_restore_parse ((ntoks i64) (step_u32 i64) (tbuf (slice u8)) (spans (slice u8))
+                                   (out_img (slice u8 mut)) (out_tail (slice u8 mut))) -> i64
+      (if (or (< (len out_img) 256) (< (len out_tail) 24) (u> step_u32 4294967295)
+              (and (!= ntoks 14) (!= ntoks 17) (!= ntoks 18) (!= ntoks 20) (!= ntoks 21)))
+        (return 0))
+      (if (or (= (call-leaf oe_tok_ok tbuf spans 5 2) 0)
+              (= (call-leaf oe_tok_ok tbuf spans 6 2) 0) (= (call-leaf oe_tok_ok tbuf spans 7 1) 0)
+              (= (call-leaf oe_tok_ok tbuf spans 8 2) 0) (= (call-leaf oe_tok_ok tbuf spans 9 0) 0)
+              (= (call-leaf oe_tok_ok tbuf spans 10 0) 0) (= (call-leaf oe_tok_ok tbuf spans 11 2) 0)
+              (= (call-leaf oe_tok_ok tbuf spans 12 2) 0) (= (call-leaf oe_tok_ok tbuf spans 13 0) 0))
+        (return 0))
+      (let ((st_b i64 step_u32) (b1_b i64 (call-leaf oe_tok_val tbuf spans 5 2))
+            (b2_b i64 (call-leaf oe_tok_val tbuf spans 6 2)) (sc_b i64 (call-leaf oe_tok_val tbuf spans 7 1))
+            (lr_b i64 (call-leaf oe_tok_val tbuf spans 8 2)) (gt i64 (call-leaf oe_tok_val tbuf spans 9 0))
+            (gi i64 (call-leaf oe_tok_val tbuf spans 10 0)) (gf_b i64 (call-leaf oe_tok_val tbuf spans 11 2))
+            (bf_b i64 (call-leaf oe_tok_val tbuf spans 12 2)) (sk i64 (call-leaf oe_tok_val tbuf spans 13 0))
+            (ns_b i64 0) (tn_b i64 0) (fi i64 0) (cc_b i64 1065353216)
+            (as_b i64 0) (ai i64 0) (nf i64 0))
+        (if (= ntoks 17)
+          (progn
+            (if (or (= (call-leaf oe_tok_ok tbuf spans 14 1) 0) (= (call-leaf oe_tok_ok tbuf spans 15 0) 0)
+                    (= (call-leaf oe_tok_ok tbuf spans 16 1) 0))
+              (return 0))
+            (set! ns_b (call-leaf oe_tok_val tbuf spans 14 1))
+            (set! fi (call-leaf oe_tok_val tbuf spans 15 0))
+            (set! cc_b (call-leaf oe_tok_val tbuf spans 16 1))
+            (if (u> fi 1) (return 0))))
+        (if (>= ntoks 18)
+          (progn
+            (if (or (= (call-leaf oe_tok_ok tbuf spans 14 1) 0) (= (call-leaf oe_tok_ok tbuf spans 15 1) 0)
+                    (= (call-leaf oe_tok_ok tbuf spans 16 0) 0) (= (call-leaf oe_tok_ok tbuf spans 17 1) 0))
+              (return 0))
+            (set! ns_b (call-leaf oe_tok_val tbuf spans 14 1))
+            (set! tn_b (call-leaf oe_tok_val tbuf spans 15 1))
+            (set! fi (call-leaf oe_tok_val tbuf spans 16 0))
+            (set! cc_b (call-leaf oe_tok_val tbuf spans 17 1))
+            (if (u> fi 1) (return 0))))
+        (if (>= ntoks 20)
+          (progn
+            (if (or (= (call-leaf oe_tok_ok tbuf spans 18 2) 0) (= (call-leaf oe_tok_ok tbuf spans 19 0) 0)) (return 0))
+            (set! as_b (call-leaf oe_tok_val tbuf spans 18 2))
+            (set! ai (call-leaf oe_tok_val tbuf spans 19 0))
+            (if (u> ai 1) (return 0))))
+        (if (= ntoks 21)
+          (progn
+            (if (= (call-leaf oe_tok_ok tbuf spans 20 0) 0) (return 0))
+            (set! nf (call-leaf oe_tok_val tbuf spans 20 0))
+            (if (u> nf 2) (return 0))))
+        (if (or (u> gt 4294967295) (= gi 0) (u> gi 4294967295) (u> sk 4294967295)) (return 0))
+        (let ((z i64 0))
+          (while (< z 256)
+            (put-u8! out_img z 0)
+            (set! z (+ z 1))))
+        (call-leaf oe_st_u64 out_img 0 as_b)
+        (call-leaf oe_st_u32 out_img 8 ai)
+        (call-leaf oe_st_u32 out_img 16 tn_b)
+        (call-leaf oe_st_u32 out_img 20 (if (!= fi 0) 1065353216 0))
+        (call-leaf oe_st_u32 out_img 24 cc_b)
+        (call-leaf oe_st_u64 out_img 32 b1_b)
+        (call-leaf oe_st_u64 out_img 40 b2_b)
+        (call-leaf oe_st_u32 out_img 48 st_b)
+        (call-leaf oe_st_u32 out_img 52 sc_b)
+        (call-leaf oe_st_u32 out_img 56 gt)
+        (call-leaf oe_st_u32 out_img 60 gi)
+        (call-leaf oe_st_u64 out_img 64 gf_b)
+        (call-leaf oe_st_u32 out_img 72 ns_b)
+        (call-leaf oe_st_u32 out_img 76 sk)
+        (call-leaf oe_st_u64 out_img 80 bf_b)
+        (call-leaf oe_st_u64 out_img 88 lr_b)
+        (call-leaf oe_st_u64 out_tail 0 fi)
+        (call-leaf oe_st_u64 out_tail 8 ai)
+        (call-leaf oe_st_u64 out_tail 16 nf)
+        (return 1)))
+
+    ;; Validates a CPU optimizer state slot (flags: bit0=present, bit1=is_cuda, bit2=has_host_ptr,
+    ;; bit3=is_mmap, bit4=is_readonly; mode: 0=state_io, 1=state_slot_any). Returns 1 if valid, 0 otherwise.
+    (def w11_oe_opt_state_slot_check ((flags i64) (dtype i64) (numel i64)
+                                      (writable i64) (mode i64)) -> i64
+      (if (or (= (bit-and flags 1) 0) (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0)
+              (!= dtype 0) (< numel 64))
+        (return 0))
+      (if (= mode 0) (return 1))
+      (if (or (!= (bit-and flags 8) 0) (and (!= writable 0) (!= (bit-and flags 16) 0)))
+        (return 0))
+      (return 1))))
+
+;; Elastic Giant-TBE slot descriptor, NCCL PG gate, ring queue, pinned cap, and verb arg validation leaves.
+(def xa-w11-oe-etbe-src ()
+  '(
+    ;; Packs RtEtbeSlotDesc (32 B: flags, dtype, numel, dev_ptr). Returns 1 on success, 0 on bad buffer.
+    (def w11_oe_etbe_slot_desc ((present i64) (is_cuda i64) (dtype i64) (numel i64)
+                                (dev_ptr i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 32) (return 0))
+      (if (= present 0)
+        (progn
+          (call-leaf oe_st_u64 out 0 0) (call-leaf oe_st_u64 out 8 0)
+          (call-leaf oe_st_u64 out 16 0) (call-leaf oe_st_u64 out 24 0)
+          (return 1)))
+      (call-leaf oe_st_u64 out 0 (if (!= is_cuda 0) 3 1))
+      (call-leaf oe_st_u64 out 8 dtype)
+      (call-leaf oe_st_u64 out 16 numel)
+      (call-leaf oe_st_u64 out 24 dev_ptr)
+      (return 1))
+
+    ;; Validates ETBE NCCL P2P preconditions.
+    ;; flags: bit0=is_capturing, bit1=cu_live, bit2=pg_is_nccl, bit3=pg_has_comm, bit4=nccl_loaded, bit5=p2p_ok.
+    ;; Returns 0 (ok), -1 (capturing), -2 (no live cuda), -3 (bad nccl pg/world), -4 (no p2p syms).
+    (def w11_oe_etbe_nccl_pg_check ((flags i64) (expect_w i64) (world_size i64)) -> i64
+      (if (!= (bit-and flags 1) 0) (return -1))
+      (if (= (bit-and flags 2) 0) (return -2))
+      (if (or (!= (bit-and flags 28) 28) (and (> expect_w 0) (!= world_size expect_w))) (return -3))
+      (if (= (bit-and flags 32) 0) (return -4))
+      (return 0))
+
+    ;; 2-slot circular queue op for delta-checkpoint writer (mode 0 = pop, mode 1 = push slot_val).
+    ;; Updates q_slots[2] (8 B) + out[0]=new_head, out[1]=new_count; returns popped sidx (0/1), 1 (push), or -1.
+    (def w11_oe_etbe_dckpt_qop ((mode i64) (q_slots (slice u8 mut)) (q_head i64)
+                                (q_count i64) (slot_val i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len q_slots) 8) (< (len out) 16)
+              (< q_head 0) (> q_head 1) (< q_count 0) (> q_count 2))
+        (return -1))
+      (if (= mode 0)
+        (progn
+          (if (<= q_count 0) (return -1))
+          (let ((sidx i64 (call-leaf oe_mld_u32 q_slots (* q_head 4))))
+            (call-leaf oe_st_u64 out 0 (bit-and (+ q_head 1) 1))
+            (call-leaf oe_st_u64 out 8 (- q_count 1))
+            (return sidx))))
+      (if (or (!= mode 1) (>= q_count 2) (< slot_val 0) (> slot_val 1)) (return -1))
+      (let ((pos i64 (bit-and (+ q_head q_count) 1)))
+        (call-leaf oe_st_u32 q_slots (* pos 4) slot_val)
+        (call-leaf oe_st_u64 out 0 q_head)
+        (call-leaf oe_st_u64 out 8 (+ q_count 1))
+        (return 1)))
+
+    ;; Computes minimum pinned capacity across the 2 delta snapshot slots (0 if either buffer is absent).
+    (def w11_oe_etbe_pinned_cap ((has0 i64) (cap0 i64) (has1 i64) (cap1 i64)) -> i64
+      (let ((a i64 (if (and (!= has0 0) (> cap0 0)) cap0 0))
+            (b i64 (if (and (!= has1 0) (> cap1 0)) cap1 0)))
+        (return (if (< a b) a b))))
+
+    ;; Validates ETBE_DELTA_CKPT_SNAP integer args: returns 0 (ok), -1 (parse error), -2 (capturing).
+    (def w11_oe_etbe_snap_args_check ((ntoks i64) (rank i64) (world i64) (max_dirty i64)
+                                      (d i64) (n_dense i64) (is_capturing i64)) -> i64
+      (if (or (< ntoks 15) (< rank 0) (< world 1) (>= rank world)
+              (< max_dirty 0) (<= d 0) (< n_dense 0) (> n_dense 128)
+              (!= ntoks (+ 15 n_dense)))
+        (return -1))
+      (return (if (!= is_capturing 0) -2 0)))
+
+    ;; Validates ETBE_DELTA_CKPT_APPLY integer args: returns 0 (ok), -1 (parse error), -2 (capturing).
+    (def w11_oe_etbe_apply_args_check ((ntoks i64) (d i64) (apply_dense i64)
+                                       (n_dense i64) (is_capturing i64)) -> i64
+      (if (or (< ntoks 12) (<= d 0) (and (!= apply_dense 0) (!= apply_dense 1))
+              (< n_dense 0) (> n_dense 128) (!= ntoks (+ 12 n_dense)))
+        (return -1))
+      (return (if (!= is_capturing 0) -2 0)))
+
+    ;; Validates ETBE_SHARD_PACK_VAR / ETBE_SHARD_UNPACK_VAR integer args: returns 1 (ok) or 0 (parse error).
+    (def w11_oe_etbe_shard_args_check ((is_pack i64) (ntoks i64) (b i64) (d i64)
+                                       (f i64) (foff i64) (w i64)) -> i64
+      (let ((want i64 (if (!= is_pack 0) 14 13)))
+        (if (or (!= ntoks want) (<= b 0) (> b 65535) (<= d 0) (<= f 0)
+                (< foff 0) (< w 1) (> w 16))
+          (return 0))
+        (return 1)))
+
+    ;; Validates OPTIM_MULTI_GRAD_NORM/ADAMW/SGD arity, flags <= UINT32_MAX, and list kind (when kind >= 0).
+    ;; Returns 0 (ok), -1 (parse/arity/flags), -2 (ADAMW needs ADAM=2/AMP=3), -3 (SGD needs SGD=4).
+    (def w11_oe_opt_step_check ((vid i64) (ntoks i64) (flags i64) (kind i64)) -> i64
+      (let ((nf i64 (if (= vid 20) 1 (if (= vid 21) 5 (if (= vid 22) 4 -1)))))
+        (if (or (< nf 0) (!= ntoks (+ 6 nf)) (< flags 0) (> flags 4294967295)) (return -1))
+        (if (>= kind 0)
+          (progn
+            (if (and (= vid 21) (!= kind 2) (!= kind 3)) (return -2))
+            (if (and (= vid 22) (!= kind 4)) (return -3))))
+        (return 0)))
+
+    ;; Validates ETBE_SHARD_{PACK,UNPACK}_VAR slot flags/dtypes (distinct CUDA DT_F32=0 / DT_BF16=8 matching).
+    (def w11_oe_etbe_shard_slots_check ((f0 i64) (d0 i64) (f1 i64) (d1 i64) (same i64)) -> i64
+      (if (or (!= (bit-and f0 3) 3) (!= (bit-and f1 3) 3) (!= same 0) (!= d0 d1)) (return 0))
+      (return (if (or (= d0 0) (= d0 8)) 1 0)))
+
+    ;; Plans ETBE persistent devbuf growth: 0=already fits, -1=capturing, -2=zero/overflow need, >0=256B-aligned size.
+    (def w11_oe_etbe_devbuf_plan ((need i64) (cap i64) (has_ptr i64) (is_cap i64)) -> i64
+      (if (and (!= has_ptr 0) (>= need 0) (<= need cap)) (return 0))
+      (if (!= is_cap 0) (return -1))
+      (if (or (<= need 0) (> need 9223372036854775552)) (return -2))
+      (return (bit-and (+ need 255) -256)))
+
+    ;; Validates ETBE_LN_RES_{FWD,BWD} integer arg counts and dimensions.
+    (def w11_oe_etbe_ln_args_check ((is_bwd i64) (ntoks i64) (rows i64) (d i64) (eps_ok i64)) -> i64
+      (let ((want i64 (if (!= is_bwd 0) 13 14)))
+        (if (or (!= ntoks want) (<= rows 0) (<= d 0)) (return 0))
+        (if (and (= is_bwd 0) (= eps_ok 0)) (return 0))
+        (return 1)))))
