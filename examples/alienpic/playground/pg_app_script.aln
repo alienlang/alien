@@ -11,6 +11,7 @@
   (import pg_wh_app_core :as wac)
   (import pg_engine_core :as enc)
   (import pg_live_core :as lvc)
+  (import pg_os_core :as osc)
   (import pg_step_kit)
 
   ;; Abort the flow: the host runs the abort path with message msg.
@@ -293,12 +294,24 @@
                        (cat "Executed read-only tool (dom:alienai): " sum " (" (str (len (j/jget-vec r "rows" (vec)))) " rows)")
                        (cat "Warehouse tool error: " (js-str r "error"))))))))
 
+  ;; JSON body of HTTP reply entry r (JS try/catch parity: malformed -> {ok: false, error: body || "HTTP <status>"}).
+  (def- reply-json ((r any)) -> any
+    (let* ((b (if (mapp r) (j/jget-str r "body" "") ""))
+           (d (j/decode b)))
+      (if (eq (car d) 'ok) (cdr d) (err-map (if (fx= (len b) 0) (cat "HTTP " (js-str r "status")) b)))))
+
+  ;; AlienDB /api/aql reply entry r as {ms, txId, sse, parsed} (sse: non-empty sseEvent).
+  (def- aql-reply ((r any)) -> (map str any)
+    (put (put (put (put (map) "ms" (r-get r "ms")) "txId" (r-get r "txId"))
+                   "sse" (j/json-bool (and (mapp r) (fx> (len (j/jget-str r "sseEvent" "")) 0))))
+         "parsed" (reply-json r)))
+
   ;; query_db_preset: AlienDB AQL preset, DbRead display gate, render table.
   (def- ro-db ((pc i64) (v (map str any)) (res any) (plan (map str any)) (sum str)) -> (map str any)
     (cond
       ((fx= pc 0) (k-step 1 v (vec "insp" (j/jget-str plan "insp" "db"))))
       ((fx= pc 1) (k-step 2 v (vec "db" (j/jget-str plan "preset" "summary"))))
-      ((fx= pc 2) (k-step 3 (put v "res" res) (vec "gate" "DbRead" "agent_db_display")))
+      ((fx= pc 2) (k-step 3 (put v "res" (reply-json res)) (vec "gate" "DbRead" "agent_db_display")))
       ((and (fx= pc 3) (not (r-ok res))) (ai-fail v (cat "AlienOS denied alienai DB display: " (r-err res ""))))
       ((fx= pc 3) (k-step 4 v (vec "table" "pg-sql-out" (get-or v "res" (map)))))
       (t (let ((r (get-or v "res" nil)))
@@ -397,6 +410,10 @@
   (def- end-status ((v (map str any)) (step (vec any))) -> (map str any)
     (k-step 99 (if (equal (str (at step 1)) "ok") v (put v "fail" (str (at step 2)))) step))
 
+  ;; Canonical VFS write step for the tab source ("" path: framed previews and path-less tabs skip the write).
+  (def- s-vfs ((v (map str any)) (tm (map str any))) -> (vec any)
+    (vec "vfs" (if (j/jget-bool v "framed" nil) "" (j/jget-str tm "vfsPath" ""))))
+
   ;; Report a strict canonical-VFS write denial for tab label, or continue with step at pc.
   (def- vfs-strict ((v (map str any)) (res any) (label str) (pc i64) (step (vec any))) -> (map str any)
     (if (r-ok res)
@@ -406,7 +423,7 @@
   ;; alienpic.aln: strict canonical VFS write, then the host's Pure-Alien ui_apply hot-reload ladder.
   (def- tab-ui ((pc i64) (v (map str any)) (res any) (tm (map str any))) -> (map str any)
     (cond
-      ((fx= pc 0) (k-step 1 v (vec "vfs" (j/json-true))))
+      ((fx= pc 0) (k-step 1 v (s-vfs v tm)))
       ((fx= pc 1) (vfs-strict v res (j/jget-str tm "label" "") 2 (vec "ui")))
       (t (done-ok0))))
 
@@ -414,7 +431,7 @@
   (def- tab-backend ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
     (cond
       ((fx= pc 0) (k-step 1 v (st2 "busy" (j/jget-str tm "busy" ""))))
-      ((fx= pc 1) (k-step 2 v (vec "vfs" (j/json-true))))
+      ((fx= pc 1) (k-step 2 v (s-vfs v tm)))
       ((fx= pc 2) (vfs-strict v res (j/jget-str tm "label" "") 3 (vec "setBackend")))
       ((and (fx= pc 3) (not (r-ok res))) (end-status v (st3 "err" (cat "backend.aln error: " (js-str res "error")) (ms1 res))))
       ((fx= pc 3)
@@ -424,7 +441,7 @@
            (k-step 5 (put v "chk" res) (vec "push")))))
       ((fx= pc 4) (k-step 5 v (vec "push")))
       ((fx= pc 5) (k-step 6 v (vec "ssr")))
-      (t (let ((c (get-or v "chk" nil)) (md (wac/app-mdot)))
+      (t (let ((c (get-or v "chk" nil)) (md (mdot)))
            (end-status v (st3 "ok" (cat "Applied backend.aln live (" (js-str c "routes") " custom routes, like_step=+" (js-str c "like_step") ")")
                              (cat (ms1 c) " " md " sort=" (js-str c "default_sort") " " md " ml=" (j/jget-str live "rank" ""))))))))
 
@@ -433,30 +450,41 @@
     (let ((r (get-or v "r" nil)))
       (cond
         ((fx= pc 0) (k-step 1 v (st2 "busy" (j/jget-str tm "busy" ""))))
-        ((fx= pc 1) (k-step 2 v (vec "vfs" (j/json-false))))
+        ((fx= pc 1) (k-step 2 v (s-vfs v tm)))
         ((fx= pc 2) (k-step 3 v (vec "aql")))
-        ((fx= pc 3) (k-step 4 (put v "r" res) (vec "insp" (j/jget-str tm "insp" "db"))))
+        ((fx= pc 3) (k-step 4 (put v "r" (aql-reply res)) (vec "insp" (j/jget-str tm "insp" "db"))))
         ((fx= pc 4) (k-step 5 v (vec "table" "pg-sql-out" (r-get r "parsed"))))
+        ((and (fx= pc 5) (settled-err-p res))
+         (end-status v (st2 "err" (cat "AlienQL render failed: " (j/jget-str res "err" "")))))
         ((and (fx= pc 5) (not (r-ok (r-get r "parsed"))))
          (end-status v (st3 "err" (cat "AlienQL error: " (js-str (r-get r "parsed") "error")) (ms1 r))))
         ((and (fx= pc 5) (j/jget-bool r "sse" nil)) (k-step 6 v (vec "push")))
         (t (end-status v (st3 "ok" (cat "AlienDB AlienQL OK (" (js-str (r-get r "parsed") "affected") " row(s), tx=#" (js-str r "txId") ")")
                              (ms1 r)))))))
 
-  ;; Warehouse console: run the AQL on the AlienDW Worker and render the result.
+  ;; True iff host result res is a settled failure {err}.
+  (def- settled-err-p ((res any)) -> bool (and (mapp res) (has res "err")))
+
+  ;; Warehouse console: run the AQL on the AlienDW Worker, render the result table, then report its status line.
   (def- tab-wh ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
     (cond
       ((and (fx= pc 0) (not (j/jget-bool live "whReady" nil)))
        (end-status v (st2 "busy" "Warehouse Worker still booting...")))
       ((fx= pc 0) (k-step 1 v (st2 "busy" (j/jget-str tm "busy" ""))))
       ((fx= pc 1) (k-step 2 v (vec "insp" (j/jget-str tm "insp" "wh"))))
-      ((fx= pc 2) (k-step 3 v (vec "vfs" (j/json-false))))
+      ((fx= pc 2) (k-step 3 v (s-vfs v tm)))
       ((fx= pc 3) (k-step 4 v (vec "wh")))
-      ((has res "err") (end-status v (st2 "err" (cat "Warehouse query failed: " (j/jget-str res "err" "")))))
-      (t (let ((q (r-get res "res")))
-           (if (r-ok q)
-             (end-status v (st3 "ok" (cat "AlienDW AlienQL OK (" (str (len (j/jget-vec q "rows" (vec)))) " rows)") (ms1 q)))
-             (end-status v (st3 "err" (cat "Warehouse AlienQL error: " (js-str q "error")) (ms1 q))))))))
+      ;; a settled {err} from the query (pc 4) or its table render (pc 5) reports the failure, never stuck busy
+      ((and (or (fx= pc 4) (fx= pc 5)) (settled-err-p res))
+       (end-status v (st2 "err" (cat "Warehouse query failed: " (j/jget-str res "err" "")))))
+      ((fx= pc 4)
+       (let ((q (r-get res "res")))
+         (k-step 5 (put v "m" (if (r-ok q)
+                                (st3 "ok" (cat "AlienDW AlienQL OK (" (str (len (j/jget-vec q "rows" (vec)))) " rows)")
+                                     (ms1 q))
+                                (st3 "err" (cat "Warehouse AlienQL error: " (js-str q "error")) (ms1 q))))
+                 (vec "table" "pg-wh-out" q))))
+      (t (end-status v (j/jget-vec v "m" (st2 "err" "Warehouse apply failed: malformed continuation"))))))
 
   ;; model.aln: ML read gate, canonical VFS write, worker CHECK_CONFIG, config log line.
   (def- tab-ml ((pc i64) (v (map str any)) (res any) (live (map str any)) (tm (map str any))) -> (map str any)
@@ -468,7 +496,7 @@
        (end-status v (st2 "err" (cat "AlienOS denied ML check: " (js-str res "error")))))
       ((fx= pc 1) (k-step 2 v (st2 "busy" (j/jget-str tm "busy" ""))))
       ((fx= pc 2) (k-step 3 v (vec "insp" (j/jget-str tm "insp" "ml"))))
-      ((fx= pc 3) (k-step 4 v (vec "vfs" (j/json-true))))
+      ((fx= pc 3) (k-step 4 v (s-vfs v tm)))
       ((fx= pc 4) (vfs-strict v res (j/jget-str tm "label" "") 5 (vec "mlCheck")))
       ((and (fx= pc 5) (not (r-ok res))) (end-status v (st3 "err" (cat "model.aln error: " (js-str res "error")) (ms1 res))))
       ((fx= pc 5) (k-step 6 (put v "chk" res) (vec "log" (wac/app-ml-config-line (j/jget-map res "data" (map))))))
@@ -671,7 +699,9 @@
     (let* ((cmd (lvc/parse-effect4-cmd (j/jget-str v "text" "")))
            (method (j/jget-str cmd "method" "GET"))
            (path (j/jget-str cmd "path" ""))
-           (done (lambda ((code i64) (msg str)) -> (map str any) (k-step 9 v (vec "complete" code msg)))))
+           ;; complete(code, msg) clamps msg to 120 bytes (a huge malformed reply never overflows the VM payload)
+           (done (lambda ((code i64) (msg str)) -> (map str any)
+                   (k-step 9 v (vec "complete" code (osc/clamp-utf8 msg 120))))))
       (cond
         ((fx= pc 9) (done-ok0))
         ((and (fx= pc 0) (equal method "GET") (equal path "/api/feed")) (k-step 1 v (vec "feed" (j/jget-str cmd "query" ""))))
@@ -681,14 +711,18 @@
            (funcall done 0 (cat "Feed tx=#" (js-str res "txId")))
            (funcall done -1 (if (equal (r-get res "status") 200) "Superseded" (cat "HTTP " (js-str res "status"))))))
         ((fx= pc 2)
-         (let ((st (j/jget-int res "status" 0)))
+         (let* ((st (j/jget-int res "status" 0))
+                (ok2 (and (fx>= st 200) (fx< st 300)))
+                (js (if ok2 (reply-json res) (map)))
+                (r (put (put (map) "txId" (r-get res "txId")) "json" js)))
            (cond
-             ((or (fx< st 200) (fx>= st 300)) (funcall done (fx- 0 st) (cat "HTTP " (str st))))
-             ((eq (r-get (r-get res "json") "ok") (j/json-false))
+             ((not ok2) (funcall done (fx- 0 st) (cat "HTTP " (str st))))
+             ((eq (r-get js "ok") (j/json-false))
               (funcall done -1 (cat (last-seg path (fx- (len path) 1)) " failed: "
-                                    (let ((e (j/jget-str (r-get res "json") "error" ""))) (if (fx= (len e) 0) "request failed" e)))))
-             ((or (s-ends-with path "/like") (s-ends-with path "/bookmark")) (k-step 3 (put v "r" res) (vec "feed" (j/json-null))))
-             (t (effect4-ok v res path)))))
+                                    (let ((e (j/jget-str js "error" ""))) (if (fx= (len e) 0) "request failed" e)))))
+             ((or (s-ends-with path "/like") (s-ends-with path "/bookmark"))
+              (k-step 3 (put v "r" r) (vec "feed" (j/json-null))))
+             (t (effect4-ok v r path)))))
         (t (effect4-ok v (get-or v "r" nil) path)))))
 
   ;; Complete a successful effect 4 request with "<last path segment> ok (tx=#id)".

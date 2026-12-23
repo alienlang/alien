@@ -80,8 +80,8 @@ function registerLiveViews(reg, st, { doc, engine, onOpenSsr, onSyncBridgeReady,
       async function loadComments(pid) {
         const mySeq = ++commentSeq, r = await engine.request({ method: "GET", path: `/api/posts/${pid}` });
         if (r.status !== 200 || mySeq !== commentSeq || pid !== postId || ctx.signal?.aborted) return;
-        const list = JSON.parse(r.body).comments || [];
-        cmtsEl.replaceChildren(...pgCoreCall("live_comments", { list }).kids.map((n) => buildTree(doc, n)));
+        const c = pgCoreCall("live_comments", { body: r.body }); // a malformed reply renders no comments
+        cmtsEl.replaceChildren(...(Array.isArray(c?.kids) ? c.kids : []).map((n) => buildTree(doc, n)));
       }
       saveBtn.addEventListener("click", (ev) => ctx.emitEvent(1, postId, 0, JSON.stringify({ bookmarked: saved ? "0" : "1" }), ev), { signal: ctx.signal });
       ssrBtn.addEventListener("click", () => onOpenSsr?.(postId), { signal: ctx.signal });
@@ -226,11 +226,7 @@ export function createLiveAlienPicHost({
         try {
           const r = await pgRunScript("app_script", "effect4", { text: asText(payload) }, {
             feed: (q) => pushFeedToVm(q ?? st.lastFeedQuery), complete,
-            req: async (method, path, query) => {
-              const r = await engine.request({ method, path, query, callerDomain: "alienpic-ui" });
-              if (r.status < 200 || r.status >= 300) return { status: r.status };
-              return { status: r.status, txId: r.txId, json: JSON.parse(r.body) };
-            },
+            req: (method, path, query) => engine.request({ method, path, query, callerDomain: "alienpic-ui" }),
           });
           if (r.ok === false) complete(-1, String(r.error || "effect failed").slice(0, 120));
         } catch (e) { complete(-1, String(e?.message || e).slice(0, 120)); }

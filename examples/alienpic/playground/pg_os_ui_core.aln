@@ -10,10 +10,6 @@
   (import pg_os_core :as osc)
   (import pg_view_tree :as vt)
 
-  ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
-  (def- mdot () -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
-
   ;; True when ASCII byte is an identifier word char [A-Za-z0-9_].
   (def- word-byte-p ((c i64)) -> bool
     (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
@@ -76,9 +72,9 @@
                        (mk-pill "alienml" "ml" "Alien-ML" doms idle)
                        (mk-pill "alienai" "ai" "AlienAI LLM" doms idle)
                        (mk-pill "alienpic-ui" "ui" "AlienPic UI" doms idle)))
-           (ro-tag (if (j/jget-bool snap "framed_ro" nil) (cat " " (mdot) " RO") ""))
+           (ro-tag (if (j/jget-bool snap "framed_ro" nil) (cat " " (sk/mdot) " RO") ""))
            (badge (cat "AlienOS b" (str (j/jget-int snap "boot_id" 1))
-                       " " (mdot) " t=" (str (j/jget-int snap "tick" 0)) ro-tag)))
+                       " " (sk/mdot) " t=" (str (j/jget-int snap "tick" 0)) ro-tag)))
       (put (sk/ok1 "pills" pills) "badge" badge)))
 
   ;; ---------------------------------------------------------------------------
@@ -132,14 +128,6 @@
                (vs (msort-doms-pass v0 n 1)))
           (dom-vec-to-list vs (fx- n 1) nil)))))
 
-  ;; Convert reversed list to JSON vector in O(N).
-  (def- rev-to-vec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (rev-to-vec (cdr xs) (fx- i 1) (put v i (car xs)))))
-
-  ;; Fill vector forward from list in O(N) (preserves list head-first order without reversing).
-  (def- fill-fwd ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (fill-fwd (cdr xs) (fx+ i 1) (put v i (car xs)))))
-
   ;; Build a plain text table cell descriptor.
   (def- cell-txt ((cls str) (txt str)) -> (map str any)
     (put (put (put (map) "kind" "text") "cls" cls) "text" txt))
@@ -157,22 +145,17 @@
   (def- cell-muted ((txt str)) -> (map str any)
     (put (put (map) "kind" "muted") "text" txt))
 
-  ;; True when domain name is one of the 5 crashable Playground domains.
-  (def- crashable-p ((nm str)) -> bool
-    (or (equal nm "aliendb") (equal nm "aliendw") (equal nm "alienml")
-        (equal nm "alienai") (equal nm "alienpic-ui")))
-
   ;; Build Domains tab rows.
   (def- dom-rows-lp ((nms (list str)) (doms (map str any)) (focus str) (ro bool) (acc (list any)) (cnt i64)) -> (vec any)
     (if (null nms)
-      (if (fx= cnt 0) (vec) (rev-to-vec acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let* ((nm (car nms))
              (d (get doms nm))
              (st (j/jget-str d "status" "running"))
              (st-cls (cond ((equal st "running") "pg-os-badge-ok")
                            ((equal st "failed") "pg-os-badge-err")
                            (t "pg-os-badge-warn")))
-             (act (if (crashable-p nm)
+             (act (if (osc/crashable-p nm)
                     (cell-btn "pg-btn pg-btn-sm pg-btn-danger" "Crash & Respawn" "crash" nm ro)
                     (cell-muted "protected")))
              (row (put (put (map) "cls" (if (equal nm focus) "pg-os-row-focus" ""))
@@ -187,7 +170,7 @@
   ;; Build Objects sub-table rows for the Caps tab.
   (def- obj-rows-lp ((oids (list str)) (objs (map str any)) (ro bool) (acc (list any)) (cnt i64)) -> (vec any)
     (if (null oids)
-      (if (fx= cnt 0) (vec) (rev-to-vec acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let* ((oid (car oids))
              (o (get objs oid))
              (row (put (put (map) "cls" "")
@@ -203,7 +186,7 @@
   (def- cap-rows-lp ((cids (list str)) (caps (map str any)) (objs (map str any)) (doms (map str any))
                      (ro bool) (acc (list any)) (cnt i64)) -> (vec any)
     (if (null cids)
-      (if (fx= cnt 0) (vec) (rev-to-vec acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let* ((cid (car cids))
              (c (get caps cid))
              (oid (j/jget-str c "obj_id" ""))
@@ -231,21 +214,14 @@
                                     act))))
         (cap-rows-lp (cdr cids) caps objs doms ro (cons row acc) (fx+ cnt 1)))))
 
-  ;; Join tombstone vector with ", ".
-  (def- join-tombs ((ts (vec any)) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i (len ts))
-      (strbuf-to-str sb)
-      (join-tombs ts (fx+ i 1)
-        (if (fx= i 0) (strbuf-push-str! sb (str (at ts i))) (strbuf-push-str! (strbuf-push-str! sb ", ") (str (at ts i)))))))
-
   ;; Build Frames table rows.
   (def- fr-rows-lp ((fids (list str)) (frs (map str any)) (acc (list any)) (cnt i64)) -> (vec any)
     (if (null fids)
-      (if (fx= cnt 0) (vec) (rev-to-vec acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let* ((fid (car fids))
              (f (get frs fid))
              (ts (j/jget-vec f "tombstones" (vec)))
-             (ts-s (if (fx= (len ts) 0) "--" (join-tombs ts 0 (strbuf-new 32))))
+             (ts-s (if (fx= (len ts) 0) "--" (sk/join-vec ts 0 ", ")))
              (hid (j/jget-str f "handle_id" (cat fid "@" (str (j/jget-int f "moves" 0)))))
              (row (put (put (map) "cls" "")
                        "cells" (vec (cell-txt "pg-os-mono" fid)
@@ -262,7 +238,7 @@
     (if (fx>= i (len ipc))
       (if (fx= cnt 0)
         (vec (put (put (map) "cls" "pg-os-muted") "text" "No linear transfers recorded yet."))
-        (fill-fwd acc 0 (vec-make cnt nil)))
+        (sk/list-vec acc))
       (let* ((r (at ipc i))
              (line (cat "#" (str (get-or r "seq" "?")) " " (j/jget-str r "src" "") " -> " (j/jget-str r "dst" "")
                         " [" (j/jget-str r "chan" "o_ipc") "] frame=" (j/jget-str r "frame" "")
@@ -272,7 +248,7 @@
   ;; Build VFS table rows.
   (def- vfs-rows-lp ((files (vec any)) (i i64) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i (len files))
-      (if (fx= cnt 0) (vec) (rev-to-vec acc (fx- cnt 1) (vec-make cnt nil)))
+      (sk/rev-vec acc cnt)
       (let* ((f (at files i))
              (p (j/jget-str f "path" ""))
              (is-app (s/starts-with p "/apps/alienpic/"))
@@ -291,7 +267,7 @@
     (if (fx>= i (len aud))
       (if (fx= cnt 0)
         (vec (put (put (map) "cls" "pg-os-muted") "text" "Audit log empty."))
-        (fill-fwd acc 0 (vec-make cnt nil)))
+        (sk/list-vec acc))
       (let* ((line (str (at aud i)))
              (cls (cond
                     ((any-wb-p line (list "DENY" "ERR_" "TRAP" "FAULT" "REVOKE")) "pg-os-mono pg-os-term-err")
