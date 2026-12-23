@@ -238,9 +238,11 @@
          ((eq h 'tbr) (xa-be-wasm-scan-rec-body (cdr xs) oob-fidx (cons oob-fidx tgs) refs tns))
          (t (xa-be-wasm-scan-rec-body (cdr xs) oob-fidx tgs refs tns)))))
     ((or (fx= (car xs) 16) (fx= (car xs) 18) (fx= (car xs) 210))
-     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-       (xa-be-wasm-scan-rec-body (cdr r) oob-fidx (cons (car r) tgs) refs tns)))
-    (t (xa-be-wasm-scan-rec-body (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) oob-fidx tgs refs tns))))
+     (let* ((s (cdr xs)) (b (car s))
+            (fi (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+            (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
+       (xa-be-wasm-scan-rec-body rest oob-fidx (cons fi tgs) refs tns)))
+    (t (xa-be-wasm-scan-rec-body (xa-obj-wasm-pp-skip-imm (car xs) (cdr xs)) oob-fidx tgs refs tns))))
 ;; Scan all pre-finished records starting at index `idx`, building `(list callmap refmap tslotmap)`.
 (def- xa-be-wasm-scan-recs (recs idx oob-fidx cmap rmap tmap)
   (if (null recs)
@@ -491,7 +493,7 @@
   (let* ((mod (get mc3 "cmod"))
          (oob-fidx (xa-be-wasm-fidx "rt_wasm_oob_trap" mc3))
          (sr (xa-be-wasm-scan-recs pre-recs nimp oob-fidx (map) (map) (map)))
-         (rt-blks (xa-be-wasm-split-data-blocks (xa-norm-insts (xa-be-wasm-rt-data bclo-refs)) nil nil nil nil nil))
+         (rt-blks (xa-be-wasm-split-data-blocks (xa-norm-insts (xa-be-wasm-rt-data-tbl bclo-refs (get mc3 "bclo-tbl"))) nil nil nil nil nil))
          (owndata (xa-be-wasm-own-data))
          (d7 (xa-be-wasm-build-d7 mod (get mc3 "live-bigs") (get mc3 "live-quos") (get mc3 "live-syms")
                (get mc3 "qs-bss") (get mc3 "qs-data")))
@@ -2497,20 +2499,20 @@
        (xa-be-wasm-fns-compact-tc-ok-p ufns) (xa-be-wasm-fns-compact-tc-ok-p rfns) (xa-be-wasm-fns-compact-tc-ok-p own-fns)))
 ;; Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
 ;; Returns `(list rt-built mcu-ok ctc-ok)`.
-(def xa-be-wasm-build-rt-checked (td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p)
+(def xa-be-wasm-build-rt-checked (td lmod2 cmod data-map bclo-flbls bclo-refs0 bclo-tbl exps exts caps0 lib-p)
   (let* ((ufns (xa-air-mod-funcs lmod2))
-         (r0 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p t t))
+         (r0 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 bclo-tbl exps exts caps0 lib-p t t))
          (ok-m (xa-be-wasm-mcu-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0)))
          (ok-c (or ok-m (xa-be-wasm-ctc-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0) ufns)))
          (bad-m (and (nth 7 r0) (not ok-m)))
          (bad-c (and (nth 8 r0) (not ok-c))))
     (if (or bad-m bad-c)
-      (let* ((r1 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p
+      (let* ((r1 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 bclo-tbl exps exts caps0 lib-p
                    (and (nth 7 r0) (not bad-m)) (and (nth 8 r0) (not bad-c))))
              (ok-m1 (xa-be-wasm-mcu-ok-p r1 (nth 5 r1) (nth 0 r1) (nth 1 r1)))
              (ok-c1 (or ok-m1 (xa-be-wasm-ctc-ok-p r1 (nth 5 r1) (nth 0 r1) (nth 1 r1) ufns))))
         (if (or (and (nth 7 r1) (not ok-m1)) (and (nth 8 r1) (not ok-c1)))
-          (list (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p nil nil) nil nil)
+          (list (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 bclo-tbl exps exts caps0 lib-p nil nil) nil nil)
           (list r1 ok-m1 ok-c1)))
       (list r0 ok-m ok-c))))
 ;; Return the inter-procedural no-memory-growth set from `mc`, defaulting to empty (conservative) in unit fixtures.

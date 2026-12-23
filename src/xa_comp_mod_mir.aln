@@ -814,29 +814,27 @@
       (if (xa-air-err-p dr) (error (cdr dr)) (cons (cons (cdr dr) acc) (put em lbl t))))
     (cons acc em)))
 
-;; Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups.
-(def- xa-comp-rt-scan-visited (ks gmask rtds)
-  (if (null ks)
-    (cons gmask rtds)
-    (let ((k (car ks)))
-      (cond
-        ((not (stringp k)) (xa-comp-rt-scan-visited (cdr ks) gmask rtds))
-        ((equal k "rt_ffi_trap_msg") (xa-comp-rt-scan-visited (cdr ks) (fxor gmask 32) rtds))
-        ((string-eq-at k 0 "rt_d_")
-         (let ((m1 (cond
-                     ((or (string-eq-at k 5 "w1n_") (string-eq-at k 5 "ryu_")
-                          (equal k "rt_d_digits100") (equal k "rt_d_f64_pow10") (equal k "rt_d_zero_str")
-                          (equal k "rt_d_nan") (equal k "rt_d_inf") (equal k "rt_d_neg_inf")
-                          (equal k "rt_d_pos_zero") (equal k "rt_d_neg_zero")
-                          (equal k "rt_d_msg_f64_int") (equal k "rt_d_msg_bits_f64"))
-                      (fxor gmask 1))
-                     ((string-eq-at k 5 "w1s_") (fxor gmask 2))
-                     ((string-eq-at k 5 "w1f_") (fxor gmask 4))
-                     ((string-eq-at k 5 "w1u_") (fxor gmask 8))
-                     ((string-eq-at k 5 "w2p_") (fxor gmask 16))
-                     (t gmask))))
-           (xa-comp-rt-scan-visited (cdr ks) m1 (cons k rtds))))
-        (t (xa-comp-rt-scan-visited (cdr ks) gmask rtds))))))
+;; Fold one visited runtime symbol key into `(gmask . rtds)` without sorting `visited` keys.
+(def- xa-comp-rt-scan-visited-one (st k _v)
+  (let ((gmask (car st)) (rtds (cdr st)))
+    (cond
+      ((not (stringp k)) st)
+      ((equal k "rt_ffi_trap_msg") (cons (fxor gmask 32) rtds))
+      ((string-eq-at k 0 "rt_d_")
+       (let ((m1 (cond
+                   ((or (string-eq-at k 5 "w1n_") (string-eq-at k 5 "ryu_")
+                        (equal k "rt_d_digits100") (equal k "rt_d_f64_pow10") (equal k "rt_d_zero_str")
+                        (equal k "rt_d_nan") (equal k "rt_d_inf") (equal k "rt_d_neg_inf")
+                        (equal k "rt_d_pos_zero") (equal k "rt_d_neg_zero")
+                        (equal k "rt_d_msg_f64_int") (equal k "rt_d_msg_bits_f64"))
+                    (fxor gmask 1))
+                   ((string-eq-at k 5 "w1s_") (fxor gmask 2))
+                   ((string-eq-at k 5 "w1f_") (fxor gmask 4))
+                   ((string-eq-at k 5 "w1u_") (fxor gmask 8))
+                   ((string-eq-at k 5 "w2p_") (fxor gmask 16))
+                   (t gmask))))
+         (cons m1 (cons k rtds))))
+      (t st))))
 
 ;; Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
 (def- xa-comp-rt-live-w1n (visited acc em)
@@ -922,7 +920,7 @@
 ;; Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
 ;; table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
 (def xa-comp-rt-live-data-select (visited)
-  (let* ((sc (xa-comp-rt-scan-visited (map-keys visited) 0 nil))
+  (let* ((sc (map-fold xa-comp-rt-scan-visited-one (cons 0 nil) visited))
          (gm (car sc))
          (rtds (cdr sc))
          (s0 (xa-comp-rt-live-from-forms (xa-air-rt-core-data) nil visited nil nil (map)))
@@ -1245,32 +1243,30 @@
       (not (null (xa-sb-has-p "rt_w1d_sha256_from_mid_raw" rt-names)))))
 
 ;; Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
-(def- xa-air-m4b-parse-uint (s (i i64) (end i64) (acc i64))
-  (if (fx>= i end)
-    acc
-    (xa-air-m4b-parse-uint s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (char-code-at s i) 48)))))
-
-(def- xa-air-m4b-rt-data-flat (s (i i64) (n i64) acc)
-  (if (fx>= i n)
-    acc
-    (let* ((sp (string-find s " " i)) (end (if (fx< sp 0) n sp)) (co (string-find s ":" i)))
-      (if (or (fx< co 0) (fx>= co end))
-        (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-rt-data-q (sub s i end) 0 acc))
-        (let* ((nm (sub s i co))
-               (tag (char-code-at s (fx+ co 1)))
-               (val (xa-air-m4b-parse-uint s (fx+ co 2) end 0)))
-          (cond
-            ((fx= tag 117) (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-rt-data-q nm val acc)))
-            ((fx= tag 109) (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-rt-data-q nm (fx- 0 val) acc)))
-            (t (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-air-m4b-data-z nm val acc)))))))))
-
 (def- xa-air-m4b-rt-data-scalars (acc)
-  (let* ((s1 "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 ")
-         (a1 (xa-air-m4b-data-eb-reg (xa-air-m4b-rt-data-flat s1 0 (len s1) acc)))
-         (s2 "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile ")
-         (a2 (xa-air-m4b-rt-data-fpx-flags (xa-air-m4b-rt-data-flat s2 0 (len s2) a1)))
-         (s3 "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end "))
-    (xa-air-m4b-rt-data-flat s3 0 (len s3) a2)))
+  (let* ((a1 (xa-air-m4b-data-eb-reg
+               (xa-air-m4b-rt-data-slist
+                 '("rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit" "rt_const_frozen" "rt_perm_lock"
+                   "rt_perm_ptr" "rt_perm_end" "rt_sym_lock" "rt_hash_seed" ("rt_semi_size" q 33554432)
+                   "rt_multicore_active" "rt_weak_swept" "rt_node_id" ("rt_next_local_id" q 2) "rt_ffi_handle_next_gen"
+                   "rt_actor_lock" "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock" "rt_msg_slab_head"
+                   "rt_msg_slab_cnt" "rt_xf_blk_lock" ("rt_xf_blk_head" z 40) ("rt_xf_blk_cnt" z 40)
+                   "rt_dead_thr_lock" "rt_dead_thr_head" "rt_pool_lock" "rt_pool_inited" "rt_pool_nworkers"
+                   "rt_pool_wake_seq" "rt_pool_l0_lock" "rt_pool_l0_job" "rt_pool_l0_gen" "rt_pool_l0_scratch"
+                   "rt_pool_l1_lock" "rt_pool_l1_job" "rt_pool_l1_done" "rt_pool_l1_helpers" "rt_pool_fut_lock"
+                   "rt_pool_fut_ring" "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock" ("rt_listen_fd" q -1))
+                 acc)))
+         (a2 (xa-air-m4b-rt-data-fpx-flags
+               (xa-air-m4b-rt-data-slist
+                 '("rt_ext_bytes_reg_ptr" "rt_ext_bytes_state" "rt_mut_bytes_gen" "rt_listen_port" "rt_tcp_conn_cnt"
+                   "rt_remote_pend" "rt_cpend_next" "rt_hs_next" "rt_ux_fd_lock" "rt_ux_fd_generation"
+                   "rt_shm_generation" "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_media_hw_flags"
+                   "rt_opt_sbworker" "m4b_opt_call_cstr" "m4b_opt_out_cstr" "m4b_opt_outelf_cstr"
+                   "m4b_opt_outelfhex_cstr" "m4b_opt_jit_cstr" "m4b_opt_bench" "m4b_opt_gcstats" "m4b_opt_raw"
+                   "m4b_opt_fmtprog" "m4b_opt_profile" "m4b_opt_profjson" "m4b_opt_compd" "m4b_opt_rinit"
+                   "m4b_opt_rstep" "m4b_opt_rreply" "m4b_opt_tsep" "m4b_opt_sfile")
+                 a1))))
+    (xa-air-m4b-rt-data-slist '("rt_has_sha_ni" "rt_has_sse42" "rt_nur_rsv_base" "rt_nur_rsv_end") a2)))
 
 ;; Emit packed C strings (`tstr-p` nil) or tagged diagnostic strings (`tstr-p` t) from a quoted `(lbl . str)` list.
 (def- xa-air-m4b-rt-data-str-loop (pairs tstr-p acc)
@@ -1435,16 +1431,19 @@
 
 ;; Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
 (def xa-air-m4b-collect-codeacc-lbls (codeacc m)
-  (if (null codeacc)
-    m
-    (let ((el (car codeacc)))
-      (cond
-        ((pairp el)
-         (let ((lbl (car el)))
-           (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) (if (stringp lbl) (xa-sb-put lbl t m) m))))
-        ((vecp el)
-         (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) (xa-air-m4b-collect-rels-lbls (at el 2) m)))
-        (t (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) m))))))
+  (cond
+    ((fx= (map-len m) 0) (xa-air-m4b-collect-codeacc-u codeacc (map)))
+    ((null codeacc) m)
+    (t
+     (let ((el (car codeacc)))
+       (cond
+         ((pairp el)
+          (let ((lbl (car el)))
+            (xa-air-m4b-collect-codeacc-lbls (cdr codeacc)
+              (if (and (stringp lbl) (not (has m lbl))) (xa-sb-put lbl t m) m))))
+         ((vecp el)
+          (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) (xa-air-m4b-collect-rels-lbls (at el 2) m)))
+         (t (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) m)))))))
 
 ;; Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
 (def xa-air-m4b-collect-udata-lbls (udata m)
@@ -1496,8 +1495,8 @@
 (def- xa-air-m4b-rt-otel-bss-onto (emit-p acc)
   (if emit-p (xa-asm acc (label "rt_otel_bss") (zero-bytes 45056)) acc))
 
-;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating for `rt_otel_bss`.
-(def- xa-air-m4b-rt-data-opts-tbl-otel (bclo-refs jit-syms bclo-tbl otel-p)
+;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating for `rt_otel_bss` and optional `live-lbls`.
+(def- xa-air-m4b-rt-data-opts-tbl-live (bclo-refs jit-syms bclo-tbl otel-p live-lbls)
   (->>
     (xa-asm nil
       (align8) (label "rt_static_roots_start")
@@ -1511,18 +1510,21 @@
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
       (label "rt_slab_pool") (zero-bytes 544)
       (xa-air-m4b-rt-otel-bss-onto otel-p)
-      (align16) (label "m4b_shani_shuf") (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
-      (align16) (label "m4b_shani_k32") (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list)) (align8))
+      (xa-air-m4b-rt-shani-onto live-lbls) (align8))
     xa-air-m4b-rt-data-scalars
     xa-air-m4b-rt-data-cstrs
     (xa-air-m4b-data-bclos bclo-refs (if (null bclo-tbl) (xa-air-rt-bclo-table) bclo-tbl))
     (xa-air-m4b-rt-symtab-onto jit-syms)
     reverse))
 
+;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating for `rt_otel_bss`.
+(def- xa-air-m4b-rt-data-opts-tbl-otel (bclo-refs jit-syms bclo-tbl otel-p)
+  (xa-air-m4b-rt-data-opts-tbl-live bclo-refs jit-syms bclo-tbl otel-p nil))
+
 ;; Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
 (def xa-air-m4b-rt-data-opts-tbl (bclo-refs jit-syms bclo-tbl)
-  (xa-air-m4b-rt-data-opts-tbl-otel bclo-refs jit-syms bclo-tbl
-    (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs))))
+  (xa-air-m4b-rt-data-opts-tbl-live bclo-refs jit-syms bclo-tbl
+    (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs)) nil))
 
 ;; Assemble the complete M4b runtime `.data` section with explicit `otel-p` gating (for unshaken ACR / shared-rt builds).
 (def xa-air-m4b-rt-data-opts-otel (bclo-refs jit-syms otel-p)
@@ -1533,10 +1535,11 @@
 
 ;; Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`.
 (def xa-air-m4b-rt-data-shaken-tbl (bclo-refs jit-syms live-lbls bclo-tbl)
-  (let ((base (xa-air-m4b-rt-data-opts-tbl bclo-refs jit-syms bclo-tbl)))
-    (if (or (not (null jit-syms)) (null live-lbls))
-      base
-      (xa-air-m4b-shake-rt-data-loop base live-lbls nil nil nil nil))))
+  (let* ((shk-p (and (null jit-syms) (not (null live-lbls))))
+         (base (xa-air-m4b-rt-data-opts-tbl-live bclo-refs jit-syms bclo-tbl
+                 (or (null jit-syms) (xa-air-rt-in-list-p "rt_clo_otel_ctx_get" bclo-refs))
+                 (if shk-p live-lbls nil))))
+    (if shk-p (xa-air-m4b-shake-rt-data-loop base live-lbls nil nil nil nil) base)))
 
 ;; Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
 ;; hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
@@ -2079,14 +2082,8 @@
                 nil))
              (t (xa-m4b-user-ir-safe-p (cdr insts))))))))))
 
-;; Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
-(def- xa-m4b-merge-tbl-loop (ks src dst)
-  (if (null ks)
-    dst
-    (let ((k (car ks))) (xa-m4b-merge-tbl-loop (cdr ks) src (xa-lbl-put k (get src k) dst)))))
-
-;; Merge all label bindings in `src` onto `dst`.
-(def- xa-m4b-merge-tbl (src dst) (xa-m4b-merge-tbl-loop (map-keys src) src dst))
+;; Merge all label bindings in `src` onto `dst` in O(|src|) via `map-fold` (no `map-keys` sort).
+(def- xa-m4b-merge-tbl (src dst) (map-fold (lambda (a k v) (xa-lbl-put k v a)) dst src))
 
 ;; Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
 ;; rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.

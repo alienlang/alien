@@ -1065,7 +1065,8 @@
 
 ;; Parses a module-level (data label kind payload) declaration after validating its kind and payload.
 (def xa-air-parse-data (form)
-  (if (not (and (pairp form) (xa-air-proper-list-p form) (equal (xa-list-len form) 4)))
+  (if (not (and (pairp form) (pairp (cdr form)) (pairp (cddr form))
+                (let ((t3 (cdr (cddr form)))) (and (pairp t3) (null (cdr t3))))))
     (xa-air-err "air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments")
     (let ((lbl (xa-air-ident-str (nth 1 form)))
           (kind (xa-air-ident-str (nth 2 form)))
