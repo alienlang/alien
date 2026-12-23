@@ -15,7 +15,7 @@
   (def- imax ((x i64) (y i64)) -> i64
     (if (fx> x y) x y))
 
-  ;; Copies src[i..n) into dst[i..n) in place.
+  ;; @opt-hot Copies src[i..n) into dst[i..n) in place.
   (def- copy-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
 
@@ -27,7 +27,7 @@
   ;; Single-pass zero-substring line-offset scanner
   ;; ---------------------------------------------------------------------------
 
-  ;; Tight inner line-end scanner while idx < stop, tail-calling scan-offs-loop on grow.
+  ;; @opt-hot Tight inner line-end scanner while idx < stop, tail-calling scan-offs-loop on grow.
   (def- scan-offs-fast ((s str) (i i64) (n i64) (idx i64) (stop i64) (lim i64) (ml i64) (offs !i32-vec)) -> i32-vec
     (if (fx>= idx stop)
       (if (fx> idx ml)
@@ -59,7 +59,7 @@
   ;; Zero-allocation exact range comparison and fast 31-bit inline hashing
   ;; ---------------------------------------------------------------------------
 
-  ;; Compares s1[i..lim) against s2[j..) in 7-byte u56 strides (caller ensures lim + 7 <= len).
+  ;; @opt-hot Compares s1[i..lim) against s2[j..) in 7-byte u56 strides (caller ensures lim + 7 <= len).
   (def- range-eq-u56 ((s1 str) (i i64) (s2 str) (j i64) (lim i64)) -> bool
     (cond
       ((fx>= i lim) t)
@@ -132,14 +132,14 @@
   ;;   ht[2*slot]     = ref: 0 empty, +(i+1) line i of a, -(j+1) line j of b
   ;;   ht[2*slot + 1] = hash31
 
-  ;; Inserts one (ref, h) pair into fresh table ht2 during rehash.
+  ;; @opt-hot Inserts one (ref, h) pair into fresh table ht2 during rehash.
   (def- rehash-ins ((ht2 !i32-vec) (mask2 i64) (slot i64) (ref i64) (h i64)) -> !i32-vec
     (let ((off (fxshl slot 1)))
       (if (fx= (i32-vec-ref ht2 off) 0)
         (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
         (rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
 
-  ;; Copies all non-empty entries from ht[0..2*cap) into ht2[0..4*cap) without rehashing bytes.
+  ;; @opt-hot Copies all non-empty entries from ht[0..2*cap) into ht2[0..4*cap) without rehashing bytes.
   (def- rehash-loop ((ht i32-vec) (i i64) (cap i64) (ht2 !i32-vec) (mask2 i64)) -> !i32-vec
     (if (fx>= i cap)
       ht2
@@ -314,7 +314,7 @@
       (same-run mk na nb (fx+ i 1) (fx+ j 1) (fx+ k 1))
       k))
 
-  ;; Collects change boxes [x0, x1, y0, y1] into flat !i32-vec chs; returns (values chs count-boxes).
+  ;; @opt-hot Collects change boxes [x0, x1, y0, y1] into flat !i32-vec chs; returns (values chs count-boxes).
   (def- marks-to-chs ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (chs !i32-vec) (n4 i64)) -> (values i32-vec i64)
     (cond
       ((and (fx>= i na) (fx>= j nb)) (values chs (fxshr n4 2)))
@@ -404,7 +404,7 @@
              (n1 (body-bytes oa na anl ob nb bnl chs g e s0 e0 n0 cap)))
         (groups-bytes oa na anl ob nb bnl chs e nch ctx gap n1 cap))))
 
-  ;; Appends lines [i..e) from s using offs with prefix byte pfx and optional trailing no-newline marker.
+  ;; @opt-hot Appends lines [i..e) from s using offs with prefix byte pfx and optional trailing no-newline marker.
   (def- emit-span ((sb !strbuf) (s str) (offs i32-vec) (n i64) (ends-nl bool) (i i64) (e i64) (pfx i64)) -> !strbuf
     (if (fx>= i e)
       sb

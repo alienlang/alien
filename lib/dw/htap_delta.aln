@@ -233,7 +233,7 @@
                                 (_ out))))
         (rechunk-i64 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
 
-  ;; Copy i32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
+  ;; @opt-hot Copy i32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   (def- copy-i32-slice ((src i32-vec) (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= d end) out (copy-i32-slice src (fx+ s 1) (fx+ d 1) end (i32-vec-set out d (i32-vec-ref src s)))))
 
@@ -250,7 +250,7 @@
                                 (_ out))))
         (rechunk-i32 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
 
-  ;; Copy f64 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
+  ;; @opt-hot Copy f64 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   (def- copy-f64-slice ((src f64-vec) (s i64) (d i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= d end) out (copy-f64-slice src (fx+ s 1) (fx+ d 1) end (f64-vec-set out d (f64-vec-ref src s)))))
 
@@ -267,7 +267,7 @@
                                 (_ out))))
         (rechunk-f64 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
 
-  ;; Copy f32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
+  ;; @opt-hot Copy f32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   (def- copy-f32-slice ((src f32-vec) (s i64) (d i64) (end i64) (out !f32-vec)) -> !f32-vec
     (if (fx>= d end) out (copy-f32-slice src (fx+ s 1) (fx+ d 1) end (f32-vec-set out d (f32-vec-ref src s)))))
 
@@ -298,7 +298,7 @@
                                 (_ out))))
         (rechunk-fixed-f32 chs col-idx dim (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
 
-  ;; Copy u8 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
+  ;; @opt-hot Copy u8 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   (def- copy-u8-slice ((src u8-vec) (s i64) (d i64) (end i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= d end) out (copy-u8-slice src (fx+ s 1) (fx+ d 1) end (u8-vec-set out d (u8-vec-ref src s)))))
 
@@ -891,11 +891,11 @@
       (let ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)))
         (match v
           ((s/DwValI32 x)
-           (if (and (>= x -2147483648) (<= x 2147483647))
+           (if (and (fx>= x -2147483648) (fx<= x 2147483647))
              (build-col-i32-checked rows c nullable cname is-date start (fx+ i 1) n (i32-vec-set out i x) bm has-null)
              (res/Err (s/DwErrOverflow (if is-date "htap_delta: date32 out of range" "htap_delta: i32 out of range")))))
           ((s/DwValI64 x)
-           (if (and (>= x -2147483648) (<= x 2147483647))
+           (if (and (fx>= x -2147483648) (fx<= x 2147483647))
              (build-col-i32-checked rows c nullable cname is-date start (fx+ i 1) n (i32-vec-set out i x) bm has-null)
              (res/Err (s/DwErrOverflow (if is-date "htap_delta: date32 out of range" "htap_delta: i32 out of range")))))
           (s/DwValNull
