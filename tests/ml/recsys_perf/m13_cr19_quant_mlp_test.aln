@@ -9,6 +9,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -17,34 +18,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_quant_mlp_test: " who ": " (format-sexp r)))))
-
-;; True when thunk raises an error (fail-closed guard check).
-(def- raises-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
-(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
-  (let ((p (sh/which name)))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
-      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
-      (t ""))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
-
-;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp v) (equal v "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp v) (equal v "1"))))
 
 ;; True when ALIEN_CR19_SANITIZE=1 is set.
 (def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
@@ -55,19 +28,12 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Quantizer Contracts, 40x ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
-
 ;; Verifies lib/ml/cuda_quant_mlp.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "lib/ml/cuda_quant_mlp.aln"))
          (ls (s/split-lines src))
-         (_nd (check "0 !dyn in cuda_quant_mlp.aln" (fx= (count-code-lines ls "!dyn" 0) 0)))
-         (_nb (check "0 bra.uni in cuda_quant_mlp.aln" (fx= (count-code-lines ls "bra.uni" 0) 0)))
+         (_nd (check "0 !dyn in cuda_quant_mlp.aln" (fx= (mh/count-code-lines ls "!dyn" 0) 0)))
+         (_nb (check "0 bra.uni in cuda_quant_mlp.aln" (fx= (mh/count-code-lines ls "bra.uni" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe
                (cat "(import ml.cuda_quant_mlp :as q)\n"
@@ -116,46 +82,46 @@
                           (fx= (q/quant-mlp-row-bytes 4 13) 7)
                           (fx= (q/quant-mlp-row-bytes 4 128) 64)))
   (check "all-kernels count == 10" (fx= (length (q/quant-mlp-all-kernels-for "sm_80")) 10))
-  (check "bad bits raises" (raises-p (lambda () (q/quant-mlp-gemv-name 2 'bf16))))
-  (check "tc f32 raises" (raises-p (lambda () (q/quant-mlp-tc-name 8 'f32))))
-  (check "bad arch raises" (raises-p (lambda () (q/quant-mlp-tc-ptx-for "sm_70" 8 'bf16))))
-  (check "bad pack raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 (f32-vec-make 4 0.0) 2 4))))
+  (check "bad bits raises" (mh/fails-p (lambda () (q/quant-mlp-gemv-name 2 'bf16))))
+  (check "tc f32 raises" (mh/fails-p (lambda () (q/quant-mlp-tc-name 8 'f32))))
+  (check "bad arch raises" (mh/fails-p (lambda () (q/quant-mlp-tc-ptx-for "sm_70" 8 'bf16))))
+  (check "bad pack raises" (mh/fails-p (lambda () (q/quant-mlp-int8-pack-f32 (f32-vec-make 4 0.0) 2 4))))
   (check "M=65535 ok" (q/quant-mlp-cfg-ok-p (q/make-quantmlpcfg 8 'bf16 'none nil nil 65535 16 16)))
   (check "M=65536 rejected" (not (q/quant-mlp-cfg-ok-p (q/make-quantmlpcfg 8 'bf16 'none nil nil 65536 16 16))))
   (check "gemv-grid M=65535 ok" (equal (q/quant-mlp-gemv-grid 65535 16) (list 2 65535 1)))
-  (check "gemv-grid M=65536 raises" (raises-p (lambda () (q/quant-mlp-gemv-grid 65536 16))))
+  (check "gemv-grid M=65536 raises" (mh/fails-p (lambda () (q/quant-mlp-gemv-grid 65536 16))))
   (check "tc-grid M=65535 ok" (equal (q/quant-mlp-tc-grid 65535 32) (list 1 1024 1)))
-  (check "tc-grid M=65536 raises" (raises-p (lambda () (q/quant-mlp-tc-grid 65536 32))))
-  (check "kernel-name M=65536 raises" (raises-p (lambda () (q/quant-mlp-kernel-name (q/make-quantmlpcfg 8 'f16 'none nil nil 65536 32 64)))))
-  (check "unpack bad bits raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 2 2 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
-  (check "unpack bad n raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 0 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
-  (check "unpack bad k raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 65537 65537 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
-  (check "unpack bad rb raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 4 2 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
-  (check "unpack short qb raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 7 0) (f32-vec-make 4 0.0))))))
-  (check "unpack short qp raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) (f32-vec-make 3 0.0))))))
+  (check "tc-grid M=65536 raises" (mh/fails-p (lambda () (q/quant-mlp-tc-grid 65536 32))))
+  (check "kernel-name M=65536 raises" (mh/fails-p (lambda () (q/quant-mlp-kernel-name (q/make-quantmlpcfg 8 'f16 'none nil nil 65536 32 64)))))
+  (check "unpack bad bits raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 2 2 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
+  (check "unpack bad n raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 0 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
+  (check "unpack bad k raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 65537 65537 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
+  (check "unpack bad rb raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 4 2 4 4 (u8-vec-make 8 0) (f32-vec-make 4 0.0))))))
+  (check "unpack short qb raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 7 0) (f32-vec-make 4 0.0))))))
+  (check "unpack short qp raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) (f32-vec-make 3 0.0))))))
   (let* ((nan-v (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
          (qp-nan-s (put (f32-vec-make 4 0.1) 0 nan-v))
          (qp-inf-s (put (f32-vec-make 4 0.1) 2 pinf))
          (qp-neg-s (put (f32-vec-make 4 0.1) 0 -0.01))
          (qp-nan-b (put (f32-vec-make 4 0.1) 1 nan-v))
          (qp-inf-b (put (f32-vec-make 4 0.1) 3 ninf)))
-    (check "unpack NaN scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-s)))))
-    (check "unpack +Inf scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-s)))))
-    (check "unpack neg scale raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-neg-s)))))
-    (check "unpack NaN bias raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-b)))))
-    (check "unpack -Inf bias raises" (raises-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-b)))))
+    (check "unpack NaN scale raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-s)))))
+    (check "unpack +Inf scale raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-s)))))
+    (check "unpack neg scale raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-neg-s)))))
+    (check "unpack NaN bias raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-nan-b)))))
+    (check "unpack -Inf bias raises" (mh/fails-p (lambda () (q/quant-mlp-unpack-f32 (q/make-quantmlppack 8 2 4 4 (u8-vec-make 8 0) qp-inf-b)))))
     (let* ((w-nan0 (put (f32-vec-make 8 0.5) 0 nan-v))
            (w-nan5 (put (f32-vec-make 8 0.5) 5 nan-v))
            (w-pinf (put (f32-vec-make 8 0.5) 3 pinf))
            (w-ninf (put (f32-vec-make 8 0.5) 7 ninf)))
-      (check "int8 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan0 2 4))))
-      (check "int8 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan5 2 4))))
-      (check "int8 +Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-pinf 2 4))))
-      (check "int8 -Inf raises" (raises-p (lambda () (q/quant-mlp-int8-pack-f32 w-ninf 2 4))))
-      (check "int4 NaN@0 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan0 2 4))))
-      (check "int4 NaN@5 raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan5 2 4))))
-      (check "int4 +Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-pinf 2 4))))
-      (check "int4 -Inf raises" (raises-p (lambda () (q/quant-mlp-int4-pack-f32 w-ninf 2 4))))))
+      (check "int8 NaN@0 raises" (mh/fails-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan0 2 4))))
+      (check "int8 NaN@5 raises" (mh/fails-p (lambda () (q/quant-mlp-int8-pack-f32 w-nan5 2 4))))
+      (check "int8 +Inf raises" (mh/fails-p (lambda () (q/quant-mlp-int8-pack-f32 w-pinf 2 4))))
+      (check "int8 -Inf raises" (mh/fails-p (lambda () (q/quant-mlp-int8-pack-f32 w-ninf 2 4))))
+      (check "int4 NaN@0 raises" (mh/fails-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan0 2 4))))
+      (check "int4 NaN@5 raises" (mh/fails-p (lambda () (q/quant-mlp-int4-pack-f32 w-nan5 2 4))))
+      (check "int4 +Inf raises" (mh/fails-p (lambda () (q/quant-mlp-int4-pack-f32 w-pinf 2 4))))
+      (check "int4 -Inf raises" (mh/fails-p (lambda () (q/quant-mlp-int4-pack-f32 w-ninf 2 4))))))
   (let* ((nr 8) (k 13) (tot (fx* nr k))
          (w (make-quant-src tot k 12345))
          (p8 (q/quant-mlp-int8-pack-f32 w nr k))
@@ -223,7 +189,7 @@
 
 ;; Verifies all 10 kernels across sm_80/86/89/90/100/120 via ptxas -v (60 compiles).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ptxas (find-cuda-tool "ptxas")))
+  (let ((ptxas (mh/find-cuda-tool "ptxas")))
     (if (equal ptxas "")
       (progn (print "[SKIP] cr19_quant_mlp_ptxas: ptxas not found") t)
       (let* ((k80 (q/quant-mlp-all-kernels-for "sm_80"))
@@ -747,23 +713,12 @@
       (write-file (cat dir "/" (q/quantmlpkspec-name k) ".ptx") (q/quantmlpkspec-ptx k))
       (write-klist! dir (cdr ks)))))
 
-;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
-(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
-  (if (null tools) t
-    (let* ((tl (car tools))
-           (cmd (if (equal tl "racecheck")
-                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
-                  (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
-           (rs (sh/exec-cmd cmd "")))
-      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
-      (run-sanitizers! cs bpath dir (cdr tools)))))
-
 ;; Writes all 10 PTX files, compiles & runs parity/traps/bench + optional compute-sanitizer.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (find-cc))
-         (cs (find-cuda-tool "compute-sanitizer")))
+  (let* ((cc (mh/find-cc))
+         (cs (mh/find-cuda-tool "compute-sanitizer")))
     (if (equal cc "")
-      (if (cuda-required-p) (error "m13_cr19_quant_mlp_test: no C compiler found")
+      (if (mh/cuda-required-p) (error "m13_cr19_quant_mlp_test: no C compiler found")
         (progn (print "[SKIP] gpu_cr19_quant_mlp: C compiler not found") nil))
       (let* ((_wk (write-klist! dir (q/quant-mlp-all-kernels-for "sm_80")))
              (cpath (cat dir "/cr19_quant_mlp_drv.c"))
@@ -775,7 +730,7 @@
           (print (at rr 1))
           (cond
             ((fx= code 77)
-             (if (cuda-required-p) (error "m13_cr19_quant_mlp_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+             (if (mh/cuda-required-p) (error "m13_cr19_quant_mlp_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
                nil))
             (t
              (check (cat "driver parity+traps+bench: " (at rr 2)) (fx= code 0))
@@ -785,7 +740,7 @@
                ((equal cs "")
                 (print "[SKIP] cr19_quant_mlp_sanitizer: compute-sanitizer not found"))
                (t
-                (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
                 (print "[OK] cr19_quant_mlp_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
              t)))))))
 
@@ -803,22 +758,6 @@
     (let* ((k (car ks)) (nm (q/quantmlpkspec-name k))
            (kid (ok nm (rt/rt-kernel-load-ptx sess nm (q/quantmlpkspec-ptx k) (q/quantmlpkspec-threads k)))))
       (load-ks! sess (cdr ks) (put acc nm kid)))))
-
-;; Frees a list of device handles.
-(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
-
-;; True when two f32-vecs are bit-for-bit identical across n elements.
-(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
-
-;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
 ;; Uploads a f32-vec to the daemon in dtype `dt` ('f32, 'f16, or 'bf16).
 (def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
@@ -858,11 +797,11 @@
          (vb (download-dt! sess dt (car ob)))
          (oa2 (ok "a2" (rt/rt-plan-run sess pid in-a nil)))
          (va2 (download-dt! sess dt (car oa2))))
-    (check (cat "q" (str bits) "/" (str dt) "/M=" (str m) " A/B/A bit-exact") (f32-eq-p va1 va2 0 (fx* m n)))
-    (check (cat "q" (str bits) "/" (str dt) "/M=" (str m) " A != B") (not (f32-eq-p va1 vb 0 (fx* m n))))
-    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (check (cat "q" (str bits) "/" (str dt) "/M=" (str m) " A/B/A bit-exact") (mh/f32-eq-p va1 va2 0 (fx* m n)))
+    (check (cat "q" (str bits) "/" (str dt) "/M=" (str m) " A != B") (not (mh/f32-eq-p va1 vb 0 (fx* m n))))
+    (mh/free-all! sess oa1) (mh/free-all! sess ob) (mh/free-all! sess oa2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (list hxa hxb hw hqp hb))
+    (mh/free-all! sess (list hxa hxb hw hqp hb))
     t))
 
 ;; Runs a 2-layer quantized MLP chain A/B/A CUDA-Graph replay check.
@@ -894,16 +833,16 @@
          (vb (download-dt! sess 'f16 (car ob)))
          (oa2 (ok "ca2" (rt/rt-plan-run sess pid in-a nil)))
          (va2 (download-dt! sess 'f16 (car oa2))))
-    (check "2-layer chain A/B/A bit-exact" (f32-eq-p va1 va2 0 (fx* m n1)))
-    (check "2-layer chain A != B" (not (f32-eq-p va1 vb 0 (fx* m n1))))
-    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (check "2-layer chain A/B/A bit-exact" (mh/f32-eq-p va1 va2 0 (fx* m n1)))
+    (check "2-layer chain A != B" (not (mh/f32-eq-p va1 vb 0 (fx* m n1))))
+    (mh/free-all! sess oa1) (mh/free-all! sess ob) (mh/free-all! sess oa2)
     (rt/rt-plan-free sess pid)
-    (free-hs! sess (list hxa hxb hw0 hqp0 hb0 hw1 hqp1 hb1))
+    (mh/free-all! sess (list hxa hxb hw0 hqp0 hb0 hw1 hqp1 hb1))
     t))
 
 ;; Live CUDA-Graph A/B/A replay + 2-layer chain + active_handles == 0 leak verification.
 (def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bpath (resolve-daemon!))
+  (let* ((bpath (mh/resolve-daemon!))
          (sess (ok "start" (rt/rt-start bpath "cuda")))
          (res (xa-try
                 (lambda ()
@@ -928,9 +867,9 @@
       (gate-contracts!)
       (gate-ptx-guards!)
       (gate-ptx-matrix! dir)
-      (if (cuda-enabled-p)
+      (if (mh/cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
-        (if (cuda-required-p)
+        (if (mh/cuda-required-p)
           (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
           (print "[SKIP] gpu_cr19_quant_mlp: CUDA_VISIBLE_DEVICES is empty")))
       (print "M13_CR19_QUANT_MLP_PASS")

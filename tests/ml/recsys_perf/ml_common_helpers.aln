@@ -1,0 +1,261 @@
+;;; tests/ml/recsys_perf/ml_common_helpers.aln -- Shared GPU & CUDA certification harness helpers for tests/ml/recsys_perf/.
+
+(module ml_common_helpers
+  (export
+    lcg count-sub count-code-lines strip-comments param-refs
+    fill-f32! rnd-fill! f32-eq-p
+    fails-p find-cuda-tool find-ptxas-opt find-cc
+    cuda-masked-p cuda-enabled-p cuda-required-p
+    resolve-daemon! resolve-daemon-res! daemon-bin find-daemon! cg-launcher!
+    load-ptx-blob! load-ptx-i64!
+    free-all! live-handles live-handles-rpc up! down! raw!
+    sanitize-tool! run-sanitizers!)
+
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.runtime :as rt)
+
+  ;; Unwrap `(ok . v)` or raise with labelled context.
+  (def- unwrap ((lbl str) (r any)) -> any
+    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+  ;; Assert `cond-v` is truthy or raise with `msg`.
+  (def- assert-ok ((msg str) (cond-v bool)) -> bool
+    (if cond-v t (error (cat "ASSERT_FAIL: " msg))))
+
+  ;; Advance a 31-bit Park-Miller/glibc linear congruential generator step.
+  (def lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Count non-overlapping occurrences of `needle` in `hay` starting at byte offset `pos`.
+  (def count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; Count non-comment source lines containing `needle`.
+  (def count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let ((tr (s/trim-left (car ls))))
+        (count-code-lines (cdr ls) needle
+          (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
+
+  ;; Strip `;` line comments from `lines` and rejoin with newlines.
+  (def strip-comments ((lines (list str)) (acc (list str))) -> str
+    (if (null lines)
+      (string-join (reverse acc) "\n")
+      (let* ((ln (car lines))
+             (i (string-find ln ";" 0))
+             (clean (if (fx< i 0) ln (sub ln 0 i))))
+        (strip-comments (cdr lines) (cons clean acc)))))
+
+  ;; Map ordered parameter keys `ks` to `"p:0"`, `"p:1"`, ... references.
+  (def param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+  ;; Fill `!f32-vec` indices `[i, n)` with LCG samples scaled to `[-scale, +scale]` (advancing seed first).
+  (def fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let* ((nx (lcg seed))
+             (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+             ((v1 !f32-vec) (put v i (f64* scale u))))
+        (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+  ;; Fill `!f32-vec` indices `[i, n)` with LCG samples scaled to `[-scale, +scale]` (using `x` before advancing).
+  (def rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+        (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+  ;; True iff `f32-vec` `a` and `b` match elementwise over `[i, n)`.
+  (def f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f64= (at a i) (at b i))) nil)
+      (t (f32-eq-p a b (fx+ i 1) n))))
+
+  ;; True iff invoking zero-argument `thunk` raises an error.
+  (def fails-p ((thunk (fn () any))) -> bool !try
+    (eq (at (xa-try thunk) 0) 'err))
+
+  ;; Locate a CUDA toolchain binary in PATH or standard `/usr/local/cuda*` directories (checking existence).
+  (def find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
+    (let ((p (sh/which name)))
+      (cond
+        ((not (null p)) p)
+        ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
+        ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
+        (t ""))))
+
+  ;; Locate an executable `ptxas` binary in PATH or standard `/usr/local/cuda*` directories, returning nil if absent.
+  (def find-ptxas-opt () -> (? str) (!fs-ro !exec)
+    (let ((p (sh/which "ptxas")))
+      (cond
+        ((not (null p)) p)
+        ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+        ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+        (t nil))))
+
+  ;; Locate a host C compiler (`gcc`, `cc`, or `clang`) on PATH, or `""` when absent.
+  (def find-cc () -> str (!fs-ro !exec !try)
+    (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+      (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+  ;; True when `CUDA_VISIBLE_DEVICES` is explicitly set to the empty string.
+  (def cuda-masked-p () -> bool (!fs-ro !exec !try)
+    (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+      (and (stringp cvd) (equal cvd ""))))
+
+  ;; True when `CUDA_VISIBLE_DEVICES` is not explicitly masked to `""`.
+  (def cuda-enabled-p () -> bool (!fs-ro !exec !try)
+    (not (cuda-masked-p)))
+
+  ;; True when `ALIEN_ML_REQUIRE_CUDA=1`.
+  (def cuda-required-p () -> bool (!fs-ro !exec !try)
+    (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+      (and (stringp v) (equal v "1"))))
+
+  ;; Resolve `ALIEN_ML_RT_BIN` (failing closed if non-executable) or build the cached runtime daemon.
+  (def resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+      (cond
+        ((equal bin "") (unwrap "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+        ((sh/exec-p bin) bin)
+        (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+  ;; Result-returning variant of `resolve-daemon!`.
+  (def resolve-daemon-res! () -> (pair sym any) (!io !fs !fs-ro !exec !try)
+    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+      (cond
+        ((equal bin "") (rt/rt-build-daemon "." nil))
+        ((sh/exec-p bin) (cons 'ok bin))
+        (t (cons 'err "ALIEN_ML_RT_BIN is not executable")))))
+
+  ;; Return `ALIEN_ML_RT_BIN` when non-empty or build the cached runtime daemon.
+  (def daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+      (if (equal bin "") (unwrap "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+  ;; Return `ALIEN_ML_RT_BIN` when set, else build the cached runtime daemon or return `""` on build error.
+  (def find-daemon! () -> str (!io !fs !fs-ro !exec !try)
+    (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
+      (if (not (equal env "__UNSET__"))
+        env
+        (let ((r (rt/rt-build-daemon "." nil)))
+          (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
+
+  ;; Write an executable wrapper script under `dir` enabling `ALIEN_ML_PLAN_CGRAPH=1`.
+  (def cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+    (let ((path (sh/path-join dir "cuda-cg-daemon")))
+      (assert-ok "write launcher"
+        (sh/write-atomic path
+          (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n")
+          448))
+      path))
+
+  ;; Load PTX kernel via deduplicated `BLOB_ALLOC` + `KERNEL_LOAD`, returning `(ok . kid)` or `(err . msg)`.
+  (def load-ptx-blob! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((kl (rt/rt-kernel-list sess))
+           (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+      (if (fx> dhit 0)
+        (cons 'ok dhit)
+        (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+          (if (eq (car ra) 'err)
+            ra
+            (let* ((sra (str (cdr ra)))
+                   (sp (s/index-of sra " "))
+                   (bid (sub sra 0 sp))
+                   (path (sub sra (fx+ sp 1) (len sra)))
+                   (_w (write-file path ptx)))
+              (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+  ;; Load PTX kernel via `BLOB_ALLOC` + `KERNEL_LOAD` and unwrap the resulting kernel ID.
+  (def load-ptx-i64! ((sess rt/RtSession) (name str) (src str) (bx i64)) -> i64 (!io !fs !net !try)
+    (let* ((ra (unwrap "blob" (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len src))))))
+           (sp (s/index-of ra " "))
+           (bid (sub ra 0 sp))
+           (path (sub ra (fx+ sp 1) (len ra)))
+           (_w (write-file path src)))
+      (unwrap (cat "kernel load " name)
+        (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "kload"))))
+
+  ;; Free every runtime tensor handle in `hs`.
+  (def free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs)
+      t
+      (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+  ;; Return active runtime handle count via `rt/rt-info`, or `-1` when unparseable.
+  (def live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+    (let ((v (s/parse-int-strict (get (unwrap "INFO" (rt/rt-info sess)) "active_handles"))))
+      (if (null v) -1 v)))
+
+  ;; Return `live_handles=` integer from raw `INFO` RPC response, or `-1` when absent.
+  (def live-handles-rpc ((sess rt/RtSession)) -> i64 (!io !net !try)
+    (let* ((info (unwrap "INFO" (rt/rt-rpc sess "INFO")))
+           (i (string-find info "live_handles=" 0)))
+      (if (fx< i 0)
+        -1
+        (let* ((s0 (sub info (fx+ i 13) (len info)))
+               (j (string-find s0 " " 0)))
+          (int (if (fx< j 0) s0 (sub s0 0 j)))))))
+
+  ;; Upload `f32-vec` `v` as `bf16`, `f16`, or `f32` and unwrap the tensor handle.
+  (def up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+    (unwrap (cat "upload " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
+            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
+            (t (rt/rt-upload-f32 sess v)))))
+
+  ;; Download tensor handle `h` as `bf16`, `f16`, or `f32` into an `f32-vec`.
+  (def down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+    (unwrap (cat "download " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+            ((eq dt 'f16) (rt/rt-download-f16 sess h))
+            (t (rt/rt-download-f32 sess h)))))
+
+  ;; Issue one raw `V1 7 <line>` RPC, asserting an `OK 7` reply and returning its trimmed payload.
+  (def raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+    (let ((r (s/trim (unwrap line (rt/rt-raw-rpc sess (cat "V1 7 " line))))))
+      (assert-ok (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+      (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+  ;; Run `work!` against a CUDA daemon wrapped with `compute-sanitizer --tool <tool>` and assert 0 errors/hazards.
+  (def sanitize-tool! ((dir str) (bin str) (cs str) (tool str) (cgraph-p bool)
+                       (work! (fn (rt/RtSession) any (!io !fs !fs-ro !net !exec !try))))
+      -> bool (!io !fs !fs-ro !net !exec !try)
+    (let* ((log (sh/path-join dir (cat tool ".log")))
+           (path (sh/path-join dir (cat "cuda-" tool)))
+           (cg-ln (if cgraph-p "export ALIEN_ML_PLAN_CGRAPH=1\n" ""))
+           (_w (assert-ok (cat "write " tool " launcher")
+                 (sh/write-atomic path
+                   (cat "#!/bin/sh\n" cg-ln "exec '" cs "' --tool " tool " --log-file '" log "' '"
+                        (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n")
+                   448)))
+           (sess (unwrap (cat tool " daemon") (rt/rt-start path "cuda")))
+           (_b (assert-ok (cat "compute-sanitizer " tool " backend==cuda")
+                 (equal (rt/rtsession-backend sess) "cuda")))
+           (_r (work! sess))
+           (_s (rt/rt-stop sess))
+           (txt (read-file log)))
+      (assert-ok (cat "compute-sanitizer " tool ": " txt)
+        (if (equal tool "racecheck")
+          (s/contains txt "RACECHECK SUMMARY: 0 hazards")
+          (s/contains txt "ERROR SUMMARY: 0 errors")))
+      (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
+      t))
+
+  ;; Run `compute-sanitizer --tool <tl>` over `tools` against standalone binary `bpath` with `--sanitize`.
+  (def run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
+    (if (null tools)
+      t
+      (let* ((tl (car tools))
+             (cmd (if (equal tl "racecheck")
+                    (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
+                    (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
+             (rs (sh/exec-cmd cmd "")))
+        (assert-ok (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
+        (run-sanitizers! cs bpath dir (cdr tools))))))
