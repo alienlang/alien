@@ -22,10 +22,6 @@ licensing remain licensed under the MIT License ([`LICENSE-MIT`](LICENSE-MIT))
 pending explicit contributor confirmation to also license them under
 Apache-2.0:
 
-- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`; files: `docs/designs/ml/ml-architecture-design.md`,
-  `ext/ml/{alien_ml_rt.c,alien_ml_rt_lib.c,rt_ann_ops.h,rt_common.h,rt_cublaslt.h,rt_cuda_async_ckpt.h,rt_cuda_deepseek_mla.h,rt_cuda_graph.h,rt_cuda_plan_ops.h,rt_cuda_streams.h,rt_hybrid_tbe.h,rt_path_guard.h,rt_plan.h,rt_qdecode.h,rt_safetensors.h,rt_tbe_ops.h}`,
-  `lib/num/fft.aln`, `lib/ml/{cuda_cublaslt.aln,exec_wire.aln,ops.aln}`,
-  `tests/stdlib/math/fft_test.aln`, `tests/ml/ffi/{m15_bmm_ex_ffi_test.aln,m19_lt_acc_and_ffi_safetensors_test.aln}`, `tests/ml/core/m2b_tensor_ops_test.aln`, `tests/ml/run_ml_tests.aln`)
 - Mouhamadou Tidiane El Bachir Diop (`@diopisemou`):
   - PR `#6` (commit `5c087c4193`; file: `tests/run_alienfs_extensions_test.aln`)
   - PR `#8` (commit `31d0b79545`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
