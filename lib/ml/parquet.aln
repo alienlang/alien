@@ -1,7 +1,6 @@
 ;;; Pure schema, projection, and FeatPrep configuration for Parquet and Arrow IPC.
 (module ml.parquet
   (import ml.featprep :as fp)
-  (import ml.bin_codec :as bc)
   (export ColumnSchema make-columnschema columnschema-name columnschema-dtype columnschema-list-p
           ColumnProjection make-columnprojection columnprojection-source columnprojection-name columnprojection-mode
           project-raw project-dense project-prep project-ids project-mod project-hash
@@ -59,21 +58,11 @@
   (def columnar-format-valid-p ((format sym)) -> bool
     (or (eq format 'parquet) (eq format 'arrow)))
 
-  ;; Reads a little-endian u32 after its extent has already been checked.
-  (def- envelope-u32 ((data str) (at i64)) -> i64
-    (fx+ (byte data at)
-         (fx+ (fxshl (byte data (fx+ at 1)) 8)
-              (fx+ (fxshl (byte data (fx+ at 2)) 16)
-                   (fxshl (byte data (fx+ at 3)) 24)))))
-
   ;; Checks the file magic and footer extent without parsing the footer contents.
   (def- footer-envelope-p ((data str) (magic str) (prefix i64)) -> bool
-    (let* ((n (len data))
-           (m (len magic))
-           (tail (fx- n m))
-           (size-pos (fx- tail 4)))
+    (let* ((n (len data)) (m (len magic)) (tail (fx- n m)) (size-pos (fx- tail 4)))
       (and (fx> size-pos prefix) (string-eq-at data 0 magic) (string-eq-at data tail magic)
-           (let ((size (envelope-u32 data size-pos)))
+           (let ((size (bytes-u32-at data size-pos)))
              (and (fx> size 0) (fx<= size (fx- size-pos prefix)))))))
 
   ;; Checks the outer file envelope or first IPC stream frame; it does not certify metadata or page bodies.
@@ -84,74 +73,77 @@
       ((string-eq-at data 0 "ARROW1") (footer-envelope-p data "ARROW1" 8))
       ((fx< (len data) 4) nil)
       (t
-       (let* ((first (envelope-u32 data 0))
-              (prefix (if (fx= first 4294967295) 8 4)))
+       (let* ((first (bytes-u32-at data 0)) (prefix (if (fx= first 4294967295) 8 4)))
          (and (fx> (len data) prefix)
-              (let ((size (if (fx= prefix 4) first (envelope-u32 data 4))))
+              (let ((size (if (fx= prefix 4) first (bytes-u32-at data 4))))
                 (and (fx> size 0) (fx<= size (fx- (len data) prefix)))))))))
 
-  ;; Validates a schema name before it is used as a projection key.
+  ;; Validates a schema name before it is used as a projection key (zero-alloc NUL byte check).
   (def- valid-name-p ((name str)) -> bool
-    (and (fx> (len name) 0) (fx<= (len name) 128) (fx= (string-find name (bytes-byte 0) 0) -1)))
+    (and (fx> (len name) 0) (fx<= (len name) 128) (fx< (bytes-find-byte name 0 0) 0)))
 
-  ;; Limits types and rejects duplicate names so projection lookup is unambiguous.
-  (def- schema-loop ((cols (list ColumnSchema)) (names (map str bool))) -> bool
-    (if (null cols) t
-      (let* ((c (car cols))
-             (name (columnschema-name c))
-             (dtype (columnschema-dtype c)))
-        (and (valid-name-p name) (not (has names name))
-             (or (eq dtype 'f32) (eq dtype 'f64) (eq dtype 'i32) (eq dtype 'i64)
-                 (eq dtype 'bytes) (eq dtype 'unsupported))
-             (schema-loop (cdr cols) (put names name t))))))
+  ;; Returns t iff list xs has at most rem elements (bounded O(min(|xs|, rem)) scan).
+  ;; @opt-hot
+  (def- len-le-p ((xs (list any)) (rem i64)) -> bool
+    (cond ((null xs) t) ((fx<= rem 0) nil) (t (len-le-p (cdr xs) (fx- rem 1)))))
+
+  ;; Validates <= 64 schema columns with unique names and builds name -> (idx . col) in one O(C) pass, or nil if invalid.
+  (def- schema-index-loop ((cols (list ColumnSchema)) (i i64) (idx (!map str (pair i64 ColumnSchema))))
+    -> (? (map str (pair i64 ColumnSchema)))
+    (if (null cols) idx
+      (let* ((c (car cols)) (name (columnschema-name c)) (dt (columnschema-dtype c)))
+        (if (or (fx>= i 64) (not (valid-name-p name)) (has idx name)
+                (not (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64) (eq dt 'bytes) (eq dt 'unsupported))))
+          nil
+          (schema-index-loop (cdr cols) (fx+ i 1) (put idx name (cons i c)))))))
 
   ;; Enforces the native reader's schema size and unique-name contract.
   (def columnar-schema-valid-p ((cols (list ColumnSchema))) -> bool
-    (and (fx<= (len cols) 64) (schema-loop cols (map))))
+    (let (((m0 (!map str (pair i64 ColumnSchema))) (map))) (not (null (schema-index-loop cols 0 m0)))))
 
-  ;; Looks up a requested leaf in physical schema order.
-  (def- column-index ((cols (list ColumnSchema)) (name str) (i i64)) -> (? (pair i64 ColumnSchema))
-    (cond
-      ((null cols) nil)
-      ((equal name (columnschema-name (car cols))) (cons i (car cols)))
-      (t (column-index (cdr cols) name (fx+ i 1)))))
+  ;; Appends the 8 IEEE-754 bit patterns of FeatPrep dense params p[i..8) directly into affine !strbuf sb.
+  ;; @opt-hot
+  (def- prep-args! ((p f64-vec) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i 8) sb
+      (let* ((v (f64-vec-ref p i))
+             (bits (if (f64= v v) (f64->bits v) 9221120237041090560))
+             ((s1 !strbuf) (strbuf-push-byte! sb 44)))
+        (prep-args! p (fx+ i 1) (if (fixnump bits) (strbuf-push-i64! s1 bits) (strbuf-push-str! s1 (str bits)))))))
 
-  ;; Renders all bits of the seed or floating configuration without decimal roundoff.
-  (def- u64-text ((x fp/U64)) -> str
-    (str (+ (car x) (* (cdr x) 4294967296))))
-
-  ;; Serializes the fixed-size FeatPrep parameter block as unsigned IEEE-754 bit patterns.
-  (def- prep-args ((p f64-vec) (i i64) (acc str)) -> str
-    (if (fx= i 8) acc
-      (prep-args p (fx+ i 1) (cat acc "," (u64-text (bc/f64-to-bits (at p i)))))))
-
-  ;; Checks dtype/shape compatibility and renders parameters without user-supplied wire tokens.
-  (def- projection-args ((p ColumnProjection) (col ColumnSchema)) -> (? str)
-    (let* ((dtype (columnschema-dtype col))
-           (mode (columnprojection-mode p))
+  ;; Returns t iff projection p is dtype- and parameter-compatible with physical schema column col.
+  (def- projection-ok-p ((p ColumnProjection) (col ColumnSchema)) -> bool
+    (let* ((dtype (columnschema-dtype col)) (mode (columnprojection-mode p))
            (int-p (or (eq dtype 'i32) (eq dtype 'i64)))
            (scalar-p (and (not (columnschema-list-p col)) (or int-p (eq dtype 'f32) (eq dtype 'f64))))
-           (params (columnprojection-params p))
-           (seed (columnprojection-seed p))
-           (buckets (columnprojection-buckets p)))
+           (params (columnprojection-params p)) (buckets (columnprojection-buckets p)))
       (cond
-        ((or (eq mode 'raw) (eq mode 'dense)) (if scalar-p (str mode) nil))
-        ((eq mode 'prep) (if (and scalar-p (not (null params)) (fp/dense-params-valid-p params))
-                          (prep-args params 0 "prep") nil))
-        ((eq mode 'ids) (if int-p "ids" nil))
-        ((eq mode 'mod) (if (and int-p (fx> buckets 0)) (cat "mod," (str buckets)) nil))
-        ((and (or int-p (eq dtype 'bytes)) (fx> buckets 0) (fp/hash-seed-valid-p mode seed))
-         (cat (str mode) "," (u64-text seed) "," (str buckets)))
-        (t nil))))
+        ((or (eq mode 'raw) (eq mode 'dense)) scalar-p)
+        ((eq mode 'prep) (and scalar-p (not (null params)) (fp/dense-params-valid-p params)))
+        ((eq mode 'ids) int-p)
+        ((eq mode 'mod) (and int-p (fx> buckets 0)))
+        (t (and (or int-p (eq dtype 'bytes)) (fx> buckets 0) (fp/hash-seed-valid-p mode (columnprojection-seed p)))))))
 
-  ;; Resolves each projection once, preserving dense and separately named output order.
-  (def- plan-loop ((cols (list ColumnSchema)) (ps (list ColumnProjection)) (args str) (width i64)
-                    (outs (list (pair str sym))) (names (map str bool))) -> (pair sym any)
-    (if (null ps) (cons 'ok (make-columnarplan cols args width (reverse outs)))
-      (let* ((p (car ps))
-             (src (column-index cols (columnprojection-source p) 0))
-             (alias (columnprojection-name p))
-             (mode (columnprojection-mode p))
+  ;; Appends validated wire projection token " <idx>,<args>" directly into affine !strbuf sb.
+  (def- push-projection-arg! ((p ColumnProjection) (cidx i64) (sb !strbuf)) -> !strbuf
+    (let* ((mode (columnprojection-mode p))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 32) cidx) 44)))
+      (cond
+        ((or (eq mode 'raw) (eq mode 'dense) (eq mode 'ids)) (strbuf-push-str! s1 (str mode)))
+        ((eq mode 'prep)
+         (let ((ps (columnprojection-params p))) (if (null ps) s1 (prep-args! ps 0 (strbuf-push-str! s1 "prep")))))
+        ((eq mode 'mod) (strbuf-push-i64! (strbuf-push-str! s1 "mod,") (columnprojection-buckets p)))
+        (t (let* ((sd (columnprojection-seed p))
+                  ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 (str mode)) 44))
+                  ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-str! s2 (str (+ (car sd) (* (cdr sd) 4294967296)))) 44)))
+             (strbuf-push-i64! s3 (columnprojection-buckets p)))))))
+
+  ;; Resolves each projection in O(1) via col-idx and appends wire args into ONE !strbuf (O(C + P) total).
+  (def- plan-loop ((cols (list ColumnSchema)) (col-idx (map str (pair i64 ColumnSchema)))
+                   (ps (list ColumnProjection)) (sb !strbuf) (width i64)
+                   (outs (list (pair str sym))) (names (!map str bool))) -> (pair sym any)
+    (if (null ps) (cons 'ok (make-columnarplan cols (strbuf-to-str sb) width (reverse outs)))
+      (let* ((p (car ps)) (src (get-or col-idx (columnprojection-source p) nil))
+             (alias (columnprojection-name p)) (mode (columnprojection-mode p))
              (dense-p (or (eq mode 'dense) (eq mode 'prep))))
         (cond
           ((null src) (cons 'err (cat "unknown source column: " (columnprojection-source p))))
@@ -159,17 +151,17 @@
            (cons 'err (cat "unsupported column type: " (columnprojection-source p))))
           ((and (not dense-p) (or (not (valid-name-p alias)) (has names alias)))
            (cons 'err (cat "invalid or duplicate output column: " alias)))
+          ((not (projection-ok-p p (cdr src))) (cons 'err (cat "incompatible projection: " (columnprojection-source p))))
           (t
-           (let* ((col (cdr src))
-                  (a (projection-args p col)))
-             (if (null a) (cons 'err (cat "incompatible projection: " (columnprojection-source p)))
-               (plan-loop cols (cdr ps) (cat args " " (str (car src)) "," a)
-                          (if dense-p (fx+ width 1) width)
-                          (if dense-p outs (cons (cons alias (if (eq mode 'raw) (columnschema-dtype col) 'csr)) outs))
-                          (if dense-p names (put names alias t))))))))))
+           (plan-loop cols col-idx (cdr ps) (push-projection-arg! p (car src) sb)
+                      (if dense-p (fx+ width 1) width)
+                      (if dense-p outs (cons (cons alias (if (eq mode 'raw) (columnschema-dtype (cdr src)) 'csr)) outs))
+                      (if dense-p names (put names alias t))))))))
 
   ;; Returns a pure validated plan or an explanatory error, with no I/O or dynamic effects.
   (def columnar-plan ((cols (list ColumnSchema)) (ps (list ColumnProjection))) -> (pair sym any)
-    (if (and (columnar-schema-valid-p cols) (not (null ps)) (fx<= (len ps) 64))
-      (plan-loop cols ps "" 0 nil (map))
-      (cons 'err "invalid schema or projection count (expected 1..64 projections)"))))
+    (let* (((m0 (!map str (pair i64 ColumnSchema))) (map))
+           (col-idx (if (and (not (null ps)) (len-le-p ps 64)) (schema-index-loop cols 0 m0) nil)))
+      (if (null col-idx) (cons 'err "invalid schema or projection count (expected 1..64 projections)")
+        (let (((n0 (!map str bool)) (map)) ((sb !strbuf) (strbuf-new 128)))
+          (plan-loop cols col-idx ps sb 0 nil n0))))))
