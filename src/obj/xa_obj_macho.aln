@@ -2413,18 +2413,18 @@
 ;; True when `ty` is an unboxed floating-point scalar type (`f32` or `f64`).
 (def xa-air-rt-s-fp-type-p (ty) (or (eq ty 'f32) (eq ty 'f64)))
 
-;; True when `ty` is a Typed Alien-S 64-bit integer scalar type (`i64` or `u64`).
-(def xa-air-rt-s-int-ty-p (ty) (or (eq ty 'i64) (eq ty 'u64)))
+;; True when `ty` is a Typed Alien-S integer/pointer scalar type (`i64`, `u64`, `usize`, `isize`, or `c-ptr`).
+(def xa-air-rt-s-int-ty-p (ty) (or (eq ty 'i64) (eq ty 'u64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)))
 
-;; True when `ty` is an allowed Typed Alien-S scalar parameter/return type (`i64`, `u64`, `f32`, or `f64`).
-(def xa-air-rt-s-scalar-ty-p (ty) (or (eq ty 'i64) (eq ty 'u64) (eq ty 'f32) (eq ty 'f64)))
+;; True when `ty` is an allowed Typed Alien-S scalar parameter/return type (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, or `f64`).
+(def xa-air-rt-s-scalar-ty-p (ty) (or (xa-air-rt-s-int-ty-p ty) (eq ty 'f32) (eq ty 'f64)))
 
 ;; True when `ty` is an internal Typed Alien-S 128-bit vector type (`v128-f32` or `v128-u8`).
 (def xa-air-rt-s-v128-ty-p (ty) (or (eq ty 'v128-f32) (eq ty 'v128-u8)))
 
-;; True when `ty` is an allowed `let`/`let*` annotation (`i64`, `u64`, `f32`, `f64`, `v128`, `f32x4`, `u8x16`).
+;; True when `ty` is an allowed `let`/`let*` annotation (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, `f64`, `v128`, `f32x4`, `u8x16`).
 (def xa-air-rt-s-let-ty-p (ty)
-  (or (eq ty 'i64) (eq ty 'u64) (eq ty 'f32) (eq ty 'f64) (eq ty 'v128) (eq ty 'f32x4) (eq ty 'u8x16)))
+  (or (xa-air-rt-s-scalar-ty-p ty) (eq ty 'v128) (eq ty 'f32x4) (eq ty 'u8x16)))
 
 ;; Map an internal Typed Alien-S local type to its Alien-S v2 routine AST type.
 (def xa-air-rt-s-v2-ty (ty)
@@ -2464,7 +2464,10 @@
 ;; Check whether a `let`/`let*` binding `(name ty expr)` is valid, returning `(cons bound-ty expanded-init)`.
 (def xa-air-rt-s-expand-let-init (ty-sym init-e env fs)
   (cond
-    ((xa-air-rt-s-int-ty-p ty-sym) (cons 'i64 (xa-air-rt-s-expr init-e 'i64 env fs)))
+    ((xa-air-rt-s-int-ty-p ty-sym)
+     (cons 'i64
+       (xa-fs-p3-norm-scalar-expr ty-sym (xa-air-rt-s-expr init-e 'i64 env fs)
+         (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))))
     ((eq ty-sym 'f32) (cons 'f32 (xa-air-rt-s-expr init-e 'f32 env fs)))
     ((eq ty-sym 'f64) (cons 'f64 (xa-air-rt-s-expr init-e 'f64 env fs)))
     ((eq ty-sym 'f32x4) (cons 'v128-f32 (xa-air-rt-s-expr init-e 'v128-f32 env fs)))
@@ -2887,13 +2890,13 @@
        (list (nth 1 ins)))
       (else nil))))
 
-;; Format a Typed Alien-S return type (`i64`, `u64`, `f32`, `f64`) as its C99/C++20 return type prefix.
+;; Format a Typed Alien-S return type (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, `f64`) as its C99/C++20 return type prefix.
 (def xa-fs-hdr-ret-ctype (rty)
-  (cond ((eq rty 'u64) "uint64_t ") ((eq rty 'f32) "float ") ((eq rty 'f64) "double ") (t "int64_t ")))
+  (xa-fs-p3-hdr-any-ctype rty))
 
-;; Format a Typed Alien-S scalar parameter type (`i64`, `u64`, `f32`, `f64`) as its C99/C++20 type prefix.
+;; Format a Typed Alien-S scalar parameter type as its C99/C++20 type prefix.
 (def xa-fs-hdr-scalar-ctype (pk)
-  (cond ((eq pk 'u64) "uint64_t ") ((eq pk 'f32) "float ") ((eq pk 'f64) "double ") (t "int64_t ")))
+  (xa-fs-p3-hdr-any-ctype pk))
 
 ;; Format a Typed Alien-S slice kind (`slice-ro`, `slice-mut`, `(slice elem mut)`) as its C99/C++20 base pointer prefix.
 (def xa-fs-hdr-slice-ctype (pk)

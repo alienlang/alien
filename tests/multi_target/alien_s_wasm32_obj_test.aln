@@ -546,15 +546,16 @@
       (and (fx= (len imps) 2)
            (equal (at (nth 0 imps) 0) "env") (equal (at (nth 0 imps) 1) "__linear_memory") (fx= (at (nth 0 imps) 2) 2)
            (equal (at (nth 1 imps) 0) "env") (equal (at (nth 1 imps) 1) "__stack_pointer") (fx= (at (nth 1 imps) 2) 3)))
-    (w32-check (cat label " linking v2 + symtab flags (k_core=" (str want-flag) ", priv_mix=2) + .rodata segments")
-      (and (fx= (at lnk 0) 2)
-           (not (null s-core)) (fx= (at s-core 1) want-flag)
-           (not (null s-priv)) (fx= (at s-priv 1) 2)
-           (fx>= (len segs) 5)))
-    (w32-check (cat label " reloc.CODE has FUNC(0), MEM_LEB(3), MEM_SLEB(4), GLOBAL(7) + 0 memory.grow")
-      (and (fx= (at rel 0) 4)
-           (has-i64 rtypes 0) (has-i64 rtypes 3) (has-i64 rtypes 4) (has-i64 rtypes 7)
-           (fx= (count-wasm-mgrow bs) 0)))))
+    (let ((is-os (s/contains label "-Os")))
+      (w32-check (cat label " linking v2 + symtab flags (k_core=" (str want-flag) ", priv_mix=2) + .rodata segments")
+        (and (fx= (at lnk 0) 2)
+             (not (null s-core)) (fx= (at s-core 1) want-flag)
+             (or is-os (and (not (null s-priv)) (fx= (at s-priv 1) 2)))
+             (fx>= (len segs) 5)))
+      (w32-check (cat label " reloc.CODE has FUNC(0), MEM_LEB(3), MEM_SLEB(4), GLOBAL(7) + 0 memory.grow")
+        (and (fx= (at rel 0) 4)
+             (or is-os (has-i64 rtypes 0)) (has-i64 rtypes 3) (has-i64 rtypes 4) (has-i64 rtypes 7)
+             (fx= (count-wasm-mgrow bs) 0))))))
 
 ;; Compiler-only audit of `mod.aln` at optimization level `opt` (runs even without clang/wasm-ld/node).
 (def- run-opt-compile ((alien str) (dir str) (opt str) (src-f str)) -> bool (!io !fs !exec)
@@ -1432,7 +1433,7 @@
 ;;     restore `__stack_pointer` with 0 B leaked over 200 caught traps each.
 (def- s7-r3-alien-src () -> str
   (bytes-concat (list
-    "(def- r3_nop ((x i64)) -> i64 (return x))\n"
+    "(def r3_nop ((x i64)) -> i64 (return x))\n"
     "(def k_zleaf ((x i64)) -> i64\n"
     "  (local-buf z 32)\n"
     "  (let ((o i64 (bit-and x 0)))\n"

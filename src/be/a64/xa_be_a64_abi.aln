@@ -1741,10 +1741,7 @@
          (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)))
       ((equal opstr "call.rt")
        (if (not (null (xa-air-int-abi-attr ins)))
-         (let ((st1 (->> st
-                      (xa-be-a64-call-stage-args ins args valtbl loc-map vmap fr data-map)
-                      (xa-be-a64-e2 'bl (xa-air-v-callee-name args)))))
-           (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr (at ctx 8) st1))
+         (xa-be-a64-p3-lower-abi-call-rt ins dsts args valtbl loc-map vmap fr data-map (at ctx 8) st)
          (let* ((acr-mode (or (xa-cmod-acr-preempt-p (nth 2 st))
                               (and (mapp fn-lbl-map) (or (has fn-lbl-map "__acr_b_self") (has fn-lbl-map "rt_acr_gc_run")))))
                 (ve (if (and (pairp dsts) (null (cdr dsts)))

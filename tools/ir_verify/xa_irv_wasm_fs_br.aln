@@ -1,0 +1,881 @@
+;;; Independent Wasm32 bounded-recursion certification & `sp-unwind` frame verification for `--verify-wasm-fs`.
+;;; Appended right after `tools/ir_verify/xa_irv_wasm_fs.aln` in `IR_VERIFY_MODULES`.
+;;; Certifies in strictly O(V + E + N) that under `--allow-bounded-recursion`:
+;;;   1. Every `env.__stack_pointer` / `__xa_sp_root` access matches a verified prologue, epilogue, exported-only
+;;;      `sp-unwind` wrapper (never called internally, via `ref.func`, or in a table), or `sp-unwind` trap-unwind block.
+;;;   2. Every trap inside a cyclic SCC or reachable from a committed-frame ancestor executes whole-entry `sp-unwind`,
+;;;      and every exported function reaching such a trapping callee is a verified `sp-unwind` wrapper.
+;;;   3. Every cyclic SCC member is non-exported (`BINDING_LOCAL`), never escapes via table/`ref.func`/table-reloc,
+;;;      has no opaque/indirect/import calls, takes a trailing `i64` depth parameter, guards every intra-SCC recursive
+;;;      call with a dominating unsigned depth bound (`1 <= N <= 64`), and passes exact `depth + 1`.
+;;;   4. Every external entry into a cyclic SCC passes literal `i64.const 0` to a single entry function.
+;;;   5. Worst-case linear shadow-stack usage `(N + 2) * max_scc_frame + downstream <= --max-stack-bytes`
+;;;      and worst-case activation depth `<= 4096`.
+
+;;; ============================================================================
+;;; Section 1: `sp-unwind` Wrapper & Trap-Unwind Frame Verification
+;;; ============================================================================
+
+;; True when `iv[i..i+np)` is `local.get 0, local.get 1, ..., local.get (np-1)`.
+(def- xwf-br-push-params-p ((iv vec) (i i64) (k i64) (np i64)) -> bool
+  (cond
+    ((fx>= k np) t)
+    ((and (fx= (xwf-op-at iv (fx+ i k)) 32) (fx= (xwf-a-at iv (fx+ i k)) k))
+     (xwf-br-push-params-p iv i (fx+ k 1) np))
+    (t nil)))
+
+;; True when body `iv` (with `np` params) is an exact `sp-unwind` export wrapper:
+;; `global.get spr; local.set np; global.get sp; global.set spr; local.get 0..np-1; call f; local.get np; global.set spr; end`.
+(def- xwf-br-sp-wrap-p ((iv vec) (np i64) (m any)) -> bool
+  (let ((sp (get m "sp")) (spr (get m "spr")) (n (vec-len iv)) (ci (fx+ 4 np)))
+    (and (fx>= sp 0) (fx>= spr 0) (fx= n (fx+ np 8))
+         (fx= (xwf-op-at iv 0) 35) (fx= (xwf-a-at iv 0) spr)
+         (fx= (xwf-op-at iv 1) 33) (fx= (xwf-a-at iv 1) np)
+         (fx= (xwf-op-at iv 2) 35) (fx= (xwf-a-at iv 2) sp)
+         (fx= (xwf-op-at iv 3) 36) (fx= (xwf-a-at iv 3) spr)
+         (xwf-br-push-params-p iv 4 0 np)
+         (fx= (xwf-op-at iv ci) 16) (fx>= (xwf-a-at iv ci) (xwf-mget m "nfimp"))
+         (fx= (xwf-op-at iv (fx+ ci 1)) 32) (fx= (xwf-a-at iv (fx+ ci 1)) np)
+         (fx= (xwf-op-at iv (fx+ ci 2)) 36) (fx= (xwf-a-at iv (fx+ ci 2)) spr)
+         (fx= (xwf-op-at iv (fx+ ci 3)) 11))))
+
+;; True when `iv[pos..)` immediately traps (`unreachable`, `call <trap-import>; unreachable`, or defined `()->()` trap).
+(def- xwf-br-trap-after-p ((iv vec) (pos i64) (m any)) -> bool
+  (let ((o (xwf-op-at iv pos)))
+    (or (fx= o 0)
+        (and (fx= o 16) (fx= (xwf-a-at iv pos) (get m "trap")) (fx= (xwf-op-at iv (fx+ pos 1)) 0))
+        (xwf-def-trap-call-p iv pos m))))
+
+;; True when `j` (`global.set sp`) sits inside an exact 0-frame `sp-unwind` trap block:
+;; `[j-3] g.get spr; [j-2] if(64); [j-1] g.get spr; [j] g.set sp; [j+1] i32.const 0; [j+2] g.set spr; [j+3] end; <trap>`.
+(def- xwf-br-zero-unwind-p ((iv vec) (j i64) (m any)) -> bool
+  (let ((sp (get m "sp")) (spr (get m "spr")))
+    (and (fx= (xwf-op-at iv (fx- j 3)) 35) (fx= (xwf-a-at iv (fx- j 3)) spr)
+         (fx= (xwf-op-at iv (fx- j 2)) 4) (fx= (xwf-a-at iv (fx- j 2)) 64)
+         (fx= (xwf-op-at iv (fx- j 1)) 35) (fx= (xwf-a-at iv (fx- j 1)) spr)
+         (fx= (xwf-op-at iv j) 36) (fx= (xwf-a-at iv j) sp)
+         (fx= (xwf-op-at iv (fx+ j 1)) 65) (fx= (xwf-a-at iv (fx+ j 1)) 0)
+         (fx= (xwf-op-at iv (fx+ j 2)) 36) (fx= (xwf-a-at iv (fx+ j 2)) spr)
+         (fx= (xwf-op-at iv (fx+ j 3)) 11)
+         (xwf-br-trap-after-p iv (fx+ j 4) m))))
+
+;; Check if `j` (`global.set sp`) is the `then`-arm of a committed-frame `sp-unwind` trap block:
+;; `[j-3..j+2]` unwinds `spr`, `[j+3]` is `else`, followed by a verified normal epilogue at `ej`, `[ej+1]` `end`, `<trap>`.
+;; Returns `ej` (the `else`-arm `global.set sp` index), or `-1` when not matched.
+(def- xwf-br-commit-unwind-else ((iv vec) (j i64) (fr vec) (m any)) -> i64
+  (let* ((sp (get m "sp")) (spr (get m "spr"))
+         (ej (if (at fr 6) (fx+ j 5) (fx+ j 7))))
+    (if (and (fx= (xwf-op-at iv (fx- j 3)) 35) (fx= (xwf-a-at iv (fx- j 3)) spr)
+             (fx= (xwf-op-at iv (fx- j 2)) 4) (fx= (xwf-a-at iv (fx- j 2)) 64)
+             (fx= (xwf-op-at iv (fx- j 1)) 35) (fx= (xwf-a-at iv (fx- j 1)) spr)
+             (fx= (xwf-op-at iv j) 36) (fx= (xwf-a-at iv j) sp)
+             (fx= (xwf-op-at iv (fx+ j 1)) 65) (fx= (xwf-a-at iv (fx+ j 1)) 0)
+             (fx= (xwf-op-at iv (fx+ j 2)) 36) (fx= (xwf-a-at iv (fx+ j 2)) spr)
+             (fx= (xwf-op-at iv (fx+ j 3)) 5)
+             (fx= (xwf-op-at iv ej) 36) (fx= (xwf-a-at iv ej) sp)
+             (xwf-epilogue-p iv ej fr)
+             (fx= (xwf-op-at iv (fx+ ej 1)) 11)
+             (xwf-br-trap-after-p iv (fx+ ej 2) m))
+      ej -1)))
+
+;; Verify every `global.set spr` index in `ss` is authorized in `ok-spr`; returns `t` when unauthorized writes exist
+;; under `--allow-static-mut` (rejected later if the module uses `sp-unwind`), and fails immediately when `(not smut)`.
+(def- xwf-br-check-spr-sets ((ss list) (ok-spr any) (smut bool) (fnm str)) -> bool
+  (cond
+    ((null ss) nil)
+    ((has ok-spr (car ss)) (xwf-br-check-spr-sets (cdr ss) ok-spr smut fnm))
+    (smut t)
+    (t (xwf-die (cat "arbitrary __xa_sp_root mutation in " fnm " (requires verified sp-unwind shape or --allow-static-mut)")))))
+
+;; Validate all 0-frame `sp-unwind` trap sites in `gs`, returning `(cons ok-spr unw-epi)`.
+(def- xwf-br-zero-unwinds ((iv vec) (gs list) (m any) (fnm str) (ok-spr any) (unw-epi any)) -> (pair any any)
+  (cond
+    ((null gs) (cons ok-spr unw-epi))
+    ((xwf-br-zero-unwind-p iv (car gs) m)
+     (xwf-br-zero-unwinds iv (cdr gs) m fnm (put ok-spr (fx+ (car gs) 2) t) (put unw-epi (fx+ (car gs) 3) t)))
+    (t (xwf-die (cat "arbitrary env.__stack_pointer mutation in " fnm " (global.set without a verified prologue or sp-unwind trap)")))))
+
+;; True when any reachable trap (`unreachable` or trap-import call) in `iv` is NOT preceded by an `unw-epi` entry.
+(def- xwf-br-traps-unw-gap-p ((iv vec) (sc any) (unw-epi any) (m any)) -> bool
+  (or (xwf-br-traps-gap-list (get sc "traps") unw-epi)
+      (xwf-br-units-gap-list iv (xwf-live-traps iv 0 (vec-len iv) t nil (map) (get m "trap") nil) unw-epi m)))
+
+(def- xwf-br-traps-gap-list ((traps list) (unw-epi any)) -> bool
+  (cond
+    ((null traps) nil)
+    ((has unw-epi (fx- (car traps) 1)) (xwf-br-traps-gap-list (cdr traps) unw-epi))
+    (t t)))
+
+(def- xwf-br-units-gap-list ((iv vec) (us list) (unw-epi any) (m any)) -> bool
+  (cond
+    ((null us) nil)
+    ((or (has unw-epi (fx- (car us) 1))
+         (and (has unw-epi (fx- (car us) 2)) (xwf-def-trap-call-p iv (fx- (car us) 1) m)))
+     (xwf-br-units-gap-list iv (cdr us) unw-epi m))
+    (t t)))
+
+;; Validate all non-prologue `global.set sp` sites in a committed `sp-unwind` frame:
+;; returns `(vec epi-ret epi-all epi-unw ok-spr econsts)`.
+(def- xwf-br-commit-epis ((iv vec) (gs list) (pg i64) (fr vec) (m any) (fnm str)
+                          (epi-ret any) (epi-all any) (epi-unw any) (ok-spr any) (skip any) (ec list)) -> vec
+  (if (null gs)
+    (vec epi-ret epi-all epi-unw ok-spr ec)
+    (let ((j (car gs)))
+      (cond
+        ((or (fx= j pg) (has skip j))
+         (xwf-br-commit-epis iv (cdr gs) pg fr m fnm epi-ret epi-all epi-unw ok-spr skip ec))
+        ((and (xwf-epilogue-p iv j fr) (xwf-epilogue-ret-exit-p iv j))
+         (xwf-br-commit-epis iv (cdr gs) pg fr m fnm (put epi-ret j t) (put epi-all j t) epi-unw ok-spr skip
+           (if (at fr 6) ec (cons (fx- j 2) ec))))
+        ((and (xwf-epilogue-p iv j fr) (xwf-epilogue-trap-exit-p iv j m))
+         (xwf-br-commit-epis iv (cdr gs) pg fr m fnm epi-ret (put epi-all j t) epi-unw ok-spr skip
+           (if (at fr 6) ec (cons (fx- j 2) ec))))
+        (t
+         (let ((ej (xwf-br-commit-unwind-else iv j fr m)))
+           (if (fx>= ej 0)
+             (xwf-br-commit-epis iv (cdr gs) pg fr m fnm epi-ret (put epi-all (fx+ ej 1) t) (put epi-unw (fx+ ej 1) t)
+               (put ok-spr (fx+ j 2) t) (put skip ej t) (if (at fr 6) ec (cons (fx- ej 2) ec)))
+             (xwf-die (cat "arbitrary env.__stack_pointer mutation in " fnm " (global.set is not a verified frame epilogue or sp-unwind trap)")))))))))
+
+;; Balanced-frame & `sp-unwind` verifier when `--allow-bounded-recursion` is active and `__xa_sp_root` exists (`spr >= 0`).
+;; Returns `(vec frame-bytes kind protected unw-gap unauth-spr)` (`kind`: 0=none, 1=commit, 2=leaf, 3=sp-unwind wrapper).
+(def xwf-br-check-frame-sp ((iv vec) (sc any) (f i64) (np i64) (m any) (pol any) (fnm str) (pr any)) -> vec
+  (let ((gg (get sc "gget")) (gs (get sc "gset")) (ss (get sc "spr-set")) (smut (get pol "smut")))
+    (cond
+      ((and (null gs) (has (get m "exp-fns") f) (xwf-br-sp-wrap-p iv np m))
+       (vec 0 3 pr nil nil))
+      ((null gg)
+       (let* ((zu (xwf-br-zero-unwinds iv gs m fnm (map) (map)))
+              (ua (xwf-br-check-spr-sets ss (car zu) smut fnm)))
+         (vec 0 0 pr (xwf-br-traps-unw-gap-p iv sc (cdr zu) m) ua)))
+      ((pairp (cdr gg))
+       (xwf-die (cat "multiple env.__stack_pointer reads in " fnm " (one verified prologue allowed)")))
+      (t
+       (let* ((k (car gg)) (fr (xwf-match-prologue iv k (get m "sp"))))
+         (cond
+           ((null fr) (xwf-die (cat "unrecognized env.__stack_pointer access in " fnm " (not a verified frame prologue)")))
+           ((not (xwf-straight-prefix-p iv 0 k)) (xwf-die (cat "stack-pointer prologue of " fnm " is not in its entry straight-line region")))
+           ((fx= (at fr 0) 2)
+            (let* ((zu (xwf-br-zero-unwinds iv gs m fnm (map) (map)))
+                   (ua (xwf-br-check-spr-sets ss (car zu) smut fnm)))
+              (if (or (get sc "live-call") (get sc "opaque"))
+                (xwf-die (cat "uncommitted leaf frame in " fnm " is live across calls (callees would overwrite it)"))
+                (progn (xwf-check-frame-shape fr fnm)
+                       (vec (xwf-frame-bytes fr) 2 (xwf-protect iv (at fr 7) pr) (xwf-br-traps-unw-gap-p iv sc (cdr zu) m) ua)))))
+           (t
+            (let* ((_sh (xwf-check-frame-shape fr fnm))
+                   (pg (fx+ k (fx- (at fr 5) 1))) (lw (get sc "lw")) (n (vec-len iv)) (fin (fx- n 2))
+                   (er (xwf-br-commit-epis iv (reverse gs) pg fr m fnm (map) (map) (map) (map) (map) nil))
+                   (epi-ret (at er 0)) (epi-all (at er 1)) (epi-unw (at er 2)) (ok-spr (at er 3)) (ec (at er 4))
+                   (ua (xwf-br-check-spr-sets ss ok-spr smut fnm))
+                   (fo (xwf-op-at iv fin)))
+              (cond
+                ((not (and (fx= (xwf-op-at iv pg) 36) (fx= (xwf-a-at iv pg) (get m "sp"))))
+                 (xwf-die (cat "stack-pointer prologue of " fnm " does not commit env.__stack_pointer")))
+                ((not (fx= (xwf-cnt lw (at fr 3)) 1)) (xwf-die (cat "stack frame local in " fnm " is rewritten after the prologue")))
+                ((and (at fr 6) (or (fx= (at fr 3) (at fr 4)) (not (fx= (xwf-cnt lw (at fr 4)) 1))))
+                 (xwf-die (cat "saved stack pointer local in " fnm " is rewritten after the prologue")))
+                ((get sc "rcall") (xwf-die (cat "tail call inside the committed stack frame of " fnm " is forbidden")))
+                ((get sc "fnbr") (xwf-die (cat "branch to the function label of " fnm " bypasses the env.__stack_pointer epilogue")))
+                ((not (or (fx= fo 0) (fx= fo 15) (xwf-restored-before-p iv (fx+ fin 1) epi-ret)))
+                 (xwf-die (cat fnm " can fall off its end without restoring env.__stack_pointer")))
+                (t
+                 (xwf-check-rets iv (get sc "rets") epi-ret fnm)
+                 (xwf-check-traps (get sc "traps") epi-all fnm)
+                 (xwf-check-units iv (xwf-live-traps iv 0 n t nil (map) (get m "trap") nil) epi-all m fnm)
+                 (vec (xwf-frame-bytes fr) 1 (xwf-protect iv ec (xwf-protect iv (at fr 7) pr))
+                      (xwf-br-traps-unw-gap-p iv sc epi-unw m) ua)))))))))))
+
+;;; ============================================================================
+;;; Section 2: Strictly O(V + E + N) Structured Symbolic Bounded-Recursion Verifier
+;;; ============================================================================
+
+;; True when symbolic value `v` is exact integer constant `k`.
+(def- xwf-br-k-eq (v (k i64)) -> bool
+  (and (pairp v) (eq (car v) 'k) (fx= (cdr v) k)))
+
+;; True when symbolic value `v` is depth-symbolic (`'depth`, `'depth+1`, or `(list 'cmp-depth ...)`).
+(def- xwf-br-dsym-p (v) -> bool
+  (or (eq v 'depth) (eq v 'depth+1) (and (pairp v) (eq (car v) 'cmp-depth))))
+
+;; True when symbolic value `v` is a tracked small integer constant (`-1 <= k <= 64`).
+(def- xwf-br-small-k-p (v) -> bool
+  (and (pairp v) (eq (car v) 'k) (fx>= (cdr v) -1) (fx<= (cdr v) 64)))
+
+;; Update bounded local symbolic map `lm` setting `l -> v` (strictly `|lm| <= 64`, max 32 small constants).
+(def- xwf-br-lm-set (lm (l i64) v) -> map
+  (cond
+    ((xwf-br-dsym-p v)
+     (if (or (has lm l) (fx< (map-len lm) 64)) (put lm l v) lm))
+    ((xwf-br-small-k-p v)
+     (cond
+       ((or (has lm l) (fx< (map-len lm) 32)) (put lm l v))
+       ((has lm l) (del lm l))
+       (t lm)))
+    (t (if (has lm l) (del lm l) lm))))
+
+;; Intersect two bounded local symbolic maps in O(min(|m1|, |m2|)) = O(1), with pointer-equality fast path.
+(def- xwf-br-lm-join (m1 m2) -> map
+  (cond
+    ((eq m1 m2) m1)
+    ((or (fx= (map-len m1) 0) (fx= (map-len m2) 0)) (map))
+    ((fx<= (map-len m1) (map-len m2))
+     (map-fold (lambda (acc k v) (if (and (has m2 k) (equal (get m2 k) v)) (put acc k v) acc)) (map) m1))
+    (t
+     (map-fold (lambda (acc k v) (if (and (has m1 k) (equal (get m1 k) v)) (put acc k v) acc)) (map) m2))))
+
+;; Exact equality on bounded local maps (O(1) because `|m| <= 64`).
+(def- xwf-br-lm-eq-p (m1 m2) -> bool
+  (cond
+    ((eq m1 m2) t)
+    ((not (fx= (map-len m1) (map-len m2))) nil)
+    (t (map-fold (lambda (ok k v) (and ok (has m2 k) (equal (get m2 k) v))) t m1))))
+
+;; Join two optional reachability states `nil | (vec lm g ek pc)`.
+(def- xwf-br-st-join (s1 s2) -> any
+  (cond
+    ((null s1) s2)
+    ((null s2) s1)
+    (t
+     (let* ((g1 (at s1 1)) (g2 (at s2 1))
+            (g (cond ((or (null g1) (null g2)) nil) ((fx> g1 g2) g1) (t g2)))
+            (ek (if (equal (at s1 2) (at s2 2)) (at s1 2) nil))
+            (pc (if (fx= (at s1 3) (at s2 3)) (at s1 3) -1)))
+       (vec (xwf-br-lm-join (at s1 0) (at s2 0)) g ek pc)))))
+
+;; Exact equality on optional reachability states `nil | (vec lm g ek pc)`.
+(def- xwf-br-st-eq-p (s1 s2) -> bool
+  (cond
+    ((and (null s1) (null s2)) t)
+    ((or (null s1) (null s2)) nil)
+    (t (and (equal (at s1 1) (at s2 1)) (equal (at s1 2) (at s2 2))
+            (fx= (at s1 3) (at s2 3)) (xwf-br-lm-eq-p (at s1 0) (at s2 0))))))
+
+;; Tighten depth guard `old` with unsigned upper bound `b >= 1`.
+(def- xwf-br-min-g (old (b i64)) -> any
+  (cond ((fx< b 1) old) ((or (null old) (fx< b old)) b) (t old)))
+
+;; Invert comparison kind for `i32.eqz`.
+(def- xwf-br-inv-kind (kd) -> any
+  (case kd (gt 'le) (le 'gt) (ge 'lt) (lt 'ge) (eq 'ne) (ne 'eq) (else nil)))
+
+;; Evaluate unsigned `i64` comparison `op` on symbolic operands `(a, b)`, returning `(list 'cmp-depth kind k)` or `nil`.
+(def- xwf-br-eval-cmp ((op i64) a b) -> any
+  (let* ((d-l (and (eq a 'depth) (pairp b) (eq (car b) 'k) (fx>= (cdr b) 0) (fx<= (cdr b) 64)))
+         (d-r (and (eq b 'depth) (pairp a) (eq (car a) 'k) (fx>= (cdr a) 0) (fx<= (cdr a) 64)))
+         (k (cond (d-l (cdr b)) (d-r (cdr a)) (t -1))))
+    (cond
+      ((fx< k 0) nil)
+      ((fx= op 81) (list 'cmp-depth 'eq k))
+      ((fx= op 82) (list 'cmp-depth 'ne k))
+      ((fx= op 84) (list 'cmp-depth (if d-l 'lt 'gt) k))
+      ((fx= op 86) (list 'cmp-depth (if d-l 'gt 'lt) k))
+      ((fx= op 88) (list 'cmp-depth (if d-l 'le 'ge) k))
+      ((fx= op 90) (list 'cmp-depth (if d-l 'ge 'le) k))
+      (t nil))))
+
+;; Compute `(list true-g true-ek false-g false-ek)` from boolean symbolic condition `cv`.
+(def- xwf-br-refine (cv g ek) -> list
+  (if (not (and (pairp cv) (eq (car cv) 'cmp-depth)))
+    (list g ek g ek)
+    (let* ((kd (nth 1 cv)) (k (nth 2 cv))
+           (eq-ok (and (fx>= k 0) (fx<= k 63)))
+           (eq-g (if eq-ok (xwf-br-min-g g (if (fx= k 0) 1 k)) g)))
+      (case kd
+        (gt (if (fx= k 0) (list g ek (xwf-br-min-g g 1) 0) (list g ek (xwf-br-min-g g k) ek)))
+        (ge (if (fx= k 1) (list g ek (xwf-br-min-g g 1) 0) (list g ek (xwf-br-min-g g (fx- k 1)) ek)))
+        (le (if (fx= k 0) (list (xwf-br-min-g g 1) 0 g ek) (list (xwf-br-min-g g k) ek g ek)))
+        (lt (if (fx= k 1) (list (xwf-br-min-g g 1) 0 g ek) (list (xwf-br-min-g g (fx- k 1)) ek g ek)))
+        (eq (if eq-ok (list eq-g k g ek) (list g ek g ek)))
+        (ne (if eq-ok (list g ek eq-g k) (list g ek g ek)))
+        (else (list g ek g ek))))))
+
+;; Drop `k` items from top of list `xs`.
+(def- xwf-br-drop ((xs list) (k i64)) -> list
+  (if (or (fx<= k 0) (null xs)) xs (xwf-br-drop (cdr xs) (fx- k 1))))
+
+;; Push `k` `nil` placeholders onto `xs`.
+(def- xwf-br-push-n ((xs list) (k i64)) -> list
+  (if (fx<= k 0) xs (xwf-br-push-n (cons nil xs) (fx- k 1))))
+
+;; Linear O(|iv|) pre-pass over body `iv`: computes `(vec max-depth loop-end-map local-write-pcs-map)`.
+(def- xwf-br-prepass ((iv vec) (i i64) (n i64) (d i64) (md i64) (st list) (le map) (lwr map)) -> vec
+  (if (fx>= i n)
+    (vec md le (map-fold (lambda (acc k vs) (put acc k (apply vec (reverse vs)))) (map) lwr))
+    (let* ((r (at iv i)) (op (at r 0)) (j (fx+ i 1)))
+      (cond
+        ((and (fx>= op 2) (fx<= op 4))
+         (let ((d1 (fx+ d 1)))
+           (xwf-br-prepass iv j n d1 (if (fx> d1 md) d1 md) (cons (cons op i) st) le lwr)))
+        ((and (fx= op 11) (pairp st))
+         (let* ((top (car st))
+                (le1 (if (fx= (car top) 3) (put le (cdr top) i) le)))
+           (xwf-br-prepass iv j n (fx- d 1) md (cdr st) le1 lwr)))
+        ((or (fx= op 33) (fx= op 34))
+         (let* ((l (at r 1))
+                (old (if (has lwr l) (get lwr l) nil)))
+           (xwf-br-prepass iv j n d md st le (put lwr l (cons i old)))))
+        (t (xwf-br-prepass iv j n d md st le lwr))))))
+
+;; Binary search ascending write-PC vector `ws` for the smallest index `lo` with `ws[lo] > lp`.
+(def- xwf-br-bsearch-gt ((ws vec) (lp i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (fx> (at ws mid) lp)
+        (xwf-br-bsearch-gt ws lp lo mid)
+        (xwf-br-bsearch-gt ws lp (fx+ mid 1) hi)))))
+
+;; True when local `l` has any `local.set`/`local.tee` strictly inside `(lp .. ep)`.
+(def- xwf-br-written-in-p ((lwp map) (l i64) (lp i64) (ep i64)) -> bool
+  (if (or (fx< ep 0) (not (has lwp l)))
+    nil
+    (let* ((ws (get lwp l)) (n (vec-len ws)))
+      (cond
+        ((or (fx<= n 0) (fx<= (at ws (fx- n 1)) lp) (fx>= (at ws 0) ep)) nil)
+        ((fx= n 1) t)
+        (t (let ((idx (xwf-br-bsearch-gt ws lp 0 (fx- n 1))))
+             (fx< (at ws idx) ep)))))))
+
+;; Filter `lm` on `loop` entry at `lp` (ending at `ep`): keep all locals NOT written inside `(lp .. ep)`.
+(def- xwf-br-loop-lm (lm (lwp map) (lp i64) (ep i64)) -> map
+  (map-fold (lambda (acc k v) (if (xwf-br-written-in-p lwp k lp ep) acc (put acc k v))) (map) lm))
+
+;; Match consecutive `block (void)` (`op=2, bt=64`) headers starting at `k`, returning the count.
+(def- xwf-br-count-vblocks ((iv vec) (k i64) (n i64) (c i64)) -> i64
+  (if (and (fx< k n) (fx= (xwf-op-at iv k) 2) (fx= (xwf-a-at iv k) 64))
+    (xwf-br-count-vblocks iv (fx+ k 1) n (fx+ c 1))
+    c))
+
+;; True when `ls` (forward order) is `(0 1 ... nb-1 def)` with `0 <= def < nb`.
+(def- xwf-br-disp-tbl-ok-p ((ls list) (k i64) (nb i64)) -> i64
+  (cond
+    ((null ls) -1)
+    ((fx= k nb) (if (and (null (cdr ls)) (fx>= (car ls) 0) (fx< (car ls) nb)) (car ls) -1))
+    ((fx= (car ls) k) (xwf-br-disp-tbl-ok-p (cdr ls) (fx+ k 1) nb))
+    (t -1)))
+
+;; Populate `disp-in`, `wl`, and `in-wl` for all slots `k..nb-1` with state `st` (O(nb)).
+(def- xwf-br-disp-fill-all ((k i64) (nb i64) st (dm map) (wl list) (in-wl map)) -> vec
+  (if (fx>= k nb)
+    (vec dm (reverse wl) in-wl)
+    (xwf-br-disp-fill-all (fx+ k 1) nb st (put dm k st) (cons k wl) (put in-wl k t))))
+
+;; Single O(|loop|) pre-scan indexing `[start[s], end[s]]` for each dispatcher slot `0..nb-1` plus `loop-end`.
+;; Returns `(vec starts-vec ends-vec loop-end)` or `nil` if malformed.
+(def- xwf-br-disp-index ((iv vec) (p i64) (n i64) (nb i64) (cur-slot i64) (in-d i64) (st-rev list) (en-rev list)) -> any
+  (if (fx>= p n)
+    nil
+    (let ((op (xwf-op-at iv p)) (p1 (fx+ p 1)))
+      (cond
+        ((and (fx>= op 2) (fx<= op 4))
+         (xwf-br-disp-index iv p1 n nb cur-slot (fx+ in-d 1) st-rev en-rev))
+        ((fx= op 11)
+         (cond
+           ((fx> in-d 0)
+            (xwf-br-disp-index iv p1 n nb cur-slot (fx- in-d 1) st-rev en-rev))
+           ((fx= cur-slot nb)
+            (vec (apply vec (reverse st-rev)) (apply vec (reverse (cons p en-rev))) p))
+           (t
+            (let ((en1 (if (fx> cur-slot 0) (cons p en-rev) en-rev)))
+              (xwf-br-disp-index iv p1 n nb (fx+ cur-slot 1) 0 (cons p1 st-rev) en1)))))
+        (t (xwf-br-disp-index iv p1 n nb cur-slot in-d st-rev en-rev))))))
+
+;; Detect compiler `br_table` dispatcher loop at `op == 3` (`loop` PC `i`, control index `cd`):
+;; `loop; nb x block(void); local.get pc; br_table 0..nb-1 def`.
+;; Returns initial dispatcher state vector (19 fields) or `nil`.
+;; Fields: 0:d-cd 1:s 2:end-pc 3:pc-loc 4:nb 5:def 6:dm 7:wl 8:in-wl 9:unk-in 10:unk-dirty
+;;         11:loop-exit 12:cd-s 13:fb 14:starts 15:ends 16:loop-end 17:steps 18:stk0
+(def- xwf-br-match-disp ((iv vec) (i i64) (cd i64) (fb i64) (stk0 list) init-st) -> any
+  (let* ((n (vec-len iv))
+         (nb (xwf-br-count-vblocks iv (fx+ i 1) n 0))
+         (gk (fx+ i (fx+ 1 nb)))
+         (bk (fx+ gk 1)))
+    (if (not (and (fx>= nb 2) (fx< bk n) (fx= (xwf-op-at iv gk) 32) (fx= (xwf-op-at iv bk) 14)))
+      nil
+      (let* ((pc-loc (xwf-a-at iv gk))
+             (def (xwf-br-disp-tbl-ok-p (reverse (at (at iv bk) 3)) 0 nb))
+             (ix (if (fx< def 0) nil (xwf-br-disp-index iv (fx+ bk 1) n nb 0 0 nil nil))))
+        (if (null ix)
+          nil
+          (let* ((has-init (and (fx>= i 2) (fx= (xwf-op-at iv (fx- i 2)) 65)
+                                (fx= (xwf-op-at iv (fx- i 1)) 33) (fx= (xwf-a-at iv (fx- i 1)) pc-loc)))
+                 (ic (if has-init (xwf-a-at iv (fx- i 2)) -1))
+                 (s0 (if (and (fx>= ic 0) (fx< ic nb)) ic def))
+                 (init (if has-init
+                         (vec (put (map) s0 init-st) (list s0) (put (map) s0 t))
+                         (xwf-br-disp-fill-all 0 nb init-st (map) nil (map)))))
+            (vec cd 0 -1 pc-loc nb def (at init 0) (at init 1) (at init 2) nil nil nil
+                 cd fb (at ix 0) (at ix 1) (at ix 2) 0 stk0)))))))
+
+;; Update `disp` for target slot `k`, enqueueing `k` onto the worklist if `dm[k]` grew.
+(def- xwf-br-disp-merge-slot ((disp vec) (k i64) bst) -> vec
+  (let* ((dm (at disp 6))
+         (old (if (has dm k) (get dm k) nil))
+         (nst (xwf-br-st-join old bst)))
+    (if (xwf-br-st-eq-p old nst)
+      disp
+      (let* ((in-wl (at disp 8))
+             (wl1 (if (has in-wl k) (at disp 7) (cons k (at disp 7))))
+             (in1 (if (has in-wl k) in-wl (put in-wl k t))))
+        (vec (at disp 0) (at disp 1) (at disp 2) (at disp 3) (at disp 4) (at disp 5)
+             (put dm k nst) wl1 in1 (at disp 9) (at disp 10) (at disp 11)
+             (at disp 12) (at disp 13) (at disp 14) (at disp 15) (at disp 16) (at disp 17) (at disp 18))))))
+
+;; Flush accumulated unknown-PC state `unk-in` across slots `k..nb-1`, enqueueing only changed slots (O(nb)).
+(def- xwf-br-disp-flush-unk ((disp vec) (k i64) (nb i64) bst) -> vec
+  (if (fx>= k nb) disp (xwf-br-disp-flush-unk (xwf-br-disp-merge-slot disp k bst) (fx+ k 1) nb bst)))
+
+;; Merge a back-edge targeting the dispatcher `loop` at `cur-pc` (O(1) for both known and unknown `cur-pc`).
+(def- xwf-br-disp-merge-loop ((disp vec) (cur-pc i64) bst) -> vec
+  (let ((nb (at disp 4)) (def (at disp 5)))
+    (if (fx< cur-pc 0)
+      (let* ((old (at disp 9))
+             (nst (xwf-br-st-join old bst)))
+        (if (xwf-br-st-eq-p old nst)
+          disp
+          (vec (at disp 0) (at disp 1) (at disp 2) (at disp 3) nb def
+               (at disp 6) (at disp 7) (at disp 8) nst t (at disp 11)
+               (at disp 12) (at disp 13) (at disp 14) (at disp 15) (at disp 16) (at disp 17) (at disp 18))))
+      (xwf-br-disp-merge-slot disp (if (fx< cur-pc nb) cur-pc def) bst))))
+
+;; Record fall-through from the final dispatcher slot `nb - 1` into `loop-exit`.
+(def- xwf-br-disp-merge-exit ((disp vec) bst) -> vec
+  (vec (at disp 0) (at disp 1) (at disp 2) (at disp 3) (at disp 4) (at disp 5)
+       (at disp 6) (at disp 7) (at disp 8) (at disp 9) (at disp 10)
+       (xwf-br-st-join (at disp 11) bst)
+       (at disp 12) (at disp 13) (at disp 14) (at disp 15) (at disp 16) (at disp 17) (at disp 18)))
+
+;; Advance worklist after finishing a slot (or entering dispatcher): pops next dirty slot (flushing `unk-dirty` when
+;; `wl` drains), returning `(cons s disp')` with `s >= 0` for next slot or `s = -1` when converged.
+(def- xwf-br-disp-next ((disp vec) (fnm str)) -> (pair i64 vec)
+  (let ((wl (at disp 7)))
+    (cond
+      ((pairp wl)
+       (let* ((nb (at disp 4)) (max-s (fx+ (fx* 16 nb) 64)) (steps (at disp 17)))
+         (if (fx>= steps max-s)
+           (xwf-die (cat fnm ": br_table dispatcher did not converge within " (str max-s) " slot visits"))
+           (let* ((s (car wl))
+                  (cd-s (fx+ (at disp 0) (fx- nb s)))
+                  (end-pc (at (at disp 15) s))
+                  (disp1 (vec (at disp 0) s end-pc (at disp 3) nb (at disp 5)
+                              (at disp 6) (cdr wl) (del (at disp 8) s) (at disp 9) (at disp 10) (at disp 11)
+                              cd-s (at disp 13) (at disp 14) (at disp 15) (at disp 16) (fx+ steps 1) (at disp 18))))
+             (cons s disp1)))))
+      ((at disp 10)
+       (let* ((disp0 (vec (at disp 0) (at disp 1) (at disp 2) (at disp 3) (at disp 4) (at disp 5)
+                          (at disp 6) nil (at disp 8) (at disp 9) nil (at disp 11)
+                          (at disp 12) (at disp 13) (at disp 14) (at disp 15) (at disp 16) (at disp 17) (at disp 18)))
+              (disp1 (xwf-br-disp-flush-unk disp0 0 (at disp 4) (at disp 9))))
+         (xwf-br-disp-next disp1 fnm)))
+      (t (cons -1 disp)))))
+
+;; O(1) in-place merge of branch state `bst` into `!vec` `ctl` at relative label `lbl` (top = `cd - 1`),
+;; skipping dispatcher-owned slots (`d-cd <= ti < cd-s`) which are handled by `xwf-br-merge-disp`.
+(def- xwf-br-merge-ctl ((ctl !vec) (cd i64) (lbl i64) bst disp) -> !vec
+  (let ((ti (fx- (fx- cd 1) lbl)))
+    (cond
+      ((fx< ti 0) ctl)
+      ((and (vecp disp) (fx>= ti (at disp 0)) (fx< ti (at disp 12))) ctl)
+      (t
+       (let ((fr (at ctl ti)))
+         (if (fx= (at fr 0) 3)
+           ctl
+           (let ((fr2 (vec (at fr 0) (at fr 1) (at fr 2) (at fr 3) (at fr 4) (at fr 5) (at fr 6) (at fr 7)
+                           (at fr 8) (at fr 9) (at fr 10) (at fr 11) (xwf-br-st-join (at fr 12) bst) (at fr 13) (at fr 14))))
+             (vec-set ctl ti fr2))))))))
+
+;; O(1) update of `br_table` dispatcher `disp` when a branch targets the dispatcher `loop` or enclosing slot `B_t`.
+(def- xwf-br-merge-disp ((cd i64) (lbl i64) bst disp (cur-pc i64)) -> any
+  (if (not (vecp disp))
+    disp
+    (let ((ti (fx- (fx- cd 1) lbl)))
+      (cond
+        ((fx= ti (at disp 0)) (xwf-br-disp-merge-loop disp cur-pc bst))
+        ((and (fx> ti (at disp 0)) (fx< ti (at disp 12)))
+         (xwf-br-disp-merge-slot disp (fx- (fx+ (at disp 0) (at disp 4)) ti) bst))
+        (t disp)))))
+
+;; Merge `bst` across every label in a `br_table` list `ls` into `ctl` in O(|ls|).
+(def- xwf-br-merge-labels ((ctl !vec) (cd i64) (ls list) bst disp) -> !vec
+  (if (null ls) ctl (xwf-br-merge-labels (xwf-br-merge-ctl ctl cd (car ls) bst disp) cd (cdr ls) bst disp)))
+
+;; Update `disp` across every label in a `br_table` list `ls` in O(|ls|).
+(def- xwf-br-merge-disp-labels ((cd i64) (ls list) bst disp (cur-pc i64)) -> any
+  (if (null ls) disp (xwf-br-merge-disp-labels cd (cdr ls) bst (xwf-br-merge-disp cd (car ls) bst disp cur-pc) cur-pc)))
+
+;; Check a direct `call` / `return_call` to function index `f` against `cyc-ns` (`{node -> sid}`).
+;; Returns `(cons max-n-m' entry-m')`.
+(def- xwf-br-check-call ((f i64) dval g ek (my-sid i64) cyc-ns max-n-m entry-m (m any) (fnm str)) -> (pair map map)
+  (let* ((nfi (xwf-mget m "nfimp"))
+         (node (fx- f nfi)))
+    (if (or (fx< node 0) (not (has cyc-ns node)))
+      (cons max-n-m entry-m)
+      (let* ((tsid (get cyc-ns node))
+             (same-scc (and (fx>= my-sid 0) (fx= tsid my-sid)))
+             (tnm (xwf-fname m f))
+             (d-ok (or (eq dval 'depth+1)
+                       (and (fixnump ek) (fx>= ek 0) (fx<= ek 63) (xwf-br-k-eq dval (fx+ ek 1))))))
+        (cond
+          ((and same-scc (or (null g) (fx< g 1) (fx> g 64)))
+           (xwf-die (cat fnm ": recursive call to " tnm " not dominated by verified unsigned depth guard (1 <= N <= 64)")))
+          ((and same-scc (not d-ok))
+           (xwf-die (cat fnm ": recursive call to " tnm " does not pass exact depth + 1")))
+          ((and (not same-scc) (not (xwf-br-k-eq dval 0)))
+           (xwf-die (cat fnm ": external entry to " tnm " does not pass literal 0 depth")))
+          ((and (not same-scc) (has entry-m tsid) (not (fx= (get entry-m tsid) node)))
+           (xwf-die (cat fnm ": bounded-recursion SCC has multiple external entry points ("
+                         (xwf-fname m (fx+ (get entry-m tsid) nfi)) " and " tnm ")")))
+          (same-scc
+           (let ((old (if (has max-n-m tsid) (get max-n-m tsid) 0)))
+             (cons (if (fx> g old) (put max-n-m tsid g) max-n-m) entry-m)))
+          (t (cons max-n-m (put entry-m tsid node))))))))
+
+;; Evaluate symbolic `i64.add` (124) / `i64.sub` (125) on top two stack operands.
+(def- xwf-br-eval-arith ((op i64) (stk list)) -> any
+  (let ((b (if (pairp stk) (car stk) nil))
+        (a (if (and (pairp stk) (pairp (cdr stk))) (car (cdr stk)) nil)))
+    (cond
+      ((and (fx= op 124) (or (and (eq a 'depth) (xwf-br-k-eq b 1)) (and (eq b 'depth) (xwf-br-k-eq a 1)))) 'depth+1)
+      ((and (fx= op 124) (or (and (eq a 'depth) (xwf-br-k-eq b 0)) (and (eq b 'depth) (xwf-br-k-eq a 0)))) 'depth)
+      ((and (fx= op 125) (eq a 'depth) (xwf-br-k-eq b -1)) 'depth+1)
+      ((and (fx= op 125) (eq a 'depth) (xwf-br-k-eq b 0)) 'depth)
+      (t nil))))
+
+;; Compute merged exit state `est` at `end` of structured frame `fr` (`fall`: fall-through state or nil).
+(def- xwf-br-end-st ((fr vec) fall) -> any
+  (let* ((fop (at fr 0))
+         (end0 (cond
+                 ((and (fx= fop 4) (at fr 11)) (xwf-br-st-join (at fr 13) fall))
+                 ((fx= fop 4) (xwf-br-st-join fall (if (at fr 4) (vec (at fr 7) (at fr 8) (at fr 9) (at fr 10)) nil)))
+                 (t fall))))
+    (xwf-br-st-join end0 (at fr 12))))
+
+;; Strictly linear O(|iv|) structured symbolic bounded-recursion verifier for one function body `iv`
+;; (with O(1) `!vec` control stack, O(1)-bounded `lm`, exact loop-range write invalidation, `loop (param ...)`
+;; stack invalidation, and strictly linear O(N) worklist over indexed `br_table` dispatcher slots).
+(def- xwf-br-body-loop ((iv vec) (i i64) (stk list) (h i64) (lm map) g ek (cur-pc i64) (live bool)
+                        (ctl !vec) (cd i64) disp (le map) (lwp map) (my-sid i64) cyc-ns
+                        max-n-m entry-m (m any) (fnm str)) -> (pair map map)
+  (let* ((r (at iv i)) (op (at r 0)) (j (fx+ i 1))
+         (base (cond
+                 ((and (vecp disp) (fx= cd (at disp 12))) (at disp 13))
+                 ((fx> cd 0) (at (at ctl (fx- cd 1)) 1))
+                 (t 0))))
+    (cond
+      ((and (vecp disp) (fx= op 11) (fx= i (at disp 2)))
+       (let* ((s (at disp 1)) (nb (at disp 4))
+              (disp1 (cond
+                       ((not live) disp)
+                       ((fx< (fx+ s 1) nb) (xwf-br-disp-merge-slot disp (fx+ s 1) (vec lm g ek cur-pc)))
+                       (t (xwf-br-disp-merge-exit disp (vec lm g ek cur-pc)))))
+              (nx (xwf-br-disp-next disp1 fnm)) (ns (car nx)) (d2 (cdr nx)))
+         (if (fx>= ns 0)
+           (let ((st (get (at d2 6) ns)))
+             (xwf-br-body-loop iv (at (at d2 14) ns) (at d2 18) (at d2 13) (at st 0) (at st 1) (at st 2) (at st 3) t
+               ctl (at d2 12) d2 le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+           (let ((est (at d2 11)) (lp-nx (fx+ (at d2 16) 1)))
+             (if (null est)
+               (xwf-br-body-loop iv lp-nx (at d2 18) (at d2 13) (map) nil nil -1 nil ctl (at d2 0) nil le lwp my-sid cyc-ns max-n-m entry-m m fnm)
+               (xwf-br-body-loop iv lp-nx (at d2 18) (at d2 13) (at est 0) (at est 1) (at est 2) (at est 3) t ctl (at d2 0) nil le lwp my-sid cyc-ns max-n-m entry-m m fnm))))))
+      ((and (fx= op 11) (fx= cd 0)) (cons max-n-m entry-m))
+      ((fx= op 11)
+       (let* ((ci (fx- cd 1)) (fr (at ctl ci)) (fb (at fr 1)) (nr (at fr 3))
+              (est (xwf-br-end-st fr (if live (vec lm g ek cur-pc) nil)))
+              (stk1 (xwf-br-push-n (xwf-br-drop (at fr 14) (at fr 2)) nr))
+              (h1 (fx+ fb nr)))
+         (if (null est)
+           (xwf-br-body-loop iv j stk1 h1 (map) nil nil -1 nil ctl ci disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)
+           (xwf-br-body-loop iv j stk1 h1 (at est 0) (at est 1) (at est 2) (at est 3) t ctl ci disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))))
+      ((fx= op 5)
+       (let* ((ci (fx- cd 1)) (fr (at ctl ci)) (fb (at fr 1)) (np (at fr 2))
+              (tst (if live (vec lm g ek cur-pc) nil))
+              (fr2 (vec 4 fb np (at fr 3) (at fr 4) (at fr 5) (at fr 6) (at fr 7)
+                        (at fr 8) (at fr 9) (at fr 10) t (at fr 12) tst (at fr 14))))
+         (xwf-br-body-loop iv j (at fr 14) (fx+ fb np) (at fr 7) (at fr 8) (at fr 9) (at fr 10) (at fr 4)
+           (vec-set ctl ci fr2) cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((and (fx>= op 2) (fx<= op 4))
+       (let* ((be (xwf-bt-effect (at r 1) m)) (np (car be)) (nr (cdr be))
+              (cv (if (and (fx= op 4) (pairp stk)) (car stk) nil))
+              (stk1 (if (fx= op 4) (xwf-br-drop stk 1) stk))
+              (stk2 (if (and (fx= op 3) (fx> np 0)) (xwf-br-push-n (xwf-br-drop stk1 np) np) stk1))
+              (h1 (if (fx= op 4) (xwf-max base (fx- h 1)) h))
+              (fb (xwf-max base (fx- h1 np)))
+              (rf (if (fx= op 4) (xwf-br-refine cv g ek) (list g ek g ek)))
+              (ep (if (and (fx= op 3) (has le i)) (get le i) -1))
+              (lm1 (if (fx= op 3) (xwf-br-loop-lm lm lwp i ep) lm))
+              (mdisp (if (and (fx= op 3) (fx= np 0) (fx= nr 0) live (null disp))
+                       (xwf-br-match-disp iv i cd fb stk2 (vec lm1 (nth 0 rf) (nth 1 rf) -1))
+                       nil)))
+         (if (vecp mdisp)
+           (let* ((nx (xwf-br-disp-next mdisp fnm)) (ns (car nx)) (d2 (cdr nx)) (st (get (at d2 6) ns)))
+             (xwf-br-body-loop iv (at (at d2 14) ns) stk2 fb (at st 0) (at st 1) (at st 2) (at st 3) t
+               ctl (at d2 12) d2 le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+           (let* ((pc-in (if (and (fx= op 3) (vecp disp) (xwf-br-written-in-p lwp (at disp 3) i ep)) -1 cur-pc))
+                  (fr (vec op fb np nr live lm1 pc-in lm1 (nth 2 rf) (nth 3 rf) pc-in nil nil nil stk2)))
+             (xwf-br-body-loop iv j stk2 h1 lm1 (nth 0 rf) (nth 1 rf) pc-in
+               live (vec-set ctl cd fr) (fx+ cd 1) disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))))
+      ((fx= op 12)
+       (let* ((bst (if live (vec lm g ek cur-pc) nil))
+              (disp1 (if live (xwf-br-merge-disp cd (at r 1) bst disp cur-pc) disp)))
+         (xwf-br-body-loop iv j (xwf-br-drop stk (fx- h base)) base (map) nil nil -1 nil
+           (if live (xwf-br-merge-ctl ctl cd (at r 1) bst disp) ctl) cd disp1 le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((fx= op 13)
+       (let* ((cv (if (pairp stk) (car stk) nil))
+              (stk1 (xwf-br-drop stk 1)) (h1 (xwf-max base (fx- h 1)))
+              (rf (xwf-br-refine cv g ek))
+              (bst (if live (vec lm (nth 0 rf) (nth 1 rf) cur-pc) nil))
+              (disp1 (if live (xwf-br-merge-disp cd (at r 1) bst disp cur-pc) disp)))
+         (xwf-br-body-loop iv j stk1 h1 lm (nth 2 rf) (nth 3 rf) cur-pc live
+           (if live (xwf-br-merge-ctl ctl cd (at r 1) bst disp) ctl) cd disp1 le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((fx= op 14)
+       (let* ((bst (if live (vec lm g ek cur-pc) nil))
+              (disp1 (if live (xwf-br-merge-disp-labels cd (at r 3) bst disp cur-pc) disp)))
+         (xwf-br-body-loop iv j (xwf-br-drop stk (fx- h base)) base (map) nil nil -1 nil
+           (if live (xwf-br-merge-labels ctl cd (at r 3) bst disp) ctl) cd disp1 le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((or (fx= op 16) (fx= op 18))
+       (let* ((f (at r 1))
+              (ty (at (get m "types") (at (get m "ftv") f)))
+              (np (at ty 2)) (nr (at ty 3))
+              (dval (if (and (fx> np 0) (pairp stk)) (car stk) nil))
+              (cr (if live (xwf-br-check-call f dval g ek my-sid cyc-ns max-n-m entry-m m fnm) (cons max-n-m entry-m)))
+              (dead (or (fx= op 18) (fx= f (get m "trap"))))
+              (stk1 (if dead (xwf-br-drop stk (fx- h base)) (xwf-br-push-n (xwf-br-drop stk np) nr)))
+              (h1 (if dead base (fx+ (xwf-max base (fx- h np)) nr))))
+         (xwf-br-body-loop iv j stk1 h1 (if dead (map) lm) (if dead nil g) (if dead nil ek) (if dead -1 cur-pc) (and live (not dead))
+           ctl cd disp le lwp my-sid cyc-ns (car cr) (cdr cr) m fnm)))
+      ((or (fx= op 0) (fx= op 15) (fx= op 19))
+       (xwf-br-body-loop iv j (xwf-br-drop stk (fx- h base)) base (map) nil nil -1 nil ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+      ((fx= op 32)
+       (xwf-br-body-loop iv j (cons (get-or lm (at r 1) nil) stk) (fx+ h 1) lm g ek cur-pc live ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+      ((or (fx= op 33) (fx= op 34))
+       (let* ((l (at r 1)) (v (if (pairp stk) (car stk) nil))
+              (stk1 (if (fx= op 33) (xwf-br-drop stk 1) stk))
+              (h1 (if (fx= op 33) (xwf-max base (fx- h 1)) h))
+              (pc1 (if (and (vecp disp) (fx= l (at disp 3))) (if (and (pairp v) (eq (car v) 'k32)) (cdr v) -1) cur-pc)))
+         (xwf-br-body-loop iv j stk1 h1 (xwf-br-lm-set lm l v) g ek pc1 live ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((fx= op 65)
+       (xwf-br-body-loop iv j (cons (if (vecp disp) (cons 'k32 (at r 1)) nil) stk) (fx+ h 1) lm g ek cur-pc live
+         ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+      ((fx= op 66)
+       (let ((v (if (and (fx= (at r 2) 1) (fx>= (at r 1) -1) (fx<= (at r 1) 64)) (cons 'k (at r 1)) nil)))
+         (xwf-br-body-loop iv j (cons v stk) (fx+ h 1) lm g ek cur-pc live ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((or (fx= op 124) (fx= op 125))
+       (xwf-br-body-loop iv j (cons (xwf-br-eval-arith op stk) (xwf-br-drop stk 2)) (fx+ (xwf-max base (fx- h 2)) 1)
+         lm g ek cur-pc live ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))
+      ((fx= op 80)
+       (let ((v (if (and (pairp stk) (eq (car stk) 'depth)) (list 'cmp-depth 'eq 0) nil)))
+         (xwf-br-body-loop iv j (cons v (xwf-br-drop stk 1)) (fx+ (xwf-max base (fx- h 1)) 1) lm g ek cur-pc live
+           ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((fx= op 69)
+       (let* ((a (if (pairp stk) (car stk) nil))
+              (v (if (and (pairp a) (eq (car a) 'cmp-depth)) (list 'cmp-depth (xwf-br-inv-kind (nth 1 a)) (nth 2 a)) nil)))
+         (xwf-br-body-loop iv j (cons v (xwf-br-drop stk 1)) (fx+ (xwf-max base (fx- h 1)) 1) lm g ek cur-pc live
+           ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      ((or (fx= op 81) (fx= op 82) (fx= op 84) (fx= op 86) (fx= op 88) (fx= op 90))
+       (let* ((b (if (pairp stk) (car stk) nil))
+              (a (if (and (pairp stk) (pairp (cdr stk))) (car (cdr stk)) nil)))
+         (xwf-br-body-loop iv j (cons (xwf-br-eval-cmp op a b) (xwf-br-drop stk 2)) (fx+ (xwf-max base (fx- h 2)) 1)
+           lm g ek cur-pc live ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)))
+      (t
+       (let* ((ef (xwf-effect r m)) (k (car ef)))
+         (if (fx< k 0)
+           (xwf-br-body-loop iv j (xwf-br-drop stk (fx- h base)) base (map) nil nil -1 nil ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm)
+           (let ((nh (xwf-max base (fx- h k))))
+             (xwf-br-body-loop iv j (xwf-br-push-n (xwf-br-drop stk k) (cdr ef)) (fx+ nh (cdr ef)) lm g ek cur-pc live
+               ctl cd disp le lwp my-sid cyc-ns max-n-m entry-m m fnm))))))))
+
+;;; ============================================================================
+;;; Section 3: Wrapper Exclusivity, Ancestor-Committed Trap Unwind & SCC Audits
+;;; ============================================================================
+
+;; Collect `(vec wraps com-nodes unauth-spr-fn gap-map trap-map)` across audited bodies in O(V).
+(def- xwf-br-scan-aud ((aud list) (wraps map) (coms list) (ua-fn any) (gaps map) (traps map) (m any)) -> vec
+  (if (null aud)
+    (vec wraps coms ua-fn gaps traps)
+    (let* ((a (car aud)) (u (at a 0)) (k (at a 4))
+           (wraps1 (if (fx= k 3) (put wraps u t) wraps))
+           (coms1 (if (fx= k 1) (cons u coms) coms))
+           (ua1 (if (and (null ua-fn) (at a 11)) (xwf-fname m (fx+ u (xwf-mget m "nfimp"))) ua-fn))
+           (gaps1 (if (at a 10) (put gaps u t) gaps))
+           (traps1 (if (at a 12) (put traps u t) traps)))
+      (xwf-br-scan-aud (cdr aud) wraps1 coms1 ua1 gaps1 traps1 m))))
+
+;; Enforce `sp-unwind` wrapper exclusivity: never in `addr-fns` (table/elem/reloc), never directly called, never `ref.func`'d.
+(def- xwf-br-check-wraps ((aud list) (wraps map) (m any)) -> i64
+  (if (fx= (map-len wraps) 0)
+    0
+    (let ((nfi (xwf-mget m "nfimp")) (af (get m "addr-fns")))
+      (map-fold (lambda (_acc u _v)
+                  (if (has af (fx+ u nfi))
+                    (xwf-die (cat (xwf-fname m (fx+ u nfi)) ": sp-unwind wrapper must not appear in a table or ref.func"))
+                    0))
+        0 wraps)
+      (xwf-br-check-wrap-refs aud wraps nfi m))))
+
+(def- xwf-br-check-wrap-refs ((aud list) (wraps map) (nfi i64) (m any)) -> i64
+  (if (null aud)
+    0
+    (let* ((a (car aud)) (u (at a 0)) (fnm (xwf-fname m (fx+ u nfi))))
+      (xwf-br-check-wrap-edges (at a 2) wraps nfi m fnm)
+      (xwf-br-check-wrap-rfns (at a 9) wraps nfi m fnm)
+      (xwf-br-check-wrap-refs (cdr aud) wraps nfi m))))
+
+(def- xwf-br-check-wrap-edges ((es list) (wraps map) (nfi i64) (m any) (fnm str)) -> i64
+  (cond
+    ((null es) 0)
+    ((has wraps (car es))
+     (xwf-die (cat fnm ": internal direct call to sp-unwind wrapper " (xwf-fname m (fx+ (car es) nfi)) " is forbidden")))
+    (t (xwf-br-check-wrap-edges (cdr es) wraps nfi m fnm))))
+
+(def- xwf-br-check-wrap-rfns ((rfns list) (wraps map) (nfi i64) (m any) (fnm str)) -> i64
+  (cond
+    ((null rfns) 0)
+    ((and (fx>= (car rfns) nfi) (has wraps (fx- (car rfns) nfi)))
+     (xwf-die (cat fnm ": ref.func of sp-unwind wrapper " (xwf-fname m (car rfns)) " is forbidden")))
+    (t (xwf-br-check-wrap-rfns (cdr rfns) wraps nfi m fnm))))
+
+;; O(V + E) DFS computing all nodes reachable from worklist `wl` via `adj`.
+(def- xwf-br-reach-dfs ((wl list) (adj vec) (vis map)) -> map
+  (if (null wl)
+    vis
+    (let ((u (car wl)))
+      (if (has vis u)
+        (xwf-br-reach-dfs (cdr wl) adj vis)
+        (xwf-br-reach-dfs (xwf-br-push-edges (at adj u) (cdr wl) vis) adj (put vis u t))))))
+
+(def- xwf-br-push-edges ((es list) (wl list) (vis map)) -> list
+  (cond
+    ((null es) wl)
+    ((has vis (car es)) (xwf-br-push-edges (cdr es) wl vis))
+    (t (xwf-br-push-edges (cdr es) (cons (car es) wl) vis))))
+
+;; Seed DFS worklist with direct callees of all committed-frame nodes `coms` (`w ->+ v` reachability).
+(def- xwf-br-seed-callees ((coms list) (adj vec) (wl list)) -> list
+  (if (null coms) wl (xwf-br-seed-callees (cdr coms) adj (xwf-br-push-edges (at adj (car coms)) wl (map)))))
+
+;; Build reverse adjacency vector `radj` in O(V + E).
+(def- xwf-br-rev-adj ((u i64) (nd i64) (adj vec) (radj !vec)) -> vec
+  (if (fx>= u nd)
+    radj
+    (xwf-br-rev-adj (fx+ u 1) nd adj (xwf-br-rev-edges u (at adj u) radj))))
+
+(def- xwf-br-rev-edges ((u i64) (es list) (radj !vec)) -> !vec
+  (if (null es) radj (xwf-br-rev-edges u (cdr es) (vec-set radj (car es) (cons u (at radj (car es)))))))
+
+;; Enforce whole-entry `sp-unwind` whenever a trapping node may run with an active committed-frame ancestor
+;; (including every committed-frame cyclic SCC member and every callee of a committed frame).
+(def- xwf-br-check-anc-traps ((coms list) (wraps map) (ua-fn any) (gaps map) (traps map) (adj vec) (m any)) -> i64
+  (let* ((nfi (xwf-mget m "nfimp"))
+         (anc-com (xwf-br-reach-dfs (xwf-br-seed-callees coms adj nil) adj (map)))
+         (anc-traps (map-fold (lambda (acc u _v) (if (has traps u) (cons u acc) acc)) nil anc-com)))
+    (map-fold (lambda (_acc u _v)
+                (if (has gaps u)
+                  (xwf-die (cat (xwf-fname m (fx+ u nfi))
+                                ": trap inside cyclic SCC or under committed-frame ancestor must execute whole-entry sp-unwind "
+                                "(frame-local epilogue leaks ancestor shadow stack)"))
+                  0))
+      0 anc-com)
+    (if (and (stringp ua-fn) (or (pairp anc-traps) (fx> (map-len wraps) 0)))
+      (xwf-die (cat "arbitrary __xa_sp_root mutation in " ua-fn " is forbidden when sp-unwind is active"))
+      0)
+    (if (null anc-traps)
+      0
+      (let* ((nd (vec-len adj))
+             (radj (xwf-br-rev-adj 0 nd adj (vec-make nd nil)))
+             (can-reach (xwf-br-reach-dfs anc-traps radj (map)))
+             (exp-fns (get m "exp-fns")))
+        (map-fold (lambda (_acc u _v)
+                    (if (and (has exp-fns (fx+ u nfi)) (not (has wraps u)))
+                      (xwf-die (cat (xwf-fname m (fx+ u nfi))
+                                    ": exported function reaching trapping callee under committed-frame ancestor must be an sp-unwind wrapper"))
+                      0))
+          0 can-reach)))))
+
+;; Validate one cyclic SCC `mem` (id `c`): non-exported, non-escaped, no opaque edges, trailing `i64` depth param.
+;; Populates `cyc-ns` (`{node -> c}`) and `dpar` (`{node -> depth-param-idx}`).
+(def- xwf-br-reg-scc ((mem list) (c i64) (opm any) (m any) (cyc-ns map) (dpar map)) -> (pair map map)
+  (if (null mem)
+    (cons cyc-ns dpar)
+    (let* ((u (car mem))
+           (fidx (fx+ u (xwf-mget m "nfimp")))
+           (fnm (xwf-fname m fidx))
+           (ty (at (get m "types") (at (get m "ftv") fidx)))
+           (ps (at ty 0)) (np (at ty 2))
+           (last-vt (if (fx> np 0) (car (reverse ps)) -1)))
+      (cond
+        ((has (get m "exp-fns") fidx)
+         (xwf-die (cat fnm ": bounded-recursion SCC member must be non-exported / BINDING_LOCAL")))
+        ((has (get m "addr-fns") fidx)
+         (xwf-die (cat fnm ": bounded-recursion SCC member must not appear in a table or ref.func")))
+        ((has opm u)
+         (xwf-die (cat fnm ": indirect or foreign import call is forbidden inside bounded-recursion SCC")))
+        ((or (fx<= np 0) (not (fx= last-vt 126)))
+         (xwf-die (cat fnm ": bounded-recursion SCC member missing trailing i64 depth parameter")))
+        (t (xwf-br-reg-scc (cdr mem) c opm m (put cyc-ns u c) (put dpar u (fx- np 1))))))))
+
+;; Scan all SCCs once in O(V): fail closed on recursion without `--allow-bounded-recursion`, else collect cyclic SCCs.
+(def- xwf-br-collect-sccs ((order list) (c i64) (adj vec) (opm any) (m any) (allow-br bool)
+                           (cyc-ns map) (dpar map) (csids list)) -> (vec any)
+  (if (null order)
+    (vec cyc-ns dpar csids)
+    (let ((mem (car order)))
+      (cond
+        ((not (xwf-scc-rec-p mem adj))
+         (xwf-br-collect-sccs (cdr order) (fx+ c 1) adj opm m allow-br cyc-ns dpar csids))
+        ((not allow-br)
+         (xwf-die (cat "unguarded direct recursion through {" (xwf-scc-names mem m 0 nil)
+                       "} is forbidden (pass --allow-bounded-recursion for certified bounded recursion)")))
+        (t
+         (let ((pr (xwf-br-reg-scc mem c opm m cyc-ns dpar)))
+           (xwf-br-collect-sccs (cdr order) (fx+ c 1) adj opm m allow-br (car pr) (cdr pr) (cons c csids))))))))
+
+;; True when any callee node in `es` belongs to `cyc-ns`.
+(def- xwf-br-calls-cyc-p ((es list) (cyc-ns map)) -> bool
+  (cond ((null es) nil) ((has cyc-ns (car es)) t) (t (xwf-br-calls-cyc-p (cdr es) cyc-ns))))
+
+;; Check no `ref.func` in `rfns` references a cyclic SCC member.
+(def- xwf-br-check-rfns ((rfns list) (cyc-ns map) (nfi i64) (m any) (fnm str)) -> i64
+  (cond
+    ((null rfns) 0)
+    ((and (fx>= (car rfns) nfi) (has cyc-ns (fx- (car rfns) nfi)))
+     (xwf-die (cat fnm ": ref.func of bounded-recursion SCC member " (xwf-fname m (car rfns)) " is forbidden")))
+    (t (xwf-br-check-rfns (cdr rfns) cyc-ns nfi m fnm))))
+
+;; Walk audited bodies once in O(N), running `xwf-br-body-loop` on every cyclic SCC member and every direct caller.
+(def- xwf-br-audit-bodies ((aud list) (cyc-ns map) (dpar map) (max-n-m map) (entry-m map) (m any)) -> map
+  (if (null aud)
+    max-n-m
+    (let* ((a (car aud)) (u (at a 0)) (es (at a 2)) (iv (at a 7)) (rfns (at a 9))
+           (nfi (xwf-mget m "nfimp")) (fnm (xwf-fname m (fx+ u nfi)))
+           (_rf (xwf-br-check-rfns rfns cyc-ns nfi m fnm))
+           (my-sid (if (has cyc-ns u) (get cyc-ns u) -1)))
+      (if (or (fx>= my-sid 0) (xwf-br-calls-cyc-p es cyc-ns))
+        (let* ((lm0 (if (fx>= my-sid 0) (put (map) (get dpar u) 'depth) (map)))
+               (pp (xwf-br-prepass iv 0 (vec-len iv) 0 0 nil (map) (map)))
+               (cr (xwf-br-body-loop iv 0 nil 0 lm0 nil nil -1 t (vec-make (fx+ (at pp 0) 2) nil) 0 nil (at pp 1) (at pp 2)
+                     my-sid cyc-ns max-n-m entry-m m fnm)))
+          (xwf-br-audit-bodies (cdr aud) cyc-ns dpar (car cr) (cdr cr) m))
+        (xwf-br-audit-bodies (cdr aud) cyc-ns dpar max-n-m entry-m m)))))
+
+;; Ensure every cyclic SCC id in `csids` achieved a verified bound `1 <= N <= 64`.
+(def- xwf-br-check-bounds ((csids list) (max-n-m map)) -> map
+  (cond
+    ((null csids) max-n-m)
+    ((let ((n (if (has max-n-m (car csids)) (get max-n-m (car csids)) 0))) (and (fx>= n 1) (fx<= n 64)))
+     (xwf-br-check-bounds (cdr csids) max-n-m))
+    (t (xwf-die "bounded-recursion SCC has no verified recursive edge depth bound (1 <= N <= 64)"))))
+
+;; Module-level Wasm32 bounded-recursion verifier: returns `max-n-m` (`{scc-id -> verified-N}`) in O(V + E + N).
+(def xwf-br-verify-mod ((aud list) (order list) (adj vec) (opm any) (m any) (pol any)) -> map
+  (let* ((allow-br (not (null (get pol "br"))))
+         (sa (xwf-br-scan-aud aud (map) nil nil (map) (map) m))
+         (_w (xwf-br-check-wraps aud (at sa 0) m))
+         (_at (if allow-br
+                (xwf-br-check-anc-traps (at sa 1) (at sa 0) (at sa 2) (at sa 3) (at sa 4) adj m)
+                0))
+         (col (xwf-br-collect-sccs order 0 adj opm m allow-br (map) (map) nil))
+         (cyc-ns (at col 0)) (dpar (at col 1)) (csids (at col 2)))
+    (if (null csids)
+      (map)
+      (xwf-br-check-bounds csids (xwf-br-audit-bodies aud cyc-ns dpar (map) (map) m)))))

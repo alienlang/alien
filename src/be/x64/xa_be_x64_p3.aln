@@ -1,0 +1,162 @@
+;;; src/be/x64/xa_be_x64_p3.aln -- Typed Alien-S x86-64 ergonomics & code-size helpers:
+;;;   1. Frameless true-leaf prologue elision (call-free, non-ISR, 0-alloca, 0-spill, inline/tail-jump trap only)
+;;;   2. CFG-aware worst-case x86-64 stack frame byte accounting for whole-entry bounded-recursion certificates
+;;;   3. Multi-word `raw-mv` `call.rt` lowering hook (zero TC gs:[224] access)
+;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-x64-p3- namespace).
+;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
+
+;; True when x86-64 MIR instruction `ins` is `ud2` (`(48 "\x0f\x0b")`).
+(def- xa-be-x64-p3-ud2-p (ins)
+  (and (pairp ins) (fx= (car ins) 48) (pairp (cdr ins)) (stringp (nth 1 ins))
+       (fx= (len (nth 1 ins)) 2) (fx= (at (nth 1 ins) 0) 15) (fx= (at (nth 1 ins) 1) 11)))
+
+;; True when x86-64 MIR instruction `ins` is a noreturn runtime trap call (`rt_prim_oob` or `rt_div_zero`).
+(def- xa-be-x64-p3-noreturn-trap-p (ins)
+  (and (pairp ins) (fx= (car ins) 9) (pairp (cdr ins))
+       (or (equal (nth 1 ins) "rt_prim_oob") (equal (nth 1 ins) "rt_div_zero"))))
+
+;; True when x86-64 MIR instruction `ins` touches `rsp` (4), `rbp` (5), `call`/`call-r`/`jmp-r`/`syscall` (9/59/60/53), or `push`/`pop` (18/19/20).
+(def- xa-be-x64-p3-uses-frame-or-call-p (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 9) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 59) (fx= op 60) (fx= op 70) (fx= op 71) (fx= op 150)) t)
+      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 48) (fx= op 50)
+           (fx= op 51) (fx= op 75) (fx= op 186) (fx= op 191) (fx= op 267)) nil)
+      (t
+       (let ((mb (xa-fs-x64-mem-bd ins)))
+         (if (and (pairp mb) (or (fx= (car mb) 4) (fx= (car mb) 5)))
+           t
+           (xa-be-x64-p3-regs-hit-sp-bp-p ins op)))))))
+
+;; Conservative register check for x86-64 instructions that do not carry a memory base in `xa-fs-x64-mem-bd`.
+(def- xa-be-x64-p3-regs-hit-sp-bp-p (ins op)
+  (let ((n (xa-list-len ins)))
+    (cond
+      ((and (fx>= n 2) (or (equal (nth 1 ins) 4) (equal (nth 1 ins) 5))
+            (not (or (fx= op 81) (fx= op 95) (fx= op 97) (fx= op 114) (fx= op 196) (fx= op 197) (fx= op 210)
+                     (and (fx>= op 82) (fx<= op 92)) (and (fx>= op 99) (fx<= op 113))))) t)
+      ((and (fx>= n 3) (or (equal (nth 2 ins) 4) (equal (nth 2 ins) 5))
+            (case op ((1 14 22 23 24 25 26 27 28 37 52 57 58 67 69 76 77 148 163 238 266) t) (else nil))) t)
+      ((and (fx>= n 4) (or (equal (nth 3 ins) 4) (equal (nth 3 ins) 5))
+            (case op ((148 187 188 246 247 248 389) t) (else nil))) t)
+      (t nil))))
+
+;; Match canonical x86-64 framed prologue after entry label `(0 nm)`:
+;; `(18 5) (1 5 4) [(20 0)] [(12 4 N)]`; returns remaining body list or `nil`.
+(def- xa-be-x64-p3-strip-pro (xs)
+  (if (and (pairp xs) (equal (car xs) '(18 5)) (pairp (cdr xs)) (equal (nth 1 xs) '(1 5 4)))
+    (let* ((r0 (cdr (cdr xs)))
+           (r1 (if (and (pairp r0) (equal (car r0) '(20 0))) (cdr r0) r0))
+           (r2 (if (and (pairp r1) (fx= (car (car r1)) 12) (fx= (nth 1 (car r1)) 4)) (cdr r1) r1)))
+      r2)
+    nil))
+
+;; Verify every body instruction outside canonical epilogues `[(1 4 5)] (19 5) (21)` is call-free and frame-free.
+(def- xa-be-x64-p3-body-frameless-ok-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp (cdr xs)) (equal (car xs) '(1 4 5)) (equal (nth 1 xs) '(19 5))
+          (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(21)))
+     (xa-be-x64-p3-body-frameless-ok-p (cdr (cdr (cdr xs)))))
+    ((and (pairp (cdr xs)) (equal (car xs) '(19 5)) (equal (nth 1 xs) '(21)))
+     (xa-be-x64-p3-body-frameless-ok-p (cdr (cdr xs))))
+    ((xa-be-x64-p3-uses-frame-or-call-p (car xs)) nil)
+    (t (xa-be-x64-p3-body-frameless-ok-p (cdr xs)))))
+
+;; Strip canonical epilogues `[(1 4 5)] (19 5)` immediately before `(21)` across `xs`.
+(def- xa-be-x64-p3-strip-epis (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (equal (car xs) '(1 4 5)) (equal (nth 1 xs) '(19 5))
+          (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(21)))
+     (xa-be-x64-p3-strip-epis (cdr (cdr (cdr xs))) (cons '(21) acc)))
+    ((and (pairp (cdr xs)) (equal (car xs) '(19 5)) (equal (nth 1 xs) '(21)))
+     (xa-be-x64-p3-strip-epis (cdr (cdr xs)) (cons '(21) acc)))
+    (t (xa-be-x64-p3-strip-epis (cdr xs) (cons (car xs) acc)))))
+
+;; Elide unnecessary x86-64 frame prologue/epilogue on strictly call-free, non-ISR, 0-alloca, 0-spill true leaves.
+;; Non-leaves retain full `push rbp; mov rbp, rsp` frames (preserving SysV 16-byte call alignment).
+(def xa-be-x64-p3-elide-true-leaf (ir isr-p)
+  (if (or isr-p (null ir) (not (fx= (car (car ir)) 0)))
+    ir
+    (let ((body (xa-be-x64-p3-strip-pro (cdr ir))))
+      (if (and (not (null body)) (xa-be-x64-p3-body-frameless-ok-p body))
+        (cons (car ir) (xa-be-x64-p3-strip-epis body nil))
+        ir))))
+
+;; Index label -> instruction index in x86-64 MIR vector `v[i..n)` into map `lm`.
+(def- xa-be-x64-p3-idx-lbls (v i n lm)
+  (if (fx>= i n)
+    lm
+    (let ((ins (vec-ref v i)))
+      (xa-be-x64-p3-idx-lbls v (fx+ i 1) n (if (fx= (car ins) 0) (put lm (nth 1 ins) i) lm)))))
+
+;; Update CFG worklist `wl` and max-SP-depth map `dm` for edge to instruction index `tgt` with depth `d`.
+(def- xa-be-x64-p3-fb-push (tgt d n dm wl)
+  (if (or (fx< tgt 0) (fx>= tgt n))
+    (cons dm wl)
+    (let ((old (if (has dm tgt) (get dm tgt) -1)))
+      (if (fx> d old) (cons (put dm tgt d) (cons tgt wl)) (cons dm wl)))))
+
+;; Step one x86-64 instruction `ins` at SP depth `cur`, returning `(list next-cur peak-add over-align-pad)`.
+(def- xa-be-x64-p3-fb-step (ins cur)
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 18) (fx= op 20)) (list (fx+ cur 8) 8 0))
+      ((fx= op 19) (list (if (fx>= cur 8) (fx- cur 8) 0) 0 0))
+      ((and (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+       (list (fx+ cur (nth 2 ins)) (nth 2 ins) 0))
+      ((and (fx= op 11) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0))
+       (list (if (fx>= cur (nth 2 ins)) (fx- cur (nth 2 ins)) 0) 0 0))
+      ((and (fx= op 31) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)) (fx< (nth 2 ins) -16))
+       (list cur 0 (fx- (fx- 0 (nth 2 ins)) 16)))
+      ((equal ins '(1 4 5)) (list 8 0 0))
+      ;; External `call rt_prim_oob` / `call rt_div_zero` pushes an 8-byte return address at trap time!
+      ((and (fx= op 9) (pairp (cdr ins)) (or (equal (nth 1 ins) "rt_prim_oob") (equal (nth 1 ins) "rt_div_zero")))
+       (list cur 8 0))
+      (t (list cur 0 0)))))
+
+;; CFG-aware worst-case x86-64 SP depth worklist (early `ret` cannot reset SP depth of sibling blocks).
+;; Fails closed if worklist fuel runs out while nodes remain pending.
+(def- xa-be-x64-p3-fb-wl (v n lm wl dm mx pad fuel)
+  (cond
+    ((null wl) (fx+ 8 (fx+ mx pad)))
+    ((fx<= fuel 0) (error "freestanding x86-64: frame-bytes CFG analysis exceeded step budget"))
+    (t
+     (let* ((i (car wl)) (rest (cdr wl)) (cur (get dm i))
+            (ins (vec-ref v i)) (op (car ins))
+            (st (xa-be-x64-p3-fb-step ins cur))
+            (nxt (nth 0 st)) (pk (fx+ cur (nth 1 st))) (p0 (nth 2 st))
+            (mx1 (if (fx> pk mx) pk mx))
+            (pad1 (if (fx> p0 pad) p0 pad)))
+       (cond
+         ((or (fx= op 21) (fx= op 60) (xa-be-x64-p3-ud2-p ins) (xa-be-x64-p3-noreturn-trap-p ins))
+          (xa-be-x64-p3-fb-wl v n lm rest dm mx1 pad1 (fx- fuel 1)))
+         ((or (fx= op 7) (fx= op 8))
+          (let* ((t1 (if (and (pairp (cdr ins)) (has lm (nth 1 ins))) (get lm (nth 1 ins)) -1))
+                 (r1 (xa-be-x64-p3-fb-push t1 nxt n dm rest)))
+            (xa-be-x64-p3-fb-wl v n lm (cdr r1) (car r1) mx1 pad1 (fx- fuel 1))))
+         ((or (fx= op 5) (fx= op 6))
+          (let* ((t1 (if (and (fx>= (xa-list-len ins) 3) (has lm (nth 2 ins))) (get lm (nth 2 ins)) -1))
+                 (r1 (xa-be-x64-p3-fb-push t1 nxt n dm rest))
+                 (r2 (xa-be-x64-p3-fb-push (fx+ i 1) nxt n (car r1) (cdr r1))))
+            (xa-be-x64-p3-fb-wl v n lm (cdr r2) (car r2) mx1 pad1 (fx- fuel 1))))
+         (t
+          (let ((r1 (xa-be-x64-p3-fb-push (fx+ i 1) nxt n dm rest)))
+            (xa-be-x64-p3-fb-wl v n lm (cdr r1) (car r1) mx1 pad1 (fx- fuel 1)))))))))
+
+;; Exact CFG-aware worst-case stack bytes consumed by one x86-64 leaf MIR (8B `call` retaddr + max SP depth + alignment + extern trap call).
+(def xa-be-x64-p3-frame-bytes (ir)
+  (let* ((v (xa-air-list-to-vec ir)) (n (vec-len v)))
+    (if (fx<= n 0)
+      8
+      (xa-be-x64-p3-fb-wl v n (xa-be-x64-p3-idx-lbls v 0 n (map)) '(0) (put (map) 0 0) 0 0 (fx+ 256 (fx* n 16))))))
+
+;; Lower an x86-64 freestanding `call.rt` carrying `(abi ...)` (dispatching `raw-mv` to zero-TC `xa-be-x64-emit-recv-raw-mv`).
+(def xa-be-x64-p3-lower-abi-call-rt (ins dsts rdsts a1 valtbl loc-map vmap fr data-map td st)
+  (let ((st1 (->> st
+               (xa-be-x64-emit-abi-args-setup ins (cdr a1) nil valtbl loc-map vmap fr data-map td nil)
+               (xa-be-x64-emit (list 9 (xa-air-v-callee-name a1))))))
+    (if (xa-air-int-call-raw-mv-p ins)
+      (xa-be-x64-emit-recv-raw-mv-pub rdsts loc-map vmap fr st1)
+      (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))))

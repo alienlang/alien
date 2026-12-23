@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 263 modules in `COMPILER_MODULES` (`243` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 267 modules in `COMPILER_MODULES` (`247` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
@@ -1710,6 +1710,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   (checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes, while `(len s)`
   observes the negative value and `(< i (len s))` loops run 0 times and return normally without trapping).
   Rejected without `--emit-header` and on hosted non-Alien-S targets.
+- **`--emit-struct-defs`:** Opt-in Typed Alien-S modifier for `--emit-header` that emits C99/C11/C++20 `typedef struct` definitions for module `struct-layout` declarations (`#pragma pack(push, 1)` for `:packed`, `struct <Nested>` C++20-safe nested field types, field/struct name collision rejection) together with language-guarded `sizeof` and per-field `offsetof` static assertions (`static_assert` in C++20, `_Static_assert` in C11, typedef-array fallback in C99). Rejected without `--emit-header`.
 - **`--emit-modulemap <path>`:** Emit a Clang/Swift `module.modulemap` for the `--emit-header` header.
 - **`--android-api <N>`:** Android API level (`21..99`, default `26`) for NDK linking.
 - **`--minos <ver>`:** Apple `LC_BUILD_VERSION.minos` (`<major>[.<minor>[.<patch>]]`, `major` `1..999`, `minor`/`patch` `0..255`, Apple targets only).
@@ -1882,7 +1883,8 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--section <name>`:** Executable section name for ELF64 `--out-obj` (default `.text`; rejected on Apple Mach-O64 targets, which emit `__TEXT,__text`).
   - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF/Mach-O, C header, and symmap leaf names (Apple Mach-O64 automatically prepends `_`).
   - **`--leaf-align <1|4|16|32|64>`:** Per-leaf code alignment in bytes (default `32`, or under `-Os`: `1` on x86-64 and `4` on AArch64; `1` is rejected on AArch64 targets).
-  - **`-Os`:** Optimize freestanding Typed Alien-S codegen for size (attaches `opt-size`, elides internal 16-byte loop alignment padding on x86-64, and compacts default `--leaf-align` to `1` on x86-64 / `4` on AArch64; a subsequent `-O1` or `-O2` clears `-Os`).
+  - **`-Os`:** Optimize freestanding Typed Alien-S codegen for size (attaches `opt-size`, runs cost-gated small `def-` inlining with post-inline verification, RA spill-increase and byte-size abort guards, and dead-callee pruning, elides unnecessary frames on call-free zero-alloca zero-spill true leaves, range-gates AArch64 ELF inline OOB stub folding, elides internal 16-byte loop alignment padding on x86-64, and compacts default `--leaf-align` to `1` on x86-64 / `4` on AArch64; a subsequent `-O1` or `-O2` clears `-Os`).
+  - **`--allow-bounded-recursion` / `--max-stack-bytes <B>`:** Opt-in Typed Alien-S permission for closed bounded-recursion SCCs (`def-` members with uniform `(attrs (max-depth N))`, `1 <= N <= 64`, immutable unshadowed trailing `i64`/`u64` depth parameter, exact `(+ depth 1)` intra-SCC edges, single entry initialized with `0`, and `(N + 2)` worst-case whole-entry stack budget `<= <B>` bytes, `16 <= B <= 16777216`, default `65536`; forwarded to `alien-ir-verify` under `--verify-ir`).
   - **`--a64-lse` / `--no-a64-lse`:** Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`ldsetal`/`mvn w` + `ldclral`) vs baseline ARMv8.0 LL/SC (`ldaxr`/`stlxr`) on AArch64 Typed Alien-S targets (rejected on x86-64 targets).
   - **`--minos <ver>` / `--sdk-version <ver>`:** Apple `LC_BUILD_VERSION` minimum OS / SDK version (`<major>[.<minor>[.<patch>]]`) for `aarch64-apple-none` and `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`.
   - **`--android-api <N>`:** Android API level (`21..99`) accepted with `--alien-s --target aarch64-linux-android` / `x86-64-linux-android`.
@@ -2520,10 +2522,13 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
     relocations to the verified rows); `--allow-fp-simd` (valid only with `--strict-unpriv`) permits baseline
     SSE2/NEON FP/SIMD and `popcnt` instructions in freestanding / Typed Alien-S MIR dumps (rejecting FP/SIMD MIR
     fail-closed on freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, non-baseline
-    AVX/crypto ops, `gs:`, `x18`, and `x28`). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root
-    with per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate
-    passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left
-    inconsistent (see [Verification and Security](verification-and-security.md)).
+    AVX/crypto ops, `gs:`, `x18`, and `x28`); `--allow-bounded-recursion` and `--max-stack-bytes <B>` (valid
+    only with `--strict-unpriv`) independently verify cyclic SCC unsigned depth-guard dominance, `depth + 1`
+    recursive edges, literal-`0` single-entry calls, and CFG-aware `(N + 2)` whole-entry stack budgets on x86-64
+    and AArch64 MIR dumps. AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with per-function
+    `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate passes it), and
+    `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left inconsistent (see
+    [Verification and Security](verification-and-security.md)).
   - **Constant-Time Taint (`--ct-check` / `--ct-check-all`):** Audits AIR-L and post-RA x86-64/AArch64 MIR (`--arch aarch64`, `--ct-declassify <fn>`, `--ct-level a\|b\|both`, per-field struct specs `<fn>:<i[s\|v\|n\|x\|[fields]\|r[fields]],...>`, or `;; ct-check:` docblocks) with remediation hints and `CT-CHECK SUMMARY` (see [Constant-Time Taint Verification](cryptography.md#constant-time-taint-verification---ct-check)).
   - **Machine-Code Leaf Audit, H2 Validators & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with
     `--leaf <sym>` audits hand-emitted crypto leaves (see
@@ -2689,15 +2694,20 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   including a tail call, still makes an uncommitted leaf frame live across calls, and `f` stays an audited
   direct call edge whose frame `--max-stack-bytes` charges.
 - **Call graph and stack certificate:** an `O(V + E)` iterative Tarjan pass rejects every direct recursion
-  SCC. Bounded recursion is unsupported: `--allow-bounded-recursion` and `--max-recursion-depth` fail closed
-  (`bounded recursion is unsupported; --allow-bounded-recursion fails closed`), so no certificate ever
-  covers unguarded recursion. With `--max-stack-bytes <B>` the worst-case linear shadow-stack use over the
-  condensed call graph, including over-alignment padding `A - 16`, must fit `B`; foreign-import,
-  indirect-call, and imported `--wasm-trap-import` handler edges are opaque and rejected inside that budget
-  graph (`opaque call edge`). An imported trap handler runs on top of every caller frame still committed on
-  the shadow stack and its own shadow-stack use is unknown, so any imported trap-handler call fails
-  `--max-stack-bytes` closed while the same module still passes without a budget (`--trap-mode inline` keeps
-  the certificate); a trap handler defined inside a linked module is an ordinary direct call edge whose
+  SCC by default (`--max-recursion-depth` remains unsupported and fails closed). With
+  `--allow-bounded-recursion`, [`tools/ir_verify/xa_irv_wasm_fs_br.aln`](../tools/ir_verify/xa_irv_wasm_fs_br.aln)
+  independently verifies in `O(V + E + N)` that every cyclic SCC member is non-exported (`BINDING_LOCAL`),
+  never escapes via table or `ref.func`, contains no indirect or foreign-import calls, dominates every
+  recursive call with an unsigned `i64` depth guard (`1 <= N <= 64`), passes exact `depth + 1` on recursive
+  edges and literal `0` on single-entry external edges, unwinds `$__stack_pointer` cleanly on every return and
+  trap path (`sp-unwind`), stays within worst-case activation depth `4096`, and satisfies
+  `(N + 2) * max_scc_frame + downstream <= --max-stack-bytes` (default `65536`). With `--max-stack-bytes <B>`
+  the worst-case linear shadow-stack use over the condensed call graph, including over-alignment padding `A - 16`,
+  must fit `B`; foreign-import, indirect-call, and imported `--wasm-trap-import` handler edges are opaque and
+  rejected inside that budget graph (`opaque call edge`). An imported trap handler runs on top of every caller
+  frame still committed on the shadow stack and its own shadow-stack use is unknown, so any imported trap-handler
+  call fails `--max-stack-bytes` closed while the same module still passes without a budget (`--trap-mode inline`
+  keeps the certificate); a trap handler defined inside a linked module is an ordinary direct call edge whose
   frame is charged.
 - **Relocations:** `O(R + S)` hash-indexed checks bind every relocation to a decoded 5-byte padded immediate
   of the matching kind (`R_WASM_FUNCTION_INDEX_LEB`, `R_WASM_GLOBAL_INDEX_LEB`,

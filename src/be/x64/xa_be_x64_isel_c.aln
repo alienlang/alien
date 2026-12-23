@@ -1148,10 +1148,7 @@
                       (cons (list 'imm-sym "rt_x64_sys_time_ns") (cdr args))
                       args)))
            (if (not (null (xa-air-int-abi-attr ins)))
-             (let ((st1 (->> st
-                          (xa-be-x64-emit-abi-args-setup ins (cdr a1) nil valtbl loc-map vmap fr data-map td nil)
-                          (xa-be-x64-emit (list 9 (xa-air-v-callee-name a1))))))
-               (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))
+             (xa-be-x64-p3-lower-abi-call-rt ins dsts rdsts a1 valtbl loc-map vmap fr data-map td st)
              (xa-be-x64-mv-post-clear dsts rdsts
                (xa-be-x64-emit-call-rt-opts rdsts a1 loc-map vmap fr valtbl data-map
                  (and (not acr-mode) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))) st))))))

@@ -2329,7 +2329,8 @@
 ;; Operands the emitter of terminator `tm` pushes first (`ret` value, `br` condition, `jump` block arguments).
 (def- xa-fs-wasm-term-stk-ops (tm fx)
   (let ((op (str (xa-air-term-op tm))) (targs (xa-air-term-args tm)))
-    (cond ((or (equal op "ret") (equal op "br")) (list (car targs)))
+    (cond ((equal op "br") (list (car targs)))
+          ((equal op "ret") (if (and (pairp targs) (null (cdr targs))) (list (car targs)) nil))
           ((equal op "jump")
            (let* ((bref (car targs))
                   (tidx (get (get fx "bidx") (str (xa-air-v-op-arg1 bref))))

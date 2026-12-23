@@ -2157,7 +2157,7 @@
                     (args (vec-ref ins 3)) (valtbl (vec-ref ctx 3)) (o2-seed-p (vec-ref ctx 9))
                     (dn (xa-air-v-dst-name (car dsts))))
                (cond
-                 ((and (fx= d0c 98) (equal dty "b1") (pairp args) (pairp (cdr args)) (xa-air-opt-kd-cmp-op-p opstr c2)
+                 ((and (fx= d0c 98) (equal dty "b1") (pairp args) (pairp (cdr args)) (xa-air-opt-kd-cmp-op-p opstr c2) (not (xa-air-v-has-attr-p (vec-ref ins 6) "keep-guard"))
                        (let ((t0 (str (xa-air-v-op-type (car args) valtbl))) (t1 (str (xa-air-v-op-type (cadr args) valtbl))))
                          (and (or (equal t0 "i64") (equal t0 "val")) (or (equal t1 "i64") (equal t1 "val")))))
                   (let* ((a0 (car args)) (a1 (cadr args))

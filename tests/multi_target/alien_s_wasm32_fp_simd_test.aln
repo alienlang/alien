@@ -1041,7 +1041,7 @@
         (and (list-has-str-p tfs "+mutable-globals") (list-has-str-p tfs "+sign-ext")
              (list-has-str-p tfs "+simd128")))
       (fp32-check (cat "1b: reloc.CODE carries fn(0), mem_leb(3) from direct .rodata v.load, mem_sleb(4), sp(7) (" opt ")")
-        (and (list-has-i64-p rels 0) (list-has-i64-p rels 3) (list-has-i64-p rels 4) (list-has-i64-p rels 7)))
+        (and (or (equal opt "-Os") (list-has-i64-p rels 0)) (list-has-i64-p rels 3) (list-has-i64-p rels 4) (list-has-i64-p rels 7)))
       (fp32-check (cat "1b: TYPE signatures include f32/f64/slice/wide C ABI (" opt ")")
         (and (types-has-sig-p tys '(125 125) '(125))
              (types-has-sig-p tys '(124 124) '(124))

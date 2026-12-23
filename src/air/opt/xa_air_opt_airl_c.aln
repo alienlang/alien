@@ -1371,6 +1371,9 @@
 
 ;; Module pass: inline pure-ALU straight-line helpers, pre-unbox tagged IVs, splice loops, and run post-LV/PTW algebraic folds (single implementation in `xa_opt_notes.aln`).
 (def xa-air-opt-l-inline-straight-mod (fns) (xa-air-opt-l-inline-straight-mod-on fns nil nil))
+;; Freestanding Typed Alien-S cost-gated `def-` inlining entrypoint (delegates to `src/comp/xa_fs_s3_p3.aln`).
+(def xa-air-opt-l-inline-fs-mod (lmod leaves addr-set opt-size is-wasm)
+  (xa-fs-p3-inline-mod lmod leaves addr-set opt-size is-wasm))
 
 ;;; ============================================================================
 ;;; 9. Pure-ALU Diamond/Triangle/2-Ret If-Conversion -> l.select

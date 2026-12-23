@@ -1,0 +1,261 @@
+;;; src/be/wasm/xa_be_wasm_p3.aln -- Typed Alien-S Wasm32 ergonomics & code-size helpers:
+;;;   1. Target-width `usize`/`isize` (`i32`, signed/unsigned extend at entry & wrap at return) and `i32`/`u32`/`c-ptr`
+;;;   2. Multi-word `(values T0 T1)` returns on internal `def-` leaves (`(result t0 t1)` + `+multivalue` feature)
+;;;      and fail-closed rejection on exported C-ABI `def` leaves
+;;;   3. Wasm32 bounded-recursion activation depth (`<= N + 2`), shadow-stack bounds (`<= --max-stack-bytes`),
+;;;      and zero-leak `__stack_pointer` unwind on caught recursion traps
+;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-wasm-p3- namespace).
+;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
+
+;; Map one Typed Alien-S scalar type to its LLVM Wasm32 ABI valtype (`127`=i32, `126`=i64, `125`=f32, `124`=f64).
+(def xa-be-wasm-p3-scalar-vt (ty allow-fp fn-nm)
+  (cond
+    ((or (eq ty 'i64) (eq ty 'u64)) 126)
+    ((or (eq ty 'i32) (eq ty 'u32) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)) 127)
+    ((and (pairp ty) (eq (car ty) 'ptr)) 127)
+    ((and allow-fp (eq ty 'f32)) 125)
+    ((and allow-fp (eq ty 'f64)) 124)
+    (t (error (cat "freestanding wasm32-none: unsupported scalar type " (cat (str ty) (cat " in " fn-nm)))))))
+
+;; True when Typed Alien-S scalar type `ty` is a signed 32-bit Wasm ABI type needing `i64.extend_i32_s` (`172`).
+(def xa-be-wasm-p3-i32-signed-p (ty) (or (eq ty 'i32) (eq ty 'isize)))
+
+;; Build list of booleans matching `xa-fs-wasm-abi-vts` indicating whether each flattened ABI param is signed `i32`.
+(def xa-be-wasm-p3-param-s32-flags (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((pk (nth 1 (car ps))))
+      (cond
+        ((or (eq pk 'slice-ro) (eq pk 'slice-mut) (and (pairp pk) (eq (car pk) 'slice)))
+         (xa-be-wasm-p3-param-s32-flags (cdr ps) (cons nil (cons nil acc))))
+        (t (xa-be-wasm-p3-param-s32-flags (cdr ps) (cons (xa-be-wasm-p3-i32-signed-p pk) acc)))))))
+
+;; Map Typed Alien-S return type `rt` (scalar or `(values T0 T1)`) to Wasm32 result valtype list `(vt0 [vt1])`,
+;; rejecting exported `def` leaves with `(values ...)` fail-closed.
+(def xa-be-wasm-p3-ret-vts (rt is-priv allow-fp fn-nm)
+  (if (xa-fs-p3-values-ty-p rt)
+    (if (not is-priv)
+      (error (cat "freestanding wasm32-none: exported C-ABI (values ...) return is forbidden in " fn-nm))
+      (list (xa-be-wasm-p3-scalar-vt (nth 1 rt) allow-fp fn-nm)
+            (xa-be-wasm-p3-scalar-vt (nth 2 rt) allow-fp fn-nm)))
+    (list (xa-be-wasm-p3-scalar-vt rt allow-fp fn-nm))))
+
+;; Return signed-i32 flag list matching `xa-be-wasm-p3-ret-vts` for extending `i32` call results into internal `i64`.
+(def xa-be-wasm-p3-ret-s32s (rt)
+  (if (xa-fs-p3-values-ty-p rt)
+    (list (xa-be-wasm-p3-i32-signed-p (nth 1 rt)) (xa-be-wasm-p3-i32-signed-p (nth 2 rt)))
+    (list (xa-be-wasm-p3-i32-signed-p rt))))
+
+;; True when any leaf in `leaves` returns a multi-value `(values T0 T1)` (requiring `+multivalue` in `target_features`).
+(def xa-be-wasm-p3-any-mv-p (leaves)
+  (cond
+    ((null leaves) nil)
+    ((xa-fs-p3-values-ty-p (nth 6 (car leaves))) t)
+    (t (xa-be-wasm-p3-any-mv-p (cdr leaves)))))
+
+;; Scratch local index for saving Wasm return value `idx` (`0` or `1`) of valtype `vt` around `__stack_pointer` restore.
+(def- xa-be-wasm-p3-ret-tmp (vt idx fx)
+  (cond
+    ((fx= vt 125) (if (fx= idx 0) (get fx "tf32") (get fx "tf32b")))
+    ((fx= vt 124) (if (fx= idx 0) (get fx "tf64") (get fx "tf64b")))
+    (t (if (fx= idx 0) (get fx "ta") (get fx "tb")))))
+
+;; Emit signed 32-bit range check (`-2147483648 <= v <= 2147483647`, equivalent to `(u64)(v + 2^31) <= 2^32 - 1`)
+;; and `i32.wrap_i64` for Wasm32 `isize`/`i32` call-leaf arguments (`f(-5)` succeeds, `f(2^32)` traps cleanly).
+(def xa-be-wasm-p3-narrow-s32 (op fx acc)
+  (if (eq (xa-air-v-op-tag op) 'imm-i)
+    (let ((v (xa-air-v-op-arg1 op)))
+      (if (and (>= v -2147483648) (<= v 2147483647))
+        (xa-obj-wasm-i32-const v acc)
+        (xa-fs-wasm-emit-trap-pub fx acc)))
+    (let ((ta (get fx "ta")))
+      (->> acc
+        (xa-fs-wasm-push-op-pub op 126 fx)
+        (xa-fs-wasm-ltee-pub ta)
+        (xa-obj-wasm-i64-const 2147483648)
+        (xa-obj-wasm-op 124)
+        (xa-obj-wasm-i64-const 4294967295)
+        (xa-obj-wasm-op 86)
+        (xa-obj-wasm-if 64)
+        (xa-fs-wasm-emit-trap-pub fx)
+        (xa-obj-wasm-end)
+        (xa-fs-wasm-lget-pub ta)
+        (xa-obj-wasm-op 167)))))
+
+;; Rewrite leaf descriptor `lf` to a private internal body symbol (`__xa_priv_<emit>`) for `sp-unwind` wrapper dispatch.
+(def- xa-be-wasm-p3-priv-leaf (lf)
+  (list (nth 0 lf) (cat "__xa_priv_" (nth 1 lf)) (nth 2 lf) (nth 3 lf) (nth 4 lf) t (nth 6 lf)))
+
+;; Push `local.get 0 .. local.get (np-1)` onto reversed byte/token accumulator `acc`.
+(def- xa-be-wasm-p3-push-params (k np acc)
+  (if (fx>= k np)
+    acc
+    (xa-be-wasm-p3-push-params (fx+ k 1) np (xa-obj-wasm-uleb k (cons 32 acc)))))
+
+;; Build one exported Wasm32 `sp-unwind` wrapper body for private leaf index `idx` with `np` Wasm params:
+;; saves previous `__xa_sp_root` into local `np`, unconditionally sets `__xa_sp_root = __stack_pointer`,
+;; calls private body `idx`, and unconditionally restores `__xa_sp_root = old_root` on normal return.
+(def- xa-be-wasm-p3-mk-wrap-body (idx np)
+  (let ((toks-rev
+          (->> nil
+            (xa-obj-wasm-op 35) (cons '(r-sp-root))
+            (xa-obj-wasm-op 33) (xa-obj-wasm-uleb np)
+            (xa-obj-wasm-op 35) (cons '(r-sp))
+            (xa-obj-wasm-op 36) (cons '(r-sp-root))
+            (xa-be-wasm-p3-push-params 0 np)
+            (xa-obj-wasm-op 16) (cons (list 'r-fn idx))
+            (xa-obj-wasm-op 32) (xa-obj-wasm-uleb np)
+            (xa-obj-wasm-op 36) (cons '(r-sp-root)))))
+    (list (list 127) (reverse toks-rev) nil)))
+
+;; Wrap exported leaves in an `sp-unwind` module so internal calls target private bodies (`0..n0-1`) while
+;; every exported entry unconditionally saves/sets/restores `__xa_sp_root` (preventing stale root corruption
+;; after engine traps or re-entrant C->JS->Wasm calls). Returns `(cons all-leaves all-bodies)`.
+(def- xa-be-wasm-p3-wrap-loop (ls idx allow-fp priv-rev wrap-l-rev wrap-b-rev)
+  (if (null ls)
+    (cons (xa-append-fast (reverse priv-rev) (reverse wrap-l-rev)) (reverse wrap-b-rev))
+    (let ((lf (car ls)))
+      (if (nth 5 lf)
+        (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp (cons lf priv-rev) wrap-l-rev wrap-b-rev)
+        (let ((np (xa-list-len (xa-fs-wasm-abi-vts-pub (nth 2 lf) allow-fp nil))))
+          (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp
+            (cons (xa-be-wasm-p3-priv-leaf lf) priv-rev)
+            (cons lf wrap-l-rev)
+            (cons (xa-be-wasm-p3-mk-wrap-body idx np) wrap-b-rev)))))))
+
+(def xa-be-wasm-p3-wrap-exports (leaves bodies allow-fp)
+  (let ((r (xa-be-wasm-p3-wrap-loop leaves 0 allow-fp nil nil nil)))
+    (cons (car r) (xa-append-fast bodies (cdr r)))))
+
+;; Emit Wasm32 single- or multi-value `ret` with `commit-sp` stack restoration (`targs` = 1 or 2 operands, `rvts` = 1 or 2 valtypes).
+(def xa-be-wasm-p3-emit-ret (targs rvts fx acc)
+  (if (null (cdr rvts))
+    (xa-fs-wasm-emit-ret-1 (car targs) (car rvts) fx acc)
+    (let* ((vt0 (nth 0 rvts)) (vt1 (nth 1 rvts))
+           (a0 (xa-fs-wasm-push-op-pub (nth 0 targs) vt0 fx acc))
+           (a1 (xa-fs-wasm-push-op-pub (nth 1 targs) vt1 fx a0)))
+      (if (not (get fx "commit-sp"))
+        (xa-obj-wasm-return a1)
+        (let* ((tmp0 (xa-be-wasm-p3-ret-tmp vt0 0 fx))
+               (tmp1 (xa-be-wasm-p3-ret-tmp vt1 1 fx))
+               (sp (get fx "sp")) (fsz (get fx "fsz"))
+               (a2 (if (fx= vt1 127) (xa-fs-wasm-lset-pub tmp1 (cons 173 a1)) (xa-fs-wasm-lset-pub tmp1 a1)))
+               (a3 (if (fx= vt0 127) (xa-fs-wasm-lset-pub tmp0 (cons 173 a2)) (xa-fs-wasm-lset-pub tmp0 a2)))
+               (a4 (->> a3 (xa-fs-wasm-lget-pub sp) (xa-obj-wasm-i32-const fsz) (xa-obj-wasm-op 106)
+                     (xa-obj-wasm-op 36) (cons '(r-sp))))
+               (a5 (if (fx= vt0 127) (cons 167 (xa-fs-wasm-lget-pub tmp0 a4)) (xa-fs-wasm-lget-pub tmp0 a4)))
+               (a6 (if (fx= vt1 127) (cons 167 (xa-fs-wasm-lget-pub tmp1 a5)) (xa-fs-wasm-lget-pub tmp1 a5))))
+          (xa-obj-wasm-return a6))))))
+
+;; Pop one Wasm32 call result of valtype `vt` (`s32-p` signedness for `127`) into destination `d` (or `drop` if nil).
+;; When `allow-stk-p` is true, stackified/deferred destinations stay on the Wasm operand stack (mirroring `xa-fs-wasm-set-dst`).
+(def- xa-be-wasm-p3-pop-one-res (d vt s32-p allow-stk-p fx acc)
+  (if (null d)
+    (xa-obj-wasm-drop acc)
+    (let* ((dnm (xa-air-v-dst-name d))
+           (dvt (get (get fx "vt") dnm))
+           (a1 (if (and (fx= vt 127) (fx= dvt 126)) (cons (if s32-p 172 173) acc) acc)))
+      (if (and allow-stk-p (or (has (get fx "stk") dnm) (has (get fx "dfr") dnm)))
+        a1
+        (xa-fs-wasm-lset-pub (get (get fx "loc") dnm) a1)))))
+
+;; Pop 1 or 2 Wasm32 call results in reverse stack order (top-of-stack = last result) into `dsts`.
+(def xa-be-wasm-p3-recv-call (dsts rvts rs32s fx acc)
+  (cond
+    ((null (cdr rvts))
+     (xa-be-wasm-p3-pop-one-res (if (pairp dsts) (car dsts) nil) (car rvts) (car rs32s) t fx acc))
+    (t
+     (let* ((d0 (if (pairp dsts) (nth 0 dsts) nil))
+            (d1 (if (and (pairp dsts) (pairp (cdr dsts))) (nth 1 dsts) nil))
+            (a1 (xa-be-wasm-p3-pop-one-res d1 (nth 1 rvts) (nth 1 rs32s) nil fx acc)))
+       (xa-be-wasm-p3-pop-one-res d0 (nth 0 rvts) (nth 0 rs32s) t fx a1)))))
+
+;; Encode `target_features` custom section payload (`mutable-globals`, `sign-ext`, optional `simd128`, optional `multivalue`).
+(def xa-be-wasm-p3-target-features (has-simd has-mv)
+  (let* ((cnt (fx+ 2 (fx+ (if has-simd 1 0) (if has-mv 1 0))))
+         (t0 (xa-fs-wasm-name-pub "sign-ext" (cons 43 (xa-fs-wasm-name-pub "mutable-globals"
+               (cons 43 (xa-obj-wasm-uleb cnt nil))))))
+         (t1 (if has-simd (xa-fs-wasm-name-pub "simd128" (cons 43 t0)) t0)))
+    (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 t1)) t1)))
+
+;; Build per-leaf linear-memory shadow-stack byte map (`fn-name -> alloca-bytes`) for Wasm32 stack-budget certification.
+(def xa-be-wasm-p3-shadow-stack-map (lfuncs m)
+  (if (null lfuncs)
+    m
+    (let* ((fn (car lfuncs))
+           (fsz (car (xa-air-ra-scan-allocas fn)))
+           (fsz16 (if (fx<= fsz 0) 0 (xa-air-rt-s-align-up fsz 16))))
+      (xa-be-wasm-p3-shadow-stack-map (cdr lfuncs) (put m (xa-air-fn-name fn) fsz16)))))
+
+;; Certify BOTH Wasm32 activation depth (`<= N + 2` per SCC / bounded total) AND linear-memory shadow-stack bytes
+;; (`<= max-stack-bytes`) across the condensed call graph.
+(def xa-be-wasm-p3-certify-stack (lfuncs cg-info max-stack-bytes)
+  (let* ((sccs (nth 1 cg-info))
+         (scc-of (nth 2 cg-info))
+         (scc-md (nth 3 cg-info))
+         (edges (nth 4 cg-info))
+         (sh-m (xa-be-wasm-p3-shadow-stack-map lfuncs (map)))
+         (ones (xa-fs-p3-ones-map (map-keys scc-of) (map)))
+         (_d (xa-fs-p3-certify-budget sccs 0 scc-of scc-md edges ones 4096 "wasm32 activation-depth" (map))))
+    (xa-fs-p3-certify-budget sccs 0 scc-of scc-md edges sh-m max-stack-bytes "wasm32 shadow-stack" (map))))
+
+;; Count `'r-chk` relocation tokens in a reversed or forward body token list (tail-recursive, O(N)).
+(def xa-fs-wasm-count-rchk (toks acc)
+  (if (null toks) acc
+    (let ((x (car toks)))
+      (xa-fs-wasm-count-rchk (cdr toks) (if (and (pairp x) (eq (car x) 'r-chk)) (fx+ acc 1) acc)))))
+
+;; Scan forward token list of one body for `'r-trap` / `'r-sp` / `'r-sp-root` / `'r-chk` usage and compute byte length.
+(def xa-fs-wasm-scan-toks (toks blen has-tr has-sp has-spr chks)
+  (if (null toks)
+    (list blen has-tr has-sp has-spr chks)
+    (let ((x (car toks)))
+      (if (pairp x)
+        (xa-fs-wasm-scan-toks (cdr toks) (fx+ blen 5)
+          (or has-tr (eq (car x) 'r-trap)) (or has-sp (eq (car x) 'r-sp))
+          (or has-spr (eq (car x) 'r-sp-root)) (if (eq (car x) 'r-chk) (fx+ chks 1) chks))
+        (xa-fs-wasm-scan-toks (cdr toks) (fx+ blen 1) has-tr has-sp has-spr chks)))))
+
+;; Scan all compiled function bodies for total trap/sp/sp-root/simd/chk usage and per-body lengths.
+(def xa-fs-wasm-scan-bodies (bodies has-tr has-sp has-spr has-simd chks lens-rev)
+  (if (null bodies)
+    (list has-tr has-sp (reverse lens-rev) has-simd has-spr chks)
+    (let* ((b (car bodies)) (r (xa-fs-wasm-scan-toks (nth 1 b) 0 has-tr has-sp has-spr 0)))
+      (xa-fs-wasm-scan-bodies (cdr bodies) (nth 1 r) (nth 2 r) (nth 3 r) (or has-simd (nth 2 b))
+        (fx+ chks (nth 4 r)) (cons (nth 0 r) lens-rev)))))
+
+;; Compress local valtypes into `(count . vt)` runs (forward order).
+(def xa-fs-wasm-local-runs (ls cur cnt acc)
+  (cond
+    ((null ls) (reverse (if (fx> cnt 0) (cons (cons cnt cur) acc) acc)))
+    ((and (fx> cnt 0) (fx= (car ls) cur)) (xa-fs-wasm-local-runs (cdr ls) cur (fx+ cnt 1) acc))
+    (t (xa-fs-wasm-local-runs (cdr ls) (car ls) 1 (if (fx> cnt 0) (cons (cons cnt cur) acc) acc)))))
+
+;; Emit Wasm32 `sp-unwind` shadow-stack restoration sequence before a trap (used when `fx["sp-unwind"]` is true).
+(def xa-be-wasm-p3-emit-sp-unwind (fx acc)
+  (if (not (get fx "commit-sp"))
+    (->> acc
+      (xa-obj-wasm-op 35) (cons '(r-sp-root))
+      (xa-obj-wasm-if 64)
+      (xa-obj-wasm-op 35) (cons '(r-sp-root))
+      (xa-obj-wasm-op 36) (cons '(r-sp))
+      (xa-obj-wasm-i32-const 0)
+      (xa-obj-wasm-op 36) (cons '(r-sp-root))
+      (xa-obj-wasm-end))
+    (->> acc
+      (xa-obj-wasm-op 35) (cons '(r-sp-root))
+      (xa-obj-wasm-if 64)
+      (xa-obj-wasm-op 35) (cons '(r-sp-root))
+      (xa-obj-wasm-op 36) (cons '(r-sp))
+      (xa-obj-wasm-i32-const 0)
+      (xa-obj-wasm-op 36) (cons '(r-sp-root))
+      (xa-obj-wasm-else)
+      (xa-fs-wasm-lget-pub (get fx "sp"))
+      (xa-obj-wasm-i32-const (get fx "fsz"))
+      (xa-obj-wasm-op 106)
+      (xa-obj-wasm-op 36) (cons '(r-sp))
+      (xa-obj-wasm-end))))
+
+;; Encode compressed local declaration header (reversed byte list).
+(def xa-fs-wasm-enc-lruns (rs acc)
+  (if (null rs) acc (xa-fs-wasm-enc-lruns (cdr rs) (cons (cdr (car rs)) (xa-obj-wasm-uleb (car (car rs)) acc)))))

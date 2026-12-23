@@ -24,6 +24,8 @@
     ((equal a "--check") "check")
     ((equal a "--hidden") "hidden")
     ((equal a "--header-size-t") "header-size-t")
+    ((equal a "--emit-struct-defs") "emit-struct-defs")
+    ((equal a "--allow-bounded-recursion") "allow-bounded-recursion")
     ((equal a "--verify-lean") "verify-lean")
     (t nil)))
 
@@ -58,6 +60,9 @@
     (print "  --section <name>          Executable section name for --out-obj (default: .text)")
     (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64) / VISIBILITY_HIDDEN (Wasm32; --out-obj only)")
     (print "  --header-size-t           Emit size_t (instead of int64_t) for Typed Alien-S slice lengths in --emit-header")
+    (print "  --emit-struct-defs        Emit language-guarded C99/C11/C++20 struct typedefs and layout assertions in --emit-header")
+    (print "  --allow-bounded-recursion Permit certified closed non-exported bounded-recursion SCCs (1 <= N <= 64)")
+    (print "  --max-stack-bytes <B>     Whole-entry worst-case stack budget in bytes (default: 65536)")
     (print "  --sym-prefix <pfx>        Optional symbol prefix for emitted ELF/C/symmap leaf names")
     (print "  --leaf-align <1|4|16|32|64> Per-leaf alignment in bytes (default: 32; 1 rejected on aarch64-none)")
     (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
@@ -126,7 +131,8 @@
       (equal k "quoted-defs-rev") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
       (equal k "a64-lse") (equal k "caps") (equal k "compiler") (equal k "ir-verify-bin") (equal k "json")
       (equal k "out-obj") (equal k "bin") (equal k "out-bin")
-      (equal k "emit-header") (equal k "header-size-t") (equal k "emit-symmap") (equal k "emit-mir")
+      (equal k "emit-header") (equal k "header-size-t") (equal k "emit-struct-defs") (equal k "emit-symmap") (equal k "emit-mir")
+      (equal k "allow-bounded-recursion") (equal k "max-stack-bytes")
       (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
@@ -149,7 +155,8 @@
 ;; Reject freestanding-only or --lean --alien-s-only flags when invoked on a hosted target/mode.
 (def xac-hosted-fs-flag-err ((opts xac-Opts)) -> any
   (let ((fs-f (xac-first-active-key opts
-                (list "out-bin" "header-size-t" "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
+                (list "out-bin" "header-size-t" "emit-struct-defs" "allow-bounded-recursion" "max-stack-bytes"
+                      "emit-symmap" "emit-mir" "base-addr" "phys-addr" "entry"
                       "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "tls-model" "ir-verify-bin")))
@@ -220,7 +227,7 @@
          (has-elf (not (null (get opts "bin"))))
          (has-bin (not (null (get opts "out-bin"))))
          (has-primary (or has-obj has-elf has-bin))
-         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api"))))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api" "max-stack-bytes"))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
@@ -248,6 +255,7 @@
       ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
       ((and (get opts "hidden") (not has-obj)) "--hidden requires --out-obj")
       ((and (get opts "header-size-t") (null (get opts "emit-header"))) "--header-size-t requires --emit-header <path>")
+      ((and (get opts "emit-struct-defs") (null (get opts "emit-header"))) "--emit-struct-defs requires --emit-header <path>")
       ((and wasm-none-p (get opts "header-size-t")) "--header-size-t is not supported on wasm32-none (requires 64-bit size_t)")
       ((and (or apple-p wasm-none-p) (not (null (get opts "section")))) "--section is only supported on ELF64 targets")
       ((and wasm-none-p (not (null (get opts "leaf-align")))) "--leaf-align is not supported on wasm32-none")
@@ -481,12 +489,15 @@
               (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
               (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
               (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")
-              (cons "tls-model" "--tls-model")))
+              (cons "tls-model" "--tls-model")
+              (cons "max-stack-bytes" "--max-stack-bytes")))
       (xac-fs-push-flags (if (xac-fs-wasm-p opts) (put opts "verify-ir" nil) opts)
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "allow-fp-simd" "--allow-fp-simd")
               (cons "hidden" "--hidden")
               (cons "header-size-t" "--header-size-t")
+              (cons "emit-struct-defs" "--emit-struct-defs")
+              (cons "allow-bounded-recursion" "--allow-bounded-recursion")
               (cons "allow-crc32" "--allow-crc32")
               (cons "allow-syscall" "--allow-syscall")
               (cons "allow-static-mut" "--allow-static-mut")
@@ -551,8 +562,10 @@
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
            (r4 (xac-push-opt-flag r3 "--allow-fp-simd" (get opts "allow-fp-simd")))
-           (r5 (xac-push-opt-flag r4 "--allow-crc32" (get opts "allow-crc32")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r5 "--allow-syscall" (get opts "allow-syscall"))) ""))
+           (r5 (xac-push-opt-flag r4 "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
+           (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
+           (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))
+           (ex (sys-exec (reverse (xac-push-opt-flag r7 "--allow-syscall" (get opts "allow-syscall"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))

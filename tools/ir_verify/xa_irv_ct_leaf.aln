@@ -2901,8 +2901,17 @@
                 (bind (ok-in _ein vslots) (xav-raw-s-verify-incoming "a64" fn-name imap m-in ec sp-at)
                   (if ok-in (xav-raw-s-csp-slots-mask 0 m-in vslots nil) nil))))))))))
 
-;; Verify Tier-2 `fs-stack` evidence across a closed, heap-free raw Alien-S dump (`x64-alien-s` or `a64-alien-s`).
-(def xav-raw-s-t2-verify-mod ((arch str) fents (v2-p bool) am s-sum (allow-fp bool)) -> (values bool str)
+;; Verify Tier-2 `fs-stack`, frameless true-leaf, and bounded-recursion/stack-budget evidence across a raw Alien-S dump.
+(def xav-raw-s-t2-verify-mod-p3 ((arch str) fents (v2-p bool) am s-sum (allow-fp bool) p3-pol) -> (values bool str)
   (let ((isr-m (if (and (vecp s-sum) (fx> (vec-len s-sum) 1)) (at s-sum 1) nil)))
     (bind (ok1 err1 min-m cls-m recs) (xav-raw-s-t2-pass1 arch fents am isr-m allow-fp (map) (map) nil)
-      (if (not ok1) (values nil err1) (xav-raw-s-t2-pass2 arch recs min-m cls-m v2-p)))))
+      (if (not ok1)
+        (values nil err1)
+        (bind (ok2 err2) (xav-raw-s-t2-pass2 arch recs min-m cls-m v2-p)
+          (if (not ok2)
+            (values nil err2)
+            (xav-fs-p3-verify-raw-s-mod arch fents nil p3-pol)))))))
+
+;; Verify Tier-2 `fs-stack` evidence across a closed, heap-free raw Alien-S dump (`x64-alien-s` or `a64-alien-s`).
+(def xav-raw-s-t2-verify-mod ((arch str) fents (v2-p bool) am s-sum (allow-fp bool)) -> (values bool str)
+  (xav-raw-s-t2-verify-mod-p3 arch fents v2-p am s-sum allow-fp (list nil 65536 nil)))
