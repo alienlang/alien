@@ -10,19 +10,46 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
-
-#ifdef ALIEN_ML_HAVE_GENERATED_PTX
-#ifndef ALIEN_ML_HAVE_W4C_LEAVES
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4C_LEAVES)
 #error "rt_cuda_deepseek_mla.h requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_mla_serve_leaves.o on PTX builds"
 #endif
-#include "rt_cuda_deepseek_mla_ptx.h"
+#ifndef ALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES
+#error "ext/ml/rt_cuda_deepseek_mla.h requires -DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES and rt_w10_paged_mla_leaves.o"
 #endif
 
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_cuda_deepseek_mla_ptx.h"
+#endif
 
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
 extern int64_t w4c_ds_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *out, int64_t out_len);
 #endif
+extern int64_t w10_pm_ds_mul3(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_fits(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t w10_pm_ds_parse_i32_range(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_load_window_plan(const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_fmt_ct_name(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_ct_validate(const uint8_t *, int64_t);
+extern int64_t w10_pm_ds_fmt_expert_base(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_moe_slice_plan(const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_ds_classify_verb(const uint8_t *, int64_t, int64_t);
+
+typedef struct { uint64_t n, dst_byte_off, tmp_bytes, conv_n, need_conv; } RtDsWinPlan;
+typedef struct {
+    uint64_t w_off, w_pitch, w_col, w_len, w_cbuf_off, s_off, s_pitch, s_col, s_len, s_dst_off, s_n, pack_words;
+} RtDsMoeSlicePlan;
+
+#define W_F(f, o) (offsetof(RtDsWinPlan, f) == (o))
+#define M_F(f, o) (offsetof(RtDsMoeSlicePlan, f) == (o))
+_Static_assert(DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && sizeof(RtDsWinPlan) == 40 && W_F(n, 0) &&
+                   W_F(dst_byte_off, 8) && W_F(tmp_bytes, 16) && W_F(conv_n, 24) && W_F(need_conv, 32) &&
+                   sizeof(RtDsMoeSlicePlan) == 96 && M_F(w_off, 0) && M_F(w_pitch, 8) && M_F(w_col, 16) &&
+                   M_F(w_len, 24) && M_F(w_cbuf_off, 32) && M_F(s_off, 40) && M_F(s_pitch, 48) && M_F(s_col, 56) &&
+                   M_F(s_len, 64) && M_F(s_dst_off, 72) && M_F(s_n, 80) && M_F(pack_words, 88),
+               "W10 DS WinPlan/MoeSlicePlan ABI pin");
+#undef W_F
+#undef M_F
 
 enum {
     RT_DS_FN_PREP, RT_DS_FN_ATTN, RT_DS_FN_COMBINE, RT_DS_FN_ROUTE, RT_DS_FN_ARGMAX_PART,
@@ -81,12 +108,11 @@ static int rt_ds_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned 
 
 /* Shared helpers also reused by rt_cuda_{kimi_fp8,llama4,mla_fp8,moe_w4_tc}.h. */
 static bool rt_ds_mul3(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
-    uint64_t ab = 0;
-    return !__builtin_mul_overflow(a, b, &ab) && !__builtin_mul_overflow(ab, c, out);
+    return out && w10_pm_ds_mul3((int64_t)a, (int64_t)b, (int64_t)c, (uint8_t *)out, 8) == 0;
 }
 
 static bool rt_ds_fits(const RtSlot *s, RtDtype dt, uint64_t n) {
-    return rt_l3_fits(s, dt, n) && (s->dev_ptr & 15u) == 0;
+    return s && w10_pm_ds_fits(s->dtype, s->numel, (int64_t)s->dev_ptr, dt, (int64_t)n) != 0;
 }
 
 static bool rt_ds_parse_f64(const char *tok, double *out) {
@@ -98,8 +124,13 @@ static bool rt_ds_parse_f64(const char *tok, double *out) {
 }
 
 static bool rt_ds_ints(char **a, int n, int *v, const int *lo, const int *hi) {
-    for (int i = 0; i < n; ++i)
-        if (!rt_parse_int(a[i], &v[i]) || v[i] < lo[i] || v[i] > hi[i]) return false;
+    for (int i = 0; i < n; ++i) {
+        int64_t val = 0;
+        if (!a[i] || !w10_pm_ds_parse_i32_range((const uint8_t *)a[i], (int64_t)strlen(a[i]),
+                                                (int64_t)lo[i], (int64_t)hi[i], (uint8_t *)&val, 8))
+            return false;
+        v[i] = (int)val;
+    }
     return true;
 }
 
@@ -117,11 +148,10 @@ static bool rt_ds_capture(RtState *st, char **a, int n, char *errcode, char *err
 }
 
 static bool rt_ds_parse_raw_ints(char **a, int n, int64_t *dst) {
-    for (int i = 0; i < n; ++i) {
-        int v = 0;
-        if (!rt_parse_int(a[i], &v)) return false;
-        dst[i] = (int64_t)v;
-    }
+    for (int i = 0; i < n; ++i)
+        if (!a[i] || !w10_pm_ds_parse_i32_range((const uint8_t *)a[i], (int64_t)strlen(a[i]),
+                                                (int64_t)INT_MIN, (int64_t)INT_MAX, (uint8_t *)&dst[i], 8))
+            return false;
     return true;
 }
 
@@ -143,44 +173,52 @@ static int64_t rt_ds_plan(const W4cReq *req, RtSlot *const *s, int ns, int tag_i
 #endif
 }
 
+static bool rt_ds_op_setup(RtState *st, uint64_t op, char **a, int ns, const bool *opt, int ni, int tag_i,
+                           bool extra_ok, W4cPlan *pl, CUdeviceptr *p, uint32_t *u, char *errcode, char *errbuf,
+                           size_t errsz, const char *use_msg, const char *pl_msg) {
+    RtSlot *s[11] = {NULL}; W4cReq req = {.op = op};
+    if (!rt_ds_slots(st, a, ns, s, opt) || !rt_ds_parse_raw_ints(a + ns, ni, req.p) || !extra_ok) {
+        RT_DS_ERR("ERR_INVALID_ARG", "%s", use_msg);
+        return false;
+    }
+    if (rt_ds_plan(&req, s, ns, tag_i, tag_i >= 0 ? s[0] : NULL, pl, errcode, errbuf, errsz, pl_msg) < 0 ||
+        !rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, ns, errcode, errbuf, errsz))
+        return false;
+    for (int i = 0; i < ns; ++i) p[i] = s[i] ? s[i]->dev_ptr : 0;
+    for (int i = 0; i < ni; ++i) u[i] = (uint32_t)req.p[i];
+    return true;
+}
+
 /* DS_YARN_TABLE cos sin P half theta factor orig_max beta_fast beta_slow mscale mscale_all_dim qk_head_dim */
 static int rt_ds_yarn_table(RtState *st, char **a, char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[2] = {NULL, NULL};
-    W4cReq req = {.op = 0};
-    W4cPlan pl;
-    double theta = 0, factor = 0, bf = 0, bs = 0, msc = 0, msa = 0;
-    int pi[4];
-    if (!rt_ds_slots(st, a, 2, s, NULL) || !rt_parse_int(a[2], &pi[0]) || !rt_parse_int(a[3], &pi[1]) ||
-        !rt_ds_parse_f64(a[4], &theta) || !rt_ds_parse_f64(a[5], &factor) || !rt_parse_int(a[6], &pi[2]) ||
-        !rt_ds_parse_f64(a[7], &bf) || !rt_ds_parse_f64(a[8], &bs) || !rt_ds_parse_f64(a[9], &msc) ||
-        !rt_ds_parse_f64(a[10], &msa) || !rt_parse_int(a[11], &pi[3]) ||
-        !(theta > 1.0) || !(factor >= 1.0) || !(bf > 0.0) || !(bs > 0.0) || msc < 0.0 || msa < 0.0) {
+    RtSlot *s[2] = {NULL, NULL}; W4cReq req = {.op = 0}; W4cPlan pl; double fv[6] = {0};
+    const int fi[6] = {4, 5, 7, 8, 9, 10};
+    bool okf = true;
+    for (int i = 0; i < 6; ++i) okf = okf && rt_ds_parse_f64(a[fi[i]], &fv[i]);
+    if (!rt_ds_slots(st, a, 2, s, NULL) || !rt_ds_parse_raw_ints((char *[]){a[2], a[3], a[6], a[11]}, 4, req.p) ||
+        !okf || !(fv[0] > 1.0) || !(fv[1] >= 1.0) || !(fv[2] > 0.0) || !(fv[3] > 0.0) || fv[4] < 0.0 || fv[5] < 0.0) {
         RT_DS_ERR("ERR_INVALID_ARG", "DS_YARN_TABLE expects cos sin f32[P*half] P half theta factor>=1 orig beta_fast beta_slow mscale mscale_all_dim qk_head_dim");
         return -1;
     }
-    for (int i = 0; i < 4; ++i) req.p[i] = pi[i];
     if (rt_ds_plan(&req, s, 2, 1, s[0], &pl, errcode, errbuf, errsz, "DS_YARN_TABLE: invalid dims or f32 cos/sin slots") < 0)
         return -1;
     if (st->cu.is_capturing) { RT_DS_ERR("ERR_CAPTURE", "DS_YARN_TABLE uploads synchronously; build tables before capture"); return -1; }
-    int P = pi[0], half = pi[1], orig = pi[2], qkd = pi[3];
+    int P = (int)req.p[0], half = (int)req.p[1], orig = (int)req.p[2], qkd = (int)req.p[3];
+    double theta = fv[0], factor = fv[1], bf = fv[2], bs = fv[3], msc = fv[4], msa = fv[5];
     const double two_pi = 6.283185307179586476925286766559005768, dim = 2.0 * half;
     double lo = floor(dim * log((double)orig / (bf * two_pi)) / (2.0 * log(theta)));
     double hi = ceil(dim * log((double)orig / (bs * two_pi)) / (2.0 * log(theta)));
-    if (lo < 0.0) lo = 0.0;
-    if (hi > dim - 1.0) hi = dim - 1.0;
-    if (hi == lo) hi += 0.001;
-    double ms_num = factor <= 1.0 ? 1.0 : 0.1 * msc * log(factor) + 1.0;
-    double ms_den = factor <= 1.0 ? 1.0 : 0.1 * msa * log(factor) + 1.0;
-    double cs_scale = ms_num / ms_den;
+    lo = lo < 0.0 ? 0.0 : lo; hi = hi > dim - 1.0 ? dim - 1.0 : hi; if (hi == lo) hi += 0.001;
+    double cs_scale = (factor <= 1.0 ? 1.0 : 0.1 * msc * log(factor) + 1.0) /
+                      (factor <= 1.0 ? 1.0 : 0.1 * msa * log(factor) + 1.0);
     size_t n = (size_t)pl.v[0];
-    float *hc = (float *)malloc(n * sizeof(float)), *hs = (float *)malloc(n * sizeof(float));
-    float *inv = (float *)malloc((size_t)half * sizeof(float));
+    float *hc = (float *)malloc(n * sizeof(float)), *hs = (float *)malloc(n * sizeof(float)),
+          *inv = (float *)malloc((size_t)half * sizeof(float));
     if (!hc || !hs || !inv) { free(hc); free(hs); free(inv); RT_DS_ERR("ERR_OOM", "DS_YARN_TABLE host buffers"); return -1; }
     for (int j = 0; j < half; ++j) {
-        double extra = pow(theta, -(double)(2 * j) / dim), inter = extra / factor;
-        double ramp = ((double)j - lo) / (hi - lo);
+        double extra = pow(theta, -(double)(2 * j) / dim), ramp = ((double)j - lo) / (hi - lo);
         ramp = ramp < 0.0 ? 0.0 : ramp > 1.0 ? 1.0 : ramp;
-        inv[j] = (float)(inter * ramp + extra * (1.0 - ramp));
+        inv[j] = (float)((extra / factor) * ramp + extra * (1.0 - ramp));
     }
     for (int p = 0; p < P; ++p)
         for (int j = 0; j < half; ++j) {
@@ -204,160 +242,88 @@ static int rt_ds_yarn_table(RtState *st, char **a, char *payload, size_t psz, ch
 }
 
 static int rt_ds_mla_prep(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    W4cReq req = {.op = 1};
-    W4cPlan pl;
-    double eps = 0;
-    if (!rt_ds_slots(st, a, 9, s, NULL) || !rt_ds_parse_raw_ints(a + 9, 3, req.p) ||
-        !rt_ds_parse_f64(a[12], &eps) || !(eps > 0.0) || !(eps < 1.0)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_MLA_PREP expects qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 9, -1, NULL, &pl, errcode, errbuf, errsz,
-                   "DS_MLA_PREP: slot dtype / size / 16-byte alignment / aliasing mismatch") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 9, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[9];
-    for (int i = 0; i < 9; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t urq = (uint32_t)req.p[1], up = (uint32_t)req.p[2], uns = (uint32_t)pl.v[0];
-    float feps = (float)eps;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &urq, &up, &uns, &feps};
+    W4cPlan pl; CUdeviceptr p[9]; uint32_t u[3]; double eps = 0;
+    if (!rt_ds_op_setup(st, 1, a, 9, NULL, 3, -1, rt_ds_parse_f64(a[12], &eps) && eps > 0.0 && eps < 1.0,
+                        &pl, p, u, errcode, errbuf, errsz,
+                        "DS_MLA_PREP expects qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps",
+                        "DS_MLA_PREP: slot dtype / size / 16-byte alignment / aliasing mismatch")) return -1;
+    uint32_t uns = (uint32_t)pl.v[0]; float feps = (float)eps;
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &u[1], &u[2], &uns, &feps};
     return rt_ds_launch(st, RT_DS_FN_PREP, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_mla_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[11];
     static const bool opt[11] = {false, false, false, false, false, false, false, false, true, true, false};
-    W4cReq req = {.op = 2};
-    W4cPlan pl;
-    double scale = 0;
-    if (!rt_ds_slots(st, a, 11, s, opt) || !rt_ds_parse_raw_ints(a + 11, 7, req.p) ||
-        !rt_ds_parse_f64(a[18], &scale) || !(scale > 0.0)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_MLA_ATTN expects qlat q cos sin cache bt rowseq rowlen part_o|0 part_ml|0 out T H mbps nseq P chunk nsplit scale");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 11, -1, NULL, &pl, errcode, errbuf, errsz,
-                   "DS_MLA_ATTN: dim / slot / alignment / aliasing mismatch") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 11, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[11];
-    for (int i = 0; i < 11; ++i) p[i] = s[i] ? s[i]->dev_ptr : 0;
-    uint32_t uH = (uint32_t)req.p[1], umb = (uint32_t)req.p[2], uns = (uint32_t)req.p[3];
-    uint32_t nslots = (uint32_t)pl.v[0], uP = (uint32_t)req.p[4], uch = (uint32_t)req.p[5];
-    float sl2 = (float)(scale * 1.4426950408889634);
+    W4cPlan pl; CUdeviceptr p[11]; uint32_t u[7]; double scale = 0;
+    if (!rt_ds_op_setup(st, 2, a, 11, opt, 7, -1, rt_ds_parse_f64(a[18], &scale) && scale > 0.0,
+                        &pl, p, u, errcode, errbuf, errsz,
+                        "DS_MLA_ATTN expects qlat q cos sin cache bt rowseq rowlen part_o|0 part_ml|0 out T H mbps nseq P chunk nsplit scale",
+                        "DS_MLA_ATTN: dim / slot / alignment / aliasing mismatch")) return -1;
+    uint32_t nslots = (uint32_t)pl.v[0]; float sl2 = (float)(scale * 1.4426950408889634);
     void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9], &p[10],
-                      &uH, &umb, &uns, &nslots, &uP, &uch, &sl2};
+                      &u[1], &u[2], &u[3], &nslots, &u[4], &u[5], &sl2};
     if (rt_ds_launch(st, RT_DS_FN_ATTN, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, 256u, params,
                      errcode, errbuf, errsz) < 0) return -1;
-    if (req.p[6] == 1) return 1;
-    uint32_t usp = (uint32_t)req.p[6];
-    void *cparams[] = {&p[8], &p[9], &p[10], &uH, &usp};
-    return rt_ds_launch(st, RT_DS_FN_COMBINE, (unsigned)pl.gy, uH, 1u, 128u, cparams, errcode, errbuf, errsz);
+    if (u[6] == 1u) return 1;
+    void *cparams[] = {&p[8], &p[9], &p[10], &u[1], &u[6]};
+    return rt_ds_launch(st, RT_DS_FN_COMBINE, (unsigned)pl.gy, u[1], 1u, 128u, cparams, errcode, errbuf, errsz);
 }
 
 static int rt_ds_route(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[4];
-    W4cReq req = {.op = 3};
-    W4cPlan pl;
-    double rs = 0;
-    if (!rt_ds_slots(st, a, 4, s, NULL) || !rt_ds_parse_raw_ints(a + 4, 6, req.p) ||
-        !rt_ds_parse_f64(a[10], &rs) || !(rs > 0.0)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_ROUTE expects logits bias ids wts T E ngroup topk_group K norm rscale>0");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 4, -1, NULL, &pl, errcode, errbuf, errsz, "DS_ROUTE: invalid dims or slots") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 4, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr, p3 = s[3]->dev_ptr;
-    uint32_t uE = (uint32_t)req.p[1], ug = (uint32_t)req.p[2], utg = (uint32_t)req.p[3];
-    uint32_t uK = (uint32_t)req.p[4], un = (uint32_t)req.p[5];
+    W4cPlan pl; CUdeviceptr p[4]; uint32_t u[6]; double rs = 0;
+    if (!rt_ds_op_setup(st, 3, a, 4, NULL, 6, -1, rt_ds_parse_f64(a[10], &rs) && rs > 0.0,
+                        &pl, p, u, errcode, errbuf, errsz,
+                        "DS_ROUTE expects logits bias ids wts T E ngroup topk_group K norm rscale>0",
+                        "DS_ROUTE: invalid dims or slots")) return -1;
     float frs = (float)rs;
-    void *params[] = {&p0, &p1, &p2, &p3, &uE, &ug, &utg, &uK, &un, &frs};
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &u[1], &u[2], &u[3], &u[4], &u[5], &frs};
     return rt_ds_launch(st, RT_DS_FN_ROUTE, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_argmax_part(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[2];
-    W4cReq req = {.op = 4};
-    W4cPlan pl;
-    if (!rt_ds_slots(st, a, 2, s, NULL) || !rt_ds_parse_raw_ints(a + 2, 4, req.p)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_ARGMAX_PART expects logits out B Vl W rank");
+    W4cPlan pl; CUdeviceptr p[2]; uint32_t u[4];
+    if (!rt_ds_op_setup(st, 4, a, 2, NULL, 4, -1, true, &pl, p, u, errcode, errbuf, errsz,
+                        "DS_ARGMAX_PART expects logits out B Vl W rank", "DS_ARGMAX_PART: invalid dims or slots"))
         return -1;
-    }
-    if (rt_ds_plan(&req, s, 2, -1, NULL, &pl, errcode, errbuf, errsz, "DS_ARGMAX_PART: invalid dims or slots") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 2, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr;
-    uint32_t uv = (uint32_t)req.p[1], uw = (uint32_t)req.p[2], ur = (uint32_t)req.p[3];
-    void *params[] = {&p0, &p1, &uv, &uw, &ur};
+    void *params[] = {&p[0], &p[1], &u[1], &u[2], &u[3]};
     return rt_ds_launch(st, RT_DS_FN_ARGMAX_PART, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_argmax_final(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[2];
-    W4cReq req = {.op = 5};
-    W4cPlan pl;
-    if (!rt_ds_slots(st, a, 2, s, NULL) || !rt_ds_parse_raw_ints(a + 2, 2, req.p)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_ARGMAX_FINAL expects cand tok B W");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 2, -1, NULL, &pl, errcode, errbuf, errsz, "DS_ARGMAX_FINAL: invalid dims or slots") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 2, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr;
-    uint32_t ub = (uint32_t)req.p[0], uw = (uint32_t)req.p[1];
-    void *params[] = {&p0, &p1, &ub, &uw};
+    W4cPlan pl; CUdeviceptr p[2]; uint32_t u[2];
+    if (!rt_ds_op_setup(st, 5, a, 2, NULL, 2, -1, true, &pl, p, u, errcode, errbuf, errsz,
+                        "DS_ARGMAX_FINAL expects cand tok B W", "DS_ARGMAX_FINAL: invalid dims or slots")) return -1;
+    void *params[] = {&p[0], &p[1], &u[0], &u[1]};
     return rt_ds_launch(st, RT_DS_FN_ARGMAX_FINAL, 1u, 1u, 1u, 64u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_w4_unpack(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3];
-    W4cReq req = {.op = 6};
-    W4cPlan pl;
-    if (!rt_ds_slots(st, a, 3, s, NULL) || !rt_ds_parse_raw_ints(a + 3, 2, req.p)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_W4_UNPACK_F32 expects packed scales out N K");
+    W4cPlan pl; CUdeviceptr p[3]; uint32_t u[2];
+    if (!rt_ds_op_setup(st, 6, a, 3, NULL, 2, -1, true, &pl, p, u, errcode, errbuf, errsz,
+                        "DS_W4_UNPACK_F32 expects packed scales out N K", "DS_W4_UNPACK_F32: invalid dims or slots"))
         return -1;
-    }
-    if (rt_ds_plan(&req, s, 3, -1, NULL, &pl, errcode, errbuf, errsz, "DS_W4_UNPACK_F32: invalid dims or slots") < 0) return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 3, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr;
-    uint32_t un = (uint32_t)req.p[0], uk = (uint32_t)req.p[1];
-    void *params[] = {&p0, &p1, &p2, &un, &uk};
+    void *params[] = {&p[0], &p[1], &p[2], &u[0], &u[1]};
     return rt_ds_launch(st, RT_DS_FN_UNPACK, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_add_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5];
     static const bool opt[5] = {false, true, false, true, false};
-    W4cReq req = {.op = 7};
-    W4cPlan pl;
-    double eps = 0;
-    if (!rt_ds_slots(st, a, 5, s, opt) || !rt_ds_parse_raw_ints(a + 5, 2, req.p) ||
-        !rt_ds_parse_f64(a[7], &eps) || !(eps >= 0.0) || !(eps < 1.0)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_ADD_RMSNORM expects x delta|0 w x_out|0 y M D eps");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 5, 3, s[0], &pl, errcode, errbuf, errsz, "DS_ADD_RMSNORM: invalid dims / slots / aliasing") < 0)
-        return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 5, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[5];
-    for (int i = 0; i < 5; ++i) p[i] = s[i] ? s[i]->dev_ptr : 0;
-    uint32_t ud = (uint32_t)req.p[1];
+    W4cPlan pl; CUdeviceptr p[5]; uint32_t u[2]; double eps = 0;
+    if (!rt_ds_op_setup(st, 7, a, 5, opt, 2, 3, rt_ds_parse_f64(a[7], &eps) && eps >= 0.0 && eps < 1.0,
+                        &pl, p, u, errcode, errbuf, errsz,
+                        "DS_ADD_RMSNORM expects x delta|0 w x_out|0 y M D eps",
+                        "DS_ADD_RMSNORM: invalid dims / slots / aliasing")) return -1;
     float fe = (float)eps;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &ud, &fe};
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &u[1], &fe};
     return rt_ds_launch(st, RT_DS_FN_ADD_RMSNORM, (unsigned)pl.gx, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
 }
 
 static int rt_ds_moe_gu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5];
-    W4cReq req = {.op = 8};
-    W4cPlan pl;
-    if (!rt_ds_slots(st, a, 5, s, NULL) || !rt_ds_parse_raw_ints(a + 5, 5, req.p)) {
-        RT_DS_ERR("ERR_INVALID_ARG", "DS_MOE_GU_W4 expects x packed scales ids inter T I D E K");
-        return -1;
-    }
-    if (rt_ds_plan(&req, s, 5, -1, NULL, &pl, errcode, errbuf, errsz, "DS_MOE_GU_W4: invalid dims / slots / aliasing") < 0)
-        return -1;
-    if (!rt_ds_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 5, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[5];
-    for (int i = 0; i < 5; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t ui = (uint32_t)req.p[1], ud = (uint32_t)req.p[2], ue = (uint32_t)req.p[3], uk = (uint32_t)req.p[4];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &ui, &ud, &ue, &uk};
+    W4cPlan pl; CUdeviceptr p[5]; uint32_t u[5];
+    if (!rt_ds_op_setup(st, 8, a, 5, NULL, 5, -1, true, &pl, p, u, errcode, errbuf, errsz,
+                        "DS_MOE_GU_W4 expects x packed scales ids inter T I D E K",
+                        "DS_MOE_GU_W4: invalid dims / slots / aliasing")) return -1;
+    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &u[1], &u[2], &u[3], &u[4]};
     return rt_ds_launch(st, RT_DS_FN_MOE_GU, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 128u, params, errcode, errbuf, errsz);
 }
 
@@ -378,7 +344,7 @@ static int rt_ds_load_window(RtState *st, char **a, char *errcode, char *errbuf,
     RtStFile *f = rt_ds_loader_file(st, a[0], "DS_LOAD_WINDOW", &s, errcode, errbuf, errsz);
     if (!f) return -1;
     RtSlot *dst = NULL;
-    uint64_t off = 0, n = 0, end = 0;
+    uint64_t off = 0;
     RtStQuantSrc q;
     int ti = rt_st_quant_src(f, a[1], &q);
     if (ti == -2 || ti < 0 || !rt_l3_slot(st, a[2], false, &dst) || !rt_parse_u64(a[3], &off)) {
@@ -388,23 +354,25 @@ static int rt_ds_load_window(RtState *st, char **a, char *errcode, char *errbuf,
     const RtStTensor *t = &f->tensors[ti];
     int trt = rt_st_dtypes[t->dtype].rt;
     int sc = trt >= 0 ? rt_st_float_code((RtDtype)trt) : -1, dc = rt_st_float_code(dst->dtype);
-    if (t->rank != 2 || sc < 0 || dc < 0 || !rt_ds_mul3(q.nr, q.nc, 1, &n) || __builtin_add_overflow(off, n, &end) ||
-        end > (uint64_t)dst->numel) {
+    int64_t wreq[11] = {t->rank, trt, sc, dc, dst->dtype, (int64_t)rt_st_dtypes[t->dtype].size,
+                        (int64_t)rt_dtype_size(dst->dtype), (int64_t)q.nr, (int64_t)q.nc, (int64_t)off, dst->numel};
+    RtDsWinPlan wpl;
+    if (w10_pm_ds_load_window_plan((const uint8_t *)wreq, (int64_t)sizeof(wreq), (uint8_t *)&wpl, (int64_t)sizeof(wpl)) < 0) {
         RT_DS_ERR("ERR_INVALID_ARG", "DS_LOAD_WINDOW: 2-D float tensor window must fit the float slot");
         return -1;
     }
-    CUdeviceptr d = dst->dev_ptr + (CUdeviceptr)(off * rt_dtype_size(dst->dtype));
-    if ((RtDtype)trt == dst->dtype) return rt_st_quant_upload(st, s, f, &q, d, errcode, errbuf, errsz) ? 1 : -1;
+    CUdeviceptr d = dst->dev_ptr + (CUdeviceptr)wpl.dst_byte_off;
+    if (!wpl.need_conv) return rt_st_quant_upload(st, s, f, &q, d, errcode, errbuf, errsz) ? 1 : -1;
     CUdeviceptr tmp = 0;
     size_t talloc = 0;
-    if (!rt_cuda_alloc_dev(st, (size_t)(n * (uint64_t)rt_st_dtypes[t->dtype].size), &tmp, &talloc)) {
+    if (!rt_cuda_alloc_dev(st, (size_t)wpl.tmp_bytes, &tmp, &talloc)) {
         RT_DS_ERR("ERR_OOM", "DS_LOAD_WINDOW: temporary device buffer allocation failed");
         return -1;
     }
     bool ok = rt_st_quant_upload(st, s, f, &q, tmp, errcode, errbuf, errsz);
     if (ok) {
-        void *params[] = {&tmp, &d, &n, &sc, &dc};
-        ok = rt_st_launch(st, s->fn_convert, n < ((uint64_t)1 << 26) ? n : ((uint64_t)1 << 26), params, errcode, errbuf, errsz) > 0;
+        void *params[] = {&tmp, &d, &wpl.n, &sc, &dc};
+        ok = rt_st_launch(st, s->fn_convert, wpl.conv_n, params, errcode, errbuf, errsz) > 0;
     }
     if (!st->poisoned) (void)rt_cuda_sync(st);
     rt_cuda_free_dev(st, tmp, talloc);
@@ -413,19 +381,24 @@ static int rt_ds_load_window(RtState *st, char **a, char *errcode, char *errbuf,
 
 static bool rt_ds_ct_tensor(RtState *st, RtStState *s, const RtStFile *f, const char *base, uint64_t rows,
                             uint64_t cols, int *ip, int *is, char *errcode, char *errbuf, size_t errsz) {
-    char np[192], ns[192], nshape[192];
-    snprintf(np, sizeof(np), "%s.weight_packed", base);
-    snprintf(ns, sizeof(ns), "%s.weight_scale", base);
-    snprintf(nshape, sizeof(nshape), "%s.weight_shape", base);
-    int a = rt_st_lookup(f, np), b = rt_st_lookup(f, ns), c = rt_st_lookup(f, nshape);
-    if (a < 0 || b < 0 || c < 0) { RT_DS_ERR("ERR_NOT_FOUND", "compressed-tensors weight %.150s not found", base); return false; }
-    const RtStTensor *tp = &f->tensors[a], *ts = &f->tensors[b], *tsh = &f->tensors[c];
-    int prt = rt_st_dtypes[tp->dtype].rt, srt = rt_st_dtypes[ts->dtype].rt;
+    char nm[3][192];
+    int64_t blen = base ? (int64_t)strlen(base) : -1;
+    int idx[3] = {-1, -1, -1};
+    for (int k = 0; k < 3; ++k) {
+        if (blen < 0 || w10_pm_ds_fmt_ct_name((const uint8_t *)base, blen, k, (uint8_t *)nm[k], sizeof(nm[k])) < 0 ||
+            (idx[k] = rt_st_lookup(f, nm[k])) < 0) {
+            RT_DS_ERR("ERR_NOT_FOUND", "compressed-tensors weight %.150s not found", base ? base : "");
+            return false;
+        }
+    }
+    const RtStTensor *tp = &f->tensors[idx[0]], *ts = &f->tensors[idx[1]], *tsh = &f->tensors[idx[2]];
+    int srt = rt_st_dtypes[ts->dtype].rt;
+    int64_t creq[14] = {(int64_t)rows, (int64_t)cols, rt_st_dtypes[tp->dtype].rt, tp->rank, (int64_t)tp->shape[0],
+                        (int64_t)tp->shape[1], srt, srt >= 0 ? rt_st_float_code((RtDtype)srt) : -1, ts->rank,
+                        (int64_t)ts->shape[0], (int64_t)ts->shape[1], rt_st_dtypes[tsh->dtype].rt, tsh->rank,
+                        (int64_t)tsh->shape[0]};
     int64_t shape[2] = {0, 0};
-    bool ok = (prt == (int)DT_I32 || prt == (int)DT_U32) && tp->rank == 2 && tp->shape[0] == rows &&
-              tp->shape[1] == cols / 8u && srt >= 0 && rt_st_float_code((RtDtype)srt) >= 0 && ts->rank == 2 &&
-              ts->shape[0] == rows && ts->shape[1] == cols / 128u && rt_st_dtypes[tsh->dtype].rt == (int)DT_I64 &&
-              tsh->rank == 1 && tsh->shape[0] == 2u;
+    bool ok = w10_pm_ds_ct_validate((const uint8_t *)creq, (int64_t)sizeof(creq)) == 0;
     if (ok) {
         const RtStShard *sh = &f->shards[tsh->shard];
         ok = rt_st_upload(st, s, sh, sh->data_off + tsh->begin, 16u, 0, shape, errcode, errbuf, errsz) &&
@@ -435,7 +408,7 @@ static bool rt_ds_ct_tensor(RtState *st, RtStState *s, const RtStFile *f, const 
         if (!errcode[0]) RT_DS_ERR("ERR_INVALID_ARG", "compressed-tensors weight %.150s: bad dtype or shape", base);
         return false;
     }
-    *ip = a; *is = b;
+    *ip = idx[0]; *is = idx[1];
     return true;
 }
 
@@ -489,49 +462,55 @@ static bool rt_ds_scales_f32(RtState *st, RtStState *s, const RtStTensor *t, CUd
 
 typedef struct { int layer; uint32_t I, i0, If, D; CUdeviceptr cbuf, raw; } RtDsMoeGeom;
 
+static bool rt_ds_pack_w4t(RtState *st, CUdeviceptr cb, CUdeviceptr dst, uint32_t n, uint32_t k, uint64_t words,
+                           char *errcode, char *errbuf, size_t errsz) {
+    void *pp[] = {&cb, &dst, &n, &k, &k};
+    return rt_st_launch(st, st->cu.fn_w4t_pack, words, pp, errcode, errbuf, errsz) > 0;
+}
+
+static bool rt_ds_moe_proj_plan(RtState *st, RtStState *s, const RtStFile *f, const RtDsMoeGeom *g, int ge, int proj,
+                                uint64_t is_down, uint64_t k, uint64_t rows, uint64_t cols, const RtStTensor **ots,
+                                const RtStShard **oshp, const RtStShard **oshs, RtDsMoeSlicePlan *sp,
+                                char *errcode, char *errbuf, size_t errsz) {
+    char base[160]; int ip = -1, is = -1;
+    if (w10_pm_ds_fmt_expert_base(g->layer, ge, proj, (uint8_t *)base, sizeof(base)) < 0) {
+        RT_DS_ERR("ERR_INVALID_ARG", "DS_LOAD_MOE_W4: invalid expert projection slice");
+        return false;
+    }
+    if (!rt_ds_ct_tensor(st, s, f, base, rows, cols, &ip, &is, errcode, errbuf, errsz)) return false;
+    const RtStTensor *tp = &f->tensors[ip], *ts = &f->tensors[is];
+    *ots = ts; *oshp = &f->shards[tp->shard]; *oshs = &f->shards[ts->shard];
+    uint64_t sr[9] = {is_down, k, g->I, g->i0, g->If, g->D, (uint64_t)rt_st_dtypes[ts->dtype].size,
+                      (*oshp)->data_off + tp->begin, (*oshs)->data_off + ts->begin};
+    if (w10_pm_ds_moe_slice_plan((const uint8_t *)sr, (int64_t)sizeof(sr), (uint8_t *)sp, (int64_t)sizeof(*sp)) != 0) {
+        RT_DS_ERR("ERR_INVALID_ARG", "DS_LOAD_MOE_W4: invalid expert projection slice");
+        return false;
+    }
+    return true;
+}
+
 static bool rt_ds_load_gate_up(RtState *st, RtStState *s, const RtStFile *f, const RtDsMoeGeom *g, int ge,
                                CUdeviceptr dpgu, CUdeviceptr dsgu, char *errcode, char *errbuf, size_t errsz) {
-    static const char *const proj[2] = {"gate_proj", "up_proj"};
-    uint64_t wrow = (uint64_t)g->D / 8u * 4u, srow_n = g->D / 128u;
+    RtDsMoeSlicePlan sp = {0};
     for (int k = 0; k < 2; ++k) {
-        char base[160];
-        int ip = -1, is = -1;
-        snprintf(base, sizeof(base), "model.layers.%d.mlp.experts.%d.%s", g->layer, ge, proj[k]);
-        if (!rt_ds_ct_tensor(st, s, f, base, g->If, g->D, &ip, &is, errcode, errbuf, errsz)) return false;
-        const RtStTensor *tp = &f->tensors[ip], *ts = &f->tensors[is];
-        const RtStShard *shp = &f->shards[tp->shard], *shs = &f->shards[ts->shard];
-        uint64_t es = rt_st_dtypes[ts->dtype].size;
-        if (!rt_st_upload(st, s, shp, shp->data_off + tp->begin + (uint64_t)g->i0 * wrow, (uint64_t)g->I * wrow,
-                          g->cbuf + (uint64_t)k * g->I * wrow, NULL, errcode, errbuf, errsz) ||
-            !rt_st_upload(st, s, shs, shs->data_off + ts->begin + (uint64_t)g->i0 * srow_n * es,
-                          (uint64_t)g->I * srow_n * es, g->raw, NULL, errcode, errbuf, errsz) ||
-            !rt_ds_scales_f32(st, s, ts, g->raw, dsgu + (uint64_t)k * g->I * srow_n * 4u, (uint64_t)g->I * srow_n,
-                              errcode, errbuf, errsz)) return false;
+        const RtStTensor *ts = NULL; const RtStShard *shp = NULL, *shs = NULL;
+        if (!rt_ds_moe_proj_plan(st, s, f, g, ge, k, 0, (uint64_t)k, g->If, g->D, &ts, &shp, &shs, &sp, errcode, errbuf, errsz) ||
+            !rt_st_upload(st, s, shp, sp.w_off, sp.w_len, g->cbuf + sp.w_cbuf_off, NULL, errcode, errbuf, errsz) ||
+            !rt_st_upload(st, s, shs, sp.s_off, sp.s_len, g->raw, NULL, errcode, errbuf, errsz) ||
+            !rt_ds_scales_f32(st, s, ts, g->raw, dsgu + sp.s_dst_off, sp.s_n, errcode, errbuf, errsz)) return false;
     }
-    uint32_t n2 = 2u * g->I, k = g->D;
-    CUdeviceptr cb = g->cbuf;
-    void *pp[] = {&cb, &dpgu, &n2, &k, &k};
-    return rt_st_launch(st, st->cu.fn_w4t_pack, rt_w4t_packed_words(n2, k), pp, errcode, errbuf, errsz) > 0;
+    return rt_ds_pack_w4t(st, g->cbuf, dpgu, 2u * g->I, g->D, sp.pack_words, errcode, errbuf, errsz);
 }
 
 static bool rt_ds_load_down(RtState *st, RtStState *s, const RtStFile *f, const RtDsMoeGeom *g, int ge,
                             CUdeviceptr dpdn, CUdeviceptr dsdn, char *errcode, char *errbuf, size_t errsz) {
-    char base[160];
-    int ip = -1, is = -1;
-    snprintf(base, sizeof(base), "model.layers.%d.mlp.experts.%d.down_proj", g->layer, ge);
-    if (!rt_ds_ct_tensor(st, s, f, base, g->D, g->If, &ip, &is, errcode, errbuf, errsz)) return false;
-    const RtStTensor *tp = &f->tensors[ip], *ts = &f->tensors[is];
-    const RtStShard *shp = &f->shards[tp->shard], *shs = &f->shards[ts->shard];
-    uint64_t es = rt_st_dtypes[ts->dtype].size;
-    uint64_t wrow = (uint64_t)g->If / 8u * 4u, wcol = (uint64_t)g->i0 / 8u * 4u, wlen = (uint64_t)g->I / 8u * 4u;
-    uint64_t srow = (uint64_t)g->If / 128u * es, scol = (uint64_t)g->i0 / 128u * es, slen = (uint64_t)g->I / 128u * es;
-    if (!rt_ds_upload_strided(st, s, shp, shp->data_off + tp->begin, g->D, wrow, wcol, wlen, g->cbuf, errcode, errbuf, errsz) ||
-        !rt_ds_upload_strided(st, s, shs, shs->data_off + ts->begin, g->D, srow, scol, slen, g->raw, errcode, errbuf, errsz) ||
-        !rt_ds_scales_f32(st, s, ts, g->raw, dsdn, (uint64_t)g->D * (g->I / 128u), errcode, errbuf, errsz)) return false;
-    uint32_t n = g->D, k = g->I;
-    CUdeviceptr cb = g->cbuf;
-    void *pp[] = {&cb, &dpdn, &n, &k, &k};
-    return rt_st_launch(st, st->cu.fn_w4t_pack, rt_w4t_packed_words(n, k), pp, errcode, errbuf, errsz) > 0;
+    const RtStTensor *ts = NULL; const RtStShard *shp = NULL, *shs = NULL;
+    RtDsMoeSlicePlan sp = {0};
+    if (!rt_ds_moe_proj_plan(st, s, f, g, ge, 2, 1, 0, g->D, g->If, &ts, &shp, &shs, &sp, errcode, errbuf, errsz) ||
+        !rt_ds_upload_strided(st, s, shp, sp.w_off, g->D, sp.w_pitch, sp.w_col, sp.w_len, g->cbuf, errcode, errbuf, errsz) ||
+        !rt_ds_upload_strided(st, s, shs, sp.s_off, g->D, sp.s_pitch, sp.s_col, sp.s_len, g->raw, errcode, errbuf, errsz) ||
+        !rt_ds_scales_f32(st, s, ts, g->raw, dsdn, sp.s_n, errcode, errbuf, errsz)) return false;
+    return rt_ds_pack_w4t(st, g->cbuf, dpdn, g->D, g->I, sp.pack_words, errcode, errbuf, errsz);
 }
 
 static int rt_ds_load_moe_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
@@ -575,34 +554,23 @@ static int rt_ds_load_moe_w4(RtState *st, char **a, char *errcode, char *errbuf,
 
 static int rt_cuda_deepseek_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
                                          size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "DS_", 3) != 0) return 0;
+    if (verb[0] != 'D' || verb[1] != 'S' || verb[2] != '_') return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"DS_PREPARE", 0}, {"DS_YARN_TABLE", 12}, {"DS_MLA_PREP", 13}, {"DS_MLA_ATTN", 19}, {"DS_ROUTE", 11},
-        {"DS_ARGMAX_PART", 6}, {"DS_ARGMAX_FINAL", 4}, {"DS_W4_UNPACK_F32", 5}, {"DS_LOAD_WINDOW", 4},
-        {"DS_LOAD_MOE_W4", 12}, {"DS_ADD_RMSNORM", 8}, {"DS_MOE_GU_W4", 10},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) { RT_DS_ERR("ERR_PARSE", "unknown DS verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_DS_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs); return -1; }
+    int64_t vlen = 0;
+    while (vlen < 32 && verb[vlen]) ++vlen;
+    int64_t vid = w10_pm_ds_classify_verb((const uint8_t *)verb, vlen, ntoks);
+    if (vid == 0) return 0;
+    if (vid == -1) { RT_DS_ERR("ERR_PARSE", "unknown DS verb"); return -1; }
+    if (vid <= -100) { RT_DS_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)(-vid - 100)); return -1; }
     if (!rt_l3_supported(st)) { RT_DS_ERR("ERR_UNSUPPORTED", "DS verbs require an sm_80+ NVIDIA CUDA device"); return -1; }
     char **a = toks + 3;
-    switch (vi) {
-        case 0: return rt_ds_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        case 1: return rt_ds_yarn_table(st, a, payload, psz, errcode, errbuf, errsz);
-        case 2: return rt_ds_mla_prep(st, a, errcode, errbuf, errsz);
-        case 3: return rt_ds_mla_attn(st, a, errcode, errbuf, errsz);
-        case 4: return rt_ds_route(st, a, errcode, errbuf, errsz);
-        case 5: return rt_ds_argmax_part(st, a, errcode, errbuf, errsz);
-        case 6: return rt_ds_argmax_final(st, a, errcode, errbuf, errsz);
-        case 7: return rt_ds_w4_unpack(st, a, errcode, errbuf, errsz);
-        case 8: return rt_ds_load_window(st, a, errcode, errbuf, errsz);
-        case 9: return rt_ds_load_moe_w4(st, a, errcode, errbuf, errsz);
-        case 10: return rt_ds_add_rmsnorm(st, a, errcode, errbuf, errsz);
-        default: return rt_ds_moe_gu(st, a, errcode, errbuf, errsz);
-    }
+    if (vid == 1) return rt_ds_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vid == 2) return rt_ds_yarn_table(st, a, payload, psz, errcode, errbuf, errsz);
+    static int (*const ops[10])(RtState *, char **, char *, char *, size_t) = {
+        rt_ds_mla_prep, rt_ds_mla_attn, rt_ds_route, rt_ds_argmax_part, rt_ds_argmax_final,
+        rt_ds_w4_unpack, rt_ds_load_window, rt_ds_load_moe_w4, rt_ds_add_rmsnorm, rt_ds_moe_gu,
+    };
+    return ops[vid - 3](st, a, errcode, errbuf, errsz);
 }
 
 static void rt_ds_cleanup(RtState *st) {
