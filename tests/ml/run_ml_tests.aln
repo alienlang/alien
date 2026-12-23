@@ -1959,6 +1959,7 @@
           (list "W2C PathGuard + FP8 + AsyncCkpt + RecSys E2E freestanding leaves (nm -u, .so, UBSan)" "tests/ml/ffi/m18_w2c_ckpt_wire_fs_test.aln" "M18_W2C_CKPT_WIRE_FS_OK")
           (list "W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/ffi/m18_w2d_kernels_xform_fs_test.aln" "M18_W2D_KERNELS_XFORM_FS_OK")
           (list "W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/ffi/m18_w2g_ffi_moe_awq_fs_test.aln" "M18_W2G_FFI_MOE_AWQ_FS_OK")
+          (list "W7 DLPack/FeatPrep/Interact freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "tests/ml/m18_w7_dlpack_feat_fs_test.aln" "M18_W7_DLPACK_FEAT_FS_OK")
           (list "W2E Video DiT + Jagged Attn + DeltaNet freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w2e_video_jagged_deltanet_fs_test.aln" "M18_W2E_VIDEO_JAGGED_DELTANET_FS_OK")
           (list "W2F NVFP4 + TTS + FLUX + ViT-Fused + Quant-Suite freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w2f_nvfp4_tts_flux_fs_test.aln" "M18_W2F_NVFP4_TTS_FLUX_FS_OK")
           (list "W2H rt_common / rt_dist / rt_dist_shm_dma / rt_dist_graph freestanding leaves" "tests/ml/ffi/m18_w2h_common_dist_fs_test.aln" "M18_W2H_COMMON_DIST_FS_OK")

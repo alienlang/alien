@@ -3,6 +3,10 @@
 
 #include "rt_common.h"
 
+#ifndef ALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES
+#error "ext/ml/rt_interact_ops.h requires freestanding Alien-S leaf object rt_w7_interact_leaves.o (-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES)"
+#endif
+
 #if defined(__AVX512F__) || defined(__AVX2__)
 #include <fenv.h>
 #include <immintrin.h>
@@ -25,31 +29,25 @@
  * and round differently while computing the same interaction.
  * ------------------------------------------------------------------------- */
 
+_Static_assert(sizeof(int64_t) == 8 && sizeof(size_t) == 8 && sizeof(bool) == 1 &&
+               sizeof(float) == 4 && RT_POOL_MAX_THREADS > 0 && RT_POOL_MAX_THREADS <= 64, "interact ABI");
+
+extern int64_t w7in_compute_dims(int64_t nb, int64_t nt_f, int64_t nd, int64_t is_bwd,
+                                 uint8_t *out_dims, int64_t out_dims_len);
+extern int64_t w7in_choose_threads(int64_t nb, int64_t out_dim, int64_t nd, int64_t pool_nt, int64_t max_nt);
+extern int64_t w7in_batch_range(int64_t nb, int64_t tid, int64_t nt, uint8_t *out_range, int64_t out_range_len);
+
 static inline bool rt_interact_compute_dims(int64_t B, int64_t T, int64_t D,
                                             int64_t *out_P, int64_t *out_dim,
                                             int64_t *out_dense_n, int64_t *out_sparse_n,
                                             int64_t *out_fwd_n) {
-    if (B < 0 || T < 0 || D < 0) return false;
-    int64_t M = 0;
-    if (__builtin_add_overflow(T, 1, &M)) return false;
-    int64_t half_a = (T & 1) ? T : (T >> 1);
-    int64_t half_b = (T & 1) ? (M >> 1) : M;
-    int64_t P = 0;
-    if (__builtin_mul_overflow(half_a, half_b, &P)) return false;
-    int64_t od = 0;
-    if (__builtin_add_overflow(D, P, &od)) return false;
-    int64_t dn = 0, bt = 0, sn = 0, fn = 0;
-    if (__builtin_mul_overflow(B, D, &dn) ||
-        __builtin_mul_overflow(B, T, &bt) ||
-        __builtin_mul_overflow(bt, D, &sn) ||
-        __builtin_mul_overflow(B, od, &fn)) {
-        return false;
-    }
-    *out_P = P;
-    *out_dim = od;
-    *out_dense_n = dn;
-    *out_sparse_n = sn;
-    *out_fwd_n = fn;
+    int64_t dims[6] = {0};
+    if (!w7in_compute_dims(B, T, D, 0, (uint8_t *)dims, (int64_t)sizeof(dims))) return false;
+    *out_P = dims[0];
+    *out_dim = dims[1];
+    *out_dense_n = dims[2];
+    *out_sparse_n = dims[3];
+    *out_fwd_n = dims[4];
     return true;
 }
 
@@ -65,20 +63,12 @@ typedef struct {
 } RtInteractFwdCtx;
 
 static inline int rt_interact_choose_threads(RtState *st, int64_t B, int64_t out_dim, int64_t D) {
-    if (B < 4) return 1;
-    int64_t work = 0;
-    bool large = __builtin_mul_overflow(B, out_dim, &work) ||
-                 (D > 0 && __builtin_mul_overflow(work, D, &work)) ||
-                 work >= 8192;
-    if (!large) return 1;
-    if (!st->pool.initialized) {
+    int64_t nt = w7in_choose_threads(B, out_dim, D, st->pool.initialized ? st->pool.nthreads : 0, RT_POOL_MAX_THREADS);
+    if (nt == 0) {
         rt_pool_init(&st->pool);
+        nt = w7in_choose_threads(B, out_dim, D, st->pool.nthreads, RT_POOL_MAX_THREADS);
     }
-    int nt = st->pool.nthreads;
-    if (nt <= 1) return 1;
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    if ((int64_t)nt > B) nt = (int)B;
-    return nt;
+    return nt > 1 ? (int)nt : 1;
 }
 
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -462,10 +452,9 @@ static RT_INTERACT_NOINLINE void rt_interact_dot_fwd_worker_trapsafe(void *vctx,
     int64_t B = c->B, T = c->T, D = c->D, P = c->P, out_dim = c->out_dim;
     int64_t M = T + 1;
     if (!B || !out_dim) return;
-    int64_t chunk = (B + nthreads - 1) / nthreads;
-    int64_t b_start = (int64_t)tid * chunk;
-    int64_t b_end = b_start + chunk;
-    if (b_end > B) b_end = B;
+    int64_t br[2] = {0, 0};
+    if (!w7in_batch_range(B, tid, nthreads, (uint8_t *)br, (int64_t)sizeof(br))) return;
+    int64_t b_start = br[0], b_end = br[1];
 
     _Alignas(64) float vt[RT_INTERACT_K_TILE * RT_INTERACT_LANES];
     for (int64_t b = b_start; b < b_end; ++b) {
@@ -518,10 +507,9 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
     int64_t B = c->B, T = c->T, D = c->D, P = c->P, out_dim = c->out_dim;
     int64_t M = T + 1;
     if (!B || !out_dim) return;
-    int64_t chunk = (B + nthreads - 1) / nthreads;
-    int64_t b_start = (int64_t)tid * chunk;
-    int64_t b_end = b_start + chunk;
-    if (b_end > B) b_end = B;
+    int64_t br[2] = {0, 0};
+    if (!w7in_batch_range(B, tid, nthreads, (uint8_t *)br, (int64_t)sizeof(br))) return;
+    int64_t b_start = br[0], b_end = br[1];
 
 #if defined(__AVX512F__) || defined(__AVX2__)
     _Alignas(64) float vt[RT_INTERACT_K_TILE * RT_INTERACT_LANES];
@@ -570,42 +558,45 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
 #undef RT_INTERACT_LANES
 #endif
 
+static int rt_interact_prep(RtState *st, const RtSlot *dout, const RtSlot *dense, const RtSlot *sparse,
+                            int64_t B, int64_t T, int64_t D, bool is_bwd, int64_t dims[6],
+                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    const char *op = is_bwd ? "INTERACT_DOT_BWD" : "INTERACT_DOT_FWD";
+    if (st->is_cuda || (dout && dout->is_cuda) || (dense && dense->is_cuda) || (sparse && sparse->is_cuda)) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU %s not supported on CUDA backend", op);
+        return -1;
+    }
+    if ((is_bwd && !dout) || !dense || !sparse) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale %s handle", op);
+        return -1;
+    }
+    if ((is_bwd && dout->dtype != DT_F32) || dense->dtype != DT_F32 || sparse->dtype != DT_F32) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s requires f32 inputs", op);
+        return -1;
+    }
+    if (!w7in_compute_dims(B, T, D, is_bwd ? 1 : 0, (uint8_t *)dims, (int64_t)(6 * sizeof(int64_t)))) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s invalid or overflowing dims", op);
+        return -1;
+    }
+    if ((is_bwd && dout->numel < dims[4]) || dense->numel < dims[2] || sparse->numel < dims[3]) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_RANGE", "%s input tensor too small", op);
+        return -1;
+    }
+    int slot = rt_alloc_slot_ex(st, DT_F32, is_bwd ? dims[5] : dims[4], false, out_h, errbuf, errsz);
+    if (slot < 0) rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
+    return slot;
+}
+
 static bool rt_op_interact_dot_fwd(RtState *st, const RtSlot *dense, const RtSlot *sparse,
                                    int64_t B, int64_t T, int64_t D,
                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (dense && dense->is_cuda) || (sparse && sparse->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU INTERACT_DOT_FWD not supported on CUDA backend");
-    }
-    if (!dense || !sparse) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale INTERACT_DOT_FWD handle");
-    }
-    if (dense->dtype != DT_F32 || sparse->dtype != DT_F32) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "INTERACT_DOT_FWD requires f32 inputs");
-    }
-    int64_t P = 0, out_dim = 0, dense_n = 0, sparse_n = 0, out_numel = 0;
-    if (!rt_interact_compute_dims(B, T, D, &P, &out_dim, &dense_n, &sparse_n, &out_numel)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "INTERACT_DOT_FWD invalid or overflowing dims");
-    }
-    if (dense->numel < dense_n || sparse->numel < sparse_n) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "INTERACT_DOT_FWD input tensor too small");
-    }
-
-    int slot = rt_alloc_slot_ex(st, DT_F32, out_numel, false, out_h, errbuf, errsz);
-    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
-    if (out_numel == 0) return true;
-
-    RtInteractFwdCtx ctx;
-    ctx.dense = (const float *)dense->host_ptr;
-    ctx.sparse = (const float *)sparse->host_ptr;
-    ctx.out = (float *)st->slots[slot].host_ptr;
-    ctx.B = B;
-    ctx.T = T;
-    ctx.D = D;
-    ctx.P = P;
-    ctx.out_dim = out_dim;
-
-    int nt = rt_interact_choose_threads(st, B, out_dim, D);
-    rt_pool_run(&st->pool, nt, rt_interact_dot_fwd_worker, &ctx);
+    int64_t dims[6] = {0};
+    int slot = rt_interact_prep(st, NULL, dense, sparse, B, T, D, false, dims, out_h, errcode, errbuf, errsz);
+    if (slot < 0) return false;
+    if (dims[4] == 0) return true;
+    RtInteractFwdCtx ctx = {(const float *)dense->host_ptr, (const float *)sparse->host_ptr,
+                            (float *)st->slots[slot].host_ptr, B, T, D, dims[0], dims[1]};
+    rt_pool_run(&st->pool, rt_interact_choose_threads(st, B, dims[1], D), rt_interact_dot_fwd_worker, &ctx);
     return true;
 }
 
@@ -978,11 +969,9 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
     const RtInteractBwdCtx *c = (const RtInteractBwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D, out_dim = c->out_dim;
     int64_t M = T + 1;
-    int64_t chunk = (B + nthreads - 1) / nthreads;
-    int64_t b_start = (int64_t)tid * chunk;
-    int64_t b_end = b_start + chunk;
-    if (b_end > B) b_end = B;
-    if (b_start >= b_end || D == 0) return;
+    int64_t br[2] = {0, 0};
+    if (D == 0 || !w7in_batch_range(B, tid, nthreads, (uint8_t *)br, (int64_t)sizeof(br))) return;
+    int64_t b_start = br[0], b_end = br[1];
 
     float *d_dense_all = c->out_packed;
     float *d_sparse_all = c->out_packed + c->dense_n;
@@ -1018,7 +1007,7 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
 #if defined(__AVX512F__)
         if (M <= 64) {
             int64_t p = 0;
-                for (int64_t r = 0; r < M; ++r) {
+            for (int64_t r = 0; r < M; ++r) {
                 G_sym[r * M + r] = 0.0f;
                 for (int64_t c_idx = r + 1; c_idx < M; ++c_idx) {
                     float g = gp[p++];
@@ -1032,7 +1021,6 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
                 x_ptrs[i] = sb + (i - 1) * D;
                 dx_ptrs[i] = d_sparse_b + (i - 1) * D;
             }
-
             /* 32-column strips (2 ZMMs x 8 rows = 16 ZMM accumulators). */
             int64_t d0 = 0;
             for (; d0 + 32 <= D; d0 += 32) {
@@ -1243,42 +1231,14 @@ static bool rt_op_interact_dot_bwd(RtState *st, const RtSlot *dout,
                                    const RtSlot *dense, const RtSlot *sparse,
                                    int64_t B, int64_t T, int64_t D,
                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (dout && dout->is_cuda) || (dense && dense->is_cuda) || (sparse && sparse->is_cuda)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU INTERACT_DOT_BWD not supported on CUDA backend");
-    }
-    if (!dout || !dense || !sparse) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale INTERACT_DOT_BWD handle");
-    }
-    if (dout->dtype != DT_F32 || dense->dtype != DT_F32 || sparse->dtype != DT_F32) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "INTERACT_DOT_BWD requires f32 inputs");
-    }
-    int64_t P = 0, out_dim = 0, dense_n = 0, sparse_n = 0, dout_n = 0, packed_n = 0;
-    if (!rt_interact_compute_dims(B, T, D, &P, &out_dim, &dense_n, &sparse_n, &dout_n) ||
-        __builtin_add_overflow(dense_n, sparse_n, &packed_n)) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "INTERACT_DOT_BWD invalid or overflowing dims");
-    }
-    if (dout->numel < dout_n || dense->numel < dense_n || sparse->numel < sparse_n) {
-        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "INTERACT_DOT_BWD input tensor too small");
-    }
-
-    int slot = rt_alloc_slot_ex(st, DT_F32, packed_n, false, out_h, errbuf, errsz);
-    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
-    if (packed_n == 0) return true;
-
-    RtInteractBwdCtx ctx;
-    ctx.dout = (const float *)dout->host_ptr;
-    ctx.dense = (const float *)dense->host_ptr;
-    ctx.sparse = (const float *)sparse->host_ptr;
-    ctx.out_packed = (float *)st->slots[slot].host_ptr;
-    ctx.B = B;
-    ctx.T = T;
-    ctx.D = D;
-    ctx.P = P;
-    ctx.out_dim = out_dim;
-    ctx.dense_n = dense_n;
-
-    int nt = rt_interact_choose_threads(st, B, out_dim, D);
-    rt_pool_run(&st->pool, nt, rt_interact_dot_bwd_worker, &ctx);
+    int64_t dims[6] = {0};
+    int slot = rt_interact_prep(st, dout, dense, sparse, B, T, D, true, dims, out_h, errcode, errbuf, errsz);
+    if (slot < 0) return false;
+    if (dims[5] == 0) return true;
+    RtInteractBwdCtx ctx = {(const float *)dout->host_ptr, (const float *)dense->host_ptr,
+                            (const float *)sparse->host_ptr, (float *)st->slots[slot].host_ptr,
+                            B, T, D, dims[0], dims[1], dims[2]};
+    rt_pool_run(&st->pool, rt_interact_choose_threads(st, B, dims[1], D), rt_interact_dot_bwd_worker, &ctx);
     return true;
 }
 
