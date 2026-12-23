@@ -13,6 +13,8 @@
 ;;;   9. Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB (3 MiB cap trims pooled 1 MiB slabs to
 ;;;      the 1 MiB floor during a single unbounded 600 ms idle wait with no intermediate wake)
 
+(import acr_test_helpers :as th)
+
 ;; Fail immediately with a phase-specific diagnostic message.
 (def- fail ((msg str)) -> i64
   (error (cat "FAIL t65_acr_oldgen_pool_inline_poll: " msg)))
@@ -252,70 +254,12 @@
 ;; Phase 7: M2 Regression -- Cold-Reclaimed TC & Split-VMA Detach/Re-Attach
 ;; ---------------------------------------------------------------------------
 
-;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57))
-         (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
-
-;; Read a KiB field such as "VmSize:" from /proc/self/status, or -1 if unavailable.
-(def- read-status-kb ((key str)) -> i64 (!io !fs-ro)
-  (let* ((s (read-file "/proc/self/status"))
-         (i (string-find s key 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find s "\n" i)))
-        (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
-
-;; True when path is an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
-;; One NUL byte, the /proc/self/environ record separator.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
-
-;; Value of name in /proc/self/environ, or "".
-(def- env-of ((name str)) -> str !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    ""
-    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
-           (k (string-find env (cat (nul-str) name "=") 0))
-           (s (fx+ k (fx+ (len name) 2)))
-           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
-      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
-
-;; True when dir/name is a non-group/world-writable executable regular file in a safe dir.
-(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
-  (let ((d (sys-stat dir))
-        (p (cat dir "/" name)))
-    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
-
-;; Locate qemu-aarch64 when running an AArch64 child without binfmt_misc.
-(def- find-qemu () -> (? str) !fs-ro
-  (let ((q (env-of "QEMU_AARCH64"))
-        (home (env-of "HOME")))
-    (cond
-      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
-      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
-      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
-      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
-      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
-      (t nil))))
-
 ;; Re-exec self with extra env bindings and a CLI mode flag, supporting qemu-aarch64 transparently.
 (def- reexec-self ((env-kvs (list str)) (mode-flag str) (tmo-s str)) -> (list any) (!io !fs-ro !exec)
   (let* ((exe (nth 0 (sys-argv)))
          (pre (append (list "/usr/bin/timeout" tmo-s "/usr/bin/env") env-kvs))
          (r0 (sys-exec (append pre (list exe "--" mode-flag)) ""))
-         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (th/find-qemu) nil)))
     (if (null q) r0 (sys-exec (append pre (list q exe "--" mode-flag)) ""))))
 
 ;; Split-VMA receiver that adopts a linearly moved 128 KiB !i64-vec (MREMAP_FIXED -> TC+184=1), notifies parent,
@@ -492,9 +436,9 @@
     (send-all gb 'round)
     (await-tag n 'ack)
     (recv-timeout 80)
-    (let ((r0 (read-status-kb "VmRSS:")))
+    (let ((r0 (th/read-status-kb "VmRSS:")))
       (cold-alt-rounds ga gb n 4)
-      (let ((dr (fx- (read-status-kb "VmRSS:") r0)))
+      (let ((dr (fx- (th/read-status-kb "VmRSS:") r0)))
         (send-all ga 'die)
         (send-all gb 'die)
         (await-tag (fx* n 2) 'bye)
@@ -578,7 +522,7 @@
 (def- minflt () -> i64 !fs-ro
   (let* ((st (read-file "/proc/self/stat"))
          (p (string-find st ") " 0)))
-    (if (fx< p 0) -1 (first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
+    (if (fx< p 0) -1 (th/first-int st (tok-at st (fx+ p 2) 7) (len st) 0 nil))))
 
 ;; True when this executable is an x86-64 ELF (e_machine 62) and the host does not back every anonymous mapping
 ;; with transparent huge pages, so a fresh old-gen mapping costs one minor fault per 4 KiB page it touches.
@@ -631,13 +575,13 @@
          (a (big-slab-wave ws))
          (b (big-slab-wave ws))
          (_i1 (recv-match ((:after 320) 0)))
-         (ra (read-status-kb "VmRSS:"))
+         (ra (th/read-status-kb "VmRSS:"))
          (c (big-slab-wave ws))
          (_i2 (recv-match ((:after 320) 0)))
-         (rc (read-status-kb "VmRSS:"))
-         (cap-env (env-of "ALIEN_ACR_OLD_POOL_CAP"))
+         (rc (th/read-status-kb "VmRSS:"))
+         (cap-env (th/env-of "ALIEN_ACR_OLD_POOL_CAP"))
          (small-cap (and (fx> (len cap-env) 0)
-                         (let ((v (first-int cap-env 0 (len cap-env) 0 nil)))
+                         (let ((v (th/first-int cap-env 0 (len cap-env) 0 nil)))
                            (and (fx>= v 0) (fx< v 16777216))))))
     (send-all ws 'zero)
     (collect-sum 8 0)
