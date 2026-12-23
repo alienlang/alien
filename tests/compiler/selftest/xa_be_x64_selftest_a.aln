@@ -1330,6 +1330,120 @@
                (str (list jt-neg mv-neg mv8-neg unw-neg trp-pos w127-pos w128-neg and-ok bt-pos bt-neg
                           bt-tf-neg bt-ex-neg nc-tf-neg nc-190-neg gcd-rax-ok xor0-ok enc-ok)))))))
 
+;; In-place scans have no separate clear to protect them from an unsafe retarget.
+;; Exercise adjacent, nonadjacent and read-modify-write copy folds with the same inputs.
+(def- xa-be-x64-bitscan-copy-ok-p (op partial)
+  (let* ((scan (list op 7 7)) (to-ax (list op 0 7))
+         (copy (list scan '(1 11 7) '(33 11 63) '(23 0 11) '(21)))
+         (gap (list scan '(11 1 8) '(1 0 7) '(23 0 1) '(21)))
+         (rmw (list scan '(33 7 63) '(1 0 7) '(21))))
+    (and (fx= (xa-be-x64-lv-prod-dst scan) (if partial -1 7))
+         (equal (xa-be-x64-liveness-opt copy)
+           (if partial copy (list (list op 11 7) '(33 11 63) '(23 0 11) '(21))))
+         (equal (xa-be-x64-liveness-opt gap)
+           (if partial gap (list to-ax '(11 1 8) '(23 0 1) '(21))))
+         (equal (xa-be-x64-liveness-opt rmw)
+           (if partial rmw (list to-ax '(33 0 63) '(21)))))))
+
+;; A retarget must keep a distinct source, and a copy may absorb only its own producer.
+(def- xa-be-x64-bitscan-retarget-ok-p (op partial)
+  (let ((dist (list (list op 7 6) '(1 0 7) '(21)))
+        (mis (list (list op 1 6) '(1 0 7) '(23 0 1) '(21))))
+    (and (equal (xa-be-x64-liveness-opt dist) (if partial dist (list (list op 0 6) '(21))))
+         (equal (xa-be-x64-liveness-opt mis) mis))))
+
+;; True when the liveness pass leaves every fixture in `xs` unchanged.
+(def- xa-be-x64-bitscan-keep-all-p (xs)
+  (or (null xs)
+      (and (equal (xa-be-x64-liveness-opt (car xs)) (car xs))
+           (xa-be-x64-bitscan-keep-all-p (cdr xs)))))
+
+;; A taken nonzero edge uses a different rewrite from the fall-through case. An R11
+;; source is not proven nonzero at the scan, since the guard reloads R11 first.
+(def- xa-be-x64-bitscan-taken-ok-p (op src)
+  (let* ((head (list (list 28 src src) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (scan (list op 7 src)) (tail (list scan '(1 0 7) '(21)))
+         (in (append head (list '(4 11 64) scan '(76 "e" 7 11) '(1 0 7) '(21)))))
+    (equal (xa-be-x64-liveness-opt in)
+      (cond ((fx= src 11) in) ((fx= src 7) (append head tail))
+            (t (append head (cons '(163 7 7) tail)))))))
+
+;; Keep the guard when the taken edge does not prove the source nonzero, when the move
+;; fires on nonzero, when R11 stays live, or when the guard shape does not match.
+(def- xa-be-x64-bitscan-taken-neg-p (op src)
+  (let* ((scan (list op 7 src)) (tl '((1 0 7) (21)))
+         (nz (list (list 28 src src) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (z (list (list 28 src src) '(5 "e" 31) '(4 0 64) '(21) '(0 31)))
+         (c5 (list (list 10 src 5) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (g (list '(4 11 64) scan '(76 "e" 7 11))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append z g tl) (append c5 g tl)
+            (append nz (list '(4 11 64) scan '(76 "ne" 7 11)) tl)
+            (append nz g '((1 0 7) (3 8 0 11) (21)))
+            (append nz (list '(3 11 0 7) scan '(76 "e" 7 11)) tl)
+            (append nz (list '(4 2 64) scan '(76 "e" 7 11) '(1 0 7) '(3 8 0 2) '(21)))
+            (append nz (list '(4 11 64) (list op 7 2) '(76 "e" 7 11)) tl)))))
+
+;; On the nonzero fall-through of a JE, keep the scan and its clear, drop dead earlier
+;; writes of the scan destination and R11, and keep RAX live into the continuation.
+(def- xa-be-x64-bitscan-ft-ok-p (op src)
+  (let* ((dist (not (fx= src 7))) (test (list 28 src src)) (scan (list op 7 src))
+         (tail (list scan '(23 0 7) '(21) '(0 31) '(4 0 64) '(21)))
+         (pre (append '((4 0 37) (4 11 5)) (if dist (list '(4 7 5) test) (list test))))
+         (in (append pre (list '(5 "e" 31) '(4 11 64) scan '(76 "e" 7 11)) (cdr tail)))
+         (out (append (list '(4 0 37) test '(5 "e" 31))
+                (if dist (cons '(163 7 7) tail) tail))))
+    (equal (xa-be-x64-liveness-opt in) out)))
+
+;; Keep the fall-through guard after a JNE, a nonzero compare, a move that fires on
+;; nonzero, or a ZF reader that is not a branch.
+(def- xa-be-x64-bitscan-ft-neg-p (op src)
+  (let* ((test (list 28 src src)) (scan (list op 7 src))
+         (tl '((23 0 7) (21) (0 31) (4 0 64) (21)))
+         (g (list '(4 11 64) scan '(76 "e" 7 11))))
+    (xa-be-x64-bitscan-keep-all-p
+      (list (append (list '(4 0 37) test '(5 "ne" 31)) g tl)
+            (append (list '(4 0 37) (list 10 src 5) '(5 "e" 31)) g tl)
+            (append (list '(4 0 37) test '(5 "e" 31) '(4 11 64) scan '(76 "ne" 7 11)) tl)
+            (append (list test '(76 "e" 2 3)) g '((1 0 7) (3 8 0 2) (21)))))))
+
+;; Live RFLAGS at a taken target, on the fall-through, at a jcc in the next block, or at a
+;; CF reader must keep the flag-setting test or xor; dead or ZF-only flags still fold it.
+(def- xa-be-x64-bitscan-flags-ok-p (op)
+  (let ((head '((23 0 6) (28 0 0) (5 "ne" 31))))
+    (and (xa-be-x64-bitscan-keep-all-p
+           (list (append head '((21) (0 31) (5 "b" 32) (21) (0 32) (4 0 19) (21)))
+                 (append head '((21) (0 31) (76 "b" 0 7) (21)))
+                 (append head '((76 "b" 0 7) (21) (0 31) (21)))
+                 (list (list op 7 6) '(33 7 63) '(0 31) '(5 "e" 32) '(4 0 19) '(21)
+                       '(0 32) '(21))
+                 '((23 0 6) (28 0 0) (76 "b" 0 7) (21))))
+         (equal (xa-be-x64-liveness-opt (append head '((21) (0 31) (1 0 7) (21))))
+           '((23 0 6) (5 "ne" 31) (21) (0 31) (1 0 7) (21)))
+         (equal (xa-be-x64-liveness-opt '((23 0 6) (28 0 0) (76 "e" 0 7) (21)))
+           '((23 0 6) (76 "e" 0 7) (21))))))
+
+;; Run every guard and fall-through case for one scan with distinct and aliased sources.
+(def- xa-be-x64-bitscan-guard-ok-p (op)
+  (and (xa-be-x64-bitscan-taken-ok-p op 6) (xa-be-x64-bitscan-taken-ok-p op 7)
+       (xa-be-x64-bitscan-taken-ok-p op 11)
+       (xa-be-x64-bitscan-taken-neg-p op 6) (xa-be-x64-bitscan-taken-neg-p op 7)
+       (xa-be-x64-bitscan-ft-ok-p op 6) (xa-be-x64-bitscan-ft-ok-p op 7)
+       (xa-be-x64-bitscan-ft-neg-p op 6) (xa-be-x64-bitscan-ft-neg-p op 7)
+       (xa-be-x64-bitscan-flags-ok-p op)))
+
+;; Bit scan copy folds, retargets, nonzero guards and RFLAGS liveness in the x64 liveness pass.
+(def xa-be-x64-bitscan-copy-selftest ()
+  (let ((r (list (xa-be-x64-bitscan-copy-ok-p 78 t) (xa-be-x64-bitscan-copy-ok-p 139 t)
+                 (xa-be-x64-bitscan-copy-ok-p 69 nil) (xa-be-x64-bitscan-copy-ok-p 189 nil)
+                 (xa-be-x64-bitscan-retarget-ok-p 78 t) (xa-be-x64-bitscan-retarget-ok-p 139 t)
+                 (xa-be-x64-bitscan-retarget-ok-p 69 nil)
+                 (xa-be-x64-bitscan-retarget-ok-p 189 nil)
+                 (xa-be-x64-bitscan-guard-ok-p 78) (xa-be-x64-bitscan-guard-ok-p 139))))
+    (if (member nil r)
+      (error (cat "x64 selftest: bit scan copy fold or guard regression " (str r)))
+      t)))
+
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 ;; Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
@@ -1384,8 +1498,8 @@
          (eq (at r-ddb-wrap 0) 'ok) (equal (at r-ddb-wrap 1) ir-ddb-wrap)
          (eq (at r-ddb-257 0) 'ok) (equal (at r-ddb-257 1) ir-ddb-257))))
 
-;; Main x86-64 backend selftest suite.
-(def xa-be-x64-selftest () (!try)
+;; Run the standalone peephole, lowering and AIR unit selftests before the module checks.
+(def- xa-be-x64-selftest-units () (!try)
   (let* ((_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
          (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
          (_sw-live-check (xa-be-x64-sw-live-selftest))
@@ -1399,6 +1513,7 @@
          (_nz-clz-check (xa-be-x64-nz-clz-selftest))
          (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
          (_lea11-inv-check (xa-be-x64-lea11-inv-selftest))
+         (_bs-copy (xa-be-x64-bitscan-copy-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
@@ -1411,7 +1526,13 @@
          (_sp-promote-check (xa-be-x64-sp-promote-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          (_fev-funcall-check
-           (if (xa-fev-funcall-selftest) t (error "xa-fev selftest: funcall/lam-union/metering regression")))
+           (if (xa-fev-funcall-selftest) t
+             (error "xa-fev selftest: funcall/lam-union/metering regression"))))
+    t))
+
+;; Main x86-64 backend selftest suite.
+(def xa-be-x64-selftest () (!try)
+  (let* ((_unit-checks (xa-be-x64-selftest-units))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
          (abi-cons (xa-be-x64-rt-abi "rt_b_cons"))
