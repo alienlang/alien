@@ -36,14 +36,15 @@
         "docs/assets/alien-ml-icon.svg" "docs/assets/alien-ml-icon-dark.svg"
         "docs/assets/alien-touch-icon.svg" "docs/assets/alien-touch-icon-dark.svg"
         "docs/assets/alien-os-icon.svg" "docs/assets/alien-os-icon-dark.svg"))
-;; Toolchain sources (Makefile module lists plus the alien / alien-run CLI trees) feeding the snapshot build.
-(def- pg-toolchain-paths () -> (list str) (list "Makefile" "tools/xa_cli.aln" "tools/alien_cli" "tools/xa_run.aln" "tools/run"))
+;; Toolchain sources (Makefile module lists plus the tools/common, alien, and alien-run trees) for the snapshot build.
+(def- pg-toolchain-paths () -> (list str)
+  (list "Makefile" "tools/common" "tools/xa_cli.aln" "tools/alien_cli" "tools/xa_run.aln" "tools/run"))
 ;; Every git-tracked playground build input (sources, imported lib/, ext/touch/, compiler src/, toolchain, assets, SVGs).
 (def- pg-input-paths () -> (list str)
   (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
                 "lib" "ext/touch" "src")
           (pg-toolchain-paths) (pg-brand-svgs)))
-;; Paths archived into the isolated build snapshot (inputs with only the assembled compiler source, plus the E2E suite).
+;; Paths archived into the isolated build snapshot: inputs with only the assembled compiler source, plus the E2E suite.
 (def- snapshot-paths () -> (list str)
   (append (list "examples/alienpic/playground" "examples/alienpic/assets" "examples/alien_os/os_wasm_live.aln"
                 "lib" "ext/touch" "src/xa_compiler_all.aln" "tests/web")
@@ -314,7 +315,65 @@
          (st (equal (mk-var-rhs (list "Y := b \\\\" "X := a") "X") "a") "Makefile: an even trailing backslash run is not a continuation")
          (st (equal (mk-var-rhs (list "define BODY" "ifdef FOO" "endef" "X := a") "X") "a") "Makefile: ifdef inside define..endef is body text")
          (st (equal (mk-var-rhs (list "define BODY" "X := b" "endif" "endef" "X := a") "X") "") "Makefile: assignment text inside define still fails closed")
-         (st (null (expand-mk-list "")) "Makefile: empty module list fails closed"))))
+         (mk-list-self-test))))
+;; Checks `expand-mk-list` on mixed plain-word / `$(addprefix ...)` module lists and its fail-closed rejections.
+(def- mk-list-self-test ((fails i64)) -> i64 !io
+  (->> fails
+         (st (equal (expand-mk-list "lead.aln $(addprefix tools/c/xa_,core.aln bundle.aln) tools/xa_cli.aln")
+                    (list "lead.aln" "tools/c/xa_core.aln" "tools/c/xa_bundle.aln" "tools/xa_cli.aln"))
+             "Makefile list: leading and trailing bare tokens around $(addprefix ...) (live CLI_MODULES shape)")
+         (st (equal (expand-mk-list "a.aln $(addprefix p/,b c)\td.aln  $(addprefix q/,e) f.aln")
+                    (list "a.aln" "p/b" "p/c" "d.aln" "q/e" "f.aln"))
+             "Makefile list: multiple $(addprefix ...) segments with bare tokens between them")
+         (st (equal (expand-mk-list "$(addprefix p/, a  b ) c") (list "p/a" "p/b" "c"))
+             "Makefile list: leading $(addprefix ...) segment")
+         (st (null (expand-mk-list "$(addprefix p/,a)$(addprefix q/,b)")) "Makefile list: glued segments fail closed")
+         (st (equal (expand-mk-list " a  b ") (list "a" "b")) "Makefile list: plain tokens only")
+         (st (null (expand-mk-list "")) "Makefile list: empty module list fails closed")
+         (st (null (expand-mk-list " \t ")) "Makefile list: blank-only module list fails closed")
+         (st (null (expand-mk-list "$(addprefix a,$(addprefix b,c))")) "Makefile list: nested addprefix fails closed")
+         (st (null (expand-mk-list "a $(wildcard tools/*.aln)")) "Makefile list: unknown $(wildcard ...) fails closed")
+         (st (null (expand-mk-list "$(addprefixx p,a)")) "Makefile list: look-alike function name fails closed")
+         (st (null (expand-mk-list "a $( b")) "Makefile list: stray $( fails closed")
+         (st (null (expand-mk-list "a ) b")) "Makefile list: stray ) fails closed")
+         (st (null (expand-mk-list "$(addprefix p/,a) b)")) "Makefile list: trailing unmatched ) fails closed")
+         (st (null (expand-mk-list "a $b")) "Makefile list: stray $ fails closed")
+         (st (null (expand-mk-list "$(addprefix p/ a b)")) "Makefile list: missing comma fails closed")
+         (st (null (expand-mk-list "$(addprefix a,b")) "Makefile list: unclosed $(addprefix a,b fails closed")
+         (st (null (expand-mk-list "$(addprefix a,b c $(addprefix d,e)"))
+             "Makefile list: unclosed segment before another fails closed")
+         (st (null (expand-mk-list "$(addprefix ,a)")) "Makefile list: empty prefix fails closed")
+         (st (null (expand-mk-list "$(addprefix p q,a)")) "Makefile list: whitespace inside the prefix fails closed")
+         (st (null (expand-mk-list "$(addprefix p/, )")) "Makefile list: empty item list fails closed")
+         (st (null (expand-mk-list "$(addprefix p/,a,b)")) "Makefile list: extra comma in items fails closed")
+         (st (null (expand-mk-list "$(addprefix p/,a)b")) "Makefile list: token glued after ) fails closed")
+         (st (null (expand-mk-list "x$(addprefix p/,a)")) "Makefile list: token glued before $( fails closed")
+         (st (null (expand-mk-list "a.aln # note")) "Makefile list: inline comment fails closed")
+         (st (and (equal (first-uncovered (pg-toolchain-paths) (snapshot-paths)) "")
+                  (equal (first-uncovered (pg-toolchain-paths) (pg-input-paths)) ""))
+             "toolchain paths flow into both the build snapshot and the watched inputs")
+         (st (fx= (len (uncovered-module (list "tools/common/a.aln" "tools/alien_cli/b.aln" "tools/xa_cli.aln"))) 0)
+             "module coverage: tools/common, tools/alien_cli, and tools/xa_cli.aln are snapshot + watched")
+         (st (equal (uncovered-module (list "tools/run/xa_run_core.aln" "tools/elsewhere/x.aln"))
+                    "tools/elsewhere/x.aln")
+             "module coverage: a module outside every root is reported")
+         (st (equal (uncovered-module (list "src/xa_air.aln")) "src/xa_air.aln")
+             "module coverage: watched-only src/ module is not snapshotted")
+         (st (equal (first-uncovered (list "tools/commonx/a.aln") (list "tools/common")) "tools/commonx/a.aln")
+             "module coverage: a sibling sharing a root's name prefix is not covered")
+         (st (equal (uncovered-module (list "tools/xa_cli.aln" "tools/common/../../tests/web/sample.aln"))
+                    "tools/common/../../tests/web/sample.aln")
+             "module coverage: `..` segments cannot escape a covered root")
+         (st (equal (expand-mk-list "tools/common/../../tests/web/sample.aln tools/xa_cli.aln")
+                    (list "tools/common/../../tests/web/sample.aln" "tools/xa_cli.aln"))
+             "module coverage: the `..` repro expands verbatim, so the coverage check is what rejects it")
+         (st (and (not (safe-rel-path-p "/tools/xa_cli.aln")) (not (safe-rel-path-p "tools//xa_cli.aln"))
+                  (not (safe-rel-path-p "tools/common/")) (not (safe-rel-path-p "./tools/xa_cli.aln"))
+                  (not (safe-rel-path-p "tools/./xa_cli.aln")) (not (safe-rel-path-p "..")) (not (safe-rel-path-p ""))
+                  (safe-rel-path-p "tools/common/xa_make_scan.aln") (safe-rel-path-p "tools/.hidden/a..b.aln"))
+             "module paths: leading /, //, trailing /, `.` and `..` segments, and empty paths are rejected")
+         (st (equal (uncovered-module (list "tools/run/./xa_run_core.aln")) "tools/run/./xa_run_core.aln")
+             "module coverage: a `.` segment fails closed")))
 ;; ===========================================================================
 ;; Imperative shell: scrubbed git, fetch, wait, snapshot, build, gate, stage, publish
 ;; ===========================================================================
@@ -541,25 +600,60 @@
 (def- mk-var-rhs ((ls (list str)) (v str)) -> str
   (if (mk-raw-unsafe-p ls) ""
     (let ((r (mk-var-loop (mk-logical-lines ls nil nil) v 0 0 nil t))) (if (at r 0) (at r 1) ""))))
-;; True when no token contains a make expansion (`$` or parentheses).
-(def- plain-tokens-p ((ts (list str))) -> bool
-  (or (null ts) (and (not (s/contains (car ts) "$")) (not (s/contains (car ts) "(")) (not (s/contains (car ts) ")"))
-                     (plain-tokens-p (cdr ts)))))
-;; Prefixes every item with pfx.
-(def- prefix-all ((pfx str) (xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (prefix-all pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
-;; Expands `[$(addprefix P,a b ...)] tok ...` module lists; returns nil on any other make construct (fail closed).
-(def- expand-mk-list ((rhs str)) -> (list str)
-  (cond
-    ((fx= (len rhs) 0) nil)
-    ((not (s/starts-with rhs "$(addprefix "))
-     (let ((ts (s/split-ws rhs))) (if (plain-tokens-p ts) ts nil)))
-    (t
-     (let* ((cm (string-find rhs "," 0)) (cp (if (fx< cm 0) -1 (string-find rhs ")" cm))))
-       (if (fx< cp 0) nil
-         (let ((items (s/split-ws (sub rhs (fx+ cm 1) cp))) (rest (s/split-ws (sub rhs (fx+ cp 1) (len rhs)))))
-           (if (and (plain-tokens-p items) (plain-tokens-p rest))
-             (append (prefix-all (sub rhs 12 cm) items nil) rest) nil)))))))
+;; True when byte b may appear in a plain make word: printable non-blank ASCII other than `#`, `$`, `(`, `)`, `,`, `\`
+;; (comments, expansions, function syntax, and escapes all fail closed).
+(def- mk-word-byte-p ((b i64)) -> bool
+  (and (fx> b 32) (fx< b 127) (not (fx= b 35)) (not (fx= b 36)) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 44))
+       (not (fx= b 92))))
+;; Index just past the run of plain make word bytes in s0 starting at i, bounded by n.
+(def- mk-word-end ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (mk-word-byte-p (byte s0 i))) (mk-word-end s0 (fx+ i 1) n) i))
+;; Index of the first non-blank (space/tab) byte of s0 at or after i, bounded by n.
+(def- mk-skip-blanks-to ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s0 i) 32) (fx= (byte s0 i) 9))) (mk-skip-blanks-to s0 (fx+ i 1) n) i))
+;; Scans rhs[i..n) left to right, consing expanded paths onto reversed acc. Inside an `$(addprefix P,...)` item list,
+;; pfx is P and cp the index of its closing `)` (cp < 0 at top level). Returns nil on any unsupported construct.
+(def- mk-list-loop ((rhs str) (i i64) (n i64) (pfx str) (cp i64) (acc (list str))) -> (list str)
+  (let* ((end (if (fx< cp 0) n cp)) (j (mk-skip-blanks-to rhs i end)))
+    (cond ((and (fx>= cp 0) (fx= j cp))
+           (let ((k (fx+ cp 1)))
+             (if (or (fx= k n) (fx= (byte rhs k) 32) (fx= (byte rhs k) 9)) (mk-list-loop rhs k n "" -1 acc) nil)))
+          ((fx= j n) (if (null acc) nil (reverse acc)))
+          ((and (fx< cp 0) (string-eq-at rhs j "$(addprefix ")) (mk-open-addprefix rhs j n acc))
+          (t (let ((e (mk-word-end rhs j end)))
+               (if (or (fx= e j) (and (fx< e end) (not (fx= (byte rhs e) 32)) (not (fx= (byte rhs e) 9))))
+                 nil
+                 (mk-list-loop rhs e n pfx cp (cons (cat pfx (sub rhs j e)) acc))))))))
+;; Opens the `$(addprefix P,a b ...)` segment at rhs[j]: P must be one non-empty plain word ending at the first `,`, and
+;; the item list up to the next `)` must hold at least one word. Scanning is O(input bytes); expansion is O(input +
+;; output bytes).
+(def- mk-open-addprefix ((rhs str) (j i64) (n i64) (acc (list str))) -> (list str)
+  (let* ((ps (fx+ j 12)) (cm (string-find rhs "," ps)) (cp (if (fx< cm 0) -1 (string-find rhs ")" cm))))
+    (if (and (fx> cm ps) (fx= (mk-word-end rhs ps cm) cm) (fx> cp cm) (fx< (mk-skip-blanks-to rhs (fx+ cm 1) cp) cp))
+      (mk-list-loop rhs (fx+ cm 1) n (sub rhs ps cm) cp acc)
+      nil)))
+;; Expands plain words and `$(addprefix P,a b ...)` segments in any order in O(input + output bytes); nil (fail closed)
+;; on empty output or any other make construct.
+(def- expand-mk-list ((rhs str)) -> (list str) (mk-list-loop rhs 0 (len rhs) "" -1 nil))
+;; True when repo-relative path p equals some root in roots or lies under it as a directory.
+(def- path-covered-p ((p str) (roots (list str))) -> bool
+  (and (not (null roots))
+       (or (equal p (car roots)) (s/starts-with p (cat (car roots) "/")) (path-covered-p p (cdr roots)))))
+;; True when no `/`-separated segment in xs is empty, `.`, or `..`.
+(def- safe-segs-p ((xs (list str))) -> bool
+  (or (null xs)
+      (and (not (equal (car xs) "")) (not (equal (car xs) ".")) (not (equal (car xs) "..")) (safe-segs-p (cdr xs)))))
+;; True when p is a normalized repo-relative path: non-empty, no leading/trailing `/`, no `//`, `.`, or `..` segments
+;; (so `tools/common/../../x` can never pass a prefix check).
+(def- safe-rel-path-p ((p str)) -> bool (and (fx> (len p) 0) (safe-segs-p (s/split-char p 47))))
+;; First path in ps that is unsafe or outside roots, or "" when every path is covered.
+(def- first-uncovered ((ps (list str)) (roots (list str))) -> str
+  (cond ((null ps) "")
+        ((and (safe-rel-path-p (car ps)) (path-covered-p (car ps) roots)) (first-uncovered (cdr ps) roots))
+        (t (car ps))))
+;; First Makefile module path that is unsafe or missing from the build snapshot or watched inputs ("" when all covered).
+(def- uncovered-module ((mods (list str))) -> str
+  (let ((s0 (first-uncovered mods (snapshot-paths)))) (if (fx> (len s0) 0) s0 (first-uncovered mods (pg-input-paths)))))
 ;; Concatenates snapshot modules (newline-separated, trailing newline) into `<snap>/<out>` like the Makefile assembly rules.
 (def- assemble-modules ((snap str) (mods (list str)) (out str)) -> bool (!fs !fs-ro !try)
   (need (and (not (null mods)) (all-files-p snap mods)) (cat "snapshot is missing a module listed for " out))
@@ -593,6 +687,9 @@
   (let* ((mk (sh/sys-which "make")) (outs (list "build/xa_cli_all.aln" "build/xa_run_all.aln"))
          (mods (mk-file-modules (sh/path-join snap "Makefile"))) (cli (at mods 0)) (run (at mods 1)))
     (need (and (not (null cli)) (not (null run))) "snapshot toolchain: CLI_MODULES / RUN_MODULES must each have exactly one unconditional `:=` assignment (no overrides, appends, conditionals, includes, .RECIPEPREFIX, or control whitespace)")
+    (let ((miss (uncovered-module (append cli run))))
+      (need (fx= (len miss) 0)
+            (cat "snapshot toolchain: module " miss " is outside the build snapshot or watched inputs")))
     (if (null mk)
       (progn (print "[..] make not found: assembling snapshot CLI/RUN modules from the strict Pure-Alien Makefile parse")
              (need (and (assemble-modules snap cli (car outs)) (assemble-modules snap run (cadr outs))) "snapshot toolchain: module assembly failed"))
@@ -777,11 +874,14 @@
                      ((equal mode "print-sha") (progn (print live) 0))
                      (t (run-check root o live))))))))
 ;; `--print-mk-modules`: prints the Pure-Alien fallback parser's CLI_MODULES then RUN_MODULES expansions of `<root>/Makefile`
-;; (one space-separated line each, for equivalence checks against GNU make), or fails closed with exit 1.
+;; (one space-separated line each, for equivalence checks against GNU make), or fails closed with exit 1 (also when a
+;; module path is unnormalized or lies outside the build snapshot or the watched inputs).
 (def- print-mk-modules ((root str)) -> i64 (!io !fs-ro !try)
-  (let* ((mods (mk-file-modules (sh/path-join root "Makefile"))) (cli (at mods 0)) (run (at mods 1)))
-    (if (or (null cli) (null run)) (fail "Makefile CLI_MODULES / RUN_MODULES are not unambiguously parseable")
-      (progn (print (string-join cli " ")) (print (string-join run " ")) 0))))
+  (let* ((mods (mk-file-modules (sh/path-join root "Makefile"))) (cli (at mods 0)) (run (at mods 1))
+         (miss (uncovered-module (append cli run))))
+    (cond ((or (null cli) (null run)) (fail "Makefile CLI_MODULES / RUN_MODULES are not unambiguously parseable"))
+          ((fx> (len miss) 0) (fail (cat "Makefile module " miss " is outside the build snapshot or watched inputs")))
+          (t (progn (print (string-join cli " ")) (print (string-join run " ")) 0)))))
 ;; Prints each watched input path on its own line.
 (def- print-lines ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
 ;; Main CLI entry point.

@@ -36,6 +36,7 @@ on:
       - 'ext/touch/**'
       - 'src/**'
       - 'Makefile'
+      - 'tools/common/**'
       - 'tools/xa_cli.aln'
       - 'tools/alien_cli/**'
       - 'tools/xa_run.aln'
