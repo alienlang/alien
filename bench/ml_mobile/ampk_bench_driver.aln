@@ -12,16 +12,30 @@
 (extern-c c-mono-ns "ampk_bench_mono_ns" () -> u64)
 (extern-c c-snap-paging "ampk_bench_snap_paging" ((out-ru4 c-ptr) (out-ap5 c-ptr)) -> void)
 (extern-c c-read-p-cap "ampk_bench_read_p_cap" ((path c-ptr)) -> u32)
-(extern-c c-open "ampk_bench_open" ((path c-ptr) (threads u32) (weights u32) (backend u32) (mpol u32)
-                                    (ftier c-ptr) (ceiling u64) (nopin u32) (out-m c-ptr)
-                                    (ebuf c-ptr) (ecap u64)) -> i32)
-(extern-c c-sample-greedy "ampk_bench_sample_greedy" ((m c-ptr) (out-tok c-ptr)) -> i32)
+(extern-c c-is-phys-ios "ampk_bench_is_physical_ios" () -> i32)
+(extern-c c-open-path "ampk_open_path" ((path c-ptr) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
+(extern-c c-sample "ampk_sample" ((m c-ptr) (samp c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
 (extern-c c-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
 (extern-c c-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 (extern-c c-metal-profile "ampk_metal_active_profile" ((m c-ptr)) -> u32)
 (extern-c c-close "ampk_close" ((m c-ptr)) -> void)
+
+;; Initialize greedy ampk_sampling struct at samp48 ({0.0, 0, 1.0, 0.0, 1.0, 0u}).
+(def- init-greedy-samp ((samp int)) -> i64 (!ffi)
+  (ffi-memset samp 0 48)
+  (ffi-write-f64 samp 0 0.0)
+  (ffi-write-i32 samp 8 0)
+  (ffi-write-f64 samp 16 1.0)
+  (ffi-write-f64 samp 24 0.0)
+  (ffi-write-f64 samp 32 1.0)
+  (ffi-write-u64 samp 40 0)
+  0)
+
+;; Invoke ampk_sample with pre-initialized greedy sampling config at tmp+32 and error slot err.
+(def- sample-greedy ((m int) (tmp int) (out-tok int) (err int)) -> i64 (!ffi)
+  (c-sample m (ffi-ptr-add tmp 32) out-tok err))
 
 ;; Parsed CLI configuration for one timing trial (ok=nil indicates invalid flags).
 (struct BenchCfg
@@ -319,7 +333,7 @@
     (ffi-write-i32 v2p 0 0)
     (ffi-write-i32 v0p 0 99)
     (if (or (not (fx= (c-prefill m pbuf np err) 0))
-            (not (fx= (c-sample-greedy m t1p) 0)))
+            (not (fx= (sample-greedy m tmp t1p err) 0)))
       nil
       (let* ((l1 (c-logits m v1p))
              (v1 (ffi-read-i32 v1p 0)))
@@ -332,7 +346,7 @@
                     (not (= (c-logits m v0p) 0))
                     (not (fx= (ffi-read-i32 v0p 0) 0))
                     (not (fx= (c-prefill m pbuf np err) 0))
-                    (not (fx= (c-sample-greedy m t2p) 0)))
+                    (not (fx= (sample-greedy m tmp t2p err) 0)))
               nil
               (let* ((l2 (c-logits m v2p))
                      (v2 (ffi-read-i32 v2p 0)))
@@ -342,15 +356,14 @@
                      (fx= (ffi-crc32c l2 nb) h1b)
                      (fx= (c-reset m 0 err) 0))))))))))
 
-;; Run timed decode steps 2..gen-1 storing raw tokens & timestamps in pre-allocated rec (zero GC alloc, zero string fmt).
-;; Returns consumed decode pass count on success or -1 on append/sample error.
-(def- decode-loop ((m int) (step i64) (gen i64) (prev-del i64) (fbuf int) (has-fx bool) (tokp int)
+;; Run timed decode steps 2..gen-1 into pre-allocated rec (zero GC alloc); returns decode count or -1.
+(def- decode-loop ((m int) (step i64) (gen i64) (prev-del i64) (fbuf int) (has-fx bool) (tmp int) (tokp int)
                    (err int) (rec int) (dec-n i64)) -> i64 (!ffi)
   (if (fx>= step gen)
     dec-n
     (let* ((ps (c-mono-ns))
            (_st (ffi-write-i32 tokp 0 -1))
-           (ok (and (fx= (c-append m prev-del err) 0) (fx= (c-sample-greedy m tokp) 0))))
+           (ok (and (fx= (c-append m prev-del err) 0) (fx= (sample-greedy m tmp tokp err) 0))))
       (if (not ok)
         -1
         (let* ((st (ffi-read-i32 tokp 0))
@@ -362,7 +375,7 @@
           (ffi-write-i32 rec (fx+ base 4) dl)
           (ffi-write-u64 rec (fx+ base 16) ps)
           (ffi-write-u64 rec (fx+ base 24) pe)
-          (decode-loop m (fx+ step 1) gen dl fbuf has-fx tokp err rec (fx+ dec-n 1)))))))
+          (decode-loop m (fx+ step 1) gen dl fbuf has-fx tmp tokp err rec (fx+ dec-n 1)))))))
 
 ;; Locate first occurrence of eos-id in rec[0..gn-1] sampled field (+0); returns index >= 0 or -1 when absent.
 (def- find-eos-rec ((rec int) (i i64) (gn i64) (eos i64)) -> i64 (!ffi)
@@ -441,9 +454,7 @@
         (ffi-write-u8 p n 0)
         p))))
 
-;; Run timed prefill, bridge, and decode writing raw tokens/timestamps into pre-touched rec with zero GC allocation
-;; or string formatting before pg3, snap-mem-into, sampler stop, and model close.
-;; Returns 0 on success (teardown complete), 1 on post-teardown error, or 2 on pre-teardown error.
+;; Run timed prefill/bridge/decode into pre-touched rec with zero GC alloc; returns 0 ok, 1 post-err, 2 pre-err.
 (def- run-timed-body ((c BenchCfg) (m int) (warm bool) (rv i64) (pchunks i64) (pbuf int) (np i64)
                       (fbuf int) (has-fx bool) (tmp int) (err int) (pgs-buf int) (ms int) (rec int)
                       (t-open0 int) (t-open1 int) (smpl int) (spk-p int)) -> i64 (!io !ffi)
@@ -461,12 +472,12 @@
          (t-pre1 (c-mono-ns)))
     (if (not ok-pre)
       2
-      (progn
+      (let ((tokp tmp))
         (snap-paging-at pg-pre)
-        (ffi-write-i32 tmp 0 -1)
-        (if (not (fx= (c-sample-greedy m tmp) 0))
+        (ffi-write-i32 tokp 0 -1)
+        (if (not (fx= (sample-greedy m tmp tokp err) 0))
           2
-          (let* ((tok0 (ffi-read-i32 tmp 0))
+          (let* ((tok0 (ffi-read-i32 tokp 0))
                  (del0 (deliver-tok fbuf has-fx 0 tok0))
                  (t-ttft1 (c-mono-ns)))
             (snap-paging-at pg1)
@@ -475,10 +486,10 @@
             (ffi-write-i32 rec 8 del0)
             (ffi-write-u64 rec 16 t-ttft0)
             (ffi-write-u64 rec 24 t-ttft1)
-            (ffi-write-i32 tmp 0 -1)
-            (if (or (not (fx= (c-append m del0 err) 0)) (not (fx= (c-sample-greedy m tmp) 0)))
+            (ffi-write-i32 tokp 0 -1)
+            (if (or (not (fx= (c-append m del0 err) 0)) (not (fx= (sample-greedy m tmp tokp err) 0)))
               2
-              (let* ((tok1 (ffi-read-i32 tmp 0))
+              (let* ((tok1 (ffi-read-i32 tokp 0))
                      (del1 (deliver-tok fbuf has-fx 1 tok1))
                      (t-br1 (c-mono-ns)))
                 (snap-paging-at pg2)
@@ -486,7 +497,7 @@
                 (ffi-write-i32 rec 36 del1)
                 (ffi-write-u64 rec 48 t-ttft1)
                 (ffi-write-u64 rec 56 t-br1)
-                (let ((decp (decode-loop m 2 gn del1 fbuf has-fx tmp err rec 0)))
+                (let ((decp (decode-loop m 2 gn del1 fbuf has-fx tmp tokp err rec 0)))
                   (if (fx< decp 0)
                     2
                     (let* ((_p3 (snap-paging-at pg3))
@@ -521,8 +532,8 @@
          (fbuf (if has-fx (bm/xalloc (fx* (len flist) 4)) 0))
          (pbuf (bm/xalloc (fx* np 4)))
          (out-m (bm/xalloc 8))
-         (ebuf (bm/xalloc 256))
-         (tmp (bm/xalloc 32))
+         (opts (bm/xalloc 64))
+         (tmp (bm/xalloc 80))
          (err (bm/xalloc 32))
          (spk-p (bm/xalloc 8))
          (pgs-buf (bm/xalloc 432))
@@ -530,7 +541,7 @@
          (rec (bm/xalloc rec-bytes))
          (ret
            (if (or (= mp-buf 0) (= ft-buf 0) (and has-fx (= fbuf 0)) (= pbuf 0) (= out-m 0)
-                   (= ebuf 0) (= tmp 0) (= err 0) (= spk-p 0) (= pgs-buf 0) (= ms 0) (= rec 0))
+                   (= opts 0) (= tmp 0) (= err 0) (= spk-p 0) (= pgs-buf 0) (= ms 0) (= rec 0))
              (progn (print-err "[FAIL] ampk_bench_driver: out of memory") 1)
              (progn
                (if has-fx (write-i32-list fbuf 0 flist) 0)
@@ -538,14 +549,25 @@
                (bm/touch-zero pgs-buf 432)
                (bm/touch-zero ms 80)
                (bm/touch-zero rec rec-bytes)
+               (init-greedy-samp (ffi-ptr-add tmp 32))
+               (ffi-memset opts 0 64)
+               (ffi-memset err 0 16)
+               (ffi-write-ptr out-m 0 0)
                (let* ((wmode (parse-weights (BenchCfg-weights c)))
                       (bmode (parse-backend (BenchCfg-backend c)))
                       (mpmode (parse-mpol (BenchCfg-mpol c)))
+                      (_o1 (ffi-write-i32 opts 0 wmode))
+                      (_o2 (ffi-write-i32 opts 8 (BenchCfg-threads c)))
+                      (_o3 (ffi-write-i32 opts 12 bmode))
+                      (_o4 (ffi-write-u64 opts 16 (BenchCfg-ceiling c)))
+                      (_o5 (ffi-write-i32 opts 32 (if (fx= (c-is-phys-ios) 0) 1 0)))
+                      (_o6 (ffi-write-i32 opts 36 (if (fx= (BenchCfg-nopin c) 0) 0 1)))
+                      (_o7 (ffi-write-ptr opts 48 (if (fx> (len (BenchCfg-ftier c)) 0) ft-buf 0)))
+                      (_o8 (ffi-write-i32 opts 56 mpmode))
                       (smpl (c-sampler-start))
                       (_po (snap-paging-at pgs-buf))
                       (t-open0 (c-mono-ns))
-                      (orc (c-open mp-buf (BenchCfg-threads c) wmode bmode mpmode
-                                   ft-buf (BenchCfg-ceiling c) (BenchCfg-nopin c) out-m ebuf 256))
+                      (orc (c-open-path mp-buf opts out-m err))
                       (t-open1 (c-mono-ns))
                       (m (ffi-read-ptr out-m 0))
                       (st
@@ -564,7 +586,8 @@
                      (if (not (= m 0)) (c-close m) 0)
                      (cond
                        ((fx= st 3)
-                        (let ((es (ffi-read-cstr ebuf 256)))
+                        (let* ((ep (ffi-read-ptr err 8))
+                               (es (if (= ep 0) nil (ffi-read-cstr ep 256))))
                           (print-err (cat "[FAIL] ampk_bench_driver open: " (if (null es) "unknown" es)))))
                        ((fx= st 4)
                         (print-err "[FAIL] warm-trial reset parity failed"))
@@ -577,7 +600,7 @@
     (bm/xfree spk-p)
     (bm/xfree err)
     (bm/xfree tmp)
-    (bm/xfree ebuf)
+    (bm/xfree opts)
     (bm/xfree out-m)
     (bm/xfree pbuf)
     (bm/xfree fbuf)

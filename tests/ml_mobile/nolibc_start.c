@@ -1,5 +1,5 @@
-/* Freestanding AArch64 Linux entry and I/O for ml_mobile C (`hx_main`) and compiled Alien (`main`) tests,
- * so the tiers run under qemu-aarch64 without a sysroot (built with -ffreestanding -nostdlib -static); see harness_io.h. */
+/* Freestanding AArch64 Linux entry and I/O for compiled Pure-Alien ml_mobile tests under qemu-aarch64
+ * (built with -ffreestanding -nostdlib -static); see harness_io.h. */
 #include "harness_io.h"
 
 #define HX_FILE_MAX (64u << 20)
@@ -67,27 +67,6 @@ void hx_puts(int fd, const char *s) {
     }
 }
 
-void hx_put_dec(int fd, uint64_t v) {
-    char b[24];
-    int i = 23;
-    b[i] = '\0';
-    do {
-        b[--i] = (char)('0' + (int)(v % 10u));
-        v /= 10u;
-    } while (v != 0 && i > 0);
-    hx_puts(fd, b + i);
-}
-
-void hx_put_hex32(int fd, uint32_t v) {
-    char b[9];
-    for (int i = 7; i >= 0; i--) {
-        b[i] = "0123456789abcdef"[v & 15u];
-        v >>= 4;
-    }
-    b[8] = '\0';
-    hx_puts(fd, b);
-}
-
 long hx_read_file(const char *path, char **out) {
     long fd = sys4(56, -100, (long)path, 0, 0); /* openat(AT_FDCWD, path, O_RDONLY) */
     if (fd < 0) return -1;
@@ -125,41 +104,57 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f) {
 
 unsigned long hx_getauxval(unsigned long type);
 
-void *hx_guarded(size_t bytes) {
+static size_t hx_page_sz(void) {
     size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
-    if (pg == 0) pg = 4096;
+    return pg ? pg : 4096u;
+}
+
+static void *hx_guarded_impl(size_t bytes, int lead) {
+    size_t pg = hx_page_sz();
     if (bytes > ~(size_t)0 - 2 * pg) return 0;
     size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
-    /* mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), then mprotect the last page. */
+    /* mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), then mprotect guard page. */
     long base = sys6(222, 0, (long)(data + pg), 3, 0x22, -1, 0);
     if (base < 0 && base > -4096) return 0;
-    if (sys3(226, base + (long)data, (long)pg, 0) != 0) {
+    if (sys3(226, lead ? base : base + (long)data, (long)pg, 0) != 0) {
         sys3(215, base, (long)(data + pg), 0); /* munmap */
         return 0;
     }
-    return (unsigned char *)base + data - bytes;
+    return lead ? (unsigned char *)base + pg : (unsigned char *)base + data - bytes;
 }
 
-void *hx_guarded_lead(size_t bytes) {
-    size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
-    if (pg == 0) pg = 4096;
-    if (bytes > ~(size_t)0 - 2 * pg) return 0;
+void *hx_guarded(size_t bytes) { return hx_guarded_impl(bytes, 0); }
+void *hx_guarded_lead(size_t bytes) { return hx_guarded_impl(bytes, 1); }
+void *hx_alloc_untyped(size_t bytes) { return hx_guarded_impl(bytes, 0); }
+
+void hx_guarded_free(void *ptr, size_t bytes, int lead) {
+    if (!ptr) return;
+    size_t pg = hx_page_sz();
+    if (bytes > ~(size_t)0 - 2 * pg) return;
     size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
-    /* mmap the guard page and the data, then mprotect the first page. */
-    long base = sys6(222, 0, (long)(pg + data), 3, 0x22, -1, 0);
-    if (base < 0 && base > -4096) return 0;
-    if (sys3(226, base, (long)pg, 0) != 0) {
-        sys3(215, base, (long)(pg + data), 0); /* munmap */
-        return 0;
-    }
-    return (unsigned char *)base + pg;
+    unsigned char *base = lead ? (unsigned char *)ptr - pg : (unsigned char *)ptr - (data - bytes);
+    sys3(215, (long)base, (long)(data + pg), 0); /* munmap */
 }
 
-void *hx_alloc_untyped(size_t bytes) {
-    return hx_guarded(bytes);
+void *hx_buf_alloc(uint32_t bytes) {
+    size_t pg = hx_page_sz(), n = bytes ? (size_t)bytes : 1u;
+    if (n > ~(size_t)0 - pg) return 0;
+    long p = sys6(222, 0, (long)((n + pg - 1) / pg * pg), 3, 0x22, -1, 0);
+    return (p < 0 && p > -4096) ? 0 : (void *)p;
 }
+
+void hx_buf_free(void *ptr, uint32_t bytes) {
+    if (!ptr) return;
+    size_t pg = hx_page_sz(), n = bytes ? (size_t)bytes : 1u;
+    if (n <= ~(size_t)0 - pg) sys3(215, (long)ptr, (long)((n + pg - 1) / pg * pg), 0);
+}
+
+#if defined(AMPK_GUARD_BRIDGE)
+const void *hx_scalar_tier(void);
+const void *hx_scalar_tier(void) { return (const void *)&ampk_tier_scalar; }
+#endif
 
 unsigned long hx_getauxval(unsigned long type) {
     for (const unsigned long *p = g_auxv; p != 0 && p[0] != 0; p += 2) {
@@ -179,10 +174,8 @@ int getpagesize(void) {
     return pg != 0 ? (int)pg : 4096;
 }
 
-#if defined(AMPK_NOLIBC_ALIEN_MAIN)
 extern int main(int argc, char **argv, char **envp);
-#endif
-#if defined(AMPK_NOLIBC_ALIEN_MAIN) || defined(AMPK_NOLIBC_PTHREAD_STUBS)
+
 /* Freestanding AArch64 compiled Alien objects link 4 pthread stack-query symbols from rt_pal_stack_limit_raw.
  * Returning ENOSYS (38) avoids fabricating an unverified stack base and lets rt_pal_stack_limit_raw use its fallback. */
 unsigned long pthread_self(void);
@@ -198,7 +191,6 @@ int pthread_attr_getstack(void *a, void **addr, size_t *sz) {
     return 38;
 }
 int pthread_attr_destroy(void *a) { (void)a; return 0; }
-#endif
 
 /* Called from _start with the initial stack pointer: argc, argv[], NULL, envp[], NULL, auxv[]. */
 void hx_cstart(long *sp);
@@ -210,11 +202,7 @@ __attribute__((used)) void hx_cstart(long *sp) {
     char **envp = envp0;
     while (*envp) envp++;
     g_auxv = (const unsigned long *)(envp + 1);
-#if defined(AMPK_NOLIBC_ALIEN_MAIN)
     int rc = main(argc, argv, envp0);
-#else
-    int rc = hx_main(argc, argv);
-#endif
     sys3(93, rc, 0, 0);
     for (;;) {
     }

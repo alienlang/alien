@@ -47,15 +47,18 @@
              (w4 (g/c-guarded (fx* 4 rs)))
              (a4 (g/c-guarded (fx* nb (g/k-a8-32)))))
         (if (or (= w4 0) (= a4 0))
-          (fx+ bad (g/fail-at "q8_4r alloc" nb))
+          (progn
+            (g/free-guarded (list (cons a4 (fx* nb (g/k-a8-32))) (cons w4 (fx* 4 rs))))
+            (fx+ bad (g/fail-at "q8_4r alloc" nb)))
           (progn
             (g/fill-bytes-pat w4 0 (fx* 4 rs) (fx+ 71 (fx* bi 17)))
             (g/fill-bytes-pat a4 0 (fx* nb (g/k-a8-32)) (fx+ 97 (fx* bi 11)))
             (init-q8-4r-w w4 0 rs nb)
             (init-q8-4r-a a4 0 nb)
             (g/c-dot-q8-4r tr w4 rs a4 nb o4g)
-            (chk-q8-4r-nbs tr ref o4g (cdr nbs) (fx+ bi 1)
-                           (chk-q8-4r-rows ref w4 rs a4 nb o4g bi 0 bad)))))))
+            (let ((nbad (chk-q8-4r-rows ref w4 rs a4 nb o4g bi 0 bad)))
+              (g/free-guarded (list (cons a4 (fx* nb (g/k-a8-32))) (cons w4 (fx* 4 rs))))
+              (chk-q8-4r-nbs tr ref o4g (cdr nbs) (fx+ bi 1) nbad)))))))
 
   ;; Initialize scales for A8_32 activation blocks 0..nb-1 of token tk.
   (def- init-a8-scales ((ab int) (tk i64) (b i64) (nb i64)) -> i64 !ffi
@@ -117,11 +120,14 @@
           (let ((got (g/c-guarded (fx* nrg (fx* m 32))))
                 (want (g/c-guarded (fx* m 32))))
             (if (or (= got 0) (= want 0))
-              (fx+ bad (g/fail-at "l2_rg out alloc" m))
+              (progn
+                (g/free-guarded (list (cons want (fx* m 32)) (cons got (fx* nrg (fx* m 32)))))
+                (fx+ bad (g/fail-at "l2_rg out alloc" m)))
               (progn
                 (g/c-dot-q8-l2-rg tr wq ws qrg srg nrg ap8 m nb got)
-                (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (cdr ms)
-                              (chk-l2-rg-all ref wq ws qrg srg nrg ap8 m nb got want 0 bad)))))))))
+                (let ((nbad (chk-l2-rg-all ref wq ws qrg srg nrg ap8 m nb got want 0 bad)))
+                  (g/free-guarded (list (cons want (fx* m 32)) (cons got (fx* nrg (fx* m 32)))))
+                  (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (cdr ms) nbad)))))))))
 
   ;; Sweep the 6 K_TILE=16 boundary (nb . nrg) cases for dot_q8_0_l2_rg.
   (def- chk-l2-rg-cases ((tr int) (ref int) (ap8 int) (cases (list (pair i64 i64))) (bi i64) (bad i64)) -> i64 (!io !ffi)
@@ -132,14 +138,18 @@
              (qrg (fx* nb 256))
              (srg (fx* nb 16))
              (wq (g/c-guarded (fx* nrg qrg)))
-             (ws (g/c-guarded (fx* nrg srg))))
-        (if (or (= wq 0) (= ws 0) (not (mk-q8-ap8 ap8 nb bi 0)))
-          (fx+ bad (g/fail-at "l2_rg alloc" nb))
-          (progn
-            (g/fill-bytes-pat wq 0 (fx* nrg qrg) (fx+ 41 (fx* bi 13)))
-            (init-l2-ws ws 0 (fx* nrg (fx* nb 8)))
-            (chk-l2-rg-cases tr ref ap8 (cdr cases) (fx+ bi 1)
-                             (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (list 1 4 5 8) bad)))))))
+             (ws (g/c-guarded (fx* nrg srg)))
+             (ok (and (not (= wq 0)) (not (= ws 0)) (mk-q8-ap8 ap8 nb bi 0)))
+             (nbad
+               (if (not ok)
+                 (fx+ bad (g/fail-at "l2_rg alloc" nb))
+                 (progn
+                   (g/fill-bytes-pat wq 0 (fx* nrg qrg) (fx+ 41 (fx* bi 13)))
+                   (init-l2-ws ws 0 (fx* nrg (fx* nb 8)))
+                   (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (list 1 4 5 8) bad)))))
+        (g/free-ptr-table ap8 0 8 (fx* nb (g/k-a8-32)))
+        (g/free-guarded (list (cons ws (fx* nrg srg)) (cons wq (fx* nrg qrg))))
+        (if (not ok) nbad (chk-l2-rg-cases tr ref ap8 (cdr cases) (fx+ bi 1) nbad)))))
 
   ;; Initialize 4 guarded token buffers for the nb=33 multi-tile cancellation trap.
   (def- mk-cancel-ap4 ((ap4 int) (tk i64)) -> bool !ffi
@@ -174,14 +184,17 @@
   (def check-rg-q8 ((tr int) (ref int)) -> i64 (!io !ffi)
     (let* ((b1 (if (fx= (g/c-has-op tr 3) 0)
                  0
-                 (let ((o4g (g/c-guarded 16)))
-                   (if (= o4g 0)
-                     (g/fail-at "q8_4r o4 alloc" 0)
-                     (progn
-                       (g/fill-u32 o4g 0 4 (g/k-f32-one))
-                       (g/c-dot-q8-4r tr 0 0 0 0 o4g)
-                       (chk-q8-4r-nbs tr ref o4g (list 1 2 3 28) 0
-                                      (g/chk-u32-zero-refill o4g 0 0 4 "q8_0_4r nb=0" 0 0)))))))
+                 (let* ((o4g (g/c-guarded 16))
+                        (res
+                          (if (= o4g 0)
+                            (g/fail-at "q8_4r o4 alloc" 0)
+                            (progn
+                              (g/fill-u32 o4g 0 4 (g/k-f32-one))
+                              (g/c-dot-q8-4r tr 0 0 0 0 o4g)
+                              (chk-q8-4r-nbs tr ref o4g (list 1 2 3 28) 0
+                                             (g/chk-u32-zero-refill o4g 0 0 4 "q8_0_4r nb=0" 0 0))))))
+                   (g/c-guarded-free o4g 16)
+                   res)))
            (b2 (if (fx= (g/c-has-op tr 2) 0)
                  0
                  (let* ((ap8 (g/c-guarded 64))
@@ -191,27 +204,32 @@
                                                (list (cons 1 1) (cons 3 1) (cons 17 8)
                                                      (cons 32 16) (cons 35 8) (cons 33 9))
                                                0 0)))
+                        (_ (g/c-guarded-free ap8 64))
                         (qrg (fx* 33 256))
                         (srg (fx* 33 16))
                         (wq (g/c-guarded qrg))
                         (ws (g/c-guarded srg))
                         (ap4 (g/c-guarded 32))
                         (got (g/c-guarded 128))
-                        (want (g/c-guarded 128)))
-                   (if (or (= wq 0) (= ws 0) (= ap4 0) (= got 0) (= want 0) (not (mk-cancel-ap4 ap4 0)))
-                     (fx+ bc (g/fail-at "l2_rg cancel alloc" 33))
-                     (progn
-                       (ffi-memset wq 0 qrg)
-                       (ffi-memset ws 0 srg)
-                       (ffi-write-u16 ws 0 27648)
-                       (ffi-write-u8 wq 0 1)
-                       (ffi-write-u16 ws 16 15360)
-                       (ffi-write-u8 wq 256 1)
-                       (ffi-write-u16 ws (fx* 32 16) 27648)
-                       (ffi-write-u8 wq (fx* 32 256) 255)
-                       (g/c-dot-q8-l2-rg tr wq ws qrg srg 1 ap4 4 33 got)
-                       (g/c-dot-mt ref 2 wq ws ap4 4 33 want)
-                       (chk-cancel-toks got want 0 bc)))))))
+                        (want (g/c-guarded 128))
+                        (res
+                          (if (or (= wq 0) (= ws 0) (= ap4 0) (= got 0) (= want 0) (not (mk-cancel-ap4 ap4 0)))
+                            (fx+ bc (g/fail-at "l2_rg cancel alloc" 33))
+                            (progn
+                              (ffi-memset wq 0 qrg)
+                              (ffi-memset ws 0 srg)
+                              (ffi-write-u16 ws 0 27648)
+                              (ffi-write-u8 wq 0 1)
+                              (ffi-write-u16 ws 16 15360)
+                              (ffi-write-u8 wq 256 1)
+                              (ffi-write-u16 ws (fx* 32 16) 27648)
+                              (ffi-write-u8 wq (fx* 32 256) 255)
+                              (g/c-dot-q8-l2-rg tr wq ws qrg srg 1 ap4 4 33 got)
+                              (g/c-dot-mt ref 2 wq ws ap4 4 33 want)
+                              (chk-cancel-toks got want 0 bc)))))
+                   (g/free-ptr-table ap4 0 4 (fx* 33 (g/k-a8-32)))
+                   (g/free-guarded (list (cons want 128) (cons got 128) (cons ap4 32) (cons ws srg) (cons wq qrg)))
+                   res))))
       (fx+ b1 b2)))
 
   ;; Initialize Q4_K signed-zero headers for row r across superblocks 0..nbs-1.
@@ -287,18 +305,23 @@
              (zh (g/c-guarded hsz))
              (zq (g/c-guarded qsz))
              (ap8 (g/c-guarded 64))
-             (got (g/c-guarded 128)))
-        (if (or (= zh 0) (= zq 0) (= ap8 0) (= got 0) (not (mk-negzero-ap8 ap8 nbs 0)))
-          (fx+ bad (g/fail-at "negzero alloc" nbs))
-          (progn
-            (ffi-memset zh 0 hsz)
-            (ffi-memset zq 0 qsz)
-            (init-negzero-h zh nbs 0 0)
-            (g/c-dot-qk-4r tr 0 zh (g/k-q4k-h) (fx* nbs (g/k-q4k-h)) zq (g/k-q4k-q) (fx* nbs (g/k-q4k-q)) 1 ap8 8 nbs got)
-            (check-rg-qk-negzero tr ref (fx+ nbs 1) want
-                                 (chk-qk-4r-rows ref 0 zh zq (g/k-q4k-h) (g/k-q4k-q)
-                                                 (fx* nbs (g/k-q4k-h)) (fx* nbs (g/k-q4k-q))
-                                                 ap8 8 nbs got want 0 0 0 "dot_q4_k_4r negzero" (fx* nbs 32) 0 bad)))))))
+             (got (g/c-guarded 128))
+             (ok (and (not (= zh 0)) (not (= zq 0)) (not (= ap8 0)) (not (= got 0)) (mk-negzero-ap8 ap8 nbs 0)))
+             (nbad
+               (if (not ok)
+                 (fx+ bad (g/fail-at "negzero alloc" nbs))
+                 (progn
+                   (ffi-memset zh 0 hsz)
+                   (ffi-memset zq 0 qsz)
+                   (init-negzero-h zh nbs 0 0)
+                   (g/c-dot-qk-4r tr 0 zh (g/k-q4k-h) (fx* nbs (g/k-q4k-h))
+                                  zq (g/k-q4k-q) (fx* nbs (g/k-q4k-q)) 1 ap8 8 nbs got)
+                   (chk-qk-4r-rows ref 0 zh zq (g/k-q4k-h) (g/k-q4k-q)
+                                   (fx* nbs (g/k-q4k-h)) (fx* nbs (g/k-q4k-q))
+                                   ap8 8 nbs got want 0 0 0 "dot_q4_k_4r negzero" (fx* nbs 32) 0 bad)))))
+        (g/free-ptr-table ap8 0 8 (fx* nbs (g/k-a8-256)))
+        (g/free-guarded (list (cons got 128) (cons ap8 64) (cons zq qsz) (cons zh hsz)))
+        (if (not ok) nbad (check-rg-qk-negzero tr ref (fx+ nbs 1) want nbad)))))
 
   ;; Write A8_256 superblock scales 0.015625 * (1 + ((s + tk) & 7)) for s=0..nb-1.
   (def- init-a8-256-df ((ab int) (tk i64) (s i64) (nb i64)) -> i64 !ffi
@@ -349,8 +372,9 @@
               (fx+ bad (g/fail-at "qk_4r got alloc" m))
               (progn
                 (g/c-dot-qk-4r tr is-q6 hb hsz hrs qb qsz qrs nrg ap9 m 3 got)
-                (chk-qk-4r-ms tr ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 want (cdr ms) tag
-                              (chk-qk-4r-rgs ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 m 3 got want 0 tag bad)))))))))
+                (let ((nbad (chk-qk-4r-rgs ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 m 3 got want 0 tag bad)))
+                  (g/c-guarded-free got (fx* nrg (fx* m 16)))
+                  (chk-qk-4r-ms tr ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 want (cdr ms) tag nbad)))))))))
 
   ;; Run one Q4_K or Q6_K n_rg test block for nrg in {5, 16, 17}.
   (def- chk-qk-4r-kind ((tr int) (ref int) (is-q6 i64) (nrg i64) (gi i64) (ap9 int) (want int) (bad i64)) -> i64 (!io !ffi)
@@ -365,14 +389,17 @@
              (qb (g/c-guarded (fx* rows qrs)))
              (sh (if (fx= is-q6 0) (fx+ 101 gi) (fx+ 131 gi)))
              (sq (if (fx= is-q6 0) (fx+ 103 gi) (fx+ 137 gi)))
-             (tag (if (fx= is-q6 0) "dot_q4_k_4r_rg parity" "dot_q6_k_4r_rg parity")))
-        (if (or (= hb 0) (= qb 0))
-          (fx+ bad (g/fail-at "qk_4r alloc" nrg))
-          (progn
-            (g/fill-bytes-pat hb 0 (fx* rows hrs) sh)
-            (g/fill-bytes-pat qb 0 (fx* rows qrs) sq)
-            (init-qk-hdrs hb is-q6 hrs rows 3 0 0)
-            (chk-qk-4r-ms tr ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 want (list 1 8 9) tag bad))))))
+             (tag (if (fx= is-q6 0) "dot_q4_k_4r_rg parity" "dot_q6_k_4r_rg parity"))
+             (res
+               (if (or (= hb 0) (= qb 0))
+                 (fx+ bad (g/fail-at "qk_4r alloc" nrg))
+                 (progn
+                   (g/fill-bytes-pat hb 0 (fx* rows hrs) sh)
+                   (g/fill-bytes-pat qb 0 (fx* rows qrs) sq)
+                   (init-qk-hdrs hb is-q6 hrs rows 3 0 0)
+                   (chk-qk-4r-ms tr ref is-q6 hb qb hsz qsz hrs qrs nrg ap9 want (list 1 8 9) tag bad)))))
+        (g/free-guarded (list (cons qb (fx* rows qrs)) (cons hb (fx* rows hrs))))
+        res)))
 
   ;; Sweep n_rg in {5, 16, 17} for both Q4_K and Q6_K 4-row kernels.
   (def- chk-qk-4r-nrgs ((tr int) (ref int) (ap9 int) (want int) (nrgs (list i64)) (gi i64) (bad i64)) -> i64 (!io !ffi)
@@ -444,50 +471,67 @@
   (def- chk-q4-sc-lanes ((tr int) (ref int) (hb int) (qb int) (want int) (sg i64) (bad i64)) -> i64 (!io !ffi)
     (if (fx>= sg 8)
       bad
-      (let ((ap8 (g/c-guarded 64))
-            (got (g/c-guarded 128)))
-        (if (or (= ap8 0) (= got 0) (not (mk-q4-sg-ap8 ap8 sg 0)))
-          (fx+ bad (g/fail-at "q4_sc alloc" sg))
-          (progn
-            (g/c-dot-qk-4r tr 0 hb (g/k-q4k-h) (g/k-q4k-h) qb (g/k-q4k-q) (g/k-q4k-q) 1 ap8 8 1 got)
-            (chk-q4-sc-lanes tr ref hb qb want (fx+ sg 1)
-                             (chk-qk-4r-rows ref 0 hb qb (g/k-q4k-h) (g/k-q4k-q) (g/k-q4k-h) (g/k-q4k-q)
-                                             ap8 8 1 got want 0 0 0 "dot_q4_k_4r sc_lane" (fx* sg 32) 0 bad)))))))
+      (let* ((ap8 (g/c-guarded 64))
+             (got (g/c-guarded 128))
+             (ok (and (not (= ap8 0)) (not (= got 0)) (mk-q4-sg-ap8 ap8 sg 0)))
+             (nbad
+               (if (not ok)
+                 (fx+ bad (g/fail-at "q4_sc alloc" sg))
+                 (progn
+                   (g/c-dot-qk-4r tr 0 hb (g/k-q4k-h) (g/k-q4k-h) qb (g/k-q4k-q) (g/k-q4k-q) 1 ap8 8 1 got)
+                   (chk-qk-4r-rows ref 0 hb qb (g/k-q4k-h) (g/k-q4k-q) (g/k-q4k-h) (g/k-q4k-q)
+                                   ap8 8 1 got want 0 0 0 "dot_q4_k_4r sc_lane" (fx* sg 32) 0 bad)))))
+        (g/free-ptr-table ap8 0 8 (g/k-a8-256))
+        (g/free-guarded (list (cons got 128) (cons ap8 64)))
+        (if (not ok) nbad (chk-q4-sc-lanes tr ref hb qb want (fx+ sg 1) nbad)))))
 
   ;; Check batched Q4_K/Q6_K 4-row kernels across n_rg={5,16,17}, Q6_K extremes, Q4_K scale lanes, and negzero.
   (def check-rg-qk ((tr int) (ref int)) -> i64 (!io !ffi)
     (if (and (fx= (g/c-has-op tr 0) 0) (fx= (g/c-has-op tr 1) 0))
       0
-      (let ((ap9 (g/c-guarded 72))
-            (want (g/c-guarded 36)))
-        (if (or (= ap9 0) (= want 0))
-          (g/fail-at "rg_qk alloc" 0)
-          (let* ((b0 (mk-qk-ap9 ap9 3 0 0))
-                 (b1 (if (fx< b0 0) (fx- 0 b0) (chk-qk-4r-nrgs tr ref ap9 want (list 5 16 17) 0 b0)))
-                 (b2 (if (fx= (g/c-has-op tr 1) 0)
-                       b1
-                       (let ((hb (g/c-guarded (fx* 4 (g/k-q6k-h))))
-                             (qb (g/c-guarded (fx* 4 (g/k-q6k-q))))
-                             (ap8 (g/c-guarded 64))
-                             (got (g/c-guarded 128)))
-                         (if (or (= hb 0) (= qb 0) (= ap8 0) (= got 0) (not (mk-q6-ext-ap8 ap8 0)))
-                           (fx+ b1 (g/fail-at "q6_ext alloc" 0))
-                           (progn
-                             (init-q6-ext-w hb qb 0)
-                             (g/c-dot-qk-4r tr 1 hb (g/k-q6k-h) (g/k-q6k-h) qb (g/k-q6k-q) (g/k-q6k-q) 1 ap8 8 1 got)
-                             (chk-qk-4r-rows ref 1 hb qb (g/k-q6k-h) (g/k-q6k-q) (g/k-q6k-h) (g/k-q6k-q)
-                                             ap8 8 1 got want 0 0 0 "dot_q6_k_4r extreme" 0 0 b1))))))
-                 (b3 (if (fx= (g/c-has-op tr 0) 0)
-                       b2
-                       (let ((hb (g/c-guarded (fx* 4 (g/k-q4k-h))))
-                             (qb (g/c-guarded (fx* 4 (g/k-q4k-q)))))
-                         (if (or (= hb 0) (= qb 0))
-                           (fx+ b2 (g/fail-at "q4_sc buf alloc" 0))
-                           (progn
-                             (ffi-memset qb 17 (fx* 4 (g/k-q4k-q)))
-                             (init-q4-sc-hdrs hb 0 0)
-                             (chk-q4-sc-lanes tr ref hb qb want 0 b2)))))))
-            (if (fx= (g/c-has-op tr 0) 0) b3 (check-rg-qk-negzero tr ref 1 want b3)))))))
+      (let* ((ap9 (g/c-guarded 72))
+             (want (g/c-guarded 36))
+             (res
+               (if (or (= ap9 0) (= want 0))
+                 (g/fail-at "rg_qk alloc" 0)
+                 (let* ((b0 (mk-qk-ap9 ap9 3 0 0))
+                        (b1 (if (fx< b0 0) (fx- 0 b0) (chk-qk-4r-nrgs tr ref ap9 want (list 5 16 17) 0 b0)))
+                        (_ (g/free-ptr-table-skew ap9 0 9 (fx* 3 (g/k-a8-256))))
+                        (b2 (if (fx= (g/c-has-op tr 1) 0)
+                              b1
+                              (let* ((hb (g/c-guarded (fx* 4 (g/k-q6k-h))))
+                                     (qb (g/c-guarded (fx* 4 (g/k-q6k-q))))
+                                     (ap8 (g/c-guarded 64))
+                                     (got (g/c-guarded 128))
+                                     (r2
+                                       (if (or (= hb 0) (= qb 0) (= ap8 0) (= got 0) (not (mk-q6-ext-ap8 ap8 0)))
+                                         (fx+ b1 (g/fail-at "q6_ext alloc" 0))
+                                         (progn
+                                           (init-q6-ext-w hb qb 0)
+                                           (g/c-dot-qk-4r tr 1 hb (g/k-q6k-h) (g/k-q6k-h)
+                                                          qb (g/k-q6k-q) (g/k-q6k-q) 1 ap8 8 1 got)
+                                           (chk-qk-4r-rows ref 1 hb qb (g/k-q6k-h) (g/k-q6k-q) (g/k-q6k-h) (g/k-q6k-q)
+                                                           ap8 8 1 got want 0 0 0 "dot_q6_k_4r extreme" 0 0 b1)))))
+                                (g/free-ptr-table ap8 0 8 (g/k-a8-256))
+                                (g/free-guarded (list (cons got 128) (cons ap8 64)
+                                                      (cons qb (fx* 4 (g/k-q6k-q))) (cons hb (fx* 4 (g/k-q6k-h)))))
+                                r2)))
+                        (b3 (if (fx= (g/c-has-op tr 0) 0)
+                              b2
+                              (let* ((hb (g/c-guarded (fx* 4 (g/k-q4k-h))))
+                                     (qb (g/c-guarded (fx* 4 (g/k-q4k-q))))
+                                     (r3
+                                       (if (or (= hb 0) (= qb 0))
+                                         (fx+ b2 (g/fail-at "q4_sc buf alloc" 0))
+                                         (progn
+                                           (ffi-memset qb 17 (fx* 4 (g/k-q4k-q)))
+                                           (init-q4-sc-hdrs hb 0 0)
+                                           (chk-q4-sc-lanes tr ref hb qb want 0 b2)))))
+                                (g/free-guarded (list (cons qb (fx* 4 (g/k-q4k-q))) (cons hb (fx* 4 (g/k-q4k-h)))))
+                                r3))))
+                   (if (fx= (g/c-has-op tr 0) 0) b3 (check-rg-qk-negzero tr ref 1 want b3))))))
+        (g/free-guarded (list (cons want 36) (cons ap9 72)))
+        res)))
 
   ;; Initialize pre_b16 A8_256 superblock scales and extreme activations on ni=1, s in {0, 15, 16}.
   (def- init-pre-b16-a ((ab int) (ni i64) (s i64) (nb i64)) -> i64 !ffi
@@ -526,7 +570,10 @@
              (qb (g/c-guarded (fx* 8 qrs)))
              (got (g/c-guarded 32)))
         (if (or (= ab 0) (= hb 0) (= qb 0) (= got 0))
-          (fx+ bad (g/fail-at "pre_b16 alloc" nb))
+          (progn
+            (g/free-guarded (list (cons got 32) (cons qb (fx* 8 qrs)) (cons hb (fx* 8 hrs))
+                                  (cons ab (fx* nb (g/k-a8-256)))))
+            (fx+ bad (g/fail-at "pre_b16 alloc" nb)))
           (progn
             (ffi-write-ptr ap1 0 ab)
             (g/fill-bytes-pat ab 0 (fx* nb (g/k-a8-256)) (fx+ 173 (fx* ni 11)))
@@ -535,16 +582,20 @@
             (init-pre-b16-a ab ni 0 nb)
             (init-qk-hdrs hb 1 hrs 8 nb 0 0)
             (g/c-dot-qk-4r tr 1 hb (g/k-q6k-h) hrs qb (g/k-q6k-q) qrs 2 ap1 1 nb got)
-            (chk-pre-b16-nbs tr ref ap1 w1 (cdr nbs) (fx+ ni 1)
-                             (chk-pre-b16-rows ref hb qb hrs qrs ap1 nb got w1 0 0 bad)))))))
+            (let ((nbad (chk-pre-b16-rows ref hb qb hrs qrs ap1 nb got w1 0 0 bad)))
+              (g/free-guarded (list (cons got 32) (cons qb (fx* 8 qrs)) (cons hb (fx* 8 hrs))
+                                    (cons ab (fx* nb (g/k-a8-256)))))
+              (chk-pre-b16-nbs tr ref ap1 w1 (cdr nbs) (fx+ ni 1) nbad)))))))
 
   ;; Check Q6_K m=1 multi-row-group precomputed-sum boundary (nb={16,17,33}) against scalar.
   (def check-q6k-pre-b16 ((tr int) (ref int)) -> i64 (!io !ffi)
     (if (fx= (g/c-has-op tr 1) 0)
       0
-      (let ((ap1 (g/c-guarded 8))
-            (w1 (g/c-guarded 4)))
-        (if (or (= ap1 0) (= w1 0))
-          (g/fail-at "pre_b16 ptr alloc" 0)
-          (chk-pre-b16-nbs tr ref ap1 w1 (list 16 17 33) 0 0)))))
+      (let* ((ap1 (g/c-guarded 8))
+             (w1 (g/c-guarded 4))
+             (res (if (or (= ap1 0) (= w1 0))
+                    (g/fail-at "pre_b16 ptr alloc" 0)
+                    (chk-pre-b16-nbs tr ref ap1 w1 (list 16 17 33) 0 0))))
+        (g/free-guarded (list (cons w1 4) (cons ap1 8)))
+        res)))
 )

@@ -33,11 +33,11 @@
                (bytes (fx* stride h)))
           (if (fx> bytes 65536)
             nil
-            (progn
-              (det-rgb-loop img (fx* 3 w) h stride 0 0 (fx+ k 1))
+            (let ((img-slice (ffi-ptr-add img (fx- 65536 bytes))))
+              (det-rgb-loop img-slice (fx* 3 w) h stride 0 0 (fx+ k 1))
               (ffi-write-ptr out-emb 0 0)
               (ffi-write-i32 out-dim 0 0)
-              (let* ((rc (x-image-embed m img bytes w h stride out-emb out-dim 0))
+              (let* ((rc (x-image-embed m img-slice bytes w h stride out-emb out-dim 0))
                      (ep (ffi-read-ptr out-emb 0))
                      (dm (ffi-read-i32 out-dim 0)))
                 (if (and (fx= rc 0) (not (= ep 0)) (fx> dm 0))
@@ -55,19 +55,23 @@
              (tname (a/nth-str av 2))
              (tr (a/c-find-tier tname))
              (img (a/c-guarded 65536))
-             (st (a/c-guarded 128))
-             (out-emb (a/c-guarded 8))
-             (out-dim (a/c-guarded 4))
-             (sig (a/c-guarded 8)))
-        (cond
-          ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
-          ((or (= img 0) (= st 0) (= out-emb 0) (= out-dim 0) (= sig 0)) (progn (print-err "[FAIL] alloc") 1))
-          (t
-           (let ((m (a/c-open-pkg pkg tr)))
-             (cond
-               ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
-               ((progn (a/c-xxh-init st) (not (embed-set m img st out-emb out-dim (a/c-meta32 m 96) 0)))
-                (progn (print-err "[FAIL] a64 embed") 1))
-               (t (a/c-xxh-final st sig)
-                  (print (cat "[PASS] a64-vision sig=" (a/hex64-buf sig)))
-                  0)))))))))
+             (st (a/c-buf-alloc 128))
+             (out-emb (a/c-buf-alloc 8))
+             (out-dim (a/c-buf-alloc 4))
+             (sig (a/c-buf-alloc 8))
+             (rc
+               (cond
+                 ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
+                 ((or (= img 0) (= st 0) (= out-emb 0) (= out-dim 0) (= sig 0)) (progn (print-err "[FAIL] alloc") 1))
+                 (t
+                  (let ((m (a/c-open-pkg pkg tr)))
+                    (cond
+                      ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
+                      ((progn (a/c-xxh-init st) (not (embed-set m img st out-emb out-dim (a/c-meta32 m 96) 0)))
+                       (progn (print-err "[FAIL] a64 embed") 1))
+                      (t (a/c-xxh-final st sig)
+                         (print (cat "[PASS] a64-vision sig=" (a/hex64-buf sig)))
+                         0)))))))
+        (a/c-free-bufs (list (cons sig 8) (cons out-dim 4) (cons out-emb 8) (cons st 128)))
+        (a/c-guarded-free img 65536)
+        rc))))

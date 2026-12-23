@@ -56,8 +56,7 @@
 ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include path.
 (def- base-flags () -> (list str) !fs-ro (tc/prod-flags))
 
-;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
-;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
+;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via inputs-of).
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "fenv-hosted" (list "tests/ml_mobile/fenv_test.c"))
         (cons "dispatch-hosted" (list "tests/ml_mobile/dispatch_bridge.c" "tests/ml_mobile/harness_hosted.c"))
@@ -66,8 +65,7 @@
         (cons "dispatch-main" (list "tests/ml_mobile/dispatch_bridge.c"))
         (cons "dispatch-aln" (list "tests/ml_mobile/rt_dispatch_test.aln"))
         (cons "dispatch-wasm-aln" (list "tests/ml_mobile/rt_dispatch_wasm.aln"))
-        (cons "guard-hosted" (list "tests/ml_mobile/guard_test.c" "tests/ml_mobile/harness_hosted.c"))
-        (cons "guard-main" (list "tests/ml_mobile/guard_test.c"))
+        (cons "guard-hosted" (list "tests/ml_mobile/harness_hosted.c"))
         (cons "guard-aln" (list "tests/ml_mobile/rt_guard_test.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
@@ -77,19 +75,14 @@
 
 ;; The files of one input group; an unknown group is an error.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
-
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
-
 ;; Look up a Makefile variable under HOST_ARCH condition cnd.
 (def- mk-flags ((cnd str) (name str)) -> (list str) !fs-ro (tc/mk-flags cnd name))
-
 ;; Extract the failure count from a combined failure+skip integer.
 (def- fails-of ((r i64)) -> i64 (tc/fails-of r))
-
 ;; Extract the skip count from a combined failure+skip integer.
 (def- skips-of ((r i64)) -> i64 (tc/skips-of r))
-
 ;; Print one [SKIP] line and return one skip mark.
 (def- skip ((msg str)) -> i64 !io (tc/skip msg))
 
@@ -710,8 +703,7 @@
     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                        "--target" tgt "--file" src "--out-obj" out) "")))
 
-;; Link the native FP-environment and dispatch tests against the shipped archive itself and run them, so an
-;; archive missing a member fails to link. Returns the failure count.
+;; Link native FP-environment and dispatch tests against shipped libampk.a and run them; returns failure count.
 (def- archive-link-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (lib (cat dir "/shipped/libampk.a")))
     (if (null cc)
@@ -726,7 +718,8 @@
              (fc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at fac 0) 0)) fac)
                    (t (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (append (inputs-of "fenv-hosted") flink))))) ""))))
              (dc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at dac 0) 0)) dac)
-                   (t (sh/exec-cmd (cons cc (append (base-flags) (append (list "-O2" "-DAMPK_HOSTED_NO_MAIN") (append (host-isa nil) (append (inputs-of "dispatch-hosted") dlink))))) "")))))
+                   (t (let ((da (append (host-isa nil) (append (inputs-of "dispatch-hosted") dlink))))
+                        (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" da))) ""))))))
         (fx+ (if (equal tgt "")
                (skip "FP environment test linked against libampk.a: unsupported host alien target")
                (fenv-report-want "FP environment test linked against libampk.a" fc (list fbin "scalar") "(tier scalar)"))
@@ -1270,13 +1263,19 @@
       (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
       (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
 
-;; Run dispatch_test for one wasm engine across SIMD128 and (when the dedicated probe passes) Relaxed-SIMD.
-(def- run-wasm-disp-eng ((eng str) (drv str) (aw str) (l1 (vec any)) (dw-s str) (l2 (vec any)) (dw-r str)) -> i64 (!io !exec)
+;; Run dispatch_test and 15-replay for one wasm engine across SIMD128 and (when supported) Relaxed-SIMD.
+(def- run-wasm-disp-eng ((eng str) (drv str) (aw str) (l1 (vec any)) (dw-s str) (l2 (vec any)) (dw-r str))
+  -> i64 (!io !exec)
   (let* ((en (sh/basename eng))
-         (f1 (fenv-report (cat "dispatch test wasm32 simd128 " en) l1 (list eng drv "--dual" dw-s aw "-" "wasm_simd128")))
+         (one (lambda ((tag str) (l (vec any)) (dw str) (arg str)) -> i64
+                (let ((f (fenv-report (cat "dispatch test wasm32 " (cat tag (cat " " en))) l
+                                      (list eng drv "--dual" dw aw "-" arg))))
+                  (fx+ f (if (fx= f 0)
+                           (fenv-report (cat "dispatch replay wasm32 " (cat tag (cat " " en))) l
+                                        (list eng drv "--replay" dw aw "-" "15" "2048" "-" arg)) 0)))))
+         (f1 (one "simd128" l1 dw-s "wasm_simd128"))
          (has-rel (fx= (at (sh/exec-cmd (list eng drv "--probe-relaxed") "") 0) 0))
-         (f2 (if has-rel
-               (fenv-report (cat "dispatch test wasm32 relaxed " en) l2 (list eng drv "--dual" dw-r aw "-" "wasm_relaxed"))
+         (f2 (if has-rel (one "relaxed" l2 dw-r "wasm_relaxed")
                (skip (cat "dispatch test wasm32 relaxed " (cat en ": engine lacks WebAssembly relaxed SIMD"))))))
     (fx+ f1 f2)))
 
@@ -1297,11 +1296,20 @@
              (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append base (list "-msimd128" (input-of "dispatch-main") "-o" do-s))) "") c2))
              (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (cons cl (append base (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD" (input-of "dispatch-main") "-o" do-r))) "") c3))
              (ca (if (fx= (at c4 0) 0)
-                   (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-min-pages" "1280"
-                                      "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi"
-                                      "--file" (input-of "dispatch-wasm-aln") "--out-obj" aw) "")
+                   (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
+                                      "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                      "--caps" "ffi" "--file" (input-of "dispatch-wasm-aln") "--out-obj" aw) "")
                    c4))
-             (lexp (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144 --gc-sections --strip-all --compress-relocations -O2 --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity --export=hx_wasm_arg_buffer --export=dt_alloc --export=dt_set_ptr --export=dt_target_kind --export=dt_detect_feats --export=dt_select_detected --export=dt_select_forced --export=dt_find_tier --export=dt_scalar_tier --export=dt_tier_name --export=dt_has_op --export=dt_tier_supported --export=dt_tier_slot --export=dt_sym_count --export=dt_sym_name --export=dt_sym_addr --export=dt_quant --export=dt_dot1 --export=dt_dot_l3 --export=dt_dot_l1 --export=dt_dot_mt --export=dt_dot_q8_4r --export=dt_dot_q8_l2_rg --export=dt_dot_qk_mt --export=dt_dot_qk_4r"))
+             (lexp (append (s/split-ws (cat "--no-entry --import-memory --no-stack-first "
+                                            "--global-base=67108864 -z stack-size=262144"))
+                     (append (s/split-ws "--gc-sections --strip-all --compress-relocations -O2")
+                       (pref-exp (s/split-ws (bytes-concat
+                         (list "hx_puts hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
+                               " hx_scratch_cap hx_stack_low dt_target_kind"
+                               " dt_ptr_size dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
+                               " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr dt_quant"
+                               " dt_dot1 dt_dot_l3 dt_dot_l1 dt_dot_mt dt_dot_q8_4r dt_dot_q8_l2_rg"
+                               " dt_dot_qk_mt dt_dot_qk_4r hx_buf_alloc hx_buf_free")))))))
              (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
              (l1 (if (fx= (at ca 0) 0) (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s) s-ob))) "") ca))
              (l2 (if (fx= (at l1 0) 0) (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r) r-ob))) "") l1))
@@ -1309,6 +1317,8 @@
         (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv aw l1 dw-s l2 dw-r))
              (if (null bn) 0 (run-wasm-disp-eng bn drv aw l1 dw-s l2 dw-r)))))))
 
+;; Prefix every symbol name with "--export=".
+(def- pref-exp ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "--export=" (car xs)) (pref-exp (cdr xs)))))
 ;; Convert a list of paths into (path . "") pairs.
 (def- map-pairs ((ps (list str))) -> (list (pair str str))
   (if (null ps) nil (cons (cons (car ps) "") (map-pairs (cdr ps)))))
@@ -1332,51 +1342,43 @@
 
 ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
 (def- wasm-kernel-exports () -> (list str)
-  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_quant_a8_256_scalar"
-        "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-        "--export=ampk_dot_q8_0_l1_a8_32_scalar" "--export=ampk_dot_q4_0_l1_a8_32_scalar"
-        "--export=ampk_dot_q8_0_l2_a8_32_scalar" "--export=ampk_dot_q4_0_l2_a8_32_scalar"
-        "--export=ampk_dot_q4_k_a8_256_scalar" "--export=ampk_dot_q4_k_l3_a8_256_scalar"
-        "--export=ampk_dot_q6_k_a8_256_scalar" "--export=ampk_dot_q6_k_l3_a8_256_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
-        "--export=ampk_find_tier" "--export=ampk_exec_step"))
+  (pref-exp (s/split-ws (bytes-concat
+    (list "ampk_quant_a8_32_scalar ampk_quant_a8_256_scalar ampk_dot_q8_0_a8_32_scalar ampk_dot_q4_0_a8_32_scalar"
+          " ampk_dot_q8_0_l1_a8_32_scalar ampk_dot_q4_0_l1_a8_32_scalar ampk_dot_q8_0_l2_a8_32_scalar"
+          " ampk_dot_q4_0_l2_a8_32_scalar ampk_dot_q4_k_a8_256_scalar ampk_dot_q4_k_l3_a8_256_scalar"
+          " ampk_dot_q6_k_a8_256_scalar ampk_dot_q6_k_l3_a8_256_scalar ampk_dot_f32_scalar"
+          " ampk_select_tier ampk_tier_supported ampk_find_tier ampk_exec_step")))))
 
 ;; Extra wasm-ld exports for SIMD128 kernels.
 (def- wasm-simd-exports () -> (list str)
-  (list "--export=ampk_quant_a8_32_wasm" "--export=ampk_quant_a8_256_wasm"
-        "--export=ampk_dot_q8_0_a8_32_wasm" "--export=ampk_dot_q4_0_a8_32_wasm"
-        "--export=ampk_dot_q8_0_l1_a8_32_wasm" "--export=ampk_dot_q4_0_l1_a8_32_wasm"
-        "--export=ampk_dot_q8_0_l2_a8_32_wasm" "--export=ampk_dot_q8_0_l2_rg_a8_32_wasm"
-        "--export=ampk_dot_q4_0_l2_a8_32_wasm"
-        "--export=ampk_dot_q4_k_a8_256_wasm" "--export=ampk_dot_q4_k_l3_a8_256_wasm"
-        "--export=ampk_dot_q4_k_4r_a8_256_wasm"
-        "--export=ampk_dot_q6_k_a8_256_wasm" "--export=ampk_dot_q6_k_l3_a8_256_wasm"
-        "--export=ampk_dot_q6_k_4r_a8_256_wasm" "--export=ampk_dot_f32_wasm"))
+  (pref-exp (s/split-ws (bytes-concat
+    (list "ampk_quant_a8_32_wasm ampk_quant_a8_256_wasm ampk_dot_q8_0_a8_32_wasm ampk_dot_q4_0_a8_32_wasm"
+          " ampk_dot_q8_0_l1_a8_32_wasm ampk_dot_q4_0_l1_a8_32_wasm ampk_dot_q8_0_l2_a8_32_wasm"
+          " ampk_dot_q8_0_l2_rg_a8_32_wasm ampk_dot_q4_0_l2_a8_32_wasm ampk_dot_q4_k_a8_256_wasm"
+          " ampk_dot_q4_k_l3_a8_256_wasm ampk_dot_q4_k_4r_a8_256_wasm ampk_dot_q6_k_a8_256_wasm"
+          " ampk_dot_q6_k_l3_a8_256_wasm ampk_dot_q6_k_4r_a8_256_wasm ampk_dot_f32_wasm")))))
 
 ;; Extra wasm-ld exports for Relaxed-SIMD kernels.
 (def- wasm-relaxed-exports () -> (list str)
   (append (wasm-simd-exports)
-          (list "--export=ampk_dot_q4_0_a8_32_wasm_relaxed" "--export=ampk_dot_q4_0_l1_a8_32_wasm_relaxed"
-                "--export=ampk_dot_q4_0_l2_a8_32_wasm_relaxed" "--export=ampk_dot_q4_k_a8_256_wasm_relaxed"
-                "--export=ampk_dot_q4_k_l3_a8_256_wasm_relaxed" "--export=ampk_dot_q4_k_4r_a8_256_wasm_relaxed")))
+          (pref-exp (s/split-ws (bytes-concat
+            (list "ampk_dot_q4_0_a8_32_wasm_relaxed ampk_dot_q4_0_l1_a8_32_wasm_relaxed"
+                  " ampk_dot_q4_0_l2_a8_32_wasm_relaxed ampk_dot_q4_k_a8_256_wasm_relaxed"
+                  " ampk_dot_q4_k_l3_a8_256_wasm_relaxed ampk_dot_q4_k_4r_a8_256_wasm_relaxed"))))))
 
 ;; The wasm-ld exports of the text profile (without speech/Whisper units).
 (def- wasm-text-exports () -> (list str)
   (append (wasm-kernel-exports)
-          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan"
-                "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
-                "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
-                "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
-                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_tokenize"
-                "--export=ampk_verify_hash"
-                "--export=ampk_ffi_open" "--export=ampk_ffi_close" "--export=ampk_ffi_prefill_hex"
-                "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
-                "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
-                "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
-                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_tokenize_utf8" "--export=ampk_ffi_tok_out"
-                "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
-                "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
-                "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
+          (pref-exp (s/split-ws (bytes-concat
+            (list "ampk_validate_prefix ampk_validate_tensors ampk_validate_plan ampk_validate_plan_full"
+                  " ampk_plan_work_bytes ampk_per_thread_scratch ampk_compute_layout ampk_init_roles"
+                  " ampk_validate_tokenizer ampk_prefill ampk_append ampk_sample ampk_decode ampk_reset"
+                  " ampk_logits ampk_token_bytes ampk_tokenize ampk_verify_hash ampk_ffi_open ampk_ffi_close"
+                  " ampk_ffi_prefill_hex ampk_ffi_append ampk_ffi_sample ampk_ffi_decode ampk_ffi_sample_bits"
+                  " ampk_ffi_decode_bits ampk_ffi_reset ampk_ffi_vocab ampk_ffi_logit_bits ampk_ffi_token_len"
+                  " ampk_ffi_token_byte ampk_ffi_tokenize_utf8 ampk_ffi_tok_out ampk_ffi_set_arg_err"
+                  " ampk_ffi_last_err ampk_ffi_last_err_len ampk_ffi_last_err_byte ampk_fenv_call"
+                  " ampk_fenv_enter ampk_fenv_leave ampk_fenv_read"))))))
 
 ;; The wasm-ld exports of the speech profile: the text set plus Wave 5 speech and Whisper.
 (def- wasm-speech-exports () -> (list str)
@@ -1504,12 +1506,14 @@
                    (t (sh/exec-cmd (cons cc (append base (append (native-units) (append (inputs-of "fenv-hosted") flink)))) ""))))
              (gbin (cat dir (cat "/guard-test-" name)))
              (glink (append (list dp i8 obj gobj) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
+             (gsrcs (cons "-DAMPK_GUARD_BRIDGE" (append (native-units) (append (inputs-of "guard-hosted") glink))))
              (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
-                   (t (sh/exec-cmd (cons cc (append base (cons "-DAMPK_HOSTED_NO_MAIN" (append (native-units) (append (inputs-of "guard-hosted") glink))))) ""))))
+                   (t (sh/exec-cmd (cons cc (append base gsrcs)) ""))))
              (dbin (cat dir (cat "/dispatch-test-" name)))
              (dlink (append (list dp i8 obj dobj) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
              (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at dac 0) 0)) dac)
-                   (t (sh/exec-cmd (cons cc (append base (cons "-DAMPK_HOSTED_NO_MAIN" (append (native-units) (append (inputs-of "dispatch-hosted") dlink))))) "")))))
+                   (t (let ((da (append (native-units) (append (inputs-of "dispatch-hosted") dlink))))
+                        (sh/exec-cmd (cons cc (append base da)) ""))))))
         (fx+ (fx+ (if has-al
                     (fx+ (fenv-native-tiers name c2 bin (native-tiers))
                          (fx+ (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)) (guard-canary name c4 (list gbin))))
@@ -1531,7 +1535,9 @@
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] " (cat label (cat " compile: " (at c 2))))) 1)
     (let* ((r (sh/exec-cmd argv ""))
-           (want (cond ((s/contains label "dispatch") "[PASS] dispatch") ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))
+           (want (cond ((s/contains label "replay") "[PASS] wasm replay")
+                       ((s/contains label "dispatch") "[PASS] dispatch")
+                       ((s/contains label "guard") "[PASS] guard") (t "[PASS] fenv"))))
       (if (and (fx= (at r 0) 0) (s/contains (at r 1) want) (or (equal extra "") (s/contains (at r 1) extra))
                (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))
         (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) 0)
@@ -1541,9 +1547,6 @@
 (def- fenv-report ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !fs-ro !exec)
   (fenv-report-want label c argv ""))
 
-;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
-(def- find-lld () -> (? str) (!fs-ro !exec) (tc/find-lld))
-
 ;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags and optional Alien .o.
 (def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (aln-o str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector") extra))
@@ -1551,12 +1554,13 @@
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
          (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "") c1))
          (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))
+         (nf (if (equal main-src "") (list "-DAMPK_GUARD_BRIDGE") nil))
          (tail (if (equal aln-o "") (list (input-of "nolibc") dp i8 fenv "-o" bin)
-                 (list "-DAMPK_NOLIBC_ALIEN_MAIN" (input-of "nolibc") aln-o dp i8 fenv "-o" bin))))
+                 (append nf (list (input-of "nolibc") aln-o dp i8 fenv "-o" bin))))
+         (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
+                       (if (equal main-src "") tail (cons main-src tail)))))
     (if (not (fx= (at c3 0) 0)) c3
-      (sh/exec-cmd (cons cl (append (base-flags) (append tgt (append (list "-nostdlib" "-static" (cat "--ld-path=" lld)
-                                    "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
-                                    "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src) tail)))) ""))))
+      (sh/exec-cmd (cons cl (append (base-flags) (append tgt srcs))) ""))))
 
 ;; Link one freestanding AArch64 test program at -O2.
 (def- build-a64-test ((cl str) (lld str) (main-src str) (aln-o str) (bin str)) -> (vec any) (!io !fs-ro !exec)
@@ -1564,7 +1568,7 @@
 
 ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
 (def- run-a64-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
       ((null lld) (skip "FP environment, dispatch and guard tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
@@ -1574,9 +1578,10 @@
                 (da64 (cat dir "/rt-dispatch-a64.o")) (dac (compile-alien-kobj "aarch64-linux" (input-of "dispatch-aln") da64))
                 (dbin (cat dir "/dispatch-test-a64")) (dc (if (fx= (at dac 0) 0) (build-a64-test cl lld (input-of "dispatch-main") da64 dbin) dac))
                 (ga64 (cat dir "/rt-guard-a64.o")) (gac (compile-alien-kobj "aarch64-linux" (input-of "guard-aln") ga64))
-                (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld (input-of "guard-main") ga64 gbin) gac))
+                (gbin (cat dir "/guard-test-a64")) (gc (if (fx= (at gac 0) 0) (build-a64-test cl lld "" ga64 gbin) gac))
                 (gubin (cat dir "/guard-test-a64-ubsan"))
-                (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld (input-of "guard-main") (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") ga64 gubin) gac)))
+                (ubf (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+                (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld "" ubf ga64 gubin) gac)))
            (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod" "i8mm"))
                                (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar" "neon" "dotprod" "i8mm")))
                           (fx+ (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin))
@@ -1588,11 +1593,11 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1" "1"))))))))))
 
-;; Host-sysroot-stubbed component reserves (Section 7.11): 4,000 B Apple/Android glue +
-;; 25,500 B fixed hosted POSIX open+pool+ffi reserve (~1.10x the 23,223 B measured by size_report.aln,
-;; which applies a 1.25x = 29,028 B reserve).
+;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
 (def- kernel-unlanded-reserve () -> i64 4000)
+;; Fixed hosted POSIX open+pool+ffi reserve (~1.10x the 23,223 B measured by size_report.aln).
 (def- core-unlanded-reserve () -> i64 25500)
+;; Combined unlanded host-sysroot component reserves charged to every profile budget.
 (def- unlanded-components () -> (list (pair str i64))
   (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000)))
 ;; Combined budgets: text kernels+ops 78,000 B, core+sampler/tok+Metal+reserve 92,000 B (all profiles < 200,000 B).
@@ -1608,37 +1613,36 @@
 ;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
 (def- hosted-unit-p ((path str)) -> bool
   (or (s/contains path "ampk_open") (s/contains path "ampk_pool") (s/contains path "ampk_ffi")))
-;; Freestanding AArch64 units (excludes hosted POSIX open/pool/ffi, already covered by the 25.5 KB reserve).
-(def- fp-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((hosted-unit-p (car (car us))) (fp-units (cdr us))) (t (cons (car us) (fp-units (cdr us))))))
 ;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
 (def- core-unit-p ((path str)) -> bool
   (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")
       (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
       (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
-;; Text/speech/vision/kernel profile unit filters.
-(def- text-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((profile-unit-p (car (car us))) (text-units (cdr us))) (t (cons (car us) (text-units (cdr us))))))
-(def- speech-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((vision-unit-p (car (car us))) (speech-units (cdr us))) (t (cons (car us) (speech-units (cdr us))))))
-(def- vision-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((speech-unit-p (car (car us))) (vision-units (cdr us))) (t (cons (car us) (vision-units (cdr us))))))
-(def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond ((null us) nil) ((or (core-unit-p (car (car us))) (profile-unit-p (car (car us)))) (kernel-units (cdr us)))
-        (t (cons (car us) (kernel-units (cdr us))))))
+;; Profile unit filters (kind: 0=hosted, 1=profile, 2=vision, 3=speech, 4=core-or-profile).
+(def- unit-drop-p ((p str) (k i64)) -> bool
+  (cond ((fx= k 0) (hosted-unit-p p)) ((fx= k 1) (profile-unit-p p)) ((fx= k 2) (vision-unit-p p))
+        ((fx= k 3) (speech-unit-p p)) (t (or (core-unit-p p) (profile-unit-p p)))))
+;; Filter unit list us, removing entries matching unit-drop-p for profile kind k.
+(def- drop-units ((us (list (pair str str))) (k i64)) -> (list (pair str str))
+  (cond ((null us) nil) ((unit-drop-p (car (car us)) k) (drop-units (cdr us) k))
+        (t (cons (car us) (drop-units (cdr us) k)))))
+;; Keep footprint-measured units (all landed units except hosted-only POSIX units).
+(def- fp-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 0))
+;; Keep text-profile units (zero speech, vision, or full-mode attention bytes).
+(def- text-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 1))
+;; Keep speech-profile units (text + speech/Whisper, excluding vision).
+(def- speech-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 2))
+;; Keep standalone vision-profile units (text + vision, excluding speech).
+(def- vision-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 3))
+;; Keep text kernel+ops units alone (excluding core, speech, vision, and full-mode attention).
+(def- kernel-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 4))
 
-;; The sum of the budgets.
-(def- budget-sum ((cs (list (pair str i64)))) -> i64
-  (if (null cs) 0 (fx+ (cdr (car cs)) (budget-sum (cdr cs)))))
+;; Sum byte reserves across an unlanded-components association list.
+(def- budget-sum ((cs (list (pair str i64)))) -> i64 (if (null cs) 0 (fx+ (cdr (car cs)) (budget-sum (cdr cs)))))
+;; Return byte size of file at path, or -1 when absent.
+(def- file-bytes ((path str)) -> i64 !fs-ro (if (sh/file-p path) (len (read-file path)) -1))
 
-;; The byte size of a file (via its contents), or -1 when it is missing.
-(def- file-bytes ((path str)) -> i64 !fs-ro
-  (if (sh/file-p path) (len (read-file path)) -1))
-
-;; Gate one target from five measured artifacts: text kernels alone, the text profile (zero speech or vision bytes),
-;; the speech profile (text + speech/Whisper), the standalone vision profile (text + vision, zero speech bytes) and
-;; every landed unit (full). Checks budgets and confirms the text, speech, vision and full totals, with the
-;; host-stubbed reservations, stay < 200,000 B.
+;; Gate five measured target artifacts against per-component budgets and the < 200,000 B total cap.
 (def- gate-footprint ((target str) (kernels i64) (landed-text i64) (landed-speech i64) (landed-vision i64) (landed-all i64)) -> i64 !io
   (let* ((core-measured (fx- landed-text kernels))
          (vis (fx+ landed-vision (budget-sum (unlanded-components))))
@@ -1885,10 +1889,9 @@
           (if (and (null rest) (pairp (cdr us))) nil (cons o rest)))
         (progn (print-err (cat "[FAIL] footprint compile " (cat (car u) (cat ": " (at c 2))))) nil)))))
 
-;; The footprint gate: Linux AArch64 and wasm32 measured here, Apple and Android reported as skipped (their
-;; SDKs are absent). Returns the failure count.
+;; Footprint gate for Linux AArch64 and wasm32 (Apple/Android skipped without SDKs); returns failure count.
 (def- run-footprint ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
     (fx+ (fx+ (skip "footprint apple and android: Section 7.11 Apple -dead_strip & Android NDK .so metrics run in bench/ml_mobile/size_report.aln when their SDKs are present")
               (cond
                 ((null cl) (skip "footprint linux-aarch64: clang not found"))
@@ -1914,16 +1917,12 @@
       (gate-footprint label (file-bytes kws) (file-bytes tws) (file-bytes sws) (file-bytes vws) (file-bytes ws))
       (progn (print-err (cat "[FAIL] footprint " (cat label (cat " link: " (cat (at ls 2) (cat (at tls 2) (cat (at sls 2) (cat (at vls 2) (at kls 2))))))))) 1))))
 
-;; The .c files of ext/ml_mobile/, sorted.
-(def- ext-c-files () -> (list str) !fs-ro
-  (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
-
-;; The entries ending in .c, as ext/ml_mobile/ paths.
+;; Filter directory entries to ext/ml_mobile/*.c paths.
 (def- c-only ((xs (list str))) -> (list str)
-  (cond
-    ((null xs) nil)
-    ((s/ends-with (car xs) ".c") (cons (cat "ext/ml_mobile/" (car xs)) (c-only (cdr xs))))
-    (t (c-only (cdr xs)))))
+  (cond ((null xs) nil) ((s/ends-with (car xs) ".c") (cons (cat "ext/ml_mobile/" (car xs)) (c-only (cdr xs))))
+        (t (c-only (cdr xs)))))
+;; Return sorted list of all ext/ml_mobile/*.c source file paths.
+(def- ext-c-files () -> (list str) !fs-ro (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
 
 ;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the cold
 ;; MLM_COLD_UNITS, the DotProd unit or the FP wrapper), so no new unit escapes the audits. Returns the failure count.
@@ -1958,11 +1957,10 @@
       ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
       (t 0))))
 
-;; The paths of the audited units.
+;; Extract source file paths from the audited units table.
 (def- unit-paths ((us (list (pair str str)))) -> (list str)
   (if (null us) nil (cons (car (car us)) (unit-paths (cdr us)))))
-
-;; The paths of the Makefile's MLM_UNITS stems.
+;; Expand Makefile MLM_UNITS stem names to ext/ml_mobile/<stem>.c paths.
 (def- mk-unit-paths ((stems (list str))) -> (list str)
   (if (null stems) nil (cons (cat "ext/ml_mobile/" (cat (car stems) ".c")) (mk-unit-paths (cdr stems)))))
 
