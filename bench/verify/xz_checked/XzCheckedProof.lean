@@ -273,53 +273,57 @@ theorem xz_validate_bad_args_truncation_and_header_magic_universal
   unfold xz_checked_xz_validate_into_typed; simp only [hlt, reduceDIte]; intro hbad
   unfold xz_checked_xz_validate_into_typed; by_cases hlt : aI64VecLenTyped mt < 10; simp only [hlt, reduceDIte]
   simp only [hlt, reduceDIte]; rcases hbad with hb | hf | h1 | h2 | h3
-  simp only [hb, Bool.not_false, reduceDIte]
-  by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
-  simp only [hcb, Bool.not_true, Bool.false_eq_true, hf, Bool.not_false, reduceDIte]
-  simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
-  by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
-  by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true
-  simp only [hcb, hfv, Bool.not_true, Bool.false_eq_true, h1, reduceDIte]
-  simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
-  simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
-  by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
-  by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true; by_cases hb0 : max_b < 0
-  simp only [hcb, hfv, hb0, Bool.not_true, Bool.false_eq_true, reduceDIte]
-  simp only [hcb, hfv, hb0, h2, Bool.not_true, Bool.false_eq_true, reduceDIte]
-  simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
-  simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
-  by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
-  by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true; by_cases hb0 : max_b < 0
-  simp only [hcb, hfv, hb0, Bool.not_true, Bool.false_eq_true, reduceDIte]; by_cases hu0 : max_u < 0
-  simp only [hcb, hfv, hb0, hu0, Bool.not_true, Bool.false_eq_true, reduceDIte]
-  simp only [hcb, hfv, hb0, hu0, Bool.not_true, Bool.false_eq_true, decide_eq_true h3, reduceDIte]
-  simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
-  simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]; intro hge hcb hfv hb0 hu0 hd0 htrunc
+  . simp only [hb, Bool.not_false, reduceDIte]
+  . by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
+    simp only [hcb, Bool.not_true, Bool.false_eq_true, hf, Bool.not_false, reduceDIte]
+    simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
+  . by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
+    by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true
+    simp only [hcb, hfv, Bool.not_true, Bool.false_eq_true, h1, reduceDIte]
+    simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
+    simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
+  . by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
+    by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true; by_cases hb0 : max_b < 0
+    simp only [hcb, hfv, hb0, Bool.not_true, Bool.false_eq_true, reduceDIte]
+    simp only [hcb, hfv, hb0, h2, Bool.not_true, Bool.false_eq_true, reduceDIte]
+    simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
+    simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
+  . by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
+    by_cases hfv : xz_checked_xz_flags_valid_p_typed flags = true; by_cases hb0 : max_b < 0
+    simp only [hcb, hfv, hb0, Bool.not_true, Bool.false_eq_true, reduceDIte]; by_cases hu0 : max_u < 0
+    simp only [hcb, hfv, hb0, hu0, Bool.not_true, Bool.false_eq_true, reduceDIte]
+    simp only [hcb, hfv, hb0, hu0, Bool.not_true, Bool.false_eq_true, decide_eq_true h3, reduceDIte]
+    simp only [hcb, Bool.eq_false_iff.mpr hfv, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
+    simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
+  intro hge hcb hfv hb0 hu0 hd0 htrunc
   unfold xz_checked_xz_validate_into_typed; simp only [show Not (aI64VecLenTyped mt < 10) by omega, hcb, hfv,
              show Not (max_b < 0) by omega, show Not (max_u < 0) by omega,
              show Not (max_d < 0) by omega, Bool.not_true, Bool.false_eq_true,
              decide_false, htrunc, reduceDIte]
   intro hbad
   unfold xz_checked_check_stream_header_typed; rcases hbad with h0 | h1 | h2 | h3 | h4 | h5
-  simp only [h0, reduceDIte, Bool.not_false]; by_cases e0 : xz_checked_get_u8_typed buf pos = 253
-  simp only [e0, h1, reduceDIte, Bool.not_false]; simp only [e0, reduceDIte, Bool.not_false]
-  by_cases e0 : xz_checked_get_u8_typed buf pos = 253; by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55
-  simp only [e0, e1, h2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
-  simp only [e0, reduceDIte, Bool.not_false]; by_cases e0 : xz_checked_get_u8_typed buf pos = 253
-  by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55; by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122
-  simp only [e0, e1, e2, h3, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, reduceDIte, Bool.not_false]
-  simp only [e0, e1, reduceDIte, Bool.not_false]; simp only [e0, reduceDIte, Bool.not_false]
-  by_cases e0 : xz_checked_get_u8_typed buf pos = 253; by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55
-  by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122; by_cases e3 : xz_checked_get_u8_typed buf (pos + 3) = 88
-  simp only [e0, e1, e2, e3, h4, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, e3, reduceDIte, Bool.not_false]
-  simp only [e0, e1, e2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
-  simp only [e0, reduceDIte, Bool.not_false]; by_cases e0 : xz_checked_get_u8_typed buf pos = 253
-  by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55; by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122
-  by_cases e3 : xz_checked_get_u8_typed buf (pos + 3) = 88; by_cases e4 : xz_checked_get_u8_typed buf (pos + 4) = 90
-  simp only [e0, e1, e2, e3, e4, decide_eq_false h5, Bool.not_false, reduceDIte]
-  simp only [e0, e1, e2, e3, e4, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, e3, reduceDIte, Bool.not_false]
-  simp only [e0, e1, e2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
-  simp only [e0, reduceDIte, Bool.not_false]
+  . simp only [h0, reduceDIte, Bool.not_false]
+  . by_cases e0 : xz_checked_get_u8_typed buf pos = 253
+    simp only [e0, h1, reduceDIte, Bool.not_false]; simp only [e0, reduceDIte, Bool.not_false]
+  . by_cases e0 : xz_checked_get_u8_typed buf pos = 253; by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55
+    simp only [e0, e1, h2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
+    simp only [e0, reduceDIte, Bool.not_false]
+  . by_cases e0 : xz_checked_get_u8_typed buf pos = 253
+    by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55; by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122
+    simp only [e0, e1, e2, h3, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, reduceDIte, Bool.not_false]
+    simp only [e0, e1, reduceDIte, Bool.not_false]; simp only [e0, reduceDIte, Bool.not_false]
+  . by_cases e0 : xz_checked_get_u8_typed buf pos = 253; by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55
+    by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122; by_cases e3 : xz_checked_get_u8_typed buf (pos + 3) = 88
+    simp only [e0, e1, e2, e3, h4, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, e3, reduceDIte, Bool.not_false]
+    simp only [e0, e1, e2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
+    simp only [e0, reduceDIte, Bool.not_false]
+  . by_cases e0 : xz_checked_get_u8_typed buf pos = 253
+    by_cases e1 : xz_checked_get_u8_typed buf (pos + 1) = 55; by_cases e2 : xz_checked_get_u8_typed buf (pos + 2) = 122
+    by_cases e3 : xz_checked_get_u8_typed buf (pos + 3) = 88; by_cases e4 : xz_checked_get_u8_typed buf (pos + 4) = 90
+    simp only [e0, e1, e2, e3, e4, decide_eq_false h5, Bool.not_false, reduceDIte]
+    simp only [e0, e1, e2, e3, e4, reduceDIte, Bool.not_false]; simp only [e0, e1, e2, e3, reduceDIte, Bool.not_false]
+    simp only [e0, e1, e2, reduceDIte, Bool.not_false]; simp only [e0, e1, reduceDIte, Bool.not_false]
+    simp only [e0, reduceDIte, Bool.not_false]
 
 /-- Universal Theorem 4: `xz-check-size` maps `{0, 1, 4, 10}` to `{0, 4, 8, 32}` and all
     other IDs to `-1`; `check-stream-header` rejects reserved header flag bits, unsupported
@@ -347,20 +351,24 @@ theorem xz_stream_header_flags_crc_and_require_check_universal (buf : List Int) 
   unfold xz_checked_check_stream_header_typed
   simp only [h0, h1, h2, h3, h4, h5, decide_true, Bool.not_true, Bool.false_eq_true, reduceDIte]
   rcases hbad with hf0 | hf1 | hcs | hcrc
-  simp only [decide_eq_false hf0, Bool.not_false, reduceDIte]; by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
-  simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false hf1, Bool.not_false, reduceDIte]
-  simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]; by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
-  by_cases ef1 : aFxAndInt (xz_checked_get_u8_typed buf (pos + 7)) 240 = 0
-  simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_true hcs, reduceDIte]
-  simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false ef1, Bool.not_false, reduceDIte]
-  simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]; by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
-  by_cases ef1 : aFxAndInt (xz_checked_get_u8_typed buf (pos + 7)) 240 = 0
-  by_cases ecs : xz_checked_xz_check_size_typed (xz_checked_get_u8_typed buf (pos + 7)) < 0
-  simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_true ecs, reduceDIte]
-  simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true,
-             decide_eq_false ecs, decide_eq_false hcrc, Bool.not_false, reduceDIte]
-  simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false ef1, Bool.not_false, reduceDIte]
-  simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]; intro hf0 hf1 hcs hcrc
+  . simp only [decide_eq_false hf0, Bool.not_false, reduceDIte]
+  . by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
+    simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false hf1, Bool.not_false, reduceDIte]
+    simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]
+  . by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
+    by_cases ef1 : aFxAndInt (xz_checked_get_u8_typed buf (pos + 7)) 240 = 0
+    simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_true hcs, reduceDIte]
+    simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false ef1, Bool.not_false, reduceDIte]
+    simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]
+  . by_cases ef0 : xz_checked_get_u8_typed buf (pos + 6) = 0
+    by_cases ef1 : aFxAndInt (xz_checked_get_u8_typed buf (pos + 7)) 240 = 0
+    by_cases ecs : xz_checked_xz_check_size_typed (xz_checked_get_u8_typed buf (pos + 7)) < 0
+    simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_true ecs, reduceDIte]
+    simp only [ef0, ef1, decide_true, Bool.not_true, Bool.false_eq_true,
+               decide_eq_false ecs, decide_eq_false hcrc, Bool.not_false, reduceDIte]
+    simp only [ef0, decide_true, Bool.not_true, Bool.false_eq_true, decide_eq_false ef1, Bool.not_false, reduceDIte]
+    simp only [decide_eq_false ef0, Bool.not_false, reduceDIte]
+  intro hf0 hf1 hcs hcrc
   refine (.intro ?_ ?_); intro (.intro hnone hreq)
   unfold xz_checked_check_stream_header_typed; simp only [h0, h1, h2, h3, h4, h5, hf0, hcrc, hnone,
              show aFxAndInt 0 240 = 0 by decide,
@@ -400,10 +408,11 @@ theorem xz_validate_header_into_exact_universal (buf mt : List Int) (pos end_v f
   intro hge hbad
   unfold xz_checked_xz_validate_header_into_typed; simp only [show Not (aI64VecLenTyped mt < 10) by omega, reduceDIte]
   rcases hbad with hb | hf
-  simp only [hb, Bool.not_false, reduceDIte]
-  by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
-  simp only [hcb, hf, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
-  simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]; intro hge hcb hfv hlt12
+  . simp only [hb, Bool.not_false, reduceDIte]
+  . by_cases hcb : xz_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_v = true
+    simp only [hcb, hf, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceDIte]
+    simp only [Bool.eq_false_iff.mpr hcb, Bool.not_false, reduceDIte]
+  intro hge hcb hfv hlt12
   unfold xz_checked_xz_validate_header_into_typed; simp only [show Not (aI64VecLenTyped mt < 10) by omega, hcb, hfv,
              Bool.not_true, Bool.false_eq_true, hlt12, reduceDIte]
   intro hge hcb hfv hge12 hct
@@ -588,9 +597,10 @@ theorem xz_vli_bounds_overflow_and_nonminimal_universal
                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
              Bool.false_eq_true, reduceDIte]
   rcases hbad with hb128 | hb0 | hb15
-  simp only [decide_eq_true hb128, Bool.true_or, reduceDIte, and_self]
-  simp only [decide_eq_true hb0, Bool.or_true, Bool.true_or, reduceDIte, and_self]
-  simp only [decide_eq_true hb15, Bool.or_true, reduceDIte, and_self]; intro hs0 hs8 hb0
+  . simp only [decide_eq_true hb128, Bool.true_or, reduceDIte, and_self]
+  . simp only [decide_eq_true hb0, Bool.or_true, Bool.true_or, reduceDIte, and_self]
+  . simp only [decide_eq_true hb15, Bool.or_true, reduceDIte, and_self]
+  intro hs0 hs8 hb0
   unfold xz_checked_vli_next_typed xz_checked_vli_val_typed; dsimp only; simp only [show Not (rem <= 0) by omega,
              show (((decide (p < 0)) || (decide (p >= end_v))) || (decide (step > 8))) = false by
                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
@@ -923,11 +933,13 @@ theorem xz_filter_chain_lzma2_dict_bomb_and_forbid_bcj_universal
   by_cases epn : xz_checked_vli_next_typed buf (xz_checked_vli_next_typed buf cur hdr_crc 0 9) hdr_crc 0 9 < 0
   simp only [epn, reduceDIte]; simp only [epn, reduceDIte]
   rcases hbad with hfn | hpn | hfid | hplen | htrunc | hdsz0 | hdsz1
-  omega; omega; simp only [decide_eq_false hfid, Bool.not_false, Bool.true_or, reduceDIte]
-  simp only [decide_eq_false hplen, Bool.not_false, Bool.or_true, Bool.true_or, reduceDIte]
-  simp only [decide_eq_true htrunc, Bool.or_true, reduceDIte]; split <;> try rfl
-  simp only [decide_eq_true hdsz0, Bool.true_or, reduceDIte]; split <;> try rfl
-  simp only [decide_eq_true hdsz1, Bool.or_true, reduceDIte]
+  . omega
+  . omega
+  . simp only [decide_eq_false hfid, Bool.not_false, Bool.true_or, reduceDIte]
+  . simp only [decide_eq_false hplen, Bool.not_false, Bool.or_true, Bool.true_or, reduceDIte]
+  . simp only [decide_eq_true htrunc, Bool.or_true, reduceDIte]
+  . simp only [decide_eq_true hdsz0, Bool.true_or, reduceDIte]; split <;> try rfl
+  . simp only [decide_eq_true hdsz1, Bool.or_true, reduceDIte]; split <;> try rfl
   unfold xz_checked_validate_filters_typed; simp only [reduceDIte]; intro num_f hne hpre
   unfold xz_checked_validate_filters_typed; dsimp only; simp only [hne, hpre, reduceDIte]
 
@@ -1861,7 +1873,8 @@ theorem xz_encode_raw_size_and_check_universal (src_len dst_len wp : Int) :
         xz_checked_xz_encode_raw_check_typed src_len dst_len wp = xz_checked_xz_encode_raw_size_typed src_len)) := by
   refine (.intro ?_ (.intro ?_ (.intro ?_ ?_))); intro hbad
   unfold xz_checked_xz_encode_raw_size_typed; rcases hbad with hlo | hhi
-  simp only [decide_eq_true hlo, Bool.true_or, reduceDIte]; simp only [decide_eq_true hhi, Bool.or_true, reduceDIte]
+  . simp only [decide_eq_true hlo, Bool.true_or, reduceDIte]
+  . simp only [decide_eq_true hhi, Bool.or_true, reduceDIte]
   . intro h0 hhi
     unfold xz_checked_xz_encode_raw_size_typed; dsimp only
     simp only [show ((decide (src_len < 0)) || (decide (src_len > 1073741824))) = false by
