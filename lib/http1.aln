@@ -870,9 +870,9 @@
 
   ;; Concatenates two slices into an exact-size zero-copy !strbuf frozen once via rt_fbip_strbuf_to_str.
   (def- concat-two-slices ((raw str) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> str
-    (let* (((s0 !strbuf) (strbuf-new (fx+ (fx- a1 a0) (fx- b1 b0))))
-           ((s1 !strbuf) (strbuf-push-slice! s0 raw a0 a1))
-           ((s2 !strbuf) (strbuf-push-slice! s1 raw b0 b1)))
+    (let* ((la (fx- a1 a0)) (lb (fx- b1 b0)) ((s0 !strbuf) (strbuf-new (fx+ la lb)))
+           ((s1 !strbuf) (if (fx= la 8) (strbuf-push-u64! s0 (bytes-u64-at raw a0)) (strbuf-push-slice! s0 raw a0 a1)))
+           ((s2 !strbuf) (if (fx= lb 4) (strbuf-push-u32! s1 (bytes-u32-at raw b0)) (strbuf-push-slice! s1 raw b0 b1))))
       (strbuf-to-str s2)))
 
   ;; Zero-wrapper whole-buffer chunked decoder with 1-chunk and 2-chunk zero-loop fast paths.

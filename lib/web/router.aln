@@ -820,7 +820,7 @@
             (RouteHit (make-routematch ex-id (router-empty-params r)))
             (let ((gf (router-get-fast r)))
               (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128))
-                (let* ((fc (at gf (byte path 1)))
+                (let* ((fc (vec-ref gf (byte path 1)))
                        (hit (if (null fc) nil (match-fast-root fc path n))))
                   (if (not (null hit)) (RouteHit hit) (match-get-slow r path n)))
                 (match-get-slow r path n))))))))
