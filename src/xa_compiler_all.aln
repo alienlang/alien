@@ -154,9 +154,11 @@
 (def xa-op2 (op x y acc) (cons (list (xa-op-id op) x y) acc))
 ;; Prepend a three-operand x86-64 IR instruction onto a reverse instruction accumulator.
 (def xa-op3 (op x y z acc) (cons (list (xa-op-id op) x y z) acc))
+;; True when downcased mnemonic `st` names an `xa-` helper (allocation-free prefix test).
+(def- xa-asm-xa-name-p (st) (and (>= (len st) 3) (string-eq-at st 0 "xa-")))
 ;; Detect symbols with the 'xa-' prefix so xa-asm/xa-emit pass helper calls through unchanged.
 (def- xa-asm-is-xa-sym-p (s)
-  (if (null (symbolp s)) nil (let ((st (string-downcase (str s)))) (and (>= (len st) 3) (equal (sub st 0 3) "xa-")))))
+  (if (null (symbolp s)) nil (xa-asm-xa-name-p (string-downcase (str s)))))
 ;; Reject nested xa-asm/xa-emit/xa-cmod-upd/xa-fnctx-upd macros inside instruction pipelines.
 (def- xa-asm-forbid-nested-p (s)
   (if (null (symbolp s)) nil
@@ -165,43 +167,49 @@
 ;; Verify an S-expression operand list is nil-terminated before macro-expanding IR steps (pairp-first, 2x unrolled).
 (def xa-asm-proper-list-p (xs)
   (if (pairp xs) (let ((x1 (cdr xs))) (if (pairp x1) (xa-asm-proper-list-p (cdr x1)) (null x1))) (null xs)))
-;; Lower one xa-asm step into a threaded xa-op0..3 call or pass through a valid xa-* helper.
-(def- xa-asm-step (op)
+;; Threaded `xa-op0..3` call for opcode `id` and operand list `args`, failing on more than 3 operands of mnemonic `mn`.
+(def- xa-asm-op-call (id args mn)
+  (let ((n (xa-list-len args)))
+    (cond
+      ((equal n 0) (list 'xa-op0 id)) ((equal n 1) (list 'xa-op1 id (nth 0 args)))
+      ((equal n 2) (list 'xa-op2 id (nth 0 args) (nth 1 args)))
+      ((equal n 3) (list 'xa-op3 id (nth 0 args) (nth 1 args) (nth 2 args)))
+      (t (error (cat "xa-asm: invalid operand count for " mn))))))
+;; Lower one xa-asm step into a threaded xa-op0..3 call or pass through a valid xa-* helper; `mn` is the downcased
+;; head symbol name of a pair step (nil otherwise).
+(def- xa-asm-step (op mn)
   (cond
     ((and (symbolp op) (not (null op)) (not (eq op t)))
      (if (xa-asm-forbid-nested-p op) (error (cat "xa-asm: nested macro step not allowed: " (str op))) op))
-    ((and (pairp op) (xa-asm-is-xa-sym-p (car op)))
+    ((and (stringp mn) (xa-asm-xa-name-p mn))
      (if (xa-asm-forbid-nested-p (car op)) (error (cat "xa-asm: nested macro step not allowed: " (str (car op)))) op))
-    ((and (pairp op) (symbolp (car op)) (xa-asm-proper-list-p (cdr op)))
-     (let* ((mn (string-downcase (str (car op)))) (id (xa-op-id mn)) (args (cdr op)) (n (xa-list-len args)))
-       (cond
-         ((equal n 0) (list 'xa-op0 id)) ((equal n 1) (list 'xa-op1 id (nth 0 args)))
-         ((equal n 2) (list 'xa-op2 id (nth 0 args) (nth 1 args)))
-         ((equal n 3) (list 'xa-op3 id (nth 0 args) (nth 1 args) (nth 2 args)))
-         (t (error (cat "xa-asm: invalid operand count for " mn))))))
+    ((and (stringp mn) (xa-asm-proper-list-p (cdr op))) (xa-asm-op-call (xa-op-id mn) (cdr op) mn))
     (t (error "xa-asm: invalid instruction form"))))
 ;; Prepend a forward-ordered list of constant IR instruction tuples onto reverse accumulator `acc`.
 (def xa-asm-prepend (xs acc) (if (null xs) acc (xa-asm-prepend (cdr xs) (cons (car xs) acc))))
 ;; Return t when every argument in `args` is a self-evaluating numeric or string literal (safe to quote in `xa-asm`).
 (def- xa-asm-const-args-p (args)
   (cond ((null args) t) ((or (numberp (car args)) (stringp (car args))) (xa-asm-const-args-p (cdr args))) (t nil)))
-;; Expand a short (<8) constant-literal raw step list `raw` onto reversed `->>` step list `acc`.
-(def- xa-asm-flush-raw (raw acc) (if (null raw) acc (xa-asm-flush-raw (cdr raw) (cons (xa-asm-step (car raw)) acc))))
-;; Flush an accumulated constant-literal run (`run-rev`/`raw-rev`) as a single `xa-asm-prepend` (>=8) or raw steps (<8).
-(def- xa-asm-flush-run (run-rev raw-rev rlen acc)
+;; Expand a short (<8) forward run of `(id . args)` constant steps onto reversed `->>` step list `acc`, reusing each
+;; step's already-resolved opcode (the same `xa-op0..3` call `xa-asm-step` builds).
+(def- xa-asm-flush-raw (run acc)
+  (if (null run) acc (xa-asm-flush-raw (cdr run) (cons (xa-asm-op-call (car (car run)) (cdr (car run)) "") acc))))
+;; Flush an accumulated constant-literal run `run-rev` as a single `xa-asm-prepend` (>=8) or raw steps (<8).
+(def- xa-asm-flush-run (run-rev rlen acc)
   (cond ((= rlen 0) acc) ((>= rlen 8) (cons (list 'xa-asm-prepend (list 'quote (reverse run-rev))) acc))
-    (t (xa-asm-flush-raw (reverse raw-rev) acc))))
-;; Tail-recursively expand every step in an xa-asm body, coalescing >=8 constant-literal runs into `xa-asm-prepend`.
-(def- xa-asm-steps-loop (ops run-rev raw-rev rlen acc)
-  (if (null ops) (reverse (xa-asm-flush-run run-rev raw-rev rlen acc))
-    (let ((op (car ops)))
-      (if (and (pairp op) (symbolp (car op)) (not (xa-asm-is-xa-sym-p (car op)))
+    (t (xa-asm-flush-raw (reverse run-rev) acc))))
+;; Tail-recursively expand every step in an xa-asm body, coalescing >=8 constant-literal runs into `xa-asm-prepend`;
+;; each step's mnemonic is downcased and resolved to its opcode once.
+(def- xa-asm-steps-loop (ops run-rev rlen acc)
+  (if (null ops) (reverse (xa-asm-flush-run run-rev rlen acc))
+    (let* ((op (car ops))
+           (mn (if (and (pairp op) (symbolp (car op))) (string-downcase (str (car op))) nil)))
+      (if (and (stringp mn) (not (xa-asm-xa-name-p mn))
                (xa-asm-proper-list-p (cdr op)) (<= (xa-list-len (cdr op)) 3) (xa-asm-const-args-p (cdr op)))
-        (xa-asm-steps-loop (cdr ops) (cons (cons (xa-op-id (string-downcase (str (car op)))) (cdr op)) run-rev)
-          (cons op raw-rev) (+ rlen 1) acc)
-        (xa-asm-steps-loop (cdr ops) nil nil 0 (cons (xa-asm-step op) (xa-asm-flush-run run-rev raw-rev rlen acc)))))))
+        (xa-asm-steps-loop (cdr ops) (cons (cons (xa-op-id mn) (cdr op)) run-rev) (+ rlen 1) acc)
+        (xa-asm-steps-loop (cdr ops) nil 0 (cons (xa-asm-step op mn) (xa-asm-flush-run run-rev rlen acc)))))))
 ;; Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>.
-(defmacro xa-asm (acc &rest ops) (cons '->> (cons acc (xa-asm-steps-loop ops nil nil 0 nil))))
+(defmacro xa-asm (acc &rest ops) (cons '->> (cons acc (xa-asm-steps-loop ops nil 0 nil))))
 ;; Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper.
 (def- xa-emit-step (op)
   (cond
