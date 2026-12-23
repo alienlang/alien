@@ -738,9 +738,9 @@
             (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) t0 t1 t2 t3 whi1 (coldrga-wovl c0)) ol1 nvis nall))))
 
   ;; Writes one full-21-bit-Unicode compact 8B/elem entry (2 u32 stores -> zero reliance on zero-filled bytes!).
+  ;; Single aligned u8-vec-set-u64 element write: id24:24 | l:19<<24 | cp:21<<43 (halves stores & bounds checks!).
   (def- write-c8-u-in ((dst !u8-vec) (p i64) (id24 i64) (l i64) (cp i64)) -> !u8-vec
-    (u8-vec-set-u32 (u8-vec-set-u32 dst p (fxor id24 (fxshl (fxand l 255) 24)))
-      (fx+ p 4) (fxor (fxshr l 8) (fxshl cp 11))))
+    (u8-vec-set-u64 dst p (u64-or (u64 (fxor id24 (fxshl l 24))) (u64-shl (u64 cp) 43))))
 
   ;; Zero-fill-free compact 8B/elem block splice from unified pk (vec-append + single hoisted tail copy!).
   (def- splice-c8-pk-in ((b u8-vec) (ko i64) (id0 i64) (l0 i64) (pk i64) (zpad (vec u8-vec))) -> u8-vec
@@ -1128,9 +1128,13 @@
     (if (fx< ser 0) (batch-split-bufs bufs so 0 ser1)
       (let ((nser (fx+ ser1 1))) (vec-set (vec-set (if (fx<= nser (vec-len bufs)) bufs (bufs-grow-for bufs nser)) ser (bsplitout-p0 so)) ser1 (bsplitout-p1 so)))))
 
-  ;; Crisp 1x stride-8 compact 8B/elem scan (hoists at >= 8 elems -> tiny Wasm32 + zero 4x BCE prologue overhead!).
+  ;; 2x unrolled stride-8 compact 8B/elem scan (halves loop iterations on shifted hints with minimal code size!).
   (def- scan-id-c8-fast ((b u8-vec) (id24 i64) (p i64) (endp i64)) -> i64
-    (cond ((fx>= p endp) -1) ((fx= (fxand (u8-vec-u32-at b p) 16777215) id24) p) (t (scan-id-c8-fast b id24 (fx+ p 8) endp))))
+    (cond
+      ((fx>= p endp) -1)
+      ((fx= (fxand (u8-vec-u32-at b p) 16777215) id24) p)
+      ((and (fx< (fx+ p 8) endp) (fx= (fxand (u8-vec-u32-at b (fx+ p 8)) 16777215) id24)) (fx+ p 8))
+      (t (scan-id-c8-fast b id24 (fx+ p 16) endp))))
 
   ;; Non-inlined cold batch split computation returning BSplitOut so batch-loop-2rep self-tail-calls in O(1) Wasm32 stack!
   (def- batch-split-exec ((ctx BatchCtx2) (bmeta &i64-vec) (biw i64) (b u8-vec) (ser i64) (ser1 i64)
@@ -1210,7 +1214,7 @@
           (i64-vec-set bmeta 0 (cdr cell)) (u8-vec-set (u8-vec-make 192 0) 0 k) (i64-vec-make 64 0)
           (fill-u32-hints bwt (fxshl bi-wt 2) (fxshl (fx+ bi-wt k) 2) 1)))))
 
-  ;; Direct-plan affine batch loop (hoisted plan tag check + 9-field inline BatchCtx2 + outlined split + 1-op rm4!).
+  ;; Direct-plan affine batch loop (fused u56 header/probe + 1-store u64 write/bwt + 9-field inline BatchCtx2!).
   ;; pr packs: nbp:23 << 17 | ndel_vis:8 << 9 | idx:9 (idx starts at 1, del +1, ins +3; ndel_vis +512; nbp +131072).
   (def- batch-loop-2rep ((ctx BatchCtx2) (plan i64-vec) (pr i64) (bufs (!vec u8-vec)) (bmeta !i64-vec)
                          (cbvis !u8-vec) (binfo !i64-vec) (bwt !u8-vec)) -> (res/Result RgaText str)
@@ -1238,21 +1242,24 @@
              (bind ((qser i64) (qoff i64) (qlam i64) (qb u8-vec))
                (if (fx= wv -2)
                  (let ((s00 (i32-vec-ref (vec-ref (batchctx2-cs ctx) 0) 0))) (values s00 -1 0 (vec-ref bufs s00)))
-                 (let* ((s00 (fxshr wv 7)) (b0 (vec-ref bufs s00)) (hint (fxand wv 127)))
-                   (if (not (fx= (fxand (u8-vec-u32-at b0 0) 1) 0))
+                 (let* ((s00 (fxshr wv 7)) (b0 (vec-ref bufs s00)) (hint (fxand wv 127)) (h0 (u8-vec-u56-at b0 0)))
+                   (if (not (fx= (fxand h0 1) 0))
                      (batch-lookup-wide bufs binfo (batchctx2-wovl ctx) s00 b0 dr ds hint)
-                     (let* ((id24 (id-c24 dr ds)) (endp (fx+ 8 (fxshl (u8-vec-u32-at b0 4) 3)))
-                            (hp (fx+ 8 (fxshl hint 3)))
-                            (p0 (cond
-                                  ((and (fx< hp endp) (fx= (fxand (u8-vec-u32-at b0 hp) 16777215) id24)) hp)
-                                  ((and (fx< (fx+ hp 8) endp) (fx= (fxand (u8-vec-u32-at b0 (fx+ hp 8)) 16777215) id24)) (fx+ hp 8))
-                                  ((and (fx< (fx+ hp 16) endp) (fx= (fxand (u8-vec-u32-at b0 (fx+ hp 16)) 16777215) id24)) (fx+ hp 16))
-                                  ((fx< (fx+ hp 24) endp) (scan-id-c8-fast b0 id24 (fx+ hp 24) endp))
-                                  (t -1))))
-                       (if (fx>= p0 0)
-                         (values s00 (fxshr (fx- p0 8) 3) (fxand (u8-vec-u32-at b0 (fx+ p0 3)) 524287) b0)
-                         (batch-find-chain bufs binfo (batchctx2-wovl ctx) dr ds
-                           (fx- (fxand (i64-vec-ref binfo s00) 33554431) 1)))))))
+                     (let* ((id24 (id-c24 dr ds)) (endp (fx+ 8 (fxshl (fxshr h0 32) 3)))
+                            (hp (fx+ 8 (fxshl hint 3))) (e0 (if (fx< hp endp) (u8-vec-u56-at b0 hp) -1)))
+                       (cond
+                         ((and (fx>= e0 0) (fx= (fxand e0 16777215) id24))
+                          (values s00 hint (fxand (fxshr e0 24) 524287) b0))
+                         ((and (fx< (fx+ hp 8) endp) (fx= (fxand (u8-vec-u32-at b0 (fx+ hp 8)) 16777215) id24))
+                          (values s00 (fx+ hint 1) (fxand (fxshr (u8-vec-u56-at b0 (fx+ hp 8)) 24) 524287) b0))
+                         ((and (fx< (fx+ hp 16) endp) (fx= (fxand (u8-vec-u32-at b0 (fx+ hp 16)) 16777215) id24))
+                          (values s00 (fx+ hint 2) (fxand (fxshr (u8-vec-u56-at b0 (fx+ hp 16)) 24) 524287) b0))
+                         (t
+                          (let ((p0 (if (fx< (fx+ hp 24) endp) (scan-id-c8-fast b0 id24 (fx+ hp 24) endp) -1)))
+                            (if (fx>= p0 0)
+                              (values s00 (fxshr (fx- p0 8) 3) (fxand (fxshr (u8-vec-u56-at b0 p0) 24) 524287) b0)
+                              (batch-find-chain bufs binfo (batchctx2-wovl ctx) dr ds
+                                (fx- (fxand (i64-vec-ref binfo s00) 33554431) 1))))))))))
                (cond
                  ((or (fx< qser 0) (fx<= l qlam)) (batch-fallback ctx))
                  (is-del
@@ -1263,32 +1270,27 @@
                         (batch-loop-2rep ctx plan (fx+ pr 513) bufs (i64-vec-set bmeta qser nm)
                           (u8-vec-set cbvis (fxshr qbw 27) (fxshr nm 54)) binfo bwt)))))
                  (t
-                  (let* ((k (fxand (fxshr w0 22) 15))
-                         (rsb (i64-vec-ref plan (fx+ idx 1)))
+                  (let* ((k (fxand (fxshr w0 22) 15)) (rsb (i64-vec-ref plan (fx+ idx 1)))
                          (bi-wt (fxand rsb 127)) (r (fxshr rsb 27))
-                         (start-off (fx+ qoff 1)) (qbn (u8-vec-u32-at qb 4)))
+                         (start-off (fx+ qoff 1)) (qhdr (u8-vec-u56-at qb 0)) (qbn (fxshr qhdr 32)))
                     (bind ((ser i64) (off i64) (b u8-vec))
-                          (if (and (fx< start-off qbn) (fx= (fxand (u8-vec-u32-at qb 0) 1) 0)
-                                   (fx< r 16) (fx< l 524288)
-                                   (fx< (fxand (u8-vec-u32-at qb (fx+ 11 (fxshl start-off 3))) 524287) l))
+                          (if (and (fx< start-off qbn) (fx= (fxand qhdr 1) 0) (fx< r 16) (fx< l 524288)
+                                   (fx< (fxand (fxshr (u8-vec-u56-at qb (fx+ 8 (fxshl start-off 3))) 24) 524287) l))
                             (values qser start-off qb)
                             (skip-blk-batch (batchctx2-cs ctx) binfo bufs qser qb start-off l r (pkey l r)))
-                      (let ((bn (u8-vec-u32-at b 4)) (pk (i64-vec-ref plan (fx+ idx 2))))
+                      (let* ((bhdr (u8-vec-u56-at b 0)) (bn (fxshr bhdr 32)) (pk (i64-vec-ref plan (fx+ idx 2))))
                         (if (fx<= (fx+ bn k) (bmax))
                           (let* ((m (i64-vec-ref bmeta ser)) (biw (i64-vec-ref binfo ser))
-                                 (nb (if (and (fx= (fxand (u8-vec-u32-at b 0) 1) 0)
-                                              (fx< r 16) (fx< (fx+ l (fx- k 1)) 524288) (or (fx= ds 0) (fx< dr 16)))
+                                 (nb (if (and (fx= (fxand bhdr 1) 0) (fx< r 16) (fx< (fx+ l (fx- k 1)) 524288) (or (fx= ds 0) (fx< dr 16)))
                                        (splice-c8-pk-in b (fxor (fxshl off 6) k) (fxshr rsb 7) l pk (scctx-zpad (batchctx2-sc ctx)))
                                        (batch-splice-wide ctx b bn off r (fxand (fxshr rsb 7) 1048575) l k
                                          (if (fx= ds 0) 0 (pid dr ds)) pk)))
-                                 (nv (fx+ (fxshr m 54) k))
-                                 (nm (pack-meta nv (splice-dead1 (meta-dead m) off k)))
+                                 (nv (fx+ (fxshr m 54) k)) (nm (pack-meta nv (splice-dead1 (meta-dead m) off k)))
                                  (v1 (fx+ (fxor (fxshl ser 7) off) 1)) (bp (fxshl bi-wt 2))
                                  ((bwt1 !u8-vec)
                                   (cond
                                     ((fx= k 1) (u8-vec-set-u32 bwt bp v1))
-                                    ((and (fx= k 2) (fx< v1 16777215))
-                                     (u8-vec-set-u56 bwt bp (fxor v1 (fxshl (fx+ v1 1) 32))))
+                                    ((fx= k 2) (u8-vec-set-u64 bwt bp (u64-or (u64 v1) (u64-shl (u64 (fx+ v1 1)) 32))))
                                     (t (fill-u32-hints bwt bp (fx+ bp (fxshl k 2)) v1)))))
                             (batch-loop-2rep ctx plan (fx+ pr 3) (vec-set bufs ser nb) (i64-vec-set bmeta ser nm)
                               (u8-vec-set cbvis (fxshr biw 27) nv) binfo bwt1))

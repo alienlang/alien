@@ -553,12 +553,24 @@
                   (overlap-scan-fx cs (fx+ i 1) nc lo hi max-s max-b tot2 cnt
                                    (and whole (fx>= stf lo) (fx<= enf hi)))))))))))
 
+  ;; Fast reverse linear tail scan for upper-bound on ascending fixnum lts[0..ln) when few tail samples exceed hi;
+  ;; falls back to O(log N) q/upper-bound if > 16 samples are trimmed.
+  (def- ub-tail-fx ((lts i64-vec) (hi i64) (j i64) (lim-j i64)) -> i64
+    (cond
+      ((fx<= j lim-j) (q/upper-bound lts hi 0 (fx+ j 1)))
+      ((u64<= (u64+ (u64 (i64-vec-ref lts j)) 144115188075855872) (u64+ (u64 hi) 144115188075855872)) (fx+ j 1))
+      (t (ub-tail-fx lts hi (fx- j 1) lim-j))))
+
   ;; Decodes sealed fixnum chunks cs[i0..i1) directly into one exact-size (tso, vso):
-  ;; whole ranges decode with 0 copy; multi-chunk trailing-boundary ranges decode only the last chunk once + copy only its tail!
+  ;; whole ranges decode with 0 copy; 2-chunk trailing-boundary ranges decode directly via gorilla-dec-one + ub-tail-fx + gorilla-dec-one-tail!
   (def- series-range-fast ((s Series) (cs (pvec Chunk)) (i0 i64) (nc i64) (lo i64) (hi i64)
                           (lim g/TsdbLimits)) -> (r/Result SeriesData str)
-    (let* ((ms0 (g/tsdblimits-max-samples lim)) (vc (g/vec-cap)) (ms (if (fx< ms0 vc) ms0 vc))
-           (mb0 (g/tsdblimits-max-bytes lim)) (bc (g/byte-cap)) (mb (if (fx< mb0 bc) mb0 bc)))
+    (let* ((ms0 (g/tsdblimits-max-samples lim))
+           (vc (g/vec-cap))
+           (ms (if (fx< ms0 vc) ms0 vc))
+           (mb0 (g/tsdblimits-max-bytes lim))
+           (bc (g/byte-cap))
+           (mb (if (fx< mb0 bc) mb0 bc)))
       (bind ((ok bool) (i1 i64) (tot i64) (last-cnt i64) (whole bool))
         (overlap-scan-fx cs i0 nc lo hi ms mb 0 0 t)
         (if (and ok (fx> tot 0))
@@ -575,20 +587,32 @@
                      (series-range-slow s cs i0 nc lo hi lim)))))
               ((and first-in (fx>= k 2))
                (let ((last-data (chunk-data (pvec-ref cs (fx- i1 1)))))
-                 (match (g/gorilla-decode last-data lim)
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok lsm)
-                    (let* ((lts (g/samples-ts lsm)) (lvs (g/samples-vals lsm))
-                           (ln (i64-vec-len lts))
-                           (bl (q/upper-bound lts hi 0 ln))
-                           (fn (fx+ (fx- tot last-cnt) bl)))
-                      (if (fx<= fn 0)
-                        (r/Ok (make-seriesdata (series-labels s) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0))))
-                        (let ((cv (fill-chunk-vec cs i0 0 (fx- k 1) (vec-make (fx- k 1) ""))))
-                          (bind ((st i64) (tso i64-vec) (vso f64-vec)) (tb/gorilla-dec-many-tail cv fn lts lvs bl)
+                 (bind ((st1 i64) (lts i64-vec) (lvs f64-vec))
+                   (tb/gorilla-dec-one last-data last-cnt)
+                   (if (not (fx= st1 1))
+                     (series-range-slow s cs i0 nc lo hi lim)
+                     (let* ((ln (i64-vec-len lts))
+                            (bl (if (and (fx> ln 0) (fx= (fxshr (fx+ hi 144115188075855872) 58) 0)
+                                         (u64< (u64+ (u64 (i64-vec-ref lts 0)) 144115188075855872) 288230376151711744)
+                                         (u64< (u64+ (u64 (i64-vec-ref lts (fx- ln 1))) 144115188075855872) 288230376151711744))
+                                  (ub-tail-fx lts hi (fx- ln 1) (if (fx> ln 16) (fx- ln 17) -1))
+                                  (q/upper-bound lts hi 0 ln)))
+                            (fn (fx+ (fx- tot last-cnt) bl)))
+                       (cond
+                         ((fx<= fn 0)
+                          (r/Ok (make-seriesdata (series-labels s) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))))
+                         ((fx= k 2)
+                          (bind ((st i64) (tso i64-vec) (vso f64-vec))
+                            (tb/gorilla-dec-one-tail (chunk-data (pvec-ref cs i0)) fn lts lvs bl)
                             (if (fx= st 1)
                               (r/Ok (make-seriesdata (series-labels s) (g/make-samples tso vso)))
-                              (series-range-slow s cs i0 nc lo hi lim))))))))))
+                              (series-range-slow s cs i0 nc lo hi lim))))
+                         (t
+                          (let ((cv (fill-chunk-vec cs i0 0 (fx- k 1) (vec-make (fx- k 1) ""))))
+                            (bind ((st i64) (tso i64-vec) (vso f64-vec)) (tb/gorilla-dec-many-tail cv fn lts lvs bl)
+                              (if (fx= st 1)
+                                (r/Ok (make-seriesdata (series-labels s) (g/make-samples tso vso)))
+                                (series-range-slow s cs i0 nc lo hi lim)))))))))))
               (t
                (let ((cv (fill-chunk-vec cs i0 0 k (vec-make k ""))))
                  (bind ((st i64) (tso i64-vec) (vso f64-vec))
@@ -668,22 +692,38 @@
     (if (null ss) (r/Ok (reverse acc))
       (match (funcall w (car ss)) ((r/Err e) (r/Err e)) ((r/Ok x) (scan-map-seq w (cdr ss) (cons x acc))))))
 
+  ;; Fused sequential candidate-select + range-decode + f application (skips intermediate (list Series) + reverse!).
+  (def- (scan-cands-seq a) ((ss (pvec Series)) (rem (list ix/Matcher)) (cands (list i64))
+                            (x int) (y int) (lim g/TsdbLimits) (f (fn (SeriesData) a)) (acc (list a)))
+      -> (r/Result (list a) str)
+    (if (null cands) (r/Ok (reverse acc))
+      (let ((s (pvec-ref ss (car cands))))
+        (if (or (null rem) (ix/matchers-match-p rem (series-labels s)))
+          (match (series-range s x y lim)
+            ((r/Err e) (r/Err e))
+            ((r/Ok d) (scan-cands-seq ss rem (cdr cands) x y lim f (cons (funcall f d) acc))))
+          (scan-cands-seq ss rem (cdr cands) x y lim f acc)))))
+
   ;; Reads the samples with lo <= ts <= hi of every series matching ms (decoding only overlapping chunks) and
   ;; applies the pure f to each, all inside one pmap-vec fan-out when at least par-min series match, so
   ;; per-series analytics run in parallel with the decode: Ok results in series order, or the first Err.
   (def (tsdb-scan a) ((db Tsdb) (ms (list ix/Matcher)) (lo num) (hi num) (f (fn (SeriesData) a))) -> (r/Result (list a) str)
     (if (not (range-ok-p lo hi)) (r/Err "tsdb: invalid range")
-      (let* ((lim (lim-of db)) (x (if (numberp lo) lo 0)) (y (if (numberp hi) hi 0)) (ss (tsdb-select db ms))
-             (pm (tsdboptions-par-min (tsdb-opts db)))
-             (w (lambda ((s Series)) -> (r/Result a str)
-                  (match (series-range s x y lim) ((r/Err e) (r/Err e)) ((r/Ok d) (r/Ok (funcall f d)))))))
-        (if (and (fx> pm 0) (pairp ss))
-          (let ((n (length ss)))
-            (if (fx>= n pm)
-              (let ((res (pmap-vec w (series-list-to-vec ss 0 (vec-make n (car ss))))))
-                (scan-collect-vec res 0 (len res) nil))
-              (scan-map-seq w ss nil)))
-          (scan-map-seq w ss nil)))))
+      (let* ((lim (lim-of db)) (x (if (numberp lo) lo 0)) (y (if (numberp hi) hi 0))
+             (pm (tsdboptions-par-min (tsdb-opts db))))
+        (if (fx= pm 0)
+          (bind ((cands (list i64)) (rem (list ix/Matcher))) (ix/index-candidates-rem (tsdb-index db) ms)
+            (scan-cands-seq (tsdb-ss db) rem cands x y lim f nil))
+          (let* ((ss (tsdb-select db ms))
+                 (w (lambda ((s Series)) -> (r/Result a str)
+                      (match (series-range s x y lim) ((r/Err e) (r/Err e)) ((r/Ok d) (r/Ok (funcall f d)))))))
+            (if (pairp ss)
+              (let ((n (length ss)))
+                (if (fx>= n pm)
+                  (let ((res (pmap-vec w (series-list-to-vec ss 0 (vec-make n (car ss))))))
+                    (scan-collect-vec res 0 (len res) nil))
+                  (scan-map-seq w ss nil)))
+              (scan-map-seq w ss nil)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; PromQL-style functions
