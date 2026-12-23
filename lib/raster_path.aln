@@ -460,31 +460,30 @@
                  ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) ny)))
             (emit-cubic-edges! ebuf (fx+ k 1) (fx+ i 1) n x0 y0 c1x c1y c2x c2y x1 y1 nx ny))))))
 
-  ;; Single-pass #505-BCE bounding-box scan over packed edges ebuf[i .. end), keeping min/max in 4 raw XMM registers
-  ;; and populating header bbox slots data[1..4] before returning Edges.
-  (def- edges-bbox-loop ((ebuf !f64-vec) (cnt i64) (i i64) (end i64)
-                         (mnx f64) (mny f64) (mxx f64) (mxy f64)) -> Edges
+  ;; Single-pass unboxed #505-BCE bounding-box scan over packed edges ebuf[i .. end), keeping min/max in raw XMM
+  ;; registers with zero boxed-f64 heap allocations and storing the final bbox in header slots ebuf[1..4].
+  (def- edges-bbox-scan! ((ebuf !f64-vec) (i i64) (end i64)
+                          (mnx f64) (mny f64) (mxx f64) (mxy f64)) -> !f64-vec
     (if (fx>= i end)
       (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
              ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
-        (make-edges ebuf cnt mnx mny mxx mxy))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx)))
+        (f64-vec-set ebuf 4 mxy))
       (let* ((x0 (f64-vec-ref ebuf i))
              (y0 (f64-vec-ref ebuf (fx+ i 1)))
              (x1 (f64-vec-ref ebuf (fx+ i 2)))
              (y1 (f64-vec-ref ebuf (fx+ i 3)))
-             (lox (if (f64< x0 x1) x0 x1))
-             (hix (if (f64> x0 x1) x0 x1))
-             (loy (if (f64< y0 y1) y0 y1))
-             (hiy (if (f64> y0 y1) y0 y1)))
-        (edges-bbox-loop ebuf cnt (fx+ i 4) end
-                         (if (f64< mnx lox) mnx lox)
-                         (if (f64< mny loy) mny loy)
-                         (if (f64> mxx hix) mxx hix)
-                         (if (f64> mxy hiy) mxy hiy)))))
+             (lox (f64* (if (f64< x0 x1) x0 x1) 1.0))
+             (hix (f64* (if (f64> x0 x1) x0 x1) 1.0))
+             (loy (f64* (if (f64< y0 y1) y0 y1) 1.0))
+             (hiy (f64* (if (f64> y0 y1) y0 y1) 1.0)))
+        (edges-bbox-scan! ebuf (fx+ i 4) end
+                          (f64* (if (f64< mnx lox) mnx lox) 1.0)
+                          (f64* (if (f64< mny loy) mny loy) 1.0)
+                          (f64* (if (f64> mxx hix) mxx hix) 1.0)
+                          (f64* (if (f64> mxy hiy) mxy hiy) 1.0)))))
 
-  ;; Wraps a completed affine edge buffer into an immutable Edges struct, computing exact bbox in one BCE pass.
+  ;; Wraps a completed affine edge buffer into an immutable Edges struct, computing exact bbox in one zero-alloc pass.
   (def- finalize-edges ((ebuf !f64-vec)) -> Edges
     (let ((cnt (f64->int (f64-vec-ref ebuf 0))))
       (if (fx<= cnt 0)
@@ -492,12 +491,14 @@
         (let* ((x0 (f64-vec-ref ebuf 5))
                (y0 (f64-vec-ref ebuf 6))
                (x1 (f64-vec-ref ebuf 7))
-               (y1 (f64-vec-ref ebuf 8)))
-          (edges-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
-                           (if (f64< x0 x1) x0 x1)
-                           (if (f64< y0 y1) y0 y1)
-                           (if (f64> x0 x1) x0 x1)
-                           (if (f64> y0 y1) y0 y1))))))
+               (y1 (f64-vec-ref ebuf 8))
+               (eb
+                (edges-bbox-scan! ebuf 9 (fx+ 5 (fxshl cnt 2))
+                                  (f64* (if (f64< x0 x1) x0 x1) 1.0)
+                                  (f64* (if (f64< y0 y1) y0 y1) 1.0)
+                                  (f64* (if (f64> x0 x1) x0 x1) 1.0)
+                                  (f64* (if (f64> y0 y1) y0 y1) 1.0))))
+          (make-edges eb cnt (f64-vec-ref eb 1) (f64-vec-ref eb 2) (f64-vec-ref eb 3) (f64-vec-ref eb 4))))))
 
   ;; Pass 2: fills pre-sized packed ebuf directly with zero intermediate consing.
   (def- fill-edges-loop ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
@@ -569,94 +570,130 @@
     (n i64)
     (closed bool))
 
-  ;; Appends quadratic Bezier samples onto reversed coordinate lists (rxs, rys).
-  (def- sub-quad-pts ((x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)
-                      (i i64) (n i64) (rxs (list f64)) (rys (list f64))) -> (values (list f64) (list f64))
+  ;; Writes one coordinate axis of quadratic Bezier samples into affine !f64-vec dst[idx .. idx + n) (zero consing).
+  (def- fill-sub-quad-axis! ((dst !f64-vec) (idx i64) (p0 f64) (c f64) (p1 f64) (i i64) (n i64)) -> !f64-vec
     (if (fx> i n)
-      (values rxs rys)
+      dst
       (let* ((t1 (if (fx= i n) 1.0 (f64/ (f64 i) (f64 n))))
              (u (f64- 1.0 t1))
-             (nx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* 2.0 (f64* u t1)) cx)) (f64* (f64* t1 t1) x1)))
-             (ny (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* 2.0 (f64* u t1)) cy)) (f64* (f64* t1 t1) y1))))
-        (sub-quad-pts x0 y0 cx cy x1 y1 (fx+ i 1) n (cons nx rxs) (cons ny rys)))))
+             (np (f64+ (f64+ (f64* (f64* u u) p0) (f64* (f64* 2.0 (f64* u t1)) c)) (f64* (f64* t1 t1) p1))))
+        (fill-sub-quad-axis! (f64-vec-set dst idx np) (fx+ idx 1) p0 c p1 (fx+ i 1) n))))
 
-  ;; Appends cubic Bezier samples onto reversed coordinate lists (rxs, rys).
-  (def- sub-cubic-pts ((x0 f64) (y0 f64) (c1x f64) (c1y f64) (c2x f64) (c2y f64) (x1 f64) (y1 f64)
-                       (i i64) (n i64) (rxs (list f64)) (rys (list f64))) -> (values (list f64) (list f64))
+  ;; Writes one coordinate axis of cubic Bezier samples into affine !f64-vec dst[idx .. idx + n) (zero consing).
+  (def- fill-sub-cubic-axis! ((dst !f64-vec) (idx i64) (p0 f64) (c1 f64) (c2 f64) (p1 f64)
+                              (i i64) (n i64)) -> !f64-vec
     (if (fx> i n)
-      (values rxs rys)
+      dst
       (let* ((t1 (if (fx= i n) 1.0 (f64/ (f64 i) (f64 n))))
              (u (f64- 1.0 t1))
              (u2 (f64* u u)) (u3 (f64* u2 u))
              (t2 (f64* t1 t1)) (t3 (f64* t2 t1))
              (b1 (f64* 3.0 (f64* u2 t1))) (b2 (f64* 3.0 (f64* u t2)))
-             (nx (f64+ (f64+ (f64* u3 x0) (f64* b1 c1x)) (f64+ (f64* b2 c2x) (f64* t3 x1))))
-             (ny (f64+ (f64+ (f64* u3 y0) (f64* b1 c1y)) (f64+ (f64* b2 c2y) (f64* t3 y1)))))
-        (sub-cubic-pts x0 y0 c1x c1y c2x c2y x1 y1 (fx+ i 1) n (cons nx rxs) (cons ny rys)))))
+             (np (f64+ (f64+ (f64* u3 p0) (f64* b1 c1)) (f64+ (f64* b2 c2) (f64* t3 p1)))))
+        (fill-sub-cubic-axis! (f64-vec-set dst idx np) (fx+ idx 1) p0 c1 c2 p1 (fx+ i 1) n))))
 
-  ;; Copies reversed list of length n into affine !f64-vec from index n-1 down to 0.
-  (def- rev-list-to-f64vec ((xs (list f64)) (dst !f64-vec) (i i64)) -> f64-vec
-    (if (or (null xs) (fx< i 0))
-      dst
-      (rev-list-to-f64vec (cdr xs) (f64-vec-set dst i (car xs)) (fx- i 1))))
-
-  ;; Packs reversed point lists into a Subpath.
-  (def- finish-subpath ((rxs (list f64)) (rys (list f64)) (n i64) (closed bool)) -> Subpath
-    (let* (((vx !f64-vec) (f64-vec-make n 0.0))
-           ((vy !f64-vec) (f64-vec-make n 0.0)))
-      (make-subpath (rev-list-to-f64vec rxs vx (fx- n 1))
-                    (rev-list-to-f64vec rys vy (fx- n 1))
-                    n closed)))
-
-  ;; Walks normalized commands building Subpaths while enforcing max-segments budget.
-  (def- flatten-subs-loop ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
-                           (rxs (list f64)) (rys (list f64)) (pn i64) (tol f64)
-                           (budget i64) (acc (list Subpath))) -> (res/Result (list Subpath) str)
+  ;; Pass 1 for one subpath: counts exact vertex count npts while enforcing remaining budget (-1 on budget overflow).
+  (def- count-one-sub ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
+                       (pn i64) (tol f64) (budget i64)) -> (values i64 bool)
     (cond
-      ((fx< budget 0) (res/Err "raster: flattened path exceeds segment limit"))
-      ((null cmds)
-       (res/Ok (reverse (if (fx> pn 0) (cons (finish-subpath rxs rys pn nil) acc) acc))))
-      (t (match (car cmds)
-           ((PMove x y)
-            (let ((acc1 (if (fx> pn 0) (cons (finish-subpath rxs rys pn nil) acc) acc)))
-              (flatten-subs-loop (cdr cmds) x y x y (list x) (list y) 1 tol (fx- budget 1) acc1)))
-           ((PLine x y)
-            (if (fx= pn 0)
-              (flatten-subs-loop (cdr cmds) x y cx cy (list x cx) (list y cy) 2 tol (fx- budget 2) acc)
-              (flatten-subs-loop (cdr cmds) x y sx sy (cons x rxs) (cons y rys) (fx+ pn 1) tol
-                                 (fx- budget 1) acc)))
-           ((PQuad qx qy x y)
-            (let* ((steps (quad-steps cx cy qx qy x y tol))
-                   (seed (if (fx= pn 0) 1 0))
-                   (rxs0 (if (fx= pn 0) (list cx) rxs))
-                   (rys0 (if (fx= pn 0) (list cy) rys))
-                   (nsx (if (fx= pn 0) cx sx))
-                   (nsy (if (fx= pn 0) cy sy)))
-              (if (fx> (fx+ steps seed) budget)
-                (res/Err "raster: flattened path exceeds segment limit")
-                (bind (rxs1 rys1) (sub-quad-pts cx cy qx qy x y 1 steps rxs0 rys0)
-                  (flatten-subs-loop (cdr cmds) x y nsx nsy rxs1 rys1 (fx+ (fx+ pn seed) steps) tol
-                                     (fx- budget (fx+ steps seed)) acc)))))
-           ((PCubic c1x c1y c2x c2y x y)
-            (let* ((steps (cubic-steps cx cy c1x c1y c2x c2y x y tol))
-                   (seed (if (fx= pn 0) 1 0))
-                   (rxs0 (if (fx= pn 0) (list cx) rxs))
-                   (rys0 (if (fx= pn 0) (list cy) rys))
-                   (nsx (if (fx= pn 0) cx sx))
-                   (nsy (if (fx= pn 0) cy sy)))
-              (if (fx> (fx+ steps seed) budget)
-                (res/Err "raster: flattened path exceeds segment limit")
-                (bind (rxs1 rys1) (sub-cubic-pts cx cy c1x c1y c2x c2y x y 1 steps rxs0 rys0)
-                  (flatten-subs-loop (cdr cmds) x y nsx nsy rxs1 rys1 (fx+ (fx+ pn seed) steps) tol
-                                     (fx- budget (fx+ steps seed)) acc)))))
-           ((PArc _ _ _ _ _ x y)
-            (if (fx= pn 0)
-              (flatten-subs-loop (cdr cmds) x y cx cy (list x cx) (list y cy) 2 tol (fx- budget 2) acc)
-              (flatten-subs-loop (cdr cmds) x y sx sy (cons x rxs) (cons y rys) (fx+ pn 1) tol
-                                 (fx- budget 1) acc)))
-           ((PClose)
-            (let ((acc1 (if (fx> pn 0) (cons (finish-subpath rxs rys pn t) acc) acc)))
-              (flatten-subs-loop (cdr cmds) sx sy sx sy nil nil 0 tol budget acc1)))))))
+      ((fx< budget 0) (values -1 nil))
+      ((null cmds) (values pn nil))
+      (t
+       (match (car cmds)
+         ((PMove x y)
+           (cond
+             ((fx> pn 0) (values pn nil))
+             ((fx< budget 1) (values -1 nil))
+             (t (count-one-sub (cdr cmds) x y x y 1 tol (fx- budget 1)))))
+         ((PLine x y)
+          (let ((add (if (fx= pn 0) 2 1)))
+            (if (fx> add budget) (values -1 nil)
+              (count-one-sub (cdr cmds) x y (if (fx= pn 0) cx sx) (if (fx= pn 0) cy sy)
+                             (fx+ pn add) tol (fx- budget add)))))
+         ((PQuad qx qy x y)
+          (let* ((steps (quad-steps cx cy qx qy x y tol))
+                 (add (fx+ steps (if (fx= pn 0) 1 0))))
+            (if (fx> add budget) (values -1 nil)
+              (count-one-sub (cdr cmds) x y (if (fx= pn 0) cx sx) (if (fx= pn 0) cy sy)
+                             (fx+ pn add) tol (fx- budget add)))))
+         ((PCubic c1x c1y c2x c2y x y)
+          (let* ((steps (cubic-steps cx cy c1x c1y c2x c2y x y tol))
+                 (add (fx+ steps (if (fx= pn 0) 1 0))))
+            (if (fx> add budget) (values -1 nil)
+              (count-one-sub (cdr cmds) x y (if (fx= pn 0) cx sx) (if (fx= pn 0) cy sy)
+                             (fx+ pn add) tol (fx- budget add)))))
+         ((PArc _ _ _ _ _ x y)
+          (let ((add (if (fx= pn 0) 2 1)))
+            (if (fx> add budget) (values -1 nil)
+              (count-one-sub (cdr cmds) x y (if (fx= pn 0) cx sx) (if (fx= pn 0) cy sy)
+                             (fx+ pn add) tol (fx- budget add)))))
+         ((PClose)
+          (if (fx> pn 0) (values pn t) (count-one-sub (cdr cmds) sx sy sx sy 0 tol budget)))))))
+
+  ;; Pass 2 for one subpath: writes vertices directly into pre-sized affine vx/vy with zero boxed-f64 consing.
+  (def- fill-one-sub! ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
+                       (vx !f64-vec) (vy !f64-vec) (pn i64) (tol f64) (budget i64))
+    -> (values Subpath (list PathCmd) f64 f64 f64 f64 i64)
+    (if (null cmds)
+      (values (make-subpath vx vy pn nil) nil cx cy sx sy budget)
+      (match (car cmds)
+        ((PMove x y)
+         (if (fx> pn 0)
+           (values (make-subpath vx vy pn nil) cmds cx cy sx sy budget)
+           (fill-one-sub! (cdr cmds) x y x y (f64-vec-set vx 0 x) (f64-vec-set vy 0 y) 1 tol (fx- budget 1))))
+        ((PLine x y)
+         (if (fx= pn 0)
+           (let* (((vx !f64-vec) (f64-vec-set (f64-vec-set vx 0 cx) 1 x))
+                  ((vy !f64-vec) (f64-vec-set (f64-vec-set vy 0 cy) 1 y)))
+             (fill-one-sub! (cdr cmds) x y cx cy vx vy 2 tol (fx- budget 2)))
+           (fill-one-sub! (cdr cmds) x y sx sy (f64-vec-set vx pn x) (f64-vec-set vy pn y)
+                          (fx+ pn 1) tol (fx- budget 1))))
+        ((PQuad qx qy x y)
+         (let* ((steps (quad-steps cx cy qx qy x y tol))
+                (seed (if (fx= pn 0) 1 0))
+                ((vx !f64-vec) (if (fx= pn 0) (f64-vec-set vx 0 cx) vx))
+                ((vy !f64-vec) (if (fx= pn 0) (f64-vec-set vy 0 cy) vy))
+                (nsx (if (fx= pn 0) cx sx))
+                (nsy (if (fx= pn 0) cy sy))
+                (idx0 (fx+ pn seed))
+                ((vx !f64-vec) (fill-sub-quad-axis! vx idx0 cx qx x 1 steps))
+                ((vy !f64-vec) (fill-sub-quad-axis! vy idx0 cy qy y 1 steps)))
+           (fill-one-sub! (cdr cmds) x y nsx nsy vx vy (fx+ idx0 steps) tol (fx- budget (fx+ steps seed)))))
+        ((PCubic c1x c1y c2x c2y x y)
+         (let* ((steps (cubic-steps cx cy c1x c1y c2x c2y x y tol))
+                (seed (if (fx= pn 0) 1 0))
+                ((vx !f64-vec) (if (fx= pn 0) (f64-vec-set vx 0 cx) vx))
+                ((vy !f64-vec) (if (fx= pn 0) (f64-vec-set vy 0 cy) vy))
+                (nsx (if (fx= pn 0) cx sx))
+                (nsy (if (fx= pn 0) cy sy))
+                (idx0 (fx+ pn seed))
+                ((vx !f64-vec) (fill-sub-cubic-axis! vx idx0 cx c1x c2x x 1 steps))
+                ((vy !f64-vec) (fill-sub-cubic-axis! vy idx0 cy c1y c2y y 1 steps)))
+           (fill-one-sub! (cdr cmds) x y nsx nsy vx vy (fx+ idx0 steps) tol (fx- budget (fx+ steps seed)))))
+        ((PArc _ _ _ _ _ x y)
+         (if (fx= pn 0)
+           (let* (((vx !f64-vec) (f64-vec-set (f64-vec-set vx 0 cx) 1 x))
+                  ((vy !f64-vec) (f64-vec-set (f64-vec-set vy 0 cy) 1 y)))
+             (fill-one-sub! (cdr cmds) x y cx cy vx vy 2 tol (fx- budget 2)))
+           (fill-one-sub! (cdr cmds) x y sx sy (f64-vec-set vx pn x) (f64-vec-set vy pn y)
+                          (fx+ pn 1) tol (fx- budget 1))))
+        ((PClose)
+         (if (fx> pn 0)
+           (values (make-subpath vx vy pn t) (cdr cmds) sx sy sx sy budget)
+           (fill-one-sub! (cdr cmds) sx sy sx sy vx vy 0 tol budget))))))
+
+  ;; Walks normalized commands building flat Subpaths directly into !f64-vec while enforcing max-segments budget.
+  (def- flatten-subs-loop ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
+                           (tol f64) (budget i64) (acc (list Subpath))) -> (res/Result (list Subpath) str)
+    (if (null cmds)
+      (res/Ok (reverse acc))
+      (bind (npts _cl) (count-one-sub cmds cx cy sx sy 0 tol budget)
+        (cond
+          ((fx< npts 0) (res/Err "raster: flattened path exceeds segment limit"))
+          ((fx= npts 0) (res/Ok (reverse acc)))
+          (t (bind (sp rest cx1 cy1 sx1 sy1 bud1)
+                   (fill-one-sub! cmds cx cy sx sy (f64-vec-make npts 0.0) (f64-vec-make npts 0.0) 0 tol budget)
+               (flatten-subs-loop rest cx1 cy1 sx1 sy1 tol bud1 (cons sp acc))))))))
 
   ;; Flattens p into a list of Subpaths for stroke expansion, enforcing RasterLimits.
   (def path-flatten-subpaths ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result (list Subpath) str)
@@ -664,7 +701,7 @@
       (match (normalize-cmds (path-cmds p) 0.0 0.0 0.0 0.0 nil cap nil 0)
         ((res/Err e) (res/Err e))
         ((res/Ok ncmds)
-         (flatten-subs-loop ncmds 0.0 0.0 0.0 0.0 nil nil 0 tol cap nil)))))
+         (flatten-subs-loop ncmds 0.0 0.0 0.0 0.0 tol cap nil)))))
 
   ;; Counts total edges across closed Subpaths, returning -1 on malformed buffers or -2 on limit overflow.
   (def- count-sub-edges ((subs (list Subpath)) (tot i64) (cap i64)) -> i64
