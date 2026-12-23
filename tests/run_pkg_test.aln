@@ -614,6 +614,18 @@
 (def run-line-check (repo-dir desc argv env-pairs line tally) (!io !exec)
   (run-check-with repo-dir desc argv env-pairs line t tally))
 
+;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux.
+(def- run-opt-fallback-dual ((repo-dir str) (alien str) (label str) (file str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil nil)
+    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+            "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
+      nil nil)))
+
 ;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
   (cond
@@ -2668,6 +2680,7 @@
 (def run-diff (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "text.diff"))
+    (run-opt-fallback-dual repo-dir alien "text.diff_fast (7 @opt-hot)" "lib/text/diff_fast.aln")
     (run-modes repo-dir alien "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-a64-file repo-dir alien tmp-dir nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main" "ALL_TESTS_PASSED")
@@ -3309,6 +3322,9 @@
 ;; Also runs the pure GPU slab and CSR staging contract in all modes, ACR and AArch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
+    (run-opt-fallback-dual repo-dir alien "dw.htap_delta (4 @opt-hot)" "lib/dw/htap_delta.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.aql_exec_ext (12 @opt-hot)" "lib/dw/aql_exec_ext.aln")
+    (run-opt-fallback-dual repo-dir alien "dw.column (5 @opt-hot)" "lib/dw/column.aln")
     (run-modes repo-dir alien "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
@@ -6196,6 +6212,7 @@
 (def run-dsp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "dsp_core" "dsp_filter" "dsp_spectral" "dsp"))
+    (run-opt-fallback-dual repo-dir alien "dsp (7 @opt-hot)" "lib/dsp.aln")
     (run-modes repo-dir alien "dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/stdlib/media/dsp_test.aln"
       (list "--strict-types" "--caps" "none") (dsp-test-marker) (all-modes))
     (run-dsp-a64 repo-dir alien tmp-dir "tests/stdlib/media/dsp_test.aln" "none" "main" (dsp-test-marker))

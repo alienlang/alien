@@ -199,6 +199,13 @@
   ;; Oscillators (phase in cycles, recomputed from the sample index so long tones do not drift)
   ;; ---------------------------------------------------------------------------
 
+  ;; Fractional part of x in [0, 1) for |x| < 2^51 via branch-free IEEE-754 1.5*2^52 rounding (zero alloc).
+  (def- frac-small ((x f64)) -> f64
+    (let* ((r (f64- (f64+ x 6755399441055744.0) 6755399441055744.0))
+           (fl (if (f64> r x) (f64- r 1.0) r))
+           (f (f64- x fl)))
+      (if (f64< f 1.0) f 0.0)))
+
   ;; Fractional part of x in [0, 1).
   (def- frac ((x f64)) -> f64
     (let ((f (f64- x (dc/dsp-floor x)))) (if (f64< f 1.0) f 0.0)))
@@ -231,12 +238,18 @@
       ((f64> t (f64- 1.0 dt)) (let ((u (f64/ (f64- t 1.0) dt))) (f64+ (f64+ (f64+ (f64* u u) u) u) 1.0)))
       (t 0.0)))
 
-  ;; PolyBLEP sawtooth lanes 2t - 1 - blep(t).
-  (def- saw-loop ((dst !f64-vec) (i i64) (n i64) (inc f64)) -> !f64-vec
+  ;; @opt-hot PolyBLEP oscillator loop: sawtooth when duty <= 0.0, pulse wave with duty in (0, 1) otherwise.
+  (def- blep-loop ((dst !f64-vec) (i i64) (n i64) (inc f64) (duty f64)) -> !f64-vec
     (if (fx>= i n)
       dst
-      (let ((t (frac (f64* (f64 i) inc))))
-        (saw-loop (f64-vec-set dst i (f64- (f64- (f64* 2.0 t) 1.0) (poly-blep t inc))) (fx+ i 1) n inc))))
+      (let* ((t (frac-small (f64* (f64 i) inc)))
+             (b0 (poly-blep t inc))
+             (v (if (f64> duty 0.0)
+                  (let* ((u (f64- (f64+ t 1.0) duty))
+                         (t2 (if (f64< u 1.0) u (let ((u1 (f64- u 1.0))) (if (f64< u1 1.0) u1 0.0)))))
+                    (f64- (f64+ (if (f64< t duty) 1.0 -1.0) b0) (poly-blep t2 inc)))
+                  (f64- (f64- (f64* 2.0 t) 1.0) b0))))
+        (blep-loop (f64-vec-set dst i v) (fx+ i 1) n inc duty))))
 
   ;; Band-limited (PolyBLEP) sawtooth in [-1, 1] at freq Hz (0 < freq < fs/2).
   (def dsp-osc-blep-saw ((freq f64) (fs f64) (n i64)) -> (res/Result f64-vec str)
@@ -244,16 +257,7 @@
       (cond
         ((fx> (len e) 0) (err-v e))
         ((not (f64> freq 0.0)) (err-v "dsp: frequency must be positive"))
-        (t (res/Ok (saw-loop (f64-vec-make n 0.0) 0 n (f64/ freq fs)))))))
-
-  ;; PolyBLEP pulse lanes: +1 below duty, -1 above, corrected at both edges.
-  (def- square-loop ((dst !f64-vec) (i i64) (n i64) (inc f64) (duty f64)) -> !f64-vec
-    (if (fx>= i n)
-      dst
-      (let* ((t (frac (f64* (f64 i) inc)))
-             (v (if (f64< t duty) 1.0 -1.0)))
-        (square-loop (f64-vec-set dst i (f64- (f64+ v (poly-blep t inc)) (poly-blep (frac (f64- (f64+ t 1.0) duty)) inc)))
-                     (fx+ i 1) n inc duty))))
+        (t (res/Ok (blep-loop (f64-vec-make n 0.0) 0 n (f64/ freq fs) 0.0))))))
 
   ;; Band-limited (PolyBLEP) pulse wave at freq Hz with duty cycle in (0, 1) (0.5 for a square wave).
   (def dsp-osc-blep-square ((freq f64) (fs f64) (n i64) (duty f64)) -> (res/Result f64-vec str)
@@ -261,8 +265,8 @@
       (cond
         ((fx> (len e) 0) (err-v e))
         ((not (f64> freq 0.0)) (err-v "dsp: frequency must be positive"))
-        ((not (and (dc/dsp-finite-p duty) (f64> duty 0.0) (f64< duty 1.0))) (err-v "dsp: duty must be in (0, 1)"))
-        (t (res/Ok (square-loop (f64-vec-make n 0.0) 0 n (f64/ freq fs) duty))))))
+        ((not (and (f64> duty 0.0) (f64< duty 1.0))) (err-v "dsp: duty must be in (0, 1)"))
+        (t (res/Ok (blep-loop (f64-vec-make n 0.0) 0 n (f64/ freq fs) duty))))))
 
   ;; Envelope level at sample i before the release: attack ramp, decay ramp, then sustain.
   (def- adsr-level ((i i64) (na i64) (nd i64) (sus f64)) -> f64
@@ -271,7 +275,7 @@
       ((fx< i (fx+ na nd)) (f64- 1.0 (f64* (f64- 1.0 sus) (f64/ (f64 (fx+ (fx- i na) 1)) (f64 nd)))))
       (t sus)))
 
-  ;; Envelope lanes: ADS until gate, then a linear release from the gate level over nr samples.
+  ;; @opt-hot Envelope lanes: ADS until gate, then a linear release from the gate level over nr samples.
   (def- adsr-loop ((dst !f64-vec) (i i64) (n i64) (na i64) (nd i64) (sus f64) (nr i64) (gate i64) (lg f64)) -> !f64-vec
     (if (fx>= i n)
       dst
@@ -401,39 +405,35 @@
                        (comp-loop-peak x (f64-vec-make n 0.0) 0 n threshold-db ratio knee-db aa ar makeup-db 0.0))))
              (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow")))))))
 
-  ;; Required gain min(1, ceiling / |x[i]|) per sample.
+  ;; @opt-hot Required gain min(1, ceiling / |x[i]|) per sample.
   (def- need-gain ((x f64-vec) (g !f64-vec) (i i64) (n i64) (ceil f64)) -> !f64-vec
     (if (fx>= i n)
       g
       (let ((a (dc/dsp-fabs (f64-vec-ref x i))))
         (need-gain x (f64-vec-set g i (if (f64> a ceil) (f64/ ceil a) 1.0)) (fx+ i 1) n ceil))))
 
-  ;; van Herk/Gil-Werman block prefix minima (blocks of w lanes).
-  (def- block-prefix ((g f64-vec) (p !f64-vec) (i i64) (n i64) (w i64) (m f64)) -> !f64-vec
-    (if (fx>= i n)
-      p
-      (let ((v (if (fx= (fxmod i w) 0) (f64-vec-ref g i) (dc/dsp-fmin m (f64-vec-ref g i)))))
-        (block-prefix g (f64-vec-set p i v) (fx+ i 1) n w v))))
+  ;; @opt-hot van Herk/Gil-Werman block prefix (step=+1) or suffix (step=-1) minima over blocks of w lanes.
+  (def- block-scan ((g f64-vec) (dst !f64-vec) (i i64) (stop i64) (step i64) (w i64) (rem i64) (m f64)) -> !f64-vec
+    (if (fx= i stop)
+      dst
+      (let* ((gi (f64-vec-ref g i))
+             (v (if (and (not (fx= rem 0)) (f64< m gi)) m gi))
+             (r1 (if (fx= rem 0) (fx- w 1) (fx- rem 1))))
+        (block-scan g (f64-vec-set dst i v) (fx+ i step) stop step w r1 v))))
 
-  ;; Block suffix minima, from the end backwards.
-  (def- block-suffix ((g f64-vec) (s !f64-vec) (i i64) (n i64) (w i64) (m f64)) -> !f64-vec
-    (if (fx< i 0)
-      s
-      (let ((v (if (or (fx= (fxmod (fx+ i 1) w) 0) (fx= i (fx- n 1))) (f64-vec-ref g i) (dc/dsp-fmin m (f64-vec-ref g i)))))
-        (block-suffix g (f64-vec-set s i v) (fx- i 1) n w v))))
-
-  ;; Forward window minimum over [i, min(n, i + w)) from block prefix/suffix minima, including trailing partial blocks.
+  ;; @opt-hot Forward window minimum over [i, min(n, i + w)) from block prefix/suffix minima, including trailing partial blocks.
   (def- window-min ((p f64-vec) (s f64-vec) (dst !f64-vec) (i i64) (n i64) (w i64) (last-blk i64)) -> !f64-vec
     (if (fx>= i n)
       dst
       (let* ((j (fx+ i (fx- w 1)))
+             (si (f64-vec-ref s i))
              (v (cond
-                  ((fx< j n) (dc/dsp-fmin (f64-vec-ref s i) (f64-vec-ref p j)))
-                  ((fx< i last-blk) (dc/dsp-fmin (f64-vec-ref s i) (f64-vec-ref p (fx- n 1))))
-                  (t (f64-vec-ref s i)))))
+                  ((fx< j n) (dc/dsp-fmin si (f64-vec-ref p j)))
+                  ((fx< i last-blk) (dc/dsp-fmin si (f64-vec-ref p (fx- n 1))))
+                  (t si))))
         (window-min p s (f64-vec-set dst i v) (fx+ i 1) n w last-blk))))
 
-  ;; Applies the look-ahead gain with instant attack and one-pole release (never above the required gain); a product
+  ;; @opt-hot Applies the look-ahead gain with instant attack and one-pole release (never above the required gain); a product
   ;; that rounds past the ceiling is clamped to it.
   (def- limit-apply ((x f64-vec) (gm f64-vec) (y !f64-vec) (i i64) (n i64) (ar f64) (g f64) (ceil f64)) -> !f64-vec
     (if (fx>= i n)
@@ -441,7 +441,8 @@
       (let* ((up (f64+ g (f64* (f64- 1.0 ar) (f64- 1.0 g))))
              (gi (dc/dsp-fmin up (f64-vec-ref gm i)))
              (v (f64* (f64-vec-ref x i) gi))
-             (vc (cond ((f64> v ceil) ceil) ((f64< v (f64- 0.0 ceil)) (f64- 0.0 ceil)) (t v))))
+             (nc (f64- 0.0 ceil))
+             (vc (cond ((f64> v ceil) ceil) ((f64< v nc) nc) (t v))))
         (limit-apply x gm (f64-vec-set y i vc) (fx+ i 1) n ar gi ceil))))
 
   ;; Brickwall limiter: |y| <= 10^(ceiling-db/20) for every sample, with a lookahead-ms window minimum of the
@@ -463,9 +464,11 @@
                   (g (need-gain x (f64-vec-make n 0.0) 0 n ceil))
                   (gm (if (fx<= w 1)
                         g
-                        (let ((last-blk (fx- (fx- n 1) (fxmod (fx- n 1) w))))
-                          (window-min (block-prefix g (f64-vec-make n 0.0) 0 n w 1.0)
-                                      (block-suffix g (f64-vec-make n 0.0) (fx- n 1) n w 1.0)
+                        (let* ((nm1 (fx- n 1))
+                               (srem (fxmod nm1 w))
+                               (last-blk (fx- nm1 srem)))
+                          (window-min (block-scan g (f64-vec-make n 0.0) 0 n 1 w 0 1.0)
+                                      (block-scan g (f64-vec-make n 0.0) nm1 -1 -1 w (fx+ srem 1) 2.0)
                                       (f64-vec-make n 0.0) 0 n w last-blk)))))
              (res/Ok (limit-apply x gm (f64-vec-make n 0.0) 0 n (tc-coef release-ms fs) 1.0 ceil)))))))
 
@@ -691,24 +694,19 @@
         ((fx= bits 64)
          (match (pcm/pcm-float-new rate 1 64 x) ((res/Err e) (res/Err e)) ((res/Ok p) (wav/wav-encode p))))
         ((or (fx= bits 16) (fx= bits 24) (fx= bits 32))
-         (let* ((hi (fx- (fxshl 1 (fx- bits 1)) 1)) (lo (fx- 0 (fx+ hi 1)))
-                (q (quant-loop x (i64-vec-make (f64-vec-len x) 0) 0 (f64-vec-len x) (f64 (fx+ hi 1)) lo hi)))
+         (let* ((hi1 (fxshl 1 (fx- bits 1))) (hi (fx- hi1 1)) (lo (fx- 0 hi1))
+                (q (quant-loop x (i64-vec-make (f64-vec-len x) 0) 0 (f64-vec-len x) (f64 hi1) lo hi)))
            (match (pcm/pcm-int rate 1 bits q) ((res/Err e) (res/Err e)) ((res/Ok p) (wav/wav-encode p)))))
         (t (res/Err "dsp: wav bits must be 16, 24, 32 or 64")))))
 
-  ;; Float lanes of channel-mean integer PCM.
-  (def- int-mix ((p pcm/Pcm) (dst !f64-vec) (i i64) (n i64) (ch i64) (c i64) (acc f64) (scale f64)) -> !f64-vec
+  ;; @opt-hot Float lanes of channel-mean PCM (is-float=t for float PCM, nil for integer PCM scaled by scale).
+  (def- pcm-mix ((p pcm/Pcm) (is-float bool) (dst !f64-vec) (i i64) (n i64) (ch i64) (c i64) (acc f64) (scale f64)) -> !f64-vec
     (cond
       ((fx>= i n) dst)
-      ((fx>= c ch) (int-mix p (f64-vec-set dst i (f64/ (f64* acc scale) (f64 ch))) (fx+ i 1) n ch 0 0.0 scale))
-      (t (int-mix p dst i n ch (fx+ c 1) (f64+ acc (f64 (pcm/pcm-sample p i c))) scale))))
-
-  ;; Float lanes of channel-mean float PCM.
-  (def- float-mix ((p pcm/Pcm) (dst !f64-vec) (i i64) (n i64) (ch i64) (c i64) (acc f64)) -> !f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= c ch) (float-mix p (f64-vec-set dst i (f64/ acc (f64 ch))) (fx+ i 1) n ch 0 0.0))
-      (t (float-mix p dst i n ch (fx+ c 1) (f64+ acc (pcm/pcm-fsample p i c))))))
+      ((fx>= c ch)
+       (pcm-mix p is-float (f64-vec-set dst i (f64/ (if is-float acc (f64* acc scale)) (f64 ch))) (fx+ i 1) n ch 0 0.0 scale))
+      (t (pcm-mix p is-float dst i n ch (fx+ c 1)
+                  (f64+ acc (if is-float (pcm/pcm-fsample p i c) (f64 (pcm/pcm-sample p i c)))) scale))))
 
   ;; Decodes a WAV file into (rate . mono float samples), averaging channels; integers are scaled by 2^-(bits-1).
   (def dsp-wav-decode-mono ((bytes str)) -> (res/Result (pair i64 f64-vec) str)
@@ -720,7 +718,7 @@
            ((not (pcm/pcm-valid-p p)) (res/Err "dsp: invalid pcm"))
            ((fx< n 1) (res/Err "dsp: wav has no frames"))
            ((pcm/pcm-float p)
-            (let ((v (float-mix p (f64-vec-make n 0.0) 0 n ch 0 0.0)))
+            (let ((v (pcm-mix p t (f64-vec-make n 0.0) 0 n ch 0 0.0 1.0)))
               (if (dc/dsp-all-finite-p v) (res/Ok (cons (pcm/pcm-rate p) v)) (res/Err "dsp: wav contains NaN or Inf"))))
            (t (res/Ok (cons (pcm/pcm-rate p)
-                            (int-mix p (f64-vec-make n 0.0) 0 n ch 0 0.0 (f64/ 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1))))))))))))))
+                            (pcm-mix p nil (f64-vec-make n 0.0) 0 n ch 0 0.0 (f64/ 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1))))))))))))))

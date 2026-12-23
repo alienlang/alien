@@ -68,12 +68,16 @@
   ;; Gather non-null column values at indices idxs[0..m) into a compact DwColChunk.
   (def- gather-i64 ((d i64-vec) (idxs i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n) out (gather-i64 d idxs (fx+ i 1) n (i64-vec-set out i (i64-vec-ref d (i32-vec-ref idxs i))))))
+  ;; @opt-hot Gather non-null i32 column values at indices idxs[0..n).
   (def- gather-i32 ((d i32-vec) (idxs i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
     (if (fx>= i n) out (gather-i32 d idxs (fx+ i 1) n (i32-vec-set out i (i32-vec-ref d (i32-vec-ref idxs i))))))
+  ;; @opt-hot Gather non-null f64 column values at indices idxs[0..n).
   (def- gather-f64 ((d f64-vec) (idxs i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out (gather-f64 d idxs (fx+ i 1) n (f64-vec-set out i (f64-vec-ref d (i32-vec-ref idxs i))))))
+  ;; @opt-hot Gather non-null f32 column values at indices idxs[0..n).
   (def- gather-f32 ((d f32-vec) (idxs i32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
     (if (fx>= i n) out (gather-f32 d idxs (fx+ i 1) n (f32-vec-set out i (f32-vec-ref d (i32-vec-ref idxs i))))))
+  ;; @opt-hot Gather non-null u8 column values at indices idxs[0..n).
   (def- gather-u8 ((d u8-vec) (idxs i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (if (fx>= i n) out (gather-u8 d idxs (fx+ i 1) n (u8-vec-set out i (u8-vec-ref d (i32-vec-ref idxs i))))))
   (def- gather-bm ((bm i64-vec) (idxs i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
@@ -172,8 +176,10 @@
             (_ (let ((r (scan-minmax-col-ch (c/dwstripe-chunks st) rk 0 (pvec-len (c/dwstripe-chunks st)) mn mx seen hn)))
                  (stripe-key-bounds sts rk (fx+ si 1) ns (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3)))))))))
 
+  ;; @opt-hot Populate dense bitset from non-null i32 key vector.
   (def- fill-bs-i32-nn ((d i32-vec) (bmin i64) (r i64) (nr i64) (ws !i64-vec)) -> !i64-vec
     (if (fx>= r nr) ws (fill-bs-i32-nn d bmin (fx+ r 1) nr (bs-set ws (fx- (i32-vec-ref d r) bmin)))))
+  ;; @opt-hot Populate dense bitset from non-null i64 key vector.
   (def- fill-bs-i64-nn ((d i64-vec) (bmin i64) (r i64) (nr i64) (ws !i64-vec)) -> !i64-vec
     (if (fx>= r nr) ws (fill-bs-i64-nn d bmin (fx+ r 1) nr (bs-set ws (fx- (i64-vec-ref d r) bmin)))))
   (def- fill-bs-gen ((col c/DwColChunk) (bmin i64) (r i64) (nr i64) (ws !i64-vec)) -> !i64-vec
@@ -332,6 +338,7 @@
            nil))
         (_ nil))))
 
+  ;; @opt-hot Elementwise f64 binary op over non-null f64-vec columns.
   (def- eval-f64-col-bin ((op p/DwBinOp) (a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
       (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i))
@@ -617,6 +624,7 @@
                        (f64-vec-set fv i (f64+ (f64-vec-ref (dwcondstate-fv a) i) (f64-vec-ref (dwcondstate-fv b) i)))
                        (i64-vec-set cv i (fx+ (i64-vec-ref (dwcondstate-cv a) i) (i64-vec-ref (dwcondstate-cv b) i))))))
 
+  ;; @opt-hot Merge two per-group presence bitmaps into affine out.
   (def- merge-used-vecs ((ua u8-vec) (ub u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (if (fx>= i n) out
       (merge-used-vecs ua ub (fx+ i 1) n (u8-vec-set out i (if (or (fx> (u8-vec-ref ua i) 0) (fx> (u8-vec-ref ub i) 0)) 1 0)))))
@@ -935,13 +943,13 @@
              (sl (fx- (c/dw-col-i64-at gcol r) min0)))
         (d1h-mark-gen gcol idx min0 (fx+ i 1) n (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
 
-  ;; In-place Direct1 presence bitmap marker for dense i32 group key chunks.
+  ;; @opt-hot In-place Direct1 presence bitmap marker for dense i32 group key chunks.
   (def- d1h-mark-i32 ((gd i32-vec) (min0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i32-vec-ref gd i) min0)))
         (d1h-mark-i32 gd min0 (fx+ i 1) n (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
 
-  ;; In-place Direct1 presence bitmap marker for dense i64 group key chunks.
+  ;; @opt-hot In-place Direct1 presence bitmap marker for dense i64 group key chunks.
   (def- d1h-mark-i64 ((gd i64-vec) (min0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i64-vec-ref gd i) min0)))
@@ -1167,6 +1175,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Given unique non-null left integer keys in [lmin, lmin + span), count matching non-null r_val rows directly
   ;; on the right table without EVER materializing the 1.35M-row LEFT JOIN!
+  ;; @opt-hot Count non-null i32 right keys into dense left-key histogram.
   (def- lj-cnt-i32-nn ((rkd i32-vec) (lmin i64) (span i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i32-vec-ref rkd i) lmin)))
@@ -1174,6 +1183,7 @@
           (lj-cnt-i32-nn rkd lmin span (fx+ i 1) n (i64-vec-set cnts sl (fx+ (i64-vec-ref cnts sl) 1)))
           (lj-cnt-i32-nn rkd lmin span (fx+ i 1) n cnts)))))
 
+  ;; @opt-hot Count non-null i64 right keys into dense left-key histogram.
   (def- lj-cnt-i64-nn ((rkd i64-vec) (lmin i64) (span i64) (i i64) (n i64) (cnts !i64-vec)) -> !i64-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i64-vec-ref rkd i) lmin)))
