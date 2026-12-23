@@ -507,9 +507,10 @@
              (w7a-r (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
              (w7c-r (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
              (w6p-r (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan"))
-             (_wd (chk! (cat "build W2D/W2B1/W5A/W3/W4A/W1B/W7A/W7C/W6-Plan leaves for UBSan host: " (str (cdr w2d-r)))
-                        (and (eq (car w2d-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w4a-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w6p-r) 'ok))))
-             (w2d-flags (append (cdr w2d-r) (cdr w2b1-r) (cdr w5a-r) (cdr w3-r) (cdr w4a-r) (cdr w1b-r) (cdr w7a-r) (cdr w7c-r) (cdr w6p-r)))
+             (w7cf-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-cpufused"))
+             (_wd (chk! (cat "build W2D/W2B1/W5A/W3/W4A/W1B/W7A/W7C/W6-Plan/W7CF leaves for UBSan host: " (str (cdr w2d-r)))
+                        (and (eq (car w2d-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w4a-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok))))
+             (w2d-flags (append (cdr w2d-r) (cdr w2b1-r) (cdr w5a-r) (cdr w3-r) (cdr w4a-r) (cdr w1b-r) (cdr w7a-r) (cdr w7c-r) (cdr w6p-r) (cdr w7cf-r)))
              (lr (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" tmp "--alien" (find-tool "alien")) ""))
              (_lr (chk! (cat "build rt_lib leaves for UBSan host: " (at lr 2)) (fx= (at lr 0) 0)))
