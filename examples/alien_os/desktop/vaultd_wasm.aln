@@ -21,6 +21,7 @@
 (import os_vault_ui_abi :as ui)
 (import os_vault_abi :as abi)
 (import os_vault_store :as vs)
+(import desktop_wire_util :only (i64-str json-esc))
 
 ;; Wasm-resident blind agent lease (enforced strictly inside vaultd.wasm, never trusted from JS).
 (struct WasmLease
@@ -49,16 +50,6 @@
   (next-cid i64)
   (consents (list WasmPendingConsent)))
 
-;; Pure i64 -> decimal string (avoids pulling rt_w1d_fmt_* / big-digit formatters into slim Wasm!).
-(def- i64-pos-loop ((n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc)
-    (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
-
-(def- i64-str ((n i64)) -> str
-  (cond ((fx= n 0) "0")
-        ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
-        (t (i64-pos-loop n nil))))
-
 ;; Minimal RFC 6238 TOTP-SHA256 using already-linked crypto/hmac-sha256 (avoids SHA-512 tables in slim Wasm).
 (def- u64-be ((v i64)) -> str
   (cat (bytes-byte (fxand (fxshr v 56) 255)) (bytes-byte (fxand (fxshr v 48) 255))
@@ -83,21 +74,7 @@
        (res/Ok (pad-digits (i64-str (fxmod bin modv)) digits))))))
 
 ;; Minimal JSON string quoting (faithfully escapes \n/\r/\t/\u00XX without corrupting revealed secrets).
-(def- qhex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
-(def- qstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
-    (let ((c (byte s i)))
-      (cond ((fx= c 34) (qstr-loop s (fx+ i 1) n (cons "\\\"" acc)))
-            ((fx= c 92) (qstr-loop s (fx+ i 1) n (cons "\\\\" acc)))
-            ((fx= c 10) (qstr-loop s (fx+ i 1) n (cons "\\n" acc)))
-            ((fx= c 13) (qstr-loop s (fx+ i 1) n (cons "\\r" acc)))
-            ((fx= c 9)  (qstr-loop s (fx+ i 1) n (cons "\\t" acc)))
-            ((or (fx< c 32) (fx= c 127))
-             (qstr-loop s (fx+ i 1) n
-               (cons (cat "\\u00" (bytes-byte (qhex-nib (fxshr c 4))) (bytes-byte (qhex-nib c))) acc)))
-            (t (qstr-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
-
-(def- qstr ((s str)) -> str (qstr-loop s 0 (len s) (list "\"")))
+(def- qstr ((s str)) -> str (cat "\"" (json-esc s) "\""))
 
 ;; Write JSON string into caller Wasm linear memory buffer; returns bytes written or -(need + 1).
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi

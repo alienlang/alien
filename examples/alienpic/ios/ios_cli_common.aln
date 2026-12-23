@@ -1,0 +1,48 @@
+;;; examples/alienpic/ios/ios_cli_common.aln -- Shared repo-root, subprocess,
+;;; and LocalSigning.xcconfig redaction helpers for AlienPic iOS CLI scripts.
+
+(module ios_cli_common
+  (export repo-root run-cmd run-redacted read-team-id)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Resolve the repository root from ALIEN_SCRIPT_PATH (or PWD fallback).
+  (def repo-root () -> str (!fs-ro !exec)
+    (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+           (rp (if (stringp sp) (let ((r (sh/realpath sp))) (if (null r) sp r)) nil)))
+      (if (stringp rp)
+        (sh/dirname (sh/dirname (sh/dirname (sh/dirname rp))))
+        (sh/getenv-or "PWD" "."))))
+
+  ;; Run a tool, optionally redacting team from stdout/stderr, and print failure diagnostics.
+  (def run-redacted ((label str) (argv (list str)) (team str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd argv ""))
+           (rc (at r 0))
+           (redact (lambda ((s0 str)) -> str
+                     (if (fx> (len team) 0) (s/replace-all s0 team "<TEAM_REDACTED>") s0))))
+      (if (fx> (len (at r 1)) 0) (print (funcall redact (at r 1))) nil)
+      (if (fx> (len (at r 2)) 0) (print-err (funcall redact (at r 2))) nil)
+      (if (fx= rc 0) 0
+        (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
+
+  ;; Run a tool without redaction and print failure diagnostics on nonzero exit.
+  (def run-cmd ((label str) (argv (list str))) -> i64 (!io !exec)
+    (run-redacted label argv ""))
+
+  ;; Scan xcconfig lines for DEVELOPMENT_TEAM = <value>.
+  (def- scan-team ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      (t (let ((ln (s/trim (car lines))))
+           (if (s/starts-with ln "DEVELOPMENT_TEAM")
+             (let ((eq-idx (s/index-of ln "=")))
+               (if (>= eq-idx 0)
+                 (s/trim (sub ln (fx+ eq-idx 1) (len ln)))
+                 (scan-team (cdr lines))))
+             (scan-team (cdr lines)))))))
+
+  ;; Read DEVELOPMENT_TEAM from xcconfig, or "" if absent.
+  (def read-team-id ((xcconfig str)) -> str !fs-ro
+    (if (sh/file-p xcconfig)
+      (scan-team (s/split-lines (read-file xcconfig)))
+      "")))

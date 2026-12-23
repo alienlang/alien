@@ -13,11 +13,10 @@
   ;; +5=write +6=alien_lib_init +7=alien_lib_thread_detach +8=alien_lib_shutdown
   ;; +9=ku_aln_main +10=ku_aln_thr_entry
   (def- kvm-exts () -> (list (pair str bool))
-    (list (cons "open" nil) (cons "ioctl" nil) (cons "sigaction" nil)
-          (cons "pthread_mutex_lock" nil) (cons "pthread_mutex_unlock" nil)
-          (cons "write" nil) (cons "alien_lib_init" nil)
-          (cons "alien_lib_thread_detach" nil) (cons "alien_lib_shutdown" nil)
-          (cons "ku_aln_main" nil) (cons "ku_aln_thr_entry" nil)))
+    (a/tag-syms (list "open" "ioctl" "sigaction" "pthread_mutex_lock" "pthread_mutex_unlock"
+                      "write" "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                      "ku_aln_main" "ku_aln_thr_entry")
+                nil))
 
   ;; Emit local on_kick (@ .text+0, 1 B) and ku_thr_entry (@ .text+1), plus global shims.
   ;; .bss layout (1008 B, zero-initialized; matches _Static_asserts in kvm_unified.c):

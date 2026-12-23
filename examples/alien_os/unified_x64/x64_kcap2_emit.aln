@@ -20,22 +20,15 @@
   ;; +36=panic +37=netbroker_ctl +38=uart_write +39=poweroff +40=kern_exec
   ;; +41=kc3_kern_lapic_op +42=ipi_send +43=capstone_reaper_step
   (def- kcap2-exts () -> (list (pair str bool))
-    (list (cons "kcs" t) (cons "s1" t) (cons "cap_scratch" t) (cons "cap_pq_scratch" t)
-          (cons "st" t) (cons "percpu" t) (cons "kglob" t) (cons "g_tpm_io" t)
-          (cons "g_kcap_s1_cfg" t)
-          (cons "cap_aosb1_leaf" nil) (cons "cap_aosb1_node" nil) (cons "stage1_par_run" nil)
-          (cons "memcpy" nil) (cons "memset" nil) (cons "clock_ns" nil) (cons "k4_misc2" nil)
-          (cons "boot_err_id" nil) (cons "boot_err" nil) (cons "fs_copy_ptrs15_32" nil)
-          (cons "uk_rdtsc" nil) (cons "kcap8_s1_boot_fsm" nil) (cons "kcap5_misc_op" nil)
-          (cons "blk_xfer" nil) (cons "cap_aosc_check" nil) (cons "cap_aosc_valid" nil)
-          (cons "kcap_boot_s1_slot_all" nil) (cons "cap_aosslot1_frame_check" nil)
-          (cons "cap_sha256" nil) (cons "cap_ed25519_verify" nil)
-          (cons "kkeystore_stage1_verify_sigs" nil) (cons "ktpm_stage1_init" nil)
-          (cons "kkeystore_op" nil) (cons "cap_ba_release_admit" nil)
-          (cons "dom_elf_plan" nil) (cons "elf_hdr_check" nil) (cons "cap_fsm" nil)
-          (cons "panic" nil) (cons "netbroker_ctl" nil) (cons "uart_write" nil)
-          (cons "poweroff" nil) (cons "kern_exec" nil) (cons "kc3_kern_lapic_op" nil)
-          (cons "ipi_send" nil) (cons "capstone_reaper_step" nil)))
+    (a/ext-pairs
+      (list "kcs" "s1" "cap_scratch" "cap_pq_scratch" "st" "percpu" "kglob" "g_tpm_io" "g_kcap_s1_cfg")
+      (list "cap_aosb1_leaf" "cap_aosb1_node" "stage1_par_run" "memcpy" "memset" "clock_ns" "k4_misc2"
+            "boot_err_id" "boot_err" "fs_copy_ptrs15_32" "uk_rdtsc" "kcap8_s1_boot_fsm" "kcap5_misc_op"
+            "blk_xfer" "cap_aosc_check" "cap_aosc_valid" "kcap_boot_s1_slot_all"
+            "cap_aosslot1_frame_check" "cap_sha256" "cap_ed25519_verify"
+            "kkeystore_stage1_verify_sigs" "ktpm_stage1_init" "kkeystore_op" "cap_ba_release_admit"
+            "dom_elf_plan" "elf_hdr_check" "cap_fsm" "panic" "netbroker_ctl" "uart_write" "poweroff"
+            "kern_exec" "kc3_kern_lapic_op" "ipi_send" "capstone_reaper_step")))
 
   ;; Clean aosb1_merkle_worker using 32-bit atomic fetch_add on next_idx (bounded <= 64) + aosb1_merkle_cid.
   (def- merkle-fns-clean ((eb i64)) -> (list any)
@@ -99,83 +92,59 @@
   ;; [280] te, [288] tr, [296] all_cpus, [304] nload, [312] t0.
   ;; Regs: r12=&s1, r13=&kcs, r14=G_BOOT_INFO(25088), r15=&g_kcap_s1_cfg, rbx=test_cb.
   (def- s1-boot-part1 ((eb i64)) -> (list any)
-    (list
-      (a/lbl "capstone_boot_stage1")
-      (a/x-sub-ri (a/RSP) 328)
-      (a/x-lea-rip (a/R12) (fx+ eb 1) 0) (a/x-lea-rip (a/R13) eb 0)
-      (a/x-mov-imm (a/R14) 25088) (a/x-lea-rip (a/R15) (fx+ eb 8) 0)
-      (a/x-ld64 (a/RBX) (a/R15) 152)
-      (a/x-call-sym (fx+ eb 14)) (a/x-st64 (a/R13) 112 (a/RAX))
-      ;; Phase 0 test callback (COM1 tag read + vt[0])
-      (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "s1_p0d")
-      (a/x-zero (a/RDI)) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-call-reg (a/RBX))
-      (a/lbl "s1_p0d")
-      ;; bi_rc = k4_misc2(bi, 88, 0, 0, -99, req_tpm, 50)
-      (a/x-mov-rr (a/RDI) (a/R14)) (a/x-mov-imm (a/RSI) 88) (a/x-zero (a/RDX)) (a/x-zero (a/RCX))
-      (a/x-mov-imm (a/R8) -99) (a/x-ld64 (a/R9) (a/R15) 112) (a/x-st64-imm (a/RSP) 0 50)
-      (a/x-call-sym (fx+ eb 15)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-jns "s1_biok")
-      (a/x-mov-imm (a/RDI) 2) (a/x-mov-imm (a/RCX) 1) (a/x-cmp-ri (a/RAX) -1) (a/x-cmove (a/RDI) (a/RCX))
-      (a/x-call-sym (fx+ eb 16))
-      (a/lbl "s1_biok")
-      ;; Phase 1 test callback (test_mode 201/202/206)
-      (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "s1_p1d")
-      (a/x-mov-imm (a/RDI) 1) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-call-reg (a/RBX))
-      (a/lbl "s1_p1d")
-      ;; memset(&s1, 0, 398248)
-      (a/x-mov-rr (a/RDI) (a/R12)) (a/x-zero (a/RSI)) (a/x-mov-imm (a/RDX) 398248)
-      (a/x-call-sym (fx+ eb 13))
-      ;; fs_copy_ptrs15_32(s1.aost_k, cfg[0], cfg[1], cfg[2], bi+24, cfg[3..13])
-      (a/x-lea (a/RDI) (a/R12) 74376) (a/x-ld64 (a/RSI) (a/R15) 0)
-      (a/x-ld64 (a/RDX) (a/R15) 8) (a/x-ld64 (a/RCX) (a/R15) 16)
-      (a/x-lea (a/R8) (a/R14) 24) (a/x-ld64 (a/R9) (a/R15) 24)
-      (a/x-ld64 (a/RAX) (a/R15) 32) (a/x-st64 (a/RSP) 0 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 40) (a/x-st64 (a/RSP) 8 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 48) (a/x-st64 (a/RSP) 16 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 56) (a/x-st64 (a/RSP) 24 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 64) (a/x-st64 (a/RSP) 32 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 72) (a/x-st64 (a/RSP) 40 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 80) (a/x-st64 (a/RSP) 48 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 88) (a/x-st64 (a/RSP) 56 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 96) (a/x-st64 (a/RSP) 64 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 104) (a/x-st64 (a/RSP) 72 (a/RAX))
-      (a/x-call-sym (fx+ eb 18))
-      ;; s1.ctx[1..4], s1.ext[7], all_cpus
-      (a/x-ld32 (a/RAX) (a/R14) 12) (a/x-st64 (a/R12) 76264 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R14) 56) (a/x-st64 (a/R12) 76272 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 112) (a/x-st64 (a/R12) 76280 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/R15) 120) (a/x-st64 (a/R12) 76288 (a/RAX))
-      (a/x-lea-rip (a/RAX) (fx+ eb 3) 0) (a/x-st64 (a/R12) 398240 (a/RAX))
-      (a/x-ld64-rip (a/RCX) (fx+ eb 6) 16) (a/x-mov-imm (a/RAX) 1) (a/x-shl-cl (a/RAX))
-      (a/x-sub-ri (a/RAX) 1) (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-st64 (a/RSP) 296 (a/RAX))
-      ;; Main FSM loop
-      (a/lbl "s1_loop")
-      (a/x-call-sym (fx+ eb 19)) (a/x-st64 (a/R12) 398232 (a/RAX))
-      (a/x-mov-rr (a/RDI) (a/R13)) (a/x-mov-imm (a/RSI) 336)
-      (a/x-mov-rr (a/RDX) (a/R12)) (a/x-mov-imm (a/RCX) 398248)
-      (a/x-lea (a/R8) (a/R12) 76256) (a/x-mov-imm (a/R9) 384)
-      (a/x-call-sym (fx+ eb 20))
-      (a/x-cmp-ri (a/RAX) 99) (a/x-je "s1_loop")
-      (a/x-cmp-ri (a/RAX) 1) (a/x-je "s1_a1")
-      (a/x-cmp-ri (a/RAX) 2) (a/x-je "s1_a2")
-      (a/x-cmp-ri (a/RAX) 3) (a/x-je "s1_a3")
-      (a/x-cmp-ri (a/RAX) 4) (a/x-je "s1_a4")
-      (a/x-cmp-ri (a/RAX) 5) (a/x-je "s1_a5")
-      (a/x-cmp-ri (a/RAX) 7) (a/x-je "s1_a7")
-      (a/x-cmp-ri (a/RAX) 13) (a/x-je "s1_a13")
-      (a/x-cmp-ri (a/RAX) 8) (a/x-je "s1_a8")
-      (a/x-cmp-ri (a/RAX) 9) (a/x-je "s1_a9")
-      (a/x-cmp-ri (a/RAX) 10) (a/x-je "s1_a10")
-      (a/x-cmp-ri (a/RAX) 11) (a/x-je "s1_a11")
-      (a/x-cmp-ri (a/RAX) 12) (a/x-je "s1_a12")
-      (a/x-cmp-ri (a/RAX) 18) (a/x-je "s1_a18")
-      (a/x-cmp-ri (a/RAX) 14) (a/x-je "s1_a14")
-      (a/x-cmp-ri (a/RAX) 21) (a/x-je "s1_a21")
-      (a/x-cmp-ri (a/RAX) 19) (a/x-je "s1_a19")
-      (a/x-cmp-ri (a/RAX) 20) (a/x-je "s1_a20")
-      (a/x-cmp-ri (a/RAX) 15) (a/x-je "s1_a15")
-      (a/x-cmp-ri (a/RAX) 16) (a/x-je "s1_a16")
-      (a/x-cmp-ri (a/RAX) 17) (a/x-je "s1_a17")
-      (a/x-jmp "s1_loop")))
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "capstone_boot_stage1")
+          (a/x-sub-ri (a/RSP) 328)
+          (a/x-lea-rip (a/R12) (fx+ eb 1) 0) (a/x-lea-rip (a/R13) eb 0)
+          (a/x-mov-imm (a/R14) 25088) (a/x-lea-rip (a/R15) (fx+ eb 8) 0)
+          (a/x-ld64 (a/RBX) (a/R15) 152)
+          (a/x-call-sym (fx+ eb 14)) (a/x-st64 (a/R13) 112 (a/RAX))
+          ;; Phase 0 test callback (COM1 tag read + vt[0])
+          (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "s1_p0d")
+          (a/x-zero (a/RDI)) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-call-reg (a/RBX))
+          (a/lbl "s1_p0d")
+          ;; bi_rc = k4_misc2(bi, 88, 0, 0, -99, req_tpm, 50)
+          (a/x-mov-rr (a/RDI) (a/R14)) (a/x-mov-imm (a/RSI) 88) (a/x-zero (a/RDX)) (a/x-zero (a/RCX))
+          (a/x-mov-imm (a/R8) -99) (a/x-ld64 (a/R9) (a/R15) 112) (a/x-st64-imm (a/RSP) 0 50)
+          (a/x-call-sym (fx+ eb 15)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-jns "s1_biok")
+          (a/x-mov-imm (a/RDI) 2) (a/x-mov-imm (a/RCX) 1) (a/x-cmp-ri (a/RAX) -1) (a/x-cmove (a/RDI) (a/RCX))
+          (a/x-call-sym (fx+ eb 16))
+          (a/lbl "s1_biok")
+          ;; Phase 1 test callback (test_mode 201/202/206)
+          (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "s1_p1d")
+          (a/x-mov-imm (a/RDI) 1) (a/x-zero (a/RSI)) (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-call-reg (a/RBX))
+          (a/lbl "s1_p1d")
+          ;; memset(&s1, 0, 398248)
+          (a/x-mov-rr (a/RDI) (a/R12)) (a/x-zero (a/RSI)) (a/x-mov-imm (a/RDX) 398248)
+          (a/x-call-sym (fx+ eb 13))
+          ;; fs_copy_ptrs15_32(s1.aost_k, cfg[0], cfg[1], cfg[2], bi+24, cfg[3..13])
+          (a/x-lea (a/RDI) (a/R12) 74376) (a/x-ld64 (a/RSI) (a/R15) 0)
+          (a/x-ld64 (a/RDX) (a/R15) 8) (a/x-ld64 (a/RCX) (a/R15) 16)
+          (a/x-lea (a/R8) (a/R14) 24) (a/x-ld64 (a/R9) (a/R15) 24))
+        (a/x-copy-qwords (a/RSP) 0 (a/R15) 32 10)
+        (list
+          (a/x-call-sym (fx+ eb 18))
+          ;; s1.ctx[1..4], s1.ext[7], all_cpus
+          (a/x-ld32 (a/RAX) (a/R14) 12) (a/x-st64 (a/R12) 76264 (a/RAX))
+          (a/x-ld64 (a/RAX) (a/R14) 56) (a/x-st64 (a/R12) 76272 (a/RAX))
+          (a/x-ld64 (a/RAX) (a/R15) 112) (a/x-st64 (a/R12) 76280 (a/RAX))
+          (a/x-ld64 (a/RAX) (a/R15) 120) (a/x-st64 (a/R12) 76288 (a/RAX))
+          (a/x-lea-rip (a/RAX) (fx+ eb 3) 0) (a/x-st64 (a/R12) 398240 (a/RAX))
+          (a/x-ld64-rip (a/RCX) (fx+ eb 6) 16) (a/x-mov-imm (a/RAX) 1) (a/x-shl-cl (a/RAX))
+          (a/x-sub-ri (a/RAX) 1) (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-st64 (a/RSP) 296 (a/RAX))
+          ;; Main FSM loop
+          (a/lbl "s1_loop")
+          (a/x-call-sym (fx+ eb 19)) (a/x-st64 (a/R12) 398232 (a/RAX))
+          (a/x-mov-rr (a/RDI) (a/R13)) (a/x-mov-imm (a/RSI) 336)
+          (a/x-mov-rr (a/RDX) (a/R12)) (a/x-mov-imm (a/RCX) 398248)
+          (a/x-lea (a/R8) (a/R12) 76256) (a/x-mov-imm (a/R9) 384)
+          (a/x-call-sym (fx+ eb 20))
+          (a/x-cmp-ri (a/RAX) 99) (a/x-je "s1_loop"))
+        (a/x-cmp-je-tbl (a/RAX) "s1_a"
+          (list 1 2 3 4 5 7 13 8 9 10 11 12 18 14 21 19 20 15 16 17))
+        (list (a/x-jmp "s1_loop")))))
 
   ;; capstone_boot_stage1 Part B: actions 1..9 and 13.
   (def- s1-boot-part2 ((eb i64)) -> (list any)
@@ -389,25 +358,15 @@
   ;; Emit x64_kcap2.o (release: aosb1_merkle_cid + capstone_boot_stage1; 0 test symbols).
   (def emit-kcap2-obj ((out-path str)) -> bool !fs
     (let* ((eb 6)
-           (ro (bytes-concat (list "ERR_TPM_FAULT" (bytes-byte 0)
-                                   "tpm_init" (bytes-byte 0)
-                                   "capstone obj" (bytes-byte 0))))
-           (insns (append (merkle-fns-clean eb)
-                          (append (s1-boot-part1 eb)
-                                  (append (s1-boot-part2 eb) (s1-boot-part3 eb)))))
-           (lk (a/asm-link insns))
-           (text (str (at lk 0)))
-           (r-tx (str (at lk 1)))
+           (ro (a/ro-cstrs (list "ERR_TPM_FAULT" "tpm_init" "capstone obj")))
+           (lk (a/asm-link (a/x-concat (list (merkle-fns-clean eb) (s1-boot-part1 eb)
+                                             (s1-boot-part2 eb) (s1-boot-part3 eb)))))
            (lbls (at lk 2))
-           (mw-off (get lbls "aosb1_merkle_worker"))
-           (mc-off (get lbls "aosb1_merkle_cid"))
-           (syms (append (list (vec "" 0 0 0 0 0)
-                               (vec "" 0 3 2 0 0)
-                               (vec "" 0 3 3 0 0)
-                               (vec "aosb1_merkle_worker" 0 2 1 mw-off (fx- mc-off mw-off)))
+           (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0) (vec "" 0 3 3 0 0))
+                         (a/loc-fn-syms-from-lbls (list "aosb1_merkle_worker" "aosb1_merkle_cid") lbls)
                          (a/fn-syms-from-lbls (list "aosb1_merkle_cid" "capstone_boot_stage1" "_end") lbls nil)
                          (a/build-ext-syms (kcap2-exts) nil))))
-      (a/write-elf-obj out-path text ro 4112 r-tx syms 4)))
+      (a/write-elf-obj out-path (str (at lk 0)) ro 4112 (str (at lk 1)) syms 4)))
 
   ;; Test-only external symbols for x64_kcap_test2.o (eb = 4: 0=null, 1=cap_test_apply_sys_hook,
   ;; 2=v21_run_post_tests, 3=kcap_s1_test_cb).
@@ -423,30 +382,27 @@
   ;; +42=g_v21_reg_id +43=capstone_run_w1_test +44=capstone_run_w2_test
   ;; +45=capstone_run_w3_test +46=capstone_run_afs_test
   (def- kcap-test2-exts () -> (list (pair str bool))
-    (list (cons "g_test_hst" t) (cons "kcs" t) (cons "s1" t) (cons "doms" t) (cons "st" t)
-          (cons "g_v21_fc" t) (cons "g_tpm_io" t) (cons "frame_lock" t) (cons "permit_lock" t)
-          (cons "lifecycle_lock" t) (cons "g_reaper_lock" t) (cons "g_reaper_q" t)
-          (cons "g_lifecycle_lock_owner" t)
-          (cons "k4_test" nil) (cons "k4_misc2" nil) (cons "kdom_dir" nil)
-          (cons "spin_lock" nil) (cons "spin_lock_irqsave" nil) (cons "spin_unlock_irqrestore" nil)
-          (cons "v21_drv" nil) (cons "kcap_test_v21_loop2" nil) (cons "kkeystore_test_q" nil)
-          (cons "kkeystore_op" nil) (cons "kcap_test_all_op" nil)
-          (cons "capstone_reaper_step" nil) (cons "v21_cut1_fault" nil)
-          (cons "kkeystore_syscall" nil)
-          (cons "cap_fsm" nil) (cons "cap_find_live_slot_by_dom_id" nil)
-          (cons "cap_sys_call" nil) (cons "cpu_id" nil) (cons "dom_pt" nil)
-          (cons "upt_lookup" nil) (cons "uart_write" nil) (cons "uk_in8" nil)
-          (cons "memset" nil) (cons "ktpm_run_w1_test" nil) (cons "boot_err_id" nil)
-          (cons "kkeystore_run_v21_test" nil)
-          (cons "g_test_afs_picker_reqs" t) (cons "g_test_force_tlb_fail" t)
-          (cons "g_v21_init_saw_files_ready" t) (cons "g_v21_reg_id" t)
-          (cons "capstone_run_w1_test" nil) (cons "capstone_run_w2_test" nil)
-          (cons "capstone_run_w3_test" nil) (cons "capstone_run_afs_test" nil)))
+    (append
+      (a/ext-pairs
+        (list "g_test_hst" "kcs" "s1" "doms" "st" "g_v21_fc" "g_tpm_io" "frame_lock" "permit_lock"
+              "lifecycle_lock" "g_reaper_lock" "g_reaper_q" "g_lifecycle_lock_owner")
+        (list "k4_test" "k4_misc2" "kdom_dir" "spin_lock" "spin_lock_irqsave" "spin_unlock_irqrestore"
+              "v21_drv" "kcap_test_v21_loop2" "kkeystore_test_q" "kkeystore_op" "kcap_test_all_op"
+              "capstone_reaper_step" "v21_cut1_fault" "kkeystore_syscall" "cap_fsm"
+              "cap_find_live_slot_by_dom_id" "cap_sys_call" "cpu_id" "dom_pt" "upt_lookup"
+              "uart_write" "uk_in8" "memset" "ktpm_run_w1_test" "boot_err_id"
+              "kkeystore_run_v21_test"))
+      (a/ext-pairs
+        (list "g_test_afs_picker_reqs" "g_test_force_tlb_fail" "g_v21_init_saw_files_ready" "g_v21_reg_id")
+        (list "capstone_run_w1_test" "capstone_run_w2_test" "capstone_run_w3_test"
+              "capstone_run_afs_test"))))
 
   ;; Test-only cap_test_apply_sys_hook(edi=d, rsi=f, rdx=kind) and v21_run_post_tests().
   (def- kcap-test2-part1 ((eb i64)) -> (list any)
-    (list
-      (a/lbl "cap_test_apply_sys_hook")
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "cap_test_apply_sys_hook")
       (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-push (a/R13)) (a/x-push (a/R14))
       (a/x-sub-ri (a/RSP) 24)
       (a/x-mov32-rr (a/R12) (a/RDI)) (a/x-mov-rr (a/R13) (a/RSI)) (a/x-mov-rr (a/R14) (a/RDX))
@@ -500,21 +456,16 @@
       (a/x-mov-rr (a/R8) (a/R12)) (a/x-mov-imm (a/R9) 4608)
       (a/x-call-sym (fx+ eb 20))
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "v21_d")
-      (a/x-cmp-ri (a/RAX) 99) (a/x-je "v21_l")
-      (a/x-cmp-ri (a/RAX) 1) (a/x-je "v21_1") (a/x-cmp-ri (a/RAX) 2) (a/x-je "v21_2")
-      (a/x-cmp-ri (a/RAX) 3) (a/x-je "v21_3") (a/x-cmp-ri (a/RAX) 4) (a/x-je "v21_4")
-      (a/x-cmp-ri (a/RAX) 5) (a/x-je "v21_5") (a/x-cmp-ri (a/RAX) 6) (a/x-je "v21_6")
-      (a/x-cmp-ri (a/RAX) 11) (a/x-je "v21_11") (a/x-cmp-ri (a/RAX) 7) (a/x-je "v21_7")
-      (a/x-cmp-ri (a/RAX) 18) (a/x-je "v21_18") (a/x-cmp-ri (a/RAX) 16) (a/x-je "v21_16")
-      (a/x-cmp-ri (a/RAX) 19) (a/x-je "v21_19") (a/x-cmp-ri (a/RAX) 8) (a/x-je "v21_8")
-      (a/x-cmp-ri (a/RAX) 9) (a/x-je "v21_9") (a/x-cmp-ri (a/RAX) 10) (a/x-je "v21_10")
+      (a/x-cmp-ri (a/RAX) 99) (a/x-je "v21_l"))
+      (a/x-cmp-je-tbl (a/RAX) "v21_" (list 1 2 3 4 5 6 11 7 18 16 19 8 9 10))
+      (list
       (a/x-jmp "v21_l")
       (a/lbl "v21_d")
       (a/x-ld64 (a/RSI) (a/R12) 224) (a/x-cmp-ri (a/RSI) 0) (a/x-jle "v21_r")
       (a/x-mov-rr (a/RDI) (a/R12)) (a/x-call-sym (fx+ eb 33))
       (a/lbl "v21_r")
       (a/x-add-ri (a/RSP) 56) (a/x-pop (a/R15)) (a/x-pop (a/R14)) (a/x-pop (a/R13))
-      (a/x-pop (a/R12)) (a/x-pop (a/RBP)) (a/x-pop (a/RBX)) (a/x-ret)))
+      (a/x-pop (a/R12)) (a/x-pop (a/RBP)) (a/x-pop (a/RBX)) (a/x-ret)))))
 
   ;; v21_run_post_tests ops 1..19.
   (def- kcap-test2-part2 ((eb i64)) -> (list any)
@@ -609,16 +560,17 @@
   ;; Test-only kcap_s1_test_cb(rdi=phase, ...) handling phases 0..7 for capstone_boot_stage1.
   ;; Frame: 248 B (rsp 16B aligned). [0..23] call args, [32..223] fake_f[24] / tag[48] / dummy_h[32].
   (def- kcap-test2-part3 ((eb i64)) -> (list any)
-    (list
-      (a/lbl "kcap_s1_test_cb")
-      (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-push (a/R13)) (a/x-push (a/R14))
-      (a/x-sub-ri (a/RSP) 248)
-      (a/x-mov-imm (a/R14) 25088) (a/x-lea-rip (a/R12) (fx+ eb 5) 0)
-      (a/x-test-rr (a/RDI) (a/RDI)) (a/x-je "cb_p0")
-      (a/x-cmp-ri (a/RDI) 1) (a/x-je "cb_p1") (a/x-cmp-ri (a/RDI) 2) (a/x-je "cb_p2")
-      (a/x-cmp-ri (a/RDI) 3) (a/x-je "cb_p3") (a/x-cmp-ri (a/RDI) 4) (a/x-je "cb_p4")
-      (a/x-cmp-ri (a/RDI) 5) (a/x-je "cb_p5") (a/x-cmp-ri (a/RDI) 6) (a/x-je "cb_p6")
-      (a/x-cmp-ri (a/RDI) 7) (a/x-je "cb_p7") (a/x-jmp "cb_ret")
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "kcap_s1_test_cb")
+          (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-push (a/R13)) (a/x-push (a/R14))
+          (a/x-sub-ri (a/RSP) 248)
+          (a/x-mov-imm (a/R14) 25088) (a/x-lea-rip (a/R12) (fx+ eb 5) 0)
+          (a/x-test-rr (a/RDI) (a/RDI)) (a/x-je "cb_p0"))
+        (a/x-cmp-je-tbl (a/RDI) "cb_p" (list 1 2 3 4 5 6 7))
+        (list
+          (a/x-jmp "cb_ret")
       ;; Phase 0: COM1 tag read + init vt[0..12]
       (a/lbl "cb_p0")
       (a/x-lea (a/RDI) (a/RSP) 32) (a/x-zero (a/RAX)) (a/x-mov-imm (a/RCX) 6) (a/x-rep-stosq)
@@ -729,20 +681,17 @@
       (a/x-mov-rr (a/RDI) (a/R12)) (a/x-mov-rr (a/RSI) (a/RAX)) (a/x-call-sym (fx+ eb 33))
       (a/lbl "cb_ret")
       (a/x-add-ri (a/RSP) 248) (a/x-pop (a/R14)) (a/x-pop (a/R13)) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
-      (a/lbl "_end")))
+      (a/lbl "_end")))))
 
   ;; Emit x64_kcap_test2.o (CAPSTONE_W1_TESTS ONLY, strictly excluded from release unified*.elf).
   (def emit-kcap-test2-obj ((out-path str)) -> bool !fs
     (let* ((eb 4)
-           (insns (append (kcap-test2-part1 eb)
-                          (append (kcap-test2-part2 eb) (kcap-test2-part3 eb))))
-           (lk (a/asm-link insns))
-           (text (str (at lk 0)))
-           (r-tx (str (at lk 1)))
+           (lk (a/asm-link (a/x-concat (list (kcap-test2-part1 eb) (kcap-test2-part2 eb)
+                                             (kcap-test2-part3 eb)))))
            (lbls (at lk 2))
            (syms (append (list (vec "" 0 0 0 0 0))
                          (a/fn-syms-from-lbls
                            (list "cap_test_apply_sys_hook" "v21_run_post_tests" "kcap_s1_test_cb" "_end")
                            lbls nil)
                          (a/build-ext-syms (kcap-test2-exts) nil))))
-      (a/write-elf-obj out-path text "" 0 r-tx syms 1))))
+      (a/write-elf-obj out-path (str (at lk 0)) "" 0 (str (at lk 1)) syms 1))))
