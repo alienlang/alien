@@ -4,12 +4,12 @@
 ;;; (null-p, key, comparison, rowid conversion and affinity) and the binder never depends on this module.
 
 (module sql_store
-  (export Column Index IntUniqIndex RowStore rs-len rs-ref Table Schema table-names table-name-of
-          table-cols table-rows table-indexes table-meta
+  (export Column Index IntUniqIndex RowStore rowstore-blocks rowstore-tail rs-len rs-ref Table Schema table-names table-name-of
+          table-cols table-rows table-indexes table-meta table-sorted-ok?
           table-live col-name col-aff find-table table-exists index-build find-index table-insert table-insert-batch
           bulk-insert-rows table-delete table-update rowid-order scan-slots table-scan-rows table-scan-filter
           table-matching-slots rows-at
-          pvec-filter-flat try-fast-insert reserved-obj-p
+          pvec-filter-flat try-fast-insert try-fast-insert-c make-int-cache reserved-obj-p
           has-auto-index-p schema-put col-positions-map ctas-defs build-table remove-index table-with-indexes)
   (import result :as res)
   (import sql_util)
@@ -126,6 +126,11 @@
   (def (table-meta v n) ((tb (Table v n))) -> RelMeta
     (match tb
       ((Table _n _c _r _l _i _m _o _s _x meta) meta)))
+
+  ;; True when a table's RowStore block order already equals its canonical rowid scan order.
+  (def (table-sorted-ok? v n) ((tb (Table v n))) -> bool
+    (match tb
+      ((Table _n _c _r _l ipk _m _o sorted _x _mt) (or (fx< ipk 0) sorted))))
 
   ;; Live row count of a table.
   (def (table-live v n) ((tb (Table v n))) -> i64
@@ -977,24 +982,57 @@
   (def- fi-num-stop? ((b i64)) -> bool
     (or (fx= b 44) (fx= b 41) (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)))
 
-  ;; Parses an integer or <=15-digit decimal real literal at i directly into a typed column value v (inlines 1..5 digit ints!).
-  (def- (fi-scan-num v) ((s str) (i i64) (n i64) (aff i64)
+  ;; Fast 1..2 fractional digit decimal parser after '.' at pos dot (bit-exact with fi-scan-num-full); falls back when >2 frac digits.
+  (def- (fi-scan-frac v) ((s str) (dot i64) (i0 i64) (n i64) (acc i64) (aff i64)
+                          (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
+                         -> (values bool v i64)
+    (let ((p1 (fx+ dot 1)))
+      (if (fx< p1 n)
+        (let ((f1 (fx- (byte s p1) 48)))
+          (if (and (fx>= f1 0) (fx<= f1 9))
+            (let ((p2 (fx+ dot 2)))
+              (cond
+                ((or (fx>= p2 n) (fi-num-stop? (byte s p2)))
+                 (let ((mant (fx+ (fx* acc 10) f1)))
+                   (values t (if (and (fx= f1 0) (not (fx= aff 5)) (not (fx= aff 1)))
+                               (funcall mk-int acc)
+                               (funcall mk-real (if (fx= mant 0) 0.0 (f64/ (f64 mant) 10.0))))
+                           p2)))
+                ((let ((f2 (fx- (byte s p2) 48))) (and (fx>= f2 0) (fx<= f2 9) (or (fx>= (fx+ dot 3) n) (fi-num-stop? (byte s (fx+ dot 3))))))
+                 (let* ((f2 (fx- (byte s p2) 48))
+                        (mant (fx+ (fx* acc 100) (fx+ (fx* f1 10) f2))))
+                   (values t (if (and (fx= f1 0) (fx= f2 0) (not (fx= aff 5)) (not (fx= aff 1)))
+                               (funcall mk-int acc)
+                               (funcall mk-real (if (fx= mant 0) 0.0 (f64/ (f64 mant) 100.0))))
+                           (fx+ dot 3))))
+                (t (fi-scan-num-full s i0 n aff mk-int mk-real mk-text dflt))))
+            (fi-scan-num-full s i0 n aff mk-int mk-real mk-text dflt)))
+        (fi-scan-num-full s i0 n aff mk-int mk-real mk-text dflt))))
+
+  ;; Parses an integer or <=15-digit decimal real literal at i directly into a typed column value v (inlines 1..5 digit ints & optional small-int cache).
+  (def- (fi-scan-num v) ((s str) (i i64) (n i64) (aff i64) (icache (vec v))
                          (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
                         -> (values bool v i64)
-    (let ((b0 (byte s i)))
-      (if (and (fx>= b0 48) (fx<= b0 57) (fx< (fx+ i 1) n) (not (fx= aff 5)) (not (fx= aff 2)))
+    (let ((b0 (byte s i)) (iclen (vec-len icache)))
+      (if (and (fx>= b0 48) (fx<= b0 57) (fx< (fx+ i 1) n) (not (fx= aff 2)))
         (let ((d0 (fx- b0 48)) (b1 (byte s (fx+ i 1))))
           (cond
-            ((fi-num-stop? b1) (values t (funcall mk-int d0) (fx+ i 1)))
+            ((fx= b1 46) (fi-scan-frac s (fx+ i 1) i n d0 aff mk-int mk-real mk-text dflt))
+            ((and (not (fx= aff 5)) (fi-num-stop? b1))
+             (values t (if (fx< d0 iclen) (at icache d0) (funcall mk-int d0)) (fx+ i 1)))
             ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ i 2) n))
              (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (byte s (fx+ i 2))))
                (cond
-                 ((fi-num-stop? b2) (values t (funcall mk-int a2) (fx+ i 2)))
+                 ((fx= b2 46) (fi-scan-frac s (fx+ i 2) i n a2 aff mk-int mk-real mk-text dflt))
+                 ((and (not (fx= aff 5)) (fi-num-stop? b2))
+                  (values t (if (fx< a2 iclen) (at icache a2) (funcall mk-int a2)) (fx+ i 2)))
                  ((and (fx>= b2 48) (fx<= b2 57) (fx< (fx+ i 3) n))
                   (let ((a3 (fx+ (fx* a2 10) (fx- b2 48))) (b3 (byte s (fx+ i 3))))
                     (cond
-                      ((fi-num-stop? b3) (values t (funcall mk-int a3) (fx+ i 3)))
-                      ((and (fx>= b3 48) (fx<= b3 57) (fx< (fx+ i 4) n))
+                      ((fx= b3 46) (fi-scan-frac s (fx+ i 3) i n a3 aff mk-int mk-real mk-text dflt))
+                      ((and (not (fx= aff 5)) (fi-num-stop? b3))
+                       (values t (if (fx< a3 iclen) (at icache a3) (funcall mk-int a3)) (fx+ i 3)))
+                      ((and (not (fx= aff 5)) (fx>= b3 48) (fx<= b3 57) (fx< (fx+ i 4) n))
                        (let ((a4 (fx+ (fx* a3 10) (fx- b3 48))) (b4 (byte s (fx+ i 4))))
                          (cond
                            ((fi-num-stop? b4) (values t (funcall mk-int a4) (fx+ i 4)))
@@ -1036,17 +1074,20 @@
                                (funcall mk-int (f64->int rv))) j2)))))
             (t (values nil dflt i)))))))
 
-  ;; Self-tail-recursive direct VALUES tuple scanner filling one !vec per row with a 32-slot (str, SqlValue) cache!
-  ;; Allocates each row vector once (eliminating throwaway 0-len vecs) and caches boxed text values (eliminating mk-text allocs).
-  (def- (fi-scan v) ((s str) (n i64) (i i64) (nc i64) (affs (vec i64))
+  ;; Copies n entries from immutable src vec into affine dst !vec.
+  (def- (copy-vec-mut a) ((src (vec a)) (i i64) (n i64) (dst (!vec a))) -> (!vec a)
+    (if (fx>= i n) dst (copy-vec-mut src (fx+ i 1) n (vec-set dst i (at src i)))))
+
+  ;; Self-tail-recursive direct VALUES tuple scanner filling one !vec per row with affine 64-slot text & 512-slot int caches!
+  (def- (fi-scan v) ((s str) (n i64) (i i64) (nc i64) (affs (vec i64)) (icache (vec v))
                      (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v)
                      (col i64) (dst (!vec v)) (scache (!vec str)) (vcache (!vec v))
-                     (acc (list (vec v))) (cnt i64)) -> (values bool (list (vec v)) i64 i64)
+                     (acc (list (vec v))) (cnt i64)) -> (values bool (list (vec v)) i64 i64 (vec str) (vec v))
     (let ((p (if (and (fx< i n) (fx> (byte s i) 32)) i (fi-ws s i n))))
       (cond
         ((fx= col nc)
          (if (or (fx>= p n) (not (fx= (byte s p) 41)))
-           (values nil nil 0 0)
+           (values nil nil 0 0 scache vcache)
            (let* ((p1 (fx+ p 1))
                   (j (if (and (fx< p1 n) (fx> (byte s p1) 32)) p1 (fi-ws s p1 n)))
                   (acc1 (cons dst acc))
@@ -1056,11 +1097,11 @@
                 (let* ((j1 (fx+ j 1))
                        (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
                   (if (and (fx< j2 n) (fx= (byte s j2) 40))
-                    (fi-scan s n (fx+ j2 1) nc affs mk-int mk-real mk-text dflt 0 (vec-make nc dflt) scache vcache acc1 cnt1)
-                    (values nil nil 0 0))))
+                    (fi-scan s n (fx+ j2 1) nc affs icache mk-int mk-real mk-text dflt 0 (vec-make nc dflt) scache vcache acc1 cnt1)
+                    (values nil nil 0 0 scache vcache))))
                ((or (fx>= j n) (fx= (byte s j) 59))
-                (values t (reverse acc1) cnt1 (if (fx< j n) (fx+ j 1) n)))
-               (t (values nil nil 0 0))))))
+                (values t (reverse acc1) cnt1 (if (fx< j n) (fx+ j 1) n) scache vcache))
+               (t (values nil nil 0 0 scache vcache))))))
         (t
          (let ((p0
                  (cond
@@ -1069,83 +1110,103 @@
                     (let ((q (fx+ p 1))) (if (and (fx< q n) (fx> (byte s q) 32)) q (fi-ws s q n))))
                    (t -1))))
            (if (or (fx< p0 0) (fx>= p0 n))
-             (values nil nil 0 0)
+             (values nil nil 0 0 scache vcache)
              (let ((b (byte s p0))
                    (aff (at affs col)))
                (cond
                  ((fx= b 39)
                   (if (fx> aff 2)
-                    (values nil nil 0 0)
+                    (values nil nil 0 0 scache vcache)
                     (let* ((s0 (fx+ p0 1))
                            (ke (bytes-find-byte s s0 39)))
                       (if (or (fx< ke 0) (and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39)))
-                        (values nil nil 0 0)
+                        (values nil nil 0 0 scache vcache)
                         (let ((w (fx- ke s0)))
                           (cond
                             ((fx= w 0)
-                             (fi-scan s n (fx+ ke 1) nc affs mk-int mk-real mk-text dflt (fx+ col 1)
+                             (fi-scan s n (fx+ ke 1) nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
                                       (vec-set dst col (funcall mk-text "")) scache vcache acc cnt))
                             ((fx<= w 24)
-                             (let* ((slot (fxand (fx+ (fxshl w 3) (fx+ (byte s s0) (fxshl (byte s (fx- ke 1)) 1))) 31))
+                             (let* ((slot (fxand (fx+ (fxshl w 4) (fx+ (byte s s0) (fxshl (byte s (fx- ke 1)) 2))) 63))
                                     (cached (vec-ref scache slot)))
                                (if (and (fx= (len cached) w) (string-eq-at s s0 cached))
-                                 (fi-scan s n (fx+ ke 1) nc affs mk-int mk-real mk-text dflt (fx+ col 1)
+                                 (fi-scan s n (fx+ ke 1) nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
                                           (vec-set dst col (vec-ref vcache slot)) scache vcache acc cnt)
                                  (let* ((ns (sub s s0 ke))
                                         (v0 (funcall mk-text ns)))
-                                   (fi-scan s n (fx+ ke 1) nc affs mk-int mk-real mk-text dflt (fx+ col 1)
+                                   (fi-scan s n (fx+ ke 1) nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
                                             (vec-set dst col v0) (vec-set scache slot ns) (vec-set vcache slot v0) acc cnt)))))
                             (t
-                             (fi-scan s n (fx+ ke 1) nc affs mk-int mk-real mk-text dflt (fx+ col 1)
+                             (fi-scan s n (fx+ ke 1) nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
                                       (vec-set dst col (funcall mk-text (sub s s0 ke))) scache vcache acc cnt))))))))
                  ((and (fx>= b 48) (fx<= b 57) (not (fx= aff 5)) (not (fx= aff 2))
                        (fx< (fx+ p0 1) n) (fi-num-stop? (byte s (fx+ p0 1))))
-                  (fi-scan s n (fx+ p0 1) nc affs mk-int mk-real mk-text dflt (fx+ col 1)
-                           (vec-set dst col (funcall mk-int (fx- b 48))) scache vcache acc cnt))
+                  (let ((d0 (fx- b 48)))
+                    (fi-scan s n (fx+ p0 1) nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
+                             (vec-set dst col (if (fx< d0 (vec-len icache)) (at icache d0) (funcall mk-int d0))) scache vcache acc cnt)))
                  ((or (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
-                  (bind (ok v0 nxt) (fi-scan-num s p0 n aff mk-int mk-real mk-text dflt)
+                  (bind (ok v0 nxt) (fi-scan-num s p0 n aff icache mk-int mk-real mk-text dflt)
                     (if (not ok)
-                      (values nil nil 0 0)
-                      (fi-scan s n nxt nc affs mk-int mk-real mk-text dflt (fx+ col 1)
+                      (values nil nil 0 0 scache vcache)
+                      (fi-scan s n nxt nc affs icache mk-int mk-real mk-text dflt (fx+ col 1)
                                (vec-set dst col v0) scache vcache acc cnt))))
-                 (t (values nil nil 0 0))))))))))
+                 (t (values nil nil 0 0 scache vcache))))))))))
 
-  ;; Zero-token direct INSERT INTO tbl VALUES (...),...; fast path; returns (values matched? new-schema changes next-pos).
-  (def (try-fast-insert v n) ((src str) (pos i64) (sc (Schema v n)) (maxr i64)
-                              (null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
-                              (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
-                              (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
-                             -> (values bool (Schema v n) i64 i64)
+  ;; Zero-token direct INSERT INTO tbl VALUES (...),...; fast path with lazy-allocated persistent text & small-int caches.
+  ;; Allocates zero cache memory on non-INSERT statements and updates text caches in place (!vec) during tuple scanning.
+  (def (try-fast-insert-c v n) ((src str) (pos i64) (sc (Schema v n)) (maxr i64)
+                                (null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
+                                (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
+                                (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v)
+                                (icache (vec v)) (scache (vec str)) (vcache (vec v)))
+                               -> (values bool (Schema v n) i64 i64 (vec v) (vec str) (vec v))
     (let* ((n (len src))
            (i0 (fi-ws-semi src pos n)))
       (if (or (fx>= i0 n) (not (fi-kw-ci src i0 n "insert" 0 6)))
-        (values nil sc 0 pos)
+        (values nil sc 0 pos icache scache vcache)
         (let ((i1 (fi-ws src (fx+ i0 6) n)))
           (if (or (fx= i1 (fx+ i0 6)) (not (fi-kw-ci src i1 n "into" 0 4)))
-            (values nil sc 0 pos)
+            (values nil sc 0 pos icache scache vcache)
             (let ((i2 (fi-ws src (fx+ i1 4) n)))
               (if (or (fx= i2 (fx+ i1 4)) (fx>= i2 n)
                       (let* ((b (byte src i2)) (u (fxand b 223))) (not (or (and (fx>= u 65) (fx<= u 90)) (fx= b 95)))))
-                (values nil sc 0 pos)
+                (values nil sc 0 pos icache scache vcache)
                 (let* ((te (fi-ident-end src (fx+ i2 1) n))
                        (tname (sub src i2 te))
                        (i3 (fi-ws src te n)))
                   (if (or (fx= i3 te) (slex/reserved-p (string-downcase tname))
                           (not (fi-kw-ci src i3 n "values" 0 6)) (not (table-exists sc tname)))
-                    (values nil sc 0 pos)
+                    (values nil sc 0 pos icache scache vcache)
                     (let ((i4 (fi-ws src (fx+ i3 6) n)))
                       (if (or (fx>= i4 n) (not (fx= (byte src i4) 40)))
-                        (values nil sc 0 pos)
+                        (values nil sc 0 pos icache scache vcache)
                         (let* ((tb (find-table sc tname))
                                (nc (len (table-cols tb))))
                           (if (or (fx< nc 1) (fx> nc 16))
-                            (values nil sc 0 pos)
-                            (let ((affs (apply vec (relmeta-affs (table-meta tb)))))
-                              (bind (ok rows cnt nxt)
-                                    (fi-scan src n (fx+ i4 1) nc affs mk-int mk-real mk-text dflt 0 (vec-make nc dflt) (vec-make 32 "") (vec-make 32 dflt) nil 0)
+                            (values nil sc 0 pos icache scache vcache)
+                            (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
+                                   ((sc1 (!vec str)) (if (fx= (vec-len scache) 64) (copy-vec-mut scache 0 64 (vec-make 64 "")) (vec-make 64 "")))
+                                   ((vc1 (!vec v)) (if (fx= (vec-len vcache) 64) (copy-vec-mut vcache 0 64 (vec-make 64 dflt)) (vec-make 64 dflt))))
+                              (bind (ok rows cnt nxt sc2 vc2)
+                                    (fi-scan src n (fx+ i4 1) nc affs icache mk-int mk-real mk-text dflt 0 (vec-make nc dflt) sc1 vc1 nil 0)
                                 (if (not ok)
-                                  (values nil sc 0 pos)
+                                  (values nil sc 0 pos icache sc2 vc2)
                                   (progn
                                     (if (fx> (fx+ (table-live tb) cnt) maxr) (fail "row limit exceeded") nil)
                                     (let ((tb2 (table-insert-batch-ex null-p key int-p to-int n-val make-n int-val tb rows t)))
-                                      (values t (schema-put sc tb2) cnt nxt))))))))))))))))))))
+                                      (values t (schema-put sc tb2) cnt nxt icache sc2 vc2)))))))))))))))))))
+
+  ;; Populates a small-integer lookup cache [0..n) for zero-allocation literal integer ingestion.
+  (def (make-int-cache v) ((i i64) (n i64) (mk-int (fn (i64) v)) (dst (!vec v))) -> (vec v)
+    (if (fx>= i n) dst (make-int-cache (fx+ i 1) n mk-int (vec-set dst i (funcall mk-int i)))))
+
+  ;; Zero-token direct INSERT INTO tbl VALUES (...),...; fast path (allocates caches lazily only after INSERT matches).
+  (def (try-fast-insert v n) ((src str) (pos i64) (sc (Schema v n)) (maxr i64)
+                              (null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
+                              (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
+                              (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
+                             -> (values bool (Schema v n) i64 i64)
+    (bind (ok sc2 cnt nxt _ic _sc _vc)
+          (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt
+                             (vec) (vec) (vec))
+      (values ok sc2 cnt nxt))))
