@@ -1313,6 +1313,79 @@
            (match (http/http-parse-request req-obsdel) ((res/Err m) (fx= (string-find m "http1: " 0) 0)) (_ nil))
            (swar16-h1-len-ok? (fx+ k 1))))))
 
+;; Verifies RFC 9112 Sec 3.2 '#' rejection and adjacent valid VCHAR (!, ", $, ~) at every
+;; byte offset 0..len-1 across 1..25B targets (scalar 1..3B, u32 4..7B, u64 8..16B, 16B+ SWAR).
+(def- target-frag-pos-ok? ((pos i64) (tot i64)) -> bool
+  (if (fx>= pos tot)
+    t
+    (let* ((pfx (rep "a" pos))
+           (sfx (rep "b" (fx- (fx- tot pos) 1)))
+           (bad (cat pfx "#" sfx))
+           (ok-ex (cat pfx "!" sfx))
+           (ok-qt (cat pfx "\"" sfx))
+           (ok-dl (cat pfx "$" sfx))
+           (ok-tl (cat pfx "~" sfx))
+           (hdrs (list (cons "Host" "a")))
+           (g-bad (cat "GET " bad " HTTP/1.1\r\nHost: a\r\n\r\n"))
+           (p-bad (cat "POST " bad " HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"))
+           (g-ok1 (cat "GET " ok-ex " HTTP/1.1\r\nHost: a\r\n\r\n"))
+           (g-ok2 (cat "GET " ok-qt " HTTP/1.1\r\nHost: a\r\n\r\n"))
+           (g-ok3 (cat "GET " ok-dl " HTTP/1.1\r\nHost: a\r\n\r\n"))
+           (g-ok4 (cat "GET " ok-tl " HTTP/1.1\r\nHost: a\r\n\r\n")))
+      (and (res/err-p (http/http-parse-request g-bad))
+           (res/err-p (http/http-parse-request p-bad))
+           (res/err-p (http/http-parse-request-head g-bad))
+           (res/err-p (http/http-parse-request-head (cat "GET " bad)))
+           (res/err-p (http/http-parse-request-head (cat "GET " bad " HTTP/1")))
+           (res/err-p (http/http-format-request "GET" bad "HTTP/1.1" hdrs ""))
+           (res/err-p (http/http-format-request "POST" bad "HTTP/1.1" hdrs ""))
+           (res/ok-p (http/http-parse-request g-ok1))
+           (res/ok-p (http/http-parse-request g-ok2))
+           (res/ok-p (http/http-parse-request g-ok3))
+           (res/ok-p (http/http-parse-request g-ok4))
+           (res/ok-p (http/http-format-request "GET" ok-ex "HTTP/1.1" hdrs ""))
+           (res/ok-p (http/http-format-request "GET" ok-qt "HTTP/1.1" hdrs ""))
+           (res/ok-p (http/http-format-request "GET" ok-dl "HTTP/1.1" hdrs ""))
+           (res/ok-p (http/http-format-request "GET" ok-tl "HTTP/1.1" hdrs ""))
+           (target-frag-pos-ok? (fx+ pos 1) tot)))))
+
+;; Sweeps target lengths lo..hi checking '#' rejection and adjacent VCHAR acceptance.
+(def- target-frag-len-ok? ((n i64) (hi i64)) -> bool
+  (if (fx> n hi)
+    t
+    (and (target-frag-pos-ok? 0 n) (target-frag-len-ok? (fx+ n 1) hi))))
+
+;; Verifies RFC 9112 Sec 3.2 '#' rejection across parser, prefix check, and serializer.
+(def- t-target-fragment-regressions ((tl Tally)) -> Tally
+  (let ((h-ok (list (cons "Host" "a"))))
+    (->> tl
+      (ck-req-err "frag: GET /x#frag rejected" "GET /x#frag HTTP/1.1\r\nHost: a\r\n\r\n")
+      (ck-req-err "frag: POST /a#b rejected"
+        "POST /a#b HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n")
+      (ck-req-err "frag: target starting with '#' rejected"
+        "GET #frag HTTP/1.1\r\nHost: a\r\n\r\n")
+      (ck-req-err "frag: HTTP/1.0 GET /a#b rejected" "GET /a#b HTTP/1.0\r\n\r\n")
+      (ck-req-err "frag: borrow pair '\"#' in u32/u64 lane"
+        "GET /a\"#bc HTTP/1.1\r\nHost: a\r\n\r\n")
+      (ck-req-err "frag: borrow pair '#\"' in u32/u64 lane"
+        "GET /abcdef#\"gh HTTP/1.1\r\nHost: a\r\n\r\n")
+      (ck-fmt-err "frag: format GET /x#frag rejected"
+        (http/http-format-request "GET" "/x#frag" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "frag: format POST /0123456789abcdef#z rejected"
+        (http/http-format-request "POST" "/0123456789abcdef#z" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "frag: format HTTP/1.0 GET /# rejected"
+        (http/http-format-request "GET" "/#" "HTTP/1.0" nil ""))
+      (ck-fmt-err "frag: format 3B target with SP rejected (scalar)"
+        (http/http-format-request "GET" "/ a" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "frag: format 2B target with DEL rejected (scalar)"
+        (http/http-format-request "GET" (cat "/" (bytes-byte 127)) "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "frag: format 5B target with SP rejected (u32)"
+        (http/http-format-request "GET" "/a bc" "HTTP/1.1" h-ok ""))
+      (ck-fmt-err "frag: format 5B target with DEL rejected (u32)"
+        (http/http-format-request "GET" (cat "/ab" (bytes-byte 127) "d") "HTTP/1.1" h-ok ""))
+      (ck "frag: all positions across 1..25B targets (scalar, u32, u64, 16B SWAR)"
+        (target-frag-len-ok? 1 25)))))
+
 ;; Runs the complete pure HTTP/1.1 test suite and returns ALL_TESTS_PASSED or raises with failure details.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1329,6 +1402,7 @@
               (t-smuggle-cl-overflow-and-fmt)
               (t-fastpath-lex-and-format-regressions)
               (t-stack-and-cap-regressions)
+              (t-target-fragment-regressions)
               (ck "SWAR16 0..33B VCHAR/ASCII/obs-text & control/DEL boundary regressions" (swar16-h1-len-ok? 0)))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
