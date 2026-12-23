@@ -57,14 +57,17 @@
                ((o2 !strbuf) (scrub-into! s j j lim o1)))
           (strbuf-to-str (if (fx<= n 64) o2 (strbuf-push-str! o2 "...")))))))
 
-  ;; Reinterprets a value whose runtime shape was already checked.
-  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+  ;; Reinterprets a value whose runtime shape was already checked (zero heap allocation).
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; True for a proper list of at most cap (string . string) pairs; forged or improper lists fail.
   (def- (str-pairs? a) ((x a) (cap i64)) -> bool
     (cond ((null x) t)
           ((or (not (pairp x)) (fx<= cap 0)) nil)
-          (t (let (((p (pair a a)) (narrow x))) (and (str-pair? (car p)) (str-pairs? (cdr p) (fx- cap 1)))))))
+          (t (let* (((p (pair a a)) (narrow x)) (h (car p)))
+               (and (pairp h)
+                    (let (((hp (pair a a)) (narrow h))) (and (stringp (car hp)) (stringp (cdr hp))))
+                    (str-pairs? (cdr p) (fx- cap 1)))))))
 
   ;; Saturates exact integers (BigInts included) into 0..cap using pure integer checks (zero float conversion).
   (def- (clamp a) ((x a) (cap i64)) -> i64
@@ -121,57 +124,62 @@
   (def (mimeopts-with-max-header-bytes a b) ((o a) (x b)) -> MimeOpts
     (mimeopts-with-hbyte-cap (opts-of o) (clamp x 16384)))
 
+  ;; 128-byte MIME class LUT: low 4 bits = 1 tchar | 2 bcharsnospace | 4 attr-char | 8 Q literal;
+  ;; non-uppercase bytes live in 48..63 ('0'..'?', bit 6 == 0) while 'A'..'Z' are 'o' (111, bit 6 == 1).
+  (defmacro mime-lut-str ()
+    "000000000000000000000000000000000=8==9=;::9?:??:??????????:882828oooooooooooooooooooooooooo888=7=??????????????????????????8=8=0")
+
   ;; Tests one bit (1 tchar, 2 bcharsnospace, 4 attr-char, 8 Q literal) in the 128-byte class table.
-  ;; The table base '0' (48) is a multiple of 16, so bits 1/2/4/8 match directly without subtracting 48;
-  ;; uppercase A..Z entries carry 'o' (111 > 79) while all other entries are <= 79.
   (def- class? ((b i64) (bit i64)) -> bool
-    (and (fx< b 128)
-         (not (fx= (fxand (byte "000000000000000000000000000000000=8==9=;::9O:??JOOOOOOOOOO:882828oooooooooooooooooooooooooo888=7=OOOOOOOOOOOOOOOOOOOOOOOOOO8=8=0" b) bit) 0))))
+    (and (fx< b 128) (not (fx= (fxand (byte (mime-lut-str) b) bit) 0))))
 
   ;; Field-value bytes: HTAB, SP, VCHAR and obs-text, never CR, LF, NUL or another control.
   (def- vbyte? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
 
-  ;; True when a seven-byte little-endian word has a zero lane.
-  (def- zero-lane? ((w i64)) -> bool
-    (not (fx= (fxand (fxand (fx- w 282578800148737) (fxxor w -1)) 36170086419038336) 0)))
+  ;; True when all 8 bytes of u64 word w are valid non-HTAB header bytes ([32..126] U [128..255]):
+  ;; rejects any byte < 32 (where (b & 0xE0) == 0) and DEL 127 (where (b ^ 0x7F) == 0).
+  (defmacro header-run-u64? (w)
+    `(let* ((hr--w ,w)
+            (hr--m (u64-and hr--w 16204198715729174752))
+            (hr--x (u64-xor hr--w 9187201950435737471)))
+       (and (u64= (u64-and (u64-and (u64- hr--m 72340172838076673) (u64-not hr--m)) 9259542123273814144) 0)
+            (u64= (u64-and (u64-and (u64- hr--x 72340172838076673) (u64-not hr--x)) 9259542123273814144) 0))))
 
-  ;; True when all 7 bytes of w are in [32..126] U [128..255] (valid non-HTAB header text bytes).
-  (def- header-run? ((w i64)) -> bool
-    (not (or (zero-lane? (fxand w 63297651233317088)) (zero-lane? (fxxor w 35887507618889599)))))
-
-  ;; True when all 7 bytes of w are printable ASCII [32..126] (zero C0, DEL, or non-ASCII/C1 bytes).
-  (def- ascii-vbyte-run? ((w i64)) -> bool
-    (and (fx= (fxand w 36170086419038336) 0) (header-run? w)))
+  ;; True when all 8 bytes of u64 word w are printable ASCII [32..126] (zero C0, DEL, or non-ASCII bytes).
+  (defmacro ascii-vbyte-u64? (w)
+    `(let ((av--w ,w))
+       (and (u64= (u64-and av--w 9259542123273814144) 0)
+            (u64= (u64-and (u64+ av--w 6944656592455360608) 9259542123273814144) 9259542123273814144)
+            (u64= (u64-and (u64+ av--w 72340172838076673) 9259542123273814144) 0))))
 
   ;; Inline 8-byte unboxed u64 SWAR predicate: true iff all 8 bytes are literal QP ASCII [33..126] excluding '=' (61).
   (defmacro qp-lit-u64? (w)
-    `(let ((ql--w ,w) (ql--h (u64 9259542123273814144)) (ql--l (u64 72340172838076673)))
-       (and (u64= (u64-and ql--w ql--h) (u64 0))
-            (u64= (u64-and (u64+ ql--w (u64 6872316419617283935)) ql--h) ql--h)
-            (u64= (u64-and (u64+ ql--w ql--l) ql--h) (u64 0))
-            (let ((ql--x (u64-xor ql--w (u64 4412750543122677053))))
-              (u64= (u64-and (u64-and (u64- ql--x ql--l) (u64-not ql--x)) ql--h) (u64 0))))))
+    `(let ((ql--w ,w))
+       (and (u64= (u64-and ql--w 9259542123273814144) 0)
+            (u64= (u64-and (u64+ ql--w 6872316419617283935) 9259542123273814144) 9259542123273814144)
+            (u64= (u64-and (u64+ ql--w 72340172838076673) 9259542123273814144) 0)
+            (let ((ql--x (u64-xor ql--w 4412750543122677053)))
+              (u64= (u64-and (u64-and (u64- ql--x 72340172838076673) (u64-not ql--x)) 9259542123273814144) 0)))))
 
   ;; Inner 64-byte / 8-byte u64 SWAR loop for multi-byte space runs (entered only after >=2 consecutive ws bytes).
   (def- skip-ws-run ((s str) (i i64) (end i64)) -> i64
-    (let ((sp8 (u64 2314885530818453536)))
-      (cond
-        ((fx>= i end) end)
-        ((and (fx<= (fx+ i 64) end)
-              (u64= (u64-or (u64-or (u64-or (u64-xor (bytes-u64-at s i) sp8)
-                                            (u64-xor (bytes-u64-at s (fx+ i 8)) sp8))
-                                    (u64-or (u64-xor (bytes-u64-at s (fx+ i 16)) sp8)
-                                            (u64-xor (bytes-u64-at s (fx+ i 24)) sp8)))
-                            (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ i 32)) sp8)
-                                            (u64-xor (bytes-u64-at s (fx+ i 40)) sp8))
-                                    (u64-or (u64-xor (bytes-u64-at s (fx+ i 48)) sp8)
-                                            (u64-xor (bytes-u64-at s (fx+ i 56)) sp8))))
-                    (u64 0)))
-         (skip-ws-run s (fx+ i 64) end))
-        ((and (fx<= (fx+ i 8) end) (u64= (bytes-u64-at s i) sp8))
-         (skip-ws-run s (fx+ i 8) end))
-        ((_cu/ws-byte-p (byte s i)) (skip-ws-run s (fx+ i 1) end))
-        (t i))))
+    (cond
+      ((fx>= i end) end)
+      ((and (fx<= (fx+ i 64) end)
+            (u64= (u64-or (u64-or (u64-or (u64-xor (bytes-u64-at s i) 2314885530818453536)
+                                          (u64-xor (bytes-u64-at s (fx+ i 8)) 2314885530818453536))
+                                  (u64-or (u64-xor (bytes-u64-at s (fx+ i 16)) 2314885530818453536)
+                                          (u64-xor (bytes-u64-at s (fx+ i 24)) 2314885530818453536)))
+                          (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ i 32)) 2314885530818453536)
+                                          (u64-xor (bytes-u64-at s (fx+ i 40)) 2314885530818453536))
+                                  (u64-or (u64-xor (bytes-u64-at s (fx+ i 48)) 2314885530818453536)
+                                          (u64-xor (bytes-u64-at s (fx+ i 56)) 2314885530818453536))))
+                  0))
+       (skip-ws-run s (fx+ i 64) end))
+      ((and (fx<= (fx+ i 8) end) (u64= (bytes-u64-at s i) 2314885530818453536))
+       (skip-ws-run s (fx+ i 8) end))
+      ((_cu/ws-byte-p (byte s i)) (skip-ws-run s (fx+ i 1) end))
+      (t i)))
 
   ;; Skips SP and HTAB runs from i; returns in 1 byte test for common 1-space OWS, else enters 64B u64 SWAR loop.
   (def- skip-ws-loop ((s str) (i i64) (end i64)) -> i64
@@ -185,27 +193,59 @@
   (def- trim-ws ((s str) (lo i64) (hi i64)) -> i64
     (if (and (fx> hi lo) (_cu/ws-byte-p (byte s (fx- hi 1)))) (trim-ws s lo (fx- hi 1)) hi))
 
-  ;; Scans a token from i via single-load 128-byte class LUT (bit 0 = tchar, entry > 79 = uppercase 'A'..'Z').
+  ;; Scans a token from i via 4x-unrolled 128-byte class LUT (bit 0 = tchar, bit 6 = uppercase 'A'..'Z').
   (def- token-end-case ((s str) (i i64) (end i64) (up bool)) -> (values i64 bool)
-    (if (fx>= i end)
-      (values i up)
-      (let ((b (byte s i)))
-        (if (fx>= b 128)
-          (values i up)
-          (let ((c (byte "000000000000000000000000000000000=8==9=;::9O:??JOOOOOOOOOO:882828oooooooooooooooooooooooooo888=7=OOOOOOOOOOOOOOOOOOOOOOOOOO8=8=0" b)))
-            (if (fx= (fxand c 1) 0)
-              (values i up)
-              (token-end-case s (fx+ i 1) end (or up (fx> c 79)))))))))
+    (let ((lut (mime-lut-str)))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (let ((w (bytes-u32-at s i)))
+           (if (fx= (fxand w 2155905152) 0)
+             (let ((c0 (byte lut (fxand w 255)))
+                   (c1 (byte lut (fxand (fxshr w 8) 255)))
+                   (c2 (byte lut (fxand (fxshr w 16) 255)))
+                   (c3 (byte lut (fxshr w 24))))
+               (cond
+                 ((fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 1)
+                  (token-end-case s (fx+ i 4) end (or up (not (fx= (fxand (fxor (fxor c0 c1) (fxor c2 c3)) 64) 0)))))
+                 ((fx= (fxand c0 1) 0) (values i up))
+                 ((fx= (fxand c1 1) 0) (values (fx+ i 1) (or up (not (fx= (fxand c0 64) 0)))))
+                 ((fx= (fxand c2 1) 0) (values (fx+ i 2) (or up (not (fx= (fxand (fxor c0 c1) 64) 0)))))
+                 (t (values (fx+ i 3) (or up (not (fx= (fxand (fxor (fxor c0 c1) c2) 64) 0)))))))
+             (let ((b (byte s i)))
+               (if (fx>= b 128) (values i up)
+                 (let ((c (byte lut b)))
+                   (if (fx= (fxand c 1) 0) (values i up)
+                     (token-end-case s (fx+ i 1) end (or up (not (fx= (fxand c 64) 0)))))))))))
+        ((fx>= i end) (values i up))
+        (t (let ((b (byte s i)))
+             (if (fx>= b 128) (values i up)
+               (let ((c (byte lut b)))
+                 (if (fx= (fxand c 1) 0) (values i up)
+                   (token-end-case s (fx+ i 1) end (or up (not (fx= (fxand c 64) 0))))))))))))
 
-  ;; Returns the end of the token run starting at i via single-load 128-byte class LUT.
+  ;; Returns the end of the token run starting at i via 4x-unrolled 128-byte class LUT.
   (def- token-end ((s str) (i i64) (end i64)) -> i64
-    (if (fx>= i end)
-      i
-      (let ((b (byte s i)))
-        (if (and (fx< b 128)
-                 (not (fx= (fxand (byte "000000000000000000000000000000000=8==9=;::9O:??JOOOOOOOOOO:882828oooooooooooooooooooooooooo888=7=OOOOOOOOOOOOOOOOOOOOOOOOOO8=8=0" b) 1) 0)))
-          (token-end s (fx+ i 1) end)
-          i))))
+    (let ((lut (mime-lut-str)))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (let ((w (bytes-u32-at s i)))
+           (if (fx= (fxand w 2155905152) 0)
+             (let ((c0 (byte lut (fxand w 255)))
+                   (c1 (byte lut (fxand (fxshr w 8) 255)))
+                   (c2 (byte lut (fxand (fxshr w 16) 255)))
+                   (c3 (byte lut (fxshr w 24))))
+               (cond
+                 ((fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 1)
+                  (token-end s (fx+ i 4) end))
+                 ((fx= (fxand c0 1) 0) i)
+                 ((fx= (fxand c1 1) 0) (fx+ i 1))
+                 ((fx= (fxand c2 1) 0) (fx+ i 2))
+                 (t (fx+ i 3))))
+             (let ((b (byte s i)))
+               (if (and (fx< b 128) (not (fx= (fxand (byte lut b) 1) 0))) (token-end s (fx+ i 1) end) i)))))
+        ((fx>= i end) i)
+        (t (let ((b (byte s i)))
+             (if (and (fx< b 128) (not (fx= (fxand (byte lut b) 1) 0))) (token-end s (fx+ i 1) end) i))))))
 
   ;; True when s[i, end) is a non-empty token.
   (def- token? ((s str) (i i64) (end i64)) -> bool (and (fx< i end) (fx= (token-end s i end) end)))
@@ -216,35 +256,59 @@
       ((fx>= i end) (strbuf-to-str out))
       ((fx<= (fx+ i 8) end)
        (let* ((w (bytes-u64-at s i))
-              (m (u64-and w (u64 9187201950435737471)))
-              (lo (u64+ m (u64 4557430888798830399)))
-              (hi (u64+ m (u64 2676586395008836901)))
-              (up (u64-and (u64-and lo (u64-not hi)) (u64-and (u64-not w) (u64 9259542123273814144)))))
-         (lower-into! s (fx+ i 8) end (strbuf-push-u64! out (u64-or w (u64-shr up (u64 2)))))))
+              (m (u64-and w 9187201950435737471))
+              (lo (u64+ m 4557430888798830399))
+              (hi (u64+ m 2676586395008836901))
+              (up (u64-and (u64-and lo (u64-not hi)) (u64-and (u64-not w) 9259542123273814144))))
+         (lower-into! s (fx+ i 8) end (strbuf-push-u64! out (u64-or w (u64-shr up 2))))))
       (t
        (let ((b (byte s i)))
          (lower-into! s (fx+ i 1) end (strbuf-push-byte! out (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))))))
 
-  ;; Extracts s[lo..hi) lowercased in one allocation (direct sub when up is nil).
+  ;; Extracts s[lo..hi) lowercased in one allocation (direct sub when up is nil); interns the 3 standard RFC MIME header names.
   (def- sub-lower ((s str) (lo i64) (hi i64) (up bool)) -> str
-    (if up (lower-into! s lo hi (strbuf-new (fx- hi lo))) (sub s lo hi)))
+    (if (not up)
+      (sub s lo hi)
+      (let ((n (fx- hi lo)))
+        (cond
+          ((and (fx= n 12) (u64= (u64-or (bytes-u64-at s lo) 2314885530818453536) 3275364211029340003)
+                (fx= (fxor (bytes-u32-at s (fx+ lo 8)) 538976288) 1701869940))
+           "content-type")
+          ((and (fx= n 19) (u64= (u64-or (bytes-u64-at s lo) 2314885530818453536) 3275364211029340003)
+                (u64= (u64-or (bytes-u64-at s (fx+ lo 8)) 2314885530818453536) 8388362703419435364)
+                (fx= (fxor (bytes-u32-at s (fx+ lo 15)) 538976288) 1852795252))
+           "content-disposition")
+          ((and (fx= n 7) (fx= (fxor (bytes-u32-at s lo) 538976288) 1784837491)
+                (fx= (fxor (bytes-u32-at s (fx+ lo 3)) 538976288) 1952671082))
+           "subject")
+          (t (lower-into! s lo hi (strbuf-new n)))))))
 
-  ;; True when s[i..end) contains any ASCII uppercase letter 'A'..'Z'.
+  ;; True when s[i..end) contains any ASCII uppercase letter 'A'..'Z' (8-byte branchless u64 SWAR fast path).
   (def- has-upper? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      nil
-      (let ((b (byte s i)))
-        (if (and (fx>= b 65) (fx<= b 90)) t (has-upper? s (fx+ i 1) end)))))
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i))
+              (m (u64-and w 9187201950435737471))
+              (lo (u64+ m 4557430888798830399))
+              (hi (u64+ m 2676586395008836901)))
+         (if (not (u64= (u64-and (u64-and lo (u64-not hi)) (u64-and (u64-not w) 9259542123273814144)) 0))
+           t
+           (has-upper? s (fx+ i 8) end))))
+      ((fx>= i end) nil)
+      (t (let ((b (byte s i)))
+           (if (and (fx>= b 65) (fx<= b 90)) t (has-upper? s (fx+ i 1) end))))))
 
   ;; Returns lowercase ASCII form of s, zero-copy when s is already lowercase.
   (def- lower-str ((s str)) -> str
     (if (has-upper? s 0 (len s)) (string-downcase s) s))
 
-  ;; True when every byte of s[i, end) is a field-value byte, scanning 7 bytes/step via SWAR7.
+  ;; True when every byte of s[i, end) is a field-value byte, scanning 8 bytes/step via u64 SWAR.
   (def- field-text? ((s str) (i i64) (end i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) end)
+       (if (header-run-u64? (bytes-u64-at s i)) (field-text? s (fx+ i 8) end)
+         (and (vbyte? (byte s i)) (field-text? s (fx+ i 1) end))))
       ((fx>= i end) t)
-      ((and (fx<= (fx+ i 7) end) (header-run? (bytes-u56-at s i))) (field-text? s (fx+ i 7) end))
       (t (and (vbyte? (byte s i)) (field-text? s (fx+ i 1) end)))))
 
   ;; Reads the escaped byte at s[i + 1, i + 3) within end, or -1.
@@ -520,16 +584,18 @@
   ;; Parses an RFC 9110 media type: tokens, quoted-string unescaping, lowercase names and unique parameters, with
   ;; the 256-byte token and 1,024-parameter limits; a value whose formatted form would exceed 16 KiB is an error.
   (def (media-type-parse a) ((input a)) -> (res/Result MediaType str)
-    (match (header-text input)
-      ((res/Err e) (res/Err e))
-      ((res/Ok s)
-        (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
-          (head-at s 0 (trim-ws s 0 (len s)) -1 0)
-          (cond
-            ((not ok) (fail err))
-            ((or (null ps) (fx<= (len s) 8000))
-             (res/Ok (make-mediatype kind subt ps)))
-            (t (mt-make kind subt ps)))))))
+    (cond
+      ((not (stringp input)) (fail "expected a string"))
+      ((fx> (len (str input)) 16384) (fail "header value exceeds 16384 bytes"))
+      (t
+       (let ((s (str input)))
+         (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
+           (head-at s 0 (trim-ws s 0 (len s)) -1 0)
+           (cond
+             ((not ok) (fail err))
+             ((or (null ps) (fx<= (len s) 8000))
+              (res/Ok (make-mediatype kind subt ps)))
+             (t (mt-make kind subt ps))))))))
 
   ;; Exact formatted size of a parameter value: a token, or a quoted-string with escaped DQUOTE and backslash.
   (def- value-size ((v str) (force bool) (i i64) (n i64)) -> i64
@@ -842,11 +908,17 @@
           (if (null raw) (fail (cat "malformed percent-encoding in " (clip name))) (no-controls name (charset->utf8 (car parts) raw)))))))
 
   ;; Decoded UTF-8 text may hold HTAB but no other C0 control, no DEL and no C1 control (U+0080..U+009F).
-  ;; Uses SWAR7 to skip 7 printable ASCII bytes per step.
+  ;; Uses 8-byte u64 SWAR to skip 8 printable ASCII bytes per step.
   (def- decoded-ok-loop ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) n)
+       (if (ascii-vbyte-u64? (bytes-u64-at s i))
+         (decoded-ok-loop s (fx+ i 8) n)
+         (let ((b (byte s i)))
+           (and (vbyte? b)
+                (not (and (fx= b 194) (fx< (fx+ i 1) n) (fx>= (byte s (fx+ i 1)) 128) (fx< (byte s (fx+ i 1)) 160)))
+                (decoded-ok-loop s (fx+ i 1) n)))))
       ((fx>= i n) t)
-      ((and (fx<= (fx+ i 7) n) (ascii-vbyte-run? (bytes-u56-at s i))) (decoded-ok-loop s (fx+ i 7) n))
       (t
        (let ((b (byte s i)))
          (and (vbyte? b)
@@ -926,24 +998,26 @@
 
   ;; Parses an RFC 6266 value with RFC 8187 ext values and RFC 2231 continuations into decoded parameters.
   (def (content-disposition-parse a) ((input a)) -> (res/Result Disposition str)
-    (match (header-text input)
-      ((res/Err e) (res/Err e))
-      ((res/Ok s)
-        (bind ((ok bool) (err str) (_pos i64) (kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
-          (head-at s 0 (trim-ws s 0 (len s)) -1 2)
-          (cond
-            ((not ok) (fail err))
-            ((starless? ps)
-             (if (or (null ps) (fx<= (len s) 8000))
-               (res/Ok (make-disposition kind ps))
-               (cd-make kind ps)))
-            (t
-             (match (collect-conts ps (make-map))
-               ((res/Err e) (res/Err e))
-               ((res/Ok conts)
-                (match (decode-params ps conts nil (make-map))
-                  ((res/Ok dps) (cd-make kind dps))
-                  ((res/Err e) (res/Err e)))))))))))
+    (cond
+      ((not (stringp input)) (fail "expected a string"))
+      ((fx> (len (str input)) 16384) (fail "header value exceeds 16384 bytes"))
+      (t
+       (let ((s (str input)))
+         (bind ((ok bool) (err str) (_pos i64) (kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
+           (head-at s 0 (trim-ws s 0 (len s)) -1 2)
+           (cond
+             ((not ok) (fail err))
+             ((starless? ps)
+              (if (or (null ps) (fx<= (len s) 8000))
+                (res/Ok (make-disposition kind ps))
+                (cd-make kind ps)))
+             (t
+              (match (collect-conts ps (make-map))
+                ((res/Err e) (res/Err e))
+                ((res/Ok conts)
+                 (match (decode-params ps conts nil (make-map))
+                   ((res/Ok dps) (cd-make kind dps))
+                   ((res/Err e) (res/Err e))))))))))))
 
   ;; Builds a validated disposition; a parameter named "name*" holds a UTF-8 value emitted in RFC 8187 form.
   (def (content-disposition-new a b) ((kind a) (params b)) -> (res/Result Disposition str)
@@ -1198,16 +1272,20 @@
             ((delim-ok? s (fx+ p (len nlb)) n) (fx+ p (len nlb)))
             (t (open-search s nlb (fx+ p 1) n)))))
 
-  ;; Finds the LF that ends the header line at i before lim: its index, -1 when lim is reached, -2 on a control byte.
+  ;; Finds the LF that ends the header line at i before lim via SIMD bytes-find-byte-in + 8-byte u64 SWAR validation:
+  ;; returns LF index, -1 when lim is reached, -2 on a control byte (including bare CR).
   (def- line-end ((s str) (i i64) (lim i64)) -> i64
-    (cond
-      ((fx>= i lim) -1)
-      ((and (fx<= (fx+ i 7) lim) (header-run? (bytes-u56-at s i))) (line-end s (fx+ i 7) lim))
-      (t (let ((b (byte s i)))
-           (cond ((fx= b 10) i)
-                 ((fx= b 13) (cond ((fx>= (fx+ i 1) lim) -1) ((fx= (byte s (fx+ i 1)) 10) (fx+ i 1)) (t -2)))
-                 ((vbyte? b) (line-end s (fx+ i 1) lim))
-                 (t -2))))))
+    (if (fx>= i lim)
+      -1
+      (let ((lf (bytes-find-byte-in s i lim 10)))
+        (if (fx< lf 0)
+          (cond
+            ((field-text? s i lim) -1)
+            ((and (fx= (byte s (fx- lim 1)) 13) (field-text? s i (fx- lim 1)))
+             -1)
+            (t -2))
+          (let ((ce (if (and (fx> lf i) (fx= (byte s (fx- lf 1)) 13)) (fx- lf 1) lf)))
+            (if (field-text? s i ce) lf -2))))))
 
   ;; Parses part header lines from i, returning unboxed (values ok err body-pos headers) using small-list dedup < 8.
   (def- heads-at ((s str) (i i64) (n i64) (lim i64) (room i64) (hcap i64) (dash str)
@@ -1225,7 +1303,7 @@
              (t
               (bind ((ne i64) (up bool)) (token-end-case s i ce nil)
                 (cond
-                  ((and (string-eq-at s i dash) (delim-next? s (fx+ i (len dash)) n))
+                  ((and (fx= (byte s i) 45) (string-eq-at s i dash) (delim-next? s (fx+ i (len dash)) n))
                    (values nil "boundary delimiter inside part headers" 0 nil))
                   ((fx>= count hcap) (values nil "too many headers in a part" 0 nil))
                   ((or (fx= ne i) (fx>= ne ce) (not (fx= (byte s ne) 58))) (values nil "invalid part header line" 0 nil))
@@ -1239,7 +1317,7 @@
                                  (v (sub s v0 (trim-ws s v0 ce)))
                                  (left (fx- room (fx+ 4 (fx+ (len name) (len v))))))
                             (cond
-                              ((header-collides-dash? name v dash)
+                              ((and (fx= (byte name 0) 45) (header-collides-dash? name v dash))
                                (values nil "part header would re-encode as a boundary delimiter" 0 nil))
                               ((fx< left 0)
                                (values nil "part headers exceed the header byte budget" 0 nil))
@@ -1248,18 +1326,60 @@
                                              (cond ((not (null seen)) (put seen name v)) ((fx< count 7) nil) (t (map-from-pairs acc1)))
                                              (fx+ count 1)))))))))))))))))))
 
-  ;; Unwraps an Option into a nullable string.
-  (def- opt-get ((o (res/Option str))) -> (? str) (match o ((res/Some v) v) (_ nil)))
+  ;; Fast internal lookup of an exact lowercase key in a validated header/parameter list (zero shape/lower checks).
+  (def- assoc-str ((ps (list (pair str str))) (key str)) -> (? str)
+    (cond
+      ((null ps) nil)
+      ((equal (car (car ps)) key) (cdr (car ps)))
+      (t (assoc-str (cdr ps) key))))
 
-  ;; Builds a parsed part, decoding the form-data name and filename and validating Content-Type.
+  ;; Fast zero-alloc validator for part Content-Type header (matches media-type-parse exactly when <= 1 param).
+  (def- valid-media-type-str? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx> n 16384) nil
+        (let* ((end (trim-ws s 0 n))
+               (i0 (skip-ws s 0 end))
+               (te (token-end s i0 end)))
+          (if (or (fx= te i0) (fx> (fx- te i0) 256) (fx>= te end) (not (fx= (byte s te) 47)))
+            nil
+            (let* ((s0 (fx+ te 1)) (se (token-end s s0 end)))
+              (cond
+                ((or (fx= se s0) (fx> (fx- se s0) 256)) nil)
+                ((fx= se end) t)
+                (t (let ((i1 (skip-ws s se end)))
+                     (cond
+                       ((fx>= i1 end) t)
+                       ((not (fx= (byte s i1) 59)) nil)
+                       (t (let ((i2 (skip-ws s (fx+ i1 1) end)))
+                            (if (or (fx>= i2 end) (fx= (byte s i2) 59))
+                              (res/ok-p (media-type-parse s))
+                              (let ((ne (token-end s i2 end)))
+                                (if (or (fx= ne i2) (fx> (fx- ne i2) 256) (fx>= ne end) (not (fx= (byte s ne) 61)))
+                                  nil
+                                  (let ((v0 (fx+ ne 1)))
+                                    (if (and (fx< v0 end) (not (fx= (byte s v0) 34)))
+                                      (let ((ve (token-end s v0 end)))
+                                        (cond
+                                          ((fx= ve v0) nil)
+                                          ((and (fx= ve end) (fx<= n 8000)) t)
+                                          (t (res/ok-p (media-type-parse s)))))
+                                      (res/ok-p (media-type-parse s)))))))))))))))))))
+
+  ;; Builds a parsed part, decoding the form-data name and filename and validating Content-Type with minimal allocs.
   (def- parsed-part ((hs (list (pair str str))) (body str)) -> (res/Result Part str)
-    (let* ((cd (assoc "content-disposition" hs)) (ct (assoc "content-type" hs)) (ctv (if (pairp ct) (cdr ct) nil)))
+    (let* ((cd (assoc-str hs "content-disposition"))
+           (ctv (assoc-str hs "content-type")))
       (cond
-        ((and (pairp ct) (res/err-p (media-type-parse (cdr ct)))) (fail "invalid part Content-Type"))
-        ((not (pairp cd)) (res/Ok (make-part hs nil nil ctv body)))
-        (t (match (content-disposition-parse (cdr cd))
+        ((and (not (null ctv)) (not (valid-media-type-str? ctv))) (fail "invalid part Content-Type"))
+        ((null cd) (res/Ok (make-part hs nil nil ctv body)))
+        (t (match (content-disposition-parse cd)
              ((res/Err e) (res/Err e))
-             ((res/Ok d) (res/Ok (make-part hs (opt-get (content-disposition-name d)) (opt-get (content-disposition-filename d)) ctv body))))))))
+             ((res/Ok d)
+              (let* ((ps (disposition-params d))
+                     (nm (assoc-str ps "name"))
+                     (fx (assoc-str ps "filename*"))
+                     (fn (if (not (null fx)) fx (assoc-str ps "filename"))))
+                (res/Ok (make-part hs nm fn ctv body)))))))))
 
   ;; Parses parts from i until the close delimiter; a body ends before the CRLF or LF of the next delimiter.
   (def- parts-at ((s str) (i i64) (n i64) (dash str) (nlb str) (o MimeOpts) (acc (list Part)) (count i64)) -> (res/Result (list Part) str)
@@ -1429,13 +1549,13 @@
             (u64= (u64-and (u64-and (bytes-u64-at s i)
                                     (u64-and (bytes-u64-at s (fx+ i 8))
                                              (u64-and (bytes-u64-at s (fx+ i 16)) (bytes-u64-at s (fx+ i 17)))))
-                           (u64 9259542123273814144))
-                  (u64 9259542123273814144)))
+                           9259542123273814144)
+                  9259542123273814144))
        (qp-count s (fx+ i 25) n 3 (fx+ total 78)))
       ((and (fx<= col 66) (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i)))
        (qp-count s (fx+ i 8) n (fx+ col 8) (fx+ total 8)))
       ((and (fx<= col 51) (fx<= (fx+ i 8) n)
-            (u64= (u64-and (bytes-u64-at s i) (u64 9259542123273814144)) (u64 9259542123273814144)))
+            (u64= (u64-and (bytes-u64-at s i) 9259542123273814144) 9259542123273814144))
        (qp-count s (fx+ i 8) n (fx+ col 24) (fx+ total 24)))
       (t
        (let ((b (byte s i)))
@@ -1699,11 +1819,13 @@
   ;; Decodes RFC 2047 encoded words in unstructured header text (UTF-8, US-ASCII or ISO-8859-1, Q or B).
   ;; Returns s zero-copy when no "=?" marker is present.
   (def (rfc2047-decode a) ((x a)) -> (res/Result str str)
-    (match (header-text x)
-      ((res/Err e) (res/Err e))
-      ((res/Ok s)
-        (cond
-          ((not (field-text? s 0 (len s)))
-           (fail "control byte in header text"))
-          ((fx< (string-find s "=?" 0) 0) (res/Ok s))
-          (t (ew-loop-sb s 0 (len s) nil (strbuf-new (len s)))))))))
+    (cond
+      ((not (stringp x)) (fail "expected a string"))
+      ((fx> (len (str x)) 16384) (fail "header value exceeds 16384 bytes"))
+      (t
+       (let ((s (str x)))
+         (cond
+           ((not (field-text? s 0 (len s)))
+            (fail "control byte in header text"))
+           ((fx< (string-find s "=?" 0) 0) (res/Ok s))
+           (t (ew-loop-sb s 0 (len s) nil (strbuf-new (len s))))))))))
