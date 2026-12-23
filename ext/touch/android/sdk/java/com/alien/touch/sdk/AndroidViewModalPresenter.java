@@ -5,7 +5,6 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Dialog;
 import android.content.Context;
-import android.content.DialogInterface;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -49,7 +48,7 @@ final class AndroidViewModalPresenter {
     private final FrameLayout transitionOverlayLayer;
     private final Host host;
 
-    private final List<Dialog> activeSheetDialogs = new ArrayList<Dialog>();
+    private final List<Dialog> activeSheetDialogs = new ArrayList<>();
     private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
     private AlienNavTransition.TransitionPlan pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
     private Bitmap pendingTransitionBitmap;
@@ -84,20 +83,23 @@ final class AndroidViewModalPresenter {
             activeTransitionAnimator = null;
             a.cancel();
         }
-        if (pendingTransitionBitmap != null) {
-            if (!pendingTransitionBitmap.isRecycled()) {
-                pendingTransitionBitmap.recycle();
-            }
-            pendingTransitionBitmap = null;
-        }
-        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+        dropPendingTransition();
         transitionOverlayLayer.removeAllViews();
         transitionOverlayLayer.setVisibility(View.GONE);
     }
 
+    /* An abort drops only candidate-staged work: a transition a nested publish already launched keeps animating. */
     void onCandidateAborted() {
-        cancelNavTransitionOverlay();
+        dropPendingTransition();
         pendingFocusRootId = 0L;
+    }
+
+    private void dropPendingTransition() {
+        if (pendingTransitionBitmap != null && !pendingTransitionBitmap.isRecycled()) {
+            pendingTransitionBitmap.recycle();
+        }
+        pendingTransitionBitmap = null;
+        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
     }
 
     private void dispatchDismiss(long rootNodeId, int depth) {
@@ -242,11 +244,8 @@ final class AndroidViewModalPresenter {
             scrim.setBackgroundColor(entry.presKind == AmProtocol.PRES_NAV
                 ? Color.WHITE : 0x66000000);
             scrim.setClickable(true);
-            scrim.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View view) {
-                    if (entry.presKind != AmProtocol.PRES_NAV) dispatchDismiss(entry.rootNodeId, resultingDepth);
-                }
+            scrim.setOnClickListener(v -> {
+                if (entry.presKind != AmProtocol.PRES_NAV) dispatchDismiss(entry.rootNodeId, resultingDepth);
             });
             NodeRecord screenRec = nodes.get(entry.rootNodeId);
             if (entry.presKind == AmProtocol.PRES_SHEET && screenRec != null) {
@@ -258,10 +257,7 @@ final class AndroidViewModalPresenter {
                 final Dialog dlg = new Dialog(context, android.R.style.Theme_Translucent_NoTitleBar);
                 FrameLayout sheetScrim = new FrameLayout(context);
                 sheetScrim.setBackgroundColor(0x66000000);
-                sheetScrim.setOnClickListener(new View.OnClickListener() {
-                    @Override
-                    public void onClick(View view) { dispatchDismiss(entry.rootNodeId, resultingDepth); }
-                });
+                sheetScrim.setOnClickListener(v -> dispatchDismiss(entry.rootNodeId, resultingDepth));
                 ScrollView sheetScroll = new ScrollView(context);
                 sheetScroll.setBackgroundColor(Color.WHITE);
                 sheetScroll.addView(screenRoot);
@@ -274,15 +270,12 @@ final class AndroidViewModalPresenter {
                 sheetScrim.addView(sheetScroll, slp);
                 dlg.setContentView(sheetScrim);
                 dlg.setCancelable(false);
-                dlg.setOnKeyListener(new DialogInterface.OnKeyListener() {
-                    @Override
-                    public boolean onKey(DialogInterface di, int keyCode, KeyEvent event) {
-                        if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                            dispatchDismiss(entry.rootNodeId, resultingDepth);
-                            return true;
-                        }
-                        return false;
+                dlg.setOnKeyListener((di, keyCode, event) -> {
+                    if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                        dispatchDismiss(entry.rootNodeId, resultingDepth);
+                        return true;
                     }
+                    return false;
                 });
                 dlg.show();
                 if (!suppressNextTransition && i == entries.length - 1 && entries.length > prevDepth
@@ -351,18 +344,15 @@ final class AndroidViewModalPresenter {
         }
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
         va.setDuration(ng[2]);
-        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator anim) {
-                float raw = ((Float) anim.getAnimatedValue()).floatValue();
-                /* Smooth cubic decelerate matching Material 3 Emphasized feel (evaluated in Typed Alien-S). */
-                float u = TextMeasureCache.animEaseF32(10, raw);
-                overlay.setAlpha(1.0f - u);
-                if (shiftPx != 0f) overlay.setTranslationX(shiftPx * u);
-                if (enteringTarget != null) {
-                    if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx * (1.0f - u));
-                    if (fadeAlpha) enteringTarget.setAlpha(u);
-                }
+        va.addUpdateListener(anim -> {
+            float raw = ((Float) anim.getAnimatedValue()).floatValue();
+            /* Smooth cubic decelerate matching Material 3 Emphasized feel (evaluated in Typed Alien-S). */
+            float u = TextMeasureCache.animEaseF32(10, raw);
+            overlay.setAlpha(1.0f - u);
+            if (shiftPx != 0f) overlay.setTranslationX(shiftPx * u);
+            if (enteringTarget != null) {
+                if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx * (1.0f - u));
+                if (fadeAlpha) enteringTarget.setAlpha(u);
             }
         });
         va.addListener(new AnimatorListenerAdapter() {
