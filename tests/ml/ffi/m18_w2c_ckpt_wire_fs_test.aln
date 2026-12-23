@@ -587,7 +587,7 @@
            (ns (sh/path-join tmp (cat "neg_w2c_" (str idx) ".c")))
            (no (sh/path-join tmp (cat "neg_w2c_" (str idx) ".o")))
            (_w (write-file ns (cat "#include \"" h "\"\nint x(void){return 0;}\n")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-I." "-Iext/ml" "-c" ns "-o" no) "")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-I." "-Iext/ml" "-c" ns "-o" no) "")))
       (chk! (cat h " must fail-closed (#error) without -DALIEN_ML_HAVE_W2C_LEAVES")
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W2C_LEAVES")))
       (check-neg-hdrs! cc tmp (cdr hdrs) (fx+ idx 1)))))
