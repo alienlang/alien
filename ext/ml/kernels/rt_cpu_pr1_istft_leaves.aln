@@ -1,0 +1,551 @@
+;;; ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln -- Freestanding Typed Alien-S leaves for CPU_ISTFT_F64 in ext/ml/rt_cpu_pr1_ops.h.
+;;;
+;;; Implements overflow-safe iSTFT geometry validation, thread-partition & seam-slot planning, scratch sizing,
+;;; IEEE-754 bit-level window scanning, O(1) NOLA tap/mode selection, pass-2 interval merging, and extreme-mode
+;;; scratch layout, O(n_fft) max-|w| prefix/suffix/K-block tables, spectrum dynamic-range scanning, and band masking.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude ext/ml/kernels/rt_w3_common_leaves.aln
+;;; --quoted-def auto --strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts for CPU_ISTFT_F64 (pinned with _Static_assert in ext/ml/rt_cpu_pr1_ops.h).
+(def xa-pr1-istft-layout-src ()
+  '(
+    ;; CPU_ISTFT_F64 validated plan & scratch layout (176 bytes).
+    (struct-layout Pr1IstftPlan
+      (n_bins i64) (n_frames i64) (raw_len i64) (trim i64)
+      (eff_len i64) (nt i64) (nt_eff i64) (nt2 i64)
+      (k_ov i64) (M i64) (int_lo i64) (int_hi i64)
+      (left_n i64) (right_n i64) (wpad_l i64) (n_seam_frames i64)
+      (hdr_d i64) (fft_per_t i64) (tot_ola_d i64) (seam_d i64)
+      (seam_slot_bytes i64) (total_scratch i64))
+
+    ;; IEEE-754 window magnitude scan output (16 bytes).
+    (struct-layout Pr1IstftWinScan
+      (wmax_bits u64) (wmin_pos_bits u64))
+
+    ;; O(1) NOLA tap range & table selector output (40 bytes).
+    (struct-layout Pr1IstftNolaSel
+      (fl i64) (fh i64) (tap_lo i64) (tap_hi i64) (mode i64))
+
+    ;; Pass-2 worker interval-merger segment output (32 bytes).
+    (struct-layout Pr1IstftSeg
+      (next_chg i64) (ncov i64) (cover0 i64) (is_int i64))
+
+    ;; Extreme-mode scratch sizing output (32 bytes).
+    (struct-layout Pr1IstftExtPlan
+      (M i64) (wpad_l i64) (d_n i64) (total_bytes i64))
+
+    ;; Extreme-mode 5-band NOLA exponent output (24 bytes).
+    (struct-layout Pr1IstftExtBand
+      (ew i64) (band i64) (bc i64))
+
+    ;; Extreme-mode frame spectrum scan output (24 bytes).
+    (struct-layout Pr1IstftFrameScan
+      (fmax_bits u64) (fmin_nz_bits u64) (multi_band i64))
+
+    ;; Extreme-mode band-masking output (24 bytes).
+    (struct-layout Pr1IstftMaskOut
+      (fe i64) (lo_cut_bits u64) (s_in_bits u64))))
+
+;; Overflow-safe arithmetic, worker split, and IEEE-754 binary64 bit helpers.
+(def xa-pr1-istft-util-src ()
+  '(
+    ;; Returns 1 iff signed i64 addition a + b does not overflow.
+    (def- is_add_ok ((a i64) (b i64)) -> i64
+      (let ((s i64 (+ a b)))
+        (return (if (< (bit-and (bit-xor s a) (bit-xor s b)) 0) 0 1))))
+
+    ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
+    (def- is_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (>= (* a b) 0) 1 0)))
+
+    ;; Returns 1 iff a, b, c >= 0 and exact a * b * c < thresh (thresh > 0).
+    (def- is_work_lt ((a i64) (b i64) (c i64) (thresh i64)) -> i64
+      (if (or (<= a 0) (<= b 0) (<= c 0)) (return 1))
+      (if (!= (umulh a b) 0) (return 0))
+      (let ((p i64 (* a b)))
+        (if (u>= p thresh) (return 0))
+        (if (!= (umulh p c) 0) (return 0))
+        (return (if (u< (* p c) thresh) 1 0))))
+
+    ;; Exact unsigned 128-by-64 quotient floor((hi * 2^64 + lo) / d) for 0 <= hi < d (d > 0).
+    (def- is_udiv128_64 ((hi i64) (lo i64) (d i64)) -> i64
+      (if (= hi 0) (return (udiv lo d)))
+      (let ((r i64 hi) (q i64 0) (i i64 63))
+        (while (>= i 0)
+          (let* ((bit i64 (bit-and (shr lo i) 1))
+                 (carry i64 (shr r 63))
+                 (r2 i64 (bit-or (shl r 1) bit)))
+            (if (or (!= carry 0) (u>= r2 d))
+              (progn
+                (set! r (- r2 d))
+                (set! q (bit-or q (shl 1 i))))
+              (set! r r2)))
+          (set! i (- i 1)))
+        (return q)))
+
+    ;; Overflow-safe exact floor(tot * k / nt) for tot >= 0, 0 <= k <= nt, nt >= 1.
+    (def- is_split_pt ((tot i64) (k i64) (nt i64)) -> i64
+      (let* ((q i64 (udiv tot nt))
+             (rem i64 (- tot (* q nt)))
+             (plo i64 (* rem k))
+             (phi i64 (umulh rem k)))
+        (return (+ (* q k) (call-leaf is_udiv128_64 phi plo nt)))))
+
+    ;; Exact IEEE-754 binary64 ilogb(x) for positive finite magnitude bits (0 < mag < 0x7FF0000000000000).
+    (def- is_f64_ilogb ((mag i64)) -> i64
+      (let ((e i64 (shr mag 52)))
+        (if (> e 0) (return (- e 1023)))
+        (return (- -1011 (clz mag)))))
+
+    ;; Exact IEEE-754 binary64 bits for 2^e with e in [-1074, 1023] (returns 0 if e < -1074).
+    (def- is_f64_pow2_bits ((e i64)) -> i64
+      (if (< e -1074) (return 0))
+      (if (>= e -1022) (return (shl (+ e 1023) 52)))
+      (return (shl 1 (+ e 1074))))))
+
+;; CPU_ISTFT_F64 primary planner (validation, thread partition tables, seam count, scratch sizing).
+(def xa-pr1-istft-plan-src ()
+  '(
+    ;; Populates f0_t, f1_t, base_t, end_t in tabs (2048B) and finalizes scratch sizing in plan (6 ABI words).
+    (def- is_plan_tabs_scratch ((v (slice u8)) (plan (slice u8 mut)) (tabs (slice u8 mut))) -> i64
+      (let ((n_fft i64 (load-u64 v 0))
+            (hop i64 (load-u64 v 8))
+            (n_frames i64 (field-get Pr1IstftPlan n_frames plan 0))
+            (nt_eff i64 (field-get Pr1IstftPlan nt_eff plan 0))
+            (k_ov i64 (field-get Pr1IstftPlan k_ov plan 0))
+            (left_n i64 (field-get Pr1IstftPlan left_n plan 0))
+            (right_n i64 (field-get Pr1IstftPlan right_n plan 0))
+            (ti i64 0) (tot_ola_d i64 0) (n_seam i64 0))
+        (while (< ti nt_eff)
+          (let* ((f0 i64 (call-leaf is_split_pt n_frames ti nt_eff))
+                 (f1 i64 (call-leaf is_split_pt n_frames (+ ti 1) nt_eff))
+                 (base i64 (* f0 hop))
+                 (end i64 (+ (* (- f1 1) hop) n_fft))
+                 (off i64 (shl ti 3)))
+            (if (or (< end base) (= (call-leaf is_add_ok (- end base) 16) 0)) (return -4))
+            (let ((span_d i64 (+ (- end base) 16)))
+              (put-u64! tabs off f0)
+              (put-u64! tabs (+ 512 off) f1)
+              (put-u64! tabs (+ 1024 off) base)
+              (put-u64! tabs (+ 1536 off) end)
+              (if (= (call-leaf is_add_ok tot_ola_d span_d) 0) (return -4))
+              (set! tot_ola_d (+ tot_ola_d span_d)))
+            (if (> nt_eff 1)
+              (let* ((len_t i64 (- f1 f0))
+                     (l_cnt i64 (if (> ti 0) (if (< len_t k_ov) len_t k_ov) 0))
+                     (r_lo i64 (+ f0 l_cnt))
+                     (r_cand i64 (- f1 k_ov))
+                     (r_st i64 (if (< (+ ti 1) nt_eff) (if (> r_cand r_lo) r_cand r_lo) f1)))
+                (set! n_seam (+ (+ n_seam l_cnt) (- f1 r_st))))))
+          (set! ti (+ ti 1)))
+        (let* ((M i64 (shr n_fft 1))
+               (hdr0 i64 (+ (+ (* 6 n_fft) hop) 64))
+               (fft_per_t i64 (+ (* 32 M) 16)))
+          (if (or (= (call-leaf is_add_ok hdr0 left_n) 0)
+                  (= (call-leaf is_add_ok (+ hdr0 left_n) right_n) 0)
+                  (= (call-leaf is_mul_ok n_seam n_fft) 0)
+                  (= (call-leaf is_add_ok (* n_seam n_fft) 16) 0)
+                  (= (call-leaf is_mul_ok nt_eff fft_per_t) 0))
+            (return -4))
+          (let* ((hdr_d i64 (+ (+ hdr0 left_n) right_n))
+                 (seam_d i64 (+ (* n_seam n_fft) 16))
+                 (fft_all i64 (* nt_eff fft_per_t))
+                 (ss_b i64 0))
+            (if (> nt_eff 1)
+              (progn
+                (if (or (= (call-leaf is_mul_ok n_frames 4) 0)
+                        (= (call-leaf is_add_ok (shl n_frames 2) 64) 0))
+                  (return -4))
+                (set! ss_b (+ (shl n_frames 2) 64))))
+            (if (or (= (call-leaf is_add_ok hdr_d fft_all) 0)
+                    (= (call-leaf is_add_ok (+ hdr_d fft_all) tot_ola_d) 0)
+                    (= (call-leaf is_add_ok (+ (+ hdr_d fft_all) tot_ola_d) seam_d) 0))
+              (return -4))
+            (let ((tot_d i64 (+ (+ (+ hdr_d fft_all) tot_ola_d) seam_d)))
+              (if (or (= (call-leaf is_mul_ok tot_d 8) 0)
+                      (= (call-leaf is_add_ok (shl tot_d 3) ss_b) 0)
+                      (= (call-leaf is_add_ok (+ (shl tot_d 3) ss_b) 256) 0))
+                (return -4))
+              (field-put! Pr1IstftPlan n_seam_frames plan 0 n_seam)
+              (field-put! Pr1IstftPlan hdr_d plan 0 hdr_d)
+              (field-put! Pr1IstftPlan fft_per_t plan 0 fft_per_t)
+              (field-put! Pr1IstftPlan tot_ola_d plan 0 tot_ola_d)
+              (field-put! Pr1IstftPlan seam_d plan 0 seam_d)
+              (field-put! Pr1IstftPlan seam_slot_bytes plan 0 ss_b)
+              (field-put! Pr1IstftPlan total_scratch plan 0 (+ (+ (shl tot_d 3) ss_b) 256))
+              (return 0))))))
+
+    ;; Core validation & thread/interior planning for CPU_ISTFT_F64 from v[0..4]=(n_fft,hop,center,req_len).
+    (def- is_plan_core ((v (slice u8)) (dts i64) (re_num i64) (im_num i64) (win_sz i64)
+                        (pnt i64) (plan (slice u8 mut))) -> i64
+      (let* ((re_dt i64 (bit-and dts 255))
+             (im_dt i64 (bit-and (shr dts 8) 255))
+             (w_dt i64 (bit-and (shr dts 16) 255))
+             (n_fft i64 (load-u64 v 0))
+             (hop i64 (load-u64 v 8))
+             (center i64 (load-u64 v 16))
+             (req_len i64 (load-u64 v 24)))
+        (if (or (!= re_dt 1) (!= im_dt 1) (!= w_dt 1)) (return -2))
+        (if (or (< n_fft 2) (> n_fft 65536) (!= (bit-and n_fft (- n_fft 1)) 0)
+                (< hop 1) (> hop n_fft) (and (!= center 0) (!= center 1)) (< req_len 0)
+                (< win_sz 1) (> win_sz n_fft))
+          (return -3))
+        (let ((n_bins i64 (+ (shr n_fft 1) 1)))
+          (if (or (<= re_num 0) (!= re_num im_num) (!= (urem re_num n_bins) 0)) (return -3))
+          (let ((n_frames i64 (udiv re_num n_bins)))
+            (if (= (call-leaf is_mul_ok (- n_frames 1) hop) 0) (return -3))
+            (let ((span i64 (* (- n_frames 1) hop)))
+              (if (= (call-leaf is_add_ok n_fft span) 0) (return -3))
+              (let* ((raw_len i64 (+ n_fft span))
+                     (trim i64 (if (!= center 0) (shr n_fft 1) 0)))
+                (if (< raw_len (shl trim 1)) (return -3))
+                (let* ((avail i64 (- raw_len (shl trim 1)))
+                       (eff_len i64 (if (> req_len 0) req_len avail)))
+                  (if (or (< eff_len 1) (> eff_len (- raw_len trim))) (return -3))
+                  (let* ((nt i64 (if (< pnt 1) 1 (if (> pnt 64) 64 pnt)))
+                         (nt_eff i64 (if (> nt n_frames) n_frames nt))
+                         (k_ov i64 (udiv (- n_fft 1) hop)))
+                    (if (or (< n_frames 8) (= (call-leaf is_work_lt n_frames n_fft 1 16384) 1))
+                      (set! nt_eff 1))
+                    (if (and (> nt_eff 1)
+                             (= (call-leaf is_work_lt (shl nt_eff 1) k_ov n_fft 4194305) 0))
+                      (set! nt_eff 1))
+                    (let* ((M i64 (shr n_fft 1))
+                           (int_lo i64 (- n_fft hop))
+                           (int_hi i64 span)
+                           (end_out i64 (+ trim eff_len)))
+                      (if (< int_lo trim) (set! int_lo trim))
+                      (if (> int_hi end_out) (set! int_hi end_out))
+                      (if (< int_hi int_lo) (progn (set! int_lo end_out) (set! int_hi int_lo)))
+                      (let ((left_n i64 (- int_lo trim))
+                            (right_n i64 (- end_out int_hi))
+                            (nt2 i64 (if (< eff_len 4096) 1 nt)))
+                        (field-put! Pr1IstftPlan n_bins plan 0 n_bins)
+                        (field-put! Pr1IstftPlan n_frames plan 0 n_frames)
+                        (field-put! Pr1IstftPlan raw_len plan 0 raw_len)
+                        (field-put! Pr1IstftPlan trim plan 0 trim)
+                        (field-put! Pr1IstftPlan eff_len plan 0 eff_len)
+                        (field-put! Pr1IstftPlan nt plan 0 nt)
+                        (field-put! Pr1IstftPlan nt_eff plan 0 nt_eff)
+                        (field-put! Pr1IstftPlan nt2 plan 0 nt2)
+                        (field-put! Pr1IstftPlan k_ov plan 0 k_ov)
+                        (field-put! Pr1IstftPlan M plan 0 M)
+                        (field-put! Pr1IstftPlan int_lo plan 0 int_lo)
+                        (field-put! Pr1IstftPlan int_hi plan 0 int_hi)
+                        (field-put! Pr1IstftPlan left_n plan 0 left_n)
+                        (field-put! Pr1IstftPlan right_n plan 0 right_n)
+                        (field-put! Pr1IstftPlan wpad_l plan 0 (shr (- n_fft win_sz) 1))
+                        (return 0)))))))))))
+
+    ;; Validates CPU_ISTFT_F64 from v[0..4]=(n_fft,hop,center,req_len), dts=(re|(im<<8)|(w<<16)) (11 ABI words).
+    (def pr1_as_istft_plan ((v (slice u8)) (dts i64) (re_num i64) (im_num i64) (win_sz i64)
+                            (pnt i64) (plan (slice u8 mut)) (tabs (slice u8 mut))) -> i64
+      (if (or (slice-null? v) (slice-null? plan) (slice-null? tabs)
+              (< (len v) 32) (< (len plan) (sizeof Pr1IstftPlan)) (< (len tabs) 2048))
+        (return -3))
+      (let ((rc i64 (call-leaf is_plan_core v dts re_num im_num win_sz pnt plan)))
+        (if (!= rc 0) (return rc))
+        (return (call-leaf is_plan_tabs_scratch v plan tabs))))))
+
+;; Seam-slot table builder, window scanner, NOLA tap selector, and pass-2 interval merger.
+(def xa-pr1-istft-runtime-src ()
+  '(
+    ;; Populates int32 seam_slot[0..n_frames) with -1 (non-seam) or sequential seam slot indices.
+    ;; Returns assigned seam count (>= 0), or -1 on invalid bounds.
+    (def pr1_as_istft_fill_seam_slots ((plan (slice u8)) (tabs (slice u8))
+                                       (seam_slot (slice u8 mut))) -> i64
+      (if (or (slice-null? plan) (slice-null? tabs) (slice-null? seam_slot)
+              (< (len plan) (sizeof Pr1IstftPlan)) (< (len tabs) 2048) (< (len seam_slot) 0))
+        (return -1))
+      (let* ((n_frames i64 (field-get Pr1IstftPlan n_frames plan 0))
+             (nt_eff i64 (field-get Pr1IstftPlan nt_eff plan 0))
+             (k_ov i64 (field-get Pr1IstftPlan k_ov plan 0)))
+        (if (or (<= n_frames 0) (< nt_eff 1) (> nt_eff 64) (< k_ov 0)
+                (= (call-leaf is_mul_ok n_frames 4) 0) (< (len seam_slot) (shl n_frames 2)))
+          (return -1))
+        (let ((ff i64 0))
+          (while (< ff n_frames)
+            (put-u32! seam_slot (shl ff 2) 4294967295)
+            (set! ff (+ ff 1))))
+        (let ((scnt i64 0) (ti i64 0))
+          (while (< ti nt_eff)
+            (let ((f0 i64 (load-u64 tabs (shl ti 3)))
+                  (f1 i64 (load-u64 tabs (+ 512 (shl ti 3)))))
+              (if (or (< f0 0) (< f1 f0) (> f1 n_frames)) (return -1))
+              (if (> ti 0)
+                (let ((lim i64 (if (<= (- f1 f0) k_ov) f1 (+ f0 k_ov)))
+                      (ff i64 f0))
+                  (while (< ff lim)
+                    (if (= (load-u32 seam_slot (shl ff 2)) 4294967295)
+                      (progn
+                        (if (>= scnt 2147483647) (return -1))
+                        (put-u32! seam_slot (shl ff 2) (bit-and scnt 4294967295))
+                        (set! scnt (+ scnt 1))))
+                    (set! ff (+ ff 1)))))
+              (if (< (+ ti 1) nt_eff)
+                (let ((ff i64 (if (<= (- f1 f0) k_ov) f0 (- f1 k_ov))))
+                  (while (< ff f1)
+                    (if (= (load-u32 seam_slot (shl ff 2)) 4294967295)
+                      (progn
+                        (if (>= scnt 2147483647) (return -1))
+                        (put-u32! seam_slot (shl ff 2) (bit-and scnt 4294967295))
+                        (set! scnt (+ scnt 1))))
+                    (set! ff (+ ff 1))))))
+            (set! ti (+ ti 1)))
+          (return scnt))))
+
+    ;; Bit-level IEEE-754 f64 window scan with hardware DAZ threshold min_nz_bits (1 off, 2^-1022 DAZ on).
+    ;; Returns -1 non-finite/invalid, -2 zero energy, 1 extreme mag/ratio (>= 2^333), 0 normal.
+    (def pr1_as_istft_scan_win ((wsrc (slice u8)) (win_sz i64) (min_nz_bits i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? wsrc) (slice-null? out) (<= win_sz 0) (<= min_nz_bits 0)
+              (< (len out) (sizeof Pr1IstftWinScan))
+              (= (call-leaf is_mul_ok win_sz 8) 0) (< (len wsrc) (shl win_sz 3)))
+        (return -1))
+      (let ((wmax i64 0) (wmin i64 9218868437227405311) (i i64 0))
+        (while (< i win_sz)
+          (let ((av i64 (bit-and (load-u64 wsrc (shl i 3)) 9223372036854775807)))
+            (if (>= av 9218868437227405312) (return -1))
+            (if (< av min_nz_bits) (set! av 0))
+            (if (> av wmax) (set! wmax av))
+            (if (and (> av 0) (< av wmin)) (set! wmin av)))
+          (set! i (+ i 1)))
+        (if (= wmax 0) (return -2))
+        (field-put! Pr1IstftWinScan wmax_bits out 0 wmax)
+        (field-put! Pr1IstftWinScan wmin_pos_bits out 0 wmin)
+        (if (or (> wmax 6850974717710472879) (< wmax 2362753625475748981)
+                (< wmin 4503599627370496)
+                (>= (- (shr wmax 52) (shr wmin 52)) 334))
+          (return 1))
+        (return 0)))
+
+    ;; Computes O(1) NOLA frame range [fl, fh], tap indices [tap_lo, tap_hi], and table mode (0..3) into out (40B).
+    (def pr1_as_istft_nola_sel ((n_frames i64) (n_fft i64) (hop i64) (pos i64)
+                                (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Pr1IstftNolaSel))
+              (<= n_frames 0) (<= n_fft 0) (<= hop 0) (> hop n_fft) (< pos 0))
+        (return -1))
+      (let* ((fl i64 (if (< pos n_fft) 0 (udiv (+ (- pos n_fft) hop) hop)))
+             (fh0 i64 (udiv pos hop))
+             (fh i64 (if (>= fh0 n_frames) (- n_frames 1) fh0)))
+        (if (or (> fl fh) (= (call-leaf is_mul_ok fh hop) 0) (= (call-leaf is_mul_ok fl hop) 0))
+          (return -1))
+        (let ((tap_lo i64 (- pos (* fh hop)))
+              (tap_hi i64 (- pos (* fl hop)))
+              (mode i64 3))
+          (if (or (< tap_lo 0) (>= tap_lo n_fft) (< tap_hi 0) (>= tap_hi n_fft)) (return -1))
+          (if (< tap_lo hop)
+            (set! mode 0)
+            (if (>= tap_hi (- n_fft hop))
+              (set! mode 1)
+              (if (= (urem (udiv tap_lo hop) n_frames) 0) (set! mode 2))))
+          (field-put! Pr1IstftNolaSel fl out 0 fl)
+          (field-put! Pr1IstftNolaSel fh out 0 fh)
+          (field-put! Pr1IstftNolaSel tap_lo out 0 tap_lo)
+          (field-put! Pr1IstftNolaSel tap_hi out 0 tap_hi)
+          (field-put! Pr1IstftNolaSel mode out 0 mode)
+          (return 0))))
+
+    ;; Computes next pass-2 uniform coverage segment from pos toward pos_end into out (Pr1IstftSeg, 32B).
+    (def pr1_as_istft_pass2_seg ((tabs (slice u8)) (nt_eff i64) (pos i64) (pos_end i64)
+                                 (int_lo i64) (int_hi i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? tabs) (slice-null? out) (< (len tabs) 2048)
+              (< (len out) (sizeof Pr1IstftSeg)) (< nt_eff 1) (> nt_eff 64) (>= pos pos_end))
+        (return -1))
+      (let ((ncov i64 0) (cov0 i64 -1) (next_chg i64 pos_end) (ti i64 0))
+        (while (< ti nt_eff)
+          (let ((b i64 (load-u64 tabs (+ 1024 (shl ti 3))))
+                (e i64 (load-u64 tabs (+ 1536 (shl ti 3)))))
+            (if (and (<= b pos) (< pos e))
+              (progn
+                (if (= ncov 0) (set! cov0 ti))
+                (set! ncov (+ ncov 1))
+                (if (< e next_chg) (set! next_chg e)))
+              (if (and (> b pos) (< b next_chg)) (set! next_chg b))))
+          (set! ti (+ ti 1)))
+        (let ((is_int i64 (if (and (>= pos int_lo) (< pos int_hi)) 1 0)))
+          (if (and (< pos int_lo) (< int_lo next_chg)) (set! next_chg int_lo))
+          (if (and (!= is_int 0) (< int_hi next_chg)) (set! next_chg int_hi))
+          (field-put! Pr1IstftSeg next_chg out 0 next_chg)
+          (field-put! Pr1IstftSeg ncov out 0 ncov)
+          (field-put! Pr1IstftSeg cover0 out 0 cov0)
+          (field-put! Pr1IstftSeg is_int out 0 is_int)
+          (return 0))))))
+
+;; Extreme-mode scratch planner, O(n_fft) max-|w| tables, and 5-band NOLA selector.
+(def xa-pr1-istft-ext-a-src ()
+  '(
+    ;; Computes overflow-safe extreme-mode scratch size and offsets into out (Pr1IstftExtPlan, 32B).
+    (def pr1_as_istft_ext_plan ((n_fft i64) (win_sz i64) (n_bins i64) (eff_len i64)
+                                (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Pr1IstftExtPlan))
+              (< n_fft 2) (> n_fft 65536) (!= (bit-and n_fft (- n_fft 1)) 0)
+              (< win_sz 1) (> win_sz n_fft) (!= n_bins (+ (shr n_fft 1) 1)) (<= eff_len 0))
+        (return -4))
+      (let* ((M i64 (shr n_fft 1))
+             (wpad_l i64 (shr (- n_fft win_sz) 1))
+             (a i64 (+ (+ (+ (* 25 n_fft) (* 4 M)) (* 2 n_bins)) 64)))
+        (if (or (= (call-leaf is_mul_ok 65 eff_len) 0)
+                (= (call-leaf is_add_ok a (* 65 eff_len)) 0)
+                (= (call-leaf is_add_ok eff_len 32) 0))
+          (return -4))
+        (let ((d_n i64 (+ a (* 65 eff_len)))
+              (i_n i64 (+ eff_len 32)))
+          (if (or (= (call-leaf is_mul_ok d_n 8) 0)
+                  (= (call-leaf is_mul_ok i_n 4) 0)
+                  (= (call-leaf is_add_ok (shl d_n 3) (shl i_n 2)) 0)
+                  (= (call-leaf is_add_ok (+ (shl d_n 3) (shl i_n 2)) 256) 0))
+            (return -4))
+          (field-put! Pr1IstftExtPlan M out 0 M)
+          (field-put! Pr1IstftExtPlan wpad_l out 0 wpad_l)
+          (field-put! Pr1IstftExtPlan d_n out 0 d_n)
+          (field-put! Pr1IstftExtPlan total_bytes out 0 (+ (+ (shl d_n 3) (shl i_n 2)) 256))
+          (return 0))))
+
+    ;; Center-pads wsrc -> wpad and builds O(n_fft) mpref/msuff/mkpref/mksuff (4 * n_fft f64s) in tabs.
+    (def pr1_as_istft_ext_build_max_tabs ((wsrc (slice u8)) (win_sz i64) (n_fft i64) (hop i64)
+                                          (n_frames i64) (wpad (slice u8 mut))
+                                          (tabs (slice u8 mut))) -> i64
+      (if (or (slice-null? wsrc) (slice-null? wpad) (slice-null? tabs)
+              (< n_fft 2) (> n_fft 65536) (< win_sz 1) (> win_sz n_fft)
+              (< hop 1) (> hop n_fft) (<= n_frames 0))
+        (return -1))
+      (let ((wb i64 (shl n_fft 3))
+            (wpad_l i64 (shr (- n_fft win_sz) 1)))
+        (if (or (< (len wsrc) (shl win_sz 3)) (< (len wpad) wb) (< (len tabs) (shl wb 2)))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n_fft) (put-u64! wpad (shl i 3) 0) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i win_sz)
+            (put-u64! wpad (shl (+ wpad_l i) 3) (load-u64 wsrc (shl i 3)))
+            (set! i (+ i 1)))
+          (let ((o_s i64 wb) (o_kp i64 (shl wb 1)) (o_ks i64 (* 3 wb)))
+            (set! i 0)
+            (while (< i n_fft)
+              (let* ((av i64 (bit-and (load-u64 wpad (shl i 3)) 9223372036854775807))
+                     (pm i64 (if (>= i hop) (load-u64 tabs (shl (- i hop) 3)) 0))
+                     (km i64 (if (and (>= i hop) (!= (urem (udiv i hop) n_frames) 0))
+                               (load-u64 tabs (+ o_kp (shl (- i hop) 3))) 0)))
+                (put-u64! tabs (shl i 3) (if (> av pm) av pm))
+                (put-u64! tabs (+ o_kp (shl i 3)) (if (> av km) av km)))
+              (set! i (+ i 1)))
+            (set! i (- n_fft 1))
+            (while (>= i 0)
+              (let* ((av i64 (bit-and (load-u64 wpad (shl i 3)) 9223372036854775807))
+                     (sm i64 (if (< (+ i hop) n_fft) (load-u64 tabs (+ o_s (shl (+ i hop) 3))) 0))
+                     (km i64 (if (and (< (+ i hop) n_fft)
+                                      (!= (urem (+ (udiv i hop) 1) n_frames) 0))
+                               (load-u64 tabs (+ o_ks (shl (+ i hop) 3))) 0)))
+                (put-u64! tabs (+ o_s (shl i 3)) (if (> av sm) av sm))
+                (put-u64! tabs (+ o_ks (shl i 3)) (if (> av km) av km)))
+              (set! i (- i 1)))
+            (return 0)))))
+
+    ;; Computes 5-band locally scaled NOLA exponent ew, band b in [0..4], and center bc into out (24B).
+    (def pr1_as_istft_ext_nola_band ((sp_bits i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Pr1IstftExtBand))) (return -1))
+      (let ((mag i64 (bit-and sp_bits 9223372036854775807)))
+        (if (or (= mag 0) (>= mag 9218868437227405312))
+          (progn
+            (field-put! Pr1IstftExtBand ew out 0 0)
+            (field-put! Pr1IstftExtBand band out 0 0)
+            (field-put! Pr1IstftExtBand bc out 0 -960)
+            (return 0)))
+        (let* ((ew i64 (call-leaf is_f64_ilogb mag))
+               (b0 i64 (udiv (+ ew 1200) 480))
+               (b i64 (if (> b0 4) 4 b0))
+               (bc i64 (+ -960 (* 480 b))))
+          (field-put! Pr1IstftExtBand ew out 0 ew)
+          (field-put! Pr1IstftExtBand band out 0 b)
+          (field-put! Pr1IstftExtBand bc out 0 bc)
+          (return 1))))))
+
+;; Extreme-mode frame spectrum scanner and magnitude band masker.
+(def xa-pr1-istft-ext-b-src ()
+  '(
+    ;; Scans one extreme-mode spectrum frame for finiteness, fmax, fmin_nz, and >=448-bit spread.
+    ;; Applies hardware DAZ threshold min_nz_bits (1 off, 2^-1022 DAZ on). Returns -1 err, 0 zero, 1 non-zero.
+    (def pr1_as_istft_ext_scan_frame ((rf (slice u8)) (imf (slice u8)) (n_bins i64)
+                                      (min_nz_bits i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? rf) (slice-null? imf) (slice-null? out) (<= n_bins 0) (<= min_nz_bits 0)
+              (< (len out) (sizeof Pr1IstftFrameScan))
+              (= (call-leaf is_mul_ok n_bins 8) 0)
+              (< (len rf) (shl n_bins 3)) (< (len imf) (shl n_bins 3)))
+        (return -1))
+      (let ((fmax i64 0) (fmin i64 9218868437227405311) (k i64 0))
+        (while (< k n_bins)
+          (let ((ar i64 (bit-and (load-u64 rf (shl k 3)) 9223372036854775807))
+                (ai i64 (bit-and (load-u64 imf (shl k 3)) 9223372036854775807)))
+            (if (or (>= ar 9218868437227405312) (>= ai 9218868437227405312)) (return -1))
+            (if (< ar min_nz_bits) (set! ar 0))
+            (if (< ai min_nz_bits) (set! ai 0))
+            (if (> ar fmax) (set! fmax ar))
+            (if (> ai fmax) (set! fmax ai))
+            (if (and (> ar 0) (< ar fmin)) (set! fmin ar))
+            (if (and (> ai 0) (< ai fmin)) (set! fmin ai)))
+          (set! k (+ k 1)))
+        (if (= fmax 0) (return 0))
+        (let ((mb i64 0))
+          (if (< fmin 9218868437227405311)
+            (let ((emax i64 (call-leaf is_f64_ilogb fmax))
+                  (emin i64 (call-leaf is_f64_ilogb fmin)))
+              (if (>= (- emax emin) 448) (set! mb 1))))
+          (field-put! Pr1IstftFrameScan fmax_bits out 0 fmax)
+          (field-put! Pr1IstftFrameScan fmin_nz_bits out 0 fmin)
+          (field-put! Pr1IstftFrameScan multi_band out 0 mb)
+          (return 1))))
+
+    ;; Peels one magnitude band < hi_cap_bits from (rf, imf) into (re_b, im_b), writing (fe, lo_cut, s_in).
+    ;; Applies hardware DAZ threshold min_nz_bits (1 off, 2^-1022 DAZ on). Returns 1 active, 0 empty, -1 err.
+    (def pr1_as_istft_ext_band_mask ((rf (slice u8)) (imf (slice u8)) (n_bins i64)
+                                     (multi_band i64) (fmax_bits i64) (hi_cap_bits i64)
+                                     (min_nz_bits i64)
+                                     (re_b (slice u8 mut)) (im_b (slice u8 mut))
+                                     (out (slice u8 mut))) -> i64
+      (if (or (slice-null? rf) (slice-null? imf) (slice-null? out) (<= n_bins 0) (<= min_nz_bits 0)
+              (< (len re_b) 0) (< (len im_b) 0)
+              (< (len out) (sizeof Pr1IstftMaskOut))
+              (= (call-leaf is_mul_ok n_bins 8) 0)
+              (< (len rf) (shl n_bins 3)) (< (len imf) (shl n_bins 3)))
+        (return -1))
+      (let ((nb_b i64 (shl n_bins 3))
+            (bmax i64 (if (< fmax_bits min_nz_bits) 0 fmax_bits)))
+        (if (!= multi_band 0)
+          (progn
+            (if (or (slice-null? re_b) (slice-null? im_b) (< (len re_b) nb_b) (< (len im_b) nb_b))
+              (return -1))
+            (set! bmax 0)
+            (let ((k i64 0))
+              (while (< k n_bins)
+                (let ((ar i64 (bit-and (load-u64 rf (shl k 3)) 9223372036854775807))
+                      (ai i64 (bit-and (load-u64 imf (shl k 3)) 9223372036854775807)))
+                  (if (< ar min_nz_bits) (set! ar 0))
+                  (if (< ai min_nz_bits) (set! ai 0))
+                  (if (and (> ar 0) (< ar hi_cap_bits) (> ar bmax)) (set! bmax ar))
+                  (if (and (> ai 0) (< ai hi_cap_bits) (> ai bmax)) (set! bmax ai)))
+                (set! k (+ k 1))))
+            (if (= bmax 0) (return 0)))
+          (if (= bmax 0) (return 0)))
+        (if (or (<= bmax 0) (>= bmax 9218868437227405312)) (return -1))
+        (let* ((fe0 i64 (call-leaf is_f64_ilogb bmax))
+               (fe i64 (if (< fe0 -1022) -1022 fe0))
+               (lo_cut i64 (if (and (!= multi_band 0) (> fe -626))
+                             (call-leaf is_f64_pow2_bits (- fe 448)) 0))
+               (s_in i64 (call-leaf is_f64_pow2_bits (- 0 fe))))
+          (if (!= multi_band 0)
+            (let ((k i64 0))
+              (while (< k n_bins)
+                (let* ((off i64 (shl k 3))
+                       (vr i64 (load-u64 rf off))
+                       (vi i64 (load-u64 imf off))
+                       (ar i64 (bit-and vr 9223372036854775807))
+                       (ai i64 (bit-and vi 9223372036854775807)))
+                  (put-u64! re_b off (if (and (>= ar min_nz_bits) (>= ar lo_cut) (< ar hi_cap_bits)) vr 0))
+                  (put-u64! im_b off (if (and (>= ai min_nz_bits) (>= ai lo_cut) (< ai hi_cap_bits)) vi 0)))
+                (set! k (+ k 1)))))
+          (field-put! Pr1IstftMaskOut fe out 0 fe)
+          (field-put! Pr1IstftMaskOut lo_cut_bits out 0 lo_cut)
+          (field-put! Pr1IstftMaskOut s_in_bits out 0 s_in)
+          (return 1))))))
