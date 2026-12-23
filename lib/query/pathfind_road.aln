@@ -1,8 +1,8 @@
-;;; lib/pathfind_road.aln -- Pure road-network shortest-path engine: CSR directed weighted graphs,
+;;; lib/query/pathfind_road.aln -- Pure road-network shortest-path engine: CSR directed weighted graphs,
 ;;; unidirectional Dijkstra, Bidirectional Dijkstra/A* with exact mu <= df + db termination, and
 ;;; Contraction Hierarchies (offline importance ordering, bounded witness search, Stall-on-Demand query,
 ;;; and exact iterative shortcut unpacking). Pure `--caps none --strict-types`.
-(module pathfind_road
+(module query.pathfind_road
   (export RoadGraph roadgraph-p road-node-count road-edge-count road-scale road-has-coords
           road-fwd-off road-fwd-to road-fwd-w road-edge-weight road-edge-weight-f64
           road-build road-build-limits road-build-coords road-build-coords-limits
@@ -15,7 +15,7 @@
           ch-rank ch-fwd-off ch-fwd-to ch-fwd-w ch-fwd-mid ch-rev-off ch-rev-to ch-rev-w ch-rev-mid
           ch-build ch-build-limits ch-query ch-query-limits ch-query-batch)
   (import result :as res)
-  (import pathfind_limits :as lim)
+  (import query.pathfind_limits :as lim)
 
   ;; Deduplicated directed weighted graph in forward and reverse CSR layout with optional consistent coords,
   ;; compact interleaved (to, w) i32-vec CSRs when weights fit in i32, and optional exact original f64 weights.

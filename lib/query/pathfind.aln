@@ -1,8 +1,8 @@
-;;; lib/pathfind.aln -- Unified public facade for pure spatial pathfinding and road-network routing:
+;;; lib/query/pathfind.aln -- Unified public facade for pure spatial pathfinding and road-network routing:
 ;;; 2D grids (4-ary heap A*, Jump Point Search, any-angle Theta*, multi-agent Dijkstra flow fields),
 ;;; road networks (Dijkstra, Bidirectional Dijkstra/A*, Contraction Hierarchies), and path validation/smoothing.
 ;;; Pure `--caps none --strict-types`; zero raises on malformed, disconnected, OOB, negative, NaN, or Inf inputs.
-(module pathfind
+(module query.pathfind
   (export PathLimits path-limits default-path-limits
           pathlimits-max-cells pathlimits-max-nodes pathlimits-max-edges
           pathlimits-max-expansions pathlimits-max-ch-shortcuts
@@ -30,25 +30,25 @@
           road-path-cost road-path-cost-i64)
   (import result :as res)
   (import common_util :as _cu)
-  (import pathfind_limits :as lim)
-  (import pathfind_grid :as pg)
-  (import pathfind_road :as pr)
+  (import query.pathfind_limits :as lim)
+  (import query.pathfind_grid :as pg)
+  (import query.pathfind_road :as pr)
 
   ;; Resource limits enforced before allocation across grid and road routing modules.
   (type PathLimits lim/PathLimits)
-  ;; 2D occupancy grid map (pathfind_grid).
+  ;; 2D occupancy grid map (query.pathfind_grid).
   (type GridMap pg/GridMap)
-  ;; 2D grid search options (pathfind_grid).
+  ;; 2D grid search options (query.pathfind_grid).
   (type GridOpts pg/GridOpts)
-  ;; 2D grid pathfinding result (pathfind_grid).
+  ;; 2D grid pathfinding result (query.pathfind_grid).
   (type GridPath pg/GridPath)
-  ;; Multi-agent Dijkstra flow field (pathfind_grid).
+  ;; Multi-agent Dijkstra flow field (query.pathfind_grid).
   (type FlowField pg/FlowField)
-  ;; Directed weighted CSR road network (pathfind_road).
+  ;; Directed weighted CSR road network (query.pathfind_road).
   (type RoadGraph pr/RoadGraph)
-  ;; Road-network shortest-path result (pathfind_road).
+  ;; Road-network shortest-path result (query.pathfind_road).
   (type RoadPath pr/RoadPath)
-  ;; Preprocessed Contraction Hierarchy (pathfind_road).
+  ;; Preprocessed Contraction Hierarchy (query.pathfind_road).
   (type ContractionHierarchy pr/ContractionHierarchy)
 
   ;; Constructs validated PathLimits within Alien's packed-vector ceilings.
