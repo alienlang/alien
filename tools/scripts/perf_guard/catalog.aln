@@ -386,7 +386,7 @@
           (vec "acr_ring_mw" "full" "actors" (list "ring_mw" "5") "result" (list (cons "ALIEN_ACR_WORKERS" "4")))))
 
   ;; Startup, IR-verifier tool, and AlienPic native/bytecode/Wasm/Swift/Kotlin emit runs.
-  ;; Note: emit_swift and emit_kotlin read examples/touch/native_eject_fs.c relative to cwd (run from @ROOT@).
+  ;; Note: emit_swift and emit_kotlin publish atomically in-process via examples/touch/native_eject_fs_core.aln.
   (def- runtime-catalog-tools-and-emit () -> (list any)
     (list (vec "startup_hello" "quick" "hello_elf" nil "plain" nil)
           (vec "startup_eval" "quick" "tool:alien-eval" (list "--eval" "(+ 1 2)") "plain" nil)

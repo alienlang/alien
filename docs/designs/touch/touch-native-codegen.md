@@ -60,7 +60,13 @@ All commands run from the repository root after building `build/alien-run`.
   --app-name AlienPic --package com.example.alienpic --headless --out /tmp/AlienPicKt
 ```
 
-- **Atomic eject and asset containment ([`examples/touch/native_eject_fs.c`](../../../examples/touch/native_eject_fs.c)):**
+- **Atomic eject and asset containment
+  ([`examples/touch/native_eject_fs.aln`](../../../examples/touch/native_eject_fs.aln) &
+  [`examples/touch/native_eject_fs_core.aln`](../../../examples/touch/native_eject_fs_core.aln)):**
+  - Threat model: parent-dirfd-pinned (no parent-path symlink TOCTOU, cooperating-writer `flock`).
+    Every operation after the parent open is anchored to one pinned parent dirfd, and the lock
+    serializes cooperating writers only; like the original C helper, the parent directory is
+    assumed trusted, so a hostile concurrent writer inside that same directory is out of scope.
   - Default `--mode eject` publishes via single-syscall atomic no-replace (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renameatx_np(..., RENAME_EXCL)` on macOS) guarded by an exclusive `<target>.eject.lock` file, refusing to overwrite an existing directory.
   - Passing `--force` uses single-syscall atomic exchange (`RENAME_EXCHANGE` / `RENAME_SWAP`) so concurrent readers never observe a missing output tree.
   - Optional `--assets-dir` copies assets strictly component-wise with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and leaf `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` `S_ISREG` verification, rejecting symlinks, directories, sockets, and writerless FIFOs without blocking.
@@ -98,7 +104,13 @@ The test suite ([`tests/touch/test_native_codegen_parity.aln`](../../../tests/to
   - Enforces JDK `>= 21`, wires the 5th-engine ARM64 AOT lane ([`touch.aot_arm64`](../../../lib/touch/aot_arm64.aln) when native `aarch64` or `aarch64-linux-gnu-gcc` + `qemu-aarch64` are available, with explicit `[SKIP]` otherwise), compiles `AlphaApp` and `BetaApp` together in one Swift module (`-parse-as-library`) and one Kotlin package with zero collisions, and parses every emitted `.class` file directly in binary (including `private` and synthetic methods, self-tested at `59,999`, `60,000`, and `60,001` B) enforcing `constant_pool_count < 60,000` and every `Code.code_length < 60,000`.
   - Compiles Swift colliding/runtime-shadowing type names (`Foo-Bar`/`Foo_Bar`/`CycMod-Runtime`/`CycMod-Utf8-String`), cyclic value-embedding structs, discarded `(and)`/`(or)`/`(not nil)`, direct-MIR empty `MEProgn` + discarded `METrap`, `> 63`-element incremental `vec` literals, `--profile legacy --self-test`, and Kotlin direct-MIR `METrap` in argument position, same-name ADT constructors (`user-id`/`user_id`), 105-`i64`-field (`210` JVM slots) wide structs with `rawFields` and `Builder` defensive cloning verified live on JVM 21, and host array immutability isolation.
   - Verifies stack-bounded Swift ARC detach-before-drain dropping a `100,000`-cell cons list on a `512 KiB` `pthread` (cross-platform `Darwin`/`Glibc`) under both `-Onone` and `-O`, `200,000`-iteration `-Onone` + 4-thread concurrent `AlienTurnRunner` isolation + leak-free worker shutdown, 22-case `validImageUri` + `isValidAssetId` parity, and 4-thread Kotlin `AlienTurnRunner` isolation.
-- **Atomic eject and asset security:** Verifies default no-replace refusal, `--force` atomic swap, active `.eject.lock` contention refusal via concurrent `flock` holder, exclusive `mktemp -d` staging + `O_CREAT|O_EXCL|O_NOFOLLOW` `write-file-atomic` (with parent-dir `fsync` implemented in `examples/touch/native_eject_fs.c`), rejection of symlink targets under both `--mode eject --force` and single-file `--mode codegen`, and fail-closed rejection of symlinks and writerless FIFOs under `--assets-dir`.
+- **Atomic eject and asset security:** Verifies default no-replace refusal, `--force` atomic swap,
+  active `.eject.lock` contention refusal via concurrent `flock` holder, exclusive `mktemp -d`
+  staging + `O_CREAT|O_EXCL|O_NOFOLLOW` `write-file-atomic` (with parent-dir `fsync` implemented
+  in pure Alien via `examples/touch/native_eject_fs_core.aln`), C-helper long-basename and
+  missing-staged-file exit/stderr parity, rejection of symlink targets under both
+  `--mode eject --force` and single-file `--mode codegen`, and fail-closed rejection of symlinks
+  and writerless FIFOs under `--assets-dir`.
 
 ## Benchmarks and Release Binary Sizes
 
