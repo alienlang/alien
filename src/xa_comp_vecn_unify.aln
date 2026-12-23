@@ -1546,12 +1546,18 @@
 ;; and 2-bit guard flags `vfl-m` (`bit0 = nonptr-facts`, `bit1 = str-kind`).
 (def- xa-air-plg-valtbl-index (ks valtbl hp-set fref-m pvk-m pvlen-m vfl-m)
   (if (null ks) (list fref-m pvk-m pvlen-m vfl-m)
-    (let* ((k (car ks)) (fs (xa-air-v-val-facts k valtbl)) (fr1 (xa-air-plg-fact-refs fs hp-set fref-m))
-           (kb (xa-air-licm-pvec-kind-bit fs)) (pk1 (if (fx> kb 0) (put pvk-m k kb) pvk-m))
+    (let* ((k (car ks)) (fs (xa-air-v-val-facts k valtbl))
+           (fr1 (xa-air-plg-fact-refs fs hp-set fref-m))
+           (vfs (xa-air-val-facts k valtbl))
+           (kb (xa-air-licm-pvec-kind-bit vfs))
+           (pk1 (if (fx> kb 0) (put pvk-m k kb) pvk-m))
            (ln (if (fx> kb 0) (xa-air-dp-len-is-fact fs) nil))
-           (pl1 (if (and (numberp ln) (fx> ln 0) (fx<= ln 268435456)) (put pvlen-m k ln) pvlen-m))
-           (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p fs) 1 0) (if (xa-air-opt-licm-str-kind-p fs) 2 0))))
-      (xa-air-plg-valtbl-index (cdr ks) valtbl hp-set fr1 pk1 pl1 (if (fx= vf 0) vfl-m (put vfl-m k vf))))))
+           (pl1 (if (and (numberp ln) (fx> ln 0) (fx<= ln 268435456))
+                  (put pvlen-m k ln) pvlen-m))
+           (vf (fxor (if (xa-air-opt-licm-nonptr-facts-p vfs) 1 0)
+                     (if (xa-air-opt-licm-str-kind-p vfs) 2 0))))
+      (xa-air-plg-valtbl-index (cdr ks) valtbl hp-set fr1 pk1 pl1
+        (if (fx= vf 0) vfl-m (put vfl-m k vf))))))
 ;; Collect relational fact refs from block parameter list `ps`.
 (def- xa-air-plg-ps-frefs (ps hp-set fref-m)
   (if (null ps) fref-m
@@ -2247,7 +2253,7 @@
 
 ;; True when SSA `'var` `op` has `(kind u8-vec)` in `valtbl`.
 (def xa-air-u8fill-is-u8-p (op valtbl) -> bool
-  (let ((kf (xa-air-v-get-fact (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) "kind")))
+  (let ((kf (xa-air-v-get-fact (xa-air-val-facts (xa-air-v-op-arg1 op) valtbl) "kind")))
     (and (pairp kf) (equal (str (cdr kf)) "u8-vec"))))
 
 ;; True when SSA `'var` `op` has `fix` fact or `l.fix.word` definition in `valtbl`.

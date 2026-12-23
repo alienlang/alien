@@ -207,7 +207,8 @@
                         (t nil))))
                (and (numberp k) (fx>= k 11) (not (equal t0 "val"))
                     (xa-air-opt-licm-var-p (nth 1 args))
-                    (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 args)) valtbl)))))
+                    (xa-air-opt-licm-pvec-kind-p
+                      (xa-air-val-facts (nth 1 (nth 1 args)) valtbl)))))
          t
          (xa-air-opt-cp-blk-pvec-p blocks b nb insts (fx+ i 1) n valtbl))))
     ((fx>= b nb) nil)
@@ -1652,7 +1653,7 @@
                     (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)))
         ""
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-               (fs (xa-air-opt-licm-facts-of v vt)))
+               (fs (xa-air-val-facts v vt)))
           (if (and (equal off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
 
 ;; Return CSE key for saturating-sub `(l.select (l.uge L k) (l.sub L k) 0)` resolved through `sub-m`, or `""`.
@@ -1669,7 +1670,7 @@
            (equal op "l.memset") (equal op "l.tc.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")) nil)
       ((or (equal op "l.store") (equal op "l.store.wb") (equal op "l.storex"))
        (let ((bv (if (and (pairp rem) (eq (xa-air-v-op-tag (car rem)) 'var)) (xa-air-v-op-arg1 (car rem)) nil)))
-         (and (stringp bv) (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of bv vt)))))
+         (and (stringp bv) (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts bv vt)))))
       (t t))))
 ;; Single-pass O(I) check: true iff no instruction in `blks` can clobber a `(kind string)` length header.
 (def- xa-air-ilc-hdr-safe-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (n i64) vt ffi-p) -> bool
@@ -1775,7 +1776,7 @@
            (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
            (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
            (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-                  (fs (xa-air-opt-licm-facts-of v vt)))
+                  (fs (xa-air-val-facts v vt)))
              (or (and (equal off 6) (xa-air-opt-loop-kind-p fs "string"))
                  (and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
 

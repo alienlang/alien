@@ -1876,7 +1876,7 @@
       (len-p
        (and (equal op "l.load") (fx= (xa-list-len as) 3) (equal (nth 0 as) (xa-air-top "i64"))
             (equal (nth 2 as) '(imm-i 3)) (xa-air-opt-licm-var-p (nth 1 as))
-            (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 as)) vt))))
+            (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (nth 1 (nth 1 as)) vt))))
       (t
        (and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (xa-air-opt-licm-var-p (car as))
             (xa-air-v-has-fact-p (xa-air-opt-licm-facts-of (nth 1 (car as)) vt) "fix"))))))
@@ -2266,7 +2266,8 @@
   (if (null ps) acc
     (let ((p (car ps)))
       (xa-air-fp-ep-pvecs (cdr ps)
-        (if (xa-air-opt-licm-pvec-kind-p (xa-air-v-param-facts p)) (put acc (xa-air-v-param-name p) t) acc)))))
+        (if (xa-air-opt-licm-pvec-kind-p (xa-air-pval-facts p))
+          (put acc (xa-air-v-param-name p) t) acc)))))
 
 ;; Build substitution map mapping old `lns`/`lms` to hoisted entry vars via O(N) unordered `map-fold` (zero sorting).
 (def- xa-air-fp-hoist-sm (m map2 sm)
@@ -2366,7 +2367,7 @@
           (t nil))))))
 ;; Element byte width for true packed numeric `pvec` kinds (`u8-vec`=1, `i32-vec`/`f32-vec`=4, `i64-vec`/`f64-vec`=8; excludes boxed `vec` which admits raw structs).
 (def- xa-air-r8hl-pvec-eb (bn vt) -> i64
-  (let ((fs (xa-air-opt-licm-facts-of bn vt)))
+  (let ((fs (xa-air-val-facts bn vt)))
     (cond ((xa-air-opt-loop-kind-p fs "u8-vec") 1)
           ((or (xa-air-opt-loop-kind-p fs "i32-vec") (xa-air-opt-loop-kind-p fs "f32-vec")) 4)
           ((or (xa-air-opt-loop-kind-p fs "i64-vec") (xa-air-opt-loop-kind-p fs "f64-vec")) 8) (t 0))))
