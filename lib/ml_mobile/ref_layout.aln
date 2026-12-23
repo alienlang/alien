@@ -7,40 +7,29 @@
           pack-layout2-q4-0 unpack-layout2-q4-0 pack-layout2-q8-0 unpack-layout2-q8-0
           pack-layout3-q4-k unpack-layout3-q4-k pack-layout3-q6-k unpack-layout3-q6-k)
 
-  ;; Pack `rows` rows of layout-0 GGUF Q4_0 blocks (`nb` blocks/row, 18 B/block) into layout 1 `(R=4, C=16)`:
-  ;; returns `(quant-bytes . scale-bytes)` where padded rows = ceil(rows / 4) * 4, quant bytes are XORed with 0x88,
-  ;; and scales are stored separately as 2-byte FP16 elements.
-  (def pack-layout1-q4-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-interleave raw rows nb 18 16 4 16 136))
+  ;; Pack layout-0 GGUF Q4_0 blocks (18 B/block) into layout 1 `(R=4, C=16)`: returns `(quant . scales)` (XOR 0x88).
+  (def pack-layout1-q4-0 ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-interleave raw rows nb 18 16 4 16 136))
 
   ;; Unpack layout-1 Q4_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q4_0 blocks.
-  (def unpack-layout1-q4-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
-    (unpack-interleave wq ws rows nb 16 4 16 136))
+  (def unpack-layout1-q4-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str (unpack-interleave wq ws rows nb 16 4 16 136))
 
-  ;; Pack `rows` rows of layout-0 GGUF Q8_0 blocks (`nb` blocks/row, 34 B/block) into layout 1 `(R=4, C=32)`:
-  ;; returns `(quant-bytes . scale-bytes)`.
-  (def pack-layout1-q8-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-interleave raw rows nb 34 32 4 32 0))
+  ;; Pack layout-0 GGUF Q8_0 blocks (34 B/block) into layout 1 `(R=4, C=32)`: returns `(quant . scales)`.
+  (def pack-layout1-q8-0 ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-interleave raw rows nb 34 32 4 32 0))
 
   ;; Unpack layout-1 Q8_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q8_0 blocks.
-  (def unpack-layout1-q8-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
-    (unpack-interleave wq ws rows nb 32 4 32 0))
+  (def unpack-layout1-q8-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str (unpack-interleave wq ws rows nb 32 4 32 0))
 
   ;; Pack `rows` rows of layout-0 GGUF Q4_0 blocks into layout 2 `(R=8, C=8)` (quant bytes XOR 0x88).
-  (def pack-layout2-q4-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-interleave raw rows nb 18 16 8 8 136))
+  (def pack-layout2-q4-0 ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-interleave raw rows nb 18 16 8 8 136))
 
   ;; Unpack layout-2 Q4_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q4_0 blocks.
-  (def unpack-layout2-q4-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
-    (unpack-interleave wq ws rows nb 16 8 8 136))
+  (def unpack-layout2-q4-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str (unpack-interleave wq ws rows nb 16 8 8 136))
 
   ;; Pack `rows` rows of layout-0 GGUF Q8_0 blocks into layout 2 `(R=8, C=8)`.
-  (def pack-layout2-q8-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-interleave raw rows nb 34 32 8 8 0))
+  (def pack-layout2-q8-0 ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-interleave raw rows nb 34 32 8 8 0))
 
   ;; Unpack layout-2 Q8_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q8_0 blocks.
-  (def unpack-layout2-q8-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
-    (unpack-interleave wq ws rows nb 32 8 8 0))
+  (def unpack-layout2-q8-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str (unpack-interleave wq ws rows nb 32 8 8 0))
 
   ;; Check non-negative rows/nb and exact Layout-3 input byte length without 61-bit wraparound.
   (def- check-pack-l3 ((raw str) (rows i64) (nb i64) (blk-bytes i64)) -> i64
@@ -56,23 +45,28 @@
       (error "ref_layout: invalid rows/nb or buffer length")
       (fx* rows nb)))
 
-  ;; Pack `rows` rows of layout-0 GGUF Q4_K super-blocks (`nb` super-blocks/row, 144 B each) into layout 3:
-  ;; returns `(quant-bytes . header-bytes)` where header is 16 B `{f16 d, f16 dmin, u8 scales[12]}` and quant is 128 B `qs`.
-  (def pack-layout3-q4-k ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-l3-loop raw (check-pack-l3 raw rows nb 144) 0 144 16 128 t nil nil))
+  ;; Pack Layout-3 super-blocks into `(quant . header)` with O(1) short-circuit on empty inputs.
+  (def- pack-l3 ((raw str) (rows i64) (nb i64) (blk i64) (hb i64) (qb i64) (hf bool)) -> (pair str str)
+    (let ((tot (check-pack-l3 raw rows nb blk)))
+      (if (fx= tot 0) (cons "" "")
+        (pack-l3-loop raw tot 0 blk hb qb hf (strbuf-new (fx* tot qb)) (strbuf-new (fx* tot hb))))))
+
+  ;; Unpack Layout-3 `(quant . header)` into Layout-0 super-blocks with O(1) short-circuit on empty inputs.
+  (def- unpack-l3 ((wq str) (wh str) (rows i64) (nb i64) (hb i64) (qb i64) (hf bool)) -> str
+    (let ((tot (check-unpack-l3 wq wh rows nb hb qb)))
+      (if (fx= tot 0) "" (unpack-l3-loop wq wh tot 0 hb qb hf (strbuf-new (fx* tot (fx+ hb qb)))))))
+
+  ;; Pack layout-0 GGUF Q4_K super-blocks (144 B each) into layout 3: returns `(quant-128B . header-16B)`.
+  (def pack-layout3-q4-k ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-l3 raw rows nb 144 16 128 t))
 
   ;; Unpack layout-3 Q4_K `(quant . headers)` back into `rows` rows of layout-0 GGUF Q4_K super-blocks.
-  (def unpack-layout3-q4-k ((wq str) (wh str) (rows i64) (nb i64)) -> str
-    (unpack-l3-loop wq wh (check-unpack-l3 wq wh rows nb 16 128) 0 16 128 t nil))
+  (def unpack-layout3-q4-k ((wq str) (wh str) (rows i64) (nb i64)) -> str (unpack-l3 wq wh rows nb 16 128 t))
 
-  ;; Pack `rows` rows of layout-0 GGUF Q6_K super-blocks (`nb` super-blocks/row, 210 B each) into layout 3:
-  ;; returns `(quant-bytes . header-bytes)` where quant is 192 B `{ql[128], qh[64]}` and header is 18 B `{i8 scales[16], f16 d}`.
-  (def pack-layout3-q6-k ((raw str) (rows i64) (nb i64)) -> (pair str str)
-    (pack-l3-loop raw (check-pack-l3 raw rows nb 210) 0 210 18 192 nil nil nil))
+  ;; Pack layout-0 GGUF Q6_K super-blocks (210 B each) into layout 3: returns `(quant-192B . header-18B)`.
+  (def pack-layout3-q6-k ((raw str) (rows i64) (nb i64)) -> (pair str str) (pack-l3 raw rows nb 210 18 192 nil))
 
   ;; Unpack layout-3 Q6_K `(quant . headers)` back into `rows` rows of layout-0 GGUF Q6_K super-blocks.
-  (def unpack-layout3-q6-k ((wq str) (wh str) (rows i64) (nb i64)) -> str
-    (unpack-l3-loop wq wh (check-unpack-l3 wq wh rows nb 18 192) 0 18 192 nil nil))
+  (def unpack-layout3-q6-k ((wq str) (wh str) (rows i64) (nb i64)) -> str (unpack-l3 wq wh rows nb 18 192 nil))
 
   ;; Descending byte-XOR copy from str s[so..so+k] into !u8-vec dst[do..do+k] (compact Wasm32).
   (def- copy-xor-u8! ((dst !u8-vec) (do i64) (s str) (so i64) (k i64) (mask i64)) -> !u8-vec
@@ -156,20 +150,24 @@
 
   ;; Split super-blocks into `(quant . header)` for Layout 3 (`hdr-first` = t for Q4_K, nil for Q6_K).
   (def- pack-l3-loop ((raw str) (total i64) (i i64) (blk-bytes i64) (h-bytes i64) (q-bytes i64) (hdr-first bool)
-                      (q-acc (list str)) (h-acc (list str))) -> (pair str str)
+                      (q-sb !strbuf) (h-sb !strbuf)) -> (pair str str)
     (if (fx>= i total)
-      (cons (bytes-concat (reverse q-acc)) (bytes-concat (reverse h-acc)))
+      (cons (strbuf-to-str q-sb) (strbuf-to-str h-sb))
       (let* ((off (fx* i blk-bytes))
-             (h (if hdr-first (sub raw off (fx+ off h-bytes)) (sub raw (fx+ off q-bytes) (fx+ off blk-bytes))))
-             (q (if hdr-first (sub raw (fx+ off h-bytes) (fx+ off blk-bytes)) (sub raw off (fx+ off q-bytes)))))
-        (pack-l3-loop raw total (fx+ i 1) blk-bytes h-bytes q-bytes hdr-first (cons q q-acc) (cons h h-acc)))))
+             ((h2 !strbuf) (if hdr-first
+                             (strbuf-push-slice! h-sb raw off (fx+ off h-bytes))
+                             (strbuf-push-slice! h-sb raw (fx+ off q-bytes) (fx+ off blk-bytes))))
+             ((q2 !strbuf) (if hdr-first
+                             (strbuf-push-slice! q-sb raw (fx+ off h-bytes) (fx+ off blk-bytes))
+                             (strbuf-push-slice! q-sb raw off (fx+ off q-bytes)))))
+        (pack-l3-loop raw total (fx+ i 1) blk-bytes h-bytes q-bytes hdr-first q2 h2))))
 
   ;; Reassemble Layout-3 `(quant . header)` back into Layout-0 super-blocks.
-  (def- unpack-l3-loop ((wq str) (wh str) (total i64) (i i64) (h-bytes i64) (q-bytes i64) (hdr-first bool)
-                        (acc (list str))) -> str
+  (def- unpack-l3-loop ((wq str) (wh str) (total i64) (i i64) (hb i64) (qb i64) (hdr-first bool) (sb !strbuf)) -> str
     (if (fx>= i total)
-      (bytes-concat (reverse acc))
-      (let* ((h (sub wh (fx* i h-bytes) (fx+ (fx* i h-bytes) h-bytes)))
-             (q (sub wq (fx* i q-bytes) (fx+ (fx* i q-bytes) q-bytes)))
-             (blk (if hdr-first (cat h q) (cat q h))))
-        (unpack-l3-loop wq wh total (fx+ i 1) h-bytes q-bytes hdr-first (cons blk acc))))))
+      (strbuf-to-str sb)
+      (let* ((ho (fx* i hb)) (qo (fx* i qb))
+             ((sb1 !strbuf) (if hdr-first
+                              (strbuf-push-slice! (strbuf-push-slice! sb wh ho (fx+ ho hb)) wq qo (fx+ qo qb))
+                              (strbuf-push-slice! (strbuf-push-slice! sb wq qo (fx+ qo qb)) wh ho (fx+ ho hb)))))
+        (unpack-l3-loop wq wh total (fx+ i 1) hb qb hdr-first sb1)))))

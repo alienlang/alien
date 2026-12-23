@@ -283,31 +283,11 @@
                    ((fx= (byte s d) 44) (top-members s (skip-ws s (fx+ d 1) n) n st1))
                    (t (ps-bad st1 "malformed safetensors header object"))))))))))
 
-  ;; Length of the valid UTF-8 sequence at i (0 when malformed, overlong, a surrogate or above U+10FFFF).
-  (def- utf8-len ((s str) (i i64) (n i64)) -> i64
-    (let ((c (byte s i)))
-      (cond
-        ((fx< c 128) 1)
-        ((and (fx>= c 194) (fx<= c 223) (cont-p s (fx+ i 1) n)) 2)
-        ((and (fx>= c 224) (fx<= c 239) (cont-p s (fx+ i 1) n) (cont-p s (fx+ i 2) n)
-              (not (and (fx= c 224) (fx< (byte s (fx+ i 1)) 160))) (not (and (fx= c 237) (fx>= (byte s (fx+ i 1)) 160)))) 3)
-        ((and (fx>= c 240) (fx<= c 244) (cont-p s (fx+ i 1) n) (cont-p s (fx+ i 2) n) (cont-p s (fx+ i 3) n)
-              (not (and (fx= c 240) (fx< (byte s (fx+ i 1)) 144))) (not (and (fx= c 244) (fx>= (byte s (fx+ i 1)) 144)))) 4)
-        (t 0))))
-
-  ;; True when byte i exists and is a UTF-8 continuation byte.
-  (def- cont-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (fx= (fxand (byte s i) 192) 128)))
-
-  ;; True when s[i .. n) is well-formed UTF-8.
-  (def- utf8-ok-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t (let ((l (utf8-len s i n))) (if (fx= l 0) nil (utf8-ok-p s (fx+ i l) n)))))
-
-  ;; Parse the header JSON text: (ok . (err . (entries . metadata))), entries in key order. The safetensors format
-  ;; puts `{` at the first header byte, so leading whitespace is refused.
+  ;; Parse safetensors header JSON text (must start with `{`): returns (ok . (err . (entries . metadata))).
   (def- parse-json-header ((s str)) -> (pair bool (pair str (pair (list RawEnt) (list (pair str str)))))
     (let ((n (len s)))
       (cond
-        ((not (utf8-ok-p s 0 n)) (cons nil (cons "safetensors header is not valid UTF-8" (cons nil nil))))
+        ((not (ad/utf8-ok-p s 0 n)) (cons nil (cons "safetensors header is not valid UTF-8" (cons nil nil))))
         ((or (fx< n 1) (not (fx= (byte s 0) 123)))
          (cons nil (cons "safetensors header must be a JSON object starting at its first byte" (cons nil nil))))
         (t (let* ((j (skip-ws s 1 n))
@@ -326,22 +306,9 @@
     (or (fx< (rawent-begin a) (rawent-begin b))
         (and (fx= (rawent-begin a) (rawent-begin b)) (fx<= (rawent-end a) (rawent-end b)))))
 
-  ;; Merge two sorted entry lists.
-  (def- merge-ents ((a (list RawEnt)) (b (list RawEnt)) (acc (list RawEnt))) -> (list RawEnt)
-    (cond ((null a) (append (reverse acc) b))
-          ((null b) (append (reverse acc) a))
-          ((ent-le (car a) (car b)) (merge-ents (cdr a) b (cons (car a) acc)))
-          (t (merge-ents a (cdr b) (cons (car b) acc)))))
-
-  ;; Split a list into its first k elements and the rest.
-  (def- split-at ((xs (list RawEnt)) (k i64) (acc (list RawEnt))) -> (pair (list RawEnt) (list RawEnt))
-    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (split-at (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Stable merge sort of entries by (begin, end).
+  ;; Stable merge sort of entries by (begin, end) via shared bottom-up merge sort.
   (def- sort-ents ((xs (list RawEnt))) -> (list RawEnt)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((p (split-at xs (fx/ (len xs) 2) nil))) (merge-ents (sort-ents (car p)) (sort-ents (cdr p)) nil))))
+    (ad/msort xs ent-le))
 
   ;; Check the sorted entries tile [0, data-len) and build StTensors with absolute offsets.
   (def- tile-check ((es (list RawEnt)) (start i64) (data-len i64) (base i64) (acc (list StTensor)))
@@ -523,17 +490,45 @@
 
   ;; ---- F16 narrowing and the GGUF reference Q8_0 quantizer ----
 
-  ;; F32 bytes narrowed to F16 (round to nearest even): (ok . bytes), nil when byte length is not a multiple of 4
-  ;; or a value overflows binary16 or is not finite.
-  (def f32-bytes-to-f16 ((s str)) -> (pair bool str)
-    (if (not (fx= (fxand (len s) 3) 0)) (cons nil "") (f16-narrow s 0 (len s) nil)))
+  ;; Subnormal binary32 -> binary16 RNE conversion (exp in [102, 112]); separated to keep f16-narrow GP pressure <= 9.
+  (def- f32-subnorm->f16 ((sign i64) (exp i64) (mant i64)) -> i64
+    (let* ((sig (fxor mant 8388608))
+           (sh (fx- 126 exp))
+           (q (fxshr sig sh))
+           (half (fxshl 1 (fx- sh 1)))
+           (rem (fxand sig (fx- (fxshl 1 sh) 1)))
+           (inc (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) 1 0)))
+      (fxor sign (fx+ q inc))))
 
-  ;; Loop of f32-bytes-to-f16.
-  (def- f16-narrow ((s str) (i i64) (n i64) (acc (list str))) -> (pair bool str)
+  ;; Exact single-rounding pure-integer IEEE-754 binary32 (u32) -> binary16 (u16) RNE (canonical qNaN 0x7E00).
+  (def- f32-u32->f16-u16 ((u i64)) -> i64
+    (let ((sign (fxand (fxshr u 16) 32768))
+          (exp (fxand (fxshr u 23) 255))
+          (mant (fxand u 8388607)))
+      (cond
+        ((fx= exp 255) (if (fx= mant 0) (fxor sign 31744) 32256))
+        ((fx> exp 142) (fxor sign 31744))
+        ((fx>= exp 113)
+         (let* ((lo (fxand mant 8191))
+                (q (fxshr mant 13))
+                (q1 (fx+ q (if (or (fx> lo 4096) (and (fx= lo 4096) (fx= (fxand q 1) 1))) 1 0))))
+           (if (fx= q1 1024)
+             (if (fx>= exp 142) (fxor sign 31744) (fxor sign (fxshl (fx- exp 111) 10)))
+             (fxor sign (fxor (fxshl (fx- exp 112) 10) q1)))))
+        ((fx>= exp 102) (f32-subnorm->f16 sign exp mant))
+        (t sign))))
+
+  ;; Narrow F32 bytes to F16 (RNE): returns (ok . bytes), nil if length mod 4 != 0, overflow, or non-finite.
+  (def f32-bytes-to-f16 ((s str)) -> (pair bool str)
+    (let ((n (len s)))
+      (if (not (fx= (fxand n 3) 0)) (cons nil "") (f16-narrow s 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Loop of f32-bytes-to-f16 writing directly into one pre-allocated strbuf (pure integer RNE, 0 PWF fallbacks).
+  (def- f16-narrow ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
     (if (fx>= i n)
-      (cons t (bytes-concat (reverse acc)))
-      (let ((h (rn/f32-to-f16-bits (rn/f32-from-bits (ad/u32 s i)))))
-        (if (fx= (fxand h 31744) 31744) (cons nil "") (f16-narrow s (fx+ i 4) n (cons (ad/le16 h) acc))))))
+      (cons t (strbuf-to-str sb))
+      (let ((h (f32-u32->f16-u16 (ad/u32 s i))))
+        (if (fx= (fxand h 31744) 31744) (cons nil "") (f16-narrow s (fx+ i 4) n (strbuf-push-u16! sb h))))))
 
   ;; Absolute value of a binary32 held in an f64.
   (def- abs32 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -558,27 +553,27 @@
           ((not (f64> v -127.0)) -127)
           (t (roundf v))))
 
-  ;; The 32 quants of one block as int8 bytes: roundf(x * id).
-  (def- q8-quants ((s str) (i i64) (k i64) (id f64) (acc (list str))) -> str
+  ;; Push 32 int8 quants of one block directly into sb: roundf(x * id).
+  (def- q8-quants-sb ((s str) (i i64) (k i64) (id f64) (sb !strbuf)) -> !strbuf
     (if (fx>= k 32)
-      (bytes-concat (reverse acc))
+      sb
       (let ((q (q8-one (rn/r32-mul (rn/f32-from-bits (ad/u32 s i)) id))))
-        (q8-quants s (fx+ i 4) (fx+ k 1) id (cons (bytes-byte (fxand q 255)) acc)))))
+        (q8-quants-sb s (fx+ i 4) (fx+ k 1) id (strbuf-push-byte! sb (fxand q 255))))))
 
-  ;; quantize_row_q8_0_ref: d = amax / 127, id = 1 / d (0 when d is 0), q = roundf(x * id), d stored as F16.
-  ;; Returns "" when off/nb are out of range for s.
+  ;; Quantize one F32 row (off, nb blocks) via quantize_row_q8_0_ref to Layout-0 Q8_0 bytes, or "" if out of range.
   (def q8-0-quantize-row ((s str) (off i64) (nb i64)) -> str
     (if (or (fx< off 0) (fx<= nb 0) (fx> off (len s)) (fx> nb (fx/ (fx- (len s) off) 128)))
       ""
-      (q8-blocks s off nb nil)))
+      (strbuf-to-str (q8-blocks-sb s off nb (strbuf-new (fx* nb 34))))))
 
-  ;; Block loop of q8-0-quantize-row.
-  (def- q8-blocks ((s str) (off i64) (nb i64) (acc (list str))) -> str
+  ;; Block loop pushing nb Q8_0 blocks directly into sb.
+  (def- q8-blocks-sb ((s str) (off i64) (nb i64) (sb !strbuf)) -> !strbuf
     (if (fx<= nb 0)
-      (bytes-concat (reverse acc))
+      sb
       (let* ((amax (amax32 s off 0 0.0)) (d (rn/r32-div amax 127.0))
-             (id (if (f64= d 0.0) 0.0 (rn/r32-div 1.0 d))))
-        (q8-blocks s (fx+ off 128) (fx- nb 1) (cons (cat (ad/le16 (rn/f32-to-f16-bits d)) (q8-quants s off 0 id nil)) acc)))))
+             (id (if (f64= d 0.0) 0.0 (rn/r32-div 1.0 d)))
+             ((sb1 !strbuf) (strbuf-push-u16! sb (rn/f32-to-f16-bits d))))
+        (q8-blocks-sb s (fx+ off 128) (fx- nb 1) (q8-quants-sb s off 0 id sb1)))))
 
   ;; True when every block scale of layout-0 Q8_0 bytes is finite binary16: a finite F32 block whose amax / 127
   ;; exceeds 65,504 narrows to an infinite scale (0x7C00), which the packer must refuse naming the tensor; nil when
@@ -591,15 +586,9 @@
           ((fx= (fxand (ad/u16 q i) 31744) 31744) nil)
           (t (q8-scales-loop q (fx+ i 34) n))))
 
-  ;; Quantize a whole [k, rows] F32 matrix (k a multiple of 32) to layout-0 Q8_0 blocks, row by row.
-  ;; Returns "" when k/rows are invalid or exceed s byte length (guarding against 4*k 61-bit wraparound).
+  ;; Quantize a [k, rows] F32 matrix (k multiple of 32) to Layout-0 Q8_0 bytes, or "" if dimensions are out of range.
   (def q8-0-quantize ((s str) (k i64) (rows i64)) -> str
     (if (or (fx<= k 0) (not (fx= (fxand k 31) 0)) (fx<= rows 0) (fx> rows (fx/ (fxshr (len s) 2) k)))
       ""
-      (q8-rows s k 0 rows nil)))
-
-  ;; Row loop of q8-0-quantize.
-  (def- q8-rows ((s str) (k i64) (r i64) (rows i64) (acc (list str))) -> str
-    (if (fx>= r rows)
-      (bytes-concat (reverse acc))
-      (q8-rows s k (fx+ r 1) rows (cons (q8-0-quantize-row s (fx* r (fx* 4 k)) (fx/ k 32)) acc)))))
+      (let ((tot (fx* rows (fxshr k 5))))
+        (strbuf-to-str (q8-blocks-sb s 0 tot (strbuf-new (fx* tot 34))))))))

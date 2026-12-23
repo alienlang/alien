@@ -580,10 +580,6 @@
 
   ;; ---- Binary ggml writers for deterministic synthetic round-trip testing ----
 
-  ;; Encode list of i32 dimensions as little-endian u32 bytes.
-  (def- enc-i32s ((xs (list i64)) (acc (list str))) -> str
-    (if (null xs) (bytes-concat (reverse acc)) (enc-i32s (cdr xs) (cons (ad/le32 (car xs)) acc))))
-
   ;; Encode length-prefixed vocab entries.
   (def- enc-vocab ((xs (list str)) (acc (list str))) -> str
     (if (null xs)
@@ -598,7 +594,7 @@
       (let* ((t0 (car ts)) (nm (ggmlwritetensor-name t0)) (ds (ggmlwritetensor-dims t0))
              (rec (bytes-concat (list (ad/le32 (len ds)) (ad/le32 (len nm))
                                       (ad/le32 (ggmlwritetensor-dtype t0))
-                                      (enc-i32s ds nil) nm (ggmlwritetensor-raw t0)))))
+                                      (ad/enc-u32s ds) nm (ggmlwritetensor-raw t0)))))
         (enc-ggml-tensors (cdr ts) (cons rec acc)))))
 
   ;; Serialize a complete whisper.cpp ggml binary file.
@@ -633,19 +629,17 @@
       (reverse acc)
       (enc-triples (cdr ins) (cdr outs) (cdr ks) (cons (car ks) (cons (car outs) (cons (car ins) acc))))))
 
-  ;; Serialize a Silero VAD ggml binary file exactly as convert-silero-vad-to-ggml.py lays it out: magic, header,
-  ;; then the tensor stream.
+  ;; Serialize a Silero VAD ggml binary file in convert-silero-vad-to-ggml.py layout (magic, header, tensor stream).
   (def ggml-write-vad ((hp GgmlVadHparams) (tensors (list GgmlWriteTensor))) -> str
     (let ((mt (ggmlvadhparams-model-type hp)))
       (bytes-concat
         (list (ad/le32 (ggml-magic)) (ad/le32 (len mt)) mt
-              (enc-i32s (append (ggmlvadhparams-version hp)
+              (ad/enc-u32s (append (ggmlvadhparams-version hp)
                                 (append (list (ggmlvadhparams-window hp) (ggmlvadhparams-context hp)
                                               (len (ggmlvadhparams-enc-in hp)))
                                         (append (enc-triples (ggmlvadhparams-enc-in hp) (ggmlvadhparams-enc-out hp)
                                                              (ggmlvadhparams-kernels hp) nil)
                                                 (list (ggmlvadhparams-lstm-in hp) (ggmlvadhparams-lstm-hid hp)
-                                                      (ggmlvadhparams-final-in hp) (ggmlvadhparams-final-out hp)))))
-                        nil)
+                                                      (ggmlvadhparams-final-in hp) (ggmlvadhparams-final-out hp))))))
               (enc-ggml-tensors tensors nil)))))
 )
