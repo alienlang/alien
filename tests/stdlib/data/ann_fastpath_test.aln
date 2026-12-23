@@ -1,0 +1,417 @@
+;;; tests/stdlib/data/ann_fastpath_test.aln -- Regression pins for exact AVX2 subspace/v.movemask/tiled-norm,
+;;; PQ16 split-(w0s,w123)/radial-shell/max-l/tiny-scale, and HNSW zero-alloc build/insert fast paths & guards.
+(import result :as res)
+(import ann :as ann)
+
+;; Deterministic 60-bit PRNG step.
+(def- rng-step ((s i64)) -> (pair i64 i64)
+  (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+    (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+;; Uniform f64 in (0, 1].
+(def- rng-unit ((s i64)) -> (pair i64 f64)
+  (let ((st (rng-step s)))
+    (cons (car st) (f64/ (f64+ (f64 (fxand (cdr st) 4503599627370495)) 1.0) 4503599627370496.0))))
+
+;; Irwin-Hall Gaussian sample.
+(def- rand-gauss ((s i64) (rem i64) (acc f64)) -> (pair i64 f64)
+  (if (fx<= rem 0) (cons s (f64* (f64- acc 3.0) 1.4142135623730951))
+    (let ((st (rng-unit s))) (rand-gauss (car st) (fx- rem 1) (f64+ acc (cdr st))))))
+
+;; Fills n * dim Gaussian f32 lanes in place.
+(def- fill-gauss! ((i i64) (tot i64) (s i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i tot) (cons s out)
+    (let ((g (rand-gauss s 6 0.0)))
+      (fill-gauss! (fx+ i 1) tot (car g) (f32-vec-set out i (cdr g))))))
+
+;; Fills n * dim clustered Gaussian f32 lanes around nc centers.
+(def- fill-clustered! ((cents f32-vec) (nc i64) (i i64) (n i64) (j i64) (dim i64)
+                       (sig f64) (s i64) (ci i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (cond
+    ((fx>= i n) (cons s out))
+    ((fx>= j dim)
+     (let ((st (rng-step s)))
+       (fill-clustered! cents nc (fx+ i 1) n 0 dim sig (car st) (fxmod (cdr st) nc) out)))
+    (t
+     (let* ((g (rand-gauss s 6 0.0))
+            (c (f32-vec-ref cents (fx+ (fx* ci dim) j)))
+            (v (f64+ c (f64* sig (cdr g)))))
+       (fill-clustered! cents nc i n (fx+ j 1) dim sig (car g) ci
+         (f32-vec-set out (fx+ (fx* i dim) j) v))))))
+
+;; Unwraps Ok or aborts with tag.
+(def- (must-ok a) ((tag str) (r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Asserts cond or aborts.
+(def- check! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ASSERT FAILED: " msg))))
+
+;; Exact bit-identity check on two AnnHit vectors.
+(def- hits-bit-eq? ((a (vec ann/AnnHit)) (b (vec ann/AnnHit)) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    (t (let ((ha (vec-ref a i)) (hb (vec-ref b i)))
+         (and (= (ann/annhit-id ha) (ann/annhit-id hb))
+              (= (f64->bits (ann/annhit-dist ha)) (f64->bits (ann/annhit-dist hb)))
+              (hits-bit-eq? a b (fx+ i 1)))))))
+
+;; Exact bit-identity check on two batch results.
+(def- batch-bit-eq? ((a (vec (vec ann/AnnHit))) (b (vec (vec ann/AnnHit))) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    (t (and (hits-bit-eq? (vec-ref a i) (vec-ref b i) 0) (batch-bit-eq? a b (fx+ i 1))))))
+
+;; Extracts one query row [off..off+dim) into a fresh f32-vec.
+(def- slice-f32 ((src f32-vec) (off i64) (j i64) (dim i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= j dim) out (slice-f32 src off (fx+ j 1) dim (f32-vec-set out j (f32-vec-ref src (fx+ off j))))))
+
+;; Naive exact f64 squared L2 distance.
+(def- naive-l2 ((q f32-vec) (qo i64) (data f32-vec) (do i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((df (f64- (f32-vec-ref q (fx+ qo j)) (f32-vec-ref data (fx+ do j)))))
+      (naive-l2 q qo data do (fx+ j 1) d (f64+ acc (f64* df df))))))
+
+;; True iff (da, ia) precedes (db, ib) in canonical (dist asc, id asc) order.
+(def- pair-lt? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
+  (or (f64< da db) (and (f64= da db) (fx< ia ib))))
+
+;; Sifts (d, id) up in an O(log k) canonical max-heap stored in flat !f64-vec h[0..2*k).
+(def- hmax-up! ((h !f64-vec) (j i64) (d f64) (id i64)) -> !f64-vec
+  (if (fx<= j 0) (f64-vec-set (f64-vec-set h 0 d) 1 (f64 id))
+    (let* ((p (fxshr (fx- j 1) 1)) (po (fxshl p 1)) (pd (f64-vec-ref h po))
+           (pi (f64->int (f64-vec-ref h (fx+ po 1)))) (jo (fxshl j 1)))
+      (if (pair-lt? pd pi d id)
+        (hmax-up! (f64-vec-set (f64-vec-set h jo pd) (fx+ jo 1) (f64 pi)) p d id)
+        (f64-vec-set (f64-vec-set h jo d) (fx+ jo 1) (f64 id))))))
+
+;; Sifts (d, id) down in an O(log k) canonical max-heap of size k stored in flat !f64-vec h[0..2*k).
+(def- hmax-down! ((h !f64-vec) (k i64) (j i64) (d f64) (id i64)) -> !f64-vec
+  (let ((l (fx+ (fxshl j 1) 1)) (jo (fxshl j 1)))
+    (if (fx>= l k) (f64-vec-set (f64-vec-set h jo d) (fx+ jo 1) (f64 id))
+      (let* ((r (fx+ l 1)) (lo (fxshl l 1)) (ld (f64-vec-ref h lo)) (li (f64->int (f64-vec-ref h (fx+ lo 1))))
+             (use-r (and (fx< r k) (pair-lt? ld li (f64-vec-ref h (fx+ lo 2)) (f64->int (f64-vec-ref h (fx+ lo 3))))))
+             (c (if use-r r l)) (cd (if use-r (f64-vec-ref h (fx+ lo 2)) ld))
+             (ci (if use-r (f64->int (f64-vec-ref h (fx+ lo 3))) li)))
+        (if (pair-lt? d id cd ci)
+          (hmax-down! (f64-vec-set (f64-vec-set h jo cd) (fx+ jo 1) (f64 ci)) k c d id)
+          (f64-vec-set (f64-vec-set h jo d) (fx+ jo 1) (f64 id)))))))
+
+;; O(N log k) independent exact f64 top-k oracle (strictly O(1) Wasm32 stack!).
+(def- naive-topk-loop! ((q f32-vec) (qo i64) (data f32-vec) (i i64) (n i64) (d i64)
+                        (k i64) (sz i64) (h !f64-vec)) -> !f64-vec
+  (if (fx>= i n) h
+    (let ((dist (naive-l2 q qo data (fx* i d) 0 d 0.0)))
+      (cond
+        ((fx< sz k) (naive-topk-loop! q qo data (fx+ i 1) n d k (fx+ sz 1) (hmax-up! h sz dist i)))
+        ((pair-lt? dist i (f64-vec-ref h 0) (f64->int (f64-vec-ref h 1)))
+         (naive-topk-loop! q qo data (fx+ i 1) n d k sz (hmax-down! h k 0 dist i)))
+        (t (naive-topk-loop! q qo data (fx+ i 1) n d k sz h))))))
+
+;; Heapsorts max-heap h[0..2*m) in place into ascending canonical (dist asc, id asc) order.
+(def- hmax-sort! ((h !f64-vec) (m i64)) -> f64-vec
+  (if (fx<= m 1) h
+    (let* ((last (fx- m 1)) (lo (fxshl last 1))
+           (td (f64-vec-ref h 0)) (ti (f64-vec-ref h 1))
+           (ld (f64-vec-ref h lo)) (li (f64->int (f64-vec-ref h (fx+ lo 1))))
+           ((h1 !f64-vec) (f64-vec-set (f64-vec-set h lo td) (fx+ lo 1) ti)))
+      (hmax-sort! (hmax-down! h1 last 0 ld li) last))))
+
+;; Verifies AnnHit vector hs[0..k) matches sorted O(N log k) oracle heap h[0..2*k) bit-for-bit.
+(def- match-oracle-bits? ((hs (vec ann/AnnHit)) (h f64-vec) (i i64) (k i64)) -> bool
+  (if (fx>= i k) t
+    (let ((x (vec-ref hs i)) (d (f64-vec-ref h (fxshl i 1))) (id (f64->int (f64-vec-ref h (fx+ (fxshl i 1) 1)))))
+      (and (= (ann/annhit-id x) id)
+           (= (f64->bits (ann/annhit-dist x)) (f64->bits d))
+           (match-oracle-bits? hs h (fx+ i 1) k)))))
+
+;; Runs O(N log k) independent exact f64 top-k oracle for query q[qo..qo+d).
+(def- naive-topk-sorted ((q f32-vec) (qo i64) (data f32-vec) (n i64) (d i64) (k i64)) -> f64-vec
+  (hmax-sort! (naive-topk-loop! q qo data 0 n d k 0 (f64-vec-make (fxshl k 1) 0.0)) k))
+
+;; Copies row src-row of data into rows [r..end) of data (creates tie blocks at arbitrary chunk offsets!).
+(def- copy-row-to-range! ((data !f32-vec) (src-row i64) (r i64) (end i64) (j i64) (d i64)) -> !f32-vec
+  (cond
+    ((fx>= r end) data)
+    ((fx>= j d) (copy-row-to-range! data src-row (fx+ r 1) end 0 d))
+    (t (copy-row-to-range! (f32-vec-set data (fx+ (fx* r d) j) (f32-vec-ref data (fx+ (fx* src-row d) j)))
+         src-row r end (fx+ j 1) d))))
+
+;; Scales every lane of f32-vec src[0..tot) by scale into dst.
+(def- scale-all! ((src f32-vec) (sc f64) (i i64) (tot i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i tot) dst (scale-all! src sc (fx+ i 1) tot (f32-vec-set dst i (f64* sc (f32-vec-ref src i))))))
+
+;; Scales every lane of f64-vec src[0..tot) by scale into dst.
+(def- scale-f64! ((src f64-vec) (sc f64) (i i64) (tot i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i tot) dst (scale-f64! src sc (fx+ i 1) tot (f64-vec-set dst i (f64* sc (f64-vec-ref src i))))))
+
+;; Copies row src-row of src into row dst-row of dst.
+(def- copy-row-between! ((src f32-vec) (sr i64) (dst !f32-vec) (dr i64) (j i64) (d i64)) -> !f32-vec
+  (if (fx>= j d) dst
+    (copy-row-between! src sr (f32-vec-set dst (fx+ (fx* dr d) j) (f32-vec-ref src (fx+ (fx* sr d) j))) dr (fx+ j 1) d)))
+
+;; Sets lane 32 of rows [r..end) in 128-dim f32-vec d to v.
+(def- set-lane32-128! ((d !f32-vec) (r i64) (end i64) (v f64)) -> !f32-vec
+  (if (fx>= r end) d (set-lane32-128! (f32-vec-set d (fx+ (fx* r 128) 32) v) (fx+ r 1) end v)))
+
+;; Verifies all nq queries of exact batch b match independent O(N log k) oracle bit-for-bit.
+(def- verify-exact-batch-oracle ((b (vec (vec ann/AnnHit))) (qs f32-vec) (data f32-vec) (n i64) (d i64) (k i64)
+                                  (q i64) (nq i64)) -> bool
+  (if (fx>= q nq) t
+    (and (match-oracle-bits? (vec-ref b q) (naive-topk-sorted qs (fx* q d) data n d k) 0 k)
+         (verify-exact-batch-oracle b qs data n d k (fx+ q 1) nq))))
+
+;; Verifies all nq queries of pq-search-batch match single-query pq-search bit-for-bit.
+(def- verify-pq-batch-eq ((pqi ann/PqIndex) (qs f32-vec) (dim i64) (b-adc (vec (vec ann/AnnHit)))
+                          (b-rr (vec (vec ann/AnnHit))) (i i64) (nq i64)) -> bool
+  (if (fx>= i nq) t
+    (let* ((qi (slice-f32 qs (fx* i dim) 0 dim (f32-vec-make dim 0.0)))
+           (sa (must-ok "pq-sa" (ann/pq-search pqi qi 10 0)))
+           (sr (must-ok "pq-sr" (ann/pq-search pqi qi 10 48))))
+      (and (hits-bit-eq? (vec-ref b-adc i) sa 0)
+           (hits-bit-eq? (vec-ref b-rr i) sr 0)
+           (verify-pq-batch-eq pqi qs dim b-adc b-rr (fx+ i 1) nq)))))
+
+;; Verifies all nq queries of codes-only pq-search-batch match single-query pq-search bit-for-bit.
+(def- verify-pq-adc-only ((pqi ann/PqIndex) (qs f32-vec) (dim i64) (b-adc (vec (vec ann/AnnHit)))
+                          (i i64) (nq i64)) -> bool
+  (if (fx>= i nq) t
+    (let* ((qi (slice-f32 qs (fx* i dim) 0 dim (f32-vec-make dim 0.0)))
+           (sa (must-ok "pq-sa-o" (ann/pq-search pqi qi 10 0))))
+      (and (hits-bit-eq? (vec-ref b-adc i) sa 0) (verify-pq-adc-only pqi qs dim b-adc (fx+ i 1) nq)))))
+
+;; 60-bit FNV-1a hash of an i32-vec (pins exact HNSW graph adjacency structure against hb-node qeb/du bugs!).
+(def- hash-i32-vec ((v i32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let ((x (fxand (i32-vec-ref v i) 4294967295)))
+      (hash-i32-vec v (fx+ i 1) n (fxand (fx* (fxxor h x) 1099511628211) 1152921504606846975)))))
+
+;; Pins dim%8!=0 tail-lane spikes (d=3, d=33, d=65) + genuinely finite 3e38 parity (0 flips vs origin/main!).
+(def- test-exact-overflow-and-tail-parity ((d2150 f32-vec) (qs36 f32-vec) (lim ann/AnnLimits)) -> bool
+  (let* (;; 1. Single finite 3e38 spike at row 2047 lane 0 on dim=64 with normal finite queries -> Err "ann: non-finite vector entry".
+         (d-sp38 (f32-vec-set (scale-all! d2150 1.0 0 (fx* 2048 64) (f32-vec-make (fx* 2048 64) 0.0)) (fx* 2047 64) 3.0e38))
+         (q32 (scale-all! qs36 1.0 0 (fx* 32 64) (f32-vec-make (fx* 32 64) 0.0)))
+         (esp38-l2 (ann/ann-exact-topk-batch d-sp38 64 q32 5 'l2 lim))
+         (_1 (check! (match esp38-l2 ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry"))) "dim=64 finite 3e38 spike L2 Err"))
+         ;; 2. Genuinely finite all-3e38 data & queries on dim=64 L2 -> Ok (dist=0.0); all-1e25 dot -> Err.
+         (d-all38 (f32-vec-make (fx* 2048 64) 3.0e38))
+         (q-all38 (f32-vec-make (fx* 32 64) 3.0e38))
+         (eall38-l2 (must-ok "all38-l2" (ann/ann-exact-topk-batch d-all38 64 q-all38 5 'l2 lim)))
+         (_2 (check! (f64= (ann/annhit-dist (vec-ref (vec-ref eall38-l2 0) 0)) 0.0) "dim=64 all-3e38 L2 Ok dist=0"))
+         (d-all25 (f32-vec-make (fx* 2048 64) 1.0e25))
+         (q-all25 (f32-vec-make (fx* 32 64) 1.0e25))
+         (edot25 (ann/ann-exact-topk-batch d-all25 64 q-all25 5 'dot lim))
+         (_3 (check! (match edot25 ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry"))) "dim=64 all-1e25 dot Err"))
+         ;; 3. dim%8!=0 small-dim d=3 all-1e25 and all-3e38 dot -> Ok (tail lanes computed in f64 via cold fallback!).
+         (ed3-25 (must-ok "d3-25" (ann/ann-exact-topk-batch (f32-vec-make (fx* 128 3) 1.0e25) 3 (f32-vec-make (fx* 8 3) 1.0e25) 5 'dot lim)))
+         (ed3-38 (must-ok "d3-38" (ann/ann-exact-topk-batch (f32-vec-make (fx* 128 3) 3.0e38) 3 (f32-vec-make (fx* 8 3) 3.0e38) 5 'dot lim)))
+         (_4 (check! (and (fx= (len ed3-25) 8) (fx= (len ed3-38) 8)) "d=3 all-1e25/3e38 dot Ok"))
+         ;; 4. dim%8!=0 d=33 n=300 tail-lane 1e25 spike (lane 32 of row 299) on L2 & dot -> Ok.
+         (d33 (f32-vec-set (f32-vec-make (fx* 300 33) 1.0) (fx- (fx* 300 33) 1) 1.0e25))
+         (q33 (f32-vec-make (fx* 8 33) 1.0))
+         (ed33-l2 (must-ok "d33-l2" (ann/ann-exact-topk-batch d33 33 q33 5 'l2 lim)))
+         (ed33-dt (must-ok "d33-dt" (ann/ann-exact-topk-batch d33 33 q33 5 'dot lim)))
+         (_5 (check! (and (f64= (ann/annhit-dist (vec-ref (vec-ref ed33-l2 0) 0)) 0.0)
+                          (= (ann/annhit-id (vec-ref (vec-ref ed33-dt 0) 0)) 299)) "d=33 tail-1e25 L2 & dot Ok"))
+         ;; 5. dim%8!=0 d=65 n=2048 nq=32 MGS tail-lane 1e25 & 3e38 spike (lane 64 of row 2047) on L2 -> Ok.
+         (p65 (fill-gauss! 0 (fx* 2048 65) 77111 (f32-vec-make (fx* 2048 65) 0.0)))
+         (q65 (fill-gauss! 0 (fx* 32 65) (car p65) (f32-vec-make (fx* 32 65) 0.0)))
+         (d65-25 (f32-vec-set (scale-all! (cdr p65) 1.0 0 (fx* 2048 65) (f32-vec-make (fx* 2048 65) 0.0)) (fx- (fx* 2048 65) 1) 1.0e25))
+         (d65-38 (f32-vec-set (scale-all! (cdr p65) 1.0 0 (fx* 2048 65) (f32-vec-make (fx* 2048 65) 0.0)) (fx- (fx* 2048 65) 1) 3.0e38))
+         (e65-25 (must-ok "d65-25" (ann/ann-exact-topk-batch d65-25 65 (cdr q65) 5 'l2 lim)))
+         (e65-38 (must-ok "d65-38" (ann/ann-exact-topk-batch d65-38 65 (cdr q65) 5 'l2 lim)))
+         (_6 (check! (and (fx= (len e65-25) 32) (fx= (len e65-38) 32)) "d=65 MGS tail-1e25/3e38 L2 Ok"))
+         ;; 6. Near-FLT_MAX fused-FMA overflow pairs (0x5e268890/0x5f7c9786 & 8425463114366976/1.8446741874686296e19) -> exact origin/main Err parity!
+         (dg (f32-vec-set (f32-vec-set (f32-vec-make (fx* 128 33) 0.0) 0 (f32-bits->f64 1579583632)) 16 (f32-bits->f64 1602000774)))
+         (qg (f32-vec-make 33 1.0))
+         (eg-dt (ann/ann-exact-topk-batch dg 33 qg 1 'dot lim))
+         (eg-l2 (ann/ann-exact-topk-batch dg 33 qg 1 'l2 lim))
+         (eg-cs (must-ok "near-cos" (ann/ann-exact-topk-batch dg 33 qg 1 'cosine lim)))
+         (do33 (f32-vec-set (f32-vec-set (f32-vec-make (fx* 128 33) 0.0) 0 8425463114366976.0) 16 1.8446741874686296e19))
+         (do64 (f32-vec-set (f32-vec-set (f32-vec-make (fx* 128 64) 0.0) 0 8425463114366976.0) 16 1.8446741874686296e19))
+         (eo33 (ann/ann-exact-topk-batch do33 33 qg 1 'dot lim))
+         (eo64 (ann/ann-exact-topk-batch do64 64 (f32-vec-make 64 1.0) 1 'l2 lim))
+         (_7 (check! (and (match eg-dt ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry")))
+                          (match eg-l2 ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry")))
+                          (fx= (len eg-cs) 1)
+                          (match eo33 ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry")))
+                          (match eo64 ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry"))))
+               "near-FLT_MAX FMA-overflow pairs exact Err/Ok parity")))
+    t))
+
+;; Pins exact MGS + AVX2 mask-le-128/tail + 16-row tiled norms + low-norm/A07/A08/A11/A15 + chunk-1 tie-retry copy-qp-row!.
+(def- test-exact-fastpaths () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         ;; 1. Non-multiple-of-128 corpus: n=2150 splits into 3 chunks of 717/717/716 (lim128=640 in each chunk!).
+         ;; Plant exact-copy queries at rows 640/1357/2074 (lim128) AND 639/1356/2073 (lim128-1) to pin tail boundary from both sides!
+         (c0 (fill-gauss! 0 (fx* 16 64) 42421 (f32-vec-make (fx* 16 64) 0.0)))
+         (p1 (fill-clustered! (cdr c0) 16 0 2150 0 64 0.65 (car c0) 0 (f32-vec-make (fx* 2150 64) 0.0)))
+         (q1 (fill-clustered! (cdr c0) 16 0 36 0 64 0.70 (car p1) 0 (f32-vec-make (fx* 36 64) 0.0)))
+         (d2150 (cdr p1))
+         (qs36 (copy-row-between! d2150 2073
+                 (copy-row-between! d2150 1356
+                   (copy-row-between! d2150 639
+                     (copy-row-between! d2150 2074
+                       (copy-row-between! d2150 1357
+                         (copy-row-between! d2150 640
+                           (scale-all! (cdr q1) 1.0 0 (fx* 36 64) (f32-vec-make (fx* 36 64) 0.0)) 1 0 64)
+                         2 0 64)
+                       3 0 64)
+                     4 0 64)
+                   5 0 64)
+                 6 0 64))
+         (b1 (must-ok "ex-2150-1c" (ann/ann-exact-topk-batch d2150 64 qs36 10 'l2 lim)))
+         (b8 (must-ok "ex-2150-8c" (ann/ann-exact-topk-batch-par d2150 64 qs36 10 'l2 lim 8)))
+         (_1 (check! (batch-bit-eq? b1 b8 0) "MGS n=2150 (717/717/716 chunks + tail lim128) 1c == 8c"))
+         (_2 (check! (and (= (ann/annhit-id (vec-ref (vec-ref b1 1) 0)) 640)
+                          (= (ann/annhit-id (vec-ref (vec-ref b1 2) 0)) 1357)
+                          (= (ann/annhit-id (vec-ref (vec-ref b1 3) 0)) 2074)
+                          (= (ann/annhit-id (vec-ref (vec-ref b1 4) 0)) 639)
+                          (= (ann/annhit-id (vec-ref (vec-ref b1 5) 0)) 1356)
+                          (= (ann/annhit-id (vec-ref (vec-ref b1 6) 0)) 2073)) "MGS tail boundary lim128 & lim128-1 exact hits"))
+         (_3 (check! (match-oracle-bits? (vec-ref b1 0) (naive-topk-sorted qs36 0 d2150 2150 64 10) 0 10) "MGS n=2150 q0 == oracle"))
+         (_4 (check! (match-oracle-bits? (vec-ref b1 35) (naive-topk-sorted qs36 (fx* 35 64) d2150 2150 64 10) 0 10) "MGS n=2150 q35 == oracle"))
+         ;; 2. Finite overflow & dim%8!=0 tail-spike parity (0 flips vs origin/main).
+         (_ov (test-exact-overflow-and-tail-parity d2150 qs36 lim))
+         ;; 3. Genuine NaN in last row of 2048-row corpus -> Err "ann: non-finite vector entry".
+         (d-nan (f32-vec-set (scale-all! d2150 1.0 0 (fx* 2048 64) (f32-vec-make (fx* 2048 64) 0.0)) (fx- (fx* 2048 64) 1) (f64/ 0.0 0.0)))
+         (q32 (scale-all! qs36 1.0 0 (fx* 32 64) (f32-vec-make (fx* 32 64) 0.0)))
+         (enan (ann/ann-exact-topk-batch d-nan 64 q32 5 'l2 lim))
+         (_5 (check! (match enan ((res/Ok _) nil) ((res/Err e) (equal e "ann: non-finite vector entry"))) "NaN in MGS path rejected"))
+         ;; 4. Low-norm (0.01) MGS corpus -> tightly pins add-col-sq-f32! (A08) & prep-qtile qpb stride (A11) across all 32 queries!
+         (d-lo (scale-all! d2150 0.01 0 (fx* 2048 64) (f32-vec-make (fx* 2048 64) 0.0)))
+         (q-lo (scale-all! qs36 0.01 0 (fx* 32 64) (f32-vec-make (fx* 32 64) 0.0)))
+         (elo (must-ok "ex-lo" (ann/ann-exact-topk-batch d-lo 64 q-lo 10 'l2 lim)))
+         (_6 (check! (verify-exact-batch-oracle elo q-lo d-lo 2048 64 10 0 32)
+               "MGS low-norm 0.01 all-32 == oracle (kills A08 & A11)"))
+         ;; 5. Massive ties strictly in chunk 1 (rows 1100..1139, k=10) -> forces tier-2 retry + copy-qp-row! (kills E4).
+         (d-tie (copy-row-to-range! (scale-all! d2150 1.0 0 (fx* 2048 64) (f32-vec-make (fx* 2048 64) 0.0)) 1100 1101 1140 0 64))
+         (q-tie (copy-row-between! d-tie 1100 (scale-all! qs36 1.0 0 (fx* 32 64) (f32-vec-make (fx* 32 64) 0.0)) 17 0 64))
+         (etie (must-ok "ex-tie" (ann/ann-exact-topk-batch d-tie 64 q-tie 10 'l2 lim)))
+         (h17 (vec-ref etie 17))
+         (_7 (check! (and (= (ann/annhit-id (vec-ref h17 0)) 1100)
+                          (= (ann/annhit-id (vec-ref h17 9)) 1109)
+                          (f64= (ann/annhit-dist (vec-ref h17 0)) 0.0)) "MGS chunk-1 k=10 tie-retry canonical 1100..1109 (kills E4)"))
+         ;; 6. Catastrophic f32 dot cancellation (n=128 > kcand=64) with heavy rows at 126/127 (not row 0 -> kills row-0 rmax sibling too!):
+         ;; row 127 true f64 dot=+2.0 (f32=0.0, misses beam); row 126 dot=+1.5 (dk=-1.5); rows 0..65 dot=+1.0 (kw=-1.0) -> needs true rmax!
+         (d-a07 (f32-vec-set
+                  (f32-vec-set
+                    (f32-vec-set
+                      (f32-vec-set
+                        (set-lane32-128! (f32-vec-make (fx* 128 128) 0.0) 0 66 1.0)
+                        (fx+ (fx* 126 128) 32) 1.5)
+                      (fx* 127 128) 10000.0)
+                    (fx+ (fx* 127 128) 32) 2.0)
+                  (fx+ (fx* 127 128) 64) 10000.0))
+         (q-a07 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 128 0.0) 0 10000.0) 32 1.0) 64 -10000.0))
+         (ea07 (must-ok "ex-a07" (ann/ann-exact-topk-batch d-a07 128 q-a07 1 'dot lim)))
+         (ha07 (vec-ref (vec-ref ea07 0) 0))
+         (_8 (check! (and (= (ann/annhit-id ha07) 127) (f64= (ann/annhit-dist ha07) -2.0))
+               "dot cancellation cert-passes? uses true rmax at rows 126/127 (kills A07 & row-0 sibling)")))
+    t))
+
+;; Writes a single split-subspace row: val-lo on dims [0..48), val-hi on dims [48..128).
+(def- set-split-row! ((dst !f32-vec) (row i64) (j i64) (val-lo f64) (val-hi f64)) -> !f32-vec
+  (if (fx>= j 128) dst
+    (set-split-row! (f32-vec-set dst (fx+ (fx* row 128) j) (if (fx< j 48) val-lo val-hi)) row (fx+ j 1) val-lo val-hi)))
+
+;; Writes a range of split-subspace rows [r..end).
+(def- set-split-range! ((dst !f32-vec) (r i64) (end i64) (val-lo f64) (val-hi f64)) -> !f32-vec
+  (if (fx>= r end) dst (set-split-range! (set-split-row! dst r 0 val-lo val-hi) (fx+ r 1) end val-lo val-hi)))
+
+;; Concatenates (a-lo + siga*a) and (b-lo/b-hi + sigb*b) into out[0..2*tot) (d=128 split at dim 48).
+(def- concat-shifted ((a f32-vec) (b f32-vec) (siga f64) (sigb f64) (a-lo f64) (b-lo f64) (b-hi f64)
+                      (i i64) (tot i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= i tot) out
+    (let ((lo? (fx< (fxand i 127) 48)))
+      (concat-shifted a b siga sigb a-lo b-lo b-hi (fx+ i 1) tot
+        (f32-vec-set (f32-vec-set out i (f64+ (if lo? a-lo 0.0) (f64* siga (f32-vec-ref a i))))
+          (fx+ tot i) (f64+ (if lo? b-lo b-hi) (f64* sigb (f32-vec-ref b i))))))))
+
+;; Writes off + sig*src[i] into dst[i].
+(def- shift-f32! ((src f32-vec) (sig f64) (off f64) (i i64) (tot i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i tot) dst (shift-f32! src sig off (fx+ i 1) tot (f32-vec-set dst i (f64+ off (f64* sig (f32-vec-ref src i)))))))
+
+;; Pins PQ16 split (w0s,w123), nb=8 borderline/outer-rim/upper-shell rhi (kills M1!), max-l fallback, and 1e-40 tiny-scale!
+(def- test-pq-fastpaths () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         (c1 (fill-gauss! 0 128 88811 (f32-vec-make 128 0.0)))
+         ;; Ball A (0..799) at (+1.0, 0.0); Ball B (800..1199) at (+2.0, +5.0) with outer-rim row 803 (+2.0, +0.75) (kills P7!);
+         ;; Ball C (1200..1599) at (+4.0, +5.0) with extreme outlier row 1205 (+4.0, +35.0), 10 rows 1210..1219 (+4.0, +11.0),
+         ;; and upper-shell target row 1590 (+4.0, +11.9) queried by q16 (+4.0, +11.5) -> rr in (0.9*rhi, rhi] (kills M1 rhi!).
+         (p-a (fill-gauss! 0 (fx* 800 128) (car c1) (f32-vec-make (fx* 800 128) 0.0)))
+         (p-b (fill-gauss! 0 (fx* 800 128) (car p-a) (f32-vec-make (fx* 800 128) 0.0)))
+         (d1600 (set-split-row!
+                  (set-split-range!
+                    (set-split-row!
+                      (set-split-range!
+                        (set-split-row!
+                          (concat-shifted (cdr p-a) (cdr p-b) 0.10 0.30 1.0 2.0 5.0 0 (fx* 800 128) (f32-vec-make (fx* 1600 128) 0.0))
+                          803 0 2.0 0.75)
+                        1200 1600 4.0 5.0)
+                      1205 0 4.0 35.0)
+                    1210 1220 4.0 11.0)
+                  1590 0 4.0 11.9))
+         (q-raw (fill-gauss! 0 (fx* 18 128) (car p-b) (f32-vec-make (fx* 18 128) 0.0)))
+         (q18 (set-split-row!
+                (set-split-row! (shift-f32! (cdr q-raw) 0.25 0.65 0 (fx* 18 128) (f32-vec-make (fx* 18 128) 0.0)) 16 0 4.0 11.5)
+                17 0 2.0 0.0))
+         (pq8 (must-ok "pq8-b" (ann/pq-build d1600 128 (ann/pq-config 16 256 2 42))))
+         (b8-adc (must-ok "pq8-adc" (ann/pq-search-batch pq8 q18 10 0)))
+         (b8-rr (must-ok "pq8-rr" (ann/pq-search-batch pq8 q18 10 48)))
+         (_1 (check! (verify-pq-batch-eq pq8 q18 128 b8-adc b8-rr 0 18) "PQ16 nb=8 split w0s/w123 + outer-rim + upper-shell rhi bit-exact"))
+         ;; Genuine max-l fallback: n=256, d=16, m=16, ksub=256 (clanes=n*d=4096 <= max-l=4096, but clut=1536*8=12288 > 4096 -> pq-batch-loop!)
+         (p256 (fill-gauss! 0 (fx* 256 16) 51515 (f32-vec-make (fx* 256 16) 0.0)))
+         (q16d (fill-gauss! 0 (fx* 18 16) (car p256) (f32-vec-make (fx* 18 16) 0.0)))
+         (pq-d16 (must-ok "pq-d16" (ann/pq-build (cdr p256) 16 (ann/pq-config 16 256 2 42))))
+         (b-norm (must-ok "pq-d16-n" (ann/pq-search-batch pq-d16 (cdr q16d) 10 0)))
+         (lim-4k (ann/ann-limits 1000 256 4096 64 128 2000000))
+         (pq-4k (must-ok "pq-4k" (ann/pq-from-codes 256 16 16 256 (ann/pqindex-centroids pq-d16) (ann/pqindex-codes pq-d16) lim-4k)))
+         (b-4k (must-ok "pq-4k-s" (ann/pq-search-batch pq-4k (cdr q16d) 10 0)))
+         (_2 (check! (batch-bit-eq? b-norm b-4k 0) "PQ16 max-l=4096 genuine pq-batch-loop fallback bit-exact"))
+         ;; Tiny-scale cs=1e-40 PQ16 check: exact f64 radii preserve pruning and bit-exact parity at 1e-40!
+         (c-tiny (scale-f64! (ann/pqindex-centroids pq8) 1.0e-40 0 (f64-vec-len (ann/pqindex-centroids pq8))
+                   (f64-vec-make (f64-vec-len (ann/pqindex-centroids pq8)) 0.0)))
+         (q-tiny (scale-all! q18 1.0e-40 0 (fx* 18 128) (f32-vec-make (fx* 18 128) 0.0)))
+         (pq-tiny (must-ok "pq-tiny" (ann/pq-from-codes 1600 128 16 256 c-tiny (ann/pqindex-codes pq8) lim)))
+         (b-tiny (must-ok "pq-tiny-s" (ann/pq-search-batch pq-tiny q-tiny 10 0)))
+         (_3 (check! (verify-pq-adc-only pq-tiny q-tiny 128 b-tiny 0 18) "PQ16 tiny-scale 1e-40 bit-exact")))
+    t))
+
+;; Pins HNSW zero-alloc reused qu/qeb across hnsw-build (heavy layer-0 M0 overflows) and hnsw-insert via exact graph hash!
+(def- test-hnsw-fastpaths () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         (p1 (fill-gauss! 0 (fx* 600 16) 91919 (f32-vec-make (fx* 600 16) 0.0)))
+         (q1 (fill-gauss! 0 (fx* 40 16) (car p1) (f32-vec-make (fx* 40 16) 0.0)))
+         (idx0 (must-ok "hb-ovf" (ann/hnsw-build (cdr p1) 16 (ann/hnsw-config 'l2 4 64 16 7))))
+         (g0 (ann/hnswindex-graph idx0))
+         (gh0 (hash-i32-vec g0 0 (i32-vec-len g0) 146959810393466560))
+         ;; Pin exact deterministic HNSW graph digest (kills any hb-node qeb/du corruption deterministically!).
+         (_g (check! (fx= gh0 319736541582172588) (cat "HNSW graph digest mismatch: " (str gh0))))
+         (tr0 (must-ok "hb-tr0" (ann/ann-exact-topk-batch (cdr p1) 16 (cdr q1) 10 'l2 lim)))
+         (b0 (must-ok "hs-b0" (ann/hnsw-search-batch idx0 (cdr q1) 10 16)))
+         (rec0 (must-ok "hs-rec0" (ann/ann-recall-at-k b0 tr0 10)))
+         (_0 (check! (not (f64< rec0 0.72)) (cat "HNSW overflow build recall@10 < 0.72: " (f64->str rec0))))
+         (vnew (slice-f32 (cdr q1) 0 0 16 (f32-vec-make 16 0.0)))
+         (idx1 (must-ok "hb-ins" (ann/hnsw-insert idx0 vnew)))
+         (h0 (must-ok "hs-0" (ann/hnsw-search idx1 vnew 5)))
+         (_1 (check! (and (= (ann/annhit-id (vec-ref h0 0)) 600) (f64< (ann/annhit-dist (vec-ref h0 0)) 1.0e-12)) "HNSW overflow build + insert exact self-match"))
+         (b1 (must-ok "hs-b1" (ann/hnsw-search-batch idx1 (cdr q1) 10 32)))
+         (b8 (must-ok "hs-b8" (ann/hnsw-search-batch-par idx1 (cdr q1) 10 32 4)))
+         (_2 (check! (batch-bit-eq? b1 b8 0) "HNSW overflow build 1c == 4c"))
+         (blob (must-ok "hs-enc" (ann/hnsw-encode idx1)))
+         (dec (must-ok "hs-dec" (ann/hnsw-decode blob lim)))
+         (bd (must-ok "hs-bd" (ann/hnsw-search-batch dec (cdr q1) 10 32)))
+         (_3 (check! (batch-bit-eq? b1 bd 0) "HNSW overflow build encode/decode bit-exact")))
+    t))
+
+;; Runs all fast-path, guard, fallback, overflow/tail-parity, tiny-scale, and HNSW graph-digest regression suites.
+(def main () -> str
+  (let* ((_1 (test-exact-fastpaths))
+         (_2 (test-pq-fastpaths))
+         (_3 (test-hnsw-fastpaths)))
+    "ANN_FASTPATH_OK ALL_TESTS_PASSED"))

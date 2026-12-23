@@ -3995,6 +3995,33 @@
       (rat run-caps-a64 "arrow_ipc_file" "tests/stdlib/formats/arrow_ipc_file_test.aln" "io,fs-ro,fs,exec,try") (rat run-arrow-oracle)))
     (sec "pdf" run-pdf)))
 
+;; Section ann: zero-caps strict compiles of {ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, fuzz, fastpaths, and dual-target opt-notes.
+(def- ann-section () (!io !fs !exec !dyn)
+  (sec "ann" '((r run-catalog-count) (rat run-pdf-compiles ("ann_hnsw" "ann_pq" "ann"))
+    (rat run-reject-check "ann_opaque_hnsw.aln" "ann_hnsw hides raw make-hnswindex constructor"
+      "(import ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n" "not exported")
+    (rat run-reject-check "ann_opaque_pq.aln" "ann_pq hides raw make-pqindex constructor"
+      "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-pqindex)) 0))\n" "not exported")
+    (rat run-reject-check "ann_opaque_ivfpq.aln" "ann_pq hides raw make-ivfpqindex constructor"
+      "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-ivfpqindex)) 0))\n" "not exported")
+    (ra run-modes "ann exact, HNSW, PQ, IVF-PQ, H3/M4 conditioning oracles" "tests/stdlib/data/ann_test.aln" strict "ANN_ORACLES_OK" all)
+    (rat oracle-parity "ann")
+    (ra run-modes "ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/stdlib/data/ann_edge_test.aln" strict
+      "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" all)
+    (ra run-modes "ann R74 f64-sound exact/PQ/IVF-PQ certificates, PQ centroid range, AHN1 slab and edges" "tests/stdlib/data/ann_r74_regress_test.aln"
+      strict "ANN_R74_OK checks=19 ALL_TESTS_PASSED" all)
+    (rat run-pure-a64-marker "ann_r74" "tests/stdlib/data/ann_r74_regress_test.aln" "ANN_R74_OK checks=19 ALL_TESTS_PASSED")
+    (ra run-modes "ann full-degree AHN1 decode within 4x of one-edge decode" "tests/stdlib/data/ann_dos_time.aln" ("--strict-types" "--caps" "io")
+      "ANN_DOS_OK" (o1 o2))
+    (ra run-modes "ann fastpath & guard pins (MGS AVX2/tiled-norm/overflow/NaN/tie, PQ16 split/shell/max-l, HNSW digest)"
+      "tests/stdlib/data/ann_fastpath_test.aln" strict "ANN_FASTPATH_OK ALL_TESTS_PASSED" all)
+    (ra run-opt-fallback-check "ann hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback" "tests/stdlib/data/ann_test.aln"
+      ("--target" "x86-64-linux" "--opt-notes" "--opt-notes-fn"
+       "ann/sq-tile-f32!,ann/mask-le-128,ann/add-col-sq-f32!,ann/init-axpy4-f32!,ann/axpy4-f32!,ann_hnsw/compute-all-norms,ann_hnsw/assign-levels,ann_hnsw/validate-query-batch,ann_hnsw/hb-node,ann_pq/best-ball-6,ann_pq/eval-cw-seq!,ann_pq/eval-cw-leaf!,ann_pq/fill-lut-zmm!,ann_pq/fill-query-balls!,ann_pq/finish-balls!,ann_pq/ff-update-mind!,ann_pq/fill-raw-norms!"))
+    (ra run-opt-fallback-check "ann hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback" "tests/stdlib/data/ann_test.aln"
+      ("--target" "aarch64-linux" "--opt-notes" "--opt-notes-fn"
+       "ann/sq-tile-f32!,ann/mask-le-128,ann/add-col-sq-f32!,ann/init-axpy4-f32!,ann/axpy4-f32!,ann_hnsw/compute-all-norms,ann_hnsw/assign-levels,ann_hnsw/validate-query-batch,ann_hnsw/hb-node,ann_pq/best-ball-6,ann_pq/eval-cw-seq!,ann_pq/eval-cw-leaf!,ann_pq/fill-lut-zmm!,ann_pq/fill-query-balls!,ann_pq/finish-balls!,ann_pq/ff-update-mind!,ann_pq/fill-raw-norms!")))))
+
 ;; Section rows, part 7 of 10, in `all` execution order (see section-table).
 (def- section-rows-7 () (!io !fs !exec !dyn)
   (list
@@ -4056,23 +4083,7 @@
       (rat run-reject-check "vtape_rej_double_adj.aln" "autodiff_vec rejects double use of affine VtapeAdj"
         "(import num.autodiff :as ad)\n(import num.autodiff_vec :as v)\n(def main () -> i64 (let* ((lim (ad/ad-limits)) ((m v/VtapeMeta) (v/ad-vtape-rec-input (v/ad-vtape-new-meta 8 64 lim) 1)) ((val v/VtapeVal) (v/ad-vtape-val-input (v/ad-vtape-new-val 64 lim) m 0 (f64-vec-make 1 1.0))) ((a0 v/VtapeAdj) (v/ad-vtape-new-adj 64 8 lim)) ((a1 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0)) ((a2 v/VtapeAdj) (v/ad-vtape-sweep a0 m val 0))) (if (and (v/ad-vtape-ok? m val a1) (v/ad-vtape-ok? m val a2)) 1 0)))\n"
         "aliased/double use")))
-    ;; Section ann: zero-caps strict compiles of {ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, and 60,000 hostile fuzz trials.
-    (sec "ann" '((r run-catalog-count) (rat run-pdf-compiles ("ann_hnsw" "ann_pq" "ann"))
-      (rat run-reject-check "ann_opaque_hnsw.aln" "ann_hnsw hides raw make-hnswindex constructor"
-        "(import ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n" "not exported")
-      (rat run-reject-check "ann_opaque_pq.aln" "ann_pq hides raw make-pqindex constructor"
-        "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-pqindex)) 0))\n" "not exported")
-      (rat run-reject-check "ann_opaque_ivfpq.aln" "ann_pq hides raw make-ivfpqindex constructor"
-        "(import ann_pq :as p)\n(def main () -> int (let ((_x p/make-ivfpqindex)) 0))\n" "not exported")
-      (ra run-modes "ann exact, HNSW, PQ, IVF-PQ, H3/M4 conditioning oracles" "tests/stdlib/data/ann_test.aln" strict "ANN_ORACLES_OK" all)
-      (rat oracle-parity "ann")
-      (ra run-modes "ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/stdlib/data/ann_edge_test.aln" strict
-        "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" all)
-      (ra run-modes "ann R74 f64-sound exact/PQ/IVF-PQ certificates, PQ centroid range, AHN1 slab and edges" "tests/stdlib/data/ann_r74_regress_test.aln"
-        strict "ANN_R74_OK checks=19 ALL_TESTS_PASSED" all)
-      (rat run-pure-a64-marker "ann_r74" "tests/stdlib/data/ann_r74_regress_test.aln" "ANN_R74_OK checks=19 ALL_TESTS_PASSED")
-      (ra run-modes "ann full-degree AHN1 decode within 4x of one-edge decode" "tests/stdlib/data/ann_dos_time.aln" ("--strict-types" "--caps" "io")
-        "ANN_DOS_OK" (o1 o2))))
+    (ann-section)
     ;; Checks the strict zero-capability stats and optim surfaces plus the independent numerical reference.
     (sec "stats" '((r run-catalog-count)
       (r run-marker-check "stats compiles with --caps none --strict-types -O2"
