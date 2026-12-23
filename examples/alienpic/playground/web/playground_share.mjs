@@ -44,7 +44,7 @@ async function transformStreamBounded(Ctor, bytes, maxOutBytes, throwOnCap) {
   return out;
 }
 
-/** Encode a validated workspace snapshot into a compact `#pg1=` or `#pg1z=` URL fragment. */
+/** Encode a validated workspace snapshot into a compact #pg1= / #pg1z= URL fragment. */
 export async function encodeShareHash(snapshot) {
   const vr = pgCoreCall("share_validate", { raw: { v: 1, ...snapshot } });
   if (!vr.ok) throw new Error(vr.error);
@@ -56,7 +56,7 @@ export async function encodeShareHash(snapshot) {
   return fh.hash;
 }
 
-/** Decode and strictly validate a `#pg1=` or `#pg1z=` URL fragment; returns null if absent. */
+/** Decode and strictly validate a #pg1= / #pg1z= URL fragment; returns null if absent. */
 export async function decodeShareHash(hashStr) {
   if (typeof hashStr !== "string") return null;
   const ph = pgCoreCall("share_parse_hash", { hash: hashStr });
