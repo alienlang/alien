@@ -291,10 +291,6 @@
   (def- zero-pvec-f ((n i64) (acc (pvec f64))) -> (pvec f64)
     (if (fx<= n 0) acc (zero-pvec-f (fx- n 1) (pvec-push acc 0.0))))
 
-  ;; True when every element of a list of f64 is finite.
-  (def- all-finite-list ((xs (list f64))) -> bool
-    (cond ((null xs) t) ((finite32-p (car xs)) (all-finite-list (cdr xs))) (t nil)))
-
   ;; True when every element of a pvec of f64 is finite.
   (def- all-finite-pvec ((v (pvec f64)) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((finite32-p (pvec-ref v i)) (all-finite-pvec v (fx+ i 1) n)) (t nil)))
@@ -326,7 +322,7 @@
 
   ;; Elementwise binary32 ReLU with non-finite check (AMPK_OP_RELU).
   (def ref-relu ((xs (list f64))) -> (pair i64 (list f64))
-    (if (not (all-finite-list xs))
+    (if (not (rn/all-finite-p xs))
       (cons (rn/err-nonfinite) nil)
       (cons (rn/err-ok) (relu-loop xs nil))))
 
@@ -336,7 +332,7 @@
 
   ;; Elementwise binary32 sigmoid with non-finite check (AMPK_OP_SIGMOID).
   (def ref-sigmoid ((xs (list f64))) -> (pair i64 (list f64))
-    (if (not (all-finite-list xs))
+    (if (not (rn/all-finite-p xs))
       (cons (rn/err-nonfinite) nil)
       (cons (rn/err-ok) (sigmoid-loop xs nil))))
 
@@ -588,7 +584,7 @@
 
   ;; Check every row of a 2D f64 matrix is finite.
   (def- all-finite-mat ((mat (list (list f64)))) -> bool
-    (cond ((null mat) t) ((all-finite-list (car mat)) (all-finite-mat (cdr mat))) (t nil)))
+    (cond ((null mat) t) ((rn/all-finite-p (car mat)) (all-finite-mat (cdr mat))) (t nil)))
 
   ;; True iff every row of a 2D f64 matrix has exact length want.
   (def- all-rows-len-p ((mat (list (list f64))) (want i64)) -> bool
@@ -650,8 +646,7 @@
           (cons (rn/err-nonfinite) nil)
           (conv-frames-loop xv w bias kw stride (fx+ t-idx 1) out-len (cons (cdr fr) acc))))))
 
-  ;; Bit-exact 1D convolution over index e = k * c_in + c with 8-partial dot and optional bias; pad 1 adds
-  ;; one zero frame on each side (AMPK_OPF_CONV_PAD1, whisper.cpp ggml_conv_1d_ph), pad 0 is a valid conv.
+  ;; Bit-exact 1D convolution with 8-partial dot and optional bias (pad 1 = one zero frame/side, pad 0 = valid).
   (def ref-conv1d ((x (list (list f64))) (w (list (list f64))) (bias (? (list f64)))
                    (c-in i64) (c-out i64) (k-w i64) (stride i64) (pad i64)) -> (pair i64 (list (list f64)))
     (let* ((in-len (len x)) (pl (fx+ in-len (fx* 2 pad))))
@@ -662,7 +657,7 @@
              (not (all-rows-len-p x c-in)) (not (all-rows-len-p w (fx* k-w c-in))))
          (cons (rn/err-arg) nil))
         ((or (not (all-finite-mat x)) (not (all-finite-mat w))
-             (and (not (null bias)) (not (all-finite-list bias))))
+             (and (not (null bias)) (not (rn/all-finite-p bias))))
          (cons (rn/err-nonfinite) nil))
         (t (let* ((zr (zero-row c-in nil))
                   (xp (if (fx= pad 1) (append (cons zr x) (list zr)) x))
@@ -710,8 +705,8 @@
            (and (not (null bias)) (not (fx= (len bias) (fx* 4 hid))))
            (not (all-rows-len-p w (fx+ (len x) hid))))
        (cons (rn/err-arg) (cons nil nil)))
-      ((or (not (all-finite-list x)) (not (all-finite-list h-prev)) (not (all-finite-list c-prev))
-           (not (all-finite-mat w)) (and (not (null bias)) (not (all-finite-list bias))))
+      ((or (not (rn/all-finite-p x)) (not (rn/all-finite-p h-prev)) (not (rn/all-finite-p c-prev))
+           (not (all-finite-mat w)) (and (not (null bias)) (not (rn/all-finite-p bias))))
        (cons (rn/err-nonfinite) (cons nil nil)))
       (t (let ((u (append x h-prev))
                (cv (list->pvec-f c-prev (pvec-empty)))
@@ -866,11 +861,10 @@
         (t (full-attn-rows (mat->pvec q (pvec-empty)) (mat->pvec k (pvec-empty)) (mat->pvec v (pvec-empty))
                            0 nq tsrc heads (fx/ heads kvh) hd sc nil)))))
 
-  ;; Convert one F32 KV head row of length hd into F16 bytes (2*hd) or Q8_0 bytes (34*hd/32).
-  ;; Mirrors store_kv_row in ext/ml_mobile/ampk_ops_text.c bit for bit.
+  ;; Convert one F32 KV head row into F16 (2*hd) or Q8_0 (34*hd/32) bytes, mirroring C store_kv_row bit-exact.
   (def- encode-kv-row ((xs (list f64)) (kv-fmt i64)) -> (pair i64 (list i64))
     (cond
-      ((not (all-finite-list xs)) (cons (rn/err-nonfinite) nil))
+      ((not (rn/all-finite-p xs)) (cons (rn/err-nonfinite) nil))
       ((fx= kv-fmt 1) (encode-kv-f16 xs nil))
       (t
        (let ((qr (rn/quant-a8-32 xs)))
@@ -1234,8 +1228,7 @@
           (if (f64> ts-lp (cdr mtxt)) (mask-range ev3 0 fts) ev3))
         ev3)))
 
-  ;; Bit-exact Whisper LOGIT_RULES producing LOGIT_MASK bitset of ceil(vocab / 8) bytes (Sections 7.2, 9.2);
-  ;; non-speech suppression is unsupported in v1, so a meta with suppress-nst set fails AMPK_ERR_FORMAT (2).
+  ;; Bit-exact Whisper LOGIT_RULES producing ceil(vocab/8)-byte LOGIT_MASK (suppress-nst fails AMPK_ERR_FORMAT).
   (def ref-logit-rules ((logits (list f64)) (history (list i64)) (wm WhisperMeta)) -> (pair i64 (list i64))
     (let* ((vocab (whispermeta-vocab wm))
            (eot (whispermeta-eot wm))
@@ -1246,7 +1239,7 @@
         ((or (fx< vocab 1) (fx< eot 0) (fx>= eot vocab) (fx< fts 0) (fx> fts vocab)
              (fx> (fx+ eot 1) fts) (not (fx= (len logits) vocab)))
          (cons (rn/err-arg) nil))
-        ((not (all-finite-list logits)) (cons (rn/err-nonfinite) nil))
+        ((not (rn/all-finite-p logits)) (cons (rn/err-nonfinite) nil))
         (t (let ((gs (ref-whisper-grammar-check history wm)))
              (if (or (not (grammarstate-ok gs))
                      (not (grammarstate-header-complete gs))

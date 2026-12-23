@@ -24,21 +24,19 @@
   (export XxhState xxh-init xxh-update xxh-final pack-gguf-file pack-gguf-file-ex
           fd-range-read pack-safetensors-vision-file)
 
-  ;; Re-exported streaming XXH64 & bounded positional I/O helpers from `ml_mobile.pack_io_common`.
+  ;; Re-exported streaming XXH64 state type from ml_mobile.pack_io_common.
   (type XxhState io/XxhState)
+  ;; Initialize streaming XXH64 state (re-exported from pack_io_common).
   (def xxh-init () -> XxhState (io/xxh-init))
+  ;; Update streaming XXH64 state with chunk (re-exported from pack_io_common).
   (def xxh-update ((st XxhState) (chunk str)) -> XxhState (io/xxh-update st chunk))
+  ;; Finalize streaming XXH64 state into an 8-byte little-endian digest.
   (def xxh-final ((st XxhState)) -> str (io/xxh-final st))
-  (def- pread-exact ((fd i64) (off i64) (need i64)) -> (pair bool str) !fs-ro (io/pread-exact fd off need))
-  (def- pwrite-exact ((fd i64) (off i64) (data str)) -> i64 !fs (io/pwrite-exact fd off data))
-  (def- pwrite-zeros-xxh ((fd i64) (off i64) (n i64) (st XxhState)) -> (pair bool XxhState) !fs
-    (io/pwrite-zeros-xxh fd off n st))
 
-  ;; Incrementally read & parse GGUF header from `fd` starting at 64 KiB, growing ONLY on "need-more-bytes"
-  ;; up to 64 MiB (never loading weight payloads into the header buffer).
+  ;; Incrementally read & parse GGUF header from fd starting at 64 KiB, growing up to 64 MiB on need-more-bytes.
   (def- read-gguf-header-fd ((fd i64) (fsize i64) (want i64)) -> (pair bool (pair str (? gs/GgufHeader))) !fs-ro
     (let* ((n (if (fx> want fsize) fsize want))
-           (rr (pread-exact fd 0 n)))
+           (rr (io/pread-exact fd 0 n)))
       (if (not (car rr))
         (cons nil (cons (cdr rr) nil))
         (let ((pr (gs/gguf-parse-header (cdr rr))))
@@ -51,8 +49,7 @@
 
   ;; ---- Bounded-tile tensor streaming (handles > 64 MiB tensors like 147 MiB Llama 3.2 1B embeddings!) ----
 
-  ;; Stream one Layout-0 source segment `(src-off, rem)` in <= 16 MiB chunks (8 MiB when widening BF16/F16 -> F32).
-  ;; Returns (ok . (err . (written-out-bytes . next-xxh))).
+  ;; Stream one Layout-0 segment in <= 16 MiB chunks (8 MiB when widening F16/BF16), returning (ok . (err . (n . xxh))).
   (def- stream-l0-seg ((in-fd i64) (out-fd i64) (src-off i64) (rem i64) (dst-off i64)
                        (sdt i64) (ddt i64) (written i64) (st XxhState))
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
@@ -61,7 +58,7 @@
       (let* ((widening (and (fx= ddt 0) (or (fx= sdt 30) (fx= sdt 1))))
              (cap (if widening 8388608 16777216))
              (step (if (fx> rem cap) cap rem))
-             (rr (pread-exact in-fd src-off step)))
+             (rr (io/pread-exact in-fd src-off step)))
         (if (not (car rr))
           (cons nil (cons (cdr rr) (cons written st)))
           (let ((wr (cond
@@ -71,7 +68,7 @@
             (if (not (car wr))
               (cons nil (cons (cdr wr) (cons written st)))
               (let ((chunk (cdr wr)))
-                (if (not (fx= (pwrite-exact out-fd dst-off chunk) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off chunk) 0))
                   (cons nil (cons "fd-pwrite failed streaming Layout-0 chunk" (cons written st)))
                   (stream-l0-seg in-fd out-fd (fx+ src-off step) (fx- rem step) (fx+ dst-off (len chunk))
                                  sdt ddt (fx+ written (len chunk)) (xxh-update st chunk))))))))))
@@ -81,16 +78,16 @@
     (let ((b0 (fx* r0 row-bytes)) (need (fx* rc row-bytes)) (l1 (pp/fetchtask-len1 t0)))
       (cond
         ((not (fx= (pp/fetchtask-kind t0) 1))
-         (pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) need))
+         (io/pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) need))
         ((fx<= (fx+ b0 need) l1)
-         (pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) need))
+         (io/pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) need))
         ((fx>= b0 l1)
-         (pread-exact in-fd (fx+ (pp/fetchtask-off2 t0) (fx- b0 l1)) need))
+         (io/pread-exact in-fd (fx+ (pp/fetchtask-off2 t0) (fx- b0 l1)) need))
         (t (let* ((n1 (fx- l1 b0)) (n2 (fx- need n1))
-                  (p1 (pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) n1)))
+                  (p1 (io/pread-exact in-fd (fx+ (pp/fetchtask-off1 t0) b0) n1)))
              (if (not (car p1))
                p1
-               (let ((p2 (pread-exact in-fd (pp/fetchtask-off2 t0) n2)))
+               (let ((p2 (io/pread-exact in-fd (pp/fetchtask-off2 t0) n2)))
                  (if (car p2) (cons t (cat (cdr p1) (cdr p2))) p2))))))))
 
   ;; Repack one tile of `rc` rows for Layout 1 (R=4), Layout 2 (R=8), or Layout 3 (split Q4_K/Q6_K).
@@ -105,9 +102,7 @@
       ((and (fx= lay 3) (fx= ddt 14)) (cons t (rl/pack-layout3-q6-k raw rc nb)))
       (t (cons nil (cons "unsupported (layout, dtype) in tiled repacker" "")))))
 
-  ;; Stream one repacked pass (`want-scale=nil` for quant array, `t` for scale/header array) in <= 8 MiB row tiles
-  ;; (R=4 multiple for Layout 1, R=8 multiple for Layout 2, any row count for Layout 3).
-  ;; Returns (ok . (err . (written-bytes . next-xxh))).
+  ;; Stream one repacked pass (quant or scale array) in <= 8 MiB row tiles, returning (ok . (err . (n . xxh))).
   (def- stream-repack-pass ((in-fd i64) (out-fd i64) (t0 pp/FetchTask) (r i64) (rows i64) (tile-rows i64)
                             (nb i64) (row-bytes i64) (dst-off i64) (want-scale bool) (written i64) (st XxhState))
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
@@ -122,21 +117,37 @@
             (if (not (car rep))
               (cons nil (cons (car (cdr rep)) (cons written st)))
               (let ((piece (if want-scale (cdr (cdr rep)) (car (cdr rep)))))
-                (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off piece) 0))
                   (cons nil (cons "fd-pwrite failed streaming repacked tile" (cons written st)))
                   (stream-repack-pass in-fd out-fd t0 (fx+ r rc) rows tile-rows nb row-bytes
                                       (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
                                       (xxh-update st piece))))))))))
 
-  ;; Stream one FetchTask (synthetic RoPE, chunked Layout-0, fast <=16 MiB repack, or tiled >16 MiB repack).
-  ;; Enforces exact qlen/slen and monotonic non-overlapping offsets.
+  ;; Write quant bytes qb at woff+qo, optional zero pad + scale bytes sb at woff+so, advancing XXH64.
+  (def- write-quant-scale ((out-fd i64) (woff i64) (qo i64) (ql i64) (so i64) (sl i64)
+                           (qb str) (sb str) (cur i64) (st0 XxhState) (label str) (spfx str) (mismatch-msg str))
+    -> (pair bool (pair str (pair i64 XxhState))) !fs
+    (cond
+      ((or (not (fx= (len qb) ql)) (not (fx= (len sb) sl))) (cons nil (cons mismatch-msg (cons cur st0))))
+      ((not (fx= (io/pwrite-exact out-fd (fx+ woff qo) qb) 0))
+       (cons nil (cons (cat "fd-pwrite failed on " (cat label " quant")) (cons cur st0))))
+      ((fx= sl 0) (cons t (cons "" (cons (fx+ qo ql) (io/xxh-update st0 qb)))))
+      (t (let* ((st1 (io/xxh-update st0 qb)) (c1 (fx+ qo ql))
+                (z2 (io/pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+           (cond
+             ((not (car z2)) (cons nil (cons (cat spfx "scale pad write failed or negative gap") (cons c1 st1))))
+             ((not (fx= (io/pwrite-exact out-fd (fx+ woff so) sb) 0))
+              (cons nil (cons (cat "fd-pwrite failed on " (cat label " scale")) (cons c1 (cdr z2)))))
+             (t (cons t (cons "" (cons (fx+ so sl) (io/xxh-update (cdr z2) sb))))))))))
+
+  ;; Stream one FetchTask (RoPE, chunked Layout-0, fast or tiled repack), enforcing exact lengths and offsets.
   (def- stream-one-task ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (t0 pp/FetchTask)
                          (rcos str) (rsin str) (st XxhState))
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
     (let* ((k (pp/fetchtask-kind t0))
            (qo (pp/fetchtask-qoff t0)) (ql (pp/fetchtask-qlen t0))
            (so (pp/fetchtask-soff t0)) (sl (pp/fetchtask-slen t0))
-           (z1 (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
+           (z1 (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
       (if (not (car z1))
         (cons nil (cons "quant pad write failed or negative gap" (cons cur st)))
         (let ((st0 (cdr z1)))
@@ -146,7 +157,7 @@
                (cond
                  ((or (not (fx= (len raw) ql)) (not (fx= sl 0)))
                   (cons nil (cons "RoPE tensor length mismatch" (cons cur st0))))
-                 ((not (fx= (pwrite-exact out-fd (fx+ woff qo) raw) 0))
+                 ((not (fx= (io/pwrite-exact out-fd (fx+ woff qo) raw) 0))
                   (cons nil (cons "fd-pwrite failed on RoPE tensor" (cons cur st0))))
                  (t (cons t (cons "" (cons (fx+ qo ql) (xxh-update st0 raw))))))))
             ((fx= (pp/fetchtask-layout t0) 0)
@@ -168,28 +179,20 @@
                      (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r2))))))))))))
             ((fx<= (fx+ (pp/fetchtask-len1 t0) (pp/fetchtask-len2 t0)) 16777216)
              ;; Fast single-pass repack (Layout 1/2/3) when raw tensor fits in <= 16 MiB.
-             (let ((r1 (pread-exact in-fd (pp/fetchtask-off1 t0) (pp/fetchtask-len1 t0))))
+             (let ((r1 (io/pread-exact in-fd (pp/fetchtask-off1 t0) (pp/fetchtask-len1 t0))))
                (if (not (car r1))
                  (cons nil (cons (cdr r1) (cons cur st0)))
-                 (let ((r2 (if (fx= k 1) (pread-exact in-fd (pp/fetchtask-off2 t0) (pp/fetchtask-len2 t0)) (cons t ""))))
+                 (let ((r2 (if (fx= k 1)
+                             (io/pread-exact in-fd (pp/fetchtask-off2 t0) (pp/fetchtask-len2 t0))
+                             (cons t ""))))
                    (if (not (car r2))
                      (cons nil (cons (cdr r2) (cons cur st0)))
                      (let ((rep (pp/repack-task-bytes t0 (cdr r1) (cdr r2))))
                        (if (not (car rep))
                          (cons nil (cons (car (cdr rep)) (cons cur st0)))
-                         (let ((qb (car (cdr rep))) (sb (cdr (cdr rep))))
-                           (cond
-                             ((or (not (fx= (len qb) ql)) (not (fx= (len sb) sl)))
-                              (cons nil (cons (cat "repack byte count mismatch on " (pp/fetchtask-name t0)) (cons cur st0))))
-                             ((not (fx= (pwrite-exact out-fd (fx+ woff qo) qb) 0))
-                              (cons nil (cons "fd-pwrite failed on repacked quant" (cons cur st0))))
-                             (t (let* ((st1 (xxh-update st0 qb)) (c1 (fx+ qo ql))
-                                       (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
-                                  (cond
-                                    ((not (car z2)) (cons nil (cons "scale pad write failed or negative gap" (cons c1 st1))))
-                                    ((not (fx= (pwrite-exact out-fd (fx+ woff so) sb) 0))
-                                     (cons nil (cons "fd-pwrite failed on repacked scale" (cons c1 (cdr z2)))))
-                                    (t (cons t (cons "" (cons (fx+ so sl) (xxh-update (cdr z2) sb)))))))))))))))))
+                         (write-quant-scale out-fd woff qo ql so sl (car (cdr rep)) (cdr (cdr rep)) cur st0
+                                            "repacked" ""
+                                            (cat "repack byte count mismatch on " (pp/fetchtask-name t0))))))))))
             (t
              ;; Row-tiled two-pass streaming for Layout 1 (R=4), Layout 2 (R=8), and Layout 3 (Q4_K/Q6_K) > 16 MiB
              ;; (peak string strictly <= 8 MiB!).
@@ -211,7 +214,7 @@
                       (cons nil (cons (cat "tiled repack quant count mismatch on " (pp/fetchtask-name t0))
                                       (cons cur (cdr (cdr (cdr qp)))))))
                      (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
-                               (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                               (z2 (io/pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
                           (if (not (car z2))
                             (cons nil (cons "tiled scale pad write failed or negative gap" (cons c1 st1)))
                             (let ((sp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff so) t 0 (cdr z2))))
@@ -227,7 +230,7 @@
                              (ts (list pp/FetchTask)) (rcos str) (rsin str) (st XxhState))
     -> (pair bool (pair str XxhState)) (!fs !fs-ro)
     (if (null ts)
-      (let ((zr (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
+      (let ((zr (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
         (if (car zr) (cons t (cons "" (cdr zr))) (cons nil (cons "fd-pwrite failed on trailing pad" st))))
       (let ((r (stream-one-task in-fd out-fd woff cur (car ts) rcos rsin st)))
         (if (not (car r))
@@ -235,33 +238,14 @@
           (stream-weights-loop in-fd out-fd woff (car (cdr (cdr r))) wsize (cdr ts)
                                rcos rsin (cdr (cdr (cdr r))))))))
 
-  ;; Delegated atomic temp-file, stat & lexical path helpers from `ml_mobile.pack_io_common`.
-  (def- open-sibling-tmp ((out-path str) (k i64)) -> (pair i64 str) !fs (io/open-sibling-tmp out-path k))
-  (def- regular-stat-p ((st (? (list i64)))) -> bool (io/regular-stat-p st))
-  (def- dir-stat-p ((st (? (list i64)))) -> bool (io/dir-stat-p st))
-  (def- same-canon-path-p ((a str) (b str)) -> bool !fs-ro (io/same-canon-path-p a b))
-
-  ;; Stream-pack an on-disk GGUF file (Llama 3.2, Qwen2.5, Qwen3, SmolLM2) to AMPK v1 with explicit
-  ;; `weight-mode` (0=Layout 0, 1=Layout 1 Q4_0/Q8_0 + Layout 3 K-quant, 2=Layout 2 Q4_0/Q8_0 + Layout 3 K-quant).
+  ;; Stream-pack an on-disk GGUF file (Llama 3.2/Qwen2.5/Qwen3/SmolLM2) to AMPK v1 with explicit weight-mode 0/1/2.
   (def pack-gguf-file-ex ((in-path str) (out-path str) (weight-mode i64) (kv-fmt i64)
                           (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
-    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
-      (cond
-        ((equal out-path "")
-         (cons nil "output AMPK path is empty"))
-        ((not (regular-stat-p in-lst))
-         (cons nil (cat "input GGUF is not a regular file: " in-path)))
-        ((dir-stat-p out-lst)
-         (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
-         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
-        ((same-canon-path-p in-path out-path)
-         (cons nil "input and output paths refer to the same file"))
-        (t (let ((in-fd (fd-open in-path 64 0)))
-             (if (fx< in-fd 0)
-               (cons nil (cat "failed to open input GGUF: " in-path))
-               (let ((res (pack-gguf-from-fd in-fd out-path weight-mode kv-fmt p-cap max-threads t-max-cap)))
-                 (progn (fd-close in-fd) res))))))))
+    (let ((op (io/open-pack-input in-path out-path "GGUF" "")))
+      (if (fx< (car op) 0)
+        (cons nil (cdr op))
+        (let ((res (pack-gguf-from-fd (car op) out-path weight-mode kv-fmt p-cap max-threads t-max-cap)))
+          (progn (fd-close (car op)) res)))))
 
   ;; Backward-compatible Wave 1 wrapper (`use-l1 = t` -> weight-mode 1, `nil` -> 0).
   (def pack-gguf-file ((in-path str) (out-path str) (use-l1 bool) (kv-fmt i64)
@@ -290,7 +274,7 @@
                      (cons nil (cdr sv))
                      (let* ((rf-off (pp/llamajob-rope-freqs-off job))
                             (rf-len (pp/llamajob-rope-freqs-len job))
-                            (rf-r (if (fx>= rf-off 0) (pread-exact in-fd rf-off rf-len) (cons t ""))))
+                            (rf-r (if (fx>= rf-off 0) (io/pread-exact in-fd rf-off rf-len) (cons t ""))))
                        (if (not (car rf-r))
                          (cons nil (cdr rf-r))
                          (let* ((sr (pp/llama-prepare-stream job (if (fx>= rf-off 0) (cdr rf-r) nil)))
@@ -299,39 +283,21 @@
                              (cons nil (car (cdr sr)))
                              (write-stream-ampk in-fd out-path sl)))))))))))))))
 
-  ;; Abort temp file cleanly: close `out-fd` and unlink `tmp-path`.
-  (def- abort-tmp ((out-fd i64) (tmp str) (msg str)) -> (pair bool str) !fs
-    (io/abort-tmp out-fd tmp msg))
-
-  ;; Write validated StreamLayout + bounded-tile streamed tensors to sibling temp file, verify exact
-  ;; file size + patch XXH64 at offset 56, close, and atomically rename to `out-path`.
+  ;; Write validated StreamLayout + streamed tensors to sibling temp file, patch XXH64, verify size, and rename.
   (def- write-stream-ampk ((in-fd i64) (out-path str) (sl pp/StreamLayout)) -> (pair bool str) (!fs !fs-ro)
-    (let* ((op (open-sibling-tmp out-path 0))
-           (out-fd (car op)) (tmp (cdr op)))
+    (let* ((op (io/open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
       (if (fx< out-fd 0)
         (cons nil (cat "failed to create sibling temp file for: " out-path))
-        (let* ((pref (pp/streamlayout-prefix sl))
-               (w0 (pwrite-exact out-fd 0 pref)))
-          (if (not (fx= w0 0))
-            (abort-tmp out-fd tmp "fd-pwrite failed on AMPK prefix")
+        (let ((pref (pp/streamlayout-prefix sl)))
+          (if (not (fx= (io/pwrite-exact out-fd 0 pref) 0))
+            (io/abort-tmp out-fd tmp "fd-pwrite failed on AMPK prefix")
             (let* ((st0 (xxh-update (xxh-init) pref))
                    (wr (stream-weights-loop in-fd out-fd (pp/streamlayout-weights-off sl) 0
                                             (pp/streamlayout-weights-size sl) (pp/streamlayout-tasks sl)
                                             (pp/streamlayout-rope-cos sl) (pp/streamlayout-rope-sin sl) st0)))
               (if (not (car wr))
-                (abort-tmp out-fd tmp (car (cdr wr)))
-                (let* ((dig (xxh-final (cdr (cdr wr))))
-                       (wp (pwrite-exact out-fd 56 dig))
-                       (fsz (fd-size out-fd)))
-                  (cond
-                    ((not (fx= wp 0)) (abort-tmp out-fd tmp "fd-pwrite failed patching XXH64"))
-                    ((not (fx= fsz (pp/streamlayout-file-size sl)))
-                     (abort-tmp out-fd tmp "output AMPK file size mismatch before publish"))
-                    ((not (fx= (fd-close out-fd) 0))
-                     (progn (sys-unlink tmp) (cons nil "fd-close failed on output AMPK")))
-                    ((not (sys-rename tmp out-path))
-                     (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing AMPK")))
-                    (t (cons t "")))))))))))
+                (io/abort-tmp out-fd tmp (car (cdr wr)))
+                (io/finish-stream-ampk out-fd tmp out-path (cdr (cdr wr)) (pp/streamlayout-file-size sl) ""))))))))
 
   ;; ---- Streaming file-backed `.safetensors` vision packing ----
 
@@ -347,14 +313,14 @@
       (cons t (cons "" (cons written st)))
       (let* ((cap (if (fx= (st/st-dtype-size sdt) 2) 4194304 8388608))
              (step (if (fx> rem cap) cap rem))
-             (rr (pread-exact in-fd src-off step)))
+             (rr (io/pread-exact in-fd src-off step)))
         (if (not (car rr))
           (cons nil (cons (cdr rr) (cons written st)))
           (let ((dec (pv/vision-decode-f32 name sdt (cdr rr))))
             (if (not (car dec))
               (cons nil (cons (car (cdr dec)) (cons written st)))
               (let ((chunk (cdr (cdr dec))))
-                (if (not (fx= (pwrite-exact out-fd dst-off chunk) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off chunk) 0))
                   (cons nil (cons "fd-pwrite failed streaming vision F32 chunk" (cons written st)))
                   (stream-vis-f32-seg in-fd out-fd name sdt (fx+ src-off step) (fx- rem step)
                                       (fx+ dst-off (len chunk)) (fx+ written (len chunk)) (xxh-update st chunk))))))))))
@@ -367,7 +333,7 @@
       (cons t (cons "" (cons written st)))
       (let* ((rem (fx- rows r))
              (rc (if (fx> rem tile-rows) tile-rows rem))
-             (rr (pread-exact in-fd (fx+ (pv/vistask-src-off t0) (fx* r src-row-b)) (fx* rc src-row-b))))
+             (rr (io/pread-exact in-fd (fx+ (pv/vistask-src-off t0) (fx* r src-row-b)) (fx* rc src-row-b))))
         (if (not (car rr))
           (cons nil (cons (cdr rr) (cons written st)))
           (let ((cv (pv/vision-convert-proj (pv/vistask-name t0) (pv/vistask-src-dtype t0) (cdr rr) k rc
@@ -375,7 +341,7 @@
             (if (not (car cv))
               (cons nil (cons (car (cdr cv)) (cons written st)))
               (let ((piece (if want-scale (cdr (cdr (cdr cv))) (car (cdr (cdr cv))))))
-                (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off piece) 0))
                   (cons nil (cons "fd-pwrite failed streaming vision projection tile" (cons written st)))
                   (stream-vis-proj-pass in-fd out-fd t0 (fx+ r rc) rows tile-rows k src-row-b
                                         (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
@@ -398,26 +364,15 @@
               (cons nil (cons (cat "vision F32 byte count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
              (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r))))))))))
         ((fx<= (fx* rows (fx* k 4)) 16777216)
-         (let ((rr (pread-exact in-fd (pv/vistask-src-off t0) (pv/vistask-src-nbytes t0))))
+         (let ((rr (io/pread-exact in-fd (pv/vistask-src-off t0) (pv/vistask-src-nbytes t0))))
            (if (not (car rr))
              (cons nil (cons (cdr rr) (cons qo st0)))
              (let ((cv (pv/vision-convert-proj (pv/vistask-name t0) (pv/vistask-src-dtype t0) (cdr rr) k rows ddt lay)))
                (if (not (car cv))
                  (cons nil (cons (car (cdr cv)) (cons qo st0)))
-                 (let ((qb (car (cdr (cdr cv)))) (sb (cdr (cdr (cdr cv)))))
-                   (cond
-                     ((or (not (fx= (len qb) ql)) (not (fx= (len sb) sl)))
-                      (cons nil (cons (cat "vision projection byte count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
-                     ((not (fx= (pwrite-exact out-fd (fx+ woff qo) qb) 0))
-                      (cons nil (cons "fd-pwrite failed on vision projection quant" (cons qo st0))))
-                     ((fx= sl 0) (cons t (cons "" (cons (fx+ qo ql) (xxh-update st0 qb)))))
-                     (t (let* ((st1 (xxh-update st0 qb)) (c1 (fx+ qo ql))
-                               (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
-                          (cond
-                            ((not (car z2)) (cons nil (cons "vision scale pad write failed or negative gap" (cons c1 st1))))
-                            ((not (fx= (pwrite-exact out-fd (fx+ woff so) sb) 0))
-                             (cons nil (cons "fd-pwrite failed on vision projection scale" (cons c1 (cdr z2)))))
-                            (t (cons t (cons "" (cons (fx+ so sl) (xxh-update (cdr z2) sb)))))))))))))))
+                 (write-quant-scale out-fd woff qo ql so sl (car (cdr (cdr cv))) (cdr (cdr (cdr cv))) qo st0
+                                    "vision projection" "vision "
+                                    (cat "vision projection byte count mismatch on " (pv/vistask-name t0))))))))
         (t
          (let* ((rf (cond ((fx= lay 1) 4) ((fx= lay 2) 8) (t 1)))
                 (src-row-b (fx* k (st/st-dtype-size (pv/vistask-src-dtype t0)))))
@@ -433,7 +388,7 @@
                   (cons nil (cons (cat "tiled vision quant count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
                  ((fx= sl 0) (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr qp)))))))
                  (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
-                           (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                           (z2 (io/pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
                       (if (not (car z2))
                         (cons nil (cons "tiled vision scale pad write failed or negative gap" (cons c1 st1)))
                         (let ((sp (stream-vis-proj-pass in-fd out-fd t0 0 rows tile-rows k src-row-b (fx+ woff so) t 0 (cdr z2))))
@@ -449,9 +404,9 @@
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
     (if (fx>= r e)
       (cons t (cons "" (cons written st)))
-      (let* ((rem (fx- e r))
-             (rc (if (fx> rem tile-rows) tile-rows rem))
-             (rr (pread-exact in-fd (fx+ (pv/visstreamlayout-inproj-w-off sl) (fx* r src-row-b)) (fx* rc src-row-b))))
+      (let* ((rem (fx- e r)) (rc (if (fx> rem tile-rows) tile-rows rem))
+             (r-off (fx+ (pv/visstreamlayout-inproj-w-off sl) (fx* r src-row-b)))
+             (rr (io/pread-exact in-fd r-off (fx* rc src-row-b))))
         (if (not (car rr))
           (cons nil (cons (cdr rr) (cons written st)))
           (let ((dw (pv/vision-decode-f32 "vision_model.head.attention.in_proj_weight"
@@ -462,7 +417,7 @@
                 (if (not (car qt))
                   (cons nil (cons (car (cdr qt)) (cons written st)))
                   (let ((chunk (cdr (cdr qt))))
-                    (if (not (fx= (pwrite-exact out-fd dst-off chunk) 0))
+                    (if (not (fx= (io/pwrite-exact out-fd dst-off chunk) 0))
                       (cons nil (cons "fd-pwrite failed on SigLIP probe query" (cons written st)))
                       (stream-vis-probe-loop in-fd out-fd sl pr-f32 bq-f32 e (fx+ r rc) tile-rows src-row-b
                                              (fx+ dst-off (len chunk)) (fx+ written (len chunk))
@@ -473,8 +428,8 @@
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
     (let* ((e (pv/viscfg-emb (pv/visstreamlayout-cfg sl)))
            (bdt (pv/visstreamlayout-inproj-b-dtype sl))
-           (rp (pread-exact in-fd (pv/visstreamlayout-probe-off sl) (pv/visstreamlayout-probe-nbytes sl)))
-           (rb (pread-exact in-fd (pv/visstreamlayout-inproj-b-off sl) (fx* e (st/st-dtype-size bdt)))))
+           (rp (io/pread-exact in-fd (pv/visstreamlayout-probe-off sl) (pv/visstreamlayout-probe-nbytes sl)))
+           (rb (io/pread-exact in-fd (pv/visstreamlayout-inproj-b-off sl) (fx* e (st/st-dtype-size bdt)))))
       (cond
         ((not (car rp)) (cons nil (cons (cdr rp) (cons 0 st0))))
         ((not (car rb)) (cons nil (cons (cdr rb) (cons 0 st0))))
@@ -501,7 +456,7 @@
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
     (let* ((woff (pv/visstreamlayout-weights-off sl))
            (k (pv/vistask-kind t0)) (qo (pv/vistask-qoff t0)) (ql (pv/vistask-qlen t0))
-           (z1 (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
+           (z1 (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
       (if (not (car z1))
         (cons nil (cons "vision tensor pad write failed or negative gap" (cons cur st)))
         (let ((st0 (cdr z1)))
@@ -526,39 +481,27 @@
     -> (pair bool (pair str XxhState)) (!fs !fs-ro)
     (if (null ts)
       (let* ((woff (pv/visstreamlayout-weights-off sl)) (wsize (pv/visstreamlayout-weights-size sl))
-             (zr (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
+             (zr (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
         (if (car zr) (cons t (cons "" (cdr zr))) (cons nil (cons "fd-pwrite failed on vision trailing pad" st))))
       (let ((r (stream-vis-one-task in-fd out-fd sl cur (car ts) st)))
         (if (not (car r))
           (cons nil (cons (car (cdr r)) (cdr (cdr (cdr r)))))
           (stream-vis-weights-loop in-fd out-fd sl (car (cdr (cdr r))) (cdr ts) (cdr (cdr (cdr r))))))))
 
-  ;; Write validated vision prefix + streamed weight tensors to an exclusive sibling temp file, patch XXH64 at
-  ;; offset 56, verify exact file size, close, and atomically rename to `out-path`.
+  ;; Write validated vision prefix + streamed weights to sibling temp file, patch XXH64, verify size, and rename.
   (def- write-stream-vision-ampk ((in-fd i64) (out-path str) (sl pv/VisStreamLayout)) -> (pair bool str) (!fs !fs-ro)
-    (let* ((op (open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
+    (let* ((op (io/open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
       (if (fx< out-fd 0)
         (cons nil (cat "failed to create sibling temp file for: " out-path))
-        (let* ((pref (pv/visstreamlayout-prefix sl))
-               (w0 (pwrite-exact out-fd 0 pref)))
-          (if (not (fx= w0 0))
-            (abort-tmp out-fd tmp "fd-pwrite failed on vision AMPK prefix")
+        (let ((pref (pv/visstreamlayout-prefix sl)))
+          (if (not (fx= (io/pwrite-exact out-fd 0 pref) 0))
+            (io/abort-tmp out-fd tmp "fd-pwrite failed on vision AMPK prefix")
             (let* ((st0 (xxh-update (xxh-init) pref))
                    (wr (stream-vis-weights-loop in-fd out-fd sl 0 (pv/visstreamlayout-tasks sl) st0)))
               (if (not (car wr))
-                (abort-tmp out-fd tmp (car (cdr wr)))
-                (let* ((dig (xxh-final (cdr (cdr wr))))
-                       (wp (pwrite-exact out-fd 56 dig))
-                       (fsz (fd-size out-fd)))
-                  (cond
-                    ((not (fx= wp 0)) (abort-tmp out-fd tmp "fd-pwrite failed patching vision XXH64"))
-                    ((not (fx= fsz (pv/visstreamlayout-file-size sl)))
-                     (abort-tmp out-fd tmp "output vision AMPK file size mismatch before publish"))
-                    ((not (fx= (fd-close out-fd) 0))
-                     (progn (sys-unlink tmp) (cons nil "fd-close failed on output vision AMPK")))
-                    ((not (sys-rename tmp out-path))
-                     (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing vision AMPK")))
-                    (t (cons t "")))))))))))
+                (io/abort-tmp out-fd tmp (car (cdr wr)))
+                (io/finish-stream-ampk out-fd tmp out-path (cdr (cdr wr))
+                                       (pv/visstreamlayout-file-size sl) "vision "))))))))
 
   ;; Inner streaming vision driver with open `in-fd`.
   (def- pack-vision-from-fd ((arch i64) (in-fd i64) (out-path str) (heads i64) (wfmt i64) (layout i64) (max-threads i64))
@@ -576,27 +519,12 @@
                 (cons nil (car (cdr pr)))
                 (write-stream-vision-ampk in-fd out-path sl))))))))
 
-  ;; Stream-pack an on-disk SigLIP (arch 7) or CLIP (arch 8) `.safetensors` file directly to `out-path` as a
-  ;; validated AMPK v1 package via bounded `fd-pread`/`fd-pwrite`, streaming XXH64 and atomic sibling `sys-rename`.
-  ;; Never materializes the full input or output into a single Alien string (supports 812 MiB inputs and > 64 MiB
-  ;; outputs such as real SigLIP/CLIP towers). Returns `(t . "")` on success or `(nil . message)` on failure.
+  ;; Stream-pack an on-disk SigLIP/CLIP safetensors file to out-path via bounded pread/pwrite, XXH64, and rename.
   (def pack-safetensors-vision-file ((arch i64) (in-path str) (out-path str) (heads i64)
                                      (wfmt i64) (layout i64) (max-threads i64))
     -> (pair bool str) (!fs !fs-ro)
-    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
-      (cond
-        ((equal out-path "")
-         (cons nil "output AMPK path is empty"))
-        ((not (regular-stat-p in-lst))
-         (cons nil (cat "input safetensors is not a regular file: " in-path)))
-        ((dir-stat-p out-lst)
-         (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
-         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
-        ((same-canon-path-p in-path out-path)
-         (cons nil "input and output paths refer to the same file"))
-        (t (let ((in-fd (fd-open in-path 64 0)))
-             (if (fx< in-fd 0)
-               (cons nil (cat "failed to open input safetensors: " in-path))
-               (let ((res (pack-vision-from-fd arch in-fd out-path heads wfmt layout max-threads)))
-                 (progn (fd-close in-fd) res)))))))))
+    (let ((op (io/open-pack-input in-path out-path "safetensors" "")))
+      (if (fx< (car op) 0)
+        (cons nil (cdr op))
+        (let ((res (pack-vision-from-fd arch (car op) out-path heads wfmt layout max-threads)))
+          (progn (fd-close (car op)) res))))))
