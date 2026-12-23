@@ -2556,8 +2556,7 @@
                (has-t1 (and (pairp tup1) (xa-air-l-has-nonnil-p tup1)))
                (tup (if o2-loop (xa-air-kd-merge-b0-seed fn0 tup1) tup1)))
           (if (and (pairp tup) (or has-t1 (xa-air-kd-has-tight-seed-p tup)))
-            (let ((f1 (xa-air-opt-kd-fn-seeded fn0 tup)))
-              (if (and (not o2-loop) (eq f1 fn0)) fn0 (xa-air-opt-kd-stamp-fix-fn f1 tup)))
+            (xa-air-kd-finish-spec fn0 (xa-air-opt-kd-fn-seeded fn0 tup) tup tup1 has-t1 o2-loop)
             fn0)))))))
 
 ;; Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
