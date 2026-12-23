@@ -1466,21 +1466,6 @@
 (def- xa-air-ipa-ub-pow2m (c (m i64) p) -> i64
   (cond ((fx> m 32) -1) ((= c p) m) ((> p c) -1) (t (xa-air-ipa-ub-pow2m c (fx+ m 1) (* p 2)))))
 
-;; Extended lattice meet for `(j K sh [ge0])`: supports `sh = 100 + M` low-`M`-bit field bounds meeting non-negative `sh = 0`.
-(def xa-air-ipa-ub-meet-ex (a b)
-  (cond
-    ((null a) b) ((null b) a)
-    ((or (eq a 'bot) (eq b 'bot)) 'bot)
-    ((not (and (pairp a) (pairp b) (fx= (nth 0 a) (nth 0 b)))) 'bot)
-    (t (let* ((j (nth 0 a)) (k (if (fx< (nth 1 a) (nth 1 b)) (nth 1 a) (nth 1 b)))
-              (sa (nth 2 a)) (sb (nth 2 b))
-              (ga (and (pairp (cdr (cddr a))) (nth 3 a))) (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
-         (cond
-           ((fx= sa sb) (list j k sa (and (fx< sa 100) ga gb)))
-           ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb nil))
-           ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa nil))
-           (t 'bot))))))
-
 ;; Record `(cons 'nn d0)`, `(cons 'nm d0)` (`<= 2^33 - 1`), `'cm30`, and `(cons 'sh d0)` (`M in [8, 32]`) in `sub-m`.
 (def xa-air-ipa-ub-scan-sub-ex (one d0 op as (al i64) vt vm1 sm0)
   (cond
@@ -1629,7 +1614,7 @@
       (t nil))))
 
 ;; Helper inserting `(cons tag k) -> v` for every name `k` in `ks` (structured non-string key, collision-free).
-(def- xa-air-dsb-put-tag-all (ks tag v m)
+(def xa-air-dsb-put-tag-all (ks tag v m)
   (if (null ks) m (xa-air-dsb-put-tag-all (cdr ks) tag v (put m (cons tag (car ks)) v))))
 
 ;; Seed `(cons 'ubm x)` (unboxed) and `(cons 'ubmt x)` (tagged) low-`M`-bit field bounds from `ipa-ub` `sh = 100 + M` into `span-m`.
@@ -1651,9 +1636,9 @@
           (let* ((x (car pr)) (c (cdr pr)) (eu (get span-m (cons 'ubm x))) (et (get span-m (cons 'ubmt x))))
             (cond
               ((and (pairp eu) (xa-air-s3-fixnum-p (nth 2 eu)) (fx= (fxand c (nth 2 eu)) c))
-               (put (put (put span-m (cat "ub|" d0) (cons (nth 0 eu) (nth 1 eu))) (cat d0 "@ge0") t) (cat "f57u|" d0) t))
+               (put (put (put span-m (cons 'ub d0) (cons (nth 0 eu) (nth 1 eu))) (cons 'ge0 d0) t) (cons 'f57u d0) t))
               ((and (pairp et) (xa-air-s3-fixnum-p (nth 2 et)) (fx= (fxand c (nth 2 et)) c))
-               (put (put (put span-m (cat "ubt|" d0) (cons (nth 0 et) (nth 1 et))) (cat d0 "@ge0") t) (cat "f57|" d0) t))
+               (put (put (put span-m (cons 'ubt d0) (cons (nth 0 et) (nth 1 et))) (cons 'ge0 d0) t) (cons 'f57 d0) t))
               (t span-m))))))))
 
 ;; True when `op` is a pure 2-operand `i64` ALU instruction safe to hoist within its basic block.
@@ -2177,7 +2162,7 @@
          (xa-air-dsb-idx-ge0-p v def-m len-m fit-m span-m))))
 (def xa-air-dsb-i64-ge0-p (v def-m len-m fit-m span-m) -> bool
   (cond
-    ((has span-m (cat v "@ge0")) t)
+    ((has span-m (cons 'ge0 v)) t)
     ((xa-air-dsb-nz-idx-ge0-p v def-m len-m fit-m span-m) t)
     (t (let ((dv (get def-m v)))
          (cond
@@ -2227,7 +2212,7 @@
                                  (eq (xa-air-v-op-tag (nth 1 da)) 'var) (equal (nth 2 da) '(imm-i 3)))
                           (put sb0 (list 'shl (xa-air-v-op-arg1 (nth 1 da)) b) t) sb0))
                    (ua (xa-air-dsb-ub-get a def-m len-m span-m))
-                   (sp1 (if (pairp ua) (xa-air-dsb-put-ub hi (car ua) (cdr ua) (put span-m (cat hi "@ge0") t)) span-m)))
+                   (sp1 (if (pairp ua) (xa-air-dsb-put-ub hi (car ua) (cdr ua) (put span-m (cons 'ge0 hi) t)) span-m)))
               (cons sp1 sb1))))))))
 
 ;; Pre-Wave-8 legacy var/var subtraction witness (`b > 0` only, no `ub|hi` propagation, used under `-Os`).
