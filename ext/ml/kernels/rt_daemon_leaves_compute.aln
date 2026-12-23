@@ -1,0 +1,1016 @@
+;;; ext/ml/kernels/rt_daemon_leaves_compute.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_rt.c:
+;;;   Compute-verb classifier (55 verbs), unified compute-op argument/ref/CSV parser & validator,
+;;;   batch/standalone handle ref parser, kernel arg header parser, CUDA GEMM/BMM validator, and CUDA fill planner.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
+(def xa-w7c-layout-src ()
+  '(
+    ;; Header of W7CompReq (448 bytes total):
+    ;;   +0..80   fixed header (10 x i64)
+    ;;   +80..128 ref_tok[6] (i64; -1 = omitted optional ref)
+    ;;   +128..176 ref_h[6]  (u64; resolved handle or 0)
+    ;;   +176..256 iargs[10] (i64)
+    ;;   +256..320 shape[8]  (i64)
+    ;;   +320..384 in_st[8]  (i64)
+    ;;   +384..448 out_st[8] (i64)
+    ;; flags: bit0=allow_mmap, bit1=need_cuda, bit2=cpu_only, bit3=zero_init, bit4=is_w, bit5=bad_args_err.
+    ;; err_code: 0=ok, 1=ERR_PARSE, 2=BAD_ARGS, 3=ERR_INVALID_ARG, 4=ERR_NO_CUDA.
+    ;; err_sub: 0=pre-ref, 1=post-ref (check handle liveness before reporting scalar parse error).
+    (struct-layout W7CompReq
+      (op       i64)
+      (dtype    i64)
+      (n_refs   i64)
+      (flags    i64)
+      (str_tok  i64)
+      (f_tok0   i64)
+      (f_tok1   i64)
+      (f_tok2   i64)
+      (err_code i64)
+      (err_sub  i64))
+
+    ;; Output of w7rt_parse_kernel_arg_hdr (32 bytes).
+    ;; kind: 0='s' (scalar), 1='r' (ro slice), 2='w' (mut slice).
+    (struct-layout W7KernArgHdr
+      (kind    i64)
+      (dtype   i64)
+      (val_off i64)
+      (val_len i64))))
+
+;; Shared internal (def-) token span, integer, CSV, dtype, and ref parsing helpers.
+(def xa-w7c-util-src ()
+  '(
+    ;; Returns 1 iff slice has negative length or non-empty NULL base pointer.
+    (def- w7c_bad_sl ((s (slice u8))) -> i64
+      (if (or (< (len s) 0) (and (> (len s) 0) (slice-null? s))) (return 1))
+      (return 0))
+
+    ;; Returns 1 iff flat[off..off+n) fits inside flat.
+    (def- w7c_span_ok ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< off 0) (< n 0) (> (+ off n) (len flat))) (return 0))
+      (return 1))
+
+    ;; Extracts token idx's offset (shr 32) from meta[idx*8]; caller guarantees idx in bounds.
+    (def- w7c_toff ((meta (slice u8)) (idx i64)) -> i64
+      (return (shr (load-u64 meta (shl idx 3)) 32)))
+
+    ;; Extracts token idx's length (low 32 bits) from meta[idx*8]; caller guarantees idx in bounds.
+    (def- w7c_tlen ((meta (slice u8)) (idx i64)) -> i64
+      (return (bit-and (load-u64 meta (shl idx 3)) 4294967295)))
+
+    ;; Parses strict unsigned 64-bit decimal in flat[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
+    (def- w7c_parse_u64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0)
+              (< out_off 0) (> (+ out_off 8) (len out)))
+        (return 0))
+      (let ((i i64 0) (v i64 0))
+        (while (< i n)
+          (let ((d i64 (- (at flat (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161)
+                    (and (= v 1844674407370955161) (> d 5)))
+              (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out out_off v)
+        (return 1)))
+
+    ;; Parses strict signed 64-bit decimal in flat[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
+    (def- w7c_parse_i64 ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0)
+              (< out_off 0) (> (+ out_off 8) (len out)))
+        (return 0))
+      (let* ((neg i64 (if (= (at flat off) 45) 1 0))
+             (ok i64 (call-leaf w7c_parse_u64 flat (+ off neg) (- n neg) out out_off)))
+        (if (= ok 0) (return 0))
+        (let* ((v i64 (load-u64 out out_off))
+               (lim i64 (+ 9223372036854775807 neg)))
+          (if (u> v lim) (return 0))
+          (if (= neg 1)
+            (put-u64! out out_off (if (u> v 9223372036854775807) (shl 1 63) (- 0 v))))
+          (return 1))))
+
+    ;; Parses canonical RtDtype string ("f32".."u8") in flat[off..off+n); returns 0..9 or -1.
+    (def- w7c_parse_dtype ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (if (= (call-leaf w7c_span_ok flat off n) 0) (return -1))
+      (if (= n 2)
+        (if (and (= (at flat off) 117) (= (at flat (+ off 1)) 56)) (return 9) (return -1)))
+      (if (= n 3)
+        (let ((c0 i64 (at flat off)) (c1 i64 (at flat (+ off 1))) (c2 i64 (at flat (+ off 2))))
+          (if (and (= c0 102) (= c1 51) (= c2 50)) (return 0))
+          (if (and (= c0 102) (= c1 54) (= c2 52)) (return 1))
+          (if (and (= c0 105) (= c1 51) (= c2 50)) (return 2))
+          (if (and (= c0 117) (= c1 51) (= c2 50)) (return 3))
+          (if (and (= c0 105) (= c1 54) (= c2 52)) (return 4))
+          (if (and (= c0 117) (= c1 54) (= c2 52)) (return 5))
+          (if (and (= c0 102) (= c1 49) (= c2 54)) (return 7))
+          (return -1)))
+      (if (= n 4)
+        (let ((w i64 (load-u32 flat off)))
+          (if (= w 1819242338) (return 6))
+          (if (= w 909207138) (return 8))))
+      (return -1))
+
+    ;; Parses QUANT_MATMUL mode string in flat[off..off+n): w8a16=0, w8a8/w8a8_static=1, w8a8_dyn/w8a8_dynamic=2, else -1.
+    (def- w7c_parse_qm_mode ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (< n 4) (> n 12)) (return -1))
+      (if (or (!= (at flat off) 119) (!= (at flat (+ off 1)) 56) (!= (at flat (+ off 2)) 97)) (return -1))
+      (if (= n 5)
+        (if (and (= (at flat (+ off 3)) 49) (= (at flat (+ off 4)) 54)) (return 0) (return -1)))
+      (if (!= (at flat (+ off 3)) 56) (return -1))
+      (if (= n 4) (return 1))
+      (if (!= (at flat (+ off 4)) 95) (return -1))
+      (if (and (= n 11) (= (load-u32 flat (+ off 5)) 1952543859)
+               (= (at flat (+ off 9)) 105) (= (at flat (+ off 10)) 99))
+        (return 1))
+      (if (and (>= n 8) (= (at flat (+ off 5)) 100) (= (at flat (+ off 6)) 121) (= (at flat (+ off 7)) 110))
+        (progn
+          (if (= n 8) (return 2))
+          (if (and (= n 12) (= (load-u32 flat (+ off 8)) 1667853665)) (return 2))))
+      (return -1))
+
+    ;; Parses TBE quant mode: "fp8"/"e4m3"/"e4m3fn" -> 9 (RT_TBE_FP8), any valid i64 == 4 or 8 -> 4/8, else -1.
+    (def- w7c_parse_tbe_qm ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0)) (return -1))
+      (if (and (= n 3) (= (at flat off) 102) (= (at flat (+ off 1)) 112) (= (at flat (+ off 2)) 56)) (return 9))
+      (if (and (= n 4) (= (load-u32 flat off) 862794853)) (return 9))
+      (if (and (= n 6) (= (load-u32 flat off) 862794853) (= (load-u16 flat (+ off 4)) 28262)) (return 9))
+      (let ((i i64 0) (v i64 0))
+        (while (< i n)
+          (let ((d i64 (- (at flat (+ off i)) 48)))
+            (if (or (< d 0) (> d 9) (> v 8)) (return -1))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (if (or (= v 4) (= v 8)) (return v))
+        (return -1)))
+
+    ;; Parses comma-separated i64 values in flat[off..off+n) into req[dst_off..dst_off+rank*8); returns 1 ok / 0 fail.
+    (def- w7c_parse_csv_into ((flat (slice u8)) (off i64) (n i64) (rank i64) (req (slice u8 mut)) (dst_off i64)) -> i64
+      (if (or (= (call-leaf w7c_span_ok flat off n) 0) (<= n 0) (>= n 256)
+              (<= rank 0) (> rank 8) (< dst_off 0) (> (+ dst_off (shl rank 3)) (len req)))
+        (return 0))
+      (let ((pos i64 0) (idx i64 0))
+        (while (< idx rank)
+          (if (>= pos n) (return 0))
+          (let ((neg i64 0))
+            (if (= (at flat (+ off pos)) 45) (progn (set! neg 1) (set! pos (+ pos 1))))
+            (if (>= pos n) (return 0))
+            (let ((c i64 (at flat (+ off pos))))
+              (if (or (< c 48) (> c 57)) (return 0))
+              (let ((lim i64 (+ 9223372036854775807 neg)) (v i64 (- c 48)))
+                (set! pos (+ pos 1))
+                (while (< pos n)
+                  (let ((d i64 (- (at flat (+ off pos)) 48)))
+                    (if (or (< d 0) (> d 9)) (break))
+                    (if (u> v (shr (umulh (- lim d) -3689348814741910323) 3)) (return 0))
+                    (set! v (+ (* v 10) d))
+                    (set! pos (+ pos 1))))
+                (if (< idx (- rank 1))
+                  (if (or (>= pos n) (!= (at flat (+ off pos)) 44)) (return 0) (set! pos (+ pos 1)))
+                  (if (!= pos n) (return 0)))
+                (let ((sv i64 (if (= neg 1) (if (u> v 9223372036854775807) (shl 1 63) (- 0 v)) v)))
+                  (put-u64! req (+ dst_off (shl idx 3)) sv)))))
+          (set! idx (+ idx 1)))
+        (return 1)))))
+
+;; Compute verb classifier (55 built-in verbs) and standalone ref / kernel-arg helpers.
+(def xa-w7c-verbs-src ()
+  '(
+    ;; Internal verb classifier for verbs starting with A..M (op IDs 1..17, 28..35, 38..39, 42..43, 52..55).
+    (def- w7c_verb_am ((v (slice u8)) (n i64) (c0 i64)) -> i64
+      (if (= c0 65)
+        (progn
+          (if (and (= n 5) (= (load-u32 v 0) 1330400321) (= (at v 4) 67)) (return 1))
+          (if (and (= n 6) (= (load-u32 v 0) 1312903745) (= (load-u16 v 4) 17735)) (return 4))
+          (if (and (= n 7) (= (load-u32 v 0) 1397183041) (= (load-u16 v 4) 21071) (= (at v 6) 84)) (return 34))
+          (return 0)))
+      (if (= c0 66)
+        (progn
+          (if (and (= n 3) (= (load-u16 v 0) 19778) (= (at v 2) 77)) (return 13))
+          (if (and (= n 6) (= (load-u32 v 0) 1598901570) (= (load-u16 v 4) 22597)) (return 14))
+          (if (and (= n 9) (= (load-u64 v 0) 6505823793305572674) (= (at v 8) 69)) (return 36))
+          (return 0)))
+      (if (= c0 67)
+        (progn
+          (if (and (= n 4) (= (load-u32 v 0) 1414742339)) (return 8))
+          (if (and (= n 7) (= (load-u32 v 0) 1129205571) (= (load-u16 v 4) 21569) (= (at v 6) 50)) (return 10))
+          (if (and (= n 12) (= (load-u64 v 0) 5932458278139219779) (= (load-u32 v 8) 1145390153)) (return 9))
+          (if (and (= n 12) (= (load-u64 v 0) 4847375541051086147) (= (load-u32 v 8) 1313423967)) (return 44))
+          (if (and (= n 14) (= (load-u64 v 0) 4847375541051086147) (= (load-u32 v 8) 1094926943) (= (load-u16 v 12) 21587)) (return 45))
+          (if (and (= n 14) (= (load-u64 v 0) 4847375541051086147) (= (load-u32 v 8) 1095652703) (= (load-u16 v 12) 22866)) (return 46))
+          (if (and (= n 14) (= (load-u64 v 0) 5283378080952636739) (= (load-u32 v 8) 1095589708) (= (load-u16 v 12) 19283)) (return 47))
+          (if (and (= n 21) (= (load-u64 v 0) 5786918122590328131) (= (load-u64 v 8) 4991194904984248153) (= (load-u32 v 16) 860249924) (= (at v 20) 50)) (return 48))
+          (if (and (= n 26) (= (load-u64 v 0) 5786918122590328131) (= (load-u64 v 8) 4991194904984248153) (= (load-u64 v 16) 5070858928951746372) (= (load-u16 v 24) 12851)) (return 49))
+          (if (and (= n 19) (= (load-u64 v 0) 4919428737042502979) (= (load-u64 v 8) 6870046971781268309) (= (load-u16 v 16) 13126) (= (at v 18) 50)) (return 50))
+          (if (and (= n 20) (= (load-u64 v 0) 5066359774397093187) (= (load-u64 v 8) 6291337773915917652) (= (load-u32 v 16) 842221151)) (return 51))
+          (return 0)))
+      (if (= c0 69)
+        (progn
+          (if (and (= n 8) (= (load-u64 v 0) 6436278622161426245)) (return 5))
+          (if (and (= n 8) (= (load-u64 v 0) 5641111786882029381)) (return 55))
+          (if (and (= n 9) (= (load-u64 v 0) 5927104661149407045) (= (at v 8) 89)) (return 6))
+          (if (and (= n 10) (= (load-u64 v 0) 4705789118370502469) (= (load-u16 v 8) 22866)) (return 7))
+          (if (and (= n 13) (= (load-u64 v 0) 5641115068268694853) (= (load-u32 v 8) 1094868807) (= (at v 12) 71)) (return 28))
+          (if (and (= n 17) (= (load-u64 v 0) 5641115068268694853) (= (load-u64 v 8) 6287692789404819271) (= (at v 16) 68)) (return 29))
+          (return 0)))
+      (if (= c0 70)
+        (progn
+          (if (and (= n 4) (= (load-u32 v 0) 1280067910)) (return 2))
+          (if (and (= n 9) (= (load-u64 v 0) 5638878777700010310) (= (at v 8) 68)) (return 3))
+          (if (and (= n 9) (= (load-u64 v 0) 4703255954996349254) (= (at v 8) 68)) (return 24))
+          (return 0)))
+      (if (= c0 71)
+        (progn
+          (if (and (= n 4) (= (load-u32 v 0) 1296909639)) (return 11))
+          (if (and (= n 6) (= (load-u32 v 0) 1213481287) (= (load-u16 v 4) 21061)) (return 16))
+          (if (and (= n 8) (= (load-u64 v 0) 5282798638526711111)) (return 52))
+          (if (and (= n 9) (= (load-u64 v 0) 6291337773883147591) (= (at v 8) 83)) (return 12))
+          (return 0)))
+      (if (= c0 72)
+        (progn
+          (if (and (= n 13) (= (load-u64 v 0) 6076553674938929992) (= (load-u32 v 8) 1464229710) (= (at v 12) 68)) (return 38))
+          (if (and (= n 13) (= (load-u64 v 0) 6076553674938929992) (= (load-u32 v 8) 1463967566) (= (at v 12) 68)) (return 39))
+          (return 0)))
+      (if (= c0 73)
+        (progn
+          (if (and (= n 16) (= (load-u64 v 0) 6071768544231837257) (= (load-u64 v 8) 4924482092803245151)) (return 42))
+          (if (and (= n 16) (= (load-u64 v 0) 6071768544231837257) (= (load-u64 v 8) 4924477694756734047)) (return 43))
+          (return 0)))
+      (if (= c0 74)
+        (if (and (= n 16) (= (load-u64 v 0) 6079653086312743242) (= (load-u64 v 8) 4919413227916386127)) (return 32) (return 0)))
+      (if (= c0 76)
+        (progn
+          (if (and (= n 13) (= (load-u64 v 0) 5931045349527994700) (= (load-u32 v 8) 1464229709) (= (at v 12) 68)) (return 53))
+          (if (and (= n 13) (= (load-u64 v 0) 5931045349527994700) (= (load-u32 v 8) 1463967565) (= (at v 12) 68)) (return 54))))
+      (return 0))
+
+    ;; Internal verb classifier for verbs starting with P..U.
+    (def- w7c_verb_pu ((v (slice u8)) (n i64) (c0 i64)) -> i64
+      (if (= c0 80)
+        (progn
+          (if (and (= n 10) (= (load-u64 v 0) 6071238519496851792) (= (load-u16 v 8) 20052)) (return 27))
+          (if (and (= n 16) (= (load-u64 v 0) 6079653086262214992) (= (load-u64 v 8) 4919416539335778127)) (return 33))
+          (return 0)))
+      (if (= c0 81)
+        (progn
+          (if (and (= n 5) (= (load-u32 v 0) 1296385873) (= (at v 4) 77)) (return 20))
+          (if (and (= n 7) (= (load-u32 v 0) 1413564241) (= (load-u16 v 4) 17736) (= (at v 6) 82)) (return 26))
+          (if (and (= n 9) (= (load-u64 v 0) 6866656004656809041) (= (at v 8) 87)) (return 22))
+          (if (and (= n 9) (= (load-u64 v 0) 6866656004656809041) (= (at v 8) 83)) (return 23))
+          (if (and (= n 11) (= (load-u64 v 0) 6074864782062601297) (= (load-u16 v 8) 23113) (= (at v 10) 69)) (return 25))
+          (if (and (= n 12) (= (load-u64 v 0) 4706366426296964433) (= (load-u32 v 8) 1465862979)) (return 18))
+          (if (and (= n 12) (= (load-u64 v 0) 4706366426296964433) (= (load-u32 v 8) 1398754115)) (return 19))
+          (if (and (= n 12) (= (load-u64 v 0) 4705522001366832465) (= (load-u32 v 8) 1280658772)) (return 21))
+          (return 0)))
+      (if (= c0 82)
+        (progn
+          (if (and (= n 11) (= (load-u64 v 0) 4710559890748491090) (= (load-u16 v 8) 18776) (= (at v 10) 83)) (return 15))
+          (if (and (= n 21) (= (load-u64 v 0) 6864984781459246930) (= (load-u64 v 8) 6864683553658061889))
+            (progn
+              (if (and (= (load-u32 v 16) 1413567571) (= (at v 20) 69)) (return 30))
+              (if (and (= (load-u32 v 16) 1095909712) (= (at v 20) 77)) (return 31))))
+          (return 0)))
+      (if (= c0 83)
+        (if (and (= n 11) (= (load-u64 v 0) 6868628610186560339) (= (load-u16 v 8) 17473) (= (at v 10) 68)) (return 17) (return 0)))
+      (if (= c0 84)
+        (progn
+          (if (and (= n 7) (= (load-u32 v 0) 1598374484) (= (load-u16 v 4) 22342) (= (at v 6) 68)) (return 40))
+          (if (and (= n 8) (= (load-u64 v 0) 3617312300808032084)) (return 35))
+          (if (and (= n 13) (= (load-u64 v 0) 5638882016423658068) (= (load-u32 v 8) 1464229716) (= (at v 12) 68)) (return 41))
+          (return 0)))
+      (if (= c0 85)
+        (if (and (= n 18) (= (load-u64 v 0) 4854675156066979413) (= (load-u64 v 8) 5283942010226691663) (= (load-u16 v 16) 17750))
+          (return 37)))
+      (return 0))))
+
+;; Compute verb entry point and standalone ref / kernel-arg helpers.
+(def xa-w7c-refs-src ()
+  '(
+    ;; Classifies any of the 55 built-in compute verbs into 1..55, or 0 if not a built-in compute verb (-1 hostile).
+    (def w7rt_compute_verb_id ((v (slice u8))) -> i64
+      (if (!= (call-leaf w7c_bad_sl v) 0) (return -1))
+      (let ((n i64 (len v)))
+        (if (< n 3) (return 0))
+        (let ((c0 i64 (at v 0)))
+          (if (<= c0 76)
+            (return (call-leaf w7c_verb_am v n c0))
+            (return (call-leaf w7c_verb_pu v n c0))))))
+
+    ;; Parses one handle or batch register ref in tok[0..len(tok)).
+    ;; Returns: 1=parsed handle in out_h, 2=resolved reg_h[idx] in out_h,
+    ;; -1=ERR_PARSE batch ref, -2=ERR_PARSE standalone handle, -3=ERR_INVALID_ARG bad reg ref.
+    ;; Uses 7 flattened ABI words.
+    (def w7rt_parse_ref ((tok (slice u8)) (in_batch i64) (reg_h (slice u8)) (cur_op i64) (out_h (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl tok) 0) (!= (call-leaf w7c_bad_sl reg_h) 0)
+              (!= (call-leaf w7c_bad_sl out_h) 0) (< (len out_h) 8))
+        (return -1))
+      (let ((n i64 (len tok)))
+        (if (= in_batch 0)
+          (if (= (call-leaf w7c_parse_u64 tok 0 n out_h 0) 1) (return 1) (return -2)))
+        (if (or (< n 3) (!= (at tok 1) 58)) (return -1))
+        (let ((c0 i64 (at tok 0)))
+          (if (= c0 104)
+            (if (= (call-leaf w7c_parse_u64 tok 2 (- n 2) out_h 0) 1) (return 1) (return -1)))
+          (if (= c0 114)
+            (progn
+              (if (= (call-leaf w7c_parse_u64 tok 2 (- n 2) out_h 0) 0) (return -3))
+              (let ((r i64 (load-u64 out_h 0)))
+                (if (or (< cur_op 0) (u>= r cur_op) (u>= r (shr (len reg_h) 3))) (return -3))
+                (let ((h i64 (load-u64 reg_h (shl r 3))))
+                  (if (= h 0) (return -3))
+                  (put-u64! out_h 0 h)
+                  (return 2)))))
+          (return -1))))
+
+    ;; Parses optional "h:" prefix + strict u64 handle into out_h[0..8); returns 1 ok / 0 fail.
+    (def- w7rt_parse_opt_handle ((tok (slice u8)) (out_h (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl tok) 0) (!= (call-leaf w7c_bad_sl out_h) 0) (< (len out_h) 8)) (return 0))
+      (let ((n i64 (len tok)) (off i64 0))
+        (if (and (>= n 2) (= (at tok 0) 104) (= (at tok 1) 58)) (set! off 2))
+        (return (call-leaf w7c_parse_u64 tok off (- n off) out_h 0))))
+
+    ;; Parses KERNEL_LAUNCH arg header "<kind>:<dtype>:<val>" into W7KernArgHdr.
+    ;; Returns: 0=ok, -1=bad spec, -2=missing dtype, -3=bad dtype len, -4=unknown dtype, -5=unknown kind.
+    (def w7rt_parse_kernel_arg_hdr ((spec (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl spec) 0) (!= (call-leaf w7c_bad_sl out) 0)
+              (< (len out) (sizeof W7KernArgHdr)))
+        (return -1))
+      (let ((n i64 (len spec)))
+        (if (or (< n 2) (!= (at spec 1) 58)) (return -1))
+        (let ((kc i64 (at spec 0)) (c2 i64 2))
+          (while (and (< c2 n) (!= (at spec c2) 58)) (set! c2 (+ c2 1)))
+          (if (>= c2 n) (return -2))
+          (let ((dlen i64 (- c2 2)))
+            (if (or (<= dlen 0) (>= dlen 16)) (return -3))
+            (let ((dt i64 (call-leaf w7c_parse_dtype spec 2 dlen)))
+              (if (< dt 0) (return -4))
+              (let ((kind i64 (if (= kc 115) 0 (if (= kc 114) 1 (if (= kc 119) 2 -1)))))
+                (if (< kind 0) (return -5))
+                (field-put! W7KernArgHdr kind out 0 kind)
+                (field-put! W7KernArgHdr dtype out 0 dt)
+                (field-put! W7KernArgHdr val_off out 0 (+ c2 1))
+                (field-put! W7KernArgHdr val_len out 0 (- n (+ c2 1)))
+                (return 0)))))))))
+
+;; Unified compute-op parser helpers (refs, iargs, and 4 modular dispatch groups covering all 55 verbs).
+(def xa-w7c-parse-a-src ()
+  '(
+    ;; Sets err_code and err_sub on req and returns 0.
+    (def- w7c_fail ((req (slice u8 mut)) (ec i64) (esub i64)) -> i64
+      (field-put! W7CompReq err_code req 0 ec)
+      (field-put! W7CompReq err_sub req 0 esub)
+      (return 0))
+
+    ;; Parses one required ref at token tidx into req ref slot rslot (0..5). Returns 1 ok, 0 fail (sets err_code).
+    ;; When rslot > 0 fails to parse, records n_refs = rslot and err_sub = 1 so C looks up refs 0..rslot-1 first.
+    (def- w7c_req_ref ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                       (tidx i64) (rslot i64) (in_batch i64) (cur_op i64)) -> i64
+      (let* ((off i64 (call-leaf w7c_toff meta tidx))
+             (n i64 (call-leaf w7c_tlen meta tidx))
+             (r i64 0))
+        (if (= (call-leaf w7c_span_ok flat off n) 0)
+          (progn
+            (if (> rslot 0) (field-put! W7CompReq n_refs req 0 rslot))
+            (return (call-leaf w7c_fail req 1 (if (> rslot 0) 1 0)))))
+        (let ((tok (slice u8) (slice-sub flat off n)))
+          (let ((h_off i64 (+ 128 (shl rslot 3))))
+            (let ((hbuf (slice u8 mut) (slice-sub req h_off 8)))
+              (set! r (call-leaf w7rt_parse_ref tok in_batch reg_h cur_op hbuf)))))
+        (if (< r 0)
+          (progn
+            (if (> rslot 0) (field-put! W7CompReq n_refs req 0 rslot))
+            (return (call-leaf w7c_fail req (if (= r -3) 3 1) (if (> rslot 0) 1 0)))))
+        (put-u64! req (+ 80 (shl rslot 3)) tidx)
+        (return 1)))
+
+    ;; Parses one optional ref at tidx (accepts "none"; if allow_zero!=0 also accepts "0") into rslot.
+    (def- w7c_opt_ref ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                       (tidx i64) (rslot i64) (in_batch i64) (cur_op i64) (allow_zero i64)) -> i64
+      (let* ((off i64 (call-leaf w7c_toff meta tidx))
+             (n i64 (call-leaf w7c_tlen meta tidx)))
+        (if (= (call-leaf w7c_span_ok flat off n) 0) (return (call-leaf w7c_fail req 1 0)))
+        (if (and (= n 4) (= (load-u32 flat off) 1701736302))
+          (progn
+            (put-u64! req (+ 80 (shl rslot 3)) -1)
+            (put-u64! req (+ 128 (shl rslot 3)) 0)
+            (return 1)))
+        (if (and (!= allow_zero 0) (= n 1) (= (at flat off) 48))
+          (progn
+            (put-u64! req (+ 80 (shl rslot 3)) -1)
+            (put-u64! req (+ 128 (shl rslot 3)) 0)
+            (return 1)))
+        (return (call-leaf w7c_req_ref flat meta reg_h req tidx rslot in_batch cur_op))))
+
+    ;; Parses k consecutive i64 args from meta[t0..t0+k) into req iargs[d0..d0+k). Returns 1 ok, 0 fail.
+    (def- w7c_parse_iargs ((flat (slice u8)) (meta (slice u8)) (req (slice u8 mut))
+                           (t0 i64) (d0 i64) (k i64)) -> i64
+      (let ((i i64 0))
+        (while (< i k)
+          (let* ((off i64 (call-leaf w7c_toff meta (+ t0 i)))
+                 (n i64 (call-leaf w7c_tlen meta (+ t0 i))))
+            (if (= (call-leaf w7c_parse_i64 flat off n req (+ 176 (shl (+ d0 i) 3))) 0) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Parses k consecutive required refs from meta[t0..t0+k) into req refs[r0..r0+k). Returns 1 ok, 0 fail.
+    (def- w7c_req_refs ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                        (t0 i64) (r0 i64) (k i64) (in_batch i64) (cur_op i64)) -> i64
+      (let ((i i64 0))
+        (while (< i k)
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req (+ t0 i) (+ r0 i) in_batch cur_op) 0) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Compute-op parser group A (ops 1..17).
+(def xa-w7c-grp-a-src ()
+  '(
+    ;; Parses ops 1..17 (ALLOC, FILL, FILL_RAND, ARANGE, EW_*, CAST, COPY_STRIDED, CONCAT2, GEMM, GEMV_ROWS, BMM*, REDUCE, GATHER, SCATTER_ADD).
+    (def- w7c_parse_grp_a ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                           (op i64) (ntoks i64) (in_batch i64) (cur_op i64) (is_cuda i64)) -> i64
+      (if (= op 1)
+        (progn
+          (if (and (!= ntoks 3) (!= ntoks 4)) (return (call-leaf w7c_fail req 1 0)))
+          (let ((zi i64 1))
+            (if (= ntoks 4)
+              (let ((o3 i64 (call-leaf w7c_toff meta 3)) (n3 i64 (call-leaf w7c_tlen meta 3)))
+                (if (= (call-leaf w7c_span_ok flat o3 n3) 0) (return (call-leaf w7c_fail req 1 0)))
+                (if (and (= n3 6) (= (load-u32 flat o3) 1313427029) (= (load-u16 flat (+ o3 4)) 21577))
+                  (set! zi 0)
+                  (if (and (= n3 9) (= (load-u64 flat o3) 4849901119495882074) (= (at flat (+ o3 8)) 69))
+                    (set! zi 1)
+                    (return (call-leaf w7c_fail req 1 0))))))
+            (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+              (if (or (< dt 0) (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0) (< (load-u64 req 176) 0))
+                (return (call-leaf w7c_fail req 1 0)))
+              (field-put! W7CompReq dtype req 0 dt)
+              (field-put! W7CompReq flags req 0 (shl zi 3))
+              (return 1)))))
+      (if (= op 2)
+        (progn
+          (if (!= ntoks 4) (return (call-leaf w7c_fail req 1 0)))
+          (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+            (if (or (< dt 0) (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0)) (return (call-leaf w7c_fail req 1 0)))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq f_tok0 req 0 3)
+            (return 1))))
+      (if (= op 3)
+        (progn
+          (if (!= ntoks 5) (return (call-leaf w7c_fail req 1 0)))
+          (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+            (if (or (and (!= dt 0) (!= dt 8) (!= dt 3))
+                    (= (call-leaf w7c_parse_iargs flat meta req 2 0 2) 0) (< (load-u64 req 176) 0))
+              (return (call-leaf w7c_fail req 1 0)))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq f_tok0 req 0 4)
+            (return 1))))
+      (if (= op 4)
+        (progn
+          (if (!= ntoks 3) (return (call-leaf w7c_fail req 1 0)))
+          (if (!= is_cuda 0) (return (call-leaf w7c_fail req 4 0)))
+          (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+            (if (or (< dt 0) (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0)) (return (call-leaf w7c_fail req 1 0)))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq flags req 0 4)
+            (return 1))))
+      (if (or (= op 5) (= op 6))
+        (let ((nr i64 (if (= op 5) 1 2)))
+          (if (!= ntoks (+ nr 2)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 nr in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 nr)
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq flags req 0 4)
+          (return 1)))
+      (if (= op 7)
+        (progn
+          (if (!= ntoks 5) (return (call-leaf w7c_fail req 1 0)))
+          (let ((o1 i64 (call-leaf w7c_toff meta 1)) (n1 i64 (call-leaf w7c_tlen meta 1)))
+            (if (or (= (call-leaf w7c_span_ok flat o1 n1) 0) (!= n1 5)
+                    (!= (load-u32 flat o1) 1919248503) (!= (at flat (+ o1 4)) 101))
+              (return (call-leaf w7c_fail req 1 0))))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 3 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 3)
+          (field-put! W7CompReq flags req 0 4)
+          (return 1)))
+      (if (= op 8)
+        (progn
+          (if (!= ntoks 3) (return (call-leaf w7c_fail req 1 0)))
+          (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+            (if (< dt 0) (return (call-leaf w7c_fail req 1 0)))
+            (if (= (call-leaf w7c_req_ref flat meta reg_h req 2 0 in_batch cur_op) 0) (return 0))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq n_refs req 0 1)
+            (return 1))))
+      (return (call-leaf w7c_parse_grp_a2 flat meta reg_h req op ntoks in_batch cur_op)))))
+
+;; Second half of compute-op parser group A (ops 9..17).
+(def xa-w7c-grp-a2-src ()
+  '(
+    ;; Second half of group A: ops 9..17 (COPY_STRIDED, CONCAT2, GEMM, GEMV_ROWS, BMM, BMM_EX, REDUCE_AXIS, GATHER, SCATTER_ADD).
+    (def- w7c_parse_grp_a2 ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                            (op i64) (ntoks i64) (in_batch i64) (cur_op i64)) -> i64
+      (if (= op 9)
+        (progn
+          (if (!= ntoks 9) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 1 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (if (or (= (call-leaf w7c_parse_iargs flat meta req 2 0 2) 0)
+                  (= (call-leaf w7c_parse_iargs flat meta req 6 2 2) 0))
+            (return (call-leaf w7c_fail req 1 1)))
+          (let ((rk i64 (load-u64 req 176)))
+            (if (or (< rk 1) (> rk 8)) (return (call-leaf w7c_fail req 1 1)))
+            (if (or (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 4) (call-leaf w7c_tlen meta 4) rk req 256) 0)
+                    (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 5) (call-leaf w7c_tlen meta 5) rk req 320) 0)
+                    (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 8) (call-leaf w7c_tlen meta 8) rk req 384) 0))
+              (return (call-leaf w7c_fail req 1 1)))
+            (return 1))))
+      (if (or (= op 10) (= op 12) (= op 11) (= op 13))
+        (let ((ni i64 (if (or (= op 10) (= op 12)) 3 (if (= op 11) 5 6))))
+          (if (!= ntoks (+ ni 3)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 2 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 2)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 ni) 0) (return (call-leaf w7c_fail req 1 1)))
+          (return 1)))
+      (if (= op 14)
+        (progn
+          (if (or (< ntoks 8) (> ntoks 11)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 4) 0) (return (call-leaf w7c_fail req 1 0)))
+          (let ((dt_idx i64 7))
+            (put-u64! req (+ 176 32) 0)
+            (put-u64! req (+ 176 40) 0)
+            (if (>= ntoks 10)
+              (progn
+                (if (= (call-leaf w7c_parse_iargs flat meta req 7 4 2) 0) (return (call-leaf w7c_fail req 1 0)))
+                (set! dt_idx 9)))
+            (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta dt_idx) (call-leaf w7c_tlen meta dt_idx))))
+              (if (< dt 0) (return (call-leaf w7c_fail req 1 0)))
+              (field-put! W7CompReq dtype req 0 dt)
+              (field-put! W7CompReq f_tok0 req 0 (if (> ntoks (+ dt_idx 1)) (+ dt_idx 1) -1))
+              (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 2 in_batch cur_op) 0) (return 0))
+              (field-put! W7CompReq n_refs req 0 2)
+              (let ((ta i64 (load-u64 req (+ 176 32))) (tb i64 (load-u64 req (+ 176 40))))
+                (if (or (and (!= ta 0) (!= ta 1)) (and (!= tb 0) (!= tb 1))) (return (call-leaf w7c_fail req 3 1))))
+              (return 1)))))
+      (if (= op 15)
+        (progn
+          (if (!= ntoks 6) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 2 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq flags req 0 4)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 3) 0) (return (call-leaf w7c_fail req 1 1)))
+          (return 1)))
+      (if (= op 16)
+        (progn
+          (if (!= ntoks 5) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 2 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 2)
+          (field-put! W7CompReq flags req 0 4)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
+          (return 1)))
+      (if (= op 17)
+        (progn
+          (if (!= ntoks 5) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_parse_iargs flat meta req 1 0 2) 0) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 3 0 2 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 2)
+          (field-put! W7CompReq flags req 0 4)
+          (return 1)))
+      (return (call-leaf w7c_fail req 1 0)))))
+
+;; Compute-op parser groups B/C/D (ops 18..55), entry point, CUDA GEMM/BMM check, and CUDA fill planner.
+(def xa-w7c-parse-b-src ()
+  '(
+    ;; Parses ops 18..31 (QUANT_*, QGEMM, QD_*, FILE_READ, QGATHER, PAGED_ATTN, EMBEDDING_BAG*, ROWWISE_ADAGRAD_*).
+    (def- w7c_parse_grp_b ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                           (op i64) (ntoks i64) (in_batch i64) (cur_op i64)) -> i64
+      (if (or (= op 18) (= op 19) (= op 22) (= op 23))
+        (progn
+          (if (!= ntoks 6) (return (call-leaf w7c_fail req 2 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 2 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq flags req 0 (bit-or 32 (if (or (= op 18) (= op 22)) 16 0)))
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 3) 0) (return (call-leaf w7c_fail req 2 1)))
+          (return 1)))
+      (if (= op 20)
+        (progn
+          (if (!= ntoks 8) (return (call-leaf w7c_fail req 2 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 3 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 3)
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq flags req 0 32)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 5 0 3) 0) (return (call-leaf w7c_fail req 2 1)))
+          (return 1)))
+      (if (= op 21)
+        (progn
+          (if (!= ntoks 11) (return (call-leaf w7c_fail req 2 0)))
+          (let ((qm i64 (call-leaf w7c_parse_qm_mode flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1)))
+                (dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 10) (call-leaf w7c_tlen meta 10))))
+            (if (or (< qm 0) (< dt 0)) (return (call-leaf w7c_fail req 2 0)))
+            (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 3 in_batch cur_op) 0)
+                    (= (call-leaf w7c_opt_ref flat meta reg_h req 5 3 in_batch cur_op 1) 0)
+                    (= (call-leaf w7c_opt_ref flat meta reg_h req 6 4 in_batch cur_op 1) 0))
+              (return 0))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq n_refs req 0 5)
+            (field-put! W7CompReq flags req 0 32)
+            (put-u64! req 176 qm)
+            (if (= (call-leaf w7c_parse_iargs flat meta req 7 1 3) 0) (return (call-leaf w7c_fail req 2 1)))
+            (return 1))))
+      (if (= op 24)
+        (progn
+          (if (or (!= ntoks 5) (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0)
+                  (= (call-leaf w7c_parse_iargs flat meta req 4 1 1) 0))
+            (return (call-leaf w7c_fail req 2 0)))
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq f_tok0 req 0 3)
+          (field-put! W7CompReq flags req 0 32)
+          (return 1)))
+      (if (or (= op 25) (= op 26))
+        (let ((nr i64 (if (= op 25) 1 3)))
+          (if (!= ntoks (+ nr 4)) (return (call-leaf w7c_fail req 2 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 nr in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 nr)
+          (field-put! W7CompReq str_tok req 0 1)
+          (field-put! W7CompReq flags req 0 32)
+          (if (= (call-leaf w7c_parse_iargs flat meta req (+ nr 2) 0 2) 0) (return (call-leaf w7c_fail req 2 1)))
+          (return 1)))
+      (if (= op 27)
+        (progn
+          (if (!= ntoks 13) (return (call-leaf w7c_fail req 2 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 6 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 6)
+          (field-put! W7CompReq f_tok0 req 0 12)
+          (field-put! W7CompReq flags req 0 32)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 7 0 5) 0) (return (call-leaf w7c_fail req 2 1)))
+          (return 1)))
+      (if (or (= op 28) (= op 29))
+        (progn
+          (if (!= ntoks 9) (return (call-leaf w7c_fail req 1 0)))
+          (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 3 in_batch cur_op) 0)
+                  (= (call-leaf w7c_opt_ref flat meta reg_h req 4 3 in_batch cur_op 0) 0))
+            (return 0))
+          (field-put! W7CompReq n_refs req 0 4)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 5 0 4) 0) (return (call-leaf w7c_fail req 1 1)))
+          (let ((md i64 (load-u64 req (+ 176 24))))
+            (if (and (!= md 0) (!= md 1)) (return (call-leaf w7c_fail req 1 1))))
+          (return 1)))
+      (if (or (= op 30) (= op 31))
+        (let ((nf i64 (if (= op 30) 1 3)))
+          (if (!= ntoks (+ nf 6)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 3 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 3)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
+          (field-put! W7CompReq f_tok0 req 0 6)
+          (if (= nf 3) (progn (field-put! W7CompReq f_tok1 req 0 7) (field-put! W7CompReq f_tok2 req 0 8)))
+          (return 1)))
+      (return (call-leaf w7c_fail req 1 0)))))
+
+;; Compute-op parser group C (ops 32..43).
+(def xa-w7c-grp-c-src ()
+  '(
+    ;; Parses ops 32..43 (JAGGED_*, ARGSORT, TOPK_F32, BUCKETIZE, UNIQUE_CONSECUTIVE, HSTU_*, TBE_*, INTERACT_*).
+    (def- w7c_parse_grp_c ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                           (op i64) (ntoks i64) (in_batch i64) (cur_op i64)) -> i64
+      (if (= op 32)
+        (progn
+          (if (!= ntoks 8) (return (call-leaf w7c_fail req 1 0)))
+          (let ((dt i64 (call-leaf w7c_parse_dtype flat (call-leaf w7c_toff meta 1) (call-leaf w7c_tlen meta 1))))
+            (if (< dt 0) (return (call-leaf w7c_fail req 1 0)))
+            (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 2 in_batch cur_op) 0) (return 0))
+            (field-put! W7CompReq dtype req 0 dt)
+            (field-put! W7CompReq n_refs req 0 2)
+            (field-put! W7CompReq f_tok0 req 0 7)
+            (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 3) 0) (return (call-leaf w7c_fail req 1 1)))
+            (return 1))))
+      (if (or (= op 33) (= op 42) (= op 43))
+        (let ((nr i64 (if (= op 43) 3 2)) (ni i64 (if (= op 33) 4 3)))
+          (if (!= ntoks (+ (+ nr ni) 1)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 nr in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 nr)
+          (if (= (call-leaf w7c_parse_iargs flat meta req (+ nr 1) 0 ni) 0) (return (call-leaf w7c_fail req 1 1)))
+          (return 1)))
+      (if (= op 34)
+        (progn
+          (if (!= ntoks 6) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 1 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 2 0 4) 0) (return (call-leaf w7c_fail req 1 1)))
+          (let ((desc i64 (load-u64 req (+ 176 24))))
+            (if (and (!= desc 0) (!= desc 1)) (return (call-leaf w7c_fail req 1 1))))
+          (return 1)))
+      (if (= op 35)
+        (progn
+          (if (!= ntoks 6) (return (call-leaf w7c_fail req 1 0)))
+          (if (or (= (call-leaf w7c_req_ref flat meta reg_h req 1 0 in_batch cur_op) 0)
+                  (= (call-leaf w7c_req_ref flat meta reg_h req 5 1 in_batch cur_op) 0))
+            (return 0))
+          (field-put! W7CompReq n_refs req 0 2)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 2 0 3) 0) (return (call-leaf w7c_fail req 1 1)))
+          (return 1)))
+      (if (= op 36)
+        (progn
+          (if (!= ntoks 4) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 2 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 2)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 3 0 1) 0) (return (call-leaf w7c_fail req 1 1)))
+          (let ((rt i64 (load-u64 req 176)))
+            (if (and (!= rt 0) (!= rt 1)) (return (call-leaf w7c_fail req 1 1))))
+          (return 1)))
+      (if (= op 37)
+        (progn
+          (if (!= ntoks 2) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 1 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (return 1)))
+      (if (or (= op 38) (= op 39))
+        (let ((nr i64 (if (= op 38) 4 5)))
+          (if (!= ntoks (+ nr 11)) (return (call-leaf w7c_fail req 1 0)))
+          (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 nr in_batch cur_op) 0)
+                  (= (call-leaf w7c_opt_ref flat meta reg_h req (+ nr 1) nr in_batch cur_op 0) 0))
+            (return 0))
+          (field-put! W7CompReq n_refs req 0 (+ nr 1))
+          (if (or (= (call-leaf w7c_parse_iargs flat meta req (+ nr 2) 0 6) 0)
+                  (= (call-leaf w7c_parse_iargs flat meta req (+ nr 9) 6 2) 0))
+            (return (call-leaf w7c_fail req 1 1)))
+          (field-put! W7CompReq f_tok0 req 0 (+ nr 8))
+          (return 1)))
+      (if (or (= op 40) (= op 41))
+        (let ((nr i64 (if (= op 40) 4 5)))
+          (if (!= ntoks (if (= op 40) 10 12)) (return (call-leaf w7c_fail req 1 0)))
+          (field-put! W7CompReq flags req 0 1)
+          (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 nr in_batch cur_op) 0)
+                  (= (call-leaf w7c_opt_ref flat meta reg_h req (+ nr 1) nr in_batch cur_op 0) 0))
+            (return 0))
+          (field-put! W7CompReq n_refs req 0 (+ nr 1))
+          (if (= (call-leaf w7c_parse_iargs flat meta req (+ nr 2) 0 3) 0) (return (call-leaf w7c_fail req 1 1)))
+          (if (= op 40)
+            (progn
+              (if (= (call-leaf w7c_parse_iargs flat meta req 9 3 1) 0) (return (call-leaf w7c_fail req 1 1)))
+              (let ((md i64 (load-u64 req (+ 176 24))))
+                (if (and (!= md 0) (!= md 1)) (return (call-leaf w7c_fail req 1 1)))))
+            (let ((bits i64 (call-leaf w7c_parse_tbe_qm flat (call-leaf w7c_toff meta 10) (call-leaf w7c_tlen meta 10))))
+              (if (or (< bits 0) (= (call-leaf w7c_parse_iargs flat meta req 11 4 1) 0))
+                (return (call-leaf w7c_fail req 1 1)))
+              (put-u64! req (+ 176 24) bits)
+              (let ((md i64 (load-u64 req (+ 176 32))))
+                (if (and (!= md 0) (!= md 1)) (return (call-leaf w7c_fail req 1 1))))))
+          (return 1)))
+      (return (call-leaf w7c_fail req 1 0)))))
+
+;; Compute-op parser group D (ops 44..55).
+(def xa-w7c-grp-d-src ()
+  '(
+    ;; Parses ops 44..55 (CUDA_VEC_*, CUDA_TRIL_MASK, CUDA_COPY_STRIDED_*, CUDA_REDUCE/SOFTMAX, GEMM_EPI, LAYERNORM_*, EW_CHAIN).
+    (def- w7c_parse_grp_d ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                           (op i64) (ntoks i64) (in_batch i64) (cur_op i64) (is_cuda i64)) -> i64
+      (if (<= op 51)
+        (progn
+          (let ((want i64 (if (= op 44) 4 (if (= op 45) 8 (if (= op 46) 3 (if (= op 47) 2
+                           (if (or (= op 48) (= op 49)) 9 (if (= op 50) 5 4))))))))
+            (if (!= ntoks want) (return (call-leaf w7c_fail req 1 0))))
+          (if (= is_cuda 0) (return (call-leaf w7c_fail req 4 0)))
+          (field-put! W7CompReq flags req 0 2)
+          (if (or (= op 44) (= op 46))
+            (let ((nr i64 (if (= op 44) 2 1)))
+              (if (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 nr in_batch cur_op) 0) (return 0))
+              (field-put! W7CompReq n_refs req 0 nr)
+              (field-put! W7CompReq str_tok req 0 1)
+              (return 1)))
+          (if (= op 45)
+            (progn
+              (if (= (call-leaf w7c_parse_iargs flat meta req 2 0 4) 0) (return (call-leaf w7c_fail req 1 0)))
+              (let ((md i64 (load-u64 req 176)) (sw i64 (load-u64 req (+ 176 8))))
+                (if (or (< md -2147483648) (> md 2147483647) (< sw -2147483648) (> sw 2147483647))
+                  (return (call-leaf w7c_fail req 1 0))))
+              (if (= (call-leaf w7c_req_refs flat meta reg_h req 6 0 2 in_batch cur_op) 0) (return 0))
+              (field-put! W7CompReq n_refs req 0 2)
+              (field-put! W7CompReq str_tok req 0 1)
+              (return 1)))
+          (if (= op 47)
+            (progn
+              (if (= (call-leaf w7c_parse_iargs flat meta req 1 0 1) 0) (return (call-leaf w7c_fail req 1 0)))
+              (return 1)))
+          (if (or (= op 48) (= op 49))
+            (let ((nr i64 (if (= op 48) 1 2)))
+              (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 nr in_batch cur_op) 0) (return 0))
+              (field-put! W7CompReq n_refs req 0 nr)
+              (if (= op 48)
+                (progn
+                  (if (or (= (call-leaf w7c_parse_iargs flat meta req 2 0 2) 0)
+                          (= (call-leaf w7c_parse_iargs flat meta req 6 2 2) 0)
+                          (< (load-u64 req (+ 176 16)) 0))
+                    (return (call-leaf w7c_fail req 1 1))))
+                (if (or (= (call-leaf w7c_parse_iargs flat meta req 3 0 2) 0)
+                        (= (call-leaf w7c_parse_iargs flat meta req 7 3 1) 0))
+                  (return (call-leaf w7c_fail req 1 1))))
+              (let ((rk i64 (load-u64 req 176)) (s_tok i64 (if (= op 48) 4 5)))
+                (if (or (< rk 1) (> rk 8)) (return (call-leaf w7c_fail req 1 1)))
+                (if (or (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta s_tok) (call-leaf w7c_tlen meta s_tok) rk req 256) 0)
+                        (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta (+ s_tok 1)) (call-leaf w7c_tlen meta (+ s_tok 1)) rk req 320) 0)
+                        (= (call-leaf w7c_parse_csv_into flat (call-leaf w7c_toff meta 8) (call-leaf w7c_tlen meta 8) rk req 384) 0))
+                  (return (call-leaf w7c_fail req 1 1)))
+                (if (= op 48)
+                  (let ((it i64 1) (ok i64 1) (d i64 0))
+                    (while (< d rk)
+                      (let ((sd i64 (load-u64 req (+ 256 (shl d 3)))))
+                        (if (or (< sd 0) (!= (umulh it sd) 0) (< (* it sd) 0))
+                          (progn (set! ok 0) (break)))
+                        (set! it (* it sd)))
+                      (set! d (+ d 1)))
+                    (put-u64! req (+ 176 32) it)
+                    (put-u64! req (+ 176 40) ok)))
+                (return 1))))
+          (if (or (= op 50) (= op 51))
+            (let ((rt0 i64 (if (= op 50) 2 1)))
+              (if (= (call-leaf w7c_req_ref flat meta reg_h req rt0 0 in_batch cur_op) 0) (return 0))
+              (field-put! W7CompReq n_refs req 0 1)
+              (if (= op 50) (field-put! W7CompReq str_tok req 0 1))
+              (if (= (call-leaf w7c_parse_iargs flat meta req (+ rt0 1) 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
+              (return 1)))))
+      (if (= op 52)
+        (progn
+          (if (!= ntoks 11) (return (call-leaf w7c_fail req 1 0)))
+          (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 2 0 2 in_batch cur_op) 0)
+                  (= (call-leaf w7c_opt_ref flat meta reg_h req 4 2 in_batch cur_op 0) 0)
+                  (= (call-leaf w7c_opt_ref flat meta reg_h req 5 3 in_batch cur_op 0) 0))
+            (return 0))
+          (field-put! W7CompReq n_refs req 0 4)
+          (field-put! W7CompReq str_tok req 0 1)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 6 0 5) 0) (return (call-leaf w7c_fail req 1 1)))
+          (let ((ta i64 (load-u64 req (+ 176 24))) (tb i64 (load-u64 req (+ 176 32))))
+            (if (or (and (!= ta 0) (!= ta 1)) (and (!= tb 0) (!= tb 1))) (return (call-leaf w7c_fail req 1 1))))
+          (return 1)))
+      (if (or (= op 53) (= op 54))
+        (progn
+          (if (!= ntoks (if (= op 53) 7 8)) (return (call-leaf w7c_fail req 1 0)))
+          (if (= op 53)
+            (if (or (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 2 in_batch cur_op) 0)
+                    (= (call-leaf w7c_opt_ref flat meta reg_h req 3 2 in_batch cur_op 0) 0))
+              (return 0))
+            (if (= (call-leaf w7c_req_refs flat meta reg_h req 1 0 3 in_batch cur_op) 0) (return 0)))
+          (field-put! W7CompReq n_refs req 0 3)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 4 0 2) 0) (return (call-leaf w7c_fail req 1 1)))
+          (field-put! W7CompReq f_tok0 req 0 6)
+          (if (= op 54)
+            (progn
+              (if (= (call-leaf w7c_parse_iargs flat meta req 7 2 1) 0) (return (call-leaf w7c_fail req 1 1)))
+              (let ((hb i64 (load-u64 req (+ 176 16))))
+                (if (and (!= hb 0) (!= hb 1)) (return (call-leaf w7c_fail req 1 1))))))
+          (return 1)))
+      (if (= op 55)
+        (progn
+          (if (< ntoks 4) (return (call-leaf w7c_fail req 1 0)))
+          (if (= (call-leaf w7c_req_ref flat meta reg_h req 1 0 in_batch cur_op) 0) (return 0))
+          (field-put! W7CompReq n_refs req 0 1)
+          (if (= (call-leaf w7c_parse_iargs flat meta req 2 0 1) 0) (return (call-leaf w7c_fail req 1 1)))
+          (let ((ns i64 (load-u64 req 176)))
+            (if (or (< ns 1) (> ns 16) (!= ntoks (+ 3 ns))) (return (call-leaf w7c_fail req 1 1))))
+          (return 1)))
+      (return (call-leaf w7c_fail req 1 0)))))
+
+;; Compute-op entry point and CUDA GEMM/BMM/fill validation leaves.
+(def xa-w7c-entry-src ()
+  '(
+    ;; Unified parser for all 55 built-in compute verbs (12 flattened ABI parameter words).
+    ;; Returns 1 on valid parse, 0 on error (with req.err_code set), or -1 on hostile slice/length.
+    (def w7rt_parse_compute_op ((flat (slice u8)) (meta (slice u8)) (reg_h (slice u8)) (req (slice u8 mut))
+                                (ntoks i64) (in_batch i64) (cur_op i64) (is_cuda i64)) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl flat) 0) (!= (call-leaf w7c_bad_sl meta) 0)
+              (!= (call-leaf w7c_bad_sl reg_h) 0) (!= (call-leaf w7c_bad_sl req) 0)
+              (< (len req) 448) (<= ntoks 0) (> ntoks 64) (< (len meta) (shl ntoks 3)))
+        (return -1))
+      (field-put! W7CompReq op req 0 0)
+      (field-put! W7CompReq dtype req 0 -1)
+      (field-put! W7CompReq n_refs req 0 0)
+      (field-put! W7CompReq flags req 0 0)
+      (field-put! W7CompReq str_tok req 0 -1)
+      (field-put! W7CompReq f_tok0 req 0 -1)
+      (field-put! W7CompReq f_tok1 req 0 -1)
+      (field-put! W7CompReq f_tok2 req 0 -1)
+      (field-put! W7CompReq err_code req 0 0)
+      (field-put! W7CompReq err_sub req 0 0)
+      (let* ((vo i64 (call-leaf w7c_toff meta 0))
+             (vn i64 (call-leaf w7c_tlen meta 0)))
+        (if (= (call-leaf w7c_span_ok flat vo vn) 0) (return -1))
+        (let ((vsl (slice u8) (slice-sub flat vo vn)))
+          (let ((op i64 (call-leaf w7rt_compute_verb_id vsl)))
+            (if (<= op 0) (return (call-leaf w7c_fail req 1 0)))
+            (field-put! W7CompReq op req 0 op)
+            (if (<= op 17) (return (call-leaf w7c_parse_grp_a flat meta reg_h req op ntoks in_batch cur_op is_cuda)))
+            (if (<= op 31) (return (call-leaf w7c_parse_grp_b flat meta reg_h req op ntoks in_batch cur_op)))
+            (if (<= op 43) (return (call-leaf w7c_parse_grp_c flat meta reg_h req op ntoks in_batch cur_op)))
+            (return (call-leaf w7c_parse_grp_d flat meta reg_h req op ntoks in_batch cur_op is_cuda))))))
+
+    ;; Validates CUDA GEMM (is_bmm=0) or BMM (is_bmm=1) dtype, dimensions, overflow, and slot numel.
+    ;; Writes output numel (M*N or B*M*N) into out_mn[0..8). Returns 1 ok, 0 bad dtype, -1 shape/overflow.
+    ;; Uses 10 flattened ABI words.
+    (def w7rt_validate_cuda_gemm_bmm ((is_bmm i64) (dt i64) (b i64) (m i64) (n i64) (k i64)
+                                      (a_numel i64) (b_numel i64) (out_mn (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl out_mn) 0) (< (len out_mn) 8)) (return -1))
+      (if (and (!= dt 0) (!= dt 1) (!= dt 7) (!= dt 8)) (return 0))
+      (let ((eff_b i64 (if (!= is_bmm 0) b 1)))
+        (if (or (< eff_b 0) (< m 0) (< n 0) (< k 0)
+                (> eff_b 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647))
+          (return -1))
+        (if (or (!= (umulh m k) 0) (!= (umulh k n) 0) (!= (umulh m n) 0)) (return -1))
+        (let ((mk i64 (* m k)) (kn i64 (* k n)) (mn i64 (* m n)))
+          (if (or (< mk 0) (< kn 0) (< mn 0)) (return -1))
+          (if (or (!= (umulh eff_b mk) 0) (!= (umulh eff_b kn) 0) (!= (umulh eff_b mn) 0)) (return -1))
+          (let ((bmk i64 (* eff_b mk)) (bkn i64 (* eff_b kn)) (bmn i64 (* eff_b mn)))
+            (if (or (< bmk 0) (< bkn 0) (< bmn 0) (< a_numel bmk) (< b_numel bkn)) (return -1))
+            (put-u64! out_mn 0 bmn)
+            (return 1)))))
+
+    ;; Plans rt_cuda_fill execution path without touching slots/pools on capture refusal (10 ABI words).
+    ;; Returns: 0=empty, 1=d8_async, 2=d32_async, 3=d16, 4=fill_kernel_try, 5=split_words, 6=htod_chunk,
+    ;;          -1=ERR_INVALID_ARG, -2=ERR_CAPTURE.
+    (def w7rt_cuda_fill_plan ((dt i64) (numel i64) (elem (slice u8)) (is_capturing i64)
+                              (is_mock i64) (has_recsys_mod i64) (has_d16_async i64)
+                              (has_d16_v2 i64) (has_d32_async i64)) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl elem) 0) (< (len elem) 8)) (return -1))
+      (if (or (< numel 0) (< dt 0) (> dt 9)) (return -1))
+      (if (= numel 0) (return 0))
+      (let* ((es i64 (if (or (= dt 0) (= dt 2) (= dt 3)) 4
+                       (if (or (= dt 1) (= dt 4) (= dt 5)) 8
+                         (if (or (= dt 7) (= dt 8)) 2 1))))
+             (all_zero i64 1)
+             (i i64 0))
+        (while (< i es)
+          (if (!= (at elem i) 0) (set! all_zero 0))
+          (set! i (+ i 1)))
+        (if (or (= es 1) (!= all_zero 0)) (return 1))
+        (if (= es 4) (return 2))
+        (if (= es 2)
+          (if (or (!= has_d16_async 0) (and (!= has_d16_v2 0) (= is_capturing 0)))
+            (return 3)
+            (return (if (!= is_capturing 0) -2 6))))
+        ;; es == 8, non-zero pattern
+        (if (and (= is_mock 0) (or (!= has_recsys_mod 0) (= is_capturing 0))) (return 4))
+        (if (and (!= is_capturing 0) (<= numel 64) (!= has_d32_async 0)) (return 5))
+        (if (!= is_capturing 0) (return -2))
+        (return 6)))))
+
+;; Counter-based fmix32 PRNG buffer fill and CUDA fill element/chunk pattern packer.
+(def xa-w7c-fill-src ()
+  '(
+    ;; Writes numel deterministic counter-based fmix32 u32 values into dst[0..numel*4). Returns 1 ok, -1 hostile.
+    ;; Supports full RT_MAX_SLOT_BYTES / 4 (2^34 elements, 64 GiB) via shift-safe unsigned bound check.
+    (def w7rt_fill_rand_u32_buf ((dst (slice u8 mut)) (numel i64) (seed i64)) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl dst) 0) (< numel 0) (u> numel (shr (len dst) 2)))
+        (return -1))
+      (let* ((s32 i64 (bit-and seed 4294967295))
+             (s1 i64 (bit-and (* s32 2654435769) 4294967295))
+             (s2 i64 (bit-and (* s32 3266489909) 4294967295))
+             (i i64 0))
+        (while (< i numel)
+          (let ((x i64 (bit-and (* (bit-and (+ i s1) 4294967295) 2654435761) 4294967295)))
+            (set! x (bit-and (* (bit-xor x (shr x 16)) 2246822507) 4294967295))
+            (set! x (bit-and (* (bit-xor (bit-xor x (shr x 13)) s2) 3266489909) 4294967295))
+            (set! x (bit-and (bit-xor x (shr x 16)) 4294967295))
+            (put-u32! dst (shl i 2) x))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Packs scalar element bytes from raw8[0..8) according to dt into elem_out[0..8), and if len(chunk_out) > 0,
+    ;; fills min(numel, len(chunk_out)/es) repeating elements into chunk_out; returns filled byte count or -1.
+    (def w7rt_cuda_fill_pack_chunk ((dt i64) (raw8 (slice u8)) (elem_out (slice u8 mut))
+                                    (chunk_out (slice u8 mut)) (numel i64)) -> i64
+      (if (or (!= (call-leaf w7c_bad_sl raw8) 0) (!= (call-leaf w7c_bad_sl elem_out) 0)
+              (!= (call-leaf w7c_bad_sl chunk_out) 0) (< (len raw8) 8) (< (len elem_out) 8)
+              (< dt 0) (> dt 9) (< numel 0))
+        (return -1))
+      (put-u64! elem_out 0 0)
+      (let ((es i64 (if (or (= dt 0) (= dt 2) (= dt 3)) 4
+                      (if (or (= dt 1) (= dt 4) (= dt 5)) 8
+                        (if (or (= dt 7) (= dt 8)) 2 1)))))
+        (if (= dt 6)
+          (put! elem_out 0 (if (!= (at raw8 0) 0) 1 0))
+          (let ((b i64 0))
+            (while (< b es)
+              (put! elem_out b (at raw8 b))
+              (set! b (+ b 1)))))
+        (if (= (len chunk_out) 0) (return es))
+        (let* ((max_e i64 (udiv (len chunk_out) es))
+               (fe i64 (if (< numel max_e) numel max_e))
+               (i i64 0))
+          (while (< i fe)
+            (let ((b i64 0) (off i64 (* i es)))
+              (while (< b es)
+                (put! chunk_out (+ off b) (at elem_out b))
+                (set! b (+ b 1))))
+            (set! i (+ i 1)))
+          (return (* fe es)))))))
+
+;; Vulkan GEMM eligibility and overflow check (16 flattened ABI words).
+(def xa-w7c-vk-src ()
+  '(
+    ;; Validates Vulkan F32 GEMM eligibility and shape overflow (15 ABI words). Returns 1 eligible, 0 fallback to CPU.
+    (def w7rt_vk_gemm_eligible ((auto_det i64) (has_ab i64) (a_dt i64) (b_dt i64) (any_mmap i64)
+                                (m i64) (n i64) (k i64) (max_e i64) (has_hp i64) (a_n i64) (b_n i64)) -> i64
+      (if (or (!= auto_det 0) (= has_ab 0) (!= a_dt 0) (!= b_dt 0) (!= any_mmap 0) (= has_hp 0)) (return 0))
+      (if (or (<= m 0) (<= n 0) (<= k 0) (> m max_e) (> n max_e) (> k max_e)) (return 0))
+      (if (or (!= (umulh m k) 0) (!= (umulh k n) 0) (!= (umulh m n) 0)) (return 0))
+      (let ((mk i64 (* m k)) (kn i64 (* k n)) (mn i64 (* m n)))
+        (if (or (< mk 0) (< kn 0) (< mn 0) (< a_n mk) (< b_n kn)) (return 0))
+        (return 1)))))

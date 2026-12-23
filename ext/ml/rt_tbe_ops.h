@@ -2720,7 +2720,7 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
 }
 
 /* Preserve the legacy integer parser while keeping the FP8 enum off the wire. */
-static bool rt_parse_tbe_quant_mode(const char *tok, int64_t *kind) {
+static inline bool rt_parse_tbe_quant_mode(const char *tok, int64_t *kind) {
     if (rt_is_fp8(tok)) {
         *kind = RT_TBE_FP8;
         return true;

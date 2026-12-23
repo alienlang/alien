@@ -24,7 +24,7 @@
                                          "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                                          "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
                                          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
-                                         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"
+                                         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
                                          "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
