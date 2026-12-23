@@ -163,8 +163,6 @@ static UIColor *activeTintedChromeColorForNode(AMUIKitNode *n) {
   return chromeTintFor(cur);
 }
 
-static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c);
-
 /* Writes c (mode 0 AM_PROP_FG_RGBA: tinted chrome color ?: fgColor, walked for slots 1, 2, 4 only; 1 tint; 2
  * restore) to n's am_uikit_s_view_slot: 1 button title, 2 label, 3 field fgColor, 4 / 5 icon tint c / nil; -> slot. */
 static int64_t setNodeFg(AMUIKitNode *n, UIColor *c, int64_t mode) {
@@ -181,10 +179,37 @@ static int64_t setNodeFg(AMUIKitNode *n, UIColor *c, int64_t mode) {
   return s;
 }
 
+/* Restore n's own committed fg color (button title, label text, icon tint); NO for non-colored kinds. */
+static BOOL restoreNodeColor(AMUIKitNode *n) {
+  return setNodeFg(n, PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor, 2) != 0;
+}
+
+/* Tints (c) or restores v's subview tree; Typed Alien-S step: 1 title, 2 tint, 3 text, 4 restore | 8 skip subtree. */
+static void walkDescendantColors(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL restore) {
+  for (UIView *sub in v.subviews) {
+    AMUIKitNode *cn = nodeForView(vc, sub);
+    int64_t cls = [sub isKindOfClass:UIButton.class] ? 1 : [sub isKindOfClass:UIImageView.class] ? 2
+                  : [sub isKindOfClass:UILabel.class] ? 3 : 0;
+    int64_t nf = !cn ? 0 : 1 | ((cn.chromeBits & AMC_TINTED) ? 2 : 0) | (cn.isIcon ? 4 : 0) |
+                           (cn.kind == AM_VIEW_BUTTON ? 8 : 0);
+    int64_t st = am_uikit_s_tint_step(cls, nf, restore ? 1 : 0);
+    if ((st & 7) == 1)
+      [(UIButton *)sub setTitleColor:c forState:UIControlStateNormal];
+    else if ((st & 7) == 2)
+      sub.tintColor = c;
+    else if ((st & 7) == 3)
+      ((UILabel *)sub).textColor = c;
+    else if ((st & 7) == 4)
+      (void)restoreNodeColor(cn);
+    if (!(st & 8))
+      walkDescendantColors(vc, sub, c, restore);
+  }
+}
+
 /* Tinted chrome color on n itself (images: icons only), else on its subview tree. */
 static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UIColor *c) {
   if (setNodeFg(n, c, 1) == 0)
-    tintIOSDescendants(vc, n.view, c);
+    walkDescendantColors(vc, n.view, c, NO);
 }
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
@@ -201,8 +226,7 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
   double io[6] = {b.origin.x, b.origin.y, b.size.width, b.size.height, sa.top, sa.bottom};
   if (am_uikit_s_chrome_frame(CHROME_ID(n), io) == 3) {
     n.blurView.layer.cornerRadius = io[4];
-    if (@available(iOS 13.0, *))
-      n.blurView.layer.cornerCurve = kCACornerCurveContinuous;
+    n.blurView.layer.cornerCurve = kCACornerCurveContinuous;
     n.blurView.clipsToBounds = YES;
     n.blurView.layer.borderWidth = 0.5;
     n.blurView.layer.borderColor = [[UIColor separatorColor] colorWithAlphaComponent:0.35].CGColor;
@@ -211,39 +235,6 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (CHROME_ID(n) == AMC_GLASS_PILL) {
     n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
     n.blurView.clipsToBounds = YES;
-  }
-}
-
-
-static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c) {
-  for (UIView *sub in v.subviews) {
-    AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && (cn.chromeBits & AMC_TINTED))
-      continue;
-    if ([sub isKindOfClass:[UIButton class]]) {
-      [(UIButton *)sub setTitleColor:c forState:UIControlStateNormal];
-      continue;
-    }
-    if ([sub isKindOfClass:[UIImageView class]] && (!cn || cn.isIcon)) {
-      sub.tintColor = c;
-    } else if ([sub isKindOfClass:[UILabel class]]) {
-      ((UILabel *)sub).textColor = c;
-    }
-    tintIOSDescendants(vc, sub, c);
-  }
-}
-
-/* Restore n's own committed fg color (button title, label text, icon tint); NO for non-colored kinds. */
-static BOOL restoreNodeColor(AMUIKitNode *n) {
-  return setNodeFg(n, PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor, 2) != 0;
-}
-
-static void restoreIOSDescendantColors(AMUIKitViewController *vc, UIView *v) {
-  for (UIView *sub in v.subviews) {
-    AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && ((cn.chromeBits & AMC_TINTED) || (restoreNodeColor(cn) && cn.kind == AM_VIEW_BUTTON)))
-      continue;
-    restoreIOSDescendantColors(vc, sub);
   }
 }
 
@@ -274,9 +265,8 @@ static void applyChromeStyle(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dar
   }
   if (f & AMS_SHADOW) ly.shadowOpacity = (float)s[3];
   if (f & AMS_RADIUS) ly.cornerRadius = s[6];
-  if (@available(iOS 13.0, *)) {
-    if (f & AMS_CONTINUOUS) ly.cornerCurve = kCACornerCurveContinuous;
-  }
+  if (f & AMS_CONTINUOUS)
+    ly.cornerCurve = kCACornerCurveContinuous;
   if (((f >> 9) & 3) && !n.blurView) {
     const UIBlurEffectStyle bs[3] = {UIBlurEffectStyleSystemMaterial, UIBlurEffectStyleSystemChromeMaterial,
                                      UIBlurEffectStyleSystemUltraThinMaterialDark};
@@ -305,36 +295,29 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
     __weak AMUIKitViewController *wvc = vc;
     dispatch_async(dispatch_get_main_queue(), ^{
       AMUIKitViewController *svc = wvc;
-      if (svc) {
-        svc.themeSwitching = NO;
-        [svc setNeedsStatusBarAppearanceUpdate];
-      }
+      svc.themeSwitching = NO;
+      [svc setNeedsStatusBarAppearanceUpdate];
     });
   }
   vc.view.backgroundColor = canvas;
   n.view.backgroundColor = canvas;
-  if (styleChanged) {
-    AMUIKitNode *other;
-    for (uint32_t i = 0; (other = node_map_next(&vc->_nodes, &i));) {
-      if (other != n && CHROME_ID(other) == AMC_CARD) {
-        applyChromeStyle(vc, other, dark);
-      }
-    }
-  }
+  AMUIKitNode *other;
+  for (uint32_t i = 0; styleChanged && (other = node_map_next(&vc->_nodes, &i));)
+    if (other != n && CHROME_ID(other) == AMC_CARD)
+      applyChromeStyle(vc, other, dark);
   [CATransaction commit];
 }
 
 static void restoreTintedChromeSubtree(AMUIKitViewController *vc, AMUIKitNode *n) {
-  if (!restoreNodeColor(n)) restoreIOSDescendantColors(vc, n.view);
+  if (!restoreNodeColor(n))
+    walkDescendantColors(vc, n.view, nil, YES);
 }
 
 static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   NSString *oldRole = n.chromeRole;
   int64_t oldBits = n.chromeBits;
-  if (n.blurView) {
-    [n.blurView removeFromSuperview];
-    n.blurView = nil;
-  }
+  [n.blurView removeFromSuperview];
+  n.blurView = nil;
   n.chromeRole = nil;
   n.chromeBits = 0;
   n.chromeTinted = NO;
@@ -347,22 +330,18 @@ static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   v.layer.shadowOpacity = 0.0f;
   v.layer.shadowRadius = 0.0;
   v.layer.shadowOffset = CGSizeZero;
-  if (oldBits & AMC_TINTED) {
-    UIColor *ancTint = activeTintedChromeColorForNode(n.parent);
-    if (ancTint) {
-      applyTintedChromeColor(vc, n, ancTint);
-    } else {
-      restoreTintedChromeSubtree(vc, n);
-    }
-  }
+  UIColor *ancTint = (oldBits & AMC_TINTED) ? activeTintedChromeColorForNode(n.parent) : nil;
+  if (ancTint)
+    applyTintedChromeColor(vc, n, ancTint);
+  else if (oldBits & AMC_TINTED)
+    restoreTintedChromeSubtree(vc, n);
 }
 
 /* role = x of ui_str with UTF-8 bytes (b, bl). */
 static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role, const uint8_t *b, uint16_t bl) {
   BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
-  if (!sameRole && n.chromeRole.length) {
+  if (!sameRole && n.chromeRole.length)
     clearChromeRole(vc, n);
-  }
   n.chromeRole = role;
   if (!sameRole) {
     n.chromeBits = am_uikit_s_chrome_bits(b, bl); /* ASCII 8..23 B chrome:* roles only */

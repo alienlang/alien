@@ -1269,3 +1269,69 @@ expand=arrow.up.left.and.arrow.down.right
       ((>= p 30) (return (if (and (<= p 32) (= kind 6)) (call-leaf am_uikit_tf_route p x) 0)))
       ((or (= p 16) (= p 19) (and (>= p 27) (<= p 29)) (< p 1)) (return 0))
       (t (return 1)))))
+
+;; ios_index_hash(k) & mask over u32 key k: k ^= k >> 16, k *= 0x7feb352d (mod 2^32), k ^ (k >> 15).
+(def- am_uikit_node_hash ((k i64) (mask i64)) -> i64
+  (let* ((k1 i64 (bit-xor k (shr k 16))) (k2 i64 (bit-and (* k1 2146121005) 4294967295)))
+    (return (bit-and (bit-xor k2 (shr k2 15)) mask))))
+
+;; Probe for key over cap 16 B entries (key at u32 word 4 i): its bucket, else the empty bucket ending its chain;
+;; a full table without key (bounded to cap probes) -> -1.
+(def- am_uikit_node_probe ((e (ptr u32)) (cap i64) (key i64)) -> i64
+  (let ((mask i64 (- cap 1)) (i i64 (call-leaf am_uikit_node_hash key (- cap 1))) (steps i64 0))
+    (while (< steps cap)
+      (let ((k i64 (ptr-load-u32 e (shl i 2))))
+        (if (or (= k 0) (= k key)) (return i)))
+      (set! i (bit-and (+ i 1) mask))
+      (set! steps (+ steps 1)))
+    (return -1)))
+
+;; One backward-shift step for the hole: scanning from hole + 1, the first key whose home bucket does not lie in
+;; (hole, i] moves into the hole and its bucket i (the new hole) is returned; at the chain end (an empty key, or cap
+;; scanned buckets) the hole key is cleared -> -1.
+(def- am_uikit_node_shift ((e (ptr u32 mut)) (cap i64) (hole i64)) -> i64
+  (let ((mask i64 (- cap 1)) (i i64 (bit-and (+ hole 1) (- cap 1))) (steps i64 1))
+    (while (< steps cap)
+      (let ((k i64 (ptr-load-u32 e (shl i 2))))
+        (if (= k 0) (break))
+        (let ((h i64 (call-leaf am_uikit_node_hash k mask)))
+          (if (< (bit-and (- hole h) mask) (bit-and (- i h) mask))
+            (progn
+              (ptr-put-u32! e (shl hole 2) k)
+              (return i)))))
+      (set! i (bit-and (+ i 1) mask))
+      (set! steps (+ steps 1)))
+    (ptr-put-u32! e (shl hole 2) 0)
+    (return -1)))
+
+;; AMUIKitNodeMap key index over cap 16 B {u32 key, pad, ARC value} entries (the value words are never touched): op 0
+;; probes for key a (1..2^32 - 1), op 1 runs one backward-shift erase step for hole a (0..cap - 1). NULL, a cap that
+;; is not a power of 2 in 1..2^31, an out-of-range a or a bad op -> -1.
+(def am_uikit_s_node_index ((e (ptr u32 mut)) (cap i64) (a i64) (op i64)) -> i64
+  (if (or (ptr-null? e) (< cap 1) (> cap 2147483648) (!= (bit-and cap (- cap 1)) 0)) (return -1))
+  (let ((r i64 -1))
+    (if (and (= op 0) (>= a 1) (<= a 4294967295)) (set! r (call-leaf am_uikit_node_probe e cap a)))
+    (if (and (= op 1) (>= a 0) (< a cap)) (set! r (call-leaf am_uikit_node_shift e cap a)))
+    (return r)))
+
+;; Descendant color walk step for a subview of UIView class cls (0 other, 1 UIButton, 2 UIImageView, 3 UILabel) with
+;; node flags nf (0 none, else 1 | 2 AMC_TINTED | 4 icon | 8 AM_VIEW_BUTTON kind): restore 0 tints (1 button title |
+;; 8, 2 image tint unless a non-icon node, 3 label text), restore 1 restores a node's committed fg (4, | 8 for a
+;; button kind); a tinted node -> 8 (its subtree keeps its own colors). | 8 skips the subtree. Bad input -> -1.
+(def am_uikit_s_tint_step ((cls i64) (nf i64) (restore i64)) -> i64
+  (if (or (< cls 0) (> cls 3) (< nf 0) (> nf 15) (and (> nf 0) (= (bit-and nf 1) 0)) (< restore 0) (> restore 1))
+    (return -1))
+  (cond
+    ((= (bit-and nf 3) 3) (return 8))
+    ((= restore 1) (return (if (= nf 0) 0 (bit-or 4 (bit-and nf 8)))))
+    ((= cls 1) (return 9))
+    ((and (= cls 2) (or (= nf 0) (!= (bit-and nf 4) 0))) (return 2))
+    ((= cls 3) (return 3))
+    (t (return 0))))
+
+;; Hot reload delta output capacity: base + 2 * delta + 4096 B of patch room capped at mx (AM_BC_MAX_BYTES); a base or
+;; delta outside 1..mx, or mx outside 1..2^40 -> -1.
+(def am_uikit_s_delta_cap ((base i64) (delta i64) (mx i64)) -> i64
+  (if (or (< mx 1) (> mx 1099511627776) (< base 1) (> base mx) (< delta 1) (> delta mx)) (return -1))
+  (let ((c i64 (+ (+ base (* delta 2)) 4096)))
+    (return (if (> c mx) mx c))))

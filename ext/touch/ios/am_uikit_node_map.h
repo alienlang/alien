@@ -3,6 +3,7 @@
 #define ALIEN_TOUCH_UIKIT_NODE_MAP_H
 
 #include "am_ios_index.h"
+#include "am_ios_leaf_s.h"
 #include <stdlib.h>
 
 @class AMUIKitNode;
@@ -11,27 +12,30 @@ typedef struct {
   uint32_t key;
   AMUIKitNode *__strong value;
 } AMUIKitNodeEntry;
+_Static_assert(sizeof(AMUIKitNodeEntry) == 16U && offsetof(AMUIKitNodeEntry, key) == 0U, "am_uikit_s_node_index");
 
 typedef struct {
   AMUIKitNodeEntry *entries;
   uint32_t cap, count;
 } AMUIKitNodeMap;
 
-static inline uint32_t node_map_probe(const AMUIKitNodeMap *map, uint32_t key) {
-  uint32_t mask = map->cap - 1U, i = ios_index_hash(key) & mask;
-  while (map->entries[i].key && map->entries[i].key != key) i = (i + 1U) & mask;
-  return i;
+/* Typed Alien-S: key's bucket, else the empty one ending its chain; -1 for key 0 or no table. */
+static inline int64_t node_map_probe(const AMUIKitNodeMap *map, uint32_t key) {
+  return am_uikit_s_node_index((uint32_t *)(void *)map->entries, map->cap, key, 0);
 }
 
 static inline AMUIKitNode *node_map_get(const AMUIKitNodeMap *map, uint32_t key) {
-  return key && map->count ? map->entries[node_map_probe(map, key)].value : NULL;
+  int64_t i = map->count ? node_map_probe(map, key) : -1;
+  return i >= 0 ? map->entries[i].value : NULL;
 }
 
 /* Callers reserve and check absence before adding a nonzero key. */
 static inline void node_map_add(AMUIKitNodeMap *map, uint32_t key, AMUIKitNode *value) {
-  AMUIKitNodeEntry *entry = &map->entries[node_map_probe(map, key)];
-  entry->key = key;
-  entry->value = value;
+  int64_t i = node_map_probe(map, key);
+  if (i < 0)
+    return;
+  map->entries[i].key = key;
+  map->entries[i].value = value;
   ++map->count;
 }
 
@@ -64,24 +68,16 @@ static inline bool node_map_reserve_insert(AMUIKitNodeMap *map) {
   return true;
 }
 
-/* Backward-shift erase; keep removed ARC node alive until probe chain is repaired. */
+/* Backward-shift erase (leaf step: next hole, -1 at chain end); keep removed ARC node alive until chain is repaired. */
 static inline void node_map_erase(AMUIKitNodeMap *map, uint32_t key) {
-  if (!key || !map->count) return;
-  uint32_t mask = map->cap - 1U, hole = node_map_probe(map, key);
-  AMUIKitNodeEntry *entries = map->entries;
-  if (!entries[hole].key) return;
-  __attribute__((objc_precise_lifetime)) AMUIKitNode *removed = entries[hole].value;
+  int64_t hole = map->count ? node_map_probe(map, key) : -1;
+  if (hole < 0 || !map->entries[hole].key)
+    return;
+  __attribute__((objc_precise_lifetime)) AMUIKitNode *removed = map->entries[hole].value;
   (void)removed;
-  for (uint32_t i = (hole + 1U) & mask; entries[i].key; i = (i + 1U) & mask) {
-    uint32_t h = ios_index_hash(entries[i].key) & mask;
-    if (((hole - h) & mask) < ((i - h) & mask)) {
-      entries[hole].key = entries[i].key;
-      entries[hole].value = entries[i].value;
-      hole = i;
-    }
-  }
-  entries[hole].key = 0;
-  entries[hole].value = NULL;
+  for (int64_t i; (i = am_uikit_s_node_index((uint32_t *)(void *)map->entries, map->cap, hole, 1)) >= 0; hole = i)
+    map->entries[hole].value = map->entries[i].value;
+  map->entries[hole].value = NULL;
   --map->count;
 }
 
