@@ -733,6 +733,108 @@
                (wf/wavelet-vec-finite? (w2/cwtcomplex-re scwt))
                (wf/wavelet-vec-finite? (w2/cwtcomplex-im scwt)))))))))
 
+;; Verifies analytical complex Morlet CWT response at residues [1, 2, 3] across all scales (complementing check-tri-oracle-scales on [0, 37, 4097]).
+(def- check-tri-oracle-6 ((re f64-vec) (im f64-vec) (sc f64-vec) (s i64) (ns i64) (n i64)
+                          (w1 f64) (w2 f64) (w3 f64)) -> bool
+  (if (fx>= s ns) t
+    (let* ((a (f64-vec-ref sc s)) (row (fx* s n))
+           (ok1 (let ((o (tri-tone-oracle a 1 w1 w2 w3)))
+                  (and (f64< (f64-abs (f64- (f64-vec-ref re (fx+ row 1)) (car o))) 1.0e-9)
+                       (f64< (f64-abs (f64- (f64-vec-ref im (fx+ row 1)) (cdr o))) 1.0e-9))))
+           (ok2 (let ((o (tri-tone-oracle a 2 w1 w2 w3)))
+                  (and (f64< (f64-abs (f64- (f64-vec-ref re (fx+ row 2)) (car o))) 1.0e-9)
+                       (f64< (f64-abs (f64- (f64-vec-ref im (fx+ row 2)) (cdr o))) 1.0e-9))))
+           (ok3 (let ((o (tri-tone-oracle a 3 w1 w2 w3)))
+                  (and (f64< (f64-abs (f64- (f64-vec-ref re (fx+ row 3)) (car o))) 1.0e-9)
+                       (f64< (f64-abs (f64- (f64-vec-ref im (fx+ row 3)) (cdr o))) 1.0e-9)))))
+      (and ok1 ok2 ok3 (check-tri-oracle-6 re im sc (fx+ s 1) ns n w1 w2 w3)))))
+
+;; Verifies 0-ULP serial/parallel parity and FFT overflow error propagation for one (n, ns) boundary case.
+(def- check-cwt-threshold-case ((n i64) (sc f64-vec)) -> bool
+  (let* ((ns (f64-vec-len sc))
+         (sig (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make n -0.0) 0 1.25) (fx/ n 2) -0.75) (fx- n 1) 0.5))
+         (ok-par
+          (match (w2/cwt-morlet sig sc 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par sig sc 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (fx= (f64-vec-len (w2/cwtcomplex-re scwt)) (fx* ns n))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))))))))
+         (big (f64-vec-make n 1.0e308))
+         (ok-err
+          (and
+            (match (w2/cwt-morlet big sc 6.0)
+              ((res/Err msg) (equal msg "fft: numerical overflow"))
+              ((res/Ok _) nil))
+            (match (w2/cwt-morlet-par big sc 6.0)
+              ((res/Err msg) (equal msg "fft: numerical overflow"))
+              ((res/Ok _) nil)))))
+    (and ok-par ok-err)))
+
+;; Pins both sides of the parallel-init thresholds (n=255 vs 256, ns=3 vs 4) for 0-ULP parity and error propagation.
+(def- check-cwt-par-init-thresholds () -> bool
+  (let ((sc3 (f64-vec-from-list (list 2.0 4.5 9.0)))
+        (sc4 (f64-vec-from-list (list 2.0 4.5 9.0 16.0))))
+    (and (check-cwt-threshold-case 255 sc3)
+         (check-cwt-threshold-case 255 sc4)
+         (check-cwt-threshold-case 256 sc3)
+         (check-cwt-threshold-case 256 sc4))))
+
+;; Verifies ph=7/ph=9 fused AVX-512 kernels (run=128/512/2048), cmul13, bre-reused-for-psi dirty-buffer
+;; safety across heavy/tiny/empty bands, -0.0 lanes, prime length n=16381, and par-let init error propagation.
+(def- check-cwt-ph7-cmul13-dirty-psi () -> bool
+  (let* ((n 16384)
+         (dw (f64/ 6.283185307179586 (f64 n)))
+         (w1 (f64* 641.0 dw)) (w2 (f64* 1061.0 dw)) (w3 (f64* 2713.0 dw))
+         (sig (fill-tri-tone (f64-vec-make n -0.0) 0 n w1 w2 w3))
+         (u1 (f64* 97.0 dw)) (u2 (f64* 137.0 dw)) (u3 (f64* 263.0 dw))
+         (sig128 (fill-tri-tone (f64-vec-make n -0.0) 0 n u1 u2 u3))
+         (sc128 (f64-vec-from-list (list 110.0 115.0 120.0 130.0)))
+         (sc-mix (f64-vec-from-list (list 2.0 7.5 1.0e9 26.5 400.0 115.0 8.5 35.0)))
+         (sc-ora (f64-vec-from-list (list 7.5 8.5 26.5 30.0 115.0 120.0 2.5 55.0)))
+         (ok-ora
+          (match (w2/cwt-morlet sig sc-ora 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par sig sc-ora 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+                     (check-tri-oracle-scales (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc-ora 0 8 n w1 w2 w3)
+                     (check-tri-oracle-6 (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc-ora 0 8 n w1 w2 w3)))))))
+         (ok-run128
+          (match (w2/cwt-morlet sig128 sc128 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par sig128 sc128 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+                     (check-tri-oracle-scales (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc128 0 4 n u1 u2 u3)
+                     (check-tri-oracle-6 (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc128 0 4 n u1 u2 u3)))))))
+         (ok-mix
+          (let ((sprime (f64-vec-set (f64-vec-set (f64-vec-make 16381 -0.0) 17 1.25) 16380 -0.75)))
+            (match (w2/cwt-morlet sprime sc-mix 6.0)
+              ((res/Err _) nil)
+              ((res/Ok scwt)
+               (match (w2/cwt-morlet-par sprime sc-mix 6.0)
+                 ((res/Err _) nil)
+                 ((res/Ok pcwt)
+                  (and (fx= (f64-vec-len (w2/cwtcomplex-re scwt)) (fx* 8 16381))
+                       (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                       (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt)))))))))
+         (ok-err
+          (let ((big (f64-vec-make n 1.0e308)) (sc4 (f64-vec-from-list (list 2.0 7.5 26.5 115.0))))
+            (match (w2/cwt-morlet-par big sc4 6.0)
+              ((res/Err msg) (equal msg "fft: numerical overflow"))
+              ((res/Ok _) nil)))))
+    (and ok-ora ok-run128 ok-mix ok-err)))
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
@@ -745,6 +847,8 @@
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
   (assert! (check-cwt-4s-par-parity) "cwt 4s m=4096 serial/parallel parity")
   (assert! (check-cwt-4s-16k-phases) "cwt 4s m=16384 ph2/ph8/ph10 oracle and parity")
+  (assert! (check-cwt-par-init-thresholds) "cwt par-init n=255/256 ns=3/4 threshold parity")
+  (assert! (check-cwt-ph7-cmul13-dirty-psi) "cwt ph7/ph9 cmul13 dirty psi and -0.0/prime parity")
   (assert! (check-cwt-nb16-padded-serpentine) "cwt nb=16 m=32768 ns=32 padded n=24577 serpentine parity")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
@@ -763,6 +867,8 @@
   (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
   (assert! (check-cwt-4s-16k-phases) "cwt 4s m=16384 ph2/ph8/ph10 oracle and parity")
+  (assert! (check-cwt-par-init-thresholds) "cwt par-init n=255/256 ns=3/4 threshold parity")
+  (assert! (check-cwt-ph7-cmul13-dirty-psi) "cwt ph7/ph9 cmul13 dirty psi and -0.0/prime parity")
   (assert! (check-cwt-nb16-padded-serpentine) "cwt nb=16 m=32768 ns=32 padded n=24577 serpentine parity")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
