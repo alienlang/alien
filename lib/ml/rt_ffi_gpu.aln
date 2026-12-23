@@ -41,6 +41,7 @@
           gpu-transport-download-raw! gpu-transport-free!
           gpu-transport-ext-multi! gpu-transport-plan-run!
           gpu-transport-close!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h)
@@ -149,29 +150,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Maps a V1 dtype name to its RT_FFI dtype code, or -1 when unknown.
-  (def- dtype-code ((dt str)) -> i64
-    (cond
-      ((equal dt "f32") 0)
-      ((equal dt "f64") 1)
-      ((equal dt "i32") 2)
-      ((equal dt "u32") 3)
-      ((equal dt "i64") 4)
-      ((equal dt "u64") 5)
-      ((equal dt "bool") 6)
-      ((equal dt "f16") 7)
-      ((equal dt "bf16") 8)
-      ((equal dt "u8") 9)
-      (t -1)))
-
-  ;; Element byte width of an RT_FFI dtype code.
-  (def- dtype-bytes ((code i64)) -> i64
-    (cond
-      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
-      ((or (fx= code 6) (fx= code 9)) 1)
-      ((or (fx= code 7) (fx= code 8)) 2)
-      (t 4)))
 
   ;; True when s contains NUL, LF, or CR framing bytes.
   (def- has-ctl-p ((s str)) -> bool
@@ -514,13 +492,13 @@
 
   ;; Allocates and uploads a new tensor from raw little-endian bytes, returning (ok . handle).
   (def ffi-gpu-upload-new! ((ctx FfiGpuCtx) (dtype str) (numel i64) (raw str)) -> (pair sym any) !ffi
-    (let ((code (dtype-code dtype)))
+    (let ((code (_iu/ml-dtype-code dtype)))
       (cond
         ((dead-p ctx) (dead-err "ffi-gpu-upload-new!"))
         ((fx< code 0) (cons 'err (cat "ffi-gpu-upload-new!: unknown dtype " dtype)))
         ((or (fx< numel 0)
-             (not (fx= (fxmod (len raw) (dtype-bytes code)) 0))
-             (not (fx= (fx/ (len raw) (dtype-bytes code)) numel)))
+             (not (fx= (fxmod (len raw) (_iu/ml-dtype-bytes code)) 0))
+             (not (fx= (fx/ (len raw) (_iu/ml-dtype-bytes code)) numel)))
          (cons 'err "ffi-gpu-upload-new!: byte length mismatch"))
         (t
          (let* ((n (len raw))
@@ -649,13 +627,13 @@
     (if (null items)
       acc
       (let* ((it (car items))
-             (code (dtype-code (car it)))
+             (code (_iu/ml-dtype-code (car it)))
              (numel (nth 1 it))
              (raw (nth 2 it))
              (n (len raw)))
         (if (or (fx< code 0) (fx< numel 0)
-                (not (fx= (fxmod n (dtype-bytes code)) 0))
-                (not (fx= (fx/ n (dtype-bytes code)) numel)))
+                (not (fx= (fxmod n (_iu/ml-dtype-bytes code)) 0))
+                (not (fx= (fx/ n (_iu/ml-dtype-bytes code)) numel)))
           -1
           (multi-new-total (cdr items) (fx+ acc n))))))
 
@@ -664,7 +642,7 @@
     (if (null items)
       off
       (let* ((it (car items))
-             (code (dtype-code (car it)))
+             (code (_iu/ml-dtype-code (car it)))
              (numel (nth 1 it))
              (raw (nth 2 it))
              (n (len raw))

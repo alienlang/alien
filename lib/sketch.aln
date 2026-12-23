@@ -8,6 +8,7 @@
           bloom-new bloom-add bloom-add-batch bloom-contains? bloom-count-range bloom-contains-batch bloom-merge bloom-serialize bloom-deserialize
           td-new td-add td-quantile td-cdf td-merge
           reservoir-new reservoir-add reservoir-add-batch reservoir-values reservoir-merge)
+  (import internal_util :only (u64->fx))
 
   ;; An exact 64-bit word as two unsigned 32-bit limbs, least significant first.
   (type Word64 (pair i64 i64))
@@ -55,10 +56,6 @@
            (let ((s (bytes-u64 n))) (values (bytes-u32-at s 0) (bytes-u32-at s 4)))
            (values -1 0))))
       (t (values -1 0))))
-
-  ;; Narrow a fixnum-safe u64 result (< 2^60, e.g. u64-and u32 or u64-shr >= 4) to i64; tag0 elides the branch.
-  (defmacro u64->fx (x)
-    `(let ((uf--x ,x)) (if (fixnump uf--x) uf--x 0)))
 
   ;; Inline native 64-bit MurmurHash64A for any signed 64-bit fixnum key k and seed limbs (sl, sh); keeps all u64
   ;; intermediates strictly inside the local elideu64 chain so zero BigInts are boxed or unboxed across loop headers.

@@ -32,6 +32,7 @@
           swish-ln-open swish-ln-wrap swish-ln-live-p swish-ln-close
           swish-ln-upload-bytes swish-ln-download-bytes swish-ln-free swish-ln-stats
           swish-ln-prepare! swish-ln-fwd! swish-ln-bwd!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_swish_ln.h)
@@ -167,13 +168,6 @@
   (def- i32-range-p ((x i64)) -> bool
     (and (fx>= x -2147483648) (fx<= x 2147483647)))
 
-  ;; Returns t if string s contains an embedded NUL byte.
-  (def- has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-byte-loop s (fx+ i 1) n))))
-
   ;; Maps a dtype symbol to its RT_FFI_* integer code (-1 if unknown).
   (def- sln-dtype-code ((dt sym)) -> i64
     (let ((s (symbol-to-string dt)))
@@ -271,7 +265,7 @@
   ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
   (def swish-ln-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
     (cond
-      ((has-nul-byte-loop backend 0 (len backend)) (cons 'err "swish-ln-open: backend contains NUL byte"))
+      ((_iu/has-nul-byte-loop backend 0 (len backend)) (cons 'err "swish-ln-open: backend contains NUL byte"))
       ((not (i32-range-p device-id)) (cons 'err "swish-ln-open: device-id out of i32 range"))
       ((not (i32-range-p threads)) (cons 'err "swish-ln-open: threads out of i32 range"))
       (t

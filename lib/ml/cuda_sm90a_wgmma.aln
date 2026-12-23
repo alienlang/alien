@@ -37,6 +37,7 @@
           wgmma-open wgmma-wrap wgmma-live-p wgmma-close
           wgmma-upload-bytes wgmma-download-bytes wgmma-free wgmma-stats
           wgmma-prepare! wgmma-jagged-attn-fwd! wgmma-grouped-gemm!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_sm90a_wgmma.h)
@@ -183,13 +184,6 @@
   (def- valid-head-dim-p ((d i64)) -> bool
     (or (fx= d 64) (fx= d 128) (fx= d 192) (fx= d 256)))
 
-  ;; Returns t if string s contains an embedded NUL byte.
-  (def- has-nul-byte-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-byte-loop s (fx+ i 1) n))))
-
   ;; Maps a dtype symbol to its RT_FFI_* integer code (-1 if unknown).
   (def- wgmma-dtype-code ((dt sym)) -> i64
     (let ((s (symbol-to-string dt)))
@@ -303,7 +297,7 @@
   ;; Creates a new in-process runtime session on backend ("cpu", "cuda", or "auto").
   (def wgmma-open ((backend str) (device-id i64) (threads i64)) -> (pair sym any) !ffi
     (cond
-      ((has-nul-byte-loop backend 0 (len backend)) (cons 'err "wgmma-open: backend contains NUL byte"))
+      ((_iu/has-nul-byte-loop backend 0 (len backend)) (cons 'err "wgmma-open: backend contains NUL byte"))
       ((not (i32-range-p device-id)) (cons 'err "wgmma-open: device-id out of i32 range"))
       ((not (i32-range-p threads)) (cons 'err "wgmma-open: threads out of i32 range"))
       (t

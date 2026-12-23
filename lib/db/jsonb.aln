@@ -17,6 +17,7 @@
   (import result :as res)
   (import db.types :as dbt)
   (import db.btree :as bt)
+  (import internal_util :as _iu)
 
   ;; == 0. Constants, Binary Helpers & Utility Functions ==
 
@@ -453,22 +454,6 @@
           -1
           (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
 
-  ;; Append a Unicode code point cp as UTF-8 bytes to sb.
-  (def- push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte!
-         (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))) (fxor 128 (fxand (fxshr cp 6) 63)))
-         (fxor 128 (fxand cp 63))))
-      (t
-       (strbuf-push-byte!
-         (strbuf-push-byte!
-           (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))) (fxor 128 (fxand (fxshr cp 12) 63)))
-           (fxor 128 (fxand (fxshr cp 6) 63)))
-         (fxor 128 (fxand cp 63))))))
-
   ;; Scan raw JSON string starting after opening quote; fast path when no backslash escapes. Returns the
   ;; closing quote index of an all-ASCII body, -3 - index when the body holds bytes >= 0x80 (the caller must
   ;; UTF-8 validate it), -1 when unterminated, or -2 at a backslash or control byte.
@@ -521,12 +506,12 @@
                            (let ((lo (parse-hex4 s (fx+ j 7) n)))
                              (if (and (fx>= lo 56320) (fx<= lo 57343))
                                (let ((full (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
-                                 (parse-str-esc s (fx+ j 11) n (push-utf8! sb full)))
+                                 (parse-str-esc s (fx+ j 11) n (_iu/push-utf8! sb full)))
                                (res/Err (dbt/DbErrSql "jsonb: invalid low surrogate"))))
                            (res/Err (dbt/DbErrSql "jsonb: unpaired high surrogate"))))
                         ((and (fx>= cp 56320) (fx<= cp 57343))
                          (res/Err (dbt/DbErrSql "jsonb: unpaired low surrogate")))
-                        (t (parse-str-esc s (fx+ j 5) n (push-utf8! sb cp))))))
+                        (t (parse-str-esc s (fx+ j 5) n (_iu/push-utf8! sb cp))))))
                    (t (res/Err (dbt/DbErrSql "jsonb: unknown escape"))))))))
           (t (parse-str-esc s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 

@@ -4,7 +4,6 @@
 (module ml.fuse_rt_util
   (import str :as s)
   (import common_util :as _cu)
-  (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
@@ -17,6 +16,7 @@
          collect-donate-handles is-view-op-node-p collect-fast-input-hs caught-msg uniform-const-val-loop
          plan-const-fill-line build-node-map-loop collect-io-nodes-loop build-direct-steps-loop
          wrap-output-tensors)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar wire formatting and i64 list helpers
@@ -26,18 +26,6 @@
   (def- u16-to-hex4 ((v i64)) -> str
     (let ((u (fxand v 65535)))
       (cat (_cu/hex-nibble (fxshr u 12))
-           (_cu/hex-nibble (fxshr u 8))
-           (_cu/hex-nibble (fxshr u 4))
-           (_cu/hex-nibble u))))
-
-  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (_cu/hex-nibble (fxshr u 28))
-           (_cu/hex-nibble (fxshr u 24))
-           (_cu/hex-nibble (fxshr u 20))
-           (_cu/hex-nibble (fxshr u 16))
-           (_cu/hex-nibble (fxshr u 12))
            (_cu/hex-nibble (fxshr u 8))
            (_cu/hex-nibble (fxshr u 4))
            (_cu/hex-nibble u))))
@@ -59,10 +47,10 @@
       ((eq dt 'bf16)
        (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
       ((eq dt 'f32)
-       (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
+       (cons 'ok (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
       ((eq dt 'f64)
        (let ((bits (bc/f64-to-bits (to-f64 val))))
-         (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))
+         (cons 'ok (cat "0x" (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits))))))
       ((eq dt 'bool)
        (cons 'ok (if (or (null val) (and (fixnump val) (fx= val 0))) "0" "1")))
       (t (cons 'ok (str val)))))

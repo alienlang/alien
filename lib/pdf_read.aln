@@ -25,15 +25,6 @@
   (import pdf_filter :as pf)
   (import pdf_enc :as pe) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
-
   ;; ---------------------------------------------------------------------------
   ;; Document model
   ;; ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@
           ja-call! ja-upload-cu! ja-update-cu!
           ja-cu-seqlens ja-total ja-max-len ja-hstu-alpha ja-hstu-inv-n ja-opts->toks
           ja-zipf-lens ja-skewed-lens)
+  (import internal_util :as _iu)
 
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
@@ -201,9 +202,6 @@
                          (ab-scale f64) (out-inv-scale f64)) -> (pair sym any) (!io !net !try)
     (tc-rpc! sess (ja-tc-dense-bmm-cmd x y offsets out in-fmt out-fmt k n trans-y silu ab-scale out-inv-scale)))
 
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; Validates that lens is non-empty and all lengths are >= 0; returns "" or an error string.
   (def- lens-nonneg-error ((lens (list i64)) (i i64)) -> str
     (cond
@@ -218,7 +216,7 @@
         (cons 'err (cat "ja-upload-cu!: " ve))
         (let* ((cu (ja-cu-seqlens lens))
                ((v !i32-vec) (i32-vec-make (length cu) 0)))
-          (rt/rt-upload-i32 sess (fill-i32 cu v 0))))))
+          (rt/rt-upload-i32 sess (_iu/fill-i32 cu v 0))))))
 
   ;; Rewrites cu_seqlens in place (stream-ordered copy) so captured CUDA Graphs replay new lengths.
   (def ja-update-cu! ((sess rt/RtSession) (dst i64) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)

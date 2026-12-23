@@ -43,6 +43,7 @@
     init-daemons-loop! spawn-worker-actors-loop
     pvec-fill-i64 pvec-fill-str inflight-init
     resolve-engine safe-manifest-rel-path-p resolve-recommend!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Daemon process management (#230: exact PIDs, reap-once, session-dir cleanup)
@@ -144,21 +145,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Daemon startup and transport negotiation
   ;; ---------------------------------------------------------------------------
-
-  ;; Maps a V1 dtype name string to its binary SHM RtDtype code, or -1 if unknown.
-  (def- shm-dtype-code ((dt-s str)) -> i64
-    (cond
-      ((equal dt-s "f32") 0)
-      ((equal dt-s "f64") 1)
-      ((equal dt-s "i32") 2)
-      ((equal dt-s "u32") 3)
-      ((equal dt-s "i64") 4)
-      ((equal dt-s "u64") 5)
-      ((equal dt-s "bool") 6)
-      ((equal dt-s "f16") 7)
-      ((equal dt-s "bf16") 8)
-      ((equal dt-s "u8") 9)
-      (t -1)))
 
   ;; Negotiates SHM over AF_UNIX. Zero keeps the clean socket; -1 requires a fresh AF_UNIX session.
   (def- try-enable-shm! ((fd i64) (tmo-ms i64)) -> (pair i64 i64) (!net !try)
@@ -503,7 +489,7 @@
   (def rts-upload-bytes! ((sess RtSess) (dtype str) (numel i64) (raw str)) -> (pair sym any) (!io !fs !net !actors !try)
     (let* ((rlen (len raw))
            (shm-h (rtsess-shm-handle sess))
-           (dt-code (if (fx> shm-h 0) (shm-dtype-code dtype) -1)))
+           (dt-code (if (fx> shm-h 0) (_iu/ml-dtype-code dtype) -1)))
       (cond
         ((and (fx> shm-h 0) (fx>= dt-code 0) (fx>= numel 0) (fx<= (fx+ 12 rlen) (fx- (rtsess-shm-cap sess) 64)))
          (rts-upload-bytes-shm! sess dt-code numel raw))

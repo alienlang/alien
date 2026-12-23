@@ -18,6 +18,7 @@
           nccl-broadcast-async! nccl-comm-sync!
           shm-dma-ag-async! shm-dma-rs-async! shm-dma-sync!
           ddp-bucket-allreduce-async! ddp-bucket-allreduce-out-async!)
+  (import internal_util :as _iu)
 
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
@@ -46,20 +47,6 @@
         (let ((v (s/parse-int-strict (s/trim (cdr r)))))
           (if (null v) (cons 'err (cat "expected int, got: " (cdr r))) (cons 'ok v))))))
 
-  ;; Scans decimal mantissa digits with at most one dot and optional exponent.
-  (def- float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
-    (if (fx>= i n)
-      digits
-      (let ((c (byte raw i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
-          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
-          ((and digits (or (fx= c 101) (fx= c 69)))
-           (let* ((j (fx+ i 1))
-                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
-             (_cu/float-exp-loop raw k n nil)))
-          (t nil)))))
-
   ;; True iff raw is a strict finite decimal floating-point literal.
   (def- valid-finite-f64-p ((raw str)) -> bool
     (let ((n (len raw)))
@@ -67,7 +54,7 @@
         nil
         (let* ((c0 (byte raw 0))
                (start (if (or (fx= c0 43) (fx= c0 45)) 1 0)))
-          (float-mant-loop raw start n nil nil)))))
+          (_iu/float-mant-loop raw start n nil nil)))))
 
   ;; Sends an RPC expecting one strict finite floating-point payload.
   (def- rpc-f64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)

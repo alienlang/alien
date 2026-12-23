@@ -14,14 +14,7 @@
   (export grpo70-start! grpo70-load-awq! grpo70-load-bf16-from-awq! grpo70-load-bf16-parity!
           grpo70-model-free! grpo70-zero-grads! grpo70-sync-shadows! grpo70-optim-step!
           grpo70-model-bytes grpo70-layer-rep-grads)
-
-  ;; Expands body for ranks 0..3 into a 4-element command list.
-  (defmacro cmds4 (r body)
-    (list 'list
-          (list 'let (list (list r 0)) body)
-          (list 'let (list (list r 1)) body)
-          (list 'let (list (list r 2)) body)
-          (list 'let (list (list r 3)) body)))
+  (import internal_util :only (cmds4))
 
   ;; Starts 4 CUDA daemons on GPUs 0..3 and prepares serving, pretrain, FlashAttention, and RL PTX.
   (def grpo70-start! ((rt-bin str) (port i64)) -> (list rt/RtSession) (!io !fs !net !exec !try)

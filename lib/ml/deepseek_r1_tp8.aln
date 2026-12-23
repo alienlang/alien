@@ -61,6 +61,7 @@
           ds-generate! ds-bench-preseed! ds-bench-preseed-ex!
           ds-prefill-logits! ds-engine-new-opts! ds-engine-new-tc! ds-moe-slice! ds-kv-row-bytes dsengine-kv8
           ds-engine-turbo-p)
+  (import internal_util :as _iu)
 
   ;; --- Helpers ---
 
@@ -139,20 +140,11 @@
     (rank i64) (world i64) (pg i64) (hl i64) (h0 i64) (etp i64) (el i64) (e0 i64) (il i64) (i0 i64)
     (fl i64) (f0 i64) (sl i64) (s0 i64) (vl i64) (v0 i64))
 
-  ;; Largest expert-TP width t <= tmax (halving) that divides the ranks, keeps the slice a multiple of 128 and leaves
-  ;; a whole number of experts per group.
-  (def- moe-tp ((mf i64) (ne i64) (world i64) (t i64)) -> i64
-    (cond ((fx<= t 1) 1)
-          ((and (fx= (fxmod world t) 0) (fx= (fxmod mf t) 0) (fx= (fxmod (fx/ mf t) 128) 0)
-                (fx= (fxmod ne (fx/ world t)) 0))
-           t)
-          (t (moe-tp mf ne world (fx/ t 2)))))
-
   ;; Plans rank `rank` of `world` on group pg with an expert-TP width of at most etp-max (0: up to world, 1: pure EP):
   ;; (ok . DsShard) or (err . why).
   (def ds-shard ((c DsConfig) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
     (let* ((nh (dsconfig-n-heads c)) (ne (dsconfig-n-experts c)) (mf (dsconfig-moe-ffn c))
-           (t (moe-tp mf ne world (if (fx> etp-max 0) etp-max world)))
+           (t (_iu/moe-tp mf ne world (if (fx> etp-max 0) etp-max world)))
            (g (fx/ world t)) (el (fx/ ne g)) (il (fx/ mf t))
            (fl (fx/ (dsconfig-ffn c) world)) (shf (fx* mf (dsconfig-n-shared c))) (sl (fx/ shf world))
            (vl (fx/ (dsconfig-vocab c) world)))

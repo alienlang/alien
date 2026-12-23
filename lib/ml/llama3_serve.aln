@@ -48,6 +48,7 @@
           l3-export-w4-codes!
           l3-generate! l3-generate-batch!
           l3-download-logits l3-gemm! l3-step-weight-bytes l3-step-weight-bytes-kv)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration
@@ -236,22 +237,10 @@
   (def l3-free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
     (if (null hs) t (let ((_f (l3-x! sess (cat "FREE " (str (car hs)))))) (l3-free-all! sess (cdr hs)))))
 
-  ;; Joins tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Formats every element with str.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
-  ;; Fills a mutable i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; Uploads an i32 list into a fresh slot.
   (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
     (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+      (ok! "upload i32" (rt/rt-upload-i32 sess (_iu/fill-i32 xs v 0)))))
 
   ;; Overwrites an existing i32 slot in place (stable device address for graph replays).
   (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
@@ -260,25 +249,12 @@
       (l3-call! sess (cat "FREE " (str src)))
       t))
 
-  ;; Decodes little-endian i32 values from a lowercase hex string.
-  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((o (fx* i 8))
-             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
-                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
-        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
-
-  ;; Byte value of two hex digits at offset o.
-  (def- hexbyte ((h str) (o i64)) -> i64
-    (fx+ (fx* 16 (_cu/hexdig (byte h o))) (_cu/hexdig (byte h (fx+ o 1)))))
-
   ;; Reads an i32 slot of n elements through the shared ring (DOWNLOAD_INLINE hex reply).
   (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
     (let* ((p (l3-call! sess (cat "DOWNLOAD_INLINE " (str h))))
            (parts (s/split-ws p)))
       (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
-        (hex-i32s (nth 2 parts) 0 n nil)
+        (_iu/hex-i32s (nth 2 parts) 0 n nil)
         (let ((r (ok! "download i32" (rt/rt-download-i32 sess h))))
           (_cu/i32-list r 0 n nil)))))
 
@@ -293,7 +269,7 @@
       acc
       (let* ((p (car ps))
              (h (l3-alloc! sess "bf16" (_cu/prod (nth 1 p)))))
-        (l3-call! sess (j (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
+        (l3-call! sess (_iu/join-any (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
         (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
         (gen-params sess wid (cdr ps) seed (fx+ idx 1) (cons h acc)))))
 
@@ -539,7 +515,7 @@
     (if (null shapes)
       acc
       (let* ((sh (car shapes))
-             (p (s/split-ws (l3-call! sess (j (list "L3_PLAN" m (car sh) (nth 1 sh))))))
+             (p (s/split-ws (l3-call! sess (_iu/join-any (list "L3_PLAN" m (car sh) (nth 1 sh))))))
              (w (s/parse-int-strict (nth 1 p))))
         (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
 
@@ -553,7 +529,7 @@
                  (m i64) (n i64) (k i64)) -> bool (!io !net !try)
     (if (use-w4t e m)
       (ok! "w4t gemv" (w4t/w4t-gemv! sess x wp ws 0 0 res out m n k 128))
-      (l3-call! sess (j (list "L3_W4_GEMM" x wp ws res out (l3engine-ws e) (l3engine-sem e) m n k 0))))
+      (l3-call! sess (_iu/join-any (list "L3_W4_GEMM" x wp ws res out (l3engine-ws e) (l3engine-sem e) m n k 0))))
     t)
 
   ;; Fused QKV split + RoPE(Q, K) + PagedKV write(K, V) in ONE kernel launch per layer (bf16, int8, or fp8).
@@ -563,13 +539,13 @@
            (hd (l3config-head-dim c)) (kdt (l3engine-kv-dtype e)))
       (cond
         ((eq kdt 'bf16)
-         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_BF16" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_BF16" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
                                  (l3engine-slots e) (l3engine-q e) kc vc b hq hkv hd 16))))
         ((eq kdt 'int8)
-         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_INT8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_INT8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
                                  (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16))))
         (t
-         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_FP8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+         (l3-call! sess (_iu/join-any (list "L3_ROPE_KV_WRITE_FP8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
                                  (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16)))))
       t))
 
@@ -589,18 +565,18 @@
          (ok! "paged attn" (pa/pa-decode! sess (l3engine-attn e) (l3engine-q e) kc vc (l3engine-bt e) (l3engine-attn-len e)
                                           b hq hkv hd 16 (l3engine-mbps e) sc)))
         ((eq kdt 'int8)
-         (l3-call! sess (j (list "PAGED_ATTN_DECODE_INT8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
+         (l3-call! sess (_iu/join-any (list "PAGED_ATTN_DECODE_INT8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
                                  (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0))))
         (t
-         (l3-call! sess (j (list "PAGED_ATTN_DECODE_FP8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
+         (l3-call! sess (_iu/join-any (list "PAGED_ATTN_DECODE_FP8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
                                  (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0)))))
       (l3-gemm! sess e (l3engine-attn e) (l3layer-o-p ly) (l3layer-o-s ly) 0 (l3engine-h2 e) b d (q-width c))
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) (l3layer-ffn-norm ly)
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) (l3layer-ffn-norm ly)
                               (l3engine-h e) (l3engine-xn e) b d eps)))
       (l3-gemm! sess e (l3engine-xn e) (l3layer-gu-p ly) (l3layer-gu-s ly) 0 (l3engine-gu e) b (fx* 2 f) d)
-      (l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (l3engine-gu e) (l3engine-act e) b f)))
+      (l3-call! sess (_iu/join-any (list "L3_SWIGLU_FUSED_BF16" (l3engine-gu e) (l3engine-act e) b f)))
       (l3-gemm! sess e (l3engine-act e) (l3layer-down-p ly) (l3layer-down-s ly) 0 (l3engine-h2 e) b d f)
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) next-norm
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) next-norm
                               (l3engine-h e) (l3engine-xn e) b d eps)))
       t))
 
@@ -618,7 +594,7 @@
   (def- lm-head! ((sess rt/RtSession) (e L3Engine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
     (let* ((md (l3engine-model e)) (c (l3model-cfg md)))
       (if (eq (l3model-lm-mode md) 'w4)
-        (l3-call! sess (j (list "L3_W4_GEMM" x (l3model-lm-p md) (l3model-lm-s md) 0 logits (l3engine-ws e) (l3engine-sem e)
+        (l3-call! sess (_iu/join-any (list "L3_W4_GEMM" x (l3model-lm-p md) (l3model-lm-s md) 0 logits (l3engine-ws e) (l3engine-sem e)
                                 m (l3config-vocab c) (l3config-dim c) 0)))
         (ok! "lm head gemm" (xf/xf-gemm! sess x (l3model-lm-head md) logits 1 m (l3config-vocab c) (l3config-dim c)
                                          nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
@@ -642,13 +618,13 @@
   (def- decode-step-ops! ((sess rt/RtSession) (e L3Engine)) -> bool (!io !net !try)
     (let* ((md (l3engine-model e)) (c (l3model-cfg md)) (b (l3engine-max-batch e))
            (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
-      (l3-call! sess (j (list "L3_STEP_PREP" (l3engine-ctx e) (l3engine-bt e) (l3engine-tok e) (l3engine-hist e)
+      (l3-call! sess (_iu/join-any (list "L3_STEP_PREP" (l3engine-ctx e) (l3engine-bt e) (l3engine-tok e) (l3engine-hist e)
                               (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-cos-tab e)
                               (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e) b (l3engine-mbps e)
                               (l3engine-max-ctx e) (l3engine-err e))))
       (ok! "embed" (xf/xf-embed-fwd-v! sess (l3model-embed md) (l3engine-tok e) nil (l3engine-h e) b (l3config-dim c) 1 1 nil
                                        (l3config-vocab c) 0))
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) 0 first-norm 0 (l3engine-xn e)
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) 0 first-norm 0 (l3engine-xn e)
                               b (l3config-dim c) (l3config-eps c))))
       (decode-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e))
       (lm-head! sess e (l3engine-xn e) (l3engine-logits e) b)
@@ -658,7 +634,7 @@
   ;; Allocates and zero-fills a slot.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
     (let ((h (l3-alloc! sess dt n)))
-      (l3-call! sess (j (list "XFORM_ZERO" h n)))
+      (l3-call! sess (_iu/join-any (list "XFORM_ZERO" h n)))
       h))
 
   ;; Initializes page padding for vector loads that run before the attention mask is applied.
@@ -666,7 +642,7 @@
     (if (fx<= left 0)
       h
       (let ((n (if (fx> left 2147483647) 2147483647 left)))
-        (l3-call! sess (j (list "SV_ZERO" (cat (str h) "+" (str start)) n)))
+        (l3-call! sess (_iu/join-any (list "SV_ZERO" (cat (str h) "+" (str start)) n)))
         (zero-pool! sess h (fx+ start n) (fx- left n)))))
 
   ;; Allocates and initializes per-layer KV pools, accumulating handles in reverse order.
@@ -730,8 +706,8 @@
            (cos-tab (l3-alloc! sess "f32" (fx* max-ctx half))) (sin-tab (l3-alloc! sess "f32" (fx* max-ctx half)))
            (rs (l3model-rope-scaling md))
            (_rt (if (null rs)
-                  (l3-call! sess (j (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (l3config-theta c))))
-                  (l3-call! sess (j (list "L3_ROPE_TABLE_LLAMA3" cos-tab sin-tab max-ctx half (l3config-theta c)
+                  (l3-call! sess (_iu/join-any (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (l3config-theta c))))
+                  (l3-call! sess (_iu/join-any (list "L3_ROPE_TABLE_LLAMA3" cos-tab sin-tab max-ctx half (l3config-theta c)
                                           (l3ropescaling-factor rs) (l3ropescaling-low-freq rs)
                                           (l3ropescaling-high-freq rs) (l3ropescaling-orig-max-pos rs))))))
            (cos-rows (zalloc! sess "f32" (fx* b half))) (sin-rows (zalloc! sess "f32" (fx* b half)))
@@ -802,7 +778,7 @@
     (let ((v (car (download-i32! sess (l3engine-err e) 1))))
       (if (fx= v 0)
         t
-        (progn (l3-call! sess (j (list "XFORM_ZERO" (l3engine-err e) 1)))
+        (progn (l3-call! sess (_iu/join-any (list "XFORM_ZERO" (l3engine-err e) 1)))
                (error (cat "llama3_serve: decode step fault (err=" (str v) "): a sequence exceeded its KV blocks"))))))
 
   ;; Scheduler-aware decode step: replays the step, checks the device error word and mirrors the device-side
@@ -859,27 +835,27 @@
            (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs)) (vb (nth 8 bufs)) (o4 (nth 9 bufs))
            (lse (nth 10 bufs)) (attn (nth 11 bufs)) (proj (nth 12 bufs)) (gu (nth 13 bufs)) (act (nth 14 bufs))
            (slots (nth 15 bufs)) (ct (l3engine-cos-tab e)) (stb (l3engine-sin-tab e)))
-      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-qkv-p ly) (l3layer-qkv-s ly) wb qw d)))
-      (l3-call! sess (j (list "LT_GEMM" "none" xn wb qkv tt qw d 0 1 0 0)))
-      (l3-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
-      (l3-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-qkv-p ly) (l3layer-qkv-s ly) wb qw d)))
+      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" xn wb qkv tt qw d 0 1 0 0)))
+      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
+      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
                               bp sl hkv hd 1 0 qw 0 kvw 0 0)))
       (cond
-        ((eq kdt 'bf16) (l3-call! sess (j (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
-        ((eq kdt 'int8) (l3-call! sess (j (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
-        (t (l3-call! sess (j (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
-      (l3-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
-      (l3-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
-      (l3-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
-      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-o-p ly) (l3layer-o-s ly) wb d qd)))
-      (l3-call! sess (j (list "LT_GEMM" "none" attn wb proj tt d qd 0 1 0 0)))
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (l3layer-ffn-norm ly) h2 xn tt d eps)))
-      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-gu-p ly) (l3layer-gu-s ly) wb (fx* 2 f) d)))
-      (l3-call! sess (j (list "LT_GEMM" "none" xn wb gu tt (fx* 2 f) d 0 1 0 0)))
-      (l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
-      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-down-p ly) (l3layer-down-s ly) wb d f)))
-      (l3-call! sess (j (list "LT_GEMM" "none" act wb proj tt d f 0 1 0 0)))
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+        ((eq kdt 'bf16) (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
+        ((eq kdt 'int8) (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
+        (t (l3-call! sess (_iu/join-any (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
+      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
+      (l3-call! sess (_iu/join-any (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (l3-call! sess (_iu/join-any (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
+      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-o-p ly) (l3layer-o-s ly) wb d qd)))
+      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" attn wb proj tt d qd 0 1 0 0)))
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" h proj (l3layer-ffn-norm ly) h2 xn tt d eps)))
+      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-gu-p ly) (l3layer-gu-s ly) wb (fx* 2 f) d)))
+      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" xn wb gu tt (fx* 2 f) d 0 1 0 0)))
+      (l3-call! sess (_iu/join-any (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
+      (l3-call! sess (_iu/join-any (list "L3_W4_DEQUANT" (l3layer-down-p ly) (l3layer-down-s ly) wb d f)))
+      (l3-call! sess (_iu/join-any (list "LT_GEMM" "none" act wb proj tt d f 0 1 0 0)))
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
       t))
 
   ;; Emits every prefill layer.
@@ -946,10 +922,10 @@
            (logits (l3-alloc! sess "f32" (fx* bp v)))
            (tok (l3-alloc! sess "i32" bp))
            (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
-      (l3-call! sess (j (list "XFORM_EMBED_FWD" (l3model-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
-      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3config-eps c))))
+      (l3-call! sess (_iu/join-any (list "XFORM_EMBED_FWD" (l3model-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
+      (l3-call! sess (_iu/join-any (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3config-eps c))))
       (prefill-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e) bufs bp sl)
-      (l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+      (l3-call! sess (_iu/join-any (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
       (lm-head! sess e xlast logits bp)
       ;; Penalties for the first token see the prompt: ids is [bp, sl] row-major.
       (sample! sess e logits tok bp ids sl)
@@ -1000,7 +976,7 @@
       t
       (let* ((h (l3engine-max-ctx e))
              (row (upload-i32! sess (append prompt (rep -1 (fx- h (length prompt)))))))
-        (l3-call! sess (j (list "L3_COPY_I32" row (l3engine-hist e) (fx* slot h) h)))
+        (l3-call! sess (_iu/join-any (list "L3_COPY_I32" row (l3engine-hist e) (fx* slot h) h)))
         (l3-call! sess (cat "FREE " (str row)))
         t)))
 

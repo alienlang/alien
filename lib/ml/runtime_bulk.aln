@@ -24,6 +24,7 @@
           rt-upload-multi-from! rt-upload-multi-into-from! rt-upload-multi-into-from-overlap!
           rt-download-multi-into-async! rt-download-multi-into-wait! rt-bulk-pipeline-step!
           rt-plan-run-async! rt-bulk-run-ul-dl! rt-bulk-pipeline-step-async! rt-bulk-pipeline-drain!)
+  (import internal_util :as _iu)
 
   ;; Raw little-endian tensor storage, as accepted by single-tensor rt-upload-bytes.
   (struct BulkTensor (dtype str) (numel i64) (bytes str))
@@ -45,13 +46,6 @@
       ((1 4 5) 8)
       ((7 8) 2)
       (else 1)))
-
-  ;; Look up a wire dtype, returning -1 for a spelling outside V1.
-  (def- dtype-code ((dt str)) -> i64
-    (case dt
-      ("f32" 0) ("f64" 1) ("i32" 2) ("u32" 3) ("i64" 4)
-      ("u64" 5) ("bool" 6) ("f16" 7) ("bf16" 8) ("u8" 9)
-      (else -1)))
 
   ;; Round a payload cursor bounded by frame-cap; frame-cap + 7 still fits in a fixnum.
   (def- align8 ((n i64)) -> i64
@@ -84,7 +78,7 @@
              (h (if into (car hs) 0))
              (raw (bulktensor-bytes x))
              (n (bulktensor-numel x))
-             (code (dtype-code (bulktensor-dtype x)))
+             (code (_iu/ml-dtype-code (bulktensor-dtype x)))
              (off (align8 end))
              (size (len raw)))
         (cond
@@ -671,7 +665,7 @@
     -> (r/Result (pair i64 (list UlSpec)) str)
     (if (null xs) (r/Ok (cons end (reverse acc)))
       (let* ((item (car xs)) (dt (car item)) (n (cdr item))
-             (code (dtype-code dt)) (off (align8 end)))
+             (code (_iu/ml-dtype-code dt)) (off (align8 end)))
         (if (or (fx< code 0) (fx< n 0) (fx> n (frame-cap)))
           (r/Err "invalid bulk dtype or numel")
           (let* ((w (dtype-width code))
@@ -761,7 +755,7 @@
     -> (r/Result (pair i64 str) str)
     (if (null xs) (r/Ok (cons end (bytes-concat (reverse acc))))
       (let* ((x (car xs)) (h (if into (car hs) 0))
-             (code (dtype-code (ulspec-dtype x)))
+             (code (_iu/ml-dtype-code (ulspec-dtype x)))
              (n (ulspec-numel x)) (off (ulspec-off x)) (sz (ulspec-bytes x)))
         (cond
           ((or (fx< code 0) (fx< n 0) (fx> n (frame-cap))) (r/Err "invalid bulk dtype or numel"))

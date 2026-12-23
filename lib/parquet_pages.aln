@@ -21,15 +21,7 @@
           PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-comp
           PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget scan-plain-plan
           scan-chunk fill-levels levels-scan-ok? codec-name)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; Remaining allowances shared by every chunk of one read: bytes the read may materialize (decompressed pages plus
   ;; decoded level, value and byte-array storage), pages and level entries (dictionary entries included).
@@ -161,7 +153,7 @@
     (let* ((leaf (m/chunk-leaf c)) (n (m/i32-field h 1)) (enc (m/i32-field h 2))
            (de (m/i32-field h 3)) (re (m/i32-field h 4)))
       (if (or (fx< n 0) (fx< enc 0)) (r/Err "parquet: invalid V1 data page header")
-        (ok-let ((sp (inflate s q e raw (m/chunk-codec c))))
+        (let-result ((sp (inflate s q e raw (m/chunk-codec c))))
           (let ((buf (span-bytes sp)) (stop (span-end sp)))
             (bind ((rk i64) (rs i64) (re2 i64)) (level-section buf (span-start sp) stop n (m/leaf-rep leaf) re)
               (bind ((dk i64) (ds i64) (de2 i64)) (level-section buf (if (fx< rk 0) stop re2) stop n (m/leaf-def leaf) de)
@@ -179,7 +171,7 @@
         ((or (fx< n 0) (fx< nulls 0) (fx> nulls n) (fx< rows 0) (fx> rows n) (fx< enc 0) (fx< co 0)
              (fx< dl 0) (fx< rl 0) (fx> k raw) (fx> k (fx- e q)))
          (r/Err "parquet: invalid V2 data page header"))
-        (t (ok-let ((sp (inflate s (fx+ q k) e (fx- raw k) co)))
+        (t (let-result ((sp (inflate s (fx+ q k) e (fx- raw k) co)))
              (r/Ok (make-page s (span-bytes sp) n base enc
                               (if (or (fx= (m/leaf-def leaf) 0) (all-max? s (fx+ q rl) (fx+ q k) (m/leaf-def leaf) n)) 0 -1)
                                   (if (fx= (m/leaf-rep leaf) 0) 0 1) q (fx+ q rl)
@@ -190,7 +182,7 @@
   (def- dict-page ((s str) (q i64) (e i64) (raw i64) (h tc/Compact) (c m/Chunk)) -> (r/Result DictPage str)
     (let ((n (m/i32-field h 1)) (enc (m/i32-field h 2)))
       (if (or (fx< n 0) (not (or (fx= enc 0) (fx= enc 2)))) (r/Err "parquet: unsupported dictionary page")
-        (ok-let ((sp (inflate s q e raw (m/chunk-codec c))))
+        (let-result ((sp (inflate s q e raw (m/chunk-codec c))))
           (r/Ok (make-dictpage (span-bytes sp) (span-start sp) (span-end sp) n enc))))))
 
   ;; Reserves a page's decompressed bytes (zero when the data is borrowed), one page slot and its entries.
@@ -215,10 +207,10 @@
         ((not (crc? s q e h)) (r/Err "parquet: page CRC mismatch"))
         ((fx= kind 2)
          (if (or (not (fx= p (m/chunk-start c))) (not (null (scan-dict acc)))) (r/Err "parquet: misplaced dictionary page")
-           (ok-let ((d (dict-page s q e raw sub-h c)))
+           (let-result ((d (dict-page s q e raw sub-h c)))
              (r/Ok (cons e (make-scan (scan-pages acc) d (reserve bg inflated n) (scan-entries acc)))))))
         ((or (fx= kind 0) (fx= kind 3))
-         (ok-let ((pi (if (fx= kind 0) (data-v1 s q e raw sub-h c (scan-entries acc))
+         (let-result ((pi (if (fx= kind 0) (data-v1 s q e raw sub-h c (scan-entries acc))
                         (data-v2 s q e raw sub-h c (scan-entries acc)))))
            (r/Ok (cons e (make-scan (cons pi (scan-pages acc)) (scan-dict acc) (reserve bg inflated (page-n pi))
                                     (fx+ (scan-entries acc) (page-n pi)))))))
@@ -235,7 +227,7 @@
            (r/Err "parquet: column chunk value count mismatch")))
         ((fx> (scan-entries acc) (m/chunk-count c)) (r/Err "parquet: column chunk value count mismatch"))
         ((fx<= (budget-pages bg) 0) (r/Err (w/budget-error "pages")))
-        (t (ok-let ((hd (tc/decode-prefix s p end 65536))
+        (t (let-result ((hd (tc/decode-prefix s p end 65536))
                     (nxt (dispatch s c p (car hd) (cdr hd) acc)))
              (walk s c (car nxt) (cdr nxt)))))))
 

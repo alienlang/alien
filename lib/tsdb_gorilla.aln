@@ -38,6 +38,7 @@
           f64->bits bits->f64 f64-split f64-join f64-vec-bits pow-table wrap64 lead64 trail64
           gorilla-encode gorilla-encode-bits gorilla-decode gorilla-decode-bits gorilla-count gorilla-magic-p
           zigzag-encode zigzag-decode varint-push varint-read int-encode int-decode)
+  (import internal_util :only (u64->fx))
 
   ;; ---------------------------------------------------------------------------
   ;; Limits and result records
@@ -94,10 +95,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Native IEEE-754 bit casts and hardware bit counting
   ;; ---------------------------------------------------------------------------
-
-  ;; Narrow a fixnum-safe u64 result (< 2^60, e.g. u64-and with constant < 2^60 or u64-shr >= 4) to i64.
-  (defmacro u64->fx (x)
-    `(let ((uf# ,x)) (if (fixnump uf#) uf# 0)))
 
   ;; Compatibility stub (f64-split/f64-join now use native hardware bit-casts directly).
   (def pow-table () -> str "")
