@@ -970,7 +970,8 @@
       (chk-err (list alien "-O1" "--no-shake" "--file" spd "--bin" b)
         "Type error in dead-bad:" "" "--no-shake partial dead-reuse dment re-walk rejects dead-bad"))))
 
-;; Run direct compiler-selftest regressions for GVN legacy 3/4-slot `has-pred` preservation and RA `loc-v` vid bounds.
+;; Run direct compiler-selftest regressions for GVN legacy 3/4-slot `has-pred` preservation, RA `loc-v` vid bounds, and
+;; `xa-asm` macro step expansion (`xa-asm-expand-selftest`).
 (def- run-selftest-guard-checks ((fail0 i64)) -> i64 (!io !fs !exec)
   (let* ((st (tk/resolve-selftest-compiler))
          (r1 (sh/exec-cmd (list st "--call" "xa-air-opt-selftest") ""))
@@ -982,8 +983,13 @@
          (o2 (s/trim (at r2 1)))
          (f2 (chk (and (fx= (at r2 0) 0) (s/starts-with o2 "(t "))
                "xa-air-ra-vid-bounds-selftest (RA dense loc-v rejects negative/non-int/OOB vreg ids)"
-               (cat o2 " " (at r2 2)) f1)))
-    f2))
+               (cat o2 " " (at r2 2)) f1))
+         (r3 (sh/exec-cmd (list st "--call" "xa-asm-expand-selftest") ""))
+         (o3 (s/trim (at r3 1)))
+         (f3 (chk (and (fx= (at r3 0) 0) (equal o3 "nil"))
+               "xa-asm-expand-selftest (xa-asm step expansion: const runs, prepend, helpers, error parity)"
+               (cat o3 " " (at r3 2)) f2)))
+    f3))
 
 ;; Corpus exercising -O1 post-simp-cfg pre-GVN br-select (>24 blocks), -O2 r12 fixnum select,
 ;; lazy r1w guards (>6 GPR params + spill pressure + multi-hop dispatch), kb tag-test mask bounds
