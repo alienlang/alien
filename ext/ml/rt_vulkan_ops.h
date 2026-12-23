@@ -1,7 +1,7 @@
 #ifndef ALIEN_ML_RT_VULKAN_OPS_H
 #define ALIEN_ML_RT_VULKAN_OPS_H
 
-/* -------------------------------------------------------------------------
+/* -----------------------------------------------------------
  * Standalone zero-dependency Vulkan 1.1 compute backend C11 interface for
  * Alien-ML (FP32 add, SwiGLU, RMSNorm, Softmax, RoPE, tiled GEMM, GEMV,
  * Q8_0 / Q4_G32 dequant-GEMV, token embedding gather and causal SDPA) targeting Android GPUs (Adreno / Mali) and Linux
@@ -25,8 +25,8 @@
  *   - Buffers returned by rt_vulkan_alloc have uninitialized contents.
  *   - active_handles returns to 0 once every allocation is freed.
  *
- * Build: cc -std=c11 ext/ml/rt_vulkan_ops.c -ldl (glibc >= 2.34 / Android: -ldl optional).
- * ------------------------------------------------------------------------- */
+ * Build: cc -std=c11 -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES ext/ml/rt_vulkan_ops.c ext/ml/build/rt_vulkan_ops_leaves.o -ldl
+ * ----------------------------------------------------------- */
 
 #include <stdbool.h>
 #include <stddef.h>
