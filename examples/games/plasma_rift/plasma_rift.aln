@@ -551,9 +551,6 @@
            ((sb !strbuf) (push-f64-zeros sb 57)))
       (strbuf-to-str sb)))
 
-  (def- push-f64-n ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-f64-n (strbuf-push-f64! sb (f64-vec-ref v i)) v (fx+ i 1) n)))
-
   (def- read-f64-n ((b str) (off i64) (i i64) (n i64) (v f64-vec)) -> (r/Option f64-vec)
     (if (fx>= i n) (r/Some v)
       (let ((x (bytes-f64-at b (fx+ off (fx* i 8)))))
@@ -561,6 +558,7 @@
           (read-f64-n b off (fx+ i 1) n (f64-vec-set v i x))
           (r/None)))))
 
+  ;; Serialize the simulation state in the snapshot wire format for replay.
   (def pr-snapshot ((st PlasmaState)) -> str
     (let* ((sc (plasmastate-sc st))
            ((sb !strbuf) (strbuf-new 7200))
@@ -568,12 +566,12 @@
                            (u32-at sc 3)) (u32-at sc 4)) (i32-vec-ref sc 5)) (i32-vec-ref sc 6)))
            ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
                            (i32-vec-ref sc 7)) (i32-vec-ref sc 8)) (i32-vec-ref sc 10)) (i32-vec-ref sc 11)))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-sf st) 0 16))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-crys st) 0 (fx* 24 8)))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-bolt st) 0 (fx* 32 6)))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-sprk st) 0 (fx* 64 6)))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-wave st) 0 (fx* 8 5)))
-           ((sb !strbuf) (push-f64-n sb (plasmastate-trai st) 0 (fx* 14 2)))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-sf st) 0 16))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-crys st) 0 (fx* 24 8)))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-bolt st) 0 (fx* 32 6)))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-sprk st) 0 (fx* 64 6)))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-wave st) 0 (fx* 8 5)))
+           ((sb !strbuf) (gcore/ag-pack-f64-vec sb (plasmastate-trai st) 0 (fx* 14 2)))
            (body (strbuf-to-str sb))
            (has-agov (not (fx= (i32-vec-ref sc 17) 0)))
            (agov (if has-agov (gcore/ag-encode-agov-params-only (u32-at sc 16) (plasmastate-params st)) "")))

@@ -97,53 +97,29 @@
     (let ((sum (fx+ (fx+ (byte a i) (byte b i)) carry)))
       (le-add-loop a b (fx+ i 1) (fxshr sum 8) (cat acc (bytes-byte (fxand sum 255)))))))
 
-;; Formats one Root 3 release-admission differential case against os-ba-release-admit-core.
-(def- emit-ba-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (if (ba/os-ba-release-admit-core
-                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
-                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
-                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs))
-                1 0)))
-    (cat "  { int64_t a[18] = {" (join-i64 xs "") "}; check_ba(" (str idx) ", a, " (str want) "); }\n")))
+;; Generate typed calls to our independent Boolean reference oracles from the fixture arities.
+(defmacro def-bool-case (name oracle n checker)
+  (let ((args (lambda (self i)
+                (if (>= i n) nil (cons (list 'at 'args i) (self self (+ i 1)))))))
+    `(def- ,name ((idx i64) (xs (list i64))) -> str
+       (let* ((args (apply vec xs)) (want (if (,oracle ,@(args args 0)) 1 0)))
+         (emit-i64-case ,checker idx xs want)))))
 
-;; Formats one Root 11 egress differential case against os-acc-egress-allowed-core.
-(def- emit-egress-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (if (acc/os-acc-egress-allowed-core
-                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
-                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
-                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs))
-                1 0)))
-    (cat "  { int64_t a[19] = {" (join-i64 xs "") "}; check_eg(" (str idx) ", a, " (str want) "); }\n")))
+;; Emit a C checker call with signed integer inputs and the expected result.
+(def- emit-i64-case ((name str) (idx i64) (xs (list i64)) (want i64)) -> str
+  (cat "  { int64_t a[" (str (len xs)) "] = {" (join-i64 xs) "}; " name
+       "(" (str idx) ", a, " (str want) "); }\n"))
 
-;; Formats one Root 6 UI commit differential case against os-ui-commit-allowed-core.
-(def- emit-ui-commit-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (if (uia/os-ui-commit-allowed-core
-                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
-                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
-                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
-                    (nth 21 xs) (nth 22 xs) (nth 23 xs) (nth 24 xs) (nth 25 xs) (nth 26 xs) (nth 27 xs)
-                    (nth 28 xs))
-                1 0)))
-    (cat "  { int64_t a[29] = {" (join-i64 xs "") "}; check_ui_commit(" (str idx) ", a, " (str want) "); }\n")))
-
-;; Formats one Root 12 consent-admit differential case against os-ui-consent-admit-core.
-(def- emit-ui-admit-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (if (uia/os-ui-consent-admit-core
-                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
-                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
-                    (nth 14 xs) (nth 15 xs) (nth 16 xs))
-                1 0)))
-    (cat "  { int64_t a[17] = {" (join-i64 xs "") "}; check_ui_admit(" (str idx) ", a, " (str want) "); }\n")))
-
-;; Formats one Root 11 activation differential case against os-ui-activation-ok-core.
-(def- emit-ui-act-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (if (uia/os-ui-activation-ok-core
-                    (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs)
-                    (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs)
-                    (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs) (nth 20 xs)
-                    (nth 21 xs))
-                1 0)))
-    (cat "  { int64_t a[22] = {" (join-i64 xs "") "}; check_ui_act(" (str idx) ", a, " (str want) "); }\n")))
+;; Compare Root 3 release admission with the reference predicate.
+(def-bool-case emit-ba-case ba/os-ba-release-admit-core 18 "check_ba")
+;; Compare Root 11 egress admission with the reference predicate.
+(def-bool-case emit-egress-case acc/os-acc-egress-allowed-core 19 "check_eg")
+;; Compare Root 6 UI commit admission with the reference predicate.
+(def-bool-case emit-ui-commit-case uia/os-ui-commit-allowed-core 29 "check_ui_commit")
+;; Compare Root 12 UI consent admission with the reference predicate.
+(def-bool-case emit-ui-admit-case uia/os-ui-consent-admit-core 17 "check_ui_admit")
+;; Compare Root 11 UI activation with the reference predicate.
+(def-bool-case emit-ui-act-case uia/os-ui-activation-ok-core 22 "check_ui_act")
 
 ;; Computes reference C6a consent-mint admission using unmodified os-ui-consent-complete-ok-core plus ticket/epoch checks.
 (def- consent-mint-ref ((xs (list i64))) -> i64
@@ -168,8 +144,7 @@
 
 ;; Formats one C6a consent-mint differential case against os-ui-consent-complete-ok-core + ticket/epoch reference.
 (def- emit-consent-mint-case ((idx i64) (xs (list i64))) -> str
-  (let ((want (consent-mint-ref xs)))
-    (cat "  { int64_t a[36] = {" (join-i64 xs "") "}; check_consent_mint(" (str idx) ", a, " (str want) "); }\n")))
+  (emit-i64-case "check_consent_mint" idx xs (consent-mint-ref xs)))
 
 ;; Replaces element at index pos in an i64 list.
 (def- set-nth-i64 ((xs (list i64)) (pos i64) (val i64)) -> (list i64)
@@ -177,6 +152,16 @@
     ((null xs) nil)
     ((fx= pos 0) (cons val (cdr xs)))
     (t (cons (car xs) (set-nth-i64 (cdr xs) (fx- pos 1) val)))))
+
+;; Apply an ordered list of index/value patches to an integer fixture.
+(def- patch-slots ((xs (list i64)) (patches (list (pair i64 i64)))) -> (list i64)
+  (if (null patches) xs
+    (let ((p (car patches))) (patch-slots (set-nth-i64 xs (car p) (cdr p)) (cdr patches)))))
+
+;; Emit a case from a patched copy of a shared fixture.
+(def- emit-patched ((emit (fn (i64 (list i64)) str !pure)) (idx i64) (xs (list i64))
+                    (patches (list (pair i64 i64)))) -> str
+  (emit idx (patch-slots xs patches)))
 
 ;; Generates differential test cases for cap_ui_commit_allowed, cap_ui_consent_admit, cap_ui_activation_ok.
 (def- gen-ui-cases () -> str
@@ -186,56 +171,56 @@
         (p0 (list 1 1000000 10 400000 1 1 2 2 1 1 3 1600000 13 5000 1500000 12 1450000 11 1 1 0 1)))
     (cat
       (emit-ui-commit-case 1 c0)
-      (emit-ui-commit-case 2 (set-nth-i64 c0 0 0))
-      (emit-ui-commit-case 3 (set-nth-i64 c0 1 1))
-      (emit-ui-commit-case 4 (set-nth-i64 c0 13 2))
-      (emit-ui-commit-case 5 (set-nth-i64 c0 14 2))
-      (emit-ui-commit-case 6 (set-nth-i64 c0 16 3))
-      (emit-ui-commit-case 7 (set-nth-i64 c0 18 4))
-      (emit-ui-commit-case 8 (set-nth-i64 c0 20 0))
-      (emit-ui-commit-case 9 (set-nth-i64 c0 22 1))
-      (emit-ui-commit-case 10 (set-nth-i64 c0 26 1))
-      (emit-ui-commit-case 11 (set-nth-i64 c0 27 501))
+      (emit-patched emit-ui-commit-case 2 c0 '((0 . 0)))
+      (emit-patched emit-ui-commit-case 3 c0 '((1 . 1)))
+      (emit-patched emit-ui-commit-case 4 c0 '((13 . 2)))
+      (emit-patched emit-ui-commit-case 5 c0 '((14 . 2)))
+      (emit-patched emit-ui-commit-case 6 c0 '((16 . 3)))
+      (emit-patched emit-ui-commit-case 7 c0 '((18 . 4)))
+      (emit-patched emit-ui-commit-case 8 c0 '((20 . 0)))
+      (emit-patched emit-ui-commit-case 9 c0 '((22 . 1)))
+      (emit-patched emit-ui-commit-case 10 c0 '((26 . 1)))
+      (emit-patched emit-ui-commit-case 11 c0 '((27 . 501)))
       ;; Domain boundary sweeps: lease_exp != 0 with now_ms = 0, negative and 2^52 boundaries.
-      (emit-ui-commit-case 12 (set-nth-i64 (set-nth-i64 c0 27 0) 28 500))
-      (emit-ui-commit-case 13 (set-nth-i64 (set-nth-i64 c0 27 0) 28 0))
-      (emit-ui-commit-case 14 (set-nth-i64 c0 27 -1))
-      (emit-ui-commit-case 15 (set-nth-i64 (set-nth-i64 c0 27 4503599627370495) 28 4503599627370495))
-      (emit-ui-commit-case 16 (set-nth-i64 (set-nth-i64 c0 27 4503599627370496) 28 4503599627370496))
+      (emit-patched emit-ui-commit-case 12 c0 '((27 . 0) (28 . 500)))
+      (emit-patched emit-ui-commit-case 13 c0 '((27 . 0) (28 . 0)))
+      (emit-patched emit-ui-commit-case 14 c0 '((27 . -1)))
+      (emit-patched emit-ui-commit-case 15 c0 '((27 . 4503599627370495) (28 . 4503599627370495)))
+      (emit-patched emit-ui-commit-case 16 c0 '((27 . 4503599627370496) (28 . 4503599627370496)))
       (emit-ui-admit-case 1 a0)
-      (emit-ui-admit-case 2 (set-nth-i64 a0 3 1))
-      (emit-ui-admit-case 3 (set-nth-i64 a0 4 0))
-      (emit-ui-admit-case 4 (set-nth-i64 a0 5 0))
-      (emit-ui-admit-case 5 (set-nth-i64 a0 7 0))
-      (emit-ui-admit-case 6 (set-nth-i64 a0 9 1))
-      (emit-ui-admit-case 7 (set-nth-i64 a0 13 99))
-      (emit-ui-admit-case 8 (set-nth-i64 a0 16 1))
-      (emit-ui-admit-case 9 (set-nth-i64 (set-nth-i64 a0 0 1) 6 8))
-      (emit-ui-admit-case 10 (set-nth-i64 (set-nth-i64 a0 0 1) 6 1))
-      (emit-ui-admit-case 11 (set-nth-i64 a0 11 0))
-      (emit-ui-admit-case 12 (set-nth-i64 a0 11 60))
-      (emit-ui-admit-case 13 (set-nth-i64 a0 11 61))
-      (emit-ui-admit-case 14 (set-nth-i64 a0 13 4503599627370495))
-      (emit-ui-admit-case 15 (set-nth-i64 a0 13 4503599627370496))
+      (emit-patched emit-ui-admit-case 2 a0 '((3 . 1)))
+      (emit-patched emit-ui-admit-case 3 a0 '((4 . 0)))
+      (emit-patched emit-ui-admit-case 4 a0 '((5 . 0)))
+      (emit-patched emit-ui-admit-case 5 a0 '((7 . 0)))
+      (emit-patched emit-ui-admit-case 6 a0 '((9 . 1)))
+      (emit-patched emit-ui-admit-case 7 a0 '((13 . 99)))
+      (emit-patched emit-ui-admit-case 8 a0 '((16 . 1)))
+      (emit-patched emit-ui-admit-case 9 a0 '((0 . 1) (6 . 8)))
+      (emit-patched emit-ui-admit-case 10 a0 '((0 . 1) (6 . 1)))
+      (emit-patched emit-ui-admit-case 11 a0 '((11 . 0)))
+      (emit-patched emit-ui-admit-case 12 a0 '((11 . 60)))
+      (emit-patched emit-ui-admit-case 13 a0 '((11 . 61)))
+      (emit-patched emit-ui-admit-case 14 a0 '((13 . 4503599627370495)))
+      (emit-patched emit-ui-admit-case 15 a0 '((13 . 4503599627370496)))
       (emit-ui-act-case 1 k0)
-      (emit-ui-act-case 2 (set-nth-i64 k0 11 1399999))
-      (emit-ui-act-case 3 (set-nth-i64 k0 6 3))
-      (emit-ui-act-case 4 (set-nth-i64 k0 12 10))
-      (emit-ui-act-case 5 (set-nth-i64 k0 13 100001))
-      (emit-ui-act-case 6 (set-nth-i64 k0 19 0))
-      (emit-ui-act-case 7 (set-nth-i64 k0 21 0))
-      (emit-ui-act-case 8 (set-nth-i64 k0 14 1))
+      (emit-patched emit-ui-act-case 2 k0 '((11 . 1399999)))
+      (emit-patched emit-ui-act-case 3 k0 '((6 . 3)))
+      (emit-patched emit-ui-act-case 4 k0 '((12 . 10)))
+      (emit-patched emit-ui-act-case 5 k0 '((13 . 100001)))
+      (emit-patched emit-ui-act-case 6 k0 '((19 . 0)))
+      (emit-patched emit-ui-act-case 7 k0 '((21 . 0)))
+      (emit-patched emit-ui-act-case 8 k0 '((14 . 1)))
       (emit-ui-act-case 9 p0)
-      (emit-ui-act-case 10 (set-nth-i64 p0 18 0))
-      (emit-ui-act-case 11 (set-nth-i64 p0 11 3500001))
+      (emit-patched emit-ui-act-case 10 p0 '((18 . 0)))
+      (emit-patched emit-ui-act-case 11 p0 '((11 . 3500001)))
       ;; ev_kind = 6 with nonzero press_seq/entered_us/entered_seq/same_target, and presented_us 4503599623370495 vs +1.
-      (emit-ui-act-case 12 (set-nth-i64 k0 15 1))
-      (emit-ui-act-case 13 (set-nth-i64 k0 16 1))
-      (emit-ui-act-case 14 (set-nth-i64 k0 17 1))
-      (emit-ui-act-case 15 (set-nth-i64 k0 18 1))
-      (emit-ui-act-case 16 (set-nth-i64 (set-nth-i64 k0 1 4503599623370495) 11 4503599623770495))
-      (emit-ui-act-case 17 (set-nth-i64 (set-nth-i64 k0 1 4503599623370496) 11 4503599623770496))
-      (emit-ui-act-case 18 (set-nth-i64 k0 1 -1)))))
+      (emit-patched emit-ui-act-case 12 k0 '((15 . 1)))
+      (emit-patched emit-ui-act-case 13 k0 '((16 . 1)))
+      (emit-patched emit-ui-act-case 14 k0 '((17 . 1)))
+      (emit-patched emit-ui-act-case 15 k0 '((18 . 1)))
+      (emit-patched emit-ui-act-case 16 k0 '((1 . 4503599623370495) (11 . 4503599623770495)))
+      (emit-patched emit-ui-act-case 17 k0 '((1 . 4503599623370496) (11 . 4503599623770496)))
+      (emit-patched emit-ui-act-case 18 k0 '((1 . -1))))))
 
 ;; Generates differential test cases for capstone_consent_mint_admit (positive + negative + boundary sweeps).
 (def- gen-consent-mint-cases () -> str
@@ -243,48 +228,50 @@
                   1 0 9 9 4 4 11 11 2 2 17 17)))
     (cat
       (emit-consent-mint-case 1 m0)
-      (emit-consent-mint-case 2 (set-nth-i64 m0 0 14))
+      (emit-patched emit-consent-mint-case 2 m0 '((0 . 14)))
       ;; caller == owner == 14 != 3 MUST be denied (files-only mint).
-      (emit-consent-mint-case 3 (set-nth-i64 (set-nth-i64 m0 0 14) 1 14))
-      (emit-consent-mint-case 4 (set-nth-i64 m0 2 3))
-      (emit-consent-mint-case 5 (set-nth-i64 m0 4 2))
-      (emit-consent-mint-case 6 (set-nth-i64 m0 5 2))
-      (emit-consent-mint-case 7 (set-nth-i64 m0 7 8))
-      (emit-consent-mint-case 8 (set-nth-i64 m0 15 0))
-      (emit-consent-mint-case 9 (set-nth-i64 m0 17 5001))
-      (emit-consent-mint-case 10 (set-nth-i64 m0 23 1))
-      (emit-consent-mint-case 11 (set-nth-i64 m0 24 0))
-      (emit-consent-mint-case 12 (set-nth-i64 m0 25 1))
-      (emit-consent-mint-case 13 (set-nth-i64 m0 26 8))
-      (emit-consent-mint-case 14 (set-nth-i64 m0 28 3))
-      (emit-consent-mint-case 15 (set-nth-i64 m0 30 10))
-      (emit-consent-mint-case 16 (set-nth-i64 m0 32 4))
+      (emit-patched emit-consent-mint-case 3 m0 '((0 . 14) (1 . 14)))
+      (emit-patched emit-consent-mint-case 4 m0 '((2 . 3)))
+      (emit-patched emit-consent-mint-case 5 m0 '((4 . 2)))
+      (emit-patched emit-consent-mint-case 6 m0 '((5 . 2)))
+      (emit-patched emit-consent-mint-case 7 m0 '((7 . 8)))
+      (emit-patched emit-consent-mint-case 8 m0 '((15 . 0)))
+      (emit-patched emit-consent-mint-case 9 m0 '((17 . 5001)))
+      (emit-patched emit-consent-mint-case 10 m0 '((23 . 1)))
+      (emit-patched emit-consent-mint-case 11 m0 '((24 . 0)))
+      (emit-patched emit-consent-mint-case 12 m0 '((25 . 1)))
+      (emit-patched emit-consent-mint-case 13 m0 '((26 . 8)))
+      (emit-patched emit-consent-mint-case 14 m0 '((28 . 3)))
+      (emit-patched emit-consent-mint-case 15 m0 '((30 . 10)))
+      (emit-patched emit-consent-mint-case 16 m0 '((32 . 4)))
       ;; Odd picker_space_ep matching live_space_ep MUST be denied.
-      (emit-consent-mint-case 17 (set-nth-i64 (set-nth-i64 m0 32 3) 33 3))
-      (emit-consent-mint-case 18 (set-nth-i64 m0 34 16))
+      (emit-patched emit-consent-mint-case 17 m0 '((32 . 3) (33 . 3)))
+      (emit-patched emit-consent-mint-case 18 m0 '((34 . 16)))
       ;; kind != 1 with obj_id != 0 (denied) vs obj_id == 0 (admitted).
-      (emit-consent-mint-case 19 (set-nth-i64 m0 3 2))
-      (emit-consent-mint-case 20 (set-nth-i64 (set-nth-i64 m0 3 2) 14 0))
+      (emit-patched emit-consent-mint-case 19 m0 '((3 . 2)))
+      (emit-patched emit-consent-mint-case 20 m0 '((3 . 2) (14 . 0)))
       ;; bound_match = 2 / -1, owner_limit_ms = 0 / 1 / 60000 / 60001, confirm_ms > now_ms.
-      (emit-consent-mint-case 21 (set-nth-i64 m0 15 2))
-      (emit-consent-mint-case 22 (set-nth-i64 m0 15 -1))
-      (emit-consent-mint-case 23 (set-nth-i64 m0 20 0))
-      (emit-consent-mint-case 24 (set-nth-i64 (set-nth-i64 m0 19 2000) 20 1))
-      (emit-consent-mint-case 25 (set-nth-i64 m0 20 60000))
-      (emit-consent-mint-case 26 (set-nth-i64 m0 20 60001))
-      (emit-consent-mint-case 27 (set-nth-i64 m0 19 2001))
+      (emit-patched emit-consent-mint-case 21 m0 '((15 . 2)))
+      (emit-patched emit-consent-mint-case 22 m0 '((15 . -1)))
+      (emit-patched emit-consent-mint-case 23 m0 '((20 . 0)))
+      (emit-patched emit-consent-mint-case 24 m0 '((19 . 2000) (20 . 1)))
+      (emit-patched emit-consent-mint-case 25 m0 '((20 . 60000)))
+      (emit-patched emit-consent-mint-case 26 m0 '((20 . 60001)))
+      (emit-patched emit-consent-mint-case 27 m0 '((19 . 2001)))
       ;; 2^52 - 1 vs 2^52 upper domain boundary sweep on ids and timestamps.
-      (emit-consent-mint-case 28 (set-nth-i64 (set-nth-i64 m0 7 4503599627370495) 8 4503599627370495))
-      (emit-consent-mint-case 29 (set-nth-i64 (set-nth-i64 m0 7 4503599627370496) 8 4503599627370496))
-      (emit-consent-mint-case 30 (set-nth-i64 (set-nth-i64 m0 32 4503599627370494) 33 4503599627370494))
-      (emit-consent-mint-case 31 (set-nth-i64 (set-nth-i64 m0 32 4503599627370496) 33 4503599627370496))
-      (emit-consent-mint-case 32 (set-nth-i64 m0 17 -1)))))
+      (emit-patched emit-consent-mint-case 28 m0 '((7 . 4503599627370495) (8 . 4503599627370495)))
+      (emit-patched emit-consent-mint-case 29 m0 '((7 . 4503599627370496) (8 . 4503599627370496)))
+      (emit-patched emit-consent-mint-case 30 m0 '((32 . 4503599627370494) (33 . 4503599627370494)))
+      (emit-patched emit-consent-mint-case 31 m0 '((32 . 4503599627370496) (33 . 4503599627370496)))
+      (emit-patched emit-consent-mint-case 32 m0 '((17 . -1))))))
 
-;; Joins i64 list as comma-separated C `LL` literals.
-(def- join-i64 ((xs (list i64)) (acc str)) -> str
-  (if (null xs) acc
-    (let ((tok (cat (str (car xs)) "LL")))
-      (join-i64 (cdr xs) (if (equal acc "") tok (cat acc "," tok))))))
+;; Render signed C long long literals while preserving input order.
+(def- i64-literals ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (i64-literals (cdr xs) (cons (cat (str (car xs)) "LL") acc))))
+
+;; Join C integer literals with commas in linear time.
+(def- join-i64 ((xs (list i64))) -> str (s/join-nonempty (i64-literals xs nil) ","))
 
 ;; Formats an AOSB1 leaf test case against lib/os/boot_blob.aln bpk-blob-leaf.
 (def- emit-leaf-case ((idx i64) (chunk str)) -> str
@@ -449,7 +436,7 @@
                     (nth 24 xs) (nth 25 xs) (nth 26 xs) (nth 27 xs) (nth 28 xs) (nth 29 xs)
                     (nth 30 xs) (nth 31 xs) (nth 32 xs) (nth 33 xs) (nth 34 xs) (nth 35 xs))
                 1 0)))
-    (cat "  { int64_t a[36] = {" (join-i64 xs "") "}; check_net_dial(" (str idx) ", a, " (str want) "); }\n")))
+    (cat "  { int64_t a[36] = {" (join-i64 xs) "}; check_net_dial(" (str idx) ", a, " (str want) "); }\n")))
 
 ;; Formats one TX-chunk differential case against lib/os/net_access.aln os-net-tx-chunk-ok.
 (def- emit-net-tx ((idx i64) (xs (list i64))) -> str
@@ -460,7 +447,7 @@
                     (nth 18 xs) (nth 19 xs) (nth 20 xs) (nth 21 xs) (nth 22 xs) (nth 23 xs)
                     (nth 24 xs) (nth 25 xs) (nth 26 xs))
                 1 0)))
-    (cat "  { int64_t a[27] = {" (join-i64 xs "") "}; check_net_tx(" (str idx) ", a, " (str want) "); }\n")))
+    (cat "  { int64_t a[27] = {" (join-i64 xs) "}; check_net_tx(" (str idx) ", a, " (str want) "); }\n")))
 
 ;; Formats one RX-chunk differential case against lib/os/net_access.aln os-net-rx-chunk-ok.
 (def- emit-net-rx ((idx i64) (xs (list i64))) -> str
@@ -471,7 +458,7 @@
                     (nth 18 xs) (nth 19 xs) (nth 20 xs) (nth 21 xs) (nth 22 xs) (nth 23 xs)
                     (nth 24 xs))
                 1 0)))
-    (cat "  { int64_t a[25] = {" (join-i64 xs "") "}; check_net_rx(" (str idx) ", a, " (str want) "); }\n")))
+    (cat "  { int64_t a[25] = {" (join-i64 xs) "}; check_net_rx(" (str idx) ", a, " (str want) "); }\n")))
 
 ;; Replaces element at index pos in a list of i64s with val.
 (def- list-set-i64 ((xs (list i64)) (pos i64) (val i64)) -> (list i64)
