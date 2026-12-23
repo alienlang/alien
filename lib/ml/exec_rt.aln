@@ -628,35 +628,40 @@
                (rc (emit-cat-chunks! sess chunks (car (cdr ri)) (cadr (ten/tensor-shape tn)) (car em) (cdr em))))
           (if (not (eq (car rc) 'ok)) rc
             (cons 'ok (cons (car em) (erl/memo-put (cdr (cdr rc)) key (car em)))))))))
-  ;; Lowers an f32 LayerNorm match: 128-thread parallel SMEM tree for cols >= 64 (or opt-in barrier-free
-  ;; warp-per-row at cols == 64 when ALIEN_ML_LN_WARP_ROW=1), and bitwise-ordered 32-lane warp for cols < 64.
+  ;; Lowers an f32 or AMP bf16 LayerNorm match: cols < 64 tiny32 (f32, keeping bitwise ordered-chain parity),
+  ;; cols == 64 warp-row by default (f32/bf16, opt-out ALIEN_ML_LN_WARP_ROW=0), cols > 64 128-thread SMEM tree (f32).
   (def- lower-ln-warp! ((sess rt/RtSession) (m prw/LnMatch) (st erl/LowerState) (key (pair i64 i64)))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((biased (not (null (prw/lnmatch-b m))))
+           (dt (ten/tensor-dtype (prw/lnmatch-x m)))
            (rows (prw/lnmatch-rows m)) (cols (prw/lnmatch-cols m))
-           (fast (fx>= cols 64)) (warp (and fast (sln/warp-row-p cols) (erl/lowerstate-ln-warp-row st)))
-           (rk (ensure-wired-kernel! sess st
-                 (cond (warp (sln/ln-warp-fwd-key 'f32 biased nil)) (fast (sln/ln-fast-fwd-key biased))
-                       (biased "layernorm_warp_f32_bias") (t "layernorm_warp_f32"))
-                 (cond (warp (sln/ln-warp-fwd-ast 'f32 biased nil)) (fast (sln/ln-fast-fwd-ast biased))
-                       (t (prw/ln-kernel-ast biased))))))
-      (if (not (eq (car rk) 'ok))
-        rk
-        (let ((ri (lower-tensor-list! sess (if biased (list (prw/lnmatch-x m) (prw/lnmatch-w m) (prw/lnmatch-b m))
-                                             (list (prw/lnmatch-x m) (prw/lnmatch-w m)))
-                                      (cdr (cdr rk)) nil)))
-          (if (eq (car ri) 'err)
-            ri
-            (let* ((refs (car (cdr ri)))
-                   (em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC f32 " (str (fx* rows cols)) " UNINIT")))
-                   (bref (if biased (at refs 2) ""))
-                   (args (if fast (sln/ln-fast-fwd-args rows cols (prw/lnmatch-eps m) (car refs) (cadr refs) bref (car em))
-                           (prw/ln-args m (car refs) (cadr refs) bref (car em))))
-                   (grid (cond (warp (sln/ln-warp-grid rows)) (fast (sln/ln-fast-fwd-grid rows)) (t (prw/ln-grid m))))
-                   (blk (if fast (sln/ln-fast-fwd-block) '(32 1 1)))
-                   (st2 (cdr (erl/emit-op (cdr em) (erc/fmt-cuda-launch (car (cdr rk)) grid blk args)))))
-              (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
-  ;; Emits the legacy 32-lane warp LayerNorm backward launches (used only for tiny D < 64).
+           (fast (fx>= cols 64))
+           (warp (and (fx= cols 64) (erl/lowerstate-ln-warp-row st))))
+      (if (or (not (or (eq dt 'f32) (eq dt 'bf16))) (and (eq dt 'bf16) (not warp)))
+        (cons 'skip st)
+        (let ((rk (ensure-wired-kernel! sess st
+                    (cond (warp (sln/ln-warp-fwd-key dt biased nil)) (fast (sln/ln-fast-fwd-key biased))
+                          (biased "layernorm_warp_f32_bias") (t "layernorm_warp_f32"))
+                    (cond (warp (sln/ln-warp-fwd-ast dt biased nil)) (fast (sln/ln-fast-fwd-ast biased))
+                          (t (prw/ln-kernel-ast biased))))))
+          (if (not (eq (car rk) 'ok))
+            rk
+            (let ((ri (lower-tensor-list! sess (if biased (list (prw/lnmatch-x m) (prw/lnmatch-w m) (prw/lnmatch-b m))
+                                                 (list (prw/lnmatch-x m) (prw/lnmatch-w m)))
+                                          (cdr (cdr rk)) nil)))
+              (if (eq (car ri) 'err)
+                ri
+                (let* ((refs (car (cdr ri)))
+                       (em (erl/emit-op (cdr (cdr ri)) (cat "ALLOC " (str dt) " " (str (fx* rows cols)) " UNINIT")))
+                       (bref (if biased (at refs 2) ""))
+                       (args (cond (warp (sln/ln-warp-fwd-args dt rows cols (prw/lnmatch-eps m) (car refs) (cadr refs) bref (car em)))
+                                   (fast (sln/ln-fast-fwd-args rows cols (prw/lnmatch-eps m) (car refs) (cadr refs) bref (car em)))
+                                   (t (prw/ln-args m (car refs) (cadr refs) bref (car em)))))
+                       (grid (cond (warp (sln/ln-warp-grid rows)) (fast (sln/ln-fast-fwd-grid rows)) (t (prw/ln-grid m))))
+                       (blk (cond (warp (sln/ln-warp-block)) (fast (sln/ln-fast-fwd-block)) (t '(32 1 1))))
+                       (st2 (cdr (erl/emit-op (cdr em) (erc/fmt-cuda-launch (car (cdr rk)) grid blk args)))))
+                  (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))))
+  ;; Emits the legacy 32-lane tiny32 LayerNorm backward launches (used for D < 64 to keep bitwise ordered-chain parity).
   (def- emit-ln-bwd-tiny ((r1 any) (r2 any) (r3 any) (refs (list str)) (e-out any) (e-st any) (e-pt any)
                           (m i64) (d i64) (splits i64) (eps f64)) -> erl/LowerState
     (let* ((tr (prw/ln-bwd-tile-rows m)) (dy-r (cat "r:f32:" (car refs))) (x-r (cat "r:f32:" (cadr refs)))
@@ -671,7 +676,7 @@
            (e3 (erl/emit-op (cdr e2) (erc/fmt-cuda-launch (car (cdr r3)) (list gx 1 1) '(128 1 1)
                  (list (cat "r:f64:" (car e-pt)) out-w rows-s cols-s (cat "s:i32:" (str splits)))))))
       (cdr e3)))
-  ;; Emits the barrier-free warp-per-row (D <= 64) f32 LayerNorm backward launches: dX, Stage-1 partials, Stage-2 fold.
+  ;; Emits the barrier-free warp-per-row (D == 64) f32 LayerNorm backward launches: dX, Stage-1 partials, Stage-2 fold.
   (def- emit-ln-bwd-warp ((r1 any) (r2 any) (r3 any) (refs (list str)) (e-out any) (e-st any)
                           (m i64) (d i64) (eps f64) (has-b bool)) -> erl/LowerState
     (let* ((e-pt (erl/emit-op (cdr e-st) (cat "ALLOC f64 " (str (sln/ln-warp-dwdb-partials-len m d has-b)) " UNINIT")))
@@ -682,15 +687,15 @@
            (e3 (erl/emit-op (cdr e2) (erc/fmt-cuda-launch (car (cdr r3)) (sln/ln-warp-dwdb-s2-grid d) (sln/ln-warp-block)
                  (sln/ln-warp-dwdb-s2-args 'f32 m d (car e-pt) (car e-out))))))
       (cdr e3)))
-  ;; Lowers an f32 LayerNorm backward op via fused parallel kernels (opt-in warp-per-row at D == 64 when
-  ;; ALIEN_ML_LN_WARP_ROW=1, 1-launch SMEM-fold dW/dB when eligible, 2-stage s1+s2 fallback, or 32-lane warp for D < 64).
+  ;; Lowers an f32 LayerNorm backward op via fused parallel kernels: D < 64 tiny32 (bitwise ordered-chain parity),
+  ;; D == 64 warp-row by default (opt-out ALIEN_ML_LN_WARP_ROW=0), D > 64 128-thread SMEM tree (1-launch or s1+s2).
   (def- lower-ln-bwd-warp! ((sess rt/RtSession) (tn ten/Tensor) (st erl/LowerState) (key (pair i64 i64)))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((node (ten/tensor-node tn)) (ins (at node 2)) (attrs (at node 3))
            (dy (car ins)) (x (cadr ins)) (w (at ins 2)) (d (ten/tensor-numel w))
            (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0)) (md (fx* m d))
            (has-b (fx> (cadr attrs) 0)) (eps (car attrs)) (fast (fx>= d 64))
-           (warp (and fast (sln/warp-row-p d) (erl/lowerstate-ln-warp-row st)))
+           (warp (and (fx= d 64) (erl/lowerstate-ln-warp-row st)))
            (one-k (and fast (not warp) (sln/dwdb-1k-p m d))))
       (if (or (not (eq (ten/tensor-dtype dy) 'f32)) (not (eq (ten/tensor-dtype x) 'f32))
               (not (eq (ten/tensor-dtype w) 'f32)) (fx<= md 0) (fx> m 2147483647) (fx> d 2147483647))
@@ -746,17 +751,17 @@
                               (emit-ln-bwd-tiny r1 r2 r3 refs e-out e-st e-pt m d sp eps))))))
                   (cons 'ok (cons (car e-out) (erl/memo-put st-fin key (car e-out))))))))))))
   ;; Lowers a fused f32/bf16 SwishLayerNorm forward match (y = x * sigmoid(LayerNorm(x, w, [b], eps))) in 1 launch
-  ;; (opt-in barrier-free warp-per-row kernel for f32 cols <= 64 when ALIEN_ML_LN_WARP_ROW=1, 128-thread SMEM tree otherwise).
+  ;; (default-on warp-per-row for f32/bf16 wdt==dt rnd==0 cols <= 64, opt-out ALIEN_ML_LN_WARP_ROW=0; 128t otherwise).
   (def- lower-swish-ln-fwd! ((sess rt/RtSession) (m sln/SwishLnFwdMatch) (st erl/LowerState) (key (pair i64 i64)))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((biased (not (null (sln/swishlnfwdmatch-b m))))
            (dt (ten/tensor-dtype (sln/swishlnfwdmatch-x m)))
            (wdt (ten/tensor-dtype (sln/swishlnfwdmatch-w m))) (rnd (sln/swishlnfwdmatch-rnd m))
-           (warp (and (eq dt 'f32) (eq wdt 'f32) (fx= rnd 0)
+           (warp (and (or (eq dt 'f32) (eq dt 'bf16)) (eq wdt dt) (fx= rnd 0)
                       (sln/warp-row-p (sln/swishlnfwdmatch-cols m)) (erl/lowerstate-ln-warp-row st)))
            (rk (ensure-wired-kernel! sess st
-                 (if warp (sln/ln-warp-fwd-key 'f32 biased t) (sln/swish-ln-fwd-key-dt dt wdt biased rnd))
-                 (if warp (sln/ln-warp-fwd-ast 'f32 biased t) (sln/swish-ln-fwd-ast-dt dt wdt biased rnd)))))
+                 (if warp (sln/ln-warp-fwd-key dt biased t) (sln/swish-ln-fwd-key-dt dt wdt biased rnd))
+                 (if warp (sln/ln-warp-fwd-ast dt biased t) (sln/swish-ln-fwd-ast-dt dt wdt biased rnd)))))
       (if (not (eq (car rk) 'ok)) rk
         (let ((ri (lower-tensor-list! sess (if biased (list (sln/swishlnfwdmatch-x m) (sln/swishlnfwdmatch-w m) (sln/swishlnfwdmatch-b m))
                                              (list (sln/swishlnfwdmatch-x m) (sln/swishlnfwdmatch-w m))) (cdr (cdr rk)) nil)))
@@ -769,22 +774,22 @@
                                                      (if warp (sln/ln-warp-grid rows) (sln/swish-ln-fwd-grid rows))
                                                      (sln/swish-ln-fwd-block) args)))))
               (cons 'ok (cons (car em) (erl/memo-put st2 key (car em))))))))))
-  ;; Emits the barrier-free warp-per-row (cols <= 64) f32 SwishLayerNorm dW/dB launches (Stage-1 partials + Stage-2 fold).
-  (def- emit-swish-ln-dwdb-warp ((r2 any) (ra any) (st erl/LowerState) (rows i64) (cols i64) (has-b bool)
+  ;; Emits the barrier-free warp-per-row (cols <= 64) f32/bf16 SwishLayerNorm dW/dB launches (Stage-1 + Stage-2 fold).
+  (def- emit-swish-ln-dwdb-warp ((r2 any) (ra any) (st erl/LowerState) (dt sym) (rows i64) (cols i64) (has-b bool)
                                  (refs (list str)) (st-r str) (dw-r str) (db-r str)) -> erl/LowerState
     (let* ((e-pt (erl/emit-op st (cat "ALLOC f64 " (str (sln/ln-warp-dwdb-partials-len rows cols has-b)) " UNINIT")))
            (e2 (erl/emit-op (cdr e-pt) (erc/fmt-cuda-launch (car (cdr r2)) (sln/ln-warp-dwdb-s1-grid rows) (sln/ln-warp-block)
-                 (sln/ln-warp-dwdb-s1-args 'f32 rows cols (car refs) (cadr refs) (at refs 2) (if has-b (at refs 3) "")
+                 (sln/ln-warp-dwdb-s1-args dt rows cols (car refs) (cadr refs) (at refs 2) (if has-b (at refs 3) "")
                                            st-r (car e-pt)))))
            (e3 (erl/emit-op (cdr e2) (erc/fmt-cuda-launch (car (cdr ra)) (sln/ln-warp-dwdb-s2-grid cols) (sln/ln-warp-block)
-                 (sln/swish-ln-warp-dwdb-s2-args 'f32 rows cols (car e-pt) dw-r db-r)))))
+                 (sln/swish-ln-warp-dwdb-s2-args dt rows cols (car e-pt) dw-r db-r)))))
       (cdr e3)))
-  ;; Wired (key . ast) of the SwishLayerNorm backward dX kernel (warp-per-row for f32 cols <= 64).
+  ;; Wired (key . ast) of the SwishLayerNorm backward dX kernel (warp-per-row for f32/bf16 wdt==dt nat==nil cols <= 64).
   (def- swish-ln-dx-kernel ((warp bool) (dt sym) (wdt sym) (has-b bool) (has-add bool) (nat bool)) -> (pair str any)
-    (if warp (cons (sln/ln-warp-dx-key 'f32 t has-b has-add) (sln/ln-warp-dx-ast 'f32 t has-b has-add))
+    (if warp (cons (sln/ln-warp-dx-key dt t has-b has-add) (sln/ln-warp-dx-ast dt t has-b has-add))
       (cons (sln/swish-ln-bwd-dx-key-dt dt wdt has-b has-add nat) (sln/swish-ln-bwd-dx-ast-dt dt wdt has-b has-add nat))))
   ;; Lowers one fused f32/bf16 SwishLayerNorm backward group (dX with graph-order residual add + 1-launch or 2-stage
-  ;; dW/dB), using native bf16 rounding kernels for bf16 VJPs and opt-in warp-per-row for f32 cols <= 64.
+  ;; dW/dB), using native bf16 128t kernels for nat VJPs and default-on warp-per-row for f32/bf16 B1/B2 cols <= 64.
   (def- lower-swish-ln-bwd-one! ((sess rt/RtSession) (m sln/SwishLnBwdMatch) (st erl/LowerState))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((dx-t (sln/swishlnbwdmatch-dx m)) (dw-t (sln/swishlnbwdmatch-dw m)) (db-t (sln/swishlnbwdmatch-db m))
@@ -792,7 +797,8 @@
            (dt (ten/tensor-dtype (sln/swishlnbwdmatch-x m))) (wdt (ten/tensor-dtype (sln/swishlnbwdmatch-w m)))
            (sdt (sln/swish-ln-stats-dt dt)) (rows (sln/swishlnbwdmatch-rows m)) (cols (sln/swishlnbwdmatch-cols m))
            (nat (sln/swishlnbwdmatch-nat m))
-           (warp (and (eq dt 'f32) (eq wdt 'f32) (not nat) (sln/warp-row-p cols) (erl/lowerstate-ln-warp-row st)))
+           (warp (and (or (eq dt 'f32) (eq dt 'bf16)) (eq wdt dt) (not nat)
+                      (sln/warp-row-p cols) (erl/lowerstate-ln-warp-row st)))
            (one-k (and (not warp) (sln/dwdb-1k-p rows cols))))
       (if (erl/memo-has-p st dx-t) (cons 'ok (cons nil st))
         (let* ((dxk (swish-ln-dx-kernel warp dt wdt has-b has-add nat))
@@ -800,16 +806,16 @@
                (need-wb (or (not (null dw-t)) (not (null db-t))))
                (r2 (if (and (eq (car r1) 'ok) need-wb)
                      (ensure-wired-kernel! sess (cdr (cdr r1))
-                       (cond (warp (sln/ln-warp-dwdb-s1-key 'f32 t has-b))
+                       (cond (warp (sln/ln-warp-dwdb-s1-key dt t has-b))
                              (one-k (sln/swish-ln-bwd-dwdb-1k-key-dt dt wdt has-b nat))
                              (t (sln/swish-ln-bwd-dwdb-s1-key-dt dt wdt has-b nat)))
-                       (cond (warp (sln/ln-warp-dwdb-s1-ast 'f32 t has-b))
+                       (cond (warp (sln/ln-warp-dwdb-s1-ast dt t has-b))
                              (one-k (sln/swish-ln-bwd-dwdb-1k-ast-dt dt wdt has-b nat))
                              (t (sln/swish-ln-bwd-dwdb-s1-ast-dt dt wdt has-b nat)))) r1))
                (ra (if (and (eq (car r2) 'ok) need-wb (not one-k))
                      (ensure-wired-kernel! sess (cdr (cdr r2))
-                       (if warp (sln/ln-warp-dwdb-s2-key 'f32 t has-b) (sln/swish-ln-bwd-dwdb-s2-key-dt dt wdt has-b))
-                       (if warp (sln/ln-warp-dwdb-s2-ast 'f32 t has-b) (sln/swish-ln-bwd-dwdb-s2-ast-dt dt wdt has-b))) r2)))
+                       (if warp (sln/ln-warp-dwdb-s2-key dt t has-b) (sln/swish-ln-bwd-dwdb-s2-key-dt dt wdt has-b nat))
+                       (if warp (sln/ln-warp-dwdb-s2-ast dt t has-b) (sln/swish-ln-bwd-dwdb-s2-ast-dt dt wdt has-b nat))) r2)))
           (if (not (eq (car ra) 'ok)) ra
             (let* ((ins (append (list (sln/swishlnbwdmatch-dy m) (sln/swishlnbwdmatch-x m) (sln/swishlnbwdmatch-w m))
                                 (append (if has-b (list (sln/swishlnbwdmatch-b m)) nil) (if has-add (list add-t) nil))))
@@ -829,7 +835,7 @@
                            (e-db (if has-b (erl/emit-op (cdr e-dw) (cat "ALLOC " (str wdt) " " (str cols) " UNINIT")) (cons "" (cdr e-dw))))
                            (st-wb
                              (cond
-                               (warp (emit-swish-ln-dwdb-warp r2 ra (cdr e-db) rows cols has-b refs (car e-st) (car e-dw) (car e-db)))
+                               (warp (emit-swish-ln-dwdb-warp r2 ra (cdr e-db) dt rows cols has-b refs (car e-st) (car e-dw) (car e-db)))
                                (one-k
                                 (cdr (erl/emit-op (cdr e-db) (erc/fmt-cuda-launch (car (cdr r2)) (sln/swish-ln-bwd-dwdb-1k-grid cols)
                                        (sln/swish-ln-bwd-dwdb-1k-block) (sln/swish-ln-bwd-dwdb-1k-args m dy-r x-r w-r b-r (car e-st) (car e-dw) (car e-db))))))
@@ -1117,10 +1123,12 @@
          (let ((ms (sln/swish-ln-fwd-match tn fz memo)) (m1 (prw/ln-pk-match tn fz memo)))
            (cond ((not (null ms)) (lower-swish-ln-fwd! sess ms st key))
                  ((not (null m1)) (lower-ln-pk! sess m1 st key))
-                 (t (let ((m2 (prw/ams-match tn fz memo)))
-                      (if (not (null m2)) (lower-ams-pk! sess m2 st key)
-                        (let ((m3 (prw/bar-match tn fz memo)))
-                          (if (null m3) nil (lower-bar-pk! sess m3 st key)))))))))
+                 (t (let ((mb (if (erl/lowerstate-ln-warp-row st) (sln/ln-bf16-fwd-match tn fz memo) nil)))
+                      (if (not (null mb)) (lower-ln-warp! sess mb st key)
+                        (let ((m2 (prw/ams-match tn fz memo)))
+                          (if (not (null m2)) (lower-ams-pk! sess m2 st key)
+                            (let ((m3 (prw/bar-match tn fz memo)))
+                              (if (null m3) nil (lower-bar-pk! sess m3 st key)))))))))))
         ((eq op 'layer-norm-bwd) (lower-ln-bwd-warp! sess tn st key))
         ((or (eq op 'add) (eq op 'layer-norm))
          (let ((m (prw/ln-match tn fz memo)))
@@ -1426,7 +1434,7 @@
                      (cuda-arch (rt/rt-session-arch sess))
                      (env (fz/fz-env-read))
                      (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
-                     (ln-warp-p (equal (fz/fz-env-lookup env "ALIEN_ML_LN_WARP_ROW") "1"))
+                     (ln-warp-p (fz/fz-env-flag-on-p env "ALIEN_ML_LN_WARP_ROW"))
                      (fz-ctx (if fuse-p (fz/fz-use-counts outputs) nil))
                      (planned (mem/planning-enabled!))
                      (st0 (erl/make-lowerstate nil 0 (map) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx planned ln-warp-p))
@@ -1709,7 +1717,7 @@
                (env (if (or (eq fuse 'env) (eq lt 'env)) env-all ""))
                (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
                (lt-p (if (eq lt 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_PLAN_LT_FUSE") (not (null lt))))
-               (ln-warp-p (equal (fz/fz-env-lookup env-all "ALIEN_ML_LN_WARP_ROW") "1"))
+               (ln-warp-p (fz/fz-env-flag-on-p env-all "ALIEN_ML_LN_WARP_ROW"))
                (fz-ctx0 (if fuse-p (fz/fz-use-counts all-outs) nil))
                (sbgs (if fuse-p (sln/swish-ln-bwd-groups all-outs fz-ctx0 (cdr sm)) nil))
                (fz-ctx (if (null sbgs) fz-ctx0 (sln/swish-ln-adjust-ctx fz-ctx0 sbgs)))
