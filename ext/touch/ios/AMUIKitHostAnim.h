@@ -78,12 +78,12 @@
               double p = (double)outs[i].value / 256.0;
               hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], p);
             }
-            CGFloat hw = MAX(0.0, (CGFloat)hr.w);
-            CGFloat hh = MAX(0.0, (CGFloat)hr.h);
-            v.bounds = CGRectMake(0.0, 0.0, hw, hh);
-            v.center = CGPointMake((CGFloat)hr.x + hw * 0.5, (CGFloat)hr.y + hh * 0.5);
-            v.layer.cornerRadius = MAX(0.0, (CGFloat)hr.radius);
-            v.alpha = MAX(0.0, MIN(1.0, (CGFloat)hr.opacity));
+            double g[6]; /* Typed Alien-S: {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
+            (void)am_uikit_s_hero_geom((const float *)(const void *)&hr, g);
+            v.bounds = CGRectMake(0.0, 0.0, g[0], g[1]);
+            v.center = CGPointMake(g[2], g[3]);
+            v.layer.cornerRadius = g[4];
+            v.alpha = g[5];
             node.hasRadiusQ4 = NO;
             node.hasOpacityQ8 = NO;
           }
