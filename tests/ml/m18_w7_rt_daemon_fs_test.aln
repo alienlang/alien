@@ -5,10 +5,10 @@
 ;;; Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_RT_LEAVES -> #error on ext/ml/alien_ml_rt.c.
 ;;; Gate 2: Fail-closed Pure-Alien dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) binary parsers
 ;;;         running on BOTH Linux and Darwin (0 UND, 0 relocs, STV_HIDDEN/N_PEXT, single symtab, bounded
-;;;         strtab, deterministic SHA-256 rebuild, exact 67/67 w7rt_* exports), negative mutated-object
+;;;         strtab, deterministic SHA-256 rebuild, exact 66/66 w7rt_* exports), negative mutated-object
 ;;;         self-tests, and 0 leaked dynamic symbols in a freshly built scratch libalien_ml_rt_test.{so,dylib}.
-;;; Gate 3: Direct C-ABI parity + explicit H1-H5, M1-M4, & R3 hostile overflow/wrap regressions + 512-round
-;;;         seeded adversarial fuzz across ALL 67 exports (Clang -O2 trapping UBSan + Valgrind Memcheck;
+;;; Gate 3: Direct C-ABI parity + explicit H1-H4, M1-M4, & R3 hostile overflow/wrap regressions + 512-round
+;;;         seeded adversarial fuzz across ALL 66 exports (Clang -O2 trapping UBSan + Valgrind Memcheck;
 ;;;         prints explicit [SKIP] if Clang or Valgrind is unavailable).
 ;;; Gate 4: Freshly built scratch alien-ml-rt --backend cpu Unix-socket protocol + live H1/H2/H6/M1/M2/M4 suite.
 
@@ -31,7 +31,7 @@
 (def- leaf-specs () -> (list (list str))
   (list
     (list "wire" "ext/ml/kernels/rt_daemon_leaves_wire.aln" "22")
-    (list "compute" "ext/ml/kernels/rt_daemon_leaves_compute.aln" "9")
+    (list "compute" "ext/ml/kernels/rt_daemon_leaves_compute.aln" "8")
     (list "batch" "ext/ml/kernels/rt_daemon_leaves_batch.aln" "21")
     (list "rpc" "ext/ml/kernels/rt_daemon_leaves_rpc.aln" "15")))
 
@@ -413,7 +413,7 @@
     (chk! (cat "Gate 2: leaked w7rt_ dynamic symbol in " so-path)
           (no-w7-leak-p (s/split-lines (at r 1))))))
 
-;; Builds fresh dependency leaves, verifies 66/67 direct w7rt_* callers in ext/ml/alien_ml_rt.c (w7rt_hex_nibble is called internally by w7rt_hex_decode),
+;; Builds fresh dependency leaves, verifies 65/66 direct w7rt_* callers in ext/ml/alien_ml_rt.c (w7rt_hex_nibble is called internally by w7rt_hex_decode),
 ;; fresh scratch libalien_ml_rt_test.{so,dylib} (auditing 0 leaks), and fresh scratch alien_ml_rt_test daemon.
 (def- build-fresh-rt-artifacts! ((tmp str) (ar str) (al str) (cc str) (darwin bool) (host-objs (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((deps (sh/path-join tmp "deps"))
@@ -432,8 +432,8 @@
          (r-nu (sh/exec-cmd (list "nm" "-u" rt-o) ""))
          (_nu (chk! (cat "Gate 2: nm -u alien_ml_rt_callers.o failed: " (at r-nu 2)) (fx= (at r-nu 0) 0)))
          (live-w7rt (collect-und-w7rt (s/split-lines (at r-nu 1)) nil))
-         (_lc (chk! (cat "Gate 2: expected 66 direct w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
-                    (fx= (length live-w7rt) 66)))
+         (_lc (chk! (cat "Gate 2: expected 65 direct w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
+                    (fx= (length live-w7rt) 65)))
          (dl-o (sh/path-join deps "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join deps "rt_dw_stream_leaves.o"))
          (so-objs (append (list dl-o dw-o) (append dep-objs host-objs)))
@@ -489,13 +489,13 @@
          (first-mac (str (nth 2 res)))
          (first-want (int (nth 3 res)))
          (total-exp (int (nth 4 res)))
-         (_ce (chk! (cat "Gate 2: expected exact 67 w7rt_* exports, got " (str total-exp)) (fx= total-exp 67)))
+         (_ce (chk! (cat "Gate 2: expected exact 66 w7rt_* exports, got " (str total-exp)) (fx= total-exp 66)))
          (_nm (audit-negative-mutations! first-elf first-mac first-want))
          (daemon (build-fresh-rt-artifacts! tmp ar al cc darwin host-objs)))
-    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 67/67 exports + 66 direct production callers, 0 leaks in fresh scratch .so)")
+    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 66/66 exports + 65 direct production callers, 0 leaks in fresh scratch .so)")
     (cons host-objs daemon)))
 
-;; Gate 3 C11 harness part 1: headers, ABI structs, and extern declarations for all 67 leaves.
+;; Gate 3 C11 harness part 1: headers, ABI structs, and extern declarations for all 66 leaves.
 (def- gate3-c-part1 () -> str
   (string-join
     (list
@@ -549,7 +549,6 @@
       "extern int64_t w7rt_parse_compute_op(const uint8_t*,int64_t,const uint8_t*,int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_validate_cuda_gemm_bmm(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
       "extern int64_t w7rt_cuda_fill_plan(int64_t,int64_t,const uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"
-      "extern int64_t w7rt_fill_rand_u32_buf(uint8_t*,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_cuda_fill_pack_chunk(int64_t,const uint8_t*,int64_t,uint8_t*,int64_t,uint8_t*,int64_t,int64_t);"
       "extern int64_t w7rt_vk_gemm_eligible(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"
       "extern int64_t w7rt_batch_split_lines(uint8_t*,int64_t,int64_t,uint8_t*,int64_t,int64_t);"
@@ -628,7 +627,6 @@
       "  assert(creq.op == 11 && creq.n_refs == 2 && creq.ref_h[0] == 10 && creq.ref_h[1] == 20 && creq.iargs[0] == 4 && creq.iargs[4] == 1);"
       "  int64_t out_mn = 0; assert(w7rt_validate_cuda_gemm_bmm(0, 0, 1, 4, 8, 16, 64, 128, (uint8_t *)&out_mn, 8) == 1 && out_mn == 32);"
       "  assert(w7rt_validate_cuda_gemm_bmm(0, 0, 1, 2000000000LL, 2000000000LL, 2000000000LL, 1, 1, (uint8_t *)&out_mn, 8) == -1);"
-      "  uint32_t prng[4] = {0}; assert(w7rt_fill_rand_u32_buf((uint8_t *)prng, 16, 4, 12345) == 1);"
       "  uint8_t r8[8] = {1, 2, 3, 4, 0, 0, 0, 0}, eo[8], ch[32];"
       "  assert(w7rt_cuda_fill_pack_chunk(0, r8, 8, eo, 8, ch, 32, 8) == 32 && ch[0] == 1 && ch[4] == 1 && ch[31] == 4);"
       "  assert(w7rt_vk_gemm_eligible(0, 1, 0, 0, 0, 4, 8, 16, 1000, 1, 64, 128) == 1);"
@@ -674,7 +672,7 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 harness part 3: explicit C-ABI regressions for H1-H5 & M1-M4.
+;; Gate 3 C11 harness part 3: explicit C-ABI regressions for H1-H4 & M1-M4.
 (def- gate3-c-part3 () -> str
   (string-join
     (list
@@ -722,10 +720,6 @@
       "  assert(w7rt_fmt_u64_list(small_dst, 4, (const uint8_t *)ulist, 16, 1) == -1);"
       "  assert(w7rt_fmt_u64_list(small_dst, 20, (const uint8_t *)ulist, 16, 1) == -1);"
       "  assert(w7rt_fmt_u64_list(small_dst, 21, (const uint8_t *)ulist, 16, 1) == 20 && strcmp((char *)small_dst, \"18446744073709551615\") == 0);"
-      "  /* H5: w7rt_fill_rand_u32_buf shift-safe >4 GiB bound check */"
-      "  uint32_t rb4[4] = {0};"
-      "  assert(w7rt_fill_rand_u32_buf((uint8_t *)rb4, 16, (1LL << 30) + 1, 7) == -1);"
-      "  assert(w7rt_fill_rand_u32_buf((uint8_t *)rb4, (1LL << 34), 0, 7) == 1);"
       "  /* M1: TBE_QUANT_FWD accepts \"04\" and \"08\" as well as fp8 aliases */"
       "  const char *tq04[] = {\"TBE_QUANT_FWD\", \"1\", \"2\", \"3\", \"4\", \"5\", \"none\", \"4\", \"8\", \"2\", \"04\", \"0\"};"
       "  const char *tq08[] = {\"TBE_QUANT_FWD\", \"1\", \"2\", \"3\", \"4\", \"5\", \"none\", \"4\", \"8\", \"2\", \"08\", \"1\"};"
@@ -797,14 +791,14 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 harness part 4: NULL/neg-len guards + 512-round seeded adversarial fuzz across ALL 67 exports.
+;; Gate 3 C11 harness part 4: NULL/neg-len guards + 512-round seeded adversarial fuzz across ALL 66 exports.
 (def- gate3-c-part4 () -> str
   (string-join
     (list
       "static uint64_t rng_s = 0x9e3779b97f4a7c15ULL;"
       "static uint64_t rng_next(void) { uint64_t z = (rng_s += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }"
-      "static void test_null_guards_all67(void) {"
-      "  uint8_t small[64]; uint8_t mutb[64]; memset(small, 0x41, sizeof(small));"
+      "static void test_null_guards_all66(void) {"
+      "  uint8_t small[64]; memset(small, 0x41, sizeof(small));"
       "  assert(w7rt_wire_clean(NULL, -1, NULL, -1) == -1 && w7rt_fmt_ok_u64(NULL, 64, 1, 2) == -1);"
       "  assert(w7rt_fmt_ok_hdr(NULL, -5, 1, NULL, 10, 1) == -1 && w7rt_fmt_err(NULL, 100, 1, 0, NULL, 5, NULL, 5, 1) == -1);"
       "  assert(w7rt_split_ws(NULL, 10, NULL, 10, -1) == -1 && w7rt_parse_header3(NULL, 10, NULL, 56) == -1);"
@@ -820,7 +814,6 @@
       "  assert(w7rt_compute_verb_id(NULL, 4) == -1 && w7rt_compute_verb_id(small, -1) == -1 && w7rt_parse_ref(NULL, 4, 1, NULL, 8, 1, NULL, 8) == -1);"
       "  assert(w7rt_parse_kernel_arg_hdr(NULL, 4, NULL, 32) == -1 && w7rt_parse_compute_op(NULL, 10, NULL, 8, NULL, 0, NULL, 448, 1, 0, 0, 0) == -1);"
       "  assert(w7rt_validate_cuda_gemm_bmm(1, 0, -1, 1, 1, 1, 1, 1, NULL, 8) == -1 && w7rt_cuda_fill_plan(0, -1, NULL, 8, 0, 0, 0, 0, 0, 0) == -1);"
-      "  assert(w7rt_fill_rand_u32_buf(NULL, 16, 4, 1) == -1 && w7rt_fill_rand_u32_buf(mutb, 64, -1, 1) == -1);"
       "  assert(w7rt_cuda_fill_pack_chunk(99, NULL, 8, NULL, 8, NULL, 0, -1) == -1 && w7rt_vk_gemm_eligible(0, 1, 0, 0, 0, INT64_MAX, INT64_MAX, 2, INT64_MAX, 1, INT64_MAX, INT64_MAX) == 0);"
       "  assert(w7rt_batch_split_lines(NULL, 10, 0, NULL, 4, -1) == -1 && w7rt_batch_check_dups_u64(NULL, 8, -1, NULL, 8) == -1);"
       "  assert(w7rt_batch_build_expiry(-1, NULL, 1, NULL, 4, NULL, 4, NULL, 4) == -1 && w7rt_batch_scan_op_refs(NULL, 10, NULL, 8, 1, -1, 1, NULL, 4, NULL, 512, NULL, 8) == -1);"
@@ -841,7 +834,7 @@
       "  assert(w7rt_parse_dist_a2av(0, NULL, 0, NULL, 0, -1, NULL, 48, NULL, 0, NULL, 0) == -1 && w7rt_parse_epoch_pop(NULL, 4, 10, NULL, 0, NULL, 8) == -1);"
       "  assert(w7rt_slot_alloc_plan(0, 1, 10, 0, 0, 0, 0, 0, 0, NULL, 24) == -1 && w7rt_parse_ctrl_verb(3, NULL, 0, NULL, 0, -1, NULL, 80) == -1);"
       "}"
-      "static void test_fuzz_all67(void) {"
+      "static void test_fuzz_all66(void) {"
       "  uint8_t mutb[128], outb[2048], sc[2048], mc[592], iv[768], sm[160], mask[512];"
       "  uint64_t meta[32], vals[16], regs[16], ext_h[64], ofl = 0; int32_t lu[16], eh[16], en[16];"
       "  W7Header3 h3; W7ScanLineOut sline; W7CompReq creq; W7KernArgHdr kh; W7GnormPlan gp;"
@@ -877,7 +870,6 @@
       "    (void)w7rt_parse_compute_op(mutb, l, (const uint8_t *)meta, sizeof(meta), (const uint8_t *)regs, sizeof(regs), (uint8_t *)&creq, sizeof(creq), nt, it & 1, it & 7, it & 1);"
       "    (void)w7rt_validate_cuda_gemm_bmm(it & 1, it & 15, (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), (uint8_t *)&csz, 8);"
       "    (void)w7rt_cuda_fill_plan(it & 15, (int64_t)rng_next(), mutb, l, it & 1, (it >> 1) & 1, (it >> 2) & 1, (it >> 3) & 1, (it >> 4) & 1, (it >> 5) & 1);"
-      "    (void)w7rt_fill_rand_u32_buf(outb, 64, (int64_t)(rng_next() % 32u) - 4, (int64_t)rng_next());"
       "    (void)w7rt_cuda_fill_pack_chunk(it & 15, mutb, l, outb, 8, outb + 8, 64, it & 15);"
       "    (void)w7rt_vk_gemm_eligible(0, 1, 0, 0, 0, (int64_t)rng_next(), (int64_t)rng_next(), (int64_t)rng_next(), INT64_MAX, 1, (int64_t)rng_next(), (int64_t)rng_next());"
       "    /* Batch (21) */"
@@ -921,10 +913,10 @@
       "    (void)w7rt_parse_ctrl_verb(1 + (it % 45), mutb, l, (const uint8_t *)meta, sizeof(meta), nt, outb, 80);"
       "  }"
       "}"
-      "int main(void) { test_wire_compute(); test_batch_rpc(); test_r2_regressions(); test_r3_hostile_overflow_probes(); test_null_guards_all67(); test_fuzz_all67(); puts(\"W7_RT_GATE3_OK\"); return 0; }")
+      "int main(void) { test_wire_compute(); test_batch_rpc(); test_r2_regressions(); test_r3_hostile_overflow_probes(); test_null_guards_all66(); test_fuzz_all66(); puts(\"W7_RT_GATE3_OK\"); return 0; }")
     "\n"))
 
-;; Gate 3: compiles + executes C-ABI parity, R2/R3 regressions, & 67-leaf fuzz under Clang -O2 trapping UBSan + Valgrind Memcheck.
+;; Gate 3: compiles + executes C-ABI parity, R2/R3 regressions, & 66-leaf fuzz under Clang -O2 trapping UBSan + Valgrind Memcheck.
 (def- gate3-parity-fuzz! ((tmp str) (cc str) (host-objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((csrc (sh/path-join tmp "w7_gate3.c"))
          (exe (sh/path-join tmp "w7_gate3"))
@@ -949,9 +941,9 @@
       (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "-q" exe) "")))
         (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_RT_GATE3_OK")))
-        (print (cat "[PASS] Gate 3: 67/67 C-ABI parity + H1-H5/M1-M4/R3 hostile probes + 512-round 67-leaf fuzz" ubsan-tag " + Valgrind Memcheck (0 errors, 0 leaks)")))
+        (print (cat "[PASS] Gate 3: 66/66 C-ABI parity + H1-H4/M1-M4/R3 hostile probes + 512-round 66-leaf fuzz" ubsan-tag " + Valgrind Memcheck (0 errors, 0 leaks)")))
       (progn
-        (print (cat "[PASS] Gate 3: 67/67 C-ABI parity + H1-H5/M1-M4/R3 hostile probes + 512-round 67-leaf fuzz" ubsan-tag))
+        (print (cat "[PASS] Gate 3: 66/66 C-ABI parity + H1-H4/M1-M4/R3 hostile probes + 512-round 66-leaf fuzz" ubsan-tag))
         (print "[SKIP] Gate 3 Valgrind Memcheck (valgrind not installed)")))
     t))
 

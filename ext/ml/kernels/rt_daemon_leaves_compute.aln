@@ -951,27 +951,9 @@
         (if (!= is_capturing 0) (return -2))
         (return 6)))))
 
-;; Counter-based fmix32 PRNG buffer fill and CUDA fill element/chunk pattern packer.
+;; CUDA fill element/chunk pattern packer (the CPU FILL_RAND fmix32 bulk fill is a vectorized C loop in alien_ml_rt.c).
 (def xa-w7c-fill-src ()
   '(
-    ;; Writes numel deterministic counter-based fmix32 u32 values into dst[0..numel*4). Returns 1 ok, -1 hostile.
-    ;; Supports full RT_MAX_SLOT_BYTES / 4 (2^34 elements, 64 GiB) via shift-safe unsigned bound check.
-    (def w7rt_fill_rand_u32_buf ((dst (slice u8 mut)) (numel i64) (seed i64)) -> i64
-      (if (or (!= (call-leaf w7c_bad_sl dst) 0) (< numel 0) (u> numel (shr (len dst) 2)))
-        (return -1))
-      (let* ((s32 i64 (bit-and seed 4294967295))
-             (s1 i64 (bit-and (* s32 2654435769) 4294967295))
-             (s2 i64 (bit-and (* s32 3266489909) 4294967295))
-             (i i64 0))
-        (while (< i numel)
-          (let ((x i64 (bit-and (* (bit-and (+ i s1) 4294967295) 2654435761) 4294967295)))
-            (set! x (bit-and (* (bit-xor x (shr x 16)) 2246822507) 4294967295))
-            (set! x (bit-and (* (bit-xor (bit-xor x (shr x 13)) s2) 3266489909) 4294967295))
-            (set! x (bit-and (bit-xor x (shr x 16)) 4294967295))
-            (put-u32! dst (shl i 2) x))
-          (set! i (+ i 1)))
-        (return 1)))
-
     ;; Packs scalar element bytes from raw8[0..8) according to dt into elem_out[0..8), and if len(chunk_out) > 0,
     ;; fills min(numel, len(chunk_out)/es) repeating elements into chunk_out; returns filled byte count or -1.
     (def w7rt_cuda_fill_pack_chunk ((dt i64) (raw8 (slice u8)) (elem_out (slice u8 mut))
