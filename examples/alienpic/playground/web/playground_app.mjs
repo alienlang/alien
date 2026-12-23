@@ -6,7 +6,7 @@ import {
   RELOAD_FLAG_AUTO_MIGRATE, RELOAD_FLAG_DIFF, applyDeltaAmdp, gestureTapeCount,
   hotReload, hotReloadLive, hotReloadReplayTape, startGestureTape, stopGestureTape,
 } from "./am_web_dev_client.mjs";
-import { createPlaygroundEngine, validateAgentToolCall } from "./playground_engine.mjs";
+import { createPlaygroundEngine } from "./playground_engine.mjs";
 import { buildPresets, createCodeEditor, DB_PRESETS, WAREHOUSE_PRESETS } from "./playground_editor.mjs";
 import { base64ToBytes, bytesToBase64, createPackManager, isFramedReadOnly } from "./playground_packs.mjs";
 import { createWarehouseClient } from "./playground_wh_client.mjs";
@@ -48,6 +48,20 @@ function makeWorkerRpc(worker) {
 }
 
 const runAppScript = (name, args, steps, live) => pgRunScript("app_script", name, args, steps, live);
+const runHostScript = (name, args, steps, live) => pgRunScript("host_script", name, args, steps, live);
+
+/** AlienOS 2-phase linear IPC handoff of bytes to a staging Worker; resolves to the Worker's release reply. */
+async function osTransfer(osHost, { src, dst, label, bytes, stagePost, releasePost, discardPost }) {
+  const txBuf = bytes.slice().buffer;
+  return (await osHost.transferLinearBuffer({
+    src, dst, label, byteLen: txBuf.byteLength,
+    onDetachPost: async (xid) => {
+      const r = await stagePost(xid, txBuf);
+      if (!r?.ok) throw new Error(r?.error || `${dst === "alienml" ? "ML" : "Warehouse"} STAGE_TRANSFER failed`);
+    },
+    onRelease: (xid) => releasePost(xid), onDiscard: (xid) => discardPost(xid),
+  })).result;
+}
 
 function createUiRenderers(ctx) {
   const { doc, $, framed } = ctx;
@@ -95,12 +109,15 @@ function createMlManager(ctx) {
   const renderMlEval = (ev) => { if (!ev) return; mlMetricsEl.textContent = pgCoreCall("app_ml_eval_line", { ev }).text; renderMlCurveSvg(doc, mlChart, ctx.mlTrainHistory, ev.base_eng_auc || 0.58); };
   const updateMlPill = () => { mlRankSelect.value = ctx.mlRankMode; mlRankPill.textContent = ctx.mlRankMode === "off" ? "ML Rank: Off" : `ML Rank: ${ctx.mlRankMode}`; mlRankPill.classList.toggle("pg-ml-pill-on", ctx.mlRankMode !== "off"); };
 
-  function evalAndDisplayMl({ rpc, packB64, bootId, wGen, ckptRev, catRev, rows, prefix, seedHistory = false,
-    preGate = null, onDone = null }) { // Pure-Alien pg_app_script "ml_eval": publish only while still live
+  function evalAndDisplayMl({ rpc, packB64, bootId, wGen, ckptRev, catRev, prefix, seedHistory = false, preGate = null,
+    onDone = null, showStatus = false, rows = ctx.cachedMlSplitCatalogRev === catRev ? ctx.cachedMlSplit?.val : null,
+  }) {
+    // Pure-Alien pg_app_script "ml_eval": publish only while still live (rows default: the cached split of catRev)
     const live = () => ({ same: ctx.activeCheckpointRev === ckptRev && ctx.mlRpc === rpc
       && ctx.osHost.getBootId() === bootId && ctx.osHost.getDomainGen("alienml") === wGen
       && ctx.whClient.getState().catalogRev === catRev });
-    const args = { prefix, seed: Boolean(seedHistory), rows: rows?.length || 0, preGate };
+    const args = { prefix, seed: Boolean(seedHistory), rows: rows?.length || 0, preGate,
+      showStatus: Boolean(showStatus) };
     let ev = null; // the worker reply object is kept in JS (onDone prints it verbatim)
     return runAppScript("ml_eval", args, { ...uiSteps,
       rpc: async (p) => {
@@ -119,6 +136,26 @@ function createMlManager(ctx) {
     } catch (e) { rpc.terminate(); return { ok: false, error: String(e?.message || e) }; }
     finally { if (ctx.mlPendingRpc === rpc) ctx.mlPendingRpc = null; }
   }
+  /** Publish a spawned worker on its boot + alienml gen, then evaluate it (Pure-Alien pg_host_script "ml_publish");
+   *  gate marks a crash respawn (respawn_eval pre-gate, unawaited eval), fresh a boot (split extracted first). */
+  async function publishMl(rpc, bootId, wGen, prefix, { fresh = false, gate = false } = {}) {
+    let preGate = null;
+    try {
+      return await runHostScript("ml_publish", { gate, fresh, boot: bootId, gen: wGen }, { ...uiSteps,
+        pre: () => (preGate = ctx.osHost.checkMlRead("respawn_eval")),
+        publish: () => {
+          if (ctx.mlRpc && ctx.mlRpc !== rpc) ctx.mlRpc.terminate();
+          ctx.mlRpc = rpc; ctx.mlReady = true; return [++ctx.activeCheckpointRev, ctx.whClient.getState().catalogRev];
+        },
+        split: () => ensureSplit(220, 130).then((x) => x.catRev), refresh: () => void ctx.osUi?.refresh(),
+        eval: ([ckptRev, catRev], bg) => { // rows: the cached split of catRev
+          const p = evalAndDisplayMl({ rpc, packB64: ctx.mlLastPackB64, bootId, wGen, ckptRev, catRev, prefix,
+            seedHistory: true, preGate });
+          return bg ? void p.catch(() => {}) : p;
+        },
+      }, () => ({ boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"), same: ctx.mlRpc === rpc }));
+    } finally { if (ctx.mlRpc !== rpc) rpc.terminate(); } // never leak an unpublished replacement worker
+  }
   function resetMlState(bannerText) {
     ctx.mlReady = false; ctx.mlLastEval = null; ctx.mlTrainHistory = [];
     mlMetricsEl.textContent = bannerText; mlChart.replaceChildren(); mlLog.textContent = "";
@@ -135,21 +172,18 @@ function createMlManager(ctx) {
     return { split: ctx.cachedMlSplit, catRev: rev };
   }
   async function rankFeedCandidates(posts, _feedData, callerDomain = "alienpic-ui", modeOverride = null) {
-    const effMode = modeOverride !== null ? modeOverride : ctx.mlRankMode;
-    if (effMode === "off" || !ctx.mlReady || !ctx.mlRpc || !ctx.mlLastPackB64 || !posts.length) return null;
-    const g1 = ctx.osHost.checkMlRead("score_online", callerDomain); if (!g1.ok) return { denied: true, error: g1.error || "ERR_CAP_DENIED" };
-    const cands = await ctx.engine.getFeedCandidates({ callerDomain }); if (!cands.ok || !cands.posts?.length) return null;
-    const g2 = ctx.osHost.checkMlRead("score_online_exec", callerDomain); if (!g2.ok) return { denied: true, error: g2.error || "ERR_CAP_DENIED" };
-    if (!ctx.mlReady || !ctx.mlRpc || !ctx.mlLastPackB64) return null;
-    const byId = new Set(posts.map((p) => p.id)), scoringPosts = cands.posts.filter((c) => byId.has(c.id));
-    if (!scoringPosts.length) return null;
-    const scoreRpc = ctx.mlRpc, scoreCkptRev = ctx.activeCheckpointRev;
-    const res = await scoreRpc.call({ type: "SCORE_ONLINE", packB64: ctx.mlLastPackB64, mode: effMode, explorerWorld: "Europa", nowUnix: cands.now_unix || Math.floor(Date.now() / 1000), posts: scoringPosts });
-    const g3 = ctx.osHost.checkMlRead("score_online_display", callerDomain); if (!g3.ok) return { denied: true, error: g3.error || "ERR_CAP_DENIED" };
-    if (!ctx.mlReady || ctx.mlRpc !== scoreRpc || ctx.activeCheckpointRev !== scoreCkptRev || !res.ok || !res.data?.scores) return null;
-    const ranked = pgCoreCall("app_rank_posts", { posts, scores: res.data.scores }, 262144);
+    let scoreRpc = null, scoreCkptRev = -1; // Pure-Alien pg_host_script "rank_feed": OS gates, candidate filter, fences
+    const r = await runHostScript("rank_feed", { posts, mode: modeOverride ?? ctx.mlRankMode }, {
+      gate: (l) => ctx.osHost.checkMlRead(l, callerDomain), cands: () => ctx.engine.getFeedCandidates({ callerDomain }),
+      score: (p) => {
+        scoreRpc = ctx.mlRpc; scoreCkptRev = ctx.activeCheckpointRev;
+        return scoreRpc.call({ ...p, packB64: ctx.mlLastPackB64, nowUnix: p.nowUnix || Math.floor(Date.now() / 1000) });
+      },
+    }, () => ({ ready: Boolean(ctx.mlReady && ctx.mlRpc && ctx.mlLastPackB64),
+      same: ctx.mlRpc === scoreRpc && ctx.activeCheckpointRev === scoreCkptRev }));
+    if (!Array.isArray(r.posts)) return r.denied === true ? { denied: true, error: r.error } : null;
     return {
-      posts: ranked.posts, scores: ranked.scoreMap || {},
+      posts: r.posts, scores: r.scores,
       validateCommit: () => {
         const g = ctx.osHost.checkMlRead("score_online_commit", callerDomain);
         if (!g.ok) return { ok: false, denied: true, error: g.error || "ERR_CAP_DENIED" };
@@ -160,7 +194,7 @@ function createMlManager(ctx) {
   }
   const uiSteps = { // shared Pure-Alien pg_app_script ML UI host steps
     gate: (kind, label) => ({ MlRead: ctx.osHost.checkMlRead, MlWrite: ctx.osHost.checkMlWrite })[kind](label),
-    log: (t) => { mlLog.textContent = t; }, status: (kind, msg) => ui.setStatus(kind, msg),
+    log: (t) => { mlLog.textContent = t; }, status: (kind, msg, ms) => ui.setStatus(kind, msg, ms),
     metrics: (t, chart, reset) => { // reset: drop the published eval/history and clear the chart before the banner
       if (reset) { ctx.mlLastEval = null; ctx.mlTrainHistory = []; mlChart.replaceChildren(); }
       mlMetricsEl.textContent = t; if (chart && !reset) mlChart.replaceChildren();
@@ -172,12 +206,12 @@ function createMlManager(ctx) {
     },
     push: () => { if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {}); },
   };
-  return { withMlCheckpointLock, renderMlEval, updateMlPill, evalAndDisplayMl, spawnMlWorker, resetMlState, ensureSplit,
-    rankFeedCandidates, uiSteps };
+  return { withMlCheckpointLock, renderMlEval, updateMlPill, evalAndDisplayMl, spawnMlWorker, publishMl, resetMlState,
+    ensureSplit, rankFeedCandidates, uiSteps };
 }
 
 function bindMlAndWhControls(ctx) {
-  const { doc, $, ui, ml } = ctx, mlMetricsEl = $("pg-ml-metrics"), mlChart = $("pg-ml-chart"), mlLog = $("pg-ml-log"), mlRankSelect = $("pg-ml-rank-select");
+  const { doc, $, ui, ml } = ctx, mlLog = $("pg-ml-log"), mlRankSelect = $("pg-ml-rank-select");
   $("pg-wh-dl50k-btn").addEventListener("click", async (ev) => {
     if (ui.denyFramed("Optional pack downloads")) return;
     const pre = ctx.osHost.checkDwWrite("wh_dl_50k_preflight"); if (!pre.ok) { ui.setStatus("err", `AlienOS denied 50K Warehouse pack load: ${pre.error}`); return; }
@@ -211,13 +245,11 @@ function bindMlAndWhControls(ctx) {
   });
   $("pg-ml-train-btn").addEventListener("click", async (ev) => {
     if (ui.denyFramed("Training writes")) return;
-    if (!ctx.mlReady || !ctx.mlRpc || !ctx.whReady) { ui.setStatus("busy", "ML/Warehouse Workers still initializing..."); return; }
-    const g0 = ctx.osHost.checkMlWrite("train_browser"); if (!g0.ok) { ui.setStatus("err", `AlienOS denied ML training: ${g0.error}`); return; }
     const rpc = ctx.mlRpc, btn = ev.currentTarget;
     let split = null, release = null;
-    const live = () => ({ boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"),
-      ckpt: ctx.activeCheckpointRev, cat: ctx.whClient.getState().catalogRev, same: ctx.mlRpc === rpc,
-      hasEval: Boolean(ctx.mlLastEval) });
+    const live = () => ({ ready: Boolean(ctx.mlReady && rpc && ctx.whReady), boot: ctx.osHost.getBootId(),
+      gen: ctx.osHost.getDomainGen("alienml"), ckpt: ctx.activeCheckpointRev, cat: ctx.whClient.getState().catalogRev,
+      same: ctx.mlRpc === rpc, hasEval: Boolean(ctx.mlLastEval) });
     const steps = { // Pure-Alien pg_app_script "ml_train" host steps (rows stay in JS; the flow logic runs in Alien)
       ...ml.uiSteps, rpc: (p) => rpc.call(p), rpcBg: (p) => void rpc.call(p).catch(() => {}),
       rows: (p, key, a, b) => rpc.call(key === "val" ? { ...p, rows: (split.val || []).slice(a, b) }
@@ -231,13 +263,10 @@ function bindMlAndWhControls(ctx) {
         ml.withMlCheckpointLock(() => new Promise((rel) => { release = rel; acq(); })).catch(rej);
       }),
       commit: (pack) => { ctx.activeCheckpointRev++; ctx.mlLastPackB64 = pack; },
-      stat: () => {
-        const slot = ctx.osHost.findSlot("workbench", "o_ml", 2);
-        if (!slot) return { ok: false, error: "ERR_REVOKED" };
-        return ctx.osHost.execAs("workbench", "fs_stat", [slot, "/dev/ml/weights"]);
-      },
+      slot: () => ctx.osHost.findSlot("workbench", "o_ml", 2), // per-batch o_ml W re-check (fs_stat on the slot)
+      stat: (slot) => ctx.osHost.execAs("workbench", "fs_stat", [slot, "/dev/ml/weights"]),
+      begin: () => { btn.disabled = true; ctx.tabs.switchInsp("ml"); }, // after the ready check + train_browser gate
     };
-    btn.disabled = true; ctx.tabs.switchInsp("ml");
     try {
       const modelSrc = ctx.activeTab === "ml" ? ctx.editor.getValue() : ctx.files.ml;
       const r = await runAppScript("ml_train", { modelSrc }, steps, live);
@@ -247,52 +276,48 @@ function bindMlAndWhControls(ctx) {
       await runAppScript("ml_train_abort", { msg: String(e?.message || e) }, steps, live);
     } finally { release?.(); btn.disabled = false; }
   });
-  $("pg-ml-eval-btn").addEventListener("click", async () => {
-    if (!ctx.mlReady || !ctx.mlRpc || !ctx.whReady) return;
-    const g = ctx.osHost.checkMlRead("eval_split"); if (!g.ok) { ui.setStatus("err", `AlienOS denied ML eval: ${g.error}`); return; }
-    const evalRpc = ctx.mlRpc, evalBootId = ctx.osHost.getBootId(), evalGen = ctx.osHost.getDomainGen("alienml"), evalCkptRev = ctx.activeCheckpointRev;
-    ctx.tabs.switchInsp("ml");
-    try {
-      const { split, catRev } = await ml.ensureSplit(220, 130);
-      const r = await ml.evalAndDisplayMl({
-        rpc: evalRpc, packB64: ctx.mlLastPackB64, bootId: evalBootId, wGen: evalGen, ckptRev: evalCkptRev, catRev, rows: split.val || [], prefix: "eval_split",
-        onDone: (ev) => { mlLog.textContent = JSON.stringify(ev.data, null, 2); ui.setStatus("ok", `Val Eval: Eng AUC=${ev.data.eng_auc.toFixed(3)}, Vir AUC=${ev.data.vir_auc.toFixed(3)}`, `${ev.ms.toFixed(1)} ms`); },
-      });
-      if (!r.ok) ui.setStatus("err", r.denied ? `AlienOS denied ML eval: ${r.error}` : r.stale ? "ML eval cancelled: checkpoint, worker, OS boot, or Warehouse catalog changed." : `ML eval failed: ${r.error || "empty split"}`);
-    } catch (e) { ui.setStatus("err", `ML eval cancelled: ${e?.message || e}`); }
-  });
-  $("pg-ml-export-btn").addEventListener("click", () => {
-    if (!ctx.mlReady || !ctx.mlRpc || !ctx.mlLastPackB64) return;
-    const g = ctx.osHost.checkMlRead("export_alnm"); if (!g.ok) { ui.setStatus("err", `AlienOS denied ML export: ${g.error}`); return; }
+  $("pg-ml-eval-btn").addEventListener("click", () => runHostScript("ml_eval_btn", {}, { // Pure-Alien gate + status
+    ...ml.uiSteps,
+    run: async () => { // the checkpoint fences are taken once the eval_split gate admitted
+      const rpc = ctx.mlRpc, bootId = ctx.osHost.getBootId(), wGen = ctx.osHost.getDomainGen("alienml");
+      const ckptRev = ctx.activeCheckpointRev, show = (ev) => { mlLog.textContent = JSON.stringify(ev.data, null, 2); };
+      ctx.tabs.switchInsp("ml");
+      try {
+        const { split, catRev } = await ml.ensureSplit(220, 130);
+        return await ml.evalAndDisplayMl({ rpc, packB64: ctx.mlLastPackB64, bootId, wGen, ckptRev, catRev,
+          rows: split.val || [], prefix: "eval_split", onDone: show, showStatus: true });
+      } catch (e) { return { thrown: String(e?.message || e) }; }
+    },
+  }, () => ({ ready: Boolean(ctx.mlReady && ctx.mlRpc && ctx.whReady) })));
+  $("pg-ml-export-btn").addEventListener("click", () => runHostScript("ml_export", {}, { ...ml.uiSteps, save: () => {
     const bytes = base64ToBytes(ctx.mlLastPackB64), url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
     const a = doc.createElement("a"); a.href = url; a.download = "alienpic_recsys_trained.alnm"; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000); ui.setStatus("ok", `Exported ${bytes.length} B ALNM1 model pack`);
-  });
+    setTimeout(() => URL.revokeObjectURL(url), 1000); return bytes.length; // Pure-Alien gate + status
+  } }, () => ({ ready: Boolean(ctx.mlReady && ctx.mlRpc && ctx.mlLastPackB64) })));
   $("pg-ml-import-input").addEventListener("change", async (ev) => {
     const f = ev.target.files?.[0]; ev.target.value = ""; if (!f || !ctx.mlReady || !ctx.mlRpc) return;
-    let rec;
+    const reject = (e) => ui.setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
+    let rec, imp = null;
     try { const g = ctx.osHost.checkMlWrite("import_alnm"); if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED"); rec = await ctx.packs.readLocalImportFile(f, "alnm"); }
-    catch (e) { ui.setStatus("err", `ALNM1 import rejected: ${e?.message || e}`); return; }
-    await ml.withMlCheckpointLock(async () => {
-      try {
-        if (!ctx.mlReady || !ctx.mlRpc) throw new Error("Alien-ML worker not ready");
-        const sg = ctx.osHost.checkMlWrite("import_stage"); if (!sg.ok) throw new Error(sg.error || "ERR_CAP_DENIED");
-        const impRpc = ctx.mlRpc, impBootId = ctx.osHost.getBootId(), impGen = ctx.osHost.getDomainGen("alienml"), packB64 = bytesToBase64(rec.bytes), txBuf = rec.bytes.slice().buffer;
-        const xfer = await ctx.osHost.transferLinearBuffer({
-          src: "workbench", dst: "alienml", label: f.name, byteLen: txBuf.byteLength,
-          onDetachPost: async (xid) => { const sr = await impRpc.call({ type: "STAGE_TRANSFER", xid, op: "VALIDATE_PACK", transferBuf: txBuf }, [txBuf]); if (!sr?.ok) throw new Error(sr?.error || "ML STAGE_TRANSFER failed"); },
-          onDiscard: (xid) => impRpc.call({ type: "IPC_DISCARD", xid }), onRelease: (xid) => impRpc.call({ type: "IPC_RELEASE", xid }),
-        });
-        if (!xfer.result?.ok) throw new Error(xfer.result?.error || "Invalid ALNM1 pack");
-        const cg = ctx.osHost.checkMlWrite("import_commit"); if (!cg.ok) throw new Error(cg.error || "ERR_CAP_DENIED");
-        if (ctx.mlRpc !== impRpc || ctx.osHost.getBootId() !== impBootId || ctx.osHost.getDomainGen("alienml") !== impGen) throw new Error("Import aborted: alienml worker or OS boot changed during transfer");
-        const ckptRev = ++ctx.activeCheckpointRev, catRev = ctx.whClient.getState().catalogRev;
-        ctx.mlLastPackB64 = packB64; ctx.mlLastEval = null; ctx.mlTrainHistory = []; mlMetricsEl.textContent = "Imported ALNM1 checkpoint; evaluating..."; mlChart.replaceChildren(); mlLog.textContent = "";
-        await ml.evalAndDisplayMl({ rpc: impRpc, packB64, bootId: impBootId, wGen: impGen, ckptRev, catRev, rows: ctx.cachedMlSplitCatalogRev === catRev ? ctx.cachedMlSplit?.val : null, prefix: "Imported ALNM1 checkpoint" });
-        if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {});
-        ui.setStatus("ok", `Imported ALNM1 weights ${f.name} via AlienOS Linear IPC (${rec.bytes.length} B, CRC32C verified)`);
-      } catch (e) { ui.setStatus("err", `ALNM1 import rejected: ${e?.message || e}`); }
-    });
+    catch (e) { reject(e); return; }
+    const steps = { ...ml.uiSteps, // Pure-Alien pg_host_script "ml_import": write gates, fences, commit + eval order
+      xfer: () => { // snapshot the live worker, OS boot, and alienml gen, then stage over AlienOS linear IPC
+        const rpc = ctx.mlRpc, b64 = bytesToBase64(rec.bytes), post = (type) => (xid) => rpc.call({ type, xid });
+        imp = { rpc, boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"), b64 };
+        return osTransfer(ctx.osHost, { src: "workbench", dst: "alienml", label: f.name, bytes: rec.bytes,
+          stagePost: (xid, b) => rpc.call({ type: "STAGE_TRANSFER", xid, op: "VALIDATE_PACK", transferBuf: b }, [b]),
+          releasePost: post("IPC_RELEASE"), discardPost: post("IPC_DISCARD") });
+      },
+      commit: () => {
+        ctx.mlLastPackB64 = imp.b64; return [++ctx.activeCheckpointRev, ctx.whClient.getState().catalogRev];
+      },
+      eval: ([ckptRev, catRev]) => ml.evalAndDisplayMl({ rpc: imp.rpc, packB64: imp.b64, bootId: imp.boot,
+        wGen: imp.gen, ckptRev, catRev, prefix: "Imported ALNM1 checkpoint" }),
+    };
+    const live = () => ({ ready: Boolean(ctx.mlReady && ctx.mlRpc), same: imp !== null && ctx.mlRpc === imp.rpc
+      && ctx.osHost.getBootId() === imp.boot && ctx.osHost.getDomainGen("alienml") === imp.gen });
+    await ml.withMlCheckpointLock(() => runHostScript("ml_import", { name: f.name, n: rec.bytes.length }, steps, live)
+      .then((r) => { if (r.scriptFailed) reject(r.error); }, reject));
   });
 }
 
@@ -361,12 +386,10 @@ function createAiManager(ctx) {
     aiInput.value = ""; clearPendingConfirmCards();
     const genId = ++ctx.llmGenSeq; ctx.llmGenerating = true; aiSendBtn.disabled = true; aiStopBtn.classList.remove("pg-hidden");
     try {
-      const r = await ctx.llmRpc.call({ type: "GENERATE", llmGenId: genId, prompt: q, maxNewTokens: 32, temperature: 0.0 });
-      if (genId !== ctx.llmGenSeq) return;
-      appendAiMsg(pgCoreCall("app_ai_qa_line", { q, status: r.status || "", ms: r.ms, tokPerSec: r.tok_per_sec, text: r.text || "" }).text);
-      const v = validateAgentToolCall(r.parsedTool, { status: r.status, framedReadOnly: framed });
-      if (!v.ok) appendAiMsg(`Guard: ${v.error}`); else if (v.kind === "unknown") appendAiMsg(v.summary);
-      else if (v.kind === "readonly") await executeAgentReadOnly(v); else if (v.kind === "mutating") renderConfirmCard(v, genId);
+      const r = await runHostScript("ai_ask", { q, framed }, { // Pure-Alien: answer line, tool-call guard, dispatch
+        gen: (p) => ctx.llmRpc.call({ ...p, llmGenId: genId }), msg: appendAiMsg, ro: executeAgentReadOnly,
+        confirm: (v) => renderConfirmCard(v, genId) }, () => ({ cur: genId === ctx.llmGenSeq }));
+      if (r.scriptFailed && genId === ctx.llmGenSeq) appendAiMsg(`AlienAI error: ${r.error}`);
     } catch (e) { if (genId === ctx.llmGenSeq) appendAiMsg(`AlienAI error: ${e?.message || e}`); }
     finally { if (genId === ctx.llmGenSeq) { ctx.llmGenerating = false; aiSendBtn.disabled = !ctx.llmLoaded; aiStopBtn.classList.add("pg-hidden"); } }
   }
@@ -566,14 +589,8 @@ function createDomainCrashHandler(ctx) {
         else if (phase === "recover" && ctx.mlLastPackB64) { stagedBootId = ctx.osHost.getBootId(); const sr = await ml.spawnMlWorker(ctx.mlLastPackB64, stagedBootId, newGen); if (!sr.ok) throw new Error(sr.error || "ML replacement worker INIT failed"); stagedRpc = sr.rpc; }
       });
       if (r.ok && stagedRpc && ctx.mlLastPackB64 && ctx.osHost.getBootId() === stagedBootId) {
-        const g = ctx.osHost.checkMlRead("respawn_eval");
-        if (ctx.osHost.getBootId() !== stagedBootId || ctx.osHost.getDomainGen("alienml") !== r.newGen) { stagedRpc.terminate(); return { ok: false, error: "ERR_REBOOTED: OS boot or domain gen changed before publishing ML worker" }; }
-        if (ctx.mlRpc && ctx.mlRpc !== stagedRpc) ctx.mlRpc.terminate(); const publishedRpc = stagedRpc; ctx.mlRpc = publishedRpc; ctx.mlReady = true;
-        const ckptRev = ++ctx.activeCheckpointRev, catRev = ctx.whClient.getState().catalogRev;
-        if (!g.ok) $("pg-ml-metrics").textContent = `Alien-ML respawned (eval hidden: ${g.error})`;
-        else ml.evalAndDisplayMl({ rpc: publishedRpc, packB64: ctx.mlLastPackB64, bootId: stagedBootId, wGen: r.newGen, ckptRev, catRev, rows: ctx.cachedMlSplitCatalogRev === catRev ? ctx.cachedMlSplit?.val : null, prefix: "Alien-ML respawned", seedHistory: true, preGate: g }).catch(() => {});
-        if (ctx.mlRpc !== publishedRpc || ctx.osHost.getBootId() !== stagedBootId || ctx.osHost.getDomainGen("alienml") !== r.newGen) return { ok: false, error: "ERR_REBOOTED: OS boot or ML domain changed during respawn publication" };
-        if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {}); return r;
+        const p = await ml.publishMl(stagedRpc, stagedBootId, r.newGen, "Alien-ML respawned", { gate: true });
+        return p.ok === true ? r : p;
       }
       if (stagedRpc) { stagedRpc.terminate(); if (r.ok) return { ok: false, error: "ERR_REBOOTED: replacement ML worker discarded after boot change" }; }
       return r;
@@ -655,11 +672,8 @@ export async function bootPlayground() {
 
   ctx.osHost = await createAlienOsHost({
     osWasmBytes, framedReadOnly: framed,
-    initialFiles: {
-      "/apps/alienpic/ui.aln": presets.default.ui, "/apps/alienpic/backend.aln": presets.default.backend,
-      "/apps/alienpic/model.aln": presets.default.ml, "/apps/alienpic/aql/console.aql": presets.default.aql,
-      "/apps/alienpic/aql/warehouse.aql": presets.default.wh, "/data/packs/manifest.json": packsManifestText,
-    },
+    initialFiles: { ...pgCoreCall("app_vfs_files", { def: presets.default }).files,
+      "/data/packs/manifest.json": packsManifestText },
     onStateChange: (snap) => ctx.osUi?.refresh(snap),
     onBootChange: ({ bootId: nextBootId, faulted = false } = {}) => {
       try { ctx.ai.clearPendingConfirmCards(); } catch {}
@@ -667,14 +681,8 @@ export async function bootPlayground() {
         ctx.ml.resetMlState(faulted ? "AlienOS kernel faulted (halted fail-closed)." : "AlienOS rebooted; reloading ML checkpoint...");
         if (!faulted && ctx.mlEverInitialized && ctx.mlLastPackB64) {
           const bId = Number(nextBootId || ctx.osHost.getBootId()), wGen = ctx.osHost.getDomainGen("alienml");
-          ctx.ml.spawnMlWorker(ctx.mlLastPackB64, bId, wGen).then(async (sr) => {
-            if (!sr.ok) return;
-            if (ctx.osHost.getBootId() !== bId || ctx.osHost.getDomainGen("alienml") !== wGen) { sr.rpc.terminate(); return; }
-            if (ctx.mlRpc && ctx.mlRpc !== sr.rpc) ctx.mlRpc.terminate(); ctx.mlRpc = sr.rpc; ctx.mlReady = true;
-            const ckptRev = ++ctx.activeCheckpointRev, catRev = ctx.whClient.getState().catalogRev;
-            await ctx.ml.evalAndDisplayMl({ rpc: sr.rpc, packB64: ctx.mlLastPackB64, bootId: bId, wGen, ckptRev, catRev, rows: ctx.cachedMlSplitCatalogRev === catRev ? ctx.cachedMlSplit?.val : null, prefix: "Alien-ML reloaded", seedHistory: true });
-            if (ctx.mlRankMode !== "off" && ctx.mlRpc === sr.rpc) ctx.host?.pushFeedToVm?.().catch(() => {});
-          }).catch(() => {});
+          ctx.ml.spawnMlWorker(ctx.mlLastPackB64, bId, wGen)
+            .then((sr) => sr.ok && ctx.ml.publishMl(sr.rpc, bId, wGen, "Alien-ML reloaded")).catch(() => {});
         }
       } catch {}
     },
@@ -686,14 +694,7 @@ export async function bootPlayground() {
   ctx.whClient = createWarehouseClient({
     wasmUrl: meta("ap-warehouse-wasm") || "./alienpic_warehouse.wasm", framedReadOnly: framed, onStatus: (m) => ctx.ui.setStatus("busy", m),
     osCheckOp: (op, m = {}) => { const d = m && Object.prototype.hasOwnProperty.call(m, "callerDomain") ? m.callerDomain : "workbench"; return WH_WRITE_OPS.has(op) ? ctx.osHost.checkDwWrite(op, d) : ctx.osHost.checkDwRead(op, d); },
-    osTransfer: async ({ src, dst, label, bytes, stagePost, releasePost, discardPost }) => {
-      const txBuf = bytes.slice().buffer;
-      return (await ctx.osHost.transferLinearBuffer({
-        src, dst, label, byteLen: txBuf.byteLength,
-        onDetachPost: async (xid) => { const r = await stagePost(xid, txBuf); if (!r?.ok) throw new Error(r?.error || "Warehouse STAGE_TRANSFER failed"); },
-        onRelease: (xid) => releasePost(xid), onDiscard: (xid) => discardPost(xid),
-      })).result;
-    },
+    osTransfer: (o) => osTransfer(ctx.osHost, o),
   });
 
   ctx.engine = await createPlaygroundEngine({
@@ -748,14 +749,7 @@ export async function bootPlayground() {
       ctx.whSummary = await ctx.whClient.init({ usersBytes: uPack.bytes, accountBytes: aPack.bytes, engagementBytes: ePack.bytes });
       ctx.whReady = true; ctx.ui.renderWhSummary(ctx.whSummary); ctx.mlLastPackB64 = bytesToBase64(recPack.bytes); ctx.mlEverInitialized = true;
       const bootBId = ctx.osHost.getBootId(), bootGen = ctx.osHost.getDomainGen("alienml"), sr = await ctx.ml.spawnMlWorker(ctx.mlLastPackB64, bootBId, bootGen);
-      if (sr.ok && ctx.osHost.getBootId() === bootBId && ctx.osHost.getDomainGen("alienml") === bootGen) {
-        if (ctx.mlRpc && ctx.mlRpc !== sr.rpc) ctx.mlRpc.terminate(); ctx.mlRpc = sr.rpc; ctx.mlReady = true;
-        const bootCkptRev = ++ctx.activeCheckpointRev, bootCatRev = ctx.whClient.getState().catalogRev;
-        ctx.cachedMlSplit = await ctx.whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
-        ctx.cachedMlSplitCatalogRev = bootCatRev; ctx.cachedMlSplitMaxTrain = 220; ctx.cachedMlSplitMaxVal = 130;
-        await ctx.ml.evalAndDisplayMl({ rpc: sr.rpc, packB64: ctx.mlLastPackB64, bootId: bootBId, wGen: bootGen, ckptRev: bootCkptRev, catRev: bootCatRev, rows: ctx.cachedMlSplit.val, prefix: "Alien-ML ready", seedHistory: true });
-        ctx.osUi?.refresh();
-      } else if (sr.ok) sr.rpc.terminate();
+      if (sr.ok) await ctx.ml.publishMl(sr.rpc, bootBId, bootGen, "Alien-ML ready", { fresh: true });
     } catch (e) { $("pg-wh-stats").textContent = `Warehouse/ML init note: ${e?.message || e}`; }
   })();
 

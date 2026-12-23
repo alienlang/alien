@@ -5,6 +5,7 @@
 (module pg_surface_core
   (export ah-tab-p ah-file ah-stock ah-fmt ah-msg)
   (import sjson :as j)
+  (import pg_step_kit :as sk)
   (import str :as s)
   (import pg_share_codec :as shc)
   (import pg_view_tree :as vt)
@@ -53,8 +54,8 @@
   (def ah-stock ((tab str) (msg str)) -> (map str any)
     (let ((sc (split-scope (err-body tab msg))))
       (if (null sc)
-        (put (put (map) "ok" (j/json-true)) "hit" (j/json-false))
-        (put (put (put (map) "ok" (j/json-true)) "hit" (j/json-true)) "text" (stock-line (at sc 0) (at sc 1))))))
+        (sk/ok1 "hit" (j/json-false))
+        (put (sk/ok1 "hit" (j/json-true)) "text" (stock-line (at sc 0) (at sc 1))))))
 
   ;; Location after the first note in notes starting with prefix, or "".
   (def- note-loc ((notes (vec any)) (prefix str) (i i64)) -> str
@@ -143,4 +144,4 @@
         ((equal kind "load_fail")
          (put base "text" (cat "Alien-H transpiler (alien_h_surface.wasm) failed to load: " (s/trim err)
                                "; staying in S-expr (.aln), click Alien-H (.al) to retry")))
-        (t (put (put (map) "ok" (j/json-false)) "error" (cat "Unknown ah_msg kind: " kind)))))))
+        (t (sk/err-map (cat "Unknown ah_msg kind: " kind)))))))
