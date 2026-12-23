@@ -1,0 +1,1103 @@
+;;; ext/ml/kernels/rt_w7_optim_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_optim.h.
+;;;
+;;; Ports multi-tensor optimizer verb/kind classification, hex & IEEE-754 f32/f64 validation,
+;;; step decoding, state image init/restore validation, O(P) LSB radix duplicate-buffer detection &
+;;; descriptor packing, CUDA Graph + step-order state machine, and OPTIM_TRAIN_* span validation,
+;;; O(M) LSB radix sweep-line disjointness, table packing, SplitK, and Embed planners into freestanding
+;;; zero-GC, zero-UND Typed Alien-S.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_optim.h.
+(def xa-w7o-layout-src ()
+  '(
+    (struct-layout OptStateImg
+      (acc_sq u64)
+      (acc_inf u32) (norm_ticket u32)
+      (total_norm u32) (found_inf u32) (clip_coef u32) (opt_ticket u32)
+      (beta1_pow u64) (beta2_pow u64)
+      (step u32) (scale u32)
+      (growth_tracker u32) (growth_interval u32)
+      (growth_factor u64)
+      (norm_sq u32) (skipped u32)
+      (backoff_factor u64)
+      (lr u64))
+
+    (struct-layout OptStateReg
+      (h u64) (norm_round u64) (adv_round u64) (step_ub u64)
+      (norm_pending u8) (step_exact u8) (pad0 u16) (pad1 u32))
+
+    (struct-layout OptSlotMeta
+      (flags u64) (dtype u64) (numel i64) (dev_ptr u64))
+
+    (struct-layout OptDescPlan
+      (chunk u64) (nblk u64) (words u64) (blk_off u64)
+      (part_off u64) (desc_bytes u64) (dummy u64))
+
+    (struct-layout OptXfArg
+      (present u64) (dt u64) (avail i64) (ptr u64)
+      (handle u64) (slot_base u64) (slot_numel i64))
+
+    (struct-layout OptInterval
+      (lo u64) (hi u64) (is_write u64))))
+
+;; IEEE-754 bit validators, step decoder, kind helpers, and strict hex parsers.
+(def xa-w7o-core-src ()
+  '(
+    ;; Returns 1 iff f64 bit pattern is finite.
+    (def- opt_f64_fin ((b i64)) -> i64
+      (return (if (= (bit-and (shr b 52) 2047) 2047) 0 1)))
+
+    ;; Returns 1 iff f64 bit pattern is finite and >= 0.0 (accepts -0.0).
+    (def- opt_f64_nonneg ((b i64)) -> i64
+      (if (= (call-leaf opt_f64_fin b) 0) (return 0))
+      (return (if (or (>= b 0) (= (bit-and b 0x7FFFFFFFFFFFFFFF) 0)) 1 0)))
+
+    ;; Returns 1 iff f64 bit pattern is in [0.0, 1.0) (accepts -0.0).
+    (def- opt_f64_01_half ((b i64)) -> i64
+      (if (= (call-leaf opt_f64_nonneg b) 0) (return 0))
+      (let ((mag i64 (bit-and b 0x7FFFFFFFFFFFFFFF)))
+        (return (if (u< mag 0x3FF0000000000000) 1 0))))
+
+    ;; Returns 1 iff f64 bit pattern is in [0.0, 1.0] (accepts -0.0).
+    (def- opt_f64_01_closed ((b i64)) -> i64
+      (if (= (call-leaf opt_f64_nonneg b) 0) (return 0))
+      (let ((mag i64 (bit-and b 0x7FFFFFFFFFFFFFFF)))
+        (return (if (u<= mag 0x3FF0000000000000) 1 0))))
+
+    ;; Returns 1 iff f64 bit pattern is finite and > 1.0.
+    (def- opt_f64_gt1 ((b i64)) -> i64
+      (if (= (call-leaf opt_f64_fin b) 0) (return 0))
+      (return (if (and (> b 0) (u> b 0x3FF0000000000000)) 1 0)))
+
+    ;; Returns 1 iff f64 bit pattern is in (0.0, 1.0).
+    (def- opt_f64_01_open ((b i64)) -> i64
+      (return (if (and (> b 0) (u< b 0x3FF0000000000000)) 1 0)))
+
+    ;; Returns 1 iff f32 bit pattern (low 32 bits) is finite.
+    (def- opt_f32_fin ((u i64)) -> i64
+      (return (if (= (bit-and (shr u 23) 255) 255) 0 1)))
+
+    ;; Returns 1 iff f32 bit pattern (low 32 bits) is not NaN and >= 0.0f (accepts -0.0f and +Inf).
+    (def- opt_f32_nonneg_or_inf ((u i64)) -> i64
+      (let ((mag i64 (bit-and u 0x7FFFFFFF)))
+        (if (u> mag 0x7F800000) (return 0))
+        (if (= mag 0) (return 1))
+        (return (if (= (bit-and u 0x80000000) 0) 1 0))))
+
+    ;; Returns 1 iff f32 bit pattern is finite and >= 0.0f (accepts -0.0f).
+    (def- opt_f32_nonneg_fin ((u i64)) -> i64
+      (let ((mag i64 (bit-and u 0x7FFFFFFF)))
+        (if (u>= mag 0x7F800000) (return 0))
+        (if (= mag 0) (return 1))
+        (return (if (= (bit-and u 0x80000000) 0) 1 0))))
+
+    ;; Returns 1 iff GradScaler scale (f64 bits) narrows to normal finite f32 >= FLT_MIN with finite reciprocal.
+    (def w7_opt_scale_ok ((scale_bits i64)) -> i64
+      (if (< scale_bits 0) (return 0))
+      (if (and (u>= scale_bits 0x380FFFFFE0000000) (u< scale_bits 0x47EFFFFFF0000000)) (return 1))
+      (return 0))
+
+    ;; Bit-exact IEEE-754 step decoder: integer in [0, 2^24) -> value, else 16777216.
+    (def w7_opt_decode_step ((s_bits i64)) -> i64
+      (let* ((u i64 (bit-and s_bits 0xFFFFFFFF))
+             (mag i64 (bit-and u 0x7FFFFFFF)))
+        (if (= mag 0) (return 0))
+        (if (!= (bit-and u 0x80000000) 0) (return 16777216))
+        (let ((e i64 (shr mag 23)) (frac i64 (bit-and mag 0x7FFFFF)))
+          (if (or (< e 127) (>= e 151)) (return 16777216))
+          (let* ((sh i64 (- 150 e))
+                 (fmask i64 (- (shl 1 sh) 1)))
+            (if (!= (bit-and frac fmask) 0) (return 16777216))
+            (return (shr (bit-or 0x800000 frac) sh))))))
+
+    ;; Parses list kind string: "G"->1, "ADAM"->2, "AMP"->3, "SGD"->4, else 0.
+    (def w7_opt_parse_kind ((s (slice u8))) -> i64
+      (if (slice-null? s) (return 0))
+      (let ((n i64 (len s)))
+        (if (and (= n 1) (= (at s 0) 71)) (return 1))
+        (if (and (= n 4) (= (load-u32 s 0) 0x4D414441)) (return 2))
+        (if (and (= n 3) (= (load-u16 s 0) 0x4D41) (= (at s 2) 80)) (return 3))
+        (if (and (= n 3) (= (load-u16 s 0) 0x4753) (= (at s 2) 68)) (return 4))
+        (return 0)))
+
+    ;; Returns packed (arity | (grad_word << 8)) for kind 1..4, else 0.
+    (def w7_opt_kind_info ((kind i64)) -> i64
+      (cond
+        ((= kind 1) (return (+ 1 (shl 1 8))))
+        ((= kind 2) (return (+ 4 (shl 2 8))))
+        ((= kind 3) (return (+ 5 (shl 2 8))))
+        ((= kind 4) (return (+ 3 (shl 2 8))))
+        (else (return 0))))
+
+    ;; Strict unsigned hex parser (optional 0x/0X, no sign, overflow-checked); is32=1 -> u32 cap.
+    (def w7_opt_parse_hex ((s (slice u8)) (is32 i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? s) (slice-null? out) (< (len out) 8)) (return 0))
+      (let ((n i64 (len s)))
+        (if (<= n 0) (return 0))
+        (let ((i i64 0) (v i64 0))
+          (if (and (>= n 2) (= (at s 0) 48) (or (= (at s 1) 120) (= (at s 1) 88))) (set! i 2))
+          (if (>= i n) (return 0))
+          (while (< i n)
+            (let ((c i64 (at s i)) (d i64 -1))
+              (if (and (>= c 48) (<= c 57)) (set! d (- c 48)))
+              (if (and (>= c 97) (<= c 102)) (set! d (- c 87)))
+              (if (and (>= c 65) (<= c 70)) (set! d (- c 55)))
+              (if (or (< d 0) (!= (shr v 60) 0)) (return 0))
+              (set! v (bit-or (shl v 4) d)))
+            (set! i (+ i 1)))
+          (if (and (!= is32 0) (u> v 0xFFFFFFFF)) (return 0))
+          (put-u64! out 0 v)
+          (return 1))))))
+
+;; Zero-reloc verb classifier for CUDA_*, OPTIM_*, and OPTIM_TRAIN_* dispatch.
+(def xa-w7o-verb-src ()
+  '(
+    ;; Classifies optimizer/train RPC verb:
+    ;;   1..5 = CUDA_* aliases/train, 10..23 = OPTIM_*, 30..38 = OPTIM_TRAIN_*,
+    ;;   -2 = unknown OPTIM_TRAIN_*, -1 = unknown OPTIM_*, 0 = pass-through.
+    (def w7_opt_classify_verb ((v (slice u8))) -> i64
+      (if (or (slice-null? v) (< (len v) 6)) (return 0))
+      (let ((n i64 (len v)))
+        (if (and (= (load-u32 v 0) 0x41445543) (= (at v 4) 95))
+          (cond
+            ((and (= n 21) (= (load-u64 v 0) 0x4144415F41445543) (= (load-u64 v 8) 0x44455355465F574D) (= (load-u32 v 16) 0x4554535F) (= (at v 20) 80)) (return 1))
+            ((and (= n 25) (= (load-u64 v 0) 0x494C435F41445543) (= (load-u64 v 8) 0x4E5F444152475F50) (= (load-u64 v 16) 0x455355465F4D524F) (= (at v 24) 68)) (return 2))
+            ((and (= n 26) (= (load-u64 v 0) 0x4F52435F41445543) (= (load-u64 v 8) 0x4F52544E455F5353) (= (load-u64 v 16) 0x425F4457465F5950) (= (load-u16 v 24) 0x4457)) (return 3))
+            ((and (= n 15) (= (load-u64 v 0) 0x4957535F41445543) (= (load-u32 v 8) 0x5F554C47) (= (load-u16 v 12) 0x5742) (= (at v 14) 68)) (return 4))
+            ((and (= n 25) (= (load-u64 v 0) 0x534D525F41445543) (= (load-u64 v 8) 0x5345525F4D524F4E) (= (load-u64 v 16) 0x57425F4C41554449) (= (at v 24) 68)) (return 5))
+            (else (return 0))))
+        (if (or (!= (load-u32 v 0) 0x4954504F) (!= (load-u16 v 4) 0x5F4D)) (return 0))
+        (if (and (>= n 12) (= (load-u64 v 0) 0x52545F4D4954504F) (= (load-u32 v 8) 0x5F4E4941))
+          (cond
+            ((and (= n 21) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (load-u32 v 16) 0x454E5F53) (= (at v 20) 87)) (return 30))
+            ((and (= n 17) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (at v 16) 83)) (return 31))
+            ((and (= n 22) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (load-u32 v 16) 0x41505F53) (= (load-u16 v 20) 0x4B43)) (return 32))
+            ((and (= n 22) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (load-u32 v 16) 0x52465F53) (= (load-u16 v 20) 0x4545)) (return 33))
+            ((and (= n 22) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (load-u32 v 16) 0x4D55535F) (= (load-u16 v 20) 0x5153)) (return 34))
+            ((and (= n 22) (= (load-u64 v 8) 0x4E4150535F4E4941) (= (load-u32 v 16) 0x4144415F) (= (load-u16 v 20) 0x574D)) (return 35))
+            ((and (= n 25) (= (load-u64 v 8) 0x494C50535F4E4941) (= (load-u64 v 16) 0x43554445525F4B54) (= (at v 24) 69)) (return 36))
+            ((and (= n 21) (= (load-u64 v 8) 0x45424D455F4E4941) (= (load-u32 v 16) 0x57425F44) (= (at v 20) 68)) (return 37))
+            ((and (= n 23) (= (load-u64 v 8) 0x45424D455F4E4941) (= (load-u32 v 16) 0x55535F44) (= (load-u16 v 20) 0x534D) (= (at v 22) 81)) (return 38))
+            (else (return -2))))
+        (cond
+          ((and (= n 14) (= (load-u64 v 0) 0x494C5F4D4954504F) (= (load-u32 v 8) 0x4E5F5453) (= (load-u16 v 12) 0x5745)) (return 10))
+          ((and (= n 14) (= (load-u64 v 0) 0x494C5F4D4954504F) (= (load-u32 v 8) 0x415F5453) (= (load-u16 v 12) 0x4444)) (return 11))
+          ((and (= n 13) (= (load-u64 v 0) 0x494C5F4D4954504F) (= (load-u32 v 8) 0x575F5453) (= (at v 12) 68)) (return 12))
+          ((and (= n 15) (= (load-u64 v 0) 0x41505F4D4954504F) (= (load-u32 v 8) 0x4C5F4B43) (= (load-u16 v 12) 0x5349) (= (at v 14) 84)) (return 13))
+          ((and (= n 15) (= (load-u64 v 0) 0x494C5F4D4954504F) (= (load-u32 v 8) 0x465F5453) (= (load-u16 v 12) 0x4552) (= (at v 14) 69)) (return 14))
+          ((and (= n 15) (= (load-u64 v 0) 0x54535F4D4954504F) (= (load-u32 v 8) 0x5F455441) (= (load-u16 v 12) 0x454E) (= (at v 14) 87)) (return 15))
+          ((and (= n 16) (= (load-u64 v 0) 0x54535F4D4954504F) (= (load-u64 v 8) 0x444145525F455441)) (return 16))
+          ((and (= n 16) (= (load-u64 v 0) 0x54535F4D4954504F) (= (load-u64 v 8) 0x504D55445F455441)) (return 17))
+          ((and (= n 19) (= (load-u64 v 0) 0x54535F4D4954504F) (= (load-u64 v 8) 0x545345525F455441) (= (load-u16 v 16) 0x524F) (= (at v 18) 69)) (return 18))
+          ((and (= n 15) (= (load-u64 v 0) 0x54535F4D4954504F) (= (load-u32 v 8) 0x5F455441) (= (load-u16 v 12) 0x4553) (= (at v 14) 84)) (return 19))
+          ((and (= n 21) (= (load-u64 v 0) 0x554D5F4D4954504F) (= (load-u64 v 8) 0x444152475F49544C) (= (load-u32 v 16) 0x524F4E5F) (= (at v 20) 77)) (return 20))
+          ((and (= n 17) (= (load-u64 v 0) 0x554D5F4D4954504F) (= (load-u64 v 8) 0x4D4144415F49544C) (= (at v 16) 87)) (return 21))
+          ((and (= n 15) (= (load-u64 v 0) 0x554D5F4D4954504F) (= (load-u32 v 8) 0x5F49544C) (= (load-u16 v 12) 0x4753) (= (at v 14) 68)) (return 22))
+          ((and (= n 16) (= (load-u64 v 0) 0x554D5F4D4954504F) (= (load-u64 v 8) 0x4F52455A5F49544C)) (return 23))
+          (else (return -1)))))))
+
+;; Hyperparameter validators and RtOptimStateImg init / restore verification.
+(def xa-w7o-hyp-state-src ()
+  '(
+    ;; Validates OPTIM_MULTI_GRAD_NORM max_norm (f32 bits) and flags. Returns 0 ok, -1 flags, -2 max_norm.
+    (def w7_opt_validate_gnorm ((max_norm_u32 i64) (flags i64)) -> i64
+      (if (!= (bit-and flags -4) 0) (return -1))
+      (if (= (call-leaf opt_f32_nonneg_fin max_norm_u32) 0) (return -2))
+      (return 0))
+
+    ;; Validates OPTIM_MULTI_ADAMW hyperparameters & flags. Returns 0 ok, -1 flags, -2 hyperparams.
+    (def w7_opt_validate_adamw ((lr_b i64) (b1_b i64) (b2_b i64) (eps_b i64) (wd_b i64) (flags i64)) -> i64
+      (if (!= (bit-and flags -128) 0) (return -1))
+      (if (or (= (call-leaf opt_f64_nonneg lr_b) 0)
+              (= (call-leaf opt_f64_01_half b1_b) 0)
+              (= (call-leaf opt_f64_01_half b2_b) 0)
+              (= (call-leaf opt_f64_nonneg eps_b) 0)
+              (= (call-leaf opt_f64_nonneg wd_b) 0))
+        (return -2))
+      (return 0))
+
+    ;; Validates OPTIM_MULTI_SGD hyperparameters & flags (incl. nesterov). Returns 0 ok, -1 flags, -2 hyp.
+    (def w7_opt_validate_sgd ((lr_b i64) (mom_b i64) (damp_b i64) (wd_b i64) (flags i64)) -> i64
+      (if (!= (bit-and flags -128) 0) (return -1))
+      (if (or (= (call-leaf opt_f64_nonneg lr_b) 0)
+              (= (call-leaf opt_f64_nonneg mom_b) 0)
+              (= (call-leaf opt_f64_fin damp_b) 0)
+              (= (call-leaf opt_f64_nonneg wd_b) 0))
+        (return -2))
+      (if (!= (bit-and flags 4) 0)
+        (if (or (<= mom_b 0) (!= (bit-and damp_b 0x7FFFFFFFFFFFFFFF) 0)) (return -2)))
+      (return 0))
+
+    ;; Validates GradScaler params & initializes 256-byte RtOptimStateImg. Returns 1 ok / 0 bad params.
+    (def w7_opt_state_init ((img (slice u8 mut)) (scale_b i64) (scale_f32_u32 i64)
+                            (growth_b i64) (backoff_b i64) (interval i64)) -> i64
+      (if (or (slice-null? img) (< (len img) 256)) (return 0))
+      (if (or (= (call-leaf w7_opt_scale_ok scale_b) 0)
+              (= (call-leaf opt_f64_gt1 growth_b) 0)
+              (= (call-leaf opt_f64_01_open backoff_b) 0)
+              (<= interval 0) (> interval 0x7FFFFFFF))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i 256)
+          (put-u64! img i 0)
+          (set! i (+ i 8))))
+      (field-put! OptStateImg clip_coef img 0 0x3F800000)
+      (field-put! OptStateImg beta1_pow img 0 0x3FF0000000000000)
+      (field-put! OptStateImg beta2_pow img 0 0x3FF0000000000000)
+      (field-put! OptStateImg scale img 0 (bit-and scale_f32_u32 0xFFFFFFFF))
+      (field-put! OptStateImg growth_interval img 0 interval)
+      (field-put! OptStateImg growth_factor img 0 growth_b)
+      (field-put! OptStateImg backoff_factor img 0 backoff_b)
+      (return 1))
+
+    ;; Validates all 11 IEEE-754 invariants of OPTIM_STATE_RESTORE on a populated 256-byte RtOptimStateImg.
+    ;; Sets img.reserved[0] = nf (computing nf from acc_sq/acc_inf when has_nf == 0). Returns 1 ok / 0 invalid.
+    (def w7_opt_state_restore_check ((img (slice u8 mut)) (scale_f64_b i64) (ai i64) (fi i64)
+                                     (nf_in i64) (has_nf i64)) -> i64
+      (if (or (slice-null? img) (< (len img) 256)) (return 0))
+      (let* ((st_u i64 (field-get OptStateImg step img 0))
+             (b1_b i64 (field-get OptStateImg beta1_pow img 0))
+             (b2_b i64 (field-get OptStateImg beta2_pow img 0))
+             (lr_b i64 (field-get OptStateImg lr img 0))
+             (gf_b i64 (field-get OptStateImg growth_factor img 0))
+             (bf_b i64 (field-get OptStateImg backoff_factor img 0))
+             (as_b i64 (field-get OptStateImg acc_sq img 0))
+             (cc_u i64 (field-get OptStateImg clip_coef img 0))
+             (ns_u i64 (field-get OptStateImg norm_sq img 0))
+             (tn_u i64 (field-get OptStateImg total_norm img 0))
+             (dec i64 (call-leaf w7_opt_decode_step st_u)))
+        ;; step must be an exact integer in [0, 2^24] (note: 2^24 == 0x4B800000 is valid for restore!).
+        (if (and (= dec 16777216) (!= st_u 0x4B800000)) (return 0))
+        (if (or (= (call-leaf opt_f64_01_closed b1_b) 0)
+                (= (call-leaf opt_f64_01_closed b2_b) 0)
+                (= (call-leaf w7_opt_scale_ok scale_f64_b) 0)
+                (= (call-leaf opt_f64_nonneg lr_b) 0)
+                (= (call-leaf opt_f64_gt1 gf_b) 0)
+                (= (call-leaf opt_f64_01_open bf_b) 0))
+          (return 0))
+        ;; !ai => !(isnan(acc_sq) || acc_sq < 0.0) (note +Inf is allowed when finite is not required!).
+        (if (= ai 0)
+          (let ((am i64 (bit-and as_b 0x7FFFFFFFFFFFFFFF)))
+            (if (or (u> am 0x7FF0000000000000) (and (< as_b 0) (!= am 0))) (return 0))))
+        ;; !fi => clip_coef finite >= 0 && norm_sq >= 0 (non-NaN) && total_norm >= 0 (non-NaN).
+        (if (= fi 0)
+          (if (or (= (call-leaf opt_f32_nonneg_fin cc_u) 0)
+                  (= (call-leaf opt_f32_nonneg_or_inf ns_u) 0)
+                  (= (call-leaf opt_f32_nonneg_or_inf tn_u) 0))
+            (return 0)))
+        (let ((nf i64 nf_in))
+          (if (= has_nf 0)
+            (set! nf (if (or (!= (bit-and as_b 0x7FFFFFFFFFFFFFFF) 0) (!= ai 0)) 1 0)))
+          (if (or (< nf 0) (> nf 2)) (return 0))
+          (put! img 96 nf)
+          (return 1))))))
+
+;; O(P) deterministic LSB radix list validation and duplicate device-pointer detection.
+(def xa-w7o-list-val-src ()
+  '(
+    ;; Deterministic O(P) 8-pass LSB radix duplicate check over u64 array buf[0..n*8) using
+    ;; scratch half buf[n*8..n*16) and a 256-entry u32 histogram at buf[n*16..n*16+1024).
+    ;; Skips constant byte lanes via XOR-diff pre-scan. Returns 1 if any duplicate exists, else 0.
+    (def- opt_u64_has_dup ((buf (slice u8 mut)) (n i64)) -> i64
+      (if (<= n 1) (return 0))
+      (let ((first i64 (load-u64 buf 0)) (diff i64 0) (i i64 1))
+        (while (< i n)
+          (set! diff (bit-or diff (bit-xor (load-u64 buf (shl i 3)) first)))
+          (set! i (+ i 1)))
+        (if (= diff 0) (return 1))
+        (let ((hist_off i64 (shl n 4)) (src_off i64 0) (dst_off i64 (shl n 3)) (p i64 0))
+          (while (< p 8)
+            (let ((sh i64 (shl p 3)))
+              (if (!= (bit-and (shr diff sh) 255) 0)
+                (progn
+                  (let ((z i64 0))
+                    (while (< z 1024)
+                      (put-u64! buf (+ hist_off z) 0)
+                      (set! z (+ z 8))))
+                  (let ((j i64 0))
+                    (while (< j n)
+                      (let* ((v i64 (load-u64 buf (+ src_off (shl j 3))))
+                             (bo i64 (+ hist_off (shl (bit-and (shr v sh) 255) 2))))
+                        (put-u32! buf bo (+ (load-u32 buf bo) 1)))
+                      (set! j (+ j 1))))
+                  (let ((acc i64 0) (b i64 0))
+                    (while (< b 256)
+                      (let* ((bo i64 (+ hist_off (shl b 2)))
+                             (c i64 (load-u32 buf bo)))
+                        (put-u32! buf bo acc)
+                        (set! acc (+ acc c)))
+                      (set! b (+ b 1))))
+                  (let ((j i64 0))
+                    (while (< j n)
+                      (let* ((v i64 (load-u64 buf (+ src_off (shl j 3))))
+                             (bo i64 (+ hist_off (shl (bit-and (shr v sh) 255) 2)))
+                             (pos i64 (load-u32 buf bo)))
+                        (put-u32! buf bo (+ pos 1))
+                        (put-u64! buf (+ dst_off (shl pos 3)) v))
+                      (set! j (+ j 1))))
+                  (let ((tmp i64 src_off))
+                    (set! src_off dst_off)
+                    (set! dst_off tmp)))))
+            (set! p (+ p 1)))
+          (let ((k i64 1))
+            (while (< k n)
+              (if (= (load-u64 buf (+ src_off (shl k 3)))
+                     (load-u64 buf (+ src_off (shl (- k 1) 3))))
+                (return 1))
+              (set! k (+ k 1))))
+          (return 0))))
+
+    ;; Validates all tuples of an optimizer list + O(P) LSB radix duplicate dev_ptr check.
+    ;; Requires len(ptr_buf) >= 2 * n_tensors * arity * 8 + 1024 (primary + scratch + 256*u32 histogram).
+    ;; Writes [grad_dt, total_numel, fail_t, fail_j] to out_info[0..32).
+    ;; Returns 0 ok, -1 bad slot, -2 state handle, -3 G bad dtype, -4 G mixed, -5 wrong dt, -6 numel, -7 dup ptr, -8 total overflow.
+    (def w7_opt_validate_list ((kind i64) (arity i64) (n_tensors i64)
+                               (metas (slice u8)) (ptr_buf (slice u8 mut))
+                               (out_info (slice u8 mut))) -> i64
+      (if (or (slice-null? out_info) (< (len out_info) 32)) (return -1))
+      (if (or (< kind 1) (> kind 4) (< arity 1) (> arity 5) (< n_tensors 0) (> n_tensors 65536))
+        (return -1))
+      (let ((nptr i64 (* n_tensors arity)))
+        (if (and (> nptr 0) (or (slice-null? metas) (< (len metas) (shl nptr 5))
+                                (slice-null? ptr_buf) (< (len ptr_buf) (+ (shl nptr 4) 1024))))
+          (return -1))
+        (let ((gdt i64 0) (total i64 0) (ti i64 0))
+          (while (< ti n_tensors)
+            (let ((numel i64 -1) (j i64 0))
+              (while (< j arity)
+                (let* ((idx i64 (+ (* ti arity) j))
+                       (moff i64 (shl idx 5))
+                       (fl i64 (field-get OptSlotMeta flags metas moff))
+                       (dt i64 (field-get OptSlotMeta dtype metas moff))
+                       (nm i64 (field-get OptSlotMeta numel metas moff))
+                       (dp i64 (field-get OptSlotMeta dev_ptr metas moff)))
+                  (put-u64! out_info 16 ti)
+                  (put-u64! out_info 24 j)
+                  (if (or (!= (bit-and fl 3) 3) (= dp 0) (< nm 0)) (return -1))
+                  (if (!= (bit-and fl 4) 0) (return -2))
+                  (if (= kind 1)
+                    (progn
+                      (if (and (!= dt 0) (!= dt 8)) (return -3))
+                      (if (= ti 0) (set! gdt dt) (if (!= dt gdt) (return -4))))
+                    (let ((want i64 (if (and (= kind 3) (or (= j 1) (= j 4))) 8 0)))
+                      (if (!= dt want) (return -5))))
+                  (if (= j 0) (set! numel nm) (if (!= nm numel) (return -6)))
+                  (put-u64! ptr_buf (shl idx 3) dp))
+                (set! j (+ j 1)))
+              (let ((ntot i64 (+ total numel)))
+                (if (u< ntot total) (return -8))
+                (set! total ntot)))
+            (set! ti (+ ti 1)))
+          (if (= (call-leaf opt_u64_has_dup ptr_buf nptr) 1) (return -7))
+          (if (= kind 3) (set! gdt 8) (if (!= kind 1) (set! gdt 0)))
+          (put-u64! out_info 0 gdt)
+          (put-u64! out_info 8 total)
+          (return 0))))))
+
+;; Packed optimizer descriptor sizing and host-buffer packing.
+(def xa-w7o-desc-pack-src ()
+  '(
+    ;; Plans packed device descriptor sizes/offsets. Returns 0 ok, -1 bad chunk, -2 too many chunks, -3 too many CTAs, -4 too large.
+    (def w7_opt_plan_desc ((n_tensors i64) (arity i64) (chunk_req i64)
+                           (metas (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof OptDescPlan))
+              (< n_tensors 0) (> n_tensors 65536) (< arity 1) (> arity 5))
+        (return -1))
+      (if (and (> n_tensors 0) (or (slice-null? metas) (< (len metas) (shl (* n_tensors arity) 5))))
+        (return -1))
+      (let ((chunk i64 (if (!= chunk_req 0) chunk_req 8192)))
+        (if (or (u< chunk 1024) (u> chunk 16777216) (!= (bit-and chunk 1023) 0)) (return -1))
+        (let ((nblk i64 0) (ti i64 0))
+          (while (< ti n_tensors)
+            (let ((nm i64 (field-get OptSlotMeta numel metas (shl (* ti arity) 5))))
+              (if (< nm 0) (return -2))
+              (let ((nc i64 (udiv (+ nm (- chunk 1)) chunk)))
+                (if (u> nc 0xFFFFFFFF) (return -2))
+                (set! nblk (+ nblk nc))))
+            (set! ti (+ ti 1)))
+          (let ((dummy i64 (if (= nblk 0) 1 0)))
+            (if (!= dummy 0) (set! nblk 1))
+            (if (u> nblk 0x7FFFFFFF) (return -3))
+            (let* ((tens_w i64 (shl (+ n_tensors 1) 3))
+                   (words i64 (+ (+ 8 tens_w) nblk))
+                   (blk_off i64 (shl (+ 8 tens_w) 3))
+                   (part_off i64 (shl words 3))
+                   (desc_b i64 (+ part_off (shl nblk 3))))
+              ;; RT_MAX_SLOT_BYTES = 64 GiB = 0x1000000000
+              (if (u> desc_b 0x1000000000) (return -4))
+              (field-put! OptDescPlan chunk out 0 chunk)
+              (field-put! OptDescPlan nblk out 0 nblk)
+              (field-put! OptDescPlan words out 0 words)
+              (field-put! OptDescPlan blk_off out 0 blk_off)
+              (field-put! OptDescPlan part_off out 0 part_off)
+              (field-put! OptDescPlan desc_bytes out 0 desc_b)
+              (field-put! OptDescPlan dummy out 0 dummy)
+              (return 0))))))
+
+    ;; Fills host descriptor buffer (header + tensor table + dummy + block table). Returns 0 ok / -1 error.
+    (def w7_opt_fill_desc ((kind i64) (arity i64) (n_tensors i64) (metas (slice u8))
+                           (wd (slice u8)) (plan (slice u8)) (host (slice u8 mut))) -> i64
+      (if (or (slice-null? plan) (slice-null? host) (< (len plan) (sizeof OptDescPlan))
+              (< kind 1) (> kind 4) (< arity 1) (> arity 5) (< n_tensors 0) (> n_tensors 65536))
+        (return -1))
+      (let* ((chunk i64 (field-get OptDescPlan chunk plan 0))
+             (nblk i64 (field-get OptDescPlan nblk plan 0))
+             (words i64 (field-get OptDescPlan words plan 0))
+             (blk_off i64 (field-get OptDescPlan blk_off plan 0))
+             (dummy i64 (field-get OptDescPlan dummy plan 0))
+             (tens_w i64 (shl (+ n_tensors 1) 3))
+             (exp_words i64 (+ (+ 8 tens_w) nblk))
+             (exp_blk i64 (shl (+ 8 tens_w) 3))
+             (has_wd i64 (if (and (not (slice-null? wd)) (>= (len wd) (shl n_tensors 3))) 1 0)))
+        (if (or (u< chunk 1024) (u> chunk 16777216) (<= nblk 0) (u> nblk 0x7FFFFFFF)
+                (!= words exp_words) (!= blk_off exp_blk) (< (len host) (shl words 3))
+                (and (> n_tensors 0) (or (slice-null? metas) (< (len metas) (shl (* n_tensors arity) 5)))))
+          (return -1))
+        (put-u64! host 0 (bit-or 0x4F50544D (shl kind 32)))
+        (put-u64! host 8 n_tensors)
+        (put-u64! host 16 nblk)
+        (put-u64! host 24 chunk)
+        (put-u64! host 32 8)
+        (put-u64! host 40 64)
+        (put-u64! host 48 blk_off)
+        (put-u64! host 56 0)
+        (let ((bi i64 0) (ti i64 0))
+          (while (< ti n_tensors)
+            (let* ((eoff i64 (+ 64 (shl ti 6)))
+                   (nm i64 (field-get OptSlotMeta numel metas (shl (* ti arity) 5)))
+                   (j i64 0))
+              (if (< nm 0) (return -1))
+              (put-u64! host eoff nm)
+              (while (< j arity)
+                (let ((dp i64 (field-get OptSlotMeta dev_ptr metas (shl (+ (* ti arity) j) 5))))
+                  (put-u64! host (+ eoff (shl (+ 1 j) 3)) dp))
+                (set! j (+ j 1)))
+              (let ((wb i64 (if (!= has_wd 0) (load-u64 wd (shl ti 3)) 0xBFF0000000000000)))
+                (put-u64! host (+ eoff 48) wb))
+              (let ((nc i64 (udiv (+ nm (- chunk 1)) chunk)) (c i64 0))
+                (while (< c nc)
+                  (if (>= bi nblk) (return -1))
+                  (put-u64! host (+ blk_off (shl bi 3)) (bit-or (shl ti 32) c))
+                  (set! bi (+ bi 1))
+                  (set! c (+ c 1)))))
+            (set! ti (+ ti 1)))
+          ;; Zero-numel dummy entry at index n_tensors with wd = -1.0 (0xBFF0000000000000).
+          (put-u64! host (+ (+ 64 (shl n_tensors 6)) 48) 0xBFF0000000000000)
+          (if (!= dummy 0) (put-u64! host blk_off (shl n_tensors 32)))
+          (return 0))))))
+
+;; Step-order & CUDA Graph capture optimizer state machine.
+(def xa-w7o-cgraph-step-src ()
+  '(
+    ;; Host step-order validation for an optimizer launch. Returns 0 ok, -1 scaler needs norm, -2 pending, -3 stale.
+    (def w7_opt_check_round ((reg (slice u8)) (flags i64)) -> i64
+      (if (or (slice-null? reg) (< (len reg) (sizeof OptStateReg))) (return -1))
+      (if (and (!= (bit-and flags 18) 0) (= (bit-and flags 1) 0)) (return -1))
+      (if (= (bit-and flags 1) 0) (return 0))
+      (if (!= (field-get OptStateReg norm_pending reg 0) 0) (return -2))
+      (if (= (field-get OptStateReg norm_round reg 0) (field-get OptStateReg adv_round reg 0))
+        (return -3))
+      (return 0))
+
+    ;; Looks up (or creates when create != 0) optimizer state handle sh in RtCudaGraph's 73-byte optim block.
+    ;; Returns 0..3 slot index, -3 not found (!create), -1 full (>= 4 states) or bad slice.
+    (def w7_opt_cgraph_slot ((cg (slice u8 mut)) (sh i64) (create i64)) -> i64
+      (if (or (slice-null? cg) (< (len cg) 73)) (return -1))
+      (let ((n i64 (at cg 72)) (i i64 0))
+        (if (> n 4) (return -1))
+        (while (< i n)
+          (if (= (load-u64 cg (shl i 3)) sh) (return i))
+          (set! i (+ i 1)))
+        (if (= create 0) (return -3))
+        (if (>= n 4) (return -1))
+        (put! cg 72 (+ n 1))
+        (put-u64! cg (shl n 3) sh)
+        (put-u32! cg (+ 32 (shl n 2)) 0)
+        (put-u32! cg (+ 48 (shl n 2)) 0)
+        (put! cg (+ 64 n) 0)
+        (put! cg (+ 68 n) 0)
+        (return n)))
+
+    ;; Validates (commit=0) or commits (commit=1) an optimizer step.
+    ;; cap_mode: 0 = eager, 1 = tracked CUDA Graph capture, 2 = untracked capture (no host mutation).
+    ;; Returns 0 ok, -1 scaler needs norm, -2 pending, -3 stale, -4 >4 cgraph states.
+    (def w7_opt_cgraph_opt_step ((reg (slice u8)) (cg (slice u8 mut)) (cap_mode i64)
+                                 (flags i64) (commit i64)) -> i64
+      (if (or (slice-null? reg) (< (len reg) (sizeof OptStateReg))) (return -1))
+      (if (and (!= (bit-and flags 18) 0) (= (bit-and flags 1) 0)) (return -1))
+      (if (or (= cap_mode 0) (= cap_mode 2))
+        (return (if (and (= commit 0) (!= (bit-and flags 1) 0))
+                  (call-leaf w7_opt_check_round reg flags)
+                  0)))
+      (if (!= cap_mode 1) (return -1))
+      (let* ((sh i64 (field-get OptStateReg h reg 0))
+             (idx i64 (call-leaf w7_opt_cgraph_slot cg sh commit)))
+        (if (= idx -1) (return -4))
+        (let ((nf i64 (if (>= idx 0) (at cg (+ 68 idx)) 0)))
+          (if (= commit 0)
+            (progn
+              (if (and (< idx 0) (>= (at cg 72) 4)) (return -4))
+              (if (!= (bit-and flags 1) 0)
+                (progn
+                  (if (!= (bit-and nf 1) 0) (return -2))
+                  (if (= (bit-and nf 2) 0)
+                    (progn
+                      (if (!= (bit-and nf 8) 0) (return -3))
+                      (return (call-leaf w7_opt_check_round reg flags))))))
+              (return 0)))
+          (let* ((adv i64 (load-u32 cg (+ 32 (shl idx 2))))
+                 (req0 i64 (load-u32 cg (+ 48 (shl idx 2))))
+                 (next_v i64 (if (u>= adv 4294967295) 4294967295 (+ adv 1))))
+            (if (u> next_v req0) (put-u32! cg (+ 48 (shl idx 2)) next_v))
+            (if (= (bit-and flags 64) 0)
+              (put-u32! cg (+ 32 (shl idx 2)) next_v))
+            (if (!= (bit-and flags 1) 0)
+              (progn
+                (put! cg (+ 64 idx) (bit-or (at cg (+ 64 idx)) 1))
+                (if (!= (bit-and nf 2) 0)
+                  (if (= (bit-and flags 64) 0)
+                    (put! cg (+ 68 idx) (bit-or (bit-and nf 253) 8)))
+                  (put! cg (+ 68 idx)
+                        (bit-or (bit-or nf 4) (if (!= (bit-and flags 64) 0) 0 8)))))))
+          (return 0))))))
+
+;; CUDA Graph GRAD_NORM tracking and CGRAPH_LAUNCH replay validation/commit.
+(def xa-w7o-cgraph-replay-src ()
+  '(
+    ;; Validates/commits PT_NORM_EXPORT pending-partials consumption.
+    ;; cap_mode: 0 = eager, 1 = tracked capture, 2 = untracked capture (never mutates reg).
+    ;; Returns 0 ok, -1 no pending, -4 >4 states.
+    (def w7_opt_cgraph_norm_pending ((reg (slice u8 mut)) (cg (slice u8 mut))
+                                     (cap_mode i64) (commit i64)) -> i64
+      (if (or (slice-null? reg) (< (len reg) (sizeof OptStateReg))) (return -1))
+      (if (= cap_mode 0)
+        (progn
+          (if (= (field-get OptStateReg norm_pending reg 0) 0) (return -1))
+          (if (!= commit 0)
+            (progn
+              (field-put! OptStateReg norm_pending reg 0 0)
+              (field-put! OptStateReg adv_round reg 0 (field-get OptStateReg norm_round reg 0))))
+          (return 0)))
+      (if (= cap_mode 2)
+        (return (if (= (field-get OptStateReg norm_pending reg 0) 0) -1 0)))
+      (if (!= cap_mode 1) (return -1))
+      (let* ((sh i64 (field-get OptStateReg h reg 0))
+             (idx i64 (call-leaf w7_opt_cgraph_slot cg sh 0)))
+        (if (= idx -1) (return -4))
+        (let ((nf i64 (if (>= idx 0) (at cg (+ 68 idx)) 0)))
+          (if (!= (bit-and nf 8) 0)
+            (progn
+              (if (= (bit-and nf 1) 0) (return -1))
+              (if (!= commit 0) (put! cg (+ 68 idx) (bit-or (bit-and nf 252) 8)))
+              (return 0)))
+          (if (= (field-get OptStateReg norm_pending reg 0) 0) (return -1))
+          (if (= commit 0) (return (if (and (< idx 0) (>= (at cg 72) 4)) -4 0)))
+          (let ((ci i64 (call-leaf w7_opt_cgraph_slot cg sh 1)))
+            (if (< ci 0) (return -4))
+            (put! cg (+ 68 ci) (bit-or (bit-and (at cg (+ 68 ci)) 252) 24))
+            (return 0)))))
+
+    ;; Records GRAD_NORM completion into reg (cap_mode=0 eager) or cg (cap_mode=1 tracked capture).
+    ;; cap_mode=2 (untracked capture) is a no-op so eager host bookkeeping is never mutated.
+    (def w7_opt_note_gnorm ((reg (slice u8 mut)) (cg (slice u8 mut)) (cap_mode i64) (flags i64)) -> i64
+      (if (or (slice-null? reg) (< (len reg) (sizeof OptStateReg))) (return -1))
+      (if (= cap_mode 2) (return 0))
+      (if (= cap_mode 1)
+        (let ((idx i64 (call-leaf w7_opt_cgraph_slot cg (field-get OptStateReg h reg 0) 1)))
+          (if (>= idx 0)
+            (let ((nf i64 (at cg (+ 68 idx))))
+              (put! cg (+ 68 idx) (bit-or (bit-and nf 252) (if (!= (bit-and flags 2) 0) 9 10)))))
+          (return 0)))
+      (if (!= cap_mode 0) (return -1))
+      (if (!= (bit-and flags 2) 0)
+        (field-put! OptStateReg norm_pending reg 0 1)
+        (progn
+          (field-put! OptStateReg norm_pending reg 0 0)
+          (field-put! OptStateReg norm_round reg 0 (+ (field-get OptStateReg norm_round reg 0) 1))))
+      (return 0))
+
+    ;; Per-entry CGRAPH_LAUNCH check/commit. Returns 0 ok, 1 need host step refresh, <0 error code.
+    ;; Error codes: -1 no pending, -2 repeat reuses pending, -3 no fresh norm, -4 repeat reuses norm, -5 ceiling.
+    (def w7_opt_cgraph_replay_entry ((reg (slice u8 mut)) (cg (slice u8)) (idx i64)
+                                     (repeat i64) (commit i64)) -> i64
+      (if (or (slice-null? reg) (slice-null? cg) (< (len reg) (sizeof OptStateReg))
+              (< (len cg) 73) (< idx 0) (>= idx 4) (<= repeat 0))
+        (return -1))
+      (let* ((adv i64 (load-u32 cg (+ 32 (shl idx 2))))
+             (req i64 (load-u32 cg (+ 48 (shl idx 2))))
+             (sk i64 (at cg (+ 64 idx)))
+             (nf i64 (at cg (+ 68 idx))))
+        (if (!= commit 0)
+          (progn
+            (if (> adv 0)
+              (let* ((ub i64 (field-get OptStateReg step_ub reg 0))
+                     (mul_hi i64 (umulh adv repeat))
+                     (add_v i64 (* adv repeat))
+                     (nu i64 (+ ub add_v)))
+                (if (or (!= mul_hi 0) (u< nu ub)) (return -5))
+                (field-put! OptStateReg step_ub reg 0 nu)
+                (if (!= sk 0) (field-put! OptStateReg step_exact reg 0 0))))
+            (if (!= (bit-and nf 8) 0)
+              (cond
+                ((!= (bit-and nf 1) 0) (field-put! OptStateReg norm_pending reg 0 1))
+                ((!= (bit-and nf 2) 0)
+                 (field-put! OptStateReg norm_pending reg 0 0)
+                 (field-put! OptStateReg norm_round reg 0 (+ (field-get OptStateReg norm_round reg 0) 1)))
+                (else
+                 (field-put! OptStateReg norm_pending reg 0 0)
+                 (field-put! OptStateReg adv_round reg 0 (field-get OptStateReg norm_round reg 0)))))
+            (return 0)))
+        (let ((pend i64 (field-get OptStateReg norm_pending reg 0))
+              (nr i64 (field-get OptStateReg norm_round reg 0))
+              (ar i64 (field-get OptStateReg adv_round reg 0)))
+          (if (!= (bit-and nf 16) 0)
+            (progn
+              (if (= pend 0) (return -1))
+              (if (and (> repeat 1) (!= (bit-and nf 8) 0) (= (bit-and nf 1) 0)) (return -2))))
+          (if (!= (bit-and nf 4) 0)
+            (progn
+              (if (or (!= pend 0) (= nr ar)) (return -3))
+              (if (and (> repeat 1) (!= (bit-and nf 8) 0) (= (bit-and nf 2) 0)) (return -4))))
+          (if (> req 0)
+            (let* ((rm1 i64 (- repeat 1))
+                   (mul_hi i64 (umulh adv rm1))
+                   (prod i64 (* adv rm1))
+                   (need i64 (+ prod req))
+                   (ub i64 (field-get OptStateReg step_ub reg 0))
+                   (tot i64 (+ ub need)))
+              (if (or (!= mul_hi 0) (u< need req) (u< tot ub) (u> tot 16777216))
+                (return (if (= (field-get OptStateReg step_exact reg 0) 0) 1 -5)))))
+          (return 0))))))
+
+;; OPTIM_TRAIN_* span validation, O(n) state-disjoint check, and device table packing.
+(def xa-w7o-train-span-src ()
+  '(
+    ;; Computes byte range lo of operand i (0..5) of RtTrainSpanRec at base offset roff in recs.
+    (def- opt_rec_lo ((recs (slice u8)) (roff i64) (i i64)) -> i64
+      (let ((h i64 (load-u64 recs (+ roff (shl i 3)))))
+        (if (= h 0) (return 0))
+        (let* ((gk i64 (load-u64 recs (+ roff 200)))
+               (es i64 (if (or (= i 4) (and (= i 1) (= gk 1))) 2 4))
+               (off i64 (load-u64 recs (+ (+ roff 48) (shl i 3))))
+               (base i64 (load-u64 recs (+ (+ roff 96) (shl i 3)))))
+          (return (+ base (* off es))))))
+
+    ;; Computes byte length of operand i (0..5) of RtTrainSpanRec at roff.
+    ;; Returns 0 if absent, exact unsigned byte length (always even) if valid, or -1 on negative/overflow.
+    (def- opt_rec_len ((recs (slice u8)) (roff i64) (i i64)) -> i64
+      (let ((h i64 (load-u64 recs (+ roff (shl i 3)))))
+        (if (= h 0) (return 0))
+        (let* ((cnt i64 (load-u64 recs (+ roff 192)))
+               (gk i64 (load-u64 recs (+ roff 200)))
+               (rl i64 (load-u64 recs (+ roff 208)))
+               (es i64 (if (or (= i 4) (and (= i 1) (= gk 1))) 2 4))
+               (off i64 (load-u64 recs (+ (+ roff 48) (shl i 3))))
+               (base i64 (load-u64 recs (+ (+ roff 96) (shl i 3)))))
+          (if (or (< cnt 0) (< off 0) (!= (umulh off es) 0) (u< (+ base (* off es)) base))
+            (return -1))
+          (if (= i 5)
+            (if (<= rl 0)
+              (return -1)
+              (let ((q i64 (udiv cnt rl)))
+                (if (u> q 0x3FFFFFFFFFFFFFE0) (return -1))
+                (return (shl (shr (+ q 31) 5) 2))))
+            (if (!= (umulh cnt es) 0) (return -1) (return (* cnt es)))))))
+
+    ;; Validates 6 OptXfArg operands + count/gkind/rowlen and writes 224-byte RtTrainSpanRec. Returns 1 ok / 0 bad.
+    (def w7_opt_train_validate_span ((args (slice u8)) (count i64) (gkind i64) (rowlen i64)
+                                     (rec (slice u8 mut))) -> i64
+      (if (or (slice-null? args) (slice-null? rec)
+              (< (len args) (* 6 (sizeof OptXfArg))) (< (len rec) 224))
+        (return 0))
+      (if (or (<= count 0) (!= (bit-and count 3) 0) (< gkind 0) (> gkind 2)) (return 0))
+      (let* ((moff i64 (* 5 (sizeof OptXfArg)))
+             (m_pr i64 (field-get OptXfArg present args moff))
+             (m_dt i64 (field-get OptXfArg dt args moff))
+             (m_av i64 (field-get OptXfArg avail args moff)))
+        (if (= gkind 2)
+          (if (or (<= rowlen 0) (!= (bit-and rowlen 3) 0) (>= count 2147483648)
+                  (!= (urem count rowlen) 0) (= m_pr 0) (and (!= m_dt 2) (!= m_dt 3))
+                  (< m_av (shr (+ (udiv count rowlen) 31) 5)))
+            (return 0))
+          (if (or (!= rowlen 0) (!= m_pr 0)) (return 0))))
+      (let ((i i64 0))
+        (while (< i 4)
+          (let* ((aoff i64 (* i (sizeof OptXfArg)))
+                 (pr i64 (field-get OptXfArg present args aoff))
+                 (dt i64 (field-get OptXfArg dt args aoff))
+                 (av i64 (field-get OptXfArg avail args aoff))
+                 (ptr i64 (field-get OptXfArg ptr args aoff))
+                 (want i64 (if (and (= i 1) (= gkind 1)) 8 0))
+                 (amask i64 (if (= want 8) 7 15)))
+            (if (or (= pr 0) (!= dt want) (< av count) (!= (bit-and ptr amask) 0)) (return 0)))
+          (set! i (+ i 1))))
+      (let* ((soff i64 (* 4 (sizeof OptXfArg)))
+             (s_pr i64 (field-get OptXfArg present args soff))
+             (s_dt i64 (field-get OptXfArg dt args soff))
+             (s_av i64 (field-get OptXfArg avail args soff))
+             (s_pt i64 (field-get OptXfArg ptr args soff)))
+        (if (and (!= s_pr 0) (or (!= s_dt 8) (< s_av count) (!= (bit-and s_pt 7) 0))) (return 0)))
+      ;; Zero and populate 224-byte RtTrainSpanRec.
+      (let ((z i64 0))
+        (while (< z 224) (put-u64! rec z 0) (set! z (+ z 8))))
+      (let ((i i64 0))
+        (while (< i 6)
+          (let* ((aoff i64 (* i (sizeof OptXfArg)))
+                 (pr i64 (field-get OptXfArg present args aoff)))
+            (if (!= pr 0)
+              (let* ((dt i64 (field-get OptXfArg dt args aoff))
+                     (ptr i64 (field-get OptXfArg ptr args aoff))
+                     (h i64 (field-get OptXfArg handle args aoff))
+                     (sb i64 (field-get OptXfArg slot_base args aoff))
+                     (sn i64 (field-get OptXfArg slot_numel args aoff))
+                     (sh i64 (if (= dt 8) 1 2)))
+                (put-u64! rec (shl i 3) h)
+                (put-u64! rec (+ 48 (shl i 3)) (shr (- ptr sb) sh))
+                (put-u64! rec (+ 96 (shl i 3)) sb)
+                (put-u64! rec (+ 144 (shl i 3)) sn))))
+          (set! i (+ i 1))))
+      (put-u64! rec 192 count)
+      (put-u64! rec 200 gkind)
+      (put-u64! rec 208 rowlen)
+      (put! rec 216 1)
+      (return 1))
+
+    ;; O(n) check: state range [s_lo, s_hi) disjoint from every operand of every span. Returns 1 disjoint / 0 overlap or overflow.
+    (def w7_opt_train_state_disjoint ((recs (slice u8)) (n i64) (s_lo i64) (s_hi i64)) -> i64
+      (if (or (< n 0) (> n 4096) (u< s_hi s_lo)
+              (and (> n 0) (or (slice-null? recs) (< (len recs) (* n 224)))))
+        (return 0))
+      (let ((x i64 0))
+        (while (< x n)
+          (let ((roff i64 (* x 224)) (i i64 0))
+            (while (< i 6)
+              (let ((al i64 (call-leaf opt_rec_len recs roff i)))
+                (if (= al -1) (return 0))
+                (if (u> al 0)
+                  (let* ((a0 i64 (call-leaf opt_rec_lo recs roff i))
+                         (a1 i64 (+ a0 al)))
+                    (if (or (u< a1 a0) (and (u< a0 s_hi) (u< s_lo a1))) (return 0)))))
+              (set! i (+ i 1))))
+          (set! x (+ x 1))))
+      (return 1))
+
+    ;; Checks all n spans are set and packs n * 64-byte device table into out_tab. Returns 1 ok / 0 unset or bad.
+    (def w7_opt_train_pack_table ((recs (slice u8)) (n i64) (out_tab (slice u8 mut))) -> i64
+      (if (or (< n 1) (> n 4096) (slice-null? recs) (slice-null? out_tab)
+              (< (len recs) (* n 224)) (< (len out_tab) (shl n 6)))
+        (return 0))
+      (let ((x i64 0))
+        (while (< x n)
+          (let ((roff i64 (* x 224)) (eoff i64 (shl x 6)))
+            (if (= (at recs (+ roff 216)) 0) (return 0))
+            (let ((i i64 0))
+              (while (< i 5)
+                (put-u64! out_tab (+ eoff (shl i 3)) (call-leaf opt_rec_lo recs roff i))
+                (set! i (+ i 1))))
+            (let* ((cnt i64 (load-u64 recs (+ roff 192)))
+                   (gk i64 (load-u64 recs (+ roff 200)))
+                   (rl i64 (load-u64 recs (+ roff 208)))
+                   (mlo i64 (if (= gk 2) (call-leaf opt_rec_lo recs roff 5) 0)))
+              (put-u64! out_tab (+ eoff 40) cnt)
+              (put-u64! out_tab (+ eoff 48) (bit-or gk (shl rl 32)))
+              (put-u64! out_tab (+ eoff 56) mlo)))
+          (set! x (+ x 1))))
+      (return 1))))
+
+;; O(M) deterministic 8-pass LSB radix sweep-line disjointness for OPTIM_TRAIN_SPANS_PACK.
+(def xa-w7o-train-disjoint-src ()
+  '(
+    ;; Deterministic O(M) 8-pass LSB radix sort on OptInterval[0..m) by unsigned lo ASC.
+    ;; Layout in ivs: primary [0..m*24), scratch [m*24..m*48), 256*u32 histogram [m*48..m*48+1024).
+    ;; Skips constant byte lanes via XOR-diff pre-scan. Returns byte offset (0 or m*24) of sorted array.
+    (def- opt_iv_radix_sort ((ivs (slice u8 mut)) (m i64)) -> i64
+      (if (<= m 1) (return 0))
+      (let ((first i64 (field-get OptInterval lo ivs 0)) (diff i64 0) (i i64 1))
+        (while (< i m)
+          (set! diff (bit-or diff (bit-xor (field-get OptInterval lo ivs (* i 24)) first)))
+          (set! i (+ i 1)))
+        (if (= diff 0) (return 0))
+        (let ((hist_off i64 (* m 48)) (src_off i64 0) (dst_off i64 (* m 24)) (p i64 0))
+          (while (< p 8)
+            (let ((sh i64 (shl p 3)))
+              (if (!= (bit-and (shr diff sh) 255) 0)
+                (progn
+                  (let ((z i64 0))
+                    (while (< z 1024)
+                      (put-u64! ivs (+ hist_off z) 0)
+                      (set! z (+ z 8))))
+                  (let ((j i64 0))
+                    (while (< j m)
+                      (let* ((v i64 (field-get OptInterval lo ivs (+ src_off (* j 24))))
+                             (bo i64 (+ hist_off (shl (bit-and (shr v sh) 255) 2))))
+                        (put-u32! ivs bo (+ (load-u32 ivs bo) 1)))
+                      (set! j (+ j 1))))
+                  (let ((acc i64 0) (b i64 0))
+                    (while (< b 256)
+                      (let* ((bo i64 (+ hist_off (shl b 2)))
+                             (c i64 (load-u32 ivs bo)))
+                        (put-u32! ivs bo acc)
+                        (set! acc (+ acc c)))
+                      (set! b (+ b 1))))
+                  (let ((j i64 0))
+                    (while (< j m)
+                      (let* ((so i64 (+ src_off (* j 24)))
+                             (vlo i64 (field-get OptInterval lo ivs so))
+                             (bo i64 (+ hist_off (shl (bit-and (shr vlo sh) 255) 2)))
+                             (pos i64 (load-u32 ivs bo))
+                             (do i64 (+ dst_off (* pos 24))))
+                        (put-u32! ivs bo (+ pos 1))
+                        (field-put! OptInterval lo ivs do vlo)
+                        (field-put! OptInterval hi ivs do (field-get OptInterval hi ivs so))
+                        (field-put! OptInterval is_write ivs do (field-get OptInterval is_write ivs so)))
+                      (set! j (+ j 1))))
+                  (let ((tmp i64 src_off))
+                    (set! src_off dst_off)
+                    (set! dst_off tmp)))))
+            (set! p (+ p 1)))
+          (return src_off))))
+
+    ;; O(M) LSB radix sweep-line check: every written range (p, m, v, shadow) is disjoint from every other
+    ;; operand of the list and from [s_lo, s_hi). Requires len(ivs) >= n * 288 + 1024 (2 * n * 6 * 24 + 1024).
+    ;; Returns 1 disjoint / 0 overlap or overflow.
+    (def w7_opt_train_disjoint ((recs (slice u8)) (n i64) (s_lo i64) (s_hi i64)
+                                (ivs (slice u8 mut))) -> i64
+      (if (or (< n 0) (> n 4096) (u< s_hi s_lo)) (return 0))
+      (if (= n 0) (return 1))
+      (if (or (slice-null? recs) (slice-null? ivs)
+              (< (len recs) (* n 224)) (< (len ivs) (+ (* n 288) 1024)))
+        (return 0))
+      (let ((m i64 0) (x i64 0))
+        (while (< x n)
+          (let ((roff i64 (* x 224)) (i i64 0))
+            (while (< i 6)
+              (let ((al i64 (call-leaf opt_rec_len recs roff i)))
+                (if (= al -1) (return 0))
+                (if (u> al 0)
+                  (let* ((a0 i64 (call-leaf opt_rec_lo recs roff i))
+                         (a1 i64 (+ a0 al))
+                         (is_w i64 (if (or (= i 0) (= i 2) (= i 3) (= i 4)) 1 0)))
+                    (if (u< a1 a0) (return 0))
+                    (if (and (!= is_w 0) (u> s_hi s_lo) (u< a0 s_hi) (u< s_lo a1)) (return 0))
+                    (let ((mo i64 (* m 24)))
+                      (field-put! OptInterval lo ivs mo a0)
+                      (field-put! OptInterval hi ivs mo a1)
+                      (field-put! OptInterval is_write ivs mo is_w))
+                    (set! m (+ m 1)))))
+              (set! i (+ i 1))))
+          (set! x (+ x 1)))
+        (if (<= m 1) (return 1))
+        ;; Deterministic O(M) 8-pass LSB radix sort by lo ASC, then linear overlap sweep.
+        (let ((base_off i64 (call-leaf opt_iv_radix_sort ivs m))
+              (has_any i64 0) (max_any i64 0) (has_w i64 0) (max_w i64 0) (idx i64 0))
+          (while (< idx m)
+            (let* ((io i64 (+ base_off (* idx 24)))
+                   (lo i64 (field-get OptInterval lo ivs io))
+                   (hi i64 (field-get OptInterval hi ivs io))
+                   (w i64 (field-get OptInterval is_write ivs io)))
+              (if (!= w 0)
+                (progn
+                  (if (and (!= has_any 0) (u< lo max_any)) (return 0))
+                  (if (or (= has_w 0) (u> hi max_w)) (progn (set! has_w 1) (set! max_w hi))))
+                (if (and (!= has_w 0) (u< lo max_w)) (return 0)))
+              (if (or (= has_any 0) (u> hi max_any)) (progn (set! has_any 1) (set! max_any hi))))
+            (set! idx (+ idx 1)))
+          (return 1))))))
+
+;; OPTIM_TRAIN_SPAN_ADAMW, SPLITK_REDUCE, and EMBED_BWD/SUMSQ planners.
+(def xa-w7o-train-ops-src ()
+  '(
+    ;; Byte-range overlap helper matching rt_xf_overlaps (a_ptr, a_n*a_es) vs (b_ptr, b_n*b_es).
+    (def- opt_ranges_ov ((ap i64) (an i64) (aes i64) (bp i64) (bn i64) (bes i64)) -> i64
+      (if (or (<= an 0) (<= bn 0)) (return 0))
+      (if (or (!= (umulh an aes) 0) (!= (umulh bn bes) 0)) (return 1))
+      (let* ((ab i64 (* an aes))
+             (bb i64 (* bn bes))
+             (ae i64 (+ ap ab))
+             (be i64 (+ bp bb)))
+        (if (or (u< ae ap) (u< be bp)) (return 1))
+        (return (if (and (u< ap be) (u< bp ae)) 1 0))))
+
+    ;; Validates OPTIM_TRAIN_SPAN_ADAMW hyperparameters (incl. f32-narrowed decay/eps/mn finiteness).
+    (def w7_opt_train_validate_adamw ((lr_b i64) (b1_b i64) (b2_b i64) (eps_b i64) (wd_b i64)
+                                      (mn_b i64) (dec_u32 i64) (eps_u32 i64) (mn_u32 i64)) -> i64
+      (if (or (= (call-leaf opt_f64_nonneg lr_b) 0)
+              (= (call-leaf opt_f64_01_half b1_b) 0)
+              (= (call-leaf opt_f64_01_half b2_b) 0)
+              (= (call-leaf opt_f64_nonneg eps_b) 0)
+              (= (call-leaf opt_f64_nonneg wd_b) 0)
+              (= (call-leaf opt_f64_nonneg mn_b) 0)
+              (= (call-leaf opt_f32_fin dec_u32) 0)
+              (= (call-leaf opt_f32_fin eps_u32) 0)
+              (= (call-leaf opt_f32_fin mn_u32) 0))
+        (return 0))
+      (return 1))
+
+    ;; Validates OPTIM_TRAIN_SPLITK_REDUCE and returns grid gx (>= 1), or -1 on invalid args/overlap.
+    (def w7_opt_train_plan_splitk ((ns i64) (n i64) (p_pr i64) (p_dt i64) (p_av i64) (p_ptr i64)
+                                   (o_pr i64) (o_dt i64) (o_av i64) (o_ptr i64) (sms i64)) -> i64
+      (if (or (< ns 1) (> ns 64) (< n 4) (!= (bit-and n 3) 0)) (return -1))
+      (if (or (= p_pr 0) (!= p_dt 0) (< p_av 0) (< (udiv p_av ns) n) (!= (bit-and p_ptr 15) 0))
+        (return -1))
+      (let ((oes i64 (if (= o_dt 0) 4 (if (= o_dt 8) 2 0)))
+            (oam i64 (if (= o_dt 0) 15 7)))
+        (if (or (= o_pr 0) (= oes 0) (< o_av n) (!= (bit-and o_ptr oam) 0) (!= (umulh ns n) 0)) (return -1))
+        (if (= (call-leaf opt_ranges_ov o_ptr n oes p_ptr (* ns n) 4) 1) (return -1))
+        (let* ((eff_sm i64 (if (or (<= sms 0) (> sms 65536)) 108 sms))
+               (gmax i64 (* 16 eff_sm))
+               (want0 i64 (udiv (+ (shr n 2) 255) 256))
+               (want i64 (if (< want0 1) 1 want0)))
+          (return (if (< want gmax) want gmax)))))
+
+    ;; Validates OPTIM_TRAIN_EMBED_BWD (bwd=1, 5 OptXfArgs) or EMBED_SUMSQ (bwd=0, 3 OptXfArgs).
+    ;; Returns grid gx (min(m, 4096)) on ok, -1 bad m/d/v, -2 invalid args/dtypes/overlap.
+    (def w7_opt_train_plan_embed ((bwd i64) (m i64) (d i64) (v i64) (args (slice u8))) -> i64
+      (let ((lim i64 2147479551))
+        (if (or (< m 1) (< d 4) (!= (bit-and d 3) 0) (< v 1) (> m lim) (> d lim) (> v lim))
+          (return -1)))
+      (let ((need_n i64 (if (!= bwd 0) 5 3)))
+        (if (or (slice-null? args) (< (len args) (* need_n (sizeof OptXfArg)))) (return -2))
+        (let* ((gi i64 (if (!= bwd 0) 3 0))
+               (go i64 (* gi (sizeof OptXfArg)))
+               (io i64 (* 1 (sizeof OptXfArg)))
+               (vd i64 (* v d))
+               (md i64 (* m d))
+               (mw i64 (shr (+ v 31) 5))
+               (g_pr i64 (field-get OptXfArg present args go))
+               (g_dt i64 (field-get OptXfArg dt args go))
+               (g_av i64 (field-get OptXfArg avail args go))
+               (g_pt i64 (field-get OptXfArg ptr args go))
+               (i_pr i64 (field-get OptXfArg present args io))
+               (i_dt i64 (field-get OptXfArg dt args io))
+               (i_av i64 (field-get OptXfArg avail args io))
+               (i_pt i64 (field-get OptXfArg ptr args io)))
+          (if (or (= g_pr 0) (!= g_dt 0) (< g_av vd) (!= (bit-and g_pt 15) 0)
+                  (= i_pr 0) (!= i_dt 4) (< i_av m)
+                  (= (call-leaf opt_ranges_ov g_pt vd 4 i_pt m 8) 1))
+            (return -2))
+          (if (= bwd 0)
+            (let* ((so i64 (* 2 (sizeof OptXfArg)))
+                   (s_pr i64 (field-get OptXfArg present args so))
+                   (s_dt i64 (field-get OptXfArg dt args so))
+                   (s_av i64 (field-get OptXfArg avail args so))
+                   (s_pt i64 (field-get OptXfArg ptr args so)))
+              (if (or (= s_pr 0) (!= s_dt 0) (< s_av 8)
+                      (= (call-leaf opt_ranges_ov s_pt 8 4 g_pt vd 4) 1)
+                      (= (call-leaf opt_ranges_ov s_pt 8 4 i_pt m 8) 1))
+                (return -2))
+              (return (if (< m 4096) m 4096))))
+          (let* ((d_pr i64 (field-get OptXfArg present args 0))
+                 (d_dt i64 (field-get OptXfArg dt args 0))
+                 (d_av i64 (field-get OptXfArg avail args 0))
+                 (d_pt i64 (field-get OptXfArg ptr args 0))
+                 (po i64 (* 2 (sizeof OptXfArg)))
+                 (p_pr i64 (field-get OptXfArg present args po))
+                 (p_dt i64 (field-get OptXfArg dt args po))
+                 (p_av i64 (field-get OptXfArg avail args po))
+                 (p_pt i64 (field-get OptXfArg ptr args po))
+                 (mo i64 (* 4 (sizeof OptXfArg)))
+                 (m_pr i64 (field-get OptXfArg present args mo))
+                 (m_dt i64 (field-get OptXfArg dt args mo))
+                 (m_av i64 (field-get OptXfArg avail args mo))
+                 (m_pt i64 (field-get OptXfArg ptr args mo)))
+            (if (or (= d_pr 0) (!= d_dt 0) (< d_av md)
+                    (= p_pr 0) (!= p_dt 4) (< p_av m)
+                    (= m_pr 0) (and (!= m_dt 2) (!= m_dt 3)) (< m_av mw))
+              (return -2))
+            ;; Pairwise disjointness: written operands {prev(2), grad(3), mask(4)} vs all 5 operands.
+            (if (or (= (call-leaf opt_ranges_ov p_pt m 8 d_pt md 4) 1)
+                    (= (call-leaf opt_ranges_ov p_pt m 8 i_pt m 8) 1)
+                    (= (call-leaf opt_ranges_ov p_pt m 8 g_pt vd 4) 1)
+                    (= (call-leaf opt_ranges_ov p_pt m 8 m_pt mw 4) 1)
+                    (= (call-leaf opt_ranges_ov g_pt vd 4 d_pt md 4) 1)
+                    (= (call-leaf opt_ranges_ov g_pt vd 4 m_pt mw 4) 1)
+                    (= (call-leaf opt_ranges_ov m_pt mw 4 d_pt md 4) 1)
+                    (= (call-leaf opt_ranges_ov m_pt mw 4 i_pt m 8) 1))
+              (return -2))
+            (return (if (< m 4096) m 4096))))))))
+
+;; OPTIM_STATE_DUMP formatting, state-table lookup, and non-capture step bookkeeping.
+(def xa-w7o-dump-src ()
+  '(
+    ;; Appends n hex digits (8 or 16) of val in lowercase to out at pos; returns new pos.
+    (def- opt_put_hex ((out (slice u8 mut)) (pos i64) (val i64) (ndig i64)) -> i64
+      (let ((k i64 (- ndig 1)))
+        (while (>= k 0)
+          (let* ((nib i64 (bit-and (shr val (shl k 2)) 15))
+                 (ch i64 (if (< nib 10) (+ 48 nib) (+ 87 nib))))
+            (put-u8! out pos ch)
+            (set! pos (+ pos 1))
+            (set! k (- k 1))))
+        (return pos)))
+
+    ;; Appends unsigned u32 decimal of val to out at pos; returns new pos.
+    (def- opt_put_u32 ((out (slice u8 mut)) (pos i64) (val i64)) -> i64
+      (let ((v i64 (bit-and val 4294967295)))
+        (if (= v 0)
+          (progn (put-u8! out pos 48) (return (+ pos 1))))
+        (let ((start i64 pos))
+          (while (> v 0)
+            (let* ((q i64 (udiv v 10))
+                   (r i64 (- v (* q 10))))
+              (put-u8! out pos (+ 48 r))
+              (set! pos (+ pos 1))
+              (set! v q)))
+          (let ((lo i64 start) (hi i64 (- pos 1)))
+            (while (< lo hi)
+              (let ((a i64 (at out lo)) (b i64 (at out hi)))
+                (put-u8! out lo b)
+                (put-u8! out hi a))
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1))))
+          (return pos))))
+
+    ;; Appends one space (0x20) at pos.
+    (def- opt_put_sp ((out (slice u8 mut)) (pos i64)) -> i64
+      (put-u8! out pos 32)
+      (return (+ pos 1)))
+
+    ;; Formats all 17 OPTIM_STATE_DUMP fields into out (>= 256 B) with NUL terminator. Returns len or -1.
+    (def w7_opt_state_dump_fmt ((img (slice u8)) (nf i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? img) (slice-null? out) (< (len img) 256) (< (len out) 256)) (return -1))
+      (let ((p i64 (call-leaf opt_put_hex out 0 (load-u32 img 48) 8))
+            (fi_b i64 (if (!= (bit-and (load-u32 img 20) 2147483647) 0) 1 0))
+            (ai_b i64 (if (!= (load-u32 img 8) 0) 1 0)))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 32) 16))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 40) 16))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u32 img 52) 8))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 88) 16))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) (load-u32 img 56)))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) (load-u32 img 60)))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 64) 16))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 80) 16))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) (load-u32 img 76)))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u32 img 72) 8))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u32 img 16) 8))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) fi_b))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u32 img 24) 8))
+        (set! p (call-leaf opt_put_hex out (call-leaf opt_put_sp out p) (load-u64 img 0) 16))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) ai_b))
+        (set! p (call-leaf opt_put_u32 out (call-leaf opt_put_sp out p) (bit-and nf 3)))
+        (put-u8! out p 0)
+        (return p)))
+
+    ;; Looks up handle h in RtOptimStateReg[64] (2560 B); returns index 0..63 or -1.
+    (def w7_opt_find_state ((states (slice u8)) (h i64)) -> i64
+      (if (or (slice-null? states) (< (len states) 2560) (= h 0)) (return -1))
+      (let ((i i64 0))
+        (while (< i 64)
+          (if (= (load-u64 states (* i 40)) h) (return i))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Non-capture step bookkeeping (mirrors rt_optim_note_opt). Returns 0 ok / -1 bad slice.
+    (def w7_opt_note_opt ((reg (slice u8 mut)) (flags i64)) -> i64
+      (if (or (slice-null? reg) (< (len reg) 40)) (return -1))
+      (if (= (bit-and flags 64) 0)
+        (progn
+          (if (!= (bit-and flags 1) 0)
+            (progn
+              (put-u64! reg 16 (load-u64 reg 8))
+              (put-u8! reg 33 0)))
+          (put-u64! reg 24 (+ (load-u64 reg 24) 1))))
+      (return 0))))
