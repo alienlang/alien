@@ -12,27 +12,27 @@
 (import sh :as sh)
 (import png_enc :as png)
 (import audio_pcm :as pcm)
-(import os_sys :as y)
-(import os_access :as acc)
-(import os_ui_access :as ui)
-(import os_ui_profiles :as prof)
-(import os_ui_caps :as caps)
-(import os_display :as disp)
-(import os_wm :as wm)
-(import os_input :as inp)
-(import os_keystore_fixture :as ks)
-(import os_ui_decode :as dec)
-(import os_consent :as con)
-(import os_media :as med)
-(import os_ui_svc :as svc)
-(import os_ui_svc_state :as svcs)
-(import os_ui_svc_v2 :as v2)
-(import os_ui_svc_wm :as svwm)
-(import os_ui_json_lite :as json)
-(import os_boot_codec :as bc)
-(import os_ui_service :as uisvc)
-(import os_ui_sys :as uis)
-(import os_inspector :as insp)
+(import os.sys :as y)
+(import os.access :as acc)
+(import os.ui_access :as ui)
+(import os.ui_profiles :as prof)
+(import os.ui_caps :as caps)
+(import os.display :as disp)
+(import os.wm :as wm)
+(import os.input :as inp)
+(import os.keystore_fixture :as ks)
+(import os.ui_decode :as dec)
+(import os.consent :as con)
+(import os.media :as med)
+(import os.ui_svc :as svc)
+(import os.ui_svc_state :as svcs)
+(import os.ui_svc_v2 :as v2)
+(import os.ui_svc_wm :as svwm)
+(import os.ui_json_lite :as json)
+(import os.boot_codec :as bc)
+(import os.ui_service :as uisvc)
+(import os.ui_sys :as uis)
+(import os.inspector :as insp)
 
 ;; Check assertion cond; print failure and propagate bool accumulator.
 (def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
@@ -558,7 +558,7 @@
          (st-wjump (svc/os-ui-svc-set-time (car gp-ok4) 2200 4000))
          ;; (c) First os-trap after wall-jump failing ERR_PRINCIPAL MUST NOT roll back the gap (Codex #1)!
          (tr-gap-fail (y/os-trap drv st-wjump (y/make-principal 99 "alien-pic" 1) "clock_now" (vec)))
-         ;; os_ui_service v1 ABI: principal<->endpoint mismatch -> ERR_PRINCIPAL, ui_result_read preserves fence!
+         ;; os.ui_service v1 ABI: principal<->endpoint mismatch -> ERR_PRINCIPAL, ui_result_read preserves fence!
          (lg0 (svc/uikernelstate-ledger st3))
          (ad (res/ok-val (con/os-consent-admit-app lg0 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
                                                    1 1 t t t t t t 1000 120000 6)))
@@ -678,7 +678,7 @@
          (r17-emp (y/os-trap drv st0 p17 "ui_decode_reply" (vec)))
          (r17-cr (uis/svc-ui-surface-create drv st0 p17 1 0 400 300 0))
          (r6-rep (y/os-trap drv st0 p6 "ui_decode_reply" (vec 1 8 8 256)))
-         ;; os_init (dom=2) 2-arg ui_sys_confirm_request through os_ui_sys wrapper works (Codex #6)!
+         ;; os.init (dom=2) 2-arg ui_sys_confirm_request through os.ui_sys wrapper works (Codex #6)!
          (p2 (y/make-principal 7 "init" 1))
          (r2-sys (uis/svc-ui-sys-confirm-request drv st0 p2 8 99))
          (ok t)
@@ -729,21 +729,21 @@
           (closure-bfs (append imps (cdr work)) seen1 stop-at))))))
 
 ;; Group 9 (MOD): Transitive import-closure audit ensuring TCB never transitively reaches decoders
-;; or os_keystore_fixture, never reaches png/ttf outside Section 2.1 validator-only modules, and
-;; app-side os_inspector never reaches desktop TCB modules (Codex #26).
+;; or os.keystore_fixture, never reaches png/ttf outside Section 2.1 validator-only modules, and
+;; app-side os.inspector never reaches desktop TCB modules (Codex #26).
 (def- test-tcb-import-audit () -> bool (!io !fs-ro)
-  (let* ((tcb-roots '("os_ui_access" "os_ui_profiles" "os_ui_caps" "os_ui_font" "os_display"
-                      "os_display_paint" "os_input" "os_wm" "os_shell" "os_consent" "os_media"
-                      "os_ui_svc" "os_ui_service"))
+  (let* ((tcb-roots '("os.ui_access" "os.ui_profiles" "os.ui_caps" "os.ui_font" "os.display"
+                      "os.display_paint" "os.input" "os.wm" "os.shell" "os.consent" "os.media"
+                      "os.ui_svc" "os.ui_service"))
          (tcb-full (closure-bfs tcb-roots (map) nil))
          (tcb-noval (closure-bfs tcb-roots (map) '("mvc.display" "browser.paint")))
-         (forb-all '("os_ui_decode" "browser.decode" "os_keystore_fixture" "jpeg" "gif" "webp_lossless" "bmp" "svg"))
-         (forb-noval '("os_ui_decode" "browser.decode" "os_keystore_fixture" "png" "jpeg" "gif" "webp_lossless" "bmp" "ttf" "svg"))
+         (forb-all '("os.ui_decode" "browser.decode" "os.keystore_fixture" "jpeg" "gif" "webp_lossless" "bmp" "svg"))
+         (forb-noval '("os.ui_decode" "browser.decode" "os.keystore_fixture" "png" "jpeg" "gif" "webp_lossless" "bmp" "ttf" "svg"))
          (tcb-clean (and (none-in-map forb-all tcb-full) (none-in-map forb-noval tcb-noval)))
-         (insp-cl (closure-bfs '("os_inspector") (map) nil))
-         (insp-clean (none-in-map '("os_ui_svc" "os_ui_service" "os_consent" "os_consent_state"
-                                    "os_consent_admit" "os_consent_ops" "os_media" "os_media_state"
-                                    "os_media_session" "os_media_ops" "os_display") insp-cl))
+         (insp-cl (closure-bfs '("os.inspector") (map) nil))
+         (insp-clean (none-in-map '("os.ui_svc" "os.ui_service" "os.consent" "os.consent_state"
+                                    "os.consent_admit" "os.consent_ops" "os.media" "os.media_state"
+                                    "os.media_session" "os.media_ops" "os.display") insp-cl))
          (ok t)
          (ok (chk (and tcb-clean insp-clean)
                   "MOD: transitive TCB closure decoder/keystore-free; os_inspector TCB-free" ok)))
@@ -1172,7 +1172,7 @@
 ;; Neon M1 descendant destroy scrub, and Sol M4 configure -> ack -> pixel commit -> compose!
 (def- test-hardening-media-derive-and-pixels ((drv y/OsDriver) (st0 svc/UiKernelState)) -> bool !io
   (let* ((p5 (y/make-principal 7 "alien-browser" 1)) (p6 (y/make-principal 7 "alien-pic" 1))
-         ;; Neon H4 / Sol H8 & Neon M3: os_media resync validation, boot-off-observed/off-ack-ms never set,
+         ;; Neon H4 / Sol H8 & Neon M3: os.media resync validation, boot-off-observed/off-ack-ms never set,
          ;; permit revoked, delivery disabled & queue scrubbed; speaker enqueue blocked during flush!
          (mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-SOFTWARE) t t 10 20 t 30 t)))
          (op1 (res/ok-val (med/os-media-session-open mb0 (med/SENSOR-CAMERA) 6 1 1 10 1 1 27 300000 60000 1 1 1000)))
@@ -1416,7 +1416,7 @@
               (equal (get (vec-ref r-win2 2) "code") "ERR_RIGHTS"))
          "HARDENING-10f: R2 Sol M7 cfg-seq resv, Sol M9 descendant scrub, Opus L3 latched g=0 init window" t)))
 
-;; Group 10g (R242): os_ui_service host-bind/overflow/clock-regression & os_media resync/speaker-ts hardening.
+;; Group 10g (R242): os.ui_service host-bind/overflow/clock-regression & os.media resync/speaker-ts hardening.
 (def- test-r242-service-and-media-regressions ((st0 svc/UiKernelState)) -> bool !io
   (let* ((sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st0)))
          ;; 1. os-ui-service-bind-endpoint refuses non-host dom on "host" and negative/overflow max-surfaces!
