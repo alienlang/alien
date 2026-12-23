@@ -6,6 +6,7 @@
 ;;; and an independent from-scratch plan verifier.
 
 (module ml.dmp_shard
+  (import internal_util :only (u64->fx))
   (import ml.num :as num)
   (export EmbTableSpec make-embtablespec embtablespec-p
           embtablespec-name embtablespec-num-embeddings embtablespec-emb-dim
@@ -155,23 +156,6 @@
     (let ((rem (fxmod n align)))
       (if (fx= rem 0) n (fx+ n (fx- align rem)))))
 
-  ;; Normalizes positive finite f64 x into [1.0, 2.0) by exact power-of-2 scaling, returning (y . exp).
-  (def- frexp-pos-loop ((x f64) (e i64)) -> (pair f64 i64)
-    (cond
-      ((num/f64-ge x 18446744073709551616.0)
-       (frexp-pos-loop (f64* x 5.421010862427522e-20) (fx+ e 64)))
-      ((f64< x 5.421010862427522e-20)
-       (frexp-pos-loop (f64* x 18446744073709551616.0) (fx- e 64)))
-      ((num/f64-ge x 256.0)
-       (frexp-pos-loop (f64* x 0.00390625) (fx+ e 8)))
-      ((f64< x 0.00390625)
-       (frexp-pos-loop (f64* x 256.0) (fx- e 8)))
-      ((num/f64-ge x 2.0)
-       (frexp-pos-loop (f64* x 0.5) (fx+ e 1)))
-      ((f64< x 1.0)
-       (frexp-pos-loop (f64* x 2.0) (fx- e 1)))
-      (t (cons x e))))
-
   ;; Shifts a 4-limb base-2^26 non-negative integer right by sh >= 1 bits with exact ceiling rounding.
   (def- shift-right-ceil-4limb ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (sh i64)) -> (pair sym any)
     (cond
@@ -209,33 +193,32 @@
                (cons 'err "hbm byte count exceeds safe planner limit")
                (cons 'ok res))))))))
 
-  ;; Computes mathematically exact ceil(raw * sf) for positive i64 raw <= 2^52 and binary64 sf > 0.
+  ;; Computes mathematically exact ceil(raw * sf) for positive i64 raw <= 2^52 and binary64 sf > 0 in O(1) via IEEE-754 bits.
+  ;; @opt-hot
   (def- exact-scaled-ceil-res ((raw i64) (sf f64)) -> (pair sym any)
     (if (f64= sf 1.0)
       (cons 'ok raw)
-      (let* ((fe (frexp-pos-loop sf 0))
-             (y (car fe))
-             (exp (cdr fe))
-             (m (f64->int (f64* y 4503599627370496.0)))
-             (e (fx- exp 52)))
+      (let* ((b (f64->bits sf))
+             (raw-exp (u64->fx (u64-and (u64-shr b 52) 2047)))
+             (frac (u64->fx (u64-and b 4503599627370495)))
+             (sh-sub (if (fx= raw-exp 0) (fx- (i64-clz frac) 11) 0))
+             (m (if (fx> raw-exp 0) (fx+ 4503599627370496 frac) (fxshl frac sh-sub)))
+             (e (if (fx> raw-exp 0) (fx- raw-exp 1075) (fx- -1074 sh-sub))))
         (if (fx>= e 0)
           (if (and (fx= e 0) (fx= raw 1) (fx= m 4503599627370496))
             (cons 'ok 4503599627370496)
             (cons 'err "hbm byte count exceeds safe planner limit"))
-          (let* ((base 67108864)
-                 (r1 (fx/ raw base))
-                 (r0 (fxmod raw base))
-                 (m1 (fx/ m base))
-                 (m0 (fxmod m base))
+          (let* ((r1 (fxshr raw 26))
+                 (r0 (fxand raw 67108863))
+                 (m1 (fxshr m 26))
+                 (m0 (fxand m 67108863))
                  (t0 (fx* r0 m0))
-                 (p0 (fxmod t0 base))
-                 (c1 (fx/ t0 base))
-                 (t1 (fx+ (fx+ (fx* r0 m1) (fx* r1 m0)) c1))
-                 (p1 (fxmod t1 base))
-                 (c2 (fx/ t1 base))
-                 (t2 (fx+ (fx* r1 m1) c2))
-                 (p2 (fxmod t2 base))
-                 (p3 (fx/ t2 base)))
+                 (p0 (fxand t0 67108863))
+                 (t1 (fx+ (fx+ (fx* r0 m1) (fx* r1 m0)) (fxshr t0 26)))
+                 (p1 (fxand t1 67108863))
+                 (t2 (fx+ (fx* r1 m1) (fxshr t1 26)))
+                 (p2 (fxand t2 67108863))
+                 (p3 (fxshr t2 26)))
             (shift-right-ceil-4limb p0 p1 p2 p3 (fx- 0 e)))))))
 
   ;; Computes overflow-safe ceil(rows * dim * elem-bytes * state-factor) returning (ok . bytes) or (err . msg).
@@ -262,21 +245,16 @@
 
   ;; Validates one EmbTableSpec and returns (ok . t) or (err . msg).
   (def- validate-table-spec-res ((t EmbTableSpec)) -> (pair sym any)
-    (let ((nm (embtablespec-name t))
-          (ne (embtablespec-num-embeddings t))
-          (ed (embtablespec-emb-dim t))
-          (eb (embtablespec-elem-bytes t))
-          (pf (embtablespec-pooling-factor t))
-          (bs (embtablespec-batch-size t))
-          (cw (embtablespec-allow-col-wise-p t))
-          (md (embtablespec-min-col-dim t)))
+    (let ((nm (embtablespec-name t)) (ne (embtablespec-num-embeddings t))
+          (ed (embtablespec-emb-dim t)) (eb (embtablespec-elem-bytes t))
+          (pf (embtablespec-pooling-factor t)) (bs (embtablespec-batch-size t))
+          (cw (embtablespec-allow-col-wise-p t)) (md (embtablespec-min-col-dim t)))
       (cond
         ((fx= (len nm) 0) (cons 'err "table name must be non-empty"))
         ((fx<= ne 0) (cons 'err (cat "table " nm ": num-embeddings must be positive")))
         ((fx<= ed 0) (cons 'err (cat "table " nm ": emb-dim must be positive")))
         ((fx<= eb 0) (cons 'err (cat "table " nm ": elem-bytes must be positive")))
-        ((not (nonneg-finite-p pf))
-         (cons 'err (cat "table " nm ": pooling-factor must be finite and non-negative")))
+        ((not (nonneg-finite-p pf)) (cons 'err (cat "table " nm ": pooling-factor must be finite and non-negative")))
         ((fx<= bs 0) (cons 'err (cat "table " nm ": batch-size must be positive")))
         ((fx< md 0) (cons 'err (cat "table " nm ": min-col-dim must be non-negative")))
         ((and cw (fx<= md 0)) (cons 'err (cat "table " nm ": min-col-dim must be positive when column-wise enabled")))
@@ -318,33 +296,20 @@
 
   ;; Validates a DmpPlanCfg and returns (ok . t) or (err . msg).
   (def- validate-cfg-res ((cfg DmpPlanCfg)) -> (pair sym any)
-    (let ((w (dmpplancfg-world-size cfg))
-          (bud (dmpplancfg-hbm-budget-bytes cfg))
-          (thr (dmpplancfg-col-split-threshold-ratio cfg))
-          (hw (dmpplancfg-hbm-weight cfg))
-          (cw (dmpplancfg-compute-weight cfg))
-          (sf (dmpplancfg-hbm-state-factor cfg))
-          (al (dmpplancfg-align-col-dim cfg))
-          (lb (dmpplancfg-local-batch-size cfg)))
+    (let ((w (dmpplancfg-world-size cfg)) (bud (dmpplancfg-hbm-budget-bytes cfg))
+          (thr (dmpplancfg-col-split-threshold-ratio cfg)) (hw (dmpplancfg-hbm-weight cfg))
+          (cw (dmpplancfg-compute-weight cfg)) (sf (dmpplancfg-hbm-state-factor cfg))
+          (al (dmpplancfg-align-col-dim cfg)) (lb (dmpplancfg-local-batch-size cfg)))
       (cond
-        ((or (fx<= w 0) (fx> w (max-world-size)))
-         (cons 'err "world-size must be in [1, 16384]"))
-        ((or (fx< bud 0) (fx> bud (max-safe-i64)))
-         (cons 'err "hbm-budget-bytes must be in [0, max-safe-i64]"))
-        ((not (pos-finite-p thr))
-         (cons 'err "col-split-threshold-ratio must be finite and positive"))
-        ((not (nonneg-finite-p hw))
-         (cons 'err "hbm-weight must be finite and non-negative"))
-        ((not (nonneg-finite-p cw))
-         (cons 'err "compute-weight must be finite and non-negative"))
-        ((not (pos-finite-p (f64+ hw cw)))
-         (cons 'err "hbm-weight + compute-weight must be finite and positive"))
-        ((not (pos-finite-p sf))
-         (cons 'err "hbm-state-factor must be finite and positive"))
-        ((fx<= al 0)
-         (cons 'err "align-col-dim must be >= 1"))
-        ((fx<= lb 0)
-         (cons 'err "local-batch-size must be >= 1"))
+        ((or (fx<= w 0) (fx> w (max-world-size))) (cons 'err "world-size must be in [1, 16384]"))
+        ((or (fx< bud 0) (fx> bud (max-safe-i64))) (cons 'err "hbm-budget-bytes must be in [0, max-safe-i64]"))
+        ((not (pos-finite-p thr)) (cons 'err "col-split-threshold-ratio must be finite and positive"))
+        ((not (nonneg-finite-p hw)) (cons 'err "hbm-weight must be finite and non-negative"))
+        ((not (nonneg-finite-p cw)) (cons 'err "compute-weight must be finite and non-negative"))
+        ((not (pos-finite-p (f64+ hw cw))) (cons 'err "hbm-weight + compute-weight must be finite and positive"))
+        ((not (pos-finite-p sf)) (cons 'err "hbm-state-factor must be finite and positive"))
+        ((fx<= al 0) (cons 'err "align-col-dim must be >= 1"))
+        ((fx<= lb 0) (cons 'err "local-batch-size must be >= 1"))
         (t (cons 'ok t)))))
 
   ;; Constructs and validates a DmpPlanCfg.
@@ -631,12 +596,16 @@
       (cons l r)
       (split-shards (cdr xs) r (cons (car xs) l))))
 
+  ;; Prepends reversed acc onto tail in O(|acc|) with one pass (avoids reverse + append double copy).
+  (def- rev-onto-shards ((acc (list EmbShard)) (tail (list EmbShard))) -> (list EmbShard)
+    (if (null acc) tail (rev-onto-shards (cdr acc) (cons (car acc) tail))))
+
   ;; Merges two candidate shard lists ordered by shard-sort-before-p.
   (def- merge-shards-cost ((xs (list EmbShard)) (ys (list EmbShard)) (tot-h i64) (tot-c f64)
                            (hw f64) (cw f64) (acc (list EmbShard))) -> (list EmbShard)
     (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
+      ((null xs) (rev-onto-shards acc ys))
+      ((null ys) (rev-onto-shards acc xs))
       ((shard-sort-before-p (car xs) (car ys) tot-h tot-c hw cw)
        (merge-shards-cost (cdr xs) ys tot-h tot-c hw cw (cons (car xs) acc)))
       (t (merge-shards-cost xs (cdr ys) tot-h tot-c hw cw (cons (car ys) acc)))))
@@ -655,8 +624,8 @@
   (def- merge-shards-canon ((xs (list EmbShard)) (ys (list EmbShard))
                             (acc (list EmbShard))) -> (list EmbShard)
     (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
+      ((null xs) (rev-onto-shards acc ys))
+      ((null ys) (rev-onto-shards acc xs))
       ((shard-canon-before-p (car xs) (car ys))
        (merge-shards-canon (cdr xs) ys (cons (car xs) acc)))
       (t (merge-shards-canon xs (cdr ys) (cons (car ys) acc)))))
@@ -751,6 +720,7 @@
     (or (f64< ca cb) (and (f64= ca cb) (f64< ra rb))))
 
   ;; Sifts updated (cost, rf) down from pos in 2*w interleaved !f64-vec min-heap hp.
+  ;; @opt-hot
   (def- rank-heap-down ((hp !f64-vec) (pos i64) (w i64) (cost f64) (rf f64)) -> !f64-vec
     (let ((l (fx+ (fxshl pos 1) 1)))
       (if (fx>= l w)
@@ -854,19 +824,22 @@
   (def- list->shard-vec ((xs (list EmbShard))) -> (vec EmbShard)
     (apply vec xs))
 
-  ;; Collects RankLoad entries for ranks 0..w-1 in reverse order.
-  (def- collect-rank-loads ((r i64) (w i64) (rh i64-vec) (rc f64-vec) (rn i64-vec) (rd i64-vec)
-                            (acc (list RankLoad))) -> (list RankLoad)
+  ;; Fills RankLoad entries for ranks r..w-1 directly into affine !vec (zero list/reverse/apply allocation).
+  (def- fill-rank-loads ((r i64) (w i64) (rh i64-vec) (rc f64-vec) (rn i64-vec) (rd i64-vec)
+                         (out (!vec RankLoad))) -> (vec RankLoad)
     (if (fx>= r w)
-      (reverse acc)
-      (let ((rl (make-rankload r (i64-vec-ref rh r) (f64-vec-ref rc r)
-                               (i64-vec-ref rn r) (i64-vec-ref rd r))))
-        (collect-rank-loads (fx+ r 1) w rh rc rn rd (cons rl acc)))))
+      out
+      (let* ((rl (make-rankload r (i64-vec-ref rh r) (f64-vec-ref rc r)
+                                (i64-vec-ref rn r) (i64-vec-ref rd r)))
+             ((out1 (!vec RankLoad)) (vec-set out r rl)))
+        (fill-rank-loads (fx+ r 1) w rh rc rn rd out1))))
 
   ;; Builds (vec RankLoad) from per-rank accumulator vectors.
   (def- build-rank-loads ((w i64) (rh i64-vec) (rc f64-vec) (rn i64-vec)
                           (rd i64-vec)) -> (vec RankLoad)
-    (apply vec (collect-rank-loads 0 w rh rc rn rd '())))
+    (let* ((dummy (make-rankload 0 0 0.0 0 0))
+           ((out (!vec RankLoad)) (vec-make w dummy)))
+      (fill-rank-loads 0 w rh rc rn rd out)))
 
   ;; Computes max and sum of rank HBM and compute across ranks 0..w-1.
   (def- rank-stats-loop ((r i64) (w i64) (rh i64-vec) (rc f64-vec)
@@ -879,13 +852,14 @@
              (mc (if (f64> c max-c) c max-c)))
         (rank-stats-loop (fx+ r 1) w rh rc mh (fx+ sum-h h) mc (f64+ sum-c c)))))
 
-  ;; Collects send-splits rows [local-batch * D_p, ...] for each source rank p in 0..w-1.
-  (def- collect-send-splits ((p i64) (w i64) (lb i64) (rd i64-vec)
-                             (acc (list i64-vec))) -> (list i64-vec)
+  ;; Fills send-splits rows [local-batch * D_p, ...] directly into affine !vec.
+  (def- fill-send-splits ((p i64) (w i64) (lb i64) (rd i64-vec)
+                          (out (!vec i64-vec))) -> (vec i64-vec)
     (if (fx>= p w)
-      (reverse acc)
-      (let ((row (i64-vec-make w (fx* lb (i64-vec-ref rd p)))))
-        (collect-send-splits (fx+ p 1) w lb rd (cons row acc)))))
+      out
+      (let* ((row (i64-vec-make w (fx* lb (i64-vec-ref rd p))))
+             ((out1 (!vec i64-vec)) (vec-set out p row)))
+        (fill-send-splits (fx+ p 1) w lb rd out1))))
 
   ;; Builds one recv-splits row [local-batch * D_0, ..., local-batch * D_{W-1}].
   (def- fill-recv-row ((p i64) (w i64) (lb i64) (rd i64-vec) (row !i64-vec)) -> !i64-vec
@@ -893,16 +867,13 @@
       row
       (fill-recv-row (fx+ p 1) w lb rd (i64-vec-set row p (fx* lb (i64-vec-ref rd p))))))
 
-  ;; Builds W copies of the shared immutable recv row [local-batch * D_0, ..., local-batch * D_{W-1}].
-  (def- repeat-row ((n i64) (row i64-vec) (acc (list i64-vec))) -> (list i64-vec)
-    (if (fx<= n 0) acc (repeat-row (fx- n 1) row (cons row acc))))
-
   ;; Builds the deterministic forward AllToAllPlan from per-rank total column dimensions.
   (def- build-alltoall-plan ((w i64) (lb i64) (rd i64-vec) (tot-dim i64)) -> AllToAllPlan
-    (let* ((sends (apply vec (collect-send-splits 0 w lb rd '())))
-           ((rrow0 !i64-vec) (i64-vec-make w 0))
+    (let* (((rrow0 !i64-vec) (i64-vec-make w 0))
            (rrow (fill-recv-row 0 w lb rd rrow0))
-           (recvs (apply vec (repeat-row w rrow '())))
+           ((sends0 (!vec i64-vec)) (vec-make w rrow))
+           (sends (fill-send-splits 0 w lb rd sends0))
+           (recvs (vec-make w rrow))
            (tot-comm (fx* w (fx* lb tot-dim))))
       (make-alltoallplan w lb sends recvs tot-comm)))
 
@@ -1001,7 +972,7 @@
   (def- verify-shards-loop ((shards (vec EmbShard)) (i i64) (ns i64)
                             (tables (vec EmbTableSpec)) (nt i64) (cfg DmpPlanCfg)
                             (rh !i64-vec) (rc !f64-vec) (rn !i64-vec) (rd !i64-vec)
-                            (by-tbl (map i64 (list EmbShard)))) -> (pair sym any)
+                            (by-tbl (!vec (list EmbShard)))) -> (pair sym any)
     (if (fx>= i ns)
       (cons 'ok (list rh rc rn rd by-tbl))
       (let* ((s (at shards i))
@@ -1064,9 +1035,9 @@
                        ((rc1 !f64-vec) (f64-vec-set rc rk (f64+ old-c exp-c)))
                        ((rn1 !i64-vec) (i64-vec-set rn rk (fx+ old-n 1)))
                        ((rd1 !i64-vec) (i64-vec-set rd rk (fx+ old-d cd)))
-                       (prev (map-get-or by-tbl ti '())))
-                  (verify-shards-loop shards (fx+ i 1) ns tables nt cfg rh1 rc1 rn1 rd1
-                                      (put by-tbl ti (cons s prev))))))))))))
+                       (prev (at by-tbl ti))
+                       ((bt1 (!vec (list EmbShard))) (vec-set by-tbl ti (cons s prev))))
+                  (verify-shards-loop shards (fx+ i 1) ns tables nt cfg rh1 rc1 rn1 rd1 bt1))))))))))
 
   ;; Walks one table's offset-sorted shards checking mode consistency, zero overlap, zero gaps, and alignment.
   (def- verify-table-span ((xs (list EmbShard)) (want-mode sym) (cursor i64)
@@ -1094,11 +1065,11 @@
 
   ;; Verifies exact coverage, shard-count bounds (2..W), and interior alignment of every table 0..nt-1.
   (def- verify-tables-coverage ((tables (vec EmbTableSpec)) (ti i64) (nt i64) (w i64) (al i64)
-                                (by-tbl (map i64 (list EmbShard)))) -> (pair sym any)
+                                (by-tbl (vec (list EmbShard)))) -> (pair sym any)
     (if (fx>= ti nt)
       (cons 'ok t)
       (let* ((tb (at tables ti))
-             (raw (map-get-or by-tbl ti '())))
+             (raw (at by-tbl ti)))
         (if (null raw)
           (cons 'err (cat "missing table in plan: " (embtablespec-name tb)))
           (let* ((sorted (sort-shards-canon raw))
@@ -1147,6 +1118,7 @@
       nil))
 
   ;; Verifies row p of send-splits against recv-splits symmetry, exact value lb * D_p, and row sum.
+  ;; @opt-hot
   (def- verify-a2a-row ((p i64) (r i64) (w i64) (exp-pr i64) (srow i64-vec)
                         (recvs (vec i64-vec)) (sum-acc i64)) -> (pair sym any)
     (if (fx>= r w)
@@ -1263,8 +1235,9 @@
                     ((rc0 !f64-vec) (make-f64-zeros w))
                     ((rn0 !i64-vec) (i64-vec-make w 0))
                     ((rd0 !i64-vec) (i64-vec-make w 0))
+                    ((bt0 (!vec (list EmbShard))) (vec-make (len tables) '()))
                     (sr (verify-shards-loop shards 0 (len shards) tables (len tables) cfg
-                                            rh0 rc0 rn0 rd0 (map))))
+                                            rh0 rc0 rn0 rd0 bt0)))
                (if (eq (car sr) 'err)
                  sr
                  (let* ((st (cdr sr))

@@ -509,16 +509,6 @@
       ((equal ds "BOOL") 1)
       (t 0)))
 
-  ;; Packs a non-negative i64 length into an 8-byte little-endian string.
-  (def- pack-u64-len-le ((v i64)) -> str
-    (let* ((lo (fxand v 4294967295))
-           (hi (fxand (fxshr v 32) 4294967295)))
-      (cat (bytes-u32 lo) (bytes-u32 hi))))
-
-  ;; Packs a 16-bit unsigned integer into a 2-byte little-endian string.
-  (def- pack-u16-le ((u i64)) -> str
-    (cat (bytes-byte (fxand u 255)) (bytes-byte (fxand (fxshr u 8) 255))))
-
   ;; Unpacks a 16-bit unsigned integer from raw at byte offset off in little-endian order.
   (def- unpack-u16-le ((raw str) (off i64)) -> i64
     (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8)))
@@ -529,17 +519,6 @@
       ((f64p v) v)
       ((numberp v) (f64 v))
       (t 0.0)))
-
-  ;; Encodes a signed 64-bit integer (61-bit fixnum or in-range BigInt) as 8 little-endian bytes.
-  (def- pack-i64-le ((v any)) -> str
-    (let ((iv (cond ((f64p v) (f64->int v)) ((numberp v) v) ((eq v t) 1) (t 0))))
-      (if (fixnump iv)
-        (bytes-u64 iv)
-        (let* ((m 18446744073709551616)
-               (u (mod (+ (mod iv m) m) m))
-               (lo (int (mod u 4294967296)))
-               (hi (int (/ u 4294967296))))
-          (cat (bytes-u32 lo) (bytes-u32 hi))))))
 
   ;; Converts an Alien scalar value to i64 for narrow integer/bool encoding.
   (def- val-to-i64 ((v any)) -> i64
@@ -553,115 +532,80 @@
   (def- val-to-bool-byte ((v any)) -> i64
     (if (or (null v) (and (numberp v) (= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
 
-  ;; Packs a flat list of tensor elements according to dtype into a little-endian byte string.
-  (def- pack-elems-loop ((dt sym) (xs (list any)) (acc (list str))) -> str
+  ;; Pushes one 32-bit IEEE-754 float into sb as 4 little-endian bytes.
+  (def- sb-push-f32-le ((sb !strbuf) (x f64)) -> !strbuf (strbuf-push-u32! sb (bc/f32-rounded-to-bits x)))
+  ;; Pushes one 64-bit IEEE-754 float into sb as 8 little-endian bytes (canonical NaN 0x7ff8000000000000).
+  (def- sb-push-f64-le ((sb !strbuf) (x f64)) -> !strbuf
+    (strbuf-push-u64! sb (if (f64= x x) (f64->bits x) 9221120237041090560)))
+  ;; Pushes a 16-bit scalar word into sb after element evaluation (preserves affine PWF proof).
+  (def- sb-push-u16-val ((sb !strbuf) (u i64)) -> !strbuf (strbuf-push-u16! sb u))
+  ;; Pushes a 32-bit scalar word into sb after element evaluation (preserves affine PWF proof).
+  (def- sb-push-u32-val ((sb !strbuf) (u i64)) -> !strbuf (strbuf-push-u32! sb u))
+  ;; Pushes a single byte into sb after element evaluation (preserves affine PWF proof).
+  (def- sb-push-byte-val ((sb !strbuf) (u i64)) -> !strbuf (strbuf-push-byte! sb u))
+
+  ;; Pushes a BigInt 64-bit integer modulo 2^64 into sb as two little-endian u32 words.
+  (def- sb-push-bigint64-le ((sb !strbuf) (iv any)) -> !strbuf
+    (let* ((m 18446744073709551616)
+           (u (mod (+ (mod iv m) m) m))
+           (lo (int (mod u 4294967296)))
+           (hi (int (/ u 4294967296))))
+      (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))
+
+  ;; Pushes a signed 64-bit integer (61-bit fixnum or in-range BigInt) into sb as 8 little-endian bytes.
+  (def- sb-push-i64-le ((sb !strbuf) (v any)) -> !strbuf
+    (let ((iv (cond ((f64p v) (f64->int v)) ((numberp v) v) ((eq v t) 1) (t 0))))
+      (if (fixnump iv) (strbuf-push-u64! sb iv) (sb-push-bigint64-le sb iv))))
+
+  ;; Packs a flat list of tensor elements according to dtype directly into affine sb.
+  (def- pack-elems-loop ((dt sym) (xs (list any)) (sb !strbuf)) -> !strbuf
     (if (null xs)
-      (bytes-concat (reverse acc))
+      sb
       (let* ((v (car xs))
-             (chunk (cond
-                      ((eq dt 'f32) (bytes-u32 (bc/f32-rounded-to-bits (val-to-f64 v))))
-                      ((eq dt 'f64)
-                       (let ((b (bc/f64-to-bits (val-to-f64 v))))
-                         (cat (bytes-u32 (car b)) (bytes-u32 (cdr b)))))
-                      ((eq dt 'f16) (pack-u16-le (bc/f16-to-bits (val-to-f64 v))))
-                      ((eq dt 'bf16) (pack-u16-le (bc/bf16-to-bits (val-to-f64 v))))
-                      ((eq dt 'i32) (bytes-u32 (num/i32-to-u32 (val-to-i64 v))))
-                      ((eq dt 'i64) (pack-i64-le v))
-                      ((eq dt 'u8) (bytes-byte (fxand (val-to-i64 v) 255)))
-                      (t (bytes-byte (val-to-bool-byte v))))))
-        (pack-elems-loop dt (cdr xs) (cons chunk acc)))))
+             ((sb1 !strbuf)
+               (cond
+                 ((eq dt 'f32) (strbuf-push-u32! sb (bc/f32-rounded-to-bits (val-to-f64 v))))
+                 ((eq dt 'f64) (sb-push-f64-le sb (val-to-f64 v)))
+                 ((eq dt 'f16) (strbuf-push-u16! sb (bc/f16-to-bits (val-to-f64 v))))
+                 ((eq dt 'bf16) (strbuf-push-u16! sb (bc/bf16-to-bits (val-to-f64 v))))
+                 ((eq dt 'i32) (strbuf-push-u32! sb (num/i32-to-u32 (val-to-i64 v))))
+                 ((eq dt 'i64) (sb-push-i64-le sb v))
+                 ((eq dt 'u8) (strbuf-push-byte! sb (fxand (val-to-i64 v) 255)))
+                 (t (strbuf-push-byte! sb (val-to-bool-byte v))))))
+        (pack-elems-loop dt (cdr xs) sb1))))
 
-  ;; Joins a backward packer's loose chunks (words) in front of its finished blocks, in output order.
-  (def- blocks-done ((words (list str)) (blocks (list str))) -> str
-    (if (null blocks) (bytes-concat words) (bytes-concat (cons (bytes-concat words) blocks))))
+  ;; Packs a contiguous f32 pure-buf range [i, end) (f32-vec or pvec) directly into affine !strbuf.
+  ;; @opt-hot
+  (def- pack-f32-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb
+      (pack-f32-pvec pv (fx+ i 1) end
+        (sb-push-f32-le sb (if (f32-vecp pv) (f32-vec-ref pv i) (val-to-f64 (pvec-ref pv i)))))))
+  ;; Packs a contiguous f64 pvec range [i, end) directly into affine !strbuf (zero pair/string/list alloc).
+  ;; @opt-hot
+  (def- pack-f64-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-f64-pvec pv (fx+ i 1) end (sb-push-f64-le sb (val-to-f64 (pvec-ref pv i))))))
+  ;; Packs a contiguous f16 pvec range [i, end) directly into affine !strbuf.
+  (def- pack-f16-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-f16-pvec pv (fx+ i 1) end (sb-push-u16-val sb (bc/f16-to-bits (val-to-f64 (pvec-ref pv i)))))))
+  ;; Packs a contiguous bf16 pvec range [i, end) directly into affine !strbuf.
+  (def- pack-bf16-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-bf16-pvec pv (fx+ i 1) end (sb-push-u16-val sb (bc/bf16-to-bits (val-to-f64 (pvec-ref pv i)))))))
+  ;; Packs a contiguous i32 pvec range [i, end) directly into affine !strbuf.
+  (def- pack-i32-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-i32-pvec pv (fx+ i 1) end (sb-push-u32-val sb (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))))))
+  ;; Packs a contiguous i64 pvec range [i, end) directly into affine !strbuf.
+  ;; @opt-hot
+  (def- pack-i64-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-i64-pvec pv (fx+ i 1) end (sb-push-i64-le sb (pvec-ref pv i)))))
+  ;; Packs a contiguous u8 pvec range [i, end) directly into affine !strbuf.
+  (def- pack-u8-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-u8-pvec pv (fx+ i 1) end (sb-push-byte-val sb (fxand (val-to-i64 (pvec-ref pv i)) 255)))))
+  ;; Packs a contiguous bool pvec range [i, end) directly into affine !strbuf.
+  (def- pack-bool-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-bool-pvec pv (fx+ i 1) end (sb-push-byte-val sb (val-to-bool-byte (pvec-ref pv i))))))
 
-  ;; Packs the range backwards in blocks, keeping at most 256 loose words live instead of one per element.
-  (def- pack-f32-pvec ((pv any) (i i64) (start i64) (count i64) (words (list str)) (blocks (list str))) -> str
-    (cond
-      ((fx< i start) (blocks-done words blocks))
-      ((fx= count 256) (pack-f32-pvec pv i start 0 nil (cons (bytes-concat words) blocks)))
-      (t
-       (let* ((v (if (f32-vecp pv) (f32-vec-ref pv i) (val-to-f64 (pvec-ref pv i))))
-              (word (bytes-u32 (bc/f32-rounded-to-bits v))))
-         (pack-f32-pvec pv (fx- i 1) start (fx+ count 1) (cons word words) blocks)))))
-
-  ;; Packs a contiguous f64 pvec range into 4-byte LE limb chunks, blocked like pack-f32-pvec (one chunk pair and
-  ;; list cells per element held 309 MB for 2M elements).
-  (def- pack-f64-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (cond
-      ((fx< i start) (blocks-done acc blocks))
-      ((fx>= count 256) (pack-f64-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
-      (t
-       (let ((b (bc/f64-to-bits (val-to-f64 (pvec-ref pv i)))))
-         (pack-f64-pvec pv (fx- i 1) start (fx+ count 2) (cons (bytes-u32 (car b)) (cons (bytes-u32 (cdr b)) acc))
-                        blocks)))))
-
-  ;; Emits the backward halfword packer (blocked every 256 words) with a single-halfword tail for odd ranges.
-  (defmacro pack-halfwords-body (loop-name to-bits)
-    `(cond
-       ((fx< i start) (blocks-done acc blocks))
-       ((fx>= count 256) (,loop-name pv i start 0 nil (cons (bytes-concat acc) blocks)))
-       ((fx= i start)
-        (blocks-done (cons (pack-u16-le (,to-bits (val-to-f64 (pvec-ref pv i)))) acc) blocks))
-       (t
-        (let* ((u1 (,to-bits (val-to-f64 (pvec-ref pv i))))
-               (u0 (,to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
-          (,loop-name pv (fx- i 2) start (fx+ count 1) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc) blocks)))))
-
-  ;; Packs a contiguous f16 pvec range backwards, two elements per 4-byte LE word.
-  (def- pack-f16-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (pack-halfwords-body pack-f16-pvec bc/f16-to-bits))
-
-  ;; Packs a contiguous bf16 pvec range backwards, two elements per 4-byte LE word.
-  (def- pack-bf16-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (pack-halfwords-body pack-bf16-pvec bc/bf16-to-bits))
-
-  ;; Packs a contiguous i32 pvec range backwards into ordered 4-byte LE chunks, blocked every 256 chunks.
-  (def- pack-i32-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (cond
-      ((fx< i start) (blocks-done acc blocks))
-      ((fx>= count 256) (pack-i32-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
-      (t (pack-i32-pvec pv (fx- i 1) start (fx+ count 1)
-                        (cons (bytes-u32 (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))) acc) blocks))))
-
-  ;; Packs a contiguous i64 pvec range backwards into ordered 8-byte LE chunks, blocked every 256 chunks.
-  (def- pack-i64-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (cond
-      ((fx< i start) (blocks-done acc blocks))
-      ((fx>= count 256) (pack-i64-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
-      (t (pack-i64-pvec pv (fx- i 1) start (fx+ count 1) (cons (pack-i64-le (pvec-ref pv i)) acc) blocks))))
-
-  ;; Emits the range byte packer (blocked every 256 chunks), specializing conversion while retaining the four-byte
-  ;; fast path.
-  (defmacro pack-byte-words-body (loop-name bool-byte)
-    (let ((octet (lambda (idx)
-                   (let ((value (list 'pvec-ref 'pv idx)))
-                     (if bool-byte
-                       (list 'val-to-bool-byte value)
-                       (list 'fxand (list 'val-to-i64 value) 255))))))
-      `(cond
-         ((fx< i start) (blocks-done acc blocks))
-         ((fx>= count 256) (,loop-name pv i start 0 nil (cons (bytes-concat acc) blocks)))
-         ((fx< (fx- i start) 3)
-          (,loop-name pv (fx- i 1) start (fx+ count 1) (cons (bytes-byte ,(octet 'i)) acc) blocks))
-         (t
-          (let* ((b3 ,(octet 'i))
-                 (b2 ,(octet '(fx- i 1)))
-                 (b1 ,(octet '(fx- i 2)))
-                 (b0 ,(octet '(fx- i 3)))
-                 (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-            (,loop-name pv (fx- i 4) start (fx+ count 1) (cons (bytes-u32 w) acc) blocks))))))
-
-  ;; Packs a contiguous u8 pvec range backwards, four bytes per 4-byte LE word.
-  (def- pack-u8-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (pack-byte-words-body pack-u8-pvec nil))
-
-  ;; Packs a contiguous bool pvec range backwards, four booleans per 4-byte LE word.
-  (def- pack-bool-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
-    (pack-byte-words-body pack-bool-pvec t))
-
-  ;; Reads a contiguous tensor view directly from backing storage (f32-vec or pvec).
-  (def- pack-tensor-bytes ((dt sym) (tval ten/Tensor)) -> str
+  ;; Streams a contiguous tensor view (f32-vec or pvec) directly into the output !strbuf (zero per-tensor string copies).
+  (def- pack-tensor-into! ((dt sym) (tval ten/Tensor) (sb !strbuf)) -> !strbuf
     (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval)))
            (real (if (and (ten/tensor-is-pure-p real0) (not (ten/tensor-contiguous-p real0)))
                    (ten/ml-eval-pure (ten/t-contiguous real0))
@@ -670,18 +614,23 @@
         (let* ((pv (car (cdr (ten/tensor-storage real))))
                (n (ten/tensor-numel real))
                (start (ten/tensor-offset real))
-               (last (fx+ start (fx- n 1))))
+               (end (fx+ start n)))
           (cond
-            ((fx<= n 0) "")
-            ((eq dt 'f32) (pack-f32-pvec pv last start 0 nil nil))
-            ((eq dt 'f64) (pack-f64-pvec pv last start 0 nil nil))
-            ((eq dt 'f16) (pack-f16-pvec pv last start 0 nil nil))
-            ((eq dt 'bf16) (pack-bf16-pvec pv last start 0 nil nil))
-            ((eq dt 'i32) (pack-i32-pvec pv last start 0 nil nil))
-            ((eq dt 'i64) (pack-i64-pvec pv last start 0 nil nil))
-            ((eq dt 'u8) (pack-u8-pvec pv last start 0 nil nil))
-            (t (pack-bool-pvec pv last start 0 nil nil))))
-        (pack-elems-loop dt (ten/tensor-to-list real) nil))))
+            ((fx<= n 0) sb)
+            ((eq dt 'f32) (pack-f32-pvec pv start end sb))
+            ((eq dt 'f64) (pack-f64-pvec pv start end sb))
+            ((eq dt 'f16) (pack-f16-pvec pv start end sb))
+            ((eq dt 'bf16) (pack-bf16-pvec pv start end sb))
+            ((eq dt 'i32) (pack-i32-pvec pv start end sb))
+            ((eq dt 'i64) (pack-i64-pvec pv start end sb))
+            ((eq dt 'u8) (pack-u8-pvec pv start end sb))
+            (t (pack-bool-pvec pv start end sb))))
+        (pack-elems-loop dt (ten/tensor-to-list real) sb))))
+
+  ;; Streams all validated (dt . tensor) descriptors in order into the single pre-sized output !strbuf.
+  (def- pack-all-tensors-sb ((specs (list any)) (sb !strbuf)) -> str
+    (if (null specs) (strbuf-to-str sb)
+      (let ((sp (car specs))) (pack-all-tensors-sb (cdr specs) (pack-tensor-into! (car sp) (cdr sp) sb)))))
 
   ;; ---------------------------------------------------------------------------
   ;; safetensors-encode
@@ -786,7 +735,7 @@
                        ((fx> (fx+ (fx+ 8 hlen) end) (max-header-bytes))
                         (err "safetensors-encode: output exceeds 64 MiB limit"))
                        (t
-                        (ok (list end (fx- raw-hlen 2) (cat (json-quote k) tail) (pack-tensor-bytes dt tval)))))))))))))))
+                        (ok (list end (fx- raw-hlen 2) (cat (json-quote k) tail) (cons dt tval)))))))))))))))
 
   ;; Joins a list of strings with a single comma separator.
   (def- join-comma-loop ((xs (list str)) (first bool) (acc (list str))) -> str
@@ -838,9 +787,11 @@
                       ((fx> (fx+ (fx+ 8 hlen) data-bytes) (max-header-bytes))
                        (err "safetensors-encode: output exceeds 64 MiB limit"))
                       (t
-                       (let ((hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}"))))
-                         (ok (bytes-concat (cons (pack-u64-len-le hlen)
-                                                 (cons hdr-str (cons (sub "       " 0 padding) bin-chunks)))))))))))))))))
+                       (let* ((total-bytes (fx+ (fx+ 8 hlen) data-bytes))
+                              (hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}")))
+                              ((sb0 !strbuf) (strbuf-push-u64! (strbuf-new total-bytes) hlen))
+                              ((sb1 !strbuf) (strbuf-push-slice! (strbuf-push-str! sb0 hdr-str) "       " 0 padding)))
+                         (ok (pack-all-tensors-sb bin-chunks sb1))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; safetensors-decode validation and unpacking
@@ -985,152 +936,135 @@
              (h2 (num/hash120-mix-int (num/hash120-mix-int h1 1) (car shape))))
         (hash-shape-any h2 (cdr shape)))))
 
-  ;; Unpacks n little-endian f32 values directly into a pvec and bit-identical 120-bit content hash.
-  (def- unpack-f32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((bits (bytes-u32-at raw (fx+ off (fxshl i 2))))
-             (v (bc/bits-to-f32 bits))
-             (cbits (if (fx> (fxand bits 2147483647) 2139095040) 2143289344 bits))
-             (h1 (num/hash120-mix-int h cbits)))
-        (unpack-f32-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+  ;; Unboxed 60-bit SplitMix step matching ml.num/mix60 bit-for-bit.
+  (def- mix60-u ((x i64) (c1 i64) (c2 i64)) -> i64
+    (let* ((x1 (fxand (fx* (fxxor x (fxshr x 30)) c1) 1152921504606846975))
+           (x2 (fxand (fx* (fxxor x1 (fxshr x1 27)) c2) 1152921504606846975)))
+      (fxand (fxxor x2 (fxshr x2 31)) 1152921504606846975)))
 
-  ;; Unpacks n little-endian f64 values directly into a pvec and bit-identical 120-bit content hash.
-  (def- unpack-f64-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((p (fx+ off (fxshl i 3)))
-             (lo (bytes-u32-at raw p))
-             (hi (bytes-u32-at raw (fx+ p 4)))
-             (v (bc/bits-to-f64 (cons lo hi)))
+  ;; Unboxed 120-bit hash step matching ml.num/hash120-mix-int bit-for-bit with zero cons allocation.
+  (def- hash-mix-unboxed ((a i64) (b i64) (n i64)) -> (values i64 i64)
+    (let* ((v0 (fxand n 1152921504606846975))
+           (sgn (if (fx< n 0) 2654435769 1013904223))
+           (a1 (mix60-u (fxxor a v0) 484763065 321982955))
+           (b1 (mix60-u (fxxor (fxxor b (fxxor (fxshr v0 1) sgn)) a1) 321982955 484763065)))
+      (values (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975) b1)))
+
+  ;; Unpacks little-endian f32 values over [pos, end) into a pvec (zero LICM register spills).
+  ;; @opt-hot
+  (def- unpack-f32-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-f32-vals raw (fx+ pos 4) end (pvec-push pv (bc/bits-to-f32 (bytes-u32-at raw pos))))))
+  ;; Unpacks little-endian f16 values over [pos, end) into a pvec.
+  (def- unpack-f16-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-f16-vals raw (fx+ pos 2) end (pvec-push pv (bc/bits-to-f16 (unpack-u16-le raw pos))))))
+  ;; Unpacks little-endian bf16 values over [pos, end) into a pvec.
+  (def- unpack-bf16-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-bf16-vals raw (fx+ pos 2) end (pvec-push pv (bc/bits-to-bf16 (unpack-u16-le raw pos))))))
+  ;; Unpacks little-endian i32 values over [pos, end) into a pvec.
+  (def- unpack-i32-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-i32-vals raw (fx+ pos 4) end (pvec-push pv (num/u32-to-i32 (bytes-u32-at raw pos))))))
+
+  ;; Unpacks little-endian f64 values over [pos, end) directly into a pvec (zero pair allocation).
+  ;; @opt-hot
+  (def- unpack-f64-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end)
+      pv
+      (let* ((lo (bytes-u32-at raw pos)) (hi (bytes-u32-at raw (fx+ pos 4)))
+             (v (bits->f64 (u64-or (u64-shl (u64-and hi 4294967295) 32) (u64-and lo 4294967295)))))
+        (unpack-f64-vals raw (fx+ pos 8) end (pvec-push pv v)))))
+
+  ;; Unpacks little-endian i64 values over [pos, end) into a pvec, rejecting values outside 61-bit fixnum range.
+  (def- unpack-i64-vals ((raw str) (pos i64) (end i64) (pv any)) -> (pair sym any)
+    (if (fx>= pos end)
+      (ok pv)
+      (let ((v (bytes-i64-at raw pos)))
+        (if (or (< v -1152921504606846976) (> v 1152921504606846975))
+          (err "ckpt: I64 value overflows 61-bit fixnum")
+          (unpack-i64-vals raw (fx+ pos 8) end (pvec-push pv v))))))
+
+  ;; Unpacks u8 bytes from raw over [pos, end) into a pvec.
+  (def- unpack-u8-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-u8-vals raw (fx+ pos 1) end (pvec-push pv (byte raw pos)))))
+  ;; Unpacks bool bytes (normalized to 0/1) from raw over [pos, end) into a pvec.
+  (def- unpack-bool-vals ((raw str) (pos i64) (end i64) (pv any)) -> any
+    (if (fx>= pos end) pv (unpack-bool-vals raw (fx+ pos 1) end (pvec-push pv (if (fx= (byte raw pos) 0) 0 1)))))
+
+  ;; Unboxed 120-bit content hash over little-endian f32 bytes [pos, end) (zero heap allocation).
+  ;; @opt-hot
+  (def- hash-f32-span ((raw str) (pos i64) (end i64) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end) (cons a b)
+      (let* ((bits (bytes-u32-at raw pos)) (cbits (if (fx> (fxand bits 2147483647) 2139095040) 2143289344 bits)))
+        (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b cbits) (hash-f32-span raw (fx+ pos 4) end a1 b1)))))
+
+  ;; Unboxed 120-bit content hash over little-endian i32 bytes [pos, end) (zero heap allocation).
+  (def- hash-i32-span ((raw str) (pos i64) (end i64) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end) (cons a b)
+      (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b (num/u32-to-i32 (bytes-u32-at raw pos)))
+        (hash-i32-span raw (fx+ pos 4) end a1 b1))))
+
+  ;; Unboxed 120-bit content hash over little-endian i64 bytes [pos, end) (validated 61-bit fixnums, zero alloc).
+  (def- hash-i64-span ((raw str) (pos i64) (end i64) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end) (cons a b)
+      (let ((v (fxor (bytes-u32-at raw pos) (fxshl (bytes-u32-at raw (fx+ pos 4)) 32))))
+        (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b v)
+          (hash-i64-span raw (fx+ pos 8) end a1 b1)))))
+
+  ;; Unboxed 120-bit content hash over little-endian f64 bytes [pos, end) (zero heap allocation).
+  ;; @opt-hot
+  (def- hash-f64-span ((raw str) (pos i64) (end i64) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end)
+      (cons a b)
+      (let* ((lo (bytes-u32-at raw pos)) (hi (bytes-u32-at raw (fx+ pos 4)))
              (is-nan (and (fx= (fxand hi 2146435072) 2146435072)
-                          (or (not (fx= lo 0)) (not (fx= (fxand hi 1048575) 0)))))
-             (clo (if is-nan 0 lo))
-             (chi (if is-nan 2146959360 hi))
-             (h1 (num/hash120-mix-int (num/hash120-mix-int h clo) chi)))
-        (unpack-f64-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+                          (or (not (fx= lo 0)) (not (fx= (fxand hi 1048575) 0))))))
+        (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b (if is-nan 0 lo))
+          (bind ((a2 i64) (b2 i64)) (hash-mix-unboxed a1 b1 (if is-nan 2146959360 hi))
+            (hash-f64-span raw (fx+ pos 8) end a2 b2))))))
+
+  ;; Unboxed 120-bit hash over little-endian 16-bit float bytes [pos, end) with NaN canonicalization.
+  (def- hash-half-span ((raw str) (pos i64) (end i64) (exp-mask i64) (qnan i64) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end)
+      (cons a b)
+      (let* ((bits (unpack-u16-le raw pos)) (cbits (if (fx> (fxand bits 32767) exp-mask) qnan bits)))
+        (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b cbits)
+          (hash-half-span raw (fx+ pos 2) end exp-mask qnan a1 b1)))))
+
+  ;; Unboxed 120-bit hash over u8 or bool bytes [pos, end).
+  (def- hash-u8-span ((raw str) (pos i64) (end i64) (bool-p bool) (a i64) (b i64)) -> (pair i64 i64)
+    (if (fx>= pos end)
+      (cons a b)
+      (let* ((b0 (byte raw pos)) (v (if bool-p (if (fx= b0 0) 0 1) b0)))
+        (bind ((a1 i64) (b1 i64)) (hash-mix-unboxed a b v)
+          (hash-u8-span raw (fx+ pos 1) end bool-p a1 b1)))))
 
   ;; Mixes a tensor shape (rank and each dimension) into a 120-bit content hash.
   (def- hash-shape-loop ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
-    (if (null shape)
-      h
-      (hash-shape-loop (num/hash120-mix-int h (car shape)) (cdr shape))))
-
+    (if (null shape) h (hash-shape-loop (num/hash120-mix-int h (car shape)) (cdr shape))))
   ;; Includes rank before dimensions so reshapes produce distinct hashes.
   (def- hash-shape ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
     (hash-shape-loop (num/hash120-mix-int h (length shape)) shape))
-
-  ;; Emit the halfword decoder: store the decoded value, and hash canonical NaN bits like unpack-f32-pvec.
-  (defmacro unpack-halfwords-body (loop-name from-bits exp-mask qnan-bits)
-    `(if (fx>= i n)
-       (cons pv h)
-       (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
-              (v (,from-bits bits))
-              (cbits (if (fx> (fxand bits 32767) ,exp-mask) ,qnan-bits bits))
-              (h1 (num/hash120-mix-int h cbits)))
-         (,loop-name raw off n (fx+ i 1) (pvec-push pv v) h1))))
-
-  ;; Unpacks n little-endian f16 values from raw starting at off into a pvec and 120-bit content hash.
-  (def- unpack-f16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (unpack-halfwords-body unpack-f16-pvec bc/bits-to-f16 31744 32256))
-
-  ;; Unpacks n little-endian bf16 values from raw starting at off into a pvec and 120-bit content hash.
-  (def- unpack-bf16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (unpack-halfwords-body unpack-bf16-pvec bc/bits-to-bf16 32640 32704))
-
-  ;; Unpacks n little-endian i32 values directly into a pvec and bit-identical 120-bit content hash.
-  (def- unpack-i32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((v (num/u32-to-i32 (bytes-u32-at raw (fx+ off (fxshl i 2)))))
-             (h1 (num/hash120-mix-int h v)))
-        (unpack-i32-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
-
-  ;; Unpacks n little-endian i64 values directly into a pvec and hash, rejecting values outside 61-bit fixnum range.
-  (def- unpack-i64-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair sym any)
-    (if (fx>= i n)
-      (ok (cons pv h))
-      (let ((v (bytes-i64-at raw (fx+ off (fxshl i 3)))))
-        (if (or (< v -1152921504606846976) (> v 1152921504606846975))
-          (err "ckpt: I64 value overflows 61-bit fixnum")
-          (unpack-i64-pvec raw off n (fx+ i 1) (pvec-push pv v) (num/hash120-mix-int h v))))))
-
-  ;; Unpacks n u8 bytes from raw starting at off into a pvec and 120-bit content hash.
-  (def- unpack-u8-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((b (byte raw (fx+ off i)))
-             (h1 (num/hash120-mix-int h b)))
-        (unpack-u8-pvec raw off n (fx+ i 1) (pvec-push pv b) h1))))
-
-  ;; Unpacks n bool bytes directly into a 0/1 pvec and bit-identical 120-bit content hash.
-  (def- unpack-bool-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (if (fx>= i n)
-      (cons pv h)
-      (let* ((v (if (fx= (byte raw (fx+ off i)) 0) 0 1))
-             (h1 (num/hash120-mix-int h v)))
-        (unpack-bool-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+  ;; Builds a realized pure const Tensor from decoded pvec pv and 120-bit content hash id.
+  (def- make-const-tensor ((dt sym) (shape (list i64)) (strides (list i64)) (pv any) (id (pair i64 i64))) -> (pair sym any)
+    (ok (ten/make-tensor (car id) (cdr id) dt shape strides 0 (list 'pure-buf pv) (list 'const))))
+  ;; Computes initial 120-bit content hash header for dtype tag and shape.
+  (def- decode-h0 ((tag str) (shape (list i64)) (any-p bool)) -> (pair i64 i64)
+    (let ((h (num/hash120-mix-str (num/hash120-init) tag))) (if any-p (hash-shape-any h shape) (hash-shape h shape))))
 
   ;; Decodes a single validated tensor descriptor from raw starting at data-start.
   (def- decode-one-tensor ((raw str) (data-start i64) (it (list any))) -> (pair sym any)
-    (let* ((s0 (car it))
-           (dstr (car (cdr (cdr (cdr it)))))
-           (shape (car (cdr (cdr (cdr (cdr it))))))
-           (numel (sh_m/shape-numel shape))
-           (strides (sh_m/shape-contiguous-strides shape))
-           (off (fx+ data-start s0)))
+    (let* ((s0 (car it)) (dstr (car (cdr (cdr (cdr it))))) (shape (car (cdr (cdr (cdr (cdr it))))))
+           (numel (sh_m/shape-numel shape)) (strides (sh_m/shape-contiguous-strides shape)) (off (fx+ data-start s0)))
       (cond
-        ((equal dstr "F32")
-         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-f32") shape))
-                (res (unpack-f32-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'f32 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
-        ((equal dstr "F64")
-         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-f64") shape))
-                (res (unpack-f64-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'f64 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
-        ((equal dstr "F16")
-         (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-f16") shape))
-                (res (unpack-f16-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'f16 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
-        ((equal dstr "BF16")
-         (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-bf16") shape))
-                (res (unpack-bf16-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'bf16 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
-        ((equal dstr "I32")
-         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-i32") shape))
-                (res (unpack-i32-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'i32 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
+        ((equal dstr "F32") (let ((h0 (decode-h0 "const-f32" shape t)) (e (fx+ off (fxshl numel 2)))) (make-const-tensor 'f32 shape strides (unpack-f32-vals raw off e (pvec-empty)) (hash-f32-span raw off e (car h0) (cdr h0)))))
+        ((equal dstr "F64") (let ((h0 (decode-h0 "const-f64" shape t)) (e (fx+ off (fxshl numel 3)))) (make-const-tensor 'f64 shape strides (unpack-f64-vals raw off e (pvec-empty)) (hash-f64-span raw off e (car h0) (cdr h0)))))
+        ((equal dstr "F16") (let ((h0 (decode-h0 "const-f16" shape nil)) (e (fx+ off (fxshl numel 1)))) (make-const-tensor 'f16 shape strides (unpack-f16-vals raw off e (pvec-empty)) (hash-half-span raw off e 31744 32256 (car h0) (cdr h0)))))
+        ((equal dstr "BF16") (let ((h0 (decode-h0 "const-bf16" shape nil)) (e (fx+ off (fxshl numel 1)))) (make-const-tensor 'bf16 shape strides (unpack-bf16-vals raw off e (pvec-empty)) (hash-half-span raw off e 32640 32704 (car h0) (cdr h0)))))
+        ((equal dstr "I32") (let ((h0 (decode-h0 "const-i32" shape t)) (e (fx+ off (fxshl numel 2)))) (make-const-tensor 'i32 shape strides (unpack-i32-vals raw off e (pvec-empty)) (hash-i32-span raw off e (car h0) (cdr h0)))))
         ((equal dstr "I64")
-         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-i64") shape))
-                (ires (unpack-i64-pvec raw off numel 0 (pvec-empty) h0)))
-           (if (not (ok-p ires))
-             ires
-             (let* ((res (cdr ires))
-                    (id (cdr res)))
-               (ok (ten/make-tensor (car id) (cdr id) 'i64 shape strides 0
-                                    (list 'pure-buf (car res)) (list 'const)))))))
-        ((equal dstr "U8")
-         (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-u8") shape))
-                (res (unpack-u8-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'u8 shape strides 0
-                                (list 'pure-buf (car res)) (list 'const)))))
-        (t
-         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-bool") shape))
-                (res (unpack-bool-pvec raw off numel 0 (pvec-empty) h0))
-                (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'bool shape strides 0
-                                (list 'pure-buf (car res)) (list 'const))))))))
+         (let* ((h0 (decode-h0 "const-i64" shape t)) (e (fx+ off (fxshl numel 3))) (ir (unpack-i64-vals raw off e (pvec-empty))))
+           (if (not (ok-p ir)) ir (make-const-tensor 'i64 shape strides (cdr ir) (hash-i64-span raw off e (car h0) (cdr h0))))))
+        ((equal dstr "U8") (let ((h0 (decode-h0 "const-u8" shape nil)) (e (fx+ off numel))) (make-const-tensor 'u8 shape strides (unpack-u8-vals raw off e (pvec-empty)) (hash-u8-span raw off e nil (car h0) (cdr h0)))))
+        (t (let ((h0 (decode-h0 "const-bool" shape t)) (e (fx+ off numel))) (make-const-tensor 'bool shape strides (unpack-bool-vals raw off e (pvec-empty)) (hash-u8-span raw off e t (car h0) (cdr h0))))))))
 
   ;; Decodes all validated tensor descriptors into a string-keyed map of Tensors.
   (def- decode-all-tensors ((raw str) (data-start i64) (items (list any)) (m (map str any))) -> (pair sym any)
