@@ -2773,11 +2773,12 @@
                (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) (fx+ cnt 1) errs-rev))
               (t (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt errs-rev))))))))
 
-  ;; Scans root/lib/ entries to build (cons counts-map errs-rev) for lib/<subsys>/ and lib/os*.aln.
+  ;; Scans root/lib/ entries to build (cons counts-map errs-rev) for lib/<subsys>/ and lib/os*.aln (flat + lib/os/).
   (def- sdh-smc-scan-lib-loop ((root str) (lib-abs str) (ents (list str)) (os-cnt i64)
                                (cmap (map str i64)) (errs-rev (list str))) -> (pair (map str i64) (list str)) (!fs-ro !try)
     (if (null ents)
-      (cons (if (fx> os-cnt 0) (put cmap "os*.aln" os-cnt) cmap) errs-rev)
+      (let ((n (fx+ os-cnt (get-or cmap "os/" 0))))
+        (cons (if (fx> n 0) (put cmap "os*.aln" n) cmap) errs-rev))
       (let ((e (car ents)))
         (if (or (equal e ".") (equal e "..") (s/starts-with e "."))
           (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap errs-rev)
