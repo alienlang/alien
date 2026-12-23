@@ -361,7 +361,7 @@
 (def- run-x64-cc ((dir str) (lib-obj str) (h-obj str) (pack-file str) (bench-bin str)
                   (bad-cases (list (pair str str))) (cc str) (tag str) (bench bool)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (cat dir (cat "/w7_x64_" tag)))
-         (flags (append (tc/prod-flags) (list "-DAMPK_HOSTED_NO_MAIN" "-Itests/ml_mobile")))
+         (flags (append (tc/prod-flags) (list "-Itests/ml_mobile")))
          (c-srcs (append (inputs-of "hosted-srcs")
                          (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
@@ -429,7 +429,7 @@
               (o-sc (cat dir "/a64_sc.o")) (o-ne (cat dir "/a64_ne.o"))
               (o-dp (cat dir "/a64_dp.o")) (o-i8 (cat dir "/a64_i8.o"))
               (o-ti (cat dir "/a64_ti.o")) (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
-              (cf (+ (+ (cc-a64-obj cl (input-of "nolibc") "-march=armv8-a" (list "-DAMPK_NOLIBC_ALIEN_MAIN") o-st)
+              (cf (+ (+ (cc-a64-obj cl (input-of "nolibc") "-march=armv8-a" nil o-st)
                         (+ (cc-a64-obj cl (input-of "a64-main") "-march=armv8-a" nil o-h)
                            (compile-w7-aln "aarch64-linux" o-al)))
                      (+ (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_scalar.c" "-march=armv8-a" nil o-sc)
