@@ -3633,13 +3633,13 @@
     ;; copy bomb < 2 ms, step-bounded bombs < 1 s), the diff work guard (tests/stdlib/formats/jsonpath_diff_dos_time.aln: same-valued
     ;; members, deep arrays and 65,537-child containers < 1 ms to 2 s) and the escape-heavy builder heap bound
     ;; (tests/stdlib/formats/jsonpath_mem_test.aln: PEAK_LIVE <= 96 MiB per case).
-    (sec "jsonpath" '((rat run-pdf-compiles ("jsonpath"))
+    (sec "jsonpath" '((rat run-pdf-compiles ("jtools.jsonpath"))
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O1"
-        (alien "--caps" "none" "--strict-types" "-O1" "--lib-dir" "lib" "--file" "lib/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o1")) nil nil)
+        (alien "--caps" "none" "--strict-types" "-O1" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o1")) nil nil)
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O2"
-        (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o2")) nil nil)
+        (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o2")) nil nil)
       (r run-marker-check "jsonpath_diff compiles standalone with --acr --strict-types -O2"
-        (alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jsonpath_diff.aln" "--out-elf" (tmp "jsonpath_diff_acr")) nil nil)
+        (alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--out-elf" (tmp "jsonpath_diff_acr")) nil nil)
       (ra run-modes "jsonpath --strict-types --caps none" "tests/stdlib/formats/jsonpath_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
       (ra run-modes "jsonpath_dos query, copy and equality bombs within budget" "tests/stdlib/formats/jsonpath_dos_time.aln"
@@ -4497,13 +4497,13 @@
     ;; and property suite and the review regressions in every mode and on AArch64, and the hostile suite at -O2 and GC64K
     ;; plus its quick AArch64 form.
     (sec "jsonschema" '((rat run-pdf-compiles
-                          ("jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "query.jmespath_parse" "query.jmespath"))
+                          ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "query.jmespath_parse" "query.jmespath"))
       (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "jsonschema/fd-obj-loop"
           "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found" "--opt-notes-fn" "jsonschema/fd-plan-num-f64"
           "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-swar2-s" "--opt-notes-fn" "jsonschema_dfa/run-class"
-          "--opt-notes-fn" "jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jsonpatch/ident-step-1" "--opt-notes-fn" "jsonpatch/obj-ident-fold?"
-          "--opt-notes-fn" "jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i" "--opt-notes-fn"
+          "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1" "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?"
+          "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i" "--opt-notes-fn"
           "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
           "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn"
           "query.jmespath/eval-mhash-entry" "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir"

@@ -2,14 +2,14 @@
 ;;; which it sees through a value model (DEnv): a shared hash-consing table, id trees handed down to nested array diffs,
 ;;; and bounded LCS over interned ids.
 
-(module jsonpath_diff
+(module jtools.jsonpath_diff
   (export keys-in? vec-range big-fixnum? Intern intern-key intern-str intern-big fresh-id
           IdT IdLeaf IdArr IdObj idt-id DV DArr DObj DScalar DOp DAdd DRemove DReplace DMove diff-values
           KHint make-khint khint-klen khint-keys khint-kids intern-key-ids fmt-arr-key fmt-obj-key)
   (import result :as res)
   (import common_util :as _cu)
-  (import jsonpath_lex :as lex)
-  (import jsonpath_text :as text)
+  (import jtools.jsonpath_lex :as lex)
+  (import jtools.jsonpath_text :as text)
 
   ;; True when every name in ks is a member of m.
   (def- (keys-in? a) ((ks (list str)) (m (map str a))) -> bool

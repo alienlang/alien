@@ -5,9 +5,9 @@
 ;;; (store queries, slices, descendants, filters, functions, normalized paths), syntax and type errors, diff round
 ;;; trips, nesting limits and BigInt-sized caps.
 
-(import jsonpath :as jp)
-(import jsonpath_lex :as jplex)
-(import jsonpath_text :as jptxt)
+(import jtools.jsonpath :as jp)
+(import jtools.jsonpath_lex :as jplex)
+(import jtools.jsonpath_text :as jptxt)
 (import json_scan :as jscan)
 (import result :as res)
 (import formats_test_helpers :as th)
