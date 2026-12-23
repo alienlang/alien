@@ -350,24 +350,21 @@
   ;; Algebraic CWRS Pulse Coding (`celt/cwrs.c`)
   ;; ===========================================================================
 
-  ;; Zero-call inline u64->i64 conversion for unsigned 32-bit CWRS counts (< 2^32, always fits in 61-bit fixnum).
-  (defmacro u32-u64->fx (x) `(let ((u# (u64-and ,x 4294967295))) (if (fixnump u#) u# 0)))
-
-  ;; Advance CWRS row `u[j-1..end-1]` by one (`unext`) in unboxed `u64` (5 params, zero `U32-MASK` / `jo`, direct call).
-  (def- cwrs-unext-r ((u !i64-vec) (j i64) (end i64) (ui0 int) (prev int)) -> !i64-vec
+  ;; Advance CWRS row `u[j-1..end-1]` by one (`unext`) in pure `i64` (< 2^34 << 2^60: zero fixnum tag checks, zero u64 boxing).
+  (def- cwrs-unext-r ((u !i64-vec) (j i64) (end i64) (ui0 i64) (prev i64)) -> !i64-vec
     (if (fx>= j end)
-      (i64-vec-set u (fx- end 1) (u32-u64->fx ui0))
-      (let* ((a (u64 (i64-vec-ref u j)))
-             (ui1 (u64-and (u64+ (u64+ a prev) ui0) 4294967295)))
-        (cwrs-unext-r (i64-vec-set u (fx- j 1) (u32-u64->fx ui0)) (fx+ j 1) end ui1 a))))
+      (i64-vec-set u (fx- end 1) ui0)
+      (let* ((a (i64-vec-ref u j))
+             (ui1 (fxand (fx+ (fx+ a prev) ui0) 4294967295)))
+        (cwrs-unext-r (i64-vec-set u (fx- j 1) ui0) (fx+ j 1) end ui1 a))))
 
-  ;; Step CWRS row `u[0..len)` back by one (`uprev`) in unboxed `u64` (5 params, zero `U32-MASK` / `jo`, direct call).
-  (def- cwrs-uprev-r ((u !i64-vec) (j i64) (len i64) (ui0 int) (prev int)) -> !i64-vec
+  ;; Step CWRS row `u[0..len)` back by one (`uprev`) in pure `i64` (zero fixnum tag checks, zero u64 boxing).
+  (def- cwrs-uprev-r ((u !i64-vec) (j i64) (len i64) (ui0 i64) (prev i64)) -> !i64-vec
     (if (fx>= j len)
-      (i64-vec-set u (fx- len 1) (u32-u64->fx ui0))
-      (let* ((a (u64 (i64-vec-ref u j)))
-             (ui1 (u64-and (u64- (u64- a prev) ui0) 4294967295)))
-        (cwrs-uprev-r (i64-vec-set u (fx- j 1) (u32-u64->fx ui0)) (fx+ j 1) len ui1 a))))
+      (i64-vec-set u (fx- len 1) ui0)
+      (let* ((a (i64-vec-ref u j))
+             (ui1 (fxand (fx- (fx- a prev) ui0) 4294967295)))
+        (cwrs-uprev-r (i64-vec-set u (fx- j 1) ui0) (fx+ j 1) len ui1 a))))
 
   ;; Closed-form `U(3, k) = 2*k*(k-1) + 1` for `k >= 1`, `0` for `k = 0`.
   (def- u3-fn ((k i64)) -> i64
@@ -565,12 +562,12 @@
       (urow-init5 (i64-vec-set u k (fxand v 4294967295)) (fx+ k 1) len
                   (fxand (fx+ v d1) 4294967295) (fxand (fx+ d1 d2) 4294967295) (fx+ d2 d3) (fx+ d3 16))))
 
-  ;; Iterate `unext` from `r` up to `n - 1` (calls `cwrs-unext-r` directly on `u[1..kp1+1)` -> zero wrapper prologue).
+  ;; Iterate `unext` from `r` up to `n - 1` (calls pure-i64 `cwrs-unext-r` directly on `u[1..kp1+1)`).
   (def- urow-step ((u !i64-vec) (r i64) (n i64) (end i64)) -> !i64-vec
     (if (fx>= r n)
       u
-      (let ((p0 (u64 (i64-vec-ref u 1))))
-        (urow-step (cwrs-unext-r u 2 end (u64 1) p0) (fx+ r 1) n end))))
+      (let ((p0 (i64-vec-ref u 1)))
+        (urow-step (cwrs-unext-r u 2 end 1 p0) (fx+ r 1) n end))))
 
   ;; Compute CWRS row `U(n, 0..k+1)` (`n >= 2`, `k > 0`) as a unique `!i64-vec` (starts at `r=5` for `n>=5` -> skips 3 unext passes).
   (def- ncwrs-urow-uniq ((n i64) (k i64)) -> !i64-vec
@@ -625,8 +622,8 @@
                   (values (i64-vec-set y1 (fx+ (fx+ j 1) (fx- (fx- (fxshl rem1 1) 1) idx2)) -1) (fx+ nyy 1)))))
              ((fx= nk 2) (cwrsi-k2-into n (fx+ j 1) idx2 y1 nyy))
              ((fx= rem 5) (cwrsi4-into nk idx2 (fx+ j 1) y1 nyy))
-             (t (let ((p0 (u64 (i64-vec-ref u 0))))
-                  (cwrsi-loop y1 (cwrs-uprev-r u 1 (fx+ nk 2) (u64 0) p0) n (fx+ j 1) nk idx2 nyy)))))))))
+             (t (let ((p0 (i64-vec-ref u 0)))
+                  (cwrsi-loop y1 (cwrs-uprev-r u 1 (fx+ nk 2) 0 p0) n (fx+ j 1) nk idx2 nyy)))))))))
 
   ;; Decode `k` PVQ pulses in dimension `n >= 2` from `dec`, using O(1)/O(N) closed-form for `k in {1,2}` and `n in {2..5}`.
   (def celt-decode-pulses ((n i64) (k i64) (dec rc/EcDec)) -> (values i64-vec i64 rc/EcDec)
@@ -671,8 +668,8 @@
   (def- icwrs-loop ((u !i64-vec) (y i64-vec) (j i64) (k i64) (kmax i64) (idx i64)) -> (values i64 i64)
     (if (fx< j 0)
       (values idx (fxand (fx+ (i64-vec-ref u k) (i64-vec-ref u (fx+ k 1))) (U32-MASK)))
-      (let* ((p0 (u64 (i64-vec-ref u 0)))
-             ((u1 !i64-vec) (cwrs-unext-r u 1 (fx+ kmax 2) (u64 0) p0))
+      (let* ((p0 (i64-vec-ref u 0))
+             ((u1 !i64-vec) (cwrs-unext-r u 1 (fx+ kmax 2) 0 p0))
              (yj (i64-vec-ref y j))
              (ayj (if (fx< yj 0) (fx- 0 yj) yj))
              (idx1 (fxand (fx+ idx (i64-vec-ref u1 k)) (U32-MASK)))
@@ -789,26 +786,28 @@
   (def celt-renormalise-slice ((v !f64-vec) (base i64) (n i64) (gain f64)) -> !f64-vec
     (renorm-pass v base 0 n gain 0.0))
 
-  ;; Inner butterfly loop for `haar1`.
-  (def- haar1-inner ((v !f64-vec) (base i64) (i i64) (j i64) (n0 i64) (stride i64)) -> !f64-vec
-    (if (fx>= j n0)
+  ;; Multiply-free 5-param inner butterfly loop for `haar1` (steps `p0 += st2`, hoisted `INV-SQRT2`).
+  (def- haar1-inner ((v !f64-vec) (p0 i64) (end i64) (st i64) (st2 i64)) -> !f64-vec
+    (if (fx>= p0 end)
       v
-      (let* ((p0 (fx+ base (fx+ (fx* (fx* stride 2) j) i)))
-             (p1 (fx+ p0 stride))
-             (t1 (f64* (INV-SQRT2) (f64-vec-ref v p0)))
-             (t2 (f64* (INV-SQRT2) (f64-vec-ref v p1))))
+      (let* ((p1 (fx+ p0 st))
+             (t1 (f64* 0.70710678118654752440084436210485 (f64-vec-ref v p0)))
+             (t2 (f64* 0.70710678118654752440084436210485 (f64-vec-ref v p1))))
         (haar1-inner (f64-vec-set (f64-vec-set v p0 (f64+ t1 t2)) p1 (f64- t1 t2))
-                     base i (fx+ j 1) n0 stride))))
+                     (fx+ p0 st2) end st st2))))
 
   ;; Outer stride loop for `haar1`.
-  (def- haar1-outer ((v !f64-vec) (base i64) (i i64) (n0 i64) (stride i64)) -> !f64-vec
+  (def- haar1-outer ((v !f64-vec) (base i64) (i i64) (span i64) (stride i64) (st2 i64)) -> !f64-vec
     (if (fx>= i stride)
       v
-      (haar1-outer (haar1-inner v base i 0 n0 stride) base (fx+ i 1) n0 stride)))
+      (let ((p0 (fx+ base i)))
+        (haar1-outer (haar1-inner v p0 (fx+ p0 span) stride st2) base (fx+ i 1) span stride st2))))
 
   ;; Apply orthonormal 1-step Haar transform (`haar1`) in-place on `v[base .. base + n0 * stride)`.
   (def celt-haar1 ((v !f64-vec) (base i64) (n0 i64) (stride i64)) -> !f64-vec
-    (haar1-outer v base 0 (fxshr n0 1) stride))
+    (let* ((st2 (fxshl stride 1))
+           (span (fx* st2 (fxshr n0 1))))
+      (haar1-outer v base 0 span stride st2)))
 
   ;; Copy `tmp[0..n)` back into `dst[base .. base + n)`.
   (def- copy-f64-into ((dst !f64-vec) (base i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -821,20 +820,22 @@
       (10 6) (11 1) (12 5) (13 2) (14 15) (15 0) (16 8) (17 7) (18 12) (19 3)
       (20 11) (21 4) (22 14) (23 1) (24 9) (25 6) (26 13) (27 2) (28 10) (else 5)))
 
-  ;; Two-pass in-place Hadamard permute keeping `v` unique throughout (zero `ordery` allocation).
+  ;; Inner strided row copy for Hadamard permute (`tmp` at param #0, 6 params, zero multiply/branch in inner loop).
+  (def- hadamard-row ((tmp !f64-vec) (v &f64-vec) (si i64) (ss i64) (di i64) (ds i64) (rem i64)) -> !f64-vec
+    (if (fx<= rem 0)
+      tmp
+      (hadamard-row (f64-vec-set tmp di (f64-vec-ref v si)) v (fx+ si ss) ss (fx+ di ds) ds (fx- rem 1))))
+
+  ;; Two-pass in-place Hadamard permute hoisting `ordery-at` outside the inner `j` loop.
   (def- hadamard-apply ((v !f64-vec) (base i64) (tmp !f64-vec)
-                        (i i64) (j i64) (n0 i64) (stride i64) (had bool) (deint bool)) -> !f64-vec
-    (cond
-      ((fx>= i stride) (copy-f64-into v base tmp 0 (fx* n0 stride)))
-      ((fx>= j n0)
-       (hadamard-apply v base tmp (fx+ i 1) 0 n0 stride had deint))
-      (t
-       (let* ((oi (if had (ordery-at (fx+ (fx- stride 2) i)) i))
-              (s-idx (if deint (fx+ (fx* j stride) i) (fx+ (fx* oi n0) j)))
-              (d-idx (if deint (fx+ (fx* oi n0) j) (fx+ (fx* j stride) i)))
-              (val (f64-vec-ref v (fx+ base s-idx))))
-         (hadamard-apply v base (f64-vec-set tmp d-idx val)
-                         i (fx+ j 1) n0 stride had deint)))))
+                        (i i64) (_j i64) (n0 i64) (stride i64) (had bool) (deint bool)) -> !f64-vec
+    (if (fx>= i stride)
+      (copy-f64-into v base tmp 0 (fx* n0 stride))
+      (let* ((oi (if had (ordery-at (fx+ (fx- stride 2) i)) i))
+             ((t1 !f64-vec) (if deint
+                              (hadamard-row tmp v (fx+ base i) stride (fx* oi n0) 1 n0)
+                              (hadamard-row tmp v (fx+ base (fx* oi n0)) 1 i stride n0))))
+        (hadamard-apply v base t1 (fx+ i 1) 0 n0 stride had deint))))
 
   ;; Deinterleave Hadamard sub-blocks (`deinterleave_hadamard`).
   (def celt-deinterleave-hadamard ((v !f64-vec) (base i64) (n0 i64) (stride i64) (had bool)) -> !f64-vec
@@ -938,8 +939,8 @@
       (240 (fill-fft-tw-stages (f64-vec-make 162 0.0) 0 240 (list 4 4 3 5)))
       (else (fill-fft-tw-stages (f64-vec-make 342 0.0) 0 480 (list 4 4 2 3 5)))))
 
-  ;; Inner `k`-loop for radix-2 Stockham DIF butterfly with hoisted twiddle `(wr, wi)`.
-  (def- fft-r2-k ((in f64-vec) (out !f64-vec) (i0 i64) (i1 i64) (o0 i64) (o1 i64)
+  ;; Inner `k`-loop for radix-2 Stockham DIF butterfly (`out` at param #0 -> zero PWF checks).
+  (def- fft-r2-k ((out !f64-vec) (in &f64-vec) (i0 i64) (i1 i64) (o0 i64) (o1 i64)
                   (rem i64) (wr f64) (wi f64)) -> !f64-vec
     (if (fx<= rem 0)
       out
@@ -949,10 +950,10 @@
              ((oa !f64-vec) (f64-vec-set (f64-vec-set out o0 (f64+ a0r a1r)) (fx+ o0 1) (f64+ a0i a1i)))
              ((ob !f64-vec) (f64-vec-set (f64-vec-set oa o1 (f64- (f64* d1r wr) (f64* d1i wi)))
                                          (fx+ o1 1) (f64+ (f64* d1r wi) (f64* d1i wr)))))
-        (fft-r2-k in ob (fx+ i0 2) (fx+ i1 2) (fx+ o0 2) (fx+ o1 2) (fx- rem 1) wr wi))))
+        (fft-r2-k ob in (fx+ i0 2) (fx+ i1 2) (fx+ o0 2) (fx+ o1 2) (fx- rem 1) wr wi))))
 
-  ;; Radix-2 Stockham DIF butterfly pass (`N = s * 2 * q`) using precomputed twiddles `tw[tw-off..]`.
-  (def- fft-pass-r2 ((in f64-vec) (out !f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
+  ;; Radix-2 Stockham DIF butterfly pass (`N = s * 2 * q`, `out` at param #0).
+  (def- fft-pass-r2 ((out !f64-vec) (in &f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
     (if (fx>= j q)
       out
       (let* ((tp (fx+ tw-off (fxshl j 1)))
@@ -961,11 +962,11 @@
              (qs2 (fx* q s2))
              (i0 (fx* j s2))
              (o0 (fxshl i0 1))
-             ((o1 !f64-vec) (fft-r2-k in out i0 (fx+ i0 qs2) o0 (fx+ o0 s2) s wr wi)))
-        (fft-pass-r2 in o1 s q (fx+ j 1) tw tw-off))))
+             ((o1 !f64-vec) (fft-r2-k out in i0 (fx+ i0 qs2) o0 (fx+ o0 s2) s wr wi)))
+        (fft-pass-r2 o1 in s q (fx+ j 1) tw tw-off))))
 
-  ;; Inner `k`-loop for radix-4 Stockham DIF butterfly with hoisted twiddles `(w1, w2, w3)`.
-  (def- fft-r4-k ((in f64-vec) (out !f64-vec) (i0 i64) (qs2 i64) (o0 i64) (s2 i64) (rem i64)
+  ;; Inner `k`-loop for radix-4 Stockham DIF butterfly (`out` at param #0 -> zero PWF checks).
+  (def- fft-r4-k ((out !f64-vec) (in &f64-vec) (i0 i64) (qs2 i64) (o0 i64) (s2 i64) (rem i64)
                   (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64)) -> !f64-vec
     (if (fx<= rem 0)
       out
@@ -990,10 +991,10 @@
                                          (fx+ o2 1) (f64+ (f64* b2r w2i) (f64* b2i w2r))))
              ((od !f64-vec) (f64-vec-set (f64-vec-set oc o3 (f64- (f64* b3r w3r) (f64* b3i w3i)))
                                          (fx+ o3 1) (f64+ (f64* b3r w3i) (f64* b3i w3r)))))
-        (fft-r4-k in od (fx+ i0 2) qs2 (fx+ o0 2) s2 (fx- rem 1) w1r w1i w2r w2i w3r w3i))))
+        (fft-r4-k od in (fx+ i0 2) qs2 (fx+ o0 2) s2 (fx- rem 1) w1r w1i w2r w2i w3r w3i))))
 
-  ;; Radix-4 Stockham DIF butterfly pass (`N = s * 4 * q`) using precomputed twiddles `tw[tw-off..]`.
-  (def- fft-pass-r4 ((in f64-vec) (out !f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
+  ;; Radix-4 Stockham DIF butterfly pass (`N = s * 4 * q`, `out` at param #0, compact single butterfly body).
+  (def- fft-pass-r4 ((out !f64-vec) (in &f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
     (if (fx>= j q)
       out
       (let* ((tp (fx+ tw-off (fxshl j 1)))
@@ -1004,11 +1005,11 @@
              (qs2 (fx* q s2))
              (i0 (fx* j s2))
              (o0 (fxshl i0 2))
-             ((o1 !f64-vec) (fft-r4-k in out i0 qs2 o0 s2 s w1r w1i w2r w2i w3r w3i)))
-        (fft-pass-r4 in o1 s q (fx+ j 1) tw tw-off))))
+             ((o1 !f64-vec) (fft-r4-k out in i0 qs2 o0 s2 s w1r w1i w2r w2i w3r w3i)))
+        (fft-pass-r4 o1 in s q (fx+ j 1) tw tw-off))))
 
-  ;; Inner `k`-loop for radix-3 Stockham DIF butterfly with hoisted twiddles `(w1, w2)`.
-  (def- fft-r3-k ((in f64-vec) (out !f64-vec) (i0 i64) (qs2 i64) (o0 i64) (s2 i64) (rem i64)
+  ;; Inner `k`-loop for radix-3 Stockham DIF butterfly (`out` at param #0 -> zero PWF checks).
+  (def- fft-r3-k ((out !f64-vec) (in &f64-vec) (i0 i64) (qs2 i64) (o0 i64) (s2 i64) (rem i64)
                   (w1r f64) (w1i f64) (w2r f64) (w2i f64)) -> !f64-vec
     (if (fx<= rem 0)
       out
@@ -1029,10 +1030,10 @@
                                          (fx+ o1 1) (f64+ (f64* b1r w1i) (f64* b1i w1r))))
              ((oc !f64-vec) (f64-vec-set (f64-vec-set ob o2 (f64- (f64* b2r w2r) (f64* b2i w2i)))
                                          (fx+ o2 1) (f64+ (f64* b2r w2i) (f64* b2i w2r)))))
-        (fft-r3-k in oc (fx+ i0 2) qs2 (fx+ o0 2) s2 (fx- rem 1) w1r w1i w2r w2i))))
+        (fft-r3-k oc in (fx+ i0 2) qs2 (fx+ o0 2) s2 (fx- rem 1) w1r w1i w2r w2i))))
 
-  ;; Radix-3 Stockham DIF butterfly pass (`N = s * 3 * q`) using precomputed twiddles `tw[tw-off..]`.
-  (def- fft-pass-r3 ((in f64-vec) (out !f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
+  ;; Radix-3 Stockham DIF butterfly pass (`N = s * 3 * q`, `out` at param #0).
+  (def- fft-pass-r3 ((out !f64-vec) (in &f64-vec) (s i64) (q i64) (j i64) (tw f64-vec) (tw-off i64)) -> !f64-vec
     (if (fx>= j q)
       out
       (let* ((tp (fx+ tw-off (fxshl j 1)))
@@ -1042,11 +1043,11 @@
              (qs2 (fx* q s2))
              (i0 (fx* j s2))
              (o0 (fx* i0 3))
-             ((o1 !f64-vec) (fft-r3-k in out i0 qs2 o0 s2 s w1r w1i w2r w2i)))
-        (fft-pass-r3 in o1 s q (fx+ j 1) tw tw-off))))
+             ((o1 !f64-vec) (fft-r3-k out in i0 qs2 o0 s2 s w1r w1i w2r w2i)))
+        (fft-pass-r3 o1 in s q (fx+ j 1) tw tw-off))))
 
-  ;; Final-stage (`q = 1`) radix-5 Stockham DIF butterfly pass (`N = s * 5`), unity twiddles.
-  (def- fft-pass-r5-q1 ((in f64-vec) (out !f64-vec) (i0 i64) (s2 i64) (rem i64)) -> !f64-vec
+  ;; Final-stage (`q = 1`) radix-5 Stockham DIF butterfly pass (`N = s * 5`, `out` at param #0, unity twiddles).
+  (def- fft-pass-r5-q1 ((out !f64-vec) (in &f64-vec) (i0 i64) (s2 i64) (rem i64)) -> !f64-vec
     (if (fx<= rem 0)
       out
       (let* ((i1 (fx+ i0 s2)) (i2 (fx+ i1 s2)) (i3 (fx+ i2 s2)) (i4 (fx+ i3 s2))
@@ -1075,29 +1076,41 @@
              ((oc !f64-vec) (f64-vec-set (f64-vec-set ob i2 (f64- m2r n2r)) (fx+ i2 1) (f64- m2i n2i)))
              ((od !f64-vec) (f64-vec-set (f64-vec-set oc i3 (f64+ m2r n2r)) (fx+ i3 1) (f64+ m2i n2i)))
              ((oe !f64-vec) (f64-vec-set (f64-vec-set od i4 (f64+ m1r n1r)) (fx+ i4 1) (f64+ m1i n1i))))
-        (fft-pass-r5-q1 in oe (fx+ i0 2) s2 (fx- rem 1)))))
+        (fft-pass-r5-q1 oe in (fx+ i0 2) s2 (fx- rem 1)))))
 
-  ;; Run mixed-radix Stockham stages over `radices` using precomputed twiddles `tw`.
-  (def- fft-stages ((in f64-vec) (n i64) (s i64) (m i64) (radices (list i64)) (tw f64-vec) (tw-off i64)) -> f64-vec
+  ;; Ping-pong mixed-radix Stockham stages over `radices` reusing TWO `!f64-vec` buffers (zero per-stage allocations).
+  (def- fft-stages ((in !f64-vec) (out !f64-vec) (n i64) (s i64) (m i64) (radices (list i64)) (tw f64-vec) (tw-off i64)) -> f64-vec
     (if (null radices)
       in
       (let* ((r (car radices))
              (q (fx/ m r))
-             (out (case r
-                    (2 (fft-pass-r2 in (f64-vec-make (fxshl n 1) 0.0) s q 0 tw tw-off))
-                    (3 (fft-pass-r3 in (f64-vec-make (fxshl n 1) 0.0) s q 0 tw tw-off))
-                    (4 (fft-pass-r4 in (f64-vec-make (fxshl n 1) 0.0) s q 0 tw tw-off))
-                    (else (fft-pass-r5-q1 in (f64-vec-make (fxshl n 1) 0.0) 0 (fxshl s 1) s)))))
-        (fft-stages out n (fx* s r) q (cdr radices) tw (fx+ tw-off (fxshl q 1))))))
+             ((o1 !f64-vec)
+              (case r
+                (2 (fft-pass-r2 out in s q 0 tw tw-off))
+                (3 (fft-pass-r3 out in s q 0 tw tw-off))
+                (4 (fft-pass-r4 out in s q 0 tw tw-off))
+                (else (fft-pass-r5-q1 out in 0 (fxshl s 1) s)))))
+        (fft-stages o1 in n (fx* s r) q (cdr radices) tw (fx+ tw-off (fxshl q 1))))))
 
-  ;; Forward complex DFT of interleaved `in[0..2*n)` using precomputed twiddles `tw`.
-  (def- fft-complex-with-tw ((in f64-vec) (n i64) (tw f64-vec)) -> f64-vec
+  ;; Forward complex DFT of unique `!f64-vec` `in[0..2*n)` allocating only ONE ping-pong scratch buffer.
+  (def- fft-complex-uniq-tw ((in !f64-vec) (n i64) (tw f64-vec)) -> f64-vec
     (let ((radices (case n
                      (60 (list 4 3 5))
                      (120 (list 4 2 3 5))
                      (240 (list 4 4 3 5))
                      (else (list 4 4 2 3 5)))))
-      (fft-stages in n 1 n radices tw 0)))
+      (fft-stages in (f64-vec-make (fxshl n 1) 0.0) n 1 n radices tw 0)))
+
+  ;; Forward complex DFT of immutable `in[0..2*n)` using precomputed twiddles `tw`.
+  (def- fft-complex-with-tw ((in f64-vec) (n i64) (tw f64-vec)) -> f64-vec
+    (let* ((q0 (fxshr n 2))
+           ((o0 !f64-vec) (fft-pass-r4 (f64-vec-make (fxshl n 1) 0.0) in 1 q0 0 tw 0))
+           (rest (case n
+                   (60 (list 3 5))
+                   (120 (list 2 3 5))
+                   (240 (list 4 3 5))
+                   (else (list 4 2 3 5)))))
+      (fft-stages o0 (f64-vec-make (fxshl n 1) 0.0) n 4 q0 rest tw (fxshl q0 1))))
 
   ;; Forward complex DFT of interleaved `in[0..2*n)` for `n in {60, 120, 240, 480}`.
   (def celt-fft-complex ((in f64-vec) (n i64)) -> f64-vec
@@ -1110,9 +1123,9 @@
       (let ((v (celt-trig-core (f64/ (f64* (TWO-PI) (f64+ (f64 (fx+ i 0)) 0.125)) n-full) 1)))
         (fill-mdct-trig (f64-vec-set dst i v) (fx+ i 1) n2 n-full))))
 
-  ;; Window, fold, and pre-rotate input for forward CELT MDCT (`N2 = block-size`, `N4 = block-size / 2`).
-  (def- mdct-fwd-pre ((in f64-vec) (in-off i64) (win f64-vec) (trig f64-vec) (f2 !f64-vec)
-                      (i i64) (n2 i64) (n4 i64) (ov i64) (scale f64)) -> f64-vec
+  ;; Window, fold, and pre-rotate input for forward CELT MDCT (`f2` at param #0, returns unique `!f64-vec` for ping-pong FFT).
+  (def- mdct-fwd-pre ((f2 !f64-vec) (in f64-vec) (in-off i64) (win f64-vec) (trig f64-vec)
+                      (i i64) (n2 i64) (n4 i64) (ov i64) (scale f64)) -> !f64-vec
     (if (fx>= i n4)
       f2
       (let* ((ov2 (fxshr ov 1))
@@ -1139,11 +1152,11 @@
                  (t1 (f64-vec-ref trig (fx+ n4 i)))
                  (yr (f64* scale (f64- (f64* re t0) (f64* im t1))))
                  (yi (f64* scale (f64+ (f64* im t0) (f64* re t1)))))
-            (mdct-fwd-pre in in-off win trig (f64-vec-set (f64-vec-set f2 i2 yr) (fx+ i2 1) yi)
+            (mdct-fwd-pre (f64-vec-set (f64-vec-set f2 i2 yr) (fx+ i2 1) yi) in in-off win trig
                           (fx+ i 1) n2 n4 ov scale))))))
 
-  ;; Post-rotate forward MDCT output into `out[out-off + stride * k]`.
-  (def- mdct-fwd-post ((fft f64-vec) (trig f64-vec) (out !f64-vec) (out-off i64) (stride i64)
+  ;; Post-rotate forward MDCT output into `out[out-off + stride * k]` (`out` at param #0 -> zero PWF checks).
+  (def- mdct-fwd-post ((out !f64-vec) (fft f64-vec) (trig f64-vec) (out-off i64) (stride i64)
                        (i i64) (n2 i64) (n4 i64)) -> !f64-vec
     (if (fx>= i n4)
       out
@@ -1156,7 +1169,7 @@
              (yi (f64+ (f64* fr t1) (f64* fi t0)))
              (o1 (fx+ out-off (fx* (fxshl i 1) stride)))
              (o2 (fx+ out-off (fx* (fx- (fx- n2 1) (fxshl i 1)) stride))))
-        (mdct-fwd-post fft trig (f64-vec-set (f64-vec-set out o1 yr) o2 yi) out-off stride (fx+ i 1) n2 n4))))
+        (mdct-fwd-post (f64-vec-set (f64-vec-set out o1 yr) o2 yi) fft trig out-off stride (fx+ i 1) n2 n4))))
 
   ;; Forward CELT MDCT (`clt_mdct_forward_c`) for `block-size in {120, 240, 480, 960}` (`ov = 120`).
   (def celt-mdct-forward ((in f64-vec) (in-off i64) (out !f64-vec) (out-off i64)
@@ -1164,13 +1177,13 @@
     (let* ((n2 block-size)
            (n4 (fxshr n2 1))
            (trig (fill-mdct-trig (f64-vec-make n2 0.0) 0 n2 (f64 (fxshl n2 1))))
-           (f2 (mdct-fwd-pre in in-off win trig (f64-vec-make n2 0.0) 0 n2 n4 120 (f64/ 1.0 (f64 n4))))
-           (fft (celt-fft-complex f2 n4)))
-      (mdct-fwd-post fft trig out out-off stride 0 n2 n4)))
+           ((f2 !f64-vec) (mdct-fwd-pre (f64-vec-make n2 0.0) in in-off win trig 0 n2 n4 120 (f64/ 1.0 (f64 n4))))
+           (fft (fft-complex-uniq-tw f2 n4 (build-fft-twiddles n4))))
+      (mdct-fwd-post out fft trig out-off stride 0 n2 n4)))
 
-  ;; Pre-rotate frequency bins into complex FFT buffer for backward CELT IMDCT.
-  (def- imdct-pre ((in f64-vec) (in-off i64) (stride i64) (trig f64-vec) (f2 !f64-vec)
-                   (i i64) (n2 i64) (n4 i64)) -> f64-vec
+  ;; Pre-rotate frequency bins into unique `!f64-vec` FFT buffer for backward CELT IMDCT (`f2` at param #0).
+  (def- imdct-pre ((f2 !f64-vec) (in f64-vec) (in-off i64) (stride i64) (trig f64-vec)
+                   (i i64) (n2 i64) (n4 i64)) -> !f64-vec
     (if (fx>= i n4)
       f2
       (let* ((x1 (f64-vec-ref in (fx+ in-off (fx* (fxshl i 1) stride))))
@@ -1180,11 +1193,11 @@
              (yr (f64+ (f64* x2 t0) (f64* x1 t1)))
              (yi (f64- (f64* x1 t0) (f64* x2 t1)))
              (p (fxshl i 1)))
-        (imdct-pre in in-off stride trig (f64-vec-set (f64-vec-set f2 p yi) (fx+ p 1) yr)
+        (imdct-pre (f64-vec-set (f64-vec-set f2 p yi) (fx+ p 1) yr) in in-off stride trig
                    (fx+ i 1) n2 n4))))
 
-  ;; Post-rotate and de-shuffle FFT result into `out[out-off + ov/2 .. out-off + ov/2 + n2)`.
-  (def- imdct-post ((fft f64-vec) (trig f64-vec) (out !f64-vec) (base i64) (i i64) (n2 i64) (n4 i64)) -> !f64-vec
+  ;; Post-rotate and de-shuffle FFT result into `out[out-off + ov/2 .. out-off + ov/2 + n2)` (`out` at param #0).
+  (def- imdct-post ((out !f64-vec) (fft f64-vec) (trig f64-vec) (base i64) (i i64) (n2 i64) (n4 i64)) -> !f64-vec
     (if (fx>= i (fxshr (fx+ n4 1) 1))
       out
       (let* ((p0 (fxshl i 1))
@@ -1200,7 +1213,7 @@
              (yi1 (f64- (f64* re1 t1b) (f64* im1 t0b)))
              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out (fx+ base p0) yr0) (fx+ base (fx+ p1 1)) yi0))
              ((o2 !f64-vec) (f64-vec-set (f64-vec-set o1 (fx+ base p1) yr1) (fx+ base (fx+ p0 1)) yi1)))
-        (imdct-post fft trig o2 base (fx+ i 1) n2 n4))))
+        (imdct-post o2 fft trig base (fx+ i 1) n2 n4))))
 
   ;; TDAC mirror + window mix on `[out-off .. out-off + ov)`.
   (def- imdct-tdac ((out !f64-vec) (out-off i64) (win f64-vec) (i i64) (ov i64)) -> !f64-vec
@@ -1222,9 +1235,9 @@
     (let* ((n2 block-size)
            (n4 (fxshr n2 1))
            (trig (fill-mdct-trig (f64-vec-make n2 0.0) 0 n2 (f64 (fxshl n2 1))))
-           (f2 (imdct-pre in in-off stride trig (f64-vec-make n2 0.0) 0 n2 n4))
-           (fft (celt-fft-complex f2 n4))
-           ((o1 !f64-vec) (imdct-post fft trig out (fx+ out-off 60) 0 n2 n4)))
+           ((f2 !f64-vec) (imdct-pre (f64-vec-make n2 0.0) in in-off stride trig 0 n2 n4))
+           (fft (fft-complex-uniq-tw f2 n4 (build-fft-twiddles n4)))
+           ((o1 !f64-vec) (imdct-post out fft trig (fx+ out-off 60) 0 n2 n4)))
       (imdct-tdac o1 out-off win 0 120)))
 
   ;; ===========================================================================
@@ -1288,7 +1301,7 @@
       (240 (celttables-tw240 tbl))
       (else (celttables-tw480 tbl))))
 
-  ;; Zero-trig forward CELT MDCT using precomputed `tbl`.
+  ;; Zero-trig forward CELT MDCT using precomputed `tbl` and 2-buffer ping-pong FFT.
   (def celt-mdct-forward-fast ((tbl CeltTables) (in f64-vec) (in-off i64) (out !f64-vec) (out-off i64)
                                (block-size i64) (stride i64)) -> !f64-vec
     (let* ((n2 block-size)
@@ -1296,11 +1309,11 @@
            (win (celttables-window120 tbl))
            (trig (pick-trig tbl n2))
            (tw (pick-tw tbl n4))
-           (f2 (mdct-fwd-pre in in-off win trig (f64-vec-make n2 0.0) 0 n2 n4 120 (f64/ 1.0 (f64 n4))))
-           (fft (fft-complex-with-tw f2 n4 tw)))
-      (mdct-fwd-post fft trig out out-off stride 0 n2 n4)))
+           ((f2 !f64-vec) (mdct-fwd-pre (f64-vec-make n2 0.0) in in-off win trig 0 n2 n4 120 (f64/ 1.0 (f64 n4))))
+           (fft (fft-complex-uniq-tw f2 n4 tw)))
+      (mdct-fwd-post out fft trig out-off stride 0 n2 n4)))
 
-  ;; Zero-trig backward CELT IMDCT with TDAC overlap-add using precomputed `tbl`.
+  ;; Zero-trig backward CELT IMDCT with TDAC overlap-add using precomputed `tbl` and 2-buffer ping-pong FFT.
   (def celt-mdct-backward-fast ((tbl CeltTables) (in f64-vec) (in-off i64) (out !f64-vec) (out-off i64)
                                 (block-size i64) (stride i64)) -> !f64-vec
     (let* ((n2 block-size)
@@ -1308,7 +1321,7 @@
            (win (celttables-window120 tbl))
            (trig (pick-trig tbl n2))
            (tw (pick-tw tbl n4))
-           (f2 (imdct-pre in in-off stride trig (f64-vec-make n2 0.0) 0 n2 n4))
-           (fft (fft-complex-with-tw f2 n4 tw))
-           ((o1 !f64-vec) (imdct-post fft trig out (fx+ out-off 60) 0 n2 n4)))
+           ((f2 !f64-vec) (imdct-pre (f64-vec-make n2 0.0) in in-off stride trig 0 n2 n4))
+           (fft (fft-complex-uniq-tw f2 n4 tw))
+           ((o1 !f64-vec) (imdct-post out fft trig (fx+ out-off 60) 0 n2 n4)))
       (imdct-tdac o1 out-off win 0 120))))

@@ -19,17 +19,30 @@
     collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!
     merge-sort-by select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
 
-  ;; Byte-lexicographic string comparison helper (100% tail-recursive).
-  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) 0)
-      ((fx>= i na) -1)
-      ((fx>= i nb) 1)
-      (t (let ((ba (char-code-at a i)) (bb (char-code-at b i)))
-           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
+  ;; Byte-lexicographic string comparison tail over `[i..m)` where `m = min(na, nb)` (single bound check per byte).
+  (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
+    (if (fx>= i m)
+      (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0))
+      (let ((ba (char-code-at a i)) (bb (char-code-at b i)))
+        (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-tail a b (fx+ i 1) m na nb))))))
+
+  ;; 8-byte SWAR string comparison loop using `bytes-u64-at` + `u64-bswap` for exact unsigned byte-lexicographic order.
+  (def- str-cmp-u64 ((a str) (b str) (i i64) (m8 i64) (m i64) (na i64) (nb i64)) -> i64
+    (if (fx> i m8)
+      (str-cmp-tail a b i m na nb)
+      (let ((wa (bytes-u64-at a i))
+            (wb (bytes-u64-at b i)))
+        (cond
+          ((u64= wa wb) (str-cmp-u64 a b (fx+ i 8) m8 m na nb))
+          ((u64< (u64-bswap wa) (u64-bswap wb)) -1)
+          (t 1)))))
 
   ;; Byte-lexicographic string comparison (-1, 0, +1).
-  (def str-cmp ((a str) (b str)) -> i64 (str-cmp-loop a b 0 (len a) (len b)))
+  (def str-cmp ((a str) (b str)) -> i64
+    (let* ((na (len a)) (nb (len b)) (m (if (fx< na nb) na nb)))
+      (if (fx>= m 8)
+        (str-cmp-u64 a b 0 (fx- m 8) m na nb)
+        (str-cmp-tail a b 0 m na nb))))
 
   ;; True iff string s starts with byte prefix pref (100% tail-recursive).
   (def- str-prefix-loop ((s str) (pref str) (i i64) (np i64)) -> bool
@@ -487,12 +500,8 @@
       (t
        (count-ascii-toks s (scan-ascii-tok-end s (fx+ i 1) n) n (fx+ cnt 1)))))
 
-  ;; Count set bits in 32-bit word `w` (SWAR popcount, 0 allocations).
-  (def popcount32 ((w i64)) -> i64
-    (let* ((a (fx- w (fxand (fxshr w 1) 1431655765)))
-           (b (fx+ (fxand a 858993459) (fxand (fxshr a 2) 858993459)))
-           (c (fxand (fx+ b (fxshr b 4)) 252645135)))
-      (fxand (fxshr (fx* c 16843009) 24) 63)))
+  ;; Count set bits in 32-bit word `w` via hardware `i64-popcnt` (0 allocations, 1 CPU instruction).
+  (def popcount32 ((w i64)) -> i64 (i64-popcnt (fxand w 4294967295)))
 
   ;; Count total set bits across 32-bit-per-lane bitset `bs[i..nw)` (100% tail-recursive).
   (def bitset-count ((bs i64-vec) (i i64) (nw i64) (acc i64)) -> i64
@@ -526,15 +535,23 @@
   (def heap-build! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
     (if (fx< i 0) hp (heap-build! (heap-sift-down! hp i hsz o2r) (fx- i 1) hsz o2r)))
 
-  ;; Stream `pords[i..hi)` into max-heap `hp[0..hsz)` keeping the `hsz` smallest `o2r[ord]` values (O(1) reject!).
-  (def heap-scan-top! ((pords i32-vec) (i i64) (hi i64) (hp !i32-vec) (hsz i64) (o2r i32-vec)) -> !i32-vec
+  ;; Inner top-k heap scanner keeping `hp` at param #0 and `top-r` hoisted in a register across all rejected postings.
+  (def- heap-scan-top-go! ((hp !i32-vec) (pords i32-vec) (i i64) (hi i64) (hsz i64) (o2r i32-vec) (top-r i64)) -> !i32-vec
     (if (fx>= i hi)
       hp
-      (let* ((ord (i32-vec-ref pords i))
-             (top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
+      (let ((ord (i32-vec-ref pords i)))
         (if (fx>= (i32-vec-ref o2r ord) top-r)
-          (heap-scan-top! pords (fx+ i 1) hi hp hsz o2r)
-          (heap-scan-top! pords (fx+ i 1) hi (heap-sift-down! (i32-vec-set hp 0 ord) 0 hsz o2r) hsz o2r)))))
+          (heap-scan-top-go! hp pords (fx+ i 1) hi hsz o2r top-r)
+          (let* (((hp1 !i32-vec) (heap-sift-down! (i32-vec-set hp 0 ord) 0 hsz o2r))
+                 (ntop (i32-vec-ref o2r (i32-vec-ref hp1 0))))
+            (heap-scan-top-go! hp1 pords (fx+ i 1) hi hsz o2r ntop))))))
+
+  ;; Stream `pords[i..hi)` into max-heap `hp[0..hsz)` keeping the `hsz` smallest `o2r[ord]` values (O(1) reject!).
+  (def heap-scan-top! ((pords i32-vec) (i i64) (hi i64) (hp !i32-vec) (hsz i64) (o2r i32-vec)) -> !i32-vec
+    (if (or (fx>= i hi) (fx<= hsz 0))
+      hp
+      (let ((top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
+        (heap-scan-top-go! hp pords i hi hsz o2r top-r))))
 
   ;; Heapsort max-heap `hp[0..hsz)` in-place into ascending `o2r[ord]` order (100% tail-recursive).
   (def heap-sort-asc! ((hp !i32-vec) (end i64) (o2r i32-vec)) -> !i32-vec
@@ -613,11 +630,21 @@
   (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
 
-  ;; Push unsigned LEB128 varint (v >= 0) into sb (100% tail-recursive).
+  ;; Push unsigned LEB128 varint (v >= 0) into sb using single-write u16/u32 fast paths for 1..4-byte varints.
   (def push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx< v 128)
-      (strbuf-push-byte! sb v)
-      (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384)
+       (strbuf-push-u16! sb (fxor (fxor (fxand v 127) 128) (fxshl (fxshr v 7) 8))))
+      ((fx< v 2097152)
+       (strbuf-push-byte!
+         (strbuf-push-u16! sb (fxor (fxor (fxand v 127) 128) (fxshl (fxor (fxand (fxshr v 7) 127) 128) 8)))
+         (fxshr v 14)))
+      ((fx< v 268435456)
+       (strbuf-push-u32! sb
+         (fxor (fxor (fxor (fxand v 127) 128) (fxshl (fxor (fxand (fxshr v 7) 127) 128) 8))
+               (fxor (fxshl (fxor (fxand (fxshr v 14) 127) 128) 16) (fxshl (fxshr v 21) 24)))))
+      (t (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7)))))
 
   ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value v.
   (def uvarint-hdr-len ((v i64)) -> i64
