@@ -151,10 +151,8 @@ static UIFontWeight weight(int32_t w) {
 - (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
   (void)pc;
   AMUIKitViewController *vc = self.hostVC;
-  if (vc && vc.alienHost) {
-    (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch, self.resultingDepth, 0);
-    [vc dispatchCommittedEffects];
-  }
+  (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch, self.resultingDepth, 0); /* NULL host: invalid */
+  [vc dispatchCommittedEffects];
 }
 @end
 
@@ -348,7 +346,7 @@ static void destroyNativeHostedView(AMUIKitViewController *vc, AMUIKitNode *n) {
     UIView *hv = n.nativeHostedView;
     n.nativeHostedView = nil;
     n.nativeMounted = NO;
-    if (f && f.destroyBlock) {
+    if (f.destroyBlock) {
       @try { f.destroyBlock(hv); } @catch (NSException *ex) { (void)ex; }
     }
     [hv removeFromSuperview];
@@ -360,7 +358,7 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
     return;
   n.nativeMounted = YES;
   AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];
-  if (!f || !f.createBlock)
+  if (!f.createBlock)
     return; /* Unregistered kind mounts inert empty UIView placeholder. */
   uint64_t capturedMountGen = n.mountGen;
   uint32_t nodeId = n.nodeId;
@@ -368,8 +366,7 @@ static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode 
   AMNativeEventEmitBlock emit = ^(int32_t code, uint32_t arg1, int32_t arg2, NSString *payload) {
     dispatch_block_t fire = ^{
       AMUIKitViewController *strongVC = weakVC;
-      if (!strongVC || !strongVC.alienHost) return;
-      AMUIKitNode *cur = N(strongVC, nodeId);
+      AMUIKitNode *cur = N(strongVC, nodeId); /* nil once the controller is gone */
       if (!cur || cur.mountGen != capturedMountGen) return;
       uint32_t hd = cur->_handlers[AM_EV_NATIVE_EVENT];
       uint32_t ep = am_ios_host_view_epoch(strongVC.alienHost);
@@ -629,13 +626,11 @@ static int ui_destroy(void *c, uint32_t id) {
   [n.view removeFromSuperview];
   if (v.rootNodeView == n.view) v.rootNodeView = nil;
   objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
-  /* Typed Alien-S reuse pool (1 label, 2 image, 3 plain box): a childless, role-free view of the pool's class refills
-   * it (up to 64) once resetPooledView has cleared it; labels also drop their text. */
+  /* Typed Alien-S reuse pool (1 label, 2 image, 3 plain box; ui_create made n.view that exact class): a childless,
+   * role-free view refills it (up to 64) once resetPooledView has cleared it; labels also drop their text. */
   int64_t pool = (am_uikit_s_kind_bits(n.kind) >> 1) & 3;
   NSMutableArray *pl = v->_pools[pool]; /* nil for pool 0 */
-  Class pc = pool == AMP_LABEL ? UILabel.class : pool == AMP_IMAGE ? UIImageView.class : UIView.class;
-  if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0 &&
-      (pool == AMP_BOX ? [n.view isMemberOfClass:pc] : [n.view isKindOfClass:pc])) {
+  if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0) {
     resetPooledView(n.view);
     UILabel *lb = pool == AMP_LABEL ? (UILabel *)n.view : nil;
     lb.attributedText = nil;
@@ -847,11 +842,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_MAX_LINES:
     ((UILabel *)v).numberOfLines = x;
     break;
-  case AM_PROP_TEXT_ALIGN:
-    if (alt)
-      tf.textAlignment = (NSTextAlignment)(r >> 16);
-    else
-      ((UILabel *)v).textAlignment = (NSTextAlignment)(r >> 16);
+  case AM_PROP_TEXT_ALIGN: /* a text field takes the same selector */
+    ((UILabel *)v).textAlignment = (NSTextAlignment)(r >> 16);
     break;
   case AM_PROP_SCROLL_CONTENT_H:
     n->_ls[AML_CONTENT_H] = x;
@@ -915,26 +907,31 @@ static BOOL decodeBundledOffMain(AMUIKitViewController *vc, AMUIKitNode *n, NSSt
   NSString *bp = [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"];
   if (!bp) bp = [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
   if (!bp) return NO;
-  NSString *keyCopy = [key copy];
-  NSString *pathCopy = [bp copy];
+  static NSOperationQueue *q = nil; /* main thread only */
+  if (!q) {
+    q = [NSOperationQueue new];
+    q.name = @"com.alien.touch.photo_decode";
+    q.qualityOfService = NSQualityOfServiceUserInitiated;
+    q.maxConcurrentOperationCount = 4;
+  }
   uint64_t reqGen = n.imageRequestGen;
   __weak AMUIKitViewController *wvc = vc;
   __weak AMUIKitNode *wn = n;
-  [photoDecodeQueue() addOperationWithBlock:^{
+  [q addOperationWithBlock:^{
     AMUIKitNode *bn = wn;
     if (!wvc || !bn || bn.imageRequestGen != reqGen) return;
-    UIImage *ready = [photoAssetCache() objectForKey:keyCopy];
+    UIImage *ready = [photoAssetCache() objectForKey:key];
     if (!ready) {
-      UIImage *raw = [UIImage imageWithContentsOfFile:pathCopy];
+      UIImage *raw = [UIImage imageWithContentsOfFile:bp];
       if (!raw || bn.imageRequestGen != reqGen) return;
       ready = preparedForDisplay(raw);
-      cachePhoto(ready, keyCopy);
+      cachePhoto(ready, key);
     }
     if (bn.imageRequestGen != reqGen) return;
     dispatch_async(dispatch_get_main_queue(), ^{
       AMUIKitNode *sn = imageGenOwner(wvc, wn, reqGen);
       UIImageView *siv = (UIImageView *)sn.view;
-      if (sn && (!placeholder || (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:keyCopy])))
+      if (sn && (!placeholder || (!siv.image && !sn.isIcon && [sn.imagePlaceholder isEqualToString:key])))
         siv.image = ready;
     });
   }];
@@ -1112,15 +1109,13 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
     mountNativeHostedViewIfReady(vc, n);
   } else if (p == AM_PROP_NATIVE_CONFIG && n.kind == AM_VIEW_NATIVE) {
     n.nativeConfig = x;
-    if (n.nativeMounted && n.nativeHostedView && n.nativeKind) {
-      AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];
-      if (f && f.updateBlock) {
-        @try {
-          f.updateBlock(n.nativeHostedView, x);
-        } @catch (NSException *ex) {
-          (void)ex;
-          destroyNativeHostedView(vc, n);
-        }
+    AMUIKitNativeFactory *f = n.nativeHostedView ? vc.nativeViewFactories[n.nativeKind] : nil; /* hosted: mounted */
+    if (f.updateBlock) {
+      @try {
+        f.updateBlock(n.nativeHostedView, x);
+      } @catch (NSException *ex) {
+        (void)ex;
+        destroyNativeHostedView(vc, n);
       }
     }
   }
@@ -1251,17 +1246,17 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   NSString *host = url.host; /* nil for a nil url; a nil allowlist admits no host */
   if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;
   /* Then validate raw absoluteString directly so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4): the
-   * split admits only "https://" with no ?#%@: after it (so no query, fragment, port, user or password), and rawHost
-   * must equal the allowlisted host. O(1) gate before UTF-8: the route is <= 2048 UTF-8 B (>= its UTF-16 units). */
+   * Typed Alien-S route admits only "https://" with no ?#%@:\ after it (so no query, fragment, port, user or password)
+   * and the exact bytes of the allowlisted host, then returns the path offset (0: no path, "/").
+   * O(1) gate before UTF-8: the route is <= 2048 UTF-8 B (>= its UTF-16 units). */
   NSString *raw = url.absoluteString;
   NSData *rd = raw.length <= 8U + 2048U + host.length ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
   const uint8_t *rb = rd.bytes;
-  int64_t sl = am_uikit_s_deep_link(rb, (int64_t)rd.length); /* Typed Alien-S: "https://", no ?#%@:\, first '/' */
+  NSData *hd = [host dataUsingEncoding:NSUTF8StringEncoding];
+  int64_t sl = am_uikit_s_deep_route(rb, (int64_t)rd.length, hd.bytes, (int64_t)hd.length);
   if (sl < 0) return NO;
-  NSString *rawHost = [[NSString alloc] initWithBytes:rb + 8 length:(NSUInteger)sl - 8U encoding:NSUTF8StringEncoding];
-  if (!rawHost || ![rawHost isEqualToString:host]) return NO;
-  const uint8_t *path = sl < (int64_t)rd.length ? rb + sl : (const uint8_t *)"/";
-  size_t pathLen = sl < (int64_t)rd.length ? rd.length - (size_t)sl : 1U;
+  const uint8_t *path = sl ? rb + sl : (const uint8_t *)"/";
+  size_t pathLen = sl ? rd.length - (size_t)sl : 1U;
   if (!am_ios_valid_deep_link_route(path, pathLen)) return NO;
   if (am_ios_host_enqueue_deep_link(_alienHost, path, (uint16_t)pathLen) != AM_OK) return NO;
   (void)am_ios_host_drain_deep_link(_alienHost, 0);
@@ -1295,8 +1290,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       done(AM_ERR_DISPATCH_FAILED, @"invalid clipboard payload");
       return;
     }
-    NSString *txt = [[NSString alloc] initWithBytes:args.text length:args.text_len encoding:NSUTF8StringEncoding];
-    UIPasteboard.generalPasteboard.string = txt ?: @"";
+    UIPasteboard.generalPasteboard.string = S(args.text, (uint16_t)args.text_len);
     done(AM_OK, @"");
   }];
   [self registerNativeEffectService:@"native.open_url"
@@ -1308,8 +1302,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       done(AM_ERR_DISPATCH_FAILED, @"invalid url payload");
       return;
     }
-    NSString *us = [[NSString alloc] initWithBytes:args.url length:args.url_len encoding:NSUTF8StringEncoding];
-    NSURL *u = us ? [NSURL URLWithString:us] : nil;
+    NSURL *u = [NSURL URLWithString:S(args.url, (uint16_t)args.url_len)];
     if (!u) { done(AM_ERR_DISPATCH_FAILED, @"bad url"); return; }
     [UIApplication.sharedApplication openURL:u options:@{} completionHandler:^(BOOL ok) {
       done(ok ? AM_OK : AM_ERR_UNAVAILABLE, @"");
@@ -1331,8 +1324,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       if (t) [items addObject:t];
     }
     if (args.has_url) {
-      NSString *us = [[NSString alloc] initWithBytes:args.url length:args.url_len encoding:NSUTF8StringEncoding];
-      NSURL *u = us ? [NSURL URLWithString:us] : nil;
+      NSURL *u = [NSURL URLWithString:S(args.url, (uint16_t)args.url_len)];
       if (u) [items addObject:u];
     }
     UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items
@@ -1352,7 +1344,6 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   }];
 }
 - (void)dispatchCommittedEffects {
-  if (!_alienHost) return;
   const uint8_t *ef = NULL;
   uint32_t len = 0;
   if (am_ios_host_read_effects(_alienHost, &ef, &len) != AM_OK || len <= AM_AMEF_HDR_SIZE)
@@ -1377,7 +1368,6 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
         if (completed) return;
         completed = YES;
         AMUIKitViewController *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.alienHost) return;
         NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
         uint16_t dlen = (uint16_t)am_uikit_s_utf8_clamp(dd.bytes, (int64_t)dd.length, UINT16_MAX);
         (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
@@ -1401,22 +1391,18 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 }
 #ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)d {
-  return _alienHost && d.length
-             ? am_ios_host_load_bytecode(_alienHost, d.bytes, d.length)
-             : AM_ERR_INVALID;
+  return am_ios_host_load_bytecode(_alienHost, d.bytes, d.length); /* NULL host or empty module: invalid */
 }
 #endif
 - (int)registerAotModule:(const AmAotVTable *)vtable {
-  return _alienHost && vtable
-             ? am_ios_host_register_aot(_alienHost, vtable)
-             : AM_ERR_INVALID;
+  return am_ios_host_register_aot(_alienHost, vtable);
 }
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 /* Hot reload tail: success clears the error HUD and dispatches committed effects. */
-- (int)reloaded:(int)rc {
+static int reloadTail(AMUIKitViewController *vc, int rc) {
   if (rc == AM_OK) {
-    [self clearDevErrorHud];
-    [self dispatchCommittedEffects];
+    [vc clearDevErrorHud];
+    [vc dispatchCommittedEffects];
   }
   return rc;
 }
@@ -1426,16 +1412,15 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   [CATransaction setDisableActions:YES];
   int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
   [CATransaction commit];
-  return [self reloaded:rc];
+  return reloadTail(self, rc);
 }
 - (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
-  AmLiveReloadReport rep;
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, &rep);
+  int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, NULL);
   [CATransaction commit];
-  return [self reloaded:rc];
+  return reloadTail(self, rc);
 }
 - (int)hotReloadDeltaAmdp:(NSData *)amdp
                  baseAmbc:(NSData *)baseAmbc
@@ -1480,18 +1465,18 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   _devErrorHudLabel = nil;
 }
 - (int)startGestureTape {
-  return _alienHost ? am_ios_host_tape_start(_alienHost) : AM_ERR_INVALID;
+  return am_ios_host_tape_start(_alienHost);
 }
 - (void)stopGestureTape {
-  if (_alienHost) (void)am_ios_host_tape_stop(_alienHost);
+  (void)am_ios_host_tape_stop(_alienHost);
 }
 - (uint32_t)gestureTapeCount {
-  return _alienHost ? am_ios_host_tape_count(_alienHost) : 0U;
+  return am_ios_host_tape_count(_alienHost);
 }
 - (int)hotReloadReplayTapeWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   AmTapeReplayReport rep;
-  int rc = [self reloaded:am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep)];
+  int rc = reloadTail(self, am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep));
   if (rc != AM_OK && rep.failed_turn_idx >= 0) /* rolled back: keep the last good UI, name the turn */
     [self showDevErrorHud:[NSString stringWithFormat:@"gesture replay trapped at turn %d (rc=%d)",
                                                      (int)rep.failed_turn_idx, rc]];
@@ -1501,8 +1486,7 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (void)keyboardWillChangeFrame:(NSNotification *)note {
   NSValue *v = note.userInfo[UIKeyboardFrameEndUserInfoKey];
   if (!v || !self.viewIfLoaded.window) return;
-  CGRect endScreen = v.CGRectValue;
-  CGRect endLocal = [self.view convertRect:endScreen fromView:nil];
+  CGRect endLocal = [self.view convertRect:v.CGRectValue fromView:nil];
   _keyboardBottomPt = am_uikit_s_kb_inset(self.view.bounds.size.width, self.view.bounds.size.height,
                                           endLocal.origin.y, endLocal.size.width, endLocal.size.height);
   (void)[self sendViewportRequestReset:NO];
@@ -1534,9 +1518,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     if (rc == AM_OK) (void)am_ios_host_drain_deep_link(_alienHost, 0);
     return rc;
   }
-  if (reset)
-    return am_ios_host_send_viewport_reset(_alienHost, q[0], q[1], q[2], q[3], _displayScaleQ4);
-  return am_ios_host_send_viewport(_alienHost, q[0], q[1], q[2], q[3], _displayScaleQ4);
+  return (reset ? am_ios_host_send_viewport_reset : am_ios_host_send_viewport)(_alienHost, q[0], q[1], q[2], q[3],
+                                                                               _displayScaleQ4);
 }
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
@@ -1757,8 +1740,7 @@ static void pressFeedback(UIView *v, AMUIKitNode *n, int64_t phase, BOOL popOk) 
   [self stopAnimDisplayLink];
   [NSNotificationCenter.defaultCenter removeObserver:self];
   [_imageSession invalidateAndCancel];
-  if (_alienHost)
-    am_ios_host_destroy(_alienHost);
+  am_ios_host_destroy(_alienHost); /* NULL: no-op */
   node_map_dispose(&_nodes);
 }
 @end

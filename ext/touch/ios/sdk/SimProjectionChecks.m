@@ -1,7 +1,7 @@
 /* Apple SDK regressions. Exercise the same native projection callbacks used
  * by Pass 2, without manufacturing wire patches or relying on swipe timing. */
 #include "../AMUIKitHost.h"
-#include "../am_ios_index.h"
+#include "../am_ios_leaf_s.h"
 #import <UIKit/UIKit.h>
 
 #define CHECK(condition) do { \
@@ -60,11 +60,10 @@ static BOOL checkList(AMUIKitViewController *vc, AMUIKitOps ops) {
 static BOOL checkNodeRegistry(AMUIKitViewController *vc, AMUIKitOps ops) {
   void *ctx = (__bridge void *)vc;
   // Collide at the last bucket of the initial table to force wraparound.
-  uint32_t ids[9];
-  for (uint32_t key = UINT32_MAX, n = 0; n < 9; --key) {
-    if ((ios_index_hash(key) & 15U) == 15U)
+  uint32_t ids[9], empty[64] = {0}; /* an empty 16-bucket index probes at the home bucket */
+  for (uint32_t key = UINT32_MAX, n = 0; n < 9; --key)
+    if (am_uikit_s_node_index(empty, 16, key, 0) == 15)
       ids[n++] = key;
-  }
   CHECK(ops.create_view(ctx, 0, AM_VIEW_BOX) == AM_ERR_INVALID);
   for (uint32_t i = 0; i < 8; ++i)
     CHECK(ops.create_view(ctx, ids[i], AM_VIEW_BOX) == AM_OK);
