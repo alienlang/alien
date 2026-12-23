@@ -348,23 +348,14 @@ static void stopNativeScroll(UIScrollView *s) {
 }
 
 static CGPoint physicalOffset(AMUIKitNode *n, UIScrollView *s, int64_t y) {
-  return CGPointMake(0, am_uikit_s_scroll_offset(y, n.logicalBase, n.scrollParked,
+  return CGPointMake(0, am_uikit_s_scroll_offset(y, n->_ls[AML_BASE], n->_ls[AML_PARKED],
                                                  s.contentSize.height, s.bounds.size.height));
-}
-
-static BOOL windowCoversNativeOffset(UIScrollView *s, const AmIosListWindow *w,
-                                     int64_t surface, int32_t viewport) {
-  int64_t y = am_clamp_i64(w->logical_base_y_q4 + q4(s.contentOffset.y),
-      0, MAX(INT64_C(0), w->content_h_q4 - viewport));
-  int64_t span = (int64_t)(w->end_idx - w->first_idx) * w->item_h_q4;
-  return am_lazy_is_viewport_covered(y, w->content_h_q4, viewport,
-      w->logical_base_y_q4, surface, w->window_origin_y_q4, span);
 }
 
 static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || n.kind != AM_VIEW_LAZY_LIST)
+  if (!n || !w || n.kind != AM_VIEW_LAZY_LIST)
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
   int32_t viewport = q4(s.bounds.size.height);
@@ -373,27 +364,22 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
   CGSize size = CGSizeMake(s.bounds.size.width,
       pt((int32_t)MIN(surface, w->content_h_q4)));
-  BOOL reanchor = n.scrollParked != parked ||
-      n.logicalBase != w->logical_base_y_q4 || n.windowJumpSeq != w->jump_seq ||
-      !CGSizeEqualToSize(s.contentSize, size) ||
-      (parked ? !CGPointEqualToPoint(s.contentOffset, CGPointZero)
-              : !windowCoversNativeOffset(s, w, surface, viewport));
-  n.scrollParked = parked;
-  n.logicalBase = w->logical_base_y_q4;
-  n.contentHeight = w->content_h_q4;
-  n.listId = w->list_id;
-  n.bindIncarnation = w->bind_incarnation;
-  n.scrollGen = w->scroll_gen;
-  n.jumpSeq = w->jump_seq;
-  n.windowJumpSeq = w->jump_seq;
-  n.committedScrollY = w->restore_scroll_y_q4;
-  if (reanchor) {
+  /* Typed Alien-S list state: the clamped native y of w feeds the coverage check, then op 2 decides the re-anchor
+   * (parked / base / jump changed, size differs, parked ? offset != 0 : !covered) and records w in n->_ls. */
+  const int64_t *wq = (const int64_t *)(const void *)w;
+  int64_t y = am_uikit_s_list_state(n->_ls, 3, wq, q4(s.contentOffset.y), viewport, 0);
+  int64_t span = (int64_t)(w->end_idx - w->first_idx) * w->item_h_q4;
+  BOOL covered = am_lazy_is_viewport_covered(y, w->content_h_q4, viewport, w->logical_base_y_q4, surface,
+                                             w->window_origin_y_q4, span);
+  int64_t fl = (parked ? 1 : 0) | (!CGSizeEqualToSize(s.contentSize, size) ? 2 : 0) |
+               (!CGPointEqualToPoint(s.contentOffset, CGPointZero) ? 4 : 0) | (covered ? 8 : 0);
+  if (am_uikit_s_list_state(n->_ls, 2, wq, fl, 0, 0) > 0) {
     BOOL wasSuppressed = vc.suppressCallbacks;
     vc.suppressCallbacks = YES;
     stopNativeScroll(s);
     if (!CGSizeEqualToSize(s.contentSize, size))
       s.contentSize = size;
-    [s setContentOffset:physicalOffset(n, s, n.committedScrollY) animated:NO];
+    [s setContentOffset:physicalOffset(n, s, n->_ls[AML_COMMITTED]) animated:NO];
     vc.suppressCallbacks = wasSuppressed;
   }
   if (parked)
@@ -415,11 +401,8 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   UIScrollView *s = (UIScrollView *)n.view;
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
-  n.committedScrollY = y;
-  n.jumpSeq = seq;
-  n.bindIncarnation = incarnation;
-  if (n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0)
-    n.scrollParked = YES;
+  BOOL park = n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0;
+  (void)am_uikit_s_list_state(n->_ls, 4, NULL, y, seq | ((int64_t)park << 32), (int64_t)incarnation);
   stopNativeScroll(s);
   [s setContentOffset:physicalOffset(n, s, y) animated:NO];
   vc.suppressCallbacks = wasSuppressed;
