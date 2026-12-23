@@ -18,10 +18,10 @@
 ;;;   --file-arg tests/data/sqlite/fixture.db --file-arg tests/data/sqlite/wal.db --file-arg tests/data/sqlite/wal.db-wal
 ;;;   --file-arg tests/data/sqlite/utf16be.db --file-arg tests/data/sqlite/regress.db
 (import result :as res)
-(import sqlite :as sq)
-(import sqlite_record :as sv)
-(import sqlite_hdr :as h)
-(import sqlite_schema :as sc)
+(import store.sqlite :as sq)
+(import store.sqlite_record :as sv)
+(import store.sqlite_hdr :as h)
+(import store.sqlite_schema :as sc)
 (import sh :as sh)
 (import data_test_helpers :as th)
 
