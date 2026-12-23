@@ -38,7 +38,7 @@
         "android-api" "a64-lse" "a64-dotprod" "gc-size" "gc-max-heap" "fp-contract" "otel" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
-        "wasm-strip" "wasm-import-memory" "wasm-minimal-abi" "wasm-embedded" "wasm-min-pages" "wasm-max-pages" "wasm-stack-size"))
+        "wasm-strip" "wasm-import-memory" "wasm-minimal-abi" "wasm-reloc" "wasm-embedded" "wasm-min-pages" "wasm-max-pages" "wasm-stack-size"))
 
 ;; Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
 (def- xac-mc-driver-opt-keys () -> xac-StrList
@@ -702,13 +702,13 @@
          (link-static (get opts "link-staticlib"))
          (hdr (get opts "emit-header"))
          (primary (or out-obj link-exe link-shared link-static))
-         (e1 (xac-validate-out-path opts "--out-obj" out-obj compiler))
-         (e2 (if e1 e1 (xac-validate-out-path opts "--link-exe" link-exe compiler)))
-         (e3 (if e2 e2 (xac-validate-out-path opts "--link-shared" link-shared compiler)))
-         (e4 (if e3 e3 (xac-validate-out-path opts "--link-staticlib" link-static compiler)))
          (mm (get opts "emit-modulemap"))
-         (e5 (if e4 e4 (xac-validate-out-path opts "--emit-header" hdr compiler)))
-         (e6 (if e5 e5 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
+         (e6 (or (xac-validate-out-path opts "--out-obj" out-obj compiler)
+                 (xac-validate-out-path opts "--link-exe" link-exe compiler)
+                 (xac-validate-out-path opts "--link-shared" link-shared compiler)
+                 (xac-validate-out-path opts "--link-staticlib" link-static compiler)
+                 (xac-validate-out-path opts "--emit-header" hdr compiler)
+                 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
       ((not (null e6)) e6)
       ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (not (null out-obj)))))
@@ -719,6 +719,12 @@
        "--wasm-minimal-abi requires --lib on a wasm32 target")
       ((and (get opts "wasm-minimal-abi") (null (get opts "wasm-no-eh")) (null (get opts "wasm-embedded")))
        "--wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)")
+      ((and (get opts "wasm-reloc")
+            (or (null (get opts "lib")) (null (get opts "wasm-embedded"))
+                (not (equal (get opts "target") "wasm32-unknown-unknown"))))
+       "--wasm-reloc requires --lib --wasm-embedded on --target wasm32-unknown-unknown")
+      ((and (get opts "wasm-reloc") (or (get opts "wasm-import-memory") (get opts "wasm-minimal-abi") (get opts "debug-info")))
+       "--wasm-reloc cannot be combined with --wasm-import-memory, --wasm-minimal-abi, or -g")
       ((not (null (xac-soname-err opts))) (xac-soname-err opts))
       ((and (not (null hdr)) (not (null primary)) (xac-fs-paths-alias-p hdr primary))
        "--emit-header path aliases the primary build output")
@@ -1347,46 +1353,34 @@
 
 ;; Zero-AST fast import/module header scanner returning `#('ok inlines imps single-p)`, `#('err msg ...)`, or `#('fallback ...)`.
 (def xac-fast-scan-imports ((txt str)) -> vec
-  (let* ((n (len txt))
-         (start (xac-skip-shebang txt n)))
-    (xac-fs-top txt start n (map) (map) nil 0 nil)))
+  (let ((n (len txt))) (xac-fs-top txt (xac-skip-shebang txt n) n (map) (map) nil 0 nil)))
 
 ;; Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).
 (def xac-is-delim ((cc i64)) -> bool
-  (or (xac-is-ws cc)
-      (fx= cc 40) (fx= cc 41) (fx= cc 59) (fx= cc 34) (fx= cc 39)
-      (fx= cc 44) (fx= cc 96)))
+  (or (xac-is-ws cc) (fx= cc 40) (fx= cc 41) (fx= cc 59) (fx= cc 34) (fx= cc 39) (fx= cc 44) (fx= cc 96)))
 
 ;; Skip an Alien ';' line comment up to the next LF byte or end of buffer.
 (def xac-skip-comment ((s str) (idx i64) (n i64)) -> i64
-  (let ((nl (bytes-find-byte s idx 10)))
-    (if (fx< nl 0) n nl)))
+  (let ((nl (bytes-find-byte s idx 10))) (if (fx< nl 0) n nl)))
 
 ;; Skip an Alien double-quoted string literal, honoring backslash escapes.
 (def xac-skip-str-bytes ((s str) (idx i64) (n i64)) -> i64
-  (if (fx>= idx n)
-    n
+  (if (fx>= idx n) n
     (let ((cc (at s idx)))
-      (cond
-        ((fx= cc 34) (fx+ idx 1))
-        ((and (fx= cc 92) (fx< (fx+ idx 1) n))
-         (xac-skip-str-bytes s (fx+ idx 2) n))
-        (t (xac-skip-str-bytes s (fx+ idx 1) n))))))
+      (cond ((fx= cc 34) (fx+ idx 1)) ((and (fx= cc 92) (fx< (fx+ idx 1) n)) (xac-skip-str-bytes s (fx+ idx 2) n)) (t (xac-skip-str-bytes s (fx+ idx 1) n))))))
 
-;; Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
-;; --wasm-min-pages after it still overrides its page floor.
+;; Forward `(flag . opt-key)` pairs onto reversed compiler argv `rev` when set in `opts`.
+(def- xac-push-opt-flags ((opts xac-Opts) (ps any) (kv-p bool) (rev xac-StrList)) -> xac-StrList
+  (if (null ps) rev
+    (let* ((p (car ps)) (v (get opts (cdr p))))
+      (xac-push-opt-flags opts (cdr ps) kv-p (if kv-p (xac-push-opt-kv rev (car p) v) (xac-push-opt-flag rev (car p) v))))))
+
+;; Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit --wasm-min-pages overrides its page floor.
 (def xac-push-wasm-flags ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
-  (let* ((r0 (xac-push-opt-flag rev "--wasm-embedded" (get opts "wasm-embedded")))
-         (r1 (xac-push-opt-flag r0 "--wasm-no-eh" (get opts "wasm-no-eh")))
-         (r2 (xac-push-opt-flag r1 "--wasm-no-simd" (get opts "wasm-no-simd")))
-         (r3 (xac-push-opt-flag r2 "--wasm-no-tail-call" (get opts "wasm-no-tail-call")))
-         (r4 (xac-push-opt-flag r3 "--wasm-compact" (get opts "wasm-compact")))
-         (r5 (xac-push-opt-flag r4 "--wasm-strip" (get opts "wasm-strip")))
-         (r6 (xac-push-opt-flag r5 "--wasm-import-memory" (get opts "wasm-import-memory")))
-         (r6b (xac-push-opt-flag r6 "--wasm-minimal-abi" (get opts "wasm-minimal-abi")))
-         (r7 (xac-push-opt-kv r6b "--wasm-min-pages" (get opts "wasm-min-pages")))
-         (r8 (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))
-    (xac-push-opt-kv r8 "--wasm-stack-size" (get opts "wasm-stack-size"))))
+  (xac-push-opt-flags opts '(("--wasm-min-pages" . "wasm-min-pages") ("--wasm-max-pages" . "wasm-max-pages") ("--wasm-stack-size" . "wasm-stack-size")) t
+    (xac-push-opt-flags opts '(("--wasm-embedded" . "wasm-embedded") ("--wasm-no-eh" . "wasm-no-eh") ("--wasm-no-simd" . "wasm-no-simd")
+      ("--wasm-no-tail-call" . "wasm-no-tail-call") ("--wasm-compact" . "wasm-compact") ("--wasm-strip" . "wasm-strip")
+      ("--wasm-import-memory" . "wasm-import-memory") ("--wasm-minimal-abi" . "wasm-minimal-abi") ("--wasm-reloc" . "wasm-reloc")) nil rev)))
 
 ;; Format 16 CSPRNG bytes into a canonical 36-byte lowercase RFC 4122 v4 UUID string `8-4-4-4-12` using `strbuf`.
 (def- xac-uuid-hex-loop ((raw str) (i i64) (sb !strbuf)) -> str

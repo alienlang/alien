@@ -2336,3 +2336,265 @@
          (md (if (car pr) (cdr pr) (error (cat "air parse: " (str (cdr pr))))))
          (cr (xa-be-a64-compile-mod-opts md (map) (xa-cmod-new) nil t)))
     (if (xa-air-err-p cr) (error (str (cdr cr))) (car (cdr cr)))))
+
+;;; ============================================================================
+;;; AAPCS64 Freestanding C-Struct-by-Value Export Trampoline (HFA / <=16B / sret)
+;;; ============================================================================
+
+;; Emit AArch64 zero-initialization of `n` bytes starting at `[breg + off]` (uses `x9 = 0`, scratch `x17`).
+(def- xa-fsc-a64-zero-mem (breg off n acc)
+  (cond
+    ((fx<= n 0) acc)
+    ((fx>= n 8) (xa-fsc-a64-zero-mem breg (fx+ off 8) (fx- n 8) (xa-be-a64-emit-store-off-onto 'x 9 breg off 17 acc)))
+    ((fx>= n 4) (xa-fsc-a64-zero-mem breg (fx+ off 4) (fx- n 4) (xa-be-a64-emit-store-off-onto 'w 9 breg off 17 acc)))
+    ((fx>= n 2) (xa-fsc-a64-zero-mem breg (fx+ off 2) (fx- n 2) (xa-be-a64-emit-store-off-onto 'h 9 breg off 17 acc)))
+    (t (xa-fsc-a64-zero-mem breg (fx+ off 1) (fx- n 1) (xa-be-a64-emit-store-off-onto 'b 9 breg off 17 acc)))))
+
+;; Spill incoming AAPCS64 `x0..x7` to `[sp + gsave]` and `d0..d7` to `[sp + fsave]`.
+(def- xa-fsc-a64-cs-spill-in (gsave fsave i acc)
+  (if (fx>= i 8)
+    acc
+    (->> acc
+      (xa-be-a64-emit-store-off-onto 'x i 31 (fx+ gsave (fx* i 8)) 17)
+      (xa-be-a64-emit-store-off-onto 'd i 31 (fx+ fsave (fx* i 8)) 17)
+      (xa-fsc-a64-cs-spill-in gsave fsave (fx+ i 1)))))
+
+;; Materialize `k` HFA fields (`f64` or `f32`) from `[sp + fsave + (fi0+j)*8]` into `[sp + boff + j*step]`.
+(def- xa-fsc-a64-cs-mat-hfa (base k fi0 boff j fsave acc)
+  (if (fx>= j k)
+    acc
+    (let* ((lty (if (eq base 'f32) 's 'd))
+           (step (if (eq base 'f32) 4 8)))
+      (->> acc
+        (xa-be-a64-emit-load-off-onto lty
+          16
+          31
+          (fx+ fsave (fx* (fx+ fi0 j) 8))
+          17)
+        (xa-be-a64-emit-store-off-onto lty 16 31 (fx+ boff (fx* j step)) 17)
+        (xa-fsc-a64-cs-mat-hfa base k fi0 boff (fx+ j 1) fsave)))))
+
+;; Materialize `neb` GPR eightbytes from `[sp + gsave + (gi0+j)*8]` into `[sp + boff + j*8]`.
+(def- xa-fsc-a64-cs-mat-gprs (neb gi0 boff j gsave acc)
+  (if (fx>= j neb)
+    acc
+    (->> acc
+      (xa-be-a64-emit-load-off-onto 'x 9 31 (fx+ gsave (fx* (fx+ gi0 j) 8)) 17)
+      (xa-be-a64-emit-store-off-onto 'x 9 31 (fx+ boff (fx* j 8)) 17)
+      (xa-fsc-a64-cs-mat-gprs neb gi0 boff (fx+ j 1) gsave))))
+
+;; Materialize all register-passed AAPCS64 `c-struct` param buffers (`cs-hfa` / `cs-gprs`).
+(def- xa-fsc-a64-cs-mat-all (pcls pboffs gsave fsave acc)
+  (if (null pcls) acc
+    (let ((c (car pcls)) (bo (car pboffs)))
+      (xa-fsc-a64-cs-mat-all (cdr pcls) (cdr pboffs) gsave fsave
+        (cond
+          ((eq (car c) 'cs-hfa) (xa-fsc-a64-cs-mat-hfa (nth 1 c) (nth 2 c) (nth 3 c) bo 0 fsave acc))
+          ((eq (car c) 'cs-gprs) (xa-fsc-a64-cs-mat-gprs (nth 3 c) (nth 2 c) bo 0 gsave acc))
+          (t acc))))))
+
+;; Place marshaled Alien arg (`x9` or `d16`) into destination register `dst` or stack slot `[sp + doff]`.
+(def- xa-fsc-a64-cs-put-arg (is-fp stk-p dst doff acc)
+  (cond
+    ((and is-fp stk-p) (xa-be-a64-emit-store-off-onto 'd 16 31 doff 17 acc))
+    (is-fp (xa-cl3 'fmov-dd dst 16 acc))
+    (stk-p (xa-be-a64-emit-store-off-onto 'x 9 31 doff 17 acc))
+    (t (xa-cl3 'mov-rr dst 9 acc))))
+
+;; Marshal all Alien args (prepended internal sret if struct return, plus C params) into AAPCS64 regs / `[sp+0..]`.
+(def- xa-fsc-a64-cs-marshal (eps fps pcls pboffs norm-ps raw-ps gi fi k ci gsave fsave big-base rcls out-off cs l-ovf acc)
+  (if (null eps) acc
+    (let* ((fty (xa-be-x64-param-fty (car eps)))
+           (is-sret (and (fx= gi 0) (fx= fi 0) (not (eq rcls 'scalar)) (equal (car (car eps)) " ?sret")))
+           (c (if is-sret nil (car pcls))) (bo (if is-sret -1 (car pboffs)))
+           (aty (if (pairp fps) (str (xa-air-v-param-type (car fps))) "val"))
+           (np (if (pairp norm-ps) (car norm-ps) 0)) (rp (if (pairp raw-ps) (car raw-ps) nil))
+           (is-fp (or (equal fty "f64") (equal fty "f32")))
+           (stk-p (if is-fp (fx>= fi 8) (fx>= gi 8)))
+           (dst (if is-fp fi gi)) (doff (fx* k 8))
+           (is-c64 (or (equal fty "c-ptr") (equal fty "u64")))
+           (box-c64 (and is-c64 (equal aty "val")))
+           (box-s64 (and (or (equal fty "i64") (equal fty "int")) (equal aty "val") (not (xa-lrt-alien-fixnum-param-p np rp))))
+           (sfx (cat cs (cat "_" (str ci))))
+           (ld-ty (cond ((equal fty "f64") 'd) ((equal fty "f32") 's) ((equal fty "i32") 'sw)
+                        ((equal fty "u32") 'w) ((equal fty "bool") 'b) (t 'x)))
+           (a0 (cond
+                 (is-sret (if (eq (car rcls) 'sret) (xa-cl3 'mov-rr 9 19 acc) (xa-be-a64-emit-add-off-onto 9 31 out-off 17 acc)))
+                 ((or (eq (car c) 'cs-hfa) (eq (car c) 'cs-gprs)) (xa-be-a64-emit-add-off-onto 9 31 bo 17 acc))
+                 ((eq (car c) 'cs-ind-reg) (xa-be-a64-emit-load-off-onto 'x 9 31 (fx+ gsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'cs-ind-stk) (xa-be-a64-emit-load-off-onto 'x 9 29 (fx+ 32 (nth 1 c)) 17 acc))
+                 ((eq (car c) 'cs-stk) (xa-be-a64-emit-add-off-onto 9 29 (fx+ 32 (nth 2 c)) 17 acc))
+                 ((eq (car c) 'gpr) (xa-be-a64-emit-load-off-onto 'x 9 31 (fx+ gsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'fp) (xa-be-a64-emit-load-off-onto (if (equal fty "f32") 's 'd) 16 31 (fx+ fsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'stk) (xa-be-a64-emit-load-off-onto ld-ty (if is-fp 16 9) 29 (fx+ 32 (nth 1 c)) 17 acc))
+                 (t acc)))
+           (a1 (cond
+                 ((equal fty "f32") (xa-fsc-a64-cs-put-arg t stk-p dst doff (cons '(fcvt-ds 16 16) a0)))
+                 ((equal fty "f64") (xa-fsc-a64-cs-put-arg t stk-p dst doff a0))
+                 ((equal aty "i64") (xa-fsc-a64-cs-put-arg nil stk-p dst doff a0))
+                 ((equal fty "i32") (xa-fsc-a64-cs-put-arg nil stk-p dst doff (->> a0 (xa-cl5 'sbfm 9 9 0 31) (xa-cl5 'ubfm 9 9 61 60))))
+                 ((equal fty "u32") (xa-fsc-a64-cs-put-arg nil stk-p dst doff (->> a0 (xa-cl5 'ubfm 9 9 0 31) (xa-cl5 'ubfm 9 9 61 60))))
+                 ((equal fty "bool")
+                  (xa-fsc-a64-cs-put-arg nil stk-p dst doff
+                    (->> a0 (xa-cl5 'ubfm 9 9 0 7) (xa-rev-prepend '((adr-ldr-x 16 "rt_val_t") (movz 17 7 0) (cmp-i 9 0) (csel 9 16 17 "ne"))))))
+                 (box-c64
+                  (xa-fsc-a64-cs-put-arg nil stk-p dst doff
+                    (xa-fsc-a64-box-gpr-pub 9 9 (fx+ big-base (fx* ci 32)) (cat ".Lfsc_a64_csb_" sfx) (cat ".Lfsc_a64_csd_" sfx) a0)))
+                 (box-s64
+                  (xa-fsc-a64-cs-put-arg nil stk-p dst doff
+                    (xa-fsc-a64-box-s64-pub 9 9 (fx+ big-base (fx* ci 32))
+                      (cat ".Lfsc_a64_css_" sfx) (cat ".Lfsc_a64_csp_" sfx) (cat ".Lfsc_a64_cst_" sfx) (cat ".Lfsc_a64_cse_" sfx) a0)))
+                 ((or (equal fty "i64") (equal fty "int"))
+                  (xa-fsc-a64-cs-put-arg nil stk-p dst doff
+                    (->> a0 (xa-rev-prepend '((sbfm 10 9 0 60) (cmp-r 9 10))) (xa-cl3 'bcond "ne" l-ovf) (cons '(ubfm 9 9 61 60)))))
+                 (t (xa-fsc-a64-cs-put-arg nil stk-p dst doff a0)))))
+      (xa-fsc-a64-cs-marshal (cdr eps) (if (pairp fps) (cdr fps) nil)
+        (if is-sret pcls (cdr pcls)) (if is-sret pboffs (cdr pboffs))
+        (if (pairp norm-ps) (cdr norm-ps) nil) (if (pairp raw-ps) (cdr raw-ps) nil)
+        (if is-fp gi (fx+ gi 1)) (if is-fp (fx+ fi 1) fi) (if stk-p (fx+ k 1) k)
+        (if (or box-c64 box-s64) (fx+ ci 1) ci) gsave fsave big-base rcls out-off cs l-ovf a1))))
+
+;; Return `(cons base count)` if `c-struct` `ty` is an AAPCS64 HFA (`1..4` homogeneous `f32`/`f64` fields), else nil.
+(def- xa-ffi-a64-hfa-loop (fs base n)
+  (cond
+    ((null fs) (if (and (fx>= n 1) (fx<= n 4)) (cons base n) nil))
+    ((fx>= n 4) nil)
+    (t (let ((fty (nth 1 (car fs))))
+         (cond
+           ((and (null base) (equal fty "f64")) (xa-ffi-a64-hfa-loop (cdr fs) 'f64 1))
+           ((and (null base) (equal fty "f32")) (xa-ffi-a64-hfa-loop (cdr fs) 'f32 1))
+           ((and (eq base 'f64) (equal fty "f64")) (xa-ffi-a64-hfa-loop (cdr fs) 'f64 (fx+ n 1)))
+           ((and (eq base 'f32) (equal fty "f32")) (xa-ffi-a64-hfa-loop (cdr fs) 'f32 (fx+ n 1)))
+           (t nil))))))
+
+;; Classify all parameters `ps` under AAPCS64 (Linux/Android/Apple Darwin/iOS) with exact HFA, <=16B GPR, and >16B indirect rules.
+(def- xa-ffi-a64-cls-ps (ps gi fi soff apple-p acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((ty (cdr (car ps))))
+      (cond
+        ((xa-ffi-c-struct-ty-p ty)
+         (let ((sz (nth 3 ty))
+               (al (nth 4 ty))
+               (hfa (xa-ffi-a64-hfa-loop (nth 2 ty) nil 0)))
+           (cond
+             ((not (null hfa))
+              (let ((k (cdr hfa))
+                    (b (car hfa)))
+                (if (fx<= (fx+ fi k) 8)
+                  (xa-ffi-a64-cls-ps (cdr ps) gi (fx+ fi k) soff apple-p (cons (list 'cs-hfa b k fi sz) acc))
+                  (let* ((sal
+                           (if (and apple-p (eq b 'f32))
+                             4
+                             8))
+                         (o (xa-ffi-cs-align-pub soff sal))
+                         (adv (if apple-p sz (xa-ffi-cs-align-pub sz 8))))
+                    (xa-ffi-a64-cls-ps (cdr ps) gi 8 (fx+ o adv) apple-p (cons (list 'cs-stk sz o) acc))))))
+             ((fx<= sz 16)
+              (let ((neb (if (fx<= sz 8) 1 2)))
+                (if (fx<= (fx+ gi neb) 8)
+                  (xa-ffi-a64-cls-ps (cdr ps) (fx+ gi neb) fi soff apple-p (cons (list 'cs-gprs sz gi neb) acc))
+                  (let ((o (xa-ffi-cs-align-pub soff 8))
+                        (adv (xa-ffi-cs-align-pub sz 8)))
+                    (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o adv) apple-p (cons (list 'cs-stk sz o) acc))))))
+             (t
+              (if (fx< gi 8)
+                (xa-ffi-a64-cls-ps (cdr ps) (fx+ gi 1) fi soff apple-p (cons (list 'cs-ind-reg gi) acc))
+                (let ((o (xa-ffi-cs-align-pub soff 8)))
+                  (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o 8) apple-p (cons (list 'cs-ind-stk o) acc))))))))
+        ((or (equal ty "f64") (equal ty "f32"))
+         (if (fx< fi 8)
+           (xa-ffi-a64-cls-ps (cdr ps) gi (fx+ fi 1) soff apple-p (cons (list 'fp fi) acc))
+           (let* ((sz (if (equal ty "f32") 4 8)) (sal (if apple-p sz 8)) (o (xa-ffi-cs-align-pub soff sal)))
+             (xa-ffi-a64-cls-ps (cdr ps) gi 8 (fx+ o sal) apple-p (cons (list 'stk o) acc)))))
+        (t
+         (if (fx< gi 8)
+           (xa-ffi-a64-cls-ps (cdr ps) (fx+ gi 1) fi soff apple-p (cons (list 'gpr gi) acc))
+           (let* ((sz (cond ((equal ty "bool") 1) ((or (equal ty "i32") (equal ty "u32")) 4) (t 8)))
+                  (sal (if apple-p sz 8)) (o (xa-ffi-cs-align-pub soff sal)))
+             (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o sal) apple-p (cons (list 'stk o) acc)))))))))
+
+;; Classify AAPCS64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
+(def xa-ffi-classify-a64-cstruct (ps rty td)
+  (let* ((apple-p (and (pairp td) (xa-tgt-apple-p td)))
+         (rcls (if (not (xa-ffi-c-struct-ty-p rty)) 'scalar
+                 (let ((hfa (xa-ffi-a64-hfa-loop (nth 2 rty) nil 0)) (sz (nth 3 rty)))
+                   (cond
+                     ((not (null hfa)) (list 'hfa (car hfa) (cdr hfa) sz))
+                     ((fx<= sz 16) (list 'gprs (if (fx<= sz 8) 1 2) sz))
+                     (t (list 'sret sz)))))))
+    (cons rcls (xa-ffi-a64-cls-ps ps 0 0 0 apple-p nil))))
+
+;; Load AAPCS64 HFA return registers `s0..s_{k-1}` or `d0..d_{k-1}` from `[sp + out-off]`.
+(def- xa-fsc-a64-cs-ret-hfa (base k out-off j acc)
+  (if (fx>= j k) acc
+    (let ((lty (if (eq base 'f32) 's 'd)) (step (if (eq base 'f32) 4 8)))
+      (xa-fsc-a64-cs-ret-hfa base k out-off (fx+ j 1)
+        (xa-be-a64-emit-load-off-onto lty j 31 (fx+ out-off (fx* j step)) 17 acc)))))
+
+;; Load AAPCS64 `<= 16B` GPR composite return registers `x0` (and `x1`) from `[sp + out-off]`.
+(def- xa-fsc-a64-cs-ret-gprs (neb out-off j acc)
+  (if (fx>= j neb) acc
+    (xa-fsc-a64-cs-ret-gprs neb out-off (fx+ j 1)
+      (xa-be-a64-emit-load-off-onto 'x j 31 (fx+ out-off (fx* j 8)) 17 acc))))
+
+;; Stamp `"fs-h2l"` onto every function in `fns` so parallel `-O2` H-to-L lowers freestanding FP/bit ops cleanly.
+(def xa-fsc-stamp-h2l-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (at (xa-air-fn-attrs fn)))
+      (xa-fsc-stamp-h2l-fns (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                (if (xa-air-v-has-attr-p at "fs-h2l") at (cons "fs-h2l" at))) acc)))))
+
+;; Emit AAPCS64 freestanding zero-TC trampoline for an `export-c` with `c-struct` param(s) and/or return.
+(def xa-fsc-a64-cstruct-tramp (d flbl fn norm-ps raw-ps td has-pa align-p)
+  (let* ((cs (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rty (xa-ffi-exp-ret d))
+         (eff (xa-fsc-exp-eff d)) (eps (xa-ffi-exp-params eff)) (ert (str (xa-ffi-exp-ret eff)))
+         (fps (if (null fn) nil (xa-air-fn-params fn)))
+         (rty-air (if (and (not (null fn)) (pairp (xa-air-fn-rets fn))) (str (car (xa-air-fn-rets fn))) "val"))
+         (cls (xa-ffi-classify-a64-cstruct ps rty td)) (rcls (car cls)) (pcls (cdr cls))
+         (ac (xa-be-x64-count-param-tys eps 0 0))
+         (n-stk (fx+ (if (fx> (car ac) 8) (fx- (car ac) 8) 0) (if (fx> (cdr ac) 8) (fx- (cdr ac) 8) 0)))
+         (out-stk-sz (xa-ffi-cs-align-pub (fx* n-stk 8) 16))
+         (gsave out-stk-sz) (fsave (fx+ gsave 64))
+         (out-off (fx+ fsave 64))
+         (out-buf-sz (cond
+                       ((and (pairp rcls) (or (eq (car rcls) 'hfa) (eq (car rcls) 'gprs)))
+                        (xa-ffi-cs-align-pub (if (eq (car rcls) 'hfa) (nth 3 rcls) (nth 2 rcls)) 16))
+                       (t 0)))
+         (pplan (xa-fsc-cs-plan-pbufs-pub pcls (fx+ out-off out-buf-sz) nil)) (pboffs (car pplan))
+         (big-base (cdr pplan))
+         (nbig (xa-fsc-count-c64-pub eps fps norm-ps raw-ps 0))
+         (pa-base (fx+ big-base (fx* nbig 32)))
+         (need (if has-pa (fx+ pa-base 1024) pa-base))
+         (fsz (xa-ffi-cs-align-pub need 16))
+         (l-ovf (cat ".Lfsc_a64_csovf_" cs))
+         (a0 (let ((p0 (if align-p (list '(align16-pad) (list 'lbl cs)) (list (list 'lbl cs)))))
+               (xa-rev-prepend (if has-pa
+                                 '((stp-pre 29 30 31 -4) (add-i 29 31 0) (str-x 19 31 16) (stp-pre 26 27 31 -2))
+                                 '((stp-pre 29 30 31 -4) (add-i 29 31 0) (str-x 19 31 16)))
+                 (reverse p0))))
+         (a1 (->> a0 (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 fsz) 17) (xa-fsc-a64-cs-spill-in gsave fsave 0)))
+         (a2 (cond
+               ((and (pairp rcls) (eq (car rcls) 'sret))
+                (->> a1 (xa-cl3 'mov-rr 19 8) (xa-cl4 'movz 9 0 0) (xa-fsc-a64-zero-mem 19 0 (nth 1 rcls))))
+               ((fx> out-buf-sz 0)
+                (->> a1 (xa-cl4 'movz 9 0 0) (xa-fsc-a64-zero-mem 31 out-off out-buf-sz)))
+               (t a1)))
+         (a3 (xa-fsc-a64-cs-mat-all pcls pboffs gsave fsave a2))
+         (a4 (if has-pa (->> a3 (xa-be-a64-emit-add-off-onto 27 31 pa-base 17) (cons '(add-i 26 27 1024))) a3))
+         (a5 (xa-fsc-a64-cs-marshal eps fps pcls pboffs norm-ps raw-ps 0 0 0 0 gsave fsave big-base rcls out-off cs l-ovf a4))
+         (a6 (xa-cl2 'bl flbl a5))
+         (a7 (cond
+               ((and (pairp rcls) (eq (car rcls) 'sret)) a6)
+               ((and (pairp rcls) (eq (car rcls) 'hfa)) (xa-fsc-a64-cs-ret-hfa (nth 1 rcls) (nth 2 rcls) out-off 0 a6))
+               ((and (pairp rcls) (eq (car rcls) 'gprs)) (xa-fsc-a64-cs-ret-gprs (nth 1 rcls) out-off 0 a6))
+               (t (xa-fsc-a64-ret-pub ert rty-air cs (and (not has-pa) (fx= nbig 0)) a6))))
+         (a8 (->> a7 (xa-be-a64-emit-add-off-onto 31 31 fsz 17)
+               (xa-rev-prepend (if has-pa
+                                 '((ldp-post 26 27 31 2) (ldr-x 19 31 16) (ldp-post 29 30 31 4) (ret))
+                                 '((ldr-x 19 31 16) (ldp-post 29 30 31 4) (ret))))))
+         (a9 (if (xa-fsc-has-i64-chk-pub eps fps norm-ps raw-ps)
+               (->> a8 (xa-cl2 'lbl l-ovf) (xa-cl2 'b "rt_fs_trap")) a8)))
+    (reverse a9)))

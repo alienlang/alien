@@ -1747,3 +1747,25 @@
 ;; Encode `FUNCTION` section type-index vector onto reversed byte acc.
 (def- xa-fs-wasm-enc-fsec (tis acc)
   (if (null tis) acc (xa-fs-wasm-enc-fsec (cdr tis) (xa-obj-wasm-uleb (car tis) acc))))
+
+;; Rewrite proven-fixnum `call`/`tailcall` sites in `insts[i..n)` targeting `wlp-map` callees to their peeled guard-free clones.
+(def- xa-be-wasm-rc-rw-i (fn-nm insts i n vt dead wlp chg acc)
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (cn (if (or (equal op "call") (equal op "call.u")) (xa-air-v-callee-name as) nil))
+           (pnm (if (stringp cn) (get wlp cn) nil)))
+      (if (and (stringp pnm) (xa-be-wasm-args-fixnum-p fn-nm (cdr as) vt dead))
+        (xa-be-wasm-rc-rw-i fn-nm insts (fx+ i 1) n vt dead wlp t
+          (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym pnm) (cdr as)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc))
+        (xa-be-wasm-rc-rw-i fn-nm insts (fx+ i 1) n vt dead wlp chg (cons ins acc))))))
+;; Rewrite proven-fixnum calls across blocks `b..nb-1` of `fn`, returning `(cons new-blks chg)`.
+(def xa-be-wasm-rc-rw-b (fn-nm blks b nb vt dead wlp chg acc)
+  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (ri (xa-be-wasm-rc-rw-i fn-nm is 0 (vec-len is) vt dead wlp chg nil))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm)))
+           (pnm (if (or (equal top "tailcall") (equal top "tailcall.u")) (let ((c (xa-air-v-callee-name ta))) (if (stringp c) (get wlp c) nil)) nil))
+           (t-hit (and (stringp pnm) (xa-be-wasm-args-fixnum-p fn-nm (cdr ta) vt dead)))
+           (ntm (if t-hit (xa-air-mk-term top (cons (list 'imm-sym pnm) (cdr ta)) (xa-air-term-src tm) (xa-air-term-attrs tm)) tm)))
+      (xa-be-wasm-rc-rw-b fn-nm blks (fx+ b 1) nb vt dead wlp (or (cdr ri) t-hit)
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (car ri) ntm (xa-air-blk-attrs blk)) acc)))))

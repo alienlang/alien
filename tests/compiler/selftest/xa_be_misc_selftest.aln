@@ -1965,3 +1965,766 @@
 (def- xa-asm-expand-fails (cs acc)
   (cond ((null cs) (reverse acc)) ((cdr (car cs)) (xa-asm-expand-fails (cdr cs) acc))
         (t (xa-asm-expand-fails (cdr cs) (cons (car (car cs)) acc)))))
+
+;; Run `xa-obj-wasm-emit-reloc` on a single-function synthetic Wasm spec under `xa-try`.
+(def- xa-wr-st-run (ptypes ltypes body) !try
+  (xa-try (lambda ()
+            (xa-obj-wasm-emit-reloc
+              (list (cons 'types (list (list ptypes nil))) (cons 'funcs (list (list 0 ltypes body))))
+              (list (list "f" 0 0)) (list "f") (list nil) nil))))
+
+;; True when `xa-obj-wasm-emit-reloc` rejects the synthetic function with an unrelocated constant-address error.
+(def- xa-wr-st-rej-p (ptypes ltypes body) !try
+  (let ((r (xa-wr-st-run ptypes ltypes body)))
+    (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+         (fx>= (string-find (at r 1) "unrelocated constant address" 0) 0))))
+
+;; True when `xa-obj-wasm-emit-reloc` accepts the synthetic function cleanly.
+(def- xa-wr-st-ok-p (ptypes ltypes body) !try
+  (let ((r (xa-wr-st-run ptypes ltypes body))) (and (vecp r) (eq (at r 0) 'ok))))
+
+;; Build `n` repeated `i32` (`127`) local valtype entries.
+(def- xa-wr-st-rep-i32 ((n i64) acc)
+  (if (fx<= n 0) acc (xa-wr-st-rep-i32 (fx- n 1) (cons 127 acc))))
+
+;; Append `op idx` (`local.get`=`32` / `local.set`=`33`) for `i = 0..n-1` onto reversed bytecode list `acc`.
+(def- xa-wr-st-loc-seq ((op i64) (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (xa-wr-st-loc-seq op (fx+ i 1) n (xa-obj-wasm-uleb i (cons op acc)))))
+
+;; Append `local.get 0; local.set i` for `i = lo..hi-1` onto reversed bytecode list `acc`.
+(def- xa-wr-st-copy0-seq ((i i64) (hi i64) acc)
+  (if (fx>= i hi) acc
+    (xa-wr-st-copy0-seq (fx+ i 1) hi (xa-obj-wasm-uleb i (cons 33 (cons 0 (cons 32 acc)))))))
+
+;; Append `n` repeated `local.get 0; [i32.eqz;] br_if 0` guards onto reversed bytecode list `acc`.
+(def- xa-wr-st-brif0-seq ((n i64) eqz-p acc)
+  (if (fx<= n 0) acc
+    (let ((a1 (if eqz-p (cons 69 (cons 0 (cons 32 acc))) (cons 0 (cons 32 acc)))))
+      (xa-wr-st-brif0-seq (fx- n 1) eqz-p (cons 0 (cons 13 a1))))))
+
+;; Append `n` repeated reversed bytecode chunks `chunk-rev` onto reversed accumulator `acc`.
+(def- xa-wr-st-rep-chunk ((n i64) chunk-rev acc)
+  (if (fx<= n 0) acc (xa-wr-st-rep-chunk (fx- n 1) chunk-rev (xa-wr-rev-app (reverse chunk-rev) acc))))
+
+;; Append `local.get i; br_if 0` for `i = lo..hi` onto reversed bytecode list `acc` (Repro B distinct refinement roots).
+(def- xa-wr-st-distinct-brif ((i i64) (hi i64) acc)
+  (if (fx> i hi) acc
+    (xa-wr-st-distinct-brif (fx+ i 1) hi (cons 0 (cons 13 (xa-obj-wasm-uleb i (cons 32 acc)))))))
+
+;; Append `n` sequential 1-key loops `loop { l_i = l_i + 1; if (p0) br 0 }` for `i = lo..hi` onto reversed `acc` (Sol H2).
+(def- xa-wr-st-seq-loops ((i i64) (hi i64) acc)
+  (if (fx> i hi) acc
+    (let* ((a1 (xa-obj-wasm-uleb i (cons 32 (cons 64 (cons 3 acc)))))
+           (a2 (xa-obj-wasm-uleb i (cons 33 (cons 106 (cons 1 (cons 65 a1)))))))
+      (xa-wr-st-seq-loops (fx+ i 1) hi (cons 11 (cons 0 (cons 13 (cons 0 (cons 32 a2)))))))))
+
+;; Append `n` ULEB128 integers `i..hi` onto reversed `acc` (for `br_table` target lists).
+(def- xa-wr-st-uleb-range ((i i64) (hi i64) acc)
+  (if (fx> i hi) acc (xa-wr-st-uleb-range (fx+ i 1) hi (xa-obj-wasm-uleb i acc))))
+
+;; Append `N` nested `block { local.get 0; local.set k; ... }` openings for `k = lo..hi` onto reversed `acc` (Probe 14).
+(def- xa-wr-st-nest-blk ((k i64) (hi i64) acc)
+  (if (fx> k hi) acc
+    (xa-wr-st-nest-blk (fx+ k 1) hi (xa-obj-wasm-uleb k (cons 33 (cons 0 (cons 32 (cons 64 (cons 2 acc)))))))))
+
+;; Append `N` alternating outer `br_if 1` / `br_if 2` rounds writing fresh local `k = 7` for `k = lo..hi` (Probe 15).
+(def- xa-wr-st-alt-brif ((k i64) (hi i64) acc)
+  (if (fx> k hi) acc
+    (let ((a1 (xa-obj-wasm-uleb k (cons 33 (cons 7 (cons 65 acc))))))
+      (xa-wr-st-alt-brif (fx+ k 1) hi (cons 2 (cons 13 (cons 0 (cons 32 (cons 1 (cons 13 (cons 0 (cons 32 a1))))))))))))
+
+;; Append `N` nested `block { i32.const 7; local.set k; ... }` openings for `k = lo..hi` onto reversed `acc` (Probe 16).
+(def- xa-wr-st-dirty-nest ((k i64) (hi i64) acc)
+  (if (fx> k hi) acc
+    (xa-wr-st-dirty-nest (fx+ k 1) hi (xa-obj-wasm-uleb k (cons 33 (cons 7 (cons 65 (cons 64 (cons 2 acc)))))))))
+
+;; Append descending copies `local.get (k-1); local.set k` for `k = hi..2` onto reversed `acc` (Probe 17).
+(def- xa-wr-st-desc-copy ((k i64) acc)
+  (if (fx< k 2) acc
+    (xa-wr-st-desc-copy (fx- k 1) (xa-obj-wasm-uleb k (cons 33 (xa-obj-wasm-uleb (fx- k 1) (cons 32 acc)))))))
+
+;; Build `n` table-referenced callbacks + 1 exported caller making `n` `call_indirect` calls of the same signature (Probe 18).
+(def- xa-wr-st-probe-icall ((n i64)) !try
+  (let* ((mk-cbs (lambda (self i acc) (if (fx>= i n) (reverse acc) (funcall self self (fx+ i 1) (cons (list 0 nil '(65 0)) acc)))))
+         (mk-es (lambda (self i acc) (if (fx>= i n) (reverse acc) (funcall self self (fx+ i 1) (cons i acc)))))
+         (mk-nms (lambda (self i acc) (if (fx>= i n) (reverse (cons "entry" acc)) (funcall self self (fx+ i 1) (cons (cat "cb" (str i)) acc)))))
+         (mk-nil (lambda (self i acc) (if (fx>= i n) (cons nil acc) (funcall self self (fx+ i 1) (cons nil acc)))))
+         (body (reverse (xa-wr-st-rep-chunk n '(26 0 0 17 0 32) nil)))
+         (fs (xa-wr-rev-app (reverse (funcall mk-cbs mk-cbs 0 nil)) (list (list 1 nil body))))
+         (r (xa-try (lambda ()
+                      (xa-obj-wasm-emit-reloc
+                        (list (cons 'types '((() (127)) ((127) ())))
+                              (cons 'table (list n n))
+                              (cons 'elems (list (list 0 (funcall mk-es mk-es 0 nil))))
+                              (cons 'funcs fs))
+                        (list (list "entry" 0 n))
+                        (funcall mk-nms mk-nms 0 nil)
+                        (funcall mk-nil mk-nil 0 nil)
+                        nil)))))
+    (and (vecp r) (eq (at r 0) 'ok))))
+
+;; Build 1 exported caller calling `n` distinct non-exported helper callees returning param `0` (Probe 19).
+(def- xa-wr-st-probe-callees ((n i64)) !try
+  (let* ((mk-hs (lambda (self i acc) (if (fx>= i n) (reverse acc) (funcall self self (fx+ i 1) (cons (list 0 nil '(32 0)) acc)))))
+         (mk-calls (lambda (self i acc)
+                     (if (fx>= i n) acc
+                       (funcall self self (fx+ i 1) (cons 26 (xa-obj-wasm-uleb i (cons 16 (cons 0 (cons 32 acc)))))))))
+         (mk-nms (lambda (self i acc) (if (fx>= i n) (reverse (cons "caller" acc)) (funcall self self (fx+ i 1) (cons (cat "h" (str i)) acc)))))
+         (mk-nil (lambda (self i acc) (if (fx>= i n) (cons nil acc) (funcall self self (fx+ i 1) (cons nil acc)))))
+         (tail-ld (cons 26 (cons 0 (cons 2 (cons 40 (xa-obj-wasm-uleb (fx- n 1) (cons 16 (cons 0 (cons 32 (funcall mk-calls mk-calls 0 nil))))))))))
+         (fs (xa-wr-rev-app (reverse (funcall mk-hs mk-hs 0 nil)) (list (list 1 nil (reverse tail-ld)))))
+         (r (xa-try (lambda ()
+                      (xa-obj-wasm-emit-reloc
+                        (list (cons 'types '(((127) (127)) ((127) ())))
+                              (cons 'funcs fs))
+                        (list (list "caller" 0 n))
+                        (funcall mk-nms mk-nms 0 nil)
+                        (funcall mk-nil mk-nil 0 nil)
+                        nil)))))
+    (and (vecp r) (eq (at r 0) 'ok))))
+
+;; Build recursive direct-call graph `f_n -> ... -> f_1 -> f_0` where `f_0` (lowest postorder rank) calls `f_1..f_n` (Probe 28, Sol R17 H1).
+(def- xa-wr-st-probe-rec-ret ((n i64)) !try
+  (let* ((mk-hub (lambda (self i acc)
+                   (if (fx> i n) (reverse acc)
+                     (funcall self self (fx+ i 1) (xa-obj-wasm-uleb i (cons 16 (cons 0 (cons 32 acc))))))))
+         (mk-chain (lambda (self i acc)
+                     (if (fx> i n) (reverse acc)
+                       (let ((bd (if (fx= i 1) '(32 0 4 64 32 0 16 0 11)
+                                   (reverse (xa-obj-wasm-uleb (fx- i 1) '(16 0 32))))))
+                         (funcall self self (fx+ i 1) (cons (list 0 nil bd) acc))))))
+         (mk-nms (lambda (self i acc)
+                   (if (fx> i n) (reverse acc)
+                     (funcall self self (fx+ i 1) (cons (cat "g" (str i)) acc)))))
+         (mk-nil (lambda (self i acc)
+                   (if (fx> i n) acc (funcall self self (fx+ i 1) (cons nil acc)))))
+         (fs (cons (list 0 nil (funcall mk-hub mk-hub 1 nil)) (funcall mk-chain mk-chain 1 nil)))
+         (r (xa-try (lambda ()
+                      (xa-obj-wasm-emit-reloc
+                        (list (cons 'types '(((127) ())))
+                              (cons 'funcs fs))
+                        (list (list "entry" 0 n))
+                        (cons "hub" (funcall mk-nms mk-nms 1 nil))
+                        (cons nil (funcall mk-nil mk-nil 1 nil))
+                        nil)))))
+    (and (vecp r) (eq (at r 0) 'ok))))
+
+;; Build recursive value-returning (`(i32) -> i32`) call graph where `hub` sums `g_1(p) + ... + g_n(p)` without `drop` (Probe 29).
+(def- xa-wr-st-probe-rec-sum ((n i64)) !try
+  (let* ((mk-hub (lambda (self i acc)
+                   (if (fx> i n) (reverse acc)
+                     (let ((a1 (xa-obj-wasm-uleb i (cons 16 (cons 0 (cons 32 acc))))))
+                       (funcall self self (fx+ i 1) (if (fx= i 1) a1 (cons 106 a1)))))))
+         (mk-chain (lambda (self i acc)
+                     (if (fx> i n) (reverse acc)
+                       (let ((bd (if (fx= i 1) '(32 0 4 127 32 0 16 0 5 32 0 11)
+                                   (reverse (xa-obj-wasm-uleb (fx- i 1) '(16 0 32))))))
+                         (funcall self self (fx+ i 1) (cons (list 0 nil bd) acc))))))
+         (mk-nms (lambda (self i acc)
+                   (if (fx> i n) (reverse acc)
+                     (funcall self self (fx+ i 1) (cons (cat "s" (str i)) acc)))))
+         (mk-nil (lambda (self i acc)
+                   (if (fx> i n) acc (funcall self self (fx+ i 1) (cons nil acc)))))
+         (fs (cons (list 0 nil (funcall mk-hub mk-hub 1 nil)) (funcall mk-chain mk-chain 1 nil)))
+         (r (xa-try (lambda ()
+                      (xa-obj-wasm-emit-reloc
+                        (list (cons 'types '(((127) (127))))
+                              (cons 'funcs fs))
+                        (list (list "entry" 0 n))
+                        (cons "hub" (funcall mk-nms mk-nms 1 nil))
+                        (cons nil (funcall mk-nil mk-nil 1 nil))
+                        nil)))))
+    (and (vecp r) (eq (at r 0) 'ok))))
+
+;; Build synthetic probe bytecode for R12/R14 scaling kinds `8..17`.
+(def- xa-wr-prov-probe-ext ((kind i64) (n i64))
+  (let* ((last (fx- n 1))
+         (load1 '(26 0 2 40 1 32))
+         (zpre-nb '(11 0 33 0 65 64 4 0 32)))
+    (cond
+      ((fx= kind 8)
+       (let ((c '(11 1 33 0 65 5 1 33 7 65 64 4 0 32)))
+         (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-rep-chunk n c nil)))))
+      ((fx= kind 9)
+       (let* ((burst (xa-wr-rev-app '(32 0 13 0) (xa-wr-st-rep-chunk 36 '(1 33 7 65 1 33 0 65) nil)))
+              (reps (let ((q (fx/ n 8))) (if (fx<= q 0) 1 q))))
+         (reverse (xa-wr-rev-app (reverse load1) (cons 11 (xa-wr-st-rep-chunk reps burst '(64 2)))))))
+      ((fx= kind 10)
+       (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-seq-loops 1 n nil))))
+      ((fx= kind 11)
+       (let* ((open (xa-wr-st-rep-chunk n '(64 2) nil))
+              (br1 (xa-obj-wasm-uleb last (cons 13 (cons 0 (cons 32 '(1 33 7 65))))))
+              (mid (xa-wr-st-rep-chunk n br1 open)))
+         (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-rep-chunk n '(11) mid)))))
+      ((fx= kind 12)
+       (let* ((open (xa-wr-st-rep-chunk n '(64 2) nil))
+              (pre (xa-obj-wasm-uleb last (cons 14 (cons 0 (cons 32 (cons 1 (cons 33 (cons 7 (cons 65 open)))))))))
+              (bt (xa-wr-st-uleb-range 0 last pre)))
+         (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-rep-chunk n '(11) bt)))))
+      ((fx= kind 13)
+       (->> zpre-nb
+         (xa-wr-st-copy0-seq 1 n)
+         (xa-wr-st-rep-chunk n '(11 1 64 4 0 32))
+         (cons 32)
+         (cons 0)
+         (cons 4)
+         (cons 64)
+         (cons 65)
+         (cons 4)
+         (cons 32)
+         (xa-obj-wasm-uleb last)
+         (cons 106)
+         (cons 40)
+         (cons 2)
+         (cons 0)
+         (cons 26)
+         (cons 11)
+         reverse))
+      ((fx= kind 14)
+       (let ((closed (xa-wr-st-rep-chunk n '(11) (xa-wr-st-nest-blk 1 n nil))))
+         (reverse (cons 26 (cons 0 (cons 2 (cons 40 (xa-obj-wasm-uleb n (cons 32 closed)))))))))
+      ((fx= kind 15)
+       (let ((mid (xa-wr-st-alt-brif 1 n '(64 2 64 2 64 2))))
+         (reverse (xa-wr-rev-app (reverse load1) (cons 11 (cons 11 (cons 11 mid)))))))
+      ((fx= kind 16)
+       (let* ((open (xa-wr-st-dirty-nest 1 n nil))
+              (pre (xa-obj-wasm-uleb last (cons 14 (cons 0 (cons 32 open)))))
+              (bt (xa-wr-st-uleb-range 0 last pre)))
+         (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-rep-chunk n '(11) bt)))))
+      (t
+       (->> nil
+         (xa-wr-st-copy0-seq 1 (fx+ n 1))
+         (cons 3)
+         (cons 64)
+         (xa-wr-st-desc-copy n)
+         (xa-wr-rev-app '(65 128 32 33 1 32 0 65 1 107 34 0 13 0 11))
+         (cons 32)
+         (xa-obj-wasm-uleb n)
+         (cons 40)
+         (cons 2)
+         (cons 0)
+         (cons 26)
+         reverse)))))
+
+;; Build synthetic probe bytecode for R15 scaling kinds `20..23` (Sol H2, Sol H3, Opus M1, Opus M2).
+(def- xa-wr-prov-probe-r15 ((kind i64) (n i64))
+  (let* ((last (fx- n 1))
+         (load1 '(26 0 2 40 1 32))
+         (mk-sync (lambda (self k acc)
+                    (if (fx>= k n) acc
+                      (funcall self self (fx+ k 1) (xa-obj-wasm-uleb k (cons 13 (cons 0 (cons 32 acc))))))))
+         (mk-w7 (lambda (self k acc)
+                  (if (fx> k n) acc
+                    (funcall self self (fx+ k 1) (xa-obj-wasm-uleb k (cons 33 (cons 7 (cons 65 acc))))))))
+         (mk-h3 (lambda (self k acc)
+                  (if (fx> k n) acc
+                    (funcall self self (fx+ k 1)
+                      (xa-wr-rev-app '(32 0 13 1 32 0 4 64 12 1 5 1 11)
+                        (xa-obj-wasm-uleb k (cons 33 (cons 7 (cons 65 acc)))))))))
+         (mk-nl (lambda (self k acc)
+                  (if (fx> k n) acc
+                    (funcall self self (fx+ k 1)
+                      (xa-wr-rev-app '(32 0 13 0)
+                        (xa-obj-wasm-uleb k (cons 33 (xa-obj-wasm-uleb (fx- k 1) (xa-wr-rev-app '(3 64 32) acc)))))))))
+         (mk-seq (lambda (self k acc)
+                   (if (fx> k n) acc
+                     (funcall self self (fx+ k 1)
+                       (cons 11
+                         (xa-obj-wasm-uleb k
+                           (xa-wr-rev-app '(12 2 5 65 0 33)
+                             (xa-obj-wasm-uleb k (xa-wr-rev-app '(32 0 4 64 32 0 33) acc))))))))))
+    (cond
+      ((fx= kind 20)
+       (let* ((open (xa-wr-st-rep-chunk n '(64 2) nil))
+              (s1 (funcall mk-w7 mk-w7 1 (funcall mk-sync mk-sync 0 open)))
+              (bt (xa-wr-st-uleb-range 0 last (xa-obj-wasm-uleb last (cons 14 (cons 0 (cons 32 s1)))))))
+         (reverse (xa-wr-rev-app (reverse load1) (xa-wr-st-rep-chunk n '(11) bt)))))
+      ((fx= kind 21)
+       (reverse (xa-wr-rev-app (reverse load1) (cons 11 (cons 11 (funcall mk-h3 mk-h3 1 '(64 2 64 2)))))))
+      ((fx= kind 22)
+       (reverse (xa-wr-st-rep-chunk n '(11) (funcall mk-nl mk-nl 1 nil))))
+      (t
+       (reverse (xa-wr-rev-app '(32 0 13 0 11 11) (funcall mk-seq mk-seq 1 '(64 3 64 2))))))))
+
+;; Build `C3` / `C3-perm` strided `br_table` body for parameter `m` (`N = m^2` locals; `perm-p = nil` toggled, `t` permuted).
+(def- xa-wr-st-c3-pre ((i i64) (m i64) perm-p acc)
+  (if (fx>= i m) acc
+    (let* ((mk-w (lambda (self j a)
+                   (if (fx>= j m) a
+                     (let* ((off (if perm-p (fxmod (fx+ i j) m) i))
+                            (loc (fx+ 1 (fx+ (fx* j m) off)))
+                            (a1 (if (and perm-p (fx= (fxand (fx+ i j) 1) 0)) (cons 0 (cons 32 a)) (cons 7 (cons 65 a)))))
+                       (funcall self self (fx+ j 1) (xa-obj-wasm-uleb loc (cons 33 a1)))))))
+           (a0 (cons 64 (cons 4 (cons 0 (cons 32 acc)))))
+           (a1 (cons 11 (xa-obj-wasm-uleb (fx+ i 1) (cons 12 (funcall mk-w mk-w 0 a0))))))
+      (xa-wr-st-c3-pre (fx+ i 1) m perm-p a1))))
+(def- xa-wr-st-c3-rnds ((r i64) (m i64) perm-p bt-rev acc)
+  (if (fx>= r m)
+    acc
+    (let* ((mk-w
+             (lambda (self j a)
+               (if (fx>= j m)
+                 a
+                 (let* ((off (if perm-p (fxmod (fx+ (fx* r 3) j) m) (fxmod r m)))
+                        (loc (fx+ 1 (fx+ (fx* j m) off)))
+                        (md
+                          (cond
+                            (perm-p (fxmod (fx+ r j) 3))
+                            ((fx= (fxand r 1) 0) 1)
+                            (t 2)))
+                        (a1 (cond ((fx= md 0) (cons 0 (cons 32 a))) ((fx= md 1) (cons 0 (cons 65 a))) (t (cons 7 (cons 65 a))))))
+                   (funcall self self (fx+ j 1) (xa-obj-wasm-uleb loc (cons 33 a1)))))))
+           (a0 (cons 64 (cons 4 (cons 0 (cons 32 acc)))))
+           (a1 (cons 11 (xa-wr-rev-app (reverse bt-rev) (cons 0 (cons 32 (funcall mk-w mk-w 0 a0)))))))
+      (xa-wr-st-c3-rnds (fx+ r 1) m perm-p bt-rev a1))))
+
+;; Build synthetic probe bytecode for R16 scaling kinds `24..27` (C2a clear-al, K seq loops, C3 toggled, C3-perm).
+(def- xa-wr-prov-probe-r16 ((kind i64) (n i64))
+  (cond
+    ((fx= kind 24)
+     (->> '(11 0 33 0 65 64 4 0 32)
+       (xa-wr-st-copy0-seq 1 n)
+       (xa-wr-st-rep-chunk n '(5 11 64 3 64 4 0 32))
+       (xa-wr-st-rep-chunk n '(11))
+       reverse))
+    ((fx= kind 25)
+     (let ((mk (lambda (self k a)
+                 (if (fx> k n) a
+                   (funcall self self (fx+ k 1)
+                     (cons 11 (cons 11 (cons 1 (cons 12 (xa-obj-wasm-uleb k
+                       (cons 33 (xa-obj-wasm-uleb (fx- k 1) (cons 32 (cons 64 (cons 4 (cons 0 (cons 32 (cons 64 (cons 3 a)))))))))))))))))))
+       (reverse (cons 26 (cons 0 (cons 2 (cons 40 (xa-obj-wasm-uleb n (cons 32 (funcall mk mk 1 nil))))))))))
+    (t
+     (let* ((perm-p (fx= kind 27))
+            (open (xa-wr-st-rep-chunk n '(64 2) nil))
+            (pre (xa-wr-st-c3-pre 0 n perm-p open))
+            (bt-rev (xa-wr-st-uleb-range 1 n (xa-obj-wasm-uleb (fx- n 1) '(14))))
+            (rnds (xa-wr-st-c3-rnds 0 n perm-p bt-rev pre)))
+       (reverse (xa-wr-st-rep-chunk n '(11) rnds))))))
+
+;; Run synthetic `--wasm-reloc` scaling probe of size `n` across all 30 kinds `0..29`.
+(def xa-wr-prov-probe ((kind i64) (n i64)) !try
+  (cond
+    ((fx= kind 18) (xa-wr-st-probe-icall n))
+    ((fx= kind 19) (xa-wr-st-probe-callees n))
+    ((fx= kind 28) (xa-wr-st-probe-rec-ret n))
+    ((fx= kind 29) (xa-wr-st-probe-rec-sum n))
+    (t
+     (let* ((nloc (cond
+                    ((or (fx= kind 26) (fx= kind 27)) (fx* n n))
+                    ((or (fx< kind 4) (fx= kind 13) (fx= kind 24)) (fx- n 1))
+                    (t n)))
+            (locs (xa-wr-st-rep-i32 nloc nil))
+            (last (fx- n 1))
+            (zpre '(64 2 11 0 33 0 65 64 4 0 32))
+            (load1 '(26 0 2 40 1 32))
+            (body
+              (cond
+                ((fx= kind 0)
+                 (reverse (cons 11 (xa-wr-st-brif0-seq n nil (xa-wr-st-copy0-seq 1 n '(64 2))))))
+                ((fx= kind 1)
+                 (let ((core (xa-wr-st-brif0-seq n t (xa-wr-st-copy0-seq 1 n zpre))))
+                   (reverse (cons 11 (cons 26 (cons 0 (cons 2 (cons 40 (cons 106 (xa-obj-wasm-uleb last (cons 32 (cons 4 (cons 65 core)))))))))))))
+                ((fx= kind 2)
+                 (let ((core (cons 11 (cons 0 (xa-wr-st-brif0-seq n nil (xa-wr-st-copy0-seq 1 n zpre))))))
+                   (reverse (cons 26 (cons 0 (cons 2 (cons 40 (cons 106 (xa-obj-wasm-uleb last (cons 32 (cons 4 (cons 65 core))))))))))))
+                ((fx= kind 3)
+                 (let ((core (cons 11 (xa-wr-st-brif0-seq n nil (xa-wr-st-copy0-seq 1 n zpre)))))
+                   (reverse (cons 26 (cons 0 (cons 2 (cons 40 (cons 106 (xa-obj-wasm-uleb last (cons 32 (cons 4 (cons 65 core))))))))))))
+                ((fx= kind 4)
+                 (let ((c '(0 13 0 32 2 33 7 65 0 13 0 32 1 33 7 65)))
+                   (reverse (xa-wr-rev-app (reverse load1) (cons 11 (xa-wr-st-rep-chunk n c '(64 2)))))))
+                ((fx= kind 5)
+                 (let ((c '(0 13 0 32 1 33 1 65 0 13 0 32 1 33 0 65)))
+                   (reverse (xa-wr-rev-app (reverse load1) (cons 11 (xa-wr-st-rep-chunk n c '(64 2)))))))
+                ((fx= kind 6)
+                 (reverse (xa-wr-rev-app (reverse load1) (cons 11 (xa-wr-st-distinct-brif 1 n '(64 2))))))
+                ((fx= kind 7)
+                 (let ((c '(0 13 0 32 1 33 0 32 0 13 0 32 1 33 7 65)))
+                   (reverse (xa-wr-rev-app (reverse load1) (cons 11 (xa-wr-st-rep-chunk n c '(64 2)))))))
+                ((fx>= kind 24) (xa-wr-prov-probe-r16 kind n))
+                ((fx>= kind 20) (xa-wr-prov-probe-r15 kind n))
+                (t (xa-wr-prov-probe-ext kind n)))))
+       (if (or (fx= kind 0) (fx= kind 1) (fx= kind 2) (fx= kind 13) (fx= kind 14) (fx= kind 22) (fx= kind 23) (fx>= kind 24))
+         (xa-wr-st-ok-p '(127) locs body)
+         (xa-wr-st-rej-p '(127) locs body))))))
+
+;; Run a multi-function `call_indirect` synthetic Wasm spec with table `elem` entry 0 = fn 0 under `xa-try`.
+(def- xa-wr-st-run-ci (funcs exp-idx) !try
+  (xa-try (lambda ()
+            (xa-obj-wasm-emit-reloc
+              (list (cons 'types '(((127) (127))))
+                    (cons 'table '(1 1))
+                    (cons 'elems '((0 (0))))
+                    (cons 'funcs funcs))
+              (list (list "entry" 0 exp-idx))
+              (if (fx= exp-idx 2) '("cb" "mid" "entry") '("cb" "entry"))
+              (if (fx= exp-idx 2) '(nil nil nil) '(nil nil))
+              nil))))
+
+;; Unit selftest for R12 soundness seals: all 6 Opus H1 PoCs, Neon H1 float/SIMD, Opus L1 replace_lane, Opus L2 call_indirect, Sol M4 unsigned cmp, and probes 8..13.
+(def- xa-wr-prov-selftest-r13 () !try
+  (let* ((p1 '(127)) (l2 '(127 127))
+         (is-rej (lambda (r) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                                  (fx>= (string-find (at r 1) "unrelocated constant address" 0) 0))))
+         ;; 13a-f. All 6 Opus H1 `end` dirty-propagation bytecode PoCs MUST REJECT fail-closed.
+         (h1-1 (xa-wr-st-rej-p p1 p1 '(32 0 33 1 2 64 32 0 13 0 32 0 4 64 65 7 33 1 5 1 11 11 32 1 40 2 0 26)))
+         (h1-2 (xa-wr-st-rej-p p1 p1 '(32 0 33 1 2 64 32 0 13 0 2 64 65 7 33 1 32 0 13 0 32 0 33 1 11 11 32 1 40 2 0 26)))
+         (w70 (xa-wr-st-rep-chunk 35 '(2 33 1 65 2 33 0 65) nil))
+         (h1-3-body (reverse (xa-wr-rev-app '(32 1 40 2 0 26)
+                               (cons 11 (cons 11 (xa-wr-rev-app (reverse w70)
+                                 (cons 11 (cons 1 (cons 12 (xa-wr-rev-app (reverse w70)
+                                   '(1 33 7 65 64 4 0 32 64 2 0 13 0 32 64 2 1 33 0 32)))))))))))
+         (h1-3 (xa-wr-st-rej-p p1 l2 h1-3-body))
+         (h1-4 (xa-wr-st-rej-p p1 p1 '(32 0 33 1 2 64 32 0 13 0 2 64 32 0 4 64 65 7 33 1 32 0 14 1 1 1 11 11 11 32 1 40 2 0 26)))
+         (h1-5 (xa-wr-st-rej-p p1 p1 '(32 0 33 1 2 64 32 0 13 0 3 64 32 0 4 64 65 7 33 1 12 1 11 11 11 32 1 40 2 0 26)))
+         (h1-6 (xa-wr-st-rej-p p1 p1 '(32 0 33 1 3 64 32 1 40 2 0 26 32 0 13 0 32 0 4 64 65 7 33 1 5 1 11 32 0 13 0 11)))
+         ;; 14a-f. Neon H1 exact float/SIMD constant provenance (never invent bit 2; reinterpret exact).
+         (nh1a (xa-wr-st-rej-p nil nil '(67 0 0 128 63 188 40 2 0 26)))
+         (nh1b (xa-wr-st-rej-p nil nil '(67 0 0 0 0 188 40 2 0 26)))
+         (nh1c (xa-wr-st-rej-p nil nil '(68 0 0 0 0 0 0 96 55 182 188 40 2 0 26)))
+         (nh1d (xa-wr-st-rej-p nil nil '(68 0 0 0 0 0 0 176 64 252 2 40 2 0 26)))
+         (nh1e (xa-wr-st-rej-p nil nil '(253 12 0 16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 253 27 0 40 2 0 26)))
+         (nh1f (xa-wr-st-ok-p '(124) nil '(32 0 68 0 0 0 0 0 0 240 63 160 170 40 2 0 26)))
+         ;; 15a-c. Opus L1 exact SIMD `replace_lane` (`23`, `28`) & `bitselect` (`82`) stack-arity PoCs MUST REJECT.
+         (ol1a (xa-wr-st-rej-p nil nil '(65 128 32 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 65 1 253 23 0 253 11 4 0)))
+         (ol1b (xa-wr-st-rej-p nil nil '(65 128 32 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 65 1 253 28 0 253 11 4 0)))
+         (ol1c (xa-wr-st-rej-p nil nil '(65 128 32 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 253 82 253 11 4 0)))
+         ;; 16a-d. Opus L2 `call_indirect` (`17`) & `return_call_indirect` (`19`) arg & return propagation.
+         (ol2a (funcall is-rej (xa-wr-st-run-ci (list (list 0 nil '(32 0 40 2 0)) (list 0 nil '(65 128 32 32 0 17 0 0))) 1)))
+         (ol2b (funcall is-rej (xa-wr-st-run-ci (list (list 0 nil '(65 128 32)) (list 0 nil '(32 0 32 0 17 0 0 40 2 0))) 1)))
+         (ol2c (funcall is-rej (xa-wr-st-run-ci (list (list 0 nil '(65 128 32)) (list 0 nil '(32 0 32 0 19 0 0)) (list 0 nil '(32 0 16 1 40 2 0))) 2)))
+         (ol2d (let ((r (xa-wr-st-run-ci (list (list 0 nil '(32 0)) (list 0 nil '(32 0 32 0 17 0 0 40 2 0))) 1))) (and (vecp r) (eq (at r 0) 'ok))))
+         ;; 17a-d. Sol M4 unsigned compare against zero + `select` MUST ACCEPT.
+         (sm4a (xa-wr-st-ok-p p1 nil '(65 128 32 32 0 32 0 65 0 73 27 40 2 0 26)))
+         (sm4b (xa-wr-st-ok-p p1 nil '(65 128 32 32 0 65 0 32 0 75 27 40 2 0 26)))
+         (sm4c (xa-wr-st-ok-p p1 nil '(32 0 65 128 32 32 0 65 0 79 27 40 2 0 26)))
+         (sm4d (xa-wr-st-ok-p p1 nil '(32 0 65 128 32 65 0 32 0 77 27 40 2 0 26)))
+         ;; 18a-f. Probes 8..13 functional sanity at N=128.
+         (pr8 (xa-wr-prov-probe 8 128)) (pr9 (xa-wr-prov-probe 9 128)) (pr10 (xa-wr-prov-probe 10 128))
+         (pr11 (xa-wr-prov-probe 11 128)) (pr12 (xa-wr-prov-probe 12 128)) (pr13 (xa-wr-prov-probe 13 128))
+         ;; 19a-e. R14 Neon H1 `else`-arm `r-el` refinement seeding (Repro A, Repro B, nested block `br 2`, `br_if 1`, `br_table`).
+         (p2 '(127 127))
+         (r14a (xa-wr-st-rej-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 1 4 64 32 2 69 4 64 0 5 12 1 11 11 65 128 32 32 2 106 40 2 0 26)))
+         (r14b (xa-wr-st-rej-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 1 4 64 32 2 69 4 64 0 5 12 1 11 5 1 11 65 128 32 32 2 106 40 2 0 26)))
+         (r14c (xa-wr-st-rej-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 1 4 64 32 2 69 4 64 0 5 2 64 12 2 11 11 11 65 128 32 32 2 106 40 2 0 26)))
+         (r14d (xa-wr-st-rej-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 1 4 64 32 2 69 4 64 0 5 32 1 13 1 0 11 11 65 128 32 32 2 106 40 2 0 26)))
+         (r14e (xa-wr-st-rej-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 1 4 64 32 2 69 4 64 0 5 32 1 14 1 1 1 11 11 65 128 32 32 2 106 40 2 0 26)))
+         ;; 20a-f. R14 probes 14..19 functional sanity at N=64.
+         (pr14 (xa-wr-prov-probe 14 64)) (pr15 (xa-wr-prov-probe 15 64)) (pr16 (xa-wr-prov-probe 16 64))
+         (pr17 (xa-wr-prov-probe 17 64)) (pr18 (xa-wr-prov-probe 18 64)) (pr19 (xa-wr-prov-probe 19 64)))
+    (list (and h1-1 h1-2 h1-3 h1-4 h1-5 h1-6 nh1a nh1b nh1c nh1d nh1e nh1f ol1a ol1b ol1c ol2a ol2b ol2c ol2d sm4a sm4b sm4c sm4d pr8 pr9 pr10 pr11 pr12 pr13 r14a r14b r14c r14d r14e pr14 pr15 pr16 pr17 pr18 pr19)
+      h1-1 h1-2 h1-3 h1-4 h1-5 h1-6 nh1a nh1b nh1c nh1d nh1e nh1f ol1a ol1b ol1c ol2a ol2b ol2c ol2d sm4a sm4b sm4c sm4d pr8 pr9 pr10 pr11 pr12 pr13 r14a r14b r14c r14d r14e pr14 pr15 pr16 pr17 pr18 pr19)))
+
+;; Unit selftest for loop exit fallthrough, delta-join soundness/scaling, and comparison constant provenance.
+(def- xa-wr-prov-selftest-ext () !try
+  (let* ((p1 '(127)) (p2 '(127 127)) (p3 '(127 127 127))
+         ;; 10a-e. Loop exit fallthrough must never consult backedge `seen` cache (C1).
+         (ok10a (xa-wr-st-rej-p p1 nil '(3 64 32 0 13 0 11 65 128 128 4 40 2 0 26)))
+         (ok10b (xa-wr-st-rej-p p1 nil '(3 64 32 0 13 0 11 65 42 40 2 0 26)))
+         (ok10c (xa-wr-st-rej-p p1 nil '(3 64 32 0 69 13 0 11 65 42 40 2 0 26)))
+         (ok10d (xa-wr-st-rej-p p1 p1 '(3 64 32 1 65 1 106 34 1 32 0 72 13 0 11 65 128 128 4 40 2 0 26)))
+         (r10e (xa-try (lambda ()
+                         (xa-obj-wasm-emit-reloc
+                           (list (cons 'types '(((127) ())))
+                                 (cons 'funcs (list (list 0 nil '(3 64 32 0 13 0 11))
+                                                    (list 0 nil '(32 0 16 0 65 128 128 4 40 2 0 26)))))
+                           (list (list "caller" 0 1)) (list "poll_helper" "caller") (list nil nil) nil))))
+         (ok10e (and (vecp r10e) (eq (at r10e 0) 'err) (stringp (at r10e 1))
+                  (fx>= (string-find (at r10e 1) "unrelocated constant address" 0) 0)))
+         ;; 11a-e. Delta-join O(N) scaling + exact soundness on alternating writes, distinct rkeys, and same-tag alias break (H1).
+         (ok11a (xa-wr-prov-probe 4 256))
+         (ok11b (xa-wr-prov-probe 5 256))
+         (ok11c (xa-wr-prov-probe 6 256))
+         (ok11d (xa-wr-prov-probe 7 256))
+         (ok11e (xa-wr-st-rej-p p3 p1 '(32 1 4 64 65 0 33 0 65 0 33 2 11 2 64 32 0 33 3 32 0 13 0 32 2 33 3 32 0 13 0 0 11 65 4 32 3 106 40 2 0 26)))
+         ;; 12a-d. Comparison result provenance: `i32.eqz` / `i32.eq` produce `{0, 1}` constants, never relocated addresses (M1).
+         (ok12a (xa-wr-st-rej-p nil p1 '(32 0 69 40 2 0 26)))
+         (ok12b (xa-wr-st-rej-p nil nil '(65 0 65 0 70 40 2 0 26)))
+         (ok12c (xa-wr-st-rej-p p1 nil '(32 0 69 40 2 0 26)))
+         (ok12d (xa-wr-st-ok-p p2 nil '(32 0 32 1 69 106 40 2 0 26))))
+    (list (and ok10a ok10b ok10c ok10d ok10e ok11a ok11b ok11c ok11d ok11e ok12a ok12b ok12c ok12d)
+      ok10a ok10b ok10c ok10d ok10e ok11a ok11b ok11c ok11d ok11e ok12a ok12b ok12c ok12d)))
+
+;; Unit selftest for R15 soundness & scaling seals: Opus H1/H2, Neon PoC 1e/2/2b/2c, Sol H1, and R15 probes 20..23.
+(def- xa-wr-prov-selftest-r15 () !try
+  (let* ((p1 '(127)) (p2 '(127 127)) (l2 '(127 127))
+         ;; Opus H1 (27B): block { if p { x = p; br 1 } else { br 1 } }; load(x + 4096)
+         (oh1 (xa-wr-st-rej-p p1 p1 '(2 64 32 0 4 64 32 0 33 1 12 1 5 12 1 11 11 32 1 65 128 32 106 40 2 0 26)))
+         ;; Neon PoC 2, 2b (nested block in else), 2c (NULL deref & +4096)
+         (np2 (xa-wr-st-rej-p p2 p1 '(65 128 32 33 2 2 64 32 0 4 64 32 1 33 2 12 1 5 12 1 11 11 32 2 40 2 0 26)))
+         (np2b (xa-wr-st-rej-p p2 p1 '(65 128 32 33 2 2 64 32 0 4 64 32 1 33 2 12 1 5 2 64 12 2 11 11 11 32 2 40 2 0 26)))
+         (np2c (xa-wr-st-rej-p p1 l2 '(2 64 32 0 4 64 32 1 33 2 12 1 5 12 1 11 11 32 2 40 2 0 26)))
+         (np2d (xa-wr-st-rej-p p2 p1 '(2 64 32 0 4 64 32 1 33 2 12 1 5 12 1 11 11 32 2 65 128 32 106 40 2 0 26)))
+         ;; Opus H2 (21B) without/with else, Sol H1 (only taken br_if in then + else), Neon PoC 1e
+         (oh2a (xa-wr-st-rej-p p1 p1 '(32 0 4 64 32 1 13 0 0 11 32 1 65 128 32 106 40 2 0 26)))
+         (oh2b (xa-wr-st-rej-p p1 p1 '(32 0 4 64 32 1 13 0 0 5 11 32 1 65 128 32 106 40 2 0 26)))
+         (sh1 (xa-wr-st-rej-p p2 p1 '(32 0 4 64 32 1 33 2 11 32 0 4 64 32 2 13 0 0 5 11 32 2 65 128 32 106 40 2 0 26)))
+         (np1e (xa-wr-st-rej-p p1 p1 '(32 0 4 64 2 64 32 1 13 0 0 11 11 32 1 65 128 32 106 40 2 0 26)))
+         ;; R15 complexity probes 20..23 functional sanity at N=64
+         (pr20 (xa-wr-prov-probe 20 64)) (pr21 (xa-wr-prov-probe 21 64))
+         (pr22 (xa-wr-prov-probe 22 64)) (pr23 (xa-wr-prov-probe 23 64)))
+    (list (and oh1 np2 np2b np2c np2d oh2a oh2b sh1 np1e pr20 pr21 pr22 pr23)
+      oh1 np2 np2b np2c np2d oh2a oh2b sh1 np1e pr20 pr21 pr22 pr23)))
+
+;; Build a `taps`-tap delay line loop body with swapped dynamic pointers `(p=0, q=1)`, `tmp=2`, `i=3`, `a0..a_{taps-1}=4..3+taps`, `tmp_ld=4+taps`.
+(def- xa-wr-st-fir-body ((taps i64))
+  (let* ((last (fx+ 3 taps)) (tld (fx+ 4 taps))
+         (head (xa-obj-wasm-uleb tld (cons 33 '(0 2 40 106 3 32 0 32 64 3))))
+         (sh (lambda (self k a)
+               (if (fx<= k 4) a
+                 (funcall self self (fx- k 1) (xa-obj-wasm-uleb k (cons 33 (xa-obj-wasm-uleb (fx- k 1) (cons 32 a))))))))
+         (mid (xa-obj-wasm-uleb tld (cons 32 (funcall sh sh last head)))))
+    (reverse (xa-wr-rev-app '(33 4 32 0 33 2 32 1 33 0 32 2 33 1 32 3 65 4 106 33 3 32 0 13 0 11) mid))))
+
+;; Unit selftest for all 7 R16 converged seals (Neon H1/H2/H3/H4/M1/M2 + Opus M1/M2/M3/LOW-1/LOW-2).
+(def- xa-wr-prov-selftest-r16 () !try
+  (let* ((p1 '(127)) (p2 '(127 127)) (l3 '(127 127 127)) (l7 '(127 127 127 127 127 127 127))
+         (is-rej (lambda (r) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                                  (fx>= (string-find (at r 1) "unrelocated constant address" 0) 0))))
+         ;; 1. Neon H2 + Opus M1: hash-consing + ordered memo key (38B PoC A, 44B PoC A4, 70B Opus PoC).
+         (h2a (xa-wr-st-ok-p p1 l3 '(32 0 33 3 3 64 32 0 4 64 65 0 33 0 32 3 33 0 65 0 33 3 32 0 33 3 11 32 0 13 0 11 32 0 40 2 0 26)))
+         (h2b (xa-wr-st-ok-p p1 l3 '(32 0 33 3 3 64 32 0 65 0 106 4 64 65 0 33 0 32 3 65 0 106 33 0 65 0 33 3 32 0 65 0 106 33 3 11 32 0 65 0 106 13 0 11)))
+         (om1 (xa-wr-st-ok-p p1 l7 '(32 0 65 0 32 0 27 33 4 32 0 33 5 32 0 65 0 32 0 27 33 6 32 0 33 7 3 64 32 0 4 64 65 5 33 4 32 0 65 0 32 0 27 33 4 65 5 33 6 32 0 65 0 32 0 27 33 6 11 32 0 13 0 11 32 4 40 2 0 26)))
+         ;; 2. Neon H1 + Opus M2: K=32 sequential loops, 10-tap & 25-tap swapped-ptr FIR, plus 25-hop NULL/const soundness pins.
+         (seq32 (xa-wr-prov-probe 25 32))
+         (fir10 (xa-wr-st-ok-p p2 (xa-wr-st-rep-i32 13 nil) (xa-wr-st-fir-body 10)))
+         (fir25 (xa-wr-st-ok-p p2 (xa-wr-st-rep-i32 28 nil) (xa-wr-st-fir-body 25)))
+         (mk-rot (lambda (self k a) (if (fx<= k 1) a (funcall self self (fx- k 1) (xa-obj-wasm-uleb k (cons 33 (xa-obj-wasm-uleb (fx- k 1) (cons 32 a))))))))
+         (rot-null (xa-wr-st-rej-p p1 (xa-wr-st-rep-i32 26 nil)
+                     (reverse (xa-wr-rev-app '(32 0 13 0 11 32 26 40 2 0 26) (funcall mk-rot mk-rot 25 '(26 33 0 65 64 3))))))
+         (rot-c4k (xa-wr-st-rej-p p1 (xa-wr-st-rep-i32 25 nil)
+                    (reverse (xa-wr-rev-app '(32 0 13 0 11 32 25 40 2 0 26) (funcall mk-rot mk-rot 25 '(64 3 1 33 32 128 65))))))
+         ;; 3. Neon H3 + Opus M3: memoized clear-al (C2a probe 24 & Opus M3 if; loop; unreachable; end; end).
+         (c2a (xa-wr-prov-probe 24 64))
+         (om3 (let* ((cp (lambda (self i a) (if (fx> i 65) a (funcall self self (fx+ i 1) (xa-obj-wasm-uleb i (cons 33 (cons 1 (cons 32 a))))))))
+                     (bd (reverse (xa-wr-st-rep-chunk 64 '(11 11 0 64 3 64 4 0 32) (funcall cp cp 2 nil)))))
+                (xa-wr-st-ok-p p1 (xa-wr-st-rep-i32 65 nil) bd)))
+         ;; 4. Neon H4: float -0.0, f32.div/f64.div, +/-Inf, NaN MUST REJECT; finite dyn div MUST ACCEPT.
+         (f1 (xa-wr-st-rej-p '(125) nil '(67 0 0 0 0 32 0 149 188 65 128 32 106 40 2 0 26)))
+         (f2 (xa-wr-st-rej-p '(124) nil '(68 0 0 0 0 0 0 0 0 32 0 163 189 167 65 128 32 106 40 2 0 26)))
+         (f3 (xa-wr-st-rej-p '(125) nil '(67 0 0 0 128 32 0 148 168 65 128 32 106 40 2 0 26)))
+         (f4 (xa-wr-st-rej-p '(125) nil '(67 0 0 0 128 32 0 149 168 65 128 32 106 40 2 0 26)))
+         (f5 (xa-wr-st-rej-p '(125) nil '(32 0 67 0 0 0 0 149 188 40 2 0 26)))
+         (f6 (xa-wr-st-rej-p '(125) nil '(32 0 67 0 0 128 127 146 188 40 2 0 26)))
+         (f7 (xa-wr-st-ok-p '(125) nil '(32 0 67 0 0 0 64 149 168 40 2 0 26)))
+         ;; 5. Neon M1: multi-value defined function returns (nr >= 2) direct call & call_indirect MUST REJECT.
+         (mv1 (funcall is-rej (xa-try (lambda ()
+                                        (xa-obj-wasm-emit-reloc
+                                          (list (cons 'types '((() (127 127)) (() ())))
+                                                (cons 'funcs (list (list 0 nil '(65 128 32 65 128 32)) (list 1 nil '(16 0 26 40 2 0 26)))))
+                                          (list (list "f" 0 1)) '("g" "f") '(nil nil) nil)))))
+         (mv2 (funcall is-rej (xa-try (lambda ()
+                                        (xa-obj-wasm-emit-reloc
+                                          (list (cons 'types '((() (127 127)) ((127) ())))
+                                                (cons 'table '(1 1)) (cons 'elems '((0 (0))))
+                                                (cons 'funcs (list (list 0 nil '(65 128 32 65 128 32)) (list 1 nil '(32 0 17 0 0 26 40 2 0 26)))))
+                                          (list (list "f" 0 1)) '("g" "f") '(nil nil) nil)))))
+         ;; 6. Neon M2: C3 toggled & C3-perm non-toggled strided br_table probes at M=16.
+         (c3 (xa-wr-prov-probe 26 16))
+         (c3p (xa-wr-prov-probe 27 16))
+         ;; 7. Opus LOW-1: unmodeled ref.null/ref.is_null & reachable stack underflow MUST REJECT; dead load MUST ACCEPT.
+         (rl1 (let ((r (xa-wr-st-run nil nil '(208 112 209 65 128 32 106 40 2 0 26))))
+                (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                     (fx>= (string-find (at r 1) "unsupported Wasm opcode" 0) 0))))
+         (rl2 (xa-wr-st-rej-p nil nil '(40 2 0 26)))
+         (rl3 (xa-wr-st-ok-p nil nil '(0 40 2 0 26))))
+    (list (and h2a h2b om1 seq32 fir10 fir25 rot-null rot-c4k c2a om3 f1 f2 f3 f4 f5 f6 f7 mv1 mv2 c3 c3p rl1 rl2 rl3)
+      h2a h2b om1 seq32 fir10 fir25 rot-null rot-c4k c2a om3 f1 f2 f3 f4 f5 f6 f7 mv1 mv2 c3 c3p rl1 rl2 rl3)))
+
+;; Helper running an open-world `call_indirect` relocatable Wasm spec with table `elem` entry 0 = fn 0 under `xa-try`.
+(def- xa-wr-st-run-ic (tys fns eidx nms dbgs) !try
+  (xa-try (lambda ()
+            (xa-obj-wasm-emit-reloc
+              (list (cons 'types tys) (cons 'table '(1 1)) (cons 'elems '((0 (0)))) (cons 'funcs fns))
+              (list (list "f" 0 eidx)) nms dbgs nil))))
+
+;; Unit selftest for R17 final 2-fix seals: all 9 Opus R16 float PoCs + f64.reinterpret_i64 + Neon idx199 + float accepts + open-world call_indirect (Neon R16 M1).
+(def- xa-wr-prov-selftest-r17 () !try
+  (let* ((is-rej (lambda (r) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                                  (fx>= (string-find (at r 1) "unrelocated constant address" 0) 0))))
+         (is-ok (lambda (r) (and (vecp r) (eq (at r 0) 'ok))))
+         ;; 1. All 9 Opus R16 float PoCs (A, B, C, E, F, G, H, I, J) + f64.reinterpret_i64 (+Inf/-0.0) + Neon idx199 MUST REJECT.
+         (pA (xa-wr-st-rej-p '(125) '(125) '(67 0 0 128 127 33 1 32 1 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pB (xa-wr-st-rej-p '(125) nil '(67 0 0 128 127 139 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pC (xa-wr-st-rej-p '(125) nil '(67 230 177 97 127 67 230 177 97 127 148 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pE (xa-wr-st-rej-p '(125 127) nil '(67 0 0 128 127 67 0 0 128 127 32 1 27 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pF (xa-wr-st-rej-p '(125) nil '(2 125 67 0 0 128 127 11 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pG (xa-wr-st-rej-p '(124) nil '(67 0 0 128 127 187 32 0 160 189 66 32 136 167 65 128 160 192 128 120 106 40 2 0 26)))
+         (pH (xa-wr-st-rej-p '(125) '(125) '(67 0 0 128 127 33 1 32 1 32 0 146 252 0 65 129 160 128 128 120 106 40 2 0 26)))
+         (pI (xa-wr-st-rej-p '(125) nil '(65 128 128 128 252 7 190 32 0 146 188 65 128 160 128 132 120 106 40 2 0 26)))
+         (pJ (xa-wr-st-rej-p '(125) nil '(65 128 128 128 128 120 190 32 0 148 168 65 128 32 106 40 2 0 26)))
+         (pI64 (xa-wr-st-rej-p '(124) nil '(66 128 128 128 128 128 128 128 248 255 0 191 32 0 160 189 66 32 136 167 65 128 160 192 128 120 106 40 2 0 26)))
+         (pJ64 (xa-wr-st-rej-p '(124) nil '(66 128 128 128 128 128 128 128 128 128 127 191 32 0 162 170 65 128 32 106 40 2 0 26)))
+         (idx199 (xa-wr-st-rej-p '(125 125) nil '(67 0 0 192 127 32 1 148 32 0 146 188 40 2 0 26)))
+         ;; 2. Float precision positive controls MUST ACCEPT: dyn * finite, dyn + finite, ptr + trunc(dyn * 4.0).
+         (ok-mul (xa-wr-st-ok-p '(125) nil '(32 0 67 0 0 128 64 148 168 40 2 0 26)))
+         (ok-add (xa-wr-st-ok-p '(125) nil '(32 0 67 0 0 192 63 146 168 40 2 0 26)))
+         (ok-ptr (xa-wr-st-ok-p '(127 125) nil '(32 0 32 1 67 0 0 128 64 148 168 106 40 2 0 26)))
+         ;; 3. Neon R16 M1 open-world `call_indirect` soundness pins: diverging/zero local table entry cannot hide post-call writes/loads.
+         (ic1 (funcall is-rej (xa-wr-st-run-ic '((() ()) ((127) ()))
+                                (list (list 0 nil '(0)) (list 1 nil '(32 0 17 0 0 65 128 32 65 239 253 223 153 1 54 2 0))) 1 '("g" "f") '(nil nil))))
+         (ic2 (funcall is-rej (xa-wr-st-run-ic '((() (127)) ((127) ()))
+                                (list (list 0 nil '(0)) (list 1 nil '(32 0 17 0 0 26 65 128 32 40 2 0 26))) 1 '("g" "f") '(nil nil))))
+         (ic3 (funcall is-ok (xa-wr-st-run-ic '((() (127)) ((127) ()))
+                               (list (list 0 nil '(0)) (list 1 nil '(32 0 17 0 0 40 2 0 26))) 1 '("g" "f") '(nil nil))))
+         (ic4 (funcall is-rej (xa-wr-st-run-ic '((() (127)) ((127) ()))
+                                (list (list 0 nil '(65 0)) (list 1 '(127) '(32 0 17 0 0 33 1 32 1 4 64 32 1 65 0 108 65 128 32 106 40 2 0 26 11))) 1 '("g" "f") '(nil nil))))
+         (ic5 (funcall is-rej (xa-wr-st-run-ic '((() (127)) ((127) (127)) ((127) ()))
+                                (list (list 0 nil '(0)) (list 1 nil '(32 0 19 0 0)) (list 2 nil '(32 0 16 1 26 65 128 32 40 2 0 26))) 2 '("g" "h" "f") '(nil nil nil)))))
+    (list (and pA pB pC pE pF pG pH pI pJ pI64 pJ64 idx199 ok-mul ok-add ok-ptr ic1 ic2 ic3 ic4 ic5)
+      pA pB pC pE pF pG pH pI pJ pI64 pJ64 idx199 ok-mul ok-add ok-ptr ic1 ic2 ic3 ic4 ic5)))
+
+;; Helper running a direct-call relocatable Wasm spec with single type `((127) ())` under `xa-try`.
+(def- xa-wr-st-run-m (fns eidx nms dbgs) !try
+  (xa-try (lambda ()
+            (xa-obj-wasm-emit-reloc
+              (list (cons 'types '(((127) ()))) (cons 'funcs fns))
+              (list (list "entry" 0 eidx)) nms dbgs nil))))
+
+;; Unit selftest for R18 final seals: Opus M1 duplicate structural types, Opus M2 int constant-absorbing ops, and Sol H1 returnability graph + probe 28.
+(def- xa-wr-prov-selftest-r18 () !try
+  (let* ((p1 '(127)) (p2 '(127 127))
+         (is-dup (lambda (r) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                                  (fx>= (string-find (at r 1) "duplicate structural function type" 0) 0))))
+         (is-rej (lambda (r) (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))
+                                  (fx>= (string-find (at r 1) "unrelocated constant address" 0) 0))))
+         (is-ok (lambda (r) (and (vecp r) (eq (at r 0) 'ok))))
+         ;; 1. Opus R17 M1: duplicate structural types in Type section MUST fail closed (return + arg PoCs); distinct types accept.
+         (m1-ret (funcall is-dup (xa-wr-st-run-ic '((() (127)) (() (127)))
+                                   (list (list 1 nil '(65 128 32)) (list 0 nil '(65 0 17 0 0 40 2 0)))
+                                   1 '("g" "f") (list nil (list (cons 0 (cons 'reloc-tbl 0)))))))
+         (m1-arg (funcall is-dup (xa-wr-st-run-ic '(((127) ()) ((127) ()) (() ()))
+                                   (list (list 1 nil '(32 0 65 183 38 54 2 0)) (list 2 nil '(65 128 32 65 0 17 0 0)))
+                                   1 '("g" "f") (list nil (list (cons 3 (cons 'reloc-tbl 0)))))))
+         (m1-ok (funcall is-ok (xa-wr-st-run-ic '((() (127)) ((127) (127)))
+                                 (list (list 0 nil '(65 0)) (list 1 nil '(32 0 17 0 0 26 32 0 40 2 0)))
+                                 1 '("g" "f") '(nil nil))))
+         ;; 2. Opus R17 M2: integer nonzero-constant annihilators (or -1, shr_s/rotl/rotr of -1, rem by +/-1) MUST REJECT; controls accept.
+         (m2-or1 (xa-wr-st-rej-p p1 nil '(32 0 65 127 114 65 129 32 106 40 2 0 26)))
+         (m2-or2 (xa-wr-st-rej-p p1 nil '(65 127 32 0 114 65 129 32 106 40 2 0 26)))
+         (m2-shrs (xa-wr-st-rej-p p1 nil '(65 127 32 0 117 65 129 32 106 40 2 0 26)))
+         (m2-rotl (xa-wr-st-rej-p p1 nil '(65 127 32 0 119 65 129 32 106 40 2 0 26)))
+         (m2-rotr (xa-wr-st-rej-p p1 nil '(65 127 32 0 120 65 129 32 106 40 2 0 26)))
+         (m2-remu (xa-wr-st-rej-p p1 nil '(32 0 65 1 112 65 128 32 106 40 2 0 26)))
+         (m2-rems1 (xa-wr-st-rej-p p1 nil '(32 0 65 1 111 65 128 32 106 40 2 0 26)))
+         (m2-remsm1 (xa-wr-st-rej-p p1 nil '(32 0 65 127 111 65 128 32 106 40 2 0 26)))
+         (m2-i64-or (xa-wr-st-rej-p '(126) nil '(32 0 66 127 132 167 65 129 32 106 40 2 0 26)))
+         (m2-i64-shrs (xa-wr-st-rej-p '(126) nil '(66 127 32 0 135 167 65 129 32 106 40 2 0 26)))
+         (m2-i64-remu (xa-wr-st-rej-p '(126) nil '(32 0 66 1 130 167 65 128 32 106 40 2 0 26)))
+         (m2-ok-rem (xa-wr-st-ok-p p2 nil '(32 0 32 1 65 8 112 65 4 108 106 40 2 0 26)))
+         (m2-ok-and (xa-wr-st-ok-p p2 nil '(32 0 65 127 32 1 117 113 40 2 0 26)))
+         (m2-ok-shrs (xa-wr-st-ok-p p2 nil '(32 0 32 1 117 40 2 0 26)))
+         ;; 3. Sol R17 H1: O(N) Horn-clause returnability graph correctness + Probe 28 functional pin.
+         (h1-self-div (funcall is-ok (xa-wr-st-run-m
+                                       (list (list 0 nil '(32 0 16 0)) (list 0 nil '(32 0 16 0 65 128 32 40 2 0 26)))
+                                       1 '("div" "entry") '(nil nil))))
+         (h1-mut-div (funcall is-ok (xa-wr-st-run-m
+                                      (list (list 0 nil '(32 0 16 1)) (list 0 nil '(32 0 16 0))
+                                            (list 0 nil '(32 0 16 0 65 128 32 40 2 0 26)))
+                                      2 '("a" "b" "entry") '(nil nil nil))))
+         (h1-mut-ret (funcall is-rej (xa-wr-st-run-m
+                                       (list (list 0 nil '(32 0 16 1)) (list 0 nil '(32 0 4 64 32 0 16 0 11))
+                                             (list 0 nil '(32 0 16 0 65 128 32 40 2 0 26)))
+                                       2 '("a" "b" "entry") '(nil nil nil))))
+         (h1-rcall (funcall is-rej (xa-wr-st-run-m
+                                     (list (list 0 nil '(32 0 18 1)) (list 0 nil '(32 0 4 64 32 0 16 0 11))
+                                           (list 0 nil '(32 0 16 0 65 128 32 40 2 0 26)))
+                                     2 '("a" "b" "entry") '(nil nil nil))))
+         (h1-br-skip (funcall is-rej (xa-wr-st-run-m
+                                       (list (list 0 nil '(32 0 16 0))
+                                             (list 0 nil '(2 64 32 0 4 64 32 0 16 0 11 12 0 11 65 128 32 40 2 0 26)))
+                                       1 '("div" "entry") '(nil nil))))
+         (h1-loop-div (funcall is-ok (xa-wr-st-run-m
+                                       (list (list 0 nil '(3 64 12 0 11))
+                                             (list 0 nil '(32 0 16 0 65 128 32 40 2 0 26)))
+                                       1 '("inf" "entry") '(nil nil))))
+         (h1-pr28 (xa-wr-prov-probe 28 64))
+         (h1-pr29 (xa-wr-prov-probe 29 64)))
+    (list (and m1-ret m1-arg m1-ok m2-or1 m2-or2 m2-shrs m2-rotl m2-rotr m2-remu m2-rems1 m2-remsm1
+               m2-i64-or m2-i64-shrs m2-i64-remu m2-ok-rem m2-ok-and m2-ok-shrs
+               h1-self-div h1-mut-div h1-mut-ret h1-rcall h1-br-skip h1-loop-div h1-pr28 h1-pr29)
+      m1-ret m1-arg m1-ok m2-or1 m2-or2 m2-shrs m2-rotl m2-rotr m2-remu m2-rems1 m2-remsm1
+      m2-i64-or m2-i64-shrs m2-i64-remu m2-ok-rem m2-ok-and m2-ok-shrs
+      h1-self-div h1-mut-div h1-mut-ret h1-rcall h1-br-skip h1-loop-div h1-pr28 h1-pr29)))
+
+;; Unit selftest for R19 Sol M2 4-bit lattice precision & soundness: small safe masks `< 4096` vs `-1`/negative/`>=4096`/computed annihilators.
+(def- xa-wr-prov-selftest-r19 () !try
+  (let* ((p1 '(127)) (p2 '(127 127))
+         (or-ok (xa-wr-st-ok-p p1 nil '(32 0 65 4 114 40 2 0 26)))
+         (or-comm (xa-wr-st-ok-p p1 nil '(65 4 32 0 114 40 2 0 26)))
+         (or-align (xa-wr-st-ok-p p1 nil '(32 0 65 3 114 65 1 106 40 2 0 26)))
+         (or-4095 (xa-wr-st-ok-p p1 nil '(32 0 65 255 31 114 40 2 0 26)))
+         (or-i64-ok (xa-wr-st-ok-p '(126) nil '(32 0 66 4 132 167 40 2 0 26)))
+         (or-ov-ok (xa-wr-st-ok-p p1 nil '(32 0 65 132 128 0 114 40 2 0 26)))
+         (or-jn-ok (xa-wr-st-ok-p p2 nil '(32 0 32 1 4 127 65 4 5 65 8 11 114 40 2 0 26)))
+         (or-jn-bad (xa-wr-st-rej-p p2 nil '(32 0 32 1 4 127 65 4 5 65 127 11 114 65 129 32 106 40 2 0 26)))
+         (or-ov-m1 (xa-wr-st-rej-p p1 nil '(32 0 65 255 127 114 65 129 32 106 40 2 0 26)))
+         (or-subm1 (xa-wr-st-rej-p p1 nil '(32 0 65 0 65 1 107 114 65 129 32 106 40 2 0 26)))
+         (or-ext8 (xa-wr-st-rej-p p1 nil '(32 0 65 255 1 192 114 65 129 32 106 40 2 0 26)))
+         (or-4096 (xa-wr-st-rej-p p1 nil '(32 0 65 128 32 114 40 2 0 26)))
+         (or-m2 (xa-wr-st-rej-p p1 nil '(32 0 65 126 114 65 130 32 106 40 2 0 26)))
+         (or-mnull (xa-wr-st-rej-p p2 nil '(32 1 4 127 65 0 5 32 0 11 65 4 114 40 2 0 26)))
+         (ld-4 (xa-wr-st-rej-p p1 nil '(65 4 40 2 0 26)))
+         (rotl-ok (xa-wr-st-ok-p p1 nil '(65 4 32 0 119 40 2 0 26)))
+         (shrs-ok (xa-wr-st-ok-p p1 nil '(65 4 32 0 117 40 2 0 26)))
+         (rotl-m1 (xa-wr-st-rej-p p1 nil '(65 0 65 1 107 32 0 119 65 129 32 106 40 2 0 26))))
+    (list (and or-ok or-comm or-align or-4095 or-i64-ok or-ov-ok or-jn-ok or-jn-bad or-ov-m1
+               or-subm1 or-ext8 or-4096 or-m2 or-mnull ld-4 rotl-ok shrs-ok rotl-m1)
+      or-ok or-comm or-align or-4095 or-i64-ok or-ov-ok or-jn-ok or-jn-bad or-ov-m1
+      or-subm1 or-ext8 or-4096 or-m2 or-mnull ld-4 rotl-ok shrs-ok rotl-m1)))
+
+;; Unit selftest for `--wasm-reloc` monotonic `(lver, cf-ep)` hint validation, O(N) alias refinement, O(1) delta join, and provenance rules.
+(def xa-wr-prov-selftest () !try
+  (let* ((p1 '(127)) (p2 '(127 127))
+         ;; 1. Stale `eqz(0)` across `block` with `local.set 0 = 0` (exact 12-insn repro).
+         (ok1 (xa-wr-st-rej-p p1 nil '(32 0 69 2 64 65 0 33 0 11 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 2. Stale `eqz(0)` across `block` with conditional `local.set 0 = 0` (`ltags[0] = 3`).
+         (ok2 (xa-wr-st-rej-p p2 nil '(32 0 69 2 64 32 1 4 64 65 0 33 0 11 11 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 3. Stale `eqz(0)` across `loop` with `local.set 0 = 0`.
+         (ok3 (xa-wr-st-rej-p p1 nil '(32 0 69 3 64 65 0 33 0 11 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 4. Stale `eqz(0)` across one-armed `if` (`ltags[0] = 3`).
+         (ok4 (xa-wr-st-rej-p p2 nil '(32 0 69 32 1 4 64 65 0 33 0 11 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 5a. Stale `loc(0)` across `block` feeding `local.set 1` (`eqm` stale alias).
+         (ok5a (xa-wr-st-rej-p p1 p1 '(32 0 2 64 65 0 33 0 11 33 1 32 1 69 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 5b. Straight-line stale `loc(0)` on stack after `local.set 0 = 0` feeding `local.set 1`.
+         (ok5b (xa-wr-st-rej-p p1 p1 '(32 0 65 0 33 0 33 1 32 1 69 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 5c. Straight-line `eqm` alias `1 -> 0` invalidated when `local.set 0 = 0`.
+         (ok5c (xa-wr-st-rej-p p1 p1 '(32 0 33 1 65 0 33 0 32 1 69 4 64 5 65 128 8 32 0 106 40 2 0 26 11)))
+         ;; 6. 256-local deep-stack rotation (256 gets + 256 sets in O(N)): local 255 gets dynamic p0 (OK), local 0 gets zero (REJ).
+         (locs255 (xa-wr-st-rep-i32 255 nil))
+         (rot-core (xa-wr-st-loc-seq 33 0 256 (xa-wr-st-loc-seq 32 0 256 nil)))
+         (rot-ok-body (reverse (cons 26 (cons 0 (cons 2 (cons 40 (xa-obj-wasm-uleb 255 (cons 32 rot-core))))))))
+         (rot-bad-body (reverse (cons 26 (cons 0 (cons 2 (cons 40 (xa-obj-wasm-uleb 0 (cons 32 rot-core))))))))
+         (ok6a (xa-wr-st-ok-p p1 locs255 rot-ok-body))
+         (ok6b (xa-wr-st-rej-p p1 locs255 rot-bad-body))
+         ;; 7. Straight-line `local.get 2; local.tee 0; i32.eqz; if ... else load(4 + l2) end` positive control.
+         (ok7 (xa-wr-st-ok-p p2 p1 '(32 1 4 64 32 0 33 2 11 32 2 34 0 69 4 64 5 65 4 32 2 106 40 2 0 26 11)))
+         ;; 8a-c. O(1) join/refine dedup across 256 copies + 256 `br_if` guards (dyn, may-zero eqz, may-zero taken, may-zero unrefined fallthrough).
+         (ok8a (xa-wr-prov-probe 0 256))
+         (ok8b (xa-wr-prov-probe 1 256))
+         (ok8c (xa-wr-prov-probe 2 256))
+         (ok8c-bad (xa-wr-prov-probe 3 256))
+         ;; 8d. Value-producing `(block (result i32))`: repeated `br_if 0` at same state with constant `rtag=4` must still reject.
+         (ok8d (xa-wr-st-rej-p p1 nil '(2 127 32 0 32 0 13 0 26 65 42 32 0 13 0 26 32 0 11 40 2 0 26)))
+         ;; 9. Fail-closed rejection of non-64, non-valtype block type byte (e.g. type index 0).
+         (r9 (xa-wr-st-run p1 nil '(2 0 11)))
+         (ok9 (and (vecp r9) (eq (at r9 0) 'err) (stringp (at r9 1))
+                (fx>= (string-find (at r9 1) "unsupported Wasm block type" 0) 0)))
+         (ext (xa-wr-prov-selftest-ext))
+         (ok-ext (car ext))
+         (r13 (xa-wr-prov-selftest-r13))
+         (ok-r13 (car r13))
+         (r15 (xa-wr-prov-selftest-r15))
+         (ok-r15 (car r15))
+         (r16 (xa-wr-prov-selftest-r16))
+         (ok-r16 (car r16))
+         (r17 (xa-wr-prov-selftest-r17))
+         (ok-r17 (car r17))
+         (r18 (xa-wr-prov-selftest-r18))
+         (ok-r18 (car r18))
+         (r19 (xa-wr-prov-selftest-r19))
+         (ok-r19 (car r19)))
+    (list (and ok1 ok2 ok3 ok4 ok5a ok5b ok5c ok6a ok6b ok7 ok8a ok8b ok8c ok8c-bad ok8d ok9 ok-ext ok-r13 ok-r15 ok-r16 ok-r17 ok-r18 ok-r19)
+      ok1 ok2 ok3 ok4 ok5a ok5b ok5c ok6a ok6b ok7 ok8a ok8b ok8c ok8c-bad ok8d ok9 ext r13 r15 r16 r17 r18 r19)))
