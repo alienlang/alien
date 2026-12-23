@@ -88,7 +88,7 @@
            (rc (if (fx< rlen win) (b/min-size lim (fx+ rlen off)) lim)))
       rc))
 
-  ;; Forward 7-byte word copy inside ring (valid whenever dst - src >= 7 and neither wraps).
+  ;; @opt-hot Forward 7-byte word copy inside ring (valid whenever dst - src >= 7 and neither wraps).
   (def- copy-fwd-u56 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
     (cond
       ((fx>= left 7) (copy-fwd-u56 (u8-vec-set-u56 ring dst (u8-vec-u56-at ring src)) (fx+ src 7) (fx+ dst 7) (fx- left 7)))
@@ -99,7 +99,7 @@
       ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))
       (t ring)))
 
-  ;; Forward 4-byte word copy inside ring (valid whenever dst - src >= 4 and neither wraps).
+  ;; @opt-hot Forward 4-byte word copy inside ring (valid whenever dst - src >= 4 and neither wraps).
   (def- copy-fwd-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
     (cond
       ((fx>= left 4) (copy-fwd-u32 (u8-vec-set-u32 ring dst (u8-vec-u32-at ring src)) (fx+ src 4) (fx+ dst 4) (fx- left 4)))
@@ -109,19 +109,19 @@
       ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))
       (t ring)))
 
-  ;; Byte-by-byte wrapping copy fallback for ring boundary crossings or short dist in {2, 3}.
+  ;; @opt-hot Byte-by-byte wrapping copy fallback for ring boundary crossings or short dist in {2, 3}.
   (def- copy-match-wrap ((j i64) (from i64) (left i64) (size i64) (ring !u8-vec)) -> !u8-vec
     (if (fx= left 0) ring
       (let ((v (u8-vec-ref ring from)) (q (fx+ j 1)) (r (fx+ from 1)))
         (copy-match-wrap (if (fx= q size) 0 q) (if (fx= r size) 0 r) (fx- left 1) size (u8-vec-set ring j v)))))
 
-  ;; Doubles an overlapping non-wrapping ring match using AVX2 u8-vec-copy once the initial d-byte seed is placed.
+  ;; @opt-hot Doubles an overlapping non-wrapping ring match using AVX2 u8-vec-copy once the initial d-byte seed is placed.
   (def- copy-overlap-avx ((ring !u8-vec) (base i64) (done i64) (k i64)) -> !u8-vec
     (if (fx>= done k) ring
       (let ((chunk (b/min-size done (fx- k done))))
         (copy-overlap-avx (u8-vec-copy ring (fx+ base done) ring base chunk) base (fx+ done chunk) k))))
 
-  ;; Mirrors a validated match into the circular history ring, using SIMD/word fast paths when non-wrapping.
+  ;; @opt-hot Mirrors a validated match into the circular history ring, using SIMD/word fast paths when non-wrapping.
   (def- copy-match-ring ((rpos i64) (k i64) (d i64) (size i64) (ring !u8-vec)) -> !u8-vec
     (let* ((f0 (fx- rpos d)) (from (if (fx< f0 0) (fx+ f0 size) f0)))
       (cond
@@ -138,7 +138,7 @@
         ((fx<= (fx+ rpos k) from) (u8-vec-copy ring rpos ring from k))
         (t (copy-match-wrap rpos from k size ring)))))
 
-  ;; Inner 4x-unrolled 7-byte ring->strbuf flush (interleaved so 0 register spills; BCE-guarded by flush-ring-u56).
+  ;; @opt-hot Inner 4x-unrolled 7-byte ring->strbuf flush (interleaved so 0 register spills; BCE-guarded by flush-ring-u56).
   (def- flush-ring-u56-loop ((r &u8-vec) (i i64) (end i64) (dst !strbuf)) -> !strbuf
     (cond
       ((fx<= (fx+ i 28) end)
@@ -471,7 +471,7 @@
         (dec-rep s end p2 r2 c2 st ps (fx+ (fxshl st 4) ps) v2))))
 
   ;; Copies k bytes from ring[rpos-d..] into ring[rpos..rpos+k) when caller guarantees rpos + 273 <= rlen (no write wrap).
-  ;; Always writes exact length k (zero slop past rpos + k, preserving live wrapped dictionary history!).
+  ;; @opt-hot Always writes exact length k (zero slop past rpos + k, preserving live wrapped dictionary history!).
   (def- copy-match-nowrap ((rpos i64) (k i64) (d i64) (rlen i64) (ring !u8-vec)) -> !u8-vec
     (let ((from (fx- rpos d)))
       (if (fx>= from 0)
@@ -521,7 +521,7 @@
                   (fxor base (fxor (fxshl q1 16) (fxshl (fxand (fxshl pred 1) 255) 25))) v1)
                 (lit-plain-bits-f s p1 r1 c1 (fxor base (fxshl q1 16)) v1))))))))
 
-  ;; Fast-path 6-param length decoder (0 TLS spills, 100% nogc __pwf): lp packs lbase(4..) | ps(0..3).
+  ;; @opt-hot Fast-path 6-param length decoder (0 TLS spills, 100% nogc __pwf): lp packs lbase(4..) | ps(0..3).
   (def- decode-len-f ((s str) (p i64) (range i64) (code i64) (lp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 1862)
       (save-rc v -1 range code 2)
@@ -540,7 +540,7 @@
                   (save-rc v7 p7 r7 c7 (fx+ 18 (fx- q8 256)))))))))))
 
   ;; Fast-path 6-param direct-bits + unrolled 4-bit alignment tail (0 TLS spills, 100% nogc __pwf, 0 v.len checks!).
-  ;; Caller pre-stores k in v[3], nstate in v[4], and dbase in v[11]; nm packs n (bits 0..5) | (mid << 6).
+  ;; @opt-hot Caller pre-stores k in v[3], nstate in v[4], and dbase in v[11]; nm packs n (bits 0..5) | (mid << 6).
   (def- direct-bits-align-f ((s str) (p i64) (range i64) (code i64) (nm i64) (v !i32-vec)) -> !i32-vec
     (let ((n (fxand nm 63)) (mid (fxshr nm 6)))
       (if (fx= n 0)
@@ -567,7 +567,7 @@
               (direct-bits-align-f s p1 r1 c1 (fxor (fx- n 1) (fxshl (fxor (fxshl mid 1) b) 6)) v)))))))
 
   ;; Fast-path 6-param unified distance decoder handling ALL slots 0..63 (0 TLS spills, 100% nogc __pwf):
-  ;; ks packs (k << 4) | nstate.
+  ;; @opt-hot ks packs (k << 4) | nstate.
   (def- dec-dist-f ((s str) (p i64) (range i64) (code i64) (ks i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 1862)
       (save-rc v -1 range code (fxshr ks 4))
@@ -594,7 +594,7 @@
                     ((v2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set v1 3 k) 4 nstate) 11 (as-s32 dbase))))
                (direct-bits-align-f s p1 r1 c1 (fx- n 4) v2))))))))
 
-  ;; Fast-path 6-param repeat match decoder (0 TLS spills, 100% nogc __pwf): sp packs (state << 4) | ps.
+  ;; @opt-hot Fast-path 6-param repeat match decoder (0 TLS spills, 100% nogc __pwf): sp packs (state << 4) | ps.
   (def- dec-rep-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 1862)
       (save-rc v -1 range code 1)
@@ -618,7 +618,7 @@
                      ((v6 !i32-vec) (decode-len-f s p3 r3 c3 (fxor 21568 ps) v5)))
                 (i32-vec-set (i32-vec-set v6 4 (rep-st st)) 10 d))))))))
 
-  ;; Fast-path 6-param nogc __pwf unified match decoder (0 TLS spills!): sp packs (state << 4) | ps.
+  ;; @opt-hot Fast-path 6-param nogc __pwf unified match decoder (0 TLS spills!): sp packs (state << 4) | ps.
   (def- dec-match-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !i32-vec)) -> !i32-vec
     (if (fx< (i32-vec-len v) 1862)
       (save-rc v -1 range code 2)
@@ -697,8 +697,14 @@
                (dec-bit-if-f s p range code v0 (fx+ 16 sp) p1 r1 c1 v1
                  (let* ((prev (if (fx= dp 0) 0 (u8-vec-ref ring (if (fx= rpos 0) (fx- rlen 1) (fx- rpos 1)))))
                         (lbase (fx+ 1862 (fx* 768 (fxshr prev 5)))) (nstate (lit-st state)))
-                   (if (fx< state 7)
-                     (let* (((v2 !i32-vec) (lit-plain-bits-f s p1 r1 c1 (fxor lbase 65536) v1))
+                   (if (and (fx>= state 7) (fx> (fx+ 1 (as-u32 (i32-vec-ref v1 5))) (if (fx< dp win) dp win)))
+                     (dec-fast-exit ctx s p1 r1 c1 dp rpos state 3 v1 ring dst1)
+                     (let* (((v2 !i32-vec)
+                             (if (fx< state 7)
+                               (lit-plain-bits-f s p1 r1 c1 (fxor lbase 65536) v1)
+                               (let ((f0 (fx- rpos (fx+ 1 (as-u32 (i32-vec-ref v1 5))))))
+                                 (lit-match-bits-f s p1 r1 c1
+                                   (fxor lbase (fxor 65536 (fxshl (u8-vec-ref ring (if (fx< f0 0) (fx+ f0 rlen) f0)) 25))) v1))))
                             (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1)))
                             (c2 (as-u32 (i32-vec-ref v2 2))) (val (i32-vec-ref v2 3))
                             (rp1 (let ((x (fx+ rpos 1))) (if (fx= x rlen) 0 x)))
@@ -706,21 +712,7 @@
                             (rl1 (let ((a (fx- rlen 273)) (b (fx+ rp1 (fx- (fx- flim ol2) 273)))) (if (fx< a b) a b))))
                        (dec-fast-std ctx s p2 r2 c2 (fx+ dp 1) rp1 rl1 nstate
                                      (i32-vec-set (i32-vec-set v2 12 rp1) 13 ol2)
-                                     (u8-vec-set ring rpos val) (strbuf-push-byte! dst1 val)))
-                     (let ((rep (fx+ 1 (as-u32 (i32-vec-ref v1 5)))) (span (if (fx< dp win) dp win)))
-                       (if (fx> rep span)
-                         (dec-fast-exit ctx s p1 r1 c1 dp rpos state 3 v1 ring dst1)
-                         (let* ((f0 (fx- rpos rep))
-                                ((v2 !i32-vec) (lit-match-bits-f s p1 r1 c1
-                                                 (fxor lbase (fxor 65536 (fxshl (u8-vec-ref ring (if (fx< f0 0) (fx+ f0 rlen) f0)) 25))) v1))
-                                (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1)))
-                                (c2 (as-u32 (i32-vec-ref v2 2))) (val (i32-vec-ref v2 3))
-                                (rp1 (let ((x (fx+ rpos 1))) (if (fx= x rlen) 0 x)))
-                                (ol2 (fx+ olen1 1))
-                                (rl1 (let ((a (fx- rlen 273)) (b (fx+ rp1 (fx- (fx- flim ol2) 273)))) (if (fx< a b) a b))))
-                           (dec-fast-std ctx s p2 r2 c2 (fx+ dp 1) rp1 rl1 nstate
-                                         (i32-vec-set (i32-vec-set v2 12 rp1) 13 ol2)
-                                         (u8-vec-set ring rpos val) (strbuf-push-byte! dst1 val)))))))
+                                     (u8-vec-set ring rpos val) (strbuf-push-byte! dst1 val)))))
                  (let* (((v2 !i32-vec) (dec-match-f s p1 r1 c1 sp v1))
                         (p2 (i32-vec-ref v2 0)) (r2 (as-u32 (i32-vec-ref v2 1)))
                         (c2 (as-u32 (i32-vec-ref v2 2))) (k (i32-vec-ref v2 3))
@@ -788,7 +780,7 @@
                   (out/Invalid "lzma: invalid end marker")))))))))
 
   ;; Main direct self-tail-recursive LZMA1/LZMA2 decoder (O(1) stack on Wasm32 across arbitrary chunk counts).
-  ;; Handles flat standard-props fast steps inline without mutual recursion; non-flat ring streams bound dec-fast-std entries.
+  ;; @opt-hot Handles flat standard-props fast steps inline without mutual recursion; non-flat ring streams bound dec-fast-std entries.
   (def- dec-loop ((seg Segment) (s str) (end i64) (flim i64) (pcfg i64)
                   (p i64) (range i64) (code i64) (dp i64) (rpos i64) (rlen i64) (olen i64) (state i64)
                   (v !i32-vec) (ring !u8-vec) (dst !strbuf)) -> out/Emit
