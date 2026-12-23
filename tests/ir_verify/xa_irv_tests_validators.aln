@@ -2168,298 +2168,82 @@
 (def- xav-pol-strpar-rt-dump ((cal str) (msetup list)) -> list
   (xav-pol-strpar-rt-tgt-dump cal "rt_b_str" msetup))
 
+;; Shared x86-64 `[str + 6]` policy builders: `pro + mid + sink` (`gc=0` or `gc=2`) and wrapper helper.
+(def- xav-s6-pol-fn ((nm str) (gc i64) (mid list)) -> list
+  (let ((pro (if (fx= gc 0) '((18 5) (1 5 4) (20 0) (12 4 8)) '((18 5) (1 5 4) (20 2) (12 4 16))))
+        (sink '((2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
+    (xav-pol-dump nm 2 (append (cons (list 0 nm) pro) (append mid sink)))))
+
 ;; Positive x86-64 MIR tests pinning sound `t2`-returning `rt_*` helpers and `fn-strret`.
 (def xav-pol-pos-str6-cases () -> list
-  (let ((sink '((2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
-                (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-        (pro '((18 5) (1 5 4) (20 0) (12 4 8))))
+  (let ((x0 '((15 7 "xstr_0") (11 7 2))))
     (list
-      ;; `rt_b_str` with `rdi` in `utv` returns `t2`: `[rax + 6]` -> `lea -1` -> `shl 3`.
       (list "x64-pos-str-len6-rt-b-str" nil
         (xav-pol-dump "xfn_s6p1" 2
-          '((0 "xfn_s6p1") (18 5) (1 5 4) (20 0) (12 4 8)
-            (15 7 "xstr_0") (11 7 2) (9 "rt_b_str")
-            (2 2 0 6) (14 1 2 -1) (12 1 1) (34 1 3) (1 6 1) (1 7 0)
-            (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
-      ;; `rt_b_string_append` with constant `argc = 2` returns fresh `t2`.
+          '((0 "xfn_s6p1") (18 5) (1 5 4) (20 0) (12 4 8) (15 7 "xstr_0") (11 7 2) (9 "rt_b_str")
+            (2 2 0 6) (14 1 2 -1) (12 1 1) (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
       (list "x64-pos-str-len6-str-append-argc2" nil
-        (xav-pol-dump "xfn_s6p2" 2
-          (append '((0 "xfn_s6p2") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (15 0 "xstr_0") (11 0 2) (3 4 0 0) (3 4 8 0)
-                    (4 7 2) (14 6 4 0) (9 "rt_b_string_append"))
-                  sink)))
-      ;; Straight-line user wrapper around `rt_b_str` propagates `t2` when `rdi` is in `utv`.
-      (list "x64-pos-str-len6-user-wrapper" nil
-        (xav-pol-strret-wrap-dump "xfn_s6p3" "xfn_s6p3_w"
-          '((9 "rt_b_str")) '((15 7 "xstr_0") (11 7 2))))
-      ;; `rt_str_append2` with both `rdi` and `rsi` in `utv` returns `t2`.
-      (list "x64-pos-str-len6-str-append2" nil
-        (xav-pol-dump "xfn_s6p4" 2
-          (append (cons '(0 "xfn_s6p4") pro)
-                  (append '((15 7 "xstr_0") (11 7 2) (1 6 7) (9 "rt_str_append2")) sink))))
-      ;; Raw interior pointer `lea rdx, [rdi + 5]` (`vk = 2`): `[rdx + 6]` stays `any`.
+        (xav-s6-pol-fn "xfn_s6p2" 2 '((15 0 "xstr_0") (11 0 2) (3 4 0 0) (3 4 8 0) (4 7 2) (14 6 4 0) (9 "rt_b_string_append"))))
+      (list "x64-pos-str-len6-user-wrapper" nil (xav-pol-strret-wrap-dump "xfn_s6p3" "xfn_s6p3_w" '((9 "rt_b_str")) x0))
+      (list "x64-pos-str-len6-str-append2" nil (xav-s6-pol-fn "xfn_s6p4" 0 '((15 7 "xstr_0") (11 7 2) (1 6 7) (9 "rt_str_append2"))))
       (list "x64-pos-raw-base-off6-stays-any" nil
-        (xav-pol-dump "xfn_s6p5" 2
-          '((0 "xfn_s6p5") (18 5) (1 5 4) (20 0) (12 4 8)
-            (14 2 7 5) (2 6 2 6) (9 "rt_b_char_code_at")
-            (1 4 5) (19 5) (21))))
-      ;; `strpar` propagates `t2` from `rt_b_str` when caller `rdi` is in `utv`.
-      (list "x64-pos-str-len6-strpar-rt-utv" nil
-        (xav-pol-strpar-rt-dump "xfn_s6sp_p" '((15 7 "xstr_0") (11 7 2))))
-      ;; `strpar` checks `utv` (`v0`), not `t2` (`t0`): fixnum `0` in `rdi`.
-      (list "x64-pos-str-len6-strpar-rt-fixnum-utv" nil
-        (xav-pol-strpar-rt-dump "xfn_s6sp_p2" '((4 7 0))))
-      ;; `strpar` propagates `rt_b_strbuf_to_str` (`rreq = 0`) with `any` `rdi`.
-      (list "x64-pos-str-len6-strpar-sbs-any" nil
-        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_p3" "rt_b_strbuf_to_str" '((2 7 6 0))))
-      ;; `rt_b_substring` with `rdi` in `utv` returns `t2`.
-      (list "x64-pos-str-len6-rt-b-substring" nil
-        (xav-pol-dump "xfn_s6p6" 2
-          (append (cons '(0 "xfn_s6p6") pro)
-                  (append '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0) (9 "rt_b_substring"))
-                          sink))))
-      ;; `rt_b_strbuf_to_str` (`rreq = 0`) returns `t2` even when `rdi` is `any`.
-      (list "x64-pos-str-len6-rt-b-strbuf-to-str" nil
-        (xav-pol-dump "xfn_s6p7" 2
-          (append (cons '(0 "xfn_s6p7") pro)
-                  (append '((2 7 6 0) (9 "rt_b_strbuf_to_str")) sink))))
-      ;; `rt_fbip_strbuf_to_str` with `rdi` in `utv` returns `t2`.
-      (list "x64-pos-str-len6-fbip-sbs" nil
-        (xav-pol-dump "xfn_s6p11" 2
-          (append (cons '(0 "xfn_s6p11") pro)
-                  (append '((15 7 "xstr_0") (11 7 2) (9 "rt_fbip_strbuf_to_str")) sink))))
-      ;; `rt_b_string_append` with constant `argc = 0` and null `argv` returns `t2`.
-      (list "x64-pos-str-len6-str-append-argc0" nil
-        (xav-pol-dump "xfn_s6p8" 2
-          (append (cons '(0 "xfn_s6p8") pro)
-                  (append '((4 7 0) (4 6 0) (9 "rt_b_string_append")) sink))))
-      ;; `utv` register spill (op `3`) + reload from `[rbp - 16]` feeds `rt_b_str`.
-      (list "x64-pos-str-len6-utv-reg-spill" nil
-        (xav-pol-dump "xfn_s6p9" 2
-          (append '((0 "xfn_s6p9") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (4 0 0) (3 5 -16 0) (3 5 -24 0) (2 7 5 -16) (9 "rt_b_str"))
-                  sink)))
-      ;; A wrapper with `req = 0` returns `t2` with an `any` argument.
-      (list "x64-pos-str-len6-wrap-sbs-any" nil
-        (xav-pol-strret-wrap-dump "xfn_s6p12" "xfn_s6p12_w"
-          '((9 "rt_b_strbuf_to_str")) '((2 7 6 0))))
-      ;; A fixnum is `utv`, not `t2`, and suffices for `rt_b_str`.
-      (list "x64-pos-str-len6-wrap-fixnum-utv" nil
-        (xav-pol-strret-wrap-dump "xfn_s6p13" "xfn_s6p13_w"
-          '((9 "rt_b_str")) '((4 7 0))))
-      ;; Both `utv` arguments satisfy the `rt_str_append2` wrapper mask.
-      (list "x64-pos-str-len6-wrap-append2-utv" nil
-        (xav-pol-strret-wrap-dump "xfn_s6p14" "xfn_s6p14_w"
-          '((9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7))))
+        (xav-pol-dump "xfn_s6p5" 2 '((0 "xfn_s6p5") (18 5) (1 5 4) (20 0) (12 4 8) (14 2 7 5) (2 6 2 6) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
+      (list "x64-pos-str-len6-strpar-rt-utv" nil (xav-pol-strpar-rt-dump "xfn_s6sp_p" x0))
+      (list "x64-pos-str-len6-strpar-rt-fixnum-utv" nil (xav-pol-strpar-rt-dump "xfn_s6sp_p2" '((4 7 0))))
+      (list "x64-pos-str-len6-strpar-sbs-any" nil (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_p3" "rt_b_strbuf_to_str" '((2 7 6 0))))
+      (list "x64-pos-str-len6-rt-b-substring" nil (xav-s6-pol-fn "xfn_s6p6" 0 '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0) (9 "rt_b_substring"))))
+      (list "x64-pos-str-len6-rt-b-strbuf-to-str" nil (xav-s6-pol-fn "xfn_s6p7" 0 '((2 7 6 0) (9 "rt_b_strbuf_to_str"))))
+      (list "x64-pos-str-len6-fbip-sbs" nil (xav-s6-pol-fn "xfn_s6p11" 0 '((15 7 "xstr_0") (11 7 2) (9 "rt_fbip_strbuf_to_str"))))
+      (list "x64-pos-str-len6-str-append-argc0" nil (xav-s6-pol-fn "xfn_s6p8" 0 '((4 7 0) (4 6 0) (9 "rt_b_string_append"))))
+      (list "x64-pos-str-len6-utv-reg-spill" nil (xav-s6-pol-fn "xfn_s6p9" 2 '((4 0 0) (3 5 -16 0) (3 5 -24 0) (2 7 5 -16) (9 "rt_b_str"))))
+      (list "x64-pos-str-len6-wrap-sbs-any" nil (xav-pol-strret-wrap-dump "xfn_s6p12" "xfn_s6p12_w" '((9 "rt_b_strbuf_to_str")) '((2 7 6 0))))
+      (list "x64-pos-str-len6-wrap-fixnum-utv" nil (xav-pol-strret-wrap-dump "xfn_s6p13" "xfn_s6p13_w" '((9 "rt_b_str")) '((4 7 0))))
+      (list "x64-pos-str-len6-wrap-append2-utv" nil (xav-pol-strret-wrap-dump "xfn_s6p14" "xfn_s6p14_w" '((9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7))))
       (list "x64-pos-str-len6-str-append-argc2-far" nil
-        (xav-pol-dump "xfn_s6p15" 2
-          (append '((0 "xfn_s6p15") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (15 0 "xstr_0") (11 0 2) (3 4 0 0) (3 4 8 0) (4 7 2))
-                  (xav-rep-ins '(4 11 7) 4
-                    (append '((14 6 4 0) (9 "rt_b_string_append")) sink)))))
-      ;; `utv` immediate spill (op `142`) + reload from `[rbp - 16]` feeds `rt_b_str`.
-      (list "x64-pos-str-len6-utv-imm-spill" nil
-        (xav-pol-dump "xfn_s6p10" 2
-          (append '((0 "xfn_s6p10") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (142 5 -16 7) (142 5 -24 7) (2 7 5 -16) (9 "rt_b_str"))
-                  sink))))))
+        (xav-s6-pol-fn "xfn_s6p15" 2 (append '((15 0 "xstr_0") (11 0 2) (3 4 0 0) (3 4 8 0) (4 7 2)) (xav-rep-ins '(4 11 7) 4 '((14 6 4 0) (9 "rt_b_string_append"))))))
+      (list "x64-pos-str-len6-utv-imm-spill" nil (xav-s6-pol-fn "xfn_s6p10" 2 '((142 5 -16 7) (142 5 -24 7) (2 7 5 -16) (9 "rt_b_str")))))))
 
-;; Additional negative x86-64 MIR tests pinning `rt-t2-req`, `argc` window/start, wrapper
-;; branch/jump-table/fuel stops, and interprocedural `strpar` `utv` gating.
-(def- xav-pol-neg-str6-extra-cases () -> list
-  (let ((err "raw/unboxed value passed in rsi to rt_b_char_code_at")
-        (sink '((2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
-                (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-        (pro '((18 5) (1 5 4) (20 0) (12 4 8))))
-    (list
-      (list "x64-neg-str-len6-fbip-sbs-no-utv" nil
-        (xav-pol-dump "xfn_s6n13" 2
-          (append (cons '(0 "xfn_s6n13") pro)
-                  (append '((2 7 6 0) (9 "rt_fbip_strbuf_to_str")) sink)))
-        err)
-      (list "x64-neg-str-len6-rt-f64-box" nil
-        (xav-pol-dump "xfn_s6n14" 2
-          (append (cons '(0 "xfn_s6n14") pro)
-                  (append '((4 7 0) (9 "rt_f64_box")) sink)))
-        err)
-      (list "x64-neg-str-len6-str-append2-no-rdi-utv" nil
-        (xav-pol-dump "xfn_s6n15" 2
-          (append (cons '(0 "xfn_s6n15") pro)
-                  (append '((2 7 6 0) (15 6 "xstr_0") (11 6 2) (9 "rt_str_append2")) sink)))
-        err)
-      (list "x64-neg-str-len6-rt-str-range-to-sym" nil
-        (xav-pol-dump "xfn_s6n16" 2
-          (append (cons '(0 "xfn_s6n16") pro)
-                  (append '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0)
-                            (9 "rt_str_range_to_sym"))
-                          sink)))
-        err)
-      (list "x64-neg-str-len6-rt-i64-to-val" nil
-        (xav-pol-dump "xfn_s6n17" 2
-          (append (cons '(0 "xfn_s6n17") pro)
-                  (append '((4 7 0) (4 6 0) (9 "rt_i64_to_val")) sink)))
-        err)
-      (list "x64-neg-str-len6-str-append-window-exhaust" nil
-        (xav-pol-dump "xfn_s6n18" 2
-          (append '((0 "xfn_s6n18") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1))
-                  (xav-rep-ins '(4 11 7) 7
-                    (append '((14 6 4 0) (9 "rt_b_string_append")) sink))))
-        err)
-      (list "x64-neg-str-len6-str-append-scan-start" nil
-        (xav-pol-dump "xfn_s6n19" 2
-          (append '((0 "xfn_s6n19") (18 5) (1 5 4) (20 2) (12 4 16)
-                    (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (14 6 4 0)
-                    (4 7 2) (4 7 1) (9 "rt_b_string_append"))
-                  sink))
-        err)
-      (list "x64-neg-str-len6-wrap-jccs-before" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n20" "xfn_s6n20_w"
-          '((4 11 7) (10 11 0) (6 "e" ".Lw_j6b") (9 "rt_b_str")
-            (1 4 5) (19 5) (21) (0 ".Lw_j6b") (2 0 6 0))
-          '((15 7 "xstr_0") (11 7 2)))
-        err)
-      (list "x64-neg-str-len6-wrap-jccs-after" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n21" "xfn_s6n21_w"
-          '((4 11 7) (10 11 0) (9 "rt_b_str") (6 "e" ".Lw_j6a")
-            (1 4 5) (19 5) (21) (0 ".Lw_j6a") (2 0 6 0))
-          '((15 7 "xstr_0") (11 7 2)))
-        err)
-      (list "x64-neg-str-len6-wrap-jmp-after" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n22" "xfn_s6n22_w"
-          '((9 "rt_b_str") (7 ".Lw_j7a") (1 4 5) (19 5) (21) (0 ".Lw_j7a") (2 0 6 0))
-          '((15 7 "xstr_0") (11 7 2)))
-        err)
-      (list "x64-neg-str-len6-wrap-jmps-after" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n23" "xfn_s6n23_w"
-          '((9 "rt_b_str") (8 ".Lw_j8a") (1 4 5) (19 5) (21) (0 ".Lw_j8a") (2 0 6 0))
-          '((15 7 "xstr_0") (11 7 2)))
-        err)
-      (list "x64-neg-str-len6-wrap-jmpr-after" nil
-        (xav-pol-strret-wrap-ext-dump "xfn_s6n24" "xfn_s6n24_w"
-          '((9 "rt_b_str") (4 1 0) (15 11 "xjtbl_s6w24") (44 11 11 1) (60 11)
-            (1 4 5) (19 5) (21) (0 "xjta_s6w24") (2 0 6 0))
-          '((15 7 "xstr_0") (11 7 2))
-          '(("xjtbl_s6w24" "xjta_s6w24")))
-        err)
-      (list "x64-neg-str-len6-wrap-fuel-exhaust" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n25" "xfn_s6n25_w"
-          (cons '(9 "rt_b_str") (xav-rep-ins '(4 11 7) 9 '((2 0 6 0))))
-          '((15 7 "xstr_0") (11 7 2)))
-        err)
-      (list "x64-neg-str-len6-strpar-rt-no-utv" nil
-        (xav-pol-strpar-rt-dump "xfn_s6sp_n" '((2 7 6 0)))
-        err)
-      (list "x64-neg-str-len6-strpar-append2-no-rsi" nil
-        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n2" "rt_str_append2"
-          '((15 7 "xstr_0") (11 7 2) (2 6 6 0)))
-        err)
-      (list "x64-neg-str-len6-rt-b-substring-no-utv" nil
-        (xav-pol-dump "xfn_s6n26" 2
-          (append (cons '(0 "xfn_s6n26") pro)
-                  (append '((2 7 6 0) (4 6 0) (4 2 0) (9 "rt_b_substring")) sink)))
-        err)
-      (list "x64-neg-str-len6-wrap-append2-no-rsi" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n27" "xfn_s6n27_w"
-          '((9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (2 6 6 0)))
-        err)
-      (list "x64-neg-str-len6-wrap-append2-no-rdi" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n28" "xfn_s6n28_w"
-          '((9 "rt_str_append2")) '((2 7 6 0) (15 6 "xstr_0") (11 6 2)))
-        err)
-      (list "x64-neg-str-len6-wrap-append2-clob-rdi" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n29" "xfn_s6n29_w"
-          '((2 7 6 0) (9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7)))
-        err)
-      (list "x64-neg-str-len6-wrap-append2-clob-rsi" nil
-        (xav-pol-strret-wrap-dump "xfn_s6n30" "xfn_s6n30_w"
-          '((2 6 6 0) (9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7)))
-        err)
-      (list "x64-neg-str-len6-strpar-append2-no-rdi" nil
-        (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n3" "rt_str_append2"
-          '((2 7 6 0) (15 6 "xstr_0") (11 6 2)))
-        err))))
-
-;; Negative x86-64 MIR tests pinning `[str + 6]` raw rejection and `t2`-return guards.
+;; Negative x86-64 MIR tests pinning `[str + 6]` raw rejection, `rt-t2-req`, `argc` window, wrapper stops & `strpar`.
 (def xav-pol-neg-str6-cases () -> list
-  (let ((err "raw/unboxed value passed in rsi to rt_b_char_code_at"))
-    (append
-      (list
-        (list "x64-neg-str-len6-unshifted-val" nil
-          (xav-pol-dump "xfn_s6n1" 2
-            '((0 "xfn_s6n1") (18 5) (1 5 4) (20 0) (12 4 8)
-              (15 7 "xstr_0") (11 7 2) (2 6 7 6) (9 "rt_b_char_code_at")
-              (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-rt-b-str-no-utv" nil
-          (xav-pol-dump "xfn_s6n2" 2
-            '((0 "xfn_s6n2") (18 5) (1 5 4) (20 0) (12 4 8)
-              (2 7 6 0) (9 "rt_b_str")
-              (2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
-              (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-str-append-argc1" nil
-          (xav-pol-dump "xfn_s6n3" 2
-            '((0 "xfn_s6n3") (18 5) (1 5 4) (20 2) (12 4 16)
-              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (14 6 4 0)
-              (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1) (34 1 3)
-              (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-wrap-clob-rdi" nil
-          (xav-pol-strret-wrap-dump "xfn_s6n4" "xfn_s6n4_w"
-            '((2 7 6 0) (9 "rt_b_str")) '((15 7 "xstr_0") (11 7 2)))
-          err)
-        (list "x64-neg-str-len6-wrap-clob-rax" nil
-          (xav-pol-strret-wrap-dump "xfn_s6n5" "xfn_s6n5_w"
-            '((9 "rt_b_str") (2 0 6 0)) '((15 7 "xstr_0") (11 7 2)))
-          err)
-        (list "x64-neg-str-len6-wrap-no-utv" nil
-          (xav-pol-strret-wrap-dump "xfn_s6n6" "xfn_s6n6_w"
-            '((9 "rt_b_str")) '((2 7 6 0)))
-          err)
-        (list "x64-neg-str-len6-str-append2-no-rsi-utv" nil
-          (xav-pol-dump "xfn_s6n7" 2
-            '((0 "xfn_s6n7") (18 5) (1 5 4) (20 0) (12 4 8)
-              (15 7 "xstr_0") (11 7 2) (2 6 6 0) (9 "rt_str_append2")
-              (2 2 0 6) (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0)
-              (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-str-append-dst-reg" nil
-          (xav-pol-dump "xfn_s6n8" 2
-            '((0 "xfn_s6n8") (18 5) (1 5 4) (20 2) (12 4 16)
-              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (4 11 2)
-              (14 6 4 0) (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1)
-              (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-str-append-lbl-stop" nil
-          (xav-pol-dump "xfn_s6n9" 2
-            '((0 "xfn_s6n9") (18 5) (1 5 4) (20 2) (12 4 16)
-              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 1) (10 11 0)
-              (5 "ne" ".Lsa_m") (4 7 2) (0 ".Lsa_m") (14 6 4 0)
-              (9 "rt_b_string_append") (2 2 0 6) (14 1 2 -1) (34 1 3)
-              (1 6 1) (1 7 0) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-str-append-other-wr" nil
-          (xav-pol-dump "xfn_s6n10" 2
-            '((0 "xfn_s6n10") (18 5) (1 5 4) (20 2) (12 4 16)
-              (2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11) (4 7 2) (4 11 1)
-              (1 7 11) (14 6 4 0) (9 "rt_b_string_append") (2 2 0 6)
-              (14 1 2 -1) (34 1 3) (1 6 1) (1 7 0) (9 "rt_b_char_code_at")
-              (1 4 5) (19 5) (21)))
-          err)
-        (list "x64-neg-str-len6-wrap-lbl-before" nil
-          (xav-pol-strret-wrap-dump "xfn_s6n11" "xfn_s6n11_w"
-            '((4 11 7) (10 11 0) (5 "e" ".Lw_alt") (9 "rt_b_str")
-              (1 4 5) (19 5) (21) (0 ".Lw_alt") (2 0 6 0))
-            '((15 7 "xstr_0") (11 7 2)))
-          err)
-        (list "x64-neg-str-len6-wrap-br-after" nil
-          (xav-pol-strret-wrap-dump "xfn_s6n12" "xfn_s6n12_w"
-            '((4 11 7) (10 11 0) (9 "rt_b_str") (5 "e" ".Lw_r")
-              (1 4 5) (19 5) (21) (0 ".Lw_r") (2 0 6 0))
-            '((15 7 "xstr_0") (11 7 2)))
-          err))
-      (xav-pol-neg-str6-extra-cases))))
+  (let* ((err "raw/unboxed value passed in rsi to rt_b_char_code_at")
+         (x0 '((15 7 "xstr_0") (11 7 2)))
+         (sa-pre '((2 0 6 0) (4 11 7) (3 4 0 0) (3 4 8 11)))
+         (mk (lambda ((stem str) (d list)) (list (cat "x64-neg-str-len6-" stem) nil d err)))
+         (mw (lambda ((stem str) (fn str) (w list) (c list)) (funcall mk stem (xav-pol-strret-wrap-dump fn (cat fn "_w") w c)))))
+    (list
+      (funcall mk "unshifted-val" (xav-pol-dump "xfn_s6n1" 2 '((0 "xfn_s6n1") (18 5) (1 5 4) (20 0) (12 4 8) (15 7 "xstr_0") (11 7 2) (2 6 7 6) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21))))
+      (funcall mk "rt-b-str-no-utv" (xav-s6-pol-fn "xfn_s6n2" 0 '((2 7 6 0) (9 "rt_b_str"))))
+      (funcall mk "str-append-argc1" (xav-s6-pol-fn "xfn_s6n3" 2 (append sa-pre '((4 7 1) (14 6 4 0) (9 "rt_b_string_append")))))
+      (funcall mw "wrap-clob-rdi" "xfn_s6n4" '((2 7 6 0) (9 "rt_b_str")) x0)
+      (funcall mw "wrap-clob-rax" "xfn_s6n5" '((9 "rt_b_str") (2 0 6 0)) x0)
+      (funcall mw "wrap-no-utv" "xfn_s6n6" '((9 "rt_b_str")) '((2 7 6 0)))
+      (funcall mk "str-append2-no-rsi-utv" (xav-s6-pol-fn "xfn_s6n7" 0 '((15 7 "xstr_0") (11 7 2) (2 6 6 0) (9 "rt_str_append2"))))
+      (funcall mk "str-append-dst-reg" (xav-s6-pol-fn "xfn_s6n8" 2 (append sa-pre '((4 7 1) (4 11 2) (14 6 4 0) (9 "rt_b_string_append")))))
+      (funcall mk "str-append-lbl-stop" (xav-s6-pol-fn "xfn_s6n9" 2 (append sa-pre '((4 7 1) (10 11 0) (5 "ne" ".Lsa_m") (4 7 2) (0 ".Lsa_m") (14 6 4 0) (9 "rt_b_string_append")))))
+      (funcall mk "str-append-other-wr" (xav-s6-pol-fn "xfn_s6n10" 2 (append sa-pre '((4 7 2) (4 11 1) (1 7 11) (14 6 4 0) (9 "rt_b_string_append")))))
+      (funcall mw "wrap-lbl-before" "xfn_s6n11" '((4 11 7) (10 11 0) (5 "e" ".Lw_alt") (9 "rt_b_str") (1 4 5) (19 5) (21) (0 ".Lw_alt") (2 0 6 0)) x0)
+      (funcall mw "wrap-br-after" "xfn_s6n12" '((4 11 7) (10 11 0) (9 "rt_b_str") (5 "e" ".Lw_r") (1 4 5) (19 5) (21) (0 ".Lw_r") (2 0 6 0)) x0)
+      (funcall mk "fbip-sbs-no-utv" (xav-s6-pol-fn "xfn_s6n13" 0 '((2 7 6 0) (9 "rt_fbip_strbuf_to_str"))))
+      (funcall mk "rt-f64-box" (xav-s6-pol-fn "xfn_s6n14" 0 '((4 7 0) (9 "rt_f64_box"))))
+      (funcall mk "str-append2-no-rdi-utv" (xav-s6-pol-fn "xfn_s6n15" 0 '((2 7 6 0) (15 6 "xstr_0") (11 6 2) (9 "rt_str_append2"))))
+      (funcall mk "rt-str-range-to-sym" (xav-s6-pol-fn "xfn_s6n16" 0 '((15 7 "xstr_0") (11 7 2) (4 6 0) (4 2 0) (9 "rt_str_range_to_sym"))))
+      (funcall mk "rt-i64-to-val" (xav-s6-pol-fn "xfn_s6n17" 0 '((4 7 0) (4 6 0) (9 "rt_i64_to_val"))))
+      (funcall mk "str-append-window-exhaust" (xav-s6-pol-fn "xfn_s6n18" 2 (append sa-pre (cons '(4 7 1) (xav-rep-ins '(4 11 7) 7 '((14 6 4 0) (9 "rt_b_string_append")))))))
+      (funcall mk "str-append-scan-start" (xav-s6-pol-fn "xfn_s6n19" 2 (append sa-pre '((14 6 4 0) (4 7 2) (4 7 1) (9 "rt_b_string_append")))))
+      (funcall mw "wrap-jccs-before" "xfn_s6n20" '((4 11 7) (10 11 0) (6 "e" ".Lw_j6b") (9 "rt_b_str") (1 4 5) (19 5) (21) (0 ".Lw_j6b") (2 0 6 0)) x0)
+      (funcall mw "wrap-jccs-after" "xfn_s6n21" '((4 11 7) (10 11 0) (9 "rt_b_str") (6 "e" ".Lw_j6a") (1 4 5) (19 5) (21) (0 ".Lw_j6a") (2 0 6 0)) x0)
+      (funcall mw "wrap-jmp-after" "xfn_s6n22" '((9 "rt_b_str") (7 ".Lw_j7a") (1 4 5) (19 5) (21) (0 ".Lw_j7a") (2 0 6 0)) x0)
+      (funcall mw "wrap-jmps-after" "xfn_s6n23" '((9 "rt_b_str") (8 ".Lw_j8a") (1 4 5) (19 5) (21) (0 ".Lw_j8a") (2 0 6 0)) x0)
+      (funcall mk "wrap-jmpr-after" (xav-pol-strret-wrap-ext-dump "xfn_s6n24" "xfn_s6n24_w" '((9 "rt_b_str") (4 1 0) (15 11 "xjtbl_s6w24") (44 11 11 1) (60 11) (1 4 5) (19 5) (21) (0 "xjta_s6w24") (2 0 6 0)) x0 '(("xjtbl_s6w24" "xjta_s6w24"))))
+      (funcall mw "wrap-fuel-exhaust" "xfn_s6n25" (cons '(9 "rt_b_str") (xav-rep-ins '(4 11 7) 9 '((2 0 6 0)))) x0)
+      (funcall mk "strpar-rt-no-utv" (xav-pol-strpar-rt-dump "xfn_s6sp_n" '((2 7 6 0))))
+      (funcall mk "strpar-append2-no-rsi" (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n2" "rt_str_append2" '((15 7 "xstr_0") (11 7 2) (2 6 6 0))))
+      (funcall mk "rt-b-substring-no-utv" (xav-s6-pol-fn "xfn_s6n26" 0 '((2 7 6 0) (4 6 0) (4 2 0) (9 "rt_b_substring"))))
+      (funcall mw "wrap-append2-no-rsi" "xfn_s6n27" '((9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (2 6 6 0)))
+      (funcall mw "wrap-append2-no-rdi" "xfn_s6n28" '((9 "rt_str_append2")) '((2 7 6 0) (15 6 "xstr_0") (11 6 2)))
+      (funcall mw "wrap-append2-clob-rdi" "xfn_s6n29" '((2 7 6 0) (9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7)))
+      (funcall mw "wrap-append2-clob-rsi" "xfn_s6n30" '((2 6 6 0) (9 "rt_str_append2")) '((15 7 "xstr_0") (11 7 2) (1 6 7)))
+      (funcall mk "strpar-append2-no-rdi" (xav-pol-strpar-rt-tgt-dump "xfn_s6sp_n3" "rt_str_append2" '((2 7 6 0) (15 6 "xstr_0") (11 6 2)))))))
 
 ;; Build a 2-fn `[A-CSP]` dump where helper `fname_h` calls `nogc-tgt` (`rt_w1d_hash_seed`)
 ;; with `xq_fv` in `x0`, testing whole-module `fix-vecs` preservation on `fname`.
@@ -2489,181 +2273,70 @@
     (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
       '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir) (list h-air))))
 
-;; Positive AArch64 MIR tests pinning exact `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/arity,
-;; and `[A-CSP]` cold-range rejoin via successor edge-copy stubs.
+;; Positive AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/arity, and cold-range edge-stubs.
 (def xav-a64-pos-rt-arity-cases () -> list
   (list
-    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t
-      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
-    (list "a64-pos-rt-arity-deinterleave-dead-x7" t
-      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))
-    (list "a64-pos-rt-arity-hash-seed-dead-x0" t
-      (xav-a64-rt-arity-dump "rt_w1d_hash_seed" -1))
-    (list "a64-pos-rt-arity-soft-round-dead-x1" t
-      (xav-a64-rt-arity-dump "rt_soft_f64_round" 1))
-    (list "a64-csp-pos-fv-rt-arity-dead-x4" nil
-      (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_p1" "rt_b_i32_vec_make" 4))
-    (list "a64-csp-pos-fv-rt-arity-hash-seed-x0" nil
-      (xav-a64-csp-fv-nogc-helper-dump "xfn_fvar_p2" "rt_w1d_hash_seed" 0))
-    (list "a64-csp-pos-fv-rt-arity-alloc-clo-x4" nil
-      (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_p3" 4))
-    (list "a64-csp-pos-fv-rt-arity-call-clo-x4" nil
-      (xav-a64-csp-fv-call-clo-dump "xfn_fvar_p4" 'x4-ok))
-    (list "a64-csp-pos-fv-spill-above-argv-ok" nil
-      (xav-a64-csp-fv-custom-dump "xfn_fvar_p5" "rt_b_list" 4
-        '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
-          (movz 0 1 0) (sub-i 1 29 32))
-        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
-    (list "a64-csp-pos-fv-argv-zero-argc-ok" nil
-      (xav-a64-csp-fv-custom-dump "xfn_fvar_p6" "rt_b_list" 4
-        '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 0 0) (sub-i 1 29 24))
-        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
-    (list "a64-csp-pos-fv-cs-x23-non-fa-ok" nil
-      (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p7"
-        '((movz 23 7 0) (movz 1 1 0) (sub-i 2 29 32)) 23))
-    (list "a64-csp-pos-fv-argv-window-32" nil
-      (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p8"
-        (cons '(movz 1 1 0) (xav-rep-ins '(movz 5 0 0) 30 '((sub-i 2 29 32)))) -1))
-    (list "a64-csp-pos-cold-rejoin-edge-stub" nil
-      (xav-a64-csp-cold-stub-dump "xfn_cstub_p1" 'ok))
-    (list "a64-csp-pos-cold-rejoin-edge-stub-movz" nil
-      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p2" 'ok
-        '((lbl ".Lstub2") (mov-rr 2 10) (movz 16 0 0) (movk 16 0 1) (movn 17 0 0)) nil))
-    (list "a64-csp-pos-cold-rejoin-edge-stub-fmov" nil
-      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p3" 'ok
-        '((mov-rr 2 10) (fmov-dd 0 8) (fmov-ss 1 8)) nil))
-    (list "a64-csp-pos-cold-rejoin-edge-stub-ldur" nil
-      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p4" 'ok
-        '((mov-rr 2 10) (ldur-x 16 31 0) (ldur-x 16 29 0)) nil))
-    (list "a64-csp-pos-cold-rejoin-edge-stub-ldp" nil
-      (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p5" 'ok
-        '((mov-rr 2 10) (ldp-off 16 17 31 0) (ldp-off 16 17 29 0)) nil))))
+    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
+    (list "a64-pos-rt-arity-deinterleave-dead-x7" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))
+    (list "a64-pos-rt-arity-hash-seed-dead-x0" t (xav-a64-rt-arity-dump "rt_w1d_hash_seed" -1))
+    (list "a64-pos-rt-arity-soft-round-dead-x1" t (xav-a64-rt-arity-dump "rt_soft_f64_round" 1))
+    (list "a64-csp-pos-fv-rt-arity-dead-x4" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_p1" "rt_b_i32_vec_make" 4))
+    (list "a64-csp-pos-fv-rt-arity-hash-seed-x0" nil (xav-a64-csp-fv-nogc-helper-dump "xfn_fvar_p2" "rt_w1d_hash_seed" 0))
+    (list "a64-csp-pos-fv-rt-arity-alloc-clo-x4" nil (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_p3" 4))
+    (list "a64-csp-pos-fv-rt-arity-call-clo-x4" nil (xav-a64-csp-fv-call-clo-dump "xfn_fvar_p4" 'x4-ok))
+    (list "a64-csp-pos-fv-spill-above-argv-ok" nil (xav-a64-csp-fv-custom-dump "xfn_fvar_p5" "rt_b_list" 4 '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32) (movz 0 1 0) (sub-i 1 29 32)) '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-fv-argv-zero-argc-ok" nil (xav-a64-csp-fv-custom-dump "xfn_fvar_p6" "rt_b_list" 4 '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 0 0) (sub-i 1 29 24)) '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-fv-cs-x23-non-fa-ok" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p7" '((movz 23 7 0) (movz 1 1 0) (sub-i 2 29 32)) 23))
+    (list "a64-csp-pos-fv-argv-window-32" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_p8" (cons '(movz 1 1 0) (xav-rep-ins '(movz 5 0 0) 30 '((sub-i 2 29 32)))) -1))
+    (list "a64-csp-pos-cold-rejoin-edge-stub" nil (xav-a64-csp-cold-stub-dump "xfn_cstub_p1" 'ok))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-movz" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p2" 'ok '((lbl ".Lstub2") (mov-rr 2 10) (movz 16 0 0) (movk 16 0 1) (movn 17 0 0)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-fmov" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p3" 'ok '((mov-rr 2 10) (fmov-dd 0 8) (fmov-ss 1 8)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-ldur" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p4" 'ok '((mov-rr 2 10) (ldur-x 16 31 0) (ldur-x 16 29 0)) nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub-ldp" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_p5" 'ok '((mov-rr 2 10) (ldp-off 16 17 31 0) (ldp-off 16 17 29 0)) nil))))
 
-;; Negative AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/staged-`argv`
-;; leak rejection, and `[A-CSP]` cold-range edge-stub soundness.
+;; Negative AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/staged-`argv`, and cold edge-stubs.
 (def xav-a64-neg-rt-arity-cases () -> list
   (let ((fv-err "val ev live across a cold safepoint is in no root register or GC slot")
-        (cs-err "cold range neither rejoins its owner's hot range"))
-    (list
-      (list "a64-neg-rt-arity-soft-round-dead-x0" t
-        (xav-a64-rt-arity-dump "rt_soft_f64_round" -1)
-        "call-clobbered dead register passed in x0 to rt_soft_f64_round")
-      (list "a64-neg-rt-arity-u8-set-u64-dead-x2" t
-        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 2)
-        "call-clobbered dead register passed in x2 to rt_fbip_u8_vec_set_u64")
-      (list "a64-neg-rt-arity-cms3-sum-dead-x3" t
-        (xav-a64-rt-arity-dump "rt_b_i32_vec_cms3_sum" 3)
-        "call-clobbered dead register passed in x3 to rt_b_i32_vec_cms3_sum")
-      (list "a64-neg-rt-arity-cms3-add-dead-x4" t
-        (xav-a64-rt-arity-dump "rt_fbip_i32_vec_cms3_add" 4)
-        "call-clobbered dead register passed in x4 to rt_fbip_i32_vec_cms3_add")
-      (list "a64-neg-rt-arity-vp8l-xform-dead-x5" t
-        (xav-a64-rt-arity-dump "rt_b_i32_vec_vp8l_xform" 5)
-        "call-clobbered dead register passed in x5 to rt_b_i32_vec_vp8l_xform")
-      (list "a64-neg-rt-arity-deinterleave-dead-x6" t
-        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 6)
-        "call-clobbered dead register passed in x6 to rt_fbip_u8_vec_deinterleave")
-      (list "a64-neg-rt-arity-byte-op-dead-x7" t
-        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_byte_op" 7)
-        "call-clobbered dead register passed in x7 to rt_fbip_u8_vec_byte_op")
-      (list "a64-neg-rt-arity-r5-png-dead-x7" t
-        (xav-a64-rt-arity-dump "rt_b_r5_png_core" 7)
-        "call-clobbered dead register passed in x7 to rt_b_r5_png_core")
-      (list "a64-neg-rt-arity-unknown-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_b_unknown_future_helper" 7)
-        "call-clobbered dead register passed in x7 to rt_b_unknown_future_helper")
-      (list "a64-neg-rt-arity-unknown-i32v-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_b_i32_vec_unknown_future_helper" 7)
-        "call-clobbered dead register passed in x7 to rt_b_i32_vec_unknown_future_helper")
-      (list "a64-neg-rt-arity-unknown-f64-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_b_f64_unknown_future_helper" 7)
-        "call-clobbered dead register passed in x7 to rt_b_f64_unknown_future_helper")
-      (list "a64-neg-rt-arity-unknown-sb-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_b_strbuf_push_unknown_future" 7)
-        "call-clobbered dead register passed in x7 to rt_b_strbuf_push_unknown_future")
-      (list "a64-neg-rt-arity-unknown-err-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_err_unknown_future_helper" 7)
-        "call-clobbered dead register passed in x7 to rt_err_unknown_future_helper")
-      (list "a64-neg-rt-arity-space-forged-fail-closed-x7" t
-        (xav-a64-rt-arity-dump "rt_b_f64_add rt_b_f64_beam_pop" 7)
-        "call-clobbered dead register passed in x7 to rt_b_f64_add rt_b_f64_beam_pop")
-      (list "a64-csp-neg-fv-rt-arity-arg1-leak" nil
-        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n1" "rt_b_i32_vec_make" 1) fv-err)
-      (list "a64-csp-neg-fv-rt-arity-unknown-x4-leak" nil
-        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n2" "rt_b_unknown_future_helper" 4) fv-err)
-      (list "a64-csp-neg-fv-rt-arity-bogus-fbip-leak" nil
-        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n3" "rt_fbip_make_map" 4) fv-err)
-      (list "a64-csp-neg-fv-rt-arity-alloc-clo-x3" nil
-        (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_n4" 3) fv-err)
-      (list "a64-csp-neg-fv-argv-list-leak" nil
-        (xav-a64-csp-fv-custom-dump "xfn_fvar_n5" "rt_b_list" 4
-          '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 1 0) (sub-i 1 29 24))
-          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-call-clo-leak" nil
-        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n6" 'argv-leak) fv-err)
-      (list "a64-csp-neg-fv-argv-dyn-argc-leak" nil
-        (xav-a64-csp-fv-custom-dump "xfn_fvar_n7" "rt_b_list" 4
-          '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
-            (movz 5 1 0) (mov-rr 0 5) (sub-i 1 29 32))
-          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
-        fv-err)
-      (list "a64-csp-neg-fv-rt-arity-call-clo-x1" nil
-        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n8" 'x1-leak) fv-err)
-      (list "a64-csp-neg-fv-argv-op-movz" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n15"
-          '((movz 1 2 0) (and-bm 1 1 0 1) (sub-i 2 29 32)) -1)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-dst-reg-match" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n9"
-          '((movz 1 2 0) (movz 3 1 0) (sub-i 2 29 32)) -1)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-lbl-stop" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n10"
-          '((movz 1 2 0) (cbnz 16 ".Largc_m") (movz 1 1 0)
-            (lbl ".Largc_m") (sub-i 2 29 32))
-          -1)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-other-write-stop" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n11"
-          '((movz 1 1 0) (movz 5 2 0) (mov-rr 1 5) (sub-i 2 29 32)) -1)
-        fv-err)
-      (list "a64-csp-neg-fv-cs-x23-fa-leak" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n12"
-          '((sub-i 23 29 24) (movz 1 1 0) (sub-i 2 29 32)) 23)
-        fv-err)
-      (list "a64-csp-neg-fv-cs-x24-fa-leak" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n13"
-          '((sub-i 24 29 24) (movz 1 1 0) (sub-i 2 29 32)) 24)
-        fv-err)
-      (list "a64-csp-neg-fv-cs-x25-fa-leak" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n14"
-          '((sub-i 25 29 24) (movz 1 1 0) (sub-i 2 29 32)) 25)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-window-exhaust" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n16"
-          (cons '(movz 1 2 0) (xav-rep-ins '(movz 5 0 0) 33 '((sub-i 2 29 32)))) -1)
-        fv-err)
-      (list "a64-csp-neg-fv-argv-argc0-cs-x23-leak" nil
-        (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n17"
-          '((sub-i 23 29 24) (movz 1 0 0) (sub-i 2 29 32)) 23)
-        fv-err)
-      (list "a64-csp-neg-cold-rejoin-non-succ-stub" nil
-        (xav-a64-csp-cold-stub-dump "xfn_cstub_n1" 'non-succ) cs-err)
-      (list "a64-csp-neg-cold-rejoin-bad-op-stub" nil
-        (xav-a64-csp-cold-stub-dump "xfn_cstub_n2" 'bad-op) cs-err)
-      (list "a64-csp-neg-cold-rejoin-noparam-stub" nil
-        (xav-a64-csp-cold-stub-dump "xfn_cstub_n3" 'noparam) cs-err)
-      (list "a64-csp-neg-cold-rejoin-ldur-heap-base-stub" nil
-        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n4" 'ok '((ldur-x 2 10 0)) nil) cs-err)
-      (list "a64-csp-neg-cold-rejoin-ldp-heap-base-stub" nil
-        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n5" 'ok '((ldp-off 2 16 10 0)) nil) cs-err)
-      (list "a64-csp-neg-cold-rejoin-bad-second-op-stub" nil
-        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n6" 'ok
-          '((mov-rr 2 10) (add-i 16 10 8)) nil)
-        cs-err)
-      (list "a64-csp-neg-cold-rejoin-mid-succ-label" nil
-        (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n7" 'ok '((mov-rr 2 10)) t) cs-err))))
+        (cs-err "cold range neither rejoins its owner's hot range")
+        (clr '((movz 16 7 0) (stur-x 16 29 -24))))
+    (append
+      (xav-a64-csp-lmap
+        (lambda ((r list))
+          (let ((reg (if (fx< (nth 2 r) 0) 0 (nth 2 r))))
+            (list (cat "a64-neg-rt-arity-" (car r)) t (xav-a64-rt-arity-dump (nth 1 r) (nth 2 r))
+              (cat "call-clobbered dead register passed in x" (str reg) " to " (nth 1 r)))))
+        '(("soft-round-dead-x0" "rt_soft_f64_round" -1) ("u8-set-u64-dead-x2" "rt_fbip_u8_vec_set_u64" 2)
+          ("cms3-sum-dead-x3" "rt_b_i32_vec_cms3_sum" 3) ("cms3-add-dead-x4" "rt_fbip_i32_vec_cms3_add" 4)
+          ("vp8l-xform-dead-x5" "rt_b_i32_vec_vp8l_xform" 5) ("deinterleave-dead-x6" "rt_fbip_u8_vec_deinterleave" 6)
+          ("byte-op-dead-x7" "rt_fbip_u8_vec_byte_op" 7) ("r5-png-dead-x7" "rt_b_r5_png_core" 7)
+          ("unknown-fail-closed-x7" "rt_b_unknown_future_helper" 7) ("unknown-i32v-fail-closed-x7" "rt_b_i32_vec_unknown_future_helper" 7)
+          ("unknown-f64-fail-closed-x7" "rt_b_f64_unknown_future_helper" 7) ("unknown-sb-fail-closed-x7" "rt_b_strbuf_push_unknown_future" 7)
+          ("unknown-err-fail-closed-x7" "rt_err_unknown_future_helper" 7) ("space-forged-fail-closed-x7" "rt_b_f64_add rt_b_f64_beam_pop" 7)))
+      (list
+        (list "a64-csp-neg-fv-rt-arity-arg1-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n1" "rt_b_i32_vec_make" 1) fv-err)
+        (list "a64-csp-neg-fv-rt-arity-unknown-x4-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n2" "rt_b_unknown_future_helper" 4) fv-err)
+        (list "a64-csp-neg-fv-rt-arity-bogus-fbip-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n3" "rt_fbip_make_map" 4) fv-err)
+        (list "a64-csp-neg-fv-rt-arity-alloc-clo-x3" nil (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_n4" 3) fv-err)
+        (list "a64-csp-neg-fv-argv-list-leak" nil (xav-a64-csp-fv-custom-dump "xfn_fvar_n5" "rt_b_list" 4 '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 1 0) (sub-i 1 29 24)) clr nil nil) fv-err)
+        (list "a64-csp-neg-fv-argv-call-clo-leak" nil (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n6" 'argv-leak) fv-err)
+        (list "a64-csp-neg-fv-argv-dyn-argc-leak" nil (xav-a64-csp-fv-custom-dump "xfn_fvar_n7" "rt_b_list" 4 '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32) (movz 5 1 0) (mov-rr 0 5) (sub-i 1 29 32)) clr nil nil) fv-err)
+        (list "a64-csp-neg-fv-rt-arity-call-clo-x1" nil (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n8" 'x1-leak) fv-err)
+        (list "a64-csp-neg-fv-argv-op-movz" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n15" '((movz 1 2 0) (and-bm 1 1 0 1) (sub-i 2 29 32)) -1) fv-err)
+        (list "a64-csp-neg-fv-argv-dst-reg-match" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n9" '((movz 1 2 0) (movz 3 1 0) (sub-i 2 29 32)) -1) fv-err)
+        (list "a64-csp-neg-fv-argv-lbl-stop" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n10" '((movz 1 2 0) (cbnz 16 ".Largc_m") (movz 1 1 0) (lbl ".Largc_m") (sub-i 2 29 32)) -1) fv-err)
+        (list "a64-csp-neg-fv-argv-other-write-stop" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n11" '((movz 1 1 0) (movz 5 2 0) (mov-rr 1 5) (sub-i 2 29 32)) -1) fv-err)
+        (list "a64-csp-neg-fv-cs-x23-fa-leak" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n12" '((sub-i 23 29 24) (movz 1 1 0) (sub-i 2 29 32)) 23) fv-err)
+        (list "a64-csp-neg-fv-cs-x24-fa-leak" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n13" '((sub-i 24 29 24) (movz 1 1 0) (sub-i 2 29 32)) 24) fv-err)
+        (list "a64-csp-neg-fv-cs-x25-fa-leak" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n14" '((sub-i 25 29 24) (movz 1 1 0) (sub-i 2 29 32)) 25) fv-err)
+        (list "a64-csp-neg-fv-argv-window-exhaust" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n16" (cons '(movz 1 2 0) (xav-rep-ins '(movz 5 0 0) 33 '((sub-i 2 29 32)))) -1) fv-err)
+        (list "a64-csp-neg-fv-argv-argc0-cs-x23-leak" nil (xav-a64-csp-fv-call-clo-argv-dump "xfn_fvar_n17" '((sub-i 23 29 24) (movz 1 0 0) (sub-i 2 29 32)) 23) fv-err)
+        (list "a64-csp-neg-cold-rejoin-non-succ-stub" nil (xav-a64-csp-cold-stub-dump "xfn_cstub_n1" 'non-succ) cs-err)
+        (list "a64-csp-neg-cold-rejoin-bad-op-stub" nil (xav-a64-csp-cold-stub-dump "xfn_cstub_n2" 'bad-op) cs-err)
+        (list "a64-csp-neg-cold-rejoin-noparam-stub" nil (xav-a64-csp-cold-stub-dump "xfn_cstub_n3" 'noparam) cs-err)
+        (list "a64-csp-neg-cold-rejoin-ldur-heap-base-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n4" 'ok '((ldur-x 2 10 0)) nil) cs-err)
+        (list "a64-csp-neg-cold-rejoin-ldp-heap-base-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n5" 'ok '((ldp-off 2 16 10 0)) nil) cs-err)
+        (list "a64-csp-neg-cold-rejoin-bad-second-op-stub" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n6" 'ok '((mov-rr 2 10) (add-i 16 10 8)) nil) cs-err)
+        (list "a64-csp-neg-cold-rejoin-mid-succ-label" nil (xav-a64-csp-cold-stub-ext-dump "xfn_cstub_n7" 'ok '((mov-rr 2 10)) t) cs-err)))))
 
 ;; Verify `xav-a64-rt-arg-err`, `xav-a64-gc-val-arg-bad-reg` (`rt_otel_*` fail-closed to 8),
 ;; and `xav-a64-fv-call-bm` (`fo=99999900`, non-`argv` `fa`, callee-saved `fa`, `blr`, `ar`).
@@ -2806,166 +2479,108 @@
             (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type"))
     (xav-str6-seal-sink 7)))
 
-;; Positive x86-64 controls pairing clean `op 59`, `rt_alloc_clo`, `strbuf`, `bclo`,
-;; `t2`-chain/`nsc`, `utv_slots`, `f16` kinds, `rt_x64_wr_slow`, `rrip-val`, and `cmov`.
+;; Wrap a seal fixture body in a zero-slot frame.
+(def- xav-s6-fn0 ((body list)) -> list (append '((18 5) (1 5 4) (20 0)) (append body '((1 4 5) (19 5) (21)))))
+
+;; Open the one-slot frame used by the seal sink.
+(def- xav-s6-pro () -> list '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
+
+;; Reject a non-tag-2 value in the first argument register.
+(def- xav-s6-gd7 () -> list '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
+
+;; Emit a framed sink without the tag guard for negative controls.
+(def- xav-s6-ung () -> list (append (xav-s6-pro) (xav-str6-seal-sink 7)))
+
+;; Return a shifted first argument from a zero-slot frame.
+(def- xav-s6-shfn () -> list (xav-s6-fn0 '((1 0 7) (11 0 8))))
+
+;; Build single-fn `str6` v2 dump: `pro + mid + [gd7] + sink(r)`.
+(def- xav-s6-d1 ((nm str) (mid list) (gd-p bool) (r i64)) -> list
+  (let ((tail (if gd-p (append (xav-s6-gd7) (xav-str6-seal-sink r)) (xav-str6-seal-sink r))))
+    (xav-str6-v2-dump (list (list nm 1 80 (append (xav-s6-pro) (append mid tail)))))))
+
+;; Build single-fn 2-param `str6` v2 dump: `pro + mid + [gd7] + sink(7)`.
+(def- xav-s6-d2 ((nm str) (mid list) (gd-p bool)) -> list
+  (let ((tail (if gd-p (append (xav-s6-gd7) (xav-str6-seal-sink 7)) (xav-str6-seal-sink 7))))
+    (xav-str6-v2-dump2 nm 1 80 (append (xav-s6-pro) (append mid tail)))))
+
+;; Map `(stem fn-str idx [custom-msg])` rows into expected R1 rejection `(name . msg)` pairs.
+(def- xav-s6-exp-rows ((rows list)) -> xai-str-pair-list
+  (let ((msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"))
+    (xav-a64-csp-lmap
+      (lambda ((r list))
+        (cons (cat "air-mir-neg-str6-" (car r))
+          (if (fx>= (xav-list-len r) 4) (nth 3 r) (cat (nth 1 r) "@" (str (nth 2 r)) ": " msg))))
+      rows)))
+
+;; Positive x86-64 controls pairing clean `op 59`, `rt_alloc_clo`, `strbuf`, `bclo`, `t2`-chain, `utv_slots`, `f16`, `wrs`, `rrip`, `cmov`.
 (def xav-pol-pos-str6-seal-cases () -> list
   (let ((vic (xav-str6-seal-victim)))
     (append
       (list
-        (list "pos-x64-str6-ataken-op59-clean" nil
-          (xav-str6-v2-dump
-            (list (list "s6p1_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7)
-                                       (15 11 "xfn_s6p1_v") (59 11) (1 4 5) (19 5) (21)))
-                  (list "s6p1_v" 1 80 vic))))
-        (list "pos-x64-str6-rt-alloc-clo-only" nil
-          (xav-str6-v2-dump
-            (list (list "s6p2_c" 0 0 '((18 5) (1 5 4) (20 0) (15 7 "xfn_s6p2_v")
-                                       (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo")
-                                       (1 4 5) (19 5) (21)))
-                  (list "s6p2_v" 1 80 vic))))
-        (list "pos-x64-str6-strbuf-to-str" nil
-          (xav-str6-v2-dump
-            (list (list "s6p3" 1 80
-                    (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 8) (9 "rt_b_strbuf_to_str"))
-                      (xav-str6-seal-sink 0)))))))
-      (append (xav-pol-pos-str6-seal-a)
-        (append (xav-pol-pos-str6-seal-b) (xav-pol-pos-str6-seal-c))))))
+        (list "pos-x64-str6-ataken-op59-clean" nil (xav-str6-v2-dump (list (list "s6p1_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_s6p1_v") (59 11)))) (list "s6p1_v" 1 80 vic))))
+        (list "pos-x64-str6-rt-alloc-clo-only" nil (xav-str6-v2-dump (list (list "s6p2_c" 0 0 (xav-s6-fn0 '((15 7 "xfn_s6p2_v") (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo")))) (list "s6p2_v" 1 80 vic))))
+        (list "pos-x64-str6-strbuf-to-str" nil (xav-s6-d1 "s6p3" '((9 "rt_b_strbuf_to_str")) nil 0)))
+      (append (xav-pol-pos-str6-seal-a) (append (xav-pol-pos-str6-seal-b) (xav-pol-pos-str6-seal-c))))))
 
-;; Expected rejection messages for `xav-air-neg-str6-seal-cases` (all seal pins).
+;; Expected rejection messages for `xav-air-neg-str6-seal-cases` (all 83 seal pins).
 (def xav-air-neg-expected-str6-seal () -> xai-str-pair-list
-  (let ((msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"))
-    (append
-      (list
-        (cons "air-mir-neg-str6-r10-add2" (cat "xfn_s6s1@21: " msg))
-        (cons "air-mir-neg-str6-r10-lea2" (cat "xfn_s6s2@21: " msg))
-        (cons "air-mir-neg-str6-r12-lea2" (cat "xfn_s6s3@16: " msg))
-        (cons "air-mir-neg-str6-ret-shift" (cat "xfn_s6s4_c@19: " msg))
-        (cons "air-mir-neg-str6-noairl-ret-shift" (cat "xfn_s6s5_c@19: " msg))
-        (cons "air-mir-neg-str6-op59-ret-shift" (cat "xfn_s6s6_c@21: " msg))
-        (cons "air-mir-neg-str6-cons-car-shift" (cat "xfn_s6s7@23: " msg))
-        (cons "air-mir-neg-str6-ataken-dir" (cat "xfn_s6s8_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-tail" (cat "xfn_s6s9_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-ctail" (cat "xfn_s6s10_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-op59" (cat "xfn_s6s11_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-op60" (cat "xfn_s6s12_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-callclo" (cat "xfn_s6s13_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-tailguard" (cat "xfn_s6s14_v@17: " msg))
-        (cons "air-mir-neg-str6-ataken-pfold" (cat "xfn_s6s15_v@17: " msg))
-        (cons "air-mir-neg-str6-hardr-transitive" (cat "xfn_s6s16_l@17: " msg))
-        (cons "air-mir-neg-str6-hardr-no-t2" (cat "xfn_s6s17@14: " msg))
-        (cons "air-mir-neg-str6-hardr-t2-prop" (cat "xfn_s6s18_h@14: " msg)))
-      (append (xav-air-neg-expected-str6-bclo)
-        (append (xav-air-neg-expected-str6-med) (xav-air-neg-expected-str6-seal-b))))))
+  (xav-s6-exp-rows
+    '(("r10-add2" "xfn_s6s1" 21) ("r10-lea2" "xfn_s6s2" 21) ("r12-lea2" "xfn_s6s3" 16)
+      ("ret-shift" "xfn_s6s4_c" 19) ("noairl-ret-shift" "xfn_s6s5_c" 19) ("op59-ret-shift" "xfn_s6s6_c" 21)
+      ("cons-car-shift" "xfn_s6s7" 23) ("ataken-dir" "xfn_s6s8_v" 17) ("ataken-tail" "xfn_s6s9_v" 17)
+      ("ataken-ctail" "xfn_s6s10_v" 17) ("ataken-op59" "xfn_s6s11_v" 17) ("ataken-op60" "xfn_s6s12_v" 17)
+      ("ataken-callclo" "xfn_s6s13_v" 17) ("ataken-tailguard" "xfn_s6s14_v" 17) ("ataken-pfold" "xfn_s6s15_v" 17)
+      ("hardr-transitive" "xfn_s6s16_l" 17) ("hardr-no-t2" "xfn_s6s17" 14) ("hardr-t2-prop" "xfn_s6s18_h" 14)
+      ("bclo-pmap-callr" "xfn_s6b1_v" 17) ("bclo-mapfold-callr" "xfn_s6b2_v" 17) ("bclo-spawn-callr" "xfn_s6b3_v" 17)
+      ("bclo-xatry-callr" "xfn_s6b4_v" 17) ("bclo-funcall-callr" "xfn_s6b5_v" 17) ("bclo-pmap-jmpr" "xfn_s6b6_v" 17)
+      ("bclo-seed-only" "xfn_s6b7_v" 17) ("bclo-jitcall-callr" "xfn_s6b8_v" 17) ("dir-parrun" "xfn_s6b9_v" 17)
+      ("dir-force" "xfn_s6b10_v" 17) ("dir-acr-parrun" "xfn_s6b11_v" 17) ("dir-acr-force" "xfn_s6b12_v" 17)
+      ("dir-jitcall" "xfn_s6b13_v" 17) ("gc-uncounted-slot" "xfn_s6l1" 22) ("gc-slot27-bnd" "xfn_s6l2" 48)
+      ("ataken-mapfold" "xfn_s6m1_v" 17) ("ataken-xatry" "xfn_s6m2_v" 17) ("ataken-funcall" "xfn_s6m3_v" 17)
+      ("strpar-ret-t2" "xfn_s6m4_v" 14) ("strpar-ret-utv" "xfn_s6m5_v" 17) ("tail-t2-obs" "xfn_s6m6_v" 14)
+      ("ctail-t2-obs" "xfn_s6m7_v" 14) ("op8-tailguard" "xfn_s6m8_v" 17) ("gfp-pass2-a" "xfn_s6m9_l" 17)
+      ("gfp-pass2-b" "xfn_s6m10_l" 17) ("atks-second-a" "xfn_s6m11_v2" 17) ("atks-second-b" "xfn_s6m12_v1" 17)
+      ("objpfx-hardr" "m1_0_xfn_lam_s6m13" 14) ("ataken-hardr-t2" "xfn_s6m14_v" 14) ("aexp-hardr-t2" "xfn_s6m15_v" 14)
+      ("load-stale-utv" "xfn_s6m16" 18) ("load-stale-t2" "xfn_s6m17" 17) ("cmov-t2-src" "xfn_s6m18" 18)
+      ("cmov-t2-dst" "xfn_s6m19" 18) ("cmov-utv-src" "xfn_s6m20" 22) ("cmov-utv-dst" "xfn_s6m21" 20)
+      ("rrip-val-t2" "xfn_s6m22" 15) ("op59-clob-rax" "xfn_s6m23_v" 14) ("dead-live-reach" "xfn_s6m24_v" 14)
+      ("dir-clob-rax-t2" "xfn_s6m25_v" 14) ("dir-clob-rax-utv" "xfn_s6m26_v" 17) ("op59-clob-rax-utv" "xfn_s6m27_v" 17)
+      ("op14-k0-not2" "xfn_s6m28" 15) ("op14-k0-noutv" "xfn_s6m29" 19) ("op11-sdata-not2" "xfn_s6m30" 16)
+      ("op14-sdata-not2" "xfn_s6m31" 16) ("utv-slot-overwrite" "xfn_s6m32" 22) ("call-clob-rax-t2" "xfn_s6m33_c" 18)
+      ("call-clob-rax-utv" "xfn_s6m34_c" 20) ("utv-two-slot-reload" "xfn_s6m35" 22) ("rrip-rt-val-t" "xfn_s6m36" 15)
+      ("strpar-guard-fall" "xfn_s6m37_v" 14) ("utv-slot-reload-not2" "xfn_s6m38" 16) ("strpar-guard-noutv" "xfn_s6m39_v" 14)
+      ("strpar-guard-taken" "xfn_s6m40_v" 14) ("utv-clr-push-s27" "xfn_s6m41" 23) ("strpar-jtbl-arm" "xfn_s6m42_v" 14)
+      ("utv-clr-push-s0" "xfn_s6m43" 22 "xfn_s6m43@22: raw/unboxed value passed in rdi to rt_b_cons")
+      ("hardr-top-entry" "xfn_xa_top_s6m44" 14) ("hardr-xfn-main" "xfn_main" 14) ("raxonly-clob-t2" "xfn_s6m46" 18)
+      ("mov-utv-not2" "xfn_s6m47" 16) ("atks-requeue" "xfn_s6m48_v" 14) ("handler-root" "xfn_s6m49_v" 14)
+      ("op4-nil-not2" "xfn_s6m50" 20))))
 
-;; Negative x86-64 MIR pins sealing `r10`/`amask`, call-return `ret-u`, and `hard-r`/`ataken`
-;; direct/indirect/closure/transitive `utv` laundering into `[base + 6]` raw-loads.
+;; Negative x86-64 MIR pins sealing `r10`/`amask`, call-return `ret-u`, and `hard-r`/`ataken` `utv` laundering.
 (def xav-air-neg-str6-seal-cases () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim))
-         (shfn '((18 5) (1 5 4) (20 0) (1 0 7) (11 0 8) (1 4 5) (19 5) (21))))
+  (let ((pro (xav-s6-pro)) (gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7))
+        (vic (xav-str6-seal-victim)) (ung (xav-s6-ung)) (shfn (xav-s6-shfn)))
     (append
       (list
-        (cons "air-mir-neg-str6-r10-add2"
-          (xav-str6-v2-dump
-            (list (list "s6s1" 1 80
-                    (append pro (append '((1 3 7) (4 7 16) (9 "rt_alloc") (1 10 0)
-                                          (3 10 0 3) (3 10 8 3) (11 10 2))
-                                  (xav-str6-seal-sink 10)))))))
-        (cons "air-mir-neg-str6-r10-lea2"
-          (xav-str6-v2-dump
-            (list (list "s6s2" 1 80
-                    (append pro (append '((1 3 7) (4 7 16) (9 "rt_alloc") (1 10 0)
-                                          (3 10 0 3) (3 10 8 3) (14 7 10 2)) s7))))))
-        (cons "air-mir-neg-str6-r12-lea2"
-          (xav-str6-v2-dump
-            (list (list "s6s3" 1 80 (append pro (append '((14 10 12 8) (14 7 10 2)) s7))))))
-        (cons "air-mir-neg-str6-ret-shift"
-          (xav-str6-v2-dump
-            (list (list "s6s4_e" 0 0 shfn)
-                  (list "s6s4_c" 1 80
-                    (append pro (append '((9 "xfn_s6s4_e") (1 7 0)) (append gd7 s7)))))))
-        (cons "air-mir-neg-str6-noairl-ret-shift"
-          (list 'xa-air-mir-dump "neg" nil nil
-            (list (list "xfn_s6s5_e" 0 0 t (cons '(0 "xfn_s6s5_e") shfn))
-                  (list "xfn_s6s5_c" 1 80 t
-                    (append (cons '(0 "xfn_s6s5_c") pro)
-                      (append '((9 "xfn_s6s5_e") (1 7 0)) (append gd7 s7)))))))
-        (cons "air-mir-neg-str6-op59-ret-shift"
-          (xav-str6-v2-dump
-            (list (list "s6s6_e" 0 0 shfn)
-                  (list "s6s6_c" 1 80
-                    (append pro (append '((4 10 7) (15 11 "xfn_s6s6_e") (59 11) (1 7 0))
-                                  (append gd7 s7)))))))
-        (cons "air-mir-neg-str6-cons-car-shift"
-          (xav-str6-v2-dump
-            (list (list "s6s7" 1 80
-                    (append pro (append '((11 7 8) (4 6 7) (9 "rt_b_cons")
-                                          (1 7 0) (9 "rt_b_car") (1 7 0))
-                                  (append gd7 s7)))))))
-        (cons "air-mir-neg-str6-ataken-dir"
-          (xav-str6-v2-dump
-            (list (list "s6s8_c" 0 0 '((18 5) (1 5 4) (20 0) (15 11 "xfn_s6s8_v")
-                                       (11 7 8) (9 "xfn_s6s8_v") (1 4 5) (19 5) (21)))
-                  (list "s6s8_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-tail"
-          (xav-str6-v2-dump
-            (list (list "s6s9_c" 0 0 '((15 11 "xfn_s6s9_v") (11 7 8) (7 "xfn_s6s9_v")))
-                  (list "s6s9_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-ctail"
-          (xav-str6-v2-dump
-            (list (list "s6s10_c" 0 0 '((15 11 "xfn_s6s10_v") (11 7 8) (10 7 0)
-                                        (5 "ne" "xfn_s6s10_v") (4 0 7) (21)))
-                  (list "s6s10_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-op59"
-          (xav-str6-v2-dump
-            (list (list "s6s11_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7)
-                                        (15 11 "xfn_s6s11_v") (11 7 8) (59 11)
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6s11_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-op60"
-          (xav-str6-v2-dump
-            (list (list "s6s12_c" 0 0 '((4 10 7) (15 11 "xfn_s6s12_v") (11 7 8) (60 11)))
-                  (list "s6s12_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-callclo"
-          (xav-str6-v2-dump
-            (list (list "s6s13_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8)
-                                         (3 5 -16 7) (142 5 -24 7) (15 7 "xfn_s6s13_v")
-                                         (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo")
-                                         (3 5 -24 0) (1 7 0) (4 6 1) (14 2 5 -16)
-                                         (9 "rt_call_clo") (1 4 5) (19 5) (21)))
-                  (list "s6s13_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-tailguard"
-          (xav-str6-v2-dump
-            (list (list "s6s14_c" 0 0 '((15 11 "xfn_s6s14_v") (11 7 8) (4 0 1)
-                                        (7 "rt_tail_guard")))
-                  (list "s6s14_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-ataken-pfold"
-          (xav-str6-v2-dump
-            (list (list "s6s15_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8)
-                                         (3 5 -16 7) (142 5 -24 7) (15 7 "xfn_s6s15_v")
-                                         (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo")
-                                         (3 5 -24 0) (1 7 0) (1 6 0) (2 2 5 -16)
-                                         (4 1 7) (9 "rt_b_pfold") (1 4 5) (19 5) (21)))
-                  (list "s6s15_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-hardr-transitive"
-          (xav-str6-v2-dump
-            (list (list "s6s16_c" 0 0 '((18 5) (1 5 4) (20 0) (15 11 "xfn_s6s16_m")
-                                        (11 7 8) (9 "xfn_s6s16_m") (1 4 5) (19 5) (21)))
-                  (list "s6s16_m" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6s16_l")
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6s16_l" 1 80 vic))))
-        (cons "air-mir-neg-str6-hardr-no-t2"
-          (xav-str6-v2-dump
-            (list (list "s6s17" 1 80 (append pro s7)))))
-        (cons "air-mir-neg-str6-hardr-t2-prop"
-          (xav-str6-v2-dump
-            (list (list "s6s18_c" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6s18_h")
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6s18_h" 1 80 (append pro s7))))))
-      (append (xav-air-neg-str6-seal-bclo-cases)
-        (append (xav-air-neg-str6-seal-med-cases) (xav-air-neg-str6-seal-med-b))))))
+        (cons "air-mir-neg-str6-r10-add2" (xav-s6-d1 "s6s1" '((1 3 7) (4 7 16) (9 "rt_alloc") (1 10 0) (3 10 0 3) (3 10 8 3) (11 10 2)) nil 10))
+        (cons "air-mir-neg-str6-r10-lea2" (xav-s6-d1 "s6s2" '((1 3 7) (4 7 16) (9 "rt_alloc") (1 10 0) (3 10 0 3) (3 10 8 3) (14 7 10 2)) nil 7))
+        (cons "air-mir-neg-str6-r12-lea2" (xav-s6-d1 "s6s3" '((14 10 12 8) (14 7 10 2)) nil 7))
+        (cons "air-mir-neg-str6-ret-shift" (xav-str6-v2-dump (list (list "s6s4_e" 0 0 shfn) (list "s6s4_c" 1 80 (append pro (append '((9 "xfn_s6s4_e") (1 7 0)) (append gd7 s7)))))))
+        (cons "air-mir-neg-str6-noairl-ret-shift" (list 'xa-air-mir-dump "neg" nil nil (list (list "xfn_s6s5_e" 0 0 t (cons '(0 "xfn_s6s5_e") shfn)) (list "xfn_s6s5_c" 1 80 t (append (cons '(0 "xfn_s6s5_c") pro) (append '((9 "xfn_s6s5_e") (1 7 0)) (append gd7 s7)))))))
+        (cons "air-mir-neg-str6-op59-ret-shift" (xav-str6-v2-dump (list (list "s6s6_e" 0 0 shfn) (list "s6s6_c" 1 80 (append pro (append '((4 10 7) (15 11 "xfn_s6s6_e") (59 11) (1 7 0)) (append gd7 s7)))))))
+        (cons "air-mir-neg-str6-cons-car-shift" (xav-s6-d1 "s6s7" '((11 7 8) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "rt_b_car") (1 7 0)) t 7))
+        (cons "air-mir-neg-str6-ataken-dir" (xav-str6-v2-dump (list (list "s6s8_c" 0 0 (xav-s6-fn0 '((15 11 "xfn_s6s8_v") (11 7 8) (9 "xfn_s6s8_v")))) (list "s6s8_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-tail" (xav-str6-v2-dump (list (list "s6s9_c" 0 0 '((15 11 "xfn_s6s9_v") (11 7 8) (7 "xfn_s6s9_v"))) (list "s6s9_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-ctail" (xav-str6-v2-dump (list (list "s6s10_c" 0 0 '((15 11 "xfn_s6s10_v") (11 7 8) (10 7 0) (5 "ne" "xfn_s6s10_v") (4 0 7) (21))) (list "s6s10_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-op59" (xav-str6-v2-dump (list (list "s6s11_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_s6s11_v") (11 7 8) (59 11)))) (list "s6s11_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-op60" (xav-str6-v2-dump (list (list "s6s12_c" 0 0 '((4 10 7) (15 11 "xfn_s6s12_v") (11 7 8) (60 11))) (list "s6s12_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-callclo" (xav-str6-v2-dump (list (list "s6s13_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8) (3 5 -16 7) (142 5 -24 7) (15 7 "xfn_s6s13_v") (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo") (3 5 -24 0) (1 7 0) (4 6 1) (14 2 5 -16) (9 "rt_call_clo") (1 4 5) (19 5) (21))) (list "s6s13_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-tailguard" (xav-str6-v2-dump (list (list "s6s14_c" 0 0 '((15 11 "xfn_s6s14_v") (11 7 8) (4 0 1) (7 "rt_tail_guard"))) (list "s6s14_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-ataken-pfold" (xav-str6-v2-dump (list (list "s6s15_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8) (3 5 -16 7) (142 5 -24 7) (15 7 "xfn_s6s15_v") (4 6 1) (4 2 0) (4 1 7) (9 "rt_alloc_clo") (3 5 -24 0) (1 7 0) (1 6 0) (2 2 5 -16) (4 1 7) (9 "rt_b_pfold") (1 4 5) (19 5) (21))) (list "s6s15_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-hardr-transitive" (xav-str6-v2-dump (list (list "s6s16_c" 0 0 (xav-s6-fn0 '((15 11 "xfn_s6s16_m") (11 7 8) (9 "xfn_s6s16_m")))) (list "s6s16_m" 0 0 (xav-s6-fn0 '((9 "xfn_s6s16_l")))) (list "s6s16_l" 1 80 vic))))
+        (cons "air-mir-neg-str6-hardr-no-t2" (xav-s6-d1 "s6s17" nil nil 7))
+        (cons "air-mir-neg-str6-hardr-t2-prop" (xav-str6-v2-dump (list (list "s6s18_c" 0 0 (xav-s6-fn0 '((9 "xfn_s6s18_h")))) (list "s6s18_h" 1 80 ung)))))
+      (append (xav-air-neg-str6-seal-bclo-cases) (append (xav-air-neg-str6-seal-med-cases) (xav-air-neg-str6-seal-med-b))))))
 
 ;; Repeat item `x` `n` times in a list.
 (def- xav-str6-rep ((n i64) x (acc list)) -> list
@@ -2997,562 +2612,115 @@
     '(4 7 1) '(14 6 5 -16) '(9 "rt_b_vec") '(1 7 0)
     (list 9 rt) '(1 4 5) '(19 5) '(21)))
 
-;; Expected R1 messages for builtin-closure/dispatcher and uncounted GC-slot seal pins.
-(def- xav-air-neg-expected-str6-bclo () -> xai-str-pair-list
-  (let ((msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"))
-    (list
-      (cons "air-mir-neg-str6-bclo-pmap-callr" (cat "xfn_s6b1_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-mapfold-callr" (cat "xfn_s6b2_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-spawn-callr" (cat "xfn_s6b3_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-xatry-callr" (cat "xfn_s6b4_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-funcall-callr" (cat "xfn_s6b5_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-pmap-jmpr" (cat "xfn_s6b6_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-seed-only" (cat "xfn_s6b7_v@17: " msg))
-      (cons "air-mir-neg-str6-bclo-jitcall-callr" (cat "xfn_s6b8_v@17: " msg))
-      (cons "air-mir-neg-str6-dir-parrun" (cat "xfn_s6b9_v@17: " msg))
-      (cons "air-mir-neg-str6-dir-force" (cat "xfn_s6b10_v@17: " msg))
-      (cons "air-mir-neg-str6-dir-acr-parrun" (cat "xfn_s6b11_v@17: " msg))
-      (cons "air-mir-neg-str6-dir-acr-force" (cat "xfn_s6b12_v@17: " msg))
-      (cons "air-mir-neg-str6-dir-jitcall" (cat "xfn_s6b13_v@17: " msg))
-      (cons "air-mir-neg-str6-gc-uncounted-slot" (cat "xfn_s6l1@22: " msg))
-      (cons "air-mir-neg-str6-gc-slot27-bnd" (cat "xfn_s6l2@48: " msg)))))
-
-;; Negative MIR pins for builtin-closure dispatchers, `par_run`/`force`/`xa_jit`,
-;; and uncounted GC-slot `utv_slots` clearing.
+;; Negative MIR pins for builtin-closure dispatchers, `par_run`/`force`/`xa_jit`, and uncounted GC-slot clearing.
 (def- xav-air-neg-str6-seal-bclo-cases () -> list
-  (let* ((gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim)))
+  (let ((gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7)) (vic (xav-str6-seal-victim)))
     (list
-      (cons "air-mir-neg-str6-bclo-pmap-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b1_c" 0 0
-                  (xav-str6-bclo-callr "rt_clo_pmap" "s6b1_v"
-                    '((11 7 8) (4 6 7) (9 "rt_b_cons") (1 6 0))))
-                (list "s6b1_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-mapfold-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b2_c" 0 0
-                  (xav-str6-bclo-callr "rt_clo_map_fold" "s6b2_v"
-                    '((11 7 8) (1 2 7) (4 6 7))))
-                (list "s6b2_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-spawn-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b3_c" 0 0
-                  (xav-str6-bclo-callr "rt_clo_spawn" "s6b3_v" '((11 7 8) (1 6 7))))
-                (list "s6b3_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-xatry-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b4_c" 0 0 (xav-str6-bclo-callr "rt_clo_xa_try" "s6b4_v" nil))
-                (list "s6b4_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-funcall-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b5_c" 0 0
-                  (xav-str6-bclo-callr "rt_clo_funcall" "s6b5_v" '((4 6 7))))
-                (list "s6b5_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-pmap-jmpr"
-        (xav-str6-v2-dump
-          (list (list "s6b6_c" 0 0
-                  '((15 7 "xclo_s6b6_v") (11 7 4) (15 10 "rt_clo_pmap") (11 10 4)
-                    (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (60 11)))
-                (list "s6b6_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-seed-only"
-        (xav-str6-v2-dump
-          (list (list "s6b7_m" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 0 "rt_clo_pmap") (11 0 4) (1 4 5) (19 5) (21)))
-                (list "s6b7_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (9 "xfn_s6b7_m") (1 10 0)
-                    (15 7 "xclo_s6b7_v") (11 7 4) (4 6 7)
-                    (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type")
-                    (2 11 10 4) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6b7_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-bclo-jitcall-callr"
-        (xav-str6-v2-dump
-          (list (list "s6b8_c" 0 0
-                  (xav-str6-bclo-callr "rt_clo_xa_jit_call" "s6b8_v" '((4 6 7) (4 2 7))))
-                (list "s6b8_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-dir-parrun"
-        (xav-str6-v2-dump
-          (list (list "s6b9_c" 1 80 (xav-str6-par-run-body "rt_b_par_run" "s6b9_v"))
-                (list "s6b9_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-dir-force"
-        (xav-str6-v2-dump
-          (list (list "s6b10_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "xclo_s6b10_v") (11 10 4)
-                    (9 "rt_b_force") (1 4 5) (19 5) (21)))
-                (list "s6b10_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-dir-acr-parrun"
-        (xav-str6-v2-dump
-          (list (list "s6b11_c" 1 80 (xav-str6-par-run-body "rt_acr_par_run" "s6b11_v"))
-                (list "s6b11_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-dir-acr-force"
-        (xav-str6-v2-dump
-          (list (list "s6b12_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "xclo_s6b12_v") (11 10 4)
-                    (9 "rt_acr_force") (1 4 5) (19 5) (21)))
-                (list "s6b12_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-dir-jitcall"
-        (xav-str6-v2-dump
-          (list (list "s6b13_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "xclo_s6b13_v") (11 10 4)
-                    (4 7 7) (4 6 7) (4 2 7) (9 "rt_b_xa_jit_call") (1 4 5) (19 5) (21)))
-                (list "s6b13_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-gc-uncounted-slot"
-        (xav-str6-v2-dump
-          (list (list "s6l1" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24))
-                    (append gd7 s7))))))
-      (cons "air-mir-neg-str6-gc-slot27-bnd"
-        (xav-str6-v2-dump
-          (list (list "s6l2" 27 288
-                  (append '((18 5) (1 5 4) (20 27) (18 3))
-                    (append (xav-str6-rep 26 '(20 7) nil)
-                      (append '((12 4 8) (3 5 -232 7) (4 7 7) (4 6 7)
-                                (9 "rt_b_cons") (2 7 5 -232))
-                        (append gd7 s7)))))))))))
-
-;; Expected R1 messages for strpar and moved `t2-step` soundness pins.
-(def- xav-air-neg-expected-str6-med () -> xai-str-pair-list
-  (let ((msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"))
-    (list
-      (cons "air-mir-neg-str6-ataken-mapfold" (cat "xfn_s6m1_v@17: " msg))
-      (cons "air-mir-neg-str6-ataken-xatry" (cat "xfn_s6m2_v@17: " msg))
-      (cons "air-mir-neg-str6-ataken-funcall" (cat "xfn_s6m3_v@17: " msg))
-      (cons "air-mir-neg-str6-strpar-ret-t2" (cat "xfn_s6m4_v@14: " msg))
-      (cons "air-mir-neg-str6-strpar-ret-utv" (cat "xfn_s6m5_v@17: " msg))
-      (cons "air-mir-neg-str6-tail-t2-obs" (cat "xfn_s6m6_v@14: " msg))
-      (cons "air-mir-neg-str6-ctail-t2-obs" (cat "xfn_s6m7_v@14: " msg))
-      (cons "air-mir-neg-str6-op8-tailguard" (cat "xfn_s6m8_v@17: " msg))
-      (cons "air-mir-neg-str6-gfp-pass2-a" (cat "xfn_s6m9_l@17: " msg))
-      (cons "air-mir-neg-str6-gfp-pass2-b" (cat "xfn_s6m10_l@17: " msg))
-      (cons "air-mir-neg-str6-atks-second-a" (cat "xfn_s6m11_v2@17: " msg))
-      (cons "air-mir-neg-str6-atks-second-b" (cat "xfn_s6m12_v1@17: " msg))
-      (cons "air-mir-neg-str6-objpfx-hardr" (cat "m1_0_xfn_lam_s6m13@14: " msg))
-      (cons "air-mir-neg-str6-ataken-hardr-t2" (cat "xfn_s6m14_v@14: " msg))
-      (cons "air-mir-neg-str6-aexp-hardr-t2" (cat "xfn_s6m15_v@14: " msg))
-      (cons "air-mir-neg-str6-load-stale-utv" (cat "xfn_s6m16@18: " msg))
-      (cons "air-mir-neg-str6-load-stale-t2" (cat "xfn_s6m17@17: " msg))
-      (cons "air-mir-neg-str6-cmov-t2-src" (cat "xfn_s6m18@18: " msg))
-      (cons "air-mir-neg-str6-cmov-t2-dst" (cat "xfn_s6m19@18: " msg))
-      (cons "air-mir-neg-str6-cmov-utv-src" (cat "xfn_s6m20@22: " msg))
-      (cons "air-mir-neg-str6-cmov-utv-dst" (cat "xfn_s6m21@20: " msg))
-      (cons "air-mir-neg-str6-rrip-val-t2" (cat "xfn_s6m22@15: " msg))
-      (cons "air-mir-neg-str6-op59-clob-rax" (cat "xfn_s6m23_v@14: " msg))
-      (cons "air-mir-neg-str6-dead-live-reach" (cat "xfn_s6m24_v@14: " msg))
-      (cons "air-mir-neg-str6-dir-clob-rax-t2" (cat "xfn_s6m25_v@14: " msg))
-      (cons "air-mir-neg-str6-dir-clob-rax-utv" (cat "xfn_s6m26_v@17: " msg))
-      (cons "air-mir-neg-str6-op59-clob-rax-utv" (cat "xfn_s6m27_v@17: " msg))
-      (cons "air-mir-neg-str6-op14-k0-not2" (cat "xfn_s6m28@15: " msg))
-      (cons "air-mir-neg-str6-op14-k0-noutv" (cat "xfn_s6m29@19: " msg))
-      (cons "air-mir-neg-str6-op11-sdata-not2" (cat "xfn_s6m30@16: " msg))
-      (cons "air-mir-neg-str6-op14-sdata-not2" (cat "xfn_s6m31@16: " msg))
-      (cons "air-mir-neg-str6-utv-slot-overwrite" (cat "xfn_s6m32@22: " msg))
-      (cons "air-mir-neg-str6-call-clob-rax-t2" (cat "xfn_s6m33_c@18: " msg))
-      (cons "air-mir-neg-str6-call-clob-rax-utv" (cat "xfn_s6m34_c@20: " msg)))))
+      (cons "air-mir-neg-str6-bclo-pmap-callr" (xav-str6-v2-dump (list (list "s6b1_c" 0 0 (xav-str6-bclo-callr "rt_clo_pmap" "s6b1_v" '((11 7 8) (4 6 7) (9 "rt_b_cons") (1 6 0)))) (list "s6b1_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-mapfold-callr" (xav-str6-v2-dump (list (list "s6b2_c" 0 0 (xav-str6-bclo-callr "rt_clo_map_fold" "s6b2_v" '((11 7 8) (1 2 7) (4 6 7)))) (list "s6b2_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-spawn-callr" (xav-str6-v2-dump (list (list "s6b3_c" 0 0 (xav-str6-bclo-callr "rt_clo_spawn" "s6b3_v" '((11 7 8) (1 6 7)))) (list "s6b3_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-xatry-callr" (xav-str6-v2-dump (list (list "s6b4_c" 0 0 (xav-str6-bclo-callr "rt_clo_xa_try" "s6b4_v" nil)) (list "s6b4_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-funcall-callr" (xav-str6-v2-dump (list (list "s6b5_c" 0 0 (xav-str6-bclo-callr "rt_clo_funcall" "s6b5_v" '((4 6 7)))) (list "s6b5_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-pmap-jmpr" (xav-str6-v2-dump (list (list "s6b6_c" 0 0 '((15 7 "xclo_s6b6_v") (11 7 4) (15 10 "rt_clo_pmap") (11 10 4) (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (60 11))) (list "s6b6_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-seed-only" (xav-str6-v2-dump (list (list "s6b7_m" 0 0 (xav-s6-fn0 '((15 0 "rt_clo_pmap") (11 0 4)))) (list "s6b7_c" 0 0 (xav-s6-fn0 '((9 "xfn_s6b7_m") (1 10 0) (15 7 "xclo_s6b7_v") (11 7 4) (4 6 7) (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (59 11)))) (list "s6b7_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-bclo-jitcall-callr" (xav-str6-v2-dump (list (list "s6b8_c" 0 0 (xav-str6-bclo-callr "rt_clo_xa_jit_call" "s6b8_v" '((4 6 7) (4 2 7)))) (list "s6b8_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-dir-parrun" (xav-str6-v2-dump (list (list "s6b9_c" 1 80 (xav-str6-par-run-body "rt_b_par_run" "s6b9_v")) (list "s6b9_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-dir-force" (xav-str6-v2-dump (list (list "s6b10_c" 0 0 (xav-s6-fn0 '((15 10 "xclo_s6b10_v") (11 10 4) (9 "rt_b_force")))) (list "s6b10_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-dir-acr-parrun" (xav-str6-v2-dump (list (list "s6b11_c" 1 80 (xav-str6-par-run-body "rt_acr_par_run" "s6b11_v")) (list "s6b11_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-dir-acr-force" (xav-str6-v2-dump (list (list "s6b12_c" 0 0 (xav-s6-fn0 '((15 10 "xclo_s6b12_v") (11 10 4) (9 "rt_acr_force")))) (list "s6b12_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-dir-jitcall" (xav-str6-v2-dump (list (list "s6b13_c" 0 0 (xav-s6-fn0 '((15 10 "xclo_s6b13_v") (11 10 4) (4 7 7) (4 6 7) (4 2 7) (9 "rt_b_xa_jit_call")))) (list "s6b13_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-gc-uncounted-slot" (xav-str6-v2-dump (list (list "s6l1" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24)) (append gd7 s7))))))
+      (cons "air-mir-neg-str6-gc-slot27-bnd" (xav-str6-v2-dump (list (list "s6l2" 27 288 (append '((18 5) (1 5 4) (20 27) (18 3)) (append (xav-str6-rep 26 '(20 7) nil) (append '((12 4 8) (3 5 -232 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -232)) (append gd7 s7)))))))))))
 
 ;; Negative MIR pins (part 1: dispatchers, strpar ret/tail/op8/GFP/atks/hard-r).
 (def- xav-air-neg-str6-seal-med-a () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim))
-         (ung (append pro s7))
-         (shfn '((18 5) (1 5 4) (20 0) (1 0 7) (11 0 8) (1 4 5) (19 5) (21)))
-         (ben '((18 5) (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+  (let ((vic (xav-str6-seal-victim)) (ung (xav-s6-ung)) (shfn (xav-s6-shfn)) (ben (xav-s6-fn0 '((4 0 7)))))
     (list
-      (cons "air-mir-neg-str6-ataken-mapfold"
-        (xav-str6-v2-dump
-          (list (list "s6m1_c" 0 0 '((18 5) (1 5 4) (20 0) (11 7 8) (1 2 7)
-                                     (15 7 "xclo_s6m1_v") (11 7 4) (4 6 7)
-                                     (9 "rt_b_map_fold") (1 4 5) (19 5) (21)))
-                (list "s6m1_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-ataken-xatry"
-        (xav-str6-v2-dump
-          (list (list "s6m2_c" 0 0 '((18 5) (1 5 4) (20 0) (15 7 "xclo_s6m2_v")
-                                     (11 7 4) (9 "rt_b_xa_try") (1 4 5) (19 5) (21)))
-                (list "s6m2_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-ataken-funcall"
-        (xav-str6-v2-dump
-          (list (list "s6m3_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8)
-                                      (3 5 -16 7) (15 10 "xclo_s6m3_v") (11 10 4)
-                                      (3 5 -24 10) (4 7 2) (14 6 5 -24)
-                                      (9 "rt_b_funcall") (1 4 5) (19 5) (21)))
-                (list "s6m3_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-strpar-ret-t2"
-        (xav-str6-v2-dump
-          (list (list "s6m4_s" 0 0 shfn)
-                (list "s6m4_c" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6m4_s") (1 7 0)
-                                     (9 "xfn_s6m4_v") (1 4 5) (19 5) (21)))
-                (list "s6m4_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-strpar-ret-utv"
-        (xav-str6-v2-dump
-          (list (list "s6m5_s" 0 0 shfn)
-                (list "s6m5_c" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6m5_s") (1 7 0)
-                                     (9 "xfn_s6m5_v") (1 4 5) (19 5) (21)))
-                (list "s6m5_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-tail-t2-obs"
-        (xav-str6-v2-dump
-          (list (list "s6m6_c" 0 0 '((7 "xfn_s6m6_v")))
-                (list "s6m6_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-ctail-t2-obs"
-        (xav-str6-v2-dump
-          (list (list "s6m7_c" 0 0 '((10 7 0) (5 "ne" "xfn_s6m7_v") (4 0 7) (21)))
-                (list "s6m7_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-op8-tailguard"
-        (xav-str6-v2-dump
-          (list (list "s6m8_c" 0 0 '((15 11 "xfn_s6m8_v") (11 7 8) (4 0 1)
-                                     (8 "rt_tail_guard")))
-                (list "s6m8_v" 1 80 vic))))
-      (cons "air-mir-neg-str6-gfp-pass2-a"
-        (xav-str6-v2-dump
-          (list (list "z_s6m9_d" 0 0 '((18 5) (1 5 4) (20 0) (11 7 8)
-                                       (9 "xfn_a_s6m9_m") (1 4 5) (19 5) (21)))
-                (list "a_s6m9_m" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6m9_l")
-                                       (1 4 5) (19 5) (21)))
-                (list "s6m9_l" 1 80 vic))))
-      (cons "air-mir-neg-str6-gfp-pass2-b"
-        (xav-str6-v2-dump
-          (list (list "a_s6m10_d" 0 0 '((18 5) (1 5 4) (20 0) (11 7 8)
-                                        (9 "xfn_z_s6m10_m") (1 4 5) (19 5) (21)))
-                (list "z_s6m10_m" 0 0 '((18 5) (1 5 4) (20 0) (9 "xfn_s6m10_l")
-                                        (1 4 5) (19 5) (21)))
-                (list "s6m10_l" 1 80 vic))))
-      (cons "air-mir-neg-str6-atks-second-a"
-        (xav-str6-v2-dump
-          (list (list "s6m11_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7)
-                                      (15 11 "xfn_s6m11_v2") (15 11 "xfn_s6m11_v1")
-                                      (11 7 8) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6m11_v1" 0 0 ben)
-                (list "s6m11_v2" 1 80 vic))))
-      (cons "air-mir-neg-str6-atks-second-b"
-        (xav-str6-v2-dump
-          (list (list "s6m12_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7)
-                                      (15 11 "xfn_s6m12_v2") (15 11 "xfn_s6m12_v1")
-                                      (11 7 8) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6m12_v1" 1 80 vic)
-                (list "s6m12_v2" 0 0 ben)))))))
+      (cons "air-mir-neg-str6-ataken-mapfold" (xav-str6-v2-dump (list (list "s6m1_c" 0 0 (xav-s6-fn0 '((11 7 8) (1 2 7) (15 7 "xclo_s6m1_v") (11 7 4) (4 6 7) (9 "rt_b_map_fold")))) (list "s6m1_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-ataken-xatry" (xav-str6-v2-dump (list (list "s6m2_c" 0 0 (xav-s6-fn0 '((15 7 "xclo_s6m2_v") (11 7 4) (9 "rt_b_xa_try")))) (list "s6m2_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-ataken-funcall" (xav-str6-v2-dump (list (list "s6m3_c" 2 80 '((18 5) (1 5 4) (20 2) (12 4 16) (11 7 8) (3 5 -16 7) (15 10 "xclo_s6m3_v") (11 10 4) (3 5 -24 10) (4 7 2) (14 6 5 -24) (9 "rt_b_funcall") (1 4 5) (19 5) (21))) (list "s6m3_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-strpar-ret-t2" (xav-str6-v2-dump (list (list "s6m4_s" 0 0 shfn) (list "s6m4_c" 0 0 (xav-s6-fn0 '((9 "xfn_s6m4_s") (1 7 0) (9 "xfn_s6m4_v")))) (list "s6m4_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-strpar-ret-utv" (xav-str6-v2-dump (list (list "s6m5_s" 0 0 shfn) (list "s6m5_c" 0 0 (xav-s6-fn0 '((9 "xfn_s6m5_s") (1 7 0) (9 "xfn_s6m5_v")))) (list "s6m5_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-tail-t2-obs" (xav-str6-v2-dump (list (list "s6m6_c" 0 0 '((7 "xfn_s6m6_v"))) (list "s6m6_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-ctail-t2-obs" (xav-str6-v2-dump (list (list "s6m7_c" 0 0 '((10 7 0) (5 "ne" "xfn_s6m7_v") (4 0 7) (21))) (list "s6m7_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-op8-tailguard" (xav-str6-v2-dump (list (list "s6m8_c" 0 0 '((15 11 "xfn_s6m8_v") (11 7 8) (4 0 1) (8 "rt_tail_guard"))) (list "s6m8_v" 1 80 vic))))
+      (cons "air-mir-neg-str6-gfp-pass2-a" (xav-str6-v2-dump (list (list "z_s6m9_d" 0 0 (xav-s6-fn0 '((11 7 8) (9 "xfn_a_s6m9_m")))) (list "a_s6m9_m" 0 0 (xav-s6-fn0 '((9 "xfn_s6m9_l")))) (list "s6m9_l" 1 80 vic))))
+      (cons "air-mir-neg-str6-gfp-pass2-b" (xav-str6-v2-dump (list (list "a_s6m10_d" 0 0 (xav-s6-fn0 '((11 7 8) (9 "xfn_z_s6m10_m")))) (list "z_s6m10_m" 0 0 (xav-s6-fn0 '((9 "xfn_s6m10_l")))) (list "s6m10_l" 1 80 vic))))
+      (cons "air-mir-neg-str6-atks-second-a" (xav-str6-v2-dump (list (list "s6m11_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_s6m11_v2") (15 11 "xfn_s6m11_v1") (11 7 8) (59 11)))) (list "s6m11_v1" 0 0 ben) (list "s6m11_v2" 1 80 vic))))
+      (cons "air-mir-neg-str6-atks-second-b" (xav-str6-v2-dump (list (list "s6m12_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_s6m12_v2") (15 11 "xfn_s6m12_v1") (11 7 8) (59 11)))) (list "s6m12_v1" 1 80 vic) (list "s6m12_v2" 0 0 ben)))))))
 
 ;; Negative MIR pins for hard roots, register and slot transfers, and call clobbers.
 (def- xav-air-neg-str6-seal-med-cases () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim))
-         (ung (append pro s7))
-         (shfn '((18 5) (1 5 4) (20 0) (1 0 7) (11 0 8) (1 4 5) (19 5) (21))))
+  (let ((pro (xav-s6-pro)) (gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7))
+        (vic (xav-str6-seal-victim)) (ung (xav-s6-ung)) (shfn (xav-s6-shfn)))
     (append (xav-air-neg-str6-seal-med-a)
       (list
         (cons "air-mir-neg-str6-objpfx-hardr"
-          (list 'xa-air-mir-dump-v2 "m4b" nil
-            '(air-module "m"
-               (func "s6m13_c" ((x val)) -> (val) (block entry () (ret x)))
-               (func "s6m13" ((x val)) -> (val) (block entry () (ret x))))
-            (list
-              (xav-str6-v2-fn "s6m13_c" 0 0
-                '((18 5) (1 5 4) (20 0) (15 7 "xstr_0") (11 7 2)
-                  (9 "m1_0_xfn_lam_s6m13") (1 4 5) (19 5) (21)))
-              (list "m1_0_xfn_lam_s6m13" 1 80 t (cons '(0 "m1_0_xfn_lam_s6m13") ung) ()
-                '(ev 1 (air-fn "s6m13")
-                   (tier2-v1 (sig (params val) (rets val) legacy)
-                     (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
-        (cons "air-mir-neg-str6-ataken-hardr-t2"
-          (xav-str6-v2-dump
-            (list (list "s6m14_c" 0 0 '((18 5) (1 5 4) (20 0) (15 11 "xfn_s6m14_v")
-                                        (15 7 "xstr_0") (11 7 2) (9 "xfn_s6m14_v")
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6m14_v" 1 80 ung))))
+          (list 'xa-air-mir-dump-v2 "m4b" nil '(air-module "m" (func "s6m13_c" ((x val)) -> (val) (block entry () (ret x))) (func "s6m13" ((x val)) -> (val) (block entry () (ret x))))
+            (list (xav-str6-v2-fn "s6m13_c" 0 0 (xav-s6-fn0 '((15 7 "xstr_0") (11 7 2) (9 "m1_0_xfn_lam_s6m13"))))
+                  (list "m1_0_xfn_lam_s6m13" 1 80 t (cons '(0 "m1_0_xfn_lam_s6m13") ung) () '(ev 1 (air-fn "s6m13") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+        (cons "air-mir-neg-str6-ataken-hardr-t2" (xav-str6-v2-dump (list (list "s6m14_c" 0 0 (xav-s6-fn0 '((15 11 "xfn_s6m14_v") (15 7 "xstr_0") (11 7 2) (9 "xfn_s6m14_v")))) (list "s6m14_v" 1 80 ung))))
         (cons "air-mir-neg-str6-aexp-hardr-t2"
-          (list 'xa-air-mir-dump-v2 "m4b" nil
-            '(air-module "m"
-               (func "s6m15_c" ((x val)) -> (val) (block entry () (ret x)))
-               (func "s6m15_v" ((x val)) -> (val) (attrs export) (block entry () (ret x))))
-            (list
-              (xav-str6-v2-fn "s6m15_c" 0 0
-                '((18 5) (1 5 4) (20 0) (15 7 "xstr_0") (11 7 2)
-                  (9 "xfn_s6m15_v") (1 4 5) (19 5) (21)))
-              (xav-str6-v2-fn "s6m15_v" 1 80 ung))))
-        (cons "air-mir-neg-str6-load-stale-utv"
-          (xav-str6-v2-dump2 "s6m16" 1 80
-            (append pro (append '((2 7 6 0)) (append gd7 s7)))))
-        (cons "air-mir-neg-str6-load-stale-t2"
-          (xav-str6-v2-dump2 "s6m17" 1 80
-            (append pro (append '((15 7 "xstr_0") (11 7 2) (2 7 6 0)) s7))))
-        (cons "air-mir-neg-str6-cmov-t2-src"
-          (xav-str6-v2-dump2 "s6m18" 1 80
-            (append pro (append '((15 6 "xstr_0") (11 6 2) (10 7 0) (76 "e" 7 6)) s7))))
-        (cons "air-mir-neg-str6-cmov-t2-dst"
-          (xav-str6-v2-dump2 "s6m19" 1 80
-            (append pro (append '((15 7 "xstr_0") (11 7 2) (10 6 0) (76 "e" 7 6)) s7))))
-        (cons "air-mir-neg-str6-cmov-utv-src"
-          (xav-str6-v2-dump2 "s6m20" 1 80
-            (append pro
-              (append '((15 6 "xstr_0") (11 6 2) (11 7 8) (10 7 0) (76 "e" 7 6))
-                (append gd7 s7)))))
-        (cons "air-mir-neg-str6-cmov-utv-dst"
-          (xav-str6-v2-dump2 "s6m21" 1 80
-            (append pro (append '((11 6 8) (10 6 0) (76 "e" 7 6)) (append gd7 s7)))))
-        (cons "air-mir-neg-str6-rrip-val-t2"
-          (xav-str6-v2-dump
-            (list (list "s6m22" 1 80 (append pro (cons '(16 7 "xq_0") s7))))))
-        (cons "air-mir-neg-str6-op59-clob-rax"
-          (xav-str6-v2-dump
-            (list (list "s6m23_s" 0 0 '((18 5) (1 5 4) (20 0) (1 0 7) (11 0 8)
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6m23_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7) (15 0 "xstr_0")
-                                        (11 0 2) (15 11 "xfn_s6m23_s") (59 11) (1 7 0)
-                                        (9 "xfn_s6m23_v") (1 4 5) (19 5) (21)))
-                  (list "s6m23_v" 1 80 ung))))
-        (cons "air-mir-neg-str6-dead-live-reach"
-          (xav-str6-v2-dump
-            (list (list "s6m24_c" 0 0 '((18 5) (1 5 4) (20 0) (9 "rt_err_type")
-                                        (0 ".Ls6d") (9 "xfn_s6m24_v") (1 4 5) (19 5) (21)))
-                  (list "s6m24_v" 1 80 ung))))
-        (cons "air-mir-neg-str6-dir-clob-rax-t2"
-          (xav-str6-v2-dump
-            (list (list "s6m25_s" 0 0 shfn)
-                  (list "s6m25_c" 0 0 '((18 5) (1 5 4) (20 0) (15 0 "xstr_0") (11 0 2)
-                                        (9 "xfn_s6m25_s") (1 7 0) (9 "xfn_s6m25_v")
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6m25_v" 1 80 ung))))
-        (cons "air-mir-neg-str6-dir-clob-rax-utv"
-          (xav-str6-v2-dump
-            (list (list "s6m26_s" 0 0 shfn)
-                  (list "s6m26_c" 0 0 '((18 5) (1 5 4) (20 0) (1 0 7)
-                                        (9 "xfn_s6m26_s") (1 7 0) (9 "xfn_s6m26_v")
-                                        (1 4 5) (19 5) (21)))
-                  (list "s6m26_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-op59-clob-rax-utv"
-          (xav-str6-v2-dump
-            (list (list "s6m27_s" 0 0 shfn)
-                  (list "s6m27_c" 0 0 '((18 5) (1 5 4) (20 0) (4 10 7) (1 0 7)
-                                        (15 11 "xfn_s6m27_s") (59 11) (1 7 0)
-                                        (9 "xfn_s6m27_v") (1 4 5) (19 5) (21)))
-                  (list "s6m27_v" 1 80 vic))))
-        (cons "air-mir-neg-str6-op14-k0-not2"
-          (xav-str6-v2-dump
-            (list (list "s6m28" 1 80 (append pro (cons '(14 7 7 0) s7))))))
-        (cons "air-mir-neg-str6-op14-k0-noutv"
-          (xav-str6-v2-dump
-            (list (list "s6m29" 1 80
-                    (append pro (append '((11 7 8) (14 7 7 0)) (append gd7 s7)))))))
-        (cons "air-mir-neg-str6-op11-sdata-not2"
-          (xav-str6-v2-dump
-            (list (list "s6m30" 1 80
-                    (append pro (append '((15 7 "xclo_s6m30") (11 7 4)) s7))))))
-        (cons "air-mir-neg-str6-op14-sdata-not2"
-          (xav-str6-v2-dump
-            (list (list "s6m31" 1 80
-                    (append pro (append '((15 6 "xclo_s6m31") (14 7 6 4)) s7))))))
-        (cons "air-mir-neg-str6-utv-slot-overwrite"
-          (xav-str6-v2-dump
-            (list (list "s6m32" 1 96
-                    (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                              (3 5 -24 7) (1 0 7) (11 0 8) (3 5 -24 0) (2 7 5 -24))
-                      (append gd7 s7))))))
-        (cons "air-mir-neg-str6-call-clob-rax-t2"
-          (xav-str6-v2-dump
-            (list (list "s6m33_s" 0 0 shfn)
-                  (list "s6m33_c" 1 80
-                    (append pro (append '((15 0 "xstr_0") (11 0 2) (9 "xfn_s6m33_s") (1 7 0))
-                                  s7))))))
-        (cons "air-mir-neg-str6-call-clob-rax-utv"
-          (xav-str6-v2-dump
-            (list (list "s6m34_s" 0 0 shfn)
-                  (list "s6m34_c" 1 80
-                    (append pro (append '((1 0 7) (9 "xfn_s6m34_s") (1 7 0))
-                                  (append gd7 s7)))))))))))
+          (list 'xa-air-mir-dump-v2 "m4b" nil '(air-module "m" (func "s6m15_c" ((x val)) -> (val) (block entry () (ret x))) (func "s6m15_v" ((x val)) -> (val) (attrs export) (block entry () (ret x))))
+            (list (xav-str6-v2-fn "s6m15_c" 0 0 (xav-s6-fn0 '((15 7 "xstr_0") (11 7 2) (9 "xfn_s6m15_v")))) (xav-str6-v2-fn "s6m15_v" 1 80 ung))))
+        (cons "air-mir-neg-str6-load-stale-utv" (xav-s6-d2 "s6m16" '((2 7 6 0)) t))
+        (cons "air-mir-neg-str6-load-stale-t2" (xav-s6-d2 "s6m17" '((15 7 "xstr_0") (11 7 2) (2 7 6 0)) nil))
+        (cons "air-mir-neg-str6-cmov-t2-src" (xav-s6-d2 "s6m18" '((15 6 "xstr_0") (11 6 2) (10 7 0) (76 "e" 7 6)) nil))
+        (cons "air-mir-neg-str6-cmov-t2-dst" (xav-s6-d2 "s6m19" '((15 7 "xstr_0") (11 7 2) (10 6 0) (76 "e" 7 6)) nil))
+        (cons "air-mir-neg-str6-cmov-utv-src" (xav-s6-d2 "s6m20" '((15 6 "xstr_0") (11 6 2) (11 7 8) (10 7 0) (76 "e" 7 6)) t))
+        (cons "air-mir-neg-str6-cmov-utv-dst" (xav-s6-d2 "s6m21" '((11 6 8) (10 6 0) (76 "e" 7 6)) t))
+        (cons "air-mir-neg-str6-rrip-val-t2" (xav-s6-d1 "s6m22" '((16 7 "xq_0")) nil 7))
+        (cons "air-mir-neg-str6-op59-clob-rax" (xav-str6-v2-dump (list (list "s6m23_s" 0 0 shfn) (list "s6m23_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 0 "xstr_0") (11 0 2) (15 11 "xfn_s6m23_s") (59 11) (1 7 0) (9 "xfn_s6m23_v")))) (list "s6m23_v" 1 80 ung))))
+        (cons "air-mir-neg-str6-dead-live-reach" (xav-str6-v2-dump (list (list "s6m24_c" 0 0 (xav-s6-fn0 '((9 "rt_err_type") (0 ".Ls6d") (9 "xfn_s6m24_v")))) (list "s6m24_v" 1 80 ung))))
+        (cons "air-mir-neg-str6-dir-clob-rax-t2" (xav-str6-v2-dump (list (list "s6m25_s" 0 0 shfn) (list "s6m25_c" 0 0 (xav-s6-fn0 '((15 0 "xstr_0") (11 0 2) (9 "xfn_s6m25_s") (1 7 0) (9 "xfn_s6m25_v")))) (list "s6m25_v" 1 80 ung))))
+        (cons "air-mir-neg-str6-dir-clob-rax-utv" (xav-str6-v2-dump (list (list "s6m26_s" 0 0 shfn) (list "s6m26_c" 0 0 (xav-s6-fn0 '((1 0 7) (9 "xfn_s6m26_s") (1 7 0) (9 "xfn_s6m26_v")))) (list "s6m26_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-op59-clob-rax-utv" (xav-str6-v2-dump (list (list "s6m27_s" 0 0 shfn) (list "s6m27_c" 0 0 (xav-s6-fn0 '((4 10 7) (1 0 7) (15 11 "xfn_s6m27_s") (59 11) (1 7 0) (9 "xfn_s6m27_v")))) (list "s6m27_v" 1 80 vic))))
+        (cons "air-mir-neg-str6-op14-k0-not2" (xav-s6-d1 "s6m28" '((14 7 7 0)) nil 7))
+        (cons "air-mir-neg-str6-op14-k0-noutv" (xav-s6-d1 "s6m29" '((11 7 8) (14 7 7 0)) t 7))
+        (cons "air-mir-neg-str6-op11-sdata-not2" (xav-s6-d1 "s6m30" '((15 7 "xclo_s6m30") (11 7 4)) nil 7))
+        (cons "air-mir-neg-str6-op14-sdata-not2" (xav-s6-d1 "s6m31" '((15 6 "xclo_s6m31") (14 7 6 4)) nil 7))
+        (cons "air-mir-neg-str6-utv-slot-overwrite" (xav-str6-v2-dump (list (list "s6m32" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (1 0 7) (11 0 8) (3 5 -24 0) (2 7 5 -24)) (append gd7 s7))))))
+        (cons "air-mir-neg-str6-call-clob-rax-t2" (xav-str6-v2-dump (list (list "s6m33_s" 0 0 shfn) (list "s6m33_c" 1 80 (append pro (append '((15 0 "xstr_0") (11 0 2) (9 "xfn_s6m33_s") (1 7 0)) s7))))))
+        (cons "air-mir-neg-str6-call-clob-rax-utv" (xav-str6-v2-dump (list (list "s6m34_s" 0 0 shfn) (list "s6m34_c" 1 80 (append pro (append '((1 0 7) (9 "xfn_s6m34_s") (1 7 0)) (append gd7 s7)))))))))))
 
-;; Positive precision controls (part 1: static user clo, `bclo`, `t2`-chain/`nsc`, `strbuf`,
-;; slot-27 non-GC call, and `strpar` trap-call block termination).
+;; Positive precision controls (part 1: static user clo, `bclo`, `t2`-chain/`nsc`, `strbuf`, slot-27, trap-term).
 (def- xav-pol-pos-str6-seal-a () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim))
-         (ung (append pro s7)))
+  (let ((gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7)) (vic (xav-str6-seal-victim)) (ung (xav-s6-ung)))
     (list
-      (list "pos-x64-str6-bclo-static-user-clo" nil
-        (xav-str6-v2-dump
-          (list (list "s6p4_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "xclo_s6p4_v") (11 10 4)
-                    (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type")
-                    (2 11 10 4) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6p4_v" 1 80 vic))))
-      (list "pos-x64-str6-bclo-non-disp" nil
-        (xav-str6-v2-dump
-          (list (list "s6p5_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "rt_clo_car") (11 10 4)
-                    (15 10 "xclo_s6p5_v") (11 10 4) (14 11 10 -4) (13 11 7)
-                    (5 "ne" "rt_err_type") (2 11 10 4) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6p5_v" 1 80 vic))))
-      (list "pos-x64-str6-bclo-prev-ins" nil
-        (xav-str6-v2-dump
-          (list (list "s6p6_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 7 "rt_clo_pmap") (11 7 4)
-                    (9 "xfn_s6p6_h") (1 4 5) (19 5) (21)))
-                (list "s6p6_h" 1 80 vic))))
-      (list "pos-x64-str6-t2-chain-nsc" nil
-        (xav-str6-v2-dump
-          (list (list "s6p7_r" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 7 "xstr_0") (11 7 2)
-                    (9 "xfn_s6p7_m") (1 4 5) (19 5) (21)))
-                (list "s6p7_m" 0 0
-                  '((18 5) (1 5 4) (20 0) (9 "xfn_s6p7_l") (1 4 5) (19 5) (21)))
-                (list "s6p7_l" 1 80 ung))))
-      (list "pos-x64-str6-strpar-ret-sbs-t2" nil
-        (xav-str6-v2-dump
-          (list (list "s6p8_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (9 "rt_b_strbuf_to_str") (1 7 0)
-                    (9 "xfn_s6p8_v") (1 4 5) (19 5) (21)))
-                (list "s6p8_v" 1 80 ung))))
-      (list "pos-x64-str6-strpar-ret-sbs-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p9_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (10 7 0) (5 "e" ".Ls6p9")
-                    (9 "rt_b_strbuf_to_str") (1 7 0) (0 ".Ls6p9")
-                    (9 "xfn_s6p9_v") (1 4 5) (19 5) (21)))
-                (list "s6p9_v" 1 80 vic))))
-      (list "pos-x64-str6-utv-slot27-nogc" nil
-        (xav-str6-v2-dump
-          (list (list "s6p29" 27 288
-                  (append '((18 5) (1 5 4) (20 27) (18 3))
-                    (append (xav-str6-rep 26 '(20 7) nil)
-                      (append '((12 4 8) (3 5 -232 7) (4 10 4096)
-                                (9 "rt_x64_wr_slow") (2 7 5 -232))
-                        (append gd7 s7))))))))
-      (list "pos-x64-str6-strpar-trap-term" nil
-        (xav-str6-v2-dump
-          (list (list "s6p30_c1" 0 0
-                  '((18 5) (1 5 4) (20 0) (9 "xfn_s6p30_v") (1 4 5) (19 5) (21)))
-                (list "s6p30_c2" 0 0
-                  '((18 5) (1 5 4) (20 0) (11 7 8) (9 "rt_err_type")
-                    (9 "xfn_s6p30_v") (1 4 5) (19 5) (21)))
-                (list "s6p30_v" 1 80 vic))))
-      (list "pos-x64-str6-ataken-op60-clean" nil
-        (xav-str6-v2-dump
-          (list (list "s6p31_c" 0 0 '((4 10 7) (15 11 "xfn_s6p31_v") (60 11)))
-                (list "s6p31_v" 1 80 vic)))))))
+      (list "pos-x64-str6-bclo-static-user-clo" nil (xav-str6-v2-dump (list (list "s6p4_c" 0 0 (xav-s6-fn0 '((15 10 "xclo_s6p4_v") (11 10 4) (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (59 11)))) (list "s6p4_v" 1 80 vic))))
+      (list "pos-x64-str6-bclo-non-disp" nil (xav-str6-v2-dump (list (list "s6p5_c" 0 0 (xav-s6-fn0 '((15 10 "rt_clo_car") (11 10 4) (15 10 "xclo_s6p5_v") (11 10 4) (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (59 11)))) (list "s6p5_v" 1 80 vic))))
+      (list "pos-x64-str6-bclo-prev-ins" nil (xav-str6-v2-dump (list (list "s6p6_c" 0 0 (xav-s6-fn0 '((15 7 "rt_clo_pmap") (11 7 4) (9 "xfn_s6p6_h")))) (list "s6p6_h" 1 80 vic))))
+      (list "pos-x64-str6-t2-chain-nsc" nil (xav-str6-v2-dump (list (list "s6p7_r" 0 0 (xav-s6-fn0 '((15 7 "xstr_0") (11 7 2) (9 "xfn_s6p7_m")))) (list "s6p7_m" 0 0 (xav-s6-fn0 '((9 "xfn_s6p7_l")))) (list "s6p7_l" 1 80 ung))))
+      (list "pos-x64-str6-strpar-ret-sbs-t2" nil (xav-str6-v2-dump (list (list "s6p8_c" 0 0 (xav-s6-fn0 '((9 "rt_b_strbuf_to_str") (1 7 0) (9 "xfn_s6p8_v")))) (list "s6p8_v" 1 80 ung))))
+      (list "pos-x64-str6-strpar-ret-sbs-utv" nil (xav-str6-v2-dump (list (list "s6p9_c" 0 0 (xav-s6-fn0 '((10 7 0) (5 "e" ".Ls6p9") (9 "rt_b_strbuf_to_str") (1 7 0) (0 ".Ls6p9") (9 "xfn_s6p9_v")))) (list "s6p9_v" 1 80 vic))))
+      (list "pos-x64-str6-utv-slot27-nogc" nil (xav-str6-v2-dump (list (list "s6p29" 27 288 (append '((18 5) (1 5 4) (20 27) (18 3)) (append (xav-str6-rep 26 '(20 7) nil) (append '((12 4 8) (3 5 -232 7) (4 10 4096) (9 "rt_x64_wr_slow") (2 7 5 -232)) (append gd7 s7))))))))
+      (list "pos-x64-str6-strpar-trap-term" nil (xav-str6-v2-dump (list (list "s6p30_c1" 0 0 (xav-s6-fn0 '((9 "xfn_s6p30_v")))) (list "s6p30_c2" 0 0 (xav-s6-fn0 '((11 7 8) (9 "rt_err_type") (9 "xfn_s6p30_v")))) (list "s6p30_v" 1 80 vic))))
+      (list "pos-x64-str6-ataken-op60-clean" nil (xav-str6-v2-dump (list (list "s6p31_c" 0 0 '((4 10 7) (15 11 "xfn_s6p31_v") (60 11))) (list "s6p31_v" 1 80 vic)))))))
 
 ;; Positive precision controls (part 2: `utv_slots`, `f16` kinds, `wrs` `t2`, `rrip`, `cmov`).
 (def- xav-pol-pos-str6-seal-b () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (vic (xav-str6-seal-victim))
-         (ung (append pro s7)))
+  (let ((gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7)) (vic (xav-str6-seal-victim)) (ung (xav-s6-ung)))
     (list
-      (list "pos-x64-str6-utv-slot-gc-counted" nil
-        (xav-str6-v2-dump
-          (list (list "s6p10" 2 80
-                  (append '((18 5) (1 5 4) (20 2) (18 3) (12 4 8)
-                            (3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24))
-                    (append gd7 s7))))))
-      (list "pos-x64-str6-strbuf-ret-utv-spill" nil
-        (xav-str6-v2-dump
-          (list (list "s6p32" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (9 "rt_b_strbuf_to_str") (3 5 -24 0) (2 7 5 -24))
-                    (append gd7 s7))))))
-      (list "pos-x64-str6-utv-slot-nogc" nil
-        (xav-str6-v2-dump
-          (list (list "s6p11" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (3 5 -24 7) (4 10 4096) (9 "rt_x64_wr_slow") (2 7 5 -24))
-                    (append gd7 s7))))))
-      (list "pos-x64-str6-utv-slot-nslots64" nil
-        (xav-str6-v2-dump
-          (list (list "s6p12" 64 576
-                  (append '((18 5) (1 5 4) (20 64) (18 3))
-                    (append (xav-str6-rep 63 '(20 7) nil)
-                      (append '((3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24))
-                        (append gd7 s7))))))))
-      (list "pos-x64-str6-f16-widen-no-shrink" nil
-        (xav-str6-v2-dump
-          (list (list "s6p13_c" 0 64
-                  '((18 5) (1 5 4) (20 0) (12 4 48) (15 11 "xfn_s6p13_v")
-                    (14 7 5 -32) (98 7 0 0) (163 6 6) (9 "rt_f16_widen_v")
-                    (4 0 7) (1 4 5) (19 5) (21)))
-                (list "s6p13_v" 1 80 vic))))
-      (list "pos-x64-str6-f16-narrow-no-shrink" nil
-        (xav-str6-v2-dump
-          (list (list "s6p14_c" 0 64
-                  '((18 5) (1 5 4) (20 0) (12 4 48) (15 11 "xfn_s6p14_v")
-                    (14 7 5 -48) (98 7 0 0) (98 7 16 0) (9 "rt_f16_narrow_v")
-                    (4 0 7) (1 4 5) (19 5) (21)))
-                (list "s6p14_v" 1 80 vic))))
-      (list "pos-x64-str6-wrs-keep-t2-dir" nil
-        (xav-str6-v2-dump
-          (list (list "s6p15" 1 80
-                  (append pro
-                    (append '((15 7 "xstr_0") (11 7 2) (4 10 4096) (9 "rt_x64_wr_slow"))
-                      s7))))))
-      (list "pos-x64-str6-wrs-keep-t2-strpar" nil
-        (xav-str6-v2-dump
-          (list (list "s6p16_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 7 "xstr_0") (11 7 2) (4 10 4096)
-                    (9 "rt_x64_wr_slow") (9 "xfn_s6p16_v") (1 4 5) (19 5) (21)))
-                (list "s6p16_v" 1 80 ung))))
-      (list "pos-x64-str6-rrip-val-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p17" 1 80
-                  (append pro (cons '(16 7 "xq_0") (append gd7 s7)))))))
-      (list "pos-x64-str6-rrip-empty-str" nil
-        (xav-str6-v2-dump
-          (list (list "s6p18" 1 80 (append pro (cons '(16 7 "rt_val_empty_str") s7))))))
-      (list "pos-x64-str6-cmov-both" nil
-        (xav-str6-v2-dump2 "s6p19" 1 80
-          (append pro
-            (append '((15 7 "xstr_0") (11 7 2) (15 6 "xstr_0") (11 6 2)
-                      (10 7 0) (76 "e" 7 6)) s7))))
-      (list "pos-x64-str6-mov-t2" nil
-        (xav-str6-v2-dump
-          (list (list "s6p20" 1 80
-                  (append pro (append '((15 6 "xstr_0") (11 6 2) (1 7 6)) s7))))))
-      (list "pos-x64-str6-mov-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p21" 1 80
-                  (append pro (append '((1 6 7) (288 0 6 -2) (13 0 7) (5 "ne" "rt_err_type"))
-                                (xav-str6-seal-sink 6)))))))
-      (list "pos-x64-str6-call-keep-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p22" 2 80
-                  (append '((18 5) (1 5 4) (20 2) (18 3) (18 14)
-                            (1 14 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 14)
-                            (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")
-                            (2 1 7 6) (14 0 1 -1) (4 11 878416384462359601) (63 11)
-                            (34 2 3) (1 3 2) (4 7 7) (4 6 7) (9 "rt_b_cons")
-                            (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)) nil)))))
-      (list "pos-x64-str6-call-keep-t2" nil
-        (xav-str6-v2-dump
-          (list (list "s6p23" 2 80
-                  '((18 5) (1 5 4) (20 2) (18 3) (18 14)
-                    (15 14 "xstr_0") (11 14 2) (4 7 7) (4 6 7) (9 "rt_b_cons")
-                    (2 1 14 6) (14 0 1 -1) (4 11 878416384462359601) (63 11)
-                    (34 2 3) (1 3 2) (4 7 7) (4 6 7) (9 "rt_b_cons")
-                    (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21))))))
-      (list "pos-x64-str6-op11-sdata-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p24" 1 80
-                  (append pro (append '((15 7 "xclo_s6p24") (11 7 4)) (append gd7 s7)))))))
-      (list "pos-x64-str6-op14-k0-t2" nil
-        (xav-str6-v2-dump
-          (list (list "s6p25" 1 80
-                  (append pro (append '((15 6 "xstr_0") (11 6 2) (14 7 6 0)) s7))))))
-      (list "pos-x64-str6-op14-k0-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p26" 1 80
-                  (append pro
-                    (append '((14 6 7 0) (288 0 6 -2) (13 0 7) (5 "ne" "rt_err_type"))
-                      (xav-str6-seal-sink 6)))))))
-      (list "pos-x64-str6-op14-k2-t2" nil
-        (xav-str6-v2-dump
-          (list (list "s6p27" 1 80
-                  (append pro (append '((15 6 "xstr_0") (14 7 6 2)) s7))))))
-      (list "pos-x64-str6-op14-sdata-utv" nil
-        (xav-str6-v2-dump
-          (list (list "s6p28" 1 80
-                  (append pro
-                    (append '((15 6 "xclo_s6p28") (14 7 6 4)) (append gd7 s7))))))))))
+      (list "pos-x64-str6-utv-slot-gc-counted" nil (xav-str6-v2-dump (list (list "s6p10" 2 80 (append '((18 5) (1 5 4) (20 2) (18 3) (12 4 8) (3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24)) (append gd7 s7))))))
+      (list "pos-x64-str6-strbuf-ret-utv-spill" nil (xav-str6-v2-dump (list (list "s6p32" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (9 "rt_b_strbuf_to_str") (3 5 -24 0) (2 7 5 -24)) (append gd7 s7))))))
+      (list "pos-x64-str6-utv-slot-nogc" nil (xav-str6-v2-dump (list (list "s6p11" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (4 10 4096) (9 "rt_x64_wr_slow") (2 7 5 -24)) (append gd7 s7))))))
+      (list "pos-x64-str6-utv-slot-nslots64" nil (xav-str6-v2-dump (list (list "s6p12" 64 576 (append '((18 5) (1 5 4) (20 64) (18 3)) (append (xav-str6-rep 63 '(20 7) nil) (append '((3 5 -24 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 5 -24)) (append gd7 s7))))))))
+      (list "pos-x64-str6-f16-widen-no-shrink" nil (xav-str6-v2-dump (list (list "s6p13_c" 0 64 '((18 5) (1 5 4) (20 0) (12 4 48) (15 11 "xfn_s6p13_v") (14 7 5 -32) (98 7 0 0) (163 6 6) (9 "rt_f16_widen_v") (4 0 7) (1 4 5) (19 5) (21))) (list "s6p13_v" 1 80 vic))))
+      (list "pos-x64-str6-f16-narrow-no-shrink" nil (xav-str6-v2-dump (list (list "s6p14_c" 0 64 '((18 5) (1 5 4) (20 0) (12 4 48) (15 11 "xfn_s6p14_v") (14 7 5 -48) (98 7 0 0) (98 7 16 0) (9 "rt_f16_narrow_v") (4 0 7) (1 4 5) (19 5) (21))) (list "s6p14_v" 1 80 vic))))
+      (list "pos-x64-str6-wrs-keep-t2-dir" nil (xav-s6-d1 "s6p15" '((15 7 "xstr_0") (11 7 2) (4 10 4096) (9 "rt_x64_wr_slow")) nil 7))
+      (list "pos-x64-str6-wrs-keep-t2-strpar" nil (xav-str6-v2-dump (list (list "s6p16_c" 0 0 (xav-s6-fn0 '((15 7 "xstr_0") (11 7 2) (4 10 4096) (9 "rt_x64_wr_slow") (9 "xfn_s6p16_v")))) (list "s6p16_v" 1 80 ung))))
+      (list "pos-x64-str6-rrip-val-utv" nil (xav-s6-d1 "s6p17" '((16 7 "xq_0")) t 7))
+      (list "pos-x64-str6-rrip-empty-str" nil (xav-s6-d1 "s6p18" '((16 7 "rt_val_empty_str")) nil 7))
+      (list "pos-x64-str6-cmov-both" nil (xav-s6-d2 "s6p19" '((15 7 "xstr_0") (11 7 2) (15 6 "xstr_0") (11 6 2) (10 7 0) (76 "e" 7 6)) nil))
+      (list "pos-x64-str6-mov-t2" nil (xav-s6-d1 "s6p20" '((15 6 "xstr_0") (11 6 2) (1 7 6)) nil 7))
+      (list "pos-x64-str6-mov-utv" nil (xav-s6-d1 "s6p21" '((1 6 7) (288 0 6 -2) (13 0 7) (5 "ne" "rt_err_type")) nil 6))
+      (list "pos-x64-str6-call-keep-utv" nil (xav-str6-v2-dump (list (list "s6p22" 2 80 '((18 5) (1 5 4) (20 2) (18 3) (18 14) (1 14 7) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 14) (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type") (2 1 7 6) (14 0 1 -1) (4 11 878416384462359601) (63 11) (34 2 3) (1 3 2) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21))))))
+      (list "pos-x64-str6-call-keep-t2" nil (xav-str6-v2-dump (list (list "s6p23" 2 80 '((18 5) (1 5 4) (20 2) (18 3) (18 14) (15 14 "xstr_0") (11 14 2) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 1 14 6) (14 0 1 -1) (4 11 878416384462359601) (63 11) (34 2 3) (1 3 2) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21))))))
+      (list "pos-x64-str6-op11-sdata-utv" nil (xav-s6-d1 "s6p24" '((15 7 "xclo_s6p24") (11 7 4)) t 7))
+      (list "pos-x64-str6-op14-k0-t2" nil (xav-s6-d1 "s6p25" '((15 6 "xstr_0") (11 6 2) (14 7 6 0)) nil 7))
+      (list "pos-x64-str6-op14-k0-utv" nil (xav-s6-d1 "s6p26" '((14 6 7 0) (288 0 6 -2) (13 0 7) (5 "ne" "rt_err_type")) nil 6))
+      (list "pos-x64-str6-op14-k2-t2" nil (xav-s6-d1 "s6p27" '((15 6 "xstr_0") (14 7 6 2)) nil 7))
+      (list "pos-x64-str6-op14-sdata-utv" nil (xav-s6-d1 "s6p28" '((15 6 "xclo_s6p28") (14 7 6 4)) t 7)))))
 
 ;; Build an x86-64 OTel 64-byte catch-handler body with `post` after the unwind bracket.
 (def- xav-str6-otel-hdl-body ((post list)) -> list
@@ -3571,239 +2739,43 @@
       '((0 ".Locx") (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5) (21)
         (0 ".Locd") (9 "rt_err_catch_depth") (75)))))
 
-;; Expected R1 messages for two-slot reload, `rt_val_t` rip-relative load, slot-reload
-;; non-`t2`, stack-clear `push`, hard-root entry, rax-only clobber, and `strpar` pins.
-(def- xav-air-neg-expected-str6-seal-b () -> xai-str-pair-list
-  (let ((msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"))
-    (list
-      (cons "air-mir-neg-str6-utv-two-slot-reload" (cat "xfn_s6m35@22: " msg))
-      (cons "air-mir-neg-str6-rrip-rt-val-t" (cat "xfn_s6m36@15: " msg))
-      (cons "air-mir-neg-str6-strpar-guard-fall" (cat "xfn_s6m37_v@14: " msg))
-      (cons "air-mir-neg-str6-utv-slot-reload-not2" (cat "xfn_s6m38@16: " msg))
-      (cons "air-mir-neg-str6-strpar-guard-noutv" (cat "xfn_s6m39_v@14: " msg))
-      (cons "air-mir-neg-str6-strpar-guard-taken" (cat "xfn_s6m40_v@14: " msg))
-      (cons "air-mir-neg-str6-utv-clr-push-s27" (cat "xfn_s6m41@23: " msg))
-      (cons "air-mir-neg-str6-strpar-jtbl-arm" (cat "xfn_s6m42_v@14: " msg))
-      (cons "air-mir-neg-str6-utv-clr-push-s0"
-        "xfn_s6m43@22: raw/unboxed value passed in rdi to rt_b_cons")
-      (cons "air-mir-neg-str6-hardr-top-entry" (cat "xfn_xa_top_s6m44@14: " msg))
-      (cons "air-mir-neg-str6-hardr-xfn-main" (cat "xfn_main@14: " msg))
-      (cons "air-mir-neg-str6-raxonly-clob-t2" (cat "xfn_s6m46@18: " msg))
-      (cons "air-mir-neg-str6-mov-utv-not2" (cat "xfn_s6m47@16: " msg))
-      (cons "air-mir-neg-str6-atks-requeue" (cat "xfn_s6m48_v@14: " msg))
-      (cons "air-mir-neg-str6-handler-root" (cat "xfn_s6m49_v@14: " msg))
-      (cons "air-mir-neg-str6-op4-nil-not2" (cat "xfn_s6m50@20: " msg)))))
-
-;; Negative MIR pins for two-slot `utv` reload, `rt_val_t` `op 16`, reload non-`t2`,
-;; stack-clear `push`, hard-root entry, rax-only clobber, and `strpar` jump-table arms.
+;; Negative MIR pins for two-slot `utv` reload, `rt_val_t` `op 16`, reload non-`t2`, stack-clear `push`, hard-root entry, rax-only clobber, and `strpar` jump-table arms.
 (def- xav-air-neg-str6-seal-med-b () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (ung (append pro s7)))
+  (let ((gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7)) (ung (xav-s6-ung)))
     (list
-      (cons "air-mir-neg-str6-utv-two-slot-reload"
-        (xav-str6-v2-dump
-          (list (list "s6m35" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (3 5 -24 7) (1 0 7) (11 0 8) (3 5 -32 0) (2 7 5 -32))
-                    (append gd7 s7))))))
-      (cons "air-mir-neg-str6-rrip-rt-val-t"
-        (xav-str6-v2-dump
-          (list (list "s6m36" 1 80 (append pro (cons '(16 7 "rt_val_t") s7))))))
-      (cons "air-mir-neg-str6-strpar-guard-fall"
-        (xav-str6-v2-dump
-          (list (list "s6m37_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "e" ".Ls6m37_t")
-                    (9 "xfn_s6m37_v") (1 4 5) (19 5) (21)
-                    (0 ".Ls6m37_t") (4 0 7) (1 4 5) (19 5) (21)))
-                (list "s6m37_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-utv-slot-reload-not2"
-        (xav-str6-v2-dump
-          (list (list "s6m38" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (3 5 -24 7) (2 7 5 -24)) s7)))))
-      (cons "air-mir-neg-str6-strpar-guard-noutv"
-        (xav-str6-v2-dump
-          (list (list "s6m39_c" 0 0
-                  (append '((18 5) (1 5 4) (20 0) (11 7 8))
-                    (append gd7 '((9 "xfn_s6m39_v") (1 4 5) (19 5) (21)))))
-                (list "s6m39_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-strpar-guard-taken"
-        (xav-str6-v2-dump
-          (list (list "s6m40_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" ".Ls6m40_f")
-                    (4 0 7) (1 4 5) (19 5) (21)
-                    (0 ".Ls6m40_f") (9 "xfn_s6m40_v") (1 4 5) (19 5) (21)))
-                (list "s6m40_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-utv-clr-push-s27"
-        (xav-str6-v2-dump
-          (list (list "s6m41" 1 288
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 216) (3 5 -232 7)
-                            (1 0 7) (11 0 8) (11 4 8) (18 0) (2 7 5 -232))
-                    (append gd7 s7))))))
-      (cons "air-mir-neg-str6-strpar-jtbl-arm"
-        (xav-str6-v2-with-jtbl
-          (xav-str6-v2-dump
-            (list (list "s6m42_c" 0 80
-                    '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")
-                      (9 "xfn_s6m42_v") (4 7 7) (4 1 0) (15 10 "xjtbl_s6m42")
-                      (44 11 10 1) (60 11) (0 "xjta_s6m42") (9 "xfn_s6m42_v")
-                      (1 4 5) (19 5) (21)))
-                  (list "s6m42_v" 1 80 ung)))
-          '(("xjtbl_s6m42" "xjta_s6m42"))))
-      (cons "air-mir-neg-str6-utv-clr-push-s0"
-        (xav-str6-v2-dump
-          (list (list "s6m43" 0 80
-                  (append '((18 5) (1 5 4) (20 0) (12 4 16) (3 5 -16 7) (1 0 7) (11 0 8)
-                            (11 4 16) (18 0) (12 4 8) (2 7 5 -16))
-                    (append gd7
-                      '((2 1 7 6) (14 0 1 -1) (4 11 878416384462359601) (63 11)
-                        (34 2 3) (1 7 2) (4 6 7) (9 "rt_b_cons")
-                        (1 4 5) (19 5) (21))))))))
-      (cons "air-mir-neg-str6-hardr-top-entry"
-        (xav-str6-v2-dump
-          (list (list "s6m44_c" 0 0
-                  (append '((18 5) (1 5 4) (20 0))
-                    (append gd7 '((9 "xfn_xa_top_s6m44") (1 4 5) (19 5) (21)))))
-                (list "xa_top_s6m44" 1 80 ung))))
-      (cons "air-mir-neg-str6-hardr-xfn-main"
-        (list 'xa-air-mir-dump-v2 "m4b" nil
-          '(air-module "m"
-             (func "s6m45_c" ((x val)) -> (val) (block entry () (ret x)))
-             (func "s6m45_m" ((x val)) -> (val) (block entry () (ret x))))
-          (list
-            (xav-str6-v2-fn "s6m45_c" 0 0
-              (append '((18 5) (1 5 4) (20 0))
-                (append gd7 '((9 "xfn_main") (1 4 5) (19 5) (21)))))
-            (list "xfn_main" 1 80 t (cons '(0 "xfn_main") ung) ()
-              '(ev 1 (air-fn "s6m45_m")
-                 (tier2-v1 (sig (params val) (rets val) legacy)
-                   (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
-      (cons "air-mir-neg-str6-raxonly-clob-t2"
-        (xav-str6-v2-dump
-          (list (list "s6m46" 1 80
-                  (append pro (append gd7 (cons '(9 "rt_b_string_length") s7)))))))
-      (cons "air-mir-neg-str6-mov-utv-not2"
-        (xav-str6-v2-dump
-          (list (list "s6m47" 1 80 (append pro (append '((1 6 7) (1 7 6)) s7))))))
-      (cons "air-mir-neg-str6-atks-requeue"
-        (xav-str6-v2-dump
-          (list (list "a_s6m48_a" 0 0
-                  (append '((18 5) (1 5 4) (20 0))
-                    (append gd7 '((9 "xfn_s6m48_v") (1 4 5) (19 5) (21)))))
-                (list "z_s6m48_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (4 10 7) (15 11 "xfn_a_s6m48_a")
-                    (11 7 8) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6m48_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-handler-root"
-        (xav-str6-v2-dump
-          (list (list "s6m49_g" 0 0
-                  (append '((18 5) (1 5 4) (20 0))
-                    (append gd7 '((9 "xfn_s6m49_v") (1 4 5) (19 5) (21)))))
-                (list "s6m49_c" 3 96
-                  (xav-str6-otel-hdl-body '((4 7 7) (9 "xfn_s6m49_v"))))
-                (list "s6m49_v" 1 80 ung))))
-      (cons "air-mir-neg-str6-op4-nil-not2"
-        (xav-str6-v2-dump
-          (list (list "s6m50" 1 80
-                  (append pro
-                    (append gd7 (append '((4 6 7) (10 7 0) (76 "e" 7 6)) s7))))))))))
+      (cons "air-mir-neg-str6-utv-two-slot-reload" (xav-str6-v2-dump (list (list "s6m35" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (1 0 7) (11 0 8) (3 5 -32 0) (2 7 5 -32)) (append gd7 s7))))))
+      (cons "air-mir-neg-str6-rrip-rt-val-t" (xav-s6-d1 "s6m36" '((16 7 "rt_val_t")) nil 7))
+      (cons "air-mir-neg-str6-strpar-guard-fall" (xav-str6-v2-dump (list (list "s6m37_c" 0 0 '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "e" ".Ls6m37_t") (9 "xfn_s6m37_v") (1 4 5) (19 5) (21) (0 ".Ls6m37_t") (4 0 7) (1 4 5) (19 5) (21))) (list "s6m37_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-utv-slot-reload-not2" (xav-str6-v2-dump (list (list "s6m38" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (2 7 5 -24)) s7)))))
+      (cons "air-mir-neg-str6-strpar-guard-noutv" (xav-str6-v2-dump (list (list "s6m39_c" 0 0 (xav-s6-fn0 (cons '(11 7 8) (append gd7 '((9 "xfn_s6m39_v")))))) (list "s6m39_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-strpar-guard-taken" (xav-str6-v2-dump (list (list "s6m40_c" 0 0 '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" ".Ls6m40_f") (4 0 7) (1 4 5) (19 5) (21) (0 ".Ls6m40_f") (9 "xfn_s6m40_v") (1 4 5) (19 5) (21))) (list "s6m40_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-utv-clr-push-s27" (xav-str6-v2-dump (list (list "s6m41" 1 288 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 216) (3 5 -232 7) (1 0 7) (11 0 8) (11 4 8) (18 0) (2 7 5 -232)) (append gd7 s7))))))
+      (cons "air-mir-neg-str6-strpar-jtbl-arm" (xav-str6-v2-with-jtbl (xav-str6-v2-dump (list (list "s6m42_c" 0 80 (xav-s6-fn0 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type") (9 "xfn_s6m42_v") (4 7 7) (4 1 0) (15 10 "xjtbl_s6m42") (44 11 10 1) (60 11) (0 "xjta_s6m42") (9 "xfn_s6m42_v")))) (list "s6m42_v" 1 80 ung))) '(("xjtbl_s6m42" "xjta_s6m42"))))
+      (cons "air-mir-neg-str6-utv-clr-push-s0" (xav-str6-v2-dump (list (list "s6m43" 0 80 (append '((18 5) (1 5 4) (20 0) (12 4 16) (3 5 -16 7) (1 0 7) (11 0 8) (11 4 16) (18 0) (12 4 8) (2 7 5 -16)) (append gd7 '((2 1 7 6) (14 0 1 -1) (4 11 878416384462359601) (63 11) (34 2 3) (1 7 2) (4 6 7) (9 "rt_b_cons") (1 4 5) (19 5) (21))))))))
+      (cons "air-mir-neg-str6-hardr-top-entry" (xav-str6-v2-dump (list (list "s6m44_c" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_xa_top_s6m44"))))) (list "xa_top_s6m44" 1 80 ung))))
+      (cons "air-mir-neg-str6-hardr-xfn-main" (list 'xa-air-mir-dump-v2 "m4b" nil '(air-module "m" (func "s6m45_c" ((x val)) -> (val) (block entry () (ret x))) (func "s6m45_m" ((x val)) -> (val) (block entry () (ret x)))) (list (xav-str6-v2-fn "s6m45_c" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_main"))))) (list "xfn_main" 1 80 t (cons '(0 "xfn_main") ung) () '(ev 1 (air-fn "s6m45_m") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+      (cons "air-mir-neg-str6-raxonly-clob-t2" (xav-s6-d1 "s6m46" (append gd7 '((9 "rt_b_string_length"))) nil 7))
+      (cons "air-mir-neg-str6-mov-utv-not2" (xav-s6-d1 "s6m47" '((1 6 7) (1 7 6)) nil 7))
+      (cons "air-mir-neg-str6-atks-requeue" (xav-str6-v2-dump (list (list "a_s6m48_a" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_s6m48_v"))))) (list "z_s6m48_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_a_s6m48_a") (11 7 8) (59 11)))) (list "s6m48_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-handler-root" (xav-str6-v2-dump (list (list "s6m49_g" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_s6m49_v"))))) (list "s6m49_c" 3 96 (xav-str6-otel-hdl-body '((4 7 7) (9 "xfn_s6m49_v")))) (list "s6m49_v" 1 80 ung))))
+      (cons "air-mir-neg-str6-op4-nil-not2" (xav-s6-d1 "s6m50" (append gd7 '((4 6 7) (10 7 0) (76 "e" 7 6))) nil 7)))))
 
-;; Positive controls for `strpar` guard/jump-table edges, user closure prefix,
-;; adjacent-slot `utv-clr-slots`, and `op 4` nil immediate `utv` precision.
+;; Positive controls for `strpar` guard/jump-table edges, user closure prefix, adjacent-slot `utv-clr-slots`, and `op 4` nil `utv`.
 (def- xav-pol-pos-str6-seal-c () -> list
-  (let* ((pro '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)))
-         (gd7 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")))
-         (s7 (xav-str6-seal-sink 7))
-         (ung (append pro s7))
-         (vic (xav-str6-seal-victim)))
+  (let ((gd7 (xav-s6-gd7)) (s7 (xav-str6-seal-sink 7)) (ung (xav-s6-ung)) (vic (xav-str6-seal-victim)))
     (list
-      (list "pos-x64-str6-strpar-guard-fall" nil
-        (xav-str6-v2-dump
-          (list (list "s6p33_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" ".Ls6p33_f")
-                    (9 "xfn_s6p33_v") (1 4 5) (19 5) (21)
-                    (0 ".Ls6p33_f") (4 0 7) (1 4 5) (19 5) (21)))
-                (list "s6p33_v" 1 80 ung))))
-      (list "pos-x64-str6-strpar-guard-taken" nil
-        (xav-str6-v2-dump
-          (list (list "s6p34_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "e" ".Ls6p34_t")
-                    (4 0 7) (1 4 5) (19 5) (21)
-                    (0 ".Ls6p34_t") (9 "xfn_s6p34_v") (1 4 5) (19 5) (21)))
-                (list "s6p34_v" 1 80 ung))))
-      (list "pos-x64-str6-bclo-prefix-user" nil
-        (xav-str6-v2-dump
-          (list (list "s6p35_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (15 10 "xclo_s6pmap") (11 10 4)
-                    (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type")
-                    (2 11 10 4) (59 11) (1 4 5) (19 5) (21)))
-                (list "s6pmap" 1 80 vic))))
-      (list "pos-x64-str6-strpar-jtbl-arm" nil
-        (xav-str6-v2-with-jtbl
-          (xav-str6-v2-dump
-            (list (list "s6p36_c" 1 80
-                    '((18 5) (1 5 4) (20 1) (18 3) (12 4 8) (288 0 7 -2) (13 0 7)
-                      (5 "ne" "rt_err_type") (1 3 7) (9 "xfn_s6p36_v") (4 1 0)
-                      (15 10 "xjtbl_s6p36") (44 11 10 1) (60 11) (0 "xjta_s6p36")
-                      (1 7 3) (9 "xfn_s6p36_v") (2 3 5 -16) (1 4 5) (19 5) (21)))
-                  (list "s6p36_v" 1 80 ung)))
-          '(("xjtbl_s6p36" "xjta_s6p36"))))
-      (list "pos-x64-str6-utv-clr-adj-slot" nil
-        (xav-str6-v2-dump
-          (list (list "s6p37" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (3 5 -24 7) (3 5 -40 7) (4 0 0) (92 0 0) (96 5 -32 0)
-                            (2 7 5 -40) (2 6 5 -24) (10 7 0) (76 "e" 7 6))
-                    (append gd7 s7))))))
-      (list "pos-x64-str6-op4-nil-cmov" nil
-        (xav-str6-v2-dump
-          (list (list "s6p38" 1 80
-                  (append pro
-                    (append '((4 6 7) (10 7 0) (76 "e" 7 6)) (append gd7 s7)))))))
-      (list "pos-x64-str6-mov-utv-guard" nil
-        (xav-str6-v2-dump
-          (list (list "s6p39" 1 80
-                  (append pro (append '((1 6 7) (1 7 6)) (append gd7 s7)))))))
-      (list "pos-x64-str6-atks-requeue" nil
-        (xav-str6-v2-dump
-          (list (list "a_s6p40_a" 0 0
-                  (append '((18 5) (1 5 4) (20 0))
-                    (append gd7 '((9 "xfn_s6p40_v") (1 4 5) (19 5) (21)))))
-                (list "z_s6p40_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (4 10 7) (15 11 "xfn_a_s6p40_a")
-                    (59 11) (1 4 5) (19 5) (21)))
-                (list "s6p40_v" 1 80 ung))))
-      (list "pos-x64-str6-handler-root" nil
-        (xav-str6-v2-dump
-          (list (list "s6p41_g" 0 0
-                  (append '((18 5) (1 5 4) (20 0))
-                    (append gd7 '((9 "xfn_s6p41_v") (1 4 5) (19 5) (21)))))
-                (list "s6p41_c" 3 96 (xav-str6-otel-hdl-body nil))
-                (list "s6p41_v" 1 80 ung))))
-      (list "pos-x64-str6-strpar-loop-fuel" nil
-        (xav-str6-v2-dump
-          (list (list "s6p42_c" 0 0
-                  '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type")
-                    (4 6 7) (4 2 7) (4 1 7) (4 8 7) (4 9 7) (0 ".Ls6p42_lp")
-                    (1 6 2) (1 2 1) (1 1 8) (1 8 9) (11 9 8) (10 6 0) (5 "ne" ".Ls6p42_lp")
-                    (0 ".Ls6p42_ex") (9 "xfn_s6p42_v") (1 4 5) (19 5) (21)))
-                (list "s6p42_v" 1 80 ung))))
-      (list "pos-x64-str6-dead-cycle" nil
-        (xav-str6-v2-dump
-          (list (list "s6p43_f" 1 80
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 8)
-                            (1 3 7) (9 "xfn_s6p43_g") (1 7 3))
-                    (append gd7 s7)))
-                (list "s6p43_g" 0 0
-                  '((18 5) (1 5 4) (20 0) (9 "xfn_s6p43_f") (1 4 5) (19 5) (21))))))
-      (list "pos-x64-str6-op142-fixnum-spill" nil
-        (xav-str6-v2-dump
-          (list (list "s6p44" 1 96
-                  (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24)
-                            (142 5 -24 8) (2 6 5 -24) (10 7 0) (76 "e" 7 6))
-                    (append gd7 s7)))))))))
+      (list "pos-x64-str6-strpar-guard-fall" nil (xav-str6-v2-dump (list (list "s6p33_c" 0 0 '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "ne" ".Ls6p33_f") (9 "xfn_s6p33_v") (1 4 5) (19 5) (21) (0 ".Ls6p33_f") (4 0 7) (1 4 5) (19 5) (21))) (list "s6p33_v" 1 80 ung))))
+      (list "pos-x64-str6-strpar-guard-taken" nil (xav-str6-v2-dump (list (list "s6p34_c" 0 0 '((18 5) (1 5 4) (20 0) (288 0 7 -2) (13 0 7) (5 "e" ".Ls6p34_t") (4 0 7) (1 4 5) (19 5) (21) (0 ".Ls6p34_t") (9 "xfn_s6p34_v") (1 4 5) (19 5) (21))) (list "s6p34_v" 1 80 ung))))
+      (list "pos-x64-str6-bclo-prefix-user" nil (xav-str6-v2-dump (list (list "s6p35_c" 0 0 (xav-s6-fn0 '((15 10 "xclo_s6pmap") (11 10 4) (14 11 10 -4) (13 11 7) (5 "ne" "rt_err_type") (2 11 10 4) (59 11)))) (list "s6pmap" 1 80 vic))))
+      (list "pos-x64-str6-strpar-jtbl-arm" nil (xav-str6-v2-with-jtbl (xav-str6-v2-dump (list (list "s6p36_c" 1 80 '((18 5) (1 5 4) (20 1) (18 3) (12 4 8) (288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type") (1 3 7) (9 "xfn_s6p36_v") (4 1 0) (15 10 "xjtbl_s6p36") (44 11 10 1) (60 11) (0 "xjta_s6p36") (1 7 3) (9 "xfn_s6p36_v") (2 3 5 -16) (1 4 5) (19 5) (21))) (list "s6p36_v" 1 80 ung))) '(("xjtbl_s6p36" "xjta_s6p36"))))
+      (list "pos-x64-str6-utv-clr-adj-slot" nil (xav-str6-v2-dump (list (list "s6p37" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (3 5 -24 7) (3 5 -40 7) (4 0 0) (92 0 0) (96 5 -32 0) (2 7 5 -40) (2 6 5 -24) (10 7 0) (76 "e" 7 6)) (append gd7 s7))))))
+      (list "pos-x64-str6-op4-nil-cmov" nil (xav-s6-d1 "s6p38" '((4 6 7) (10 7 0) (76 "e" 7 6)) t 7))
+      (list "pos-x64-str6-mov-utv-guard" nil (xav-s6-d1 "s6p39" '((1 6 7) (1 7 6)) t 7))
+      (list "pos-x64-str6-atks-requeue" nil (xav-str6-v2-dump (list (list "a_s6p40_a" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_s6p40_v"))))) (list "z_s6p40_c" 0 0 (xav-s6-fn0 '((4 10 7) (15 11 "xfn_a_s6p40_a") (59 11)))) (list "s6p40_v" 1 80 ung))))
+      (list "pos-x64-str6-handler-root" nil (xav-str6-v2-dump (list (list "s6p41_g" 0 0 (xav-s6-fn0 (append gd7 '((9 "xfn_s6p41_v"))))) (list "s6p41_c" 3 96 (xav-str6-otel-hdl-body nil)) (list "s6p41_v" 1 80 ung))))
+      (list "pos-x64-str6-strpar-loop-fuel" nil (xav-str6-v2-dump (list (list "s6p42_c" 0 0 (xav-s6-fn0 '((288 0 7 -2) (13 0 7) (5 "ne" "rt_err_type") (4 6 7) (4 2 7) (4 1 7) (4 8 7) (4 9 7) (0 ".Ls6p42_lp") (1 6 2) (1 2 1) (1 1 8) (1 8 9) (11 9 8) (10 6 0) (5 "ne" ".Ls6p42_lp") (0 ".Ls6p42_ex") (9 "xfn_s6p42_v")))) (list "s6p42_v" 1 80 ung))))
+      (list "pos-x64-str6-dead-cycle" nil (xav-str6-v2-dump (list (list "s6p43_f" 1 80 (append (xav-s6-pro) (append '((1 3 7) (9 "xfn_s6p43_g") (1 7 3)) (append gd7 s7)))) (list "s6p43_g" 0 0 (xav-s6-fn0 '((9 "xfn_s6p43_f")))))))
+      (list "pos-x64-str6-op142-fixnum-spill" nil (xav-str6-v2-dump (list (list "s6p44" 1 96 (append '((18 5) (1 5 4) (20 1) (18 3) (12 4 24) (142 5 -24 8) (2 6 5 -24) (10 7 0) (76 "e" 7 6)) (append gd7 s7)))))))))
 
 ;; Build `n` alternating indirect-call (`op 59`) sites inside one block (`obs-u` 64 / 128).
 (def- xav-strpar-sc-blk-insts ((i i64) (n i64) (acc list)) -> list
