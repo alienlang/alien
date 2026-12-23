@@ -261,9 +261,9 @@
   ;; Appends a big-endian uint32 to sb inline (caller has checked room).
   (defmacro put-be32 (sb v)
     `(strbuf-push-u32! ,sb (be32-le ,v)))
-  ;; Appends two consecutive big-endian uint32 values (hi then lo) to sb in one inline 64-bit write.
+  ;; Appends two consecutive big-endian uint32 values (hi then lo) to sb in one inline 64-bit write (zero bare (u64)).
   (defmacro put-be64-2u32 (sb hi lo)
-    `(strbuf-push-u64! ,sb (u64-or (u64 (be32-le ,hi)) (u64-shl (u64 (be32-le ,lo)) 32))))
+    `(strbuf-push-u64! ,sb (u64-or (be32-le ,hi) (u64-shl (be32-le ,lo) 32))))
   ;; Inline exact-integer range check [lo, hi] (0 <= lo <= hi < 2^53; BigInts are outside fixnum range).
   (defmacro in-u? (v lo hi)
     `(let ((iu# ,v))
@@ -886,32 +886,25 @@
   (def- dname-err ((msg str)) -> (values DnsName i64 i64 str) (values (dns-root-name) 0 0 msg))
   ;; Compile-time 1-byte NUL wire string for the DNS root `.` (static .rodata literal, zero rt_b_bytes_byte calls).
   (defmacro dns-root-wire () (bytes-byte 0))
-  ;; Unrolled RFC 1035 uncompressed label-chain scanner (0..3 labels inline, tail-recurses for 4+); returns end-pos or -1.
+  ;; Unrolled RFC 1035 uncompressed label-chain scanner (0..4 labels inline, tail-recurses for 5+); returns end-pos or -1.
   (def- scan-uncomp-loop ((wire str) (pos i64) (cap i64)) -> i64
-    (if (fx>= pos cap)
-      -1
+    (if (fx>= pos cap) -1
       (let ((b0 (byte wire pos)))
-        (cond
-          ((fx= b0 0) (fx+ pos 1))
-          ((fx> b0 63) -1)
-          (t
-           (let ((p1 (fx+ (fx+ pos 1) b0)))
-             (if (fx>= p1 cap)
-               -1
-               (let ((b1 (byte wire p1)))
-                 (cond
-                   ((fx= b1 0) (fx+ p1 1))
-                   ((fx> b1 63) -1)
-                   (t
-                    (let ((p2 (fx+ (fx+ p1 1) b1)))
-                      (if (fx>= p2 cap)
-                        -1
-                        (let ((b2 (byte wire p2)))
-                          (cond
-                            ((fx= b2 0) (fx+ p2 1))
-                            ((fx<= b2 63)
-                             (scan-uncomp-loop wire (fx+ (fx+ p2 1) b2) cap))
-                            (t -1)))))))))))))))
+        (cond ((fx= b0 0) (fx+ pos 1)) ((fx> b0 63) -1)
+              (t (let ((p1 (fx+ (fx+ pos 1) b0)))
+                   (if (fx>= p1 cap) -1
+                     (let ((b1 (byte wire p1)))
+                       (cond ((fx= b1 0) (fx+ p1 1)) ((fx> b1 63) -1)
+                             (t (let ((p2 (fx+ (fx+ p1 1) b1)))
+                                  (if (fx>= p2 cap) -1
+                                    (let ((b2 (byte wire p2)))
+                                      (cond ((fx= b2 0) (fx+ p2 1)) ((fx> b2 63) -1)
+                                            (t (let ((p3 (fx+ (fx+ p2 1) b2)))
+                                                 (if (fx>= p3 cap) -1
+                                                   (let ((b3 (byte wire p3)))
+                                                     (cond ((fx= b3 0) (fx+ p3 1))
+                                                           ((fx<= b3 63) (scan-uncomp-loop wire (fx+ (fx+ p3 1) b3) cap))
+                                                           (t -1))))))))))))))))))))
   ;; Clamps limit against max-end and delegates to scan-uncomp-loop (keeps cold decoders L1i-compact).
   (def- scan-uncomp-name ((wire str) (pos i64) (limit i64) (max-end i64)) -> i64
     (scan-uncomp-loop wire pos (if (fx< limit max-end) limit max-end)))
@@ -1581,27 +1574,29 @@
         (cond ((fx= b 0) (if (fx= (fx+ i 1) wn) w ""))
               ((fx<= b 63) (owner-wire-loop w (fx+ (fx+ i 1) b) wn))
               (t "")))))
-  ;; @opt-hot Monomorphic unboxed 4-label unrolled RFC 1035 wire-name validator (handles 0..4 labels with zero loop calls).
+  ;; @opt-hot Monomorphic unboxed 4-label unrolled RFC 1035 wire-name validator (pre-checks trailing 0x00, 1 branch/label).
   (def- valid-owner-wire ((w str)) -> str
     (let ((wn (string-length w)))
       (if (or (fx<= wn 0) (fx> wn 255)) ""
-        (let ((b0 (byte w 0)))
-          (cond ((fx= b0 0) (if (fx= wn 1) w "")) ((fx> b0 63) "")
-                (t (let ((i1 (fx+ 1 b0)))
-                     (if (fx>= i1 wn) ""
-                       (let ((b1 (byte w i1)))
-                         (cond ((fx= b1 0) (if (fx= (fx+ i1 1) wn) w "")) ((fx> b1 63) "")
-                               (t (let ((i2 (fx+ (fx+ i1 1) b1)))
-                                    (if (fx>= i2 wn) ""
-                                      (let ((b2 (byte w i2)))
-                                        (cond ((fx= b2 0) (if (fx= (fx+ i2 1) wn) w "")) ((fx> b2 63) "")
-                                              (t (let ((i3 (fx+ (fx+ i2 1) b2)))
-                                                   (if (fx>= i3 wn) ""
-                                                     (let ((b3 (byte w i3)))
-                                                       (cond ((fx= b3 0) (if (fx= (fx+ i3 1) wn) w "")) ((fx> b3 63) "")
-                                                             (t (let ((i4 (fx+ (fx+ i3 1) b3)))
-                                                                  (if (and (fx= (fx+ i4 1) wn) (fx= (byte w i4) 0)) w
-                                                                    (owner-wire-loop w i4 wn))))))))))))))))))))))))
+        (let ((last (fx- wn 1)))
+          (cond ((not (fx= (byte w last) 0)) "") ((fx= last 0) w)
+                (t (let ((b0 (byte w 0)))
+                     (if (not (and (fx> b0 0) (fx<= b0 63))) ""
+                       (let ((i1 (fx+ 1 b0)))
+                         (cond ((fx= i1 last) w) ((fx> i1 last) "")
+                               (t (let ((b1 (byte w i1)))
+                                    (if (not (and (fx> b1 0) (fx<= b1 63))) ""
+                                      (let ((i2 (fx+ (fx+ i1 1) b1)))
+                                        (cond ((fx= i2 last) w) ((fx> i2 last) "")
+                                              (t (let ((b2 (byte w i2)))
+                                                   (if (not (and (fx> b2 0) (fx<= b2 63))) ""
+                                                     (let ((i3 (fx+ (fx+ i2 1) b2)))
+                                                       (cond ((fx= i3 last) w) ((fx> i3 last) "")
+                                                             (t (let ((b3 (byte w i3)))
+                                                                  (if (not (and (fx> b3 0) (fx<= b3 63))) ""
+                                                                    (let ((i4 (fx+ (fx+ i3 1) b3)))
+                                                                      (cond ((fx= i4 last) w) ((fx> i4 last) "")
+                                                                            (t (owner-wire-loop w i4 wn)))))))))))))))))))))))))))
   ;; @opt-hot Single-copy RFC 1035 DnsName validator calling unboxed valid-owner-wire (zero trampoline).
   (def- (get-valid-owner a) ((nm a)) -> str
     (if (not (dnsname-p nm)) ""
@@ -1636,16 +1631,16 @@
                           (let* ((ds (as-str dt)) (dl (string-length ds)) (cd (cast cd-v)))
                             (if (fx= dl 4)
                               (if (fx< avail1 8) (sb-err-cap sb)
-                                (let* ((w1 (u64-or (u64 (fxor tt-lo 134217728))
-                                                   (u64-shl (u64 (fxor (fxshr cd 8) (fxor (fxshl (fxand cd 255) 8) 67108864))) 32)))
-                                       ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u56! sb w0) w1)))
-                                  (strbuf-push-u32! s1 (bytes-u32-at ds 0))))
+                                (let* ((w1 (u64-or (fxor tt-lo 134217728)
+                                                   (u64-shl (fxor (fxshr cd 8) (fxor (fxshl (fxand cd 255) 8) 67108864)) 32)))
+                                       (d0 (bytes-u32-at ds 0)))
+                                  (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u56! sb w0) w1) d0)))
                               (let ((rdl (fx+ 4 dl)))
                                 (cond
                                   ((fx> rdl 65535) (sb-err-inv sb)) ((fx> rdl avail1) (sb-err-cap sb))
                                   (t (let* ((lo32 (fxor tt-lo (fxor (fxshl (fxshr rdl 8) 16) (fxshl (fxand rdl 255) 24))))
                                             (hi32 (fxor (fxshr cd 8) (fxor (fxshl (fxand cd 255) 8) (fxor (fxshl (fxshr dl 8) 16) (fxshl (fxand dl 255) 24)))))
-                                            ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u56! sb w0) (u64-or (u64 lo32) (u64-shl (u64 hi32) 32)))))
+                                            ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u56! sb w0) (u64-or lo32 (u64-shl hi32 32)))))
                                        (strbuf-push-str! s1 ds))))))))))
                      ((null os) (strbuf-push-u32! (strbuf-push-u56! sb w0) tt-lo))
                      (t (emit-opt-cold-full (cast os) rtrc tt avail1 sb))))))))))))
@@ -1665,8 +1660,10 @@
                (if (not (and (fixnump sv-v) (fixnump rf-v) (fixnump rt-v) (fixnump ex-v) (fixnump mi-v))) (sb-err-inv s2)
                  (let ((sv (cast sv-v)) (rf (cast rf-v)) (rtm (cast rt-v)) (ex (cast ex-v)) (mi (cast mi-v)))
                    (if (not (fx= (fxshr (fxor sv (fxor rf (fxor rtm (fxor ex mi)))) 32) 0)) (sb-err-inv s2)
-                     (let (((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! (put-be16 s2 rl) w1) w2)))
-                       (put-be32 (put-be64-2u32 (put-be64-2u32 s3 sv rf) rtm ex) mi)))))))))))
+                     (let* ((q0 (u64-or (be32-le sv) (u64-shl (be32-le rf) 32)))
+                            (q1 (u64-or (be32-le rtm) (u64-shl (be32-le ex) 32))) (m0 (be32-le mi))
+                            ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! (put-be16 s2 rl) w1) w2)))
+                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! s3 q0) q1) m0)))))))))))
   ;; Cold non-2-string TXT, NS/PTR, & rare RDATA helper (keeps emit-plain-rrs L1i-compact).
   (def- (emit-txt-rare-cold a) ((rt i64) (rd-raw a) (avail1 i64) (s2 !strbuf)) -> !strbuf
     (if (fx= rt 16)
@@ -1717,8 +1714,9 @@
                                             (let ((ad (box-slot rd-raw 1)))
                                               (cond ((not (and (stringp ad) (fx= (string-length (as-str ad)) 16))) (sb-err-inv s2))
                                                     ((fx< avail1 16) (sb-err-cap s2))
-                                                    (t (emit-plain-rrs tl (fx- avail1 16) fr1 q0-nm q0-w
-                                                                       (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! s2 4096) (bytes-u64-at (as-str ad) 0)) (bytes-u64-at (as-str ad) 8))))))))
+                                                    (t (let* ((a0 (bytes-u64-at (as-str ad) 0)) (a1 (bytes-u64-at (as-str ad) 8))
+                                                              ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! s2 4096) a0) a1)))
+                                                         (emit-plain-rrs tl (fx- avail1 16) fr1 q0-nm q0-w s3)))))))
                                       ((2 5 12)
                                        (if (not (or (and (fx= rt 5) (dnscname-p rd-raw)) (and (fx= rt 2) (dnsns-p rd-raw)) (and (fx= rt 12) (dnsptr-p rd-raw))))
                                          (sb-err-inv s2)
@@ -1822,7 +1820,8 @@
                           (q0-fast (and (not (null q0-nm)) (fx>= q0-qtqc 0) (fx<= q0-nxt cap)))
                           (est (fx+ 32 (fx* (fx+ qd (fx+ an (fx+ ns ar))) 54)))
                           (c1 (if (fx> est cap) cap est)) (icap (if (fx< c1 64) 64 c1))
-                          ((s0 !strbuf) (put-be32 (put-be64-2u32 (strbuf-new icap) w0 w1) w2))
+                          (h0 (u64-or (be32-le w0) (u64-shl (be32-le w1) 32))) (h1 (be32-le w2))
+                          ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-new icap) h0) h1))
                           ((s1 !strbuf) (if q0-fast
                                           (put-be32 (strbuf-push-str! s0 q0-w) q0-qtqc)
                                           (emit-plain-qs qs-raw (fxshl qd 16) (fxor 12 (fxshl cap 24)) s0)))
