@@ -1,4 +1,4 @@
-;;; tests/stdlib/data/sql_test.aln -- Pure regression suite for lib/sql.aln (run with --strict-types --caps none)
+;;; tests/stdlib/data/sql_test.aln -- Pure regression suite for lib/store/sql.aln (run with --strict-types --caps none)
 ;;;
 ;;; The fx-* groups are SQLite-verified fixtures: each expected string was produced by Python's sqlite3 (SQLite
 ;;; 3.34) running the same SQL. The t-* groups cover engine-specific behavior: the API, parameters, division by
@@ -6,9 +6,9 @@
 ;;; aggregates, bare columns, review regressions and hash-join scale, plus SQLite-verified compile-time limits and
 ;;; compound set rows. Prints "ALL_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
 
-(import sql :as sql)
-(import sql_num :as sn)
-(import sql_text :as st)
+(import store.sql :as sql)
+(import store.sql_num :as sn)
+(import store.sql_text :as st)
 (import result :as r)
 (import data_test_helpers :as th)
 

@@ -14,10 +14,10 @@
 ;;; /usr/bin/python3, else python3 on PATH; without one, or without its sqlite3 module, the check prints [SKIP].
 ;;; Run: alien -O2 --strict-types --caps io,fs,fs-ro,exec --lib-dir lib --file tests/stdlib/data/sqlite_oracle_test.aln --run main
 (import result :as res)
-(import sqlite :as sq)
-(import sqlite_record :as sv)
-(import sqlite_hdr :as sh-hdr)
-(import sqlite_wal :as sw)
+(import store.sqlite :as sq)
+(import store.sqlite_record :as sv)
+(import store.sqlite_hdr :as sh-hdr)
+(import store.sqlite_wal :as sw)
 (import crypto :as cr)
 (import sh :as sh)
 (import data_test_helpers :as th)
