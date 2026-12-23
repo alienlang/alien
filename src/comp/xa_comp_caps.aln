@@ -1302,7 +1302,7 @@
       (xa-fncap-push-cond-ret (cdr cls) bnd s1 effctx))))
 
 ;; Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
-(def- xa-fncap-push-case-ret (cls bnd stk effctx)
+(def- xa-fncap-push-case-ret (cls bnd stk (effctx vec))
   (if (null (pairp cls))
     stk
     (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
@@ -1495,7 +1495,7 @@
 
 ;; Explicit-worklist analyzer computing transitive caps, indirection, escaping/worker refs, nested typed-effect
 ;; args, invoked effect variables, and nested escaping lambdas of an escaping or worker lambda.
-(def xa-fncap-analyze-lam-work (work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams effctx)
+(def xa-fncap-analyze-lam-work (work funs caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams (effctx vec))
   (if (null work)
     (list caps ind effesc callist escfns pmapfns pmaplams escbis hasu targs evars esclams)
     (let* ((lam (car work))
@@ -1524,7 +1524,7 @@
 ;; Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 ;; container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
 ;; and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
-(def- xa-fncap-analyze-targs-loop (todo funs effctx ind effesc escfns pmapfns pmaplams escbis hasu esclams acc)
+(def- xa-fncap-analyze-targs-loop (todo funs (effctx vec) ind effesc escfns pmapfns pmaplams escbis hasu esclams acc)
   (if (null todo)
     (list ind pmapfns pmaplams hasu (reverse acc) effesc escfns escbis esclams)
     (let* ((ta (car todo)) (kind (nth 3 ta)))
@@ -1549,7 +1549,7 @@
 
 ;; Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
 ;; their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
-(def- xa-fncap-analyze-lams (lams funs caps ind callist escfns pmapfns pmaplams hasu targs effctx acc)
+(def- xa-fncap-analyze-lams (lams funs caps ind callist escfns pmapfns pmaplams hasu targs (effctx vec) acc)
   (if (null lams)
     (list caps ind callist escfns pmapfns pmaplams hasu (reverse acc) targs)
     (let* ((r0 (xa-fncap-analyze-lam-work (list (car lams)) funs 0 nil nil nil nil nil nil nil 0 nil nil nil effctx))
@@ -1587,7 +1587,7 @@
 
 ;; Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
 ;; preserving all nested typed-effect arguments for capability propagation and checking.
-(def- xa-fncap-collect-plams-loop (todo funs ind pmapfns pelams hasu ptargs effctx)
+(def- xa-fncap-collect-plams-loop (todo funs ind pmapfns pelams hasu ptargs (effctx vec))
   (if (null todo)
     (list ind pmapfns pelams hasu ptargs)
     (let ((pr (xa-fncap-analyze-lams todo funs 0 nil nil nil nil nil 0 nil effctx nil)))
@@ -2304,7 +2304,7 @@
                  (xa-fncap-param-ind-loop rem pmap pset funs info globs stypes pidxs)
                  (let* ((lh (xa-parse-lambda-hdr args))
                         (allb (xa-sym-set-add-list (nth 1 lh) (xa-sym-set-add-list pset sh)))
-                        (lr (xa-fncap-analyze-lam-work (list (list allb (nth 4 lh))) funs 0 nil nil nil nil nil nil nil 0 nil nil nil (list stypes "" nil))))
+                        (lr (xa-fncap-analyze-lam-work (list (list allb (nth 4 lh))) funs 0 nil nil nil nil nil nil nil 0 nil nil nil (vec stypes "" nil nil nil nil nil))))
                    (if (or (nth 1 lr) (xa-fncap-has-unknown-ext-p (nth 3 lr) funs globs))
                      'bad
                      (xa-fncap-param-ind-loop rem pmap pset funs info globs stypes pidxs)))))

@@ -2305,14 +2305,14 @@
       (xa-air-uiv2-pred-idx iv (fx+ i 1) n vb1 s31))))
 ;; Rewrites one edge's argument list in O(I_pred + S), lazily indexing pre-existing predecessor `vbits`/`sar3` at most
 ;; once per block `b` (never mutating `pidx`). Public `def` for cross-module call from `xa_comp_mty.aln` (LOC cap).
-(def xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) pidx acc adds)
+(def xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) pidx cf-p acc adds)
   (if (null ea) (list (reverse acc) adds tid pidx)
     (let ((a (car ea)) (sp (get sel-pos j)))
-      (if (null sp) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons a acc) adds)
-        (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)) (kc (if (null hit-u) (xa-air-uiv2-const-fix a valtbl) nil)))
+      (if (null sp) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx cf-p (cons a acc) adds)
+        (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)) (kc (if (and cf-p (null hit-u)) (xa-air-uiv2-const-fix a valtbl) nil)))
           (cond
-            ((not (null hit-u)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons (xa-air-vop hit-u) acc) adds))
-            ((not (null kc)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons (list 'imm-i kc) acc) adds))
+            ((not (null hit-u)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx cf-p (cons (xa-air-vop hit-u) acc) adds))
+            ((not (null kc)) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx cf-p (cons (list 'imm-i kc) acc) adds))
             (t
             (let* ((pidx1 (if (null pidx)
                             (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
@@ -2323,17 +2323,17 @@
                    (hs (if (null vb) nil (get (cdr pidx1) vb))))
               (cond
                 ((not (null hs))
-                 (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx1 (cons (xa-air-vop hs) acc) adds))
+                 (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx1 cf-p (cons (xa-air-vop hs) acc) adds))
                 ((not (null vb))
                  (let* ((fr (xa-air-opt-fresh-var "uiv2e_" tid valtbl)) (un (car fr))
                         (i1 (xa-air-mk-i2 un "i64" "l.sar" (xa-air-vop vb) '(imm-i 3))))
-                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) pidx1 (cons (xa-air-vop un) acc) (cons i1 adds))))
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) pidx1 cf-p (cons (xa-air-vop un) acc) (cons i1 adds))))
                 (t
                  (let* ((fr1 (xa-air-opt-fresh-var "uiv2b_" tid valtbl)) (bn (car fr1))
                         (fr2 (xa-air-opt-fresh-var "uiv2e_" (cdr fr1) valtbl)) (un (car fr2))
                         (i1 (xa-air-mk-u1 bn "i64" "l.val.bits" a))
                         (i2 (xa-air-mk-i2 un "i64" "l.sar" (xa-air-vop bn) '(imm-i 3))))
-                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2) pidx1
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2) pidx1 cf-p
                      (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds))))))))))))))
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
 ;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), split critical multi-target entry
@@ -2346,7 +2346,8 @@
   (let* ((nb (vec-len blocks)) (sm (xa-air-uiv2-build-sel sel (map) (map) (map) nil f60-m))
          (sel-pos (nth 0 sm)) (sel-nm (nth 1 sm)) (shl-by-p (nth 2 sm)) (prep (nth 3 sm)) (f60-1 (nth 4 sm))
          (nid0 (if (fx> nb edg-nid) nb edg-nid))
-         (er (xa-air-uiv2-rw-edges-ex blocks 0 nb hname sel-pos sel-nm valtbl euler body-set (xa-air-fn-blkidx fn) 0 (map) (map) nil (map) 0 nid0))
+         (cf-p (let ((at (xa-air-fn-attrs fn))) (or (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "tgt-wasm"))))
+         (er (xa-air-uiv2-rw-edges-ex blocks 0 nb hname sel-pos sel-nm valtbl euler body-set (xa-air-fn-blkidx fn) cf-p 0 (map) (map) nil (map) 0 nid0))
          (add-m0 (nth 0 er)) (tm-m (nth 1 er)) (tid0 (nth 2 er)) (new-blks (nth 3 er)) (nid1 (nth 4 er))
          (pre-b (xa-air-opt-dp-idom-at idom hbid)) (hblk (vec-ref blocks hbid)) (hiv (xa-air-blk-insts hblk))
          (hr (if (and (not (null body-ks)) (not (null pre-b)) (not (fx= pre-b hbid)))

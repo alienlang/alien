@@ -125,8 +125,12 @@
     "         (e-vec (xa-obj-elf-emit (xa-obj-mk-bundle \"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 text-vec data-vec 32 trels drels locs globs exts)))\n"
     "         (a-trels (list (xa-obj-mk-treloc 0 'a64-call26 'ext \"ext_a\" 0 4) (xa-obj-mk-treloc 4 'a64-adrp 'data \"d0\" 0 8)))\n"
     "         (a-locs (list (xa-obj-mk-sym \"d0\" 'data 0 8 'obj) (xa-obj-mk-sym \"f0\" 'text 0 16 'func)))\n"
-    "         (e-a64 (xa-obj-elf-emit (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 '(0 0 0 148 0 0 0 144 192 3 95 214 192 3 95 214) '(1 2 3 4 5 6 7 8) 16 a-trels nil a-locs (list (xa-obj-mk-sym \"f0\" 'text 0 16 'func)) (list \"ext_a\")))))\n"
+    "         (e-a64 (xa-obj-elf-emit (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 '(0 0 0 148 0 0 0 144 192 3 95 214 192 3 95 214) '(1 2 3 4 5 6 7 8) 16 a-trels nil a-locs (list (xa-obj-mk-sym \"f0\" 'text 0 16 'func)) (list \"ext_a\"))))\n"
+    "         (m0 (put (put (map) \"keep\" 11) \"k\" 42))\n"
+    "         ((mc !map) (xa-air-rt-clone-umap m0))\n"
+    "         (m1 (put (put mc \"k\" 77) \"k2\" 99)))\n"
     "    (cond\n"
+    "      ((not (and (equal (get m0 \"keep\") 11) (equal (get m0 \"k\") 42) (null (get m0 \"k2\")) (equal (get m1 \"keep\") 11) (equal (get m1 \"k\") 77) (equal (get m1 \"k2\") 99))) (error \"r16: clone-umap fidelity\"))\n"
     "      ((not (stringp e-list)) (error \"r16: x64 elf emit did not return flat string\"))\n"
     "      ((not (stringp e-a64)) (error \"r16: a64 elf emit did not return flat string\"))\n"
     "      ((not (equal e-list e-str)) (error \"r16: list vs string payload ELF mismatch\"))\n"
@@ -237,6 +241,8 @@
                 "(def xa-stream-bt-info (_mode _rk _r11 _cm _ins _rest) nil)\n"
                 "(def xa-stream-enc-cmp-mi (_op _b _d _i acc) acc)\n"
                 "(def xa-stream-p2-ld-step (ins rest va penv acc) (list rest (fx+ va (xa-inst-size ins va)) (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))\n"
+                "(def xa-air-rt-put-pairs-u (ps (m !map)) -> !map (if (null ps) m (xa-air-rt-put-pairs-u (cdr ps) (put m (car (car ps)) (cdr (car ps))))))\n"
+                "(def xa-air-rt-clone-umap (src) -> !map (if (or (null src) (fx= (map-len src) 0)) (map) (xa-air-rt-put-pairs-u (map-fold (lambda (acc k v) (cons (cons k v) acc)) nil src) (map))))\n"
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
          (base-src (cat dws-stubs (read-file "src/ir/xa_ir_asm.aln") "\n" (read-file "src/ir/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/obj/xa_obj_elf.aln")))
