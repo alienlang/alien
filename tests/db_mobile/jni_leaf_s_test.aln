@@ -2,7 +2,7 @@
 ;;; tests/db_mobile/jni_leaf_s_test.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
-;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G).
+;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N).
 
 (import result :as res)
 (import sh :as sh)
@@ -162,7 +162,8 @@
     "  public static native int nativeShellDestroy(long sh);\n"
     "  public static native byte[] nativeDbCreate(long sh, String name, int dur, long budget, byte[] req, int[] st);\n"
     "  public static native long nativeDbOpen(long sh, String name, boolean wr, int[] fl);\n"
-    "  public static native long nativeOpenWithOpts2(long sh, String name, boolean wr, int mm, int ver, int fmt, byte[] defs, int[] fl);\n"
+    "  public static native long nativeOpenWithOpts2(long sh, String name, boolean wr, int mm, int ver, int fmt,\n"
+    "                                                byte[] defs, int[] fl);\n"
     "  public static native int nativeSetSegFormat(long db, int fmt);\n"
     "  public static native int nativeMappedSegmentCount(long db);\n"
     "  public static native void nativeRequestCheckpointCancel(long db);\n"
@@ -179,8 +180,12 @@
     "  public static native byte[] nativeRandomBytes(int len);\n"
     "  public static native int nativeSetMmapEnabled(long sh, boolean en);\n"
     "  public static native boolean nativeMmapEnabled(long sh);\n"
-    "  public static native byte[] nativeDbCreateSealed(long sh, String name, int dur, long bud, byte[] did, byte[] ar, long gid, byte[] sy, byte[] req, int[] st);\n"
-    "  public static native long nativeDbOpenSealed(long sh, String name, boolean wr, byte[] did, byte[] ar, long gid, byte[] sy, long minGen, int[] fl);\n"
+    "  public static native byte[] nativeDbCreateSealed(long sh, String name, int dur, long bud, byte[] did,\n"
+    "                                                   byte[] ar, long gid, byte[] sy, byte[] req, int[] st);\n"
+    "  public static native long nativeDbOpenSealed(long sh, String name, boolean wr, byte[] did, byte[] ar,\n"
+    "                                               long gid, byte[] sy, long minGen, int[] fl);\n"
+    "  public static native int nativeDbFlush(long db, long[] lsn);\n"
+    "  public static native int nativeDbManifestGeneration(long db, long[] gen);\n"
     "  public static native byte[] nativeDbExecRaw(long db, byte[] req, int[] st);\n"
     "  public static native byte[] nativeDbSyncSeal(long db, int dir, byte[] raw, int[] st);\n"
     "  public static native byte[] nativeDbSyncPassSealed(long db, String peer, long pass, long budget, int[] meta);\n"
@@ -233,7 +238,8 @@
     "    /* Shell lifecycle + validation */\n"
     "    chk(AlienDBNative.nativeShellCreate(root, base, -1L, 4, st) == 0 && st[0] == -1, 12);\n"
     "    chk(AlienDBNative.nativeShellCreate(root, base, 64L*1024*1024, 0, st) == 0 && st[0] == -1, 13);\n"
-    "    chk(AlienDBNative.nativeShellCreate(root + \"\\u0000x\", base, 64L*1024*1024, 4, st) == 0 && st[0] == -1, 14);\n"
+    "    chk(AlienDBNative.nativeShellCreate(root + \"\\u0000x\", base, 64L*1024*1024, 4, st) == 0\n"
+    "        && st[0] == -1, 14);\n"
     "    long sh = AlienDBNative.nativeShellCreate(root, base, 64L*1024*1024, 4, st);\n"
     "    chk(sh > 0 && st[0] == 0, 15);\n"
     "    chk(AlienDBNative.nativeProfileLevel(sh) >= 1, 16);\n"
@@ -246,12 +252,18 @@
     "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"db1\", true, 0, 3, 0, null, fl) == 0 && fl[0] == -1, 21);\n"
     "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"db1\", true, 0, 0, 3, null, fl) == 0 && fl[0] == -1, 22);\n"
     "    chk(AlienDBNative.nativeDbCreate(sh, \"db1\", 1, 1024*1024, new byte[0], st) == null && st[0] == -1, 23);\n"
-    "    chk(AlienDBNative.nativeDbCreate(sh, \"caf\\u00e9\\uD800\", 1, 1024*1024, req1, st) == null && st[0] == -1, 24);\n"
-    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k31, k32, 1L, null, req1, st) == null && st[0] == -19, 25);\n"
-    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, -1L, null, req1, st) == null && st[0] == -1, 26);\n"
-    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L << 60, null, req1, st) == null && st[0] == -1, 27);\n"
-    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k31, 0L, null, 0L, fl) == 0 && fl[0] == -19, 28);\n"
-    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 1L << 60, fl) == 0 && fl[0] == -1, 29);\n"
+    "    chk(AlienDBNative.nativeDbCreate(sh, \"caf\\u00e9\\uD800\", 1, 1024*1024, req1, st) == null\n"
+    "        && st[0] == -1, 24);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k31, k32, 1L, null, req1, st) == null\n"
+    "        && st[0] == -19, 25);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, -1L, null, req1, st) == null\n"
+    "        && st[0] == -1, 26);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L << 60, null, req1, st) == null\n"
+    "        && st[0] == -1, 27);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k31, 0L, null, 0L, fl) == 0\n"
+    "        && fl[0] == -19, 28);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 1L << 60, fl) == 0\n"
+    "        && fl[0] == -1, 29);\n"
     "    /* Wave 12G seal-key plan (optional sy, NULL did), bridge store ident in emit, short durability-class out */\n"
     "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L, k31, req1, st) == null\n"
     "        && st[0] == -19, 52);\n"
@@ -286,7 +298,23 @@
     "    chk(o48 == 0 && m1[0] == 77, 48);\n"
     "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"live_db\", true, 0, 0, 0, null, null) == 0, 49);\n"
     "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 0L, m1) == 0 && m1[0] == -1, 50);\n"
-    "    chk(AlienDBNative.nativeMappedSegmentCount(db) >= 0 && AlienDBNative.nativePollDurabilityLoss(db, pr) == 0, 34);\n"
+    "    chk(AlienDBNative.nativeMappedSegmentCount(db) >= 0\n"
+    "        && AlienDBNative.nativePollDurabilityLoss(db, pr) == 0, 34);\n"
+    "    /* Wave 12N scalar entrypoints: optional/short/null out arrays, seg-format range, stale handles */\n"
+    "    long[] l1 = new long[]{-5L};\n"
+    "    long[] l0 = new long[0];\n"
+    "    chk(AlienDBNative.nativeDbFlush(db, null) == 0 && AlienDBNative.nativeDbFlush(db, l0) == 0, 57);\n"
+    "    chk(AlienDBNative.nativeDbFlush(db, l1) == 0 && l1[0] >= 0, 58);\n"
+    "    chk(AlienDBNative.nativeDbManifestGeneration(db, null) == -1\n"
+    "        && AlienDBNative.nativeDbManifestGeneration(db, l0) == -1, 59);\n"
+    "    chk(AlienDBNative.nativeFreeSpaceBytes(sh, null) == -1\n"
+    "        && AlienDBNative.nativeFreeSpaceBytes(sh, l0) == -1, 60);\n"
+    "    chk(AlienDBNative.nativeSetSegFormat(db, 3) == -1 && AlienDBNative.nativeSetSegFormat(db, 1) == 0, 61);\n"
+    "    chk(AlienDBNative.nativeDetectDurabilityClass(sh, null) == -1\n"
+    "        && AlienDBNative.nativeDbDestroy(sh, \"\") == -1, 62);\n"
+    "    chk(AlienDBNative.nativeProfileLevel(0L) == -1 && !AlienDBNative.nativeMmapEnabled(0L), 63);\n"
+    "    chk(AlienDBNative.nativeMappedSegmentCount(0L) == -1\n"
+    "        && AlienDBNative.nativeSetDurabilityLostCallback(0L, true) == -1, 64);\n"
     "    final int[] thRc = new int[3];\n"
     "    Thread t = new Thread(() -> {\n"
     "      thRc[0] = AlienDBNative.nativeProfileLevel(sh);\n"
@@ -302,6 +330,19 @@
     "    long db3 = AlienDBNative.nativeDbOpen(sh, \"live_db\", true, null);\n"
     "    chk(db3 > 0 && AlienDBNative.nativeDbClose(db3) == 0, 51);\n"
     "    chk(AlienDBNative.nativeDbDestroy(sh, \"live_db\") == 0, 39);\n"
+    "    /* Wave 12N: distinct valid did/ar/sy keys pass every JNI seal check and reach the core's sealing profile\n"
+    "       gate (this seal-engine-free core reports ADM_ERR_UNSUPPORTED_PROFILE); routing runs in the mock suites */\n"
+    "    byte[] kd = new byte[32];\n"
+    "    byte[] ka = new byte[32];\n"
+    "    byte[] ks = new byte[32];\n"
+    "    java.util.Arrays.fill(kd, (byte)0x11);\n"
+    "    java.util.Arrays.fill(ka, (byte)0x22);\n"
+    "    java.util.Arrays.fill(ks, (byte)0x33);\n"
+    "    byte[] sresp = AlienDBNative.nativeDbCreateSealed(sh, \"sealed_db\", 0, 8L*1024*1024, kd, ka, 7L, ks,\n"
+    "                                                      createReq, st);\n"
+    "    chk(sresp == null && st[0] == -17, 65);\n"
+    "    long sdb = AlienDBNative.nativeDbOpenSealed(sh, \"sealed_db\", true, kd, ka, 7L, ks, 0L, fl);\n"
+    "    chk(sdb == 0 && fl[0] == -17, 66);\n"
     "    chk(AlienDBNative.nativeShellDestroy(sh) == 0 && AlienDBNative.nativeShellDestroy(sh) == -1, 40);\n"
     "    System.out.println(\"[OK] jni_leaf_s_test (live -Xcheck:jni JVM E2E against real libaliendb_mobile.so)\");\n"
     "  }\n"
@@ -533,7 +574,7 @@
     "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
-;; Unit test C source part 3: shell planning leaves (owner claim, byte-op plans, open plans, seal config).
+;; Unit test C source part 3: shell planning leaves (owner claim, byte-op plans, open plans, seal-plan layout).
 (def- unit-c-part3 () -> str
   (cat
     "#include \"adm_core.h\"\n"
@@ -587,13 +628,15 @@
     "  struct { uint8_t did[32], ar[32], sy[32]; AdmSealKeyConfig cfg; } k; memset(&k, 0, sizeof(k));\n"
     "  CHK(sizeof(k) == 160, 104);\n"
     "  uint64_t *kw = (uint64_t *)&k;\n"
-    "  CHK(adm_jni_s_seal_cfg(kw, 160, 7, 9, 1) == 0 && k.cfg.db_id == k.did && k.cfg.db_id_len == 32, 105);\n"
+    "  int64_t l3[3] = {32, 32, 32};\n"
+    "  int64_t l2[3] = {32, 32, 0};\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, l3, 7, 9) == 7 && k.cfg.db_id == k.did && k.cfg.db_id_len == 32, 105);\n"
     "  CHK(k.cfg.dek_atrest == k.ar && k.cfg.dek_atrest_len == 32 && k.cfg.group_id == 7, 106);\n"
     "  CHK(k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32 && k.cfg.min_generation == 9, 107);\n"
-    "  CHK(adm_jni_s_seal_cfg(kw, 160, 0, 0, 0) == 0 && k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0, 108);\n"
-    "  CHK(adm_jni_s_seal_cfg(kw, 159, 0, 0, 0) == -1 && adm_jni_s_seal_cfg(NULL, 160, 0, 0, 0) == -1, 109);\n"
-    "  CHK(adm_jni_s_seal_cfg(kw, 160, (int64_t)ADM_U60_MAX + 1, 0, 0) == -1, 110);\n"
-    "  CHK(adm_jni_s_seal_cfg(kw, 160, 0, -1, 0) == -1 && adm_jni_s_seal_cfg(kw, 160, -1, 0, 0) == -1, 111);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, l2, 0, 0) == 3 && k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0, 108);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 159, l3, 0, 0) == -1 && adm_jni_s_seal_plan(NULL, 160, l3, 0, 0) == -1, 109);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, l3, (int64_t)ADM_U60_MAX + 1, 0) == -1, 110);\n"
+    "  CHK(adm_jni_s_seal_plan(kw, 160, l3, 0, -1) == -1 && adm_jni_s_seal_plan(kw, 160, l3, -1, 0) == -1, 111);\n"
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 4: reference models of the pre-Wave-10O adm_jni.c byte-op and open preambles
@@ -685,9 +728,50 @@
     "  return 0;\n}\n\n"))
 
 ;; Unit test C source part 5: Wave 12G adm_jni_s_seal_plan vs a legacy oracle of the pre-12G copy_jkey32 +
-;; copy_seal_keys decisions (built on the independent lib leaf adm_jni_s_check_args modes 1 and 2), plus edges.
+;; copy_seal_keys decisions (built on the independent lib leaf adm_jni_s_check_args modes 1 and 2), edges, and a
+;; mock of the adm_jni.c key-copy routing (distinct key bytes) with region-copy failure cleanup.
 (def- unit-c-part5 () -> str
   (cat
+    (unit-c-part6)
+    "typedef struct {\n"
+    "  uint8_t did[32], ar[32], sy[32];\n"
+    "  AdmSealKeyConfig cfg;\n"
+    "} SealKeys;\n"
+    "/* Mock of the adm_jni.c copy_seal_keys routing: region-copy each key picked by adm_jni_s_seal_plan into its own\n"
+    "   buffer (copy `fail_at` raises like a GetByteArrayRegion exception and stops), wiping all keys on failure. */\n"
+    "static int64_t mock_copy_keys(SealKeys *k, const uint8_t *src[3], int64_t *ln, int fail_at) {\n"
+    "  memset(k, 0, sizeof(*k));\n"
+    "  uint8_t *dst[3] = {k->did, k->ar, k->sy};\n"
+    "  int64_t mask = adm_jni_s_seal_plan((uint64_t *)k, (int64_t)sizeof(*k), ln, 5, 6);\n"
+    "  for (int i = 0; i < 3 && mask > 0; i++) {\n"
+    "    if ((mask & ((int64_t)1 << i)) == 0) continue;\n"
+    "    if (i == fail_at) mask = -1;\n"
+    "    else memcpy(dst[i], src[i], 32);\n"
+    "  }\n"
+    "  if (mask < 0) memset(k, 0, offsetof(SealKeys, cfg));\n"
+    "  return mask;\n"
+    "}\n"
+    "static int test_seal_copy(void) {\n"
+    "  SealKeys k;\n"
+    "  uint8_t sd[32], sa[32], ss[32];\n"
+    "  memset(sd, 0x11, 32);\n"
+    "  memset(sa, 0x22, 32);\n"
+    "  memset(ss, 0x33, 32);\n"
+    "  const uint8_t *src[3] = {sd, sa, ss};\n"
+    "  int64_t l3[3] = {32, 32, 32};\n"
+    "  int64_t l2[3] = {32, 32, -1};\n"
+    "  CHK(mock_copy_keys(&k, src, l3, -1) == 7 && memcmp(k.cfg.db_id, sd, 32) == 0, 146);\n"
+    "  CHK(memcmp(k.cfg.dek_atrest, sa, 32) == 0 && memcmp(k.cfg.dek_sync, ss, 32) == 0, 146);\n"
+    "  CHK(k.cfg.group_id == 5 && k.cfg.min_generation == 6 && k.cfg.dek_sync_len == 32, 146);\n"
+    "  CHK(mock_copy_keys(&k, src, l2, -1) == 3 && memcmp(k.cfg.dek_atrest, sa, 32) == 0, 147);\n"
+    "  CHK(k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0 && k.sy[0] == 0 && k.sy[31] == 0, 147);\n"
+    "  for (int f = 0; f < 3; f++) {\n"
+    "    CHK(mock_copy_keys(&k, src, l3, f) == -1, 148);\n"
+    "    const uint8_t *kb = (const uint8_t *)&k;\n"
+    "    for (size_t i = 0; i < offsetof(SealKeys, cfg); i++) CHK(kb[i] == 0, 149);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
     "static int64_t ref_seal_plan(const int64_t *ln, int64_t gid, int64_t mg) {\n"
     "  if (adm_jni_s_check_args(2, gid, mg, 0, 0) != 0) return -1;\n"
     "  int64_t m = 0;\n"
@@ -719,7 +803,8 @@
     "      if (got < 0) continue;\n"
     "      CHK(k.cfg.db_id == k.did && k.cfg.dek_atrest == k.ar && k.cfg.group_id == (uint64_t)g, 141);\n"
     "      CHK(k.cfg.min_generation == (uint64_t)m && k.cfg.db_id_len == 32 && k.cfg.dek_atrest_len == 32, 141);\n"
-    "      CHK((got & 4) ? (k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32) : k.cfg.dek_sync == NULL, 142);\n"
+    "      CHK((got & 4) ? (k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32)\n"
+    "                    : (k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0), 142);\n"
     "    }\n"
     "  /* Fail-closed edges: NULL/short struct, NULL lens, corrupt (< -1) lengths, and u60-before-key precedence. */\n"
     "  int64_t ok3[3] = {32, 32, -1}, bad[3] = {31, 32, -1};\n"
@@ -733,7 +818,126 @@
     "  }\n"
     "  CHK(adm_jni_s_seal_plan(kw, 160, bad, -1, 0) == -1 && adm_jni_s_seal_plan(kw, 160, bad, 0, 0) == -19, 144);\n"
     "  CHK(adm_jni_s_seal_plan(kw, 160, ok3, 0, (int64_t)ADM_U60_MAX + 1) == -1, 144);\n"
-    "  return 0;\n}\n\n"))
+    "  int r = test_seal_copy();\n"
+    "  return r != 0 ? r : test_scalar_call();\n"
+    "}\n\n"))
+
+;; Unit test C source part 6 oracles: legacy models of the pre-Wave-12N scalar entrypoint prechecks and result
+;; maps (shell_call/db_call callers), built on the independent lib leaf adm_jni_s_check_args modes 7, 8, and 10.
+(def- unit-c-part6-ref () -> str
+  (cat
+    "static int64_t ref_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg, int64_t *db,\n"
+    "                            int64_t *w) {\n"
+    "  int64_t has_out = live != 0 && ol >= 1;\n"
+    "  *db = k >= 6 && k <= 10;\n"
+    "  *w = 0;\n"
+    "  switch (k) {\n"
+    "    case 0:\n"
+    "      return env != 0 && live != 0 ? 0 : -1;\n"
+    "    case 1:\n"
+    "    case 7:\n"
+    "      return 0;\n"
+    "    case 2:\n"
+    "      *w = has_out ? 1 : 0;\n"
+    "      return has_out ? 0 : -1;\n"
+    "    case 3:\n"
+    "    case 8:\n"
+    "      *w = has_out ? 2 : 0;\n"
+    "      return has_out ? 0 : -1;\n"
+    "    case 4:\n"
+    "    case 5:\n"
+    "    case 9:\n"
+    "      return env != 0 && live == 0 ? -1 : 0;\n"
+    "    case 6:\n"
+    "      *w = env != 0 && has_out ? 2 : 0;\n"
+    "      return env != 0 ? 0 : -1;\n"
+    "    case 10:\n"
+    "      return (env != 0 && live == 0) || adm_jni_s_check_args(10, arg, 0, 0, 0) != 0 ? -1 : 0;\n"
+    "    default:\n"
+    "      *db = 0;\n"
+    "      return -1;\n"
+    "  }\n"
+    "}\n"
+    "static void ref_call_post(int64_t k, int64_t rc, int64_t v, int64_t w, int64_t out[4]) {\n"
+    "  int64_t res = rc;\n"
+    "  if (k == 5) res = rc > 0 ? 1 : 0;\n"
+    "  if (k == 9) res = rc != 0 ? -1 : adm_jni_s_check_args(8, v, 0, 0, 0);\n"
+    "  out[0] = k == 3 ? adm_jni_s_check_args(7, v, 0, 0, 0) : v;\n"
+    "  out[1] = res;\n"
+    "  out[2] = (k == 3 || k == 6) ? -16 : k == 8 ? -1 : res;\n"
+    "  out[3] = rc == 0 ? w : 0;\n"
+    "}\n"
+    "static int chk_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg) {\n"
+    "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
+    "  int64_t got = adm_jni_s_call_pre(k, env, live, ol, arg, io);\n"
+    "  int64_t want = ref_call_pre(k, env, live, ol, arg, &db, &w);\n"
+    "  if (got == want && io[0] == w && io[1] == db) return 0;\n"
+    "  fprintf(stderr, \"CALL PRE k=%lld env=%lld live=%lld ol=%lld arg=%lld \"\n"
+    "          \"got=%lld,%lld,%lld want=%lld,%lld,%lld\\n\",\n"
+    "          (long long)k, (long long)env, (long long)live, (long long)ol, (long long)arg, (long long)got,\n"
+    "          (long long)io[0], (long long)io[1], (long long)want, (long long)w, (long long)db);\n"
+    "  return 1;\n"
+    "}\n"
+    "static int chk_call_post(int64_t k, int64_t rc, int64_t v, int64_t w) {\n"
+    "  int64_t io[3] = {w, -7, -7}, want[4] = {0, 0, 0, 0};\n"
+    "  int64_t got = adm_jni_s_call_post(k, rc, v, io);\n"
+    "  ref_call_post(k, rc, v, w, want);\n"
+    "  if (got == want[3] && io[0] == want[0] && io[1] == want[1] && io[2] == want[2]) return 0;\n"
+    "  fprintf(stderr, \"CALL POST k=%lld rc=%lld v=%lld w=%lld \"\n"
+    "          \"got=%lld,%lld,%lld,%lld want=%lld,%lld,%lld,%lld\\n\",\n"
+    "          (long long)k, (long long)rc, (long long)v, (long long)w, (long long)got, (long long)io[0],\n"
+    "          (long long)io[1], (long long)io[2], (long long)want[3], (long long)want[0], (long long)want[1],\n"
+    "          (long long)want[2]);\n"
+    "  return 1;\n"
+    "}\n"))
+
+;; Unit test C source part 6: Wave 12N adm_jni_s_call_pre / adm_jni_s_call_post exhaustive grid + 200k-case
+;; randomized differential against the legacy oracles, plus fail-closed edges and exact maps.
+(def- unit-c-part6 () -> str
+  (cat
+    (unit-c-part6-ref)
+    "static int test_scalar_call(void) {\n"
+    "  static const int64_t ov[6] = {INT64_MIN, -1, 0, 1, 2, INT64_MAX};\n"
+    "  static const int64_t av[7] = {INT32_MIN, -1, 0, 1, 2, 3, INT32_MAX};\n"
+    "  static const int64_t rv[6] = {-17, -16, -1, 0, 1, 2};\n"
+    "  static const int64_t vv[9] = {INT64_MIN, -1, 0, 7, INT32_MAX, (int64_t)INT32_MAX + 1, (int64_t)UINT32_MAX,\n"
+    "                                0x100000005LL, INT64_MAX};\n"
+    "  for (int64_t k = -2; k <= 12; k++) {\n"
+    "    for (int e = 0; e < 3; e++)\n"
+    "      for (int o = 0; o < 6; o++)\n"
+    "        for (int a = 0; a < 7; a++) CHK(chk_call_pre(k, e > 0, e > 1, ov[o], av[a]) == 0, 150);\n"
+    "    for (int r = 0; r < 6 && k >= 0 && k <= 10; r++)\n"
+    "      for (int v = 0; v < 9; v++)\n"
+    "        for (int64_t w = 0; w <= 2; w++) CHK(chk_call_post(k, rv[r], vv[v], w) == 0, 151);\n"
+    "  }\n"
+    "  for (int i = 0; i < 200000; i++) {\n"
+    "    uint64_t r = (uint64_t)rnd_val();\n"
+    "    int64_t k = (int64_t)(r % 11u), env = (int64_t)((r >> 8) & 1u), live = env & (int64_t)((r >> 9) & 1u);\n"
+    "    int64_t ol = rnd_val(), arg = rnd_val(), rc = rnd_val(), v = rnd_val(), w = (int64_t)((r >> 10) % 3u);\n"
+    "    CHK(chk_call_pre(k, env, live, ol, arg) == 0 && chk_call_pre(k, env, live, ol, arg & 3) == 0, 152);\n"
+    "    CHK(chk_call_post(k, rc, v, w) == 0 && chk_call_post(k, rc & 1, v, w) == 0, 153);\n"
+    "  }\n"
+    "  /* Fail-closed edges: NULL io, bad kinds, and exact value/result maps. */\n"
+    "  int64_t io[3] = {9, 9, 9};\n"
+    "  CHK(adm_jni_s_call_pre(1, 1, 1, 1, 0, NULL) == -1 && adm_jni_s_call_post(1, 0, 0, NULL) == 0, 154);\n"
+    "  CHK(adm_jni_s_call_pre(11, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
+    "  CHK(adm_jni_s_call_pre(-1, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
+    "  io[0] = 2;\n"
+    "  CHK(adm_jni_s_call_post(11, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
+    "  CHK(adm_jni_s_call_post(-1, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
+    "  CHK(adm_jni_s_call_pre(10, 0, 0, 0, 2, io) == 0 && io[0] == 0 && io[1] == 1, 157);\n"
+    "  CHK(adm_jni_s_call_pre(6, 1, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 1, 157);\n"
+    "  CHK(adm_jni_s_call_pre(2, 1, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_post(3, 0, -1, io) == 1 && io[0] == INT64_MAX && io[1] == 0 && io[2] == -16, 158);\n"
+    "  CHK(adm_jni_s_call_post(9, 0, 0x1FFFFFFFFLL, io) == 0 && io[1] == INT32_MAX, 158);\n"
+    "  CHK(adm_jni_s_call_post(9, -1, 3, io) == 0 && io[1] == -1, 158);\n"
+    "  CHK(adm_jni_s_call_post(5, -1, 0, io) == 0 && io[1] == 0 && io[2] == 0, 158);\n"
+    "  io[0] = 2;\n"
+    "  CHK(adm_jni_s_call_post(8, -17, 4, io) == 0 && io[1] == -17 && io[2] == -1, 159);\n"
+    "  io[0] = 3;\n"
+    "  CHK(adm_jni_s_call_post(1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 0, 159);\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
 (def- seal-u60-src ((ind str)) -> str
@@ -746,8 +950,8 @@
        "    (if (or (!= did 32) (!= ar 32)) (return -19))\n"
        "    (if (and (> sy 0) (!= sy 32)) (return -19))\n"))
 
-;; Wave 12G shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with its
-;; specific diagnostic. The u60 mutant moves the u60 check after the key checks (bad u60 + bad key gives -19).
+;; Wave 12G/12N shell-leaf mutants (find replace expected-exit diagnostic); each must die at its exact CHK id with
+;; its specific diagnostic. The u60 mutant moves the u60 check after the key checks (bad u60 + bad key gives -19).
 (def- leaf-mutants () -> (list (vec str))
   (list (vec "(1 1 0 1 25 73 6 39)" "(1 1 0 1 25 9 6 39)" "85" "PLAN FLAGS kind=5 got=9\n")
         (vec "(and (> sy 0) (!= sy 32))" "(and (> sy 1) (!= sy 32))" "140"
@@ -757,7 +961,27 @@
              "SEAL MISMATCH lens=-1,-1,-1 got=-19 want=-1\n")
         (vec "(< sy -1)" "(< sy -2)" "145" "SEAL NEG case=0 got=3\n")
         (vec "(< did -1)" "(< did -2)" "145" "SEAL NEG case=1 got=-19\n")
-        (vec "(< ar -1)" "(< ar -2)" "145" "SEAL NEG case=2 got=-19\n")))
+        (vec "(< ar -1)" "(< ar -2)" "145" "SEAL NEG case=2 got=-19\n")
+        (vec "(6 0 46 118 4 4 83 1 183 5 5)" "(6 0 46 54 4 4 83 1 183 5 5)" "151"
+             (cat "CALL POST k=3 rc=-17 v=-9223372036854775808 w=0 got=0,9223372036854775807,-17,-17 "
+                  "want=0,9223372036854775807,-17,-16\n"))
+        (vec "(6 0 46 118 4 4 83 1 183 5 5)" "(6 0 46 118 4 4 83 0 183 5 5)" "150"
+             "CALL PRE k=7 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,0 want=0,0,1\n")
+        (vec "(or (< arg 1) (> arg 2))" "(or (< arg 1) (> arg 3))" "150"
+             "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=3 got=0,0,1 want=-1,0,1\n")
+        (vec "(!= has_env 0) (= live 0)" "(= live 0)" "150"
+             "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,0 want=0,0,0\n")
+        (vec "(and (= kind 3) (< v 0))" "(and (= kind 3) (< v -1))" "151"
+             "CALL POST k=3 rc=-17 v=-1 w=0 got=0,-1,-17,-16 want=0,9223372036854775807,-17,-16\n")
+        (vec "((> cnt 2147483647) 2147483647)" "((> cnt 2147483648) 2147483647)" "151"
+             (cat "CALL POST k=9 rc=0 v=2147483648 w=0 got=0,2147483648,2147483648,2147483648 "
+                  "want=0,2147483648,2147483647,2147483647\n"))
+        (vec "(set! res (if (> rc 0) 1 0))" "(set! res (if (>= rc 0) 1 0))" "151"
+             (cat "CALL POST k=5 rc=0 v=-9223372036854775808 w=0 got=0,-9223372036854775808,1,1 "
+                  "want=0,-9223372036854775808,0,0\n"))
+        (vec "(or (!= rc 0) (u> w 2))" "(u> w 2)" "151"
+             (cat "CALL POST k=0 rc=-17 v=-9223372036854775808 w=1 got=1,-9223372036854775808,-17,-17 "
+                  "want=0,-9223372036854775808,-17,-17\n"))))
 
 ;; Compile each mutant shell leaf, relink the unit harness, and require a raw (never signal, which sys-exec
 ;; reports as < 0) exit status == CHK id plus the matching `UNIT FAIL <id>` and mutant-specific diagnostic;
