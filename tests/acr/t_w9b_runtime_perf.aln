@@ -6,6 +6,8 @@
 ;;;   3. Linux vDSO clock_gettime via rt_acr_now_ns (monotonic parity with sys-time-ns + recv-timeout,
 ;;;      plus active vDSO vs ALIEN_ACR_NO_VDSO=1 parity).
 
+(import acr_test_helpers :as th)
+
 ;; Abort with label unless cond-ok is true.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
   (if cond-ok t (error (cat "t_w9b_runtime_perf FAIL: " label))))
@@ -315,36 +317,17 @@
          (assert-ok "clock monotonic t2 >= t1" (fx>= t2 t1))
          (assert-ok "two 2ms timers elapsed >= 2ms" (fx>= (fx- t2 t0) 2000000)))))
 
-;; True when path is an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
-;; One NUL byte for /proc/self/environ lookup.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
-
-;; Value of name in /proc/self/environ, or "".
-(def- env-of ((name str)) -> str !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    ""
-    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
-           (k (string-find env (cat (nul-str) name "=") 0))
-           (s (fx+ k (fx+ (len name) 2)))
-           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
-      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
-
 ;; Locate qemu-aarch64 for foreign-arch self re-exec on hosts without binfmt_misc.
 (def- find-qemu () -> (? str) !fs-ro
-  (let ((q (env-of "QEMU_AARCH64"))
-        (home (env-of "HOME")))
+  (let ((q (th/env-of "QEMU_AARCH64"))
+        (home (th/env-of "HOME")))
     (cond
-      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
-      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
-      ((and (fx> (len home) 0) (fx= (byte home 0) 47) (exec-file-p (cat home "/.local/bin/qemu-aarch64")))
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (th/exec-file-p q)) q)
+      ((th/exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((th/exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((and (fx> (len home) 0) (fx= (byte home 0) 47) (th/exec-file-p (cat home "/.local/bin/qemu-aarch64")))
        (cat home "/.local/bin/qemu-aarch64"))
-      ((and (fx> (len home) 0) (fx= (byte home 0) 47) (exec-file-p (cat home "/bin/qemu-aarch64")))
+      ((and (fx> (len home) 0) (fx= (byte home 0) 47) (th/exec-file-p (cat home "/bin/qemu-aarch64")))
        (cat home "/bin/qemu-aarch64"))
       (t nil))))
 

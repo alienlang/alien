@@ -1,0 +1,65 @@
+;;; tests/acr/acr_test_helpers.aln -- Shared host-probe helpers for ACR regression fixtures (not a fixture itself)
+;;; Fixtures import it as `(import acr_test_helpers :as th)` to parse /proc/self counters, read their own environment
+;;; without !exec, and locate qemu-aarch64 for a self re-exec on hosts without a binfmt_misc entry.
+
+(module acr_test_helpers
+  (export first-int read-status-kb exec-file-p nul-str env-of private-exec-p find-qemu)
+
+  ;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
+  (def first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+    (if (fx>= i n)
+      (if seen acc -1)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+          (seen acc)
+          (t (first-int s (fx+ i 1) n acc nil))))))
+
+  ;; Read a KiB field such as "VmSize:" from /proc/self/status, or -1 if unavailable.
+  (def read-status-kb ((key str)) -> i64 (!io !fs-ro)
+    (let* ((s (read-file "/proc/self/status"))
+           (i (string-find s key 0)))
+      (if (fx< i 0)
+        -1
+        (let ((j (string-find s "\n" i)))
+          (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
+
+  ;; True when path is an executable regular file.
+  (def exec-file-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+  ;; One NUL byte, the /proc/self/environ record separator.
+  (def nul-str () -> str
+    (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+  ;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+  (def env-of ((name str)) -> str !fs-ro
+    (if (null (sys-stat "/proc/self/environ"))
+      ""
+      (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+             (k (string-find env (cat (nul-str) name "=") 0))
+             (s (fx+ k (fx+ (len name) 2)))
+             (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+        (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+  ;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+  (def private-exec-p ((dir str) (name str)) -> bool !fs-ro
+    (let ((d (sys-stat dir))
+          (p (cat dir "/" name)))
+      (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+  ;; qemu-aarch64 for a self re-exec without binfmt_misc: an absolute executable $QEMU_AARCH64, else /usr/local/bin,
+  ;; /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when file and dir are not group/other-writable).
+  (def find-qemu () -> (? str) !fs-ro
+    (let ((q (env-of "QEMU_AARCH64"))
+          (home (env-of "HOME")))
+      (cond
+        ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+        ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+        ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+        ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+        ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+        ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+        (t nil)))))

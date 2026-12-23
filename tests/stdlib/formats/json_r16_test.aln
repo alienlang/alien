@@ -11,20 +11,13 @@
 
 (import json :as json)
 (import sjson :as sjson)
+(import str :as s)
 
 ;; Raises a descriptive error unless expected equals actual.
 (def- assert-equal (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
-
-;; Repeats string s k times by doubling.
-(def- rep ((s str) (k i64)) -> str
-  (cond
-    ((fx<= k 0) "")
-    ((fx= k 1) s)
-    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
-    (t (cat s (rep (cat s s) (fxshr k 1))))))
 
 ;; The message thunk raises, or "no error" when it returns.
 (def- raised ((thunk (fn () any))) -> any !try
@@ -51,9 +44,9 @@
 
 ;; H1: every path that can push the builder past the limit fails early with the original errors.
 (def- test-size-limit () !try
-  (let* ((big (rep (bytes-byte 1) 12000000))
-         (huge (rep (bytes-byte 1) 45000000))
-         (s60 (rep "a" 60000))
+  (let* ((big (s/repeat (bytes-byte 1) 12000000))
+         (huge (s/repeat (bytes-byte 1) 45000000))
+         (s60 (s/repeat "a" 60000))
          (shorts (copies s60 4600 nil))
          (rows (copies (put (put (map) "k" s60) "n" 1) 1200 nil)))
     (assert-equal "one string escaping past 256 MiB raises the size error" (size-error)
@@ -86,7 +79,7 @@
 
 ;; M1: whitespace after a window is never scanned, at top level or inside an array.
 (def- test-range-bounded () !io
-  (let* ((tail (rep " " 4000000))
+  (let* ((tail (s/repeat " " 4000000))
          (top (cat "1" tail))
          (arr (cat "[1" tail "]"))
          (t0 (sys-time-ns))
@@ -99,11 +92,11 @@
 
 ;; Builds a JSON string of n nested arrays around 0, e.g. nest-arr-str(2) == "[[0]]".
 (def- nest-arr-str ((n i64)) -> str
-  (cat (rep "[" n) "0" (rep "]" n)))
+  (cat (s/repeat "[" n) "0" (s/repeat "]" n)))
 
 ;; Builds a JSON string of n nested objects around 1, e.g. nest-obj-str(2) == "{\"a\":{\"a\":1}}".
 (def- nest-obj-str ((n i64)) -> str
-  (cat (rep "{\"a\":" n) "1" (rep "}" n)))
+  (cat (s/repeat "{\"a\":" n) "1" (s/repeat "}" n)))
 
 ;; Pins parse-capped and parse-unique-capped boundaries (0, 1, 16, 128), clamping (<0, >128), and duplicate keys.
 (def- test-parse-capped ()
@@ -224,19 +217,19 @@
       (assert-equal "array len 12 roundtrip" a12 (json/stringify (cdr (json/parse a12))))
       (assert-equal "array len 100 roundtrip" a100 (json/stringify (cdr (json/parse a100)))))
     ;; Wasm32 O(1)-stack regression: sjson decodes thousands of \uXXXX & surrogate escapes without mutual recursion.
-    (let* ((u4k (cat "\"" (rep "\\u0041" 4000) "\""))
-           (sp1500 (cat "\"" (rep "\\uD83D\\uDE00" 1500) "\""))
+    (let* ((u4k (cat "\"" (s/repeat "\\u0041" 4000) "\""))
+           (sp1500 (cat "\"" (s/repeat "\\uD83D\\uDE00" 1500) "\""))
            (r-u4k (sjson/decode u4k))
            (r-sp (sjson/decode sp1500)))
       (assert-equal "sjson 4000 \\uXXXX ok" 'ok (car r-u4k))
-      (assert-equal "sjson 4000 \\uXXXX value" (rep "A" 4000) (cdr r-u4k))
+      (assert-equal "sjson 4000 \\uXXXX value" (s/repeat "A" 4000) (cdr r-u4k))
       (assert-equal "sjson 1500 surrogate pairs ok" 'ok (car r-sp))
       (assert-equal "sjson 1500 surrogate pairs len" 6000 (len (cdr r-sp))))
     ;; Wasm32 --wasm-compact O(1)-stack regressions: depth-128 arrays & objects parse, parse-unique, and stringify cleanly.
-    (let* ((a128 (cat (rep "[" 128) "1" (rep "]" 128)))
-           (a129 (cat (rep "[" 129) "1" (rep "]" 129)))
-           (o128 (cat (rep "{\"a\":" 128) "1" (rep "}" 128)))
-           (o129 (cat (rep "{\"a\":" 129) "1" (rep "}" 129)))
+    (let* ((a128 (cat (s/repeat "[" 128) "1" (s/repeat "]" 128)))
+           (a129 (cat (s/repeat "[" 129) "1" (s/repeat "]" 129)))
+           (o128 (cat (s/repeat "{\"a\":" 128) "1" (s/repeat "}" 128)))
+           (o129 (cat (s/repeat "{\"a\":" 129) "1" (s/repeat "}" 129)))
            (ra (json/parse a128))
            (ro (json/parse-unique o128))
            (sa (sjson/decode a128))
