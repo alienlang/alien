@@ -1156,6 +1156,13 @@
         "pure-main"
         nil
         "CHECK_MUTATIONS_PURE_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "perf_guard_tradeoff --verify-ir"
+        "tests/perf_guard_tradeoff_test.aln"
+        (list "--verify-ir")
+        "PERF_GUARD_TRADEOFF_TESTS_PASSED"
         (all-modes)))))
 
 ;; Section prop: prop strict pure suite in every mode and on AArch64, compile checks of prop (zero caps,
