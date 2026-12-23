@@ -30,6 +30,7 @@
           browser-rt-text browser-rt-key browser-rt-resize browser-rt-step
           browser-rt-snapshot browser-rt-restore browser-rt-with-measured-us
           browser-rt-has-secret? browser-rt-focus-password? browser-rt-state-hash
+          browser-rt-retained-bytes browser-snap-retained-bytes
           browser-rt-inspect browser-rt-render-rgba)
 
   ;; Reserved RFC-2606 origin used for local headless HTML documents (never a live third-party domain).
@@ -391,7 +392,7 @@
              (blur-cost (if (fx> blur 0) (fx* (fx* blur blur) (imax area 10)) 0)))
         (estimate-canvas-us (cdr els) (fx+ acc (fx+ 25 (fx+ area blur-cost)))))))
 
-  ;; --- Exact worst-case O((N+K) log H log N) Canvas occlusion via shared devtools.dev_studio_browser_hit X-sweep ---
+  ;; --- Exact worst-case O((N+K) log H log N) Canvas occlusion via shared dev_studio_browser_hit X-sweep ---
 
   ;; Build X-sweep events for all blockers and interactive hit probes + emit HIT_TARGET_MISALIGNED warnings.
   (def- build-occ-events ((els (list EvalLayer)) (vp-w i64) (vp-h i64) (rank i64)
@@ -1507,6 +1508,158 @@
       (lint/make-inspectpayload "browser" (browserrt-app rt) (browserrt-seq rt) (browserrt-seq rt)
                                 cm vw vh us (browserrt-measured-us rt) (browserrt-est-frame-us rt)
                                 (browserrt-reload-mode rt) 0 0 extra-sf (browserrt-diffs rt) bs ws tel snaps "")))
+
+  ;; Sum key + value byte lengths across a string map in O(K).
+  (def- br-str-map-bytes ((ks (list str)) (m (map str str)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (br-str-map-bytes (cdr ks) m (fx+ acc (fx+ (len k) (fx+ (len (get m k)) 32)))))))
+
+  ;; Sum key byte lengths across a bool map in O(K).
+  (def- br-bool-map-bytes ((ks (list str)) (acc i64)) -> i64
+    (if (null ks) acc (br-bool-map-bytes (cdr ks) (fx+ acc (fx+ (len (car ks)) 24)))))
+
+  ;; Sum retained bytes across a BrowserLayer list without invoking layout/lint.
+  (def- br-layers-bytes ((ls (list BrowserLayer)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let ((l (car ls)))
+        (br-layers-bytes (cdr ls)
+          (fx+ acc (fx+ 192
+                        (fx+ (len (browserlayer-key l))
+                             (fx+ (len (browserlayer-kind l))
+                                  (fx+ (len (browserlayer-text l))
+                                       (fx+ (len (browserlayer-action l)) (len (browserlayer-visible-if l))))))))))))
+
+  ;; Sum exact retained bytes of a string vector `(vec str)`.
+  (def- br-str-vec-bytes ((sv (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (br-str-vec-bytes sv (fx+ i 1) n (fx+ acc (fx+ (len (at sv i)) 24)))))
+
+  ;; Sum exact retained bytes of a list of strings.
+  (def- br-str-list-bytes ((ss (list str)) (acc i64)) -> i64
+    (if (null ss) acc (br-str-list-bytes (cdr ss) (fx+ acc (fx+ (len (car ss)) 24)))))
+
+  ;; Sum exact retained bytes of one AML VmVal (strings, i64 lists, string lists; never truncated summaries!).
+  (def- br-vmval-bytes ((v vm/VmVal)) -> i64
+    (match v
+      ((vm/VI64 _) 16)
+      ((vm/VBool _) 16)
+      ((vm/VStr s) (fx+ 32 (len s)))
+      ((vm/VListI64 iv) (fx+ 32 (fx* (i64-vec-len iv) 8)))
+      ((vm/VListStr sv) (br-str-vec-bytes sv 0 (len sv) 32))))
+
+  ;; Sum exact retained bytes across an optional AML VmState's field vector.
+  (def- br-vm-bytes ((vs (vec vm/VmVal)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (br-vm-bytes vs (fx+ i 1) n (fx+ acc (br-vmval-bytes (at vs i))))))
+
+  ;; Sum retained bytes across an AML AmlProp list.
+  (def- br-aml-props-bytes ((ps (list ast/AmlProp)) (acc i64)) -> i64
+    (if (null ps)
+      acc
+      (br-aml-props-bytes (cdr ps) (fx+ acc (fx+ 32 (len (ast/amlprop-val-s (car ps))))))))
+
+  ;; Sum retained bytes across an AML AST node list recursively (counts all text, props, and children).
+  (def- br-aml-nodes-bytes ((ns (list ast/AmlNode)) (acc i64)) -> i64
+    (if (null ns)
+      acc
+      (let ((n (car ns)))
+        (br-aml-nodes-bytes (cdr ns)
+          (br-aml-nodes-bytes (ast/amlnode-children n)
+            (br-aml-props-bytes (ast/amlnode-props n)
+              (fx+ acc (fx+ 96 (len (ast/amlnode-text n))))))))))
+
+  ;; Sum retained bytes across an AML state field schema list.
+  (def- br-aml-fields-bytes ((fs (list ast/AmlStateField)) (acc i64)) -> i64
+    (if (null fs)
+      acc
+      (let ((f (car fs)))
+        (br-aml-fields-bytes (cdr fs)
+          (fx+ acc (fx+ 64 (fx+ (len (ast/amlstatefield-name f)) (len (ast/amlstatefield-init-s f)))))))))
+
+  ;; Sum retained bytes across embedded capability policies in CapManifest.
+  (def- br-embed-policies-bytes ((eps (list ast/EmbedPolicy)) (acc i64)) -> i64
+    (if (null eps)
+      acc
+      (let ((ep (car eps)))
+        (br-embed-policies-bytes (cdr eps)
+          (fx+ acc (fx+ 64
+                        (fx+ (br-str-list-bytes (ast/embedpolicy-net-origins ep) 0)
+                             (fx+ (br-str-list-bytes (ast/embedpolicy-img-origins ep) 0)
+                                  (br-str-list-bytes (ast/embedpolicy-embed-origins ep) 0)))))))))
+
+  ;; Sum exact retained bytes across one complete AmlDoc (meta, caps + embed policies, styles, full AST tree, bytecode & string pool).
+  (def- br-amldoc-bytes ((doc ast/AmlDoc)) -> i64
+    (let* ((mt (ast/amldoc-meta doc))
+           (cp (ast/amldoc-caps doc))
+           (actn (ast/amldoc-actn doc))
+           (meta-b (fx+ (len (ast/amlmeta-title mt))
+                        (fx+ (len (ast/amlmeta-lang mt)) (len (ast/amlmeta-desc mt)))))
+           (caps-b (fx+ (br-str-list-bytes (ast/capmanifest-net-origins cp) 0)
+                        (fx+ (br-str-list-bytes (ast/capmanifest-img-origins cp) 0)
+                             (fx+ (br-str-list-bytes (ast/capmanifest-embed-origins cp) 0)
+                                  (br-embed-policies-bytes (ast/capmanifest-embed-policies cp) 0)))))
+           (sty-b (fx* (len (ast/amldoc-styles doc)) 96))
+           (ast-b (br-aml-nodes-bytes (list (ast/amldoc-root doc)) 0))
+           (act-b (if (null actn)
+                    0
+                    (let ((sp (ast/amlactn-str-pool actn)))
+                      (fx+ (br-aml-fields-bytes (ast/amlactn-fields actn) 0)
+                           (fx+ (fx* (fx+ (len (ast/amlactn-handlers actn)) (len (ast/amlactn-exprs actn))) 48)
+                                (fx+ (u8-vec-len (ast/amlactn-code actn))
+                                     (br-str-vec-bytes sp 0 (len sp) 0))))))))
+      (fx+ 512 (fx+ meta-b (fx+ caps-b (fx+ sty-b (fx+ ast-b act-b)))))))
+
+  ;; Sum retained bytes across optional AML VmState.
+  (def- br-opt-vm-bytes ((vst (? vm/VmState))) -> i64
+    (if (null vst) 0 (let ((fs (vm/vmstate-fields vst))) (br-vm-bytes fs 0 (len fs) 64))))
+
+  ;; Sum retained bytes across DevStateDiff list.
+  (def- br-diffs-bytes ((ds (list dt/DevStateDiff)) (acc i64)) -> i64
+    (if (null ds)
+      acc
+      (let ((d (car ds)))
+        (br-diffs-bytes (cdr ds)
+          (fx+ acc (fx+ 64 (fx+ (len (dt/devstatediff-field d))
+                                (fx+ (len (dt/devstatediff-before d)) (len (dt/devstatediff-after d))))))))))
+
+  ;; Estimate retained memory bytes of one BrowserSnap payload (O(fields), zero layout/lint).
+  (def browser-snap-retained-bytes ((sn BrowserSnap)) -> i64
+    (let ((kv (browsersnap-kv-state sn))
+          (fv (browsersnap-form-vals sn))
+          (pi (browsersnap-pwd-ids sn)))
+      (fx+ 256
+           (fx+ (br-str-map-bytes (map-keys kv) kv 0)
+                (fx+ (br-str-map-bytes (map-keys fv) fv 0)
+                     (fx+ (br-bool-map-bytes (map-keys pi) 0)
+                          (fx+ (br-opt-vm-bytes (browsersnap-vm-st sn))
+                               (fx+ (fx* (len (browsersnap-aml-fields sn)) 64)
+                                    (fx+ (len (browsersnap-focus-ctl sn)) (len (browsersnap-last-hit sn)))))))))))
+
+  ;; Estimate retained memory bytes of live BrowserRt (raw HTML/canvas/AML doc + state + forms + diffs, zero layout/lint).
+  (def browser-rt-retained-bytes ((rt BrowserRt)) -> i64
+    (let* ((kv (browserrt-kv-state rt))
+           (doc-b
+             (match (browserrt-doc rt)
+               ((DocCanvas sp)
+                (let ((ist (browserappspec-init-state sp)))
+                  (fx+ 256 (fx+ (len (browserappspec-title sp))
+                                (fx+ (br-str-map-bytes (map-keys ist) ist 0)
+                                     (br-layers-bytes (browserappspec-layers sp) 0))))))
+               ((DocAml doc vst)
+                (fx+ (br-amldoc-bytes doc) (br-opt-vm-bytes vst)))
+               ((DocHtml pg raw fv fc _ pi)
+                (fx+ 512 (fx+ (len raw)
+                              (fx+ (fx* (len (wec/webpage-controls pg)) 128)
+                                   (fx+ (br-str-map-bytes (map-keys fv) fv 0)
+                                        (fx+ (len fc) (br-bool-map-bytes (map-keys pi) 0))))))))))
+      (fx+ 256
+           (fx+ (len (browserrt-app rt))
+                (fx+ (len (browserrt-last-hit rt))
+                     (fx+ doc-b (fx+ (br-str-map-bytes (map-keys kv) kv 0)
+                                     (br-diffs-bytes (browserrt-diffs rt) 0))))))))
 
   ;; Render current BrowserRt view to RGBA8 u8-vec (single-buffer Canvas, real HTML web-paint-page!, or AML boxes).
   (def browser-rt-render-rgba ((rt BrowserRt)) -> (res/Result u8-vec str)
