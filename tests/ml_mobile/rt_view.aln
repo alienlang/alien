@@ -1,5 +1,11 @@
 ;;; Independent PLAN row oracle. Never use the production stride remainder test to compute expectations.
 
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_check :as ac)
+
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c geometry "ampk_view_check" ((e c-ptr) (elen i64) (v c-ptr) (vlen i64)) -> i64)
 (extern-c end-at "ampk_view_end" ((off i64) (st i64) (w i64) (n i64)) -> i64)
 (extern-c hit "ampk_view_hit" ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64)
 
@@ -42,8 +48,88 @@
        (fx= (hit 16 8 3 2 1) 0)
        (fx= (hit 11 8 3 2 6) 0)))
 
+;; Build exactly one tensor entry. Quant and scale byte counts are independent wire fields.
+(def- entry ((dt i64) (layout i64) (rank i64) (x i64) (y i64) (z i64) (w i64) (q i64) (sc i64)) -> str
+  (cat (ad/le32 0) (ad/le16 dt) (ad/le16 layout) (ad/le32 rank) (ad/le32 0)
+       (ad/le32 x) (ad/le32 y) (ad/le32 z) (ad/le32 w) (ad/le64 0) (ad/le64 q)
+       (ad/le64 (if (fx= sc 0) 0 (ad/align-up q 64))) (ad/le64 sc)))
+
+;; Ask the independent Alien container checker about a single tensor. A later span failure for a huge
+;; tensor still means the shape and byte counts passed. Reject unexpected diagnostics from the oracle.
+(def- storage ((p int) (e str)) -> bool !ffi
+  (let* ((sec (cat (ad/le32 1) (ad/le32 1) (ad/le64 0) e (ad/le64 0) (ad/le64 1073741824)))
+         (rule (ac/verdict-check (ac/check-tensors sec 96 1073741824))))
+    (ffi-write-bytes p 64 e)
+    (and (or (fx= rule 0) (fx= rule 66) (and (fx>= rule 62) (fx<= rule 64)))
+         (fx= (geometry p 64 0 0) (if (fx= rule 66) 0 rule)))))
+
+;; Keep the tensor installed by storage, or pass a null slice for a buffer view.
+(def- view ((p int) (v int) (off str) (st i64) (width i64) (n i64) (ok bool)) -> bool !ffi
+  (ffi-write-bytes v 32 (cat (ad/le64 0) off (ad/le32 st) (ad/le32 width) (ad/le32 n) (ad/le32 0)))
+  (fx= (geometry p (if (= p 0) 0 64) v 32) (if ok 0 87)))
+
+;; Pin both sides of rank, block alignment, signed dimension and 48-bit product limits.
+(def- shape-limits ((p int)) -> bool !ffi
+  (let ((one (entry 0 0 1 1 1 1 1 4 0)))
+    (and (storage p one) (fx= (geometry p 63 0 0) 62)
+         (storage p (entry 0 0 0 1 1 1 1 4 0)) (storage p (entry 0 0 5 1 1 1 1 4 0))
+         (storage p (entry 0 0 1 1 2 1 1 8 0)) (storage p (entry 0 0 1 0 1 1 1 0 0))
+         (storage p (entry 0 0 1 2147483647 1 1 1 8589934588 0))
+         (storage p (entry 0 0 1 2147483648 1 1 1 8589934592 0))
+         (storage p (entry 2 0 2 33 1 1 1 18 0)) (storage p (entry 16 0 1 32 1 1 1 34 0))
+         (storage p (entry 7 0 1 32 1 1 1 0 0)) (storage p (entry 65535 0 1 1 1 1 1 1 0))
+         (storage p (entry 0 0 4 65536 65536 256 256 0 0))
+         (storage p (entry 1 0 4 2147483647 2147483647 2147483647 2147483647 1 0))
+         (storage p (entry 0 0 2 8388608 8388608 1 1 281474976710656 0))
+         (storage p (entry 0 0 2 8388608 8388607 1 1 281474943156224 0))
+         (storage p (entry 0 0 1 1 1 1 1 5 0)) (storage p (entry 2 1 1 32 1 1 1 64 7))
+         (storage p (cat (sub one 0 48) (ad/le64 64) (ad/le64 0))))))
+
+;; Test truncated records, full-width unsigned offsets, each packed-layout field, and last-row slices.
+(def- view-limits ((p int) (v int)) -> bool !ffi
+  (let ((zero (ad/le64 0)) (high (cat (ad/le32 0) (ad/le32 2147483648))))
+    (and (view 0 v zero 4 0 1 nil) (view 0 v zero 3 4 1 nil) (view 0 v high 4 4 1 nil)
+         (view 0 v (ad/le64 281474976710655) 4 4 1 t) (view 0 v (ad/le64 281474976710656) 4 4 1 nil)
+         (fx= (geometry 0 0 v 31) 87) (storage p (entry 2 1 4 32 2 3 2 192 24))
+         (view p v zero 0 0 12 t) (fx= (geometry p 64 v 31) 87) (view p v zero 1 0 12 nil)
+         (view p v zero 0 1 12 nil) (view p v (ad/le64 4294967296) 0 0 12 nil) (view p v zero 0 0 11 nil)
+         (storage p (entry 8 0 2 32 3 1 1 102 0)) (view p v (ad/le64 68) 34 34 1 t)
+         (view p v (ad/le64 69) 34 34 1 nil) (view p v (ad/le64 136) 34 34 1 nil)
+         (view p v (ad/le64 68) 34 34 2 nil) (view p v zero 35 34 1 nil) (view p v zero 34 33 1 nil))))
+
+;; Construct legal tiles independently of the packed byte lookup, including partial final tiles.
+(def- tile ((dt i64) (layout i64) (nb i64) (rows i64)) -> str
+  (let* ((r (cond ((fx= layout 1) 4) ((fx= layout 2) 8) (t 1)))
+         (blocks (fx* nb (ad/align-up rows r))) (plain (fx= layout 0))
+         (q (cond (plain (ad/block-bytes dt)) ((fx= dt 2) 16) ((fx= dt 8) 32) ((fx= dt 12) 128) (t 192)))
+         (sc (cond (plain 0) ((fx= dt 12) 16) ((fx= dt 14) 18) (t 2))))
+    (entry dt layout 4 (fx* nb (ad/block-elems dt)) rows 1 1 (fx* blocks q) (fx* blocks sc))))
+
+;; Cycle every type/layout pair. For plain views, choose start and count in rows, not byte quotients.
+(def- tensor-fuzz ((p int) (v int) (left i64) (seed i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b)) (d (next-seed c))
+           (dt (fxmod left 16)) (layout (fxmod (fx/ left 16) 5)) (plain (fx= layout 0))
+           (nb (fx+ 1 (fxmod a 128))) (rows (fx+ 1 (fxmod b 65))) (first (fxmod c (fx+ rows 2)))
+           (n (fx+ 1 (fxmod d rows))) (stride (if plain (fx* nb (ad/block-bytes dt)) 0)))
+      (and (storage p (tile dt layout nb rows))
+           (or (not (ad/layout-ok dt layout))
+               (view p v (ad/le64 (fx* first stride)) stride stride n
+                     (if plain (fx<= (fx+ first n) rows) (fx= n rows))))
+           (tensor-fuzz p v (fx- left 1) d)))))
+
+;; Deliberately unalign both records, with the last byte at the end of its allocation.
+(def- records () -> bool !ffi
+  (let ((a (alloc 65)) (b (alloc 33)))
+    (if (or (= a 0) (= b 0)) (error "view oracle allocation failed") nil)
+    (let* ((p (ffi-ptr-add a 1)) (v (ffi-ptr-add b 1))
+           (ok (and (shape-limits p) (view-limits p v) (tensor-fuzz p v 10000 72871))))
+      (release b)
+      (release a)
+      ok)))
+
 ;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
 (def xa-cli-main () -> i64 (!ffi !io)
-  (if (and (limits) (fuzz 100000 13849))
+  (if (and (limits) (records) (fuzz 100000 13849))
     (progn (print "view oracle passed") 0)
     (progn (print "view oracle mismatch") 1)))

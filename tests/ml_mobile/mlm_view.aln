@@ -1,4 +1,4 @@
-;;; Native PLAN geometry checks. The standalone validators and archive now share these two leaves.
+;;; Tensor and PLAN geometry checks for the standalone validators and archive.
 (module mlm_view
   (import sh :as sh)
   (import str :as s)
@@ -13,15 +13,19 @@
   ;; All target checks and mutation replays consume this production source.
   (def- source () -> str "ext/ml_mobile/ampk_view_s.aln")
 
-  ;; Compile the two public leaves and pin their C11 signatures to the emitted declarations.
+  ;; Pin all public C11 signatures to the emitted declarations.
   (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
     (let ((h (cat obj ".h")))
       (checked (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target
                      "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
+             (h0 (read-file "ext/ml_mobile/ampk_internal.h"))
+             (check (cat "int64_t ampk_view_check(const uint8_t *e_base, int64_t e_len, "
+                         "const uint8_t *v_base, int64_t v_len);"))
              (end "int64_t ampk_view_end(int64_t off, int64_t st, int64_t w, int64_t n);")
              (hit "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
-        (if (and (s/contains header end) (s/contains header hit) (s/contains c end) (s/contains c hit)) obj
+        (if (and (s/contains header check) (s/contains h0 check) (s/contains header end)
+                 (s/contains header hit) (s/contains c end) (s/contains c hit)) obj
           (error (cat "view ABI drift: " target))))))
 
   ;; Exercise the canonicalized driver on symlink installs: invoking plain lld without -flavor would fail.
@@ -29,31 +33,40 @@
     (let ((real (sh/realpath ld)))
       (if (and (stringp real) (equal (sh/basename real) "lld")) (list real "-flavor" "gnu") (list ld))))
 
-  ;; Check the real C caller in a shared image; runtime imports unrelated to the two leaves are allowed.
+  ;; Compile each real caller separately so removing either call to ampk_view_check fails the audit.
+  (def- caller ((cc str) (triple str) (obj str) (unit str)) -> str !exec
+    (let ((out (cat obj "." unit ".o")))
+      (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-O2"
+                     "-Wall" "-Wextra" "-Werror" "-c" (cat "ext/ml_mobile/ampk_" unit ".c") "-o" out))
+      out))
+
+  ;; Check the linked ELF image; unrelated runtime imports are allowed.
   (def- shared ((cc str) (triple str) (obj str)) -> i64 (!io !fs-ro !exec)
-    (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (caller (cat obj ".caller.o")) (so (cat obj ".so")))
+    (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (so (cat obj ".so")))
       (if (or (null ld) (null re)) (tc/skip (cat "plan view " triple ": ld.lld or readelf not found"))
-        (progn
-          (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-O2"
-                         "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_plan_ops.c" "-o" caller))
-          (checked (append (elf-driver ld) (list "-shared" caller obj "-o" so)))
-          (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" caller))))
-            (if (and (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
+        (let ((ops (caller cc triple obj "plan_ops")) (pl (caller cc triple obj "plan"))
+              (ten (caller cc triple obj "validate")))
+          (checked (append (elf-driver ld) (list "-shared" ops pl ten obj "-o" so)))
+          (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" ops))))
+            (if (and (s/contains (checked (list re "-Ws" pl)) "UND ampk_view_check")
+                     (s/contains (checked (list re "-Ws" ten)) "UND ampk_view_check")
+                     (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
                      (s/contains dyn ".dynsym") (not (s/contains dyn "ampk_view_"))) 0
               (error (cat "view binding or dynamic relocation: " triple))))))))
 
   ;; Strip immediate prefixes before looking for reserved platform registers in decoded instructions.
   (def- regs-ok ((od str) (obj str)) -> bool !exec
     (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
-      (and (s/contains dis "ampk_view_hit") (s/contains dis "ampk_view_end") (s/contains dis "ret")
+      (and (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
+           (s/contains dis "ampk_view_end") (s/contains dis "ret")
            (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
                     (s/contains dis "<unknown>"))))))
 
   ;; Direct Alien-S Mach-O has three sections, unlike the single-section freestanding repacker.
   (def- private-exports ((nm str) (obj str)) -> bool !exec
     (let ((rows (s/split-lines (s/trim (checked (list nm "-gm" obj))))))
-      (and (fx= (len rows) 2) (s/contains (car rows) " private external ")
-           (s/contains (cadr rows) " private external "))))
+      (and (fx= (len rows) 3) (s/contains (car rows) " private external ")
+           (s/contains (cadr rows) " private external ") (s/contains (car (cddr rows)) " private external "))))
 
   ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display.
   (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
@@ -67,7 +80,7 @@
              ((or (null nm) (null od)) (tc/skip (cat "plan view " target ": llvm-nm or llvm-objdump not found")))
              ((and (equal (s/trim (checked (list nm "-u" obj))) "")
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
-                          (list (cat p "ampk_view_end") (cat p "ampk_view_hit")))
+                          (list (cat p "ampk_view_check") (cat p "ampk_view_end") (cat p "ampk_view_hit")))
                    (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
@@ -79,11 +92,45 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" ""))))
-      (if (= n 0) (print "[PASS] plan view: 7 targets, 2 hidden leaves, no UND, x18/x28 or ELF dynamic leaks") nil)
+      (if (= n 0) (print "[PASS] plan view: 7 targets, 3 hidden leaves, no UND, x18/x28 or ELF dynamic leaks") nil)
       n))
 
+  ;; Move the former header and container mutants with their checks, including both product limits.
+  (def- storage-mutations () -> (list (pair str str))
+    (list (cons "(< (len e) 64)" "(<= (len e) 64)") (cons "(>= dt 16)" "(> dt 16)")
+          (cons "(= bytes 0)" "(= bytes 1)") (cons "0x120204" "0x100204")
+          (cons "0x00d2009000000022" "0x00d2009000000024") (cons "0x00d2009000000022" "0x00d0009000000022")
+          (cons "(> layout 2)" "(> layout 3)") (cons "(!= shift 8)" "(= shift 5)")
+          (cons "(!= layout 3)" "(> layout 3)") (cons "(u>= (- rank 1) 4)" "(> rank 4)")
+          (cons "(u>= (- rank 1) 4)" "(= rank 0)") (cons "(u>= (- rank 1) 4)" "(u>= (- rank 1) 3)")
+          (cons "(!= (shl nb shift) d0)" "(= d0 0)") (cons "(>= k rank)" "(> k rank)")
+          (cons "(u>= (- dim 1) 2147483647)" "(> dim 2147483647)")
+          (cons "(u>= (- dim 1) 2147483647)" "(= dim 0)")
+          (cons "(u>= (- dim 1) 2147483647)" "(u>= (- dim 1) 2147483646)")
+          (cons "(> (* d0 d1) (udiv 281474976710655 planes))" "(= d1 0)")
+          (cons "(udiv 281474976710655 planes)" "(udiv 281474976710656 planes)")
+          (cons "(udiv 281474976710655 planes)" "(udiv 281474976710655 1)")
+          (cons "(if (= dt 12) 16 18)" "16") (cons "(if (= dt 12) 16 18)" "18")
+          (cons "(if (= layout 1) 3 7)" "0") (cons "(if (= layout 1) 3 7)" "3")
+          (cons "(set! scale 2)" "(set! scale 4)") (cons "(- bytes scale)" "bytes")
+          (cons "(>= q 281474976710656)" "(> q 281474976710656)")
+          (cons "(!= q (load-u64 e 40))" "(= q 0)") (cons "(!= sc (load-u64 e 56))" "(= sc -1)")
+          (cons "(and (= sc 0) (!= (load-u64 e 48) 0))" "(= sc -1)")))
+
+  ;; Probe every buffer, whole-tensor and sliced GGUF comparison independently.
+  (def- byte-mutations () -> (list (pair str str))
+    (list (cons "(= width 0)" "(< width 0)") (cons "(> width (load-u32 v 16))" "(< width 0)")
+          (cons "(u>= (load-u64 v 8) 281474976710656)" "(u> (load-u64 v 8) 281474976710656)")
+          (cons "(u>= (load-u64 v 8)" "(>= (load-u64 v 8)") (cons "(load-u16 e 6)" "(load-u16 e 4)")
+          (cons "(!= off 0)" "(< off 0)") (cons "(!= st 0)" "(< st 0)") (cons "(!= w 0)" "(< w 0)")
+          (cons "(!= n total)" "(< n 0)") (cons "(!= st size)" "(< st 0)") (cons "(!= w size)" "(< w 0)")
+          (cons "(size i64 (* nb bytes))" "(size i64 (* d0 bytes))")
+          (cons "(load-u32 e 24)) (load-u32 e 28)" "(load-u32 e 24)) 1")
+          (cons "(!= (* first size) off)" "(< off 0)") (cons "(u> first total)" "(< first 0)")
+          (cons "(u> n (- total first))" "(< n 0)") (cons "(u> n (- total first))" "(u>= n (- total first))")))
+
   ;; Off-by-one, high-bit, wrap, final-row, and phase changes, all applied to the actual shipped definitions.
-  (def- mutations () -> (list (pair str str))
+  (def- row-mutations () -> (list (pair str str))
     (list (cons "(u>= span" "(>= span") (cons "(u>= span" "(u> span") (cons "(+ off span)" "(+ off w)")
           (cons "(u< d w)" "(u<= d w)") (cons "(u>= d (+" "(>= d (+") (cons "(u>= d (+" "(u> d (+")
           (cons "(u>= d (+ (* (- n 1) st) w))" "(= n 0)") (cons "(<= n 1)" "(>= n 1)")
@@ -92,7 +139,7 @@
 
   ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
   (def- kill ((cc str) (dir str) (rt str) (ms (list (pair str str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ms) 0
+    (if (null ms) idx
       (let* ((m (car ms)) (text (tc/mutate-source (read-file (source)) (car m) (cdr m)))
              (bin (cat dir "/mut" (str idx))) (src (cat bin ".aln")))
         (if (null text) (error (cat "view mutation drift: " (car m))) (write-file src text))
@@ -124,7 +171,8 @@
                          "--target" target "--file" entry "--out-obj" rt))
           (checked (append (list cc rt obj "-o" bin "-lm") (tc/host-link-libs)))
           (if (not (equal (s/trim (checked (list bin))) "view oracle passed")) (error "view oracle failed") nil)
-          (if full (kill cc dir rt (mutations) 0) nil)
-          (print (cat "[PASS] plan view: 100000 row pairs, boundary cases"
-                      (if full (cat ", " (str (len (mutations))) " mutants killed") "")))
+          (let* ((ms (append (storage-mutations) (append (byte-mutations) (row-mutations))))
+                 (kills (if full (kill cc dir rt ms 0) 0)))
+            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, boundary cases"
+                        (if full (cat ", " (str kills) " mutants killed") ""))))
           sk)))))
