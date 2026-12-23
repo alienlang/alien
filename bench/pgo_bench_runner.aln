@@ -1087,7 +1087,7 @@
   (let* ((_req (pb-require-files
                  (list "build/alien" "build/alien-compiler" "build/alien-run"
                        "tools/scripts/alien-pgo-profile.aln"
-                       "src/xa_compiler_all.aln" "bench/mini_alien.aln"
+                       "build/xa_compiler_all.aln" "bench/mini_alien.aln"
                        "bench/workload_eval.aln" "examples/web/starter_api.aln"
                        "bench/perf_guard/awfy/Richards.aln" "bench/perf_guard/awfy/DeltaBlue.aln"
                        "bench/perf_guard/awfy/Bounce.aln" "bench/perf_guard/awfy/Queens.aln"
@@ -1386,7 +1386,7 @@
 (def- pb-build-stage2-compiler ((label str) (out-elf str) (prof-path (? str))
                                 (pf (map str any))) -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
   (let* ((base (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2"
-                     "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out-elf))
+                     "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out-elf))
          (argv (if (null prof-path) base (append base (list "--" (cat "--pgo-profile=" prof-path)))))
          (cm (pb-exec-compile-measured label argv pf))
          (sz (pb-file-size out-elf)))
@@ -1406,9 +1406,9 @@
          (out-sn (sh/path-join d "s3_from_sn.elf"))
          (sha-bin (get pf "sha256_bin"))
          (_e1 (pb-must-exec "stage2 oracle o2"
-                (list comp-o2 "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out-o2)))
+                (list comp-o2 "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out-o2)))
          (_e2 (pb-must-exec "stage2 oracle sentinel"
-                (list comp-sn "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out-sn)))
+                (list comp-sn "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out-sn)))
          (h-o2 (pb-sha256 sha-bin out-o2))
          (h-sn (pb-sha256 sha-bin out-sn))
          (_eq (if (equal h-o2 h-sn)
@@ -1427,21 +1427,21 @@
          (c-sn (pbstage2base-c-sn base))
          (eval-entry (pbstage2base-eval-entry base))
          (h-o2 (pbstage2base-h-o2 base))
-         (ctrls (pb-verify-controls tag "src/xa_compiler_all.aln" comp-o2 nil comp-sn comp-pg
+         (ctrls (pb-verify-controls tag "build/xa_compiler_all.aln" comp-o2 nil comp-sn comp-pg
                   "x86_64-linux" "--call xa-compile-air-m4b-elf-o2"
                   (get pf "sentinel_alnpgo") prof-path pf t))
          (cb-tier (pb-contrast-b-tier ctrls))
          (out-pg (sh/path-join d (cat tag "_s3_pgo.elf")))
          (_e3 (pb-must-exec (cat tag " oracle pgo")
-                (list comp-pg "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out-pg)))
+                (list comp-pg "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out-pg)))
          (h-pg (pb-sha256 (get pf "sha256_bin") out-pg))
          (_eq (if (equal h-o2 h-pg)
                 (print (cat "  [PASS] " tag " cross-build output SHA-256 identical: " (sub h-o2 0 16) "..."))
                 (error (cat tag " cross-build output SHA-256 mismatch! o2=" h-o2 " pg=" h-pg))))
          (eval-out (sh/path-join d (cat tag "_s3_abba.elf")))
-         (av-o2 (list comp-o2 "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" eval-out))
-         (av-sn (list comp-sn "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" eval-out))
-         (av-pg (list comp-pg "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" eval-out))
+         (av-o2 (list comp-o2 "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" eval-out))
+         (av-sn (list comp-sn "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" eval-out))
+         (av-pg (list comp-pg "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" eval-out))
          (ca (pb-run-contrast (cat tag ":A") "end_to_end" "stock_o2" av-o2 pgo-arm-name av-pg rounds pf nil nil))
          (cb (pb-run-contrast (cat tag ":B") cb-tier "sentinel_o2" av-sn pgo-arm-name av-pg rounds pf nil nil))
          (sp (pb-top20-hot-span-cohort comp-o2 comp-sn comp-pg prof-path))
@@ -1455,7 +1455,7 @@
     (progn
       (print "[SKIP] stage2_self: perf record unavailable")
       (put (put (map) "status" "skipped") "reason" "perf record unavailable"))
-    (let* ((_h (print "\n--- Workload 1: stage2_self (held-out primary: train on mini_alien + xa_cli_all, eval on src/xa_compiler_all.aln) ---"))
+    (let* ((_h (print "\n--- Workload 1: stage2_self (held-out primary: train on mini_alien + xa_cli_all, eval on build/xa_compiler_all.aln) ---"))
            (base (if (null shared-base) (pb-stage2-build-base d s2-mode pf) shared-base))
            (comp-o2 (pbstage2base-comp-o2 base))
            (comp-sn (pbstage2base-comp-sn base))
@@ -1515,7 +1515,7 @@
                                                                        "label" "held_out_primary")
                                                                   "eval_split" "held_out")
                                                              "train_inputs" (vec "bench/mini_alien.aln" "build/xa_cli_all.aln"))
-                                                        "eval_input" "src/xa_compiler_all.aln")
+                                                        "eval_input" "build/xa_compiler_all.aln")
                                                    "eval_entry" (pbstage2base-eval-entry base))
                                               "perf_sample_hz" 999)
                                          "cross_build_output_sha256_equal" (j/json-bool t))
@@ -1535,14 +1535,14 @@
     (progn
       (print "[SKIP] stage2_self_trained: perf record unavailable")
       (put (put (map) "status" "skipped") "reason" "perf record unavailable"))
-    (let* ((_h (print "\n--- Workload 1b: stage2_self_trained (secondary same-input trained: train & eval on src/xa_compiler_all.aln) ---"))
+    (let* ((_h (print "\n--- Workload 1b: stage2_self_trained (secondary same-input trained: train & eval on build/xa_compiler_all.aln) ---"))
            (base (if (null shared-base) (pb-stage2-build-base d s2-mode pf) shared-base))
            (comp-o2 (pbstage2base-comp-o2 base))
            (eval-entry (pbstage2base-eval-entry base))
            (comp-pg-tr (sh/path-join d "alien-compiler-pgo-tr"))
            (prof-tr (sh/path-join d "pgo_s2_tr.alnpgo"))
            (tr-cnt (pb-perf-to-alnpgo d "stage2_tr" comp-o2
-                     (list "--call" eval-entry "--aln-file-arg" "src/xa_compiler_all.aln"
+                     (list "--call" eval-entry "--aln-file-arg" "build/xa_compiler_all.aln"
                            "--out-elf" (sh/path-join d "pgo_tr.elf"))
                      "19" prof-tr pf))
            (_p3 (print (cat "  stage2 same-input trained profile (19 Hz): matched_user_syms=" (str (at tr-cnt 0))
@@ -1559,8 +1559,8 @@
       (put (put (put (put (put (put (put (put (put (put (put (put (put (map) "status" "ok")
                                                                   "label" "same_input_trained_secondary")
                                                              "eval_split" "same_input_trained")
-                                                        "train_inputs" (vec "src/xa_compiler_all.aln"))
-                                                   "eval_input" "src/xa_compiler_all.aln")
+                                                        "train_inputs" (vec "build/xa_compiler_all.aln"))
+                                                   "eval_input" "build/xa_compiler_all.aln")
                                               "eval_entry" eval-entry)
                                          "perf_sample_hz" 19)
                                     "cross_build_output_sha256_equal" (j/json-bool t))
@@ -1614,12 +1614,12 @@
          (cb-tier (pb-contrast-b-tier ctrls))
          (cb-tier-j (pb-contrast-b-tier ctrls-j))
          (pa-a (pb-run-contrast "mini_alien:parse-audit(perf):A" "end_to_end"
-                 "stock_o2" (list b-st "parse-audit" "src/xa_compiler_all.aln")
-                 "pgo_o2" (list b-pg "parse-audit" "src/xa_compiler_all.aln")
+                 "stock_o2" (list b-st "parse-audit" "build/xa_compiler_all.aln")
+                 "pgo_o2" (list b-pg "parse-audit" "build/xa_compiler_all.aln")
                  rounds pf nil "AUDIT defuns="))
          (pa-b (pb-run-contrast "mini_alien:parse-audit(perf):B" cb-tier
-                 "sentinel_o2" (list b-sn "parse-audit" "src/xa_compiler_all.aln")
-                 "pgo_o2" (list b-pg "parse-audit" "src/xa_compiler_all.aln")
+                 "sentinel_o2" (list b-sn "parse-audit" "build/xa_compiler_all.aln")
+                 "pgo_o2" (list b-pg "parse-audit" "build/xa_compiler_all.aln")
                  rounds pf nil "AUDIT defuns="))
          (ev-a (pb-run-contrast "mini_alien:eval-symbolic(perf):A" "end_to_end"
                  "stock_o2" (list b-st "eval-symbolic" "bench/workload_eval.aln")
@@ -1630,12 +1630,12 @@
                  "pgo_o2" (list b-pg "eval-symbolic" "bench/workload_eval.aln")
                  rounds pf nil "EVAL (420999161 1700250 (1500 31497000) 156500)"))
          (pa-ja (pb-run-contrast "mini_alien:parse-audit(json):A" "end_to_end"
-                  "stock_o2" (list b-st "parse-audit" "src/xa_compiler_all.aln")
-                  "pgo_json_o2" (list b-pgj "parse-audit" "src/xa_compiler_all.aln")
+                  "stock_o2" (list b-st "parse-audit" "build/xa_compiler_all.aln")
+                  "pgo_json_o2" (list b-pgj "parse-audit" "build/xa_compiler_all.aln")
                   rounds pf nil "AUDIT defuns="))
          (pa-jb (pb-run-contrast "mini_alien:parse-audit(json):B" cb-tier-j
-                  "sentinel_o2" (list b-sn "parse-audit" "src/xa_compiler_all.aln")
-                  "pgo_json_o2" (list b-pgj "parse-audit" "src/xa_compiler_all.aln")
+                  "sentinel_o2" (list b-sn "parse-audit" "build/xa_compiler_all.aln")
+                  "pgo_json_o2" (list b-pgj "parse-audit" "build/xa_compiler_all.aln")
                   rounds pf nil "AUDIT defuns="))
          (ev-ja (pb-run-contrast "mini_alien:eval-symbolic(json):A" "end_to_end"
                   "stock_o2" (list b-st "eval-symbolic" "bench/workload_eval.aln")

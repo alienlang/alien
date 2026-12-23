@@ -1021,7 +1021,7 @@
 (def- run-s2-leaves ((tdir str) (wire-bytes str)) -> (map str (list f64)) (!fs-ro !fs !exec !io)
   (let* ((src (sh/path-join tdir "anet_s2_emit.aln"))
          (emit (sh/path-join tdir "anet_s2_emitter"))
-         (_w (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+         (_w (write-file src (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                                  (read-file "bench/alien_os/aliennet_s2_leaves.aln") "\n"
                                                  (s2-driver-src) "\n"))))

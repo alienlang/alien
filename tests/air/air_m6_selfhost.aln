@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/air/air_m6_selfhost.aln -- AIR M6 self-host gate:
-;;;   1. `alien` compiles src/xa_compiler_all.aln into Stage-1.
+;;;   1. `alien` compiles build/xa_compiler_all.aln into Stage-1.
 ;;;   2. Stage-1 and Stage-2 recompile it via xa-compile-air-m4b-elf-packed; Stage-2 must equal Stage-3 byte for byte.
 ;;;   3. Stage-2 serves --aln-manifest and --compile-daemon (whose xa-daemon-* hooks must emit byte-identical output
 ;;;      to direct xa-compile-air-m4b-elf-packed builds) and builds working --profile, --profile-json, --trace, and
@@ -63,7 +63,7 @@
 
 ;; Build Stage-1/2/3 and check the exact fixed point, returning `(fail . stage2-path)` (stage2 nil on failure).
 (def- fixed-point (bound comp alien w fail) (!io !fs !exec !try)
-  (let* ((src "src/xa_compiler_all.aln")
+  (let* ((src "build/xa_compiler_all.aln")
          (s1 (sh/path-join w "m4b_stage1"))
          (s2 (sh/path-join w "m4b_stage2"))
          (s3 (sh/path-join w "m4b_stage3"))

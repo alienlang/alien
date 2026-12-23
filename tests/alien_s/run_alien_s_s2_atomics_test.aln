@@ -291,7 +291,7 @@
          (qemu (sh/find-qemu-aarch64)))
     (if (or (null work) (not (sh/mkdir-p work)))
       (progn (print-err (cat "FAIL: cannot create " (str work))) 1)
-      (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
+      (let* ((combined (bytes-concat (list (read-file "build/xa_compiler_all.aln")
                                            "\n"
                                            (read-file "tests/alien_s/alien_s_s2_atomics_selftest.aln"))))
              (_ (write-file src-path combined))

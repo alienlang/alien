@@ -11,12 +11,12 @@
 (type cc-job (tuple cc-case (list str) (? cc-env) str i64))
 (type cc-res (tuple cc-case i64 str str i64))
 
-;; Concatenate src/xa_compiler_all.aln + all 5 suite files once and build a single test binary.
+;; Concatenate build/xa_compiler_all.aln + all 5 suite files once and build a single test binary.
 ;; Compiling 5 copies of the full 510k-LOC compiler concurrently exceeds 16 GiB RAM / 120s on 4-vCPU CI runners.
 (def- build-combined-cmd () -> str
   (cat "set -eu\n"
        "comp=$1; out_aln=$2; out_bin=$3; shift 3\n"
-       "cat src/xa_compiler_all.aln \"$@\" > \"$out_aln\"\n"
+       "cat build/xa_compiler_all.aln \"$@\" > \"$out_aln\"\n"
        "\"$comp\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$out_aln\" --out-elf \"$out_bin\"\n"))
 
 ;; Construct one parallel execution job invoking `entry` on the shared compiled binary `bin`.
@@ -63,11 +63,11 @@
           (print (s/rstrip-nl combined))
           (report-concat (cdr results) (fx+ fails 1)))))))
 
-;; Locate repository root containing src/xa_compiler_all.aln.
+;; Locate repository root containing src/xa_comp_mod.aln.
 (def- find-repo ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "src/xa_compiler_all.aln")) dir)
+    ((sh/file-p (sh/path-join dir "src/xa_comp_mod.aln")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-repo p))))))
 
@@ -117,7 +117,7 @@
            (res (check-forms rel (parse-lisp (read-file (sh/path-join root rel))) seen)))
       (if (stringp res) res (check-suite-files root (cdr rels) res)))))
 
-;; Build src/xa_compiler_all.aln + all 5 test suites once, then run all 5 entrypoints in parallel.
+;; Build build/xa_compiler_all.aln + all 5 test suites once, then run all 5 entrypoints in parallel.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-repo (sh/cwd)) (if (null script) nil (find-repo (sh/dirname script))))))

@@ -25,7 +25,7 @@
 (def- build-layer0 ((compiler str) (work str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((src (cat work "/layer0-emitter.aln"))
          (elf (cat work "/layer0-emitter"))
-         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+         (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
                                        (read-file "bench/alien_os/layer0_emit.aln") "\n")))
          (_ (write-file src combined))

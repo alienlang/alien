@@ -1,5 +1,5 @@
 ;;; src/xa_acr_driver.aln -- Optional P0 native compiler bridge & static data relocation driver
-;;; Appended only to the optional aggregate compiler (src/xa_compiler_all.aln + driver.aln [+ x64-switch.aln]).
+;;; Appended only to the optional aggregate compiler (build/xa_compiler_all.aln + driver.aln [+ x64-switch.aln]).
 ;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion, no stock edits).
 
 ;;; ============================================================================

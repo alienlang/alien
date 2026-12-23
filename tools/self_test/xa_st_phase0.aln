@@ -1047,8 +1047,7 @@
 
 ;; True iff repo-relative path `p` is a generated compiler artifact at active complete layout (`'flat`, `'nested`, or `'none`).
 (def- xat-sl-generated-p (p layout)
-  (or (equal p "src/xa_compiler_all.aln")
-      (and (eq layout 'nested) (xat-startswith p "src/air/rt/x64_tmpl/") (xat-sl-tmpl-shard-p (sub p 20 (len p))))
+  (or (and (eq layout 'nested) (xat-startswith p "src/air/rt/x64_tmpl/") (xat-sl-tmpl-shard-p (sub p 20 (len p))))
       (and (eq layout 'flat) (xat-startswith p "src/") (xat-sl-tmpl-shard-p (sub p 4 (len p))))))
 
 ;; Split entries into `prefix/name` regular `.aln` files (minus active generated ones), real non-symlink subdirectories,
@@ -2259,8 +2258,8 @@
   (let* ((t0 (sys-time-ns))
          (dir (get cfg "dir"))
          (comp (get cfg "compiler"))
-         (parent-dir (xat-dirname dir))
-         (all-path (xat-path-join dir "xa_compiler_all.aln"))
+         (parent-dir (xat-sl-root dir))
+         (all-path (xat-path-join (xat-path-join parent-dir "build") "xa_compiler_all.aln"))
          (asm-r (xat-read-mods-checked dir (xat-compiler-modules)))
          (asm-ok (at asm-r 0))
          (assembled (if asm-ok (at asm-r 1) ""))
@@ -2275,7 +2274,7 @@
       ((not asm-ok) (cat "Phase 0: " (at asm-r 1)))
       ((not (car all-r)) (cat "Phase 0: " (cdr all-r)))
       ((and (not (equal existing "")) (not (equal assembled existing)))
-       (cat "Phase 0: " (str (xat-list-len (xat-compiler-modules))) "-module concat != xa_compiler_all.aln ("
+       (cat "Phase 0: " (str (xat-list-len (xat-compiler-modules))) "-module concat != build/xa_compiler_all.aln ("
                       (str (len assembled)) " vs "
                       (str (len existing)) ")"))
       (t

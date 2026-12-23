@@ -1,5 +1,5 @@
 ;; Typed Alien-S portable-runtime data migration self-test and instruction-list probe.
-;; Appended to src/xa_compiler_all.aln for isolated testing (not part of shipped compiler).
+;; Appended to build/xa_compiler_all.aln for isolated testing (not part of shipped compiler).
 
 ;; Locate a named runtime routine form in a routine list, signaling an error if absent.
 (def xa-data-s-find-routine (name forms)

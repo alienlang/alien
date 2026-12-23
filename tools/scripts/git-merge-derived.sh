@@ -2,7 +2,7 @@
 # tools/scripts/git-merge-derived.sh -- git merge driver for generated/derived Alien files.
 #
 # Bound ONLY to the generated paths listed in .gitattributes (merge=alien-derived):
-# src/xa_compiler_all.aln, src/xa_air_rt_x64_tmpl*.aln and docs/rendered/*/**. Those files are regenerated from
+# src/xa_air_rt_x64_tmpl*.aln and docs/rendered/*/**. Those files are regenerated from
 # their inputs, so a textual 3-way merge produces conflict markers that are always resolved by regenerating.
 #
 # Two shapes of file are handled differently, so a real edit is never dropped:
@@ -44,7 +44,6 @@ fi
 # partly generated (the x86-64 template shards keep hand-written text around their region, and the reader module
 # src/xa_air_rt_x64_tmpl.aln has no generated region at all) is never resolved by taking one side wholesale.
 case "$path" in
-src/xa_compiler_all.aln) regen="make assemble"; full=1 ;;
 src/xa_air_rt_x64_tmpl*.aln) regen="make templates"; full=0 ;;
 docs/rendered/README.md) regen="make all"; full=0 ;;
 docs/rendered/*/*) regen="make render-src"; full=1 ;;
