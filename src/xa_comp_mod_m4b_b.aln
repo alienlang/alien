@@ -985,7 +985,7 @@
          (target (xa-air-ra-target-x64))
          (ptw-facts (if (null (car l-sp))
                       nil
-                      (cons (xa-be-x64-compute-nogc-fns (car l-sp)) (xa-be-x64-compute-nhr-fns (car l-sp)))))
+                      (cons (xa-be-x64-compute-nogc-fns-o2 (car l-sp) (xa-cmod-o2-strict-p cmodp)) (xa-be-x64-compute-nhr-fns-o2 (car l-sp) (xa-cmod-o2-strict-p cmodp)))))
          (wopts (if pre-jit-p
                   (list pre-jit-p prof nil target kd-ctx ptw-facts)
                   (list pre-jit-p prof 'raw target kd-ctx ptw-facts spec-hrel-p))))

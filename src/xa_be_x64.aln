@@ -1884,7 +1884,9 @@
                        (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw") ext-ind-p))
                   (t (equal opstr "h.mv.call"))))
               (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
-              (rt-gc-p (if (null rt-callee) t (not (xa-be-x64-rt-nogc-p rt-callee))))
+              (rt-gc-p (if (null rt-callee) t
+                         (not (or (xa-be-x64-rt-nogc-p rt-callee)
+                                  (and (equal rt-callee "rt_b_error_str") (not (null nogc-fns)) (xa-be-x64-nogc-has-p nogc-fns '__o2_err_nogc__))))))
               (nogc-call-p
                 (or ext-raw-p
                     (and rt-call-p
@@ -2772,6 +2774,7 @@
             (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "no-tc")
             (xa-air-v-has-attr-p at "isr") (xa-air-v-has-attr-p at "leaf-nojt")
             (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "no-rt")
+            (xa-air-v-has-attr-p at "ptw-wrap")
             (has bi "_bmi2_disp") (has vt "_has_bmi2") (has bi "_bmi2_s41") (has vt "_has_s41")
             (has bi "_a512_disp") (has vt "_has_a512")
             (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks 0)) "loop-header")

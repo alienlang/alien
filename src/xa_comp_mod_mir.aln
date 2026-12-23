@@ -99,8 +99,8 @@
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
 (def- xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
   (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst target
-    (if fast-ra-p nil (xa-be-x64-compute-nogc-fns funcs))
-    (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx funcs target))))
+    (if fast-ra-p nil (xa-be-x64-compute-nogc-fns-o2 funcs (xa-cmod-o2-strict-p cmod)))
+    (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target (xa-cmod-o2-strict-p cmod)))))
 
 ;; Sequentially compile AIR-L functions using the default x86-64 RA target.
 (def xa-air-compile-fns-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst)
@@ -202,7 +202,7 @@
              (id0 (xa-cmod-xcmid cmodp))
              (tgt0 (xa-air-ra-target-x64))
              (facts (if fast-ra-p (cons nil nil)
-                      (cons (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs tgt0))))
+                      (cons (xa-be-x64-compute-nogc-fns-o2 funcs (xa-cmod-o2-strict-p cmodp)) (xa-be-x64-mk-nhr-ctx-o2 funcs tgt0 (xa-cmod-o2-strict-p cmodp)))))
              (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts (xa-cmod-pgo cmodp)))
              (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
              (pos0 (car sst0))
