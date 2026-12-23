@@ -1,7 +1,7 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
 ;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
-;;; classification, UTF-16 byte counting and Wave 3 prop / viewport / receipt policies formerly duplicated in the
-;;; Android Java host. Compiled via
+;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies and the LongTable rehash kernel
+;;; formerly duplicated in the Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -1620,6 +1620,58 @@
       (if (> b lim) (return (bit-or b (shl pend 62)))))
     (return (bit-or b (shl pend 62)))))
 
+;; Home slot of key k in an open-addressing table of mask m (AmProtocol.mixHash64: the low 32 bits of x ^ (x >>> 32)
+;; for x = k * 0x9E3779B97F4A7C15, masked; m < 2^31 so the Java int cast never reaches the masked bits).
+(def am_and_s_tbl_home ((k i64) (m i64)) -> i64
+  (let ((x i64 (* k 0x9e3779b97f4a7c15)))
+    (return (bit-and (bit-xor x (shr x 32)) m))))
+
+;; AmProtocol.LongTable rehash: every live key of old (neither EMPTY Long.MIN_VALUE nor DELETED Long.MIN_VALUE + 1)
+;; is linearly probed into nk (a power-of-2 word count >= 8, every word rewritten) from am_and_s_tbl_home in old slot
+;; order, the exact Java insertion order, so the slot layout and iteration order match the old Java loop. Writes
+;; mp[i] = the new slot of old slot i (-1 when empty / deleted). Returns the live count, or -1 with nk and mp untouched
+;; on bad operands (NULL / negative regions included) or when the live keys cannot leave a free slot (live >= cap).
+;; Direct C callers must pass disjoint old/nk/mp regions (JNI rejects aliases via IsSameObject before pinning).
+;; Tracks the active contiguous occupied run [rlo..rhi] mod cap so consecutive or interleaved homes hitting the same
+;; cluster jump straight to (rhi + 1) & mask in O(1) while preserving exact linear-probing placement; each probe also
+;; stops after cap steps (-1, nk / mp then unspecified) so overlapping direct C callers cannot spin forever.
+(def am_and_s_tbl ((old (slice u8)) (nk (slice u8 mut)) (mp (slice u8 mut))) -> i64
+  (let ((n i64 0) (cap i64 0) (m i64 0) (i i64 0) (live i64 0) (rlo i64 -1) (rhi i64 0)
+        (e i64 -9223372036854775808) (d i64 -9223372036854775807))
+    (if (or (= (call-leaf am_and_s_ok old) 0) (= (call-leaf am_and_s_ok nk) 0) (= (call-leaf am_and_s_ok mp) 0))
+      (return -1))
+    (set! n (shr (len old) 3))
+    (set! cap (shr (len nk) 3))
+    (set! m (- cap 1))
+    (if (or (!= (bit-and (len old) 7) 0) (!= (len nk) (shl cap 3)) (< cap 8) (!= (bit-and cap m) 0)
+            (!= (len mp) (len old))) (return -1))
+    (while (< i n)
+      (let ((k i64 (load-u64 old (shl i 3))))
+        (if (and (!= k e) (!= k d)) (set! live (+ live 1))))
+      (set! i (+ i 1)))
+    (if (>= live cap) (return -1))
+    (set! i 0)
+    (while (< i cap) (put-u64! nk (shl i 3) e) (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i n)
+      (let ((k i64 (load-u64 old (shl i 3))) (s i64 -1) (h i64 0) (st i64 0) (in-run i64 0))
+        (if (and (!= k e) (!= k d))
+          (progn
+            (set! h (call-leaf am_and_s_tbl_home k m))
+            (set! in-run (if (and (>= rlo 0) (<= (bit-and (- h rlo) m) (bit-and (- rhi rlo) m))) 1 0))
+            (set! s (if (!= in-run 0) (bit-and (+ rhi 1) m) h))
+            (while (and (< st cap) (!= (load-u64 nk (shl s 3)) e))
+              (set! s (bit-and (+ s 1) m))
+              (set! st (+ st 1)))
+            (if (>= st cap) (return -1))
+            (put-u64! nk (shl s 3) k)
+            (if (or (!= in-run 0) (and (>= rlo 0) (= h (bit-and (+ rhi 1) m))))
+              (set! rhi s)
+              (progn (set! rlo h) (set! rhi s)))))
+        (put-u64! mp (shl i 3) s))
+      (set! i (+ i 1)))
+    (return live)))
+
 ;; Array-leaf dispatcher behind the single `nativeLeafCall` JNI entry point: a = read-only input region,
 ;; b / c = output arrays, s0..s5 = scalars (op codes and operand roles in AlienJniBridge.LEAF_*).
 (def am_and_s_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (c (slice u8 mut))
@@ -1642,4 +1694,5 @@
   (if (= op 13) (return (if (= s0 0) (call-leaf am_and_s_env_ok a 0) (call-leaf am_and_s_root a b))))
   (if (= op 14) (return (call-leaf am_and_s_dl b s0 s1)))
   (if (= op 15) (return (call-leaf am_and_s_u16 a s0 s1)))
+  (if (= op 16) (return (call-leaf am_and_s_tbl a b c)))
   (return -1))

@@ -97,20 +97,23 @@
       (t (progn (print-err (cat "[FAIL] test_android_leaf_s header drift: " (car missing))) -1)))))
 
 ;; op 8 (AMBP header gate) must copy only the header via GetByteArrayRegion into a stack buffer and dispatch before
-;; any leaf_pin, so it never pins (or lets JNI copy) the whole packet; returns 0 ok, -1 on failure.
+;; any leaf_pin, so it never pins (or lets JNI copy) the whole packet, and aliased arrays must reject before any
+;; leaf_pin; returns 0 ok, -1 on failure.
 (def- check-op8-region ((jc str)) -> i64 (!io !fs-ro)
   (let* ((c (read-file jc))
          (i (string-find c "static jlong leaf_ambp_hdr(" 0))
          (j (if (< i 0) -1 (string-find c "\n}\n" i)))
          (body (if (< j 0) "" (sub c i j)))
          (d (string-find c "if (op == 8) return leaf_ambp_hdr(" 0))
-         (pin (string-find c "if (!leaf_pin(env, a, aoff, alen, ea, &pa))" 0)))
+         (pin (string-find c "if (!leaf_pin(env, a, aoff, alen, ea, &pa))" 0))
+         (al (string-find c "(b && c && (*env)->IsSameObject(env, b, c))" 0)))
     (if (and (null (missing-needles body (list "jbyte hdr[AM_AMBP_HDR_SIZE]" "GetByteArrayRegion"
                                                "SetLongArrayRegion")))
              (not (s/contains body "GetPrimitiveArrayCritical")) (not (s/contains body "leaf_pin"))
-             (> d 0) (> pin d))
+             (> d 0) (> pin d) (> al 0) (> pin al))
       (progn (print "[OK] test_android_leaf_s (op 8 AMBP header: GetByteArrayRegion, 0 GetPrimitiveArrayCritical)") 0)
-      (progn (print-err "[FAIL] test_android_leaf_s: op 8 must copy only the header (GetByteArrayRegion)") -1))))
+      (progn (print-err "[FAIL] test_android_leaf_s: op 8 must copy only the header; aliases reject before leaf_pin")
+             -1))))
 
 ;; nativeLeafAmev must check the mode, the 65,535-byte payload cap and the destination size before its first array
 ;; transfer and move bytes only via Get/SetByteArrayRegion (0 GetPrimitiveArrayCritical); returns 0 ok, -1 failure.
@@ -908,6 +911,94 @@
     "  return 0;\n"
     "}\n"))
 
+;; Unit C part 9: LongTable rehash kernel vs a C port of the pre-port Java rehash loop (home slot, layout, slot map),
+;; fail-closed rejects with untouched outputs, and a 20,000-table fuzz with tombstones, duplicates and full tables.
+(def- unit-c-part9 () -> str
+  (cat
+    "#define TE INT64_MIN\n"
+    "#define TD (INT64_MIN + 1)\n"
+    "static int64_t ref_home(int64_t k, int64_t m) {\n"
+    "  uint64_t x = (uint64_t)k * 0x9E3779B97F4A7C15ull;\n"
+    "  return (int64_t)(int32_t)(uint32_t)(x ^ (x >> 32)) & m;\n"
+    "}\n"
+    "/* The removed AmProtocol Long*Map / LongSet rehash loop: live keys in old slot order, linear probing. */\n"
+    "static int64_t ref_tbl(const int64_t *old, int64_t n, int64_t *nk, int64_t cap, int64_t *mp) {\n"
+    "  int64_t live = 0;\n"
+    "  for (int64_t i = 0; i < cap; ++i) nk[i] = TE;\n"
+    "  for (int64_t i = 0; i < n; ++i) {\n"
+    "    int64_t k = old[i], s;\n"
+    "    if (k == TE || k == TD) { mp[i] = -1; continue; }\n"
+    "    for (s = ref_home(k, cap - 1); nk[s] != TE; s = (s + 1) & (cap - 1)) {}\n"
+    "    nk[s] = k; mp[i] = s; ++live;\n"
+    "  }\n"
+    "  return live;\n"
+    "}\n"
+    "static int same_fill(const void *p, size_t n, int b) {\n"
+    "  for (size_t i = 0; i < n; ++i) if (((const uint8_t *)p)[i] != (uint8_t)b) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int test_tbl(void) {\n"
+    "  static int64_t old[256], nk[512], mp[256], rk[512], rm[256];\n"
+    "  const int64_t hk[6] = {0, 1, -1, INT64_MAX, TD + 1, 0x123456789ALL};\n"
+    "  for (int i = 0; i < 6; ++i)\n"
+    "    CHK(am_and_s_tbl_home(hk[i], 7) == ref_home(hk[i], 7) && am_and_s_tbl_home(hk[i], 1023) == ref_home(hk[i], "
+    "1023), 400);\n"
+    "  for (int i = 0; i < 16; ++i) old[i] = i * 7 + 1;\n"
+    "  memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));\n"
+    "  const uint8_t *o8 = (const uint8_t *)old; uint8_t *k8 = (uint8_t *)nk, *m8 = (uint8_t *)mp;\n"
+    "  CHK(am_and_s_tbl(o8, 128, k8, 96, m8, 128) == -1 && am_and_s_tbl(o8, 128, k8, 32, m8, 128) == -1, 401);\n"
+    "  CHK(am_and_s_tbl(o8, 128, k8, 130, m8, 128) == -1 && am_and_s_tbl(o8, 127, k8, 256, m8, 127) == -1, 401);\n"
+    "  CHK(am_and_s_tbl(o8, 128, k8, 256, m8, 120) == -1 && am_and_s_tbl(o8, 128, k8, 128, m8, 128) == -1, 401);\n"
+    "  CHK(C(16, NULL, 128, k8, 256, m8, 128, 0, 0, 0, 0) == -1 && C(16, o8, 128, NULL, 256, m8, 128, 0, 0, 0, 0) "
+    "== -1, 401);\n"
+    "  CHK(am_and_s_tbl(NULL, 128, k8, 256, m8, 128) == -1 && am_and_s_tbl(o8, 128, NULL, 256, m8, 128) == -1 &&\n"
+    "      am_and_s_tbl(o8, 128, k8, 256, NULL, 128) == -1, 401);\n"
+    "  CHK(am_and_s_tbl(o8, -8, k8, 256, m8, -8) == -1 && am_and_s_tbl(o8, INT64_MIN, k8, 256, m8, INT64_MIN) == -1,\n"
+    "      401);\n"
+    "  CHK(am_and_s_tbl(o8, 128, k8, -8, m8, 128) == -1 && am_and_s_tbl(o8, 128, k8, INT64_MIN, m8, 128) == -1 &&\n"
+    "      am_and_s_tbl(o8, 128, k8, 256, m8, -8) == -1 && am_and_s_tbl(o8, 128, k8, 256, m8, INT64_MIN) == -1, 401);\n"
+    "  CHK(same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 402);\n"
+    "  CHK(am_and_s_tbl(NULL, 0, k8, 64, NULL, 0) == 0 && nk[0] == TE && nk[7] == TE && nk[8] == 0x5A5A5A5A5A5A5A5ALL, "
+    "403);\n"
+    "  CHK(C(16, o8, 128, k8, 512, m8, 128, 0, 0, 0, 0) == 16 && ref_tbl(old, 16, rk, 64, rm) == 16, 404);\n"
+    "  CHK(memcmp(nk, rk, 512) == 0 && memcmp(mp, rm, 128) == 0, 404);\n"
+    "  /* Overlapping operands (no JNI caller can pass them): mp == nk turns slots 0..7 into -1 before the live\n"
+    "   * key at old slot 8 probes, so only the cap-step backstop ends that probe; old == nk must also return. */\n"
+    "  for (int i = 0; i < 16; ++i) rk[i] = i < 8 ? TD : i == 8 ? 42 : TE;\n"
+    "  CHK(am_and_s_tbl((const uint8_t *)rk, 128, (uint8_t *)rk, 64, (uint8_t *)rk, 128) == -1, 408);\n"
+    "  for (int i = 0; i < 8; ++i) rk[i] = i < 4 ? i + 1 : TD;\n"
+    "  int64_t ra = am_and_s_tbl((const uint8_t *)rk, 64, (uint8_t *)rk, 64, m8, 64);\n"
+    "  CHK(ra >= -1 && ra < 8, 408);\n"
+    "  /* A 60-key same-home run interleaved with tombstones and other keys keeps the exact reference layout. */\n"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)\n"
+    "    if (ref_home(k, 127) == ref_home(1, 127)) old[2 * j] = k, old[2 * j + 1] = j % 3 ? (int64_t)nx() : TD, ++j;\n"
+    "  CHK(am_and_s_tbl(o8, 960, k8, 1024, m8, 960) == ref_tbl(old, 120, rk, 128, rm), 409);\n"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 960) == 0, 409);\n"
+    "  /* Interleaved alternating homes (0, 1, 0, 1, ...) stay O(N) via [rlo..rhi] jump with exact layout. */\n"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)\n"
+    "    if (ref_home(k, 127) == (j & 1)) old[j++] = k;\n"
+    "  CHK(am_and_s_tbl(o8, 480, k8, 1024, m8, 480) == ref_tbl(old, 60, rk, 128, rm), 409);\n"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 480) == 0, 409);\n"
+    "  for (int it = 0; it < 20000; ++it) {\n"
+    "    int64_t n = (int64_t)8 << (nx() % 6), cap = (int64_t)8 << (nx() % 7), live = 0;\n"
+    "    int64_t pool = 1 + (int64_t)(nx() % 300);\n"
+    "    for (int64_t i = 0; i < n; ++i) {\n"
+    "      uint64_t z = nx() % 8;\n"
+    "      old[i] = z < 3 ? TE : z == 3 ? TD : z == 4 ? (int64_t)nx() : (int64_t)(nx() % (uint64_t)pool) - pool / 2;\n"
+    "      live += old[i] != TE && old[i] != TD;\n"
+    "    }\n"
+    "    memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));\n"
+    "    int64_t r = am_and_s_tbl(o8, 8 * n, k8, 8 * cap, m8, 8 * n);\n"
+    "    if (live >= cap) {\n"
+    "      CHK(r == -1 && same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 405);\n"
+    "      continue;\n"
+    "    }\n"
+    "    CHK(r == live && ref_tbl(old, n, rk, cap, rm) == live, 406);\n"
+    "    CHK(memcmp(nk, rk, (size_t)(8 * cap)) == 0 && memcmp(mp, rm, (size_t)(8 * n)) == 0, 407);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
 (def- unit-c-part3 () -> str
   (cat
@@ -1052,9 +1143,11 @@
     "  r = fuzz_ins(); if (r) return r;\n"
     "  r = fuzz_dl(); if (r) return r;\n"
     "  r = test_host4(); if (r) return r;\n"
+    "  r = test_tbl(); if (r) return r;\n"
     "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
     "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
-    "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs)\\n\");\n"
+    "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
+    "20,000-table LongTable rehash layout diff)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
@@ -1099,7 +1192,7 @@
              (obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
              (src (sh/path-join wd "am_android_leaf_unit.c"))
              (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part4) (unit-c-part5) (unit-c-part6)
-                                    (unit-c-part7) (unit-c-part8) (unit-c-part3))))
+                                    (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part3))))
              (bin (sh/path-join wd "unit_o2"))
              (r0 (check-shared cc re wd obj inc))
              (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
@@ -1442,6 +1535,159 @@
     "    }\n"
     "  }\n"))
 
+;; Java source of the fresh-JVM probe, part 6: LongTable rehash leaf (op 16) layout parity with the pre-port Java
+;; loop, fail-closed rejects, and LongSet / LongLongMap / LongObjMap slot-layout parity with the pre-port tables.
+(def- jvm-probe-6 () -> str
+  (cat
+    "  private static final long E = Long.MIN_VALUE, D = Long.MIN_VALUE + 1L;\n"
+    "  private static int home(long k, int m) {\n"
+    "    long x = k * 0x9E3779B97F4A7C15L;\n"
+    "    return (int) (x ^ (x >>> 32)) & m;\n"
+    "  }\n"
+    "  /* The pre-port Java rehash loop (old slot order, linear probing) as the layout oracle. */\n"
+    "  private static long[] refRehash(long[] ks, int cap) {\n"
+    "    long[] nk = new long[cap];\n"
+    "    java.util.Arrays.fill(nk, E);\n"
+    "    for (long k : ks) {\n"
+    "      if (k == E || k == D) continue;\n"
+    "      int s = home(k, cap - 1);\n"
+    "      while (nk[s] != E) s = (s + 1) & (cap - 1);\n"
+    "      nk[s] = k;\n"
+    "    }\n"
+    "    return nk;\n"
+    "  }\n"
+    "  /* The pre-port pure-Java LongSet (sizing, probe, insert, tombstone remove, clear, rehash). */\n"
+    "  private static final class RefSet {\n"
+    "    long[] ks;\n"
+    "    int used, size;\n"
+    "    RefSet(int expected) {\n"
+    "      int cap = 8, need = Math.max(8, (expected * 5) / 3 + 2);\n"
+    "      while (cap < need) cap <<= 1;\n"
+    "      ks = new long[cap];\n"
+    "      java.util.Arrays.fill(ks, E);\n"
+    "    }\n"
+    "    boolean add(long k) {\n"
+    "      if ((used + 1) * 5 >= ks.length * 3) {\n"
+    "        ks = refRehash(ks, (size * 2 >= ks.length) ? ks.length << 1 : ks.length);\n"
+    "        used = size;\n"
+    "      }\n"
+    "      int m = ks.length - 1, fd = -1;\n"
+    "      for (int i = home(k, m);; i = (i + 1) & m) {\n"
+    "        if (ks[i] == k) return false;\n"
+    "        if (ks[i] == E) { if (fd < 0) used++; ks[(fd >= 0) ? fd : i] = k; size++; return true; }\n"
+    "        if (ks[i] == D && fd < 0) fd = i;\n"
+    "      }\n"
+    "    }\n"
+    "    boolean remove(long k) {\n"
+    "      int m = ks.length - 1;\n"
+    "      for (int i = home(k, m);; i = (i + 1) & m) {\n"
+    "        if (ks[i] == k) { ks[i] = D; size--; return true; }\n"
+    "        if (ks[i] == E) return false;\n"
+    "      }\n"
+    "    }\n"
+    "    void clear() { if (used > 0) { java.util.Arrays.fill(ks, E); size = 0; used = 0; } }\n"
+    "  }\n"
+    "  private static void checkTables() throws Exception {\n"
+    "    java.util.Random rnd = new java.util.Random(23);\n"
+    "    for (int it = 0; it < 2000; it++) {\n"
+    "      int n = 8 << rnd.nextInt(6), cap = 8 << rnd.nextInt(7), live = 0;\n"
+    "      long[] old = new long[n], nk = new long[cap], map = new long[n];\n"
+    "      boolean[] seen = new boolean[cap];\n"
+    "      for (int i = 0; i < n; i++) {\n"
+    "        int z = rnd.nextInt(8);\n"
+    "        old[i] = (z < 3) ? E : (z == 3) ? D : (z == 4) ? rnd.nextLong() : rnd.nextInt(64) - 32;\n"
+    "        if (old[i] != E && old[i] != D) live++;\n"
+    "      }\n"
+    "      long r = call(AlienJniBridge.LEAF_TBL, old, 0, n, nk, map, 0);\n"
+    "      if (live >= cap) {\n"
+    "        chk(r == -1L && java.util.Arrays.equals(nk, new long[cap]), \"full table rejected untouched\");\n"
+    "        continue;\n"
+    "      }\n"
+    "      chk(r == live && java.util.Arrays.equals(nk, refRehash(old, cap)), \"rehash layout parity\");\n"
+    "      for (int i = 0; i < n; i++) {\n"
+    "        boolean dead = old[i] == E || old[i] == D;\n"
+    "        chk(dead ? map[i] == -1L : (!seen[(int) map[i]] && nk[(int) map[i]] == old[i]), \"slot map\");\n"
+    "        if (!dead) seen[(int) map[i]] = true;\n"
+    "      }\n"
+    "    }\n"
+    "    long[] k16 = new long[16];\n"
+    "    java.util.Arrays.fill(k16, E);\n"
+    "    k16[3] = 7L;\n"
+    "    chk(call(AlienJniBridge.LEAF_TBL, k16, 0, 16, new long[12], new long[16], 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, new long[4], new long[16], 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, new long[16], new long[15], 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, new long[16], null, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, new byte[128], new long[16], 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, new byte[128], 0, 128, new long[16], new long[16], 0) == -1L,\n"
+    "        \"rehash rejects\");\n"
+    "    long[] a16 = k16.clone(), b16 = new long[16], c16 = new long[16];\n"
+    "    java.util.Arrays.fill(b16, 5L);\n"
+    "    java.util.Arrays.fill(c16, 6L);\n"
+    "    chk(call(AlienJniBridge.LEAF_TBL, k16, 0, 16, k16, c16, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, b16, k16, 0) == -1L\n"
+    "        && call(AlienJniBridge.LEAF_TBL, k16, 0, 16, b16, b16, 0) == -1L\n"
+    "        && java.util.Arrays.equals(k16, a16)\n"
+    "        && java.util.Arrays.equals(b16, new long[] {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5})\n"
+    "        && java.util.Arrays.equals(c16, new long[] {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6}),\n"
+    "        \"aliased arrays rejected before any pin, keys / map untouched\");\n"
+    "    chk(call(AlienJniBridge.LEAF_TBL, k16, 0, 16, b16, c16, 0) == 1L && b16[(int) c16[3]] == 7L, \"distinct ok\");\n"
+    "    for (int round = 0; round < 30; round++) {\n"
+    "      int exp = rnd.nextInt(12), span = 8 << rnd.nextInt(8);\n"
+    "      RefSet ref = new RefSet(exp);\n"
+    "      AmProtocol.LongSet s = new AmProtocol.LongSet(exp);\n"
+    "      AmProtocol.LongLongMap ll = new AmProtocol.LongLongMap(exp);\n"
+    "      AmProtocol.LongObjMap<Long> lo = new AmProtocol.LongObjMap<Long>(exp);\n"
+    "      java.util.HashMap<Long, Long> vals = new java.util.HashMap<Long, Long>();\n"
+    "      for (int op = 0; op < 3000; op++) {\n"
+    "        long k = (rnd.nextInt(8) == 0) ? (rnd.nextLong() | 2L) : rnd.nextInt(span) - span / 2;\n"
+    "        long v = rnd.nextLong();\n"
+    "        int z = rnd.nextInt(10);\n"
+    "        if (z < 6) {\n"
+    "          boolean fresh = ref.add(k);\n"
+    "          Long prev = vals.put(k, v);\n"
+    "          chk(s.add(k) == fresh && java.util.Objects.equals(lo.put(k, v), prev), \"insert parity\");\n"
+    "          ll.put(k, v);\n"
+    "        } else if (z < 9) {\n"
+    "          boolean had = ref.remove(k);\n"
+    "          Long prev = vals.remove(k);\n"
+    "          chk(s.remove(k) == had && ll.remove(k) == had && java.util.Objects.equals(lo.remove(k), prev),\n"
+    "              \"remove parity\");\n"
+    "        } else if (rnd.nextInt(40) == 0) {\n"
+    "          ref.clear(); vals.clear(); s.clear(); ll.clear(); lo.clear();\n"
+    "        }\n"
+    "        chk(java.util.Arrays.equals(s.keys, ref.ks) && java.util.Arrays.equals(ll.keys, ref.ks)\n"
+    "            && java.util.Arrays.equals(lo.keys, ref.ks) && s.size() == ref.size && lo.size() == vals.size()\n"
+    "            && s.used == ref.used, \"pre-port slot layout\");\n"
+    "      }\n"
+    "      for (int i = 0; i < lo.capacity(); i++) {\n"
+    "        chk(!lo.isSlotOccupied(i) || (vals.get(lo.keyAt(i)).equals(lo.valueAt(i))\n"
+    "            && ll.valueAt(i) == vals.get(lo.keyAt(i))), \"values follow their keys\");\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  /* Fresh JVM, empty java.library.path, no leaf call: LongSet(0) / LongLongMap(0) / LongObjMap(0) grow and purge\n"
+    "   * tombstones through the Java twin with the pre-port layout and never bind a DSO. */\n"
+    "  private static void checkNoDso() {\n"
+    "    RefSet ref = new RefSet(0);\n"
+    "    AmProtocol.LongSet s = new AmProtocol.LongSet(0);\n"
+    "    AmProtocol.LongLongMap ll = new AmProtocol.LongLongMap(0);\n"
+    "    AmProtocol.LongObjMap<Long> lo = new AmProtocol.LongObjMap<Long>(0);\n"
+    "    for (long i = 0; i < 4000; i++) {\n"
+    "      long k = (i % 5 == 0) ? (i << 40) : i * 31, g = (i * 7) % (i + 1) * 31;\n"
+    "      chk(s.add(k) == ref.add(k), \"no-DSO add\");\n"
+    "      ll.put(k, ~k);\n"
+    "      lo.put(k, k);\n"
+    "      boolean had = i % 3 == 0 && ref.remove(g);\n"
+    "      chk(i % 3 != 0 || (s.remove(g) == had && ll.remove(g) == had && (lo.remove(g) != null) == had), \"remove\");\n"
+    "      chk(java.util.Arrays.equals(s.keys, ref.ks) && java.util.Arrays.equals(ll.keys, ref.ks)\n"
+    "          && java.util.Arrays.equals(lo.keys, ref.ks) && s.size() == ref.size, \"no-DSO pre-port layout\");\n"
+    "    }\n"
+    "    for (int i = 0; i < lo.capacity(); i++) {\n"
+    "      chk(!lo.isSlotOccupied(i) || (lo.valueAt(i) == lo.keyAt(i) && ll.valueAt(i) == ~lo.keyAt(i)), \"no-DSO vals\");\n"
+    "    }\n"
+    "    chk(s.capacity() >= 4096 && s.size() > 2000 && !AlienJniBridge.isLoaded(), \"grew with no DSO bound\");\n"
+    "  }\n"))
+
 ;; Java source of the fresh-JVM probe, part 2: mismatched array classes and AMBP pre-allocation rejects.
 (def- jvm-probe-2 () -> str
   (cat
@@ -1465,7 +1711,7 @@
     "    chk(call(AlienJniBridge.LEAF_AMBP, new byte[20], 0, 20, new byte[4096], null, 0) == -1L, \"byte[] tape\");\n"
     "    chk(call(AlienJniBridge.LEAF_AMMQ, new byte[24], 0, 24, new byte[64], new int[16], 0) == -1L, \"int[] "
     "recs\");\n"
-    "    chk(call(16, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
+    "    chk(call(17, abc, 0, 3, null, null, 0) == -1L && call(-1, abc, 0, 3, null, null, 0) == -1L, \"op range\");\n"
     "    char[] u16 = {'a', '\\u00e9', '\\uD83D', '\\uDC7D'};\n"
     "    chk(call(AlienJniBridge.LEAF_U16, u16, 0, 4, null, null, 99) == 7L\n"
     "        && call(AlienJniBridge.LEAF_U16, u16, 1, 2, null, null, 99) == (2L | 1L << 62), \"char[] utf16 count\");\n"
@@ -1503,6 +1749,11 @@
     "  }\n"
     "  public static void main(String[] args) throws Exception {\n"
     "    int k0 = Integer.parseInt(args[0]);\n"
+    "    if (k0 < 0) {\n"
+    "      checkNoDso();\n"
+    "      System.out.println(\"[OK] LeafJvmProbe \" + k0);\n"
+    "      return;\n"
+    "    }\n"
     "    chk(first(k0), \"first call \" + k0);\n"
     "    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);\n"
     "    ThreadMXBean t = (ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();\n"
@@ -1520,6 +1771,7 @@
     "    checkStreams(t);\n"
     "    checkAmev();\n"
     "    checkUtf16(t);\n"
+    "    checkTables();\n"
     "    for (int w = 0; w < 2; w++) {\n"
     "      chk(rejectsSmall(r, over, t) || w == 0, \"> 4 MiB AMBP rejected before tape allocation\");\n"
     "      chk(rejectsSmall(r, bad, t) || w == 0, \"bad-magic AMBP rejected before tape allocation\");\n"
@@ -1596,7 +1848,8 @@
              (pdir (sh/path-join wd "probe/com/alien/touch"))
              (_ (sh/mkdir-p pdir))
              (_ (write-file (sh/path-join pdir "LeafJvmProbe.java")
-                            (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-2))))
+                            (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6)
+                                 (jvm-probe-2))))
              (srcs (prefix-paths jdir
                         (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                               "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -1610,15 +1863,18 @@
              (plain (sh/path-join wd "jvm-plain"))
              (b1 (if (= (at jc-r 0) 0) (build-leaf-so cc jh root jc obj plain (list "-O2")) jc-r))
              (p1 (if (= (at b1 0) 0) (run-probes java cls plain nil 0 "plain") -1))
-             (p2 (if (= p1 0) (run-aar-probe java cls wd plain) -1)))
+             (p2 (if (= p1 0) (run-aar-probe java cls wd plain) -1))
+             (nd (sh/path-join wd "jvm-nodso"))
+             (_ (sh/mkdir-p nd))
+             (p3 (if (= p2 0) (run-probe java cls nd nil -1 "no-DSO pure-Java") -1)))
       (cond
         ((not (= (at b1 0) 0)) (progn (print-err (cat "[FAIL] JVM probe build:\n" (at b1 1) (at b1 2))) -1))
-        ((< p2 0) -1)
+        ((< p3 0) -1)
         (t (progn
              (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
                          " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
                          " rejects, body/path caps, streamed mode-3 paths, broken-trace and AMEV bounds, UTF-8 bound"
-                         " parity)"))
+                         " parity, LongTable rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable growth)"))
              (run-jvm-san root wd jc obj cc jh java cls))))))))
 
 ;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.

@@ -41,6 +41,7 @@ public final class AlienJniBridge {
      * load path), else load libalien_touch_jni (SDK / tests), falling back to the exported AAR's libalientouch.
      * A failed load throws, never poisons a class. */
     static void ensureLoaded() { if (!loaded) bindLeaves(); }
+    static boolean isLoaded() { return loaded; }
 
     private static synchronized void bindLeaves() {
         if (loaded) return;
@@ -232,7 +233,7 @@ public final class AlienJniBridge {
     static final int LEAF_UTF8 = 0, LEAF_AMEF = 1, LEAF_AMBP = 2, LEAF_GESTURE = 3, LEAF_AMMQ = 4;
     static final int LEAF_SVC_JSON = 5, LEAF_URL = 6, LEAF_URI = 7, LEAF_AMBP_HDR = 8, LEAF_IMG = 9;
     static final int LEAF_DRAW_RECT = 10, LEAF_NAV = 11, LEAF_INSETS = 12, LEAF_ENV = 13, LEAF_DEEP_LINK = 14;
-    static final int LEAF_U16 = 15;
+    static final int LEAF_U16 = 15, LEAF_TBL = 16;
 
     private static native long nativeLeafScalar(int op, long a, long b, long c, long d, long e, long f, long g);
     private static native long nativeLeafCall(int op, Object a, int aOff, int aLen, Object b, Object c,

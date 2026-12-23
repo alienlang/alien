@@ -659,6 +659,7 @@ public final class AmProtocol {
     private static final long MAP_EMPTY_KEY   = Long.MIN_VALUE;
     private static final long MAP_DELETED_KEY = Long.MIN_VALUE + 1L;
 
+    /* Probe home slot; am_and_s_tbl_home mirrors it bit for bit so leaf rehashes keep every key findable. */
     private static int mixHash64(long k) {
         long x = k * 0x9E3779B97F4A7C15L;
         return (int) (x ^ (x >>> 32));
@@ -671,7 +672,8 @@ public final class AmProtocol {
     }
 
     /* Public superclass so cross-package reflection and method refs work on LongObjMap/LongLongMap/LongSet;
-     * package-private constructor prevents external subclassing. */
+     * package-private constructor prevents external subclassing. Probes stay in Java (O(1), no JNI hop); the O(n)
+     * rehash runs in am_and_s_tbl and subclasses only move their value arrays. */
     public abstract static class LongTable {
         long[] keys;
         int mask, size, used;
@@ -722,14 +724,44 @@ public final class AmProtocol {
             }
         }
 
-        final int rehashProbe(long[] newKeys, int newMask, long k) {
-            int idx = mixHash64(k) & newMask;
-            while (newKeys[idx] != MAP_EMPTY_KEY) idx = (idx + 1) & newMask;
-            newKeys[idx] = k;
-            return idx;
+        /* Tombstone key's slot; returns it, or -1 when absent. */
+        final int removeSlot(long key) {
+            int s = findSlot(key);
+            if (s >= 0) { keys[s] = MAP_DELETED_KEY; size--; }
+            return s;
         }
 
-        abstract void rehash(int newCap);
+        public void clear() {
+            if (used > 0) { java.util.Arrays.fill(keys, MAP_EMPTY_KEY); size = 0; used = 0; }
+        }
+
+        /* am_and_s_tbl reinserts the live keys in old slot order (the old Java loop's exact layout) and maps old slot
+         * i to its new slot (-1 = empty / deleted); a rejected call leaves the table untouched. Unbound: rehashJava. */
+        final void rehash(int newCap) {
+            long[] nk = new long[newCap], map = new long[keys.length];
+            long n = !AlienJniBridge.isLoaded() ? rehashJava(nk, map)
+                : AlienJniBridge.leafCall(AlienJniBridge.LEAF_TBL, keys, keys.length, nk, map, 0L, 0L, 0L, 0L);
+            if (n < 0L) throw new IllegalStateException("LongTable rehash rejected (capacity " + newCap + ")");
+            moveVals(map, newCap);
+            keys = nk; mask = newCap - 1; size = (int) n; used = (int) n;
+        }
+
+        /* Same-layout Java twin of am_and_s_tbl (a same-home run resumes after the previous key's slot). */
+        private int rehashJava(long[] nk, long[] map) {
+            java.util.Arrays.fill(nk, MAP_EMPTY_KEY);
+            int m = nk.length - 1, n = 0, lh = -1, ls = 0;
+            for (int i = 0; i < map.length; i++) {
+                long k = keys[i];
+                int h = mixHash64(k) & m, s = (h == lh) ? ((ls + 1) & m) : h;
+                map[i] = -1L;
+                if (k == MAP_EMPTY_KEY || k == MAP_DELETED_KEY) continue;
+                while (nk[s] != MAP_EMPTY_KEY) s = (s + 1) & m;
+                nk[s] = k; map[i] = s; n++; lh = h; ls = s;
+            }
+            return n;
+        }
+
+        abstract void moveVals(long[] map, int newCap);
     }
 
     /** Open-addressing primitive long -> V hash map (O(1) lookups, zero Long boxing). */
@@ -758,36 +790,22 @@ public final class AmProtocol {
 
         @SuppressWarnings("unchecked")
         public V remove(long key) {
-            int s = findSlot(key);
+            int s = removeSlot(key);
             if (s < 0) return null;
             V old = (V) vals[s];
-            keys[s] = MAP_DELETED_KEY;
             vals[s] = null;
-            size--;
             return old;
         }
 
-        public void clear() {
-            if (used > 0) {
-                java.util.Arrays.fill(keys, MAP_EMPTY_KEY);
-                java.util.Arrays.fill(vals, null);
-                size = 0; used = 0;
-            }
+        @Override public void clear() {
+            if (used > 0) java.util.Arrays.fill(vals, null);
+            super.clear();
         }
 
-        @Override void rehash(int newCap) {
-            long[] oldKeys = keys, newKeys = new long[newCap];
-            Object[] oldVals = vals, newVals = new Object[newCap];
-            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
-            int newMask = newCap - 1, count = 0;
-            for (int i = 0; i < oldKeys.length; i++) {
-                long k = oldKeys[i];
-                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
-                    newVals[rehashProbe(newKeys, newMask, k)] = oldVals[i];
-                    count++;
-                }
-            }
-            keys = newKeys; vals = newVals; mask = newMask; size = count; used = count;
+        @Override void moveVals(long[] map, int newCap) {
+            Object[] nv = new Object[newCap];
+            for (int i = 0; i < map.length; i++) if (map[i] >= 0L) nv[(int) map[i]] = vals[i];
+            vals = nv;
         }
     }
 
@@ -801,36 +819,17 @@ public final class AmProtocol {
         public long valueAt(int slot)                            { return vals[slot]; }
         public boolean containsKey(long key)                     { return findSlot(key) >= 0; }
         public long getOrDefault(long key, long defaultValue)    { int s = findSlot(key); return (s >= 0) ? vals[s] : defaultValue; }
+        public boolean remove(long key)                          { return removeSlot(key) >= 0; }
 
         public void put(long key, long val) {
             int s = findOrInsertSlot(key);
             vals[(s >= 0) ? s : ~s] = val;
         }
 
-        public boolean remove(long key) {
-            int s = findSlot(key);
-            if (s < 0) return false;
-            keys[s] = MAP_DELETED_KEY;
-            size--;
-            return true;
-        }
-
-        public void clear() {
-            if (used > 0) { java.util.Arrays.fill(keys, MAP_EMPTY_KEY); size = 0; used = 0; }
-        }
-
-        @Override void rehash(int newCap) {
-            long[] oldKeys = keys, oldVals = vals, newKeys = new long[newCap], newVals = new long[newCap];
-            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
-            int newMask = newCap - 1, count = 0;
-            for (int i = 0; i < oldKeys.length; i++) {
-                long k = oldKeys[i];
-                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
-                    newVals[rehashProbe(newKeys, newMask, k)] = oldVals[i];
-                    count++;
-                }
-            }
-            keys = newKeys; vals = newVals; mask = newMask; size = count; used = count;
+        @Override void moveVals(long[] map, int newCap) {
+            long[] nv = new long[newCap];
+            for (int i = 0; i < map.length; i++) if (map[i] >= 0L) nv[(int) map[i]] = vals[i];
+            vals = nv;
         }
     }
 
@@ -841,31 +840,8 @@ public final class AmProtocol {
 
         public boolean contains(long key) { return findSlot(key) >= 0; }
         public boolean add(long key)      { return findOrInsertSlot(key) < 0; }
+        public boolean remove(long key)   { return removeSlot(key) >= 0; }
 
-        public boolean remove(long key) {
-            int s = findSlot(key);
-            if (s < 0) return false;
-            keys[s] = MAP_DELETED_KEY;
-            size--;
-            return true;
-        }
-
-        public void clear() {
-            if (used > 0) { java.util.Arrays.fill(keys, MAP_EMPTY_KEY); size = 0; used = 0; }
-        }
-
-        @Override void rehash(int newCap) {
-            long[] oldKeys = keys, newKeys = new long[newCap];
-            java.util.Arrays.fill(newKeys, MAP_EMPTY_KEY);
-            int newMask = newCap - 1, count = 0;
-            for (int i = 0; i < oldKeys.length; i++) {
-                long k = oldKeys[i];
-                if (k != MAP_EMPTY_KEY && k != MAP_DELETED_KEY) {
-                    rehashProbe(newKeys, newMask, k);
-                    count++;
-                }
-            }
-            keys = newKeys; mask = newMask; size = count; used = count;
-        }
+        @Override void moveVals(long[] map, int newCap) {}
     }
 }
