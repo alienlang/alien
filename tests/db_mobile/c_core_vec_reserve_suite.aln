@@ -1,0 +1,116 @@
+;;; Independent host vector admission and export oracle. A row's SID is its one-based position;
+;;; the byte count is deliberately unrelated to membership, including zero on the last row.
+
+(extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c heap "adm_s_vec_heap_need" ((p c-ptr) (n i64) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64)
+(extern-c step "adm_s_vec_export_next" ((attempt i64) (cls i64) (need i64) (held i64) (extra c-ptr)) -> i64)
+
+;; Heap edge scripts: allocated bytes, count, capacity, SID, mmap, expected growth. A final zero passes NULL.
+(def- heap-edges () -> (list (vec int))
+  (list (vec 0 0 0 1 0 1 0)
+        (vec 128 7 8 77 0 0)
+        (vec 128 8 8 1 1 9)
+        (vec 7168 447 447 9 0 448)
+        (vec 7184 448 448 449 0 -11)
+        (vec 7168 448 448 449 1 0)
+        (vec 7168 448 448 448 0 0)
+        (vec 7168 448 448 1 0 0)
+        (vec 7184 448 448 0 0 -11)
+        (vec 7167 448 448 1 0 -11)
+        (vec 7168 448 448 1 1 -11 0)
+        (vec 128 -1 8 1 0 -11)
+        (vec 128 9 8 1 0 -11)
+        (vec 7184 0 449 1 0 -11)
+        (vec 128 1 8 1 2 -11)
+        (vec 128 1 8 1 -1 -11)
+        (vec -1 0 0 1 0 -11)
+        (vec 7168 0 9223372036854775807 1 0 -11)))
+
+;; Compare the complete result including whether the retry wrote an incremental reservation.
+(def- export-ok ((p int) (attempt int) (cls int) (need int) (held int) (want int) (delta int)) -> bool !ffi
+  (if (not (= p 0)) (ffi-write-i64 p 0 -99) nil)
+  (and (= (step attempt cls need held p) want) (or (= p 0) (= (ffi-read-i64 p 0) delta))))
+
+;; Export scripts: attempt, classification, need, held, return, extra (-99 means untouched).
+(def- export-edges () -> (list (vec int))
+  (list (vec 0 1 100 84 100 16)
+        (vec 0 1 80 84 80 0)
+        (vec 1 1 100 84 -16 -99)
+        (vec 1 1 0 84 -16 -99)
+        (vec 0 1 0 84 -11 -99)
+        (vec 0 1 1 1 1 0)
+        (vec 0 1 67108864 1 67108864 67108863)
+        (vec 0 1 67108865 1 -11 -99)
+        (vec 0 0 0 67108864 0 -99)
+        (vec 1 -3 0 84 -3 -99)
+        (vec 0 2 100 84 -1 -99)
+        (vec 2 0 0 84 -1 -99)
+        (vec -1 0 0 84 -1 -99)
+        (vec 0 0 0 0 -1 -99)
+        (vec 0 0 0 67108865 -1 -99)
+        (vec 0 0 0 84 -1 -99 0)
+        (vec 0 1 -9223372036854775808 1 -11 -99)
+        (vec 0 1 9223372036854775807 1 -11 -99)))
+
+;; Stop at the first mismatch so mutants have to fail their specific edge, not just exit nonzero.
+(def- checks ((p int) (xs (list (vec int))) (i i64) (is-heap bool)) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (base (if (fx= (len x) 7) 0 p))
+           (ok (if is-heap
+                 (= (heap base (at x 0) (at x 1) (at x 2) (at x 3) (at x 4)) (at x 5))
+                 (export-ok base (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) (at x 5)))))
+      (if ok
+        (checks p (cdr xs) (fx+ i 1) is-heap)
+        (progn (print (cat "[FAIL] core_s vector " (if is-heap "heap" "export") " edge " (str i))) nil)))))
+
+;; Cover every legal count/capacity pair in both modes, plus every SID position when full.
+(def- heap-sweep ((p int) (cap i64) (cnt i64) (sid i64)) -> bool !ffi
+  (cond
+    ((fx> cap 448) t)
+    ((fx> cnt cap) (heap-sweep p (fx+ cap 1) 0 449))
+    (t (let* ((bytes (fx* cap 16)) (full (fx= cnt 448))
+              (grow (if (and (not full) (fx= cap cnt)) (fx+ cnt 1) 0))
+              (reject (and full (not (and (fx>= sid 1) (fx<= sid 448))))))
+         (cond
+           ((not (= (heap p bytes cnt cap sid 0) (if reject -11 grow))) nil)
+           ((not (= (heap p bytes cnt cap sid 1) grow)) nil)
+           ((and full (fx> sid 0)) (heap-sweep p cap cnt (fx- sid 1)))
+           (t (heap-sweep p cap (fx+ cnt 1) 449)))))))
+
+;; Both attempts, all AdmStatus values and short-buffer, with 8 x 8 size boundaries.
+(def- export-sweep ((p int) (sizes (vec int)) (i i64)) -> bool !ffi
+  (if (fx= i 2944)
+    t
+    (let* ((a (fxmod i 2)) (cls (fx- 1 (fxmod (fx/ i 2) 23)))
+           (need (at sizes (fxmod (fx/ i 46) 8))) (held (at sizes (fx/ i 368)))
+           (want (cond ((or (< held 1) (> held 67108864)) -1)
+                       ((not (fx= cls 1)) cls)
+                       ((fx= a 1) -16)
+                       ((and (> need 0) (<= need 67108864)) need)
+                       (t -11)))
+           (delta (cond ((<= want 0) -99) ((<= want held) 0) (t (- want held)))))
+      (if (export-ok p a cls need held want delta) (export-sweep p sizes (fx+ i 1)) nil))))
+
+;; Use distinct SID and byte lanes so a wrong stride, field or final-row boundary is observable.
+(def- seed ((rows int) (i i64)) -> int !ffi
+  (if (fx= i 448)
+    rows
+    (progn
+      (ffi-write-i64 rows (fx* i 16) (fx+ i 1))
+      (ffi-write-i64 rows (fx+ (fx* i 16) 8) (fx- 447 i))
+      (seed rows (fx+ i 1)))))
+
+;; Run both matrices against the same freestanding object linked by the engine.
+(def main () -> i64 (!io !ffi)
+  (let ((p (alloc 449 16)) (hs (heap-edges)) (es (export-edges)))
+    (if (= p 0)
+      1
+      (let ((ok (and (checks (seed p 0) hs 1 t) (heap-sweep p 0 0 449)
+                     (checks p es 1 nil) (export-sweep p (vec -1 0 1 84 4194304 67108863 67108864 67108865) 0))))
+        (release p)
+        (if ok
+          (progn (print (cat "[PASS] adm_core_s vector differential (202948 heap, 2944 export, "
+                             (str (fx+ (len hs) (len es))) " edges)")) 0)
+          1)))))

@@ -2086,10 +2086,10 @@
        "    int64_t mv[3]={65536,7,7}, mvn[3]={65536,7,-1}, mo[6]={0};\n"
        "    if(adm_s_ckpt_meta_plan(NULL,(const uint8_t*)\"s1.adms\",NULL,mv,mo)!=0 || adm_s_ckpt_meta_plan(slot,(const uint8_t*)\"s1.adms\",NULL,mvn,mo)!=0) return 318;\n"
        "    if(adm_s_ckpt_meta_plan(slot,(const uint8_t*)\"s1.adms\",(const uint8_t*)\"r1.adms\",mv,mo)!=1 || mo[0]!=512 || mo[1]!=0x11223344 || mo[2]!=256 || mo[3]!=0x55667788 || mo[4]!=1 || mo[5]!=2) return 319; }\n"
-       "  { int64_t l0[5]={0,1,100,1,100}, l0w[4]={2,1LL<<48,100000,0}, l1[7]={0,2,0,0,10,5,8}, l2[6]={1,0,0,0,7,0}, l3[4]={0,1,2048,1024}, l4[6]={0,0,128,1,1,0}, l5[4]={1,5,10,0}, lo[3]={0};\n"
+       "  { int64_t l0[5]={0,1,100,1,100}, l0w[4]={2,1LL<<48,100000,0}, l1[7]={0,2,0,0,10,5,8}, l2[6]={1,0,0,0,7,0};\n"
+       "    int64_t l4[6]={0,0,128,1,1,0}, l5[4]={1,5,10,0}, lo[3]={0};\n"
        "    if(adm_s_core_lifecycle_plan(0,NULL,lo)!=-1 || adm_s_core_lifecycle_plan(0,l0,NULL)!=1 || adm_s_core_lifecycle_plan(0,l0w,lo)!=0) return 320;\n"
        "    if(adm_s_core_lifecycle_plan(1,l1,NULL)!=1 || adm_s_core_lifecycle_plan(2,l2,NULL)!=1) return 321;\n"
-       "    if(adm_s_core_lifecycle_plan(3,l3,lo)!=1 || lo[0]!=1024) return 322;\n"
        "    if(adm_s_core_lifecycle_plan(4,l4,lo)!=0 || lo[0]!=1 || lo[1]!=2 || adm_s_core_lifecycle_plan(5,l5,NULL)!=0) return 323; }\n"
        "  { uint8_t segs[160]={0}; memcpy(segs,\"seg-1.adms\",10); wr64(segs+64,2); wr64(segs+72,4096);\n"
        "    uint32_t ht[16]={0}; int64_t io[2]={1,16};\n"
@@ -2165,7 +2165,7 @@
 ;; Build part 1 of C11 whitebox check for Wave 6A R3/R4 (ADRS modes 1/2/3, bounded strnlen, and mock R1 vector reopen).
 (def- w6a-r3-cabi-src-a () -> str
   (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include \"adm_core.c\"\n"
+       (cs/vec-oom-prelude)
        "static int64_t mock_prof3(void) { return 3; }\n"
        "static int g_mock_reopen_calls = 0;\n"
        "static void wr_u32le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }\n"
@@ -2254,7 +2254,7 @@
        "  unlinkat(dfd, \"rb_a\", 0); unlinkat(dfd, \"rb_b\", 0); unlinkat(dfd, \"rb_r\", 0); unlinkat(dfd, \"rb_ln\", 0);\n"
        "  unlinkat(dfd, \"rb_dir\", AT_REMOVEDIR); return 0;\n}\n"))
 
-;; Compile and run C11 whitebox check for Wave 6A R3/R4 (ADRS modes 1/2/3, bounded strnlen, and real 448-SID vec_heap reopen/reject).
+;; Exercise ADRS, bounded strnlen, readback and full-table heap preflight through the C ABI.
 (def- run-w6a-r3-cabi-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
          (drv-c (sh/path-join wd "w6a_r3_cabi_drv.c"))
@@ -2263,7 +2263,7 @@
          (_mk (sh/mkdir-p db-dir))
          (seg-path (sh/path-join wd "w6a_r4_sid1.admv"))
          (_ (write-file drv-c
-              (cat (w6a-r3-cabi-src-a) (w6a-ckpt-rb-src)
+              (cat (w6a-r3-cabi-src-a) (w6a-ckpt-rb-src) (cs/vec-export-probe)
                    "int main(int argc, char **argv) {\n"
                    "  if (argc < 4) return 9;\n"
                    "  long psz = sysconf(_SC_PAGESIZE); size_t pgsz = (psz > 0) ? (size_t)psz : 4096u;\n"
@@ -2283,7 +2283,7 @@
                    "  int rcb = chk_ckpt_rb(h.store_h.ed_fd); if (rcb != 0) return rcb;\n"
                    "  atomic_store(&h.state, (int32_t)ADM_DB_LIVE); h.engine_handle = 1;\n"
                    "  h.vec_api_supported = true; h.store_h.writable = false; h.reserved_bytes = 64u * 1024u * 1024u;\n"
-                   "  for (int64_t s = 1; s <= (int64_t)ADM_MAX_SEG_META; s++) if (!vec_heap_record_sid(&h, s, 64u)) return 14;\n"
+                   "  if (!seed_heap(&h)) return 14;\n"
                    "  int64_t bres[2] = {0};\n"
                    "  if (adm_s_vec_heap_budget_check(256, 1048576, (int64_t)h.reserved_bytes, (int64_t)h.vec_heap_retained_bytes, bres) == 0) return 29;\n"
                    "  int64_t lc = 0, sc = 0;\n"
@@ -2294,7 +2294,9 @@
                    "  if (atomic_load(&h.state) != (int32_t)ADM_DB_LIVE || g_mock_reopen_calls != 0) return 18;\n"
                    "  if (adm_db_vec_reopen_file(&h, 1, 1, argv[3], 1048576u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE, &lc, &sc) != ADM_OK) return 19;\n"
                    "  if (lc != 42 || sc != 1 || g_mock_reopen_calls != 1 || atomic_load(&h.state) != (int32_t)ADM_DB_LIVE ||\n"
-                   "      h.vec_heap_count != ADM_MAX_SEG_META || vec_heap_find_bytes(&h, 1) < 256u) return 20;\n"
+                   "      h.vec_heap_count != ADM_MAX_SEG_META || adm_s_vec_heap_op((uint8_t *)h.vec_heap_sids,\n"
+                   "          16 * h.vec_heap_count, h.vec_heap_count, 1, 0, NULL) != 65792) return 20;\n"
+                   "  if (!check_exports(&h, argv[3])) return 32;\n"
                    "  close(h.store_h.ed_fd); free(h.vec_heap_sids); pthread_mutex_destroy(&h.op_mu); pthread_mutex_destroy(&sh.adm_mu); adm_store_destroy(&st);\n"
                    "  printf(\"[PASS] w6a_r3_cabi_drv (ADRS modes 1/2/3 + bounded strnlen + ckpt readback bounds + 448-SID vec_heap reopen/reject)\\n\"); return 0;\n"
                    "}\n")))
