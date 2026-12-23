@@ -27,7 +27,7 @@
   (export wired-gir sc-args ln-args ScSpec scspec-p scspec-dt scspec-rows scspec-dims scspec-aligned cat-spec sc-kernel-ast sc-kernel-key
           sc-grid sc-scalars SplitGroup splitgroup-base splitgroup-slices splitgroup-spec split-groups
           cat-chunk-specs split-chunk-groups sc-off-kernel-ast sc-off-kernel-key sc-off-grid sc-off-scalars sc-off-args
-          LnMatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
+          LnMatch make-lnmatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
           ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes
           ln-bwd-dx-ast ln-bwd-partial-ast ln-bwd-final-ast ln-bwd-tile-rows
           LnPkMatch lnpkmatch-p lnpkmatch-root lnpkmatch-x lnpkmatch-w lnpkmatch-b lnpkmatch-dt lnpkmatch-eps lnpkmatch-rows lnpkmatch-cols lnpkmatch-pre-silu
