@@ -1,5 +1,5 @@
 /* Private hidden prototypes for Typed Alien-S zero-GC WASAPI, CLAP and AUv3 plugin leaves
- * (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`, compiled via `--alien-s --hidden -O2 --verify-ir`). */
+ * (`ext/audio_rt/native/adsp_plugin_leaf_s.aln`, compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`). */
 #ifndef ALIEN_AUDIO_RT_ADSP_PLUGIN_LEAF_S_H
 #define ALIEN_AUDIO_RT_ADSP_PLUGIN_LEAF_S_H
 #include <stddef.h>
@@ -17,8 +17,11 @@ extern "C" {
 #define ADSP_PLG_HIDDEN
 #endif
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_ctz64(int64_t x);
-ADSP_PLG_HIDDEN int64_t adsp_s_plg_clamp_bits(int64_t v, int64_t lo, int64_t hi, int64_t df);
-ADSP_PLG_HIDDEN int64_t adsp_s_plg_fill_param_ev(uint8_t *ev_base, int64_t ev_len, int64_t target, int64_t when, int64_t val_bits);
+ADSP_PLG_HIDDEN double adsp_s_plg_clamp_f64(double v, double lo, double hi, double df);
+ADSP_PLG_HIDDEN double adsp_s_plg_midi_pitch(double hz, int64_t sample_rate, int64_t dt_norm);
+ADSP_PLG_HIDDEN double adsp_s_plg_midi_vel(int64_t vel);
+ADSP_PLG_HIDDEN int64_t adsp_s_plg_clap_sr(double sr);
+ADSP_PLG_HIDDEN int64_t adsp_s_plg_fill_param_ev(uint8_t *ev_base, int64_t ev_len, int64_t target, int64_t when, double val);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_wasapi_init_ok(int64_t share_mode, int64_t has_val, int64_t ci, int64_t co, int64_t ptr_flags);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_wasapi_fifo_cap(int64_t buf_frames);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_wasapi_avail(int64_t share_mode, int64_t buf_frames, int64_t pad);
@@ -35,9 +38,10 @@ ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_match_midi(const uint8_t *vs_base, int64_t
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_au_suffix_arm(uint8_t *vs_base, int64_t vs_len, int64_t vc, int64_t ch_key, int64_t arm_all);
 ADSP_PLG_HIDDEN int64_t adsp_s_plg_clap_ev_decode(const uint8_t *ev_base, int64_t ev_len, uint8_t *out_base, int64_t out_len);
 #else
-/* Ticketed temporary _WIN32 fallback for the 5 WASAPI + 1 CLAP leaves until --alien-s adds x86-64-pc-windows-msvc
+/* Ticketed temporary _WIN32 fallback for the 5 WASAPI + 2 CLAP leaves until --alien-s adds x86-64-pc-windows-msvc
  * COFF emission (matching ext/audio_rt/native/adsp_native_leaf_s.h; Phase 3 Design section 4.4). */
 #include <string.h>
+static inline int64_t adsp_s_plg_clap_sr(double s) { return s >= 1.0 && s <= 384000.0 ? (int64_t)(s + 0.5) : 0; }
 static inline uint32_t adsp_plg_w32_ru32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
 static inline void adsp_plg_w32_wu32(uint8_t *p, size_t o, uint32_t v) { memcpy(p + o, &v, 4); }
 static inline int64_t adsp_s_plg_wasapi_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf) {

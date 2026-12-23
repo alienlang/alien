@@ -167,7 +167,8 @@
          (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                                               (append extra (list "--file" src "--out-obj" out))) "")))
+                                               (append (if (equal src s2) (cons "--allow-fp-simd" extra) extra)
+                                                       (list "--file" src "--out-obj" out))) "")))
                    (if (fx= (at r 0) 0) 0
                      (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
          (e1 (fx+ (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
@@ -199,7 +200,7 @@
   (if (null ks) acc
     (emit-kernel-list dir (cdr ks) (fx+ acc (emit-one-kernel dir (car ks))))))
 
-;; Expected 27 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 28 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
@@ -207,7 +208,8 @@
         "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
         "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
         "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"
-        "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"))
+        "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"
+        "adsp_s_sh_ca_ts_step"))
 
 ;; Expected 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`.
 (def- interpose-leaf-expected-syms () -> (list str)
@@ -368,8 +370,9 @@
 
 ;; Compile one Typed Alien-S leaf module `src` for host target `tgt` into `out`; returns the exit code.
 (def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
-  (at (sh/exec-cmd (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt
-                         "--file" (sh/path-join root src) "--out-obj" out) "") 0))
+  (at (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
+                           (append (if (s/ends-with src "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil)
+                                   (list "--file" (sh/path-join root src) "--out-obj" out))) "") 0))
 
 ;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.

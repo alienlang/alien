@@ -190,11 +190,11 @@
       (assert-true (fx= (at r 0) 0) (cat "compile Pure-Alien driver " src " failed:\n" (at r 1) (at r 2)))
       0)))
 
-;; Compile Typed Alien-S `ext/audio_rt/native/adsp_shim_leaf_s.aln` to a host object under `--hidden --verify-ir`.
+;; Compile Typed Alien-S `ext/audio_rt/native/adsp_shim_leaf_s.aln` to a host object under `--hidden --allow-fp-simd --verify-ir`.
 (def- compile-shim-leaf-obj ((root str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                "--target" tgt
                                "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
                                "--out-obj" obj)

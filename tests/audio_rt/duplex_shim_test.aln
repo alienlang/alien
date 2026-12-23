@@ -62,9 +62,10 @@
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp out-name))
-             (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
-                                           "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
-                                     extra)
+             (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil))
+             (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
+                                     (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
+                                                        extra)))
                              "")))
         (if (fx= (at r 0) 0)
           obj
