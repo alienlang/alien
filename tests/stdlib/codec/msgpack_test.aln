@@ -1,6 +1,6 @@
 ;;; MessagePack v5 conformance and no-raise regressions. Runs with --caps none.
-(import msgpack :as mp)
-(import msgpack_tape :as mt)
+(import data.msgpack :as mp)
+(import data.msgpack_tape :as mt)
 (import json :as json)
 (import result :as res)
 
@@ -207,7 +207,7 @@
          (res/err-p (mp/mp-to-json bad-child))
          (res/err-p (mp/mp-encode (mp/mp-default-opts)))
          (res/err-p (mp/mp-encode (i64-vec-make 1 int-tag)))
-         (not (mp/mpopts-p (vec '__struct_msgpack/mpopts 128 200000 67108864 1 1 0))))))
+         (not (mp/mpopts-p (vec '__struct_data.msgpack/mpopts 128 200000 67108864 1 1 0))))))
 
 ;; Classifies every genuine variant, and reports 'invalid instead of raising for forged ADT vectors.
 (def- kinds? () -> bool

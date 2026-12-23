@@ -2720,7 +2720,7 @@
 ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
 (def run-csv ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "csv"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.csv"))
     (run-modes repo-dir alien "csv --strict-types --caps none" "tests/stdlib/formats/csv_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "csv" "tests/stdlib/formats/csv_test.aln")
@@ -2752,7 +2752,7 @@
 ;; Section cbor: strict zero-capability parity, AArch64 and Wasm32 conformance, and native scale and resource checks.
 (def run-cbor ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "cbor"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.cbor"))
     (run-modes repo-dir alien "cbor --strict-types --caps none" "tests/stdlib/codec/cbor_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "cbor" "tests/stdlib/codec/cbor_test.aln")
@@ -2766,7 +2766,7 @@
 ;; Section msgpack: strict zero-capability conformance on x64/AArch64/Wasm32 and native throughput and rejection gates.
 (def run-msgpack ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "msgpack"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.msgpack"))
     (run-modes repo-dir alien "msgpack --strict-types --caps none" "tests/stdlib/codec/msgpack_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "msgpack" "tests/stdlib/codec/msgpack_test.aln")
@@ -2783,7 +2783,7 @@
 ;; Section xml: run pure conformance, Wasm32 compact stack safety, hard ceilings, and a native parse-only clock gate.
 (def run-xml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "xml"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.xml"))
     (run-modes repo-dir alien "xml --strict-types --caps none" "tests/stdlib/formats/xml_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/xml_r50_regress_test.aln"
@@ -2851,7 +2851,7 @@
 ;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
 (def run-yaml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "yaml"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.yaml"))
     (run-modes repo-dir alien "yaml --strict-types --caps none" "tests/stdlib/formats/yaml_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "yaml" "tests/stdlib/formats/yaml_test.aln")
@@ -2902,7 +2902,7 @@
 ;; timings and the per-case peak live heap bound.
 (def run-protobuf (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "protobuf"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.protobuf"))
     (run-modes repo-dir alien "protobuf --strict-types --caps none" "tests/stdlib/codec/protobuf_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "protobuf" "tests/stdlib/codec/protobuf_test.aln")
@@ -3046,7 +3046,7 @@
 (def run-thrift ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "thrift_compact compiles with --caps none --strict-types -O2"
-      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/thrift_compact.aln"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/data/thrift_compact.aln"
             "--bin" (sh/path-join tmp-dir "thrift_core")) nil nil)
     (run-modes repo-dir alien "thrift_compact --strict-types --caps none" "tests/stdlib/codec/thrift_compact_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -3078,9 +3078,9 @@
 (def run-parquet ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "parquet_write (with the parquet reader) compiles with --caps none --strict-types -O2"
-      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/parquet_write.aln"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/data/parquet_write.aln"
             "--bin" (sh/path-join tmp-dir "parquet_core")) nil nil)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "parquet_dump"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.parquet_dump"))
     (run-modes repo-dir alien "parquet --strict-types --caps fs-ro" "tests/stdlib/formats/parquet_test.aln"
       (list "--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "parquet" "tests/stdlib/formats/parquet_test.aln" "fs-ro")
@@ -3539,7 +3539,7 @@
 ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite in every mode and on AArch64.
 (def run-flatbuffers ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "flatbuffers"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "data.flatbuffers"))
     (run-modes repo-dir alien "flatbuffers --strict-types --caps none" "tests/stdlib/codec/flatbuffers_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "flatbuffers" "tests/stdlib/codec/flatbuffers_test.aln")))
@@ -3573,7 +3573,7 @@
 (def run-arrow ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir
-      (list "arrow_ipc" "arrow_ipc_write" "arrow_ipc_dump" "arrow_ipc_lz4" "arrow_ipc_concat"))
+      (list "data.arrow_ipc" "data.arrow_ipc_write" "data.arrow_ipc_dump" "data.arrow_ipc_lz4" "data.arrow_ipc_concat"))
     (run-modes repo-dir alien "arrow_ipc --strict-types --caps io,fs-ro" "tests/stdlib/formats/arrow_ipc_test.aln"
       (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "arrow_ipc" "tests/stdlib/formats/arrow_ipc_test.aln" "io,fs-ro")

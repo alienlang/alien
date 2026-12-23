@@ -10,8 +10,8 @@
 ;;;   ./build/alien-run --lib-dir lib examples/ml/export_parquet_to_alndata.aln --demo --out /tmp/demo.alndata
 
 (import result :as r)
-(import parquet :as pq)
-(import parquet_meta :as pqm)
+(import data.parquet :as pq)
+(import data.parquet_meta :as pqm)
 (import sjson :as sjson)
 (import sh :as sh)
 (import str :as s)
@@ -617,7 +617,7 @@
                         ((r/Ok jagged-map)
                          (write-alndata-shard out-path num-rows dense-map jagged-map))))))))))))))))
 
-;; Reads parquet-path via mmap-file, parses it natively with lib/parquet, and writes an ALNDATA1 shard.
+;; Reads parquet-path via mmap-file, parses it natively with lib/data/parquet, and writes an ALNDATA1 shard.
 (def- convert-parquet ((pq-path str) (out-path str)
                        (dense-names (list str)) (jagged-names (list str))) -> (r/Result str str) (!fs !fs-ro !try)
   (let ((mr (xa-try (lambda () (mmap-file pq-path)))))

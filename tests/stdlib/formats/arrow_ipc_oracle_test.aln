@@ -11,10 +11,10 @@
 ;;; Python comes from ALIEN_PYTHON_BIN, else python3 on PATH; without Python or pyarrow it prints [SKIP] lines and
 ;;; ARROW_ORACLE_SKIP.
 ;;; Usage: build/alien -O2 --lib-dir lib --file tests/stdlib/formats/arrow_ipc_oracle_test.aln --run main
-(import arrow_ipc :as a)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_write :as w)
-(import arrow_ipc_dump :as d)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_write :as w)
+(import data.arrow_ipc_dump :as d)
 (import sh :as sh)
 (import result :as r)
 
@@ -25,7 +25,7 @@
 ;; Part 1 of the reference program.
 (def- oracle-part-1 () -> str
   "\"\"\"Reference oracle for arrow_ipc: writes an Arrow IPC corpus with pyarrow (mode gen DIR) and dumps IPC files in
-the canonical text form of lib/arrow_ipc_dump.aln (mode dump FILE...; mode proj FILE BATCH COLS... for random
+the canonical text form of lib/data/arrow_ipc_dump.aln (mode dump FILE...; mode proj FILE BATCH COLS... for random
 access with a column projection).\"\"\"
 import decimal, math, os, random, struct, sys
 import pyarrow as pa

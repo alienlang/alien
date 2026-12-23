@@ -2,7 +2,7 @@
 ;;; processor read every 1.x document as 1.0, so version='1.1' and '1.00' parse while '2.0' or '1.' do not. Each
 ;;; attribute also draws on the shared max-nodes budget, so the per-element max-attrs ceiling cannot multiply into an
 ;;; unbounded attribute DOM (64 MiB of 256-attribute elements used to build 11M attributes in 1.1 GB and 5 s).
-(import xml :as xml)
+(import data.xml :as xml)
 (import result :as res)
 
 ;; Build repeated text in logarithmic construction depth.

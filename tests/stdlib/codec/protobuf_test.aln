@@ -5,10 +5,10 @@
 ;;; packed and unpacked repeated fields, proto3 merging, maps, oneofs, unknown fields, groups, malformed input,
 ;;; depth/field/byte caps, BigInt-safe option clamping, the schema parser and the text format.
 
-(import protobuf :as pb)
-(import protobuf_fast :as pbf)
-(import protobuf_grammar :as pg)
-(import protobuf_wire :as pw)
+(import data.protobuf :as pb)
+(import data.protobuf_fast :as pbf)
+(import data.protobuf_grammar :as pg)
+(import data.protobuf_wire :as pw)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------

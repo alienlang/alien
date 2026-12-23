@@ -1,5 +1,5 @@
 ;;; Time the native CSV parser independently of input construction, compilation and I/O.
-(import csv :as csv)
+(import data.csv :as csv)
 (import result :as res)
 
 ;; Build the 100,000-row fixture without per-row concatenation.

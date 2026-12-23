@@ -31,7 +31,7 @@ Apache-2.0:
   - PR `#8` (commit `31d0b79545`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
     `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln}`,
     `tools/self_test/xa_st_phases18plus.aln`)
-  - PR `#9` (commit `f61364a0af`; files: `lib/csv.aln`, `tests/stdlib/formats/csv_test.aln`)
+  - PR `#9` (commit `f61364a0af`; files: `lib/data/csv.aln`, `tests/stdlib/formats/csv_test.aln`)
 
 ### Third-Party Notices
 

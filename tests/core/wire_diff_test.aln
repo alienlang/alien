@@ -1,7 +1,7 @@
 ;;; Reproducible differential corpus for the three wire codecs. All generated cases are synthetic.
-(import protobuf :as pb)
-(import msgpack :as mp)
-(import cbor :as cb)
+(import data.protobuf :as pb)
+(import data.msgpack :as mp)
+(import data.cbor :as cb)
 (import result :as r)
 
 ;; Never silently skip a failed test setup or constructor.

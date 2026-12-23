@@ -8,7 +8,7 @@
 ;;; b2 switches). Each switch below runs every arm and checks its exact result.
 
 (import cron :as c)
-(import protobuf :as pb)
+(import data.protobuf :as pb)
 (import dwarf_line :as dw)
 (import binfmt_wire :as w)
 (import result :as res)

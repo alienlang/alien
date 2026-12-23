@@ -2,7 +2,7 @@
 ;;; Alien -O2 worker for the regex, CSV, template, and datetime cross-language benchmarks.
 
 (import regex :as rx)
-(import csv :as csv)
+(import data.csv :as csv)
 (import text.template :as tpl)
 (import datetime :as dt)
 (import crypto :as crypto)

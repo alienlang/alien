@@ -1,7 +1,7 @@
 ;;; tests/web/fuzz_w8_hostile_test.aln -- Seeded hostile-input properties for the Wave 8 pure parsers and state machines
 ;;; Pure (--caps none --strict-types). Each family asserts a typed outcome and an invariant on every input, and the
 ;;; label names the reproduction seed: mvc.auth_cbor (structured, truncated, trailing, mutated and every rejection
-;;; class, with differential agreement against lib/cbor), brotli / deflate / inflate_stream (bit flips, truncation,
+;;; class, with differential agreement against lib/data/cbor), brotli / deflate / inflate_stream (bit flips, truncation,
 ;;; trailing bytes, window bits, output and work bombs, empty-block floods, chunk-split round trips), mvc.live_core /
 ;;; mvc.live_diff (hostile slot bodies, the 41 p-closing tags, event bodies, the _lv_aid replay cache, keyed diff
 ;;; budgets and collapse), web.client_core (SSRF literals, header injection, redirect chains), mvc.admin_core
@@ -16,7 +16,7 @@
 (import result :as res)
 (import crypto :as crypto)
 (import json :as json)
-(import cbor :as cbor)
+(import data.cbor :as cbor)
 (import deflate :as df)
 (import inflate_stream :as is)
 (import brotli :as br)
@@ -81,7 +81,7 @@
   (if (fx<= n 0) acc (run-cases f (step s) (fx- n 1) (fx+ acc (funcall f s)))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. mvc.auth_cbor (with lib/cbor as the differential oracle on the valid subset)
+;; 1. mvc.auth_cbor (with lib/data/cbor as the differential oracle on the valid subset)
 ;; ---------------------------------------------------------------------------
 
 ;; Shortest-form head of major m with argument n.
@@ -148,18 +148,18 @@
 ;; The subset decode of s.
 (def- dec ((s str)) -> (res/Result cb/CborV str) (cb/cbor-sub-decode s 65536))
 
-;; lib/cbor's diagnostic of a deterministic decode, or nil.
+;; lib/data/cbor's diagnostic of a deterministic decode, or nil.
 (def- ref-diag ((s str)) -> (? str)
   (match (cbor/cbor-decode-deterministic s) ((res/Ok v) (match (cbor/cbor-to-diag v) ((res/Ok d) d) ((res/Err _) nil))) ((res/Err _) nil)))
 
 ;; One generated value: differential, re-encode, trailing byte, truncation and a bit flip (5 checks).
 (def- cbor-case ((s i64)) -> i64
   (let* ((w (enc (gen s 4))) (ours (dec w)) (cut (rnd s 3 (len w))) (m (dec (flip w (rnd s 4 (len w)) (rnd s 5 8)))))
-    (fx+ (check "cbor differential vs lib/cbor" s (match ours ((res/Ok v) (equal (ref-diag w) (diag v))) (_ nil)))
+    (fx+ (check "cbor differential vs lib/data/cbor" s (match ours ((res/Ok v) (equal (ref-diag w) (diag v))) (_ nil)))
       (fx+ (check "cbor re-encode is byte-identical" s (match ours ((res/Ok v) (equal (enc v) w)) (_ nil)))
         (fx+ (check "cbor trailing byte refused" s (not (ok-p (dec (cat w (bytes-byte (rnd s 6 256)))))))
           (fx+ (check "cbor truncated item refused" s (not (ok-p (dec (sub w 0 cut)))))
-            (check "cbor mutation: accepted values re-decode and lib/cbor agrees" s
+            (check "cbor mutation: accepted values re-decode and lib/data/cbor agrees" s
               (match m ((res/Ok v) (and (ok-p (dec (enc v))) (ok-p (cbor/cbor-decode (enc v))))) ((res/Err _) t)))))))))
 
 ;; Nested arrays of depth d around a 0.
