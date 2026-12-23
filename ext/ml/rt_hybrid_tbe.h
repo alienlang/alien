@@ -3,7 +3,7 @@
 
 #include "rt_common.h"
 #include "rt_cuda_streams.h"
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) || defined(__SSE2__)
 #include <immintrin.h>
 #endif
 
@@ -11,13 +11,17 @@
  * f32/bf16 weights and optional f32 row accumulators, with no header. Exclusive
  * access to writable files is the caller's responsibility. FLUSH syncs both files,
  * but is not a crash-atomic checkpoint across two files. An anonymous accumulator
- * is session-local. Cache keys/slots never escape to clients. */
+ * is session-local. Cache keys/slots never escape to clients. Pure-integer LRU/hash
+ * cache management, CSR/dedup/victim/resolve/link/remap, create/batch/flush/stats
+ * planning, verb parsing, and QComms split/schedule verification live in freestanding
+ * Typed Alien-S (ext/ml/kernels/rt_hybrid_tbe_leaves.aln). */
 #define HT_MAX_TABLES 64
 #define HT_MAX_SLOTS 1048576u
 #define HT_MAX_DIM 4096u
 #define HT_MAX_BATCH 1048576u
 #define HT_STAGE_LIMIT (256u * 1024u * 1024u)
 #define HT_NIL UINT32_MAX
+#define HT_QMAX RT_NCCL_PRECONNECT_MAX_WORLD
 
 typedef struct {
     char *code, *msg;
@@ -26,9 +30,15 @@ typedef struct {
 
 typedef struct HtRow {
     uint64_t key; /* UINT64_MAX denotes unused; never a backing row id */
-    struct HtRow *prev, *next, *chain, **link;
-    bool dirty, pinned;
+    uint32_t prev, next, chain, chain_prev, bucket;
+    uint8_t dirty, pinned;
+    uint16_t pad;
 } HtRow;
+
+typedef struct {
+    uint64_t hits, misses, evictions, writes;
+    uint32_t cap, buckets, head, tail;
+} HtMeta;
 
 typedef struct {
     void *ptr;
@@ -40,11 +50,13 @@ typedef struct {
 } HtMap;
 
 typedef struct {
-    uint64_t id, rows, hits, misses, evictions, writes;
-    uint32_t cap, dim, stride, weight_bytes, buckets;
+    uint64_t id, rows;
+    HtMeta meta;
+    uint32_t dim, stride, weight_bytes;
     bool bf16, readonly, pending;
     HtMap weights, accum;
-    HtRow *slots, **hash, *head, *tail;
+    HtRow *slots;
+    uint32_t *hash;
     void *cpu_cache, *stage;
     size_t stage_bytes;
     CUdeviceptr gpu_cache, gpu_stage;
@@ -65,70 +77,97 @@ typedef struct HtState {
 
 typedef struct {
     uint64_t key;
-    HtRow *slot;
-    uint32_t head;
-    bool miss;
+    uint32_t slot, head, miss, pad;
+    uint64_t pad2;
 } HtUnique;
 
 typedef struct {
-    uint32_t n, bags, used, misses;
-    HtUnique *unique;
-    uint32_t *storage, *offsets, *refs, *hash;
+    uint32_t n, bags, used, misses, b_buckets;
+    HtUnique *unique, s_unique[16];
+    uint32_t *storage, *offsets, *refs, *hash, s_storage[64];
 } HtBatch;
 
+typedef struct {
+    int64_t verb, err, arg_err;
+    uint64_t u0, u1, u2, u3, u4, u5, u6, u7, flags;
+} HtCmd;
+
+typedef struct {
+    uint64_t send[HT_QMAX], recv[HT_QMAX];
+} HtSplits;
+
+typedef enum {
+    HT_PREFETCH,
+    HT_FWD,
+    HT_BWD_ADAGRAD,
+    HT_FREE,
+    HT_STATS,
+    HT_SYNC,
+    HT_FLUSH,
+    HT_CREATE,
+    HT_DENSE,
+    HT_QCOMMS,
+    HT_UNKNOWN
+} HtVerb;
+
+_Static_assert(sizeof(HtRow) == 32 && offsetof(HtRow, key) == 0 && offsetof(HtRow, prev) == 8 &&
+                   offsetof(HtRow, next) == 12 && offsetof(HtRow, chain) == 16 && offsetof(HtRow, chain_prev) == 20 &&
+                   offsetof(HtRow, bucket) == 24 && offsetof(HtRow, dirty) == 28 && offsetof(HtRow, pinned) == 29 &&
+                   offsetof(HtRow, pad) == 30,
+               "HtRow ABI layout must match rt_hybrid_tbe_leaves.aln");
+_Static_assert(sizeof(HtMeta) == 48 && offsetof(HtMeta, hits) == 0 && offsetof(HtMeta, misses) == 8 &&
+                   offsetof(HtMeta, evictions) == 16 && offsetof(HtMeta, writes) == 24 && offsetof(HtMeta, cap) == 32 &&
+                   offsetof(HtMeta, buckets) == 36 && offsetof(HtMeta, head) == 40 && offsetof(HtMeta, tail) == 44 &&
+                   sizeof(HtUnique) == 32 && offsetof(HtUnique, key) == 0 && offsetof(HtUnique, slot) == 8 &&
+                   offsetof(HtUnique, head) == 12 && offsetof(HtUnique, miss) == 16 && offsetof(HtUnique, pad) == 20 &&
+                   offsetof(HtUnique, pad2) == 24 && sizeof(HtSplits) == 256 && offsetof(HtSplits, send) == 0 &&
+                   offsetof(HtSplits, recv) == 128,
+               "HtMeta/HtUnique/HtSplits ABI layouts must match rt_hybrid_tbe_leaves.aln");
+_Static_assert(sizeof(HtCmd) == 96 && offsetof(HtCmd, verb) == 0 && offsetof(HtCmd, err) == 8 &&
+                   offsetof(HtCmd, arg_err) == 16 && offsetof(HtCmd, u0) == 24 && offsetof(HtCmd, u1) == 32 &&
+                   offsetof(HtCmd, u2) == 40 && offsetof(HtCmd, u3) == 48 && offsetof(HtCmd, u4) == 56 &&
+                   offsetof(HtCmd, u5) == 64 && offsetof(HtCmd, u6) == 72 && offsetof(HtCmd, u7) == 80 &&
+                   offsetof(HtCmd, flags) == 88,
+               "HtCmd ABI layout must match rt_hybrid_tbe_leaves.aln");
+_Static_assert(HT_MAX_TABLES == 64 && HT_MAX_SLOTS == 1048576u && HT_MAX_DIM == 4096u && HT_MAX_BATCH == 1048576u &&
+                   HT_STAGE_LIMIT == 268435456u && HT_NIL == 4294967295u && HT_QMAX == 16 &&
+                   RT_MAX_SLOT_BYTES == UINT64_C(68719476736) && RT_POOL_MAX_THREADS == 16 && DT_I32 == 2 &&
+                   DT_I64 == 4 && DT_BF16 == 8 && DT_U8 == 9 && HT_PREFETCH == 0 && HT_FWD == 1 &&
+                   HT_BWD_ADAGRAD == 2 && HT_FREE == 3 && HT_STATS == 4 && HT_SYNC == 5 && HT_FLUSH == 6 &&
+                   HT_CREATE == 7 && HT_DENSE == 8 && HT_QCOMMS == 9 && HT_UNKNOWN == 10,
+               "Ht constants/enums must match rt_hybrid_tbe_leaves.aln");
+
+#ifdef ALIEN_ML_HAVE_W7B_LEAVES
+extern int64_t ht_as_parse_cmd(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t ht_as_geom(int64_t, int64_t, int64_t, int64_t);
+extern int64_t ht_as_find_table(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t ht_as_plan_batch(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t ht_as_stats_bytes(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                 uint8_t *, int64_t);
+extern int64_t ht_as_slots_init(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);
+extern int64_t ht_as_prepare_batch(const uint32_t *, int64_t, const uint32_t *, int64_t, const uint64_t *, int64_t,
+                                   const uint32_t *, int64_t, uint64_t *, int64_t, uint32_t *, int64_t, uint64_t *,
+                                   int64_t);
+extern int64_t ht_as_reserve_victims(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *,
+                                     int64_t, int64_t);
+extern int64_t ht_as_resolve_commit(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *,
+                                    int64_t, int64_t, int64_t);
+extern int64_t ht_as_dirty_op(int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);
+extern int64_t ht_as_build_work(int64_t, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *,
+                                int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);
+extern int64_t ht_as_parse_splits(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *,
+                                  int64_t);
+extern int64_t ht_as_verify_qschedule(const uint8_t *, int64_t, int64_t);
+#else
+#error "ext/ml/rt_hybrid_tbe.h requires -DALIEN_ML_HAVE_W7B_LEAVES + rt_hybrid_tbe_leaves.o"
+#endif
+
 static bool ht_fail(HtError e, const char *code, const char *msg) {
-    strcpy(e.code, code);
-    snprintf(e.msg, e.size, "%s", msg);
-    return false;
+    return strcpy(e.code, code), snprintf(e.msg, e.size, "%s", msg), false;
 }
 
 static bool ht_cuda_error(HtError e, const char *op, CUresult code) {
-    strcpy(e.code, "ERR_CUDA");
-    snprintf(e.msg, e.size, "%s failed: %d", op, (int)code);
-    return false;
-}
-
-/* SplitMix64 finalizer keeps sequential, strided and clustered keys distributed. */
-static uint32_t ht_hash(uint64_t k, uint32_t mask) {
-    k = (k ^ (k >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-    k = (k ^ (k >> 27)) * UINT64_C(0x94d049bb133111eb);
-    return (uint32_t)(k ^ (k >> 31)) & mask;
-}
-
-static uint32_t ht_bucket_count(uint32_t rows) {
-    uint32_t n = 2;
-    while (n < 2u * rows) n *= 2u;
-    return n;
-}
-
-static HtRow *ht_find(const HtTable *t, uint64_t key) {
-    HtRow *s = t->hash[ht_hash(key, t->buckets - 1)];
-    while (s && s->key != key) s = s->chain;
-    return s;
-}
-
-static void ht_replace(HtTable *t, HtRow *s, uint64_t key) {
-    if (s->link) {
-        *s->link = s->chain;
-        if (s->chain) s->chain->link = s->link;
-    }
-    HtRow **bucket = &t->hash[ht_hash(key, t->buckets - 1)];
-    s->key = key;
-    s->chain = *bucket;
-    s->link = bucket;
-    if (s->chain) s->chain->link = &s->chain;
-    *bucket = s;
-}
-
-static void ht_touch(HtTable *t, HtRow *s) {
-    if (s == t->head) return;
-    s->prev->next = s->next;
-    if (s->next) s->next->prev = s->prev;
-    else t->tail = s->prev;
-    s->next = t->head;
-    s->prev = NULL;
-    t->head->prev = s;
-    t->head = s;
+    return strcpy(e.code, "ERR_CUDA"), snprintf(e.msg, e.size, "%s failed: %d", op, (int)code), false;
 }
 
 static bool ht_open_map(const RtState *st, HtMap *m, const char *path, size_t bytes, bool ro, HtError e) {
@@ -138,22 +177,16 @@ static bool ht_open_map(const RtState *st, HtMap *m, const char *path, size_t by
     if (file) {
         RtPathRef ref;
         const char *pcode = NULL, *pmsg = NULL;
-        if (!rt_pg_resolve(st, path, !ro, &ref, &pcode, &pmsg)) {
-            return ht_fail(e, pcode, pmsg);
-        }
+        if (!rt_pg_resolve(st, path, !ro, &ref, &pcode, &pmsg)) return ht_fail(e, pcode, pmsg);
         bool unsafe_path = ref.unsafe;
         fd = openat(ref.dirfd, ref.leaf,
                     (ro ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NONBLOCK | (unsafe_path ? 0 : O_NOFOLLOW));
         rt_pg_release(&ref);
         if (fd < 0) return ht_fail(e, "ERR_IO", "cannot open hybrid backing file");
-        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size < bytes) {
-            close(fd);
-            return ht_fail(e, "ERR_IO", "hybrid backing must be a regular file of the requested size");
-        }
-        if (!ro && !unsafe_path && sb.st_uid != geteuid()) {
-            close(fd);
-            return ht_fail(e, "ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
-        }
+        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size < bytes)
+            return close(fd), ht_fail(e, "ERR_IO", "hybrid backing must be a regular file of the requested size");
+        if (!ro && !unsafe_path && sb.st_uid != geteuid())
+            return close(fd), ht_fail(e, "ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
     }
     void *p = mmap(NULL, bytes, ro ? PROT_READ : PROT_READ | PROT_WRITE,
                    file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS, fd, 0);
@@ -175,8 +208,7 @@ static void ht_close_map(HtMap *m) {
  * without raising SIGBUS. Check the original inode, not its current path. */
 static bool ht_map_extent(const HtMap *m, HtError e) {
     struct stat sb;
-    return !m->file ||
-           (fstat(m->fd, &sb) == 0 && sb.st_size >= 0 && (uint64_t)sb.st_size >= m->bytes) ||
+    return !m->file || (fstat(m->fd, &sb) == 0 && sb.st_size >= 0 && (uint64_t)sb.st_size >= m->bytes) ||
            ht_fail(e, "ERR_IO", "hybrid backing was shortened or cannot be stat'ed");
 }
 
@@ -187,9 +219,9 @@ static bool ht_backing_extent(const HtTable *t, HtError e) {
 /* Only mmap copies enter the per-thread signal guard. Never expose a mapped
  * pointer to CUDA or retain a cache pointer to a possibly truncated file. */
 static bool ht_copy_backing(void *dst, const void *src, const HtMap *m, size_t n, HtError e) {
-    if (!m->file) { memcpy(dst, src, n); return true; }
-    return rt_memcpy_sigbus_guarded(dst, src, n) ||
-           ht_fail(e, "ERR_IO", "hybrid backing I/O fault (SIGBUS)");
+    return !m->file
+               ? (memcpy(dst, src, n), true)
+               : rt_memcpy_sigbus_guarded(dst, src, n) || ht_fail(e, "ERR_IO", "hybrid backing I/O fault (SIGBUS)");
 }
 
 /* Wait for the recorded event, not later work on the stream. Only active
@@ -213,15 +245,14 @@ static bool ht_wait_event(RtState *st, CUevent event, const char *op, HtError e)
     HtState *hs = st->hybrid_tbe_state;
     int64_t start = dist_now_ms();
     limit = rt_nccl_timeout_override(limit);
-    for (unsigned poll = 0; ; ++poll) {
+    for (unsigned poll = 0;; ++poll) {
         CUresult r = hs->event_query(event);
         if (r == CUDA_SUCCESS) return true;
         if (r != RT_CUDA_ERROR_NOT_READY) {
             st->poisoned = true;
             return ht_cuda_error(e, op, r);
         }
-        if (limit > 0 && dist_now_ms() - start >= limit)
-            return ht_fail(e, "ERR_DIST_TIMEOUT", op);
+        if (limit > 0 && dist_now_ms() - start >= limit) return ht_fail(e, "ERR_DIST_TIMEOUT", op);
         /* Small metadata DMAs usually complete before the first sleep. */
         if (poll >= 32) {
             struct timespec pause = {0, 50000L};
@@ -267,10 +298,10 @@ static void ht_release(RtState *st, HtTable *t) {
 
 static bool ht_stage_grow(RtState *st, HtTable *t, size_t bytes, HtError e) {
     if (t->pending) return ht_fail(e, "ERR_CUDA", "cannot grow in-flight hybrid staging");
-    if (bytes <= t->stage_bytes) return true;
-    if (bytes > HT_STAGE_LIMIT) return ht_fail(e, "ERR_RANGE", "hybrid batch staging exceeds 256 MiB");
-    size_t cap = 4096;
-    while (cap < bytes) cap *= 2;
+    int64_t cap64 = ht_as_geom(0, (int64_t)t->stage_bytes, (int64_t)bytes, (int64_t)HT_STAGE_LIMIT);
+    if (cap64 == 0) return true;
+    if (cap64 < 0) return ht_fail(e, "ERR_RANGE", "hybrid batch staging exceeds 256 MiB");
+    size_t cap = (size_t)cap64;
     if (!st->is_cuda) {
         void *p = realloc(t->stage, cap);
         if (!p) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid staging buffer");
@@ -298,8 +329,8 @@ static bool ht_stage_grow(RtState *st, HtTable *t, size_t bytes, HtError e) {
 /* Backing writes can partially succeed, but no slot is retired/marked clean
  * until the entire operation succeeds. The cache stays authoritative on error. */
 static bool ht_writeback(const HtTable *t, const HtRow *s, const uint8_t *src, HtError e) {
-    return ht_copy_backing((uint8_t *)t->weights.ptr + s->key * t->weight_bytes,
-                           src, &t->weights, t->weight_bytes, e) &&
+    return ht_copy_backing((uint8_t *)t->weights.ptr + s->key * t->weight_bytes, src, &t->weights, t->weight_bytes,
+                           e) &&
            ht_copy_backing((float *)t->accum.ptr + s->key, src + t->stride - 4, &t->accum, 4, e);
 }
 
@@ -313,12 +344,11 @@ static bool ht_download_dirty(RtState *st, HtTable *t, uint32_t count, HtError e
     CUresult r = st->cu.cuMemcpyHtoDAsync_v2(t->gpu_stage, t->stage, ids_bytes, hs->transfer);
     if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid victim IDs upload", r);
     t->pending = true;
-    uint32_t threads = t->stride <= 128 ? 32 : t->stride <= 256 ? 64 : 128;
+    uint32_t threads = (uint32_t)ht_as_geom(2, (int64_t)t->stride, 0, 0);
     r = st->cu.cuLaunchKernel(hs->gather, count, 1, 1, threads, 1, 1, 0, hs->transfer, params, NULL);
     if (r == CUDA_SUCCESS) {
         st->cuda_launches++;
-        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)t->stage + ids_bytes, rows,
-                                       (size_t)count * t->stride, hs->transfer);
+        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)t->stage + ids_bytes, rows, (size_t)count * t->stride, hs->transfer);
     }
     if (r == CUDA_SUCCESS) r = st->cu.cuEventRecord(t->ready, hs->transfer);
     if (r == CUDA_SUCCESS) return ht_stage_drain(st, t, e);
@@ -336,33 +366,34 @@ static bool ht_writeback_batch(RtState *st, HtTable *t, uint32_t count, HtError 
     return true;
 }
 
-static bool ht_flush_rows(RtState *st, HtTable *t, HtError e) {
-    /* Bound flush scratch even for caches larger than the staging limit.
-     * Reserve before writing any IDs: growing staging discards its contents. */
-    uint32_t count = 0, reserve = 0, chunk = (16u * 1024u * 1024u) / (4 + t->stride);
-    uint32_t target = st->is_cuda ? chunk : 1;
-    for (uint32_t i = 0; i < t->cap && reserve < target; ++i) reserve += t->slots[i].dirty;
-    if (!reserve) return true;
-    if (!ht_backing_extent(t, e) ||
-        (st->is_cuda && !ht_stage_grow(st, t, (size_t)reserve * (4 + t->stride), e))) return false;
-    for (uint32_t i = 0; i < t->cap; ++i) {
-        if (!t->slots[i].dirty) continue;
-        if (!st->is_cuda) {
-            if (!ht_writeback(t, &t->slots[i], (uint8_t *)t->cpu_cache + (size_t)i * t->stride, e)) return false;
-            continue;
-        }
-        ((uint32_t *)t->stage)[count++] = i;
-        if (count == chunk) {
-            if (!ht_writeback_batch(st, t, count, e)) return false;
-            count = 0;
-        }
-    }
-    return ht_writeback_batch(st, t, count, e) && ht_backing_extent(t, e);
+static int64_t ht_dirty_call(int64_t op, HtTable *t, void *aux, int64_t alen, int64_t p0, int64_t p1) {
+    return ht_as_dirty_op(op, (uint8_t *)t->slots, (int64_t)t->meta.cap * 32, (uint8_t *)&t->meta, 48, (uint8_t *)aux,
+                          alen, p0, p1);
 }
 
-static void ht_mark_clean(HtTable *t, HtRow *s) {
-    t->writes += s->dirty;
-    s->dirty = false;
+static bool ht_flush_rows(RtState *st, HtTable *t, HtError e) {
+    uint64_t fp[3] = {0};
+    int64_t reserve = ht_dirty_call(0, t, fp, 24, (int64_t)t->stride, st->is_cuda ? 1 : 0);
+    if (reserve < 0) return ht_fail(e, "ERR_INTERNAL", "hybrid dirty flush plan failed");
+    if (reserve == 0) return true;
+    if (!ht_backing_extent(t, e) || (st->is_cuda && !ht_stage_grow(st, t, (size_t)fp[2], e))) return false;
+    if (!st->is_cuda) {
+        for (uint32_t i = 0; i < t->meta.cap; ++i)
+            if (t->slots[i].dirty && !ht_writeback(t, &t->slots[i], (uint8_t *)t->cpu_cache + (size_t)i * t->stride, e))
+                return false;
+        return ht_backing_extent(t, e);
+    }
+    uint64_t rec = 4u + (uint64_t)t->stride, max_ids = fp[1], lim = t->stage_bytes / rec;
+    if (fp[0] > 0 && max_ids > fp[0]) max_ids = fp[0];
+    if (max_ids > lim) max_ids = lim;
+    if (!max_ids) return ht_fail(e, "ERR_CUDA", "hybrid flush staging buffer too small");
+    for (uint64_t cur = 0; cur < t->meta.cap;) {
+        int64_t r = ht_dirty_call(1, t, t->stage, (int64_t)t->stage_bytes, (int64_t)cur, (int64_t)max_ids);
+        if (r < 0) return ht_fail(e, "ERR_CUDA", "hybrid dirty chunk collection failed");
+        cur = (uint64_t)r >> 32;
+        if (!ht_writeback_batch(st, t, (uint32_t)(r & 0xffffffffu), e)) return false;
+    }
+    return ht_backing_extent(t, e);
 }
 
 static bool ht_flush(RtState *st, HtTable *t, HtError e) {
@@ -372,8 +403,7 @@ static bool ht_flush(RtState *st, HtTable *t, HtError e) {
         bool a = !t->accum.file || msync(t->accum.ptr, t->accum.bytes, MS_SYNC) == 0;
         if (!w || !a) return ht_fail(e, "ERR_IO", !w ? "cannot sync hybrid weights" : "cannot sync hybrid accumulator");
     }
-    for (uint32_t i = 0; i < t->cap; ++i) ht_mark_clean(t, &t->slots[i]);
-    return true;
+    return ht_dirty_call(2, t, NULL, 0, 0, 0) == 0 || ht_fail(e, "ERR_INTERNAL", "hybrid cache dirty clear failed");
 }
 
 static void ht_shutdown(RtState *st) {
@@ -429,21 +459,19 @@ static inline void rt_hybrid_tbe_fork_drop(RtState *st) {
 }
 
 static void ht_batch_free(HtBatch *b) {
-    free(b->unique);
-    free(b->storage);
+    if (b->unique != b->s_unique) free(b->unique);
+    if (b->storage != b->s_storage) free(b->storage);
 }
 
-static bool ht_batch_init(HtBatch *b, HtTable *t, HtError e) {
-    uint32_t max = b->n < t->cap ? b->n : t->cap;
-    uint32_t buckets = ht_bucket_count(max);
-    b->unique = calloc(max ? max : 1u, sizeof(*b->unique));
-    b->storage = malloc(((size_t)b->bags + 1u + b->n + buckets) * sizeof(uint32_t));
+static bool ht_batch_init(HtBatch *b, HtTable *t, uint64_t bp[6], HtError e) {
+    if (ht_as_plan_batch(b->n, b->bags, t->meta.cap, (uint8_t *)bp, 48) != 0)
+        return ht_fail(e, "ERR_INTERNAL", "hybrid batch plan failed");
+    b->b_buckets = (uint32_t)bp[5];
+    b->unique = bp[0] <= 16 ? b->s_unique : malloc((size_t)bp[0] * 32u);
+    b->storage = bp[1] <= 64 ? b->s_storage : malloc((size_t)bp[1] * 4u);
     if (!b->unique || !b->storage) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid CSR scratch");
-    b->offsets = b->storage;
-    b->refs = b->offsets + b->bags + 1;
-    b->hash = b->refs + b->n;
-    memset(b->hash, 0xff, (size_t)buckets * sizeof(uint32_t));
-    return true;
+    b->offsets = b->storage + bp[2], b->refs = b->storage + bp[3], b->hash = b->storage + bp[4];
+    return memset(b->hash, 0xff, (size_t)b->b_buckets * 4u), true;
 }
 
 /* IDs are device tensors and can be produced by any earlier RPC. A run of
@@ -455,12 +483,10 @@ static void ht_dense_invalidate(RtState *st) {
 }
 
 static bool ht_indices_grow(RtCudaStreamsState *ss, HtState *hs, size_t bytes, HtError e) {
-    if (bytes <= hs->index_bytes) return true;
-    size_t cap = 4096;
-    while (cap < bytes) {
-        if (cap > SIZE_MAX / 2u) { cap = bytes; break; }
-        cap *= 2u;
-    }
+    int64_t cap64 = ht_as_geom(0, (int64_t)hs->index_bytes, (int64_t)bytes, 0);
+    if (cap64 == 0) return true;
+    if (cap64 < 0) return ht_fail(e, "ERR_INVALID_ARG", "hybrid index staging buffer overflow");
+    size_t cap = (size_t)cap64;
     void *host = NULL;
     CUresult r = ss->cuMemHostAlloc(&host, cap, 0);
     if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid pinned indices allocation", r);
@@ -472,11 +498,6 @@ static bool ht_indices_grow(RtCudaStreamsState *ss, HtState *hs, size_t bytes, H
     return true;
 }
 
-/* Keep both pieces aligned for mixed i32/i64 CSR tensors. */
-static size_t ht_offset_start(const RtSlot *ix) {
-    return (ix->nbytes + 7u) & ~(size_t)7u;
-}
-
 /* Fence just the producer prefix, not independent dense work after it.
  * The caller must join other streams' producers onto the active stream, as
  * for other tensor verbs. With a nonblocking user stream, the caller must
@@ -486,7 +507,7 @@ static size_t ht_offset_start(const RtSlot *ix) {
 static bool ht_read_indices(RtState *st, const RtSlot *ix, const RtSlot *os, HtError e) {
     HtState *hs = st->hybrid_tbe_state;
     RtCudaStreamsState *ss = st->streams_state;
-    size_t offset_start = ht_offset_start(ix);
+    size_t offset_start = (size_t)ht_as_geom(4, (int64_t)ix->nbytes, 0, 0);
     if (!ht_indices_grow(ss, hs, offset_start + (os ? os->nbytes : 0), e)) return false;
     CUresult r = CUDA_SUCCESS;
     if (hs->dense_stream != st->cu.stream) r = st->cu.cuEventRecord(hs->producer, st->cu.stream);
@@ -496,49 +517,13 @@ static bool ht_read_indices(RtState *st, const RtSlot *ix, const RtSlot *os, HtE
     if (r == CUDA_SUCCESS && ix->nbytes)
         r = st->cu.cuMemcpyDtoHAsync_v2(hs->indices, ix->dev_ptr, ix->nbytes, hs->index_stream);
     if (r == CUDA_SUCCESS && os)
-        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)hs->indices + offset_start, os->dev_ptr, os->nbytes, hs->index_stream);
+        r = st->cu.cuMemcpyDtoHAsync_v2((uint8_t *)hs->indices + offset_start, os->dev_ptr, os->nbytes,
+                                        hs->index_stream);
     if (r == CUDA_SUCCESS) r = st->cu.cuEventRecord(hs->indices_ready, hs->index_stream);
     if (r == CUDA_SUCCESS && ht_wait_event(st, hs->indices_ready, "hybrid index DMA did not complete", e)) return true;
     /* The source handles are still borrowed by DMA when a wait times out. */
     st->poisoned = true;
     return r == CUDA_SUCCESS ? false : ht_cuda_error(e, "hybrid index download", r);
-}
-
-static int64_t ht_index(const void *src, RtDtype dt, uint32_t i) {
-    return dt == DT_I64 ? ((const int64_t *)src)[i] : ((const int32_t *)src)[i];
-}
-
-static bool ht_csr(HtBatch *b, const RtSlot *s, const void *raw, HtError e) {
-    uint32_t prev = 0;
-    for (uint32_t i = 0; i <= b->bags; ++i) {
-        int64_t k = ht_index(raw, s->dtype, i);
-        if (k < prev || k > b->n || (!i && k) || (i == b->bags && k != b->n))
-            return ht_fail(e, "ERR_INVALID_ARG", "hybrid CSR offsets must span the index buffer in order");
-        b->offsets[i] = prev = (uint32_t)k;
-    }
-    return true;
-}
-
-static bool ht_dedup(HtTable *t, HtBatch *b, const RtSlot *s, const void *raw, HtError e) {
-    uint32_t mask = ht_bucket_count(b->n < t->cap ? b->n : t->cap) - 1;
-    for (uint32_t j = 0; j < b->n; ++j) {
-        int64_t key = ht_index(raw, s->dtype, j);
-        if (key < 0 || (uint64_t)key >= t->rows)
-            return ht_fail(e, "ERR_RANGE", "hybrid row index is out of range");
-        uint32_t p = ht_hash((uint64_t)key, mask);
-        while (b->hash[p] != HT_NIL && b->unique[b->hash[p]].key != (uint64_t)key)
-            p = (p + 1) & mask;
-        if (b->hash[p] == HT_NIL) {
-            if (b->used == t->cap)
-                return ht_fail(e, "ERR_RANGE", "hybrid batch has more distinct rows than cache slots");
-            b->hash[p] = b->used;
-            HtRow *slot = ht_find(t, (uint64_t)key);
-            b->misses += !slot;
-            b->unique[b->used++] = (HtUnique){(uint64_t)key, slot, HT_NIL, !slot};
-        }
-        b->refs[j] = b->hash[p];
-    }
-    return true;
 }
 
 static bool ht_index_slot(RtState *st, const RtSlot *s, int64_t max, int64_t min) {
@@ -552,7 +537,8 @@ static bool ht_prepare(RtState *st, HtTable *t, HtBatch *b, uint64_t ids, uint64
         return ht_fail(e, "ERR_INVALID_ARG", "hybrid ids and CSR offsets must be live i32/i64 tensors");
     b->n = (uint32_t)ix->numel;
     b->bags = os ? (uint32_t)os->numel - 1 : 0;
-    if (!ht_batch_init(b, t, e)) return false;
+    uint64_t bp[6] = {0};
+    if (!ht_batch_init(b, t, bp, e)) return false;
     const void *indices = ix->host_ptr, *offsets = os ? os->host_ptr : NULL;
     if (st->is_cuda) {
         HtState *hs = st->hybrid_tbe_state;
@@ -562,51 +548,51 @@ static bool ht_prepare(RtState *st, HtTable *t, HtBatch *b, uint64_t ids, uint64
         if (b->n || os) {
             if (!ht_read_indices(st, ix, os, e)) return false;
             indices = hs->indices;
-            offsets = (const uint8_t *)hs->indices + ht_offset_start(ix);
+            offsets = (const uint8_t *)hs->indices + (size_t)ht_as_geom(4, (int64_t)ix->nbytes, 0, 0);
         }
     }
-    return (!os || ht_csr(b, os, offsets, e)) && ht_dedup(t, b, ix, indices, e);
-}
-
-/* Pin existing hits, then reserve victims from the tail without changing the
- * live mapping. Return the number of dirty victims in the staging list. */
-static uint32_t ht_reserve_victims(HtTable *t, HtBatch *b) {
-    HtRow *victim = t->tail;
-    uint32_t count = 0, *slots = t->stage;
-    for (uint32_t i = 0; i < b->used; ++i)
-        if (!b->unique[i].miss) b->unique[i].slot->pinned = true;
-    for (uint32_t i = 0; i < b->used; ++i) {
-        HtUnique *u = &b->unique[i];
-        if (!u->miss) continue;
-        while (victim->pinned) victim = victim->prev;
-        u->slot = victim;
-        if (victim->dirty) slots[count++] = (uint32_t)(victim - t->slots);
-        victim = victim->prev;
-    }
-    for (uint32_t i = 0; i < b->used; ++i)
-        if (!b->unique[i].miss) b->unique[i].slot->pinned = false;
-    return count;
+    uint64_t p[11] = {os != NULL,  os && os->dtype == DT_I64, ix->dtype == DT_I64, b->n, b->bags, t->rows,
+                      t->meta.cap, t->meta.buckets,           b->b_buckets,        1,    0};
+    int64_t rc = ht_as_prepare_batch((const uint32_t *)indices, (int64_t)ix->nbytes, (const uint32_t *)offsets,
+                                     os ? (int64_t)os->nbytes : 0, (const uint64_t *)t->slots,
+                                     (int64_t)t->meta.cap * 32, t->hash, (int64_t)t->meta.buckets * 4,
+                                     (uint64_t *)b->unique, (int64_t)bp[0] * 32, b->storage, (int64_t)bp[1] * 4, p, 88);
+    if (rc == -1) return ht_fail(e, "ERR_INVALID_ARG", "hybrid CSR offsets must span the index buffer in order");
+    if (rc == -2) return ht_fail(e, "ERR_RANGE", "hybrid row index is out of range");
+    if (rc != 0) return ht_fail(e, "ERR_RANGE", "hybrid batch has more distinct rows than cache slots");
+    b->used = (uint32_t)p[9], b->misses = (uint32_t)p[10];
+    return true;
 }
 
 /* Finish every guarded copy before publishing replacements. */
 static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
     if (!ht_backing_extent(t, e)) return false;
-    uint32_t count = ht_reserve_victims(t, b);
-    if (!ht_writeback_batch(st, t, count, e)) return false;
+    int64_t count = ht_as_reserve_victims((uint8_t *)t->slots, (int64_t)t->meta.cap * 32, (const uint8_t *)&t->meta, 48,
+                                          (uint8_t *)b->unique, (int64_t)b->used * 32, (uint8_t *)t->stage,
+                                          (int64_t)t->stage_bytes, b->used);
+    if (count < 0)
+        return ht_fail(e, st->is_cuda ? "ERR_CUDA" : "ERR_INTERNAL", "hybrid cache victim reservation failed");
+    if (!ht_writeback_batch(st, t, (uint32_t)count, e)) return false;
+    bool direct = !st->is_cuda && !t->weights.file && !t->accum.file;
+    size_t pad = t->stride - t->weight_bytes - (t->readonly ? 0u : 4u);
     uint8_t *dst = t->stage;
     for (uint32_t i = 0; i < b->used; ++i) {
         HtUnique *u = &b->unique[i];
         if (!u->miss) continue;
-        uint32_t ix = (uint32_t)(u->slot - t->slots);
-        if (!st->is_cuda && u->slot->dirty &&
-            !ht_writeback(t, u->slot, (uint8_t *)t->cpu_cache + (size_t)ix * t->stride, e)) return false;
-        memcpy(dst, &ix, 4);
-        memset(dst + 4 + t->weight_bytes, 0, t->stride - t->weight_bytes);
-        if (!ht_copy_backing(dst + 4, (uint8_t *)t->weights.ptr + u->key * t->weight_bytes,
-                             &t->weights, t->weight_bytes, e) ||
-            (!t->readonly && !ht_copy_backing(dst + t->stride, (float *)t->accum.ptr + u->key,
-                                             &t->accum, 4, e))) return false;
-        dst += 4 + t->stride;
+        uint32_t ix = u->slot;
+        uint8_t *row = direct ? (uint8_t *)t->cpu_cache + (size_t)ix * t->stride : dst + 4;
+        if (!st->is_cuda && t->slots[ix].dirty &&
+            !ht_writeback(t, &t->slots[ix], (uint8_t *)t->cpu_cache + (size_t)ix * t->stride, e))
+            return false;
+        if (pad) memset(row + t->weight_bytes, 0, pad);
+        if (!ht_copy_backing(row, (uint8_t *)t->weights.ptr + u->key * t->weight_bytes, &t->weights, t->weight_bytes,
+                             e) ||
+            (!t->readonly && !ht_copy_backing(row + t->stride - 4, (float *)t->accum.ptr + u->key, &t->accum, 4, e)))
+            return false;
+        if (!direct) {
+            memcpy(dst, &ix, 4);
+            dst += 4 + t->stride;
+        }
     }
     return ht_backing_extent(t, e);
 }
@@ -626,8 +612,8 @@ static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
     if (!hs->event_query && st->cu.dl_handle)
         rt_streams_load_opt_sym(st->cu.dl_handle, "cuEventQuery", &hs->event_query);
     if (st->cu.is_mock || !hs->event_query || !ss->cuMemHostAlloc || !ss->cuMemFreeHost || !ss->cuStreamWaitEvent ||
-        !st->cu.cuMemcpyHtoDAsync_v2 || !st->cu.cuMemcpyDtoHAsync_v2 ||
-        !st->cu.cuEventCreate || !st->cu.cuEventRecord || !st->cu.cuEventDestroy_v2)
+        !st->cu.cuMemcpyHtoDAsync_v2 || !st->cu.cuMemcpyDtoHAsync_v2 || !st->cu.cuEventCreate ||
+        !st->cu.cuEventRecord || !st->cu.cuEventDestroy_v2)
         return ht_fail(e, "ERR_UNSUPPORTED", "hybrid cache requires sm_80 CUDA with pinned DMA and events");
     if (hs->module) return true;
     CUresult r = CUDA_SUCCESS;
@@ -650,8 +636,7 @@ static bool ht_cuda_init(RtState *st, HtState *hs, HtError e) {
 static bool ht_fill_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, HtError e) {
     /* Index DMA has already waited on the producer prefix. Cache compute
      * retires synchronously; only prior transfers can still own the slots. */
-    CUresult r = st->cu.cuMemcpyHtoDAsync_v2(t->gpu_stage, t->stage,
-                                            (size_t)b->misses * (4 + t->stride), hs->transfer);
+    CUresult r = st->cu.cuMemcpyHtoDAsync_v2(t->gpu_stage, t->stage, (size_t)b->misses * (4 + t->stride), hs->transfer);
     if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid DMA", r);
     t->pending = true;
     void *params[] = {&t->gpu_cache, &t->gpu_stage, &t->stride};
@@ -666,54 +651,40 @@ static bool ht_fill_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, HtErro
     return ht_cuda_error(e, "hybrid scatter or event", r);
 }
 
-static void ht_fill_cpu(HtTable *t, const HtBatch *b) {
+static bool ht_fill_cpu(HtTable *t, const HtBatch *b, HtError e) {
     const uint8_t *src = t->stage;
-    for (uint32_t i = 0; i < b->misses; ++i) {
-        uint32_t slot;
+    for (uint32_t i = 0, slot = 0; i < b->misses; ++i, src += 4 + t->stride) {
         memcpy(&slot, src, 4);
+        if (slot >= t->meta.cap) return ht_fail(e, "ERR_INTERNAL", "hybrid CPU scatter slot out of range");
         memcpy((uint8_t *)t->cpu_cache + (size_t)slot * t->stride, src + 4, t->stride);
-        src += 4 + t->stride;
     }
+    return true;
 }
 
 static bool ht_resolve(RtState *st, HtState *hs, HtTable *t, HtBatch *b, HtError e) {
     if (b->misses) {
-        if (!ht_stage_drain(st, t, e) || !ht_stage_grow(st, t, (size_t)b->misses * (4 + t->stride), e) ||
-            !ht_gather(st, t, b, e)) return false;
-        if (st->is_cuda) {
-            if (!ht_fill_gpu(st, hs, t, b, e)) return false;
-        } else ht_fill_cpu(t, b);
+        bool direct = !st->is_cuda && !t->weights.file && !t->accum.file;
+        size_t sb = (size_t)b->misses * (direct ? 4u : 4u + t->stride);
+        if (!ht_stage_drain(st, t, e) || !ht_stage_grow(st, t, sb, e) || !ht_gather(st, t, b, e) ||
+            (st->is_cuda ? !ht_fill_gpu(st, hs, t, b, e) : (!direct && !ht_fill_cpu(t, b, e))))
+            return false;
     }
-    for (uint32_t i = 0; i < b->used; ++i) {
-        HtUnique *u = &b->unique[i];
-        if (u->miss) {
-            t->evictions += u->slot->key != UINT64_MAX;
-            ht_mark_clean(t, u->slot);
-            ht_replace(t, u->slot, u->key);
-        }
-        ht_touch(t, u->slot);
-    }
-    t->hits += b->used - b->misses;
-    t->misses += b->misses;
-    return true;
+    return ht_as_resolve_commit((uint8_t *)t->slots, (int64_t)t->meta.cap * 32, (uint8_t *)t->hash,
+                                (int64_t)t->meta.buckets * 4, (uint8_t *)&t->meta, 48, (const uint8_t *)b->unique,
+                                (int64_t)b->used * 32, b->used, b->misses) == 0 ||
+           ht_fail(e, st->is_cuda ? "ERR_CUDA" : "ERR_INTERNAL", "hybrid cache resolve commit failed");
 }
 
 static float ht_load_weight(const HtTable *t, const uint8_t *row, uint32_t d) {
-    if (t->bf16) {
-        uint16_t v;
-        memcpy(&v, row + 2u * d, 2);
-        return rt_bf16_to_f32(v);
-    }
+    uint16_t b16;
     float v;
-    memcpy(&v, row + 4u * d, 4);
-    return v;
+    return t->bf16 ? (memcpy(&b16, row + 2u * d, 2), rt_bf16_to_f32(b16)) : (memcpy(&v, row + 4u * d, 4), v);
 }
 
 static void ht_store_weight(const HtTable *t, uint8_t *row, uint32_t d, float v) {
-    if (t->bf16) {
-        uint16_t bits = rt_f32_to_bf16(v);
-        memcpy(row + 2u * d, &bits, 2);
-    } else memcpy(row + 4u * d, &v, 4);
+    uint16_t b16 = t->bf16 ? rt_f32_to_bf16(v) : 0;
+    if (t->bf16) memcpy(row + 2u * d, &b16, 2);
+    else memcpy(row + 4u * d, &v, 4);
 }
 
 #if defined(__AVX512F__)
@@ -742,6 +713,13 @@ static inline void ht_add_row(float *restrict dst, const uint8_t *row, uint32_t 
         for (; d + 16 <= dim; d += 16)
             _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), _mm512_loadu_ps(row + 4u * d)));
 #endif
+#if defined(__SSE2__)
+        for (; d + 4 <= dim; d += 4) {
+            float tmp[4];
+            memcpy(tmp, row + 4u * d, 16);
+            _mm_storeu_ps(dst + d, _mm_add_ps(_mm_loadu_ps(dst + d), _mm_loadu_ps(tmp)));
+        }
+#endif
         for (; d < dim; ++d) {
             float v;
             memcpy(&v, row + 4u * d, 4);
@@ -757,43 +735,38 @@ typedef struct {
     int mean;
 } HtFwdCpu;
 
+static inline void ht_zero_f32(float *restrict dst, uint32_t dim) {
+    uint32_t d = 0;
+#if defined(__SSE2__)
+    for (__m128 z = _mm_setzero_ps(); d + 4 <= dim; d += 4) _mm_storeu_ps(dst + d, z);
+#endif
+    for (; d < dim; ++d) dst[d] = 0.0f;
+}
+
 /* Each worker writes whole bags and reads only already-resident cache rows. */
 static void ht_fwd_cpu(void *ctx, int tid, int nt) {
     const HtFwdCpu *c = ctx;
     const HtTable *t = c->table;
     const HtBatch *b = c->batch;
-    uint32_t first = b->bags * (unsigned)tid / (unsigned)nt;
-    uint32_t last = b->bags * (unsigned)(tid + 1) / (unsigned)nt;
+    const uint8_t *cache = t->cpu_cache;
+    uint32_t dim = t->dim, stride = t->stride, first = b->bags * (unsigned)tid / (unsigned)nt,
+             last = b->bags * (unsigned)(tid + 1) / (unsigned)nt;
+    bool bf16 = t->bf16;
     for (uint32_t i = first; i < last; ++i) {
         uint32_t beg = b->offsets[i], end = b->offsets[i + 1];
-        float *dst = c->out + (size_t)i * t->dim;
-        memset(dst, 0, 4u * t->dim);
-        for (uint32_t j = beg; j < end; ++j) {
-            size_t slot = (size_t)(b->unique[b->refs[j]].slot - t->slots);
-            const uint8_t *row = (const uint8_t *)t->cpu_cache + slot * t->stride;
-            ht_add_row(dst, row, t->dim, t->bf16);
-        }
-        if (c->mean && end > beg) {
+        float *dst = c->out + (size_t)i * dim;
+        ht_zero_f32(dst, dim);
+        for (uint32_t j = beg; j < end; ++j)
+            ht_add_row(dst, cache + (size_t)b->unique[b->refs[j]].slot * stride, dim, bf16);
+        if (c->mean && end - beg > 1) {
             float inv = 1.0f / (float)(end - beg);
-            for (uint32_t d = 0; d < t->dim; ++d) dst[d] *= inv;
+            uint32_t d = 0;
+#if defined(__SSE2__)
+            for (__m128 vi = _mm_set1_ps(inv); d + 4 <= dim; d += 4)
+                _mm_storeu_ps(dst + d, _mm_mul_ps(_mm_loadu_ps(dst + d), vi));
+#endif
+            for (; d < dim; ++d) dst[d] *= inv;
         }
-    }
-}
-
-/* Each occurrence is linked once, in reverse, to produce ordered per-row
- * CSR chains. Scratch layout matches the device kernel's u32 pairs. */
-static void ht_link(HtBatch *b, uint32_t *unique, uint32_t *links, const HtTable *t) {
-    for (uint32_t i = b->bags; i-- > 0; ) {
-        for (uint32_t j = b->offsets[i + 1]; j-- > b->offsets[i]; ) {
-            HtUnique *u = &b->unique[b->refs[j]];
-            links[2u * j] = i;
-            links[2u * j + 1] = u->head;
-            u->head = j;
-        }
-    }
-    for (uint32_t i = 0; i < b->used; ++i) {
-        unique[2u * i] = (uint32_t)(b->unique[i].slot - t->slots);
-        unique[2u * i + 1] = b->unique[i].head;
     }
 }
 
@@ -855,6 +828,24 @@ static void ht_bwd_row(const HtTable *t, uint8_t *row, const float *g, float lr,
 #if defined(__AVX512F__)
     if (fast) d = ht_update_simd(row, g, t->dim, t->bf16, step);
 #endif
+#if defined(__SSE2__)
+    if (fast && !t->bf16) {
+        __m128 r4 = _mm_set1_ps(step), z4 = _mm_setzero_ps();
+        for (; d + 4 <= t->dim; d += 4) {
+            int m = _mm_movemask_ps(_mm_cmpneq_ps(_mm_loadu_ps(g + d), z4));
+            if (m == 0xf) {
+                float tmp[4];
+                memcpy(tmp, row + 4u * d, 16);
+                _mm_storeu_ps(tmp, _mm_sub_ps(_mm_loadu_ps(tmp), _mm_mul_ps(_mm_loadu_ps(g + d), r4)));
+                memcpy(row + 4u * d, tmp, 16);
+            } else if (m) {
+                for (uint32_t k = 0; k < 4; ++k)
+                    if (g[d + k] != 0.0f)
+                        ht_store_weight(t, row, d + k, ht_load_weight(t, row, d + k) - g[d + k] * step);
+            }
+        }
+    }
+#endif
     for (; d < t->dim; ++d) {
         if (g[d] == 0.0f) continue;
         float change = fast ? g[d] * step : lr * (g[d] / denom);
@@ -872,6 +863,11 @@ static inline void ht_add_grad(float *restrict sum, const float *src, uint32_t d
         __m512 product = _mm512_mul_ps(_mm512_loadu_ps(src + d), factor);
         _mm512_storeu_ps(sum + d, _mm512_add_ps(_mm512_loadu_ps(sum + d), product));
     }
+#endif
+#if defined(__SSE2__)
+    __m128 factor4 = _mm_set1_ps(scale);
+    for (; d + 4 <= dim; d += 4)
+        _mm_storeu_ps(sum + d, _mm_add_ps(_mm_loadu_ps(sum + d), _mm_mul_ps(_mm_loadu_ps(src + d), factor4)));
 #endif
     for (; d < dim; ++d) sum[d] += src[d] * scale;
 }
@@ -900,7 +896,7 @@ static void ht_add_repeated_grad(float *restrict sum, const float *src, uint32_t
  * dispatch. Its offsets already encode the complete ordered traversal. */
 static void ht_bwd_single_cpu(const HtTable *t, const HtBatch *b, const float *grad, int mean, float lr, float eps) {
     float sum[HT_MAX_DIM];
-    memset(sum, 0, 4u * t->dim);
+    ht_zero_f32(sum, t->dim);
     for (uint32_t bag = 0; bag < b->bags; ++bag) {
         uint32_t count = b->offsets[bag + 1] - b->offsets[bag];
         if (!count) continue;
@@ -908,15 +904,15 @@ static void ht_bwd_single_cpu(const HtTable *t, const HtBatch *b, const float *g
         if (count == 1) ht_add_grad(sum, src, t->dim, 1.0f);
         else ht_add_repeated_grad(sum, src, t->dim, mean ? 1.0f / (float)count : 1.0f, count);
     }
-    HtRow *slot = b->unique[0].slot;
-    ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)(slot - t->slots) * t->stride, sum, lr, eps);
-    slot->dirty = true;
+    uint32_t slot = b->unique[0].slot;
+    ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)slot * t->stride, sum, lr, eps);
+    t->slots[slot].dirty = 1;
 }
 
 typedef struct {
     const HtTable *table;
     const HtBatch *batch;
-    const uint32_t *unique, *links;
+    const uint32_t *links;
     const float *grad;
     float lr, eps;
     int mean;
@@ -933,30 +929,22 @@ static void ht_bwd_cpu(void *ctx, int tid, int nt) {
     uint32_t first = b->used * (unsigned)tid / (unsigned)nt;
     uint32_t last = b->used * (unsigned)(tid + 1) / (unsigned)nt;
     for (uint32_t i = first; i < last; ++i) {
-        memset(sum, 0, 4u * t->dim);
-        for (uint32_t j = c->unique[2u * i + 1]; j != HT_NIL; j = links[2u * j + 1]) {
+        uint32_t slot = b->unique[i].slot;
+        ht_zero_f32(sum, t->dim);
+        for (uint32_t j = b->unique[i].head; j != HT_NIL; j = links[2u * j + 1]) {
             uint32_t bag = links[2u * j];
             float scale = c->mean ? 1.0f / (float)(b->offsets[bag + 1] - b->offsets[bag]) : 1.0f;
-            const float *src = c->grad + (size_t)bag * t->dim;
-            ht_add_grad(sum, src, t->dim, scale);
+            ht_add_grad(sum, c->grad + (size_t)bag * t->dim, t->dim, scale);
         }
-        ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)c->unique[2u * i] * t->stride, sum, c->lr, c->eps);
+        ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)slot * t->stride, sum, c->lr, c->eps);
+        t->slots[slot].dirty = 1;
     }
-}
-
-/* Amortize a pool dispatch over enough feature work, and don't start more
- * workers than there are independent units. The pool also caps the fanout. */
-static int ht_cpu_workers(uint64_t features, uint32_t units) {
-    uint32_t nt = (uint32_t)(features / 262144u);
-    if (nt > units) nt = units;
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    return nt > 1 ? (int)nt : 1;
 }
 
 /* Launch over remapped slot indices only. Readiness is a device-side wait;
  * synchronization at the end protects the temporary metadata allocation. */
-static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot *io,
-                           uint32_t mean, uint32_t *work, bool backward, float lr, float eps, HtError e) {
+static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot *io, uint32_t mean, uint32_t *work,
+                           bool backward, float lr, float eps, HtError e) {
     RtCudaStreamsState *ss = st->streams_state;
     /* If a collective is queued before this cache event, don't enter an
      * unbounded cuStreamSynchronize waiting on a dead peer. */
@@ -980,15 +968,14 @@ static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtS
         CUdeviceptr data = p + offsets, links = data + (size_t)b->used * 8;
         uint32_t half = t->bf16;
         if (backward) {
-            void *params[] = {&t->gpu_cache, &p, &data, &links, &io->dev_ptr, &t->stride,
-                              &t->dim, &half, &mean, &lr, &eps};
-            uint32_t threads = t->dim >= 128 ? 128 : (t->dim + 31) & ~31u;
-            r = st->cu.cuLaunchKernel(hs->bwd, b->used, 1, 1, threads, 1, 1,
-                                       t->dim * 4, st->cu.stream, params, NULL);
+            void *params[] = {&t->gpu_cache, &p,    &data, &links, &io->dev_ptr, &t->stride,
+                              &t->dim,       &half, &mean, &lr,    &eps};
+            uint32_t threads = (uint32_t)ht_as_geom(3, (int64_t)t->dim, 0, 0);
+            r = st->cu.cuLaunchKernel(hs->bwd, b->used, 1, 1, threads, 1, 1, t->dim * 4, st->cu.stream, params, NULL);
         } else {
             void *params[] = {&t->gpu_cache, &p, &data, &io->dev_ptr, &t->stride, &t->dim, &half, &mean};
-            r = st->cu.cuLaunchKernel(hs->fwd, b->bags, (t->dim + 127) / 128, 1, 128, 1, 1,
-                                       0, st->cu.stream, params, NULL);
+            r = st->cu.cuLaunchKernel(hs->fwd, b->bags, (t->dim + 127) / 128, 1, 128, 1, 1, 0, st->cu.stream, params,
+                                      NULL);
         }
         if (r == CUDA_SUCCESS) {
             st->cuda_launches++;
@@ -1000,12 +987,12 @@ static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtS
     return r == CUDA_SUCCESS || ht_cuda_error(e, "hybrid CUDA compute", r);
 }
 
-static bool ht_compute(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot *io,
-                       int mean, bool backward, float lr, float eps, HtError e) {
+static bool ht_compute(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot *io, int mean, bool backward, float lr,
+                       float eps, HtError e) {
     if (backward && b->used == 0) return true;
     if (!st->is_cuda && !backward) {
         HtFwdCpu ctx = {t, b, io->host_ptr, mean};
-        int nt = ht_cpu_workers((uint64_t)(b->n + b->bags) * t->dim, b->bags);
+        int nt = (int)ht_as_geom(1, (int64_t)((uint64_t)(b->n + b->bags) * t->dim), (int64_t)b->bags, 0);
         rt_pool_run(&st->pool, nt, ht_fwd_cpu, &ctx);
         return true;
     }
@@ -1013,150 +1000,117 @@ static bool ht_compute(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot 
         ht_bwd_single_cpu(t, b, io->host_ptr, mean, lr, eps);
         return true;
     }
-    size_t off = (size_t)b->bags + 1;
-    size_t rest = backward ? (size_t)(b->used + b->n) * 2 : b->n;
+    size_t off = (size_t)b->bags + 1, rest = backward ? (size_t)(b->used + b->n) * 2 : b->n;
     uint32_t *work = malloc((off + rest) * sizeof(uint32_t));
     if (!work) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid compute scratch");
-    if (st->is_cuda) memcpy(work, b->offsets, off * sizeof(uint32_t));
-    if (backward) ht_link(b, work + off, work + off + 2u * b->used, t);
-    else for (uint32_t j = 0; j < b->n; ++j)
-        work[off + j] = (uint32_t)(b->unique[b->refs[j]].slot - t->slots);
+    if (ht_as_build_work(backward ? 1 : 0, st->is_cuda ? 1 : 0, (const uint8_t *)b->offsets, (int64_t)off * 4,
+                         (const uint8_t *)b->refs, (int64_t)b->n * 4, (uint8_t *)b->unique, (int64_t)b->used * 32,
+                         (uint8_t *)work, (int64_t)(off + rest) * 4, b->bags, b->n, b->used) != 0) {
+        free(work);
+        return ht_fail(e, "ERR_INTERNAL", "hybrid compute work build failed");
+    }
     bool ok = true;
     if (st->is_cuda) ok = ht_compute_gpu(st, hs, t, b, io, (uint32_t)mean, work, backward, lr, eps, e);
     else {
-        HtBwdCpu ctx = {t, b, work + off, work + off + 2u * b->used, io->host_ptr, lr, eps, mean};
-        int nt = ht_cpu_workers((uint64_t)(b->n + b->used) * t->dim, b->used);
+        HtBwdCpu ctx = {t, b, work + off + 2u * b->used, io->host_ptr, lr, eps, mean};
+        int nt = (int)ht_as_geom(1, (int64_t)((uint64_t)(b->n + b->used) * t->dim), b->used, 0);
         rt_pool_run(&st->pool, nt, ht_bwd_cpu, &ctx);
     }
     free(work);
-    if (ok && backward) for (uint32_t i = 0; i < b->used; ++i) b->unique[i].slot->dirty = true;
+    if (ok && backward && st->is_cuda && ht_dirty_call(3, t, b->unique, (int64_t)b->used * 32, b->used, 0) != 0)
+        return ht_fail(e, "ERR_INTERNAL", "hybrid dirty mark failed");
     return ok;
 }
 
-static bool ht_create(RtState *st, char **a, int n, uint64_t *id, HtError e) {
-    uint64_t rows = 0, dim = 0, cap = 0;
-    if (n != 7 || !rt_parse_u64(a[0], &rows) || !rt_parse_u64(a[1], &dim) || !rt_parse_u64(a[2], &cap))
-        return ht_fail(e, "ERR_PARSE", "HYBRID_TBE_CREATE expects rows dim cache_rows dtype backing weights acc");
-    bool bf16 = strcmp(a[3], "bf16") == 0;
-    bool ram = strcmp(a[4], "ram") == 0, ro = strcmp(a[4], "ro") == 0;
-    if ((!bf16 && strcmp(a[3], "f32")) || (!ram && !ro && strcmp(a[4], "rw")) ||
-        (ram != (strcmp(a[5], "-") == 0)) || ((ram || ro) && strcmp(a[6], "-")))
-        return ht_fail(e, "ERR_INVALID_ARG", "hybrid dtype/backing/path mismatch");
-    size_t row_bytes = (size_t)dim * (bf16 ? 2u : 4u);
-    if (!dim || dim > HT_MAX_DIM || !cap || cap > HT_MAX_SLOTS || cap > rows ||
-        rows > RT_MAX_SLOT_BYTES / row_bytes || rows > SIZE_MAX / row_bytes ||
-        (!ro && (rows > RT_MAX_SLOT_BYTES / 4 || rows > SIZE_MAX / 4)))
-        return ht_fail(e, "ERR_RANGE", "hybrid table or cache dimensions out of range");
+static bool ht_create(RtState *st, const HtCmd *cmd, char **a, uint64_t *id, HtError e) {
     HtState *hs = st->hybrid_tbe_state;
     if (!hs) {
         hs = calloc(1, sizeof(*hs));
         if (!hs) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid runtime state");
         st->hybrid_tbe_state = hs;
     }
-    HtTable *t = NULL;
-    for (int i = 0; i < HT_MAX_TABLES; ++i) if (!hs->tables[i].id) { t = &hs->tables[i]; break; }
-    if (!t || hs->serial >= (UINT64_C(1) << 59))
-        return ht_fail(e, "ERR_OOM", "hybrid table handle limit reached");
-    t->rows = rows;
-    t->dim = (uint32_t)dim;
-    t->cap = (uint32_t)cap;
-    t->weight_bytes = (uint32_t)row_bytes;
-    t->stride = ((t->weight_bytes + 3u) & ~3u) + 4;
-    t->bf16 = bf16;
-    t->readonly = ro;
-    if (!ht_open_map(st, &t->weights, a[5], (size_t)rows * row_bytes, ro, e) ||
-        (!ro && !ht_open_map(st, &t->accum, a[6], (size_t)rows * 4, false, e))) goto fail;
-    if (t->accum.file && t->accum.dev == t->weights.dev && t->accum.ino == t->weights.ino) {
-        ht_fail(e, "ERR_INVALID_ARG", "hybrid weights and accumulator files must be distinct");
-        goto fail;
-    }
-    t->buckets = ht_bucket_count(t->cap);
-    t->hash = calloc(t->buckets, sizeof(*t->hash));
-    t->slots = calloc(t->cap, sizeof(*t->slots));
-    if (!t->hash || !t->slots) { ht_fail(e, "ERR_OOM", "cannot allocate hybrid LRU metadata"); goto fail; }
-    t->head = &t->slots[0];
-    t->tail = &t->slots[t->cap - 1];
-    for (uint32_t i = 0; i < t->cap; ++i) {
-        HtRow *s = &t->slots[i];
-        s->key = UINT64_MAX;
-        s->prev = i ? s - 1 : NULL;
-        s->next = i + 1 < t->cap ? s + 1 : NULL;
-    }
+    int64_t tidx = ht_as_find_table((const uint8_t *)hs->tables, (int64_t)sizeof(hs->tables), (int64_t)sizeof(HtTable),
+                                    (int64_t)offsetof(HtTable, id), HT_MAX_TABLES, 0);
+    uint64_t next_id = (uint64_t)ht_as_geom(5, (int64_t)hs->serial, (int64_t)st->handle_seed, 0);
+    if (tidx < 0 || !next_id) return ht_fail(e, "ERR_OOM", "hybrid table handle limit reached");
+    HtTable *t = &hs->tables[tidx];
+    bool ro = (cmd->flags & 4u) != 0;
+    t->rows = cmd->u0, t->dim = (uint32_t)cmd->u1, t->weight_bytes = (uint32_t)cmd->u3, t->stride = (uint32_t)cmd->u4,
+    t->bf16 = (cmd->flags & 1u) != 0, t->readonly = ro;
+    if (!ht_open_map(st, &t->weights, a[5], (size_t)cmd->u6, ro, e) ||
+        (!ro && !ht_open_map(st, &t->accum, a[6], (size_t)cmd->u7, false, e)))
+        return ht_release(st, t), false;
+    if (t->accum.file && t->accum.dev == t->weights.dev && t->accum.ino == t->weights.ino)
+        return ht_release(st, t),
+               ht_fail(e, "ERR_INVALID_ARG", "hybrid weights and accumulator files must be distinct");
+    t->hash = malloc((size_t)cmd->u5 * 4u);
+    t->slots = malloc((size_t)cmd->u2 * 32u);
+    if (!t->hash || !t->slots) return ht_release(st, t), ht_fail(e, "ERR_OOM", "cannot allocate hybrid LRU metadata");
+    if (ht_as_slots_init((uint8_t *)t->slots, (int64_t)cmd->u2 * 32, (uint8_t *)t->hash, (int64_t)cmd->u5 * 4,
+                         (uint8_t *)&t->meta, 48, (int64_t)cmd->u2, (int64_t)cmd->u5) != 0)
+        return ht_release(st, t), ht_fail(e, "ERR_INTERNAL", "hybrid cache slot initialization failed");
     if (st->is_cuda) {
-        if (!ht_cuda_init(st, hs, e)) goto fail;
-        CUresult r = st->cu.cuMemAlloc_v2(&t->gpu_cache, (size_t)t->cap * t->stride);
+        if (!ht_cuda_init(st, hs, e)) return ht_release(st, t), false;
+        CUresult r = st->cu.cuMemAlloc_v2(&t->gpu_cache, (size_t)t->meta.cap * t->stride);
         if (r == CUDA_SUCCESS) r = st->cu.cuEventCreate(&t->ready, 2u);
-        if (r != CUDA_SUCCESS) { ht_cuda_error(e, "hybrid cache allocation", r); goto fail; }
-    } else {
-        t->cpu_cache = calloc(t->cap, t->stride);
-        if (!t->cpu_cache) { ht_fail(e, "ERR_OOM", "cannot allocate hybrid CPU cache"); goto fail; }
-    }
-    /* Table IDs are session-local and never reused, including after FREE. */
-    *id = t->id = (++hs->serial + 1 + st->handle_seed) & ((UINT64_C(1) << 60) - 1);
+        if (r != CUDA_SUCCESS) return ht_release(st, t), ht_cuda_error(e, "hybrid cache allocation", r);
+    } else if (!(t->cpu_cache = calloc(t->meta.cap, t->stride)))
+        return ht_release(st, t), ht_fail(e, "ERR_OOM", "cannot allocate hybrid CPU cache");
+    ++hs->serial;
+    *id = t->id = next_id;
     return true;
-fail:
-    ht_release(st, t);
-    return false;
 }
 
 static HtTable *ht_lookup(RtState *st, uint64_t id) {
     HtState *hs = st->hybrid_tbe_state;
-    if (hs && id) for (int i = 0; i < HT_MAX_TABLES; ++i) if (hs->tables[i].id == id) return &hs->tables[i];
-    return NULL;
+    int64_t i =
+        hs && id ? ht_as_find_table((const uint8_t *)hs->tables, (int64_t)sizeof(hs->tables), (int64_t)sizeof(HtTable),
+                                    (int64_t)offsetof(HtTable, id), HT_MAX_TABLES, (int64_t)id)
+                 : -1;
+    return i >= 0 ? &hs->tables[i] : NULL;
 }
 
 static void ht_stats(RtState *st, const HtTable *t, char *out, size_t n) {
-    double total = (double)t->hits + (double)t->misses;
-    size_t cache = (size_t)t->cap * t->stride;
-    size_t hbm = st->is_cuda ? cache + t->stage_bytes : 0;
-    /* The session-wide pinned index scratch is shared, not per-table. */
-    /* host_bytes includes virtual backing mappings, not resident-set bytes. */
-    size_t host = t->weights.bytes + t->accum.bytes + t->stage_bytes + (st->is_cuda ? 0 : cache) +
-                  t->cap * sizeof(*t->slots) + t->buckets * sizeof(*t->hash);
-    snprintf(out, n, "hits=%" PRIu64 " misses=%" PRIu64 " hit_rate=%.9f evictions=%" PRIu64
-             " dirty_writebacks=%" PRIu64 " hbm_bytes=%zu host_bytes=%zu",
-             t->hits, t->misses, total ? (double)t->hits / total : 0.0, t->evictions, t->writes, hbm, host);
+    double total = (double)t->meta.hits + (double)t->meta.misses;
+    uint64_t bytes[2] = {0};
+    if (ht_as_stats_bytes(st->is_cuda, t->meta.cap, t->stride, t->meta.buckets, (int64_t)t->stage_bytes,
+                          (int64_t)t->weights.bytes, (int64_t)t->accum.bytes, 32, 4, (uint8_t *)bytes, 16) != 0)
+        bytes[0] = bytes[1] = 0;
+    snprintf(out, n,
+             "hits=%" PRIu64 " misses=%" PRIu64 " hit_rate=%.9f evictions=%" PRIu64 " dirty_writebacks=%" PRIu64
+             " hbm_bytes=%zu host_bytes=%zu",
+             t->meta.hits, t->meta.misses, total ? (double)t->meta.hits / total : 0.0, t->meta.evictions,
+             t->meta.writes, (size_t)bytes[0], (size_t)bytes[1]);
 }
 
-typedef enum {
-    HT_PREFETCH, HT_FWD, HT_BWD_ADAGRAD, HT_FREE, HT_STATS, HT_SYNC, HT_FLUSH,
-    HT_CREATE, HT_DENSE, HT_QCOMMS, HT_UNKNOWN
-} HtVerb;
-
-static bool ht_batch_op(RtState *st, HtTable *t, HtVerb verb, char **a, int n, uint64_t *ret, HtError e) {
-    uint64_t ids = 0, off = 0, grad = 0;
-    int mean = 0;
+static bool ht_batch_op(RtState *st, HtTable *t, const HtCmd *cmd, char **a, uint64_t *ret, HtError e) {
     AlienArg lr = {0}, eps = {0};
-    bool compute = verb != HT_PREFETCH, backward = verb == HT_BWD_ADAGRAD;
-    if (n != (backward ? 6 : compute ? 3 : 1) || !rt_parse_u64(a[0], &ids) ||
-        (compute && (!rt_parse_u64(a[1], &off) || !off || !rt_parse_int(a[2], &mean) || mean < 0 || mean > 1)))
-        return ht_fail(e, "ERR_PARSE", "invalid hybrid prefetch or CSR arguments");
-    if (backward && (!rt_parse_u64(a[3], &grad) || !rt_parse_scalar_val(DT_F32, a[4], &lr) ||
-                     !rt_parse_scalar_val(DT_F32, a[5], &eps) || !isfinite(lr.val.f32) ||
-                     !isfinite(eps.val.f32) || lr.val.f32 < 0 || eps.val.f32 <= 0))
+    bool compute = cmd->verb != HT_PREFETCH, backward = cmd->verb == HT_BWD_ADAGRAD;
+    if (backward && (!rt_parse_scalar_val(DT_F32, a[5], &lr) || !rt_parse_scalar_val(DT_F32, a[6], &eps) ||
+                     !isfinite(lr.val.f32) || !isfinite(eps.val.f32) || lr.val.f32 < 0 || eps.val.f32 <= 0))
         return ht_fail(e, "ERR_INVALID_ARG", "hybrid Adagrad needs finite lr >= 0 and eps > 0");
-    if (backward && t->readonly)
-        return ht_fail(e, "ERR_INVALID_ARG", "hybrid backward rejects read-only backing");
-    HtBatch b = {0};
-    bool ok = ht_prepare(st, t, &b, ids, off, e);
+    if (backward && t->readonly) return ht_fail(e, "ERR_INVALID_ARG", "hybrid backward rejects read-only backing");
+    HtBatch b;
+    b.n = b.bags = b.used = b.misses = b.b_buckets = 0, b.unique = NULL, b.storage = b.offsets = b.refs = b.hash = NULL;
+    bool ok = ht_prepare(st, t, &b, cmd->u1, compute ? cmd->u2 : 0, e);
     int os = -1;
     RtSlot *io = NULL;
     int64_t elems = (int64_t)b.bags * t->dim;
     if (ok && backward) {
-        io = rt_lookup_handle(st, grad);
+        io = rt_lookup_handle(st, cmd->u4);
         if (!io || io->is_mmap || rt_slot_is_readonly(io) || io->is_kv_pool || io->is_cuda != st->is_cuda ||
             io->dtype != DT_F32 || io->numel != elems)
             ok = ht_fail(e, "ERR_INVALID_ARG", "hybrid bag gradients must be a matching f32 tensor");
         *ret = b.used;
     }
-    if (ok && verb == HT_FWD) {
+    if (ok && cmd->verb == HT_FWD) {
         os = rt_alloc_slot_ex(st, DT_F32, elems, false, ret, e.msg, e.size);
-        if (os < 0) { strcpy(e.code, "ERR_OOM"); ok = false; }
+        if (os < 0) ok = (strcpy(e.code, "ERR_OOM"), false);
         else io = &st->slots[os];
     }
     HtState *hs = st->hybrid_tbe_state;
     if (ok) ok = ht_resolve(st, hs, t, &b, e);
-    if (ok && compute) ok = ht_compute(st, hs, t, &b, io, mean, backward, lr.val.f32, eps.val.f32, e);
+    if (ok && compute) ok = ht_compute(st, hs, t, &b, io, (int)cmd->u3, backward, lr.val.f32, eps.val.f32, e);
     if (!ok && os >= 0) rt_free_slot_idx(st, os);
     ht_batch_free(&b);
     return ok;
@@ -1164,68 +1118,32 @@ static bool ht_batch_op(RtState *st, HtTable *t, HtVerb verb, char **a, int n, u
 
 /* A preallocated GEMM does not wait for the comm stream. It can be an MLP
  * layer or a DCN projection; active compute-stream ordering is preserved. */
-static bool ht_dense(RtState *st, char **a, int n, HtError e) {
-    uint64_t ah, bh, oh;
-    int m, k, cols, repeats;
-    if (n != 7 || !rt_parse_u64(a[0], &ah) || !rt_parse_u64(a[1], &bh) || !rt_parse_u64(a[2], &oh) ||
-        !rt_parse_int(a[3], &m) || !rt_parse_int(a[4], &cols) || !rt_parse_int(a[5], &k) ||
-        !rt_parse_int(a[6], &repeats) || m <= 0 || cols <= 0 || k <= 0 || repeats <= 0 || repeats > 1024)
-        return ht_fail(e, "ERR_INVALID_ARG", "expected dense input weight output m n k repeats (1..1024)");
+static bool ht_dense(RtState *st, const HtCmd *cmd, HtError e) {
     if (!st->is_cuda || !st->cublas.loaded) return ht_fail(e, "ERR_UNSUPPORTED", "dense helper requires CUDA cuBLAS");
     RtCudaStreamsState *ss = st->streams_state;
     if (ss && st->cu.stream == ss->comm_stream)
         return ht_fail(e, "ERR_INVALID_ARG", "dense helper needs a compute stream, not the comm stream");
-    RtSlot *in = rt_lookup_handle(st, ah), *w = rt_lookup_handle(st, bh), *out = rt_lookup_handle(st, oh);
+    RtSlot *in = rt_lookup_handle(st, cmd->u0), *w = rt_lookup_handle(st, cmd->u1),
+           *out = rt_lookup_handle(st, cmd->u2);
     if (!in || !w || !out || in->is_kv_pool || w->is_kv_pool || out->is_kv_pool)
         return ht_fail(e, "ERR_INVALID_ARG", "dense helper requires live tensor handles");
     HtState *hs = st->hybrid_tbe_state;
     if (hs && hs->producer && hs->dense_stream != st->cu.stream) {
-        /* GEMM only writes float slots, which do not alias integer slots.
-         * The serial dispatcher invalidates the fence on any other producer
-         * RPC. Neither BATCH nor graph capture can contain a hybrid verb. */
         CUresult r = st->cu.cuEventRecord(hs->producer, st->cu.stream);
         if (r != CUDA_SUCCESS) return ht_cuda_error(e, "hybrid dense prefix", r);
         hs->dense_stream = st->cu.stream;
     }
-    for (int i = 0; i < repeats; ++i) {
-        if (!rt_cublas_gemm(st, in, w, out, m, cols, k, false, false, e.msg, e.size)) {
-            strcpy(e.code, "ERR_CUBLAS");
-            return false;
-        }
-    }
+    for (int i = 0; i < (int)cmd->u6; ++i)
+        if (!rt_cublas_gemm(st, in, w, out, (int)cmd->u3, (int)cmd->u4, (int)cmd->u5, false, false, e.msg, e.size))
+            return strcpy(e.code, "ERR_CUBLAS"), false;
     return true;
-}
-
-#define HT_QMAX RT_NCCL_PRECONNECT_MAX_WORLD
-
-typedef struct {
-    uint64_t send[HT_QMAX], recv[HT_QMAX];
-} HtSplits;
-
-/* The counts are rows; the offsets are byte offsets into encoded tensors.
- * Count parsing cannot overrun the slot, including the aggregate split sum. */
-static bool ht_splits(const char *s, unsigned w, size_t row_bytes, size_t total,
-                      uint64_t *counts, size_t *off) {
-    off[0] = 0;
-    for (unsigned i = 0; i < w; ++i) {
-        const char *end = strchr(s, ',');
-        size_t n = end ? (size_t)(end - s) : strlen(s);
-        char tok[21];
-        if (!n || n >= sizeof(tok) || (!!end != (i + 1 < w))) return false;
-        memcpy(tok, s, n);
-        tok[n] = 0;
-        if (!rt_parse_u64(tok, &counts[i]) || counts[i] > (total - off[i]) / row_bytes) return false;
-        off[i + 1] = off[i] + (size_t)counts[i] * row_bytes;
-        if (end) s = end + 1;
-    }
-    return off[w] == total;
 }
 
 /* First validate the standard NCCL operation header (seq, codec and stride).
  * Then all-gather the split descriptors and check the entire transpose on
  * every rank before any variable-size point-to-point transfer is issued. */
-static bool ht_qschedule(RtState *st, RtDistGroup *pg, int pgid, int64_t seq, int dim, RtDtype dt,
-                         const HtSplits *mine, HtError e) {
+static bool ht_qschedule(RtState *st, RtDistGroup *pg, int pgid, int64_t seq, int dim, RtDtype dt, const HtSplits *mine,
+                         HtError e) {
     int w = pg->world_size;
     HtSplits all[HT_QMAX];
     if (w == 1) all[0] = *mine;
@@ -1234,14 +1152,12 @@ static bool ht_qschedule(RtState *st, RtDistGroup *pg, int pgid, int64_t seq, in
         if (!dist_nccl_preflight(st, pg, &pf, true, NULL, e.code, e.msg, e.size)) return false;
         CUdeviceptr dev = 0;
         size_t allocated = 0, rec = sizeof(*mine), bytes = rec * (size_t)w;
-        if (!rt_cuda_alloc_dev(st, bytes, &dev, &allocated)) {
-            rt_nccl_abort_comm(pg);
-            return ht_fail(e, "ERR_OOM", "cannot allocate QComms schedule buffer");
-        }
+        if (!rt_cuda_alloc_dev(st, bytes, &dev, &allocated))
+            return rt_nccl_abort_comm(pg), ht_fail(e, "ERR_OOM", "cannot allocate QComms schedule buffer");
         CUdeviceptr src = dev + (size_t)pg->rank * rec;
         bool ok = st->cu.cuMemcpyHtoD_v2(src, mine, rec) == CUDA_SUCCESS &&
-                  g_nccl.ncclAllGather((const void *)(uintptr_t)src, (void *)(uintptr_t)dev, rec,
-                                       ncclUint8, pg->nccl_comm, st->cu.stream) == ncclSuccess;
+                  g_nccl.ncclAllGather((const void *)(uintptr_t)src, (void *)(uintptr_t)dev, rec, ncclUint8,
+                                       pg->nccl_comm, st->cu.stream) == ncclSuccess;
         if (!ok) {
             rt_nccl_abort_drain(st, pg);
             ht_fail(e, "ERR_DIST_NCCL", "QComms split all-gather failed");
@@ -1255,30 +1171,30 @@ static bool ht_qschedule(RtState *st, RtDistGroup *pg, int pgid, int64_t seq, in
         rt_cuda_free_dev(st, dev, allocated);
         if (!ok) return false;
     }
-    for (int from = 0; from < w; ++from) for (int to = 0; to < w; ++to) {
-        if (all[from].send[to] != all[to].recv[from]) {
-            if (w > 1) rt_nccl_abort_comm(pg);
-            return ht_fail(e, "ERR_DIST_SCHEDULE_MISMATCH", "QComms send/receive splits disagree");
-        }
+    if (ht_as_verify_qschedule((const uint8_t *)all, (int64_t)sizeof(all), (int64_t)w) == 0) {
+        if (w > 1) rt_nccl_abort_comm(pg);
+        return ht_fail(e, "ERR_DIST_SCHEDULE_MISMATCH", "QComms send/receive splits disagree");
     }
     return true;
 }
 
 static bool ht_qexchange(RtState *st, RtDistGroup *pg, CUstream comm, CUdeviceptr in, CUdeviceptr out,
-                          const size_t *so, const size_t *ro) {
+                         const uint64_t *so, const uint64_t *ro) {
     int r = pg->rank, w = pg->world_size;
-    size_t local = so[r + 1] - so[r];
+    size_t local = (size_t)(so[r + 1] - so[r]);
     if (local && st->cu.cuMemcpyDtoDAsync_v2(out + ro[r], in + so[r], local, comm) != CUDA_SUCCESS) return false;
     if (w == 1) return true;
     if (g_nccl_p2p.ncclGroupStart() != ncclSuccess) return false;
     bool ok = true;
     for (int k = 1; k < w; ++k) {
         int to = (r + k) % w, from = (r - k + w) % w;
-        size_t ns = so[to + 1] - so[to], nr = ro[from + 1] - ro[from];
-        if (ns && g_nccl_p2p.ncclSend((const void *)(uintptr_t)(in + so[to]), ns, ncclUint8, to,
-                                     pg->nccl_comm, comm) != ncclSuccess) ok = false;
-        if (nr && g_nccl_p2p.ncclRecv((void *)(uintptr_t)(out + ro[from]), nr, ncclUint8, from,
-                                     pg->nccl_comm, comm) != ncclSuccess) ok = false;
+        size_t ns = (size_t)(so[to + 1] - so[to]), nr = (size_t)(ro[from + 1] - ro[from]);
+        if (ns && g_nccl_p2p.ncclSend((const void *)(uintptr_t)(in + so[to]), ns, ncclUint8, to, pg->nccl_comm, comm) !=
+                      ncclSuccess)
+            ok = false;
+        if (nr && g_nccl_p2p.ncclRecv((void *)(uintptr_t)(out + ro[from]), nr, ncclUint8, from, pg->nccl_comm, comm) !=
+                      ncclSuccess)
+            ok = false;
     }
     return g_nccl_p2p.ncclGroupEnd() == ncclSuccess && ok;
 }
@@ -1300,114 +1216,154 @@ static bool ht_qproducer(RtState *st, RtCudaStreamsState *ss, int wait, HtError 
 /* BF16 elements or packed rows with a little-endian f32 scale followed by
  * signed int8 codes. For asynchronous calls the caller owns both slot
  * lifetimes and must not free, recycle, or use them until completion. */
-static bool ht_qcomms(RtState *st, char **a, int n, HtError e) {
-    int pgid, dim, wait, done;
-    int64_t seq;
-    uint64_t in_h, out_h;
-    if (n != 10 || !rt_parse_int(a[0], &pgid) || !rt_parse_i64(a[1], &seq) || seq < 0 ||
-        !rt_parse_u64(a[2], &in_h) || !rt_parse_u64(a[3], &out_h) ||
-        !rt_parse_int(a[5], &dim) || dim < 1 || dim > (int)HT_MAX_DIM ||
-        !rt_parse_int(a[6], &wait) || !rt_parse_int(a[7], &done))
-        return ht_fail(e, "ERR_PARSE", "invalid hybrid QComms arguments");
-    RtDtype dt = strcmp(a[4], "bf16") == 0 ? DT_BF16 : DT_U8;
-    if (dt == DT_U8 && strcmp(a[4], "int8")) return ht_fail(e, "ERR_INVALID_ARG", "QComms codec must be bf16 or int8");
+static bool ht_qcomms(RtState *st, const HtCmd *cmd, char **a, HtError e) {
+    int pgid = (int)cmd->u0, dim = (int)cmd->u5, wait = (int)cmd->u6, done = (int)cmd->u7;
+    RtDtype dt = (RtDtype)cmd->u4;
     if (!st->is_cuda || !st->cu.cuMemcpyDtoDAsync_v2 || !st->cu.cuEventRecord)
         return ht_fail(e, "ERR_UNSUPPORTED", "hybrid QComms requires CUDA async copies and events");
     RtDistGroup *pg = rt_p2p_group(st, pgid, e.code, e.msg, e.size);
     if (!pg) return false;
     if (pg->world_size > HT_QMAX) return ht_fail(e, "ERR_UNSUPPORTED", "QComms requires preconnected NCCL peers");
-    RtSlot *in = rt_lookup_handle(st, in_h), *out = rt_lookup_handle(st, out_h);
+    RtSlot *in = rt_lookup_handle(st, cmd->u2), *out = rt_lookup_handle(st, cmd->u3);
     if (!in || !out || !in->is_cuda || !out->is_cuda || in->is_kv_pool || out->is_kv_pool || in == out ||
         in->dtype != dt || out->dtype != dt)
         return ht_fail(e, "ERR_INVALID_ARG", "QComms requires distinct encoded CUDA tensors");
-    size_t row = dt == DT_BF16 ? (size_t)dim * 2 : (size_t)dim + 4;
     HtSplits counts = {0};
-    size_t so[HT_QMAX + 1], ro[HT_QMAX + 1];
+    uint64_t so[HT_QMAX + 1], ro[HT_QMAX + 1];
     unsigned w = (unsigned)pg->world_size;
-    if (!ht_splits(a[8], w, row, in->nbytes, counts.send, so) ||
-        !ht_splits(a[9], w, row, out->nbytes, counts.recv, ro))
+    if (!ht_as_parse_splits((const uint8_t *)a[8], (int64_t)strlen(a[8]), w, (int64_t)cmd->flags, (int64_t)in->nbytes,
+                            (uint8_t *)counts.send, 128, (uint8_t *)so, 136) ||
+        !ht_as_parse_splits((const uint8_t *)a[9], (int64_t)strlen(a[9]), w, (int64_t)cmd->flags, (int64_t)out->nbytes,
+                            (uint8_t *)counts.recv, 128, (uint8_t *)ro, 136))
         return ht_fail(e, "ERR_INVALID_ARG", "QComms counts must span encoded tensors exactly");
     RtCudaStreamsState *ss = rt_streams_ensure(st, e.code, e.msg, e.size);
     if (!ss || !rt_streams_ensure_comm(st, ss, e.code, e.msg, e.size) ||
         !rt_streams_check_event_opt(ss, wait, "wait", e.code, e.msg, e.size) ||
-        !rt_streams_check_event_opt(ss, done, "done", e.code, e.msg, e.size)) return false;
+        !rt_streams_check_event_opt(ss, done, "done", e.code, e.msg, e.size))
+        return false;
     if (wait && !ss->event_recorded[wait]) return ht_fail(e, "ERR_INVALID_ARG", "QComms wait event was not recorded");
     if (st->cu.stream == ss->comm_stream)
         return ht_fail(e, "ERR_INVALID_ARG", "QComms requires an independent active compute stream");
     if (w > 1 && !rt_streams_wait_comm(st, false))
         return ht_fail(e, "ERR_DIST_TIMEOUT", "QComms previous transfer has not finished");
-    if (!ht_qschedule(st, pg, pgid, seq, dim, dt, &counts, e)) return false;
+    if (!ht_qschedule(st, pg, pgid, (int64_t)cmd->u1, dim, dt, &counts, e)) return false;
     if (ht_qproducer(st, ss, wait, e) && ht_qexchange(st, pg, ss->comm_stream, in->dev_ptr, out->dev_ptr, so, ro) &&
         (done ? rt_streams_record_event_on(st, ss, ss->comm_stream, done, e.code, e.msg, e.size)
-              : rt_streams_wait_comm(st, false))) return true;
-    /* Peers may have enqueued a matching transfer. For a self-copy, just
-     * drain local work without aborting any communicator. */
+              : rt_streams_wait_comm(st, false)))
+        return true;
     if (w > 1) rt_nccl_abort_comm(pg);
     if (!rt_streams_wait_comm(st, w > 1)) st->poisoned = true;
     return ht_fail(e, "ERR_DIST_NCCL", "QComms grouped exchange or completion failed");
 }
 
-static bool ht_table_dispatch(RtState *st, HtVerb verb, char **a, int n, uint64_t *value,
-                               bool *numeric, char *payload, size_t size, HtError e) {
-    uint64_t id = 0;
-    if (n < 1 || !rt_parse_u64(a[0], &id)) return ht_fail(e, "ERR_PARSE", "hybrid table id required");
-    HtTable *t = ht_lookup(st, id);
+static bool ht_cmd_fail(HtError e, int64_t err) {
+    static const char *const msgs[] = {NULL,
+                                       "unknown HYBRID_TBE verb",
+                                       "HYBRID_TBE_CREATE expects rows dim cache_rows dtype backing weights acc",
+                                       "hybrid dtype/backing/path mismatch",
+                                       "hybrid table or cache dimensions out of range",
+                                       "expected dense input weight output m n k repeats (1..1024)",
+                                       "invalid hybrid QComms arguments",
+                                       "QComms codec must be bf16 or int8",
+                                       "hybrid table id required",
+                                       "invalid hybrid prefetch or CSR arguments",
+                                       "hybrid Adagrad needs finite lr >= 0 and eps > 0",
+                                       "hybrid FREE expects table [discard]",
+                                       "hybrid verb takes one table id"};
+    if (err < 1 || err > 12) err = 1;
+    const char *c = err == 4 ? "ERR_RANGE" : ((1u << err) & 0x4a8u) ? "ERR_INVALID_ARG" : "ERR_PARSE";
+    return ht_fail(e, c, msgs[err]);
+}
+
+static bool ht_table_dispatch(RtState *st, const HtCmd *cmd, char **a, uint64_t *value, bool *numeric, char *payload,
+                              size_t size, HtError e) {
+    HtTable *t = ht_lookup(st, cmd->u0);
     if (!t) return ht_fail(e, "ERR_STALE_HANDLE", "stale hybrid table id");
-    if (verb == HT_PREFETCH || verb == HT_FWD || verb == HT_BWD_ADAGRAD) {
-        *numeric = verb != HT_PREFETCH;
-        return ht_batch_op(st, t, verb, a + 1, n - 1, value, e);
-    }
-    if (verb == HT_FREE) {
-        bool discard = n == 2 && strcmp(a[1], "discard") == 0;
-        if (n != 1 && !discard) return ht_fail(e, "ERR_PARSE", "hybrid FREE expects table [discard]");
-        if (!(discard ? ht_stage_drain(st, t, e) : ht_flush(st, t, e))) return false;
-        ht_release(st, t);
-        return true;
-    }
-    if (n != 1) return ht_fail(e, "ERR_PARSE", "hybrid verb takes one table id");
-    if (verb == HT_STATS) { ht_stats(st, t, payload, size); return true; }
-    if (verb == HT_SYNC) return ht_stage_drain(st, t, e);
-    if (verb == HT_FLUSH) return ht_flush(st, t, e);
-    return ht_fail(e, "ERR_PARSE", "unknown HYBRID_TBE verb");
+    if (cmd->arg_err) return ht_cmd_fail(e, cmd->arg_err);
+    if (cmd->verb <= HT_BWD_ADAGRAD) return *numeric = cmd->verb != HT_PREFETCH, ht_batch_op(st, t, cmd, a, value, e);
+    if (cmd->verb == HT_FREE)
+        return (cmd->flags ? ht_stage_drain(st, t, e) : ht_flush(st, t, e)) ? (ht_release(st, t), true) : false;
+    if (cmd->verb == HT_STATS) return ht_stats(st, t, payload, size), true;
+    return cmd->verb == HT_SYNC    ? ht_stage_drain(st, t, e)
+           : cmd->verb == HT_FLUSH ? ht_flush(st, t, e)
+                                   : ht_fail(e, "ERR_PARSE", "unknown HYBRID_TBE verb");
 }
 
-/* Identify the verb before inspecting its arguments or looking up a table. */
-static HtVerb ht_parse_verb(const char *suffix) {
-    static const char *const names[HT_UNKNOWN] = {
-        [HT_PREFETCH] = "PREFETCH", [HT_FWD] = "FWD", [HT_BWD_ADAGRAD] = "BWD_ADAGRAD",
-        [HT_FREE] = "FREE", [HT_STATS] = "STATS", [HT_SYNC] = "SYNC", [HT_FLUSH] = "FLUSH",
-        [HT_CREATE] = "CREATE", [HT_DENSE] = "DENSE", [HT_QCOMMS] = "QCOMMS"
-    };
-    for (HtVerb v = 0; v < HT_UNKNOWN; ++v) if (names[v] && !strcmp(suffix, names[v])) return v;
-    return HT_UNKNOWN;
+static uint8_t *ht_pack_args_heap(char **args, int pack_n, int opaque_at, size_t *out_len, HtError e) {
+    size_t total = 0, apos = 0;
+    for (int i = 0; i < pack_n; ++i) {
+        const char *s = args[i] ? args[i] : "";
+        size_t sl = (i >= opaque_at && !(s[0] == '-' && s[1] == 0)) ? 1u : strlen(s);
+        if (sl > SIZE_MAX - 1u - total) return ht_fail(e, "ERR_OOM", "OOM packing HYBRID_TBE arguments"), NULL;
+        total += sl + 1u;
+    }
+    uint8_t *hbuf = (uint8_t *)malloc(total);
+    if (!hbuf) return ht_fail(e, "ERR_OOM", "OOM packing HYBRID_TBE arguments"), NULL;
+    for (int i = 0; i < pack_n; ++i) {
+        const char *s = args[i] ? args[i] : "";
+        if (i >= opaque_at && !(s[0] == '-' && s[1] == 0)) s = "p";
+        size_t sl = strlen(s) + 1u;
+        memcpy(hbuf + apos, s, sl), apos += sl;
+    }
+    return *out_len = apos, hbuf;
 }
 
-RT_NOINLINE static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                           char *payload, size_t size, char *code, char *msg, size_t msg_size) {
-    static const char prefix[] = "HYBRID_TBE_";
-    if (strncmp(verb, prefix, sizeof(prefix) - 1)) return 0;
+static void ht_fmt_u64(char *dst, size_t size, uint64_t v) {
+    char rev[24];
+    size_t n = 0, k = 0;
+    do rev[n++] = (char)('0' + (v % 10u));
+    while ((v /= 10u));
+    if (size) {
+        for (k = n < size - 1u ? n : size - 1u; k--;) dst[k] = rev[n - 1u - k];
+        dst[n < size - 1u ? n : size - 1u] = 0;
+    }
+}
+
+RT_NOINLINE static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
+                                       size_t size, char *code, char *msg, size_t msg_size) {
+    if (strncmp(verb, "HYBRID_TBE_", 11) != 0) return 0;
+    HtCmd cmd = {0};
     HtError e = {code, msg, msg_size};
-    HtVerb op = ht_parse_verb(verb + sizeof(prefix) - 1);
-    if (op == HT_UNKNOWN) {
-        ht_fail(e, "ERR_PARSE", "unknown HYBRID_TBE verb");
-        return -1;
-    }
+    size_t vlen = 11u;
+    while (verb[vlen]) ++vlen;
     if (st->cu.is_capturing) {
-        ht_fail(e, "ERR_CAPTURE", "hybrid cache and QComms cannot run during graph capture");
-        return -1;
+        int64_t cprc =
+            ht_as_parse_cmd((const uint8_t *)verb, (int64_t)vlen, NULL, 0, -1, (uint8_t *)&cmd, (int64_t)sizeof(cmd));
+        if (cprc < 0) return 0;
+        return cmd.verb == HT_UNKNOWN
+                   ? (ht_cmd_fail(e, 1), -1)
+                   : (ht_fail(e, "ERR_CAPTURE", "hybrid cache and QComms cannot run during graph capture"), -1);
     }
+    char **args = toks + 3;
+    int n = ntoks > 3 ? ntoks - 3 : 0, pack_n = n < 10 ? n : 10;
+    int opaque_at = (vlen == 17 && verb[11] == 'C') || (vlen == 22 && verb[11] == 'B') ? 5
+                    : (vlen == 17 && verb[11] == 'Q')                                  ? 8
+                                                                                       : 10;
+    uint8_t sbuf[512], *abuf = sbuf, *hbuf = NULL;
+    size_t apos = 0;
+    for (int i = 0; i < pack_n; ++i) {
+        const char *s = args[i] ? args[i] : "";
+        if (i >= opaque_at && !(s[0] == '-' && s[1] == 0)) s = "p";
+        size_t beg = apos;
+        while (apos < sizeof(sbuf) && (sbuf[apos++] = (uint8_t)*s) != 0) ++s;
+        if (apos == beg || sbuf[apos - 1u] != 0) {
+            if (!(abuf = hbuf = ht_pack_args_heap(args, pack_n, opaque_at, &apos, e))) return -1;
+            break;
+        }
+    }
+    int64_t prc = ht_as_parse_cmd((const uint8_t *)verb, (int64_t)vlen, abuf, (int64_t)apos, (int64_t)n,
+                                  (uint8_t *)&cmd, (int64_t)sizeof(cmd));
+    free(hbuf);
+    if (prc < 0 || cmd.err) return ht_cmd_fail(e, prc < 0 ? 1 : cmd.err), -1;
     uint64_t value = 0;
     bool numeric = false, ok;
-    char **args = toks + 3;
-    int n = ntoks - 3;
-    if (op == HT_CREATE) {
-        numeric = true;
-        ok = ht_create(st, args, n, &value, e);
-    } else if (op == HT_DENSE) ok = ht_dense(st, args, n, e);
-    else if (op == HT_QCOMMS) ok = ht_qcomms(st, args, n, e);
-    else ok = ht_table_dispatch(st, op, args, n, &value, &numeric, payload, size, e);
+    if (cmd.verb == HT_CREATE) ok = (numeric = true, ht_create(st, &cmd, args, &value, e));
+    else
+        ok = cmd.verb == HT_DENSE    ? ht_dense(st, &cmd, e)
+             : cmd.verb == HT_QCOMMS ? ht_qcomms(st, &cmd, args, e)
+                                     : ht_table_dispatch(st, &cmd, args, &value, &numeric, payload, size, e);
     if (!ok) return -1;
-    if (numeric) snprintf(payload, size, "%" PRIu64, value);
+    if (numeric) ht_fmt_u64(payload, size, value);
     return 1;
 }
 
