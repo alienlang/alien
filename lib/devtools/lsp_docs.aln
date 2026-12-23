@@ -1,10 +1,10 @@
-;;; lib/lsp_docs.aln -- Internal embedded builtin/keyword documentation table and api-reference text helpers
+;;; lib/devtools/lsp_docs.aln -- Internal embedded builtin/keyword documentation table and api-reference text helpers
 ;;;
-;;; Macro-free, 100% pure helper module imported only by lib/lsp.aln, which keeps the public BDoc type,
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/lsp.aln, which keeps the public BDoc type,
 ;;; core-bdocs and parse-api-docs.
 
-(module lsp_docs
-  (import lsp_util)
+(module devtools.lsp_docs
+  (import devtools.lsp_util)
   (export core-table strip-links strip-ticks api-doc-rows)
 
   ;; Embedded docs (name|signature|capability|description per line; an empty capability marks a keyword), used

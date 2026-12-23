@@ -2705,15 +2705,15 @@
 ;; Section semver: zero-caps compile check of semver and its pure suite in every mode and on AArch64.
 (def run-semver (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "semver"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "devtools.semver"))
     (run-modes repo-dir alien "semver --strict-types --caps none" "tests/stdlib/text/semver_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "semver --strict-types --caps none --check-contracts" "tests/stdlib/text/semver_test.aln"
       (list "--strict-types" "--caps" "none" "--check-contracts") "ALL_TESTS_PASSED" (list 'o1))
     (run-reject-check repo-dir alien tmp-dir "rej_t12_semver_seal.aln"
-      "Wave-T12: semver/SemVer encapsulation seal rejects put mutation"
-      "(import semver :as sv)\n(def bad ((v sv/SemVer)) -> sv/SemVer (put v 1 -1))\n(def main () -> i64 0)\n"
-      "put cannot mutate or forge struct/ADT value of type semver/semver")
+      "Wave-T12: devtools.semver/SemVer encapsulation seal rejects put mutation"
+      "(import devtools.semver :as sv)\n(def bad ((v sv/SemVer)) -> sv/SemVer (put v 1 -1))\n(def main () -> i64 0)\n"
+      "put cannot mutate or forge struct/ADT value of type devtools.semver/semver")
     (run-pure-a64 repo-dir alien tmp-dir "semver" "tests/stdlib/text/semver_test.aln")))
 
 ;; Section http1: zero-caps compile check of http1, its pure RFC 9110/9112 suite in every mode and on AArch64,

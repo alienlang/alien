@@ -1,9 +1,9 @@
-;;; lib/lsp_util.aln -- Internal byte, string, wire-header, position and URI helpers of lsp
+;;; lib/devtools/lsp_util.aln -- Internal byte, string, wire-header, position and URI helpers of lsp
 ;;;
-;;; Macro-free, 100% pure leaf module imported only by lib/lsp.aln (and its internal siblings). It operates on
+;;; Macro-free, 100% pure leaf module imported only by lib/devtools/lsp.aln (and its internal siblings). It operates on
 ;;; primitive values (str, i64, vec, list) so lsp keeps every public type, export and macro.
 
-(module lsp_util
+(module devtools.lsp_util
   (import result :as r)
   (import common_util :as _cu)
   (import json_scan :as scan)

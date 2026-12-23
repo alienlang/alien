@@ -1,9 +1,9 @@
-;;; lib/prof_text.aln -- Internal byte, string, integer-formatting and escaping helpers of prof
+;;; lib/devtools/prof_text.aln -- Internal byte, string, integer-formatting and escaping helpers of prof
 ;;;
-;;; Macro-free, 100% pure leaf module imported only by lib/prof.aln (and its internal siblings); it operates on
+;;; Macro-free, 100% pure leaf module imported only by lib/devtools/prof.aln (and its internal siblings); it operates on
 ;;; primitive values so prof keeps every public type, export and macro.
 
-(module prof_text
+(module devtools.prof_text
   (export digit-p ws-p skip-ws trim-end starts-p ends-p has-p split-lines-loop split-byte last-index last-byte
           count-byte last-component sep1 uint-loop hex-val hex-loop parse-hex pad-left pad-right cap59 sat-add
           commas-loop abs-digits mul-div-pos utf8-len utf8-enc nonchar-p esc-loop plain-p clean-p clean-name fit-label

@@ -1,5 +1,5 @@
 ;;; Strict SemVer 2.0.0 versions, Cargo/npm range requirements and a deterministic dependency resolver.
-(module semver
+(module devtools.semver
   (import result :as r)
   (export SemVerComp SemVer semver-major semver-minor semver-patch semver-pre semver-build semver-max-component
           semver-parse semver-valid? semver-format semver-cmp semver-eq? semver-lt?
