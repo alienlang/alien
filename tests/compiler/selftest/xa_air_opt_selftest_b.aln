@@ -563,105 +563,41 @@
     "      (ret acc)))\n"
     (xa-air-opt-licm-st-press-src)))
 
-;; A loop carrying ten `i64` values next to a live invariant vector: its optional length load pushes GP pressure
-;; past the x86-64 call-free cap (11), so it stays in the body; companion fixtures verify dead-base exemption,
-;; target-aware AArch64/Wasm32 caps, call-free `sv-nomv-a64`, and copy-alias/pwf/cold-exit precision.
+;; AIR-L text of the ten-`i64` LICM pressure loop `name` (extra func attrs `tag`, optional live `el` vector load).
+(def- xa-air-opt-licm-st-press-fn (name tag el)
+  (cat
+    "  (func " name " ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div)" tag ")\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    (if el "      (= (el i64) (l.load (type i64) v (i 11)))\n" "")
+    "      (= (b2 i64) (l.add b lp))\n"
+    "      (= (c2 i64) (l.add c b))\n"
+    "      (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d))\n"
+    "      (= (f2 i64) (l.add f e))\n"
+    "      (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g))\n"
+    "      (= (j2 i64) (l.add j h))\n"
+    (if el "      (= (m1 i64) (l.add m j))\n      (= (m2 i64) (l.add m1 el))\n" "      (= (m2 i64) (l.add m j))\n")
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done ()\n"
+    "      (ret m)))\n"))
+
+;; LICM GP-pressure fixtures: ten live `i64`s by an invariant vector keep its length load in the body (x86-64 cap 11);
+;; companions cover dead-base, AArch64/Wasm32 caps, call-free `sv-nomv-a64` and copy-alias/pwf/cold-exit precision.
 (def xa-air-opt-licm-st-press-src ()
   (cat
-    "  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read div))\n"
-    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
-    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
-    "      (= (cc b1) (l.lt i n))\n"
-    "      (br cc body done))\n"
-    "    (block body ()\n"
-    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
-    "      (= (b2 i64) (l.add b lp))\n"
-    "      (= (c2 i64) (l.add c b))\n"
-    "      (= (d2 i64) (l.add d c))\n"
-    "      (= (e2 i64) (l.add e d))\n"
-    "      (= (f2 i64) (l.add f e))\n"
-    "      (= (g2 i64) (l.add g f))\n"
-    "      (= (h2 i64) (l.add h g))\n"
-    "      (= (j2 i64) (l.add j h))\n"
-    "      (= (m1 i64) (l.add m j))\n"
-    "      (= (m2 i64) (l.add m1 el))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
-    "    (block done ()\n"
-    "      (ret m)))\n"
-    "  (func licm_press_dead_base ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read div))\n"
-    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
-    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
-    "      (= (cc b1) (l.lt i n))\n"
-    "      (br cc body done))\n"
-    "    (block body ()\n"
-    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (b2 i64) (l.add b lp))\n"
-    "      (= (c2 i64) (l.add c b))\n"
-    "      (= (d2 i64) (l.add d c))\n"
-    "      (= (e2 i64) (l.add e d))\n"
-    "      (= (f2 i64) (l.add f e))\n"
-    "      (= (g2 i64) (l.add g f))\n"
-    "      (= (h2 i64) (l.add h g))\n"
-    "      (= (j2 i64) (l.add j h))\n"
-    "      (= (m2 i64) (l.add m j))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
-    "    (block done ()\n"
-    "      (ret m)))\n"
-    "  (func licm_press_a64 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read div) tgt-a64)\n"
-    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
-    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
-    "      (= (cc b1) (l.lt i n))\n"
-    "      (br cc body done))\n"
-    "    (block body ()\n"
-    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
-    "      (= (b2 i64) (l.add b lp))\n"
-    "      (= (c2 i64) (l.add c b))\n"
-    "      (= (d2 i64) (l.add d c))\n"
-    "      (= (e2 i64) (l.add e d))\n"
-    "      (= (f2 i64) (l.add f e))\n"
-    "      (= (g2 i64) (l.add g f))\n"
-    "      (= (h2 i64) (l.add h g))\n"
-    "      (= (j2 i64) (l.add j h))\n"
-    "      (= (m1 i64) (l.add m j))\n"
-    "      (= (m2 i64) (l.add m1 el))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
-    "    (block done ()\n"
-    "      (ret m)))\n"
-    "  (func licm_press_wasm ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
-    "    (attrs (effects read div) tgt-wasm)\n"
-    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
-    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
-    "      (= (cc b1) (l.lt i n))\n"
-    "      (br cc body done))\n"
-    "    (block body ()\n"
-    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
-    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
-    "      (= (b2 i64) (l.add b lp))\n"
-    "      (= (c2 i64) (l.add c b))\n"
-    "      (= (d2 i64) (l.add d c))\n"
-    "      (= (e2 i64) (l.add e d))\n"
-    "      (= (f2 i64) (l.add f e))\n"
-    "      (= (g2 i64) (l.add g f))\n"
-    "      (= (h2 i64) (l.add h g))\n"
-    "      (= (j2 i64) (l.add j h))\n"
-    "      (= (m1 i64) (l.add m j))\n"
-    "      (= (m2 i64) (l.add m1 el))\n"
-    "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
-    "    (block done ()\n"
-    "      (ret m)))\n"
+    (xa-air-opt-licm-st-press-fn "licm_press" "" t)
+    (xa-air-opt-licm-st-press-fn "licm_press_dead_base" "" nil)
+    (xa-air-opt-licm-st-press-fn "licm_press_a64" " tgt-a64" t)
+    (xa-air-opt-licm-st-press-fn "licm_press_wasm" " tgt-wasm" t)
     "  (func licm_sv_nomv_a64_x64 ((v val ((kind string))) (n i64)) -> (i64)\n"
     "    (attrs (effects read div) sv-nomv-a64)\n"
     "    (block entry ((v val ((kind string))) (n i64))\n"
@@ -1931,12 +1867,8 @@
 
 ;; Applies xa-air-opt-licm-sink-fn to every function of an AIR module.
 (def xa-air-opt-licm-st-sink-mod (m)
-  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-opt-licm-st-sink-fns (xa-air-mod-funcs m) nil)
+  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-map-list-loop xa-air-opt-licm-sink-fn (xa-air-mod-funcs m) nil)
     (xa-air-mod-attrs m)))
-
-;; xa-air-opt-licm-sink-fn over a function list.
-(def xa-air-opt-licm-st-sink-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-licm-st-sink-fns (cdr fns) (cons (xa-air-opt-licm-sink-fn (car fns)) acc))))
 
 ;; True when function fname of module m exists and defines no value named dn.
 (def xa-air-opt-licm-st-no-def-p (m fname dn)

@@ -13,6 +13,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import os_test_util :only (has-mod-p))
 
 ;; Record check verdict in 2-slot box #(pass fail).
 (def- chk (b (ok bool) (lbl str)) -> (pair i64 i64) !io
@@ -41,15 +42,11 @@
 (def- mod-to-lib-path ((m str)) -> str
   (cat "lib/" (s/replace-all m "." "/") ".aln"))
 
-;; True iff list xs contains string x.
-(def- in-list-p ((x str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list-p x (cdr xs)))))
-
 ;; Compute transitive closure of imported module names starting from worklist wl.
 (def- closure-bfs ((wl (list str)) (seen (list str))) -> (list str) (!fs-ro !try)
   (if (null wl) seen
     (let ((m (car wl)))
-      (if (in-list-p m seen)
+      (if (has-mod-p m seen)
         (closure-bfs (cdr wl) seen)
         (let* ((p (mod-to-lib-path m))
                (rd (xa-try (lambda () (read-file p))))
@@ -133,10 +130,10 @@
          ;; Verify BOTH v1 vaultd_wasm.aln AND v2 vaultd_v2_wasm.aln have ZERO transitive PQ (os.vault_pq_*) closure!
          (v1-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_wasm.aln")) nil) nil))
          (v2-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_v2_wasm.aln")) nil) nil))
-         (v1-no-pq (and (not (in-list-p "os.vault_pq_access" v1-vis))
-                        (not (in-list-p "os.vault_pq_sync" v1-vis))
-                        (not (in-list-p "os.vault_pq_access" v2-vis))
-                        (not (in-list-p "os.vault_pq_sync" v2-vis))))
+         (v1-no-pq (and (not (has-mod-p "os.vault_pq_access" v1-vis))
+                        (not (has-mod-p "os.vault_pq_sync" v1-vis))
+                        (not (has-mod-p "os.vault_pq_access" v2-vis))
+                        (not (has-mod-p "os.vault_pq_sync" v2-vis))))
          (b8b (chk b8 v1-no-pq "vaultd_wasm.aln & vaultd_v2_wasm.aln have 0 transitive PQ (os_vault_pq_*) imports"))
          ;; Verify os/vault_access.aln, os/vault_pq_access.aln & os/vault_ext_access.aln all have strictly zero imports.
          (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os/vault_access.aln")) nil))

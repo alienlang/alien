@@ -20,6 +20,7 @@
 (import os.hal_core :as hc)
 (import os.time :as tm)
 (import os.power :as pw)
+(import os_test_util :only (rd-u32))
 
 ;; ---------------------------------------------------------------------------
 ;; Check and fixture helpers
@@ -98,11 +99,6 @@
 ;; Push a 52-bit non-negative u64 into sb.
 (def- g-u64 ((sb !strbuf) (v i64)) -> !strbuf
   (g-u64-lh sb (fxand v 4294967295) (fxand (fxshr v 32) 4294967295)))
-
-;; Read a little-endian u32 from raw at off.
-(def- rd32 ((raw str) (off i64)) -> i64
-  (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
-        (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Monotonic clock and ClockSource transducers
@@ -1537,17 +1533,12 @@
   (let ((v (sh/getenv name)))
     (if (and (stringp v) (fx> (len v) 0)) v fallback)))
 
-;; Read little-endian u32 from byte string b at offset off.
-(def- rd-u32-le ((b str) (off i64)) -> i64
-  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
-        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
-
 ;; Emit Typed Alien-S put-u32! statements initializing slice src[0..120) from canonical raw bytes.
 (def- emit-src-u32-stores ((raw str) (off i64) (sb !strbuf)) -> str
   (if (fx>= off 120)
     (strbuf-to-str sb)
     (emit-src-u32-stores raw (fx+ off 4)
-      (strbuf-push-str! sb (cat "      (put-u32! src " (str off) " " (str (rd-u32-le raw off)) ")\n")))))
+      (strbuf-push-str! sb (cat "      (put-u32! src " (str off) " " (str (rd-u32 raw off)) ")\n")))))
 
 ;; Return Typed Alien-S D4b source for aostp1_publish_s2, aostp1_read_s2, and aostp1_read_torn_s2.
 (def- aostp1-s2-leaf-src ((hdr-u64 i64)) -> str
@@ -1685,7 +1676,7 @@
              (drv (cat work "/drv.elf"))
              (x64-elf (cat work "/aostp1_x64.elf"))
              (a64-elf (cat work "/aostp1_a64.elf"))
-             (hdr-u64 (fxor (rd-u32-le raw 0) (fxshl (rd-u32-le raw 4) 32)))
+             (hdr-u64 (fxor (rd-u32 raw 0) (fxshl (rd-u32 raw 4) 32)))
              (comb (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
                                        (aostp1-driver-src (aostp1-s2-leaf-src hdr-u64)

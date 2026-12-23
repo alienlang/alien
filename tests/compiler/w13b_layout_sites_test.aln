@@ -9,14 +9,8 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory and filename.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or))
 
 ;; Print PASS/FAIL line and return 0 on pass or 1 on fail.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io

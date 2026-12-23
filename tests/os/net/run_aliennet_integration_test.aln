@@ -35,6 +35,7 @@
 (import os.net_native_loop :as nloop)
 (import os.fs_log :as fsl)
 (import os.fs_store :as fss)
+(import net_test_util :only (all-zero-range-p repeat-byte-loop mem-str))
 
 ;; Assert condition ok; print [FAIL] message and return nil on failure.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -42,22 +43,9 @@
     passed
     (progn (print-err (cat "[FAIL] aliennet_integration: " msg)) nil)))
 
-;; Build a string of n copies of byte b.
-(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0)
-    (strbuf-to-str sb)
-    (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
-
 ;; Return a string of n bytes each equal to b.
 (def- repeat-byte ((b i64) (n i64)) -> str
   (repeat-byte-loop b n (strbuf-new n)))
-
-;; True iff every byte in s[i..end) is zero.
-(def- all-zero-range-p ((s str) (i i64) (end i64)) -> bool
-  (cond
-    ((fx>= i end) t)
-    ((not (fx= (byte s i) 0)) nil)
-    (t (all-zero-range-p s (fx+ i 1) end))))
 
 ;; Unwrap an optional VirtioDesc or return a zero dummy descriptor on nil.
 (def- unwrap-desc ((d (? vio/VirtioDesc))) -> vio/VirtioDesc
@@ -149,17 +137,13 @@
       (res/Err (cat "unreadable_root:" root-path))
       (collect-closure-loop (parse-imports-lines (s/split-lines src) nil) (map)))))
 
-;; True iff m equals any string in xs.
-(def- str-in-list-p ((m str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal m (car xs)) t) (t (str-in-list-p m (cdr xs)))))
-
 ;; True iff m starts with any prefix in ps.
 (def- str-has-prefix-p ((m str) (ps (list str))) -> bool
   (cond ((null ps) nil) ((s/starts-with m (car ps)) t) (t (str-has-prefix-p m (cdr ps)))))
 
 ;; True iff mod-name matches exact name or prefix in forbidden-prefixes.
 (def- mod-forbidden-p ((m str) (exact (list str)) (prefixes (list str))) -> bool
-  (or (str-in-list-p m exact) (str-has-prefix-p m prefixes)))
+  (or (mem-str m exact) (str-has-prefix-p m prefixes)))
 
 ;; Return first forbidden module in closure keys, or "" if clean.
 (def- find-forbidden-in-closure ((ks (list str)) (exact (list str)) (prefixes (list str))) -> str

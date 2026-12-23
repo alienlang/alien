@@ -16,20 +16,9 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Prints one PASS/FAIL line and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
+(import compiler_test_util :only (join-path))
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck))
 
 ;; True for a byte of a runtime symbol name (`[A-Za-z0-9_]`).
 (def- name-byte-p ((c i64)) -> bool

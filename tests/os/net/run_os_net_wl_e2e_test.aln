@@ -34,6 +34,7 @@
 (import os.vault_lease :as vl)
 (import os.vault_broker :as vb)
 (import os.vault_ble_bridge :as bleb)
+(import net_test_util :only (mk-bytes))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Helpers
@@ -48,10 +49,6 @@
   (match r
     ((res/Err e) (s/contains e needle))
     ((res/Ok _) nil)))
-
-;; Build an n-byte string filled with repeated byte b.
-(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Allocate a locked slot and load raw bytes into it, returning (port2 . slot-id).
 (def- alloc-load! ((port wlc/WlCryptoPort) (sess i64) (kind i64) (raw str))

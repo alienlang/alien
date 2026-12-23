@@ -15,6 +15,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import os_test_util :only (forbidden-tokens id-char-p missing-required-theorem skip-block skip-line skip-string))
 
 ;; Ordered list of unified extract Lean 4 modules as `#(module-name namespace-prefix)`.
 (def- unified-lean-modules () -> (list (vec str))
@@ -24,16 +25,6 @@
 ;; Allowed import targets inside the unified extract Lean modules.
 (def- allowed-imports () -> (list str)
   (list "Init" "ExtractedUnified"))
-
-;; Forbidden Lean 4 escape-hatch tokens rejected anywhere outside comments and string/char literals.
-(def- forbidden-tokens () -> (list str)
-  (list "sorry" "sorryAx" "admit" "axiom" "opaque" "instance"
-        "native_decide" "bv_decide" "config" "DecideConfig"
-        "ofReduceBool" "ofReduceNat" "reduceBool" "reduceNat" "trustCompiler"
-        "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
-        "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
-        "run_cmd" "run_meta" "initialize" "builtin_initialize"
-        "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
 ;; Required headline theorems across all 4 security domains of unified_x64.
 (def- required-headline-theorems () -> (list str)
@@ -78,48 +69,9 @@
         "AlienOSUnifiedExtract.vgpu_poll_resp_total_and_bounded_on_valid_ring"
         "AlienOSUnifiedExtract.vinp_poll_event_total_and_bounded_on_valid_ring"))
 
-;; Return the first required qualified theorem name missing from `pubs`, or "" when all are present.
-(def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
-  (cond
-    ((null req) "")
-    ((not (null (member (car req) pubs))) (missing-required-theorem (cdr req) pubs))
-    (t (car req))))
-
 ;; ---------------------------------------------------------------------------
 ;; Pure Lean 4 lexical scanner & static anti-cheating audit
 ;; ---------------------------------------------------------------------------
-
-;; True for identifier continuation bytes.
-(def- id-char-p ((b i64)) -> bool
-  (or (and (fx>= b 48) (fx<= b 57))
-      (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122))
-      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
-
-;; Skip a nested `/- ... -/` block comment starting after its opener (returns -1 on EOF).
-(def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
-     (skip-block src (fx+ i 2) n (fx+ depth 1)))
-    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
-     (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
-    (t (skip-block src (fx+ i 1) n depth))))
-
-;; Skip a `--` line comment up to its terminating newline.
-(def- skip-line ((src str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx= (byte src i) 10) i)
-    (t (skip-line src (fx+ i 1) n))))
-
-;; Skip a double-quoted string literal starting after its opening quote (returns -1 on EOF).
-(def- skip-string ((src str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((fx= (byte src i) 92) (if (fx< (fx+ i 1) n) (skip-string src (fx+ i 2) n) -1))
-    ((fx= (byte src i) 34) (fx+ i 1))
-    (t (skip-string src (fx+ i 1) n))))
 
 ;; Match Lean whitespace bytes (space, tab, LF, CR).
 (def- lean-whitespace-p ((b i64)) -> bool
@@ -273,25 +225,25 @@
 ;; PATH & Lean lookup helpers
 ;; ---------------------------------------------------------------------------
 
-;; Search colon-separated PATH directories for an executable named `bin`.
-(def- scan-path-dirs ((dirs (list str)) (bin str)) -> (? str) !fs-ro
+;; First `dirs/bin` (PATH order) that passes sh/safe-exe-p (relative entries never pass), or nil.
+(def- scan-path-dirs ((dirs (list str)) (bin str)) -> (? str) (!fs-ro !exec)
   (if (null dirs)
     nil
     (let* ((d (car dirs))
            (cand (if (equal d "") nil (sh/path-join d bin))))
-      (if (and (not (null cand)) (sh/exec-p cand))
+      (if (and (not (null cand)) (sh/file-p cand) (sh/safe-exe-p cand))
         cand
         (scan-path-dirs (cdr dirs) bin)))))
 
-;; Locate `lean` on PATH or under `$HOME/.elan/bin/lean` (returns nil if absent).
+;; Vetted `lean` from PATH order, else an absolute-$HOME .elan/bin/lean (returns nil if absent).
 (def- find-lean () -> (? str) (!fs-ro !exec)
   (let* ((p (sh/getenv-or "PATH" ""))
          (found (if (equal p "") nil (scan-path-dirs (s/split-str p ":") "lean"))))
     (if (not (null found))
       found
       (let* ((home (sh/getenv-or "HOME" ""))
-             (cand (if (equal home "") "" (sh/path-join home ".elan/bin/lean"))))
-        (if (and (not (equal cand "")) (sh/exec-p cand)) cand nil)))))
+             (cand (if (s/starts-with home "/") (sh/path-join home ".elan/bin/lean") "")))
+        (if (sh/safe-exe-p cand) cand nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate Steps: snapshot, drift check, mutation check, static audit, Lean build

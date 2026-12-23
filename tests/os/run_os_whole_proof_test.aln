@@ -17,6 +17,9 @@
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
+(import os_test_util :only (drop-n take-n))
+(import os_test_io :only (slurp))
+(import os_test_text :only (count-sub exact-lean-4360-p last-seg once-p q))
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -167,23 +170,6 @@
       (and (s/contains saf (cat "theorem bridge_" (sub (car ts) 0 (fx- (len (car ts)) 6)) " :"))
            (bridges-ok (cdr ts) saf))))
 
-;; True iff Lean --version output declares the exact version token 4.36.0.
-(def- exact-lean-4360-p ((out str)) -> bool
-  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
-      (s/ends-with (s/trim out) "version 4.36.0")))
-
-;; A POSIX shell single-quoted word.
-(def- q ((x str)) -> str
-  (cat "'" (s/replace-all x "'" "'\\''") "'"))
-
-;; Take at most n leading elements of xs.
-(def- take-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
-
-;; Drop at most n leading elements of xs.
-(def- drop-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
-
 ;; Run the shell job lines in bounded batches of 4 (each writes its own rc/out files) and wait for each batch.
 (def- run-jobs ((tdir str) (jobs (list str))) -> bool (!fs !exec !try)
   (if (null jobs)
@@ -191,10 +177,6 @@
     (let ((f (sh/path-join tdir "jobs.sh")) (batch (take-n jobs 4)))
       (progn (write-file f (cat (string-join batch " &\n") " &\nwait\n"))
              (and (fx= (at (sh/exec-cmd (list "sh" f) "") 0) 0) (run-jobs tdir (drop-n jobs 4)))))))
-
-;; The text of path (or "").
-(def- slurp ((path str)) -> str (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
 
 ;; One job line per module.
 (def- verify-jobs ((root str) (lean-bin str) (tdir str) (ms (list str)) (acc (list str))) -> (list str)
@@ -294,11 +276,6 @@
               "  | cons y rest ih =>\n    intro x hx hc\n    exact ih y (hs x y hx hc.1) hc.2"
               "  | cons _ _ _ =>\n    intro _ _ hc\n    exact False.elim hc"
               "link_chain")))
-
-;; True when needle occurs exactly once in hay.
-(def- once-p ((hay str) (needle str)) -> bool
-  (let ((i (s/index-of hay needle)))
-    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
 
 ;; Expand and extract the module text src into dir/OsWholeSystemExtracted.lean; t on success.
 (def- extract-to ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
@@ -550,10 +527,6 @@
 (def- cadr-s ((xs (list str))) -> str
   (if (or (null xs) (null (cdr xs))) "" (car (cdr xs))))
 
-;; The number of occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str)) -> i64
-  (let ((i (s/index-of hay needle))) (if (fx< i 0) 0 (fx+ 1 (count-sub (sub hay (fx+ i (len needle)) (len hay)) needle)))))
-
 ;; f over a string-producing list.
 (def- (lmap-s a) ((f (fn (a) str)) (xs (list a))) -> (list str)
   (if (null xs) nil (cons (funcall f (car xs)) (lmap-s f (cdr xs)))))
@@ -565,10 +538,6 @@
 ;; p holds on some element.
 (def- (any-s a) ((p (fn (a) bool)) (xs (list a))) -> bool
   (and (not (null xs)) (or (funcall p (car xs)) (any-s p (cdr xs)))))
-
-;; The last /-separated segment of a path.
-(def- last-seg ((p str)) -> str
-  (car (reverse (s/split-char p 47))))
 
 ;; Match the 12 V4 composed roots in run_verify.aln.
 (def- v4-roots-arg () -> str

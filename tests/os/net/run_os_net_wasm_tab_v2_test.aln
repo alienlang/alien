@@ -18,6 +18,7 @@
 (import browser.net_tab_access :as tacc)
 (import browser.net_tab :as nt)
 (import browser.net_svc :as svc)
+(import net_test_util :only (repeat-byte))
 
 ;; Assert condition ok; print diagnostic and return nil on failure.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -28,10 +29,6 @@
 ;; True iff res is Err with exact code want.
 (def- err-eq? ((r (res/Result any str)) (want str)) -> bool
   (match r ((res/Err e) (equal e want)) (_ nil)))
-
-;; Repeat byte b n times into a raw string.
-(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
 
 ;; Reserve n frames on channel slot to saturate max_queue solely from staged reservations.
 (def- fill-staged-queue ((drv y/OsDriver) (st (map str any)) (p y/Principal)

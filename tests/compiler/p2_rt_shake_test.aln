@@ -11,17 +11,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return non-empty environment variable value or `fallback`.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Print one `[PASS]`/`[FAIL]` diagnostic line and return 0 on pass or 1 on failure.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck))
 
 ;; Return byte length of file at `path`, or -1 if unreadable.
 (def- file-size ((path str)) -> i64 !fs-ro
@@ -208,8 +199,7 @@
                 (ck (fx= (at bx 0) 0) "M1-R2 x86-64 -O2 dotted 2049-vec compiles" (cat (at bx 1) (at bx 2)))
                 (ck (and (fx= (at rx 0) 0) (s/contains (at rx 1) "2052"))
                     "M1-R2 x86-64 -O2 dotted 2049-vec + __xa_vec_lit prints 2052" (cat (at rx 1) (at rx 2)))))
-         (qemu (let ((w (sh/exec-cmd (list "which" "qemu-aarch64") "")))
-                 (if (fx= (at w 0) 0) (s/trim (at w 1)) ""))))
+         (qemu (or (sh/which "qemu-aarch64") "")))
     (cond
       ((and (fx= (at bo2 0) 0) (fx= (at bo1 0) 0) (stringp qemu) (fx> (len qemu) 0))
        (let ((r2 (sh/exec-cmd (list qemu bin-o2 "--call" "main") ""))

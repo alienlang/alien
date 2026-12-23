@@ -14,20 +14,12 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Print one test result line and return 0 on pass, 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import compiler_test_util :only (has-sub))
+(import compiler_test_io :only (report))
 
 ;; Join directory `a` and filename `b` with `/`.
 (def- jpath ((a str) (b str)) -> str
   (cat a "/" b))
-
-;; True when `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Create a private 0700 temporary directory under $TMPDIR (falling back to /tmp only when $TMPDIR is unset).
 (def- make-work-dir () -> str (!fs !exec)

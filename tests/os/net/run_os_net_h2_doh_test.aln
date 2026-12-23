@@ -19,6 +19,7 @@
 (import os.net_core_route :as route)
 (import os.net_host_state :as hs)
 (import os.net_tls_host :as th)
+(import net_test_util :only (repeat-byte))
 
 ;; Assert condition ok; print diagnostic and return nil on failure.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -41,12 +42,6 @@
          (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
          (sb (strbuf-push-byte! sb (fxand v 255))))
     (strbuf-to-str sb)))
-
-;; Repeat byte b n times into a raw string.
-(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0)
-    (strbuf-to-str sb)
-    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
 
 ;; Encode a dotted DNS name (e.g. "api.example") as wire labels terminated by 0.
 (def- dns-labels ((parts (list str))) -> str

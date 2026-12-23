@@ -3398,10 +3398,6 @@
 (def- xa-be-x64-st-dmap (ds acc)
   (if (null ds) acc (xa-be-x64-st-dmap (cdr ds) (put acc (str (nth 0 (car ds))) (cdr (car ds))))))
 
-;; Apply `xa-air-fp-fold-lv-bce-fn` to every function in `fns`.
-(def- xa-be-x64-st-lvb-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-be-x64-st-lvb-fns (cdr fns) (cons (xa-air-fp-fold-lv-bce-fn (car fns)) acc))))
-
 ;; Apply `xa-air-opt-l-fn-core` then `xa-be-x64-fpx-hoist-fn` to every function in `fns`.
 (def- xa-be-x64-st-opt-fpx-fns (fns acc)
   (if (null fns)
@@ -3448,7 +3444,7 @@
              (res
                (cond
                  ((equal mode "lvb")
-                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-lvb-fns fns nil) at) "lvb"))
+                  (cons (xa-air-mk-mod nm ds (xa-air-map-list-loop xa-air-fp-fold-lv-bce-fn fns nil) at) "lvb"))
                  ((equal mode "opt-fpx")
                   (cons (xa-air-mk-mod nm ds (xa-be-x64-st-opt-fpx-fns fns nil) at) "opt-fpx"))
                  ((equal mode "r18-fpx")
