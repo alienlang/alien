@@ -7,6 +7,7 @@
 ;;; files, exact bundle/manifest set equality, live AOSD1 attestation, and Wasm 1.0 section rules.
 
 (import sh :as sh)
+(import desktop_wire_util :only (leb-u32))
 (import str :as s)
 (import json :as json)
 (import result :as res)
@@ -297,16 +298,6 @@
                              "unpkg.com" "jsdelivr" "cdnjs")
                     fname)
     (if (equal fname "index.html") (check-index-csp raw) t)))
-
-;; Decode unsigned LEB128 u32 at byte i in raw byte string b (rejecting >32-bit overflow); returns (vec val next).
-(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
-  (if (or (fx>= i end) (fx> shift 28))
-    (vec -1 i)
-    (let ((x (byte b i)))
-      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0)))
-        (vec -1 i)
-        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
-          (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
 
 ;; Scan Wasm 1.0 section headers (rejecting unknown >13 or duplicate non-custom ids), returning (vec import-sec mem-sec).
 (def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64) (seen i64)) -> (vec i64)

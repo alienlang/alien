@@ -6,34 +6,16 @@
 
 (import result :as res)
 (import sh :as sh)
-(import str :as s)
-(import image :as img)
-(import png :as png)
+(import build_web_common :as bc)
 (import touch_kit.bundle :as tkb)
 (import touch.inc_compile :as inc)
 (import touch.aot_wasm32 :as aw)
 
 ;; Abort build with diagnostic message if an invariant or size budget fails.
-(def- need ((ok bool) (msg str)) -> bool
-  (if ok t (error (cat "build_web: " msg))))
-
-;; Execute a subprocess and return stdout, aborting on nonzero exit.
-(def- run-cmd ((argv (list str))) -> str !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (= (at r 0) 0) (at r 1)
-      (error (cat "build_web: " (car argv) " failed\n" (at r 1) (at r 2))))))
+(def- need ((ok bool) (msg str)) -> bool (bc/need "build_web" ok msg))
 
 ;; Measure gzip-9 byte size of a file on disk.
-(def- gz-bytes ((path str)) -> i64 !exec
-  (len (run-cmd (list "gzip" "-9nc" path))))
-
-;; Load all 8 MIR-Mob TouchKit fragments in canonical order from lib/touch_kit/mob/.
-(def- load-mob-frags ((root str) (names (list str)) (acc (list (pair str str))))
-    -> (list (pair str str)) (!fs-ro !try)
-  (if (null names) (reverse acc)
-    (let* ((nm (car names))
-           (src (read-file (cat root "/lib/touch_kit/mob/" nm))))
-      (load-mob-frags root (cdr names) (cons (cons nm src) acc)))))
+(def- gz-bytes ((path str)) -> i64 !exec (bc/gz-bytes "build_web" path))
 
 ;; Sum raw byte lengths across a list of files inside dir.
 (def- sum-raw-bytes ((dir str) (names (list str)) (acc i64)) -> i64 (!fs-ro !try)
@@ -44,58 +26,6 @@
 (def- sum-gz-bytes ((dir str) (names (list str)) (acc i64)) -> i64 (!exec)
   (if (null names) acc
     (sum-gz-bytes dir (cdr names) (+ acc (gz-bytes (cat dir "/" (car names)))))))
-;; Copy a list of files atomically from src-dir into dst-dir.
-(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
-  (if (null names) t
-    (let* ((nm (car names))
-           (raw (read-file (cat src-dir "/" nm)))
-           (dst (cat dst-dir "/" nm)))
-      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
-      (copy-files src-dir dst-dir (cdr names)))))
-
-;; Fill one pixel row y of a crisp RGB gradient card thumbnail (w x h).
-(def- fill-card-row ((buf !u8-vec) (w i64) (h i64) (y i64) (x i64)
-                     (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> !u8-vec
-  (if (fx>= x w) buf
-    (let* ((o (fx* (fx+ (fx* y w) x) 3))
-           (tx (fx/ (fx* x 255) (fx- w 1)))
-           (ty (fx/ (fx* y 255) (fx- h 1)))
-           (t0 (fx/ (fx+ tx ty) 2))
-           (rr (fx+ r0 (fx/ (fx* (fx- r1 r0) t0) 255)))
-           (gg (fx+ g0 (fx/ (fx* (fx- g1 g0) t0) 255)))
-           (bb (fx+ b0 (fx/ (fx* (fx- b1 b0) t0) 255)))
-           ((b1v !u8-vec) (u8-vec-set buf o rr))
-           ((b2v !u8-vec) (u8-vec-set b1v (fx+ o 1) gg))
-           ((b3v !u8-vec) (u8-vec-set b2v (fx+ o 2) bb)))
-      (fill-card-row b3v w h y (fx+ x 1) r0 g0 b0 r1 g1 b1))))
-
-;; Fill all rows 0..h-1 of one gradient card PNG buffer.
-(def- fill-card-rows ((buf !u8-vec) (w i64) (h i64) (y i64)
-                      (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> u8-vec
-  (if (fx>= y h) buf
-    (let (((buf1 !u8-vec) (fill-card-row buf w h y 0 r0 g0 b0 r1 g1 b1)))
-      (fill-card-rows buf1 w h (fx+ y 1) r0 g0 b0 r1 g1 b1))))
-
-;; Generate one bundled RGB PNG card asset via pure-Alien lib/png (zero external tools).
-(def- write-card-png ((dst str) (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> bool (!fs !try)
-  (let* ((w 160) (h 104)
-         (pix (fill-card-rows (u8-vec-make (fx* (fx* w h) 3) 0) w h 0 r0 g0 b0 r1 g1 b1))
-         (im (match (img/image-make w h 3 8 pix)
-               ((res/Err e) (error (cat "card image-make failed: " e)))
-               ((res/Ok v) v)))
-         (bytes (match (png/png-encode im)
-                  ((res/Err e) (error (cat "card png-encode failed: " e)))
-                  ((res/Ok b) b))))
-    (need (sh/write-atomic dst bytes 420) (cat "write card png failed: " dst))))
-
-;; Generate all 6 bundled card_0.png .. card_5.png thumbnails for bundle://card_0..card_5.
-(def- write-all-cards ((assets-dir str)) -> bool (!fs !try)
-  (and (write-card-png (cat assets-dir "/card_0.png") 15 118 110 56 189 248)
-       (write-card-png (cat assets-dir "/card_1.png") 30 64 175 129 140 248)
-       (write-card-png (cat assets-dir "/card_2.png") 124 45 18 251 146 60)
-       (write-card-png (cat assets-dir "/card_3.png") 6 95 70 52 211 153)
-       (write-card-png (cat assets-dir "/card_4.png") 131 24 67 244 114 182)
-       (write-card-png (cat assets-dir "/card_5.png") 146 64 14 250 204 21)))
 
 ;; Build strict CSP static AOT index.html (connect-src 'self'; img-src 'self').
 (def- render-index-html () -> str
@@ -170,9 +100,7 @@
   (let* ((web-core (cat root "/ext/touch/web"))
          (tk-web (cat root "/ext/touch_kit/web"))
          (app-src (read-file (cat root "/examples/touch_kit_showcase/app.aln")))
-         (fnames (list "tk_theme.aln" "tk_icons.aln" "tk_nav.aln" "tk_sheet.aln"
-                       "tk_forms.aln" "tk_list.aln" "tk_media.aln" "tk_device.aln"))
-         (frags (load-mob-frags root fnames nil))
+         (frags (bc/load-mob-frags root (bc/mob-frag-names) nil))
          (core-js-files (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
                               "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs" "am_web_host.mjs"))
          (out-touch-web (cat out-dir "/touch/web"))
@@ -193,12 +121,12 @@
            (aot-path (cat out-dir "/showcase.aot.wasm")))
       (need (sh/write-atomic aot-path aot-bytes 420) "write showcase.aot.wasm failed")
       ;; 2. Build dead-stripped AOT-only alien_touch_core.wasm.
-      (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
-                     (cat web-core "/build_wasm.aln") "--aot-core" "--out-dir" out-dir))
+      (bc/run-cmd "build_web" (list alien-run "--lib-dir" (cat root "/lib")
+                                    (cat web-core "/build_wasm.aln") "--aot-core" "--out-dir" out-dir))
       ;; 3. Stage ONLY the actually loaded split core Web JS modules, companion adapter + opt-in scroll, assets, and shell.
-      (copy-files web-core out-touch-web core-js-files)
-      (copy-files tk-web out-tk-web (list "touch_kit_web.mjs" "touch_kit_scroll.mjs" "touch_kit.css"))
-      (write-all-cards out-assets)
+      (bc/copy-files "build_web" web-core out-touch-web core-js-files)
+      (bc/copy-files "build_web" tk-web out-tk-web (list "touch_kit_web.mjs" "touch_kit_scroll.mjs" "touch_kit.css"))
+      (bc/write-all-cards "build_web" out-assets)
       (need (sh/write-atomic (cat out-dir "/boot.mjs") (render-boot-mjs) 420) "write boot.mjs failed")
       (need (sh/write-atomic (cat out-dir "/styles.css") (render-styles-css) 420) "write styles.css failed")
       (need (sh/write-atomic (cat out-dir "/index.html") (render-index-html) 420) "write index.html failed")
@@ -232,18 +160,11 @@
         (print (cat "  touch_kit_scroll.mjs (opt-in Mode2): raw=" (str sc-raw) " B (<= 12288 B PASS)  gz9=" (str sc-gz) " B (<= 3584 B PASS)"))
         0))))
 
-;; Parse optional [--out DIR] or [--out-dir DIR] CLI argument.
-(def- parse-out ((args (list str)) (def-out str)) -> str
-  (cond
-    ((null args) def-out)
-    ((and (= (len args) 2) (or (equal (car args) "--out") (equal (car args) "--out-dir"))) (car (cdr args)))
-    (t "")))
-
 ;; CLI entrypoint for building the static AOT Web showcase bundle.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv)))
          (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
-         (out-dir (parse-out args "build/touch_kit_showcase/aot")))
+         (out-dir (bc/parse-out args "build/touch_kit_showcase/aot")))
     (cond
       ((equal script "") (progn (print-err "build_web: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
       ((equal out-dir "") (progn (print-err "usage: build_web.aln [--out DIR | --out-dir DIR]") 2))

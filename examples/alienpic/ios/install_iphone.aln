@@ -7,13 +7,7 @@
 (import sh :as sh)
 (import str :as s)
 (import json :as json)
-
-(def- repo-root () -> str (!fs-ro !exec)
-  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (rp (if (stringp sp) (let ((r (sh/realpath sp))) (if (null r) sp r)) nil)))
-    (if (stringp rp)
-      (sh/dirname (sh/dirname (sh/dirname (sh/dirname rp))))
-      (sh/getenv-or "PWD" "."))))
+(import ios_cli_common :as ic)
 
 (struct Opts
   (device str)
@@ -36,41 +30,6 @@
      (make-opts (opts-device acc) (opts-skip-bundle acc) t (opts-err acc)))
     (t (progn (print-err (cat "Unknown argument: " (car args)))
               (make-opts (opts-device acc) (opts-skip-bundle acc) nil t)))))
-
-(def- run-cmd ((label str) (argv (list str))) -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd argv ""))
-         (rc (at r 0)))
-    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
-    (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
-    (if (fx= rc 0) 0
-      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
-
-;; Run a tool and redact the DEVELOPMENT_TEAM identifier from stdout/stderr.
-(def- run-redacted ((label str) (argv (list str)) (team str)) -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd argv ""))
-         (rc (at r 0))
-         (redact (lambda ((s0 str)) -> str
-                   (if (fx> (len team) 0) (s/replace-all s0 team "<TEAM_REDACTED>") s0))))
-    (if (fx> (len (at r 1)) 0) (print (funcall redact (at r 1))) nil)
-    (if (fx> (len (at r 2)) 0) (print-err (funcall redact (at r 2))) nil)
-    (if (fx= rc 0) 0
-      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
-
-(def- scan-team ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    (t (let ((ln (s/trim (car lines))))
-         (if (s/starts-with ln "DEVELOPMENT_TEAM")
-           (let ((eq-idx (s/index-of ln "=")))
-             (if (>= eq-idx 0)
-               (s/trim (sub ln (fx+ eq-idx 1) (len ln)))
-               (scan-team (cdr lines))))
-           (scan-team (cdr lines)))))))
-
-(def- read-team-id ((xcconfig str)) -> str !fs-ro
-  (if (sh/file-p xcconfig)
-    (scan-team (s/split-lines (read-file xcconfig)))
-    ""))
 
 ;; Inspect parsed devicectl JSON devices array and return first connected iPhone identifier.
 (def- scan-ios-devices ((devs (vec any)) (i i64)) -> str
@@ -114,7 +73,7 @@
       found)))
 
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
-  (let* ((root (repo-root))
+  (let* ((root (ic/repo-root))
          (ios-dir (sh/path-join root "examples/alienpic/ios"))
          (xcconfig (sh/path-join ios-dir "LocalSigning.xcconfig"))
          (opts (parse-opts (cdr (sys-argv)) (make-opts "" nil nil nil))))
@@ -133,7 +92,7 @@
        (print-err "xcodegen not found. Install via: brew install xcodegen")
        1)
       (t
-       (let* ((team (read-team-id xcconfig))
+       (let* ((team (ic/read-team-id xcconfig))
               (dev (if (fx> (len (opts-device opts)) 0)
                      (opts-device opts)
                      (discover-iphone ios-dir))))
@@ -141,7 +100,7 @@
            ((fx= (len dev) 0)
             (progn (print-err "No connected iPhone found. Connect via USB/Wi-Fi or pass --device <UDID_OR_NAME>.") 1))
            ((and (not (opts-skip-bundle opts))
-                 (not (fx= (run-cmd "build iOS bundle"
+                 (not (fx= (ic/run-cmd "build iOS bundle"
                              (list (sh/path-join ios-dir "build_ios_bundle.aln")))
                            0)))
             1)
@@ -155,7 +114,7 @@
                   (progn (print-err "xcodegen generate failed") 1)
                   (let* ((derived (sh/path-join ios-dir "build/DerivedData"))
                          (_ (print "==> Building signed Release iOS app"))
-                         (rc (run-redacted "xcodebuild build"
+                         (rc (ic/run-redacted "xcodebuild build"
                                (list "xcodebuild"
                                      "-project" (sh/path-join ios-dir "AlienPic.xcodeproj")
                                      "-scheme" "AlienPic"
@@ -171,7 +130,7 @@
                           (progn (print-err (cat "Build did not produce " app)) 1)
                           (progn
                             (print "==> Installing AlienPic.app onto iPhone")
-                            (let ((inst (run-redacted "devicectl install"
+                            (let ((inst (ic/run-redacted "devicectl install"
                                           (list "xcrun" "devicectl" "device" "install" "app"
                                                 "--device" dev app)
                                           team)))

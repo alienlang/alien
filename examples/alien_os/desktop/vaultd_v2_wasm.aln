@@ -19,14 +19,10 @@
 (import os_vault_sync_relay :as vrl)
 (import os_vault_browser_v18 :as bv18)
 (import os_vault_ssh :as vssh)
+(import desktop_wire_util :only (i64-str hex-ch bytes-to-hex json-esc jbool write-out-1m))
 
-(def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let* ((v (byte b i)) (h "0123456789abcdef"))
-      (hex-loop b (fx+ i 1) n
-        (strbuf-push-byte! (strbuf-push-byte! sb (byte h (fxshr v 4))) (byte h (fxand v 15)))))))
-
-(def- to-hex ((b str)) -> str (hex-loop b 0 (len b) (strbuf-new (fx* (len b) 2))))
+;; Encode raw byte string b as lowercase hexadecimal.
+(def- to-hex ((b str)) -> str (bytes-to-hex b))
 
 (def- u32-be ((v i64)) -> str
   (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
@@ -36,52 +32,16 @@
 (def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
   (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 lbl seed "av2-wasm-drbg-v2" n)))
 
-(def- i64-pos-loop ((n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc)
-    (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
-
-;; Render decimal i64 safely, including 61-bit FIXNUM_MIN without negation overflow.
-(def- i64-str ((n i64)) -> str
-  (cond ((fx= n 0) "0")
-        ((fx= n -1152921504606846976) "-1152921504606846976")
-        ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
-        (t (i64-pos-loop n nil))))
-
 ;; Fail closed on missing, short (< 32 B), or oversized (> 256 B) host CSPRNG seed (no hardcoded defaults!).
 (def- valid-seed-p ((sp any) (sl i64)) -> bool !ffi
   (and (not (ffi-ptr-null? sp)) (fx>= sl 32) (fx<= sl 256)))
 
-(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((n (len s))
-        (cap (if (fx> out-cap 1048576) 1048576 out-cap)))
-    (if (or (ffi-ptr-null? out-buf) (fx< cap n))
-      (fx- -1 n)
-      (progn (ffi-write-bytes out-buf cap s) n))))
-
-;; Escape JSON string bytes faithfully (control bytes -> \n/\r/\t/\u00XX, high bytes > 126 escaped).
-(def- hex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
-(def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let ((c (byte s i)))
-      (json-esc-loop s (fx+ i 1) n
-        (cond
-          ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
-          ((fx= c 10) (strbuf-push-byte! (strbuf-push-byte! sb 92) 110))
-          ((fx= c 13) (strbuf-push-byte! (strbuf-push-byte! sb 92) 114))
-          ((fx= c 9)  (strbuf-push-byte! (strbuf-push-byte! sb 92) 116))
-          ((or (fx< c 32) (fx= c 127))
-           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-             (strbuf-push-byte! (strbuf-push-byte! sb 92) 117) 48) 48) (hex-nib (fxshr c 4))) (hex-nib c)))
-          (t (strbuf-push-byte! sb c)))))))
-
-;; Return a JSON-safe escaped copy of s.
-(def- json-esc ((s str)) -> str (json-esc-loop s 0 (len s) (strbuf-new (len s))))
+;; Write UTF-8 JSON output into the 1 MiB Wasm response buffer.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi (write-out-1m s out-buf out-cap))
 
 ;; Format a byte 0..255 as two lowercase hex digits with 0x prefix.
 (def- hex-byte ((v i64)) -> str
-  (cat "0x" (bytes-byte (hex-nib (fxshr (fxand v 255) 4))) (bytes-byte (hex-nib (fxand v 15)))))
-
-(def- jbool ((b bool)) -> str (if b "true" "false"))
+  (cat "0x" (bytes-byte (hex-ch (fxshr (fxand v 255) 4))) (bytes-byte (hex-ch (fxand v 15)))))
 
 ;; 1. Live AOSVLT-RK1 + Confined CSV/otpauth Import + Encrypted-Only AOSVLTBK1 Backup/Restore!
 (def vlt-v2-wasm-rk1-backup-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi

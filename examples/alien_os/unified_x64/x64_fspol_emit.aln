@@ -10,8 +10,8 @@
   ;; External symbols for x64_fspol.o (eb = 9: 0=null, 1..8=8 global functions).
   ;; +0=g_fspol_cfg +1=fspol_leaf_aosp1_ok +2=fspol_leaf_aosbs1_step +3=fspol_leaf_grant_idx
   (def- fspol-exts () -> (list (pair str bool))
-    (list (cons "g_fspol_cfg" t) (cons "fspol_leaf_aosp1_ok" nil)
-          (cons "fspol_leaf_aosbs1_step" nil) (cons "fspol_leaf_grant_idx" nil)))
+    (a/ext-pairs (list "g_fspol_cfg")
+                 (list "fspol_leaf_aosp1_ok" "fspol_leaf_aosbs1_step" "fspol_leaf_grant_idx")))
 
   ;; Emit cap_fs_aosp1_view_ok, cap_fs_aosbs1_view_ok, cap_fs_grant, and wire bit-packers.
   (def- fspol-fns ((eb i64)) -> (list any)
