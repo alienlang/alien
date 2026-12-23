@@ -99,6 +99,75 @@
       t
       (error "x64 selftest: non-zero bsf/bsr cmove peephole regression"))))
 
+;; Helper for `xa-be-x64-nz-clz-selftest`: run `xa-be-x64-nz-ctz-map` on a single-function AIR-L module string.
+(def- xa-be-x64-nz-clz-map-for (src)
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil (xa-be-x64-nz-ctz-map (car (xa-air-mod-funcs (cdr pr)))))))
+
+;; Unit tests (positive & negative) for Wave-4J non-zero `l.clz` lowering (`xa-be-x64-emit-clz-ex` & `nz-ctz-map`).
+(def xa-be-x64-nz-clz-selftest ()
+  (let* ((mk-fn
+           (lambda (k attr)
+             (cat "(air-module m_nzc\n"
+                  "  (func f ((w i64)) -> (i64)\n"
+                  "    (block e ((w i64))\n"
+                  "      (= (c b1) (l.ne w (i " (str k) ")))\n"
+                  "      (br c nz z))\n"
+                  "    (block nz ()\n"
+                  "      (= (u i64) (l.sar w (i 3))" attr ")\n"
+                  "      (= (r i64) (l.clz u))\n"
+                  "      (ret r))\n"
+                  "    (block z () (ret (i 64)))))\n")))
+         ;; Positive: k=0 + (attr tag0 t) proves u != 0 -> marks `r` non-zero.
+         (m-pos (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 " (attr tag0 t)")))
+         ;; Negative 1: k=8 != 0 does NOT prove w != 0 -> must NOT mark `r`.
+         (m-nk (xa-be-x64-nz-clz-map-for (funcall mk-fn 8 " (attr tag0 t)")))
+         ;; Negative 2: missing tag0 on unproven `w` -> must NOT mark `r`.
+         (m-noa (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 "")))
+         ;; Negative 3: `(attr tag0 nil)` must NOT be treated as truthy.
+         (m-nil (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 " (attr tag0 nil)")))
+         ;; Frame-scan bit 32 must be set on a CLZ-only function (no l.ctz present!).
+         (pr-clz (xa-air-parse-str (funcall mk-fn 0 " (attr tag0 t)")))
+         (fscan-clz (if (xa-air-err-p pr-clz) 0
+                      (cdr (xa-be-x64-scan-fn-frame (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr pr-clz))))
+                             0 (xa-air-v-nblks (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr pr-clz))))) 0 0))))
+         ;; Emit tests: nz-p = t omits cmov/jcc (both dst != src and dst == src); nz-p = nil keeps cmov!
+         (vm (put (put (map) "a" 0) "b" 1))
+         (lm (put (put (map) 0 "rax") 1 "rcx"))
+         (fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (cmod0 (xa-cmod-new))
+         (ir-nz-d (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "b") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-nz-a (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "a") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-nz-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-z-d (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0)))))
+         (ir-z-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0))))))
+    (if (and (not (null m-pos)) (has m-pos "r")
+             (not (fx= (fxand fscan-clz 32) 0))
+             (or (null m-nk) (not (has m-nk "r")))
+             (or (null m-noa) (not (has m-noa "r")))
+             (or (null m-nil) (not (has m-nil "r")))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(163 0 0))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(139 0 1))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(33 0 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-d 76))
+             (not (xa-be-x64-ir-has-op-p ir-nz-d 5))
+             ;; dst == src must NOT emit xor r-d, r-d (163) before bsr!
+             (not (xa-be-x64-ir-has-op-p ir-nz-a 163))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-a '(139 0 0))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-a '(33 0 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-a 76))
+             ;; Spilled dst with nz-p = t emits xor r11d + bsr r11 + xor 63 + store (no branch/cmov).
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(139 11 1))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(33 11 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-sp 5))
+             ;; nz-p = nil must preserve cmov (76) / zero-branch (5) for clz(0) == 64.
+             (xa-be-x64-ir-has-op-p ir-z-d 76)
+             (xa-be-x64-ir-has-exact-op-p ir-z-d '(4 11 127))
+             (xa-be-x64-ir-has-exact-op-p ir-z-d '(33 0 63))
+             (xa-be-x64-ir-has-op-p ir-z-sp 5))
+      t
+      (error "x64 selftest: Wave-4J non-zero l.clz regression"))))
+
 ;; AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
 ;; combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
 ;; sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
