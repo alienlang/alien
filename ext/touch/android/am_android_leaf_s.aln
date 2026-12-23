@@ -1,8 +1,8 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
 ;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
 ;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel, the
-;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate) and commit epoch
-;;; verdicts formerly duplicated in the Android Java host. Compiled via
+;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate), commit epoch and
+;;; patch commit / recovery outcome verdicts formerly duplicated in the Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -327,6 +327,31 @@
         ((> ce prev) (return 2))
         (t (return 0))))
 
+;; Patch commit outcome (AlienTouchHost.commitPatch) after Pass 2 for flags fl (bit 0 recovery reset, bit 1 a Pass-2
+;; RuntimeException, bit 2 closeRequested, bit 3 the deep-link FIFO mounted bit), the commit status rc (a Java int)
+;; and the am_and_s_epoch operands ce / prev / ve. Returns actions << 32 | the int32 status to return; actions run in
+;; bit order: 1 record lastApplyError, 2 cleanupFailedDirectApply, 4 try a recovery reset (the host still gates it on
+;; closeRequested and autoRecoverOnApplyFailure read at that point; a recovery returning AM_OK is counted and skips 8),
+;; 8 rethrow the failure, 16 onCandidateAborted, 32 adopt code epoch ce, 64 first mounted commit, 128 code epoch
+;; advance, 256 publish the commit, 512 return the pending effects delivery instead of the status. A turn failure
+;; recovers to DISPATCH_FAILED (-26) or rethrows, a recovery failure returns DISPATCH_FAILED; then a close returns
+;; AM_OK; a failed commit (rc < 0) cleans up and recovers (turn) or reports the candidate abort (recovery) and returns
+;; rc; else the commit is published (turn: with its code epoch, then effects when rc > 0). Flag bits above 3 fail
+;; closed to INVALID (-1) with no other action. Every verdict also sets action bit 1024 (valid): a stale prebuilt leaf
+;; predating op 26 returns 0 for it, which the host rejects instead of reading as AM_OK with no action.
+(def am_and_s_commit ((fl i64) (rc i64) (ce i64) (prev i64) (ve i64)) -> i64
+  (let ((rec i64 (bit-and fl 1)) (st i64 (call-leaf am_and_s_w32 rc))
+        (ep i64 (call-leaf am_and_s_epoch ce prev (if (!= (bit-and fl 8) 0) 1 0) ve)))
+    (return (bit-or (shl 1024 32)
+                    (cond ((!= (bit-and fl -16) 0) (call-leaf am_and_s_tv 0 -1))
+                          ((!= (bit-and fl 2) 0) (call-leaf am_and_s_tv (if (= rec 1) 0 13) -26))
+                          ((!= (bit-and fl 4) 0) 0)
+                          ((< st 0) (call-leaf am_and_s_tv (if (= rec 1) 16 6) st))
+                          ((= rec 1) (call-leaf am_and_s_tv 256 0))
+                          (t (call-leaf am_and_s_tv (bit-or (bit-or 288 (if (= ep 0) 0 (shl 32 ep)))
+                                                            (if (> st 0) 512 0))
+                                        0)))))))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -361,6 +386,7 @@
   (if (= op 23) (return (call-leaf am_and_s_rcpt a b c d)))
   (if (= op 24) (return (call-leaf am_and_s_turn a b c d e f g)))
   (if (= op 25) (return (call-leaf am_and_s_epoch a b c d)))
+  (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice
