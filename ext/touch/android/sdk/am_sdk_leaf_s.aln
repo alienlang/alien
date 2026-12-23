@@ -65,7 +65,8 @@
         (return way)))
     (return -1)))
 
-;; Unsigned-safe 64-bit scroll velocity bucket quantizer matching AlienScrollView.quantizeScrollVelocityQ4.
+;; Unsigned-safe 64-bit overscan velocity bucket (0 below 1800 px/s, +-256 to 3600 px/s, +-512 above)
+;; from signed dy px over dt_ms; reached from Java only through am_sdk_s_scalar_plan op 6.
 (def am_sdk_s_scroll_vel_q4 ((signed_dy i64) (dt_ms i64)) -> i64
   (if (or (= signed_dy 0) (<= dt_ms 0)) (return 0))
   (let* ((neg_sign i64 (if (< signed_dy 0) 1 0))
@@ -1097,26 +1098,13 @@
     (if (!= new_id 0) (set! m (bit-or m 64)))
     (return m)))
 
-;; AlienLayoutViewGroup pure geometry planner:
-;; op 0=setChildFramePlan(x, y, w, h, lpX, lpY, packedLpWH, hasAlienLp) -> out[0]=cw, out[1]=ch;
-;;      ret 0=noop, 1=sameSize, 2=sizeChanged, 3=freshAlienLp (handles negative lpW e.g. MATCH_PARENT);
+;; AlienLayoutViewGroup pure geometry planner (setChildFrame lives in am_sdk_s_child_frame_plan):
 ;; op 1=onMeasureChild(rawW, rawH, flags[b0=isAlienLp,b1=hasLp,b2=layoutRequested], 0, measW, measH, childMeasW,
 ;;      childMeasH) -> out[0]=cw, out[1]=ch; ret 1=child.measure needed, 0=skip (already measured at cw x ch);
 ;; op 2=onLayoutChild(rawW, rawH, isAlienLp, lpX, lpY, measW, measH, parentWHPacked) -> out[0..3]=l,t,r,b.
 (def am_sdk_s_layout_op ((op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
                          (a5 i64) (a6 i64) (a7 i64) (out (ptr i64 mut))) -> i64
   (if (ptr-null? out) (return 0))
-  (if (= op 0)
-    (let ((cw i64 (if (< a2 0) 0 a2)) (ch i64 (if (< a3 0) 0 a3)))
-      (ptr-put-i64! out 0 cw)
-      (ptr-put-i64! out 1 ch)
-      (if (= a7 0) (return 3))
-      (let* ((lo i64 (bit-and a6 4294967295))
-             (hi i64 (bit-and (shr a6 32) 4294967295))
-             (lpw i64 (if (>= lo 2147483648) (- lo 4294967296) lo))
-             (lph i64 (if (>= hi 2147483648) (- hi 4294967296) hi)))
-        (if (and (= a4 a0) (= a5 a1) (= lpw cw) (= lph ch)) (return 0))
-        (return (if (and (= lpw cw) (= lph ch)) 1 2)))))
   (if (= op 1)
     (let ((cw i64 0)
           (ch i64 0))
@@ -1149,7 +1137,7 @@
 ;; AlienLayoutViewGroup.setChildFrame planner; packed words hold signed int32 pairs (lo=x/w, hi=y/h) and
 ;; flags b0=hasAlienLp, b1=childLayoutRequested, b2=parentIdle (parent View not yet layout-requested).
 ;; Returns 0=noop, 1=offset in place, 2=update lp + child.requestLayout, 3=update lp + parent.requestLayout,
-;; 4=update lp only, 5=install fresh AlienLayoutParams (w/h clamp to >= 0; MATCH_PARENT lp width stays -1).
+;; 4=update lp only, 5=install fresh AlienLayoutParams (its constructor clamps w/h to >= 0).
 (def am_sdk_s_child_frame_plan ((x i64) (y i64) (w i64) (h i64) (lp_xy i64) (lp_wh i64) (meas_wh i64)
                                 (bounds_wh i64) (flags i64)) -> i64
   (if (= (bit-and flags 1) 0) (return 5))
@@ -1276,7 +1264,8 @@
 ;; op 0=q4ToPx(a0) `round((q4 / 16f) * d)`, 1=pxToQ4(a0) `round((px / d) * 16f)`, 2=scaleQ4 clamp(round(d * 16f)),
 ;; 3=chromeBorderPx(a0 quarter-dp) `max(1, (int) round(q * (double) d))`, 4=chromeRadiusBits(a0 dp) `bits(a0 * d)`,
 ;; 5=assetBucketPx(a0=wQ4, a1=hQ4), 6=scrollVelQ4(a0=dyPx, a1=dtNs), 7=refreshDensityBits(a0=densityDpi,
-;; a1=dmDensityBits, d=current).
+;; a1=dmDensityBits, d=current), 8=scrollPhysPx(a0=logicalYQ4, a1=windowBaseYQ4) `q4ToPx(clampQ4Long(max(0,
+;; a0 - a1)))` with a saturating difference (the replaced Java `long` subtraction wrapped on overflow).
 (def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
   (if (= op 0)
     (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
@@ -1311,6 +1300,14 @@
       (let ((u i64 (bit-and a1 4294967295)))
         (if (and (> u 0) (<= u 2139095040)) (return u)))
       (return (bit-and db 4294967295))))
+  (if (= op 8)
+    (let ((dq i64 536870911))
+      (cond
+        ((< a1 0) (if (<= a0 (+ 536870911 a1)) (set! dq (- a0 a1))))
+        ((< a0 (+ -536870912 a1)) (set! dq 0))
+        (t (let ((d i64 (- a0 a1))) (if (< d 536870911) (set! dq d)))))
+      (let ((v f32 (f32* (f32* (i64->f32 (if (< dq 0) 0 dq)) 0.0625) (bits->f32 db))))
+        (return (call-leaf am_sdk_s_f32_round (f32->bits v))))))
   (return 0))
 
 ;; Density-driven Material 3 chrome apply: derives 8dp/16dp radius bits and 1dp/0.75dp (>= 1 px) border widths
@@ -1491,3 +1488,53 @@
             (ptr-put-i64! out (+ i 1) q))
           (set! i (+ i 1)))
         (return 1)))))
+
+;; In-place ascending sort of benchmark samples s[0..n) (Floyd heapify + top-down sift-down: O(n log n), O(1) space)
+;; plus nearest-rank stats out[0..5] = p50, p95, p99 (index n*pct/100), min, max, exact-128-bit clamped sum.
+(def am_sdk_s_bench_stats ((s (ptr i64 mut)) (n i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? s) (ptr-null? out) (<= n 0) (> n 16777216)) (return -1))
+  (let ((start i64 (shr n 1)) (end i64 n))
+    (while (> end 1)
+      (if (> start 0)
+        (set! start (- start 1))
+        (let ((top i64 (ptr-load-i64 s 0)))
+          (set! end (- end 1))
+          (ptr-put-i64! s 0 (ptr-load-i64 s end))
+          (ptr-put-i64! s end top)))
+      (let ((root i64 start))
+        (while (< (+ (* root 2) 1) end)
+          (let* ((c i64 (+ (* root 2) 1))
+                 (cv i64 (ptr-load-i64 s c))
+                 (rv i64 (ptr-load-i64 s root)))
+            (if (and (< (+ c 1) end) (< cv (ptr-load-i64 s (+ c 1))))
+              (progn (set! c (+ c 1)) (set! cv (ptr-load-i64 s c))))
+            (if (>= rv cv) (break))
+            (ptr-put-i64! s root cv)
+            (ptr-put-i64! s c rv)
+            (set! root c))))))
+  (let ((lo i64 0) (hi i64 0) (i i64 0))
+    (while (< i n)
+      (let* ((v i64 (ptr-load-i64 s i))
+             (nlo i64 (+ lo v))
+             (carry i64 (if (u< nlo lo) 1 0))
+             (vhi i64 (if (< v 0) -1 0)))
+        (set! hi (+ (+ hi vhi) carry))
+        (set! lo nlo))
+      (set! i (+ i 1)))
+    (let ((p50 i64 (ptr-load-i64 s (sdiv (* n 50) 100)))
+          (p95 i64 (ptr-load-i64 s (sdiv (* n 95) 100)))
+          (p99 i64 (ptr-load-i64 s (sdiv (* n 99) 100)))
+          (mn i64 (ptr-load-i64 s 0))
+          (mx i64 (ptr-load-i64 s (- n 1)))
+          (sum i64
+               (cond
+                 ((or (> hi 0) (and (= hi 0) (< lo 0))) 9223372036854775807)
+                 ((or (< hi -1) (and (= hi -1) (>= lo 0))) (- -9223372036854775807 1))
+                 (t lo))))
+      (ptr-put-i64! out 0 p50)
+      (ptr-put-i64! out 1 p95)
+      (ptr-put-i64! out 2 p99)
+      (ptr-put-i64! out 3 mn)
+      (ptr-put-i64! out 4 mx)
+      (ptr-put-i64! out 5 sum)
+      (return n))))
