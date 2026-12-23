@@ -1,9 +1,9 @@
 ;;; Byte FM-index with branchless 64-symbol 4-bitplane bit-sliced rank (w<=16), enriched 5-mer seeds, and SA sampling.
-(module fm_index
+(module text.fm_index
   (export FmIndex fm-build fm-build-with-limits fm-count fm-count-slice fm-locate fm-encode fm-decode fm-decode-with-limits)
   (import result :as res)
-  (import automata_limits :as lim)
-  (import suffix_array :as sa)
+  (import text.automata_limits :as lim)
+  (import text.suffix_array :as sa)
 
   ;; Private unexported challenge key for O(1) unforgeable FmIndex seal verification.
   (struct FmKey (k i64))

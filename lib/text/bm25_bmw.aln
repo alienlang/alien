@@ -1,17 +1,17 @@
-;;; lib/bm25_bmw.aln -- Top-k bounded min-heap, packed-cursor Block-Max WAND engine, and exhaustive BM25 scorer.
+;;; lib/text/bm25_bmw.aln -- Top-k bounded min-heap, packed-cursor Block-Max WAND engine, and exhaustive BM25 scorer.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Shares one compact path-based top-k min-heap across 1-term,
 ;;; symmetric 2-term, general Q-term packed-cursor BMW, and exhaustive DAAT engines with exact f64 parity.
 
-(module bm25_bmw
+(module text.bm25_bmw
   (export bm25-score-doc bm25-search bm25-search-bmw bm25-search-exhaustive
           bm25-search-filter bm25-search-terms-bmw bm25-search-terms-exhaustive
           extract-query-terms posting-seek-ge
           topk-worse? topk-push-and-next topk-drain topk-rank-scored)
   (import result :as res)
-  (import search_limits :as lim)
-  (import bm25_tok :as tok)
-  (import bm25_core :as core)
+  (import text.search_limits :as lim)
+  (import text.bm25_tok :as tok)
+  (import text.bm25_core :as core)
 
   ;; Immutable per-cursor metadata in cmeta (i32-vec, stride 8 at ti << 3):
   ;;   lane +0: pstart, +1: pend, +2: bstart, +3: bend, +4: qtf, +5: tmaxq (saturated at 2^31-1 > max thrq)

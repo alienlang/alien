@@ -1,7 +1,7 @@
-;;; lib/diff_myers.aln -- Fast packed Myers linear-space search, interning, and boundary shifting for diff
-;;; Macro-free internal helper sub-module imported by lib/diff.aln (not a public API).
+;;; lib/text/diff_myers.aln -- Fast packed Myers linear-space search, interning, and boundary shifting for text.diff
+;;; Macro-free internal helper sub-module imported by lib/text/diff.aln (not a public API).
 
-(module diff_myers
+(module text.diff_myers
   (export DBox make-dbox dbox-x0 dbox-x1 dbox-y0 dbox-y1
           intern-all myers-marks patience-marks gnu-marks shift-all gnu-region)
   (import result :as res)

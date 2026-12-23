@@ -1,9 +1,9 @@
 ;;; Flat, sorted byte trie map with exact, prefix and bounded Levenshtein searches.
-(module fst
+(module text.fst
   (export Fst FstHit fst-build fst-build-with-limits fst-get fst-prefix fst-fuzzy-search fsthit-key fsthit-value fsthit-distance)
   (import result :as res)
-  (import automata_limits :as lim)
-  (import automata_trie :as tr)
+  (import text.automata_limits :as lim)
+  (import text.automata_trie :as tr)
 
   ;; Preorder nodes store next-node ID, depth/byte, and first key (complemented at terminals).
   ;; coff[u] is 0 (leaf), -1-byte (singleton child u+1), or ((deg-1)<<23)|edge-off for deg>=2.

@@ -14,9 +14,9 @@
 ;;; SEC_RUNS=<n> ROPE_OPS=<n> MERGE3_CASES=<n>" or "FAIL: <labels>".
 
 (import result :as r)
-(import rope :as rp)
-(import merge3 :as m3)
-(import diff :as m3df)
+(import text.rope :as rp)
+(import text.merge3 :as m3)
+(import text.diff :as m3df)
 (import crdt :as cr)
 (import crdt_rga :as rga)
 (import crdt_wire :as cw)

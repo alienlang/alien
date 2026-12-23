@@ -1,9 +1,9 @@
 ;;; Deterministic independent oracles for all four library byte automata.
 (import result :as r)
-(import suffix_array :as sa)
-(import fm_index :as fm)
-(import aho_corasick :as ac)
-(import fst :as fst)
+(import text.suffix_array :as sa)
+(import text.fm_index :as fm)
+(import text.aho_corasick :as ac)
+(import text.fst :as fst)
 
 ;; Treats a rejection of a valid fixture as a test failure, not an oracle result.
 (def (ok a) ((x (r/Result a str))) -> a

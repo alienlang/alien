@@ -5,7 +5,7 @@
 ;;; Usage: <bin> --call xa-cli-main -- <workload:json|arith> <fx-dir> <reps> [verify-out-path]
 
 (import result :as r)
-(import peg :as peg)
+(import text.peg :as peg)
 
 ;; Multi-statement left-recursive arithmetic grammar (matches bench/peg/fixtures.aln).
 (def- bench-arith-src () -> str

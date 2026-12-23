@@ -4,7 +4,7 @@
 (module crdt_rga_fast
   (import result :as res)
   (import crdt :as cr)
-  (import rope :only (rope-valid-utf8-p))
+  (import text.rope :only (rope-valid-utf8-p))
   (export DelRec make-delrec delrec-id delrec-target delrec-lamport
           pid pid-r pid-s pkey key-l key-r compact-ins-ok? m16-ins-ok? blk-w32?
           id-c24 c8-lam u64-at set-u64 blk-id-raw blk-key-raw blk-cp-raw blk-orig-om blk-lam-raw

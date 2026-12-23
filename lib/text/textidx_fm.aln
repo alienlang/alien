@@ -1,7 +1,7 @@
 ;;; Reversible sentinel-based BWT and a checkpoint-rank FM index for all 256 byte values.
-(module textidx_fm
+(module text.textidx_fm
   (import result :as r)
-  (import textidx_sais :as s)
+  (import text.textidx_sais :as s)
   (export TextIdxFM textidx-bwt textidx-ibwt textidx-fm-build textidx-fm-count textidx-fm-locate)
 
   ;; An immutable query closure keeps trusted tables unreachable to forged records.
