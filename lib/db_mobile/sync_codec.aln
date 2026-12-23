@@ -127,25 +127,41 @@
   (def- (read-lerr a) ((c i64)) -> (pair (list a) i64)
     (if (fx< c 0) (read-lerr c) (cons nil (fx- 0 c))))
 
-  ;; Charge `fp` units and advance encode offset by `bytes`, returning WireBud (off < 0 on error).
+  ;; Inline 8-byte SWAR ASCII check (zero runtime call overhead for short text cells; falls back to strict UTF-8).
+  (def- ascii-fast-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (if (u64= (u64-and (bytes-u64-at s i) (u64-shl 72340172838076673 7)) 0)
+         (ascii-fast-p s (fx+ i 8) n)
+         nil))
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (ascii-fast-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fast UTF-8 validation: inline 8-byte SWAR ASCII fast path with full RFC 3629 fallback.
+  (def- utf8-ok-p ((s str)) -> bool
+    (or (ascii-fast-p s 0 (len s)) (sl/dbm-utf8-valid-p s)))
+
+  ;; Charge `fp` units and advance encode offset by `bytes` in one WireBud allocation (off < 0 on error).
   (def- bud-enc-fp ((b WireBud) (fp i64) (bytes i64)) -> WireBud
-    (let ((b1 (if (fx= fp 0) b (bud-charge-fp b fp))))
-      (if (null b1)
+    (let ((rfp (wirebud-rem-fp b)) (no (fx+ (wirebud-off b) bytes)))
+      (if (or (fx< fp 0) (fx> fp rfp) (fx< bytes 0) (fx> no (fx- (ADMC-MAX-MSG-BYTES) 4)))
         (bud-err 7)
-        (let ((b2 (bud-adv-enc b1 bytes)))
-          (if (null b2) (bud-err 7) b2)))))
+        (make-wirebud no (wirebud-rem-rows b) (wirebud-rem-rbytes b) (fx- rfp fp)))))
 
-  ;; Charge 1 row of `rlen` wire bytes and advance encode offset by `rlen`, returning WireBud (off < 0 on error).
+  ;; Charge 1 row of `rlen` wire bytes and advance encode offset by `rlen` in one WireBud allocation (off < 0 on err).
   (def- bud-enc-row ((b WireBud) (rlen i64)) -> WireBud
-    (let ((b1 (bud-charge-row b rlen)))
-      (if (null b1)
+    (let ((rr (wirebud-rem-rows b)) (rrb (wirebud-rem-rbytes b)) (no (fx+ (wirebud-off b) rlen)))
+      (if (or (fx<= rr 0) (fx< rlen 0) (fx> rlen rrb) (fx> no (fx- (ADMC-MAX-MSG-BYTES) 4)))
         (bud-err 7)
-        (let ((b2 (bud-adv-enc b1 rlen)))
-          (if (null b2) (bud-err 7) b2)))))
+        (make-wirebud no (fx- rr 1) (fx- rrb rlen) (wirebud-rem-fp b)))))
 
-  ;; Charge `fp` units and advance decode offset by `delta` (returns nil if fp exhausted).
+  ;; Charge `fp` units and advance decode offset by `delta` in one WireBud allocation (returns nil if fp exhausted).
   (def- bud-dec-fp ((b WireBud) (delta i64) (fp i64)) -> (? WireBud)
-    (bud-charge-fp (bud-adv b delta) fp))
+    (let ((rfp (wirebud-rem-fp b)))
+      (if (or (fx< fp 0) (fx> fp rfp))
+        nil
+        (make-wirebud (fx+ (wirebud-off b) delta) (wirebud-rem-rows b) (wirebud-rem-rbytes b) (fx- rfp fp)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Primitive Range, Integer, Float, Sorting & Header Helpers
@@ -210,22 +226,17 @@
 
   ;; Read u16 LE at offset `off` (caller guarantees off + 2 <= end).
   (def- u16-at ((raw str) (off i64)) -> i64
-    (fxor (char-code-at raw off) (fxshl (char-code-at raw (fx+ off 1)) 8)))
+    (bytes-u16-at raw off))
 
   ;; Read unsigned 60-bit integer (`0..DB-U60-MAX`, top 4 bits == 0) at `off` (caller guarantees off + 8 <= end).
   (def- read-u60-opt ((raw str) (off i64)) -> (? i64)
-    (let ((lo (bytes-u32-at raw off)) (hi (bytes-u32-at raw (fx+ off 4))))
-      (if (not (fx= (fxshr hi 28) 0)) nil (fxor lo (fxshl hi 32)))))
+    (let ((v (bytes-u64-at raw off)))
+      (if (fixnump v) v nil)))
 
   ;; Read signed 61-bit integer without BigInt overflow at `off` (caller guarantees off + 8 <= end).
   (def- read-i61-opt ((raw str) (off i64)) -> (? i64)
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4)))
-           (top (fxshr hi 28)))
-      (cond
-        ((fx= top 0) (fxor lo (fxshl hi 32)))
-        ((fx= top 15) (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))
-        (t nil))))
+    (let ((v (bytes-i64-at raw off)))
+      (if (fixnump v) v nil)))
 
   ;; Check whether `off + need` fits both `end` (else 3=AdmcTruncated) and `rlim` (else 7=AdmcLimitExceeded), else 0.
   (def- check-row-span ((off i64) (need i64) (end i64) (rlim i64)) -> i64
@@ -352,7 +363,7 @@
       ((dbt/DbText s)
        (let ((sl (len s)))
          (cond ((or (fx> sl (sy/SYNC-MAX-ROW-BYTES)) (fx> (fx+ 5 sl) rem)) -7)
-               ((not (sl/dbm-utf8-valid-p s)) -6)
+               ((not (utf8-ok-p s)) -6)
                (t (fx+ 5 sl)))))
       ((dbt/DbBytes s)
        (let ((sl (len s)))
@@ -728,60 +739,63 @@
 
   ;; Decode one DbVal checking BOTH `end` (truncation) AND `rlim` (row-byte budget) BEFORE slicing (non-acyclic).
   ;; Returns `(val . next-off)` on ok, or `(DbNull . -err_code)` on error (zero Result/match/rmv overhead).
-  (def- read-dbval ((raw str) (off i64) (end i64) (rlim i64)) -> (pair dbt/DbVal i64)
+  ;; Decode one DbVal bounded by `rlim`, returning `(values val next-off)` (`next-off < 0` on AdmcErr; zero pair alloc).
+  (def- read-dbval ((raw str) (off i64) (end i64) (rlim i64)) -> (values dbt/DbVal i64)
     (if (fx< (len raw) 0)
       (read-dbval raw off end rlim)
       (let ((e0 (check-row-span off 1 end rlim)))
         (if (fx> e0 0)
-          (cons (dbt/DbNull) (fx- 0 e0))
+          (values (dbt/DbNull) (fx- 0 e0))
           (let ((tag (char-code-at raw off))
                 (o1 (fx+ off 1)))
             (cond
-              ((fx= tag 0) (cons (dbt/DbNull) o1))
+              ((fx= tag 0) (values (dbt/DbNull) o1))
               ((fx= tag 1)
                (let ((e1 (check-row-span o1 1 end rlim)))
                  (if (fx> e1 0)
-                   (cons (dbt/DbNull) (fx- 0 e1))
+                   (values (dbt/DbNull) (fx- 0 e1))
                    (let ((b (char-code-at raw o1)))
-                     (if (fx> b 1) (cons (dbt/DbNull) -6) (cons (dbt/DbBool (fx= b 1)) (fx+ o1 1)))))))
+                     (if (fx> b 1) (values (dbt/DbNull) -6) (values (dbt/DbBool (fx= b 1)) (fx+ o1 1)))))))
               ((or (fx= tag 2) (fx= tag 3))
                (let ((e1 (check-row-span o1 8 end rlim)))
                  (cond
-                   ((fx> e1 0) (cons (dbt/DbNull) (fx- 0 e1)))
+                   ((fx> e1 0) (values (dbt/DbNull) (fx- 0 e1)))
                    ((fx= tag 2)
                     (let ((n (read-i61-opt raw o1)))
-                      (if (null n) (cons (dbt/DbNull) -6) (cons (dbt/DbInt n) (fx+ o1 8)))))
+                      (if (null n) (values (dbt/DbNull) -6) (values (dbt/DbInt n) (fx+ o1 8)))))
                    (t
                     (let ((x (bytes-f64-at raw o1)))
                       (if (or (not (sl/dbm-f64-finite-p x)) (neg-zero-p x))
-                        (cons (dbt/DbNull) -6)
-                        (cons (dbt/DbReal x) (fx+ o1 8))))))))
+                        (values (dbt/DbNull) -6)
+                        (values (dbt/DbReal x) (fx+ o1 8))))))))
               ((or (fx= tag 4) (fx= tag 5))
                (let ((e1 (check-row-span o1 4 end rlim)))
                  (if (fx> e1 0)
-                   (cons (dbt/DbNull) (fx- 0 e1))
+                   (values (dbt/DbNull) (fx- 0 e1))
                    (let* ((slen (bytes-u32-at raw o1)) (sstart (fx+ o1 4))
                           (e2 (if (fx> slen (sy/SYNC-MAX-ROW-BYTES)) 7 (check-row-span sstart slen end rlim))))
                      (if (fx> e2 0)
-                       (cons (dbt/DbNull) (fx- 0 e2))
+                       (values (dbt/DbNull) (fx- 0 e2))
                        (let ((s (sub raw sstart (fx+ sstart slen))))
                          (if (fx= tag 4)
-                           (if (sl/dbm-utf8-valid-p s) (cons (dbt/DbText s) (fx+ sstart slen)) (cons (dbt/DbNull) -6))
-                           (cons (dbt/DbBytes s) (fx+ sstart slen)))))))))
-              (t (cons (dbt/DbNull) -5))))))))
+                           (if (utf8-ok-p s)
+                             (values (dbt/DbText s) (fx+ sstart slen))
+                             (values (dbt/DbNull) -6))
+                           (values (dbt/DbBytes s) (fx+ sstart slen)))))))))
+              (t (values (dbt/DbNull) -5))))))))
 
-  ;; Decode `rem` CellRow column registers in strictly ascending cid order bounded by `rlim` (cdr < 0 on err).
+  ;; Decode `rem` CellRow column registers in strictly ascending cid order bounded by `rlim` (affine !map, zero pair alloc).
   (def- read-cell-cols ((raw str) (off i64) (end i64) (rlim i64) (rem i64) (has-p bool) (prev-cid i64)
-                        (acc (map i64 rg/CellReg))) -> (pair (map i64 rg/CellReg) i64)
+                        (acc (!map i64 rg/CellReg))) -> (values (map i64 rg/CellReg) i64)
     (if (fx<= rem 0)
-      (cons acc off)
+      (values acc off)
       (let ((e0 (check-row-span off 21 end rlim)))
         (if (fx> e0 0)
-          (cons acc (fx- 0 e0))
+          (values acc (fx- 0 e0))
           (let ((cid (bytes-u32-at raw off)) (ver (read-regver-opt raw (fx+ off 4))))
             (cond
-              ((or (fx<= cid 0) (and has-p (fx<= cid prev-cid))) (cons acc -8))
-              ((null ver) (cons acc -6))
+              ((or (fx<= cid 0) (and has-p (fx<= cid prev-cid))) (values acc -8))
+              ((null ver) (values acc -6))
               (t
                (let ((vt (char-code-at raw (fx+ off 20))) (voff (fx+ off 21)))
                  (cond
@@ -789,25 +803,27 @@
                     (read-cell-cols raw voff end rlim (fx- rem 1) t cid
                                     (put acc cid (rg/make-cellreg ver (rg/CellValErased)))))
                    ((fx= vt 1)
-                    (let* ((dpr (read-dbval raw voff end rlim)) (nxt (cdr dpr)))
+                    (bind (dv nxt) (read-dbval raw voff end rlim)
                       (if (fx< nxt 0)
-                        (cons acc nxt)
+                        (values acc nxt)
                         (read-cell-cols raw nxt end rlim (fx- rem 1) t cid
-                                        (put acc cid (rg/make-cellreg ver (rg/CellValVal (car dpr))))))))
-                   (t (cons acc -5)))))))))))
+                                        (put acc cid (rg/make-cellreg ver (rg/CellValVal dv)))))))
+                   (t (values acc -5)))))))))))
 
-  ;; Decode `n` DbVals into an affine `!vec dbt/DbVal` bounded by `rlim` (cdr < 0 on err; tail-rec).
+  ;; Decode `n` DbVals into an affine `!vec dbt/DbVal` bounded by `rlim` (zero pair alloc; tail-rec).
   (def- read-vec-vals ((raw str) (off i64) (end i64) (rlim i64) (i i64) (n i64) (out (!vec dbt/DbVal)))
-      -> (pair (vec dbt/DbVal) i64)
+      -> (values (vec dbt/DbVal) i64)
     (if (fx>= i n)
-      (cons out off)
-      (let* ((dpr (read-dbval raw off end rlim)) (nxt (cdr dpr)))
-        (if (fx< nxt 0) (cons out nxt) (read-vec-vals raw nxt end rlim (fx+ i 1) n (vec-set out i (car dpr)))))))
+      (values out off)
+      (bind (dv nxt) (read-dbval raw off end rlim)
+        (if (fx< nxt 0) (values out nxt) (read-vec-vals raw nxt end rlim (fx+ i 1) n (vec-set out i dv))))))
 
-  ;; Charge decoded row span against bud and return `(row . next-bud)` (next-bud.off < 0 on err).
+  ;; Charge decoded row span against bud in one WireBud allocation and return `(row . next-bud)` (off < 0 on err).
   (def- finish-row-bud ((row sy/SyncRow) (bud WireBud) (rlen i64)) -> (pair (? sy/SyncRow) WireBud)
-    (let ((nb (bud-charge-row (bud-adv bud rlen) rlen)))
-      (if (null nb) (read-berr 7) (cons row nb))))
+    (let ((rr (wirebud-rem-rows bud)) (rrb (wirebud-rem-rbytes bud)))
+      (if (or (fx<= rr 0) (fx< rlen 0) (fx> rlen rrb))
+        (read-berr 7)
+        (cons row (make-wirebud (fx+ (wirebud-off bud) rlen) (fx- rr 1) (fx- rrb rlen) (wirebud-rem-fp bud))))))
 
   ;; Decode one SyncRow enforcing row count AND row-byte budget `rlim` BEFORE allocating/slicing (non-acyclic).
   (def- read-syncrow ((raw str) (bud WireBud) (end i64)) -> (pair (? sy/SyncRow) WireBud)
@@ -835,13 +851,13 @@
                        (let ((nc (u16-at raw (fx+ o1 25))))
                          (if (fx> nc (ADMC-MAX-COLS))
                            (read-berr 7)
-                           (let* ((cpr (read-cell-cols raw (fx+ o1 27) end rlim nc nil 0 (map))) (nxt (cdr cpr)))
+                           (bind (cols nxt) (read-cell-cols raw (fx+ o1 27) end rlim nc nil 0 (map))
                              (if (fx< nxt 0)
                                (read-berr (fx- 0 nxt))
                                (finish-row-bud
                                  (sy/SyncRowCell (rg/make-cellrow pk
                                                    (rg/make-livereg ver (if (fx= flag 1) (rg/LiveDeleted) (rg/LiveAlive)))
-                                                   (car cpr)))
+                                                   cols))
                                  bud (fx- nxt start)))))))
                       ((fx= flag 0)
                        (finish-row-bud (sy/SyncRowGran (rg/make-rowgranrow pk ver (rg/RowRegDeleted))) bud 26))
@@ -853,12 +869,11 @@
                                   (e3 (if (fx> nv (ADMC-MAX-COLS)) 7 (check-row-span (fx+ o1 27) nv end rlim))))
                              (if (fx> e3 0)
                                (read-berr e3)
-                               (let* ((vpr (read-vec-vals raw (fx+ o1 27) end rlim 0 nv (vec-make nv (dbt/DbNull))))
-                                      (nxt (cdr vpr)))
+                               (bind (vals nxt) (read-vec-vals raw (fx+ o1 27) end rlim 0 nv (vec-make nv (dbt/DbNull)))
                                  (if (fx< nxt 0)
                                    (read-berr (fx- 0 nxt))
                                    (finish-row-bud
-                                     (sy/SyncRowGran (rg/make-rowgranrow pk ver (rg/RowRegAlive (car vpr))))
+                                     (sy/SyncRowGran (rg/make-rowgranrow pk ver (rg/RowRegAlive vals)))
                                      bud (fx- nxt start))))))))))))))))))))
 
   ;; Decode `rem` i61 PKs into a list (cdr < 0 on err; tail-rec).
