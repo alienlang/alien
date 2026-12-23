@@ -915,8 +915,8 @@ Every wave landing on `main` must pass all applicable compiler gates in
    `build/alien-fmt --check <modified-and-new-aln-files>`, `STRICT_IP_HITS=0`, `make check-pre-push`
    (including pre-push self-tests), and
    `./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --require-ff --require-3-llm`.
-6. Unanimous `3/3 APPROVE (0C/0H/0M)` independent read-only review (`gemini-4-neon`, `claude-opus-5-5`,
-   `gpt-6.2-sol`) recorded via `Reviewed-By:` trailers per [`docs/agents/review.md`](../../agents/review.md),
+6. Unanimous `3/3 APPROVE (0C/0H/0M)` independent read-only review (`gemini-4-neon`, `claude-opus-5-6`,
+   `gpt-6.3-astra`) recorded via `Reviewed-By:` trailers per [`docs/agents/review.md`](../../agents/review.md),
    plus lockstep documentation updates to `docs/alien-s.md`,
    [`docs/cli-and-tooling.md`](../../cli-and-tooling.md), [`docs/multi-target.md`](../../multi-target.md),
    [`docs/internals.md`](../../internals.md),
