@@ -1355,6 +1355,8 @@
          (_noop-tmpsave-check (xa-be-x64-noop-tmpsave-selftest))
          (_sp-promote-check (xa-be-x64-sp-promote-selftest))
          (_word-abi-check (xa-word-abi-selftest))
+         (_fev-funcall-check
+           (if (xa-fev-funcall-selftest) t (error "xa-fev selftest: funcall/lam-union/metering regression")))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
          (abi-cons (xa-be-x64-rt-abi "rt_b_cons"))
