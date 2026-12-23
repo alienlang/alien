@@ -2175,7 +2175,7 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 ```
 
 Module compilation and linking guarantees:
-- **Search & caching**: `--lib-dir <dir>` locates imported modules on disk; `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG8`/`XAO7`/`XPL2`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
+- **Search & caching**: `--lib-dir <dir>` locates imported modules on disk (repeatable: the entry directory is searched first, then each root from left to right); `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG8`/`XAO7`/`XPL2`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
 - **Path & export safety**: Strict symlink, path-traversal, and export-visibility checks prevent importing unexported or out-of-tree definitions.
 - **Unqualified import clashes**:
   - An unqualified import (plain or `:only`) of a name that the importing scope also defines is a compile error, at top level exactly as inside a module.

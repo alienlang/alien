@@ -47,7 +47,7 @@ build/alien-run --no-cache hello_script.aln --dry-run
 
 ### 2. Importing Modules from `lib/`
 
-`build/alien-run` auto-detects `<repo>/lib` as `--lib-dir`, so scripts can import `macros` or `*` modules directly. `--strict-types` checks imported runtime definitions too; use normal mode for gradual modules such as `str` in the shebang example below.
+`build/alien-run` auto-detects `<repo>/lib` as `--lib-dir`, so scripts can import `macros` or `*` modules directly. Passing `--lib-dir` replaces that default; repeat the flag to search several roots in order. `--strict-types` checks imported runtime definitions too; use normal mode for gradual modules such as `str` in the shebang example below.
 
 ```lisp
 ;; greet.aln
@@ -97,7 +97,7 @@ PATH="$PWD/build:$PATH" ./hello.aln alien shebang
 ```text
 Usage: alien-run [options] [--] <script.aln> [script-args...]
 Options:
-  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)
+  --lib-dir <dir>       Module library root; repeatable, searched in order after the script dir (default: auto-detected <repo>/lib from runner/CLI build/ parent)
   --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)
   --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)
   --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)
