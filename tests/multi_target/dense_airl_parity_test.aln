@@ -8,7 +8,7 @@
 ;;;   3. 40,000-block looping chain: LICM backedge discovery under 100 ms (O(1) `!map` Euler queries).
 ;;;   4. Sparse high-ID LSR candidate paired against the direct sparse solver (allocation; instructions with `perf`).
 ;;;   5. REAL Stage-0-sim compiler built from the Makefile module lists (`xa-stage0-p` -> t) with EVERY mutable flat-table
-;;;      constructor call of EVERY compiler module (`src/xa_*.aln`; rewritten on the `parse-lisp` AST by one
+;;;      constructor call of EVERY compiler module (`src/**/*.aln`; rewritten on the `parse-lisp` AST by one
 ;;;      `xa-qq-eval`-faithful walk and printed back, a fail-closed reader roundtrip and census proving zero calls
 ;;;      escaped) routed through a
 ;;;      site-tagged guard that reports `alloc_len > 256` through the traced `xa-t2s0-hit`: dense selftests at Stage-0
@@ -68,7 +68,7 @@
 
 ;; Files the suite cannot run without (each missing one is a FAIL, never a SKIP).
 (def- required-files () -> (list str)
-  (list "build/alien" "build/alien-compiler" "build/alien-compiler-selftest" "Makefile" "src/xa_air_opt_dense.aln"
+  (list "build/alien" "build/alien-compiler" "build/alien-compiler-selftest" "Makefile" "src/air/opt/xa_air_opt_dense.aln"
         "bench/awfy/aln/Richards.aln" "bench/awfy/aln/Json.aln" "tools/bootstrap/stage0_vm.c"))
 
 ;; Missing entries of `fs`.
@@ -267,7 +267,7 @@
   (if (null ms)
     (list (reverse acc) (reverse errs) nrw)
     (let* ((p (car ms)) (t0 (read-file p)) (fb (sh/basename p)))
-      (if (s/starts-with p "src/xa_")
+      (if (s/starts-with p "src/")
         (let* ((w (s0-wrap fb t0)) (why (s0-xcheck fb (nth 0 w) (nth 1 w) (nth 2 w))))
           (s0-concat (cdr ms) (cons "\n" (cons (nth 0 w) acc)) (if (equal why "") errs (cons why errs)) (fx+ nrw (nth 1 w))))
         (s0-concat (cdr ms) (cons "\n" (cons t0 acc)) errs nrw)))))
@@ -288,7 +288,8 @@
 ;; `(why xcheck-errors rewrites modules)` with `why` `""` on success or a failure reason.
 (def- s0-build-agg ((agg str)) (!fs-ro !fs !try)
   (let* ((mk (read-file "Makefile"))
-         (cm (make-modules mk "COMPILER_MODULES" "src/xa_"))
+         (cm0 (make-modules mk "COMPILER_MODULES" "src/"))
+         (cm (if (null cm0) (make-modules mk "COMPILER_MODULES" "src/xa_") cm0))
          (sm (make-modules mk "COMPILER_SELFTEST_MODULES" "tests/compiler/selftest/xa_"))
          (cc (s0-concat (append cm sm) nil nil 0))
          (body (s/join-nonempty (car cc) "")))

@@ -5,7 +5,7 @@
 ;;; bytes (`aUtf8`, or a literal byte list emitted by `xal-lean-bytes`), and only the operations that need a UTF-8
 ;;; reading (symbol interning, the printer) decode, staying `aUnmodelled` on byte strings that are not UTF-8.
 ;;; String builders are pure immutable `AVal.strbuf (bs : List UInt8)` values: an affine `!strbuf` written in place
-;;; and a shared builder copied on write (`src/xa_air_rt_w1_data_bytes.aln`) are observationally the same function.
+;;; and a shared builder copied on write (`src/air/rt/xa_air_rt_w1_data_bytes.aln`) are observationally the same function.
 ;;; Every load, append and constructor follows the runtime's argument checks: a non-string, non-builder or non-integer
 ;;; argument, a BigInt offset, an out-of-range offset and a builder beyond the 2^28-byte cap all trap at runtime and
 ;;; are `AVal.err` in the model (partial correctness, policy 1 of xa_lean_frontend.aln).

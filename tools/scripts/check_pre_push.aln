@@ -843,7 +843,8 @@
                              "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln" "tools/os_lean_extract.aln"
                              "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln" "tools/os_whole_audit.aln"
                              "tests/browser/check_browser_extraction.aln"
-                             "tests/alien_s_os_selftest.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln")))))
+                             "tests/alien_s_os_selftest.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln"
+                             "src/air/rt/xa_air_rt_w1_data_hamt_a.aln" "src/air/rt/xa_air_rt_w1_data_pvec.aln" "src/air/rt/xa_air_rt_w1_num.aln")))))
 ;; True when any path in paths edits the Lean extractor source (exact parity with extractor-source-path-p).
 (def- any-lean-extractor-src-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (equal (car paths) "tools/xa_lean.aln") (s/starts-with (car paths) "tools/lean/") (s/starts-with (car paths) "tools/t9c/")

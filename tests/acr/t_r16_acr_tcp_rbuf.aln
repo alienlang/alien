@@ -1,5 +1,5 @@
 ;;; tests/acr/t_r16_acr_tcp_rbuf.aln -- Regression suite for the per-worker TCP receive scratch regions
-;;; (src/xa_acr_reactor_tcp.aln) and the keep-alive repeated-request path that reads through them.
+;;; (src/acr/xa_acr_reactor_tcp.aln) and the keep-alive repeated-request path that reads through them.
 ;;; Exercises:
 ;;;   1. Handlers returning shared response objects: alternating same-length routes on one keep-alive connection
 ;;;      each get their own framing, and every request still reaches its handler

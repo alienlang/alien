@@ -1807,7 +1807,7 @@
                        (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
                        (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
-;; Wrapper over `xa-obj-prep-lmod-fpc-pre-on` (relocated single core in `src/xa_opt_notes.aln`) with opt-notes disabled.
+;; Wrapper over `xa-obj-prep-lmod-fpc-pre-on` (relocated single core in `src/comp/xa_opt_notes.aln`) with opt-notes disabled.
 (def- xa-obj-prep-lmod-fpc-pre (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre) (!io !fs-ro !try !jit)
   (xa-obj-prep-lmod-fpc-pre-on forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre nil))
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).

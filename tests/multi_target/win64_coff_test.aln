@@ -151,8 +151,8 @@
 ;; AIR-level PAL bridge checks that need no host tools: on Windows, (sys madvise ...) lowers to a call to
 ;; rt_pal_madvise, so rt_pal_madvise must answer there itself instead of calling itself; Linux keeps the syscall.
 (def w4-test-pal-bridges ((st (list i64))) -> (list i64) (!io !fs-ro !exec)
-  (let* ((rw (w4-lower-rt-routine "src/xa_air_rt_pal.aln" "rt_pal_madvise" "x86-64-pc-windows-msvc"))
-         (rl (w4-lower-rt-routine "src/xa_air_rt_pal.aln" "rt_pal_madvise" "x86-64-linux"))
+  (let* ((rw (w4-lower-rt-routine "src/air/rt/xa_air_rt_pal.aln" "rt_pal_madvise" "x86-64-pc-windows-msvc"))
+         (rl (w4-lower-rt-routine "src/air/rt/xa_air_rt_pal.aln" "rt_pal_madvise" "x86-64-linux"))
          (st1 (w4-check st "win64 PAL: rt_pal_madvise lowers without calling itself (no stack-overflow loop)"
                 (and (fx= (nth 0 rw) 0)
                      (w4-contains-p (nth 1 rw) "(air-fn \"rt_pal_madvise\"")

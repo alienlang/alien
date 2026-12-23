@@ -221,7 +221,7 @@
 ;; Check rt_pal_trim_nursery_rewound presence in PAL source and x86-64 template shard.
 (def- check-nursery-rewind-helper ((root str) (fail i64)) -> i64 (!io !fs-ro)
   (let* ((psrc (read-file (sh/path-join root "src/xa_air_rt_pal_win.aln")))
-         (tmpl (read-file (sh/path-join root "src/xa_air_rt_x64_tmpl_pal.aln"))))
+         (tmpl (read-file (sh/path-join root "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln"))))
     (->> fail
       (chk (s/contains psrc "\"rt_pal_trim_nursery_rewound\"")
         "rt_pal_trim_nursery_rewound defined in src/xa_air_rt_pal_win.aln" "")

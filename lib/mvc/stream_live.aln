@@ -38,7 +38,7 @@
   ;; safe-tell of one subscriber event.
   (def- safe-send ((p (pid ms/StreamSubEvent)) (ev ms/StreamSubEvent)) -> bool (!actors !try) (safe-tell p ev))
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to the runtime's registration-free liveness probe
   ;; (no monitor): whether a local pid names a live actor.
   (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
     (let ((_s (self)))

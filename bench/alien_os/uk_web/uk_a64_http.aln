@@ -36,7 +36,7 @@
            (equal (at actual 2) (at expected 2))
            (stress (fx- n 1) opts handler expected)))))
 
-;; Read the fixture PAL counters and the Wave 4 TC offsets (src/xa_air.aln).
+;; Read the fixture PAL counters and the Wave 4 TC offsets (src/air/xa_air.aln).
 (def- gc-snapshot ((ctx i64)) -> (vec int) !ffi
   (let ((tc (ffi-read-i64 ctx 0)))
     (if (= tc 0)

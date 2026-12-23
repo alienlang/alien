@@ -16,7 +16,7 @@ Alien already beats Rattle (`-O3 --whole-program`) on small cold `-O2` compiles 
 ### 1.1 Published Baselines (`bench/rattle/results.json`) & Live AWFY Profiles
 
 - **Published baselines:** `compile_awfy_all14` `14,481.97 ms` (14 standalone ELFs sequentially on 1 core) vs Rattle 1T `697.10 ms` (`20.78x`) / parallel `233.11 ms` (`62.13x`); `compile_json_xlang` `1,003.17 ms` vs Rattle 1T `436.02 ms` (`2.30x`) and C `-O3` `25x ms`; `bootstrap.self_compile_fixed_point` `17.59 s` wall (~4.07x CPU, `1,872,752 KiB` RSS; 1-core `70.42 s` vs `48.0 s` target).
-- **Live pinned 1-core `-O2` spot-check (`ff36c3cd1e`, after Wave 4 `1313ef394a` & `sched_getaffinity` clamp in [`src/xa_air_rt_w2_par_pool.aln`](../../../src/xa_air_rt_w2_par_pool.aln) ):** Total across all 14 `bench/awfy/aln/*.aln` ELFs is `11,646.5 ms`. **93.6% (`10,904.0 ms`)** lives in 5 files: `Havlak.aln` (`3,364.7 ms`, 25 `__pwf`, 4,440 blks), `DeltaBlue.aln` (`2,189.9 ms`, 23 `__pwf`, 5,365 blks), `Richards.aln` (`1,970.5
+- **Live pinned 1-core `-O2` spot-check (`ff36c3cd1e`, after Wave 4 `1313ef394a` & `sched_getaffinity` clamp in [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_air_rt_w2_par_pool.aln) ):** Total across all 14 `bench/awfy/aln/*.aln` ELFs is `11,646.5 ms`. **93.6% (`10,904.0 ms`)** lives in 5 files: `Havlak.aln` (`3,364.7 ms`, 25 `__pwf`, 4,440 blks), `DeltaBlue.aln` (`2,189.9 ms`, 23 `__pwf`, 5,365 blks), `Richards.aln` (`1,970.5
   ms`, 8 `__pwf`, 2,597 blks, `~2.79 GB` alloc), `CD.aln` (`1,909.2 ms`, 17 `__pwf`, 9,120 blks, routed to `>= 64` -fn parallel M4b), and `Json.aln` (`1,469.7 ms`, 35 `__pwf`, 4,900 blks).
 - **Driver routing distinction:** Production x86-64 `-O2` in [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) routes `< 64`-fn modules (4 of the 5 heavy AWFY files) through whole-module AIR-L with paired late collapse, whereas `>= 64`-fn modules (`CD`) route to parallel chunked `finish-hmod-par`. Single-run `perf` on `Richards -O2` shows `29%-53%` of cycles in GC/alloc (`2.39 GB` in `src/xa_air_opt_*.aln`).
 
@@ -46,14 +46,15 @@ Alien already beats Rattle (`-O3 --whole-program`) on small cold `-O2` compiles 
 
 ### 3.1 Verified Bottlenecks Across Production Drivers
 
-Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) , [`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln) , [`src/xa_comp_borrow.aln`](../../../src/xa_comp_borrow.aln) , [`src/xa_comp_rec.aln`](../../../src/xa_comp_rec.aln) , [`src/xa_air_opt_r3.aln`](../../../src/xa_air_opt_r3.aln) , [`src/xa_air_opt_r5.aln`](../../../src/xa_air_opt_r5.aln) ,
-[`src/xa_air_opt_r6.aln`](../../../src/xa_air_opt_r6.aln) , [`src/xa_air_opt_loop_vec_f32.aln`](../../../src/xa_air_opt_loop_vec_f32.aln) , and [`src/xa_opt_notes.aln`](../../../src/xa_opt_notes.aln) shows:
+Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) , [`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln) , [`src/comp/xa_comp_borrow.aln`](../../../src/comp/xa_comp_borrow.aln) , [`src/comp/xa_comp_rec.aln`](../../../src/comp/xa_comp_rec.aln) , [`src/air/opt/xa_air_opt_r3.aln`](../../../src/air/opt/xa_air_opt_r3.aln) , [`src/air/opt/xa_air_opt_r5.aln`](../../../src/air/opt/xa_air_opt_r5.aln) ,
+[`src/air/opt/xa_air_opt_r6.aln`](../../../src/air/opt/xa_air_opt_r6.aln) , [`src/air/opt/xa_air_opt_loop_vec_f32.aln`](../../../src/air/opt/xa_air_opt_loop_vec_f32.aln) , and [`src/comp/xa_opt_notes.aln`](../../../src/comp/xa_opt_notes.aln) shows:
 
 1. In paired whole-module x86-64 drivers (`< 64`-fn M4b), closed-world PTW wrappers run full post-RO and R2-post optimization on fallback bodies later dropped by paired `xa-air-ptw-collapse-cw-mod`.
 2. Non-paired routes (`finish-hmod-par`, AArch64, Wasm32, `--emit-air-l`, `--out-obj`) lack paired early+late collapse and must keep A1 disabled.
-3. Uncapped monotone `-O2` caller growth in [`xa-on-r16il-loop-from`](../../../src/xa_opt_notes.aln) (`max-nb = 5,200`) drives quadratic optimization work on large callers.
+3. Uncapped monotone `-O2` caller growth in [`xa-on-r16il-loop-from`](../../../src/comp/xa_opt_notes.aln) (`max-nb = 5,200`) drives quadratic optimization work on large callers.
 
-### 3.2 Lane A Design (`src/xa_air_opt_twin.aln` + Paired x86-64 Hooks)
+<a id="32-lane-a-design-srcxa_air_opt_twinaln--paired-x86-64-hooks"></a>
+### 3.2 Lane A Design (`src/air/opt/xa_air_opt_twin.aln` + Paired x86-64 Hooks)
 
 - **A1 (Paired "Mark Early, Drop Late" 1-Writable-Param Wrappers):** Strictly gated on `arch == x86-64` paired drivers (`xa-air-m4b-opt-hmod-par-small-on` and x86-64 `xa-air-opt-compile-hmod-cw-on-pgo` ) with no JIT (`xa-air-m4b-hfuncs-jit-p` false). Tags proven 1-writable-param wrappers with `"ptw-cw-cold"` and checks a dedicated `xa-air-ptw-cw-cold-skip-p` (never overloading `xa-air-ptw-cold-wrap-p` ). Strips `"ptw-cw-cold"` on
   collapse; if R7 guard hoisting (`ptw_gole`), late `uses-jit-p`, or final re-proof failure preserves a marked wrapper, clears the marker and replays the exact skipped post-RO/R2-post route.
@@ -66,15 +67,16 @@ Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) 
 
 ### 4.1 Delta Over Existing Wave 4 Dense Infrastructure
 
-Reuses and extends existing Wave 4 helpers in `src/xa_air.aln` (`xa-air-v-dom-euler`, `xa-air-v-bs-*`, `xa-air-opt-blks-pri-v`), `src/xa_air_lower_h2l.aln` (`xa-air-opt-idom-dense-pv-v`), `src/xa_air_opt.aln` (`xa-air-opt-dense-cap = 32,768`), `src/xa_air_opt_b.aln` (`32`-bit/word bitsets, `xa-air-opt-l-dom-prop-core-ex`), `src/xa_comp_sym.aln` (`xa-air-opt-dce-slot`), and `src/xa_air_opt_airl_b.aln` (`xa-air-opt-l-fn-core`).
+Reuses and extends existing Wave 4 helpers in `src/air/xa_air.aln` (`xa-air-v-dom-euler`, `xa-air-v-bs-*`, `xa-air-opt-blks-pri-v`), `src/air/xa_air_lower_h2l.aln` (`xa-air-opt-idom-dense-pv-v`), `src/air/opt/xa_air_opt.aln` (`xa-air-opt-dense-cap = 32,768`), `src/air/opt/xa_air_opt_b.aln` (`32`-bit/word bitsets, `xa-air-opt-l-dom-prop-core-ex`), `src/comp/xa_comp_sym.aln` (`xa-air-opt-dce-slot`), and `src/air/opt/xa_air_opt_airl_b.aln` (`xa-air-opt-l-fn-core`).
 
-### 4.2 Flat FBIP Dense Tables, `xa-stage0-p` Alloc-Length Cap, Occupancy Gating & `cfg_rev` (`src/xa_air_opt_dense.aln`)
+<a id="42-flat-fbip-dense-tables-xa-stage0-p-alloc-length-cap-occupancy-gating--cfg_rev-srcxa_air_opt_densealn"></a>
+### 4.2 Flat FBIP Dense Tables, `xa-stage0-p` Alloc-Length Cap, Occupancy Gating & `cfg_rev` (`src/air/opt/xa_air_opt_dense.aln`)
 
-Cohesive Stage-0 module `src/xa_air_opt_dense.aln` (~500-650 LOC) with five invariants:
+Cohesive Stage-0 module `src/air/opt/xa_air_opt_dense.aln` (~500-650 LOC) with five invariants:
 
 1. **Single-level flat `!vec` / `!i64-vec` backing:** Never nests `!vec`-of-`!vec` (affine uniqueness lowering requires top-level unique ownership for in-place `rt_fbip_vec_set` / `rt_fbip_i64_vec_set`).
 2. **Occupancy-gated compacted SSA slot bases:** `xa-dense-plan-slots` runs one `O(nv)` scan computing per-prefix `max_id` (`l_`, `v`, `_r`, `r`, `c`, `t`, `_t`, ...); rejects sparse-ID blowups via occupancy check, bounds-checks `0 <= n <= max_id_p` and `slot < cap`, and routes non-canonical / mid-pass new names to an overflow map `(ov-map, next-slot)`.
-3. **Explicit `xa-stage0-p` actual-allocation cap (`alloc_len <= 256`):** Default `(def xa-stage0-p () nil)` in `src/xa_air_opt_dense.aln`, overridden to `t` only inside `tools/bootstrap/stage0_vm.c` (`<= 0` net non-`.aln` LOC). Under Stage-0 VM (both Linux `-O1` and macOS `-O2` cold bootstrap), caps every Lane B flat vector at `alloc_len <= 256` (`<= 2 KB`, preventing copy-on-set blowup); native Stage-1/2/3 runs up to
+3. **Explicit `xa-stage0-p` actual-allocation cap (`alloc_len <= 256`):** Default `(def xa-stage0-p () nil)` in `src/air/opt/xa_air_opt_dense.aln`, overridden to `t` only inside `tools/bootstrap/stage0_vm.c` (`<= 0` net non-`.aln` LOC). Under Stage-0 VM (both Linux `-O1` and macOS `-O2` cold bootstrap), caps every Lane B flat vector at `alloc_len <= 256` (`<= 2 KB`, preventing copy-on-set blowup); native Stage-1/2/3 runs up to
    `xa-air-opt-dense-cap` (`32,768`).
 4. **Fixnum-safe 32-bit/word bitsets (`xa-dense-bs`):** `(fxshr idx 5)` and `(fxshl 1 (fxand idx 31))` on `!i64-vec`, strictly inside 61-bit Stage-0 fixnums.
 5. **Checked dominance & `cfg_rev`/`fact-chg` invalidation:** Guards `nb <= 0`, bounds, and `tin[a] >= 0` before `a == b`. Keys cached `cfg-ctx` on `(fn_id, cfg_rev, graph_kind)` advancing `cfg_rev` on any CFG edit and `fact-chg` on any instruction/param edit.
@@ -111,7 +113,7 @@ Cold from-source (`alien -O2 --no-stdlib-cache`) remains the primary cold-compil
 
 ### 5.3 Component C2: Total Zero-`imm-data` Side-Table AIR-H `.xis` Leaf Summaries (`ALNXIS1`)
 
-- Emitted by `src/xa_comp_mod_xis.aln` ONLY when typechecking is active (disabled under `--no-typecheck`).
+- Emitted by `src/comp/xa_comp_mod_xis.aln` ONLY when typechecking is active (disabled under `--no-typecheck`).
 - Admits exported functions ONLY if: (1) non-recursive, non-macro, non-FFI, non-mutable-global, `<= 8` blocks and `<= 32` AIR-H insts; (2) zero `(imm-data ...)` operands recursively (only scalar immediates); (3) total non-raising pure ops (no `h.throw`/`error`); (4) static call-site type/guard compatibility.
 - Stored strictly in `xis-side-table` consulted only by AIR-H inlining (never merged into module function tables), appending a Section-27 `xis_use` obligation record on every splice.
 
@@ -126,19 +128,19 @@ Cold from-source (`alien -O2 --no-stdlib-cache`) remains the primary cold-compil
 
 ### 6.1 Net-New Cohesive Modules
 
-- `src/xa_air_opt_twin.aln` (~450-600 LOC, Lane A), `src/xa_air_opt_dense.aln` (~500-650 LOC, Lane B), `src/xa_comp_mod_xis.aln` (~450-650 LOC, Lane C), `tools/xao_linker/xa_xao_checked.aln` (~350-500 LOC + `bench/verify/xaoa_checked_proof.lean`), and `tools/xao_linker/xa_xao_shake.aln` (~650-900 LOC, Lane C).
+- `src/air/opt/xa_air_opt_twin.aln` (~450-600 LOC, Lane A), `src/air/opt/xa_air_opt_dense.aln` (~500-650 LOC, Lane B), `src/comp/xa_comp_mod_xis.aln` (~450-650 LOC, Lane C), `tools/xao_linker/xa_xao_checked.aln` (~350-500 LOC + `bench/verify/xaoa_checked_proof.lean`), and `tools/xao_linker/xa_xao_shake.aln` (~650-900 LOC, Lane C).
 
 ### 6.2 Complete Capped-File Watchlist (`2,990-3,000` / `3,000` LOC on `ff36c3cd1e`)
 
-- **Pre-split via `tools/scripts/split-file.aln` before edits:** `src/xa_air_opt_r3.aln` (`2,999`), `r4` (`3,000`), `r8` (`3,000`), `lsr` (`3,000`), `airl_b` (`2,999`), `be_x64_tramp` (`2,999`), `comp_vecn` (`2,990`).
-- **Strict net `<= 0` LOC (delegate helpers out):** `src/xa_opt_notes.aln` (`3,000`), `loop_bw` (`2,999`), `licm` (`2,998`), `pwf` (`2,998`).
+- **Pre-split via `tools/scripts/split-file.aln` before edits:** `src/air/opt/xa_air_opt_r3.aln` (`2,999`), `r4` (`3,000`), `r8` (`3,000`), `lsr` (`3,000`), `airl_b` (`2,999`), `be_x64_tramp` (`2,999`), `comp_vecn` (`2,990`).
+- **Strict net `<= 0` LOC (delegate helpers out):** `src/comp/xa_opt_notes.aln` (`3,000`), `loop_bw` (`2,999`), `licm` (`2,998`), `pwf` (`2,998`).
 - **Mandatory sync:** All 6 `COMPILER_MODULES` lists (`Makefile`, `xat-`, `xac-`, `xrt-compiler-modules`, [`tests/air/run_air_m5b_selftest.aln`](../../../tests/air/run_air_m5b_selftest.aln), [`tests/alien_s/run_alien_s_num_selftest.aln`](../../../tests/alien_s/run_alien_s_num_selftest.aln)), `XAO_LINKER_MODULES`, and `[COMPILER-MOD-COUNT]` docs.
 
 ## 7. Sequenced 3-Lane File Ownership & Shared-File Handoffs
 
-1. **Lane A (`perf/large-compile-lane-a`) FIRST:** Owns `src/xa_air_opt_twin.aln`, `tests/multi_target/large_o2_twin_budget_test.aln`; edits `xa_comp_mod_m4b_b`, `xa_comp_borrow`, `xa_comp_rec`, `xa_opt_notes` (net `<= 0`), and hands off R6/R7 hooks to Lane B.
-2. **Lane C (`perf/large-compile-lane-c`) SECOND:** Owns `src/xa_comp_mod_xis.aln`, `tools/xao_linker/xa_xao_{checked,shake}.aln`, `bench/verify/xaoa_checked_proof.lean`, `tests/multi_target/stdlib_xao10_xis_test.aln`; updates XAO emission/linker/CLI, `Makefile` (`stdlib-cache`, `verify-xaoa-checked`), and `docs/cli-and-tooling.md`.
-3. **Lane B (`perf/large-compile-lane-b`) THIRD:** Executes mechanical `_b.aln` splits, owns `src/xa_air_opt_dense.aln`, `tests/multi_target/dense_airl_parity_test.aln`, installs the single `xa-stage0-p` hook in `stage0_vm.c` at `<= 0` net LOC, and densifies Tier 1/Tier 2 passes.
+1. **Lane A (`perf/large-compile-lane-a`) FIRST:** Owns `src/air/opt/xa_air_opt_twin.aln`, `tests/multi_target/large_o2_twin_budget_test.aln`; edits `xa_comp_mod_m4b_b`, `xa_comp_borrow`, `xa_comp_rec`, `xa_opt_notes` (net `<= 0`), and hands off R6/R7 hooks to Lane B.
+2. **Lane C (`perf/large-compile-lane-c`) SECOND:** Owns `src/comp/xa_comp_mod_xis.aln`, `tools/xao_linker/xa_xao_{checked,shake}.aln`, `bench/verify/xaoa_checked_proof.lean`, `tests/multi_target/stdlib_xao10_xis_test.aln`; updates XAO emission/linker/CLI, `Makefile` (`stdlib-cache`, `verify-xaoa-checked`), and `docs/cli-and-tooling.md`.
+3. **Lane B (`perf/large-compile-lane-b`) THIRD:** Executes mechanical `_b.aln` splits, owns `src/air/opt/xa_air_opt_dense.aln`, `tests/multi_target/dense_airl_parity_test.aln`, installs the single `xa-stage0-p` hook in `stage0_vm.c` at `<= 0` net LOC, and densifies Tier 1/Tier 2 passes.
 
 ## 8. Verification, Differential Testing & Acceptance Gates
 

@@ -484,7 +484,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
   - **Crash Guarantee:** **Full power-loss & crash safe** (only acknowledges commit after WAL range synced; `5,847.19 ms` single-txn `aliendb_t2_sync` vs RocksDB `4,830.12` / LevelDB `5,126.21 ms` on shared btrfs where 2,000 individual `fdatasync`s dominate ~99% of wall time at ~2.4-2.9 ms/call, `101.72 ms` for 50-txn group commit `gc50` in `results.json`, and `5,242.6` vs LevelDB `5,729.8 ms` = `1.09x` for dedicated `db.wal_fast` `FastSync` in `results_wal_w11.json`)
   - **Target Availability:** **Implemented**: Linux x86-64 & AArch64 (`io_uring` + `pwrite64` fallback), Apple PAL (`-ENOSYS` Tier 1 fallback), Android 15 AArch64 (`4.09 ms` `fdatasync`)
 
-**Implemented Shared Runtime Builtins (`src/xa_air_rt_w1_fd.aln`, `src/xa_air_rt_w1_uring.aln`, `src/xa_air_rt_w1_data*.aln`)**:
+**Implemented Shared Runtime Builtins (`src/air/rt/xa_air_rt_w1_fd.aln`, `src/air/rt/xa_air_rt_w1_uring.aln`, `src/xa_air_rt_w1_data*.aln`)**:
 - **15 fd syscalls**: `fd-open` (`O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-pwrite-u8-slice`, `fd-fdatasync`, `fd-ftruncate`, `fd-fallocate`, `fd-fallocate-keep-size`, `fd-fsync-dir`, `fd-flock` (with descriptor range checks `0..2^31-1`).
 - **2 pure HW CRC32C builtins**: `crc32c-u8-vec` and `crc32c-str` (`--caps none`, SSE4.2 `crc32q`/`crc32b` `17 ns`/128 B + Slicing-by-4 AArch64/Wasm fallback).
 - **7 read-only `mmap` handles**: `fd-mmap-ro` (256-slot spinlock-protected `rt_mmap_tab` with monotonic generation handles, `S_IFREG` + `fstat` EOF guard), `fd-munmap`, `fd-mmap-len`, `fd-mmap-read-{u8,i64,i64-vec,f64-vec}`.

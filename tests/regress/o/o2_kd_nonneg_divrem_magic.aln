@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression pin for range-proven division narrowing (`xa-air-opt-kd-rem-st` / `xa-air-opt-kd-div-rw`,
-;; `src/xa_air_opt_lsr.aln`): a fixnum `fxmod`/`fx/` whose dividend is proven in [0, a_hi] and whose divisor
+;; `src/air/opt/xa_air_opt_lsr.aln`): a fixnum `fxmod`/`fx/` whose dividend is proven in [0, a_hi] and whose divisor
 ;; is positive lowers to `l.urem`/`l.udiv`, and a constant non-power-of-two divisor to a fixup-free
 ;; `umulh(a, m) >> s` whose magic is valid for the dividend bound. Pins exact floored results at the
 ;; bound edges (0, d-1, d, 2^k-1, 2^60-1), variable divisors, and unchanged negative-dividend semantics.

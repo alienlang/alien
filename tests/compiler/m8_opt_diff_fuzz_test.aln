@@ -449,14 +449,14 @@
 
 ;; Return the 30 headroom-split shards verified to stay within the 3,000-LOC Wave R0 source cap.
 (def- m8-split-shards () -> (list str)
-  (list "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln"
-        "src/xa_air_rt_link.aln" "src/xa_air_rt_link_b.aln"
-        "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln"
-        "src/xa_air_opt.aln" "src/xa_air_opt_b.aln"
+  (list "src/be/x64/xa_be_x64_peep.aln" "src/be/x64/xa_be_x64_peep_b.aln"
+        "src/air/rt/xa_air_rt_link.aln" "src/air/rt/xa_air_rt_link_b.aln"
+        "src/be/x64/xa_be_x64_isel_a.aln" "src/be/x64/xa_be_x64_isel_a2.aln"
+        "src/air/opt/xa_air_opt.aln" "src/air/opt/xa_air_opt_b.aln"
         "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln"
-        "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln"
+        "src/be/x64/xa_be_x64_opts_a.aln" "src/be/x64/xa_be_x64_opts_a2.aln"
         "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln"
-        "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln"
+        "src/be/wasm/xa_be_wasm_vec.aln" "src/be/wasm/xa_be_wasm_vec_b.aln"
         "tools/ir_verify/xa_irv_a64_csp.aln" "tools/ir_verify/xa_irv_a64_csp_b.aln"
         "tools/ir_verify/xa_irv_a64_frame.aln" "tools/ir_verify/xa_irv_a64_frame_b.aln"
         "tools/ir_verify/xa_irv_tests_a64.aln" "tools/ir_verify/xa_irv_tests_a64_b.aln"

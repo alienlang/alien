@@ -35,32 +35,32 @@
   - Revocation epoch (`TC.ffi_depth == 0` on host-owned threads only), linear single-use VA reservation token `res_id`, and cross-TC page-rounded footprint exclusion (`LIVE`/`REVOKED`/`REVOKED_UNMAP_FAILED`/`QUARANTINED`).
   - Dedicated pure `--caps none` `ext-bytes-*` API (zero polymorphism on `str` builtins); R1-direct-only host `mmap` with unchanged `ADMN v1` / `ADMS v1`.
 - **Goals (`G1..G5`):** Zero-copy memory-safe segment reads under `--caps none --strict-types`; AIR R1-R4/P1 copying-GC soundness ([`docs/air.md`](../../air.md)); identical code across x86-64/AArch64/Wasm32 with `0 B` Wasm32 delta when unused; clean OS-reclaimable file-backed RSS; 0 retained fds against the 23-fd budget ([`alien-db-mobile-storage-design.md`](../db/alien-db-mobile-storage-design.md)).
-- **Non-Goals:** No `ADMS v2` / partial CRC (kept for addendum), no writable `mmap`, no arbitrary pointer deref from pure code, no in-place reading of sealed `ADME v1` ([`seal.aln`](../../../lib/db_mobile/seal.aln)), no `SIGBUS` `sigsetjmp`, no cross-thread host views, and no replacement of `fd-mmap-ro` ([`src/xa_air_rt_w1_uring.aln`](../../../src/xa_air_rt_w1_uring.aln)).
+- **Non-Goals:** No `ADMS v2` / partial CRC (kept for addendum), no writable `mmap`, no arbitrary pointer deref from pure code, no in-place reading of sealed `ADME v1` ([`seal.aln`](../../../lib/db_mobile/seal.aln)), no `SIGBUS` `sigsetjmp`, no cross-thread host views, and no replacement of `fd-mmap-ro` ([`src/air/rt/xa_air_rt_w1_uring.aln`](../../../src/air/rt/xa_air_rt_w1_uring.aln)).
 
 ## 2. Heap Representation, Type System, and Dedicated API
 
-- **Exact 48-byte layout (tag 5, kind `64` in [`src/xa_air.aln`](../../../src/xa_air.aln)):**
+- **Exact 48-byte layout (tag 5, kind `64` in [`src/air/xa_air.aln`](../../../src/air/xa_air.aln)):**
   - `+0` (`-5`): `header = (48 << 8) | 64` (`0x3040`).
   - `+8` (`+3`, GC-traced `val`): `backing_val` (`nil` = host-mapped; immutable `str` = heap-backed).
   - `+16` (`+11`, untraced `i64`): `base_or_off` (host virtual address `< 2^64`, or byte offset into `backing_val`).
   - `+24` (`+19`, untraced `i64`): `byte_len` (`0 <= byte_len <= EXT_BYTES_MAX_LEN = 2^30`).
   - `+32` (`+27`, untraced `i64`): `slot_and_gen` (`0` if heap-backed, else `(expected_gen << 12) | slot_idx` with 12-bit `slot_idx` `0..4095` and 48-bit monotonic `expected_gen`).
   - `+40` (`+35`, untraced `i64`): `owner_id` (`0` if heap-backed, else never-reused 64-bit `TC.owner_id`).
-- **Type & generic runtime behavior ([`src/xa_comp_types.aln`](../../../src/xa_comp_types.aln)):** Built-in primitive disjoint from `str` /`slice`/`u8-vec`; `(ext-bytes-p x)` pure predicate; `(eq a b)` & `(equal a b)` use pointer identity (zero deref); `rt_val_hash` traps `ext-bytes: not-hashable`; `rt_type_name` -> `"ext-bytes"`; `rt_print` -> `#<ext-bytes len=N>`; `rt_tail_guard` supports `-> ext-bytes` on x86-64/AArch64/Wasm32
-  ([`xa_air_rt_link.aln`](../../../src/xa_air_rt_link.aln), [`xa_be_a64_prog_a.aln`](../../../src/xa_be_a64_prog_a.aln) , [`xa_be_wasm.aln`](../../../src/xa_be_wasm.aln) ).
+- **Type & generic runtime behavior ([`src/comp/xa_comp_types.aln`](../../../src/comp/xa_comp_types.aln)):** Built-in primitive disjoint from `str` /`slice`/`u8-vec`; `(ext-bytes-p x)` pure predicate; `(eq a b)` & `(equal a b)` use pointer identity (zero deref); `rt_val_hash` traps `ext-bytes: not-hashable`; `rt_type_name` -> `"ext-bytes"`; `rt_print` -> `#<ext-bytes len=N>`; `rt_tail_guard` supports `-> ext-bytes` on x86-64/AArch64/Wasm32
+  ([`xa_air_rt_link.aln`](../../../src/air/rt/xa_air_rt_link.aln), [`xa_be_a64_prog_a.aln`](../../../src/be/a64/xa_be_a64_prog_a.aln) , [`xa_be_wasm.aln`](../../../src/be/wasm/xa_be_wasm.aln) ).
 - **Dedicated pure API (`--caps none`) & fixed check order:** (1) type check -> (2) owner + slot liveness (`ext-bytes: wrong-thread` / `ext-bytes: revoked`) -> (3) overflow-safe bounds (`rt_prim_oob` on any negative offset/len) -> (4) sandbox fuel (`sandbox == 2`) -> (5) access.
-  - Ops: `ext-bytes-p`, `ext-bytes-from-str`, `ext-bytes-len`, `ext-bytes-{u8,u16,u32,i64,u64}-at` (`i64`/`u64` match [`xa_air_rt_w1_data_bytes.aln`](../../../src/xa_air_rt_w1_data_bytes.aln) fixnum/BigInt rules), `ext-bytes-slice`, `ext-bytes-to-str`, `ext-bytes-crc32c` (per-4 KiB sandbox fuel + `rt_crc32c_raw` in [`xa_air_rt_w1_fd.aln`](../../../src/xa_air_rt_w1_fd.aln) ), `ext-bytes-eq`, `ext-bytes-eq-str-at`,
+  - Ops: `ext-bytes-p`, `ext-bytes-from-str`, `ext-bytes-len`, `ext-bytes-{u8,u16,u32,i64,u64}-at` (`i64`/`u64` match [`xa_air_rt_w1_data_bytes.aln`](../../../src/air/rt/xa_air_rt_w1_data_bytes.aln) fixnum/BigInt rules), `ext-bytes-slice`, `ext-bytes-to-str`, `ext-bytes-crc32c` (per-4 KiB sandbox fuel + `rt_crc32c_raw` in [`xa_air_rt_w1_fd.aln`](../../../src/air/rt/xa_air_rt_w1_fd.aln) ), `ext-bytes-eq`, `ext-bytes-eq-str-at`,
     `ext-bytes-cmp-str-range`.
-- **Host `!ffi` & `--lib-prefix` C ABI ([`src/xa_ffi_abi.aln`](../../../src/xa_ffi_abi.aln), [`docs/multi-target.md`](../../multi-target.md)):**
+- **Host `!ffi` & `--lib-prefix` C ABI ([`src/comp/xa_ffi_abi.aln`](../../../src/comp/xa_ffi_abi.aln), [`docs/multi-target.md`](../../multi-target.md)):**
   - `(ffi-ext-bytes-wrap slot-tok) -> ext-bytes !ffi` (compile-time error on `wasm32`) and all C exports reject `sandbox == 2` ([`docs/verification-and-security.md`](../../verification-and-security.md)), `par-pool` workers (`non-main == 2`), ACR green actors (`TC+122888 != 0`), and runtime-owned actor threads (`TC+70072 != 0`, [`src/xa_air_rt_pal_lib.aln`](../../../src/xa_air_rt_pal_lib.aln)).
   - Versioned 128-byte `ExtBytesRegistry` (`magic = 0x5232455854425954ULL`, `abi_version = 1`, `va_cap = 512 MiB` default, 16 B reservation entries `R`, 48 B footprint entries `F`, spinlock `va_lock`) with `registry_init`, `bind_registry`, and `disable_host_reg` for multi-library coexistence.
   - Linear VA & slot lifecycle: `set_va_cap` (grandfathers issued `res_id` ), `va_reserve` (ensures `capacity(F) >= |F| + |R| + 1` ), `va_release`, `va_quarantine_raw` (zero-alloc in-place quarantine on cleanup failure), `register` (checks alignment, `< 2^64`, cross-TC footprint overlap over `LIVE` /`REVOKED`/`REVOKED_UNMAP_FAILED`/`QUARANTINED`, lazy 64..4096-slot table), `pin` /`unpin`, `revoke` (`TC.ffi_depth == 0`,
-    `pin_count == 0`, `rt_pal_munmap_raw` in [`src/xa_air_rt_pal.aln`](../../../src/xa_air_rt_pal.aln) , retryable `REVOKED_UNMAP_FAILED` ), `force_revoke_tag` / `force_revoke_thread` (with `EXT_BYTES_REVOKE_QUARANTINE` ).
+    `pin_count == 0`, `rt_pal_munmap_raw` in [`src/air/rt/xa_air_rt_pal.aln`](../../../src/air/rt/xa_air_rt_pal.aln) , retryable `REVOKED_UNMAP_FAILED` ), `force_revoke_tag` / `force_revoke_thread` (with `EXT_BYTES_REVOKE_QUARANTINE` ).
 
 ## 3. Ownership, Per-Thread Table, GC Inventory, and Revocation Epoch
 
 - **No GC finalizers:** Copying GC never runs finalizers; deterministic host revocation guarantees timely `munmap` and S6 unlinkability.
-- **Per-thread TC slots (`TC+73728..73759`):** `ext-bytes-owner-id` (`+73728`), `ext-bytes-tab-ptr` (`+73736`), `ext-bytes-tab-cap` (`+73744`), `ext-bytes-live-cnt` (`+73752`); `rt_acr_madvise_pages` ([`src/xa_acr_runtime_core.aln`](../../../src/xa_acr_runtime_core.aln)) starts at `+73760`. Each 64 B slot stores `state_gen`, `base_ptr`, `map_len`, `pin_count`, `owner_tag`, `unmap_mode`, `va_charged`.
+- **Per-thread TC slots (`TC+73728..73759`):** `ext-bytes-owner-id` (`+73728`), `ext-bytes-tab-ptr` (`+73736`), `ext-bytes-tab-cap` (`+73744`), `ext-bytes-live-cnt` (`+73752`); `rt_acr_madvise_pages` ([`src/acr/xa_acr_runtime_core.aln`](../../../src/acr/xa_acr_runtime_core.aln)) starts at `+73760`. Each 64 B slot stores `state_gen`, `base_ptr`, `map_len`, `pin_count`, `owner_tag`, `unmap_mode`, `va_charged`.
 - **Four safety invariants (`E1..E4`):**
   - `E1` (Deep transitive pre-scan): `rt_ext_bytes_prescan_no_host(root)` fast-paths on sticky `TC+73728 != 0` and rejects host-mapped kind-64 before acquiring locks/allocations across freeze (`rt_w1s_freeze_val`), actor spawn/wire/transfer (`xa_air_rt_w2_par*.aln`), sandbox (`xa_air_rt_w2_sb*.aln`), ACR wire/spawn/parallel (`xa_acr_*.aln`), and stock `par-pool`.
   - `E2` (Owner-first): every read checks `desc.owner_id == TC.owner_id` before touching table memory.
@@ -71,13 +71,13 @@
 
 ## 4. AIR, MIR, Runtime Leaf Lowering, and Target Parity
 
-- **Zero new AIR opcodes:** User AIR emits ordinary `call.rt` calls to audited leaves in `src/xa_air_rt_w1_data_ext_bytes.aln`, keeping `--caps none` verification in [`xa_air_verify.aln`](../../../src/xa_air_verify.aln) and [`xa_irv_air.aln`](../../../tools/ir_verify/xa_irv_air.aln) intact. All `ext-bytes-*` are excluded from `-O2` CSE tables in [`xa_comp_o2.aln`](../../../src/xa_comp_o2.aln) (which also invalidates pure-fn CSE across
+- **Zero new AIR opcodes:** User AIR emits ordinary `call.rt` calls to audited leaves in `src/xa_air_rt_w1_data_ext_bytes.aln`, keeping `--caps none` verification in [`xa_air_verify.aln`](../../../src/air/xa_air_verify.aln) and [`xa_irv_air.aln`](../../../tools/ir_verify/xa_irv_air.aln) intact. All `ext-bytes-*` are excluded from `-O2` CSE tables in [`xa_comp_o2.aln`](../../../src/comp/xa_comp_o2.aln) (which also invalidates pure-fn CSE across
   `!ffi` /`extern-c`).
 - **Overflow-safe bounds:** Subtraction-form checks only (`off >= 0 && byte_len >= W && off <= byte_len - W`; range `off >= 0 && n >= 0 && n <= byte_len && off <= byte_len - n`; `eq-str-at` checks `off <= byte_len` before subtracting).
-- **Exact safepoint classification ([`src/xa_air_ra.aln`](../../../src/xa_air_ra.aln)):**
+- **Exact safepoint classification ([`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln)):**
   - `nogc` (0 safepoints): `ext-bytes-p`, `len`, `{u8,u16,u32}-at`, `eq`, `eq-str-at`, `cmp-str-range`, `crc32c`.
   - GC-capable (full caller & leaf rooting, AIR P1): `from-str`, `slice`, `to-str`, `{i64,u64}-at`, `ffi-ext-bytes-wrap` (re-deriving `backing_val`/`base_or_off` from rooted `v` after allocation).
-- **Per-target parity:** x86-64 (template shards `data` /`pal`, `--lib-prefix` + `--emit-header` `ExtBytesRegistry` ), AArch64 (unaligned `ldrh` /`ldr`, 9-bit `ldur` offsets `+3..+35`, HW CRC32), `wasm32` (`0 B` delta when unused via `"has-ext-bytes"` gating across [`xa_be_wasm.aln`](../../../src/xa_be_wasm.aln) , [`xa_be_wasm_vec.aln`](../../../src/xa_be_wasm_vec.aln) , [`xa_be_wasm_diet.aln`](../../../src/xa_be_wasm_diet.aln) ;
+- **Per-target parity:** x86-64 (template shards `data` /`pal`, `--lib-prefix` + `--emit-header` `ExtBytesRegistry` ), AArch64 (unaligned `ldrh` /`ldr`, 9-bit `ldur` offsets `+3..+35`, HW CRC32), `wasm32` (`0 B` delta when unused via `"has-ext-bytes"` gating across [`xa_be_wasm.aln`](../../../src/be/wasm/xa_be_wasm.aln) , [`xa_be_wasm_vec.aln`](../../../src/be/wasm/xa_be_wasm_vec.aln) , [`xa_be_wasm_diet.aln`](../../../src/be/wasm/xa_be_wasm_diet.aln) ;
   heap-backed only).
 
 ## 5. OS and POSIX `mmap` Safety Contract
