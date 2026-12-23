@@ -137,14 +137,14 @@
 (def r76-dedupe ((st (list i64)) (tmp str)) -> (list i64) (!io !fs !exec)
   (let* ((f (cat tmp "/dedupe.aln"))
          (_w (write-file f (cat "(def g ((p-ret-2-2 i64) (p-ret-2 i64) (ret i64)) -> i64 (fx+ p-ret-2-2 (fx+ p-ret-2 ret)))\n"
-                                "(export-c \"dup\" g ((p-ret-2-2 i64) (p-ret-2 i64) (ret i64)) -> i64)\n")))
+                                "(export-c \"dedupe\" g ((p-ret-2-2 i64) (p-ret-2 i64) (ret i64)) -> i64)\n")))
          (sdir (cat tmp "/dedupe_src"))
          (r (r76-pack (list "--file" f "--name" "DupLib" "--package" "com.example.dup" "--out" (cat tmp "/dup_out")
                             "--dry-run" "--emit-sources" sdir)))
          (jnames (r76-param-names (s/split-char (r76-between (r76-read (cat sdir "/DupLib.java"))
-                                                              "public static long dup(" ")") 44) nil))
+                                                              "public static long dedupe(" ")") 44) nil))
          (knames (r76-kt-param-names (s/split-char (r76-between (r76-read (cat sdir "/DupLib.kt"))
-                                                                 "@JvmStatic fun dup(" ")") 44) nil))
+                                                                 "@JvmStatic fun dedupe(" ")") 44) nil))
          (st1 (r76-check st "Codegen: chained parameter renames stay unique (p_ret_2_2, p_ret_2, ret)"
                 (and (fx= (at r 0) 0) (fx= (len jnames) 3) (r76-distinct-p jnames (map))
                      (fx= (len knames) 3) (r76-distinct-p knames (map)))))
