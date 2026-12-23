@@ -30,6 +30,24 @@ In Alien, you declare **one `PrivacyPolicy` per table** in `lib/privacy/policy.a
     ((res/Err e) (error e))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import privacy.policy as pol;
+
+pub fn `photo-policy`() -> pol::privacypolicy {
+  match `pol/privacy-policy-new`("alienpic_photo", 10, "creator-id", list(`pol/privacy-rule-new`("id", `pol/vis-public`(), 15, 0, nil), `pol/privacy-rule-new`("creator-id", `pol/vis-public`(), 15, 0, nil), `pol/privacy-rule-new`("title", `pol/vis-public`(), 23, 0, t), `pol/privacy-rule-new`("caption", `pol/vis-public`(), 23, 0, t), `pol/privacy-rule-new`("private_notes", `pol/vis-owner`(), `pol/purp-core`(), 0, nil))) {
+    res::ok(p) => p,
+    res::err(e) => error(e),
+  }
+}
+```
+
+</details>
+
 That single declaration automatically powers **four layers**:
 1. **Runtime projection (`mvc-privacy-project-row`)**: Derives `owner-id` authoritatively from the DB row (`creator-id`, never from client input) and strips undeclared or unauthorized fields (deny-by-default).
 2. **Sync, Warehouse, ML & AI gates**: `mvc-privacy-guard-sync-delta`, `mvc-dw-derive-schema` / `mvc-dw-project-snap`, `mvc-ml-validate-feature-spec`, and `mvc-ai-build-chat-prompt` all call the exact same extracted decision kernel.

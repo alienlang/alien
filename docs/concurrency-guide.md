@@ -259,6 +259,21 @@ For parallel list processing over large inputs (such as parsing dozens of files)
   (count-all-forms (list "(foo 1)" "(bar 2) (baz 3)")))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+fn `summarize-blob`(blob: str) -> i64 {
+  with_arena { let_par { forms = `parse-lisp`(blob) } { len(forms) } }
+}
+
+pub fn `count-all-forms`(blobs: list<str>) -> list<i64> !actors { pmap(`summarize-blob`, blobs) }
+
+pub fn main() -> list<i64> !actors { `count-all-forms`(list("(foo 1)", "(bar 2) (baz 3)")) }
+```
+
+</details>
+
 Save as `pmap_demo.aln`:
 
 ```bash
@@ -617,6 +632,34 @@ This example serves one SSE event over loopback and decodes the chunked response
           (list (get response ':status) (get response ':body)))))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import acr_http as http;
+
+/// Write one SSE event and finish the chunked response.
+fn events(request: map) -> map (!io !actors) {
+  let_par { stream = `http/acr-http-stream-start`(request, 200, map("content-type", "text/event-stream")) } {
+    if `http/acr-http-stream-chunk`(stream, "data: ready\n\n") { `http/acr-http-stream-end`(stream) } else { error("SSE write failed") }
+  }
+}
+
+/// Start on an ephemeral port, fetch the event, and stop the server.
+pub fn main() (!io !actors !dyn) {
+  let_par { server = `http/acr-http-listen`(0, events) } {
+    if null(server) { error("HTTP listen failed") } else {
+      let_par { response = `http/acr-http-get`("127.0.0.1", `http/acr-http-port`(server), "/events") } {
+        `http/acr-http-stop`(server);
+        if null(response) { error("HTTP request failed") } else { list(get(response, :status), get(response, :body)) }
+      }
+    }
+  }
+}
+```
+
+</details>
+
 Save as `http_sse.aln`:
 
 ```bash
@@ -725,6 +768,20 @@ All of these run on the dirty I/O pool so peer actors keep running on the same s
       (error "Expected a line on stdin")
       (sys-exec (list "/bin/cat") input))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Feed one line from stdin to a child process and collect its output.
+pub fn main() (!io !exec) {
+  let_par { input = `read-line`() } {
+    if null(input) { error("Expected a line on stdin") } else { `sys-exec`(list("/bin/cat"), input) }
+  }
+}
+```
+
+</details>
 
 Save as `proc_input.aln`. Run the resulting binary with piped stdin (`/bin/cat` must be installed):
 
