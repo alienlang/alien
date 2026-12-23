@@ -1113,8 +1113,8 @@ static void rt_dist_close_group_ex(RtDistGroup *pg, bool cap_blocked) {
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
     if (pg->is_nccl && pg->nccl_comm && g_nccl.loaded) {
         /* ncclCommDestroy waits for in-flight device work and calls cudaDeviceSynchronize;
-         * under stuck capture or an already-aborted group, use ncclCommAbort or quarantine the
-         * communicator in the process-lifetime deferred owner rather than blocking/syncing. */
+         * under stuck capture, poisoned teardown, or an already-aborted group, use ncclCommAbort or
+         * quarantine the communicator in the process-lifetime deferred owner rather than blocking/syncing. */
         bool must_abort = cap_blocked || pg->aborted;
         ncclResult_t (*fn_abort)(ncclComm_t) =
             g_nccl.ncclCommAbort ? g_nccl.ncclCommAbort : rt_nccl_p2p_abort_fn(must_abort);
@@ -1148,7 +1148,7 @@ static void rt_dist_cleanup_groups(RtState *st, bool owner_only) {
         (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
         /* Same teardown as rt_dist_cleanup_all: drain the comm stream and release its wire buffers and events. */
         rt_nccl_comm_free_group(st, &g_dist_groups[i]);
-        rt_dist_close_group_ex(&g_dist_groups[i], cap_blocked);
+        rt_dist_close_group_ex(&g_dist_groups[i], cap_blocked || (st && st->poisoned));
         /* Like rt_dist_destroy: a latched P2P watchdog / stale-replay flag must not fail a surviving context
          * once the slot reads inactive (the control block itself outlives the group until cleanup_all). */
         if (owner_only) rt_p2p_ar_clear_ctrl(i);
@@ -1525,11 +1525,17 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
 static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     if (!rt_dist_group_live(pg_id)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id);
-    char ec[64] = {0}, eb[256] = {0};
-    (void)rt_p2p_ar_free_group(st, &g_dist_groups[pg_id], true, 0, ec, eb, sizeof(eb));
-    rt_nccl_comm_free_group(st, &g_dist_groups[pg_id]);
-    rt_dist_close_group(&g_dist_groups[pg_id]);
+    RtDistGroup *pg = &g_dist_groups[pg_id];
+    bool was_aborted = pg->aborted, was_poisoned = st && st->poisoned;
+    bool ok = rt_p2p_ar_free_group(st, pg, true, 0, errcode, errbuf, errsz);
+    rt_nccl_comm_free_group(st, pg);
+    bool new_abort = !was_aborted && pg->aborted, new_poison = !was_poisoned && st && st->poisoned;
+    rt_dist_close_group_ex(pg, st && st->poisoned);
     rt_p2p_ar_clear_ctrl(pg_id);
+    if (!ok) return false;
+    if (new_poison || new_abort)
+        return rt_dist_errf(errcode, errbuf, errsz, new_poison ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                            "process group %d teardown aborted or poisoned", pg_id);
     return true;
 }
 

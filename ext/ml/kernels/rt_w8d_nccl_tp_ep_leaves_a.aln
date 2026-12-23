@@ -1,0 +1,970 @@
+;;; ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_a.aln -- Wave 8D freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_nccl_p2p.h (w8d_p2p_*).
+;;;
+;;; Implements O(1) DIST_* verb classification + strict integer/u64/dtype dispatch argument
+;;; parsing, bounded CUDA stream/event polling state machine, in-place RtNcclP2pApi / RtDistGroup
+;;; lifecycle & teardown collectors, cross-stream graph ordering & stream-clear sweeps, P2P
+;;; AllReduce group commit & stream routing, unified AllToAll/AllToAllv/Preconnect transfer
+;;; schedule planning, DIST_SPLIT child group initialization, and zero-alloc ASCII info formatting.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_nccl_p2p.h).
+(def xa-w8d-a-layout-src ()
+  '(
+    ;; Token span (8 B: offset and length in flat token buffer).
+    (struct-layout W8dSpan
+      (off u32) (slen u32))
+
+    ;; Parsed DIST_* dispatch request (96 B, 12 x i64).
+    (struct-layout W8dP2pReq
+      (vid i64) (pg_id i64) (seq i64) (a0 i64)
+      (a1 i64) (a2 i64) (h0 i64) (h1 i64)
+      (aux0 i64) (aux1 i64) (ntoks i64) (err_code i64))
+
+    ;; Cross-stream graph ordering item emitted by w8d_p2p_order_before_graph (24 B).
+    (struct-layout W8dP2pOrdItem
+      (group_idx i64) (order_ev u64) (last_stream u64))
+
+    ;; Teardown resource list emitted by w8d_p2p_ar_collect_teardown (128 B).
+    ;; flags: bit0=had_any, bit1=is_shm, bit2=has_last_stream, bit3=can_cu.
+    (struct-layout W8dP2pTear
+      (flags i64) (timeout_ms i64) (last_stream u64) (order_ev u64)
+      (shm_host u64) (shm_bytes u64) (self_ptr u64) (n_peers i64)
+      (p0 u64) (p1 u64) (p2 u64) (p3 u64) (p4 u64) (p5 u64) (p6 u64) (p7 u64))
+
+    ;; API unload resource list emitted by w8d_p2p_unload_collect (288 B).
+    ;; [0..16): p2p_mod, bf16_cast_mod; [16..144): dev_gen[16]; [144..272): ctrl_host[16];
+    ;; [272..288): n_dev, n_ctrl.
+    (struct-layout W8dP2pUnload
+      (p2p_mod u64) (bf16_cast_mod u64))
+
+    ;; P2P AllReduce group commit descriptor (64 B, 8 x i64).
+    (struct-layout W8dP2pCommit
+      (is_shm i64) (all_nvlink i64) (world i64) (max_bytes i64)
+      (slot_stride i64) (cta_stride i64) (self_ptr u64) (shm_host u64))
+
+    ;; P2P AllReduce stream route plan (32 B, 4 x i64).
+    ;; route: 0=noop, 1=local_copy, 2=local_inplace, 3=p2p_or_nccl.
+    (struct-layout W8dP2pArRoute
+      (route i64) (ndt i64) (nbytes i64) (err_code i64))
+
+    ;; Comm-stream group teardown plan emitted by w8d_p2p_comm_collect_free (104 B).
+    (struct-layout W8dP2pCommFree
+      (bf16_send u64) (bf16_recv u64) (ev_ready u64) (comm_stream u64)
+      (had_stream i64) (aborted i64) (timeout_ms i64) (n_done i64))
+
+    ;; Comm-stream sync work item (24 B, 3 x i64).
+    (struct-layout W8dP2pSyncItem
+      (pg_id i64) (ev_slot i64) (timeout_ms i64))
+
+    ;; Unified AllToAll / AllToAllv / Preconnect transfer schedule input (64 B, 8 x i64).
+    ;; mode: 0=uniform_ring (alltoall), 1=uniform_linear (async a2a), 2=preconnect, 3=alltoallv.
+    (struct-layout W8dP2pA2aMeta
+      (mode i64) (world i64) (rank i64) (sb u64)
+      (rb u64) (elem_sz i64) (chunk i64) (self_split i64))
+
+    ;; Transfer schedule header (32 B) followed by W8dP2pXfer[0..n_ops) (40 B each).
+    (struct-layout W8dP2pA2aHdr
+      (self_dst u64) (self_src u64) (self_bytes u64) (n_ops i64))
+
+    (struct-layout W8dP2pXfer
+      (peer i64) (send_ptr u64) (send_cnt i64) (recv_ptr u64) (recv_cnt i64))
+
+    ;; Split child group init metadata (48 B, 6 x i64).
+    (struct-layout W8dP2pSplitMeta
+      (owner u64) (new_id i64) (sub_rank i64) (nm i64)
+      (nccl_comm u64) (fn_to u64))))
+
+;; Private parsing, dtype mapping, and ASCII formatting helpers.
+(def xa-w8d-a-util-src ()
+  '(
+    ;; Maps RtDtype (0..9) to ncclDataType_t (1..9), or -1 if unsupported.
+    (def- w8a_dtype_to_nccl ((dt i64)) -> i64
+      (if (= dt 0) (return 7))
+      (if (= dt 1) (return 8))
+      (if (= dt 2) (return 2))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 4))
+      (if (= dt 5) (return 5))
+      (if (= dt 7) (return 6))
+      (if (= dt 8) (return 9))
+      (if (= dt 9) (return 1))
+      (return -1))
+
+    ;; Strict unsigned decimal u64 parser over flat[off..off+n); writes out[ooff..ooff+8), returns 1 ok / 0 fail.
+    (def- w8a_parse_u64_span ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)) (ol i64 (len out)))
+        (if (or (< fl 0) (< ol 8) (< off 0) (<= n 0) (> n fl) (> off (- fl n)) (< ooff 0) (> ooff (- ol 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (m10 i64 1844674407370955161))
+          (while (< i n)
+            (let ((d i64 (- (at flat (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v m10) (and (= v m10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out ooff v)
+          (return 1))))
+
+    ;; Strict signed decimal i64 parser over flat[off..off+n) (handles INT64_MIN); writes out[ooff..ooff+8).
+    (def- w8a_parse_i64_span ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (<= n 0) (> n fl) (> off (- fl n))) (return 0))
+        (let ((neg i64 (if (= (at flat off) 45) 1 0)))
+          (if (= (call-leaf w8a_parse_u64_span flat (+ off neg) (- n neg) out ooff) 0) (return 0))
+          (let* ((v i64 (load-u64 out ooff))
+                 (lim i64 (+ 9223372036854775807 neg)))
+            (if (u> v lim) (return 0))
+            (if (= neg 1)
+              (put-u64! out ooff (if (u> v 9223372036854775807) (shl 1 63) (- 0 v))))
+            (return 1)))))
+
+    ;; Strict signed 32-bit int parser over flat[off..off+n); writes sign-extended i64 to out[ooff..ooff+8).
+    (def- w8a_parse_i32_span ((flat (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (= (call-leaf w8a_parse_i64_span flat off n out ooff) 0) (return 0))
+      (let ((v i64 (load-i64 out ooff)))
+        (if (or (< v -2147483648) (> v 2147483647)) (return 0))
+        (return 1)))
+
+    ;; Parses RtDtype string at flat[off..off+n) (matches cmn_as_parse_dtype bit-for-bit); returns 0..9 or -1.
+    (def- w8a_parse_dtype_span ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (<= n 0) (> n fl) (> off (- fl n))) (return -1))
+        (if (= n 2)
+          (return (if (and (= (at flat off) 117) (= (at flat (+ off 1)) 56)) 9 -1)))
+        (if (= n 3)
+          (let ((c0 i64 (at flat off)) (c1 i64 (at flat (+ off 1))) (c2 i64 (at flat (+ off 2))))
+            (if (and (= c0 102) (= c1 51) (= c2 50)) (return 0))
+            (if (and (= c0 102) (= c1 54) (= c2 52)) (return 1))
+            (if (and (= c0 105) (= c1 51) (= c2 50)) (return 2))
+            (if (and (= c0 117) (= c1 51) (= c2 50)) (return 3))
+            (if (and (= c0 105) (= c1 54) (= c2 52)) (return 4))
+            (if (and (= c0 117) (= c1 54) (= c2 52)) (return 5))
+            (if (and (= c0 102) (= c1 49) (= c2 54)) (return 7))
+            (return -1)))
+        (if (= n 4)
+          (let ((w i64 (load-u32 flat off)))
+            (if (= w 1819242338) (return 6))
+            (if (= w 909207138) (return 8))))
+        (return -1)))))
+
+;; Private ASCII formatting and verb classification helpers.
+(def xa-w8d-a-util-b-src ()
+  '(
+    ;; Appends literal ASCII bytes packed in u64 (len k <= 8) to dst[pos..lim); returns new pos or -1 on overflow.
+    (def- w8a_put_lit ((dst (slice u8 mut)) (pos i64) (lim i64) (w i64) (k i64)) -> i64
+      (if (or (< pos 0) (< k 0) (> k (- lim pos))) (return -1))
+      (let ((i i64 0) (v i64 w))
+        (while (< i k)
+          (put! dst (+ pos i) (bit-and v 255))
+          (set! v (shr v 8))
+          (set! i (+ i 1)))
+        (return (+ pos k))))
+
+    ;; Appends unsigned decimal u64 to dst[pos..lim); returns new pos or -1 if insufficient space.
+    (def- w8a_put_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (or (< pos 0) (>= pos lim)) (return -1))
+      (let ((cur i64 val) (start i64 pos) (p i64 pos))
+        (while (= 1 1)
+          (if (>= p lim) (return -1))
+          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
+                 (r i64 (- cur (* q 10))))
+            (put! dst p (+ 48 r))
+            (set! p (+ p 1))
+            (set! cur q)
+            (if (= cur 0) (break))))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at dst lo)))
+              (put! dst lo (at dst hi))
+              (put! dst hi tmp)
+              (set! lo (+ lo 1))
+              (set! hi (- hi 1)))))
+        (return p)))
+
+    ;; Appends signed decimal i64 to dst[pos..lim); returns new pos or -1 if insufficient space.
+    (def- w8a_put_i64 ((dst (slice u8 mut)) (pos i64) (lim i64) (val i64)) -> i64
+      (if (< val 0)
+        (progn
+          (if (or (< pos 0) (>= pos lim)) (return -1))
+          (put! dst pos 45)
+          (return (call-leaf w8a_put_u64 dst (+ pos 1) lim (- 0 val))))
+        (return (call-leaf w8a_put_u64 dst pos lim val))))
+
+    ;; Classifies 16 DIST_* verbs at flat[off..off+n); returns 0 if not one of these 16, else 1..16.
+    (def- w8a_classify_verb ((flat (slice u8)) (off i64) (n i64)) -> i64
+      (let ((fl i64 (len flat)))
+        (if (or (< fl 0) (< off 0) (< n 9) (> n fl) (> off (- fl n))) (return 0))
+        (let ((w0 i64 (load-u64 flat off)))
+          (if (and (= n 9) (= w0 5640005777253157188) (= (at flat (+ off 8)) 68)) (return 1))
+          (if (and (= n 9) (= w0 4847371143324322116) (= (at flat (+ off 8)) 86)) (return 2))
+          (if (and (= n 13) (= w0 5640005777253157188) (= (load-u32 flat (+ off 8)) 1128616516)
+                   (= (at flat (+ off 12)) 86)) (return 3))
+          (if (and (= n 13) (= w0 5497841122804975940) (= (load-u32 flat (+ off 8)) 1279348564)
+                   (= (at flat (+ off 12)) 76)) (return 4))
+          (if (and (= n 10) (= w0 5498986813921118532) (= (load-u16 flat (+ off 8)) 21577)) (return 5))
+          (if (and (= n 16) (= w0 5778769642236627268))
+            (let ((w1 i64 (load-u64 flat (+ off 8))))
+              (if (= w1 6073471649524629855) (return 6))
+              (if (= w1 5712339254404858207) (return 7))
+              (if (= w1 4991486224210477407) (return 9))))
+          (if (and (= n 18) (= w0 5778769642236627268) (= (load-u64 flat (+ off 8)) 6144112011409899871)
+                   (= (load-u16 flat (+ off 16)) 17731)) (return 8))
+          (if (and (= n 10) (= w0 6143268741960649028) (= (load-u16 flat (+ off 8)) 21580)) (return 10))
+          (if (and (= n 21) (= w0 5570745340796291396) (= (load-u64 flat (+ off 8)) 5566806834311028557)
+                   (= (load-u32 flat (+ off 16)) 1229867359) (= (at flat (+ off 20)) 84)) (return 11))
+          (if (and (= n 19) (= w0 5497841122804975940) (= (load-u64 flat (+ off 8)) 5999180959935713108)
+                   (= (load-u16 flat (+ off 16)) 20057) (= (at flat (+ off 18)) 67)) (return 12))
+          (if (and (= n 20) (= w0 5497841122804975940) (= (load-u64 flat (+ off 8)) 4710559890748491090)
+                   (= (load-u32 flat (+ off 16)) 1129208147)) (return 13))
+          (if (and (= n 14) (= w0 5570745340796291396))
+            (let ((w1 i64 (load-u32 flat (+ off 8))) (w2 i64 (load-u16 flat (+ off 12))))
+              (if (and (= w1 1096245069) (= w2 21577)) (return 14))
+              (if (and (= w1 1498636109) (= w2 17230)) (return 15))))
+          (if (and (= n 12) (= w0 6865544527316470084) (= (load-u32 flat (+ off 8)) 1330007625)) (return 16))
+          (return 0))))
+
+    ;; Parses span k (1-indexed arg token) as i32/i64/u64 into req at byte offset roff.
+    ;; mode: 0=i32, 1=i64, 2=u64. Returns 1 ok / 0 fail.
+    (def- w8a_parse_tok ((flat (slice u8)) (spans (slice u8)) (k i64) (mode i64) (req (slice u8 mut)) (roff i64)) -> i64
+      (let ((so i64 (shl k 3)))
+        (if (or (< k 0) (< (len spans) (+ so 8))) (return 0))
+        (let ((o i64 (field-get W8dSpan off spans so))
+              (l i64 (field-get W8dSpan slen spans so)))
+          (if (= mode 0) (return (call-leaf w8a_parse_i32_span flat o l req roff)))
+          (if (= mode 1) (return (call-leaf w8a_parse_i64_span flat o l req roff)))
+          (return (call-leaf w8a_parse_u64_span flat o l req roff)))))))
+
+;; Dispatch parser, bounded polling state machine, and RtNcclP2pApi / RtDistGroup lifecycle leaves.
+(def xa-w8d-a-core-src ()
+  '(
+    ;; Parses verbs 1..5 (SEND, RECV, SENDRECV, ALLTOALL, SPLIT) into req; returns vid or -vid on error.
+    (def- w8a_parse_v1_5 ((vid i64) (ntoks i64) (flat (slice u8)) (spans (slice u8)) (req (slice u8 mut))) -> i64
+      (if (= vid 1)
+        (if (or (!= ntoks 7)
+                (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                (= (call-leaf w8a_parse_tok flat spans 2 1 req 16) 0)
+                (= (call-leaf w8a_parse_tok flat spans 3 0 req 24) 0)
+                (< (field-get W8dP2pReq a0 req 0) 0)
+                (= (call-leaf w8a_parse_tok flat spans 4 2 req 48) 0))
+          (return -1) (return 1)))
+      (if (= vid 2)
+        (if (or (!= ntoks 8)
+                (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                (= (call-leaf w8a_parse_tok flat spans 2 1 req 16) 0)
+                (= (call-leaf w8a_parse_tok flat spans 3 0 req 24) 0)
+                (< (field-get W8dP2pReq a0 req 0) 0)
+                (= (call-leaf w8a_parse_tok flat spans 5 1 req 32) 0))
+          (return -2)
+          (let ((dt i64 (call-leaf w8a_parse_dtype_span flat (field-get W8dSpan off spans 32)
+                                   (field-get W8dSpan slen spans 32))))
+            (if (< dt 0) (return -2))
+            (field-put! W8dP2pReq a2 req 0 dt)
+            (return 2))))
+      (if (= vid 3)
+        (if (or (!= ntoks 10)
+                (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                (= (call-leaf w8a_parse_tok flat spans 2 1 req 16) 0)
+                (= (call-leaf w8a_parse_tok flat spans 3 0 req 24) 0)
+                (= (call-leaf w8a_parse_tok flat spans 4 2 req 48) 0)
+                (= (call-leaf w8a_parse_tok flat spans 5 0 req 32) 0)
+                (= (call-leaf w8a_parse_tok flat spans 7 1 req 64) 0))
+          (return -3)
+          (let ((dt i64 (call-leaf w8a_parse_dtype_span flat (field-get W8dSpan off spans 48)
+                                   (field-get W8dSpan slen spans 48))))
+            (if (< dt 0) (return -3))
+            (field-put! W8dP2pReq a2 req 0 dt)
+            (return 3))))
+      (if (= vid 4)
+        (progn
+          (if (or (and (!= ntoks 6) (!= ntoks 7))
+                  (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 2 1 req 16) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 3 2 req 48) 0))
+            (return -4))
+          (if (= ntoks 7)
+            (if (or (= (call-leaf w8a_parse_tok flat spans 4 2 req 56) 0)
+                    (= (field-get W8dP2pReq h1 req 0) 0))
+              (return -4)))
+          (return 4)))
+      (if (or (!= ntoks 7)
+              (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+              (= (call-leaf w8a_parse_tok flat spans 2 0 req 24) 0)
+              (= (call-leaf w8a_parse_tok flat spans 3 0 req 32) 0)
+              (= (call-leaf w8a_parse_tok flat spans 4 0 req 40) 0))
+        (return -5))
+      (return 5))
+
+    ;; Parses verbs 6..16 (P2P_AR_*, FAULT, COMM_*, PG_INFO) into req; returns vid or -vid on error.
+    (def- w8a_parse_v6_16 ((vid i64) (ntoks i64) (flat (slice u8)) (spans (slice u8)) (req (slice u8 mut))) -> i64
+      (if (= vid 6)
+        (progn
+          (if (or (and (!= ntoks 4) (!= ntoks 5)) (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)) (return -6))
+          (if (and (= ntoks 5) (= (call-leaf w8a_parse_tok flat spans 2 2 req 24) 0)) (return -6))
+          (return 6)))
+      (if (or (= vid 7) (= vid 9) (= vid 11) (= vid 15) (= vid 16))
+        (if (or (!= ntoks 4) (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)) (return (- 0 vid)) (return vid)))
+      (if (= vid 8)
+        (if (or (!= ntoks 7)
+                (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                (= (call-leaf w8a_parse_tok flat spans 2 2 req 48) 0)
+                (= (call-leaf w8a_parse_tok flat spans 3 2 req 56) 0))
+          (return -8) (return 8)))
+      (if (= vid 10) (return (if (!= ntoks 4) -10 10)))
+      (if (= vid 12)
+        (progn
+          (if (or (< ntoks 6) (> ntoks 8)
+                  (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 2 2 req 48) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 3 2 req 56) 0))
+            (return -12))
+          (if (>= ntoks 7) (field-put! W8dP2pReq aux0 req 0 1))
+          (if (= ntoks 8)
+            (if (= (call-leaf w8a_parse_tok flat spans 5 0 req 24) 0)
+              (progn (field-put! W8dP2pReq err_code req 0 2) (return -12))))
+          (return 12)))
+      (if (= vid 13)
+        (progn
+          (if (or (< ntoks 7) (> ntoks 9)
+                  (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 3 2 req 48) 0)
+                  (= (call-leaf w8a_parse_tok flat spans 4 2 req 56) 0))
+            (return -13))
+          (if (>= ntoks 8) (field-put! W8dP2pReq aux0 req 0 1))
+          (if (= ntoks 9)
+            (if (= (call-leaf w8a_parse_tok flat spans 6 0 req 24) 0)
+              (progn (field-put! W8dP2pReq err_code req 0 2) (return -13))))
+          (return 13)))
+      (if (or (and (!= ntoks 4) (!= ntoks 5)) (= (call-leaf w8a_parse_tok flat spans 1 0 req 8) 0)) (return -14))
+      (if (and (= ntoks 5) (= (call-leaf w8a_parse_tok flat spans 2 0 req 24) 0)) (return -14))
+      (return 14))
+
+    ;; Public C-ABI: classifies DIST_* verb (span 0) and parses args (spans 1..argc) into W8dP2pReq.
+    ;; Input: req.ntoks set by caller. Returns 0 not handled, 1..16 valid verb, -1..-16 parse error.
+    (def w8d_p2p_parse_dispatch ((flat (slice u8)) (spans (slice u8)) (req (slice u8 mut))) -> i64
+      (if (or (< (len req) 96) (< (len spans) 8) (< (len flat) 0)) (return 0))
+      (let ((ntoks i64 (field-get W8dP2pReq ntoks req 0))
+            (vo i64 (field-get W8dSpan off spans 0))
+            (vl i64 (field-get W8dSpan slen spans 0))
+            (zi i64 0))
+        (while (< zi 96) (put-u64! req zi 0) (set! zi (+ zi 8)))
+        (field-put! W8dP2pReq ntoks req 0 ntoks)
+        (let ((vid i64 (call-leaf w8a_classify_verb flat vo vl)))
+          (if (= vid 0) (return 0))
+          (let ((rc i64 (if (<= vid 5)
+                          (call-leaf w8a_parse_v1_5 vid ntoks flat spans req)
+                          (call-leaf w8a_parse_v6_16 vid ntoks flat spans req))))
+            (field-put! W8dP2pReq vid req 0 rc)
+            (return rc)))))))
+
+;; Bounded CUDA polling state machine and stream-clear / graph-ordering leaves.
+(def xa-w8d-a-core-b-src ()
+  '(
+    ;; Bounded CUDA stream/event polling step state machine.
+    ;; mode: 0=drain(50us after 1024), 1=abort_drain(100us always).
+    ;; Returns: 0=done, 1=spin, 2=sleep_50us, 3=sleep_100us, -1=fault(poison), -2=timeout.
+    (def w8d_p2p_poll_step ((cu_res i64) (elapsed i64) (timeout i64) (it i64) (mode i64)) -> i64
+      (if (= cu_res 0) (return 0))
+      (if (!= cu_res 600) (return -1))
+      (if (or (< timeout 0) (and (> timeout 0) (>= elapsed timeout))) (return -2))
+      (if (!= mode 0) (return 3))
+      (return (if (u> it 1024) 2 1)))
+
+    ;; Clears optional CUDA driver function-pointer cache inside RtNcclP2pApi (offsets 72..208).
+    (def w8d_p2p_clear_cuda_syms ((api (slice u8 mut))) -> i64
+      (if (< (len api) 728) (return -1))
+      (let ((off i64 72))
+        (while (< off 208)
+          (put-u64! api off 0)
+          (set! off (+ off 8)))
+        (return 0)))
+
+    ;; Scans g_dist_groups[0..16) matching (!foreign && p2p_last_stream == stream_ptr) and clears tracking.
+    (def w8d_p2p_clear_last_stream ((groups (slice u8 mut)) (owner_ptr i64) (stream_ptr i64)) -> i64
+      (if (or (< (len groups) 25600) (= stream_ptr 0)) (return 0))
+      (let ((i i64 0) (cleared i64 0))
+        (while (< i 16)
+          (let ((b i64 (* i 1600)))
+            (if (and (= (load-u64 groups (+ b 288)) stream_ptr)
+                     (= (load-u64 groups (+ b 376)) owner_ptr))
+              (progn
+                (put-u64! groups (+ b 288) 0)
+                (put! groups (+ b 296) 0)
+                (set! cleared (+ cleared 1)))))
+          (set! i (+ i 1)))
+        (return cleared)))
+
+    ;; Scans active owned P2P-ready groups before graph replay WITHOUT mutating groups.
+    ;; Emits W8dP2pOrdItem (24 B each, up to 16 = 384 B): order_ev != 0 means wait needed before commit;
+    ;; order_ev == 0 means commit p2p_last_stream=stream directly. Returns count (0..16), or -1 if
+    ;; ordering is needed for any group whose p2p_order_ev == NULL (leaving groups untouched).
+    (def w8d_p2p_order_before_graph ((groups (slice u8)) (owner_ptr i64) (stream_ptr i64)
+                                     (out_evs (slice u8 mut))) -> i64
+      (if (or (< (len groups) 25600) (< (len out_evs) 384)) (return -1))
+      (let ((i i64 0) (n i64 0))
+        (while (< i 16)
+          (let ((b i64 (* i 1600)))
+            (if (and (!= (at groups b) 0) (!= (at groups (+ b 168)) 0)
+                     (= (load-u64 groups (+ b 376)) owner_ptr))
+              (let ((has i64 (at groups (+ b 296)))
+                    (ls i64 (load-u64 groups (+ b 288)))
+                    (po i64 (* n 24)))
+                (if (and (!= has 0) (!= ls stream_ptr))
+                  (let ((ev i64 (load-u64 groups (+ b 304))))
+                    (if (= ev 0) (return -1))
+                    (field-put! W8dP2pOrdItem group_idx out_evs po i)
+                    (field-put! W8dP2pOrdItem order_ev out_evs po ev)
+                    (field-put! W8dP2pOrdItem last_stream out_evs po ls))
+                  (progn
+                    (field-put! W8dP2pOrdItem group_idx out_evs po i)
+                    (field-put! W8dP2pOrdItem order_ev out_evs po 0)
+                    (field-put! W8dP2pOrdItem last_stream out_evs po 0)))
+                (set! n (+ n 1)))))
+          (set! i (+ i 1)))
+        (return n)))))
+
+;; P2P AllReduce teardown/unload/commit/route, comm-stream cleanup/sync, A2A schedules, split init & info fmt.
+(def xa-w8d-a-ops-src ()
+  '(
+    ;; Collects P2P AllReduce resources from RtDistGroup into W8dP2pTear and resets p2p_* fields in-place.
+    ;; phase: 0=inspect-only (before drain), 1=collect-and-reset (after drain, can_cu in bit 0 of flags_in).
+    (def w8d_p2p_ar_collect_teardown ((pg (slice u8 mut)) (phase_flags i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 1600) (< (len out) 128)) (return -1))
+      (let ((zi i64 0))
+        (while (< zi 128) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let ((had i64 (if (or (!= (at pg 168) 0) (!= (load-u64 pg 200) 0) (!= (load-u64 pg 272) 0)) 1 0))
+            (pi i64 0))
+        (while (and (= had 0) (< pi 8))
+          (if (!= (load-u64 pg (+ 208 (shl pi 3))) 0) (set! had 1))
+          (set! pi (+ pi 1)))
+        (if (= had 0) (return 0))
+        (let* ((is_shm i64 (if (!= (at pg 169) 0) 1 0))
+               (has_ls i64 (if (!= (at pg 296) 0) 1 0))
+               (tmo i64 (call-leaf w3_sext32 (load-u32 pg 16)))
+               (rank i64 (call-leaf w3_sext32 (load-u32 pg 8)))
+               (fl i64 (bit-or 1 (bit-or (shl is_shm 1) (shl has_ls 2)))))
+          (field-put! W8dP2pTear flags out 0 fl)
+          (field-put! W8dP2pTear timeout_ms out 0 tmo)
+          (field-put! W8dP2pTear last_stream out 0 (load-u64 pg 288))
+          (field-put! W8dP2pTear order_ev out 0 (load-u64 pg 304))
+          (field-put! W8dP2pTear shm_host out 0 (load-u64 pg 272))
+          (field-put! W8dP2pTear shm_bytes out 0 (load-u64 pg 280))
+          (field-put! W8dP2pTear self_ptr out 0 (load-u64 pg 200))
+          (if (= (bit-and phase_flags 1) 0) (return 1))
+          (let ((np i64 0) (j i64 0))
+            (while (< j 8)
+              (let ((pp i64 (load-u64 pg (+ 208 (shl j 3)))))
+                (if (and (= is_shm 0) (!= j rank) (!= pp 0))
+                  (progn (put-u64! out (+ 64 (shl np 3)) pp) (set! np (+ np 1)))))
+              (put-u64! pg (+ 208 (shl j 3)) 0)
+              (set! j (+ j 1)))
+            (field-put! W8dP2pTear n_peers out 0 np))
+          (put-u64! pg 304 0)
+          (put-u64! pg 288 0)
+          (put! pg 296 0)
+          (put-u64! pg 272 0)
+          (put-u64! pg 280 0)
+          (put! pg 168 0)
+          (put! pg 169 0)
+          (put-u32! pg 172 0)
+          (put-u64! pg 176 0)
+          (put-u64! pg 184 0)
+          (put-u64! pg 192 0)
+          (put-u64! pg 200 0)
+          (return 1))))
+
+    ;; Collects module/device/host handles from RtNcclP2pApi into W8dP2pUnload (288 B) and zeroes fields.
+    (def w8d_p2p_unload_collect ((api (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len api) 728) (< (len out) 288)) (return -1))
+      (let ((zi i64 0))
+        (while (< zi 288) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (field-put! W8dP2pUnload p2p_mod out 0 (load-u64 api 600))
+      (field-put! W8dP2pUnload bf16_cast_mod out 0 (load-u64 api 704))
+      (let ((i i64 0) (nd i64 0) (nc i64 0))
+        (while (< i 16)
+          (let ((dg i64 (load-u64 api (+ 464 (shl i 3))))
+                (ch i64 (load-u64 api (+ 208 (shl i 3)))))
+            (if (!= dg 0) (progn (put-u64! out (+ 16 (shl nd 3)) dg) (set! nd (+ nd 1))))
+            (if (!= ch 0) (progn (put-u64! out (+ 144 (shl nc 3)) ch) (set! nc (+ nc 1))))
+            (put-u64! api (+ 464 (shl i 3)) 0)
+            (put-u64! api (+ 208 (shl i 3)) 0)
+            (put-u64! api (+ 336 (shl i 3)) 0))
+          (set! i (+ i 1)))
+        (put-u64! out 272 nd)
+        (put-u64! out 280 nc))
+      (let ((off i64 600))
+        (while (< off 728) (put-u64! api off 0) (set! off (+ off 8))))
+      (return 0))
+
+    ;; Commits initialized SHM or IPC P2P AllReduce arena parameters directly into RtDistGroup.
+    (def w8d_p2p_ar_commit_group ((pg (slice u8 mut)) (cfg (slice u8)) (peers (slice u8))) -> i64
+      (if (or (< (len pg) 1600) (< (len cfg) 64)) (return -1))
+      (let ((is_shm i64 (field-get W8dP2pCommit is_shm cfg 0))
+            (nv i64 (field-get W8dP2pCommit all_nvlink cfg 0))
+            (w i64 (field-get W8dP2pCommit world cfg 0))
+            (mb i64 (field-get W8dP2pCommit max_bytes cfg 0))
+            (ss i64 (field-get W8dP2pCommit slot_stride cfg 0))
+            (cs i64 (field-get W8dP2pCommit cta_stride cfg 0))
+            (sp i64 (field-get W8dP2pCommit self_ptr cfg 0))
+            (sh i64 (field-get W8dP2pCommit shm_host cfg 0)))
+        (if (or (< w 1) (> w 8) (< mb 0) (< ss 0) (< cs 0)) (return -1))
+        (if (and (= is_shm 0) (< (len peers) (shl w 3))) (return -1))
+        (put! pg 168 1)
+        (put! pg 169 (if (!= is_shm 0) 1 0))
+        (put! pg 170 (if (!= nv 0) 1 0))
+        (put-u64! pg 176 mb)
+        (put-u64! pg 184 ss)
+        (put-u64! pg 192 cs)
+        (put-u64! pg 200 sp)
+        (if (!= is_shm 0)
+          (progn
+            (put-u64! pg 208 sp)
+            (put-u64! pg 272 sh)
+            (put-u64! pg 280 (if (>= (len peers) 8) (load-u64 peers 0) 0)))
+          (let ((p i64 0))
+            (while (< p w)
+              (put-u64! pg (+ 208 (shl p 3)) (load-u64 peers (shl p 3)))
+              (set! p (+ p 1)))))
+        (return 0)))))
+
+;; P2P AllReduce launch-param packer and stream route planner.
+(def xa-w8d-a-ops-ar-src ()
+  '(
+    ;; Packs uint64_t[21] kernel argument values for all 5 P2P AllReduce launch variants.
+    ;; pg (1600 B), lo (P2pArLaunchOut 48 B), meta: i64[8] = {in_p, out_p, ctrl_p, dgen_p, tmo_ns, red_op, scale_bits, 0}.
+    ;; out_args (168 B = 21 x u64). Returns nargs (12, 13, 14, or 21), or -1 on invalid bounds.
+    (def w8d_p2p_ar_pack_params ((pg (slice u8)) (lo (slice u8)) (meta (slice u8)) (out_args (slice u8 mut))) -> i64
+      (if (or (< (len pg) 1600) (< (len lo) 48) (< (len meta) 64) (< (len out_args) 168)) (return -1))
+      (let* ((is_shm i64 (if (!= (at pg 169) 0) 1 0))
+             (world i64 (call-leaf w3_sext32 (load-u32 pg 12)))
+             (rank i64 (call-leaf w3_sext32 (load-u32 pg 8)))
+             (agen i64 (load-u32 pg 172))
+             (ss i64 (load-u64 pg 184)) (cs i64 (load-u64 pg 192))
+             (sp i64 (load-u64 pg 200))
+             (cshift i64 (load-u64 lo 24)) (nv i64 (load-u64 lo 32))
+             (is_gen i64 (if (!= (load-i64 lo 40) 0) 1 0))
+             (in_p i64 (load-u64 meta 0)) (out_p i64 (load-u64 meta 8))
+             (ctrl_p i64 (load-u64 meta 16)) (dgen_p i64 (load-u64 meta 24))
+             (tmo_ns i64 (load-u64 meta 32)) (rop i64 (bit-and (load-u64 meta 40) 4294967295))
+             (sc i64 (bit-and (load-u64 meta 48) 4294967295)))
+        (if (or (< world 2) (> world 8) (< rank 0) (>= rank world)) (return -1))
+        (put-u64! out_args 0 in_p)
+        (put-u64! out_args 8 out_p)
+        (if (!= is_shm 0)
+          (progn
+            (put-u64! out_args 16 sp) (put-u64! out_args 24 ss) (put-u64! out_args 32 cs)
+            (put-u64! out_args 40 nv) (put-u64! out_args 48 rank)
+            (if (= is_gen 0)
+              (progn
+                (put-u64! out_args 56 cshift) (put-u64! out_args 64 ctrl_p)
+                (put-u64! out_args 72 dgen_p) (put-u64! out_args 80 tmo_ns) (put-u64! out_args 88 agen)
+                (return 12)))
+            (put-u64! out_args 56 world) (put-u64! out_args 64 rop) (put-u64! out_args 72 sc)
+            (put-u64! out_args 80 ctrl_p) (put-u64! out_args 88 dgen_p)
+            (put-u64! out_args 96 tmo_ns) (put-u64! out_args 104 agen)
+            (return 14)))
+        (if (and (= is_gen 0) (= world 2))
+          (progn
+            (put-u64! out_args 16 (load-u64 pg 208)) (put-u64! out_args 24 (load-u64 pg 216))
+            (put-u64! out_args 32 ss) (put-u64! out_args 40 cs) (put-u64! out_args 48 nv)
+            (put-u64! out_args 56 rank) (put-u64! out_args 64 cshift) (put-u64! out_args 72 ctrl_p)
+            (put-u64! out_args 80 dgen_p) (put-u64! out_args 88 tmo_ns) (put-u64! out_args 96 agen)
+            (return 13)))
+        (if (= is_gen 0)
+          (progn
+            (put-u64! out_args 16 (load-u64 pg 208)) (put-u64! out_args 24 (load-u64 pg 216))
+            (put-u64! out_args 32 (load-u64 pg 224)) (put-u64! out_args 40 (load-u64 pg 232))
+            (put-u64! out_args 48 ss) (put-u64! out_args 56 cs) (put-u64! out_args 64 nv)
+            (put-u64! out_args 72 rank) (put-u64! out_args 80 ctrl_p) (put-u64! out_args 88 dgen_p)
+            (put-u64! out_args 96 tmo_ns) (put-u64! out_args 104 agen)
+            (return 14)))
+        (let ((i i64 0))
+          (while (< i 8)
+            (put-u64! out_args (+ 16 (shl i 3)) (if (< i world) (load-u64 pg (+ 208 (shl i 3))) 0))
+            (set! i (+ i 1))))
+        (put-u64! out_args 80 ss) (put-u64! out_args 88 cs) (put-u64! out_args 96 nv)
+        (put-u64! out_args 104 rank) (put-u64! out_args 112 world) (put-u64! out_args 120 rop)
+        (put-u64! out_args 128 sc) (put-u64! out_args 136 ctrl_p) (put-u64! out_args 144 dgen_p)
+        (put-u64! out_args 152 tmo_ns) (put-u64! out_args 160 agen)
+        (return 21)))
+
+    ;; Validates DIST_P2P_ALLREDUCE inputs and chooses route (0=noop, 1=local_copy, 2=local_inplace, 3=collective).
+    ;; slots holds RtP2pSlotDesc[2] (128 B). Returns 0 ok, or negative error code (-1..-4).
+    (def w8d_p2p_ar_stream_plan ((pg (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 1600) (< (len slots) 128) (< (len out) 32)) (return -2))
+      (field-put! W8dP2pArRoute err_code out 0 0)
+      (if (or (= (at pg 2) 0) (= (load-u64 pg 160) 0)) (return -1))
+      (if (or (= (load-i64 slots 48) 0) (= (load-i64 slots 112) 0)) (return -2))
+      (let ((ic0 i64 (load-i64 slots 32)) (ic1 i64 (load-i64 slots 96))
+            (dt0 i64 (load-i64 slots 24)) (dt1 i64 (load-i64 slots 88))
+            (n0 i64 (load-i64 slots 8)) (n1 i64 (load-i64 slots 72))
+            (nb0 i64 (load-i64 slots 16))
+            (p0 i64 (load-i64 slots 0)) (p1 i64 (load-i64 slots 64))
+            (w i64 (call-leaf w3_sext32 (load-u32 pg 12))))
+        (if (or (= ic0 0) (= ic1 0) (!= dt0 dt1) (!= n0 n1) (< n0 0) (< nb0 0) (< w 1)) (return -3))
+        (let ((ndt i64 (call-leaf w8a_dtype_to_nccl dt0)))
+          (if (< ndt 0) (return -4))
+          (field-put! W8dP2pArRoute ndt out 0 ndt)
+          (field-put! W8dP2pArRoute nbytes out 0 nb0)
+          (if (= n0 0) (progn (field-put! W8dP2pArRoute route out 0 0) (return 0)))
+          (if (= w 1)
+            (progn (field-put! W8dP2pArRoute route out 0 (if (!= p0 p1) 1 2)) (return 0)))
+          (field-put! W8dP2pArRoute route out 0 3)
+          (return 0))))))
+
+;; Dedicated comm-stream cleanup and sync-plan leaves.
+(def xa-w8d-a-ops-b-src ()
+  '(
+    ;; Collects dedicated comm-stream resources from RtDistGroup into W8dP2pCommFree (128 B) and resets fields.
+    ;; phase: 0=inspect-before-drain, 1=collect-and-reset.
+    (def w8d_p2p_comm_collect_free ((pg (slice u8 mut)) (phase i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 1600) (< (len out) 128)) (return -1))
+      (let ((zi i64 0))
+        (while (< zi 128) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let ((cs i64 (load-u64 pg 416))
+            (ab i64 (if (!= (at pg 1) 0) 1 0))
+            (tmo i64 (call-leaf w3_sext32 (load-u32 pg 16))))
+        (field-put! W8dP2pCommFree bf16_send out 0 (load-u64 pg 1544))
+        (field-put! W8dP2pCommFree bf16_recv out 0 (load-u64 pg 1560))
+        (field-put! W8dP2pCommFree ev_ready out 0 (load-u64 pg 424))
+        (field-put! W8dP2pCommFree comm_stream out 0 cs)
+        (field-put! W8dP2pCommFree had_stream out 0 (if (!= cs 0) 1 0))
+        (field-put! W8dP2pCommFree aborted out 0 ab)
+        (field-put! W8dP2pCommFree timeout_ms out 0 (if (> tmo 0) tmo 30000))
+        (if (= phase 0) (return (if (!= cs 0) 1 0)))
+        (let ((nd i64 0) (i i64 0))
+          (while (< i 8)
+            (let ((ev i64 (load-u64 pg (+ 432 (shl i 3)))))
+              (if (!= ev 0) (progn (put-u64! out (+ 64 (shl nd 3)) ev) (set! nd (+ nd 1))))
+              (put-u64! pg (+ 432 (shl i 3)) 0)
+              (put! pg (+ 496 i) 0))
+            (set! i (+ i 1)))
+          (field-put! W8dP2pCommFree n_done out 0 nd))
+        (put-u64! pg 1544 0) (put-u64! pg 1552 0)
+        (put-u64! pg 1560 0) (put-u64! pg 1568 0)
+        (put-u64! pg 1576 0) (put-u64! pg 1584 0)
+        (put-u64! pg 424 0) (put-u64! pg 416 0)
+        (put-u32! pg 504 0) (put! pg 508 0) (put! pg 509 0)
+        (return (if (!= cs 0) 1 0))))
+
+    ;; Scans g_dist_groups[0..16) and emits W8dP2pSyncItem list (up to 128 items = 3072 B).
+    ;; flags: bit0=only_waited. Returns item count >= 0, or -1 on bad buffers.
+    (def w8d_p2p_comm_sync_plan ((groups (slice u8)) (owner_ptr i64) (cur_stream i64) (flags i64)
+                                 (out (slice u8 mut))) -> i64
+      (if (or (< (len groups) 25600) (< (len out) 3072)) (return -1))
+      (let ((only_w i64 (bit-and flags 1)) (n i64 0) (i i64 0))
+        (while (< i 16)
+          (let ((b i64 (* i 1600)))
+            (if (and (!= (at groups b) 0) (!= (load-u64 groups (+ b 416)) 0)
+                     (= (load-u64 groups (+ b 376)) owner_ptr))
+              (let* ((tmo0 i64 (call-leaf w3_sext32 (load-u32 groups (+ b 16))))
+                     (cap i64 (if (> tmo0 0) tmo0 30000)))
+                (if (!= only_w 0)
+                  (let ((mask i64 (at groups (+ b 509))))
+                    (if (!= mask 0)
+                      (let ((s i64 0))
+                        (while (< s 8)
+                          (if (!= (bit-and mask (shl 1 s)) 0)
+                            (let ((ns i64 (at groups (+ b (+ 1536 s)))) (k i64 0) (hit i64 0))
+                              (if (> ns 16) (set! ns 16))
+                              (while (and (< k ns) (= hit 0))
+                                (if (= (load-u64 groups (+ b (+ 512 (shl (+ (shl s 4) k) 3)))) cur_stream)
+                                  (set! hit 1))
+                                (set! k (+ k 1)))
+                              (if (!= hit 0)
+                                (let ((oo i64 (* n 24)))
+                                  (field-put! W8dP2pSyncItem pg_id out oo i)
+                                  (field-put! W8dP2pSyncItem ev_slot out oo s)
+                                  (field-put! W8dP2pSyncItem timeout_ms out oo cap)
+                                  (set! n (+ n 1))))))
+                          (set! s (+ s 1))))))
+                  (let ((oo i64 (* n 24)))
+                    (field-put! W8dP2pSyncItem pg_id out oo i)
+                    (field-put! W8dP2pSyncItem ev_slot out oo -1)
+                    (field-put! W8dP2pSyncItem timeout_ms out oo cap)
+                    (set! n (+ n 1)))))))
+          (set! i (+ i 1)))
+        (return n)))))
+
+;; Unified AllToAll / AllToAllv / Preconnect transfer schedule builder.
+(def xa-w8d-a-ops-a2a-src ()
+  '(
+    ;; Checks unsigned 64-bit pointer range [base+off, base+off+bytes] does not wrap.
+    (def- w8a_ptr_range_ok ((base i64) (off i64) (bytes i64)) -> i64
+      (let ((p i64 (+ base off)))
+        (if (or (u< p base) (u< (+ p bytes) p)) (return 0))
+        (return 1)))
+
+    ;; Unified transfer schedule builder for sync alltoall (0), async alltoall (1), preconnect (2), alltoallv (3).
+    ;; splits_offs holds [send_splits[W], recv_splits[W], send_off[W], recv_off[W]] (i64) for mode 3 (empty else).
+    ;; out holds W8dP2pA2aHdr (32 B) + W8dP2pXfer[0..W-1] (40 B each). Returns n_ops >= 0, or -1 on overflow/bounds.
+    (def w8d_p2p_build_a2a_ops ((meta (slice u8)) (splits_offs (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len meta) 64) (< (len out) 32)) (return -1))
+      (let* ((mode i64 (field-get W8dP2pA2aMeta mode meta 0))
+             (w i64 (field-get W8dP2pA2aMeta world meta 0))
+             (r i64 (field-get W8dP2pA2aMeta rank meta 0))
+             (sb i64 (field-get W8dP2pA2aMeta sb meta 0))
+             (rb i64 (field-get W8dP2pA2aMeta rb meta 0))
+             (es i64 (field-get W8dP2pA2aMeta elem_sz meta 0))
+             (chunk i64 (field-get W8dP2pA2aMeta chunk meta 0))
+             (max_ops i64 (call-leaf w3_udiv64 (- (len out) 32) 40)))
+        (if (or (< mode 0) (> mode 3) (< w 1) (> w 256) (< r 0) (>= r w)
+                (< es 1) (> es 16) (< chunk 0) (< max_ops (- w 1))) (return -1))
+        (field-put! W8dP2pA2aHdr self_dst out 0 0)
+        (field-put! W8dP2pA2aHdr self_src out 0 0)
+        (field-put! W8dP2pA2aHdr self_bytes out 0 0)
+        (field-put! W8dP2pA2aHdr n_ops out 0 0)
+        (if (= mode 3)
+          (progn
+            (if (< (len splits_offs) (shl w 5)) (return -1))
+            (let* ((b_rs i64 (shl w 3)) (b_so i64 (shl w 4)) (b_ro i64 (+ b_so b_rs))
+                   (ss_r i64 (load-i64 splits_offs (shl r 3)))
+                   (rs_r i64 (load-i64 splits_offs (+ b_rs (shl r 3))))
+                   (so_r i64 (load-i64 splits_offs (+ b_so (shl r 3))))
+                   (ro_r i64 (load-i64 splits_offs (+ b_ro (shl r 3)))))
+              (if (or (< ss_r 0) (< rs_r 0) (< so_r 0) (< ro_r 0)
+                      (!= (umulh ss_r es) 0) (!= (umulh rs_r es) 0)
+                      (!= (umulh so_r es) 0) (!= (umulh ro_r es) 0)
+                      (< (* ss_r es) 0) (< (* rs_r es) 0) (< (* so_r es) 0) (< (* ro_r es) 0)) (return -1))
+              (if (> ss_r 0)
+                (let ((sd_off i64 (* ro_r es)) (ss_off i64 (* so_r es)) (sb_len i64 (* ss_r es)))
+                  (if (or (= (call-leaf w8a_ptr_range_ok rb sd_off sb_len) 0)
+                          (= (call-leaf w8a_ptr_range_ok sb ss_off sb_len) 0)) (return -1))
+                  (field-put! W8dP2pA2aHdr self_dst out 0 (+ rb sd_off))
+                  (field-put! W8dP2pA2aHdr self_src out 0 (+ sb ss_off))
+                  (field-put! W8dP2pA2aHdr self_bytes out 0 sb_len)))
+              (let ((p i64 0) (nop i64 0))
+                (while (< p w)
+                  (if (!= p r)
+                    (let ((sp i64 (load-i64 splits_offs (shl p 3)))
+                          (rp i64 (load-i64 splits_offs (+ b_rs (shl p 3))))
+                          (so i64 (load-i64 splits_offs (+ b_so (shl p 3))))
+                          (ro i64 (load-i64 splits_offs (+ b_ro (shl p 3)))))
+                      (if (or (< sp 0) (< rp 0) (< so 0) (< ro 0)
+                              (!= (umulh sp es) 0) (!= (umulh rp es) 0)
+                              (!= (umulh so es) 0) (!= (umulh ro es) 0)
+                              (< (* sp es) 0) (< (* rp es) 0)
+                              (< (* so es) 0) (< (* ro es) 0))
+                        (return -1))
+                      (if (or (> sp 0) (> rp 0))
+                        (let ((oo i64 (+ 32 (* nop 40)))
+                              (so_b i64 (* so es)) (ro_b i64 (* ro es)))
+                          (if (or (= (call-leaf w8a_ptr_range_ok sb so_b (* sp es)) 0)
+                                  (= (call-leaf w8a_ptr_range_ok rb ro_b (* rp es)) 0))
+                            (return -1))
+                          (field-put! W8dP2pXfer peer out oo p)
+                          (field-put! W8dP2pXfer send_ptr out oo (+ sb so_b))
+                          (field-put! W8dP2pXfer send_cnt out oo sp)
+                          (field-put! W8dP2pXfer recv_ptr out oo (+ rb ro_b))
+                          (field-put! W8dP2pXfer recv_cnt out oo rp)
+                          (set! nop (+ nop 1))))))
+                  (set! p (+ p 1)))
+                (field-put! W8dP2pA2aHdr n_ops out 0 nop)
+                (return nop)))))
+        (if (!= (umulh chunk es) 0) (return -1))
+        (let ((cb i64 (* chunk es)))
+          (if (< cb 0) (return -1))
+          (if (and (= mode 2) (= (call-leaf w8a_ptr_range_ok sb 0 (shl (+ w 1) 2)) 0)) (return -1))
+          (if (and (!= mode 2) (> cb 0))
+            (progn
+              (if (or (!= (umulh w cb) 0) (< (* w cb) 0)
+                      (= (call-leaf w8a_ptr_range_ok sb 0 (* w cb)) 0)
+                      (= (call-leaf w8a_ptr_range_ok rb 0 (* w cb)) 0)) (return -1))
+              (field-put! W8dP2pA2aHdr self_dst out 0 (+ rb (* r cb)))
+              (field-put! W8dP2pA2aHdr self_src out 0 (+ sb (* r cb)))
+              (field-put! W8dP2pA2aHdr self_bytes out 0 cb)))
+          (let ((k i64 1) (nop i64 0))
+            (while (< k w)
+              (let* ((t0 i64 (+ r k))
+                     (f0 i64 (- r k))
+                     (to i64 (if (= mode 1) (if (< (- k 1) r) (- k 1) k) (if (>= t0 w) (- t0 w) t0)))
+                     (fr i64 (if (= mode 1) to (if (< f0 0) (+ f0 w) f0)))
+                     (oo i64 (+ 32 (* nop 40))))
+                (if (= mode 2)
+                  (progn
+                    (field-put! W8dP2pXfer peer out oo (bit-or to (shl fr 16)))
+                    (field-put! W8dP2pXfer send_ptr out oo sb)
+                    (field-put! W8dP2pXfer send_cnt out oo 1)
+                    (field-put! W8dP2pXfer recv_ptr out oo (+ sb (shl (+ 1 fr) 2)))
+                    (field-put! W8dP2pXfer recv_cnt out oo 1))
+                  (progn
+                    (field-put! W8dP2pXfer peer out oo (bit-or to (shl fr 16)))
+                    (field-put! W8dP2pXfer send_ptr out oo (+ sb (* to cb)))
+                    (field-put! W8dP2pXfer send_cnt out oo chunk)
+                    (field-put! W8dP2pXfer recv_ptr out oo (+ rb (* fr cb)))
+                    (field-put! W8dP2pXfer recv_cnt out oo chunk)))
+                (set! nop (+ nop 1)))
+              (set! k (+ k 1)))
+            (field-put! W8dP2pA2aHdr n_ops out 0 nop)
+            (return nop)))))))
+
+;; DIST_SPLIT child group initializer and zero-alloc ASCII info formatter.
+(def xa-w8d-a-ops-c-src ()
+  '(
+    ;; Initializes child RtDistGroup from parent in rt_nccl_split (zeroes dst, copies auth_token & caps).
+    ;; meta holds W8dP2pSplitMeta (48 B) + fn_from u64 at offset 48 (total 56 B).
+    (def w8d_p2p_split_init_group ((dst_pg (slice u8 mut)) (src_pg (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len dst_pg) 1600) (< (len src_pg) 1600) (< (len meta) 56)) (return -1))
+      (let ((zi i64 0))
+        (while (< zi 1600) (put-u64! dst_pg zi 0) (set! zi (+ zi 8))))
+      (put-u64! dst_pg 376 (field-get W8dP2pSplitMeta owner meta 0))
+      (put-u32! dst_pg 4 (bit-and (field-get W8dP2pSplitMeta new_id meta 0) 4294967295))
+      (put-u32! dst_pg 8 (bit-and (field-get W8dP2pSplitMeta sub_rank meta 0) 4294967295))
+      (put-u32! dst_pg 12 (bit-and (field-get W8dP2pSplitMeta nm meta 0) 4294967295))
+      (put-u32! dst_pg 16 (load-u32 src_pg 16))
+      (put! dst_pg 2 1)
+      (put-u32! dst_pg 148 4294967295)
+      (put-u32! dst_pg 152 4294967295)
+      (put-u64! dst_pg 160 (field-get W8dP2pSplitMeta nccl_comm meta 0))
+      (put! dst_pg 1592 (at src_pg 1592))
+      (put-u64! dst_pg 1576 (field-get W8dP2pSplitMeta fn_to meta 0))
+      (put-u64! dst_pg 1584 (load-u64 meta 48))
+      (let ((ci i64 0))
+        (while (< ci 128)
+          (put-u64! dst_pg (+ 20 ci) (load-u64 src_pg (+ 20 ci)))
+          (set! ci (+ ci 8))))
+      (return 0))
+
+    ;; Pure-ASCII payload formatter for P2P_AR_INIT / P2P_AR_INFO / PG_INFO (NUL-terminated).
+    ;; kind: 0=p2p_fallback, 1=p2p_ready, 2=p2p_ar_info, 3=pg_info.
+    ;; args: i64[8] fields; extra: optional suffix string (e.g. osb for pg_info). Returns bytes written or -1.
+    (def w8d_p2p_fmt_info ((kind i64) (args (slice u8)) (extra (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((ol i64 (len out)) (al i64 (len args)) (el i64 (len extra)))
+        (if (or (< ol 2) (< al 64) (< el 0) (< kind 0) (> kind 3)) (return -1))
+        (let ((lim i64 (- ol 1)) (p i64 0))
+          (if (= kind 0)
+            (progn
+              ;; "p2p=0 world=<a0> max_bytes=0 fallback=<nccl|tcp>"
+              (set! p (call-leaf w8a_put_lit out p lim 8031923851999851120 8))
+              (set! p (call-leaf w8a_put_lit out p lim 1029991538 4))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 0)))
+              (set! p (call-leaf w8a_put_lit out p lim 8392847542762695968 8))
+              (set! p (call-leaf w8a_put_lit out p lim 7809635517271470949 8))
+              (set! p (call-leaf w8a_put_lit out p lim 67531438121580 6))
+              (if (!= (load-i64 args 8) 0)
+                (set! p (call-leaf w8a_put_lit out p lim 1818452846 4))
+                (set! p (call-leaf w8a_put_lit out p lim 7365492 3)))))
+          (if (= kind 1)
+            (progn
+              ;; "p2p=1 mode=<shm|ipc> world=<a1> max_bytes=<a2> ctas=8 nvlink=<a3>"
+              (set! p (call-leaf w8a_put_lit out p lim 8029109106527711856 8))
+              (set! p (call-leaf w8a_put_lit out p lim 4023652 3))
+              (if (!= (load-i64 args 0) 0)
+                (set! p (call-leaf w8a_put_lit out p lim 7170163 3))
+                (set! p (call-leaf w8a_put_lit out p lim 6516841 3)))
+              (set! p (call-leaf w8a_put_lit out p lim 17280390518503200 7))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 8)))
+              (set! p (call-leaf w8a_put_lit out p lim 8392847542762695968 8))
+              (set! p (call-leaf w8a_put_lit out p lim 4027237 3))
+              (set! p (call-leaf w8a_put_u64 out p lim (load-u64 args 16)))
+              (set! p (call-leaf w8a_put_lit out p lim 2321673173675041568 8))
+              (set! p (call-leaf w8a_put_lit out p lim 17288095538640494 7))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 24)))))
+          (if (= kind 2)
+            (progn
+              ;; "p2p=<a0> mode=<none|ipc|shm> world=<a2> rank=<a3> max_bytes=<a4> ctas=8 timeout_hit=<a5> stale_replays=<a6>"
+              (set! p (call-leaf w8a_put_lit out p lim 1030763120 4))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 0)))
+              (set! p (call-leaf w8a_put_lit out p lim 67505686015264 6))
+              (let ((m i64 (load-i64 args 8)))
+                (if (= m 0) (set! p (call-leaf w8a_put_lit out p lim 1701736302 4)))
+                (if (= m 1) (set! p (call-leaf w8a_put_lit out p lim 6516841 3)))
+                (if (= m 2) (set! p (call-leaf w8a_put_lit out p lim 7170163 3))))
+              (set! p (call-leaf w8a_put_lit out p lim 17280390518503200 7))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 16)))
+              (set! p (call-leaf w8a_put_lit out p lim 67531622674976 6))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 24)))
+              (set! p (call-leaf w8a_put_lit out p lim 8392847542762695968 8))
+              (set! p (call-leaf w8a_put_lit out p lim 4027237 3))
+              (set! p (call-leaf w8a_put_u64 out p lim (load-u64 args 32)))
+              (set! p (call-leaf w8a_put_lit out p lim 2321673173675041568 8))
+              (set! p (call-leaf w8a_put_lit out p lim 6878251652205078900 8))
+              (set! p (call-leaf w8a_put_lit out p lim 1031039336 4))
+              (set! p (call-leaf w8a_put_u64 out p lim (load-u64 args 40)))
+              (set! p (call-leaf w8a_put_lit out p lim 8241417359277191968 8))
+              (set! p (call-leaf w8a_put_lit out p lim 17296938742083685 7))
+              (set! p (call-leaf w8a_put_u64 out p lim (load-u64 args 48)))))
+          (if (= kind 3)
+            (progn
+              ;; "rank=<a0> world=<a1> backend=<nccl|tcp> aborted=<a3> nccl_version=<a4> p2p=<a5> live_groups=<a6> comm_stream=<a7> graph_ok=<extra_u32>"
+              (set! p (call-leaf w8a_put_lit out p lim 263795401074 5))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 0)))
+              (set! p (call-leaf w8a_put_lit out p lim 17280390518503200 7))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 8)))
+              (set! p (call-leaf w8a_put_lit out p lim 7236833163134198304 8))
+              (set! p (call-leaf w8a_put_lit out p lim 61 1))
+              (if (!= (load-i64 args 16) 0)
+                (set! p (call-leaf w8a_put_lit out p lim 1818452846 4))
+                (set! p (call-leaf w8a_put_lit out p lim 7365492 3)))
+              (set! p (call-leaf w8a_put_lit out p lim 7234316411284381984 8))
+              (set! p (call-leaf w8a_put_lit out p lim 61 1))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 24)))
+              (set! p (call-leaf w8a_put_lit out p lim 7311135964211146272 8))
+              (set! p (call-leaf w8a_put_lit out p lim 67544524878706 6))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 32)))
+              (set! p (call-leaf w8a_put_lit out p lim 263875358752 5))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 40)))
+              (set! p (call-leaf w8a_put_lit out p lim 8243662532307938336 8))
+              (set! p (call-leaf w8a_put_lit out p lim 263929754991 5))
+              (set! p (call-leaf w8a_put_i64 out p lim (load-i64 args 48)))
+              (set! p (call-leaf w8a_put_lit out p lim 8391155454313456416 8))
+              (set! p (call-leaf w8a_put_lit out p lim 263828104562 5))
+              (set! p (call-leaf w8a_put_i64 out p lim (bit-and (load-u64 args 56) 1)))
+              (set! p (call-leaf w8a_put_lit out p lim 8025247892878026528 8))
+              (set! p (call-leaf w8a_put_lit out p lim 15723 2))
+              (set! p (call-leaf w8a_put_u64 out p lim (shr (load-u64 args 56) 32)))
+              (let ((ei i64 0))
+                (while (and (>= p 0) (< ei el) (< p lim))
+                  (let ((ch i64 (at extra ei)))
+                    (if (= ch 0) (break))
+                    (put! out p ch)
+                    (set! p (+ p 1))
+                    (set! ei (+ ei 1)))))))
+          (if (or (< p 0) (> p lim))
+            (progn (put! out 0 0) (return -1)))
+          (put! out p 0)
+          (return p))))))
+
+;; Comm-stream event-slot state machine transitions on RtDistGroup.
+(def xa-w8d-a-comm-ctrl-src ()
+  '(
+    ;; Mutates/queries RtDistGroup comm event-slot state (1600 B).
+    ;; mode 0: clear single slot wait bit; returns remaining nccl_waited_mask.
+    ;; mode 1: clear all slot wait bits + nstreams[0..7] + compute_waited.
+    ;; mode 2: begin_op slot reset (clears ev_done_recorded[slot] & matching last_done_slot_plus1);
+    ;;         returns 1 if slot was waited in nccl_waited_mask (caller must drain first), else 0.
+    ;; mode 3: end_op slot mark (ev_done_recorded[slot]=1, last_done_slot_plus1=slot+1).
+    ;; mode 4: order_sync_op query -> returns slot (0..7) if last_done_slot_plus1 has live recorded ev_done, else -1.
+    (def w8d_p2p_comm_slot_ctrl ((pg (slice u8 mut)) (slot i64) (mode i64)) -> i64
+      (if (< (len pg) 1600) (return -1))
+      (if (= mode 1)
+        (progn
+          (put! pg 508 0)
+          (put! pg 509 0)
+          (put-u64! pg 1536 0)
+          (return 0)))
+      (if (= mode 4)
+        (let ((s1 i64 (call-leaf w3_sext32 (load-u32 pg 504))))
+          (if (or (< s1 1) (> s1 8)) (return -1))
+          (let ((s i64 (- s1 1)))
+            (if (and (!= (load-u64 pg (+ 432 (shl s 3))) 0) (!= (at pg (+ 496 s)) 0))
+              (return s))
+            (return -1))))
+      (if (or (< slot 0) (>= slot 8)) (return -1))
+      (if (= mode 0)
+        (let* ((mask i64 (bit-and (at pg 509) (bit-xor 255 (shl 1 slot)))))
+          (put! pg 509 mask)
+          (put! pg (+ 1536 slot) 0)
+          (if (= mask 0) (put! pg 508 0))
+          (return mask)))
+      (if (= mode 2)
+        (let ((was i64 (if (!= (bit-and (at pg 509) (shl 1 slot)) 0) 1 0)))
+          (put! pg (+ 496 slot) 0)
+          (if (= (call-leaf w3_sext32 (load-u32 pg 504)) (+ slot 1)) (put-u32! pg 504 0))
+          (return was)))
+      (if (= mode 3)
+        (progn
+          (put! pg (+ 496 slot) 1)
+          (put-u32! pg 504 (+ slot 1))
+          (return 0)))
+      (return -1))))
