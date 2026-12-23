@@ -359,6 +359,13 @@
                   (if (or (not (fixnump v)) (not (fx= (fx+ v 0) 0))) (u8-vec-set dst i 1) dst)))))
         (pq-fill-bool a ix bm off (fx+ i 1) n d1))))
 
+  ;; Direct non-null copy from native INT32 storage (pqv/I32s) into a DwBool chunk (nonzero -> 1, zero -> 0).
+  (def- pq-fill-bool-i32v ((a i32-vec) (ix (? i64-vec)) (bm (? i64-vec)) (off i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n) dst
+      (let* ((j (pq-row-idx ix bm off i))
+             ((d1 !u8-vec) (if (and (fx>= j 0) (not (fx= (i32-vec-ref a j) 0))) (u8-vec-set dst i 1) dst)))
+        (pq-fill-bool-i32v a ix bm off (fx+ i 1) n d1))))
+
   ;; Materialize Parquet BYTE_ARRAY slice [base..base+n) into ChunkStrView (want-p7=t) or ChunkBytes (want-p7=nil).
   (def- pq-fill-strs ((col pq/Column) (bm (? i64-vec)) (base i64) (i i64) (n i64) (boff i64) (cap i64) (offs !i64-vec)
                       (p7 !i64-vec) (want-p7 bool) (parts (list str))) -> (res/Result c/DwColChunk s/DwErr)
@@ -391,6 +398,16 @@
   (def- copy-raw-i32-nn ((src i64-vec) (off i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= i n) dst
       (copy-raw-i32-nn src off (fx+ i 1) n (i32-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+
+  ;; Fast direct slice copy from native physical INT32 storage (pqv/I32s) into DwI32/DwDate32 chunk.
+  (def- copy-raw-i32v-nn ((dst !i32-vec) (src i32-vec) (off i64) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) dst
+      (copy-raw-i32v-nn (i32-vec-set dst i (i32-vec-ref src (fx+ off i))) src off (fx+ i 1) n)))
+
+  ;; Widens a contiguous slice [off..off+n) of native INT32 storage (pqv/I32s) into a DwI64 chunk vector.
+  (def- copy-raw-i32v->i64-nn ((dst !i64-vec) (src i32-vec) (off i64) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst
+      (copy-raw-i32v->i64-nn (i64-vec-set dst i (i32-vec-ref src (fx+ off i))) src off (fx+ i 1) n)))
 
   ;; Fast plain non-null DOUBLE slice copy (zero bm/ix per-row overhead).
   ;; @opt-hot
@@ -468,11 +485,16 @@
   (def- pq-slice-i64-chunk ((vs0 pqv/Vals) (bm (? i64-vec)) (off i64) (n i64) (is-dec bool))
                            -> (res/Result c/DwColChunk s/DwErr)
     (match (match vs0
+             ((pqv/I32s a)
+              (if (null bm)
+                (res/Ok (copy-raw-i32v->i64-nn (i64-vec-make n 0) a off 0 n))
+                (pq-fill-i64 (pqv/i32-vec->i64-vec a) nil bm off 0 n (i64-vec-make n 0))))
              ((pqv/Ints a)
               (if (null bm)
                 (copy-raw-i64-nn a off 0 n (i64-vec-make n 0))
                 (pq-fill-i64 a nil bm off 0 n (i64-vec-make n 0))))
              ((pqv/Dict ix (pqv/Ints a)) (pq-fill-i64 a ix bm off 0 n (i64-vec-make n 0)))
+             ((pqv/Dict ix (pqv/I32s a)) (pq-fill-i64 (pqv/i32-vec->i64-vec a) ix bm off 0 n (i64-vec-make n 0)))
              (_ (res/Ok (i64-vec-make n 0))))
       ((res/Err e) (res/Err e))
       ((res/Ok iv)
@@ -484,12 +506,19 @@
   (def- pq-slice-i32-chunk ((vs0 pqv/Vals) (bm (? i64-vec)) (off i64) (n i64)) -> (res/Result c/DwColChunk s/DwErr)
     (let ((iv (if (null bm)
                 (match vs0
+                  ((pqv/I32s a)
+                   (if (and (fx= off 0) (fx= n (i32-vec-len a)))
+                     a
+                     (copy-raw-i32v-nn (i32-vec-make n 0) a off 0 n)))
                   ((pqv/Ints a) (copy-raw-i32-nn a off 0 n (i32-vec-make n 0)))
                   ((pqv/Dict ix (pqv/Ints a)) (pq-fill-i32 a ix nil off 0 n (i32-vec-make n 0)))
+                  ((pqv/Dict ix (pqv/I32s a)) (pq-fill-i32 (pqv/i32-vec->i64-vec a) ix nil off 0 n (i32-vec-make n 0)))
                   (_ (i32-vec-make n 0)))
                 (match vs0
+                  ((pqv/I32s a) (pq-fill-i32 (pqv/i32-vec->i64-vec a) nil bm off 0 n (i32-vec-make n 0)))
                   ((pqv/Ints a) (pq-fill-i32 a nil bm off 0 n (i32-vec-make n 0)))
                   ((pqv/Dict ix (pqv/Ints a)) (pq-fill-i32 a ix bm off 0 n (i32-vec-make n 0)))
+                  ((pqv/Dict ix (pqv/I32s a)) (pq-fill-i32 (pqv/i32-vec->i64-vec a) ix bm off 0 n (i32-vec-make n 0)))
                   (_ (i32-vec-make n 0))))))
       (res/Ok (c/ChunkI32 iv bm))))
 
@@ -527,6 +556,8 @@
             (s/DwBool
              (let* (((dst !u8-vec) (u8-vec-make n 0))
                     (bv (match vs0
+                          ((pqv/I32s a) (pq-fill-bool-i32v a nil bm off 0 n dst))
+                          ((pqv/Dict ix (pqv/I32s a)) (pq-fill-bool-i32v a ix bm off 0 n dst))
                           ((pqv/Ints a) (pq-fill-bool a nil bm off 0 n dst))
                           ((pqv/Dict ix (pqv/Ints a)) (pq-fill-bool a ix bm off 0 n dst))
                           (_ dst))))
