@@ -1841,7 +1841,7 @@
           "  if (rt.memoryBytes() !== mv0 || fnvU32s(out) !== vadFnv) fail('WASI speech VAD parity/grow failed'); rt.close(); }\n"
           "console.log('[PASS] wasm_speech simd128 + ' + relTag + ' + wasi Whisper (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n")))
 
-;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
+;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (pairp args) (equal (car args) "--emit")))

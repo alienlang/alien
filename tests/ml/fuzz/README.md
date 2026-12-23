@@ -28,7 +28,7 @@ guard): without `rt_cuda_profile.h`, `w3_prof_json_fuzz` fuzzes the strict JSON 
 `rt_safetensors.h` is compiled in but its `SAFETENSORS_*` verbs only reach `handle_line` once the daemon dispatches
 them; `w5h_stream_tag_fuzz` falls back to the `rt_cuda_streams.h` park/drain bookkeeping when the tagged pool is absent.
 
-`tests/ml/m14_w34_safety_safetensors_test.aln` builds every harness with strict C11 and runs a deterministic,
+`tests/ml/cpu/m14_w34_safety_safetensors_test.aln` builds every harness with strict C11 and runs a deterministic,
 seeded smoke pass of each under ASan+UBSan through a small libFuzzer-compatible driver, so no libFuzzer runtime is
 needed for the regression gate.
 

@@ -64,7 +64,7 @@ Separate codec-only L6 runs (excluding process startup and file I/O) measured ab
 - **`upper`:** **Alien 11.46 ms (#1)** vs C + ICU 20.01 ms, Rust 39.91 ms, Python 58.11 ms, Node 76.60 ms (**1.75x** vs ICU)
 - **`graphemes`:** **Alien 10.99 ms (#1)** vs C + ICU 74.85 ms (**6.81x** vs ICU)
 
-Process times include startup, the input read and page faults, which were slow on that host (about 6 µs each), so an arm's memory footprint shows up in its time: Alien's case folding touched 17 MiB against ICU's 10 MiB. Library-only cost, measured in-process as user cycles per operation (k runs minus a zero-run baseline, minimum of 7 interleaved rounds) on the 1 MiB mixed corpus of `tests/unicode_scale_test.aln`, in millions of cycles:
+Process times include startup, the input read and page faults, which were slow on that host (about 6 us each), so an arm's memory footprint shows up in its time: Alien's case folding touched 17 MiB against ICU's 10 MiB. Library-only cost, measured in-process as user cycles per operation (k runs minus a zero-run baseline, minimum of 7 interleaved rounds) on the 1 MiB mixed corpus of `tests/stdlib/text/unicode_scale_test.aln`, in millions of cycles:
 
 - **NFC of NFC text:**
   - **Alien before:** 5.36

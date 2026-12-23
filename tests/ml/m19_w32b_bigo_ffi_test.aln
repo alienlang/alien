@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m19_w32b_bigo_ffi_test.aln
-;;; Standalone Pure-Alien FFI runner for tests/ml/m19_w32b_bigo_cabi_test.aln.
+;;; Standalone Pure-Alien FFI runner for tests/ml/ffi/m19_w32b_bigo_cabi_test.aln.
 ;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o),
 ;;; compiles mock_libcuda.so, generates a minimal C whitebox accessor shim over
 ;;; ext/ml/alien_ml_rt_lib.c static internals (with all test fixtures, loops,
@@ -684,7 +684,7 @@
                  (ok-build (and ok-mock
                                 (ch/compile-and-link-cabi!
                                   cc-cmd alien "lib" shim-c shim-o
-                                  "tests/ml/m19_w32b_bigo_cabi_test.aln" test-o test-bin
+                                  "tests/ml/ffi/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
                                   (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                                         "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"

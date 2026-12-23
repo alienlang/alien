@@ -1,0 +1,918 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/gpu/m35_rocm_pure_aln_test.aln -- CPU-only test suite for Pure-Alien AMD ROCm 7.0 / HIP backend.
+;;;
+;;; Verifies:
+;;;   (a) --caps none compilation & zero-capability source audit on all 5 pure modules + make -C ext/ml/rocm check
+;;;   (b) Zero non-.aln source files (.c/.h/.cu/.cuh/.cpp/.py) under ext/ml/rocm/
+;;;   (c) rocm_abi constants, ROCm 7.0 version/arch admission, and 96-verb sorted default-deny manifest
+;;;   (d) rocm_fp8 exhaustive 256-code OCP <-> FNUZ codecs, IEEE F32 <-> BF16 RNE, and FP8 GEMM validator
+;;;   (e) rocm_loans 3-tree augmented AVL invariants & O(log n) pruning on 500+ intervals
+;;;   (f) rocm_lt_cache 256-entry LRU, 16-stream workspace LRU + pinned capture WS, and 256B HipPool
+;;;   (g) rocm_kernels Wave64 static_assert, all 20 kernel declarations, anti-WAR sync, NaN/-Inf, hipRTC flags
+;;;   (h) Freestanding Typed Alien-S rocm_leaves.aln ELF64 .o (--strict-unpriv, 0 relocs, 0 UND symbols)
+
+(import rocm_abi :as rabi)
+(import rocm_fp8 :as rfp8)
+(import rocm_loans :as rloan)
+(import rocm_lt_cache :as rlt)
+(import rocm_kernels :as rk)
+
+;; Records 0 on pass or prints [FAIL] msg to stderr and returns 1.
+(def- check ((cond bool) (msg str)) -> i64 !io
+  (if cond 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
+
+;; Returns true iff needle occurs inside txt.
+(def- has? ((txt str) (needle str)) -> bool
+  (fx>= (string-find txt needle 0) 0))
+
+;; Returns true iff txt ends with suf.
+(def- ends-with? ((txt str) (suf str)) -> bool
+  (let ((nt (len txt))
+        (ns (len suf)))
+    (and (fx>= nt ns) (string-eq-at txt (fx- nt ns) suf))))
+
+;; Strips trailing newline and carriage-return characters from txt.
+(def- rstrip-nl ((txt str)) -> str
+  (let ((n (len txt)))
+    (if (and (fx> n 0) (or (fx= (byte txt (fx- n 1)) 10) (fx= (byte txt (fx- n 1)) 13)))
+      (rstrip-nl (sub txt 0 (fx- n 1)))
+      txt)))
+
+;; Splits txt on newline bytes into a list of non-empty lines.
+(def- split-lines-go ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let ((nl (string-find txt "\n" pos)))
+      (if (fx< nl 0)
+        (reverse (cons (sub txt pos n) acc))
+        (split-lines-go txt (fx+ nl 1) n (cons (sub txt pos nl) acc))))))
+
+;; Splits txt into lines.
+(def- split-lines ((txt str)) -> (list str)
+  (split-lines-go txt 0 (len txt) nil))
+
+;; Counts non-overlapping occurrences of needle in txt starting at pos.
+(def- count-sub-go ((txt str) (needle str) (pos i64) (nl i64) (acc i64)) -> i64
+  (let ((hit (string-find txt needle pos)))
+    (if (fx< hit 0) acc (count-sub-go txt needle (fx+ hit nl) nl (fx+ acc 1)))))
+
+;; Counts non-overlapping occurrences of needle in txt.
+(def- count-sub ((txt str) (needle str)) -> i64
+  (let ((nl (len needle)))
+    (if (fx<= nl 0) 0 (count-sub-go txt needle 0 nl 0))))
+
+;; Scans a pure module source file to confirm zero capability or extern-c tokens appear.
+(def- check-pure-source ((f str)) -> i64 (!io !fs-ro)
+  (let* ((src (read-file f))
+         (bad
+           (or (has? src "!io")
+               (has? src "!fs")
+               (has? src "!net")
+               (has? src "!exec")
+               (has? src "!ffi")
+               (has? src "!try")
+               (has? src "!actors")
+               (has? src "!jit")
+               (has? src "!dyn")
+               (has? src "!trace")
+               (has? src "extern-c"))))
+    (check (not bad) (cat "purity source scan failed on " f))))
+
+;; Compiles each pure module with --caps none --check-only and audits its source text.
+(def- check-caps-none-list ((files (list str)) (fails i64)) -> i64 (!io !exec !fs-ro)
+  (if (null files) fails
+    (let* ((f (car files))
+           (r (sys-exec
+                (list "build/alien" "--lib-dir" "ext/ml/rocm"
+                      "--caps" "none" "--file" f "--check-only")
+                ""))
+           (f-chk (check (fx= (at r 0) 0) (cat "--caps none failed on " f ": " (at r 2))))
+           (f-src (check-pure-source f)))
+      (check-caps-none-list (cdr files) (fx+ fails (fx+ f-chk f-src))))))
+
+;; Probes standard system paths and PATH for make, returning its path or nil if unavailable.
+(def- find-make () -> (? str) (!exec !fs-ro)
+  (cond
+    ((not (null (sys-lstat "/usr/bin/make"))) "/usr/bin/make")
+    ((not (null (sys-lstat "/bin/make"))) "/bin/make")
+    ((not (null (sys-lstat "/usr/local/bin/make"))) "/usr/local/bin/make")
+    (t
+     (let ((r (sys-exec (list "sh" "-c" "command -v make") "")))
+       (if (and (fx= (at r 0) 0) (fx> (len (rstrip-nl (at r 1))) 0))
+         (rstrip-nl (at r 1))
+         nil)))))
+
+;; Runs make -C ext/ml/rocm check with an isolated temporary BUILD_DIR so concurrent runs never collide.
+(def- run-rocm-make-check ((mk-bin str)) -> i64 (!io !exec)
+  (let* ((td (sys-exec (list "mktemp" "-d" "/tmp/m35_rocm_chk_XXXXXX") ""))
+         (tdir (rstrip-nl (at td 1))))
+    (if (or (not (fx= (at td 0) 0)) (fx= (len tdir) 0))
+      (check nil "mktemp -d failed for make -C ext/ml/rocm check")
+      (let* ((mk (sys-exec (list mk-bin "-C" "ext/ml/rocm" (cat "BUILD_DIR=" tdir) "check") ""))
+             (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+        (check (fx= (at mk 0) 0)
+               (cat "make -C ext/ml/rocm check failed: " (at mk 2)))))))
+
+;; (a) Verifies --caps none purity on all 5 pure modules and runs make -C ext/ml/rocm check when make exists.
+(def- test-purity-and-make () -> i64 (!io !exec !fs-ro)
+  (let* ((f1 (check-caps-none-list
+               (list "ext/ml/rocm/rocm_abi.aln"
+                     "ext/ml/rocm/rocm_fp8.aln"
+                     "ext/ml/rocm/rocm_loans.aln"
+                     "ext/ml/rocm/rocm_lt_cache.aln"
+                     "ext/ml/rocm/rocm_kernels.aln")
+               0))
+         (mk-bin (find-make))
+         (f2 (if (null mk-bin)
+               (progn (print "[SKIP] make not found; skipping make -C ext/ml/rocm check") 0)
+               (run-rocm-make-check mk-bin))))
+    (fx+ f1 f2)))
+
+;; Returns true iff path ends with a forbidden non-.aln source extension.
+(def- forbidden-ext? ((p str)) -> bool
+  (or (ends-with? p ".c")
+      (ends-with? p ".h")
+      (ends-with? p ".cu")
+      (ends-with? p ".cuh")
+      (ends-with? p ".cpp")
+      (ends-with? p ".cc")
+      (ends-with? p ".hpp")
+      (ends-with? p ".py")))
+
+;; Scans file paths from find output and fails on any forbidden non-.aln source file.
+(def- check-no-non-aln-lines ((lines (list str)) (fails i64)) -> i64 !io
+  (if (null lines) fails
+    (let* ((p (rstrip-nl (car lines)))
+           (bad (and (fx> (len p) 0) (forbidden-ext? p)))
+           (f (check (not bad) (cat "forbidden non-.aln file in ext/ml/rocm: " p))))
+      (check-no-non-aln-lines (cdr lines) (fx+ fails f)))))
+
+;; (b) Verifies zero .c/.h/.cu/.cuh/.cpp/.py files exist under ext/ml/rocm/.
+(def- test-zero-non-aln () -> i64 (!io !exec)
+  (let* ((r (sys-exec (list "find" "ext/ml/rocm" "-type" "f") ""))
+         (f0 (check (fx= (at r 0) 0) (cat "find ext/ml/rocm failed: " (at r 2))))
+         (f1 (check-no-non-aln-lines (split-lines (at r 1)) 0)))
+    (fx+ f0 f1)))
+
+;; (c.1) Verifies ROCm 7.0 ABI constants in rocm_abi.
+(def- test-abi-constants () -> i64 !io
+  (let* ((f0 (check (and (fx= (rabi/ROCM-DEVICE-TYPE) 10)
+                         (fx= (rabi/ROCM-BACKEND-CPU) 0)
+                         (fx= (rabi/ROCM-BACKEND-CUDA) 1)
+                         (fx= (rabi/ROCM-BACKEND-ROCM) 2)
+                         (fx= (rabi/ROCM-BACKEND-METAL) 3)
+                         (fx= (rabi/ROCM-BACKEND-VULKAN) 4))
+                    "rocm_abi backend/device tags"))
+         (f1 (check (and (fx= (rabi/HIP-R-32F) 0)
+                         (fx= (rabi/HIP-R-64F) 1)
+                         (fx= (rabi/HIP-R-16F) 2)
+                         (fx= (rabi/HIP-R-8I) 3)
+                         (fx= (rabi/HIP-R-16BF) 14)
+                         (fx= (rabi/HIP-R-8F-E4M3) 28)
+                         (fx= (rabi/HIP-R-8F-E5M2) 29)
+                         (fx= (rabi/HIP-R-8F-E4M3-FNUZ) 1000)
+                         (fx= (rabi/HIP-R-8F-E5M2-FNUZ) 1001))
+                    "rocm_abi hipDataType constants"))
+         (f2 (check (and (fx= (rabi/HIPBLAS-OP-N) 111)
+                         (fx= (rabi/HIPBLAS-OP-T) 112)
+                         (fx= (rabi/HIPBLAS-OP-C) 113)
+                         (fx= (rabi/HIPBLAS-COMPUTE-32F) 2)
+                         (fx= (rabi/HIPBLAS-COMPUTE-32F-FAST-16BF) 5)
+                         (fx= (rabi/HIPBLAS-GEMM-DEFAULT) 160)
+                         (fx= (rabi/HIPBLASLT-EPILOGUE-DEFAULT) 1)
+                         (fx= (rabi/HIPBLASLT-EPILOGUE-GELU-BIAS) 36))
+                    "rocm_abi hipBLAS/hipBLASLt constants"))
+         (f3 (check (and (fx= (rabi/HIP-DEVPROP-MIN-SIZE) 1472)
+                         (fx= (rabi/HIP-DEVPROP-WARPSIZE-OFF) 308)
+                         (fx= (rabi/HIP-DEVPROP-GCN-ARCH-OFF) 1160)
+                         (fx= (rabi/HIP-LT-ALGO-SIZE) 24)
+                         (fx= (rabi/HIP-LT-HEUR-SIZE) 56)
+                         (fx= (rabi/ROCM-WAVE-SIZE) 64)
+                         (fx= (rabi/ROCM-MIN-HIP-VER) 70000000)
+                         (fx= (rabi/ROCM-MAX-HIP-VER) 70099999))
+                    "rocm_abi struct/version constants"))
+         (f4 (check (and (fx= (rabi/ROCM-OK) 0)
+                         (fx= (rabi/ROCM-ERR-INVALID) -1)
+                         (fx= (rabi/ROCM-ERR-HIP) -2)
+                         (fx= (rabi/ROCM-ERR-OOM) -3)
+                         (fx= (rabi/ROCM-ERR-BUSY) -4)
+                         (fx= (rabi/ROCM-ERR-OVERLAP) -5)
+                         (fx= (rabi/ROCM-ERR-UNSUPPORTED) -6)
+                         (fx= (rabi/ROCM-ERR-INIT) -7)
+                         (fx= (rabi/ROCM-ERR-DTYPE) -8)
+                         (fx= (rabi/ROCM-ERR-POISONED) -9)
+                         (fx= (rabi/ROCM-ERR-CAPTURE-UNPREPARED) -10)
+                         (fx= (rabi/ROCM-ERR-FORKED) -11)
+                         (fx= (rabi/ROCM-ERR-TAINTED) -12)
+                         (fx= (rabi/ROCM-ERR-SPILL) -13)
+                         (fx= (rabi/ROCM-ERR-CAPTURING) -14)
+                         (fx= (rabi/ROCM-ERR-OOB) -15)
+                         (fx= (rabi/ROCM-ERR-ALIGN) -16))
+                    "rocm_abi all 17 disjoint error codes 0..-16")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Exhaustively verifies every manifest index 0..95 matches rocm-verb-lookup and rocm-verb-wired?.
+(def- check-all-verbs-loop ((i i64) (fails i64)) -> i64 !io
+  (if (fx>= i 96)
+    fails
+    (let* ((nm (rabi/rocm-verb-name-at i))
+           (disp (rabi/rocm-verb-disp-at i))
+           (wired (rabi/rocm-verb-wired-at i))
+           (ok (and (fx> (len nm) 0)
+                    (not (fx= disp (rabi/ROCM-DISP-DENY)))
+                    (fx= (rabi/rocm-verb-lookup nm) disp)
+                    (equal (rabi/rocm-verb-wired? nm) wired)))
+           (f (check ok (cat "rocm_abi verb mismatch at index " (str i) " (" nm ")"))))
+      (check-all-verbs-loop (fx+ i 1) (fx+ fails f)))))
+
+;; (c.2) Verifies ROCm 7.0.x version validators, gfx942/gfx950 admission, and 96-verb manifest.
+(def- test-abi-validators-and-manifest () -> i64 !io
+  (let* ((f0 (check (and (rabi/rocm-hip-ver-ok? 70000000)
+                         (rabi/rocm-hip-ver-ok? 70051831)
+                         (rabi/rocm-hip-ver-ok? 70099999)
+                         (not (rabi/rocm-hip-ver-ok? 60999999))
+                         (not (rabi/rocm-hip-ver-ok? 70100000))
+                         (rabi/rocm-hiprtc-ver-ok? 9 0)
+                         (not (rabi/rocm-hiprtc-ver-ok? 7 0))
+                         (not (rabi/rocm-hiprtc-ver-ok? 9 1))
+                         (not (rabi/rocm-hiprtc-ver-ok? 8 0))
+                         (rabi/rocm-hipblaslt-ver-ok? 100200)
+                         (not (rabi/rocm-hipblaslt-ver-ok? 99999))
+                         (rabi/rocm-rocblas-ver-ok? "5.0.2-rocm70")
+                         (not (rabi/rocm-rocblas-ver-ok? "4.9.0"))
+                         (not (rabi/rocm-rocblas-ver-ok? "5.0"))
+                         (rabi/rocm-rccl-ver-ok? 22606)
+                         (not (rabi/rocm-rccl-ver-ok? 22599))
+                         (not (rabi/rocm-rccl-ver-ok? 22700)))
+                    "rocm_abi ROCm 7.0.x version validators"))
+         (f1 (check (and (rabi/rocm-arch-admitted? "gfx942" 64)
+                         (rabi/rocm-arch-admitted? "gfx942:sramecc+:xnack-" 64)
+                         (rabi/rocm-arch-admitted? "gfx950" 64)
+                         (rabi/rocm-arch-admitted? "gfx950:xnack+" 64)
+                         (not (rabi/rocm-arch-admitted? "gfx942" 32))
+                         (not (rabi/rocm-arch-admitted? "gfx1100" 64))
+                         (not (rabi/rocm-arch-admitted? "gfx9420" 64))
+                         (rabi/rocm-arch-uses-fnuz? "gfx942")
+                         (rabi/rocm-arch-uses-fnuz? "gfx942:sramecc+")
+                         (not (rabi/rocm-arch-uses-fnuz? "gfx950")))
+                    "rocm_abi arch admission & FNUZ flag"))
+         (f2 (check (and (fx= (rabi/rocm-verb-count) 96)
+                         (rabi/rocm-manifest-sorted?)
+                         (fx= (rabi/rocm-verb-lookup "ALLOC") (rabi/ROCM-DISP-CAPTURE))
+                         (fx= (rabi/rocm-verb-lookup "FP8_LT_GEMM") (rabi/ROCM-DISP-CAPTURE))
+                         (fx= (rabi/rocm-verb-lookup "UPLOAD") (rabi/ROCM-DISP-EAGER))
+                         (fx= (rabi/rocm-verb-lookup "CGRAPH_BEGIN") (rabi/ROCM-DISP-CONTROL))
+                         (fx= (rabi/rocm-verb-lookup "CGRAPH_END") (rabi/ROCM-DISP-CONTROL))
+                         (fx= (rabi/rocm-verb-lookup "BATCH_RUN") (rabi/ROCM-DISP-CONTAINER))
+                         (fx= (rabi/rocm-verb-lookup "EXT_MULTI") (rabi/ROCM-DISP-CONTAINER))
+                         (fx= (rabi/rocm-verb-lookup "UNKNOWN_VERB") (rabi/ROCM-DISP-DENY))
+                         (fx= (rabi/rocm-verb-lookup "STREAM_CAP_SET") (rabi/ROCM-DISP-DENY))
+                         (fx= (rabi/rocm-verb-lookup "") (rabi/ROCM-DISP-DENY))
+                         (not (rabi/rocm-verb-wired? "UNKNOWN_VERB"))
+                         (not (rabi/rocm-verb-wired? ""))
+                         (equal (rabi/rocm-verb-name-at -1) "")
+                         (equal (rabi/rocm-verb-name-at 96) "")
+                         (fx= (rabi/rocm-verb-disp-at -1) (rabi/ROCM-DISP-DENY))
+                         (fx= (rabi/rocm-verb-disp-at 96) (rabi/ROCM-DISP-DENY))
+                         (not (rabi/rocm-verb-wired-at -1))
+                         (not (rabi/rocm-verb-wired-at 96))
+                         (rabi/rocm-verb-allowed-in-capture? "GEMM")
+                         (rabi/rocm-verb-allowed-in-capture? "CGRAPH_END")
+                         (not (rabi/rocm-verb-allowed-in-capture? "UPLOAD"))
+                         (not (rabi/rocm-verb-allowed-in-capture? "STREAM_CAP_SET"))
+                         (rabi/rocm-verb-wired? "ALLOC")
+                         (rabi/rocm-verb-wired? "GEMM")
+                         (not (rabi/rocm-verb-wired? "ARANGE")))
+                    "rocm_abi 96-verb manifest"))
+         (f3 (check-all-verbs-loop 0 0)))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Exhaustively verifies all 256 OCP <-> FNUZ byte mappings for E4M3 and E5M2.
+(def- check-fp8-256-loop ((b i64) (fails i64)) -> i64 !io
+  (if (fx>= b 256) fails
+    (let* ((mag (fxand b 127))
+           (e4-fnuz (rfp8/ocp-e4m3->fnuz-u8 b))
+           (e4-back (rfp8/fnuz-e4m3->ocp-u8 e4-fnuz))
+           (e4-ok
+             (cond
+               ((fx= mag 0) (and (fx= e4-fnuz 0) (fx= e4-back 0)))
+               ((fx= mag 127) (and (fx= e4-fnuz 128) (fx= e4-back 127)))
+               (t (and (fx= e4-fnuz b) (fx= e4-back b)))))
+           (e4-sat-ok
+             (cond
+               ((fx= b 128) (fx= (rfp8/fnuz-e4m3->ocp-u8 b) 127))
+               ((fx= mag 127) (fx= (rfp8/fnuz-e4m3->ocp-u8 b) (fxor (fxand b 128) 126)))
+               (t (fx= (rfp8/fnuz-e4m3->ocp-u8 b) b))))
+           (e5-fnuz (rfp8/ocp-e5m2->fnuz-u8 b))
+           (e5-back (rfp8/fnuz-e5m2->ocp-u8 e5-fnuz))
+           (e5-exp (fxshr mag 2))
+           (e5-ok
+             (cond
+               ((fx= mag 0) (and (fx= e5-fnuz 0) (fx= e5-back 0)))
+               ((fx= e5-exp 31) (and (fx= e5-fnuz 128) (fx= e5-back 127)))
+               (t (and (fx= e5-fnuz b) (fx= e5-back b)))))
+           (e5-sat-ok
+             (cond
+               ((fx= b 128) (fx= (rfp8/fnuz-e5m2->ocp-u8 b) 127))
+               ((fx= e5-exp 31) (fx= (rfp8/fnuz-e5m2->ocp-u8 b) (fxor (fxand b 128) 123)))
+               (t (fx= (rfp8/fnuz-e5m2->ocp-u8 b) b))))
+           (f (check (and e4-ok e4-sat-ok e5-ok e5-sat-ok)
+                     (cat "rocm_fp8 256-code mismatch at byte " (str b)))))
+      (check-fp8-256-loop (fx+ b 1) (fx+ fails f)))))
+
+;; (d) Verifies rocm_fp8 256-code tables, IEEE F32 <-> BF16 RNE, and FP8 GEMM validation matrix.
+(def- test-fp8 () -> i64 !io
+  (let* ((f0 (check (and (fx= (rfp8/FP32-NEG-INF) 4286578688)
+                         (fx= (rfp8/FP16-NEG-INF) 64512)
+                         (fx= (rfp8/BF16-NEG-INF) 65408))
+                    "rocm_fp8 -Inf constants"))
+         (f1 (check-fp8-256-loop 0 0))
+         (f2 (check (and (fx= (rfp8/f32-bits->bf16-u16 1065353216) 16256)
+                         (fx= (rfp8/bf16-u16->f32-bits 16256) 1065353216)
+                         (fx= (rfp8/f32-bits->bf16-u16 2147483648) 32768)
+                         (fx= (rfp8/f32-bits->bf16-u16 1065385984) 16256)
+                         (fx= (rfp8/f32-bits->bf16-u16 1065451520) 16258)
+                         (fx= (rfp8/f32-bits->bf16-u16 1065385985) 16257)
+                         (fx= (rfp8/f32-bits->bf16-u16 2139095041) 32767)
+                         (fx= (rfp8/f32-bits->bf16-u16 4290772993) 32767)
+                         (fx= (rfp8/f32-bits->bf16-u16 2139095040) 32640)
+                         (fx= (rfp8/f32-bits->bf16-u16 4286578688) 65408))
+                    "rocm_fp8 F32 <-> BF16 RNE + canonical 0x7FFF NaN"))
+         (nan-val (/ 0.0 0.0))
+         (f3 (check (and (rfp8/rocm-fp8-gemm-valid? 28 28 14 0 1.0 nil)
+                         (rfp8/rocm-fp8-gemm-valid? 28 29 14 5 1.0 t)
+                         (rfp8/rocm-fp8-gemm-valid? 1000 1001 0 3 2.0 nil)
+                         (not (rfp8/rocm-fp8-gemm-valid? 29 29 14 0 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 1001 1001 14 0 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 1000 14 0 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 28 0 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 1000 0 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 14 6 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 14 -1 1.0 nil))
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 14 0 nan-val nil))
+                         (rfp8/rocm-fp8-gemm-valid? 28 28 14 0 1.0e+38 nil)
+                         (not (rfp8/rocm-fp8-gemm-valid? 28 28 14 0 1.0e+38 t)))
+                    "rocm_fp8 GEMM dtype/epilogue/alpha matrix")))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Inserts n non-overlapping owned blocker intervals [i*100, i*100+50) and returns (list reg mid-seq).
+(def- insert-blockers-loop ((reg any) (i i64) (n i64) (mid-seq i64)) -> (list any)
+  (if (fx> i n)
+    (list reg mid-seq)
+    (let* ((lo (fx* i 100))
+           (hi (fx+ lo 50))
+           (res (rloan/loan-reg-insert-blocker reg 0 lo hi 'owned))
+           (nreg (cadr res))
+           (seq (car (cddr res)))
+           (ms (if (fx= i 260) seq mid-seq)))
+      (insert-blockers-loop nreg (fx+ i 1) n ms))))
+
+;; Inserts n async-raw spans on qkey into reg, returning (list reg seqs).
+(def- insert-async-n ((reg any) (i i64) (n i64) (qkey any) (seqs (list i64))) -> (list any)
+  (if (fx>= i n)
+    (list reg seqs)
+    (let* ((lo (fx+ 100000 (fx* i 10)))
+           (hi (fx+ lo 8))
+           (res (rloan/loan-reg-insert-async-raw reg 0 lo hi qkey nil)))
+      (insert-async-n (cadr res) (fx+ i 1) n qkey (cons (car (cddr res)) seqs)))))
+
+;; Removes all async-raw spans recorded in seqs (in reverse order matching insert-async-n).
+(def- remove-async-n ((reg any) (i i64) (qkey any) (seqs (list i64))) -> any
+  (if (null seqs) reg
+    (let* ((lo (fx+ 100000 (fx* i 10)))
+           (hi (fx+ lo 8))
+           (nreg (rloan/loan-reg-remove-async-raw reg 0 lo hi (car seqs) qkey)))
+      (remove-async-n nreg (fx- i 1) qkey (cdr seqs)))))
+
+;; (e.1) Verifies blocker_tree 520-interval insertion, quarantine, O(log n) q_max_end pruning, and removal.
+(def- test-loans-blocker () -> i64 !io
+  (let* ((br (insert-blockers-loop (rloan/loan-reg-new) 1 520 0))
+         (reg0 (car br))
+         (mseq (cadr br))
+         (reg1 (rloan/loan-reg-quarantine-blocker reg0 0 26000 26050 mseq))
+         (q-hit (rloan/loan-reg-has-quarantined-counted reg1 0 26010 26020))
+         (q-miss-lo (rloan/loan-reg-has-quarantined-counted reg1 0 500 520))
+         (q-miss-hi (rloan/loan-reg-has-quarantined-counted reg1 0 50000 50020))
+         (reg2 (rloan/loan-reg-remove-blocker reg1 0 26000 26050 mseq)))
+    (check (and (fx= (rloan/loan-reg-size reg1) 520)
+                (rloan/loan-reg-has-blocker? reg1 0 10010 10020)
+                (not (rloan/loan-reg-has-blocker? reg1 0 10060 10090))
+                (car q-hit)
+                (fx<= (cadr q-hit) 20)
+                (not (car q-miss-lo))
+                (fx<= (cadr q-miss-lo) 20)
+                (not (car q-miss-hi))
+                (fx<= (cadr q-miss-hi) 20)
+                (not (rloan/loan-reg-has-quarantined? reg2 0 26010 26020))
+                (fx= (rloan/loan-reg-size reg2) 519))
+           "rocm_loans blocker_tree 520-node q_max_end O(log n) pruning")))
+
+;; (e.2) Verifies async_raw_tree (0,0) sentinel safety, cap=64 busy, reclamation, e_max_output, and borrowed_tree.
+(def- test-loans-async-and-borrowed () -> i64 !io
+  (let* ((r0 (rloan/loan-reg-new))
+         (r1 (cadr (rloan/loan-reg-insert-async-raw r0 0 1000 2000 (list 0 0) nil)))
+         (r2 (cadr (rloan/loan-reg-insert-async-raw r1 0 1500 2500 (list 1 1) nil)))
+         (r3 (cadr (rloan/loan-reg-insert-async-raw r2 0 1800 2200 (list 2 1) t)))
+         (oth0 (rloan/loan-reg-collect-other-queues r3 0 1600 1900 (list 0 0)))
+         (oth1 (rloan/loan-reg-collect-other-queues r3 0 1600 1900 (list 1 1)))
+         (f0 (check (and (fx= (len oth0) 2)
+                         (fx= (len oth1) 2)
+                         (not (rloan/loan-reg-has-output-or-cross? r2 0 1000 1400 0))
+                         (rloan/loan-reg-has-output-or-cross? r2 0 1000 1400 1)
+                         (rloan/loan-reg-has-output-or-cross? r3 0 1800 2100 2))
+                    "rocm_loans async_raw (0,0) sentinel & e_max_output/cross-session"))
+         (cap-res (insert-async-n r0 0 64 (list 7 1) nil))
+         (r-cap (car cap-res))
+         (seqs (cadr cap-res))
+         (busy-res (rloan/loan-reg-insert-async-raw r-cap 0 200000 200010 (list 7 1) nil))
+         (self-cnt (rloan/loan-reg-collect-other-queues-counted r-cap 0 100000 100640 (list 7 1)))
+         (r-clean (remove-async-n r-cap 63 (list 7 1) seqs))
+         (f1 (check (and (fx= (rloan/loan-reg-queue-count r-cap 0 (list 7 1)) 64)
+                         (eq (car busy-res) 'err)
+                         (eq (cadr busy-res) 'busy)
+                         (null (car self-cnt))
+                         (fx<= (cadr self-cnt) 4)
+                         (fx= (rloan/loan-reg-queue-count r-clean 0 (list 7 1)) 0)
+                         (fx= (rloan/loan-reg-size r-clean) 0))
+                    "rocm_loans async_raw cap=64, top-2 self-queue pruning, & map reclamation"))
+         (e-zero (rloan/loan-reg-insert-borrowed r0 0 4096 0 1 101))
+         (e-ovf (rloan/loan-reg-insert-borrowed r0 0 18446744073709551600 32 1 102))
+         (b1 (rloan/loan-reg-insert-borrowed r0 0 4096 1024 1 201))
+         (b2 (rloan/loan-reg-insert-borrowed (cadr b1) 0 4608 1024 2 202))
+         (b3 (rloan/loan-reg-insert-borrowed (cadr b2) 0 9000 512 3 203))
+         (ov (rloan/loan-reg-collect-borrowed (cadr b3) 0 4500 5000))
+         (b4 (rloan/loan-reg-remove-borrowed (cadr b3) 0 4096 5120 (car (cddr b1))))
+         (ov2 (rloan/loan-reg-collect-borrowed b4 0 4500 5000))
+         (f2 (check (and (eq (car e-zero) 'err)
+                         (eq (cadr e-zero) 'zero-length)
+                         (eq (car e-ovf) 'err)
+                         (eq (cadr e-ovf) 'overflow)
+                         (fx= (len ov) 2)
+                         (fx= (len ov2) 1))
+                    "rocm_loans borrowed_tree validation, overlap collection & removal"))
+         (qm-ins (rloan/loan-reg-insert-async-raw r0 0 5000 6000 (list 1 1) nil))
+         (qm-reg (cadr qm-ins))
+         (qm-seq (car (cddr qm-ins)))
+         (qm-wrong (rloan/loan-reg-remove-async-raw qm-reg 0 5000 6000 qm-seq (list 9 9)))
+         (qm-ov (rloan/loan-reg-collect-other-queues qm-wrong 0 5200 5800 (list 9 9)))
+         (qm-right (rloan/loan-reg-remove-async-raw qm-wrong 0 5000 6000 qm-seq (list 1 1)))
+         (f3 (check (and (eq (car qm-ins) 'ok)
+                         (fx= (rloan/loan-reg-queue-count qm-wrong 0 (list 1 1)) 1)
+                         (fx= (rloan/loan-reg-size qm-wrong) 1)
+                         (fx= (len qm-ov) 1)
+                         (equal (car qm-ov) (list 1 1))
+                         (fx= (rloan/loan-reg-queue-count qm-right 0 (list 1 1)) 0)
+                         (fx= (rloan/loan-reg-size qm-right) 0)
+                         (null (rloan/loan-reg-collect-other-queues qm-right 0 5200 5800 (list 9 9))))
+                    "rocm_loans async_raw qkey mismatch preserves span & queue count")))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Builds a synthetic LtKey parameterized by m.
+(def- mk-lt-key ((m i64)) -> any
+  (rlt/make-ltkey m 128 128 111 112 14 14 14 14 14 2 1 1 128 128 128 128 942))
+
+;; Inserts n distinct LtKeys (m = 1..n) into cache.
+(def- fill-lt-cache ((cache any) (i i64) (n i64)) -> any
+  (if (fx> i n) cache
+    (fill-lt-cache (rlt/lt-cache-insert cache (mk-lt-key i) i 33554432) (fx+ i 1) n)))
+
+;; Acquires normal stream workspaces for stream IDs i..n.
+(def- fill-lt-streams ((cache any) (i i64) (n i64)) -> any
+  (if (fx> i n) cache
+    (let ((r (rlt/lt-cache-acquire-ws cache i 33554432 nil)))
+      (fill-lt-streams (cadr r) (fx+ i 1) n))))
+
+;; (f.1) Verifies LtCache 256-entry LRU, capture-unprepared rejection, capture WS replacement, & 16-stream WS LRU.
+(def- test-lt-cache () -> i64 !io
+  (let* ((c0 (fill-lt-cache (rlt/lt-cache-new) 1 260))
+         (miss-old (rlt/lt-cache-lookup c0 (mk-lt-key 1)))
+         (hit-new (rlt/lt-cache-lookup c0 (mk-lt-key 260)))
+         (cap-miss (rlt/lt-cache-lookup-checked c0 (mk-lt-key 999) t))
+         (cap-hit (rlt/lt-cache-lookup-checked c0 (mk-lt-key 260) t))
+         (c1 (cadr cap-hit))
+         (prep (rlt/lt-cache-prepare-capture-ws c1 999 67108864))
+         (c2 (fill-lt-streams (cadr prep) 1 18))
+         (cws (rlt/lt-cache-capture-ws c2))
+         (old-ws-id (cadr cws))
+         (cap-acq (rlt/lt-cache-acquire-ws c2 999 33554432 t))
+         (cap-unprep-normal (rlt/lt-cache-acquire-ws c2 18 1048576 t))
+         (prep2 (rlt/lt-cache-prepare-capture-ws c2 999 134217728))
+         (old-cap-ws (car (cddr prep2)))
+         (cws2 (rlt/lt-cache-capture-ws (cadr prep2))))
+    (check (and (fx= (rlt/lt-cache-size c0) 256)
+                (fx= (rlt/lt-cache-evictions c0) 4)
+                (eq (car miss-old) 'miss)
+                (eq (car hit-new) 'ok)
+                (eq (car cap-miss) 'err)
+                (eq (cadr cap-miss) 'capture-unprepared)
+                (eq (car cap-hit) 'ok)
+                (fx= (rlt/lt-cache-hits c1) 1)
+                (eq (car prep) 'ok)
+                (null (car (cddr prep)))
+                (fx= (rlt/lt-cache-stream-count c2) 16)
+                (not (null cws))
+                (fx= (car cws) 999)
+                (fx= (car (cddr cws)) 67108864)
+                (eq (car cap-acq) 'ok)
+                (eq (car cap-unprep-normal) 'err)
+                (eq (cadr cap-unprep-normal) 'capture-unprepared)
+                (eq (car prep2) 'ok)
+                (not (null old-cap-ws))
+                (rlt/capws-p old-cap-ws)
+                (fx= (rlt/capws-stream-id old-cap-ws) 999)
+                (fx= (rlt/capws-ws-id old-cap-ws) old-ws-id)
+                (fx= (rlt/capws-ws-bytes old-cap-ws) 67108864)
+                (fx= (car (cddr cws2)) 134217728))
+           "rocm_lt_cache 256-entry LRU, capture-unprepared, CapWs replace, & 16-stream WS")))
+
+;; (f.2) Verifies HipPool 256B align, O(1) reuse, quarantine, double-free/size/unknown/zombie guards.
+(def- test-hip-pool () -> i64 !io
+  (let* ((r-zero (rlt/pool-round-up 0))
+         (r-ovf (rlt/pool-round-up 18446744073709551615))
+         (r-257 (rlt/pool-round-up 257))
+         (p0 (rlt/pool-new 0))
+         (a1 (rlt/pool-alloc p0 300))
+         (p1 (cadr a1))
+         (id1 (car (cddr a1)))
+         (ab1 (cadr (cddr a1)))
+         (back1 (nth 5 a1))
+         (err-sz (rlt/pool-free p1 id1 (fx+ ab1 256) nil nil))
+         (err-unk (rlt/pool-free p1 99999 ab1 nil nil))
+         (fr1 (rlt/pool-free p1 id1 ab1 nil nil))
+         (p2 (cadr fr1))
+         (err-df (rlt/pool-free p2 id1 ab1 nil nil))
+         (a2 (rlt/pool-alloc p2 300))
+         (p3 (cadr a2))
+         (id2 (car (cddr a2)))
+         (reused2 (car (cddr (cddr a2))))
+         (back2 (nth 5 a2))
+         (err-stale (rlt/pool-free p3 id1 ab1 nil nil))
+         (fr-q (rlt/pool-free p3 id2 ab1 t nil))
+         (p4 (cadr fr-q))
+         (a3 (rlt/pool-alloc p4 300))
+         (p5 (cadr a3))
+         (id3 (car (cddr a3)))
+         (reused3 (car (cddr (cddr a3))))
+         (a4 (rlt/pool-alloc p5 300))
+         (p6 (cadr (rlt/pool-free (cadr a4) id3 ab1 nil nil)))
+         (p7 (cadr (rlt/pool-free p6 (car (cddr a4)) ab1 nil nil)))
+         (cap-tr (rlt/pool-set-cap p7 512))
+         (p8 (car cap-tr))
+         (p9 (rlt/pool-reset-peak p8))
+         ;; Verify pool-trim returns the physical backing-id after bucket reuse
+         (ta1 (rlt/pool-alloc (rlt/pool-new 0) 256))
+         (tid1 (car (cddr ta1)))
+         (tback1 (nth 5 ta1))
+         (tp1 (cadr (rlt/pool-free (cadr ta1) tid1 256 nil nil)))
+         (ta2 (rlt/pool-alloc tp1 256))
+         (tid2 (car (cddr ta2)))
+         (tback2 (nth 5 ta2))
+         (tp2 (cadr (rlt/pool-free (cadr ta2) tid2 256 nil nil)))
+         (trm (rlt/pool-trim tp2 0))
+         (trm-ev (cadr trm))
+         (za1 (rlt/pool-alloc p9 256))
+         (za2 (rlt/pool-alloc (cadr za1) 512))
+         (za3 (rlt/pool-alloc (cadr za2) 768))
+         (pz0 (cadr za3))
+         (z-err-unk (rlt/pool-enqueue-zombie pz0 88888 256))
+         (z-err-sz (rlt/pool-enqueue-zombie pz0 (car (cddr za1)) 512))
+         (zr1 (rlt/pool-enqueue-zombie pz0 (car (cddr za1)) 256))
+         (zr2 (rlt/pool-enqueue-zombie (cadr zr1) (car (cddr za2)) 512))
+         (zr3 (rlt/pool-enqueue-zombie (cadr zr2) (car (cddr za3)) 768))
+         (dr (rlt/pool-drain-zombies (cadr zr3))))
+    (check (and (eq (car r-zero) 'err)
+                (eq (car r-ovf) 'err)
+                (eq (cadr r-ovf) 'overflow)
+                (eq (car r-257) 'ok)
+                (fx= (cadr r-257) 512)
+                (fx= (len a1) 6)
+                (fx= back1 id1)
+                (eq (car err-sz) 'err)
+                (eq (cadr err-sz) 'size-mismatch)
+                (eq (car err-unk) 'err)
+                (eq (cadr err-unk) 'unknown-buf)
+                (eq (car err-df) 'err)
+                (eq (cadr err-df) 'double-free)
+                (fx= (len a2) 6)
+                (not (fx= id2 id1))
+                reused2
+                (fx= back2 back1)
+                (eq (car err-stale) 'err)
+                (eq (cadr err-stale) 'unknown-buf)
+                (eq (car fr-q) 'quarantined)
+                (not (fx= id3 id2))
+                (not reused3)
+                (fx<= (rlt/pool-cached-bytes p8) 512)
+                (fx= (rlt/pool-peak-bytes p9) (rlt/pool-active-bytes p9))
+                (not (fx= tid2 tid1))
+                (fx= tback2 tback1)
+                (fx= (len trm-ev) 1)
+                (fx= (car trm-ev) tback1)
+                (eq (car z-err-unk) 'err)
+                (eq (cadr z-err-unk) 'invalid-zombie)
+                (eq (car z-err-sz) 'err)
+                (eq (cadr z-err-sz) 'invalid-zombie)
+                (eq (car zr1) 'ok)
+                (eq (car zr2) 'ok)
+                (eq (car zr3) 'ok)
+                (fx= (rlt/pool-zombie-count (cadr zr3)) 3)
+                (fx= (len (cadr dr)) 3)
+                (fx= (rlt/pool-zombie-count (car dr)) 0))
+           "rocm_lt_cache HipPool 6-tuple backing-id, trim, double-free/unknown/size/zombie guards")))
+
+;; (f.3) Verifies HipPool detached-buffer -> zombie -> drained lifecycle and duplicate-free/re-zombie rejection.
+(def- test-hip-pool-detached-zombie () -> i64 !io
+  (let* ((p0 (rlt/pool-new 0))
+         (a3 (rlt/pool-alloc p0 512))
+         (p1 (cadr a3))
+         (id3 (car (cddr a3)))
+         (ab3 (cadr (cddr a3)))
+         (act1 (rlt/pool-active-bytes p1))
+         (fr-exp (rlt/pool-free p1 id3 ab3 nil t))
+         (p2 (cadr fr-exp))
+         (dup-exp (rlt/pool-free p2 id3 ab3 nil t))
+         (dup-norm (rlt/pool-free p2 id3 ab3 nil nil))
+         (z1 (rlt/pool-enqueue-zombie p2 id3 ab3))
+         (p3 (cadr z1))
+         (dr (rlt/pool-drain-zombies p3))
+         (p4 (car dr))
+         (drained (cadr dr))
+         (z2 (rlt/pool-enqueue-zombie p4 id3 ab3)))
+    (check (and (eq (car fr-exp) 'deferred)
+                (fx= (rlt/pool-active-bytes p2) act1)
+                (eq (car dup-exp) 'err)
+                (eq (cadr dup-exp) 'double-free)
+                (eq (car dup-norm) 'err)
+                (eq (cadr dup-norm) 'double-free)
+                (eq (car z1) 'ok)
+                (fx= (rlt/pool-active-bytes p3) 0)
+                (fx= (rlt/pool-zombie-count p3) 1)
+                (fx= (len drained) 1)
+                (fx= (car (car drained)) id3)
+                (fx= (rlt/pool-zombie-count p4) 0)
+                (eq (car z2) 'err)
+                (eq (cadr z2) 'invalid-zombie))
+           "rocm_lt_cache HipPool detached -> zombie -> drained lifecycle")))
+
+;; Verifies every kernel name in names is declared as a __global__ function in src.
+(def- check-kernel-decls ((src str) (names (list str)) (fails i64)) -> i64 !io
+  (if (null names) fails
+    (let* ((nm (car names))
+           (f (check (has? src (cat "void " nm "("))
+                     (cat "missing HIP kernel declaration: " nm))))
+      (check-kernel-decls src (cdr names) (fx+ fails f)))))
+
+;; Extracts the body of a single __global__ kernel named nm from HIP source src.
+(def- extract-kernel-body ((src str) (nm str)) -> str
+  (let ((pos (string-find src (cat "void " nm "(") 0)))
+    (if (fx< pos 0)
+      ""
+      (let ((nxt (string-find src "__global__" pos)))
+        (sub src pos (if (fx> nxt pos) nxt (len src)))))))
+
+;; (g) Verifies rocm_kernels Wave64 guard, __builtin_memcpy, all 20 kernels, anti-WAR sync, NaN/-Inf, and flags.
+(def- test-kernels () -> i64 !io
+  (let* ((s-t1 (rk/rocm-tier1-hip-src))
+         (s-fsm (rk/rocm-fsm-hip-src))
+         (s-emb (rk/rocm-embed-hip-src))
+         (s-srv (rk/rocm-serve-hip-src))
+         (n-t1 (rk/rocm-tier1-kernel-names))
+         (n-fsm (rk/rocm-fsm-kernel-names))
+         (n-emb (rk/rocm-embed-kernel-names))
+         (n-srv (rk/rocm-serve-kernel-names))
+         (tot-k (fx+ (len n-t1) (fx+ (len n-fsm) (fx+ (len n-emb) (len n-srv)))))
+         (f0 (check (and (fx= tot-k 20) (fx= (len n-emb) 4))
+                    (cat "expected 20 Wave64 kernels (4 embed), got " (str tot-k))))
+         (f1 (check-kernel-decls s-t1 n-t1 0))
+         (f2 (check-kernel-decls s-fsm n-fsm 0))
+         (f3 (check-kernel-decls s-emb n-emb 0))
+         (f4 (check-kernel-decls s-srv n-srv 0))
+         (w64 "#if !defined(__gfx942__) && !defined(__gfx950__)")
+         (f5 (check (and (has? s-t1 w64)
+                         (has? s-fsm w64)
+                         (has? s-emb w64)
+                         (has? s-srv w64)
+                         (not (has? s-t1 "__AMDGCN_WAVEFRONT_SIZE"))
+                         (not (has? s-fsm "__AMDGCN_WAVEFRONT_SIZE"))
+                         (not (has? s-emb "__AMDGCN_WAVEFRONT_SIZE"))
+                         (not (has? s-srv "__AMDGCN_WAVEFRONT_SIZE"))
+                         (has? s-t1 "__builtin_memcpy")
+                         (has? s-fsm "__builtin_memcpy")
+                         (has? s-emb "__builtin_memcpy")
+                         (has? s-srv "__builtin_memcpy")
+                         (not (has? s-t1 "reinterpret_cast"))
+                         (not (has? s-fsm "reinterpret_cast"))
+                         (not (has? s-emb "reinterpret_cast"))
+                         (not (has? s-srv "reinterpret_cast")))
+                    "Wave64 #if guard (no __AMDGCN_WAVEFRONT_SIZE) & __builtin_memcpy (no reinterpret_cast)"))
+         (sm-body (extract-kernel-body s-t1 "alien_softmax_f32"))
+         (rope-body (extract-kernel-body s-t1 "alien_rope_f32"))
+         (val-body (extract-kernel-body s-emb "alien_embed_hip_validate_cu_seqlens"))
+         (pool-body (extract-kernel-body s-emb "alien_embed_hip_pool_bf16"))
+         (fv-body (extract-kernel-body s-emb "alien_embed_hip_flash_varlen_bf16"))
+         (fv-chk (string-find fv-body "s0 < 0 || s1 < s0 || s1 > total_tokens" 0))
+         (fv-seq (string-find fv-body "seqlen = s1 - s0" 0))
+         (f6 (check (and (fx>= (count-sub sm-body "__syncthreads();") 3)
+                         (has? s-t1 "0x7FFFu")
+                         (has? s-fsm "0xFF800000u")
+                         (has? s-fsm "0xFC00u")
+                         (has? s-fsm "0xFF80u")
+                         (has? val-body "cu_seqlens[0] != 0 || cu_seqlens[B] != total_tokens")
+                         (has? val-body "for (alien_i32 j = tid; j < B; j += 64)")
+                         (has? val-body "a < 0 || c < a || c > total_tokens")
+                         (has? val-body "(c - a) > max_seqlen")
+                         (has? val-body "*err_flag =")
+                         (not (has? pool-body "< B;"))
+                         (not (has? fv-body "< B;"))
+                         (has? pool-body "total_tokens")
+                         (has? pool-body "dst[d] = 0.0f;")
+                         (has? fv-body "if (err_flag && *err_flag != 0)")
+                         (has? fv-body "O[idx] = (alien_u16)0;")
+                         (fx>= fv-chk 0)
+                         (fx>= fv-seq 0)
+                         (fx< fv-chk fv-seq)
+                         (fx>= (count-sub s-fsm "alien_i64 base_idx") 3)
+                         (has? rope-body "cos_t[cidx]")
+                         (has? rope-body "sin_t[cidx]"))
+                    "softmax sync, 0x7FFF NaN, -Inf, O(B) validator + O(1) pool/varlen zero-fill, FSM i64 base_idx, per-row RoPE"))
+         (flags (rk/rocm-hiprtc-flags "gfx942"))
+         (f7 (check (and (fx= (len flags) 4)
+                         (equal (at flags 0) "-fno-fast-math")
+                         (equal (at flags 1) "-ffp-contract=off")
+                         (equal (at flags 2) "--offload-arch=gfx942")
+                         (equal (at flags 3) "-O3"))
+                    "rocm-hiprtc-flags strict IEEE flags")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+
+;; Probes standard system paths for readelf, returning its path or nil if unavailable.
+(def- find-readelf () -> (? str) !fs-ro
+  (cond
+    ((not (null (sys-lstat "/usr/bin/readelf"))) "/usr/bin/readelf")
+    ((not (null (sys-lstat "/bin/readelf"))) "/bin/readelf")
+    ((not (null (sys-lstat "/usr/local/bin/readelf"))) "/usr/local/bin/readelf")
+    (t nil)))
+
+;; Inspects the emitted rocm_leaves.o ELF64 header, relocation table, and symbol table.
+(def- verify-leaves-obj ((tdir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((obj (cat tdir "/rocm_leaves.o"))
+         (bld (sys-exec
+                (list "build/alien-run" "--lib-dir" "lib"
+                      "ext/ml/kernels/build_fs_leaf_obj.aln"
+                      "--src" "ext/ml/rocm/rocm_leaves.aln"
+                      "--quoted-def" "xa-rocm-leaves-src"
+                      "--out" obj
+                      "--alien" "build/alien"
+                      "--verifier" "build/alien-ir-verify")
+                ""))
+         (f0 (check (fx= (at bld 0) 0)
+                    (cat "build_fs_leaf_obj rocm_leaves.aln failed: " (at bld 2))))
+         (bytes (if (fx= f0 0) (read-file obj) ""))
+         (f1 (check (and (fx>= (len bytes) 64)
+                         (fx= (byte bytes 0) 127)
+                         (fx= (byte bytes 1) 69)
+                         (fx= (byte bytes 2) 76)
+                         (fx= (byte bytes 3) 70)
+                         (fx= (byte bytes 4) 2)
+                         (fx= (byte bytes 16) 1)
+                         (fx= (byte bytes 17) 0))
+                    "rocm_leaves.o ELF64 ET_REL header"))
+         (re (find-readelf))
+         (f2 (cond
+               ((not (fx= f0 0)) 0)
+               ((null re)
+                (progn (print "[SKIP] rocm_leaves.o readelf cross-check: readelf not found") 0))
+               (t
+                (let* ((rr (sys-exec (list re "-r" obj) ""))
+                       (rs (sys-exec (list re "-sW" obj) "")))
+                  (check (and (fx= (at rr 0) 0)
+                              (has? (at rr 1) "no relocations")
+                              (fx= (at rs 0) 0)
+                              (has? (at rs 1) "rocm_s_align256")
+                              (has? (at rs 1) "rocm_s_transcode_ocp_e4m3_to_fnuz")
+                              (has? (at rs 1) "rocm_s_fsm_validate_ptrs")
+                              (not (has? (at rs 1) " UND rocm_")))
+                         "rocm_leaves.o readelf 0 relocations & defined symbols"))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; (h) Verifies freestanding Typed Alien-S rocm_leaves.aln builds a clean ELF64 .o under --strict-unpriv.
+(def- test-rocm-leaves () -> i64 (!io !exec !fs-ro !try)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-rocm-leaves-XXXXXX") ""))
+         (tdir (rstrip-nl (at mk 1))))
+    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+      (check nil "mktemp -d failed for rocm_leaves test")
+      (let* ((tr (xa-try (lambda () (verify-leaves-obj tdir))))
+             (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (check nil (cat "verify-leaves-obj raised: " (str (at tr 1)))))))))
+
+;; Probes standard system paths for cc, returning its path or nil if unavailable.
+(def- find-cc () -> (? str) !fs-ro
+  (cond
+    ((not (null (sys-lstat "/usr/bin/cc"))) "/usr/bin/cc")
+    ((not (null (sys-lstat "/usr/bin/gcc"))) "/usr/bin/gcc")
+    ((not (null (sys-lstat "/usr/bin/clang"))) "/usr/bin/clang")
+    (t nil)))
+
+;; Runs mocked C-ABI + Alien API regressions for FlashAttention causal bounds and 2nd-launch failure in tdir.
+(def- run-flash-mock-probe ((cc-bin str) (mk-bin str) (tdir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((sh-cmd
+           (cat "set -eu; "
+                "mkdir -p '" tdir "/sdk/lib' '" tdir "/b'; "
+                "cat > '" tdir "/mock.c' <<'EOF'\n"
+                "#include <string.h>\n"
+                "#include <stdlib.h>\n"
+                "int g_launches = 0; int g_fail_at = 0;\n"
+                "int mock_launch_count(void){return g_launches;}\n"
+                "int hipInit(unsigned f){(void)f;return 0;}\n"
+                "int hipRuntimeGetVersion(int *v){*v=70051831;return 0;}\n"
+                "int hiprtcVersion(int *a,int *b){*a=9;*b=0;return 0;}\n"
+                "int hipGetDeviceCount(int *c){*c=1;return 0;}\n"
+                "int hipGetDevice(int *d){*d=0;return 0;}\n"
+                "int hipSetDevice(int d){(void)d;return 0;}\n"
+                "int hipGetDevicePropertiesR0600(void *p,int d){(void)d;memset(p,0,1472);*(int*)((char*)p+308)=64;strcpy((char*)p+1160,\"gfx942\");return 0;}\n"
+                "int hipStreamIsCapturing(void *s,int *st){(void)s;*st=0;return 0;}\n"
+                "int hipModuleLoadData(void **m,const void *i){*m=(void*)1;(void)i;return 0;}\n"
+                "int hipModuleUnload(void *m){(void)m;return 0;}\n"
+                "int hipModuleGetFunction(void **f,void *m,const char *n){*f=(void*)1;(void)m;(void)n;return 0;}\n"
+                "int hipFuncGetAttribute(int *v,int a,void *f){*v=0;(void)a;(void)f;return 0;}\n"
+                "int hipModuleLaunchKernel(void *f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **kp,void **ex){"
+                "(void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)kp;(void)ex;"
+                "g_launches++; if(g_fail_at>0 && g_launches==g_fail_at) return 1; return 0;}\n"
+                "int hiprtcCreateProgram(void **p,const char *s,const char *n,int h,const char **a,const char **b){*p=(void*)1;(void)s;(void)n;(void)h;(void)a;(void)b;return 0;}\n"
+                "int hiprtcCompileProgram(void *p,int n,const char **o){(void)p;(void)n;(void)o;return 0;}\n"
+                "int hiprtcGetCodeSize(void *p,unsigned long *s){(void)p;*s=16;return 0;}\n"
+                "int hiprtcGetCode(void *p,char *c){(void)p;memset(c,0,16);return 0;}\n"
+                "int hiprtcDestroyProgram(void **p){(void)p;return 0;}\n"
+                "EOF\n"
+                "'" cc-bin "' -shared -fPIC '" tdir "/mock.c' -o '" tdir "/sdk/lib/libamdhip64.so'; "
+                "ln -sf libamdhip64.so '" tdir "/sdk/lib/libhiprtc.so'; "
+                "'" mk-bin "' -s -C ext/ml/rocm CC='" cc-bin "' BUILD_DIR='" tdir "/b' ROCM_ROOT='" tdir "/sdk' lib; "
+                "cat > '" tdir "/probe.aln' <<'EOF'\n"
+                "(import rocm_c_abi :as cabi)\n"
+                "(extern-c get-launch-count \"mock_launch_count\" () -> i32)\n"
+                "(def xa-cli-main () -> i64 (!ffi)\n"
+                "  (let ((r1 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 4294967296 0))\n"
+                "        (r2 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 -1 0))\n"
+                "        (r3 (cabi/rocm-embed-flash-varlen-bf16 1048576 2097152 3145728 1024 4194304 1024 5242880 16 6291456 2 2 8 8 64 0.125 2 0)))\n"
+                "    (if (and (fx= r1 -1) (fx= r2 -1) (fx= r3 -1) (fx= (get-launch-count) 0)) 0 1)))\n"
+                "EOF\n"
+                "./build/alien --lib-dir lib --lib-dir ext/ml/rocm --out-obj '" tdir "/probe.o' --file '" tdir "/probe.aln'; "
+                "'" cc-bin "' '" tdir "/probe.o' '" tdir "/b/librocm_leaves.a' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/sdk/lib' -lamdhip64 -lhiprtc -lpthread -o '" tdir "/probe'; "
+                "'" tdir "/probe'; "
+                "cat > '" tdir "/cprobe.c' <<'EOF'\n"
+                "#include <stdint.h>\n"
+                "extern int g_launches, g_fail_at;\n"
+                "extern int alien_embed_hip_flash_varlen_bf16(void*,void*,void*,int64_t,void*,int64_t,void*,int64_t,void*,int,int,int,int,int,int,void*);\n"
+                "int main(void){\n"
+                "  int r_bad = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,2,0);\n"
+                "  if (r_bad != -1 || g_launches != 0) return 10;\n"
+                "  int r_neg = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,-1,0);\n"
+                "  if (r_neg != -1 || g_launches != 0) return 13;\n"
+                "  g_fail_at = 2;\n"
+                "  int r_p = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,1,0);\n"
+                "  if (r_p != -2 || g_launches != 2) return 11;\n"
+                "  g_fail_at = 0;\n"
+                "  int r_ok = alien_embed_hip_flash_varlen_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,1024,(void*)0x400000,1024,(void*)0x500000,16,(void*)0x600000,2,2,8,8,64,1,0);\n"
+                "  return (r_ok == 0 && g_launches == 4) ? 0 : 12;\n"
+                "}\n"
+                "EOF\n"
+                "'" cc-bin "' '" tdir "/cprobe.c' -L'" tdir "/b' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/b:" tdir "/sdk/lib' -lalien_rocm_rt -lamdhip64 -lhiprtc -o '" tdir "/cprobe'; "
+                "'" tdir "/cprobe'"))
+         (res (sys-exec (list "/bin/sh" "-c" sh-cmd) "")))
+    (check (fx= (at res 0) 0)
+           (cat "FlashAttention causal/2nd-launch-failure mock probe failed (rc=" (str (at res 0)) "): " (at res 2)))))
+
+;; (i) Verifies causal in {0,1} rejection (incl. 2^32) and 2nd-launch failure recovery via mock HIP when cc+make exist.
+(def- test-flash-partial-and-causal () -> i64 (!io !exec !fs-ro !try)
+  (let ((cc-bin (find-cc))
+        (mk-bin (find-make)))
+    (cond
+      ((or (null cc-bin) (null mk-bin))
+       (progn (print "[SKIP] FlashAttention causal/2nd-launch mock probe: cc or make not found") 0))
+      (t
+       (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-rocm-cabi-XXXXXX") ""))
+              (tdir (rstrip-nl (at mk 1))))
+         (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+           (check nil "mktemp -d failed for FlashAttention mock probe")
+           (let* ((tr (xa-try (lambda () (run-flash-mock-probe cc-bin mk-bin tdir))))
+                  (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+             (if (eq (at tr 0) 'ok)
+               (at tr 1)
+               (check nil (cat "run-flash-mock-probe raised: " (str (at tr 1))))))))))))
+
+;; CLI entrypoint running all Pure-Alien ROCm 7.0 CPU checks and printing M35_ROCM_PURE_ALN_OK on pass.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+  (let* ((fa (test-purity-and-make))
+         (fb (test-zero-non-aln))
+         (fc (fx+ (test-abi-constants) (test-abi-validators-and-manifest)))
+         (fd (test-fp8))
+         (fe (fx+ (test-loans-blocker) (test-loans-async-and-borrowed)))
+         (ff (fx+ (test-lt-cache) (fx+ (test-hip-pool) (test-hip-pool-detached-zombie))))
+         (fg (test-kernels))
+         (fh (test-rocm-leaves))
+         (fi (test-flash-partial-and-causal))
+         (tot (fx+ fa (fx+ fb (fx+ fc (fx+ fd (fx+ fe (fx+ ff (fx+ fg (fx+ fh fi))))))))))
+    (if (fx= tot 0)
+      (progn (print "M35_ROCM_PURE_ALN_OK") 0)
+      1)))

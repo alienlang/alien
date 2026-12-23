@@ -292,7 +292,7 @@ Interrupt service routines declare `(attrs isr)` immediately after `-> i64`:
 
 - Statically rejects non-ISR-safe `(popcnt x)` (requiring `(popcnt-swar x)`) and rejects `call-leaf` calls to any leaf lacking `(attrs isr)`.
 - On the normal non-trapping path on both x86-64 and AArch64, emits zero red-zone dependency, preserves every clobbered GPR other than the return register (`rax`/`x0`, never touching platform register `x18` on AArch64), and uses strictly integer ALU instructions (zero FP/SIMD state clobber).
-- Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln) (alignment/OOB traps, 4-thread spinlock/xadd contention, GPR preservation, disassembly hygiene, and `alien-ir-verify --strict-unpriv`).
+- Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/alien_s/run_alien_s_s2_atomics_test.aln`](../tests/alien_s/run_alien_s_s2_atomics_test.aln) (alignment/OOB traps, 4-thread spinlock/xadd contention, GPR preservation, disassembly hygiene, and `alien-ir-verify --strict-unpriv`).
 
 ---
 
@@ -335,7 +335,7 @@ For freestanding OS kernels and bare-metal HALs, Typed Alien-S exposes architect
 - **Hypervisor & Secure Monitor Calls (SMCCC `x0..x3` -> `x0..x3`):** `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 a0 a1 a2 a3) ...)` (`hvc #0`) and `a64-smc0` (`smc #0`).
 - **Wait, Cache Maintenance by VA, and Explicit Barriers:** `(a64-wfi)`, `(a64-dc-cvac addr)`, `(a64-dc-civac addr)`, `(a64-dc-ivac addr)`, `(a64-ic-ivau addr)`, `(a64-dsb-sy)`, `(a64-dsb-ish)`, `(a64-dsb-ishst)`, `(a64-isb)`.
 
-Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln).
+Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/alien_s/run_alien_s_s2_mmio_test.aln`](../tests/alien_s/run_alien_s_s2_mmio_test.aln).
 
 ---
 
@@ -394,7 +394,7 @@ Typed Alien-S   ──► Alien-S v2 `routine` ┘
 Typed Alien-S already implements hot portable runtime routines shared across all native builds:
 
 - **Byte & string primitives ([`xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln)):** `rt_w1d_cmp_bytes` (unsigned lexicographic comparator for `map-keys` strings, symbols, and slices), `rt_w1d_eq_bytes_raw` (slice/string equality), and `rt_w1d_find_byte_raw` (`u8-vec-find`).
-- **Numeric scanning ([`xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)):** `rt_w1n_scan_dec_exp` (shared by Eisel-Lemire `rt_el_scan` and `rt_f64_parse_exact`; verified by [`tests/run_alien_s_num_selftest.aln`](../tests/run_alien_s_num_selftest.aln)).
+- **Numeric scanning ([`xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)):** `rt_w1n_scan_dec_exp` (shared by Eisel-Lemire `rt_el_scan` and `rt_f64_parse_exact`; verified by [`tests/alien_s/run_alien_s_num_selftest.aln`](../tests/alien_s/run_alien_s_num_selftest.aln)).
 
 On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves) are preassembled into template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln). After editing a runtime leaf, regenerate shards with `make templates` and check freshness with `make templates-check`; AArch64 builds lower reachable runtime routines directly during compilation.
 
@@ -411,10 +411,10 @@ Verified leaf & fuzz coverage across the repository:
 
 - **Differential fuzzing against C references (x86-64 & AArch64):**
   - [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln): differentially fuzzes all arithmetic, bit, slice, struct, trap-boundary, and BCE forms against [`tests/alien_s_s1_fuzz_ref.c`](../tests/alien_s_s1_fuzz_ref.c).
-  - [`tests/run_alien_s_s2_p1c_fuzz.aln`](../tests/run_alien_s_s2_p1c_fuzz.aln): differentially fuzzes 2,048 generated leaves exercising checked MMIO, fences across `call-leaf` chains, loop versioning/hoisting, read-modify-write, proven-nonzero `tzcnt`, and eager conditions.
-  - [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln) and [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln): verify checked 64-bit atomics, `(attrs isr)` hygiene, MMIO alignment traps, and privileged x86-64/AArch64 ISA intrinsics.
+  - [`tests/alien_s/run_alien_s_s2_p1c_fuzz.aln`](../tests/alien_s/run_alien_s_s2_p1c_fuzz.aln): differentially fuzzes 2,048 generated leaves exercising checked MMIO, fences across `call-leaf` chains, loop versioning/hoisting, read-modify-write, proven-nonzero `tzcnt`, and eager conditions.
+  - [`tests/alien_s/run_alien_s_s2_atomics_test.aln`](../tests/alien_s/run_alien_s_s2_atomics_test.aln) and [`tests/alien_s/run_alien_s_s2_mmio_test.aln`](../tests/alien_s/run_alien_s_s2_mmio_test.aln): verify checked 64-bit atomics, `(attrs isr)` hygiene, MMIO alignment traps, and privileged x86-64/AArch64 ISA intrinsics.
 - **Production `--strict-unpriv` bare-metal leaf suites (both x86-64 & AArch64):**
-  - Layer-0 OS self-test ([`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln)): **31/31** leaves.
+  - Layer-0 OS self-test ([`tests/alien_s/run_alien_s_os_selftest.aln`](../tests/alien_s/run_alien_s_os_selftest.aln)): **31/31** leaves.
   - K1 Ring-0 syscall microkernel ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** leaves.
   - K4 1,000-domain density KVM ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** leaves.
   - SMP + VirtIO-Net guest ([`alien-os-smp-net.md`](designs/os/alien-os-smp-net.md)): **45/45** leaves.

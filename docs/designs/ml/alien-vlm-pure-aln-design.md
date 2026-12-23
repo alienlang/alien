@@ -9,7 +9,7 @@ AlienVLM ships 38 portable PTX 7.0 (`sm_80`) kernels and 3 Hopper PTX 8.5 (`sm_9
 This design separates two layers while keeping `ext/`, `src/`, `tools/`, root `README.md`, `docs/assets/*.svg`, `bench/perf_guard/budgets.json`, and `lib/vlm_ptx_all.aln` strictly frozen:
 
 1. **Layer 1: ABI-Preserving In-Place PTX Upgrades (`lib/vlm_ptx_{ops,sm90}.aln`):**
-   - Preserve exact entry counts (`38` in `vlm-sm80-ptx-str`, `3` in `vlm-sm90-ptx-str`), exact entry names, exact parameter ABIs, and exact launch shared-memory contracts so frozen `ext/ml/vlm/libalien_vlm_cuda.so`, `ext/ml/vlm/test_vlm_sm90_ptx.aln`, `make -C ext/ml/vlm all`, `make -C ext/ml/vlm hopper-test` (on H100), `make verify-vlm`, and `tests/ml/m35_vlm_cuda_pure_aln_test.aln` pass with zero `ext/` edits.
+   - Preserve exact entry counts (`38` in `vlm-sm80-ptx-str`, `3` in `vlm-sm90-ptx-str`), exact entry names, exact parameter ABIs, and exact launch shared-memory contracts so frozen `ext/ml/vlm/libalien_vlm_cuda.so`, `ext/ml/vlm/test_vlm_sm90_ptx.aln`, `make -C ext/ml/vlm all`, `make -C ext/ml/vlm hopper-test` (on H100), `make verify-vlm`, and `tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln` pass with zero `ext/` edits.
    - `k_vlm_sm90_fa3_varlen_bf16_d128` (`lib/vlm_ptx_sm90.aln`) stays at its 2-stage `65,600 B` dynamic shared-memory ABI and legacy `.maxntid 384, 1, 1` + `.minnctapersm 1` directives because frozen `ext/ml/vlm/vlm_vit.aln:37-38` and `ext/ml/vlm/test_vlm_sm90_ptx.aln:108` launch it with `65600` bytes.
    - `k_vlm_bf16_to_fp8_rowwise` (`lib/vlm_ptx_sm90.aln`) keeps its `1e-12f` scale floor (`0f2B8CBCCC`) and fault-latch ABI.
    - `k_vlm_rmsnorm` (`lib/vlm_ptx_ops.aln`): drop-in BF16 production upgrade removing the second activation global-load pass when `ceil(H / 8) <= 2 * %ntid.x` (e.g., `H <= 4096` at 256 threads) by caching `x` in registers during the sum-of-squares reduction (still reading `gamma` once and preserving the two-pass fallback whenever `ceil(H / 8) > 2 * %ntid.x`).
@@ -62,8 +62,8 @@ Design targets are hypotheses tested by Gate A; no performance win is claimed pr
   4. `k_vlm_sm90_decode_swiglu_fp8`
   - Optional empirically-ablated candidate (tracked separately): `k_vlm_sm90_gemm_bf16_aligned`.
 - **Tests (`tests/ml/` + narrow single-line runner registrations):**
-  - `tests/ml/vlm_sm90a_ptxas_test.aln` (wired in `tests/run_pkg_test.aln`).
-  - `tests/ml/vlm_sm90a_cert.aln` (wired in `tests/ml/run_ml_tests.aln` under `vlm_sm90a` and `cuda`).
+  - `tests/ml/llm/vlm_sm90a_ptxas_test.aln` (wired in `tests/run_pkg_test.aln`).
+  - `tests/ml/llm/vlm_sm90a_cert.aln` (wired in `tests/ml/run_ml_tests.aln` under `vlm_sm90a` and `cuda`).
 - **Benchmark harness, rival, scorecards, and docs:**
   - `bench/ml/vlm/bench_vlm_pure_aln.aln`
   - `bench/ml/vlm/bench_vlm_pt_worker.py` (clean readable rival baseline, zero minification, target `<= 550` LOC covering full 3-stage ViT+prefill+decode `torch.compile` + `CUDAGraph` replay verification + KV-mask oracle + full tensor digest; exempt under `bench-rival-baseline-p` in `tools/scripts/check_pre_push.aln:86-93`, strictly a PyTorch model rival with zero orchestration/reporting/bootstrap logic)
@@ -218,7 +218,7 @@ All NEW Hopper entries in `lib/vlm_ptx_sm90_ext.aln` emit `.reqntid` + `.minncta
 
 ## 5. Verification Gates (S, M, N, Z, and A)
 
-### 5.1 Gate S: Suffix-Aware Dual-Toolchain `ptxas` (`tests/ml/vlm_sm90a_ptxas_test.aln`)
+### 5.1 Gate S: Suffix-Aware Dual-Toolchain `ptxas` (`tests/ml/llm/vlm_sm90a_ptxas_test.aln`)
 
 - **Unconditional (CPU-safe, in `tests/run_pkg_test.aln`):** `--caps none` compilation of all 4 bundles (`vlm-sm80-ptx-str` [38 entries], `vlm-sm90-ptx-str` [3 entries], `vlm-bench-sm80` [15 required entries], `vlm-sm90-ext` [4 required entries]), `0` `.local`, `0` `bra.uni`. Directive checks are scoped accurately: retained legacy `vlm-sm90-ptx-str` FA3 checks `.maxntid 384, 1, 1` + `.minnctapersm 1`; all NEW `vlm-sm90-ext` entries check `.reqntid` + `.minnctapersm` with zero `.maxnreg`.
 - **Dual-Toolchain `ptxas` (`CUDA 12.8` & `CUDA 13.0`, `PAG-1`):**
@@ -226,16 +226,16 @@ All NEW Hopper entries in `lib/vlm_ptx_sm90_ext.aln` emit `.reqntid` + `.minncta
   - Hopper bundles (`vlm-sm90-ptx-str`, `vlm-sm90-ext`): assemble on `-arch=sm_90a` under BOTH toolchains (`0 B` stack, `0 B` spill, `0` warnings, `PAG-2` bounds: `144 <= R_actual <= 168` for 384-thread `40/192`, `<= 256` for 128-thread `mincta=2`), AND negative tests verify `ptxas -arch=sm_80` and `ptxas -arch=sm_90` reject `.target sm_90a`.
 - **Developer vs Release Mode:** Prints `[SKIP] <check>: ptxas (<ver>) not found` when absent; standalone `--require-dual-ptxas` fails closed if either toolchain is missing.
 
-### 5.2 Gate M & Gate Z: Executable Release Contract (`tests/ml/vlm_sm90a_cert.aln`)
+### 5.2 Gate M & Gate Z: Executable Release Contract (`tests/ml/llm/vlm_sm90a_cert.aln`)
 
 - **Concrete Standalone Release Commands (zero reliance on unimplemented runner flags):**
   - Developer/CI smoke (CPU-safe): `tests/ml/run_ml_tests.aln --suite vlm_sm90a` (`tk/skip-suite!` + `[SKIP]` on CPU-only hosts).
-  - A100 release certification: `vlm_sm90a_cert --require-gpu --require-arch=sm_80 --timeout-sec=600` plus `make verify-vlm`, `make -C ext/ml/vlm all`, `tests/ml/m35_vlm_cuda_pure_aln_test.aln`, and `make check-pure-aln-gpu`.
+  - A100 release certification: `vlm_sm90a_cert --require-gpu --require-arch=sm_80 --timeout-sec=600` plus `make verify-vlm`, `make -C ext/ml/vlm all`, `tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`, and `make check-pure-aln-gpu`.
   - H100 release certification: `vlm_sm90a_cert --require-gpu --require-arch=sm_90a --timeout-sec=600` plus `make -C ext/ml/vlm hopper-test` (live production Hopper oracle) and `vlm_sm90a_ptxas_test --require-dual-ptxas`.
   - Records exact per-arch case ledger (`APPLICABLE` vs `N/A_ARCH`); negative controls verify wrong-arch, missing-tool, and partial-case runs fail closed.
 - **4-Tool Unmasked `compute-sanitizer` (Tool-Specific Summary Parsing, Both A100 & H100):**
   - `memcheck`, `initcheck`, `synccheck`: require exit code `0` AND parsed `ERROR SUMMARY: 0 errors`.
-  - `racecheck`: require exit code `0` AND parsed **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`** (matching `tests/ml/m13_cr13_seq_peak_test.aln:1109-1120`).
+  - `racecheck`: require exit code `0` AND parsed **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`** (matching `tests/ml/recsys_perf/m13_cr13_seq_peak_test.aln:1109-1120`).
   - Exercises 100% of active kernels (reduced 2-layer full-pipeline passes + standalone kernel adversarial tests).
 - **Mandatory Adversarial Matrix:**
   - Keyed-counter fixture uniqueness assertion, known-answer vectors, logical SHA-256 + physical padded-zero byte check.
@@ -286,7 +286,7 @@ Parity runs on the exact timed binary, weights, inputs, and dispatch paths again
 ## 6. Execution Plan and Rollout Gates
 
 1. **Pre-Implementation Sign-Off:** Unanimous 3-LLM (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) `APPROVE` (`0C/0H/0M`) on this specification (`docs/designs/README.md` already indexed).
-2. **PTX Implementation & Gate S:** Implement `lib/vlm_ptx_{ops,sm90}.aln`, `lib/vlm_ptx_bench_sm80.aln`, `lib/vlm_ptx_sm90_ext.aln`, and `tests/ml/vlm_sm90a_ptxas_test.aln` (wired in `tests/run_pkg_test.aln`). Verify `make -C ext/ml/vlm all`, `make verify-vlm`, `tests/ml/m35_vlm_cuda_pure_aln_test.aln`, and `vlm_sm90a_ptxas_test --require-dual-ptxas` on CUDA 12.8 & 13.0.
-3. **A100 (`sm_80`) Gate M, Gate Z & Gate N:** Implement `tests/ml/vlm_sm90a_cert.aln` (wired in `tests/ml/run_ml_tests.aln`), pass A100 `--require-gpu --require-arch=sm_80` + 4-tool unmasked `compute-sanitizer` (tool-specific zero-error/zero-hazard summaries) + Gate Z + Gate N.
+2. **PTX Implementation & Gate S:** Implement `lib/vlm_ptx_{ops,sm90}.aln`, `lib/vlm_ptx_bench_sm80.aln`, `lib/vlm_ptx_sm90_ext.aln`, and `tests/ml/llm/vlm_sm90a_ptxas_test.aln` (wired in `tests/run_pkg_test.aln`). Verify `make -C ext/ml/vlm all`, `make verify-vlm`, `tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`, and `vlm_sm90a_ptxas_test --require-dual-ptxas` on CUDA 12.8 & 13.0.
+3. **A100 (`sm_80`) Gate M, Gate Z & Gate N:** Implement `tests/ml/llm/vlm_sm90a_cert.aln` (wired in `tests/ml/run_ml_tests.aln`), pass A100 `--require-gpu --require-arch=sm_80` + 4-tool unmasked `compute-sanitizer` (tool-specific zero-error/zero-hazard summaries) + Gate Z + Gate N.
 4. **Dual-Arch Tuning & Gate A Certification:** Implement `bench/ml/vlm/bench_vlm_pure_aln.aln` and `bench/ml/vlm/bench_vlm_pt_worker.py`, empirically ablate GEMV/FA3/GEMM schedules on A100 (`sm_80`) and an exclusive single-GPU H100 (`sm_90a`) host, pass H100 `--require-gpu --require-arch=sm_90a` + `make -C ext/ml/vlm hopper-test` + 4-tool `compute-sanitizer` + Gate Z + Gate N, and certify `bench/ml/vlm/results.json` (`a100_pure_aln_dual_arch_abba`) and `bench/ml/vlm/results_h100.json`.
 5. **Repo Gates & Final 3-LLM Audit:** Update `docs/ml-vlm.md`, pass matched before/after `perf-guard` (Gate 1 + Gate 2), `alien-fmt --check`, `check-test-hygiene.aln`, `check_pre_push.aln`, `STRICT_IP_HITS=0`, and unanimous 3-LLM final adversarial audit (`0C/0H/0M`).

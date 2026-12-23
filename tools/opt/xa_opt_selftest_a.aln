@@ -698,7 +698,7 @@
     (and e1 e2 e3 e4 e5 e6 e7 e8 q3 g1 u1)))
 
 ;; Reader parity: the optimizer reads source with the compiler's own reader, keeps |...| symbols and float literals through
-;; print-back, and agrees with builtin parse-lisp on tests/reader_corpus.aln (after the %f64 leaves are decoded).
+;; print-back, and agrees with builtin parse-lisp on tests/tooling/reader_corpus.aln (after the %f64 leaves are decoded).
 (def xao-rc-snippets ()
   (list "(def f (x) (+ x 1) '|;| (+ x 1000))"
         "(def zz () '|nil)|) (def y () 1)"
@@ -734,11 +734,11 @@
         (xao-rc-check-all (cdr items) (fx+ i 1))
         (cat "snippet " (str i) ": " e)))))
 
-;; Locate tests/reader_corpus.aln relative to the repo root when running reader-parity self-tests.
+;; Locate tests/tooling/reader_corpus.aln relative to the repo root when running reader-parity self-tests.
 (def xao-rc-corpus-path () !fs-ro
   (cond
-    ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
-    ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
+    ((not (null (sys-stat "tests/tooling/reader_corpus.aln"))) "tests/tooling/reader_corpus.aln")
+    ((not (null (sys-stat "../tests/tooling/reader_corpus.aln"))) "../tests/tooling/reader_corpus.aln")
     (t nil)))
 
 ;; Self-test verifying full reader parity with builtin parse-lisp and |...| / f64 print-back preservation.
@@ -755,7 +755,7 @@
          (ok (and (null e1) (null e2))))
     (progn
       (if (null cp)
-        (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        (print "[SKIP] reader-corpus: tests/tooling/reader_corpus.aln not found (run from the repo root)")
         (print (cat (if (null e2) "[PASS] " "[FAIL] ") "reader-corpus " cp (if (null e2) "" (cat ": " e2)))))
       (print (cat (if (null e1) "[PASS] " "[FAIL] ") "reader-snippets" (if (null e1) "" (cat ": " e1))))
       (and ok r1 r2))))

@@ -1,0 +1,554 @@
+;;; tests/stdlib/media/jpeg_checked_test.aln -- ITU-T T.81 / JFIF 1.02 anti-CVE JPEG validator
+;;; & 1x1 baseline grayscale encoder test suite:
+;;;   - all 14 error codes (-1 .. -14) and exact boundary accepts,
+;;;   - 0xAA-filled encoder buffer untouched on -14,
+;;;   - bit-exact lib/jpeg.aln decode interop on ALL 256 grayscale values (0..255),
+;;;   - multi-scan progressive SOF2, DRI + RST0..RST7 wrap-around, 0xFF 0x00 stuffing,
+;;;     JFIF APP0 + Exif APP1 + COM metadata budget, 4:2:0 YCbCr, CMYK, 12-bit, MJPEG,
+;;;   - zero-alloc steady-state GC delta probe & throughput probe.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import image :as img)
+(import jpeg :as jpeg)
+(import jpeg_enc :as jenc)
+(import jpeg_checked :as jc)
+
+(def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+(def- u8-copy-loop ((dst !u8-vec) (src u8-vec) (sp i64) (dp i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (u8-copy-loop (u8-vec-set dst dp (u8-vec-ref src sp)) src (fx+ sp 1) (fx+ dp 1) (fx- n 1))))
+
+(def- u8-cat ((a u8-vec) (b u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((o1 !u8-vec) (u8-copy-loop out a 0 0 na)))
+    (u8-copy-loop o1 b 0 na nb)))
+
+(def- u8-slice ((a u8-vec) (lo i64) (hi i64)) -> u8-vec
+  (u8-copy-loop (u8-vec-make (fx- hi lo) 0) a lo 0 (fx- hi lo)))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- enc-gray ((g i64)) -> u8-vec
+  (jc/jpeg-encode-1x1-gray-into g (u8-vec-make 146 170) 0))
+
+(def- val ((buf u8-vec) (flags i64)) -> i64
+  (jc/jpeg-validate buf 0 (u8-vec-len buf) flags 4096 16777216 67108864 16 65536))
+
+;; Build a valid DQT segment (Pq=0, Tq=tq, all 64 entries = v).
+(def- mk-dqt ((tq i64) (v i64)) -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 69 v))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 219) 2 0) 3 67)))
+    (u8-vec-set b1 4 tq)))
+
+;; Build a valid 16-bit DQT segment (Pq=1, Tq=tq, all 64 entries = v).
+(def- mk-dqt16 ((tq i64) (v i64)) -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 133 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 219) 2 0) 3 131))
+         ((b2 !u8-vec) (u8-vec-set b1 4 (fx+ 16 tq))))
+    (u8-fill-be16 b2 5 64 v)))
+
+(def- u8-fill-be16 ((b !u8-vec) (p i64) (cnt i64) (v i64)) -> !u8-vec
+  (if (fx<= cnt 0)
+    b
+    (u8-fill-be16 (u8-vec-set (u8-vec-set b p (fx/ v 256)) (fx+ p 1) (fxmod v 256))
+                  (fx+ p 2) (fx- cnt 1) v)))
+
+;; Build a minimal valid DHT segment (Tc=tc, Th=th, L_1=1, symbol=0).
+(def- mk-dht ((tc i64) (th i64)) -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 22 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 196) 2 0) 3 20))
+         ((b2 !u8-vec) (u8-vec-set b1 4 (fx+ (fx* tc 16) th))))
+    (u8-vec-set b2 5 1)))
+
+(def- mk-sof1 ((marker i64) (prec i64) (w i64) (h i64) (hv i64) (tq i64)) -> u8-vec
+  (u8-of (list 255 marker 0 11 prec (fx/ h 256) (fxmod h 256)
+               (fx/ w 256) (fxmod w 256) 1 1 hv tq)))
+
+(def- mk-sos1 ((cs i64) (tdta i64) (ss i64) (se i64) (ahal i64)) -> u8-vec
+  (u8-of (list 255 218 0 8 1 cs tdta ss se ahal)))
+
+(def- mk-dri ((iv i64)) -> u8-vec
+  (u8-of (list 255 221 0 4 (fx/ iv 256) (fxmod iv 256))))
+
+;; Build an APPn segment (marker 224..239 or 254) with `plen` payload bytes of `0x41`.
+(def- mk-app ((marker i64) (plen i64)) -> u8-vec
+  (let* ((sl (fx+ plen 2))
+         ((b !u8-vec) (u8-vec-make (fx+ sl 2) 65))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b 0 255) 1 marker)))
+    (u8-vec-set (u8-vec-set b1 2 (fx/ sl 256)) 3 (fxmod sl 256))))
+
+;; 1. Verify all 256 grayscale values (0..255) encode, validate, and decode bit-exact via lib/jpeg.aln!
+(def- interop-gray-loop ((g i64)) -> bool
+  (if (fx> g 255)
+    t
+    (let* ((raw (enc-gray g))
+           ((m !i64-vec) (jc/jpeg-validate-into raw 0 146 0 4096 16777216 67108864 16 65536
+                                                (jc/jpeg-meta-new)))
+           (rc (jc/jpeg-meta-rc m))
+           (ok-meta (and (fx= rc 0) (fx= (i64-vec-ref m 1) 1) (fx= (i64-vec-ref m 2) 1)
+                         (fx= (i64-vec-ref m 3) 1) (fx= (i64-vec-ref m 4) 192)
+                         (fx= (i64-vec-ref m 5) 1) (fx= (i64-vec-ref m 6) 1)
+                         (fx= (i64-vec-ref m 7) 1) (fx= (i64-vec-ref m 8) 1)
+                         (fx= (i64-vec-ref m 9) 0) (fx= (i64-vec-ref m 10) 0)
+                         (fx= (i64-vec-ref m 11) 146)))
+           (dec (jpeg/jpeg-decode (bytes-from-tvec raw 0 146)))
+           (ok-dec (match dec
+                     ((res/Ok jd)
+                      (let ((im (jpeg/jpegdecoded-image jd)))
+                        (and (fx= (img/image-width im) 1)
+                             (fx= (img/image-height im) 1)
+                             (fx= (img/image-sample-at im 0 0 0) g))))
+                     ((res/Err _) nil))))
+      (if (and ok-meta ok-dec) (interop-gray-loop (fx+ g 1)) nil))))
+
+(def- mk-pattern-u8 ((w i64) (h i64) (ch i64)) -> u8-vec
+  (let* ((n (fx* (fx* w h) ch))
+         ((out !u8-vec) (u8-vec-make n 0)))
+    (mk-pattern-loop out 0 n)))
+
+(def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-pattern-loop (u8-vec-set out i (fxmod (fx+ (fx* i 37) 17) 256)) (fx+ i 1) n)))
+
+(def- str-to-u8-loop ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop s (u8-vec-set out i (byte s i)) (fx+ i 1) n)))
+
+(def- str-to-u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str-to-u8-loop s (u8-vec-make n 0) 0 n)))
+
+;; Bidirectional interop: lib/jpeg_enc.aln -> lib/jpeg_checked.aln on 8x8 gray, 16x16 RGB, 17x13 RGB.
+(def- check-jenc-interop ((w i64) (h i64) (ch i64) (q i64)) -> bool
+  (let ((raw (mk-pattern-u8 w h ch)))
+    (match (jenc/jpeg-encode-u8 raw w h ch q)
+      ((res/Err _) nil)
+      ((res/Ok encoded)
+       (let* ((u (str-to-u8 encoded))
+              (n (u8-vec-len u))
+              ((m !i64-vec) (jc/jpeg-validate-into u 0 n 0 4096 16777216 67108864 16 65536
+                                                   (jc/jpeg-meta-new))))
+         (and (fx= (jc/jpeg-meta-rc m) 0)
+              (fx= (i64-vec-ref m 1) w)
+              (fx= (i64-vec-ref m 2) h)
+              (fx= (i64-vec-ref m 3) ch)
+              (fx= (i64-vec-ref m 4) 192)
+              (fx= (i64-vec-ref m 11) n)))))))
+
+(def- test-encoder-and-interop () -> bool
+  (let* ((aa145 (u8-vec-make 145 170))
+         (aa146 (u8-vec-make 146 170))
+         (aa4 (u8-vec-make 4 170))
+         (r-small (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 145 170) 0))
+         (r-neg (jc/jpeg-encode-1x1-gray-into -1 (u8-vec-make 146 170) 0))
+         (r-hi (jc/jpeg-encode-1x1-gray-into 256 (u8-vec-make 146 170) 0))
+         (r-wp (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 146 170) 1))
+         (r-off (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 154 170) 4)))
+    (and
+      (fx= (jc/jpeg-encode-1x1-gray-size) 146)
+      (fx= (jc/jpeg-encode-1x1-gray-check 0 146 0) 146)
+      (fx= (jc/jpeg-encode-1x1-gray-check 255 146 0) 146)
+      (fx= (jc/jpeg-encode-1x1-gray-check -1 146 0) -14)
+      (fx= (jc/jpeg-encode-1x1-gray-check 256 146 0) -14)
+      (fx= (jc/jpeg-encode-1x1-gray-check 128 145 0) -14)
+      (fx= (jc/jpeg-encode-1x1-gray-check 128 146 1) -14)
+      (fx= (jc/jpeg-encode-1x1-gray-check 128 146 -1) -14)
+      (u8-eq? r-small aa145)
+      (u8-eq? r-neg aa146)
+      (u8-eq? r-hi aa146)
+      (u8-eq? r-wp aa146)
+      (u8-eq? (u8-slice r-off 0 4) aa4)
+      (u8-eq? (u8-slice r-off 150 154) aa4)
+      (fx= (jc/jpeg-validate r-off 4 150 0 4096 16777216 67108864 16 65536) 0)
+      (interop-gray-loop 0)
+      (check-jenc-interop 8 8 1 85)
+      (check-jenc-interop 16 16 3 85)
+      (check-jenc-interop 17 13 3 75))))
+
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+(def- check-undersized-meta-loop ((ok u8-vec) (k i64)) -> bool
+  (if (fx>= k 12)
+    t
+    (let (((m !i64-vec) (jc/jpeg-validate-into ok 0 146 0 4096 1000 1000 16 100 (i64-vec-make k 170))))
+      (if (and (fx= (i64-vec-len m) k)
+               (fx= (jc/jpeg-meta-rc m) -1)
+               (i64-all-eq? m 0 k -1))
+        (check-undersized-meta-loop ok (fx+ k 1))
+        nil))))
+
+;; 2. Test error codes -1 .. -6 (bounds/flags/framing/dims/SOF comps/SOF modes).
+(def- test-errors-1-to-6 () -> bool
+  (let* ((ok (enc-gray 42))
+         (soi (u8-of (list 255 216)))
+         (eoi (u8-of (list 255 217)))
+         (dqt (mk-dqt 0 8))
+         (dht-dc (mk-dht 0 0))
+         (dht-ac (mk-dht 1 0))
+         (sos (mk-sos1 1 0 0 63 0))
+         (scan (u8-of (list 128 127)))
+         ;; Exact 16 0xFF fill bytes before DQT (accept) vs 17 fill bytes (-3)
+         (fill16 (u8-cat soi (u8-cat (u8-vec-make 16 255) (u8-slice ok 2 146))))
+         (fill17 (u8-cat soi (u8-cat (u8-vec-make 17 255) (u8-slice ok 2 146))))
+         ;; Trailing polyglot byte after EOI
+         (trail (u8-cat ok (u8-of (list 99))))
+         ;; Stray non-marker garbage before DQT
+         (stray (u8-cat soi (u8-cat (u8-of (list 65)) (u8-slice ok 2 146))))
+         ;; 0xFF 0x00 between segments
+         (ff00 (u8-cat soi (u8-cat (u8-of (list 255 0)) (u8-slice ok 2 146))))
+         ;; Dimensions: 0x1, 1x0, 5000x1 (> max-dim 4096), 2000x2000 (4M > max-pixels 1M)
+         (sof-w0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 0 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-h0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 0 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-big (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 5000 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-2k (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 2000 2000 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         ;; SOF component errors: prec=12 on SOF0 (always -5), prec=12 on SOF2 (+flags 33 ok), prec=16, HV=0, HV=0x51, MCU=11>10, dup CID, Tq=4
+         (sof-p12-bad (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 12 1 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-p12-ok (u8-cat soi (u8-cat (mk-dqt16 0 8) (u8-cat (mk-sof1 194 12 1 1 17 0) (u8-cat dht-dc (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan eoi)))))))
+         (sof-p16 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 16 1 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-hv0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 1 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-hv5 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 81 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sof-tq4 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 17 4) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+         (sos3 (u8-of (list 255 218 0 12 3 1 0 2 0 3 0 0 63 0)))
+         (sos4 (u8-of (list 255 218 0 14 4 1 0 2 0 3 0 4 0 0 63 0)))
+         ;; 3 comps with MCU = 3*3 + 1*1 + 1*1 = 11 (> 10 -> -5) vs 4*2 + 1*1 + 1*1 = 10 (accept!)
+         (sof-mcu11 (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 51 0 2 17 0 3 17 0))
+                       (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+         (sof-mcu10 (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 66 0 2 17 0 3 17 0))
+                       (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+         (sof-dup-cid (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 17 0 1 17 0 3 17 0))
+                         (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+         (sof-cmyk (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 20 8 0 8 0 8 4 1 17 0 2 17 0 3 17 0 4 17 0))
+                      (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos4 (u8-cat scan eoi))))))))
+         ;; SOF mode errors (-6): duplicate SOF0, SOF2 without flag, SOF9 arithmetic, SOF3 lossless, DAC
+         (dup-sof (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 17 0) (u8-cat (mk-sof1 192 8 1 1 17 0) eoi)))))
+         (sof9 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 201 8 1 1 17 0) eoi))))
+         (sof3 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 195 8 1 1 17 0) eoi))))
+         (dac (u8-cat soi (u8-cat (u8-of (list 255 204 0 4 0 0)) eoi))))
+    (and
+      ;; -1 bad bounds/flags/caps/undersized meta
+      (not (jc/jpeg-flags-valid? -1)) (not (jc/jpeg-flags-valid? 64))
+      (jc/jpeg-flags-valid? 0) (jc/jpeg-flags-valid? 63)
+      (fx= (val ok -1) -1) (fx= (val ok 64) -1)
+      (fx= (jc/jpeg-validate ok -1 146 0 4096 1000 1000 16 100) -1)
+      (fx= (jc/jpeg-validate ok 10 5 0 4096 1000 1000 16 100) -1)
+      (fx= (jc/jpeg-validate ok 0 147 0 4096 1000 1000 16 100) -1)
+      (fx= (jc/jpeg-validate ok 0 146 0 0 1000 1000 16 100) -1)
+      (fx= (jc/jpeg-validate ok 0 146 0 4096 0 1000 16 100) -1)
+      (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 0 16 100) -1)
+      (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 0 100) -1)
+      (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 16 -1) -1)
+      (check-undersized-meta-loop ok 0)
+      ;; -2 missing SOI / truncated / EOF before EOI
+      (fx= (val (u8-of nil) 0) -2)
+      (fx= (val (u8-of (list 255)) 0) -2)
+      (fx= (val soi 0) -2)
+      (fx= (val (u8-of (list 0 0 255 217)) 0) -2)
+      (fx= (val (u8-slice ok 0 132) 0) -2)
+      (fx= (val (u8-slice ok 0 144) 0) -10)
+      (fx= (val (u8-slice ok 0 50) 0) -2)
+      ;; -3 stray garbage, 0xFF 0x00, >16 fill bytes, trailing bytes
+      (fx= (val stray 0) -3) (fx= (val ff00 0) -3)
+      (fx= (val fill16 0) 0) (fx= (val fill17 0) -3)
+      (fx= (val trail 0) -3) (fx= (val trail 2) 0)
+      ;; -4 dims / pixels / decoded bytes caps
+      (fx= (val sof-w0 0) -4) (fx= (val sof-h0 0) -4) (fx= (val sof-big 0) -4)
+      (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 1000000 67108864 16 65536) -4)
+      (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 16777216 3999999 16 65536) -4)
+      (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 4000000 4000000 16 65536) 0)
+      ;; -5 SOF precision / comps / HV / MCU / dup CID / Tq
+      (fx= (val sof-p12-bad 0) -5) (fx= (val sof-p12-bad 32) -5) (fx= (val sof-p12-ok 33) 0)
+      (fx= (val sof-p16 32) -5)
+      (fx= (val sof-hv0 0) -5) (fx= (val sof-hv5 0) -5) (fx= (val sof-tq4 0) -5)
+      (fx= (val sof-mcu11 0) -5) (fx= (val sof-mcu10 0) 0)
+      (fx= (val sof-dup-cid 0) -5)
+      (fx= (val sof-cmyk 0) -5) (fx= (val sof-cmyk 4) 0)
+      ;; -6 duplicate/unsupported SOF modes
+      (fx= (val dup-sof 0) -6) (fx= (val sof9 0) -6) (fx= (val sof3 0) -6) (fx= (val dac 0) -6))))
+
+;; 3. Test error codes -7 .. -13, progressive SOF2, DRI/RST, JFIF/Exif/COM, meta reuse/clear.
+(def- test-errors-7-to-13-and-fixtures () -> bool
+  (let* ((soi (u8-of (list 255 216)))
+         (eoi (u8-of (list 255 217)))
+         (dqt (mk-dqt 0 8))
+         (dht-dc (mk-dht 0 0))
+         (dht-ac (mk-dht 1 0))
+         (sof0 (mk-sof1 192 8 8 8 17 0))
+         (sof2 (mk-sof1 194 8 8 8 17 0))
+         (sos0 (mk-sos1 1 0 0 63 0))
+         (scan (u8-of (list 1 2 255 0 3 4)))
+         ;; -7 DQT zero entry (divide-by-zero CVE!), Pq=1 without flag, missing DQT at SOS
+         (dqt-zero (u8-vec-set dqt 68 0))
+         (j-dqt-zero (u8-cat soi (u8-cat dqt-zero (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-dqt16 (u8-cat soi (u8-cat (mk-dqt16 0 8) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-no-dqt (u8-cat soi (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))
+         ;; -8 DHT strict Kraft < 65536 (L_1 = 2 -> 65536 rejected -8; L_1..L_16 = 1 -> 65535 accepted!)
+         (dht-kraft-bad (u8-cat (u8-of (list 255 196 0 21 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) (u8-of (list 0 1))))
+         (dht-kraft-ok (u8-cat (u8-of (list 255 196 0 35 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+                               (u8-of (list 0 1 2 3 4 5 6 7 8 9 10 11 0 1 2 3))))
+         (j-kraft-bad (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-kraft-bad (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-kraft-ok (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-kraft-ok (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         ;; -8 DHT sum > 256 (L_9=129, L_10=128 -> sum=257)
+         (dht-sum257 (u8-cat (u8-of (list 255 196 1 20 0 0 0 0 0 0 0 0 0 129 128 0 0 0 0 0 0)) (u8-vec-make 257 0)))
+         (j-sum257 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-sum257 eoi)))))
+         ;; -9 SOS before SOF, missing DHT (MJPEG flag=8), bad spectral Ss/Se on SOF0, bad Cs
+         (j-sos-early (u8-cat soi (u8-cat sos0 eoi)))
+         (j-mjpeg (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat sos0 (u8-cat scan eoi))))))
+         (j-bad-spec (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat (mk-sos1 1 0 0 10 0) (u8-cat scan eoi))))))))
+         (j-bad-cs (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat (mk-sos1 9 0 0 63 0) (u8-cat scan eoi))))))))
+         ;; -10 scan errors: unstuffed 0xFF 0x01, RST0 without DRI, out-of-seq RST1, valid DRI + RST0..RST7..RST0
+         (j-bad-scan (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat (u8-of (list 1 255 1 2)) eoi))))))))
+         (j-rst-nodri (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 2)) eoi))))))))
+         (j-rst-badseq (u8-cat soi (u8-cat dqt (u8-cat (mk-dri 1) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat (u8-of (list 1 255 209 2)) eoi)))))))))
+         (rst-wrap (u8-of (list 1 255 208 2 255 209 3 255 210 4 255 211 5 255 212 6 255 213 7 255 214 8 255 215 9 255 208 10)))
+         (j-rst-ok (u8-cat soi (u8-cat dqt (u8-cat (mk-dri 4) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat rst-wrap eoi)))))))))
+         ;; Progressive SOF2 with 3 scans (DC + AC + refine) -> tests FLAG-ALLOW-PROGRESSIVE=1 & max-scans (-11)
+         (s-dc (u8-cat (mk-sos1 1 0 0 0 1) (u8-of (list 1 2))))
+         (s-ac (u8-cat (mk-sos1 1 0 1 63 1) (u8-of (list 3 4))))
+         (s-ref (u8-cat (mk-sos1 1 0 0 0 16) (u8-of (list 5 6))))
+         (j-prog (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dht-ac (u8-cat s-dc (u8-cat s-ac (u8-cat s-ref eoi)))))))))
+         ;; -11 EOI with 0 scans, bad DRI length != 4
+         (j-no-scan (u8-cat soi (u8-cat dqt (u8-cat sof0 eoi))))
+         (j-bad-dri (u8-cat soi (u8-cat (u8-of (list 255 221 0 3 0)) eoi)))
+         ;; -12 APP0 (JFIF 14B) + APP1 (Exif 20B) + COM (6B) = 40B metadata
+         (j-meta40 (u8-cat soi (u8-cat (mk-app 224 14) (u8-cat (mk-app 225 20) (u8-cat (mk-app 254 6)
+                     (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))))))
+         ;; -13 nested SOI mid-stream, out-of-scan RST0, TEM (0x01)
+         (j-nested-soi (u8-cat soi (u8-cat soi eoi)))
+         (j-out-rst (u8-cat soi (u8-cat (u8-of (list 255 208)) eoi)))
+         (j-tem (u8-cat soi (u8-cat (u8-of (list 255 1)) eoi)))
+         ;; Meta reuse & stale-slot clearing on error
+         ((m0 !i64-vec) (jc/jpeg-validate-into j-meta40 0 (u8-vec-len j-meta40) 0 4096 16777216 67108864 16 40 (jc/jpeg-meta-new)))
+         (ok-m0 (and (fx= (jc/jpeg-meta-rc m0) 0) (fx= (i64-vec-ref m0 10) 40) (fx= (i64-vec-ref m0 1) 8)))
+         ((m1 !i64-vec) (jc/jpeg-validate-into j-dqt-zero 0 (u8-vec-len j-dqt-zero) 0 4096 16777216 67108864 16 40 m0))
+         (ok-m1 (and (fx= (jc/jpeg-meta-rc m1) -7) (fx= (i64-vec-ref m1 1) -1) (fx= (i64-vec-ref m1 10) -1) (fx= (i64-vec-ref m1 11) -1))))
+    (and
+      ;; -7 DQT
+      (fx= (val j-dqt-zero 0) -7) (fx= (val j-dqt16 0) -7) (fx= (val j-no-dqt 0) -7)
+      ;; -8 DHT
+      (fx= (val j-kraft-bad 0) -8) (fx= (val j-kraft-ok 0) 0) (fx= (val j-sum257 0) -8)
+      ;; -9 SOS
+      (fx= (val j-sos-early 0) -9) (fx= (val j-mjpeg 0) -9) (fx= (val j-mjpeg 8) 0)
+      (fx= (val j-bad-spec 0) -9) (fx= (val j-bad-cs 0) -9)
+      ;; -10 scan / DRI / RST
+      (fx= (val j-bad-scan 0) -10)
+      (fx= (val j-rst-nodri 0) -10) (fx= (val j-rst-nodri 16) 0)
+      (fx= (val j-rst-badseq 0) -10) (fx= (val j-rst-ok 0) 0)
+      ;; Progressive SOF2 & -11 scan policy
+      (fx= (val j-prog 0) -6) (fx= (val j-prog 1) 0)
+      (fx= (jc/jpeg-validate j-prog 0 (u8-vec-len j-prog) 1 4096 16777216 67108864 2 65536) -11)
+      (fx= (val j-no-scan 0) -11) (fx= (val j-bad-dri 0) -11)
+      ;; -12 APP/COM metadata budget
+      (fx= (jc/jpeg-validate j-meta40 0 (u8-vec-len j-meta40) 0 4096 16777216 67108864 16 39) -12)
+      (fx= (jc/jpeg-validate j-meta40 0 (u8-vec-len j-meta40) 0 4096 16777216 67108864 16 40) 0)
+      ;; -13 illegal/reserved markers
+      (fx= (val j-nested-soi 0) -13) (fx= (val j-out-rst 0) -13) (fx= (val j-tem 0) -13)
+      ;; Meta reuse & stale-slot clear + checked wrapper
+      ok-m0 ok-m1
+      (jc/jpeg-valid? j-rst-ok 0 (u8-vec-len j-rst-ok) 0 4096 16777216 67108864 16 65536)
+      (res/ok-p (jc/jpeg-validate-checked j-rst-ok 0 (u8-vec-len j-rst-ok) 0 4096 16777216 67108864 16 65536))
+      (res/err-p (jc/jpeg-validate-checked j-dqt-zero 0 (u8-vec-len j-dqt-zero) 0 4096 16777216 67108864 16 65536)))))
+
+;; 4. Round-2 ITU-T T.81 hardening regression tests (all Sol/Opus/Gemini findings).
+(def- mk-dht-sym ((tc i64) (th i64) (sym i64)) -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 22 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 196) 2 0) 3 20))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 4 (fx+ (fx* tc 16) th)) 5 1)))
+    (u8-vec-set b2 21 sym)))
+
+(def- test-t81-round2-hardening () -> bool
+  (let* ((soi (u8-of (list 255 216)))
+         (eoi (u8-of (list 255 217)))
+         (dqt (mk-dqt 0 8))
+         (dqt16 (mk-dqt16 0 8))
+         (dht-dc (mk-dht 0 0))
+         (dht-ac (mk-dht 1 0))
+         (sof0 (mk-sof1 192 8 1 1 17 0))
+         (sof2 (mk-sof1 194 8 1 1 17 0))
+         (sof2-12 (mk-sof1 194 12 1 1 17 0))
+         (sof0-rgb (u8-of (list 255 192 0 17 8 0 1 0 1 3 1 17 0 2 17 0 3 17 0)))
+         (sos0 (mk-sos1 1 0 0 63 0))
+         (scan (u8-of (list 1 2)))
+         ;; 1. 12-bit decoded-bytes cap (2 bytes/sample) & 16-bit DQT in 8-bit frame (both orders)
+         (j12 (u8-cat soi (u8-cat dqt16 (u8-cat sof2-12 (u8-cat dht-dc (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan eoi)))))))
+         (j-pq1-before (u8-cat soi (u8-cat dqt16 (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-pq1-after (u8-cat soi (u8-cat sof0 (u8-cat dqt16 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         ;; 2. Zero-symbol DHT, DC/AC symbol range (8-bit vs 12-bit), baseline Th/Td/Ta in 0..1, MJPEG default 0..1
+         (dht-zero (u8-of (list 255 196 0 19 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (j-dht-zero (u8-cat soi (u8-cat dht-zero eoi)))
+         (j-dc12-8b (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat (mk-dht-sym 0 0 12) (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-dc12-pre (u8-cat soi (u8-cat (mk-dht-sym 0 0 12) (u8-cat dqt (u8-cat sof0 (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-dc15-12b (u8-cat soi (u8-cat dqt16 (u8-cat sof2-12 (u8-cat (mk-dht-sym 0 0 15) (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan eoi)))))))
+         (j-dc16-12b (u8-cat soi (u8-cat dqt16 (u8-cat sof2-12 (u8-cat (mk-dht-sym 0 0 16) eoi)))))
+         (j-ac-10 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat (mk-dht-sym 1 0 16) eoi))))))
+         (j-ac-zrl (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat (mk-dht-sym 1 0 240) (u8-cat sos0 (u8-cat scan eoi))))))))
+         (j-ac-0b-8b (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat (mk-dht-sym 1 0 11) eoi))))))
+         (j-ac-0e-12b (u8-cat soi (u8-cat dqt16 (u8-cat sof2-12 (u8-cat dht-dc (u8-cat (mk-dht-sym 1 0 14)
+                        (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan (u8-cat (mk-sos1 1 0 1 63 0) (u8-cat scan eoi))))))))))
+         (j-ac-0f-12b (u8-cat soi (u8-cat dqt16 (u8-cat sof2-12 (u8-cat (mk-dht-sym 1 0 15) eoi)))))
+         (j-sof0-th2 (u8-cat soi (u8-cat sof0 (u8-cat (mk-dht 0 2) eoi))))
+         (j-sof0-td2 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat (mk-sos1 1 32 0 63 0) (u8-cat scan eoi))))))
+         (j-sof2-mjpeg-td2 (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat (mk-sos1 1 32 0 0 0) (u8-cat scan eoi))))))
+         ;; 3. Interleaved order, empty ECS, progressive scan order, baseline missing component at EOI
+         (j-ooo (u8-cat soi (u8-cat dqt (u8-cat sof0-rgb (u8-cat (u8-of (list 255 218 0 12 3 2 0 1 0 3 0 0 63 0)) (u8-cat scan eoi))))))
+         (j-miss (u8-cat soi (u8-cat dqt (u8-cat sof0-rgb (u8-cat sos0 (u8-cat scan eoi))))))
+         (j-empty (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat sos0 eoi)))))
+         (j-empty-ff (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat sos0 (u8-cat (u8-of (list 255 255)) eoi))))))
+         (j-ac-first (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat (mk-sos1 1 0 1 63 0) (u8-cat scan eoi))))))
+         (j-dcref-first (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat (mk-sos1 1 0 0 0 16) (u8-cat scan eoi))))))
+         (j-acref-first (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan
+                          (u8-cat (mk-sos1 1 0 1 63 16) (u8-cat scan eoi)))))))))
+    (and
+      (fx= (jc/jpeg-validate j12 0 (u8-vec-len j12) 33 4096 16777216 1 16 65536) -4)
+      (fx= (jc/jpeg-validate j12 0 (u8-vec-len j12) 33 4096 16777216 2 16 65536) 0)
+      (fx= (val j-pq1-before 32) -7)
+      (fx= (val j-pq1-after 32) -7)
+      (fx= (val j-dht-zero 0) -8)
+      (fx= (val j-dc12-8b 0) -8)
+      (fx= (val j-dc12-pre 32) -8)
+      (fx= (val j-dc15-12b 33) 0)
+      (fx= (val j-dc16-12b 33) -8)
+      (fx= (val j-ac-10 0) -8)
+      (fx= (val j-ac-zrl 0) 0)
+      (fx= (val j-ac-0b-8b 0) -8)
+      (fx= (val j-ac-0e-12b 33) 0)
+      (fx= (val j-ac-0f-12b 33) -8)
+      (fx= (val j-sof0-th2 0) -8)
+      (fx= (val j-sof0-td2 8) -9)
+      (fx= (val j-sof2-mjpeg-td2 9) -9)
+      (fx= (val j-ooo 8) -9)
+      (fx= (val j-miss 8) -9)
+      (fx= (val j-empty 8) -10)
+      (fx= (val j-empty-ff 8) -10)
+      (fx= (val j-ac-first 9) -9)
+      (fx= (val j-dcref-first 9) -9)
+      (fx= (val j-acref-first 9) -9))))
+
+;; 5. Round-3 ITU-T T.81 hardening tests (progressive EOBRUN, pre-SOF0 Th=2/3, scan history & DC bitplanes).
+(def- test-t81-round3-hardening () -> bool
+  (let* ((soi (u8-of (list 255 216)))
+         (eoi (u8-of (list 255 217)))
+         (dqt (mk-dqt 0 8))
+         (dht-dc (mk-dht 0 0))
+         (dht-ac (mk-dht 1 0))
+         (dht-eob10 (mk-dht-sym 1 0 16))
+         (dht-eob20 (mk-dht-sym 1 0 32))
+         (dht-eobe0 (mk-dht-sym 1 0 224))
+         (sof0 (mk-sof1 192 8 1 1 17 0))
+         (sof2 (mk-sof1 194 8 1 1 17 0))
+         (sos0 (mk-sos1 1 0 0 63 0))
+         (scan (u8-of (list 1 2)))
+         (dc-init0 (u8-cat (mk-sos1 1 0 0 0 0) scan))
+         (dc-init1 (u8-cat (mk-sos1 1 0 0 0 1) scan))
+         (dc-init2 (u8-cat (mk-sos1 1 0 0 0 2) scan))
+         (dc-ref21 (u8-cat (mk-sos1 1 0 0 0 33) scan))
+         (dc-ref10 (u8-cat (mk-sos1 1 0 0 0 16) scan))
+         (dc-ref10-td2 (u8-cat (mk-sos1 1 32 0 0 16) scan))
+         (ac-init0 (u8-cat (mk-sos1 1 0 1 63 0) scan))
+         ;; 1. Progressive EOBRUN 0x10..0xE0 accepted on SOF2 (both orders), rejected on SOF0 (both orders)
+         (j-eob-after-sof2 (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dht-eob10 (u8-cat dc-init0 (u8-cat ac-init0 eoi))))))))
+         (j-eob-before-sof2 (u8-cat soi (u8-cat dqt (u8-cat dht-eob20 (u8-cat dht-eobe0 (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init0 (u8-cat ac-init0 eoi)))))))))
+         (j-eob-before-sof0 (u8-cat soi (u8-cat dqt (u8-cat dht-eob10 (u8-cat sof0 (u8-cat dht-dc (u8-cat sos0 (u8-cat scan eoi))))))))
+         ;; 2. Baseline SOF0 rejects DHT Th=2 and Th=3 both before AND after SOF0; SOF2 accepts Th=2/3
+         (j-pre-sof0-dc-th2 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 0 2) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))))
+         (j-pre-sof0-ac-th3 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 1 3) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))))
+         (j-post-sof0-ac-th3 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat (mk-dht 1 3) eoi)))))
+         (j-pre-sof2-th23 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 0 2) (u8-cat (mk-dht 1 3) (u8-cat sof2 (u8-cat (mk-sos1 1 32 0 0 0) (u8-cat scan (u8-cat (mk-sos1 1 3 1 63 0) (u8-cat scan eoi))))))))))
+         ;; 3. Duplicate baseline SOF0 component scan rejected with -9
+         (j-dup-sof0 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan (u8-cat sos0 (u8-cat scan eoi))))))))))
+         ;; 4. Raw DC refinement (Ss=0, Ah>0) does not require DC Huffman table
+         (j-raw-dcref (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-ref10-td2 eoi)))))))
+         ;; 5. Progressive DC bitplane tracking (Ah == prev_Al, Al == Ah - 1, no duplicate initial DC)
+         (j-dc-bp-ok (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init2 (u8-cat dc-ref21 (u8-cat dc-ref10 eoi))))))))
+         (j-dc-bp-skip (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init2 (u8-cat dc-ref10 eoi)))))))
+         (j-dc-bp-rep (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-ref10 (u8-cat dc-ref10 eoi))))))))
+         (j-dc-dup-init (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-init0 eoi)))))))
+         ;; 6. Empty ECS between consecutive RSTm markers and after final RSTm marker -> -10
+         (dri1 (mk-dri 1))
+         (j-rst-empty-between (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 209 2)) eoi)))))))))
+         (j-rst-empty-between-ff (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                   (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 255 209 2)) eoi)))))))))
+         (j-rst-empty-final (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                              (u8-cat sos0 (u8-cat (u8-of (list 1 255 208)) eoi)))))))))
+         (j-rst-empty-final-ff (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                 (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 255)) eoi)))))))))
+         (j-rst-nonempty-ok (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                              (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 2 255 209 3)) eoi))))))))))
+    (and
+      (fx= (val j-eob-after-sof2 1) 0)
+      (fx= (val j-eob-before-sof2 1) 0)
+      (fx= (val j-eob-before-sof0 0) -8)
+      (fx= (val j-pre-sof0-dc-th2 0) -8)
+      (fx= (val j-pre-sof0-ac-th3 0) -8)
+      (fx= (val j-post-sof0-ac-th3 0) -8)
+      (fx= (val j-pre-sof2-th23 1) 0)
+      (fx= (val j-dup-sof0 0) -9)
+      (fx= (val j-raw-dcref 1) 0)
+      (fx= (val j-dc-bp-ok 1) 0)
+      (fx= (val j-dc-bp-skip 1) -9)
+      (fx= (val j-dc-bp-rep 1) -9)
+      (fx= (val j-dc-dup-init 1) -9)
+      (fx= (val j-rst-empty-between 0) -10)
+      (fx= (val j-rst-empty-between-ff 0) -10)
+      (fx= (val j-rst-empty-final 0) -10)
+      (fx= (val j-rst-empty-final-ff 0) -10)
+      (fx= (val j-rst-nonempty-ok 0) 0))))
+
+;; Steady-state zero-alloc loop for --gc-stats delta verification (0 B delta).
+(def- spin-validate ((i i64) (n i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (spin-validate (fx+ i 1) n buf
+                   (jc/jpeg-validate-into buf 0 (u8-vec-len buf) 0 4096 16777216 67108864 16 65536 meta))))
+
+(def probe-zero-alloc-1 () -> i64
+  (let* ((buf (enc-gray 128))
+         ((m !i64-vec) (spin-validate 0 1 buf (jc/jpeg-meta-new))))
+    (jc/jpeg-meta-rc m)))
+
+(def probe-zero-alloc-1000 () -> i64
+  (let* ((buf (enc-gray 128))
+         ((m !i64-vec) (spin-validate 0 1000 buf (jc/jpeg-meta-new))))
+    (jc/jpeg-meta-rc m)))
+
+;; Throughput probe: validate a 4096-byte baseline JPEG 50,000 times (~204.8 MB).
+(def- make-4k-jpeg () -> u8-vec
+  (let* ((base (enc-gray 128))
+         (hdr (u8-slice base 0 142))
+         (pad (u8-vec-make 3952 85))
+         (eoi (u8-of (list 255 217))))
+    (u8-cat hdr (u8-cat pad eoi))))
+
+(def bench-throughput () -> i64
+  (let* ((buf (make-4k-jpeg))
+         ((m !i64-vec) (spin-validate 0 50000 buf (jc/jpeg-meta-new))))
+    (fx+ (jc/jpeg-meta-rc m) (i64-vec-ref m 11))))
+
+(def main () -> str
+  (cond
+    ((not (test-encoder-and-interop)) (error "jpeg_checked_test: encoder/interop failed"))
+    ((not (test-errors-1-to-6)) (error "jpeg_checked_test: errors -1..-6 failed"))
+    ((not (test-errors-7-to-13-and-fixtures)) (error "jpeg_checked_test: errors -7..-13/fixtures failed"))
+    ((not (test-t81-round2-hardening)) (error "jpeg_checked_test: T.81 round-2 hardening failed"))
+    ((not (test-t81-round3-hardening)) (error "jpeg_checked_test: T.81 round-3 hardening failed"))
+    (t "JPEG_CHECKED_OK ALL_TESTS_PASSED")))

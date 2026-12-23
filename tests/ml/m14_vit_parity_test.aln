@@ -539,13 +539,13 @@
          (shim-c "tests/ml/m14_vit_bf16_splitk_guard_test.c")
          (bin (sh/path-join tmp "vitg_test"))
          (w2f (rb/w2-leaf-flags "." tmp))
-         (ok (and (ch/run-step! "compile tests/ml/m14_vit_splitk_mock_s.aln"
+         (ok (and (ch/run-step! "compile tests/ml/llm/m14_vit_splitk_mock_s.aln"
                                 (list alien "--target" tgt "-O2" "--trap-mode" "inline" "--verify-ir" "--hidden"
-                                      "--file" "tests/ml/m14_vit_splitk_mock_s.aln" "--out-obj" mock-o
+                                      "--file" "tests/ml/llm/m14_vit_splitk_mock_s.aln" "--out-obj" mock-o
                                       "--emit-header" mock-h))
                   (ch/compile-and-link-cabi!
                     cc-cmd alien "lib" shim-c (sh/path-join tmp "vitg_bridge.o")
-                    "tests/ml/m14_vit_bf16_splitk_guard_cabi_test.aln" (sh/path-join tmp "vitg_cabi.o") bin
+                    "tests/ml/ffi/m14_vit_bf16_splitk_guard_cabi_test.aln" (sh/path-join tmp "vitg_cabi.o") bin
                     nil (list "-O2") nil nil
                     (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
                           "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
@@ -569,14 +569,14 @@
 
 ;; Runs the GPU-free ViT split-K guard C-ABI test ([SKIP] only without alien, a C11 compiler, or a mock target).
 (def- check-bf16-splitk-guard-c! () -> any (!io !fs !fs-ro !exec !try)
-  (let ((cabi "tests/ml/m14_vit_bf16_splitk_guard_cabi_test.aln")
+  (let ((cabi "tests/ml/ffi/m14_vit_bf16_splitk_guard_cabi_test.aln")
         (alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
         (tgt (vit-mock-target)))
     (cond
       ((null alien) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: alien not found"))
       ((null tgt) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: no Typed Alien-S object target for host"))
-      ((not (and (sh/file-p cabi) (sh/file-p "tests/ml/m14_vit_splitk_mock_s.aln")))
-       (error (cat "M14 VIT FAIL: missing " cabi " or tests/ml/m14_vit_splitk_mock_s.aln")))
+      ((not (and (sh/file-p cabi) (sh/file-p "tests/ml/llm/m14_vit_splitk_mock_s.aln")))
+       (error (cat "M14 VIT FAIL: missing " cabi " or tests/ml/llm/m14_vit_splitk_mock_s.aln")))
       (t
        (match (ch/resolve-cc-cmd "VIT_GUARD")
          ((ch/CcErr msg) (error (cat "M14 VIT FAIL: " msg)))

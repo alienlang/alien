@@ -7,7 +7,7 @@
 ;;; GpuEngine. Close the engine, the bulk buffer and the model before stopping the daemon.
 ;;; The FP32 manifest provides version, config and arch/model_type. Jagged HSTU expects
 ;;; the serving layout (projection matrices [in, out]); DLRM, MLP and ESR Linear matrices
-;;; use [out, in]. See tests/ml/m13_cr8_serving_qps_test.aln for complete examples.
+;;; use [out, in]. See tests/ml/recsys_perf/m13_cr8_serving_qps_test.aln for complete examples.
 
 (module ml.pt_import
   (import sjson :as json)
