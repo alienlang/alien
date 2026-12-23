@@ -174,7 +174,7 @@ final class TextMeasureCache {
         return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
     }
 
-    /** am_sdk_s_asset_op: bundled-asset buckets + image flags (op 0..7, density used by op 6 only). */
+    /** am_sdk_s_asset_op: bundled-asset buckets + image flags / commit marks (op 0..11, density: op 6 only). */
     static int assetOp(long[] st, int op, int a0, int a1, float density) {
         return stateOp(9, st, op, a0, a1, Float.floatToRawIntBits(density), 0, 0, null);
     }
