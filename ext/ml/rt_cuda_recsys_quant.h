@@ -22,6 +22,9 @@
  *   8. RQ_BCE_KL_GRAD: fused sigmoid BCE + teacher KL distillation gradient
  *      for on-GPU ranker training & 50-step Sparse-LoRA recovery.
  *
+ * Wave C8D-1 verb/arity classification, sm_80+ support gating, native scalar
+ * f32 scale calculators, and kernel tail parameter schedules live in
+ * ext/ml/kernels/rt_c8d1_dcn_hstu_rq_leaves.aln (c8d1_rq_*).
  * Pure-Alien PTX overlay (rt_cuda_recsys_quant_ptx.h) is emitted at build time by
  * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys_quant*.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame on sm_80..sm_103a).
@@ -32,6 +35,9 @@
 
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4D_LEAVES)
 #error "rt_cuda_recsys_quant.h requires -DALIEN_ML_HAVE_W4D_LEAVES + W4D leaf .o on PTX builds"
+#endif
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_C8D1_LEAVES)
+#error "rt_cuda_recsys_quant.h requires -DALIEN_ML_HAVE_C8D1_LEAVES + rt_c8d1_dcn_hstu_rq_leaves.o on PTX builds"
 #endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
@@ -73,6 +79,10 @@ typedef struct {
 typedef struct {
     uint64_t gx, gy, bx, aux0, aux1, aux2, aux3;
 } W4dRqPlan;
+typedef struct {
+    uint32_t f_sc_bits, f_invs_bits, need_zero_loss, n_tail;
+    uint8_t tags[8];
+} RtRqLaunchTail;
 
 _Static_assert(sizeof(W4dRqSlot) == 48 && offsetof(W4dRqSlot, present) == 0 && offsetof(W4dRqSlot, dtype) == 8 &&
                    offsetof(W4dRqSlot, numel) == 16 && offsetof(W4dRqSlot, ptr) == 24 &&
@@ -84,11 +94,19 @@ _Static_assert(sizeof(W4dRqReq) == 72 && offsetof(W4dRqReq, op) == 0 && offsetof
 _Static_assert(sizeof(W4dRqPlan) == 56 && offsetof(W4dRqPlan, gx) == 0 && offsetof(W4dRqPlan, gy) == 8 &&
                    offsetof(W4dRqPlan, bx) == 16 && offsetof(W4dRqPlan, aux0) == 24 && offsetof(W4dRqPlan, aux3) == 48,
                "W4dRqPlan layout");
+_Static_assert(sizeof(RtRqLaunchTail) == 24 && offsetof(RtRqLaunchTail, tags) == 16, "RtRqLaunchTail layout");
 _Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_I64 == 4 && DT_BF16 == 8 && DT_U8 == 9, "RQ RtDtype pin");
 
 #ifdef ALIEN_ML_HAVE_W4D_LEAVES
+#ifndef ALIEN_ML_HAVE_C8D1_LEAVES
+#error "rt_cuda_recsys_quant.h requires -DALIEN_ML_HAVE_C8D1_LEAVES + rt_c8d1_dcn_hstu_rq_leaves.o"
+#endif
 extern int64_t w4d_rq_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
                               int64_t olen);
+extern int64_t c8d1_rq_check_supported(int64_t is_cuda, int64_t loaded, int64_t is_mock,
+                                       int64_t has_attr, int64_t rc, int64_t major);
+extern int64_t c8d1_rq_classify_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d1_rq_build_launch(int64_t op, int64_t u1, int64_t u3, int64_t has_s4, uint8_t *out, int64_t olen);
 #endif
 
 #define RT_RQ_ERR(code, fmt, ...)                                                                                      \
@@ -115,11 +133,11 @@ static void rt_cuda_rq_teardown(void *vst) {
 
 #ifdef ALIEN_ML_HAVE_W4D_LEAVES
 static bool rt_rq_supported(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock)
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || !st->cu.cuDeviceGetAttribute)
         return false;
     int major = 0;
-    return st->cu.cuDeviceGetAttribute && st->cu.cuDeviceGetAttribute(&major, 75, st->cu.dev) == CUDA_SUCCESS &&
-           major >= 8;
+    int rc = (int)st->cu.cuDeviceGetAttribute(&major, 75, st->cu.dev);
+    return c8d1_rq_check_supported(1, 1, 0, 1, rc, major) != 0;
 }
 
 static RtRqState *rt_rq_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -188,23 +206,14 @@ static inline bool rt_rq_slot(RtState *st, const char *tok, bool optional, RtSlo
  *   RQ_ACT_BWD_BF16 x_pre dy dx dbias|0 M K act
  *   RQ_BCE_KL_GRAD logits targets teacher|0 dlogits out_loss|0 N kl_alpha
  *   RQ_MSE_GRAD_BF16 pred ref dy N scale */
-static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char *errbuf, size_t errsz) {
-    /* ops 0..8: ns, opt_mask, nints, has_f0, is_i64_p0, pin_cap */
-    static const struct {
-        uint8_t ns, ni, hf, i64_p0, pin;
-        uint16_t opt;
-    } cfg[] = {
-        {7, 3, 0, 0, 1, 30},  /* 0: BIAS_ACT_QUANT_S8 (opt: 1,2,3,4 = 30) */
-        {4, 3, 0, 0, 1, 6},   /* 1: BIAS_ACT_BF16 (opt: 1,2 = 6) */
-        {6, 6, 0, 0, 1, 0},   /* 2: TBE_FP8_FWD_BF16 */
-        {7, 2, 1, 0, 1, 122}, /* 3: RMSNORM_QUANT (opt: 1,3,4,5,6 = 122) */
-        {3, 4, 0, 0, 1, 0},   /* 4: WUKONG_FM_BF16 */
-        {4, 4, 0, 0, 1, 0},   /* 5: HSTU_ATTN_BF16 */
-        {4, 3, 0, 0, 0, 8},   /* 6: ACT_BWD_BF16 (opt: 3 = 8) */
-        {5, 1, 1, 0, 0, 20},  /* 7: BCE_KL_GRAD (opt: 2,4 = 20) */
-        {3, 1, 1, 1, 0, 0},   /* 8: MSE_GRAD_BF16 */
-    };
-    const int ns = cfg[op].ns, ni = cfg[op].ni;
+static int rt_rq_dispatch_op(RtState *st, int op, const int64_t cfg[7], char **a, char *errcode, char *errbuf,
+                             size_t errsz) {
+    const int ns = (int)cfg[1], ni = (int)cfg[2];
+    const int hf = (int)cfg[3], i64_p0 = (int)cfg[4], pin = (int)cfg[5], opt = (int)cfg[6];
+    if ((unsigned)ns > 7 || (unsigned)ni > 6) {
+        RT_RQ_ERR("ERR_INVALID_ARG", "invalid RQ argument count");
+        return -1;
+    }
     RtSlot *s[7] = {0};
     uint64_t hs[7] = {0};
     W4dRqSlot sm[7];
@@ -216,23 +225,18 @@ static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char 
     req.op = (uint64_t)op;
     req.nslots = (uint64_t)ns;
     for (int i = 0; i < ns; ++i) {
-        if (!rt_rq_slot(st, a[i], (cfg[op].opt & (1u << i)) != 0u, &s[i], &hs[i])) {
+        if (!rt_rq_slot(st, a[i], (opt & (1 << i)) != 0, &s[i], &hs[i])) {
             RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: invalid slot handle", op);
             return -1;
         }
-        if (s[i]) {
-            sm[i].present = 1u;
-            sm[i].dtype = (uint64_t)s[i]->dtype;
-            sm[i].numel = s[i]->numel;
-            sm[i].ptr = (uint64_t)s[i]->dev_ptr;
-            sm[i].nbytes = (uint64_t)s[i]->nbytes;
-            sm[i].slot_id = (uint64_t)(uintptr_t)s[i];
-        }
+        if (s[i])
+            sm[i] = (W4dRqSlot){1u, (uint64_t)s[i]->dtype, s[i]->numel, (uint64_t)s[i]->dev_ptr,
+                                (uint64_t)s[i]->nbytes, (uint64_t)(uintptr_t)s[i]};
     }
     uint32_t u[6] = {0};
     uint64_t u64_0 = 0;
     float f0 = 0.0f;
-    if (cfg[op].i64_p0) {
+    if (i64_p0) {
         int64_t v = 0;
         if (!rt_parse_i64(a[ns], &v)) {
             RT_RQ_ERR("ERR_INVALID_ARG", "RQ_MSE_GRAD_BF16: bad N");
@@ -251,15 +255,11 @@ static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char 
             u[i] = (uint32_t)iv;
         }
     }
-    if (cfg[op].hf) {
+    if (hf) {
         const char *fs = a[ns + ni];
         char *end = NULL;
-        if (!fs || !fs[0]) {
-            RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: bad float arg", op);
-            return -1;
-        }
-        double dv = strtod(fs, &end);
-        if (!end || *end != '\0' || !isfinite(dv)) {
+        double dv = (fs && fs[0]) ? strtod(fs, &end) : 0.0;
+        if (!fs || !fs[0] || !end || *end != '\0' || !isfinite(dv)) {
             RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: bad float arg", op);
             return -1;
         }
@@ -273,12 +273,18 @@ static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char 
         RT_RQ_ERR("ERR_INVALID_ARG", "RQ op %d: invalid args, dtype, alignment, or aliasing", op);
         return -1;
     }
-    if (cfg[op].pin && !rt_cuda_flash_capture_slots(st, hs, ns, errcode, errbuf, errsz))
+    if (pin && !rt_cuda_flash_capture_slots(st, hs, ns, errcode, errbuf, errsz))
         return -1;
     RtRqState *rq = rt_rq_ensure(st, errcode, errbuf, errsz);
     if (!rq)
         return -1;
-    if (op == 7 && s[4] && st->cu.cuMemsetD32Async(s[4]->dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
+    RtRqLaunchTail lt = {0};
+    if (c8d1_rq_build_launch(op, u[1], u[3], s[4] ? 1 : 0, (uint8_t *)&lt, sizeof(lt)) < 0 ||
+        lt.n_tail > sizeof(lt.tags) || ns + (i64_p0 ? 1 : ni) + lt.n_tail > 16) {
+        RT_RQ_ERR("ERR_INVALID_ARG", "invalid RQ launch");
+        return -1;
+    }
+    if (lt.need_zero_loss && st->cu.cuMemsetD32Async(s[4]->dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
         RT_RQ_ERR("ERR_CUDA", "RQ_BCE_KL_GRAD: failed to zero loss slot");
         return -1;
     }
@@ -287,38 +293,22 @@ static int rt_rq_dispatch_op(RtState *st, int op, char **a, char *errcode, char 
         dp[i] = s[i] ? s[i]->dev_ptr : (CUdeviceptr)0;
     uint32_t a0 = (uint32_t)pl.aux0, a1 = (uint32_t)pl.aux1, a2 = (uint32_t)pl.aux2, a3 = (uint32_t)pl.aux3;
     uint64_t trows = pl.aux0, nnz_cap = pl.aux1;
-    float f_sc = (op == 4 || op == 5) ? (1.0f / sqrtf((float)u[3])) : 0.0f;
-    float f_invs = (op == 5) ? (1.0f / (float)u[1]) : 0.0f;
+    float f_sc = 0.0f, f_invs = 0.0f;
+    memcpy(&f_sc, &lt.f_sc_bits, 4u);
+    memcpy(&f_invs, &lt.f_invs_bits, 4u);
+    void *tail_lut[10] = {NULL, &a0, &a1, &trows, &nnz_cap, &a2, &a3, &f0, &f_sc, &f_invs};
     void *params[16];
     int np = 0;
     for (int i = 0; i < ns; ++i)
         params[np++] = &dp[i];
-    if (cfg[op].i64_p0)
+    if (i64_p0) {
         params[np++] = &u64_0;
-    else
+    } else {
         for (int i = 0; i < ni; ++i)
             params[np++] = &u[i];
-    if (op == 0)
-        params[np++] = &a0;
-    else if (op == 1) {
-        params[np++] = &a0;
-        params[np++] = &a1;
-    } else if (op == 2) {
-        params[np++] = &trows;
-        params[np++] = &nnz_cap;
-        params[np++] = &a2;
-        params[np++] = &a3;
-    } else if (op == 3 || op == 8)
-        params[np++] = &f0;
-    else if (op == 4)
-        params[np++] = &f_sc;
-    else if (op == 5) {
-        params[np++] = &f_sc;
-        params[np++] = &f_invs;
-    } else if (op == 7) {
-        params[np++] = &f0;
-        params[np++] = &a0;
     }
+    for (uint32_t i = 0; i < lt.n_tail; ++i)
+        params[np++] = tail_lut[lt.tags[i]];
     CUresult r = st->cu.cuLaunchKernel(rq->fn[op], (unsigned)pl.gx, (unsigned)pl.gy, 1u, (unsigned)pl.bx, 1u, 1u, 0u,
                                        st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
@@ -371,35 +361,22 @@ static int rt_cuda_rq_try_dispatch(RtState *st, const char *verb, char **toks, i
         if (nh > 0 && !rt_cuda_flash_capture_slots(st, handles, nh, errcode, errbuf, errsz))
             return -1;
     }
-    int nargs = ntoks - 3;
-    if (strcmp(verb, "RQ_PREPARE") == 0) {
-        if (nargs != 0) {
-            RT_RQ_ERR("ERR_PARSE", "RQ_PREPARE takes no args");
-            return -1;
-        }
+    int64_t cfg[7] = {0};
+    int64_t vrc = c8d1_rq_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 36u), ntoks,
+                                        (uint8_t *)cfg, (int64_t)sizeof(cfg));
+    if (vrc == 0)
+        return 0;
+    if (vrc < 0) {
+        RT_RQ_ERR("ERR_PARSE", "%s expects %d args", verb, (int)cfg[0]);
+        return -1;
+    }
+    if (vrc == 100) {
         if (!rt_rq_ensure(st, errcode, errbuf, errsz))
             return -1;
         snprintf(payload, psz, "ready");
         return 1;
     }
-    static const struct {
-        const char *name;
-        int nargs;
-    } verbs[9] = {
-        {"RQ_BIAS_ACT_QUANT_S8", 10}, {"RQ_BIAS_ACT_BF16", 7},  {"RQ_TBE_FP8_FWD_BF16", 12},
-        {"RQ_RMSNORM_QUANT", 10},     {"RQ_WUKONG_FM_BF16", 7}, {"RQ_HSTU_ATTN_BF16", 8},
-        {"RQ_ACT_BWD_BF16", 7},       {"RQ_BCE_KL_GRAD", 7},    {"RQ_MSE_GRAD_BF16", 5},
-    };
-    for (int i = 0; i < 9; ++i) {
-        if (strcmp(verb, verbs[i].name) == 0) {
-            if (nargs != verbs[i].nargs) {
-                RT_RQ_ERR("ERR_PARSE", "%s expects %d args", verb, verbs[i].nargs);
-                return -1;
-            }
-            return rt_rq_dispatch_op(st, i, toks + 3, errcode, errbuf, errsz);
-        }
-    }
-    return 0;
+    return rt_rq_dispatch_op(st, (int)(vrc - 1), cfg, toks + 3, errcode, errbuf, errsz);
 #endif
 }
 

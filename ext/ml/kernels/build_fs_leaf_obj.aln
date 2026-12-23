@@ -1366,6 +1366,19 @@
           (list "ext/ml/kernels/rt_w7_interact_leaves.aln" "auto" "rt_w7_interact_leaves.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave C8D-1 freestanding Typed Alien-S leaves.
+(def- c8d1-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c8d1") (equal sel "fs-leaves")))
+
+;; Returns Wave C8D-1 (Jagged/DCN/HSTU-Prefix/RecSys-Quant/Mamba2/DeltaNet) freestanding Typed Alien-S leaf specs.
+(def- c8d1-leaf-specs ((sel str)) -> (list (list str))
+  (if (c8d1-selected-p sel)
+    (list (list "ext/ml/kernels/rt_c8d1_jagged_leaves.aln" "auto" "rt_c8d1_jagged_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_c8d1_dcn_hstu_rq_leaves.aln" "auto" "rt_c8d1_dcn_hstu_rq_leaves.o" "" "fp-simd")
+          (list "ext/ml/kernels/rt_c8d1_ssm_leaves.aln" "auto" "rt_c8d1_ssm_leaves.o" "" "fp-simd"))
+    nil))
+
 ;; Returns true iff batch selector sel includes Wave 10-Hopper-Flash freestanding Typed Alien-S leaves.
 (def- w10-hopper-flash-selected-p ((sel str)) -> bool
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
@@ -1406,7 +1419,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (w10-hopper-flash-leaf-specs sel)))))))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7b-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (append (w8e-io-ckpt-leaf-specs sel) (append (w7-dlpack-feat-leaf-specs sel) (append (w10-hopper-flash-leaf-specs sel) (c8d1-leaf-specs sel))))))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1487,6 +1500,7 @@
       (if (w8f-selected-p sel) (list "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES") nil)
       (if (w8e-io-ckpt-selected-p sel) (list "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES") nil)
       (if (w7-dlpack-feat-selected-p sel) (list "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES") nil)
+      (if (c8d1-selected-p sel) (list "-DALIEN_ML_HAVE_C8D1_LEAVES") nil)
       (if (w10-hopper-flash-selected-p sel) (list "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.

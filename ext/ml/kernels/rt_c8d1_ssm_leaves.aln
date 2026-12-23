@@ -1,0 +1,384 @@
+;;; ext/ml/kernels/rt_c8d1_ssm_leaves.aln -- Wave C8D-1 freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_mamba2.h and ext/ml/rt_cuda_deltanet.h
+;;; (7 hidden c8d1_{m2,dn}_* exports, --allow-fp-simd --strict-unpriv --verify-ir).
+
+(def xa-c8d1-ssm-util-src ()
+  '(
+    ;; Returns 1 iff slice s equals ASCII words (w0..w4) of exact byte length want_len.
+    (def- c8s_eq_str ((s (slice u8)) (want_len i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64)) -> i64
+      (if (!= (slice-len s) want_len) (return 0))
+      (let ((i i64 0))
+        (while (< i want_len)
+          (let* ((wd i64 (if (< i 8) w0 (if (< i 16) w1 (if (< i 24) w2 (if (< i 32) w3 w4)))))
+                 (sh i64 (shl (bit-and i 7) 3))
+                 (wb i64 (bit-and (shr wd sh) 255)))
+            (if (!= (load-u8 s i) wb) (return 0)))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Returns 1 iff IEEE-754 f64 bit pattern b is finite (exponent != 2047).
+    (def- c8s_f64_finite ((b i64)) -> i64
+      (return (if (!= (bit-and (shr b 52) 2047) 2047) 1 0)))
+
+    ;; Writes tag byte (cat << 4) | idx at out[off]; returns off + 1.
+    (def- c8s_tag ((out (slice u8 mut)) (off i64) (cat i64) (idx i64)) -> i64
+      (put-u8! out off (bit-or (shl cat 4) idx))
+      (return (+ off 1)))))
+
+(def xa-c8d1-m2-src ()
+  '(
+    ;; Validates Mamba-2 sm_80+ physical CUDA device support (exact parity with rt_m2_supported + rt_parse_int).
+    ;; Returns 1 supported, 0 unsupported.
+    (def c8d1_m2_check_supported ((is_cuda i64) (loaded i64) (is_mock i64) (sm_arch (slice u8))) -> i64
+      (if (or (= is_cuda 0) (= loaded 0) (!= is_mock 0)) (return 0))
+      (let ((n i64 (slice-len sm_arch)))
+        (if (or (< n 4) (!= (load-u8 sm_arch 0) 115) (!= (load-u8 sm_arch 1) 109) (!= (load-u8 sm_arch 2) 95))
+          (return 0))
+        (let ((i i64 3) (val i64 0))
+          (while (< i n)
+            (let ((c i64 (load-u8 sm_arch i)))
+              (if (or (< c 48) (> c 57)) (return 0))
+              (let ((d i64 (- c 48)))
+                (if (> val 2147483648) (return 0))
+                (set! val (+ (* val 10) d)))
+              (set! i (+ i 1))))
+          (return (if (and (>= val 80) (<= val 2147483647)) 1 0)))))
+
+    ;; Classifies M2_* verb and checks ntoks == 3 + nargs.
+    ;; Returns: 0 not M2_, -2 unknown M2_, -1 bad ntoks (out[0]=nargs), or 1..12 (vi+1).
+    ;; out (>= 64 B): [0]nargs [8]op [16]ns [24]opt_mask [32]ni [40]flags [48]tag_i [56]tag_ref_i.
+    ;; flags: bit0=has_eps, bit1=is_u64_p0, bit2=step_prep_split (4 slots, 2 ints, 1 slot).
+    (def c8d1_m2_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (slice-len out) 64) (return -1))
+      (let ((n i64 (slice-len verb)))
+        (if (or (< n 3) (!= (load-u8 verb 0) 77) (!= (load-u8 verb 1) 50) (!= (load-u8 verb 2) 95))
+          (return 0))
+        (let ((vi i64 -1) (na i64 0) (ns i64 0) (opt i64 0) (ni i64 0) (fl i64 0) (ti i64 -1) (tr i64 -1))
+          (cond
+            ((= (call-leaf c8s_eq_str verb 10 4706337830440219213 17746 0 0 0) 1)
+             (set! vi 0))
+            ((= (call-leaf c8s_eq_str verb 22 3555115058195280461 5791441431957823300 83890530567506 0 0) 1)
+             (set! vi 1) (set! na 11) (set! ns 5) (set! opt 4) (set! ni 6))
+            ((= (call-leaf c8s_eq_str verb 19 3555115058195280461 6007614214071607108 5260628 0 0) 1)
+             (set! vi 2) (set! na 9) (set! ns 5) (set! opt 4) (set! ni 4))
+            ((= (call-leaf c8s_eq_str verb 19 6007595552607253069 5063543861197816131 5000265 0 0) 1)
+             (set! vi 3) (set! na 16) (set! ns 7) (set! ni 9))
+            ((= (call-leaf c8s_eq_str verb 22 5788620110857974349 5571602886834344543 75064556996447 0 0) 1)
+             (set! vi 4) (set! na 10) (set! ns 4) (set! ni 5) (set! fl 1) (set! ti 3) (set! tr 0))
+            ((= (call-leaf c8s_eq_str verb 11 6007595552607253069 5260628 0 0 0) 1)
+             (set! vi 5) (set! na 19) (set! ns 10) (set! opt 768) (set! ni 8) (set! fl 1))
+            ((= (call-leaf c8s_eq_str verb 13 3626888935535227469 232754922079 0 0 0) 1)
+             (set! vi 6) (set! na 3) (set! ns 2) (set! fl 2) (set! ti 1) (set! tr 0))
+            ((= (call-leaf c8s_eq_str verb 21 6864981508543689293 4995698504662734411 232754922079 0 0) 1)
+             (set! vi 7) (set! na 10) (set! ns 5) (set! ni 5))
+            ((= (call-leaf c8s_eq_str verb 24 6864981508543689293 6866947409428435536 3904979602788207441 0 0) 1)
+             (set! vi 8) (set! na 13) (set! ns 7) (set! ni 6))
+            ((= (call-leaf c8s_eq_str verb 19 6864703301835764301 4782616453677272916 3551558 0 0) 1)
+             (set! vi 9) (set! na 6) (set! ns 2) (set! ni 4))
+            ((= (call-leaf c8s_eq_str verb 12 6868065660218323533 1346720336 0 0 0) 1)
+             (set! vi 10) (set! na 7) (set! ns 5) (set! ni 2) (set! fl 4))
+            ((= (call-leaf c8s_eq_str verb 12 6860725260176536141 1447904583 0 0 0) 1)
+             (set! vi 11) (set! na 5) (set! ns 3) (set! ni 2))
+            (t (return -2)))
+          (put-u64! out 0 na) (put-u64! out 8 (- vi 1)) (put-u64! out 16 ns)
+          (put-u64! out 24 opt) (put-u64! out 32 ni) (put-u64! out 40 fl)
+          (put-u64! out 48 ti) (put-u64! out 56 tr)
+          (if (!= ntoks (+ 3 na)) (return -1))
+          (return (+ vi 1)))))
+
+    ;; Validates optional eps >= 0.0 (converting f64->f32 natively) and builds Mamba-2 launch descriptor.
+    ;; out (>= 96 B):
+    ;;   [0]fn [8]gx [16]gy [24]gz [32]bx [40]need_memset_p3 [48]memset_bytes
+    ;;   [56]derived_u32(u32) [60]eps_f32_bits(u32) [64]nparams(u32) [68..92]tags[24].
+    ;; Tags: cat 1=&p[idx], 2=&u[idx], 3=&u64_0, 4=&eps, 5=&derived_u32.
+    (def c8d1_m2_build_launch ((op i64) (pl (slice u8)) (eps_bits i64) (has_eps i64)
+                               (out (slice u8 mut))) -> i64
+      (if (or (< op 0) (> op 10) (< (slice-len pl) 96) (< (slice-len out) 96)) (return -1))
+      (let ((eps_f32_b i64 0))
+        (if (!= has_eps 0)
+          (progn
+            (if (= (call-leaf c8s_f64_finite eps_bits) 0) (return -1))
+            (let ((ed f64 (bits->f64 eps_bits)))
+              (if (= (f64-ge ed 0.0) 0) (return -1))
+              (set! eps_f32_b (bit-and (f32->bits (f64->f32 ed)) 4294967295)))))
+        (let* ((gx i64 (load-u64 pl 0)) (gy i64 (load-u64 pl 8)) (gz i64 (load-u64 pl 16))
+               (pfn i64 (load-u64 pl 48)) (pfl i64 (load-u64 pl 56)) (pv0 i64 (load-u64 pl 64))
+               (fn_i i64 0) (ogx i64 gx) (ogy i64 1) (ogz i64 1) (obx i64 256)
+               (nms i64 0) (msb i64 0) (der i64 0) (p i64 68))
+          (cond
+            ((= op 0)
+             (if (= pfn 0)
+               (progn (set! fn_i 0) (set! ogy gy) (set! ogz gz))
+               (progn (set! fn_i 1) (set! ogy gy) (set! nms (bit-and pfl 1)) (set! msb pv0)))
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+            ((= op 1)
+             (set! fn_i 2) (set! ogy gy)
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+            ((= op 2)
+             (set! fn_i 3) (set! ogy gy) (set! ogz gz)
+             (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 9) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+            ((= op 3)
+             (set! fn_i 4)
+             (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 4 0)))
+            ((= op 4)
+             (let ((sp i64 (bit-and pfl 1)) (np i64 (if (!= (bit-and pfl 1) 0) 10 8)))
+               (set! fn_i (if (!= sp 0) 6 5))
+               (let ((i i64 0)) (while (< i np) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+               (let ((i i64 0)) (while (< i 8) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+               (set! p (call-leaf c8s_tag out p 4 0))))
+            ((= op 5)
+             (set! fn_i 7)
+             (set! p (call-leaf c8s_tag out p 1 0)) (set! p (call-leaf c8s_tag out p 1 1))
+             (set! p (call-leaf c8s_tag out p 3 0)))
+            ((= op 6)
+             (set! fn_i 8) (set! der pv0)
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 5 0)))
+            ((= op 7)
+             (set! fn_i 9) (set! der pv0)
+             (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i 6) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 5 0)))
+            ((= op 8)
+             (set! fn_i 10)
+             (set! p (call-leaf c8s_tag out p 1 0)) (set! p (call-leaf c8s_tag out p 1 1))
+             (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+            ((= op 9)
+             (set! fn_i 11) (set! ogx 1)
+             (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 2 0)) (set! p (call-leaf c8s_tag out p 2 1)))
+            (t
+             ;; op == 10: BF16_GEMV
+             (set! fn_i 12) (set! obx 128) (set! der pfl)
+             (let ((i i64 0)) (while (< i 3) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 2 0)) (set! p (call-leaf c8s_tag out p 2 1))
+             (set! p (call-leaf c8s_tag out p 5 0))))
+          (put-u64! out 0 fn_i) (put-u64! out 8 ogx) (put-u64! out 16 ogy)
+          (put-u64! out 24 ogz) (put-u64! out 32 obx)
+          (put-u64! out 40 nms) (put-u64! out 48 msb)
+          (put-u32! out 56 (bit-and der 4294967295)) (put-u32! out 60 eps_f32_b) (put-u32! out 64 (- p 68))
+          (return 0))))))
+
+(def xa-c8d1-dn-src ()
+  '(
+    ;; Classifies DN_* verb and checks ntoks == 3 + nargs.
+    ;; Returns: 0 not DN_, -2 unknown DN_, -1 bad ntoks (out[0]=nargs), or 1..17 (vi+1).
+    ;; out (>= 40 B): [0]nargs [8]nslots [16]nints [24]opt_mask [32]flt_mode.
+    (def c8d1_dn_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (slice-len out) 40) (return -1))
+      (let ((n i64 (slice-len verb)))
+        (if (or (< n 3) (!= (load-u8 verb 0) 68) (!= (load-u8 verb 1) 78) (!= (load-u8 verb 2) 95))
+          (return 0))
+        (let ((vi i64 -1) (na i64 0) (nsl i64 0) (ni i64 0) (opt i64 0) (fm i64 0))
+          (cond
+            ((= (call-leaf c8s_eq_str verb 10 4706337830440226372 17746 0 0 0) 1)
+             (set! vi 0))
+            ((= (call-leaf c8s_eq_str verb 21 6511998646146256452 5571602886834344515 232754922079 0 0) 1)
+             (set! vi 1) (set! na 8) (set! nsl 5) (set! ni 2) (set! opt 10) (set! fm 1))
+            ((= (call-leaf c8s_eq_str verb 34 5142904359425625668 4704101479420875841 5571589744435152210 5062713716815908435 13873) 1)
+             (set! vi 2) (set! na 11) (set! nsl 8) (set! ni 2) (set! opt 92) (set! fm 1))
+            ((= (call-leaf c8s_eq_str verb 21 3555115058195287620 4926750303502688068 297498788677 0 0) 1)
+             (set! vi 3) (set! na 11) (set! nsl 5) (set! ni 6) (set! opt 16))
+            ((= (call-leaf c8s_eq_str verb 22 3555115058195287620 5791441431957823300 83890530567506 0 0) 1)
+             (set! vi 4) (set! na 12) (set! nsl 4) (set! ni 8))
+            ((= (call-leaf c8s_eq_str verb 18 5932722049144278596 6076305073339516242 20549 0 0) 1)
+             (set! vi 5) (set! na 14) (set! nsl 7) (set! ni 7) (set! opt 64))
+            ((= (call-leaf c8s_eq_str verb 21 4919430807319170628 5571602886834344543 232754922079 0 0) 1)
+             (set! vi 6) (set! na 10) (set! nsl 4) (set! ni 5) (set! fm 1))
+            ((= (call-leaf c8s_eq_str verb 31 4919430807319170628 6867235507379327327 6218168461819859536 19496880614753375 0) 1)
+             (set! vi 7) (set! na 16) (set! nsl 9) (set! ni 6) (set! fm 1))
+            ((= (call-leaf c8s_eq_str verb 32 4919430807319170628 6867235507379327327 6218168461819859536 5497849811272093791 0) 1)
+             (set! vi 8) (set! na 17) (set! nsl 9) (set! ni 7) (set! fm 1))
+            ((= (call-leaf c8s_eq_str verb 26 4919416513819004484 4703833125838668127 5711484912394323284 17732 0) 1)
+             (set! vi 9) (set! na 18) (set! nsl 10) (set! ni 7) (set! opt 2) (set! fm 2))
+            ((= (call-leaf c8s_eq_str verb 28 4707199774323854916 5142915423578185548 4995143306804810817 1280067910 0) 1)
+             (set! vi 10) (set! na 14) (set! nsl 6) (set! ni 7) (set! opt 2) (set! fm 2))
+            ((= (call-leaf c8s_eq_str verb 23 5935539040800427588 4992063518918595919 15253826573391437 0 0) 1)
+             (set! vi 11) (set! na 6) (set! nsl 3) (set! ni 3))
+            ((= (call-leaf c8s_eq_str verb 17 5935539040800427588 5786936814356157775 75 0 0) 1)
+             (set! vi 12) (set! na 7) (set! nsl 3) (set! ni 4))
+            ((= (call-leaf c8s_eq_str verb 12 5142905506383220292 1347768146 0 0 0) 1)
+             (set! vi 13) (set! na 6) (set! nsl 3) (set! ni 3))
+            ((= (call-leaf c8s_eq_str verb 22 6295827010990067268 6151711844186152756 93786136076112 0 0) 1)
+             (set! vi 14) (set! na 12) (set! nsl 7) (set! ni 5) (set! opt 48))
+            ((= (call-leaf c8s_eq_str verb 18 6295827010990067268 4710569872151830324 17219 0 0) 1)
+             (set! vi 15) (set! na 14) (set! nsl 9) (set! ni 5) (set! opt 224))
+            ((= (call-leaf c8s_eq_str verb 20 6864683540859014724 4997097057815973709 878141266 0 0) 1)
+             (set! vi 16) (set! na 9) (set! nsl 4) (set! ni 4))
+            (t (return -2)))
+          (put-u64! out 0 na) (put-u64! out 8 nsl) (put-u64! out 16 ni)
+          (put-u64! out 24 opt) (put-u64! out 32 fm)
+          (if (!= ntoks (+ 3 na)) (return -1))
+          (return (+ vi 1)))))
+
+    ;; Validates DeltaNet float arg (flt_mode 1: finite & >= 0.0; flt_mode 2: finite & > 0.0) and converts f64->f32.
+    ;; Writes f32 bits to out[0..4). Returns 1 valid, 0 invalid.
+    (def c8d1_dn_check_flt ((flt_mode i64) (dv_bits i64) (out (slice u8 mut))) -> i64
+      (if (< (slice-len out) 4) (return 0))
+      (let* ((dv f64 (bits->f64 dv_bits))
+             (ok i64 (if (= (call-leaf c8s_f64_finite dv_bits) 0) 0
+                       (if (= flt_mode 1) (f64-ge dv 0.0)
+                         (if (= flt_mode 2) (f64-gt dv 0.0) 0)))))
+        (put-u32! out 0 (bit-and (f32->bits (f64->f32 dv)) 4294967295))
+        (return ok)))
+
+    ;; Builds 1 or 2 DeltaNet launch descriptors from RtDnPlanOut (128 B) for verbs 1..15.
+    ;; out (>= 128 B): [0]nlaunches(u32) [4]ua0(u32)
+    ;;   pass0 at 8 (56 B): fn, gx, gy, bx, nparams (5 x u32 = 20 B) + tags[24] (at 28)
+    ;;   pass1 at 64 (56 B): same layout (tags at 84).
+    ;; Tags: cat 1=&p[idx], 2=&u[idx], 3=&ua0, 4=&flt.
+    (def c8d1_dn_build_launches ((vi i64) (pl (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< vi 1) (> vi 15) (< (slice-len pl) 128) (< (slice-len out) 128)) (return -1))
+      (let ((fn0 i64 (load-u64 pl 16)) (gx0 i64 (load-u64 pl 24)) (gy0 i64 (load-u64 pl 32)) (bx0 i64 (load-u64 pl 40))
+            (fn1 i64 (load-u64 pl 48)) (gx1 i64 (load-u64 pl 56)) (gy1 i64 (load-u64 pl 64)) (bx1 i64 (load-u64 pl 72))
+            (ua0 i64 (bit-and (load-u64 pl 80) 4294967295))
+            (nl i64 1) (p i64 28) (q i64 84))
+        (put-u32! out 4 ua0)
+        (put-u32! out 8 (bit-and fn0 4294967295)) (put-u32! out 12 (bit-and gx0 4294967295))
+        (put-u32! out 16 (bit-and gy0 4294967295)) (put-u32! out 20 (bit-and bx0 4294967295))
+        (put-u32! out 64 (bit-and fn1 4294967295)) (put-u32! out 68 (bit-and gx1 4294967295))
+        (put-u32! out 72 (bit-and gy1 4294967295)) (put-u32! out 76 (bit-and bx1 4294967295))
+        (cond
+          ((= vi 1)
+           (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 2 0)) (set! p (call-leaf c8s_tag out p 2 1))
+           (set! p (call-leaf c8s_tag out p 4 0)))
+          ((= vi 2)
+           (let ((i i64 0)) (while (< i 8) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 2 0)) (set! p (call-leaf c8s_tag out p 2 1))
+           (set! p (call-leaf c8s_tag out p 4 0)))
+          ((= vi 3)
+           (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 6) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+          ((= vi 4)
+           (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 8) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+          ((= vi 5)
+           (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 3 0)))
+          ((= vi 6)
+           (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 4 0)) (set! p (call-leaf c8s_tag out p 3 0)))
+          ((or (= vi 7) (= vi 8))
+           (let ((ni i64 (if (= vi 7) 6 7)))
+             (let ((i i64 0)) (while (< i 9) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i ni) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+             (set! p (call-leaf c8s_tag out p 3 0)) (set! p (call-leaf c8s_tag out p 4 0))))
+          ((= vi 9)
+           ;; Pass 0: p[0], p[2..8], u[0..6], ua0, flt
+           (set! nl 2)
+           (set! p (call-leaf c8s_tag out p 1 0))
+           (let ((i i64 2)) (while (< i 9) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 3 0)) (set! p (call-leaf c8s_tag out p 4 0))
+           ;; Pass 1: p[6], p[7], p[8], p[1], p[9], u[0], u[1], u[2], u[3], u[6]
+           (set! q (call-leaf c8s_tag out q 1 6)) (set! q (call-leaf c8s_tag out q 1 7))
+           (set! q (call-leaf c8s_tag out q 1 8)) (set! q (call-leaf c8s_tag out q 1 1))
+           (set! q (call-leaf c8s_tag out q 1 9)) (set! q (call-leaf c8s_tag out q 2 0))
+           (set! q (call-leaf c8s_tag out q 2 1)) (set! q (call-leaf c8s_tag out q 2 2))
+           (set! q (call-leaf c8s_tag out q 2 3)) (set! q (call-leaf c8s_tag out q 2 6))
+           (put-u32! out 80 (- q 84)))
+          ((= vi 10)
+           (let ((i i64 0)) (while (< i 6) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 7) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 3 0)) (set! p (call-leaf c8s_tag out p 4 0)))
+          ((= vi 11)
+           (let ((i i64 0)) (while (< i 3) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+           (let ((i i64 0)) (while (< i 3) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+           (set! p (call-leaf c8s_tag out p 3 0)))
+          ((or (= vi 12) (= vi 13))
+           (let ((ni i64 (if (= vi 12) 4 3)))
+             (let ((i i64 0)) (while (< i 3) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+             (let ((i i64 0)) (while (< i ni) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))))
+          ((= vi 14)
+           (if (= ua0 0)
+             (progn
+               (let ((i i64 0)) (while (< i 4) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+               (set! p (call-leaf c8s_tag out p 1 6))
+               (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+             (progn
+               (set! nl 2)
+               ;; Pass 0: p[3], p[4], p[5], u[0], u[3], u[4]
+               (set! p (call-leaf c8s_tag out p 1 3)) (set! p (call-leaf c8s_tag out p 1 4))
+               (set! p (call-leaf c8s_tag out p 1 5)) (set! p (call-leaf c8s_tag out p 2 0))
+               (set! p (call-leaf c8s_tag out p 2 3)) (set! p (call-leaf c8s_tag out p 2 4))
+               ;; Pass 1: p[0], p[1], p[2], p[4], p[5], p[6], u[0..4]
+               (set! q (call-leaf c8s_tag out q 1 0)) (set! q (call-leaf c8s_tag out q 1 1))
+               (set! q (call-leaf c8s_tag out q 1 2)) (set! q (call-leaf c8s_tag out q 1 4))
+               (set! q (call-leaf c8s_tag out q 1 5)) (set! q (call-leaf c8s_tag out q 1 6))
+               (let ((i i64 0)) (while (< i 5) (set! q (call-leaf c8s_tag out q 2 i)) (set! i (+ i 1))))
+               (put-u32! out 80 (- q 84)))))
+          (t
+           ;; vi == 15: DN_MOE_W4_DOWN_ACC
+           (if (= ua0 0)
+             (progn
+               (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 1 i)) (set! i (+ i 1))))
+               (set! p (call-leaf c8s_tag out p 1 8))
+               (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1)))))
+             (progn
+               (set! nl 2)
+               ;; Pass 0: p[0..2], p[4..7], u[0..4]
+               (set! p (call-leaf c8s_tag out p 1 0)) (set! p (call-leaf c8s_tag out p 1 1))
+               (set! p (call-leaf c8s_tag out p 1 2)) (set! p (call-leaf c8s_tag out p 1 4))
+               (set! p (call-leaf c8s_tag out p 1 5)) (set! p (call-leaf c8s_tag out p 1 6))
+               (set! p (call-leaf c8s_tag out p 1 7))
+               (let ((i i64 0)) (while (< i 5) (set! p (call-leaf c8s_tag out p 2 i)) (set! i (+ i 1))))
+               ;; Pass 1: p[7], p[8], u[0], u[1], u[4]
+               (set! q (call-leaf c8s_tag out q 1 7)) (set! q (call-leaf c8s_tag out q 1 8))
+               (set! q (call-leaf c8s_tag out q 2 0)) (set! q (call-leaf c8s_tag out q 2 1))
+               (set! q (call-leaf c8s_tag out q 2 4))
+               (put-u32! out 80 (- q 84))))))
+        (put-u32! out 0 nl)
+        (put-u32! out 24 (- p 28))
+        (return 0)))
+
+    ;; Validates one MoE expert's gate/up/down tensor descriptors and computes upload/device offsets & quant grids.
+    ;; in (>= 280 B = 35 i64):
+    ;;   [0]e [1]uI [2]uD [3]pgu_ptr [4]sgu_ptr [5]pdn_ptr [6]sdn_ptr
+    ;;   [7]gu_words_e [8]dn_words_e [9]gu_sc_e [10]dn_sc_e
+    ;;   [11]ig [12]iu [13]id
+    ;;   [14..17] tg: rank, sg_dt, sh0, sh1; [18..20] shg_off, tg_beg, tg_end
+    ;;   [21..24] tu: rank, su_dt, sh0, sh1; [25..27] shu_off, tu_beg, tu_end
+    ;;   [28..31] td: rank, sd_dt, sh0, sh1; [32..34] shd_off, td_beg, td_end  (total 35 i64 = 280 B)
+    ;; out (>= 96 B = 12 i64):
+    ;;   [0..3] dst_pgu, dst_sgu, dst_pdn, dst_sdn
+    ;;   [4..5] g_off, g_len; [6..7] u_off, u_len; [8..9] d_off, d_len
+    ;;   [10] gu_q_n, [11] dn_q_n.
+    ;; Returns 0 ok, -1 ERR_NOT_FOUND (missing expert), -2 ERR_INVALID_ARG (bad shape/dtype/rank/buf).
+    (def c8d1_dn_moe_expert_step ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (slice-len in) 280) (< (slice-len out) 96)) (return -2))
+      (let ((ig i64 (load-u64 in 88)) (iu i64 (load-u64 in 96)) (id i64 (load-u64 in 104)))
+        (if (or (< ig 0) (< iu 0) (< id 0)) (return -1))
+        (let ((e i64 (load-u64 in 0)) (ui i64 (load-u64 in 8)) (ud i64 (load-u64 in 16)))
+          (if (or (< e 0) (<= ui 0) (<= ud 0)
+                  (u> (load-u64 in 152) (load-u64 in 160))
+                  (u> (load-u64 in 208) (load-u64 in 216))
+                  (u> (load-u64 in 264) (load-u64 in 272))
+                  (!= (load-u64 in 112) 2) (< (load-u64 in 120) 0)
+                  (!= (load-u64 in 128) ui) (!= (load-u64 in 136) ud)
+                  (!= (load-u64 in 168) 2) (< (load-u64 in 176) 0)
+                  (!= (load-u64 in 184) ui) (!= (load-u64 in 192) ud)
+                  (!= (load-u64 in 224) 2) (< (load-u64 in 232) 0)
+                  (!= (load-u64 in 240) ud) (!= (load-u64 in 248) ui))
+            (return -2))
+          (put-u64! out 0 (+ (load-u64 in 24) (shl (* e (load-u64 in 56)) 2)))
+          (put-u64! out 8 (+ (load-u64 in 32) (shl (* e (load-u64 in 72)) 2)))
+          (put-u64! out 16 (+ (load-u64 in 40) (shl (* e (load-u64 in 64)) 2)))
+          (put-u64! out 24 (+ (load-u64 in 48) (shl (* e (load-u64 in 80)) 2)))
+          (put-u64! out 32 (+ (load-u64 in 144) (load-u64 in 152)))
+          (put-u64! out 40 (- (load-u64 in 160) (load-u64 in 152)))
+          (put-u64! out 48 (+ (load-u64 in 200) (load-u64 in 208)))
+          (put-u64! out 56 (- (load-u64 in 216) (load-u64 in 208)))
+          (put-u64! out 64 (+ (load-u64 in 256) (load-u64 in 264)))
+          (put-u64! out 72 (- (load-u64 in 272) (load-u64 in 264)))
+          (put-u64! out 80 (shl (* ui (shr ud 7)) 5))
+          (put-u64! out 88 (shl (* ud (shr ui 7)) 5))
+          (return 0))))))

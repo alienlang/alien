@@ -6,6 +6,9 @@
  * thin C11 CUDA driver & stream-workspace wrappers. Pure-CPU validation,
  * dtype/alignment/window-disjointness/aliasing checks and row-chunk/grid
  * planning live in ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln (w4c_dcn_*).
+ * Wave C8D-1 verb classification, parse/launch descriptors, f32 validation,
+ * and stream-workspace/graveyard planning live in
+ * ext/ml/kernels/rt_c8d1_dcn_hstu_rq_leaves.aln (c8d1_dcn_*).
  * Pure-Alien PTX overlay (rt_cuda_dcn_prod_ptx.h) is emitted at build time
  * from ext/ml/kernels/emit_dcn_prod.aln (0 .local, 0 spills, 0 B stack).
  * ------------------------------------------------------------------------- */
@@ -17,13 +20,27 @@
 #ifndef ALIEN_ML_HAVE_W4C_LEAVES
 #error "rt_cuda_dcn_prod.h requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_qwen3_dcn_leaves.o on PTX builds"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D1_LEAVES
+#error "rt_cuda_dcn_prod.h requires -DALIEN_ML_HAVE_C8D1_LEAVES + rt_c8d1_dcn_hstu_rq_leaves.o on PTX builds"
+#endif
 #include "rt_cuda_dcn_prod_ptx.h"
 #endif
 
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
+#ifndef ALIEN_ML_HAVE_C8D1_LEAVES
+#error "rt_cuda_dcn_prod.h requires -DALIEN_ML_HAVE_C8D1_LEAVES + rt_c8d1_dcn_hstu_rq_leaves.o"
+#endif
 extern int64_t w4c_dcn_grave_next_cap(int64_t ng, int64_t cg, int64_t add_n, int64_t esz);
 extern int64_t w4c_dcn_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
                                uint8_t *out, int64_t out_len);
+extern int64_t c8d1_dcn_check_ensure(int64_t is_cuda, int64_t loaded, int64_t is_mock, int64_t is_cap);
+extern int64_t c8d1_dcn_classify_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d1_dcn_prep_req(int64_t op, const uint8_t *ints, int64_t ilen, int64_t i64_0,
+                                 const uint8_t *f32s, int64_t flen, int64_t sm_count, uint8_t *req, int64_t rlen);
+extern int64_t c8d1_dcn_build_launch(int64_t op, const uint8_t *pl, int64_t plen, uint8_t *out, int64_t olen);
+extern int64_t c8d1_dcn_ws_plan(uint8_t *ws, int64_t wlen, uint8_t *grave, int64_t glen,
+                                const uint8_t *ls, int64_t lslen, const uint8_t *cg, int64_t cgl,
+                                uint8_t *io, int64_t iolen, uint8_t *fout, int64_t flen);
 #endif
 
 #define RT_DCN_CNT_SLOTS 4096u
@@ -33,6 +50,7 @@ extern int64_t w4c_dcn_plan_op(const uint8_t *req, int64_t req_len, const uint8_
 #define RT_DCN_MAX_B (INT32_MAX - 1024)
 #define RT_DCN_MAX_STREAM_WS                                                                                           \
     32 /* > 15 user + default + comm streams (C4 X-5: 16 refused DCN/multi-task work on the 17th live stream) */
+#define RT_DCN_NFN 19
 _Static_assert(RT_DCN_MT_CNT == 4095u && RT_DCN_MAX_ROW_CHUNKS == 64 && RT_DCN_MAX_DIM == 16777216 &&
                    RT_DCN_MAX_B == 2147482623,
                "DcnConsts");
@@ -47,6 +65,7 @@ typedef struct {
     size_t part_floats;
     RtGraphUses uses;
 } RtDcnStreamWs;
+
 /* A retired buffer and the captures that may still replay into it. */
 typedef struct {
     CUdeviceptr ptr;
@@ -55,11 +74,17 @@ typedef struct {
 
 typedef struct {
     CUmodule mod;
-    CUfunction cross_fwd[2], cross_bwd[2][2], add3[3], mt_bce[2], preproc[2][2], att_fwd[2], att_bwd[2];
+    CUfunction fns[RT_DCN_NFN];
     int sm_count, n_ws, n_grave, cap_grave;
     RtDcnStreamWs ws[RT_DCN_MAX_STREAM_WS];
     RtDcnGrave *grave;
 } RtDcnProdCtx;
+
+_Static_assert(sizeof(RtDcnStreamWs) == 48 && offsetof(RtDcnStreamWs, part) == 16 &&
+                   offsetof(RtDcnStreamWs, part_floats) == 24 && offsetof(RtDcnStreamWs, uses) == 32,
+               "RtDcnStreamWs layout must match c8d1_dcn_ws_plan");
+_Static_assert(sizeof(RtDcnGrave) == 24 && offsetof(RtDcnGrave, uses) == 8,
+               "RtDcnGrave layout must match c8d1_dcn_ws_plan");
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 static void rt_cuda_dcn_prod_teardown(void *vst) {
@@ -103,15 +128,17 @@ static bool rt_dcn_fail(char *errcode, const char *code, char *errbuf, size_t er
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
 static RtDcnProdCtx *rt_cuda_ensure_dcn_prod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.dcn_prod) return (RtDcnProdCtx *)st->cu.dcn_prod;
-    if (!st->is_cuda || !st->cu.loaded) {
+    int64_t chk = c8d1_dcn_check_ensure(st->is_cuda ? 1 : 0, st->cu.loaded ? 1 : 0, st->cu.is_mock ? 1 : 0,
+                                        st->cu.is_capturing ? 1 : 0);
+    if (chk == -1) {
         rt_dcn_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "CUDA not initialized");
         return NULL;
     }
-    if (st->cu.is_mock) {
+    if (chk == -2) {
         rt_dcn_fail(errcode, "ERR_UNSUPPORTED", errbuf, errsz, "fused DCN/DIN kernels require a physical CUDA backend");
         return NULL;
     }
-    if (st->cu.is_capturing) {
+    if (chk == -3) {
         rt_dcn_fail(errcode, "ERR_CAPTURE", errbuf, errsz,
                     "DCN/DIN module must be warmed up before CUDA Graph capture");
         return NULL;
@@ -131,32 +158,17 @@ static RtDcnProdCtx *rt_cuda_ensure_dcn_prod(RtState *st, char *errcode, char *e
         rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(dcn_prod) failed: %d", (int)r);
         return NULL;
     }
-    static const char *const names[] = {"alien_dcn_cross_fwd_f32",
-                                        "alien_dcn_cross_fwd_bf16",
-                                        "alien_dcn_cross_bwd_f32_s",
-                                        "alien_dcn_cross_bwd_f32_v",
-                                        "alien_dcn_cross_bwd_bf16_s",
-                                        "alien_dcn_cross_bwd_bf16_v",
-                                        "alien_dcn_add3_f32",
-                                        "alien_dcn_add3_bf16",
-                                        "alien_dcn_add3_bf16_af32",
-                                        "alien_mt_bce_f32",
-                                        "alien_mt_bce_bf16",
-                                        "alien_dense_preproc_f32_f32",
-                                        "alien_dense_preproc_f32_bf16",
-                                        "alien_dense_preproc_bf16_f32",
-                                        "alien_dense_preproc_bf16_bf16",
-                                        "alien_seq_attn_fwd_f32",
-                                        "alien_seq_attn_fwd_bf16",
-                                        "alien_seq_attn_bwd_f32",
-                                        "alien_seq_attn_bwd_bf16"};
-    CUfunction *slots[] = {&cx->cross_fwd[0],    &cx->cross_fwd[1],    &cx->cross_bwd[0][0], &cx->cross_bwd[0][1],
-                           &cx->cross_bwd[1][0], &cx->cross_bwd[1][1], &cx->add3[0],         &cx->add3[1],
-                           &cx->add3[2],         &cx->mt_bce[0],       &cx->mt_bce[1],       &cx->preproc[0][0],
-                           &cx->preproc[0][1],   &cx->preproc[1][0],   &cx->preproc[1][1],   &cx->att_fwd[0],
-                           &cx->att_fwd[1],      &cx->att_bwd[0],      &cx->att_bwd[1]};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (st->cu.cuModuleGetFunction(slots[i], cx->mod, names[i]) != CUDA_SUCCESS) {
+    static const char *const names[RT_DCN_NFN] = {
+        "alien_dcn_cross_fwd_f32",     "alien_dcn_cross_fwd_bf16",      "alien_dcn_cross_bwd_f32_s",
+        "alien_dcn_cross_bwd_f32_v",   "alien_dcn_cross_bwd_bf16_s",    "alien_dcn_cross_bwd_bf16_v",
+        "alien_dcn_add3_f32",          "alien_dcn_add3_bf16",           "alien_dcn_add3_bf16_af32",
+        "alien_mt_bce_f32",            "alien_mt_bce_bf16",             "alien_dense_preproc_f32_f32",
+        "alien_dense_preproc_f32_bf16", "alien_dense_preproc_bf16_f32", "alien_dense_preproc_bf16_bf16",
+        "alien_seq_attn_fwd_f32",      "alien_seq_attn_fwd_bf16",       "alien_seq_attn_bwd_f32",
+        "alien_seq_attn_bwd_bf16",
+    };
+    for (int i = 0; i < RT_DCN_NFN; ++i) {
+        if (st->cu.cuModuleGetFunction(&cx->fns[i], cx->mod, names[i]) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(cx->mod);
             free(cx);
             rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed", names[i]);
@@ -173,16 +185,6 @@ static RtDcnProdCtx *rt_cuda_ensure_dcn_prod(RtState *st, char *errcode, char *e
 #endif
 }
 
-static bool rt_dcn_stream_live(const RtState *st, CUstream s) {
-    if (s == st->cu.stream) return true;
-    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
-    if (!ss) return false;
-    if (s == ss->default_stream || rt_streams_is_comm(ss, s)) return true;
-    for (int i = 1; i < RT_MAX_STREAMS; ++i)
-        if (ss->stream_used[i] && ss->streams[i] == s) return true;
-    return false;
-}
-
 static bool rt_dcn_grave_reserve(RtDcnProdCtx *cx, int n) {
     if (!cx) return false;
     int64_t nc = w4c_dcn_grave_next_cap(cx->n_grave, cx->cap_grave, n, (int64_t)sizeof(RtDcnGrave));
@@ -197,76 +199,79 @@ static bool rt_dcn_grave_reserve(RtDcnProdCtx *cx, int n) {
 
 static RtDcnStreamWs *rt_dcn_ws(RtState *st, RtDcnProdCtx *cx, size_t part_floats, char *errcode, char *errbuf,
                                 size_t errsz) {
-    if (cx->n_grave > 0 && !st->cu.is_capturing) {
-        for (int i = 0; i < cx->n_grave;) {
-            if (cx->grave[i].ptr && rt_cgraph_uses_live(st, cx->grave[i].uses)) {
-                ++i;
-                continue;
-            }
-            if (cx->grave[i].ptr) rt_cuda_free_quiesced(st, cx->grave[i].ptr);
-            cx->grave[i] = cx->grave[--cx->n_grave];
-        }
+    uint64_t ls[RT_MAX_STREAMS + 3];
+    int nls = 0;
+    ls[nls++] = (uint64_t)(uintptr_t)st->cu.stream;
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    if (ss) {
+        ls[nls++] = (uint64_t)(uintptr_t)ss->default_stream;
+        if (ss->comm_stream) ls[nls++] = (uint64_t)(uintptr_t)ss->comm_stream;
+        for (int i = 1; i < RT_MAX_STREAMS; ++i)
+            if (ss->stream_used[i]) ls[nls++] = (uint64_t)(uintptr_t)ss->streams[i];
     }
-    RtDcnStreamWs *w = NULL;
-    for (int i = 0; i < cx->n_ws; ++i)
-        if (cx->ws[i].stream == st->cu.stream) {
-            w = &cx->ws[i];
-            break;
-        }
-    if (w && (part_floats == 0 || (w->part && w->part_floats >= part_floats))) {
+    int64_t cgm = (int64_t)((uint64_t)sizeof(RtCudaGraph) | ((uint64_t)offsetof(RtCudaGraph, in_use) << 16) |
+                            ((uint64_t)offsetof(RtCudaGraph, cap_seq) << 32));
+    int64_t io[14] = {cx->n_ws, cx->n_grave, (int64_t)(uint64_t)(uintptr_t)st->cu.stream, (int64_t)part_floats,
+                      st->cu.is_capturing ? 1 : 0, nls, cgm, RT_MAX_CGRAPHS, -1, -1, 0, 0, 0, 0};
+    RtDcnGrave dummy_gr = {0, {0, 0}};
+    uint64_t free_ptrs[64];
+    int64_t rc;
+    do {
+        rc = c8d1_dcn_ws_plan((uint8_t *)cx->ws, (int64_t)sizeof(cx->ws),
+                              cx->grave ? (uint8_t *)cx->grave : (uint8_t *)&dummy_gr,
+                              cx->grave ? (int64_t)((size_t)cx->n_grave * sizeof(RtDcnGrave)) : 0,
+                              (const uint8_t *)ls, (int64_t)sizeof(ls), (const uint8_t *)st->cgraphs,
+                              (int64_t)sizeof(st->cgraphs), (uint8_t *)io, (int64_t)sizeof(io),
+                              (uint8_t *)free_ptrs, (int64_t)sizeof(free_ptrs));
+        cx->n_grave = (int)io[1];
+        for (int64_t i = 0; i < io[11]; ++i)
+            rt_cuda_free_quiesced(st, (CUdeviceptr)free_ptrs[i]);
+    } while (rc == 4); /* Resume the sweep at io[13] before any allocation. */
+    if (rc == 1) {
+        RtDcnStreamWs *w = &cx->ws[io[8]];
         rt_cgraph_note_use(st, &w->uses);
         return w;
     }
-    if (st->cu.is_capturing) {
+    if (rc == -1) {
         rt_dcn_fail(errcode, "ERR_CAPTURE", errbuf, errsz, "DCN/multi-task workspace must be warmed up before capture");
         return NULL;
     }
-    if (!w) {
-        RtDcnStreamWs *dead = NULL;
-        for (int i = 0; i < cx->n_ws && !w; ++i) {
-            if (rt_dcn_stream_live(st, cx->ws[i].stream)) continue;
-            if (!rt_cgraph_uses_live(st, cx->ws[i].uses))
-                w = &cx->ws[i];
-            else if (!dead)
-                dead = &cx->ws[i];
-        }
-        if (w) {
-            w->stream = st->cu.stream;
-            w->uses = (RtGraphUses){0, 0};
-        } else if (cx->n_ws < RT_DCN_MAX_STREAM_WS)
-            dead = NULL;
-        else if (!dead) {
-            rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "too many streams used with DCN/multi-task kernels");
+    if (rc == -2) {
+        rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "too many streams used with DCN/multi-task kernels");
+        return NULL;
+    }
+    if (rc < 0) {
+        rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN partial workspace size overflow");
+        return NULL;
+    }
+    RtDcnStreamWs *w = (io[8] >= 0) ? &cx->ws[io[8]] : NULL;
+    if (rc == 3) {
+        RtDcnStreamWs *dead = (io[9] >= 0) ? &cx->ws[io[9]] : NULL;
+        if (dead && !rt_dcn_grave_reserve(cx, 2)) {
+            rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN graveyard alloc failed");
             return NULL;
         }
-        if (!w) {
-            if (dead && !rt_dcn_grave_reserve(cx, 2)) {
-                rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN graveyard alloc failed");
-                return NULL;
-            }
-            CUdeviceptr c = 0;
-            if (st->cu.cuMemAlloc_v2(&c, (size_t)RT_DCN_CNT_SLOTS * 4u) != CUDA_SUCCESS || !c) {
-                rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN counter workspace alloc failed");
-                return NULL;
-            }
-            if (st->cu.cuMemsetD32Async(c, 0u, RT_DCN_CNT_SLOTS, st->cu.stream) != CUDA_SUCCESS) {
-                rt_cuda_free_quiesced(st, c);
-                rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "DCN counter workspace memset failed");
-                return NULL;
-            }
-            if (dead) {
-                if (dead->cnt) cx->grave[cx->n_grave++] = (RtDcnGrave){dead->cnt, dead->uses};
-                if (dead->part) cx->grave[cx->n_grave++] = (RtDcnGrave){dead->part, dead->uses};
-                w = dead;
-            } else
-                w = &cx->ws[cx->n_ws++];
-            *w = (RtDcnStreamWs){st->cu.stream, c, 0, 0, {0, 0}};
+        CUdeviceptr c = 0;
+        if (st->cu.cuMemAlloc_v2(&c, (size_t)RT_DCN_CNT_SLOTS * 4u) != CUDA_SUCCESS || !c) {
+            rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN counter workspace alloc failed");
+            return NULL;
         }
+        if (st->cu.cuMemsetD32Async(c, 0u, RT_DCN_CNT_SLOTS, st->cu.stream) != CUDA_SUCCESS) {
+            rt_cuda_free_quiesced(st, c);
+            rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "DCN counter workspace memset failed");
+            return NULL;
+        }
+        if (dead) {
+            if (dead->cnt) cx->grave[cx->n_grave++] = (RtDcnGrave){dead->cnt, dead->uses};
+            if (dead->part) cx->grave[cx->n_grave++] = (RtDcnGrave){dead->part, dead->uses};
+            w = dead;
+        } else {
+            w = &cx->ws[cx->n_ws++];
+        }
+        *w = (RtDcnStreamWs){st->cu.stream, c, 0, 0, {0, 0}};
     }
-    if (part_floats == 0 || (w->part && w->part_floats >= part_floats)) return w;
-    size_t nf = w->part_floats * 2;
-    if (nf < part_floats) nf = part_floats;
-    nf = (nf + 65535u) & ~(size_t)65535u;
+    size_t nf = (size_t)(uint64_t)io[10];
+    if (nf == 0) return w;
     if (!rt_dcn_grave_reserve(cx, 1)) {
         rt_dcn_fail(errcode, "ERR_OOM", errbuf, errsz, "DCN graveyard alloc failed");
         return NULL;
@@ -282,165 +287,6 @@ static RtDcnStreamWs *rt_dcn_ws(RtState *st, RtDcnProdCtx *cx, size_t part_float
     return w;
 }
 
-static bool rt_dcn_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void **params,
-                          const char *what, char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, 1u, bx, by, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "%s launch failed: %d", what, (int)r);
-    st->cuda_launches++;
-    return true;
-}
-
-static bool rt_dcn_plan(const W4cReq *req, const RtSlot *const *s, int ns, W4cPlan *pl, char *errcode, char *errbuf,
-                        size_t errsz, const char *msg) {
-    memset(pl, 0, sizeof(*pl));
-    W4cSlot ws[10];
-    for (int i = 0; i < ns; ++i)
-        ws[i] = w4c_pack_slot(s[i], false);
-    if (w4c_dcn_plan_op((const uint8_t *)req, (int64_t)sizeof(*req), (const uint8_t *)ws,
-                        (int64_t)((size_t)ns * sizeof(W4cSlot)), (uint8_t *)pl, (int64_t)sizeof(*pl)) < 0)
-        return rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s", msg);
-    return true;
-}
-
-static bool rt_dcn_cross_fwd(RtState *st, RtSlot *x0, RtSlot *xl, RtSlot *h, RtSlot *bias, RtSlot *out, int32_t B,
-                             int32_t Dx, char *errcode, char *errbuf, size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4cReq req = {.op = 0, .p = {B, Dx, cx->sm_count}};
-    const RtSlot *all[5] = {out, x0, xl, h, bias};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 5, &pl, errcode, errbuf, errsz,
-                     "DCNV2_CROSS_FWD: invalid dims, dtypes, slots, or aliasing"))
-        return false;
-    int32_t vec = (int32_t)pl.v[0];
-    CUdeviceptr p0 = x0->dev_ptr, p1 = xl->dev_ptr, p2 = h->dev_ptr, p3 = bias->dev_ptr, p4 = out->dev_ptr;
-    void *params[8] = {&p0, &p1, &p2, &p3, &p4, &B, &Dx, &vec};
-    return rt_dcn_launch(st, cx->cross_fwd[pl.fn], (unsigned)pl.gx, 1u, 256u, 1u, params, "DCNV2_CROSS_FWD", errcode,
-                         errbuf, errsz);
-}
-
-static bool rt_dcn_cross_bwd(RtState *st, RtSlot *gres, RtSlot *gp, RtSlot *x0, RtSlot *h, RtSlot *bias, RtSlot *gout,
-                             RtSlot *dh, RtSlot *dx0, RtSlot *db, int32_t B, int32_t Dx, int32_t accum, char *errcode,
-                             char *errbuf, size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4cReq req = {.op = 1, .p = {B, Dx, accum, cx->sm_count}};
-    const RtSlot *all[9] = {gout, dh, dx0, db, gres, gp, x0, h, bias};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 9, &pl, errcode, errbuf, errsz,
-                     "DCNV2_CROSS_BWD: invalid dims, dtypes, slots, or aliasing"))
-        return false;
-    RtDcnStreamWs *ws = rt_dcn_ws(st, cx, (size_t)pl.v[1], errcode, errbuf, errsz);
-    if (!ws) return false;
-    int32_t rows = (int32_t)pl.v[0], flags = (int32_t)pl.flags;
-    CUdeviceptr p0 = gres->dev_ptr, p1 = gp ? gp->dev_ptr : 0, p2 = x0->dev_ptr, p3 = h->dev_ptr, p4 = bias->dev_ptr,
-                p5 = gout ? gout->dev_ptr : 0, p6 = dh->dev_ptr, p7 = dx0->dev_ptr, p8 = ws->part, p9 = ws->cnt,
-                p10 = db->dev_ptr;
-    void *params[15] = {&p0, &p1, &p2, &p3, &p4, &p5, &p6, &p7, &p8, &p9, &p10, &B, &Dx, &rows, &flags};
-    return rt_dcn_launch(st, cx->cross_bwd[pl.fn][pl.v[2]], (unsigned)pl.gx, (unsigned)pl.gy, 32u, 8u, params,
-                         "DCNV2_CROSS_BWD", errcode, errbuf, errsz);
-}
-
-static bool rt_dcn_add3(RtState *st, RtSlot *a, RtSlot *b, RtSlot *c, RtSlot *out, int64_t n, char *errcode,
-                        char *errbuf, size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4cReq req = {.op = 2, .p = {n, cx->sm_count}};
-    const RtSlot *all[4] = {a, b, c, out};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 4, &pl, errcode, errbuf, errsz, "DCN_ADD3: invalid dtypes, sizes, or aliasing"))
-        return false;
-    int32_t has_c = (int32_t)pl.flags, vec = (int32_t)pl.v[0];
-    CUdeviceptr p0 = a->dev_ptr, p1 = b->dev_ptr, p2 = c ? c->dev_ptr : 0, p3 = out->dev_ptr;
-    void *params[7] = {&p0, &p1, &p2, &p3, &n, &has_c, &vec};
-    return rt_dcn_launch(st, cx->add3[pl.fn], (unsigned)pl.gx, 1u, 256u, 1u, params, "DCN_ADD3", errcode, errbuf,
-                         errsz);
-}
-
-static bool rt_dcn_multitask_bce(RtState *st, RtSlot *logits, RtSlot *labels, RtSlot *mask, RtSlot *params_s,
-                                 RtSlot *dlogits, RtSlot *loss, int32_t B, int32_t K, char *errcode, char *errbuf,
-                                 size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4cReq req = {.op = 3, .p = {B, K}};
-    const RtSlot *all[6] = {dlogits, loss, logits, labels, mask, params_s};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 6, &pl, errcode, errbuf, errsz,
-                     "MULTITASK_BCE_FWD_BWD: invalid dims, dtypes, slots, or aliasing"))
-        return false;
-    RtDcnStreamWs *ws = rt_dcn_ws(st, cx, 0, errcode, errbuf, errsz);
-    if (!ws) return false;
-    int32_t flags = (int32_t)pl.flags;
-    CUdeviceptr p0 = logits->dev_ptr, p1 = labels->dev_ptr, p2 = mask ? mask->dev_ptr : 0, p3 = params_s->dev_ptr,
-                p4 = dlogits ? dlogits->dev_ptr : 0, p5 = loss->dev_ptr, p6 = ws->cnt + (CUdeviceptr)RT_DCN_MT_CNT * 4u;
-    void *params[10] = {&p0, &p1, &p2, &p3, &p4, &p5, &p6, &B, &K, &flags};
-    return rt_dcn_launch(st, cx->mt_bce[pl.fn], (unsigned)pl.gx, 1u, (unsigned)pl.bx, 1u, params,
-                         "MULTITASK_BCE_FWD_BWD", errcode, errbuf, errsz);
-}
-
-static bool rt_dcn_dense_preproc(RtState *st, RtSlot *x, RtSlot *scale, RtSlot *shift, RtSlot *out, int32_t B,
-                                 int32_t F, float lo, float hi, int32_t uflags, char *errcode, char *errbuf,
-                                 size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4cReq req = {.op = 4, .p = {B, F, uflags, (lo <= hi) ? 1 : 0, cx->sm_count}};
-    const RtSlot *all[4] = {out, x, scale, shift};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 4, &pl, errcode, errbuf, errsz,
-                     "DENSE_PREPROC_FWD: invalid dims, dtypes, flags, or aliasing"))
-        return false;
-    int32_t flags = (int32_t)pl.flags, vec = (int32_t)pl.v[0];
-    CUdeviceptr p0 = x->dev_ptr, p1 = scale ? scale->dev_ptr : 0, p2 = shift ? shift->dev_ptr : 0, p3 = out->dev_ptr;
-    void *params[10] = {&p0, &p1, &p2, &p3, &B, &F, &lo, &hi, &flags, &vec};
-    return rt_dcn_launch(st, cx->preproc[pl.fn >> 1][pl.fn & 1u], (unsigned)pl.gx, 1u, 256u, 1u, params,
-                         "DENSE_PREPROC_FWD", errcode, errbuf, errsz);
-}
-
-static bool rt_dcn_seq_attn_fwd(RtState *st, RtSlot *q, int32_t q_ld, int32_t q_off, RtSlot *k, RtSlot *v, RtSlot *cu,
-                                RtSlot *out, int32_t out_ld, int32_t out_off, RtSlot *lse, int32_t B, int32_t D,
-                                float scale, char *errcode, char *errbuf, size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    if (!isfinite(scale))
-        return rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "SEQ_ATTN_POOL_FWD needs a finite f32 scale");
-    W4cReq req = {.op = 5, .p = {q_ld, q_off, out_ld, out_off, B, D}};
-    const RtSlot *all[6] = {q, k, v, cu, out, lse};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 6, &pl, errcode, errbuf, errsz,
-                     "SEQ_ATTN_POOL_FWD: invalid windows, dtypes, slots, or aliasing"))
-        return false;
-    int32_t nrows = (int32_t)pl.v[0], vec = (int32_t)pl.v[1];
-    CUdeviceptr p0 = q->dev_ptr, p1 = k->dev_ptr, p2 = v->dev_ptr, p3 = cu->dev_ptr, p4 = out->dev_ptr,
-                p5 = lse ? lse->dev_ptr : 0;
-    void *params[15] = {&p0, &q_ld, &q_off, &p1, &p2, &p3, &p4, &out_ld, &out_off, &p5, &B, &D, &nrows, &scale, &vec};
-    return rt_dcn_launch(st, cx->att_fwd[pl.fn], (unsigned)pl.gx, 1u, 128u, 1u, params, "SEQ_ATTN_POOL_FWD", errcode,
-                         errbuf, errsz);
-}
-
-static bool rt_dcn_seq_attn_bwd(RtState *st, RtSlot *q, int32_t q_ld, int32_t q_off, RtSlot *k, RtSlot *v, RtSlot *cu,
-                                RtSlot *out, int32_t out_ld, int32_t out_off, RtSlot *dout, int32_t dout_ld,
-                                int32_t dout_off, RtSlot *lse, RtSlot *dq, int32_t dq_ld, int32_t dq_off, RtSlot *dk,
-                                RtSlot *dv, int32_t B, int32_t D, float scale, int32_t accum_dq, char *errcode,
-                                char *errbuf, size_t errsz) {
-    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    if (!isfinite(scale))
-        return rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "SEQ_ATTN_POOL_BWD needs a finite f32 scale");
-    W4cReq req = {.op = 6, .p = {q_ld, q_off, out_ld, out_off, dout_ld, dout_off, dq_ld, dq_off, B, D, accum_dq}};
-    const RtSlot *all[10] = {q, k, v, cu, out, dout, lse, dq, dk, dv};
-    W4cPlan pl;
-    if (!rt_dcn_plan(&req, all, 10, &pl, errcode, errbuf, errsz,
-                     "SEQ_ATTN_POOL_BWD: invalid windows, dtypes, slots, or aliasing"))
-        return false;
-    int32_t nrows = (int32_t)pl.v[0], vec = (int32_t)pl.v[1], flags = (int32_t)pl.flags;
-    CUdeviceptr p0 = q->dev_ptr, p1 = k->dev_ptr, p2 = v->dev_ptr, p3 = cu->dev_ptr, p4 = out->dev_ptr,
-                p5 = dout->dev_ptr, p6 = lse->dev_ptr, p7 = dq->dev_ptr, p8 = dk->dev_ptr, p9 = dv->dev_ptr;
-    void *params[24] = {&p0, &q_ld, &q_off, &p1,     &p2, &p3, &p4, &out_ld, &out_off, &p5,    &dout_ld, &dout_off,
-                        &p6, &p7,   &dq_ld, &dq_off, &p8, &p9, &B,  &D,      &nrows,   &scale, &flags,   &vec};
-    return rt_dcn_launch(st, cx->att_bwd[pl.fn], (unsigned)pl.gx, 1u, 128u, 1u, params, "SEQ_ATTN_POOL_BWD", errcode,
-                         errbuf, errsz);
-}
-
 static bool rt_dcn_opt_slot(RtState *st, const char *tok, RtSlot **out) {
     uint64_t h = 0;
     if (!rt_parse_u64(tok, &h)) return false;
@@ -452,15 +298,16 @@ static bool rt_dcn_opt_slot(RtState *st, const char *tok, RtSlot **out) {
     return *out != NULL;
 }
 
-static bool rt_dcn_ints(char **toks, int first, int n, int32_t *out) {
-    for (int i = 0; i < n; ++i) {
-        int v = 0;
-        if (!rt_parse_int(toks[first + i], &v)) return false;
-        out[i] = (int32_t)v;
-    }
-    return true;
-}
+typedef struct {
+    int64_t fn, gx, gy, bx, by, need_ws, part_floats;
+    int32_t d[3];
+    uint32_t nparams;
+    uint8_t tags[24];
+} RtDcnLaunchDesc;
 
+_Static_assert(sizeof(RtDcnLaunchDesc) == 96 && offsetof(RtDcnLaunchDesc, d) == 56 &&
+                   offsetof(RtDcnLaunchDesc, nparams) == 68 && offsetof(RtDcnLaunchDesc, tags) == 72,
+               "RtDcnLaunchDesc layout must match c8d1_dcn_build_launch");
 #endif
 
 static int rt_cuda_dcn_prod_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
@@ -478,111 +325,100 @@ static int rt_cuda_dcn_prod_try_dispatch(RtState *st, const char *verb, char **t
                 "dcn_prod requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_qwen3_dcn_leaves.o");
     return -1;
 #else
-    if (strcmp(verb, "DCNV2_CROSS_FWD") == 0) {
-        int32_t iv[2];
-        if (ntoks != 10 || !rt_dcn_ints(toks, 8, 2, iv)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "DCNV2_CROSS_FWD expects x0 xl h bias out B Dx");
-            return -1;
-        }
-        return rt_dcn_cross_fwd(st, rt_ext_slot(st, toks[3]), rt_ext_slot(st, toks[4]), rt_ext_slot(st, toks[5]),
-                                rt_ext_slot(st, toks[6]), rt_ext_slot(st, toks[7]), iv[0], iv[1], errcode, errbuf,
-                                errsz)
-                   ? 1
-                   : -1;
+    uint8_t vspec[64];
+    memset(vspec, 0, sizeof(vspec));
+    int64_t vrc = c8d1_dcn_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 36u), ntoks, vspec,
+                                         (int64_t)sizeof(vspec));
+    if (vrc == 0) return 0;
+    if (vrc < 0) {
+        rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "%s: invalid argument count", verb);
+        return -1;
     }
-    if (strcmp(verb, "DCNV2_CROSS_BWD") == 0) {
-        int32_t iv[3];
-        RtSlot *gp = NULL, *gout = NULL;
-        if (ntoks != 15 || !rt_dcn_ints(toks, 12, 3, iv) || !rt_dcn_opt_slot(st, toks[4], &gp) ||
-            !rt_dcn_opt_slot(st, toks[8], &gout)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz,
-                        "DCNV2_CROSS_BWD expects gres gp x0 h bias gout dh dx0 db B Dx accum");
-            return -1;
+    int op = (int)vspec[0], nargs = (int)vspec[1], nslots = (int)vspec[2];
+    RtSlot *slots[10] = {0};
+    int32_t ints[12] = {0};
+    int64_t i64_0 = 0;
+    float f32s[2] = {0.0f, 0.0f};
+    for (int i = 0; i < nargs; ++i) {
+        uint8_t sp = vspec[8 + i];
+        int kind = sp >> 4, idx = sp & 15;
+        const char *tok = toks[3 + i];
+        if (kind == 1) {
+            slots[idx] = rt_ext_slot(st, tok);
+        } else if (kind == 2) {
+            if (!rt_dcn_opt_slot(st, tok, &slots[idx])) {
+                rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "%s: invalid optional handle", verb);
+                return -1;
+            }
+        } else if (kind == 3) {
+            int iv = 0;
+            if (!rt_parse_int(tok, &iv)) {
+                rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "%s: invalid integer argument", verb);
+                return -1;
+            }
+            ints[idx] = (int32_t)iv;
+        } else if (kind == 4) {
+            if (!rt_parse_i64(tok, &i64_0)) {
+                rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "%s: invalid i64 argument", verb);
+                return -1;
+            }
+        } else if (kind == 5) {
+            if (!rt_ext_parse_f32(tok, &f32s[idx])) {
+                rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "%s: invalid f32 argument", verb);
+                return -1;
+            }
         }
-        return rt_dcn_cross_bwd(st, rt_ext_slot(st, toks[3]), gp, rt_ext_slot(st, toks[5]), rt_ext_slot(st, toks[6]),
-                                rt_ext_slot(st, toks[7]), gout, rt_ext_slot(st, toks[9]), rt_ext_slot(st, toks[10]),
-                                rt_ext_slot(st, toks[11]), iv[0], iv[1], iv[2], errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
     }
-    if (strcmp(verb, "DCN_ADD3") == 0) {
-        int64_t n = 0;
-        RtSlot *c = NULL;
-        if (ntoks != 8 || !rt_parse_i64(toks[7], &n) || !rt_dcn_opt_slot(st, toks[5], &c)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "DCN_ADD3 expects a b c out n");
-            return -1;
-        }
-        return rt_dcn_add3(st, rt_ext_slot(st, toks[3]), rt_ext_slot(st, toks[4]), c, rt_ext_slot(st, toks[6]), n,
-                           errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
+    RtDcnProdCtx *cx = rt_cuda_ensure_dcn_prod(st, errcode, errbuf, errsz);
+    if (!cx) return -1;
+    W4cReq req;
+    if (c8d1_dcn_prep_req(op, (const uint8_t *)ints, (int64_t)sizeof(ints), i64_0, (const uint8_t *)f32s,
+                          (int64_t)sizeof(f32s), cx->sm_count, (uint8_t *)&req, (int64_t)sizeof(req)) != 0) {
+        rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s needs a finite f32 scale", verb);
+        return -1;
     }
-    if (strcmp(verb, "MULTITASK_BCE_FWD_BWD") == 0) {
-        int32_t iv[2];
-        RtSlot *mask = NULL, *dl = NULL;
-        if (ntoks != 11 || !rt_dcn_ints(toks, 9, 2, iv) || !rt_dcn_opt_slot(st, toks[5], &mask) ||
-            !rt_dcn_opt_slot(st, toks[7], &dl)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz,
-                        "MULTITASK_BCE_FWD_BWD expects logits labels mask params dlogits loss B K");
-            return -1;
-        }
-        return rt_dcn_multitask_bce(st, rt_ext_slot(st, toks[3]), rt_ext_slot(st, toks[4]), mask,
-                                    rt_ext_slot(st, toks[6]), dl, rt_ext_slot(st, toks[8]), iv[0], iv[1], errcode,
-                                    errbuf, errsz)
-                   ? 1
-                   : -1;
+    W4cSlot wsl[10];
+    for (int i = 0; i < nslots; ++i) wsl[i] = w4c_pack_slot(slots[vspec[32 + i]], false);
+    W4cPlan pl;
+    memset(&pl, 0, sizeof(pl));
+    if (w4c_dcn_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)wsl,
+                        (int64_t)((size_t)nslots * sizeof(W4cSlot)), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+        rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s: invalid dims, dtypes, slots, or aliasing", verb);
+        return -1;
     }
-    if (strcmp(verb, "DENSE_PREPROC_FWD") == 0) {
-        int32_t iv[2], fl[1];
-        float lo = 0.0f, hi = 0.0f;
-        RtSlot *sc = NULL, *sf = NULL;
-        if (ntoks != 12 || !rt_dcn_ints(toks, 7, 2, iv) || !rt_ext_parse_f32(toks[9], &lo) ||
-            !rt_ext_parse_f32(toks[10], &hi) || !rt_dcn_ints(toks, 11, 1, fl) || !rt_dcn_opt_slot(st, toks[4], &sc) ||
-            !rt_dcn_opt_slot(st, toks[5], &sf)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz,
-                        "DENSE_PREPROC_FWD expects x scale shift out B F lo hi flags");
-            return -1;
-        }
-        return rt_dcn_dense_preproc(st, rt_ext_slot(st, toks[3]), sc, sf, rt_ext_slot(st, toks[6]), iv[0], iv[1], lo,
-                                    hi, fl[0], errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
+    RtDcnLaunchDesc ld;
+    if (c8d1_dcn_build_launch(op, (const uint8_t *)&pl, sizeof(pl), (uint8_t *)&ld, sizeof(ld)) < 0 ||
+        ld.nparams > sizeof(ld.tags) || (uint64_t)ld.fn >= RT_DCN_NFN) {
+        rt_dcn_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid DCN launch");
+        return -1;
     }
-    if (strcmp(verb, "SEQ_ATTN_POOL_FWD") == 0) {
-        int32_t a[2], o[2], bd[2];
-        float scale = 0.0f;
-        RtSlot *lse = NULL;
-        if (ntoks != 16 || !rt_dcn_ints(toks, 4, 2, a) || !rt_dcn_ints(toks, 10, 2, o) ||
-            !rt_dcn_ints(toks, 13, 2, bd) || !rt_ext_parse_f32(toks[15], &scale) ||
-            !rt_dcn_opt_slot(st, toks[12], &lse)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz,
-                        "SEQ_ATTN_POOL_FWD expects q q_ld q_off k v cu out out_ld out_off lse B D scale");
-            return -1;
-        }
-        return rt_dcn_seq_attn_fwd(st, rt_ext_slot(st, toks[3]), a[0], a[1], rt_ext_slot(st, toks[6]),
-                                   rt_ext_slot(st, toks[7]), rt_ext_slot(st, toks[8]), rt_ext_slot(st, toks[9]), o[0],
-                                   o[1], lse, bd[0], bd[1], scale, errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
+    RtDcnStreamWs *ws = NULL;
+    if (ld.need_ws) {
+        ws = rt_dcn_ws(st, cx, (size_t)(uint64_t)ld.part_floats, errcode, errbuf, errsz);
+        if (!ws) return -1;
     }
-    if (strcmp(verb, "SEQ_ATTN_POOL_BWD") == 0) {
-        int32_t a[2], o[2], g[2], dq[2], tail[2], acc[1];
-        float scale = 0.0f;
-        if (ntoks != 25 || !rt_dcn_ints(toks, 4, 2, a) || !rt_dcn_ints(toks, 10, 2, o) ||
-            !rt_dcn_ints(toks, 13, 2, g) || !rt_dcn_ints(toks, 17, 2, dq) || !rt_dcn_ints(toks, 21, 2, tail) ||
-            !rt_ext_parse_f32(toks[23], &scale) || !rt_dcn_ints(toks, 24, 1, acc)) {
-            rt_dcn_fail(errcode, "ERR_PARSE", errbuf, errsz, "SEQ_ATTN_POOL_BWD expects 22 args");
-            return -1;
-        }
-        return rt_dcn_seq_attn_bwd(st, rt_ext_slot(st, toks[3]), a[0], a[1], rt_ext_slot(st, toks[6]),
-                                   rt_ext_slot(st, toks[7]), rt_ext_slot(st, toks[8]), rt_ext_slot(st, toks[9]), o[0],
-                                   o[1], rt_ext_slot(st, toks[12]), g[0], g[1], rt_ext_slot(st, toks[15]),
-                                   rt_ext_slot(st, toks[16]), dq[0], dq[1], rt_ext_slot(st, toks[19]),
-                                   rt_ext_slot(st, toks[20]), tail[0], tail[1], scale, acc[0], errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
+    CUdeviceptr dp[10] = {0};
+    for (int i = 0; i < nslots; ++i) dp[i] = slots[i] ? slots[i]->dev_ptr : 0;
+    CUdeviceptr wsp[3] = {ws ? ws->part : 0, ws ? ws->cnt : 0,
+                          ws ? (ws->cnt + (CUdeviceptr)RT_DCN_MT_CNT * 4u) : 0};
+    void *params[24];
+    for (uint32_t i = 0; i < ld.nparams; ++i) {
+        int cat = ld.tags[i] >> 4, idx = ld.tags[i] & 15;
+        if (cat == 1) params[i] = &dp[idx];
+        else if (cat == 2) params[i] = &wsp[idx];
+        else if (cat == 3) params[i] = &ints[idx];
+        else if (cat == 4) params[i] = &i64_0;
+        else if (cat == 5) params[i] = &f32s[idx];
+        else params[i] = &ld.d[idx];
     }
-    return 0;
+    CUresult r = st->cu.cuLaunchKernel(cx->fns[ld.fn], (unsigned)ld.gx, (unsigned)ld.gy, 1u, (unsigned)ld.bx,
+                                       (unsigned)ld.by, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_dcn_fail(errcode, "ERR_CUDA", errbuf, errsz, "%s launch failed: %d", verb, (int)r);
+        return -1;
+    }
+    st->cuda_launches++;
+    return 1;
 #endif
 }
 
