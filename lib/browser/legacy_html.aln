@@ -16,10 +16,10 @@
   (import browser.aml_ast :as ast)
   (import browser.css_parse :as css)
   (import browser.legacy_parse :as lp) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-  ;; Out-of-line monomorphic `(map str str)` lookup returning `""` on miss.
-  (def- at-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (at-g m k) (get-or m k "")))
-  ;; Out-of-line monomorphic `(map str (list css/CompiledRule))` bucket lookup.
-  (def- ix-g ((m (map str (list css/CompiledRule))) (k str)) -> (list css/CompiledRule) (if (fx< (len k) 0) (ix-g m k) (get-or m k nil)))
+  ;; Out-of-line monomorphic `(map str str)` single-lookup returning `""` on miss.
+  (def- at-g ((m (map str str)) (k str)) -> str (if (fx< (len k) 0) (at-g m k) (let ((v (get m k))) (if (null v) "" v))))
+  ;; Out-of-line monomorphic `(map str (list css/CompiledRule))` single-lookup bucket fetch.
+  (def- ix-g ((m (map str (list css/CompiledRule))) (k str)) -> (list css/CompiledRule) (if (fx< (len k) 0) (ix-g m k) (let ((v (get m k))) (if (null v) nil v))))
 
   ;; Re-export cold LegacyNode / LegacyDoc types and parser entrypoints from browser.legacy_parse.
   (type LegacyNode lp/LegacyNode)

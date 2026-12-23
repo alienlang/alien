@@ -839,8 +839,9 @@
   (def- isqrt-go ((n i64) (x i64)) -> i64
     (let ((nx (fxshr (fx+ x (lim/lim-fxd n x)) 1))) (if (fx>= nx x) x (isqrt-go n nx))))
 
-  ;; Integer square root.
-  (def v17-isqrt ((n i64)) -> i64 (cond ((fx<= n 0) 0) ((fx< n 4) 1) (t (isqrt-go n (fxshr n 1)))))
+  ;; Exact integer square root (O(1) hardware f64sqrt + 1-step verify for n < 2^52; Newton fallback >= 2^52).
+  (def v17-isqrt ((n i64)) -> i64
+    (cond ((fx<= n 0) 0) ((fx< n 4) 1) ((fx< n 4503599627370496) (let ((r (f64->int (f64sqrt (f64 n))))) (cond ((fx> (fx* r r) n) (fx- r 1)) ((fx<= (fx* (fx+ r 1) (fx+ r 1)) n) (fx+ r 1)) (t r)))) (t (isqrt-go n (fxshr n 26)))))
 
   ;; Accumulate `k` UTF-8 continuation bytes from `i`, or -1 if invalid.
   (def- cont-bits ((s str) (i i64) (k i64) (acc i64)) -> i64

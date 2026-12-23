@@ -652,33 +652,24 @@
            (bad (cap-bad? (fx> (fxand a 16777216) 0) cur p 4194304)))
       (cons (not bad) (cons (if bad (fxor a 16777216) (fx+ a p)) (cdr b)))))
 
-  ;; Out-of-line monomorphic little-endian 32-bit pixel write helper.
-  (def- u8-s32! ((buf !u8-vec) (off i64) (px i64)) -> !u8-vec (u8-vec-set-u32 buf off px))
   ;; Pack opaque RGB channels `(r, g, b)` into a little-endian 32-bit RGBA word (`alpha = 255`).
-  (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
-    (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
-  ;; Fill little-endian RGBA pixels in `buf[off..end)` with constant word `px`.
+  (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64 (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+  ;; Fill little-endian RGBA pixels in `buf[off..end)` via 8B u64 stores (2 px/iter) + 4B tail.
   (def- fill-u32-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
+    (cond ((fx<= (fx+ off 8) end) (fill-u32-1! (u8-vec-set-u64 buf off (u64-or (u64-and px 4294967295) (u64-shl px 32))) (fx+ off 8) end px))
+          ((fx< off end) (u8-vec-set-u32 buf off px)) (t buf)))
+  ;; 6-param 2-lane SWAR straight-alpha blend row (single u32 load/store, zero TLS spills, exact div255).
+  (def- blend-row-alpha-tail! ((buf !u8-vec) (off i64) (end i64) (rb-s i64) (g-s i64) (inv i64)) -> !u8-vec
     (if (fx>= off end) buf
-      (fill-u32-1! (u8-s32! buf off px) (fx+ off 4) end px)))
-
-  ;; Fast straight-alpha blend row with hoisted `sr*sa` / `255-sa` and opaque fast path.
-  (def- blend-row-alpha-tail! ((buf !u8-vec) (off i64) (end i64) (rs i64) (gs i64) (bs i64) (inv i64)) -> !u8-vec
-    (if (fx>= off end) buf
-      (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
-             (nr (fxshr (fx* (fx+ (fx+ rs (fx* dr inv)) 128) 257) 16))
-             (ng (fxshr (fx* (fx+ (fx+ gs (fx* dg inv)) 128) 257) 16))
-             (nb (fxshr (fx* (fx+ (fx+ bs (fx* db inv)) 128) 257) 16)))
-        (blend-row-alpha-tail! (u8-s32! buf off (pack-le-opaque nr ng nb)) (fx+ off 4) end rs gs bs inv))))
-
+      (let* ((dp (u8-vec-u32-at buf off)) (trb (fx+ rb-s (fx* (fxand dp 16711935) inv))) (urb (fx+ trb (fxand (fxshr trb 8) 16711935)))
+             (tg (fx+ g-s (fx* (fxand (fxshr dp 8) 255) inv))) (ug (fx+ tg (fxshr tg 8))))
+        (blend-row-alpha-tail! (u8-vec-set-u32 buf off (fxor 4278190080 (fxor (fxand (fxshr urb 8) 16711935) (fxand ug 65280)))) (fx+ off 4) end rb-s g-s inv))))
   ;; Blend `cnt` pixels at byte offset `off` with packed LUT entry `ent = (sa<<32) | pack-le-opaque(r,g,b)`.
   (def- blend-row! ((buf !u8-vec) (off i64) (cnt i64) (ent i64)) -> !u8-vec
     (let ((sa (fxshr ent 32)))
-      (cond
-        ((or (fx<= cnt 0) (fx<= sa 0)) buf)
-        ((fx>= sa 255) (fill-u32-1! buf off (fx+ off (fxshl cnt 2)) (fxand ent 4294967295)))
-        (t (blend-row-alpha-tail! buf off (fx+ off (fxshl cnt 2))
-             (fx* (fxand ent 255) sa) (fx* (fxand (fxshr ent 8) 255) sa) (fx* (fxand (fxshr ent 16) 255) sa) (fx- 255 sa))))))
+      (cond ((or (fx<= cnt 0) (fx<= sa 0)) buf) ((fx>= sa 255) (fill-u32-1! buf off (fx+ off (fxshl cnt 2)) (fxand ent 4294967295)))
+            (t (let ((rs (fx+ (fx* (fxand ent 255) sa) 128)) (gs (fx+ (fx* (fxand (fxshr ent 8) 255) sa) 128)) (bs (fx+ (fx* (fxand (fxshr ent 16) 255) sa) 128)))
+                 (blend-row-alpha-tail! buf off (fx+ off (fxshl cnt 2)) (fxor rs (fxshl bs 16)) gs (fx- 255 sa)))))))
 
   ;; Pack big-endian RGBA + element opacity into LUT entry `(sa<<32) | pack-le-opaque(r,g,b)`.
   (def- rgba->ent ((rgba i64) (eff-op i64)) -> i64
@@ -718,7 +709,7 @@
 
   ;; Store or alpha-blend one precomputed LUT pixel entry `ent` at `off` (shared by linear & radial gradient row loops).
   (def- store-ent! ((buf !u8-vec) (off i64) (ent i64) (all-op bool)) -> !u8-vec
-    (if all-op (u8-s32! buf off (fxand ent 4294967295)) (blend-row! buf off 1 ent)))
+    (if all-op (u8-vec-set-u32 buf off (fxand ent 4294967295)) (blend-row! buf off 1 ent)))
 
   ;; Zero-division Q16 DDA linear-gradient row using precomputed LUT (opaque fast store or straight-alpha blend).
   (def- grad-dda-row! ((buf !u8-vec) (off i64) (end i64) (t-q16 i64) (dt-dx i64) (lut i64-vec) (all-op bool)) -> !u8-vec
