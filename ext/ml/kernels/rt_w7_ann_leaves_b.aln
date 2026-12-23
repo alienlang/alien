@@ -1,0 +1,741 @@
+;;; ext/ml/kernels/rt_w7_ann_leaves_b.aln -- Freestanding Typed Alien-S leaves (part B) for ext/ml/rt_ann_ops.h.
+;;;
+;;; Implements "ALIENANN" v1 persistence encoding (file header, 64-byte aligned section headers,
+;;; trailer, HNSW LNKU / IVF block sizing, path validation), full fail-closed binary load
+;;; validation (header, trailer, CRC32C match, section offsets, HNSW graph/level/link invariants,
+;;; IVF list sums, float32 finiteness, ID range & order checks, canonical link zero-padding),
+;;; and complete RPC verb/token/option parsers and validators (ANN_CREATE, ANN_LOAD, ANN_TRAIN,
+;;; ANN_ADD, ANN_SEARCH, ANN_EXPORT).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_ann_ops.h).
+(def xa-w7ab-layout-src ()
+  '(
+    ;; Matches RtAnnFileHdr (120 bytes; written at start of 128-byte header block).
+    (struct-layout W7AnnFileHdr
+      (magic u64) (version u32) (type u32) (metric u32) (flags u32)
+      (d i64) (ntotal i64) (nlist i64) (pq_m i64) (pq_nbits i64)
+      (hnsw_m i64) (hnsw_m0 i64) (hnsw_efc i64) (hnsw_max_level i64) (hnsw_entry i64)
+      (seed u64) (iters i64))
+
+    ;; Parsed section offsets and derived metadata from ANN_LOAD validation (128 bytes).
+    (struct-layout W7AnnLoadPlan
+      (off_ids i64) (off_vec i64) (off_lev i64) (off_l0 i64)
+      (off_lu i64) (off_cent i64) (off_lsiz i64) (off_cbk i64)
+      (off_code i64) (off_raw i64) (max_id i64) (ids_unsorted i64)
+      (total_blocks i64) (up_bytes i64) (vec_bytes i64) (end_off i64))
+
+    ;; Matches RtAnnList on 64-bit targets (48 bytes).
+    (struct-layout W7AnnListDescB
+      (n i64) (cap i64) (vec u64) (codes u64) (raw u64) (ids u64))
+
+    ;; Parsed ANN_CREATE configuration (88 bytes).
+    (struct-layout W7AnnCreateCfg
+      (type i64) (metric i64) (d i64) (nlist i64)
+      (pq_m i64) (pq_nbits i64) (store i64) (hnsw_m i64)
+      (efc i64) (seed i64) (iters i64))
+
+    ;; Parsed ANN_SEARCH configuration and validation output (96 bytes).
+    (struct-layout W7AnnSearchCfg
+      (nq i64) (k i64) (nprobe i64) (ef i64)
+      (rerank i64) (cnt i64) (outn i64) (filter_fbits i64)
+      (rr_rows i64) (has_filter i64) (has_rr_src i64) (pad i64))))
+
+;; Shared overflow, finiteness, section-reader, and strict decimal parsing helpers.
+(def xa-w7ab-util-src ()
+  '(
+    ;; Checked signed non-negative multiplication: returns a * b or -1 on negative/overflow.
+    (def- w7ab_mul2 ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (if (< p 0) (return -1))
+        (return p)))
+
+    ;; Checked non-negative triple product a * b * c or -1 on overflow.
+    (def- w7ab_mul3 ((a i64) (b i64) (c i64)) -> i64
+      (let ((ab i64 (call-leaf w7ab_mul2 a b)))
+        (if (< ab 0) (return -1))
+        (return (call-leaf w7ab_mul2 ab c))))
+
+    ;; Returns 1 iff all nfloats binary32 values starting at byte offset off in buf are finite.
+    (def- w7ab_finite_at ((buf (slice u8)) (off i64) (nfloats i64)) -> i64
+      (if (or (< off 0) (< nfloats 0) (< (len buf) 0)) (return 0))
+      (if (= nfloats 0) (return 1))
+      (let ((nb i64 (call-leaf w7ab_mul2 nfloats 4)))
+        (if (or (< nb 0) (slice-null? buf) (> nb (len buf)) (> off (- (len buf) nb))) (return 0))
+        (let ((i i64 0) (n2 i64 (bit-and nfloats -2)))
+          (while (< i n2)
+            (let* ((w i64 (load-u64 buf (+ off (shl i 2))))
+                   (lo i64 (bit-and w 2139095040))
+                   (hi i64 (bit-and (shr w 32) 2139095040)))
+              (if (or (= lo 2139095040) (= hi 2139095040)) (return 0)))
+            (set! i (+ i 2)))
+          (if (< i nfloats)
+            (if (= (bit-and (load-u32 buf (+ off (shl i 2))) 2139095040) 2139095040) (return 0)))
+          (return 1))))
+
+    ;; Reads one 64-byte-aligned section header at or after off_in; checks tag and exact expect length.
+    ;; Returns payload offset >= 0 on success (with next cursor = payload_off + expect), or -1 on error.
+    (def- w7ab_rsec ((buf (slice u8)) (lim i64) (off_in i64) (tag i64) (expect i64)) -> i64
+      (if (or (< off_in 0) (< lim 0) (< expect 0) (> lim (len buf)) (> off_in (- 9223372036854775807 63)))
+        (return -1))
+      (let ((o i64 (bit-and (+ off_in 63) -64)))
+        (if (or (< o off_in) (> o lim) (< (- lim o) 64)) (return -1))
+        (let ((tg i64 (load-u32 buf o))
+              (slen i64 (load-u64 buf (+ o 8))))
+          (if (or (!= tg tag) (!= slen expect)) (return -1))
+          (let ((p i64 (+ o 64)))
+            (if (> expect (- lim p)) (return -1))
+            (return p)))))
+
+    ;; Strict unsigned decimal u64 parser starting at byte index start in s; stores into out[0..8).
+    ;; Returns 1 ok / 0 fail.
+    (def- w7ab_parse_u64_at ((s (slice u8)) (start i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< start 0) (>= start n) (slice-null? s) (< (len out) 8) (slice-null? out))
+          (return 0))
+        (let ((i i64 start) (v i64 0))
+          (while (< i n)
+            (let ((c i64 (at s i)))
+              (if (or (< c 48) (> c 57)) (return 0))
+              (let ((d i64 (- c 48)))
+                (if (or (u> v 1844674407370955161)
+                        (and (= v 1844674407370955161) (> d 5)))
+                  (return 0))
+                (set! v (+ (* v 10) d))))
+            (set! i (+ i 1)))
+          (put-u64! out 0 v)
+          (return 1))))
+
+    ;; Strict signed decimal i64 parser for [lo, hi] (0 <= lo <= hi <= INT64_MAX), matching rt_parse_i64:
+    ;; accepts "-0" (and "-00...") as 0, rejects overflow before multiply-add, rejects negative non-zero values.
+    ;; Returns parsed value in [lo, hi] or -1 on parse/range failure.
+    (def- w7ab_parse_i64_nonneg_at ((s (slice u8)) (start i64) (lo i64) (hi i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< start 0) (>= start n) (slice-null? s) (< lo 0) (< hi lo)) (return -1))
+        (let ((neg i64 (if (= (at s start) 45) 1 0))
+              (i i64 start)
+              (acc i64 0))
+          (if (!= neg 0) (set! i (+ i 1)))
+          (if (>= i n) (return -1))
+          (while (< i n)
+            (let ((c i64 (at s i)))
+              (if (or (< c 48) (> c 57)) (return -1))
+              (let ((d i64 (- c 48)))
+                (if (or (> acc 922337203685477580)
+                        (and (= acc 922337203685477580) (> d 7)))
+                  (return -1))
+                (set! acc (+ (* acc 10) d))))
+            (set! i (+ i 1)))
+          (if (and (!= neg 0) (!= acc 0)) (return -1))
+          (if (or (< acc lo) (> acc hi)) (return -1))
+          (return acc))))
+
+    ;; Returns 1 iff s[0..klen) matches 4-byte ASCII literal packed LE in w0, and s[klen] == '='.
+    (def- w7ab_kv_eq4 ((s (slice u8)) (klen i64) (w0 i64)) -> i64
+      (if (<= (len s) klen) (return 0))
+      (if (!= (at s klen) 61) (return 0))
+      (let ((i i64 0))
+        (while (< i klen)
+          (if (!= (at s i) (bit-and (shr w0 (shl i 3)) 255)) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; "ALIENANN" v1 wire encoders for ANN_SAVE and path validation.
+(def xa-w7ab-wire-save-src ()
+  '(
+    ;; Validates absolute save/load path: returns 0 ok, 1 not absolute, 2 too long, -1 ABI err.
+    (def w7_ann_validate_path ((path (slice u8)) (max_len i64)) -> i64
+      (let ((n i64 (len path)))
+        (if (or (< n 0) (< max_len 0)) (return -1))
+        (if (or (= n 0) (slice-null? path) (!= (at path 0) 47)) (return 1))
+        (if (and (> max_len 0) (>= n max_len)) (return 2))
+        (return 0)))
+
+    ;; Encodes 128-byte "ALIENANN" v1 file header from W7AnnCreateCfg + runtime state into out_hdr[0..128).
+    (def w7_ann_encode_file_hdr ((cfg (slice u8)) (ntotal i64) (hnsw_max_level i64)
+                                 (hnsw_entry i64) (out_hdr (slice u8 mut))) -> i64
+      (if (or (< (len cfg) (sizeof W7AnnCreateCfg)) (slice-null? cfg)
+              (< (len out_hdr) 128) (slice-null? out_hdr))
+        (return -1))
+      (let ((i i64 0))
+        (while (< i 128) (put-u64! out_hdr i 0) (set! i (+ i 8))))
+      (field-put! W7AnnFileHdr magic out_hdr 0 5642519187567496257)
+      (field-put! W7AnnFileHdr version out_hdr 0 1)
+      (field-put! W7AnnFileHdr type out_hdr 0 (bit-and (field-get W7AnnCreateCfg type cfg 0) 4294967295))
+      (field-put! W7AnnFileHdr metric out_hdr 0 (bit-and (field-get W7AnnCreateCfg metric cfg 0) 4294967295))
+      (field-put! W7AnnFileHdr flags out_hdr 0 (if (!= (field-get W7AnnCreateCfg store cfg 0) 0) 1 0))
+      (field-put! W7AnnFileHdr d out_hdr 0 (field-get W7AnnCreateCfg d cfg 0))
+      (field-put! W7AnnFileHdr ntotal out_hdr 0 ntotal)
+      (field-put! W7AnnFileHdr nlist out_hdr 0 (field-get W7AnnCreateCfg nlist cfg 0))
+      (field-put! W7AnnFileHdr pq_m out_hdr 0 (field-get W7AnnCreateCfg pq_m cfg 0))
+      (field-put! W7AnnFileHdr pq_nbits out_hdr 0 (field-get W7AnnCreateCfg pq_nbits cfg 0))
+      (let ((hm i64 (field-get W7AnnCreateCfg hnsw_m cfg 0)))
+        (field-put! W7AnnFileHdr hnsw_m out_hdr 0 hm)
+        (field-put! W7AnnFileHdr hnsw_m0 out_hdr 0 (shl hm 1)))
+      (field-put! W7AnnFileHdr hnsw_efc out_hdr 0 (field-get W7AnnCreateCfg efc cfg 0))
+      (field-put! W7AnnFileHdr hnsw_max_level out_hdr 0 hnsw_max_level)
+      (field-put! W7AnnFileHdr hnsw_entry out_hdr 0 hnsw_entry)
+      (field-put! W7AnnFileHdr seed out_hdr 0 (field-get W7AnnCreateCfg seed cfg 0))
+      (field-put! W7AnnFileHdr iters out_hdr 0 (field-get W7AnnCreateCfg iters cfg 0))
+      (return 0))
+
+    ;; Encodes 64-byte section header (tag, payload_len) into out_sec[0..64); returns 64-byte pad count [0..63].
+    (def w7_ann_encode_sec_hdr ((tag i64) (payload_len i64) (cur_off i64) (out_sec (slice u8 mut))) -> i64
+      (if (or (< (len out_sec) 64) (slice-null? out_sec)) (return -1))
+      (let ((i i64 0))
+        (while (< i 64) (put-u64! out_sec i 0) (set! i (+ i 8))))
+      (put-u32! out_sec 0 (bit-and tag 4294967295))
+      (put-u64! out_sec 8 payload_len)
+      (let ((rem i64 (bit-and cur_off 63)))
+        (return (if (= rem 0) 0 (- 64 rem)))))
+
+    ;; Encodes 16-byte trailer (total, crc ^ 0xFFFFFFFF, 'AEND') into out_tr[0..16); returns total or -1 ABI err.
+    (def w7_ann_encode_trailer ((cur_off i64) (crc_state i64) (out_tr (slice u8 mut))) -> i64
+      (if (or (< cur_off 0) (> cur_off 9223372036854775791) (< (len out_tr) 16) (slice-null? out_tr)) (return -1))
+      (let ((tot i64 (+ cur_off 16))
+            (crc i64 (bit-and (bit-xor crc_state 4294967295) 4294967295)))
+        (put-u64! out_tr 0 tot)
+        (put-u32! out_tr 8 crc)
+        (put-u32! out_tr 12 1145980225)
+        (return tot)))
+
+    ;; Computes total HNSW upper-level link byte count across levels[0..n).
+    (def w7_ann_save_calc_hnsw_up ((levels (slice u8)) (n i64) (hnsw_m i64)) -> i64
+      (if (or (< n 0) (< hnsw_m 0) (< (len levels) 0)) (return -1))
+      (if (= n 0) (return 0))
+      (if (or (slice-null? levels) (> n (shr (len levels) 2))) (return -1))
+      (let ((stride i64 (call-leaf w7ab_mul2 (+ hnsw_m 1) 4)))
+        (if (< stride 0) (return -1))
+        (let ((up i64 0) (i i64 0))
+          (while (< i n)
+            (let ((lv i64 (sar (shl (load-u32 levels (shl i 2)) 32) 32)))
+              (if (< lv 0) (return -1))
+              (let ((add_b i64 (call-leaf w7ab_mul2 lv stride)))
+                (if (or (< add_b 0) (> up (- 9223372036854775807 add_b))) (return -1))
+                (set! up (+ up add_b))))
+            (set! i (+ i 1)))
+          (return up))))
+
+    ;; Computes total T16 block count sum((lists[l].n + 15) / 16) across RtAnnList[0..nlist).
+    (def w7_ann_save_calc_list_blocks ((lists (slice u8)) (nlist i64)) -> i64
+      (if (or (< nlist 0) (< (len lists) 0)) (return -1))
+      (if (= nlist 0) (return 0))
+      (let ((need_b i64 (call-leaf w7ab_mul2 nlist (sizeof W7AnnListDescB))))
+        (if (or (< need_b 0) (slice-null? lists) (< (len lists) need_b)) (return -1))
+        (let ((tb i64 0) (l i64 0) (off i64 0))
+          (while (< l nlist)
+            (let ((ln i64 (field-get W7AnnListDescB n lists off)))
+              (if (or (< ln 0) (> ln 9223372036854775792)) (return -1))
+              (set! tb (+ tb (shr (+ ln 15) 4))))
+            (set! off (+ off (sizeof W7AnnListDescB)))
+            (set! l (+ l 1)))
+          (return tb))))))
+
+;; Full fail-closed binary persistence parser & structural validator for ANN_LOAD.
+(def xa-w7ab-wire-load-src ()
+  '(
+    ;; Validates n i64 IDs at buf[off_ids..off_ids+n*8) in [0, 2^60-1]; updates plan.max_id and plan.ids_unsorted.
+    ;; Returns 0 ok / 1 bad id.
+    (def- w7ab_check_ids ((buf (slice u8)) (off_ids i64) (n i64) (plan (slice u8 mut))) -> i64
+      (let ((mx i64 -1) (uns i64 0) (i i64 0))
+        (while (< i n)
+          (let ((id i64 (load-u64 buf (+ off_ids (shl i 3)))))
+            (if (or (< id 0) (> id 1152921504606846975)) (return 1))
+            (if (and (> i 0) (<= id mx)) (set! uns 1))
+            (if (> id mx) (set! mx id)))
+          (set! i (+ i 1)))
+        (field-put! W7AnnLoadPlan max_id plan 0 mx)
+        (field-put! W7AnnLoadPlan ids_unsorted plan 0 uns)
+        (return 0)))
+
+    ;; Validates HNSW level0 and upper link sections directly on raw file buffer.
+    ;; Enforces the validated up_bytes section extent (ulim = olu + up_bytes) even if mapped levels mutate.
+    ;; Returns 0 ok, 14 bad lv, 15 bad max/entry lv, 16 bad LNKU extent, 17 bad l0 count,
+    ;; 18 bad l0 link, 19 bad up count/bounds, 20 bad up link.
+    (def- w7ab_check_hnsw_links ((buf (slice u8)) (hdr (slice u8)) (plan (slice u8))) -> i64
+      (let* ((n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+             (m i64 (field-get W7AnnFileHdr hnsw_m hdr 0))
+             (m0 i64 (field-get W7AnnFileHdr hnsw_m0 hdr 0))
+             (mlv i64 (field-get W7AnnFileHdr hnsw_max_level hdr 0))
+             (ent i64 (field-get W7AnnFileHdr hnsw_entry hdr 0))
+             (olevel i64 (field-get W7AnnLoadPlan off_lev plan 0))
+             (ol0 i64 (field-get W7AnnLoadPlan off_l0 plan 0))
+             (olu i64 (field-get W7AnnLoadPlan off_lu plan 0))
+             (up_b i64 (field-get W7AnnLoadPlan up_bytes plan 0))
+             (s0 i64 (shl (+ m0 1) 2))
+             (su i64 (shl (+ m 1) 2))
+             (i i64 0))
+        (if (or (< olu 0) (< up_b 0) (> up_b (- (len buf) olu))) (return 16))
+        (while (< i n)
+          (let* ((ro i64 (+ ol0 (* i s0)))
+                 (cnt i64 (sar (shl (load-u32 buf ro) 32) 32)))
+            (if (or (< cnt 0) (> cnt m0)) (return 17))
+            (let ((j i64 1))
+              (while (<= j cnt)
+                (let ((nb i64 (sar (shl (load-u32 buf (+ ro (shl j 2))) 32) 32)))
+                  (if (or (< nb 0) (>= nb n)) (return 18)))
+                (set! j (+ j 1)))))
+          (set! i (+ i 1)))
+        (let ((ulim i64 (+ olu up_b)) (uo i64 olu) (maxl i64 0) (k i64 0))
+          (while (< k n)
+            (let ((lv i64 (sar (shl (load-u32 buf (+ olevel (shl k 2))) 32) 32)))
+              (if (or (< lv 0) (> lv mlv)) (return 14))
+              (if (> lv maxl) (set! maxl lv))
+              (if (and (= k ent) (!= lv mlv)) (return 15))
+              (let ((l i64 0))
+                (while (< l lv)
+                  (if (or (> 4 (- ulim uo)) (> su (- ulim uo))) (return 19))
+                  (let ((cnt i64 (sar (shl (load-u32 buf uo) 32) 32)))
+                    (if (or (< cnt 0) (> cnt m) (> (+ (+ uo 4) (shl cnt 2)) ulim)) (return 19))
+                    (let ((j i64 1))
+                      (while (<= j cnt)
+                        (let ((nb i64 (sar (shl (load-u32 buf (+ uo (shl j 2))) 32) 32)))
+                          (if (or (< nb 0) (>= nb n)) (return 20))
+                          (let ((nblv i64 (sar (shl (load-u32 buf (+ olevel (shl nb 2))) 32) 32)))
+                            (if (or (< nblv (+ l 1)) (> nblv mlv)) (return 20))))
+                        (set! j (+ j 1)))))
+                  (set! uo (+ uo su))
+                  (set! l (+ l 1)))))
+            (set! k (+ k 1)))
+          (if (and (> n 0) (!= maxl mlv)) (return 15))
+          (if (!= uo ulim) (return 16)))
+        (return 0)))
+
+    ;; Phase 1 ANN_LOAD validation: checks trailer, CRC32C match, magic, version, type/metric/flags/d/ntotal/iters.
+    ;; Copies header into out_hdr[0..120); returns 0 ok, 1..6 wire error, -1 ABI err.
+    (def w7_ann_load_check_hdr ((buf (slice u8)) (calc_crc i64) (out_hdr (slice u8 mut))) -> i64
+      (let ((fsz i64 (len buf)))
+        (if (or (< fsz 0) (< (len out_hdr) (sizeof W7AnnFileHdr)) (slice-null? out_hdr)) (return -1))
+        (if (or (< fsz 144) (slice-null? buf)) (return 1))
+        (let* ((tot i64 (load-u64 buf (- fsz 16)))
+               (crc i64 (load-u32 buf (- fsz 8)))
+               (etag i64 (load-u32 buf (- fsz 4))))
+          (if (or (!= etag 1145980225) (!= tot fsz)) (return 1))
+          (if (!= (bit-and calc_crc 4294967295) crc) (return 2))
+          (let ((i i64 0))
+            (while (< i (sizeof W7AnnFileHdr))
+              (put-u64! out_hdr i (load-u64 buf i))
+              (set! i (+ i 8))))
+          (if (or (!= (field-get W7AnnFileHdr magic out_hdr 0) 5642519187567496257)
+                  (!= (field-get W7AnnFileHdr version out_hdr 0) 1))
+            (return 3))
+          (let ((tp i64 (field-get W7AnnFileHdr type out_hdr 0))
+                (mt i64 (field-get W7AnnFileHdr metric out_hdr 0))
+                (fl i64 (field-get W7AnnFileHdr flags out_hdr 0))
+                (d i64 (field-get W7AnnFileHdr d out_hdr 0))
+                (nt i64 (field-get W7AnnFileHdr ntotal out_hdr 0))
+                (it i64 (field-get W7AnnFileHdr iters out_hdr 0)))
+            (if (or (u> tp 3) (u> mt 1) (u> fl 1)) (return 4))
+            (if (or (< d 1) (> d 65536) (< nt 0) (> nt 2147483583)) (return 5))
+            (if (or (< it 0) (> it 1000)) (return 6))
+            (return 0)))))
+
+    ;; Phase 3A ANN_LOAD validation for HNSW: checks all headers, sections, finiteness, levels, links, IDs, alignment.
+    ;; Populates out_plan[0..128); returns 0 ok, 10..22 wire error, -1 ABI err.
+    (def- w7ab_load_validate_hnsw ((buf (slice u8)) (hdr (slice u8)) (out_plan (slice u8 mut))) -> i64
+      (let ((fsz i64 (len buf)))
+        (if (or (< fsz 144) (slice-null? buf) (< (len hdr) (sizeof W7AnnFileHdr)) (slice-null? hdr)
+                (< (len out_plan) (sizeof W7AnnLoadPlan)) (slice-null? out_plan))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i (sizeof W7AnnLoadPlan)) (put-u64! out_plan i 0) (set! i (+ i 8))))
+        (let* ((lim i64 (- fsz 16))
+               (d i64 (field-get W7AnnFileHdr d hdr 0))
+               (n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+               (fl i64 (field-get W7AnnFileHdr flags hdr 0))
+               (hm i64 (field-get W7AnnFileHdr hnsw_m hdr 0))
+               (hm0 i64 (field-get W7AnnFileHdr hnsw_m0 hdr 0))
+               (efc i64 (field-get W7AnnFileHdr hnsw_efc hdr 0))
+               (mlv i64 (field-get W7AnnFileHdr hnsw_max_level hdr 0))
+               (ent i64 (field-get W7AnnFileHdr hnsw_entry hdr 0)))
+          (if (or (< d 1) (> d 65536) (< n 0) (> n 2147483583)
+                  (< hm 2) (> hm 256) (!= hm0 (shl hm 1)) (< efc 1) (> efc 65536)
+                  (< mlv 0) (> mlv 24) (!= fl 0)
+                  (and (= n 0) (or (!= ent -1) (!= mlv 0)))
+                  (and (> n 0) (or (< ent 0) (>= ent n))))
+            (return 10))
+          (let* ((ids_b i64 (call-leaf w7ab_mul2 n 8))
+                 (oids i64 (if (>= ids_b 0) (call-leaf w7ab_rsec buf lim 128 542327881 ids_b) -1))
+                 (vsz i64 (call-leaf w7ab_mul3 n d 4)))
+            (if (or (< oids 0) (< vsz 0)) (return 11))
+            (let* ((ovec i64 (call-leaf w7ab_rsec buf lim (+ oids ids_b) 1380140374 vsz))
+                   (lev_b i64 (call-leaf w7ab_mul2 n 4))
+                   (olev i64 (if (and (>= ovec 0) (>= lev_b 0))
+                               (call-leaf w7ab_rsec buf lim (+ ovec vsz) 1280722252 lev_b) -1))
+                   (l0_b i64 (call-leaf w7ab_mul3 n (+ hm0 1) 4))
+                   (ol0 i64 (if (and (>= olev 0) (>= l0_b 0))
+                              (call-leaf w7ab_rsec buf lim (+ olev lev_b) 810241612 l0_b) -1)))
+              (if (< ol0 0) (return 12))
+              (if (= (call-leaf w7ab_finite_at buf ovec (* n d)) 0) (return 13))
+              (let ((up i64 0) (maxl i64 0) (elv i64 -1) (k i64 0) (su i64 (shl (+ hm 1) 2)))
+                (while (< k n)
+                  (let ((lv i64 (sar (shl (load-u32 buf (+ olev (shl k 2))) 32) 32)))
+                    (if (or (< lv 0) (> lv 24)) (return 14))
+                    (if (> lv maxl) (set! maxl lv))
+                    (if (= k ent) (set! elv lv))
+                    (let ((ab i64 (call-leaf w7ab_mul2 lv su)))
+                      (if (or (< ab 0) (> up (- 9223372036854775807 ab))) (return 14))
+                      (set! up (+ up ab))))
+                  (set! k (+ k 1)))
+                (if (and (> n 0) (or (!= maxl mlv) (!= elv mlv))) (return 15))
+                (let ((olu i64 (call-leaf w7ab_rsec buf lim (+ ol0 l0_b) 1430998604 up)))
+                  (if (< olu 0) (return 16))
+                  (field-put! W7AnnLoadPlan off_ids out_plan 0 oids)
+                  (field-put! W7AnnLoadPlan off_vec out_plan 0 ovec)
+                  (field-put! W7AnnLoadPlan off_lev out_plan 0 olev)
+                  (field-put! W7AnnLoadPlan off_l0 out_plan 0 ol0)
+                  (field-put! W7AnnLoadPlan off_lu out_plan 0 olu)
+                  (field-put! W7AnnLoadPlan up_bytes out_plan 0 up)
+                  (field-put! W7AnnLoadPlan vec_bytes out_plan 0 vsz)
+                  (let ((lrc i64 (call-leaf w7ab_check_hnsw_links buf hdr out_plan)))
+                    (if (!= lrc 0) (return lrc)))
+                  (if (!= (call-leaf w7ab_check_ids buf oids n out_plan) 0) (return 21))
+                  (let ((end_off i64 (+ olu up)))
+                    (if (!= (bit-and (+ end_off 63) -64) lim) (return 22))
+                    (field-put! W7AnnLoadPlan end_off out_plan 0 end_off)
+                    (return 0)))))))))
+
+    ;; Validates IVF-PQ / Flat / IVF-Flat post-IDS payload sections and trailing alignment.
+    ;; Returns 0 ok or 38..49 wire error.
+    (def- w7ab_check_ivf_payload ((buf (slice u8)) (hdr (slice u8)) (off_after_ids i64)
+                                  (out_plan (slice u8 mut))) -> i64
+      (let* ((lim i64 (- (len buf) 16))
+             (tp i64 (field-get W7AnnFileHdr type hdr 0))
+             (fl i64 (field-get W7AnnFileHdr flags hdr 0))
+             (d i64 (field-get W7AnnFileHdr d hdr 0))
+             (n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+             (tb i64 (field-get W7AnnLoadPlan total_blocks out_plan 0)))
+        (if (= tp 2)
+          (let* ((m i64 (field-get W7AnnFileHdr pq_m hdr 0))
+                 (ds i64 (udiv d m))
+                 (cbk_nf i64 (call-leaf w7ab_mul3 m 256 ds))
+                 (cbk_sz i64 (call-leaf w7ab_mul2 cbk_nf 4)))
+            (if (< cbk_sz 0) (return 38))
+            (let ((ocbk i64 (call-leaf w7ab_rsec buf lim off_after_ids 541803075 cbk_sz))
+                  (code_sz i64 (call-leaf w7ab_mul3 tb 16 m)))
+              (if (or (< ocbk 0) (< code_sz 0)) (return 39))
+              (if (= (call-leaf w7ab_finite_at buf ocbk cbk_nf) 0) (return 40))
+              (let ((ocode i64 (call-leaf w7ab_rsec buf lim (+ ocbk cbk_sz) 1162104643 code_sz)))
+                (if (< ocode 0) (return 41))
+                (field-put! W7AnnLoadPlan off_cbk out_plan 0 ocbk)
+                (field-put! W7AnnLoadPlan off_code out_plan 0 ocode)
+                (let ((cur i64 (+ ocode code_sz)))
+                  (if (= fl 1)
+                    (let* ((raw_nf i64 (call-leaf w7ab_mul2 n d))
+                           (raw_sz i64 (call-leaf w7ab_mul2 raw_nf 4)))
+                      (if (< raw_sz 0) (return 42))
+                      (let ((oraw i64 (call-leaf w7ab_rsec buf lim cur 542589266 raw_sz)))
+                        (if (< oraw 0) (return 43))
+                        (if (= (call-leaf w7ab_finite_at buf oraw raw_nf) 0) (return 44))
+                        (field-put! W7AnnLoadPlan off_raw out_plan 0 oraw)
+                        (set! cur (+ oraw raw_sz)))))
+                  (if (!= (bit-and (+ cur 63) -64) lim) (return 49))
+                  (field-put! W7AnnLoadPlan end_off out_plan 0 cur)
+                  (return 0)))))
+          (let* ((vec_nf i64 (call-leaf w7ab_mul3 tb 16 d))
+                 (vec_sz i64 (call-leaf w7ab_mul2 vec_nf 4)))
+            (if (< vec_sz 0) (return 45))
+            (let ((ovec i64 (call-leaf w7ab_rsec buf lim off_after_ids 1413694806 vec_sz)))
+              (if (< ovec 0) (return 46))
+              (if (= (call-leaf w7ab_finite_at buf ovec vec_nf) 0) (return 47))
+              (let ((cur i64 (+ ovec vec_sz)))
+                (if (!= (bit-and (+ cur 63) -64) lim) (return 49))
+                (field-put! W7AnnLoadPlan off_vec out_plan 0 ovec)
+                (field-put! W7AnnLoadPlan vec_bytes out_plan 0 vec_sz)
+                (field-put! W7AnnLoadPlan end_off out_plan 0 cur)
+                (return 0)))))))
+
+    ;; Phase 3B ANN_LOAD validation for Flat / IVF-Flat / IVF-PQ: checks header, CENT, LSIZ, IDS, CBK/CODE/RAW/VECT.
+    ;; Populates out_plan[0..128); returns 0 ok, 30..49 wire error, -1 ABI err.
+    (def- w7ab_load_validate_ivf ((buf (slice u8)) (hdr (slice u8)) (out_plan (slice u8 mut))) -> i64
+      (let ((fsz i64 (len buf)))
+        (if (or (< fsz 144) (slice-null? buf) (< (len hdr) (sizeof W7AnnFileHdr)) (slice-null? hdr)
+                (< (len out_plan) (sizeof W7AnnLoadPlan)) (slice-null? out_plan))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i (sizeof W7AnnLoadPlan)) (put-u64! out_plan i 0) (set! i (+ i 8))))
+        (let* ((lim i64 (- fsz 16))
+               (tp i64 (field-get W7AnnFileHdr type hdr 0))
+               (fl i64 (field-get W7AnnFileHdr flags hdr 0))
+               (d i64 (field-get W7AnnFileHdr d hdr 0))
+               (n i64 (field-get W7AnnFileHdr ntotal hdr 0))
+               (nlist i64 (field-get W7AnnFileHdr nlist hdr 0))
+               (pm i64 (field-get W7AnnFileHdr pq_m hdr 0))
+               (pnb i64 (field-get W7AnnFileHdr pq_nbits hdr 0)))
+          (if (or (< d 1) (> d 65536) (< n 0) (> n 2147483583)) (return 30))
+          (if (= tp 0)
+            (if (!= nlist 1) (return 30))
+            (if (or (< nlist 1) (> nlist 1048576)) (return 30)))
+          (if (= tp 2)
+            (if (or (< pm 1) (> pm 256) (!= (urem d pm) 0) (!= pnb 8)) (return 31))
+            (if (or (!= fl 0) (!= pm 0) (!= pnb 0)) (return 32)))
+          (let ((cur i64 128))
+            (if (!= tp 0)
+              (let* ((cnf i64 (call-leaf w7ab_mul2 nlist d))
+                     (csz i64 (call-leaf w7ab_mul2 cnf 4)))
+                (if (< csz 0) (return 33))
+                (let ((ocent i64 (call-leaf w7ab_rsec buf lim cur 1414415683 csz)))
+                  (if (< ocent 0) (return 34))
+                  (if (= (call-leaf w7ab_finite_at buf ocent cnf) 0) (return 35))
+                  (field-put! W7AnnLoadPlan off_cent out_plan 0 ocent)
+                  (set! cur (+ ocent csz)))))
+            (let* ((lsz_b i64 (call-leaf w7ab_mul2 nlist 8))
+                   (olsiz i64 (if (>= lsz_b 0) (call-leaf w7ab_rsec buf lim cur 1514754892 lsz_b) -1)))
+              (if (< olsiz 0) (return 36))
+              (field-put! W7AnnLoadPlan off_lsiz out_plan 0 olsiz)
+              (let ((sum i64 0) (tb i64 0) (l i64 0))
+                (while (< l nlist)
+                  (let ((ln i64 (load-u64 buf (+ olsiz (shl l 3)))))
+                    (if (or (< ln 0) (> ln (- n sum))) (return 37))
+                    (set! sum (+ sum ln))
+                    (set! tb (+ tb (shr (+ ln 15) 4))))
+                  (set! l (+ l 1)))
+                (if (!= sum n) (return 48))
+                (field-put! W7AnnLoadPlan total_blocks out_plan 0 tb)
+                (let* ((ids_b i64 (call-leaf w7ab_mul2 n 8))
+                       (oids i64 (if (>= ids_b 0) (call-leaf w7ab_rsec buf lim (+ olsiz lsz_b) 542327881 ids_b) -1)))
+                  (if (< oids 0) (return 11))
+                  (field-put! W7AnnLoadPlan off_ids out_plan 0 oids)
+                  (if (!= (call-leaf w7ab_check_ids buf oids n out_plan) 0) (return 21))
+                  (return (call-leaf w7ab_check_ivf_payload buf hdr (+ oids ids_b) out_plan)))))))))
+
+    ;; Unified Phase 3 ANN_LOAD section validator: dispatches HNSW (type==3) vs Flat/IVF (type in 0..2).
+    (def w7_ann_load_validate ((buf (slice u8)) (hdr (slice u8)) (out_plan (slice u8 mut))) -> i64
+      (if (or (< (len hdr) (sizeof W7AnnFileHdr)) (slice-null? hdr)) (return -1))
+      (let ((tp i64 (field-get W7AnnFileHdr type hdr 0))
+            (rc i64 0))
+        (if (= tp 3)
+          (set! rc (call-leaf w7ab_load_validate_hnsw buf hdr out_plan))
+          (set! rc (call-leaf w7ab_load_validate_ivf buf hdr out_plan)))
+        (if (= rc 0) (return 0))
+        (return rc)))
+
+    ;; Canonicalizes unused tail slots [cnt+1..maxm] to 0 in n consecutive (maxm+1)-word HNSW link rows.
+    (def w7_ann_hnsw_zero_loaded_links ((links (slice u8 mut)) (n i64) (maxm i64)) -> i64
+      (if (or (< n 0) (< maxm 0) (< (len links) 0)) (return -1))
+      (if (= n 0) (return 0))
+      (let* ((stride i64 (+ maxm 1))
+             (tot_w i64 (call-leaf w7ab_mul2 n stride)))
+        (if (or (< tot_w 0) (slice-null? links) (> tot_w (shr (len links) 2))) (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (let* ((base i64 (* i stride))
+                   (cnt i64 (sar (shl (load-u32 links (shl base 2)) 32) 32)))
+              (if (or (< cnt 0) (> cnt maxm)) (return -1))
+              (let ((j i64 (+ cnt 1)))
+                (while (<= j maxm)
+                  (put-u32! links (shl (+ base j) 2) 0)
+                  (set! j (+ j 1)))))
+            (set! i (+ i 1)))
+          (return 0))))))
+
+;; RPC verb matching, handle/int/option parsing, and dispatch validation for rt_ann_dispatch_impl.
+(def xa-w7ab-rpc-src ()
+  '(
+    ;; Matches ANN verb name: 0=ANN_CREATE, 1=ANN_LOAD, 2=ANN_FREE, 3=ANN_INFO,
+    ;; 4=ANN_TRAIN, 5=ANN_ADD, 6=ANN_SEARCH, 7=ANN_SAVE, 8=ANN_EXPORT, -1=other.
+    (def w7_ann_match_verb ((verb (slice u8))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 7) (> n 10) (slice-null? verb)) (return -1))
+        (if (!= (load-u32 verb 0) 1598967361) (return -1))
+        (if (= n 7)
+          (if (and (= (at verb 4) 65) (= (at verb 5) 68) (= (at verb 6) 68)) (return 5) (return -1)))
+        (let ((w1 i64 (load-u32 verb 4)))
+          (if (= n 8)
+            (progn
+              (if (= w1 1145130828) (return 1))
+              (if (= w1 1162170950) (return 2))
+              (if (= w1 1330007625) (return 3))
+              (if (= w1 1163280723) (return 7))
+              (return -1)))
+          (if (= n 9)
+            (if (and (= w1 1229017684) (= (at verb 8) 78)) (return 4) (return -1)))
+          (if (and (= w1 1095062083) (= (load-u16 verb 8) 17748)) (return 0))
+          (if (and (= w1 1380009299) (= (load-u16 verb 8) 18499)) (return 6))
+          (if (and (= w1 1330665541) (= (load-u16 verb 8) 21586)) (return 8))
+          (return -1))))
+
+    ;; Parses optional "h:" prefix + strict decimal u64 handle into out[0..8); 1 ok, 0 fail, -1 ABI err.
+    (def w7_ann_parse_handle_tok ((tok (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len out) 8) (slice-null? out)) (return -1))
+      (if (or (= (len tok) 0) (slice-null? tok)) (return 0))
+      (let ((start i64 0))
+        (if (and (>= (len tok) 2) (= (at tok 0) 104) (= (at tok 1) 58)) (set! start 2))
+        (return (call-leaf w7ab_parse_u64_at tok start out))))
+
+    ;; Parses ANN_CREATE base args (type, metric, d) and initializes defaults in out_cfg[0..88).
+    ;; Returns 0 ok, 1 bad type, 2 bad metric, 3 bad d, -1 ABI err.
+    (def w7_ann_parse_create_base ((t_tok (slice u8)) (m_tok (slice u8)) (d_tok (slice u8))
+                                   (out_cfg (slice u8 mut))) -> i64
+      (if (or (< (len t_tok) 0) (< (len m_tok) 0) (< (len d_tok) 0)
+              (< (len out_cfg) (sizeof W7AnnCreateCfg)) (slice-null? out_cfg))
+        (return -1))
+      (let ((tp i64 -1) (tn i64 (len t_tok)))
+        (if (not (slice-null? t_tok))
+          (progn
+            (if (and (= tn 4) (= (load-u32 t_tok 0) 1952541798)) (set! tp 0))
+            (if (and (= tn 4) (= (load-u32 t_tok 0) 2004053608)) (set! tp 3))
+            (if (and (= tn 8) (= (load-u32 t_tok 0) 1600550505) (= (load-u32 t_tok 4) 1952541798)) (set! tp 1))
+            (if (and (= tn 6) (= (load-u32 t_tok 0) 1600550505) (= (load-u16 t_tok 4) 29040)) (set! tp 2))))
+        (if (< tp 0) (return 1))
+        (let ((mt i64 -1) (mn i64 (len m_tok)))
+          (if (and (not (slice-null? m_tok)) (= mn 2))
+            (progn
+              (if (= (load-u16 m_tok 0) 12908) (set! mt 0))
+              (if (= (load-u16 m_tok 0) 28777) (set! mt 1))))
+          (if (< mt 0) (return 2))
+          (let ((dv i64 (call-leaf w7ab_parse_i64_nonneg_at d_tok 0 1 65536)))
+            (if (< dv 0) (return 3))
+            (field-put! W7AnnCreateCfg type out_cfg 0 tp)
+            (field-put! W7AnnCreateCfg metric out_cfg 0 mt)
+            (field-put! W7AnnCreateCfg d out_cfg 0 dv)
+            (field-put! W7AnnCreateCfg nlist out_cfg 0 1)
+            (field-put! W7AnnCreateCfg pq_m out_cfg 0 8)
+            (field-put! W7AnnCreateCfg pq_nbits out_cfg 0 8)
+            (field-put! W7AnnCreateCfg store out_cfg 0 0)
+            (field-put! W7AnnCreateCfg hnsw_m out_cfg 0 16)
+            (field-put! W7AnnCreateCfg efc out_cfg 0 40)
+            (field-put! W7AnnCreateCfg seed out_cfg 0 1234)
+            (field-put! W7AnnCreateCfg iters out_cfg 0 10)
+            (return 0)))))
+
+    ;; Parses one ANN_CREATE key=value token into cfg; returns 0 ok, 1 bad opt, -1 ABI err.
+    (def w7_ann_parse_create_opt ((tok (slice u8)) (cfg (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len cfg) (sizeof W7AnnCreateCfg)) (slice-null? cfg)) (return -1))
+      (let ((n i64 (len tok)))
+        (if (or (< n 3) (slice-null? tok)) (return 1))
+        (let ((vstart i64 -1) (lo i64 0) (hi i64 0) (foff i64 -1))
+          (if (and (> n 6) (= (load-u32 tok 0) 1936288878) (= (at tok 4) 116) (= (at tok 5) 61))
+            (progn (set! vstart 6) (set! lo 1) (set! hi 1048576) (set! foff 24)))
+          (if (and (= vstart -1) (!= (call-leaf w7ab_kv_eq4 tok 1 109) 0))
+            (progn (set! vstart 2) (set! lo 1) (set! hi 256) (set! foff 32)))
+          (if (and (= vstart -1) (> n 6) (= (load-u32 tok 0) 1953063534) (= (at tok 4) 115) (= (at tok 5) 61))
+            (progn (set! vstart 6) (set! lo 1) (set! hi 16) (set! foff 40)))
+          (if (and (= vstart -1) (> n 6) (= (load-u32 tok 0) 1919906931) (= (at tok 4) 101) (= (at tok 5) 61))
+            (progn (set! vstart 6) (set! lo 0) (set! hi 1) (set! foff 48)))
+          (if (and (= vstart -1) (> n 7) (= (load-u32 tok 0) 2004053608) (= (at tok 4) 95)
+                   (= (at tok 5) 109) (= (at tok 6) 61))
+            (progn (set! vstart 7) (set! lo 2) (set! hi 256) (set! foff 56)))
+          (if (and (= vstart -1) (!= (call-leaf w7ab_kv_eq4 tok 3 6514277) 0))
+            (progn (set! vstart 4) (set! lo 1) (set! hi 65536) (set! foff 64)))
+          (if (and (= vstart -1) (!= (call-leaf w7ab_kv_eq4 tok 4 1684366707) 0))
+            (progn (set! vstart 5) (set! lo 0) (set! hi 9223372036854775807) (set! foff 72)))
+          (if (and (= vstart -1) (> n 6) (= (load-u32 tok 0) 1919251561) (= (at tok 4) 115) (= (at tok 5) 61))
+            (progn (set! vstart 6) (set! lo 0) (set! hi 1000) (set! foff 80)))
+          (if (< vstart 0) (return 1))
+          (let ((v i64 (call-leaf w7ab_parse_i64_nonneg_at tok vstart lo hi)))
+            (if (< v 0) (return 1))
+            (put-u64! cfg foff v)
+            (return 0)))))
+
+    ;; Validates IVF-PQ cross-option invariants in cfg; returns 0 ok, 1 bad IVF-PQ config, -1 ABI err.
+    (def w7_ann_finalize_create ((cfg (slice u8))) -> i64
+      (if (or (< (len cfg) (sizeof W7AnnCreateCfg)) (slice-null? cfg)) (return -1))
+      (let ((tp i64 (field-get W7AnnCreateCfg type cfg 0))
+            (d i64 (field-get W7AnnCreateCfg d cfg 0))
+            (pm i64 (field-get W7AnnCreateCfg pq_m cfg 0))
+            (pnb i64 (field-get W7AnnCreateCfg pq_nbits cfg 0)))
+        (if (and (= tp 2) (or (!= pnb 8) (<= pm 0) (!= (urem d pm) 0))) (return 1))
+        (return 0)))
+
+    ;; Parses ANN_LOAD option "mmap=0|1" into out_mm[0..8); returns 0 ok, 1 bad opt, -1 ABI err.
+    (def w7_ann_parse_load_opt ((tok (slice u8)) (out_mm (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len out_mm) 8) (slice-null? out_mm)) (return -1))
+      (if (or (< (len tok) 6) (slice-null? tok)) (return 1))
+      (if (= (call-leaf w7ab_kv_eq4 tok 4 1885433197) 0) (return 1))
+      (let ((v i64 (call-leaf w7ab_parse_i64_nonneg_at tok 5 0 1)))
+        (if (< v 0) (return 1))
+        (put-u64! out_mm 0 v)
+        (return 0)))
+
+    ;; Parses one ANN_SEARCH k=v token: returns 0 int opt updated in cfg, 1 bad opt, 2 filter= (val@7),
+    ;; 3 rerank_src= (val@11), -1 ABI err. Empty filter=/rerank_src= values route to handle lookup (ERR_STALE_HANDLE).
+    (def w7_ann_parse_search_opt ((tok (slice u8)) (cfg (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len cfg) (sizeof W7AnnSearchCfg)) (slice-null? cfg)) (return -1))
+      (let ((n i64 (len tok)))
+        (if (or (< n 4) (slice-null? tok)) (return 1))
+        (if (and (>= n 7) (= (load-u32 tok 0) 1953261926) (= (load-u16 tok 4) 29285) (= (at tok 6) 61))
+          (return 2))
+        (if (and (>= n 11) (= (load-u32 tok 0) 1634887026) (= (load-u32 tok 4) 1935633262)
+                 (= (load-u16 tok 8) 25458) (= (at tok 10) 61))
+          (return 3))
+        (let ((vstart i64 -1) (lo i64 0) (hi i64 0) (foff i64 -1))
+          (if (and (> n 7) (= (load-u32 tok 0) 1869770862) (= (load-u16 tok 4) 25954) (= (at tok 6) 61))
+            (progn (set! vstart 7) (set! lo 1) (set! hi 1048576) (set! foff 16)))
+          (if (and (= vstart -1) (!= (call-leaf w7ab_kv_eq4 tok 2 26213) 0))
+            (progn (set! vstart 3) (set! lo 1) (set! hi 65536) (set! foff 24)))
+          (if (and (= vstart -1) (> n 7) (= (load-u32 tok 0) 1634887026) (= (load-u16 tok 4) 27502) (= (at tok 6) 61))
+            (progn (set! vstart 7) (set! lo 0) (set! hi 65536) (set! foff 32)))
+          (if (< vstart 0) (return 1))
+          (let ((v i64 (call-leaf w7ab_parse_i64_nonneg_at tok vstart lo hi)))
+            (if (< v 0) (return 1))
+            (put-u64! cfg foff v)
+            (return 0)))))
+
+    ;; Validates ANN_SEARCH plan & cross-field invariants (uses 9 flattened ABI words);
+    ;; returns 0 ok, 1..9 semantic err, -1 ABI err.
+    (def w7_ann_validate_search ((ix_type i64) (trained i64) (ntotal i64) (d i64)
+                                 (nlist i64) (store_raw i64) (max_id i64)
+                                 (cfg (slice u8 mut))) -> i64
+      (if (or (< (len cfg) (sizeof W7AnnSearchCfg)) (slice-null? cfg)) (return -1))
+      (let* ((nq i64 (field-get W7AnnSearchCfg nq cfg 0))
+             (k i64 (field-get W7AnnSearchCfg k cfg 0))
+             (cnt i64 (call-leaf w7ab_mul2 nq d)))
+        (if (or (< nq 1) (> nq 2147483583) (< cnt 0)) (return 1))
+        (if (= trained 0) (return 2))
+        (if (or (< k 1) (> k 65536) (> k ntotal)) (return 3))
+        (let ((outn i64 (call-leaf w7ab_mul2 nq k)))
+          (if (< outn 0) (return 4))
+          (field-put! W7AnnSearchCfg cnt cfg 0 cnt)
+          (field-put! W7AnnSearchCfg outn cfg 0 outn)
+          (let ((nprobe i64 (field-get W7AnnSearchCfg nprobe cfg 0))
+                (rerank i64 (field-get W7AnnSearchCfg rerank cfg 0))
+                (has_rr i64 (field-get W7AnnSearchCfg has_rr_src cfg 0))
+                (rr_rows i64 (field-get W7AnnSearchCfg rr_rows cfg 0)))
+            (if (or (= ix_type 1) (= ix_type 2))
+              (if (or (< nprobe 1) (> nprobe nlist)) (return 5))
+              (field-put! W7AnnSearchCfg nprobe cfg 0 1))
+            (if (> rerank 0)
+              (progn
+                (if (!= ix_type 2) (return 6))
+                (if (< rerank k) (return 7))
+                (if (and (= has_rr 0) (= store_raw 0)) (return 8))
+                (if (and (!= has_rr 0) (>= max_id rr_rows)) (return 9)))
+              (if (!= has_rr 0) (return 10)))
+            (return 0)))))
+
+    ;; Validates ANN_TRAIN (is_add=0) or ANN_ADD (is_add=1) n & n*d; writes cnt to out_cnt[0..8).
+    ;; Returns 0 ok, 1 bad n/overflow, 2 readonly, -1 ABI err.
+    (def w7_ann_validate_train_add ((is_add i64) (readonly i64) (d i64) (n i64)
+                                    (out_cnt (slice u8 mut))) -> i64
+      (if (or (< (len out_cnt) 8) (slice-null? out_cnt)) (return -1))
+      (let ((min_n i64 (if (!= is_add 0) 0 1))
+            (cnt i64 (call-leaf w7ab_mul2 n d)))
+        (if (or (< n min_n) (> n 2147483583) (< cnt 0)) (return 1))
+        (if (and (= is_add 0) (!= readonly 0)) (return 2))
+        (put-u64! out_cnt 0 cnt)
+        (return 0)))
+
+    ;; Validates ANN_EXPORT target ("centroids"->1, "codebook"->2, invalid->0) and writes cnt to out_cnt[0..8).
+    ;; Uses 11 flattened ABI words.
+    (def w7_ann_validate_export ((tok (slice u8)) (trained i64) (has_cent i64) (has_cbk i64)
+                                 (nlist i64) (d i64) (pq_m i64) (pq_dsub i64)
+                                 (out_cnt (slice u8 mut))) -> i64
+      (if (or (< (len tok) 0) (< (len out_cnt) 8) (slice-null? out_cnt)) (return -1))
+      (if (or (= trained 0) (slice-null? tok)) (return 0))
+      (let ((n i64 (len tok)))
+        (if (and (= n 9) (!= has_cent 0)
+                 (= (load-u32 tok 0) 1953391971) (= (load-u32 tok 4) 1684631410) (= (at tok 8) 115))
+          (let ((cnt i64 (call-leaf w7ab_mul2 nlist d)))
+            (if (< cnt 0) (return 0))
+            (put-u64! out_cnt 0 cnt)
+            (return 1)))
+        (if (and (= n 8) (!= has_cbk 0)
+                 (= (load-u32 tok 0) 1701080931) (= (load-u32 tok 4) 1802465122))
+          (let ((cnt i64 (call-leaf w7ab_mul3 pq_m 256 pq_dsub)))
+            (if (< cnt 0) (return 0))
+            (put-u64! out_cnt 0 cnt)
+            (return 2)))
+        (return 0)))))
