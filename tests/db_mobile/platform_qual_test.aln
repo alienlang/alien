@@ -29,6 +29,7 @@
          (hc-obj (sh/path-join wd "host_codec_native.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
+         (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (pq-obj (sh/path-join wd "platform_qual_suite.o"))
          (tgt (host-alien-target is-darwin))
          (hc-rc (sh/exec-cmd (list alien-bin "--target" tgt
@@ -46,12 +47,17 @@
                                       "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                       "--out-obj" sleaf-obj) "")
                    lf-rc))
-         (pq-rc (if (fx= (at slf-rc 0) 0)
+         (plf-rc (if (fx= (at slf-rc 0) 0)
+                   (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2"
+                                      "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                                      "--out-obj" pleaf-obj) "")
+                   slf-rc))
+         (pq-rc (if (fx= (at plf-rc 0) 0)
                   (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "-O2"
                                      "--lib-dir" lib-dir
                                      "--file" (sh/path-join root "tests/db_mobile/platform_qual_suite.aln")
                                      "--out-obj" pq-obj) "")
-                  slf-rc)))
+                  plf-rc)))
     (if (not (fx= (at pq-rc 0) 0))
       (progn (print-err (cat "[FAIL] platform_qual_checks native obj compile: " (at pq-rc 2))) 1)
       (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
@@ -74,7 +80,7 @@
              (base-srcs (list (sh/path-join core-dir "adm_store_posix.c")
                               (sh/path-join core-dir "adm_core.c")
                               (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
-                              pq-obj hc-obj leaf-obj sleaf-obj))
+                              pq-obj hc-obj leaf-obj sleaf-obj pleaf-obj))
              (srcs (if is-darwin (append base-srcs (list (sh/path-join core-dir "adm_apple_hooks.m"))) base-srcs))
              (darw-fl (if is-darwin (list "-fobjc-arc" "-framework" "Foundation") nil))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

@@ -125,6 +125,7 @@
          (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
+         (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln"))
          (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
          (sdir (sh/path-join wd slice-name))
          (_mk (sh/mkdir-p sdir))
@@ -132,6 +133,7 @@
          (hc-obj (sh/path-join sdir "adm_host_codec.o"))
          (leaf-obj (sh/path-join sdir "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join sdir "adm_store_leaf_s.o"))
+         (pleaf-obj (sh/path-join sdir "adm_store_posix_leaf_s.o"))
          (seal-obj (sh/path-join sdir "adm_seal.o"))
          (sp-obj (sh/path-join sdir "adm_store_posix.o"))
          (core-obj (sh/path-join sdir "adm_core.o"))
@@ -157,14 +159,19 @@
                   (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
                         "-O2" "--file" sleaf-aln "--out-obj" sleaf-obj))
                 r2b))
-         (r3 (if (and (fx= r2c 0) with-seal)
+         (r2d (if (fx= r2c 0)
+                (run-step (cat "compile adm_store_posix_leaf_s " slice-name)
+                  (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
+                        "-O2" "--verify-ir" "--file" pleaf-aln "--out-obj" pleaf-obj))
+                r2c))
+         (r3 (if (and (fx= r2d 0) with-seal)
                (if (not (sh/file-p seal-aln))
                  (progn (print-err (cat "[FAIL] build_xcframework: missing seal entry module " seal-aln)) 1)
                  (run-step (cat "compile profile_seal_native " slice-name)
                    (list alien-bin "--target" alien-target "--minos" slice-minos
                          "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_seal_"
                          "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
-               r2c)))
+               r2d)))
     (if (not (fx= r3 0))
       r3
       (let* ((cc-bin (xcrun-query (cat "find clang " slice-name) (list "xcrun" "--sdk" apple-sdk "--find" "clang")))
@@ -192,7 +199,7 @@
             (if (not (fx= r6 0))
               r6
               (run-step (cat "libtool " slice-name)
-                (append (list "libtool" "-static" "-o" lib-a eng-obj hc-obj leaf-obj sleaf-obj)
+                (append (list "libtool" "-static" "-o" lib-a eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj)
                         (append extra (list sp-obj core-obj hooks-obj)))))))))))
 
 ;; Stage public headers and module.modulemap into hdr-dir; return t on success.
@@ -327,7 +334,8 @@
                        (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
                        (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
                        (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
-                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
+                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
+                       (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln")))
                   (cond
                     ((not (equal host-os "Darwin"))
                      (print (cat "[SKIP] build_xcframework: macOS host required (detected " host-os ")"))
@@ -352,6 +360,9 @@
                      1)
                     ((not (sh/file-p sleaf-aln))
                      (print-err (cat "[FAIL] build_xcframework: missing Typed Alien-S store leaf module " sleaf-aln))
+                     1)
+                    ((not (sh/file-p pleaf-aln))
+                     (print-err (cat "[FAIL] build_xcframework: missing Typed Alien-S POSIX leaf module " pleaf-aln))
                      1)
                     (t
                      (sh/with-temp-dir "adm-xcf"

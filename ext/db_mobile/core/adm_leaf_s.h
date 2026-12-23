@@ -1,7 +1,7 @@
 /*
  * Private internal prototypes for Typed Alien-S zero-GC native leaves
- * (`lib/db_mobile/adm_core_leaf_s.aln` and `lib/db_mobile/adm_store_leaf_s.aln`,
- * compiled via `--alien-s --out-obj`).
+ * (`lib/db_mobile/adm_{core,store}_leaf_s.aln` and `ext/db_mobile/core/adm_store_posix_leaf_s.aln`,
+ * compiled via `--alien-s --hidden --out-obj`).
  * NOT exposed in public iOS/SwiftPM module headers (`adm_types.h`/`adm_store.h`/`adm_core.h`).
  * Verified 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_test.aln`.
  */
@@ -102,6 +102,8 @@ int64_t adm_s_ckpt_state_op(uint8_t *st_base, int64_t st_len, int64_t mode);
 int64_t adm_s_mapped_put_entry(uint8_t *segs_base, int64_t segs_len, const int64_t *vals, const uint8_t *name_base, int64_t name_len, const uint8_t *stage);
 int64_t adm_s_seal_pack_req(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *src_base, int64_t src_len);
 int64_t adm_s_admq_check_op(const uint8_t *buf_base, int64_t buf_len, int64_t mode, int64_t sealed, int64_t allow_sealed);
+int64_t adm_sp_s_ancestry_step(uint8_t *cur_base, int64_t cur_len, int64_t clen, const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len);
+int64_t adm_sp_s_batch_push(uint8_t *batch_base, int64_t batch_len, int64_t cnt, const uint8_t *dname_base, int64_t dname_len, const uint8_t *keep_base, int64_t keep_len);
 int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
 int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);

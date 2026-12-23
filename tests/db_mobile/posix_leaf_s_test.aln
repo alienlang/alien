@@ -1,0 +1,538 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Wave 10F).
+;;; Checks, all fail-closed with explicit [SKIP] lines for missing optional tools:
+;;; (1) --emit-header prototypes match ext/db_mobile/core/adm_leaf_s.h 1:1 (verbatim lines + strict C11 redeclaration).
+;;; (2) C11 unit + parity (pre-Wave-10F C reference oracles) + NULL/bounds/overflow + guard-page driver on x86-64
+;;;     under ASan/UBSan and under Valgrind.
+;;; (3) The same driver built freestanding for AArch64 (clang + ld.lld, no libc) and run under qemu-aarch64.
+;;; (4) Whitebox integration: adm_store_posix.c ancestry_flush and delete_edition_contents_except_depth driven
+;;;     through the leaf on a real directory tree under ASan/UBSan.
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Alien --target triple for the Linux host architecture.
+(def- host-alien-target () -> str !exec
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux" "x86-64-linux")))
+
+;; Shared C11 driver part 1: counters, string helpers, and the pre-Wave-10F ancestry walk reference oracle.
+(def- drv-core-a () -> str
+  (cat "static uint64_t g_rng = 0x9E3779B97F4A7C15ull;\n"
+       "static uint64_t rng(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }\n"
+       "static int64_t g_checks = 0;\n"
+       "static int fail_at(int code) { out_s(\"[FAIL] posix_leaf_s check \"); out_i(code); out_s(\"\\n\"); return "
+       "code; }\n"
+       "#define CHK(c, code) do { g_checks++; if (!(c)) return fail_at(code); } while (0)\n"
+       "static int64_t t_len(const char *s) { int64_t n = 0; while (s[n] != 0) n++; return n; }\n"
+       "static int t_eq(const char *a, const char *b) { int64_t i = 0; while (a[i] != 0 && a[i] == b[i]) i++; return "
+       "a[i] == b[i]; }\n"
+       "static void t_cpy(char *d, const char *s) { int64_t i = 0; do { d[i] = s[i]; } while (s[i++] != 0); }\n"
+       "static void t_fill(void *p, int v, int64_t n) { volatile uint8_t *q = (volatile uint8_t *)p; for (int64_t i = "
+       "0; i < n; i++) q[i] = (uint8_t)v; }\n"
+       "static int t_same(const void *a, const void *b, int64_t n) {\n"
+       "  const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;\n"
+       "  for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;\n"
+       "  return 1;\n}\n"
+       "typedef struct Walk { int rc, n; char path[33][128]; } Walk;\n"
+       "static int64_t ref_parent(char *cur, int64_t n) {\n"
+       "  int64_t sl = -1;\n"
+       "  for (int64_t i = n - 1; i >= 0; i--) if (cur[i] == '/') { sl = i; break; }\n"
+       "  if (sl < 0) return 0;\n"
+       "  int64_t nl = (sl == 0) ? 1 : sl; cur[nl] = 0; return nl;\n}\n"
+       "static void ref_walk(const char *root, const char *cont, Walk *w) {\n"
+       "  w->rc = 0; w->n = 0;\n"
+       "  if (cont[0] != 0 && t_eq(root, cont)) return;\n"
+       "  char cur[1024]; t_cpy(cur, root);\n"
+       "  int64_t clen = ref_parent(cur, t_len(cur));\n"
+       "  if (clen == 0) return;\n"
+       "  for (int depth = 0; depth < 32; depth++) {\n"
+       "    t_cpy(w->path[w->n++], cur);\n"
+       "    if (cont[0] == 0 || t_eq(cur, cont) || t_eq(cur, \"/\")) return;\n"
+       "    int64_t nl = ref_parent(cur, clen);\n"
+       "    if (nl == 0) return;\n"
+       "    clen = nl;\n"
+       "  }\n"
+       "  w->rc = 1;\n}\n"
+       "static void leaf_walk(const char *root, const char *cont, Walk *w) {\n"
+       "  w->rc = 0; w->n = 0;\n"
+       "  char cur[1024]; int64_t rl = t_len(root), cl = t_len(cont);\n"
+       "  const uint8_t *rp = (const uint8_t *)root, *cp = (const uint8_t *)cont;\n"
+       "  int64_t clen = adm_sp_s_ancestry_step((uint8_t *)cur, 1024, -1, rp, rl, cp, cl);\n"
+       "  for (int depth = 0; clen > 0; depth++) {\n"
+       "    if (depth >= 32) { w->rc = 1; return; }\n"
+       "    if (t_len(cur) != clen) { w->rc = 3; return; }\n"
+       "    t_cpy(w->path[w->n++], cur);\n"
+       "    clen = adm_sp_s_ancestry_step((uint8_t *)cur, 1024, clen, rp, rl, cp, cl);\n"
+       "  }\n"
+       "  if (clen < 0) w->rc = 2;\n}\n"
+       "static int walk_same(const Walk *a, const Walk *b) {\n"
+       "  if (a->rc != b->rc || a->n != b->n) return 0;\n"
+       "  for (int i = 0; i < a->n; i++) if (!t_eq(a->path[i], b->path[i])) return 0;\n"
+       "  return 1;\n}\n"))
+
+;; Shared C11 driver part 2: ancestry walk fixed-table and randomized parity checks.
+(def- drv-core-b () -> str
+  (cat "static int chk_walk(const char *root, const char *cont, int want_n, const char *last, int code) {\n"
+       "  Walk r, l; ref_walk(root, cont, &r); leaf_walk(root, cont, &l);\n"
+       "  CHK(walk_same(&r, &l), code);\n"
+       "  CHK(l.n == ((want_n > 32) ? 32 : want_n) && l.rc == ((want_n > 32) ? 1 : 0), code + 1); /* 33 = depth-cap "
+       "fail */\n"
+       "  CHK(last == NULL || (l.n > 0 && t_eq(l.path[l.n - 1], last)), code + 2);\n"
+       "  return 0;\n}\n"
+       "static int t_ancestry_fixed(void) {\n"
+       "  int rc;\n"
+       "  if ((rc = chk_walk(\"/data/app/files/db\", \"/data/app\", 2, \"/data/app\", 1)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/data/app/files/db\", \"\", 1, \"/data/app/files\", 4)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/data/app\", \"/data/app\", 0, NULL, 7)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/a\", \"\", 1, \"/\", 10)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/\", \"\", 1, \"/\", 13)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"rel\", \"\", 0, NULL, 16)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"a/b/c\", \"a\", 2, \"a\", 19)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/x/y/z\", \"/q\", 3, \"/\", 22)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"/a/b/\", \"\", 1, \"/a/b\", 25)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(\"//a\", \"/\", 1, \"/\", 28)) != 0) return rc;\n"
+       "  char deep[128]; for (int i = 0; i < 40; i++) { deep[2 * i] = '/'; deep[2 * i + 1] = 'd'; } deep[80] = 0;\n"
+       "  if ((rc = chk_walk(deep, \"/never\", 33, NULL, 31)) != 0) return rc;\n"
+       "  if ((rc = chk_walk(deep, \"\", 1, NULL, 34)) != 0) return rc;\n"
+       "  return 0;\n}\n"
+       "static void rnd_path(char *p, int64_t n, int abs) {\n"
+       "  static const char al[3] = { 'a', '/', 'b' };\n"
+       "  for (int64_t i = 0; i < n; i++) p[i] = al[rng() % 3u];\n"
+       "  if (abs && n > 0) p[0] = '/';\n"
+       "  p[n] = 0;\n}\n"
+       "static int t_ancestry_random(void) {\n"
+       "  char root[128], cont[128];\n"
+       "  for (int it = 0; it < 20000; it++) {\n"
+       "    int64_t rl = 1 + (int64_t)(rng() % 100u);\n"
+       "    rnd_path(root, rl, (int)(rng() & 1u));\n"
+       "    switch (rng() % 4u) {\n"
+       "      case 0: cont[0] = 0; break;\n"
+       "      case 1: { int64_t k = (int64_t)(rng() % (uint64_t)rl); for (int64_t i = 0; i < k; i++) cont[i] = "
+       "root[i]; cont[k] = 0; break; }\n"
+       "      case 2: t_cpy(cont, root); break;\n"
+       "      default: rnd_path(cont, 1 + (int64_t)(rng() % 20u), 1); break;\n"
+       "    }\n"
+       "    Walk r, l; ref_walk(root, cont, &r); leaf_walk(root, cont, &l);\n"
+       "    CHK(walk_same(&r, &l), 40);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; Shared C11 driver part 3: delete-batch reference oracle with fixed and randomized side-effect parity checks.
+(def- drv-core-c () -> str
+  (cat "static int64_t ref_push(char (*b)[256], int64_t cnt, const char *nm, const char *keep) {\n"
+       "  if (t_eq(nm, \".\") || t_eq(nm, \"..\") || (keep != NULL && t_eq(nm, keep))) return cnt;\n"
+       "  int64_t n = t_len(nm); if (n >= 256) return -4;\n"
+       "  t_cpy(b[cnt], nm); return cnt + 1;\n}\n"
+       "static int64_t leaf_push(char (*b)[256], int64_t cnt, const char *nm, const char *keep) {\n"
+       "  return adm_sp_s_batch_push((uint8_t *)b, 64 * 256, cnt, (const uint8_t *)nm, t_len(nm),\n"
+       "                             (const uint8_t *)keep, (keep != NULL) ? t_len(keep) : 0);\n}\n"
+       "static char g_ba[64][256], g_bb[64][256];\n"
+       "static int t_batch_fixed(void) {\n"
+       "  t_fill(g_ba, 0xA5, sizeof(g_ba));\n"
+       "  CHK(leaf_push(g_ba, 0, \".\", NULL) == 0 && leaf_push(g_ba, 0, \"..\", NULL) == 0, 50);\n"
+       "  CHK(leaf_push(g_ba, 3, \".destroying\", \".destroying\") == 3, 51);\n"
+       "  CHK(leaf_push(g_ba, 3, \".destroying\", \"\") == 4 && t_eq(g_ba[3], \".destroying\"), 52);\n"
+       "  CHK(leaf_push(g_ba, 4, \"...\", NULL) == 5 && t_eq(g_ba[4], \"...\"), 53);\n"
+       "  CHK(leaf_push(g_ba, 63, \"last\", NULL) == 64 && t_eq(g_ba[63], \"last\"), 54);\n"
+       "  char nm[300]; t_fill(nm, 'n', 299); nm[255] = 0;\n"
+       "  CHK(leaf_push(g_ba, 5, nm, NULL) == 6 && t_len(g_ba[5]) == 255 && g_ba[5][255] == 0, 55);\n"
+       "  nm[255] = 'n'; nm[256] = 0;\n"
+       "  CHK(leaf_push(g_ba, 6, nm, NULL) == -4 && (uint8_t)g_ba[6][0] == 0xA5, 56);\n"
+       "  CHK(leaf_push(g_ba, 6, \"keep.me\", \"keep.mf\") == 7 && leaf_push(g_ba, 6, \"keep.me\", \"keep.m\") == 7, "
+       "57);\n"
+       "  return 0;\n}\n"
+       "static int t_batch_random(void) {\n"
+       "  static const char al[4] = { 'a', '.', 'z', '-' };\n"
+       "  char nm[320], keep[320];\n"
+       "  for (int it = 0; it < 20000; it++) {\n"
+       "    t_fill(g_ba, 0x5A, sizeof(g_ba)); t_fill(g_bb, 0x5A, sizeof(g_bb));\n"
+       "    int64_t n = 1 + (int64_t)(rng() % ((rng() & 1u) ? 3u : 300u)), cnt = (int64_t)(rng() % 64u);\n"
+       "    for (int64_t i = 0; i < n; i++) nm[i] = al[rng() % 4u];\n"
+       "    nm[n] = 0;\n"
+       "    const char *kp = NULL;\n"
+       "    if ((rng() % 3u) == 0u) { t_cpy(keep, nm); kp = keep; }\n"
+       "    else if ((rng() % 2u) == 0u) { int64_t k = 1 + (int64_t)(rng() % 4u); for (int64_t i = 0; i < k; i++) "
+       "keep[i] = al[rng() % 4u]; keep[k] = 0; kp = keep; }\n"
+       "    CHK(ref_push(g_ba, cnt, nm, kp) == leaf_push(g_bb, cnt, nm, kp), 60);\n"
+       "    CHK(t_same(g_ba, g_bb, (int64_t)sizeof(g_ba)), 61);\n"
+       "  }\n"
+       "  return 0;\n}\n"))
+
+;; Shared C11 driver part 4: fail-closed NULL, undersized, negative, and INT64 extreme argument checks.
+(def- drv-core-d () -> str
+  (cat "static int t_null_bounds(void) {\n"
+       "  char cur[64]; const uint8_t *r = (const uint8_t *)\"/a/b\", *c = (const uint8_t *)\"/a\";\n"
+       "  uint8_t *cp = (uint8_t *)cur;\n"
+       "  CHK(adm_sp_s_ancestry_step(NULL, 64, -1, r, 4, c, 2) == -1, 70);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, NULL, 4, c, 2) == -1, 71);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, 4, NULL, 2) == -1, 72);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, 4, NULL, 0) == 2 && t_eq(cur, \"/a\"), 73);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 1, -1, r, 4, c, 2) == -1 && adm_sp_s_ancestry_step(cp, 0, -1, r, 4, c, 2) == "
+       "-1, 74);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 4, -1, r, 4, c, 2) == -1 && adm_sp_s_ancestry_step(cp, 5, -1, r, 4, c, 2) == "
+       "2, 75);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, 0, c, 2) == -1 && adm_sp_s_ancestry_step(cp, 64, -1, r, -1, c, 2) "
+       "== -1, 76);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, 4, c, -1) == -1 && adm_sp_s_ancestry_step(cp, 3, -1, r, 2, r, 4) "
+       "== -1, 77);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, 64, r, 4, c, 2) == -1, 78);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, INT64_MAX, r, 4, c, 2) == -1, 79);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, INT64_MIN, r, 4, c, 2) == 2, 80);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, INT64_MIN, -1, r, 4, c, 2) == -1, 81);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, INT64_MAX, c, 2) == -1 && adm_sp_s_ancestry_step(cp, 64, -1, r, "
+       "INT64_MIN, c, 2) == -1, 82);\n"
+       "  CHK(adm_sp_s_ancestry_step(cp, 64, -1, r, 4, c, INT64_MAX) == -1, 83);\n"
+       "  uint8_t *bp = (uint8_t *)g_ba; const uint8_t *nm = (const uint8_t *)\"x\";\n"
+       "  CHK(adm_sp_s_batch_push(NULL, 16384, 0, nm, 1, NULL, 0) == -2, 90);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, 0, NULL, 1, NULL, 0) == -2, 91);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, 0, nm, 1, NULL, 1) == -2, 92);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16383, 0, nm, 1, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 0, 0, nm, 1, NULL, 0) "
+       "== -2, 93);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, -1, nm, 1, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 16384, 64, nm, 1, "
+       "NULL, 0) == -2, 94);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, INT64_MAX, nm, 1, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 16384, "
+       "INT64_MIN, nm, 1, NULL, 0) == -2, 95);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, 0, nm, 0, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 16384, 0, nm, -1, "
+       "NULL, 0) == -2, 96);\n"
+       "  CHK(adm_sp_s_batch_push(bp, 16384, 0, nm, INT64_MIN, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 16384, 0, nm, "
+       "1, nm, -1) == -2, 97);\n"
+       "  CHK(adm_sp_s_batch_push(bp, INT64_MIN, 0, nm, 1, NULL, 0) == -2 && adm_sp_s_batch_push(bp, 16384, 63, nm, 1, "
+       "NULL, 0) == 64, 98);\n"
+       "  return 0;\n}\n"
+       "int main(void) {\n"
+       "  int rc;\n"
+       "  if ((rc = t_ancestry_fixed()) != 0 || (rc = t_ancestry_random()) != 0 || (rc = t_batch_fixed()) != 0 ||\n"
+       "      (rc = t_batch_random()) != 0 || (rc = t_null_bounds()) != 0 || (rc = extra_tests()) != 0) return rc;\n"
+       "  out_s(\"[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (\"); out_i(g_checks); out_s(\" checks)\\n\");\n"
+       "  return 0;\n}\n"))
+
+;; Hosted (libc) prelude: stdio output plus PROT_NONE guard-page over-read checks for every borrowed slice.
+(def- drv-hosted-prelude ((hdr str) (core-dir str)) -> str
+  (cat "#define _GNU_SOURCE\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include "
+       "<sys/mman.h>\n#include <unistd.h>\n"
+       "#include \"" hdr "\"\n#include \"" core-dir "/adm_leaf_s.h\"\n"
+       "static void out_s(const char *s) { fputs(s, stdout); }\n"
+       "static void out_i(int64_t v) { printf(\"%lld\", (long long)v); }\n"
+       "static int extra_tests(void);\n"))
+
+;; Hosted guard-page checks: slices end flush against a PROT_NONE page, so any read past len faults.
+(def- drv-hosted-extra () -> str
+  (cat "static int extra_tests(void) {\n"
+       "  long psz = sysconf(_SC_PAGESIZE); size_t pg = (psz > 0) ? (size_t)psz : 4096u;\n"
+       "  uint8_t *m = (uint8_t *)mmap(NULL, pg * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+       "  if (m == MAP_FAILED || mprotect(m + pg, pg, PROT_NONE) != 0) return 100;\n"
+       "  uint8_t *root = m + pg - 4u; root[0] = '/'; root[1] = 'a'; root[2] = '/'; root[3] = 'b';\n"
+       "  uint8_t *cont = m + pg - 12u; cont[0] = '/'; cont[1] = 'a';\n"
+       "  char cur[64];\n"
+       "  CHK(adm_sp_s_ancestry_step((uint8_t *)cur, 64, -1, root, 4, cont, 2) == 2 && t_eq(cur, \"/a\"), 101);\n"
+       "  CHK(adm_sp_s_ancestry_step((uint8_t *)cur, 64, 2, root, 4, cont, 2) == 0, 102);\n"
+       "  CHK(adm_sp_s_ancestry_step((uint8_t *)cur, 64, -1, root, 4, root, 4) == 0, 103);\n"
+       "  uint8_t *dn = m + pg - 3u; dn[0] = 'a'; dn[1] = 'b'; dn[2] = 'c';\n"
+       "  CHK(adm_sp_s_batch_push((uint8_t *)g_ba, 16384, 0, dn, 3, dn, 3) == 0, 104);\n"
+       "  CHK(adm_sp_s_batch_push((uint8_t *)g_ba, 16384, 0, dn, 3, root + 2, 2) == 1 && t_eq(g_ba[0], \"abc\"), "
+       "105);\n"
+       "  uint8_t *batch = (uint8_t *)mmap(NULL, 16384u + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, "
+       "0);\n"
+       "  if (batch == MAP_FAILED) return 106;\n"
+       "  uint8_t *bend = batch + ((16384u + pg - 1u) / pg) * pg;\n"
+       "  if (mprotect(bend, pg, PROT_NONE) != 0) return 108;\n"
+       "  uint8_t *b0 = bend - 16384u; char nm[256]; t_fill(nm, 'q', 255); nm[255] = 0;\n"
+       "  CHK(adm_sp_s_batch_push(b0, 16384, 63, (const uint8_t *)nm, 255, NULL, 0) == 64 && b0[16383] == 0, 107);\n"
+       "  munmap(batch, 16384u + pg); munmap(m, pg * 2u);\n"
+       "  return 0;\n}\n"))
+
+;; Freestanding AArch64 Linux prelude: raw svc syscalls, memset/memcpy, and a _start that exits with main()'s code.
+(def- drv-free-prelude ((hdr str) (core-dir str)) -> str
+  (cat "#include <stddef.h>\n#include <stdint.h>\n"
+       "#include \"" hdr "\"\n#include \"" core-dir "/adm_leaf_s.h\"\n"
+       "static long sys3(long n, long a, long b, long c) {\n"
+       "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+       "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+       "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n"
+       "  return x0;\n}\n"
+       "static void out_s(const char *s) { long n = 0; while (s[n] != 0) n++; (void)sys3(64, 1, (long)s, n); }\n"
+       "static void out_i(int64_t v) {\n"
+       "  char b[24]; int p = 23; uint64_t u = (v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; b[p] = 0;\n"
+       "  do { b[--p] = (char)('0' + (int)(u % 10u)); u /= 10u; } while (u != 0u);\n"
+       "  if (v < 0) b[--p] = '-';\n"
+       "  out_s(b + p);\n}\n"
+       "void *memset(void *d, int c, size_t n) { volatile uint8_t *q = (volatile uint8_t *)d; for (size_t i = 0; i < "
+       "n; i++) q[i] = (uint8_t)c; return d; }\n"
+       "void *memcpy(void *d, const void *s, size_t n) { volatile uint8_t *q = (volatile uint8_t *)d; const uint8_t *p "
+       "= (const uint8_t *)s; for (size_t i = 0; i < n; i++) q[i] = p[i]; return d; }\n"
+       "static int extra_tests(void) { return 0; }\n"
+       "int main(void);\n"
+       "__attribute__((noreturn, used)) void _start(void) { int rc = main(); (void)sys3(93, rc, 0, 0); for (;;) { } "
+       "}\n"))
+
+;; Full unit/parity driver source for one prelude.
+(def- drv-src ((prelude str) (extra str)) -> str
+  (cat prelude (drv-core-a) (drv-core-b) (drv-core-c) extra (drv-core-d)))
+
+;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
+(def- compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                     "--emit-header" (sh/path-join wd (cat name ".h"))
+                     "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                     "--out-obj" (sh/path-join wd (cat name ".o")))
+               ""))
+
+;; Every adm_sp_s_* prototype line in the emitted header, in order.
+(def- sp-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((s/starts-with (car xs) "int64_t adm_sp_s_") (sp-proto-lines (cdr xs) (cons (car xs) acc)))
+    (t (sp-proto-lines (cdr xs) acc))))
+
+;; Count emitted prototypes missing verbatim from adm_leaf_s.h text.
+(def- missing-protos ((xs (list str)) (hdr-text str) (n i64)) -> i64
+  (if (null xs) n (missing-protos (cdr xs) hdr-text (if (s/contains hdr-text (car xs)) n (fx+ n 1)))))
+
+;; Check (1): emitted header prototypes appear verbatim in adm_leaf_s.h and redeclare cleanly under strict C11.
+(def- check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (hdr (sh/path-join wd "pleaf_host.h"))
+         (protos (sp-proto-lines (s/split-lines (read-file hdr)) nil))
+         (miss (missing-protos protos (read-file (sh/path-join core-dir "adm_leaf_s.h")) 0))
+         (tu (sh/path-join wd "pleaf_hdr_tu.c"))
+         (_w (write-file tu (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
+                                 "int64_t (*const g_p0)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+                                 " const uint8_t *, int64_t) = adm_sp_s_ancestry_step;\n"
+                                 "int64_t (*const g_p1)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+                                 " const uint8_t *, int64_t) = adm_sp_s_batch_push;\n")))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
+                                "-fsyntax-only" tu) "")))
+    (cond
+      ((not (fx= (len protos) 2))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 2 adm_sp_s_* prototypes, got "
+                              (str (len protos))))
+              1))
+      ((not (fx= miss 0))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str miss)
+                              " prototype(s) not verbatim in adm_leaf_s.h"))
+              1))
+      ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
+      (t (progn (print "[PASS] posix_leaf_s --emit-header == adm_leaf_s.h (2 prototypes, strict C11)") 0)))))
+
+;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
+(def- build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] " label " build: " (at rc 1) (at rc 2))) 1)
+      (let ((rr (sh/exec-cmd run "")))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_leaf_s"))
+          (progn (print (cat "[PASS] " label ": " (s/trim (at rr 1)))) 0)
+          (progn (print-err (cat "[FAIL] " label " run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))))
+
+;; Check (2): hosted x86-64 driver under ASan/UBSan, then a plain -O1 -g build under Valgrind (memcheck, leak-check).
+(def- check-hosted ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (drv (sh/path-join wd "pleaf_drv.c"))
+         (obj (sh/path-join wd "pleaf_host.o"))
+         (prelude (drv-hosted-prelude (sh/path-join wd "pleaf_host.h") core-dir))
+         (_w (write-file drv (drv-src prelude (drv-hosted-extra))))
+         (base (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" drv obj))
+         (san-cc (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s ASan/UBSan driver"))
+         (r1 (if (null san-cc)
+               0
+               (build-run "posix_leaf_s x86-64 ASan/UBSan"
+                          (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                                  (append base (list "-o" (sh/path-join wd "pleaf_asan"))))
+                          (list (sh/path-join wd "pleaf_asan")))))
+         (vg (sh/sys-which "valgrind"))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
+         (r2 (cond
+               ((null vg) (progn (print "[SKIP] posix_leaf_s Valgrind: valgrind not found") 0))
+               ((null cc) (progn (print "[SKIP] posix_leaf_s Valgrind: C compiler not found") 0))
+               (t (build-run "posix_leaf_s x86-64 Valgrind"
+                             (append (list cc "-O1" "-g") (append base (list "-o" (sh/path-join wd "pleaf_vg"))))
+                             (list vg "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                                   (sh/path-join wd "pleaf_vg")))))))
+    (fx+ r1 r2)))
+
+;; Check (3): freestanding AArch64 driver (clang --target=aarch64-linux-gnu + ld.lld, no libc) run under qemu-aarch64.
+(def- check-a64 ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((clang (sh/sys-which "clang"))
+         (lld (sh/sys-which "ld.lld"))
+         (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((null clang) (progn (print "[SKIP] posix_leaf_s AArch64 qemu run: clang not found") 0))
+      ((null lld) (progn (print "[SKIP] posix_leaf_s AArch64 qemu run: ld.lld not found") 0))
+      ((null qemu) (progn (print "[SKIP] posix_leaf_s AArch64 qemu run: qemu-aarch64 not found") 0))
+      (t
+       (let* ((rc (compile-leaf root wd "aarch64-linux" "pleaf_a64"))
+              (drv (sh/path-join wd "pleaf_drv_a64.c"))
+              (exe (sh/path-join wd "pleaf_a64"))
+              (_w (write-file drv (drv-src (drv-free-prelude (sh/path-join wd "pleaf_a64.h")
+                                                             (sh/path-join root "ext/db_mobile/core"))
+                                           ""))))
+         (if (not (fx= (at rc 0) 0))
+           (progn (print-err (cat "[FAIL] posix_leaf_s aarch64-linux leaf compile: " (at rc 2))) 1)
+           (build-run "posix_leaf_s AArch64 freestanding (qemu-aarch64)"
+                      (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                            "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static"
+                            "-fuse-ld=lld" "-Wl,-e,_start" drv (sh/path-join wd "pleaf_a64.o") "-o" exe)
+                      (list qemu exe))))))))
+
+;; Whitebox integration driver: includes adm_store_posix.c and exercises ancestry_flush + delete batches on disk.
+(def- whitebox-src () -> str
+  (cat "#include \"adm_store_posix.c\"\n"
+       "static int mk(const char *p) { return (mkdir(p, 0700) == 0 || errno == EEXIST) ? 0 : -1; }\n"
+       "static int touch_at(int dfd, const char *n) { int fd = openat(dfd, n, O_CREAT | O_WRONLY | O_CLOEXEC, 0600); "
+       "if (fd < 0) return -1; close(fd); return 0; }\n"
+       "static int count_entries(int dfd) {\n"
+       "  int d2 = dup(dfd); DIR *d = (d2 >= 0) ? fdopendir(d2) : NULL; if (d == NULL) return -1;\n"
+       "  rewinddir(d); int n = 0; struct dirent *e;\n"
+       "  while ((e = readdir(d)) != NULL) if (strcmp(e->d_name, \".\") != 0 && strcmp(e->d_name, \"..\") != 0) n++;\n"
+       "  closedir(d); return n;\n}\n"
+       "static int chk_flush(const char *root, const char *cont, uint8_t cls, AdmStatus want, uint32_t want_n, int "
+       "code) {\n"
+       "  AdmStore st; if (adm_store_init(&st, root, cont) != ADM_OK) return code;\n"
+       "  st.faults.flush_dir_count = 0;\n"
+       "  AdmStatus r = ancestry_flush(&st, cls); uint32_t n = st.faults.flush_dir_count; uint8_t cached = "
+       "st.ancestry_flushed_class;\n"
+       "  adm_store_destroy(&st);\n"
+       "  if (r != want || n != want_n) { printf(\"chk_flush %d: st=%d n=%u\\n\", code, (int)r, (unsigned)n); return "
+       "code + 1; }\n"
+       "  return (want == ADM_OK) == (cached == cls) ? 0 : code + 2;\n}\n"))
+
+;; Whitebox integration driver main: ancestry flush counts/caching/failure and multi-batch delete semantics.
+(def- whitebox-main () -> str
+  (cat "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 2;\n"
+       "  char cont[512], root[600], miss[600], ed[600], p[900]; int rc;\n"
+       "  snprintf(cont, sizeof(cont), \"%s/cont\", argv[1]); snprintf(root, sizeof(root), \"%s/a/b/c\", cont);\n"
+       "  snprintf(miss, sizeof(miss), \"%s/x/y/z\", cont); snprintf(ed, sizeof(ed), \"%s/ed\", argv[1]);\n"
+       "  snprintf(p, sizeof(p), \"%s/a\", cont); if (mk(cont) || mk(p)) return 3;\n"
+       "  snprintf(p, sizeof(p), \"%s/a/b\", cont); if (mk(p) || mk(root) || mk(ed)) return 4;\n"
+       "  if ((rc = chk_flush(root, cont, ADM_DUR_CLASS_TERM, ADM_OK, 3u, 10)) != 0) return rc;\n"
+       "  if ((rc = chk_flush(root, NULL, ADM_DUR_CLASS_TERM, ADM_OK, 1u, 13)) != 0) return rc;\n"
+       "  if ((rc = chk_flush(cont, cont, ADM_DUR_CLASS_POWER, ADM_OK, 0u, 16)) != 0) return rc;\n"
+       "  if ((rc = chk_flush(miss, cont, ADM_DUR_CLASS_TERM, ADM_ERR_PERSIST_FAILED, 0u, 19)) != 0) return rc;\n"
+       "  if ((rc = chk_flush(root, cont, ADM_DUR_CLASS_NONE, ADM_OK, 0u, 22)) != 0) return rc;\n"
+       "  AdmStore st; if (adm_store_init(&st, root, cont) != ADM_OK) return 26;\n"
+       "  st.faults.flush_dir_count = 0;\n"
+       "  if (ancestry_flush(&st, ADM_DUR_CLASS_TERM) != ADM_OK || ancestry_flush(&st, ADM_DUR_CLASS_TERM) != ADM_OK "
+       "||\n"
+       "      st.faults.flush_dir_count != 3u) return 27;\n"
+       "  if (ancestry_flush(&st, ADM_DUR_CLASS_POWER) != ADM_OK || st.faults.flush_dir_count != 6u) return 28;\n"
+       "  int efd = open(ed, O_RDONLY | O_DIRECTORY | O_CLOEXEC);\n"
+       "  if (efd < 0 || mkdirat(efd, \"vec_staging\", 0700) != 0) return 30;\n"
+       "  int vfd = openat(efd, \"vec_staging\", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (vfd < 0) return 31;\n"
+       "  char nm[300];\n"
+       "  for (int i = 0; i < 150; i++) { snprintf(nm, sizeof(nm), \"f%03d\", i); if (touch_at(efd, nm)) return 32; }\n"
+       "  for (int i = 0; i < 70; i++) { snprintf(nm, sizeof(nm), \"v%03d\", i); if (touch_at(vfd, nm)) return 33; }\n"
+       "  memset(nm, 'L', 255); nm[255] = 0; if (touch_at(efd, nm) || touch_at(efd, \".destroying\")) return 34;\n"
+       "  close(vfd);\n"
+       "  if (count_entries(efd) != 153) return 35;\n"
+       "  if (delete_edition_contents_except_depth(&st, efd, \".destroying\", true) != ADM_OK || count_entries(efd) != "
+       "1) return 36;\n"
+       "  if (mkdirat(efd, \"other\", 0700) != 0) return 37;\n"
+       "  if (delete_edition_contents_except_depth(&st, efd, \".destroying\", true) != ADM_ERR_CORRUPT) return 38;\n"
+       "  if (unlinkat(efd, \"other\", AT_REMOVEDIR) != 0 || symlinkat(\"/\", efd, \"lnk\") != 0) return 39;\n"
+       "  if (delete_edition_contents_except_depth(&st, efd, \".destroying\", true) != ADM_ERR_CORRUPT) return 40;\n"
+       "  if (unlinkat(efd, \"lnk\", 0) != 0) return 41;\n"
+       "  if (delete_edition_contents_except_depth(&st, efd, NULL, true) != ADM_OK || count_entries(efd) != 0) return "
+       "42;\n"
+       "  if (touch_at(efd, \"reg\")) return 43;\n"
+       "  int rfd = openat(efd, \"reg\", O_RDONLY | O_CLOEXEC);\n"
+       "  if (rfd < 0 || delete_edition_contents_except_depth(&st, rfd, NULL, true) != ADM_ERR_PERSIST_FAILED) return "
+       "44;\n"
+       "  close(rfd); close(efd); adm_store_destroy(&st);\n"
+       "  printf(\"[PASS] posix_leaf_s whitebox (ancestry_flush 3/1/0/fail/cache + 2-batch delete, CORRUPT, "
+       "PERSIST_FAILED)\\n\");\n"
+       "  return 0;\n}\n"))
+
+;; Compile host_codec_native.o and the two lib/db_mobile leaves the whitebox driver links; nil on success.
+(def- build-wb-deps ((root str) (wd str) (tgt str)) -> (? str) !exec
+  (let* ((alien (sh/path-join root "build/alien"))
+         (r1 (sh/exec-cmd (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                                "--lib-prefix" "adm_hc_" "--lib-dir" (sh/path-join root "lib")
+                                "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                "--out-obj" (sh/path-join wd "hc.o")) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
+                                  "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
+                                  "--out-obj" (sh/path-join wd "cleaf.o")) "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
+                                  "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
+                                  "--out-obj" (sh/path-join wd "sleaf.o")) "")
+               r2)))
+    (if (fx= (at r3 0) 0) nil (at r3 2))))
+
+;; Check (4): whitebox integration of the POSIX adapter paths that now route through the leaf, under ASan/UBSan.
+(def- check-whitebox ((root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((san-cc (sp/san-cc-or-skip! 'asan-ubsan nil "posix_leaf_s whitebox ASan/UBSan")))
+    (if (null san-cc)
+      0
+      (let ((err (build-wb-deps root wd tgt)))
+        (if (not (null err))
+          (progn (print-err (cat "[FAIL] posix_leaf_s whitebox deps compile: " err)) 1)
+          (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+                 (drv (sh/path-join wd "pleaf_wb.c"))
+                 (exe (sh/path-join wd "pleaf_wb"))
+                 (tree (sh/path-join wd "tree"))
+                 (_m (sh/mkdir-p tree))
+                 (_w (write-file drv (cat (whitebox-src) (whitebox-main))))
+                 (rc (sh/exec-cmd (list san-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                        "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                        "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) drv
+                                        (sh/path-join core-dir "adm_core.c") (sh/path-join wd "hc.o")
+                                        (sh/path-join wd "cleaf.o") (sh/path-join wd "sleaf.o")
+                                        (sh/path-join wd "pleaf_host.o") "-lpthread" "-lm" "-o" exe) "")))
+            (if (not (fx= (at rc 0) 0))
+              (progn (print-err (cat "[FAIL] posix_leaf_s whitebox build: " (at rc 1) (at rc 2))) 1)
+              (let ((rr (sh/exec-cmd (list exe tree) "")))
+                (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_leaf_s whitebox"))
+                  (progn (print (s/trim (at rr 1))) 0)
+                  (progn (print-err (cat "[FAIL] posix_leaf_s whitebox rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2)))
+                         1))))))))))
+
+;; Run all four checks inside wd; returns the failure count.
+(def- run-all ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tgt (host-alien-target))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
+         (rc (compile-leaf root wd tgt "pleaf_host")))
+    (cond
+      ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s host leaf compile: " (at rc 2))) 1))
+      ((null cc) (progn (print "[SKIP] posix_leaf_s C11 checks: C compiler not found") 0))
+      (t (let* ((r1 (check-header-parity root wd cc))
+                (r2 (check-hosted root wd))
+                (r3 (check-a64 root wd))
+                (r4 (check-whitebox root wd tgt)))
+           (fx+ (fx+ r1 r2) (fx+ r3 r4)))))))
+
+;; Overall gate result: 0 on pass (also on a non-Linux [SKIP]), 1 on any failure.
+(def- gate-rc () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+    (cond
+      ((null root) (progn (print-err "[FAIL] posix_leaf_s_test: run from the Alien checkout") 1))
+      ((not (equal os-name "Linux"))
+       (progn (print (cat "[SKIP] posix_leaf_s_test: Linux host required (" os-name ")")) 0))
+      ((not (sh/exec-p (sh/path-join root "build/alien")))
+       (progn (print-err "[FAIL] posix_leaf_s_test: build/alien not found (run make build first)") 1))
+      (t (let ((bad (sh/with-temp-dir "adm-posix-leaf" (lambda ((wd str)) (run-all root wd)))))
+           (if (fx= bad 0)
+             (progn (print "[PASS] posix_leaf_s_test") 0)
+             (progn (print-err (cat "[FAIL] posix_leaf_s_test: " (str bad) " check(s) failed")) 1)))))))
+
+;; Entry point: Linux hosts only (Apple slices are compile-audited by c_core_test's 7-target leaf check); prints the
+;; result code last, as lib/suite_runner.aln requires of script suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (gate-rc)))
+    (print rc)
+    rc))
