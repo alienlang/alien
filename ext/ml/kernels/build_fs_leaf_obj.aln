@@ -1142,6 +1142,17 @@
     (list (list "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln" "auto" "rt_cpu_bf16_ffi_leaves.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave C7C (Vulkan ops + dispatch) freestanding Typed Alien-S leaves.
+(def- c7c-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "c7c") (equal sel "vk-ops") (equal sel "fs-leaves")))
+
+;; Returns Wave C7C (rt_vulkan_ops.{h,c} + rt_vulkan_dispatch.{h,c}) freestanding Typed Alien-S leaf specs matching sel.
+(def- c7c-leaf-specs ((sel str)) -> (list (list str))
+  (if (c7c-selected-p sel)
+    (list (list "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "auto" "rt_vulkan_ops_leaves.o"))
+    nil))
+
 ;; Returns true iff batch selector sel includes Wave W6-Plan freestanding Typed Alien-S leaves.
 (def- w6-plan-selected-p ((sel str)) -> bool
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
@@ -1356,7 +1367,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (w8e-io-ckpt-leaf-specs sel)))))))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (c7c-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (append (w8f-leaf-specs sel) (w8e-io-ckpt-leaf-specs sel))))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1422,6 +1433,7 @@
       (if (w7c-selected-p sel) (list "-DALIEN_ML_HAVE_W7C_LEAVES") nil)
       (if (w9b-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_KV_LEAVES") nil)
       (if (w9a-selected-p sel) (list "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES") nil)
+      (if (c7c-selected-p sel) (list "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES") nil)
       (if (w6-plan-selected-p sel) (list "-DALIEN_ML_HAVE_W6_PLAN_LEAVES") nil)
       (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES") nil)
       (if (w7-cuda-ops-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES") nil)

@@ -2,7 +2,7 @@
 ;;; tests/ml/core/m15_wave3_fs_leaves_test.aln
 ;;; Direct Pure-Alien boundary, host-integration & adversarial unit suite for all Wave 3
 ;;; freestanding Typed Alien-S leaves (--strict-unpriv --verify-ir, 0 undefs, 0 relocs):
-;;;   - Vulkan runtime leaves (ext/ml/kernels/vulkan_spirv_leaves.aln) + unaligned PTX-only host fallback
+;;;   - Vulkan runtime leaves (ext/ml/kernels/rt_vulkan_ops_leaves.aln) + unaligned PTX-only host fallback
 ;;;   - AlienServe FSM leaves (ext/ml/serve/as_fsm_leaves.aln); the legacy C++ as_fsm.h is retired (Wave C4 Phase 2), and
 ;;;     the Pure-Alien FSM compiler is covered through the public C ABI by tests/ml/llm/alien_serve_host_core.aln and M40
 
@@ -20,9 +20,6 @@
   (string-join
     (list
       "(extern-c c-memset \"memset\" ((p c-ptr) (v i64) (n u64)) -> c-ptr)"
-      "(extern-c c-vk-elems \"spv_as_vk_elems\" ((a i64) (b i64)) -> i64)"
-      "(extern-c c-vk-last3d \"spv_as_vk_last3d\""
-      "  ((n0 i64) (n1 i64) (n2 i64) (o i64) (s0 i64) (s1 i64)) -> i64)"
       "(extern-c c-spv-lay \"spv_as_verify_layout\""
       "  ((w c-ptr) (wn i64) (i c-ptr) (in i64) (l c-ptr) (ln i64)) -> i64)"
       "(extern-c c-spv-flw \"spv_as_verify_flow\""
@@ -50,9 +47,9 @@
     (list
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c c-vk-rank \"spv_as_vk_type_rank\" ((dt i64)) -> i64)"
-      "(extern-c c-vk-ids \"spv_as_vk_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
-      "(extern-c c-vk-plan \"spv_as_vk_plan_op\" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-vk-score \"vkops_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
+      "(extern-c c-vk-ids \"vkops_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
+      "(extern-c c-vk-prep \"vkops_prepare_op\" ((s c-ptr) (sn i64) (r c-ptr) (rn i64) (o c-ptr) (on i64) (no i64)) -> i64)"
       "(extern-c c-fsm-hash \"as_fsm_hash_u64s\" ((p c-ptr) (n i64)) -> i64)"
       "(extern-c c-fsm-eps \"as_fsm_eps_closure\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (m c-ptr) (mn i64)) -> i64)"
       "(extern-c c-fsm-step \"as_fsm_step_bytes\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
@@ -69,102 +66,106 @@
       "  (if (fx>= i n) t (progn (pu32! p (fx+ off (fx* i 4)) v) (fill-u32-const! p off (fx+ i 1) n v))))"
       "(def- zero-buf! ((p i64) (i i64) (n i64)) -> bool !ffi"
       "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) 0) (zero-buf! p (fx+ i 1) n))))"
-      "(def- prep-req! ((r i64) (k i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !ffi"
+      "(def- set-slot! ((sl i64) (idx i64) (lb i64) (ab i64)) -> bool !ffi"
+      "  (let ((o (fx* idx 64)))"
+      "    (ffi-write-i64 sl o (fx+ 100 idx)) (ffi-write-i64 sl (fx+ o 16) lb)"
+      "    (ffi-write-i64 sl (fx+ o 24) ab) (ffi-write-i64 sl (fx+ o 32) 1) (pu32! sl (fx+ o 40) 1)))"
+      "(def- prep-req! ((sl i64) (r i64) (k i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !ffi"
       "  (zero-buf! r 0 24) (ffi-write-i64 r 0 k)"
-      "  (ffi-write-i64 r 8 1) (ffi-write-i64 r 16 2) (ffi-write-i64 r 24 3) (ffi-write-i64 r 32 4)"
-      "  (ffi-write-i64 r 40 b0) (ffi-write-i64 r 48 b1) (ffi-write-i64 r 56 b2) (ffi-write-i64 r 64 b3)"
-      "  (ffi-write-i64 r 72 b0) (ffi-write-i64 r 80 b1) (ffi-write-i64 r 88 b2) (ffi-write-i64 r 96 b3)"
+      "  (set-slot! sl 0 b0 b0) (set-slot! sl 1 b1 b1) (set-slot! sl 2 b2 b2) (set-slot! sl 3 b3 b3)"
+      "  (ffi-write-i64 r 8 4096) (ffi-write-i64 r 16 4097) (ffi-write-i64 r 24 4098) (ffi-write-i64 r 32 4099)"
       "  (ffi-write-i64 r 104 65535) (ffi-write-i64 r 112 65535) t)"
-      "(def- call-plan! ((r i64) (o i64)) -> i64 !ffi (zero-buf! o 0 6) (c-vk-plan r 192 o 48))"
+      "(def- call-plan! ((sl i64) (r i64) (o i64) (no i64)) -> i64 !ffi (zero-buf! o 0 7) (c-vk-prep sl 262144 r 192 o 56 no))"
       "(def- test-vk-plan-all15! () -> bool (!io !ffi)"
-      "  (let ((r (c-calloc 24 8)) (o (c-calloc 12 4)))"
-      "    (chk! \"plan short slices -> -2\" (and (fx= (c-vk-plan r 184 o 48) -2) (fx= (c-vk-plan r 192 o 44) -2)))"
-      "    (ffi-write-i64 r 0 99) (chk! \"plan bad k -> -2\" (fx= (call-plan! r o) -2))"
+      "  (let ((sl (c-calloc 4096 64)) (r (c-calloc 24 8)) (o (c-calloc 14 4)))"
+      "    (prep-req! sl r 0 512 512 512 0)"
+      "    (chk! \"plan short slices -> -2\" (and (fx= (c-vk-prep sl 262144 r 184 o 56 3) -2) (fx= (c-vk-prep sl 262144 r 192 o 52 3) -2)))"
+      "    (ffi-write-i64 r 0 99) (chk! \"plan bad k -> -2\" (fx= (call-plan! sl r o 3) -2))"
       "    ;; k=0 add & k=1 swiglu: valid, zero-work, overflow, oob"
-      "    (prep-req! r 0 512 512 512 0) (ffi-write-i64 r 120 128)"
-      "    (chk! \"plan k=0 add ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 128) (fx= (ffi-read-u32 o 40) 2)))"
-      "    (ffi-write-i64 r 120 0) (chk! \"plan k=0 add n=0 -> 1\" (fx= (call-plan! r o) 1))"
-      "    (ffi-write-i64 r 120 2147483648) (chk! \"plan k=0 add n=2^31 -> -7\" (fx= (call-plan! r o) -7))"
-      "    (ffi-write-i64 r 120 129) (chk! \"plan k=0 add oob -> -2\" (fx= (call-plan! r o) -2))"
-      "    (prep-req! r 1 256 256 256 0) (ffi-write-i64 r 120 64)"
-      "    (chk! \"plan k=1 swiglu ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 64) (fx= (ffi-read-u32 o 40) 1)))"
-      "    (ffi-write-i64 r 120 65) (chk! \"plan k=1 swiglu oob -> -2\" (fx= (call-plan! r o) -2))"
-      "    ;; k=2 rmsnorm: alias rejected before zero-dim; h_w=0 ok"
-      "    (prep-req! r 2 512 512 512 0) (ffi-write-i64 r 16 3) (ffi-write-i64 r 24 3)"
-      "    (chk! \"plan k=2 rms alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    (prep-req! sl r 0 512 512 512 0) (ffi-write-i64 r 120 128)"
+      "    (chk! \"plan k=0 add ok\" (and (fx= (call-plan! sl r o 3) 0) (fx= (ffi-read-u32 o 0) 128) (fx= (ffi-read-u32 o 40) 2)))"
+      "    (ffi-write-i64 r 120 0) (chk! \"plan k=0 add n=0 -> 1\" (fx= (call-plan! sl r o 3) 1))"
+      "    (ffi-write-i64 r 120 2147483648) (chk! \"plan k=0 add n=2^31 -> -7\" (fx= (call-plan! sl r o 3) -7))"
+      "    (ffi-write-i64 r 120 129) (chk! \"plan k=0 add oob -> -2\" (fx= (call-plan! sl r o 3) -2))"
+      "    (prep-req! sl r 1 256 256 256 0) (ffi-write-i64 r 120 64)"
+      "    (chk! \"plan k=1 swiglu ok\" (and (fx= (call-plan! sl r o 3) 0) (fx= (ffi-read-u32 o 0) 64) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (ffi-write-i64 r 120 65) (chk! \"plan k=1 swiglu oob -> -2\" (fx= (call-plan! sl r o 3) -2))"
+      "    ;; k=2 rmsnorm: alias rejected before zero-dim; h_w=0 ok (opt_dummy=1 -> 3|(2<<8)=515)"
+      "    (prep-req! sl r 2 512 512 512 0) (ffi-write-i64 r 16 4098) (ffi-write-i64 r 24 4098)"
+      "    (chk! \"plan k=2 rms alias -> -2\" (fx= (call-plan! sl r o 515) -2))"
       "    (ffi-write-i64 r 16 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 8)"
-      "    (chk! \"plan k=2 rms no-w ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 12) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (chk! \"plan k=2 rms no-w ok\" (and (fx= (call-plan! sl r o 515) 0) (fx= (ffi-read-u32 o 12) 0) (fx= (ffi-read-u32 o 40) 4)))"
       "    ;; k=3 softmax: valid, zero-work, oob"
-      "    (prep-req! r 3 256 256 0 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16)"
-      "    (chk! \"plan k=3 softmax ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
-      "    (ffi-write-i64 r 128 17) (chk! \"plan k=3 softmax oob -> -2\" (fx= (call-plan! r o) -2))"
+      "    (prep-req! sl r 3 256 256 0 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16)"
+      "    (chk! \"plan k=3 softmax ok\" (and (fx= (call-plan! sl r o 2) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (ffi-write-i64 r 128 17) (chk! \"plan k=3 softmax oob -> -2\" (fx= (call-plan! sl r o 2) -2))"
       "    ;; k=4 rope: odd D rejected, valid accepted"
-      "    (prep-req! r 4 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 7)"
-      "    (chk! \"plan k=4 rope odd D -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 136 8) (chk! \"plan k=4 rope ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (prep-req! sl r 4 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 7)"
+      "    (chk! \"plan k=4 rope odd D -> -2\" (fx= (call-plan! sl r o 4) -2))"
+      "    (ffi-write-i64 r 136 8) (chk! \"plan k=4 rope ok\" (and (fx= (call-plan! sl r o 4) 0) (fx= (ffi-read-u32 o 40) 1)))"
       "    ;; k=5 gemm: alias rejected, valid 2D grid (gx, gy)"
-      "    (prep-req! r 5 8192 8192 8192 0) (ffi-write-i64 r 120 32) (ffi-write-i64 r 128 48) (ffi-write-i64 r 136 16)"
-      "    (chk! \"plan k=5 gemm ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 3) (fx= (ffi-read-u32 o 44) 2)))"
-      "    (ffi-write-i64 r 24 1) (chk! \"plan k=5 gemm alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    (prep-req! sl r 5 8192 8192 8192 0) (ffi-write-i64 r 120 32) (ffi-write-i64 r 128 48) (ffi-write-i64 r 136 16)"
+      "    (chk! \"plan k=5 gemm ok\" (and (fx= (call-plan! sl r o 3) 0) (fx= (ffi-read-u32 o 40) 3) (fx= (ffi-read-u32 o 44) 2)))"
+      "    (ffi-write-i64 r 24 4096) (chk! \"plan k=5 gemm alias -> -2\" (fx= (call-plan! sl r o 3) -2))"
       "    ;; k=6 gemv: valid & N>=2^31 K=0 overflow"
-      "    (prep-req! r 6 1024 1024 1024 0) (ffi-write-i64 r 120 8) (ffi-write-i64 r 128 16)"
-      "    (chk! \"plan k=6 gemv ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 8)))"
-      "    (ffi-write-i64 r 120 2147483648) (ffi-write-i64 r 128 0) (chk! \"plan k=6 gemv ovf -> -7\" (fx= (call-plan! r o) -7))"
+      "    (prep-req! sl r 6 1024 1024 1024 0) (ffi-write-i64 r 120 8) (ffi-write-i64 r 128 16)"
+      "    (chk! \"plan k=6 gemv ok\" (and (fx= (call-plan! sl r o 3) 0) (fx= (ffi-read-u32 o 40) 8)))"
+      "    (ffi-write-i64 r 120 2147483648) (ffi-write-i64 r 128 0) (chk! \"plan k=6 gemv ovf -> -7\" (fx= (call-plan! sl r o 3) -7))"
       "    ;; k=7 q8_0_gemv: output alias rejected, valid accepted"
-      "    (prep-req! r 7 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64)"
-      "    (chk! \"plan k=7 q8_0 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
-      "    (ffi-write-i64 r 32 2) (chk! \"plan k=7 q8_0 alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    (prep-req! sl r 7 1024 1024 1024 1024) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64)"
+      "    (chk! \"plan k=7 q8_0 ok\" (and (fx= (call-plan! sl r o 4) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (ffi-write-i64 r 32 4097) (chk! \"plan k=7 q8_0 alias -> -2\" (fx= (call-plan! sl r o 4) -2))"
       "    ;; k=8 embed: invalid id_kind rejected, valid u32/i64 accepted"
-      "    (prep-req! r 8 4096 1024 4096 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16) (ffi-write-i64 r 136 10) (ffi-write-i64 r 144 9)"
-      "    (chk! \"plan k=8 embed bad kind -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 144 2) (chk! \"plan k=8 embed i64 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (prep-req! sl r 8 4096 1024 4096 0) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 16) (ffi-write-i64 r 136 10) (ffi-write-i64 r 144 9)"
+      "    (chk! \"plan k=8 embed bad kind -> -2\" (fx= (call-plan! sl r o 3) -2))"
+      "    (ffi-write-i64 r 144 2) (chk! \"plan k=8 embed i64 ok\" (and (fx= (call-plan! sl r o 3) 0) (fx= (ffi-read-u32 o 40) 1)))"
       "    ;; k=9 q4_g32_gemv: odd gs rejected, valid accepted"
-      "    (prep-req! r 9 4096 4096 4096 4096) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64) (ffi-write-i64 r 136 3)"
-      "    (chk! \"plan k=9 q4_gemv odd gs -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 136 32) (chk! \"plan k=9 q4_gemv ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 4)))"
+      "    (prep-req! sl r 9 4096 4096 4096 4096) (ffi-write-i64 r 120 4) (ffi-write-i64 r 128 64) (ffi-write-i64 r 136 3)"
+      "    (chk! \"plan k=9 q4_gemv odd gs -> -2\" (fx= (call-plan! sl r o 4) -2))"
+      "    (ffi-write-i64 r 136 32) (chk! \"plan k=9 q4_gemv ok\" (and (fx= (call-plan! sl r o 4) 0) (fx= (ffi-read-u32 o 40) 4)))"
       "    ;; k=10 sdpa: full shape/GQA/overflow/causal checks"
-      "    (prep-req! r 10 131072 131072 131072 131072)"
+      "    (prep-req! sl r 10 131072 131072 131072 131072)"
       "    (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 8) (ffi-write-i64 r 136 2) (ffi-write-i64 r 144 16)"
       "    (ffi-write-i64 r 152 32) (ffi-write-i64 r 160 64) (ffi-write-i64 r 168 128) (ffi-write-i64 r 176 1048576000) (ffi-write-i64 r 184 1)"
-      "    (chk! \"plan k=10 sdpa ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 0) 256) (fx= (ffi-read-u32 o 12) 4) (fx= (ffi-read-u32 o 36) 1)))"
-      "    (ffi-write-i64 r 136 0) (chk! \"plan k=10 sdpa H_kv=0 -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 136 3) (chk! \"plan k=10 sdpa H%H_kv!=0 -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 136 2) (ffi-write-i64 r 152 65) (chk! \"plan k=10 sdpa Sk>Sk_cap -> -2\" (fx= (call-plan! r o) -2))"
+      "    (chk! \"plan k=10 sdpa ok\" (and (fx= (call-plan! sl r o 4) 0) (fx= (ffi-read-u32 o 0) 256) (fx= (ffi-read-u32 o 12) 4) (fx= (ffi-read-u32 o 36) 1)))"
+      "    (ffi-write-i64 r 136 0) (chk! \"plan k=10 sdpa H_kv=0 -> -2\" (fx= (call-plan! sl r o 4) -2))"
+      "    (ffi-write-i64 r 136 3) (chk! \"plan k=10 sdpa H%H_kv!=0 -> -2\" (fx= (call-plan! sl r o 4) -2))"
+      "    (ffi-write-i64 r 136 2) (ffi-write-i64 r 152 65) (chk! \"plan k=10 sdpa Sk>Sk_cap -> -2\" (fx= (call-plan! sl r o 4) -2))"
       "    (ffi-write-i64 r 152 32) (ffi-write-i64 r 120 65536) (ffi-write-i64 r 128 65536)"
-      "    (chk! \"plan k=10 sdpa B*H ovf -> -7\" (fx= (call-plan! r o) -7))"
+      "    (chk! \"plan k=10 sdpa B*H ovf -> -7\" (fx= (call-plan! sl r o 4) -7))"
       "    ;; k=11 & k=12 FP16 casts: odd n=3 requires alloc_bytes >= 8"
-      "    (prep-req! r 11 16 6 0 0) (ffi-write-i64 r 120 3)"
-      "    (chk! \"plan k=11 cast odd ab=6 -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 80 16) (chk! \"plan k=11 cast odd ab=16 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
-      "    (prep-req! r 12 6 16 0 0) (ffi-write-i64 r 120 3)"
-      "    (chk! \"plan k=12 cast f16->f32 odd ab=6 -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 72 16) (chk! \"plan k=12 cast f16->f32 ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (prep-req! sl r 11 16 6 0 0) (ffi-write-i64 r 120 3)"
+      "    (chk! \"plan k=11 cast odd ab=6 -> -2\" (fx= (call-plan! sl r o 2) -2))"
+      "    (set-slot! sl 1 6 16) (chk! \"plan k=11 cast odd ab=16 ok\" (and (fx= (call-plan! sl r o 2) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (prep-req! sl r 12 6 16 0 0) (ffi-write-i64 r 120 3)"
+      "    (chk! \"plan k=12 cast f16->f32 odd ab=6 -> -2\" (fx= (call-plan! sl r o 2) -2))"
+      "    (set-slot! sl 0 6 16) (chk! \"plan k=12 cast f16->f32 ok\" (and (fx= (call-plan! sl r o 2) 0) (fx= (ffi-read-u32 o 40) 1)))"
       "    ;; k=13 copy_strided_f32: valid 3D, dst_s1<n2, dst_s0<plane, oob, UINT64_MAX stride unused vs used, zero-dim, alias"
-      "    (prep-req! r 13 96 96 0 0)"
+      "    (prep-req! sl r 13 96 96 0 0)"
       "    (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 3) (ffi-write-i64 r 136 4)"
       "    (ffi-write-i64 r 144 0) (ffi-write-i64 r 152 12) (ffi-write-i64 r 160 4)"
       "    (ffi-write-i64 r 168 0) (ffi-write-i64 r 176 12) (ffi-write-i64 r 184 4)"
-      "    (chk! \"plan k=13 c3d ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 1)))"
-      "    (ffi-write-i64 r 184 3) (chk! \"plan k=13 c3d dst_s1<n2 -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 184 4) (ffi-write-i64 r 176 11) (chk! \"plan k=13 c3d dst_s0<plane -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 176 12) (ffi-write-i64 r 40 92) (chk! \"plan k=13 c3d oob src -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 40 96) (ffi-write-i64 r 120 1) (ffi-write-i64 r 128 1) (ffi-write-i64 r 136 4)"
+      "    (chk! \"plan k=13 c3d ok\" (and (fx= (call-plan! sl r o 2) 0) (fx= (ffi-read-u32 o 40) 1)))"
+      "    (ffi-write-i64 r 184 3) (chk! \"plan k=13 c3d dst_s1<n2 -> -2\" (fx= (call-plan! sl r o 2) -2))"
+      "    (ffi-write-i64 r 184 4) (ffi-write-i64 r 176 11) (chk! \"plan k=13 c3d dst_s0<plane -> -2\" (fx= (call-plan! sl r o 2) -2))"
+      "    (ffi-write-i64 r 176 12) (set-slot! sl 0 92 92) (chk! \"plan k=13 c3d oob src -> -2\" (fx= (call-plan! sl r o 2) -2))"
+      "    (set-slot! sl 0 96 96) (ffi-write-i64 r 120 1) (ffi-write-i64 r 128 1) (ffi-write-i64 r 136 4)"
       "    (pu32! r 152 4294967295) (pu32! r 156 4294967295) (pu32! r 184 4294967295) (pu32! r 188 4294967295)"
-      "    (chk! \"plan k=13 c3d unused UINT64_MAX ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 16) 0) (fx= (ffi-read-u32 o 32) 0)))"
-      "    (ffi-write-i64 r 120 2) (chk! \"plan k=13 c3d used UINT64_MAX -> -7\" (fx= (call-plan! r o) -7))"
-      "    (ffi-write-i64 r 120 0) (chk! \"plan k=13 c3d n0=0 -> 1\" (fx= (call-plan! r o) 1))"
-      "    (ffi-write-i64 r 16 1) (chk! \"plan k=13 c3d alias -> -2\" (fx= (call-plan! r o) -2))"
+      "    (chk! \"plan k=13 c3d unused UINT64_MAX ok\" (and (fx= (call-plan! sl r o 2) 0) (fx= (ffi-read-u32 o 16) 0) (fx= (ffi-read-u32 o 32) 0)))"
+      "    (ffi-write-i64 r 120 2) (chk! \"plan k=13 c3d used UINT64_MAX -> -7\" (fx= (call-plan! sl r o 2) -7))"
+      "    (ffi-write-i64 r 120 0) (chk! \"plan k=13 c3d n0=0 -> 1\" (fx= (call-plan! sl r o 2) 1))"
+      "    (ffi-write-i64 r 16 4096) (chk! \"plan k=13 c3d alias -> -2\" (fx= (call-plan! sl r o 2) -2))"
       "    ;; k=14 q4_g32_gemm: odd gs rejected, valid accepted"
-      "    (prep-req! r 14 16384 16384 16384 16384) (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 64) (ffi-write-i64 r 144 3)"
-      "    (chk! \"plan k=14 q4_gemm odd gs -> -2\" (fx= (call-plan! r o) -2))"
-      "    (ffi-write-i64 r 144 32) (chk! \"plan k=14 q4_gemm ok\" (and (fx= (call-plan! r o) 0) (fx= (ffi-read-u32 o 40) 8)))"
-      "    (c-free r) (c-free o)) t)"
+      "    (prep-req! sl r 14 16384 16384 16384 16384) (ffi-write-i64 r 120 2) (ffi-write-i64 r 128 4) (ffi-write-i64 r 136 64) (ffi-write-i64 r 144 3)"
+      "    (chk! \"plan k=14 q4_gemm odd gs -> -2\" (fx= (call-plan! sl r o 4) -2))"
+      "    (ffi-write-i64 r 144 32) (chk! \"plan k=14 q4_gemm ok\" (and (fx= (call-plan! sl r o 4) 0) (fx= (ffi-read-u32 o 40) 8)))"
+      "    (c-free sl) (c-free r) (c-free o)) t)"
       "(def- test-vk-leaves! () -> bool (!io !ffi)"
-      "  (chk! \"rank discrete\" (fx= (c-vk-rank 2) 5))"
-      "  (chk! \"rank integrated\" (fx= (c-vk-rank 1) 4))"
-      "  (chk! \"rank virtual\" (fx= (c-vk-rank 3) 3))"
-      "  (chk! \"rank cpu\" (fx= (c-vk-rank 4) 2))"
-      "  (chk! \"rank other\" (and (fx= (c-vk-rank 0) 1) (fx= (c-vk-rank 99) 1)))"
+      "  (chk! \"rank discrete\" (fx= (c-vk-score 4198400 2 0 0) 5))"
+      "  (chk! \"rank integrated\" (fx= (c-vk-score 4198400 1 0 0) 4))"
+      "  (chk! \"rank virtual\" (fx= (c-vk-score 4198400 3 0 0) 3))"
+      "  (chk! \"rank cpu\" (fx= (c-vk-score 4198400 4 0 0) 2))"
+      "  (chk! \"rank other\" (and (fx= (c-vk-score 4198400 0 0 0) 1) (fx= (c-vk-score 4198400 99 0 0) 1)))"
       "  (test-vk-edges!)"
       "  (let ((b (c-calloc 4 8)))"
       "    (chk! \"ids T=0 ok\" (fx= (c-vk-ids b 0 0 10 0) 1))"
@@ -191,31 +192,28 @@
 (def- vk-w6-leaves-src () -> str
   (string-join
     (list
-      "(extern-c c-vk-score \"spv_as_vk_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
-      "(extern-c c-vk-ext \"spv_as_vk_has_ext\" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)"
-      "(extern-c c-vk-qfam \"spv_as_vk_compute_family\" ((q c-ptr) (ql i64) (nq i64)) -> i64)"
-      "(extern-c c-vk-mem \"spv_as_vk_pick_memory\" ((m c-ptr) (ml i64)) -> i64)"
-      "(extern-c c-vk-lim \"spv_as_vk_check_limits\" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c c-vk-bsz \"spv_as_vk_buf_size\" ((nb i64) (mr i64)) -> i64)"
-      "(extern-c c-vk-res \"spv_as_vk_resolve\" ((s c-ptr) (sl i64) (h i64)) -> i64)"
-      "(extern-c c-vk-afind \"spv_as_vk_alloc_slot_find\" ((b c-ptr) (bl i64) (ac i64) (ma i64)) -> i64)"
-      "(extern-c c-vk-acmt \"spv_as_vk_alloc_commit\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (ix i64)) -> i64)"
-      "(extern-c c-vk-free \"spv_as_vk_free_slot\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (h i64) (wf i64)) -> i64)"
-      "(extern-c c-vk-pop \"spv_as_vk_pop_occupied\" ((b c-ptr) (bl i64)) -> i64)"
-      "(extern-c c-vk-xfer \"spv_as_vk_validate_xfer\" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)"
-      "(extern-c c-vk-rbuf \"spv_as_vk_resolve_bufs\" ((s c-ptr) (sl i64) (r c-ptr) (rl i64) (no i64)) -> i64)"
-      "(extern-c c-vk-info \"spv_as_vk_pack_info\" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)"
+      "(extern-c c-vk-ext \"vkops_has_ext\" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)"
+      "(extern-c c-vk-qfam \"vkops_compute_family\" ((q c-ptr) (ql i64) (nq i64)) -> i64)"
+      "(extern-c c-vk-mem \"vkops_pick_memory\" ((m c-ptr) (ml i64)) -> i64)"
+      "(extern-c c-vk-lim \"vkops_check_limits\" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c c-vk-bsz \"vkops_buf_size\" ((nb i64) (mr i64)) -> i64)"
+      "(extern-c c-vk-afind \"vkops_slot_find\" ((b c-ptr) (bl i64) (m c-ptr) (ml i64) (ma i64)) -> i64)"
+      "(extern-c c-vk-acmt \"vkops_slot_commit\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (ix i64)) -> i64)"
+      "(extern-c c-vk-free \"vkops_slot_free\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (h i64)) -> i64)"
+      "(extern-c c-vk-pop \"vkops_slot_pop\" ((b c-ptr) (bl i64)) -> i64)"
+      "(extern-c c-vk-xfer \"vkops_validate_xfer\" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)"
+      "(extern-c c-vk-info \"vkops_pack_info\" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)"
       "(def- put-str! ((p i64) (off i64) (s str) (i i64)) -> bool !ffi"
       "  (if (fx>= i (len s)) t (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))"
       "(def- fill-u8! ((p i64) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi"
       "  (if (fx>= i n) t (progn (ffi-write-u8 p (fx+ off i) v) (fill-u8! p off (fx+ i 1) n v))))"
-      "(def- fill-4096-slots! ((slots i64) (bmp i64) (hs i64) (i i64)) -> bool (!io !ffi)"
+      "(def- fill-4096-slots! ((slots i64) (bmp i64) (meta i64) (hs i64) (i i64)) -> bool (!io !ffi)"
       "  (if (fx>= i 4096) t"
-      "    (let ((idx (c-vk-afind bmp 528 i 0)))"
+      "    (let ((idx (c-vk-afind bmp 528 meta 160 0)))"
       "      (chk! \"o1_bmp monotonic fill idx==i\" (fx= idx i))"
       "      (ffi-write-i64 slots (fx* idx 64) (fx+ 100 idx))"
-      "      (ffi-write-i64 hs (fx* idx 8) (c-vk-acmt slots 262144 bmp 528 idx))"
-      "      (fill-4096-slots! slots bmp hs (fx+ i 1)))))"
+      "      (ffi-write-i64 hs (fx* idx 8) (c-vk-acmt slots 262144 bmp 528 meta 160 idx))"
+      "      (fill-4096-slots! slots bmp meta hs (fx+ i 1)))))"
       "(def- test-vk-w6-dev! () -> bool (!io !ffi)"
       "  (chk! \"score api<1.1 -> 0\" (fx= (c-vk-score 4194304 2 0 0) 0))"
       "  (chk! \"score qf=UINT32_MAX -> 0\" (fx= (c-vk-score 4198400 2 4294967295 0) 0))"
@@ -264,17 +262,18 @@
       "  t)"
       "(def- test-vk-w6-slots! () -> bool (!io !ffi)"
       "  (let ((slots (c-calloc 4096 64)) (bmp (c-calloc 66 8)) (hs (c-calloc 4096 8))"
-      "        (req (c-calloc 24 8)) (props (c-calloc 824 1)) (meta (c-calloc 160 1)) (info (c-calloc 440 1)))"
-      "    (chk! \"alloc_slot_find empty->0 & max_allocs cap\" (and (fx= (c-vk-afind bmp 528 0 0) 0)"
-      "      (fx= (c-vk-afind bmp 528 0 2) 0) (fx= (c-vk-afind bmp 528 1 2) -1) (fx= (c-vk-afind bmp 520 0 0) -2)))"
+      "        (req (c-calloc 24 8)) (out (c-calloc 14 4)) (props (c-calloc 824 1)) (meta (c-calloc 160 1)) (info (c-calloc 440 1)))"
+      "    (chk! \"alloc_slot_find empty->0 & max_allocs cap\" (and (fx= (c-vk-afind bmp 528 meta 160 0) 0)"
+      "      (fx= (c-vk-afind bmp 528 meta 160 2) 0) (progn (ffi-write-i64 meta 128 1) (fx= (c-vk-afind bmp 528 meta 160 2) -1))"
+      "      (progn (ffi-write-i64 meta 128 0) (fx= (c-vk-afind bmp 520 meta 160 0) -2))))"
       "    (chk! \"pop_occupied empty & short -> -1\" (and (fx= (c-vk-pop bmp 528) -1) (fx= (c-vk-pop bmp 520) -1)))"
-      "    (let ((h0 (c-vk-acmt slots 262144 bmp 528 0)))"
+      "    (let ((h0 (c-vk-acmt slots 262144 bmp 528 meta 160 0)))"
       "      (chk! \"alloc_commit slot0 gen1\" (fx= h0 4096))"
-      "      (chk! \"resolve rejects buf==0\" (fx= (c-vk-res slots 262144 h0) -1))"
+      "      (chk! \"xfer rejects buf==0\" (fx= (c-vk-xfer slots 262144 h0 0 0) -6))"
       "      (ffi-write-i64 slots 0 999) (ffi-write-i64 slots 16 64) (ffi-write-i64 slots 24 64)"
-      "      (chk! \"resolve valid->0\" (fx= (c-vk-res slots 262144 h0) 0))"
-      "      (chk! \"resolve forged top bits rejected\" (and (fx= (c-vk-res slots 262144 0) -1)"
-      "        (fx= (c-vk-res slots 262144 -1) -1) (fx= (c-vk-res slots 262144 (+ h0 1152921504606846976)) -1)))"
+      "      (chk! \"xfer valid->0\" (fx= (c-vk-xfer slots 262144 h0 64 1) 0))"
+      "      (chk! \"xfer forged top bits rejected\" (and (fx= (c-vk-xfer slots 262144 0 0 0) -6)"
+      "        (fx= (c-vk-xfer slots 262144 -1 0 0) -6) (fx= (c-vk-xfer slots 262144 (+ h0 1152921504606846976) 0 0) -6)))"
       "      (chk! \"xfer n=0 null ok, n>0 null reject, oob reject, ok->0\""
       "        (and (fx= (c-vk-xfer slots 262144 h0 0 0) 4096) (fx= (c-vk-xfer slots 262144 h0 16 0) -2)"
       "             (fx= (c-vk-xfer slots 262144 h0 65 1) -2) (fx= (c-vk-xfer slots 262144 h0 -1 1) -2)"
@@ -284,40 +283,43 @@
       "        (fx= (c-vk-xfer slots 262144 h0 -1 1) -2) (fx= (c-vk-xfer slots 262144 h0 64 1) 0)))"
       "      (ffi-write-i64 slots 16 64)"
       "      (ffi-write-i64 slots 128 888) (ffi-write-i64 slots 144 128) (ffi-write-i64 slots 152 128)"
-      "      (let ((h2 (c-vk-acmt slots 262144 bmp 528 2)))"
-      "        (zero-buf! req 0 24) (ffi-write-i64 req 8 h0) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 h2)"
-      "        (let ((pk (c-vk-rbuf slots 262144 req 192 (fxor 3 (fxshl 2 8)))))"
-      "          (chk! \"resolve_bufs packs [0, 4096(dummy), 2] & populates lb/ab\""
-      "            (and (fx= (fxand pk 8191) 0) (fx= (fxand (fxshr pk 13) 8191) 4096)"
-      "                 (fx= (fxand (fxshr pk 26) 8191) 2) (fx= (ffi-read-i64 req 40) 64) (fx= (ffi-read-i64 req 56) 128))))"
-      "        (chk! \"resolve_bufs nbufs>4 & short req -> -2\""
-      "          (and (fx= (c-vk-rbuf slots 262144 req 192 5) -2) (fx= (c-vk-rbuf slots 262144 req 184 3) -2)))"
+      "      (let ((h2 (c-vk-acmt slots 262144 bmp 528 meta 160 2)))"
+      "        (zero-buf! req 0 24) (ffi-write-i64 req 0 2) (ffi-write-i64 req 8 h0) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 h2)"
+      "        (ffi-write-i64 req 104 65535) (ffi-write-i64 req 112 65535) (ffi-write-i64 req 120 4) (ffi-write-i64 req 128 4)"
+      "        (let ((rc (c-vk-prep slots 262144 req 192 out 56 (fxor 3 (fxshl 2 8)))))"
+      "          (let ((pk (ffi-read-i64 out 48)))"
+      "            (chk! \"prepare_op packs [0, 4096(dummy), 2] & populates lb/ab\""
+      "              (and (fx= rc 0) (fx= (fxand pk 8191) 0) (fx= (fxand (fxshr pk 13) 8191) 4096)"
+      "                   (fx= (fxand (fxshr pk 26) 8191) 2) (fx= (ffi-read-i64 req 40) 64) (fx= (ffi-read-i64 req 56) 128)))))"
+      "        (chk! \"prepare_op nbufs>4 & short req -> -2\""
+      "          (and (fx= (c-vk-prep slots 262144 req 192 out 56 5) -2) (fx= (c-vk-prep slots 262144 req 184 out 56 3) -2)))"
       "        (ffi-write-i64 req 16 12345)"
-      "        (chk! \"resolve_bufs bad handle -> -6\" (fx= (c-vk-rbuf slots 262144 req 192 3) -6)))"
-      "      (chk! \"free_slot normal -> 0 & frees bmp bit 0\" (and (fx= (c-vk-free slots 262144 bmp 528 h0 0) 0) (fx= (c-vk-afind bmp 528 0 0) 0)))"
-      "      (let ((h0b (c-vk-acmt slots 262144 bmp 528 0)))"
+      "        (chk! \"prepare_op bad handle -> -6\" (fx= (c-vk-prep slots 262144 req 192 out 56 3) -6)))"
+      "      (chk! \"free_slot normal -> 0 & frees bmp bit 0\" (and (fx= (c-vk-free slots 262144 bmp 528 meta 160 h0) 0) (fx= (c-vk-afind bmp 528 meta 160 0) 0)))"
+      "      (let ((h0b (c-vk-acmt slots 262144 bmp 528 meta 160 0)))"
+      "        (pu32! meta 156 1)"
       "        (chk! \"free_slot wait_failed -> 4096, retires slot, re-free -> -6\""
-      "          (and (fx= (c-vk-free slots 262144 bmp 528 h0b 1) 4096) (fx= (c-vk-res slots 262144 h0b) -1)"
-      "               (fx= (c-vk-free slots 262144 bmp 528 h0b 0) -6) (fx= (c-vk-afind bmp 528 0 0) 1)))))"
+      "          (and (fx= (c-vk-free slots 262144 bmp 528 meta 160 h0b) 4096) (fx= (c-vk-xfer slots 262144 h0b 0 0) -6)"
+      "               (progn (pu32! meta 156 0) (fx= (c-vk-free slots 262144 bmp 528 meta 160 h0b) -6)) (fx= (c-vk-afind bmp 528 meta 160 0) 1)))))"
       "    (ffi-write-i64 slots 96 281474976710655)"
-      "    (chk! \"alloc_commit gen wraparound skips 0 -> gen 1\" (fx= (c-vk-acmt slots 262144 bmp 528 1) 4097))"
+      "    (chk! \"alloc_commit gen wraparound skips 0 -> gen 1\" (fx= (c-vk-acmt slots 262144 bmp 528 meta 160 1) 4097))"
       "    ;; O(1) pop_occupied over sparse live + retired slots across word boundaries (0, 1, 2, 63, 64, 4095)"
-      "    (c-vk-acmt slots 262144 bmp 528 63) (c-vk-acmt slots 262144 bmp 528 64) (c-vk-acmt slots 262144 bmp 528 4095)"
+      "    (c-vk-acmt slots 262144 bmp 528 meta 160 63) (c-vk-acmt slots 262144 bmp 528 meta 160 64) (c-vk-acmt slots 262144 bmp 528 meta 160 4095)"
       "    (chk! \"pop_occupied visits retired+live in order & clears nonempty summary\""
       "      (and (fx= (c-vk-pop bmp 528) 0) (fx= (c-vk-pop bmp 528) 1) (fx= (c-vk-pop bmp 528) 2)"
       "           (fx= (c-vk-pop bmp 528) 63) (fx= (c-vk-pop bmp 528) 64) (fx= (c-vk-pop bmp 528) 4095)"
       "           (fx= (c-vk-pop bmp 528) -1) (fx= (ffi-read-i64 bmp 512) 0) (fx= (ffi-read-i64 bmp 520) 0)"
-      "           (fx= (c-vk-afind bmp 528 0 0) 0)))"
+      "           (fx= (c-vk-afind bmp 528 meta 160 0) 0)))"
       "    ;; O(1) two-level bitmap exhaustive 4096-slot fill, full->-2, lowest-index reuse across word boundaries"
-      "    (zero-buf! slots 0 32768) (zero-buf! bmp 0 66)"
-      "    (fill-4096-slots! slots bmp hs 0)"
-      "    (chk! \"o1_bmp full 4096 -> -2\" (fx= (c-vk-afind bmp 528 4096 0) -2))"
+      "    (zero-buf! slots 0 32768) (zero-buf! bmp 0 66) (zero-buf! meta 0 20)"
+      "    (fill-4096-slots! slots bmp meta hs 0)"
+      "    (chk! \"o1_bmp full 4096 -> -2\" (fx= (c-vk-afind bmp 528 meta 160 0) -2))"
       "    (chk! \"o1_bmp free 137 & 63 -> returns lowest (63) then 137\""
-      "      (and (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 137 8)) 0) 137)"
-      "           (fx= (c-vk-free slots 262144 bmp 528 (ffi-read-i64 hs (fx* 63 8)) 0) 63)"
-      "           (fx= (c-vk-afind bmp 528 4094 0) 63)))"
-      "    (c-vk-acmt slots 262144 bmp 528 63)"
-      "    (chk! \"o1_bmp next free is 137\" (fx= (c-vk-afind bmp 528 4095 0) 137))"
+      "      (and (fx= (c-vk-free slots 262144 bmp 528 meta 160 (ffi-read-i64 hs (fx* 137 8))) 137)"
+      "           (fx= (c-vk-free slots 262144 bmp 528 meta 160 (ffi-read-i64 hs (fx* 63 8))) 63)"
+      "           (fx= (c-vk-afind bmp 528 meta 160 0) 63)))"
+      "    (c-vk-acmt slots 262144 bmp 528 meta 160 63)"
+      "    (chk! \"o1_bmp next free is 137\" (fx= (c-vk-afind bmp 528 meta 160 0) 137))"
       "    (pu32! props 0 4198400) (pu32! props 8 4318) (pu32! props 12 99) (pu32! props 16 2) (pu32! props 324 1048576)"
       "    (put-str! props 20 \"AlienTestGPU\" 0) (put-str! meta 0 \"libvulkan.so.1\" 0)"
       "    (ffi-write-i64 meta 128 3) (ffi-write-i64 meta 136 4096) (ffi-write-i64 meta 144 77) (pu32! meta 152 0)"
@@ -330,44 +332,15 @@
       "           (fx= (ffi-read-i64 info 416) 3) (fx= (ffi-read-i64 info 424) 4096) (fx= (ffi-read-i64 info 432) 77)))"
       "    (pu32! meta 152 1) (c-vk-info info 440 props 824 meta 160)"
       "    (chk! \"pack_info lost->available=0\" (fx= (ffi-read-u8 info 408) 0))"
-      "    (c-free slots) (c-free bmp) (c-free hs) (c-free req) (c-free props) (c-free meta) (c-free info))"
-      "  (print \"[PASS] Wave 6 Vulkan freestanding leaves (dev_score, has_ext, qfam, mem, limits, buf_size, O(1) slots, xfer, resolve_bufs, pack_info)\") t)")
+      "    (c-free slots) (c-free bmp) (c-free hs) (c-free req) (c-free out) (c-free props) (c-free meta) (c-free info))"
+      "  (print \"[PASS] Wave 6 Vulkan freestanding leaves (dev_score, has_ext, qfam, mem, limits, buf_size, O(1) slots, xfer, prepare_op, pack_info)\") t)")
     "\n"))
 
-;; Vulkan leaf exact-boundary, negative-length, overflow, and zero-wc regression checks.
+;; Vulkan SPIR-V verifier exact-boundary, negative-length, and zero-wc regression checks.
 (def- vk-edge-driver-src () -> str
   (string-join
     (list
       "(def- test-vk-edges! () -> bool (!io !ffi)"
-      "  (chk! \"elems neg*0\" (and (fx= (c-vk-elems -1 0) -1) (fx= (c-vk-elems 0 -1) -1)))"
-      "  (chk! \"elems neg*pos\" (and (fx= (c-vk-elems -1 1) -1) (fx= (c-vk-elems 1 -1) -1)))"
-      "  (chk! \"elems 0 & pos\" (and (fx= (c-vk-elems 0 0) 0) (fx= (c-vk-elems 0 5) 0)"
-      "                             (fx= (c-vk-elems 5 0) 0) (fx= (c-vk-elems 3 5) 15)"
-      "                             (fx= (c-vk-elems 0 2147483648) 0)"
-      "                             (fx= (c-vk-elems 2147483648 0) 0)"
-      "                             (fx= (c-vk-elems 2147483647 1) 2147483647)"
-      "                             (fx= (c-vk-elems 1 2147483647) 2147483647)"
-      "                             (fx= (c-vk-elems 2147483648 1) -1)"
-      "                             (fx= (c-vk-elems 1 2147483648) -1)))"
-      "  (chk! \"last3d n<=0\" (and (fx= (c-vk-last3d 0 1 1 0 0 0) -1)"
-      "                           (fx= (c-vk-last3d -1 1 1 0 0 0) -1)"
-      "                           (fx= (c-vk-last3d 1 0 1 0 0 0) -1)"
-      "                           (fx= (c-vk-last3d 1 -1 1 0 0 0) -1)"
-      "                           (fx= (c-vk-last3d 1 1 0 1 0 0) -1)"
-      "                           (fx= (c-vk-last3d 1 1 -1 0 0 0) -1)))"
-      "  (chk! \"last3d exact 1 & max\""
-      "    (and (fx= (c-vk-last3d 1 1 1 0 0 0) 0)"
-      "         (fx= (c-vk-last3d 2147483647 1 1 0 0 0) 0)"
-      "         (fx= (c-vk-last3d 1 2147483647 1 0 0 0) 0)"
-      "         (fx= (c-vk-last3d 1 1 2147483647 0 0 0) 2147483646)))"
-      "  (chk! \"last3d n>max\" (and (fx= (c-vk-last3d 2147483648 1 1 0 0 0) -1)"
-      "                            (fx= (c-vk-last3d 1 2147483648 1 0 0 0) -1)"
-      "                            (fx= (c-vk-last3d 1 1 2147483648 0 0 0) -1)))"
-      "  (chk! \"last3d mul wrap\" (fx= (c-vk-last3d 4611686018427387905 1 1 0 4 0) -1))"
-      "  (chk! \"last3d valid\" (and (fx= (c-vk-last3d 2 3 4 1 12 4) 24)"
-      "                            (fx= (c-vk-last3d 1 1 1 -1 0 0) -1)"
-      "                            (fx= (c-vk-last3d 1 1 1 2147483647 0 0) 2147483647)"
-      "                            (fx= (c-vk-last3d 1 1 1 2147483648 0 0) -1)))"
       "  (let ((wb (c-calloc 16 4)) (ib (c-calloc 16 8)) (lb (c-calloc 520 1)))"
       "    (ffi-write-u8 lb 256 1)"
       "    (chk! \"spv lay neg/short\""
@@ -667,7 +640,7 @@
 
 ;; Runs the PTX-only (no-SPIR-V) unaligned embed-id host probe under trapping alignment UBSan.
 ;; Checks flag support on a minimal stub first so real C build errors fail closed instead of skipping.
-(def- run-vk-nospv-probe! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+(def- run-vk-nospv-probe! ((cc str) (tmp str) (vkops-o str)) -> bool (!io !fs !exec)
   (let ((trap-flag (probe-align-trap-flag! cc tmp)))
     (if (fx= (len trap-flag) 0)
       (progn (print "[SKIP] PTX-only rt_vulkan_embed_ids_ok alignment UBSan check: compiler lacks alignment trap flags") t)
@@ -675,8 +648,9 @@
              (exe (sh/path-join tmp "vk_nospv"))
              (_w (write-file src (vk-nospv-probe-src)))
              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
                                     "-fsanitize=alignment" trap-flag
-                                    "-I." src "ext/ml/rt_vulkan_ops.c" "-o" exe "-ldl" "-lm") "")))
+                                    "-I." src "ext/ml/rt_vulkan_ops.c" vkops-o "-o" exe "-ldl" "-lm") "")))
         (if (not (fx= (at rc 0) 0))
           (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok build failed: " (at rc 2))) nil)
           (let ((rr (sh/exec-cmd (list exe) "")))
@@ -711,8 +685,8 @@
       "")
     "\n"))
 
-;; Runs the RT_VK_CHK single-evaluation host probe against ext/ml/rt_vulkan_ops.c + vulkan_spirv_leaves.o.
-(def- run-vk-chk-probe! ((cc str) (tmp str) (vk-o str)) -> bool (!io !fs !exec)
+;; Runs the RT_VK_CHK single-evaluation host probe against ext/ml/rt_vulkan_ops.c + rt_vulkan_ops_leaves.o + vulkan_spirv_leaves.o.
+(def- run-vk-chk-probe! ((cc str) (tmp str) (vk-o str) (vkops-o str)) -> bool (!io !fs !exec)
   (let* ((sdir (sh/path-join tmp "vk_stub_inc"))
          (_m (sh/mkdir-p sdir))
          (_h (write-file (sh/path-join sdir "rt_vulkan_spirv_gen.h")
@@ -728,8 +702,9 @@
          (exe (sh/path-join tmp "vk_chk_probe"))
          (_w (write-file src (vk-chk-single-eval-src)))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-DALIEN_ML_HAVE_GENERATED_SPIRV=1" (cat "-I" sdir) "-I."
-                                src vk-o "-o" exe "-ldl" "-lm") "")))
+                                "-DALIEN_ML_HAVE_GENERATED_SPIRV=1" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES=1"
+                                (cat "-I" sdir) "-I."
+                                src vk-o vkops-o "-o" exe "-ldl" "-lm") "")))
     (if (not (fx= (at rc 0) 0))
       (progn (print-err (cat "[FAIL] RT_VK_CHK single-eval probe build failed: " (at rc 2))) nil)
       (let ((rr (sh/exec-cmd (list exe) "")))
@@ -1294,6 +1269,7 @@
         "m15_w3_fs_leaves"
         (lambda (tmp)
           (let* ((vk-o (sh/path-join tmp "vulkan_spirv_leaves.o"))
+                 (vkops-o (sh/path-join tmp "rt_vulkan_ops_leaves.o"))
                  (fsm-o (sh/path-join tmp "as_fsm_leaves.o"))
                  (drv-aln (sh/path-join tmp "drv.aln"))
                  (drv-o (sh/path-join tmp "drv.o"))
@@ -1302,12 +1278,18 @@
                                         "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
                                         "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                         "--out" vk-o "--alien" al "--verifier" vf) ""))
-                 (r2 (if (fx= (at r1 0) 0)
+                 (r1b (if (fx= (at r1 0) 0)
+                        (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                           "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln"
+                                           "--quoted-def" "auto" "--visibility" "hidden"
+                                           "--out" vkops-o "--alien" al "--verifier" vf) "")
+                        r1))
+                 (r2 (if (fx= (at r1b 0) 0)
                        (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                           "--src" "ext/ml/serve/as_fsm_leaves.aln"
                                           "--quoted-def" "xa-as-fsm-leaves-src"
                                           "--out" fsm-o "--alien" al "--verifier" vf) "")
-                       r1))
+                       r1b))
                  (_w (if (fx= (at r2 0) 0)
                        (write-file drv-aln
                          (cat (edge-externs-src) "\n" (vk-driver-src) "\n"
@@ -1317,14 +1299,14 @@
                        (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) "")
                        r2))
                  (r4 (if (fx= (at r3 0) 0)
-                       (sh/exec-cmd (list (str cc) drv-o vk-o fsm-o "-o" drv-exe "-lm" "-lpthread") "")
+                       (sh/exec-cmd (list (str cc) drv-o vk-o vkops-o fsm-o "-o" drv-exe "-lm" "-lpthread") "")
                        r3))
                  (r5 (if (fx= (at r4 0) 0) (sh/exec-cmd (list drv-exe) "") r4)))
             (if (fx> (len (at r5 1)) 0) (print (s/trim-right (at r5 1))) nil)
             (if (not (fx= (at r5 0) 0))
               (progn (print-err (cat "[FAIL] m15_wave3_fs_leaves_test: " (at r5 2))) 1)
-              (if (and (run-vk-nospv-probe! (str cc) tmp)
-                       (run-vk-chk-probe! (str cc) tmp vk-o)
+              (if (and (run-vk-nospv-probe! (str cc) tmp vkops-o)
+                       (run-vk-chk-probe! (str cc) tmp vk-o vkops-o)
                        (run-m13-skip-tally-probe! ar)
                        (run-mock-cublas-fs-probe! ar al (str cc) tmp)
                        (run-mock-cuda-fs-probe! ar al (str cc) tmp))
