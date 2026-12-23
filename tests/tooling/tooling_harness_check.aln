@@ -194,7 +194,7 @@
                       ;; docs/rendered/README.md a real conflict, and merges only the hand-written text of a shard.
                       "printf 'secret\\n' > \"$d/secret\"; ln -s \"$d/secret\" \"$d/sym_ours\""
                       "printf 'base\\n' > \"$d/b\"; printf 'theirs\\n' > \"$d/t\""
-                      "if (cd \"$d\" && iso \"$driver\" \"$d/b\" \"$d/sym_ours\" \"$d/t\" src/xa_compiler_all.aln > \"$d/drv1.log\" 2>&1); then fail \"merge driver accepted a symlinked result path\" \"$d/drv1.log\"; fi"
+                      "if (cd \"$d\" && iso \"$driver\" \"$d/b\" \"$d/sym_ours\" \"$d/t\" docs/rendered/py/src/xa_air.py > \"$d/drv1.log\" 2>&1); then fail \"merge driver accepted a symlinked result path\" \"$d/drv1.log\"; fi"
                       "test \"$(cat \"$d/secret\")\" = secret || fail \"merge driver wrote through a symlinked result path\" \"$d/drv1.log\""
                       "printf 'base\\n' > \"$d/pb\"; printf 'ours\\n' > \"$d/po\"; printf 'theirs\\n' > \"$d/pt\""
                       "(cd \"$d\" && iso \"$driver\" \"$d/pb\" \"$d/po\" \"$d/pt\" docs/rendered/py/src/xa_air.py > \"$d/drv2.log\" 2>&1) || fail \"merge driver failed on a rendered view\" \"$d/drv2.log\""

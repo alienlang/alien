@@ -1,5 +1,5 @@
 ;;; tests/multi_target/ws1_frontend_test.aln -- WS-1 Frontend, !ffi, AIR Lowering & C99 Header Gen Test Suite
-;;; Run by concatenating with `src/xa_compiler_all.aln` and compiling with `--call xa-ws1-run-tests`.
+;;; Run by concatenating with `build/xa_compiler_all.aln` and compiling with `--call xa-ws1-run-tests`.
 
 ;; Assert that `cond` is truthy, raising a descriptive error naming `label` on failure.
 (def ws1-assert (cond label)

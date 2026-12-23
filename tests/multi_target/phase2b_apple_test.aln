@@ -271,10 +271,10 @@
          (v (if (fx< e 0) nil (string-to-number (sub ro (fx+ m 17) e)))))
     (and (numberp v) (fx>= v n))))
 
-;; Concatenate src/xa_compiler_all.aln and the WS-4 Mach-O test into one Stage-0 VM script.
+;; Concatenate build/xa_compiler_all.aln and the WS-4 Mach-O test into one Stage-0 VM script.
 (def p2b-write-s0-script ((path str)) -> bool (!fs !fs-ro)
   (progn
-    (write-file path (cat (read-file "src/xa_compiler_all.aln") (read-file "tests/multi_target/ws4_macho_test.aln")))
+    (write-file path (cat (read-file "build/xa_compiler_all.aln") (read-file "tests/multi_target/ws4_macho_test.aln")))
     (p2b-nonempty-p path)))
 
 ;; AArch64 Linux program run under qemu-aarch64: stat, list-dir of a populated directory, par-let.

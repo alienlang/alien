@@ -1393,7 +1393,7 @@
 ;; head position outside quoted data) in the batch, at most xa-umac-pair-fuel (3e4) per code pair of the batch (so the
 ;; bonus is also bounded by the source size); each batch also credits that same allowance to the per-compilation pool, which starts at
 ;; xa-umac-total-fuel (2e8) and is capped at xa-umac-fuel-cap (1e9). So the total scales with the number of macro
-;; call sites. Compiling src/xa_compiler_all.aln needs 2.4e6 steps in total (5.5e5 in the largest batch).
+;; call sites. Compiling build/xa_compiler_all.aln needs 2.4e6 steps in total (5.5e5 in the largest batch).
 (def- xa-umac-batch-fuel () 50000000)
 ;; Return the initial per-compilation macro-expansion CPU step pool (2e8 steps).
 (def xa-umac-total-fuel () 200000000)

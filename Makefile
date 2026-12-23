@@ -362,7 +362,7 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 	tmp=""
 
 ifdef DARWIN_HOST
-# Native macOS Apple Silicon Stage-1 -> Stage-2 -> Stage-3: each stage compiles src/xa_compiler_all.aln plus the
+# Native macOS Apple Silicon Stage-1 -> Stage-2 -> Stage-3: each stage compiles build/xa_compiler_all.aln plus the
 # `--call` dispatcher (COMPILER_MAIN) to an arm64 Mach-O object with xa-compile-air-obj-cli and links it with clang;
 # the fixed point is exact Mach-O object identity, stage2.o == stage3.o.
 define compiler-stages
@@ -397,7 +397,7 @@ endef
 cache-platform = platform="$(HOST_OS)-$(HOST_ARCH)"
 endif
 
-build/alien-compiler: src/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORCE) | build
+build/alien-compiler: build/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORCE) | build
 	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
 		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
 		exit 1; \
@@ -463,12 +463,12 @@ SELFTEST_COMPILER_DEP := $(if $(DARWIN_HOST),,build/alien-compiler-selftest)
 .PHONY: force-selftest-dir-guard
 force-selftest-dir-guard:
 
-build/xa_compiler_selftest_all.aln: src/xa_compiler_all.aln $(COMPILER_SELFTEST_MODULES) Makefile $(if $(wildcard build/xa_compiler_selftest_all.aln/.),force-selftest-dir-guard) | build
+build/xa_compiler_selftest_all.aln: build/xa_compiler_all.aln $(COMPILER_SELFTEST_MODULES) Makefile $(if $(wildcard build/xa_compiler_selftest_all.aln/.),force-selftest-dir-guard) | build
 	@set -eu; [ ! -d "$@" ] || { echo "error: $@ is a directory" >&2; exit 1; }; \
 	tmp=$$(mktemp build/.xa_compiler_selftest_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	first=1; for module in src/xa_compiler_all.aln $(COMPILER_SELFTEST_MODULES); do \
+	first=1; for module in build/xa_compiler_all.aln $(COMPILER_SELFTEST_MODULES); do \
 		if [ "$$first" = 0 ]; then printf '\n'; fi; \
 		cat -- "$$module"; first=0; \
 	done > "$$tmp"; \
@@ -749,13 +749,15 @@ build/alien-surface: $(SURFACE_SRCS) build/alien $(compiler-prereq) Makefile | b
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Keep the generation rule available to native and cold bootstrap builds.
-# An explicit assembly request also checks a newer, independently edited aggregate.
-ifneq ($(filter assemble,$(MAKECMDGOALS)),)
+# An explicit assembly request (or a stray directory at $@) also forces the recipe.
 .PHONY: force-assemble
-src/xa_compiler_all.aln: force-assemble
+force-assemble:
+ifneq ($(filter assemble,$(MAKECMDGOALS)),)
+build/xa_compiler_all.aln: force-assemble
 endif
-src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
-	@set -eu; tmp=$$(mktemp src/.xa_compiler_all.XXXXXX); \
+build/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile $(if $(wildcard build/xa_compiler_all.aln/.),force-assemble) | build
+	@set -eu; [ ! -d "$@" ] || { echo "error: $@ is a directory" >&2; exit 1; }; \
+	tmp=$$(mktemp build/.xa_compiler_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	first=1; for module in $(COMPILER_MODULES); do \
@@ -764,9 +766,10 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 	done > "$$tmp"; \
 	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
+	[ ! -d "$@" ] || { echo "error: $@ is a directory" >&2; exit 1; }; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
-assemble: src/xa_compiler_all.aln
+assemble: build/xa_compiler_all.aln
 
 # Regenerate (or --check) the x86-64 runtime template shards in src/xa_air_rt_x64_tmpl_*.aln with the LIVE backend
 # (tests/run_air_m4b_gen_templates.aln: strict BEGIN/END markers per shard, everything outside the regions kept, and
@@ -4416,11 +4419,11 @@ ifdef DARWIN_HOST
 # Cold bootstrap on macOS Apple Silicon: build/alien-bootstrap is a native arm64 Mach-O Stage-1 compiler, linked by
 # clang from BOOTSTRAP_OBJ (a Mach-O object cross-built elsewhere, e.g. on Linux with
 # `build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin -O2 --aln-manifest <m> --out-obj
-# stage1_macos.o`, where <m> lists src/xa_compiler_all.aln and tools/cli/xa_compiler_main.aln) or, without it, compiled
+# stage1_macos.o`, where <m> lists build/xa_compiler_all.aln and tools/cli/xa_compiler_main.aln) or, without it, compiled
 # by the C Stage-0 VM (tools/bootstrap/stage0_vm.c built with Apple clang); `make compiler` then self-hosts it to the
 # Mach-O fixed point.
 BOOTSTRAP_OBJ ?=
-bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
+bootstrap: build build/xa_compiler_all.aln $(COMPILER_MAIN)
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
 	if [ -n "$(BOOTSTRAP_OBJ)" ]; then \
@@ -4428,8 +4431,8 @@ bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
 		cp -- "$(BOOTSTRAP_OBJ)" "$$s0d/stage1.o"; \
 	else \
 		$(CC) -O3 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
-		echo "[Stage-0] compiling src/xa_compiler_all.aln + $(COMPILER_MAIN) to an arm64 Mach-O object in the C VM..."; \
-		ALIEN_STAGE0_JOBS="$${ALIEN_STAGE0_JOBS:-auto}" "$$s0d/stage0_vm" src/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"src/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
+		echo "[Stage-0] compiling build/xa_compiler_all.aln + $(COMPILER_MAIN) to an arm64 Mach-O object in the C VM..."; \
+		ALIEN_STAGE0_JOBS="$${ALIEN_STAGE0_JOBS:-auto}" "$$s0d/stage0_vm" build/xa_compiler_all.aln "(xa-compile-air-obj-opts (xa-obj-read-forms-loop (list \"build/xa_compiler_all.aln\" \"$(COMPILER_MAIN)\") nil) \"aarch64-apple-darwin\" \"$$s0d/stage1.o\" nil \"\" nil nil \"$(MACOS_MINOS)\" nil \"all\" t $(if $(filter -O2,$(DARWIN_COMPILER_OPT)),t,nil) nil nil 4194304)" > /dev/null; \
 	fi; \
 	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
 	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
@@ -4437,11 +4440,11 @@ bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
 	$(MAKE) NO_CACHE=1 BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 else
-bootstrap: build src/xa_compiler_all.aln
+bootstrap: build build/xa_compiler_all.aln
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
 	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O3 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
-	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
+	"$$s0d/stage0_vm" --bootstrap build/xa_compiler_all.aln build/alien-compiler
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 endif
 
@@ -4492,7 +4495,7 @@ stage0-smoke:
 	done
 
 # Full Stage-1 == Stage-2 == Stage-3 byte-for-byte cold-bootstrap verification on Linux x86-64.
-stage0-verify: src/xa_compiler_all.aln
+stage0-verify: build/xa_compiler_all.aln
 	@set -eu; \
 	if [ "$$(uname -s)" != "Linux" ] || [ "$$(uname -m)" != "x86_64" ]; then \
 		echo "[SKIP] stage0-verify: Linux x86_64 ELF Stage-1==Stage-2==Stage-3 check only"; \
@@ -4501,7 +4504,7 @@ stage0-verify: src/xa_compiler_all.aln
 	s0d=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-stage0-verify.XXXXXX"); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
 	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
-	"$$s0d/stage0_vm" --verify-stage1 --bootstrap src/xa_compiler_all.aln "$$s0d/alien-compiler"
+	"$$s0d/stage0_vm" --verify-stage1 --bootstrap build/xa_compiler_all.aln "$$s0d/alien-compiler"
 
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
 check-deps:
@@ -4511,7 +4514,7 @@ setup-deps:
 	./tools/scripts/setup-deps.sh
 
 # Register the zero-conflict merge driver for the generated files .gitattributes marks merge=alien-derived
-# (src/xa_compiler_all.aln, src/xa_air_rt_x64_tmpl*.aln, docs/rendered/*/**). Idempotent, local to this checkout.
+# (src/xa_air_rt_x64_tmpl*.aln, docs/rendered/*/**). Idempotent, local to this checkout.
 setup-git-merge:
 	@set -eu; \
 	command -v git >/dev/null 2>&1 || { echo "[setup-git-merge] git not found in PATH" >&2; exit 1; }; \

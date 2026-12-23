@@ -380,7 +380,7 @@
          (drv-bin (cat work "/netfs_driver.elf"))
          (x64-probe (cat work "/netfs_probe_x64.elf"))
          (a64-probe (cat work "/netfs_probe_a64.elf"))
-         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+         (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
                                        (driver-extra-src fs-s probe-s))))
          (_ (write-file src-path combined))
@@ -427,7 +427,7 @@
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
-       (progn (print-err (cat "[FAIL] src/xa_compiler_all.aln stale: " (cdr asm-chk))) 1))
+       (progn (print-err (cat "[FAIL] build/xa_compiler_all.aln stale: " (cdr asm-chk))) 1))
       ((or (null work) (not (sh/mkdir-p work)) (not (sh/exec-p verifier)))
        (progn (print-err "[FAIL] missing work dir or build/alien-ir-verify") 1))
       (t

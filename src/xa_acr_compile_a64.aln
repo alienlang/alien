@@ -1,5 +1,5 @@
 ;;; src/xa_acr_compile_a64.aln -- End-to-end AArch64 ACR green-actor compiler pipeline
-;;; Assumes src/xa_compiler_all.aln + driver.aln + x64-switch.aln + a64-switch.aln +
+;;; Assumes build/xa_compiler_all.aln + driver.aln + x64-switch.aln + a64-switch.aln +
 ;;; acr-links.aln + acr-runtime.aln + acr-dirty-io.aln + acr-pass.aln are loaded before it.
 ;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion, no stock edits).
 

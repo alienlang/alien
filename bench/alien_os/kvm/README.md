@@ -17,7 +17,7 @@ To reproduce the interleaved A/B run with the `aos_before_kvm` comparison column
 export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
 mkdir -p "$WORK/base"
-{ cat src/xa_compiler_all.aln; printf '\n';
+{ cat build/xa_compiler_all.aln; printf '\n';
   cat tests/alien_s_os_selftest.aln; printf '\n';
   git show be1f73d99:bench/alien_os/kvm/kvm_os_inline.aln; printf '\n';
   git show be1f73d99:bench/alien_os/kvm/kvm_os_kernels.aln; } > "$WORK/base/emit.aln"

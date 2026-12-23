@@ -1,6 +1,6 @@
 ;;; tests/multi_target/ffi_v2_test.aln -- FFI v2 (Phase 3 Track E) frontend, classifier, lowering, header and tool suite
 ;;; Run from the repo root by appending to the assembled compiler and calling `fv2-main`:
-;;;   cat src/xa_compiler_all.aln tests/multi_target/ffi_v2_test.aln > /tmp/ffiv2_all.aln
+;;;   cat build/xa_compiler_all.aln tests/multi_target/ffi_v2_test.aln > /tmp/ffiv2_all.aln
 ;;;   build/alien-compiler --call xa-compile-air-m4b-elf-packed --aln-file-arg /tmp/ffiv2_all.aln --out-elf /tmp/ffiv2_test
 ;;;   /tmp/ffiv2_test --call fv2-main
 ;;; Optional host tools (gcc, g++, clang, build/alien-fmt, build/alien) are preflighted; absent tools report [SKIP].

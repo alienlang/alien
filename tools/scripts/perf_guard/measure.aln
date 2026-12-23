@@ -455,7 +455,7 @@
   (def stage2-pin-ready-p ((cfg any)) -> bool (and (nonempty-str-p (get cfg "taskset-bin")) (pairp (get cfg "cpus")) (fixnump (car (get cfg "cpus")))))
   ;; Builds the stage2_self task vector for repetition rep (pinned 1-core, single-compile-env, measured + RSS; matches Makefile compiler-stages -- --compiler-host).
   (def stage2-task-spec ((cfg any) (rep i64)) -> (vec any) (let* ((tid (cat "c:stage2_self:" (str rep))) (out (stage2-out-path cfg rep))
-           (argv (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out "--" "--compiler-host")))
+           (argv (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out "--" "--compiler-host")))
       (vec 1 tid argv (single-compile-env) (get cfg "root") t t (rss-file cfg tid) (perf-file cfg tid) (ns-file cfg tid))))
   ;; Validates a completed stage2_self repetition; returns "" when valid or a concrete fail-closed error string.
   (def- stage2-rep-err ((cfg any) (r (vec any)) (rep i64)) -> str (!fs-ro !try)

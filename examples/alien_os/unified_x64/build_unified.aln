@@ -84,7 +84,7 @@
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
          (_ (write-file emit-src
-              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+              (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
@@ -1668,7 +1668,7 @@
 (def- pq-inputs-hash () -> str !fs-ro
   (let* ((h1 (pq-file-sha256 "tools/crypto/mldsa65_leaf.aln"))
          (h2 (pq-file-sha256 "tools/crypto/emit_mldsa65_leaf.aln"))
-         (h3 (pq-file-sha256 "src/xa_compiler_all.aln"))
+         (h3 (pq-file-sha256 "build/xa_compiler_all.aln"))
          (h4 (pq-file-sha256 "build/alien-compiler"))
          (h5 (pq-file-sha256 "build/alien-ir-verify")))
     (if (or (fx= (len h1) 0) (fx= (len h2) 0) (fx= (len h3) 0) (fx= (len h4) 0) (fx= (len h5) 0))

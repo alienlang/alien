@@ -164,10 +164,12 @@
       (if (null old-shards) nil
         (let ((es (load-blob-entries head-sha old-shards)))
           (if (at es 0) (collect-demoted-shards-loop old-shards (at es 1) live-paths nil) nil))))))
+;; True when path p is a build-time artifact forbidden from tracked git commits (src/xa_compiler_all.aln or top-level build/*).
+(def- forbidden-build-artifact-p ((p str)) -> bool
+  (or (equal p "src/xa_compiler_all.aln") (s/starts-with p "build/")))
 ;; True when path p is in the active complete generated .aln manifest exempt from alien-fmt / 3000-LOC caps ('flat, 'nested, or 'none).
 (def- generated-aln-p ((p str) (layout sym)) -> bool
-  (or (equal p "src/xa_compiler_all.aln")
-      (and (eq layout 'flat) (equal-any-p p (tmpl-shards-flat)))
+  (or (and (eq layout 'flat) (equal-any-p p (tmpl-shards-flat)))
       (and (eq layout 'nested) (equal-any-p p (tmpl-shards-nested)))))
 ;; True when path p is a non-.aln source/script/assembly/shader/html file subject to Pure-Alien dogfooding rules (shared 1:1 with bloat.aln via lib/non_aln_scope.aln).
 (def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
@@ -971,7 +973,10 @@
            (cat "point-in-time/versioned design doc forbidden at docs/ root (place under docs/designs/<domain>/): " p))
           (t ""))))))
 (def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (layout sym) (errs (list str))) -> (list str)
-  (if (null paths) errs (let* ((p (car paths)) (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) errs) errs)) (has-m (has modes p))
+  (if (null paths) errs (let* ((p (car paths))
+           (e0 (if (forbidden-build-artifact-p p)
+                 (cons (cat "build-time artifact forbidden in git (use build/xa_compiler_all.aln via make assemble): " p) errs) errs))
+           (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) e0) e0)) (has-m (has modes p))
            (mode (if has-m (get modes p) "")) (e1b (if (not has-m) (cons (cat "cannot verify git file mode (fail-closed) for: " p) e1) e1))
            (is-gl (and has-m (equal mode "160000")))
            (e1c (if is-gl (cons (cat "gitlink/submodule (mode 160000) forbidden in git: " p) e1b) e1b))
@@ -1048,8 +1053,11 @@
   (if (null syms) errs (check-commit-symlinks sha (cdr syms) (cons (cat "symlink (mode 120000) introduced in outgoing commit " sha " on forbidden path: " (car syms)) errs))))
 ;; Flags any binary blob added/modified in one introduced commit's diff-tree.
 (def- check-commit-blobs ((sha str) (paths (list str)) (errs (list str))) -> (list str) (if (null paths) errs
-    (let ((p (car paths))) (check-commit-blobs sha (cdr paths) (if (binary-blob-p p)
-          (cons (cat "binary blob introduced in outgoing commit " sha ": " p) errs) errs)))))
+    (let* ((p (car paths))
+           (e1 (if (forbidden-build-artifact-p p)
+                 (cons (cat "build-time artifact introduced in outgoing commit " sha " (use build/xa_compiler_all.aln): " p) errs) errs)))
+      (check-commit-blobs sha (cdr paths) (if (binary-blob-p p)
+          (cons (cat "binary blob introduced in outgoing commit " sha ": " p) e1) e1)))))
 ;; Rejects binary-classified diffs on exempt bench JSON/SVG/README or text source/doc paths inside one outgoing commit.
 (def- check-commit-binary-z ((sha str) (recs (list str)) (errs (list str))) -> (list str) (if (null recs) errs
     (let ((ln (car recs))) (if (fx= (len ln) 0) (check-commit-binary-z sha (cdr recs) errs) (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9))
@@ -2440,10 +2448,14 @@
 (def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
          (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
-                          (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln")) (generated-aln-p "src/xa_compiler_all.aln" 'flat)
+                          (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln"))
+                          (not (generated-aln-p "src/xa_compiler_all.aln" 'flat))
+                          (forbidden-build-artifact-p "src/xa_compiler_all.aln")
+                          (forbidden-build-artifact-p "build/xa_compiler_all.aln")
+                          (not (forbidden-build-artifact-p "src/xa_comp_mod.aln"))
                           (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'flat) (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln" 'flat))
                           (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md"))
-                     "binary blob, active 7-shard + xa_compiler_all generated manifest, & budgets.json/README symlink guards pass" f0))
+                     "binary blob, active 7-shard manifest, forbidden src/xa_compiler_all.aln, & budgets.json/README symlink guards pass" f0))
          (f2 (st-chk-non-aln-freeze f1))
          (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0)
                           (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)

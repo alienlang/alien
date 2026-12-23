@@ -191,21 +191,21 @@
          (s2 (sh/path-join w "air_stage2"))
          (s3 (sh/path-join w "air_stage3"))
          (r1 (sh/exec-timed (list comp "--call" "xa-compile-air-m4b-elf-packed"
-                                  "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s1) "")))
+                                  "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" s1) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (print (cat "FAIL: AIR stage1 compile failed (rc=" (str (at r1 0)) "): "
                     (s/rstrip-nl (cat (at r1 1) (at r1 2)))))
         nil)
       (let ((r2 (sh/exec-timed (list s1 "--call" "xa-compile-air-m4b-elf-packed"
-                                     "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s2) "")))
+                                     "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" s2) "")))
         (if (not (fx= (at r2 0) 0))
           (progn
             (print (cat "FAIL: AIR stage2 compile failed (rc=" (str (at r2 0)) "): "
                         (s/rstrip-nl (cat (at r2 1) (at r2 2)))))
             nil)
           (let ((r3 (sh/exec-timed (list s2 "--call" "xa-compile-air-m4b-elf-packed"
-                                         "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" s3) "")))
+                                         "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" s3) "")))
             (if (not (fx= (at r3 0) 0))
               (progn
                 (print (cat "FAIL: AIR stage3 compile failed (rc=" (str (at r3 0)) "): "
@@ -825,7 +825,7 @@
                                       "          (xa-be-x64-check-all-fns-ir (nth 0 (cdr rfast)) (xa-air-mod-funcs mod)))))")
                                 "\n"))
                      (_wd (write-file drv-aln
-                            (cat (read-file "src/xa_compiler_all.aln") "\n"
+                            (cat (read-file "build/xa_compiler_all.aln") "\n"
                                  (read-file "tests/compiler/selftest/xa_air_opt_selftest_c.aln") "\n"
                                  (read-file "tests/compiler/selftest/xa_air_opt_selftest_d.aln") "\n"
                                  (read-file "tests/compiler/selftest/xa_air_ra_rt_selftest.aln") "\n"
@@ -1232,7 +1232,7 @@
                               "          (xa-n18-eff (xa-air-opt-compile-hmod-opts nil m nil))"
                               "          (xa-n18-eff (if (xa-air-err-p orl) (error \"n18 opt-l\") (cdr orl))))))")
                         "\n"))
-             (_wd (write-file drv-aln (cat (read-file "src/xa_compiler_all.aln") drv-src "\n")))
+             (_wd (write-file drv-aln (cat (read-file "build/xa_compiler_all.aln") drv-src "\n")))
              (cdrv (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil drv-aln drv-bin) "")))
         (if (not (fx= (at cdrv 0) 0))
           (progn
@@ -1404,7 +1404,7 @@
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
-       (print "FAIL: src/xa_compiler_all.aln is stale (run make assemble)")
+       (print "FAIL: build/xa_compiler_all.aln is stale (run make assemble)")
        1)
       ((not (sh/exec-p comp))
        (print (cat "FAIL: missing " comp " (run make compiler)"))

@@ -1,5 +1,5 @@
 ;; tests/alien_s_s1_fuzz_test.aln -- Typed Alien-S S1 deterministic differential fuzz and edge-case driver
-;; Appended to src/xa_compiler_all.aln by tests/run_alien_s_s1_fuzz.aln, which runs the emitted x86-64 and
+;; Appended to build/xa_compiler_all.aln by tests/run_alien_s_s1_fuzz.aln, which runs the emitted x86-64 and
 ;; AArch64 ELFs against the C reference oracle tests/alien_s_s1_fuzz_ref.c on identical stdin case lines.
 ;; Each ELF reads `mode len args...` from stdin, writes one 16-digit hex line per result to stdout and exits 0,
 ;; or exits 99 (rt_prim_oob) on a bounds or value-range trap with no output, exactly like the C reference.
