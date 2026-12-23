@@ -311,17 +311,17 @@
                (cbot (if pack? (pack-caps-u8 caps rb t) (u8-vec-make 0 0))))
           (make-bandtemplate cx0 cx1 w rad bg fill has-bdr bdr spans caps body1 body4 ctop cbot)))))
 
-  ;; Blit cap scanlines in vertical range [y..y-end), verifying exact scanline byte length.
-  (def- blit-cap-range! ((buf !u8-vec) (w i64) (cx0 i64) (row-bytes i64) (y i64) (y-end i64)
+  ;; Blit cap scanlines in vertical range [y..y-end) stepping byte offset by stride (zero per-row multiply).
+  (def- blit-cap-range! ((buf !u8-vec) (off i64) (stride i64) (row-bytes i64) (y i64) (y-end i64)
                          (y0 i64) (y1 i64) (from-top? bool) (caps (vec str))) -> !u8-vec
     (if (fx>= y y-end)
       buf
       (let* ((idx (if from-top? (fx- y y0) (fx- (fx- y1 1) y)))
-             (row (at caps idx))
+             (row (vec-ref caps idx))
              ((b1 !u8-vec) (if (fx= (len row) row-bytes)
-                             (u8-vec-copy-str buf (fxshl (fx+ (fx* y w) cx0) 2) row)
+                             (u8-vec-copy-str buf off row)
                              buf)))
-        (blit-cap-range! b1 w cx0 row-bytes (fx+ y 1) y-end y0 y1 from-top? caps))))
+        (blit-cap-range! b1 (fx+ off stride) stride row-bytes (fx+ y 1) y-end y0 y1 from-top? caps))))
 
   ;; Blit a pre-built BandTemplate over vertical range [y0..y1) clipped strictly to [cy0..cy1).
   ;; Validates stride `w == bandtemplate-w`, overflow-free buffer capacity, and exact scanline lengths before writing.
@@ -359,10 +359,11 @@
                (cbot (bandtemplate-caps-bot tpl))
                (cap-need (fx* ncap row-bytes))
                ((b1 !u8-vec) (if (fx< ay0 top-cap-end)
-                               (if (fx= (u8-vec-len ctop) cap-need)
-                                 (u8-vec-blit-2d buf (fxshl (fx+ (fx* ay0 w) cx0) 2) stride
-                                   ctop (fx* (fx- ay0 y0) row-bytes) row-bytes row-bytes (fx- top-cap-end ay0))
-                                 (blit-cap-range! buf w cx0 row-bytes ay0 top-cap-end y0 y1 t caps))
+                               (let ((off (fxshl (fx+ (fx* ay0 w) cx0) 2)))
+                                 (if (fx= (u8-vec-len ctop) cap-need)
+                                   (u8-vec-blit-2d buf off stride
+                                     ctop (fx* (fx- ay0 y0) row-bytes) row-bytes row-bytes (fx- top-cap-end ay0))
+                                   (blit-cap-range! buf off stride row-bytes ay0 top-cap-end y0 y1 t caps)))
                                buf))
                ((b2 !u8-vec) (if (fx< body-y0 body-y1)
                                (let ((off (fxshl (fx+ (fx* body-y0 w) cx0) 2))
@@ -373,8 +374,9 @@
                                    (copy-strided-rows! b1 off stride rem (bandtemplate-body1 tpl))))
                                b1)))
           (if (fx< bot-y0 ay1)
-            (if (fx= (u8-vec-len cbot) cap-need)
-              (u8-vec-blit-2d b2 (fxshl (fx+ (fx* bot-y0 w) cx0) 2) stride
-                cbot (fx* (fx- bot-y0 bot-start0) row-bytes) row-bytes row-bytes (fx- ay1 bot-y0))
-              (blit-cap-range! b2 w cx0 row-bytes bot-y0 ay1 y0 y1 nil caps))
+            (let ((off (fxshl (fx+ (fx* bot-y0 w) cx0) 2)))
+              (if (fx= (u8-vec-len cbot) cap-need)
+                (u8-vec-blit-2d b2 off stride
+                  cbot (fx* (fx- bot-y0 bot-start0) row-bytes) row-bytes row-bytes (fx- ay1 bot-y0))
+                (blit-cap-range! b2 off stride row-bytes bot-y0 ay1 y0 y1 nil caps)))
             b2))))))

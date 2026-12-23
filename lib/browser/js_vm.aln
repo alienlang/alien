@@ -158,7 +158,8 @@
          (if (null ,r1) (fatal-cx r# df# c#) ,body))))
 
   ;; Out-of-line token helpers over `EvCtx` (avoids repeated `evctx-toks` extraction at ~180 call sites).
-  (def- c-tok ((cx EvCtx) (i i64)) -> bi/JTok (if (fx< i -1000000) (c-tok cx i) (bi/tok-at (evctx-toks cx) i)))
+  (def- c-tok ((cx EvCtx) (i i64)) -> bi/JTok
+    (let ((ts (evctx-toks cx))) (if (or (fx< i 0) (fx>= i (len ts))) (bi/tok-at ts -1) (vec-ref ts i))))
   (def- c-sym ((cx EvCtx) (i i64)) -> str (if (fx< i -1000000) (c-sym cx i) (bi/tok-sym (evctx-toks cx) i)))
   (def- c-name ((cx EvCtx) (i i64)) -> str (if (fx< i -1000000) (c-name cx i) (bi/tok-name (evctx-toks cx) i)))
   (def- c-punc? ((cx EvCtx) (i i64) (s str)) -> bool (if (fx< i -1000000) (c-punc? cx i s) (punc-tok? (bi/tok-at (evctx-toks cx) i) s)))
@@ -170,10 +171,57 @@
     (match v ((JNum x) (if (and (f64= x x) (not (f64< x -1048576.0)) (not (f64> x 1048576.0))) (str (f64->int x)) "")) (_ "")))
   ;; Count consecutive unary `-`, `+`, or `!` tokens iteratively (O(1) Wasm32 stack for arbitrary chains) and evaluate operand.
   (def- eval-unary-run ((cx EvCtx) (pos i64) (tok str) (odd bool) (r JsRealm) (depth i64)) -> JsStep (if (c-punc? cx pos tok) (with-cfuel r 1 0 cx r1 (eval-unary-run cx (fx+ pos 1) tok (not odd) r1 depth)) (with-step (eval-primary cx pos r (fx+ depth 8)) v p1 r1 (cond ((lim/lim-se? tok "!") (StepOk (JBool (if odd (not (js-truthy? v)) (js-truthy? v))) p1 r1)) ((lim/lim-se? tok "+") (with-cfuel r1 (js-to-num-work v) 0 cx r2 (StepOk (JNum (js-to-num v)) p1 r2))) (t (with-cfuel r1 (js-to-num-work v) 0 cx r2 (let ((x (js-to-num v))) (StepOk (JNum (if odd (f64* -1.0 x) x)) p1 r2))))))))
-  ;; Evaluate identifier primaries (webstorage, URL.parse, history, array/URLSearchParams mutations, document, var lookup).
-  (def- eval-primary-id ((cx EvCtx) (pos i64) (vl str) (r JsRealm) (depth i64)) -> JsStep (let* ((p1 (fx+ pos 1)) (dot1 (c-dot? cx p1)) (m1 (if dot1 (c-name cx (fx+ pos 2)) "")) (a1 (if dot1 (c-args cx (fx+ pos 3)) -1)) (cur (var-get r vl))) (cond ((lim/tbl-has? ";true;false;null;undefined;" vl) (eval-postfix cx (cond ((lim/lim-se? vl "null") (JNull)) ((lim/lim-se? vl "undefined") (JUndef)) (t (JBool (lim/lim-se? vl "true")))) p1 r depth)) ((and (lim/lim-se? vl "fetch") (c-punc? cx p1 "(")) (eval-fetch cx (fx+ pos 2) r depth)) ((and (or (lim/lim-se? vl "localStorage") (lim/lim-se? vl "sessionStorage")) (c-punc? cx p1 ".") (kind-is? (c-tok cx (fx+ pos 2)) "id")) (let ((sess? (lim/lim-se? vl "sessionStorage"))) (cond ((and (lim/lim-se? m1 "length") (not (c-punc? cx (fx+ pos 3) "("))) (eval-postfix cx (JNum (f64 (d12/webstorage-length (ws-load r sess?)))) (fx+ pos 3) r depth)) ((c-punc? cx (fx+ pos 3) "(") (eval-webstorage-call cx sess? m1 (fx+ pos 4) r (fx+ depth 1))) (t (eval-postfix cx (JUndef) (fx+ pos 3) r depth))))) ((and (lim/lim-se? vl "URL") (c-punc? cx p1 ".") (lim/lim-se? m1 "parse") (c-punc? cx (fx+ pos 3) "(")) (eval-url-build cx (fx+ pos 4) r (fx+ depth 1) nil)) ((and (lim/lim-se? vl "history") (c-punc? cx p1 ".") (kind-is? (c-tok cx (fx+ pos 2)) "id") (c-punc? cx (fx+ pos 3) "(")) (eval-history-call cx m1 (fx+ pos 4) r (fx+ depth 1))) ((or (lim/lim-se? vl "await") (lim/lim-se? vl "async")) (fatal-cat "SyntaxError: unsupported JS expression " vl r)) ((and (fx>= a1 0) (bi/array-mutator? m1) (not (null (as-jarr cur)))) (eval-var-arr-mut cx vl m1 a1 r (fx+ depth 1))) ((and (fx>= a1 0) (lim/tbl-has? ";set;delete;" m1) (obj-has? cur " __sp")) (eval-urlsp-op cx vl cur m1 a1 r (fx+ depth 1) nil)) ((and dot1 (lim/lim-se? m1 "searchParams") (c-dot? cx (fx+ pos 3)) (fx>= (c-args cx (fx+ pos 5)) 0) (lim/tbl-has? ";set;delete;" (c-name cx (fx+ pos 4))) (obj-has? (jm-go (obj-map cur) "searchParams" (JUndef)) " __sp")) (eval-urlsp-op cx vl cur (c-name cx (fx+ pos 4)) (c-args cx (fx+ pos 5)) r (fx+ depth 1) t)) ((and (lim/lim-se? vl "document") dot1) (eval-document cx pos r depth)) (t (eval-postfix cx (lookup-value r vl) p1 r (fx+ depth 1))))))
-  ;; Evaluate primary expression (compact Wasm32 frame; cold identifier/new paths split out).
-  (def- eval-primary ((cx EvCtx) (pos i64) (r0 JsRealm) (depth i64)) -> JsStep (if (fx> depth 128) (StepFatal "ERR_VM_DEPTH: JS call/expression recursion depth exceeded (>128)" r0) (with-cfuel r0 1 0 cx r (let* ((tk (c-tok cx pos)) (kd (bi/jtok-kind tk)) (vl (bi/jtok-val tk))) (cond ((and (lim/lim-se? kd "punc") (lim/tbl-has? ";-;+;!;" vl)) (eval-unary-run cx (fx+ pos 1) vl t r depth)) ((prim-ext? (evctx-toks cx) pos r) (eval-primary-ext cx pos r depth)) ((bi/incdec-at? (evctx-toks cx) pos) (eval-incdec cx pos r depth)) ((lim/lim-se? kd "num") (let ((nv (JNum (bi/parse-js-num-lit vl)))) (if (fx<= (len vl) 32) (eval-postfix cx nv (fx+ pos 1) r depth) (with-cfuel r (fxshr (len vl) 2) 0 cx r1 (eval-postfix cx nv (fx+ pos 1) r1 depth))))) ((lim/lim-se? kd "tpl") (eval-template cx vl (fx+ pos 1) r (fx+ depth 1))) ((lim/lim-se? kd "str") (with-cfuel r 1 (len vl) cx r1 (eval-postfix cx (JStr vl) (fx+ pos 1) r1 depth))) ((and (lim/lim-se? kd "punc") (lim/lim-se? vl "(")) (with-step (eval-expr cx (fx+ pos 1) r (fx+ depth 8)) v p1 r1 (if (c-punc? cx p1 ")") (eval-postfix cx v (fx+ p1 1) r1 depth) (fatal-syn "expected ')'" r1)))) ((and (lim/lim-se? kd "punc") (lim/lim-se? vl "[")) (eval-array-lit cx (fx+ pos 1) r (fx+ depth 9) nil 0)) ((and (lim/lim-se? kd "punc") (lim/lim-se? vl "{")) (eval-obj-lit cx (fx+ pos 1) r (fx+ depth 11) (map))) ((lim/lim-se? kd "id") (eval-primary-id cx pos vl r depth)) (t (fatal-cat "SyntaxError: unexpected token " vl r)))))))
+  ;; Evaluate identifier primaries (O(1) fast path for plain short variables; defers var-get until dot1 branches!).
+  (def- eval-primary-id ((cx EvCtx) (pos i64) (vl str) (r JsRealm) (depth i64)) -> JsStep
+    (let* ((p1 (fx+ pos 1)) (dot1 (c-dot? cx p1)) (vl-n (len vl)))
+      (if (and (not dot1) (fx< vl-n 3))
+        (eval-postfix cx (lookup-value r vl) p1 r (fx+ depth 1))
+        (let* ((m1 (if dot1 (c-name cx (fx+ pos 2)) "")) (a1 (if dot1 (c-args cx (fx+ pos 3)) -1))
+               (cur (if dot1 (var-get r vl) (JUndef))))
+          (cond
+            ((and (fx>= vl-n 4) (fx<= vl-n 9) (lim/tbl-has? ";true;false;null;undefined;" vl))
+             (eval-postfix cx (cond ((fx= vl-n 4) (if (fx= (byte vl 0) 110) (JNull) (JBool t))) ((fx= vl-n 5) (JBool nil)) (t (JUndef))) p1 r depth))
+            ((and (fx= vl-n 5) (lim/lim-se? vl "fetch") (c-punc? cx p1 "(")) (eval-fetch cx (fx+ pos 2) r depth))
+            ((and dot1 (or (lim/lim-se? vl "localStorage") (lim/lim-se? vl "sessionStorage")) (c-punc? cx p1 ".") (kind-is? (c-tok cx (fx+ pos 2)) "id"))
+             (let ((sess? (lim/lim-se? vl "sessionStorage")))
+               (cond ((and (lim/lim-se? m1 "length") (not (c-punc? cx (fx+ pos 3) "("))) (eval-postfix cx (JNum (f64 (d12/webstorage-length (ws-load r sess?)))) (fx+ pos 3) r depth))
+                     ((c-punc? cx (fx+ pos 3) "(") (eval-webstorage-call cx sess? m1 (fx+ pos 4) r (fx+ depth 1)))
+                     (t (eval-postfix cx (JUndef) (fx+ pos 3) r depth)))))
+            ((and dot1 (fx= vl-n 3) (lim/lim-se? vl "URL") (c-punc? cx p1 ".") (lim/lim-se? m1 "parse") (c-punc? cx (fx+ pos 3) "(")) (eval-url-build cx (fx+ pos 4) r (fx+ depth 1) nil))
+            ((and dot1 (fx= vl-n 7) (lim/lim-se? vl "history") (c-punc? cx p1 ".") (kind-is? (c-tok cx (fx+ pos 2)) "id") (c-punc? cx (fx+ pos 3) "(")) (eval-history-call cx m1 (fx+ pos 4) r (fx+ depth 1)))
+            ((and (fx= vl-n 5) (or (lim/lim-se? vl "await") (lim/lim-se? vl "async"))) (fatal-cat "SyntaxError: unsupported JS expression " vl r))
+            ((and (fx>= a1 0) (bi/array-mutator? m1) (not (null (as-jarr cur)))) (eval-var-arr-mut cx vl m1 a1 r (fx+ depth 1)))
+            ((and (fx>= a1 0) (lim/tbl-has? ";set;delete;" m1) (obj-has? cur " __sp")) (eval-urlsp-op cx vl cur m1 a1 r (fx+ depth 1) nil))
+            ((and dot1 (lim/lim-se? m1 "searchParams") (c-dot? cx (fx+ pos 3)) (fx>= (c-args cx (fx+ pos 5)) 0) (lim/tbl-has? ";set;delete;" (c-name cx (fx+ pos 4))) (obj-has? (jm-go (obj-map cur) "searchParams" (JUndef)) " __sp"))
+             (eval-urlsp-op cx vl cur (c-name cx (fx+ pos 4)) (c-args cx (fx+ pos 5)) r (fx+ depth 1) t))
+            ((and dot1 (fx= vl-n 8) (lim/lim-se? vl "document")) (eval-document cx pos r depth))
+            (t (eval-postfix cx (lookup-value r vl) p1 r (fx+ depth 1))))))))
+  ;; Evaluate primary expression (O(1) kind-byte dispatch; zero tbl-has?/lim-se? overhead on hot id/num/punc tokens).
+  (def- eval-primary ((cx EvCtx) (pos i64) (r0 JsRealm) (depth i64)) -> JsStep
+    (if (fx> depth 128) (StepFatal "ERR_VM_DEPTH: JS call/expression recursion depth exceeded (>128)" r0)
+      (with-cfuel r0 1 0 cx r
+        (let* ((tk (c-tok cx pos)) (kd (bi/jtok-kind tk)) (vl (bi/jtok-val tk))
+               (k0 (if (fx> (len kd) 0) (byte kd 0) 0)) (punc? (and (fx= k0 112) (fx= (len kd) 4))))
+          (cond
+            ((and punc? (fx= (len vl) 1) (let ((c (byte vl 0))) (or (fx= c 45) (fx= c 43) (fx= c 33))))
+             (eval-unary-run cx (fx+ pos 1) vl t r depth))
+            ((prim-ext? (evctx-toks cx) pos r) (eval-primary-ext cx pos r depth))
+            ((bi/incdec-at? (evctx-toks cx) pos) (eval-incdec cx pos r depth))
+            ((and (fx= k0 105) (fx= (len kd) 2)) (eval-primary-id cx pos vl r depth))
+            ((and (fx= k0 110) (fx= (len kd) 3))
+             (let ((nv (JNum (bi/parse-js-num-lit vl))))
+               (if (fx<= (len vl) 32) (eval-postfix cx nv (fx+ pos 1) r depth)
+                 (with-cfuel r (fxshr (len vl) 2) 0 cx r1 (eval-postfix cx nv (fx+ pos 1) r1 depth)))))
+            ((and (fx= k0 115) (fx= (len kd) 3) (fx= (byte kd 1) 116))
+             (with-cfuel r 1 (len vl) cx r1 (eval-postfix cx (JStr vl) (fx+ pos 1) r1 depth)))
+            ((and (fx= k0 116) (fx= (len kd) 3)) (eval-template cx vl (fx+ pos 1) r (fx+ depth 1)))
+            ((and punc? (fx= (len vl) 1))
+             (case (byte vl 0)
+               ((40) (with-step (eval-expr cx (fx+ pos 1) r (fx+ depth 8)) v p1 r1 (if (c-punc? cx p1 ")") (eval-postfix cx v (fx+ p1 1) r1 depth) (fatal-syn "expected ')'" r1))))
+               ((91) (eval-array-lit cx (fx+ pos 1) r (fx+ depth 9) nil 0))
+               ((123) (eval-obj-lit cx (fx+ pos 1) r (fx+ depth 11) (map)))
+               (else (fatal-cat "SyntaxError: unexpected token " vl r))))
+            (t (fatal-cat "SyntaxError: unexpected token " vl r)))))))
   ;; True when `v` is omitted from JSON object properties / top-level JSON.stringify (`undefined` or callable).
   (def- json-skip? ((v JsVal)) -> bool (match v ((JUndef) t) ((JFn _ _) t) ((JNative _) t) ((JBudgetNative _) t) (_ nil)))
   ;; Serialize `JsVal` array elements into `!strbuf` with 64 KiB / depth-16 sentinel byte `0x01`.
@@ -893,44 +941,42 @@
   (def- eval-prim-method ((cx EvCtx) (val JsVal) (meth str) (pos i64) (r JsRealm) (depth i64)) -> JsStep (with-step (eval-args cx pos r depth nil) args p1 r1 (let* ((a0 (arg args 0)) (rx-pre (if (and (lim/tbl-has? ";match;replace;" meth) (obj-has? a0 " __rx")) (fx+ 64 (fx* 8 (len (obj-str a0 " __rpat" "")))) 0)) (arg-w (fx+ (js-to-num-work a0) (js-to-num-work (arg args 1)))) (pre-work (fx+ (fx+ rx-pre arg-w) (match val ((JStr s) (if (d11/full-scan-method? meth) (fx+ 1 (fxshr (len s) 4)) 1)) (_ 1))))) (with-cfuel r1 pre-work (if (fx> rx-pre 0) 256 0) cx pre (let ((rem-fl (fx- (lim/browserlimits-max-vm-fuel (evctx-lims cx)) (jsrealm-fuel-used pre)))) (with-step (primitive-method val meth args pre (if (fx> rem-fl 0) rem-fl 0)) v scan-sc r2 (let* ((cost (prim-method-cost val meth v scan-sc)) (rem-f (if (fx> (car cost) pre-work) (fx- (car cost) pre-work) 0))) (with-cfuel r2 rem-f (cdr cost) cx r3 (eval-postfix cx v p1 r3 depth)))))))))
   ;; Charge fuel and heap before copying a named array; re-read after evaluating arguments (`a.push(a.pop())`).
   (def- eval-var-arr-mut ((cx EvCtx) (vname str) (meth str) (pos i64) (r JsRealm) (depth i64)) -> JsStep (with-step (eval-args cx pos r depth nil) av p1 r1 (match (jm-go (jsrealm-vars r1) vname (JUndef)) ((JArr xs) (let* ((n (len xs)) (pop? (lim/lim-se? meth "pop")) (push? (lim/lim-se? meth "push")) (n1 (cond (push? (fx+ n (argc av))) (pop? (fx- n 1)) (t n)))) (cond ((and pop? (fx= n 0)) (eval-postfix cx (JUndef) p1 r1 depth)) ((and push? (fx= n n1)) (eval-postfix cx (JNum (f64 n)) p1 r1 depth)) ((fx> n1 4096) (fatal-lim "JS array length exceeds 4096" r1)) (t (with-cfuel r1 (fx+ (fx+ 2 n) (argc av)) (fx* 16 (if (fx> n n1) n n1)) cx r2 (let* ((args (match av ((JArr vs) vs) (_ (vec)))) (nv (JArr (bi/array-mutate xs args meth))) (out (cond (push? (JNum (f64 n1))) (pop? (at xs n1)) (t nv)))) (eval-postfix cx out p1 (realm-put r2 vname nv) depth))))))) (_ (fatal-msg (cat (cat "TypeError: " vname) " is not an array") r1)))))
-  ;; Unified precedence-climbing binary evaluator (`prec`: 0=`||`/`??`, 1=`&&`, 2=`===/!==/==/!=`, 3=`</<=/>/>=`, 4=`+/-`, 5=`*`/`/`/`%`, 6=primary).
-  (def- bin-op-matches? ((op str) (prec i64)) -> bool
-    (cond ((fx= prec 0) (or (lim/lim-se? op "||") (lim/lim-se? op "??")))
-          ((fx= prec 1) (lim/lim-se? op "&&"))
-          ((fx= prec 2) (lim/tbl-has? ";===;!==;==;!=;" op))
-          ((fx= prec 3) (lim/tbl-has? ";<;<=;>;>=;" op))
-          ((fx= prec 4) (or (lim/lim-se? op "+") (lim/lim-se? op "-")))
-          (t (lim/tbl-has? ";*;/;%;" op))))
-  (def- eval-bin ((cx EvCtx) (pos i64) (r JsRealm) (depth i64) (prec i64)) -> JsStep
-    (if (fx>= prec 6) (eval-primary cx pos r depth)
-      (let ((d1 (if (fx>= prec 3) (fx+ depth 1) depth)))
-        (with-step (eval-bin cx pos r d1 (fx+ prec 1)) lhs p1 r1 (eval-bin-tail cx lhs p1 r1 depth prec)))))
-  ;; Left-associative tail for binary precedence level `prec` (tail-recursive, O(1) stack).
-  (def- eval-bin-tail ((cx EvCtx) (lhs JsVal) (pos i64) (r JsRealm) (depth i64) (prec i64)) -> JsStep
-    (let* ((tk (c-tok cx pos))
-           (op (bi/jtok-val tk)))
-      (cond
-        ((not (and (sym-tok? tk) (bin-op-matches? op prec)))
-         (StepOk lhs pos r))
-        ((and (fx<= prec 1)
-              (cond ((fx= prec 1) (not (js-truthy? lhs))) ((lim/lim-se? op "||") (js-truthy? lhs)) (t (not (nullish? lhs)))))
-         (let ((end (bi/skip-expr (evctx-toks cx) (fx+ pos 1) (fx+ pos 1) 0 (fx- 1 prec) 0)))
-           (with-cfuel r (fxshr (fx- end pos) 2) 0 cx r1 (eval-bin-tail cx lhs end r1 depth prec))))
-        (t
-         (let ((d1 (if (fx>= prec 3) (fx+ depth 1) depth)))
-           (with-step (eval-bin cx (fx+ pos 1) r d1 (fx+ prec 1)) rhs p1 r1
-             (cond
-               ((fx<= prec 1) (eval-bin-tail cx rhs p1 r1 depth prec))
-               ((fx= prec 2)
-                (if (or (lim/lim-se? op "===") (lim/lim-se? op "!=="))
-                  (with-cfuel r1 (match lhs ((JStr x) (match rhs ((JStr y) (d11/str-eq-cost x y)) (_ 0))) (_ 0)) 0 cx r2
-                    (eval-bin-tail cx (JBool (if (lim/lim-se? op "===") (js-val-strict-eq? lhs rhs) (not (js-val-strict-eq? lhs rhs)))) p1 r2 depth prec))
-                  (with-step (js-val-loose-eq-step lhs rhs r1 (evctx-lims cx)) bv _ r2
-                    (eval-bin-tail cx (if (lim/lim-se? op "==") bv (JBool (not (js-truthy? bv)))) p1 r2 depth prec))))
-               ((fx= prec 3) (with-step (rel-cmp-step op lhs rhs r1 (evctx-lims cx)) bv _ r2 (eval-bin-tail cx bv p1 r2 depth prec)))
-               ((fx= prec 4) (with-step (apply-binop lhs op rhs r1 (evctx-lims cx)) v _ r2 (eval-bin-tail cx v p1 r2 depth prec)))
-               (t (with-cfuel r1 (fx+ (js-to-num-work lhs) (js-to-num-work rhs)) 0 cx r2
-                    (eval-bin-tail cx (JNum (d11/num-arith-op op (js-to-num lhs) (js-to-num rhs))) p1 r2 depth prec))))))))))
+  ;; O(1) Pratt operator precedence (`0..5`, or `-1` if not a binary operator): eliminates 6x per-token recursion!
+  (def- bin-op-prec ((tk bi/JTok)) -> i64
+    (if (not (sym-tok? tk)) -1
+      (let* ((op (bi/jtok-val tk)) (n (len op)))
+        (cond
+          ((fx= n 1) (case (byte op 0) ((42 47 37) 5) ((43 45) 4) ((60 62) 3) (else -1)))
+          ((fx= n 2) (case (bytes-u16-at op 0) ((15676 15678) 3) ((15677 15649) 2) ((9766) 1) ((31868 16191) 0) (else -1)))
+          ((and (fx= n 3) (fx= (byte op 1) 61) (fx= (byte op 2) 61) (let ((c0 (byte op 0))) (or (fx= c0 61) (fx= c0 33)))) 2)
+          (t -1)))))
+  ;; Pratt precedence-climbing binary expression evaluator (single pass, exact depth accounting, O(1) stack on chains).
+  (def- eval-bin ((cx EvCtx) (pos i64) (r JsRealm) (depth i64) (min-prec i64)) -> JsStep
+    (if (fx>= min-prec 6) (eval-primary cx pos r depth)
+      (let ((pd (fx+ depth (fx- 6 (if (fx> min-prec 3) min-prec 3)))))
+        (with-step (eval-primary cx pos r pd) lhs p1 r1 (eval-bin-tail cx lhs p1 r1 depth min-prec)))))
+  ;; Left-associative Pratt loop for operators with `prec >= min-prec` (tail-recursive, single token fetch per operator).
+  (def- eval-bin-tail ((cx EvCtx) (lhs JsVal) (pos i64) (r JsRealm) (depth i64) (min-prec i64)) -> JsStep
+    (let* ((tk (c-tok cx pos)) (prec (bin-op-prec tk)))
+      (if (fx< prec min-prec) (StepOk lhs pos r)
+        (let ((op (bi/jtok-val tk)))
+          (if (and (fx<= prec 1)
+                   (cond ((fx= prec 1) (not (js-truthy? lhs))) ((fx= (byte op 0) 124) (js-truthy? lhs)) (t (not (nullish? lhs)))))
+            (let ((end (bi/skip-expr (evctx-toks cx) (fx+ pos 1) (fx+ pos 1) 0 (fx- 1 prec) 0)))
+              (with-cfuel r (fxshr (fx- end pos) 2) 0 cx r1 (eval-bin-tail cx lhs end r1 depth min-prec)))
+            (let ((d1 (if (fx>= prec 3) (fx+ depth (fx- (fx+ prec 1) (if (fx> min-prec 3) min-prec 3))) depth)))
+              (with-step (eval-bin cx (fx+ pos 1) r d1 (fx+ prec 1)) rhs p1 r1
+                (case prec
+                  ((0 1) (eval-bin-tail cx rhs p1 r1 depth min-prec))
+                  ((2) (if (fx= (len op) 3)
+                         (with-cfuel r1 (match lhs ((JStr x) (match rhs ((JStr y) (d11/str-eq-cost x y)) (_ 0))) (_ 0)) 0 cx r2
+                           (eval-bin-tail cx (JBool (if (fx= (byte op 0) 61) (js-val-strict-eq? lhs rhs) (not (js-val-strict-eq? lhs rhs)))) p1 r2 depth min-prec))
+                         (with-step (js-val-loose-eq-step lhs rhs r1 (evctx-lims cx)) bv _ r2
+                           (eval-bin-tail cx (if (fx= (byte op 0) 61) bv (JBool (not (js-truthy? bv)))) p1 r2 depth min-prec))))
+                  ((3) (with-step (rel-cmp-step op lhs rhs r1 (evctx-lims cx)) bv _ r2 (eval-bin-tail cx bv p1 r2 depth min-prec)))
+                  ((4) (with-step (apply-binop lhs op rhs r1 (evctx-lims cx)) v _ r2 (eval-bin-tail cx v p1 r2 depth min-prec)))
+                  (else (with-cfuel r1 (fx+ (js-to-num-work lhs) (js-to-num-work rhs)) 0 cx r2
+                          (eval-bin-tail cx (JNum (d11/num-arith-op op (js-to-num lhs) (js-to-num rhs))) p1 r2 depth min-prec)))))))))))
   ;; `if (c) body [else body]`: braced bodies and `else if` chains; web realms also accept single-statement bodies.
   (def- exec-if ((cx EvCtx) (pos i64) (r JsRealm) (depth i64)) -> JsStep (if (not (c-punc? cx (fx+ pos 1) "(")) (fatal-syn "if expects '('" r) (with-step (eval-expr cx (fx+ pos 2) r (fx+ depth 1)) cv p1 r1 (let* ((b0 (fx+ p1 1)) (web (web? r1)) (after-then (bi/body-end (evctx-toks cx) b0)) (has-else (and (fx>= after-then 0) (c-id? cx after-then "else"))) (e0 (fx+ after-then 1)) (after-all (if has-else (bi/body-end (evctx-toks cx) e0) after-then))) (cond ((not (and (c-punc? cx p1 ")") (or web (c-punc? cx b0 "{")))) (fatal-syn "if expects ') {'" r1)) ((fx< after-then 0) (fatal-syn "unterminated '{'" r1)) ((and has-else (not (or web (c-punc? cx e0 "{") (c-id? cx e0 "if")))) (fatal-syn "else expects '{'" r1)) ((fx< after-all 0) (fatal-syn "unterminated '{'" r1)) ((js-truthy? cv) (with-cfuel r1 (fxshr (fx- after-all b0) 2) 0 cx r1b (with-step (exec-stmt cx b0 r1b (fx+ depth 7)) v _ r2 (StepOk v after-all r2)))) (has-else (with-cfuel r1 (fxshr (fx- after-all b0) 2) 0 cx r1b (with-step (exec-stmt cx e0 r1b (fx+ depth 7)) v _ r2 (StepOk v after-all r2)))) (t (with-cfuel r1 (fxshr (fx- after-then b0) 2) 0 cx r2 (StepOk (JUndef) after-then r2))))))))
   ;; Current element at index iv of a JArr / JObj value (undefined otherwise).
@@ -955,8 +1001,8 @@
   ;; Execute a single statement (StepFatal ALWAYS propagates directly out of try/catch/finally).
   (def- exec-stmt ((cx EvCtx) (pos i64) (r0 JsRealm) (depth i64)) -> JsStep (if (fx> depth 128) (StepFatal "ERR_VM_DEPTH: statement recursion depth exceeded" r0) (with-cfuel r0 1 0 cx r (let ((st (exec-stmt-ext cx pos r depth))) (if (null st) (exec-stmt-base cx pos r depth) st)))))
   (def- exec-stmt-base ((cx EvCtx) (pos i64) (r JsRealm) (depth i64)) -> JsStep
-    (let* ((tk (c-tok cx pos)) (vl (bi/jtok-val tk)) (id? (kind-is? tk "id"))
-           (kc (if id? (lim/tbl-u8 ";while=00;for=01;if=02;throw=03;try=04;" vl) -1)))
+    (let* ((tk (c-tok cx pos)) (vl (bi/jtok-val tk)) (id? (kind-is? tk "id")) (vn (len vl))
+           (kc (if (and id? (fx>= vn 2) (fx<= vn 5)) (lim/tbl-u8 ";while=00;for=01;if=02;throw=03;try=04;" vl) -1)))
       (cond
         ((punc-tok? tk ";") (StepOk (JUndef) (fx+ pos 1) r))
         ((punc-tok? tk "{") (exec-block cx (fx+ pos 1) r (fx+ depth 5)))

@@ -407,8 +407,9 @@
               ((r1 !f64-vec) (if need-h (c/pad-u8-row-f64 src (fx* yadd w) w x0 cw r border rbuf) rbuf))
               ((h1 !f64-vec) (if need-h (hconv-sym-row r1 hbuf (fx* (fxmod yadd slots) cw) cw kh r) hbuf))
               ((v1 !f64-vec) (vconv-sym-row h1 vrow 0 cw y h slots zoff border kh r))
-              ((d1 !u8-vec) (c/quant-row-u8-c v1 dst (fx+ (fx* (fx- y ybase) w) x0) 0 cw 0.0 255.0 0.5)))
-         (gauss-ring-u8-go src w h x0 cw (fx+ y 1) y1 ybase sy sy-pre all-fit slots zoff kh r border r1 h1 v1 d1)))))
+              ((v2 !f64-vec) (c/clamp-quant-row! v1 cw))
+              ((d1 !u8-vec) (c/store-quant-row! dst v2 (fx+ (fx* (fx- y ybase) w) x0) cw)))
+         (gauss-ring-u8-go src w h x0 cw (fx+ y 1) y1 ybase sy sy-pre all-fit slots zoff kh r border r1 h1 v2 d1)))))
 
   ;; Column-block loop for u8 Gaussian strip [y0, y1) writing directly into dst (zero nested arenas, zero per-row alloc).
   (def- gauss-cols-u8 ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (slots i64)
@@ -744,8 +745,9 @@
                                hbuf))
               ((v0 !f64-vec) (c/fill-f64-span vrow 0 cw 0.0))
               ((v1 !f64-vec) (vconv-gen-loop h1 v0 cw y h slots zoff border ky ry 0 (f64-vec-len ky)))
-              ((d1 !u8-vec) (c/quant-row-u8-c v1 dst (fx+ (fx* y w) x0) 0 cw 0.0 255.0 0.5)))
-         (conv-sep-ring-go src w h x0 cw (fx+ y 1) sy sy-pre all-fit slots zoff kx ky rx ry border r1 h1 v1 d1)))))
+              ((v2 !f64-vec) (c/clamp-quant-row! v1 cw))
+              ((d1 !u8-vec) (c/store-quant-row! dst v2 (fx+ (fx* y w) x0) cw)))
+         (conv-sep-ring-go src w h x0 cw (fx+ y 1) sy sy-pre all-fit slots zoff kx ky rx ry border r1 h1 v2 d1)))))
 
   ;; Column-block loop for general separable convolution writing directly into dst (zero nested arenas).
   (def- conv-sep-cols-go ((src u8-vec) (w i64) (h i64) (x0 i64) (step i64) (slots i64) (all-fit bool)
@@ -1065,53 +1067,58 @@
              (mg2 (f64+ (f64* gx gx) (f64* gy gy))))
         (canny-sobel-row bbuf r0 r1 r2 (f64-vec-set mbuf (fx+ mo x) mg2) mo (fx+ x 1) w1))))
 
-  ;; Inner 4-wide fast-skip 4-direction NMS over one active sub-span [x, xe).
-  (def- canny-nms-span ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
-                        (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (xe i64)
-                        (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
-    (cond
-      ((fx>= x xe) dst)
-      ((and (fx<= (fx+ x 4) xe)
-            (f64< (f64-vec-ref mbuf (fx+ rc x)) low2)
-            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 1))) low2)
-            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 2))) low2)
-            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 3))) low2))
-       (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 4) xe low2 high2 dst))
-      (t
-       (let ((v (f64-vec-ref mbuf (fx+ rc x))))
-         (if (or (not (f64> v 0.0)) (f64< v low2))
-           (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) xe low2 high2 dst)
-           (let* ((xm (fx- x 1)) (xp (fx+ x 1))
-                  (tl (f64-vec-ref bbuf (fx+ br0 xm))) (tc (f64-vec-ref bbuf (fx+ br0 x))) (tr (f64-vec-ref bbuf (fx+ br0 xp)))
-                  (ml (f64-vec-ref bbuf (fx+ br1 xm))) (mr (f64-vec-ref bbuf (fx+ br1 xp)))
-                  (bl (f64-vec-ref bbuf (fx+ br2 xm))) (bc (f64-vec-ref bbuf (fx+ br2 x))) (br (f64-vec-ref bbuf (fx+ br2 xp)))
-                  (gx (f64+ (f64+ (f64- tr tl) (f64- br bl)) (f64* 2.0 (f64- mr ml))))
-                  (gy (f64+ (f64+ (f64- bl tl) (f64- br tr)) (f64* 2.0 (f64- bc tc))))
-                  (d (canny-dir4 gx gy))
-                  (n1 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xm)))
-                            ((fx= d 1) (f64-vec-ref mbuf (fx+ ru xm)))
-                            ((fx= d 2) (f64-vec-ref mbuf (fx+ ru x)))
-                            (t (f64-vec-ref mbuf (fx+ ru xp)))))
-                  (n2 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xp)))
-                            ((fx= d 1) (f64-vec-ref mbuf (fx+ rd xp)))
-                            ((fx= d 2) (f64-vec-ref mbuf (fx+ rd x)))
-                            (t (f64-vec-ref mbuf (fx+ rd xm)))))
-                  (out (if (and (not (f64< v n1)) (not (f64< v n2)))
-                         (if (not (f64< v high2)) 255 128)
-                         0)))
-             (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) xe low2 high2
-                             (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out)))))))))
+  ;; Module-private (zero f64 boxing) bitmask of lanes i in [0, cnt) (cnt <= 56) with mbuf[base+i] >= thr.
+  (def- canny-ge-mask ((mbuf &f64-vec) (base i64) (i i64) (cnt i64) (thr f64) (acc i64)) -> i64
+    (if (fx>= i cnt) acc
+      (canny-ge-mask mbuf base (fx+ i 1) cnt thr
+        (if (not (f64< (f64-vec-ref mbuf (fx+ base i)) thr)) (fxor acc (fxshl 1 i)) acc))))
 
-  ;; Outer 64-pixel 8-wide ZMM block-max skipper: tests each 64-px chunk ONCE (zero overlap re-scanning!).
+  ;; Sparse bit-drain 4-direction NMS: evaluates Sobel direction ONLY at set bits (mbuf >= low2) from canny-ge-mask!
+  (def- canny-nms-bits ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
+                        (ru i64) (rc i64) (rd i64) (doff i64) (x0 i64) (mask i64)
+                        (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
+    (if (fx= mask 0)
+      dst
+      (let* ((tz (i64-ctz mask))
+             (nmask (fxand mask (fx- mask 1)))
+             (x (fx+ x0 tz))
+             (v (f64-vec-ref mbuf (fx+ rc x))))
+        (if (or (not (f64> v 0.0)) (f64< v low2))
+          (canny-nms-bits bbuf br0 br1 br2 mbuf ru rc rd doff x0 nmask low2 high2 dst)
+          (let* ((xm (fx- x 1)) (xp (fx+ x 1))
+                 (tl (f64-vec-ref bbuf (fx+ br0 xm))) (tc (f64-vec-ref bbuf (fx+ br0 x))) (tr (f64-vec-ref bbuf (fx+ br0 xp)))
+                 (ml (f64-vec-ref bbuf (fx+ br1 xm))) (mr (f64-vec-ref bbuf (fx+ br1 xp)))
+                 (bl (f64-vec-ref bbuf (fx+ br2 xm))) (bc (f64-vec-ref bbuf (fx+ br2 x))) (br (f64-vec-ref bbuf (fx+ br2 xp)))
+                 (gx (f64+ (f64+ (f64- tr tl) (f64- br bl)) (f64* 2.0 (f64- mr ml))))
+                 (gy (f64+ (f64+ (f64- bl tl) (f64- br tr)) (f64* 2.0 (f64- bc tc))))
+                 (d (canny-dir4 gx gy))
+                 (n1 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xm)))
+                           ((fx= d 1) (f64-vec-ref mbuf (fx+ ru xm)))
+                           ((fx= d 2) (f64-vec-ref mbuf (fx+ ru x)))
+                           (t (f64-vec-ref mbuf (fx+ ru xp)))))
+                 (n2 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xp)))
+                           ((fx= d 1) (f64-vec-ref mbuf (fx+ rd xp)))
+                           ((fx= d 2) (f64-vec-ref mbuf (fx+ rd x)))
+                           (t (f64-vec-ref mbuf (fx+ rd xm)))))
+                 (out (if (and (not (f64< v n1)) (not (f64< v n2)))
+                        (if (not (f64< v high2)) 255 128)
+                        0)))
+            (canny-nms-bits bbuf br0 br1 br2 mbuf ru rc rd doff x0 nmask low2 high2
+                            (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out))))))))
+
+  ;; Outer 56-pixel AVX2 bitmask NMS row scanner: skips all < low2 pixels via vcmpltpd+vmovmskpd and drains only hits!
   (def- canny-nms-row ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
                        (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
                        (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= x w1) dst
-      (let ((xe (let ((e (fx+ x 64))) (if (fx< e w1) e w1))))
-        (if (f64< (c/row-max-f64 mbuf (fx+ rc x) (fx+ rc xe) 0.0) low2)
+      (let* ((rem (fx- w1 x))
+             (cnt (if (fx< rem 56) rem 56))
+             (xe (fx+ x cnt))
+             (mask (canny-ge-mask mbuf (fx+ rc x) 0 cnt low2 0)))
+        (if (fx= mask 0)
           (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2 dst)
           (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff xe w1 low2 high2
-            (canny-nms-span bbuf br0 br1 br2 mbuf ru rc rd doff x xe low2 high2 dst))))))
+            (canny-nms-bits bbuf br0 br1 br2 mbuf ru rc rd doff x mask low2 high2 dst))))))
 
   ;; Strictly self-tail-recursive streaming Canny frontend (Gaussian -> ZMM Sobel -> Lazy-Dir NMS) in L2-hot rings.
   (def- canny-stream-go ((src u8-vec) (w i64) (h i64) (y0 i64) (y i64) (yb i64)
@@ -1207,27 +1214,51 @@
     (let ((ncap (c/min-i64 (c/vision-max-vec-elems) (fx+ (fxshl cap 1) 1024))))
       (copy-i32-up (i32-vec-make ncap 0) stk 0 sp)))
 
-  ;; Returns the k-th (0..7) 8-connected neighbor offset for row width w.
-  (def- nbr8-off ((k i64) (w i64)) -> i64
-    (cond ((fx= k 0) (fx- (fx- 0 w) 1)) ((fx= k 1) (fx- 0 w)) ((fx= k 2) (fx+ (fx- 0 w) 1))
-          ((fx= k 3) -1) ((fx= k 4) 1) ((fx= k 5) (fx- w 1)) ((fx= k 6) w) (t (fx+ w 1))))
-
-  ;; Strictly self-tail-recursive division-free DFS hysteresis with dynamically grown !i32-vec stack (O(1) stack on Wasm32).
-  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (cap i64) (idx i64) (k i64) (w i64)) -> !u8-vec
+  ;; Unrolled 8-neighbor hysteresis DFS: proves sp0 + 8 <= cap once per popped pixel so all 8 pushes skip cap checks.
+  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (cap i64) (w i64)) -> !u8-vec
     (cond
-      ((fx< k 8)
-       (if (fx>= sp cap)
-         (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
-                (ncap (i32-vec-len nstk)))
-           (canny-hyst-dfs edges nstk sp ncap idx k w))
-         (let ((nbr (fx+ idx (nbr8-off k w))))
-           (if (fx= (u8-vec-ref edges nbr) 128)
-             (canny-hyst-dfs (u8-vec-set edges nbr 255) (i32-vec-set stk sp nbr) (fx+ sp 1) cap idx (fx+ k 1) w)
-             (canny-hyst-dfs edges stk sp cap idx (fx+ k 1) w)))))
       ((fx<= sp 0) edges)
-      (t (let* ((sp0 (fx- sp 1))
-                (nidx (i32-vec-ref stk sp0)))
-           (canny-hyst-dfs edges stk sp0 cap nidx 0 w)))))
+      ((and (fx> (fx+ sp 7) cap) (fx< cap (c/vision-max-vec-elems)))
+       (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
+              (ncap (i32-vec-len nstk)))
+         (canny-hyst-dfs edges nstk sp ncap w)))
+      (t
+       (let* ((s0 (fx- sp 1))
+              (idx (i32-vec-ref stk s0))
+              (u (fx- idx w)) (d (fx+ idx w))
+              (n0 (fx- u 1)) (h0 (fx= (u8-vec-ref edges n0) 128))
+              ((e1 !u8-vec) (if h0 (u8-vec-set edges n0 255) edges))
+              ((k1 !i32-vec) (if h0 (i32-vec-set stk s0 n0) stk))
+              (s1 (if h0 (fx+ s0 1) s0))
+              (h1 (fx= (u8-vec-ref e1 u) 128))
+              ((e2 !u8-vec) (if h1 (u8-vec-set e1 u 255) e1))
+              ((k2 !i32-vec) (if h1 (i32-vec-set k1 s1 u) k1))
+              (s2 (if h1 (fx+ s1 1) s1))
+              (n2 (fx+ u 1)) (h2 (fx= (u8-vec-ref e2 n2) 128))
+              ((e3 !u8-vec) (if h2 (u8-vec-set e2 n2 255) e2))
+              ((k3 !i32-vec) (if h2 (i32-vec-set k2 s2 n2) k2))
+              (s3 (if h2 (fx+ s2 1) s2))
+              (n3 (fx- idx 1)) (h3 (fx= (u8-vec-ref e3 n3) 128))
+              ((e4 !u8-vec) (if h3 (u8-vec-set e3 n3 255) e3))
+              ((k4 !i32-vec) (if h3 (i32-vec-set k3 s3 n3) k3))
+              (s4 (if h3 (fx+ s3 1) s3))
+              (n4 (fx+ idx 1)) (h4 (fx= (u8-vec-ref e4 n4) 128))
+              ((e5 !u8-vec) (if h4 (u8-vec-set e4 n4 255) e4))
+              ((k5 !i32-vec) (if h4 (i32-vec-set k4 s4 n4) k4))
+              (s5 (if h4 (fx+ s4 1) s4))
+              (n5 (fx- d 1)) (h5 (fx= (u8-vec-ref e5 n5) 128))
+              ((e6 !u8-vec) (if h5 (u8-vec-set e5 n5 255) e5))
+              ((k6 !i32-vec) (if h5 (i32-vec-set k5 s5 n5) k5))
+              (s6 (if h5 (fx+ s5 1) s5))
+              (h6 (fx= (u8-vec-ref e6 d) 128))
+              ((e7 !u8-vec) (if h6 (u8-vec-set e6 d 255) e6))
+              ((k7 !i32-vec) (if h6 (i32-vec-set k6 s6 d) k6))
+              (s7 (if h6 (fx+ s6 1) s6))
+              (n7 (fx+ d 1)) (h7 (fx= (u8-vec-ref e7 n7) 128))
+              ((e8 !u8-vec) (if h7 (u8-vec-set e7 n7 255) e7))
+              ((k8 !i32-vec) (if h7 (i32-vec-set k7 s7 n7) k7))
+              (s8 (if h7 (fx+ s7 1) s7)))
+         (canny-hyst-dfs e8 k8 s8 cap w)))))
 
   ;; Strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call) 16-byte SIMD strong-edge seed scan via u8-vec-eq16-mask.
   ;; When mask != 0 drains set bits at (i + ctz(mask)) before advancing i by 16; skips both 0 and 128 weak pixels 16 bytes/step!
@@ -1250,7 +1281,7 @@
          (if (fx= m 0)
            (canny-seed-go edges (fx+ i 16) 0 px16 px stk sp cap w)
            (canny-seed-go edges i m px16 px stk sp cap w))))
-      ((fx>= i px) (canny-hyst-dfs edges stk sp cap 0 8 w))
+      ((fx>= i px) (canny-hyst-dfs edges stk sp cap w))
       ((fx>= sp cap)
        (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
               (ncap (i32-vec-len nstk)))

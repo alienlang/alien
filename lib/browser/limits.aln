@@ -164,7 +164,7 @@
     (let ((p (string-find tbl k pos)))
       (cond
         ((fx< p 0) -1)
-        ((and (fx> p 0) (fx< (fx+ p kn) tn) (fx= (byte tbl (fx- p 1)) 59) (fx= (byte tbl (fx+ p kn)) sep))
+        ((and (fx< (fx+ p kn) tn) (fx= (byte tbl (fx- p 1)) 59) (fx= (byte tbl (fx+ p kn)) sep))
          (if (or (fx>= (bytes-find-byte k 0 59) 0) (and (fx= sep 61) (fx>= (bytes-find-byte k 0 61) 0)))
            -1
            (fx+ p (fx+ kn 1))))
@@ -172,7 +172,8 @@
 
   ;; Zero-alloc lookup of `;k<sep>` in `tbl`, returning byte offset after `<sep>` or -1 on miss or delimiter in `k`.
   (def- tbl-pos ((tbl str) (k str) (sep i64)) -> i64
-    (let ((kn (len k))) (if (fx= kn 0) -1 (tbl-find-go tbl (len tbl) k kn sep 0))))
+    (let ((kn (len k)) (tn (len tbl)))
+      (if (or (fx= kn 0) (fx> (fx+ kn 2) tn)) -1 (tbl-find-go tbl tn k kn sep 1))))
 
   ;; Zero-alloc check whether `k` is a `;`-delimited member of constant table `tbl` (`";a;b;c;"`).
   (def tbl-has? ((tbl str) (k str)) -> bool (fx>= (tbl-pos tbl k 59) 0))
@@ -201,13 +202,11 @@
       (t (let ((n (len a)))
            (and (fx= n (len b))
                 (cond
+                  ((fx= n 1) (fx= (byte a 0) (byte b 0)))
+                  ((fx= n 2) (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)))
                   ((fx= n 0) t)
-                  ((fx<= n 4)
-                   (case n
-                     (4 (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)))
-                     (3 (and (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)) (fx= (byte a 2) (byte b 2))))
-                     (2 (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)))
-                     (else (fx= (byte a 0) (byte b 0)))))
+                  ((fx= n 4) (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)))
+                  ((fx= n 3) (and (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)) (fx= (byte a 2) (byte b 2))))
                   ((fx<= n 7) (and (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)) (fx= (bytes-u32-at a (fx- n 4)) (bytes-u32-at b (fx- n 4)))))
                   ((fx= n 8) (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)))
                   ((fx<= n 16) (and (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)) (u64= (bytes-u64-at a (fx- n 8)) (bytes-u64-at b (fx- n 8)))))
