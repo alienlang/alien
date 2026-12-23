@@ -498,7 +498,7 @@
          (sdk-leaf-obj (cat dir "/am_sdk_leaf_s.o"))
          (sdk-leaf-h (cat dir "/am_sdk_leaf_s.h"))
          (sdk-jni-c (cat dir "/am_sdk_jni.c"))
-         (f0 (+ (run "Android Typed Alien-S JNI leaf compile"
+         (f0a (+ (run "Android Typed Alien-S JNI leaf compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                         "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj))
                 (+ (run "Android SDK Typed Alien-S leaf compile"
@@ -508,12 +508,20 @@
                    (run "Android SDK JNI shim emit"
                      (list "build/alien-run" "--lib-dir" "lib"
                            "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-jni-c)))))
+         (host-obj (cat dir "/am_android_leaf_s.o"))
+         (host-jni-c (cat dir "/am_android_leaf_jni.c"))
+         (f0 (+ f0a (+ (run "Android Typed Alien-S host leaf compile (am_android_leaf_s)"
+                         (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                               "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-obj))
+                       (run "Android host leaf JNI wrapper emit"
+                         (list "build/alien-run" "--lib-dir" "lib"
+                               "ext/touch/android/gen_android_leaf_jni.aln" host-jni-c)))))
          (jni-common
            (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra"
                  "-Werror" "-O2" "-Iext/touch/core" (cat "-I" dir)
                  (cat "-I" java-home "/include") (cat "-I" java-home "/include/linux")
-                 "ext/touch/android/am_jni_bridge.c" sdk-jni-c
-                 leaf-obj sdk-leaf-obj))
+                 "ext/touch/android/am_jni_bridge.c" host-jni-c sdk-jni-c
+                 leaf-obj sdk-leaf-obj host-obj))
          (f1 (if (= f0 0) (run "Android DEV JNI compile"
                (append jni-common (append (jni-core-link dir) (list "-pthread" "-o" dev-so)))) 1))
          (f2 (if (= f0 0) (run "Android RELEASE JNI compile"
@@ -546,15 +554,21 @@
                        "-cp" classes "com.alien.touch.AndroidPulseFeedSmoke" counter pulse)) 1))
          (cross-dir (cat dir "/cross")) (_ (sh/mkdir-p cross-dir))
          (leaf-a64 (cat cross-dir "/am_jni_leaf_s_a64.o"))
+         (host-a64 (cat cross-dir "/am_android_leaf_s_a64.o"))
          (f9 (+ (cross-loop "Android aarch64 PIC cross-compile"
                   "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
-                  (cons "ext/touch/android/am_jni_bridge.c" (jni-core-srcs)) cross-dir 0 0)
+                  (cons "ext/touch/android/am_jni_bridge.c"
+                        (cons host-jni-c (jni-core-srcs))) cross-dir 0 0)
                 (run "Android aarch64 Typed Alien-S JNI leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                        "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-a64))))
+                        "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-a64))
+                (run "Android aarch64 Typed Alien-S host leaf cross-compile"
+                  (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
+                        "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-a64))))
          (f10 (if (= f9 0)
                 (+ (audit-object "Android JNI object format" (cat cross-dir "/obj-0.o") "ELF 64-bit" "ARM aarch64")
-                   (audit-object "Android JNI Alien-S leaf object format" leaf-a64 "ELF 64-bit" "ARM aarch64")) 1))
+                   (+ (audit-object "Android JNI Alien-S leaf object format" leaf-a64 "ELF 64-bit" "ARM aarch64")
+                      (audit-object "Android host Alien-S leaf object format" host-a64 "ELF 64-bit" "ARM aarch64"))) 1))
          (f11 (if (and (= f1 0) (= f4 0)) (android-hardening java classes dev-dir counter) 1))
          (f12 (if (and (= f2 0) (= f4 0)) (android-hardening java classes rel-dir counter) 1))
          (f13 (if (and (= f1 0) (= f4 0))
@@ -583,6 +597,7 @@
                      "ext/touch/android/src/main/java/com/alien/touch/AlienImageLruCache.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienImageUriValidator.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienInsetsTracker.java"
+                     "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
                      "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
@@ -750,6 +765,8 @@
       "lib/touch/am_jni_leaf_s.aln"
       "ext/touch/android/sdk/am_sdk_leaf_s.aln"
       "ext/touch/android/sdk/gen_sdk_jni.aln"
+      "ext/touch/android/am_android_leaf_s.aln"
+      "ext/touch/android/gen_android_leaf_jni.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/test_core_leaf_s.aln"
       "tests/touch/test_ios_leaf_s.aln"
@@ -757,6 +774,7 @@
       "tests/touch/test_ios_smoke.aln"
       "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/test_android_sdk_leaf_s.aln"
+      "tests/touch/test_android_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
       "tests/touch/touch_ffi_core.aln"
@@ -1727,10 +1745,12 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_jni_leaf_s.aln")))
          (f8c (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_android_sdk_leaf_s.aln")))
+         (f8d (run "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_android_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f8c (+ f23 (+ f37 f42)))))))))))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f8c (+ f8d (+ f23 (+ f37 f42))))))))))))
 
 ;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
