@@ -11,6 +11,7 @@
   (import touch.reconcile_dryrun :as dr)
   (import touch.reconcile_props :as rp)
   (import result :as res)
+  (import macros :only (let-result))
   (export MountedNode make-mountednode mountednode-p
           mountednode-node-id mountednode-kind mountednode-key
           mountednode-field-id mountednode-list-id
@@ -357,22 +358,18 @@
               (st1 (cond
                      ((= kind (p/AM-VIEW-TEXT-FIELD))
                       (let ((raw-fid (ui/vnode-get-field-id vn)) (fid (norm-field-id vn)))
-                        (match st
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok pr)
-                           (cond
-                             ((or (= fid 0) (< raw-fid -2147483648) (> raw-fid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
-                             ((has (car pr) fid) (res/Err (p/AM-ERR-DUP-KEY)))
-                             (t (res/Ok (cons (put (car pr) fid t) (cdr pr)))))))))
+                        (let-result ((pr st))
+                          (cond
+                            ((or (= fid 0) (< raw-fid -2147483648) (> raw-fid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
+                            ((has (car pr) fid) (res/Err (p/AM-ERR-DUP-KEY)))
+                            (t (res/Ok (cons (put (car pr) fid t) (cdr pr))))))))
                      ((= kind (p/AM-VIEW-LAZY-LIST))
                       (let ((lid (ui/vnode-get-list-id vn)))
-                        (match st
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok pr)
-                           (cond
-                             ((or (<= lid 0) (> lid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
-                             ((has (cdr pr) lid) (res/Err (p/AM-ERR-DUP-KEY)))
-                             (t (res/Ok (cons (car pr) (put (cdr pr) lid t)))))))))
+                        (let-result ((pr st))
+                          (cond
+                            ((or (<= lid 0) (> lid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
+                            ((has (cdr pr) lid) (res/Err (p/AM-ERR-DUP-KEY)))
+                            (t (res/Ok (cons (car pr) (put (cdr pr) lid t))))))))
                      (t st))))
          (match st1
            ((res/Err e) (res/Err e))
@@ -1355,24 +1352,16 @@
   ;; Ascending node-id sorting (O(N log N) natural merge sort) and 7-step assembly
   ;; ---------------------------------------------------------------------------
 
-  ;; Prepend elements of xs onto acc in reverse order in O(|xs|).
-  (def- rev-append-ops ((xs (list cod/BpOp)) (acc (list cod/BpOp))) -> (list cod/BpOp)
-    (if (null xs)
-      acc
-      (rev-append-ops (cdr xs) (cons (car xs) acc))))
-
-  ;; Prepend elements of xs onto acc in reverse order for NodePatch lists.
-  (def- rev-append-nps ((xs (list NodePatch)) (acc (list NodePatch))) -> (list NodePatch)
-    (if (null xs)
-      acc
-      (rev-append-nps (cdr xs) (cons (car xs) acc))))
+  ;; Prepend elements of xs onto acc in reverse order in O(|xs|) (BpOp and NodePatch lists).
+  (def- (rev-append-ops a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-append-ops (cdr xs) (cons (car xs) acc))))
 
   ;; Merge two ascending NodePatch lists in O(|a| + |b|) with O(1) stack.
   (def- merge-two-nps ((a (list NodePatch)) (b (list NodePatch))
                        (acc (list NodePatch))) -> (list NodePatch)
     (cond
-      ((null a) (rev-append-nps acc b))
-      ((null b) (rev-append-nps acc a))
+      ((null a) (rev-append-ops acc b))
+      ((null b) (rev-append-ops acc a))
       ((<= (nodepatch-node-id (car a)) (nodepatch-node-id (car b)))
        (merge-two-nps (cdr a) b (cons (car a) acc)))
       (t
