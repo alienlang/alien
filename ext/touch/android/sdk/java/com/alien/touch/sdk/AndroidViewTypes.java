@@ -45,7 +45,7 @@ import java.io.InputStream;
 import java.util.Arrays;
 
 /**
- * Package-private state records, pooled views, dirty-flag masks, pure helpers, and the shared sample-Activity
+ * Package-private state records, pooled views, dirty-flag masks, pure helpers, and the sample-Activity
  * host base shared across AndroidViewBackend, its presentation/chrome helpers, and the SDK Activities.
  */
 final class AndroidViewTypes {
@@ -72,48 +72,32 @@ final class AndroidViewTypes {
     static final int DIRTY_IMAGE_DRAWABLE = 1 << 17;
 
     interface ScrollHost {
-        int pxToQ4(int px);
+        float density();
         AlienViewBackend.ScrollListener scrollListener();
     }
 
-    /** ScrollView wrapper hosting a bounded rebased AlienLayoutViewGroup surface. */
+    /**
+     * ScrollView wrapper hosting a bounded rebased AlienLayoutViewGroup surface. Its scroll host state (jump/gen
+     * watermarks, LazyList window, deferred physical offset, velocity sampling) lives in {@link #ss} and runs in
+     * Typed Alien-S (am_sdk_s_scroll_host_op / am_sdk_s_list_window_op); Java only moves the View.
+     */
     static final class AlienScrollView extends ScrollView {
         final ScrollHost host;
         final long nodeId;
-        final boolean isLazyList;
         final AlienLayoutViewGroup surface;
         boolean suppressScrollCallback;
         long bindIncarnation;
         long scrollHandlerId;
         long scrollViewEpoch = 1L;
-        long scrollGen;
-        long lastJumpSeq;
-        boolean hasJumpWatermark;
-        boolean hasListWindow;
-        boolean windowHadZeroHeight;
-        long listId;
-        long logicalBaseYQ4;
-        long windowOriginYQ4;
-        long contentHQ4;
-        long committedLogicalScrollYQ4;
-        long pendingLogicalScrollYQ4;
-        boolean hasPendingScroll;
-        int viewportHQ4;
-        int viewportWPx;
-        int lastSurfaceHPx;
-        int lastScrollY;
-        long lastScrollTimeNs;
-        boolean hasLastScrollTime;
-        int pendingPhysicalScrollYPx;
-        boolean hasPendingPhysicalScroll;
-        final long[] scrollOut = new long[3];
+        final long[] ss = new long[TextMeasureCache.SCROLL_WORDS];
+        final long[] scrollOut = new long[4];
 
         AlienScrollView(Context ctx, ScrollHost host, long nodeId, boolean isLazyList, long bindIncarnation) {
             super(ctx);
             this.host = host;
             this.nodeId = nodeId;
-            this.isLazyList = isLazyList;
             this.bindIncarnation = bindIncarnation;
+            this.ss[TextMeasureCache.SS_FLAGS] = isLazyList ? TextMeasureCache.SF_LAZY : 0L;
             this.surface = new AlienLayoutViewGroup(ctx);
             this.surface.setClipChildren(true);
             this.surface.setClipToPadding(true);
@@ -145,6 +129,16 @@ final class AndroidViewTypes {
             }
         }
 
+        /** am_sdk_s_scroll_host_op `op` (0..4, 6, 7) over {@link #ss}; outputs land in {@link #scrollOut}. */
+        int hostOp(int op, long a0, long a1, long a2) {
+            return TextMeasureCache.scrollHostOp(ss, op, a0, a1, a2, 0L, 0L, 0L, 0L, 0L, 0L, host.density(), scrollOut);
+        }
+
+        /** Install planned surface bounds: scrollOut[0..3] = width px, height px, logical base q4, origin q4. */
+        void applySurfaceBounds() {
+            surface.setSurfaceBounds((int) scrollOut[0], (int) scrollOut[1], scrollOut[2], scrollOut[3]);
+        }
+
         /**
          * Deterministically abort any active OverScroller fling across Android API 29-35.
          * Calling smoothScrollBy(0, 0) twice guarantees the second call hits
@@ -158,21 +152,11 @@ final class AndroidViewTypes {
         }
 
         private void applyPhysicalScrollLocked(int physYPx) {
-            int act = TextMeasureCache.scrollPlanOp(
-                0, physYPx, surface.getHeight(), getHeight(), 0, 0, 0, 0, 0, scrollOut);
-            int clamped = (int) scrollOut[0];
-            if (act == 0) {
-                hasPendingPhysicalScroll = false;
-                scrollTo(0, clamped);
-                lastScrollY = getScrollY();
-                return;
-            }
-            /* Surface not yet laid out (or expanding on next layout pass): defer until onLayout. */
-            pendingPhysicalScrollYPx = clamped;
-            hasPendingPhysicalScroll = true;
-            if (act == 1) {
-                scrollTo(0, clamped);
-                lastScrollY = getScrollY();
+            /* Clamped offset to apply now, or -1 when the surface is not laid out yet (deferred until onLayout). */
+            int y = hostOp(1, physYPx, surface.getHeight(), getHeight());
+            if (y >= 0) {
+                scrollTo(0, y);
+                ss[TextMeasureCache.SS_LAST_Y] = getScrollY();
             }
         }
 
@@ -184,7 +168,6 @@ final class AndroidViewTypes {
 
         void scrollToPhysicalSuppressed(int physYPx) {
             suppressScrollCallback = true;
-            hasLastScrollTime = false;
             try {
                 cancelFlingAndScrollToPhysicalLocked(physYPx);
             } finally {
@@ -203,8 +186,7 @@ final class AndroidViewTypes {
 
         void cancelFlingForDestroy() {
             suppressScrollCallback = true;
-            hasPendingPhysicalScroll = false;
-            hasLastScrollTime = false;
+            ss[TextMeasureCache.SS_FLAGS] &= ~(TextMeasureCache.SF_PENDING_PHYS | TextMeasureCache.SF_LAST_TIME);
             abortActiveFlingLocked();
         }
 
@@ -216,14 +198,11 @@ final class AndroidViewTypes {
             suppressScrollCallback = true;
             try {
                 super.onLayout(changed, l, t, r, b);
-                if (hasPendingPhysicalScroll && surface.getHeight() > 0) {
-                    int clear = TextMeasureCache.scrollPlanOp(
-                        1, pendingPhysicalScrollYPx, surface.getHeight(), b - t, lastSurfaceHPx,
-                        0, 0, 0, 0, scrollOut);
-                    if (clear != 0) hasPendingPhysicalScroll = false;
-                    super.scrollTo(0, (int) scrollOut[0]);
+                if ((ss[TextMeasureCache.SS_FLAGS] & TextMeasureCache.SF_PENDING_PHYS) != 0L) {
+                    int y = hostOp(2, surface.getHeight(), b - t, 0L);
+                    if (y >= 0) super.scrollTo(0, y);
                 }
-                lastScrollY = getScrollY();
+                ss[TextMeasureCache.SS_LAST_Y] = getScrollY();
             } finally {
                 suppressScrollCallback = prevSuppress;
             }
@@ -234,26 +213,14 @@ final class AndroidViewTypes {
             super.onScrollChanged(l, t, oldl, oldt);
             AlienViewBackend.ScrollListener scrollListener = host.scrollListener();
             if (suppressScrollCallback || scrollListener == null) {
-                lastScrollY = t;
+                ss[TextMeasureCache.SS_LAST_Y] = t;
                 return;
             }
-            hasPendingPhysicalScroll = false;
-            long nowNs = System.nanoTime();
-            /* Overscan velocity bucket (0 below 1800 px/s, +1 row at 1800..3600, +2 above) from dtMs =
-             * max(1, dtNs / 1e6), quantized with unsigned-safe 64-bit math in Typed Alien-S. */
-            int velocityQ4 = hasLastScrollTime
-                ? (int) TextMeasureCache.scalarPlan(6, (long) t - (long) lastScrollY, nowNs - lastScrollTimeNs, 0f) : 0;
-            lastScrollY = t;
-            lastScrollTimeNs = nowNs;
-            hasLastScrollTime = true;
-
-            long logicalYQ4 = Math.max(0L, logicalBaseYQ4 + host.pxToQ4(t));
-            pendingLogicalScrollYQ4 = logicalYQ4;
-            hasPendingScroll = true;
-            int vpH = (viewportHQ4 > 0) ? viewportHQ4 : host.pxToQ4(getHeight());
-            scrollListener.onScroll(
-                nodeId, scrollHandlerId, logicalYQ4, vpH, velocityQ4,
-                scrollViewEpoch, scrollGen, bindIncarnation);
+            /* Overscan velocity bucket (dtMs = max(1, dtNs / 1e6), unsigned-safe), rebased logical offset, and
+             * viewport q4 in one leaf call: scrollOut[0] = logical y q4, [1] = viewport h q4, [2] = velocity q4. */
+            if (hostOp(7, t, System.nanoTime(), getHeight()) != 1) return;
+            scrollListener.onScroll(nodeId, scrollHandlerId, scrollOut[0], (int) scrollOut[1], (int) scrollOut[2],
+                scrollViewEpoch, ss[TextMeasureCache.SS_GEN], bindIncarnation);
         }
     }
 

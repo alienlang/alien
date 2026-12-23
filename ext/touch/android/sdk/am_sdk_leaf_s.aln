@@ -1042,42 +1042,6 @@
         (return (* px 4)))))
   (return 0))
 
-;; Scroll physical-offset & LazyList window transition planner:
-;; op 0=applyPhysicalPlan(physYPx, surfH, vpH) -> out[0]=clamped (0=applyImm, 1=defer+scroll, 2=deferOnly);
-;; op 1=onLayoutPendingPlan(pendingY, surfH, vpH, lastSurfH) -> out[0]=target (1=clear, 0=keep);
-;; op 2=listWindowPlan(flags[b0=hasWin,b1=hadZero,b2=hasJm,b3=zeroNow], oldBase, newBase, oldGen,
-;;      newGen, oldJm, newJm, restoreY) -> out[0]=needsReposition, out[1]=updateJm, out[2]=physQ4.
-(def am_sdk_s_scroll_plan_op ((op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
-                              (a5 i64) (a6 i64) (a7 i64) (out (ptr i64 mut))) -> i64
-  (if (ptr-null? out) (return 0))
-  (if (= op 0)
-    (let ((clamped i64 (if (< a0 0) 0 a0)))
-      (ptr-put-i64! out 0 clamped)
-      (if (and (> a1 0) (> a2 0))
-        (let ((max_y i64 (if (> a1 a2) (- a1 a2) 0)))
-          (if (<= clamped max_y) (return 0))))
-      (return (if (> a1 0) 1 2))))
-  (if (= op 1)
-    (let* ((vp i64 (if (< a2 0) 0 a2))
-           (max_y i64 (if (> a1 vp) (- a1 vp) 0))
-           (tgt i64 (if (< a0 max_y) a0 max_y)))
-      (ptr-put-i64! out 0 tgt)
-      (return (if (or (<= a0 max_y) (>= a1 a3)) 1 0))))
-  (if (= op 2)
-    (let* ((has_w i64 (bit-and a0 1))
-           (had_z i64 (bit-and (shr a0 1) 1))
-           (has_j i64 (bit-and (shr a0 2) 1))
-           (z_now i64 (bit-and (shr a0 3) 1))
-           (upd_j i64 (if (or (= has_j 0) (> a6 a5)) 1 0))
-           (repos i64 (if (or (= has_w 0) (!= had_z z_now) (!= a1 a2) (!= a3 a4) (!= upd_j 0)) 1 0))
-           (diff i64 (- a7 a2))
-           (phys i64 (if (or (!= z_now 0) (< diff 0)) 0 diff)))
-      (ptr-put-i64! out 0 repos)
-      (ptr-put-i64! out 1 upd_j)
-      (ptr-put-i64! out 2 phys)
-      (return 1)))
-  (return 0))
-
 ;; Chrome role transition planner: returns bitmask b0=clearChildTints, b1=restoreAppProps,
 ;; b2=addTinted, b3=removeTinted, b4=setChromeDirty, b5=forceBgFlush, b6=applyNew.
 (def am_sdk_s_chrome_transition ((old_id i64) (new_id i64) (has_other_tinted i64)) -> i64
@@ -1582,3 +1546,161 @@
       (ptr-put-i64! out 4 mx)
       (ptr-put-i64! out 5 sum)
       (return n))))
+
+;; Exact saturating signed 64-bit a - b (clamps to [INT64_MIN, INT64_MAX] instead of wrapping).
+(def am_sdk_s_sat_sub ((a i64) (b i64)) -> i64
+  (if (and (>= a 0) (< b 0) (> a (+ 9223372036854775807 b))) (return 9223372036854775807))
+  (if (and (< a 0) (> b 0) (< a (+ (- -9223372036854775807 1) b))) (return (- -9223372036854775807 1)))
+  (return (- a b)))
+
+;; AlienScrollView host state machine over ss[0..13]: [0] flags b0=lazy list, b1=jump watermark, b2=list window,
+;; b3=window had zero viewport height, b4=scroll awaiting ack, b5=last scroll time valid, b6=physical offset
+;; pending layout; [1] scrollGen, [2] lastJumpSeq, [3] logicalBaseYQ4, [4] windowOriginYQ4, [5] contentHQ4,
+;; [6] committed logical y q4, [7] pending logical y q4, [8] viewportHQ4, [9] viewportWPx, [10] lastSurfaceHPx,
+;; [11] last scrollY px, [12] last scroll time ns, [13] pending physical y px. Returns -2 on bad arguments.
+;; op 0=scrollTo(yQ4, jumpSeq, mode 0=jump-gated, 1=restore, 2=committed restore, 3=sync) -> physical px >= 0,
+;;      or -1 for a stale jumpSeq; op 1=physical(yPx, surfH, vpH) -> clamped px to scroll to now, or -1 deferred;
+;; op 2=onLayout(surfH, vpH) -> pending px (cleared once reachable or the surface stopped growing) or -1;
+;; op 3=setFrame(hQ4, wPx) -> 0/1, op 4=contentH(hQ4, viewW px) -> 1 with out[0..3]=surface w, h px, base, origin q4;
+;; op 6=ack(scrollGen, yQ4) -> 1 when current; op 7=onScroll(t px, nowNs, viewH px) -> 1 with
+;; out[0]=logicalYQ4, out[1]=viewportHQ4, out[2]=velocityQ4 (op 5 = am_sdk_s_list_window_op).
+(def am_sdk_s_scroll_host_op ((ss (ptr i64 mut)) (ss_len i64) (op i64) (a0 i64) (a1 i64) (a2 i64) (db i64)
+                              (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? ss) (< ss_len 14) (and (>= op 3) (ptr-null? out))) (return -2))
+  (let ((fl i64 (ptr-load-i64 ss 0)))
+    (if (= op 0)
+      (let ((px i64 0))
+        (if (or (< a2 0) (> a2 3)) (return -2))
+        (if (and (= a2 0) (!= a1 0) (!= (bit-and fl 2) 0) (< a1 (ptr-load-i64 ss 2))) (return -1))
+        (if (or (= a2 1) (and (= a2 0) (!= a1 0)))
+          (progn (ptr-put-i64! ss 2 a1) (set! fl (bit-or fl 2))))
+        (if (< a2 3)
+          (progn (ptr-put-i64! ss 6 a0) (ptr-put-i64! ss 0 (bit-and fl (bit-not 32)))))
+        (set! px (call-leaf am_sdk_s_scalar_plan 8 a0 (ptr-load-i64 ss 3) db))
+        (return (if (< px 0) 0 px))))
+    (if (= op 1)
+      (let ((y i64 (if (< a0 0) 0 a0)))
+        (if (and (> a1 0) (> a2 0) (<= y (if (> a1 a2) (- a1 a2) 0)))
+          (progn (ptr-put-i64! ss 0 (bit-and fl (bit-not 64))) (return y)))
+        (ptr-put-i64! ss 13 y)
+        (ptr-put-i64! ss 0 (bit-or fl 64))
+        (return (if (> a1 0) y -1))))
+    (if (= op 2)
+      (progn
+        (if (or (= (bit-and fl 64) 0) (<= a0 0)) (return -1))
+        (let* ((vp i64 (if (< a1 0) 0 a1))
+               (max_y i64 (if (> a0 vp) (- a0 vp) 0))
+               (p i64 (ptr-load-i64 ss 13)))
+          (if (or (<= p max_y) (>= a0 (ptr-load-i64 ss 10))) (ptr-put-i64! ss 0 (bit-and fl (bit-not 64))))
+          (return (if (< p max_y) p max_y)))))
+    (if (or (= op 3) (= op 4))
+      (let ((lazy i64 (bit-and fl 1))
+            (wchg i64 (if (!= (ptr-load-i64 ss 9) a1) 1 0))
+            (w i64 a1)
+            (h i64 0))
+        (if (= op 3)
+          (progn
+            (ptr-put-i64! ss 8 a0)
+            (ptr-put-i64! ss 9 a1)
+            (cond
+              ((and (= lazy 0) (> (ptr-load-i64 ss 5) 0))
+               (let ((cq i64 (call-leaf am_sdk_s_color_math_op 4 (ptr-load-i64 ss 5) 0)))
+                 (set! h (call-leaf am_sdk_s_scalar_plan 0 cq 0 db))))
+              ((and (!= lazy 0) (!= (bit-and fl 4) 0) (!= wchg 0))
+               (progn
+                 (ptr-put-i64! out 0 a1)
+                 (ptr-put-i64! out 1 (ptr-load-i64 ss 10))
+                 (ptr-put-i64! out 2 (ptr-load-i64 ss 3))
+                 (ptr-put-i64! out 3 (ptr-load-i64 ss 4))
+                 (return 1)))
+              (t (return 0))))
+          (progn
+            (if (!= lazy 0) (return 0))
+            (ptr-put-i64! ss 5 a0)
+            (set! w
+              (cond
+                ((> (ptr-load-i64 ss 9) 0) (ptr-load-i64 ss 9))
+                ((< a1 1) 1)
+                (t a1)))
+            (set! h (call-leaf am_sdk_s_scalar_plan 0 a0 0 db))))
+        (ptr-put-i64! out 0 w)
+        (ptr-put-i64! out 1 h)
+        (ptr-put-i64! out 2 0)
+        (ptr-put-i64! out 3 0)
+        (return 1)))
+    (if (= op 6)
+      (progn
+        (if (!= (ptr-load-i64 ss 1) a0) (return 0))
+        (ptr-put-i64! ss 0 (bit-and fl (bit-not 16)))
+        (ptr-put-i64! ss 6 a1)
+        (return 1)))
+    (if (= op 7)
+      (let* ((dt i64 (call-leaf am_sdk_s_sat_sub a1 (ptr-load-i64 ss 12)))
+             (ly0 i64 (ptr-load-i64 ss 11))
+             ;; inline sat_sub avoids holding two call-leaf results live across a third call-leaf on x86-64
+             (dy i64 (cond ((and (>= a0 0) (< ly0 0) (> a0 (+ 9223372036854775807 ly0))) 9223372036854775807)
+                           ((and (< a0 0) (> ly0 0) (< a0 (+ (- -9223372036854775807 1) ly0)))
+                            (- -9223372036854775807 1))
+                           (t (- a0 ly0))))
+             (vel i64 (if (!= (bit-and fl 32) 0) (call-leaf am_sdk_s_scalar_plan 6 dy dt 0) 0))
+             (pq i64 (call-leaf am_sdk_s_scalar_plan 1 a0 0 db))
+             (ly i64 (call-leaf am_sdk_s_sat_sub (ptr-load-i64 ss 3) (neg pq)))
+             (vph i64 (ptr-load-i64 ss 8)))
+        (if (< ly 0) (set! ly 0))
+        (ptr-put-i64! ss 11 a0)
+        (ptr-put-i64! ss 12 a1)
+        (ptr-put-i64! ss 7 ly)
+        (ptr-put-i64! ss 0 (bit-and (bit-or fl 48) (bit-not 64)))
+        (ptr-put-i64! out 0 ly)
+        (ptr-put-i64! out 1 (if (> vph 0) vph (call-leaf am_sdk_s_scalar_plan 1 a2 0 db)))
+        (ptr-put-i64! out 2 vel)
+        (return 1)))
+    (return -2)))
+
+;; setListWindow install over the am_sdk_s_scroll_host_op state: a0=totalItems, a1=itemHQ4, a2=logicalBaseYQ4,
+;; a3=windowOriginYQ4, a4=restoreYQ4, a5=scrollGen, a6=jumpSeq, a7=physical surface cap q4, a8=view width px.
+;; Saturating contentHQ4 = a0 * a1 (both signed), surface h px = max(0, q4ToPxLong(min(content, cap))); writes
+;; out[0..3]=surface w, h px, base, origin and returns the physical px (>= 0, 0 for a zero-height viewport) to
+;; reposition to when the window, base, scrollGen, or jump watermark moved, -1 for none, or -2 on bad arguments.
+(def am_sdk_s_list_window_op ((ss (ptr i64 mut)) (ss_len i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                              (a5 i64) (a6 i64) (a7 i64) (a8 i64) (db i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? ss) (< ss_len 14) (ptr-null? out)) (return -2))
+  (let* ((fl i64 (ptr-load-i64 ss 0))
+         (zero i64 (if (= (ptr-load-i64 ss 8) 0) 1 0))
+         (upd_j i64 (if (or (= (bit-and fl 2) 0) (> a6 (ptr-load-i64 ss 2))) 1 0))
+         (repos i64 (if (or (= (bit-and fl 4) 0) (!= (bit-and (shr fl 3) 1) zero) (!= (ptr-load-i64 ss 3) a2)
+                            (!= (ptr-load-i64 ss 1) a5) (!= upd_j 0)) 1 0))
+         (content i64 0))
+    (if (and (!= a0 0) (!= a1 0))
+      (let* ((neg_r i64 (bit-xor (if (< a0 0) 1 0) (if (< a1 0) 1 0)))
+             (ua i64 (if (< a0 0) (neg a0) a0))
+             (ub i64 (if (< a1 0) (neg a1) a1))
+             (lim i64 (if (!= neg_r 0) (- -9223372036854775807 1) 9223372036854775807)))
+        (set! content
+          (cond
+            ((u< (udiv lim ub) ua) lim)
+            ((!= neg_r 0) (neg (* ua ub)))
+            (t (* ua ub))))))
+    (let* ((cap_q4 i64 (if (< content a7) content a7))
+           (cq i64 (call-leaf am_sdk_s_color_math_op 4 cap_q4 0))
+           (sh i64 (call-leaf am_sdk_s_scalar_plan 0 cq 0 db))
+           (sw i64 (if (> (ptr-load-i64 ss 9) 0) (ptr-load-i64 ss 9) (if (< a8 1) 1 a8)))
+           (px i64 (if (!= zero 0) 0 (call-leaf am_sdk_s_scalar_plan 8 a4 a2 db))))
+      (if (< sh 0) (set! sh 0))
+      (ptr-put-i64! ss 0 (bit-or (bit-and (bit-or fl (shl upd_j 1)) (bit-not 8)) (bit-or 4 (shl zero 3))))
+      (ptr-put-i64! ss 1 a5)
+      (if (!= upd_j 0) (ptr-put-i64! ss 2 a6))
+      (ptr-put-i64! ss 3 a2)
+      (ptr-put-i64! ss 4 a3)
+      (ptr-put-i64! ss 5 content)
+      (ptr-put-i64! ss 6 a4)
+      (ptr-put-i64! ss 10 sh)
+      (ptr-put-i64! out 0 sw)
+      (ptr-put-i64! out 1 sh)
+      (ptr-put-i64! out 2 a2)
+      (ptr-put-i64! out 3 a3)
+      (return
+        (cond
+          ((= repos 0) -1)
+          ((< px 0) 0)
+          (t px))))))
