@@ -81,6 +81,26 @@
     (gm-act u8-vec) (gm-x f64-vec) (gm-y f64-vec)
     (sfx f64-vec) (hap f64-vec) (params f64-vec))
 
+  ;; Update named state fields in one allocation and reject unknown keys during expansion.
+  (defmacro sgstate-update (st &rest fields)
+    (let* ((keys '((sc . sgstate-sc) (pf . sgstate-pf)
+                   (en-act . sgstate-en-act) (en-hp . sgstate-en-hp) (en-x . sgstate-en-x) (en-y . sgstate-en-y)
+                   (bl-act . sgstate-bl-act) (bl-x . sgstate-bl-x) (bl-y . sgstate-bl-y) (bl-vx . sgstate-bl-vx) (bl-vy . sgstate-bl-vy)
+                   (gm-act . sgstate-gm-act) (gm-x . sgstate-gm-x) (gm-y . sgstate-gm-y)
+                   (sfx . sgstate-sfx) (hap . sgstate-hap) (params . sgstate-params)))
+           (check (lambda (self xs)
+                    (if (null xs) t
+                      (let ((key (caar xs)))
+                        (if (assoc key keys) (self self (cdr xs))
+                          (error (cat "unknown field: " (format-sexp key))))))))
+           (args (lambda (self entries)
+                   (if (null entries) nil
+                     (let* ((entry (car entries)) (replacement (assoc (car entry) fields)))
+                       (cons (if (null replacement) (list (cdr entry) st) (cadr replacement))
+                             (self self (cdr entries))))))))
+      (check check fields)
+      (cons 'make-sgstate (args args keys))))
+
   (def sg-state-tick ((st SgState)) -> i64 (u32-at (sgstate-sc st) 0))
   (def sg-state-score ((st SgState)) -> i64 (i32-vec-ref (sgstate-sc st) 1))
   (def sg-state-world ((st SgState)) -> i64 (i32-vec-ref (sgstate-sc st) 2))
@@ -132,6 +152,7 @@
                         (u8-vec-make 48 0) (f64-vec-make 48 0.0) (f64-vec-make 48 0.0)
                         (f64-vec-make 32 0.0) (f64-vec-make 16 0.0) params)))))
 
+  ;; Queue one sound cue if the frame's sound buffer has room.
   (def- add-sfx ((st SgState) (cue i64) (pit f64) (gain f64) (pan f64)) -> SgState
     (let* ((sc (sgstate-sc st)) (cnt (i32-vec-ref sc 19)))
       (if (fx>= cnt 8) st
@@ -139,12 +160,9 @@
                (s1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (sgstate-sfx st)
                      b (gcore/ag-i64->f64 cue)) (fx+ b 1) (gcore/ag-f64-clamp pit 0.5 2.0))
                      (fx+ b 2) (gcore/ag-f64-clamp gain 0.05 1.0)) (fx+ b 3) (gcore/ag-f64-clamp pan -1.0 1.0))))
-          (make-sgstate (i32-vec-set sc 19 (fx+ cnt 1)) (sgstate-pf st)
-                        (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                        (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                        (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                        s1 (sgstate-hap st) (sgstate-params st))))))
+          (sgstate-update st (sc (i32-vec-set sc 19 (fx+ cnt 1))) (sfx s1))))))
 
+  ;; Queue one haptic cue if the frame's haptic buffer has room.
   (def- add-hap ((st SgState) (pat i64) (ms i64) (inten f64)) -> SgState
     (let* ((sc (sgstate-sc st)) (cnt (i32-vec-ref sc 20)))
       (if (fx>= cnt 4) st
@@ -152,11 +170,7 @@
                (h1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (sgstate-hap st)
                      b (gcore/ag-i64->f64 pat)) (fx+ b 1) (gcore/ag-i64->f64 ms))
                      (fx+ b 2) (gcore/ag-f64-clamp inten 0.1 1.0)) (fx+ b 3) 0.0)))
-          (make-sgstate (i32-vec-set sc 20 (fx+ cnt 1)) (sgstate-pf st)
-                        (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                        (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                        (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                        (sgstate-sfx st) h1 (sgstate-params st))))))
+          (sgstate-update st (sc (i32-vec-set sc 20 (fx+ cnt 1))) (hap h1))))))
 
   (def- find-free-u8 ((v u8-vec) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) -1) ((fx= (u8-vec-ref v i) 0) i) (t (find-free-u8 v (fx+ i 1) n))))
@@ -193,6 +207,7 @@
            i
            (hit-enemy-by-bullet ea eh ex ey bx by (fx+ i 1)))))))
 
+  ;; Advance active projectiles and retire them on impact or exit.
   (def- step-bullets ((st SgState) (dt f64) (i i64)) -> SgState
     (cond
       ((fx>= i 32) st)
@@ -202,19 +217,11 @@
        (let* ((nx (f64+ (f64-vec-ref (sgstate-bl-x st) i) (f64* (f64-vec-ref (sgstate-bl-vx st) i) dt)))
               (ny (f64+ (f64-vec-ref (sgstate-bl-y st) i) (f64* (f64-vec-ref (sgstate-bl-vy st) i) dt))))
          (if (or (f64< nx 0.0) (f64> nx 360.0) (f64< ny 0.0) (f64> ny 640.0))
-           (step-bullets (make-sgstate (sgstate-sc st) (sgstate-pf st)
-                                       (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                                       (u8-vec-set (sgstate-bl-act st) i 0) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                       (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                       (sgstate-sfx st) (sgstate-hap st) (sgstate-params st)) dt (fx+ i 1))
+           (step-bullets (sgstate-update st (bl-act (u8-vec-set (sgstate-bl-act st) i 0))) dt (fx+ i 1))
            (let ((hit (hit-enemy-by-bullet (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st) nx ny 0)))
              (if (fx< hit 0)
-               (step-bullets (make-sgstate (sgstate-sc st) (sgstate-pf st)
-                                           (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                                           (sgstate-bl-act st) (f64-vec-set (sgstate-bl-x st) i nx) (f64-vec-set (sgstate-bl-y st) i ny)
-                                           (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                           (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                           (sgstate-sfx st) (sgstate-hap st) (sgstate-params st)) dt (fx+ i 1))
+               (step-bullets (sgstate-update st (bl-x (f64-vec-set (sgstate-bl-x st) i nx))
+                               (bl-y (f64-vec-set (sgstate-bl-y st) i ny))) dt (fx+ i 1))
                (let* ((ba1 (u8-vec-set (sgstate-bl-act st) i 0))
                       (hp1 (fx- (u8-vec-ref (sgstate-en-hp st) hit) 1))
                       (killed (fx<= hp1 0))
@@ -229,9 +236,8 @@
                            (drop-gem (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
                                      (f64-vec-ref (sgstate-en-x st) hit) (f64-vec-ref (sgstate-en-y st) hit))
                            (values (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)))
-                   (let ((st1 (make-sgstate sc1 (sgstate-pf st) ea1 eh1 (sgstate-en-x st) (sgstate-en-y st)
-                                            ba1 (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                            ga1 gx1 gy1 (sgstate-sfx st) (sgstate-hap st) (sgstate-params st))))
+                   (let ((st1 (sgstate-update st (sc sc1) (en-act ea1) (en-hp eh1) (bl-act ba1) (gm-act ga1) (gm-x gx1)
+                                (gm-y gy1))))
                      (step-bullets (if killed (add-sfx st1 (gsfx/SFX_BRICK_BREAK) 1.15 0.25 0.0) st1) dt (fx+ i 1))))))))))))
 
   ;; Check orbiting moon shields vaporizing enemies
@@ -273,10 +279,8 @@
                       (sc1 (i32-vec-set (i32-vec-set sc0 1 (fx+ (i32-vec-ref sc0 1) pts)) 8 (fx+ (i32-vec-ref sc0 8) 1))))
                  (mv-let (ga1 gx1 gy1) (drop-gem (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st) nx ny)
                    (step-enemies
-                     (add-sfx (make-sgstate sc1 pf (u8-vec-set (sgstate-en-act st) i 0) (sgstate-en-hp st)
-                                            (sgstate-en-x st) (sgstate-en-y st)
-                                            (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                            ga1 gx1 gy1 (sgstate-sfx st) (sgstate-hap st) pv)
+                     (add-sfx (sgstate-update st (sc sc1) (pf pf) (en-act (u8-vec-set (sgstate-en-act st) i 0)) (gm-act ga1)
+                                (gm-x gx1) (gm-y gy1) (params pv))
                               (gsfx/SFX_SAUCER_ZAP) 1.3 0.25 0.0)
                      dt (fx+ i 1)))))
               ((and (f64< d2 256.0) (not (f64> (f64-vec-ref pf 4) 0.0)))
@@ -286,20 +290,13 @@
                       (go (if (fx<= hp1 0) 1 0))
                       (sc1 (i32-vec-set (i32-vec-set sc0 5 (if (fx< hp1 0) 0 hp1)) 9 go))
                       (pf1 (f64-vec-set pf 4 0.90))
-                      (st1 (make-sgstate sc1 pf1 (u8-vec-set (sgstate-en-act st) i 0) (sgstate-en-hp st)
-                                         (sgstate-en-x st) (sgstate-en-y st)
-                                         (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                         (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                         (sgstate-sfx st) (sgstate-hap st) pv)))
+                      (st1 (sgstate-update st (sc sc1) (pf pf1) (en-act (u8-vec-set (sgstate-en-act st) i 0)) (params pv))))
                  (step-enemies (add-hap (add-sfx st1 (if (fx> go 0) (gsfx/SFX_GAME_OVER) (gsfx/SFX_ORB_DROP)) 0.85 0.6 0.0) 0 28 0.8)
                                dt (fx+ i 1))))
               (t
-               (step-enemies (make-sgstate (sgstate-sc st) pf (sgstate-en-act st) (sgstate-en-hp st)
-                                           (f64-vec-set (sgstate-en-x st) i (gcore/ag-clean-f64 nx))
-                                           (f64-vec-set (sgstate-en-y st) i (gcore/ag-clean-f64 ny))
-                                           (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                           (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                           (sgstate-sfx st) (sgstate-hap st) pv)
+               (step-enemies (sgstate-update st (pf pf) (en-x (f64-vec-set (sgstate-en-x st) i (gcore/ag-clean-f64 nx)))
+                               (en-y (f64-vec-set (sgstate-en-y st) i (gcore/ag-clean-f64 ny)))
+                               (params pv))
                              dt (fx+ i 1)))))))))
 
   ;; Magnetic Star-Shard XP gems
@@ -328,22 +325,18 @@
                    (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
                           1 (fx+ (i32-vec-ref sc0 1) (if lvup 150 15)))
                           5 hp1) 6 lv1) 7 xp2))
-                   (st1 (make-sgstate sc1 pf (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                                      (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                      (u8-vec-set (sgstate-gm-act st) i 0) (sgstate-gm-x st) (sgstate-gm-y st)
-                                      (sgstate-sfx st) (sgstate-hap st) pv)))
+                   (st1 (sgstate-update st (sc sc1) (pf pf) (gm-act (u8-vec-set (sgstate-gm-act st) i 0)) (params pv))))
               (step-gems (add-sfx st1 (if lvup (gsfx/SFX_POWERUP) (gsfx/sfx-merge-cue (fxmod lv1 10))) 1.1 0.35 0.0)
                          dt (fx+ i 1))))
            ((f64< d2 (f64* mr mr))
             (let* ((inv (gcore/ag-safe-div (f64* 240.0 dt) (gcore/ag-safe-sqrt (f64+ d2 1.0e-5)))))
-              (step-gems (make-sgstate (sgstate-sc st) pf (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                                       (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                       (sgstate-gm-act st) (f64-vec-set (sgstate-gm-x st) i (f64+ gx (f64* dx inv)))
-                                       (f64-vec-set (sgstate-gm-y st) i (f64+ gy (f64* dy inv)))
-                                       (sgstate-sfx st) (sgstate-hap st) pv)
+              (step-gems (sgstate-update st (pf pf) (gm-x (f64-vec-set (sgstate-gm-x st) i (f64+ gx (f64* dx inv))))
+                           (gm-y (f64-vec-set (sgstate-gm-y st) i (f64+ gy (f64* dy inv))))
+                           (params pv))
                          dt (fx+ i 1))))
            (t (step-gems st dt (fx+ i 1))))))))
 
+  ;; Apply requested enemy spawns until the fixed pool is full.
   (def- apply-spawns ((st SgState) (sps (list gcore/AgSpawn))) -> SgState
     (if (null sps) st
       (let* ((sp (car sps)) (slot (find-free-u8 (sgstate-en-act st) 0 128)))
@@ -352,12 +345,10 @@
             (mv-let (ea1 eh1 ex1 ey1)
                     (spawn-enemy-slot (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
                                       slot k 1 (gcore/agspawn-x sp) (gcore/agspawn-y sp))
-              (apply-spawns (make-sgstate (sgstate-sc st) (sgstate-pf st) ea1 eh1 ex1 ey1
-                                          (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                          (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                          (sgstate-sfx st) (sgstate-hap st) (sgstate-params st))
+              (apply-spawns (sgstate-update st (en-act ea1) (en-hp eh1) (en-x ex1) (en-y ey1))
                             (cdr sps))))))))
 
+  ;; Advance one fixed tick using the input and optional parameter override.
   (def- step-one-tick ((st SgState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (keep-sfx bool)) -> SgState
     (let* ((dt 0.016667)
            (sc0 (sgstate-sc st))
@@ -386,16 +377,9 @@
          (let* ((ns (sg-init (fx+ (u32-at sc1 3) (u32-at sc1 0)) (i32-vec-ref sc1 11) (i32-vec-ref sc1 12)))
                 (nsc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (sgstate-sc ns)
                        0 (i32-vec-ref sc1 0)) 2 wid1) 17 mgen) 18 has-agov)))
-           (make-sgstate nsc (sgstate-pf ns)
-                         (sgstate-en-act ns) (sgstate-en-hp ns) (sgstate-en-x ns) (sgstate-en-y ns)
-                         (sgstate-bl-act ns) (sgstate-bl-x ns) (sgstate-bl-y ns) (sgstate-bl-vx ns) (sgstate-bl-vy ns)
-                         (sgstate-gm-act ns) (sgstate-gm-x ns) (sgstate-gm-y ns)
-                         (sgstate-sfx ns) (sgstate-hap ns) params)))
+           (sgstate-update ns (sc nsc) (params params))))
         ((fx> (i32-vec-ref sc1 9) 0)
-         (make-sgstate sc1 (sgstate-pf st) (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                       (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                       (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                       (sgstate-sfx st) (sgstate-hap st) params))
+         (sgstate-update st (sc sc1) (params params)))
         (t
          (let* ((vwf (gcore/ag-i64->f64 (gcore/aginput-vw in)))
                 (vhf (gcore/ag-i64->f64 (gcore/aginput-vh in)))
@@ -425,10 +409,7 @@
                   (pf1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set pf0
                          0 (gcore/ag-clean-f64 px1)) 1 (gcore/ag-clean-f64 py1))
                          2 fcd) 3 zcd) 4 invt) 5 (if (f64> oang 628.3185307179586) (f64- oang 628.3185307179586) oang)) 8 sacc))
-                  (st0 (make-sgstate sc1 pf1 (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                                     (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                                     (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                                     (sgstate-sfx st) (sgstate-hap st) params))
+                  (st0 (sgstate-update st (sc sc1) (pf pf1) (params params)))
                   (st-ov (match ov-opt ((r/None) st0) ((r/Some ov) (apply-spawns st0 (gcore/agoverride-spawns ov)))))
                   ;; Spawn new Xeno-Drones up to max_enemies
                   (max-en (f64->int (f64-vec-ref params 0)))
@@ -446,12 +427,10 @@
                                  (mv-let (ea1 eh1 ex1 ey1)
                                          (spawn-enemy-slot (sgstate-en-act st-ov) (sgstate-en-hp st-ov) (sgstate-en-x st-ov) (sgstate-en-y st-ov)
                                                            slot k (if (fx= k 3) (fx+ hp 1) hp) sx sy)
-                                   (make-sgstate (i32-vec-set (sgstate-sc st-ov) 4 (u32->i32 r2))
-                                                 (f64-vec-set (sgstate-pf st-ov) 8 (f64- (f64-vec-ref (sgstate-pf st-ov) 8) 1.0))
-                                                 ea1 eh1 ex1 ey1
-                                                 (sgstate-bl-act st-ov) (sgstate-bl-x st-ov) (sgstate-bl-y st-ov) (sgstate-bl-vx st-ov) (sgstate-bl-vy st-ov)
-                                                 (sgstate-gm-act st-ov) (sgstate-gm-x st-ov) (sgstate-gm-y st-ov)
-                                                 (sgstate-sfx st-ov) (sgstate-hap st-ov) params)))))
+                                   (sgstate-update st-ov (sc (i32-vec-set (sgstate-sc st-ov) 4 (u32->i32 r2)))
+                                     (pf (f64-vec-set (sgstate-pf st-ov) 8 (f64- (f64-vec-ref (sgstate-pf st-ov) 8) 1.0)))
+                                     (en-act ea1) (en-hp eh1) (en-x ex1) (en-y ey1)
+                                     (params params))))))
                            st-ov))
                   ;; Auto-fire Parenthesis Arc Boomerang at nearest enemy
                   (st-fire (if (not (f64> (f64-vec-ref (sgstate-pf st-sp) 2) 0.0))
@@ -464,16 +443,14 @@
                                         (inv (gcore/ag-safe-div bspd (gcore/ag-safe-sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) 1.0e-5))))
                                         (lv-rate (f64+ (f64-vec-ref params 3) (f64* 0.45 (gcore/ag-i64->f64 (i32-vec-ref (sgstate-sc st-sp) 6))))))
                                    (add-sfx
-                                     (make-sgstate (sgstate-sc st-sp)
-                                                   (f64-vec-set (sgstate-pf st-sp) 2 (gcore/ag-safe-div 1.0 lv-rate))
-                                                   (sgstate-en-act st-sp) (sgstate-en-hp st-sp) (sgstate-en-x st-sp) (sgstate-en-y st-sp)
-                                                   (u8-vec-set (sgstate-bl-act st-sp) bslot 1)
-                                                   (f64-vec-set (sgstate-bl-x st-sp) bslot px1)
-                                                   (f64-vec-set (sgstate-bl-y st-sp) bslot py1)
-                                                   (f64-vec-set (sgstate-bl-vx st-sp) bslot (f64* dx inv))
-                                                   (f64-vec-set (sgstate-bl-vy st-sp) bslot (f64* dy inv))
-                                                   (sgstate-gm-act st-sp) (sgstate-gm-x st-sp) (sgstate-gm-y st-sp)
-                                                   (sgstate-sfx st-sp) (sgstate-hap st-sp) params)
+                                     (sgstate-update st-sp
+                                       (pf (f64-vec-set (sgstate-pf st-sp) 2 (gcore/ag-safe-div 1.0 lv-rate)))
+                                       (bl-act (u8-vec-set (sgstate-bl-act st-sp) bslot 1))
+                                       (bl-x (f64-vec-set (sgstate-bl-x st-sp) bslot px1))
+                                       (bl-y (f64-vec-set (sgstate-bl-y st-sp) bslot py1))
+                                       (bl-vx (f64-vec-set (sgstate-bl-vx st-sp) bslot (f64* dx inv)))
+                                       (bl-vy (f64-vec-set (sgstate-bl-vy st-sp) bslot (f64* dy inv)))
+                                       (params params))
                                      (gsfx/SFX_PADDLE_BOUNCE) 1.35 0.18 0.0))))
                              st-sp))
                   ;; Antenna Tesla Zap periodic arc
@@ -491,24 +468,21 @@
                                               3 (f64-vec-ref params 8)) 6 txe) 7 tye)))
                                   (mv-let (ga1 gx1 gy1) (drop-gem (sgstate-gm-act st-fire) (sgstate-gm-x st-fire) (sgstate-gm-y st-fire) txe tye)
                                     (add-sfx
-                                      (make-sgstate scz pfz (u8-vec-set (sgstate-en-act st-fire) tgt 0) (sgstate-en-hp st-fire)
-                                                    (sgstate-en-x st-fire) (sgstate-en-y st-fire)
-                                                    (sgstate-bl-act st-fire) (sgstate-bl-x st-fire) (sgstate-bl-y st-fire)
-                                                    (sgstate-bl-vx st-fire) (sgstate-bl-vy st-fire)
-                                                    ga1 gx1 gy1 (sgstate-sfx st-fire) (sgstate-hap st-fire) params)
+                                      (sgstate-update st-fire (sc scz) (pf pfz)
+                                        (en-act (u8-vec-set (sgstate-en-act st-fire) tgt 0))
+                                        (gm-act ga1) (gm-x gx1) (gm-y gy1)
+                                        (params params))
                                       (gsfx/SFX_SAUCER_ZAP) 1.5 0.35 0.0)))))
                             st-fire)))
              (step-gems (step-enemies (step-bullets st-zap dt 0) dt 0) dt 0))))))
 
+  ;; Update scheduler bookkeeping and optionally clear the frame's cue counts.
   (def- with-sched ((st SgState) (naccum i64) (ncrem i64) (nedges i64) (ncseq i64) (clr-sfx bool)) -> SgState
     (let* ((sc0 (sgstate-sc st))
            (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
                   13 naccum) 14 ncrem) 15 nedges) 16 (u32->i32 ncseq)))
            (sc2 (if clr-sfx (i32-vec-set (i32-vec-set sc1 19 0) 20 0) sc1)))
-      (make-sgstate sc2 (sgstate-pf st) (sgstate-en-act st) (sgstate-en-hp st) (sgstate-en-x st) (sgstate-en-y st)
-                    (sgstate-bl-act st) (sgstate-bl-x st) (sgstate-bl-y st) (sgstate-bl-vx st) (sgstate-bl-vy st)
-                    (sgstate-gm-act st) (sgstate-gm-x st) (sgstate-gm-y st)
-                    (sgstate-sfx st) (sgstate-hap st) (sgstate-params st))))
+      (sgstate-update st (sc sc2))))
 
   (def- step-multi ((st SgState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (rem i64) (first bool)) -> SgState
     (if (fx<= rem 0) st
@@ -643,9 +617,7 @@
            (d17 (emit-hap st d16 0 (i32-vec-ref sc 20))))
       (gdraw/agdl-finish d17)))
 
-  (def- push-zero-f64s ((sb !strbuf) (k i64)) -> str
-    (if (fx<= k 0) (strbuf-to-str sb) (push-zero-f64s (strbuf-push-f64! sb 0.0) (fx- k 1))))
-
+  ;; Pack player, swarm and cue state into the telemetry frame.
   (def sg-telemetry ((st SgState)) -> str
     (let* ((sc (sgstate-sc st)) (pf (sgstate-pf st))
            ((sb !strbuf) (strbuf-new 512))
@@ -659,7 +631,7 @@
            ((sb !strbuf) (strbuf-push-f64! sb (f64-vec-ref pf 1)))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 2))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 9)))))
-      (push-zero-f64s sb 54)))
+      (strbuf-to-str (push-f64-zeros sb 54))))
 
   ;; AGST v1 snapshot & fail-closed restore
   ;; Body: 10 u32 scalars (40 B) + 9 f64 scalars (72 B) = 112 B

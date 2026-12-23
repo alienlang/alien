@@ -227,22 +227,19 @@
             (fx+ b 3) (gcore/ag-clean-f64 vx)) (fx+ b 4) (gcore/ag-clean-f64 vy)) (fx+ b 5) 1.0)
           (spawn-extra-orb fb (fx+ i 1) x y vx vy)))))
 
+  ;; Apply requested orb and power-up spawns in input order.
   (def- apply-spawns ((st SbState) (spawns (list gcore/AgSpawn))) -> SbState
     (if (null spawns) st
       (let* ((sp (car spawns)) (k (gcore/agspawn-kind sp)) (fb (sbstate-fb st)))
         (cond
           ((fx= k 1)
            (apply-spawns
-             (make-sbstate (sbstate-sc st)
-               (spawn-extra-orb fb 0 (gcore/agspawn-x sp) (gcore/agspawn-y sp) (gcore/agspawn-vx sp) (gcore/agspawn-vy sp))
-               (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st)) (cdr spawns)))
+             (sbstate-with-fb st (spawn-extra-orb fb 0 (gcore/agspawn-x sp) (gcore/agspawn-y sp) (gcore/agspawn-vx sp) (gcore/agspawn-vy sp))) (cdr spawns)))
           ((fx= k 2)
            (apply-spawns
-             (make-sbstate (sbstate-sc st)
-               (spawn-drop fb 0 (gcore/ag-f64-clamp (gcore/agspawn-aux sp) 1.0 4.0)
+             (sbstate-with-fb st (spawn-drop fb 0 (gcore/ag-f64-clamp (gcore/agspawn-aux sp) 1.0 4.0)
                            (gcore/ag-f64-clamp (gcore/agspawn-x sp) 20.0 340.0)
-                           (gcore/ag-f64-clamp (gcore/agspawn-y sp) 60.0 500.0))
-               (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st)) (cdr spawns)))
+                           (gcore/ag-f64-clamp (gcore/agspawn-y sp) 60.0 500.0))) (cdr spawns)))
           (t (apply-spawns st (cdr spawns)))))))
 
   (def- apply-fxs ((st SbState) (fxs (list gcore/AgFx))) -> SbState
@@ -269,6 +266,7 @@
                     (fx+ b 4) (gcore/ag-clean-f64 (f64+ (f64* vy 0.96) (f64* 90.0 dt))))
                   (fx+ i 1) dt))))))))
 
+  ;; Advance falling power-ups and retire or apply them on exit or pickup.
   (def- step-drops ((st SbState) (i i64) (dt f64) (sw f64)) -> SbState
     (if (fx>= i 4) st
       (let* ((fb (sbstate-fb st)) (b (fx+ 30 (fx* i 4))) (kind (f64-vec-ref fb b)))
@@ -278,7 +276,7 @@
                  (sx (f64-vec-ref fb 0)) (half-w (f64* sw 0.5)))
             (cond
               ((f64> dy 650.0)
-               (step-drops (make-sbstate (sbstate-sc st) (f64-vec-set fb b 0.0) (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st)) (fx+ i 1) dt sw))
+               (step-drops (sbstate-with-fb st (f64-vec-set fb b 0.0)) (fx+ i 1) dt sw))
               ((and (not (f64> (f64- dx 10.0) (f64+ (f64- sx half-w) sw)))
                     (not (f64> (f64- sx half-w) (f64+ dx 10.0)))
                     (not (f64> (f64- dy 10.0) 568.0))
@@ -297,7 +295,7 @@
                       (st1 (make-sbstate sc1 fb2 params (sbstate-bricks st) (sbstate-pcols st)))
                       (st2 (add-hap (add-sfx st1 4 1.15 0.75 (gcore/ag-safe-div (f64- dx 180.0) 180.0)) 2 22 0.7)))
                  (step-drops st2 (fx+ i 1) dt sw)))
-              (t (step-drops (make-sbstate (sbstate-sc st) (f64-vec-set fb (fx+ b 2) dy) (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st)) (fx+ i 1) dt sw))))))))
+              (t (step-drops (sbstate-with-fb st (f64-vec-set fb (fx+ b 2) dy)) (fx+ i 1) dt sw))))))))
 
   (def- brick-x ((c i64)) -> f64 (f64+ 14.0 (f64* (gcore/ag-i64->f64 c) 42.0)))
   (def- brick-y ((r i64)) -> f64 (f64+ 92.0 (f64* (gcore/ag-i64->f64 r) 26.0)))
@@ -544,12 +542,13 @@
         (step-one-tick st (if (fx= i 0) in (gcore/ag-agin-continuation in)) (if (fx= i 0) ov-opt (r/None)) (fx> i 0))
         in ov-opt (fx+ i 1) steps)))
 
+  ;; Update scheduler bookkeeping and optionally clear the frame's cue counts.
   (def- with-sched ((st SbState) (accum i64) (crem i64) (pedges i64) (cseq i64) (clear-ev bool)) -> SbState
     (let* ((sc0 (clone-i32 (sbstate-sc st) (i32-vec-make 21 0) 0 21))
            (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
                   13 accum) 14 crem) 15 pedges) 16 (u32->i32 cseq))
                   19 (if clear-ev 0 (i32-vec-ref sc0 19))) 20 (if clear-ev 0 (i32-vec-ref sc0 20)))))
-      (make-sbstate sc1 (sbstate-fb st) (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st))))
+      (sbstate-with-sc st sc1)))
 
   (def- step-with-parsed ((st SbState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (dt-us i64)) -> (pair i64 SbState)
     (let* ((sc (sbstate-sc st))

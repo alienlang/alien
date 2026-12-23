@@ -1,0 +1,110 @@
+;;; Shared CLI parsing and atomic publication for the native Touch emitters.
+(module native_emit_cli
+  (import touch.native_project :as np)
+  (import native_eject_fs_core :as nefs)
+  (import sh :as sh)
+  (import str :as s)
+  (export parse-args opt parse-profile parse-u32 parent-dir trim-slash publish-project)
+
+  ;; Resolve Touch profile names and aliases, or return -1 for an invalid profile.
+  (def parse-profile ((name str)) -> i64
+    (cond
+      ((member name (list "legacy" "legacy-v1" "0")) 0)
+      ((member name (list "wave3" "wave3-v1" "1")) 1)
+      ((member name (list "ui-v1" "ui" "2")) 2)
+      (t -1)))
+
+  ;; Accumulate decimal digits, rejecting non-digits and u32 overflow.
+  (def- parse-u32-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((d (fx- (byte txt i) 48)) (nv (fx+ (fx* acc 10) d)))
+        (if (or (fx< d 0) (fx> d 9) (fx> nv 4294967295)) -1
+          (parse-u32-loop txt (fx+ i 1) n nv)))))
+
+  ;; Parse a non-empty unsigned decimal string, returning -1 on invalid input.
+  (def parse-u32 ((txt str)) -> i64
+    (if (fx= (len txt) 0) -1 (parse-u32-loop txt 0 (len txt) 0)))
+
+  ;; Parse native emitter options, rejecting unknown or duplicate arguments.
+  (def parse-args ((args (list str)) (opts (map str str)) (package-p bool)) -> (? (map str str))
+    (if (null args) opts
+      (let ((a (car args)))
+        (cond
+          ((has opts a) nil)
+          ((member a (list "--headless" "--release" "--force"))
+           (parse-args (cdr args) (put opts a "yes") package-p))
+          ((or (member a (list "--out" "--app-name" "--profile" "--policy-mask" "--mode" "--assets-dir"))
+               (and package-p (equal a "--package")))
+           (if (null (cdr args)) nil
+             (parse-args (cddr args) (put opts a (cadr args)) package-p)))
+          ((or (s/starts-with a "--") (has opts "src")) nil)
+          (t (parse-args (cdr args) (put opts "src" a) package-p))))))
+
+  ;; Read an option value or use the caller's default when it is absent.
+  (def opt ((opts (map str str)) (key str) (fallback str)) -> str
+    (if (has opts key) (get opts key) fallback))
+
+  ;; Find the parent directory, using the current directory for a bare filename.
+  (def parent-dir ((p str)) -> str
+    (let ((idx (s/last-index-of p "/")))
+      (cond
+        ((fx< idx 0) ".")
+        ((fx= idx 0) "/")
+        (t (sub p 0 idx)))))
+
+  ;; Find the exclusive end offset before trailing slashes without trimming the root.
+  (def- trim-end ((p str) (end i64)) -> i64
+    (if (and (fx> end 1) (fx= (byte p (fx- end 1)) 47)) (trim-end p (fx- end 1)) end))
+
+  ;; Drop trailing slashes from an output path while preserving the root.
+  (def trim-slash ((p str)) -> str
+    (let* ((n (len p)) (end (trim-end p n)))
+      (if (fx= end n) p (sub p 0 end))))
+
+  ;; Create a staging subdirectory and any missing parents.
+  (def- mkdir-p ((p str)) -> bool !exec
+    (= (at (sh/exec-cmd (list "mkdir" "-p" p) "") 0) 0))
+
+  ;; Write all generated files under the private stage before publication.
+  (def- write-staged-files ((stage str) (files (list np/ProjectFile))) -> bool (!exec !fs !io)
+    (if (null files) t
+      (let* ((f (car files)) (full (cat stage "/" (np/projectfile-path f))))
+        (and (mkdir-p (parent-dir full))
+             (progn (write-file full (np/projectfile-content f)) (write-staged-files stage (cdr files)))))))
+
+  ;; Remove a failed stage and return the cleanup status.
+  (def- rm-rf ((p str)) -> i64 !exec
+    (at (sh/exec-cmd (list "rm" "-rf" p) "") 0))
+
+  ;; mktemp creates the staging directory exclusively with mode 0700.
+  (def- mktemp-dir ((tmpl str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "mktemp" "-d" tmpl) "")))
+      (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+
+  ;; Copy optional assets into the staged project using the safe copier.
+  (def- copy-assets ((src str) (dst-parent str)) -> bool (!io !fs !fs-ro !exec !try)
+    (or (equal src "")
+        (and (mkdir-p dst-parent) (= (nefs/copy-assets src (cat dst-parent "/assets")) 0))))
+
+  ;; Stage files and optional assets, then atomically publish the complete project.
+  (def publish-project ((target str) (out-dir str) (files (list np/ProjectFile)) (assets-dir str)
+                        (force bool) (app-name str) (assets-parent str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((cli (cat "emit_" target)) (pdir (parent-dir out-dir))
+           (stage (if (mkdir-p pdir) (mktemp-dir (cat pdir "/.alien-" target "-stage-XXXXXX")) "")))
+      (if (equal stage "")
+        (progn (print-err (cat cli ": failed to create staging directory")) 1)
+        (let ((res (xa-try
+                     (lambda ()
+                       (cond
+                         ((not (write-staged-files stage files))
+                          (progn (rm-rf stage) (print-err (cat cli ": staging write failed")) 1))
+                         ((not (copy-assets assets-dir (cat stage assets-parent)))
+                          (progn (rm-rf stage) 1))
+                         (t (let ((rc (nefs/publish stage out-dir force)))
+                              (cond
+                                ((= rc 0) (progn (print (cat "[PASS] " cli " (" app-name "): published " out-dir)) 0))
+                                ;; Keep recovery state when publication cannot roll back.
+                                ((= rc 3) 1)
+                                (t (progn (rm-rf stage) 1))))))))))
+          (if (eq (at res 0) 'ok) (at res 1)
+            (progn (rm-rf stage) (print-err (cat cli ": staging failed: " (str (at res 1)))) 1)))))))

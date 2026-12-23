@@ -73,58 +73,29 @@
            ((s6 !strbuf) (push-f64-zeros s5 144)))
       (strbuf-to-str s6)))
 
-  ;; 10 expressive Alien tier radii (px in 360x640 virtual space)
+  ;; Clamp the tier to the shared 0..9 lookup range.
+  (def- tier-idx ((tier i64)) -> i64
+    (cond ((fx< tier 0) 0) ((fx> tier 9) 9) (t tier)))
+
+  ;; Look up the orb radius in virtual screen pixels.
   (def- tier-radius ((tier i64)) -> f64
-    (cond
-      ((fx<= tier 0) 13.0)
-      ((fx= tier 1) 17.5)
-      ((fx= tier 2) 22.5)
-      ((fx= tier 3) 28.0)
-      ((fx= tier 4) 34.5)
-      ((fx= tier 5) 42.0)
-      ((fx= tier 6) 50.0)
-      ((fx= tier 7) 58.5)
-      ((fx= tier 8) 67.5)
-      (t 77.0)))
+    (let (((table (vec f64)) #(13.0 17.5 22.5 28.0 34.5 42.0 50.0 58.5 67.5 77.0)))
+      (at table (tier-idx tier))))
 
+  ;; Look up the tier's packed RGBA fill color.
   (def- tier-color ((tier i64)) -> i64
-    (cond
-      ((fx<= tier 0) 973048063)  ;; #39FF88FF Spore
-      ((fx= tier 1) 15794175)    ;; #00F0FFFF Jelly
-      ((fx= tier 2) 2095120383)  ;; #7CE0FFFF Ice Comet
-      ((fx= tier 3) 1543458815)  ;; #5BFF4FFF Mini-Zorp
-      ((fx= tier 4) 765263871)   ;; #2D9CFFFF Blue Ramen
-      ((fx= tier 5) 3380998143)  ;; #C985FFFF Twin Moon
-      ((fx= tier 6) 4290263295)  ;; #FFB838FF Ringed Titan
-      ((fx= tier 7) 4284781311)  ;; #FF6492FF Europa Giant
-      ((fx= tier 8) 4281247487)  ;; #FF2EA6FF Alien Core
-      (t 4294108927))) ;; #FFF2A6FF Cosmic Supernova
+    (let (((table (vec i64)) #(973048063 15794175 2095120383 1543458815 765263871 3380998143 4290263295 4284781311 4281247487 4294108927)))
+      (at table (tier-idx tier))))
 
+  ;; Look up the tier's packed RGBA accent color.
   (def- tier-accent ((tier i64)) -> i64
-    (cond
-      ((fx<= tier 0) 3113582591)
-      ((fx= tier 1) 2952790015)
-      ((fx= tier 2) 3959422975)
-      ((fx= tier 3) 402653183)
-      ((fx= tier 4) 2449473535)
-      ((fx= tier 5) 4057989119)
-      ((fx= tier 6) 4294108927)
-      ((fx= tier 7) 4291321855)
-      ((fx= tier 8) 15794175)
-      (t 4294967295)))
+    (let (((table (vec i64)) #(3113582591 2952790015 3959422975 402653183 2449473535 4057989119 4294108927 4291321855 15794175 4294967295)))
+      (at table (tier-idx tier))))
 
+  ;; Look up the base points awarded for merging into this tier.
   (def- tier-score ((tier i64)) -> i64
-    (cond
-      ((fx<= tier 0) 10)
-      ((fx= tier 1) 25)
-      ((fx= tier 2) 55)
-      ((fx= tier 3) 110)
-      ((fx= tier 4) 220)
-      ((fx= tier 5) 450)
-      ((fx= tier 6) 900)
-      ((fx= tier 7) 1800)
-      ((fx= tier 8) 3600)
-      (t 7500)))
+    (let (((table (vec i64)) #(10 25 55 110 220 450 900 1800 3600 7500)))
+      (at table (tier-idx tier))))
 
   ;; Flat packed NdState:
   ;;   sc[22] i32-vec:
@@ -557,12 +528,13 @@
              (add-hap (add-sfx st-f (gsfx/SFX_GAME_OVER) 0.85 0.65 0.0) 0 40 0.85)
              st-f))))))
 
+  ;; Update scheduler bookkeeping and optionally clear the frame's cue counts.
   (def- with-sched ((st NdState) (naccum i64) (ncrem i64) (nedges i64) (ncseq i64) (clr-sfx bool)) -> NdState
     (let* ((sc0 (ndstate-sc st))
            (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
                   13 naccum) 14 ncrem) 15 nedges) 16 (u32->i32 ncseq)))
            (sc2 (if clr-sfx (i32-vec-set (i32-vec-set sc1 19 0) 20 0) sc1)))
-      (make-ndstate sc2 (ndstate-fb st) (ndstate-oi st) (ndstate-pcols st) (ndstate-params st))))
+      (ndstate-with-sc st sc2)))
 
   (def- step-multi-loop ((st NdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (rem i64) (first bool)) -> NdState
     (if (fx<= rem 0) st
@@ -722,9 +694,7 @@
            (d23 (emit-hap st d22 0 (i32-vec-ref sc 20))))
       (gdraw/agdl-finish d23)))
 
-  (def- push-zero-f64s ((sb !strbuf) (k i64)) -> str
-    (if (fx<= k 0) (strbuf-to-str sb) (push-zero-f64s (strbuf-push-f64! sb 0.0) (fx- k 1))))
-
+  ;; Pack score, orb and cue state into the telemetry frame.
   (def nd-telemetry ((st NdState)) -> str
     (let* ((sc (ndstate-sc st)) (fb (ndstate-fb st))
            ((sb !strbuf) (strbuf-new 512))
@@ -740,7 +710,7 @@
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 9))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 7))))
            ((sb !strbuf) (strbuf-push-f64! sb (f64-vec-ref fb 3))))
-      (push-zero-f64s sb 52)))
+      (strbuf-to-str (push-f64-zeros sb 52))))
 
   ;; AGST v1 snapshot & fail-closed restore
   ;; Body: 10 u32 scalars (40 B) + 5 f64 scalars (40 B) + 48 orbs * (3 u32 + 4 f64 = 44 B) = 2192 B.

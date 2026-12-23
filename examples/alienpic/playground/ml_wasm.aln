@@ -11,6 +11,8 @@
 (import result :as res)
 (import crypto :as crypto)
 (import json :as json)
+(import binfmt_wire :as wire)
+(import str :as s)
 (import ml.math_pure :as mp)
 (import ml.bin_codec :as bc)
 (import alnm_codec :as alnm)
@@ -620,48 +622,8 @@
                (g (f64* (bce-grad-one x y) inv-n)))
           (bce-loss-grad-loop logits targets (fx+ i 1) n inv-n (f64+ lsum li) (f32-vec-set dg i g)))))))
 
-;; Byte-wise lexicographical string comparison (a < b).
-(def- str-lt-lp ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-  (cond
-    ((fx>= i na) (fx< na nb))
-    ((fx>= i nb) nil)
-    ((fx= (byte a i) (byte b i)) (str-lt-lp a b (fx+ i 1) na nb))
-    (t (fx< (byte a i) (byte b i)))))
-
-;; Tail-recursive reverse-append of ys onto acc (O(1) Wasm32 stack).
-(def- rev-append-strs ((ys (list str)) (acc (list str))) -> (list str)
-  (if (null ys) acc (rev-append-strs (cdr ys) (cons (car ys) acc))))
-
-;; Tail-recursive merge of two ascending string lists into ascending order (O(1) Wasm32 stack).
-(def- merge-str-lists ((a (list str)) (b (list str)) (rev (list str))) -> (list str)
-  (cond
-    ((null a) (rev-append-strs rev b))
-    ((null b) (rev-append-strs rev a))
-    ((str-lt-lp (car b) (car a) 0 (len (car b)) (len (car a)))
-     (merge-str-lists a (cdr b) (cons (car b) rev)))
-    (t (merge-str-lists (cdr a) b (cons (car a) rev)))))
-
-;; One pairwise bottom-up merge pass over a list of sorted string runs (O(1) Wasm32 stack).
-(def- merge-str-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
-  (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (car runs) acc))
-    (t (merge-str-pass (cdr (cdr runs)) (cons (merge-str-lists (car runs) (car (cdr runs)) nil) acc)))))
-
-;; Repeatedly merge runs until a single sorted list remains (O(N log N) time, O(1) Wasm32 stack).
-(def- merge-str-runs ((runs (list (list str)))) -> (list str)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (merge-str-runs (merge-str-pass runs nil)))))
-
-;; Wrap each string in xs into a singleton run for bottom-up merge sort.
-(def- wrap-str-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
-  (if (null xs) acc (wrap-str-runs (cdr xs) (cons (list (car xs)) acc))))
-
-;; Sort a list of strings in ascending lexicographical order in O(N log N) time and O(1) Wasm32 stack.
-(def- sort-str-list ((xs (list str)) (_acc (list str))) -> (list str)
-  (merge-str-runs (wrap-str-runs xs nil)))
+;; Canonical bytewise order for checkpoint and prior keys.
+(def- sort-str-list ((xs (list str))) -> (list str) (s/sort-strings xs))
 
 ;; Sum total parameter count across ordered keys ks.
 (def- sum-param-numel ((ks (list str)) (ps (map str alnm/AlnmTensor)) (acc i64)) -> i64
@@ -966,28 +928,10 @@
 ;; 4. Exact Tie-Aware ROC-AUC, Evaluation Metrics & Train/Serve Feature Parity
 ;; ---------------------------------------------------------------------------
 
-;; Merge two ascending lists of (score . label) pairs.
-(def- merge-sl ((a (list (pair f64 f64))) (b (list (pair f64 f64))) (acc (list (pair f64 f64))))
-  -> (list (pair f64 f64))
-  (cond
-    ((null a) (append (reverse acc) b))
-    ((null b) (append (reverse acc) a))
-    ((not (f64> (car (car a)) (car (car b))))
-     (merge-sl (cdr a) b (cons (car a) acc)))
-    (t (merge-sl a (cdr b) (cons (car b) acc)))))
-
-;; Split list into two halves for bottom-up/top-down O(N log N) merge sort.
-(def- split-sl ((xs (list (pair f64 f64))) (l (list (pair f64 f64))) (r (list (pair f64 f64))))
-  -> (pair (list (pair f64 f64)) (list (pair f64 f64)))
-  (cond
-    ((null xs) (cons l r))
-    ((null (cdr xs)) (cons (cons (car xs) l) r))
-    (t (split-sl (cdr (cdr xs)) (cons (car xs) l) (cons (car (cdr xs)) r)))))
-
+;; Sort scores before grouping ties for the Mann-Whitney statistic.
 (def- sort-sl ((xs (list (pair f64 f64)))) -> (list (pair f64 f64))
-  (if (or (null xs) (null (cdr xs))) xs
-    (let ((sp (split-sl xs nil nil)))
-      (merge-sl (sort-sl (car sp)) (sort-sl (cdr sp)) nil))))
+  (wire/sort-list xs (lambda ((a (pair f64 f64)) (b (pair f64 f64)))
+    (not (f64> (car a) (car b))))))
 
 ;; Consume all consecutive elements tied with score s, returning (rest cnt pos-cnt).
 (def- tie-group ((xs (list (pair f64 f64))) (s f64) (cnt i64) (pos i64)) -> (vec any)
@@ -1310,7 +1254,7 @@
     (if (or (not (car pr)) (not (mapp (cdr pr))))
       (res/Err "ml_init_pack: world_priors_json must be a valid JSON object")
       (let ((mp (cdr pr)))
-        (sanitize-priors-loop (sort-str-list (map-keys mp) nil) mp t (strbuf-push-byte! (strbuf-new 128) 123))))))
+        (sanitize-priors-loop (sort-str-list (map-keys mp)) mp t (strbuf-push-byte! (strbuf-new 128) 123))))))
 
 ;; Initialize a fresh ALNM1 kind=1 pack from model.aln source + validated world_priors JSON.
 (def ml-init-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -1382,7 +1326,7 @@
                   ((res/Ok pk)
                    (let* ((meta (alnm/alnmpack-meta pk))
                           (ts (alnm/alnmpack-tensors pk))
-                          (sorted-ks (sort-str-list (map-keys ts) nil))
+                          (sorted-ks (sort-str-list (map-keys ts)))
                           (total-params (sum-param-numel sorted-ks ts 0)))
                      (match (decode-alno1 opt-b64 total-params)
                        ((res/Err msg) (write-out (err-json msg) out-buf out-cap))

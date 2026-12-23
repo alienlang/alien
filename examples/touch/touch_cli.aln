@@ -10,6 +10,7 @@
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
+(import base64 :as b64)
 
 (type TouchOpts (map str str))
 (struct TouchWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))
@@ -1500,42 +1501,6 @@
                  (progn (print (cat "[PASS] initialized AlienTouch app '" app-name "' in " dir)) 0)
                  (fail (cat "init: failed to write starter files safely in " dir)))))))))))
 
-;; Encode one 4-bit nibble into lowercase ASCII hex digit.
-(def- hex-digit ((n i64)) -> i64 (if (< n 10) (+ 48 n) (+ 87 n)))
-
-;; Encode raw bytes into lowercase hex string (for deterministic SHA-256 SRI digests).
-(def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (>= i n)
-    (strbuf-to-str sb)
-    (let ((b (at s i)))
-      (bytes-to-hex-loop s (+ i 1) n
-        (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
-
-;; Map a 6-bit index [0..63] to its RFC 4648 base64 ASCII codepoint.
-(def- b64-char ((idx i64)) -> i64
-  (cond
-    ((< idx 26) (+ 65 idx))
-    ((< idx 52) (+ 97 (- idx 26)))
-    ((< idx 62) (+ 48 (- idx 52)))
-    ((= idx 62) 43)
-    (t 47)))
-
-;; Encode raw bytes into standard RFC 4648 base64 (for HTML Subresource Integrity sha256-... tokens).
-(def- bytes-to-b64-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (>= i n)
-    (strbuf-to-str sb)
-    (let* ((b0 (at s i))
-           (has1 (< (+ i 1) n))
-           (has2 (< (+ i 2) n))
-           (b1 (if has1 (at s (+ i 1)) 0))
-           (b2 (if has2 (at s (+ i 2)) 0))
-           (c0 (b64-char (fxshr b0 2)))
-           (c1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
-           (c2 (if has1 (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) 61))
-           (c3 (if has2 (b64-char (fxand b2 63)) 61)))
-      (bytes-to-b64-loop s (+ i 3) n
-        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb c0) c1) c2) c3)))))
-
 ;; Copy a list of repository files into dest-dir atomically preserving basenames; fails closed on symlinks or errors.
 (def- copy-files-to ((files (list str)) (dest-dir str)) -> bool (!io !fs !fs-ro !try)
   (if (null files) t
@@ -1547,6 +1512,43 @@
         (copy-files-to (cdr files) dest-dir)
         (progn (print-err (cat "pack: failed to copy " src " -> " dst)) nil)))))
 
+;; Core runtime sources staged by both native packaging targets.
+(def- pack-core-sources () -> (list str)
+  (append (core) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")))
+
+;; Common runtime headers staged for both native packaging targets.
+(def- pack-core-headers () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
+        "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
+        "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
+        "ext/touch/core/am_mem.h" "ext/touch/core/am_native_service_val.h"
+        "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
+        "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
+        "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h"))
+
+;; Reject every unsafe output before compiling any of the requested leaves.
+(def- leaf-outputs-safe? ((out-dir str) (suffix str) (specs (list (tuple str str bool)))) -> bool !fs-ro
+  (if (null specs) t
+    (let ((out (cat out-dir "/" (at (car specs) 1) suffix)))
+      (and (not (or (sh/symlink-p out) (sh/dir-p out))) (leaf-outputs-safe? out-dir suffix (cdr specs))))))
+
+;; Emit the requested hidden Typed Alien-S files in their original link order.
+(def- pack-leaves ((alien str) (out-dir str) (suffix str) (platform (list str))
+                   (specs (list (tuple str str bool)))) -> bool (!io !exec)
+  (if (null specs) t
+    (let* ((spec (car specs)) (out (cat out-dir "/" (at spec 1) suffix))
+           (opts (if (at spec 2) (list "--allow-fp-simd") nil)))
+      (and (run (append (list alien "--alien-s" "--hidden") opts platform
+                  (list "-O2" "--verify-ir" "--file" (at spec 0) "--out-obj" out)))
+           (pack-leaves alien out-dir suffix platform (cdr specs))))))
+
+;; Shared runtime leaves, prefixed by the native host leaves at each call site.
+(def- pack-common-leaves () -> (list (tuple str str bool))
+  (list (vec "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s" nil)
+        (vec "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s" nil)
+        (vec "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s" nil)))
+
 ;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
 (def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ios-dir (cat out-root "/ios"))
@@ -1555,16 +1557,7 @@
          (sw-dir (cat ios-dir "/Sources/AlienTouchSwiftUI"))
          (art-dir (cat ios-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
-         (core-files (append (core)
-                       (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
-                             "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                             "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
-                             "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
-                             "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
-                             "ext/touch/core/am_mem.h" "ext/touch/core/am_native_service_val.h"
-                             "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
-                             "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
-                             "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h")))
+         (core-files (append (pack-core-sources) (pack-core-headers)))
          (ios-files (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m"
                           "ext/touch/ios/am_ios_index.h" "ext/touch/ios/am_ios_leaf_s.h"
                           "ext/touch/ios/am_ios_reconciler.h"
@@ -1616,31 +1609,13 @@
                              "in Other Linker Flags.\n"
                              "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n"))
                  (rt-dir (cat art-dir "/alien_touch_runtime"))
-                 (leaf-o (cat rt-dir "/am_ios_leaf_s_ios_arm64.o"))
-                 (core-o (cat rt-dir "/am_core_leaf_s_ios_arm64.o"))
-                 (aot-o (cat rt-dir "/am_core_aot_leaf_s_ios_arm64.o"))
-                 (uk-o (cat rt-dir "/am_uikit_leaf_s_ios_arm64.o"))
-                 (an-o (cat rt-dir "/am_anim_leaf_s_ios_arm64.o"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-                 (leaf-safe (not (or (sh/symlink-p rt-dir) (sh/symlink-p leaf-o) (sh/dir-p leaf-o)
-                                     (sh/symlink-p uk-o) (sh/dir-p uk-o)
-                                     (sh/symlink-p core-o) (sh/dir-p core-o)
-                                     (sh/symlink-p aot-o) (sh/dir-p aot-o)
-                                     (sh/symlink-p an-o) (sh/dir-p an-o))))
-                 (ok-leaf (and leaf-safe
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "15.0"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
-                               (run (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target"
-                                          "aarch64-apple-ios" "--minos" "15.0" "-O2" "--verify-ir"
-                                          "--file" "ext/touch/ios/am_uikit_leaf_s.aln" "--out-obj" uk-o))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "15.0"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "15.0"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln"
-                                          "--out-obj" aot-o))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "15.0"
-                                          "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln"
-                                          "--out-obj" an-o))))
+                 (specs (cons (vec "lib/touch/am_ios_leaf_s.aln" "am_ios_leaf_s" nil)
+                          (cons (vec "ext/touch/ios/am_uikit_leaf_s.aln" "am_uikit_leaf_s" t)
+                                (pack-common-leaves))))
+                 (suffix "_ios_arm64.o")
+                 (ok-leaf (and (not (sh/symlink-p rt-dir)) (leaf-outputs-safe? rt-dir suffix specs)
+                               (pack-leaves alien rt-dir suffix (list "--target" "aarch64-apple-ios" "--minos" "15.0") specs)))
                  (final-o (cat art-dir "/" slug "_ios_arm64.o")))
              (cond
                ((not ok-leaf) (fail "pack ios: failed to compile am_ios_leaf_s.aln"))
@@ -1672,18 +1647,9 @@
          (comp-dir (cat java-dir "/compose"))
          (art-dir (cat and-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
-         (c-files (append (core)
-                    (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
-                          "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                          "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"
+         (c-files (append (pack-core-sources)
+                    (list "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"
                           "ext/touch/android/am_jni_leaf_s.h")))
-         (h-files (list "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
-                        "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
-                        "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
-                        "ext/touch/core/am_mem.h" "ext/touch/core/am_native_service_val.h"
-                        "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
-                        "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
-                        "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h"))
          (j-files (list "ext/touch/android/src/main/java/com/alien/touch/AlienAccessibility.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AlienDeepLinkQueue.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AlienGestureClassifier.java"
@@ -1707,7 +1673,7 @@
       (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" (arm64/AM-ARM64-PROFILE-WAVE3-V1) t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
-          ((not (and (copy-files-to c-files cpp-dir) (copy-files-to h-files cpp-dir)
+          ((not (and (copy-files-to c-files cpp-dir) (copy-files-to (pack-core-headers) cpp-dir)
                      (copy-files-to j-files java-dir)
                      (safe-copy-file "ext/touch/android/compose/AlienComposeBridge.kt" (cat comp-dir "/AlienComposeBridge.kt"))))
            (fail "pack android: failed to stage AAR sources"))
@@ -1729,23 +1695,15 @@
                  (host-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
                  (host-c (cat dir "/am_android_leaf_jni.c"))
                  (leaf-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o"))
-                 (core-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_core_leaf_s_android_arm64.o"))
-                 (aot-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_core_aot_leaf_s_android_arm64.o"))
-                 (an-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_anim_leaf_s_android_arm64.o"))
+                 (rt-dir (cat and-dir "/src/main/jni/alien_touch_runtime"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                  (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
-                 (ok-leaf (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
+                 (platform (list "--target" "aarch64-linux-android" "--android-api" "29"))
+                 (ok-leaf (and (run (append (list alien "--alien-s" "--hidden") platform
+                                      (list "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
                                (android-host-leaf alien alien-run host-o host-c)
                                (safe-copy-file host-c (cat cpp-dir "/am_android_leaf_jni.c"))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                                          "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln"
-                                          "--out-obj" aot-o))
-                               (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                                          "--android-api" "29" "-O2" "--verify-ir"
-                                          "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o))))
+                               (pack-leaves alien rt-dir "_android_arm64.o" platform (pack-common-leaves))))
                  (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
                           "add_library(alientouch SHARED " c-srcs ")\n"
                           "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY)\n"
@@ -1774,14 +1732,14 @@
 ;; Compute the HTML Subresource Integrity token `sha256-<base64>` for raw bytes.
 (def- sri-token ((bytes str)) -> str
   (let ((dig (sha256 bytes)))
-    (cat "sha256-" (bytes-to-b64-loop dig 0 (len dig) (strbuf-new 48)))))
+    (cat "sha256-" (b64/base64-encode dig))))
 
 ;; Format one JSON SRI manifest entry for file-name using FIPS 180-4 SHA-256 hex & RFC 4648 base64.
 (def- sri-entry ((web-dir str) (fname str)) -> str !fs-ro
   (let* ((bytes (read-file (cat web-dir "/" fname)))
          (dig (sha256 bytes))
-         (hex (bytes-to-hex-loop dig 0 (len dig) (strbuf-new 64)))
-         (b64 (bytes-to-b64-loop dig 0 (len dig) (strbuf-new 48))))
+         (hex (s/bytes-to-hex dig))
+         (b64 (b64/base64-encode dig)))
     (cat "    \"" fname "\": {\"bytes\": " (str (len bytes))
          ", \"sha256_hex\": \"" hex "\", \"integrity\": \"sha256-" b64 "\"}")))
 
@@ -1859,10 +1817,9 @@
                                 "<style>html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:-apple-system,system-ui,sans-serif}</style>\n"
                                 "<script type=\"module\" src=\"./boot.mjs\" integrity=\"" boot-sri "\" crossorigin=\"anonymous\"></script>\n"
                                 "</head>\n<body><div id=\"app\"></div><noscript>" app-name " requires JavaScript and WebAssembly.</noscript></body>\n</html>\n"))
-                     (gen-hex (bytes-to-hex-loop
-                                (sha256 (cat core-sri "|" app-sri "|" js-sri "|" boot-sri "|"
-                                             (sri-token mf) "|" (sri-token html)))
-                                0 6 (strbuf-new 16)))
+                     (gen-hex (s/bytes-to-hex
+                                (sub (sha256 (cat core-sri "|" app-sri "|" js-sri "|" boot-sri "|"
+                                                  (sri-token mf) "|" (sri-token html))) 0 6)))
                      (sw-js (packed-web-sw-js gen-hex)))
                 (if (not (and (safe-write-file (cat web-dir "/alien_touch_web.mjs") js-bundle)
                               (safe-write-file (cat web-dir "/boot.mjs") boot-js)
