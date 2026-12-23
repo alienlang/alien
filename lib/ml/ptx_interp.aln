@@ -653,6 +653,8 @@
        (cons 'ok (num/u32-mask (eval-op ctx tid regs src 's32))))
       ((equal op "cvt.u32.u16") (cons 'ok (fxand (eval-op ctx tid regs src 'u16) 65535)))
       ((equal op "cvt.u16.u32") (cons 'ok (fxand (eval-op ctx tid regs src 'u32) 65535)))
+      ((or (equal op "cvt.u16.u64") (equal op "cvt.u16.s64"))
+       (cons 'ok (fxand (num/u64-lo (eval-op ctx tid regs src 'u64)) 65535)))
       ((or (equal op "cvt.s32.u32") (equal op "cvt.s32.s32"))
        (cons 'ok (num/u32-to-i32 (eval-op ctx tid regs src 'u32))))
       ((or (equal op "cvt.u64.s64") (equal op "cvt.s64.u64") (equal op "cvt.u64.u64") (equal op "cvt.s64.s64"))
