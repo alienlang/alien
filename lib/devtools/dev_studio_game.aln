@@ -1,19 +1,19 @@
-;;; lib/dev_studio_game.aln -- Pure-Alien AlienGame 2D hot-reload simulation engine.
+;;; lib/devtools/dev_studio_game.aln -- Pure-Alien AlienGame 2D hot-reload simulation engine.
 ;;; Integrates lib/game/{agdl_frame,agin_frame,agst_frame,draw,core,studio_replay_guard}
 ;;; with sub-stepped 60Hz 2D platformer/arcade physics, moving-platform carry, coyote time,
 ;;; jump buffering, stable coin IDs, exact 60Hz timebase, checked AGDL v1 draw-list emission,
 ;;; 8 named telemetry slots, 30-snapshot ring, and sub-ms state-preserving hot reload.
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
-(module dev_studio_game
+(module devtools.dev_studio_game
   (import result :as res)
   (import touch.fe_sexpr :as sx)
   (import game.core :as gcore)
   (import game.draw :as gdraw)
   (import game.studio_replay_guard :as srg)
   (import touch.devtools :as dt)
-  (import dev_studio_lint :as lint)
-  (import dev_studio_render :as ru)
+  (import devtools.dev_studio_lint :as lint)
+  (import devtools.dev_studio_render :as ru)
   (export GamePlat GameHazard GameCoin GameHudBox GameSpec
           GameSnap GameRt gamert-p gamert-vw gamert-vh gamert-tick gamert-clock-ms gamert-score
           gamert-goal-reached gamert-seq gamert-diffs gamert-step-us gamert-agdl-bytes

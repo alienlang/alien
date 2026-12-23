@@ -3,7 +3,7 @@
 ;;; source-over compositing, clipped O(log r) circles, Cohen-Sutherland clipped Bresenham lines,
 ;;; disjoint thickness-clamped strokes, distinct 5x7 bitmap font, and empty-clip-safe painting.
 
-(module dev_studio_render
+(module devtools.dev_studio_render
   (export
     rgba-new rgba-fill! rgba-put-px! rgba-fill-rect! rgba-fill-rect-clipped!
     rgba-fill-circle! rgba-fill-circle-clipped! rgba-stroke-rect!
@@ -15,7 +15,7 @@
   (import png :as png)
   (import image_codec :as gc)
   (import gif_encode :as gif)
-  (import dev_studio_lint :as lint)
+  (import devtools.dev_studio_lint :as lint)
 
   ;; Extract red channel [0..255] from packed 0xRRGGBBAA.
   (def- ch-r ((c i64)) -> i64 (fxand (fxshr c 24) 255))

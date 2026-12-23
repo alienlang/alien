@@ -1,6 +1,6 @@
-;;; lib/prop.aln -- Pure QuickCheck-style property testing with integrated rose-tree shrinking
+;;; lib/devtools/prop.aln -- Pure QuickCheck-style property testing with integrated rose-tree shrinking
 ;;; Usage:
-;;;   (import prop :as p)
+;;;   (import devtools.prop :as p)
 ;;;   (p/prop-check (p/prop-for-all "rev-rev" (p/gen-list (p/gen-i64)) pred) (p/prop-config 42 200))
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
 ;;;
@@ -8,10 +8,10 @@
 ;;; root is the generated value and whose children are a lazy stream of shrink candidates (simplest first), so every
 ;;; combinator shrinks with no extra code and a candidate is built only when the shrinker reaches it. prop-check runs
 ;;; reproducible trials from one seed and greedily walks a failing tree to a locally minimal counterexample within a
-;;; bounded attempt budget, so it always terminates. JSON reports live in prop_json, the xa-try error-trapping
-;;; driver in prop_try, and the CLI in tools/scripts/alien-prop.aln.
+;;; bounded attempt budget, so it always terminates. JSON reports live in devtools.prop_json, the xa-try
+;;; error-trapping driver in devtools.prop_try, and the CLI in tools/scripts/alien-prop.aln.
 
-(module prop
+(module devtools.prop
   (export PropRng make-proprng proprng-hi proprng-lo
           rng-from-seed rng-next rng-mix rng-u64 rng-u64-hex rng-bits60 rng-below rng-range rng-unit-f64 rng-fold
           LSeq LNil LCons lseq-rest lseq-from-list lseq-to-list lseq-map lseq-append lseq-filter
@@ -732,8 +732,8 @@
           (ws (apply vec (weights-of choices nil)))
           (gs (apply vec (gens-of choices nil))))
       (cond
-        ((fx< total 0) (error "prop/gen-frequency: the positive weights must sum to less than 2^60"))
-        ((fx= total 0) (error "prop/gen-frequency: needs a positive total weight"))
+        ((fx< total 0) (error "devtools.prop/gen-frequency: the positive weights must sum to less than 2^60"))
+        ((fx= total 0) (error "devtools.prop/gen-frequency: needs a positive total weight"))
         (t
          (lambda ((r PropRng) (size i64)) -> (Rose a)
            (rose-bind (index-rose (weight-pick choices (rng-below r total) 0) ws)
@@ -1150,13 +1150,13 @@
           ((Discard) (quiet-report pc cfg 'gave-up 0 1))
           ((Fail msg) (fail-report pc cfg ev i size 0 0 cand msg))))))
 
-  ;; Checks a property with a custom evaluation hook (prop_try passes one that traps raised errors).
+  ;; Checks a property with a custom evaluation hook (devtools.prop_try passes one that traps raised errors).
   (def (prop-check-with !e) ((pc PropCase) (cfg PropConfig) (ev (fn (PropCand) Verdict !e))) -> PropReport !e
     (if (fx>= (propconfig-only-trial cfg) 0)
       (one-trial pc cfg ev (propconfig-only-trial cfg))
       (trial-loop pc cfg ev 0 0 0)))
 
-  ;; Checks a property, shrinking the first failure; a check that raises aborts the run (see prop_try).
+  ;; Checks a property, shrinking the first failure; a check that raises aborts the run (see devtools.prop_try).
   (def prop-check ((pc PropCase) (cfg PropConfig)) -> PropReport
     (prop-check-with pc cfg (lambda ((c PropCand)) -> Verdict (funcall (propcand-test c)))))
 
