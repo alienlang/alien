@@ -213708,7 +213708,7 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
 ;; (4-7 B each) whenever `rax` is killed next or `r11` is proven dead via exact O(B+E) CFG liveness.
 (def xa-be-x64-pack-nil-runs (ir) (car (xa-be-x64-pack-nil-runs-st ir nil)))
 
-;; 2-arg wrapper running dead CSP scrub elimination (`--compiler-host`/`-Os`/`rt_*`), nil-run packing, and diet.
+;; 2-arg wrapper running dead CSP scrub elimination (`-Os`/per-fn `"opt-size"`/`rt_*`), nil-run packing, and diet.
 (def xa-be-x64-pack-nil-runs-ex (ir mode) (xa-be-x64-pack-nil-runs-ex-impl ir mode))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
@@ -271165,13 +271165,12 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
         (cons (if (null r) ir r) st1)))))
 
 ;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `-Os`, per-fn `"opt-size"`, cold `-O2` `rt_*`, and `-O1` `rt_*`;
-;; `'host` for `--compiler-host` (high-ROI subset); `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`;
-;; or `'o1` for ordinary `-O0`/`-O1`.
+;; `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`; or `'o1` for ordinary `-O0`/`-O1`.
+;; `--compiler-host` takes no diet mode of its own: compiler self-compile speed outranks compiler `.text`.
 (def xa-be-x64-pack-nil-mode (cmod1 sz-p rt-p air-l-fn mv-ret-p data-map)
   (let ((o2-m (xa-cmod-o2-p cmod1)))
     (cond
       ((or sz-p (eq o2-m 'size)) (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
-      ((xa-cmod-compiler-host-p cmod1) 'host)
       (o2-m
        (if rt-p
          (if (xa-be-x64-hot-rt-p (xa-air-fn-name air-l-fn))
@@ -271181,16 +271180,14 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
       (rt-p (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
       (t 'o1))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-Os`/`--compiler-host`/`rt_*`),
-;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing; `'host` runs high-ROI compiler-host diet).
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-Os`/per-fn `"opt-size"`/`rt_*`),
+;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing).
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
   (if (eq mode 'o1)
     (car (xa-be-x64-pack-nil-runs-st ir nil))
-    (let* ((host-p (eq mode 'host))
-           (rto2-p (eq mode 'rt-o2))
+    (let* ((rto2-p (eq mode 'rt-o2))
            (deep-p
              (cond
-               (host-p 'host)
                (rto2-p nil)
                ((pairp mode) (car mode))
                (t (not (null mode)))))
@@ -276876,18 +276873,16 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
               (xa-be-x64-mt-sbad-walk-m iv (fx+ i 1) n (car nx) (cdr nx) (fx= op 2) sb1))))))))
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
-;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `--compiler-host` (`deep-p = 'host`)
-;; runs `hoist-imm-stores-st` + `merge-tails` + `dedup-cold-stubs`; `-O2`/hot `-O2` `rt_*` (`deep-p = nil`) keep fast reload/dedup.
+;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `-O2`/hot `-O2` `rt_*`
+;; (`deep-p = nil`) keep fast reload/dedup.
 ;; Skips `.Lmt_` label synthesis in `rt_*` routines (`[0-9A-Za-z_]+` template label grammar).
 (def xa-be-x64-diet-post (ir deep-p sr-p r11s)
-  (let* ((ir3 (cond
-                ((eq deep-p 'host) (car (xa-be-x64-hoist-imm-stores-st ir r11s)))
-                (deep-p
-                 (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
-                        (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
-                        (ir2 (xa-be-x64-cse-imm-regs ir2a)))
-                   (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1)))))
-                (t (xa-be-x64-fwd-stack-reload ir))))
+  (let* ((ir3 (if deep-p
+                (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
+                       (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
+                       (ir2 (xa-be-x64-cse-imm-regs ir2a)))
+                  (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1))))
+                (xa-be-x64-fwd-stack-reload ir)))
          (need-dt (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40)
                        (or deep-p (xa-be-x64-csb-has2-p ir3 nil nil 0))))
          (safe-dt (and need-dt (not (xa-be-x64-dtl-unsafe-ir-p ir3))))
@@ -316306,7 +316301,8 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
                   (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx anc-m il1 dm1 rm1 nk1))
                 (xa-be-a64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-e pfx (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
         (xa-be-a64-mt-scan iv (fx+ i 1) n (if (eq (car ins) 'lbl) (fx+ i 1) min-k) allow-e pfx anc-m ins-lbl drop-m repl-m nk)))))
-;; Public O(N) `-O2`/`-Os`/`--compiler-host` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in local `b` or epilogue.
+;; Public O(N) `-O2`/`-Os`/per-fn `"opt-size"` AArch64 pass: share unlabeled identical `3..24`-inst suffixes ending in
+;; local `b` or epilogue.
 ;; Skips `rt_*` runtime routines (preserving Mach-O PAL/ACR symbol chunks and `bl _fcntl` + `sxtw` boundaries).
 (def xa-be-a64-merge-tails (ir fn-lbl)
   (if (or (not (xa-be-a64-dtl-len-ge-p ir 40)) (xa-be-a64-peep-has-catch-top-p ir)
@@ -316318,7 +316314,8 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
            (r (xa-be-a64-mt-scan iv 0 n 0 allow-e pfx (map) (map) (map) (map) 0)))
       (if (fx= (map-len (nth 2 r)) 0) ir
         (xa-be-a64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
-;; Public AArch64 MIR pass: `-O2`/`-Os`/`--compiler-host` O(1)-anchor tail merging + non-fallthrough cold-stub dedup.
+;; Public AArch64 MIR pass (`-O2`/`-Os`/per-fn `"opt-size"`/`"loop-opt"`): O(1)-anchor tail merging + non-fallthrough
+;; cold-stub dedup.
 (def xa-be-a64-dedup-tail-blks-ex (ir fn-lbl ft-p)
   (let ((ir1
           (cond
@@ -319288,12 +319285,12 @@ IJ A29 ^ !IJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #rG fDAAAE0uiIiIiYWSP4
              (bmap (xa-be-a64-fq-apply bids blocks preds-m vqm (xa-air-fn-valtbl fn) (map) (map) (map) 0)))
         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
 
-;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`),
-;; `--compiler-host`, or per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones).
+;; Return non-nil when `xa-be-a64-post-diet` should run: `-O2`/`-Os` (including lifted lambdas via `cmod1`) or
+;; per-function `"loop-opt"`/`"opt-size"` (freestanding/C-ABI clones). `--compiler-host` adds no diet of its own
+;; (compiler self-compile speed outranks compiler `.text`, matching `xa-be-x64-pack-nil-mode`).
 (def xa-be-a64-post-diet-p (cmod1 air-l-fn)
   (let ((at (xa-air-fn-attrs air-l-fn)))
     (or (xa-cmod-o2-p cmod1)
-        (xa-cmod-compiler-host-p cmod1)
         (xa-air-v-has-attr-p at "loop-opt")
         (xa-air-v-has-attr-p at "opt-size"))))
 
