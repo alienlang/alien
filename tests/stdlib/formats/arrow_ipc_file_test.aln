@@ -1,16 +1,16 @@
-;;; arrow_ipc_file_test: end-to-end tests for lib/arrow_ipc_file.aln covering zero-copy fd-mmap-ro,
+;;; arrow_ipc_file_test: end-to-end tests for lib/data/arrow_ipc_file.aln covering zero-copy fd-mmap-ro,
 ;;; OSFile fd-pread wave streaming, ReadLimits charging, null_count == 0 validity skipping, Wave 2+ absolute
 ;;; block alignment, sparse multi-batch reads (no 64 MiB over-read amplification), valid > 64 MiB fixed-width
 ;;; columns, post-close safety (including TNull / 0-row tables), NUL-in-path, writer-less FIFO non-blocking
 ;;; rejection, hostile/malformed files, and a 300-iteration (>256 slots) leak-free mmap loop.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,fs,exec,try --lib-dir lib --file tests/stdlib/formats/arrow_ipc_file_test.aln --run main
-(import arrow_ipc :as a)
-(import arrow_ipc_file :as af)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_write :as w)
-(import arrow_ipc_lz4 :as z4)
-(import arrow_ipc_dump :as d)
-(import flatbuffers :as fb)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_file :as af)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_write :as w)
+(import data.arrow_ipc_lz4 :as z4)
+(import data.arrow_ipc_dump :as d)
+(import data.flatbuffers :as fb)
 (import result :as r)
 
 ;; Unwraps an Ok Result or raises.

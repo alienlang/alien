@@ -2,12 +2,12 @@
 ;;; 200k-row file written by parquet_write must decode within a generous time budget (best of five runs, more
 ;;; than 3x headroom over the measured time on the reference host), and encoder outputs past the 64 MiB string
 ;;; limit must be refused with an Err. Run natively, not under emulation.
-(import parquet :as pq)
-(import parquet_write :as pw)
-(import parquet_bits :as b)
+(import data.parquet :as pq)
+(import data.parquet_write :as pw)
+(import data.parquet_bits :as b)
 (import snappy :as s)
-(import thrift_compact :as c)
-(import columnar_wire :as w)
+(import data.thrift_compact :as c)
+(import data.columnar_wire :as w)
 (import result :as r)
 
 ;; Repeats a byte string n times.

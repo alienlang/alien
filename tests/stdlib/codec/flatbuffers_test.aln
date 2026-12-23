@@ -2,7 +2,7 @@
 ;;; scalar width, strings (empty and with NUL bytes), scalar, struct, table and string vectors, unions and nested
 ;;; tables, verifier alignment of built buffers, hostile vtables, offsets and lengths (each a clean Err), a
 ;;; truncation sweep that may never raise, refused backward references, lazy deep chains and builder refusals.
-(import flatbuffers :as fb)
+(import data.flatbuffers :as fb)
 (import result :as r)
 
 ;; A byte string from a list of byte values.

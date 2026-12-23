@@ -1,6 +1,6 @@
 # Arrow IPC Benchmark (`bench/arrow_ipc/`)
 
-Pinned, interleaved head-to-head benchmark comparing Alien's pure-stdlib Arrow IPC reader and writer (`lib/arrow_ipc*.aln`, `-O2`) against PyArrow (Arrow C++ 26.0.1) over 3,000,000-row (~100 MiB) UNCOMPRESSED, LZ4_FRAME, and ZSTD IPC files.
+Pinned, interleaved head-to-head benchmark comparing Alien's pure-stdlib Arrow IPC reader and writer (`lib/data/arrow_ipc*.aln`, `-O2`) against PyArrow (Arrow C++ 26.0.1) over 3,000,000-row (~100 MiB) UNCOMPRESSED, LZ4_FRAME, and ZSTD IPC files.
 
 ## Reproducing
 
@@ -29,4 +29,4 @@ Optional overrides: `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
 ## Implementation Notes
 
-- **Zero-copy `fd-mmap-ro` & wave-streamed `fd-pread` (`lib/arrow_ipc_file.aln`):** `read-file` uses opt-in zero-copy `fd-mmap-ro` for uncompressed, mixed, and raw (`-1`) buffers, balanced `<= 48 MiB` contiguous chunk-wave `fd-pread` + parallel decompression (`<= 128 MiB` input / `<= 128 MiB` output) for contiguous `> 64 MiB` all-compressed non-dictionary files when within `ReadLimits`, and selective `~32 MiB` target parallel wave decompression otherwise; `read-osfile` uses seam-aligned 2-chunk and exact-span `fd-pread` waves; `read-bytes` uses two-tier structural validation (`read-ipc-structural`) while `read-bytes-validate` runs parallel `validate-table-full` (schema, monotonic offsets, dict bounds, strict RFC 3629 UTF-8, and hardware `popcnt` null counts); `write` and `write-lz4` use 8 MiB slab-pooled parallel `write-file-parts`.
+- **Zero-copy `fd-mmap-ro` & wave-streamed `fd-pread` (`lib/data/arrow_ipc_file.aln`):** `read-file` uses opt-in zero-copy `fd-mmap-ro` for uncompressed, mixed, and raw (`-1`) buffers, balanced `<= 48 MiB` contiguous chunk-wave `fd-pread` + parallel decompression (`<= 128 MiB` input / `<= 128 MiB` output) for contiguous `> 64 MiB` all-compressed non-dictionary files when within `ReadLimits`, and selective `~32 MiB` target parallel wave decompression otherwise; `read-osfile` uses seam-aligned 2-chunk and exact-span `fd-pread` waves; `read-bytes` uses two-tier structural validation (`read-ipc-structural`) while `read-bytes-validate` runs parallel `validate-table-full` (schema, monotonic offsets, dict bounds, strict RFC 3629 UTF-8, and hardware `popcnt` null counts); `write` and `write-lz4` use 8 MiB slab-pooled parallel `write-file-parts`.

@@ -1,0 +1,774 @@
+;;; Bounded field indexes, insertion stamps, and scalar IEEE helpers for Protobuf.
+(module data.protobuf_fast
+  (export FieldOrder order-add order-del order-list dense-fields dense-get f64-limbs limbs-f64 double-text-limbs
+          SlotTable slots-read slots-write slots-del slots-keys slot-steps
+          PbFastPlan make-pbfastplan pbfastplan-by-name pbfastplan-fmeta plan-same?
+          PbTape make-pbtape pbtape-src pbtape-tv pbtape-tstart pbtape-tlen pbtape-plan pbtape-mid pbtape-maxd
+          pack-field-meta pb-tape-decode pb-tape-emit pb-tape-find-field pb-pack-u32-vec)
+  (import data.protobuf_wire)
+  (import data.protobuf_num)
+  (import json_scan :as scan)
+
+  ;; The first 16 insertion stamps fit a bounded reversed spine, including holes from deletions.
+  ;; After that the map keeps insertion and deletion logarithmic regardless of schema size.
+  (type FieldOrder (or (list (? i64)) (map i64 i64)))
+
+  ;; Converts the bounded spine only on promotion, preserving every surviving stamp.
+  (def- stamps-map ((xs (list (? i64))) (stamp i64) (out (map i64 i64))) -> (map i64 i64)
+    (if (null xs) out
+      (let ((n (car xs)))
+        (stamps-map (cdr xs) (fx- stamp 1) (if (null n) out (put out stamp n))))))
+
+  ;; Adds an insertion stamp without building a second HAMT for an ordinary small message.
+  (def order-add ((o FieldOrder) (stamp i64) (num i64)) -> FieldOrder
+    (cond ((mapp o) (put o stamp num))
+          ((fx< stamp 16) (cons num o))
+          (t (put (stamps-map o (fx- stamp 1) (map)) stamp num))))
+
+  ;; Removes a stamp without changing the relative order of the surviving fields.
+  (def order-del ((o FieldOrder) (next i64) (stamp i64)) -> FieldOrder
+    (if (mapp o) (del o stamp) (small-set o (fx- (fx- next 1) stamp) nil)))
+
+  ;; Restores ascending stamp order, skipping deleted positions in the short spine.
+  (def- live-order ((xs (list (? i64))) (out (list i64))) -> (list i64)
+    (if (null xs) out
+      (let ((v (car xs))) (live-order (cdr xs) (if (null v) out (cons v out))))))
+
+  ;; Gets the wire insertion order without exposing its internal representation.
+  (def order-list ((o FieldOrder)) -> (list i64)
+    (if (mapp o) (stamp-nums o (map-keys o) nil) (live-order o nil)))
+
+  ;; A small message needs neither HAMT nodes nor a table proportional to its largest field number.
+  (type (SlotTable a) (or (list (pair i64 a)) (map i64 a)))
+
+  ;; Looks up the bounded small representation without allocating a lookup key.
+  (def- (small-slot a) ((xs (list (pair i64 a))) (num i64)) -> (? a)
+    (if (null xs) nil
+      (let ((e (car xs)))
+        (if (fx= (car e) num) (cdr e) (small-slot (cdr xs) num)))))
+
+  ;; Looks up a slot, choosing bounded linear or hashed search by representation.
+  (def (slots-read a) ((slots (SlotTable a)) (num i64)) -> (? a)
+    (if (mapp slots) (get slots num) (small-slot slots num)))
+
+  ;; Promotes each existing slot once when the small table reaches its insertion threshold.
+  (def- (promote-slots a) ((xs (list (pair i64 a))) (out (map i64 a))) -> (map i64 a)
+    (if (null xs) out
+      (let ((e (car xs))) (promote-slots (cdr xs) (put out (car e) (cdr e))))))
+
+  ;; Replaces or removes an existing short slot, sharing every cell after it.
+  (def- (edit-slot a) ((xs (list (pair i64 a))) (num i64) (v (? a))) -> (list (pair i64 a))
+    (if (null xs) nil
+      (let ((e (car xs)))
+        (if (fx= (car e) num) (if (null v) (cdr xs) (cons (cons num v) (cdr xs)))
+          (cons e (edit-slot (cdr xs) num v))))))
+
+  ;; New short slots are prepended in constant time; replacement never changes insertion stamps.
+  (def (slots-write a) ((slots (SlotTable a)) (num i64) (v a) (stamp i64) (fresh bool)) -> (SlotTable a)
+    (cond ((mapp slots) (put slots num v))
+          ((not fresh) (edit-slot slots num v))
+          ((fx< stamp 16) (cons (cons num v) slots))
+          (t (put (promote-slots slots (map)) num v))))
+
+  ;; Deletes a slot without converting the small representation.
+  (def (slots-del a) ((slots (SlotTable a)) (num i64)) -> (SlotTable a)
+    (if (mapp slots) (del slots num) (edit-slot slots num nil)))
+
+  ;; Inserts a key in bounded numeric order; usually it is the next smallest key.
+  (def- insert-num ((num i64) (xs (list i64))) -> (list i64)
+    (if (or (null xs) (fx< num (car xs))) (cons num xs)
+      (cons (car xs) (insert-num num (cdr xs)))))
+
+  ;; Recovers canonical order from at most 16 live entries.
+  (def- (small-keys a) ((xs (list (pair i64 a))) (out (list i64))) -> (list i64)
+    (if (null xs) out (small-keys (cdr xs) (insert-num (car (car xs)) out))))
+
+  ;; Returns numeric order regardless of representation and insertion order.
+  (def (slots-keys a) ((slots (SlotTable a))) -> (list i64)
+    (if (mapp slots) (map-keys slots) (small-keys slots nil)))
+
+  ;; Inserts a small-table entry in order without allocating a duplicate key/value pair.
+  (def- (insert-slot a) ((item (pair i64 a)) (num i64) (xs (list (pair i64 a)))) -> (list (pair i64 a))
+    (if (or (null xs) (fx< num (car (car xs)))) (cons item xs)
+      (cons (car xs) (insert-slot item num (cdr xs)))))
+
+  ;; Reverses descending runs in one pass, retaining the minimum without traversing the new spine.
+  (def- (small-steps a) ((xs (list (pair i64 a))) (out (list (pair i64 a))) (min-num i64)) -> (list (pair i64 a))
+    (if (null xs) out
+      (let* ((e (car xs)) (n (car e)))
+        (if (fx< n min-num)
+          (small-steps (cdr xs) (cons e out) n)
+          (small-steps (cdr xs) (insert-slot e n out) min-num)))))
+
+  ;; Large messages still use bounded existing HAMT key traversal, with no extra pair list.
+  (def (slot-steps a) ((slots (SlotTable a))) -> (list (or i64 (pair i64 a)))
+    (if (mapp slots) (map-keys slots) (small-steps slots nil 1152921504606846975)))
+
+  ;; Index only a dense low prefix. Sparse declarations and high numbers retain map lookup.
+  (def- dense-limit ((nums (list i64)) (seen i64) (last i64)) -> i64
+    (if (null nums) last
+      (let ((n (car nums)))
+        (if (or (fx> n 256) (fx> n (fx* (fx+ seen 1) 4))) last
+          (dense-limit (cdr nums) (fx+ seen 1) (fx+ n 1))))))
+
+  ;; Collects a bounded prefix with explicit holes for unknown fields.
+  (def- (index-items a) ((fields (map i64 a)) (i i64) (out (list (? a)))) -> (list (? a))
+    (if (fx< i 0) out (index-items fields (fx- i 1) (cons (get fields i) out))))
+
+  ;; A schema packs its frequently addressed fields once, not for every decoded message.
+  (def (dense-fields a) ((fields (map i64 a)) (nums (list i64))) -> (vec (? a))
+    (apply vec (index-items fields (fx- (dense-limit nums 0 0) 1) nil)))
+
+  ;; A hole in the indexed prefix also means unknown; only later numbers need a HAMT lookup.
+  (def (dense-get a) ((fields (map i64 a)) (index (vec (? a))) (n i64)) -> (? a)
+    (if (and (fx>= n 0) (fx< n (len index))) (at index n) (get fields n)))
+
+  ;; IEEE-754 binary64 limbs, canonicalizing all NaNs and keeping signed zero.
+  (def f64-limbs ((x f64)) -> (values i64 i64)
+    (if (not (f64= x x)) (values 2146959360 0)
+      (let ((bits (bytes-u64 (f64->bits x))))
+        (values (bytes-u32-at bits 4) (bytes-u32-at bits 0)))))
+
+  ;; Restores binary64 directly, with the same signed quiet NaN as the scalar conversion.
+  (def limbs-f64 ((hi i64) (lo i64)) -> f64
+    (let* ((e (fxand (fxshr hi 20) 2047)) (m (fxor (fxand hi 1048575) lo)))
+      (if (and (fx= e 2047) (fx> m 0))
+        (let ((nan (f64- (f-inf) (f-inf))))
+          (if (fx>= hi 2147483648) (f64* nan -1.0) nan))
+        (bits->f64 (+ (* (fxand hi 4294967295) 4294967296) (fxand lo 4294967295))))))
+
+  ;; Formats an already split binary64 as shortest round-trip text, including non-finite values.
+  (def double-text-limbs ((hi i64) (lo i64)) -> str
+    (let ((neg (fx>= hi 2147483648)) (x (limbs-f64 hi lo)))
+      (cond
+        ((not (f64= x x)) "nan")
+        ((f64= x (f-inf)) "inf")
+        ((f64= x (f64* (f-inf) -1.0)) "-inf")
+        ((f64= x 0.0) (if neg "-0.0" "0.0"))
+        (t (bind ((ds str) (dp i64)) (f64-digits x) (repr-layout neg ds dp))))))
+
+  ;; Schema-time packed field dispatch tables (one dense i64-vec per message type, resolved sub-message IDs).
+  (struct PbFastPlan (by-name (map str i64)) (fmeta (vec i64-vec)))
+
+  ;; True when two fast plans have identical schema-time field dispatch tables (pointer fast path first).
+  (def plan-same? ((a PbFastPlan) (b PbFastPlan)) -> bool
+    (or (eq a b) (and (equal (pbfastplan-by-name a) (pbfastplan-by-name b))
+                      (equal (pbfastplan-fmeta a) (pbfastplan-fmeta b)))))
+
+  ;; Compact unboxed preorder tape for a cleanly decoded canonical message (or sub-slice message).
+  (struct PbTape (src str) (tv i64-vec) (tstart i64) (tlen i64) (plan PbFastPlan) (mid i64) (maxd i64))
+
+  ;; Packs schema field metadata into one unboxed i64 for O(1) tape dispatch (sub-mid >= 65535 uses 65535 bail sentinel).
+  (def pack-field-meta ((kind i64) (lab i64) (ewt i64) (packed bool) (oneof i64) (sub-mid i64)) -> i64
+    (fxor kind
+      (fxor (fxshl lab 5)
+        (fxor (fxshl ewt 7)
+          (fxor (if packed 1024 0)
+            (fxor (if (fx>= oneof 0) 2048 0)
+              (fxshl (if (or (fx< sub-mid 0) (fx>= sub-mid 65535)) 65535 sub-mid) 12)))))))
+
+  ;; Copies src[i..n) into a fresh unique !i64-vec when growing the protobuf tape.
+  (def- pb-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst (pb-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 7-byte SWAR ASCII skips, ctz jump, and inline 2/3-byte checks.
+  (def- pb-utf8-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) end)
+       (let* ((w (bytes-u56-at s i)) (hi (fxand w 36170086419038336)))
+         (if (fx= hi 0)
+           (pb-utf8-loop s (fx+ i 7) end)
+           (let ((skip (fxshr (i64-ctz hi) 3)))
+             (if (fx> skip 0)
+               (pb-utf8-loop s (fx+ i skip) end)
+               (let ((b (fxand w 255)))
+                 (cond
+                   ((and (fx>= b 194) (fx<= b 223))
+                    (and (fx= (fxand (fxshr w 8) 192) 128) (pb-utf8-loop s (fx+ i 2) end)))
+                   ((and (fx>= b 224) (fx<= b 239))
+                    (let ((b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
+                      (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                           (or (not (fx= b 224)) (fx>= b1 160)) (or (not (fx= b 237)) (fx< b1 160))
+                           (pb-utf8-loop s (fx+ i 3) end))))
+                   (t (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (pb-utf8-loop s (fx+ i k) end)))))))))))
+      ((fx>= i end) t)
+      (t (let ((rem (fx- end i)))
+           (or (cond ((fx>= rem 4) (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
+                     ((fx= rem 2) (fx= (fxand (bytes-u16-at s i) 32896) 0))
+                     ((fx= rem 3) (fx= (fxand (fxor (bytes-u16-at s i) (byte s (fx+ i 2))) 32896) 0))
+                     (t (fx< (byte s i) 128)))
+               (let ((b (byte s i)))
+                 (if (fx< b 128) (pb-utf8-loop s (fx+ i 1) end)
+                   (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (pb-utf8-loop s (fx+ i k) end))))))))))
+
+  ;; Inlineable 7-byte SWAR ASCII short-circuit for <= 35 byte strings, delegating longer or non-ASCII spans to pb-utf8-loop.
+  (def- pb-span-utf8? ((s str) (p i64) (n i64)) -> bool
+    (let ((end (fx+ p n)))
+      (cond
+        ((fx= n 0) t)
+        ((fx< n 7)
+         (or (cond ((fx>= n 4) (fx= (fxand (fxor (bytes-u32-at s p) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
+                   ((fx= n 2) (fx= (fxand (bytes-u16-at s p) 32896) 0))
+                   ((fx= n 3) (fx= (fxand (fxor (bytes-u16-at s p) (byte s (fx+ p 2))) 32896) 0))
+                   (t (fx< (byte s p) 128)))
+             (pb-utf8-loop s p end)))
+        ((fx<= n 14)
+         (or (fx= (fxand (fxor (bytes-u56-at s p) (bytes-u56-at s (fx- end 7))) 36170086419038336) 0)
+             (pb-utf8-loop s p end)))
+        ((fx<= n 28)
+         (or (fx= (fxand (fxor (fxor (bytes-u56-at s p) (bytes-u56-at s (fx+ p 7)))
+                               (fxor (bytes-u56-at s (fx- end 14)) (bytes-u56-at s (fx- end 7)))) 36170086419038336) 0)
+             (pb-utf8-loop s p end)))
+        ((fx<= n 35)
+         (or (fx= (fxand (fxor (fxor (bytes-u56-at s p) (bytes-u56-at s (fx+ p 7)))
+                               (fxor (fxor (bytes-u56-at s (fx+ p 14)) (bytes-u56-at s (fx+ p 21))) (bytes-u56-at s (fx- end 7))))
+                         36170086419038336) 0)
+             (pb-utf8-loop s p end)))
+        (t (pb-utf8-loop s p end)))))
+
+  ;; Counts total flat i32 schema slots needed for fms[i..nm); returns -1 if any table exceeds flat i32 caps.
+  (def- flat-fmeta-size ((fms (vec i64-vec)) (i i64) (nm i64) (acc i64)) -> i64
+    (if (fx>= i nm) acc
+      (let ((fl (i64-vec-len (vec-ref fms i))))
+        (if (or (fx> fl 1023) (fx> (fx+ acc fl) 16384)) -1 (flat-fmeta-size fms (fx+ i 1) nm (fx+ acc fl))))))
+
+  ;; Copies one message's i64-vec field metadata into flat i32-vec dst at base, setting dst[0] = -1 on forged out-of-range entry.
+  (def- flat-fmeta-copy ((src i64-vec) (j i64) (fl i64) (base i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= j fl) dst
+      (let ((v (i64-vec-ref src j)))
+        (if (or (fx< v 0) (fx>= v 268435456)) (put dst 0 -1) (flat-fmeta-copy src (fx+ j 1) fl base (put dst (fx+ base j) v))))))
+
+  ;; Packs all message metadata tables in fms[i..nm) into one flat i32-vec so pb-tape-loop avoids i64-vec-ref entirely.
+  (def- flat-fmeta-fill ((fms (vec i64-vec)) (i i64) (nm i64) (base i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i nm) dst
+      (let* ((fm (vec-ref fms i)) (fl (i64-vec-len fm))
+             ((d1 !i32-vec) (put dst i (fxor (fxshl base 10) fl)))
+             ((d2 !i32-vec) (flat-fmeta-copy fm 0 fl base d1)))
+        (if (fx< (i32-vec-ref d2 0) 0) d2 (flat-fmeta-fill fms (fx+ i 1) nm (fx+ base fl) d2)))))
+
+  ;; Varint length of a nonnegative 56-bit unsigned integer (1..8).
+  (def- vsize56 ((v i64)) -> i64
+    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4)
+          ((fx< v 34359738368) 5) ((fx< v 4398046511104) 6) ((fx< v 562949953421312) 7) (t 8)))
+
+  ;; Fast 1..8 byte unsigned 56-bit varint append using at most two word stores.
+  (def- put-v56 ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v 268435456) (put-v32 sb v)
+      (let* ((w0 (fxor 2155905152 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                        (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxand (fxshr v 21) 127) 24)))))
+             ((s1 !strbuf) (strbuf-push-u32! sb w0)))
+        (put-v32 s1 (fxshr v 28)))))
+
+  ;; Fast 1..8 byte varint reader using 32-bit word loads; returns (values u56 next), next -1 truncated, -98 >= 9 bytes.
+  (def- rd-v56 ((s str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b0 (byte s p)))
+        (cond
+          ((fx< b0 128) (values b0 (fx+ p 1)))
+          ((fx>= (fx+ p 1) end) (values 0 -1))
+          (t
+           (let ((b1 (byte s (fx+ p 1))))
+             (cond
+               ((fx< b1 128)
+                (values (fxor (fxand b0 127) (fxshl b1 7)) (fx+ p 2)))
+               ((fx<= (fx+ p 8) end)
+                (let* ((w0 (bytes-u32-at s p)) (b2 (fxand (fxshr w0 16) 255))
+                       (a2 (fxor (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)) (fxshl (fxand b2 127) 14))))
+                  (if (fx< b2 128) (values a2 (fx+ p 3))
+                    (let* ((b3 (fxshr w0 24)) (a3 (fxor a2 (fxshl (fxand b3 127) 21))))
+                      (if (fx< b3 128) (values a3 (fx+ p 4))
+                        (let* ((w1 (bytes-u32-at s (fx+ p 4))) (b4 (fxand w1 255)) (a4 (fxor a3 (fxshl (fxand b4 127) 28))))
+                          (if (fx< b4 128) (values a4 (fx+ p 5))
+                            (let* ((b5 (fxand (fxshr w1 8) 255)) (a5 (fxor a4 (fxshl (fxand b5 127) 35))))
+                              (if (fx< b5 128) (values a5 (fx+ p 6))
+                                (let* ((b6 (fxand (fxshr w1 16) 255)) (a6 (fxor a5 (fxshl (fxand b6 127) 42))))
+                                  (if (fx< b6 128) (values a6 (fx+ p 7))
+                                    (let* ((b7 (fxshr w1 24)) (a7 (fxor a6 (fxshl (fxand b7 127) 49))))
+                                      (if (fx< b7 128) (values a7 (fx+ p 8)) (values 0 -98))))))))))))))
+               (t (values 0 -98)))))))))
+
+  ;; Popcount of up to 7 byte-MSB bits (at positions 7,15,23,31,39,47,55) in pure fixnum arithmetic.
+  (defmacro pop7 (h)
+    `(let* ((__t0 (fxshr ,h 7))
+            (__t1 (fx+ (fxand __t0 281479271743489) (fxand (fxshr __t0 8) 281479271743489)))
+            (__t2 (fx+ __t1 (fxshr __t1 32))))
+       (fxand (fx+ __t2 (fxshr __t2 16)) 7)))
+
+  ;; Validates canonical <2^32 packed uint32 varints in s[p..end) with 7-byte SWAR fast path; returns bud >= 0, -1, -7, or -98.
+  (def- pack-u32-check ((s str) (p i64) (end i64) (bud i64)) -> i64
+    (cond
+      ((fx>= p end) bud)
+      ((fx< bud 1) -7)
+      ((and (fx<= (fx+ p 7) end) (fx>= bud 7))
+       (let* ((w (bytes-u56-at s p))
+              (hi (fxand w 36170086419038336)))
+         (cond
+           ((fx= hi 0) (pack-u32-check s (fx+ p 7) end (fx- bud 7)))
+           ((fx= (fxand hi 141289400074368) 551878164608)
+            (if (or (fx= (fxand w 8323072) 0) (fx= (fxand w 139637976727552) 0)) -98
+              (pack-u32-check s (fx+ p 6) end (fx- bud 2))))
+           ((fx= (fxand hi 141289400074368) 549764202624)
+            (if (or (fx= (fxand w 32512) 0) (fx= (fxand w 2130706432) 0) (fx= (fxand w 139637976727552) 0)) -98
+              (pack-u32-check s (fx+ p 6) end (fx- bud 3))))
+           ((fx= (fxand (fxand hi (fxshr hi 8)) (fxand (fxshr hi 16) (fxshr hi 24))) 0)
+            (let ((nz (fxand (fx+ (fxand w 35887507618889599) 35887507618889599) 36170086419038336)))
+              (cond
+                ((fx= (fxand hi 36028797018963968) 0)
+                 (let ((term (fxand (fxshl hi 8) (fxxor hi 36170086419038336))))
+                   (if (not (fx= (fxand term nz) term)) -98
+                     (pack-u32-check s (fx+ p 7) end (fx- bud (fx- 7 (pop7 hi)))))))
+                ((fx= (fxand hi 140737488355328) 0)
+                 (let* ((h6 (fxand hi 141289400074368)) (term (fxand (fxshl h6 8) (fxxor h6 141289400074368))))
+                   (if (not (fx= (fxand term nz) term)) -98
+                     (pack-u32-check s (fx+ p 6) end (fx- bud (fx- 6 (pop7 h6)))))))
+                ((fx= (fxand hi 549755813888) 0)
+                 (let* ((h5 (fxand hi 551911719040)) (term (fxand (fxshl h5 8) (fxxor h5 551911719040))))
+                   (if (not (fx= (fxand term nz) term)) -98
+                     (pack-u32-check s (fx+ p 5) end (fx- bud (fx- 5 (pop7 h5)))))))
+                (t (let* ((h4 (fxand hi 2155905152)) (term (fxand (fxshl h4 8) (fxxor h4 2155905152))))
+                     (if (not (fx= (fxand term nz) term)) -98
+                       (pack-u32-check s (fx+ p 4) end (fx- bud (fx- 4 (pop7 h4))))))))))
+           (t (let ((b0 (fxand w 255)))
+                (cond
+                  ((fx< b0 128) (pack-u32-check s (fx+ p 1) end (fx- bud 1)))
+                  ((fx< (fxand (fxshr w 8) 255) 128) (if (fx= (fxand (fxshr w 8) 255) 0) -98 (pack-u32-check s (fx+ p 2) end (fx- bud 1))))
+                  ((fx< (fxand (fxshr w 16) 255) 128) (if (fx= (fxand (fxshr w 16) 255) 0) -98 (pack-u32-check s (fx+ p 3) end (fx- bud 1))))
+                  ((fx< (fxand (fxshr w 24) 255) 128) (if (fx= (fxand (fxshr w 24) 255) 0) -98 (pack-u32-check s (fx+ p 4) end (fx- bud 1))))
+                  (t (let ((b4 (fxand (fxshr w 32) 255)))
+                       (if (and (fx> b4 0) (fx< b4 16)) (pack-u32-check s (fx+ p 5) end (fx- bud 1)) -98)))))))))
+      ((and (fx<= (fx+ p 4) end) (fx>= bud 4))
+       (let* ((w4 (bytes-u32-at s p))
+              (hi4 (fxand w4 2155905152)))
+         (cond
+           ((fx= hi4 0) (pack-u32-check s (fx+ p 4) end (fx- bud 4)))
+           ((fx= (fxand hi4 2147483648) 0)
+            (let ((term4 (fxand (fxshl hi4 8) (fxxor hi4 2155905152)))
+                  (nz4 (fxand (fx+ (fxand w4 2139062143) 2139062143) 2155905152)))
+              (if (not (fx= (fxand term4 nz4) term4)) -98
+                (pack-u32-check s (fx+ p 4) end (fx- bud (fx- 4 (pop7 hi4)))))))
+           (t (let ((b0 (fxand w4 255)))
+                (cond
+                  ((fx< b0 128) (pack-u32-check s (fx+ p 1) end (fx- bud 1)))
+                  ((fx< (fxand (fxshr w4 8) 255) 128) (if (fx= (fxand (fxshr w4 8) 255) 0) -98 (pack-u32-check s (fx+ p 2) end (fx- bud 1))))
+                  ((fx< (fxand (fxshr w4 16) 255) 128) (if (fx= (fxand (fxshr w4 16) 255) 0) -98 (pack-u32-check s (fx+ p 3) end (fx- bud 1))))
+                  ((fx>= (fx+ p 4) end) -1)
+                  (t (let ((b4 (byte s (fx+ p 4))))
+                       (if (and (fx> b4 0) (fx< b4 16)) (pack-u32-check s (fx+ p 5) end (fx- bud 1)) -98)))))))))
+      (t (let ((b0 (byte s p)))
+           (cond
+             ((fx< b0 128) (pack-u32-check s (fx+ p 1) end (fx- bud 1)))
+             ((fx>= (fx+ p 1) end) -1)
+             (t (let ((b1 (byte s (fx+ p 1))))
+                  (cond
+                    ((fx< b1 128) (if (fx= b1 0) -98 (pack-u32-check s (fx+ p 2) end (fx- bud 1))))
+                    ((fx>= (fx+ p 2) end) -1)
+                    (t (let ((b2 (byte s (fx+ p 2))))
+                         (cond
+                           ((fx< b2 128) (if (fx= b2 0) -98 (pack-u32-check s (fx+ p 3) end (fx- bud 1))))
+                           ((fx>= (fx+ p 3) end) -1)
+                           (t (let ((b3 (byte s (fx+ p 3))))
+                                (cond
+                                  ((fx< b3 128) (if (fx= b3 0) -98 (pack-u32-check s (fx+ p 4) end (fx- bud 1))))
+                                  ((fx>= (fx+ p 4) end) -1)
+                                  (t (let ((b4 (byte s (fx+ p 4))))
+                                       (if (and (fx> b4 0) (fx< b4 16))
+                                         (pack-u32-check s (fx+ p 5) end (fx- bud 1))
+                                         -98)))))))))))))))))
+
+  ;; Read-only register-return 1..8 byte varint scalar decoder: (values next_p dsz w0 w1), next_p -99 for general-decoder fallback.
+  (def- dec-var-fast ((s str) (p i64) (ep i64) (kind i64) (lab i64) (tvar i64) (tsz i64)) -> (values i64 i64 i64 i64)
+    (bind ((u i64) (q i64)) (rd-v56 s p ep)
+      (if (fx< q 0) (values (if (fx= q -98) -99 q) 0 0 0)
+        (case kind
+          (13 (let ((v (fxand u 4294967295)))
+                (if (and (fx= lab 0) (fx= v 0)) (values -99 0 0 0)
+                  (values q (fx+ tsz (vsize32 v)) (fxor 1 (fxor (fxshl v 4) (fxshl tvar 36))) 0))))
+          (18 (if (and (fx= lab 0) (fx= u 0)) (values -99 0 0 0)
+                (let ((sv (fxxor (fxshr u 1) (fx- 0 (fxand u 1)))))
+                  (values q (fx+ tsz (vsize56 u)) (fxor 2 (fxshl tvar 4)) sv))))
+          (8 (let ((v (if (fx= u 0) 0 1)))
+               (if (and (fx= lab 0) (fx= v 0)) (values -99 0 0 0)
+                 (values q (fx+ tsz 1) (fxor 1 (fxor (fxshl v 4) (fxshl tvar 36))) 0))))
+          ((5 14) (let ((v (s32 u)))
+                    (cond ((and (fx= lab 0) (fx= v 0)) (values -99 0 0 0))
+                          ((fx>= v 0) (values q (fx+ tsz (vsize32 v)) (fxor 1 (fxor (fxshl v 4) (fxshl tvar 36))) 0))
+                          (t (values -99 0 0 0)))))
+          (17 (let ((sv (unzz32 u)))
+                (if (and (fx= lab 0) (fx= sv 0)) (values -99 0 0 0)
+                  (values q (fx+ tsz (vsize32 (zz32 sv))) (fxor 2 (fxshl tvar 4)) sv))))
+          (else (cond ((and (fx= lab 0) (fx= u 0)) (values -99 0 0 0))
+                      ((fx< u 4294967296) (values q (fx+ tsz (vsize32 u)) (fxor 1 (fxor (fxshl u 4) (fxshl tvar 36))) 0))
+                      (t (values q (fx+ tsz (vsize56 u)) (fxor 3 (fxshl tvar 4)) u))))))))
+
+  ;; Tail-called cold tape doubler outside pb-tape-loop so the hot loop stays zero-alloc and single-value (__pwf!).
+  (def- pb-tape-grow ((tv !i64-vec) (stk !i32-vec) (f32 i32-vec) (s str) (p i64) (ep i64)
+                      (bsz i64) (ti i64) (bud i64) (hpn i64) (sp-dm i64)) -> i64-vec
+    (let ((cap (i64-vec-len tv)))
+      (if (fx> cap 16777216) (put tv 2 -99)
+        (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (pb-copy-i64 tv (i64-vec-make ncap 0) 0 ti)))
+          (pb-tape-loop tv2 stk f32 s p ep bsz ti bud hpn sp-dm)))))
+
+  ;; Inline 1-byte / 2-byte length-delimited prefix reader returning -99 when >= 16384 to bail to the general decoder.
+  (defmacro rd-len-in (s q ep)
+    `(if (fx>= ,q ,ep) (values 0 -1)
+       (let ((__lb0 (byte ,s ,q)) (__lq1 (fx+ ,q 1)))
+         (cond
+           ((fx< __lb0 128) (if (fx> __lb0 (fx- ,ep __lq1)) (values 0 -1) (values __lq1 (fx+ __lq1 __lb0))))
+           ((fx>= __lq1 ,ep) (values 0 -1))
+           (t (let ((__lb1 (byte ,s __lq1)))
+                (if (fx< __lb1 128)
+                  (let ((__ln (fxor (fxand __lb0 127) (fxshl __lb1 7))) (__lq2 (fx+ ,q 2)))
+                    (if (fx> __ln (fx- ,ep __lq2)) (values 0 -1) (values __lq2 (fx+ __lq2 __ln))))
+                  (values 0 -99))))))))
+
+  ;; Flat O(1)-stack 11-param zero-alloc single-value Protobuf tape decoder (no raw-mv -> pb-tape-loop__pwf, 0 wr_slow!).
+  ;; Stores (ti, maxd, bsz >= 0) in tv[0..2] on success, or negative error code in tv[2] on failure.
+  (def- pb-tape-loop ((tv !i64-vec) (stk !i32-vec) (f32 i32-vec) (s str) (p i64) (ep i64)
+                      (bsz i64) (ti i64) (bud i64) (hpn i64) (sp-dm i64)) -> i64-vec
+    (cond
+      ((fx> (fx+ ti 4) (i64-vec-len tv)) (pb-tape-grow tv stk f32 s p ep bsz ti bud hpn sp-dm))
+      ((fx>= p ep)
+       (let* ((sp (fxand sp-dm 1023)) (hti (fxand hpn 67108863)) (maxd (fxand (fxshr sp-dm 17) 127))
+              (tvar (if (fx<= sp 8) 0 (i32-vec-ref stk (fx- sp 1))))
+              ((tv1 !i64-vec) (put (put tv hti (fxor (fxshl bsz 4) (fxshl tvar 31))) (fx+ hti 1) (fxor ti (fxshl maxd 26)))))
+         (if (fx<= sp 8)
+           (put (put (put tv1 0 ti) 1 maxd) 2 bsz)
+           (let* ((base (fx- sp 7)) (ep-p (i32-vec-ref stk base)) (fbl-p (i32-vec-ref stk (fx+ base 1)))
+                  (hti-p (i32-vec-ref stk (fx+ base 2))) (pn-p (i32-vec-ref stk (fx+ base 3)))
+                  (bsz-p (i32-vec-ref stk (fx+ base 4))) (md-p (i32-vec-ref stk (fx+ base 5)))
+                  (md2 (if (fx> (fx+ maxd 1) md-p) (fx+ maxd 1) md-p))
+                  (cost (fx+ (fx+ (if (fx< tvar 128) 1 (vsize32 tvar)) (vsize32 bsz)) bsz))
+                  (curd1 (fx- (fxand (fxshr sp-dm 10) 127) 1)) (mdc (fxand (fxshr sp-dm 24) 127))
+                  (sd1 (fxor base (fxor (fxshl curd1 10) (fxor (fxshl md2 17) (fxor (fxshl mdc 24) (fxshl fbl-p 31)))))))
+             (pb-tape-loop tv1 stk f32 s p ep-p (fx+ bsz-p cost) ti bud (fxor hti-p (fxshl pn-p 26)) sd1)))))
+      (t (let ((tb (byte s p)))
+           (if (or (fx< tb 8) (fx>= tb 128))
+             (put tv 2 -99)
+             (let ((num (fxshr tb 3)) (wt (fxand tb 7)) (q (fx+ p 1)))
+               (cond
+                 ((fx= wt 4) (put tv 2 -10)) ((fx> wt 5) (put tv 2 -9)) ((fx< bud 1) (put tv 2 -7)) ((fx= wt 3) (put tv 2 -99))
+                 ((fx>= num (fxand (fxshr sp-dm 31) 1023)) (put tv 2 -99))
+                 (t (let* ((meta (i32-vec-ref f32 (fx+ (fxshr sp-dm 41) num))) (kind (fxand meta 31)) (lab (fxand (fxshr meta 5) 3))
+                           (ewt (fxand (fxshr meta 7) 7)) (pk (fxand (fxshr meta 10) 1)) (oof (fxand (fxshr meta 11) 1))
+                           (pnum (fxshr hpn 26)) (hpn1 (fxor (fxand hpn 67108863) (fxshl num 26))))
+                      (cond
+                        ((or (fx= meta 0) (fx= lab 3) (fx= oof 1) (fx< num pnum)) (put tv 2 -99))
+                        ((and (fx= num pnum) (or (not (fx= lab 2)) (and (fx= pk 1) (not (fx= kind 11))))) (put tv 2 -99))
+                        ((and (fx= lab 2) (fx= pk 1) (fx= wt 2))
+                         (if (not (fx= kind 13)) (put tv 2 -99)
+                           (bind ((a i64) (b i64)) (rd-len-in s q ep)
+                             (cond
+                               ((fx< b 0) (put tv 2 b)) ((fx= a b) (put tv 2 -99))
+                               ((fx> (fx/ (fx- b a) 10) (fx- bud 1)) (put tv 2 -7))
+                               (t (let ((bud2 (pack-u32-check s a b (fx- bud 1))))
+                                    (cond
+                                      ((fx>= bud2 0)
+                                       (let* ((n (fx- b a)) (nb (fx+ bsz (fx+ (fx+ 1 (vsize32 n)) n))))
+                                         (if (and (fx< n 16777216) (fx< a 16777216))
+                                           (pb-tape-loop (put tv ti (fxor 7 (fxor (fxshl tb 4) (fxor (fxshl n 11) (fxshl a 35))))) stk f32 s b ep nb (fx+ ti 1) bud2 hpn1 sp-dm)
+                                           (pb-tape-loop (put (put tv ti (fxor 8 (fxor (fxshl n 4) (fxshl tb 31)))) (fx+ ti 1) a) stk f32 s b ep nb (fx+ ti 2) bud2 hpn1 sp-dm))))
+                                      ((fx= bud2 -98) (put tv 2 -99))
+                                      (t (put tv 2 bud2)))))))))
+                        ((or (not (fx= wt ewt)) (and (fx= lab 2) (fx= pk 1))) (put tv 2 -99))
+                        (t (let ((b1 (fx- bud 1)))
+                             (case wt
+                               (0 (cond
+                                    ((and (fx= kind 13) (fx< q ep) (fx< (byte s q) 128))
+                                     (let ((v (byte s q)))
+                                       (if (and (fx= lab 0) (fx= v 0)) (put tv 2 -99)
+                                         (pb-tape-loop (put tv ti (fxor 1 (fxor (fxshl v 4) (fxshl tb 36)))) stk f32 s (fx+ q 1) ep (fx+ bsz 2) (fx+ ti 1) b1 hpn1 sp-dm))))
+                                    ((and (fx= kind 13) (fx< (fx+ q 1) ep) (fx< (byte s (fx+ q 1)) 128))
+                                     (let ((v (fxor (fxand (byte s q) 127) (fxshl (byte s (fx+ q 1)) 7))))
+                                       (if (and (fx= lab 0) (fx= v 0)) (put tv 2 -99)
+                                         (pb-tape-loop (put tv ti (fxor 1 (fxor (fxshl v 4) (fxshl tb 36)))) stk f32 s (fx+ q 2) ep (fx+ bsz (if (fx< v 128) 2 3)) (fx+ ti 1) b1 hpn1 sp-dm))))
+                                    ((and (fx= kind 8) (fx< q ep) (fx< (byte s q) 128))
+                                     (let ((v (if (fx= (byte s q) 0) 0 1)))
+                                       (if (and (fx= lab 0) (fx= v 0)) (put tv 2 -99)
+                                         (pb-tape-loop (put tv ti (fxor 1 (fxor (fxshl v 4) (fxshl tb 36)))) stk f32 s (fx+ q 1) ep (fx+ bsz 2) (fx+ ti 1) b1 hpn1 sp-dm))))
+                                    ((and (fx= kind 18) (fx<= (fx+ q 5) ep))
+                                     (let ((w32 (bytes-u32-at s q)))
+                                       (if (fx= (fxand w32 2155905152) 2155905152)
+                                         (let ((u4 (fxor (fxor (fxand w32 127) (fxshl (fxand (fxshr w32 8) 127) 7))
+                                                         (fxor (fxshl (fxand (fxshr w32 16) 127) 14) (fxshl (fxand (fxshr w32 24) 127) 21))))
+                                               (b4 (byte s (fx+ q 4))))
+                                           (cond
+                                             ((fx< b4 128)
+                                              (let* ((u (fxor u4 (fxshl b4 28))) (sv (fxxor (fxshr u 1) (fx- 0 (fxand u 1))))
+                                                     (dsz (if (fx> b4 0) 6 (fx+ 1 (vsize56 u)))))
+                                                (if (and (fx= lab 0) (fx= u 0)) (put tv 2 -99)
+                                                  (pb-tape-loop (put (put tv ti (fxor 2 (fxshl tb 4))) (fx+ ti 1) sv) stk f32 s (fx+ q 5) ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm))))
+                                             ((and (fx<= (fx+ q 6) ep) (fx< (byte s (fx+ q 5)) 128))
+                                              (let* ((b5 (byte s (fx+ q 5)))
+                                                     (u (fxor u4 (fxor (fxshl (fxand b4 127) 28) (fxshl b5 35))))
+                                                     (sv (fxxor (fxshr u 1) (fx- 0 (fxand u 1))))
+                                                     (dsz (if (fx> b5 0) 7 (fx+ 1 (vsize56 u)))))
+                                                (if (and (fx= lab 0) (fx= u 0)) (put tv 2 -99)
+                                                  (pb-tape-loop (put (put tv ti (fxor 2 (fxshl tb 4))) (fx+ ti 1) sv) stk f32 s (fx+ q 6) ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm))))
+                                             (t (bind ((np i64) (dsz i64) (w0 i64) (w1 i64)) (dec-var-fast s q ep kind lab tb 1)
+                                                  (if (fx>= np 0)
+                                                    (pb-tape-loop (put (put tv ti w0) (fx+ ti 1) w1) stk f32 s np ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm)
+                                                    (put tv 2 np))))))
+                                         (bind ((np i64) (dsz i64) (w0 i64) (w1 i64)) (dec-var-fast s q ep kind lab tb 1)
+                                           (if (fx>= np 0)
+                                             (pb-tape-loop (put (put tv ti w0) (fx+ ti 1) w1) stk f32 s np ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm)
+                                             (put tv 2 np))))))
+                                    (t (bind ((np i64) (dsz i64) (w0 i64) (w1 i64)) (dec-var-fast s q ep kind lab tb 1)
+                                         (if (fx>= np 0)
+                                           (if (fx= (fxand w0 15) 1)
+                                             (pb-tape-loop (put tv ti w0) stk f32 s np ep (fx+ bsz dsz) (fx+ ti 1) b1 hpn1 sp-dm)
+                                             (pb-tape-loop (put (put tv ti w0) (fx+ ti 1) w1) stk f32 s np ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm))
+                                           (put tv 2 np))))))
+                               (5 (if (fx> (fx+ q 4) ep) (put tv 2 -1)
+                                    (let ((w (bytes-u32-at s q)))
+                                      (if (and (fx= lab 0) (fx= w 0)) (put tv 2 -99)
+                                        (pb-tape-loop (put tv ti (fxor 5 (fxor (fxshl w 4) (fxshl tb 36)))) stk f32 s (fx+ q 4) ep (fx+ bsz 5) (fx+ ti 1) b1 hpn1 sp-dm)))))
+                               (1 (if (fx> (fx+ q 8) ep) (put tv 2 -1)
+                                    (let ((lo (bytes-u32-at s q)) (hi (bytes-u32-at s (fx+ q 4))))
+                                      (if (and (fx= lab 0) (fx= hi 0) (fx= lo 0)) (put tv 2 -99)
+                                        (pb-tape-loop (put (put tv ti (fxor 6 (fxor (fxshl hi 4) (fxshl tb 36)))) (fx+ ti 1) lo) stk f32 s (fx+ q 8) ep (fx+ bsz 9) (fx+ ti 2) b1 hpn1 sp-dm)))))
+                               (else
+                                (bind ((a i64) (b i64)) (rd-len-in s q ep)
+                                  (cond
+                                    ((fx< b 0) (put tv 2 b))
+                                    ((fx= kind 11)
+                                     (let* ((smid (fxand (fxshr meta 12) 65535)) (curd (fxand (fxshr sp-dm 10) 127))
+                                            (mdc (fxand (fxshr sp-dm 24) 127)) (d1 (fx+ curd 1)))
+                                       (cond
+                                         ((or (fx= smid 65535) (fx>= smid (i32-vec-ref stk 0))) (put tv 2 -99))
+                                         ((fx> d1 mdc) (put tv 2 -6))
+                                         ((fx= a b)
+                                          (let* ((md (fxand (fxshr sp-dm 17) 127)) (sd1 (if (fx< md 1) (fxor sp-dm 131072) sp-dm)))
+                                            (pb-tape-loop (put (put tv ti (fxshl tb 31)) (fx+ ti 1) (fx+ ti 2)) stk f32 s b ep (fx+ bsz 2) (fx+ ti 2) b1 hpn1 sd1)))
+                                         (t (let* ((sp (fxand sp-dm 1023)) (fbl (fxshr sp-dm 31)) (md (fxand (fxshr sp-dm 17) 127))
+                                                   (hti (fxand hpn 67108863)) (sfbl (i32-vec-ref f32 smid))
+                                                   ((stk1 !i32-vec) (put (put (put (put (put (put (put stk sp ep) (fx+ sp 1) fbl) (fx+ sp 2) hti) (fx+ sp 3) num) (fx+ sp 4) bsz) (fx+ sp 5) md) (fx+ sp 6) tb))
+                                                   (sd1 (fxor (fx+ sp 7) (fxor (fxshl d1 10) (fxor (fxshl mdc 24) (fxshl sfbl 31))))))
+                                              (pb-tape-loop (put (put tv ti (fxshl tb 31)) (fx+ ti 1) 0) stk1 f32 s a b 0 (fx+ ti 2) b1 ti sd1))))))
+                                    (t (let ((n (fx- b a)))
+                                         (cond
+                                           ((and (fx= lab 0) (fx= n 0)) (put tv 2 -99))
+                                           ((and (fx= kind 9) (fx> n 0) (not (pb-span-utf8? s a n))) (put tv 2 -3))
+                                           ((and (fx< n 16777216) (fx< a 16777216))
+                                            (pb-tape-loop (put tv ti (fxor 7 (fxor (fxshl tb 4) (fxor (fxshl n 11) (fxshl a 35))))) stk f32 s b ep (fx+ bsz (fx+ (fx+ 1 (vsize32 n)) n)) (fx+ ti 1) b1 hpn1 sp-dm))
+                                           (t (pb-tape-loop (put (put tv ti (fxor 8 (fxor (fxshl n 4) (fxshl tb 31)))) (fx+ ti 1) a) stk f32 s b ep (fx+ bsz (fx+ (fx+ 1 (vsize32 n)) n)) (fx+ ti 2) b1 hpn1 sp-dm)))))))))))))))))))))
+
+  ;; Entry point for schema-guided Protobuf preorder tape decode; returns (values (? PbTape) size-or-code).
+  (def pb-tape-decode ((plan PbFastPlan) (tn str) (s str) (maxd-cap i64) (budget i64)) -> (values (? PbTape) i64)
+    (let* ((mid (map-get (pbfastplan-by-name plan) tn))
+           (fms (pbfastplan-fmeta plan))
+           (nm (len fms)))
+      (if (or (null mid) (fx< mid 0) (fx>= mid nm) (fx> nm 4096) (fx< maxd-cap 0) (fx> maxd-cap 100) (fx< budget 0) (fx> (len s) 67108864))
+        (values nil -99)
+        (let ((tot (flat-fmeta-size fms 0 nm nm)))
+          (if (fx< tot 0) (values nil -99)
+            (let ((f32 (flat-fmeta-fill fms 0 nm nm (i32-vec-make tot 0))))
+              (if (or (fx= nm 0) (fx< (i32-vec-ref f32 0) 0)) (values nil -99)
+                (let* ((n (len s)) (est (fx+ (fxshr n 6) (fxshr n 7)))
+                       (cap (cond ((fx< est 64) 64) ((fx> est 120000) 120000) (t est)))
+                       ((tv !i64-vec) (i64-vec-make cap 0))
+                       ((stk !i32-vec) (put (i32-vec-make (fx+ (fx* (fx+ maxd-cap 2) 7) 16) 0) 0 nm))
+                       (sd0 (fxor 8 (fxor (fxshl maxd-cap 24) (fxshl (i32-vec-ref f32 mid) 31))))
+                       (tv1 (pb-tape-loop tv stk f32 s 0 n 0 7 budget 5 sd0))
+                       (rc (i64-vec-ref tv1 2)))
+                  (if (fx< rc 0) (values nil rc)
+                    (values (make-pbtape s tv1 7 (i64-vec-ref tv1 0) plan mid (i64-vec-ref tv1 1)) rc))))))))))
+
+  ;; Tight loop emitting validated packed uint32 tape elements into sb (clears sb on forged negative/over-u32 word).
+  (def- emit-pack-u32 ((tv i64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb
+      (let ((v (i64-vec-ref tv i)))
+        (if (or (fx< v 0) (fx> v 4294967295))
+          (strbuf-clear! sb)
+          (emit-pack-u32 tv (fx+ i 1) end
+            (cond
+              ((fx< v 128) (strbuf-push-byte! sb v))
+              ((fx< v 16384) (strbuf-push-u16! sb (fxor 128 (fxor (fxand v 127) (fxshl (fxshr v 7) 8)))))
+              ((fx< v 2097152) (strbuf-push-byte! (strbuf-push-u16! sb (fxor 32896 (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8)))) (fxshr v 14)))
+              (t (put-v32 sb v))))))))
+
+  ;; Tail-called cold failure exit clearing sb so pb-tape-emit-loop keeps strbuf writability proofs intact.
+  (def- pb-emit-fail ((sb !strbuf)) -> !strbuf (strbuf-clear! sb))
+
+  ;; Inline 1/2-byte tag+varint push for common small protobuf headers and scalars.
+  (defmacro put-tv12 (sb tag v)
+    `(let ((__t ,tag) (__v ,v))
+       (cond
+         ((and (fx< __t 128) (fx< __v 128)) (strbuf-push-u16! ,sb (fxor __t (fxshl __v 8))))
+         ((and (fx< __t 128) (fx< __v 16384))
+          (strbuf-push-byte! (strbuf-push-u16! ,sb (fxor __t (fxshl (fxor 128 (fxand __v 127)) 8))) (fxshr __v 7)))
+         ((fx< __t 128) (put-v32 (strbuf-push-byte! ,sb __t) __v))
+         (t (put-v32 (put-v32 ,sb __t) __v)))))
+
+  ;; Non-recursive cold emitter for rare/wide tape nodes returning !strbuf (cleared on failure),
+  ;; keeping pb-tape-emit-loop 100% self-tail-recursive (O(1) stack under --wasm-no-tail-call).
+  (def- pb-emit-cold ((sb !strbuf) (src str) (tv i64-vec) (i i64) (tlen i64) (rem i64) (w i64) (k i64)) -> !strbuf
+    (case k
+      (0 (put-tv12 sb (fxshr w 31) (fxand (fxshr w 4) 134217727)))
+      (1 (put-tv12 sb (fxshr w 36) (fxand (fxshr w 4) 4294967295)))
+      (2 (let* ((tag (fxshr w 4)) (sv (i64-vec-ref tv (fx+ i 1)))
+                (zz (if (fx< sv 0) (fx- (fxshl (fx- 0 sv) 1) 1) (fxshl sv 1))))
+           (put-v56 (if (fx< tag 128) (strbuf-push-byte! sb tag) (put-v32 sb tag)) zz)))
+      (5 (strbuf-push-u32! (put-v32 sb (fxshr w 36)) (fxand (fxshr w 4) 4294967295)))
+      (6 (strbuf-push-u32! (strbuf-push-u32! (put-v32 sb (fxshr w 36)) (i64-vec-ref tv (fx+ i 1))) (fxand (fxshr w 4) 4294967295)))
+      (7 (let ((tag (fxand (fxshr w 4) 127)) (n (fxand (fxshr w 11) 16777215)) (off (fxshr w 35)))
+           (strbuf-push-slice! (put-v32 (strbuf-push-byte! sb tag) n) src off (fx+ off n))))
+      (9 (if (fx>= (fx+ i 1) tlen) (pb-emit-fail sb)
+           (let* ((tag (fxshr w 31)) (bsz (fxand (fxshr w 4) 134217727)) (cnt (i64-vec-ref tv (fx+ i 1))))
+             (if (or (fx< cnt 0) (fx> cnt (fx- tlen (fx+ i 2))) (fx> (fx+ (fx* cnt 5) 10) rem))
+               (pb-emit-fail sb)
+               (let* ((nxt (fx+ (fx+ i 2) cnt))
+                      ((s1 !strbuf) (put-tv12 sb tag bsz)) ((s2 !strbuf) (emit-pack-u32 tv (fx+ i 2) nxt s1)))
+                 s2)))))
+      (3 (if (or (fx>= (fx+ i 1) tlen) (fx> 14 rem)) (pb-emit-fail sb)
+           (let ((tag (fxshr w 4)) (u (i64-vec-ref tv (fx+ i 1))))
+             (if (or (fx> tag 4294967295) (fx< u 0) (fx> u 72057594037927935)) (pb-emit-fail sb)
+               (put-v56 (if (fx< tag 128) (strbuf-push-byte! sb tag) (put-v32 sb tag)) u)))))
+      (8 (if (fx>= (fx+ i 1) tlen) (pb-emit-fail sb)
+           (let ((tag (fxshr w 31)) (n (fxand (fxshr w 4) 134217727)) (off (i64-vec-ref tv (fx+ i 1))) (slen (len src)))
+             (if (or (fx< off 0) (fx> off slen) (fx> n (fx- slen off)) (fx> (fx+ n 10) rem)) (pb-emit-fail sb)
+               (strbuf-push-slice! (put-v32 (put-v32 sb tag) n) src off (fx+ off n))))))
+      (else (if (or (fx>= (fx+ i 2) tlen) (fx> 15 rem)) (pb-emit-fail sb)
+              (let* ((tag (fxand (fxshr w 4) 4294967295)) (iz (fxshr w 36)) (hi (i64-vec-ref tv (fx+ i 1))) (lo (i64-vec-ref tv (fx+ i 2))))
+                (if (or (fx< hi 0) (fx> hi 4294967295) (fx< lo 0) (fx> lo 4294967295)) (pb-emit-fail sb)
+                  (let (((s1 !strbuf) (put-v32 sb tag)))
+                    (if (fx= iz 0)
+                      (put-v64 s1 hi lo)
+                      (let* ((m (if (fx>= hi 2147483648) 4294967295 0))
+                             (zh (fxxor (fxand (fxor (fxshl hi 1) (fxshr lo 31)) 4294967295) m))
+                             (zl (fxxor (fxand (fxshl lo 1) 4294967295) m)))
+                        (put-v64 s1 zh zl))))))))))
+
+  ;; Inline dispatch to non-recursive pb-emit-cold followed by self-tail-call into pb-tape-emit-loop.
+  (defmacro pb-emit-call-cold (sb src tv i tlen rem w k)
+    `(let* ((__l0 (strbuf-len ,sb))
+            ((__sb1 !strbuf) (pb-emit-cold ,sb ,src ,tv ,i ,tlen ,rem ,w ,k))
+            (__l1 (strbuf-len __sb1)))
+       (if (fx<= __l1 __l0) __sb1
+         (let ((__adv (case ,k ((1 5 7) 1) ((0 2 3 6 8) 2) (9 (fx+ 2 (i64-vec-ref ,tv (fx+ ,i 1)))) (else 3))))
+           (pb-tape-emit-loop __sb1 ,src ,tv (fx+ ,i __adv) ,tlen (fx- ,rem (fx- __l1 __l0)))))))
+
+  ;; Flat self-tail-recursive 6-param Protobuf preorder tape emitter (direct-branch hot dispatch, u56 stores).
+  (def- pb-tape-emit-loop ((sb !strbuf) (src str) (tv i64-vec) (i i64) (tlen i64) (rem i64)) -> !strbuf
+    (cond
+      ((fx>= i tlen) sb)
+      ((fx< rem 0) (pb-emit-fail sb))
+      (t
+       (let* ((w (i64-vec-ref tv i))
+              (k (fxand w 15)))
+         (cond
+           ((fx< w 0) (pb-emit-fail sb))
+           ((fx= k 7)
+            (let* ((tag (fxand (fxshr w 4) 127))
+                   (n (fxand (fxshr w 11) 16777215))
+                   (off (fxshr w 35))
+                   (slen (len src)))
+              (cond
+                ((or (fx< off 0) (fx> off slen) (fx> n (fx- slen off)) (fx> (fx+ n 10) rem))
+                 (pb-emit-fail sb))
+                ((fx< n 128)
+                 (pb-tape-emit-loop (strbuf-push-slice! (strbuf-push-u16! sb (fxor tag (fxshl n 8))) src off (fx+ off n)) src tv (fx+ i 1) tlen (fx- rem (fx+ n 2))))
+                ((fx< n 16384)
+                 (pb-tape-emit-loop (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-u16! sb (fxor tag (fxshl (fxor 128 (fxand n 127)) 8))) (fxshr n 7)) src off (fx+ off n)) src tv (fx+ i 1) tlen (fx- rem (fx+ n 3))))
+                (t (pb-emit-call-cold sb src tv i tlen rem w k)))))
+           ((fx= k 6)
+            (if (or (fx>= (fx+ i 1) tlen) (fx> 13 rem)) (pb-emit-fail sb)
+              (let ((tag (fxshr w 36)) (hi (fxand (fxshr w 4) 4294967295)) (lo (i64-vec-ref tv (fx+ i 1))))
+                (cond
+                  ((or (fx< lo 0) (fx> lo 4294967295)) (pb-emit-fail sb))
+                  ((fx< tag 128)
+                   (let ((w56 (fxor tag (fxor (fxshl lo 8) (fxshl (fxand hi 65535) 40)))))
+                     (pb-tape-emit-loop (strbuf-push-u16! (strbuf-push-u56! sb w56) (fxshr hi 16)) src tv (fx+ i 2) tlen (fx- rem 9))))
+                  (t (pb-emit-call-cold sb src tv i tlen rem w k))))))
+           ((fx= k 1)
+            (let ((tag (fxshr w 36)) (v (fxand (fxshr w 4) 4294967295)))
+              (cond
+                ((fx> 10 rem) (pb-emit-fail sb))
+                ((and (fx< tag 128) (fx< v 128))
+                 (pb-tape-emit-loop (strbuf-push-u16! sb (fxor tag (fxshl v 8))) src tv (fx+ i 1) tlen (fx- rem 2)))
+                ((and (fx< tag 128) (fx< v 16384))
+                 (pb-tape-emit-loop (strbuf-push-byte! (strbuf-push-u16! sb (fxor tag (fxshl (fxor 128 (fxand v 127)) 8))) (fxshr v 7)) src tv (fx+ i 1) tlen (fx- rem 3)))
+                (t (pb-emit-call-cold sb src tv i tlen rem w k)))))
+           ((fx= k 0)
+            (let ((tag (fxshr w 31)) (bsz (fxand (fxshr w 4) 134217727)))
+              (cond
+                ((fx= tag 0) (pb-tape-emit-loop sb src tv (fx+ i 2) tlen rem))
+                ((fx> 10 rem) (pb-emit-fail sb))
+                ((and (fx< tag 128) (fx< bsz 128))
+                 (pb-tape-emit-loop (strbuf-push-u16! sb (fxor tag (fxshl bsz 8))) src tv (fx+ i 2) tlen (fx- rem 2)))
+                ((and (fx< tag 128) (fx< bsz 16384))
+                 (pb-tape-emit-loop (strbuf-push-byte! (strbuf-push-u16! sb (fxor tag (fxshl (fxor 128 (fxand bsz 127)) 8))) (fxshr bsz 7)) src tv (fx+ i 2) tlen (fx- rem 3)))
+                (t (pb-emit-call-cold sb src tv i tlen rem w k)))))
+           ((fx= k 5)
+            (if (fx> 9 rem) (pb-emit-fail sb)
+              (let ((tag (fxshr w 36)) (v (fxand (fxshr w 4) 4294967295)))
+                (if (fx< tag 128)
+                  (pb-tape-emit-loop (strbuf-push-u32! (strbuf-push-byte! sb tag) v) src tv (fx+ i 1) tlen (fx- rem 5))
+                  (pb-emit-call-cold sb src tv i tlen rem w k)))))
+           ((fx= k 2)
+            (if (or (fx>= (fx+ i 1) tlen) (fx> 14 rem)) (pb-emit-fail sb)
+              (let ((tag (fxshr w 4)) (sv (i64-vec-ref tv (fx+ i 1))))
+                (if (or (fx> tag 4294967295) (fx< sv -36028797018963968) (fx> sv 36028797018963967)) (pb-emit-fail sb)
+                  (let ((zz (if (fx< sv 0) (fx- (fxshl (fx- 0 sv) 1) 1) (fxshl sv 1))))
+                    (if (and (fx< tag 128) (fx>= zz 268435456) (fx< zz 4398046511104))
+                      (let ((w0 (fxor 2155905152 (fxor (fxor (fxand zz 127) (fxshl (fxand (fxshr zz 7) 127) 8))
+                                                       (fxor (fxshl (fxand (fxshr zz 14) 127) 16) (fxshl (fxand (fxshr zz 21) 127) 24)))))
+                            (r4 (fxshr zz 28)))
+                        (if (fx< r4 128)
+                          (pb-tape-emit-loop (strbuf-push-u16! (strbuf-push-u32! sb (fxor tag (fxshl (fxand w0 16777215) 8))) (fxor (fxshr w0 24) (fxshl r4 8))) src tv (fx+ i 2) tlen (fx- rem 6))
+                          (pb-tape-emit-loop (strbuf-push-u56! sb (fxor tag (fxor (fxshl w0 8) (fxor (fxshl (fxor 128 (fxand r4 127)) 40) (fxshl (fxshr r4 7) 48))))) src tv (fx+ i 2) tlen (fx- rem 7))))
+                      (pb-emit-call-cold sb src tv i tlen rem w k)))))))
+           (else (pb-emit-call-cold sb src tv i tlen rem w k)))))))
+
+  ;; Validating entry point for Protobuf preorder tape emission into a pre-sized !strbuf (clears sb on forged bounds).
+  (def pb-tape-emit ((src str) (tv i64-vec) (i i64) (tlen i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx< i 0) (fx< tlen 0) (fx> tlen (i64-vec-len tv)))
+      (strbuf-clear! sb)
+      (let* ((slen (len src)) (l0 (strbuf-len sb))
+             (words (if (fx> tlen i) (fx- tlen i) 0))
+             (slack (if (fx> words 4194304) 67108864 (fxshl words 4)))
+             (cap0 (if (fx> slen (fx- 67108864 slack)) 67108864 (fx+ slen slack))))
+        (pb-tape-emit-loop sb src tv i tlen (fx- cap0 l0)))))
+
+  ;; Inner O(1)-skip top-level field search over validated tv[i..tlen), rejecting backward/forged jumps.
+  (def- pb-tape-find-loop ((tv i64-vec) (i i64) (tlen i64) (target-num i64)) -> i64
+    (if (fx>= i tlen) -1
+      (let* ((w (i64-vec-ref tv i)) (k (fxand w 15)))
+        (case k
+          (0 (if (fx>= (fx+ i 1) tlen) -1
+               (let ((fnum (fxshr w 34)) (nxt (fxand (i64-vec-ref tv (fx+ i 1)) 67108863)))
+                 (cond ((fx= fnum target-num) i) ((or (fx> fnum target-num) (fx<= nxt i)) -1) (t (pb-tape-find-loop tv nxt tlen target-num))))))
+          ((1 5) (let ((fnum (fxshr w 39))) (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 1) tlen target-num)))))
+          (7 (let ((fnum (fxand (fxshr w 7) 15))) (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 1) tlen target-num)))))
+          ((2 3) (let ((fnum (fxshr w 7))) (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 2) tlen target-num)))))
+          (6 (let ((fnum (fxshr w 39))) (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 2) tlen target-num)))))
+          (8 (let ((fnum (fxshr w 34))) (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 2) tlen target-num)))))
+          (9 (if (fx>= (fx+ i 1) tlen) -1
+               (let ((fnum (fxshr w 34)) (cnt (i64-vec-ref tv (fx+ i 1))))
+                 (cond ((fx= fnum target-num) i)
+                       ((or (fx> fnum target-num) (fx< cnt 0) (fx> cnt (fx- tlen (fx+ i 2)))) -1)
+                       (t (pb-tape-find-loop tv (fx+ (fx+ i 2) cnt) tlen target-num))))))
+          (else (let ((fnum (fxand (fxshr w 7) 536870911)))
+                  (cond ((fx= fnum target-num) i) ((fx> fnum target-num) -1) (t (pb-tape-find-loop tv (fx+ i 3) tlen target-num)))))))))
+
+  ;; Locates top-level field target-num in tv[i..tlen) skipping submessages and packed fields in O(1); returns index or -1.
+  (def pb-tape-find-field ((tv i64-vec) (i i64) (tlen i64) (target-num i64)) -> i64
+    (if (or (fx< i 0) (fx< tlen 0) (fx> tlen (i64-vec-len tv))) -1
+      (pb-tape-find-loop tv i tlen target-num)))
+
+  ;; Counts varints in validated canonical packed uint32 slice s[p..end).
+  (def- pack-u32-cnt ((s str) (p i64) (end i64) (acc i64)) -> i64
+    (if (fx>= p end) acc
+      (pack-u32-cnt s (fx+ p 1) end (if (fx< (byte s p) 128) (fx+ acc 1) acc))))
+
+  ;; Fills out[k..] with decoded uint32 varints from validated slice s[p..end).
+  (def- pack-u32-fill ((s str) (p i64) (end i64) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= p end) out
+      (bind ((_hi i64) (lo i64) (q i64)) (rd-varint s p end)
+        (if (or (fx< q 0) (fx>= k (i64-vec-len out))) out
+          (pack-u32-fill s q end (fx+ k 1) (put out k lo))))))
+
+  ;; Decodes a canonical packed uint32 wire slice s[off..off+n) into an exact-length i64-vec in O(n).
+  (def pb-pack-u32-vec ((s str) (off i64) (n i64)) -> i64-vec
+    (let* ((end (fx+ off n)) (cnt (pack-u32-cnt s off end 0)))
+      (pack-u32-fill s off end 0 (i64-vec-make cnt 0)))))

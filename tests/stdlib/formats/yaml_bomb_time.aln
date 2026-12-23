@@ -5,7 +5,7 @@
 ;;; string-byte bomb, best of 7 runs), and that 50k-entry emit, 20k duplicate keys, and 20k repeated '<<: {}' merges
 ;;; stay strictly linear (< 500 ms each). Run with `--strict-types --caps io`.
 
-(import yaml :as y)
+(import data.yaml :as y)
 (import result :as res)
 
 ;; Builds repeated strings in O(log n) concatenations.

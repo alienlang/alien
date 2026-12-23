@@ -3,17 +3,23 @@
 Run from a Linux checkout with `build/alien` and `build/alien-run`. Choose one mostly idle logical CPU from `taskset -pc $$`, preferably with an idle SMT sibling. The runner pins every measured process to that CPU, rotates arm order every round, and does not overlap samples.
 
 ```sh
-export PATH="$PWD/build:$PATH"
-scratch=$(mktemp -d)
-# Optional: use the same compiler for the before and after driver binaries.
-mkdir "$scratch/reference"
-git archive 27e0404e lib | tar -x -C "$scratch/reference"
-build/alien --lib-dir "$scratch/reference/lib" --strict-types --caps io,fs -O2 \
-  --file bench/wire/driver.aln --bin "$scratch/before"
-./bench/wire/run.aln 0 "$scratch" "$scratch/before" 9
+(
+  set -eu
+  export PATH="$PWD/build:$PATH"
+  scratch=$(mktemp -d)
+  # Optional: build the before arm from a reference revision's own lib/ and driver with the same compiler.
+  ref=<reference revision>
+  ref_dir=$(mktemp -d "$scratch/reference.XXXXXX")
+  ref_tar=$(mktemp "$scratch/ref-tar.XXXXXX")
+  git archive "$ref" lib bench/wire/driver.aln > "$ref_tar"
+  tar -xf "$ref_tar" -C "$ref_dir"
+  build/alien --lib-dir "$ref_dir/lib" --strict-types --caps io,fs -O2 \
+    --file "$ref_dir/bench/wire/driver.aln" --bin "$scratch/before"
+  ./bench/wire/run.aln 0 "$scratch" "$scratch/before" 9
+)
 ```
 
-Replace `0` with the chosen CPU. Pass `-` instead of the reference executable to omit the before arm. Results go to a fresh `wire.*` subdirectory of `SCRATCH`. Run on an idle system for publication. The runner records the load average before and after sampling, all wall-time samples, and tool versions. No comparator imports anything beyond its language's standard library. Go module and toolchain downloads are disabled. Node and Python run via their direct binaries, not shell wrappers.
+Replace `0` with the chosen CPU. To omit the before arm, drop the `ref` through `build/alien` lines and pass `-` instead of `"$scratch/before"`. The reference revision must have `bench/wire/driver.aln` and a `lib/` that the current compiler still builds. Its driver imports the codecs under the module names of its own `lib/` (flat before Wave 3J, `data.<mod>` after it), so never pair this driver with an older `lib/`. Results go to a fresh `wire.*` subdirectory of `SCRATCH`. Run on an idle system for publication. The runner records the load average before and after sampling, all wall-time samples, and tool versions. No comparator imports anything beyond its language's standard library. Go module and toolchain downloads are disabled. Node and Python run via their direct binaries, not shell wrappers.
 
 ## Workloads
 
@@ -53,12 +59,44 @@ Set `ALIEN_OUT_JSON=bench/wire/results.json` or pass `--out-json bench/wire/resu
 
 The [differential corpus](../../tests/core/wire_diff_test.aln) emits exact Result diagnostics, decoded values and re-encoded bytes. It exercises 5,200 distinct framed inputs and their unframed variants per format, plus BigInt constructor cases. It includes short and overlong varints, malformed group ends, incompatible packing, UTF-8 boundaries, reserved tags, non-preferred float widths, indefinite CBOR, duplicate keys, and nesting and size caps.
 
-Build the corpus twice with the same compiler and compare stdout, once with `--lib-dir "$scratch/reference/lib"` and once with `--lib-dir lib`:
+Build the corpus twice with the same compiler and compare stdout: once from a reference revision with its own `lib/` and corpus (it must have `tests/core/wire_diff_test.aln` and a `lib/` that the current compiler still builds), and once from the working tree:
 
 ```sh
-build/alien --lib-dir lib --strict-types --caps io -O2 \
-  --file tests/core/wire_diff_test.aln --bin "$scratch/diff-current"
-"$scratch/diff-current" > "$scratch/current.out"
+(
+  set -eu
+  scratch=$(mktemp -d)
+  ref=<reference revision>
+  ref_dir=$(mktemp -d "$scratch/reference.XXXXXX")
+  ref_tar=$(mktemp "$scratch/ref-tar.XXXXXX")
+  git archive "$ref" lib tests/core/wire_diff_test.aln > "$ref_tar"
+  tar -xf "$ref_tar" -C "$ref_dir"
+  build/alien --lib-dir "$ref_dir/lib" --strict-types --caps io -O2 \
+    --file "$ref_dir/tests/core/wire_diff_test.aln" --bin "$scratch/diff-reference"
+  "$scratch/diff-reference" > "$scratch/reference.out"
+  build/alien --lib-dir lib --strict-types --caps io -O2 \
+    --file tests/core/wire_diff_test.aln --bin "$scratch/diff-current"
+  "$scratch/diff-current" > "$scratch/current.out"
+  python3 - "$scratch" <<'PY'
+import re, sys
+# One linear scan per transcript: quoted strings are copied verbatim; outside them, struct tags drop the data. prefix
+# and each distinct #(<number> constructor tag becomes #(T1, #(T2, ... in order of first appearance.
+tok = re.compile(rb'"(?:[^"\\]|\\.)*"?|#\((\d+)(?=[ )])|(?:(?<=[\s(\'#])|^)__struct_data\.', re.S)
+for side in ("reference", "current"):
+    data = open(sys.argv[1] + "/" + side + ".out", "rb").read()
+    ids, out, last = {}, [], 0
+    for m in tok.finditer(data):
+        if m.group(0)[:1] == b'"':
+            continue
+        out.append(data[last:m.start()])
+        out.append(b"#(T%d" % ids.setdefault(m.group(1), len(ids) + 1) if m.group(1) else b"__struct_")
+        last = m.end()
+    out.append(data[last:])
+    open(sys.argv[1] + "/" + side + ".canon", "wb").write(b"".join(out))
+PY
+  cmp "$scratch/reference.canon" "$scratch/current.canon"
+)
 ```
+
+Across Wave 3J (flat `lib/<mod>.aln` to `lib/data/<mod>.aln`) the transcripts differ in two ways that do not change behavior: struct tags print as `__struct_data.<mod>/` instead of `__struct_<mod>/`, and the numeric constructor tags printed as `#(N ...)` are compiler hashes of the module-qualified constructor names, so they change too. The Python step scans each transcript once as bytes (string payloads may hold NUL and other raw bytes). It copies quoted strings verbatim and, outside them only, rewrites `__struct_data.` to `__struct_` at the start of a token and renumbers the distinct `#(<number>` constructor tags as `#(T1`, `#(T2`, ... in order of first appearance. `cmp` therefore passes only when the two transcripts agree byte for byte up to a one-to-one renaming of constructor tags: two constructors that merge or split, or any change inside a string payload, still fail. Each recipe is one self-contained `set -eu` subshell with its own `mktemp` scratch directory (so pasting it does not exit an interactive shell, and each recipe also runs on its own); any failed step stops it before the next command, and the reference is always extracted into a fresh directory. Between two revisions with the same layout, compare the raw files.
 
 Repeat for `-O1`, `-O2`, each with `--gc-size 65536`, and `--target aarch64-linux -O2` (run the latter with `qemu-aarch64`). The corpus wrapper needs only `io` to print results; the actual library modules compile with `--caps none --strict-types`.
