@@ -4,10 +4,10 @@
 ;;; plus 50,000 mutated .xlsx ZIPs & formulas with bounded RSS.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/stdlib/formats/xlsx_hostile_test.aln --run main
 
-(import xlsx :as xlsx)
-(import xlsx_types :as xt)
-(import xlsx_write :as xw)
-(import xlsx_formula :as xf)
+(import doc.xlsx :as xlsx)
+(import doc.xlsx_types :as xt)
+(import doc.xlsx_write :as xw)
+(import doc.xlsx_formula :as xf)
 (import archive :as arc)
 (import result :as r)
 

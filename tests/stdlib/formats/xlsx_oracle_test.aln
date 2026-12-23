@@ -4,10 +4,10 @@
 ;;; Python comes from ALIEN_PYTHON_BIN, else python3 on PATH; without openpyxl it prints [SKIP] and XLSX_ORACLE_SKIP.
 ;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file tests/stdlib/formats/xlsx_oracle_test.aln --run main
 
-(import xlsx :as xlsx)
-(import xlsx_types :as xt)
-(import xlsx_write :as xw)
-(import xlsx_formula :as xf)
+(import doc.xlsx :as xlsx)
+(import doc.xlsx_types :as xt)
+(import doc.xlsx_write :as xw)
+(import doc.xlsx_formula :as xf)
 (import sh :as sh)
 (import result :as r)
 

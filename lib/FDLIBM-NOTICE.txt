@@ -79,7 +79,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 - `lib/spice_tran.aln`
 - `lib/series/stoch.aln`
 - `lib/vision_core.aln`
-- `lib/xlsx_types.aln`
+- `lib/doc/xlsx_types.aln`
 
 Original notice preserved verbatim:
 

@@ -2,12 +2,12 @@
 ;;; Every check fails on commit 80792b7d2 and passes after the fixes.
 ;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/stdlib/formats/xlsx_regress_test.aln --run main
 
-(import xlsx :as xlsx)
-(import xlsx_types :as xt)
-(import xlsx_write :as xw)
-(import xlsx_formula :as xf)
-(import xlsx_formula_parse :as xfp)
-(import xlsx_xml_stream :as xxs)
+(import doc.xlsx :as xlsx)
+(import doc.xlsx_types :as xt)
+(import doc.xlsx_write :as xw)
+(import doc.xlsx_formula :as xf)
+(import doc.xlsx_formula_parse :as xfp)
+(import doc.xlsx_xml_stream :as xxs)
 (import archive :as arc)
 (import result :as r)
 
