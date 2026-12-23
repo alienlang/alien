@@ -848,7 +848,7 @@
                  "  adm_web_seg_verify_step: () => 0, adm_web_ctl_i: () => 0,\n"
                  "  adm_web_clamp_free: () => 0n,\n"
                  "  adm_web_ctl(op, _i, _il, sc, out, cap) {\n"
-                 "    if (op === 0) { fiU8.set([9, 3, 0, 0, 0], out); return 5; }\n"
+                 "    if (op === 0) { fiU8.set([9, 4, 0, 0, 0], out); return 5; }\n"
                  "    fiU8[sc + 190000] = 0xaa; fiU8[out + cap - 1] = 0xbb;\n"
                  "    if (fiMode === 0) { fiU8[out] = 99; return 4; }\n"
                  "    return -1;\n"
@@ -1240,8 +1240,8 @@
     "  WebAssembly.Instance = oldAbi(ret);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
-    "chk(initAs(vN(2)) === 'unsupported-platform' && initAs(vN(4)) === 'unsupported-platform' && C.hasWebCodec()\n"
-    "  && initAs(vN(3)) === 'ok' && C.hasWebCodec(), 'R2: ctl ABI v2 rejected, v3 accepted at init');\n"
+    "chk(initAs(vN(3)) === 'unsupported-platform' && initAs(vN(5)) === 'unsupported-platform' && C.hasWebCodec()\n"
+    "  && initAs(vN(4)) === 'ok' && C.hasWebCodec(), 'W11T: ctl ABI v3/v5 rejected, v4 accepted at init');\n"
     "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(v1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
@@ -1253,6 +1253,64 @@
     "  'W10N: pre-MvRec web_codec.wasm fails closed at init (mixed-version)');\n"
     "C.initWebCodec(wcB);\n"))
 
+;; JS for Suite 37 part D: ctl ABI v4 raw-Number admission parity, strict bigint budgets, string ops, op 19 flag.
+(def- w11t-probe-js () -> str
+  (cat
+    "{\n"
+    "const refAdm = (u, mx, rsv, bud, nd, s2) => {\n"
+    "  if (!s2 && (typeof mx !== 'number' || Number.isNaN(mx) || !Number.isSafeInteger(u) || u < 0 || u >= mx)) return -1;\n"
+    "  if (!Number.isSafeInteger(rsv) || !Number.isSafeInteger(nd) || rsv < 0 || nd < 0) return -2;\n"
+    "  if (typeof bud !== 'number' || Number.isNaN(bud) || bud < 0) return -2;\n"
+    "  if (!s2 && Math.min(u, 2 ** 31 - 1) >= (mx === Infinity || mx > 2 ** 31 - 1 ? 2 ** 31 - 1 : (mx | 0))) return -1;\n"
+    "  const g = (x) => (x === Infinity || x >= 2 ** 60 ? 2n ** 60n - 1n : BigInt(Math.trunc(x)));\n"
+    "  return g(rsv) > g(bud) || g(nd) > g(bud) - g(rsv) ? -2 : 0;\n"
+    "};\n"
+    "const nums = [0, -0, 1, 3, 4, 4.5, 1000, 1000.7, 2 ** 31 - 1, 2 ** 31, 3e9, 2 ** 53 - 1, 2 ** 53, 2 ** 60,\n"
+    "  2 ** 62, -1, -0.5, 5e-324, NaN, Infinity, -Infinity, 4n, '4', null, undefined, {}];\n"
+    "let admBad = '';\n"
+    "for (const s2 of [false, true]) for (const a of nums) for (const b of nums) {\n"
+    "  for (const args of [[a, b, 0, 1000, 10], [1, 4, a, b, 10], [1, 4, 100, a, b]]) {\n"
+    "    const got = C.checkAdmission(...args, s2), exp = refAdm(...args, s2);\n"
+    "    if (got !== exp && !admBad) admBad = `${args.map(String)}/${s2}: ${got} != ${exp}`;\n"
+    "  }\n"
+    "}\n"
+    "chk(!admBad, `W11T: op 26 raw Number admission parity with the v3 JS reference ${admBad}`);\n"
+    "chk(C.isValidEditionId('0000000000000001') && !C.isValidEditionId('x'.repeat(17))\n"
+    "  && !C.isValidEditionId('\\ud800') && !C.isValidEditionId('') && !C.isValidEditionId(16n)\n"
+    "  && C.rpcEnum(5, 'full') === 2 && C.rpcEnum(5, 7) === -1 && C.rpcEnum(8, 'query') > 0\n"
+    "  && C.isEngineFileName('log-1.adml') && !C.isEngineFileName('x'.repeat(33)),\n"
+    "  'W11T: string enum/check ops 4/5 via the shared mvSer path');\n"
+    "chk(C.checkSyncPolicy(false, 'x', 1, 7, null).ok && C.checkSyncPolicy(true, 'x', 1n).inDir === 2\n"
+    "  && C.checkSyncPolicy(true, undefined, 0, 2, 1).outDir === 1 && C.checkSyncPolicy(true, null, 0n, 7).rc === -3\n"
+    "  && C.checkSyncPolicy(false, null, 0n, {}, null).rc === -1 && C.checkSyncPolicy(true, 1, 1n, NaN).rc === -1,\n"
+    "  'W11T: op 36 raw reqSealed/direction args (non-bool reqSealed unset, unserializable dirs rejected)');\n"
+    "const insp = (f) => C.wcCtl(19, ['0000000000000001', 'db', 1, 1, 0, 0, null, null, null, null, null, null, f]);\n"
+    "chk(insp(true).stateId !== insp(false).stateId && insp(['log-2.adml']).stateId === insp(false).stateId\n"
+    "  && insp(1).stateId === insp(false).stateId, 'W11T: op 19 takes a postCreate MvBool (file lists ignored)');\n"
+    "const mem = mkMem(), h = new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks,\n"
+    "  enforceSyncHandleProbe: false });\n"
+    "const tb = [{ id: 1n, name: 't', version: 1n, pkColumn: 'id', columns: [{ id: 1n, name: 'id', type: 'i64' }] }];\n"
+    "const mk = (o) => h.create({ name: 'w11t', profile: 'core', wasmBytes: coreBytes, tables: tb, ...o });\n"
+    "const m0 = C.webCodecMemoryBytes(), codes = [];\n"
+    "for (const o of [{ heapBudget: 65536 }, { gcHeadroom: 4096 }, { replicaId: 7 }, { heapBudget: -1n },\n"
+    "  { replicaId: 2n ** 60n }, { gcHeadroom: -1n }, { heapBudget: 'x'.repeat(8 << 20) },\n"
+    "  { heapBudget: 1, durabilityMode: 'z'.repeat(8 << 20) }, { heapBudget: 1, durabilityMode: Symbol('x') }]) {\n"
+    "  try { await mk(o); codes.push('ok'); } catch (e) { codes.push(e.code + ':' + (e.message.length < 128)); }\n"
+    "}\n"
+    "chk(codes.every((c) => c === 'bad-argument:true') && h.admission.usedSlots === 0\n"
+    "  && C.webCodecMemoryBytes() === m0 && C.checkAdmission(4, 4.5, 0, NaN, 0) === -2\n"
+    "  && C.checkSyncPolicy(true, {}, 0n).ok === true,\n"
+    "  `W11T: op 33/26/36 fail closed with bounded msgs (${codes})`);\n"
+    "await mk({});\n"
+    "let gcE = '';\n"
+    "try { await h.open({ name: 'w11t', profile: 'core', wasmBytes: coreBytes, gcHeadroom: 4096 }); }\n"
+    "catch (e) { gcE = e.code; }\n"
+    "const db = await h.open({ name: 'w11t', profile: 'core', wasmBytes: coreBytes, gcHeadroom: 4096n });\n"
+    "chk(gcE === 'bad-argument' && db.readOnly === false && h.admission.usedSlots === 1,\n"
+    "  'W11T: op 34 strict u60 bigint gcHeadroom -> bad-argument');\n"
+    "await h.close(db.dbId);\n"
+    "}\n"))
+
 ;; Run Suite 37 Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation regressions.
 (def- run-w10n-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
   (let* ((url (cat "file://" root "/ext/db_mobile/web/"))
@@ -1263,7 +1321,7 @@
                  "const wd = process.argv[1], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
                  "const coreBytes = new Uint8Array(fs.readFileSync(wd + '/profile_core.wasm'));\n"
                  "C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
-                 (mk-mem-js) (w10n-probe-codec-js) (w10n-probe-abi-js) (w10n-probe-live-js)
+                 (mk-mem-js) (w10n-probe-codec-js) (w10n-probe-abi-js) (w10n-probe-live-js) (w11t-probe-js)
                  "console.log('W10N_OK');\n"))
          (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir) "")))
     (chk (and (fx= (at res 0) 0) (s/contains (at res 1) "W10N_OK"))

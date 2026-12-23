@@ -132,13 +132,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 3): older (v1/v2) or trapping codecs fail closed here, never at first use.
+  // Op 0 ABI probe ([] -> MvU32 4): older (v1/v2/v3) or trapping codecs fail closed here, never at first use.
   let r = -1, ok = false;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = r === 5 ? wcU8(w, outPtr, 5) : null;
-    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 3;
+    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 4;
   } catch { ok = false; }
   if (!ok) { teardownWc(w); throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`); }
   return w;
@@ -484,19 +484,9 @@ function decodeMsg(raw, isReq, budget = ADMP_MAX_HEAP_BYTES) {
 }
 export const admqDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, true, b);
 export const admrDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, false, b);
-const strCtl = (op, k, s, max) => {
-  requireWc(); const bl = typeof s === 'string' && s.length > 0 ? utf8LenWithin(s, max) : -1;
-  if (bl <= 0) return undefined;
-  const tot = 19 + bl;
-  return wcCall((w) => {
-    const d = wcU8(w, w.ioPtr, tot);
-    d[0] = 7; writeU32LE(d, 1, 2); d[5] = 3; writeU32LE(d, 6, k >>> 0); writeU32LE(d, 10, 0);
-    d[14] = 5; writeU32LE(d, 15, bl); te.encodeInto(s, d.subarray(19, tot));
-    try { return wcCtlExec(w, op, w.ioPtr, WC_CTL_IN_CAP, null, tot, 0, 0); }
-    finally { zeroSpan(w.e, w.ioPtr, w.ioCap, tot); }
-  });
-};
 const chkS = (s, max) => typeof s === 'string' && s.length > 0 && utf8LenWithin(s, max) > 0;
+// Ops 4/5 take [kind Number, MvStr] via the wiped mvSer pool; non-string, empty, ill-formed or over-max -> undefined.
+const strCtl = (op, k, s, max) => (requireWc(), chkS(s, max) ? wcCtl(op, [k, s]) : undefined);
 export const rpcEnum = (k, s) => { const r = strCtl(4, k, s, 64); return r === undefined ? -1 : Number(r); };
 export const durModeFromName = (n) => {
   const m = rpcEnum(5, n); if (m < 0) throw dbErr('bad-argument', `durability mode: ${n}`); return m;
@@ -592,14 +582,12 @@ export function inspectEditionWasm(expEd, expName, aCls, sCls, m) {
     const k = r?.kind, b = k === 'ok' ? r.bytes : null; if (k === 'unreadable') fl |= 1 << i;
     return b instanceof Uint8Array && b.byteLength <= ADMN_SLOT_BYTES ? b : null;
   });
-  let fArg = filesLv?.kind === 'ok' ? filesLv.files : null;
-  if (Array.isArray(fArg) && fArg.length > 4096) {
-    let hit = false;
-    for (let i = 0; i < fArg.length && !hit; i += 4096) hit = wcCtl(5, [9n, fArg.slice(i, i + 4096)]) === true;
-    fArg = hit ? ['log-2.adml'] : [];
-  }
+  // Op 5 kind 9 scans the listing in 4096-name chunks (O(1) per chunk call); op 19 takes only the hit flag.
+  const names = filesLv?.kind === 'ok' && Array.isArray(filesLv.files) ? filesLv.files : [];
+  let hit = false;
+  for (let i = 0; i < names.length && !hit; i += 4096) hit = wcCtl(5, [9n, names.slice(i, i + 4096)]) === true;
   const r = wcCtl(19, [expEd, expName, aCls & 0xff, sCls & 0xff, fl, log1Stat?.kind === 'size' ? log1Stat.size : 0,
-    ...rvB.slice(0, 5), rvB[7], fArg]);
+    ...rvB.slice(0, 5), rvB[7], hit]);
   if (!r) throw dbErr('persist-failed', 'inspect edition');
   return r;
 }
@@ -618,14 +606,10 @@ export const planOpenPolicy = (fl, dm, dc, ac, sm = 0, sc = 0, rh = 0n, sh = 0n)
   if (r == null) throw dbErr('bad-argument', 'planOpenPolicy'); return Number(r);
 };
 export const checkCkptChunk = (o, c, t, e, mx, d) => Number(wcCtlIn(25, [o, c, t, e, mx, Boolean(d)]) ?? -1);
+// Wasm op 26 checks raw Numbers (exact u/rsv/nd, truncated u60-saturated mx/bud); mvSer needs finite values.
 export function checkAdmission(u, mx, rsv, bud, nd, s2 = false) {
-  requireWc();
-  if (!s2 && (typeof mx !== 'number' || Number.isNaN(mx) || !Number.isSafeInteger(u) || u < 0 || u >= mx)) return -1;
-  if (!Number.isSafeInteger(rsv) || !Number.isSafeInteger(nd) || rsv < 0 || nd < 0) return -2;
-  if (typeof bud !== 'number' || Number.isNaN(bud) || bud < 0) return -2;
-  const effU = Math.min(u, 0x7fffffff), effMx = mx === Infinity || mx > 0x7fffffff ? 0x7fffffff : (mx | 0);
-  const u60 = (x) => (x === Infinity || x >= 0x1000000000000000 ? U60_MAX : BigInt(Math.trunc(x)));
-  return Number(wcCtl(26, [effU, effMx, u60(rsv), u60(bud), u60(nd), Boolean(s2)]));
+  const f = (x) => (typeof x !== 'number' || Number.isNaN(x) || x === -Infinity ? null : Math.min(x, 2 ** 60));
+  return Number(wcCtl(26, [...[u, mx, rsv, bud, nd].map(f), Boolean(s2)]));
 }
 export function clampFreeSpace(q, u, w = 0n) {
   requireWc();
@@ -634,10 +618,10 @@ export function clampFreeSpace(q, u, w = 0n) {
   const a = q <= U60_MAX && u <= U60_MAX ? [q, u] : [d <= 0n ? 0n : d > U60_MAX ? U60_MAX : d, 0n];
   return wcCall((c) => c.e.adm_web_clamp_free(a[0], a[1], wC));
 }
-// Wasm op 36 resolves role (0/1 bigint or Number) and default/explicit directions (any non-1/2 is invalid).
+// Wasm op 36 resolves role (0/1 bigint or Number), reqSealed (non-bool is unset) and null/1/2 (else invalid) dirs.
 export function checkSyncPolicy(dbS, reqS, role, inD, outD) {
-  const d = (x) => (x == null ? null : x === 1 || x === 2 ? x : 0), rq = typeof reqS === 'boolean' ? reqS : null;
-  const r = Number(wcCtlIn(36, [Boolean(dbS), rq, role, d(inD), d(outD)]) ?? -1);
+  const rs = reqS === true || reqS === false ? reqS : null;
+  const r = Number(wcCtlIn(36, [Boolean(dbS), rs, role, inD ?? null, outD ?? null]) ?? -1);
   return r >= 0 ? { ok: true, inDir: r & 255, outDir: r >>> 8 } : { ok: false, rc: r };
 }
 export const RPC_SPEC = [
