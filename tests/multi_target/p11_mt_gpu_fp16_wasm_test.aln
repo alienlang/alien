@@ -260,9 +260,9 @@
          (s2 (p11-android-real-link s1 tmp src)))
     (if (fx= (len cc) 0)
       (p11-record s2 "SKIP" "Android -D__ANDROID__ C99 build of rt_vulkan_ops.c + rt_vulkan_dispatch.c: no C compiler")
-      (let* ((c1 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+      (let* ((c1 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
                                 "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/vk_ops_and.o"))))
-             (c2 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+             (c2 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
                                 "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/vk_disp_and.o")))))
         (p11-check s2 "Android -D__ANDROID__ -std=c99 -Wall -Wextra -Werror: rt_vulkan_ops.c + rt_vulkan_dispatch.c"
           (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)) (s/trunc (cat (nth 2 c1) (nth 2 c2)) 400 "..."))))))
@@ -788,11 +788,17 @@
                                 "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                 "--out" spv-o "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
                  em))
-           (s-em (p11-check st "Emit Pure-Alien SPIR-V overlay (rt_vulkan_spirv_gen.h + vulkan_spirv_leaves.o)"
-                   (and (fx= (nth 0 em) 0) (fx= (nth 0 el) 0)) (s/trunc (cat (nth 2 em) (nth 2 el)) 400 "...")))
+           (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))
+           (ev (if (fx= (nth 0 el) 0)
+                 (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
+                                "--visibility" "hidden" "--out" vkops-o "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
+                 el))
+           (s-em (p11-check st "Emit Pure-Alien SPIR-V overlay (rt_vulkan_spirv_gen.h + vulkan_spirv_leaves.o + rt_vulkan_ops_leaves.o)"
+                   (and (fx= (nth 0 em) 0) (fx= (nth 0 el) 0) (fx= (nth 0 ev) 0)) (s/trunc (cat (nth 2 em) (nth 2 el) (nth 2 ev)) 400 "...")))
            (b (p11-run (list cc "-std=c99" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                             "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir)
-                             "-Iext/ml" csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" spv-o "-o" exe "-ldl" "-lm")))
+                             "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" gen-dir)
+                             "-Iext/ml" csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" spv-o vkops-o "-o" exe "-ldl" "-lm")))
            (s0 (p11-check s-em "Vulkan C99 -Wall -Wextra -Werror harness build (rt_vulkan_ops.c + rt_vulkan_dispatch.c)"
                  (fx= (nth 0 b) 0) (s/trunc (nth 2 b) 400 "..."))))
       (if (not (fx= (nth 0 b) 0))

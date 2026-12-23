@@ -415,12 +415,12 @@
            (o-obj (cat tmp "/rt_vk_ops_and.o"))
            (c1 (if (fx= (nth 0 cg) 0)
                  (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" spv-dir)
+                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" spv-dir)
                                  "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj) "")
                  cg))
            (c2 (if (fx= (nth 0 cg) 0)
                  (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" spv-dir)
+                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" spv-dir)
                                  "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj) "")
                  cg))
            (s0 (mt-check st "SDK-free Vulkan ML C99 compile with -D__ANDROID__ (zero <vulkan/...> headers)"
