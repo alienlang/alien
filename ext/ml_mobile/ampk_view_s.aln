@@ -1,9 +1,66 @@
-;;; AMPK PLAN geometry. The structural checker admits nonempty buffer rows with 0 < width <= stride.
+;;; AMPK v1 tensor and PLAN geometry. Buffer rows must have 0 < width <= stride.
 ;;; Operand checks pin one stride per buffer and validate each end before testing aliasing or initialization.
 
 ;; Shared by the native archive and the freestanding Wasm32 validator.
 (def xa-mlm-view-src ()
   '(
+    ;; One block geometry for Appendix A.3 tensor records and Section 6.2 views. No tensor means a buffer;
+    ;; no view means validate storage. Return the first failing format check, or zero for success.
+    (def ampk_view_check ((e (slice u8)) (v (slice u8))) -> i64
+      (if (= (len e) 0)
+        (progn
+          (if (< (len v) 32) (return 87))
+          (let ((width i64 (load-u32 v 20)))
+            (if (or (= width 0) (> width (load-u32 v 16)) (u>= (load-u64 v 8) 281474976710656)) (return 87)))
+          (return 0)))
+      (if (< (len e) 64) (return 62))
+      ;; Bytes per block indexed by dtype, packed in two immediates for relocation-free native objects.
+      ;; 0..7: F32=4, F16=2, Q4_0=18. 8..15: Q8_0=34, Q4_K=144, Q6_K=210. Holes are invalid.
+      (let* ((dt i64 (load-u16 e 4)) (layout i64 (load-u16 e 6)) (d0 i64 (load-u32 e 16))
+             (sizes i64 (if (< dt 8) 0x120204 0x00d2009000000022))
+             (bytes i64 (bit-and (shr sizes (* 8 (bit-and dt 7))) 255))
+             (shift i64 (if (< dt 2) 0 (if (< dt 12) 5 8))) (nb i64 (shr d0 shift))
+             (rows i64 1) (k i64 0) (scale i64 0))
+        (if (or (>= dt 16) (= bytes 0)) (return 62))
+        ;; Views follow tensor validation. Interleaved and split layouts require the entire tensor.
+        (if (!= (len v) 0)
+          (progn
+            (if (< (len v) 32) (return 87))
+            (let ((total i64 (* (* (load-u32 e 20) (load-u32 e 24)) (load-u32 e 28))) (size i64 (* nb bytes))
+                  (off i64 (load-u64 v 8)) (st i64 (load-u32 v 16)) (w i64 (load-u32 v 20)) (n i64 (load-u32 v 24)))
+              (if (!= layout 0)
+                (progn
+                  (if (or (!= off 0) (!= st 0) (!= w 0) (!= n total)) (return 87))
+                  (return 0)))
+              (if (or (= size 0) (!= st size) (!= w size)) (return 87))
+              (let ((first i64 (udiv off size)))
+                (if (or (!= (* first size) off) (u> first total) (u> n (- total first))) (return 87)))
+              (return 0))))
+        (if (!= layout 0)
+          (if (if (= shift 5) (> layout 2) (or (!= shift 8) (!= layout 3))) (return 62)))
+        (let ((rank i64 (load-u32 e 8)))
+          (if (or (u>= (- rank 1) 4) (!= (shl nb shift) d0)) (return 63))
+          (while (< k 4)
+            (let ((dim i64 (load-u32 e (+ 16 (* 4 k)))))
+              (if (or (u>= (- dim 1) 2147483647) (and (>= k rank) (!= dim 1))) (return 63)))
+            (set! k (+ k 1))))
+        ;; Each pair of positive dimensions fits 62 bits. One division bounds the entire product.
+        (let ((d1 i64 (load-u32 e 20)) (planes i64 (* (load-u32 e 24) (load-u32 e 28))))
+          (if (> (* d0 d1) (udiv 281474976710655 planes)) (return 63))
+          (set! rows (* d1 planes)))
+        ;; Split out scale bytes from the GGUF block. Only I4 and I8 pad rows to a tile boundary.
+        (if (!= layout 0)
+          (if (= layout 3)
+            (set! scale (if (= dt 12) 16 18))
+            (let ((mask i64 (if (= layout 1) 3 7)))
+              (set! rows (bit-and (+ rows mask) (bit-not mask)))
+              (set! scale 2))))
+        ;; Fewer than 2^48 elements: even F32 or seven extra padded rows fit u64 before the final cap.
+        (let* ((blocks i64 (* rows nb)) (q i64 (* blocks (- bytes scale))) (sc i64 (* blocks scale)))
+          (if (or (>= q 281474976710656) (!= q (load-u64 e 40)) (!= sc (load-u64 e 56))
+                  (and (= sc 0) (!= (load-u64 e 48) 0))) (return 64)))
+        (return 0)))
+
     ;; Checked exclusive end. The span of u32 rows fits u64 even at maximum stride; reject before adding off.
     (def ampk_view_end ((off i64) (st i64) (w i64) (n i64)) -> i64
       (let ((span i64 (+ (* (- n 1) st) w)))

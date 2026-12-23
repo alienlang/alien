@@ -122,23 +122,7 @@ int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm
         (rc = check_caps(out, diag)) != AMPK_OK || (rc = check_meta_counts(out, diag)) != AMPK_OK) return rc;
     return check_meta_fields(out, diag);
 }
-static int layout_allowed(uint32_t dt, uint32_t layout) {
-    if (dt == AMPK_DT_F32 || dt == AMPK_DT_F16) return layout == AMPK_LAYOUT_GGUF;
-    if (dt == AMPK_DT_Q4_0 || dt == AMPK_DT_Q8_0) return layout <= AMPK_LAYOUT_I8;
-    return layout == AMPK_LAYOUT_GGUF || layout == AMPK_LAYOUT_SPLIT;
-}
 static int inside(uint64_t off, uint64_t size, uint64_t s_off, uint64_t s_size) { return off >= s_off && size <= s_size && off - s_off <= s_size - size; }
-static void tensor_sizes(uint32_t dt, uint32_t layout, uint64_t d0, uint64_t rows, uint64_t *q, uint64_t *sc) {
-    uint32_t elems = 1, bytes = 1; ampk_block_geometry(dt, &elems, &bytes); uint64_t nb = d0 / elems; *sc = 0;
-    if (layout == AMPK_LAYOUT_GGUF) *q = ampk_mul48(rows, ampk_mul48(nb, bytes));
-    else if (layout == AMPK_LAYOUT_I4 || layout == AMPK_LAYOUT_I8) {
-        uint64_t r = layout == AMPK_LAYOUT_I4 ? 4 : 8, bq = dt == AMPK_DT_Q4_0 ? 16 : 32, blocks = ampk_mul48(rows > AMPK_VALUE_LIMIT ? UINT64_MAX : ((rows + r - 1) / r) * r, nb);
-        *q = ampk_mul48(blocks, bq); *sc = ampk_mul48(blocks, 2);
-    } else {
-        uint64_t head = dt == AMPK_DT_Q4_K ? 16 : 18, quant = dt == AMPK_DT_Q4_K ? 128 : 192, blocks = ampk_mul48(rows, nb);
-        *q = ampk_mul48(blocks, quant); *sc = ampk_mul48(blocks, head);
-    }
-}
 static int check_spans(const uint8_t *sec, uint32_t ntensors, uint32_t nspans, uint64_t wsize, ampk_diag *d) {
     uint64_t prev_end = 0; const uint8_t *s0 = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * ntensors;
     for (uint32_t i = 0; i < nspans; i++) {
@@ -152,21 +136,11 @@ static int check_spans(const uint8_t *sec, uint32_t ntensors, uint32_t nspans, u
 }
 static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns, ampk_diag *d) {
     const uint8_t *e = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * i;
-    uint32_t dt = ampk_le16(e + 4), layout = ampk_le16(e + 6), ndims = ampk_le32(e + 8), span = ampk_le32(e + 12), elems, bytes;
+    uint32_t span = ampk_le32(e + 12);
     uint64_t qoff = ampk_le64(e + 32), qsize = ampk_le64(e + 40), soff = ampk_le64(e + 48), ssize = ampk_le64(e + 56);
     if (ampk_le32(e) != i) return REJ(TENSOR_ID, i);
-    if (!ampk_block_geometry(dt, &elems, &bytes) || !layout_allowed(dt, layout)) return REJ(TENSOR_TYPE, i);
-    if (ndims < 1 || ndims > 4) return REJ(TENSOR_DIMS, i);
-    uint64_t rows = 1, d0 = ampk_le32(e + 16), want_q, want_s;
-    for (uint32_t k = 0; k < 4; k++) {
-        uint32_t dim = ampk_le32(e + 16 + 4 * k);
-        if (dim < 1 || dim > AMPK_DIM_MAX || (k >= ndims && dim != 1) || (k == 0 && dim % elems != 0)) return REJ(TENSOR_DIMS, i);
-        if (k > 0) rows = ampk_mul48(rows, dim);
-    }
-    if (ampk_mul48(rows, d0) == UINT64_MAX) return REJ(TENSOR_DIMS, i);
-    tensor_sizes(dt, layout, d0, rows, &want_q, &want_s);
-    if (want_q == UINT64_MAX || want_s == UINT64_MAX || qsize != want_q || ssize != want_s ||
-        (want_s == 0 && soff != 0)) { return REJ(TENSOR_SIZE, i); }
+    uint32_t check = (uint32_t)ampk_view_check(e, AMPK_TENSOR_ENTRY, NULL, 0);
+    if (check) return ampk_reject(d, check, i);
     if (qoff % AMPK_ARRAY_ALIGN != 0 || soff % AMPK_ARRAY_ALIGN != 0) return REJ(TENSOR_ALIGN, i);
     if (span >= ns) return REJ(TENSOR_SPAN, i);
     const uint8_t *s = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * nt + (uint64_t)AMPK_SPAN_ENTRY * span;
