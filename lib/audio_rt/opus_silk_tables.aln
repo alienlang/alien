@@ -841,46 +841,91 @@
   (def silk-resamp-new () -> SilkResampState
     (make-silkresampstate (i64-vec-make 6 0) (i64-vec-make 8 0) (i64-vec-make 16 0)))
 
-  ;; 3-stage allpass 2x upsampler (`silk_resampler_private_up2_HQ`) writing into `buf[8 .. 8 + 2*len)`.
-  (def- up2-hq-loop ((in i64-vec) (in-off i64) (k i64) (n i64) (s0 i64) (s1 i64) (s2 i64)
-                     (s3 i64) (s4 i64) (s5 i64) (buf !i64-vec)) -> (values i64-vec i64-vec)
-    (if (fx>= k n)
-      (values buf (i64-vec-from-list (list s0 s1 s2 s3 s4 s5)))
-      (let* ((in32 (fxshl (i64-vec-ref in (fx+ in-off k)) 10))
-             ;; Even branch: 1746, 14986, -26453
-             (y0 (fx- in32 s0)) (x0 (silk-smulwb y0 1746)) (o0 (fx+ s0 x0)) (ns0 (fx+ in32 x0))
-             (y1 (fx- o0 s1)) (x1 (silk-smulwb y1 14986)) (o1 (fx+ s1 x1)) (ns1 (fx+ o0 x1))
-             (y2 (fx- o1 s2)) (x2 (silk-smlawb y2 y2 -26453)) (ev (fx+ s2 x2)) (ns2 (fx+ o1 x2))
-             (ev16 (silk-sat16 (silk-rshift-round ev 10)))
-             ;; Odd branch: 6854, 25769, -9994
-             (y3 (fx- in32 s3)) (x3 (silk-smulwb y3 6854)) (o3 (fx+ s3 x3)) (ns3 (fx+ in32 x3))
-             (y4 (fx- o3 s4)) (x4 (silk-smulwb y4 25769)) (o4 (fx+ s4 x4)) (ns4 (fx+ o3 x4))
-             (y5 (fx- o4 s5)) (x5 (silk-smlawb y5 y5 -9994)) (od (fx+ s5 x5)) (ns5 (fx+ o4 x5))
-             (od16 (silk-sat16 (silk-rshift-round od 10)))
-             (p (fx+ 8 (fxshl k 1))))
-        (up2-hq-loop in in-off (fx+ k 1) n ns0 ns1 ns2 ns3 ns4 ns5
-                     (i64-vec-set (i64-vec-set buf p ev16) (fx+ p 1) od16)))))
+  ;; Zero-call signed s32 extraction from unboxed u64 (bias + 2^31 & 0xFFFFFFFF - 2^31: exact for negatives, zero BigInt/Wasm bloat).
+  (defmacro u64->s32 (x)
+    `(let ((u# (u64-and (u64+ ,x 2147483648) 4294967295)))
+       (fx- (if (fixnump u#) u# 0) 2147483648)))
 
-  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), writing directly into `out[out-off..]`.
-  (def- fir12-loop ((buf i64-vec) (fir i64-vec) (idx-q16 i64) (max-q16 i64) (inc-q16 i64)
-                    (oi i64) (out-len i64) (out !i64-vec) (out-off i64)) -> !i64-vec
-    (if (or (fx>= oi out-len) (fx>= idx-q16 max-q16))
+  ;; 3-stage allpass 2x upsampler (`silk_resampler_private_up2_HQ`) writing into `buf[8 .. 8 + 2*len)` (buf param #0,
+  ;; unboxed u64 allpass arithmetic -> zero fixnum boxing, zero `jo` overflow checks).
+  (def- up2-hq-loop ((buf !i64-vec) (in i64-vec) (k i64) (in-end i64) (p i64)
+                     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> (values i64-vec i64-vec)
+    (if (fx>= k in-end)
+      (values buf (i64-vec-from-list (list s0 s1 s2 s3 s4 s5)))
+      (let* ((in32 (u64-shl (u64 (i64-vec-ref in k)) 10))
+             ;; Even branch: 1746, 14986, -26453 (exact s32 * s16 >> 16 in unboxed u64).
+             (us0 (u64 s0))
+             (us1 (u64 s1))
+             (us2 (u64 s2))
+             (y0 (u64- in32 us0))
+             (x0 (u64-sar (u64* y0 1746) 16))
+             (o0 (u64+ us0 x0))
+             (ns0 (u64+ in32 x0))
+             (y1 (u64- o0 us1))
+             (x1 (u64-sar (u64* y1 14986) 16))
+             (o1 (u64+ us1 x1))
+             (ns1 (u64+ o0 x1))
+             (y2 (u64- o1 us2))
+             (x2 (u64+ y2 (u64-sar (u64* y2 (u64 -26453)) 16)))
+             (ev (u64+ us2 x2))
+             (ns2 (u64+ o1 x2))
+             (evr (u64->s32 (u64-sar (u64+ (u64-sar ev 9) 1) 1)))
+             (ev16
+               (cond
+                 ((fx> evr 32767) 32767)
+                 ((fx< evr -32768) -32768)
+                 (t evr)))
+             ;; Odd branch: 6854, 25769, -9994
+             (us3 (u64 s3))
+             (us4 (u64 s4))
+             (us5 (u64 s5))
+             (y3 (u64- in32 us3))
+             (x3 (u64-sar (u64* y3 6854) 16))
+             (o3 (u64+ us3 x3))
+             (ns3 (u64+ in32 x3))
+             (y4 (u64- o3 us4))
+             (x4 (u64-sar (u64* y4 25769) 16))
+             (o4 (u64+ us4 x4))
+             (ns4 (u64+ o3 x4))
+             (y5 (u64- o4 us5))
+             (x5 (u64+ y5 (u64-sar (u64* y5 (u64 -9994)) 16)))
+             (od (u64+ us5 x5))
+             (ns5 (u64+ o4 x5))
+             (odr (u64->s32 (u64-sar (u64+ (u64-sar od 9) 1) 1)))
+             (od16
+               (cond
+                 ((fx> odr 32767) 32767)
+                 ((fx< odr -32768) -32768)
+                 (t odr))))
+        (up2-hq-loop (i64-vec-set (i64-vec-set buf p ev16) (fx+ p 1) od16)
+                     in (fx+ k 1) in-end (fx+ p 2)
+                     (u64->s32 ns0) (u64->s32 ns1) (u64->s32 ns2) (u64->s32 ns3) (u64->s32 ns4) (u64->s32 ns5)))))
+
+  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), 8 params with `out` at
+  ;; param #0, hoisted `len(fir) >= 48` proof, and unboxed `u64` 8-tap MAC (zero `imulq $8`, zero `jo` checks).
+  (def- fir12-loop ((out !i64-vec) (buf i64-vec) (fir i64-vec) (idx-q16 i64) (max-q16 i64) (inc-q16 i64)
+                    (oi i64) (out-end i64)) -> !i64-vec
+    (if (or (fx>= oi out-end) (fx>= idx-q16 max-q16) (fx< (i64-vec-len fir) 48))
       out
-      (let* ((ti (silk-smulwb (fxand idx-q16 65535) 12))
+      (let* ((ti (fxshr (fx* (fxand idx-q16 65535) 12) 16))
              (bi (fxshr idx-q16 16))
              (t0 (fxshl ti 2))
              (t1 (fxshl (fx- 11 ti) 2))
-             (acc (fx+ (fx+ (fx* (i64-vec-ref buf bi) (i64-vec-ref fir t0))
-                            (fx* (i64-vec-ref buf (fx+ bi 1)) (i64-vec-ref fir (fx+ t0 1))))
-                       (fx+ (fx+ (fx* (i64-vec-ref buf (fx+ bi 2)) (i64-vec-ref fir (fx+ t0 2)))
-                                 (fx* (i64-vec-ref buf (fx+ bi 3)) (i64-vec-ref fir (fx+ t0 3))))
-                            (fx+ (fx+ (fx* (i64-vec-ref buf (fx+ bi 4)) (i64-vec-ref fir (fx+ t1 3)))
-                                      (fx* (i64-vec-ref buf (fx+ bi 5)) (i64-vec-ref fir (fx+ t1 2))))
-                                 (fx+ (fx* (i64-vec-ref buf (fx+ bi 6)) (i64-vec-ref fir (fx+ t1 1)))
-                                      (fx* (i64-vec-ref buf (fx+ bi 7)) (i64-vec-ref fir t1)))))))
-             (s (silk-sat16 (silk-rshift-round acc 15))))
-        (fir12-loop buf fir (fx+ idx-q16 inc-q16) max-q16 inc-q16 (fx+ oi 1) out-len
-                    (i64-vec-set out (fx+ out-off oi) s) out-off))))
+             (acc (u64+ (u64+ (u64* (u64 (i64-vec-ref buf bi)) (u64 (i64-vec-ref fir t0)))
+                              (u64* (u64 (i64-vec-ref buf (fx+ bi 1))) (u64 (i64-vec-ref fir (fx+ t0 1)))))
+                        (u64+ (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 2))) (u64 (i64-vec-ref fir (fx+ t0 2))))
+                                    (u64* (u64 (i64-vec-ref buf (fx+ bi 3))) (u64 (i64-vec-ref fir (fx+ t0 3)))))
+                              (u64+ (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 4))) (u64 (i64-vec-ref fir (fx+ t1 3))))
+                                          (u64* (u64 (i64-vec-ref buf (fx+ bi 5))) (u64 (i64-vec-ref fir (fx+ t1 2)))))
+                                    (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 6))) (u64 (i64-vec-ref fir (fx+ t1 1))))
+                                          (u64* (u64 (i64-vec-ref buf (fx+ bi 7))) (u64 (i64-vec-ref fir t1))))))))
+             (sr (u64->s32 (u64-sar (u64+ (u64-sar acc 14) 1) 1)))
+             (s
+               (cond
+                 ((fx> sr 32767) 32767)
+                 ((fx< sr -32768) -32768)
+                 (t sr))))
+        (fir12-loop (i64-vec-set out oi s) buf fir (fx+ idx-q16 inc-q16) max-q16 inc-q16 (fx+ oi 1) out-end))))
 
   ;; Copy `n` elements `src[s-off..+n)` into `dst[d-off..+n)`.
   (def- copy-n ((dst !i64-vec) (d-off i64) (src i64-vec) (s-off i64) (i i64) (n i64)) -> !i64-vec
@@ -896,9 +941,9 @@
              ((b0 !i64-vec) (copy-n (i64-vec-make (fx+ (fxshl n 1) 8) 0) 0 sf 0 0 8))
              (out-n (fx* n ratio)))
         (bind (buf1 si1)
-          (up2-hq-loop in in-off 0 n (i64-vec-ref si 0) (i64-vec-ref si 1) (i64-vec-ref si 2)
-                       (i64-vec-ref si 3) (i64-vec-ref si 4) (i64-vec-ref si 5) b0)
-          (let* (((out1 !i64-vec) (fir12-loop buf1 fir 0 (fxshl n 17) inc-q16 0 out-n out out-off))
+          (up2-hq-loop b0 in in-off (fx+ in-off n) 8 (i64-vec-ref si 0) (i64-vec-ref si 1) (i64-vec-ref si 2)
+                       (i64-vec-ref si 3) (i64-vec-ref si 4) (i64-vec-ref si 5))
+          (let* (((out1 !i64-vec) (fir12-loop out buf1 fir 0 (fxshl n 17) inc-q16 out-off (fx+ out-off out-n)))
                  (sf1 (copy-n (i64-vec-make 8 0) 0 buf1 (fxshl n 1) 0 8)))
             (resamp-batches in (fx+ in-off n) (fx- rem n) batch inc-q16 ratio fir si1 sf1
                             out1 (fx+ out-off out-n)))))))

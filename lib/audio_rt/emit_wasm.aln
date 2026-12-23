@@ -843,23 +843,29 @@
            ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (direct-out-wires-p (cdr ows) (fx+ ch 1) co)))
            (_ nil)))))
 
-  ;; Zero-seed `_adsp_io_out[0..co-1][fr]` to exact `+0.0f` (`0x00000000`).
-  (def- emit-zero-io-out! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (ch i64) (co i64) (l-fr i64)) -> !strbuf
+  ;; Zero-seed `_adsp_io_out[0..co-1]` at byte offset `l-off` using 4-wide `v128.store 0`.
+  (def- emit-zero-io-out-v4! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (ch i64) (co i64) (l-off i64) (zv i64)) -> !strbuf
     (if (fx>= ch co) sb
       (let* ((addr (wl/wasm-io-out-addr p wml ch))
-             ((s1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-fr) 2) (we/OP-I32-SHL)))
-             ((s2 !strbuf) (we/sb-f32-st! (we/sb-f32-c! s1 0) 2 addr)))
-        (emit-zero-io-out! s2 p wml (fx+ ch 1) co l-fr))))
+             ((s1 !strbuf) (we/sb-v128-st! (we/sb-lget! (we/sb-lget! sb l-off) zv) 2 addr)))
+        (emit-zero-io-out-v4! s1 p wml (fx+ ch 1) co l-off zv))))
 
-  ;; Accumulate `_adsp_io_out[ch][fr] += delta_ls[ch]` for each `ch = 0..co-1` in exact left-to-right fold order.
+  ;; Zero-seed `_adsp_io_out[0..co-1]` at byte offset `l-off` to exact `+0.0f` (`0x00000000`).
+  (def- emit-zero-io-out-off! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (ch i64) (co i64) (l-off i64)) -> !strbuf
+    (if (fx>= ch co) sb
+      (let* ((addr (wl/wasm-io-out-addr p wml ch))
+             ((s1 !strbuf) (we/sb-f32-st! (we/sb-f32-c! (we/sb-lget! sb l-off) 0) 2 addr)))
+        (emit-zero-io-out-off! s1 p wml (fx+ ch 1) co l-off))))
+
+  ;; Accumulate `_adsp_io_out[ch]` at byte offset `l-off` += `delta_ls[ch]` in exact left-to-right fold order.
   (def- emit-accum-io-out! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (dls (list i64))
-                            (ch i64) (l-fr i64) (l-off i64)) -> !strbuf
+                            (ch i64) (l-off i64)) -> !strbuf
     (if (null dls) sb
       (let* ((addr (wl/wasm-io-out-addr p wml ch))
              ((s1 !strbuf) (we/sb-f32-ld! (we/sb-lget! (we/sb-lget! sb l-off) l-off) 2 addr))
              ((s2 !strbuf) (we/sb-op! (we/sb-lget! s1 (car dls)) (we/OP-F32-ADD)))
              ((s3 !strbuf) (we/sb-f32-st! s2 2 addr)))
-        (emit-accum-io-out! s3 p wml (cdr dls) (fx+ ch 1) l-fr l-off))))
+        (emit-accum-io-out! s3 p wml (cdr dls) (fx+ ch 1) l-off))))
 
   ;; Bind accumulator names `accs` to fresh f32 locals and load `_adsp_io_out[ch][fr]` into each.
   (def- emit-load-accs! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (accs (list (pair str i64)))
@@ -893,25 +899,34 @@
   ;; Emit exact 0-ULP interchanged segment body (`for vg { hoist; for f { acc += delta }; flush }; for f { finalize }`).
   ;; Returns `(encoded-bytes . updated-pool)`.
   (def- emit-interchanged-seg ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (hoist (list ir/Stmt))
-                               (plan opt/SForInterPlan) (l-segs i64) (l-seglen i64) (l-foff i64) (l-fr i64))
+                               (plan opt/SForInterPlan) (l-segs i64) (l-seglen i64))
       -> (pair str ex/Pool)
     (let* ((co (ir/kernel-chans-out (sc/program-kernel p)))
            (hp (ex/emit-hoist-stmts p wml pl 0 hoist))
            (pl1 (car (cdr hp))) (henv (cdr (cdr hp)))
            (ap-vg (ex/pool-alloc pl1 (we/WT-I32))) (l-vg (car ap-vg))
            (ap-off (ex/pool-alloc (cdr ap-vg) (we/WT-I32))) (l-off (car ap-off))
-           (ap-d (alloc-f32s (cdr ap-off) co nil)) (dls (car ap-d))
+           (ap-off0 (ex/pool-alloc (cdr ap-off) (we/WT-I32))) (l-off0 (car ap-off0))
+           (ap-end (ex/pool-alloc (cdr ap-off0) (we/WT-I32))) (l-end (car ap-end))
+           (ap-d (alloc-f32s (cdr ap-end) co nil)) (dls (car ap-d))
            (ap-a (alloc-f32s (cdr ap-d) co nil)) (als (car ap-a))
            (pl2 (cdr ap-a))
            (vn (opt/sfi-vn plan)) (n (opt/sfi-n plan))
-           ;; 1. Zero-seed `_adsp_io_out[0..co-1][seg_start..seg_end)` to exact `+0.0f`!
+           ;; 1. Compute byte bounds `l-off0 = l-segs << 2`, `l-end = (l-segs + l-seglen) << 2`, and 4-wide zero-seed `_adsp_io_out`!
            (z-str
-             (let* (((z0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 128) 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
-                    ((z1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! z0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
-                    ((z2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! z1 l-segs) l-foff) (we/OP-I32-ADD)) l-fr))
-                    ((z3 !strbuf) (emit-zero-io-out! z2 p wml 0 co l-fr))
-                    ((z4 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! z3 l-foff) 1) (we/OP-I32-ADD)) l-foff)))
-               (strbuf-to-str (we/sb-end! (we/sb-end! (we/sb-br! z4 0))))))
+             (let* ((zv (ex/pool-zv pl2))
+                    ((b0 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 192) l-segs) 2) (we/OP-I32-SHL)) l-off0))
+                    ((b1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! b0 l-segs) l-seglen) (we/OP-I32-ADD)) 2) (we/OP-I32-SHL)) l-end))
+                    ((b2 !strbuf) (we/sb-lset! (we/sb-lget! b1 l-off0) l-off))
+                    ((z0 !strbuf) (we/sb-loop! (we/sb-block! b2 (we/WT-VOID)) (we/WT-VOID)))
+                    ((z1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! z0 l-off) 16) (we/OP-I32-ADD)) l-end) (we/OP-I32-GT-U)) 1))
+                    ((z2 !strbuf) (emit-zero-io-out-v4! z1 p wml 0 co l-off zv))
+                    ((z3 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! z2 l-off) 16) (we/OP-I32-ADD)) l-off) 0))))
+                    ((t0 !strbuf) (we/sb-loop! (we/sb-block! z3 (we/WT-VOID)) (we/WT-VOID)))
+                    ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-off) l-end) (we/OP-I32-GE-U)) 1))
+                    ((t2 !strbuf) (emit-zero-io-out-off! t1 p wml 0 co l-off))
+                    ((t3 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t2 l-off) 4) (we/OP-I32-ADD)) l-off)))
+               (strbuf-to-str (we/sb-end! (we/sb-end! (we/sb-br! t3 0))))))
            ;; 2. Outer group loop `for vg = 0 .. n - 1`
            (vg-hd
              (strbuf-to-str
@@ -922,23 +937,19 @@
                  1)))
            (vhp (ex/emit-hoist-stmts-with-env p wml pl2 0 (opt/sfi-vg-hoist plan) (cons (cons vn l-vg) henv) (list vn)))
            (pl3 (car (cdr vhp))) (venv (cdr (cdr vhp)))
-           ;; Inner frame loop `for f_off = 0 .. seg_len - 1`
+           ;; Inner frame loop stepping byte offset `l-off = l-off0 .. l-end` by `+4` directly (zero `l-foff`/`l-fr`/shift per iter)
            (fr-hd
              (strbuf-to-str
-               (we/sb-lset!
-                 (we/sb-op! (we/sb-i32-c!
-                   (we/sb-ltee! (we/sb-op! (we/sb-lget! (we/sb-lget!
-                     (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget!
-                       (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 64) 0) l-foff) (we/WT-VOID)) (we/WT-VOID))
-                       l-foff) l-seglen) (we/OP-I32-GE-U)) 1)
-                     l-segs) l-foff) (we/OP-I32-ADD)) l-fr)
-                   2) (we/OP-I32-SHL))
-                 l-off)))
+               (we/sb-br-if!
+                 (we/sb-op! (we/sb-lget! (we/sb-lget!
+                   (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-lget! (strbuf-new 48) l-off0) l-off) (we/WT-VOID)) (we/WT-VOID))
+                   l-off) l-end) (we/OP-I32-GE-U))
+                 1)))
            (fbp (ex/emit-inlined-body-with-env-nn p wml pl3 0 (opt/sfi-fr-body plan) venv (list vn) nil dls))
            (pl4 (cdr fbp))
            (fr-tl
-             (let* (((a0 !strbuf) (emit-accum-io-out! (strbuf-new 64) p wml dls 0 l-fr l-off))
-                    ((a1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a0 l-foff) 1) (we/OP-I32-ADD)) l-foff)))
+             (let* (((a0 !strbuf) (emit-accum-io-out! (strbuf-new 64) p wml dls 0 l-off))
+                    ((a1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a0 l-off) 4) (we/OP-I32-ADD)) l-off)))
                (strbuf-to-str (we/sb-end! (we/sb-end! (we/sb-br! a1 0))))))
            (flp (ex/emit-inlined-body-with-env-nn p wml pl4 0 (opt/sfi-vg-flush plan) venv (list vn) nil nil))
            (pl5 (cdr flp))
@@ -946,16 +957,15 @@
              (strbuf-to-str
                (we/sb-end! (we/sb-end! (we/sb-br!
                  (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) l-vg) 1) (we/OP-I32-ADD)) l-vg) 0)))))
-           ;; 3. Finalize loop `for f_off = 0 .. seg_len - 1`: evaluate tail-outs & canonicalize NaN
+           ;; 3. Finalize loop stepping `l-off = l-off0 .. l-end` by `+4`: evaluate tail-outs & canonicalize NaN
            (fin-env (zip-acc-env (opt/sfi-accs plan) als henv))
            (pl-fin (ex/make-pool (ex/pool-next pl5) (ex/pool-types pl5) (ex/pool-scr pl5) fin-env nil nil (map) nil 0))
            (fin-str
-             (let* (((t0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 128) 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
-                    ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
-                    ((t2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-segs) l-foff) (we/OP-I32-ADD)) 2) (we/OP-I32-SHL)) l-off))
-                    ((t3 !strbuf) (emit-load-accs! t2 p wml (opt/sfi-accs plan) als l-off))
+             (let* (((t0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-lget! (strbuf-new 128) l-off0) l-off) (we/WT-VOID)) (we/WT-VOID)))
+                    ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-off) l-end) (we/OP-I32-GE-U)) 1))
+                    ((t3 !strbuf) (emit-load-accs! t1 p wml (opt/sfi-accs plan) als l-off))
                     ((t4 !strbuf) (emit-tail-outs! t3 p wml pl-fin (opt/sfi-tail-outs plan) l-off))
-                    ((t5 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-foff) 1) (we/OP-I32-ADD)) l-foff)))
+                    ((t5 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-off) 4) (we/OP-I32-ADD)) l-off)))
                (strbuf-to-str (we/sb-end! (we/sb-end! (we/sb-br! t5 0)))))))
       (cons (cat (car hp) z-str vg-hd (car vhp) fr-hd (car fbp) fr-tl (car flp) vg-tl fin-str) pl5)))
 
@@ -1706,7 +1716,7 @@
            (seg-pr
              (cond
                ((not (null sfi-hit))
-                (emit-interchanged-seg p wml pl1b (car sfi-hit) (cdr sfi-hit) l-segs l-seglen l-foff l-fr))
+                (emit-interchanged-seg p wml pl1b (car sfi-hit) (cdr sfi-hit) l-segs l-seglen))
                ((not (null cas-hit))
                 (if-some (xb (sc/step-xf-bank p 0))
                   (let* ((boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id xb)))

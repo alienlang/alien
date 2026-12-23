@@ -8,7 +8,7 @@
   (export
     Scr make-scr scr-i0 scr-i1 scr-i2 scr-l0 scr-l1 scr-f0 scr-f1 scr-d0 scr-d1 scr-v0 scr-v1
     Pool make-pool pool-next pool-types pool-scr pool-env pool-ins pool-outs pool-dcur pool-dwr pool-si
-    pool-new pool-new-opts pool-alloc pool-free pool-bind pool-lookup pool-finish-locals emit-pool-const-init!
+    pool-new pool-new-opts pool-alloc pool-free pool-bind pool-lookup pool-finish-locals pool-zv emit-pool-const-init!
     ir-ty-to-wt proven-align
     emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-hoist-stmts-with-env
     emit-inlined-body-with-env emit-inlined-body-with-env-nn emit-inlined-body-with-env-dcur
@@ -27,7 +27,8 @@
   (struct Scr (i0 i64) (i1 i64) (i2 i64) (l0 i64) (l1 i64) (f0 i64) (f1 i64) (d0 i64) (d1 i64) (v0 i64) (v1 i64))
 
   ;; Pinned immutable constant locals (`zf=0.0f`, `zv=v128(0)` zero-initialized by Wasm; others initialized once at entry).
-  (struct ConstLocs (zf i64) (zv i64) (f1 i64) (fh i64) (fm i64) (slo i64) (ssp i64) (vlo i64) (vsp i64))
+  (struct ConstLocs (zf i64) (zv i64) (f1 i64) (fh i64) (fm i64) (slo i64) (ssp i64)
+                    (vlo i64) (vsp i64) (vf1 i64) (vf2 i64) (vf4 i64))
 
   ;; Local allocation pool and lexical scope while building one leaf Wasm function body.
   ;; `freep`: typed local free-lists (`wt -> (list idx)`) for scoped & last-use local recycling.
@@ -42,7 +43,7 @@
     (bfin (map str bool)) (safe-ins (map i64 bool)) (clocs ConstLocs))
 
   (type Pool PoolRec)
-  (def- no-clocs () -> ConstLocs (make-ConstLocs -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def- no-clocs () -> ConstLocs (make-ConstLocs -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
   (def make-pool ((next i64) (types (list i64)) (scr Scr) (env (list (pair str i64)))
                   (ins (list i64)) (outs (list i64))
                   (dcur (map str i64)) (dwr (list (pair str i64))) (si i64)) -> Pool
@@ -84,17 +85,25 @@
            (cslo (fx+ i0 16)) (cssp (fx+ i0 17))
            (cvlo (if has-v4-safe (fx+ i0 18) -1))
            (cvsp (if has-v4-safe (fx+ i0 19) -1))
+           (cvf1 (if has-v4-safe (fx+ i0 20) -1))
+           (cvf2 (if has-v4-safe (fx+ i0 21) -1))
+           (cvf4 (if has-v4-safe (fx+ i0 22) -1))
            (base-ts (list (we/WT-I32) (we/WT-I32) (we/WT-I32) (we/WT-I64) (we/WT-I64)
                           (we/WT-F32) (we/WT-F32) (we/WT-F64) (we/WT-F64) (we/WT-V128) (we/WT-V128)
                           (we/WT-F32) (we/WT-V128)
                           (we/WT-F32) (we/WT-F32) (we/WT-F32) (we/WT-I32) (we/WT-I32)))
-           (ts (reverse (if has-v4-safe (append base-ts (list (we/WT-V128) (we/WT-V128))) base-ts))))
-      (make-PoolRec (fx+ n-params (if has-v4-safe 20 18)) ts (make-scr i0 i1 i2 l0 l1 f0 f1 d0 d1 v0 v1)
+           (ts (reverse (if has-v4-safe
+                          (append base-ts (list (we/WT-V128) (we/WT-V128) (we/WT-V128) (we/WT-V128) (we/WT-V128)))
+                          base-ts))))
+      (make-PoolRec (fx+ n-params (if has-v4-safe 23 18)) ts (make-scr i0 i1 i2 l0 l1 f0 f1 d0 d1 v0 v1)
                     nil nil nil (map) nil 0 nil (map) (map) (map) (map)
-                    (make-ConstLocs czf czv cf1 cfh cfm cslo cssp cvlo cvsp))))
+                    (make-ConstLocs czf czv cf1 cfh cfm cslo cssp cvlo cvsp cvf1 cvf2 cvf4))))
 
   ;; Create a fresh local pool with default scalar-only pinned constants.
   (def pool-new ((n-params i64)) -> Pool (pool-new-opts n-params nil))
+
+  ;; Return the pinned zero `v128(0)` local index of `pl`.
+  (def pool-zv ((pl Pool)) -> i64 (ConstLocs-zv (PoolRec-clocs pl)))
 
   ;; Initialize non-zero pinned constant locals once at function entry (`zf` and `zv` are Wasm zero-initialized).
   (def emit-pool-const-init! ((sb !strbuf) (pl Pool)) -> !strbuf
@@ -112,8 +121,14 @@
                  1912602624) (ConstLocs-ssp cl))))
           (if (fx< (ConstLocs-vlo cl) 0) s1
             (we/sb-lset! (we/sb-v128-c-u32x4!
-              (we/sb-lset! (we/sb-v128-c-u32x4! s1 2373976064 2373976064 2373976064 2373976064) (ConstLocs-vlo cl))
-              4060086272 4060086272 4060086272 4060086272) (ConstLocs-vsp cl)))))))
+              (we/sb-lset! (we/sb-v128-c-u32x4!
+                (we/sb-lset! (we/sb-v128-c-u32x4!
+                  (we/sb-lset! (we/sb-v128-c-u32x4!
+                    (we/sb-lset! (we/sb-v128-c-u32x4! s1 2373976064 2373976064 2373976064 2373976064) (ConstLocs-vlo cl))
+                    4060086272 4060086272 4060086272 4060086272) (ConstLocs-vsp cl))
+                  1065353216 1065353216 1065353216 1065353216) (ConstLocs-vf1 cl))
+                1073741824 1073741824 1073741824 1073741824) (ConstLocs-vf2 cl))
+              1082130432 1082130432 1082130432 1082130432) (ConstLocs-vf4 cl)))))))
 
   ;; Emit compact `f32` constant (2-byte `local.get` for pinned `0.0f`/`1.0f`/`0.5f`/`FLT_MAX`, else 5-byte `f32.const`).
   (def- emit-f32-c! ((sb !strbuf) (pl Pool) (bits i64)) -> !strbuf
@@ -1081,8 +1096,13 @@
              ((and (equal ty (ir/TF32x4)) (match a ((ir/XF32 _) t) (_ nil)))
               (match a
                 ((ir/XF32 b)
-                 (let ((u (fxand b 4294967295)))
-                   (if (and (fx= u 0) (fx>= zv 0)) (we/sb-lget! sb zv) (we/sb-v128-c-u32x4! sb u u u u))))
+                 (let* ((u (fxand b 4294967295)) (cl (PoolRec-clocs pl)))
+                   (cond
+                     ((and (fx= u 0) (fx>= zv 0)) (we/sb-lget! sb zv))
+                     ((and (fx= u 1065353216) (fx>= (ConstLocs-vf1 cl) 0)) (we/sb-lget! sb (ConstLocs-vf1 cl)))
+                     ((and (fx= u 1073741824) (fx>= (ConstLocs-vf2 cl) 0)) (we/sb-lget! sb (ConstLocs-vf2 cl)))
+                     ((and (fx= u 1082130432) (fx>= (ConstLocs-vf4 cl) 0)) (we/sb-lget! sb (ConstLocs-vf4 cl)))
+                     (t (we/sb-v128-c-u32x4! sb u u u u)))))
                 (_ sb)))
              ((and (fx>= zv 0) (equal ty (ir/TI32x4))
                    (match a ((ir/XInt _ v) (= v 0)) (_ nil)))
