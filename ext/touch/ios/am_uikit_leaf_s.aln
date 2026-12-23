@@ -1,7 +1,8 @@
 ;;; AlienTouch UIKit host Typed Alien-S zero-GC leaves (`ext/touch/ios/am_uikit_leaf_s.aln`).
 ;;; Pure FP/geometry/chrome/animation/presentation/enum/table/prop-state kernels lifted out of `AMUIKitHost*.{m,h}`,
 ;;; plus the gesture bind/fire tables, LazyList scroll state, z-order placement and text-revision state machines,
-;;; the AM_SF_TAB `icon:` -> SF Symbol table with its template cache keys, and the nav push / pop transition plan.
+;;; the AM_SF_TAB `icon:` -> SF Symbol table with its template cache keys, the nav push / pop transition plan, and the
+;;; LazyList window plan (TOUCH 4.2 physical surface + viewport coverage) behind ui_window.
 ;;; Build: `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --out-obj` (ELF64 + Mach-O64).
 ;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
 
@@ -65,11 +66,14 @@
         (set! k (- k 1))))
     (return k)))
 
-;; CADisplayLink step in microseconds: (ts - last) * 1e6 clamped to [1000, 33333], else the 8333 us 120 Hz default.
-(def am_uikit_s_anim_dt_us ((ts f64) (last f64)) -> i64
+;; CADisplayLink step in microseconds from *last: (ts - last) * 1e6 clamped to [1000, 33333], else the 8333 us 120 Hz
+;; default; a finite ts then becomes the new *last. NULL last -> -1.
+(def am_uikit_s_anim_dt_us ((ts f64) (last (ptr f64 mut))) -> i64
+  (if (ptr-null? last) (return -1))
   (if (= (f64-eq (f64- ts ts) 0.0) 0) (return 8333))
-  (if (or (= (f64-gt last 0.0) 0) (= (f64-gt ts last) 0)) (return 8333))
-  (let ((d f64 (f64* (f64- ts last) 1000000.0)))
+  (let* ((l f64 (ptr-load-f64 last 0)) (d f64 (f64* (f64- ts l) 1000000.0)))
+    (ptr-put-f64! last 0 ts)
+    (if (or (= (f64-gt l 0.0) 0) (= (f64-gt ts l) 0)) (return 8333))
     (if (= (f64-lt d 1000.0) 1) (set! d 1000.0))
     (if (= (f64-gt d 33333.0) 1) (set! d 33333.0))
     (return (f64->i64 d))))
@@ -439,6 +443,36 @@
     (ptr-put-f64! out 5 (if (= (f64-lt 0.0 m) 1) m 0.0))
     (return 0)))
 
+;; applyFrame bounds + center over io[6]: in {layout x, y, w, h, safe top (0 unless presented)}, out {bounds w, h,
+;; center x + w / 2, y + h / 2, presented body extent MAX(0, CGRectGetMaxX), MAX(0, CGRectGetMaxY)} after y -= pt(Q4
+;; safe top); CGGeometry standardizes a negative w / h (max x = x). NULL io -> -1.
+(def am_uikit_s_frame_geom ((io (ptr f64 mut))) -> i64
+  (if (ptr-null? io) (return -1))
+  (let ((top i64 (call-leaf am_uikit_s_q4 (ptr-load-f64 io 4))))
+    (let* ((x f64 (ptr-load-f64 io 0))
+           (y f64 (f64- (ptr-load-f64 io 1) (f64/ (i64->f64 top) 16.0)))
+           (w f64 (ptr-load-f64 io 2))
+           (h f64 (ptr-load-f64 io 3))
+           (mx f64 (if (= (f64-lt w 0.0) 1) x (f64+ x w)))
+           (my f64 (if (= (f64-lt h 0.0) 1) y (f64+ y h))))
+      (ptr-put-f64! io 0 w)
+      (ptr-put-f64! io 1 h)
+      (ptr-put-f64! io 2 (f64+ x (f64* w 0.5)))
+      (ptr-put-f64! io 3 (f64+ y (f64* h 0.5)))
+      (ptr-put-f64! io 4 (if (= (f64-lt 0.0 mx) 1) mx 0.0))
+      (ptr-put-f64! io 5 (if (= (f64-lt 0.0 my) 1) my 0.0))
+      (return 0))))
+
+;; am_uikit_build_transform operands of the AM_PROP translate / rotate / scale values: out[4] = {tx / 16, ty / 16,
+;; (rot / 16) * (M_PI / 180) radians, scale / 256} as CGFloat. NULL out -> -1.
+(def am_uikit_s_xform ((tx i64) (ty i64) (rot i64) (sc i64) (out (ptr f64 mut))) -> i64
+  (if (ptr-null? out) (return -1))
+  (ptr-put-f64! out 0 (f64/ (i64->f64 tx) 16.0))
+  (ptr-put-f64! out 1 (f64/ (i64->f64 ty) 16.0))
+  (ptr-put-f64! out 2 (f64* (f64/ (i64->f64 rot) 16.0) (f64/ 3.141592653589793 180.0)))
+  (ptr-put-f64! out 3 (f64/ (i64->f64 sc) 256.0))
+  (return 0))
+
 ;; photoAssetCache() decoded-bitmap cost: trunc(w * h * scale * scale * 4) bytes (left-to-right, as the replaced
 ;; NSUInteger casts), clamped to >= 1 (also NaN / negative) and saturated at INT64_MAX instead of C's UB cast.
 (def am_uikit_s_img_cost ((w f64) (h f64) (scale f64)) -> i64
@@ -471,28 +505,24 @@
       (set! i (+ i 1)))
     (return n)))
 
-;; Scroll-sample admission over st[6] = {view epoch, last sample epoch, sample seq, logical y, content h, viewport h}
-;; (epochs/seq as u32): a new epoch restarts seq at 0; seq >= AM_ROLLOVER_LIMIT - 1 -> -1 (viewport reset), else
-;; st[1..3] = {epoch, seq + 1, clamp(y, 0, max(0, content h - viewport h))} and returns seq + 1 (NULL st -> -1).
-;; content h - viewport h saturates to [INT64_MIN, INT64_MAX] instead of C's signed-overflow UB.
-(def am_uikit_s_scroll_sample ((st (ptr i64 mut))) -> i64
+;; Scroll-sample admission for view epoch ep over the host's st[3] = {last sample epoch, sample seq, clamped y}
+;; (epochs / seq as u32): a new epoch restarts seq at 0; seq >= AM_ROLLOVER_LIMIT - 1 -> -1 (viewport reset, st[0..1] =
+;; {ep, seq}), else st = {ep, seq + 1, clamp(y, 0, max(0, ch - vh))} and returns seq + 1 (NULL st -> -1).
+;; ch - vh saturates to [INT64_MIN, INT64_MAX] instead of C's signed-overflow UB.
+(def am_uikit_s_scroll_sample ((st (ptr i64 mut)) (ep i64) (y i64) (ch i64) (vh i64)) -> i64
   (if (ptr-null? st) (return -1))
-  (let* ((ep i64 (bit-and (ptr-load-i64 st 0) 4294967295))
-         (same i64 (if (= ep (bit-and (ptr-load-i64 st 1) 4294967295)) 1 0))
-         (seq i64 (if (= same 1) (bit-and (ptr-load-i64 st 2) 4294967295) 0))
-         (y i64 (ptr-load-i64 st 3))
-         (ch i64 (ptr-load-i64 st 4))
-         (vh i64 (ptr-load-i64 st 5))
+  (let* ((e i64 (bit-and ep 4294967295))
+         (seq i64 (if (= e (bit-and (ptr-load-i64 st 0) 4294967295)) (bit-and (ptr-load-i64 st 1) 4294967295) 0))
          (d i64 (cond
                   ((and (< vh 0) (> ch (+ 9223372036854775807 vh))) 9223372036854775807)
                   ((and (> vh 0) (< ch (+ (- -9223372036854775807 1) vh))) (- -9223372036854775807 1))
                   (t (- ch vh))))
          (hi i64 (if (> d 0) d 0)))
-    (ptr-put-i64! st 1 ep)
-    (ptr-put-i64! st 2 seq)
+    (ptr-put-i64! st 0 e)
+    (ptr-put-i64! st 1 seq)
     (if (>= seq 4294967039) (return -1))
-    (ptr-put-i64! st 2 (+ seq 1))
-    (ptr-put-i64! st 3 (cond ((< y 0) 0) ((> y hi) hi) (t y)))
+    (ptr-put-i64! st 1 (+ seq 1))
+    (ptr-put-i64! st 2 (cond ((< y 0) 0) ((> y hi) hi) (t y)))
     (return (+ seq 1))))
 
 ;; UIColor channels of RGBA8888 as out[4] = {r, g, b, a} / 255 (NULL out skips them); returns the 64-slot color
@@ -619,10 +649,16 @@
 ;; | 4 when it was 0, | 8 when it becomes 0); p outside 1..32 -> 1, untouched. op 1 init: zero mask, values =
 ;; am_prop_i32_default (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) except nav transition
 ;; 21 = 2, the host default push slide (ui_unset re-sets it) -> 0. op 2 drops p's has bit -> 0. op 3 -> 1 when the
-;; transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0. NULL st, bad op or op 2 p -> -1.
+;; transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0. op 4 runs after the anim tick UIKit
+;; write for p = am_uikit_s_anim_out act: 1 drops the opacity (8), 2 the radius (5), 4 both has bits; any other p is a
+;; no-op -> 0. NULL st, bad op or op 2 p -> -1.
 (def am_uikit_s_prop_state ((st (ptr u32 mut)) (op i64) (p i64) (x i64)) -> i64
-  (if (or (ptr-null? st) (< op 0) (> op 3)) (return -1))
+  (if (or (ptr-null? st) (< op 0) (> op 4)) (return -1))
   (cond
+    ((= op 4)
+     (ptr-put-u32! st 0
+       (bit-and (ptr-load-u32 st 0) (bit-xor (cond ((= p 1) 128) ((= p 2) 16) ((= p 4) 144) (t 0)) 4294967295)))
+     (return 0))
     ((= op 1)
      (let ((i i64 0))
        (while (< i 33)
@@ -815,43 +851,8 @@
          (y i64 (call-leaf am_uikit_sat_add base off)))
     (return (cond ((< y 0) 0) ((> y hi) hi) (t y)))))
 
-;; LazyList / scroll-view state over st[9] = {parked, logical base y Q4, content h Q4, list id, bind incarnation (u64
-;; bits), scroll gen, jump seq, window jump seq, committed scroll y Q4}. op 0 init (a != 0 parks a lazy list) -> 0; 1
-;; AM_EV_SCROLL bind (a incarnation, b gen, c jump) -> 0; 2 list window w (AmIosListWindow as i64[9]) with a = 1 parked
-;; (viewport <= 0) | 2 content size differs | 4 offset != 0 | 8 native offset covered: stores the window (committed =
-;; restore y) and returns 1 to re-anchor when parked / base / window jump changed, the size differs, or (parked ? offset
-;; != 0 : !covered), else 0; 3 coverage y of w: clamp(w base + a, 0, max(0, w content - b)); 4 scroll_to (a y, b u32
-;; jump | park << 32, c incarnation) -> 0; 5 native sample (a offset, b viewport): unless parked, committed =
-;; clamp(base + a, 0, max(0, content - b)) -> 1, else 0; 6 logical y = base + a. Sums saturate. NULL st, a bad op or a
-;; NULL w for ops 2 / 3 -> -1.
-(def am_uikit_s_list_state ((st (ptr i64 mut)) (op i64) (w (ptr i64)) (a i64) (b i64) (c i64)) -> i64
-  (if (or (ptr-null? st) (< op 0) (> op 6)) (return -1))
-  (if (and (or (= op 2) (= op 3)) (ptr-null? w)) (return -1))
-  (cond
-    ((= op 0)
-     (let ((i i64 0))
-       (while (< i 9)
-         (ptr-put-i64! st i 0)
-         (set! i (+ i 1))))
-     (ptr-put-i64! st 0 (if (!= a 0) 1 0))
-     (return 0))
-    ((= op 1)
-     (ptr-put-i64! st 4 a)
-     (ptr-put-i64! st 5 (bit-and b 4294967295))
-     (ptr-put-i64! st 6 (bit-and c 4294967295))
-     (return 0))
-    ((= op 3) (return (call-leaf am_uikit_clamp_y (ptr-load-i64 w 4) a (ptr-load-i64 w 3) b)))
-    ((= op 4)
-     (ptr-put-i64! st 8 a)
-     (ptr-put-i64! st 6 (bit-and b 4294967295))
-     (ptr-put-i64! st 4 c)
-     (if (!= (bit-and (shr b 32) 1) 0) (ptr-put-i64! st 0 1))
-     (return 0))
-    ((= op 5)
-     (if (!= (ptr-load-i64 st 0) 0) (return 0))
-     (ptr-put-i64! st 8 (call-leaf am_uikit_clamp_y (ptr-load-i64 st 1) a (ptr-load-i64 st 2) b))
-     (return 1))
-    ((= op 6) (return (call-leaf am_uikit_sat_add (ptr-load-i64 st 1) a))))
+;; list_state op 2: record window w under flags a (1 parked | 2 size differs | 4 offset != 0 | 8 covered) -> re-anchor.
+(def- am_uikit_list_rec ((st (ptr i64 mut)) (w (ptr i64)) (a i64)) -> i64
   (let* ((pk i64 (bit-and a 1))
          (w7 i64 (ptr-load-i64 w 7))
          (jump i64 (bit-and (shr w7 32) 4294967295))
@@ -870,6 +871,101 @@
     (ptr-put-i64! st 7 jump)
     (ptr-put-i64! st 8 (ptr-load-i64 w 6))
     (return re)))
+
+;; LazyList / scroll-view state over st[9] = {parked, logical base y Q4, content h Q4, list id, bind incarnation (u64
+;; bits), scroll gen, jump seq, window jump seq, committed scroll y Q4}. op 0 init (a != 0 parks a lazy list) -> 0; 1
+;; AM_EV_SCROLL bind (a incarnation, b gen, c jump) -> 0; 2 list window w (AmIosListWindow as i64[9]) with a = 1 parked
+;; (viewport <= 0) | 2 content size differs | 4 offset != 0 | 8 native offset covered: stores the window (committed =
+;; restore y) and returns 1 to re-anchor when parked / base / window jump changed, the size differs, or (parked ? offset
+;; != 0 : !covered), else 0; 4 scroll_to (a y, b u32 jump | park << 32, c incarnation) -> 0; 5 native sample (a
+;; offset, b viewport): unless parked, committed = clamp(base + a, 0, max(0, content - b)) -> 1, else 0; 6 logical y =
+;; base + a. Sums saturate. NULL st, a bad op (3 is retired: am_uikit_s_list_window owns the coverage y) or a NULL w
+;; for op 2 -> -1.
+(def am_uikit_s_list_state ((st (ptr i64 mut)) (op i64) (w (ptr i64)) (a i64) (b i64) (c i64)) -> i64
+  (if (or (ptr-null? st) (< op 0) (> op 6) (= op 3)) (return -1))
+  (if (and (= op 2) (ptr-null? w)) (return -1))
+  (cond
+    ((= op 0)
+     (let ((i i64 0))
+       (while (< i 9)
+         (ptr-put-i64! st i 0)
+         (set! i (+ i 1))))
+     (ptr-put-i64! st 0 (if (!= a 0) 1 0))
+     (return 0))
+    ((= op 1)
+     (ptr-put-i64! st 4 a)
+     (ptr-put-i64! st 5 (bit-and b 4294967295))
+     (ptr-put-i64! st 6 (bit-and c 4294967295))
+     (return 0))
+    ((= op 4)
+     (ptr-put-i64! st 8 a)
+     (ptr-put-i64! st 6 (bit-and b 4294967295))
+     (ptr-put-i64! st 4 c)
+     (if (!= (bit-and (shr b 32) 1) 0) (ptr-put-i64! st 0 1))
+     (return 0))
+    ((= op 5)
+     (if (!= (ptr-load-i64 st 0) 0) (return 0))
+     (ptr-put-i64! st 8 (call-leaf am_uikit_clamp_y (ptr-load-i64 st 1) a (ptr-load-i64 st 2) b))
+     (return 1))
+    ((= op 6) (return (call-leaf am_uikit_sat_add (ptr-load-i64 st 1) a))))
+  (return (call-leaf am_uikit_list_rec st w a)))
+
+;; ui_window size check over io[6] = {bounds w, h, content w, h, offset x, y}: io[2..3] <- {bounds w,
+;; pt((int32_t)MIN(sp, ch))}. Returns 1 parked (Q4 bounds h <= 0) | 2 old content size differs (CGSizeEqualToSize) |
+;; 4 offset != 0 (CGPointEqualToPoint vs CGPointZero) | (u32 Q4 bounds h) << 8.
+(def- am_uikit_win_size ((io (ptr f64 mut)) (ch i64) (sp i64)) -> i64
+  (let ((vp i64 (call-leaf am_uikit_s_q4 (ptr-load-f64 io 1))))
+    (let* ((m i64 (bit-and (if (< sp ch) sp ch) 4294967295))
+           (h f64 (f64/ (i64->f64 (if (>= m 2147483648) (- m 4294967296) m)) 16.0))
+           (bw f64 (ptr-load-f64 io 0))
+           (same i64 (if (and (= (f64-eq (ptr-load-f64 io 2) bw) 1) (= (f64-eq (ptr-load-f64 io 3) h) 1)) 0 2))
+           (moved i64 (if (and (= (f64-eq (ptr-load-f64 io 4) 0.0) 1) (= (f64-eq (ptr-load-f64 io 5) 0.0) 1)) 0 4)))
+      (ptr-put-f64! io 2 bw)
+      (ptr-put-f64! io 3 h)
+      (return (bit-or (bit-or (if (<= vp 0) 1 0) (bit-or same moved)) (shl (bit-and vp 4294967295) 8))))))
+
+;; am_lazy_is_viewport_covered (TOUCH 4.2) over the window w (content / logical base / window origin words 3 / 4 / 5,
+;; span (u32 end - first) * i32 item h) for physical surface sp of the coverage y = clamp(w base + oy, 0, max scroll)
+;; with max scroll = max(0, content - vp) (vp = the i32 Q4 viewport in bits 8..39 of a). y already lies in [0, max
+;; scroll], so the range reject never fires. Reuses am_uikit_clamp_y / am_uikit_sat_add for the saturating sums.
+(def- am_uikit_covered ((w (ptr i64)) (oy i64) (a i64) (sp i64)) -> i64
+  (let* ((ch i64 (ptr-load-i64 w 3))
+         (base i64 (ptr-load-i64 w 4))
+         (org i64 (ptr-load-i64 w 5))
+         (w1 i64 (ptr-load-i64 w 1))
+         (ih i64 (bit-and (ptr-load-i64 w 2) 4294967295))
+         (n i64 (bit-and (- (bit-and (shr w1 32) 4294967295) (bit-and w1 4294967295)) 4294967295))
+         (span i64 (* n (if (>= ih 2147483648) (- ih 4294967296) ih)))
+         (v0 i64 (bit-and (shr a 8) 4294967295))
+         (vp i64 (if (>= v0 2147483648) (- v0 4294967296) v0))
+         (y i64 (call-leaf am_uikit_clamp_y base oy ch vp))
+         (ye i64 (call-leaf am_uikit_sat_add y vp))
+         (ns i64 (cond ((< y 0) 0) ((> y ch) ch) (t y)))
+         (ne i64 (cond ((< ye 0) 0) ((> ye ch) ch) (t ye)))
+         (be i64 (call-leaf am_uikit_sat_add base sp))
+         (we i64 (call-leaf am_uikit_sat_add org span)))
+    (if (>= ns ne) (return 1))
+    (if (and (> ch sp) (or (< y base) (> ye be))) (return 0))
+    (return (if (and (>= ns org) (<= ne we)) 1 0))))
+
+;; ui_window flags for w at display scale `scale` over io (see am_uikit_s_list_window): 1 parked | 2 content
+;; size differs | 4 offset != 0 | 8 covered (the list_state op 2 `a`), with surface = am_lazy_phys_surface_q4(scale).
+(def- am_uikit_win_flags ((w (ptr i64)) (scale i64) (io (ptr f64 mut))) -> i64
+  (let* ((sp i64 (if (<= scale 0) 0 (* 2 (/ 536870912 scale))))
+         (a i64 (call-leaf am_uikit_win_size io (ptr-load-i64 w 3) sp))
+         (oy i64 (call-leaf am_uikit_s_q4 (ptr-load-f64 io 5)))
+         (cv i64 (call-leaf am_uikit_covered w oy a sp)))
+    (return (bit-or (bit-and a 7) (shl cv 3)))))
+
+;; ui_window plan for LazyList state st (am_uikit_s_list_state) and AmIosListWindow w (i64[9]) at display scale
+;; scale_q4 over io[6] = {bounds w, h, content w, h, offset x, y}: io[2..3] <- {bounds w, pt((int32_t)MIN(surface, w
+;; content))} (surface = am_lazy_phys_surface_q4(scale_q4), AM_WINDOW_SPAN_MAX_PX 2097152); the Q4 offset's coverage y
+;; clamp(w base + Q4 offset y, 0, max(0, w content - Q4 bounds h)) feeds am_lazy_is_viewport_covered, then list_state
+;; op 2 records w. Returns 1 re-anchor | 2 parked (Q4 bounds h <= 0); NULL st / w / io -> -1.
+(def am_uikit_s_list_window ((st (ptr i64 mut)) (w (ptr i64)) (scale_q4 i64) (io (ptr f64 mut))) -> i64
+  (if (or (ptr-null? st) (ptr-null? w) (ptr-null? io)) (return -1))
+  (let* ((fl i64 (call-leaf am_uikit_win_flags w scale_q4 io)) (re i64 (call-leaf am_uikit_list_rec st w fl)))
+    (return (bit-or re (shl (bit-and fl 1) 1)))))
 
 ;; ui_place z-order neighbours over zp[5] = {before index, before z, after index, after z, child z} (-1 = none) for the
 ;; child at index `at`. i < 0 seeds the all-zero-z neighbours at - 1 / at + 1 inside cnt (cnt 0 clears both); else folds

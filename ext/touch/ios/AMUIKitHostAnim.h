@@ -21,9 +21,8 @@
   }
 }
 - (void)onAnimDisplayLink:(CADisplayLink *)link {
-  CFTimeInterval ts = link.timestamp;
-  uint32_t dtUs = (uint32_t)am_uikit_s_anim_dt_us(ts, _animLastTs); /* [1000, 33333] us, else 8333 */
-  if (isfinite(ts)) _animLastTs = ts;
+  /* Typed Alien-S: [1000, 33333] us, else 8333; a finite timestamp becomes _animLastTs. */
+  uint32_t dtUs = (uint32_t)am_uikit_s_anim_dt_us(link.timestamp, &_animLastTs);
   AmAnimOut outs[AM_ANIM_MAX_SLOTS];
   uint32_t n = am_anim_tick(&_animEngine, dtUs, outs, AM_ANIM_MAX_SLOTS);
   if (n > 0U) {
@@ -40,15 +39,13 @@
                                         _animSt, xf, &dv);
       if (!node || !node.view) continue;
       UIView *v = node.view;
-      if (act == 1) {
+      if (act == 1)
         v.alpha = dv;
-        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_OPACITY_Q8, 0);
-      } else if (act == 2) {
+      else if (act == 2)
         v.layer.cornerRadius = dv;
-        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_RADIUS_Q4, 0);
-      } else if (act == 3) {
+      else if (act == 3)
         v.transform = am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);
-      } else if (act == 4) {
+      else if (act == 4) {
         uint8_t si = outs[i].slot_index;
         AmAnimHandle slotHandle = {(uint16_t)_animSt[1], (uint16_t)(_animSt[1] >> 16)};
         AmHeroRect hr;
@@ -62,9 +59,8 @@
         v.center = CGPointMake(g[2], g[3]);
         v.layer.cornerRadius = g[4];
         v.alpha = g[5];
-        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_OPACITY_Q8, 0);
-        (void)am_uikit_s_prop_state(node->_ps, 2, AM_PROP_RADIUS_Q4, 0);
       }
+      (void)am_uikit_s_prop_state(node->_ps, 4, act, 0); /* after the writes: act 1 / 4 drop opacity, 2 / 4 radius */
     }
     [CATransaction commit];
   }
