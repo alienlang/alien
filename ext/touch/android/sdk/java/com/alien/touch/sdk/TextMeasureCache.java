@@ -100,12 +100,11 @@ final class TextMeasureCache {
 
     static native int viewportOp(long[] vp, int op, int w, int h, int flags, float density, long[] out);
 
+    static native int childFramePlan(int x, int y, int w, int h, int lpX, int lpY, int lpW, int lpH,
+                                     int measW, int measH, int boundsW, int boundsH, int flags);
+
     static long scalarPlan(int op, long a0, long a1, float density) {
         return scalarOp(6, op, a0, a1, Float.floatToRawIntBits(density), 0);
-    }
-
-    static int scrollVelQ4(long dy, long dt) {
-        return (int) scalarOp(1, dy, dt, 0, 0, 0);
     }
 
     static long colorMathOp(int op, long a0, long a1) {
