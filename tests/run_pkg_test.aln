@@ -2926,13 +2926,13 @@
 
 ;; Section dns: zero-caps compile check of dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
-(def run-dns (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-dns (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "dns"))
     (run-marker-check repo-dir "dns hot kernels -O2 --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
             "--file" "tests/stdlib/net/dns_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-            "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/get-valid-owner,dns/enc-plain-str,dns/emit-plain-rrs,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop")
+            "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/valid-owner-wire,dns/get-valid-owner,dns/enc-plain-str,dns/emit-plain-rrs,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop")
       nil "0 fallback(s)")
     (run-modes repo-dir alien "dns --strict-types --caps none" "tests/stdlib/net/dns_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -2940,6 +2940,10 @@
     (run-modes repo-dir alien "dns_r73_regress --strict-types --caps none" "tests/stdlib/net/dns_r73_regress_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dns_r73_regress" "tests/stdlib/net/dns_r73_regress_test.aln")
+    (run-modes repo-dir alien "dns_fastpath_fuzz --strict-types --caps none" "tests/stdlib/net/dns_fastpath_fuzz_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "dns_fastpath_fuzz" "tests/stdlib/net/dns_fastpath_fuzz_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "dns_fastpath_fuzz" "tests/stdlib/net/dns_fastpath_fuzz_test.aln")
     (run-modes repo-dir alien "dns_scale 100k decode+compressed-encode <100 ms & bombs <1 ms" "tests/stdlib/net/dns_scale_test.aln"
       (list "--strict-types" "--caps" "io") "DNS_SCALE_OK" (list 'o2))))
 

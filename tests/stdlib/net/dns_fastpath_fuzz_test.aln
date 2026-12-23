@@ -1,0 +1,955 @@
+;;; tests/stdlib/net/dns_fastpath_fuzz_test.aln -- Independent oracle, differential fuzzing, error-ordering, and boundary suite
+;;; for lib/dns.aln fast paths (dec-default, dec-rrs-fwd, dec-soa-rdata, dec-ar1-glue, enc-plain-str, emit-plain-rrs,
+;;; emit-soa-body, emit-opt-body, emit-txt-rare-cold, emit-plain-qs, valid-owner-wire) under --strict-types --caps none.
+
+(import dns :as dns)
+(import result :as res)
+
+;; Prepends label to fails unless ok holds.
+(def- chk ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; Unchecked retype through a dead branch for forged-struct tampering tests.
+(def- (as-any a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+;; Functional slot writer modeling in-process tampering with an immutable struct value.
+(def- (vput a b) ((v a) (i i64) (x b)) -> a
+  (let (((w (vec b)) (as-any v))) (as-any (put w i x))))
+
+;; Repeats s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Big-endian uint16 wire bytes.
+(def- be16 ((x i64)) -> str (cat (bytes-byte (fxand (fxshr x 8) 255)) (bytes-byte (fxand x 255))))
+
+;; Big-endian uint32 wire bytes.
+(def- be32 ((x i64)) -> str (cat (be16 (fxshr x 16)) (be16 x)))
+
+;; Wire label (length prefix + raw bytes).
+(def- lbl ((s str)) -> str (cat (bytes-byte (len s)) s))
+
+;; Wire RR with owner, rtype, rclass, ttl, and payload.
+(def- mk-rr ((own str) (rt i64) (rc i64) (ttl i64) (rd str)) -> str
+  (cat own (be16 rt) (be16 rc) (be32 ttl) (be16 (len rd)) rd))
+
+;; Independent reference wire serializer for TXT character-strings.
+(def- oracle-txt ((xs (list str))) -> str
+  (if (null xs) "" (cat (lbl (car xs)) (oracle-txt (cdr xs)))))
+
+;; Independent reference wire serializer for OPT TLV options.
+(def- oracle-opts ((xs (list dns/DnsOptOption))) -> str
+  (if (null xs) ""
+    (let* ((o (car xs)) (d (dns/dnsoptoption-data o)))
+      (cat (be16 (dns/dnsoptoption-code o)) (be16 (len d)) d (oracle-opts (cdr xs))))))
+
+;; Independent reference uncompressed RDATA serializer (bypasses lib/dns encoder entirely).
+(def- oracle-rdata ((rd dns/DnsRData)) -> str
+  (match rd
+    ((dns/DnsA a) a)
+    ((dns/DnsAAAA a) a)
+    ((dns/DnsNS nm) (dns/dns-name-wire nm))
+    ((dns/DnsCNAME nm) (dns/dns-name-wire nm))
+    ((dns/DnsPTR nm) (dns/dns-name-wire nm))
+    ((dns/DnsMX pref nm) (cat (be16 pref) (dns/dns-name-wire nm)))
+    ((dns/DnsTXT xs) (oracle-txt xs))
+    ((dns/DnsSRV pr wt pt nm) (cat (be16 pr) (be16 wt) (be16 pt) (dns/dns-name-wire nm)))
+    ((dns/DnsSOA mn rn sv rf rt ex mi)
+     (cat (dns/dns-name-wire mn) (dns/dns-name-wire rn) (be32 sv) (be32 rf) (be32 rt) (be32 ex) (be32 mi)))
+    ((dns/DnsOPT _ _ _ _ _ os) (oracle-opts os))
+    ((dns/DnsDS kt al dt dg) (cat (be16 kt) (bytes-byte al) (bytes-byte dt) dg))
+    ((dns/DnsRRSIG tc al lb ot se si kt sg sig)
+     (cat (be16 tc) (bytes-byte al) (bytes-byte lb) (be32 ot) (be32 se) (be32 si) (be16 kt) (dns/dns-name-wire sg) sig))
+    ((dns/DnsDNSKEY fl pr al pk) (cat (be16 fl) (bytes-byte pr) (bytes-byte al) pk))
+    ((dns/DnsCAA fl tg val) (cat (bytes-byte fl) (lbl tg) val))
+    ((dns/DnsRaw _ data) data)))
+
+;; Independent reference question list serializer.
+(def- oracle-qs ((qs (list dns/DnsQuestion))) -> str
+  (if (null qs) ""
+    (let ((q (car qs)))
+      (cat (dns/dns-name-wire (dns/dnsquestion-name q))
+           (be16 (dns/dnsquestion-qtype q)) (be16 (dns/dnsquestion-qclass q))
+           (oracle-qs (cdr qs))))))
+
+;; Independent reference RR list serializer.
+(def- oracle-rrs ((rrs (list dns/DnsRR))) -> str
+  (if (null rrs) ""
+    (let* ((rr (car rrs)) (rd (oracle-rdata (dns/dnsrr-rdata rr))))
+      (cat (dns/dns-name-wire (dns/dnsrr-name rr))
+           (be16 (dns/dnsrr-rtype rr)) (be16 (dns/dnsrr-rclass rr))
+           (be32 (dns/dnsrr-ttl rr)) (be16 (len rd)) rd
+           (oracle-rrs (cdr rrs))))))
+
+;; Independent reference uncompressed RFC 1035 DNS message encoder (zero shared code with lib/dns encoder).
+(def- oracle-encode ((m dns/DnsMessage)) -> str
+  (let* ((h (dns/dnsmessage-header m))
+         (fl (fxor (if (dns/dnsheader-qr h) 32768 0)
+                   (fxor (fxshl (dns/dnsheader-opcode h) 11)
+                         (fxor (if (dns/dnsheader-aa h) 1024 0)
+                               (fxor (if (dns/dnsheader-tc h) 512 0)
+                                     (fxor (if (dns/dnsheader-rd h) 256 0)
+                                           (fxor (if (dns/dnsheader-ra h) 128 0)
+                                                 (fxor (if (dns/dnsheader-z h) 64 0)
+                                                       (fxor (if (dns/dnsheader-ad h) 32 0)
+                                                             (fxor (if (dns/dnsheader-cd h) 16 0)
+                                                                   (dns/dnsheader-rcode h))))))))))))
+    (cat (be16 (dns/dnsheader-id h)) (be16 fl)
+         (be16 (dns/dnsheader-qdcount h)) (be16 (dns/dnsheader-ancount h))
+         (be16 (dns/dnsheader-nscount h)) (be16 (dns/dnsheader-arcount h))
+         (oracle-qs (dns/dnsmessage-questions m))
+         (oracle-rrs (dns/dnsmessage-answers m))
+         (oracle-rrs (dns/dnsmessage-authorities m))
+         (oracle-rrs (dns/dnsmessage-additionals m)))))
+
+;; Verifies fast dns-decode == slow dec-sections (dns-decode-opts), dns-encode == independent oracle-encode, and compressed roundtrip.
+(def- parity-wire? ((wire str)) -> bool
+  (let* ((d (dns/dns-default-opts))
+         (r-fast (dns/dns-decode wire))
+         (r-slow (dns/dns-decode-opts wire d)))
+    (match r-fast
+      ((res/Err ef)
+       (match r-slow ((res/Err es) (equal ef es)) ((res/Ok _) nil)))
+      ((res/Ok mf)
+       (match r-slow
+         ((res/Err _) nil)
+         ((res/Ok ms)
+          (and (dns/dns-message-exact-equal? mf ms)
+               (match (dns/dns-encode mf)
+                 ((res/Err _) nil)
+                 ((res/Ok w1)
+                  (and (equal w1 (oracle-encode mf))
+                       (match (dns/dns-decode w1)
+                         ((res/Ok m3) (dns/dns-message-exact-equal? mf m3))
+                         ((res/Err _) nil))
+                       (match (dns/dns-encode-compressed mf)
+                         ((res/Err _) nil)
+                         ((res/Ok wc)
+                          (match (dns/dns-decode wc)
+                            ((res/Ok mc) (dns/dns-message-exact-equal? mf mc))
+                            ((res/Err _) nil))))))))))))))
+
+;; Asserts exact max-bytes and max-bytes-1 boundary on a valid message m (exact fit -> Ok == oracle, exact-1 -> exact cap Err).
+(def- cap-exact-ok? ((m dns/DnsMessage)) -> bool
+  (let* ((exp (oracle-encode m))
+         (n (len exp))
+         (o-fit (dns/dnsopts-with-max-bytes (dns/dns-default-opts) n))
+         (o-short (dns/dnsopts-with-max-bytes (dns/dns-default-opts) (fx- n 1))))
+    (and (match (dns/dns-encode-opts m o-fit) ((res/Ok w) (equal w exp)) ((res/Err _) nil))
+         (match (dns/dns-encode-opts m o-short)
+           ((res/Err e) (equal e "dns: encoded message exceeds max-bytes"))
+           ((res/Ok _) nil)))))
+
+;; Asserts exact error string from dns-encode-opts under cap.
+(def- enc-err-eq? ((m dns/DnsMessage) (cap i64) (want str)) -> bool
+  (let ((o (dns/dnsopts-with-max-bytes (dns/dns-default-opts) cap)))
+    (match (dns/dns-encode-opts m o) ((res/Err e) (equal e want)) ((res/Ok _) nil))))
+
+;; Tests A 4B and OPT 4B bytes-u32 fast paths across all 256 byte values (0x00..0xFF including NUL and high bytes).
+(def- test-bytes-u32-all ((i i64) (fails (list str))) -> (list str)
+  (if (fx>= i 64)
+    fails
+    (let* ((b0 (fxand (fx* i 4) 255)) (b1 (fxand (fx+ b0 1) 255))
+           (b2 (fxand (fx+ b0 2) 255)) (b3 (fxand (fx+ b0 3) 255))
+           (raw4 (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2) (bytes-byte b3)))
+           (q0 (cat (lbl "host") (lbl "test") (bytes-byte 0)))
+           (ptr (be16 49164))
+           (opt-rd (cat (be16 (fx+ 65000 i)) (be16 4) raw4))
+           (wire (cat (be16 i) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1)
+                      q0 (be16 1) (be16 1)
+                      (mk-rr ptr 1 1 300 raw4)
+                      (mk-rr (bytes-byte 0) 41 1232 32768 opt-rd))))
+      (test-bytes-u32-all (fx+ i 1)
+        (chk (cat "bytes-u32 A+OPT quadrant " (str i)) (parity-wire? wire) fails)))))
+
+;; Tests exact max-bytes and max-bytes-1 boundaries on every RR type, section transition, and non-bench general shape.
+(def- test-cap-and-general-shapes ((fails (list str))) -> (list str)
+  (let* ((q0 (cat (lbl "www") (lbl "example") (lbl "com") (bytes-byte 0)))
+         (ptr (be16 49164)) (qsec (cat q0 (be16 1) (be16 1)))
+         (rr-a (mk-rr ptr 1 1 60 (cat (bytes-byte 93) (bytes-byte 184) (bytes-byte 216) (bytes-byte 34))))
+         (rr-aaaa (mk-rr ptr 28 1 60 (cat (be32 1) (be32 2) (be32 3) (be32 4))))
+         (rr-ns1 (mk-rr ptr 2 1 3600 (cat (lbl "ns1") ptr)))
+         (rr-ns2 (mk-rr ptr 2 1 3600 (cat (lbl "ns2") ptr)))
+         (rr-cn (mk-rr ptr 5 1 60 (cat (lbl "alias") ptr)))
+         (rr-ptr (mk-rr ptr 12 1 60 (cat (lbl "rev") ptr)))
+         (rr-mx (mk-rr ptr 15 1 60 (cat (be16 10) (lbl "mail") ptr)))
+         (rr-txt1 (mk-rr ptr 16 1 60 (lbl "single")))
+         (rr-txt2 (mk-rr ptr 16 1 60 (cat (lbl "v=spf1") (lbl "all"))))
+         (rr-txt3 (mk-rr ptr 16 1 60 (cat (lbl "a") (lbl "b") (lbl "c"))))
+         (rr-srv (mk-rr ptr 33 1 60 (cat (be16 10) (be16 20) (be16 443) (lbl "api") q0)))
+         (rr-soa (mk-rr ptr 6 1 3600 (cat (lbl "ns1") ptr (lbl "hostmaster") ptr (be32 1) (be32 7200) (be32 900) (be32 1209600) (be32 86400))))
+         (rr-caa (mk-rr ptr 257 1 60 (cat (bytes-byte 0) (bytes-byte 5) "issue" "ca.test")))
+         (rr-ds (mk-rr ptr 43 1 60 (cat (be16 42) (bytes-byte 13) (bytes-byte 2) "0123456789abcdef")))
+         (rr-dnskey (mk-rr ptr 48 1 60 (cat (be16 257) (bytes-byte 3) (bytes-byte 13) "0123456789abcdef")))
+         (rr-rrsig (mk-rr ptr 46 1 60 (cat (be16 1) (bytes-byte 13) (bytes-byte 3) (be32 300) (be32 1767225600) (be32 1764633600)
+                                           (be16 12345) q0 "0123456789abcdef")))
+         (rr-raw (mk-rr ptr 99 1 60 "raw-data"))
+         (opt-empty (mk-rr (bytes-byte 0) 41 1232 32768 ""))
+         (opt-0tlv (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 10) (be16 0))))
+         (opt-4tlv (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 65001) (be16 4) (be32 42))))
+         (opt-8tlv (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 10) (be16 8) "12345678")))
+         (opt-multi (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 10) (be16 4) "abcd" (be16 11) (be16 0))))
+         (glue-a (mk-rr (cat (lbl "ns1") ptr) 1 1 3600 (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 2) (bytes-byte 1))))
+         (w-edns0 (cat (be16 1) (be16 256) (be16 1) (be16 0) (be16 0) (be16 1) qsec opt-empty))
+         (w-opt0tlv (cat (be16 2) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qsec opt-0tlv))
+         (w-aedns0 (cat (be16 3) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qsec rr-a opt-empty))
+         (w-a2ns (cat (be16 4) (be16 33152) (be16 1) (be16 1) (be16 2) (be16 0) qsec rr-a rr-ns1 rr-ns2))
+         (w-a1ns (cat (be16 5) (be16 33152) (be16 1) (be16 1) (be16 1) (be16 0) qsec rr-a rr-ns1))
+         (w-a8cook (cat (be16 6) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qsec rr-a opt-8tlv))
+         (w-nxd (cat (be16 7) (be16 33155) (be16 1) (be16 0) (be16 1) (be16 1) qsec rr-soa opt-empty))
+         (w-glue (cat (be16 8) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 1) qsec rr-ns1 glue-a))
+         (w-plain-a (cat (be16 9) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-a))
+         (w-aaaa (cat (be16 10) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-aaaa))
+         (w-cn (cat (be16 11) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-cn))
+         (w-ptr (cat (be16 12) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-ptr))
+         (w-mx (cat (be16 13) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-mx))
+         (w-txt1 (cat (be16 14) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-txt1))
+         (w-txt2 (cat (be16 15) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-txt2))
+         (w-txt3 (cat (be16 16) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-txt3))
+         (w-srv (cat (be16 17) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-srv))
+         (w-soa4 (cat (be16 18) (be16 33152) (be16 1) (be16 1) (be16 1) (be16 1) qsec rr-a rr-soa opt-4tlv))
+         (w-ar2 (cat (be16 19) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 2) qsec rr-soa opt-multi glue-a))
+         (w-rare (cat (be16 20) (be16 33152) (be16 1) (be16 3) (be16 0) (be16 0) qsec rr-caa rr-ds rr-raw))
+         (w-dnskey (cat (be16 25) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-dnskey))
+         (w-rrsig (cat (be16 26) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec rr-rrsig))
+         (w-qonly (cat (be16 27) (be16 256) (be16 1) (be16 0) (be16 0) (be16 0) qsec))
+         (w-qd0 (cat (be16 21) (be16 256) (be16 0) (be16 0) (be16 0) (be16 0)))
+         (w-qd2 (cat (be16 22) (be16 256) (be16 2) (be16 0) (be16 0) (be16 0) qsec qsec))
+         (w-an9 (cat (be16 23) (be16 33152) (be16 1) (be16 9) (be16 0) (be16 0) qsec (rep rr-a 9)))
+         (w-txt255 (cat (be16 24) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec
+                        (mk-rr ptr 16 1 60 (cat (lbl (rep "x" 255)) (lbl (rep "y" 255)))))))
+    (->> fails
+      (chk "EDNS0 empty-opt parity" (parity-wire? w-edns0))
+      (chk "EDNS0 empty-opt exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-edns0))))
+      (chk "EDNS0 0-byte TLV parity" (parity-wire? w-opt0tlv))
+      (chk "EDNS0 0-byte TLV exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-opt0tlv))))
+      (chk "A + EDNS0 empty-opt parity" (parity-wire? w-aedns0))
+      (chk "A + EDNS0 empty-opt exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-aedns0))))
+      (chk "A + 2 NS parity" (parity-wire? w-a2ns))
+      (chk "A + 2 NS exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-a2ns))))
+      (chk "A + 1 NS parity" (parity-wire? w-a1ns))
+      (chk "A + 1 NS exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-a1ns))))
+      (chk "A + 8B cookie OPT parity" (parity-wire? w-a8cook))
+      (chk "A + 8B cookie OPT exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-a8cook))))
+      (chk "NXDOMAIN SOA + EDNS0 parity" (parity-wire? w-nxd))
+      (chk "NXDOMAIN SOA + EDNS0 exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-nxd))))
+      (chk "ar=1 A-glue parity" (parity-wire? w-glue))
+      (chk "ar=1 A-glue exact cap" (cap-exact-ok? (res/ok-val (dns/dns-decode w-glue))))
+      (chk "plain A parity & exact cap" (and (parity-wire? w-plain-a) (cap-exact-ok? (res/ok-val (dns/dns-decode w-plain-a)))))
+      (chk "AAAA parity & exact cap" (and (parity-wire? w-aaaa) (cap-exact-ok? (res/ok-val (dns/dns-decode w-aaaa)))))
+      (chk "CNAME ar=0 parity & exact cap" (and (parity-wire? w-cn) (cap-exact-ok? (res/ok-val (dns/dns-decode w-cn)))))
+      (chk "PTR parity & exact cap" (and (parity-wire? w-ptr) (cap-exact-ok? (res/ok-val (dns/dns-decode w-ptr)))))
+      (chk "MX parity & exact cap" (and (parity-wire? w-mx) (cap-exact-ok? (res/ok-val (dns/dns-decode w-mx)))))
+      (chk "TXT 1-str parity & exact cap" (and (parity-wire? w-txt1) (cap-exact-ok? (res/ok-val (dns/dns-decode w-txt1)))))
+      (chk "TXT 2-str parity & exact cap" (and (parity-wire? w-txt2) (cap-exact-ok? (res/ok-val (dns/dns-decode w-txt2)))))
+      (chk "TXT 3-str parity & exact cap" (and (parity-wire? w-txt3) (cap-exact-ok? (res/ok-val (dns/dns-decode w-txt3)))))
+      (chk "SRV parity & exact cap" (and (parity-wire? w-srv) (cap-exact-ok? (res/ok-val (dns/dns-decode w-srv)))))
+      (chk "SOA + OPT 4B TLV exact cap (avail 18 vs 19)"
+           (and (parity-wire? w-soa4) (cap-exact-ok? (res/ok-val (dns/dns-decode w-soa4)))))
+      (chk "ar=2 multi-TLV OPT + glue parity & exact cap"
+           (and (parity-wire? w-ar2) (cap-exact-ok? (res/ok-val (dns/dns-decode w-ar2)))))
+      (chk "rare CAA+DS+DnsRaw parity & exact cap"
+           (and (parity-wire? w-rare) (cap-exact-ok? (res/ok-val (dns/dns-decode w-rare)))))
+      (chk "DNSKEY parity & exact cap"
+           (and (parity-wire? w-dnskey) (cap-exact-ok? (res/ok-val (dns/dns-decode w-dnskey)))))
+      (chk "RRSIG parity & exact cap"
+           (and (parity-wire? w-rrsig) (cap-exact-ok? (res/ok-val (dns/dns-decode w-rrsig)))))
+      (chk "query-only q0 parity & exact cap (len vs len-1)"
+           (and (parity-wire? w-qonly) (cap-exact-ok? (res/ok-val (dns/dns-decode w-qonly)))))
+      (chk "qd=0 parity & exact cap (12 vs 11)" (and (parity-wire? w-qd0) (cap-exact-ok? (res/ok-val (dns/dns-decode w-qd0)))))
+      (chk "qd=2 parity & exact cap" (and (parity-wire? w-qd2) (cap-exact-ok? (res/ok-val (dns/dns-decode w-qd2)))))
+      (chk "an=9 (>8 slow fallback) parity" (parity-wire? w-an9))
+      (chk "TXT 2x 255-byte strings parity & exact cap"
+           (and (parity-wire? w-txt255) (cap-exact-ok? (res/ok-val (dns/dns-decode w-txt255))))))))
+
+;; Tests 255B vs 256B 1-label+0xC00C expansion on CNAME/NS/PTR/MX/SOA mname+rname and trailing-RDATA rejections.
+(def- test-expansion-and-trailing ((fails (list str))) -> (list str)
+  (let* ((l63 (lbl (rep "a" 63)))
+         ;; q240 has wire length 64+64+64+47+1 = 240 B; adding 15B label+len = 255B (valid), 16B = 256B (invalid)!
+         (q240 (cat l63 l63 l63 (lbl (rep "b" 46)) (bytes-byte 0)))
+         (ptr (be16 49164))
+         (qsec (cat q240 (be16 255) (be16 1)))
+         (hdr1 (cat (be16 1) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0)))
+         (p14 (lbl (rep "x" 14))) (p15 (lbl (rep "x" 15)))
+         (cn-255 (cat hdr1 qsec (mk-rr ptr 5 1 60 (cat p14 ptr))))
+         (cn-256 (cat hdr1 qsec (mk-rr ptr 5 1 60 (cat p15 ptr))))
+         (ns-255 (cat hdr1 qsec (mk-rr ptr 2 1 60 (cat p14 ptr))))
+         (ns-256 (cat hdr1 qsec (mk-rr ptr 2 1 60 (cat p15 ptr))))
+         (ptr-255 (cat hdr1 qsec (mk-rr ptr 12 1 60 (cat p14 ptr))))
+         (ptr-256 (cat hdr1 qsec (mk-rr ptr 12 1 60 (cat p15 ptr))))
+         (mx-255 (cat hdr1 qsec (mk-rr ptr 15 1 60 (cat (be16 10) p14 ptr))))
+         (mx-256 (cat hdr1 qsec (mk-rr ptr 15 1 60 (cat (be16 10) p15 ptr))))
+         (timers (cat (be32 1) (be32 2) (be32 3) (be32 4) (be32 5)))
+         (soa-m255 (cat hdr1 qsec (mk-rr ptr 6 1 60 (cat p14 ptr (lbl "r") ptr timers))))
+         (soa-m256 (cat hdr1 qsec (mk-rr ptr 6 1 60 (cat p15 ptr (lbl "r") ptr timers))))
+         (soa-r255 (cat hdr1 qsec (mk-rr ptr 6 1 60 (cat (lbl "m") ptr p14 ptr timers))))
+         (soa-r256 (cat hdr1 qsec (mk-rr ptr 6 1 60 (cat (lbl "m") ptr p15 ptr timers))))
+         ;; Trailing RDATA byte tests on MX, SOA rname, SRV, and non-41 OPT / non-6 SOA / non-0xC00C SOA.
+         (qshort (cat (lbl "w") (lbl "t") (bytes-byte 0)))
+         (qs2 (cat qshort (be16 255) (be16 1)))
+         (mx-trail (cat hdr1 qs2 (mk-rr ptr 15 1 60 (cat (be16 10) (lbl "m") ptr (bytes-byte 0)))))
+         (soa-rtrail (cat hdr1 qs2 (mk-rr ptr 6 1 60 (cat (lbl "m") ptr (lbl "r") ptr (bytes-byte 0) timers))))
+         (srv-trail (cat hdr1 qs2 (mk-rr ptr 33 1 60 (cat (be16 1) (be16 2) (be16 80) qshort (bytes-byte 0)))))
+         (opt-non41 (cat (be16 2) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs2
+                         (mk-rr (bytes-byte 0) 1 1 60 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))))
+         (soa-nonptr (cat (be16 3) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 0) qs2
+                          (mk-rr qshort 6 1 60 (cat (lbl "m") ptr (lbl "r") ptr timers))))
+         (edns0-trunc-rdlen (cat (be16 4) (be16 256) (be16 1) (be16 0) (be16 0) (be16 1) qs2
+                                 (bytes-byte 0) (be16 41) (be16 1232) (be32 32768) (be16 4)))
+         (glue-trail (cat (be16 5) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs2
+                          (mk-rr (cat (lbl "ns1") ptr) 1 1 60 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+                          (bytes-byte 99))))
+    (->> fails
+      (chk "CNAME 255B expansion Ok + parity" (and (parity-wire? cn-255) (match (dns/dns-decode cn-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "CNAME 256B expansion rejected identically" (and (parity-wire? cn-256) (match (dns/dns-decode cn-256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "NS 255B expansion Ok + parity" (and (parity-wire? ns-255) (match (dns/dns-decode ns-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "NS 256B expansion rejected identically" (and (parity-wire? ns-256) (match (dns/dns-decode ns-256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "PTR 255B expansion Ok + parity" (and (parity-wire? ptr-255) (match (dns/dns-decode ptr-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "PTR 256B expansion rejected identically" (and (parity-wire? ptr-256) (match (dns/dns-decode ptr-256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "MX 255B expansion Ok + parity" (and (parity-wire? mx-255) (match (dns/dns-decode mx-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "MX 256B expansion rejected identically" (and (parity-wire? mx-256) (match (dns/dns-decode mx-256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "SOA mname 255B expansion Ok + parity" (and (parity-wire? soa-m255) (match (dns/dns-decode soa-m255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "SOA mname 256B expansion rejected identically" (and (parity-wire? soa-m256) (match (dns/dns-decode soa-m256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "SOA rname 255B expansion Ok + parity" (and (parity-wire? soa-r255) (match (dns/dns-decode soa-r255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "SOA rname 256B expansion rejected identically" (and (parity-wire? soa-r256) (match (dns/dns-decode soa-r256) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "MX trailing RDATA rejected identically" (and (parity-wire? mx-trail) (match (dns/dns-decode mx-trail) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "SOA rname trailing RDATA rejected identically" (and (parity-wire? soa-rtrail) (match (dns/dns-decode soa-rtrail) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "SRV trailing RDATA rejected identically" (and (parity-wire? srv-trail) (match (dns/dns-decode srv-trail) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "ar=1 root owner non-OPT (rtype=1) parity" (parity-wire? opt-non41))
+      (chk "ns=1 SOA non-0xC00C owner parity" (parity-wire? soa-nonptr))
+      (chk "EDNS0 query truncated non-zero rdlen rejected identically"
+           (and (parity-wire? edns0-trunc-rdlen) (match (dns/dns-decode edns0-trunc-rdlen) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "ar=1 A-glue trailing byte rejected identically"
+           (and (parity-wire? glue-trail) (match (dns/dns-decode glue-trail) ((res/Err _) t) ((res/Ok _) nil)))))))
+
+;; Tests forged/tampered DnsMessage structs and exact HEAD^ error-ordering parity under tight max-bytes caps.
+(def- test-forged-error-order ((fails (list str))) -> (list str)
+  (let* ((inv "dns: message must be a valid DnsMessage value")
+         (cap-e "dns: encoded message exceeds max-bytes")
+         (q0 (cat (lbl "www") (lbl "example") (lbl "test") (bytes-byte 0)))
+         (ptr (be16 49164)) (qsec (cat q0 (be16 1) (be16 1)))
+         (a-rr (mk-rr ptr 1 1 60 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4))))
+         (soa-rr (mk-rr ptr 6 1 60 (cat (lbl "ns") ptr (lbl "ad") ptr (be32 1) (be32 2) (be32 3) (be32 4) (be32 5))))
+         (opt4-rr (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 65001) (be16 4) (be32 42))))
+         (opt0-rr (mk-rr (bytes-byte 0) 41 1232 32768 ""))
+         (txt2-rr (mk-rr ptr 16 1 60 (cat (lbl "ab") (lbl "cd"))))
+         (m-a (res/ok-val (dns/dns-decode (cat (be16 1) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec a-rr))))
+         (m-soa4 (res/ok-val (dns/dns-decode (cat (be16 2) (be16 33152) (be16 1) (be16 1) (be16 1) (be16 1) qsec a-rr soa-rr opt4-rr))))
+         (m-opt0 (res/ok-val (dns/dns-decode (cat (be16 3) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qsec opt0-rr))))
+         (m-txt2 (res/ok-val (dns/dns-decode (cat (be16 4) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qsec txt2-rr))))
+         (rr-a0 (car (dns/dnsmessage-answers m-a)))
+         (m-a5 (vput m-a 3 (list (vput rr-a0 4 (vput (dns/dnsrr-rdata rr-a0) 1 "12345")))))
+         (m-an0-1 (vput m-a 1 (vput (dns/dnsmessage-header m-a) 2 (fxshl 1 16))))
+         (opt4 (car (dns/dnsmessage-additionals m-soa4)))
+         (opt0 (car (dns/dnsmessage-additionals m-opt0)))
+         (bad-nm (res/ok-val (dns/dns-name-parse "notroot.test")))
+         (m-bad-opt-nm (vput m-soa4 5 (list (vput opt4 1 bad-nm))))
+         (m-bad-opt-ttl (vput m-soa4 5 (list (vput opt4 3 99999))))
+         (m-bad-opt-udp (vput m-soa4 5 (list (vput opt4 4 (vput (dns/dnsrr-rdata opt4) 1 512)))))
+         (m-bad-opt-do (vput m-soa4 5 (list (vput opt4 4 (vput (dns/dnsrr-rdata opt4) 4 nil)))))
+         (m-bad-opt-zf (vput m-soa4 5 (list (vput opt4 4 (vput (dns/dnsrr-rdata opt4) 5 1)))))
+         (m-bad-opt0-ttl (vput m-opt0 5 (list (vput opt0 3 12345))))
+         (m-ar0-1 (vput m-soa4 1 (vput (dns/dnsmessage-header m-soa4) 3 (fxshl 1 16))))
+         (soa-obj (car (dns/dnsmessage-authorities m-soa4)))
+         (m-bad-soa-tm (vput m-soa4 4 (list (vput soa-obj 4 (vput (dns/dnsrr-rdata soa-obj) 3 -1)))))
+         (m-opt-in-an (vput m-a 3 (list opt4)))
+         (m-opt-in-ns (vput m-soa4 4 (list opt4)))
+         (t2-rr (car (dns/dnsmessage-answers m-txt2)))
+         (m-txt1-256 (vput m-txt2 3 (list (vput t2-rr 4 (vput (dns/dnsrr-rdata t2-rr) 1 (list (rep "z" 256)))))))
+         (m-txt256 (vput m-txt2 3 (list (vput t2-rr 4 (vput (dns/dnsrr-rdata t2-rr) 1 (list (rep "z" 256) "ok")))))))
+    (->> fails
+      (chk "GPT repro (a): forged 5B A + cap=40 -> exceeds max-bytes" (enc-err-eq? m-a5 40 cap-e))
+      (chk "GPT repro (a): forged 5B A + cap=65535 -> invalid" (enc-err-eq? m-a5 65535 inv))
+      (chk "GPT repro (b): forged ancount=0 with 1 ans + cap=40 -> invalid" (enc-err-eq? m-an0-1 40 inv))
+      (chk "tampered non-root 1-OPT rejected" (enc-err-eq? m-bad-opt-nm 65535 inv))
+      (chk "tampered 1-OPT 4B TTL mismatch rejected" (enc-err-eq? m-bad-opt-ttl 65535 inv))
+      (chk "tampered 1-OPT 4B udp-size mismatch rejected" (enc-err-eq? m-bad-opt-udp 65535 inv))
+      (chk "tampered 1-OPT 4B DO flag mismatch rejected" (enc-err-eq? m-bad-opt-do 65535 inv))
+      (chk "tampered 1-OPT 4B z-flags mismatch rejected" (enc-err-eq? m-bad-opt-zf 65535 inv))
+      (chk "tampered 1-OPT 0-opt TTL mismatch rejected" (enc-err-eq? m-bad-opt0-ttl 65535 inv))
+      (chk "forged arcount=0 with non-empty additionals rejected" (enc-err-eq? m-ar0-1 65535 inv))
+      (chk "forged SOA negative timer rejected" (enc-err-eq? m-bad-soa-tm 65535 inv))
+      (chk "forged OPT in answers rejected" (enc-err-eq? m-opt-in-an 65535 inv))
+      (chk "forged OPT in authorities rejected" (enc-err-eq? m-opt-in-ns 65535 inv))
+      (chk "forged 1-str 256-byte TXT string rejected" (enc-err-eq? m-txt1-256 65535 inv))
+      (chk "forged 2-str 256-byte TXT string rejected" (enc-err-eq? m-txt256 65535 inv))
+      (chk "OPT avail=10 (<11) returns max-bytes"
+           (enc-err-eq? m-opt0 (fx- (len (oracle-encode m-opt0)) 1) cap-e)))))
+
+;; Tests RFC 1035 label boundaries (0, 1, 63, 64), max 255/256 B wire names, NUL/high bytes, and pointer bombs.
+(def- test-rfc-boundaries ((fails (list str))) -> (list str)
+  (let* ((l63 (lbl (rep "a" 63)))
+         (l64 (cat (bytes-byte 64) (rep "a" 64)))
+         (n255 (cat l63 l63 l63 (lbl (rep "b" 61)) (bytes-byte 0)))
+         (n256 (cat l63 l63 l63 (lbl (rep "b" 62)) (bytes-byte 0)))
+         (hdr1 (cat (be16 42) (be16 256) (be16 1) (be16 0) (be16 0) (be16 0)))
+         (qtail (cat (be16 1) (be16 1)))
+         (nul-lbl (cat (lbl (cat "a" (bytes-byte 0) (bytes-byte 255) "Z")) (bytes-byte 0)))
+         (w-root (cat hdr1 (bytes-byte 0) qtail))
+         (w-1b (cat hdr1 (lbl "x") (bytes-byte 0) qtail))
+         (w-63 (cat hdr1 l63 (bytes-byte 0) qtail))
+         (w-64 (cat hdr1 l64 (bytes-byte 0) qtail))
+         (w-255 (cat hdr1 n255 qtail))
+         (w-256 (cat hdr1 n256 qtail))
+         (w-nul-hi (cat hdr1 nul-lbl qtail))
+         (w-zero "")
+         (w-rsv40 (cat hdr1 (bytes-byte 64) "x" (bytes-byte 0) qtail))
+         (w-rsv80 (cat hdr1 (bytes-byte 128) "x" (bytes-byte 0) qtail))
+         (w-selfptr (cat hdr1 (be16 49164) qtail))
+         (w-hdrptr (cat hdr1 (be16 49152) qtail))
+         (w-oobptr (cat hdr1 (be16 49999) qtail)))
+    (->> fails
+      (chk "root name parity" (parity-wire? w-root))
+      (chk "1-byte label parity" (parity-wire? w-1b))
+      (chk "63-byte label parity" (parity-wire? w-63))
+      (chk "64-byte reserved label rejected identically" (parity-wire? w-64))
+      (chk "255-byte max name Ok + parity" (and (parity-wire? w-255) (match (dns/dns-decode w-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "256-byte overlong name rejected identically" (parity-wire? w-256))
+      (chk "NUL + 0xFF + uppercase label parity" (parity-wire? w-nul-hi))
+      (chk "zero-length packet parity" (parity-wire? w-zero))
+      (chk "0x40 reserved label parity" (parity-wire? w-rsv40))
+      (chk "0x80 reserved label parity" (parity-wire? w-rsv80))
+      (chk "self-pointer loop parity" (parity-wire? w-selfptr))
+      (chk "header-target pointer parity" (parity-wire? w-hdrptr))
+      (chk "OOB pointer parity" (parity-wire? w-oobptr)))))
+
+;; Builds a deterministic rich DNS packet for iteration i covering all fast-path RR types & mutations.
+(def- fuzz-pkt ((i i64)) -> str
+  (let* ((host (cat (lbl (cat "Edge" (str i))) (lbl "ExAmPlE") (lbl "test") (bytes-byte 0)))
+         (ptr (be16 49164))
+         (owner (if (fx= (fxand i 8) 0) ptr host))
+         (alias (cat (lbl "origin") owner))
+         (mail (cat (lbl "mail") owner))
+         (admin (cat (lbl "admin") owner))
+         (a-rd (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 2) (bytes-byte (fxand i 255))))
+         (aaaa-rd (cat (be32 536939960) (be32 0) (be32 (fxshr i 8)) (be32 i)))
+         (txt-rd (if (fx= (fxand i 16) 0)
+                   (cat (lbl "v=spf1") (lbl (cat "id=" (str i))))
+                   (lbl (cat "single-" (str i)))))
+         (srv-rd (cat (be16 10) (be16 20) (be16 443) (lbl "api") (if (fx= (fxand i 32) 0) host ptr)))
+         (soa-rd (cat alias admin (be32 i) (be32 3600) (be32 600) (be32 604800) (be32 300)))
+         (opt-rd (cond ((fx= (fxand i 192) 0) (cat (be16 65001) (be16 4) (be32 i)))
+                       ((fx= (fxand i 192) 64) (cat (be16 10) (be16 8) (be32 i) (be32 99)))
+                       ((fx= (fxand i 192) 128) (cat (be16 10) (be16 0)))
+                       (t "")))
+         (base (cat (be16 i) (be16 33152) (be16 1) (be16 6) (be16 1) (be16 1)
+                    host (be16 255) (be16 1)
+                    (mk-rr owner 1 1 3600 a-rd) (mk-rr owner 28 1 3600 aaaa-rd)
+                    (mk-rr owner 5 1 3600 alias) (mk-rr owner 15 1 3600 (cat (be16 10) mail))
+                    (mk-rr owner 16 1 3600 txt-rd) (mk-rr owner 33 1 3600 srv-rd)
+                    (mk-rr owner 6 1 3600 soa-rd) (mk-rr (bytes-byte 0) 41 1232 32768 opt-rd)))
+         (n (len base)) (p (fxmod (fx* i 131) n)))
+    (case (fxand i 7)
+      ((0 1 2 3) base)
+      (4 (sub base 0 p))
+      (5 (cat base (bytes-byte (fxand i 255))))
+      (6 (cat (sub base 0 p) (bytes-byte (fxand (fx+ i 192) 255)) (sub base (fx+ p 1) n)))
+      (else (cat (sub base 0 12) (be16 (fxor 49152 (fxand i 127))) (sub base 14 n))))))
+
+;; Differential fuzz loop over 1,024 varied valid, truncated, trailing, and byte-mutated packets.
+(def- test-diff-fuzz ((i i64) (n i64) (fails (list str))) -> (list str)
+  (if (fx>= i n)
+    fails
+    (let ((ok (parity-wire? (fuzz-pkt i))))
+      (test-diff-fuzz (fx+ i 1) n (if ok fails (cons (cat "diff-fuzz mismatch at i=" (str i)) fails))))))
+
+;; Helper matching an exact decode Err string.
+(def- dec-err-eq? ((wire str) (want str)) -> bool
+  (match (dns/dns-decode wire) ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
+;; Builds a list of n identical A RRs to exercise O(1) stack depth on Wasm32 --wasm-no-tail-call.
+(def- mk-many-rrs ((rr dns/DnsRR) (n i64) (acc (list dns/DnsRR))) -> (list dns/DnsRR)
+  (if (fx<= n 0) acc (mk-many-rrs rr (fx- n 1) (cons rr acc))))
+
+;; Tests R3 auditor mutant guards: dec-ar1-glue 255/256B + rdlen=5 + rtype=28, OPT placement/65532B/tight-cap,
+;; NS+DnsCNAME mismatch, SOA TTL overflow & cross-section error ordering, and O(1) stack depth at N=4700 RRs.
+(def- test-r3-mutant-guards ((fails (list str))) -> (list str)
+  (let* ((inv "dns: message must be a valid DnsMessage value")
+         (cap-e "dns: encoded message exceeds max-bytes")
+         (l63 (lbl (rep "a" 63)))
+         (q240 (cat l63 l63 l63 (lbl (rep "b" 46)) (bytes-byte 0)))
+         (ptr (be16 49164))
+         (qsec240 (cat q240 (be16 1) (be16 1)))
+         (p14 (lbl (rep "x" 14))) (p15 (lbl (rep "x" 15)))
+         (a4 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+         ;; dec-ar1-glue 255B Ok vs 256B Err, truncated rdlen=5, and rtype=28 with 4B RDATA.
+         (glue-255 (cat (be16 1) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qsec240 (mk-rr (cat p14 ptr) 1 1 60 a4)))
+         (glue-256 (cat (be16 2) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qsec240 (mk-rr (cat p15 ptr) 1 1 60 a4)))
+         (qshort (cat (lbl "w") (lbl "t") (bytes-byte 0)))
+         (qs (cat qshort (be16 1) (be16 1)))
+         (glue-rd5 (cat (be16 3) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs
+                        (lbl "ns1") ptr (be16 1) (be16 1) (be32 60) (be16 5) a4))
+         (glue-aaaa4 (cat (be16 4) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (cat (lbl "ns1") ptr) 28 1 60 a4)))
+         ;; Ptr->1-label+0xC00C ar=1 glue (255B Ok vs 256B Err).
+         (ns-p14 (mk-rr ptr 2 1 60 (cat p14 ptr)))
+         (ns-p15 (mk-rr ptr 2 1 60 (cat p15 ptr)))
+         (ns-rd-off (fx+ 12 (fx+ (len qsec240) 12)))
+         (pglue-255 (cat (be16 5) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 1) qsec240 ns-p14
+                         (mk-rr (be16 (fxor 49152 ns-rd-off)) 1 1 60 a4)))
+         (pglue-256 (cat (be16 6) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 1) qsec240 ns-p15
+                         (mk-rr (be16 (fxor 49152 ns-rd-off)) 1 1 60 a4)))
+         ;; Forged OPT placement, tight-cap OPT in an/ns, 65532B OPT option, NS+DnsCNAME, SOA TTL & cross-section ordering.
+         (q1 (res/ok-val (dns/dns-question "example.com." 1 1)))
+         (r-a (res/ok-val (dns/dns-rr "example.com." 1 1 60 (res/ok-val (dns/dns-rdata-a "1.2.3.4")))))
+         (r-ns (res/ok-val (dns/dns-rr "example.com." 2 1 60 (res/ok-val (dns/dns-rdata-ns "ns1.example.com.")))))
+         (r-caa (res/ok-val (dns/dns-rr "example.com." 257 1 60 (res/ok-val (dns/dns-rdata-caa 0 "issue" "ca.org")))))
+         (r-soa (res/ok-val (dns/dns-rr "example.com." 6 1 60
+                  (res/ok-val (dns/dns-rdata-soa "ns1.example.com." "hostmaster.example.com." 1 2 3 4 5)))))
+         (r-opt0 (res/ok-val (dns/dns-opt-rr 1232 0 0 t nil)))
+         (r-opt4 (res/ok-val (dns/dns-opt-rr 1232 0 0 t (list (res/ok-val (dns/dns-opt-option 10 "abcd"))))))
+         (h0 (res/ok-val (dns/dns-header 1 t 0 t nil t t nil nil nil 0)))
+         (m-base (res/ok-val (dns/dns-message h0 (list q1) nil nil nil)))
+         (h1 (dns/dnsmessage-header m-base))
+         (f-soa-neg (vput r-soa 4 (vput (dns/dnsrr-rdata r-soa) 3 -1)))
+         (f-soa-ttl (vput r-soa 3 4294967301))
+         (f-ns-cn (vput r-ns 4 (res/ok-val (dns/dns-rdata-cname "cdn.example.com."))))
+         (f-opt-huge (vput r-opt4 4 (vput (dns/dnsrr-rdata r-opt4) 6
+                       (list (vput (res/ok-val (dns/dns-opt-option 10 "a")) 2 (rep "AAAA" 16383))))))
+         (m-caa-opt-an (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 2))) 3 (list r-caa r-opt0)))
+         (m-dup-opt-ar3 (vput (vput m-base 1 (vput h1 3 3)) 5 (list r-a r-opt0 r-opt4)))
+         (m-opt-an-tight (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list r-opt0)))
+         (m-opt-ns-tight (vput (vput m-base 1 (vput h1 3 (fxshl 1 16))) 4 (list r-opt0)))
+         (m-opt-huge (vput (vput m-base 1 (vput h1 3 1)) 5 (list f-opt-huge)))
+         (m-ns-cn (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list f-ns-cn)))
+         (m-soa-ttl (vput (vput m-base 1 (vput h1 3 (fxshl 1 16))) 4 (list f-soa-ttl)))
+         (m-soa-neg-an (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list f-soa-neg)))
+         (m-soa-neg-ns2 (vput (vput m-base 1 (vput h1 3 (fxshl 2 16))) 4 (list r-ns f-soa-neg)))
+         (m-soa-neg-ar (vput (vput (vput m-base 1 (vput (vput h1 2 (fxor (fxshl 1 16) 1)) 3 1)) 3 (list r-a)) 5 (list f-soa-neg)))
+         ;; O(1) stack depth check with N=4700 RRs (12 + 5 + 4700*13 = 61,117 B <= 65,535 B, root owner + 2B TXT).
+         (q-root (res/ok-val (dns/dns-question "." 16 1)))
+         (r-txt-tiny (res/ok-val (dns/dns-rr "." 16 1 60 (res/ok-val (dns/dns-rdata-txt (list "x"))))))
+         (m-4700 (res/ok-val (dns/dns-message h0 (list q-root) (mk-many-rrs r-txt-tiny 4700 nil) nil nil))))
+    (->> fails
+      (chk "dec-ar1-glue 255B expansion Ok + parity"
+           (and (parity-wire? glue-255) (match (dns/dns-decode glue-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "dec-ar1-glue 256B expansion exact Err"
+           (and (parity-wire? glue-256) (dec-err-eq? glue-256 "dns: domain name exceeds 255 wire bytes")))
+      (chk "dec-ar1-glue ptr->255B Ok + parity"
+           (and (parity-wire? pglue-255) (match (dns/dns-decode pglue-255) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "dec-ar1-glue ptr->256B exact Err"
+           (and (parity-wire? pglue-256) (dec-err-eq? pglue-256 "dns: domain name exceeds 255 wire bytes")))
+      (chk "dec-ar1-glue rdlen=5 truncated Err"
+           (and (parity-wire? glue-rd5) (match (dns/dns-decode glue-rd5) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "dec-ar1-glue rtype=28 4B RDATA exact Err"
+           (and (parity-wire? glue-aaaa4) (dec-err-eq? glue-aaaa4 "dns: AAAA RDATA must be 16 bytes")))
+      (chk "forged an=[CAA, OPT] with ar=0 -> invalid" (enc-err-eq? m-caa-opt-an 65535 inv))
+      (chk "forged ar=[glue, OPT, OPT] with ar=3 -> invalid" (enc-err-eq? m-dup-opt-ar3 65535 inv))
+      (chk "forged OPT in an under tight cap -> invalid (not cap)" (enc-err-eq? m-opt-an-tight 35 inv))
+      (chk "forged OPT in ns under tight cap -> invalid (not cap)" (enc-err-eq? m-opt-ns-tight 35 inv))
+      (chk "forged 65532B OPT option (rdl=65536>65535) -> invalid (not cap)" (enc-err-eq? m-opt-huge 65535 inv))
+      (chk "forged rtype=2 (NS) with DnsCNAME rdata -> invalid" (enc-err-eq? m-ns-cn 65535 inv))
+      (chk "forged ns=1 SOA ttl=2^32+5 -> invalid" (enc-err-eq? m-soa-ttl 65535 inv))
+      (chk "forged SOA serial=-1 in an tight cap -> max-bytes" (enc-err-eq? m-soa-neg-an 60 cap-e))
+      (chk "forged SOA serial=-1 in an loose cap -> invalid" (enc-err-eq? m-soa-neg-an 65535 inv))
+      (chk "forged SOA serial=-1 in ns=2 tight cap -> max-bytes" (enc-err-eq? m-soa-neg-ns2 100 cap-e))
+      (chk "forged SOA serial=-1 in ns=2 loose cap -> invalid" (enc-err-eq? m-soa-neg-ns2 65535 inv))
+      (chk "forged SOA serial=-1 in ar tight cap -> max-bytes" (enc-err-eq? m-soa-neg-ar 90 cap-e))
+      (chk "forged SOA serial=-1 in ar loose cap -> invalid" (enc-err-eq? m-soa-neg-ar 65535 inv))
+      (chk "O(1) stack encode N=4700 RRs succeeds on Wasm32 no-tail-call"
+           (match (dns/dns-encode m-4700) ((res/Ok w) (fx= (len w) 61117)) ((res/Err _) nil))))))
+
+
+;; Tests R4 decoder guards: exact 65535B OPT packet (Ok at 65535, Err at 65534), ar=1 resume shapes,
+;; OOB/trailing/header-ptr/reserved-label/non-root-OPT/SOA-lim/used-nb/2-hop-mnb/4-str-TXT guards.
+(def- test-r4-dec-guards ((fails (list str))) -> (list str)
+  (let* ((cap-e "dns: encoded message exceeds max-bytes")
+         (trail-e "dns: trailing bytes after DNS message")
+         (hdrptr-e "dns: compression pointer targets header")
+         (rsv-e "dns: reserved label type (0x40/0x80)")
+         (optroot-e "dns: OPT owner name must be root '.'")
+         (mnb-e "dns: total decompressed name bytes exceeds max-name-bytes")
+         (qshort (cat (lbl "w") (lbl "t") (bytes-byte 0)))
+         (qs (cat qshort (be16 1) (be16 1)))
+         (ptr (be16 49164))
+         (a4 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+         (aaaa16 (cat (be32 536939960) (be32 0) (be32 0) (be32 1)))
+         ;; Exact 65,535-byte valid DNS packet with OPT (12 hdr + 5 root Q + 11 OPT hdr + 4 TLV hdr + 65503 data = 65535).
+         (h0 (res/ok-val (dns/dns-header 1 t 0 t nil t t nil nil nil 0)))
+         (q-root (res/ok-val (dns/dns-question "." 1 1)))
+         (big-data (cat (rep "abcdefgh" 8187) "1234567"))
+         (r-opt-max (res/ok-val (dns/dns-opt-rr 4096 0 0 t (list (res/ok-val (dns/dns-opt-option 65001 big-data))))))
+         (m-65535 (res/ok-val (dns/dns-message h0 (list q-root) nil nil (list r-opt-max))))
+         (w-g2-trail (cat (be16 1) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr ptr 1 1 60 a4) (bytes-byte 99)))
+         (w-g4-hdrptr (cat (be16 321) ptr (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (be16 49152) 1 1 60 a4)))
+         (w-g6-roota (cat (be16 3) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (bytes-byte 0) 1 1 60 a4)))
+         (w-g6-fake0 (cat (be16 30) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (bytes-byte 0) (mk-rr ptr 1 1 60 a4)))
+         (w-g7-rsv40 (cat (be16 4) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (cat (bytes-byte 64) (rep "a" 64) ptr) 1 1 60 a4)))
+         (w-g1-trunc (cat (be16 5) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (bytes-byte 192)))
+         (w-g3-trunc (cat (be16 6) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs ptr (be16 1) (be16 1) (be32 60)))
+         (w-g8-trunc (cat (be16 7) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (lbl "ns1") (bytes-byte 192)))
+         (w-d6-eof (cat (be16 8) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs))
+         (w-d2-nonroot-opt0 (cat (be16 9) (be16 256) (be16 1) (be16 0) (be16 0) (be16 1) qs (bytes-byte 1) (be16 41) (be16 1232) (be32 0) (be16 0)))
+         (w-d8-nonroot-opt1 (cat (be16 10) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qs
+                                 (mk-rr ptr 1 1 60 a4) (bytes-byte 1) (be16 41) (be16 1232) (be32 0) (be16 0)))
+         (w-d8-ptr-opt1 (cat (be16 101) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qs (mk-rr ptr 1 1 60 a4) (mk-rr ptr 41 1232 0 "")))
+         (w-s1-soa20 (cat (be16 11) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs
+                          (mk-rr ptr 6 1 60 (cat (be32 1) (be32 2) (be32 3) (be32 4) (be32 5)))))
+         (w-s1-soa0 (cat (be16 111) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs (mk-rr ptr 6 1 60 "")))
+         (w-txt4-slow (cat (be16 12) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs
+                           (mk-rr (cat (lbl "a") (lbl "b") (bytes-byte 0)) 16 1 60 (cat (lbl "s1") (lbl "s2") (lbl "s3") (lbl "s4")))))
+         (ns-rd-off (fx+ 12 (fx+ (len qs) 12)))
+         (w-ar1-opt2 (cat (be16 13) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qs (mk-rr ptr 1 1 60 a4)
+                          (mk-rr (bytes-byte 0) 41 1232 32768 (cat (be16 10) (be16 4) a4 (be16 8) (be16 4) a4))))
+         (w-ar1-aaaa-ptr (cat (be16 14) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 1) qs
+                              (mk-rr ptr 2 1 60 (cat (lbl "ns1") ptr)) (mk-rr (be16 (fxor 49152 ns-rd-off)) 28 1 60 aaaa16)))
+         (w-ar1-oob-ptr (cat (be16 15) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 1) qs
+                             (mk-rr ptr 2 1 60 (cat (lbl "ns1") (lbl "other") (lbl "net") (bytes-byte 0)))
+                             (mk-rr (be16 (fxor 49152 ns-rd-off)) 1 1 60 a4)))
+         (o-mnb12 (dns/dns-opts 65535 64 512 16 12 nil nil nil))
+         (o-mnb24 (dns/dns-opts 65535 64 512 16 24 nil nil nil))
+         (w-f4-mnb (cat (be16 16) (be16 33152) (be16 1) (be16 2) (be16 0) (be16 1) qs
+                        (mk-rr ptr 1 1 60 a4) (mk-rr ptr 16 1 60 (lbl "hi")) (mk-rr (bytes-byte 0) 41 1232 0 "")))
+         (p-a1 (fx+ 12 (fx+ (len qs) 12)))
+         (w-n2-2hop (cat (be16 17) (be16 33152) (be16 1) (be16 2) (be16 0) (be16 0) qs
+                         (mk-rr ptr 5 1 60 (cat (lbl "c1") ptr))
+                         (mk-rr (cat (lbl "c2") (be16 (fxor 49152 p-a1))) 1 1 60 a4))))
+    (->> fails
+      (chk "exact 65535B OPT packet encodes Ok at 65535 and decodes cleanly"
+           (match (dns/dns-encode-opts m-65535 (dns/dns-opts 65535 64 512 16 32768 nil nil nil))
+             ((res/Ok w) (and (fx= (len w) 65535) (match (dns/dns-decode w) ((res/Ok m2) (dns/dns-message-exact-equal? m-65535 m2)) ((res/Err _) nil))))
+             ((res/Err _) nil)))
+      (chk "exact 65535B OPT packet fails max-bytes at cap=65534" (enc-err-eq? m-65535 65534 cap-e))
+      (chk "G2: trailing byte after ar=1 0xC00C RR -> trailing Err" (and (parity-wire? w-g2-trail) (dec-err-eq? w-g2-trail trail-e)))
+      (chk "G4: ar=1 glue ptr into header pt=0 -> header ptr Err" (and (parity-wire? w-g4-hdrptr) (dec-err-eq? w-g4-hdrptr hdrptr-e)))
+      (chk "G6: ar=1 root owner A RR Ok + 0x00+0xC00C fake glue rejected"
+           (and (parity-wire? w-g6-roota) (match (dns/dns-decode w-g6-roota) ((res/Ok _) t) ((res/Err _) nil))
+                (parity-wire? w-g6-fake0) (match (dns/dns-decode w-g6-fake0) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "G7: ar=1 reserved 0x40+64B+ptr label -> reserved label Err" (and (parity-wire? w-g7-rsv40) (dec-err-eq? w-g7-rsv40 rsv-e)))
+      (chk "G1/G3/G8/D6: ar=1 truncated/EOF guards parity"
+           (and (parity-wire? w-g1-trunc) (parity-wire? w-g3-trunc) (parity-wire? w-g8-trunc) (parity-wire? w-d6-eof)))
+      (chk "D2: ar=1 non-root 0x01+41 OPT (an=0,ns=0) rejected identically"
+           (and (parity-wire? w-d2-nonroot-opt0) (match (dns/dns-decode w-d2-nonroot-opt0) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "D8: ar=1 non-root OPT (0x01+41 & ptr+41, an=1) rejected identically"
+           (and (parity-wire? w-d8-nonroot-opt1) (match (dns/dns-decode w-d8-nonroot-opt1) ((res/Err _) t) ((res/Ok _) nil))
+                (parity-wire? w-d8-ptr-opt1) (dec-err-eq? w-d8-ptr-opt1 optroot-e)))
+      (chk "S1: SOA rdlen=20 & rdlen=0 (rstart>=lim) rejected cleanly"
+           (and (parity-wire? w-s1-soa20) (match (dns/dns-decode w-s1-soa20) ((res/Err _) t) ((res/Ok _) nil))
+                (parity-wire? w-s1-soa0) (match (dns/dns-decode w-s1-soa0) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "4-str TXT in dec-rrs Ok + parity" (and (parity-wire? w-txt4-slow) (match (dns/dns-decode w-txt4-slow) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "ar=1 resume: multi-TLV OPT, ptr AAAA glue, OOB ptr A glue Ok + parity"
+           (and (parity-wire? w-ar1-opt2) (parity-wire? w-ar1-aaaa-ptr) (parity-wire? w-ar1-oob-ptr)
+                (match (dns/dns-decode w-ar1-opt2) ((res/Ok _) t) ((res/Err _) nil))
+                (match (dns/dns-decode w-ar1-aaaa-ptr) ((res/Ok _) t) ((res/Err _) nil))
+                (match (dns/dns-decode w-ar1-oob-ptr) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "F4/F6: dec-rrs used-nb exceeds max-name-bytes -> mnb Err"
+           (match (dns/dns-decode-opts w-f4-mnb o-mnb12) ((res/Err e) (equal e mnb-e)) ((res/Ok _) nil)))
+      (chk "N2: 2-hop dec-name-comp-wire exceeds max-name-bytes -> mnb Err"
+           (match (dns/dns-decode-opts w-n2-2hop o-mnb24) ((res/Err e) (equal e mnb-e)) ((res/Ok _) nil))))))
+
+;; Tests R4 encoder forged-struct & mutant guards (E1/E2/E4-E8/E14/E19/E23/E27/E28/N6/R1/R4/O4-O13/Q2-Q3).
+(def- test-r4-enc-guards ((fails (list str))) -> (list str)
+  (let* ((inv "dns: message must be a valid DnsMessage value")
+         (aaaa16 (cat (be32 536939960) (be32 0) (be32 0) (be32 1)))
+         (h0 (res/ok-val (dns/dns-header 1 t 0 t nil t t nil nil nil 0)))
+         (q1 (res/ok-val (dns/dns-question "example.com." 1 1)))
+         (r-a (res/ok-val (dns/dns-rr "example.com." 1 1 60 (res/ok-val (dns/dns-rdata-a "1.2.3.4")))))
+         (r-aaaa (res/ok-val (dns/dns-rr "example.com." 28 1 60 (res/ok-val (dns/dns-rdata-aaaa "::1")))))
+         (r-srv (res/ok-val (dns/dns-rr "example.com." 33 1 60 (res/ok-val (dns/dns-rdata-srv 10 20 443 "api.example.com.")))))
+         (r-txt (res/ok-val (dns/dns-rr "example.com." 16 1 60 (res/ok-val (dns/dns-rdata-txt (list "a" "b"))))))
+         (r-soa (res/ok-val (dns/dns-rr "example.com." 6 1 60
+                  (res/ok-val (dns/dns-rdata-soa "ns1.example.com." "admin.example.com." 1 2 3 4 5)))))
+         (r-opt0 (res/ok-val (dns/dns-opt-rr 1232 0 0 t nil)))
+         (r-opt4 (res/ok-val (dns/dns-opt-rr 1232 0 0 t (list (res/ok-val (dns/dns-opt-option 10 "abcd"))))))
+         (r-opt2 (res/ok-val (dns/dns-opt-rr 1232 0 0 t (list (res/ok-val (dns/dns-opt-option 10 "abcd"))
+                                                             (res/ok-val (dns/dns-opt-option 8 "wxyz"))))))
+         (m-base (res/ok-val (dns/dns-message h0 (list q1) nil nil nil)))
+         (h1 (dns/dnsmessage-header m-base))
+         (m-e1-ns0 (vput m-base 4 (list r-a)))
+         (m-e2-ar0 (vput m-base 5 (list r-a)))
+         (m-e4-ar1-two (vput (vput m-base 1 (vput h1 3 1)) 5 (list r-opt0 r-a)))
+         (m-e6-cnt-hi (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 2))) 3 (list r-a)))
+         (m-e8-nonrr (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (as-any 42))))
+         (m-e27-nonpair (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (as-any 42)))
+         (m-e28-rtrc (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (vput r-a 2 -1))))
+         (m-e14-aaaa17 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                             (list (vput r-aaaa 4 (vput (dns/dnsrr-rdata r-aaaa) 1 (cat aaaa16 "X"))))))
+         (m-e19-srv-port (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                               (list (vput r-srv 4 (vput (dns/dnsrr-rdata r-srv) 3 65536)))))
+         (m-e23-txt2-2nd (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                               (list (vput r-txt 4 (vput (dns/dnsrr-rdata r-txt) 1 (list "ok" (rep "z" 256)))))))
+         (m-n6-txt3-256 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                              (list (vput r-txt 4 (vput (dns/dnsrr-rdata r-txt) 1 (list "a" "b" (rep "z" 256)))))))
+         (m-r1-soa-bad (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (vput r-soa 4 (as-any 42)))))
+         (m-r4-soa-mname (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                               (list (vput r-soa 4 (vput (dns/dnsrr-rdata r-soa) 1 (as-any 42))))))
+         (m-r4-soa-timer (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3
+                               (list (vput r-soa 4 (vput (dns/dnsrr-rdata r-soa) 3 (as-any "bad"))))))
+         (m-o4-opt-us (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 4 (vput (dns/dnsrr-rdata r-opt0) 1 512)))))
+         (m-o5-opt-zf (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 4 (vput (dns/dnsrr-rdata r-opt0) 5 32768)))))
+         (m-o6-opt-do (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 4 (vput (dns/dnsrr-rdata r-opt0) 4 (as-any 1))))))
+         (m-o9-opt-cd (vput (vput m-base 1 (vput h1 3 1)) 5
+                            (list (vput r-opt4 4 (vput (dns/dnsrr-rdata r-opt4) 6
+                                                       (list (vput (res/ok-val (dns/dns-opt-option 10 "abcd")) 1 65536)))))))
+         (m-o10-ar1-ttl (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 3 4294967296))))
+         (m-o11-opt-own (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 1 (dns/dnsquestion-name q1)))))
+         (m-o12-opt2-bad (vput (vput m-base 1 (vput h1 3 1)) 5
+                               (list (vput r-opt2 4 (vput (dns/dnsrr-rdata r-opt2) 6
+                                                          (list (res/ok-val (dns/dns-opt-option 10 "abcd"))
+                                                                (vput (res/ok-val (dns/dns-opt-option 8 "wxyz")) 1 65536)))))))
+         (m-o12-opt2-cap (vput (vput m-base 1 (vput h1 3 1)) 5 (list r-opt2)))
+         (m-o13-opt-nonl (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-opt0 4 (vput (dns/dnsrr-rdata r-opt0) 6 (as-any 42))))))
+         (m-q2-nonq (vput m-base 2 (list (as-any 42))))
+         (m-q3-qtype (vput m-base 2 (list (vput q1 2 4294967296))))
+         (m-q2-multi (vput (vput m-base 1 (vput h1 2 (fxshl 2 16))) 2 (list q1))))
+    (->> fails
+      (chk "E1: ns=0 with non-empty authorities -> invalid" (enc-err-eq? m-e1-ns0 65535 inv))
+      (chk "E2: ar=0 with non-empty additionals -> invalid" (enc-err-eq? m-e2-ar0 65535 inv))
+      (chk "E4/E5: ar=1 with [OPT, A] -> invalid" (enc-err-eq? m-e4-ar1-two 65535 inv))
+      (chk "E6: an=2 with 1-elem answers -> invalid" (enc-err-eq? m-e6-cnt-hi 65535 inv))
+      (chk "E8/E27/E28: non-DnsRR / non-pair / negative rtrc -> invalid"
+           (and (enc-err-eq? m-e8-nonrr 65535 inv) (enc-err-eq? m-e27-nonpair 65535 inv) (enc-err-eq? m-e28-rtrc 65535 inv)))
+      (chk "E14: AAAA > 16B -> invalid" (enc-err-eq? m-e14-aaaa17 65535 inv))
+      (chk "E19: SRV port=65536 -> invalid" (enc-err-eq? m-e19-srv-port 65535 inv))
+      (chk "E23: 2-str TXT w/ 256B 2nd string -> invalid" (enc-err-eq? m-e23-txt2-2nd 65535 inv))
+      (chk "N6: 3-str TXT w/ 256B 3rd string -> invalid" (enc-err-eq? m-n6-txt3-256 65535 inv))
+      (chk "R1/R4: SOA non-rdata / non-DnsName mname / non-fixnum timer -> invalid"
+           (and (enc-err-eq? m-r1-soa-bad 65535 inv) (enc-err-eq? m-r4-soa-mname 65535 inv) (enc-err-eq? m-r4-soa-timer 65535 inv)))
+      (chk "O4/O5/O6/O9/O10/O11/O13: forged OPT fields/root/options -> invalid"
+           (and (enc-err-eq? m-o4-opt-us 65535 inv) (enc-err-eq? m-o5-opt-zf 65535 inv) (enc-err-eq? m-o6-opt-do 65535 inv)
+                (enc-err-eq? m-o9-opt-cd 65535 inv) (enc-err-eq? m-o10-ar1-ttl 35 inv) (enc-err-eq? m-o11-opt-own 65535 inv)
+                (enc-err-eq? m-o13-opt-nonl 65535 inv)))
+      (chk "O12: forged multi-TLV OPT bad code -> invalid & exact cap (57 Ok, 56 max-bytes)"
+           (and (enc-err-eq? m-o12-opt2-bad 65535 inv) (cap-exact-ok? m-o12-opt2-cap)))
+      (chk "Q2/Q3: forged non-DnsQuestion / qtype>=2^32 / qd=2 short list -> invalid"
+           (and (enc-err-eq? m-q2-nonq 65535 inv) (enc-err-eq? m-q3-qtype 65535 inv) (enc-err-eq? m-q2-multi 65535 inv))))))
+
+;; Tests R5 Neon & Opus decoder survivor pins: 0xC00C+0xC00C SOA (rdlen=24 Ok / rdlen=25 Err), ar=1 CNAME 255B/256B
+;; cfg-q0-len, G5/G8/G16 forward/trunc glue ptrs, D12, S2/S9, W2/W4/F7/F9, and F4/F6 mnb=40 owner-name guards.
+(def- test-r5-dec-survivors ((fails (list str))) -> (list str)
+  (let* ((mnb-e "dns: total decompressed name bytes exceeds max-name-bytes")
+         (fwd-e "dns: forward compression pointer not allowed")
+         (n255-e "dns: domain name exceeds 255 wire bytes")
+         (a4-e "dns: A RDATA must be 4 bytes")
+         (l63 (lbl (rep "a" 63)))
+         (q240 (cat l63 l63 l63 (lbl (rep "b" 46)) (bytes-byte 0)))
+         (q254 (cat l63 l63 l63 (lbl (rep "c" 60)) (bytes-byte 0)))
+         (qs240 (cat q240 (be16 1) (be16 1)))
+         (qs254 (cat q254 (be16 1) (be16 1)))
+         (qshort (cat (lbl "w") (lbl "t") (bytes-byte 0)))
+         (qs (cat qshort (be16 1) (be16 1)))
+         (ptr (be16 49164))
+         (a4 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+         (aaaa16 (cat (be32 536939960) (be32 0) (be32 0) (be32 1)))
+         (timers (cat (be32 1) (be32 2) (be32 3) (be32 4) (be32 5)))
+         ;; Neon S5/S6: valid 0xC00C+0xC00C SOA (rdlen=24) & malformed +0x00 (rdlen=25).
+         (w-soa24 (cat (be16 1) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs (mk-rr ptr 6 1 60 (cat ptr ptr timers))))
+         (w-soa25 (cat (be16 2) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs (mk-rr ptr 6 1 60 (cat ptr ptr (bytes-byte 0) timers))))
+         ;; Neon cfg-q0-len: ar=1 CNAME 255B Ok & 256B Err (240B q0) + root q0 with 0xC00C-owned OPT (name-len=1 Ok).
+         (p14 (lbl (rep "x" 14))) (p15 (lbl (rep "x" 15)))
+         (w-cn255 (cat (be16 3) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs240 (mk-rr (cat p14 ptr) 5 1 60 ptr)))
+         (w-cn256 (cat (be16 4) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs240 (mk-rr (cat p15 ptr) 5 1 60 ptr)))
+         (w-root-opt-ptr (cat (be16 40) (be16 256) (be16 1) (be16 0) (be16 0) (be16 1)
+                              (bytes-byte 0) (be16 1) (be16 1) (mk-rr ptr 41 1232 0 "")))
+         ;; Opus G5 (forward glue ptr 0xC0FF), G8 (truncated target ptr lp+2>n), G16 (ar=1 AAAA forward ptr 0xC03F).
+         (w-g5 (cat (be16 5) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (be16 49407) 1 1 60 a4)))
+         (w-g8 (cat (be16 6) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (cat (bytes-byte 30) (rep "k" 3)) 1 1 60 a4)))
+         (w-g16 (cat (be16 7) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs
+                     (mk-rr (be16 (fxor 49152 (fx+ 12 (fx+ (len qs) 28)))) 28 1 60 aaaa16)
+                     (cat (lbl "late") (bytes-byte 0))))
+         ;; Opus D12 (63B q0 truncated tail + ar=1 AAAA), S2 (254B q0 + 63B+ptr SOA), S9 (MNAME 0xC010 + 16B+ptr).
+         (w-d12 (cat (be16 8) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) l63 (bytes-byte 0) (be16 1)))
+         (w-s2 (cat (be16 9) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs254 (mk-rr ptr 6 1 60 (cat (lbl (rep "n" 63)) ptr ptr timers))))
+         (q-s9 (cat (lbl "www") (lbl "example") (lbl "com") (bytes-byte 0)))
+         (qs9 (cat q-s9 (be16 1) (be16 1)))
+         (w-s9 (cat (be16 10) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs9
+                    (mk-rr ptr 6 1 60 (cat (be16 49168) (lbl (rep "m" 16)) ptr timers))))
+         ;; Opus W2 (truncated TXT rdlen=1 byte=0x61), W4 & F9 (A rdlen=5), F7 (TXT3 trailing byte inside rdlen).
+         (w-w2 (cat (be16 11) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs (mk-rr ptr 16 1 60 (bytes-byte 97))))
+         (w-w4 (cat (be16 12) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs (mk-rr ptr 1 1 60 (cat a4 "X"))))
+         (w-f9 (cat (be16 13) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs
+                    (mk-rr (cat (lbl "z") (bytes-byte 0)) 1 1 60 (cat a4 "X"))))
+         (w-f7 (cat (be16 14) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs
+                    (mk-rr (cat (lbl "z") (bytes-byte 0)) 16 1 60 (cat (lbl "a") (lbl "b") (lbl "c") (bytes-byte 5)))))
+         ;; Opus F4/F6: dec-rrs mnb=40 hitting 0xC00C owner guard AND 0x00 root owner guard.
+         (o-mnb40 (dns/dns-opts 65535 64 512 16 40 nil nil nil))
+         (q20 (cat (lbl (rep "q" 18)) (bytes-byte 0)))
+         (qs20 (cat q20 (be16 1) (be16 1)))
+         (w-f4-q0 (cat (be16 15) (be16 33152) (be16 1) (be16 2) (be16 0) (be16 0) qs20 (mk-rr ptr 1 1 60 a4) (mk-rr ptr 1 1 60 a4)))
+         (w-f4-ns (cat (be16 151) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs20 (mk-rr ptr 2 1 60 ptr)))
+         (w-f6-root (cat (be16 16) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qs20
+                         (mk-rr ptr 1 1 60 a4) (mk-rr (bytes-byte 0) 41 1232 0 ""))))
+    (->> fails
+      (chk "Neon S6: valid 0xC00C+0xC00C SOA rdlen=24 Ok + parity + q0-nm enc round-trip"
+           (and (parity-wire? w-soa24)
+                (match (dns/dns-decode w-soa24)
+                  ((res/Ok m) (match (dns/dns-encode m) ((res/Ok ew) (match (dns/dns-decode ew) ((res/Ok m2) (dns/dns-message-exact-equal? m m2)) ((res/Err _) nil))) ((res/Err _) nil)))
+                  ((res/Err _) nil))))
+      (chk "Neon S5: malformed 0xC00C+0xC00C+0x00 SOA rdlen=25 Err + parity"
+           (and (parity-wire? w-soa25) (match (dns/dns-decode w-soa25) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "Neon cfg-q0-len: ar=1 CNAME 255B Ok, 256B Err & root-q0 0xC00C OPT Ok"
+           (and (parity-wire? w-cn255) (match (dns/dns-decode w-cn255) ((res/Ok _) t) ((res/Err _) nil))
+                (parity-wire? w-cn256) (dec-err-eq? w-cn256 n255-e)
+                (parity-wire? w-root-opt-ptr) (match (dns/dns-decode w-root-opt-ptr) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "Opus G5/G8/D12: forward glue ptr, truncated target, truncated 63B q0 parity"
+           (and (parity-wire? w-g5) (parity-wire? w-g8) (parity-wire? w-d12)
+                (match (dns/dns-decode w-g5) ((res/Err _) t) ((res/Ok _) nil))
+                (match (dns/dns-decode w-g8) ((res/Err _) t) ((res/Ok _) nil))
+                (match (dns/dns-decode w-d12) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "Opus G16: ar=1 resume forbids forward ptr 0xC03F -> exact Err"
+           (and (parity-wire? w-g16) (dec-err-eq? w-g16 fwd-e)))
+      (chk "Opus S2/S9: 254B q0 + 63B+ptr SOA Err & MNAME 0xC010 + 16B+ptr Ok"
+           (and (parity-wire? w-s2) (dec-err-eq? w-s2 n255-e)
+                (parity-wire? w-s9) (match (dns/dns-decode w-s9) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "Opus W2/W4/F7/F9: truncated TXT, A rdlen=5 (fast+slow), TXT3 trailing byte"
+           (and (parity-wire? w-w2) (dec-err-eq? w-w2 "dns: truncated TXT character-string")
+                (parity-wire? w-w4) (dec-err-eq? w-w4 a4-e)
+                (parity-wire? w-f9) (dec-err-eq? w-f9 a4-e)
+                (parity-wire? w-f7) (match (dns/dns-decode w-f7) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "Opus F4/F6: mnb=40 rejects 0xC00C owner, NS RDATA 0xC00C & 0x00 root owner"
+           (and (match (dns/dns-decode-opts w-f4-q0 o-mnb40) ((res/Err e) (equal e mnb-e)) ((res/Ok _) nil))
+                (match (dns/dns-decode-opts w-f4-ns o-mnb40) ((res/Err e) (equal e mnb-e)) ((res/Ok _) nil))
+                (match (dns/dns-decode-opts w-f6-root o-mnb40) ((res/Err e) (equal e mnb-e)) ((res/Ok _) nil)))))))
+
+;; Tests R5 Opus encoder survivor pins: R2/R6 forged SOA RNAME wire (cap 65535 & cap 70), O7 OPT version=256,
+;; Q6 qd=1 with 2 questions, E38 an=2 with 1 SOA, E39 ar=2 with [OPT], N7 DS key-tag=-1, E35 DS non-DnsRData.
+(def- test-r5-enc-survivors ((fails (list str))) -> (list str)
+  (let* ((inv "dns: message must be a valid DnsMessage value")
+         (h0 (res/ok-val (dns/dns-header 1 t 0 t nil t t nil nil nil 0)))
+         (q1 (res/ok-val (dns/dns-question "example.com." 1 1)))
+         (m-base (res/ok-val (dns/dns-message h0 (list q1) nil nil nil)))
+         (h1 (dns/dnsmessage-header m-base))
+         (r-soa (res/ok-val (dns/dns-rr "example.com." 6 1 60
+                  (res/ok-val (dns/dns-rdata-soa "ns1.example.com." "admin.example.com." 1 2 3 4 5)))))
+         (r-opt0 (res/ok-val (dns/dns-opt-rr 1232 0 0 t nil)))
+         (r-ds (res/ok-val (dns/dns-rr "example.com." 43 1 60
+                 (res/ok-val (dns/dns-rdata-ds 42 13 2 "0123456789abcdef")))))
+         ;; R2 & R6: forged SOA RNAME wire "\x05ab\x00" (declared len 5 > actual len 4).
+         (bad-dn (vput (dns/dnsquestion-name q1) 1 (cat (bytes-byte 5) "ab" (bytes-byte 0))))
+         (f-soa-rn (vput r-soa 4 (vput (dns/dnsrr-rdata r-soa) 2 bad-dn)))
+         (m-r2-r6 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list f-soa-rn)))
+         ;; O7: forged OPT version=256, ext-rcode=0, ttl=0x01008000 (16809984).
+         (f-opt-v256 (vput (vput r-opt0 3 16809984) 4 (vput (dns/dnsrr-rdata r-opt0) 3 256)))
+         (m-o7 (vput (vput m-base 1 (vput h1 3 1)) 5 (list f-opt-v256)))
+         ;; Q6: qd=1 with 2 questions.
+         (m-q6 (vput m-base 2 (list q1 q1)))
+         ;; E38: an=2 with 1 SOA answer.
+         (m-e38 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 2))) 3 (list r-soa)))
+         ;; E39: ar=2 with [OPT].
+         (m-e39 (vput (vput m-base 1 (vput h1 3 2)) 5 (list r-opt0)))
+         ;; N7: DS key-tag=-1 in ar.
+         (m-n7 (vput (vput m-base 1 (vput h1 3 1)) 5 (list (vput r-ds 4 (vput (dns/dnsrr-rdata r-ds) 1 -1)))))
+         ;; E35: DS non-DnsRData "x" in answers.
+         (m-e35 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (vput r-ds 4 (as-any "x"))))))
+    (->> fails
+      (chk "Opus R2: forged SOA RNAME wire (cap 65535) -> invalid" (enc-err-eq? m-r2-r6 65535 inv))
+      (chk "Opus R6: forged SOA RNAME wire (tight cap 70) -> invalid (before max-bytes)" (enc-err-eq? m-r2-r6 70 inv))
+      (chk "Opus O7: forged OPT version=256 ttl=0x01008000 -> invalid" (enc-err-eq? m-o7 65535 inv))
+      (chk "Opus Q6: forged qd=1 with 2 questions -> invalid" (enc-err-eq? m-q6 65535 inv))
+      (chk "Opus E38: forged an=2 with 1 SOA answer -> invalid" (enc-err-eq? m-e38 65535 inv))
+      (chk "Opus E39: forged ar=2 with [OPT] -> invalid" (enc-err-eq? m-e39 65535 inv))
+      (chk "Opus N7: forged DS key-tag=-1 in ar -> invalid" (enc-err-eq? m-n7 65535 inv))
+      (chk "Opus E35: forged DS non-DnsRData \"x\" -> invalid (no crash)" (enc-err-eq? m-e35 65535 inv)))))
+
+;; Helper decoding an ASCII hex string into raw wire bytes for exact auditor repro fixtures.
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t (fx- b 55))))
+(def- hex-to-wire ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (hex-to-wire s (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Tests R6 Neon & Opus final mutant pins: G5 self-TTL fwd ptr, G8 Neon+Opus OOB ptr targets, S2 Opus wire,
+;; S9 non-root MNAME, D_ns1_c00c 0xC010 SOA owner, D14 ns=1 CNAME trailing, D17/O_opt_0tlv_w ext-rc=192/v=1/DO/zf=0x1234,
+;; A3 non-DnsA rdata, E_PTR_with_NS, E44 ns=1 w/ 2 RRs, E43 ns-SOA tight cap=38, and O20 A+DS in ar.
+(def- test-r6-final-pins ((fails (list str))) -> (list str)
+  (let* ((inv "dns: message must be a valid DnsMessage value")
+         (cap-e "dns: encoded message exceeds max-bytes")
+         (fwd-e "dns: forward compression pointer not allowed")
+         (qshort (cat (lbl "w") (lbl "t") (bytes-byte 0)))
+         (qs (cat qshort (be16 1) (be16 1)))
+         (ptr (be16 49164))
+         (a4 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)))
+         (timers (cat (be32 1) (be32 2) (be32 3) (be32 4) (be32 5)))
+         ;; G5: ar=1 A-record owner pointing forward into its own TTL 0x0161C00C.
+         (p3-g5 (fx+ 12 (len qs)))
+         (w-g5-self (cat (be16 1) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs
+                         (mk-rr (be16 (fxor 49152 (fx+ p3-g5 6))) 1 1 23183372 a4)))
+         ;; G8: Neon an=1 A(1.2.63.4) + ar=1 ptr to p3-2 (byte 63 near EOF) + Opus exact hex wire.
+         (p3-g8 (fx+ 12 (fx+ (len qs) 16)))
+         (w-g8-neon (cat (be16 2) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 1) qs
+                         (mk-rr ptr 1 1 60 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 63) (bytes-byte 4)))
+                         (mk-rr (be16 (fxor 49152 (fx- p3-g8 2))) 1 1 60 a4)))
+         (w-g8-opus (hex-to-wire "123481800001000000010001033f7777076578616d706c6503636f6d0000010001c00c0002000100000e100006036e7331c00cc00d0000000100000e100004c0000207" 0 (strbuf-new 80)))
+         ;; S2: Opus exact hex wire (label length 0x29 in SOA mname).
+         (w-s2-opus (hex-to-wire "00348180000100000000000103777777076578616d706c6503636f6d0000010001c00c000600010000012c001c296e7331c00cc00c000007e8c0000e100000025800093a800000012c" 0 (strbuf-new 96)))
+         ;; S9 + D_ns1_c00c: www.example.com. with 0xC010 (example.com.) SOA MNAME / ns=1 owner.
+         (qs-www (cat (lbl "www") (lbl "example") (lbl "com") (bytes-byte 0) (be16 1) (be16 1)))
+         (w-s9-ex (cat (be16 3) (be16 33152) (be16 1) (be16 1) (be16 0) (be16 0) qs-www
+                       (mk-rr ptr 6 1 60 (cat (be16 49168) (lbl (rep "m" 15)) ptr timers))))
+         (w-ns1-c010 (cat (be16 4) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 0) qs-www
+                          (mk-rr (be16 49168) 6 1 60 (cat (lbl "ns1") ptr (lbl "admin") ptr timers))))
+         ;; D14: ns=1 CNAME with SOA-shaped RDATA (root + ptr + 20B timers -> trailing bytes in CNAME RDATA).
+         (w-d14 (cat (be16 5) (be16 33152) (be16 1) (be16 0) (be16 1) (be16 0) qs (mk-rr ptr 5 1 300 (cat (bytes-byte 0) ptr timers))))
+         ;; D17 / O_opt_0tlv_w / D_opt_zflags / D_opt_extrc: 0-opt OPT with ext-rc=192, v=1, DO=t, zf=0x1234.
+         (opt-ttl (fxor (fxshl 192 24) (fxor (fxshl 1 16) (fxor 32768 4660))))
+         (w-opt-bits (cat (be16 6) (be16 33152) (be16 1) (be16 0) (be16 0) (be16 1) qs (mk-rr (bytes-byte 0) 41 1232 opt-ttl "")))
+         ;; Encoder pins: A3, E_PTR_with_NS, E44, E43, O20.
+         (h0 (res/ok-val (dns/dns-header 1 t 0 t nil t t nil nil nil 0)))
+         (q1 (res/ok-val (dns/dns-question "example.com." 1 1)))
+         (m-base (res/ok-val (dns/dns-message h0 (list q1) nil nil nil)))
+         (h1 (dns/dnsmessage-header m-base))
+         (r-a (res/ok-val (dns/dns-rr "example.com." 1 1 60 (res/ok-val (dns/dns-rdata-a "1.2.3.4")))))
+         (r-ns (res/ok-val (dns/dns-rr "example.com." 2 1 60 (res/ok-val (dns/dns-rdata-ns "ns1.example.com.")))))
+         (r-ptr (res/ok-val (dns/dns-rr "example.com." 12 1 60 (res/ok-val (dns/dns-rdata-ptr "host.example.com.")))))
+         (r-soa (res/ok-val (dns/dns-rr "example.com." 6 1 60
+                  (res/ok-val (dns/dns-rdata-soa "ns1.example.com." "admin.example.com." 1 2 3 4 5)))))
+         (r-ds (res/ok-val (dns/dns-rr "example.com." 43 1 60 (res/ok-val (dns/dns-rdata-ds 42 13 2 "0123456789abcdef")))))
+         (bad-dn (vput (dns/dnsquestion-name q1) 1 (cat (bytes-byte 5) "ab" (bytes-byte 0))))
+         (f-soa-rn (vput r-soa 4 (vput (dns/dnsrr-rdata r-soa) 2 bad-dn)))
+         (m-a3 (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (vput r-a 4 (as-any "x")))))
+         (m-ptr-ns (vput (vput m-base 1 (vput h1 2 (fxor (fxshl 1 16) 1))) 3 (list (vput r-ptr 4 (dns/dnsrr-rdata r-ns)))))
+         (m-e44 (vput (vput m-base 1 (vput h1 3 (fxshl 1 16))) 4 (list r-ns r-ns)))
+         (m-e43 (vput (vput m-base 1 (vput h1 3 (fxshl 1 16))) 4 (list f-soa-rn)))
+         (m-o20 (res/ok-val (dns/dns-message h0 (list q1) nil nil (list r-a r-ds)))))
+    (->> fails
+      (chk "R6 G5: ar=1 A self-TTL forward ptr -> exact fwd Err" (and (parity-wire? w-g5-self) (dec-err-eq? w-g5-self fwd-e)))
+      (chk "R6 G8: Neon & Opus OOB ptr targets -> Err + parity"
+           (and (parity-wire? w-g8-neon) (match (dns/dns-decode w-g8-neon) ((res/Err _) t) ((res/Ok _) nil))
+                (parity-wire? w-g8-opus) (match (dns/dns-decode w-g8-opus) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "R6 S2: Opus SOA overlong-label wire -> Err + parity"
+           (and (parity-wire? w-s2-opus) (match (dns/dns-decode w-s2-opus) ((res/Err _) t) ((res/Ok _) nil))))
+      (chk "R6 S9: SOA MNAME 0xC010 decoded as example.com. (not root)"
+           (and (parity-wire? w-s9-ex)
+                (match (dns/dns-decode w-s9-ex)
+                  ((res/Ok m) (match (dns/dnsrr-rdata (car (dns/dnsmessage-answers m)))
+                                ((dns/DnsSOA mn _ _ _ _ _ _) (equal (dns/dns-name-format mn) "example.com.")) (_ nil)))
+                  ((res/Err _) nil))))
+      (chk "R6 D_ns1_c00c: ns=1 SOA with 0xC010 owner Ok + parity"
+           (and (parity-wire? w-ns1-c010)
+                (match (dns/dns-decode w-ns1-c010)
+                  ((res/Ok m) (equal (dns/dns-name-format (dns/dnsrr-name (car (dns/dnsmessage-authorities m)))) "example.com."))
+                  ((res/Err _) nil))))
+      (chk "R6 D14: ns=1 CNAME with SOA-shaped RDATA -> trailing CNAME Err"
+           (and (parity-wire? w-d14) (dec-err-eq? w-d14 "dns: trailing bytes in CNAME RDATA")))
+      (chk "R6 D17/OPT bits: 0-opt OPT ext-rc=192, v=1, DO=t, zf=0x1234 exact parity"
+           (and (parity-wire? w-opt-bits) (match (dns/dns-decode w-opt-bits) ((res/Ok _) t) ((res/Err _) nil))))
+      (chk "R6 A3: forged rt=1 A with non-DnsA rdata \"x\" -> invalid" (enc-err-eq? m-a3 65535 inv))
+      (chk "R6 E_PTR_with_NS: forged rt=12 PTR with DnsNS rdata -> invalid" (enc-err-eq? m-ptr-ns 65535 inv))
+      (chk "R6 E44: forged ns=1 header with 2-RR list -> invalid" (enc-err-eq? m-e44 65535 inv))
+      (chk "R6 E43: forged ns-SOA bad RNAME at tight cap=38 -> max-bytes" (enc-err-eq? m-e43 38 cap-e))
+      (chk "R6 O20: valid A + DS in ar encodes exact 99B and round-trips"
+           (match (dns/dns-encode m-o20)
+             ((res/Ok w) (and (fx= (len w) 99) (match (dns/dns-decode w) ((res/Ok m2) (dns/dns-message-exact-equal? m-o20 m2)) ((res/Err _) nil))))
+             ((res/Err _) nil))))))
+
+;; Runs all fast-path oracle, boundary, forged-error-order, R3/R4/R5/R6 mutant guard, and differential fuzz checks.
+(def main () -> str
+  (let ((fails (->> nil
+                 (test-bytes-u32-all 0)
+                 (test-cap-and-general-shapes)
+                 (test-expansion-and-trailing)
+                 (test-forged-error-order)
+                 (test-rfc-boundaries)
+                 (test-r3-mutant-guards)
+                 (test-r4-dec-guards)
+                 (test-r4-enc-guards)
+                 (test-r5-dec-survivors)
+                 (test-r5-enc-survivors)
+                 (test-r6-final-pins)
+                 (test-diff-fuzz 0 1024))))
+    (if (null fails) "ALL_TESTS_PASSED" (error (cat "dns_fastpath_fuzz failed: " (car fails))))))
