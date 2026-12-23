@@ -429,34 +429,34 @@ theorem flac_streaminfo_bounds_universal
       rcases h with ((((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) <;>
         simp only [h, and_self, true_or, or_true]
     simp only [hp, ↓reduceIte]
-  · simp only [Bool.not_eq_true, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
-    have hnp : ¬ (flac_checked_get_be16_typed buf (pos + 8) < 16 ∨
-                  flac_checked_get_be16_typed buf (pos + 8 + 2) < flac_checked_get_be16_typed buf (pos + 8) ∨
-                  flac_checked_get_be16_typed buf (pos + 8 + 2) > max_bs ∨
-                  (flac_checked_get_be24_typed buf (pos + 8 + 7) > 0 ∧
-                   flac_checked_get_be24_typed buf (pos + 8 + 4) > flac_checked_get_be24_typed buf (pos + 8 + 7)) ∨
-                  aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 12 = 0 ∨
-                  aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 12 > max_rate ∨
-                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 9) 7 + 1 < 1 ∨
-                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 9) 7 + 1 > max_ch ∨
-                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 4) 31 + 1 < 4 ∨
-                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 4) 31 + 1 > 32 ∨
+  next =>
+    have hnp : Not (flac_checked_get_be16_typed buf (pos + 8) < 16 \/
+                  flac_checked_get_be16_typed buf (pos + 8 + 2) < flac_checked_get_be16_typed buf (pos + 8) \/
+                  flac_checked_get_be16_typed buf (pos + 8 + 2) > max_bs \/
+                  (flac_checked_get_be24_typed buf (pos + 8 + 7) > 0 /\
+                   flac_checked_get_be24_typed buf (pos + 8 + 4) > flac_checked_get_be24_typed buf (pos + 8 + 7)) \/
+                  aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 12 = 0 \/
+                  aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 12 > max_rate \/
+                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 9) 7 + 1 < 1 \/
+                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 9) 7 + 1 > max_ch \/
+                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 4) 31 + 1 < 4 \/
+                  aFxAndInt (aFxShrInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 4) 31 + 1 > 32 \/
                   aFxAndInt (flac_checked_get_be32_typed buf (pos + 8 + 10)) 15 * 4294967296 +
                     flac_checked_get_be32_typed buf (pos + 8 + 14) > max_samples) := by
-      rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩
       intro hor
-      rcases hor with r | r | r | ⟨r1, r2⟩ | r | r | r | r | r | r | r
-      · exact h1 r
-      · exact h2 r
-      · exact h3 r
-      · rcases h4 with h4 | h4; exact h4 r1; exact h4 r2
-      · exact h5 r
-      · exact h6 r
-      · exact h7 r
-      · exact h8 r
-      · exact h9 r
-      · exact h10 r
-      · exact h11 r
+      apply h
+      rcases hor with r | r | r | r | r | r | r | r | r | r | r
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r.1, r.2, decide_true, Bool.true_and, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
+      next => simp only [r, decide_true, Bool.true_or, Bool.or_true]
     simp only [hnp, ↓reduceIte]
 
 /-- Universal Theorem 6: metadata block framing & DoS protection: forbidden type `127` (`-5`),
@@ -1450,6 +1450,13 @@ private theorem check_first_frame_hdr_pos_or_neg (buf : List Int) (p end_ si_ch 
   refine dite_neg10_or_pos _ _ (fun _ => ?_)
   right; omega
 
+private theorem dite_pred {A : Type} {P : A -> Prop} {c : Prop} [Decidable c]
+    {a : c -> A} {b : Not c -> A} (ha : forall h, P (a h)) (hb : forall h, P (b h)) :
+    P (if h : c then a h else b h) := by
+  by_cases hc : c
+  next => simp only [hc, dite_true]; exact ha hc
+  next => simp only [hc, dite_false]; exact hb hc
+
 /-- Universal Theorem 16: `flac-validate-into` preserves `meta` length unconditionally, and for
     any `>= 10`-slot `meta`, whenever `rc < 0`, EVERY slot `1..9` is cleared to `-1` (zero stale
     metadata leak on any error path), and whenever `rc >= 0`, `rc > 0` strictly. -/
@@ -1464,18 +1471,19 @@ theorem flac_validate_into_error_hygiene_universal
       (0 ≤ flac_checked_flac_meta_rc_typed res → 0 < flac_checked_flac_meta_rc_typed res)) := by
   dsimp only
   unfold flac_checked_flac_validate_into_typed
-  by_cases hbad : (if _h : aI64VecLenTyped mt < 10 then true
-    else if _h : (!flac_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_) = true then true
-    else if _h : (!flac_checked_flac_flags_valid_p_typed flags) = true then true
-    else if _h : max_blk < 1 then true
-    else if _h : max_c < 0 then true
-    else if _h : max_p < 0 then true
-    else !flac_checked_streaminfo_caps_ok_p_typed max_rt max_ch max_bs max_smp) = true
-  · simp only [hbad, ↓reduceDIte]
-    exact ⟨meta_fail_len mt (-1), fun hmt =>
-      ⟨fun _ j hj1 hj10 => meta_fail_ref_hi mt (-1) j hmt hj1 hj10,
-       fun hge => by rw [meta_fail_rc mt (-1) hmt] at hge; omega⟩⟩
-  · simp only [hbad, Bool.false_eq_true, ↓reduceDIte]
+  refine dite_pred (P := fun res =>
+    aI64VecLenTyped res = aI64VecLenTyped mt /\
+    (10 <= aI64VecLenTyped mt ->
+      (flac_checked_flac_meta_rc_typed res < 0 ->
+        forall j : Int, 1 <= j -> j < 10 -> aI64VecRefTyped res j = -1) /\
+      (0 <= flac_checked_flac_meta_rc_typed res -> 0 < flac_checked_flac_meta_rc_typed res))) ?_ ?_
+  next =>
+    intro _hbad
+    exact And.intro (meta_fail_len mt (-1)) (fun hmt =>
+      And.intro (fun _ j hj1 hj10 => meta_fail_ref_hi mt (-1) j hmt hj1 hj10)
+        (fun hge => by rw [meta_fail_rc mt (-1) hmt] at hge; omega))
+  next =>
+    intro hbad
     have hl0 := parse_streaminfo_len buf mt pos end_ max_rt max_ch max_bs max_smp
     by_cases hrc0 : flac_checked_flac_meta_rc_typed
         (flac_checked_flac_parse_streaminfo_into_typed buf pos end_ max_rt max_ch max_bs max_smp mt) < 0
@@ -1691,17 +1699,12 @@ private theorem walk_meta_blocks_slots_indep
                 put_i64_ref_same _ 0 _ (by omega) (by omega)]
           · rw [put_i64_ref_ne _ 0 j _ hj0 hj0', put_i64_ref_ne _ 0 j _ hj0 hj0']
             exact heq j hj0 hj10
-  · case case7 cur1 count1 seen1 rem1 hrem1 h1 h2 h3 _ _ _ _ _ h4 _ h5 _ _ _ _ _ _ h6 ih =>
+  next ih =>
     intro j hj0 hj10
-    have hrhs : flac_checked_walk_meta_blocks_typed buf cur1 end_ flags max_blk max_c max_p count1 seen1 mt2 rem1 hrem1 =
-        flac_checked_walk_meta_blocks_typed buf ((cur1 + 4) + flac_checked_get_be24_typed buf (cur1 + 1)) end_
-          flags max_blk max_c max_p (count1 + 1)
-          (aFxOrInt seen1 (flac_checked_block_seen_bit_typed (aFxAndInt (flac_checked_get_u8_typed buf cur1) 127)))
-          mt2 (rem1 - 1) (by omega) := by
-      rw [flac_checked_walk_meta_blocks_typed.eq_def]
-      simp +zetaDelta only [h1, h2, h3, h4, h5, h6, Bool.false_eq_true, ↓reduceDIte]
-    rw [hrhs]
-    exact ih j hj0 hj10
+    rw [ih j hj0 hj10]
+    clear ih
+    conv => rhs; rw [flac_checked_walk_meta_blocks_typed.eq_def]
+    simp +zetaDelta only [*, Bool.false_eq_true, dite_true, dite_false]
 
 /-- Universal Theorem 17: `flac-validate-into` `rc` is independent of initial stale contents
     of any `>= 10`-slot `meta`, and `flac-valid? = true ↔ flac-validate > 0 ↔
