@@ -31,7 +31,7 @@
           dcnmatch-mm dcnmatch-dt dcnmatch-bias-dt dcnmatch-m dcnmatch-n dcnmatch-k dcnmatch-nat dcn-collect
           AccMatch accmatch-p accmatch-root accmatch-a accmatch-b accmatch-c accmatch-m accmatch-n accmatch-k
           accmatch-flat accmatch-dt acc-collect
-          BgMatch bgmatch-p bgmatch-mm bgmatch-sum bgmatch-a bgmatch-b bgmatch-m bgmatch-n bgmatch-k bgmatch-dt bg-collect
+          BgMatch bgmatch-p bgmatch-mm bgmatch-sum bgmatch-a bgmatch-b bgmatch-m bgmatch-n bgmatch-k bgmatch-dt bgmatch-is-a bg-collect
           dcn-fwd-kernel-key dcn-fwd-kernel-ast dcn-match-kernel-key dcn-match-kernel-ast dcn-fwd-launch dcn-dy-kernel-key dcn-dy-kernel-ast
           dcn-bce-kernel-key dcn-bce-kernel-ast dcn-fin-kernel-key dcn-fin-kernel-ast
           DcnCfg make-dcncfg dcncfg-p dcncfg-dt dcncfg-x-dt dcncfg-b-dt dcncfg-rows dcncfg-cols dcncfg-layers
@@ -62,7 +62,8 @@
 
   ;; CR13-W1 plan fusion switches from the values (nil when unset) of ALIEN_ML_PLAN_DCN_FUSE, ALIEN_ML_PLAN_ACC_FUSE,
   ;; ALIEN_ML_PLAN_BGRAD_FUSE and ALIEN_ML_PLAN_LT_GEMM_NO_LT: (dcn acc acc-half bgrad). Every pass emits LT_GEMM,
-  ;; so each needs fuse-p and lt-p; bgradb has no classic route, so a NO_LT value other than "" / "0" disables it.
+  ;; so each needs fuse-p and lt-p; a NO_LT value other than "" / "0" disables bgrad auto-fusion because the classic
+  ;; fallback is unfused.
   (def plan-fuse-gates ((fuse-p bool) (lt-p bool) (dcn (? str)) (acc (? str)) (bgrad (? str)) (no-lt (? str)))
     -> (list bool)
     (let ((on (and fuse-p lt-p)))
@@ -212,16 +213,9 @@
       (or (null tk)
           (not (pure-verb-p (car tk)))
           (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2)
-               (or (s/starts-with (cadr tk) "bgradb") (s/starts-with (cadr tk) "drelu_bgrad")
-                   (s/starts-with (cadr tk) "dgelu_bgrad")))
+               (or (s/starts-with (cadr tk) "bgradb") (s/starts-with (cadr tk) "bgrada")
+                   (s/starts-with (cadr tk) "drelu_bgrad") (s/starts-with (cadr tk) "dgelu_bgrad")))
           (write-tok-p (cdr tk)))))
-
-  ;; True when a line in [j, hi) outside is is a barrier.
-  (def- barrier-in-p ((c Pc) (is (list i64)) (j i64) (hi i64)) -> bool
-    (cond
-      ((fx>= j hi) nil)
-      ((and (not (_cu/has-int-p is j)) (barrier-line-p c j)) t)
-      (t (barrier-in-p c is (fx+ j 1) hi))))
 
   ;; Smallest (or, with big, largest) element of a non-empty list.
   (def- extreme ((is (list i64)) (big bool) (acc i64)) -> i64
@@ -229,10 +223,6 @@
       ((null is) acc)
       ((if big (fx> (car is) acc) (fx< (car is) acc)) (extreme (cdr is) big (car is)))
       (t (extreme (cdr is) big acc))))
-
-  ;; True when a barrier lies strictly between the first and last line the fusion touches.
-  (def- crosses-barrier-p ((c Pc) (is (list i64))) -> bool
-    (barrier-in-p c is (fx+ (extreme is nil (car is)) 1) (extreme is t (car is))))
 
   ;; GEMM-like line g as (A B bias ep M N K ta tb odt): a 2-D GEMM verb or an LT_GEMM with a bias-only epilogue
   ;; (eps lists the accepted epilogue tokens), or nil.
@@ -291,36 +281,73 @@
                  nil (if widen (list g w) (list g)) (map)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Plan-line pass: GEMM + REDUCE_AXIS sum B over K -> ALLOC + LT_GEMM bgradb
+  ;; Plan-line pass: GEMM + REDUCE_AXIS sum B/A over K -> ALLOC + LT_GEMM bgradb/bgrada
   ;; ---------------------------------------------------------------------------
 
-  ;; True when tokenized line tk is "REDUCE_AXIS sum bref" over the K axis of B for transpose flag tb.
-  (def- k-reduce-p ((tk (list str)) (bref str) (n i64) (k i64) (tb bool)) -> bool
-    (and (fx= (length tk) 6) (equal (car tk) "REDUCE_AXIS") (equal (cadr tk) "sum") (equal (at tk 2) bref)
-         (if tb
-           (and (fx= (tok-int (at tk 3)) n) (fx= (tok-int (at tk 4)) k) (fx= (tok-int (at tk 5)) 1))
-           (and (fx= (tok-int (at tk 3)) 1) (fx= (tok-int (at tk 4)) k) (fx= (tok-int (at tk 5)) n)))))
+  ;; Index key of "REDUCE_AXIS sum ref d0 d1 d2" in barrier segment seg.
+  (def- rkey ((seg i64) (ref str) (d0 i64) (d1 i64) (d2 i64)) -> str
+    (cat (str seg) "|" ref "|" (str d0) "|" (str d1) "|" (str d2)))
 
-  ;; First line in [j, n) other than g reducing B over K, or -1.
-  (def- find-k-reduce ((c Pc) (j i64) (g i64) (bref str) (n i64) (k i64) (tb bool)) -> i64
-    (cond
-      ((fx>= j (pc-n c)) -1)
-      ((and (not (fx= j g)) (k-reduce-p (ln c j) bref n k tb)) j)
-      (t (find-k-reduce c (fx+ j 1) g bref n k tb))))
+  ;; One O(L) pass from line j: (rkey -> REDUCE_AXIS sum lines . line -> barrier segment), where a segment is the run
+  ;; of lines between two barrier lines (a fusion inside one segment never crosses a barrier). Reduce buckets are built
+  ;; only when collect-red is true ('bgrad); 'acc passes use only the barrier segment map.
+  (def- bg-index ((c Pc) (j i64) (seg i64) (collect-red bool) (ix any) (segs any)) -> (pair any any)
+    (if (fx>= j (pc-n c))
+      (cons ix segs)
+      (let ((tk (ln c j)))
+        (cond
+          ((barrier-line-p c j) (bg-index c (fx+ j 1) (fx+ seg 1) collect-red ix segs))
+          ((and collect-red (fx= (length tk) 6) (equal (car tk) "REDUCE_AXIS") (equal (cadr tk) "sum"))
+           (let ((key (rkey seg (at tk 2) (tok-int (at tk 3)) (tok-int (at tk 4)) (tok-int (at tk 5)))))
+             (bg-index c (fx+ j 1) seg collect-red (put ix key (cons j (map-get-or ix key nil))) (put segs j seg))))
+          (t (bg-index c (fx+ j 1) seg collect-red ix (put segs j seg)))))))
 
-  ;; bgradb rewrite of GEMM-like line g with parts gp, or nil: the fused op takes the earlier of the two lines,
-  ;; behind an ALLOC of the dbias register; the reduce result becomes an alias of that register.
-  (def- match-bgrad ((c Pc) (g i64) (gp (list any))) -> (? Rw)
+  ;; Latest unclaimed reduce line of bucket key whose other GEMM operand o is defined before it (or before g), as
+  ;; (line . ix'), line -1 when none. Buckets list lines latest first and every pick takes the head, so claimed lines
+  ;; sit at the head: they are dropped from the bucket for good, and each reduce line is inspected O(1) amortized
+  ;; times over the whole pass. A reduce reads its operand and g reads both, so only o < j can fail, and when the
+  ;; latest unclaimed line fails it no other line passes.
+  (def- bg-pick ((ix any) (key str) (g i64) (o str) (claimed any)) -> (pair i64 any)
+    (let ((js (map-get-or ix key nil)))
+      (cond
+        ((null js) (cons -1 ix))
+        ((has claimed (car js)) (bg-pick (put ix key (cdr js)) key g o claimed))
+        (t (cons (if (before-p o (if (fx< (car js) g) (car js) g)) (car js) -1) ix)))))
+
+  ;; bgradb/bgrada rewrite of GEMM-like line g with parts gp, as (Rw-or-nil . bx'): the fused op takes the earlier of
+  ;; the two lines, behind an ALLOC of the dbias register; the reduce result becomes an alias of that register. Index
+  ;; keys carry g's barrier segment, so the pair never crosses a barrier. An unclaimed same-segment K-axis sum of B
+  ;; (bgradb) is preferred over one of A^T (bgrada), so two GEMMs sharing B can fuse the second with its own sum of A.
+  ;; Auto-fusion restricts bgrada to ta = 1 (native cuBLASLt BGRADB with zero staging overhead; ta = 0 stays unfused,
+  ;; while explicit LT_GEMM bgrada ... ta=0 remains supported in the runtime). The reduced operand must hold exactly
+  ;; K * N (B) or M * K (A) known elements, so a reduce that would fail with SHAPE_MISMATCH is never fused. 16-bit
+  ;; GEMMs need M, N and K multiples of 8 (cuBLASLt 16-byte alignment).
+  (def- match-bgrad ((c Pc) (g i64) (gp (list any)) (bx (pair any any)) (claimed any)) -> (pair any any)
     (let* ((a (at gp 0)) (b (at gp 1)) (adt (dt-of c a)) (bdt (dt-of c b))
-           (m (at gp 4)) (n (at gp 5)) (k (at gp 6)) (tb (at gp 8))
-           (j (if (and (_cu/fp-dt-p (sym adt)) (equal adt bdt) (not (equal a b))) (find-k-reduce c 0 g b n k tb) -1)))
-      (if (or (fx< j 0) (not (before-p a (if (fx< j g) j g))) (not (before-p b (if (fx< j g) j g))))
-        nil
+           (m (at gp 4)) (n (at gp 5)) (k (at gp 6)) (ta (at gp 7)) (tb (at gp 8))
+           (seg (map-get-or (cdr bx) g -1))
+           (ok (and (fx>= seg 0) (_cu/fp-dt-p (sym adt)) (equal adt bdt) (not (equal a b))
+                    (or (equal adt "f32") (and (mul8-p m) (mul8-p n) (mul8-p k)))))
+           (pb (if (and ok (nel-is-p c b (nel-mul k n)))
+                 (bg-pick (car bx) (if tb (rkey seg b n k 1) (rkey seg b 1 k n)) g a claimed)
+                 (cons -1 (car bx))))
+           (pa (if (and ok ta (fx< (car pb) 0) (nel-is-p c a (nel-mul m k)))
+                 (bg-pick (cdr pb) (rkey seg a 1 k m) g b claimed)
+                 pb))
+           (is-a (fx< (car pb) 0)) (j (car pa)) (bx2 (cons (cdr pa) (cdr bx))))
+      (if (fx< j 0)
+        (cons nil bx2)
         (let* ((early (fx< j g)) (p (if early j g)) (d (if early g j))
-               (line (cat "LT_GEMM bgradb " a " " b " q:0 " (str m) " " (str n) " " (str k) (if (at gp 7) " 1" " 0")
+               (ep (if is-a "bgrada" "bgradb")) (blen (if is-a m n))
+               (line (cat "LT_GEMM " ep " " a " " b " q:0 " (str m) " " (str n) " " (str k) (if ta " 1" " 0")
                           (if tb " 1" " 0") (if (equal (at gp 9) "") "" (cat " " (at gp 9)))))
                (al (put (map) j (cons p 0))))
-          (make-rw p line (list (cat "ALLOC " bdt " " (str n))) (list d) (if early (put al g (cons p -1)) al))))))
+          (cons (make-rw p line (list (cat "ALLOC " bdt " " (str blen))) (list d) (if early (put al g (cons p -1)) al))
+                bx2)))))
+
+  ;; True when ref holds exactly want > 0 known elements (unknown counts and overflowed products never match).
+  (def- nel-is-p ((c Pc) (ref str) (want i64)) -> bool
+    (and (fx> want 0) (fx= (nel-of c ref) want)))
 
   ;; True when ref is not a plan register defined at or after line lim.
   (def- before-p ((ref str) (lim i64)) -> bool
@@ -343,17 +370,24 @@
     (if (null is) claimed (claim-all (put claimed (car is) t) (cdr is))))
 
   ;; Scans GEMM-like lines in [g, n), collecting non-overlapping rewrites of kind 'acc, 'acc-half (16-bit results
-  ;; too) or 'bgrad.
-  (def- scan ((c Pc) (g i64) (kind sym) (big-f32 bool) (claimed any) (acc (list Rw))) -> (list Rw)
+  ;; too) or 'bgrad (bx: the bg-index of c, carrying the O(L) barrier segment map in its cdr).
+  (def- scan ((c Pc) (g i64) (kind sym) (big-f32 bool) (bx (pair any any)) (claimed any) (acc (list Rw))) -> (list Rw)
     (if (fx>= g (pc-n c))
       (reverse acc)
-      (let* ((eps (if (eq kind 'bgrad) '("none") '("none" "bias" "none_tf32" "bias_tf32")))
+      (let* ((bg (eq kind 'bgrad))
+             (eps (if bg '("none") '("none" "bias" "none_tf32" "bias_tf32")))
              (gp (if (has claimed g) nil (gemm-parts c g eps)))
-             (r (cond ((null gp) nil) ((eq kind 'bgrad) (match-bgrad c g gp)) (t (match-acc c g gp big-f32 (eq kind 'acc-half)))))
-             (is (if (null r) nil (rw-lines r))))
-        (if (or (null r) (claimed-p claimed is) (crosses-barrier-p c is))
-          (scan c (fx+ g 1) kind big-f32 claimed acc)
-          (scan c (fx+ g 1) kind big-f32 (claim-all claimed is) (cons r acc))))))
+             (mb (if (and bg (not (null gp))) (match-bgrad c g gp bx claimed) (cons nil bx)))
+             (r (cond ((null gp) nil) (bg (car mb)) (t (match-acc c g gp big-f32 (eq kind 'acc-half)))))
+             (is (if (null r) nil (rw-lines r)))
+             (segs (cdr (cdr mb)))
+             (lo (if (null is) -1 (extreme is nil (car is))))
+             (hi (if (null is) -1 (extreme is t (car is)))))
+        ;; bgrad pairs share one barrier segment by construction; 'acc checks O(1) segment equality.
+        (if (or (null r) (claimed-p claimed is)
+                (and (not bg) (not (fx= (map-get-or segs lo -1) (map-get-or segs hi -2)))))
+          (scan c (fx+ g 1) kind big-f32 (cdr mb) claimed acc)
+          (scan c (fx+ g 1) kind big-f32 (cdr mb) (claim-all claimed is) (cons r acc))))))
 
   ;; Merges the rewrites into (at -> Rw, dead set, alias map).
   (def- rw-maps ((rs (list Rw)) (ats any) (dead any) (alias any)) -> (list any)
@@ -452,7 +486,8 @@
   (def- run-pass ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any)) (kind sym)
                   (big-f32 bool)) -> (list any)
     (let* ((c (make-ctx lines out-regs dtypes numels))
-           (rs (scan c 0 kind big-f32 (map) nil)))
+           (bx (bg-index c 0 0 (eq kind 'bgrad) (map) (map)))
+           (rs (scan c 0 kind big-f32 bx (map) nil)))
       (if (null rs)
         (list lines out-regs 0)
         (let* ((mp (rw-maps rs (map) (map) (map)))
@@ -463,8 +498,8 @@
             (list lines out-regs 0)
             (list nl no (length rs)))))))
 
-  ;; Fuses GEMM + residual add into LT_GEMM_ACC (when acc) and GEMM + K-axis REDUCE_AXIS sum of B into LT_GEMM bgradb
-  ;; (when bgrad). dtypes / numels are (ref . dtype-str) / (ref . count) pairs for plan inputs ("p:i"); big-f32 also admits
+  ;; Fuses GEMM + residual add into LT_GEMM_ACC (when acc) and GEMM + K-axis REDUCE_AXIS sum of B / op(A) into LT_GEMM
+  ;; bgradb / bgrada (when bgrad). dtypes / numels are (ref . dtype-str) / (ref . count) pairs for plan inputs ("p:i"); big-f32 also admits
   ;; strict-f32 GEMMs of 2^27 or more multiply-adds into LT_GEMM_ACC and half 16-bit GEMM results (rounded once
   ;; instead of twice). Returns the input unchanged when nothing fuses or a line is opaque.
   (def fuse-acc-bgrad-lines ((lines (list str)) (out-regs (list i64)) (dtypes (list any)) (numels (list any))
@@ -968,64 +1003,115 @@
     (acc-walk (enter-frames outputs nil) (map) ctx memo big-f32 half nil))
 
   ;; ---------------------------------------------------------------------------
-  ;; Tensor-DAG matcher: matmul(A, B) + sum(B, axis 0) -> LT_GEMM bgradb
+  ;; Tensor-DAG matcher: matmul(A, B) + sum(B, 0) -> bgradb / sum(src, 0) or sum(A, 1) with A=src^T -> bgrada
   ;; ---------------------------------------------------------------------------
 
-  ;; One matmul(a, b) paired with sum(b, axis 0): both are lowered by one LT_GEMM bgradb whose in-place bias
-  ;; gradient (a fresh ALLOC register) is the sum. b is a plain [K, N] tensor (tb = 0).
-  (struct BgMatch (mm ten/Tensor) (sum ten/Tensor) (a ten/Tensor) (b ten/Tensor) (m i64) (n i64) (k i64) (dt sym))
+  ;; One matmul(a, b) paired with either:
+  ;;   * sum(b, axis 0) -> LT_GEMM bgradb (is-a = nil, tb = 0, dbias len N), or
+  ;;   * sum(src, axis 0) or sum(a, axis 1) where a = transpose(src) -> LT_GEMM bgrada (is-a = t, ta = 1, dbias len M).
+  (struct BgMatch (mm ten/Tensor) (sum ten/Tensor) (a ten/Tensor) (b ten/Tensor)
+          (m i64) (n i64) (k i64) (dt sym) (is-a bool))
 
-  ;; True for a positive multiple of 8 (the cuBLASLt bgradb shapes the CR13 gates cover).
+  ;; True for a positive multiple of 8 (the cuBLASLt bgradb/bgrada shapes the CR13 gates cover).
   (def- mul8-p ((x i64)) -> bool
     (and (fx> x 0) (fx= (fxmod x 8) 0) (fx< x 2147483648)))
 
-  ;; Source of tn = sum(src, axis 0) over a 2-D float src, or nil.
-  (def- sum0-src ((tn ten/Tensor)) -> any
+  ;; Source of tn = transpose(src) over 2-D tensors that really swaps both axes ((0 1) or (1 0) after normalizing
+  ;; negative dims, exactly the views unwrap-last2-transpose folds into ta / tb), or nil for identity transposes,
+  ;; non-transposes and transposes already lowered in memo (plan inputs or registers emitted elsewhere).
+  (def- bg-trans2d-src ((tn ten/Tensor) (memo any)) -> any
+    (if (and (eq (node-op tn) 'transpose) (fx= (length (ten/tensor-shape tn)) 2) (not (has memo (ten/tensor-id tn))))
+      (let* ((nd (ten/tensor-node tn)) (ins (at nd 2)) (attrs (at nd 3))
+             (d0 (if (and (pairp attrs) (fixnump (car attrs))) (car attrs) -9))
+             (d1 (if (and (pairp attrs) (pairp (cdr attrs)) (fixnump (cadr attrs))) (cadr attrs) -9))
+             (n0 (if (fx< d0 0) (fx+ d0 2) d0)) (n1 (if (fx< d1 0) (fx+ d1 2) d1)))
+        (if (and (pairp ins) (fx= (length (ten/tensor-shape (car ins))) 2)
+                 (or (and (fx= n0 0) (fx= n1 1)) (and (fx= n0 1) (fx= n1 0))))
+          (car ins)
+          nil))
+      nil))
+
+  ;; Source of tn = sum(src, axis ax) over a 2-D float src (ax 0 accepts 0/-2, ax 1 accepts 1/-1), or nil.
+  (def- sum-axis-src ((tn ten/Tensor) (ax i64)) -> any
     (if (eq (node-op tn) 'sum)
-      (let* ((nd (ten/tensor-node tn)) (attrs (at nd 3)) (src (car (node-ins tn))))
-        (if (and (pairp attrs) (fixnump (car attrs)) (fx= (car attrs) 0) (fx= (length (ten/tensor-shape src)) 2)
-                 (_cu/fp-dt-p (ten/tensor-dtype src)))
+      (let* ((nd (ten/tensor-node tn)) (attrs (at nd 3)) (src (car (node-ins tn)))
+             (a (if (and (pairp attrs) (fixnump (car attrs))) (car attrs) -99))
+             (ok-ax (if (fx= ax 0) (or (fx= a 0) (fx= a -2)) (or (fx= a 1) (fx= a -1)))))
+        (if (and ok-ax (fx= (length (ten/tensor-shape src)) 2) (_cu/fp-dt-p (ten/tensor-dtype src)))
           src nil))
       nil))
 
-  ;; BgMatch of matmul node p with sum node q, or nil.
-  (def- bg-pair ((p ten/Tensor) (q ten/Tensor)) -> (? BgMatch)
+  ;; BgMatch of matmul node p with sum node q (is-a = t for bgrada with ta = 1 only, nil for bgradb with tb = 0),
+  ;; or nil. The sum must have exactly blen elements. A sum feeding the other GEMM operand (a cycle through the fused
+  ;; op) is rejected in O(1) at lowering time, once lowering that operand has memoized the sum (exec_rt lower-bg-matches!).
+  (def- bg-pair ((p ten/Tensor) (q ten/Tensor) (is-a bool) (memo any)) -> (? BgMatch)
     (let* ((ins (node-ins p)) (a (car ins)) (b (cadr ins)) (dt (ten/tensor-dtype p))
-           (sa (ten/tensor-shape a)) (sb (ten/tensor-shape b)))
-      (if (and (fx= (length sa) 2) (fx= (length sb) 2) (_cu/fp-dt-p dt) (eq (ten/tensor-dtype a) dt) (eq (ten/tensor-dtype b) dt)
-               (eq (ten/tensor-dtype q) dt) (fx= (cadr sa) (car sb)) (mul8-p (car sa)) (mul8-p (car sb)) (mul8-p (cadr sb)))
-        (make-bgmatch p q a b (car sa) (cadr sb) (car sb) dt)
+           (sa (ten/tensor-shape a)) (sb (ten/tensor-shape b))
+           (asrc (bg-trans2d-src a memo)) (bsrc (bg-trans2d-src b memo))
+           (ua (if (null asrc) a asrc)) (ub (if (null bsrc) b bsrc))
+           (no-alias (and (not (equal (ten/tensor-id a) (ten/tensor-id b)))
+                          (not (equal (ten/tensor-id ua) (ten/tensor-id ub)))))
+           (b-ok (if is-a (not (null asrc)) (null bsrc))))
+      (if (and b-ok no-alias (fx= (length sa) 2) (fx= (length sb) 2) (_cu/fp-dt-p dt)
+               (eq (ten/tensor-dtype a) dt) (eq (ten/tensor-dtype b) dt)
+               (eq (ten/tensor-dtype q) dt) (fx= (cadr sa) (car sb))
+               (mul8-p (car sa)) (mul8-p (car sb)) (mul8-p (cadr sb))
+               (fx= (ten/tensor-numel q) (if is-a (car sa) (cadr sb))))
+        (make-bgmatch p q a b (car sa) (cadr sb) (car sb) dt is-a)
         nil)))
 
-  ;; Walks every op node reachable from the stack once, collecting matmul nodes by B id and sum(., 0) nodes.
-  (def- bg-walk ((stack (list ten/Tensor)) (seen any) (memo any) (mms any) (sums (list ten/Tensor))) -> (pair any any)
+  ;; Walks every op node reachable from stack once, indexing matmuls by B id, transpose(A) source id, and transposed A
+  ;; id (ta = 1 only), plus sum(., 0) and sum(., 1) nodes.
+  (def- bg-walk ((stack (list ten/Tensor)) (seen any) (memo any) (mms-b any) (mms-a0 any) (mms-a1 any)
+                 (sums0 (list ten/Tensor)) (sums1 (list ten/Tensor))) -> (list any)
     (if (null stack)
-      (cons mms (reverse sums))
+      (list mms-b mms-a0 mms-a1 (reverse sums0) (reverse sums1))
       (let* ((tn (car stack)) (id (ten/tensor-id tn)))
         (if (or (has seen id) (has memo id) (null (node-op tn)))
-          (bg-walk (cdr stack) (put seen id t) memo mms sums)
+          (bg-walk (cdr stack) (put seen id t) memo mms-b mms-a0 mms-a1 sums0 sums1)
           (let* ((op (node-op tn)) (ins (node-ins tn))
                  (mm-p (and (eq op 'matmul) (fx= (length ins) 2)))
-                 (bid (if mm-p (ten/tensor-id (cadr ins)) nil)))
-            (bg-walk (append ins (cdr stack)) (put seen id t) memo
-                     (if (and mm-p (not (has mms bid))) (put mms bid tn) mms)
-                     (if (null (sum0-src tn)) sums (cons tn sums))))))))
+                 (bid (if mm-p (ten/tensor-id (cadr ins)) nil))
+                 (asrc (if mm-p (bg-trans2d-src (car ins) memo) nil))
+                 (a1id (if (null asrc) nil (ten/tensor-id (car ins))))
+                 (a0id (if (null asrc) nil (ten/tensor-id asrc)))
+                 (mb1 (if (and mm-p (not (has mms-b bid))) (put mms-b bid tn) mms-b))
+                 (ma0 (if (and (not (null a0id)) (not (has mms-a0 a0id))) (put mms-a0 a0id tn) mms-a0))
+                 (ma1 (if (and (not (null a1id)) (not (has mms-a1 a1id))) (put mms-a1 a1id tn) mms-a1)))
+            (bg-walk (append ins (cdr stack)) (put seen id t) memo mb1 ma0 ma1
+                     (if (null (sum-axis-src tn 0)) sums0 (cons tn sums0))
+                     (if (null (sum-axis-src tn 1)) sums1 (cons tn sums1))))))))
 
-  ;; Pairs each sum(B, 0) with the matmul whose B operand it reduces (each node at most once).
-  (def- bg-pairs ((sums (list ten/Tensor)) (mms any) (used any) (acc (list BgMatch))) -> (list BgMatch)
+  ;; Pairs sum(., 0) with bgradb (B=src) or bgrada (A=transpose(src)), then sum(., 1) with bgrada (A=src).
+  (def- bg-pairs-0 ((sums (list ten/Tensor)) (mms-b any) (mms-a0 any) (memo any) (used any)
+                    (acc (list BgMatch))) -> (pair any (list BgMatch))
+    (if (null sums)
+      (cons used acc)
+      (let* ((q (car sums)) (sid (ten/tensor-id (sum-axis-src q 0)))
+             (pb (if (has mms-b sid) (get mms-b sid) nil))
+             (mtb (if (or (null pb) (has used (ten/tensor-id pb))) nil (bg-pair pb q nil memo)))
+             (pa (if (and (null mtb) (has mms-a0 sid)) (get mms-a0 sid) nil))
+             (mt (cond ((not (null mtb)) mtb) ((or (null pa) (has used (ten/tensor-id pa))) nil) (t (bg-pair pa q t memo)))))
+        (if (null mt)
+          (bg-pairs-0 (cdr sums) mms-b mms-a0 memo used acc)
+          (bg-pairs-0 (cdr sums) mms-b mms-a0 memo (put used (ten/tensor-id (bgmatch-mm mt)) t) (cons mt acc))))))
+
+  ;; Pairs sum(A, 1) with matmul(A, B) for bgrada (each matmul used at most once).
+  (def- bg-pairs-1 ((sums (list ten/Tensor)) (mms-a1 any) (memo any) (used any) (acc (list BgMatch))) -> (list BgMatch)
     (if (null sums)
       (reverse acc)
-      (let* ((q (car sums)) (bid (ten/tensor-id (sum0-src q)))
-             (p (if (has mms bid) (get mms bid) nil))
-             (mt (if (or (null p) (has used (ten/tensor-id p))) nil (bg-pair p q))))
+      (let* ((q (car sums)) (sid (ten/tensor-id (sum-axis-src q 1)))
+             (pa (if (has mms-a1 sid) (get mms-a1 sid) nil))
+             (mt (if (or (null pa) (has used (ten/tensor-id pa))) nil (bg-pair pa q t memo))))
         (if (null mt)
-          (bg-pairs (cdr sums) mms used acc)
-          (bg-pairs (cdr sums) mms (put used (ten/tensor-id p) t) (cons mt acc))))))
+          (bg-pairs-1 (cdr sums) mms-a1 memo used acc)
+          (bg-pairs-1 (cdr sums) mms-a1 memo (put used (ten/tensor-id (bgmatch-mm mt)) t) (cons mt acc))))))
 
-  ;; Every matmul(A, B) + sum(B, axis 0) pair reachable from outputs that one LT_GEMM bgradb can produce.
+  ;; Every matmul + sibling bias-grad sum pair reachable from outputs that one LT_GEMM bgradb or bgrada can produce.
   (def bg-collect ((outputs (list ten/Tensor)) (memo any)) -> (list BgMatch)
-    (let ((w (bg-walk outputs (map) memo (map) nil)))
-      (bg-pairs (cdr w) (car w) (map) nil)))
+    (let* ((w (bg-walk outputs (map) memo (map) (map) (map) nil nil))
+           (r0 (bg-pairs-0 (at w 3) (at w 0) (at w 1) memo (map) nil)))
+      (bg-pairs-1 (at w 4) (at w 2) memo (car r0) (cdr r0))))
 
   ;; ---------------------------------------------------------------------------
   ;; Explicit DCN-V2 plan builder
