@@ -48,26 +48,22 @@ private theorem dite_const_false_eq_true {p : Prop} [Decidable p] {e : Bool} :
     ((if _h : p then e else false) = true) <-> (p /\ e = true) := by
   by_cases hp : p <;> simp [hp]
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w0 : aFxWrap 0 = 0 := rfl
 private theorem w1 : aFxWrap 1 = 1 := rfl
 private theorem w2 : aFxWrap 2 = 2 := rfl
 private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w7 : aFxWrap 7 = 7 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w9 : aFxWrap 9 = 9 := rfl
-private theorem w12 : aFxWrap 12 = 12 := rfl
 private theorem w16 : aFxWrap 16 = 16 := rfl
-private theorem w18 : aFxWrap 18 = 18 := rfl
-private theorem w19 : aFxWrap 19 = 19 := rfl
-private theorem w20 : aFxWrap 20 = 20 := rfl
 private theorem w24 : aFxWrap 24 = 24 := rfl
 private theorem w32 : aFxWrap 32 = 32 := rfl
-private theorem w126 : aFxWrap 126 = 126 := rfl
-private theorem w3839 : aFxWrap 3839 = 3839 := rfl
-private theorem w65535 : aFxWrap 65535 = 65535 := rfl
 private theorem w4294967295 : aFxWrap 4294967295 = 4294967295 := rfl
 
 -- ===========================================================================
@@ -85,12 +81,10 @@ theorem WL4_S1_ble_slot_safety
     1 <= mc /\ mc <= 4 /\ 0 <= si /\ si < mc /\ 0 <= hh /\ hh <= 3839 /\
     (mc > 1 -> qner = 1) /\ (si ≠ 0 -> h0 ≠ hh) /\ (si ≠ 1 -> h1 ≠ hh) /\
     (si ≠ 2 -> h2 ≠ hh) /\ (si ≠ 3 -> h3 ≠ hh) /\ qh = 0 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_ble_slot_ok_typed at hok
-  simp only [W hmc, W hsi, W hhh, W hh0, W hh1, W hh2, W hh3, W hqner, W hqh, W hrf, W hqu,
-             w0, w1, w2, w3, w4, w3839,
-             Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-             decide_eq_false_iff_not] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_ble_slot_ok_typed, wl, W hmc, W hsi, W hhh, W hh0, W hh1, W hh2,
+    W hh3, W hqner, W hqh, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S2: Bonded BLE reconnect enforces active bond, exact epoch/peer/grant/slot match,
     16-byte SC+MITM key, unlocked vault, entropy, and clear rfkill/quarantine. -/
@@ -102,10 +96,10 @@ theorem WL4_S2_ble_bond_resume_safety
     (hok : os_net_wl_v4_access_os_wl_v4_ble_bond_resume_ok_typed ba be pe ge sb kb hcikb sco mo vu eo rf qu = true) :
     ba = 1 /\ be = 1 /\ pe = 1 /\ ge = 1 /\ sb = 1 /\ kb = 16 /\ hcikb = 16 /\
     sco = 1 /\ mo = 1 /\ vu = 1 /\ eo = 1 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_ble_bond_resume_ok_typed at hok
-  simp only [W hba, W hbe, W hpe, W hge, W hsb, W hkb, W hhcikb, W hsco, W hmo, W hvu, W heo,
-             W hrf, W hqu, w0, w1, w16, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_ble_bond_resume_ok_typed, wl, W hba, W hbe, W hpe, W hge, W hsb,
+    W hkb, W hhcikb, W hsco, W hmo, W hvu, W heo, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S3: v4 Wi-Fi initial auth strictly admits AKM 24 Group 20 GCMP-256 (no Rejected Groups)
     or initial FT-SAE AKM 9 Group 19 CCMP-128 with MDIE/MDID/R0KH and NO-FW-ROAM. -/
@@ -120,12 +114,11 @@ theorem WL4_S3_wifi_auth_safety
     h2e = 1 /\ st = 126 /\ mfpr = 1 /\ mfpc = 1 /\ owet = 0 /\ qea = 1 /\ eo = 1 /\ rf = 0 /\ qu = 0 /\
     ((am = 3 /\ akm = 24 /\ gid = 20 /\ rg = 0 /\ pw = 9 /\ gc = 9 /\ bip = 12) \/
      (am = 4 /\ akm = 9 /\ gid = 19 /\ pw = 4 /\ gc = 4 /\ bip = 6 /\ mdie = 1 /\ 1 <= mdid /\ mdid <= 65535 /\ meq = 1 /\ r0 = 1 /\ qnfr = 1)) := by
-  unfold os_net_wl_v4_access_os_wl_v4_wifi_auth_ok_typed at hok
-  simp only [W ham, W hakm, W hgid, W hh2e, W hst, W hrg, W hmfpr, W hmfpc, W hpw, W hgc, W hbip,
-             W howet, W hmdie, W hmdid, W hmeq, W hr0, W hqea, W hqnfr, W heo, W hrf, W hqu,
-             w0, w1, w3, w4, w6, w9, w12, w19, w20, w24, w126, w65535,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_wifi_auth_ok_typed, wl, W ham, W hakm, W hgid, W hh2e, W hst,
+    W hrg, W hmfpr, W hmfpc, W hpw, W hgc, W hbip, W howet, W hmdie, W hmdid, W hmeq, W hr0, W hqea, W hqnfr, W heo,
+    W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S4: FT-SAE roam enforces AKM 9 lineage, CCMP+BIP+PMF, MDID/R0KH/R1KH/BSSID/RSNE/MIC,
     fresh distinct nonces, PMK-R1 slot, GTK/IGTK KDEs, and NO-FW-ROAM + FT-TX-FLUSH. -/
@@ -142,12 +135,11 @@ theorem WL4_S4_ft_roam_safety
     1 <= mdid /\ mdid <= 65535 /\ meq = 1 /\ r0nz = 1 /\ r0eq = 1 /\ r1nz = 1 /\
     tb = 1 /\ rsne = 1 /\ mic = 1 /\ fsn = 1 /\ fan = 1 /\ sne = 1 /\ r1s = 1 /\
     gtk = 1 /\ igtk = 1 /\ qnfr = 1 /\ qfl = 1 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_ft_roam_ok_typed at hok
-  simp only [W hpakm, W hrakm, W hpw, W hgc, W hbip, W hmfpr, W hmfpc, W hmdid, W hmeq,
-             W hr0nz, W hr0eq, W hr1nz, W htb, W hrsne, W hmic, W hfsn, W hfan, W hsne,
-             W hr1s, W hgtk, W higtk, W hqnfr, W hqfl, W hrf, W hqu,
-             w0, w1, w4, w6, w9, w65535, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_ft_roam_ok_typed, wl, W hpakm, W hrakm, W hpw, W hgc, W hbip,
+    W hmfpr, W hmfpc, W hmdid, W hmeq, W hr0nz, W hr0eq, W hr1nz, W htb, W hrsne, W hmic, W hfsn, W hfan, W hsne,
+    W hr1s, W hgtk, W higtk, W hqnfr, W hqfl, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S5: Failover route enforces epoch/fence coherence and non-downgrade on unauthenticated backups. -/
 theorem WL4_S5_failover_route_safety
@@ -158,10 +150,10 @@ theorem WL4_S5_failover_route_safety
     (hok : os_net_wl_v4_access_os_wl_v4_failover_route_ok_typed fe ub afu ez tm te rc din rte foe ocf rf qu = true) :
     fe = 1 /\ rte = 1 /\ foe = 1 /\ ocf = 1 /\ rf = 0 /\ qu = 0 /\
     (ub = 1 -> afu = 1 /\ ez = 3 /\ 1 <= tm /\ tm <= 2 /\ te = 1 /\ rc = 0 /\ din = 0) := by
-  unfold os_net_wl_v4_access_os_wl_v4_failover_route_ok_typed at hok
-  simp only [W hfe, W hub, W hafu, W hez, W htm, W hte, W hrc, W hdin, W hrte, W hfoe, W hocf,
-             W hrf, W hqu, w0, w1, w2, w3, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_failover_route_ok_typed, wl, W hfe, W hub, W hafu, W hez, W htm,
+    W hte, W hrc, W hdin, W hrte, W hfoe, W hocf, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S6: BLE 0x59 promotion requires UART H4 or consumer-bound USB drain token with fenced siblings. -/
 theorem WL4_S6_usb_drain_fence_safety
@@ -172,10 +164,10 @@ theorem WL4_S6_usb_drain_fence_safety
     (hok : os_net_wl_v4_access_os_wl_v4_usb_drain_fence_ok_typed bk asf uda dge tse the tee tae sf soe rf qu = true) :
     soe = 1 /\ rf = 0 /\ qu = 0 /\
     (bk = 1 \/ (bk = 2 /\ asf = 1 /\ uda = 0 /\ dge = 1 /\ tse = 1 /\ the = 1 /\ tee = 1 /\ tae = 1 /\ sf = 1)) := by
-  unfold os_net_wl_v4_access_os_wl_v4_usb_drain_fence_ok_typed at hok
-  simp only [W hbk, W hasf, W huda, W hdge, W htse, W hthe, W htee, W htae, W hsf, W hsoe,
-             W hrf, W hqu, w0, w1, w2, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_usb_drain_fence_ok_typed, wl, W hbk, W hasf, W huda, W hdge,
+    W htse, W hthe, W htee, W htae, W hsf, W hsoe, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S7: Bond revocation ack requires valid bond_id, durable commit, epoch bump, wipe, and re-fence. -/
 theorem WL4_S7_bond_revoke_safety
@@ -184,10 +176,10 @@ theorem WL4_S7_bond_revoke_safety
     (hcw : inFix61 cw) (hsr : inFix61 sr) (hooc : inFix61 ooc) (hrqc : inFix61 rqc)
     (hok : os_net_wl_v4_access_os_wl_v4_bond_revoke_ok_typed bid ro dc ea cw sr ooc rqc = true) :
     1 <= bid /\ bid <= 4294967295 /\ ro = 1 /\ dc = 1 /\ ea = 1 /\ cw = 1 /\ sr = 1 /\ ooc = 1 /\ rqc = 1 := by
-  unfold os_net_wl_v4_access_os_wl_v4_bond_revoke_ok_typed at hok
-  simp only [W hbid, W hro, W hdc, W hea, W hcw, W hsr, W hooc, W hrqc,
-             w1, w4294967295, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_bond_revoke_ok_typed, wl, W hbid, W hro, W hdc, W hea, W hcw,
+    W hsr, W hooc, W hrqc, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S8: IPv4 OWE Cut 1 enforces IPv4-only, on-link pinned unicast gateway, no group frames,
     PUBLIC outbound TLS engine only, and resolver_count=0. -/
@@ -200,10 +192,10 @@ theorem WL4_S8_owe_v4_safety
     (hok : os_net_wl_v4_access_os_wl_v4_owe_v4_ok_typed owe h4 h6 gwol gwp smg grp ez tm te rc din rf qu = true) :
     owe = 1 /\ h4 = 1 /\ h6 = 0 /\ gwol = 1 /\ gwp = 1 /\ smg = 1 /\ grp = 0 /\
     ez = 3 /\ 1 <= tm /\ tm <= 2 /\ te = 1 /\ rc = 0 /\ din = 0 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_owe_v4_ok_typed at hok
-  simp only [W howe, W hh4, W hh6, W hgwol, W hgwp, W hsmg, W hgrp, W hez, W htm, W hte,
-             W hrc, W hdin, W hrf, W hqu, w0, w1, w2, w3, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_owe_v4_ok_typed, wl, W howe, W hh4, W hh6, W hgwol, W hgwp, W hsmg,
+    W hgrp, W hez, W htm, W hte, W hrc, W hdin, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S9: Production activation gate enforces family 1..4, crypto prereq, AOSH1 v6, HAL, and qual bits. -/
 theorem WL4_S9_activation_gate_safety
@@ -212,10 +204,10 @@ theorem WL4_S9_activation_gate_safety
     (hrs : inFix61 rs) (hqb : inFix61 qb) (hrf : inFix61 rf) (hqu : inFix61 qu)
     (hok : os_net_wl_v4_access_os_wl_v4_activation_gate_ok_typed fam cp a6 hp rs qb rf qu = true) :
     1 <= fam /\ fam <= 4 /\ cp = 1 /\ a6 = 1 /\ hp = 1 /\ rs = 1 /\ qb = 1 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_activation_gate_ok_typed at hok
-  simp only [W hfam, W hcp, W ha6, W hhp, W hrs, W hqb, W hrf, W hqu,
-             w0, w1, w4, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_activation_gate_ok_typed, wl, W hfam, W hcp, W ha6, W hhp, W hrs,
+    W hqb, W hrf, W hqu, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S10: Policy v2 enforces version in {1,2}, forbids v2 on wired/Wasm/T1-WPAN tiers,
     restricts T1-WLAN to AKM 24 only, and requires at least one v4 feature on version 2. -/
@@ -229,10 +221,10 @@ theorem WL4_S10_policy_v2_safety
     (ver = 2 /\ tier = 7 -> a24 = 1 /\ mb = 0 /\ bb = 0 /\ ft = 0 /\ o4 = 0 /\ fo = 0) /\
     (ver = 2 -> a24 = 1 \/ mb = 1 \/ bb = 1 \/ ft = 1 \/ o4 = 1 \/ fo = 1) /\
     (ver = 1 -> a24 = 0 /\ mb = 0 /\ bb = 0 /\ ft = 0 /\ o4 = 0 /\ fo = 0) := by
-  unfold os_net_wl_v4_access_os_wl_v4_policy_v2_ok_typed at hok
-  simp only [W htier, W hver, W ha24, W hmb, W hbb, W hft, W ho4, W hfo,
-             w0, w1, w2, w5, w7, w8, w9, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_policy_v2_ok_typed, wl, W htier, W hver, W ha24, W hmb, W hbb,
+    W hft, W ho4, W hfo, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S11: Bonded BLE LESC pairing enforces SC, MITM, bonding=1, allow_bond=1, 16-byte key, and curve/consent checks. -/
 theorem WL4_S11_ble_bond_pair_safety
@@ -244,10 +236,10 @@ theorem WL4_S11_ble_bond_pair_safety
     (hok : os_net_wl_v4_access_os_wl_v4_ble_bond_pair_ok_typed sc mitm bf ks hciks oc pxd dhn con eb rf qu eo ab = true) :
     sc = 1 /\ mitm = 1 /\ bf = 1 /\ ab = 1 /\ ks = 16 /\ hciks = 16 /\ oc = 1 /\ pxd = 1 /\
     dhn = 1 /\ con = 1 /\ eb = 1 /\ eo = 1 /\ rf = 0 /\ qu = 0 := by
-  unfold os_net_wl_v4_access_os_wl_v4_ble_bond_pair_ok_typed at hok
-  simp only [W hsc, W hmitm, W hbf, W hks, W hhciks, W hoc, W hpxd, W hdhn, W hcon, W heb,
-             W hrf, W hqu, W heo, W hab, w0, w1, w16, Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_ble_bond_pair_ok_typed, wl, W hsc, W hmitm, W hbf, W hks, W hhciks,
+    W hoc, W hpxd, W hdhn, W hcon, W heb, W hrf, W hqu, W heo, W hab, aFxAddInt, aFxSubInt, dite_eq_ite,
+    Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S12: Key installation enforces exact suite key_bytes (16 for CCMP, 32 for GCMP-256),
     valid auth_origin, already_installed=0, nonzero key, and clear rfkill/quarantine. -/
@@ -261,10 +253,10 @@ theorem WL4_S12_key_install_safety
     ((sid = 1 /\ kb = 16 /\ ao = 1) \/
      (sid = 2 /\ kb = 16 /\ (ao = 1 \/ ao = 2)) \/
      (sid = 3 /\ kb = 32 /\ ao = 1)) := by
-  unfold os_net_wl_v4_access_os_wl_v4_key_install_ok_typed at hok
-  simp only [W hkk, W hkb, W hknz, W hai, W hrsc, W haa, W hrf, W hqu, W hsid, W hao,
-             w0, w1, w2, w3, w16, w32, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-  omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_key_install_ok_typed, wl, W hkk, W hkb, W hknz, W hai, W hrsc,
+    W haa, W hrf, W hqu, W hsid, W hao, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 /-- WL4_S13: Suite-aware EAPOL RX enforces exact per-suite MIC length, wire key_len,
     exact per-message wire flags, and strict 64-bit replay counter monotonicity for M3 and GTK-M1
@@ -289,11 +281,10 @@ theorem WL4_S13_eapol_rx_safety
      (mk = 3 /\ ph = 3 /\ pw = 0 /\ ack = 1 /\ km = 1 /\ ins = 0 /\ sec = 1 /\ ekd = 1 /\
       ptki = 1 /\ mic = 1 /\ kde = 1 /\ (hlr = 0 \/ rhi > lhi \/ (rhi = lhi /\ rlo > llo)))) := by
   unfold os_net_wl_v4_access_os_wl_v4_eapol_rx_ok_typed at hok
-  simp only [W hmk, W hph, W hdt, W hdv, W hrb, W heb, W hkiz, W hhl, W hpw, W hack, W hkm,
+  simp +decide only [W hmk, W hph, W hdt, W hdv, W hrb, W heb, W hkiz, W hhl, W hpw, W hack, W hkm,
              W hins, W hsec, W hekd, W haeq, W hmic, W hrsne, W han, W hkde, W hhlr,
              W hrhi, W hrlo, W hlhi, W hllo, W hptki, W hrf, W hqu, W hsid, W hmb, W hwkl,
-             w0, w1, w2, w3, w16, w24, w32, w4294967295,
-             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc, or_assoc] at hok
+             Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, and_assoc, or_assoc, wl] at hok
   rcases hok with ⟨hdt2, hdv0, hrb0, heb0, hkiz1, hhl1, haeq1, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hrf0, hqu0, hsuite, hmsg⟩
   exact ⟨hdt2, hdv0, hrb0, heb0, hkiz1, hhl1, haeq1, hrf0, hqu0, hsuite, hmsg⟩
 
@@ -305,12 +296,10 @@ theorem WL4_S13b_retransmitted_m3_no_reinstall
     (hkk : inFix61 kk) (hkb : inFix61 kb) (hknz : inFix61 knz) (hrsc : inFix61 rsc)
     (haa : inFix61 aa) (hrf : inFix61 rf) (hqu : inFix61 qu) (hsid : inFix61 sid) (hao : inFix61 ao) :
     os_net_wl_v4_access_os_wl_v4_key_install_ok_typed kk kb knz 1 rsc aa rf qu sid ao = false := by
-  cases h : os_net_wl_v4_access_os_wl_v4_key_install_ok_typed kk kb knz 1 rsc aa rf qu sid ao with
-  | false => rfl
-  | true =>
-      have hs := WL4_S12_key_install_safety kk kb knz 1 rsc aa rf qu sid ao
-        hkk hkb hknz (by unfold inFix61; omega) hrsc haa hrf hqu hsid hao h
-      omega
+  simp +decide only [os_net_wl_v4_access_os_wl_v4_key_install_ok_typed, wl, W hkk, W hkb, W hknz, W hrsc, W haa,
+    W hrf, W hqu, W hsid, W hao, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ===========================================================================
 -- 2. Mechanical Refinement Theorems Against Frozen v3 OsNetWlExtracted
@@ -344,9 +333,9 @@ theorem WL4_REF_R15_ble_bond_pair_eq_v3_root15
     os_net_wl_access_os_wl_ble_pair_ok_typed sc mitm 0 ks hciks oc pxd dhn con eb rf qu eo := by
   apply Bool.eq_iff_iff.mpr
   unfold os_net_wl_v4_access_os_wl_v4_ble_bond_pair_ok_typed os_net_wl_access_os_wl_ble_pair_ok_typed
-  simp only [W hsc, W hmitm, W hks, W hhciks, W hoc, W hpxd, W hdhn, W hcon, W heb, W hrf, W hqu, W heo,
-             w0, w1, w16, dite_const_false_eq_true, Bool.and_eq_true, decide_eq_true_eq,
-             and_assoc, true_and, and_true]
+  simp +decide only [W hsc, W hmitm, W hks, W hhciks, W hoc, W hpxd, W hdhn, W hcon, W heb, W hrf, W hqu, W heo,
+    dite_const_false_eq_true, Bool.and_eq_true, decide_eq_true_eq,
+             and_assoc, true_and, and_true, wl]
 
 /-- WL4_REF_R13: Key install at (key_bytes=16, suite_id=1, auth_origin=1) equals frozen v3 Root 13. -/
 theorem WL4_REF_R13_key_install_eq_v3_root13
@@ -356,7 +345,7 @@ theorem WL4_REF_R13_key_install_eq_v3_root13
     os_net_wl_v4_access_os_wl_v4_key_install_ok_typed kk 16 knz ai rsc aa rf qu 1 1 =
     os_net_wl_access_os_wl_key_install_ok_typed kk 16 knz ai rsc aa rf qu := by
   unfold os_net_wl_v4_access_os_wl_v4_key_install_ok_typed os_net_wl_access_os_wl_key_install_ok_typed
-  simp only [W hkk, W hknz, W hai, W hrsc, W haa, W hrf, W hqu, w0, w1, w2, w3, w16, w32]
+  simp +decide only [W hkk, W hknz, W hai, W hrsc, W haa, W hrf, W hqu, wl]
   by_cases h1 : 1 <= kk <;> by_cases h2 : kk <= 3 <;> by_cases h3 : knz = 1 <;>
     by_cases h4 : ai = 0 <;> by_cases h5 : rsc = 1 <;> by_cases h6 : aa = 1 <;>
     by_cases h7 : rf = 0 <;> by_cases h8 : qu = 0 <;>

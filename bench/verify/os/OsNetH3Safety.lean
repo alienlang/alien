@@ -38,22 +38,19 @@ private theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := 
     rw [hmod]
     split <;> omega
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem wneg2 : aFxWrap (-2) = -2 := rfl
 private theorem wneg1 : aFxWrap (-1) = -1 := rfl
 private theorem w0 : aFxWrap 0 = 0 := rfl
-private theorem w1 : aFxWrap 1 = 1 := rfl
-private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w7 : aFxWrap 7 = 7 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w9 : aFxWrap 9 = 9 := rfl
 private theorem whi20 : aFxWrap 1048575 = 1048575 := rfl
-private theorem whi30 : aFxWrap 1073741823 = 1073741823 := rfl
-private theorem wlo32 : aFxWrap 4294967295 = 4294967295 := rfl
-private theorem wpow32 : aFxWrap 4294967296 = 4294967296 := rfl
 private theorem wmaxid : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 private theorem dite_false_true {P : Prop} [Decidable P] {b : Bool} :
@@ -64,18 +61,13 @@ private theorem dite_true_eq_true {P : Prop} [Decidable P] {b : Bool} :
     ((if _ : P then true else b) = true) <-> (P \/ b = true) := by
   by_cases h : P <;> simp [h]
 
-private theorem flag_iff {x : Int} (hx : inFix61 x) :
-    os_net_h3_access_os_net_h3_flag_p_typed x = true <-> (x = 0 \/ x = 1) := by
-  simp only [os_net_h3_access_os_net_h3_flag_p_typed, aFxWrap_of_inFix61 hx, w0, w1,
-             Bool.or_eq_true, decide_eq_true_eq]
-
 private theorem limbs_ok_iff {hi30 lo32 : Int} (hhi : inFix61 hi30) (hlo : inFix61 lo32) :
     os_net_h3_access_os_net_h3_vlq_limbs_ok_typed hi30 lo32 = true <->
       (0 <= hi30 /\ hi30 <= 1073741823 /\ 0 <= lo32 /\ lo32 <= 4294967295) := by
-  simp only [os_net_h3_access_os_net_h3_vlq_limbs_ok_typed,
+  simp +decide only [os_net_h3_access_os_net_h3_vlq_limbs_ok_typed,
              os_net_h3_access_h3_vlq_hi30_max_typed, os_net_h3_access_h3_vlq_lo32_max_typed,
-             aFxWrap_of_inFix61 hhi, aFxWrap_of_inFix61 hlo, w0, whi30, wlo32,
-             dite_false_true, decide_eq_true_eq]
+             aFxWrap_of_inFix61 hhi, aFxWrap_of_inFix61 hlo,
+             dite_false_true, decide_eq_true_eq, wl]
 
 private theorem mul_add_in_fix61 {hi30 lo32 : Int}
     (hhi0 : 0 <= hi30) (hhi20 : hi30 <= 1048575) (hlo0 : 0 <= lo32) (hlo32 : lo32 <= 4294967295) :
@@ -85,8 +77,8 @@ private theorem mul_add_in_fix61 {hi30 lo32 : Int}
   have hm_in : inFix61 (hi30 * 4294967296) := by unfold inFix61; omega
   have ha_in : inFix61 (hi30 * 4294967296 + lo32) := by unfold inFix61; omega
   unfold aFxAddInt aFxMulInt
-  simp only [aFxWrap_of_inFix61 hhi_in, aFxWrap_of_inFix61 hlo_in, wpow32,
-             aFxWrap_of_inFix61 hm_in, aFxWrap_of_inFix61 ha_in]
+  simp +decide only [aFxWrap_of_inFix61 hhi_in, aFxWrap_of_inFix61 hlo_in,
+             aFxWrap_of_inFix61 hm_in, aFxWrap_of_inFix61 ha_in, wl]
 
 -- ---------------------------------------------------------------------------
 -- H3_1: 62-Bit VLQ Split-Limb (hi30, lo32) Field-Specific Projections
@@ -233,22 +225,12 @@ theorem H3_1b_settings_key_split_limb_identity_no_collapse
        a_hi30 = b_hi30 /\ a_lo32 = b_lo32)) /\
     ((a_hi30 ≠ b_hi30 \/ a_lo32 ≠ b_lo32) ->
       os_net_h3_access_os_net_h3_settings_key_eq_typed a_hi30 a_lo32 b_hi30 b_lo32 = false) := by
-  have hiff :
-      os_net_h3_access_os_net_h3_settings_key_eq_typed a_hi30 a_lo32 b_hi30 b_lo32 = true <->
-      (0 <= a_hi30 /\ a_hi30 <= 1073741823 /\ 0 <= a_lo32 /\ a_lo32 <= 4294967295 /\
-       0 <= b_hi30 /\ b_hi30 <= 1073741823 /\ 0 <= b_lo32 /\ b_lo32 <= 4294967295 /\
-       a_hi30 = b_hi30 /\ a_lo32 = b_lo32) := by
-    simp only [os_net_h3_access_os_net_h3_settings_key_eq_typed, dite_false_true,
-               limbs_ok_iff hah hal, limbs_ok_iff hbh hbl,
-               aFxWrap_of_inFix61 hah, aFxWrap_of_inFix61 hal,
-               aFxWrap_of_inFix61 hbh, aFxWrap_of_inFix61 hbl, decide_eq_true_eq]
-    constructor <;> intro h <;> omega
-  refine ⟨hiff, ?_⟩
-  intro hneq
-  apply Bool.eq_false_iff.mpr
-  intro ht
-  have heq := hiff.mp ht
-  omega
+  simp +decide only [os_net_h3_access_os_net_h3_settings_key_eq_typed, os_net_h3_access_os_net_h3_vlq_limbs_ok_typed,
+    os_net_h3_access_h3_vlq_hi30_max_typed, os_net_h3_access_h3_vlq_lo32_max_typed, wl, wneg1,
+    aFxWrap_of_inFix61 hah, aFxWrap_of_inFix61 hal, aFxWrap_of_inFix61 hbh, aFxWrap_of_inFix61 hbl, aFxAddInt,
+    aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem H3_1c_frame_type_proj_known_vs_unknown_sentinel
     (hi30 lo32 : Int) (hhi : inFix61 hi30) (hlo : inFix61 lo32) :
@@ -265,10 +247,10 @@ theorem H3_1c_frame_type_proj_known_vs_unknown_sentinel
       (limbs_ok_iff hhi hlo).mpr hdom
     unfold os_net_h3_access_os_net_h3_vlq_frame_type_proj_typed
     unfold os_net_h3_access_os_net_h3_vlq_proj_type_typed
-    simp only [hlimbs, Bool.not_true, Bool.false_eq_true, ↓reduceDIte,
+    simp +decide only [hlimbs, Bool.not_true, Bool.false_eq_true, reduceDIte,
                os_net_h3_access_h3_vlq_unknown_sentinel_typed,
-               aFxWrap_of_inFix61 hhi, aFxWrap_of_inFix61 hlo, w0, w9,
-               Bool.and_eq_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 hhi, aFxWrap_of_inFix61 hlo,
+               Bool.and_eq_true, decide_eq_true_eq, wl]
     by_cases hk : hi30 = 0 /\ lo32 <= 9
     . simp only [hk, and_self, ↓reduceIte, ↓reduceDIte]
     . simp only [hk, ↓reduceIte, ↓reduceDIte]
@@ -293,11 +275,11 @@ theorem H3_2_qpack_static_only_non_huffman
       (ric = 0 /\ delta_base = 0)) /\
     (os_net_h3_access_os_net_h3_qpack_static_ok_typed ric sign_bit delta_base = true <->
       (ric = 0 /\ sign_bit = 0 /\ delta_base = 0)) := by
-  simp only [os_net_h3_access_os_net_h3_qpack_prefix_ok_typed,
-             os_net_h3_access_os_net_h3_qpack_static_ok_typed,
-             aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hd, w0,
-             Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨trivial, by constructor <;> intro h <;> omega⟩
+  simp +decide only [os_net_h3_access_os_net_h3_qpack_prefix_ok_typed,
+    os_net_h3_access_os_net_h3_qpack_static_ok_typed, wl, wneg1, aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hs,
+    aFxWrap_of_inFix61 hd, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- H3_3: Singleton Critical Uni-Stream Discipline & Unknown Uni-Stream Cap
@@ -317,85 +299,15 @@ theorem H3_3_singleton_critical_uni_stream_and_unknown_cap
       uni_type ≠ 0 /\ uni_type ≠ 2 /\ uni_type ≠ 3) ->
       (0 <= unknown_cnt /\ unknown_cnt < 4)) /\
     (os_net_h3_access_os_net_h3_uni_close_ok_typed is_close = true <-> is_close = 0) := by
-  have hpush : os_net_h3_access_os_net_h3_uni_stream_ok_typed 1 already_seen unknown_cnt = false := by
-    unfold os_net_h3_access_os_net_h3_uni_stream_ok_typed
-    simp only [os_net_h3_access_h3_acc_uni_push_typed, w1, ↓reduceDIte]
-    split
-    . rfl
-    . split <;> simp
-  have hcrit_open :
-      (uni_type = 0 \/ uni_type = 2 \/ uni_type = 3) ->
-      (os_net_h3_access_os_net_h3_uni_stream_ok_typed uni_type already_seen unknown_cnt = true <->
-        (already_seen = 0 /\ 0 <= unknown_cnt /\ unknown_cnt <= 4)) := by
-    intro hcu
-    unfold os_net_h3_access_os_net_h3_uni_stream_ok_typed
-    simp only [os_net_h3_access_h3_acc_max_unknown_uni_typed, os_net_h3_access_h3_acc_uni_push_typed,
-               os_net_h3_access_h3_acc_uni_control_typed, os_net_h3_access_h3_acc_uni_qpack_enc_typed,
-               os_net_h3_access_h3_acc_uni_qpack_dec_typed,
-               aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hu,
-               w0, w1, w2, w3, w4]
-    by_cases hfl : os_net_h3_access_os_net_h3_flag_p_typed already_seen = true
-    . have ha01 := (flag_iff ha).mp hfl
-      simp only [hfl, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
-      by_cases hub : unknown_cnt < 0 \/ unknown_cnt > 4
-      . have hub_t : (if _h : unknown_cnt < 0 then true else decide (unknown_cnt > 4)) = true := by
-          rw [dite_true_eq_true, decide_eq_true_eq]; exact hub
-        simp only [hub_t, ↓reduceDIte, Bool.false_eq_true]
-        exact ⟨False.elim, by omega⟩
-      . have hub_f : (if _h : unknown_cnt < 0 then true else decide (unknown_cnt > 4)) = false := by
-          apply Bool.eq_false_iff.mpr; intro h'; rw [dite_true_eq_true, decide_eq_true_eq] at h'; exact hub h'
-        have hnp : uni_type ≠ 1 := by omega
-        have hct : (if _h : uni_type = 0 then true else if _h : uni_type = 2 then true else decide (uni_type = 3)) = true := by
-          rw [dite_true_eq_true, dite_true_eq_true, decide_eq_true_eq]; exact hcu
-        simp only [hub_f, Bool.false_eq_true, hnp, hct, ↓reduceDIte, decide_eq_true_eq]; omega
-    . have hfl_f : os_net_h3_access_os_net_h3_flag_p_typed already_seen = false :=
-        Bool.eq_false_iff.mpr hfl
-      have hna : ¬(already_seen = 0 \/ already_seen = 1) := by
-        intro h01; exact hfl ((flag_iff ha).mpr h01)
-      simp only [hfl_f, Bool.not_false, ↓reduceDIte, Bool.false_eq_true]
-      exact ⟨False.elim, by omega⟩
-  have hcrit_close :
-      (uni_type = 0 \/ uni_type = 2 \/ uni_type = 3) ->
-      os_net_h3_access_os_net_h3_crit_uni_ok_typed uni_type already_seen unknown_cnt 1 = false := by
-    intro hcu
-    unfold os_net_h3_access_os_net_h3_crit_uni_ok_typed
-    have hfl1 : os_net_h3_access_os_net_h3_flag_p_typed 1 = true := by rfl
-    have hct : (if _h : uni_type = 0 then true else if _h : uni_type = 2 then true else decide (uni_type = 3)) = true := by
-      rw [dite_true_eq_true, dite_true_eq_true, decide_eq_true_eq]; exact hcu
-    simp only [hfl1, Bool.not_true, Bool.false_eq_true,
-               os_net_h3_access_h3_acc_uni_control_typed, os_net_h3_access_h3_acc_uni_qpack_enc_typed,
-               os_net_h3_access_h3_acc_uni_qpack_dec_typed,
-               aFxWrap_of_inFix61 ht, w0, w1, w2, w3, hct, ↓reduceDIte]
-  have hunk_cap :
-      (os_net_h3_access_os_net_h3_uni_stream_ok_typed uni_type already_seen unknown_cnt = true /\
-       uni_type ≠ 0 /\ uni_type ≠ 2 /\ uni_type ≠ 3) ->
-      (0 <= unknown_cnt /\ unknown_cnt < 4) := by
-    rintro ⟨hok, h0, h2, h3⟩
-    unfold os_net_h3_access_os_net_h3_uni_stream_ok_typed at hok
-    simp only [os_net_h3_access_h3_acc_max_unknown_uni_typed, os_net_h3_access_h3_acc_uni_push_typed,
-               os_net_h3_access_h3_acc_uni_control_typed, os_net_h3_access_h3_acc_uni_qpack_enc_typed,
-               os_net_h3_access_h3_acc_uni_qpack_dec_typed, os_net_h3_access_h3_vlq_unknown_sentinel_typed,
-               aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hu,
-               w0, w1, w2, w3, w4, wneg2, h0, h2, ↓reduceDIte] at hok
-    by_cases hfl : (!os_net_h3_access_os_net_h3_flag_p_typed already_seen) = true
-    . simp only [hfl, ↓reduceDIte, Bool.false_eq_true] at hok
-    . simp only [hfl, ↓reduceDIte] at hok
-      by_cases hub : (if _h : unknown_cnt < 0 then true else decide (unknown_cnt > 4)) = true
-      . simp only [hub, ↓reduceDIte, Bool.false_eq_true] at hok
-      . have hge0 : 0 <= unknown_cnt := by
-          by_cases hlt : unknown_cnt < 0
-          . exfalso; apply hub; rw [dite_true_eq_true, decide_eq_true_eq]; exact Or.inl hlt
-          . omega
-        simp only [hub, ↓reduceDIte] at hok
-        by_cases h1 : uni_type = 1
-        . simp only [h1, ↓reduceDIte, Bool.false_eq_true] at hok
-        . have hd3 : decide (uni_type = 3) = false := decide_eq_false h3
-          simp only [h1, hd3, Bool.false_eq_true, ↓reduceDIte, dite_false_true, decide_eq_true_eq] at hok
-          exact ⟨hge0, hok.2⟩
-  have hclose : os_net_h3_access_os_net_h3_uni_close_ok_typed is_close = true <-> is_close = 0 := by
-    simp only [os_net_h3_access_os_net_h3_uni_close_ok_typed, aFxWrap_of_inFix61 hc, w0,
-               decide_eq_true_eq]
-  exact ⟨hpush, hcrit_open, hcrit_close, hunk_cap, hclose⟩
+  simp +decide only [os_net_h3_access_os_net_h3_uni_stream_ok_typed, os_net_h3_access_os_net_h3_crit_uni_ok_typed,
+    os_net_h3_access_os_net_h3_uni_close_ok_typed, os_net_h3_access_h3_acc_uni_push_typed,
+    os_net_h3_access_h3_acc_max_unknown_uni_typed, os_net_h3_access_h3_acc_uni_control_typed,
+    os_net_h3_access_h3_acc_uni_qpack_enc_typed, os_net_h3_access_h3_acc_uni_qpack_dec_typed,
+    os_net_h3_access_os_net_h3_flag_p_typed, os_net_h3_access_h3_vlq_unknown_sentinel_typed, wl, wneg1,
+    aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hu, aFxWrap_of_inFix61 hc, aFxAddInt, aFxSubInt,
+    dite_eq_ite, bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- H3_4: Reserved HTTP/2 Frame & PUSH_PROMISE Refusal and Stream-Kind Admission
@@ -415,17 +327,14 @@ theorem H3_4_reserved_h2_and_push_promise_refusal_and_stream_frame_admission
   have hres :
       os_net_h3_access_os_net_h3_frame_reserved_acc_p_typed frame_type = true <->
       (frame_type = 2 \/ frame_type = 6 \/ frame_type = 8 \/ frame_type = 9) := by
-    simp only [os_net_h3_access_os_net_h3_frame_reserved_acc_p_typed, aFxWrap_of_inFix61 hf,
-               w2, w6, w8, w9, Bool.or_eq_true, decide_eq_true_eq]
+    simp +decide only [os_net_h3_access_os_net_h3_frame_reserved_acc_p_typed, aFxWrap_of_inFix61 hf, Bool.or_eq_true,
+      decide_eq_true_eq, wl]
     constructor <;> intro h <;> omega
-  have hforb :
-      (frame_type = -1 \/ frame_type = 2 \/ frame_type = 5 \/
-       frame_type = 6 \/ frame_type = 8 \/ frame_type = 9) ->
-      os_net_h3_access_os_net_h3_frame_allowed_ok_typed stream_kind frame_type = false := by
-    intro hbad
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))
+  . intro hbad
     unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
-    simp only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
-               aFxWrap_of_inFix61 hf, wneg1, w5]
+    simp +decide only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
+               aFxWrap_of_inFix61 hf, wneg1, wl]
     by_cases h1 : frame_type = -1
     . simp only [h1, ↓reduceDIte]
     . simp only [h1, ↓reduceDIte]
@@ -436,15 +345,12 @@ theorem H3_4_reserved_h2_and_push_promise_refusal_and_stream_frame_admission
         subst h5
         simp only [↓reduceDIte]
         split <;> rfl
-  have hctrl :
-      os_net_h3_access_os_net_h3_frame_allowed_ok_typed 0 frame_type = true <->
-      (frame_type = 4 \/ frame_type = 7 \/ frame_type = 3 \/ frame_type = -2) := by
-    unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
-    simp only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
+  . unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
+    simp +decide only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
                os_net_h3_access_h3_acc_stream_ctrl_typed, os_net_h3_access_h3_acc_frame_settings_typed,
                os_net_h3_access_h3_acc_frame_goaway_typed, os_net_h3_access_h3_acc_frame_cancel_push_typed,
                os_net_h3_access_h3_vlq_unknown_sentinel_typed,
-               aFxWrap_of_inFix61 hf, wneg2, wneg1, w0, w3, w4, w5, w7]
+               aFxWrap_of_inFix61 hf, wneg2, wneg1, wl]
     by_cases hm1 : frame_type = -1
     . simp only [hm1, ↓reduceDIte, Bool.false_eq_true]
       exact ⟨False.elim, by omega⟩
@@ -459,15 +365,12 @@ theorem H3_4_reserved_h2_and_push_promise_refusal_and_stream_frame_admission
           exact ⟨False.elim, by omega⟩
         . simp only [h5, Bool.false_eq_true, ↓reduceDIte]
           rw [dite_true_eq_true, dite_true_eq_true, dite_true_eq_true, decide_eq_true_eq]
-  have hreq :
-      os_net_h3_access_os_net_h3_frame_allowed_ok_typed 1 frame_type = true <->
-      (frame_type = 0 \/ frame_type = 1 \/ frame_type = -2) := by
-    unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
-    simp only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
+  . unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
+    simp +decide only [os_net_h3_access_h3_vlq_invalid_typed, os_net_h3_access_h3_acc_frame_push_promise_typed,
                os_net_h3_access_h3_acc_stream_ctrl_typed, os_net_h3_access_h3_acc_stream_req_typed,
                os_net_h3_access_h3_acc_frame_data_typed, os_net_h3_access_h3_acc_frame_headers_typed,
                os_net_h3_access_h3_vlq_unknown_sentinel_typed,
-               aFxWrap_of_inFix61 hf, wneg2, wneg1, w0, w1, w5]
+               aFxWrap_of_inFix61 hf, wneg2, wneg1, wl]
     by_cases hm1 : frame_type = -1
     . simp only [hm1, ↓reduceDIte, Bool.false_eq_true]
       exact ⟨False.elim, by omega⟩
@@ -482,19 +385,15 @@ theorem H3_4_reserved_h2_and_push_promise_refusal_and_stream_frame_admission
           exact ⟨False.elim, by omega⟩
         . simp only [h5, Bool.false_eq_true, ↓reduceDIte, show ¬((1 : Int) = 0) by omega]
           rw [dite_true_eq_true, dite_true_eq_true, decide_eq_true_eq]
-  have hbad_sk :
-      (stream_kind ≠ 0 /\ stream_kind ≠ 1) ->
-      os_net_h3_access_os_net_h3_frame_allowed_ok_typed stream_kind frame_type = false := by
-    rintro ⟨h0, h1⟩
+  . intro (.intro h0 h1)
     unfold os_net_h3_access_os_net_h3_frame_allowed_ok_typed
-    simp only [os_net_h3_access_h3_acc_stream_ctrl_typed, os_net_h3_access_h3_acc_stream_req_typed,
-               aFxWrap_of_inFix61 hs, w0, w1, h0, h1, ↓reduceDIte]
+    simp +decide only [os_net_h3_access_h3_acc_stream_ctrl_typed, os_net_h3_access_h3_acc_stream_req_typed,
+               aFxWrap_of_inFix61 hs, h0, h1, reduceDIte, wl]
     split
     . rfl
     . split
       . rfl
       . split <;> rfl
-  exact ⟨hforb, hctrl, hreq, hbad_sk⟩
 
 -- ---------------------------------------------------------------------------
 -- H3_5: SETTINGS Discipline & Monotonic Non-Increasing GOAWAY Stream-ID Bounds
@@ -511,29 +410,13 @@ theorem H3_5a_settings_first_frame_no_dup_no_h2_forbidden
        ¬(key_hi30 = 0 /\ 2 <= key_lo32 /\ key_lo32 <= 5))) /\
     ((key_hi30 > 0 /\ key_hi30 <= 1073741823 /\ 2 <= key_lo32 /\ key_lo32 <= 5) ->
       os_net_h3_access_os_net_h3_settings_ok_typed 0 0 key_hi30 key_lo32 = true) := by
-  have hiff :
-      os_net_h3_access_os_net_h3_settings_ok_typed settings_seen is_dup key_hi30 key_lo32 = true <->
-      (settings_seen = 0 /\ is_dup = 0 /\
-       0 <= key_hi30 /\ key_hi30 <= 1073741823 /\
-       0 <= key_lo32 /\ key_lo32 <= 4294967295 /\
-       ¬(key_hi30 = 0 /\ 2 <= key_lo32 /\ key_lo32 <= 5)) := by
-    simp only [os_net_h3_access_os_net_h3_settings_ok_typed,
-               os_net_h3_access_os_net_h3_settings_key_forbidden_p_typed,
-               dite_false_true, limbs_ok_iff hh hl,
-               aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hd,
-               aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hl,
-               w0, w2, w5, Bool.not_eq_true', Bool.and_eq_false_iff,
-               decide_eq_false_iff_not]
-    constructor <;> intro h <;> omega
-  refine ⟨hiff, ?_⟩
-  intro hup
-  simp only [os_net_h3_access_os_net_h3_settings_ok_typed,
-             os_net_h3_access_os_net_h3_settings_key_forbidden_p_typed,
-             dite_false_true, limbs_ok_iff hh hl,
-             aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hl,
-             w0, w2, w5, Bool.not_eq_true', Bool.and_eq_false_iff,
-             decide_eq_false_iff_not]
-  refine ⟨trivial, trivial, ⟨by omega, by omega, by omega, by omega⟩, Or.inl (Or.inl (by omega))⟩
+  simp +decide only [os_net_h3_access_os_net_h3_settings_ok_typed,
+    os_net_h3_access_os_net_h3_settings_key_forbidden_p_typed, os_net_h3_access_os_net_h3_vlq_limbs_ok_typed,
+    os_net_h3_access_h3_vlq_hi30_max_typed, os_net_h3_access_h3_vlq_lo32_max_typed, wl, wneg1, aFxWrap_of_inFix61 hs,
+    aFxWrap_of_inFix61 hd, aFxWrap_of_inFix61 hh, aFxWrap_of_inFix61 hl, aFxAddInt, aFxSubInt, dite_eq_ite,
+    bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem H3_5b_goaway_monotonic_and_admit_bound
     (settings_seen prev_id new_id goaway_id next_stream_id : Int)
@@ -546,46 +429,36 @@ theorem H3_5b_goaway_monotonic_and_admit_bound
       os_net_h3_access_os_net_h3_goaway_ok_typed prev_id new_id = false) /\
     ((goaway_id >= 0 /\ next_stream_id >= goaway_id) ->
       os_net_h3_access_os_net_h3_goaway_admit_ok_typed goaway_id next_stream_id = false) := by
-  have hstep :
-      os_net_h3_access_os_net_h3_goaway_step_ok_typed settings_seen prev_id new_id = true ->
-      (settings_seen = 1 /\ 0 <= new_id /\ new_id <= 4503599627370495 /\
-       (prev_id ≠ -1 -> new_id <= prev_id)) := by
-    intro h
-    simp only [os_net_h3_access_os_net_h3_goaway_step_ok_typed,
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro h
+    simp +decide only [os_net_h3_access_os_net_h3_goaway_step_ok_typed,
                os_net_h3_access_os_net_h3_goaway_ok_typed,
                os_net_h3_access_h3_max_id_typed,
                aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hn,
-               wneg1, w0, w1, wmaxid, dite_false_true, dite_true_eq_true,
-               decide_eq_true_eq] at h
+               wneg1, dite_false_true, dite_true_eq_true,
+               decide_eq_true_eq, wl] at h
     rcases h with ⟨hs1, hge, hle, _, hor⟩
     refine ⟨hs1, hge, hle, ?_⟩
     intro hnp
     rcases hor with hp1 | ⟨_, _, _, hmono⟩
     . exact absurd hp1 hnp
     . exact hmono
-  have hinc :
-      (prev_id >= 0 /\ new_id > prev_id) ->
-      os_net_h3_access_os_net_h3_goaway_ok_typed prev_id new_id = false := by
-    intro hlt
+  . intro hlt
     apply Bool.eq_false_iff.mpr
     intro ht
-    simp only [os_net_h3_access_os_net_h3_goaway_ok_typed, os_net_h3_access_h3_max_id_typed,
+    simp +decide only [os_net_h3_access_os_net_h3_goaway_ok_typed, os_net_h3_access_h3_max_id_typed,
                aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hn,
-               wneg1, w0, wmaxid, dite_false_true, dite_true_eq_true,
-               decide_eq_true_eq] at ht
+               wneg1, dite_false_true, dite_true_eq_true,
+               decide_eq_true_eq, wl] at ht
     omega
-  have hadm :
-      (goaway_id >= 0 /\ next_stream_id >= goaway_id) ->
-      os_net_h3_access_os_net_h3_goaway_admit_ok_typed goaway_id next_stream_id = false := by
-    intro hge
+  . intro hge
     apply Bool.eq_false_iff.mpr
     intro ht
-    simp only [os_net_h3_access_os_net_h3_goaway_admit_ok_typed, os_net_h3_access_h3_max_id_typed,
+    simp +decide only [os_net_h3_access_os_net_h3_goaway_admit_ok_typed, os_net_h3_access_h3_max_id_typed,
                aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hns,
-               wneg1, w0, wmaxid, dite_false_true, dite_true_eq_true,
-               decide_eq_true_eq] at ht
+               wneg1, dite_false_true, dite_true_eq_true,
+               decide_eq_true_eq, wl] at ht
     omega
-  exact ⟨hstep, hinc, hadm⟩
 
 -- ---------------------------------------------------------------------------
 -- H3_6: K7 Dual-Retirement Credit Hold
@@ -600,9 +473,9 @@ theorem H3_6_k7_dual_retirement_credit_hold
   have hiff :
       os_net_h3_access_os_net_h3_k7_credit_ok_typed worker_done transport_done = true <->
       (worker_done = 1 /\ transport_done = 1) := by
-    simp only [os_net_h3_access_os_net_h3_k7_credit_ok_typed,
-               aFxWrap_of_inFix61 hw, aFxWrap_of_inFix61 ht, w1,
-               Bool.and_eq_true, decide_eq_true_eq]
+    simp +decide only [os_net_h3_access_os_net_h3_k7_credit_ok_typed,
+               aFxWrap_of_inFix61 hw, aFxWrap_of_inFix61 ht,
+               Bool.and_eq_true, decide_eq_true_eq, wl]
   refine ⟨hiff, ?_⟩
   intro hbad
   apply Bool.eq_false_iff.mpr

@@ -35,6 +35,15 @@ set_option linter.unusedVariables false
 def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -56,9 +65,7 @@ private theorem flag_imp {x : Int} (hx : inFix61 x)
     (h : os_vault_pq_access_os_vlt_pq_flag_p_typed x = true) :
     x = 0 \/ x = 1 := by
   unfold os_vault_pq_access_os_vlt_pq_flag_p_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  simp only [W hx, w0, w1, Bool.or_eq_true, decide_eq_true_eq] at h
+  simp +decide only [W hx, Bool.or_eq_true, decide_eq_true_eq, wl] at h
   exact h
 
 -- ---------------------------------------------------------------------------
@@ -73,13 +80,11 @@ theorem PQ1_genesis_mig2
            ep mep hpq pq act tmb frz hlt pop wrp kc rcpt ps = true) :
     ep = 0 /\ mep = 0 /\ hpq = 1 /\ pq = 1 /\ act = 1 /\ tmb = 0 /\ frz = 0 /\
     hlt = 0 /\ pop = 1 /\ wrp = 1 /\ kc = 1 /\ rcpt = 1 /\ ps = 1 := by
-  unfold os_vault_pq_access_os_vlt_pq_genesis_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  simp only [W hep, W hmep, W hhpq, W hpq_f, W hact, W htmb, W hfrz, W hhlt,
-             W hpop, W hwrp, W hkc, W hrc, W hps, w0, w1,
-             Bool.and_eq_true, decide_eq_true_eq] at h
-  omega
+  simp +decide only [os_vault_pq_access_os_vlt_pq_genesis_ok_typed, wl, W hep, W hmep, W hhpq, W hpq_f, W hact,
+    W htmb, W hfrz, W hhlt, W hpop, W hwrp, W hkc, W hrc, W hps, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne,
+    apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem PQ1_genesis_witness :
     os_vault_pq_access_os_vlt_pq_genesis_ok_typed 0 0 1 1 1 0 0 0 1 1 1 1 1 = true := by
@@ -101,17 +106,10 @@ theorem PQ2_hybrid_wrap_enforced
            ep act rev elen xok ekv ctlen nlen wlen tb aok kc = true) :
     0 <= ep /\ ep < 4503599627370495 /\ act = 1 /\ rev = 0 /\ elen = 32 /\ xok = 1 /\
     ekv = 1 /\ ctlen = 1088 /\ nlen = 12 /\ wlen = 48 /\ tb = 1 /\ aok = 1 /\ kc = 1 := by
-  unfold os_vault_pq_access_os_vlt_pq_wrap_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w12 : aFxWrap 12 = 12 := rfl
-  have w32 : aFxWrap 32 = 32 := rfl
-  have w48 : aFxWrap 48 = 48 := rfl
-  have w1088 : aFxWrap 1088 = 1088 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  simp only [W hep, W hact, W hrev, W helen, W hxok, W hekv, W hct, W hnlen, W hwlen, W htb, W haok, W hkc,
-             w0, w1, w12, w32, w48, w1088, wm, Bool.and_eq_true, decide_eq_true_eq] at h
-  omega
+  simp +decide only [os_vault_pq_access_os_vlt_pq_wrap_ok_typed, wl, W hep, W hact, W hrev, W helen, W hxok, W hekv,
+    W hct, W hnlen, W hwlen, W htb, W haok, W hkc, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap,
+    Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem PQ2_revoked_never_wrapped
     {ep act elen xok ekv ctlen nlen wlen tb aok kc : Int}
@@ -120,10 +118,10 @@ theorem PQ2_revoked_never_wrapped
     (htb : inFix61 tb) (haok : inFix61 aok) (hkc : inFix61 kc) :
     os_vault_pq_access_os_vlt_pq_wrap_ok_typed
       ep act 1 elen xok ekv ctlen nlen wlen tb aok kc = false := by
-  cases h : os_vault_pq_access_os_vlt_pq_wrap_ok_typed ep act 1 elen xok ekv ctlen nlen wlen tb aok kc
-  · rfl
-  · have := PQ2_hybrid_wrap_enforced hep hact ⟨by omega, by omega⟩ helen hxok hekv hct hnlen hwlen htb haok hkc h
-    omega
+  simp +decide only [os_vault_pq_access_os_vlt_pq_wrap_ok_typed, wl, W hep, W hact, W helen, W hxok, W hekv, W hct,
+    W hnlen, W hwlen, W htb, W haok, W hkc, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne, apply_ite aFxWrap,
+    Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem PQ2_wrap_witness :
     os_vault_pq_access_os_vlt_pq_wrap_ok_typed 7 1 0 32 1 1 1088 12 48 1 1 1 = true := by
@@ -142,17 +140,11 @@ theorem PQ3_dual_sig_enforced
     (role = 1 \/ role = 2) /\ (npq = 0 \/ npq = 1) /\ act = 1 /\ rev = 0 /\
     dsep = 1 /\ edok = 1 /\
     (npq = 1 -> pklen = 1952 /\ slen = 3309 /\ ctxm = 1 /\ dsaok = 1) := by
-  unfold os_vault_pq_access_os_vlt_pq_sig_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w1952 : aFxWrap 1952 = 1952 := rfl
-  have w3309 : aFxWrap 3309 = 3309 := rfl
-  simp only [dite_true_iff, W hrole, W hnpq, W hact, W hrev, W hdsep, W hed, W hpk, W hsl, W hctx, W hdsa,
-             w0, w1, w2, w1952, w3309, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with ⟨hr, hfl, ha, hv, hd, he, htail⟩
-  have hfl' := flag_imp hnpq hfl
-  omega
+  simp +decide only [os_vault_pq_access_os_vlt_pq_sig_ok_typed, os_vault_pq_access_os_vlt_pq_flag_p_typed, wl,
+    W hrole, W hnpq, W hact, W hrev, W hdsep, W hed, W hpk, W hsl, W hctx, W hdsa, aFxAddInt, aFxSubInt, dite_eq_ite,
+    bne_iff_ne, apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem PQ3_sig_witness_and_reject :
     os_vault_pq_access_os_vlt_pq_sig_ok_typed 2 1 1 0 1 1 1952 3309 1 1 = true /\
@@ -189,17 +181,10 @@ theorem PQ4_PQ5_transition_invariants
     1 <= act /\ act <= 16 /\ 0 <= tmb /\ tmb <= 64 /\ 0 <= mmq /\ 0 <= tq /\ tq <= 192 /\
     whp = 1 /\ rwc = 0 /\ ped = 1 /\ (npq = 1 -> pdsa = 1) := by
   unfold os_vault_pq_access_os_vlt_pq_epoch_transition_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have w64 : aFxWrap 64 = 64 := rfl
-  have w192 : aFxWrap 192 = 192 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  simp only [dite_true_iff, W hvm, W hpep, W hne, W hpmep, W hnmep, W hrevoc, W hpdm,
+  simp +decide only [dite_true_iff, W hvm, W hpep, W hne, W hpmep, W hnmep, W hrevoc, W hpdm,
              W hphpq, W hppq, W hnhpq, W hnpq, W hpfrz, W hnfrz, W hckp, W hpki, W hpip,
              W hact, W htmb, W hnen, W hkch, W hmmq, W htq, W hpop, W huk, W hrmon,
-             W hwca, W hwhp, W hrwc, W hrcpt, W hped, W hpdsa,
-             w0, w1, w16, w64, w192, wm] at h
+             W hwca, W hwhp, W hrwc, W hrcpt, W hped, W hpdsa, wl] at h
   rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16,
                  h17, h18, h19, h20, h21, h22, h23, h24, h25, h26, h27, h28, h29, h30,
                  h31, h32, h33, h34, h35, h36, h37, h38, h39, h40, h41, h42⟩
@@ -217,7 +202,7 @@ theorem PQ4_PQ5_transition_invariants
       rw [hbad] at h3; omega
     · omega
   have hadd : aFxWrap (aFxAddInt pep 1) = pep + 1 := by
-    unfold aFxAddInt; rw [W hpep, w1, W hpep_bound, W hpep_bound]
+    unfold aFxAddInt; simp +decide only [W hpep, W hpep_bound, W hpep_bound, wl]
   rw [hadd] at h3
   have h10_1 : revoc = 1 -> nmep = nep := by
     intro hr; simp [hr] at h10; exact h10
@@ -264,18 +249,14 @@ theorem PQ6_quorum_finalize_invariants
     (ppq = 0 \/ ppq = 1) /\ (npq = 0 \/ npq = 1) /\ ppq <= npq /\
     aed = 1 /\ (npq = 1 -> adsa = 1) := by
   unfold os_vault_pq_access_os_vlt_pq_quorum_finalize_ok_typed at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  simp only [dite_true_iff, W hpa, W hvs, W hcv, W hdup, W hrev, W hpt, W hvd,
-             W hppq, W hnpq, W haed, W hadsa, w0, w1, w16] at h
+  simp +decide only [dite_true_iff, W hpa, W hvs, W hcv, W hdup, W hrev, W hpt, W hvd,
+             W hppq, W hnpq, W haed, W hadsa, wl] at h
   rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16⟩
   have h12' := flag_imp hppq h12
   have h13' := flag_imp hnpq h13
   have hmul_b : inFix61 (vs * 2) := by unfold inFix61; omega
   have hmul : aFxWrap (aFxMulInt vs 2) = vs * 2 := by
-    unfold aFxMulInt; rw [W hvs, w2, W hmul_b, W hmul_b]
+    unfold aFxMulInt; simp +decide only [W hvs, W hmul_b, W hmul_b, wl]
   rw [hmul] at h5
   simp only [Bool.or_eq_true, decide_eq_true_eq] at h16
   refine ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12', h13', h14, h15, ?_⟩
@@ -326,12 +307,12 @@ theorem PQ8_fork_rotate_always_mig2
            ohlt hrv nuf nep nmep nhpq npq act tmb nfrz nhlt pop wrp kc rcpt ps = true) :
     ohlt = 1 /\ hrv = 1 /\ nuf = 1 /\ nep = 0 /\ nmep = 0 /\
     nhpq = 1 /\ npq = 1 /\ act = 1 /\ tmb = 0 /\ nfrz = 0 /\ nhlt = 0 := by
-  unfold os_vault_pq_access_os_vlt_pq_fork_rotate_ok_typed at h
-  have w1 : aFxWrap 1 = 1 := rfl
-  simp only [dite_true_iff, W hoh, W hhrv, W hnuf, w1] at h
-  rcases h with ⟨h1, h2, h3, hg⟩
-  have hg' := PQ1_genesis_mig2 hne hnm hnh hnp hact htmb hfrz hnhl hpop hwrp hkc hrc hps hg
-  omega
+  simp +decide only [os_vault_pq_access_os_vlt_pq_fork_rotate_ok_typed,
+    os_vault_pq_access_os_vlt_pq_genesis_ok_typed, wl, W hoh, W hhrv, W hnuf, W hne, W hnm, W hnh, W hnp, W hact,
+    W htmb, W hfrz, W hnhl, W hpop, W hwrp, W hkc, W hrc, W hps, aFxAddInt, aFxSubInt, dite_eq_ite, bne_iff_ne,
+    apply_ite aFxWrap, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 theorem PQ8_rotate_witness_and_reject :
     os_vault_pq_access_os_vlt_pq_fork_rotate_ok_typed 1 1 1 0 0 1 1 1 0 0 0 1 1 1 1 1 = true /\

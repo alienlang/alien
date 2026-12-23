@@ -31,7 +31,6 @@ open OsAccessSafety (inFix61)
 
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
-set_option maxHeartbeats 4000000
 
 private theorem wrap {n : Int} (h : inFix61 n) : aFxWrap n = n := OsAccessSafety.aFxWrap_of_inFix61 h
 
@@ -43,63 +42,20 @@ private theorem ite_f {P : Prop} [Decidable P] {t : Bool} :
     ((if P then t else false) = true) <-> (P /\ t = true) := by
   by_cases h : P <;> simp [h]
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem w_0 : aFxWrap 0 = 0 := by decide
 private theorem w_1 : aFxWrap 1 = 1 := by decide
 private theorem w_2 : aFxWrap 2 = 2 := by decide
 private theorem w_3 : aFxWrap 3 = 3 := by decide
 private theorem w_4 : aFxWrap 4 = 4 := by decide
-private theorem w_5 : aFxWrap 5 = 5 := by decide
-private theorem w_8 : aFxWrap 8 = 8 := by decide
-private theorem w_9 : aFxWrap 9 = 9 := by decide
-private theorem w_16 : aFxWrap 16 = 16 := by decide
-private theorem w_18 : aFxWrap 18 = 18 := by decide
-private theorem w_24 : aFxWrap 24 = 24 := by decide
-private theorem w_48 : aFxWrap 48 = 48 := by decide
-private theorem w_63 : aFxWrap 63 = 63 := by decide
-private theorem w_64 : aFxWrap 64 = 64 := by decide
-private theorem w_256 : aFxWrap 256 = 256 := by decide
-private theorem w_320 : aFxWrap 320 = 320 := by decide
-private theorem w_321 : aFxWrap 321 = 321 := by decide
-private theorem w_384 : aFxWrap 384 = 384 := by decide
-private theorem w_511 : aFxWrap 511 = 511 := by decide
-private theorem w_512 : aFxWrap 512 = 512 := by decide
-private theorem w_1024 : aFxWrap 1024 = 1024 := by decide
-private theorem w_4865 : aFxWrap 4865 = 4865 := by decide
-private theorem w_1048574 : aFxWrap 1048574 = 1048574 := by decide
-private theorem w_8388608 : aFxWrap 8388608 = 8388608 := by decide
-private theorem w_134217728 : aFxWrap 134217728 = 134217728 := by decide
-private theorem w_268435455 : aFxWrap 268435455 = 268435455 := by decide
-private theorem w_268435456 : aFxWrap 268435456 = 268435456 := by decide
-private theorem w_536870912 : aFxWrap 536870912 = 536870912 := by decide
-private theorem w_805306368 : aFxWrap 805306368 = 805306368 := by decide
-private theorem w_1073741824 : aFxWrap 1073741824 = 1073741824 := by decide
-private theorem w_2147483648 : aFxWrap 2147483648 = 2147483648 := by decide
-private theorem w_4294967296 : aFxWrap 4294967296 = 4294967296 := by decide
-private theorem w_7516192768 : aFxWrap 7516192768 = 7516192768 := by decide
-private theorem w_8589934592 : aFxWrap 8589934592 = 8589934592 := by decide
-private theorem w_17179869184 : aFxWrap 17179869184 = 17179869184 := by decide
-private theorem w_25769803776 : aFxWrap 25769803776 = 25769803776 := by decide
-private theorem w_34359738368 : aFxWrap 34359738368 = 34359738368 := by decide
-private theorem w_68719476736 : aFxWrap 68719476736 = 68719476736 := by decide
-private theorem w_103079215104 : aFxWrap 103079215104 = 103079215104 := by decide
-private theorem w_137438953472 : aFxWrap 137438953472 = 137438953472 := by decide
-private theorem w_206963736576 : aFxWrap 206963736576 = 206963736576 := by decide
-private theorem w_274877906944 : aFxWrap 274877906944 = 274877906944 := by decide
-private theorem w_281474976710655 : aFxWrap 281474976710655 = 281474976710655 := by decide
-private theorem w_549755555384 : aFxWrap 549755555384 = 549755555384 := by decide
-private theorem w_549755813888 : aFxWrap 549755813888 = 549755813888 := by decide
-private theorem w_824566411320 : aFxWrap 824566411320 = 824566411320 := by decide
-private theorem w_927712935936 : aFxWrap 927712935936 = 927712935936 := by decide
-private theorem w_962003660832 : aFxWrap 962003660832 = 962003660832 := by decide
-private theorem w_996432154168 : aFxWrap 996432154168 = 996432154168 := by decide
-private theorem w_1073657868288 : aFxWrap 1073657868288 = 1073657868288 := by decide
-private theorem w_1091993468928 : aFxWrap 1091993468928 = 1091993468928 := by decide
-private theorem w_1098666405944 : aFxWrap 1098666405944 = 1098666405944 := by decide
-private theorem w_1099243192320 : aFxWrap 1099243192320 = 1099243192320 := by decide
-private theorem w_1099377409597 : aFxWrap 1099377409597 = 1099377409597 := by decide
-private theorem w_1099377409599 : aFxWrap 1099377409599 = 1099377409599 := by decide
-private theorem w_1099511627775 : aFxWrap 1099511627775 = 1099511627775 := by decide
-private theorem w_max52 : aFxWrap 4503599627370495 = 4503599627370495 := by decide
 
 -- =============================================================================
 -- Section 1: W5-V4 Exact rfl Bridges to All 11 Independent Frozen Peer Extracts
@@ -335,8 +291,8 @@ theorem W13_root52_unlock_release_coherent
              2 h4 s4 q fro m5s ssms enr frz lr ph beq eeq = true) :
     m5s = 1 /\ ssms = 1 /\ beq = 1 /\ eeq = 1 /\ fro = 0 /\ q = 0 /\ ph = 0 := by
   unfold os_whole_v4_access_os_whole_v4_boot_m5_unlock_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hq, wrap hfro, wrap hph, w_0, w_1, w_2] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hq, wrap hfro, wrap hph, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, hq0, hfro0, hph0, _, hbr⟩
   simp only [show (2 : Int) ≠ 1 by decide, ↓reduceDIte] at hbr
   have hl := lock_fence_elim m5s ssms beq eeq fro q ph hm5 hssm hbeq heeq hfro hq hph hfro0 hq0 hbr
@@ -349,8 +305,8 @@ private theorem media_indicator_elim (sl pe ae : Int)
   unfold os_media_sm_os_media_sm_indicator_latched_p_typed at h
   unfold os_media_sm_os_media_sm_id_ok_typed at h
   have hc := wrap_dite10 h
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hsl, wrap hpe, wrap hae, w_0, w_1, w_max52] at hc
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hsl, wrap hpe, wrap hae, wl] at hc
   exact ⟨hc.1, hc.2.2.2⟩
 
 theorem W13_root53_media_lock_fence_and_indicator
@@ -364,18 +320,18 @@ theorem W13_root53_media_lock_fence_and_indicator
              ob lb od ld og lg ps ce lce nm le sl pe ae psc sb msb pc pcm stf ssq lsq srm slk = true) :
     m5s = 1 /\ ssms = 1 /\ fro = 0 /\ q = 0 /\ slk = 0 /\ sl = 1 /\ pe >= ae := by
   unfold os_whole_v4_access_os_whole_v4_media_capture_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hq, wrap hfro, wrap hslk, w_0, w_1, w_2, w_3, w_4] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hq, wrap hfro, wrap hslk, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, hq0, hfro0, hslk0, hlock, hbr⟩
   have hl := lock_fence_elim m5s ssms beq eeq fro q ph hm5 hssm hbeq heeq hfro hq hph hfro0 hq0 hlock
   have hind : sl = 1 /\ pe >= ae := by
     by_cases hop1 : aFxWrap op = 1
     · rw [hop1] at hbr
-      simp only [↓reduceDIte, dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1] at hbr
+      simp +decide only [reduceDIte, dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wl] at hbr
       have hm := hbr.2
       unfold os_media_sm_os_media_sm_preview_deliver_ok_typed at hm
       have hc := wrap_dite10 hm
-      simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1] at hc
+      simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wl] at hc
       exact media_indicator_elim sl pe ae hsl hpe hae hc.2.2.2.2.2.1
     · by_cases hop2 : aFxWrap op = 2
       · rw [hop2] at hbr
@@ -383,7 +339,7 @@ theorem W13_root53_media_lock_fence_and_indicator
         have hm := hbr.2.2
         unfold os_media_sm_os_media_sm_still_deliver_ok_typed at hm
         have hc := wrap_dite10 hm
-        simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1] at hc
+        simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wl] at hc
         exact media_indicator_elim sl pe ae hsl hpe hae hc.2.2.2.2.2.1
       · by_cases hop3 : aFxWrap op = 3
         · rw [hop3] at hbr
@@ -391,7 +347,7 @@ theorem W13_root53_media_lock_fence_and_indicator
           have hm := hbr.2
           unfold os_media_sm_os_media_sm_pcm_deliver_ok_typed at hm
           have hc := wrap_dite10 hm
-          simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1] at hc
+          simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wl] at hc
           exact media_indicator_elim sl pe ae hsl hpe hae hc.2.2.2.2.2.1
         · by_cases hop4 : aFxWrap op = 4
           · rw [hop4] at hbr
@@ -399,7 +355,7 @@ theorem W13_root53_media_lock_fence_and_indicator
             have hm := hbr.2
             unfold os_media_sm_os_media_sm_shutter_step_typed at hm
             have hc := wrap_dite10 hm
-            simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1] at hc
+            simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wl] at hc
             exact media_indicator_elim sl pe ae hsl hpe hae hc.2.2.2.2.2.2.2.2.2.2.2.1
           · simp only [hop1, hop2, hop3, hop4, ↓reduceDIte, Bool.false_eq_true] at hbr
   exact ⟨hl.1, hl.2.1, hfro0, hq0, hslk0, hind.1, hind.2⟩
@@ -416,24 +372,23 @@ theorem W14_net_v4_ifc_confinement
     (1 <= zone /\ zone <= 3) /\ hwm < 3 /\ fhwm < 2 /\
     (zone ≠ 1 -> hwm < 2) /\ ((zone = 3 /\ pinned = 0) -> hwm = 0) := by
   unfold os_whole_v4_access_net_v4_ifc_ok_p_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hz, wrap hp, wrap hh, wrap hf, wrap hm, wrap hsc,
-             w_0, w_1, w_2, w_3, w_8, w_16] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hz, wrap hp, wrap hh, wrap hf, wrap hm, wrap hsc, wl] at hok
   rcases hok with ⟨⟨hz1, hz3, _, hh0, _, hf0, _, _, _, _⟩, hbody⟩
   by_cases hz1e : zone = 1
   · simp only [hz1e, ↓reduceDIte, dite_f, ite_f, Bool.and_eq_true, Bool.or_eq_true,
                Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not] at hbody
     rcases hbody with ⟨hprov, _⟩
     unfold os_net_access_os_net_prov_ok_typed at hprov
-    simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hh, wrap hf, w_3, w_2] at hprov
+    simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hh, wrap hf, wl] at hprov
     rcases hprov with ⟨_, _, _, _, hh3, hf2, _, _⟩
     refine ⟨⟨hz1, hz3⟩, hh3, hf2, fun h => False.elim (h hz1e), fun ⟨h3, _⟩ => by omega⟩
   · simp only [hz1e, ↓reduceDIte, dite_f, ite_f, Bool.and_eq_true, Bool.or_eq_true,
                Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not] at hbody
     rcases hbody with ⟨hprov, hpub⟩
     unfold os_net_access_os_net_prov_ok_typed at hprov
-    simp only [dite_f, ite_f, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-               decide_eq_false_iff_not, wrap hh, wrap hf, w_2, w_3, w_16] at hprov
+    simp +decide only [dite_f, ite_f, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+               decide_eq_false_iff_not, wrap hh, wrap hf, wl] at hprov
     rcases hprov with ⟨_, _, _, _, hh3, hf2, hsink16, _⟩
     have hh2 : hwm < 2 := by
       have hne2 : hwm ≠ 2 := by
@@ -454,7 +409,7 @@ theorem W14a_root49_tcp_requires_endpoint_dial
              ts so ko la ks suite seq pb ctl am cc amv nb na nl nh tq = true) :
     epd = 1 := by
   unfold os_whole_v4_access_os_whole_v4_net_tcp_tls_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_1, wrap hepd] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hepd, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, hbr⟩
   simp only [↓reduceDIte, dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq] at hbr
   exact hbr.2.1
@@ -470,8 +425,8 @@ theorem W14b_root49_tls_aead_and_ca_chain_time
     pb > 0 /\ ctl > 0 /\ seq < pb /\ seq < ctl /\
     ((am = 1 \/ am = 2) -> cc = 1 /\ amv = 1 /\ tq = 3) := by
   unfold os_whole_v4_access_os_whole_v4_net_tcp_tls_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, w_2, w_1, w_0, w_3,
-             wrap hpb, wrap hctl, wrap hseq, wrap ham, wrap hcc, wrap hamv, wrap htq] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hpb, wrap hctl, wrap hseq, wrap ham, wrap hcc, wrap hamv, wrap htq, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, hbr⟩
   simp only [show (2 : Int) ≠ 1 by decide, ↓reduceDIte, dite_f, ite_f,
              Bool.and_eq_true, decide_eq_true_eq] at hbr
@@ -508,7 +463,7 @@ theorem W14b_root49_tls_aead_and_ca_chain_time
     rcases hambr with ⟨hcc1, hamv1, hct⟩
     unfold os_net_tls_access_os_net_tls_chain_time_ok_typed at hct
     unfold os_net_tls_access_tls_min_time_quality_typed at hct
-    simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap htq, w_3] at hct
+    simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap htq, wl] at hct
     exact ⟨hcc1, hamv1, hct.1⟩
   · rename_i hneg
     exfalso; exact hneg (by simp only [Bool.or_eq_true, decide_eq_true_eq]; exact hca)
@@ -521,21 +476,20 @@ theorem W14c_root50_quic_h3_guards
              h4 s4 q fro zone pin hwm fhwm mcls sc st sl lo nem tpin suite pkts cal sp sk ft = true) :
     st = 3 /\ suite = 4865 /\ cal > 0 /\ pkts < 8388608 /\ pkts < cal /\ sp = 0 /\ ft ≠ 5 := by
   unfold os_whole_v4_access_os_whole_v4_net_quic_h3_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hst, wrap hsu, wrap hcal, wrap hpk, wrap hsp, wrap hft,
-             w_0, w_3, w_4865, w_8388608] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hst, wrap hsu, wrap hcal, wrap hpk, wrap hsp, wrap hft, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, _, hst3, hsu4865, hcal0, _, _, haead, hspin, hh3⟩
   have hlt : pkts < 8388608 /\ pkts < cal := by
     unfold os_net_quic_access_os_net_quic_aead_limit_ok_typed at haead
     unfold os_whole_v4_access_min2_typed at haead
-    simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hpk, wrap hcal, w_0, w_8388608] at haead
+    simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq, wrap hpk, wrap hcal, wl] at haead
     rcases haead with ⟨_, _, _, hlt0⟩
     split at hlt0
-    · rw [w_8388608] at hlt0; omega
+    . simp +decide only [wl] at hlt0; omega
     · rw [wrap hcal] at hlt0; omega
   have hsp0 : sp = 0 := by
     unfold os_net_quic_access_os_net_quic_spin_zero_ok_typed at hspin
-    simp only [decide_eq_true_eq, wrap hsp, w_0] at hspin
+    simp +decide only [decide_eq_true_eq, wrap hsp, wl] at hspin
     exact hspin
   have hft5 : ft ≠ 5 := by
     intro h5
@@ -561,9 +515,8 @@ theorem W14d_root46_wifi_feature_enable
     (op = 2 -> hft = 1) /\
     (op = 3 -> howe = 1) := by
   unfold os_whole_v4_access_os_whole_v4_wl_wifi_roam_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hop, wrap hakm, wrap hv4m, wrap hhak, wrap hhft, wrap hhowe,
-             w_0, w_1, w_2, w_3, w_4, w_9, w_24] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hop, wrap hakm, wrap hv4m, wrap hhak, wrap hhft, wrap hhowe, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, hbr⟩
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro ⟨ho1, ha24⟩
@@ -596,9 +549,8 @@ theorem W14e_root48_usb_and_failover_ifc
     (op = 1 -> bk = 2 /\ hmble = 1) /\
     (op = 2 -> hfo = 1 /\ (ub = 1 -> hwm < 2 /\ fhwm < 2)) := by
   unfold os_whole_v4_access_os_whole_v4_wl_usb_failover_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hop, wrap hbk, wrap hhm, wrap hhf, wrap hub, wrap hhwm, wrap hfhwm,
-             w_0, w_1, w_2] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hop, wrap hbk, wrap hhm, wrap hhf, wrap hub, wrap hhwm, wrap hfhwm, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, hbr⟩
   refine ⟨?_, ?_⟩
   · intro ho1
@@ -624,8 +576,8 @@ theorem W15a_root51_m5_frozen_and_reserve_bounds
              op h4 s4 q fro fhwm ba frz rec po own ag ce dhwm co = true) :
     frz = 0 /\ (op = 3 -> 63 <= dhwm /\ dhwm <= 1048574) := by
   unfold os_whole_v4_access_os_whole_v4_boot_m5_agg_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap hop, wrap hfrz, wrap hdh, w_0, w_1, w_2, w_3, w_63, w_1048574] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap hop, wrap hfrz, wrap hdh, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, hfrz0, _, _, _, hbr⟩
   refine ⟨hfrz0, ?_⟩
   intro ho3
@@ -687,9 +639,9 @@ theorem W15c_root55_flash_silicon_qual_disjoint
     (2 <= op /\ op <= 4) /\ ak = 2 /\ ff = 0 /\ fep <= cep /\ qf = 0 /\ kpf = 1 /\ fro = 0 /\
     (bfm = 0 -> usegs >= 4) /\ (bfm = 2 -> op = 2 /\ usegs = 3) := by
   unfold os_whole_v4_access_os_whole_v4_flash_silicon_write_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
              wrap hak, wrap hff, wrap hfep, wrap hcep, wrap hqf, wrap hkpf, wrap hfro,
-             wrap hop, wrap husegs, wrap hbfm, w_0, w_1, w_2, w_3, w_4] at hok
+             wrap hop, wrap husegs, wrap hbfm, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, hfro0, hop2, hop4, hak2, hff0, _, hfcep, _, _, hqf0, hkpf1, _, hbr⟩
   refine ⟨⟨hop2, hop4⟩, hak2, hff0, hfcep, hqf0, hkpf1, hfro0, ?_, ?_⟩
   · intro hb0
@@ -749,12 +701,10 @@ theorem W16b_root56_eligibility_and_confinement
     (aFxAndInt h4 549755813888 ≠ 0 -> far = 2) /\
     (fro = 1 -> aFxAndInt h4 1099377409597 = 0) := by
   unfold os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
              decide_eq_true_eq, decide_eq_false_iff_not,
              wrap hdom, wrap hh4, wrap htc, wrap hunt, wrap hfro, wrap hfar, wrap hm5l,
-             OsAccessSafety.aFxWrap_aFxAndInt,
-             w_0, w_1, w_2, w_8, w_18, w_805306368, w_927712935936, w_1099243192320,
-             w_206963736576, w_549755813888, w_1099377409597] at hok
+             OsAccessSafety.aFxWrap_aFxAndInt, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hv4el, hpqel, hsysel, _, _, hfroel, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hm5el, hflel⟩
   have hnot_dec : forall a : Int, (!decide (a = 0)) = false -> a = 0 := by
     intro a h
@@ -799,15 +749,15 @@ theorem W16c_root54_sticky_framed_ro_and_non_promotion
     ((alr = 1 /\ pfr = 1) -> nfr = 1) /\
     ((op = 2 /\ nfr = 1) -> nls ≠ 1) := by
   unfold os_whole_v4_access_os_whole_v4_ui_session_sak_ok_typed at hok
-  simp only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
-             wrap halr, wrap hpfr, wrap hrfr, wrap hnfr, wrap hop, wrap hnls, w_0, w_1, w_2] at hok
+  simp +decide only [dite_f, ite_f, Bool.and_eq_true, decide_eq_true_eq,
+             wrap halr, wrap hpfr, wrap hrfr, wrap hnfr, wrap hop, wrap hnls, wl] at hok
   rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, hsticky, _, _, hbr⟩
   refine ⟨?_, ?_⟩
   · intro ⟨ha1, hp1⟩
     unfold os_ui_session_sm_os_ui_ssm_next_framed_ro_typed at hsticky
-    simp only [wrap halr, wrap hpfr, wrap hrfr, ha1, hp1, w_0, w_1] at hsticky
+    simp +decide only [wrap halr, wrap hpfr, wrap hrfr, ha1, hp1, wl] at hsticky
     split at hsticky
-    · rw [w_1] at hsticky; omega
+    . simp +decide only [wl] at hsticky; omega
     · rename_i hneg
       exfalso; exact hneg (by simp)
   · intro ⟨ho2, hn1⟩
