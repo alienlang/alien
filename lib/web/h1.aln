@@ -499,10 +499,13 @@
     (match (wt/webresp-body resp) ((wt/RespBytes b) b) ((wt/RespHtml doc) (html/safehtml-bytes doc)) (_ "")))
   ;; Push HTTP/1.1 status line, non-reserved headers, canonical nosniff, and optional "content-length: " onto sb0.
   (def push-head-prefix! ((st i64) (hs (list (pair str str))) (bodyless bool) (sb0 !strbuf)) -> !strbuf
-    (let* (((sb1 !strbuf) (strbuf-push-str! sb0 (if (fx= st 200) "HTTP/1.1 200 OK\r\n"
-                                                  (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
+    (let* (((sb1 !strbuf)
+            (if (fx= st 200)
+              (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! sb0 (u64 3543824036068086856)) (u64 957946345412375072)) 10)
+              (strbuf-push-str! sb0 (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
            ((sb2 !strbuf) (strbuf-push-str! (emit-resp-hdrs! hs sb1) "x-content-type-options: nosniff\r\n")))
-      (if bodyless sb2 (strbuf-push-str! sb2 "content-length: "))))
+      (if bodyless sb2
+        (strbuf-push-u64! (strbuf-push-u64! sb2 (u64 3275364211029340003)) (u64 2322283407023695212)))))
   ;; Return the validated head prefix for resp as a (possibly reused) HdrCache entry, or nil when resp is invalid.
   (def resp-hdr-cache ((resp wt/WebResp) (hc HdrCache)) -> (? HdrCache)
     (match resp
@@ -523,12 +526,14 @@
   ;; Build the small keep-alive Content-Length + Connection framing suffix for body lengths 1..127.
   (def ka-cl-tail ((cl i64)) -> str
     (if (and (fx>= cl 1) (fx<= cl 127)) (cat (str cl) "\r\nconnection: keep-alive\r\n\r\n") ""))
-  ;; Append Content-Length (unless bodyless) and Connection header terminator onto sb0.
+  ;; Append Content-Length (unless bodyless) and Connection header terminator onto sb0 (hot keep-alive path via inline u64).
   (def append-framing-tail! ((bodyless bool) (cl i64) (ka bool) (sb0 !strbuf)) -> !strbuf
     (if bodyless
       (strbuf-push-str! sb0 (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
-      (strbuf-push-str! (strbuf-push-i64! sb0 cl)
-        (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n"))))
+      (let (((sb1 !strbuf) (strbuf-push-i64! sb0 cl)))
+        (if ka
+          (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb1 (u64 7162252202996861453)) (u64 7307970255671748980)) (u64 7311146959290331237)) 168626701)
+          (strbuf-push-str! sb1 "\r\nconnection: close\r\n\r\n")))))
   ;; Append a cached head prefix and framing tail onto sb.
   (def append-response-head! ((bodyless bool) (prefix str) (cl i64) (ka bool) (sb !strbuf)) -> !strbuf
     (append-framing-tail! bodyless cl ka (strbuf-push-str! sb prefix)))
