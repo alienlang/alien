@@ -97,19 +97,16 @@
                      (lim/tbl-u8 ";px=01;%=02;vw=03;dvw=03;svw=03;lvw=03;vi=03;vh=04;dvh=04;svh=04;lvh=04;vb=04;em=05;ic=05;rem=06;pt=07;in=08;pc=09;cm=10;mm=11;q=12;ex=13;ch=14;vmin=15;dvmin=15;svmin=15;lvmin=15;vmax=16;dvmax=16;svmax=16;lvmax=16;cap=17;" u))))
           (if (fx<= uc 0) -1
             (let* ((cvw (lim/lim-iv-r ctx 0)) (cvh (lim/lim-iv-r ctx 1)) (cem (lim/lim-iv-r ctx 3))
-                   (nd (cond ((fx= uc 1) 257)
-                             ((fx= uc 2) (fxor (fxshl (lim/lim-iv-r ctx 2) 8) 100))
-                             ((fx= uc 3) (fxor (fxshl cvw 8) 100))
-                             ((fx= uc 4) (fxor (fxshl cvh 8) 100))
-                             ((fx= uc 5) (fxor (fxshl cem 8) 1))
-                             ((fx= uc 6) (fxor (fxshl (lim/lim-iv-r ctx 4) 8) 1))
-                             ((fx= uc 7) 1027) ((fx= uc 8) 24577) ((fx= uc 9) 4097)
-                             ((fx= uc 10) 1228927) ((fx= uc 11) 123007) ((fx= uc 12) 30847)
-                             ((fx= uc 13) (fxor (fxshl cem 8) 2))
-                             ((fx= uc 14) (fxor (fxshl (_cu/imax 1 (lim/lim-fxd (fx* cem 55) 100)) 8) 1))
-                             ((fx= uc 15) (fxor (fxshl (_cu/imin cvw cvh) 8) 100))
-                             ((fx= uc 16) (fxor (fxshl (_cu/imax cvw cvh) 8) 100))
-                             (t (fxor (fxshl (fx* cem 7) 8) 10)))))
+                   (nd (case uc
+                         ((1) 257) ((2) (fxor (fxshl (lim/lim-iv-r ctx 2) 8) 100))
+                         ((3) (fxor (fxshl cvw 8) 100)) ((4) (fxor (fxshl cvh 8) 100))
+                         ((5) (fxor (fxshl cem 8) 1)) ((6) (fxor (fxshl (lim/lim-iv-r ctx 4) 8) 1))
+                         ((7) 1027) ((8) 24577) ((9) 4097) ((10) 1228927) ((11) 123007) ((12) 30847)
+                         ((13) (fxor (fxshl cem 8) 2))
+                         ((14) (fxor (fxshl (_cu/imax 1 (lim/lim-fxd (fx* cem 55) 100)) 8) 1))
+                         ((15) (fxor (fxshl (_cu/imin cvw cvh) 8) 100))
+                         ((16) (fxor (fxshl (_cu/imax cvw cvh) 8) 100))
+                         (else (fxor (fxshl (fx* cem 7) 8) 10)))))
               (scale-num-expr pn (fxshr nd 8) (fxand nd 255) (if (fx= (len u) 0) 0 1) plain? min-px max-px u1)))))))
 
   ;; Exact truncating-toward-zero integer division matching Lean 4 `Int.tdiv` identically on negative inputs.
@@ -129,10 +126,9 @@
         ((and (fx= opk 3) (or (not (fx= rdim 0)) (fx= rhs 0))) -1)
         (t
          (let* ((odim (if (fx= opk 2) (fx+ ldim rdim) ldim))
-                (res (cond ((fx= opk 0) (fx+ lhs rhs)) ((fx= opk 1) (fx- lhs rhs))
-                           ((fx= opk 2) (tdiv-pos (fx* lhs rhs) 65536))
-                           ((fx= opk 3) (let ((num (fx* lhs 65536))) (if (fx< rhs 0) (tdiv-pos (fx- 0 num) (fx- 0 rhs)) (tdiv-pos num rhs))))
-                           ((fx= opk 4) (_cu/imin lhs rhs)) (t (_cu/imax lhs rhs))))
+                (res (case opk ((0) (fx+ lhs rhs)) ((1) (fx- lhs rhs)) ((2) (tdiv-pos (fx* lhs rhs) 65536))
+                           ((3) (let ((num (fx* lhs 65536))) (if (fx< rhs 0) (tdiv-pos (fx- 0 num) (fx- 0 rhs)) (tdiv-pos num rhs))))
+                           ((4) (_cu/imin lhs rhs)) (else (_cu/imax lhs rhs))))
                 (ob (dim-bnd odim)))
            (if (in-rng? res (fx- 0 ob) ob) (pk-pe res odim nops pos) -1))))))
 
@@ -179,18 +175,18 @@
          (let* ((e (ident-end s i n)) (d1 (fx+ depth 1))
                 (fk (if (and (fx< e n) (fx= (lim/lim-b-at s e) 40))
                       (lim/tbl-u8 ";calc=00;min=01;max=02;clamp=03;abs=04;sign=05;" (bytes-ascii-downcase (sub s i e))) -1)))
-           (cond
-             ((fx< fk 0) -1)
-             ((fx= fk 0) (eval-paren-add s (fx+ e 1) n d1 ops ctx))
-             ((fx<= fk 3)
+           (case fk
+             ((0) (eval-paren-add s (fx+ e 1) n d1 ops ctx))
+             ((1 2 3)
               (let ((a0 (eval-bin s (fx+ e 1) n d1 ops ctx t)))
                 (if (fx< a0 0) -1 (eval-minmax-args s (pe-pos a0) n (fx+ fk 3) a0 0 depth ctx))))
-             (t
+             ((4 5)
               (let ((r (eval-paren-add s (fx+ e 1) n d1 ops ctx)))
                 (if (or (fx< r 0) (fx>= (pe-ops r) 32)) -1
                   (let ((q (pe-q16 r)))
                     (if (fx= fk 4) (pk-pe (_cu/iabs q) (pe-dim r) (fx+ (pe-ops r) 1) (pe-pos r))
-                      (pk-pe (cond ((fx> q 0) 65536) ((fx< q 0) -65536) (t 0)) 0 (fx+ (pe-ops r) 1) (pe-pos r))))))))))
+                      (pk-pe (cond ((fx> q 0) 65536) ((fx< q 0) -65536) (t 0)) 0 (fx+ (pe-ops r) 1) (pe-pos r)))))))
+             (else -1))))
         (t (let ((a (eval-atom-num s i n ctx nil -65536 65536)))
              (if (fx>= a 0) (pk-pe (pe-q16 a) (pe-dim a) ops (pe-pos a)) -1))))))
 
@@ -241,18 +237,15 @@
   (def v17-eval-css-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
                             (is-fs bool) (min-px i64) (max-px i64)) -> i64
     (let* ((tr (v17-trim raw)) (n (len tr)))
-      (cond
-        ((or (fx= n 0) (fx> n 512)) (CSS-MATH-NONE))
-        ((fx>= (bytes-find-byte tr 0 40) 0)
-         (let ((mv (v17-eval-css-math tr vw vh ref-px em-px rem-px)))
-           (if (or (not (cssmathval-ok mv)) (not (fx= (cssmathval-dim mv) 1))) (CSS-MATH-NONE)
-             (v17-finish-root-px n (cssmathval-q16 mv) is-fs min-px max-px))))
-        ((let ((b0 (lim/lim-b-at tr 0))) (zero-len? tr (if (or (fx= b0 43) (fx= b0 45)) 1 0) n nil nil))
-         (v17-finish-root-px n 0 is-fs min-px max-px))
-        (t
-         (let ((a (eval-atom-num tr 0 n (mk-mctx vw vh ref-px em-px rem-px) t min-px max-px)))
-           (if (and (fx>= a 0) (fx= (v17-skip-ws tr (pe-pos a) n) n) (or (fx= (pe-dim a) 1) (fx= (pe-q16 a) 0)))
-             (v17-finish-root-px n (pe-q16 a) is-fs min-px max-px) (CSS-MATH-NONE)))))))
+      (if (or (fx= n 0) (fx> n 512)) (CSS-MATH-NONE)
+        (let ((q (cond
+                   ((fx>= (bytes-find-byte tr 0 40) 0)
+                    (let ((mv (v17-eval-css-math tr vw vh ref-px em-px rem-px)))
+                      (if (and (cssmathval-ok mv) (fx= (cssmathval-dim mv) 1)) (cssmathval-q16 mv) -34359738369)))
+                   ((let ((b0 (lim/lim-b-at tr 0))) (zero-len? tr (if (or (fx= b0 43) (fx= b0 45)) 1 0) n nil nil)) 0)
+                   (t (let ((a (eval-atom-num tr 0 n (mk-mctx vw vh ref-px em-px rem-px) t min-px max-px)))
+                        (if (and (fx>= a 0) (fx= (v17-skip-ws tr (pe-pos a) n) n) (or (fx= (pe-dim a) 1) (fx= (pe-q16 a) 0))) (pe-q16 a) -34359738369))))))
+          (v17-finish-root-px n q is-fs min-px max-px)))))
 
   ;; --- 2. Canonical Mode-Specific `object-fit` (`#75`) & `aspect-ratio` (`#77`) ---
 
@@ -344,14 +337,15 @@
                            (_cu/imax 1 (lim/lim-fxd (fx+ (fx* w-css eff) 15) 16))
                            (_cu/imax 1 (lim/lim-fxd (fx+ (fx* h-css eff) 15) 16))))))
 
+  ;; True when 1D device-pixel center `ix` lies inside CSS viewport extent `wc` at `dq/16` DPR.
+  (def- px-in-vp? ((ix i64) (bw i64) (wc i64) (dq i64)) -> bool
+    (and (fx>= ix 0) (fx< ix bw) (fx< (lim/lim-fxd (fx* (fx+ (fx* ix 2) 1) 524288) dq) (fx* wc 65536))))
   ;; Exact 2D device-pixel viewport membership under §11.2.1 pixel-center sample (excludes trailing partial edge).
   (def v17-dev-px-in-viewport? ((vd ViewportDesc) (ix i64) (iy i64)) -> bool
     (let ((dq (viewportdesc-eff-dpr-q4 vd)) (bw (viewportdesc-backing-w vd)) (bh (viewportdesc-backing-h vd))
           (wc (viewportdesc-w-css vd)) (hc (viewportdesc-h-css vd)))
-      (and (viewportdesc-ok vd) (fx>= dq 8) (fx<= dq 64) (fx> bw 0) (fx<= bw 2560) (fx> bh 0) (fx<= bh 1600)
-           (fx> wc 0) (fx<= wc 5120) (fx> hc 0) (fx<= hc 3200) (fx>= ix 0) (fx< ix bw) (fx>= iy 0) (fx< iy bh)
-           (fx< (lim/lim-fxd (fx* (fx+ (fx* ix 2) 1) 524288) dq) (fx* wc 65536))
-           (fx< (lim/lim-fxd (fx* (fx+ (fx* iy 2) 1) 524288) dq) (fx* hc 65536)))))
+      (and (viewportdesc-ok vd) (in-rng? dq 8 64) (in-rng? bw 1 2560) (in-rng? bh 1 1600)
+           (in-rng? wc 1 5120) (in-rng? hc 1 3200) (px-in-vp? ix bw wc dq) (px-in-vp? iy bh hc dq))))
 
   ;; --- 4. Viewport-Clipped Chrome & Modal Isolation (`#76 sec-chrome-non-occlude-v17-ok`) ---
 
@@ -730,16 +724,14 @@
         (t (let* ((r (resolve-var-c (vs-r (vargraph-vals g) w) acc 0 256 rem)) (rb (cdr r)))
              (if (fx> rb 0) (cons (ms-p acc kw (car r)) (fxshr rb 9)) (cons (ms-d acc kw) rem)))))))
 
-  ;; Out-of-line borrowed `&i32-vec` reader for Tarjan SCC state (avoids repeated Wasm32 bounds checks).
-  (def- i32r ((v &i32-vec) (i i64)) -> i64 (lim/lim-i32-r v i))
   ;; Iterative O(k + E_local) Tarjan SCC + reverse-topo resolution (`st[3k..4k)` = SCC stack `sp`, `st[4k..5k)` = DFS u-stack `dp`, `pop-u >= 0`: SCC pop mode with `pop-u >= k` marking multi-node cycle).
   (def- tarjan-loop ((g VarGraph) (st !i32-vec) (root i64) (timer i64) (n-stk (list (list i64)))
                      (dp i64) (sp i64) (pop-u i64) (acc (map str str)) (rem i64)) -> (map str str)
-    (let ((k (vargraph-k g)))
+    (let* ((k (vargraph-k g)) (k2 (fxshl k 1)) (k3 (fx+ k k2)) (k4 (fxshl k 2)))
       (cond
         ((fx>= pop-u 0)
-         (let* ((sp1 (fx- sp 1)) (w (lim/lim-i32-r st (fx+ (fx* 3 k) sp1)))
-                ((s1 !i32-vec) (lim/lim-i32-s! st (fx+ (fxshl k 1) w) 0))
+         (let* ((sp1 (fx- sp 1)) (w (lim/lim-i32-r st (fx+ k3 sp1)))
+                ((s1 !i32-vec) (lim/lim-i32-s! st (fx+ k2 w) 0))
                 (multi? (fx>= pop-u k)) (tu (if multi? (fx- pop-u k) pop-u)) (done? (fx= w tu))
                 (ar (tj-pop-node g w (or multi? (not done?)) acc rem)))
            (tarjan-loop g s1 root timer n-stk dp sp1 (cond (done? -1) (multi? pop-u) (t (fx+ tu k))) (car ar) (cdr ar))))
@@ -750,15 +742,15 @@
            (t (tarjan-loop g (tj-visit st k root timer sp 0) root (fx+ timer 1)
                 (list (vl-r (vargraph-adj g) root)) 1 (fx+ sp 1) -1 acc rem))))
         (t
-         (let ((u (lim/lim-i32-r st (fx+ (fxshl k 2) (fx- dp 1)))) (nbrs (car n-stk)) (nr (cdr n-stk)))
+         (let ((u (lim/lim-i32-r st (fx+ k4 (fx- dp 1)))) (nbrs (car n-stk)) (nr (cdr n-stk)))
            (if (not (null nbrs))
              (let* ((v (car nbrs)) (n1 (cons (cdr nbrs) nr)) (dv (lim/lim-i32-r st v)) (new? (fx= dv 0)))
                (tarjan-loop g
-                 (cond (new? (tj-visit st k v timer sp dp)) ((fx= (lim/lim-i32-r st (fx+ (fxshl k 1) v)) 1) (iv-min! st (fx+ k u) dv)) (t st))
+                 (cond (new? (tj-visit st k v timer sp dp)) ((fx= (lim/lim-i32-r st (fx+ k2 v)) 1) (iv-min! st (fx+ k u) dv)) (t st))
                  root (if new? (fx+ timer 1) timer) (if new? (cons (vl-r (vargraph-adj g) v) n1) n1)
                  (if new? (fx+ dp 1) dp) (if new? (fx+ sp 1) sp) -1 acc rem))
              (let* ((dp1 (fx- dp 1)) (lu (lim/lim-i32-r st (fx+ k u))) (is-root? (fx= lu (lim/lim-i32-r st u)))
-                    (pu (if (fx= dp1 0) 0 (lim/lim-i32-r st (fx+ (fxshl k 2) (fx- dp1 1)))))
+                    (pu (if (fx= dp1 0) 0 (lim/lim-i32-r st (fx+ k4 (fx- dp1 1)))))
                     ((s1 !i32-vec) (if (fx= dp1 0) st (iv-min! st (fx+ k pu) lu))))
                (tarjan-loop g s1 (if (and (fx= dp1 0) (not is-root?)) (fx+ root 1) root) timer nr dp1 sp (if is-root? u -1) acc rem))))))))
 
