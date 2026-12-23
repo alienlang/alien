@@ -998,7 +998,7 @@
          (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car sr)) (list (list "tag0" t)) (cdr sr))))
       (kf
        (let* ((wr (xa-air-h2l-ef1 "i64" "l.val.bits" x-op st))
-              (ur (xa-air-h2l-ef2 "i64" "l.sar" (list 'var (car wr)) (xa-air-iop 3) (cdr wr)))
+              (ur (xa-air-h2l-emit-fresh-attrs "i64" "l.sar" (list (list 'var (car wr)) (xa-air-iop 3)) (list (list "tag0" t)) (cdr wr)))
               (br (xa-air-h2l-ef1 "i64" lop (list 'var (car ur)) (cdr ur)))
               (sr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car br)) (xa-air-iop 3) (cdr br))))
          (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car sr)) (list (list "tag0" t)) (cdr sr))))

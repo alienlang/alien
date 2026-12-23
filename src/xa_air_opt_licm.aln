@@ -449,9 +449,11 @@
             (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
-      (let ((nargs (xa-air-opt-licm-map-args args cx sel nil)))
+      (let* ((nargs (xa-air-opt-licm-map-args args cx sel nil))
+             (ia (xa-air-inst-attrs ins))
+             (t0-sar (and (equal op "l.sar") (xa-air-opt-licm-tag-p ia "tag0"))))
         (cond
-          ((eq nargs 'no) nil)
+          ((or (eq nargs 'no) (and t0-sar (pairp (cdr ia)))) nil)
           ((and dld-p (not (xa-air-licm-disj-load-ok-p ins op nargs dty cx))) nil)
           ((and vl-p (not (xa-air-opt-licm-vec-len-args-p nargs (vec-ref cx 3)))
                 (not (has (vec-ref cx 2) (nth 1 (nth 1 args)))))
@@ -460,7 +462,7 @@
                 (not (xa-air-opt-licm-all-stable-p args nargs cx)))
            nil)
           (t (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs (xa-air-inst-facts ins)
-               (xa-air-inst-src ins) (xa-air-inst-attrs ins))))))))
+               (xa-air-inst-src ins) (if t0-sar nil ia))))))))
 ;; True when an instruction cannot fault or have effects, so a later header load may still be hoisted past it.
 (def- xa-air-opt-licm-prefix-safe-p (ins)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (info (xa-air-op-info op)))
@@ -776,14 +778,12 @@
                  (bv (xa-air-list-to-vec blks2)) (merged (vec-ref gs 4))
                  (out (xa-air-opt-rebuild-fn fn (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))
             (xa-on-ret out ev on-p)))))))))
-
 ;; Zero-alloc scan for `h.case` across blocks `b..nb-1`.
 (def xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
   (cond
     ((fx>= b nb) nil)
     ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-insts-has-hcase-p is 0 (vec-len is))) t)
     (t (xa-air-opt-licm-blks-hcase-p blocks (fx+ b 1) nb))))
-
 ;; Public AIR-L LICM entry point with optional opt-notes (`on-p`).
 (def xa-air-opt-licm-fn-on (fn on-p)
   (let* ((blocks (xa-air-fn-blocks fn))
