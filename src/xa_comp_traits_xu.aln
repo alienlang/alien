@@ -2103,6 +2103,23 @@
     (if (null (car vr)) (error (cat "air-verify: " (car (cadr vr))))
       (progn (write-file out-path (xa-air-print-mod m1)) t))))
 
+;; Apply `xa-air-uiv2-rounds-ex` + `xa-air-opt-sf-clean` across `fns` for standalone AIR-L pass verification.
+(def- xa-air-uiv2-sf-opt-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((ur (xa-air-uiv2-rounds-ex (car fns) 10 -1 (map) (map)))
+           (fc (xa-air-opt-sf-clean (car ur) (cdr ur))))
+      (xa-air-uiv2-sf-opt-fns (cdr fns) (cons fc acc)))))
+
+;; Standalone `--call` driver running `uiv2-rounds-ex` + `sf-clean` + `xa-air-verify-mod` on an `.airl` file.
+(def xa-air-uiv2-opt-airl-file (in-path out-path) (!fs !try)
+  (let* ((pr (xa-air-parse-str (read-file in-path)))
+         (m0 (if (car pr) (cdr pr) (error (cat "air-parse: " (cdr pr)))))
+         (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+               (xa-air-uiv2-sf-opt-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+         (vr (xa-air-verify-mod m1)))
+    (if (null (car vr)) (error (cat "air-verify: " (car (cadr vr))))
+      (progn (write-file out-path (xa-air-print-mod m1)) t))))
+
 ;; Intersect two half-bounded intervals `(lo0 . hi0)` and `(lo1 . hi1)`, keeping `v0` if disjoint.
 (def xa-air-ipa-lr-inter-rng2 (v0 v1)
   (let* ((lo (cond ((null (car v0)) (car v1)) ((null (car v1)) (car v0)) ((> (car v0) (car v1)) (car v0)) (t (car v1))))
@@ -2124,11 +2141,9 @@
          (v2 (if (null mk) nil
                (let ((rx (get rm (car mk))) (m (cdr mk)))
                  (cond ((eq rx 'bot) 'bot)
-                       ((pairp rx)
-                        (let ((lo0 (if (null (car rx)) nil (* m (car rx))))
-                              (hi0 (if (null (cdr rx)) nil (* m (cdr rx)))))
-                          (if (and (or (null lo0) (>= lo0 -4611686018427387904))
-                                   (or (null hi0) (<= hi0 4611686018427387903))
+                       ((and (pairp rx) (not (null (car rx))) (not (null (cdr rx))))
+                        (let ((lo0 (* m (car rx))) (hi0 (* m (cdr rx))))
+                          (if (and (>= lo0 -4611686018427387903) (<= hi0 4611686018427387903)
                                    (xa-air-ipa-lr-rng-ok-p lo0 hi0))
                             (cons lo0 hi0) nil)))
                        (t nil)))))
@@ -2136,10 +2151,10 @@
          (v3 (if (null pv) nil
                (let ((ra (get rm (car pv))) (rb (get rm (cdr pv))))
                  (cond ((or (eq ra 'bot) (eq rb 'bot)) 'bot)
-                       ((and (pairp ra) (pairp rb) (not (null (car ra))) (not (null (car rb))))
-                        (let ((lo0 (+ (car ra) (car rb)))
-                              (hi0 (if (and (not (null (cdr ra))) (not (null (cdr rb)))) (+ (cdr ra) (cdr rb)) nil)))
-                          (if (and (>= lo0 -4611686018427387904) (or (null hi0) (<= hi0 4611686018427387903))
+                       ((and (pairp ra) (pairp rb) (not (null (car ra))) (not (null (cdr ra)))
+                             (not (null (car rb))) (not (null (cdr rb))))
+                        (let ((lo0 (+ (car ra) (car rb))) (hi0 (+ (cdr ra) (cdr rb))))
+                          (if (and (>= lo0 -4611686018427387904) (<= hi0 4611686018427387903)
                                    (xa-air-ipa-lr-rng-ok-p lo0 hi0))
                             (cons lo0 hi0) nil)))
                        (t nil)))))
@@ -2165,11 +2180,9 @@
            (v2 (if (null mk) nil
                  (let ((rx (xa-air-ipa-lr-ak-d1 (car mk) rm addk-m)) (m (cdr mk)))
                    (cond ((eq rx 'bot) 'bot)
-                         ((pairp rx)
-                          (let ((lo0 (if (null (car rx)) nil (* m (car rx))))
-                                (hi0 (if (null (cdr rx)) nil (* m (cdr rx)))))
-                            (if (and (or (null lo0) (>= lo0 -4611686018427387904))
-                                     (or (null hi0) (<= hi0 4611686018427387903))
+                         ((and (pairp rx) (not (null (car rx))) (not (null (cdr rx))))
+                          (let ((lo0 (* m (car rx))) (hi0 (* m (cdr rx))))
+                            (if (and (>= lo0 -4611686018427387903) (<= hi0 4611686018427387903)
                                      (xa-air-ipa-lr-rng-ok-p lo0 hi0))
                               (cons lo0 hi0) nil)))
                          (t nil)))))
@@ -2183,15 +2196,13 @@
                                (get rm (cat "+2*2|" (cat (car pv) (cat "|" (car mb))))) nil))
                         (cap (if (numberp c20) c20 c22)))
                    (cond ((or (eq ra 'bot) (eq rb 'bot)) 'bot)
-                         ((and (pairp ra) (pairp rb) (not (null (car ra))) (not (null (car rb))))
-                          (let* ((lo0 (+ (car ra) (car rb)))
-                                 (hi-s (if (and (not (null (cdr ra))) (not (null (cdr rb)))) (+ (cdr ra) (cdr rb)) nil))
-                                 (hi0 (cond ((and (numberp cap) (not (null hi-s))) (if (< cap hi-s) cap hi-s))
-                                            ((numberp cap) cap)
-                                            (t hi-s))))
-                            (if (and (>= lo0 -4611686018427387904) (or (null hi0) (<= hi0 4611686018427387903))
-                                     (xa-air-ipa-lr-rng-ok-p lo0 hi0))
-                              (cons lo0 hi0) nil)))
+                         ((and (pairp ra) (pairp rb) (not (null (car ra))) (not (null (cdr ra)))
+                               (not (null (car rb))) (not (null (cdr rb))))
+                          (let ((lo0 (+ (car ra) (car rb))) (hi-s (+ (cdr ra) (cdr rb))))
+                            (if (and (>= lo0 -4611686018427387904) (<= hi-s 4611686018427387903))
+                              (let ((hi0 (if (and (numberp cap) (< cap hi-s)) cap hi-s)))
+                                (if (xa-air-ipa-lr-rng-ok-p lo0 hi0) (cons lo0 hi0) nil))
+                              nil)))
                          (t nil)))))
            (acc0 (cond ((or (eq v0 'bot) (eq v1 'bot) (eq v2 'bot) (eq v3 'bot)) 'bot) ((pairp v0) v0) (t nil)))
            (acc1 (if (or (eq acc0 'bot) (not (pairp v1))) (if (null acc0) v1 acc0) (xa-air-ipa-lr-inter-rng2 acc0 v1)))
@@ -2226,14 +2237,19 @@
                           (let* ((vc (car pb)) (vd (cdr pb))
                                  (rc (xa-air-ipa-lr-ak-d1 vc rm2 addk-m))
                                  (rd (xa-air-ipa-lr-ak-d1 vd rm2 addk-m)))
-                            (if (not (and (pairp rc) (pairp rd) (not (null (car rc))) (>= (car rc) 0) (not (null (car rd))) (>= (car rd) 0)))
+                            (if (not (and (pairp rc) (pairp rd)
+                                          (not (null (car rc))) (>= (car rc) 0) (not (null (cdr rc)))
+                                          (not (null (car rd))) (>= (car rd) 0) (not (null (cdr rd)))
+                                          (<= (+ (cdr rc) (cdr rd)) 4611686018427387903)))
                               rm2
                               (let* ((cap (- nhi (car rd)))
                                      (r0 (put rm2 (cat "+2|" (cat va (cat "|" vc))) cap))
                                      (mc (get addk-m (cat "*m|" vc))))
                                 (if (not (and (pairp mc) (fx= (cdr mc) 3))) r0
                                   (let ((rx (xa-air-ipa-lr-ak-d1 (car mc) r0 addk-m)))
-                                    (if (not (and (pairp rx) (not (null (car rx))) (>= (car rx) 0))) r0
+                                    (if (not (and (pairp rx) (not (null (car rx))) (not (null (cdr rx)))
+                                                  (>= (car rx) 0) (<= (cdr rx) 1537228672809129301)))
+                                      r0
                                       (let ((r1 (put r0 (cat "+2|" (cat va (cat "|" (car mc)))) (- cap (* 2 (car rx))))))
                                         (put r1 (cat "+2*2|" (cat va (cat "|" (car mc)))) (- cap (car rx))))))))))))
                    (w1 (if (fx> d 1) (cons (list va na-hi (fx- d 1)) (cons (list vb nb-hi (fx- d 1)) rest)) rest)))
@@ -2501,35 +2517,36 @@
       (if (fx= (map-len (car sc)) 0) opt
         (xa-air-licm-exempt-hdr-walk us0 opt (car sc) (cdr sc) (xa-air-opt-licm-need-set us0 (map)) amap blocks valtbl has-call)))))
 
-;; True when `v` is provably in `[0, (2^56 - 1) << 3]` (`576460752303423480`), safe as RHS of wrap-free signed `l.sub`.
-(def- xa-air-uiv2-nn-le56-p (v blocks valtbl (d i64)) -> bool
+;; True when `v` is provably in `[0, cap]` (`0 <= cap <= (2^56 - 1) << 3`), safe as RHS of wrap-free signed `l.sub`.
+(def- xa-air-uiv2-nn-le56-p (v (cap i64) blocks valtbl (d i64)) -> bool
   (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil))
          (as (if (null ins) nil (xa-air-inst-args ins)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins)))))
     (cond
-      ((null ins) nil)
+      ((or (null ins) (fx< cap 0)) nil)
       ((and (equal op "l.val.bits") (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
-       (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) valtbl))))
-         (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 72057594037927935))))
+       (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) valtbl))
+              (rg (if (xa-air-v-has-fact-p fs "fix") (xa-air-opt-kb-param-rng fs) nil)))
+         (and (pairp rg) (>= (car rg) 0) (<= (car rg) (cdr rg)) (<= (cdr rg) (fxshr cap 3)))))
       ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
-       (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 576460752303423480))))
+       (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m cap))))
       ((and (fx> d 0) (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
        (let ((k (xa-air-v-op-arg1 (cadr as))))
          (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 3)
-              (xa-air-uiv2-nn-le56-p (xa-air-v-op-arg1 (car as)) blocks valtbl (fx- d 1)))))
+              (xa-air-uiv2-nn-le56-p (xa-air-v-op-arg1 (car as)) (fxshr cap k) blocks valtbl (fx- d 1)))))
       (t nil))))
 
-;; Tail-recursive worklist proving `v <=_s cap_tag` and `v >=_s -2^60` across `<= 4` wrap-free `l.sub` steps.
-(def- xa-air-uiv2-signed-ub-go (v (cap-u i64) (sh-min i64) blocks valtbl fn (d i64)) -> bool
+;; Tail-recursive worklist proving `v <=_s (cap-u << 3)` and wrap-free lower bound across `<= 4` `l.sub`/`l.shl` steps.
+(def- xa-air-uiv2-signed-ub-go (v (cap-u i64) (sh-min i64) blocks valtbl (d i64)) -> bool
   (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil))
          (as (if (null ins) nil (xa-air-inst-args ins)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins)))))
     (cond
-      ((null ins) nil)
+      ((or (null ins) (fx< cap-u 0) (fx> cap-u 72057594037927935)) nil)
       ((and (equal op "l.val.bits") (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
-       (let* ((vn (xa-air-v-op-arg1 (car as))) (rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts vn valtbl))))
-         (or (and (pairp rg) (>= (car rg) (- 0 cap-u)) (<= (cdr rg) cap-u))
-             (and (> cap-u 805306368) (pairp rg) (>= (car rg) 0) (xa-air-uiv2-f57-vb-p v blocks valtbl fn)))))
+       (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) valtbl))
+              (rg (if (xa-air-v-has-fact-p fs "fix") (xa-air-opt-kb-param-rng fs) nil)))
+         (and (pairp rg) (>= (car rg) (- 0 cap-u)) (<= (cdr rg) cap-u))))
       ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
        (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-l-fixnum-fits k) (fx>= (fxand k 63) sh-min))))
       ((and (fx> d 0) (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (equal (cadr as) '(imm-i 3)))
@@ -2539,23 +2556,20 @@
          (or (and (equal ou "l.sar") (fx= (xa-list-len au) 2) (eq (xa-air-v-op-tag (cadr au)) 'imm-i)
                   (let ((k (xa-air-v-op-arg1 (cadr au)))) (and (xa-air-l-fixnum-fits k) (fx>= (fxand k 63) sh-min))))
              (and (fx>= cap-u 8) (fx<= sh-min 60)
-                  (xa-air-uiv2-signed-ub-go u (fxshr cap-u 3) (fx+ sh-min 3) blocks valtbl fn (fx- d 1))))))
+                  (xa-air-uiv2-signed-ub-go u (fxshr cap-u 3) (fx+ sh-min 3) blocks valtbl (fx- d 1))))))
       ((and (fx> d 0) (equal op "l.sub") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var))
-       (let ((bop (cadr as)))
+       (let ((bop (cadr as)) (sub-cap (fxshl cap-u 3)))
          (and (or (and (eq (xa-air-v-op-tag bop) 'imm-i)
-                       (let ((c (xa-air-v-op-arg1 bop))) (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741824))))
+                       (let ((c (xa-air-v-op-arg1 bop)))
+                         (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 1073741824) (fx<= c sub-cap))))
                   (and (eq (xa-air-v-op-tag bop) 'var)
-                       (xa-air-uiv2-nn-le56-p (xa-air-v-op-arg1 bop) blocks valtbl 2)))
-              (xa-air-uiv2-signed-ub-go (xa-air-v-op-arg1 (car as)) cap-u sh-min blocks valtbl fn (fx- d 1)))))
+                       (xa-air-uiv2-nn-le56-p (xa-air-v-op-arg1 bop) sub-cap blocks valtbl 2)))
+              (xa-air-uiv2-signed-ub-go (xa-air-v-op-arg1 (car as)) cap-u sh-min blocks valtbl (fx- d 1)))))
       (t nil))))
 
 ;; True when `v` is provably `<= (2^56 - 1) << 3` (safe for `vb <= v` + bounded `<= 6`-step `snn` increments staying `< 2^57`).
-(def xa-air-uiv2-signed-f56-ub-p (v blocks valtbl fn) -> bool
-  (xa-air-uiv2-signed-ub-go v 72057594037927935 8 blocks valtbl fn 4))
-
-;; True when `v` is provably `<= 3*2^28 << 3` (safe for `vb <= v` + bounded `<= 6`-step `snn` increments staying `< 2^30`, `'nn30`).
-(def xa-air-uiv2-signed-f28-ub-p (v blocks valtbl fn) -> bool
-  (xa-air-uiv2-signed-ub-go v 805306368 35 blocks valtbl fn 4))
+(def xa-air-uiv2-signed-f56-ub-p (v blocks valtbl _fn) -> bool
+  (xa-air-uiv2-signed-ub-go v 72057594037927935 8 blocks valtbl 4))
 ;; ============================================================================
 ;; Pass 1: Zero-Call Inline `u64->val` / `i64->val` Guarded by `fixnump` (-O2)
 ;; ============================================================================

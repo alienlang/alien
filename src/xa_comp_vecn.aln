@@ -2365,19 +2365,19 @@
                                    (eop (if pol cop (xa-air-opt-l-dp-neg-cmp cop)))
                                    (cas (xa-air-inst-args ci)) (a (car cas)) (bv (cadr cas))
                                    (mv (xa-air-dsb-ge0-var cop pol cas)))
-                              (or (if (or (eq chk-ub t) (eq chk-ub 'f56) (eq chk-ub 'f28))
+                              (or (if (or (eq chk-ub t) (eq chk-ub 'f56))
                                     (and (or (equal eop "l.le") (equal eop "l.lt")) (eq (xa-air-v-op-tag a) 'var)
                                          (xa-air-uiv2-same-shl3-p (xa-air-v-op-arg1 a) raw blocks valtbl) (eq (xa-air-v-op-tag bv) 'var)
-                                         (cond ((eq chk-ub 'f28) (xa-air-uiv2-signed-f28-ub-p (xa-air-v-op-arg1 bv) blocks valtbl fn))
-                                               ((eq chk-ub 'f56) (xa-air-uiv2-signed-f56-ub-p (xa-air-v-op-arg1 bv) blocks valtbl fn))
-                                               (t (or (xa-air-uiv2-f57-vb-p (xa-air-v-op-arg1 bv) blocks valtbl fn)
-                                                      (xa-air-uiv2-signed-f57-ub-p (xa-air-v-op-arg1 bv) blocks valtbl)
-                                                      (xa-air-uiv2-signed-f56-ub-p (xa-air-v-op-arg1 bv) blocks valtbl fn)))))
+                                         (if (eq chk-ub 'f56)
+                                           (xa-air-uiv2-signed-f56-ub-p (xa-air-v-op-arg1 bv) blocks valtbl fn)
+                                           (or (xa-air-uiv2-f57-vb-p (xa-air-v-op-arg1 bv) blocks valtbl fn)
+                                               (xa-air-uiv2-signed-f57-ub-p (xa-air-v-op-arg1 bv) blocks valtbl)
+                                               (xa-air-uiv2-signed-f56-ub-p (xa-air-v-op-arg1 bv) blocks valtbl fn))))
                                     (and (or (equal eop "l.ge") (equal eop "l.gt")) (eq (xa-air-v-op-tag a) 'var)
                                          (xa-air-uiv2-same-shl3-p (xa-air-v-op-arg1 a) raw blocks valtbl)
                                          (or (equal bv '(imm-i 0))
                                              (and (eq (xa-air-v-op-tag bv) 'var) (xa-air-uiv2-nonneg-p (xa-air-v-op-arg1 bv) blocks valtbl)))))
-                                  (and (not (or (eq chk-ub 'f56) (eq chk-ub 'f28))) (stringp mv)
+                                  (and (not (eq chk-ub 'f56)) (stringp mv)
                                        (xa-air-uiv2-or-guard-wl (list (cons mv 8)) raw blocks valtbl fn chk-ub 64)))))))))
       (cond
         (hit t)
@@ -2430,7 +2430,7 @@
 ;; Verify every incoming edge of loop-header param `pn`: entry edges in `[0, 2^57-1]`, backedges bounded decreasing or increasing.
 (def- xa-air-uiv2-f60-eds-p (eds pn (hbid i64) body-set (blocks vec) idom pc valtbl fn has-ent has-be all-nn)
   (if (null eds)
-    (if (and has-ent has-be) (cond ((eq all-nn 'nn30) 'nn30) (all-nn 'nn57) (t 'f57)) nil)
+    (if (and has-ent has-be) (if all-nn 'nn57 'f57) nil)
     (let* ((e (car eds)) (bid (car e)) (op (cdr e))
            (v (if (eq (xa-air-v-op-tag op) 'var) (xa-air-v-op-arg1 op) nil)))
       (cond
@@ -2438,14 +2438,9 @@
         ((not (has body-set bid))
          (if (xa-air-uiv2-var-f57-p v valtbl)
            (let* ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts v valtbl)))
-                  (ek (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 805306368)) 'f28)
-                            ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 72057594037927935)) 'f56)
-                            (t t)))
-                  (ne (cond ((null has-ent) ek) ((eq has-ent ek) ek)
-                            ((and (or (eq has-ent 'f28) (eq has-ent 'f56)) (or (eq ek 'f28) (eq ek 'f56))) 'f56)
-                            (t t))))
-             (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn ne has-be
-               (if (and (eq all-nn 'nn30) (not (eq ne 'f28))) t all-nn))) nil))
+                  (ek (if (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 72057594037927935)) 'f56 t))
+                  (ne (if (or (null has-ent) (eq has-ent ek)) ek t)))
+             (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn ne has-be all-nn)) nil))
         ((equal v pn)
          (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn has-ent has-be all-nn))
         (t
@@ -2458,12 +2453,9 @@
                 (ri (if (pairp rs) (nth 1 rs) nil)) (ra (if (null ri) nil (xa-air-inst-args ri)))
                 (sub-vb (and (not (null ri)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ri)) "l.sub")
                              (fx= (xa-list-len ra) 2) (eq (xa-air-v-op-tag (car ra)) 'var)
-                             (xa-air-uiv2-vb-or-align-p (xa-air-v-op-arg1 (car ra)) pn blocks valtbl (or (eq has-ent 'f28) (eq has-ent 'f56)))))
+                             (xa-air-uiv2-vb-or-align-p (xa-air-v-op-arg1 (car ra)) pn blocks valtbl (eq has-ent 'f56))))
                 (ivb (if (null raw) nil (xa-air-uiv2-inc-vb-of raw pn blocks valtbl 5)))
-                (inc-28 (and (stringp ivb) (eq has-ent 'f28)
-                             (xa-air-uiv2-dom-guard-p ivb bid hbid blocks idom pc valtbl fn 'f28 64)))
-                (nn-ok (or inc-28
-                           (xa-air-uiv2-hc-f57-p ins as)
+                (nn-ok (or (xa-air-uiv2-hc-f57-p ins as)
                            (and (not (null raw))
                             (or (and sub-vb
                                      (or (and (eq (xa-air-v-op-tag (cadr ra)) 'var)
@@ -2492,8 +2484,7 @@
                                                          (and (eq (xa-air-v-op-tag (cadr oa)) 'var) (xa-air-uiv2-dom-guard-p (xa-air-v-op-arg1 (cadr oa)) bid hbid blocks idom pc valtbl fn nil 64))))))))
                                 (and (not (null raw)) (xa-air-uiv2-align-bounded-p raw blocks valtbl 8))))))
            (if (or nn-ok m1-ok)
-             (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn has-ent t
-               (cond ((not (and all-nn nn-ok)) nil) ((and (eq all-nn 'nn30) inc-28) 'nn30) (t t)))
+             (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn has-ent t (and all-nn nn-ok))
              nil)))))))
 
 ;; Fast pre-check: true when every non-body entry edge in `eds` is a `'var` with `(range 0 <= 2^57 - 1)` (skips >99% of loops in O(1)).
@@ -2507,12 +2498,12 @@
          (xa-air-uiv2-f60-ent-ok-p (cdr eds) body-set valtbl t))
         (t nil)))))
 
-;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `[-1, 2^57-1]` (`'f57`), `[0, 2^57-1]` (`'nn57`), or `[0, 2^30-1]` (`'nn30`).
+;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `[-1, 2^57-1]` (`'f57`) or `[0, 2^57-1]` (`'nn57`).
 ;; Returns `(cons tag-or-nil pc1)` reusing/lazily computing predecessor counts `pc` at most once per loop header.
 (def xa-air-uiv2-infer-f60-pc (eds pn (hbid i64) body-set (blocks vec) idom pc valtbl fn)
   (if (not (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)) (cons nil pc)
     (let ((pc1 (if (null pc) (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map)) pc)))
-      (cons (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc1 valtbl fn nil nil 'nn30) pc1))))
+      (cons (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc1 valtbl fn nil nil t) pc1))))
 
 ;; Offset self-copy sub-span witness: true when `dst = (d_t + C) >> 3` (`0 <= C <= 4096`, `C % 8 == 0`), `d_u = d_t >> 3`
 ;; is proven non-negative in `span-m`, `src = ((d_t + C) - dist_t) >> 3` or `((d_t - dist_t) + C) >> 3`, and `1 <= dist_u <= d_u`.
