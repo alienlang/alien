@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.
 
 (module browser.web_v17
-  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-var-candidate? v17-has-var? v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-vi v17-nz-dig?)
+  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-delims-ok? v17-var-candidate? v17-has-var? v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-vi v17-nz-dig?)
 
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
@@ -28,9 +28,9 @@
 
   (struct CssMathVal (ok bool) (q16 i64) (dim i64) (ops i64))
 
-  ;; Pack parsed CSS number into unboxed 58-bit fixnum (`-1` = invalid; `pos:0..11 | ovf:12 | neg:13 | frac4:14..27 | int-v:28..57`).
+  ;; Pack parsed CSS number into unboxed i64 (`-1` = invalid; `pos:0..11 | ovf:12 | neg:13 | frac5:14..30 | int-v:31..60`).
   (def- pk-pn ((iv i64) (fv i64) (neg bool) (ovf bool) (pos i64)) -> i64
-    (fxor pos (fxor (if ovf 4096 0) (fxor (if neg 8192 0) (fxor (fxshl fv 14) (fxshl iv 28))))))
+    (fxor pos (fxor (if ovf 4096 0) (fxor (if neg 8192 0) (fxor (fxshl fv 14) (fxshl iv 31))))))
   ;; Pack parsed CSS math expression into unboxed 54-bit fixnum (`-1` = invalid; `pos:0..9 | ops:10..15 | dim:16 | (q16+2^35):17..53`).
   (def- pk-pe ((q16 i64) (dim i64) (ops i64) (pos i64)) -> i64
     (fxor pos (fxor (fxshl ops 10) (fxor (fxshl dim 16) (fxshl (fx+ q16 34359738368) 17)))))
@@ -39,7 +39,7 @@
   (def- pe-dim ((e i64)) -> i64 (fxand (fxshr e 16) 1))
   (def- pe-q16 ((e i64)) -> i64 (fx- (fxshr e 17) 34359738368))
 
-  ;; Unified decimal literal scanner (`sc < 0`: integer part; `sc >= 0`: fractional part; zero heap allocation).
+  ;; Unified decimal literal scanner (`sc < 0`: integer part; `sc >= 0`: 5-digit fractional part).
   (def- scan-num-go ((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (cnt i64) (neg bool)) -> i64
     (cond
       ((and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
@@ -49,7 +49,7 @@
              (scan-num-go s (fx+ i 1) n (if novf 1000000000 (fx+ (fx* iv 10) d)) 0 -1 novf (fx+ cnt 1) neg))
            (scan-num-go s (fx+ i 1) n iv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv) (if (fx> sc 0) (lim/lim-fxd sc 10) 0) ovf (fx+ cnt 1) neg))))
       ((and (fx< sc 0) (fx< i n) (fx= (lim/lim-b-at s i) 46))
-       (scan-num-go s (fx+ i 1) n iv 0 1000 ovf 0 neg))
+       (scan-num-go s (fx+ i 1) n iv 0 10000 ovf 0 neg))
       ((fx= cnt 0) -1)
       (t (pk-pn iv fv neg ovf i))))
 
@@ -73,17 +73,17 @@
         ((fx= num 0) (pk-pe 0 dim 0 u1))
         ((fx> (fxand pn 4096) 0) sf)
         (t
-         (let* ((iv (fxshr pn 28)) (fv (fxand (fxshr pn 14) 16383))
+         (let* ((iv (fxshr pn 31)) (fv (fxand (fxshr pn 14) 131071))
                 (bound (dim-bnd dim))
                 (lim-iv-num (fx+ (fx* (lim/lim-fxd bound 65536) den) den)))
            (if (and (fx> iv 0) (fx> num (lim/lim-fxd lim-iv-num iv))) sf
              (let* ((prod-i (fx* iv num)) (qi (lim/lim-fxd prod-i den)) (ri (lim/lim-fxmod prod-i den))
-                    (rem-q16 (lim/lim-fxd (fx* (fx+ (fx* ri 10000) (fx* fv num)) 65536) (fx* den 10000)))
+                    (rem-q16 (lim/lim-fxd (fx+ (fx* (fx+ (fx* ri 100000) (fx* fv num)) 65536) (fx* den 50000)) (fx* den 100000)))
                     (mag (fx+ (fx* qi 65536) rem-q16)))
                (if (or (fx< mag 0) (fx> mag bound)) sf
                  (pk-pe (if (fx> (fxand pn 8192) 0) (fx- 0 mag) mag) dim 0 u1)))))))))
 
-  ;; Build 5-slot clamped viewport/font context `i64-vec` `[vw vh ref em rem]` for CSS math evaluation.
+  ;; Build 5-slot clamped viewport/font context `i64-vec` `[vw vh ref em rem]`.
   (def- mk-mctx ((vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> i64-vec
     (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s! (i64-vec-make 5 (_cu/clampi vw 0 65536)) 1 (_cu/clampi vh 0 65536)) 2 (if (fx< ref-px 0) -1 (_cu/imin ref-px 65536))) 3 (_cu/clampi em-px 1 65536)) 4 (_cu/clampi rem-px 1 65536)))
 
@@ -92,9 +92,10 @@
     (let ((pn (parse-css-num s i0 n)))
       (if (fx< pn 0) -1
         (let* ((u0 (fxand pn 4095)) (u1 (unit-end s u0 n))
-               (u (bytes-ascii-downcase (sub s u0 u1)))
-               (uc (if (fx= (len u) 0) 1
-                     (lim/tbl-u8 ";px=01;%=02;vw=03;dvw=03;svw=03;lvw=03;vi=03;vh=04;dvh=04;svh=04;lvh=04;vb=04;em=05;ic=05;rem=06;pt=07;in=08;pc=09;cm=10;mm=11;q=12;ex=13;ch=14;vmin=15;dvmin=15;svmin=15;lvmin=15;vmax=16;dvmax=16;svmax=16;lvmax=16;cap=17;" u))))
+               (u2 (bytes-ascii-downcase (sub s u0 u1))) (un (len u2))
+               (u (if (and (fx>= un 3) (fx= (lim/lim-b-at u2 1) 118) (fx>= (bytes-find-byte "dsl" 0 (lim/lim-b-at u2 0)) 0)) (sub u2 1 un) u2))
+               (uc (if (fx= un 0) 1
+                     (lim/tbl-u8 ";px=01;%=02;vw=03;vi=03;vh=04;vb=04;em=05;ic=05;rem=06;pt=07;in=08;pc=09;cm=10;mm=11;q=12;ex=13;ch=14;vmin=15;vmax=16;cap=17;" u))))
           (if (fx<= uc 0) -1
             (let* ((cvw (lim/lim-iv-r ctx 0)) (cvh (lim/lim-iv-r ctx 1)) (cem (lim/lim-iv-r ctx 3))
                    (nd (cond ((fx= uc 1) 257)
@@ -110,7 +111,7 @@
                              ((fx= uc 15) (fxor (fxshl (_cu/imin cvw cvh) 8) 100))
                              ((fx= uc 16) (fxor (fxshl (_cu/imax cvw cvh) 8) 100))
                              (t (fxor (fxshl (fx* cem 7) 8) 10)))))
-              (scale-num-expr pn (fxshr nd 8) (fxand nd 255) (if (fx= (len u) 0) 0 1) plain? min-px max-px u1)))))))
+              (scale-num-expr pn (fxshr nd 8) (fxand nd 255) (if (fx= un 0) 0 1) plain? min-px max-px u1)))))))
 
   ;; Exact truncating-toward-zero integer division matching Lean 4 `Int.tdiv` identically on negative inputs.
   (def- tdiv-pos ((a i64) (d i64)) -> i64
@@ -300,9 +301,9 @@
     (let* ((tr (v17-trim s)) (n (len tr)) (pn (parse-css-num tr 0 n)))
       (if (or (fx< pn 0) (fx> (fxand pn 12288) 0) (not (fx= (fxand pn 4095) n)))
         -1
-        (let ((iv (fxshr pn 28)))
+        (let ((iv (fxshr pn 31)))
           (if (fx>= (bytes-find-byte tr 0 46) 0)
-            (fxor (fxshl (fx+ (fx* iv 100) (lim/lim-fxd (fxand (fxshr pn 14) 16383) 100)) 1) 1)
+            (fxor (fxshl (fx+ (fx* iv 100) (lim/lim-fxd (fxand (fxshr pn 14) 131071) 1000)) 1) 1)
             (fxshl iv 1))))))
 
   (def v17-parse-aspect-ratio ((raw str)) -> (pair i64 i64)
@@ -495,6 +496,28 @@
     (and (fx<= (fx+ i 4) n) (_cu/ci-match? s i "var(" 0 4)
          (or (fx= i 0) (let ((pb (lim/lim-b-at s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
 
+  ;; Single-pass O(n) delimiter validator on `s[i..b)`: `strict?=t` enforces `<declaration-value>`; `strict?=nil` checks balanced `()[]{}` & strings.
+  (def- scan-delims-ok? ((s str) (i i64) (b i64) (strict? bool) (stk (list i64))) -> bool
+    (if (fx>= i b) (null stk)
+      (let ((c (lim/lim-b-at s i)))
+        (cond
+          ((and (fx= c 92) (fx< (fx+ i 1) b))
+           (let ((c1 (lim/lim-b-at s (fx+ i 1))))
+             (scan-delims-ok? s (fx+ i (if (or (fx= c1 10) (fx= c1 12) (fx= c1 13)) 1 2)) b strict? stk)))
+          ((or (fx= c 34) (fx= c 39))
+           (let ((e (v17-css-string-end s (fx+ i 1) b c)))
+             (if (and (fx< e b) (not (fx= (lim/lim-b-at s e) c))) nil (scan-delims-ok? s (if (fx< e b) (fx+ e 1) b) b strict? stk))))
+          ((and (fx= c 60) (fx<= (fx+ i 4) b) (string-eq-at s i "<!--")) (scan-delims-ok? s (fx+ i 4) b strict? stk))
+          ((and strict? (or (fx= c 59) (fx= c 33)) (or (null stk) (fx= (car stk) 141))) nil)
+          ((and strict? (fx= (fxor c 32) 118) (v17-var-at? s i b)) (scan-delims-ok? s (fx+ i 4) b strict? (cons 141 stk)))
+          ((or (fx= c 40) (fx= c 91) (fx= c 123)) (scan-delims-ok? s (fx+ i 1) b strict? (cons (if (fx= c 40) 41 (fx+ c 2)) stk)))
+          ((or (fx= c 41) (fx= c 93) (fx= c 125))
+           (if (and (not (null stk)) (fx= c (if (fx= (car stk) 141) 41 (car stk)))) (scan-delims-ok? s (fx+ i 1) b strict? (cdr stk)) nil))
+          (t (scan-delims-ok? s (fx+ i 1) b strict? stk))))))
+
+  ;; True when `s[a..b)` has balanced `()[]{}` and valid CSS strings (`strict?=t` also enforces `<declaration-value>` rejecting top-level `!`/`;`).
+  (def v17-delims-ok? ((s str) (a i64) (b i64) (strict? bool)) -> bool (scan-delims-ok? s a b strict? nil))
+
   ;; Fast native `(` pre-check proving whether s[i..) can contain any ASCII case-insensitive `var(`.
   (def v17-var-candidate? ((s str) (i i64)) -> bool
     (let ((lp (bytes-find-byte s i 40)))
@@ -584,8 +607,7 @@
     (let* ((cm (if (fx>= a b) -1 (bytes-find-byte-in s a b 44)))
            (vn (trim-sub s a (if (fx< cm 0) b cm))) (ok (v17-valid-var-name? vn)))
       (cond
-        ((not ok) (cons "" 0))
-        ((ms-h vars vn)
+        ((and ok (ms-h vars vn))
          (let* ((sv (ms-g vars vn)) (nb (fx- bud (fx+ 1 (fxshr (len sv) 6)))))
            (if (or (fx<= nb 0) (fx> (len sv) 16384)) (cons "" 0) (cons sv (fxor (fxshl rem 9) nb)))))
         ((fx< cm 0) (cons "" -1))
@@ -611,7 +633,7 @@
                (if (fx> need (_cu/imin rem1 16384)) (cons "" 0)
                  (let* ((ni (fx+ rp 1))
                         ((s2a !strbuf) (strbuf-push-str! (strbuf-push-slice! sb s i vp) sub-s))
-                        (sep? (and (fx> (len sub-s) 0) (fx< ni n) (not (v17-var-at? s ni n))
+                        (sep? (and (fx> (len sub-s) 0) (fx< ni n)
                                    (_cu/ident-byte? (lim/lim-b-at sub-s (fx- (len sub-s) 1))) (_cu/ident-byte? (lim/lim-b-at s ni)))))
                    (resolve-scan-c s ni n (v17-find-var-call s ni n) vars depth (if sep? (strbuf-push-byte! s2a 32) s2a) nb rem1))))))))))
 
@@ -645,8 +667,7 @@
     (let* ((cm (find-comma-in s a b)) (vn (trim-sub s a (if (fx< cm 0) b cm)))
            (ok (v17-valid-var-name? vn)) (hv (and ok (ms-h vars vn))))
       (cond
-        ((not ok) (cons "" 0))
-        ((or (not hv) (ms-h cyc vn))
+        ((or (not ok) (not hv) (ms-h cyc vn))
          (if (fx< cm 0) (cons "" (fx- 0 (if (fx> bud 1) (fx- bud 1) 1)))
            (let* ((fb (trim-sub s (fx+ cm 1) b)) (nb (fx- bud (fx+ 1 (fxshr (len fb) 6)))))
              (if (fx<= nb 0) (cons "" 0) (resolve-var-raw fb vars (fx+ depth 1) nb seen cyc)))))
@@ -728,7 +749,11 @@
         ((or cyc? (has-u? (vl-r (vargraph-adj g) w) w)) (cons (if res? (ms-d acc kw) (ms-p acc kw "1")) rem))
         ((not res?) (cons acc rem))
         (t (let* ((r (resolve-var-c (vs-r (vargraph-vals g) w) acc 0 256 rem)) (rb (cdr r)))
-             (if (fx> rb 0) (cons (ms-p acc kw (car r)) (fxshr rb 9)) (cons (ms-d acc kw) rem)))))))
+             (if (fx<= rb 0) (cons (ms-d acc kw) rem)
+               (let* ((rv (car r)) (wkw (v17-css-wide-kw rv)) (nrem (fxshr rb 9)))
+                 (cond ((fx= wkw 1) (cons (ms-d acc kw) nrem))
+                       ((fx= wkw 2) (cons acc nrem))
+                       (t (cons (ms-p acc kw rv) nrem))))))))))
 
   ;; Out-of-line borrowed `&i32-vec` reader for Tarjan SCC state (avoids repeated Wasm32 bounds checks).
   (def- i32r ((v &i32-vec) (i i64)) -> i64 (lim/lim-i32-r v i))

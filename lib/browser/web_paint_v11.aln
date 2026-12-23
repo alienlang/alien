@@ -598,6 +598,13 @@
 
   ;; Scale CSS coordinate `v` by Q4 DPR `q` (`(v * q) / 16`).
   (def- scq ((v i64) (q i64)) -> i64 (lim/lim-fxd (fx* v q) 16))
+  ;; Scale `CssShadow` offsets/blur/spread by Q4 DPR `q` when `q != 16`.
+  (def- scale-shs ((xs (list w15/CssShadow)) (q i64) (acc (list w15/CssShadow))) -> (list w15/CssShadow)
+    (if (null xs) (reverse acc)
+      (let ((s (car xs)))
+        (scale-shs (cdr xs) q (cons (w15/make-cssshadow (scq (w15/cssshadow-ox s) q) (scq (w15/cssshadow-oy s) q)
+                                      (scq (w15/cssshadow-blur s) q) (scq (w15/cssshadow-spread s) q)
+                                      (cdr s) (w15/cssshadow-inset s)) acc)))))
   ;; Unified packed-metadata box painter for `web_engine_core/paint-box!` (`whq`: w:14|h:14|q:8; `bm`: k:4|slot:3|op:8|ul:1|sh:1|fx-drop:1|bpx:10|rad:10|fpx+1:11|allow-ta:1).
   (def paint-box-pk! ((buf !u8-vec) (whq i64) (scroll i64) (f PaintFonts)
                       (bx i64) (by i64) (bw i64) (bh i64) (bg0 i64) (fg0 i64) (bdr0 i64) (bm i64) (txt str) (clip r/ClipRect)) -> !u8-vec
@@ -605,17 +612,18 @@
            (k (fxand bm 15)) (slot (fxand (fxshr bm 4) 7)) (op (fxand (fxshr bm 7) 255))
            (bpx0 (fxand (fxshr bm 18) 1023)) (rad0 (fxand (fxshr bm 28) 1023)) (fpx (fx- (fxand (fxshr bm 38) 2047) 1))
            (ta-ok? (fx> (fxand bm 562949953421312) 0))
-           (x0 (scq bx q)) (y0 (scq (fx- by scroll) q)) (x1 (ws/imax (fx+ x0 1) (scq (fx+ bx bw) q))) (y1 (ws/imax (fx+ y0 1) (scq (fx- (fx+ by bh) scroll) q)))
+           (x0 (scq bx q)) (y0 (scq (fx- by scroll) q)) (sx1 (scq (fx+ bx bw) q)) (sy1 (scq (fx- (fx+ by bh) scroll) q))
+           (x1 (if (fx= k 10) sx1 (ws/imax (fx+ x0 1) sx1))) (y1 (if (fx= k 10) sy1 (ws/imax (fx+ y0 1) sy1)))
            (s (ws/imax 1 (fxshr q 4))) (raw-px (fxshr (fx+ (fx* fpx q) 8) 4)) (px (ws/clampi raw-px 10 72)))
       (cond
         ((and ta-ok? (fx= k 4) (fx>= (fx- y1 y0) (fx* px 3)))
          (paint-textarea-go! buf w h s f slot px x0 y0 x1 y1 (scq rad0 q) bg0 bdr0 bpx0 fg0 txt (fx= bdr0 627297279) t op clip))
-        ((and (fx> (fxand (fxshl 1 k) 1537) 0) (or (fx<= bw 0) (fx<= bh 0))) buf)
+        ((and (fx> (fxand (fxshl 1 k) 513) 0) (or (fx<= bw 0) (fx<= bh 0))) buf)
         (t
          (let* ((ul0 (fx> (fxand bm 32768) 0)) (sh0 (fx> (fxand bm 65536) 0)) (txt? (and ta-ok? (or (fx= k 1) (fx= k 2))))
                 (cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip)) (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
                 ((b1 !u8-vec)
-                 (if (or (fx>= cx0 cx1) (fx>= cy0 cy1) (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1)) buf
+                 (if (or (fx>= cx0 cx1) (fx>= cy0 cy1) (and (not (fx= k 10)) (or (fx<= x1 cx0) (fx>= x0 cx1) (fx<= y1 cy0) (fx>= y0 cy1)))) buf
                    (let* ((rad (scq rad0 q)) (bw1 (fx- x1 x0)) (bh1 (fx- y1 y0))
                           (bpx (if (fx> bpx0 0) (ws/imax 1 (scq bpx0 q)) 0))
                           (bg (with-op bg0 op)) (bdr (with-op bdr0 op)) (fg (with-op fg0 op))
@@ -643,11 +651,12 @@
                                    (bx0 (if (fx< fpx 0) (fx+ ix0 (fxshr (fx- iw bwf) 1)) ix0)))
                               (fill-rrect-clip! ba w h bx0 iy0 (fx+ bx0 bwf) iy1 (ws/imin tr (fxshr (fx- iy1 iy0) 1)) fg clip)))))
                        ((9)
-                        (let* ((g (w15/v15-parse-gradient txt))
+                        (let* ((g (w15/v15-parse-grad-ext txt bw bh))
                                ((ba !u8-vec) (if (null g) buf (w15/v15-paint-gradient-rrect-bg! buf w h x0 y0 bw1 bh1 rad g bg0 op (not fxd) cx0 cy0 cx1 cy1))))
                           (if (or (null g) (fx> bpx 0)) (surface-clip! ba w h x0 y0 x1 y1 rad (if (null g) bg 0) bdr bpx clip) ba)))
                        ((10)
-                        (let ((svs (if fxd nil (w15/v15-parse-box-shadows txt))))
+                        (let* ((sv0 (if fxd nil (w15/v15-parse-box-shadows txt)))
+                               (svs (if (or (null sv0) (fx= q 16)) sv0 (scale-shs sv0 q nil))))
                           (cond
                             ((null svs) buf)
                             (ul0 (let ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx)))
@@ -987,14 +996,16 @@
     (fxshl (lim/lim-fxd (fx+ (fx+ (fx* (fxand (fxshr c sh) 255) wa) (fx* (fxand (fxshr b sh) 255) wb)) (fxshr den 1)) den) sh))
   ;; Effective RGBA for `st`: exact Porter-Duff src-over compositing of gradient stop-0 over `bg` when ` __v15_grad` is present.
   (def bg-or-grad ((st ws/Sty)) -> i64
-    (let* ((b (ws/sg0 st "bg")) (gs (ws/svar st " __v15_grad")))
-      (if (fx= (len gs) 0) b
-        (let ((g (w15/v15-parse-gradient gs)))
-          (if (null g) b
-            (let* ((c (w15/cssgradstop-rgba (w15/at-gs (w15/cssgradient-stops g) 0))) (a (fxand c 255)) (ba (fxand b 255)))
-              (cond ((or (fx= a 255) (fx= ba 0)) c) ((fx= a 0) b)
-                    (t (let* ((wa (fx* a 255)) (wb (fx* ba (fx- 255 a))) (den (fx+ wa wb)))
-                         (fxor (pd-ch c b 24 wa wb den) (fxor (pd-ch c b 16 wa wb den) (fxor (pd-ch c b 8 wa wb den) (w15/v15-div255-exact den)))))))))))))
+    (let ((d (ws/sty-disp st)))
+      (if (or (fx= d 2) (fx= d 8)) 0
+        (let* ((b (ws/sg0 st "bg")) (gs (ws/svar st " __v15_grad")))
+          (if (fx= (len gs) 0) b
+            (let ((g (w15/v15-parse-gradient gs)))
+              (if (null g) b
+                (let* ((c (w15/cssgradstop-rgba (w15/at-gs (w15/cssgradient-stops g) 0))) (a (fxand c 255)) (ba (fxand b 255)))
+                  (cond ((or (fx= a 255) (fx= ba 0)) c) ((fx= a 0) b)
+                        (t (let* ((wa (fx* a 255)) (wb (fx* ba (fx- 255 a))) (den (fx+ wa wb)))
+                             (fxor (pd-ch c b 24 wa wb den) (fxor (pd-ch c b 16 wa wb den) (fxor (pd-ch c b 8 wa wb den) (w15/v15-div255-exact den)))))))))))))))
   ;; Format V12 Find-in-Page JSON response from `(q0, cnt, trunc, sb)`.
   (def find-done ((q0 str) (cnt i64) (trunc bool) (sb !strbuf)) -> str
     (strbuf-to-str (strbuf-push-str! (pjks (pjks (pjki (pjks (strbuf-new 128) "{\"ok\":true,\"query\":\"" q0 t) "\",\"count\":" cnt) ",\"truncated\":" (if trunc "true" "false") nil) ",\"matches\":[" (strbuf-to-str sb) nil) "]}")))

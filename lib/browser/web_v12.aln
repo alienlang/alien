@@ -906,21 +906,16 @@
                  (rem (ws/pos0 (fx- stop1 cw))))
             (if (fx< (fx* rem 20) c10) (ws/pos0 (fx- (lim/lim-fxd (fx* (fx+ idx 1) t10) 10) cw)) rem))))))
 
-  ;; Copy integer style key `k` from parent map `ps` onto `st` when absent from child map `cs`.
-  (def- inh-k ((ps (map str i64)) (cs (map str i64)) (st ws/Sty) (k str)) -> ws/Sty
-    (if (and (ws/hi ps k) (not (ws/hi cs k))) (ws/sp st k (ws/gi ps k 0)) st))
-
-  ;; Propagate inherited CSS Text/White-Space `sty-s` keys (`tabsz`, `twrp`, `twrs`, `wscol`, `ws`, `wsnw`) from `par` to `cst`.
-  (def v12-inh-ws-sty ((par ws/Sty) (cst ws/Sty)) -> ws/Sty
-    (if (not (ws/sty-has-box par)) cst
-      (let* ((ps (ws/sty-s par)) (cs (ws/sty-s cst))
-             (s1 (inh-k ps cs cst "tabsz"))
-             (s2 (if (or (fx= (ws/gi ps "twrp" 0) 1) (not (ws/hi cs "twrs"))) (inh-k ps cs s1 "twrp") s1))
-             (s3 (inh-k ps cs (inh-k ps cs s2 "twrs") "wscol")))
-        (if (and (or (ws/hi ps "ws") (ws/hi ps "wsnw")) (not (ws/hi cs "ws"))
-                 (fx= (fxand (ws/sty-flags cst) 8) (fxand (ws/sty-flags par) 8)))
-          (ws/sp (ws/sp s3 "ws" (ws/gi ps "ws" 0)) "wsnw" (ws/gi ps "wsnw" 0))
-          s3))))
+  ;; `ws/inherit` already copies tabsz, twrp, twrs and wscol. Complete the legacy white-space pair
+  ;; and normalize definite ratio inputs outside flex/grid, whose items have their own sizing algorithm.
+  (def v12-inh-ws-sty ((par ws/Sty) (child ws/Sty)) -> ws/Sty
+    (let ((ps (ws/sty-s par))
+          (cst (if (and (ws/hi (ws/sty-s child) "ar") (fx= (ws/sty-disp child) 0)
+                        (not (fx= (ws/sty-disp par) 3)) (not (fx= (ws/sty-disp par) 4))) (ratio-height child) child)))
+      (if (and (ws/sty-has-box par) (or (ws/hi ps "ws") (ws/hi ps "wsnw")) (not (ws/hi (ws/sty-s cst) "ws"))
+               (fx= (fxand (ws/sty-flags cst) 8) (fxand (ws/sty-flags par) 8)))
+        (ws/sp (ws/sp cst "ws" (ws/gi ps "ws" 0)) "wsnw" (ws/gi ps "wsnw" 0))
+        cst)))
 
   ;; White-space layout mode bitmask: bit0=nowrap, bit1=preserve-newlines, bit2=preserve-spaces, bit3=break-spaces, bit4=discard.
   (def v12-ws-mode ((st ws/Sty)) -> i64
@@ -942,7 +937,7 @@
     (let ((nd (car it)) (s (cdr it)))
       (and (fx= (ws/sty-disp s) 0) (fx<= (ws/sg1 s "h") 0) (fx= (ws/sg0 s "hp") 0) (fx<= (ws/sg1 s "minh") 0)
            (fx= (s0-pt s) 0) (fx= (s0-pb s) 0) (fx= (ws/eff-bw s 0) 0) (fx= (ws/eff-bw s 2) 0)
-           (fx= (len (ws/trim (ws/text-of-cap nd 16))) 0) (not (ws/has-elem-child? (lh/legacynode-children nd))))))
+           (only-ws? (lh/legacynode-children nd)))))
 
   ;; True when item `it` is out-of-flow (`position: absolute|fixed`) or whitespace-only `#text`.
   (def- trim-skip? ((it (pair lh/LegacyNode ws/Sty))) -> bool
@@ -973,14 +968,40 @@
           (if (fx> td 0) td
             (ws/tab-i "|tbody=1|thead=2|tfoot=3|caption=4|td=5|th=5|tr=6|col=7|colgroup=8|" tg 0))))))
 
-  ;; Zero CSS `margin`, `padding`, and `width` on internal table boxes where CSS 2.1 says they do not apply (`tdsp` 1..8).
+  ;; No element or non-whitespace text children. Check complete text nodes, not a truncated prefix.
+  (def- only-ws? ((cs (list lh/LegacyNode))) -> bool
+    (cond ((null cs) t) ((v12-ws-text? (car cs)) (only-ws? (cdr cs))) (t nil)))
+
+  ;; Clamp a definite height before the preferred ratio transfers it to an automatic or intrinsic width.
+  ;; Percentage constraints must wait for the containing block size at layout time.
+  (def- ratio-height ((st ws/Sty)) -> ws/Sty
+    (let ((h (ws/sg1 st "h")) (mx (ws/sg1 st "maxh")))
+      (if (or (fx< h 0) (fx>= (ws/sg1 st "w") 0)
+              (not (fx= (fxor (ws/sg0 st "wp") (fxor (ws/sg0 st "minhp") (ws/sg0 st "maxhp"))) 0))) st
+        (let ((v (ws/imax (ws/sg1 st "minh") (if (fx< mx 0) h (ws/imin h mx)))))
+          (if (fx= h v) st (ws/sp st "h" v))))))
+
+  ;; Give bare CSS tables intrinsic geometry. Use HTML's UA border-box default for fixed layout,
+  ;; empty tables and auto widths; nonempty auto layout still needs its column minimum before subtracting borders.
   (def v12-norm-table-sty ((nd lh/LegacyNode) (st ws/Sty)) -> ws/Sty
     (let ((td (v12-tdsp-of nd st)) (tg (lh/legacynode-tag nd)))
-      (if (or (fx<= td 0) (fx= td 4)) st
-        (let ((s1 (ws/sp4 st "m" 0 0 0 0)))
-          (if (or (fx= td 5) (ws/widget-tag? tg)) s1
-            (let ((s2 (ws/sp4 s1 "p" 0 0 0 0)))
-              (if (or (fx= td 7) (fx= td 8)) s2 (ws/sp (ws/sp s2 "w" -1) "wp" 0))))))))
+      (cond
+        ((and (fx= (ws/sty-disp st) 7) (fx= td 0) (not (ws/hi (ws/sty-s st) "bbox")))
+         (cond ((not (lim/lim-se? tg "table")) (if (ws/sty-has-box st) st (ws/sp st "bbox" 0)))
+               ((or (fx= (ws/sg0 st "tlay") 1) (null (lh/legacynode-children nd))
+                    (and (fx< (ws/sg1 st "w") 0) (fx= (ws/sg0 st "wp") 0))) (ws/sp st "bbox" 1))
+               (t st)))
+        ((or (fx<= td 0) (fx= td 4)) st)
+        (t (let ((s1 (ws/sp4 st "m" 0 0 0 0)))
+             (cond
+               ((fx= td 5)
+                (if (and (fx= (ws/sg0 st "ecell") 1) (fx= (ws/sg0 st "bcol") 0)
+                         (or (null (lh/legacynode-children nd))
+                             (and (fx= (fxand (v12-ws-mode st) 6) 0) (only-ws? (lh/legacynode-children nd)))))
+                  (ws/sp s1 "op" 0) s1))
+               ((ws/widget-tag? tg) s1)
+               (t (let ((s2 (ws/sp4 s1 "p" 0 0 0 0)))
+                    (if (fx>= td 7) s2 (ws/sp (ws/sp s2 "w" -1) "wp" 0))))))))))
 
   ;; Propagate collapsed borders from `src` onto `dst` for sides enabled in 4-bit `mask` (`bit 0=t, 1=r, 2=b, 3=l`; `hidden` overrides per CSS2.1 §17.6.2.1; else thicker wins).
   (def- prop-bsides ((dst ws/Sty) (src ws/Sty) (mask i64) (side i64)) -> ws/Sty
@@ -1030,15 +1051,11 @@
   (def v12-tbl-prop-bdr ((rows (list (list (pair lh/LegacyNode ws/Sty)))) (src ws/Sty) (bcol i64)) -> (list (list (pair lh/LegacyNode ws/Sty)))
     (if (or (null rows) (not (col-has-sty? src bcol nil))) rows (tbl-col-go rows (car rows) src (vec) (i64-vec-make 0 0) t bcol 0 nil nil)))
 
-  ;; True when `src` has any non-zero effective border width on sides `s..3`.
-  (def- any-bw? ((src ws/Sty) (s i64)) -> bool
-    (cond ((fx>= s 4) nil) ((fx> (ws/eff-bw src s) 0) t) (t (any-bw? src (fx+ s 1)))))
-
-  ;; True when `src` carries any column-effective style (background, explicit width, or collapsed border when `bcol != 0`).
+  ;; Effective widths require nonzero `bs`, which also captures hidden borders in the collapse model.
   (def- col-has-sty? ((src ws/Sty) (bcol i64) (w-ok? bool)) -> bool
     (or (not (fx= (s0-bg src) 0))
         (and w-ok? (or (fx>= (ws/sg1 src "w") 0) (fx> (ws/sg0 src "wp") 0)))
-        (and (not (fx= bcol 0)) (or (not (fx= (ws/sg0 src "bs") 0)) (any-bw? src 0)))))
+        (and (not (fx= bcol 0)) (not (fx= (ws/sg0 src "bs") 0)))))
 
   ;; Sum effective `<col>` (and when `cg?=t`, empty `<colgroup>`) HTML `span` slots across `ks`.
   (def- col-span-go ((ks (list (pair lh/LegacyNode ws/Sty))) (cg? bool) (acc i64)) -> i64

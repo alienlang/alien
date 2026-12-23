@@ -32,18 +32,6 @@
   (def V13-MAX-PSEUDO-LEN () -> i64 256)
   ;; Maximum number of positioned layers sorted by `z-index`.
   (def V13-MAX-Z-LAYERS () -> i64 4096)
-  ;; Minimum clamped CSS `z-index`.
-  (def- V13-Z-MIN () -> i64 -100000)
-  ;; Maximum clamped CSS `z-index`.
-  (def- V13-Z-MAX () -> i64 100000)
-  ;; Maximum `::before`/`::after` rules collected per stylesheet pass.
-  (def- V13-MAX-PSEUDO-RULES () -> i64 64)
-  ;; Maximum CSS bytes scanned in a single pseudo-rule pass (1 MiB).
-  (def- V13-MAX-CSS-BYTES () -> i64 1048576)
-  ;; Maximum textarea buffer length in bytes (8 KiB).
-  (def- V13-MAX-TEXTAREA-LEN () -> i64 8192)
-  ;; Maximum wrapped rows returned for a textarea.
-  (def- V13-MAX-TEXTAREA-ROWS () -> i64 64)
 
   ;; Positioned layer record for deterministic `z-index` stacking order, containing-block depth, unbounded CSS2.1 §11.1.1 escaped static clip depths, and DOM preorder path `ord`.
   (struct AbsLayerData
@@ -253,9 +241,12 @@
   (def- has-sub-ci? ((s str) (needle str)) -> bool
     (if (fx< (len needle) 0) (has-sub-ci? s needle) (fx>= (string-find (css/css-fast-lo s) needle 0) 0)))
 
-  ;; Map CSS2.1 counter `list-style-type` keyword to `0..11` (`-1` = invalid).
-  (def- ctr-style-id ((st str)) -> i64
-    (lim/tbl-u8 ";decimal=00;decimal-leading-zero=01;lower-roman=02;upper-roman=03;lower-alpha=04;lower-latin=04;upper-alpha=05;upper-latin=05;lower-greek=06;armenian=07;georgian=08;disc=09;circle=10;square=11;none=11;" st))
+  ;; Lookup compact counter-style spec string (`""` = unknown).
+  (def- ctr-spec ((lo str)) -> str
+    (let* ((e0 (lim/tbl-str ";decimal=60;decimal-leading-zero=61;lower-roman=62;upper-roman=63;simple-lower-roman=64;simple-upper-roman=65;lower-greek=503b11fdffff;armenian=67;upper-armenian=67;lower-armenian=68;georgian=69;disc=6a;circle=6b;square=6c;none=6c;binary=0003002;octal=0003008;lower-hexadecimal=0005710;upper-hexadecimal=0003710;adlam=01e950;arabic-indic=00660;balinese=01b50;bengali=009e6;devanagari=00966;fullwidth-decimal=0ff10;javanese=0a9d0;lanna-hora=01a80;lanna-tham=01a90;lepcha=01c40;limbu=01946;meetei=0abf0;mro=016a60;nag-mundari=01e4f0;newa=011450;ol-chiki=01c50;persian=006f0;shan=01090;sundanese=01bb0;tai-lue=019d0;thai=00e50;urdu=006f0;warang-citi=0118e0;circled-ideograph=13280a;circled-katakana=132d02f;circled-korean-consonant=13260e;circled-korean-syllable=1326ee;circled-lower-latin=124d01a;circled-upper-latin=124b61a;dotted-decimal=1248814;double-circled-decimal=124f5a;fullwidth-lower-roman=12170c;fullwidth-upper-roman=12160c;parenthesized-decimal=1247414;parenthesized-hangul-consonant=13200e;parenthesized-hangul-syllable=1320ed;parenthesized-ideograph=13220a;parenthesized-lower-latin=1249c1a;fullwidth-lower-alpha=2ff411a;fullwidth-upper-alpha=2ff211a;lower-alpha=200611a;lower-latin=200611a;manipuri=2abc01b;santali=21c5a1e;upper-alpha=200411a;upper-latin=200411a;zhuyin=2310525;bodo=509151f2fefffff;dogri=509151f2fefffff;hindi=509151f2fefffff;maithili=509151f2fefffff;sanskrit=509151f2fefffff;hangul-consonant=531313ed30149;korean-consonant=531313ed30149;dizi=33b3000cd1eb;ethiopic-halehame-am=37f37ebdd1ff;ethiopic-halehame-ti-et=37f37ebdd5ff;gedeo=36f30004d1eb;hadiyya=36730004d1eb;kaffa=36730005d1ff;kebena=36730004d1eb;kembata=32730004f1eb;konso=3601000cd1eb;oromo=32f3e23cd1eb;sidama=32f3e23cd1eb;silti=3273000cd1eb;yemsa=367b000cf1eb;" lo))
+           (sn (len lo)))
+      (if (or (fx> (len e0) 0) (fx<= sn 6) (not (or (string-eq-at lo 0 "upper-") (string-eq-at lo 0 "lower-")))) e0
+        (lim/tbl-str ";belorussian=47cbf3eda9d2f;bulgarian=46bbd3eda592f;macedonian=4fdbffc796f;russian=471bd3ed8592f;russian-full=47fbd3eda5d2f;serbian=4fd7ffc59af;ukrainian=460bd3ed8db2f;ukrainian-full=469bd3edbdb3f;" (sub lo 6 sn)))))
 
   ;; --- Bounded `:nth-child(odd|even|an+b)` Parser & Matcher ---
 
@@ -266,10 +257,10 @@
            (a2 (if is-focus (put a1 "__focus" "1") a1)))
       (w16/v16-match-compound-elem? sel tag id-val cls a2 child-idx child-cnt)))
 
-  ;; Scan up to 6 hex digits from `i` (bounded by `e`); returns `(codepoint . end-index)`.
-  (def- css-hex-scan ((s str) (i i64) (e i64) (k i64) (cp i64)) -> (pair i64 i64)
-    (let ((h (if (and (fx< i e) (fx< k 6)) (_cu/hex-val (lim/lim-b-at s i)) -1)))
-      (if (fx< h 0) (cons cp i) (css-hex-scan s (fx+ i 1) e (fx+ k 1) (fxor (fxshl cp 4) h)))))
+  ;; Scan up to `rem` hex digits from `i` (bounded by `e`); returns `(val . end-index)`.
+  (def- css-hex-scan ((s str) (i i64) (e i64) (rem i64) (cp i64)) -> (pair i64 i64)
+    (let ((h (if (and (fx< i e) (fx> rem 0)) (_cu/hex-val (lim/lim-b-at s i)) -1)))
+      (if (fx< h 0) (cons cp i) (css-hex-scan s (fx+ i 1) e (fx- rem 1) (fxor (fxshl cp 4) h)))))
 
   ;; Append codepoint `cp` as UTF-8 via `css/css-push-utf8`; preserves `\n` (`\A`), drops other controls, surrogates, out-of-range and PUA icon-font glyphs.
   (def- push-css-cp! ((sb !strbuf) (cp i64)) -> !strbuf
@@ -288,7 +279,7 @@
              (let ((nb (lim/lim-b-at s (fx+ i 1))))
                (cond
                  ((fx>= (_cu/hex-val nb) 0)
-                  (let* ((r (css-hex-scan s (fx+ i 1) e 0 0)) (j (cdr r))
+                  (let* ((r (css-hex-scan s (fx+ i 1) e 6 0)) (j (cdr r))
                          (j2 (if (and (fx< j e) (css/css-ws? (lim/lim-b-at s j))) (fx+ j 1) j)))
                     (unescape-content-go s j2 e q (push-css-cp! sb (car r)) (fx+ out 4))))
                  ((or (fx= nb 10) (fx= nb 13) (fx= nb 12)) (unescape-content-go s (fx+ i 2) e q sb out))
@@ -346,7 +337,7 @@
                (has-st (if is-c2 (fx< c2 rn) (fx< c1 n)))
                (st-s (if (not has-st) "decimal" (css/css-fast-lo (if is-c2 (css/css-trim (sub r1 (fx+ c2 1) rn)) r1)))))
           (cond
-            ((or (null sep) (and has-st (fx< (ctr-style-id st-s) 0))) nil)
+            ((or (null sep) (and has-st (fx= (len (ctr-spec st-s)) 0))) nil)
             ((not eval?) "")
             (t (let ((vs (ctr-all cm nm nil (not is-c2))))
                  (if (null vs) (fmt-counter-val 0 st-s) (fmt-counters-go vs sep st-s t (strbuf-new 32))))))))))
@@ -448,7 +439,7 @@
   (def- collect-one ((r css/CssRule) (pnm str) (af i64) (cc i64)) -> (pair i64 (pair str str))
     (let* ((ds (css/cssrule-decls r)) (sel (css/cssrule-selector r))
            (cnt (fxand cc 65535)) (acnt (fxshr cc 16))
-           (bs (if (or (null ds) (fx>= cnt (V13-MAX-PSEUDO-RULES))) "" (strip-pseudo-suffix sel pnm))))
+           (bs (if (or (null ds) (fx>= cnt 64)) "" (strip-pseudo-suffix sel pnm))))
       (if (fx> (len bs) 0)
         (let* ((sp (scan-pseudo-ds ds 0 "" "" (strbuf-new 64))) (stp (car sp)))
           (if (and (not (fx= (fxand stp 11) 0)) (css-sel-pseudo-guard? 1 (fx+ cnt 1) (len (cdr sp)) 1))
@@ -476,7 +467,7 @@
   ;; Extract `::before`/`::after` + aux rules directly from already-parsed `rs` (`pnm` already normalized `"before"`/`"after"`).
   (def v13-collect-pseudo-from-rules ((rs (list css/CssRule)) (css str) (pnm str)) -> (list (pair str str))
     (let ((n (len css)))
-      (if (or (null rs) (fx= (len pnm) 0) (fx= n 0) (fx> n (V13-MAX-CSS-BYTES)) (not (css-sel-pseudo-guard? 0 0 0 1))) nil
+      (if (or (null rs) (fx= (len pnm) 0) (fx= n 0) (fx> n 1048576) (not (css-sel-pseudo-guard? 0 0 0 1))) nil
         (let* ((clo (css/css-fast-lo css))
                (af (if (not (lim/lim-se? pnm "before")) 0
                      (fxor (if (fx>= (string-find clo "first-letter" 0) 0) 1 0)
@@ -489,7 +480,7 @@
   ;; respecting `/* ... */` comments, cross-rule `!important` / `content: none` cascade, and `url(...)` exfiltration rejection (capped at 64 rules).
   (def v13-collect-pseudo-rules ((css str) (pseudo str)) -> (list (pair str str))
     (let ((pnm (norm-pseudo pseudo)))
-      (if (or (fx= (len pnm) 0) (fx= (len css) 0) (fx> (len css) (V13-MAX-CSS-BYTES))) nil
+      (if (or (fx= (len pnm) 0) (fx= (len css) 0) (fx> (len css) 1048576)) nil
         (let ((sh (car (css/css-parse-stylesheet-forgiving-m css 1280 nil (lim/browser-default-limits) (put (zb-off) " __ps" 64)))))
           (v13-collect-pseudo-from-rules (css/csssheet-rules sh) css pnm)))))
 
@@ -589,7 +580,6 @@
 
   ;; --- CSS2.1 Generated Content Evaluator: `attr()`, `quotes:`, `counter-reset`/`counter-increment`/`counter()`/`counters()` ---
 
-
   ;; Parse CSS2.1 `counter-reset` (`defv=0`) or `counter-increment` (`defv=1`) token stream into `((name . val) ...)` (`nil` on invalid/empty).
   (def- parse-ctr-toks ((ts (list str)) (defv i64) (cnt i64) (acc (list (pair str i64)))) -> (list (pair str i64))
     (cond
@@ -601,11 +591,13 @@
                (parse-ctr-toks (if ok? (cdr r1) r1) defv (fx+ cnt 1)
                  (cons (cons nm (if ok? nv defv)) acc))))))))
 
+  ;; Resolved `display` code for `ds` (`-1` if unset).
+  (def- ds-disp-code ((ds (list css/CssDecl))) -> i64
+    (let ((dv (pick-decl-val ds "display" 0 "")))
+      (if (fx> (car dv) 0) (css/css-display-id (css/css-fast-lo (cdr dv))) -1)))
+
   ;; True when declaration list `ds` hides an element/pseudo-element (`display: none|table-column|table-column-group`).
-  (def- ds-disp-hide? ((ds (list css/CssDecl))) -> bool
-    (let* ((dv (pick-decl-val ds "display" 0 ""))
-           (dc (if (fx> (car dv) 0) (css/css-display-id (css/css-fast-lo (cdr dv))) -1)))
-      (or (fx= dc 2) (fx>= dc 11))))
+  (def- ds-disp-hide? ((ds (list css/CssDecl))) -> bool (let ((dc (ds-disp-code ds))) (or (fx= dc 2) (fx>= dc 11))))
 
   ;; Flat packed counter stack `(list (pair str i64))` = `((name . ((owner-p << 33) | (val + 2^31))) ...)` (most-recent first, zero nested pairs!).
   (def- ctr-pk ((own i64) (val i64)) -> i64
@@ -619,7 +611,7 @@
         (if (lim/lim-se? (car e) k)
           (let ((v (ctr-val (cdr e)))) (if one? (list v) (ctr-all (cdr cm) k (cons v acc) nil)))
           (ctr-all (cdr cm) k acc one?)))))
-  ;; Tail-recursively update first matching entry for `nm` in `cm` (`inc?=t`: add `v`; `inc?=nil`: overwrite if `owner == owner-p`), returning updated list or `nil`.
+  ;; Tail-recursively update first matching entry for `nm` in `cm` (`inc?=t`: add `v` w/ 32-bit overflow guard; `inc?=nil`: overwrite if `owner == owner-p`).
   (def- ctr-upd-first ((cm (list (pair str i64))) (nm str) (v i64) (owner-p i64) (inc? bool)
                        (acc (list (pair str i64)))) -> (? (list (pair str i64)))
     (if (null cm) nil
@@ -627,7 +619,9 @@
         (if (lim/lim-se? (car e) nm)
           (let ((own (fxshr (cdr e) 33)))
             (if (or inc? (fx= own owner-p))
-              (lim/lim-rev-cat acc (cons (cons nm (ctr-pk own (if inc? (fx+ (ctr-val (cdr e)) v) v))) (cdr cm)))
+              (let* ((ov (ctr-val (cdr e))) (s (fx+ ov v))
+                     (nv (cond ((not inc?) v) ((or (fx> s 2147483647) (fx< s -2147483648)) ov) (t s))))
+                (lim/lim-rev-cat acc (cons (cons nm (ctr-pk own nv)) (cdr cm))))
               nil))
           (ctr-upd-first (cdr cm) nm v owner-p inc? (cons e acc))))))
   ;; Apply `counter-reset` (`inc?=nil`) or `counter-increment` (`inc?=t`) ops `(name . val)` onto flat counter stack `cm`.
@@ -662,10 +656,10 @@
     (let ((iv (pick-decl-val ds prop 0 "")))
       (if (fx= (car iv) 0) "" (let ((v (cdr iv))) (if (lim/lim-se? (css/css-fast-lo (css/css-trim v)) "inherit") pval v)))))
 
-  ;; Prepend reversed child node IDs as enter worklist items `((cid << 1) . inh)` onto `tail`.
-  (def- push-enter-kids ((rcs (list i64)) (inh (pair str str)) (tail (list (pair i64 (pair str str)))))
+  ;; Prepend reversed child node IDs as enter worklist items `(((par+1)<<20)|(cid<<1) . inh)` onto `tail`.
+  (def- push-enter-kids ((rcs (list i64)) (par i64) (inh (pair str str)) (tail (list (pair i64 (pair str str)))))
       -> (list (pair i64 (pair str str)))
-    (if (null rcs) tail (push-enter-kids (cdr rcs) inh (cons (cons (fxshl (car rcs) 1) inh) tail))))
+    (if (null rcs) tail (push-enter-kids (cdr rcs) par inh (cons (cons (fxor (fxshl (fx+ par 1) 20) (fxshl (car rcs) 1)) inh) tail))))
 
   ;; Result of `match-pseudo-raw` avoiding nested pairs (`m`: 0=none, 1=rich, 2=plain).
   (struct PseudoHit (m i64) (rc str) (sty str))
@@ -692,27 +686,26 @@
                        (put out (fxor (fxshl nid 1) (if after? 1 0)) (eval-rich-c rc br hdoc nid after? xhtml? cm1 z)) out)))
           (cons cm1 out1)))))
 
-  ;; Single-pass O(N) pre-order DFS computing CSS2.1 counter-dependent `::before`/`::after` strings for the entire document
-  ;; with O(1) `inherit` propagation and zero artificial 4,096-step truncation.
+  ;; Single-pass O(N) pre-order DFS computing CSS2.1/Lists 3 counter-dependent `::before`/`::after` strings for `hdoc`.
   (def- ctr-pre-dfs ((br (list (pair str str))) (ar (list (pair str str))) (hdoc h5/HtmlDoc) (xhtml? bool)
                      (work (list (pair i64 (pair str str)))) (cm (list (pair str i64)))
                      (z (map str i64)) (steps i64) (out (map i64 str))) -> (map i64 str)
     (if (or (null work) (fx<= steps 0)) out
-      (let* ((wi (car work)) (nk (car wi)) (inh (cdr wi)) (nid (fxshr nk 1)) (rest (cdr work)) (s1 (fx- steps 1)))
+      (let* ((wi (car work)) (nk (car wi)) (inh (cdr wi)) (nid (fxand (fxshr nk 1) 524287)) (par (fx- (fxshr nk 20) 1)) (rest (cdr work)) (s1 (fx- steps 1)))
         (cond
           ((fx= (fxand nk 1) 1)
            (let ((pr (ctr-step-pseudo ar br hdoc nid t xhtml? cm z out)))
              (ctr-pre-dfs br ar hdoc xhtml? rest (pop-ctr-alist (car pr) nid) z s1 (cdr pr))))
           (t
            (let* ((el? (eq (h5/html-node-kind hdoc nid) 'element))
-                  (ds (if el? (elem-aux-decls br hdoc nid (w16/_sc-as hdoc nid "style") z) nil)))
-             (if (or (not el?) (ds-disp-hide? ds))
-               (ctr-pre-dfs br ar hdoc xhtml? (if el? rest (push-enter-kids (reverse (h5/html-children hdoc nid)) inh rest)) cm z s1 out)
-               (let* ((par (h5/html-parent hdoc nid))
-                      (crs (pick-ctr-inh ds "counter-reset" (car inh)))
+                  (ds (if el? (elem-aux-decls br hdoc nid (w16/_sc-as hdoc nid "style") z) nil))
+                  (dc (if el? (ds-disp-code ds) -1)))
+             (if (or (not el?) (fx= dc 2) (fx>= dc 11) (fx= dc 8))
+               (ctr-pre-dfs br ar hdoc xhtml? (if (and el? (not (fx= dc 8))) rest (push-enter-kids (reverse (h5/html-children hdoc nid)) par inh rest)) cm z s1 out)
+               (let* ((crs (pick-ctr-inh ds "counter-reset" (car inh)))
                       (cis (pick-ctr-inh ds "counter-increment" (cdr inh)))
                       (pr (ctr-step-pseudo br br hdoc nid nil xhtml? (apply-ctr-pair crs cis par cm) z out))
-                      (w1 (push-enter-kids (reverse (h5/html-children hdoc nid)) (cons crs cis) (cons (cons (fxor (fxshl nid 1) 1) (cons "" "")) rest))))
+                      (w1 (push-enter-kids (reverse (h5/html-children hdoc nid)) nid (cons crs cis) (cons (cons (fxor (fxshl nid 1) 1) (cons "" "")) rest))))
                  (ctr-pre-dfs br ar hdoc xhtml? w1 (car pr) z s1 (cdr pr))))))))))
 
   ;; Precompute all counter-using `::before`/`::after` strings for `hdoc` in one O(N) pass (`(map)` when no counter rules exist).
@@ -721,49 +714,83 @@
       (ctr-pre-dfs br ar hdoc (is-xhtml? hdoc)
         (list (cons (fxshl (h5/html-document hdoc) 1) (cons "" ""))) nil (zb-off) (fx+ (fx* (h5/html-node-count hdoc) 2) 64) (map))))
 
-  ;; Format integer `v` in bijective base `b` (`26` alpha, `24` lower-greek) directly into UTF-8 string `acc`.
-  (def- fmt-bij-go ((v i64) (base i64) (c0 i64) (skip i64) (acc str)) -> str
-    (if (fx<= v 0) acc
-      (let* ((v1 (fx- v 1)) (cp0 (fx+ c0 (lim/lim-fxmod v1 base)))
-             (cp (if (and (fx> skip 0) (fx>= cp0 skip)) (fx+ cp0 1) cp0)))
-        (fmt-bij-go (lim/lim-fxd v1 base) base c0 skip (cat (strbuf-to-str (css/css-push-utf8 (strbuf-new 4) cp)) acc)))))
+  ;; Push codepoint `cp` as UTF-8 string.
+  (def- cp->s ((cp i64)) -> str (strbuf-to-str (css/css-push-utf8 (strbuf-new 4) cp)))
+  ;; Count set bits in `m`.
+  (def- popcnt ((m i64) (c i64)) -> i64 (if (fx= m 0) c (popcnt (fxand m (fx- m 1)) (fx+ c 1))))
+  ;; Bit index of `k`-th set bit in `m` starting at `i`.
+  (def- nth-bit ((m i64) (k i64) (i i64)) -> i64
+    (if (fx= (fxand m 1) 1) (if (fx<= k 0) i (nth-bit (fxshr m 1) (fx- k 1) (fx+ i 1))) (nth-bit (fxshr m 1) k (fx+ i 1))))
+  ;; Unified positional (`b0 < 0`: base `-b0`, hex when `-b0 == 16`) & bijective (`b0 > 0`) radix formatter (`m == 0`: contiguous; `m != 0`: bitmask / Cyrillic ASCII when `c0 < 0`).
+  (def- fmt-m ((v i64) (b0 i64) (m i64) (c0 i64) (st i64) (acc str)) -> str
+    (let ((pos? (fx< b0 0)) (b (_cu/iabs b0)))
+      (if (and (not pos?) (fx<= v 0)) acc
+        (let* ((v1 (if pos? v (fx- v 1))) (r (lim/lim-fxmod v1 b)) (q (lim/lim-fxd v1 b))
+               (ix (if (fx= m 0) r (nth-bit m r 0)))
+               (cp (cond
+                     ((and pos? (fx= b 16) (fx< r 10)) (fx+ 48 r))
+                     ((fx>= c0 0) (fx+ c0 (fx* ix st)))
+                     (t (let* ((o (fx- (lim/lim-b-at "#$%&S'FE(GD)*H+IJ,K-.L/0M12345NO6Q789:R;<=>?@AB" ix) 35))
+                               (c (if (fx= o 48) 1169 (fx+ 1072 o))))
+                          (fx- c (cond ((fx= st 0) 0) ((fx<= o 31) 32) ((fx< o 48) 80) (t 1)))))))
+               (a1 (cat (cp->s cp) acc)))
+          (if (and pos? (fx= q 0)) a1 (fmt-m q b0 m c0 st a1))))))
 
-  ;; Push Roman digit `d` (`0..9`) for place `(c1, c5, c10)` onto `sb`.
-  (def- roman-dig! ((sb !strbuf) (d i64) (c1 i64) (c5 i64) (c10 i64)) -> !strbuf
-    (cond ((fx<= d 0) sb) ((fx= d 9) (strbuf-push-byte! (strbuf-push-byte! sb c1) c10))
-          ((fx>= d 5) (roman-dig! (strbuf-push-byte! sb c5) (fx- d 5) c1 c5 c10))
-          ((fx= d 4) (strbuf-push-byte! (strbuf-push-byte! sb c1) c5))
-          (t (roman-dig! (strbuf-push-byte! sb c1) (fx- d 1) c1 c5 c10))))
+  ;; Push Roman digit `d` (`0..9`) for place `(c1, c5, c10)` (`sub?=t` subtractive) onto `sb`.
+  (def- roman-dig! ((sb !strbuf) (d i64) (c1 i64) (c5 i64) (c10 i64) (sub? bool)) -> !strbuf
+    (cond ((fx<= d 0) sb) ((and sub? (fx= d 9)) (strbuf-push-byte! (strbuf-push-byte! sb c1) c10))
+          ((fx>= d 5) (roman-dig! (strbuf-push-byte! sb c5) (fx- d 5) c1 c5 c10 sub?))
+          ((and sub? (fx= d 4)) (strbuf-push-byte! (strbuf-push-byte! sb c1) c5))
+          (t (roman-dig! (strbuf-push-byte! sb c1) (fx- d 1) c1 c5 c10 sub?))))
   ;; Emit Roman numeral places from `dv = 1000` down to `1` via compact 12-byte table `"MMMCDMXLCIVX"`.
-  (def- roman-go ((v i64) (dv i64) (o i64) (sb !strbuf)) -> str
+  (def- roman-go ((v i64) (dv i64) (o i64) (sub? bool) (sb !strbuf)) -> str
     (if (fx<= dv 0) (strbuf-to-str sb)
       (let ((t0 "MMMCDMXLCIVX"))
-        (roman-go (lim/lim-fxmod v dv) (lim/lim-fxd dv 10) (fx+ o 3)
-          (roman-dig! sb (lim/lim-fxd v dv) (lim/lim-b-at t0 o) (lim/lim-b-at t0 (fx+ o 1)) (lim/lim-b-at t0 (fx+ o 2)))))))
+        (roman-go (lim/lim-fxmod v dv) (lim/lim-fxd dv 10) (fx+ o 3) sub?
+          (roman-dig! sb (lim/lim-fxd v dv) (lim/lim-b-at t0 o) (lim/lim-b-at t0 (fx+ o 1)) (lim/lim-b-at t0 (fx+ o 2)) sub?)))))
 
-  ;; Emit Armenian (`geo?=nil`) or Georgian (`geo?=t`) additive digits from place `p` (`4..0`) with divisor `dv`.
-  (def- fmt-add-go ((v i64) (dv i64) (p i64) (geo? bool) (sb !strbuf)) -> str
+  ;; Emit Armenian (`mode=0` upper, `1` lower) or Georgian (`mode=2`) additive digits from place `p` (`4..0`).
+  (def- fmt-add-go ((v i64) (dv i64) (p i64) (mode i64) (sb !strbuf)) -> str
     (if (fx<= dv 0) (strbuf-to-str sb)
       (let* ((d (lim/lim-fxd v dv))
-             (cp (cond ((fx<= d 0) 0)
-                       ((fx= p 4) (if geo? 4341 0))
-                       (geo? (fx+ 4256 (lim/lim-b-at "0123456Q789:;<=R>?@ABCDEFGHIJKLMNTOP" (fx+ (fx* p 9) (fx- d 1)))))
-                       (t (fx+ 1328 (fx+ (fx* p 9) d))))))
-        (fmt-add-go (lim/lim-fxmod v dv) (lim/lim-fxd dv 10) (fx- p 1) geo? (if (fx> cp 0) (css/css-push-utf8 sb cp) sb)))))
+             (cp (cond ((fx<= d 0) 0) ((fx= p 4) (if (fx= mode 2) 4341 0))
+                       ((fx= mode 2) (fx+ 4256 (lim/lim-b-at "0123456Q789:;<=R>?@ABCDEFGHIJKLMNTOP" (fx+ (fx* p 9) (fx- d 1)))))
+                       (t (fx+ (if (fx= mode 1) 1376 1328) (fx+ (fx* p 9) d))))))
+        (fmt-add-go (lim/lim-fxmod v dv) (lim/lim-fxd dv 10) (fx- p 1) mode (if (fx> cp 0) (css/css-push-utf8 sb cp) sb)))))
 
-  ;; Format integer counter value `v` according to CSS2.1 `list-style-type` `sty`.
+  ;; Parse unsigned hex integer from `s[a..b)`.
+  (def- hx ((s str) (a i64) (b i64)) -> i64 (car (css-hex-scan s a b 16 0)))
+
+  ;; Format integer counter value `v` according to compact unified CSS Counter Styles table `ctr-spec`.
   (def- fmt-counter-val ((v i64) (sty str)) -> str
-    (let ((k (ctr-style-id sty)))
-      (cond
-        ((and (fx= k 1) (fx>= v -9) (fx<= v 9)) (cat (if (fx< v 0) "-0" "0") (lim/lim-i64->str (_cu/iabs v))))
-        ((and (or (fx= k 2) (fx= k 3)) (fx>= v 1) (fx<= v 3999))
-         (let ((out (roman-go v 1000 0 (strbuf-new 16)))) (if (fx= k 3) out (bytes-ascii-downcase out))))
-        ((and (fx>= k 4) (fx<= k 6) (fx>= v 1))
-         (fmt-bij-go v (if (fx= k 6) 24 26) (cond ((fx= k 4) 97) ((fx= k 5) 65) (t 945)) (if (fx= k 6) 962 0) ""))
-        ((and (or (fx= k 7) (fx= k 8)) (fx>= v 1) (fx<= v (if (fx= k 8) 19999 9999))) (fmt-add-go v 10000 4 (fx= k 8) (strbuf-new 15)))
-        ((or (fx= k 9) (fx= k 10)) (strbuf-to-str (css/css-push-utf8 (strbuf-new 4) (if (fx= k 9) 8226 9702))))
-        ((fx= k 11) "")
-        (t (lim/lim-i64->str v)))))
+    (let* ((lo (css/css-fast-lo sty)) (e1 (ctr-spec lo)) (en (len e1))
+           (r (if (fx= en 0) nil
+                (let ((tg (lim/lim-b-at e1 0)))
+                  (cond
+                    ((fx= tg 48)
+                     (let* ((h7? (fx> en 6)) (b (if h7? (hx e1 5 en) 10))
+                            (s (fmt-m (_cu/iabs v) (fx- 0 b) 0 (hx e1 1 (if h7? 5 en)) 1 "")))
+                       (if (fx< v 0) (cat "-" s) s)))
+                    ((or (fx= tg 49) (fx= tg 50))
+                     (let ((c1 (hx e1 1 5)) (cnt (hx e1 5 en)))
+                       (cond ((fx< v 1) nil) ((fx= tg 50) (fmt-m v cnt 0 c1 1 "")) ((fx<= v cnt) (cp->s (fx+ c1 (fx- v 1)))) (t nil))))
+                    ((and (fx>= tg 51) (fx<= tg 53))
+                     (if (fx< v 1) nil
+                       (let* ((c0 (cond ((fx= tg 51) 4608) ((fx= tg 52) -1) (t (hx e1 1 5))))
+                              (m (hx e1 (if (fx= tg 53) 5 1) en))
+                              (st (cond ((fx= tg 51) 8) ((fx= tg 53) 1) ((fx= (lim/lim-b-at lo 0) 117) 1) (t 0))))
+                         (fmt-m v (popcnt m 0) m c0 st ""))))
+                    (t
+                     (let ((k (lim/lim-b-at e1 1)))
+                       (cond
+                         ((and (fx= k 49) (fx>= v 0) (fx<= v 9)) (cat "0" (lim/lim-i64->str v)))
+                         ((and (fx>= k 50) (fx<= k 53) (fx>= v 1) (fx<= v (if (fx<= k 51) 3999 4999)))
+                          (let ((out (roman-go v 1000 0 (fx<= k 51) (strbuf-new 16)))) (if (or (fx= k 51) (fx= k 53)) out (bytes-ascii-downcase out))))
+                         ((and (fx>= k 55) (fx<= k 57) (fx>= v 1) (fx<= v (if (fx= k 57) 19999 9999))) (fmt-add-go v 10000 4 (fx- k 55) (strbuf-new 15)))
+                         ((or (fx= k 97) (fx= k 98)) (cp->s (if (fx= k 97) 8226 9702)))
+                         ((fx= k 99) "")
+                         (t nil)))))))))
+      (if (null r) (lim/lim-i64->str v) r)))
 
   ;; Format outermost-first counter values `xs` joined by `sep` in style `sty`.
   (def- fmt-counters-go ((xs (list i64)) (sep str) (sty str) (first? bool) (sb !strbuf)) -> str
@@ -963,8 +990,8 @@
 
   ;; --- `position: absolute` + `z-index` Stacking Order ---
 
-  ;; Clamp CSS `z-index` to `[V13-Z-MIN, V13-Z-MAX]` (`[-100000, 100000]`).
-  (def v13-clamp-zindex ((z i64)) -> i64 (_cu/clampi z (V13-Z-MIN) (V13-Z-MAX)))
+  ;; Clamp CSS `z-index` to `[-100000, 100000]`.
+  (def v13-clamp-zindex ((z i64)) -> i64 (_cu/clampi z -100000 100000))
 
   ;; Parse ASCII digits in `s[i..n)`, saturating at `2147483648` (`-1` when empty or non-digit).
   (def- parse-z-sat ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> i64
@@ -1057,7 +1084,7 @@
   ;; Apply one keyboard event (`"Enter"`, `"Backspace"`, or printable character) to a `<textarea>` buffer,
   ;; UTF-8 safe on backspace and capped at `min(max-len, 8192)` bytes.
   (def v13-textarea-apply-key ((cur str) (key str) (max-len i64)) -> str
-    (let ((cap (_cu/clampi max-len 0 (V13-MAX-TEXTAREA-LEN))))
+    (let ((cap (_cu/clampi max-len 0 8192)))
       (cond
         ((lim/lim-se? key "Backspace")
          (let ((n (len cur))) (if (fx= n 0) "" (sub cur 0 (utf8-prev-start cur n)))))
@@ -1083,7 +1110,7 @@
 
   ;; Split `<textarea>` text on `\n` and soft-wrap at `cols` code points, capped at `min(max-rows, 64)` rows.
   (def v13-textarea-wrap-lines ((txt str) (cols i64) (max-rows i64)) -> (list str)
-    (let ((c (_cu/clampi cols 1 1024)) (mr (_cu/clampi max-rows 0 (V13-MAX-TEXTAREA-ROWS))))
+    (let ((c (_cu/clampi cols 1 1024)) (mr (_cu/clampi max-rows 0 64)))
       (cond ((fx= mr 0) nil) ((fx= (len txt) 0) (list "")) (t (wrap-lines-go txt 0 (len txt) -2 c mr 0 nil)))))
 
   ;; Safe cyclic Tab / Shift+Tab focus index traversal (`-1` when `total <= 0`).

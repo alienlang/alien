@@ -6,7 +6,7 @@
   (import common_util :as _cu)
   (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
-  (export css-color4-rgba c4-tab-k c4-unit-kind c4-mq-len-cmp c4-mq-ratio-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg c4-media-any)
+  (export css-color4-rgba c4-tab-k c4-unit-kind c4-mq-len-cmp c4-mq-ratio-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg c4-media-any c4-contrast-color c4-sup-fn-eval)
 
   ;; True when every byte in `s[i..n)` is ASCII lowercase `a..z`.
   (def- all-alpha-lower? ((s str) (i i64) (n i64)) -> bool
@@ -207,10 +207,11 @@
   (def- pack-rgb ((lin? bool) (r0 i64) (g0 i64) (b0 i64) (a i64)) -> i64
     (fxor (fxshl (ch->srgb8 lin? r0) 24) (fxor (fxshl (ch->srgb8 lin? g0) 16) (fxor (fxshl (ch->srgb8 lin? b0) 8) a))))
 
-  ;; Evaluate one packed 3x3 color-matrix row at `off` in `tab` against `(x0, x1, x2)` -> linear micro channel.
+  ;; Evaluate one packed 3x3 color-matrix row at `off` in `tab` against `(x0, x1, x2)` -> rounded linear micro channel.
   (def- mat-row ((tab str) (off i64) (x0 i64) (x1 i64) (x2 i64)) -> i64
-    (let ((m0 (fx- (b64n tab off 4 0) 4194304)) (m1 (fx- (b64n tab (fx+ off 4) 4 0) 4194304)) (m2 (fx- (b64n tab (fx+ off 8) 4 0) 4194304)))
-      (lim/lim-fxd (fx+ (fx* m0 x0) (fx+ (fx* m1 x1) (fx* m2 x2))) 1000000)))
+    (let* ((m0 (fx- (b64n tab off 4 0) 4194304)) (m1 (fx- (b64n tab (fx+ off 4) 4 0) 4194304)) (m2 (fx- (b64n tab (fx+ off 8) 4 0) 4194304))
+           (s (fx+ (fx* m0 x0) (fx+ (fx* m1 x1) (fx* m2 x2)))))
+      (lim/lim-fxd (fx+ s (if (fx< s 0) -500000 500000)) 1000000)))
 
   ;; Apply indexed 3x3 color matrix `k` (`0=d50, 1=oklab, 2=d65, 3=p3, 4=a98, 5=prophoto, 6=rec2020`) and pack sRGB RGBA.
   (def- mat-apply ((k i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
@@ -864,4 +865,49 @@
         (t (let ((v (mq-terms q 0 qn 8 1 0 env))) (if (fx= mod 1) (fx= v 0) (fx= v 1)))))))
   ;; True when any query in comma-separated list `qs` matches packed MQ4 environment `env`.
   (def c4-media-any ((qs (list str)) (env i64)) -> bool
-    (cond ((null qs) nil) ((mq-query (car qs) env) t) (t (c4-media-any (cdr qs) env)))))
+    (cond ((null qs) nil) ((mq-query (car qs) env) t) (t (c4-media-any (cdr qs) env))))
+
+  ;; CSS Color 5 `contrast-color(<color>)`: black (`0x000000FF`) or white (`0xFFFFFFFF`) with higher WCAG 2.1 contrast against `rgba`.
+  (def c4-contrast-color ((rgba i64)) -> i64
+    (let ((r (fxand (fxshr rgba 24) 255)) (g (fxand (fxshr rgba 16) 255)) (b (fxand (fxshr rgba 8) 255)))
+      (if (fx> (fx+ (fx* 2126 (fx* r r)) (fx+ (fx* 7152 (fx* g g)) (fx* 722 (fx* b b)))) 116500000) 255 4294967295)))
+
+  ;; --- Ultra-Compact `@supports` Functional Feature Evaluator (`selector()`, `at-rule()`, `font-format()`, `font-tech()`) ---
+
+  ;; Advance past a CSS identifier in `s[i..n)` (ASCII ident bytes, non-ASCII, or backslash escape).
+  (def- sup-id-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n (let ((b (lim/lim-b-at s i)))
+      (cond ((or (_cu/ident-byte? b) (fx>= b 128)) (sup-id-end s (fx+ i 1) n))
+            ((and (fx= b 92) (fx< (fx+ i 1) n)) (sup-id-end s (fx+ i 2) n)) (t i)))))
+  ;; Validate one `<complex-selector>` in `s[i..n)` for `@supports selector(...)` (already verified balanced by `v17-delims-ok?`).
+  (def- sup-sel-ok? ((s str) (i i64) (n i64) (dep i64) (top? bool)) -> bool
+    (cond ((fx> dep 6) nil) ((fx>= i n) t)
+          (t (let ((b (lim/lim-b-at s i)))
+               (cond
+                 ((and top? (fx= b 44)) nil)
+                 ((or (fx= b 34) (fx= b 39)) (let ((e (w17/v17-css-string-end s (fx+ i 1) n b))) (sup-sel-ok? s (if (fx< e n) (fx+ e 1) n) n dep top?)))
+                 ((fx= b 91) (let ((rb (_cu/find-char s (fx+ i 1) n 93))) (and (fx> rb (fx+ i 1)) (sup-sel-ok? s (fx+ rb 1) n dep top?))))
+                 ((fx= b 58)
+                  (let* ((pe? (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 58)))
+                         (ns (if pe? (fx+ i 2) (fx+ i 1))) (ne (sup-id-end s ns n)) (nm (bytes-ascii-downcase (sub s ns ne)))
+                         (fn? (and (fx< ne n) (fx= (lim/lim-b-at s ne) 40))) (rp (if fn? (mq-find-ch s ne n 0 41) ne))
+                         (pe-ok (lim/tbl-has? ";before;after;first-letter;first-line;placeholder;selection;marker;backdrop;file-selector-button;details-content;picker-icon;-webkit-slider-thumb;" nm))
+                         (ok (cond ((or (fx<= ne ns) (and fn? (fx< rp 0))) nil)
+                                   (pe? (if fn? (and (lim/lim-se? nm "picker") (fx> rp (fx+ ne 1))) pe-ok))
+                                   (fn? (cond ((lim/tbl-has? ";is;where;not;has;" nm) (and (fx> rp (fx+ ne 1)) (sup-sel-ok? s (fx+ ne 1) rp (fx+ dep 1) nil)))
+                                              ((or (and (fx>= (len nm) 4) (string-eq-at nm 0 "nth-")) (lim/tbl-has? ";lang;dir;host;" nm)) (fx> rp (fx+ ne 1))) (t nil)))
+                                   (t (or pe-ok (lim/tbl-has? ";link;visited;any-link;hover;active;focus;first-child;last-child;empty;root;scope;checked;disabled;enabled;valid;invalid;target;open;host;" nm))))))
+                    (and ok (sup-sel-ok? s (if fn? (fx+ rp 1) ne) n dep top?))))
+                 ((or (fx= b 46) (fx= b 35)) (let ((e (sup-id-end s (fx+ i 1) n))) (and (fx> e (fx+ i 1)) (sup-sel-ok? s e n dep top?))))
+                 ((and (fx= b 40) (not (fx= i 0))) nil)
+                 ((fx>= (bytes-find-byte ";!@$%^&={}</?~" 0 b) 0) (and (fx= b 126) (fx> i 0) (fx< (fx+ i 1) n) (sup-sel-ok? s (fx+ i 1) n dep top?)))
+                 (t (sup-sel-ok? s (fx+ i 1) n dep top?)))))))
+  ;; Evaluate `@supports` functional feature `fn(arg)` (`1`=supported, `0`=unsupported/`<general-enclosed>`, `-1`=unbalanced).
+  (def c4-sup-fn-eval ((fn str) (arg str)) -> i64
+    (if (not (w17/v17-delims-ok? arg 0 (len arg) nil)) -1
+      (let* ((a (w17/v17-trim arg)) (an (len a)) (lo (bytes-ascii-downcase a)) (fk (c4-tab-k "|at-rule=1|font-format=2|font-tech=3|selector=4|" fn 0)))
+        (if (cond ((fx= fk 1) (and (fx> an 1) (fx= (lim/lim-b-at lo 0) 64) (lim/tbl-has? ";media;supports;layer;keyframes;font-face;import;charset;namespace;page;container;scope;property;" (sub lo 1 an))))
+                  ((fx= fk 2) (lim/tbl-has? ";opentype;truetype;woff;woff2;collection;embedded-opentype;svg;" lo))
+                  ((fx= fk 3) (lim/tbl-has? ";features-opentype;color-colrv0;color-colrv1;color-svg;color-sbix;color-cbdt;variations;palettes;" lo))
+                  ((fx= fk 4) (and (fx> an 0) (fx< (bytes-find-byte ">+~" 0 (lim/lim-b-at a 0)) 0) (fx< (bytes-find-byte ">+~" 0 (lim/lim-b-at a (fx- an 1))) 0) (sup-sel-ok? a 0 an 0 t)))
+                  (t nil)) 1 0)))))
