@@ -1,7 +1,7 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13M).
-;;; Byte-op and DB-create dispatch plans and JNI preambles, open-variant prechecks and selection with
-;;; AdmOpenOpts/AdmOpenOptsV2 layout planning, sealed-key copy planning with AdmSealKeyConfig layout, and scalar
-;;; entrypoint prechecks and result maps for `ext/db_mobile/android/adm_jni.c`.
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13O).
+;;; Byte-op and DB-create dispatch plans and JNI preambles, open prechecks with the AdmOpenOptsV2 layout, sealed-key
+;;; copy planning with the AdmSealKeyConfig layout, and scalar entrypoint prechecks and result maps for
+;;; `ext/db_mobile/android/adm_jni.c`.
 ;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android.
 
 ;; Byte-op flag table indexed by kind 0..9 (exec, write, ckpt, sync-durable, sync-seal, sync-open, sync-pass,
@@ -38,59 +38,35 @@
     (if (and (!= (bit-and fl 128) 0) (< x 0)) (return -1))
     (return 0)))
 
-;; Open JNI precheck for mode 1=plain, 2=opts, 3=opts2, 4=sealed and out_flags length `out_len` (0 for NULL):
-;; io[0] = status write width (3, or for a short non-plain array 1 when sealed and 0 otherwise); returns 0, or -1
-;; fail-closed on a NULL io, bad mode, short non-plain out_flags, or mmap/opts2 verify/fmt outside 0..2.
-(def adm_jni_s_open_pre ((mode i64) (out_len i64) (mmap i64) (verify i64) (fmt i64) (io (ptr i64 mut))) -> i64
+;; adm_core.h AdmOpenOptsV2 (40B); `defs` and `defs_len` point at the copied search defs, 0 for none.
+(struct-layout AdmJniOpenOpts
+  (size u32) (abi u32) (rw u32) (mmap u32) (defs u64) (defs_len u64) (verify u32) (fmt u32))
+
+;; Open JNI precheck and option plan for mode 1=plain, 2=opts, 3=sealed and out_flags length `out_len` (0 for NULL):
+;; io[0] = status write width (3, or for a short non-plain array 1 when sealed and 0 otherwise). Returns 0 with `u`
+;; filled as an AdmOpenOptsV2 without search defs (the shell attaches them once copied) and any nonzero `req_w` as 1;
+;; or -1 with `u` untouched on a NULL io, NULL or short `u`, bad mode, short non-plain out_flags, or an mmap, verify,
+;; or fmt outside 0..2.
+(def adm_jni_s_open_pre ((u (slice u8 mut)) (mode i64) (out_len i64) (req_w i64) (mmap i64) (verify i64) (fmt i64)
+                         (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)
-  (if (or (< mode 1) (> mode 4)) (return -1))
+  (if (or (slice-null? u) (< (len u) 40) (< mode 1) (> mode 3)) (return -1))
   (if (and (!= mode 1) (< out_len 3))
     (progn
-      (if (= mode 4) (ptr-put-i64! io 0 1))
+      (if (= mode 3) (ptr-put-i64! io 0 1))
       (return -1)))
   (ptr-put-i64! io 0 3)
-  (if (or (u> mmap 2) (and (= mode 3) (or (u> verify 2) (u> fmt 2)))) (return -1))
+  (if (or (u> mmap 2) (u> verify 2) (u> fmt 2)) (return -1))
+  (field-put! AdmJniOpenOpts size u 0 40)
+  (field-put! AdmJniOpenOpts abi u 0 2)
+  (field-put! AdmJniOpenOpts rw u 0 (if (!= req_w 0) 1 0))
+  (field-put! AdmJniOpenOpts mmap u 0 mmap)
+  (field-put! AdmJniOpenOpts defs u 0 0)
+  (field-put! AdmJniOpenOpts defs_len u 0 0)
+  (field-put! AdmJniOpenOpts verify u 0 verify)
+  (field-put! AdmJniOpenOpts fmt u 0 fmt)
   (return 0))
-
-;; Fill AdmOpenOptsV2 (40B: size@0, abi@4, rw@8, mmap@12, defs@16, defs_len@24, verify@32, fmt@36) into `u`;
-;; returns 0, or -1 fail-closed on a NULL or short `u`.
-(def adm_jni_s_put_opts2 ((u (slice u8 mut)) (req_w i64) (mmap i64) (verify i64) (fmt i64) (defs i64)
-                          (defs_len i64)) -> i64
-  (if (or (slice-null? u) (< (len u) 40)) (return -1))
-  (put-u32! u 0 40)
-  (put-u32! u 4 2)
-  (put-u32! u 8 req_w)
-  (put-u32! u 12 mmap)
-  (put-u64! u 16 defs)
-  (put-u64! u 24 defs_len)
-  (put-u32! u 32 verify)
-  (put-u32! u 36 fmt)
-  (return 0))
-
-;; Pick the core open entry for mode 1=plain, 2=opts, 3=opts2, 4=sealed given the weak-symbol mask `have`
-;; (1=opts, 2=opts2, 4=sealed), downgrading default-only opts2 to opts and filling AdmOpenOpts (24B: rw@0,
-;; mmap@4, defs@8, defs_len@16) or AdmOpenOptsV2 into the 40B union `u`; returns the mode to call or rc < 0
-;; (-1 fail-closed on a NULL or short `u` or out-of-range argument).
-(def adm_jni_s_open_plan ((u (slice u8 mut)) (mode i64) (have i64) (req_w i64) (mmap i64) (verify i64) (fmt i64)
-                          (defs i64) (defs_len i64)) -> i64
-  (if (or (slice-null? u) (< (len u) 40) (< mode 1) (> mode 4)) (return -1))
-  (if (or (< req_w 0) (> req_w 1) (< mmap 0) (> mmap 2) (< verify 0) (> verify 2) (< fmt 0) (> fmt 2)) (return -1))
-  (if (or (< defs_len 0) (and (= defs 0) (!= defs_len 0))) (return -1))
-  (if (= mode 1) (return 1))
-  (if (= mode 4) (return (if (!= (bit-and have 4) 0) 4 -17)))
-  (if (and (= mode 3) (!= (bit-and have 2) 0))
-    (progn
-      (call-leaf adm_jni_s_put_opts2 u req_w mmap verify fmt defs defs_len)
-      (return 3)))
-  (if (and (!= (bit-and have 1) 0) (or (= mode 2) (and (= verify 0) (= fmt 0))))
-    (progn
-      (put-u32! u 0 req_w)
-      (put-u32! u 4 mmap)
-      (put-u64! u 8 defs)
-      (put-u64! u 16 defs_len)
-      (return 2)))
-  (return -12))
 
 ;; Plan sealed-key copies into AdmJniSealKeys `k` from Java lengths lens[0..2] (did, ar, sy; 0 or -1 = NULL array):
 ;; checks u60 group_id/min_gen, then did/ar (32B required) and sy (32B, or absent/empty to skip) in order, and
