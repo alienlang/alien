@@ -28,7 +28,6 @@ import android.view.Window;
 import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.EditorInfo;
-import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -704,14 +703,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 Switch sw = new Switch(context);
                 final ToggleState ts = new ToggleState();
                 tgRef = ts;
-                sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                        if (ts.suppressCallback || ts.handlerId == 0L || toggleListener == null) {
-                            return;
-                        }
-                        toggleListener.onToggle(id, ts.handlerId, isChecked, ts.viewEpoch);
-                    }
+                sw.setOnCheckedChangeListener((button, checked) -> {
+                    if (ts.suppressCallback || ts.handlerId == 0L || toggleListener == null) return;
+                    toggleListener.onToggle(id, ts.handlerId, checked, ts.viewEpoch);
                 });
                 v = sw;
                 break;
@@ -1608,6 +1602,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
                 (rec.alphaEndAction != null ? 1 : 0) | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0),
                 rec.dirtyFlags, propOut);
+            // Alpha plan: 1 cancel, 2 set, 4 animate, ap >>> 3 gives the new dirty flags.
             if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
             if (nodes.get(id) != rec || rec.view != v) return;
             if ((ap & 2) != 0) v.setAlpha(targetA);
@@ -1933,87 +1928,54 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    /** Apply one tagged bind action. Only tap and toggle change accessibility stop eligibility. */
     @Override
-    public void bindEvent(final long id, int eventKind, final long handlerId, final long viewEpoch) {
+    public void bindEvent(long id, int eventKind, long handlerId, long viewEpoch) {
         checkUiThread();
         NodeRecord rec = nodes.get(id);
         if (rec == null) return;
         View v = rec.view;
-        switch (eventKind) {
-            case AmProtocol.EV_TAP: {
-                View tapTarget = AndroidViewTypes.semanticView(rec);
-                rec.setFlag(TextMeasureCache.NF_HAS_BOUND_TAP, handlerId != 0L);
-                if (handlerId != 0L) {
-                    final long boundIncarnation = rec.incarnation;
-                    final View boundView = rec.view;
-                    tapTarget.setOnClickListener(new View.OnClickListener() {
-                        @Override
-                        public void onClick(View view) {
-                            if (tapListener != null) {
-                                tapListener.onTap(id, handlerId, viewEpoch);
-                            }
-                            NodeRecord cur = nodes.get(id);
-                            if (cur == rec && cur.incarnation == boundIncarnation
-                                    && cur.view == boundView && ValueAnimator.areAnimatorsEnabled()
-                                    && TextMeasureCache.xformOp(cur.state, 2,
-                                        cur.transformAnimator != null ? 1 : 0, 0, 0, 0, 0, null) != 0) {
-                                AndroidViewChromeStyle.startFeedbackScale(cur, 0.94f, 180L);
-                            }
-                        }
-                    });
-                } else {
-                    tapTarget.setOnClickListener(null);
-                    tapTarget.setClickable(false);
-                }
-                rec.setDirty(AndroidViewTypes.DIRTY_TAP, handlerId != 0L
-                    || (tapTarget instanceof PooledButton && ((PooledButton) tapTarget).defaultClickable));
-                if (rec.textField != null) {
-                    TextMeasureCache.textRevOp(rec.textField.rev, 3, 1, handlerId, viewEpoch);
-                }
-                AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
-                break;
+        View target = AndroidViewTypes.semanticView(rec);
+        AlienScrollView sv = rec.scrollView;
+        int flags = (sv != null ? 1 : 0) | (rec.textField != null ? 2 : 0)
+            | (target instanceof PooledButton && ((PooledButton) target).defaultClickable ? 4 : 0);
+        // act: 1/2 drop/set touch, 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap (8: recycle dirty), 9 tap.
+        int act = TextMeasureCache.gestureOp(rec.binds, 6, eventKind, handlerId, viewEpoch, flags, 1, null) - 256;
+        if (act < 0 || act > 9 || (act == 3 && sv == null) || (act == 4 && rec.textField == null)) {
+            throw new UnsatisfiedLinkError("Invalid SDK bind plan");
+        }
+        if (act == 1 || act == 2) {
+            AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, act == 2, gestureHost);
+        } else if (act == 3) {
+            sv.scrollHandlerId = handlerId;
+            sv.scrollViewEpoch = viewEpoch;
+            sv.bindIncarnation = ++nextScrollBindIncarnation;
+        } else if (act == 4) {
+            /* Stores the change binding; the field is enabled iff PROP_ENABLED and a handler is bound. */
+            int enabled = TextMeasureCache.textRevOp(rec.textField.rev, 3, 0, handlerId, viewEpoch);
+            if (enabled >= 0 && v instanceof EditText) v.setEnabled(enabled == 1);
+        } else if (act == 5 || act == 6) {
+            rec.setFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE, act == 6);
+            if (rec.toggle != null) {
+                rec.toggle.handlerId = handlerId;
+                rec.toggle.viewEpoch = viewEpoch;
             }
-            case AmProtocol.EV_LONG_PRESS:
-            case AmProtocol.EV_SWIPE:
-            case AmProtocol.EV_REFRESH:
-            case AmProtocol.EV_DISMISS_MODAL: {
-                /* am_sdk_s_gesture_op 1: 2 = dismiss stored, else 1 iff any gesture handler is still bound. */
-                int bound = TextMeasureCache.gestureOp(rec.binds, 1, eventKind, handlerId, viewEpoch, 0L, 0L, null);
-                if (bound == 0 || bound == 1) {
-                    AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, bound == 1, gestureHost);
+            AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
+        } else if (act >= 7) {
+            rec.setFlag(TextMeasureCache.NF_HAS_BOUND_TAP, act == 9);
+            long incarnation = rec.incarnation;
+            target.setOnClickListener(act != 9 ? null : view -> {
+                if (tapListener != null) tapListener.onTap(id, handlerId, viewEpoch);
+                if (nodes.get(id) != rec || rec.incarnation != incarnation || rec.view != v) return;
+                if (ValueAnimator.areAnimatorsEnabled() && TextMeasureCache.xformOp(
+                        rec.state, 2, rec.transformAnimator != null ? 1 : 0, 0, 0, 0, 0, null) != 0) {
+                    AndroidViewChromeStyle.startFeedbackScale(rec, 0.94f, 180L);
                 }
-                break;
-            }
-            case AmProtocol.EV_SCROLL: {
-                AlienScrollView sv = rec.scrollView;
-                if (sv != null) {
-                    sv.scrollHandlerId = handlerId;
-                    sv.scrollViewEpoch = viewEpoch;
-                    sv.bindIncarnation = ++nextScrollBindIncarnation;
-                }
-                break;
-            }
-            case AmProtocol.EV_TEXT_CHANGE: {
-                /* Stores the change binding; the field is enabled iff PROP_ENABLED and a handler is bound. */
-                int enabled = (rec.textField != null)
-                    ? TextMeasureCache.textRevOp(rec.textField.rev, 3, 0, handlerId, viewEpoch) : -1;
-                if (enabled >= 0 && v instanceof EditText) {
-                    v.setEnabled(enabled == 1);
-                }
-                break;
-            }
-            case AmProtocol.EV_TOGGLE: {
-                rec.setFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE, handlerId != 0L);
-                ToggleState ts = rec.toggle;
-                if (ts != null) {
-                    ts.handlerId = handlerId;
-                    ts.viewEpoch = viewEpoch;
-                }
-                AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
-                break;
-            }
-            default:
-                break;
+            });
+            if (act != 9) target.setClickable(false);
+            rec.setDirty(AndroidViewTypes.DIRTY_TAP, act != 7);
+            if (rec.textField != null) TextMeasureCache.textRevOp(rec.textField.rev, 3, 1, handlerId, viewEpoch);
+            AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
         }
     }
 
