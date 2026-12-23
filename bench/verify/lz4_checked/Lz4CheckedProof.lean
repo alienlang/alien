@@ -141,8 +141,9 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
   exact meta_write_ref mt hm s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 0 (by omega) (by omega)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
-    lz4_checked_lz4_meta_rc_typed (lz4_checked_meta_fail_typed mt e) = e :=
-  meta_write_rc mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+    lz4_checked_lz4_meta_rc_typed (lz4_checked_meta_fail_typed mt e) = e := by
+  unfold lz4_checked_meta_fail_typed
+  exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
 
 private theorem u8Len_set (xs : List Int) (i v : Int) :
     aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by
