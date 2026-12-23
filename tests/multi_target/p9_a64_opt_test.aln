@@ -34,6 +34,13 @@
   (let ((r (p9-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
+;; Find an objdump binary supporting AArch64 Mach-O disassembly (multi-format GNU objdump or llvm-objdump), or return "".
+(def- p9-find-macho-objdump ((od str)) -> str !exec
+  (let ((r (p9-sh (cat "if [ -n \"" od "\" ] && \"" od "\" --info 2>&1 | grep -qi mach-o; then echo \"" od "\"; exit 0; fi; "
+                       "for b in llvm-objdump /opt/llvm/bin/llvm-objdump /usr/bin/llvm-objdump; do "
+                       "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --version 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; done"))))
+    (s/trim (nth 1 r))))
+
 ;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
 (def- p9-find-qemu () -> str !exec
   (let ((r (p9-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
@@ -313,28 +320,35 @@
        "(export-c \"p9_pick\" pick ((a f64) (b f64)) -> f64)\n"))
 
 ;; One object target check: build, parse headers, and require fmov #imm, movi/fmov-xzr zero and pool relocations.
-(def- p9-obj-one ((st any) (od str) (tmp str) (src str) (tgt str) (reloc-pat str)) -> any (!io !exec)
+(def- p9-obj-one ((st any) (od str) (tmp str) (src str) (tgt str) (reloc-pat str)) -> any (!io !fs !exec)
   (let* ((o (cat tmp "/lib_" tgt ".o"))
+         (df (cat o ".dis"))
          (r (sys-exec (list "build/alien" "--file" src "-O2" "--lib" "--target" tgt "--out-obj" o) ""))
-         (dc (cat "\"" od "\" -dr \"" o "\""))
-         (hdr-ok (and (fx= (nth 0 r) 0) (fx= (nth 0 (p9-sh (cat "\"" od "\" -h \"" o "\" >/dev/null"))) 0)))
-         (fimm (if hdr-ok (p9-count dc "fmov\\s+d[0-9]+, #") 0))
-         (zero (if hdr-ok (p9-count dc "movi\\s+v[0-9]+\\.2d, #0x0") 0))
-         (pool (if hdr-ok (p9-count (cat dc " | grep -A4 -E 'adrp\\s+x16' | grep -B3 -E 'ldur\\s+d[0-9]+, \\[x16\\]'") reloc-pat) 0)))
+         (hdr-ok (and (fx= (nth 0 r) 0) (fx= (nth 0 (sys-exec (list od "-h" o) "")) 0)))
+         (dr (if hdr-ok (sys-exec (list od "-dr" o) "") (list 1 "" "")))
+         (dis-ok (and hdr-ok (fx= (nth 0 dr) 0)))
+         (_wd (if dis-ok (write-file df (nth 1 dr)) nil))
+         (dc (cat "cat \"" df "\""))
+         (fimm (if dis-ok (p9-count dc "fmov\\s+d[0-9]+, #") 0))
+         (zero (if dis-ok (p9-count dc "movi\\s+v[0-9]+\\.2d, #(0x)?0+([[:space:]]|$)|movi\\.2d\\s+v[0-9]+, #(0x)?0+([[:space:]]|$)") 0))
+         (pool (if dis-ok (p9-count (cat dc " | grep -A4 -E 'adrp\\s+x16' | grep -B4 -E 'ldur\\s+d[0-9]+, \\[x16\\]'") reloc-pat) 0)))
     (p9-check st (cat tgt " object: valid headers, fmov #imm, movi #0, pool " reloc-pat " + ldur d")
-      (and hdr-ok (fx> fimm 0) (fx> zero 0) (fx> pool 0))
-      (cat "rc=" (str (nth 0 r)) " fimm=" (str fimm) " zero=" (str zero) " pool=" (str pool) " " (nth 2 r)))))
+      (and dis-ok (fx> fimm 0) (fx> zero 0) (fx> pool 0))
+      (cat "rc=" (str (nth 0 r)) " dis-rc=" (str (nth 0 dr)) " fimm=" (str fimm) " zero=" (str zero) " pool=" (str pool) " " (nth 2 r)))))
 
 ;; ELF (Linux, Android) and Mach-O (Darwin, iOS simulator) objects carry the f64 constant forms with correct relocations.
 (def- p9-test-objs ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
-  (if (fx= (len od) 0)
-    (p9-record st "SKIP" "ELF + Mach-O object checks: aarch64 objdump not found")
-    (let* ((src (cat tmp "/p9lib.aln"))
-           (_w (write-file src (p9-lib-src)))
-           (s1 (p9-obj-one st od tmp src "aarch64-linux" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC"))
-           (s2 (p9-obj-one s1 od tmp src "aarch64-linux-android" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC"))
-           (s3 (p9-obj-one s2 od tmp src "aarch64-apple-darwin" "PAGE21|PGOFF12")))
-      (p9-obj-one s3 od tmp src "aarch64-apple-ios-sim" "PAGE21|PGOFF12"))))
+  (let* ((src (cat tmp "/p9lib.aln"))
+         (mod (p9-find-macho-objdump od))
+         (_w (if (or (fx> (len od) 0) (fx> (len mod) 0)) (write-file src (p9-lib-src)) nil))
+         (s2 (if (fx= (len od) 0)
+               (p9-record st "SKIP" "ELF object checks (linux, android): aarch64 objdump not found")
+               (let ((s1 (p9-obj-one st od tmp src "aarch64-linux" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC")))
+                 (p9-obj-one s1 od tmp src "aarch64-linux-android" "ADR_PREL_PG_HI21|ADD_ABS_LO12_NC")))))
+    (if (fx= (len mod) 0)
+      (p9-record s2 "SKIP" "Mach-O object checks (darwin, ios-sim): Mach-O objdump not found")
+      (let ((s3 (p9-obj-one s2 mod tmp src "aarch64-apple-darwin" "PAGE21|PGOFF12|PAGEOFF12")))
+        (p9-obj-one s3 mod tmp src "aarch64-apple-ios-sim" "PAGE21|PGOFF12|PAGEOFF12")))))
 
 ;; Peephole disassembly on a linked AArch64 ELF of the NHR program: cbz/cbnz zero tests and ldp/stp pairs survive.
 (def- p9-test-peep-disasm ((st any) (od str) (tmp str)) -> any (!io !fs !exec)
