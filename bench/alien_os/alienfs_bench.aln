@@ -8,6 +8,8 @@
 ;;; Light/Dark SVGs (bench/alien_os/alienfs_bench_{light,dark}.svg).
 ;;; Usage: alienfs_bench.aln [--render-only | --check [--freestanding] | --freestanding | --native-worker]
 
+(import os_bench_stats :as stats)
+(import os_bench_artifacts :as art)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -45,34 +47,6 @@
   (if (fx>= i k)
     acc
     (make-payloads-1k (fx+ i 1) k (vec-push acc (make-payload 1024 (fx+ 700 i))))))
-
-;; Insert `x` into a sorted ascending list of f64 samples.
-(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond
-    ((null xs) (list x))
-    ((not (f64> x (car xs))) (cons x xs))
-    (t (cons (car xs) (insert-f64 x (cdr xs))))))
-
-;; Sort a list of f64 samples ascending.
-(def- sort-f64 ((xs (list f64))) -> (list f64)
-  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
-
-;; Return percentile (num/den, e.g. 50/100 or 99/100) from a sorted f64 list.
-(def- pct-f64 ((sorted (list f64)) (num i64) (den i64)) -> f64
-  (let* ((n (len sorted))
-         (idx (if (fx<= n 1) 0 (fx/ (fx* (fx- n 1) num) den))))
-    (nth idx sorted)))
-
-;; Round non-negative f64 to 2 decimal places.
-(def- round2 ((v f64)) -> f64
-  (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
-
-;; Format non-negative f64 to exact 2 decimal places in pure ASCII.
-(def- fmt2 ((v f64)) -> str
-  (let* ((sc (int (f64+ (f64* v 100.0) 0.5)))
-         (whole (fx/ sc 100))
-         (frac (fxmod sc 100)))
-    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
 
 ;; Format non-negative whole KiB (rounded) from byte count `b` (or "n/a" if negative).
 (def- fmt-kib0 ((b i64)) -> str
@@ -350,7 +324,7 @@
 (def- sample-loop ((name str) (fn (fn (i64) i64)) (batch i64) (k i64) (chk (fn (i64 i64) bool))
                    (acc (list f64)) (sink i64)) -> (pair (list f64) i64) !io
   (if (fx<= k 0)
-    (cons (sort-f64 acc) sink)
+    (cons (stats/sort-f64 acc) sink)
     (let* ((t0 (sys-time-ns))
            (rv (fn batch))
            (dt (fx- (sys-time-ns) t0)))
@@ -365,11 +339,11 @@
   (let* ((s0 (warmup-loop name fn batch warm chk 0))
          (pr (sample-loop name fn batch samples chk nil s0))
          (sorted (car pr))
-         (p50 (round2 (pct-f64 sorted 50 100)))
-         (p99 (round2 (pct-f64 sorted 99 100)))
+         (p50 (stats/round2 (stats/pct-f64 sorted 50 100)))
+         (p99 (stats/round2 (stats/pct-f64 sorted 99 100)))
          (kind (if (fx= batch 1) "per_op" "batch_mean"))
          (m (map "p50_ns" p50 "p99_ns" p99
-                 "p50_us" (round2 (f64/ p50 1000.0)) "p99_us" (round2 (f64/ p99 1000.0))
+                 "p50_us" (stats/round2 (f64/ p50 1000.0)) "p99_us" (stats/round2 (f64/ p99 1000.0))
                  "p99_kind" kind
                  "samples" samples "batch" batch "sink" (cdr pr))))
     (if (fx> tgt-p50 0)
@@ -436,7 +410,7 @@
          (map "p50" (get fl-sample "p50_us") "p99" (get fl-sample "p99_us")
               "samples" 100 "p99_kind" "per_op")
          "log_flush_physical_prog_bytes" fl-phys-bytes
-         "log_flush_write_amp" (round2 (f64/ (f64 fl-phys-bytes) 1024.0))
+         "log_flush_write_amp" (stats/round2 (f64/ (f64 fl-phys-bytes) 1024.0))
          "log_flush_write_amp_includes_aosb" (jbool t)
          "log_flush_write_amp_note"
          "physical programmed bytes (log record + padding + dual AOSB superblock slots) / 1024 B newly durable entry payload"
@@ -583,8 +557,8 @@
          (nw (if (fx< nw0 6) 6 nw0))
          (ww (if (fx< ww0 6) 6 ww0)))
     (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
-         "  <text x=\"20\" y=\"" (str (fx+ y 19)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">" an ": " (fmt2 nv) " " unit "</text>\n"
-         "  <text x=\"366\" y=\"" (str (fx+ y 19)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" on ": " (fmt2 wv) " " unit "</text>\n"
+         "  <text x=\"20\" y=\"" (str (fx+ y 19)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">" an ": " (stats/fmt2 nv) " " unit "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 19)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" on ": " (stats/fmt2 wv) " " unit "</text>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"" (str nw) "\" height=\"8\" rx=\"4\" fill=\"" al "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 37)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
@@ -654,76 +628,12 @@
   (let ((pr (json/parse raw)))
     (if (car pr) (cdr pr) (error (cat "alienfs_bench: failed to parse " what ": " (str (cdr pr)))))))
 
-;; Return true iff `s` at index `i` starts a valid XML named entity (&amp;, &lt;, &gt;, &quot;, &apos;).
-(def- xml-entity-ok-p ((s str) (i i64)) -> bool
-  (or (and (fx<= (fx+ i 5) (len s)) (equal (sub s i (fx+ i 5)) "&amp;"))
-      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&lt;"))
-      (and (fx<= (fx+ i 4) (len s)) (equal (sub s i (fx+ i 4)) "&gt;"))
-      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&quot;"))
-      (and (fx<= (fx+ i 6) (len s)) (equal (sub s i (fx+ i 6)) "&apos;"))))
-
-;; Scan XML element name bytes starting at `i` and return end index.
-(def- xml-scan-name ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((b (byte s i)))
-      (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-              (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx= b 58))
-        (xml-scan-name s (fx+ i 1))
-        i))))
-
-;; Scan XML tag attributes from `i` to closing '>' verifying balanced quotes and entities; return '>' index or -1.
-(def- xml-scan-tag-end ((s str) (i i64) (in-q bool)) -> i64
-  (if (fx>= i (len s))
-    -1
-    (let ((b (byte s i)))
-      (cond
-        ((fx= b 34) (xml-scan-tag-end s (fx+ i 1) (not in-q)))
-        ((and (not in-q) (fx= b 62)) i)
-        ((fx= b 60) -1)
-        ((and (fx= b 38) (not (xml-entity-ok-p s i))) -1)
-        (t (xml-scan-tag-end s (fx+ i 1) in-q))))))
-
-;; Pure-Alien XML single-root tag-balance and entity well-formedness loop over `s`.
-(def- xml-wf-loop ((s str) (i i64) (stk (list str)) (roots i64)) -> bool
-  (if (fx>= i (len s))
-    (and (fx= roots 1) (null stk))
-    (let ((b (byte s i)))
-      (cond
-        ((fx= b 38) (if (and (not (null stk)) (xml-entity-ok-p s i)) (xml-wf-loop s (fx+ i 1) stk roots) nil))
-        ((fx= b 62) nil)
-        ((not (fx= b 60))
-         (if (and (null stk) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
-           nil
-           (xml-wf-loop s (fx+ i 1) stk roots)))
-        ((fx>= (fx+ i 1) (len s)) nil)
-        ((fx= (byte s (fx+ i 1)) 47)
-         (let* ((ne (xml-scan-name s (fx+ i 2)))
-                (ename (sub s (fx+ i 2) ne)))
-           (if (or (fx= ne (fx+ i 2)) (fx>= ne (len s)) (not (fx= (byte s ne) 62))
-                   (null stk) (not (equal (car stk) ename)))
-             nil
-             (xml-wf-loop s (fx+ ne 1) (cdr stk) roots))))
-        (t
-         (let* ((ne (xml-scan-name s (fx+ i 1)))
-                (ename (sub s (fx+ i 1) ne))
-                (gt (xml-scan-tag-end s ne nil))
-                (nroots (if (null stk) (fx+ roots 1) roots)))
-           (if (or (fx= ne (fx+ i 1)) (fx< gt 0) (fx> nroots 1))
-             nil
-             (let ((self-close (fx= (byte s (fx- gt 1)) 47)))
-               (if self-close
-                 (xml-wf-loop s (fx+ gt 1) stk nroots)
-                 (xml-wf-loop s (fx+ gt 1) (cons ename stk) nroots))))))))))
-
 ;; Return true iff `raw` is well-formed XML with single root <svg ...>...</svg>, width="390", and viewBox="0 0 386 ...".
 (def- svg-xml-valid-p ((raw str)) -> bool
   (let ((tr (s/trim raw)))
-    (and (s/starts-with tr "<svg ")
-         (s/ends-with tr "</svg>")
-         (s/contains tr "width=\"390\"")
+    (and (s/contains tr "width=\"390\"")
          (s/contains tr "viewBox=\"0 0 386 ")
-         (xml-wf-loop tr 0 nil 0))))
+         (art/svg-well-formed-p tr))))
 
 ;; Render both Light and Dark SVGs from `bench/alien_os/alienfs_results.json`.
 (def- run-render-only () -> i64 (!io !fs !fs-ro)
@@ -810,8 +720,8 @@
              (flag (get-or m "s2_le_1x_c11" nil))
              (ok (and (fixnump (get-or m "iters" nil)) (fx= (get m "iters") (get (s2-iters) (at sp 2)))
                       (fixnump (get-or m "samples" nil)) (fx>= (get m "samples") 20)
-                      (not (f64> (f64- ratio (round2 (f64/ s50 c50))) 0.011))
-                      (not (f64< (f64- ratio (round2 (f64/ s50 c50))) -0.011))
+                      (not (f64> (f64- ratio (stats/round2 (f64/ s50 c50))) 0.011))
+                      (not (f64< (f64- ratio (stats/round2 (f64/ s50 c50))) -0.011))
                       (json/json-bool-p flag) (eq (json/json-true-p flag) (not (f64> s50 c50))))))
         (if ok t (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " failed iters/samples/ratio/flag check")) nil)))
       (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " missing or invalid s2_ns/c11_o3_ns")) nil))))
@@ -993,8 +903,8 @@
          (mx (if (f64> wp99 np99) wp99 np99))
          (sc (cond ((not (f64< mx 1000000.0)) 1000000.0) ((not (f64< mx 1000.0)) 1000.0) (t 1.0)))
          (un (cond ((not (f64< mx 1000000.0)) "ms") ((not (f64< mx 1000.0)) "us") (t "ns"))))
-    (print (cat label " | Native p50/p99=" (fmt2 (f64/ np50 sc)) "/" (fmt2 (f64/ np99 sc)) " " un
-                " | Wasm32 p50/p99=" (fmt2 (f64/ wp50 sc)) "/" (fmt2 (f64/ wp99 sc)) " " un))
+    (print (cat label " | Native p50/p99=" (stats/fmt2 (f64/ np50 sc)) "/" (stats/fmt2 (f64/ np99 sc)) " " un
+                " | Wasm32 p50/p99=" (stats/fmt2 (f64/ wp50 sc)) "/" (stats/fmt2 (f64/ wp99 sc)) " " un))
     0))
 
 ;; Annotate footprint tier `k` in `fp` with Section 6.2 `target_gz_bytes`, `target_text_bytes`, and `target_met`.
@@ -1615,13 +1525,13 @@
 
 ;; Build one leaf's S2 vs C11 result map from raw samples.
 (def- s2-leaf-result ((sp (vec str)) (st (map str (list f64)))) -> (map str any)
-  (let* ((ss (sort-f64 (get st (cat "s2_" (at sp 0)))))
-         (cs (sort-f64 (get st (cat "c_" (at sp 0)))))
-         (s50 (round2 (pct-f64 ss 50 100))) (c50 (round2 (pct-f64 cs 50 100))))
+  (let* ((ss (stats/sort-f64 (get st (cat "s2_" (at sp 0)))))
+         (cs (stats/sort-f64 (get st (cat "c_" (at sp 0)))))
+         (s50 (stats/round2 (stats/pct-f64 ss 50 100))) (c50 (stats/round2 (stats/pct-f64 cs 50 100))))
     (map "iters" (get (s2-iters) (at sp 2)) "samples" (len ss)
-         "s2_ns" (map "p50" s50 "p99" (round2 (pct-f64 ss 99 100)))
-         "c11_o3_ns" (map "p50" c50 "p99" (round2 (pct-f64 cs 99 100)))
-         "s2_over_c11_p50" (round2 (f64/ s50 (if (f64> c50 0.0) c50 1.0)))
+         "s2_ns" (map "p50" s50 "p99" (stats/round2 (stats/pct-f64 ss 99 100)))
+         "c11_o3_ns" (map "p50" c50 "p99" (stats/round2 (stats/pct-f64 cs 99 100)))
+         "s2_over_c11_p50" (stats/round2 (f64/ s50 (if (f64> c50 0.0) c50 1.0)))
          "s2_le_1x_c11" (jbool (not (f64> s50 c50))))))
 
 ;; Collect per-leaf result maps for `specs` into `m`.
@@ -1633,7 +1543,7 @@
 (def- strict-ratio ((label str) (num f64) (den f64)) -> f64
   (if (not (and (finite-pos-p num) (finite-pos-p den)))
     (error (cat "alienfs_rivals: invalid non-positive/non-finite metric for " label))
-    (round2 (f64/ num den))))
+    (stats/round2 (f64/ num den))))
 
 ;; Compile and run honest matched-workload SQLite3 rival benchmarks; only missing gcc or libsqlite3 skips.
 (def- run-rivals-vs-sqlite3 ((n-ops (map str any)) (afs-q-ns f64) (afs-vrs-ns f64)) -> (map str any) (!io !fs !fs-ro !exec !try)
@@ -1683,8 +1593,8 @@
                              (q-per-hit (f64/ afs-q-ns 20.0)))
                         (put (put (put (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c")
                                                            "c_flags" "-O3 -std=c11 -lsqlite3")
-                                                      "alienfs_query_tag_100obj_p50_ns" (round2 afs-q-ns))
-                                                 "alienfs_volatile_read_snap_100obj_p50_ns" (round2 afs-vrs-ns))
+                                                      "alienfs_query_tag_100obj_p50_ns" (stats/round2 afs-q-ns))
+                                                 "alienfs_volatile_read_snap_100obj_p50_ns" (stats/round2 afs-vrs-ns))
                                             "method_note"
                                             (cat "AlienFS runs on 4 KiB sparse RAM backend (no-op flush) with SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror AOSB + Proven Access; SQLite3 :memory: runs in-RAM without cryptographic hashing; SQLite3 WAL (synchronous=NORMAL, no per-commit fsync) runs on " wk " with 100 samples each. Both dual-mirror AOSB-encoded CoW snapshot (snapshot_100obj, volatile sparse RAM readback) and opaque volatile O(1) CoW metadata ReadView pin (volatile_read_snap_100obj, zero media write; rows queried via Root-13/PolicyFloor/Root-9 os-fs-query-exec-on-view) are reported against SQLite3 prepared WAL read-mark acquisition (BEGIN / SELECT 1 LIMIT 1 / COMMIT). SQLite3 100-row table copy is reported separately under different_semantics_comparisons."))
                                        "speedup_vs_sqlite3"
@@ -1698,13 +1608,13 @@
                                   (map "snapshot_100obj_vs_mem_table_copy" (strict-ratio "snapshot_100obj_vs_mem_table_copy" sq-sn-cp afs-sn)
                                        "snapshot_table_copy_note" "AlienFS pins O(1) Merkle root vs SQLite3 INSERT...SELECT materializing 100 rows"
                                        "replay_100x1k_vs_wal_reopen_note"
-                                       (cat "AlienFS verifies 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C (" (fmt2 (f64/ afs-rep 1000000.0))
-                                            " ms) vs SQLite3 post-close checkpointed reopen + B-tree integrity_check without cryptographic hashing (" (fmt2 (f64/ sq-wrep 1000000.0)) " ms)")))
+                                       (cat "AlienFS verifies 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C (" (stats/fmt2 (f64/ afs-rep 1000000.0))
+                                            " ms) vs SQLite3 post-close checkpointed reopen + B-tree integrity_check without cryptographic hashing (" (stats/fmt2 (f64/ sq-wrep 1000000.0)) " ms)")))
                              "gap_analysis"
                              (map "inline_put_1k_vs_mem"
-                                  (cat "Measured live run: op7_inline_put_1k=" (fmt2 (f64/ afs-put 1000.0)) " us (op8 dual-mirror AOSB publish=" (fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (fmt2 (f64/ sq-mput 1000.0)) " us and SQLite3 WAL=" (fmt2 (f64/ sq-wput 1000.0)) " us; AlienFS performs 3x SHA-256 (BlobRef leaf + ObjectMeta + SpaceRoot) + AOSLOG1 CRC-32C + 3x 4 KiB CoW page splice + dual-mirror AOSB readback verification.")
+                                  (cat "Measured live run: op7_inline_put_1k=" (stats/fmt2 (f64/ afs-put 1000.0)) " us (op8 dual-mirror AOSB publish=" (stats/fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (stats/fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (stats/fmt2 (f64/ sq-mput 1000.0)) " us and SQLite3 WAL=" (stats/fmt2 (f64/ sq-wput 1000.0)) " us; AlienFS performs 3x SHA-256 (BlobRef leaf + ObjectMeta + SpaceRoot) + AOSLOG1 CRC-32C + 3x 4 KiB CoW page splice + dual-mirror AOSB readback verification.")
                                   "query_tag_100obj_vs_mem"
-                                  (cat "Measured live run: query_tag_100obj=" (fmt2 (f64/ afs-q-ns 1000.0)) " us (" (fmt2 q-per-hit) " ns/hit across 20 matching rows with pre-sorted postings, Root-13 visibility, PolicyFloor overlay, and Root-9 HWM provenance merge) vs unverified SQLite3 :memory: B-tree index scan=" (fmt2 (f64/ sq-q 1000.0)) " us.")))))))))))))))
+                                  (cat "Measured live run: query_tag_100obj=" (stats/fmt2 (f64/ afs-q-ns 1000.0)) " us (" (stats/fmt2 q-per-hit) " ns/hit across 20 matching rows with pre-sorted postings, Root-13 visibility, PolicyFloor overlay, and Root-9 HWM provenance merge) vs unverified SQLite3 :memory: B-tree index scan=" (stats/fmt2 (f64/ sq-q 1000.0)) " us.")))))))))))))))
 
 ;; Run the live gate plus 10 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
 (def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
@@ -1732,10 +1642,10 @@
 (def- print-s2-summary ((lv (map str any)) (specs (list (vec str)))) -> i64 !io
   (if (null specs) 0
     (let* ((k (at (car specs) 0)) (m (get lv k)))
-      (print (cat "S2 " k " | S2 p50/p99=" (fmt2 (num-f64 (get (get m "s2_ns") "p50"))) "/"
-                  (fmt2 (num-f64 (get (get m "s2_ns") "p99"))) " ns | C11 -O3 p50/p99="
-                  (fmt2 (num-f64 (get (get m "c11_o3_ns") "p50"))) "/" (fmt2 (num-f64 (get (get m "c11_o3_ns") "p99")))
-                  " ns | S2/C11=" (fmt2 (num-f64 (get m "s2_over_c11_p50"))) "x"))
+      (print (cat "S2 " k " | S2 p50/p99=" (stats/fmt2 (num-f64 (get (get m "s2_ns") "p50"))) "/"
+                  (stats/fmt2 (num-f64 (get (get m "s2_ns") "p99"))) " ns | C11 -O3 p50/p99="
+                  (stats/fmt2 (num-f64 (get (get m "c11_o3_ns") "p50"))) "/" (stats/fmt2 (num-f64 (get (get m "c11_o3_ns") "p99")))
+                  " ns | S2/C11=" (stats/fmt2 (num-f64 (get m "s2_over_c11_p50"))) "x"))
       (print-s2-summary lv (cdr specs)))))
 
 ;; Keep publishable prior evidence when a hosted refresh or missing tool would erase it.

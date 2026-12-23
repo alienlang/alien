@@ -9,10 +9,7 @@
 
 (import web.html :as wh)
 (import web.html_escape :as whe)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
+(import web_unit_helpers :only (chk repeat-into))
 
 ;; ---------------------------------------------------------------------------
 ;; Byte-at-a-time reference escapers (independent of the module's fast paths)
@@ -79,7 +76,7 @@
 
 ;; n copies of string s.
 (def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+  (repeat-into s n sb))
 
 ;; Deterministic pseudo-random string of n bytes drawn from alphabet a (LCG seeded by seed).
 (def- rand-str ((a str) (seed i64) (n i64) (sb !strbuf)) -> str
@@ -302,46 +299,39 @@
                    (list (wh/h-el 'table nil
                            (list (wh/h-el 'tbody nil (tree-rows 0 count base name-fn url-fn link-text nil)))))))))))
 
-;; W4 benchmark page pg: streaming output equals the tree output and the known first row.
+;; Run the fast renderer and independent tree reference on the same cells, in that order.
+(def- render-table-pair ((title str) (base i64) (count i64)
+                         (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure)) (link str)) -> (pair str str)
+  (cons (wh/safehtml-bytes (wh/html-render-table-page-safe title base count name-fn url-fn link))
+        (tree-page title base count name-fn url-fn link)))
+
+;; Each W4 row carries the same text input in the page and streaming fixtures.
+(def- w4-name ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+
+;; W4 URLs alternate between the normal profile URL and the blocked case every eighth row.
+(def- w4-url ((uid i64) (base i64)) -> str
+  (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+
+;; W4 benchmark page pg: streaming output equals the tree output.
 (def- w4-page-ok-p ((pg i64)) -> bool
-  (let* ((base (fx* pg 100))
-         (title (cat "Page " (str pg)))
-         (fast (wh/safehtml-bytes
-                 (wh/html-render-table-page-safe title base 100
-                   (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-                   (lambda ((uid i64)) -> str
-                     (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
-                   "profile")))
-         (slow (tree-page title base 100
-                 (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-                 (lambda ((uid i64)) -> str
-                   (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
-                 "profile")))
-    (chk (cat "w4-page-" (str pg)) (equal fast slow))))
+  (let* ((base (fx* pg 100)) (title (cat "Page " (str pg)))
+         (pages (render-table-pair title base 100 w4-name (lambda ((uid i64)) -> str (w4-url uid base)) "profile")))
+    (chk (cat "w4-page-" (str pg)) (equal (car pages) (cdr pages)))))
 
 ;; Adversarial table page: hostile title, names, URLs and link text, negative uids, 0 and 1 rows.
 (def- adversarial-page-ok-p ((count i64) (base i64)) -> bool
-  (let* ((title "</title><script>alert('t')</script>&")
-         (link "<b>\"go\"</b> & 'x'")
-         (fast (wh/safehtml-bytes
-                 (wh/html-render-table-page-safe title base count
-                   (lambda ((uid i64)) -> str (cat "\"><img src=x onerror=alert(" (str uid) ")> " (utf8-sample)))
-                   (lambda ((uid i64)) -> str
-                     (if (fx= (fxand uid 1) 0) "JaVaScRiPt:alert(1)" (cat "/u/" (str uid) "?a=1&b='<x>'")))
-                   link)))
-         (slow (tree-page title base count
+  (let ((pages (render-table-pair "</title><script>alert('t')</script>&" base count
                  (lambda ((uid i64)) -> str (cat "\"><img src=x onerror=alert(" (str uid) ")> " (utf8-sample)))
                  (lambda ((uid i64)) -> str
                    (if (fx= (fxand uid 1) 0) "JaVaScRiPt:alert(1)" (cat "/u/" (str uid) "?a=1&b='<x>'")))
-                 link)))
-    (chk (cat "adversarial-page-" (str count) "-" (str base)) (equal fast slow))))
+                 "<b>\"go\"</b> & 'x'")))
+    (chk (cat "adversarial-page-" (str count) "-" (str base)) (equal (car pages) (cdr pages)))))
 
 ;; Table page checks.
 (def- test-table () -> bool
   (let ((p3 (wh/safehtml-bytes
               (wh/html-render-table-page-safe "Page 3" 300 1
-                (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-                (lambda ((uid i64)) -> str "java\tscript:alert(1)")
+                w4-name (lambda ((uid i64)) -> str "java\tscript:alert(1)")
                 "profile"))))
     (and (w4-page-ok-p 0) (w4-page-ok-p 3) (w4-page-ok-p 99) (w4-page-ok-p 12345)
          (adversarial-page-ok-p 0 0) (adversarial-page-ok-p 1 5) (adversarial-page-ok-p 37 -20)
@@ -398,21 +388,13 @@
     acc
     (builder-rows i (fx- n 1)
       (append (list (OpOpen 'tr) (OpOpen 'td) (OpInt (fx- n 1)) (OpClose)
-                    (OpOpen 'td) (OpText (cat "User <" (str (fx- n 1)) "> & \"q\" 'x'")) (OpClose)
+                    (OpOpen 'td) (OpText (builder-row-name (fx- n 1))) (OpClose)
                     (OpOpen 'td) (OpOpen 'a) (OpUrl 'href (row-url (fx- n 1))) (OpText "profile") (OpClose) (OpClose)
                     (OpClose))
               acc))))
 
-;; Tree rows matching builder-rows.
-(def- builder-tree-rows ((i i64) (n i64) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
-  (if (fx>= i n)
-    (reverse acc)
-    (builder-tree-rows (fx+ i 1) n
-      (cons (wh/h-el 'tr nil
-              (list (wh/h-el 'td nil (list (wh/h-text (str i))))
-                    (wh/h-el 'td nil (list (wh/h-text (cat "User <" (str i) "> & \"q\" 'x'"))))
-                    (wh/h-el 'td nil (list (wh/h-el 'a (list (wh/AUrl 'href (row-url i))) (list (wh/h-text "profile")))))))
-            acc))))
+;; Row name fixture used by the builder table's tree reference.
+(def- builder-row-name ((uid i64)) -> str (cat "User <" (str uid) "> & \"q\" 'x'"))
 
 ;; Attribute rules: escaping, u- ids, dropped event/style attributes, DOM-clobbering names.
 (def- test-builder-attrs () -> bool
@@ -459,7 +441,7 @@
             (wh/h-el 'ul nil (list (wh/h-el 'li nil (list (wh/h-text "x") (wh/h-el 'em nil nil))))))
     (same-p "table-50"
             (append (list (OpOpen 'table) (OpOpen 'tbody)) (builder-rows 0 50 nil))
-            (wh/h-el 'table nil (list (wh/h-el 'tbody nil (builder-tree-rows 0 50 nil)))))
+            (wh/h-el 'table nil (list (wh/h-el 'tbody nil (tree-rows 0 50 0 builder-row-name row-url "profile" nil)))))
     (same-p "stray-close" (list (OpClose) (OpText "<&>") (OpClose)) (wh/h-text "<&>"))
     (chk "builder-empty" (equal (wh/safehtml-bytes (wh/html-sb-finish (wh/html-builder-new))) ""))))
 
@@ -486,10 +468,7 @@
 ;; Table page with count rows of the W4 cell functions.
 (def- w4-doc ((count i64) (base i64)) -> wh/SafeHtml
   (wh/html-render-table-page-safe (cat "Page <" (str base) ">") base count
-    (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-    (lambda ((uid i64)) -> str
-      (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
-    "pro<file>"))
+    w4-name (lambda ((uid i64)) -> str (w4-url uid base)) "pro<file>"))
 
 ;; Part counts and concatenation for 0..9 rows (every group remainder), W4 and large pages, plus finished documents.
 (def- test-parts () -> bool

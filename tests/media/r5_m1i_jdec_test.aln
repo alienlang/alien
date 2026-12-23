@@ -2,58 +2,11 @@
 ;;; Exercises 7-tier sparse IDCT + lazy zeroing, 48-bit send-8 tail & mod-8 0xFF 0x00 stuffing, crafted qzz
 ;;; bo==0 AC overwrite rollback, flt=19 extreme i16 saturating sqrshrn/sqshrn parity, and BT.601 color sweep.
 
-;; Deterministic PRNG (xorshift64*) for reproducible test buffers.
-(def- rng-next ((s i64)) -> i64
-  (let* ((a (fxxor s (fxshr s 12)))
-         (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
-         (c (fxxor b (fxshr b 27))))
-    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
-
-;; Fill a u8-vec of length n with deterministic pseudo-random bytes.
-(def- make-rand-u8-loop ((i i64) (n i64) (s i64) (v !u8-vec)) -> !u8-vec
-  (if (fx>= i n) v
-    (let ((ns (rng-next s)))
-      (make-rand-u8-loop (fx+ i 1) n ns (u8-vec-set v i (fxand ns 255))))))
-
-;; Allocate a deterministic pseudo-random u8-vec.
-(def- make-rand-u8 ((n i64) (seed i64)) -> u8-vec
-  (make-rand-u8-loop 0 n seed (u8-vec-make n 0)))
-
-;; Convert u8-vec to str for sha256 digesting.
-(def- u8->str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
-
-;; Convert u8-vec to str.
-(def- u8->str ((v u8-vec)) -> str
-  (let ((n (u8-vec-len v))) (u8->str-loop v 0 n (strbuf-new n))))
+(import media_simd_helpers :as simd)
 
 ;; Assert condition holds, else raise error.
 (def- chk ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "r5_m1i_jdec_test FAIL: " msg))))
-
-;; Encode raw bytes string as lowercase hex string.
-(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let* ((b (byte s i)) (hi (fxshr b 4)) (lo (fxand b 15))
-           (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
-           (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
-           ((sb1 !strbuf) (strbuf-push-byte! sb c1)))
-      (to-hex-loop s (fx+ i 1) n (strbuf-push-byte! sb1 c2)))))
-
-;; Writes a 64-bit little-endian integer into affine u8-vec v at byte offset o.
-(def- put-i64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
-  (let* (((v1 !u8-vec) (u8-vec-set-u32 v o (fxand x 4294967295))))
-    (u8-vec-set-u32 v1 (fx+ o 4) (fxand (fxshr x 32) 4294967295))))
-
-;; Packs canonical JPEG zigzag-to-natural permutation into qzz[128..191] with s16 quant qv at qzz[0..127].
-(def- fill-m1f-qzz ((v !u8-vec) (i i64) (qv i64)) -> u8-vec
-  (if (fx>= i 64) v
-    (let* ((zz (list 0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28
-                     35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63))
-           ((v1 !u8-vec) (u8-vec-set-u16 v (fxshl i 1) (fxand qv 65535)))
-           ((v2 !u8-vec) (u8-vec-set v1 (fx+ 128 i) (nth i zz))))
-      (fill-m1f-qzz v2 (fx+ i 1) qv))))
 
 ;; Populates 1024-entry synthetic DC (is-ac?=nil) or AC (is-ac?=t) fast Huffman LUT for Wave M1I regression tests.
 (def- fill-m1i-huff! ((v !u8-vec) (off i64) (i i64) (is-ac? bool)) -> !u8-vec
@@ -143,7 +96,7 @@
       (if hw-on
         (progn
           (chk (and (fx= done 16) (fx= stat 0)) (cat "m1i tail pad=" (str pad) " status"))
-          (chk (equal (sub (u8->str out) 0 1024) ref) (cat "m1i tail pad=" (str pad) " pixel drift")))
+          (chk (equal (sub (simd/u8->str out) 0 1024) ref) (cat "m1i tail pad=" (str pad) " pixel drift")))
         (chk (and (fx= done 0) (fx= stat 0)) (cat "m1i tail sw pad=" (str pad) " status")))
       (m1i-tail-sweep tab ref (fx+ pad 1) hw-on))))
 
@@ -159,7 +112,7 @@
   (let* ((base (mk-m1i-tab 0))
          ;; Case A: qzz[0] = (16384 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = -6 => dc_val = +4 => dc0 = 65536 (0 mod 2^16).
          (tab-a (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 16384 16)) 16388 0))
-         (dst-a (put-i64-le! (u8-vec-make 1088 0) 1048 -6))
+         (dst-a (simd/put-i64-le! (u8-vec-make 1088 0) 1048 -6))
          (out-a (u8-vec-png-unfilter-row 16 6 dst-a 128 raw (len raw) tab-a 1024 16))
          ;; Case B: qzz[0] = (32768 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = 0 => dc_val = +10 => dc0 = -327680 (0 mod 2^16).
          (tab-b (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 32768 16)) 16388 0))
@@ -179,7 +132,7 @@
 
 ;; Verifies flt=19 mode=2 progressive IDCT saturating sqrshrn/sqshrn parity on extreme i16 coeffs (1023..10000, -2000).
 (def- test-m1i-flt19-sat ((hw-on bool)) -> str
-  (let* ((q1 (fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+  (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
          ((c0 !u8-vec) (m1i-fill-blk16! (u8-vec-make 1024 0) 0 0 1023 0 nil))
          ((c1 !u8-vec) (m1i-fill-blk16! c0 128 0 1100 0 nil))
          ((c2 !u8-vec) (m1i-fill-blk16! c1 256 0 1200 0 nil))
@@ -189,15 +142,15 @@
          ((c6 !u8-vec) (m1i-fill-blk16! c5 768 0 10000 0 nil))
          (c7 (m1i-fill-blk16! c6 896 0 1500 -1200 t))
          (out (u8-vec-png-unfilter-row 19 2 (u8-vec-make 512 0) 8 c7 0 q1 0 1))
-         (dig (sha256 (u8->str out)))
-         (hex (to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+         (dig (sha256 (simd/u8->str out)))
+         (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
     (if hw-on
       (progn
         (chk (equal hex "fdb0ef886a07f39fca5ae4057963398d4fb08c392d11f691f13b47f0ec041ce9")
              (cat "m1i flt19 sat golden mismatch: " hex))
         hex)
       (progn
-        (chk (equal (u8->str out) (u8->str (u8-vec-make 512 0))) "m1i flt19 sw untouched")
+        (chk (equal (simd/u8->str out) (simd/u8->str (u8-vec-make 512 0))) "m1i flt19 sw untouched")
         "sw"))))
 
 ;; Populates 1024-entry synthetic mode=0 AC LUT with 1b EOB, 3b safe 2-sym codes, and 3b big-val (>safe_lim) code.
@@ -256,7 +209,7 @@
 ;; Builds a deterministic 0xFF-free byte string of length n for progressive AC scan testing.
 (def- make-noff-str-loop ((i i64) (n i64) (s i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
-    (let* ((ns (rng-next s)) (b (fxand ns 254)))
+    (let* ((ns (simd/rng-next s)) (b (fxand ns 254)))
       (make-noff-str-loop (fx+ i 1) n ns (strbuf-push-byte! sb b)))))
 
 ;; Verifies flt=19 mode=0 (AC-First) & mode=1 (AC-Refine) fused (blk_rem=300) and unfused (blk_rem=16) parity.
@@ -266,24 +219,24 @@
            (raw (make-noff-str-loop 0 2048 4242 (strbuf-new 2048)))
            (st-off (fx* 300 128))
            (packed (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 20 24) (fxshl 20 40))))))
-           ((d0 !u8-vec) (put-i64-le! (put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) 300) (fx+ st-off 48) packed))
+           ((d0 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) 300) (fx+ st-off 48) packed))
            (o-af (u8-vec-png-unfilter-row 19 0 d0 st-off raw (len raw) ptab 0 0))
            ((d1 !u8-vec) (seed-prog-coef! (u8-vec-make (fx+ st-off 64) 0) 0 300))
-           ((d1s !u8-vec) (put-i64-le! (put-i64-le! d1 (fx+ st-off 32) 300) (fx+ st-off 48) packed))
+           ((d1s !u8-vec) (simd/put-i64-le! (simd/put-i64-le! d1 (fx+ st-off 32) 300) (fx+ st-off 48) packed))
            (o-ar (u8-vec-png-unfilter-row 19 1 d1s st-off raw (len raw) ptab 0 0))
            ;; Also check unfused DRI path (blk_rem = 16 < 256)
            (st16 (fx* 16 128))
            (packed16 (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 16 24) (fxshl 16 40))))))
            ((d2 !u8-vec) (seed-prog-coef! (u8-vec-make (fx+ st16 64) 0) 0 16))
-           ((d2s !u8-vec) (put-i64-le! (put-i64-le! d2 (fx+ st16 32) 16) (fx+ st16 48) packed16))
+           ((d2s !u8-vec) (simd/put-i64-le! (simd/put-i64-le! d2 (fx+ st16 32) 16) (fx+ st16 48) packed16))
            (o-ar16 (u8-vec-png-unfilter-row 19 1 d2s st16 raw (len raw) ptab 0 0))
-           (dig (sha256 (cat (sub (u8->str o-af) 0 st-off) (cat (sub (u8->str o-ar) 0 st-off) (sub (u8->str o-ar16) 0 st16)))))
+           (dig (sha256 (cat (sub (simd/u8->str o-af) 0 st-off) (cat (sub (simd/u8->str o-ar) 0 st-off) (sub (simd/u8->str o-ar16) 0 st16)))))
            (bits-af (fx- (fxshl (u8-vec-u32-at o-af st-off) 3) (u8-vec-u32-at o-af (fx+ st-off 16)))))
       (chk (fx= (u8-vec-u32-at o-af (fx+ st-off 56)) 1) "prog-ac-first fused stat==1")
       (chk (fx= bits-af 503) "prog-ac-first fused exact bit position == 503")
       (chk (fx= (u8-vec-u32-at o-ar (fx+ st-off 56)) 1) "prog-ac-ref fused stat==1")
       (chk (fx= (u8-vec-u32-at o-ar16 (fx+ st16 56)) 1) "prog-ac-ref unfused stat==1")
-      (to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
+      (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
 
 ;; Encodes n 4:2:0 blocks: 1b DC + alternating 2-sym, k==63 boundary (3x r=15 + r=15 -> k=63!), big-val bit-55, and EOB.
 (def- enc-420-blks ((st (tuple (list i64) i64 i64)) (i i64) (n i64) (hit-big? bool)) -> (tuple (list i64) i64 i64)
@@ -330,8 +283,8 @@
          ;; Rollback case: q=20, big-val=52 -> 52*20=1040 > 1023 (must roll back: done=0, stat=1!)
          (tab-rb (mk-420-tab 20 52))
          (out-rb (u8-vec-png-unfilter-row 16 0 (u8-vec-make (fx+ st-off 64) 0) pw raw (len raw) tab-rb st-off 64))
-         (dig (sha256 (sub (u8->str out-ok) 0 st-off)))
-         (hex (to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+         (dig (sha256 (sub (simd/u8->str out-ok) 0 st-off)))
+         (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
     (if hw-on
       (progn
         (chk (and (fx= (u8-vec-u32-at out-ok (fx+ st-off 48)) 64) (fx= (u8-vec-u32-at out-ok (fx+ st-off 56)) 0))
@@ -344,13 +297,13 @@
 ;; Verifies flt=19 mode=2 exact Pass-1 saturation parity on extreme out-of-range row-0-only blocks (k1=12000, k5=-9000; k1=k5=9000).
 (def- test-flt19-r0-sat ((hw-on bool)) -> str
   (if (not hw-on) "sw"
-    (let* ((q1 (fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+    (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
            ;; Block 0: zigzag k1=12000 (nat [0,1]), k5=-9000 (nat [0,2]); Block 1: zigzag k1=9000, k5=9000.
            ((c0 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 2 12000) 10 (fxand -9000 65535)))
            (c1 (u8-vec-set-u16 (u8-vec-set-u16 c0 130 9000) 138 9000))
            (out (u8-vec-png-unfilter-row 19 2 (u8-vec-make 128 0) 2 c1 0 q1 0 1))
-           (dig (sha256 (u8->str out)))
-           (hex (to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+           (dig (sha256 (simd/u8->str out)))
+           (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
       (chk (fx= (u8-vec-ref out 0) 210) "flt19 mode=2 row0-only k1=12000 k5=-9000 pix[0]==210")
       (chk (fx= (u8-vec-ref out 15) 46) "flt19 mode=2 row0-only k1=k5=9000 pix[7]==46")
       (chk (equal hex "42dcbd9670f900665758ce077c360abce71b7514490c4993ce586b3d5ac16a44")
@@ -366,12 +319,12 @@
 (def- run-prog-hostile ((mode i64) (nblks i64) (raw str) (ptab u8-vec)) -> str
   (let* ((st-off (fx* nblks 128))
          (packed (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl nblks 24) (fxshl nblks 40))))))
-         ((d0 !u8-vec) (put-i64-le! (put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) nblks) (fx+ st-off 48) packed))
+         ((d0 !u8-vec) (simd/put-i64-le! (simd/put-i64-le! (u8-vec-make (fx+ st-off 64) 0) (fx+ st-off 32) nblks) (fx+ st-off 48) packed))
          (out (u8-vec-png-unfilter-row 19 mode d0 st-off raw (len raw) ptab 0 0))
          (blk (u8-vec-u32-at out (fx+ st-off 24)))
          (st (u8-vec-u32-at out (fx+ st-off 56)))
-         (dig (sha256 (sub (u8->str out) 0 st-off))))
-    (cat (str blk) (cat ":" (cat (str st) (cat ":" (to-hex-loop dig 0 8 (strbuf-new 16))))))))
+         (dig (sha256 (sub (simd/u8->str out) 0 st-off))))
+    (cat (str blk) (cat ":" (cat (str st) (cat ":" (simd/to-hex-loop dig 0 8 (strbuf-new 16))))))))
 
 ;; Verifies exact x86-64 == AArch64 parity on hostile ptab cases (empty+hl0, 1B+fast-only, sym=256/257/65536 across mode 0/1 & fused/unfused).
 (def- test-prog-hostile-ptab ((hw-on bool)) -> str
@@ -410,7 +363,7 @@
       (chk (equal (sub b0-256 0 4) "0:2:") (cat "1B+f1 m0 256: " b0-256))
       (chk (equal (sub b1-255 0 4) "0:2:") (cat "1B+f1 m1 255: " b1-255))
       (chk (equal (sub b1-256 0 4) "0:2:") (cat "1B+f1 m1 256: " b1-256))
-      (to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
+      (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64)))))
 
 ;; Runs one flt=19 mode=5 progressive safety check and returns byte 0 (1=safe, 2=unsafe).
 (def- run-prog-safe ((coef u8-vec) (qv u8-vec)) -> i64
@@ -419,8 +372,8 @@
 ;; Verifies flt=19 mode=5 progressive safe check across exact [-1024, +1023] boundaries and DC-only skip.
 (def- test-prog-safe-bounds ((hw-on bool)) -> i64
   (if (not hw-on) 0
-    (let* ((q1 (fill-m1f-qzz (u8-vec-make 192 0) 0 1))
-           (q2 (fill-m1f-qzz (u8-vec-make 192 0) 0 2))
+    (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
+           (q2 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 2))
            ;; Block with AC=-1024 and +1023 at q=1 -> safe (1)!
            (c-ok (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 128 0) 2 (fxand -1024 65535)) 4 1023))
            ;; Block with AC=+1024 at q=1 -> unsafe (2)!
@@ -441,12 +394,12 @@
 ;; Verifies flt=10 bpp=11 4:2:0 paired 2-row + 1-row fancy color across edge widths (20..100).
 (def- color420-widths-loop ((ws (list i64)) (sb !strbuf)) -> str
   (if (null ws)
-    (let ((d (sha256 (strbuf-to-str sb)))) (to-hex-loop d 0 (len d) (strbuf-new 64)))
+    (let ((d (sha256 (strbuf-to-str sb)))) (simd/to-hex-loop d 0 (len d) (strbuf-new 64)))
     (let* ((w (car ws)) (cw (fxshr (fx+ w 1) 1))
-           (src (make-rand-u8 (fx* 24 (fx+ w 2)) (fx+ 7700 w)))
+           (src (simd/make-rand-u8 (fx* 24 (fx+ w 2)) (fx+ 7700 w)))
            (c0 (fxor (fxshl 16 8) (fxshl w 24)))
            (y0 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 16 (fx* w 3)) 0) 0 src c0 (u8-vec-make 0 0) cw w))
-           ((sb1 !strbuf) (strbuf-push-str! sb (u8->str y0))))
+           ((sb1 !strbuf) (strbuf-push-str! sb (simd/u8->str y0))))
       (color420-widths-loop (cdr ws) sb1))))
 
 ;; Entry point: verifies Wave M1I AArch64 NEON baseline JPEG decode, flt=19 saturation, and BT.601 color sweep.
@@ -457,11 +410,11 @@
          (done0 (u8-vec-u32-at o0 1072))
          (stat0 (u8-vec-u32-at o0 1080))
          (hw-on (fx> done0 0))
-         (pix0 (sub (u8->str o0) 0 1024))
+         (pix0 (sub (simd/u8->str o0) 0 1024))
          (_sw (m1i-tail-sweep tab pix0 1 hw-on))
          (tab0 (mk-m1i-tab 0))
          (o-bo0 (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw0 (len raw0) tab0 1024 16))
-         (pix-bo0 (sub (u8->str o-bo0) 0 1024))
+         (pix-bo0 (sub (simd/u8->str o-bo0) 0 1024))
          (_rb (test-m1i-bo0-rollback raw0 hw-on))
          (f19-hex (test-m1i-flt19-sat hw-on))
          (r0-hex (test-flt19-r0-sat hw-on))
@@ -471,21 +424,21 @@
          (_ps (test-prog-safe-bounds hw-on))
          (c420w-hex (color420-widths-loop (list 20 21 32 34 36 48 50 64 66 80 96 100) (strbuf-new 65536)))
          (w 36) (cw 18)
-         (s420 (make-rand-u8 (fx* 24 w) 9101))
+         (s420 (simd/make-rand-u8 (fx* 24 w) 9101))
          (c420 (fxor (fxshl 16 8) (fxshl w 24)))
          (c422 (fxor (fxshl 8 8) (fxor 131072 (fxshl w 24))))
          (y420 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 16 (fx* w 3)) 0) 0 s420 c420 (u8-vec-make 0 0) cw w))
          (y422 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 8 (fx* w 3)) 0) 0 s420 c422 (u8-vec-make 0 0) cw w))
-         (cp4 (make-rand-u8 (fxshl cw 2) 9102))
+         (cp4 (simd/make-rand-u8 (fxshl cw 2) 9102))
          (r10-3 (u8-vec-png-unfilter-row 10 3 (u8-vec-make (fx* w 3) 0) 0 s420 0 cp4 0 w))
          (r10-4 (u8-vec-png-unfilter-row 10 4 (u8-vec-make (fxshl w 2) 0) 0 s420 0 cp4 0 w))
-         (tr (sha256 (cat "hw16-ok" (cat (u8->str y420) (cat (u8->str y422) (cat (u8->str r10-3) (u8->str r10-4)))))))
-         (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
+         (tr (sha256 (cat "hw16-ok" (cat (simd/u8->str y420) (cat (simd/u8->str y422) (cat (simd/u8->str r10-3) (simd/u8->str r10-4)))))))
+         (hex (simd/to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (if hw-on
       (let* ((d0 (sha256 pix0))
-             (h0 (to-hex-loop d0 0 (len d0) (strbuf-new 64)))
+             (h0 (simd/to-hex-loop d0 0 (len d0) (strbuf-new 64)))
              (db (sha256 pix-bo0))
-             (hb (to-hex-loop db 0 (len db) (strbuf-new 64))))
+             (hb (simd/to-hex-loop db 0 (len db) (strbuf-new 64))))
         (chk (and (fx= done0 16) (fx= stat0 0)) "m1i hw done0==16 stat0==0")
         (chk (equal h0 "2667546f8bca9ec2c8ec71744138cdd2dc1ed97734bad719a1a3e8bdc09a17ba")
              (cat "m1i pix0 golden mismatch: " h0))

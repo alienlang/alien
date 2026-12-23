@@ -1,0 +1,66 @@
+;;; Sample protocol shared by the KVM benchmark drivers.
+
+(module os_kvm_samples
+  (export Sample make-sample sample-group sample-wl sample-arm sample-iters sample-ops sample-sum Parsed make-parsed parsed-meta parsed-skips parsed-keys parsed-samples add-sample parse-lines sample-vals jobj)
+  (import str :as s)
+
+  ;; One parsed sample: raw cycles and wall nanoseconds keyed by "group workload arm".
+  (struct Sample (key str) (group str) (wl str) (arm str) (iters i64) (ops i64) (cycles i64) (ns i64) (sum str))
+
+  ;; Parses one SAMPLE line, raising on any malformed field.
+  (def- parse-sample ((line str) (w (list str)) (positive-iters bool)) -> Sample
+    (let* ((ok (= (length w) 10))
+           (iters (if ok (s/parse-uint (nth 5 w)) nil))
+           (ops (if ok (s/parse-uint (nth 6 w)) nil))
+           (cycles (if ok (s/parse-uint (nth 7 w)) nil))
+           (ns (if ok (s/parse-uint (nth 8 w)) nil)))
+      (if (or (null iters) (null ops) (null cycles) (null ns) (and positive-iters (< iters 1)))
+        (error (cat "malformed VMM line: " line))
+        (make-sample (cat (nth 1 w) " " (nth 2 w) " " (nth 3 w)) (nth 1 w) (nth 2 w) (nth 3 w)
+                     iters ops cycles ns (nth 9 w)))))
+
+  ;; Accumulated output: metadata, skip reasons, first-seen sample keys and samples by key.
+  (struct Parsed (meta map) (skips (list str)) (keys (list str)) (samples map))
+
+  ;; True when `x` occurs in `xs` (skip reasons repeat once per VMM process).
+  (def- has-str ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (has-str (cdr xs) x))))
+
+  ;; Adds one sample under its key, remembering first-seen key order.
+  (def add-sample ((p Parsed) (smp Sample)) -> Parsed
+    (let* ((key (Sample-key smp))
+           (prev (get-or (Parsed-samples p) key nil)))
+      (make-parsed (Parsed-meta p) (Parsed-skips p) (if (null prev) (cons key (Parsed-keys p)) (Parsed-keys p))
+                   (put (Parsed-samples p) key (cons smp prev)))))
+
+  ;; Folds every output line into a Parsed record, rejecting malformed SAMPLE lines (keys and skips stay reversed).
+  (def parse-lines ((lines (list str)) (p Parsed) (positive-iters bool)) -> Parsed
+    (if (null lines)
+      p
+      (let* ((w (s/split-ws (car lines)))
+             (tag (if (pairp w) (car w) "")))
+        (cond
+          ((and (equal tag "META") (>= (length w) 3))
+           (parse-lines (cdr lines) (make-parsed (put (Parsed-meta p) (nth 1 w) (string-join (cddr w) " "))
+                                            (Parsed-skips p) (Parsed-keys p) (Parsed-samples p)) positive-iters))
+          ((equal tag "SKIP")
+           (let ((why (string-join (cdr w) " ")))
+             (parse-lines (cdr lines) (if (has-str (Parsed-skips p) why)
+                                        p
+                                        (make-parsed (Parsed-meta p) (cons why (Parsed-skips p)) (Parsed-keys p)
+                                                     (Parsed-samples p))) positive-iters)))
+          ((equal tag "SAMPLE") (parse-lines (cdr lines) (add-sample p (parse-sample (car lines) w positive-iters)) positive-iters))
+          (t (parse-lines (cdr lines) p positive-iters))))))
+
+  ;; Raw per-sample values (wall-ns when `wall` is set), oldest first.
+  (def sample-vals ((xs (list Sample)) (wall bool) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      acc
+      (sample-vals (cdr xs) wall (cons (if wall (Sample-ns (car xs)) (Sample-cycles (car xs))) acc))))
+
+  ;; Builds a JSON object from a flat key/value list.
+  (def jobj ((kvs (list any)) (m map)) -> map
+    (if (pairp kvs) (jobj (cddr kvs) (put m (car kvs) (cadr kvs))) m)))
