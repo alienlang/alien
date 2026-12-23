@@ -739,6 +739,8 @@
         "capstone-kt-afs-ops-s.o" "capstone-kt-afs-ops-s.a64.o"
         "capstone-kt-afs-v21-s.o" "capstone-kt-afs-v21-s.a64.o"
         "capstone-kt-afs-auth-s.o" "capstone-kt-afs-auth-s.a64.o"
+        "capstone-kt-afs-drv-s.o" "capstone-kt-afs-drv-s.a64.o"
+        "capstone-kt-afs-smp-s.o" "capstone-kt-afs-smp-s.a64.o"
         "x64_fspol.o" "x64_kvm_shims.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
         "x64_kcap2.o" "x64_kcap_test2.o" "x64_kcap3.o" "x64_kcap_test3.o"
         "x64_kks_shims.o" "x64_kks_test_shims.o" "x64_kks_v21_test.o"
@@ -1607,7 +1609,8 @@
                                        "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
                                        "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
                                        "capstone-kt-afs-ops-s.o" "capstone-kt-afs-v21-s.o"
-                                       "capstone-kt-afs-auth-s.o")
+                                       "capstone-kt-afs-auth-s.o" "capstone-kt-afs-drv-s.o"
+                                       "capstone-kt-afs-smp-s.o")
                                  "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c_test.o"
                                  (list "x64_knb_test_shims.o" "x64_knb_fsm_test.o"
@@ -2043,7 +2046,8 @@
                                        "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
                                        "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
                                        "capstone-kt-afs-ops-s.o" "capstone-kt-afs-v21-s.o"
-                                       "capstone-kt-afs-auth-s.o")
+                                       "capstone-kt-afs-auth-s.o" "capstone-kt-afs-drv-s.o"
+                                       "capstone-kt-afs-smp-s.o")
                                  "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (link-reloc work ld (list "x64_ktpm_pq_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
                      "k_ktpm_pq_test.o")
@@ -2225,7 +2229,9 @@
        (build-typed-s-one work "capstone_kt_w3b_s.aln" "capstone-kt-w3b-s" "kt.w3b.s" req-simd)
        (build-typed-s-one work "capstone_kt_afs_ops_s.aln" "capstone-kt-afs-ops-s" "kt.afs.ops.s" req-simd)
        (build-typed-s-one work "capstone_kt_afs_v21_s.aln" "capstone-kt-afs-v21-s" "kt.afs.v21.s" req-simd)
-       (build-typed-s-one work "capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s" req-simd)))
+       (build-typed-s-one work "capstone_kt_afs_auth_s.aln" "capstone-kt-afs-auth-s" "kt.afs.auth.s" req-simd)
+       (build-typed-s-one work "capstone_kt_afs_drv_s.aln" "capstone-kt-afs-drv-s" "kt.afs.drv.s" req-simd)
+       (build-typed-s-one work "capstone_kt_afs_smp_s.aln" "capstone-kt-afs-smp-s" "kt.afs.smp.s" req-simd)))
 
 ;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
 ;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
