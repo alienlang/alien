@@ -326,11 +326,11 @@
       (let ((cc (i32-vec-ref ctry-c (i32-vec-ref sel j))))
         (if (or (fx< cc 0) (fx>= cc clen)) nil (q5-sel-cc-ok? ctry-c clen sel (fx+ j 1) m)))))
 
-  ;; Pass 2 counts for Q5 with identity country remap (O(1) Wasm32 stack).
+  ;; Pass 2 counts for Q5 with identity country remap (untagged u64 inc, 0 mul.ovf, O(1) Wasm32 stack).
   (def- q5-pass2-cnts-id ((ctry-c i32-vec) (sel &i32-vec) (j i64) (m i64) (cnts !i64-vec)) -> !i64-vec
     (if (fx>= j m) cnts
       (let ((cc (i32-vec-ref ctry-c (i32-vec-ref sel j))))
-        (q5-pass2-cnts-id ctry-c sel (fx+ j 1) m (i64-vec-set cnts cc (fx+ (i64-vec-ref cnts cc) 1))))))
+        (q5-pass2-cnts-id ctry-c sel (fx+ j 1) m (i64-vec-set cnts cc (u64->i64 (u64+ (u64 (i64-vec-ref cnts cc)) 1)))))))
 
   ;; Pass 2 sums for Q5 with identity country remap (O(1) Wasm32 stack).
   (def- q5-pass2-sums-id ((ctry-c i32-vec) (amtv f64-vec) (sel &i32-vec) (j i64) (m i64) (sums !f64-vec)) -> !f64-vec
@@ -338,11 +338,11 @@
       (let* ((row (i32-vec-ref sel j)) (cc (i32-vec-ref ctry-c row)))
         (q5-pass2-sums-id ctry-c amtv sel (fx+ j 1) m (f64-vec-set sums cc (f64+ (f64-vec-ref sums cc) (f64-vec-ref amtv row)))))))
 
-  ;; Pass 2 counts for Q5 with general country remap (O(1) Wasm32 stack).
+  ;; Pass 2 counts for Q5 with general country remap (untagged u64 inc, 0 mul.ovf, O(1) Wasm32 stack).
   (def- q5-pass2-cnts-rm ((ctry-c i32-vec) (remap i32-vec) (sel &i32-vec) (j i64) (m i64) (cnts !i64-vec)) -> !i64-vec
     (if (fx>= j m) cnts
       (let ((g (i32-vec-ref remap (i32-vec-ref ctry-c (i32-vec-ref sel j)))))
-        (q5-pass2-cnts-rm ctry-c remap sel (fx+ j 1) m (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1))))))
+        (q5-pass2-cnts-rm ctry-c remap sel (fx+ j 1) m (i64-vec-set cnts g (u64->i64 (u64+ (u64 (i64-vec-ref cnts g)) 1)))))))
 
   ;; Pass 2 sums for Q5 with general country remap (O(1) Wasm32 stack).
   (def- q5-pass2-sums-rm ((ctry-c i32-vec) (remap i32-vec) (amtv f64-vec) (sel &i32-vec) (j i64) (m i64) (sums !f64-vec)) -> !f64-vec
@@ -487,11 +487,12 @@
         ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn -288230376151711743) (<= mx 288230376151711743)))
         (_ nil))))
 
-  ;; Branchless Q9 Pass 1 inner word leaf: writes (row << 1 | m-valid) into sel[out-i..) and final out-i at sel[2048].
+  ;; Branchless Q9 Pass 1 inner word leaf: untagged u64 diff sign-bit (zero l.mul.ovf trap!), writes (row<<1|valid) to sel.
   (def- q9-sel-pass1-word ((uv i64-vec) (thresh i64) (i i64) (wend i64) (mw i64) (out-i i64) (sel !i32-vec)) -> !i32-vec
     (if (fx>= i wend)
       (i32-vec-set sel 2048 out-i)
-      (let* ((keep (fxand (fxshr (fx- thresh (i64-vec-ref uv i)) 60) 1))
+      (let* ((ku (u64-shr (u64- (u64 thresh) (u64 (i64-vec-ref uv i))) 63))
+             (keep (if (fixnump ku) ku 0))
              ((sel1 !i32-vec) (i32-vec-set sel out-i (fxor (fxshl i 1) (fxand mw 1)))))
         (q9-sel-pass1-word uv thresh (fx+ i 1) wend (fxshr mw 1) (fx+ out-i keep) sel1))))
 
@@ -503,13 +504,13 @@
              (wend (if (fx< w56 nr) w56 nr)) ((sel1 !i32-vec) (q9-sel-pass1-word uv thresh i wend mw out-i sel)))
         (q9-sel-pass1-outer uv mbm thresh wend (fx+ wi 1) nr (i32-vec-ref sel1 2048) sel1))))
 
-  ;; Q9 Pass 2 packed counts leaf over sel[0..m) (O(1) Wasm32 stack).
+  ;; Q9 Pass 2 packed counts leaf over sel[0..m) (untagged u64 inc, 0 mul.ovf, O(1) Wasm32 stack).
   (def- q9-pass2-cpack ((rv i32-vec) (cv i32-vec) (stride i64) (sel &i32-vec) (j i64) (m i64) (c-pack !i64-vec)) -> !i64-vec
     (if (fx>= j m) c-pack
       (let* ((enc (i32-vec-ref sel j)) (row (fxshr enc 1))
              (g (fx+ (fx* (i32-vec-ref rv row) stride) (i32-vec-ref cv row)))
              (inc (if (not (fx= (fxand enc 1) 0)) 268435457 1)))
-        (q9-pass2-cpack rv cv stride sel (fx+ j 1) m (i64-vec-set c-pack g (fx+ (i64-vec-ref c-pack g) inc))))))
+        (q9-pass2-cpack rv cv stride sel (fx+ j 1) m (i64-vec-set c-pack g (u64->i64 (u64+ (u64 (i64-vec-ref c-pack g)) (u64 inc))))))))
 
   ;; Q9 Pass 2 sums leaf over sel[0..m) (O(1) Wasm32 stack).
   (def- q9-pass2-snn ((rv i32-vec) (cv i32-vec) (mv f64-vec) (stride i64) (sel &i32-vec) (j i64) (m i64) (s-nn !f64-vec)) -> !f64-vec
@@ -626,18 +627,18 @@
       ((fx= (char-code-at bs (fx+ base pi)) (char-code-at pfx pi)) (q10-tail-eq bs base pfx (fx+ pi 1) plen))
       (t nil)))
 
-  ;; Tight 4-register full-56-bit prefix7 skip scan (plen >= 7 -> no masking needed; BCE-friendly 1x loop).
+  ;; Tight 4-register untagged u64 full-56-bit prefix7 skip scan (zero l.mul.ovf overflow traps, BCE-friendly 1x loop!).
   (def- q10-skip-p7-eq ((pfx7v i64-vec) (p7-target i64) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (i64-vec-ref pfx7v i) p7-target) i)
+      ((u64= (u64 (i64-vec-ref pfx7v i)) (u64 p7-target)) i)
       (t (q10-skip-p7-eq pfx7v p7-target (fx+ i 1) n))))
 
-  ;; Tight 5-register prefix7 skip scan: first row index >= i whose masked prefix7 equals p7-target, or n when none.
+  ;; Tight 5-register untagged u64 masked prefix7 skip scan (zero l.mul.ovf overflow traps!).
   (def- q10-skip-p7 ((pfx7v i64-vec) (p7-target i64) (p7-mask i64) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (fxand (i64-vec-ref pfx7v i) p7-mask) p7-target) i)
+      ((u64= (u64-and (u64 (i64-vec-ref pfx7v i)) (u64 p7-mask)) (u64 p7-target)) i)
       (t (q10-skip-p7 pfx7v p7-target p7-mask (fx+ i 1) n))))
 
   ;; Skip non-matching prefix7 lanes before checking lengths or doing compensated addition.
@@ -1255,17 +1256,27 @@
                            (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
     (q3-dense-bounds stripes (fx+ si 0) (fx+ ns 0) (fx+ key-c 0) (fx+ amt-c 0) has mn mx pos tnm))
 
-  ;; Positive-only PerfectHashAggregate tight inner loop for base-k == 0 (returns !f64-vec, 0 mutual recursion!).
+  ;; 2x-unrolled positive-only PerfectHashAggregate tight inner loop for base-k == 0 (untagged u64 key load -> 0 mul.ovf!).
   (def- q3-dense-row0-pos ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
-    (if (fx>= i n) sums
-      (let* ((idx (i64-vec-ref ks i))
-             ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
-        (q3-dense-row0-pos ks vs (fx+ i 1) n s1))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((u0 (u64-and (u64 (i64-vec-ref ks i)) 1152921504606846975))
+              (u1 (u64-and (u64 (i64-vec-ref ks (fx+ i 1))) 1152921504606846975))
+              (i0 (if (fixnump u0) u0 0)) (i1 (if (fixnump u1) u1 0))
+              ((s1 !f64-vec) (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i))))
+              ((s2 !f64-vec) (f64-vec-set s1 i1 (f64+ (f64-vec-ref s1 i1) (f64-vec-ref vs (fx+ i 1))))))
+         (q3-dense-row0-pos ks vs (fx+ i 2) n s2)))
+      ((fx< i n)
+       (let* ((u0 (u64-and (u64 (i64-vec-ref ks i)) 1152921504606846975))
+              (i0 (if (fixnump u0) u0 0)))
+         (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))
+      (t sums)))
 
-  ;; Positive-only PerfectHashAggregate tight inner loop for arbitrary base-k (returns !f64-vec, 0 mutual recursion!).
+  ;; Positive-only PerfectHashAggregate tight inner loop for arbitrary base-k (untagged u64 diff -> 0 mul.ovf!).
   (def- q3-dense-row-pos ((base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
     (if (fx>= i n) sums
-      (let* ((idx (fx- (i64-vec-ref ks i) base-k))
+      (let* ((u0 (u64-and (u64- (u64 (i64-vec-ref ks i)) (u64 base-k)) 1152921504606846975))
+             (idx (if (fixnump u0) u0 0))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
         (q3-dense-row-pos base-k ks vs (fx+ i 1) n s1))))
 
