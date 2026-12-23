@@ -1,0 +1,178 @@
+;;; tests/ml/cuda_ctx_mock_fixture.aln
+;;; Shared test fixture: the context-tracking CUDA driver mock, ext/ml/mock_libcuda.c compiled with its context-dependent
+;;; entry points renamed to mock_impl_* behind a generated shim that tracks the current context per thread. Used by
+;;; tests/ml/m13_ffi_inproc_rt_test.aln (the C self-test's --dlopen mock-CUDA run) and by
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln (the Pure-Alien mock-CUDA rt_lib suites).
+
+(module cuda_ctx_mock_fixture
+  (import sh :as sh)
+  (export ctx-mock-src build-ctx-mock)
+
+  ;; Test-only CUDA driver shim linked over ext/ml/mock_libcuda.c: it tracks the current context per thread
+  ;; and fails context-dependent calls made without the primary context bound (the M5 context-binding checks).
+  (def ctx-mock-src () -> str
+    "/* Test-only CUDA driver shim over ext/ml/mock_libcuda.c (compiled with its context-dependent entry points
+ * renamed to mock_impl_*): it tracks the current context per thread as the real driver does, fails those
+ * calls with CUDA_ERROR_INVALID_CONTEXT (201) unless the primary context is bound on the calling thread
+ * (counting every such unbound call, and separately those made with a foreign context bound), counts primary
+ * context retains for cuDevicePrimaryCtxGetState, and can fail the next binds of a non-NULL context. */
+#include <stddef.h>
+#include <stdint.h>
+#include <rt_device_abi.h>
+
+CUresult mock_impl_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult mock_impl_cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult mock_impl_cuCtxSetCurrent(CUcontext ctx);
+CUresult mock_impl_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
+CUresult mock_impl_cuMemFree_v2(CUdeviceptr dptr);
+CUresult mock_impl_cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
+CUresult mock_impl_cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
+CUresult mock_impl_cuStreamSynchronize(CUstream stream);
+CUresult mock_impl_cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
+CUresult mock_impl_cuMemFreeHost(void *p);
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active);
+CUresult cuCtxSetCurrent(CUcontext ctx);
+CUresult cuCtxGetCurrent(CUcontext *pctx);
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
+CUresult cuMemFree_v2(CUdeviceptr dptr);
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
+CUresult cuStreamSynchronize(CUstream stream);
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
+CUresult cuMemFreeHost(void *p);
+long alien_mock_unbound_calls(void);
+long alien_mock_foreign_calls(void);
+void alien_mock_fail_ctx_set(int n);
+
+static _Thread_local CUcontext t_current;
+static CUcontext g_primary;
+static long g_unbound;
+static long g_foreign;
+static long g_primary_refs;
+static int g_fail_ctx_set;
+
+/* True when the calling thread has the primary context bound; otherwise counts the violation. */
+static int shim_bound(void) {
+    if (t_current != NULL && t_current == g_primary) return 1;
+    __atomic_add_fetch(&g_unbound, 1, __ATOMIC_SEQ_CST);
+    if (t_current != NULL) __atomic_add_fetch(&g_foreign, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+long alien_mock_unbound_calls(void) {
+    return __atomic_load_n(&g_unbound, __ATOMIC_SEQ_CST);
+}
+
+long alien_mock_foreign_calls(void) {
+    return __atomic_load_n(&g_foreign, __ATOMIC_SEQ_CST);
+}
+
+void alien_mock_fail_ctx_set(int n) {
+    __atomic_store_n(&g_fail_ctx_set, n, __ATOMIC_SEQ_CST);
+}
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+    CUresult r = mock_impl_cuDevicePrimaryCtxRetain(pctx, dev);
+    if (r == CUDA_SUCCESS && pctx != NULL) {
+        g_primary = *pctx;
+        __atomic_add_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    }
+    return r;
+}
+
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    if (__atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0) __atomic_sub_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    return mock_impl_cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+    return cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
+    (void)dev;
+    if (flags != NULL) *flags = 0;
+    if (active != NULL) *active = __atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetCurrent(CUcontext ctx) {
+    if (ctx != NULL && __atomic_load_n(&g_fail_ctx_set, __ATOMIC_SEQ_CST) > 0) {
+        __atomic_sub_fetch(&g_fail_ctx_set, 1, __ATOMIC_SEQ_CST);
+        return 201;
+    }
+    t_current = ctx;
+    return mock_impl_cuCtxSetCurrent(ctx);
+}
+
+CUresult cuCtxGetCurrent(CUcontext *pctx) {
+    if (pctx == NULL) return 1;
+    *pctx = t_current;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+    return shim_bound() ? mock_impl_cuMemAlloc_v2(dptr, bytesize) : 201;
+}
+
+CUresult cuMemFree_v2(CUdeviceptr dptr) {
+    return shim_bound() ? mock_impl_cuMemFree_v2(dptr) : 201;
+}
+
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n) {
+    return shim_bound() ? mock_impl_cuMemcpyHtoD_v2(dst, src, n) : 201;
+}
+
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n) {
+    return shim_bound() ? mock_impl_cuMemcpyDtoH_v2(dst, src, n) : 201;
+}
+
+CUresult cuStreamSynchronize(CUstream stream) {
+    return shim_bound() ? mock_impl_cuStreamSynchronize(stream) : 201;
+}
+
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
+    return shim_bound() ? mock_impl_cuMemHostAlloc(pp, bytesize, Flags) : 201;
+}
+
+CUresult cuMemFreeHost(void *p) {
+    return shim_bound() ? mock_impl_cuMemFreeHost(p) : 201;
+}
+")
+
+  ;; Entry points of mock_libcuda.c that the shim wraps; the mock is compiled with each renamed mock_impl_*.
+  (def- ctx-mock-renames () -> (list str)
+    (rename-flags (list "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
+                        "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+                        "cuStreamSynchronize" "cuMemHostAlloc" "cuMemFreeHost")
+                  nil))
+
+  ;; Maps each function name f to "-Df=mock_impl_f".
+  (def- rename-flags ((fs (list str)) (acc (list str))) -> (list str)
+    (if (null fs) (reverse acc) (rename-flags (cdr fs) (cons (cat "-D" (car fs) "=mock_impl_" (car fs)) acc))))
+
+  ;; Runs argv when prior (an sh/exec-cmd triple) succeeded, else passes prior through.
+  (def- step ((prior (vec any)) (argv (list str))) -> (vec any) !exec
+    (if (fx= (at prior 0) 0) (sh/exec-cmd argv "") prior))
+
+  ;; Builds tmp/libcuda_ctxmock.so with cc-cmd + cflags: mock_libcuda_fs.o through alien-run, mock_libcuda.c (renamed) and the
+  ;; generated shim (strict -Werror), linked with ld-shared ("-shared" or "-dynamiclib"); returns #(ok so-path log).
+  (def build-ctx-mock ((cc-cmd (list str)) (cflags (list str)) (ld-shared str) (alien-run str) (tmp str))
+      -> (vec any) (!io !fs !fs-ro !exec)
+    (let* ((mock-o (sh/path-join tmp "mock_libcuda_ctx.o"))
+           (cu-fs-o (sh/path-join tmp "mock_libcuda_fs.o"))
+           (shim-c (sh/path-join tmp "cuda_ctx_shim.c"))
+           (shim-o (sh/path-join tmp "cuda_ctx_shim.o"))
+           (so (sh/path-join tmp "libcuda_ctxmock.so"))
+           (_w (write-file shim-c (ctx-mock-src)))
+           (base (append cc-cmd (append (list "-std=c11") (append cflags (list "-fPIC" "-Iext/ml")))))
+           (r0 (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
+           (r1 (step r0 (append base (append (list "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
+                                             (append (ctx-mock-renames) (list "-c" "ext/ml/mock_libcuda.c" "-o" mock-o))))))
+           (r2 (step r1 (append base (list "-Wall" "-Wextra" "-Werror" "-c" shim-c "-o" shim-o))))
+           (r3 (step r2 (append cc-cmd (append cflags (list ld-shared "-o" so mock-o cu-fs-o shim-o "-lm"))))))
+      (vec (fx= (at r3 0) 0) so (cat (at r3 1) (at r3 2))))))
