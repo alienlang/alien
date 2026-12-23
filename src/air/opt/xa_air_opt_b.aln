@@ -219,11 +219,131 @@
   (cond ((and (equal tv x) (equal fv y)) (list (if (equal pred "olt") "l.fmin" "l.fmax") x y))
     ((and (equal tv y) (equal fv x)) (list (if (equal pred "olt") "l.fmax" "l.fmin") y x)) (t nil)))
 
+;; Record `(var-name -> target-param-names)` entries for one edge's argument/param pairs into `!map` `m`.
+(def- xa-air-opt-l-fmm-fmap-args (as tparams (m !map)) -> !map
+  (if (or (not (pairp as)) (not (pairp tparams))) m
+    (let ((a (car as)) (pn (xa-air-v-param-name (car tparams))))
+      (xa-air-opt-l-fmm-fmap-args (cdr as) (cdr tparams)
+        (if (eq (xa-air-v-op-tag a) 'var)
+          (let ((an (xa-air-v-op-arg1 a))) (put m an (cons pn (get m an))))
+          m)))))
+;; Index all `blk-ref` and `sw-arm` terminator edges in `ops` into `!map` `m` (`var -> target-params`).
+(def- xa-air-opt-l-fmm-fmap-refs (ops blocks blkidx (m !map)) -> !map
+  (if (not (pairp ops)) m
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o))
+           (br (cond ((eq tg 'blk-ref) o)
+                     ((and (eq tg 'sw-arm) (pairp (cdr (cdr o))) (eq (xa-air-v-op-tag (nth 2 o)) 'blk-ref)) (nth 2 o))
+                     (t nil)))
+           (bi (if (null br) nil (get blkidx (xa-air-v-op-arg1 br)))))
+      (xa-air-opt-l-fmm-fmap-refs (cdr ops) blocks blkidx
+        (if (null bi) m (xa-air-opt-l-fmm-fmap-args (xa-air-v-op-arg2 br) (xa-air-blk-params (vec-ref blocks bi)) m))))))
+;; Build `var -> target-params` flow map over `blocks[b..nb)` in a single `O(B + E)` pass.
+(def- xa-air-opt-l-fmm-fmap-blks (blocks (b i64) (nb i64) blkidx (m !map)) -> !map
+  (if (fx>= b nb) m
+    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-opt-l-fmm-fmap-blks blocks (fx+ b 1) nb blkidx
+        (if (null tm) m (xa-air-opt-l-fmm-fmap-refs (xa-air-term-args tm) blocks blkidx m))))))
+;; Index `l.store`/`l.storex` instructions in `insts[i..n)` by stored SSA value name with precomputed `(base addr)` records into `!map` `m`.
+(def- xa-air-opt-l-fmm-smap-insts ((insts vec) (i i64) (n i64) blocks blkidx valtbl (m !map)) -> !map
+  (if (fx>= i n) m
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (a (xa-air-inst-args ins))
+           (v (if (and (or (equal op "l.store") (equal op "l.storex")) (pairp a) (pairp (cdr a))) (car (reverse a)) nil))
+           (ok (and (not (null v)) (eq (xa-air-v-op-tag v) 'var) (eq (xa-air-v-op-tag (nth 1 a)) 'var)))
+           (addr (if ok (xa-air-opt-l-fmm-addr ins blocks blkidx valtbl) nil)))
+      (xa-air-opt-l-fmm-smap-insts insts (fx+ i 1) n blocks blkidx valtbl
+        (if (null addr) m
+          (let* ((vn (xa-air-v-op-arg1 v))
+                 (rec (list (xa-air-opt-l-fmm-base (xa-air-v-op-arg1 (nth 1 a)) blocks valtbl 8) addr)))
+            (put m vn (cons rec (get m vn)))))))))
+;; Build `stored-var -> (list (base addr))` map over `blocks[b..nb)` in a single `O(I)` pass (precomputed once per function).
+(def- xa-air-opt-l-fmm-smap-blks (blocks (b i64) (nb i64) blkidx valtbl (m !map)) -> !map
+  (if (fx>= b nb) m
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-l-fmm-smap-blks blocks (fx+ b 1) nb blkidx valtbl
+        (xa-air-opt-l-fmm-smap-insts iv 0 (vec-len iv) blocks blkidx valtbl m)))))
+;; Strictly step-bounded loop-carried check over stack-of-tails `stk` using pre-indexed `flow-m` (charges `fuel` on every
+;; visited edge including seen duplicates; zero list copying; conservatively returns `t` on budget exhaustion).
+(def- xa-air-opt-l-fmm-carried-fm-p (stk seen flow-m xn yn (fuel i64)) -> bool
+  (cond
+    ((null stk) nil)
+    ((null (car stk)) (xa-air-opt-l-fmm-carried-fm-p (cdr stk) seen flow-m xn yn fuel))
+    ((fx<= fuel 0) t)
+    (t (let* ((cur (car (car stk))) (rest (cons (cdr (car stk)) (cdr stk))))
+         (cond
+           ((or (equal cur xn) (equal cur yn)) t)
+           ((has seen cur) (xa-air-opt-l-fmm-carried-fm-p rest seen flow-m xn yn (fx- fuel 1)))
+           (t (let ((nx (get flow-m cur)))
+                (xa-air-opt-l-fmm-carried-fm-p (if (pairp nx) (cons nx rest) rest)
+                  (put seen cur t) flow-m xn yn (fx- fuel 1)))))))))
+;; Strictly step-bounded reachable block-param set over stack-of-tails `stk` using pre-indexed `flow-m` (charges `fuel`
+;; on every visited edge including seen duplicates; zero list copying; returns `'trunc` on budget exhaustion).
+(def- xa-air-opt-l-fmm-reach-fm (stk seen flow-m (fuel i64))
+  (cond
+    ((null stk) seen)
+    ((null (car stk)) (xa-air-opt-l-fmm-reach-fm (cdr stk) seen flow-m fuel))
+    ((fx<= fuel 0) 'trunc)
+    (t (let* ((cur (car (car stk))) (rest (cons (cdr (car stk)) (cdr stk))))
+         (if (has seen cur) (xa-air-opt-l-fmm-reach-fm rest seen flow-m (fx- fuel 1))
+           (let ((nx (get flow-m cur)))
+             (xa-air-opt-l-fmm-reach-fm (if (pairp nx) (cons nx rest) rest)
+               (put seen cur t) flow-m (fx- fuel 1))))))))
+;; Copy at most `rem` precomputed `(base addr)` store records from `recs` into `acc`, returning `(cons acc rem)` or `'trunc`.
+(def- xa-air-opt-l-fmm-smap-take (recs (rem i64) acc)
+  (cond
+    ((not (pairp recs)) (cons acc rem))
+    ((fx<= rem 0) 'trunc)
+    (t (xa-air-opt-l-fmm-smap-take (cdr recs) (fx- rem 1) (cons (car recs) acc)))))
+;; Collect at most `rem` precomputed `(base addr)` store records across reached value keys `ks`, returning `'trunc` if budget exhausted.
+(def- xa-air-opt-l-fmm-smap-collect (ks store-m (rem i64) acc)
+  (if (null ks) acc
+    (let ((recs (get store-m (car ks))))
+      (if (null recs) (xa-air-opt-l-fmm-smap-collect (cdr ks) store-m rem acc)
+        (let ((tk (xa-air-opt-l-fmm-smap-take recs rem acc)))
+          (if (eq tk 'trunc) 'trunc
+            (xa-air-opt-l-fmm-smap-collect (cdr ks) store-m (cdr tk) (car tk))))))))
+;; Bounded memory-carried recurrence check using pre-indexed `flow-m` and precomputed `store-m` (returns `t` conservatively
+;; when either reachability `fuel` (256 edges) or per-select store `budget` (64 stores) is exhausted).
+(def- xa-air-opt-l-fmm-mem-carried-fm-p (blocks blkidx valtbl flow-m store-m dst x y) -> bool
+  (let ((vals (xa-air-opt-l-fmm-reach-fm (list (list dst)) (map) flow-m 256)))
+    (if (eq vals 'trunc) t
+      (let ((sts (xa-air-opt-l-fmm-smap-collect (map-keys vals) store-m 64 nil)))
+        (cond
+          ((eq sts 'trunc) t)
+          ((not (pairp sts)) nil)
+          (t (let ((lds (xa-air-opt-l-fmm-loads (xa-air-opt-l-fmm-var-names (list x y) nil) (map) blocks blkidx valtbl 96 nil)))
+               (xa-air-opt-l-fmm-any-lag-p sts lds lds blocks blkidx valtbl))))))))
+;; True when any instruction in `insts[i..n)` is an `f64`-typed `l.select`.
+(def- xa-air-opt-l-af-has-f64-sel-insts-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (o (xa-air-inst-op ins)) (ds (xa-air-inst-dsts ins)))
+      (if (and (equal (if (stringp o) o (str o)) "l.select") (pairp ds) (null (cdr ds))
+               (equal (str (xa-air-v-param-type (car ds))) "f64"))
+        t (xa-air-opt-l-af-has-f64-sel-insts-p insts (fx+ i 1) n)))))
+;; True when any block in `blocks[b..nb)` contains an `f64`-typed `l.select`.
+(def- xa-air-opt-l-af-has-f64-sel-blks-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-opt-l-af-has-f64-sel-insts-p iv 0 (vec-len iv)) t
+        (xa-air-opt-l-af-has-f64-sel-blks-p blocks (fx+ b 1) nb)))))
+;; Build O(B + E_args + I) recurrence-guard context from pre-rewrite `blks` (conservative across intra-block rewrites)
+;; once per function: `nil` when disabled or zero `f64` `l.select`, `'acyc` when acyclic (incl. 1-block cycle check),
+;; or exact 4-element `(list blks bi flow-m store-m)` when cyclic.
+(def xa-air-opt-l-af-fmm-ctx (blks bi valtbl)
+  (let ((nb (if (vecp blks) (vec-len blks) 0)))
+    (cond
+      ((or (fx<= nb 0) (not (mapp bi)) (not (mapp valtbl)) (not (xa-air-opt-l-af-has-f64-sel-blks-p blks 0 nb))) nil)
+      ((not (xa-air-m4b-blks-has-cycle-p blks bi)) 'acyc)
+      (t (list blks bi (xa-air-opt-l-fmm-fmap-blks blks 0 nb bi (map))
+               (xa-air-opt-l-fmm-smap-blks blks 0 nb bi valtbl (map)))))))
+
 ;; Fold `f64` `(l.select (l.fcmp olt|ogt x y) tv fv)` matching `(x, y)` or `(y, x)` into `l.fmin`/`l.fmax`
-;; (reusing `xa-air-opt-l-fmm-pred` and `xa-air-opt-l-fmm-sel`; gated strictly to native `-O2` in `xa_air_opt_airl_c.aln`).
-(def xa-air-opt-l-af-try-fmm-sel (ins d0 fdef k used)
+;; (reusing `xa-air-opt-l-fmm-pred`, `xa-air-opt-l-fmm-sel`, and bounded pre-indexed loop-/memory-carried
+;; recurrence guards so predicted-branch recurrences like `psor-sweep` and `minmax-loop` scalar tail stay branches).
+(def xa-air-opt-l-af-try-fmm-sel (ins d0 fdef fmm-ctx valtbl k used)
   (let ((as (xa-air-inst-args ins)))
-    (if (not (and (equal (str (xa-air-v-param-type d0)) "f64") (fx= (xa-list-len as) 3)
+    (if (not (and (or (eq fmm-ctx 'acyc)
+                      (and (pairp fmm-ctx) (not (eq (car fmm-ctx) 'lazy)) (fx= (xa-list-len fmm-ctx) 4)))
+                  (equal (str (xa-air-v-param-type d0)) "f64") (fx= (xa-list-len as) 3)
                   (eq (xa-air-v-op-tag (nth 0 as)) 'var)))
       nil
       (let* ((ci (xa-air-opt-l-af-def-get fdef (xa-air-v-op-arg1 (nth 0 as))))
@@ -231,9 +351,28 @@
              (pred (if (fx= (xa-list-len cas) 3) (xa-air-opt-l-fmm-pred cas) nil))
              (fm (if (null pred) nil (xa-air-opt-l-fmm-sel pred (nth 1 cas) (nth 2 cas) (nth 1 as) (nth 2 as)))))
         (if (null fm) nil
-          (list (list (xa-air-mk-inst (list d0) (nth 0 fm) (list (nth 1 fm) (nth 2 fm))
-                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
-                k used))))))
+          (let* ((skip
+                   (if (eq fmm-ctx 'acyc) nil
+                     (let* ((dn (str (car d0))) (blks (nth 0 fmm-ctx)) (bi (nth 1 fmm-ctx))
+                            (fm-m (nth 2 fmm-ctx)) (sm-m (nth 3 fmm-ctx))
+                            (x-op (nth 1 cas)) (y-op (nth 2 cas))
+                            (x-nm (if (eq (xa-air-v-op-tag x-op) 'var) (xa-air-v-op-arg1 x-op) ""))
+                            (y-nm (if (eq (xa-air-v-op-tag y-op) 'var) (xa-air-v-op-arg1 y-op) "")))
+                       (or (not (and (vecp blks) (mapp bi) (mapp fm-m) (mapp sm-m)))
+                           (and (or (fx> (len x-nm) 0) (fx> (len y-nm) 0))
+                                (xa-air-opt-l-fmm-carried-fm-p (list (list dn)) (map) fm-m x-nm y-nm 256))
+                           (xa-air-opt-l-fmm-mem-carried-fm-p blks bi valtbl fm-m sm-m dn x-op y-op))))))
+            (if skip nil
+              (list (list (xa-air-mk-inst (list d0) (nth 0 fm) (list (nth 1 fm) (nth 2 fm))
+                            (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                    k used))))))))
+;; Unboxed integer constant `C` when operand `a` is a `val (fix)` var with proven singleton `(range C C)` fitting in 61-bit fixnum, else nil.
+(def xa-air-uiv2-const-fix (a valtbl)
+  (if (not (and (pairp a) (eq (xa-air-v-op-tag a) 'var))) nil
+    (let* ((av (xa-air-v-op-arg1 a)) (ve (get valtbl av))
+           (fs (if (and (pairp ve) (xa-air-v-type-is-p (nth 1 ve) "val")) (nth 2 ve) nil))
+           (rg (if (and (pairp fs) (xa-air-v-has-fact-p fs "fix")) (xa-air-opt-kb-param-rng fs) nil)))
+      (if (and (pairp rg) (= (car rg) (cdr rg)) (xa-air-l-fixnum-fits (car rg))) (car rg) nil))))
 ;; Copy of operand list `xs` with position `k` replaced by `op`.
 (def xa-air-opt-l-fmm-put (xs (k i64) op (i i64) acc)
   (if (null xs) (reverse acc)
