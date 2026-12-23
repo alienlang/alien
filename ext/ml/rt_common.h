@@ -872,8 +872,7 @@ typedef struct {
     CUfunction fn_plan_argsort;
     CUfunction fn_plan_unique_cons;
     CUfunction fn_plan_emb_bag_multi;
-    CUfunction fn_plan_emb_bag_bwd_multi;
-    CUfunction fn_plan_rwad_multi;
+    CUfunction fn_plan_emb_bag_bwd_multi, fn_plan_emb_bag_bwd_atom, fn_plan_rwad_multi;
     /* CR2-W3 begin: built-in PTX 7.0 GPU plan RecSys kernels (RT_CUDA_PLAN_RECSYS_PTX), lazy-loaded */
     CUmodule plan_recsys_mod;
     CUmodule fp8_mod;

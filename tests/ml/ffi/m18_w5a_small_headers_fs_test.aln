@@ -430,13 +430,13 @@
            ((not (check-macho64-syms! a64-o want-sorted)) (cons nil nil))
            (t (cons t syms))))))))
 
-;; Gate 2: Self-contained audit of all 3 W5A leaf objects (ELF64 + Mach-O 64, 0 UND, exact 2+5+5=12 names
+;; Gate 2: Self-contained audit of all 3 W5A leaf objects (ELF64 + Mach-O 64, 0 UND, exact 12+5+5=22 names
 ;; and hidden visibility) plus fresh private libalien_ml_rt_test.{so,dylib} zero-leak verification.
 (def- run-symbol-audit! ((ar str) (al str) (cp str) (vf str) (cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec)
   (let* ((cp-o (sh/path-join tmp "w5a_cuda_plan_leaves.o"))
          (ld-o (sh/path-join tmp "w5a_llama3_dist_leaves.o"))
          (md-o (sh/path-join tmp "w5a_metal_dw_recsys_leaves.o"))
-         (cp-want (list "w5a_cp_adamw_desc" "w5a_cp_arena_pack" "w5a_cp_emb_blk"
+         (cp-want (list "w5a_cp_adamw_desc" "w5a_cp_arena_pack" "w5a_cp_emb_atom_mode" "w5a_cp_emb_blk"
                         "w5a_cp_inplace_mask" "w5a_cp_mw_plan" "w5a_cp_philox"
                         "w5a_cp_plan_iv_hit" "w5a_cp_plan_iv_merge" "w5a_cp_q3_bf16_plan"
                         "w5a_cp_rwad_blk" "w5a_cp_spans_ok"))
@@ -459,12 +459,12 @@
          (objs (list cp-o ld-o md-o)))
     (cond
       ((not (and (car a1) (car a2) (car a3))) (cons nil nil))
-      ((not (fx= (length all-syms) 21))
-       (print-err (cat "[FAIL] Gate 2: expected exactly 21 total W5A leaf globals, got " (str (length all-syms))))
+      ((not (fx= (length all-syms) 22))
+       (print-err (cat "[FAIL] Gate 2: expected exactly 22 total W5A leaf globals, got " (str (length all-syms))))
        (cons nil nil))
       ((not (build-and-audit-private-rt-lib! ar al cc tmp objs all-syms)) (cons nil nil))
       (t
-       (print "[PASS] Gate 2: 3 W5A leaves (ELF64 STV_HIDDEN + aarch64 Mach-O 64 N_PEXT, --strict-unpriv, 0 UND, exact 11+5+5=21 globals, 0 leaked in self-contained libalien_ml_rt_test)")
+       (print "[PASS] Gate 2: 3 W5A leaves (ELF64 STV_HIDDEN + aarch64 Mach-O 64 N_PEXT, --strict-unpriv, 0 UND, exact 12+5+5=22 globals, 0 leaked in self-contained libalien_ml_rt_test)")
        (cons t objs)))))
 
 ;; Pure-Alien C-ABI driver preamble + extern-c imports for all 12 exported W5A leaf functions.
