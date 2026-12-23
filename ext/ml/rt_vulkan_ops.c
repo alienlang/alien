@@ -1,19 +1,21 @@
 /* -------------------------------------------------------------------------
- * Zero-dependency Vulkan 1.1 compute backend implementation for Alien-ML
- * (see rt_vulkan_ops.h). Pure handle-table, extension/queue/memory/limit,
- * buffer-sizing, transfer-validation, info-packing, and 15-kernel dispatch
- * planning live in freestanding Typed Alien-S (ext/ml/kernels/vulkan_spirv_leaves.aln).
- * Builds cleanly with: cc -std=c11 -O2 -Wall -Wextra -Werror -c rt_vulkan_ops.c
+ * Zero-dependency Vulkan 1.1 compute driver FFI boundary for Alien-ML
+ * (see rt_vulkan_ops.h). Pure host logic (ID/error/device/extension/queue/
+ * memory/limits/buffer-size/slot-bitmap/xfer/info/15-op resolve+plan) lives
+ * in freestanding Typed Alien-S: ext/ml/kernels/rt_vulkan_ops_leaves.aln.
  * ------------------------------------------------------------------------- */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
+
+#ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES
+#error "ext/ml/rt_vulkan_ops.c requires -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + rt_vulkan_ops_leaves.o"
 #endif
 
 #define RT_VULKAN_WANT_ABI 1
 #include "rt_vulkan_ops.h"
 #include "rt_vulkan_spirv.h"
 #include <dlfcn.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,14 +47,14 @@ typedef struct {
     uint32_t lost, wait_failed;                      /* +152..+156 */
 } RtVkMeta;
 
-/* Compile-time ABI pins shared with ext/ml/kernels/vulkan_spirv_leaves.aln. */
+/* Compile-time ABI pins shared with ext/ml/kernels/rt_vulkan_ops_leaves.aln. */
 RT_VK_SA(RT_VK_MIN_ALLOC == 16u && RT_VK_MAX_SLOTS == 4096u && RT_VK_GEN_MASK == UINT64_C(0xFFFFFFFFFFFF) && VK_API_VERSION_1_1 == 4198400u &&
          RT_SPV_MAX_PC_WORDS == 10u && RT_SPV_TILE == 16u && sizeof(bool) == 1u && RT_VULKAN_ERR_INVALID_ARG == -2 &&
-         RT_VULKAN_ERR_OOM == -3 && RT_VULKAN_ERR_BAD_HANDLE == -6 && RT_VULKAN_ERR_OVERFLOW == -7, vk_consts);
+         RT_VULKAN_ERR_OOM == -3 && RT_VULKAN_ERR_EXEC == -5 && RT_VULKAN_ERR_BAD_HANDLE == -6 && RT_VULKAN_ERR_OVERFLOW == -7, vk_consts);
 RT_VK_SA(sizeof(RtVkSlot) == 64u && offsetof(RtVkSlot, buf) == 0u && offsetof(RtVkSlot, logical_bytes) == 16u &&
          offsetof(RtVkSlot, alloc_bytes) == 24u && offsetof(RtVkSlot, gen) == 32u && offsetof(RtVkSlot, flags) == 40u &&
          sizeof(RtVkMeta) == 160u && offsetof(RtVkMeta, active_handles) == 128u && offsetof(RtVkMeta, live_bytes) == 136u &&
-         offsetof(RtVkMeta, dispatches) == 144u && offsetof(RtVkMeta, lost) == 152u, vk_ctx_layouts);
+         offsetof(RtVkMeta, dispatches) == 144u && offsetof(RtVkMeta, lost) == 152u && offsetof(RtVkMeta, wait_failed) == 156u, vk_ctx_layouts);
 RT_VK_SA(sizeof(VkExtensionProperties) == 260u && offsetof(VkExtensionProperties, extensionName) == 0u &&
          VK_MAX_EXTENSION_NAME_SIZE == 256u && sizeof(VkQueueFamilyProperties) == 24u &&
          offsetof(VkQueueFamilyProperties, queueFlags) == 0u && offsetof(VkQueueFamilyProperties, queueCount) == 4u &&
@@ -76,23 +78,23 @@ RT_VK_SA(offsetof(VkPhysicalDeviceLimits, maxPushConstantsSize) == 32u &&
          offsetof(RtVulkanInfo, available) == 408u && offsetof(RtVulkanInfo, active_handles) == 416u &&
          offsetof(RtVulkanInfo, live_bytes) == 424u && offsetof(RtVulkanInfo, dispatches) == 432u, vk_info_layouts);
 
-#ifdef RT_SPV_HAVE_GENERATED
-/* Local freestanding Typed Alien-S leaf prototypes (ext/ml/kernels/vulkan_spirv_leaves.aln). */
-extern int64_t spv_as_vk_dev_score(int64_t api_ver, int64_t dt, int64_t qf, int64_t mt);
-extern int64_t spv_as_vk_has_ext(const uint8_t *exts, int64_t elen, int64_t n, const uint8_t *name, int64_t nlen);
-extern int64_t spv_as_vk_compute_family(const uint8_t *qprops, int64_t qlen, int64_t nq);
-extern int64_t spv_as_vk_pick_memory(const uint8_t *mp, int64_t mlen);
-extern int64_t spv_as_vk_check_limits(const uint8_t *lim, int64_t llen, uint8_t *out_caps, int64_t olen);
-extern int64_t spv_as_vk_buf_size(int64_t nbytes, int64_t max_range);
-extern int64_t spv_as_vk_resolve(const uint8_t *slots, int64_t slen, int64_t handle);
-extern int64_t spv_as_vk_alloc_slot_find(const uint8_t *bmp, int64_t blen, int64_t active, int64_t max_allocs);
-extern int64_t spv_as_vk_alloc_commit(uint8_t *slots, int64_t slen, uint8_t *bmp, int64_t blen, int64_t idx);
-extern int64_t spv_as_vk_free_slot(uint8_t *slots, int64_t slen, uint8_t *bmp, int64_t blen, int64_t handle, int64_t wait_failed);
-extern int64_t spv_as_vk_pop_occupied(uint8_t *bmp, int64_t blen);
-extern int64_t spv_as_vk_validate_xfer(const uint8_t *slots, int64_t slen, int64_t handle, int64_t nbytes, int64_t has_ptr);
-extern int64_t spv_as_vk_resolve_bufs(const uint8_t *slots, int64_t slen, uint8_t *req, int64_t rlen, int64_t nbufs_opt);
-extern int64_t spv_as_vk_pack_info(uint8_t *out, int64_t olen, const uint8_t *props, int64_t plen, const uint8_t *meta, int64_t mlen);
-#endif
+/* Freestanding Typed Alien-S leaves (ext/ml/kernels/rt_vulkan_ops_leaves.aln). */
+extern int64_t vkops_copy_err(uint8_t *dst, int64_t dcap, const uint8_t *msg, int64_t mlen);
+extern int64_t vkops_format_vk_err(uint8_t *dst, int64_t dcap, const uint8_t *msg, int64_t mlen, int64_t vr);
+extern int64_t vkops_embed_ids_ok(const uint8_t *ids, int64_t ibytes, int64_t t_cnt, int64_t vocab, int64_t kind);
+extern int64_t vkops_dev_score(int64_t api_ver, int64_t dt, int64_t qf, int64_t mt);
+extern int64_t vkops_has_ext(const uint8_t *exts, int64_t elen, int64_t n, const uint8_t *name, int64_t nlen);
+extern int64_t vkops_compute_family(const uint8_t *qprops, int64_t qlen, int64_t nq);
+extern int64_t vkops_pick_memory(const uint8_t *mp, int64_t mlen);
+extern int64_t vkops_check_limits(const uint8_t *lim, int64_t llen, uint8_t *out_caps, int64_t olen);
+extern int64_t vkops_buf_size(int64_t nbytes, int64_t max_range);
+extern int64_t vkops_slot_find(const uint8_t *bmp, int64_t blen, const uint8_t *meta, int64_t mlen, int64_t max_allocs);
+extern int64_t vkops_slot_commit(uint8_t *slots, int64_t slen, uint8_t *bmp, int64_t blen, uint8_t *meta, int64_t mlen, int64_t idx);
+extern int64_t vkops_slot_free(uint8_t *slots, int64_t slen, uint8_t *bmp, int64_t blen, uint8_t *meta, int64_t mlen, int64_t handle);
+extern int64_t vkops_slot_pop(uint8_t *bmp, int64_t blen);
+extern int64_t vkops_validate_xfer(const uint8_t *slots, int64_t slen, int64_t handle, int64_t nbytes, int64_t has_ptr);
+extern int64_t vkops_pack_info(uint8_t *out, int64_t olen, const uint8_t *props, int64_t plen, const uint8_t *meta, int64_t mlen);
+extern int64_t vkops_prepare_op(const uint8_t *slots, int64_t slen, uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen, int64_t nbufs_opt);
 
 /* Dynamically resolved Vulkan entry points (X-macro: one row per function). */
 #define RT_VK_INSTANCE_FNS(X) \
@@ -136,7 +138,7 @@ struct RtVulkanCtx {
 };
 
 static void rt_vk_copy_err(char *errbuf, size_t errsz, const char *msg) {
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg ? msg : "");
+    if (errbuf && errsz > 0) (void)vkops_copy_err((uint8_t *)errbuf, (int64_t)errsz, (const uint8_t *)(msg ? msg : ""), (int64_t)strlen(msg ? msg : ""));
 }
 const char *rt_vulkan_kernel_name(int idx) { const RtSpvKernelInfo *ki = rt_spv_kernel_info(idx); return ki ? ki->name : NULL; }
 RtVulkanStatus rt_vulkan_init(RtVulkanCtx **out_ctx, char *errbuf, size_t errsz) { return rt_vulkan_init_ex(out_ctx, NULL, errbuf, errsz); }
@@ -146,28 +148,16 @@ uint64_t rt_vulkan_active_handles(const RtVulkanCtx *ctx) { return ctx ? ctx->me
 bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind) {
     if (T == 0u) return true;
     if (!ids) return false;
-#ifdef RT_SPV_HAVE_GENERATED
     size_t es = (kind == RT_VULKAN_ID_I64) ? 8u : 4u, ib = 0u;
     if (__builtin_mul_overflow((size_t)T, es, &ib)) return false;
-    return spv_as_vk_embed_ids_ok((const uint8_t *)ids, (int64_t)ib, (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
-#else
-    const uint8_t *p = (const uint8_t *)ids;
-    for (uint32_t i = 0; i < T; ++i) {
-        if (kind == RT_VULKAN_ID_I64) { int64_t v = 0; memcpy(&v, p + (size_t)i * 8u, 8u); if (v < 0 || v >= (int64_t)V) return false; }
-        else if (kind == RT_VULKAN_ID_I32) { int32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u); if (v < 0 || (uint32_t)v >= V) return false; }
-        else { uint32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u); if (v >= V) return false; }
-    }
-    return true;
-#endif
+    return vkops_embed_ids_ok((const uint8_t *)ids, (int64_t)ib, (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
 }
 
 #ifdef RT_SPV_HAVE_GENERATED
 
 static RtVulkanStatus rt_vk_fail(RtVulkanCtx *ctx, const char *msg, VkResult vr, RtVulkanStatus st) {
-    if (ctx) {
-        if (vr != VK_SUCCESS) snprintf(ctx->last_err, sizeof(ctx->last_err), "%s (VkResult %d)", msg ? msg : "", (int)vr);
-        else snprintf(ctx->last_err, sizeof(ctx->last_err), "%s", msg ? msg : "");
-    }
+    if (ctx) (void)vkops_format_vk_err((uint8_t *)ctx->last_err, (int64_t)sizeof(ctx->last_err),
+                                       (const uint8_t *)(msg ? msg : ""), (int64_t)strlen(msg ? msg : ""), (int64_t)vr);
     return st;
 }
 
@@ -176,7 +166,7 @@ static RtVulkanStatus rt_vk_fail(RtVulkanCtx *ctx, const char *msg, VkResult vr,
 #define RT_VK_CHK(vr, dst, nv, msg, st) do { VkResult rt_vk_r_ = (vr); if (rt_vk_r_ != VK_SUCCESS) { (dst) = (nv); return rt_vk_fail(ctx, (msg), rt_vk_r_, (st)); } } while (0)
 
 /* ------------------------------------------------------------------------- */
-/* Thin Vulkan loader, instance, device, and pipeline host wrappers          */
+/* Thin Vulkan loader, instance, device, and pipeline driver FFI boundary    */
 /* ------------------------------------------------------------------------- */
 
 static RtVulkanStatus rt_vk_open_loader(RtVulkanCtx *ctx, const char *path) {
@@ -194,7 +184,7 @@ static RtVulkanStatus rt_vk_open_loader(RtVulkanCtx *ctx, const char *path) {
     for (size_t i = 0; i < n && !ctx->dl; ++i) {
         const char *p = path ? path : probe[i];
         ctx->dl = dlopen(p, RTLD_NOW | RTLD_LOCAL);
-        if (ctx->dl) snprintf(ctx->meta.loader_path, sizeof(ctx->meta.loader_path), "%s", p);
+        if (ctx->dl) rt_vk_copy_err(ctx->meta.loader_path, sizeof(ctx->meta.loader_path), p);
     }
     if (!ctx->dl) return rt_vk_fail(ctx, miss, VK_SUCCESS, RT_VULKAN_ERR_UNAVAILABLE);
     RT_VK_LOAD_DLSYM(ctx->fn.vkGetInstanceProcAddr, dlsym(ctx->dl, "vkGetInstanceProcAddr"));
@@ -221,8 +211,8 @@ static RtVulkanStatus rt_vk_probe_ext(RtVulkanCtx *ctx, VkPhysicalDevice pd, con
                             ? ctx->fn.vkEnumerateInstanceExtensionProperties(NULL, &n_ext, ext) : VK_ERROR_DEVICE_LOST);
     if (n_ext > RT_VK_MAX_EXTS) n_ext = RT_VK_MAX_EXTS;
     if (er == VK_SUCCESS || er == VK_INCOMPLETE)
-        *out_found = spv_as_vk_has_ext((const uint8_t *)ext, (int64_t)(RT_VK_MAX_EXTS * sizeof(*ext)),
-                                       (int64_t)n_ext, (const uint8_t *)name, (int64_t)strlen(name)) != 0;
+        *out_found = vkops_has_ext((const uint8_t *)ext, (int64_t)(RT_VK_MAX_EXTS * sizeof(*ext)),
+                                   (int64_t)n_ext, (const uint8_t *)name, (int64_t)strlen(name)) != 0;
     free(ext);
     return RT_VULKAN_OK;
 }
@@ -261,17 +251,17 @@ static RtVulkanStatus rt_vk_pick_device(RtVulkanCtx *ctx) {
         ctx->fn.vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &nq, q);
         if (nq > RT_VK_MAX_QFAM) nq = RT_VK_MAX_QFAM;
         ctx->fn.vkGetPhysicalDeviceMemoryProperties(pds[i], &mp);
-        uint32_t qf = (uint32_t)spv_as_vk_compute_family((const uint8_t *)q, (int64_t)sizeof(q), (int64_t)nq);
-        uint32_t mt = (uint32_t)spv_as_vk_pick_memory((const uint8_t *)&mp, (int64_t)sizeof(mp));
-        int64_t rank = spv_as_vk_dev_score((int64_t)pr.apiVersion, (int64_t)pr.deviceType, (int64_t)qf, (int64_t)mt);
+        uint32_t qf = (uint32_t)vkops_compute_family((const uint8_t *)q, (int64_t)sizeof(q), (int64_t)nq);
+        uint32_t mt = (uint32_t)vkops_pick_memory((const uint8_t *)&mp, (int64_t)sizeof(mp));
+        int64_t rank = vkops_dev_score((int64_t)pr.apiVersion, (int64_t)pr.deviceType, (int64_t)qf, (int64_t)mt);
         if (rank > best_rank) { best_rank = rank; ctx->phys = pds[i]; ctx->qfam = qf; ctx->mem_type = mt; ctx->props = pr; }
     }
     if (!ctx->phys)
         return rt_vk_fail(ctx, "no Vulkan 1.1 device with a compute queue and host-coherent memory", VK_SUCCESS, RT_VULKAN_ERR_UNAVAILABLE);
     ctx->props.deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\0';
     uint32_t caps[3] = {0};
-    int64_t ok = spv_as_vk_check_limits((const uint8_t *)&ctx->props.limits, (int64_t)sizeof(ctx->props.limits),
-                                        (uint8_t *)caps, (int64_t)sizeof(caps));
+    int64_t ok = vkops_check_limits((const uint8_t *)&ctx->props.limits, (int64_t)sizeof(ctx->props.limits),
+                                    (uint8_t *)caps, (int64_t)sizeof(caps));
     ctx->max_allocs = caps[0]; ctx->group_cap[0] = caps[1]; ctx->group_cap[1] = caps[2];
     return ok ? RT_VULKAN_OK
               : rt_vk_fail(ctx, "Vulkan device compute limits below the 256-invocation / 2 KiB shared minimum", VK_SUCCESS, RT_VULKAN_ERR_UNAVAILABLE);
@@ -351,7 +341,7 @@ static void rt_vk_release_slot(RtVulkanCtx *ctx, RtVkSlot *s) {
 }
 
 static RtVulkanStatus rt_vk_make_buffer(RtVulkanCtx *ctx, size_t nbytes, RtVkSlot *s) {
-    int64_t sz = spv_as_vk_buf_size((int64_t)nbytes, (int64_t)ctx->props.limits.maxStorageBufferRange);
+    int64_t sz = vkops_buf_size((int64_t)nbytes, (int64_t)ctx->props.limits.maxStorageBufferRange);
     if (sz < 0)
         return (sz == RT_VULKAN_ERR_OOM) ? rt_vk_fail(ctx, "requested Vulkan buffer exceeds maxStorageBufferRange", VK_SUCCESS, RT_VULKAN_ERR_OOM) : (RtVulkanStatus)sz;
     VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (uint64_t)sz,
@@ -375,30 +365,30 @@ static RtVulkanStatus rt_vk_make_buffer(RtVulkanCtx *ctx, size_t nbytes, RtVkSlo
 RtVulkanStatus rt_vulkan_alloc(RtVulkanCtx *ctx, size_t nbytes, uint64_t *out_handle) {
     if (!ctx || !out_handle) return RT_VULKAN_ERR_INVALID_ARG;
     *out_handle = 0;
-    if (ctx->meta.lost) return RT_VULKAN_ERR_EXEC;
-    int64_t idx = spv_as_vk_alloc_slot_find((const uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp),
-                                            (int64_t)ctx->meta.active_handles, (int64_t)ctx->max_allocs);
+    int64_t idx = vkops_slot_find((const uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp),
+                                  (const uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta), (int64_t)ctx->max_allocs);
+    if (idx == RT_VULKAN_ERR_EXEC) return RT_VULKAN_ERR_EXEC;
     if (idx < 0) return rt_vk_fail(ctx, idx == -1 ? "maxMemoryAllocationCount reached" : "Vulkan handle table exhausted", VK_SUCCESS, RT_VULKAN_ERR_OOM);
     RtVulkanStatus st = rt_vk_make_buffer(ctx, nbytes, &ctx->slots[idx]);
     if (st != RT_VULKAN_OK) return st;
-    *out_handle = (uint64_t)spv_as_vk_alloc_commit((uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp), idx);
-    ctx->meta.active_handles++; ctx->meta.live_bytes += ctx->slots[idx].alloc_bytes;
+    *out_handle = (uint64_t)vkops_slot_commit((uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)ctx->slot_bmp,
+                                              (int64_t)sizeof(ctx->slot_bmp), (uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta), idx);
     return RT_VULKAN_OK;
 }
 
 RtVulkanStatus rt_vulkan_free(RtVulkanCtx *ctx, uint64_t handle) {
     if (!ctx) return RT_VULKAN_ERR_BAD_HANDLE;
-    int64_t r = spv_as_vk_free_slot((uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp), (int64_t)handle, (int64_t)ctx->meta.wait_failed);
+    int64_t r = vkops_slot_free((uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)ctx->slot_bmp,
+                                (int64_t)sizeof(ctx->slot_bmp), (uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta), (int64_t)handle);
     if (r < 0) return (RtVulkanStatus)r;
-    ctx->meta.active_handles--;
-    if (r < (int64_t)RT_VK_MAX_SLOTS) { ctx->meta.live_bytes -= ctx->slots[r].alloc_bytes; rt_vk_release_slot(ctx, &ctx->slots[r]); }
+    if (r < (int64_t)RT_VK_MAX_SLOTS) rt_vk_release_slot(ctx, &ctx->slots[r]);
     return RT_VULKAN_OK;
 }
 
 static RtVulkanStatus rt_vk_xfer(RtVulkanCtx *ctx, uint64_t handle, void *ptr, size_t nbytes, bool up) {
     if (!ctx) return RT_VULKAN_ERR_BAD_HANDLE;
-    int64_t r = spv_as_vk_validate_xfer((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots),
-                                        (int64_t)handle, (int64_t)nbytes, ptr != NULL ? 1 : 0);
+    int64_t r = vkops_validate_xfer((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots),
+                                    (int64_t)handle, (int64_t)nbytes, ptr != NULL ? 1 : 0);
     if (r < 0) return (RtVulkanStatus)r;
     if (r < (int64_t)RT_VK_MAX_SLOTS) memcpy(up ? ctx->slots[r].map : ptr, up ? ptr : ctx->slots[r].map, nbytes);
     return RT_VULKAN_OK;
@@ -411,7 +401,8 @@ static void rt_vk_teardown(RtVulkanCtx *ctx) {
     if (ctx->device) {
         if (ctx->fn.vkDeviceWaitIdle) ctx->fn.vkDeviceWaitIdle(ctx->device);
         if (ctx->fn.vkDestroyBuffer) {
-            for (int64_t i; (i = spv_as_vk_pop_occupied((uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp))) >= 0; ) if (ctx->slots[i].flags & 1u) rt_vk_release_slot(ctx, &ctx->slots[i]);
+            for (int64_t i; (i = vkops_slot_pop((uint8_t *)ctx->slot_bmp, (int64_t)sizeof(ctx->slot_bmp))) >= 0; )
+                if (ctx->slots[i].flags & 1u) rt_vk_release_slot(ctx, &ctx->slots[i]);
             rt_vk_release_slot(ctx, &ctx->dummy);
         }
         for (int k = 0; k < RT_VULKAN_KERNEL_COUNT; ++k) {
@@ -448,8 +439,8 @@ void rt_vulkan_destroy(RtVulkanCtx *ctx) { rt_vk_teardown(ctx); }
 bool rt_vulkan_is_available(void) { RtVulkanCtx *c = NULL; if (rt_vulkan_init(&c, NULL, 0) != RT_VULKAN_OK) return false; rt_vulkan_destroy(c); return true; }
 RtVulkanStatus rt_vulkan_info(const RtVulkanCtx *ctx, RtVulkanInfo *out) {
     if (!ctx || !out) return RT_VULKAN_ERR_INVALID_ARG;
-    return (RtVulkanStatus)spv_as_vk_pack_info((uint8_t *)out, (int64_t)sizeof(*out), (const uint8_t *)&ctx->props,
-                                               (int64_t)sizeof(ctx->props), (const uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta));
+    return (RtVulkanStatus)vkops_pack_info((uint8_t *)out, (int64_t)sizeof(*out), (const uint8_t *)&ctx->props,
+                                           (int64_t)sizeof(ctx->props), (const uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -502,22 +493,22 @@ static RtVulkanStatus rt_vk_dispatch(RtVulkanCtx *ctx, int k, RtVkSlot *const *b
     return RT_VULKAN_OK;
 }
 
-static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *ctx, int k, uint32_t nbufs, const uint64_t hs[4], int opt_dummy, const uint64_t ps[9]) {
+static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *ctx, int k, uint32_t nbufs, const uint64_t hs[4],
+                                   int opt_dummy, uint32_t extra_flags, const uint64_t ps[9]) {
     if (!ctx) return RT_VULKAN_ERR_BAD_HANDLE;
     uint64_t req[24] = { (uint64_t)k, hs[0], hs[1], hs[2], hs[3] };
     req[13] = ctx->group_cap[0]; req[14] = ctx->group_cap[1];
     memcpy(&req[15], ps, 9u * sizeof(uint64_t));
-    int64_t pk = spv_as_vk_resolve_bufs((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)req,
-                                        (int64_t)sizeof(req), (int64_t)(nbufs | ((uint32_t)(opt_dummy + 1) << 8)));
-    if (pk < 0) return (RtVulkanStatus)pk;
+    uint32_t out[RT_SPV_MAX_PC_WORDS + 4] = {0};
+    int64_t rc = vkops_prepare_op((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)req, (int64_t)sizeof(req),
+                                  (uint8_t *)out, (int64_t)sizeof(out), (int64_t)(nbufs | ((uint32_t)(opt_dummy + 1) << 8) | extra_flags));
+    if (rc != 0) return (rc < 0) ? (RtVulkanStatus)rc : RT_VULKAN_OK;
+    uint64_t pk = 0; memcpy(&pk, &out[RT_SPV_MAX_PC_WORDS + 2], sizeof(pk));
     RtVkSlot *bufs[4] = { NULL, NULL, NULL, NULL };
     for (uint32_t i = 0; i < nbufs; ++i) {
-        uint32_t sidx = (uint32_t)(((uint64_t)pk >> (i * 13u)) & 0x1FFFu);
+        uint32_t sidx = (uint32_t)((pk >> (i * 13u)) & 0x1FFFu);
         bufs[i] = (sidx == RT_VK_MAX_SLOTS) ? &ctx->dummy : &ctx->slots[sidx];
     }
-    uint32_t out[RT_SPV_MAX_PC_WORDS + 2] = {0};
-    int64_t rc = spv_as_vk_plan_op((const uint8_t *)req, (int64_t)sizeof(req), (uint8_t *)out, (int64_t)sizeof(out));
-    if (rc != 0) return (rc < 0) ? (RtVulkanStatus)rc : RT_VULKAN_OK;
     if (k == RT_SPV_K_EMBED) {
         RtVkSlot *si = bufs[1];
         if (!rt_vulkan_embed_ids_ok(si->map, (uint32_t)ps[0], (uint32_t)ps[2], (RtVulkanIdKind)ps[3]))
@@ -526,7 +517,7 @@ static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *ctx, int k, uint32_t nbufs, cons
     return rt_vk_dispatch(ctx, k, bufs, out, out[RT_SPV_MAX_PC_WORDS], out[RT_SPV_MAX_PC_WORDS + 1]);
 }
 
-#else /* PTX-only build without generated SPIR-V overlay: fail closed cleanly with 0 leaf deps */
+#else /* PTX-only build without generated SPIR-V overlay: fail closed cleanly */
 
 RtVulkanStatus rt_vulkan_init_ex(RtVulkanCtx **o, const char *p, char *e, size_t n) {
     (void)p; if (!o) return RT_VULKAN_ERR_INVALID_ARG; *o = NULL;
@@ -539,61 +530,52 @@ RtVulkanStatus rt_vulkan_alloc(RtVulkanCtx *c, size_t n, uint64_t *o) { (void)n;
 RtVulkanStatus rt_vulkan_free(RtVulkanCtx *c, uint64_t h) { (void)h; return c ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE; }
 RtVulkanStatus rt_vulkan_upload(RtVulkanCtx *c, uint64_t h, const void *s, size_t n) { (void)h; (void)s; (void)n; return c ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE; }
 RtVulkanStatus rt_vulkan_download(RtVulkanCtx *c, uint64_t h, void *d, size_t n) { (void)h; (void)d; (void)n; return c ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE; }
-static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *c, int k, uint32_t nb, const uint64_t hs[4], int od, const uint64_t ps[9]) {
-    (void)k; (void)nb; (void)hs; (void)od; (void)ps; return c ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE;
+static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *c, int k, uint32_t nb, const uint64_t hs[4], int od, uint32_t ef, const uint64_t ps[9]) {
+    (void)k; (void)nb; (void)hs; (void)od; (void)ef; (void)ps; return c ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE;
 }
 #endif
 
 static inline uint32_t rt_vk_f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, sizeof(u)); return u; }
-#define RT_VK_OP(ctx, k, nb, od, h0, h1, h2, h3, ...) do { \
+#define RT_VK_OP(ctx, k, nb, od, ef, h0, h1, h2, h3, ...) do { \
     uint64_t hs_[4] = { (h0), (h1), (h2), (h3) }, ps_[9] = { __VA_ARGS__ }; \
-    return rt_vk_run_op((ctx), (k), (nb), hs_, (od), ps_); \
+    return rt_vk_run_op((ctx), (k), (nb), hs_, (od), (ef), ps_); \
 } while (0)
 
-RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_ADD, 3u, -1, a, b, o, 0u, n); }
-RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *c, uint64_t g, uint64_t u, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_SWIGLU, 3u, -1, g, u, o, 0u, n); }
+RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_ADD, 3u, -1, 0u, a, b, o, 0u, n); }
+RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *c, uint64_t g, uint64_t u, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_SWIGLU, 3u, -1, 0u, g, u, o, 0u, n); }
 RtVulkanStatus rt_vulkan_rmsnorm_f32(RtVulkanCtx *c, uint64_t x, uint64_t w, uint64_t y, uint32_t r, uint32_t d, float e) {
-    RT_VK_OP(c, RT_SPV_K_RMSNORM, 3u, 1, x, w, y, 0u, r, d, rt_vk_f32_bits(e));
+    RT_VK_OP(c, RT_SPV_K_RMSNORM, 3u, 1, 0u, x, w, y, 0u, r, d, rt_vk_f32_bits(e));
 }
-RtVulkanStatus rt_vulkan_softmax_f32(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t r, uint32_t d) { RT_VK_OP(c, RT_SPV_K_SOFTMAX, 2u, -1, x, y, 0u, 0u, r, d); }
+RtVulkanStatus rt_vulkan_softmax_f32(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t r, uint32_t d) { RT_VK_OP(c, RT_SPV_K_SOFTMAX, 2u, -1, 0u, x, y, 0u, 0u, r, d); }
 RtVulkanStatus rt_vulkan_rope_f32(RtVulkanCtx *c, uint64_t x, uint64_t cs, uint64_t sn, uint64_t y, uint32_t r, uint32_t s, uint32_t d, bool bwd) {
-    RT_VK_OP(c, RT_SPV_K_ROPE, 4u, -1, x, cs, sn, y, r, s, d, bwd ? 1u : 0u);
+    RT_VK_OP(c, RT_SPV_K_ROPE, 4u, -1, 0u, x, cs, sn, y, r, s, d, bwd ? 1u : 0u);
 }
 RtVulkanStatus rt_vulkan_gemm_f32(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t m, uint32_t n, uint32_t k, bool ta, bool tb) {
-    RT_VK_OP(c, RT_SPV_K_GEMM, 3u, -1, a, b, o, 0u, m, n, k, ta ? 1u : 0u, tb ? 1u : 0u);
+    RT_VK_OP(c, RT_SPV_K_GEMM, 3u, -1, 0u, a, b, o, 0u, m, n, k, ta ? 1u : 0u, tb ? 1u : 0u);
 }
 RtVulkanStatus rt_vulkan_gemv_f32(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t y, uint32_t n, uint32_t k, bool tb) {
-    RT_VK_OP(c, RT_SPV_K_GEMV, 3u, -1, a, b, y, 0u, n, k, tb ? 1u : 0u);
+    RT_VK_OP(c, RT_SPV_K_GEMV, 3u, -1, 0u, a, b, y, 0u, n, k, tb ? 1u : 0u);
 }
 RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t y, uint32_t n, uint32_t k) {
-    RT_VK_OP(c, RT_SPV_K_Q8_0_GEMV, 4u, -1, a, w, s, y, n, k);
+    RT_VK_OP(c, RT_SPV_K_Q8_0_GEMV, 4u, -1, 0u, a, w, s, y, n, k);
 }
 RtVulkanStatus rt_vulkan_embed_f32(RtVulkanCtx *c, uint64_t tb, uint64_t id, uint64_t o, uint32_t t, uint32_t d, uint32_t v, RtVulkanIdKind ik) {
-    RT_VK_OP(c, RT_SPV_K_EMBED, 3u, -1, tb, id, o, 0u, t, d, v, (uint64_t)ik);
+    RT_VK_OP(c, RT_SPV_K_EMBED, 3u, -1, 0u, tb, id, o, 0u, t, d, v, (uint64_t)ik);
 }
 RtVulkanStatus rt_vulkan_q4_g32_gemv(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t y, uint32_t n, uint32_t k, uint32_t g) {
-    RT_VK_OP(c, RT_SPV_K_Q4_G32_GEMV, 4u, -1, a, w, s, y, n, k, g);
+    RT_VK_OP(c, RT_SPV_K_Q4_G32_GEMV, 4u, -1, 0u, a, w, s, y, n, k, g);
 }
 RtVulkanStatus rt_vulkan_sdpa_f32(RtVulkanCtx *c, uint64_t q, uint64_t k, uint64_t v, uint64_t o, uint32_t b, uint32_t h,
                                   uint32_t hkv, uint32_t sq, uint32_t sk, uint32_t skc, uint32_t d, float sc, bool causal) {
-    RT_VK_OP(c, RT_SPV_K_SDPA, 4u, -1, q, k, v, o, b, h, hkv, sq, sk, skc, d, rt_vk_f32_bits(sc), causal ? 1u : 0u);
+    RT_VK_OP(c, RT_SPV_K_SDPA, 4u, -1, 0u, q, k, v, o, b, h, hkv, sq, sk, skc, d, rt_vk_f32_bits(sc), causal ? 1u : 0u);
 }
-RtVulkanStatus rt_vulkan_cast_f32_to_f16(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { RT_VK_OP(c, RT_SPV_K_CAST_F32_F16, 2u, -1, x, y, 0u, 0u, n); }
-RtVulkanStatus rt_vulkan_cast_f16_to_f32(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { RT_VK_OP(c, RT_SPV_K_CAST_F16_F32, 2u, -1, x, y, 0u, 0u, n); }
+RtVulkanStatus rt_vulkan_cast_f32_to_f16(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { RT_VK_OP(c, RT_SPV_K_CAST_F32_F16, 2u, -1, 0u, x, y, 0u, 0u, n); }
+RtVulkanStatus rt_vulkan_cast_f16_to_f32(RtVulkanCtx *c, uint64_t x, uint64_t y, uint32_t n) { RT_VK_OP(c, RT_SPV_K_CAST_F16_F32, 2u, -1, 0u, x, y, 0u, 0u, n); }
 RtVulkanStatus rt_vulkan_q4_g32_gemm(RtVulkanCtx *c, uint64_t a, uint64_t w, uint64_t s, uint64_t o, uint32_t m, uint32_t n, uint32_t k, uint32_t g) {
-    RT_VK_OP(c, RT_SPV_K_Q4_G32_GEMM, 4u, -1, a, w, s, o, m, n, k, g);
+    RT_VK_OP(c, RT_SPV_K_Q4_G32_GEMM, 4u, -1, 0u, a, w, s, o, m, n, k, g);
 }
 RtVulkanStatus rt_vulkan_copy_strided_f32(RtVulkanCtx *ctx, uint64_t h_src, uint64_t h_dst, const RtVulkanCopy3D *c) {
-    if (!c) {
-#ifdef RT_SPV_HAVE_GENERATED
-        if (!ctx || spv_as_vk_resolve((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (int64_t)h_src) < 0 ||
-            spv_as_vk_resolve((const uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (int64_t)h_dst) < 0)
-            return RT_VULKAN_ERR_BAD_HANDLE;
-        return RT_VULKAN_ERR_INVALID_ARG;
-#else
-        return ctx ? RT_VULKAN_ERR_UNAVAILABLE : RT_VULKAN_ERR_BAD_HANDLE;
-#endif
-    }
-    RT_VK_OP(ctx, RT_SPV_K_COPY_STRIDED, 2u, -1, h_src, h_dst, 0u, 0u,
+    if (!c) RT_VK_OP(ctx, RT_SPV_K_COPY_STRIDED, 2u, -1, (1u << 16), h_src, h_dst, 0u, 0u, 0u);
+    RT_VK_OP(ctx, RT_SPV_K_COPY_STRIDED, 2u, -1, 0u, h_src, h_dst, 0u, 0u,
              c->n0, c->n1, c->n2, c->src_off, c->src_s0, c->src_s1, c->dst_off, c->dst_s0, c->dst_s1);
 }

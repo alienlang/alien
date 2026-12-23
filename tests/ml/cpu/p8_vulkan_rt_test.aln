@@ -202,7 +202,7 @@
       (t
        (cross-objs! tmp
          (list (str clang) "--target=aarch64-linux-gnu" (cat "--sysroot=" root) "-std=c11" "-O0" "-Wall" "-Wextra"
-           "-Werror" "-DALIEN_ML_WITH_VULKAN")
+           "-Werror" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
          (list "alien_ml_rt" "alien_ml_rt_lib" "rt_vulkan_dispatch" "rt_vulkan_ops"))
        (print "[PASS] clang --target=aarch64-linux-gnu: daemon, FFI and Vulkan backend objects"))))
   t)
