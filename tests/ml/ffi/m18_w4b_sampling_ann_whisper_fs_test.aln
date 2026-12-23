@@ -433,10 +433,6 @@
                        (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                              "--batch-w2" "w2" "--out-dir" tmp "--alien" al "--verifier" vf)))
              (w2-flags (s/split-ws w2-out))
-             (w4a-out (run-ok! "build W4A leaves for UBSan probe"
-                        (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                              "--batch" "w4a" "--out-dir" tmp "--alien" al "--verifier" vf)))
-             (w4a-flags (s/split-ws w4a-out))
              (cpath (sh/path-join tmp "w4b_ubsan.c"))
              (bin (sh/path-join tmp "w4b_ubsan_bin"))
              (_w (write-file cpath (ubsan-probe-c-src)))
@@ -445,7 +441,7 @@
                                  "-ffp-contract=off" "-fno-fast-math"
                                  "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                                  "-DALIEN_ML_HAVE_W4B_LEAVES" "-I." "-Iext/ml" cpath)
-                           w2-flags w4a-flags objs (list "-o" bin "-pthread" "-ldl" "-lm")))
+                           w2-flags objs (list "-o" bin "-pthread" "-ldl" "-lm")))
              (_c (run-ok! "W4B UBSan-trap compile" argv))
              (out (run-ok! "W4B UBSan-trap run" (list bin))))
         (if (s/contains out "W4B_UBSAN_TRAP_OK")
@@ -475,7 +471,7 @@
                         "-DALIEN_ML_HAVE_W2E_LEAVES"
                         "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
                         "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
-                        "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))
+                        "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" obj))))
       (print "[PASS] All 6 W4B headers fail closed with #error on PTX builds without -DALIEN_ML_HAVE_W4B_LEAVES, and non-PTX CPU/Metal builds stay clean")
       t)
     (progn (check-fail-closed-hdr! cc tmp (car hdrs)) (run-fail-closed-gate! cc tmp (cdr hdrs)))))

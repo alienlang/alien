@@ -1,0 +1,170 @@
+;;; ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_a.aln -- Wave 10D freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_shampoo.h (prefix w10d_sh_*).
+;;;
+;;; Ports pure cold/host planning, validation, launch-config, scratch-partitioning,
+;;; and block-address descriptor preparation while leaving hot vectorized CPU inner loops
+;;; untouched in C for 1.0x CPU speed and 100% bit-exact IEEE-754 parity:
+;;;   - w10d_sh_graft_rate          : Shampoo graft-rate f64 sqrt/div + finite/FLT_MAX convergence check
+;;;   - w10d_sh_plan_adam_v3_launch : CUDA AdamClippy V3 launch-mode, grid clamp & reduction offset planner
+;;;   - w10d_sh_plan_norm_launch    : CUDA 1-pass vs 2-pass norm reduction launch grid planner
+;;;   - w10d_sh_plan_root_cfg       : GPU Coupled Newton-Schulz scratch partition & iteration config planner
+;;;   - w10d_sh_plan_block_addrs    : GPU Shampoo block state/scratch/reduce address partitioner
+;;;   - w10d_sh_plan_step_dispatch  : Shampoo step dispatch validation, graft-mode routing & Lt version index
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --verify-ir --visibility hidden --allow-fp-simd.
+
+;; Shared C ABI struct layout pinned by _Static_assert in ext/ml/rt_cuda_shampoo.h.
+(def xa-w10d-sh-layout-src ()
+  '(
+    ;; rt_shampoo_block (24 B).
+    (struct-layout W10dShBlock
+      (index u64) (offset u64) (nr u32) (nc u32))))
+
+;; Reduction buffer is (RT_SHAMPOO_REDUCTION_BLOCKS + 2) * 8 = 8208 B; planners reject a base whose
+;; end would wrap u64 before forming the +8192 sum slots or their +8 neighbour.
+
+;; Graft-rate convergence planner and CUDA AdamClippy V3 / Norm launch planners.
+(def xa-w10d-sh-launch-src ()
+  '(
+    ;; Returns 1 iff f64 x is finite (exponent != 0x7ff).
+    (def- w10d_sh_f64_finite ((x f64)) -> i64
+      (return (if (!= (bit-and (shr (f64->bits x) 52) 2047) 2047) 1 0)))
+
+    ;; Computes graft rate r = -lr * sqrt(norms[0]) / (sqrt(norms[1]) + eps); stores f32 in out_rate[0..4).
+    ;; Returns 0 (RT_SHAMPOO_OK), -1 (RT_SHAMPOO_INVALID), or -5 (RT_SHAMPOO_NO_CONVERGENCE).
+    (def w10d_sh_graft_rate ((norms (slice u8)) (lr_bits i64) (eps_bits i64)
+                             (out_rate (slice u8 mut))) -> i64
+      (if (or (slice-null? norms) (< (len norms) 16) (slice-null? out_rate) (< (len out_rate) 4)) (return -1))
+      (let* ((target f64 (bits->f64 (load-u64 norms 0)))
+             (pre f64 (bits->f64 (load-u64 norms 8)))
+             (lr f64 (f32->f64 (bits->f32 (bit-and lr_bits 4294967295))))
+             (eps f64 (f32->f64 (bits->f32 (bit-and eps_bits 4294967295))))
+             (r f64 (f64/ (f64* (f64-neg lr) (f64-sqrt target)) (f64+ (f64-sqrt pre) eps)))
+             (flt_max f64 (bits->f64 5183643170566569984)))
+        (if (or (= (call-leaf w10d_sh_f64_finite r) 0) (= (f64-gt (f64-abs r) flt_max) 1))
+          (return -5))
+        (put-u32! out_rate 0 (bit-and (f32->bits (f64->f32 r)) 4294967295))
+        (return 0)))
+
+    ;; Plans CUDA AdamClippy V3 launch mode and clamped reduction grid.
+    ;; checks_mask: bit 0=has_cu, bit 1=valid_ok, bit 2=ptrs_ok.
+    ;; Returns -1 (INVALID), 0 (noop), 1 (V1 delegate), or mode | (max_grid << 4) | (reduce_off << 20)
+    ;; where mode is 2 (TW 1-block, reduce_off=0) or 3 (TW 2-stage, reduce_off=8192).
+    (def w10d_sh_plan_adam_v3_launch ((reduce_ptr i64) (count i64) (flags i64)
+                                      (grid i64) (checks_mask i64)) -> i64
+      (if (or (< count 0) (> count 4294967295) (< grid 0) (> grid 4294967295)) (return -1))
+      (let ((hcu i64 (bit-and checks_mask 1))
+            (vok i64 (bit-and (shr checks_mask 1) 1))
+            (pok i64 (bit-and (shr checks_mask 2) 1)))
+        (if (or (= hcu 0) (= vok 0) (and (!= count 0) (= pok 0))) (return -1))
+        (if (= (bit-and flags 1) 0) (return 1))
+        (if (= count 0) (return 0))
+        (if (or (= grid 0) (u> 8208 (- -1 reduce_ptr))) (return -1))
+        (let* ((mg i64 (if (> grid 1024) 1024 grid))
+               (mode i64 (if (> mg 1) 3 2))
+               (roff i64 (if (> mg 1) 8192 0)))
+          (return (bit-or mode (bit-or (shl mg 4) (shl roff 20)))))))
+
+    ;; Plans CUDA 1-pass vs 2-pass norm reduction launch grid.
+    ;; Returns -1 (INVALID), 1 (1-pass directly into out), or clamped grid in [2..1024] (2-pass via reduce).
+    (def w10d_sh_plan_norm_launch ((grid i64) (dt i64)) -> i64
+      (if (or (< grid 0) (> grid 4294967295) (< dt 0) (> dt 3)) (return -1))
+      (if (<= grid 1) (return 1))
+      (return (if (> grid 1024) 1024 grid)))))
+
+;; Coupled Newton-Schulz root config planner, Shampoo block address partitioner, and step dispatch planner.
+(def xa-w10d-sh-plan-src ()
+  '(
+    ;; Plans GPU Coupled Newton-Schulz 7-matrix scratch pointers, sum pointer, and exact f64 iteration constants.
+    ;; limit_fp64 = (u32)limit | ((u32)fp64 << 32).
+    ;; out_u64 = 10 x u64: [0..6]=m,x,t,y,z,w,j; [7]=sum; [8]=eff_limit | (init_mode << 32); [9]=nn | (diag_stride << 32).
+    ;; out_f64 = 3 x f64:  [0]=scale_t (-0.5/p), [1]=diag_t (1+1/p), [2]=thresh (n*1e-20).
+    (def w10d_sh_plan_root_cfg ((buf_ptr i64) (reduce_ptr i64) (pitch i64)
+                                (n i64) (p i64) (limit_fp64 i64)
+                                (out_u64 (slice u8 mut)) (out_f64 (slice u8 mut))) -> i64
+      (if (or (slice-null? out_u64) (< (len out_u64) 80)
+              (slice-null? out_f64) (< (len out_f64) 24))
+        (return -1))
+      (let ((lim i64 (bit-and limit_fp64 4294967295))
+            (fp64 i64 (shr limit_fp64 32)))
+        (if (or (<= n 0) (> n 1024) (and (!= p 2) (!= p 4)) (> lim 64) (> fp64 1)) (return -1))
+        (let ((nn i64 (* n n)))
+          (if (or (u< pitch nn) (u> pitch 4194304)) (return -1))
+          (let* ((stride i64 (shl pitch 3))
+                 (tot i64 (* stride 7)))
+            (if (or (u> tot (- -1 buf_ptr)) (u> 8208 (- -1 reduce_ptr)))
+              (return -1))
+            (let* ((x i64 (+ buf_ptr stride)) (tp i64 (+ x stride)) (y i64 (+ tp stride))
+                   (z i64 (+ y stride)) (w i64 (+ z stride)) (j i64 (+ w stride))
+                   (pd f64 (i64->f64 p))
+                   (st f64 (f64/ -0.5 pd))
+                   (dt f64 (f64+ 1.0 (f64/ 1.0 pd)))
+                   (th f64 (f64* (i64->f64 n) 1e-20))
+                   (elim i64 (if (= lim 0) 64 lim))
+                   (imode i64 (if (!= fp64 0) 4 0)))
+              (put-u64! out_u64 0 buf_ptr) (put-u64! out_u64 8 x) (put-u64! out_u64 16 tp) (put-u64! out_u64 24 y)
+              (put-u64! out_u64 32 z) (put-u64! out_u64 40 w) (put-u64! out_u64 48 j)
+              (put-u64! out_u64 56 (+ reduce_ptr 8192))
+              (put-u64! out_u64 64 (bit-or elim (shl imode 32)))
+              (put-u64! out_u64 72 (bit-or nn (shl (+ n 1) 32)))
+              (put-u64! out_f64 0 (f64->bits st))
+              (put-u64! out_f64 8 (f64->bits dt))
+              (put-u64! out_f64 16 (f64->bits th))
+              (return 0))))))
+
+    ;; Partitions all state, scratch, and reduction buffer addresses for one GPU Shampoo block.
+    ;; blk = rt_shampoo_block (24 B), offs = 4 x u64 from w4a_sh_block_layout (32 B).
+    ;; out = 16 x u64: [0..3]=l,r,m,v; [4..11]=g,li,ri,tmp,pre,graft,gd,root;
+    ;;                 [12]=sums; [13]=base_bytes; [14]=stride_bytes; [15]=count.
+    (def w10d_sh_plan_block_addrs ((blk (slice u8)) (offs (slice u8))
+                                   (sb i64) (sc i64) (rb i64) (pitch i64)
+                                   (out (slice u8 mut))) -> i64
+      (if (or (slice-null? blk) (< (len blk) (sizeof W10dShBlock))
+              (slice-null? offs) (< (len offs) 32)
+              (slice-null? out) (< (len out) 128))
+        (return -1))
+      (let* ((idx i64 (field-get W10dShBlock index blk 0))
+             (boff i64 (field-get W10dShBlock offset blk 0))
+             (nr i64 (field-get W10dShBlock nr blk 0))
+             (nc i64 (field-get W10dShBlock nc blk 0))
+             (o0 i64 (load-u64 offs 0)) (o1 i64 (load-u64 offs 8)) (o2 i64 (load-u64 offs 16)))
+        (if (or (= nr 0) (> nr 1024) (= nc 0) (> nc 1024)) (return -1))
+        (let ((cnt i64 (* nr nc)))
+          (if (or (u< pitch cnt) (u< pitch (* nr nr)) (u< pitch (* nc nc)) (u> pitch 4194304)) (return -1))
+          (if (or (u> idx 4611686018427387903)
+                  (u> boff (- -1 sb))
+                  (u> 8208 (- -1 rb)))
+            (return -1))
+          (let* ((l i64 (+ sb boff))
+                 (stride i64 (shl pitch 2))
+                 (gd_off i64 (* stride 6))
+                 (root_off i64 (+ gd_off (shl pitch 3))))
+            (if (or (u> o0 (- -1 l)) (u> o1 (- -1 l)) (u> o2 (- -1 l))
+                    (u> root_off (- -1 sc)))
+              (return -1))
+            (let* ((li i64 (+ sc stride)) (ri i64 (+ li stride))
+                   (tmp i64 (+ ri stride)) (pre i64 (+ tmp stride))
+                   (graft i64 (+ pre stride)) (gd i64 (+ graft stride)))
+              (put-u64! out 0 l) (put-u64! out 8 (+ l o0)) (put-u64! out 16 (+ l o1)) (put-u64! out 24 (+ l o2))
+              (put-u64! out 32 sc) (put-u64! out 40 li) (put-u64! out 48 ri) (put-u64! out 56 tmp)
+              (put-u64! out 64 pre) (put-u64! out 72 graft) (put-u64! out 80 gd) (put-u64! out 88 (+ sc root_off))
+              (put-u64! out 96 (+ rb 8192)) (put-u64! out 104 (shl idx 2))
+              (put-u64! out 112 stride) (put-u64! out 120 cnt)
+              (return 0))))))
+
+    ;; Plans Shampoo step dispatch (flags bit 5 == 0) or cuBLASLt start index (flags bit 5 == 1, returns 0 or 1).
+    ;; flags bits: 0=is_gpu, 1=has_cu, 2=step_valid, 3=has_weights, 4=has_grad, 5=lt_mode.
+    ;; When bit 5 == 0, returns -1 (INVALID), or bitmask: bit 0=need_lt_open, bit 1=is_rmsprop.
+    (def w10d_sh_plan_step_dispatch ((step i64) (count i64) (flags i64) (graft i64) (driver_ver i64)) -> i64
+      (if (!= (bit-and flags 32) 0)
+        (return (if (>= (sar (shl driver_ver 32) 32) 13000) 0 1)))
+      (let ((is_gpu i64 (bit-and flags 1))
+            (has_cu i64 (bit-and (shr flags 1) 1))
+            (svalid i64 (bit-and (shr flags 2) 1))
+            (has_w i64 (bit-and (shr flags 3) 1))
+            (has_g i64 (bit-and (shr flags 4) 1)))
+        (if (or (= svalid 0) (!= is_gpu has_cu) (< count 0) (< graft 0) (> graft 1) (= step -1)
+                (and (!= count 0) (or (= has_w 0) (= has_g 0))))
+          (return -1))
+        (return (bit-or (if (and (!= is_gpu 0) (!= count 0)) 1 0)
+                        (if (= graft 1) 2 0)))))))

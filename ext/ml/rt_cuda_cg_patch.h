@@ -1,18 +1,17 @@
 #ifndef ALIEN_ML_RT_CUDA_CG_PATCH_H
 #define ALIEN_ML_RT_CUDA_CG_PATCH_H
 
-#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4A_LEAVES)
-#error "rt_cuda_cg_patch.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_cg_patch_leaves.o on PTX builds"
+#ifndef ALIEN_ML_HAVE_W4A_LEAVES
+#error "rt_cuda_cg_patch.h requires -DALIEN_ML_HAVE_W4A_LEAVES + rt_cuda_cg_patch_leaves.o"
+#endif
+#ifndef ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES
+#error "ext/ml/rt_cuda_cg_patch.h requires -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES and rt_w10d_cuda_shampoo_cg_leaves_{a,b}.o"
 #endif
 
-/* -------------------------------------------------------------------------
- * CR11-W5: zero-copy CUDA Graph pointer patching (thin C11 driver shell).
- *
- * Interval sorting, static/dynamic segment trees, zero-stack O(log P) matching
- * and range poisoning, 3-D memcpy / 2-D memset extent checks, candidate validation,
- * and site counting-sort / node compaction live in freestanding Typed Alien-S
- * (ext/ml/kernels/rt_cuda_cg_patch_leaves.aln).
- * ------------------------------------------------------------------------- */
+/* CR11-W5: zero-copy CUDA Graph pointer patching (thin C11 driver shell).
+ * Segtree, matching, poisoning, extent checks, candidate/param/address validation,
+ * site recording/compaction/indexing, buffer counting, and non-kernel retargeting
+ * live in rt_cuda_cg_patch_leaves.aln & rt_w10d_cuda_shampoo_cg_leaves_b.aln. */
 
 #include "rt_common.h"
 #include <stddef.h>
@@ -117,10 +116,6 @@ typedef struct {
 } RtCgpInterval;
 
 typedef struct {
-    uint32_t u, l, r;
-} RtCgpItNode;
-
-typedef struct {
     int64_t nbuf, n_sites, n_nodes, out_at, out_wnodes;
 } RtCgpIdxMeta;
 
@@ -154,9 +149,16 @@ typedef struct RtCgPatch {
     RtCublasStuckChunk *qchunk; /* pre-allocated quarantine node for p->graph (0-alloc teardown) */
 } RtCgPatch;
 
-/* ABI layout pins matching struct-layout definitions in rt_cuda_cg_patch_leaves.aln. */
+/* ABI layout pins matching struct-layout definitions in rt_cuda_cg_patch_leaves.aln & rt_w10d_cuda_shampoo_cg_leaves_b.aln. */
 _Static_assert(sizeof(bool) == 1, "bool must be 1 byte");
+_Static_assert(RT_CGP_MAX_PARAMS == 1024 && RT_CGP_MAX_PARAM_BYTES == 32768u && RT_CGN_KERNEL == 0 &&
+               RT_CGN_MEMCPY == 1 && RT_CGN_MEMSET == 2 && RT_CGN_HOST == 3 && RT_CGN_GRAPH == 4 && RT_CGN_EMPTY == 5 &&
+               RT_CGN_WAIT_EVENT == 6 && RT_CGN_EVENT_RECORD == 7, "w10d_cgp ABI");
 _Static_assert(sizeof(RtCgKernelParams) == 72, "CUDA_KERNEL_NODE_PARAMS_v2 layout");
+_Static_assert(sizeof(RtCgpNode) == 344 && offsetof(RtCgpNode, type) == 8 && offsetof(RtCgpNode, dirty) == 12 &&
+               offsetof(RtCgpNode, blob) == 88 && offsetof(RtCgpNode, mc.src_dev) == 152 &&
+               offsetof(RtCgpNode, mc.dst_dev) == 240 && offsetof(RtCgpNode, ms.dst) == 304,
+               "RtCgpNode layout must match rt_w10d_cuda_shampoo_cg_leaves_b.aln");
 _Static_assert(sizeof(RtCgMemcpy3D) == 200 && offsetof(RtCgMemcpy3D, src_type) == 32 &&
                offsetof(RtCgMemcpy3D, src_dev) == 48 && offsetof(RtCgMemcpy3D, src_pitch) == 72 &&
                offsetof(RtCgMemcpy3D, dst_x) == 88 && offsetof(RtCgMemcpy3D, dst_type) == 120 &&
@@ -178,11 +180,11 @@ _Static_assert(sizeof(RtCgpBufDesc) == 32 && offsetof(RtCgpBufDesc, base) == 0 &
                offsetof(RtCgpBufDesc, span) == 8 && offsetof(RtCgpBufDesc, limit) == 16 &&
                offsetof(RtCgpBufDesc, cand) == 24,
                "RtCgpBufDesc layout must match CgpBufDesc");
-_Static_assert(sizeof(RtCgpIdxMeta) == 40 && offsetof(RtCgpIdxMeta, n_nodes) == 16 &&
-               offsetof(RtCgpIdxMeta, out_wnodes) == 32,
+_Static_assert(sizeof(RtCgpIdxMeta) == 40 && offsetof(RtCgpIdxMeta, nbuf) == 0 &&
+               offsetof(RtCgpIdxMeta, n_sites) == 8 && offsetof(RtCgpIdxMeta, n_nodes) == 16 &&
+               offsetof(RtCgpIdxMeta, out_at) == 24 && offsetof(RtCgpIdxMeta, out_wnodes) == 32,
                "RtCgpIdxMeta layout must match CgpIdxMeta");
 
-#ifdef ALIEN_ML_HAVE_W4A_LEAVES
 extern int64_t w4a_cgp_closed_range(int64_t base, int64_t bytes, uint8_t *out_last, int64_t out_len);
 extern int64_t w4a_cgp_next_pow2(int64_t n);
 extern int64_t w4a_cgp_grow_cap(int64_t cur_cap, int64_t elem_sz, int64_t init_cap);
@@ -199,6 +201,16 @@ extern int64_t w4a_cgp_find_overlap_pos(const uint8_t *iv, int64_t iv_len, const
 extern int64_t w4a_cgp_find_overlap_zero(const uint8_t *iv, int64_t iv_len, const uint8_t *has_alive, int64_t ha_len, int64_t q_last);
 extern int64_t w4a_cgp_validate_cands(const uint8_t *desc, int64_t dlen, uint8_t *iv_out, int64_t ilen, uint8_t *ok_out, int64_t olen);
 extern int64_t w4a_cgp_index_sites(const uint8_t *sin, int64_t slen, uint8_t *sout, int64_t olen, uint8_t *arr, int64_t alen);
+extern int64_t w10d_cgp_check_addr_site(const uint8_t *desc, int64_t dl, const uint8_t *ok, int64_t okl,
+                                        int64_t base, int64_t ext, int64_t b, int64_t niv, int64_t P,
+                                        uint8_t *out_delta, int64_t odl);
+extern int64_t w10d_cgp_validate_params(const uint8_t *off, int64_t ol, const uint8_t *sz, int64_t sl, int64_t n, uint8_t *ob, int64_t obl);
+extern int64_t w10d_cgp_record_site(uint8_t *sites, int64_t sil, int64_t ns, int64_t node, int64_t where, int64_t b, int64_t d);
+extern int64_t w10d_cgp_compact_sites(uint8_t *sites, int64_t sil, const uint8_t *ok, int64_t okl, int64_t first, int64_t ns);
+extern int64_t w10d_cgp_finalize_buf_counts(const uint8_t *sites, int64_t sil, uint8_t *ok, int64_t okl,
+                                            uint8_t *cnt, int64_t cl, int64_t nb, int64_t ns);
+extern int64_t w10d_cgp_retarget_nonkernel(const uint8_t *sites, int64_t sil, uint8_t *nodes, int64_t nl,
+                                           int64_t first, int64_t cnt, int64_t target, int64_t nn);
 
 static inline bool rt_closed_range_u64(uint64_t base, uint64_t bytes, uint64_t *out_last) {
     return out_last && w4a_cgp_closed_range((int64_t)base, (int64_t)bytes, (uint8_t *)out_last, 8) != 0;
@@ -341,29 +353,19 @@ static inline bool rt_cgp_scan_done(const RtCgPatch *p) {
            (p->tree.P > 0u && p->tree.seg_has_alive && !p->tree.seg_has_alive[1u]);
 }
 
-static bool rt_cgp_add_site(RtCgPatch *p, int node, uint32_t where, int b, uint64_t delta) {
-    if (p->desc && b >= 0 && b < p->nbuf && delta >= (uint64_t)p->desc[b].limit) {
-        rt_cgp_kill_buf(p, b);
-        return true;
-    }
-    if (p->ok && b >= 0 && b < p->nbuf && !p->ok[b]) return true;
-    if (p->n_sites == p->cap_sites) {
-        int64_t cap = w4a_cgp_grow_cap(p->cap_sites, (int64_t)sizeof(RtCgpSite), 64);
-        if (cap < 0) return false;
-        RtCgpSite *ns = (RtCgpSite *)realloc(p->sites, (size_t)cap * sizeof(RtCgpSite));
-        if (!ns) return false;
-        p->sites = ns;
-        p->cap_sites = (int)cap;
-    }
-    p->sites[p->n_sites++] = (RtCgpSite){ node, where, b, delta };
+static bool rt_cgp_grow_sites(RtCgPatch *p) {
+    int64_t cap = w4a_cgp_grow_cap(p->cap_sites, (int64_t)sizeof(RtCgpSite), 64);
+    RtCgpSite *ns = cap < 0 ? NULL : (RtCgpSite *)realloc(p->sites, (size_t)cap * sizeof(RtCgpSite));
+    if (!ns) return false;
+    p->sites = ns;
+    p->cap_sites = (int)cap;
     return true;
 }
 
 static RtCgpNode *rt_cgp_new_node(RtCgPatch *p, RtCgNode node, int type) {
     if (p->n_nodes == p->cap_nodes) {
         int64_t cap = w4a_cgp_grow_cap(p->cap_nodes, (int64_t)sizeof(RtCgpNode), 32);
-        if (cap < 0) return NULL;
-        RtCgpNode *nn = (RtCgpNode *)realloc(p->nodes, (size_t)cap * sizeof(RtCgpNode));
+        RtCgpNode *nn = cap < 0 ? NULL : (RtCgpNode *)realloc(p->nodes, (size_t)cap * sizeof(RtCgpNode));
         if (!nn) return NULL;
         p->nodes = nn;
         p->cap_nodes = (int)cap;
@@ -377,18 +379,19 @@ static RtCgpNode *rt_cgp_new_node(RtCgPatch *p, RtCgNode node, int type) {
 
 static bool rt_cgp_param_layout(const RtCgPatch *p, const RtCgKernelParams *kp, size_t *off, size_t *sz,
                                 int *n_out, size_t *blob_out) {
-    size_t blob = 0;
     int n = 0;
     for (; n < RT_CGP_MAX_PARAMS; ++n) {
         CUresult r = kp->func ? p->api.fn_pinfo(kp->func, (size_t)n, &off[n], &sz[n])
                    : (kp->kern && p->api.kern_pinfo) ? p->api.kern_pinfo(kp->kern, (size_t)n, &off[n], &sz[n]) : 801;
         if (r == 1) break;
-        if (r != CUDA_SUCCESS || sz[n] == 0 || off[n] > RT_CGP_MAX_PARAM_BYTES ||
-            sz[n] > RT_CGP_MAX_PARAM_BYTES - off[n]) return false;
-        if (off[n] + sz[n] > blob) blob = off[n] + sz[n];
+        if (r != CUDA_SUCCESS) return false;
     }
-    if (n == RT_CGP_MAX_PARAMS) return false;
-    *n_out = n; *blob_out = blob;
+    uint64_t blob = 0u;
+    if (w10d_cgp_validate_params((const uint8_t *)off, (int64_t)((size_t)n * sizeof(size_t)),
+            (const uint8_t *)sz, (int64_t)((size_t)n * sizeof(size_t)), n, (uint8_t *)&blob, 8) != 1)
+        return false;
+    *n_out = n;
+    *blob_out = (size_t)blob;
     return true;
 }
 
@@ -408,10 +411,34 @@ static bool rt_cgp_keep_kernel(RtCgPatch *p, RtCgNode node, const RtCgKernelPara
     return true;
 }
 
+static bool rt_cgp_finish_sites(RtCgPatch *p, int first) {
+    int64_t nw = w10d_cgp_compact_sites((uint8_t *)p->sites, (int64_t)((size_t)p->cap_sites * sizeof(RtCgpSite)),
+                                        (const uint8_t *)p->ok, (int64_t)p->nbuf, first, p->n_sites);
+    p->n_sites = nw < 0 ? first : (int)nw;
+    if (p->n_sites > first && !rt_cgp_scan_done(p)) return true;
+    p->n_sites = first;
+    return false;
+}
+
+/* Kills b or records site [v, v+extent). */
+static bool rt_cgp_add_site(RtCgPatch *p, CUdeviceptr v, uint64_t extent, int b, int node_idx, uint32_t where, bool *any) {
+    uint64_t delta = 0u;
+    int64_t rc = w10d_cgp_check_addr_site((const uint8_t *)p->desc, (int64_t)((size_t)p->nbuf * sizeof(RtCgpBufDesc)),
+                                          (const uint8_t *)p->ok, (int64_t)p->nbuf, (int64_t)(uint64_t)v,
+                                          (int64_t)extent, b, p->tree.n, p->tree.P, (uint8_t *)&delta, 8);
+    if (rc == 2) rt_cgp_kill_buf(p, b);
+    if (rc != 1) return rc >= 0;
+    if (p->n_sites == p->cap_sites && !rt_cgp_grow_sites(p)) return false;
+    if (w10d_cgp_record_site((uint8_t *)p->sites, (int64_t)((size_t)p->cap_sites * sizeof(RtCgpSite)),
+                             p->n_sites, node_idx, where, b, (int64_t)delta) != 1) return false;
+    p->n_sites++;
+    if (any) *any = true;
+    return true;
+}
+
 static bool rt_cgp_scan_kernel(RtCgPatch *p, RtCgNode node, size_t *off, size_t *sz) {
     if (rt_cgp_scan_done(p)) return true;
-    RtCgKernelParams kp;
-    memset(&kp, 0, sizeof(kp));
+    RtCgKernelParams kp = {0};
     int n = 0;
     size_t blob = 0;
     if (p->api.kn_get(node, &kp) != CUDA_SUCCESS || !kp.kernel_params || kp.extra ||
@@ -421,86 +448,67 @@ static bool rt_cgp_scan_kernel(RtCgPatch *p, RtCgNode node, size_t *off, size_t 
     }
     int first = p->n_sites, node_idx = p->n_nodes;
     for (int i = 0; i < n && !rt_cgp_scan_done(p); ++i) {
-        for (size_t k = 0; k + 8u <= sz[i]; k += 8u) {
-            uint64_t v = 0;
-            memcpy(&v, (const uint8_t *)kp.kernel_params[i] + k, 8u);
+        const uint8_t *param = (const uint8_t *)kp.kernel_params[i];
+        if (!param) return false;
+        for (size_t k = 0; k + 8u <= sz[i] && !rt_cgp_scan_done(p); k += 8u) {
+            uint64_t v;
+            memcpy(&v, param + k, 8u);
             int b = rt_cgp_match(p, (CUdeviceptr)v);
-            if (b >= 0 && p->ok[b]) {
-                uint64_t delta = v - (uint64_t)p->desc[b].base;
-                if (delta >= (uint64_t)p->desc[b].limit) {
-                    rt_cgp_kill_buf(p, b);
-                    if (rt_cgp_scan_done(p)) break;
-                } else if (!rt_cgp_add_site(p, node_idx, (uint32_t)(off[i] + k), b, delta)) return false;
-            }
+            if (b >= 0 && !rt_cgp_add_site(p, (CUdeviceptr)v, 0u, b, node_idx, (uint32_t)(off[i] + k), NULL)) return false;
         }
     }
-    int w = first;
-    for (int s = first; s < p->n_sites; ++s) if (p->ok[p->sites[s].buf]) p->sites[w++] = p->sites[s];
-    p->n_sites = w;
-    if (p->n_sites == first || rt_cgp_scan_done(p)) { p->n_sites = first; return true; }
+    if (!rt_cgp_finish_sites(p, first)) return true;
     return rt_cgp_keep_kernel(p, node, &kp, off, sz, n, blob);
 }
 
 static bool rt_cgp_scan_addr(RtCgPatch *p, int node_idx, uint32_t where, CUdeviceptr base,
                              uint64_t extent, bool ext_ok, bool *any) {
     if (rt_cgp_scan_done(p)) return true;
-    if (!ext_ok) { rt_cgp_poison_all(p); return true; }
-    int b = rt_cgp_match(p, base);
-    rt_cgp_poison_range(p, base, extent ? extent : 1u, b);
-    if (rt_cgp_scan_done(p) || b < 0 || !p->ok[b]) return true;
-    uint64_t delta = (uint64_t)base - (uint64_t)p->desc[b].base, end_off = 0u;
-    if (__builtin_add_overflow(delta, extent, &end_off) || end_off > (uint64_t)p->desc[b].limit ||
-        delta >= (uint64_t)p->desc[b].limit) {
-        rt_cgp_kill_buf(p, b);
+    if (!ext_ok) {
+        rt_cgp_poison_all(p);
         return true;
     }
-    *any = true;
-    return rt_cgp_add_site(p, node_idx, where, b, delta);
+    int b = rt_cgp_match(p, base);
+    rt_cgp_poison_range(p, base, extent ? extent : 1u, b);
+    if (rt_cgp_scan_done(p)) return true;
+    return rt_cgp_add_site(p, base, extent, b, node_idx, where, any);
 }
 
-static bool rt_cgp_scan_memcpy(RtCgPatch *p, RtCgNode node, bool *refuse) {
+static bool rt_cgp_scan_mem_node(RtCgPatch *p, RtCgNode node, bool is_memset, bool *refuse) {
     if (rt_cgp_scan_done(p)) return true;
-    RtCgMemcpy3D m;
-    memset(&m, 0, sizeof(m));
-    if (!p->api.mc_get || p->api.mc_get(node, &m) != CUDA_SUCCESS) { *refuse = true; return true; }
-    bool any = false;
+    RtCgMemcpy3D mc = {0};
+    RtCgMemsetParams ms = {0};
+    bool got = is_memset ? (p->api.ms_get && p->api.ms_get(node, &ms) == CUDA_SUCCESS)
+                         : (p->api.mc_get && p->api.mc_get(node, &mc) == CUDA_SUCCESS);
+    if (!got) {
+        *refuse = true;
+        return true;
+    }
     int first = p->n_sites, idx = p->n_nodes;
-    if (m.src_type == RT_CG_MEM_DEVICE || m.src_type == RT_CG_MEM_UNIFIED) {
-        uint64_t ext = 0u;
-        bool ok = w4a_cgp_copy_extent((const uint8_t *)&m, (int64_t)sizeof(m), 0, (uint8_t *)&ext, 8) != 0;
-        if (!rt_cgp_scan_addr(p, idx, 0u, m.src_dev, ext, ok, &any)) return false;
-    }
-    if (!rt_cgp_scan_done(p) && (m.dst_type == RT_CG_MEM_DEVICE || m.dst_type == RT_CG_MEM_UNIFIED)) {
-        uint64_t ext = 0u;
-        bool ok = w4a_cgp_copy_extent((const uint8_t *)&m, (int64_t)sizeof(m), 1, (uint8_t *)&ext, 8) != 0;
-        if (!rt_cgp_scan_addr(p, idx, 1u, m.dst_dev, ext, ok, &any)) return false;
-    }
-    int w = first;
-    for (int s = first; s < p->n_sites; ++s) if (p->ok[p->sites[s].buf]) p->sites[w++] = p->sites[s];
-    p->n_sites = w;
-    if (!any || p->n_sites == first || rt_cgp_scan_done(p)) { p->n_sites = first; return true; }
-    if (!p->api.mc_set) { *refuse = true; return true; }
-    RtCgpNode *rec = rt_cgp_new_node(p, node, RT_CGN_MEMCPY);
-    if (!rec) return false;
-    rec->mc = m; p->n_nodes++;
-    return true;
-}
-
-static bool rt_cgp_scan_memset(RtCgPatch *p, RtCgNode node, bool *refuse) {
-    if (rt_cgp_scan_done(p)) return true;
-    RtCgMemsetParams m;
-    memset(&m, 0, sizeof(m));
-    if (!p->api.ms_get || p->api.ms_get(node, &m) != CUDA_SUCCESS) { *refuse = true; return true; }
     uint64_t ext = 0u;
-    bool ext_ok = w4a_cgp_memset_extent((const uint8_t *)&m, (int64_t)sizeof(m), (uint8_t *)&ext, 8) != 0;
-    int first = p->n_sites;
     bool any = false;
-    if (!rt_cgp_scan_addr(p, p->n_nodes, 0u, m.dst, ext, ext_ok, &any)) return false;
-    if (!any || p->n_sites == first || rt_cgp_scan_done(p)) { p->n_sites = first; return true; }
-    if (!p->api.ms_set) { *refuse = true; return true; }
-    RtCgpNode *rec = rt_cgp_new_node(p, node, RT_CGN_MEMSET);
+    if (is_memset) {
+        bool ok = w4a_cgp_memset_extent((const uint8_t *)&ms, (int64_t)sizeof(ms), (uint8_t *)&ext, 8) != 0;
+        if (!rt_cgp_scan_addr(p, idx, 0u, ms.dst, ext, ok, &any)) return false;
+    } else {
+        for (int side = 0; side < 2 && !rt_cgp_scan_done(p); ++side) {
+            int mt = side == 0 ? mc.src_type : mc.dst_type;
+            if (mt != RT_CG_MEM_DEVICE && mt != RT_CG_MEM_UNIFIED) continue;
+            bool ok = w4a_cgp_copy_extent((const uint8_t *)&mc, (int64_t)sizeof(mc), side, (uint8_t *)&ext, 8) != 0;
+            if (!rt_cgp_scan_addr(p, idx, (uint32_t)side, side == 0 ? mc.src_dev : mc.dst_dev, ext, ok, &any))
+                return false;
+        }
+    }
+    if (!any || !rt_cgp_finish_sites(p, first)) return true;
+    if (is_memset ? !p->api.ms_set : !p->api.mc_set) {
+        *refuse = true;
+        return true;
+    }
+    RtCgpNode *rec = rt_cgp_new_node(p, node, is_memset ? RT_CGN_MEMSET : RT_CGN_MEMCPY);
     if (!rec) return false;
-    rec->ms = m; p->n_nodes++;
+    if (is_memset) rec->ms = ms;
+    else rec->mc = mc;
+    p->n_nodes++;
     return true;
 }
 
@@ -516,9 +524,13 @@ static bool rt_cgp_scan_graph(RtCgPatch *p, CUgraph graph) {
         int t = -1;
         if (p->api.node_type(nodes[i], &t) != CUDA_SUCCESS) { refuse = true; break; }
         switch (t) {
-            case RT_CGN_KERNEL: ok = rt_cgp_scan_kernel(p, nodes[i], pscr, pscr + RT_CGP_MAX_PARAMS); break;
-            case RT_CGN_MEMCPY: ok = rt_cgp_scan_memcpy(p, nodes[i], &refuse); break;
-            case RT_CGN_MEMSET: ok = rt_cgp_scan_memset(p, nodes[i], &refuse); break;
+            case RT_CGN_KERNEL:
+                ok = rt_cgp_scan_kernel(p, nodes[i], pscr, pscr + RT_CGP_MAX_PARAMS);
+                break;
+            case RT_CGN_MEMCPY:
+            case RT_CGN_MEMSET:
+                ok = rt_cgp_scan_mem_node(p, nodes[i], t == RT_CGN_MEMSET, &refuse);
+                break;
             case RT_CGN_HOST: case RT_CGN_EMPTY: case RT_CGN_WAIT_EVENT: case RT_CGN_EVENT_RECORD: break;
             default: refuse = true; break;
         }
@@ -606,14 +618,13 @@ static RtCgPatch *rt_cgp_create_with_api(RtState *st, const RtCgPatchApi *api, C
     ok = ok && p->tree.n > 0 && rt_cgp_scan_graph(p, p->graph) && p->n_opaque == 0 && !p->all_poisoned &&
          p->tree.P > 0u && p->tree.seg_has_alive && p->tree.seg_has_alive[1u] != 0u;
     if (ok) {
-        for (int s = 0; s < p->n_sites; ++s) p->count[p->sites[s].buf]++;
-        for (int b = 0; b < nbuf; ++b) if (p->count[b] == 0) rt_cgp_kill_buf(p, b);
+        int64_t alive = w10d_cgp_finalize_buf_counts((const uint8_t *)p->sites,
+            (int64_t)((size_t)p->n_sites * sizeof(RtCgpSite)), (uint8_t *)p->ok, (int64_t)nbuf,
+            (uint8_t *)p->count, (int64_t)((size_t)nbuf * sizeof(int)), (int64_t)nbuf, (int64_t)p->n_sites);
+        ok = alive > 0 && rt_cgp_index_sites(p);
     }
-    ok = ok && rt_cgp_index_sites(p);
-    bool any = false;
-    for (int b = 0; ok && b < nbuf; ++b) any = any || p->ok[b];
     if (p) { p->desc = NULL; rt_cgp_segtree_free(&p->tree); free(p->buf_leaf); p->buf_leaf = NULL; }
-    if (!ok || !any) {
+    if (!ok) {
         if (graph && st && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
         rt_cgp_free(st, p);
         return NULL;
@@ -630,19 +641,25 @@ static RtCgPatch *rt_cgp_create(RtState *st, CUgraph graph, const RtCgpBufDesc *
     return rt_cgp_create_with_api(st, &api, graph, bufs, nbuf);
 }
 
-static void rt_cgp_retarget(RtCgPatch *p, int b, CUdeviceptr target) {
-    if (!p || b < 0 || b >= p->nbuf || !p->ok[b] || p->cur[b] == target) return;
-    for (int s = p->first[b]; s < p->first[b] + p->count[b]; ++s) {
+static bool rt_cgp_retarget(RtCgPatch *p, int b, CUdeviceptr target) {
+    if (!p || b < 0 || b >= p->nbuf || !p->ok[b]) return false;
+    if (p->cur[b] == target) return true;
+    int first = p->first[b], count = p->count[b];
+    int64_t rc = w10d_cgp_retarget_nonkernel((const uint8_t *)p->sites, (int64_t)((size_t)p->n_sites * sizeof(RtCgpSite)),
+                                             (uint8_t *)p->nodes, (int64_t)((size_t)p->n_nodes * sizeof(RtCgpNode)),
+                                             first, count, (int64_t)(uint64_t)target, p->n_nodes);
+    if (rc < 0) return false;
+    for (int s = first; rc > 0 && s < first + count; ++s) {
         const RtCgpSite *site = &p->sites[s];
         RtCgpNode *n = &p->nodes[site->node];
-        uint64_t v = (uint64_t)target + site->delta;
-        if (n->type == RT_CGN_KERNEL) memcpy(n->blob + site->where, &v, 8u);
-        else if (n->type == RT_CGN_MEMCPY && site->where == 0u) n->mc.src_dev = (CUdeviceptr)v;
-        else if (n->type == RT_CGN_MEMCPY) n->mc.dst_dev = (CUdeviceptr)v;
-        else n->ms.dst = (CUdeviceptr)v;
-        n->dirty = true;
+        if (n->type == RT_CGN_KERNEL) {
+            uint64_t v = (uint64_t)target + site->delta;
+            memcpy(n->blob + site->where, &v, 8u);
+            n->dirty = true;
+        }
     }
     p->cur[b] = target;
+    return true;
 }
 
 static bool rt_cgp_commit(RtState *st, RtCgPatch *p, CUgraphExec exec) {
@@ -673,45 +690,5 @@ static bool rt_cgp_ptr_device(const RtState *st, const RtCgPatch *p, CUdeviceptr
         return false;
     return w4a_cgp_ptr_in_alloc((int64_t)(uint64_t)v, (int64_t)nbytes, (int64_t)(uint64_t)base, (int64_t)size) != 0;
 }
-#else
-static inline bool rt_closed_range_u64(uint64_t base, uint64_t bytes, uint64_t *out_last) {
-    if (bytes == 0u || bytes - 1u > UINT64_MAX - base) return false;
-    if (out_last) *out_last = base + (bytes - 1u);
-    return true;
-}
-static inline uint32_t rt_cgp_next_pow2(int n) {
-    uint32_t p = 1u;
-    if (n <= 0 || n > (1 << 29)) return 0u;
-    while (p < (uint32_t)n) p <<= 1;
-    return p;
-}
-static inline void rt_cgp_segtree_free(RtCgpSegTree *t) { if (t) memset(t, 0, sizeof(*t)); }
-static inline void rt_cgp_free(RtState *st, RtCgPatch *p) { (void)st; (void)p; }
-static inline void rt_cgp_segtree_build_inplace(RtCgpSegTree *t, RtCgpInterval *iv, int n, uint64_t *sm,
-                                                uint64_t *am, uint8_t *ha, bool owns) {
-    (void)iv; (void)n; (void)sm; (void)am; (void)ha; (void)owns; if (t) memset(t, 0, sizeof(*t));
-}
-static inline void rt_cgp_segtree_kill(RtCgpSegTree *t, uint32_t leaf_idx) { (void)t; (void)leaf_idx; }
-static inline int rt_cgp_match(const RtCgPatch *p, CUdeviceptr v) { (void)p; (void)v; return -1; }
-static inline void rt_cgp_poison_range(RtCgPatch *p, CUdeviceptr lo, uint64_t bytes, int keep) {
-    (void)p; (void)lo; (void)bytes; (void)keep;
-}
-static inline bool rt_cgp_scan_addr(RtCgPatch *p, int ni, uint32_t w, CUdeviceptr b, uint64_t n,
-                                    bool written, bool *ref) {
-    (void)p; (void)ni; (void)w; (void)b; (void)n; (void)written; if (ref) *ref = true; return false;
-}
-static inline bool rt_cgp_scan_graph(RtCgPatch *p, CUgraph g) { (void)p; (void)g; return false; }
-static inline RtCgPatch *rt_cgp_create_with_api(RtState *st, const RtCgPatchApi *a, CUgraph g, const RtCgpBufDesc *b, int n) {
-    (void)st; (void)a; (void)g; (void)b; (void)n; return NULL;
-}
-static inline RtCgPatch *rt_cgp_create(RtState *st, CUgraph g, const RtCgpBufDesc *b, int n) {
-    (void)st; (void)g; (void)b; (void)n; return NULL;
-}
-static inline void rt_cgp_retarget(RtCgPatch *p, int b, CUdeviceptr t) { (void)p; (void)b; (void)t; }
-static inline bool rt_cgp_commit(RtState *st, RtCgPatch *p, CUgraphExec e) { (void)st; (void)p; (void)e; return false; }
-static inline bool rt_cgp_ptr_device(const RtState *st, const RtCgPatch *p, CUdeviceptr v, size_t n) {
-    (void)st; (void)p; (void)v; (void)n; return false;
-}
-#endif
 
 #endif /* ALIEN_ML_RT_CUDA_CG_PATCH_H */

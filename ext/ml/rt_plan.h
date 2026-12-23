@@ -3758,7 +3758,7 @@ static bool rt_plan_cgp_bind(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_
         if (!p->ok[i]) continue;
         bool zc = rt_plan_cgp_in_eligible(st, pl, i, in_slots[i]);
         if (!zc && !rt_plan_cgp_canon(st, pl, false, i)) return false;
-        rt_cgp_retarget(p, i, zc ? in_slots[i]->dev_ptr : pl->cg_in_bufs[i].dev_ptr);
+        if (!rt_cgp_retarget(p, i, zc ? in_slots[i]->dev_ptr : pl->cg_in_bufs[i].dev_ptr)) return false;
         pl->cg_zc_in[i] = zc;
     }
     for (int j = 0; j < pl->cg_n_out; ++j) {
@@ -3767,7 +3767,7 @@ static bool rt_plan_cgp_bind(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_
         CUdeviceptr v = out_dst ? out_dst[j] : 0;
         bool zc = v != 0 && (v % RT_CGP_ALIGN == 0);
         if (!zc && !rt_plan_cgp_canon(st, pl, true, j)) return false;
-        rt_cgp_retarget(p, b, zc ? v : pl->cg_out_bufs[j].dev_ptr);
+        if (!rt_cgp_retarget(p, b, zc ? v : pl->cg_out_bufs[j].dev_ptr)) return false;
         pl->cg_zc_out[j] = zc;
     }
     return rt_cgp_commit(st, p, pl->cg_exec);

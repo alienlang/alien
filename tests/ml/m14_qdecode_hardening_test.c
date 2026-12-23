@@ -337,13 +337,13 @@ static void native_hardening_cases(void) {
         free(dg.coll_pg);
     }
 
-    /* 8. rt_cgp_add_site, rt_cgp_new_node, rt_cgraph_pin/add_ref/reserve_owned & rt_cg_alloc_log_note: no signed cap*2 UB. */
+    /* 8. rt_cgp_grow_sites, rt_cgp_new_node, rt_cgraph_pin/add_ref/reserve_owned & rt_cg_alloc_log_note: no signed cap*2 UB. */
     {
         RtCgPatch cgp;
         memset(&cgp, 0, sizeof(cgp));
         cgp.n_sites = INT_MAX / 2 + 1;
         cgp.cap_sites = INT_MAX / 2 + 1;
-        CHECK(!rt_cgp_add_site(&cgp, 0, 0u, 0, 0u));
+        CHECK(!rt_cgp_grow_sites(&cgp));
         cgp.n_nodes = INT_MAX / 2 + 1;
         cgp.cap_nodes = INT_MAX / 2 + 1;
         CHECK(rt_cgp_new_node(&cgp, NULL, 0) == NULL);
@@ -783,26 +783,25 @@ static void spec_qdecode_hardening_cases(RtState *st) {
             qsp->cos_tab = (const double *)sl_cos->host_ptr; qsp->sin_tab = (const double *)sl_sin->host_ptr;
             RtQdLlamaLayer *ql = &qsp->layers[0];
             ql->norm1_w = nrmp; ql->norm2_w = nrmp;
-            ql->fq = ql->fk = ql->fv = ql->fo = ql->fg = ql->fu = ql->fd = RT_QD_Q8_0;
+            ql->fq = ql->fo = ql->fg = ql->fd = RT_QD_Q8_0;
             ql->qw_q = ql->qw_k = ql->qw_v = ql->qw_o = ql->qw_g = ql->qw_u = ql->qw_d = (const uint8_t *)st->slots[s_q8w].host_ptr;
             ql->sc_q = ql->sc_k = ql->sc_v = ql->sc_o = ql->sc_g = ql->sc_u = ql->sc_d = st->slots[s_q8s].host_ptr;
             ql->k_pool = (float *)rt_lookup_handle(st, h_tk)->host_ptr;
             ql->v_pool = (float *)rt_lookup_handle(st, h_tv)->host_ptr;
-            ql->num_blocks = good_km.num_blocks; ql->attn_scale = f_sc;
+            ql->attn_scale = f_sc;
             qsp->min_num_blocks = good_km.num_blocks;
             int32_t qmeta[6] = { 0, 0, 0, 0, 0, 1 };
             int64_t qout[2] = { -1, -1 };
-            float qbuf_x[32], qbuf_h[32], qbuf_r[32], qbuf_q[32], qbuf_att[32], qbuf_k[32], qbuf_v[32], qbuf_mlp[32], qbuf_lg[18], qbuf_undo[64];
-            int8_t qad[32], qaf[32]; float dad[4], daf[4]; int32_t cd[4], cf[4];
-            RtQdFastCtx qctx;
-            memset(&qctx, 0, sizeof(qctx));
-            qctx.sp = qsp; qctx.tier = rt_qd_tier(); qctx.meta = qmeta; qctx.meta_width = 2; qctx.n_steps = 1;
-            qctx.out_toks = qout; qctx.x = qbuf_x; qctx.h = qbuf_h; qctx.r = qbuf_r; qctx.q = qbuf_q;
-            qctx.att = qbuf_att; qctx.k = qbuf_k; qctx.v = qbuf_v; qctx.mlp = qbuf_mlp; qctx.logits = qbuf_lg;
-            qctx.qa_d = qad; qctx.da_d = dad; qctx.corr_d = cd; qctx.qa_ff = qaf; qctx.da_ff = daf; qctx.corr_ff = cf;
-            qctx.kv_undo = qbuf_undo;
-            atomic_init(&qctx.bar.arrived, 0); atomic_init(&qctx.bar.gen, 0u); atomic_init(&qctx.bar.waiters, 0u);
-            atomic_init(&qctx.step_stop[0], false); atomic_init(&qctx.step_stop[1], false); atomic_init(&qctx.step_bad, false);
+            RtQdFastCtx qctx = {
+                .sp = qsp, .tier = rt_qd_tier(), .meta = qmeta, .meta_width = width, .n_steps = 1, .out_toks = qout,
+                .nb_d = 1, .nb_ff = 1, .pq = 1, .pk = 1, .qkv_tot = 3, .ff_pairs = 1, .kv_stride = bs * hd,
+                .sctx = { .v = v18, .n_pos = n_pos, .width = width, .meta_width = width, .bs = bs, .min_blocks = good_km.num_blocks },
+                .b = { .x = (float[32]){0}, .h = (float[32]){0}, .r = (float[32]){0}, .q = (float[32]){0},
+                       .att = (float[32]){0}, .k = (float[32]){0}, .v = (float[32]){0}, .mlp = (float[32]){0},
+                       .logits = (float[18]){0}, .kv_undo = (float[64]){0},
+                       .qa_d = (int8_t[32]){0}, .da_d = (float[4]){0}, .corr_d = (int32_t[4]){0},
+                       .qa_ff = (int8_t[32]){0}, .da_ff = (float[4]){0}, .corr_ff = (int32_t[4]){0} }
+            };
             rt_pool_init(&st->pool);
             rt_pool_run(&st->pool, 4, rt_qd_llama_fast_worker, &qctx);
             CHECK(qctx.out_status == 2 && qctx.out_count == 0);
