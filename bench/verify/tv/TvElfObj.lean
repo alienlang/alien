@@ -100,48 +100,37 @@ def ByteTree.checkWF? : ByteTree → Option Nat
   | .leaf _ n => some n
   | .node ll l r =>
       match l.checkWF?, r.checkWF? with
-      | some lLen, some rLen => if Nat.beq ll lLen then some (Nat.add ll rLen) else none
-      | _, _ => none
+      | some lLen, some rLen => if Nat.beq ll lLen then some (Nat.add ll rLen) else none | _, _ => none
 
 /-- Check that every internal `ByteTree.node` caches the exact `byteLen` of its left subtree. -/
-def ByteTree.wellFormed (bt : ByteTree) : Bool :=
-  bt.checkWF?.isSome
+def ByteTree.wellFormed (bt : ByteTree) : Bool := bt.checkWF?.isSome
 
 /-- Mask `val` to its low `n` bytes (discarding any high bits above `n * 8`). -/
-def maskBytes (val n : Nat) : Nat :=
-  Nat.land val (Nat.sub (Nat.shiftLeft 1 (Nat.mul n 8)) 1)
+def maskBytes (val n : Nat) : Nat := Nat.land val (Nat.sub (Nat.shiftLeft 1 (Nat.mul n 8)) 1)
 
 /-- Check that `n` is a positive power of two (`n > 0 && (n & (n - 1)) == 0`). -/
-def isPowerOfTwo (n : Nat) : Bool :=
-  n > 0 && Nat.beq (Nat.land n (Nat.sub n 1)) 0
+def isPowerOfTwo (n : Nat) : Bool := n > 0 && Nat.beq (Nat.land n (Nat.sub n 1)) 0
 
 /-- Read `k` little-endian bytes starting at offset `i` as a single GMP `Nat` in O(log B) tree descents. -/
 def ByteTree.readLeNat : ByteTree → Nat → Nat → Nat
   | _, _, 0 => 0
   | .leaf val n, i, k =>
-      if Nat.ble n i then 0
-      else if Nat.ble (Nat.add i k) n then maskBytes (Nat.shiftRight val (Nat.mul i 8)) k
+      if Nat.ble n i then 0 else if Nat.ble (Nat.add i k) n then maskBytes (Nat.shiftRight val (Nat.mul i 8)) k
       else maskBytes (Nat.shiftRight val (Nat.mul i 8)) (Nat.sub n i)
   | .node ll l r, i, k =>
-      if Nat.ble (Nat.add i k) ll then l.readLeNat i k
-      else if Nat.ble ll i then r.readLeNat (Nat.sub i ll) k
+      if Nat.ble (Nat.add i k) ll then l.readLeNat i k else if Nat.ble ll i then r.readLeNat (Nat.sub i ll) k
       else
-        let loLen := Nat.sub ll i
-        let lo := l.readLeNat i loLen
-        let hi := r.readLeNat 0 (Nat.sub k loLen)
+        let loLen := Nat.sub ll i; let lo := l.readLeNat i loLen; let hi := r.readLeNat 0 (Nat.sub k loLen)
         Nat.lor lo (Nat.shiftLeft hi (Nat.mul loLen 8))
 
 /-- Read an unsigned 16-bit little-endian integer at `pos`. -/
-def readU16LE (bt : ByteTree) (pos : Nat) : Nat :=
-  bt.readLeNat pos 2
+def readU16LE (bt : ByteTree) (pos : Nat) : Nat := bt.readLeNat pos 2
 
 /-- Read an unsigned 32-bit little-endian integer at `pos`. -/
-def readU32LE (bt : ByteTree) (pos : Nat) : Nat :=
-  bt.readLeNat pos 4
+def readU32LE (bt : ByteTree) (pos : Nat) : Nat := bt.readLeNat pos 4
 
 /-- Read an unsigned 64-bit little-endian integer at `pos`. -/
-def readU64LE (bt : ByteTree) (pos : Nat) : Nat :=
-  bt.readLeNat pos 8
+def readU64LE (bt : ByteTree) (pos : Nat) : Nat := bt.readLeNat pos 8
 
 /-- Precomputed masks for 24-byte ELF64 records (`Elf64_Sym`, `Elf64_Rela`) and 64-bit two's complement. -/
 def mask192 : Nat := 0xffffffffffffffffffffffffffffffffffffffffffffffff
@@ -168,25 +157,20 @@ def pull24Bytes : List (Nat × Nat) → Option (Nat × List (Nat × Nat))
   | (v, n) :: rest =>
       if Nat.ble 24 n then
         let w := Nat.land v mask192
-        let rest' := if Nat.beq n 24 then rest else (Nat.shiftRight v 192, Nat.sub n 24) :: rest
-        some (w, rest')
-      else
-        pullBytesAux 24 0 0 ((v, n) :: rest)
+        let rest' := if Nat.beq n 24 then rest else (Nat.shiftRight v 192, Nat.sub n 24) :: rest; some (w, rest')
+      else pullBytesAux 24 0 0 ((v, n) :: rest)
 
 /-- Convert an unsigned 64-bit natural number to exact signed two's-complement `Int`. -/
-def u64ToS64 (u : Nat) : Int :=
-  if Nat.ble pow2_63 u then Int.ofNat u - Int.ofNat pow2_64 else Int.ofNat u
+def u64ToS64 (u : Nat) : Int := if Nat.ble pow2_63 u then Int.ofNat u - Int.ofNat pow2_64 else Int.ofNat u
 
 /-- Read a signed 64-bit little-endian two's-complement integer at `pos`. -/
-def readS64LE (bt : ByteTree) (pos : Nat) : Int :=
-  u64ToS64 (readU64LE bt pos)
+def readS64LE (bt : ByteTree) (pos : Nat) : Int := u64ToS64 (readU64LE bt pos)
 
 /-- Count leading non-NUL bytes in little-endian `cur` up to `rem`, returning `(count, foundNul)` in pure `Nat` primitives! -/
 def scanNulLenAux (cur cnt : Nat) : Nat → Nat × Bool
   | 0 => (cnt, false)
   | rem + 1 =>
-      if Nat.beq (Nat.land cur 255) 0 then (cnt, true)
-      else scanNulLenAux (Nat.shiftRight cur 8) (Nat.add cnt 1) rem
+      if Nat.beq (Nat.land cur 255) 0 then (cnt, true) else scanNulLenAux (Nat.shiftRight cur 8) (Nat.add cnt 1) rem
 
 /-- Bounded chunked NUL-terminated C-string length scanner over `[pos, lim)` using fixed 32-byte chunks
     (zero growing BigNat rebuilds: O(L * log |bt|) in symbol-name length `L`). -/
@@ -195,43 +179,31 @@ def scanCStringLenAux (bt : ByteTree) (pos lim byteCnt : Nat) : Nat → Option N
   | fuel + 1 =>
       if Nat.ble lim pos then none
       else
-        let rem := Nat.sub lim pos
-        let chunkLen := if Nat.ble 32 rem then 32 else rem
-        let chunk := bt.readLeNat pos chunkLen
-        let (n, found) := scanNulLenAux chunk 0 chunkLen
+        let rem := Nat.sub lim pos; let chunkLen := if Nat.ble 32 rem then 32 else rem
+        let chunk := bt.readLeNat pos chunkLen; let (n, found) := scanNulLenAux chunk 0 chunkLen
         let byteCnt' := Nat.add byteCnt n
-        if found then some byteCnt'
-        else scanCStringLenAux bt (Nat.add pos chunkLen) lim byteCnt' fuel
+        if found then some byteCnt' else scanCStringLenAux bt (Nat.add pos chunkLen) lim byteCnt' fuel
 
 /-- Scan a bounded NUL-terminated C string at `base + off` strictly within `[base, lim)`, returning its
     exact byte length without building a growing packed `Nat`. -/
 def scanCStringLenTrusted? (bt : ByteTree) (btLen base lim off : Nat) : Option Nat :=
-  let start := Nat.add base off
-  if Nat.ble lim start || !Nat.ble lim btLen then none
-  else
-    let rem := Nat.sub lim start
-    scanCStringLenAux bt start lim 0 (Nat.add (Nat.div rem 32) 2)
+  let start := Nat.add base off; if Nat.ble lim start || !Nat.ble lim btLen then none
+  else let rem := Nat.sub lim start; scanCStringLenAux bt start lim 0 (Nat.add (Nat.div rem 32) 2)
 
 /-- Bounded chunked NUL-terminated packed-`Nat` reader strictly for short fixed-length section names (`<= 16` B). -/
 def readShortSecNameTrusted? (bt : ByteTree) (btLen base lim off : Nat) : Option (Nat × Nat) :=
-  let start := Nat.add base off
-  if Nat.ble lim start || !Nat.ble lim btLen then none
+  let start := Nat.add base off; if Nat.ble lim start || !Nat.ble lim btLen then none
   else
-    let rem := Nat.sub lim start
-    let chunkLen := if Nat.ble 17 rem then 17 else rem
-    let chunk := bt.readLeNat start chunkLen
-    let (n, found) := scanNulLenAux chunk 0 chunkLen
-    if found then some (if Nat.beq n chunkLen then chunk else maskBytes chunk n, n)
-    else none
+    let rem := Nat.sub lim start; let chunkLen := if Nat.ble 17 rem then 17 else rem
+    let chunk := bt.readLeNat start chunkLen; let (n, found) := scanNulLenAux chunk 0 chunkLen
+    if found then some (if Nat.beq n chunkLen then chunk else maskBytes chunk n, n) else none
 
 /-- Pack at most 32 bytes from a `List UInt8` into a fixed-width (`<= 256`-bit) little-endian `Nat` chunk,
     returning `(chunkVal, chunkLen, rest, hasZeroByte)`. Never constructs an unbounded BigNat. -/
 def packChunk32Aux (shift acc : Nat) : Nat → List UInt8 → Nat × Nat × List UInt8 × Bool
-  | 0, bs => (acc, Nat.div shift 8, bs, false)
-  | _, [] => (acc, Nat.div shift 8, [], false)
+  | 0, bs => (acc, Nat.div shift 8, bs, false) | _, [] => (acc, Nat.div shift 8, [], false)
   | rem + 1, b :: bs =>
-      let n := b.toNat
-      if Nat.beq n 0 then (0, 0, [], true)
+      let n := b.toNat; if Nat.beq n 0 then (0, 0, [], true)
       else packChunk32Aux (Nat.add shift 8) (Nat.lor acc (Nat.shiftLeft n shift)) rem bs
 
 /-- Fixed-width 32-byte-chunked lexicographic comparator of two equal-length `.strtab` spans `[off1..off1+rem)`
@@ -241,113 +213,81 @@ def cmpSpanSpanEqLenAux (bt : ByteTree) (off1 off2 rem : Nat) : Nat → Ordering
   | fuel + 1 =>
       if Nat.beq rem 0 then .eq
       else
-        let c := if Nat.ble 32 rem then 32 else rem
-        let v1 := bt.readLeNat off1 c
-        let v2 := bt.readLeNat off2 c
-        if Nat.beq v1 v2 then
-          cmpSpanSpanEqLenAux bt (Nat.add off1 c) (Nat.add off2 c) (Nat.sub rem c) fuel
-        else if !Nat.ble v2 v1 then .lt
-        else .gt
+        let c := if Nat.ble 32 rem then 32 else rem; let v1 := bt.readLeNat off1 c; let v2 := bt.readLeNat off2 c
+        if Nat.beq v1 v2 then cmpSpanSpanEqLenAux bt (Nat.add off1 c) (Nat.add off2 c) (Nat.sub rem c) fuel
+        else if !Nat.ble v2 v1 then .lt else .gt
 
 /-- Total ordering on `.strtab` byte spans `(off, len)` by `(len, chunked-LE-bytes)` in `O(min(l1,l2) * log |strtab|)`. -/
 def cmpSpanSpan (bt : ByteTree) (off1 len1 off2 len2 : Nat) : Ordering :=
-  if !Nat.beq len1 len2 then
-    if !Nat.ble len2 len1 then .lt else .gt
-  else
-    cmpSpanSpanEqLenAux bt off1 off2 len1 (Nat.add (Nat.div len1 32) 2)
+  if !Nat.beq len1 len2 then if !Nat.ble len2 len1 then .lt else .gt
+  else cmpSpanSpanEqLenAux bt off1 off2 len1 (Nat.add (Nat.div len1 32) 2)
 
 /-- Fixed-width 32-byte-chunked comparator between `.strtab` span `[off..off+rem)` and remaining bytes `bs`
     of an expected `String` (length already known equal, zero BigNat growth). -/
 def cmpSpanBytesEqLenAux (bt : ByteTree) (off : Nat) : Nat → List UInt8 → Option Ordering
-  | 0, [] => some .eq
-  | 0, _ => none
+  | 0, [] => some .eq | 0, _ => none
   | _, [] => some .eq
   | fuel + 1, bs =>
-      let (v2, c, rest, hasZero) := packChunk32Aux 0 0 32 bs
-      if hasZero then none
+      let (v2, c, rest, hasZero) := packChunk32Aux 0 0 32 bs; if hasZero then none
       else
         let v1 := bt.readLeNat off c
-        if Nat.beq v1 v2 then cmpSpanBytesEqLenAux bt (Nat.add off c) fuel rest
-        else if !Nat.ble v2 v1 then some .lt
+        if Nat.beq v1 v2 then cmpSpanBytesEqLenAux bt (Nat.add off c) fuel rest else if !Nat.ble v2 v1 then some .lt
         else some .gt
 
 /-- Exact O(L * log |strtab|) comparison of `.strtab` span `(off, len)` against `expected : String`
     (rejects embedded NUL bytes; zero growing BigNat). -/
 def spanMatchesString (bt : ByteTree) (off len : Nat) (expected : String) : Bool :=
-  let bs := expected.toByteArray.data.toList
-  if !Nat.beq len bs.length then false
+  let bs := expected.toByteArray.data.toList; if !Nat.beq len bs.length then false
   else
     match cmpSpanBytesEqLenAux bt off (Nat.add (Nat.div len 32) 2) bs with
-    | some .eq => true
-    | _ => false
+    | some .eq => true | _ => false
 
 /-- Total ordering between `.strtab` span `(off, len)` and `(expectedBytes, expectedLen)` matching `cmpSpanSpan`. -/
 def cmpSpanAgainstBytes (bt : ByteTree) (off len : Nat) (bs : List UInt8) (blen : Nat) : Option Ordering :=
-  if !Nat.beq len blen then
-    some (if !Nat.ble blen len then .lt else .gt)
-  else
-    cmpSpanBytesEqLenAux bt off (Nat.add (Nat.div len 32) 2) bs
+  if !Nat.beq len blen then some (if !Nat.ble blen len then .lt else .gt)
+  else cmpSpanBytesEqLenAux bt off (Nat.add (Nat.div len 32) 2) bs
 
 /-- Pack at most 32 bytes from a `List UInt8` into a fixed-width (`<= 256`-bit) little-endian `Nat` chunk
     (strictly total on all byte lists including NUL; never constructs an unbounded BigNat). -/
 def packChunk32RawAux (shift acc : Nat) : Nat → List UInt8 → Nat × List UInt8
-  | 0, bs => (acc, bs)
-  | _, [] => (acc, [])
-  | rem + 1, b :: bs =>
-      packChunk32RawAux (Nat.add shift 8) (Nat.lor acc (Nat.shiftLeft b.toNat shift)) rem bs
+  | 0, bs => (acc, bs) | _, [] => (acc, [])
+  | rem + 1, b :: bs => packChunk32RawAux (Nat.add shift 8) (Nat.lor acc (Nat.shiftLeft b.toNat shift)) rem bs
 
 /-- Fixed-width 32-byte-chunked total ordering on equal-length `List UInt8` matching `cmpSpanSpan`
     (O(min(l1,l2)), zero BigNat, strictly total on all byte lists). -/
 def cmpByteListsEqLenAux : Nat → List UInt8 → List UInt8 → Ordering
-  | 0, _, _ => .eq
-  | _, [], [] => .eq
-  | _, [], _ => .lt
-  | _, _, [] => .gt
+  | 0, _, _ => .eq | _, [], [] => .eq
+  | _, [], _ => .lt | _, _, [] => .gt
   | fuel + 1, a, b =>
-      let (va, ra) := packChunk32RawAux 0 0 32 a
-      let (vb, rb) := packChunk32RawAux 0 0 32 b
-      if Nat.beq va vb then cmpByteListsEqLenAux fuel ra rb
-      else if !Nat.ble vb va then .lt
-      else .gt
+      let (va, ra) := packChunk32RawAux 0 0 32 a; let (vb, rb) := packChunk32RawAux 0 0 32 b
+      if Nat.beq va vb then cmpByteListsEqLenAux fuel ra rb else if !Nat.ble vb va then .lt else .gt
 
 /-- Total ordering on `List UInt8` using precomputed lengths `la`/`lb` (O(1) on unequal lengths, zero rescans). -/
 def cmpByteListsWithLen (a : List UInt8) (la : Nat) (b : List UInt8) (lb : Nat) : Ordering :=
-  if !Nat.beq la lb then
-    if !Nat.ble lb la then .lt else .gt
-  else
-    cmpByteListsEqLenAux (Nat.add (Nat.div la 32) 2) a b
-
-def cmpByteLists (a b : List UInt8) : Ordering :=
-  cmpByteListsWithLen a a.length b b.length
+  if !Nat.beq la lb then if !Nat.ble lb la then .lt else .gt else cmpByteListsEqLenAux (Nat.add (Nat.div la 32) 2) a b
+def cmpByteLists (a b : List UInt8) : Ordering := cmpByteListsWithLen a a.length b b.length
 
 /-- Pure kernel-reducible byte-by-byte strict total order on `String` (`O(min(|a|, |b|))`, zero BigNat!). -/
 def strKeyLt (a b : String) : Bool :=
   match cmpByteLists a.toByteArray.data.toList b.toByteArray.data.toList with
-  | .lt => true
-  | _ => false
-
+  | .lt => true | _ => false
 def strKeyLe (a b : String) : Bool :=
   match cmpByteLists a.toByteArray.data.toList b.toByteArray.data.toList with
-  | .gt => false
-  | _ => true
+  | .gt => false | _ => true
 
 /-- Decode a `.strtab` span `(off, len)` to `String` strictly for public `readCString?`. -/
 def readCharsAux (bt : ByteTree) (pos : Nat) (acc : List Char) : Nat → List Char
-  | 0 => acc.reverse
-  | rem + 1 => readCharsAux bt (Nat.add pos 1) (Char.ofNat (bt.readLeNat pos 1) :: acc) rem
+  | 0 => acc.reverse | rem + 1 => readCharsAux bt (Nat.add pos 1) (Char.ofNat (bt.readLeNat pos 1) :: acc) rem
 
 /-- Read a bounded NUL-terminated C string at `base + off` strictly within `[base, lim)`. -/
 def readCString? (bt : ByteTree) (base lim off : Nat) : Option String :=
   match scanCStringLenTrusted? bt bt.byteLen base lim off with
-  | none => none
-  | some n => some (String.ofList (readCharsAux bt (Nat.add base off) [] n))
+  | none => none | some n => some (String.ofList (readCharsAux bt (Nat.add base off) [] n))
 
 /-- Exact O(L * log |bt|) check that the NUL-terminated C string at `bt[base + off .. lim)` equals `expected`,
     using pre-verified `btLen = bt.byteLen` (zero growing BigNat!). -/
 def checkCStringEqTrusted (bt : ByteTree) (btLen base lim off : Nat) (expected : String) : Bool :=
-  let bs := expected.toByteArray.data.toList
-  let n := bs.length
-  let start := Nat.add base off
+  let bs := expected.toByteArray.data.toList; let n := bs.length; let start := Nat.add base off
   Nat.ble (Nat.add start (Nat.add n 1)) lim &&
   Nat.ble lim btLen &&
   Nat.beq (bt.readLeNat (Nat.add start n) 1) 0 &&
@@ -363,50 +303,37 @@ def collectSliceLeavesAux : ByteTree → Nat → Nat → List (Nat × Nat) → L
   | .leaf val n, skip, take, acc =>
       if Nat.ble n skip then acc
       else
-        let avail := Nat.sub n skip
-        let cnt := if Nat.ble avail take then avail else take
-        let chunk := maskBytes (Nat.shiftRight val (Nat.mul skip 8)) cnt
-        (chunk, cnt) :: acc
+        let avail := Nat.sub n skip; let cnt := if Nat.ble avail take then avail else take
+        let chunk := maskBytes (Nat.shiftRight val (Nat.mul skip 8)) cnt; (chunk, cnt) :: acc
   | .node ll l r, skip, take, acc =>
-      if Nat.ble ll skip then
-        collectSliceLeavesAux r (Nat.sub skip ll) take acc
+      if Nat.ble ll skip then collectSliceLeavesAux r (Nat.sub skip ll) take acc
       else
-        let leftAvail := Nat.sub ll skip
-        if Nat.ble take leftAvail then
-          collectSliceLeavesAux l skip take acc
+        let leftAvail := Nat.sub ll skip; if Nat.ble take leftAvail then collectSliceLeavesAux l skip take acc
         else
           let accR := collectSliceLeavesAux r 0 (Nat.sub take leftAvail) acc
           collectSliceLeavesAux l skip leftAvail accR
 
 /-- Build a balanced `ByteTree` directly from a `(val, len)` leaf list (used to isolate `.strtab` into a tiny 5-level tree!). -/
 def mergeBtLayerAux (acc : List (Nat × ByteTree)) : List (Nat × ByteTree) → List (Nat × ByteTree)
-  | [] => acc.reverse
-  | [x] => (x :: acc).reverse
-  | (na, a) :: (nb, b) :: rest =>
-      mergeBtLayerAux ((Nat.add na nb, ByteTree.node na a b) :: acc) rest
-
+  | [] => acc.reverse | [x] => (x :: acc).reverse
+  | (na, a) :: (nb, b) :: rest => mergeBtLayerAux ((Nat.add na nb, ByteTree.node na a b) :: acc) rest
 def buildBtFromLeavesAux : Nat → List (Nat × ByteTree) → ByteTree
   | 0, xs => match xs with | (_, t) :: _ => t | [] => .leaf 0 0
-  | _, [] => .leaf 0 0
-  | _, [(_, t)] => t
+  | _, [] => .leaf 0 0 | _, [(_, t)] => t
   | fuel + 1, xs => buildBtFromLeavesAux fuel (mergeBtLayerAux [] xs)
-
 def buildSliceByteTree (bt : ByteTree) (off len : Nat) : ByteTree :=
   let ls := (collectSliceLeavesAux bt off len []).map (fun (v, n) => (n, ByteTree.leaf v n))
   buildBtFromLeavesAux (Nat.add ls.length 1) ls
 
 /-- Two-pointer GMP-chunked equality check between two arbitrary-boundary byte-chunk streams. -/
 def eqChunkStreamsAux : Nat → List (Nat × Nat) → List (Nat × Nat) → Bool
-  | 0, [], [] => true
-  | 0, _, _ => false
-  | _, [], [] => true
-  | _, [], _ => false
+  | 0, [], [] => true | 0, _, _ => false
+  | _, [], [] => true | _, [], _ => false
   | _, _, [] => false
   | fuel + 1, (v1, n1) :: r1, (v2, n2) :: r2 =>
       if Nat.beq n1 0 then eqChunkStreamsAux fuel r1 ((v2, n2) :: r2)
       else if Nat.beq n2 0 then eqChunkStreamsAux fuel ((v1, n1) :: r1) r2
-      else if Nat.beq n1 n2 then
-        Nat.beq v1 v2 && eqChunkStreamsAux fuel r1 r2
+      else if Nat.beq n1 n2 then Nat.beq v1 v2 && eqChunkStreamsAux fuel r1 r2
       else if Nat.ble (Nat.add n1 1) n2 then
         let lo2 := maskBytes v2 n1
         Nat.beq v1 lo2 && eqChunkStreamsAux fuel r1 ((Nat.shiftRight v2 (Nat.mul n1 8), Nat.sub n2 n1) :: r2)
@@ -418,50 +345,37 @@ def eqChunkStreamsAux : Nat → List (Nat × Nat) → List (Nat × Nat) → Bool
 def checkBtSliceEqTrusted (bt : ByteTree) (btLen off len : Nat) (expected : ByteTree) : Bool :=
   match expected.checkWF? with
   | none => false
-  | some expLen =>
-      Nat.beq expLen len &&
-      Nat.ble (Nat.add off len) btLen &&
-      let xs := collectSliceLeavesAux bt off len []
-      let ys := collectSliceLeavesAux expected 0 len []
+  | some expLen => Nat.beq expLen len && Nat.ble (Nat.add off len) btLen &&
+      let xs := collectSliceLeavesAux bt off len []; let ys := collectSliceLeavesAux expected 0 len []
       eqChunkStreamsAux (Nat.add (Nat.add xs.length ys.length) 1) xs ys
 
 /-- Fast O(leaves) exact byte-for-byte comparison of `bt[off .. off + len)` against `expected[0 .. len)`. -/
 def checkBtSliceEq (bt : ByteTree) (off len : Nat) (expected : ByteTree) : Bool :=
   match bt.checkWF? with
-  | none => false
-  | some btLen => checkBtSliceEqTrusted bt btLen off len expected
+  | none => false | some btLen => checkBtSliceEqTrusted bt btLen off len expected
 
 -- ============================================================================
 -- 3. O(N) Sorted Fast-Path + O(N log N) General Pairwise Disjoint Interval Check
 -- ============================================================================
 
 def mergeIntervalsAux : Nat → List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat)
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys
-  | _, [], ys, acc => acc.reverse ++ ys
+  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
   | _, xs, [], acc => acc.reverse ++ xs
   | fuel + 1, x :: xs, y :: ys, acc =>
       if x.1 ≤ y.1 then mergeIntervalsAux fuel xs (y :: ys) (x :: acc)
       else mergeIntervalsAux fuel (x :: xs) ys (y :: acc)
-
 def mergeSortIntervalsAux : Nat → List (Nat × Nat) → List (Nat × Nat)
-  | 0, xs => xs
-  | _, [] => []
+  | 0, xs => xs | _, [] => []
   | _, [x] => [x]
   | fuel + 1, xs =>
-      let mid := xs.length / 2
-      let l := mergeSortIntervalsAux fuel (xs.take mid)
-      let r := mergeSortIntervalsAux fuel (xs.drop mid)
-      mergeIntervalsAux (l.length + r.length + 1) l r []
-
+      let mid := xs.length / 2; let l := mergeSortIntervalsAux fuel (xs.take mid)
+      let r := mergeSortIntervalsAux fuel (xs.drop mid); mergeIntervalsAux (l.length + r.length + 1) l r []
 def checkSortedIntervalsDisjoint : List (Nat × Nat) → Bool
-  | [] => true
-  | [(lo, hi)] => Nat.ble lo hi
+  | [] => true | [(lo, hi)] => Nat.ble lo hi
   | (lo1, hi1) :: (lo2, hi2) :: rest =>
       Nat.ble lo1 hi1 && Nat.ble hi1 lo2 && checkSortedIntervalsDisjoint ((lo2, hi2) :: rest)
-
 def checkRevSortedIntervalsDisjoint : List (Nat × Nat) → Bool
-  | [] => true
-  | [(lo, hi)] => Nat.ble lo hi
+  | [] => true | [(lo, hi)] => Nat.ble lo hi
   | (lo1, hi1) :: (lo2, hi2) :: rest =>
       Nat.ble lo1 hi1 && Nat.ble hi2 lo1 && checkRevSortedIntervalsDisjoint ((lo2, hi2) :: rest)
 
@@ -520,27 +434,18 @@ inductive Elf64SymTree where
   | empty
   | leaf (s : Elf64RawSym)
   | node (leftCount : Nat) (l r : Elf64SymTree)
-
 def Elf64SymTree.get? : Elf64SymTree → Nat → Option Elf64RawSym
-  | .empty, _ => none
-  | .leaf s, i => if Nat.beq i 0 then some s else none
+  | .empty, _ => none | .leaf s, i => if Nat.beq i 0 then some s else none
   | .node lc l r, i => if Nat.ble lc i then r.get? (Nat.sub i lc) else l.get? i
-
 def mergeElfSymLayerAux (acc : List (Nat × Elf64SymTree)) : List (Nat × Elf64SymTree) → List (Nat × Elf64SymTree)
-  | [] => acc.reverse
-  | [x] => (x :: acc).reverse
-  | (na, a) :: (nb, b) :: rest =>
-      mergeElfSymLayerAux ((Nat.add na nb, .node na a b) :: acc) rest
-
+  | [] => acc.reverse | [x] => (x :: acc).reverse
+  | (na, a) :: (nb, b) :: rest => mergeElfSymLayerAux ((Nat.add na nb, .node na a b) :: acc) rest
 def buildElfSymTreeAux : Nat → List (Nat × Elf64SymTree) → Elf64SymTree
   | 0, xs => match xs with | (_, t) :: _ => t | [] => .empty
-  | _, [] => .empty
-  | _, [(_, t)] => t
+  | _, [] => .empty | _, [(_, t)] => t
   | fuel + 1, xs => buildElfSymTreeAux fuel (mergeElfSymLayerAux [] xs)
-
 def buildElfSymTree (syms : List Elf64RawSym) : Elf64SymTree :=
-  let leaves := syms.map (fun s => (1, Elf64SymTree.leaf s))
-  buildElfSymTreeAux (Nat.add leaves.length 1) leaves
+  let leaves := syms.map (fun s => (1, Elf64SymTree.leaf s)); buildElfSymTreeAux (Nat.add leaves.length 1) leaves
 
 structure Elf64ObjDecoded where
   eMachine : Nat
@@ -562,16 +467,13 @@ structure Elf64ObjDecoded where
 /-- Split machine-specific ELF64 relocation allowlists & byte widths (`.rela.text` vs `.rela.data`, synchronized with driver). -/
 def elf64RelocWidth? (eMachine : Nat) (isData : Bool) (rType : Nat) : Option Nat :=
   if Nat.beq eMachine 62 then
-    if isData then
-      if Nat.beq rType 1 then some 8 else none
+    if isData then if Nat.beq rType 1 then some 8 else none
     else
       if Nat.beq rType 2 || Nat.beq rType 4 || Nat.beq rType 9 || Nat.beq rType 10 ||
          Nat.beq rType 11 || Nat.beq rType 41 || Nat.beq rType 42 then some 4
-      else if Nat.beq rType 1 then some 8
-      else none
+      else if Nat.beq rType 1 then some 8 else none
   else if Nat.beq eMachine 183 then
-    if isData then
-      if Nat.beq rType 257 then some 8 else none
+    if isData then if Nat.beq rType 257 then some 8 else none
     else
       if Nat.beq rType 274 || Nat.beq rType 275 || Nat.beq rType 277 || Nat.beq rType 278 ||
          Nat.beq rType 279 || Nat.beq rType 280 || Nat.beq rType 282 || Nat.beq rType 283 ||
@@ -594,44 +496,29 @@ def secPkAlienLeaf : Nat := 0x6661656c2e6e65696c612e65746f6e2e      -- ".note.al
 
 /-- Strict positive 12-section allowlist mapper (rejects ALL unknown sections, incl. `.jcr`, `.init_array`, `.ctors`, `SHT_GROUP`, `.eh_frame`, `.note.gnu.property`). -/
 def allowSecNamePacked? (p n : Nat) : Option String :=
-  if n == 0 then some ""
-  else if n == 5 && p == secPkText then some ".text"
-  else if n == 5 && p == secPkData then some ".data"
-  else if n == 7 && p == secPkRodata then some ".rodata"
-  else if n == 4 && p == secPkBss then some ".bss"
-  else if n == 7 && p == secPkSymtab then some ".symtab"
-  else if n == 7 && p == secPkStrtab then some ".strtab"
-  else if n == 9 && p == secPkShstrtab then some ".shstrtab"
+  if n == 0 then some "" else if n == 5 && p == secPkText then some ".text"
+  else if n == 5 && p == secPkData then some ".data" else if n == 7 && p == secPkRodata then some ".rodata"
+  else if n == 4 && p == secPkBss then some ".bss" else if n == 7 && p == secPkSymtab then some ".symtab"
+  else if n == 7 && p == secPkStrtab then some ".strtab" else if n == 9 && p == secPkShstrtab then some ".shstrtab"
   else if n == 10 && p == secPkRelaText then some ".rela.text"
   else if n == 10 && p == secPkRelaData then some ".rela.data"
   else if n == 15 && p == secPkGnuStack then some ".note.GNU-stack"
-  else if n == 16 && p == secPkAlienLeaf then some ".note.alien.leaf"
-  else none
+  else if n == 16 && p == secPkAlienLeaf then some ".note.alien.leaf" else none
 
 /-- Read one raw 64-byte `Elf64_Shdr` at file offset `pos` in two 32-byte `ByteTree` reads. -/
 def readRawShdr (bt : ByteTree) (idx pos : Nat) : Elf64Shdr :=
-  let lo := bt.readLeNat pos 32
-  let hi := bt.readLeNat (pos + 32) 32
-  { idx := idx
-    nameOff := lo &&& 0xffffffff
-    name := ""
-    shType := (lo >>> 32) &&& 0xffffffff
-    shFlags := (lo >>> 64) &&& 0xffffffffffffffff
-    shAddr := (lo >>> 128) &&& 0xffffffffffffffff
-    shOff := (lo >>> 192) &&& 0xffffffffffffffff
-    shSize := hi &&& 0xffffffffffffffff
-    shLink := (hi >>> 64) &&& 0xffffffff
-    shInfo := (hi >>> 96) &&& 0xffffffff
-    shAddralign := (hi >>> 128) &&& 0xffffffffffffffff
-    shEntsize := (hi >>> 192) &&& 0xffffffffffffffff }
+  let lo := bt.readLeNat pos 32; let hi := bt.readLeNat (pos + 32) 32
+  { idx := idx, nameOff := lo &&& 0xffffffff, name := "", shType := (lo >>> 32) &&& 0xffffffff,
+    shFlags := (lo >>> 64) &&& 0xffffffffffffffff, shAddr := (lo >>> 128) &&& 0xffffffffffffffff,
+    shOff := (lo >>> 192) &&& 0xffffffffffffffff, shSize := hi &&& 0xffffffffffffffff,
+    shLink := (hi >>> 64) &&& 0xffffffff, shInfo := (hi >>> 96) &&& 0xffffffff,
+    shAddralign := (hi >>> 128) &&& 0xffffffffffffffff, shEntsize := (hi >>> 192) &&& 0xffffffffffffffff }
 
 /-- Read all `shnum` raw section headers into a forward-ordered list. -/
 def readAllRawShdrsAux (bt : ByteTree) (shoff : Nat) (idx : Nat) (acc : List Elf64Shdr) :
     Nat → List Elf64Shdr
   | 0 => acc.reverse
-  | rem + 1 =>
-      let sh := readRawShdr bt idx (shoff + idx * 64)
-      readAllRawShdrsAux bt shoff (idx + 1) (sh :: acc) rem
+  | rem + 1 => let sh := readRawShdr bt idx (shoff + idx * 64); readAllRawShdrsAux bt shoff (idx + 1) (sh :: acc) rem
 
 /-- Resolve section names against the strict 12-section positive allowlist, validate file bounds,
     enforce SHT_NULL on index 0 and non-empty names on `idx > 0`, and build a `NatMap` index. -/
@@ -652,18 +539,15 @@ def resolveAndGuardShdrsAux (bt : ByteTree) (len shstrOff shstrLim : Nat) :
                 else
                   let sh' := { sh with name := "" }
                   resolveAndGuardShdrsAux bt len shstrOff shstrLim rest (sh' :: acc) (secMap.insert 0 sh') spans
-              else if nm == "" || sh.shAddr != 0 then
-                none
+              else if nm == "" || sh.shAddr != 0 then none
               else
                 let sh' := { sh with name := nm }
                 if sh'.shType != 8 && sh'.shSize > 0 then
                   if sh'.shOff < 64 || sh'.shOff + sh'.shSize > len then none
-                  else
-                    resolveAndGuardShdrsAux bt len shstrOff shstrLim rest
+                  else resolveAndGuardShdrsAux bt len shstrOff shstrLim rest
                       (sh' :: acc) (secMap.insert sh'.idx sh') ((sh'.shOff, sh'.shOff + sh'.shSize) :: spans)
                 else
-                  resolveAndGuardShdrsAux bt len shstrOff shstrLim rest
-                    (sh' :: acc) (secMap.insert sh'.idx sh') spans
+                  resolveAndGuardShdrsAux bt len shstrOff shstrLim rest (sh' :: acc) (secMap.insert sh'.idx sh') spans
 
 structure Elf64CoreSecs where
   text? : Option Elf64Shdr := none
@@ -705,41 +589,31 @@ def collectCoreSecsAux : List Elf64Shdr → Elf64CoreSecs → Option Elf64CoreSe
         if cs.gnuStack?.isSome then none else collectCoreSecsAux rest { cs with gnuStack? := some sh }
       else if sh.name == ".note.alien.leaf" then
         if cs.alienLeaf?.isSome then none else collectCoreSecsAux rest { cs with alienLeaf? := some sh }
-      else
-        none
+      else none
 
 /-- Strict worst-case O(B_names * log S * log |strtab|) merge-sort + adjacent-equality check for unique
     `.strtab` symbol name spans `(stName, nameLen)` across ALL local and global symbols (zero growing BigNat!). -/
 def spanPairLe (strBT : ByteTree) (a b : Nat × Nat) : Bool :=
   match cmpSpanSpan strBT a.1 a.2 b.1 b.2 with
-  | .gt => false
-  | _ => true
-
+  | .gt => false | _ => true
 def mergeSpanNamesAux (strBT : ByteTree) : Nat → List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat)
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys
-  | _, [], ys, acc => acc.reverse ++ ys
+  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
   | _, xs, [], acc => acc.reverse ++ xs
   | fuel + 1, x :: xs, y :: ys, acc =>
       if spanPairLe strBT x y then mergeSpanNamesAux strBT fuel xs (y :: ys) (x :: acc)
       else mergeSpanNamesAux strBT fuel (x :: xs) ys (y :: acc)
-
 def sortSpanNamesAux (strBT : ByteTree) : Nat → List (Nat × Nat) → List (Nat × Nat)
-  | 0, xs => xs
-  | _, [] => []
+  | 0, xs => xs | _, [] => []
   | _, [x] => [x]
   | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2
-      let l := sortSpanNamesAux strBT fuel (xs.take mid)
+      let mid := Nat.div xs.length 2; let l := sortSpanNamesAux strBT fuel (xs.take mid)
       let r := sortSpanNamesAux strBT fuel (xs.drop mid)
       mergeSpanNamesAux strBT (Nat.add (Nat.add l.length r.length) 1) l r []
-
 def noAdjDupSpanNames (strBT : ByteTree) : List (Nat × Nat) → Bool
-  | [] => true
-  | [_] => true
+  | [] => true | [_] => true
   | a :: b :: rest =>
       match cmpSpanSpan strBT a.1 a.2 b.1 b.2 with
-      | .eq => false
-      | _ => noAdjDupSpanNames strBT (b :: rest)
+      | .eq => false | _ => noAdjDupSpanNames strBT (b :: rest)
 
 /-- Balanced BST of all `.strtab` NUL byte offsets built ONCE in `O(|strtab|)`.
     Answers `nextGe(stName)` in `O(log |strtab|)` with ZERO rescanning of overlapping `.strtab` suffixes! -/
@@ -747,33 +621,22 @@ inductive NulBst where
   | empty
   | node (val : Nat) (l r : NulBst)
   deriving Repr
-
 def scanWordNulsAux (word pos : Nat) (acc : List Nat) : Nat → List Nat
   | 0 => acc
   | rem + 1 =>
       let acc' := if Nat.beq (Nat.land word 255) 0 then pos :: acc else acc
       scanWordNulsAux (Nat.shiftRight word 8) (Nat.add pos 1) acc' rem
-
 def collectLeafNulsAux (pos : Nat) : List (Nat × Nat) → List Nat → List Nat
   | [], acc => acc.reverse
-  | (w, n) :: rest, acc =>
-      collectLeafNulsAux (Nat.add pos n) rest (scanWordNulsAux w pos acc n)
-
+  | (w, n) :: rest, acc => collectLeafNulsAux (Nat.add pos n) rest (scanWordNulsAux w pos acc n)
 def buildNulBstAux : Nat → List Nat → Nat → NulBst × List Nat
-  | 0, xs, _ => (.empty, xs)
-  | _, xs, 0 => (.empty, xs)
+  | 0, xs, _ => (.empty, xs) | _, xs, 0 => (.empty, xs)
   | fuel + 1, xs, n =>
-      let lsz := Nat.div n 2
-      let (lt, rest1) := buildNulBstAux fuel xs lsz
-      match rest1 with
+      let lsz := Nat.div n 2; let (lt, rest1) := buildNulBstAux fuel xs lsz; match rest1 with
       | [] => (lt, [])
-      | v :: rest2 =>
-          let (rt, rest3) := buildNulBstAux fuel rest2 (Nat.sub (Nat.sub n lsz) 1)
-          (.node v lt rt, rest3)
-
+      | v :: rest2 => let (rt, rest3) := buildNulBstAux fuel rest2 (Nat.sub (Nat.sub n lsz) 1); (.node v lt rt, rest3)
 def buildNulBst (sortedNuls : List Nat) : NulBst :=
-  let n := sortedNuls.length
-  (buildNulBstAux (Nat.add n 1) sortedNuls n).1
+  let n := sortedNuls.length; (buildNulBstAux (Nat.add n 1) sortedNuls n).1
 
 /-- Return the smallest NUL offset `>= target` in `O(log |strtab|)`. -/
 def NulBst.nextGe : NulBst → Nat → Option Nat
@@ -781,10 +644,8 @@ def NulBst.nextGe : NulBst → Nat → Option Nat
   | .node v l r, target =>
       if Nat.ble target v then
         match l.nextGe target with
-        | some lv => some lv
-        | none => some v
-      else
-        r.nextGe target
+        | some lv => some lv | none => some v
+      else r.nextGe target
 
 /-- Decode and validate all `.symtab` entries in strict worst-case O(|strtab| + B_names * log S * log |strtab|) time:
     - Uses single-pass `NulBst` so overlapping `.strtab` suffixes are NEVER rescanned (`O(log |strtab|)` per symbol)
@@ -795,8 +656,7 @@ def NulBst.nextGe : NulBst → Nat → Option Nat
     - defined global symbols MUST be `STT_FUNC` in `.text` with `size > 0`. -/
 def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo textIdx : Nat)
     (secMap : NatMap Elf64Shdr) (idx : Nat) (stream : List (Nat × Nat))
-    (allAcc : List Elf64RawSym)
-    (textAcc : List Elf64RawSym)
+    (allAcc : List Elf64RawSym) (textAcc : List Elf64RawSym)
     (namesAcc : List (Nat × Nat))
     (globAcc : List Elf64RawSym) :
     Nat → Option (List Elf64RawSym × List Elf64RawSym × List Elf64RawSym)
@@ -807,13 +667,10 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
       match pull24Bytes stream with
       | none => none
       | some (w, stream') =>
-          let stName := Nat.land w 0xffffffff
-          let stInfo := Nat.land (Nat.shiftRight w 32) 0xff
-          let stOther := Nat.land (Nat.shiftRight w 40) 0xff
-          let stShndx := Nat.land (Nat.shiftRight w 48) 0xffff
+          let stName := Nat.land w 0xffffffff; let stInfo := Nat.land (Nat.shiftRight w 32) 0xff
+          let stOther := Nat.land (Nat.shiftRight w 40) 0xff; let stShndx := Nat.land (Nat.shiftRight w 48) 0xffff
           let stValue := Nat.land (Nat.shiftRight w 64) 0xffffffffffffffff
-          let stSize := Nat.land (Nat.shiftRight w 128) 0xffffffffffffffff
-          let bind := Nat.shiftRight stInfo 4
+          let stSize := Nat.land (Nat.shiftRight w 128) 0xffffffffffffffff; let bind := Nat.shiftRight stInfo 4
           let symType := Nat.land stInfo 0xf
           if Nat.beq idx 0 then
             if !(Nat.beq stName 0 && Nat.beq stInfo 0 && Nat.beq stOther 0 &&
@@ -825,8 +682,7 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
               decodeSymtabAux strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
                 (s0 :: allAcc) textAcc namesAcc globAcc rem
           else
-            let isLoc := !Nat.ble shInfo idx
-            let bindOk := if isLoc then Nat.beq bind 0 else Nat.beq bind 1
+            let isLoc := !Nat.ble shInfo idx; let bindOk := if isLoc then Nat.beq bind 0 else Nat.beq bind 1
             let typeOk := Nat.ble symType 3
             if !bindOk || !typeOk || !Nat.beq stOther 0 || Nat.ble strSize stName then none
             else
@@ -839,10 +695,8 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
                   | some sec =>
                       if Nat.beq symType 3 then
                         if isLoc && Nat.beq stName 0 && Nat.beq stValue 0 && Nat.beq stSize 0 then some sec.name else none
-                      else if Nat.ble (Nat.add stValue stSize) sec.shSize then some sec.name
-                      else none
-                else
-                  none
+                      else if Nat.ble (Nat.add stValue stSize) sec.shSize then some sec.name else none
+                else none
               match secName? with
               | none => none
               | some sName =>
@@ -862,8 +716,7 @@ def decodeSymtabAux (strBT : ByteTree) (strNuls : NulBst) (strSize shnum shInfo 
                     match strNuls.nextGe stName with
                     | none => none
                     | some nulPos =>
-                        let n := Nat.sub nulPos stName
-                        if Nat.beq n 0 then none
+                        let n := Nat.sub nulPos stName; if Nat.beq n 0 then none
                         else
                           let raw : Elf64RawSym :=
                             { stName := stName, nameLen := n, secName := sName, symBind := bind,
@@ -886,8 +739,7 @@ def decodeRelaEntriesAux (eMachine : Nat) (isData : Bool) (tsecSize dataSize rod
       match pull24Bytes stream with
       | none => none
       | some (w, stream') =>
-          let rOffset := Nat.land w 0xffffffffffffffff
-          let rType := Nat.land (Nat.shiftRight w 64) 0xffffffff
+          let rOffset := Nat.land w 0xffffffffffffffff; let rType := Nat.land (Nat.shiftRight w 64) 0xffffffff
           let rSym := Nat.land (Nat.shiftRight w 96) 0xffffffff
           let rAddend := u64ToS64 (Nat.land (Nat.shiftRight w 128) 0xffffffffffffffff)
           match elf64RelocWidth? eMachine isData rType with
@@ -901,10 +753,8 @@ def decodeRelaEntriesAux (eMachine : Nat) (isData : Bool) (tsecSize dataSize rod
                 | none => none
                 | some sym =>
                     let secSz? : Option Nat :=
-                      if sym.secName == ".bss" then some bssSize
-                      else if sym.secName == ".data" then some dataSize
-                      else if sym.secName == ".rodata" then some rodataSize
-                      else none
+                      if sym.secName == ".bss" then some bssSize else if sym.secName == ".data" then some dataSize
+                      else if sym.secName == ".rodata" then some rodataSize else none
                     let targetBoundsOk := match secSz? with
                       | none => true
                       | some secSz =>
@@ -918,60 +768,35 @@ def decodeRelaEntriesAux (eMachine : Nat) (isData : Bool) (tsecSize dataSize rod
                     if !targetBoundsOk then none
                     else
                       let entry : Elf64RawRela :=
-                        { rOffset := rOffset
-                          symStName := sym.stName
-                          symNameLen := sym.nameLen
-                          symIsSection := Nat.beq sym.symType 3
-                          symSecName := sym.secName
-                          symValue := sym.value
-                          symType := sym.symType
-                          symBind := sym.symBind
-                          rType := rType
-                          rAddend := rAddend }
+                        { rOffset := rOffset, symStName := sym.stName, symNameLen := sym.nameLen,
+                          symIsSection := Nat.beq sym.symType 3, symSecName := sym.secName, symValue := sym.value,
+                          symType := sym.symType, symBind := sym.symBind, rType := rType, rAddend := rAddend }
                       decodeRelaEntriesAux eMachine isData tsecSize dataSize rodataSize bssSize nsyms symTree stream'
                         (entry :: acc) ((rOffset, endOff) :: ivs) rem
-
 def decodeRelaSection? (bt : ByteTree) (eMachine : Nat) (isData : Bool) (nsyms dataSize rodataSize bssSize : Nat)
     (symTree : Elf64SymTree) (tsecSize : Nat) :
     Option Elf64Shdr → Option (List Elf64RawRela)
   | none => some []
   | some rsec =>
-      let nents := rsec.shSize / 24
-      let stream := collectSliceLeavesAux bt rsec.shOff rsec.shSize []
+      let nents := rsec.shSize / 24; let stream := collectSliceLeavesAux bt rsec.shOff rsec.shSize []
       match decodeRelaEntriesAux eMachine isData tsecSize dataSize rodataSize bssSize nsyms symTree stream [] [] nents with
-      | none => none
-      | some (rels, ivs) =>
-          if checkIntervalsDisjoint ivs then some rels else none
+      | none => none | some (rels, ivs) => if checkIntervalsDisjoint ivs then some rels else none
 
 /-- Complete fail-closed ELF64 `ET_REL` object decoder and structural validator. -/
 def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
   match bt.checkWF? with
-  | none => none
-  | some btLen =>
-  if !Nat.beq btLen len || !Nat.ble 64 len then none
+  | none => none | some btLen => if !Nat.beq btLen len || !Nat.ble 64 len then none
   else
-    let ehLo := bt.readLeNat 0 32
-    let ehHi := bt.readLeNat 32 32
-    let magic := ehLo &&& 0xffffffff
-    let eiClass := (ehLo >>> 32) &&& 0xff
-    let eiData := (ehLo >>> 40) &&& 0xff
-    let eiVer := (ehLo >>> 48) &&& 0xff
-    let eiOsabi := (ehLo >>> 56) &&& 0xff
-    let eiAbiver := (ehLo >>> 64) &&& 0xff
-    let eiPad := (ehLo >>> 72) &&& 0xffffffffffffff
-    let eType := (ehLo >>> 128) &&& 0xffff
-    let eMachine := (ehLo >>> 144) &&& 0xffff
-    let eVersion := (ehLo >>> 160) &&& 0xffffffff
-    let eEntry := (ehLo >>> 192) &&& 0xffffffffffffffff
-    let ePhoff := ehHi &&& 0xffffffffffffffff
-    let eShoff := (ehHi >>> 64) &&& 0xffffffffffffffff
-    let eFlags := (ehHi >>> 128) &&& 0xffffffff
-    let eEhsize := (ehHi >>> 160) &&& 0xffff
-    let ePhentsize := (ehHi >>> 176) &&& 0xffff
-    let ePhnum := (ehHi >>> 192) &&& 0xffff
-    let eShentsize := (ehHi >>> 208) &&& 0xffff
-    let eShnum := (ehHi >>> 224) &&& 0xffff
-    let eShstrndx := (ehHi >>> 240) &&& 0xffff
+    let ehLo := bt.readLeNat 0 32; let ehHi := bt.readLeNat 32 32; let magic := ehLo &&& 0xffffffff
+    let eiClass := (ehLo >>> 32) &&& 0xff; let eiData := (ehLo >>> 40) &&& 0xff; let eiVer := (ehLo >>> 48) &&& 0xff
+    let eiOsabi := (ehLo >>> 56) &&& 0xff; let eiAbiver := (ehLo >>> 64) &&& 0xff
+    let eiPad := (ehLo >>> 72) &&& 0xffffffffffffff; let eType := (ehLo >>> 128) &&& 0xffff
+    let eMachine := (ehLo >>> 144) &&& 0xffff; let eVersion := (ehLo >>> 160) &&& 0xffffffff
+    let eEntry := (ehLo >>> 192) &&& 0xffffffffffffffff; let ePhoff := ehHi &&& 0xffffffffffffffff
+    let eShoff := (ehHi >>> 64) &&& 0xffffffffffffffff; let eFlags := (ehHi >>> 128) &&& 0xffffffff
+    let eEhsize := (ehHi >>> 160) &&& 0xffff; let ePhentsize := (ehHi >>> 176) &&& 0xffff
+    let ePhnum := (ehHi >>> 192) &&& 0xffff; let eShentsize := (ehHi >>> 208) &&& 0xffff
+    let eShnum := (ehHi >>> 224) &&& 0xffff; let eShstrndx := (ehHi >>> 240) &&& 0xffff
     if magic != 0x464c457f || eiClass != 2 || eiData != 1 || eiVer != 1 ||
        (eiOsabi != 0 && eiOsabi != 3) || eiAbiver != 0 || eiPad != 0 ||
        eType != 1 || (eMachine != 62 && eMachine != 183) || eVersion != 1 ||
@@ -983,9 +808,7 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
     else
       let rawShdrs := readAllRawShdrsAux bt eShoff 0 [] eShnum
       let shstr := readRawShdr bt eShstrndx (eShoff + eShstrndx * 64)
-      if shstr.shType != 3 || shstr.shSize == 0 || shstr.shOff < 64 ||
-         shstr.shOff + shstr.shSize > len then
-        none
+      if shstr.shType != 3 || shstr.shSize == 0 || shstr.shOff < 64 || shstr.shOff + shstr.shSize > len then none
       else
         match resolveAndGuardShdrsAux bt len shstr.shOff (shstr.shOff + shstr.shSize)
                 rawShdrs [] .empty [(eShoff, eShoff + eShnum * 64)] with
@@ -998,37 +821,28 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
               | some cs =>
                   match cs.text?, cs.symtab?, cs.strtab?, cs.shstrtab?, cs.gnuStack? with
                   | some textSec, some symtabSec, some strtabSec, some shstrtabSec, some gnuStackSec =>
-                      let textOk :=
-                        textSec.shType == 1 && textSec.shFlags == 6 &&
+                      let textOk := textSec.shType == 1 && textSec.shFlags == 6 &&
                         isPowerOfTwo textSec.shAddralign && textSec.shAddralign ≥ 16
-                      let strtabOk :=
-                        strtabSec.shType == 3 && strtabSec.shFlags == 0 && strtabSec.shSize > 0 &&
+                      let strtabOk := strtabSec.shType == 3 && strtabSec.shFlags == 0 && strtabSec.shSize > 0 &&
                         bt.getByteD strtabSec.shOff == 0 &&
                         bt.getByteD (strtabSec.shOff + strtabSec.shSize - 1) == 0
                       let shstrtabOk :=
                         shstrtabSec.idx == eShstrndx && shstrtabSec.shType == 3 && shstrtabSec.shFlags == 0
-                      let gnuStackOk :=
-                        gnuStackSec.shType == 1 && gnuStackSec.shFlags == 0 && gnuStackSec.shSize == 0
+                      let gnuStackOk := gnuStackSec.shType == 1 && gnuStackSec.shFlags == 0 && gnuStackSec.shSize == 0
                       let alienLeafOk := match cs.alienLeaf? with
-                        | none => true
-                        | some al => al.shType == 7 && al.shFlags == 0
-                      let symtabOk :=
-                        symtabSec.shType == 2 && symtabSec.shFlags == 0 && symtabSec.shEntsize == 24 &&
+                        | none => true | some al => al.shType == 7 && al.shFlags == 0
+                      let symtabOk := symtabSec.shType == 2 && symtabSec.shFlags == 0 && symtabSec.shEntsize == 24 &&
                         symtabSec.shSize > 0 && symtabSec.shSize % 24 == 0 &&
                         symtabSec.shLink == strtabSec.idx
                       let dataOk := match cs.data? with
-                        | none => true
-                        | some d => d.shType == 1 && d.shFlags == 3 && isPowerOfTwo d.shAddralign
+                        | none => true | some d => d.shType == 1 && d.shFlags == 3 && isPowerOfTwo d.shAddralign
                       let rodataOk := match cs.rodata? with
-                        | none => true
-                        | some r => r.shType == 1 && r.shFlags == 2 && isPowerOfTwo r.shAddralign
+                        | none => true | some r => r.shType == 1 && r.shFlags == 2 && isPowerOfTwo r.shAddralign
                       let bssOk := match cs.bss? with
-                        | none => true
-                        | some b => b.shType == 8 && b.shFlags == 3 && isPowerOfTwo b.shAddralign
+                        | none => true | some b => b.shType == 8 && b.shFlags == 3 && isPowerOfTwo b.shAddralign
                       let relaTextOk := match cs.relaText? with
                         | none => true
-                        | some rt =>
-                            rt.shType == 4 && (rt.shFlags == 0 || rt.shFlags == 0x40) &&
+                        | some rt => rt.shType == 4 && (rt.shFlags == 0 || rt.shFlags == 0x40) &&
                             rt.shEntsize == 24 && rt.shSize % 24 == 0 &&
                             rt.shLink == symtabSec.idx && rt.shInfo == textSec.idx
                       let relaDataOk := match cs.relaData? with
@@ -1036,8 +850,7 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
                         | some rd =>
                             match cs.data? with
                             | none => false
-                            | some d =>
-                                rd.shType == 4 && (rd.shFlags == 0 || rd.shFlags == 0x40) &&
+                            | some d => rd.shType == 4 && (rd.shFlags == 0 || rd.shFlags == 0x40) &&
                                 rd.shEntsize == 24 && rd.shSize % 24 == 0 &&
                                 rd.shLink == symtabSec.idx && rd.shInfo == d.idx
                       if !(textOk && strtabOk && shstrtabOk && gnuStackOk && alienLeafOk &&
@@ -1061,22 +874,12 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
                               let bssSize := match cs.bss? with | some b => b.shSize | none => 0
                               match decodeRelaSection? bt eMachine false nsyms dataSize rodataSize bssSize symTree textSec.shSize cs.relaText?,
                                     decodeRelaSection? bt eMachine true nsyms dataSize rodataSize bssSize symTree dataSize cs.relaData? with
-                              | some textRelocsRaw, some dataRelocsRaw =>
-                                  some
-                                    { eMachine := eMachine
-                                      shnum := eShnum
-                                      textSec := textSec
-                                      dataSec? := cs.data?
-                                      rodataSec? := cs.rodata?
-                                      bssSec? := cs.bss?
-                                      symtabSec := symtabSec
-                                      strtabSec := strtabSec
-                                      strBT := strBT
-                                      relaTextSec? := cs.relaText?
-                                      relaDataSec? := cs.relaData?
-                                      globalSymsRaw := globalSymsRaw
-                                      textSymsRaw := textSymsRaw
-                                      textRelocsRaw := textRelocsRaw
+                              | some textRelocsRaw, some dataRelocsRaw => some
+                                    { eMachine := eMachine, shnum := eShnum, textSec := textSec, dataSec? := cs.data?,
+                                      rodataSec? := cs.rodata?, bssSec? := cs.bss?, symtabSec := symtabSec,
+                                      strtabSec := strtabSec, strBT := strBT, relaTextSec? := cs.relaText?,
+                                      relaDataSec? := cs.relaData?, globalSymsRaw := globalSymsRaw,
+                                      textSymsRaw := textSymsRaw, textRelocsRaw := textRelocsRaw,
                                       dataRelocsRaw := dataRelocsRaw }
                               | _, _ => none
                   | _, _, _, _, _ => none
@@ -1087,18 +890,14 @@ def decodeElf64RelObj (bt : ByteTree) (len : Nat) : Option Elf64ObjDecoded :=
 
 /-- Check ABI-to-ELF `e_machine` correspondence (`x64Abi -> 62`, `a64Abi -> 183`). -/
 def checkAbiMachineMatch (abi : TargetAbi) (eMachine : Nat) : Bool :=
-  if abi == x64Abi then eMachine == 62
-  else if abi == a64Abi then eMachine == 183
-  else false
+  if abi == x64Abi then eMachine == 62 else if abi == a64Abi then eMachine == 183 else false
 
 /-- Check optional section (`.data` or `.rodata`) alignment and byte commitment. -/
 def checkOptSecBytes (bt : ByteTree) (btLen : Nat) (sec? : Option Elf64Shdr)
     (expectedAlign : Nat) (expectedBT : ByteTree) (expectedLen : Nat) : Bool :=
   match sec? with
-  | none =>
-      expectedAlign == 0 && expectedLen == 0 && expectedBT.wellFormed && expectedBT.byteLen == 0
-  | some s =>
-      s.shAddralign == expectedAlign && s.shSize == expectedLen &&
+  | none => expectedAlign == 0 && expectedLen == 0 && expectedBT.wellFormed && expectedBT.byteLen == 0
+  | some s => s.shAddralign == expectedAlign && s.shSize == expectedLen &&
       (if expectedLen == 0 then expectedBT.wellFormed && expectedBT.byteLen == 0
        else checkBtSliceEqTrusted bt btLen s.shOff s.shSize expectedBT)
 
@@ -1109,35 +908,25 @@ def checkBssSection (sec? : Option Elf64Shdr) (expectedAlign expectedSize : Nat)
   | some s => s.shAddralign == expectedAlign && s.shSize == expectedSize
 
 /-- Exact equality check between a decoded raw symbol and `Elf64SymExpect` via fixed-chunk `.strtab` byte spans. -/
-def rawSymMatchesExpect (strBT : ByteTree) (v : Elf64SymExpect) (r : Elf64RawSym) : Bool :=
-  Nat.beq r.symBind v.symBind &&
-  Nat.beq r.symType v.symType &&
-  Nat.beq r.value v.value &&
-  Nat.beq r.size v.size &&
-  r.secName == v.secName &&
-  spanMatchesString strBT r.stName r.nameLen v.name
+def rawSymMatchesExpect (strBT : ByteTree) (v : Elf64SymExpect) (r : Elf64RawSym) : Bool := Nat.beq r.symBind
+  v.symBind && Nat.beq r.symType v.symType && Nat.beq r.value v.value && Nat.beq r.size v.size && r.secName == v.secName
+  && spanMatchesString strBT r.stName r.nameLen v.name
 
 /-- Exact 1-to-1 equality check between decoded global symbol list and `spec.globalSyms`. -/
 def checkGlobalSymsExact (strBT : ByteTree) : List Elf64RawSym → List Elf64SymExpect → Bool
-  | [], [] => true
-  | r :: rs, e :: es =>
-      rawSymMatchesExpect strBT e r && checkGlobalSymsExact strBT rs es
+  | [], [] => true | r :: rs, e :: es => rawSymMatchesExpect strBT e r && checkGlobalSymsExact strBT rs es
   | _, _ => false
 
 /-- Exact 1-to-1 equality check between decoded relocation list and `List Elf64RelaExpect`,
     pinning FULL target symbol identity (`symName`, `symSecName`, `symValue`, `symType`, `symBind`). -/
 def checkRelocsExact (strBT : ByteTree) : List Elf64RawRela → List Elf64RelaExpect → Bool
   | [], [] => true
-  | r :: rs, e :: es =>
-      Nat.beq r.rOffset e.rOffset &&
-      Nat.beq r.rType e.rType &&
-      r.rAddend == e.rAddend &&
+  | r :: rs, e :: es => Nat.beq r.rOffset e.rOffset && Nat.beq r.rType e.rType && r.rAddend == e.rAddend &&
       r.symSecName == e.symSecName &&
       Nat.beq r.symValue e.symValue &&
       Nat.beq r.symType e.symType &&
       Nat.beq r.symBind e.symBind &&
-      (if r.symIsSection then e.symName == ""
-       else spanMatchesString strBT r.symStName r.symNameLen e.symName) &&
+      (if r.symIsSection then e.symName == "" else spanMatchesString strBT r.symStName r.symNameLen e.symName) &&
       checkRelocsExact strBT rs es
   | _, _ => false
 
@@ -1149,80 +938,52 @@ def rawSymKeyLe (strBT : ByteTree) (a b : Elf64RawSym) : Bool :=
   if !Nat.beq a.value b.value then Nat.ble a.value b.value
   else
     match cmpSpanSpan strBT a.stName a.nameLen b.stName b.nameLen with
-    | .gt => false
-    | _ => true
-
+    | .gt => false | _ => true
 def mergeRawSymsByKeyAux (strBT : ByteTree) : Nat → List Elf64RawSym → List Elf64RawSym → List Elf64RawSym → List Elf64RawSym
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys
-  | _, [], ys, acc => acc.reverse ++ ys
+  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
   | _, xs, [], acc => acc.reverse ++ xs
   | fuel + 1, x :: xs, y :: ys, acc =>
-      if rawSymKeyLe strBT x y then
-        mergeRawSymsByKeyAux strBT fuel xs (y :: ys) (x :: acc)
-      else
-        mergeRawSymsByKeyAux strBT fuel (x :: xs) ys (y :: acc)
-
+      if rawSymKeyLe strBT x y then mergeRawSymsByKeyAux strBT fuel xs (y :: ys) (x :: acc)
+      else mergeRawSymsByKeyAux strBT fuel (x :: xs) ys (y :: acc)
 def sortRawSymsByKeyAux (strBT : ByteTree) : Nat → List Elf64RawSym → List Elf64RawSym
-  | 0, xs => xs
-  | _, [] => []
+  | 0, xs => xs | _, [] => []
   | _, [x] => [x]
   | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2
-      let l := sortRawSymsByKeyAux strBT fuel (xs.take mid)
+      let mid := Nat.div xs.length 2; let l := sortRawSymsByKeyAux strBT fuel (xs.take mid)
       let r := sortRawSymsByKeyAux strBT fuel (xs.drop mid)
       mergeRawSymsByKeyAux strBT (Nat.add (Nat.add l.length r.length) 1) l r []
-
 abbrev BytesSymExpect := Elf64SymExpect × List UInt8 × Nat
-
 def expSymKeyLe (a b : BytesSymExpect) : Bool :=
   if !Nat.beq a.1.value b.1.value then Nat.ble a.1.value b.1.value
   else
     match cmpByteListsWithLen a.2.1 a.2.2 b.2.1 b.2.2 with
-    | .gt => false
-    | _ => true
-
+    | .gt => false | _ => true
 def mergeExpSymsByKeyAux : Nat → List BytesSymExpect → List BytesSymExpect → List BytesSymExpect → List BytesSymExpect
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys
-  | _, [], ys, acc => acc.reverse ++ ys
+  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
   | _, xs, [], acc => acc.reverse ++ xs
   | fuel + 1, x :: xs, y :: ys, acc =>
-      if expSymKeyLe x y then
-        mergeExpSymsByKeyAux fuel xs (y :: ys) (x :: acc)
-      else
-        mergeExpSymsByKeyAux fuel (x :: xs) ys (y :: acc)
-
+      if expSymKeyLe x y then mergeExpSymsByKeyAux fuel xs (y :: ys) (x :: acc)
+      else mergeExpSymsByKeyAux fuel (x :: xs) ys (y :: acc)
 def sortExpSymsByKeyAux : Nat → List BytesSymExpect → List BytesSymExpect
-  | 0, xs => xs
-  | _, [] => []
+  | 0, xs => xs | _, [] => []
   | _, [x] => [x]
   | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2
-      let l := sortExpSymsByKeyAux fuel (xs.take mid)
+      let mid := Nat.div xs.length 2; let l := sortExpSymsByKeyAux fuel (xs.take mid)
       let r := sortExpSymsByKeyAux fuel (xs.drop mid)
       mergeExpSymsByKeyAux (Nat.add (Nat.add l.length r.length) 1) l r []
-
 def matchSortedExpAgainstRaw (strBT : ByteTree) : Nat → List BytesSymExpect → List Elf64RawSym → Bool
-  | 0, [], _ => true
-  | 0, _, _ => false
-  | _, [], _ => true
-  | _, _ :: _, [] => false
+  | 0, [], _ => true | 0, _, _ => false
+  | _, [], _ => true | _, _ :: _, [] => false
   | fuel + 1, (v, vbs, vlen) :: vs, r :: rs =>
       if v.secName != ".text" then false
       else if !Nat.beq r.value v.value then
-        if !Nat.ble v.value r.value then
-          matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs
-        else false
+        if !Nat.ble v.value r.value then matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs else false
       else
         match cmpSpanAgainstBytes strBT r.stName r.nameLen vbs vlen with
-        | some .eq =>
-            Nat.beq r.symBind v.symBind &&
-            Nat.beq r.symType v.symType &&
-            Nat.beq r.size v.size &&
+        | some .eq => Nat.beq r.symBind v.symBind && Nat.beq r.symType v.symType && Nat.beq r.size v.size &&
             r.secName == ".text" &&
             matchSortedExpAgainstRaw strBT fuel vs (r :: rs)
-        | some .lt =>
-            matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs
-        | _ => false
+        | some .lt => matchSortedExpAgainstRaw strBT fuel ((v, vbs, vlen) :: vs) rs | _ => false
 
 /-- Check that every verified function symbol exists in `.symtab` inside `.text` with exact fields.
     Strict worst-case O(B_names * log N * log |strtab|) merge-sort + single-pass two-pointer match (with O(B)
@@ -1230,8 +991,7 @@ def matchSortedExpAgainstRaw (strBT : ByteTree) : Nat → List BytesSymExpect �
 def checkVerifiedFnSymsInSymtab (strBT : ByteTree) (textSymsRaw : List Elf64RawSym) (vs : List Elf64SymExpect) : Bool :=
   if Nat.ble vs.length 8 then
     vs.all (fun v =>
-      v.secName == ".text" &&
-      textSymsRaw.any (fun r => Nat.beq r.value v.value && rawSymMatchesExpect strBT v r))
+      v.secName == ".text" && textSymsRaw.any (fun r => Nat.beq r.value v.value && rawSymMatchesExpect strBT v r))
   else
     let sRaw := sortRawSymsByKeyAux strBT (Nat.add textSymsRaw.length 1) textSymsRaw
     let pExp := vs.map (fun v => let bs := v.name.toByteArray.data.toList; (v, bs, bs.length))
@@ -1243,46 +1003,27 @@ def checkVerifiedFnSymsInSymtab (strBT : ByteTree) (textSymsRaw : List Elf64RawS
 inductive StrBst (α : Type) where
   | leaf
   | node (k : String) (v : α) (l r : StrBst α)
-
 def StrBst.find? {α : Type} (q : String) : StrBst α → Option α
-  | .leaf => none
-  | .node k v l r =>
-      if q == k then some v
-      else if strKeyLt q k then l.find? q
-      else r.find? q
-
+  | .leaf => none | .node k v l r => if q == k then some v else if strKeyLt q k then l.find? q else r.find? q
 def mergeStrPairsAux {α : Type} : Nat → List (String × α) → List (String × α) → List (String × α) → List (String × α)
-  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys
-  | _, [], ys, acc => acc.reverse ++ ys
+  | 0, xs, ys, acc => acc.reverse ++ xs ++ ys | _, [], ys, acc => acc.reverse ++ ys
   | _, xs, [], acc => acc.reverse ++ xs
   | fuel + 1, x :: xs, y :: ys, acc =>
       if strKeyLe x.1 y.1 then mergeStrPairsAux fuel xs (y :: ys) (x :: acc)
       else mergeStrPairsAux fuel (x :: xs) ys (y :: acc)
-
 def sortStrPairsAux {α : Type} : Nat → List (String × α) → List (String × α)
-  | 0, xs => xs
-  | _, [] => []
+  | 0, xs => xs | _, [] => []
   | _, [x] => [x]
   | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2
-      let l := sortStrPairsAux fuel (xs.take mid)
-      let r := sortStrPairsAux fuel (xs.drop mid)
-      mergeStrPairsAux (Nat.add (Nat.add l.length r.length) 1) l r []
-
+      let mid := Nat.div xs.length 2; let l := sortStrPairsAux fuel (xs.take mid)
+      let r := sortStrPairsAux fuel (xs.drop mid); mergeStrPairsAux (Nat.add (Nat.add l.length r.length) 1) l r []
 def buildStrBstSortedAux {α : Type} : Nat → List (String × α) → StrBst α
-  | 0, _ => .leaf
-  | _, [] => .leaf
+  | 0, _ => .leaf | _, [] => .leaf
   | fuel + 1, xs =>
-      let mid := Nat.div xs.length 2
-      let l := xs.take mid
-      match xs.drop mid with
-      | [] => .leaf
-      | (k, v) :: r => .node k v (buildStrBstSortedAux fuel l) (buildStrBstSortedAux fuel r)
-
+      let mid := Nat.div xs.length 2; let l := xs.take mid; match xs.drop mid with
+      | [] => .leaf | (k, v) :: r => .node k v (buildStrBstSortedAux fuel l) (buildStrBstSortedAux fuel r)
 def buildStrBst {α : Type} (xs : List (String × α)) : StrBst α :=
-  let sorted := sortStrPairsAux (Nat.add xs.length 1) xs
-  buildStrBstSortedAux (Nat.add sorted.length 1) sorted
-
+  let sorted := sortStrPairsAux (Nat.add xs.length 1) xs; buildStrBstSortedAux (Nat.add sorted.length 1) sorted
 private theorem strBst_find?_imp_mem_aux {α : Type} (fuel : Nat) (xs : List (String × α)) (q : String) (v : α)
     (h : (buildStrBstSortedAux fuel xs).find? q = some v) : (q, v) ∈ xs := by
   induction fuel generalizing xs with
@@ -1298,104 +1039,85 @@ private theorem strBst_find?_imp_mem_aux {α : Type} (fuel : Nat) (xs : List (St
           cases hd : (x :: rest).drop (Nat.div (x :: rest).length 2) with
           | nil => rw [hd] at h; simp [StrBst.find?] at h
           | cons kv r =>
-              rw [hd] at h hsplit
-              simp only [StrBst.find?] at h
-              by_cases hqk : (q == kv.1) = true
-              · simp only [hqk, ite_true, Option.some.injEq] at h
-                have hqeq : q = kv.1 := beq_iff_eq.mp hqk
+              rw [hd] at h hsplit; simp only [StrBst.find?] at h; by_cases hqk : (q == kv.1) = true
+              . simp only [hqk, ite_true, Option.some.injEq] at h; have hqeq : q = kv.1 := beq_iff_eq.mp hqk
                 have hmem : (q, v) ∈ kv :: r := by
                   cases kv; simp only at hqeq h; subst hqeq; subst h; exact List.mem_cons_self
                 rw [← hsplit]; exact List.mem_append_right _ hmem
-              · have hqkf : (q == kv.1) = false := Bool.eq_false_iff.mpr hqk
-                simp only [hqkf, Bool.false_eq_true, ite_false] at h
-                by_cases hlt : strKeyLt q kv.1 = true
-                · simp only [hlt, ite_true] at h
-                  have hm := ih ((x :: rest).take (Nat.div (x :: rest).length 2)) h
-                  rw [← hsplit]; exact List.mem_append_left _ hm
-                · have hltf : strKeyLt q kv.1 = false := Bool.eq_false_iff.mpr hlt
-                  simp only [hltf, Bool.false_eq_true, ite_false] at h
-                  have hm := ih r h
-                  rw [← hsplit]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hm)
-
+              have hqkf : (q == kv.1) = false := Bool.eq_false_iff.mpr hqk
+              simp only [hqkf, Bool.false_eq_true, ite_false] at h; by_cases hlt : strKeyLt q kv.1 = true
+              . simp only [hlt, ite_true] at h; have hm := ih ((x :: rest).take (Nat.div (x :: rest).length 2)) h
+                rw [<- hsplit]; exact List.mem_append_left _ hm
+              have hltf : strKeyLt q kv.1 = false := Bool.eq_false_iff.mpr hlt
+              simp only [hltf, Bool.false_eq_true, ite_false] at h; have hm := ih r h
+              rw [<- hsplit]; exact List.mem_append_right _ (List.mem_cons_of_mem _ hm)
 private theorem mergeStrPairsAux_mem {α : Type} (fuel : Nat) (xs ys acc : List (String × α)) (p : String × α)
     (h : p ∈ mergeStrPairsAux fuel xs ys acc) : p ∈ acc ∨ p ∈ xs ∨ p ∈ ys := by
   induction fuel generalizing xs ys acc with
   | zero =>
-      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h
-      rcases h with (h1 | h2) | h3
+      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with (h1 | h2) | h3
       · exact Or.inl h1
       · exact Or.inr (Or.inl h2)
-      · exact Or.inr (Or.inr h3)
-  | succ f ih =>
-      cases xs with
-      | nil =>
-          simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h
-          rcases h with h1 | h2
-          · exact Or.inl h1
-          · exact Or.inr (Or.inr h2)
-      | cons x xt =>
-          cases ys with
-          | nil =>
-              simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h
-              rcases h with h1 | h2
-              · exact Or.inl h1
-              · exact Or.inr (Or.inl h2)
-          | cons y yt =>
-              simp only [mergeStrPairsAux] at h
-              split at h
-              · rcases ih xt (y :: yt) (x :: acc) h with h1 | h2 | h3
-                · rcases List.mem_cons.mp h1 with rfl | ha
-                  · exact Or.inr (Or.inl List.mem_cons_self)
-                  · exact Or.inl ha
-                · exact Or.inr (Or.inl (List.mem_cons_of_mem _ h2))
-                · exact Or.inr (Or.inr h3)
-              · rcases ih (x :: xt) yt (y :: acc) h with h1 | h2 | h3
-                · rcases List.mem_cons.mp h1 with rfl | ha
-                  · exact Or.inr (Or.inr List.mem_cons_self)
-                  · exact Or.inl ha
-                · exact Or.inr (Or.inl h2)
-                · exact Or.inr (Or.inr (List.mem_cons_of_mem _ h3))
-
+      exact Or.inr (Or.inr h3)
+  | succ f ih => ?_
+  cases xs with
+  | nil =>
+      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with h1 | h2
+      . exact Or.inl h1
+      exact Or.inr (Or.inr h2)
+  | cons x xt => ?_
+  cases ys with
+  | nil =>
+      simp only [mergeStrPairsAux, List.mem_append, List.mem_reverse] at h; rcases h with h1 | h2
+      . exact Or.inl h1
+      exact Or.inr (Or.inl h2)
+  | cons y yt => ?_
+  simp only [mergeStrPairsAux] at h; split at h
+  . rcases ih xt (y :: yt) (x :: acc) h with h1 | h2 | h3
+    . rcases List.mem_cons.mp h1 with rfl | ha
+      . exact Or.inr (Or.inl List.mem_cons_self)
+      exact Or.inl ha
+    . exact Or.inr (Or.inl (List.mem_cons_of_mem _ h2))
+    exact Or.inr (Or.inr h3)
+  rcases ih (x :: xt) yt (y :: acc) h with h1 | h2 | h3
+  . rcases List.mem_cons.mp h1 with rfl | ha
+    . exact Or.inr (Or.inr List.mem_cons_self)
+    exact Or.inl ha
+  . exact Or.inr (Or.inl h2)
+  exact Or.inr (Or.inr (List.mem_cons_of_mem _ h3))
 private theorem sortStrPairsAux_mem {α : Type} (fuel : Nat) (xs : List (String × α)) (p : String × α)
     (h : p ∈ sortStrPairsAux fuel xs) : p ∈ xs := by
   induction fuel generalizing xs with
   | zero => exact h
-  | succ f ih =>
-      match xs with
-      | [] => exact h
-      | [x] => exact h
-      | x :: y :: rest =>
-          simp only [sortStrPairsAux] at h
-          rcases mergeStrPairsAux_mem _ _ _ [] p h with h1 | h2 | h3
-          · cases h1
-          · exact List.mem_of_mem_take (ih _ h2)
-          · exact List.mem_of_mem_drop (ih _ h3)
-
+  | succ f ih => ?_
+  match xs with
+  | [] => exact h
+  | [x] => exact h
+  | x :: y :: rest => ?_
+  simp only [sortStrPairsAux] at h; rcases mergeStrPairsAux_mem _ _ _ [] p h with h1 | h2 | h3
+  . cases h1
+  . exact List.mem_of_mem_take (ih _ h2)
+  exact List.mem_of_mem_drop (ih _ h3)
 private theorem buildStrBst_find?_mem {α : Type} (xs : List (String × α)) (q : String) (v : α)
     (h : (buildStrBst xs).find? q = some v) : (q, v) ∈ xs :=
   sortStrPairsAux_mem _ xs (q, v) (strBst_find?_imp_mem_aux _ _ q v h)
-
 private theorem list_find?_exists_of_mem {α : Type} (p : α → Bool) :
     ∀ (xs : List α) (a : α), a ∈ xs → p a = true → ∃ b, xs.find? p = some b
   | [], _, h, _ => by cases h
   | x :: xs, a, h, hp => by
-      simp only [List.find?_cons]
-      cases hpx : p x with
+      simp only [List.find?_cons]; cases hpx : p x with
       | true => exact ⟨x, rfl⟩
       | false =>
           rcases List.mem_cons.mp h with rfl | hrest
           · rw [hp] at hpx; cases hpx
-          · exact list_find?_exists_of_mem p xs a hrest hp
+          exact list_find?_exists_of_mem p xs a hrest hp
 
 /-- Strict worst-case O(E log E) distinctness check for export symbol lists via merge-sort + adjacent scan. -/
 def noAdjDupStrs : List (String × Unit) → Bool
-  | [] => true
-  | [_] => true
+  | [] => true | [_] => true
   | a :: b :: rest => if a.1 == b.1 then false else noAdjDupStrs (b :: rest)
-
 def exportNamesDistinct (ss : List String) : Bool :=
-  let ps := ss.map (fun s => (s, ()))
-  noAdjDupStrs (sortStrPairsAux (Nat.add ps.length 1) ps)
+  let ps := ss.map (fun s => (s, ())); noAdjDupStrs (sortStrPairsAux (Nat.add ps.length 1) ps)
 
 /-- Strict worst-case O((E + G + F + V) log N) cross-module export binding check: non-empty distinct `cSym` exports,
     each bound to a global `.text` `STT_FUNC` symbol with `size > 0`, both `srcMod` and `mirMod`,
@@ -1404,32 +1126,25 @@ def checkCertifiedExportsBind (srcMod : AirMod) (mirMod : MirMod) (spec : Elf64O
   let srcMap := buildStrBst (srcMod.funcs.map (fun f => (f.name, f)))
   let mirMap := buildStrBst (mirMod.funcs.map (fun f => (f.name, f)))
   let globMap := buildStrBst (spec.globalSyms.map (fun s => (s.name, s)))
-  let verMap := buildStrBst (spec.verifiedFnSyms.map (fun s => (s.name, s)))
-  !spec.certifiedExports.isEmpty &&
+  let verMap := buildStrBst (spec.verifiedFnSyms.map (fun s => (s.name, s))); !spec.certifiedExports.isEmpty &&
   exportNamesDistinct (spec.certifiedExports.map (·.cSym)) &&
   spec.certifiedExports.all (fun ce =>
     let globOk := match globMap.find? ce.cSym with
-      | some gs => gs.secName == ".text" && gs.symBind == 1 && gs.symType == 2 && gs.size > 0
-      | none => false
+      | some gs => gs.secName == ".text" && gs.symBind == 1 && gs.symType == 2 && gs.size > 0 | none => false
     let srcOk := (srcMap.find? ce.airFn).isSome
     let mirOk := (mirMap.find? ce.airFn).isSome
     let innerNm := if ce.hasLeafFast then "xa_lf_fast_" ++ ce.cSym else ce.mirLbl
-    let innerOk := match verMap.find? innerNm with
-      | some s => s.secName == ".text" && s.size > 0
-      | none => false
+    let innerOk := match verMap.find? innerNm with | some s => s.secName == ".text" && s.size > 0 | none => false
     globOk && srcOk && mirOk && innerOk)
 
 /-- Complete fail-closed ELF64 `ET_REL` object binder checking header, strict 12-section allowlist,
     mandatory NX `.note.GNU-stack`, exact flags/alignments/`.bss` size, exact bytes of `.text`/`.data`/`.rodata`,
     full `.symtab`, full target-pinned `.rela.text`/`.rela.data`, and all certified exports. -/
 def checkElf64ObjBind (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Bool :=
-  checkAbiMachineMatch abi spec.eMachine &&
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Bool := checkAbiMachineMatch abi spec.eMachine &&
   match decodeElf64RelObj bt len with
   | none => false
-  | some dec =>
-      dec.eMachine == spec.eMachine &&
-      dec.textSec.shAddralign == spec.textAlign &&
+  | some dec => dec.eMachine == spec.eMachine && dec.textSec.shAddralign == spec.textAlign &&
       dec.textSec.shSize == spec.expectedTextLen &&
       checkBtSliceEqTrusted bt len dec.textSec.shOff dec.textSec.shSize spec.expectedTextBT &&
       checkOptSecBytes bt len dec.dataSec? spec.dataAlign spec.expectedDataBT spec.expectedDataLen &&
@@ -1441,51 +1156,40 @@ def checkElf64ObjBind (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
       checkRelocsExact dec.strBT dec.dataRelocsRaw spec.dataRelocs &&
       checkCertifiedExportsBind srcMod mirMod spec
 
+/-- A key found in a `buildStrBst` over `fs.map (name, .)` names an element of `fs`. -/
+private theorem find_of_strBst {T : Type} (fs : List T) (name : T -> String) (q : String)
+    (h : ((buildStrBst (fs.map (fun f => (name f, f)))).find? q).isSome = true) :
+    exists f, fs.find? (fun f => name f == q) = some f := by
+  cases hf : (buildStrBst (fs.map (fun f => (name f, f)))).find? q with
+  | none => rw [hf] at h; cases h
+  | some fH => ?_
+  cases List.mem_map.mp (buildStrBst_find?_mem _ q fH hf) with | intro g hg => ?_
+  have hnm : name g = q := congrArg Prod.fst hg.2
+  exact list_find?_exists_of_mem (fun f => name f == q) fs g hg.1 (by rw [hnm]; exact beq_self_eq_true _)
+
 -- ============================================================================
 -- 6. Structural Extraction Lemmas for `TvCompose`
 -- ============================================================================
 
 theorem checkElf64ObjBind_decoded (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
-    (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true) :
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true) :
     ∃ dec, decodeElf64RelObj bt len = some dec ∧ dec.eMachine = spec.eMachine := by
-  simp only [checkElf64ObjBind, Bool.and_eq_true] at h
-  cases hdec : decodeElf64RelObj bt len with
+  simp only [checkElf64ObjBind, Bool.and_eq_true] at h; cases hdec : decodeElf64RelObj bt len with
   | none => simp [hdec] at h
   | some dec =>
       simp only [hdec, Bool.and_eq_true, beq_iff_eq] at h
       exact ⟨dec, rfl, h.2.1.1.1.1.1.1.1.1.1.1.1⟩
-
 theorem checkElf64ObjBind_export_in_mods (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
-    (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true)
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) (h : checkElf64ObjBind srcMod mirMod abi bt len spec = true)
     (ce : Elf64ExportExpect) (hce : ce ∈ spec.certifiedExports) :
     (∃ fH, findFn? srcMod ce.airFn = some fH) ∧ (∃ fM, findMirFn? mirMod ce.airFn = some fM) := by
-  simp only [checkElf64ObjBind, Bool.and_eq_true] at h
-  cases hdec : decodeElf64RelObj bt len with
+  simp only [checkElf64ObjBind, Bool.and_eq_true] at h; cases hdec : decodeElf64RelObj bt len with
   | none => simp [hdec] at h
   | some dec =>
-      simp only [hdec, Bool.and_eq_true] at h
-      have hExp := h.2.2
-      simp only [checkCertifiedExportsBind, Bool.and_eq_true, List.all_eq_true] at hExp
-      have hceOk := hExp.2 ce hce
-      constructor
-      · have hSrc : ((buildStrBst (srcMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn).isSome = true := hceOk.1.1.2
-        cases hf : (buildStrBst (srcMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn with
-        | none => rw [hf] at hSrc; cases hSrc
-        | some fH =>
-            have hmem := buildStrBst_find?_mem _ ce.airFn fH hf
-            rcases List.mem_map.mp hmem with ⟨g, hg, heq⟩
-            have hnm : g.name = ce.airFn := congrArg Prod.fst heq
-            exact list_find?_exists_of_mem (fun f => f.name == ce.airFn) srcMod.funcs g hg (by rw [hnm]; exact beq_self_eq_true _)
-      · have hMir : ((buildStrBst (mirMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn).isSome = true := hceOk.1.2
-        cases hf : (buildStrBst (mirMod.funcs.map (fun f => (f.name, f)))).find? ce.airFn with
-        | none => rw [hf] at hMir; cases hMir
-        | some fM =>
-            have hmem := buildStrBst_find?_mem _ ce.airFn fM hf
-            rcases List.mem_map.mp hmem with ⟨g, hg, heq⟩
-            have hnm : g.name = ce.airFn := congrArg Prod.fst heq
-            exact list_find?_exists_of_mem (fun f => f.name == ce.airFn) mirMod.funcs g hg (by rw [hnm]; exact beq_self_eq_true _)
+      simp only [hdec, Bool.and_eq_true] at h; have hExp := h.2.2
+      simp only [checkCertifiedExportsBind, Bool.and_eq_true, List.all_eq_true] at hExp; have hceOk := hExp.2 ce hce
+      exact And.intro (find_of_strBst srcMod.funcs (fun f => f.name) ce.airFn hceOk.1.1.2)
+        (find_of_strBst mirMod.funcs (fun f => f.name) ce.airFn hceOk.1.2)
 
 #print axioms checkElf64ObjBind_decoded
 #print axioms checkElf64ObjBind_export_in_mods
