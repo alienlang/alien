@@ -1,15 +1,17 @@
-;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S/12Z/13C table and C bridge fixtures imported by
+;;; tests/db_mobile/posix_leaf_s_fixtures.aln -- Wave 12L/12S/12Z/13C/13H table and C bridge fixtures imported by
 ;;; posix_leaf_s_test.aln: Alien models of the pre-W12L errno ladders and path walker, the generated errno_status and
 ;;; comp_next case tables, and the C bridge that runs them against the leaf and the pre-W12L legacy oracle leaves;
 ;;; W12S boot_ok / intent_active, W12Z intent_name, and W13C boot_take tables whose expectations come from the real GC
-;;; lib/db_mobile/store.aln functions, the whitebox C that checks the leaves against the retired GC host-codec FFI
-;;; and the reworked adm_store_posix.c paths, and the W12Z/W13C leaf and C adapter mutant lists.
+;;; lib/db_mobile/store.aln functions, the W13H ed_verdict table (an Alien model of the retired classify tail, also
+;;; checked against the real retired leaves), the whitebox C that checks the leaves against the retired GC host-codec
+;;; FFI and the reworked adm_store_posix.c paths, and the W12Z/W13C/W13H leaf and C adapter mutant lists.
 (module posix_leaf_s_fixtures
   (import str :as s)
   (import db_mobile.store :as st)
   (import result :as res)
   (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
-          z-c-mutants q-tables q-bridge q-guard q-wb q-leaf-mutants q-c-mutants)
+          z-c-mutants q-tables q-bridge q-guard q-wb q-leaf-mutants q-c-mutants h-tables h-bridge h-guard h-wb
+          h-leaf-mutants h-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 12L: errno-policy and path-component tables (expected values from Alien models of the pre-W12L C ladders and
@@ -1213,9 +1215,9 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z/W13C whitebox main (after the whitebox prelude, z-wb, and q-wb) that the C adapter mutant gate rebuilds
-  ;; against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z and wb_w13c; prints one [PASS]
-  ;; or [FAIL] line.
+  ;; Slim W12Z/W13C/W13H whitebox main (after the whitebox prelude, z-wb, q-wb, and h-wb) that the C adapter mutant gate
+  ;; rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, and wb_w13h;
+  ;; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
     (cat "int main(int argc, char **argv) {\n"
          "  if (argc < 2) return 2;\n"
@@ -1225,12 +1227,13 @@
          "  if (mk(argv[1]) != 0 || mk(root) != 0 || adm_store_init(&st, root, argv[1]) != ADM_OK) return 4;\n"
          "  int rc = wb_w12z(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w13c(&st, argv[1]);\n"
+         "  if (rc == 0) rc = wb_w13h(&st, argv[1]);\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1258,7 +1261,7 @@
                "w12l errno_status case 8556 got -7 want -1")))
 
   ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c check <n>" line the slim whitebox driver must print for it).
+  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h check <n>" line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
     (list (vec "unknown boot keeps its pointer" "*out = ok ? (const uint8_t *)src : NULL;"
                "*out = (const uint8_t *)src;" "304")
@@ -1285,8 +1288,8 @@
                "int fd = open_dir_nf(dirfd, name);" "341")
           (vec "vec_staging unlinked as a file" "batch[i], sfd >= 0, &was_present)" "batch[i], false, &was_present)"
                "382")
-          (vec "failed eviction leaves the handle unpoisoned" "    if (!bad) return ADM_OK;\n    h->poisoned = true;"
-               "    if (!bad) return ADM_OK;\n    h->poisoned = false;" "357")
+          (vec "failed eviction leaves the handle unpoisoned" "return bad ? handle_persist_fail(h) : ADM_OK;"
+               "return bad ? ADM_ERR_PERSIST_FAILED : ADM_OK;" "357")
           (vec "reset slot fd leaked" "if (s->used) close(s->fd);" "if (!s->used) close(s->fd);" "355")
           (vec "clean eviction not early-flushed" "if (fl && !bad) early_flush_record(h, s->name);"
                "if (fl && bad) early_flush_record(h, s->name);" "353")
@@ -1573,7 +1576,7 @@
          "static void q_stk_calls(QStk *q) {\n"
          "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
          "  q->c = adm_store_create_edition(q->st, \"w13s\", m, ADM_DUR_CLASS_TERM, 1u, NULL, NULL, 0u);\n"
-         "  q->d = adm_store_destroy_name(q->st, NULL);\n}\n"
+         "  q->d = adm_store_destroy_name(q->st, \"\");\n}\n"
          "/* Bytes to skip so that 65 KiB of this thread's stack stays below the call (0 under ASan or if short). */\n"
          "static size_t q_stk_pad(const char *here) {\n"
          "  pthread_attr_t a;\n"
@@ -1589,8 +1592,9 @@
          "  size_t pad = q_stk_pad(&here);\n"
          "  volatile char gap[pad + 1u];\n"
          "  gap[0] = here;\n"
+         "  gap[pad] = 0;\n"
          "  q_stk_calls((QStk *)p);\n"
-         "  return (void *)(uintptr_t)gap[pad];\n}\n"
+         "  return NULL;\n}\n"
          "static int q_stk_child(AdmStore *st, int fds0) {\n"
          "  pthread_attr_t a;\n"
          "  pthread_t t;\n"
@@ -1806,7 +1810,7 @@
   (def- q-dscope () -> str "    AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 2")
 
   ;; Wave 13C C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c check <n>" code the slim whitebox driver must print for it).
+  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h check <n>" code the slim whitebox driver must print for it).
   (def q-c-mutants () -> (list (vec any))
     (list (vec "write on a read-only hit keeps its fd" "reopen = miss || (for_write && !sl->writable);" "reopen = miss;"
                "413")
@@ -1836,4 +1840,748 @@
           (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
           (vec "an active log ledger starts at 0" "(lst.st_size > 0) ? (uint64_t)lst.st_size : 0u)" "0u)" "472")
           (vec "a CORRUPT read reports the file size" "(gst != ADM_ERR_CORRUPT) ? (uint64_t)st.st_size : 0u"
-               "(uint64_t)st.st_size" "481"))))
+               "(uint64_t)st.st_size" "481")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
+  ;; adm_s_store_policy mode 0 evidence, unreadable fold, and adm_s_ed_classify_state ladder), its bridge (also against
+  ;; the real retired leaves) and guard page, the adm_store_posix.c whitebox for the reworked adapter paths (each
+  ;; against a verbatim copy of the retired C where one exists), and both W13H mutant lists.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verdict model for row r = (f hc cm cc chb hs sm sc shb ev s0v g0 s1v lk lsz scan unr): (vec state ev-byte), in
+  ;; the retired order (evidence first, then the unreadable fold, then the marker ladder); an lk outside 0..3 is
+  ;; UNREADABLE_META with the row untouched.
+  (def- h-model ((r (vec any))) -> (vec any)
+    (let* ((lk (at r 13))
+           (bad (or (fx< lk 0) (fx> lk 3)))
+           (g0 (at r 11))
+           (lsz (at r 14))
+           (newev (and (not bad)
+                       (or (not (fx= (at r 12) 0)) (and (not (fx= (at r 10) 0)) (or (fx< g0 0) (fx>= g0 2)))
+                           (and (fx= lk 2) (fx> lsz 36) (not (fx= lsz 100)) (not (fx= (at r 15) 0))))))
+           (ev (if newev 1 (at r 9)))
+           (unr (or bad (not (fx= (at r 16) 0)) (fx= lk 1) (fx= lk 3) (not (fx= (at r 0) 0))))
+           (hc (not (fx= (at r 1) 0)))
+           (hs (not (fx= (at r 5) 0)))
+           (same (and (fx= (at r 2) (at r 6)) (fx= (at r 3) (at r 7)) (fx= (at r 4) (at r 8)))))
+      (vec (cond
+             (unr 2)
+             ((and hc hs) (if same 3 5))
+             ((and hc (fx= ev 0)) 4)
+             ((or hc hs (not (fx= ev 0))) 5)
+             (t 6))
+           ev)))
+
+  ;; One HRow { v[17], want, wev } C initializer line for row r.
+  (def- h-line ((r (vec any))) -> str
+    (let ((w (h-model r)))
+      (cat "  { { " (w-join (l-csv r 0 nil) (strbuf-new 256)) " }, " (str (at w 0)) ", " (str (at w 1)) " },\n")))
+
+  ;; Row with unreadable bits f, markers hc / hs, record variant k (0 agree, 1 mode, 2 class, 3 heap differs),
+  ;; evidence ev, slot facts sl = (s0v g0 s1v), log facts lg = (lk lsz scan), and unr.
+  (def- h-row ((f i64) (hc i64) (hs i64) (k i64) (ev i64) (sl (vec any)) (lg (vec any)) (unr i64)) -> (vec any)
+    (vec f hc 1 1 4096 hs (if (fx= k 1) 2 1) (if (fx= k 2) 3 1) (if (fx= k 3) -4096 4096) ev (at sl 0) (at sl 1)
+         (at sl 2) (at lg 0) (at lg 1) (at lg 2) unr))
+
+  ;; Marker / record / unreadable block: 7 flag masks x 4 marker pairs x 4 record variants x evidence x unr (448).
+  (def- h-state-rows ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 448)
+      acc
+      (let ((f (at (vec 0 1 2 4 8 16 31) (fx/ i 64))) (m (fxmod (fx/ i 16) 4)) (k (fxmod (fx/ i 4) 4)))
+        (h-state-rows (fx+ i 1)
+                      (cons (h-line (h-row f (fxmod m 2) (fx/ m 2) k (fxmod (fx/ i 2) 2) (vec 0 0 0) (vec 0 0 0)
+                                           (fxmod i 2)))
+                            acc)))))
+
+  ;; Slot facts (s0v g0 s1v): none, manifest.0 at generation 1 / 2 / a u64 past 2^63, manifest.1, a byte-2 flag.
+  (def- h-slots () -> (vec any) (vec (vec 0 0 0) (vec 1 1 0) (vec 1 2 0) (vec 1 -5 0) (vec 0 7 1) (vec 2 0 0)))
+
+  ;; log-1.adml sizes around the 36-byte floor and the 100-byte header, a negative, and a 1 TiB log.
+  (def- h-sizes () -> (vec any) (vec 0 36 37 99 100 101 -3 1099511627776))
+
+  ;; Evidence block: 6 slot facts x lk -1..4 x 8 sizes x scan x 4 marker pairs x evidence (4,608 rows).
+  (def- h-ev-rows ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 4608)
+      acc
+      (let* ((lg (vec (fx- (fxmod (fx/ i 6) 6) 1) (at (h-sizes) (fxmod (fx/ i 36) 8)) (fxmod (fx/ i 288) 2)))
+             (m (fxmod (fx/ i 576) 4)))
+        (h-ev-rows (fx+ i 1)
+                   (cons (h-line (h-row 0 (fxmod m 2) (fx/ m 2) 0 (fx/ i 2304) (at (h-slots) (fxmod i 6)) lg 0))
+                         acc)))))
+
+  ;; A record byte (mode / class) drawn from 0, 1, 2, 255.
+  (def- h-byte ((x i64)) -> i64 (at (vec 0 1 2 255) (fxmod x 4)))
+
+  ;; A heap or generation word drawn from 0, 2, 4096, -1, 2^40, and -(2^60 - 1).
+  (def- h-word ((x i64)) -> i64 (at (vec 0 4096 -1 1099511627776 -1152921504606846975 2) (fxmod x 6)))
+
+  ;; 6,000 LCG rows over every field (flag masks mostly clear, marker and slot bytes 0..2, lk -2..5).
+  (def- h-rand-rows ((i i64) (x i64) (acc (list str))) -> (list str)
+    (if (fx>= i 6000)
+      acc
+      (let* ((a (w-lcg x)) (b (w-lcg a)) (c (w-lcg b)) (d (w-lcg c))
+             (r (vec (if (fx= (fxmod a 4) 0) (fxmod (fx/ a 4) 32) 0) (fxmod (fx/ a 128) 3) (h-byte (fx/ a 384))
+                     (h-byte (fx/ a 1536)) (h-word (fx/ a 6144)) (fxmod b 3) (h-byte (fx/ b 3)) (h-byte (fx/ b 12))
+                     (h-word (fx/ b 48)) (fxmod (fx/ b 288) 3) (fxmod (fx/ b 864) 3) (h-word c)
+                     (if (fx= (fxmod (fx/ c 6) 4) 0) 1 0) (fx- (fxmod (fx/ c 24) 8) 2)
+                     (at (h-sizes) (fxmod (fx/ c 192) 8))
+                     (fxmod (fx/ c 1536) 2) (if (fx= (fxmod d 8) 0) 1 0))))
+        (h-rand-rows (fx+ i 1) d (cons (h-line r) acc)))))
+
+  ;; The Wave 13H verdict table as C source.
+  (def h-tables () -> str
+    (cat "typedef struct HRow { int64_t v[17]; int64_t want, wev; } HRow;\n"
+         (w-join (cons "static const HRow k_hrow[] = {\n"
+                       (append (reverse (h-state-rows 0 nil))
+                               (append (reverse (h-ev-rows 0 nil)) (reverse (cons "};\n" (h-rand-rows 0 1313 nil))))))
+                 (strbuf-new 2097152))))
+
+  ;; W13H C bridge: every table row byte-exact (only the evidence byte may change) and, for lk 0..3, the same verdict
+  ;; and evidence byte as the retired adm_s_store_policy mode 0 + fold + adm_s_ed_classify_state composition; then
+  ;; NULL, short, and negative-length rows.
+  (def h-bridge () -> str
+    (cat "static uint8_t g_hc[944], g_hx[944];\n"
+         "/* Little-endian u64 store (the AdmEdClass words the verdict loads). */\n"
+         "static void h_put64(uint8_t *p, int64_t v) {\n"
+         "  for (int i = 0; i < 8; i++) p[i] = (uint8_t)((uint64_t)v >> (8 * i));\n"
+         "}\n"
+         "/* The 944-byte AdmEdClass row of v over 0xA5 noise (v[0] bits: unreadable flags at 22, 284, 569,\n"
+         "   858, 889). */\n"
+         "static void h_row(uint8_t *c, const int64_t *v) {\n"
+         "  static const int64_t fo[5] = { 22, 284, 569, 858, 889 };\n"
+         "  w_fill(c, 944);\n"
+         "  for (int k = 0; k < 5; k++) c[fo[k]] = (uint8_t)((v[0] >> k) & 1);\n"
+         "  c[283] = (uint8_t)v[1];\n"
+         "  c[288] = (uint8_t)v[2];\n"
+         "  c[289] = (uint8_t)v[3];\n"
+         "  h_put64(c + 296, v[4]);\n"
+         "  c[568] = (uint8_t)v[5];\n"
+         "  c[576] = (uint8_t)v[6];\n"
+         "  c[577] = (uint8_t)v[7];\n"
+         "  h_put64(c + 584, v[8]);\n"
+         "  c[856] = (uint8_t)v[9];\n"
+         "  c[857] = (uint8_t)v[10];\n"
+         "  h_put64(c + 864, v[11]);\n"
+         "  c[888] = (uint8_t)v[12];\n"
+         "}\n"
+         "/* Retired classify tail: adm_s_store_policy mode 0 evidence, unreadable fold,\n"
+         "   adm_s_ed_classify_state. */\n"
+         "static int64_t h_ref(const int64_t *v, int64_t *ev_out) {\n"
+         "  int64_t lk = v[13];\n"
+         "  int64_t hl1 = (lk == 1 || lk == 2) ? 1 : 0;\n"
+         "  int64_t sz = (hl1 != 0 && v[14] > 0) ? v[14] : 0;\n"
+         "  int64_t ev[7] = { v[12], v[10], v[11], hl1, (lk == 2) ? 1 : 0, sz, v[15] };\n"
+         "  int64_t em = adm_s_store_policy(0, ev, NULL);\n"
+         "  int64_t evd = ((em & 1) != 0) ? 1 : v[9];\n"
+         "  int64_t unr = (v[0] != 0 || v[16] != 0 || (em & 2) != 0 || lk == 3) ? 1 : 0;\n"
+         "  int64_t cv[10] = { unr, v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], evd };\n"
+         "  *ev_out = evd;\n"
+         "  return adm_s_ed_classify_state(cv);\n"
+         "}\n"
+         "/* NULL, short, and negative-length rows read as UNREADABLE_META with the row untouched. */\n"
+         "static int h_bad_rows(void) {\n"
+         "  static const int64_t zr[17] = { 0 };\n"
+         "  h_row(g_hc, zr);\n"
+         "  w_copy(g_hx, g_hc, 944);\n"
+         "  W_EQ(\"w13h ed_verdict null\", 0, adm_sp_s_ed_verdict(NULL, 944, 0, 0, 0, 0), 2);\n"
+         "  W_EQ(\"w13h ed_verdict short\", 0, adm_sp_s_ed_verdict(g_hc, 943, 2, 37, 1, 0), 2);\n"
+         "  W_EQ(\"w13h ed_verdict short\", 1, adm_sp_s_ed_verdict(g_hc, -1, 0, 0, 0, 0), 2);\n"
+         "  W_EQ(\"w13h ed_verdict short bytes\", 0, w_same(g_hc, g_hx, 944), 1);\n"
+         "  W_EQ(\"w13h ed_verdict full\", 0, adm_sp_s_ed_verdict(g_hc, 944, 0, 0, 1, 0), 6);\n"
+         "  return 0;\n"
+         "}\n"
+         "static int h_run(void) {\n"
+         "  for (int64_t i = 0; i < W_N(k_hrow); i++) {\n"
+         "    const HRow *c = &k_hrow[i];\n"
+         "    h_row(g_hc, c->v);\n"
+         "    w_copy(g_hx, g_hc, 944);\n"
+         "    g_hx[856] = (uint8_t)c->wev;\n"
+         "    int64_t got = adm_sp_s_ed_verdict(g_hc, 944, c->v[13], c->v[14], c->v[15], c->v[16]);\n"
+         "    W_EQ(\"w13h ed_verdict\", i, got, c->want);\n"
+         "    W_EQ(\"w13h ed_verdict bytes\", i, w_same(g_hc, g_hx, 944), 1);\n"
+         "    if (c->v[13] >= 0 && c->v[13] <= 3) {\n"
+         "      int64_t lev = -1;\n"
+         "      W_EQ(\"w13h ed_verdict legacy\", i, got, h_ref(c->v, &lev));\n"
+         "      W_EQ(\"w13h ed_verdict legacy ev\", i, (int64_t)g_hc[856], lev);\n"
+         "    }\n"
+         "  }\n"
+         "  return h_bad_rows();\n"
+         "}\n"))
+
+  ;; W13H hosted guard: a row ends flush against a PROT_NONE page, and a 943-byte one is refused untouched.
+  (def h-guard () -> str
+    (cat "static int h_guard(uint8_t *m, size_t pg) {\n"
+         "  static const int64_t v[17] = { 0, 1, 1, 1, 4096, 1, 1, 1, 4096, 0, 0, 0, 0, 2, 37, 1, 0 };\n"
+         "  uint8_t *c = m + pg - 944u;\n"
+         "  h_row(c, v);\n"
+         "  int64_t got = adm_sp_s_ed_verdict(c, 944, 2, 37, 1, 0);\n"
+         "  if (got != 3 || c[856] != 1) return w_bad(\"w13h guard ed_verdict\", 0, got, 3);\n"
+         "  c = m + pg - 943u;\n"
+         "  for (int i = 0; i < 943; i++) c[i] = 0;\n"
+         "  got = adm_sp_s_ed_verdict(c, 943, 2, 37, 1, 0);\n"
+         "  if (got != 2 || c[856] != 0) return w_bad(\"w13h guard ed_verdict short\", 0, got, 2);\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 1a: verbatim copies of the retired evidence-of-use check and classify tail.
+  (def- h-wb-legacy () -> str
+    (cat "/* The retired (Wave 13C) ed_check_evidence_of_use, verbatim but for the split declaration and the\n"
+         "   wrapped tail. */\n"
+         "static bool h_legacy_ev(AdmStore *store, int ed_fd, const char *ed_dir, bool saw_log1, bool need_ev_scan,\n"
+         "                        AdmEdClass *out) {\n"
+         "  struct stat lst;\n"
+         "  bool ev_unr = fault_should_fail(store, ADM_FAULT_STAT, \"log-1.adml\", NULL);\n"
+         "  int lr = (!ev_unr && saw_log1) ? fstatat(ed_fd, \"log-1.adml\", &lst, AT_SYMLINK_NOFOLLOW) : -2;\n"
+         "  if (lr == -1 && errno != ENOENT) ev_unr = true;\n"
+         "  int64_t l1_sz = (lr == 0 && lst.st_size > 0) ? (int64_t)lst.st_size : 0;\n"
+         "  int64_t ev[7] = { out->slot1_valid, out->slot0_valid, (int64_t)out->slot0_hdr.generation,\n"
+         "                    lr == 0, lr == 0 && S_ISREG(lst.st_mode), l1_sz, need_ev_scan };\n"
+         "  int64_t em = adm_s_store_policy(0, ev, NULL);\n"
+         "  if ((em & 1) != 0) out->evidence_of_use = true;\n"
+         "  if ((em & 2) != 0) ev_unr = true;\n"
+         "  if ((em & 4) != 0) {\n"
+         "    uint8_t lhdr[ADM_ADME_LOG_HEADER_BYTES];\n"
+         "    size_t hlen = 0u;\n"
+         "    ReadState rs = read_file_bounded(store, ed_fd, \"log-1.adml\", lhdr, sizeof(lhdr), &hlen);\n"
+         "    if (rs == READ_UNREADABLE) ev_unr = true;\n"
+         "    else if (rs != READ_OK || hlen != ADM_ADME_LOG_HEADER_BYTES ||\n"
+         "             adm_s_adme_log_hdr_valid(lhdr, (int64_t)hlen, (int64_t)adm_crc32c(lhdr, 96u)) == 0)\n"
+         "      out->evidence_of_use = true;\n"
+         "  }\n"
+         "  if (fault_should_fail(store, ADM_FAULT_READDIR, ed_dir, NULL) ||\n"
+         "      (need_ev_scan && walk_dir_entries(ed_fd, true, ev_use_visit, &out->evidence_of_use) < 0))\n"
+         "    ev_unr = true;\n"
+         "  return ev_unr;\n"
+         "}\n"
+         "/* The retired classify_edition_internal tail: unreadable fold + adm_s_ed_classify_state 10-value\n"
+         "   vector. */\n"
+         "static void h_legacy_settle(AdmStore *store, int ed_fd, const char *ed_dir, uint32_t sm, bool scan,\n"
+         "                            AdmEdClass *out) {\n"
+         "  bool ev_unr = h_legacy_ev(store, ed_fd, ed_dir, (sm & 128u) != 0u, scan, out);\n"
+         "  bool any_unr = out->destroying_unreadable || out->created_unreadable || out->stable_unreadable ||\n"
+         "                 out->slot0_unreadable || out->slot1_unreadable || ev_unr;\n"
+         "  int64_t cv[10] = { any_unr, out->has_created, out->created_rec.mode, out->created_rec.cls,\n"
+         "                     (int64_t)out->created_rec.heap_budget, out->has_stable, out->stable_rec.mode,\n"
+         "                     out->stable_rec.cls, (int64_t)out->stable_rec.heap_budget, out->evidence_of_use };\n"
+         "  out->state = (AdmEdStateKind)adm_s_ed_classify_state(cv);\n"
+         "}\n"))
+
+  ;; W13H whitebox part 1b: ed_settle_state against the retired tail over every dir variant, input, scan bit, and fault.
+  (def- h-wb-settle () -> str
+    (cat "/* Classified input template t (0..8): markers, record agreement, slot validity, and one unreadable\n"
+         "   slot. */\n"
+         "static void h_tmpl(AdmEdClass *c, int t) {\n"
+         "  memset(c, 0, sizeof(*c));\n"
+         "  memcpy(c->ed_id, \"0123456789abcdef\", ADM_EDITION_ID_BYTES + 1u);\n"
+         "  c->has_created = (t >= 1 && t <= 7);\n"
+         "  c->has_stable = (t >= 2 && t <= 4) || t == 7 || t == 8;\n"
+         "  c->created_rec.mode = ADM_DUR_MODE_NORMAL;\n"
+         "  c->created_rec.cls = ADM_DUR_CLASS_TERM;\n"
+         "  c->created_rec.heap_budget = 4096u;\n"
+         "  c->stable_rec.mode = ADM_DUR_MODE_NORMAL;\n"
+         "  c->stable_rec.cls = ADM_DUR_CLASS_TERM;\n"
+         "  c->stable_rec.heap_budget = (t == 3) ? 8192u : 4096u;\n"
+         "  c->slot0_valid = (t == 4 || t == 5);\n"
+         "  c->slot0_hdr.generation = (t == 5) ? 2u : 1u;\n"
+         "  c->slot1_valid = (t == 6);\n"
+         "  c->slot0_unreadable = (t == 7);\n"
+         "}\n"
+         "/* Fault f: 0 none, 1 every stat fails, 2 every readdir fails, 3 every log-1.adml read fails. */\n"
+         "static void h_arm(AdmStore *st, int f) {\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.fail_op = (f == 1) ? ADM_FAULT_STAT : (f == 2) ? ADM_FAULT_READDIR : ADM_FAULT_NONE;\n"
+         "  if (f == 3) st->faults.fail_op = ADM_FAULT_REC_READ;\n"
+         "  if (f == 3) st->faults.fail_match_name = \"log-1.adml\";\n"
+         "}\n"
+         "/* One differential run: the reworked ed_settle_state against the retired tail on the same dir,\n"
+         "   input, and fault; returns the settled state, or -1 when the two classes or the post-run fault\n"
+         "   state differ. */\n"
+         "static int h_settle_one(AdmStore *st, int efd, int t, uint32_t sm, bool scan, int f) {\n"
+         "  AdmEdClass a;\n"
+         "  AdmEdClass b;\n"
+         "  h_tmpl(&a, t);\n"
+         "  h_tmpl(&b, t);\n"
+         "  h_arm(st, f);\n"
+         "  h_legacy_settle(st, efd, \"ed-0123456789abcdef\", sm, scan, &a);\n"
+         "  AdmFaultOp fa = st->faults.fail_op;\n"
+         "  h_arm(st, f);\n"
+         "  ed_settle_state(st, efd, \"ed-0123456789abcdef\", sm, scan, &b);\n"
+         "  bool same = memcmp(&a, &b, sizeof(a)) == 0 && fa == st->faults.fail_op;\n"
+         "  return same ? (int)b.state : -1;\n"
+         "}\n"
+         "/* A len-byte zero file n under dfd (len <= 128); 0, or -1 on any failure. */\n"
+         "static int h_put(int dfd, const char *n, size_t len) {\n"
+         "  static const uint8_t hz[128];\n"
+         "  int fd = openat(dfd, n, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);\n"
+         "  int rc = (fd >= 0 && len <= sizeof(hz) && write(fd, hz, len) == (ssize_t)len) ? 0 : -1;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  return rc;\n"
+         "}\n"
+         "/* Edition dir variant k: 0 log-1.adml absent, 1 a 100-byte bad header, 2 / 3 37 / 36 bytes, 4 a\n"
+         "   dir, 5 a 100-byte header plus a later log, 6 only a later log, 7 a 100-byte header whose read the\n"
+         "   caller fails by fault injection, 8 a symlink, and 9 a regular file in place of the edition dir\n"
+         "   (every *at call and listing on it fails with ENOTDIR on any UID, root included). */\n"
+         "static int h_mkvar(int dfd, int k) {\n"
+         "  if (k == 9) return openat(dfd, \"hv9\", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);\n"
+         "  char d[16];\n"
+         "  snprintf(d, sizeof(d), \"hv%d\", k);\n"
+         "  if (mkdirat(dfd, d, 0700) != 0 && errno != EEXIST) return -1;\n"
+         "  int efd = open_dir_at(dfd, d);\n"
+         "  int bad = efd < 0;\n"
+         "  if (!bad && (k == 1 || k == 5 || k == 7)) bad = h_put(efd, \"log-1.adml\", 100u) != 0;\n"
+         "  if (!bad && k == 2) bad = z_put(efd, \"log-1.adml\", 37u) != 0;\n"
+         "  if (!bad && k == 3) bad = z_put(efd, \"log-1.adml\", 36u) != 0;\n"
+         "  if (!bad && k == 4) bad = mkdirat(efd, \"log-1.adml\", 0700) != 0;\n"
+         "  if (!bad && (k == 5 || k == 6)) bad = z_put(efd, \"log-3.adml\", 4u) != 0;\n"
+         "  if (!bad && k == 8) bad = symlinkat(\"log-3.adml\", efd, \"log-1.adml\") != 0;\n"
+         "  if (bad && efd >= 0) close(efd);\n"
+         "  return bad ? -1 : efd;\n"
+         "}\n"
+         "/* W13H part 1: ed_settle_state against the retired evidence + verdict tail over 10 dir variants x 9\n"
+         "   inputs x both log-1.adml scan bits x scan on / off x no fault (variant 7: a log read fault), a\n"
+         "   stat fault, and a readdir fault (code 510 + variant on a mismatch), reaching every verdict\n"
+         "   2..6. */\n"
+         "static int wb_w13h_settle(AdmStore *st, const char *tree) {\n"
+         "  int dfd = z_dir(tree, \"w13hs\");\n"
+         "  if (dfd < 0) return 501;\n"
+         "  int rc = 0;\n"
+         "  uint32_t seen = 0u;\n"
+         "  for (int k = 0; k < 10 && rc == 0; k++) {\n"
+         "    int efd = h_mkvar(dfd, k);\n"
+         "    if (efd < 0) rc = 502;\n"
+         "    for (int i = 0; rc == 0 && i < 108; i++) {\n"
+         "      int f = (i / 4) % 3;\n"
+         "      if (k == 7 && f == 0) f = 3;\n"
+         "      int s = h_settle_one(st, efd, i / 12, (i % 2 != 0) ? 0x7Fu : 0xFFu, (i / 2) % 2 != 0, f);\n"
+         "      if (s < 0) rc = 510 + k;\n"
+         "      else seen |= 1u << s;\n"
+         "    }\n"
+         "    if (efd >= 0) close(efd);\n"
+         "  }\n"
+         "  adm_store_reset_faults(st);\n"
+         "  close(dfd);\n"
+         "  return (rc == 0 && seen != 0x7Cu) ? 504 : rc;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 2: check_disk_write_failed against its retired version.
+  (def- h-wb-wf () -> str
+    (cat "/* The retired (Wave 13C) check_disk_write_failed, verbatim. */\n"
+         "static bool h_legacy_cdwf(AdmStore *store, int ed_fd, const char *enc_name, const char *ed_id,\n"
+         "                          bool *out_diff_boot) {\n"
+         "  if (out_diff_boot != NULL) *out_diff_boot = false;\n"
+         "  struct stat st;\n"
+         "  if (fstatat(ed_fd, \".write-failed\", &st, AT_SYMLINK_NOFOLLOW) < 0) return (errno != ENOENT);\n"
+         "  if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) != 1) return true;\n"
+         "  if (out_diff_boot != NULL) *out_diff_boot = true;\n"
+         "  return false;\n"
+         "}\n"
+         "/* code unless check_disk_write_failed returns q with diff_boot d, as the retired version does. */\n"
+         "static int h_wf_one(AdmStore *st, int efd, bool q, bool d, int code) {\n"
+         "  bool d1 = !d;\n"
+         "  bool d2 = !d;\n"
+         "  bool q1 = h_legacy_cdwf(st, efd, \"wbh\", k_zid, &d1);\n"
+         "  bool q2 = check_disk_write_failed(st, efd, \"wbh\", k_zid, &d2);\n"
+         "  return (q2 == q && d2 == d && q1 == q2 && d1 == d2) ? 0 : code;\n"
+         "}\n"
+         "/* W13H part 2: .write-failed absent, from the same / a different / an unknown boot, a directory,\n"
+         "   and a stat error other than ENOENT (a regular file as the edition fd: ENOTDIR on any UID),\n"
+         "   against the retired check. */\n"
+         "static int wb_w13h_wf(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13hw\");\n"
+         "  if (efd < 0) return 580;\n"
+         "  int rc = h_wf_one(st, efd, false, false, 581);\n"
+         "  z_boot(st, 1, \"bootQ\");\n"
+         "  record_data_quarantine(st, efd, \"wbh\", k_zid);\n"
+         "  if (rc == 0) rc = h_wf_one(st, efd, true, false, 582);\n"
+         "  z_boot(st, 1, \"bootR\");\n"
+         "  if (rc == 0) rc = h_wf_one(st, efd, false, true, 583);\n"
+         "  z_boot(st, 2, \"\");\n"
+         "  if (rc == 0) rc = h_wf_one(st, efd, true, false, 584);\n"
+         "  if (rc == 0 && unlinkat(efd, \".write-failed\", 0) != 0) rc = 585;\n"
+         "  if (rc == 0 && mkdirat(efd, \".write-failed\", 0700) != 0) rc = 585;\n"
+         "  if (rc == 0) rc = h_wf_one(st, efd, true, false, 585);\n"
+         "  int ffd = openat(efd, \".not-a-dir\", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);\n"
+         "  if (rc == 0 && ffd < 0) rc = 587;\n"
+         "  if (rc == 0) rc = h_wf_one(st, ffd, true, false, 586);\n"
+         "  if (ffd >= 0) close(ffd);\n"
+         "  adm_store_reset_faults(st);\n"
+         "  close(efd);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 3: the S9 destroy pass order (every inherited intent check before any fresh intent).
+  (def- h-wb-order () -> str
+    (cat "static uint8_t g_hm0[65536];\n"
+         "/* S4 create of raw name n (8-byte genesis, 12-byte log-1.adml header, 64 KiB manifest.0) into\n"
+         "   eid. */\n"
+         "static AdmStatus h_create(AdmStore *st, const char *n, char *eid) {\n"
+         "  static const uint8_t g[8] = { 'g', 'e', 'n', 'e', 's', 'i', 's', 0 };\n"
+         "  static const uint8_t l[12] = { 'l', 'o', 'g', '1', 'h', 'd', 'r', 0, 1, 2, 3, 4 };\n"
+         "  AdmCreateFiles f = { g, 8u, l, 12u, g_hm0, sizeof(g_hm0) };\n"
+         "  g_hm0[0] = 0x5A;\n"
+         "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
+         "  return adm_store_create_edition(st, n, m, ADM_DUR_CLASS_TERM, 1u, &f, eid, ADM_EDITION_ID_BYTES + 1u);\n"
+         "}\n"
+         "/* p = <root>/<encoded n>/ed-<id>[/leaf]; false when n does not encode. */\n"
+         "static bool h_path(const AdmStore *st, const char *n, const char *id, const char *leaf, char *p,\n"
+         "                   size_t cap) {\n"
+         "  char enc[ADM_MAX_ENC_NAME_BYTES + 1];\n"
+         "  if (adm_encode_name(n, enc, sizeof(enc)) != ADM_OK) return false;\n"
+         "  if (leaf == NULL) snprintf(p, cap, \"%s/%s/ed-%s\", st->root_path, enc, id);\n"
+         "  else snprintf(p, cap, \"%s/%s/ed-%s/%s\", st->root_path, enc, id, leaf);\n"
+         "  return true;\n"
+         "}\n"
+         "/* lstat size of ed-<id>[/leaf] of name n, or -1 when it is absent or n does not encode. */\n"
+         "static int64_t h_size(const AdmStore *st, const char *n, const char *id, const char *leaf) {\n"
+         "  char p[1400];\n"
+         "  struct stat sb;\n"
+         "  return (h_path(st, n, id, leaf, p, sizeof(p)) && lstat(p, &sb) == 0) ? (int64_t)sb.st_size : -1;\n"
+         "}\n"
+         "/* An inherited .destroying edition ed-<id> of name n (mode NORMAL, class TERM), plus an\n"
+         "   .intent-failed-x marker. */\n"
+         "static int h_mk_destroying(const AdmStore *st, const char *n, const char *id, bool marker) {\n"
+         "  char p[1400];\n"
+         "  AdmDestroyRec r;\n"
+         "  memset(&r, 0, sizeof(r));\n"
+         "  r.mode = ADM_DUR_MODE_NORMAL;\n"
+         "  r.cls = ADM_DUR_CLASS_TERM;\n"
+         "  memcpy(r.ed_id, id, ADM_EDITION_ID_BYTES + 1u);\n"
+         "  if (adm_encode_name(n, r.enc_name, sizeof(r.enc_name)) != ADM_OK) return -1;\n"
+         "  if (!h_path(st, n, id, NULL, p, sizeof(p))) return -1;\n"
+         "  int efd = (mk(p) == 0) ? open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
+         "  uint8_t buf[512];\n"
+         "  size_t len = 0u;\n"
+         "  bool enc = efd >= 0 && adm_admd_encode(&r, buf, sizeof(buf), &len) == ADM_OK;\n"
+         "  int fd = enc ? openat(efd, \".destroying\", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600) : -1;\n"
+         "  int rc = (fd >= 0 && write(fd, buf, len) == (ssize_t)len) ? 0 : -1;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  if (rc == 0 && marker) rc = touch_at(efd, \".intent-failed-x\");\n"
+         "  if (efd >= 0) close(efd);\n"
+         "  return rc;\n"
+         "}\n"
+         "/* W13H part 3: S9 destroy checks every inherited intent before it writes any fresh one. A live\n"
+         "   edition and an inherited .destroying edition with an active marker (boot unknown) refuse with no\n"
+         "   fresh .destroying on the live one; without the marker both editions go. */\n"
+         "static int wb_w13h_order(AdmStore *st) {\n"
+         "  static const char *const bid = \"fedcba9876543210\";\n"
+         "  char eid[ADM_EDITION_ID_BYTES + 1];\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  if (h_create(st, \"w13ho\", eid) != ADM_OK) return 520;\n"
+         "  z_boot(st, 2, \"\");\n"
+         "  if (h_mk_destroying(st, \"w13ho\", bid, true) != 0) return 521;\n"
+         "  int rc = (adm_store_destroy_name(st, \"w13ho\") != ADM_ERR_PERSIST_FAILED) ? 522 : 0;\n"
+         "  if (rc == 0 && h_size(st, \"w13ho\", eid, \".destroying\") >= 0) rc = 523; /* no fresh intent yet */\n"
+         "  if (rc == 0 && h_size(st, \"w13ho\", bid, \".destroying\") <= 0) rc = 524;\n"
+         "  char p[1400];\n"
+         "  bool unl = rc == 0 && h_path(st, \"w13ho\", bid, \".intent-failed-x\", p, sizeof(p));\n"
+         "  if (rc == 0 && (!unl || unlink(p) != 0)) rc = 525;\n"
+         "  if (rc == 0 && adm_store_destroy_name(st, \"w13ho\") != ADM_OK) rc = 526;\n"
+         "  if (rc == 0 && h_size(st, \"w13ho\", eid, NULL) >= 0) rc = 527;\n"
+         "  if (rc == 0 && h_size(st, \"w13ho\", bid, NULL) >= 0) rc = 527;\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 4: the shared handle I/O guard at every write entry point.
+  (def- h-wb-guard () -> str
+    (cat "/* W13H part 4: the shared handle I/O guard keeps each entry point's sub-policy: delete needs a\n"
+         "   prepared handle, slot 2 / an overflowing offset / an empty frame / a short segment are refused,\n"
+         "   and a poisoned or read-only handle refuses every write before any file is touched. */\n"
+         "static int h_guard_calls(AdmStoreHandle *h, AdmStatus want, int code) {\n"
+         "  if (adm_store_handle_write_file(h, \"log-4.adml\", 0u, g_hm0, 1u, true) != want) return code;\n"
+         "  bool all = want == ADM_ERR_POISONED;\n"
+         "  if (all && adm_store_handle_append_log(h, 5u, 1u, g_hm0, 4u) != want) return code + 1;\n"
+         "  if (all && adm_store_handle_write_manifest_slot(h, 1, g_hm0, 65536u) != want) return code + 2;\n"
+         "  if (all && adm_store_handle_delete_file(h, \"log-3.adml\") != want) return code + 3;\n"
+         "  if (faccessat(h->ed_fd, \"log-4.adml\", F_OK, 0) == 0) return code;\n"
+         "  if (faccessat(h->ed_fd, \"log-5.adml\", F_OK, 0) == 0) return code;\n"
+         "  return 0;\n"
+         "}\n"
+         "static int wb_w13h_guard(AdmStore *st, const char *tree) {\n"
+         "  int efd = z_dir(tree, \"w13hg\");\n"
+         "  if (efd < 0 || z_put(efd, \"log-3.adml\", 4u) != 0) return 530;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
+         "  void *base = NULL;\n"
+         "  size_t ml = 0u;\n"
+         "  int rc = (adm_store_handle_delete_file(&h, \"log-3.adml\") != ADM_ERR_DURABILITY_DEGRADED) ? 531 : 0;\n"
+         "  h.mutation_prepared = true;\n"
+         "  if (rc == 0 && adm_store_handle_delete_file(&h, \"log-3.adml\") != ADM_OK) rc = 532;\n"
+         "  if (rc == 0 && faccessat(efd, \"log-3.adml\", F_OK, 0) == 0) rc = 532;\n"
+         "  if (rc == 0 && adm_store_handle_write_manifest_slot(&h, 2, g_hm0, 65536u) != ADM_ERR_BAD_ARG) rc = 533;\n"
+         "  AdmStatus s = adm_store_handle_write_file(&h, \"log-4.adml\", UINT64_MAX, g_hm0, 1u, true);\n"
+         "  if (rc == 0 && s != ADM_ERR_BAD_ARG) rc = 534;\n"
+         "  if (rc == 0 && adm_store_handle_append_log(&h, 5u, 1u, g_hm0, 0u) != ADM_ERR_BAD_ARG) rc = 535;\n"
+         "  s = adm_store_handle_mmap_segment(&h, \"seg-1-0.adms\", 50u, 0, &base, &ml);\n"
+         "  if (rc == 0 && s != ADM_ERR_CORRUPT) rc = 536;\n"
+         "  if (rc == 0 && (z_put(efd, \"log-3.adml\", 4u) != 0)) rc = 530;\n"
+         "  h.poisoned = true;\n"
+         "  if (rc == 0) rc = h_guard_calls(&h, ADM_ERR_POISONED, 540);\n"
+         "  h.poisoned = false;\n"
+         "  h.writable = false;\n"
+         "  if (rc == 0) rc = h_guard_calls(&h, ADM_ERR_DURABILITY_DEGRADED, 545);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(efd);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; W13H whitebox parts 5 and 6: the prepare_mutation garbage sweep and a store-less name-dir scope close.
+  (def- h-wb-sweep () -> str
+    (cat "/* W13H part 5: prepare_mutation's garbage sweep removes another garbage edition but keeps its own\n"
+         "   (also empty) and a CORRUPT one (a later log as evidence of use), and a failed name-dir listing\n"
+         "   sweeps nothing. */\n"
+         "static int wb_w13h_sweep(AdmStore *st, const char *tree) {\n"
+         "  static const char *const eds[3] = { \"ed-0123456789abcdef\", \"ed-aaaaaaaaaaaaaaaa\",\n"
+         "                                      \"ed-bbbbbbbbbbbbbbbb\" };\n"
+         "  int nfd = z_dir(tree, \"w13hn\");\n"
+         "  int bad = nfd < 0;\n"
+         "  for (int i = 0; i < 3 && !bad; i++) bad = mkdirat(nfd, eds[i], 0700) != 0;\n"
+         "  int bfd = bad ? -1 : open_dir_at(nfd, eds[2]);\n"
+         "  if (bfd < 0 || z_put(bfd, \"log-3.adml\", 4u) != 0) bad = 1;\n"
+         "  if (bfd >= 0) close(bfd);\n"
+         "  if (bad) {\n"
+         "    if (nfd >= 0) close(nfd);\n"
+         "    return 550;\n"
+         "  }\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init(&h, st);\n"
+         "  h.name_fd = dup(nfd);\n"
+         "  h.writable = true;\n"
+         "  h.stable_valid = true;\n"
+         "  h.selected_manifest_gen = 2u;\n"
+         "  h.had_garbage_eds = true;\n"
+         "  h.cached_eng_valid = true;\n"
+         "  memcpy(h.ed_id, \"0123456789abcdef\", ADM_EDITION_ID_BYTES + 1u);\n"
+         "  snprintf(h.enc_name, sizeof(h.enc_name), \"%s\", \"w13hn\");\n"
+         "  adm_store_reset_faults(st);\n"
+         "  int rc = (adm_store_handle_prepare_mutation(&h) != ADM_OK || !h.mutation_prepared) ? 551 : 0;\n"
+         "  if (rc == 0 && faccessat(nfd, eds[1], F_OK, AT_SYMLINK_NOFOLLOW) == 0) rc = 552; /* other garbage */\n"
+         "  if (rc == 0 && faccessat(nfd, eds[0], F_OK, AT_SYMLINK_NOFOLLOW) != 0) rc = 553; /* its own edition */\n"
+         "  if (rc == 0 && faccessat(nfd, eds[2], F_OK, AT_SYMLINK_NOFOLLOW) != 0) rc = 554; /* CORRUPT, kept */\n"
+         "  if (rc == 0 && mkdirat(nfd, eds[1], 0700) != 0) rc = 555;\n"
+         "  h.mutation_prepared = false;\n"
+         "  st->faults.fail_op = ADM_FAULT_READDIR;\n"
+         "  st->faults.fail_match_name = \"name-dir\";\n"
+         "  if (rc == 0 && adm_store_handle_prepare_mutation(&h) != ADM_OK) rc = 556;\n"
+         "  if (rc == 0 && faccessat(nfd, eds[1], F_OK, AT_SYMLINK_NOFOLLOW) != 0) rc = 557; /* no listing: kept */\n"
+         "  adm_store_reset_faults(st);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  close(nfd);\n"
+         "  return rc;\n"
+         "}\n"
+         "/* W13H part 6: a scope without a store still closes its fds and drops the lock flag (forked: a\n"
+         "   NULL-store unlock faults the child, not the driver). */\n"
+         "static int wb_w13h_scope(void) {\n"
+         "  fflush(stdout);\n"
+         "  pid_t pid = fork();\n"
+         "  if (pid == 0) {\n"
+         "    char enc[8] = \"w13h\";\n"
+         "    AdmNameDirScope nd = { NULL, enc, open(\"/dev/null\", O_RDONLY | O_CLOEXEC), -1, true };\n"
+         "    bool opened = nd.root_fd >= 0;\n"
+         "    name_dir_scope_close(&nd);\n"
+         "    _exit((opened && nd.root_fd == -1 && nd.name_fd == -1 && !nd.lock_held) ? 0 : 1);\n"
+         "  }\n"
+         "  int ws = 0;\n"
+         "  if (pid < 0 || waitpid(pid, &ws, 0) != pid) return 560;\n"
+         "  if (WIFSIGNALED(ws)) return 561;\n"
+         "  return (WIFEXITED(ws) && WEXITSTATUS(ws) == 0) ? 0 : 562;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 7: the S4 create initial file table.
+  (def- h-wb-files () -> str
+    (cat "/* W13H part 7: S4 create writes genesis.adms, log-1.adml, manifest.0, and a zeroed 64 KiB\n"
+         "   manifest.1 from the right buffers (sizes 8, 12, 65536, 65536; first bytes 'g', 'l', 0x5A, 0). */\n"
+         "static int wb_w13h_files(AdmStore *st) {\n"
+         "  static const char *const fn[4] = { \"genesis.adms\", \"log-1.adml\", \"manifest.0\", \"manifest.1\" };\n"
+         "  static const int64_t fz[4] = { 8, 12, 65536, 65536 };\n"
+         "  static const uint8_t fb[4] = { 'g', 'l', 0x5A, 0 };\n"
+         "  char eid[ADM_EDITION_ID_BYTES + 1];\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  int rc = (h_create(st, \"w13hf\", eid) != ADM_OK) ? 570 : 0;\n"
+         "  for (int i = 0; i < 4 && rc == 0; i++) {\n"
+         "    if (h_size(st, \"w13hf\", eid, fn[i]) != fz[i]) rc = 571 + i;\n"
+         "  }\n"
+         "  char p[1400];\n"
+         "  uint8_t b[2] = { 0, 0 };\n"
+         "  for (int i = 0; i < 4 && rc == 0; i++) {\n"
+         "    int fd = h_path(st, \"w13hf\", eid, fn[i], p, sizeof(p)) ? open(p, O_RDONLY | O_CLOEXEC) : -1;\n"
+         "    bool ok = fd >= 0 && read(fd, b, 1u) == 1 && b[0] == fb[i];\n"
+         "    if (fd >= 0) close(fd);\n"
+         "    if (!ok) rc = 575 + i;\n"
+         "  }\n"
+         "  if (rc == 0 && adm_store_destroy_name(st, \"w13hf\") != ADM_OK) rc = 579;\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; W13H whitebox part 8: the open path records a different-boot .write-failed for prepare_mutation.
+  (def- h-wb-open () -> str
+    (cat "/* W13H part 8: a writable open over a different-boot .write-failed reports it in had_diff_boot_wf,\n"
+         "   and prepare_mutation (cached listing, no fault armed, so only that flag asks) deletes it. */\n"
+         "static int wb_w13h_open(AdmStore *st) {\n"
+         "  static const uint8_t lg[12] = { 0 };\n"
+         "  static uint8_t sl[65536]; /* a valid ADMN manifest.0: generation 1, NORMAL / TERM, budget 1 */\n"
+         "  memcpy(sl, \"ADMN\", 4u);\n"
+         "  sl[4] = sl[8] = sl[20] = 1u;\n"
+         "  sl[16] = ADM_DUR_MODE_NORMAL;\n"
+         "  sl[17] = ADM_DUR_CLASS_TERM;\n"
+         "  uint32_t crc = adm_crc32c(sl, sizeof(sl) - 4u);\n"
+         "  for (int i = 0; i < 4; i++) sl[sizeof(sl) - 4u + (size_t)i] = (uint8_t)(crc >> (8 * i));\n"
+         "  AdmCreateFiles f = { lg, 8u, lg, 12u, sl, sizeof(sl) };\n"
+         "  char eid[ADM_EDITION_ID_BYTES + 1];\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  uint8_t m = ADM_DUR_MODE_NORMAL;\n"
+         "  if (adm_store_create_edition(st, \"w13hd\", m, ADM_DUR_CLASS_TERM, 1u, &f, eid, sizeof(eid)) != ADM_OK)\n"
+         "    return 590;\n"
+         "  AdmWriteFailedRec rec = { .boot_known = true };\n"
+         "  strcpy(rec.boot_id, \"bootQ\");\n"
+         "  memcpy(rec.ed_id, eid, sizeof(eid));\n"
+         "  char p[1400];\n"
+         "  uint8_t buf[512];\n"
+         "  size_t len = 0u;\n"
+         "  bool enc = adm_encode_name(\"w13hd\", rec.enc_name, sizeof(rec.enc_name)) == ADM_OK &&\n"
+         "             adm_admf_encode(&rec, buf, sizeof(buf), &len) == ADM_OK &&\n"
+         "             h_path(st, \"w13hd\", eid, \".write-failed\", p, sizeof(p));\n"
+         "  int fd = enc ? open(p, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600) : -1;\n"
+         "  bool wrote = fd >= 0 && write(fd, buf, len) == (ssize_t)len;\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  if (!wrote) return 591;\n"
+         "  z_boot(st, 1, \"bootR\");\n"
+         "  AdmStoreOpenOpts o = { .require_writable = true };\n"
+         "  AdmStoreHandle h;\n"
+         "  if (adm_store_open_edition(st, \"w13hd\", &o, &h) != ADM_OK) return 592;\n"
+         "  int rc = h.had_diff_boot_wf ? 0 : 593;\n"
+         "  if (rc == 0 && (!h.writable || !h.cached_eng_valid)) rc = 594;\n"
+         "  if (rc == 0 && h_size(st, \"w13hd\", eid, \".write-failed\") != (int64_t)len) rc = 595;\n"
+         "  if (rc == 0 && adm_store_handle_prepare_mutation(&h) != ADM_OK) rc = 596;\n"
+         "  if (rc == 0 && h_size(st, \"w13hd\", eid, \".write-failed\") >= 0) rc = 597;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  if (rc == 0 && adm_store_destroy_name(st, \"w13hd\") != ADM_OK) rc = 598;\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; All W13H whitebox C (after the whitebox prelude, z-wb, and q-wb) and its wb_w13h runner.
+  (def h-wb () -> str
+    (cat (h-wb-legacy) (h-wb-settle) (h-wb-wf) (h-wb-order) (h-wb-guard) (h-wb-sweep) (h-wb-files)
+         (h-wb-open)
+         "/* Every W13H whitebox part, in order. */\n"
+         "static int wb_w13h(AdmStore *st, const char *tree) {\n"
+         "  int rc = wb_w13h_settle(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13h_wf(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13h_order(st);\n"
+         "  if (rc == 0) rc = wb_w13h_guard(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13h_sweep(st, tree);\n"
+         "  if (rc == 0) rc = wb_w13h_scope();\n"
+         "  if (rc == 0) rc = wb_w13h_files(st);\n"
+         "  if (rc == 0) rc = wb_w13h_open(st);\n"
+         "  return rc;\n"
+         "}\n"))
+
+  ;; Wave 13H leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def h-leaf-mutants () -> (list (vec any))
+    (list (vec "manifest.0 generation 1 counts as use" "(u>= (load-u64 cls 864) 2)" "(u>= (load-u64 cls 864) 1)"
+               "w13h ed_verdict case 455 got 5 want 6")
+          (vec "manifest.1 validity ignored" "(or (!= (at cls 888) 0)" "(or (!= (at cls 888) 9)"
+               "w13h ed_verdict case 0 got 5 want 6")
+          (vec "a 36-byte log counts as use" "(> lsz 36)" "(>= lsz 36)" "w13h ed_verdict case 790 got 5 want 6")
+          (vec "a bare 100-byte header counts as use" "(!= lsz 100)" "(!= lsz 99)"
+               "w13h ed_verdict case 862 got 6 want 5")
+          (vec "size evidence without a scan" "(!= scan 0)" "(= scan 0)" "w13h ed_verdict case 538 got 5 want 6")
+          (vec "size evidence from a non-regular log" "(and (= lk 2) (> lsz 36)" "(and (> lk 0) (> lsz 36)"
+               "w13h ed_verdict bytes case 820 got 0 want 1")
+          (vec "a non-regular log reads readable" "(= lk 1) (= lk 3)" "(= lk 9) (= lk 3)"
+               "w13h ed_verdict case 460 got 6 want 2")
+          (vec "a log stat error reads readable" "(= lk 1) (= lk 3)" "(= lk 1) (= lk 9)"
+               "w13h ed_verdict case 472 got 6 want 2")
+          (vec "the caller's unreadable flag ignored" "(!= unr 0)" "(< unr 0)" "w13h ed_verdict case 1 got 6 want 2")
+          (vec "destroying_unreadable ignored" "(at cls 22)" "(at cls 21)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "created_unreadable ignored" "(at cls 284)" "(at cls 285)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "stable_unreadable ignored" "(at cls 569)" "(at cls 570)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "slot0_unreadable ignored" "(at cls 858)" "(at cls 859)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "slot1_unreadable ignored" "(at cls 889)" "(at cls 890)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "record mode and class unchecked" "(= (load-u16 cls 288) (load-u16 cls 576))"
+               "(= (load-u16 cls 288) (load-u16 cls 288))" "w13h ed_verdict case 52 got 3 want 5")
+          (vec "record heap budget unchecked" "(= (load-u64 cls 296) (load-u64 cls 584))"
+               "(= (load-u64 cls 296) (load-u64 cls 296))" "w13h ed_verdict case 60 got 3 want 5")
+          (vec "UNSTABLE despite evidence of use" "((and (!= hc 0) (= ev 0)) (return 4))" "((!= hc 0) (return 4))"
+               "w13h ed_verdict case 18 got 4 want 5")
+          (vec "evidence alone reads as garbage" "((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))"
+               "((or (!= hc 0) (!= hs 0)) (return 5))" "w13h ed_verdict case 2 got 6 want 5")
+          (vec "garbage reads as corrupt" "(t (return 6))" "(t (return 5))" "w13h ed_verdict case 0 got 5 want 6")
+          (vec "evidence lands on slot0_valid" "(put! cls 856 1)" "(put! cls 857 1)"
+               "w13h ed_verdict case 456 got 6 want 5")
+          (vec "a 943-byte row accepted" "(< (len cls) 944)" "(< (len cls) 943)"
+               "w13h ed_verdict short case 0 got 5 want 2")
+          (vec "lk 4 accepted" "(> lk 3)) (return 2))" "(> lk 4)) (return 2))"
+               "w13h ed_verdict case 478 got 6 want 2")))
+
+  ;; Wave 13H C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
+  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h check <n>" code the slim whitebox driver must print for it).
+  (def h-c-mutants () -> (list (vec any))
+    (list (vec "open drops the different-boot .write-failed flag" "&out->had_diff_boot_wf" "&(bool){false}" "593")
+          (vec "a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)"
+               "(S_ISREG(lst.st_mode) ? 2 : 0)" "514")
+          (vec "a log-1.adml stat error reads absent" "(lr == -1 && errno != ENOENT) ? 3 : 0"
+               "(lr == -1 && errno != ENOENT) ? 0 : 0" "519")
+          (vec "the 100-byte log header is never read" "if (lk == 2 && lsz == ADM_ADME_LOG_HEADER_BYTES)"
+               "if (lk == 2 && lsz == 99)" "511")
+          (vec "an unreadable log header reads readable" "        if (rs == READ_UNREADABLE) unr = true;"
+               "        if (rs == READ_UNREADABLE) unr = false;" "517")
+          (vec "the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, ev_use_visit"
+               "(!scan && walk_dir_entries(ed_fd, true, ev_use_visit" "515")
+          (vec "the verdict never sees the scan" "lk, lsz, scan, unr);" "lk, lsz, 0, unr);" "512")
+          (vec "the verdict never sees unreadable" "lk, lsz, scan, unr);" "lk, lsz, scan, false);" "510")
+          (vec "the log size reads as 0" "int64_t lsz = (lr == 0) ? (int64_t)lst.st_size : 0;" "int64_t lsz = 0;" "511")
+          (vec "the log-1.adml scan bit ignored" "(!unr && (sm & 128u) != 0u)" "(!unr && (sm & 64u) != 0u)" "511")
+          (vec "a stat fault still stats log-1.adml" "int lr = (!unr && (sm" "int lr = (true && (sm" "511")
+          (vec "a same-boot .write-failed reads stale"
+               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 1) *out_diff"
+               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 0) *out_diff" "582")
+          (vec "a stale .write-failed still quarantines" "    return !*out_diff_boot;" "    return true;" "583")
+          (vec "a .write-failed stat error reads clean"
+               "AT_SYMLINK_NOFOLLOW) < 0) return (errno != ENOENT);\n    if (S_ISREG"
+               "AT_SYMLINK_NOFOLLOW) < 0) return false;\n    if (S_ISREG" "586")
+          (vec "a non-regular .write-failed reads stale" "if (S_ISREG(st.st_mode) && read_disk_wf_boot_cmp"
+               "if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp" "585")
+          (vec "fresh intents run before the intent checks" "for (size_t pass = 0; pass < 3u; pass++) {"
+               "for (size_t q = 0, pass = 1u; q < 3u; pass = (++q == 1u) ? 0u : 2u) {" "523")
+          (vec "the inherited intent check never runs"
+               "check_active_intent_quarantine(store, ed_fd, enc_name, classes[i].ed_id)))"
+               "false))" "522")
+          (vec "a failed intent check does not refuse"
+               "                st = ADM_ERR_PERSIST_FAILED;\n            close_fd_p(&ed_fd);"
+               "                (void)0;\n            close_fd_p(&ed_fd);" "522")
+          (vec "no edition is ever finished" "if (pass == 2u)" "if (pass == 3u)" "527")
+          (vec "a failed pass keeps going" "for (size_t i = 0; i < ed_cnt && st == ADM_OK; i++) {\n            bool chk"
+               "for (size_t i = 0; i < ed_cnt; i++) {\n            bool chk" "522")
+          (vec "delete ignores the prepared flag" "h->mutation_prepared, a0, a1, a2 };" "1, a0, a1, a2 };" "531")
+          (vec "a poisoned handle passes the guard" "{ sub, h->poisoned, h->writable," "{ sub, 0, h->writable," "540")
+          (vec "write_file skips its guard" "    if (st == ADM_OK) st = cache_get_fd(h, fname, true, create_if_missing"
+               "    st = cache_get_fd(h, fname, true, create_if_missing" "534")
+          (vec "append_log skips its guard" "    if (st == ADM_OK) st = activate_log_fd(h, log_seq, true"
+               "    st = activate_log_fd(h, log_seq, true" "535")
+          (vec "a manifest slot is guarded as a file write" "io_guard(h, 2, (int64_t)slot_idx"
+               "io_guard(h, 1, (int64_t)slot_idx" "533")
+          (vec "a segment map is guarded as a file write" "io_guard(h, 4, (int64_t)expected_len"
+               "io_guard(h, 1, (int64_t)expected_len" "536")
+          (vec "the sweep runs only when the listing fails" "64u, &ed_cnt) != ADM_OK) ed_cnt = 0;"
+               "64u, &ed_cnt) == ADM_OK) ed_cnt = 0;" "552")
+          (vec "the sweep removes its own edition"
+               "            if (strcmp(ed_dirs[i] + 3, h->ed_id) != 0 &&\n                adm_store_classify"
+               "            if (\n                adm_store_classify" "553")
+          (vec "the sweep removes a CORRUPT edition" "c.state == ADM_ED_GARBAGE) (void)remove_garbage_edition(h->store"
+               "c.state != ADM_ED_STABLE) (void)remove_garbage_edition(h->store" "554")
+          (vec "a store-less scope unlocks through the store" "if (s->lock_held && s->store != NULL)"
+               "if (s->lock_held)" "561")
+          (vec "genesis and log-1 buffers swapped" "{ files->genesis, files->log1_hdr, files->manifest0, inv_slot1 }"
+               "{ files->log1_hdr, files->genesis, files->manifest0, inv_slot1 }" "575")
+          (vec "manifest.1 written empty" "files->manifest0_len, ADM_ADMN_SLOT_BYTES };"
+               "files->manifest0_len, 0u };" "574")
+          (vec "manifest names swapped" "\"manifest.0\", \"manifest.1\" };\n    const uint8_t *d[4]"
+               "\"manifest.1\", \"manifest.0\" };\n    const uint8_t *d[4]" "577"))))
