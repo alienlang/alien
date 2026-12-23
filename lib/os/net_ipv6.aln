@@ -317,29 +317,34 @@
   (def os-net-ipv6-pmtu-mss ((on-link bool) (ifc-mtu i64)) -> i64
     (v6a/os-net-v6-pmtu-mss (if on-link 1 0) ifc-mtu))
 
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..n).
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..n) in 4-byte strides.
   (def- csum-sum-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((fx>= i n) acc)
-      ((fx= (fx+ i 1) n) (fx+ acc (fxshl (byte s i) 8)))
-      (t (csum-sum-loop s (fx+ i 2) n (fx+ acc (u16-be s i))))))
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32be-at s i)))
+         (csum-sum-loop s (fx+ i 4) n (fx+ acc (fx+ (fxshr w 16) (fxand w 65535))))))
+      ((fx<= (fx+ i 2) n)
+       (csum-sum-loop s (fx+ i 2) n (fx+ acc (bytes-u16be-at s i))))
+      ((fx< i n) (fx+ acc (fxshl (byte s i) 8)))
+      (t acc)))
 
-  ;; Fold arbitrary-width one's-complement accumulator to 16 bits and complement.
+  ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
   (def- csum-fold ((acc i64)) -> i64
-    (if (fx> acc 65535)
-      (csum-fold (fx+ (fxand acc 65535) (fxshr acc 16)))
-      (fxand (fxxor acc 65535) 65535)))
+    (let* ((s1 (fx+ (fxand acc 65535) (fxshr acc 16)))
+           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+           (s3 (fx+ (fxand s2 65535) (fxshr s2 16))))
+      (fxand (fxxor s3 65535) 65535)))
+
+  ;; Compute RFC 8200 IPv6 pseudo-header sum (before folding) for upper-layer length plen.
+  (def- ipv6-pseudo-sum ((src-ip str) (dst-ip str) (next-hdr i64) (plen i64)) -> i64
+    (let* ((s0 (csum-sum-loop src-ip 0 (len src-ip) 0))
+           (s1 (csum-sum-loop dst-ip 0 (len dst-ip) s0)))
+      (fx+ s1 (fx+ (fxand (fxshr plen 16) 65535) (fx+ (fxand plen 65535) (fxand next-hdr 255))))))
 
   ;; Compute RFC 8200 IPv6 pseudo-header + upper-layer payload one's-complement checksum.
   (def os-net-ipv6-pseudo-checksum ((src-ip str) (dst-ip str) (next-hdr i64) (payload str)) -> i64
-    (let* ((plen (len payload))
-           (s0 (csum-sum-loop src-ip 0 (len src-ip) 0))
-           (s1 (csum-sum-loop dst-ip 0 (len dst-ip) s0))
-           (s2 (fx+ s1 (fxand (fxshr plen 16) 65535)))
-           (s3 (fx+ s2 (fxand plen 65535)))
-           (s4 (fx+ s3 (fxand next-hdr 255)))
-           (s5 (csum-sum-loop payload 0 plen s4)))
-      (csum-fold s5)))
+    (let ((plen (len payload)))
+      (csum-fold (csum-sum-loop payload 0 plen (ipv6-pseudo-sum src-ip dst-ip next-hdr plen)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Fixed 40-Byte IPv6 Header Codec (Zero Extension Headers)
@@ -422,14 +427,9 @@
          (res/Err "ERR_ARG"))
         ((fx> ulen 65535) (res/Err "ERR_SIZE"))
         (t
-         (let* (((sb0 !strbuf) (strbuf-new ulen))
-                ((a1 !strbuf) (push-u16-be sb0 src-port))
-                ((a2 !strbuf) (push-u16-be a1 dst-port))
-                ((a3 !strbuf) (push-u16-be a2 ulen))
-                ((a4 !strbuf) (push-u16-be a3 0))
-                ((a5 !strbuf) (strbuf-push-str! a4 data))
-                (raw0 (strbuf-to-str a5))
-                (cs0 (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) raw0))
+         (let* ((ps (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-UDP) ulen))
+                (hsum (fx+ (fx+ (fxand src-port 65535) (fxand dst-port 65535)) (fxand ulen 65535)))
+                (cs0 (csum-fold (csum-sum-loop data 0 (len data) (fx+ ps hsum))))
                 (cs (if (fx= cs0 0) 65535 cs0))
                 ((sb1 !strbuf) (strbuf-new ulen))
                 ((b1 !strbuf) (push-u16-be sb1 src-port))
@@ -476,23 +476,23 @@
            (res/Err "ERR_NET_PROTO"))
           (t (res/Ok (make-icmpv6packet tp code csum (sub payload 4 (len payload)))))))))
 
-  ;; Build an ICMPv6 packet with computed IPv6 pseudo-header checksum.
+  ;; Build an ICMPv6 packet with computed IPv6 pseudo-header checksum (single alloc/copy; O(1) >256 MiB check first).
   (def os-net-icmpv6-build ((src-ip str) (dst-ip str) (icmp-type i64) (code i64)
                             (body str)) -> str
-    (let* ((total (fx+ 4 (len body)))
-           ((sb0 !strbuf) (strbuf-new total))
-           ((a1 !strbuf) (strbuf-push-byte! sb0 (fxand icmp-type 255)))
-           ((a2 !strbuf) (strbuf-push-byte! a1 (fxand code 255)))
-           ((a3 !strbuf) (push-u16-be a2 0))
-           ((a4 !strbuf) (strbuf-push-str! a3 body))
-           (raw0 (strbuf-to-str a4))
-           (cs (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-ICMPV6) raw0))
-           ((sb1 !strbuf) (strbuf-new total))
-           ((b1 !strbuf) (strbuf-push-byte! sb1 (fxand icmp-type 255)))
-           ((b2 !strbuf) (strbuf-push-byte! b1 (fxand code 255)))
-           ((b3 !strbuf) (push-u16-be b2 cs))
-           ((b4 !strbuf) (strbuf-push-str! b3 body)))
-      (strbuf-to-str b4)))
+    (let* ((blen (len body))
+           (total (fx+ 4 blen)))
+      (if (fx> total 268435456)
+        (error "Index out of bounds\n")
+        (let* ((t8 (fxand icmp-type 255))
+               (c8 (fxand code 255))
+               (ps (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-ICMPV6) total))
+               (cs (csum-fold (csum-sum-loop body 0 blen (fx+ ps (fxor (fxshl t8 8) c8)))))
+               ((sb1 !strbuf) (strbuf-new total))
+               ((b1 !strbuf) (strbuf-push-byte! sb1 t8))
+               ((b2 !strbuf) (strbuf-push-byte! b1 c8))
+               ((b3 !strbuf) (push-u16-be b2 cs))
+               ((b4 !strbuf) (strbuf-push-str! b3 body)))
+          (strbuf-to-str b4)))))
 
   ;; Build an 8-byte NDP link-layer address option (type 1 = SLLA or 2 = TLLA, len = 1, 6-byte MAC).
   (def- ndp-build-lla-opt ((opt-type i64) (mac str)) -> str

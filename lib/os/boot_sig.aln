@@ -99,7 +99,7 @@
   (def bpk-sig-count ((keys (list SigKey)) (stmt str) (block str)) -> (res/Result i64 str)
     (cond
       ((not (fx= (len stmt) 40)) (bc/bpk-corrupt "statement length"))
-      ((not (equal (sub stmt 0 7) (cat "AOSTS1" (bc/bpk-u8 0)))) (bc/bpk-corrupt "statement prefix"))
+      ((not (and (fx= (bytes-u32-at stmt 0) 1414745921) (fx= (bytes-u16-at stmt 4) 12627) (fx= (byte stmt 6) 0))) (bc/bpk-corrupt "statement prefix"))
       ((fx< (bpk-sig-kind-role (byte stmt 7)) 1) (bc/bpk-corrupt "no role verifies this statement kind"))
       (t (match (bc/bpk-sigblock-decode block)
            ((res/Ok es) (count-entries keys (bpk-sig-kind-role (byte stmt 7)) stmt es 0))

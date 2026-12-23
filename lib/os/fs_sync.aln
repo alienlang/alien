@@ -1247,8 +1247,10 @@
               (at v 0) (at v 1) (put v-memos pkey (at v 2)) ac1 (at v 3)))))))
 
   ;; Sum object sizes across all entries in a map.
-  (def- sum-entry-bytes ((ks (list i64)) (ents (map i64 ObjectMeta)) (acc i64)) -> i64
-    (if (null ks) acc (sum-entry-bytes (cdr ks) ents (fx+ acc (objectmeta-size (get ents (car ks)))))))
+  ;; Sum logical byte sizes across all entries in ents (O(n) unordered fold, zero map-keys sort).
+  (def- sum-entry-bytes-map ((ents (map i64 ObjectMeta))) -> i64
+    (if (fx= (len ents) 0) 0
+      (map-fold (lambda ((acc i64) (_k i64) (m ObjectMeta)) -> i64 (fx+ acc (objectmeta-size m))) 0 ents)))
 
   ;; Build the atomic publish vector against a live (possibly post-compaction) FsStore without stale maps.
   (def- build-sync-publish-vec ((st-cur FsStore) (sid i64) (sdelta SyncDelta) (pk str)
@@ -1305,12 +1307,16 @@
            (sdelta (make-syncdelta (syncmanifest-peer-id mf) (syncmanifest-source-space-id mf)
                      (syncmanifest-source-space-gen mf) (dedup-sorted-i64 (os-fs-sort-i64 (at vd 4)) 0 nil nil)
                      (sort-dedup-pairs (at ve 5)) (sort-dedup-pairs (at vd 5))))
-           (rlbl (os-fs-rebuild-labels (os-fs-sort-i64 (map-keys ents1)) ents1 (map))))
+           (rlbl (map-fold (lambda ((acc (res/Result (map str i64) str)) (oid i64) (om ObjectMeta)) -> (res/Result (map str i64) str)
+                             (if (or (res/err-p acc) (equal (objectmeta-label om) "")) acc
+                               (let ((lbls (res/ok-val acc)) (k (os-fs-label-key (objectmeta-owner-dom om) (objectmeta-label om))))
+                                 (if (has lbls k) (res/Err "ERR_CORRUPT: invalid") (res/Ok (put lbls k oid))))))
+                           (res/Ok (map)) ents1)))
       (if (res/err-p rlbl)
         (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_EXIST: duplicate scoped label in sync import")
-        (let* ((lbls1 (res/ok-val rlbl)) (used1 (sum-entry-bytes (map-keys ents1) ents1 0))
+        (let* ((lbls1 (res/ok-val rlbl)) (used1 (sum-entry-bytes-map ents1))
                (hot-res (os-fs-hot-reserved-for-space (fsstore-hot-segments st-held) sid (spacestate-chunk-size sp)))
-               (sbytes1 (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1)) (n-objs (len (map-keys ents1))))
+               (sbytes1 (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1)) (n-objs (len ents1)))
           (cond
             ((fx>= (spacestate-space-gen sp) 4503599627370495) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_LIMIT: space_gen 52-bit ceiling exhausted"))
             ((fx> (fx+ used1 hot-res) (spacestate-max-bytes sp)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_QUOTA: sync import exceeds Space max_bytes"))
@@ -1383,7 +1389,7 @@
                        (if (res/err-p rd) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rd))
                          (let* ((vd (res/ok-val rd)) (ents0 (at vd 2))
                                 (hot-res (os-fs-hot-reserved-for-space (fsstore-hot-segments st1) sid (spacestate-chunk-size sp)))
-                                (init-used (fx+ (sum-entry-bytes (map-keys ents0) ents0 0) hot-res))
+                                (init-used (fx+ (sum-entry-bytes-map ents0) hot-res))
                                 (re (admit-import-entries (syncmanifest-entries mf) st1 scap sp cap dom ctx
                                       now-ms (at vd 0) (at vd 1) ents0 (spacestate-policy-floors sp)
                                       (spacestate-next-obj-id sp) (at vd 3) nil nil init-used)))
