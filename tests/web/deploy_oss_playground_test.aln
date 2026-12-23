@@ -150,13 +150,16 @@
          (w1 (s/trim (at (deploy root work (list "--print-sha")) 1)))
          (w2 (sha-after! root work "lib/other.aln" "(def other () 3)\n"))
          (w3 (sha-after! root work "docs/assets/alien-os-icon.svg" "<svg id=\"x\"/>\n"))
-         (w4 (sha-after! root work "lib/touch/core.aln" "(def touch () 3)\n")) (c3 (git! work (list "rev-parse" "HEAD"))))
+         (w4 (sha-after! root work "lib/touch/core.aln" "(def touch () 3)\n"))
+         (w5 (sha-after! root work "tools/common/xa_make_scan.aln" "(def xa-make-scan () 1)\n"))
+         (c3 (git! work (list "rev-parse" "HEAD"))))
     (vec (->> f1
               (chk (and (hex64-p w0) (equal w0 w1)) "unrelated file change keeps the input fingerprint")
               (chk (and (hex64-p w2) (not (equal w1 w2))) "imported lib/ change flips the input fingerprint")
               (chk (and (hex64-p w3) (not (equal w2 w3))) "brand SVG change flips the input fingerprint")
-              (chk (and (hex64-p w4) (not (equal w3 w4))) "lib/touch change flips the input fingerprint"))
-         w4 c2 c3)))
+              (chk (and (hex64-p w4) (not (equal w3 w4))) "lib/touch change flips the input fingerprint")
+              (chk (and (hex64-p w5) (not (equal w4 w5))) "tools/common change flips the input fingerprint"))
+         w5 c2 c3)))
 ;; Collects every double-quoted literal in s0[i..) into acc (no escapes in the scanned block).
 (def- quoted-strs ((s0 str) (i i64) (acc (list str))) -> (list str)
   (let ((p (string-find s0 "\"" i)))
@@ -180,7 +183,8 @@
          (lits (if (fx< b 0) nil (quoted-strs (sub cpp a b) 0 nil)))
          (yps (yml-paths (s/split-lines (read-file (sh/path-join root "tools/ci/deploy-playground.yml"))) nil)))
     (->> fails
-         (chk (fx= (len ins) 25) (cat "--print-inputs lists 25 watched inputs (got " (str (len ins)) ")"))
+         (chk (fx= (len ins) 26) (cat "--print-inputs lists 26 watched inputs (got " (str (len ins)) ")"))
+         (chk (has-str-p ins "tools/common") "--print-inputs watches tools/common (shared Makefile scanner)")
          (chk (and (fx= (len lits) (len ins)) (all-covered-p ins lits "/")) "check_pre_push.aln watched prefixes match --print-inputs 1:1")
          (chk (and (fx= (len yps) (fx+ (len ins) 1)) (all-covered-p ins yps "/**") (has-str-p yps "tools/scripts/deploy_oss_playground.aln"))
               "deploy-playground.yml push paths match --print-inputs 1:1 (+ the deploy tool)"))))
@@ -561,6 +565,42 @@
     (->> fails
          (chk (and (fx= (at rc 0) 1) (s/contains (at rc 1) "not unambiguously parseable")) "Makefile file with a CRLF comment line fails closed (--print-mk-modules)")
          (chk (and (fx= (at rl 0) 0) (s/contains (at rl 1) "tools/xa_cli.aln")) "the same Makefile with LF-only lines parses"))))
+;; True when path p equals an entry of roots or lies under one as a directory.
+(def- under-root-p ((p str) (roots (list str))) -> bool
+  (and (not (null roots))
+       (or (equal p (car roots)) (s/starts-with p (cat (car roots) "/")) (under-root-p p (cdr roots)))))
+;; True when every path in ps is covered by roots.
+(def- all-under-p ((ps (list str)) (roots (list str))) -> bool
+  (or (null ps) (and (under-root-p (car ps) roots) (all-under-p (cdr ps) roots))))
+;; Verifies every real CLI_MODULES / RUN_MODULES path is snapshotted and watched (`--print-mk-modules` enforces both and
+;; the test re-checks the watched side against `--print-inputs`), and that unwatched or `..` modules fail closed on both
+;; `--print-mk-modules` and snapshot `--dry-run` (`assemble-snap-modules`).
+(def- test-mk-coverage ((root str) (work str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r (deploy root root (list "--print-mk-modules"))) (mods (s/split-ws (at r 1)))
+         (ins (drop-empty (s/split-lines (at (deploy root root (list "--print-inputs")) 1)) nil))
+         (_m (put-file! work "Makefile" (cat "CLI_MODULES := tools/elsewhere/x.aln tools/xa_cli.aln\n"
+                                             "RUN_MODULES := tools/xa_run.aln\n")))
+         (rb (deploy root work (list "--print-mk-modules")))
+         (_t (put-file! work "Makefile" (cat "CLI_MODULES := tools/common/../../tests/web/sample.aln tools/xa_cli.aln\n"
+                                             "RUN_MODULES := tools/xa_run.aln\n")))
+         (rt (deploy root work (list "--print-mk-modules")))
+         (_s (put-file! work "src/xa_compiler_all.aln" "(def stub () 0)\n"))
+         (_c (commit! work "traversal Makefile snapshot test"))
+         (rdr (deploy root work (list "--dry-run" "--no-fetch"))))
+    (->> fails
+         (chk (and (fx= (at r 0) 0) (has-str-p mods "tools/common/xa_make_scan.aln") (all-under-p mods ins))
+              "real Makefile: every CLI_MODULES / RUN_MODULES path is under the build snapshot AND watched inputs")
+         (chk (and (fx= (at rb 0) 1)
+                   (s/contains (at rb 1) "tools/elsewhere/x.aln is outside the build snapshot or watched inputs"))
+              "a Makefile module outside the snapshot / watched inputs fails closed (--print-mk-modules)")
+         (chk (and (fx= (at rt 0) 1)
+                   (s/contains (at rt 1) "tools/common/../../tests/web/sample.aln is outside the build snapshot"))
+              "a `..` traversal module path cannot bypass the prefix check (--print-mk-modules exits 1)")
+         (chk (and (fx= (at rdr 0) 1)
+                   (s/contains (outs rdr)
+                               (cat "snapshot toolchain: module tools/common/../../tests/web/sample.aln"
+                                    " is outside the build snapshot or watched inputs")))
+              "a `..` traversal module path fails closed in snapshot `--dry-run` before assembly"))))
 ;; Runs every group inside a private temp dir and returns the total failure count.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-pg-deploy-test"
@@ -572,7 +612,9 @@
              (f6 (test-deploy-isolated root work bare f5)) (f6b (test-shallow root tmp bare work f6))
              (f7 (test-deploy-failures root work bare f6b))
              (f8 (test-deploy-race root work bare pages f7)) (f9 (test-wait-main root work bare f8)))
-        (->> (test-superseding root work bare f9) (test-idempotent-record root work bare) (test-partial-clone root tmp bare) (test-mk-equivalence root) (test-mk-crlf root work))))))
+        (->> (test-superseding root work bare f9) (test-idempotent-record root work bare)
+             (test-partial-clone root tmp bare) (test-mk-equivalence root) (test-mk-crlf root work)
+             (test-mk-coverage root work))))))
 ;; Main entry point: exits 0 only when every assertion passes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))

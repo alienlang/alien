@@ -1969,7 +1969,7 @@
 ;; OSS Playground watched inputs (kept 1:1 with `deploy_oss_playground.aln --print-inputs` and tools/ci/deploy-playground.yml).
 (def- playground-input-prefixes () -> (list str)
   (list "examples/alienpic/playground/" "examples/alienpic/assets/" "examples/alien_os/os_wasm_live.aln" "lib/" "ext/touch/" "src/"
-        "Makefile" "tools/xa_cli.aln" "tools/alien_cli/" "tools/xa_run.aln" "tools/run/"
+        "Makefile" "tools/common/" "tools/xa_cli.aln" "tools/alien_cli/" "tools/xa_run.aln" "tools/run/"
         "docs/assets/alien-lockup-dark.svg" "docs/assets/alien-lockup-light.svg" "docs/assets/alien-web-icon.svg"
         "docs/assets/alien-web-icon-dark.svg" "docs/assets/alien-db-icon.svg" "docs/assets/alien-db-icon-dark.svg"
         "docs/assets/alien-warehouse-icon.svg" "docs/assets/alien-warehouse-icon-dark.svg" "docs/assets/alien-ml-icon.svg"
