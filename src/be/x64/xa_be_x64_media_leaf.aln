@@ -2798,12 +2798,20 @@
 (def xa-be-x64-f64init-ok-p (xs sg has-cvt)
   (if (null xs) (and sg has-cvt)
     (let* ((ins (car xs)) (op (car ins)))
-      (cond ((or (fx= op 60) (fx= op 59) (fx= op 47) (equal ins '(18 6)) (equal ins '(18 7))) nil)
-            ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 504)) (xa-be-x64-f64init-ok-p (cdr xs) t has-cvt))
-            ((case op ((86 87 88 89 90 91 94 168) (and (fx<= (nth 1 ins) 2) (fx<= (nth 2 ins) 2))) ((92 95 180) (fx<= (nth 1 ins) 2)) (96 (fx<= (nth 3 ins) 2))
-                      ((5 6 7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t)
-                      (else (fx= (xa-be-x64-xs-class op) 0))) (xa-be-x64-f64init-ok-p (cdr xs) sg (or has-cvt (fx= op 92))))
-            (t nil)))))
+      (cond
+        ((and (fx< op 46) (not (fx= op 18))) (xa-be-x64-f64init-ok-p (cdr xs) sg has-cvt))
+        ((fx= op 18)
+         (let ((r (cadr ins))) (if (or (fx= r 6) (fx= r 7)) nil (xa-be-x64-f64init-ok-p (cdr xs) sg has-cvt))))
+        ((fx= op 70)
+         (xa-be-x64-f64init-ok-p (cdr xs) (or sg (and (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 504))) has-cvt))
+        ((fx< op 79)
+         (if (or (fx= op 46) (fx= op 47) (fx= op 48) (fx= op 49) (fx= op 53) (fx= op 59) (fx= op 60))
+           nil (xa-be-x64-f64init-ok-p (cdr xs) sg has-cvt)))
+        ((case op ((86 87 88 89 90 91 94 168) (and (fx<= (nth 1 ins) 2) (fx<= (nth 2 ins) 2))) ((92 95 180) (fx<= (nth 1 ins) 2)) (96 (fx<= (nth 3 ins) 2))
+                  ((189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t)
+                  (else (fx= (xa-be-x64-xs-class op) 0)))
+         (xa-be-x64-f64init-ok-p (cdr xs) sg (or has-cvt (fx= op 92))))
+        (t nil)))))
 ;; O(n) bounded list-length check (`len(xs) >= n`) without walking past `n` cells.
 (def- xa-be-x64-has-n-p (xs (n i64)) -> bool (cond ((fx<= n 0) t) ((null xs) nil) (t (xa-be-x64-has-n-p (cdr xs) (fx- n 1)))))
 ;; Split list `xs` at index `n` into `(cons taken-fwd tail)`.
@@ -2838,7 +2846,7 @@
 
 ;; Check `ir` for compact hosted function (`<= 1500` insns, `<= 5` FP params & `no-eh` checked by caller) with `(70 11 504)` guard,
 ;; zero indirect jumps, zero non-local inner labels, zero `_p16` labels, zero `xmm5` uses, and looped 16B i8 broadcast feeding `pcmpeqb` (`op 82`).
-(def- xa-be-x64-pshufb-scan (xs sg lp bc seen (n i64))
+(def- xa-be-x64-pshufb-scan (xs sg lp bc (seen !map) (n i64))
   (cond
     ((fx> n 1500) nil)
     ((null xs) (and sg lp bc))
@@ -2847,6 +2855,8 @@
             (op (car ins))
             (r1 (cdr xs)))
        (cond
+         ((and (fx< op 46) (not (fx= op 0)) (not (fx= op 5)) (not (fx= op 6)))
+          (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1)))
          ((or (fx= op 60) (fx= op 59) (fx= op 47)) nil)
          ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 504)) (xa-be-x64-pshufb-scan r1 t lp bc seen (fx+ n 1)))
          ((fx= op 0)
@@ -2856,6 +2866,9 @@
                   ((and (stringp l) (fx>= (len l) 4) (string-eq-at l (fx- (len l) 4) "_p16")) nil)
                   (t (xa-be-x64-pshufb-scan r1 sg lp bc (put seen l t) (fx+ n 1))))))
          ((or (fx= op 5) (fx= op 6)) (xa-be-x64-pshufb-scan r1 sg (or lp (has seen (nth 2 ins))) bc seen (fx+ n 1)))
+         ((fx< op 79)
+          (if (or (fx= op 46) (fx= op 48) (fx= op 49) (fx= op 53)) nil
+            (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1))))
          ((and (fx= op 218) (fx= (nth 1 ins) (nth 2 ins)) (not (fx= (nth 1 ins) 5))
                (pairp r1) (equal (car r1) ins) (pairp (cdr r1)) (equal (cadr r1) (list 155 (nth 1 ins) (nth 1 ins) 0))
                (pairp (cddr r1)) (fx= (car (car (cddr r1))) 82))
@@ -2868,7 +2881,7 @@
                     (t (nth 1 ins))))
                 (x2 (if (or (fx= op 82) (fx= op 83) (fx= op 152) (fx= op 155) (fx= op 168) (fx= op 218)) (nth 2 ins) -1)))
             (if (or (fx= x1 5) (fx= x2 5)) nil (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1)))))
-         ((case op ((7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t) (else (fx= (xa-be-x64-xs-class op) 0)))
+         ((case op ((189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t) (else (fx= (xa-be-x64-xs-class op) 0)))
           (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1)))
          (t nil))))))
 ;; Count FP/SIMD parameters (`f32`/`f64`/`vec`) in AIR param list `ps` (guards SysV `xmm` entry liveness).

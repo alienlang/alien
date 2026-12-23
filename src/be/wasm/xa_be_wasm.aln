@@ -533,8 +533,9 @@
 (def- xa-be-wasm-op-vars (op acc)
   (cond
     ((not (pairp op)) acc)
-    ((eq (car op) 'var) (cons (nth 1 op) acc))
-    ((eq (car op) 'blk-ref) (xa-be-wasm-ops-vars (nth 2 op) acc))
+    ((eq (car op) 'var) (cons (cadr op) acc))
+    ((eq (car op) 'blk-ref) (xa-be-wasm-ops-vars (car (cddr op)) acc))
+    ((case (car op) ((imm-i imm-f imm-str imm-nil imm-type imm-data imm-sym imm-fn imm-u64 imm-f32 imm-bool imm-lbl) t) (else nil)) acc)
     ((symbolp (car op)) (xa-be-wasm-ops-vars (cdr op) acc))
     (t (xa-be-wasm-ops-vars op acc))))
 
@@ -546,8 +547,9 @@
 (def- xa-be-wasm-op-brefs (op acc)
   (cond
     ((not (pairp op)) acc)
-    ((eq (car op) 'blk-ref) (cons (nth 1 op) acc))
+    ((eq (car op) 'blk-ref) (cons (cadr op) acc))
     ((eq (car op) 'var) acc)
+    ((case (car op) ((imm-i imm-f imm-str imm-nil imm-type imm-data imm-sym imm-fn imm-u64 imm-f32 imm-bool imm-lbl) t) (else nil)) acc)
     ((symbolp (car op)) (xa-be-wasm-ops-brefs (cdr op) acc))
     (t (xa-be-wasm-ops-brefs op acc))))
 
@@ -565,11 +567,13 @@
 
 ;; Test whether a value name is GC-traced (AIR type val without proven immediate fact `fix` or `nogc-imm`).
 (def xa-be-wasm-val-p (name valtbl)
-  (let ((e (if (null valtbl) nil (get valtbl name))))
-    (and (equal (if (null e) "val" (xa-be-wasm-tyname (nth 1 e))) "val")
-         (not (and (pairp e)
-                   (or (xa-air-v-has-fact-p (nth 2 e) "fix")
-                       (xa-air-v-has-fact-p (nth 2 e) "nogc-imm")))))))
+  (if (null valtbl) t
+    (let ((e (get valtbl name)))
+      (if (null e) t
+        (let ((ty (cadr e)))
+          (and (or (eq ty 'val) (and (stringp ty) (equal ty "val")) (equal (xa-be-wasm-tyname ty) "val"))
+               (let ((fs (car (cddr e))))
+                 (or (null fs) (not (or (xa-air-v-has-fact-p fs "fix") (xa-air-v-has-fact-p fs "nogc-imm")))))))))))
 
 ;; Runtime routines proven not to collect (fail-closed wasm allowlist, `rt_rem_slot`, and AArch64 kit's nogc list).
 ;; Allocating or unknown `rt_wasm_*` helpers (`retguard*`, `f64_from_num`, `vref1`, `fbip_f64_vec_set_slow`,
@@ -584,19 +588,26 @@
 ;; Classify whether an instruction is a GC safepoint (may allocate or move objects). A direct call to a function in
 ;; the no-collection set ng (xa-be-wasm-nogc-set) is not a safepoint.
 (def xa-be-wasm-safepoint-p (ins ng)
-  (let ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
-    (cond
-      ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
-            (not (null (get ng (xa-air-v-callee-name args)))))
-       nil)
-      ((or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "h.mv.call")
-           (equal op "call.ext") (equal op "call.ext.ind") (equal op "l.alloc") (equal op "l.alloc.fill")
-           (equal op "h.arena.enter") (equal op "h.arena.exit"))
-       t)
-      ((equal op "h.clo.new") (fx> (xa-list-len args) 1))
-      ((equal op "call.rt")
-       (let ((nm (xa-air-v-callee-name args))) (not (and (stringp nm) (xa-be-wasm-rt-nogc-p nm)))))
-      (t nil))))
+  (let* ((op0 (xa-air-inst-op ins))
+         (op (if (stringp op0) op0 (str op0)))
+         (b0 (if (fx> (len op) 0) (byte op 0) 0)))
+    (case b0
+      (99
+       (let ((args (xa-air-inst-args ins)))
+         (cond
+           ((or (equal op "call") (equal op "call.u")) (null (get ng (xa-air-v-callee-name args))))
+           ((equal op "call.rt")
+            (let ((nm (xa-air-v-callee-name args)))
+              (and (null (get ng nm)) (not (and (stringp nm) (xa-be-wasm-rt-nogc-p nm))))))
+           ((or (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.ind")) t)
+           (t nil))))
+      (108 (and (fx>= (len op) 7) (fx= (byte op 2) 97) (or (equal op "l.alloc") (equal op "l.alloc.fill"))))
+      (104
+       (cond
+         ((or (equal op "h.mv.call") (equal op "h.arena.enter") (equal op "h.arena.exit")) t)
+         ((equal op "h.clo.new") (fx> (length (xa-air-inst-args ins)) 1))
+         (t nil)))
+      (else nil))))
 
 ;; Collection summary of one AIR function for xa-be-wasm-nogc-set: (gc-p . callees). gc-p is set by any safepoint
 ;; that is not a direct call to a function in known; callees lists the known functions it calls or tail-calls.
@@ -851,28 +862,32 @@
       ((and (eq tag 'imm-i) (numberp a1) (not (f64p a1)) (xa-be-a64-fixnum-fits a1)) (* a1 8))
       (t nil))))
 
+;; Count variable uses of one operand directly into linear `!map` `m` (zero intermediate list allocation).
+(def- xa-be-wasm-kconst-op-u (op (m !map)) -> !map
+  (cond
+    ((not (pairp op)) m)
+    ((eq (car op) 'var) (let* ((k (cadr op)) (c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
+    ((eq (car op) 'blk-ref) (xa-be-wasm-kconst-ops-u (car (cddr op)) m))
+    ((case (car op) ((imm-i imm-f imm-str imm-nil imm-type imm-data imm-sym imm-fn imm-u64 imm-f32 imm-bool imm-lbl) t) (else nil)) m)
+    ((symbolp (car op)) (xa-be-wasm-kconst-ops-u (cdr op) m))
+    (t (xa-be-wasm-kconst-ops-u op m))))
+;; Count variable uses of an operand list directly into linear `!map` `m`.
+(def- xa-be-wasm-kconst-ops-u (ops (m !map)) -> !map
+  (if (not (pairp ops)) m (xa-be-wasm-kconst-ops-u (cdr ops) (xa-be-wasm-kconst-op-u (car ops) m))))
 ;; Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
-(def xa-be-wasm-kconst-uses (blks bi nb m)
+(def xa-be-wasm-kconst-uses (blks bi nb (m !map)) -> !map
   (if (fx>= bi nb)
     m
     (let* ((b (xa-air-v-blk-at blks bi))
            (tm (xa-air-blk-term b))
-           (m1 (xa-be-wasm-kconst-count (if (null tm) nil (xa-be-wasm-ops-vars (xa-air-term-args tm) nil)) m)))
-      (xa-be-wasm-kconst-uses blks (fx+ bi 1) nb
-        (xa-be-wasm-kconst-uses-insts (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b)) m1)))))
+           ((m1 !map) (if (null tm) m (xa-be-wasm-kconst-ops-u (xa-air-term-args tm) m)))
+           (insts (xa-air-blk-insts b)))
+      (xa-be-wasm-kconst-uses blks (fx+ bi 1) nb (xa-be-wasm-kconst-uses-insts insts 0 (xa-air-v-ninsts insts) m1)))))
 
-;; Count the variable operands of instructions i..n-1 onto m.
-(def- xa-be-wasm-kconst-uses-insts (insts i n m)
-  (if (fx>= i n)
-    m
-    (xa-be-wasm-kconst-uses-insts insts (fx+ i 1) n
-      (xa-be-wasm-kconst-count (xa-be-wasm-ops-vars (xa-air-inst-args (xa-air-v-inst-at insts i)) nil) m))))
-
-;; Add one use for each name of the list.
-(def- xa-be-wasm-kconst-count (names m)
-  (if (null names)
-    m
-    (xa-be-wasm-kconst-count (cdr names) (put m (car names) (fx+ 1 (let ((c (get m (car names)))) (if (null c) 0 c)))))))
+;; Count the variable operands of instructions i..n-1 onto `!map` `m`.
+(def- xa-be-wasm-kconst-uses-insts (insts i n (m !map)) -> !map
+  (if (fx>= i n) m
+    (xa-be-wasm-kconst-uses-insts insts (fx+ i 1) n (xa-be-wasm-kconst-ops-u (xa-air-inst-args (xa-air-v-inst-at insts i)) m))))
 
 ;; True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
 ;; boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
@@ -891,32 +906,33 @@
 (def xa-be-wasm-kconst-map (blks nb lvt dm)
   (if (fx= nb 0)
     (cons (map) (map))
-    (xa-be-wasm-kconst-blks blks 0 nb lvt dm (xa-be-wasm-kconst-uses blks 0 nb (map)) (cons (map) (map)))))
+    (xa-be-wasm-kconst-blks blks 0 nb lvt dm (xa-be-wasm-kconst-uses blks 0 nb (map)) (map) (map))))
 
 ;; Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
-(def- xa-be-wasm-kconst-blks (blks bi nb lvt dm uses m)
+(def- xa-be-wasm-kconst-blks (blks bi nb lvt dm uses (rm !map) (np !map))
   (if (fx>= bi nb)
-    m
+    (cons rm np)
     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
-      (xa-be-wasm-kconst-blks blks (fx+ bi 1) nb lvt dm uses
-        (xa-be-wasm-kconst-insts insts 0 (xa-air-v-ninsts insts) lvt dm uses m)))))
+      (xa-be-wasm-kconst-insts insts 0 (xa-air-v-ninsts insts) blks (fx+ bi 1) nb lvt dm uses rm np))))
 
-;; Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
-(def- xa-be-wasm-kconst-insts (insts i n lvt dm uses m)
-  (if (fx>= i n) m
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (ds (xa-air-inst-dsts ins))
-           (onm (str (xa-air-inst-op ins)))
-           (hc (and (equal onm "h.const") (pairp ds) (null (cdr ds))))
-           (fw (and (equal onm "l.fix.word") (pairp ds) (null (cdr ds))))
-           (op (if hc (car (xa-air-inst-args ins)) nil))
-           (w (if hc (xa-be-wasm-kconst-word op) nil))
-           (nm (if (or hc fw) (xa-air-v-dst-name (car ds)) nil))
-           (k (if (null nm) 0 (let ((c (get uses nm))) (if (null c) 0 c))))
-           (rm (if (and (not (null w)) (eq (get lvt nm) 126) (or (fx<= k 1) (and (>= w -64) (< w 64))))
-                 (put (car m) nm w) (car m)))
-           (np (if (or fw (and hc (or (not (null w)) (xa-be-wasm-static-const-p op dm)))) (put (cdr m) nm t) (cdr m))))
-      (xa-be-wasm-kconst-insts insts (fx+ i 1) n lvt dm uses (cons rm np)))))
+;; Scan instructions i..n-1 for xa-be-wasm-kconst-blks, threading linear `!map`s `rm` and `np`.
+(def- xa-be-wasm-kconst-insts (insts i n blks next-bi nb lvt dm uses (rm !map) (np !map))
+  (if (fx>= i n) (xa-be-wasm-kconst-blks blks next-bi nb lvt dm uses rm np)
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins)))
+      (if (not (and (pairp ds) (null (cdr ds))))
+        (xa-be-wasm-kconst-insts insts (fx+ i 1) n blks next-bi nb lvt dm uses rm np)
+        (let* ((op0 (xa-air-inst-op ins)) (onm (if (stringp op0) op0 (str op0)))
+               (b0 (if (fx> (len onm) 0) (byte onm 0) 0)))
+          (cond
+            ((and (fx= b0 104) (equal onm "h.const"))
+             (let* ((op (car (xa-air-inst-args ins))) (w (xa-be-wasm-kconst-word op))
+                    (nm (xa-air-v-dst-name (car ds))) (c (get uses nm)) (k (if (null c) 0 c))
+                    ((rm1 !map) (if (and (not (null w)) (eq (get lvt nm) 126) (or (fx<= k 1) (and (>= w -64) (< w 64)))) (put rm nm w) rm))
+                    ((np1 !map) (if (or (not (null w)) (xa-be-wasm-static-const-p op dm)) (put np nm t) np)))
+               (xa-be-wasm-kconst-insts insts (fx+ i 1) n blks next-bi nb lvt dm uses rm1 np1)))
+            ((and (fx= b0 108) (fx>= (len onm) 10) (fx= (byte onm 2) 102) (equal onm "l.fix.word"))
+             (xa-be-wasm-kconst-insts insts (fx+ i 1) n blks next-bi nb lvt dm uses rm (put np (xa-air-v-dst-name (car ds)) t)))
+            (t (xa-be-wasm-kconst-insts insts (fx+ i 1) n blks next-bi nb lvt dm uses rm np))))))))
 
 ;; Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
 (def xa-be-wasm-kconst-valtbl (names valtbl)
@@ -2343,25 +2359,29 @@
 ;;; 11. Module driver
 ;;; ============================================================================
 
-;; Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
-(def xa-be-wasm-reg-air (fns idx mc user-p)
+;; Insert `(entry alias ...)` names into linear `!map` `m`.
+(def- xa-be-wasm-reg-entry-aliases-u (aliases v (m !map)) -> !map
+  (if (null aliases) m (xa-be-wasm-reg-entry-aliases-u (cdr aliases) v (put m (car aliases) v))))
+;; Linear `!map` worker for `xa-be-wasm-reg-air`, updating `fm` and `ea` in place.
+(def- xa-be-wasm-reg-air-u (fns idx (fm !map) (ea !map) has-ea user-p)
   (if (null fns)
-    (cons mc idx)
-    (let* ((f (car fns))
-           (nm (xa-air-fn-name f))
-           (rets (xa-air-fn-rets f))
+    (list idx fm ea has-ea)
+    (let* ((f (car fns)) (nm (xa-air-fn-name f)) (rets (xa-air-fn-rets f))
            (var-p (xa-air-v-has-attr-p (xa-air-fn-attrs f) "var-results"))
            (rec (list idx (xa-be-wasm-ptypes (xa-air-fn-params f) nil) rets var-p
-                      (and user-p (not var-p) (pairp (cdr rets)) (fx<= (xa-list-len rets) 8)
-                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (xa-list-len rets)))))
+                      (and user-p (not var-p) (pairp (cdr rets)) (fx<= (length rets) 8)
+                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (length rets)))))
            (aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil))
-           (fm (xa-be-wasm-reg-entry-aliases aliases rec (put (get mc "fns") nm rec)))
-           (mc1 (if (null aliases)
-                  (put mc "fns" fm)
-                  (let ((ea0 (get mc "entry-alias")))
-                    (put (put mc "fns" fm) "entry-alias"
-                      (xa-be-wasm-reg-entry-aliases aliases nm (if (null ea0) (map) ea0)))))))
-      (xa-be-wasm-reg-air (cdr fns) (fx+ idx 1) mc1 user-p))))
+           ((fm1 !map) (xa-be-wasm-reg-entry-aliases-u aliases rec (put fm nm rec)))
+           ((ea1 !map) (if (null aliases) ea (xa-be-wasm-reg-entry-aliases-u aliases nm ea))))
+      (xa-be-wasm-reg-air-u (cdr fns) (fx+ idx 1) fm1 ea1 (or has-ea (not (null aliases))) user-p))))
+;; Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
+(def xa-be-wasm-reg-air (fns idx mc user-p)
+  (if (null fns) (cons mc idx)
+    (let* ((ea0 (get mc "entry-alias"))
+           (r (xa-be-wasm-reg-air-u fns idx (xa-air-rt-clone-umap (get mc "fns")) (xa-air-rt-clone-umap ea0) (not (null ea0)) user-p))
+           (mc1 (put mc "fns" (nth 1 r))))
+      (cons (if (nth 3 r) (put mc1 "entry-alias" (nth 2 r)) mc1) (nth 0 r)))))
 
 ;; AIR parameter type names of a parameter list.
 (def- xa-be-wasm-ptypes (ps acc)
@@ -2374,20 +2394,6 @@
     (let ((s (car specs)))
       (xa-be-wasm-reg-named (cdr specs) (fx+ idx 1)
         (put mc "fns" (put (get mc "fns") (nth 0 s) (list idx (nth 1 s) (nth 2 s) nil)))))))
-
-;; Label -> AIR name map from a fn-lbl-map (flbl and clbl both resolve to the function).
-(def- xa-be-wasm-lbl-map (flm ks m)
-  (if (null ks)
-    m
-    (let ((h (get flm (car ks))))
-      (xa-be-wasm-lbl-map flm (cdr ks) (if (null h) m (put m (nth 0 h) (car ks)))))))
-
-;; Add identity label entries for a runtime label map (routine name -> label).
-(def- xa-be-wasm-rt-lbl-map (rlm ks m)
-  (if (null ks)
-    m
-    (let ((l (get rlm (car ks))))
-      (xa-be-wasm-rt-lbl-map rlm (cdr ks) (if (stringp l) (put m l (car ks)) m)))))
 
 ;; Extern-c imports: (list import-entries imports-map) with entries (module field pvts rvts).
 (def- xa-be-wasm-ext-imports (exts idx ents m)
@@ -2695,8 +2701,9 @@
          (gspecs (xa-be-wasm-gen-specs lib-p exps))
          (r5 (xa-be-wasm-reg-named gspecs (cdr r3) (car r3)))
          (gen-base (cdr r3))
-         (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
-                 (xa-be-wasm-lbl-map fn-lbl-map (map-keys fn-lbl-map) (put (map) "xa_init_program" "xa_init_program"))))
+         (lbl2 (map-fold (lambda (m k l) (if (stringp l) (put m l k) m))
+                 (map-fold (lambda (m k h) (if (null h) m (put m (nth 0 h) k))) (put (map) "xa_init_program" "xa_init_program") fn-lbl-map)
+                 rt-lbl-map))
          (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data-tbl bclo-refs1 bclo-tbl)))
          (dlbls (xa-be-wasm-data-lbls (xa-be-wasm-user-data cmod1)
                   (xa-be-wasm-data-lbls rtdata0 (xa-be-wasm-data-lbls (xa-be-wasm-own-data) (map)))))

@@ -943,10 +943,6 @@
            (nm (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil))) (xa-lrt-add-raw-forms (cdr forms)
         (if (and (stringp nm) (or (equal hd "routine") (equal hd "data"))) (put m nm t) m)))))
 
-;; Insert all string keys of map `src` into map `dst`.
-(def- xa-lrt-merge-keys (ks dst)
-  (if (null ks) dst (xa-lrt-merge-keys (cdr ks) (put dst (car ks) t))))
-
 ;; Platform+TC-specific x86-64 shared-rt enter symbol (enforces Linux %gs / Linux r15 / Android r15 ABI match at `--rt-from` and link time).
 (def- xa-lrt-x64-enter-sym (td)
   (let ((android-p (and (not (null td)) (xa-tgt-android-p td))) (r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))) (cond
@@ -974,8 +970,8 @@
 (def xa-lrt-add-known-rt-syms (td dst)
   (let* ((forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for-lazy td) t)) (m0 (xa-lrt-add-raw-forms forms dst))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (m1 (xa-lrt-merge-keys (map-keys bclo-tbl) m0))
-         (m2 (xa-lrt-merge-keys (map-keys (xa-air-rt-default-sigs)) m1))
+         (m1 (map-fold (lambda (m k _v) (put m k t)) m0 bclo-tbl))
+         (m2 (map-fold (lambda (m k _v) (put m k t)) m1 (xa-air-rt-default-sigs)))
          (m3 (xa-lrt-collect-rt-defs (xa-air-m4b-rt-data-opts-tbl nil nil bclo-tbl) m2))
          (extras (cons (xa-lrt-a64-attach-sym td)
                    (cons (xa-lrt-x64-enter-sym td)
@@ -2255,70 +2251,68 @@
                      (t m))))
           (xa-lrt-collect-imm-defs blks b (fx+ i 1) nb m1))))))
 
+;; Scan one block's instructions `iv[i..ni)` for arena flags (skipping call-graph work when `not cg-p`).
+(def- xa-lrt-scan-arena-iv ((blks vec) (b i64) (iv vec) (i i64) (ni i64) (nb i64) vt cg-p he hx ok-imm imm cs badc)
+  (if (fx>= i ni)
+    (let* ((tm (xa-air-blk-term (vec-ref blks b))) (top (if (null tm) "" (let ((o0 (xa-air-term-op tm))) (if (stringp o0) o0 (str o0)))))
+           (is-tc (and (fx> (len top) 0) (fx= (char-code-at top 0) 116))) (ta (if is-tc (xa-air-term-args tm) nil))
+           (cn (if (and cg-p is-tc (or (equal top "tailcall") (equal top "tailcall.u"))) (xa-air-v-callee-name ta) nil))
+           (rt-cn (if (and is-tc (equal top "tailcall.rt")) (xa-air-v-callee-name ta) nil))
+           (rt-ar (and (stringp rt-cn) (xa-lrt-rt-arena-op-p rt-cn)))
+           (tbad (and cg-p is-tc (or (equal top "tailcall.clo") rt-ar (xa-lrt-rt-reenters-p rt-cn)))))
+      (xa-lrt-scan-arena-blks blks (fx+ b 1) nb vt cg-p (or he rt-ar) (or hx rt-ar) (and ok-imm (not rt-ar)) imm
+        (if (stringp cn) (cons cn cs) cs) (or badc tbad)))
+    (let* ((ins (vec-ref iv i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0)))
+      (cond
+        ((fx= c0 104)
+         (cond
+           ((equal op "h.arena.enter") (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p t hx ok-imm imm cs badc))
+           ((equal op "h.arena.exit")
+            (let* ((as (xa-air-inst-args ins))
+                   (v (if (and ok-imm (fx= (xa-list-len as) 1) (eq (xa-air-v-op-tag (car as)) 'var)) (xa-air-v-op-arg1 (car as)) nil))
+                   (fs (if (stringp v) (xa-air-v-val-facts v vt) nil))
+                   (fok (and (stringp v) (or (xa-air-v-has-fact-p fs "fix") (xa-air-v-has-fact-p fs "nil"))))
+                   (imm1 (if (and (stringp v) (not fok) (null imm)) (xa-lrt-collect-imm-defs blks 0 0 nb (map)) imm))
+                   (ok1 (and ok-imm (stringp v) (or fok (and (mapp imm1) (has imm1 v))))))
+              (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he t ok1 imm1 cs badc)))
+           ((and cg-p (equal op "h.mv.call")) (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm cs t))
+           (t (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm cs badc))))
+        ((fx= c0 99)
+         (cond
+           ((and cg-p (or (equal op "call") (equal op "call.u")))
+            (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+              (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm (if (stringp cn) (cons cn cs) cs) badc)))
+           ((equal op "call.rt")
+            (let* ((rt-cn (xa-air-v-callee-name (xa-air-inst-args ins))) (rt-ar (xa-lrt-rt-arena-op-p rt-cn)))
+              (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p (or he rt-ar) (or hx rt-ar) (and ok-imm (not rt-ar)) imm cs
+                (or badc (and cg-p (or rt-ar (xa-lrt-rt-reenters-p rt-cn)))))))
+           ((and cg-p (xa-str-in op "call.clo" "call.ext" "call.ext.raw" "call.ext.ind"))
+            (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm cs t))
+           (t (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm cs badc))))
+        (t (xa-lrt-scan-arena-iv blks b iv (fx+ i 1) ni nb vt cg-p he hx ok-imm imm cs badc))))))
+
 ;; Scan one function's blocks/instructions for arena flags in O(B + I): `(list has-enter has-exit all-imm-exit callees bad-call)`.
-(def- xa-lrt-scan-arena-blks ((blks vec) (b i64) (i i64) (nb i64) vt he hx ok-imm imm cs badc)
+(def- xa-lrt-scan-arena-blks ((blks vec) (b i64) (nb i64) vt cg-p he hx ok-imm imm cs badc)
   (if (fx>= b nb) (list he hx ok-imm cs badc)
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
-      (if (fx>= i ni)
-        (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
-               (ta (if (null tm) nil (xa-air-term-args tm)))
-               (cn (if (or (equal top "tailcall") (equal top "tailcall.u")) (xa-air-v-callee-name ta) nil))
-               (rt-cn (if (equal top "tailcall.rt") (xa-air-v-callee-name ta) nil))
-               (rt-ar (xa-lrt-rt-arena-op-p rt-cn))
-               (tbad (or (equal top "tailcall.clo") rt-ar (xa-lrt-rt-reenters-p rt-cn))))
-          (xa-lrt-scan-arena-blks blks (fx+ b 1) 0 nb vt (or he rt-ar) (or hx rt-ar) (and ok-imm (not rt-ar)) imm
-            (if (stringp cn) (cons cn cs) cs) (or badc tbad)))
-        (let* ((ins (vec-ref iv i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
-               (c0 (if (fx> (len op) 0) (char-code-at op 0) 0)))
-          (cond
-            ((fx= c0 104)
-             (cond
-               ((equal op "h.arena.enter") (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt t hx ok-imm imm cs badc))
-               ((equal op "h.arena.exit")
-                (let* ((as (xa-air-inst-args ins))
-                       (v (if (and (fx= (xa-list-len as) 1) (eq (xa-air-v-op-tag (car as)) 'var)) (xa-air-v-op-arg1 (car as)) nil))
-                       (fs (if (and ok-imm (stringp v)) (xa-air-v-val-facts v vt) nil))
-                       (fok (and ok-imm (stringp v) (or (xa-air-v-has-fact-p fs "fix") (xa-air-v-has-fact-p fs "nil"))))
-                       (imm1 (if (and ok-imm (stringp v) (not fok) (null imm))
-                               (xa-lrt-collect-imm-defs blks 0 0 nb (map)) imm))
-                       (ok1 (and ok-imm (stringp v) (or fok (and (mapp imm1) (has imm1 v))))))
-                  (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he t ok1 imm1 cs badc)))
-               ((equal op "h.mv.call") (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs t))
-               (t (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs badc))))
-            ((fx= c0 99)
-             (cond
-               ((or (equal op "call") (equal op "call.u"))
-                (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
-                  (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm (if (stringp cn) (cons cn cs) cs) badc)))
-               ((equal op "call.rt")
-                (let* ((rt-cn (xa-air-v-callee-name (xa-air-inst-args ins))) (rt-ar (xa-lrt-rt-arena-op-p rt-cn)))
-                  (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt (or he rt-ar) (or hx rt-ar) (and ok-imm (not rt-ar)) imm cs
-                    (or badc rt-ar (xa-lrt-rt-reenters-p rt-cn)))))
-               ((or (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind"))
-                (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs t))
-               (t (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs badc))))
-            (t (xa-lrt-scan-arena-blks blks b (fx+ i 1) nb vt he hx ok-imm imm cs badc))))))))
+    (let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-lrt-scan-arena-iv blks b iv 0 (vec-len iv) nb vt cg-p he hx ok-imm imm cs badc))))
 
-;; Compute `(cons no-evac-p no-nest-p)` for `lmod`: `no-evac-p` iff every `h.arena.exit` passes an immediate;
-;; `no-nest-p` iff zero dynamic arena nesting is possible (requires `no-reent-p`: no `extern-c`, callbacks, or threads).
+;; Compute `(cons no-evac-p no-nest-p)` for `lmod` (`no-reent-p` required for `no-nest-p`).
 (def xa-lrt-arena-flags-mod (lmod no-reent-p)
-  (let* ((st (xa-lrt-arena-flags-fns (xa-air-mod-funcs lmod) nil nil t t (map) (map) (map)))
-         (no-evac (and (nth 1 st) (nth 2 st)))
-         (roots (if (and no-reent-p (nth 0 st) (nth 3 st))
-                  (map-fold (lambda (wl k _v) (cons k wl)) nil (nth 5 st)) nil))
-         (no-nest (and no-reent-p (nth 0 st) (nth 3 st)
-                       (not (xa-lrt-reaches-arena-p roots nil (map) (nth 4 st) (nth 5 st) (nth 6 st))))))
-    (cons no-evac no-nest)))
+  (let* ((st (xa-lrt-arena-flags-fns (xa-air-mod-funcs lmod) no-reent-p nil nil t t (map) (map) (map)))
+         (roots (if (and no-reent-p (nth 0 st) (nth 3 st)) (map-fold (lambda (wl k _v) (cons k wl)) nil (nth 5 st)) nil)))
+    (cons (and (nth 1 st) (nth 2 st))
+      (and no-reent-p (nth 0 st) (nth 3 st) (not (xa-lrt-reaches-arena-p roots nil (map) (nth 4 st) (nth 5 st) (nth 6 st)))))))
 
-;; Collect module-wide arena flags and call-graph maps across `fns`, running `xa-lrt-arena-d-bfs` on every arena fn.
-(def- xa-lrt-arena-flags-fns (fns any-e any-x all-imm all-m1 cg aset badset)
+;; Collect module-wide arena flags and (when `cg-p`) call-graph maps across `fns`, running `xa-lrt-arena-d-bfs` on every arena fn.
+(def- xa-lrt-arena-flags-fns (fns cg-p any-e any-x all-imm all-m1 cg aset badset)
   (if (null fns) (list any-e any-x all-imm all-m1 cg aset badset)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
-           (r (xa-lrt-scan-arena-blks blks 0 0 nb (xa-air-fn-valtbl fn) nil nil all-imm nil nil nil))
-           (m1 (cond ((not (nth 0 r)) t) ((nth 4 r) nil)
+           (r (xa-lrt-scan-arena-blks blks 0 nb (xa-air-fn-valtbl fn) cg-p nil nil all-imm nil nil nil))
+           (m1 (cond ((or (not cg-p) (not (nth 0 r))) t) ((nth 4 r) nil)
                      (t (xa-lrt-arena-d-bfs (list (cons 0 0)) (map) blks (xa-air-fn-blkidx fn) -1 0 0)))))
-      (xa-lrt-arena-flags-fns (cdr fns) (or any-e (nth 0 r)) (or any-x (nth 1 r)) (and all-imm (nth 2 r)) (and all-m1 m1)
-        (put cg nm (nth 3 r)) (if (nth 0 r) (put aset nm t) aset) (if (nth 4 r) (put badset nm t) badset)))))
+      (xa-lrt-arena-flags-fns (cdr fns) cg-p (or any-e (nth 0 r)) (or any-x (nth 1 r)) (and all-imm (nth 2 r)) (and all-m1 m1)
+        (if cg-p (put cg nm (nth 3 r)) cg) (if (and cg-p (nth 0 r)) (put aset nm t) aset) (if (and cg-p (nth 4 r)) (put badset nm t) badset)))))
 
 ;; True when any arena function in `roots` is in `badset` or transitively calls any function in `aset`/`badset` (O(V + E)).
 ;; Non-arena nodes proven unable to reach `aset`/`badset` are retained in shared `seen` across roots.

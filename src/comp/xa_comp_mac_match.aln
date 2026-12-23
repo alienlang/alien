@@ -379,14 +379,10 @@
           (t (list pat t (nth 1 crest) (cdr (cdr crest)))))
         (list pat nil t crest)))))
 
-;; Checks whether every key in a list is present in an AVL set for `or`-pattern binder equality verification.
-(def- xa-mac-avl-subset-p (ks b)
-  (cond ((null ks) t) ((null (xa-sb-has-p (car ks) b)) nil) (t (xa-mac-avl-subset-p (cdr ks) b))))
-
-;; Tests whether two AVL variable sets contain identical keys.
+;; Tests whether two AVL variable sets contain identical keys without sorting keys via `map-keys`.
 (def- xa-mac-avl-set-eq-p (a b)
   (let ((la (if (null a) 0 (len a))) (lb (if (null b) 0 (len b))))
-    (cond ((not (fx= la lb)) nil) ((fx= la 0) t) (t (xa-mac-avl-subset-p (map-keys a) b)))))
+    (cond ((not (fx= la lb)) nil) ((fx= la 0) t) (t (map-fold (lambda (ok k _v) (and ok (xa-sb-has-p k b))) t a)))))
 
 ;; Distinguishes a pattern binding variable from a nullary ADT variant constructor name.
 (def xa-mac-pat-var-sym-p (p allow-adt stbl)
@@ -1440,18 +1436,29 @@
           (xa-mac-adt-needs-sequential-or-p (cdr vcls) stbl))
         (xa-mac-adt-needs-sequential-or-p (cdr vcls) stbl)))))
 
+;; True when symbol `hd` names `quote` (case-insensitive) or `__xa_vec_lit`, pre-filtered by `eq` and first byte.
+(def- xa-mac-q-or-vlit-p (hd) -> bool
+  (cond
+    ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) t)
+    ((symbolp hd)
+     (let* ((s (str hd)) (n (len s)))
+       (cond
+         ((and (fx= n 5) (let ((c (at s 0))) (or (fx= c 113) (fx= c 81)))) (equal (string-downcase s) "quote"))
+         ((and (fx= n 12) (fx= (at s 0) 95)) (equal s "__xa_vec_lit"))
+         (t nil))))
+    (t nil)))
+
 ;; Counts unquoted occurrences of a placeholder symbol to check whether `case` arms fall back to the `else` expression.
-(def- xa-mac-count-sym-loop (stk target cnt)
+(def- xa-mac-count-sym-loop (stk target (cnt i64)) -> i64
   (if (null stk)
     cnt
     (let* ((e (car stk)) (rem (cdr stk)))
       (cond
-        ((eq e target) (xa-mac-count-sym-loop rem target (+ cnt 1)))
+        ((eq e target) (xa-mac-count-sym-loop rem target (fx+ cnt 1)))
         ((pairp e)
-         (let ((hd (car e)))
-           (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
-             (xa-mac-count-sym-loop rem target cnt)
-             (xa-mac-count-sym-loop (cons (car e) (cons (cdr e) rem)) target cnt))))
+         (if (xa-mac-q-or-vlit-p (car e))
+           (xa-mac-count-sym-loop rem target cnt)
+           (xa-mac-count-sym-loop (cons (car e) (cons (cdr e) rem)) target cnt)))
         (t (xa-mac-count-sym-loop rem target cnt))))))
 
 ;; Explicit-stack rewriter substituting the `else` placeholder symbol inside generated ADT `case` arms.
@@ -1459,10 +1466,9 @@
   (cond
     ((eq expr target) (xa-mac-subst-sym-cont rep target rep kstk))
     ((pairp expr)
-     (let ((hd (car expr)))
-       (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (str hd) "__xa_vec_lit")))
-         (xa-mac-subst-sym-cont expr target rep kstk)
-         (xa-mac-subst-sym-eval hd target rep (cons (list 0 (cdr expr)) kstk)))))
+     (if (xa-mac-q-or-vlit-p (car expr))
+       (xa-mac-subst-sym-cont expr target rep kstk)
+       (xa-mac-subst-sym-eval (car expr) target rep (cons (list 0 (cdr expr)) kstk))))
     (t (xa-mac-subst-sym-cont expr target rep kstk))))
 
 ;; Continuation step of `xa-mac-subst-sym-eval` rebuilding cons cells bottom-up.
