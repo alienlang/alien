@@ -148,34 +148,24 @@
         (t (values 1 0 0 nil)))))
   ;; Validates endpoints and weight/capacity in registers without allocating a Result or Edge.
   (def- (check-vals a b c) ((u a) (v b) (w c) (nl i64) (nr i64) (kind sym)) -> (values i64 i64 i64 bool)
-    (if (not (and (valid-vertex u nl) (valid-vertex v nr)))
-      (values 2 0 0 nil)
-      (let (((ui i64) (fix->i64 u))
-            ((vi i64) (fix->i64 v)))
+    (if (not (and (valid-vertex u nl) (valid-vertex v nr))) (values 2 0 0 nil)
+      (let (((ui i64) (fix->i64 u)) ((vi i64) (fix->i64 v)))
         (cond
           ((eq kind 'matching) (values 0 ui vi nil))
           ((eq kind 'capacity)
            (cond
-             ((fixnump w)
-              (let (((wi i64) (fix->i64 w)))
-                (if (fx>= wi 0) (values 0 ui vi (fx> wi 2147483647)) (values 3 0 0 nil))))
+             ((fixnump w) (let (((wi i64) (fix->i64 w))) (if (fx>= wi 0) (values 0 ui vi (fx> wi 2147483647)) (values 3 0 0 nil))))
              ((in-range w 0 9223372036854775807) (values 0 ui vi t))
              (t (values 3 0 0 nil))))
-          ((fixnump w)
-           (let (((wi i64) (fix->i64 w)))
-             (if (and (fx>= wi -1099511627776) (fx<= wi 1099511627776))
-               (values 0 ui vi (fx< wi 0)) (values 3 0 0 nil))))
+          ((fixnump w) (let (((wi i64) (fix->i64 w)))
+                         (if (and (fx>= wi -1099511627776) (fx<= wi 1099511627776)) (values 0 ui vi (fx< wi 0)) (values 3 0 0 nil))))
           (t (values 3 0 0 nil))))))
   ;; Error message for a nonzero row or container validation code.
   (def- input-err ((code i64) (kind sym)) -> str
     (case code
-      (1 "graph: malformed edge row")
-      (2 "graph: edge vertex out of range")
-      (3 (if (eq kind 'capacity)
-           "graph: capacity must be a nonnegative signed 64-bit integer"
-           "graph: edge weight out of range"))
-      (4 "graph: expected a proper list or vector of edges")
-      (else "graph: too many edges (limit 1000000)")))
+      (1 "graph: malformed edge row") (2 "graph: edge vertex out of range")
+      (3 (if (eq kind 'capacity) "graph: capacity must be a nonnegative signed 64-bit integer" "graph: edge weight out of range"))
+      (4 "graph: expected a proper list or vector of edges") (else "graph: too many edges (limit 1000000)")))
   ;; @opt-hot Self-tail-recursive Pass 1 over a list of 2- or 3-element edges (O(1) stack on Wasm32); flags: bit0=both, bit2=flag.
   (def- (scan-list a) ((off !i64-vec) (input a) (nl i64) (nr i64) (kind sym) (k i64) (flags i64)) -> !i64-vec
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
@@ -592,24 +582,18 @@
 
   ;; Sifts vertex v up in the bucket-0 binary min-heap st[b0 .. b0+sz) ordered by vertex ID.
   (def- g-rh-b0-up ((rh !i32-vec) (b0 i64) (i i64) (v i64)) -> !i32-vec
-    (if (fx= i 0)
-      (i32-vec-set rh b0 v)
+    (if (fx= i 0) (i32-vec-set rh b0 v)
       (let* ((p (fxshr (fx- i 1) 1)) (pv (i32-vec-ref rh (fx+ b0 p))))
-        (if (fx< v pv)
-          (g-rh-b0-up (i32-vec-set rh (fx+ b0 i) pv) b0 p v)
-          (i32-vec-set rh (fx+ b0 i) v)))))
+        (if (fx< v pv) (g-rh-b0-up (i32-vec-set rh (fx+ b0 i) pv) b0 p v) (i32-vec-set rh (fx+ b0 i) v)))))
 
   ;; Sifts vertex v down in the bucket-0 binary min-heap st[b0 .. b0+sz) ordered by vertex ID.
   (def- g-rh-b0-down ((rh !i32-vec) (b0 i64) (i i64) (sz i64) (v i64)) -> !i32-vec
     (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        (i32-vec-set rh (fx+ b0 i) v)
+      (if (fx>= l sz) (i32-vec-set rh (fx+ b0 i) v)
         (let* ((rr (fx+ l 1)) (lv (i32-vec-ref rh (fx+ b0 l)))
                (best (if (and (fx< rr sz) (fx< (i32-vec-ref rh (fx+ b0 rr)) lv)) rr l))
                (bv (i32-vec-ref rh (fx+ b0 best))))
-          (if (fx< bv v)
-            (g-rh-b0-down (i32-vec-set rh (fx+ b0 i) bv) b0 best sz v)
-            (i32-vec-set rh (fx+ b0 i) v))))))
+          (if (fx< bv v) (g-rh-b0-down (i32-vec-set rh (fx+ b0 i) bv) b0 best sz v) (i32-vec-set rh (fx+ b0 i) v))))))
 
   ;; Scans 128-word 16-bit bitmap cyclically starting at word g for up to left words; returns bucket index or -1.
   (def- dial-bm-scan ((st &i32-vec) (bm i64) (g i64) (left i64)) -> i64
@@ -618,85 +602,91 @@
         (if (fx> w 0) (fx+ (fxshl g 4) (i64-ctz w))
           (dial-bm-scan st bm (fxand (fx+ g 1) 127) (fx- left 1))))))
 
-  ;; Drains linked list of equal-distance vertices starting at v into bucket-0 min-heap st[b0..) using 4-int AoS next at 4*v+3.
-  (def- dial-drain ((st !i32-vec) (b0 i64) (sz-idx i64) (v i64) (sz i64)) -> !i32-vec
-    (if (fx< v 0)
-      (i32-vec-set st sz-idx sz)
-      (let* ((nx (i32-vec-ref st (fx+ (fxshl v 2) 3)))
-             ((st1 !i32-vec) (if (fx= sz 0) (i32-vec-set st b0 v) (g-rh-b0-up st b0 sz v))))
-        (dial-drain st1 b0 sz-idx nx (fx+ sz 1)))))
+  ;; Drains singly-linked bucket list starting at pool slot e into b0 min-heap, skipping stale entries (dist[v] != ncur).
+  (def- dial-drain ((st !i32-vec) (b0 i64) (sz-idx i64) (e i64) (sz i64) (ncur i64)) -> !i32-vec
+    (if (fx< e 0) (i32-vec-set st sz-idx sz)
+      (let ((v (i32-vec-ref st e)) (nx (i32-vec-ref st (fx+ e 1))))
+        (if (fx= (i32-vec-ref st (fxshl v 1)) ncur)
+          (dial-drain (if (fx= sz 0) (i32-vec-set st b0 v) (g-rh-b0-up st b0 sz v)) b0 sz-idx nx (fx+ sz 1) ncur)
+          (dial-drain st b0 sz-idx nx sz ncur)))))
 
   ;; Pushes vertex v into Dial bucket-0 min-heap on a zero-weight edge (kept out-of-line so dial-relax stays small and spill-free).
   (def- dial-b0-add ((st !i32-vec) (bm i64) (v i64)) -> !i32-vec
-    (let* ((sz-idx (fx+ bm 128)) (sz (i32-vec-ref st sz-idx)) (b0 (fx+ bm 129))
+    (let* ((sz-idx (fx+ bm 128)) (sz (i32-vec-ref st sz-idx)) (b0 (fx+ bm 132))
            ((st !i32-vec) (i32-vec-set st sz-idx (fx+ sz 1))))
       (if (fx= sz 0) (i32-vec-set st b0 v) (g-rh-b0-up st b0 sz v))))
 
-  ;; 6-GP-param #505-BCE Dial relaxation over 4-int AoS (dist, par, prev, next) at st[4*v..4*v+3] (1 cache line/vertex); ud=(u<<31)|du.
+  ;; 6-GP-param #505-BCE singly-linked lazy Dial relaxation over compact 2-int AoS (dist, par) at st[2*v..2*v+1] (half cache footprint!).
+  ;; Eliminates all decrease-key unlink misses and old-head prev writes via sequential 2-int pool; pauses into st[bm+130..131] on pool full.
   (def- dial-relax ((st !i32-vec) (to &i32-vec) (ws &i64-vec) (i i64) (end i64) (ud i64)) -> !i32-vec
     (if (fx>= i end) st
-      (let* ((du (fxand ud 2147483647)) (v (i32-vec-ref to i)) (v4 (fxshl v 2))
-             (z (fx+ du (i64-vec-ref ws i))) (dv (i32-vec-ref st v4)))
+      (let* ((du (fxand ud 2147483647)) (v (i32-vec-ref to i)) (v2 (fxshl v 1))
+             (z (fx+ du (i64-vec-ref ws i))) (dv (i32-vec-ref st v2)))
         (if (fx>= z dv)
           (dial-relax st to ws (fx+ i 1) end ud)
-          (let* ((n4 (i32-vec-ref st (fx- (len st) 1))) (bm (fx+ n4 2048))
-                 ((st !i32-vec) (i32-vec-set (i32-vec-set st v4 z) (fx+ v4 1) (fxshr ud 31)))
-                 ((st !i32-vec)
-                  (if (fx= dv 2147483647) st
-                    (let* ((pr (i32-vec-ref st (fx+ v4 2))) (nx (i32-vec-ref st (fx+ v4 3)))
-                           ((st !i32-vec) (if (fx>= nx 0) (i32-vec-set st (fx+ (fxshl nx 2) 2) pr) st)))
-                      (if (fx>= pr 0)
-                        (i32-vec-set st (fx+ (fxshl pr 2) 3) nx)
-                        (i32-vec-set st (fx+ n4 (fxand dv 2047)) nx)))))
-                 ((st !i32-vec)
-                  (if (fx= z du)
-                    (dial-b0-add st bm v)
-                    (let* ((nb (fxand z 2047)) (oh (i32-vec-ref st (fx+ n4 nb)))
-                           ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set st (fx+ n4 nb) v) (fx+ v4 2) -1) (fx+ v4 3) oh)))
-                      (if (fx>= oh 0)
-                        (i32-vec-set st (fx+ (fxshl oh 2) 2) v)
-                        (let* ((i0 (fx+ bm (fxshr nb 4))) (w0 (i32-vec-ref st i0)))
-                          (i32-vec-set st i0 (fxor w0 (fxshl 1 (fxand nb 15))))))))))
-            (dial-relax st to ws (fx+ i 1) end ud))))))
+          (let* ((sl (i32-vec-len st)) (n2 (i32-vec-ref st (fx- sl 1))) (bm (fx+ n2 2048)))
+            (if (fx= z du)
+              (let (((st !i32-vec) (dial-b0-add (i32-vec-set (i32-vec-set st v2 z) (fx+ v2 1) (fxshr ud 31)) bm v)))
+                (dial-relax st to ws (fx+ i 1) end ud))
+              (let ((pp (i32-vec-ref st (fx+ bm 129))))
+                (if (fx>= (fx+ pp 2) (fx- sl 1))
+                  (i32-vec-set (i32-vec-set st (fx+ bm 130) i) (fx+ bm 131) (fxshr ud 31))
+                  (let* ((nb (fxand z 2047)) (oh (i32-vec-ref st (fx+ n2 nb)))
+                         ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st v2 z)
+                                          (fx+ v2 1) (fxshr ud 31)) pp v) (fx+ pp 1) oh) (fx+ bm 129) (fx+ pp 2))
+                                          (fx+ n2 nb) pp))
+                         ((st !i32-vec)
+                          (if (fx>= oh 0) st
+                            (let* ((i0 (fx+ bm (fxshr nb 4))) (w0 (i32-vec-ref st i0)))
+                              (i32-vec-set st i0 (fxor w0 (fxshl 1 (fxand nb 15))))))))
+                    (dial-relax st to ws (fx+ i 1) end ud))))))))))
 
-  ;; 6-GP-param Dial Dijkstra driver over 32-bit CSR + 4-int AoS vertex state + direct singleton-bucket relaxation.
+  ;; 6-GP-param singly-linked lazy Dial Dijkstra driver over 32-bit CSR + 2-int AoS; pauses to dial-driver if pool fills.
   (def- dial-loop ((st !i32-vec) (off &i32-vec) (to &i32-vec) (ws &i64-vec) (n i64) (cur i64)) -> !i32-vec
-    (let* ((n4 (fxshl n 2)) (bm (fx+ n4 2048)) (sz-idx (fx+ bm 128)) (b0 (fx+ bm 129))
+    (let* ((n2 (fxshl n 1)) (bm (fx+ n2 2048)) (sz-idx (fx+ bm 128)) (b0 (fx+ bm 132))
            (sz (i32-vec-ref st sz-idx)))
       (if (fx> sz 0)
         (let* ((u (i32-vec-ref st b0)) (nsz (fx- sz 1))
                (lv (if (fx= nsz 0) 0 (i32-vec-ref st (fx+ b0 nsz))))
-               ((st0 !i32-vec)
-                (cond
-                  ((fx= nsz 0) st)
-                  ((fx= nsz 1) (i32-vec-set st b0 lv))
-                  (t (g-rh-b0-down st b0 0 nsz lv))))
+               ((st0 !i32-vec) (cond ((fx= nsz 0) st) ((fx= nsz 1) (i32-vec-set st b0 lv)) (t (g-rh-b0-down st b0 0 nsz lv))))
                ((st1 !i32-vec) (i32-vec-set st0 sz-idx nsz))
                (s (i32-vec-ref off u)) (e (i32-vec-ref off (fx+ u 1)))
                ((st2 !i32-vec) (if (fx< s e) (dial-relax st1 to ws s e (fxor (fxshl u 31) cur)) st1)))
-          (dial-loop st2 off to ws n cur))
+          (if (fx>= (i32-vec-ref st2 (fx+ bm 130)) 0) st2 (dial-loop st2 off to ws n cur)))
         (let* ((cb (fxand cur 2047)) (g (fxshr cb 4)) (w0 (fxshr (i32-vec-ref st (fx+ bm g)) (fxand cb 15)))
                (delta (if (fx> w0 0) (i64-ctz w0)
                         (let ((nb (dial-bm-scan st bm (fxand (fx+ g 1) 127) 128)))
                           (if (fx< nb 0) -1 (fxand (fx- nb cb) 2047))))))
           (if (fx< delta 0) st
-            (let* ((ncur (fx+ cur delta)) (b (fxand ncur 2047)) (hd (i32-vec-ref st (fx+ n4 b)))
+            (let* ((ncur (fx+ cur delta)) (b (fxand ncur 2047)) (hd (i32-vec-ref st (fx+ n2 b)))
                    (i0 (fx+ bm (fxshr b 4))) (nw (fxand (i32-vec-ref st i0) (fxxor -1 (fxshl 1 (fxand b 15)))))
-                   ((st1 !i32-vec) (i32-vec-set (i32-vec-set st (fx+ n4 b) -1) i0 nw)))
+                   ((st1 !i32-vec) (i32-vec-set (i32-vec-set st (fx+ n2 b) -1) i0 nw)))
               (if (fx< hd 0)
                 (dial-loop st1 off to ws n ncur)
-                (let ((nx (i32-vec-ref st1 (fx+ (fxshl hd 2) 3))))
-                  (cond
-                    ((fx< nx 0)
-                     (let* ((s (i32-vec-ref off hd)) (e (i32-vec-ref off (fx+ hd 1)))
-                            ((st2 !i32-vec) (if (fx< s e) (dial-relax st1 to ws s e (fxor (fxshl hd 31) ncur)) st1)))
-                       (dial-loop st2 off to ws n ncur)))
-                    ((fx< (i32-vec-ref st1 (fx+ (fxshl nx 2) 3)) 0)
-                     (let ((u0 (if (fx< hd nx) hd nx)) (u1 (if (fx< hd nx) nx hd)))
-                       (dial-loop (i32-vec-set (i32-vec-set (i32-vec-set st1 b0 u0) (fx+ b0 1) u1) sz-idx 2)
-                         off to ws n ncur)))
-                    (t (dial-loop (dial-drain st1 b0 sz-idx hd 0) off to ws n ncur)))))))))))
+                (let ((v (i32-vec-ref st1 hd)) (nx (i32-vec-ref st1 (fx+ hd 1))))
+                  (if (fx< nx 0)
+                    (if (not (fx= (i32-vec-ref st1 (fxshl v 1)) ncur))
+                      (dial-loop st1 off to ws n ncur)
+                      (let* ((s (i32-vec-ref off v)) (e (i32-vec-ref off (fx+ v 1)))
+                             ((st2 !i32-vec) (if (fx< s e) (dial-relax st1 to ws s e (fxor (fxshl v 31) ncur)) st1)))
+                        (if (fx>= (i32-vec-ref st2 (fx+ bm 130)) 0) st2 (dial-loop st2 off to ws n ncur))))
+                    (dial-loop (dial-drain st1 b0 sz-idx hd 0 ncur) off to ws n ncur))))))))))
 
+  ;; Copies src[i..end) into a grown Dial state vector dst when the sequential entry pool overflows.
+  (def- copy-i32-span ((src &i32-vec) (dst !i32-vec) (i i64) (end i64)) -> !i32-vec
+    (if (fx>= i end) dst (copy-i32-span src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) end)))
+  ;; Outer grow-capable wrapper around dial-loop; sizes growth to fit all remaining edges of paused vertex u so resume never re-pauses.
+  (def- dial-run ((st !i32-vec) (off &i32-vec) (to &i32-vec) (ws &i64-vec) (n i64) (cur i64)) -> !i32-vec
+    (let* (((st1 !i32-vec) (dial-loop st off to ws n cur))
+           (n2 (fxshl n 1)) (bm (fx+ n2 2048)) (ri (i32-vec-ref st1 (fx+ bm 130))))
+      (if (fx< ri 0) st1
+        (let* ((u (i32-vec-ref st1 (fx+ bm 131))) (du (i32-vec-ref st1 (fxshl u 1)))
+               (e (i32-vec-ref off (fx+ u 1))) (old-len (i32-vec-len st1))
+               (need (fx+ old-len (fx+ (fxshl (fx- e ri) 1) 16))) (dbl (fx+ (fxshl old-len 1) 16))
+               (new-len (if (fx> need dbl) need dbl))
+               ((st2 !i32-vec) (i32-vec-set (i32-vec-set (copy-i32-span st1 (i32-vec-make new-len -1) 0 (fx- old-len 1))
+                                              (fx- new-len 1) n2) (fx+ bm 130) -1)))
+          (dial-run (dial-relax st2 to ws ri e (fxor (fxshl u 31) du)) off to ws n du)))))
   ;; Scalar fallback/tail validator for Dijkstra weights ws[i..arcs) in [0, 1e12]; returns -1 invalid/neg, 0 Dial, 1 wide.
   (def- weights-dijk-s ((ws &i64-vec) (i i64) (arcs i64) (wide i64)) -> i64
     (if (fx>= i arcs) wide
@@ -705,24 +695,20 @@
           ((and (fixnump w) (fx>= w 0) (fx<= w 2047)) (weights-dijk-s ws (fx+ i 1) arcs wide))
           ((and (fixnump w) (fx> w 2047) (fx<= w 1099511627776)) (weights-dijk-s ws (fx+ i 1) arcs 1))
           (t -1)))))
-
   ;; Validates Dijkstra weights ws[0..arcs) in [0, 1e12]; returns -1 invalid/neg, 0 all <= 2047 (Dial), 1 wide.
   (def- weights-dijk-scan ((ws &i64-vec) (i i64) (arcs i64) (wide i64)) -> i64
     (weights-dijk-s ws (i64-mask-zero-u4 ws i (fxand arcs -4) -2048) arcs 0))
-
-  ;; Initializes 4-int AoS Dial distances st[4*i] = 2147483647 (parent, prev, next stay -1).
+  ;; Initializes 2-int AoS Dial distances st[2*i] = 2147483647 (parent stays -1).
   (def- init-dial-aos ((st !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (if (fx>= i end) st (init-dial-aos (i32-vec-set st i 2147483647) (fx+ i 4) end)))
-
-  ;; Copies 4-int AoS Dial distances src[4*i] into public 64-bit vector, mapping 2147483647 sentinel to graph-infinity.
+    (if (fx>= i end) st (init-dial-aos (i32-vec-set st i 2147483647) (fx+ i 2) end)))
+  ;; Copies 2-int AoS Dial distances src[2*i] into public 64-bit vector, mapping 2147483647 sentinel to graph-infinity.
   (def- copy-dial-dist ((src &i32-vec) (dst !i64-vec) (i i64) (n i64) (inf i64)) -> !i64-vec
     (if (fx>= i n) dst
-      (let ((d (i32-vec-ref src (fxshl i 2))))
+      (let ((d (i32-vec-ref src (fxshl i 1))))
         (copy-dial-dist src (i64-vec-set dst i (if (fx= d 2147483647) inf d)) (fx+ i 1) n inf))))
-
-  ;; Copies 4-int AoS Dial parents src[4*i + 1] into public 64-bit vector.
+  ;; Copies 2-int AoS Dial parents src[2*i + 1] into public 64-bit vector.
   (def- copy-dial-par ((src &i32-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (copy-dial-par src (i64-vec-set dst i (i32-vec-ref src (fx+ (fxshl i 2) 1))) (fx+ i 1) n)))
+    (if (fx>= i n) dst (copy-dial-par src (i64-vec-set dst i (i32-vec-ref src (fx+ (fxshl i 1) 1))) (fx+ i 1) n)))
 
   ;; Lexicographic (distance, vertex) comparator for general 64-bit-weight Dijkstra heap.
   (def- wide-lt ((m &i64-vec) (a i64) (b i64)) -> bool
@@ -790,13 +776,15 @@
                     (cond
                       ((fx< st-w 0) (res/Err "graph: Dijkstra requires nonnegative weights"))
                       ((fx= st-w 0)
-                       (let* ((n4 (fxshl n 2)) (bm (fx+ n4 2048)) (sz-idx (fx+ bm 128)) (b0 (fx+ bm 129))
-                              ((st !i32-vec) (i32-vec-make (fx+ (fx* 5 n) 2178) -1))
-                              ((st !i32-vec) (init-dial-aos st 0 n4))
+                       (let* ((n2 (fxshl n 1)) (bm (fx+ n2 2048)) (sz-idx (fx+ bm 128)) (b0 (fx+ bm 132))
+                              (pool0 (fx+ b0 n)) (pcap (let ((c1 (fxshl (fx+ arcs 2) 1)) (c2 (fx+ (fxshl n 2) 4096))) (if (fx< c1 c2) c1 c2)))
+                              (tot (fx+ (fx+ pool0 pcap) 1))
+                              ((st !i32-vec) (i32-vec-make tot -1))
+                              ((st !i32-vec) (init-dial-aos st 0 n2))
                               ((st !i32-vec) (fill-i32-span st bm sz-idx 0))
-                              ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st (fxshl src 2) 0) b0 src) sz-idx 1)
-                                               (fx+ (fx* 5 n) 2177) n4))
-                              (done (dial-loop st off to ws n 0)))
+                              ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st (fxshl src 1) 0) b0 src)
+                                               sz-idx 1) (fx+ bm 129) pool0) (fx- tot 1) n2))
+                              (done (dial-run st off to ws n 0)))
                          (res/Ok (make-paths src (copy-dial-dist done (i64-vec-make n 0) 0 n (graph-infinity))
                                    (copy-dial-par done (i64-vec-make n 0) 0 n)))))
                       (t (res/Ok (wide-run off to ws n src))))))))))))
@@ -956,10 +944,10 @@
                     (next-size (i32-vec-ref m (fxshl n 1))))
                (topo-loop off to n m next-size (fx+ emitted 1) (cons u rev))))))))
 
-  ;; 6-GP-param Kahn topological sort writing vertex IDs directly into an !i64-vec over 32-bit CSR.
+  ;; 6-GP-param Kahn topological sort writing vertex IDs directly into !i64-vec using typed i64-vec-len (zero rt_b_len!).
   (def- topo-loop-vec ((off &i32-vec) (to &i32-vec) (m !i32-vec) (out !i64-vec) (size i64)
                        (emitted i64)) -> (res/Result i64-vec str)
-    (let ((n (len out)))
+    (let ((n (i64-vec-len out)))
       (cond
         ((fx= emitted n) (res/Ok out))
         ((fx= size 0) (res/Err (topo-cycle-err off to m n)))
@@ -1006,8 +994,7 @@
       (let* ((v (i32-vec-ref to i)) (v3 (fx+ (fxshl v 1) v)) (dv (i32-vec-ref m v3)))
         (cond
           ((fx< dv 0) (fxor (fxshl i 19) low))
-          ((and (fx< dv low) (fx< (i32-vec-ref m (fx+ v3 2)) 0))
-           (scc-scan m to (fx+ i 1) end dv))
+          ((and (fx< dv low) (fx< (i32-vec-ref m (fx+ v3 2)) 0)) (scc-scan m to (fx+ i 1) end dv))
           (t (scc-scan m to (fx+ i 1) end low))))))
 
   ;; 6-GP-param zero-alloc Tarjan DFS step over 3-int AoS (disc, low, comp) + interleaved (frame, cursor) at 4n+2d; ad=(active<<18)|(depth+1).
@@ -1106,8 +1093,10 @@
         (if (fx< cu 0)
           (scc-walk-mins off to n m root nt na -1)
           (let ((top (fx- na 1)))
-            (bind ((start i64) (minv i64)) (scc-find-min m (fx* 3 n) top cu n)
-              (scc-walk-mins off to n (scc-stamp-min m n top start minv) root nt start nd)))))))
+            (if (fx= (i32-vec-ref m (fx+ (fx* 3 n) top)) cu)
+              (scc-walk-mins off to n (i32-vec-set m (fx+ (fx+ (fxshl cu 1) cu) 2) cu) root nt top nd)
+              (bind ((start i64) (minv i64)) (scc-find-min m (fx* 3 n) top cu n)
+                (scc-walk-mins off to n (scc-stamp-min m n top start minv) root nt start nd))))))))
 
   ;; Zero-alloc Tarjan SCC returning each vertex's canonical component identity (smallest vertex ID in its SCC).
   (def graph-tarjan-scc-mins ((g Graph)) -> (res/Result i64-vec str)
@@ -1248,31 +1237,15 @@
             (mst-select to ws arcs slot m (dsu-link p a b) (fx+ idx 1) end (fx- count 1) (fx+ weight w)
               (cons (vec u v w) rev)))))))
 
-  ;; 6-GP-param zero-spill fused Kruskal over sorted packed edge indices (p[0..n) DSU, p[n..2n) selected edge IDs, p[2n] count, p[2n+1] slot).
-  ;; Inlines depth-0/1/2 path halving + union-by-rank, eliminating 99.9% of dsu-find calls and 50k out-of-line calls; ik = (k << 24) | i.
+  ;; General fallback Kruskal over sorted edge indices ord[i..end) for m < 4096 or weights outside [0..2047]; ik=(k<<24)|i.
   (def- mst-kruskal-run ((p !i32-vec) (ord &i32-vec) (u &i32-vec) (v &i32-vec) (ik i64) (end i64)) -> !i32-vec
     (let* ((n (fxshr (fx- (len p) 2) 1)) (k (fxshr ik 24)) (i (fxand ik 16777215)))
-      (if (or (fx>= i end) (fx>= k (fx- n 1)))
-        (i32-vec-set p (fxshl n 1) k)
-        (let* ((slot (fx+ (fxshl n 1) 1))
-               (e (i32-vec-ref ord i)) (a0 (i32-vec-ref u e)) (b0 (i32-vec-ref v e))
-               (pa (i32-vec-ref p a0)) (pa2 (if (fx< pa 0) -1 (i32-vec-ref p pa)))
-               (pa3 (if (fx< pa2 0) -1 (i32-vec-ref p pa2)))
-               ((p !i32-vec) (cond ((fx< pa2 0) p) ((fx< pa3 0) (i32-vec-set p a0 pa2)) (t (dsu-find p pa3 a0 slot))))
-               (a (cond ((fx< pa 0) a0) ((fx< pa2 0) pa) ((fx< pa3 0) pa2) (t (i32-vec-ref p slot))))
-               (pb (i32-vec-ref p b0)) (pb2 (if (fx< pb 0) -1 (i32-vec-ref p pb)))
-               (pb3 (if (fx< pb2 0) -1 (i32-vec-ref p pb2)))
-               ((p !i32-vec) (cond ((fx< pb2 0) p) ((fx< pb3 0) (i32-vec-set p b0 pb2)) (t (dsu-find p pb3 b0 slot))))
-               (b (cond ((fx< pb 0) b0) ((fx< pb2 0) pb) ((fx< pb3 0) pb2) (t (i32-vec-ref p slot)))))
-          (if (fx= a b)
-            (mst-kruskal-run p ord u v (fx+ ik 1) end)
-            (let* ((ra (i32-vec-ref p a)) (rb (i32-vec-ref p b))
-                   ((p !i32-vec)
-                    (cond
-                      ((fx< ra rb) (i32-vec-set p b a))
-                      ((fx> ra rb) (i32-vec-set p a b))
-                      (t (i32-vec-set (i32-vec-set p b a) a (fx- ra 1))))))
-              (mst-kruskal-run (i32-vec-set p (fx+ n k) e) ord u v (fx+ ik 16777217) end)))))))
+      (if (or (fx>= i end) (fx>= k (fx- n 1))) (i32-vec-set p (fxshl n 1) k)
+        (let* ((slot (fx+ (fxshl n 1) 1)) (e (i32-vec-ref ord i))
+               ((p !i32-vec) (dsu-find p (i32-vec-ref u e) (i32-vec-ref u e) slot)) (a (i32-vec-ref p slot))
+               ((p !i32-vec) (dsu-find p (i32-vec-ref v e) (i32-vec-ref v e) slot)) (b (i32-vec-ref p slot)))
+          (if (fx= a b) (mst-kruskal-run p ord u v (fx+ ik 1) end)
+            (mst-kruskal-run (i32-vec-set (dsu-link p a b) (fx+ n k) e) ord u v (fx+ ik 16777217) end))))))
 
   ;; Materializes MST edge list in ascending selection order on demand by walking p[n+k-1 .. n] backward.
   (def- mst-build-edges ((u &i32-vec) (v &i32-vec) (w &i64-vec) (p &i32-vec) (n i64)
@@ -1287,32 +1260,72 @@
     (if (fx>= i end) acc
       (mst-sum-w w p n (fx+ i 1) end (fx+ acc (i64-vec-ref w (i32-vec-ref p (fx+ n i)))))))
 
-  ;; 6-GP-param zero-spill PTW histogram of pre-validated weights w[0..m) in [0..2047] into buf[m+2..m+2049].
-  ;; fxand proves unboxed fixnum wt, eliminating rt_b_i64_vec_ref + rt_x64_wr_slow + rt_fbip_i32_vec_set on all m edges!
-  (def- mst-count-direct ((buf !i32-vec) (u &i32-vec) (v &i32-vec) (w &i64-vec) (i i64) (m i64)) -> !i32-vec
-    (cond
-      ((fx>= i m) buf)
-      ((fx= (i32-vec-ref u i) (i32-vec-ref v i))
-       (mst-count-direct buf u v w (fx+ i 1) m))
-      (t
-       (let ((j (fx+ (fx+ m 2) (fxand (i64-vec-ref w i) 2047))))
-         (mst-count-direct (i32-vec-set buf j (fx+ (i32-vec-ref buf j) 1)) u v w (fx+ i 1) m)))))
+  ;; 6-GP-param zero-spill PTW+uiv2+BCE Kruskal over packed 56-bit edges (e<<36)|(u<<18)|v in ord[i..end) (0 u/v/w misses!).
+  ;; Stores updated picked count k at p[2n] on exit so outer mst-kruskal-buckets sums tot += wt*(k1-k0) with 0 inner-loop cost.
+  (def- mst-kruskal-p64 ((p !i32-vec) (ord &i64-vec) (i i64) (end i64) (k i64) (n i64)) -> !i32-vec
+    (if (or (fx>= i end) (fx>= k (fx- n 1)))
+      (i32-vec-set p (fxshl n 1) k)
+      (let* ((slot (fx+ (fxshl n 1) 1)) (pk (i64-vec-ref ord i))
+             (a0 (fxand (fxshr pk 18) 262143)) (b0 (fxand pk 262143))
+             (pa (i32-vec-ref p a0)) (pb (i32-vec-ref p b0))
+             (pa2 (if (fx< pa 0) -1 (i32-vec-ref p pa))) (pb2 (if (fx< pb 0) -1 (i32-vec-ref p pb)))
+             (pa3 (if (fx< pa2 0) -1 (i32-vec-ref p pa2))) (pb3 (if (fx< pb2 0) -1 (i32-vec-ref p pb2)))
+             ((p !i32-vec) (cond ((fx< pa2 0) p) ((fx< pa3 0) (i32-vec-set p a0 pa2)) (t (dsu-find p pa3 a0 slot))))
+             (a (cond ((fx< pa 0) a0) ((fx< pa2 0) pa) ((fx< pa3 0) pa2) (t (i32-vec-ref p slot))))
+             ((p !i32-vec) (cond ((fx< pb2 0) p) ((fx< pb3 0) (i32-vec-set p b0 pb2)) (t (dsu-find p pb3 b0 slot))))
+             (b (cond ((fx< pb 0) b0) ((fx< pb2 0) pb) ((fx< pb3 0) pb2) (t (i32-vec-ref p slot)))))
+        (if (fx= a b)
+          (mst-kruskal-p64 p ord (fx+ i 1) end k n)
+          (let* ((ra (i32-vec-ref p a)) (rb (i32-vec-ref p b))
+                 ((p !i32-vec) (cond ((fx< ra rb) (i32-vec-set p b a)) ((fx> ra rb) (i32-vec-set p a b))
+                                     (t (i32-vec-set (i32-vec-set p b a) a (fx- ra 1))))))
+            (mst-kruskal-p64 (i32-vec-set p (fx+ n k) (fxshr pk 36)) ord (fx+ i 1) end (fx+ k 1) n))))))
 
-  ;; Prefix-sums direct counting bins buf[i..end) in place and stores total non-loop count at buf[slot].
-  (def- mst-starts-direct ((buf !i32-vec) (i i64) (end i64) (sum i64) (slot i64)) -> !i32-vec
-    (if (fx>= i end) (i32-vec-set buf slot sum)
-      (let ((next (fx+ sum (i32-vec-ref buf i))))
-        (mst-starts-direct (i32-vec-set buf i sum) (fx+ i 1) end next slot))))
+  ;; Outer bucket driver calling mst-kruskal-p64 per non-empty weight bucket wt in [0..2047] and accumulating tot += wt*(k1-k0).
+  (def- mst-kruskal-buckets ((p !i32-vec) (ord &i64-vec) (ends &i32-vec) (wt i64) (i i64) (k i64) (n i64) (tot i64)) -> (values i32-vec i64)
+    (if (or (fx>= wt 2048) (fx>= k (fx- n 1)))
+      (values (i32-vec-set p (fxshl n 1) k) tot)
+      (let ((end (i32-vec-ref ends wt)))
+        (if (fx<= end i)
+          (mst-kruskal-buckets p ord ends (fx+ wt 1) i k n tot)
+          (let* (((p1 !i32-vec) (mst-kruskal-p64 p ord i end k n)) (k1 (i32-vec-ref p1 (fxshl n 1))))
+            (mst-kruskal-buckets p1 ord ends (fx+ wt 1) end k1 n (fx+ tot (fx* wt (fx- k1 k)))))))))
 
-  ;; 6-GP-param zero-spill PTW direct scatter of non-loop edge indices 0..m-1 into sorted buf[0..cnt) by weight w[i] in [0..2047].
-  (def- mst-scatter-direct ((buf !i32-vec) (u &i32-vec) (v &i32-vec) (w &i64-vec) (i i64) (m i64)) -> !i32-vec
+  ;; 6-GP-param zero-spill PTW histogram of pre-validated weights w[0..m) in [0..2047] into 8KB L1-resident bins[0..2047].
+  (def- mst-count-direct ((bins !i32-vec) (u &i32-vec) (v &i32-vec) (w &i64-vec) (i i64) (m i64)) -> !i32-vec
     (cond
-      ((fx>= i m) buf)
-      ((fx= (i32-vec-ref u i) (i32-vec-ref v i))
-       (mst-scatter-direct buf u v w (fx+ i 1) m))
-      (t
-       (let* ((j (fx+ (fx+ m 2) (fxand (i64-vec-ref w i) 2047))) (pos (i32-vec-ref buf j)))
-         (mst-scatter-direct (i32-vec-set (i32-vec-set buf pos i) j (fx+ pos 1)) u v w (fx+ i 1) m)))))
+      ((fx>= i m) bins)
+      ((fx= (i32-vec-ref u i) (i32-vec-ref v i)) (mst-count-direct bins u v w (fx+ i 1) m))
+      (t (let ((wt (fxand (i64-vec-ref w i) 2047)))
+           (mst-count-direct (i32-vec-set bins wt (fx+ (i32-vec-ref bins wt) 1)) u v w (fx+ i 1) m)))))
+
+  ;; Prefix-sums 8KB L1 counts[0..2047] into starts (bins[0..2047]) and ends (bins[2048..4095]), storing total at bins[4096].
+  (def- mst-prefix-bins ((bins !i32-vec) (b i64) (sum i64)) -> !i32-vec
+    (if (fx>= b 2048) (i32-vec-set bins 4096 sum)
+      (let ((next (fx+ sum (i32-vec-ref bins b))))
+        (mst-prefix-bins (i32-vec-set (i32-vec-set bins b sum) (fx+ b 2048) next) (fx+ b 1) next))))
+  ;; 6-GP-param zero-spill PTW+uiv2+BCE single-store scatter into ord64 using 8KB L1-resident !i32-vec bins ((len u) LICM-hoisted!).
+  (def- mst-scatter-p64 ((ord !i64-vec) (bins !i32-vec) (u &i32-vec) (v &i32-vec) (w &i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len u)) ord
+      (let ((ui (i32-vec-ref u i)) (vi (i32-vec-ref v i)))
+        (if (fx= ui vi) (mst-scatter-p64 ord bins u v w (fx+ i 1))
+          (let* ((wt (fxand (i64-vec-ref w i) 2047)) (pos (i32-vec-ref bins wt))
+                 (pk (fxor (fxshl i 36) (fxor (fxshl ui 18) vi))))
+            (mst-scatter-p64 (i64-vec-set ord pos pk) (i32-vec-set bins wt (fx+ pos 1)) u v w (fx+ i 1)))))))
+  ;; Copies ends[0..2047] from bins[2048..4095] into fresh 8KB !i32-vec before bins[0..2047] is consumed by mst-scatter-p64.
+  (def- mst-copy-ends ((src &i32-vec) (dst !i32-vec) (b i64)) -> !i32-vec
+    (if (fx>= b 2048) dst (mst-copy-ends src (i32-vec-set dst b (i32-vec-ref src (fx+ b 2048))) (fx+ b 1))))
+  ;; Packed 56-bit Kruskal fast path for w in [0..2047] (0 random u[e]/v[e]/w[e] misses, 0 mst-sum-w pass, 8KB L1 i32 bins).
+  (def- mst-packed-fast ((ni i64) (u i32-vec) (v i32-vec) (w i64-vec) (m i64)) -> Mst
+    (let* (((bins !i32-vec) (mst-prefix-bins (mst-count-direct (i32-vec-make 4097 0) u v w 0 m) 0 0))
+           (cnt (i32-vec-ref bins 4096)))
+      (if (fx= cnt 0) (mst-eager 0 nil ni)
+        (let* ((ends (mst-copy-ends bins (i32-vec-make 2048 0) 0))
+               (ord (mst-scatter-p64 (i64-vec-make cnt 0) bins u v w 0)))
+          (bind ((done i32-vec) (tot i64))
+                (mst-kruskal-buckets (i32-vec-make (fx+ (fxshl ni 1) 2) -1) ord ends 0 0 0 ni 0)
+            (let ((picked (i32-vec-ref done (fxshl ni 1))))
+              (make-mst tot nil (fx- ni picked) u v w done ni picked)))))))
 
   ;; 5-GP-param zero-spill #505-BCE weight range + min/max scanner for packed MST; returns (ok, lo, hi).
   (def- mst-w-bounds ((w &i64-vec) (i i64) (m i64) (lo i64) (hi i64)) -> (values bool i64 i64)
@@ -1363,16 +1376,7 @@
              (t
               (if (not (fx= (weights-dijk-scan w 0 m 0) 0))
                 (mst-packed-general ni u v w m)
-                (let* ((bins (fx+ m 2))
-                       ((buf !i32-vec) (mst-count-direct (i32-vec-make (fx+ m 2050) 0) u v w 0 m))
-                       ((buf !i32-vec) (mst-starts-direct buf bins (fx+ bins 2048) 0 m))
-                       (cnt (i32-vec-ref buf m)))
-                  (if (fx= cnt 0)
-                    (res/Ok (mst-eager 0 nil ni))
-                    (let* ((ord (mst-scatter-direct buf u v w 0 m))
-                           (done (mst-kruskal-run (i32-vec-make (fx+ (fxshl ni 1) 2) -1) ord u v 0 cnt))
-                           (picked (i32-vec-ref done (fxshl ni 1))))
-                      (res/Ok (make-mst (mst-sum-w w done ni 0 picked 0) nil (fx- ni picked) u v w done ni picked)))))))))))))
+                (res/Ok (mst-packed-fast ni u v w m))))))))))
 
   ;; Rejects directed, malformed, or unweighted input rather than silently projecting or trapping.
   (def graph-kruskal-mst ((g Graph)) -> (res/Result Mst str)
@@ -1925,7 +1929,7 @@
           (fx+ i 1) n))))
 
   ;; 6-GP-param zero-spill PTW single-buffer scatter into 3-int AoS (to, cap, rev) st[base..reb) + re[reb..reb+m).
-  ;; Pre-scaled cursors st[a]=p3 and st[n+b]=q3 cut random DRAM misses in half (2 cache lines vs 4 per edge!).
+  ;; Skips redundant rev cap=0 store because graph-dinic-max-flow-packed zero-initializes st and each slot is written once.
   (def- scatter-flow32-loop ((st !i32-vec) (u &i32-vec) (v &i32-vec) (cap &i64-vec) (e i64) (m i64)) -> !i32-vec
     (if (fx>= e m) st
       (let* ((sl (len st)) (n (i32-vec-ref st (fx- sl 2))) (reb (i32-vec-ref st (fx- sl 1)))
@@ -1933,7 +1937,7 @@
              (p3 (i32-vec-ref st a)) ((st !i32-vec) (i32-vec-set st a (fx+ p3 3)))
              (nb (fx+ n b)) (q3 (i32-vec-ref st nb)) ((st !i32-vec) (i32-vec-set st nb (fx+ q3 3)))
              ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set st p3 b) (fx+ p3 1) w) (fx+ p3 2) q3))
-             ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set st q3 a) (fx+ q3 1) 0) (fx+ q3 2) p3)))
+             ((st !i32-vec) (i32-vec-set (i32-vec-set st q3 a) (fx+ q3 2) p3)))
         (scatter-flow32-loop (i32-vec-set st (fx+ reb e) (fx+ q3 1)) u v cap (fx+ e 1) m))))
 
   ;; Maximum s-t flow directly over packed edge arrays with 6-GP 3-int AoS single-buffer scatter + 2-phase HLPP.

@@ -30,25 +30,26 @@
   ;; Appends the low 32 bits in network byte order with one inline builder store.
   (defmacro put32 (sb x) `(strbuf-push-u32! ,sb (swap32 ,x)))
 
-  ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 7-byte SWAR ASCII skips and inline 2/3-byte checks.
+  ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 7-byte SWAR ASCII skips, ctz jump, and inline 2/3-byte checks.
   (def- mp-utf8-loop ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx<= (fx+ i 7) end)
-       (let ((w (bytes-u56-at s i)))
-         (cond
-           ((fx= (fxand w 36170086419038336) 0) (mp-utf8-loop s (fx+ i 7) end))
-           ((fx= (fxand w 2155905152) 0) (mp-utf8-loop s (fx+ i 4) end))
-           (t (let ((b (fxand w 255)))
-                (cond
-                  ((fx< b 128) (mp-utf8-loop s (fx+ i 1) end))
-                  ((and (fx>= b 194) (fx<= b 223))
-                   (and (fx= (fxand (fxshr w 8) 192) 128) (mp-utf8-loop s (fx+ i 2) end)))
-                  ((and (fx>= b 224) (fx<= b 239))
-                   (let ((b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
-                     (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
-                          (or (not (fx= b 224)) (fx>= b1 160)) (or (not (fx= b 237)) (fx< b1 160))
-                          (mp-utf8-loop s (fx+ i 3) end))))
-                  (t (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (mp-utf8-loop s (fx+ i k) end))))))))))
+       (let* ((w (bytes-u56-at s i)) (hi (fxand w 36170086419038336)))
+         (if (fx= hi 0)
+           (mp-utf8-loop s (fx+ i 7) end)
+           (let ((skip (fxshr (i64-ctz hi) 3)))
+             (if (fx> skip 0)
+               (mp-utf8-loop s (fx+ i skip) end)
+               (let ((b (fxand w 255)))
+                 (cond
+                   ((and (fx>= b 194) (fx<= b 223))
+                    (and (fx= (fxand (fxshr w 8) 192) 128) (mp-utf8-loop s (fx+ i 2) end)))
+                   ((and (fx>= b 224) (fx<= b 239))
+                    (let ((b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
+                      (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                           (or (not (fx= b 224)) (fx>= b1 160)) (or (not (fx= b 237)) (fx< b1 160))
+                           (mp-utf8-loop s (fx+ i 3) end))))
+                   (t (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (mp-utf8-loop s (fx+ i k) end)))))))))))
       ((fx>= i end) t)
       (t (let ((rem (fx- end i)))
            (or (cond ((fx>= rem 4) (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
@@ -592,15 +593,18 @@
             ((3 4) (values (fx- ptop 2) pprev sd1))
             (else (values 5 -1 sd1)))))))
 
-  ;; Tail-called cold completion allocating MpTapeRes outside mp-tape-loop so the hot loop stays 100% zero-alloc.
-  (def- mp-tape-finish ((tv !i64-vec) (stk !i32-vec) (p1 i64) (limit i64) (ti1 i64) (sz1 i64) (left1 i64) (sp-d i64)) -> (values (? MpTapeRes) i64)
-    (if (not (fx= p1 limit)) (values nil -9)
-      (values (make-mptaperes tv ti1 sz1 (fx- (i32-vec-ref stk 0) left1) (fxand (fxshr sp-d 18) 255) (fxand (fxshr sp-d 34) 7)) 0)))
+  ;; Tail-called cold error return encoding error code <= 0 in tlen so mp-tape-loop stays single-value (no raw-mv -> __pwf!).
+  (def- mp-tape-err ((code i64)) -> MpTapeRes (make-mptaperes (i64-vec-make 0 0) code 0 0 0 0))
 
-  ;; Tail-called cold tape doubler outside mp-tape-loop so the hot loop stays 100% zero-alloc.
-  (def- mp-tape-grow ((tv !i64-vec) (stk !i32-vec) (s str) (limit i64) (p i64) (ti i64) (sz i64) (left i64) (top i64) (prev i64) (sp-d i64)) -> (values (? MpTapeRes) i64)
+  ;; Tail-called cold completion allocating MpTapeRes outside mp-tape-loop so the hot loop stays 100% zero-alloc.
+  (def- mp-tape-finish ((tv !i64-vec) (stk !i32-vec) (p1 i64) (limit i64) (ti1 i64) (sz1 i64) (left1 i64) (sp-d i64)) -> MpTapeRes
+    (if (not (fx= p1 limit)) (mp-tape-err -9)
+      (make-mptaperes tv ti1 sz1 (fx- (i32-vec-ref stk 0) left1) (fxand (fxshr sp-d 18) 255) (fxand (fxshr sp-d 34) 7))))
+
+  ;; Tail-called cold tape doubler outside mp-tape-loop so the hot loop stays 100% zero-alloc and single-value (__pwf!).
+  (def- mp-tape-grow ((tv !i64-vec) (stk !i32-vec) (s str) (limit i64) (p i64) (ti i64) (sz i64) (left i64) (top i64) (prev i64) (sp-d i64)) -> MpTapeRes
     (let ((cap (i64-vec-len tv)))
-      (if (fx> cap 16777216) (values nil 0)
+      (if (fx> cap 16777216) (mp-tape-err 0)
         (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (copy-i64 tv (i64-vec-make ncap 0) 0 ti)))
           (mp-tape-loop tv2 stk s limit p ti sz left top prev sp-d)))))
 
@@ -708,9 +712,9 @@
             (mp-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 10 (fxshl __n2 4))) __stk1 ,s ,limit (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 4) (fx- ,left 2) (fxshl __n2 3) -1 (fx+ ,sp-d (fx+ 1027 __inc)))))
          (t (mp-tape-loop ,tv1 ,stk ,s ,limit ,ke (fx+ ,ti 1) (fx+ ,sz 3) (fx- ,left 1) (fx- ,top 2) ,cur ,sp-d)))))
 
-  ;; Flat O(1)-stack 100% zero-alloc MessagePack preorder tape decoder (top < 0 pops/finishes in-loop; 0 wr_slow).
+  ;; Flat O(1)-stack 100% zero-alloc single-value MessagePack preorder tape decoder (no raw-mv -> mp-tape-loop__pwf, 0 wr_slow!).
   (def- mp-tape-loop ((tv !i64-vec) (stk !i32-vec) (s str) (limit i64) (p i64) (ti i64) (sz i64) (left i64)
-                      (top i64) (prev i64) (sp-d i64)) -> (values (? MpTapeRes) i64)
+                      (top i64) (prev i64) (sp-d i64)) -> MpTapeRes
     (cond
       ((fx< top 0)
        (if (fx= top -1) (mp-tape-finish tv stk p limit ti sz left sp-d)
@@ -718,31 +722,31 @@
            (if (fx= t1 5) (mp-tape-finish tv stk p limit ti sz left sd1)
              (mp-tape-loop tv stk s limit p ti sz left t1 pr1 sd1)))))
       ((fx> (fx+ ti 4) (i64-vec-len tv)) (mp-tape-grow tv stk s limit p ti sz left top prev sp-d))
-      ((fx>= p limit) (values nil -1))
-      ((fx<= left 0) (values nil -2))
+      ((fx>= p limit) (mp-tape-err -1))
+      ((fx<= left 0) (mp-tape-err -2))
       ((fx= (fxand top 7) 3)
        (let ((tag (byte s p)) (utf8 (not (fx= (fxand sp-d 137438953472) 0))) (uniq (not (fx= (fxand sp-d 274877906944) 0))))
          (cond
            ((and (fx= tag 162) (fx>= prev -1) (fx< prev 18014398509481984))
             (let ((ks (fx+ p 1)) (ke (fx+ p 3)))
-              (if (fx> ke limit) (values nil (if (fx> 2 (i32-vec-ref stk 1)) -4 -1))
+              (if (fx> ke limit) (mp-tape-err (if (fx> 2 (i32-vec-ref stk 1)) -4 -1))
                 (let* ((u16 (bytes-u16-at s ks))
                        (be (fxor (fxshl (fxand u16 255) 8) (fxshr u16 8)))
                        (cur (fxor (fxshl be 37) 2)))
                   (cond
-                    ((and utf8 (not (fx= (fxand u16 32896) 0)) (not (mp-utf8-loop s ks ke))) (values nil -5))
+                    ((and utf8 (not (fx= (fxand u16 32896) 0)) (not (mp-utf8-loop s ks ke))) (mp-tape-err -5))
                     ((fx< prev cur)
                      (let (((tv1 !i64-vec) (put tv ti (fxor 40 (fxshl ks 32)))))
                        (if (and (fx< ke limit) (fx>= left 2))
                          (mp-kv-fused tv1 stk s limit ke ti sz left top cur sp-d utf8)
                          (mp-tape-loop tv1 stk s limit ke (fx+ ti 1) (fx+ sz 3) (fx- left 1) (fx- top 2) cur sp-d))))
-                    (uniq (values nil 0))
+                    (uniq (mp-tape-err 0))
                     (t (mp-tape-loop (put tv ti (fxor 40 (fxshl ks 32))) stk s limit ke (fx+ ti 1) (fx+ sz 3) (fx- left 1) (fx- top 1) -2 (fxand sp-d -68719476737))))))))
            ((and (fx>= tag 160) (fx< tag 192))
             (let* ((kn (fxand tag 31)) (ks (fx+ p 1)) (ke (fx+ ks kn)))
               (cond
-                ((fx> ke limit) (values nil (if (fx> kn (i32-vec-ref stk 1)) -4 -1)))
-                ((and utf8 (fx> kn 0) (not (mp-utf8-fast s ks kn))) (values nil -5))
+                ((fx> ke limit) (mp-tape-err (if (fx> kn (i32-vec-ref stk 1)) -4 -1)))
+                ((and utf8 (fx> kn 0) (not (mp-utf8-fast s ks kn))) (mp-tape-err -5))
                 (t (let* ((cur (mp-pack-key s ks kn)) (two? (and (fx>= prev 0) (not (fx= (fxand prev 36028797018963968) 0))))
                           (p0 (if (fx>= prev 0) (fxand prev 36028797018963967) prev))
                           (ord (mp-key-ord s p0 ks kn cur)) (w0 (fxor 8 (fxor (fxshl kn 4) (fxshl ks 32)))))
@@ -751,10 +755,10 @@
                         (mp-tape-loop (put tv ti w0) stk s limit ke (fx+ ti 1) (fx+ sz (fx+ kn 1)) (fx- left 1) (fx- top 2)
                                       (if (fx= prev -3) (fxor cur 36028797018963968) cur) sp-d))
                        ((or (fx= ord 0) (not two?))
-                        (if uniq (values nil 0)
+                        (if uniq (mp-tape-err 0)
                           (mp-tape-loop (put tv ti w0) stk s limit ke (fx+ ti 1) (fx+ sz (fx+ kn 1)) (fx- left 1) (fx- top 1) -2 (fxand sp-d -68719476737))))
                        (t (mp-tape-loop (put tv ti w0) stk s limit ke (fx+ ti 1) (fx+ sz (fx+ kn 1)) (fx- left 1) (fx- top 1) -2 (fxand sp-d -68719476737)))))))))
-           (uniq (values nil 0))
+           (uniq (mp-tape-err 0))
            (t (mp-tape-loop tv stk s limit p ti sz left (fx+ top 1) -2 (fxand sp-d -68719476737))))))
       (t
        (let ((tag (byte s p))
@@ -767,7 +771,7 @@
             (let* ((n (fxand tag 15)) (is-map (fx< tag 144)) (slots (if is-map (fx+ n n) n))
                    (curd (fxand (fxshr sp-d 10) 255)) (dcap (fxand (fxshr sp-d 26) 255)))
               (cond
-                ((fx> slots k1) (values nil -2)) ((fx>= curd dcap) (values nil -3)) ((fx> slots (fx- limit q)) (values nil -1))
+                ((fx> slots k1) (mp-tape-err -2)) ((fx>= curd dcap) (mp-tape-err -3)) ((fx> slots (fx- limit q)) (mp-tape-err -1))
                 (t (let* ((md (fxand (fxshr sp-d 18) 255)) (inc (if (fx> (fx+ curd 1) md) 262144 0))
                           ((tv1 !i64-vec) (put tv ti (fxor (if is-map 11 10) (fxshl n 4)))))
                      (if (fx= n 0)
@@ -778,18 +782,18 @@
                                        (fxor (fxshl n 3) (if is-map 3 0)) (if (and is-map (fx= n 2)) -3 -1) (fx+ sp-d (fx+ 1027 inc))))))))))
            ((fx< tag 192)
             (let* ((n (fxand tag 31)) (end (fx+ q n)) (utf8 (not (fx= (fxand sp-d 137438953472) 0))))
-              (cond ((fx> end limit) (values nil (if (fx> n (i32-vec-ref stk 1)) -4 -1)))
-                    ((and utf8 (fx> n 0) (not (mp-utf8-fast s q n))) (values nil -5))
+              (cond ((fx> end limit) (mp-tape-err (if (fx> n (i32-vec-ref stk 1)) -4 -1)))
+                    ((and utf8 (fx> n 0) (not (mp-utf8-fast s q n))) (mp-tape-err -5))
                     (t (mp-dec-next (put tv ti (fxor 8 (fxor (fxshl n 4) (fxshl q 32)))) stk s limit end (fx+ ti 1) (fx+ sz (fx+ n 1)) k1 top prev sp-d)))))
            ((or (fx= tag 192) (fx= tag 194) (fx= tag 195))
             (mp-dec-next (put tv ti (if (fx= tag 192) 0 (fx- tag 193))) stk s limit q (fx+ ti 1) (fx+ sz 1) k1 top prev sp-d))
            ((fx= tag 197)
-            (if (fx> (fx+ q 2) limit) (values nil -1)
+            (if (fx> (fx+ q 2) limit) (mp-tape-err -1)
               (let* ((n (bytes-u16be-at s q)) (st (fx+ q 2)) (end (fx+ st n)))
-                (if (fx> end limit) (values nil (if (fx> n (i32-vec-ref stk 1)) -4 -1))
+                (if (fx> end limit) (mp-tape-err (if (fx> n (i32-vec-ref stk 1)) -4 -1))
                   (mp-dec-next (put tv ti (fxor 9 (fxor (fxshl n 4) (fxshl st 32)))) stk s limit end (fx+ ti 1) (fx+ sz (fx+ n (len-head n 0 t))) k1 top prev sp-d)))))
            ((fx= tag 203)
-            (if (fx> (fx+ q 8) limit) (values nil -1)
+            (if (fx> (fx+ q 8) limit) (mp-tape-err -1)
               (mp-dec-next (put (put tv ti (fxor 7 (fxshl (bytes-u32be-at s q) 4))) (fx+ ti 1) (bytes-u32be-at s (fx+ q 4))) stk s limit (fx+ q 8) (fx+ ti 2) (fx+ sz 9) k1 top prev sp-d)))
            ((or (fx= tag 204) (fx= tag 205) (fx= tag 206))
             (let ((w
@@ -797,7 +801,7 @@
                       ((fx= tag 204) 1)
                       ((fx= tag 205) 2)
                       (t 4))))
-              (if (fx> (fx+ q w) limit) (values nil -1)
+              (if (fx> (fx+ q w) limit) (mp-tape-err -1)
                 (let ((b (cond ((fx= w 1) (byte s q)) ((fx= w 2) (bytes-u16be-at s q)) (t (bytes-u32be-at s q)))))
                   (mp-dec-next (put tv ti (fxor 3 (fxshl b 4))) stk s limit (fx+ q w) (fx+ ti 1)
                                (fx+ sz (cond ((fx< b 128) 1) ((fx< b 256) 2) ((fx< b 65536) 3) (t 5))) k1 top prev sp-d)))))
@@ -807,7 +811,7 @@
                       ((fx= tag 208) 1)
                       ((fx= tag 209) 2)
                       (t 4))))
-              (if (fx> (fx+ q w) limit) (values nil -1)
+              (if (fx> (fx+ q w) limit) (mp-tape-err -1)
                 (let ((v (cond ((fx= w 1) (signed (byte s q) 128)) ((fx= w 2) (signed (bytes-u16be-at s q) 32768)) (t (signed (bytes-u32be-at s q) 2147483648)))))
                   (if (fx>= v 0)
                     (mp-dec-next (put tv ti (fxor 3 (fxshl v 4))) stk s limit (fx+ q w) (fx+ ti 1)
@@ -816,22 +820,22 @@
                       (mp-dec-next (put tv ti (fxor 4 (fxshl m 4))) stk s limit (fx+ q w) (fx+ ti 1)
                                    (fx+ sz (cond ((fx< m 32) 1) ((fx< m 128) 2) ((fx< m 32768) 3) (t 5))) k1 top prev sp-d)))))))
            ((fx= tag 217)
-            (if (fx>= q limit) (values nil -1)
+            (if (fx>= q limit) (mp-tape-err -1)
               (let* ((n (byte s q)) (st (fx+ q 1)) (end (fx+ st n)) (utf8 (not (fx= (fxand sp-d 137438953472) 0))))
-                (cond ((fx> end limit) (values nil (if (fx> n (i32-vec-ref stk 1)) -4 -1)))
-                      ((and utf8 (fx> n 0) (not (mp-utf8-fast s st n))) (values nil -5))
+                (cond ((fx> end limit) (mp-tape-err (if (fx> n (i32-vec-ref stk 1)) -4 -1)))
+                      ((and utf8 (fx> n 0) (not (mp-utf8-fast s st n))) (mp-tape-err -5))
                       (t (mp-dec-next (put tv ti (fxor 8 (fxor (fxshl n 4) (fxshl st 32)))) stk s limit end (fx+ ti 1) (fx+ sz (fx+ n (if (fx< n 32) 1 2))) k1 top prev sp-d))))))
            (t (bind ((np i64) (dsz i64) (ck i64) (w0 i64) (w1 i64) (w2 i64))
                 (mp-cold-ro s limit q tag (i32-vec-ref stk 1) (not (fx= (fxand sp-d 137438953472) 0)))
                 (cond
-                  ((fx< np 0) (values nil np))
+                  ((fx< np 0) (mp-tape-err np))
                   ((fx= ck 1) (mp-dec-next (put tv ti w0) stk s limit np (fx+ ti 1) (fx+ sz dsz) k1 top prev sp-d))
                   ((fx= ck 2) (mp-dec-next (put (put tv ti w0) (fx+ ti 1) w1) stk s limit np (fx+ ti 2) (fx+ sz dsz) k1 top prev sp-d))
                   ((fx= ck 3) (mp-dec-next (put (put (put tv ti w0) (fx+ ti 1) w1) (fx+ ti 2) w2) stk s limit np (fx+ ti 3) (fx+ sz dsz) k1 top prev sp-d))
                   (t (let* ((is-map (fx= ck 5)) (n w0) (slots (if is-map (fx+ n n) n))
                             (curd (fxand (fxshr sp-d 10) 255)) (dcap (fxand (fxshr sp-d 26) 255)))
                        (cond
-                         ((fx> slots k1) (values nil -2)) ((fx>= curd dcap) (values nil -3)) ((fx> slots (fx- limit np)) (values nil -1))
+                         ((fx> slots k1) (mp-tape-err -2)) ((fx>= curd dcap) (mp-tape-err -3)) ((fx> slots (fx- limit np)) (mp-tape-err -1))
                          (t (let* ((md (fxand (fxshr sp-d 18) 255)) (inc (if (fx> (fx+ curd 1) md) 262144 0))
                                    ((tv1 !i64-vec) (put tv ti (fxor (if is-map 11 10) (fxshl n 4)))))
                               (if (fx= n 0)
@@ -853,10 +857,11 @@
                 (fl0 (fxor (if utf8 1 0) (fxor (if uniq 2 0) 4)))
                 ((tv !i64-vec) (i64-vec-make cap 0))
                 ((stk !i32-vec) (put (put (i32-vec-make (fx+ (fx* (fx+ dcap 2) 3) 12) 0) 0 icap) 1 bcap))
-                (sd0 (fxor 8 (fxor (fxshl dcap 26) (fxor (fxshl fl0 34) (fxor (if utf8 137438953472 0) (if uniq 274877906944 0)))))))
-           (bind ((r (? MpTapeRes)) (code i64)) (mp-tape-loop tv stk s n 0 0 0 icap 5 -1 sd0)
-             (cond
-               ((not (null r)) (res/Ok r))
-               ((fx= code 0) (res/Err ""))
-               ((fx= code -9) (res/Err "msgpack: trailing bytes"))
-               (t (res/Err (decode-error code)))))))))))
+                (sd0 (fxor 8 (fxor (fxshl dcap 26) (fxor (fxshl fl0 34) (fxor (if utf8 137438953472 0) (if uniq 274877906944 0))))))
+                (r (mp-tape-loop tv stk s n 0 0 0 icap 5 -1 sd0))
+                (code (mptaperes-tlen r)))
+           (cond
+             ((fx> code 0) (res/Ok r))
+             ((fx= code 0) (res/Err ""))
+             ((fx= code -9) (res/Err "msgpack: trailing bytes"))
+             (t (res/Err (decode-error code))))))))))
