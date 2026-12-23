@@ -10,11 +10,12 @@
   5. Zero Apple private SPIs and zero raw `svc` in any Apple Mach-O object; strict iOS compile-time rejection of `!jit`, `!exec`, `--out-elf`, and non-`--lib`, verified at emission level via `llvm-nm -u` and `llvm-objdump -d`.
   6. Parallel workers respect the **16-worker budget (12 core + 4 reviews)**, use session-unique scratch dirs (`/tmp/alien-mt2-<session>/`, `/tmp/alien-mt-swarm-<session>/`), and push topic branches ONLY via explicit `refs/heads/<topic>:refs/heads/<topic>` refspecs.
 
-## 1. Unified Target Descriptor Table & Exact 44-Module List (`src/xa_air.aln`, `Makefile`)
+<a id="1-unified-target-descriptor-table--exact-44-module-list-srcxa_airaln-makefile"></a>
+## 1. Unified Target Descriptor Table & Exact 44-Module List (`src/air/xa_air.aln`, `Makefile`)
 
 ### 1.1 Named Capability Constants (Eliminating Magic Masks)
 
-`src/xa_air.aln` defines named capability masks from the canonical bits (`io=1`, `fs-ro=2`, `fs-rw=4`, `net=8`, `exec=16`, `actors=32`, `jit=64`, `try=128`, `dyn=256`, `ffi=512`), with a self-test asserting `xa-air-cap-bit` consistency:
+`src/air/xa_air.aln` defines named capability masks from the canonical bits (`io=1`, `fs-ro=2`, `fs-rw=4`, `net=8`, `exec=16`, `actors=32`, `jit=64`, `try=128`, `dyn=256`, `ffi=512`), with a self-test asserting `xa-air-cap-bit` consistency:
 
 - `CAP-DENY-IOS` = `16 | 64` = **`80`** (`!exec | !jit`); `CAP-DENY-WIN64` = `64` = **`64`** (`!jit`, until Win64 JIT W^X is added).
 - `CAP-DENY-ANDROID` = `16 | 32 | 64` = **`112`** (`!exec | !actors | !jit`, fail-closed until Android runtime tests prove those subsystems).
@@ -36,7 +37,7 @@
 - **`wasm32-unknown-unknown`** (`wasm32`, `wasm32-web`): `"wasm32"` / `"wasm"` / `"wasm32"` / `""` / `0` / `126`; `("wasm32-unknown-unknown" "wasm32" "portable")`.
 - **`wasm32-wasi`** (`wasm32-wasip1`): `"wasm32"` / `"wasi"` / `"wasm32"` / `""` / `0` / `120`; `("wasm32-wasi" "wasi" "wasm32" "portable")`.
 
-Target predicates in `src/xa_air.aln`:
+Target predicates in `src/air/xa_air.aln`:
 
 - Existing `xa-tgt-linux-p` stays `(equal (nth 2 td) "linux")` (pure GNU/static Linux). New `xa-tgt-android-p`: `(equal (nth 2 td) "android")`.
 - New `xa-tgt-linux-kernel-p`: `(or (xa-tgt-linux-p td) (xa-tgt-android-p td))`, used wherever Linux syscall numbers / ELF64 `ET_REL` apply (all existing `xa-tgt-linux-p` call sites audited in Wave 0).
@@ -50,15 +51,16 @@ Target predicates in `src/xa_air.aln`:
   - `Makefile:19` then listed `ir_asm`, `obj_elf`, `obj_macho`, `stdlib`, `stdlib_embed`, `air`, `air_lower`, `ffi_abi`, `air_rt`, `air_rt_pal`, `air_rt_w1_num`, `air_rt_w1_data`, `air_rt_w1_sys`, `air_rt_w2_sb`, `air_rt_w2_par`, `air_rt_x64_tmpl`, `air_opt`, `air_ra`, `be_x64`, `be_a64`, `comp_analysis`, `comp_mod`, `acr_driver`, `acr_x64_switch`, `acr_a64_switch`, `acr_links`, `acr_runtime`, `acr_dirty_io`, `acr_reactor`, `acr_par`, `acr_pass`, `acr_compile`, `acr_compile_a64`.
   - origin/main `56e8a05` then split `xa_air_rt_x64_tmpl.aln` into a reader plus 7 generated shards (`xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln`), so main has 40 modules and the rebased Wave 0 base **44**; the 4 new modules keep the positions below.
 - **4 new Stage-0 modules** in exact dependency order:
-  1. `src/xa_obj_coff.aln` (immediately after `obj_macho.aln`): PE/COFF x86-64 `.obj` + `.pdata`/`.xdata` SEH unwind writer.
-  2. `src/xa_obj_wasm.aln` (immediately after `obj_coff.aln`): WebAssembly binary (`.wasm`) module encoder.
+  1. `src/obj/xa_obj_coff.aln` (immediately after `obj_macho.aln`): PE/COFF x86-64 `.obj` + `.pdata`/`.xdata` SEH unwind writer.
+  2. `src/obj/xa_obj_wasm.aln` (immediately after `obj_coff.aln`): WebAssembly binary (`.wasm`) module encoder.
   3. `src/xa_air_rt_pal_win.aln` (immediately after `air_rt_pal.aln`): Win32 PAL routines (`(windows ...)` impls, zero POSIX/syscall refs).
-  4. `src/xa_be_wasm.aln` (immediately after `be_a64.aln`): verified AIR-L -> Wasm32 compiler + shadow-stack Cheney copying GC + WASI/host FFI bridge.
+  4. `src/be/wasm/xa_be_wasm.aln` (immediately after `be_a64.aln`): verified AIR-L -> Wasm32 compiler + shadow-stack Cheney copying GC + WASI/host FFI bridge.
 - In Wave 0 all 4 start as no-op Stage-0 stubs (`xa-*-stub` returning `nil`), registered in `Makefile`, `tools/xa_cli.aln`, `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`, and verified to pass exact **Stage-2 == Stage-3** + Phase 0 BEFORE Wave 1 starts.
 
 ## 2. Track A: Phase 2B: macOS & iOS Runtime Parity + CI Workflow
 
-### 2.1 Complete Apple PAL Audit & Replacements (`src/xa_air_rt_pal.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`)
+<a id="21-complete-apple-pal-audit--replacements-srcxa_air_rt_palaln-srcxa_air_rtaln-srcxa_air_rt_w1_sysaln-srcxa_air_rt_w2_paraln"></a>
+### 2.1 Complete Apple PAL Audit & Replacements (`src/air/rt/xa_air_rt_pal.aln`, `src/air/rt/xa_air_rt.aln`, `src/xa_air_rt_w1_sys.aln`, `src/air/rt/xa_air_rt_w2_par.aln`)
 
 Every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` is replaced with public `libSystem` implementations (zero private SPIs, zero raw `svc`):
 
@@ -74,20 +76,21 @@ Every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` is replaced with publ
 5. **GC-Safe Worker Thread Spawning (`rt_pal_thread_spawn_tc`)**: `rt_pal_thread_spawn_tc(entry_fn_ptr, arg, tc_ptr, out_tid_ptr) -> i64` (0 on success, `-PAL_errno` on error).
    - **Target-Conditioned Stack Allocation (Zero Leaked `mmap`s)**: on Linux (`rt_clone_thread`) callers `mmap` a raw stack and pass `stack_top`; on Apple (`(impl (apple ...))`) callers **skip** that `mmap` and pass `(entry_fn, arg, tc, out_tid)` directly, letting `_pthread_attr_setstacksize(&attr, 8388608)` allocate and reclaim the **8 MiB** stack on thread exit.
    - Allocates a 32-byte start-packet `{entry_fn, arg, tc, flags}`, configures `pthread_attr_t` (`_pthread_attr_init` + `_pthread_attr_setstacksize`), calls `_pthread_create(out_tid_ptr, &attr, rt_pal_pthread_trampoline, pkt)`, and destroys `attr`.
-   - `rt_pal_pthread_trampoline(pkt)` (C-ABI `no-tc`): saves `x19..x28`, extracts the packet, frees `pkt`, sets `x28 = tc`, **`x27 = [tc+16]` (`hp`)**, **`x26 = [tc+24]` (`hl`)** (matching `src/xa_air_rt_w2_par.aln:638-643`; `[tc+0]` is TC base, `[tc+8]` thread ID), and `[tc+504] = rt_pal_stack_limit_raw()`.
+   - `rt_pal_pthread_trampoline(pkt)` (C-ABI `no-tc`): saves `x19..x28`, extracts the packet, frees `pkt`, sets `x28 = tc`, **`x27 = [tc+16]` (`hp`)**, **`x26 = [tc+24]` (`hl`)** (matching `src/air/rt/xa_air_rt_w2_par.aln:638-643`; `[tc+0]` is TC base, `[tc+8]` thread ID), and `[tc+504] = rt_pal_stack_limit_raw()`.
    - It then establishes a hard-terminated `[x29]=0, [x29-8]=0` frame, binds `pthread_setspecific(rt_lib_tls_key, tc)` in `--lib` mode (per-thread isolated TC model: `rt_w2p_alloc_thread_tc`/`rt_w2p_dead_push`, `rt_lib_attach_tc`), calls `entry_fn(arg)`, clears the TLS binding if set, restores `x19..x28`, and returns `NULL`.
-   - Migrates **100% of thread launches**: `src/xa_air_rt_w2_par.aln` and **all 7 ACR `rt_clone_thread` sites**: `src/xa_acr_reactor_core.aln` `rt_acr_reactor_ensure`; `src/xa_acr_reactor_node.aln` `rt_acr_ctrl_ensure`, `rt_acr_node_accept_loop`, `rt_acr_node_listen`, `rt_acr_node_connect` (`rt_acr_peer_watch_loop`); `src/xa_acr_runtime.aln` line **1278** (`rt_acr_worker_entry`); `src/xa_acr_dirty_io_pool.aln` `rt_acr_dio_spawn_worker`.
+   - Migrates **100% of thread launches**: `src/air/rt/xa_air_rt_w2_par.aln` and **all 7 ACR `rt_clone_thread` sites**: `src/acr/xa_acr_reactor_core.aln` `rt_acr_reactor_ensure`; `src/acr/xa_acr_reactor_node.aln` `rt_acr_ctrl_ensure`, `rt_acr_node_accept_loop`, `rt_acr_node_listen`, `rt_acr_node_connect` (`rt_acr_peer_watch_loop`); `src/acr/xa_acr_runtime.aln` line **1278** (`rt_acr_worker_entry`); `src/acr/xa_acr_dirty_io_pool.aln` `rt_acr_dio_spawn_worker`.
 6. **macOS-Only Subprocess (`rt_pal_spawn_exec`) & JIT (`rt_pal_jit_alloc`, `rt_pal_jit_write_protect`)**: placed strictly inside `(impl (darwin ...) (ios (ret -38)) (ios-sim (ret -38)))`; target impl pruning runs BEFORE reachability/object emission, so `_posix_spawn`, `_posix_spawnattr_*`, `_posix_spawn_file_actions_*`, `MAP_JIT`, `_pthread_jit_write_protect_np`, and `_sys_icache_invalidate` **never appear in iOS / iOS-sim `.o` files** (`llvm-nm -u` gate).
    - `rt_pal_spawn_exec` configures `posix_spawnattr_t` with `POSIX_SPAWN_SETSIGDEF` (reset `SIGPIPE` to `SIG_DFL` so children do not inherit Alien's ignored `SIGPIPE`) + `POSIX_SPAWN_CLOEXEC_DEFAULT` (no fd leaks), wires stdin/stdout/stderr via `posix_spawn_file_actions_adddup2`, passes explicit `argv`/`envp`, calls `_posix_spawn`, destroys attr/actions, and returns the child PID or `-PAL_errno`.
 
-### 2.2 Target-Aware Darwin `kqueue` + `EVFILT_USER` ACR Reactor (`src/xa_acr_reactor.aln`, `src/xa_acr_compile_a64.aln`)
+<a id="22-target-aware-darwin-kqueue--evfilt_user-acr-reactor-srcxa_acr_reactoraln-srcxa_acr_compile_a64aln"></a>
+### 2.2 Target-Aware Darwin `kqueue` + `EVFILT_USER` ACR Reactor (`src/acr/xa_acr_reactor.aln`, `src/acr/xa_acr_compile_a64.aln`)
 
-1. **Zero `svc` Guarantee**: `xa-acr-reactor-manifest-for` and `src/xa_acr_compile_a64.aln` take the full target descriptor `td` and emit `xa-acr-reactor-a64-asm-ir` (the 6 raw Linux `svc 0` stubs) **ONLY** when `(xa-tgt-linux-kernel-p td)`; Apple manifests and objects contain zero raw `svc` stubs.
+1. **Zero `svc` Guarantee**: `xa-acr-reactor-manifest-for` and `src/acr/xa_acr_compile_a64.aln` take the full target descriptor `td` and emit `xa-acr-reactor-a64-asm-ir` (the 6 raw Linux `svc 0` stubs) **ONLY** when `(xa-tgt-linux-kernel-p td)`; Apple manifests and objects contain zero raw `svc` stubs.
 2. **Exact ABA-Safe `kqueue` Protocol**:
    - Creation: `_kqueue()` -> `kqfd`, registering persistent wake event `{ident=1, filter=EVFILT_USER(-10), flags=EV_ADD|EV_CLEAR(0x0021), fflags=0, data=0, udata=0}`. Wake: `_kevent(kqfd, &{ident=1, filter=-10, flags=0, fflags=NOTE_TRIGGER(0x01000000), data=0, udata=0}, 1, 0, 0, 0)`.
    - Arm fd (`rt_acr_reactor_arm_fd`): persistent owned handle (`persist != 0`) uses `flags = EV_ADD | EV_CLEAR (0x0021)`, **`udata = (gen << 32) | (fd + 1)`** (same ABA/UAF-proof generation token as Linux `epoll`); non-persistent (`persist == 0`) uses `flags = EV_ADD | EV_ONESHOT (0x0011)`, `udata = fd + 1`; `EVFILT_READ (-1)` / `EVFILT_WRITE (-2)` for read / write interest.
    - Poll loop: `_kevent(kqfd, 0, 0, ev_buf, 64, &ts)` decoding 32-byte Darwin `struct kevent` (`ident@0:u64`, `filter@8:i16`, `flags@10:u16`, `fflags@12:u32`, `data@16:i64`, `udata@24:u64`).
-   - All **7** ACR `rt_clone_thread` calls (`src/xa_acr_reactor_core.aln` and `src/xa_acr_reactor_node.aln` (5 sites), `src/xa_acr_runtime.aln:1278`, `src/xa_acr_dirty_io_pool.aln:1989`) dispatch through `rt_pal_thread_spawn_tc` on Apple (no Linux manual `mmap` stack).
+   - All **7** ACR `rt_clone_thread` calls (`src/acr/xa_acr_reactor_core.aln` and `src/acr/xa_acr_reactor_node.aln` (5 sites), `src/acr/xa_acr_runtime.aln:1278`, `src/acr/xa_acr_dirty_io_pool.aln:1989`) dispatch through `rt_pal_thread_spawn_tc` on Apple (no Linux manual `mmap` stack).
    - Socket constants (`F_SETFL`, `O_NONBLOCK=0x0004`, `SOL_SOCKET=0xffff`, `SO_REUSEADDR=0x0004`, `SO_ERROR=0x1007`) and Darwin `sockaddr_in`/`sockaddr_un` (`sin_len`/`sun_len` byte 0, family byte 1) dispatch via `(impl (apple ...) (linux-kernel ...))`.
 
 ### 2.3 GitHub Actions Multi-Target CI Workflow (`.github/workflows/multi-target.yml`)
@@ -107,7 +110,7 @@ Three jobs: `linux-x64` (full suite + Wasm32 Node/Bun + Win64 COFF + Android ELF
 
 ### 4.1 Explicit Input Boundary: Verified Post-H2L AIR-L
 
-- `src/xa_be_wasm.aln` takes **ONLY verified, post-H2L AIR-L** (after `xa-air-lower-mod` + `xa-air-opt-mod`, the same target-independent AIR-L consumed by `xa_be_x64.aln` and `xa_be_a64.aln`).
+- `src/be/wasm/xa_be_wasm.aln` takes **ONLY verified, post-H2L AIR-L** (after `xa-air-lower-mod` + `xa-air-opt-mod`, the same target-independent AIR-L consumed by `xa_be_x64.aln` and `xa_be_a64.aln`).
 - Every AIR-L opcode and terminator (`l.const`, `l.add/sub/mul/div/mod/and/or/xor/shl/shr/sar`, `l.cmp.*`, `l.fadd/fsub/fmul/fdiv/fcmp/itof/ftoi`, `l.tag/untag/tag.check`, `l.load/store`, `l.alloc`, `l.tc.load/tc.store`, `l.call`, `l.call.ind`, `l.call.rt`, `call.ext`, `call.ext.raw`, `br`, `br.cond`, `ret`, `trap`) has an explicit lowering entry.
 - **Fail-closed compilation**: any unsupported AIR opcode or unimplemented `rt_*` helper is a clear compile-time error (never invalid Wasm indices).
 
@@ -132,7 +135,8 @@ Three jobs: `linux-x64` (full suite + Wasm32 Node/Bun + Win64 COFF + Android ELF
    - **Rule P1 preserved**: raw untagged interior `ptr` values are forbidden across safepoints (verified by `alien-ir-verify`).
 3. **GC Root Scanning (`rt_wasm_gc`)**: scans the active shadow stack `[0x11000 .. $shadow_sp)` plus static roots and `TC` extra-arg/MV slots, forwarding every tagged heap pointer with `addr >= $from_base && addr < $from_base + $semi_size` to To-Space and rewriting each slot in place. Function return (and tail-call jump) pops `$shadow_sp -= K*8`.
 
-### 4.4 Uniform Closure `call_indirect` ABI, WASI Layout & Binary Encoder (`src/xa_obj_wasm.aln`)
+<a id="44-uniform-closure-call_indirect-abi-wasi-layout--binary-encoder-srcxa_obj_wasmaln"></a>
+### 4.4 Uniform Closure `call_indirect` ABI, WASI Layout & Binary Encoder (`src/obj/xa_obj_wasm.aln`)
 
 - **Uniform Closure Signature**: direct known `def` calls use `call $fn` with exact parameter counts; ALL indirect/closure entries in the `funcref` Table share ONE signature `(type $clo_sig (func (param $env i64) (param $argv_ptr i32) (param $argc i32) (result i64)))`, with arguments in the non-moving `TC` arg-staging buffer (scanned as GC roots) and arity checked in the closure wrapper thunk (zero `call_indirect` type-index traps across arities and `&rest`).
 - **WASI Preview 1 (`wasm32-wasi`)**: imports `wasi_snapshot_preview1` `fd_write(fd:i32, iovs:i32, iovs_len:i32, nwritten:i32) -> i32`, `fd_read(fd:i32, iovs:i32, iovs_len:i32, nread:i32) -> i32`, `clock_time_get(id:i32, precision:i64, time:i32) -> i32`, `proc_exit(code:i32)`. 8-byte `ciovec`: `buf_ptr@0:u32`, `buf_len@4:u32`; `nwritten` is a 4-byte `u32` pointer.
@@ -141,7 +145,8 @@ Three jobs: `linux-x64` (full suite + Wasm32 Node/Bun + Win64 COFF + Android ELF
 - **CFG Structuring**: forward branches use nested Wasm blocks only at targets needing a label; fallthroughs assign block parameters in parallel without branching; backward edges go to a Wasm `loop`, and a loop re-enterable at a non-entry block uses a compact `br_table $pc` over only the entry and actual backward targets.
 - **Live Verification**: run in **Node v24 (V8)** and **Bun 1.4.2 (JSC)** (`[SKIP]` preflight if absent): `WebAssembly.validate`, forced GC-after-every-alloc stress, nested closures, WASI stdout, host imports/exports, differential parity vs native x86-64 `-O1`/`-O2`.
 
-### 4.5 Code Size and Speed Passes (`src/xa_be_wasm.aln`, `src/xa_be_wasm_isel.aln`, `src/xa_obj_wasm.aln`)
+<a id="45-code-size-and-speed-passes-srcxa_be_wasmaln-srcxa_be_wasm_iselaln-srcxa_obj_wasmaln"></a>
+### 4.5 Code Size and Speed Passes (`src/be/wasm/xa_be_wasm.aln`, `src/be/wasm/xa_be_wasm_isel.aln`, `src/obj/xa_obj_wasm.aln`)
 
 - **Body post-pass** (`xa-obj-wasm-pp-body`): decodes every body instruction by instruction (unknown opcode = compile error, so immediates are never mistaken for opcodes); `local.set x; local.get x` -> `local.tee x`, or nothing when that get is the only read of `x`; integer compare + `i32.eqz` -> inverse compare; untouched locals are dropped and the most used take indices below 128 (one-byte LEB).
 - **Single-use local copies**: in a straight-line region, a copy to a local with one write and one read is replaced by a read of its source, unless the source was reassigned (incl. a GC reload), control crosses a join or loop boundary, or the local has further uses.
@@ -160,17 +165,17 @@ Three jobs: `linux-x64` (full suite + Wasm32 Node/Bun + Win64 COFF + Android ELF
 
 ### 5.1 Complete Win64 RA, GC-Root & `r15` Pinned-TC Contract
 
-Windows x64 NEVER touches `gs:` (the Windows TEB) and NEVER uses the SysV precompiled template table (`src/xa_air_rt_x64_tmpl.aln`).
+Windows x64 NEVER touches `gs:` (the Windows TEB) and NEVER uses the SysV precompiled template table (`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`).
 
-1. **Win64 target descriptor in `src/xa_air_ra.aln` (`xa-air-ra-target-win64`)**: pinned (non-allocatable) `r12` (`HP`), `r13` (`HL`), **`r15` (`TC`)**, `rbp` (`FP`), `rsp` (`SP`); GC root registers `("rbx" "r14")` (mask **`16392`** = `(1<<3) | (1<<14)`, vs SysV `49160` = `rbx|r14|r15`); allocatable `rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11` plus `rbx, r14` as callee-saved/root GPRs; `r15` is **excluded** from allocatable, root, and scratch sets.
+1. **Win64 target descriptor in `src/air/xa_air_ra.aln` (`xa-air-ra-target-win64`)**: pinned (non-allocatable) `r12` (`HP`), `r13` (`HL`), **`r15` (`TC`)**, `rbp` (`FP`), `rsp` (`SP`); GC root registers `("rbx" "r14")` (mask **`16392`** = `(1<<3) | (1<<14)`, vs SysV `49160` = `rbx|r14|r15`); allocatable `rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11` plus `rbx, r14` as callee-saved/root GPRs; `r15` is **excluded** from allocatable, root, and scratch sets.
    - **Win64 nonvolatile XMMs**: `xa-air-ra-target-win64` models `xmm6..xmm15` as callee-saved (`fpsave = ("xmm6".."xmm15")`) or restricts internal FP allocation to `xmm0..xmm5` (scratch on Win64) when `win64-abi`, and every C-callable entry trampoline also saves/restores `xmm6..xmm15` (defense-in-depth, zero clobber even in hand-written runtime routines).
 2. **Audit of all `r15` & `gs:` sites in `xa_comp_mod.aln`, `xa_be_x64.aln`, `xa_air_rt.aln`, `xa_ir_asm.aln`**:
    - **`src/xa_comp_mod.aln` (frozen in Wave 0 so W4 & W5 stay disjoint)**: `rt_gc_entry` (`src/xa_comp_mod.aln:10486`) and `rt_sb_longjmp` (`src/xa_comp_mod.aln:11006`) under `tc-r15` save/scan/reload **2** GC roots (`rbx`, `r14`), never `r15`.
      - x64 `rt_clone_thread` (`src/xa_comp_mod.aln:10951`, Linux `syscall` + `arch_prctl`) is gated out under Windows and `x86-64-linux-android` (`tc-r15`), returning `-38` (`-ENOSYS`) or dispatching through `rt_pal_thread_spawn_tc`, so neither `syscall` nor `arch_prctl` enters a Win64/Android-x64 object.
-   - **`src/xa_be_x64.aln`**: `xa-be-x64-lv-step` (`line 11322`) root mask `16392` (`rbx|r14`) when `(xa-tgt-tc-r15-p td)`, else `49160`; `xa-be-x64-remap-callee-saved` & `xa-be-x64-sw-cs-reg-p` (`lines 13570, 13656`) never remap/sink `r15` (`15`) under `tc-r15`.
+   - **`src/be/x64/xa_be_x64.aln`**: `xa-be-x64-lv-step` (`line 11322`) root mask `16392` (`rbx|r14`) when `(xa-tgt-tc-r15-p td)`, else `49160`; `xa-be-x64-remap-callee-saved` & `xa-be-x64-sw-cs-reg-p` (`lines 13570, 13656`) never remap/sink `r15` (`15`) under `tc-r15`.
      - Under `tc-r15`, bypass `xa-be-x64-tramp-emit-gs-restore` (`line 17859`), the `call.ext` `gs:` swap (`line 4659`), and `xa_air_rt_x64_tmpl.aln` (runtime routines compile on the fly with `xa-air-ra-target-win64` or `xa-air-ra-target-x64-r15`).
-   - **`src/xa_air_rt.aln`** (`rt_tail_guard`, `rt_tail_guard_chk` at `line 6988`): `gs:` opcodes (`70`, `71`, `150`) remain the single uniform IR form for TC access, lowered at sizing & encoding time in `xa_ir_asm.aln`.
-   - **`src/xa_ir_asm.aln` (`tc-r15` encoder + sizer mode)**: all 55+ `gs:` emissions in `xa_be_x64.aln` and `xa_air_rt.aln` use opcodes **`70`** (`mov reg, gs:[disp32]`), **`71`** (`mov gs:[disp32], reg`), **`150`** (`mov qword gs:[disp32], imm32`), so a `tc-r15` flag in BOTH **`xa-inst-size`** AND **`xa-encode-inst`** converts **100% of TC accesses** to `[r15 + disp32]`:
+   - **`src/air/rt/xa_air_rt.aln`** (`rt_tail_guard`, `rt_tail_guard_chk` at `line 6988`): `gs:` opcodes (`70`, `71`, `150`) remain the single uniform IR form for TC access, lowered at sizing & encoding time in `xa_ir_asm.aln`.
+   - **`src/ir/xa_ir_asm.aln` (`tc-r15` encoder + sizer mode)**: all 55+ `gs:` emissions in `xa_be_x64.aln` and `xa_air_rt.aln` use opcodes **`70`** (`mov reg, gs:[disp32]`), **`71`** (`mov gs:[disp32], reg`), **`150`** (`mov qword gs:[disp32], imm32`), so a `tc-r15` flag in BOTH **`xa-inst-size`** AND **`xa-encode-inst`** converts **100% of TC accesses** to `[r15 + disp32]`:
      - Op `70` (`mov r64, [r15 + disp32]`): `REX.W | (r>=8 ? 4 : 0) | 1 (B=1 for r15)` + `8B` + `ModRM(10, r&7, 7)` + `disp32` = **7 bytes** (vs 9 for `gs:`). Op `71` (`mov [r15 + disp32], r64`): `REX.W | (r>=8 ? 4 : 0) | 1` + `89` + `ModRM(10, r&7, 7)` + `disp32` = **7 bytes**.
      - Op `150` (`mov qword [r15 + disp32], imm32`): `49 C7 87 <disp32> <imm32>` = **11 bytes** (vs 13 for `gs:`).
      - **Fail-closed encoder assertions**: with `tc-r15`, `xa-encode-inst` rejects opcodes `177` (`rdgsbase`), `178` (`wrgsbase`), and (on Windows) `20` (`syscall`) at compile time.
@@ -184,7 +189,8 @@ Windows x64 NEVER touches `gs:` (the Windows TEB) and NEVER uses the SysV precom
   3. On exit, restore `xmm6..xmm15` and nonvolatile GPRs; return in `rax`/`xmm0`.
 - **Outbound Win64 `call.ext` / `call.ext.raw`**: positional slots `0..3` (`rcx/xmm0`, `rdx/xmm1`, `r8/xmm2`, `r9/xmm3`; variadic float args duplicated into the matching GPR), stack args `4..15` at `[rsp + 32 + (slot - 4)*8]`, mandatory 32-byte shadow space `[rsp + 0..32]`, 16-byte `rsp` alignment right before `call`.
 
-### 5.3 PE/COFF x86-64 `.obj` Writer & Real `.pdata`/`.xdata` Unwind Records (`src/xa_obj_coff.aln`)
+<a id="53-pecoff-x86-64-obj-writer--real-pdataxdata-unwind-records-srcxa_obj_coffaln"></a>
+### 5.3 PE/COFF x86-64 `.obj` Writer & Real `.pdata`/`.xdata` Unwind Records (`src/obj/xa_obj_coff.aln`)
 
 - **Sections**: `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, `.pdata` (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`, `TimeDateStamp = 0`).
 - **COFF relocation semantics** (REL inline addends, NOT ELF RELA): kind -> COFF type; inline section bytes written; use.
@@ -221,7 +227,7 @@ Pure public Win32 APIs, linkable with standard `kernel32.lib` + `ws2_32.lib` + `
 
 ### 6.2 Recursive `c-fn` Type AST & Static C Callbacks (`ffi-callback`)
 
-- **Recursive FFI type AST** (`src/xa_ffi_abi.aln` + One-Reader parity across `fmt`, `render`, `eval`, `verify`, `lean`, `analysis`, `lower`): atomic `i64`, `u64`, `i32`, `u32`, `f64`, `bool`, `c-ptr`, `c-str`, `int`, `void`; structured `(c-fn ((p1 ty1) ...) -> ret-ty)` with atomic scalar/pointer `ty_i` (non-nested in v2.0, validated structurally), valid only in `extern-c` parameter position in v2.0 (rejected in `export-c` params and variadic callbacks).
+- **Recursive FFI type AST** (`src/comp/xa_ffi_abi.aln` + One-Reader parity across `fmt`, `render`, `eval`, `verify`, `lean`, `analysis`, `lower`): atomic `i64`, `u64`, `i32`, `u32`, `f64`, `bool`, `c-ptr`, `c-str`, `int`, `void`; structured `(c-fn ((p1 ty1) ...) -> ret-ty)` with atomic scalar/pointer `ty_i` (non-nested in v2.0, validated structurally), valid only in `extern-c` parameter position in v2.0 (rejected in `export-c` params and variadic callbacks).
 - **`(ffi-callback alien-fn ((p1 ty1) ...) -> ret-ty)`**: requires `!ffi`; `alien-fn` MUST be a top-level `def` (closures/lambdas rejected at compile time, no heap-closure lifetime leaks); checked at compile time against the `c-fn` signature when passed to an `extern-c` call; returns the static symbol address (`lea reg, [rip + sym]` / `adrp+add`) as a `c-ptr`.
   - Emits a static internal-linkage trampoline `__alien_cb_<N>_<alien_fn>` with the same C-ABI entry/exit protocol as `export-c` (full Win64 `xmm6..15` + `LastError` preservation, Darwin/Linux/Win64 stack-arg unmarshaling, reentrant `TC[70056]` FP-segment chaining, exception containment, `--lib` foreign-thread attach/TLS registration/shutdown exclusion).
   - In non-`--lib` executables, callbacks work on the main/Alien-attached thread; cross-thread foreign callbacks require `--lib` (documented).
@@ -277,14 +283,14 @@ An **Alien script** (`tools/scripts/mt-swarm.aln`, run via `alien-run`) with com
 ## 9. Strictly Disjoint Wave & File Ownership Matrix (Zero Concurrent Collisions)
 
 - **Wave 0: Coordinator Interface Freeze (Sequential, Verified Stage-2 == Stage-3 + Phase 0)**:
-  - `src/xa_air.aln` (10 targets, named capability constants, `xa-tgt-linux-kernel-p`, `xa-tgt-tc-r15-p`, `xa-tgt-win64-abi-p`, `xa-tgt-wasm-p`, `xa-tgt-coff-p`, `xa-tgt-elf-p`); `src/xa_air_ra.aln` (`xa-air-ra-target-win64` / `xa-air-ra-target-x64-r15` removing `r15` from roots/allocatable, Win64 XMM policy); `src/xa_air_rt.aln` (`xa-air-rt-pal-win-routines` hook, Apple syscall dispatch table hooks).
+  - `src/air/xa_air.aln` (10 targets, named capability constants, `xa-tgt-linux-kernel-p`, `xa-tgt-tc-r15-p`, `xa-tgt-win64-abi-p`, `xa-tgt-wasm-p`, `xa-tgt-coff-p`, `xa-tgt-elf-p`); `src/air/xa_air_ra.aln` (`xa-air-ra-target-win64` / `xa-air-ra-target-x64-r15` removing `r15` from roots/allocatable, Win64 XMM policy); `src/air/rt/xa_air_rt.aln` (`xa-air-rt-pal-win-routines` hook, Apple syscall dispatch table hooks).
   - `src/xa_comp_mod.aln` (**trampoline freeze**: `tc-r15` 2-root `rt_gc_entry` at line 10486 & `rt_sb_longjmp` at line 11006, Linux x64 `rt_clone_thread` at line 10951 gated out of Win64 / `x86-64-linux-android`, keeping W4 & W5 disjoint).
-  - 4 Stage-0 skeletons `src/xa_obj_coff.aln`, `src/xa_obj_wasm.aln`, `src/xa_air_rt_pal_win.aln`, `src/xa_be_wasm.aln`; `Makefile` (exact 44 `COMPILER_MODULES`), `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`.
+  - 4 Stage-0 skeletons `src/obj/xa_obj_coff.aln`, `src/obj/xa_obj_wasm.aln`, `src/xa_air_rt_pal_win.aln`, `src/be/wasm/xa_be_wasm.aln`; `Makefile` (exact 44 `COMPILER_MODULES`), `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`.
 - **Wave 1: 6 Strictly Disjoint Parallel Neon Workers (ZERO Overlapping Files!)**, each on branch `refs/heads/<branch>` with exclusively owned files:
-  - **W1 Apple 2B + Android PAL + CI** (`feat/mt2-w1-apple-android`): `src/xa_air_rt_pal.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_acr_reactor.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_compile_a64.aln`, `.github/workflows/multi-target.yml`, `tests/multi_target/phase2b_apple_test.aln`, `tests/multi_target/android_ndk_test.aln`.
-  - **W2 FFI v2 Frontend, Lowering & 5 Tools** (`feat/mt2-w2-ffiv2-front`): `src/xa_ffi_abi.aln`, `src/xa_comp_mac.aln`, `src/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln`.
-  - **W3 Wasm32 Encoder & AIR-L Backend** (`feat/mt2-w3-wasm32`): `src/xa_obj_wasm.aln`, `src/xa_be_wasm.aln`, `tests/multi_target/wasm32_e2e_test.aln`.
-  - **W4 Win64 COFF, Win32 PAL, `tc-r15` & x64 FFI v2** (`feat/mt2-w4-win64-x64`): `src/xa_obj_coff.aln`, `src/xa_air_rt_pal_win.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`, `tests/multi_target/win64_coff_test.aln`.
-  - **W5 AArch64 FFI v2, Driver, CLI & XCFramework** (`feat/mt2-w5-a64-cli`): `src/xa_be_a64.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/scripts/build-xcframework.aln`, `tests/multi_target/a64_ffi2_cli_test.aln`.
+  - **W1 Apple 2B + Android PAL + CI** (`feat/mt2-w1-apple-android`): `src/air/rt/xa_air_rt_pal.aln`, `src/xa_air_rt_w1_sys.aln`, `src/air/rt/xa_air_rt_w2_par.aln`, `src/acr/xa_acr_reactor.aln`, `src/acr/xa_acr_runtime.aln`, `src/acr/xa_acr_dirty_io.aln`, `src/acr/xa_acr_compile_a64.aln`, `.github/workflows/multi-target.yml`, `tests/multi_target/phase2b_apple_test.aln`, `tests/multi_target/android_ndk_test.aln`.
+  - **W2 FFI v2 Frontend, Lowering & 5 Tools** (`feat/mt2-w2-ffiv2-front`): `src/comp/xa_ffi_abi.aln`, `src/comp/xa_comp_mac.aln`, `src/air/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln`.
+  - **W3 Wasm32 Encoder & AIR-L Backend** (`feat/mt2-w3-wasm32`): `src/obj/xa_obj_wasm.aln`, `src/be/wasm/xa_be_wasm.aln`, `tests/multi_target/wasm32_e2e_test.aln`.
+  - **W4 Win64 COFF, Win32 PAL, `tc-r15` & x64 FFI v2** (`feat/mt2-w4-win64-x64`): `src/obj/xa_obj_coff.aln`, `src/xa_air_rt_pal_win.aln`, `src/ir/xa_ir_asm.aln`, `src/be/x64/xa_be_x64.aln`, `tests/multi_target/win64_coff_test.aln`.
+  - **W5 AArch64 FFI v2, Driver, CLI & XCFramework** (`feat/mt2-w5-a64-cli`): `src/be/a64/xa_be_a64.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/scripts/build-xcframework.aln`, `tests/multi_target/a64_ffi2_cli_test.aln`.
   - **W6 `exact-markdown` PoC & Persistent Alien Swarm** (`feat/mt2-w6-exact-swarm`): `tests/multi_target/exact_markdown_poc/*`, `tests/multi_target/mt_perf_bench.aln`, `tests/multi_target/mt_fuzz_oracle.aln`, `tools/scripts/mt-swarm.aln`.
 - **Wave 2: Coordinator Integration, Derived Regeneration & Adversarial Reviews**: one coordinator merges W1..W6; regenerates `src/xa_compiler_all.aln`, the `src/xa_air_rt_x64_tmpl_*.aln` shards, `docs/rendered/`, and docs (`docs/multi-target.md`, `sync-doc-links --check`); runs ALL 8 verification gates, read-only red-team reviews, and a final post-rebase merge adversarial review; fast-forward pushes to `origin/main`, deletes merged topic branches, and verifies the swarm is live.

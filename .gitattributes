@@ -4,5 +4,5 @@ docs/rendered/*/** linguist-generated=true
 # Generated/derived files: resolve merges with the alien-derived driver instead of conflict markers, then rerun the
 # regen target it names (make templates / make render-src). Install it once: make setup-git-merge.
 # The rendered views are matched per language directory, so the hand-written docs/rendered/README.md is left alone.
-src/xa_air_rt_x64_tmpl*.aln merge=alien-derived
+src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl*.aln merge=alien-derived
 docs/rendered/*/** merge=alien-derived

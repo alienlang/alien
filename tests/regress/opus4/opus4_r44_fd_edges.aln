@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k
-;;; Opus-4 round 44 edge cases for the fd-* builtins after the round 42 descriptor range check (src/xa_air_rt_w1_fd.aln):
+;;; Opus-4 round 44 edge cases for the fd-* builtins after the round 42 descriptor range check (src/air/rt/xa_air_rt_w1_fd.aln):
 ;;; the largest descriptor the check admits (2^31-1) still reaches the kernel and fails with -EBADF, the fixnum
 ;;; extremes fail before it, BigInt descriptors raise, argument checks keep their errors (flock op, negative offsets and
 ;;; sizes, oversized reads, u8-vec slices checked before the descriptor), zero-length transfers on a live descriptor

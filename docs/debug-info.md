@@ -70,7 +70,7 @@ the first top-level form between their definitions that is not itself a declarat
 Runtime routines are lined to their definitions in `src/xa_air_rt*.aln` and `src/xa_comp_mod*.aln`
 (`(routine "rt_alloc" ...)`, `(label "_start")`, Typed Alien-S `(def rt_... )`) when the compiler runs from a source
 checkout (`<checkout>/build/`), and so are the embedded standard library functions a program pulls in (`pvec-push`,
-`get-or`, `xa-std-*`, ...): the runtime compile unit lines them at their `(defun` in `src/xa_stdlib_embed.aln`, under
+`get-or`, `xa-std-*`, ...): the runtime compile unit lines them at their `(defun` in `src/stdlib/xa_stdlib_embed.aln`, under
 their source names. A dozen routines built by generator helpers, and all runtime code when the sources are
 absent, map to the pseudo file `<alien-runtime>` line 1. Every code byte therefore has a line: `perf` gives up on
 source lines for a whole binary after a run of addresses without one.
@@ -81,12 +81,12 @@ name: `break c-level`, `break a-level.lambda0`, and `break 'geo/area'` (quote na
 
 ## 2. Statement-Level Lines
 
-The shared reader (`xa-std-parse-lisp`, [`src/xa_stdlib.aln`](../src/xa_stdlib.aln)) attaches no positions to the
+The shared reader (`xa-std-parse-lisp`, [`src/stdlib/xa_stdlib.aln`](../src/stdlib/xa_stdlib.aln)) attaches no positions to the
 forms it builds, and macro expansion, module qualification and `struct` expansion rebuild forms, so cons identity is
 gone long before code generation. `-g` therefore carries positions by *structure* and by the AIR instructions'
 optional `src` field, and only under `-g`:
 
-1. **Position tables** ([`src/xa_dwarf_stmt.aln`](../src/xa_dwarf_stmt.aln)): the `-g` entry reads every program
+1. **Position tables** ([`src/dwarf/xa_dwarf_stmt.aln`](../src/dwarf/xa_dwarf_stmt.aln)): the `-g` entry reads every program
    source once more with the compiler's own reader and walks the text beside the forms, so each list form gets the
    line of its opening parenthesis (or quote prefix). Dotted pairs are followed whatever the reader folded them
    into (`(a . nil)` reads as `(a)`, `(a . ,x)` as `(a unquote x)`), and a top-level form the walk cannot follow is
@@ -163,7 +163,7 @@ the x86-64 kit) uses `rbp` frames, but not uniformly at instruction granularity:
 - **`_start`:** Return address undefined: the outermost frame.
 - **Stack switches: `rt_unwind_return` (`and $-16,%rsp`), `rt_clone_thread` (child stack), `rt_sb_longjmp`, `rt_sb_catch`:** CFA undefined from the switch on: these frames cannot be unwound through, by design.
 
-[`src/xa_dwarf_cfi.aln`](../src/xa_dwarf_cfi.aln) derives these rules from the code itself: a table-driven x86-64
+[`src/dwarf/xa_dwarf_cfi.aln`](../src/dwarf/xa_dwarf_cfi.aln) derives these rules from the code itself: a table-driven x86-64
 length decoder classifies each instruction (push, pop, `rsp`/`rbp` arithmetic and moves, `leave`, `ret`, jumps, calls,
 traps), then a forward CFA dataflow per function merges branch states and emits DWARF CFA instructions at every
 change. States reached only through a call's fallthrough are weak and never override a real edge. Blocks no edge
@@ -197,7 +197,7 @@ epilogue pop emits `DW_CFA_restore`, so `gdb` and `lldb` restore exact C caller 
 
 ### AArch64
 
-[`src/xa_dwarf_a64.aln`](../src/xa_dwarf_a64.aln) classifies each 32-bit instruction into the same event kinds the
+[`src/dwarf/xa_dwarf_a64.aln`](../src/dwarf/xa_dwarf_a64.aln) classifies each 32-bit instruction into the same event kinds the
 x86-64 decoder produces, plus the frame-record pair: `stp x29, x30, [sp, #-N]!` (the pair saved at the new top) and
 `ldp x29, x30, [sp], #N`; `mov x29, sp`, `mov sp, x29`, `sub`/`add sp, sp, #imm`, any other write to `sp` or `x29`,
 `b`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `br`, `bl`/`blr`, `ret` and `brk`/`udf`. The shared dataflow runs unchanged
@@ -221,7 +221,7 @@ pc=004240cc...004241a4
   DW_CFA_restore: W30
 ```
 
-[`src/xa_dwarf_a64.aln`](../src/xa_dwarf_a64.aln) also scans each framed AArch64 prologue after
+[`src/dwarf/xa_dwarf_a64.aln`](../src/dwarf/xa_dwarf_a64.aln) also scans each framed AArch64 prologue after
 `stp x29, x30, [sp, #-N]!` and `mov x29, sp` (verifying that no fast-path instruction before the frame record clobbers
 `x19`..`x28` or makes a call) for `stp`/`stur`/`str` saves of callee-saved GPRs (`x19`..`x28`) into `[x29, #off]` or
 `[sp, #off]` slots. The shared dataflow carries the saved state from the completing store until frame teardown
@@ -234,7 +234,7 @@ pc=004240cc...004241a4
 
 ## 5. Formal Parameters
 
-[`src/xa_dwarf_loc.aln`](../src/xa_dwarf_loc.aln) gives every program function of an x86-64 or AArch64 static ELF its
+[`src/dwarf/xa_dwarf_loc.aln`](../src/dwarf/xa_dwarf_loc.aln) gives every program function of an x86-64 or AArch64 static ELF its
 parameters, named from the compiler's own function table (so arity and names match the code), as
 `DW_TAG_formal_parameter` children typed `aln_value` (a signed 64-bit word). On x86-64, parameter k (k < 6) arrives in
 the k-th argument register (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`); on AArch64, parameter k (k < 8) arrives in
@@ -297,7 +297,7 @@ inlined frames and `info locals` / `frame variable` prints live local values.
 
 ## 6. Relocatable Objects (`--out-obj -g`, `--link-* -g`)
 
-[`src/xa_dwarf_obj.aln`](../src/xa_dwarf_obj.aln) is a post-pass over the finished object that the Alien object
+[`src/dwarf/xa_dwarf_obj.aln`](../src/dwarf/xa_dwarf_obj.aln) is a post-pass over the finished object that the Alien object
 writer produced, dispatching automatically on the magic bytes (`0x7F "ELF"` for x86-64/AArch64 ELF64 or `0xFEEDFACF`
 for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as well:
 
@@ -320,7 +320,7 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
     the temporary object's path), section symbols for the five referenced debug sections follow the
     `.text`/`.data`/`.bss` ones, every existing relocation is renumbered to match, and local `xfn_*` function symbols
     are renamed to their source names so profilers that read `.symtab` show `c-level` rather than `xfn_3`.
-  - **Symbol sizes**: the object writer ([`src/xa_obj_elf.aln`](../src/xa_obj_elf.aln)) gives every code
+  - **Symbol sizes**: the object writer ([`src/obj/xa_obj_elf.aln`](../src/obj/xa_obj_elf.aln)) gives every code
     `STT_FUNC` symbol the backend left unsized (all AArch64 ones, on Linux and Android, with or without `-g`) the
     extent up to the next code symbol or the end of `.text`, the same extent as its `DW_AT_high_pc`, so `nm -S`, `perf`
     and `objdump` see real function sizes; x86-64 symbols already carry exact sizes and `.L*` block labels stay unsized.
@@ -373,7 +373,7 @@ Sources are read through their real paths, and the names written into the debug 
 
 - **Program compile unit: `DW_AT_comp_dir`:** The compiler's working directory.
 - **Program compile unit: `DW_AT_name` and line-table files:** The absolute path of the entry file (not its bundled or macro-expanded temporary copy), its imports, or the manifest's files.
-- **Runtime compile unit: files:** `src/xa_air_rt*.aln`, `src/xa_comp_mod*.aln` and `src/xa_stdlib_embed.aln`, relative to the checkout.
+- **Runtime compile unit: files:** `src/xa_air_rt*.aln`, `src/xa_comp_mod*.aln` and `src/stdlib/xa_stdlib_embed.aln`, relative to the checkout.
 - **Runtime compile unit: `DW_AT_comp_dir`:** `.`, or the mapped checkout root when a `--debug-prefix-map` covers it.
 - **Object `STT_FILE` symbol:** The program's entry file.
 
@@ -481,9 +481,9 @@ Breakpoint 1, c-level () at prog.aln:2
 A breakpoint in the runtime shows the Alien-S source of the routine:
 
 ```
-Breakpoint 1, rt_alloc () at src/xa_air_rt_core.aln:535
+Breakpoint 1, rt_alloc () at src/air/rt/xa_air_rt_core.aln:535
 535	    (routine "rt_alloc" ((nbytes i64)) -> (i64)
-#1  0x000000000042500c in rt_intern_buf_miss () at src/xa_air_rt_w2_par_lock.aln:279
+#1  0x000000000042500c in rt_intern_buf_miss () at src/air/rt/xa_air_rt_w2_par_lock.aln:279
 ```
 
 addr2line:
@@ -513,7 +513,7 @@ srcline` (default addr2line style) attributes samples to source lines:
 gdb stopped in the error path of an `ffi-callback` inside a `--lib --link-shared -g` library loaded by a C host:
 
 ```
-#0  rt_ffi_set_last_err_val () at src/xa_air_rt_pal_ffi.aln:265
+#0  rt_ffi_set_last_err_val () at src/air/rt/xa_air_rt_pal_ffi.aln:265
 #1  __alien_cb_0_cb_body () at <alien-runtime>:1
 #2  c_apply (f=0x7ffff7f84c2d <__alien_cb_0_cb_body>, x=0) at cb_host.c:4
 #3  run-cb () at cb.aln:4

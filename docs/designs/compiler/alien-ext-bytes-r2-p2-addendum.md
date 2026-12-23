@@ -33,8 +33,8 @@
 - **Compatibility, crypto & compiler scope:**
   - Zero migration for existing `ADMN v1`/`ADMS v1`/`ADMH v1`/`ADME v1`. `ADMS v2` is opt-in (`seg_format = 2`), gated by bidirectional `ADMN-FEAT-ADMS-V2 = 0x0001` in header `r1` (`ADMS v1 <= 67,108,948 B`; `ADMS v2 SEG-KIND-ROWS <= 67,113,060 B`).
   - Zero crypto edits ([`seal.aln`](../../../lib/db_mobile/seal.aln) untouched, `CRYPTO_HITS = 0`; sealed databases stay inner `ADMS v1`).
-  - Wave P2-1a and P2-2 need zero compiler/runtime changes (`rt_ext_bytes_crc32c` in [`src/xa_air_rt_w1_data_siv.aln`](../../../src/xa_air_rt_w1_data_siv.aln) untouched; [`src/xa_air_rt_w1_num.aln`](../../../src/xa_air_rt_w1_num.aln) explains why per-lane `bits->f64` is avoided). Optional Wave P2-1b adds two unaligned-LE general-purpose leaves (`ext-bytes-f32-{dot,l2}-at`, GC-capable AIR P1, gated strictly on `lanes-certified == true`,
-    `0 B` Wasm32 delta on non-full profiles via [`src/xa_be_wasm_vec.aln`](../../../src/xa_be_wasm_vec.aln) ).
+  - Wave P2-1a and P2-2 need zero compiler/runtime changes (`rt_ext_bytes_crc32c` in [`src/air/rt/xa_air_rt_w1_data_siv.aln`](../../../src/air/rt/xa_air_rt_w1_data_siv.aln) untouched; [`src/xa_air_rt_w1_num.aln`](../../../src/xa_air_rt_w1_num.aln) explains why per-lane `bits->f64` is avoided). Optional Wave P2-1b adds two unaligned-LE general-purpose leaves (`ext-bytes-f32-{dot,l2}-at`, GC-capable AIR P1, gated strictly on `lanes-certified == true`,
+    `0 B` Wasm32 delta on non-full profiles via [`src/be/wasm/xa_be_wasm_vec.aln`](../../../src/be/wasm/xa_be_wasm_vec.aln) ).
 - **Deferrals:** Manifest-tracked `SEG-KIND-VECTOR` checkpoints and lazy `ADMF` search reopen ([`search_attach.aln`](../../../lib/db_mobile/search_attach.aln)) remain deferred to future addenda. CRC32C remains non-cryptographic (use `ADME v1` for active tampering).
 
 ## 2. Part 1: Standalone `ADMH v1` Zero-Copy HNSW Vector `ext-bytes` `mmap` View (`VectorSegView`)

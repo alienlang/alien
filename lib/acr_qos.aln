@@ -5,7 +5,7 @@
 ;;; Heap quotas are enforced on the bytes an actor charges through qos-charge (guarded allocator
 ;;; accounting); a guard actor watches the reports and kills an actor that overruns its quota.
 ;;; Opt-in: importing this module costs stock programs nothing. `build/alien --acr --acr-rt-qos` (the
-;;; driver's rt-qos compile entries in src/xa_acr_driver.aln) stamps `qos-build-flag-p` to t;
+;;; driver's rt-qos compile entries in src/acr/xa_acr_driver.aln) stamps `qos-build-flag-p` to t;
 ;;; `ALIEN_ACR_RT_QOS=1` enables it at run time instead.
 ;;; Environment knobs (honored only while rt-qos is enabled):
 ;;;   ALIEN_ACR_PIN_WORKERS=1        pin every scheduler OS thread to one allowed CPU at qos-sched-start

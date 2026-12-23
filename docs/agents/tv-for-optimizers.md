@@ -10,7 +10,7 @@ Pick the narrowest fast loop while iterating, then run the full gate before hand
   - Triage `-O2` bailouts first with `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>`.
   - Pin fixed hot loops with `;; @opt-hot` + `--fail-on-opt-fallback`, verify `-O1 == -O2 == -O2 --gc-size 65536` value/error parity, and compile non-ACR targets with `--verify-ir`.
   - For pure direct-call hot modules, run per-compile Lean 4.36.0 Translation Validation with `build/alien --verify-compile -O2 --file <entry.aln> --out-elf <tmp.elf>` (add `--target aarch64-linux` for AArch64 ELF, or use `--target wasm32 --out-obj <tmp.wasm>` for Wasm32).
-- **AIR-H / AIR-L / MIR optimizer pass (`src/xa_air_opt*.aln`, `src/xa_be_x64_opts*.aln`, `src/xa_be_x64_peep*.aln`, `src/xa_be_a64_peep.aln`):**
+- **AIR-H / AIR-L / MIR optimizer pass (`src/xa_air_opt*.aln`, `src/xa_be_x64_opts*.aln`, `src/xa_be_x64_peep*.aln`, `src/be/a64/xa_be_a64_peep.aln`):**
   - Run `build/alien-ir-verify --file <entry.aln>` (checks AIR-H, AIR-L, SSA/P1, and MIR at both `-O1` and `-O2`) and `build/alien-ir-verify --self-test`.
   - Run `make verify-tv` and `make test-tv` to confirm unconditional per-compile Lean 4.36.0 refinement certificates stay green across x86-64, AArch64, and Wasm32.
 - **Register allocation, spilling, copy cycles, GC rooting, or frame prologue/epilogue:**
@@ -172,7 +172,7 @@ rm -rf "$tmp"
 
 ## 5. Validating x86-64 Codegen & Real `-O2` ELFs (`make test-tv-x86`)
 
-Whenever an optimization touches x86-64 instruction encoding (`src/xa_ir_asm_enc.aln`), Pass-1 branch relaxation, runtime stubs (`src/xa_air_rt*.aln`), jump tables, `BTBL3` backtrace tables, or ELF64 emission, run `make test-tv-x86` and `make verify-tv-x86`.
+Whenever an optimization touches x86-64 instruction encoding (`src/ir/xa_ir_asm_enc.aln`), Pass-1 branch relaxation, runtime stubs (`src/xa_air_rt*.aln`), jump tables, `BTBL3` backtrace tables, or ELF64 emission, run `make test-tv-x86` and `make verify-tv-x86`.
 
 ### What `make test-tv-x86` Checks
 
@@ -186,7 +186,7 @@ Whenever an optimization touches x86-64 instruction encoding (`src/xa_ir_asm_enc
 ### Diagnosing `make test-tv-x86` Failures After an Optimization
 
 - **`checkX64ElfStage3 returned false` (`rtClosure=false` or `rxCov=false`) in Leg 3C:** Your compiler or runtime change either emitted a new x86-64 encoding form inside a Tier-1 stub, emitted a new SSE2/Tier-2 opcode inside a Tier-2 stub, or added a call to a new Tier-2 runtime leaf. Never silence the check; either add the Tier-1 instruction semantics to [`X64Syntax.lean`](../../bench/verify/tv/x86/X64Syntax.lean) / [`X64Decode.lean`](../../bench/verify/tv/x86/X64Decode.lean) / [`X64Encode.lean`](../../bench/verify/tv/x86/X64Encode.lean) / [`X64Sem.lean`](../../bench/verify/tv/x86/X64Sem.lean), or audit and update [`X64Bridge.lean`](../../bench/verify/tv/x86/X64Bridge.lean) (`isKnownTier2LeafSym` for exact leaf symbols or `isValidSse2PrefixOp` / `decodeTier2StepFull` for validated Tier-2 opcodes) with positive and negative regressions in [`X64MutantsNeg.lean`](../../bench/verify/tv/x86/X64MutantsNeg.lean).
-- **Branch-relaxation or `.text` offset mismatch in Leg 3C:** If you changed Pass-1 short-branch relaxation in `src/xa_ir_asm_enc.aln`, sync the mirror helper in [`tests/tv/tv_x86_model_test.aln`](../../tests/tv/tv_x86_model_test.aln) (`dumpOpFixedSize` / `canShortBr`) so the non-circular compiler-MIR dump matches emitted bytes exactly.
+- **Branch-relaxation or `.text` offset mismatch in Leg 3C:** If you changed Pass-1 short-branch relaxation in `src/ir/xa_ir_asm_enc.aln`, sync the mirror helper in [`tests/tv/tv_x86_model_test.aln`](../../tests/tv/tv_x86_model_test.aln) (`dumpOpFixedSize` / `canShortBr`) so the non-circular compiler-MIR dump matches emitted bytes exactly.
 - **`BTBL2` / `BTBL3` or inter-segment layout failure:** Keep [`X64Elf.lean`](../../bench/verify/tv/x86/X64Elf.lean) fail-closed against forged raw sentinel/offset records (for example, `checkBtbl3TableAux` keys anonymous entries strictly on raw `lo32 == 1#32` and rejects mid-table zero fields).
 
 ## 6. Standards When Extending Validators or Proofs

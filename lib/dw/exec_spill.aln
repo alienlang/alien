@@ -65,7 +65,7 @@
         (if (fx<= nw 0) nil (write-file-excl-lp fd raw (fx+ off nw) end)))))
 
   ;; Atomically create and write `raw` to `fpath` exclusively using portable Alien flags
-  ;; `77 = WRONLY(1)|CREAT(4)|EXCL(8)|NOFOLLOW(64)` (`src/xa_air_rt_w1_fd.aln:16-32`), mode `0600` (384).
+  ;; `77 = WRONLY(1)|CREAT(4)|EXCL(8)|NOFOLLOW(64)` (`src/air/rt/xa_air_rt_w1_fd.aln:16-32`), mode `0600` (384).
   ;; Unlinks partial `fpath` immediately if writing fails or raises (the file is ours only after fd-open succeeds).
   (def dw-spill-write-excl ((fpath str) (raw str)) -> (res/Result bool s/DwErr) (!fs !try)
     (let ((fd (fd-open fpath 77 384)))
