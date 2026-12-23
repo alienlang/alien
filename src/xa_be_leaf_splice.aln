@@ -2945,13 +2945,12 @@
         (cons (if (null r) ir r) st1)))))
 
 ;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `-Os`, per-fn `"opt-size"`, cold `-O2` `rt_*`, and `-O1` `rt_*`;
-;; `'host` for `--compiler-host` (high-ROI subset); `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`;
-;; or `'o1` for ordinary `-O0`/`-O1`.
+;; `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`; or `'o1` for ordinary `-O0`/`-O1`.
+;; `--compiler-host` takes no diet mode of its own: compiler self-compile speed outranks compiler `.text`.
 (def xa-be-x64-pack-nil-mode (cmod1 sz-p rt-p air-l-fn mv-ret-p data-map)
   (let ((o2-m (xa-cmod-o2-p cmod1)))
     (cond
       ((or sz-p (eq o2-m 'size)) (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
-      ((xa-cmod-compiler-host-p cmod1) 'host)
       (o2-m
        (if rt-p
          (if (xa-be-x64-hot-rt-p (xa-air-fn-name air-l-fn))
@@ -2961,16 +2960,14 @@
       (rt-p (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
       (t 'o1))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-Os`/`--compiler-host`/`rt_*`),
-;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing; `'host` runs high-ROI compiler-host diet).
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-Os`/per-fn `"opt-size"`/`rt_*`),
+;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing).
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
   (if (eq mode 'o1)
     (car (xa-be-x64-pack-nil-runs-st ir nil))
-    (let* ((host-p (eq mode 'host))
-           (rto2-p (eq mode 'rt-o2))
+    (let* ((rto2-p (eq mode 'rt-o2))
            (deep-p
              (cond
-               (host-p 'host)
                (rto2-p nil)
                ((pairp mode) (car mode))
                (t (not (null mode)))))
