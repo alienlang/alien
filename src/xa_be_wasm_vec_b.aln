@@ -2922,7 +2922,7 @@
 ;; Uses compact outlined `rt_wasm_leaf_chk_{i64,u64}` under `-Os` and `--wasm-compact` cold paths, and omits `$g_leaf_err` under `--wasm-minimal-abi`.
 (def xa-be-wasm-gen-export-leaf-zero-opt (csym pvts rvt ps c-locs body-rev nnz-p inl-p untag-p cinfo mc)
   (let* ((ni64 (xa-be-wasm-leaf-cnt-i64 ps 0))
-         (min-p (not (null (xa-be-wasm-o mc "minimal-abi"))))
+         (min-p (or (not (null (xa-be-wasm-o mc "minimal-abi"))) (not (null (xa-be-wasm-o mc "reloc")))))
          (os-p (not (null (get mc "opt-size"))))
          (cmp-p (not (null (xa-be-wasm-o mc "compact"))))
          (has-u64 (car (xa-be-wasm-leaf-u64-or ps 0 nil nil)))
