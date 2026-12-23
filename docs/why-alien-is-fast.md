@@ -161,8 +161,18 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 - **Hole-aware linear-scan MIR RA ([`xa_air_ra.aln`](../src/air/xa_air_ra.aln), [`xa_air_ra_alloc.aln`](../src/air/xa_air_ra_alloc.aln)):** Exact lifetime holes, loop-depth-weighted spill costs, relocation before eviction, edge-weighted coalescing, lookahead chain hints, constant rematerialization, and cold-safepoint save plans that keep hot caller-saved registers live across `l.alloc` slow paths.
 - **x86-64 direct encoder ([`xa_ir_asm.aln`](../src/ir/xa_ir_asm.aln), [`xa_be_x64_peep.aln`](../src/be/x64/xa_be_x64_peep.aln)):**
   - Encodes opcodes `0..386` directly to ELF64, `XAO7`-`XAO9`, or W^X JIT: scalar GPR/FP, CPUID-gated BMI2 non-destructive shifts (`shlx`/`shrx`/`sarx`), AVX2+FMA3+F16C, SHA-NI/VAES, and all four runtime CPUID+XGETBV-gated **512-bit EVEX `%zmm` AVX-512 pillars** (8-wide `f64`/`i64`, 16-wide `f32`/`i32`, and 64-wide AVX-512BW `u8` byte scanners with opmask `k1`).
-  - Applies streaming peepholes, SIB FP loads, read-modify-write ops, `tzcnt`/`ror`/`bt-rr` idioms, leaf-CFG shrink-wrapping, CPUID-gated SSE4.1 `roundsd` hardware `f64-floor`/`ceil`/`trunc` (`1.03 ns/elem` matching GCC 15.2, alongside AArch64 `frint*` and Wasm32 `f64.floor`/`ceil`/`trunc`), CPUID/XGETBV-gated AVX-512VL EVEX `vpmullq`/`vprolq` (`u64` hash loops), `align32` hot leaves, `r12`/`r13` NHR register unlocking, IPRA clobber masks for Typed Alien-S leaves, and dynamic `-O2` running GC-slot counts (`xa-gcd-run`).
-  - Cross-ISA vectorization and tag-elimination passes add forward `tag0` product-witness dataflow (dropping redundant `and $-8` masks in constant-seeded hash loops), 16-byte `u8-vec` range-select SIMD (up to **22.2x** faster ASCII lowercase/`u8` saturating add and **2.48x** faster ASCII validation than Clang/GCC `-O3`), and auto-vectorized `i32` constant `div`/`mod` plus multi-output civil-date loops (`v.umulhs`/`v.shr`/`v.shl` across x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128: **13.06x** faster `days_to_ymd`, beating GCC `-O3` by `6.8%` and Clang AVX2 by `2.5%`).
+  - Applies streaming peepholes, SIB FP loads, read-modify-write ops, `tzcnt`/`ror`/`bt-rr` idioms, leaf-CFG
+    shrink-wrapping, CPUID-gated SSE4.1 `roundsd` hardware `f64-floor`/`ceil`/`trunc` (`1.03 ns/elem`
+    matching GCC 15.2, alongside AArch64 `frint*` and Wasm32 `f64.floor`/`ceil`/`trunc`), CPUID/XGETBV-gated
+    AVX-512VL EVEX `vpmullq`/`vprolq` (`u64` hash loops), `align32` hot leaves, `r12`/`r13` NHR register
+    unlocking, IPRA clobber masks for Typed Alien-S leaves, and dynamic `-O2` running GC-slot counts
+    (`xa-gcd-run`).
+  - Cross-ISA vectorization and tag-elimination passes add forward `tag0` product-witness dataflow (dropping
+    redundant `and $-8` masks in constant-seeded hash loops), 16-byte `u8-vec` range-select SIMD (up to
+    **22.2x** faster ASCII lowercase/`u8` saturating add and **2.48x** faster ASCII validation than
+    Clang/GCC `-O3`), and auto-vectorized `i32` constant `div`/`mod` plus multi-output civil-date loops
+    (`v.umulhs`/`v.shr`/`v.shl` across x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128: **13.06x** faster
+    `days_to_ymd`, beating GCC `-O3` by `6.8%` and Clang AVX2 by `2.5%`).
 - **AArch64 & Apple Mach-O ([`xa_be_a64_peep.aln`](../src/be/a64/xa_be_a64_peep.aln), [`xa_obj_macho.aln`](../src/obj/xa_obj_macho.aln)):** Direct ARMv8-A encoder, `ldp`/`stp q` NEON pairing, NHR frameless call-graph fixpoint, `cbz`/`cbnz`/`csel` fusion, and ARMv8.1-A LSE atomics (`--a64-lse`).
 - **WebAssembly ([`xa_be_wasm_cfg.aln`](../src/be/wasm/xa_be_wasm_cfg.aln), [`xa_be_wasm_diet.aln`](../src/be/wasm/xa_be_wasm_diet.aln), [`xa_be_wasm_vec.aln`](../src/be/wasm/xa_be_wasm_vec.aln), [`xa_obj_wasm.aln`](../src/obj/xa_obj_wasm.aln)):**
   - Structured CFG lowering eliminates `$pc` `br_table` dispatchers on reducible loops and applies forward-meet bounds-check elimination.
@@ -200,7 +210,13 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 
 ---
 
-- **Freestanding bare-metal `x86-64-none` leaves ([`bench/alien_s/results.json`](../bench/alien_s/results.json)):** 5 checked byte-slice kernels sweep **15/15 (100%) `#1`** against GCC 15.2 `-O3`, Clang 23.1 `-O3`, and Rust 1.99 `#![no_std]` `-O3` (**1.04x-2.23x** faster: `eq_bytes` **11.35 ns**, `cmp_bytes` **16.57 ns**, `find_byte` **24.08 ns**, `scan_dec_exp` **5.86 ns** beating GCC `6.30`, Clang `7.19`, and Rust `7.47 ns`, and zero-LUT `crc32c_sw` **1,344.86 ns** at **1,295 B** `.text` with `0` undefined symbols, `60 B` smaller than Rust `no_std` `1,355 B`).
+- **Freestanding bare-metal `x86-64-none` leaves
+  ([`bench/alien_s/results.json`](../bench/alien_s/results.json)):** 5 checked byte-slice kernels sweep
+  **15/15 (100%) `#1`** against GCC 15.2 `-O3`, Clang 23.1 `-O3`, and Rust 1.99 `#![no_std]` `-O3`
+  (**1.04x-2.23x** faster: `eq_bytes` **11.35 ns**, `cmp_bytes` **16.57 ns**, `find_byte` **24.08 ns**,
+  `scan_dec_exp` **5.86 ns** beating GCC `6.30`, Clang `7.19`, and Rust `7.47 ns`, and zero-LUT `crc32c_sw`
+  **1,344.86 ns** at **1,295 B** `.text` with `0` undefined symbols, `60 B` smaller than Rust `no_std`
+  `1,355 B`).
 
 ## 3. Concurrency (`--acr`), Zero-GC Stdlib, and Built-In Cryptography
 
@@ -368,13 +384,78 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Warm KVM dirty-page reset: **17.5 us** restore-only / **154.1 us** pre-banner to banner; 1,000-domain KVM boot: **32.64 ms** (**5.55x** Linux `181.11 ms`; L2/ACR **0.974 ms** & **1,856 KiB** PSS).
 - **Zero-syscall decision kernels & Typed Alien-S subsystem leaves:**
   - HW-HAL leaves (**4/4 `#1`** vs fair C11 `-O3`, **13/13** Section 10 targets met): TimePage seqlock (**1.41 ns**, **1.21x** vs inlined C11 `1.70 ns`), NVMe 4K QD1 (**38.58 ns**, **1.22x**), ACPI walk (**0.30 us**, **1.30x**), and 64 KiB FDT scan (**11.81 us**, **1.08x**), plus bare-metal freestanding `T0` ELF64 (`x86-64-none` **8,015 B** / `aarch64-none` **9,772 B** `.text`, `504`/`512 B` data, `136`/`256 B` stack).
-  - AlienFS: Typed Alien-S S2 leaves vs GCC `-O3` (**3/5 `>= 1.00x` `C11 / S2`**, i.e. 3/5 `S2 / C11 <= 1.00x`: `aoslog_frame_verify` **78.27 vs 85.21 ns** [**1.09x**], `hot_log_read_4k` **667.13 vs 672.89 ns** [**1.01x**], `hot_log_append` **7.47 vs 7.50 ns** [**1.00x**], `os_acc_fs_allowed` **9.43 vs 9.09 ns** [`0.96x`, `Active WIP (optimization in progress)`], `cow_snapshot_pin` **4.18 vs 4.00 ns** [`0.96x`, `Active WIP (optimization in progress)`]; **40** Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)), **3/3 hosted Wasm32 gz9 footprint targets met** (`T0 +11.5 KiB <= 12 KiB`, `T1 +118.6 KiB <= 128 KiB`, `T1-Enc +148.4 KiB <= 384 KiB`; `T3-Wasm 213.0 KiB`), and **4/6 `speedup_vs_sqlite3` wins** (sparse RAM no-op flush + 3x SHA-256 + Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access vs SQLite3 `:memory:` / tmpfs WAL `synchronous=NORMAL` without per-commit `fsync`): hot 4 KiB reads (**47.20 ns**, **10.42x** SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**189.84 ns**, **6.15x** SQLite3 WAL), inline 1 KiB puts (**2.78 us**, **1.63x** SQLite3 tmpfs WAL), and authorized tag queries (**1.20 us**, **1.17x** SQLite3); O(1) `AOSB`-encoded CoW snapshots on sparse RAM drop `-44%` to **1.41 us** (**24.93x** vs SQLite3 100-row copy `35.20 us`; `0.83x` vs volatile zero-write WAL read-mark `1.17 us`, `Active WIP (optimization in progress)`), while hashed CoW put **2.78 us** sits above unhashed `:memory:` `1.73 us` (`0.62x`), and `100x` SHA-256 replay runs **0.84 ms**.
-  - AlienKey (**4/4 checksum-parity matched #1** plus **5/5 paired OpenSSL comparisons faster**): checksum-parity matched rows **7.09x** all-18-root decision kernel (`0.270 ns/root`), **3.22x** GCM-SIV (`1.42 us`), **2.85x** Argon2id (`10.14 ms`), and **1.02x** two-phase blind cut (`0.208` vs `0.213 us`); paired OpenSSL crypto/ceremony comparisons (with lighter in-memory OpenSSL loops for Blind SSH, Passkey without A/B CAS, and v2 sync without merge): **1.65x** Blind SSH Agent (`74.47 us`), **1.48x** warm-session Passkeys (`24.53 us` in-memory A/B CAS model with final RFC 8032 signature verified outside timing vs OpenSSL `36.19 us`, via public-only `Ed25519BoundPub` + fused `comb+enc`), **1.45x** v2 sync (`88.72 us`), **1.41x** hybrid `ML-KEM-768 + X25519` PQ wrap (`140.62 us`), and **1.17x** hybrid `ML-DSA-65 + Ed25519` (`973.61 us`) vs C11 `-O3` + OpenSSL `3.5.9`; **115.6 KiB** gz9 zero-import `-O1` `vaultd.wasm` (**6.1 KiB** `alien_key.wasm`).
-  - Verified Boot & Packages (**5/5 matched-contract #1** vs C11 `-O3` + OpenSSL `3.5.9`): **4.71x** faster `HKDF-SHA256` subkey (`0.51` vs `2.39 us`), **1.97x** faster hybrid `SIG-HYBRID-1` verify (`174.43` vs `343.28 us`), **1.46x** faster arena-scoped `AOSA1` decode (`0.27` vs `0.39 us`), **1.03x** faster 64-service Kahn plan (`1.37` vs `1.41 us`), and **0.74 ms** 1 MiB `BlobRef` verify (`740.99` vs `743.41 us`); **107.8 KiB** gz9 zero-import `T3-Wasm` boot kernel (**5.12 ms/MiB** streamed blob verify, 12/12 targets green).
-  - AlienOS Wireless (**22/22 = 100% #1** vs matched C11 `-O3` and Rust `-O3` across v3+v4 decision kernels and zero-alloc affine codecs): decision kernels **0.68-1.65 ns** (vs C11 `1.77-4.16 ns`, Rust `1.70-2.09 ns`), WPA3 EAPOL-M3 **11.22** vs `17.02 / 12.92 ns`, BLE GATT **33.45** vs `61.09 / 88.63 ns`, 6LoWPAN **133.20** vs `186.58 / 162.06 ns` (1-slot) and **135.90** vs `185.98 / 200.80 ns` (4-slot), WWAN NTB16/32 **85.13 / 86.53** vs `107.26 / 103.76 ns`, v4 4-slot BLE **209.62** vs `294.85 / 238.48 ns`, and `AOSWL1 v2` **38.13** vs `38.55 / 53.99 ns`, plus a **47.6 KiB** gz9 zero-import Wasm32 lab and **203 public / 238 total** Lean 4.36.0 proofs.
-  - AlienNet v3 ([`bench/os_net/results.json`](../bench/os_net/results.json), fail-closed 3-round median pinned runs): **8.99M / 8.00M seg/s** (**9,303.4 MiB/s**) userspace IPv4/TCP ring on pre-accepted `WireRing` slot with live authority refresh, **48.72M msg/s** (**56,681.0 MiB/s**, **1.06x** C11 `45.92M`, **1.07x** Rust `45.40M`, **#1**) 1,220 B and **82.81M msg/s** 64 B (**1.24x** Rust `66.71M`, `0.90x` vs C11 `92.08M`, `Active WIP (optimization in progress)`) in-broker loopback (`20,000` ops = 2,000 x 10 batched), **417.6k ops/s** HTTP/1.1 12-header codec (**3.47x** faster than Go `net/http`, **#1**), **3.80M ops/s** HTTP/1.1 zero-alloc response span parse (**1.29x** faster than C11 `llhttp`, **#1**), **350.1k ops/s** (**5,470.9 MiB/s**) matched HTTP/2 HPACK Huffman + 16K (**1.18x** faster than C11 `nghttp2`, **#1**), **13,757.8 MiB/s** 16 KiB TLS 1.3 record seal (**1.57x** faster than OpenSSL 3.5.9 BIO, **#1**), **7,111.2 MiB/s** 16 KiB TLS 1.3 record seal + open (**1.61x** faster than OpenSSL 3.5.9 BIO, **#1**), **2.09M ops/s** (**2,393.3 MiB/s**) live QUIC v1 1-RTT 1,200 B (**1.14x** faster than OpenSSL 3.5.9 EVP with exact-token full-packet SHA-256 parity PASS, **#1**), plus **139.0-149.0 KiB** gz `T3-Wasm` + JS bridge bundles (`T2-quic-h3` `5.32 MiB`); standalone HTTP/3 + static non-Huffman QPACK `460.7k ops/s` (`7,198.5 MiB/s`, unranked vs `ls-qpack` Huffman+history `406.0k`).
-  - Desktop (Native x86-64 **#1** vs matched-source C11 `-O3` on full-frame compose p50/p99 and 1-row L1 strip p50-only; pinned idle physical core; Wasm32 reports 500-op batch-mean p50 alongside V8 JS per-op p50): 100% full-frame composition **88.78 us** native p50 (`103.36 us` p99; **1.48x** faster p50 and **1.43x** faster p99 than C11 `-O3` `131.58 / 147.89 us`) / **97.80 us** Wasm32 500-op batch-mean p50 (`98.29 us` batch-mean p99, vs V8 JS per-op `161.63 us` p50 / `182.87 us` p99, via `-O2` large-fill `rt_w1f_u8_fill_avx` bulk dispatch and guarded affine fill dead-store trimming); 10% damage blit **8.81 us** native p50 (`14.89 us` p99; `0.98x` vs C11 `-O3` `8.61 us` p50 / `12.21 us` p99, `Active WIP (optimization in progress)`) / **9.91 us** Wasm32 500-op batch-mean p50 (`10.10 us` batch-mean p99, vs V8 JS per-op `16.59 us` p50 / `205.12 us` p99).
-  - Desktop commit, strip verify & footprint: inlined `Root6` **2 ns** native / **1.68 ns** Wasm32 (C11 [`desktop_c_ref.c`](../bench/alien_os/rivals/desktop_c_ref.c) disables inlining/IPA via `noipa` -> `7 ns`, different call contract), zero-alloc `Compact48` **4.18 us** native / **9.08 us** Wasm32, safe dynamic 1-row L1 TCB strip self-check **3.29 us** native p50 (p50-only **1.01x** ahead of matched C11 `-O3` 1-row ref `3.31 us`; p99 `4.57 us` trails C11 `3.42 us`, `Active WIP (optimization in progress)`; **3.00x** faster than C11 full 204.8 KiB scratch `9.84 us`) and **22.39 us** Wasm32 batch-mean p50 (`42.39 us` batch-mean p99 vs V8 JS full 204.8 KiB scratch alloc+render `71.24 us` p50 / `2125.96 us` per-op p99), and **311.4 KiB** gz9 (`318,855 B` / `802,984 B` raw; `195.8 KiB` gz9 core fixture build) zero-import `alien_os_desktop.wasm` interactive kernel verified live on headless Chromium and iPhone 17 Pro iOS 26.2 Mobile Safari.
+  - AlienFS: Typed Alien-S S2 leaves vs GCC `-O3` (**3/5 `>= 1.00x` `C11 / S2`**, i.e. 3/5
+    `S2 / C11 <= 1.00x`: `aoslog_frame_verify` **78.27 vs 85.21 ns** [**1.09x**], `hot_log_read_4k` **667.13
+    vs 672.89 ns** [**1.01x**], `hot_log_append` **7.47 vs 7.50 ns** [**1.00x**], `os_acc_fs_allowed` **9.43
+    vs 9.09 ns** [`0.96x`, `Active WIP (optimization in progress)`], `cow_snapshot_pin` **4.18 vs 4.00 ns**
+    [`0.96x`, `Active WIP (optimization in progress)`]; **40** Lean 4.36.0 proofs in
+    [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)), **3/3 hosted Wasm32 gz9
+    footprint targets met** (`T0 +11.5 KiB <= 12 KiB`, `T1 +118.6 KiB <= 128 KiB`,
+    `T1-Enc +148.4 KiB <= 384 KiB`; `T3-Wasm 213.0 KiB`), and **4/6 `speedup_vs_sqlite3` wins** (sparse RAM
+    no-op flush + 3x SHA-256 + Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access vs SQLite3 `:memory:` /
+    tmpfs WAL `synchronous=NORMAL` without per-commit `fsync`): hot 4 KiB reads (**47.20 ns**, **10.42x**
+    SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**189.84 ns**, **6.15x** SQLite3 WAL), inline 1 KiB
+    puts (**2.78 us**, **1.63x** SQLite3 tmpfs WAL), and authorized tag queries (**1.20 us**, **1.17x**
+    SQLite3); O(1) `AOSB`-encoded CoW snapshots on sparse RAM drop `-44%` to **1.41 us** (**24.93x** vs
+    SQLite3 100-row copy `35.20 us`; `0.83x` vs volatile zero-write WAL read-mark `1.17 us`,
+    `Active WIP (optimization in progress)`), while hashed CoW put **2.78 us** sits above unhashed
+    `:memory:` `1.73 us` (`0.62x`), and `100x` SHA-256 replay runs **0.84 ms**.
+  - AlienKey (**4/4 checksum-parity matched #1** plus **5/5 paired OpenSSL comparisons faster**):
+    checksum-parity matched rows **7.09x** all-18-root decision kernel (`0.270 ns/root`), **3.22x** GCM-SIV
+    (`1.42 us`), **2.85x** Argon2id (`10.14 ms`), and **1.02x** two-phase blind cut (`0.208` vs `0.213 us`);
+    paired OpenSSL crypto/ceremony comparisons (with lighter in-memory OpenSSL loops for Blind SSH, Passkey
+    without A/B CAS, and v2 sync without merge): **1.65x** Blind SSH Agent (`74.47 us`), **1.48x**
+    warm-session Passkeys (`24.53 us` in-memory A/B CAS model with final RFC 8032 signature verified outside
+    timing vs OpenSSL `36.19 us`, via public-only `Ed25519BoundPub` + fused `comb+enc`), **1.45x** v2 sync
+    (`88.72 us`), **1.41x** hybrid `ML-KEM-768 + X25519` PQ wrap (`140.62 us`), and **1.17x** hybrid
+    `ML-DSA-65 + Ed25519` (`973.61 us`) vs C11 `-O3` + OpenSSL `3.5.9`; **115.6 KiB** gz9 zero-import `-O1`
+    `vaultd.wasm` (**6.1 KiB** `alien_key.wasm`).
+  - Verified Boot & Packages (**5/5 matched-contract #1** vs C11 `-O3` + OpenSSL `3.5.9`): **4.71x** faster
+    `HKDF-SHA256` subkey (`0.51` vs `2.39 us`), **1.97x** faster hybrid `SIG-HYBRID-1` verify (`174.43` vs
+    `343.28 us`), **1.46x** faster arena-scoped `AOSA1` decode (`0.27` vs `0.39 us`), **1.03x** faster
+    64-service Kahn plan (`1.37` vs `1.41 us`), and **0.74 ms** 1 MiB `BlobRef` verify (`740.99` vs
+    `743.41 us`); **107.8 KiB** gz9 zero-import `T3-Wasm` boot kernel (**5.12 ms/MiB** streamed blob verify,
+    12/12 targets green).
+  - AlienOS Wireless (**22/22 = 100% #1** vs matched C11 `-O3` and Rust `-O3` across v3+v4 decision kernels
+    and zero-alloc affine codecs): decision kernels **0.68-1.65 ns** (vs C11 `1.77-4.16 ns`, Rust
+    `1.70-2.09 ns`), WPA3 EAPOL-M3 **11.22** vs `17.02 / 12.92 ns`, BLE GATT **33.45** vs
+    `61.09 / 88.63 ns`, 6LoWPAN **133.20** vs `186.58 / 162.06 ns` (1-slot) and **135.90** vs
+    `185.98 / 200.80 ns` (4-slot), WWAN NTB16/32 **85.13 / 86.53** vs `107.26 / 103.76 ns`, v4 4-slot BLE
+    **209.62** vs `294.85 / 238.48 ns`, and `AOSWL1 v2` **38.13** vs `38.55 / 53.99 ns`, plus a **47.6 KiB**
+    gz9 zero-import Wasm32 lab and **203 public / 238 total** Lean 4.36.0 proofs.
+  - AlienNet v3 ([`bench/os_net/results.json`](../bench/os_net/results.json), fail-closed 3-round median
+    pinned runs): **8.99M / 8.00M seg/s** (**9,303.4 MiB/s**) userspace IPv4/TCP ring on pre-accepted
+    `WireRing` slot with live authority refresh, **48.72M msg/s** (**56,681.0 MiB/s**, **1.06x** C11
+    `45.92M`, **1.07x** Rust `45.40M`, **#1**) 1,220 B and **82.81M msg/s** 64 B (**1.24x** Rust `66.71M`,
+    `0.90x` vs C11 `92.08M`, `Active WIP (optimization in progress)`) in-broker loopback (`20,000` ops =
+    2,000 x 10 batched), **417.6k ops/s** HTTP/1.1 12-header codec (**3.47x** faster than Go `net/http`,
+    **#1**), **3.80M ops/s** HTTP/1.1 zero-alloc response span parse (**1.29x** faster than C11 `llhttp`,
+    **#1**), **350.1k ops/s** (**5,470.9 MiB/s**) matched HTTP/2 HPACK Huffman + 16K (**1.18x** faster than
+    C11 `nghttp2`, **#1**), **13,757.8 MiB/s** 16 KiB TLS 1.3 record seal (**1.57x** faster than OpenSSL
+    3.5.9 BIO, **#1**), **7,111.2 MiB/s** 16 KiB TLS 1.3 record seal + open (**1.61x** faster than OpenSSL
+    3.5.9 BIO, **#1**), **2.09M ops/s** (**2,393.3 MiB/s**) live QUIC v1 1-RTT 1,200 B (**1.14x** faster
+    than OpenSSL 3.5.9 EVP with exact-token full-packet SHA-256 parity PASS, **#1**), plus **139.0-149.0
+    KiB** gz `T3-Wasm` + JS bridge bundles (`T2-quic-h3` `5.32 MiB`); standalone HTTP/3 + static non-Huffman
+    QPACK `460.7k ops/s` (`7,198.5 MiB/s`, unranked vs `ls-qpack` Huffman+history `406.0k`).
+  - Desktop (Native x86-64 **#1** vs matched-source C11 `-O3` on full-frame compose p50/p99 and 1-row L1
+    strip p50-only; pinned idle physical core; Wasm32 reports 500-op batch-mean p50 alongside V8 JS per-op
+    p50): 100% full-frame composition **88.78 us** native p50 (`103.36 us` p99; **1.48x** faster p50 and
+    **1.43x** faster p99 than C11 `-O3` `131.58 / 147.89 us`) / **97.80 us** Wasm32 500-op batch-mean p50
+    (`98.29 us` batch-mean p99, vs V8 JS per-op `161.63 us` p50 / `182.87 us` p99, via `-O2` large-fill
+    `rt_w1f_u8_fill_avx` bulk dispatch and guarded affine fill dead-store trimming); 10% damage blit **8.81
+    us** native p50 (`14.89 us` p99; `0.98x` vs C11 `-O3` `8.61 us` p50 / `12.21 us` p99,
+    `Active WIP (optimization in progress)`) / **9.91 us** Wasm32 500-op batch-mean p50 (`10.10 us`
+    batch-mean p99, vs V8 JS per-op `16.59 us` p50 / `205.12 us` p99).
+  - Desktop commit, strip verify & footprint: inlined `Root6` **2 ns** native / **1.68 ns** Wasm32 (C11
+    [`desktop_c_ref.c`](../bench/alien_os/rivals/desktop_c_ref.c) disables inlining/IPA via `noipa` ->
+    `7 ns`, different call contract), zero-alloc `Compact48` **4.18 us** native / **9.08 us** Wasm32, safe
+    dynamic 1-row L1 TCB strip self-check **3.29 us** native p50 (p50-only **1.01x** ahead of matched C11
+    `-O3` 1-row ref `3.31 us`; p99 `4.57 us` trails C11 `3.42 us`, `Active WIP (optimization in progress)`;
+    **3.00x** faster than C11 full 204.8 KiB scratch `9.84 us`) and **22.39 us** Wasm32 batch-mean p50
+    (`42.39 us` batch-mean p99 vs V8 JS full 204.8 KiB scratch alloc+render `71.24 us` p50 / `2125.96 us`
+    per-op p99), and **311.4 KiB** gz9 (`318,855 B` / `802,984 B` raw; `195.8 KiB` gz9 core fixture build)
+    zero-import `alien_os_desktop.wasm` interactive kernel verified live on headless Chromium and iPhone 17
+    Pro iOS 26.2 Mobile Safari.
 
 ### AlienBrowser ([`browser.md`](browser.md))
 
@@ -385,7 +466,12 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
   - Full-fidelity 720p paint: **101 us** (**2.23x** C11 `-O3`, **2.73x** Rust `-O3`, **16.5x** Node V8).
   - Dirty-tile repaint: **7 us** (**4.14x** C11 full fidelity, **1.57x** flat C11/Rust).
-  - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**21.1x-23.2x** faster) and **72/72** warm wins (**1.80x-2.24x** faster, `4.55-5.14 ms` vs `8.60-10.53 ms`); physical Samsung Galaxy S23 (Snapdragon 8 Gen 2, Android 17 `arm64-v8a` 16 KiB-aligned Bionic PIE) renders all 6/6 720p pages in **0.369-0.930 ms** median, backed by **850 public / 871 total** Lean 4.36.0 proofs, **1,729** security assertions, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks (**25/25** unified gates), and `25.0M` fuzz trials.
+  - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**21.1x-23.2x**
+    faster) and **72/72** warm wins (**1.80x-2.24x** faster, `4.55-5.14 ms` vs `8.60-10.53 ms`);
+    physical Samsung Galaxy S23 (Snapdragon 8 Gen 2, Android 17 `arm64-v8a` 16 KiB-aligned Bionic PIE)
+    renders all 6/6 720p pages in **0.369-0.930 ms** median, backed by **850 public / 871 total** Lean
+    4.36.0 proofs, **1,729** security assertions, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot
+    checks (**25/25** unified gates), and `25.0M` fuzz trials.
 
 ### AlienTouch and AlienGames ([`touch.md`](touch.md), [`games.md`](games.md))
 
@@ -394,7 +480,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Zero-VM direct ARM64 & Wasm32 AOT with register-ABI leaf stubs: **89.8 KB** Android core, **83.7 KiB** iOS AlienPic Mach-O, and **37.5 KB** iOS AlienBrowser-on-AlienTouch Mach-O (**-19.4%** smaller than Apple Clang `-O2`).
   - Apple M4 Pro pinch turn: **9.67 us** p50 (**1.13x** faster than Clang `-O2` `10.88 us`).
   - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
-  - Engine W1-W5 (best Alien arm `#1` on 5/5 vs fastest V8 JIT arm, 30-run per-frame `p50`): `alien-aot-release` leads `w1`..`w4` (**111.05 / 132.64 / 9.17 / 3.26 us**) while pure-Alien `alien-native` (flat `!i64-vec` hash-table dryrun/matching, deferred leaf `VSTACK` placement, O(N) nid bucket sort, counted `AMBP` encoding) hits **130.30 us** `w1`, **149.58 us** `w2`, and **20.73 us** `w5` (`#1` overall, beating C11 AOT `21.93 us`); 120 Hz `AM_VIEW_SCROLL_VIEW` intra-frame fast scroll drops `43.99 -> 0.24 us` p50 C11 (**183.3x**) and `16.44 -> 0.99 us` avg pure Alien (**16.6x**, `0 B` slab growth).
+  - Engine W1-W5 (best Alien arm `#1` on 5/5 vs fastest V8 JIT arm, 30-run per-frame `p50`):
+    `alien-aot-release` leads `w1`..`w4` (**111.05 / 132.64 / 9.17 / 3.26 us**) while pure-Alien
+    `alien-native` (flat `!i64-vec` hash-table dryrun/matching, deferred leaf `VSTACK` placement, O(N) nid
+    bucket sort, counted `AMBP` encoding) hits **130.30 us** `w1`, **149.58 us** `w2`, and **20.73 us** `w5`
+    (`#1` overall, beating C11 AOT `21.93 us`); 120 Hz `AM_VIEW_SCROLL_VIEW` intra-frame fast scroll drops
+    `43.99 -> 0.24 us` p50 C11 (**183.3x**) and `16.44 -> 0.99 us` avg pure Alien (**16.6x**, `0 B` slab
+    growth).
   - Live frames & PWA footprint: **24 us** iOS / **277 us** Android gesture p50 (**0.00%** 120 Hz jank, `2.72 ms` max scroll), **64.80 KiB** (`66,357 B` gz9) cold PWA shell (**30.23 KiB** AOT-only core, including 120 Hz `AM_VIEW_SCROLL_VIEW` fast scroll; `17.48 KiB` consolidated `core-js`; `16.80 / 18.90 KiB` pure-Wasm32 core modules), and **475 public / 504 total** core/host + **35** compiler-extracted (**510** combined) Lean 4 proofs.
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
 - **AlienGames (4/4 = 100% #1):**
@@ -407,10 +499,26 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **AlienAudio:**
   - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **248 public / 248 total** Lean 4 proofs) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
-  - Direct x86-64 AVX2/FMA 256-bit YMM (`zero Clang`) sweeps all 4 core native median workloads vs strict bare C++ `-O3` in the recorded 7-round run, beating even bare C++ `-ffast-math` on `W1_biquad8` (**1.13 us**, **1.97x** C++ scalar / **1.77x** `-ffast-math`), `W2_svf16` (**1.30 us**, **1.26x** C++ scalar / **1.10x** `-ffast-math`), and `W3_synth64` (**19.19 us**, **1.74x** C++ SIMD / **1.51x** `-ffast-math`), plus `W6_comp_lim` (**4.53 us**, **1.16x** C++ scalar; `W6` vs `-ffast-math` `4.06 us` is WIP); direct Wasm32 SIMD128 sweeps all 4 Node V8 median workloads in the recorded 7-round run (`W1` **2.56 us** / **1.88x**, `W2` **1.95 us** / **1.17x** SIMD128, `W3` **47.42 us** / **1.02x** SIMD128, and `W6_comp_lim` **4.78** vs **6.45 us** / **1.35x**).
+  - Direct x86-64 AVX2/FMA 256-bit YMM (`zero Clang`) sweeps all 4 core native median workloads vs strict
+    bare C++ `-O3` in the recorded 7-round run, beating even bare C++ `-ffast-math` on `W1_biquad8` (**1.13
+    us**, **1.97x** C++ scalar / **1.77x** `-ffast-math`), `W2_svf16` (**1.30 us**, **1.26x** C++ scalar /
+    **1.10x** `-ffast-math`), and `W3_synth64` (**19.19 us**, **1.74x** C++ SIMD / **1.51x** `-ffast-math`),
+    plus `W6_comp_lim` (**4.53 us**, **1.16x** C++ scalar; `W6` vs `-ffast-math` `4.06 us` is WIP);
+    direct Wasm32 SIMD128 sweeps all 4 Node V8 median workloads in the recorded 7-round run (`W1` **2.56
+    us** / **1.88x**, `W2` **1.95 us** / **1.17x** SIMD128, `W3` **47.42 us** / **1.02x** SIMD128, and
+    `W6_comp_lim` **4.78** vs **6.45 us** / **1.35x**).
   - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON sweeps all 5 workloads (**1.05x-2.67x** JUCE), hitting **16.63 us** on `W3_synth64` (**1.07x** faster than bare `<arm_neon.h>` C++ SIMD `17.81 us`, **1.05x** JUCE `17.38 us`, **1.37x** Clang C11 `22.75 us`), with physical Android 17 (`SM-S931U1`, Snapdragon 8 Elite, **14/20** direct NEON wins vs NDK Clang) and Android 16 (`SM-S911U1`, Snapdragon 8 Gen 2) **20/20** 0-ULP pass.
   - Voice vs WebRTC 1.3: **8.58x** C11 (`9.19` vs `78.85 us/10ms`) / **6.66x** direct x86-64 (`12.09` vs `80.54 us/10ms`, `54.36` vs `29.51 dB` speech ERLE) faster AEC, **2.58x-2.61x** RNN-VAD (`F1=1.000`), and **1.91x-2.28x** full APM.
-  - Neural speech denoiser & pure-Alien RFC 6716 Opus: `w8b_neural_ns` beats native C `xiph/rnnoise v0.1.1` across Linux x86-64, Wasm32, Apple M4 Pro, and Android C11 (**1.05x-3.75x**: vs `158.81 us` Linux C, **3.75x** C11 `42.30 us`, **2.96x** direct x86-64 AVX2 `53.64 us`, **2.43x** Node V8 Wasm32 SIMD128 `65.31 us`, **2.09x** Bun JSC `76.05 us`; Apple M4 Pro **1.70x** direct NEON / **2.76x** C11 vs `80.00 us` C; Android C11 **1.05x** `44.24` vs `46.39 us` C); pure-Alien Opus passes **12/12 RFC 8251** vectors, **4/4 `100.0%`** `opus_compare` DEC, and sweeps **all 6/6 audited DSP kernels #1** vs `libopus 1.5.2` AVX2 (**2.18x-5.00x** direct x86-64 AVX2: `celt_imdct_960` `1.30` vs `3.02 us` **2.32x**, `celt_mdct_960` `1.50` vs `3.27 us` **2.18x**, `pitch_xcorr` `0.52` vs `2.11 us` **4.06x**, `silk_resamp_{8,12,16}k` `0.52-0.56` vs `2.26-2.80 us` **4.35x-5.00x**; plus **6/6** direct NEON wins over Clang `-O3` on M4 Pro **1.27x-1.89x** and Android 17 Galaxy S25 **1.45x-2.31x**).
+  - Neural speech denoiser & pure-Alien RFC 6716 Opus: `w8b_neural_ns` beats native C `xiph/rnnoise v0.1.1`
+    across Linux x86-64, Wasm32, Apple M4 Pro, and Android C11 (**1.05x-3.75x**: vs `158.81 us` Linux C,
+    **3.75x** C11 `42.30 us`, **2.96x** direct x86-64 AVX2 `53.64 us`, **2.43x** Node V8 Wasm32 SIMD128
+    `65.31 us`, **2.09x** Bun JSC `76.05 us`; Apple M4 Pro **1.70x** direct NEON / **2.76x** C11 vs
+    `80.00 us` C; Android C11 **1.05x** `44.24` vs `46.39 us` C); pure-Alien Opus passes **12/12 RFC 8251**
+    vectors, **4/4 `100.0%`** `opus_compare` DEC, and sweeps **all 6/6 audited DSP kernels #1** vs
+    `libopus 1.5.2` AVX2 (**2.18x-5.00x** direct x86-64 AVX2: `celt_imdct_960` `1.30` vs `3.02 us`
+    **2.32x**, `celt_mdct_960` `1.50` vs `3.27 us` **2.18x**, `pitch_xcorr` `0.52` vs `2.11 us` **4.06x**,
+    `silk_resamp_{8,12,16}k` `0.52-0.56` vs `2.26-2.80 us` **4.35x-5.00x**; plus **6/6** direct NEON wins
+    over Clang `-O3` on M4 Pro **1.27x-1.89x** and Android 17 Galaxy S25 **1.45x-2.31x**).
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/be/x64/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/be/a64/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/be/wasm/xa_be_wasm_media_leaf.aln)).
   - Exploratory 23-row codec suite vs C libraries (`publishable: false`; **23 of 23 primary arms `#1`** over every matched C/assembly rival, including an 8/8 PNG decode sweep over `Wuffs` and `libpng` despite safe zero-init):
@@ -427,7 +535,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 Architecture sets the performance ceiling; **development methodology determines whether you actually reach it**. Alien's speed is built and protected by five engineering methodologies woven directly into the repository.
 
-- **Structured `-O2` Bailout Diagnostics (`--opt-notes` & `--fail-on-opt-fallback`):** Before dumping AIR or disassembly on a slow kernel, developers run `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>` to inspect deterministic per-function bailout reasons across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) at `0 B` emitted binary overhead, then pin hot functions with `;; @opt-hot` and `--fail-on-opt-fallback` in CI ([Design](designs/compiler/alien-opt-notes-design.md)).
+- **Structured `-O2` Bailout Diagnostics (`--opt-notes` & `--fail-on-opt-fallback`):** Before dumping AIR or
+  disassembly on a slow kernel, developers run
+  `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>` to
+  inspect deterministic per-function bailout reasons across all eight `-O2` passes (`sroa`, `ipa`, `licm`,
+  `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) at `0 B` emitted binary overhead, then pin hot functions
+  with `;; @opt-hot` and `--fail-on-opt-fallback` in CI
+  ([Design](designs/compiler/alien-opt-notes-design.md)).
 
 ### 1. Frontier AI Low-Level Compiler Optimization and Bottleneck Hunting
 
@@ -484,23 +598,531 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 A rigorous performance survey distinguishes deliberate safety/determinism or vendor-library ceilings from active optimization gaps currently being worked on (**WIP**):
 
 - **Are We Fast Yet (11 kernels, 8 runtimes, [`bench/awfy/results.json`](../bench/awfy/results.json), 9 rotated CPU-44 rounds on `136f3d5da`, `dirty: false`; schema stores medians only):**
-  - **Overall geomean (#1 across all 8 runtimes):** **1.46x** (`1.459x`) C11 (`clang 23.1.3 -O3`, **11/11 sweep**), **1.53x** (`1.527x`) C++ (`clang++ 23.1.3 -O3`, **11/11 sweep**), **1.86x** (`1.862x`) Rust (`rustc 1.100.1 -O`, **11/11 sweep**), **2.21x** (`2.210x`) Go (**11/11**), **2.54x** (`2.542x`) OCaml (`ocamlopt 5.5.2 +flambda -O3`, **11/11 sweep**, every kernel `>= 1.71x`), **3.11x** (`3.113x`) Node V8 (**11/11**), and **3.39x** (`3.387x`) Bun JSC (**11/11**); see [`bench/awfy/README.md`](../bench/awfy/README.md) for `-march=native` and `gcc -O3` disclosures.
-  - **11 of 11 (77/77 = 100%) outright `#1` clean sweep across all 8 runtimes:** `Storage` (`36.05 ms`, **2.90x** C11 / **5.39x** C++ / **4.73x** OCaml), `Mandelbrot` (`14.04 ms`, **3.33x** C11 / **3.32x** OCaml), `NBody` (`11.92 ms`, **1.64x** C11 / **1.71x** OCaml), `Sieve` (`17.91 ms`, **1.80x** C11 / **3.12x** OCaml), `Permute` (`12.85 ms`, **1.28x** C11 / **2.08x** OCaml), `Towers` (`10.45 ms`, **1.19x** C11 / **2.75x** OCaml), `List` (`18.66 ms`, **1.13x** C11 / **1.87x** OCaml), `Bounce` (`12.28 ms`, **1.12x** C11 / **1.88x** OCaml), `Queens` (`6.08 ms`, **1.09x** C11 / **1.37x** Rust / **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x** OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
+  - **Overall geomean (#1 across all 8 runtimes):** **1.46x** (`1.459x`) C11 (`clang 23.1.3 -O3`, **11/11
+    sweep**), **1.53x** (`1.527x`) C++ (`clang++ 23.1.3 -O3`, **11/11 sweep**), **1.86x** (`1.862x`) Rust
+    (`rustc 1.100.1 -O`, **11/11 sweep**), **2.21x** (`2.210x`) Go (**11/11**), **2.54x** (`2.542x`) OCaml
+    (`ocamlopt 5.5.2 +flambda -O3`, **11/11 sweep**, every kernel `>= 1.71x`), **3.11x** (`3.113x`) Node V8
+    (**11/11**), and **3.39x** (`3.387x`) Bun JSC (**11/11**); see
+    [`bench/awfy/README.md`](../bench/awfy/README.md) for `-march=native` and `gcc -O3` disclosures.
+  - **11 of 11 (77/77 = 100%) outright `#1` clean sweep across all 8 runtimes:** `Storage` (`36.05 ms`,
+    **2.90x** C11 / **5.39x** C++ / **4.73x** OCaml), `Mandelbrot` (`14.04 ms`, **3.33x** C11 / **3.32x**
+    OCaml), `NBody` (`11.92 ms`, **1.64x** C11 / **1.71x** OCaml), `Sieve` (`17.91 ms`, **1.80x** C11 /
+    **3.12x** OCaml), `Permute` (`12.85 ms`, **1.28x** C11 / **2.08x** OCaml), `Towers` (`10.45 ms`,
+    **1.19x** C11 / **2.75x** OCaml), `List` (`18.66 ms`, **1.13x** C11 / **1.87x** OCaml), `Bounce`
+    (`12.28 ms`, **1.12x** C11 / **1.88x** OCaml), `Queens` (`6.08 ms`, **1.09x** C11 / **1.37x** Rust /
+    **2.57x** OCaml), `DeltaBlue` (`6.12 ms`, **1.04x** C11 / **1.22x** C++ / **1.64x** Rust / **3.18x**
+    OCaml), and `Richards` (`3.58 ms`, **1.02x** C11 / **1.04x** C++ / **2.09x** OCaml).
 - **Irregular pointer-chasing and data-dependent indirect indices:**
-  - **Core & Unicode codecs ([`bench/xlang`](../bench/xlang/README.md), 11 interleaved pinned reps, system `cc` GCC 11.5.0):** **14/14 (100%) #1 clean sweep** across all 8 core codecs (`json` **95.68 ms** = **1.96x** vs Node / **2.12x** vs C, `regex` **3.16 ms** = **3.11x** vs Go, `sha256` **3.79 ms** = **1.31x** vs Go, `hmac` **3.79 ms** = **1.24x** vs Go, `base64` **4.75 ms** = **1.41x** vs C, `deflate` **34.48 ms** = **2.43x** vs Go, `csv` **3.06 ms** = **1.04x** vs C, `url` **6.95 ms** = **1.49x** vs C) and **6/6 (100%) #1** across Unicode vs C `libicu` (`nfc` **1.93x**, `nfc-from-nfd` **1.68x**, `nfd` **1.50x**, `casefold` **1.46x**, `upper` **1.75x**, `graphemes` **6.81x**).
-  - **Certified CDCL SAT ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) & [`bench/u64`](../bench/u64/README.md):** Identical-search 41-instance CDCL SAT (GCC 15.2.1 refresh on `3b0b050b48`, pinned CPU 59, 9 interleaved rounds) sweeps **41/41 (100%) #1** across all 6 languages at **93.47 ms** (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** faster than Rust `-O3` `113.64 ms`, **1.48x** faster than Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`), and on AMD EPYC Genoa [`bench/u64`](../bench/u64) (GCC 15.2.1 / Clang 23.1.3 `-O3 -march=x86-64-v3`, 11 unimodal interleaved trials) Alien sweeps **6/6 #1** over both GCC 15.2.1 and Clang 23.1.3: `xxh64` **4.62 ms** (**1.28x** GCC `5.92` / **1.28x** Clang `5.91` via EVEX `vpmullq`/`vprolq`), `sm64` **51.10** vs `65.83` / `57.86 ms`, `twang` **483.70** vs `587.41` / `552.64 ms`, `mul128` **69.10** vs `82.24` / `71.46 ms`, `pair` **2.22** vs `3.40` / `2.42 ms`, and `murmur` **11.717** vs `11.723` GCC / `11.724 ms` Clang.
+  - **Core & Unicode codecs ([`bench/xlang`](../bench/xlang/README.md), 11 interleaved pinned reps, system
+    `cc` GCC 11.5.0):** **14/14 (100%) #1 clean sweep** across all 8 core codecs (`json` **95.68 ms** =
+    **1.96x** vs Node / **2.12x** vs C, `regex` **3.16 ms** = **3.11x** vs Go, `sha256` **3.79 ms** =
+    **1.31x** vs Go, `hmac` **3.79 ms** = **1.24x** vs Go, `base64` **4.75 ms** = **1.41x** vs C, `deflate`
+    **34.48 ms** = **2.43x** vs Go, `csv` **3.06 ms** = **1.04x** vs C, `url` **6.95 ms** = **1.49x** vs C)
+    and **6/6 (100%) #1** across Unicode vs C `libicu` (`nfc` **1.93x**, `nfc-from-nfd` **1.68x**, `nfd`
+    **1.50x**, `casefold` **1.46x**, `upper` **1.75x**, `graphemes` **6.81x**).
+  - **Certified CDCL SAT
+    ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) &
+    [`bench/u64`](../bench/u64/README.md):** Identical-search 41-instance CDCL SAT (GCC 15.2.1 refresh on
+    `3b0b050b48`, pinned CPU 59, 9 interleaved rounds) sweeps **41/41 (100%) #1** across all 6 languages at
+    **93.47 ms** (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** faster than Rust `-O3` `113.64 ms`,
+    **1.48x** faster than Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`),
+    and on AMD EPYC Genoa [`bench/u64`](../bench/u64) (GCC 15.2.1 / Clang 23.1.3 `-O3 -march=x86-64-v3`, 11
+    unimodal interleaved trials) Alien sweeps **6/6 #1** over both GCC 15.2.1 and Clang 23.1.3: `xxh64`
+    **4.62 ms** (**1.28x** GCC `5.92` / **1.28x** Clang `5.91` via EVEX `vpmullq`/`vprolq`), `sm64`
+    **51.10** vs `65.83` / `57.86 ms`, `twang` **483.70** vs `587.41` / `552.64 ms`, `mul128` **69.10** vs
+    `82.24` / `71.46 ms`, `pair` **2.22** vs `3.40` / `2.42 ms`, and `murmur` **11.717** vs `11.723` GCC /
+    `11.724 ms` Clang.
   - **Core stdlib & SciComp domain suites (`bench/*/results.json`, 44 checked-in non-pillar core suites; 112 scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci); *Active WIP*):**
-    - **Aggregated core coverage ([`bench/stdlib_summary.json`](../bench/stdlib_summary.json), generated by [`bench/gen_stdlib_summary.aln`](../bench/gen_stdlib_summary.aln)):** Across the **38** core suites included in the language-baseline aggregate (out of 44 non-pillar suites, including `zstd`, `scicomp`, `linalg_fft`, and `tsdb`; `34` with native C/Rust/Go baselines), Alien leads **34 of 34** (`100%`) suites by equal-suite geomean (**2.01x** vs `min(C, Rust, Go)`, **2.05x** C [`34/34`], **2.14x** Rust [`20/20`, `87/87` workloads], **3.82x** Go [`32/32`], **11.09x** Node V8 [`30/30`], **19.95x** Python [`34/35`]) and **155 of 161** individual workloads; tracked `> 3%` trailing suites are listed under Active WIP below.
-    - **Verified GCC 15.2 + C ASan/UBSan/LSan sweeps (core + [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`, CPUs `48` / `48,56,88,116,126,26,2,4`, 9r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS [`c_sanitizers: pass`], `2.88x` [`2.877x`] suite geomean, Alien `max/med <= 1.056`, non-Alien 8c spread up to `1.473` [C 8c `1.473`, Node 8c `1.153`] disclosed: `encode_1c` `70.88` vs C `20.93 MB/s` [`3.39x`], `encode_8c` `510.79` vs C `110.58 MB/s` [`4.62x`], `decode_1c` `720.10` vs C `472.82 MB/s` [`1.52x`], native `train` `14.67 MB/s`), `nfilt` (`3/3 #1`, CPU 100, 7 rounds, GCC 15.2.1 + Clang 23.1.3 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.043`, Alien max `1.020`, `1.33x` [`1.334x`] suite geomean vs best native / C: `pf` `76.51` [`1.95x` C `149.27` / `2.00x` Rust `153.15`], `ukf` `7.42` [`1.20x` C `8.93` / `1.65x` Rust `12.24`], `imm` flipped `#1` `1.83 ms` [`1.01x` C `1.86` / `2.15x` Rust `3.95`]), `autodiff` (`3/3 #1` across all 5 checked-in matched rival baselines, CPU 116, 5 rounds, Clang 23.1.3 C ASan+UBSan+LSan PASS, compiled & NumPy `med/min <= 1.060`, max Alien `1.043`, `1.27x` suite geomean vs best native: `gradient` `6.17` [`1.14x` Go `7.04` / `1.16x` Rust `7.18` / `1.33x` C `8.20`], `hessian` `0.79` [`1.34x` checked-in GCC 15.2 `-O3` C `1.06` / `1.74x` Rust `1.38` / `1.77x` Go `1.41`], `fit` `5.37 ms` [`1.35x` Rust `7.25` / `1.49x` C `8.01`]), `slam` (`3/3 #1`, CPU 140, 9 rounds, `1.22x` [`1.218x`] suite geomean vs best native, compiled & NumPy `med/min <= 1.128`, Node `pf` `1.151` disclosed: `ukf` flipped `#1` `5.64` [`1.04x` C `5.89` / `1.06x` Rust `5.95`], `pf` `20.19` [`1.06x` Rust `21.43` / `1.07x` C `21.62`], `graph` `29.40 ms` [`1.63x` C `47.93` / `1.70x` Rust `50.07`]), `wire` (`4/4 #1`, CPU 140, 11 reps, `1.33x` [`1.327x`] suite geomean vs best native, all 24 arms `med/min <= 1.136`, max Alien `1.077`, `baseline.c` Clang 21.1.0 ASan+UBSan+LSan PASS on all 4 workloads: `protobuf` `4.12` [`1.33x` Rust `5.49` / `1.49x` C `6.13`], `msgpack` `4.37` [`1.33x` C `5.82` / `1.40x` Rust `6.13`], `cbor` `4.31` [`1.35x` Rust `5.81` / `1.38x` C `5.94`], `cbor-det` `4.48 ms` [`1.29x` Rust `5.79` / `1.35x` C `6.06`]), `cas` (`4/4 #1`, CPU 140, 7r x 3, `2.40x` [`2.404x`] native geomean on `w1`/`w3`, all 13 arms `med/min <= 1.026`, `baseline.c` Clang 21.1.0 ASan+UBSan+LSan PASS: `w1` `17.52` [`1.28x` C `__int128` `22.39` / `6.72x` Python `117.73`], `w2` `34.28` [`7.06x` Python `241.96`], `w3` `16.21` [`4.52x` Go `73.34` / `4.72x` Node `76.48`], `w4` `2.50 ms` [`471.29x` Python SymPy `1,180.57`]), `search` (`4/4 #1`, CPU `140 / 140-147`, 7 rounds, Clang 21.1.0 C ASan+UBSan+LSan `CLEAN (hnsw_c, exit 0)`, Alien/C/Rust/Python/NumPy `med/min <= 1.078`, Go HNSW query `1.183` disclosed: `bm25` query `29.74 ms` [`33,622.0 QPS`, `2.18x` Rust `64.82` / `3.03x` Go `90.06` / `154.97x` C SQLite3 FTS5] & build `84.58 ms` [`1.42x` Go / `1.62x` Rust], `hnsw` 1c query `90.63 ms` [`1.36x` Rust `123.21` / `1.78x` C `161.46`] & 8c query `15.95 ms` [`62,714.6 QPS`, `5.68x` over 1c] & build `2,093.36 ms` [`2.40x` Rust / `3.43x` C]), `chem_kinetics` (`3/3 #1`, CPU 140, 9 rounds, `3.23x` [`3.225x`] suite geomean vs best native, all 18 arms `med/min <= 1.061`: `equilibrium` flipped `#1` `2.349` [`1.10x` C `2.576` / `1.99x` Rust `4.669`], `rates_jacobian` `3.744` [`7.56x` C `28.304` / `10.32x` Rust `38.649`], `reactor` `0.086 ms` [`4.04x` C `0.348` / `6.49x` Rust `0.559`]), `jsonschema` (`3/3 #1`, CPU 140, 7 rounds, `1.28x` [`1.280x`] suite geomean vs best native, all compiled & Python arms `med/min <= 1.122`, Node `query` `1.267` disclosed: `validate` `39.03` [`1.47x` C `57.29`], `patch` flipped `#1` `52.01` [`1.35x` C `70.14`], `query` flipped `#1` `3.65 ms` [`1.06x` C `3.86`]), `html5` (`3/3 #1`, CPU 162, 9 rounds, `1.81x` [`1.805x`] suite geomean vs best native, all 15 arms `med/min <= 1.126`: `parse` flipped `#1` `6.044` [min `5.798`] vs C `6.294 ms` [min `6.123`, `1.04x`], `query` `41.316` [`2.26x` C `93.468`], `sanitize` `5.711 ms` [`2.50x` C `14.252`]), `control` (`3/3 #1`, CPU 148, 9 rounds, `1.04x` suite geomean vs best native / `1.26x` Rust / `1.47x` Go, Alien/C/Go/Python `med/min <= 1.072`, max Alien `1.059`, Rust `bode` `1.158` & Node `bode`/`mpc` `1.246`/`1.457` disclosed: `dare` `5.75` [`1.03x` C `5.91` / `1.52x` Rust `8.75`], `mpc` `6.88` [`1.04x` C `7.18` / `1.23x` Rust `8.43`], `bode` `5.55 ms` [`1.05x` C `5.81` / `1.08x` Rust `6.00`]), `ecc` (`3/3 #1`, CPU 134, 7 repeats, `1.50x` suite geomean vs best native, all 18 arms `med/min <= 1.062`: `rs` `36.202` [`2.42x` Go / `2.46x` Rust / `2.65x` C], `ldpc` `5.919` [`1.16x` Rust `6.840` / `2.84x` C `16.803`], `viterbi` `16.039 ms` [`1.20x` Rust / `1.26x` C]), `graphnet` (`10/10 #1`, CPU 134, 9 rounds, `1.39x` suite geomean vs best native, all compiled & Python arms `med/min <= 1.081`, Node `cron` `1.359` disclosed: `dijkstra` `12.11` [`1.37x` C], `bfs` `6.81` [`1.72x` C], `scc` `6.58` [`1.65x` C], `topo` `7.26` [`1.22x` C], `mst` `15.67` [`1.07x` Rust / `4.61x` C], `flow` `40.95` [`2.15x` C], `uri` `66.95` [`1.10x` C], `cidr` `26.24` [`1.03x` C `26.95`], `mime` `70.83` [`1.90x` Go], `cron` `3.58 ms` [`1.14x` Go]), `physics3d` (`3/3 #1`, CPU 134, 7 rounds, `1.37x` suite geomean vs best native / `3.77x` vs C, all compiled & NumPy `med/min <= 1.100`, max Alien `1.070`, Node `grains` `1.156` disclosed: `pyramid` `31.19` [`1.01x` Rust `31.64` / `3.49x` C `108.70`], `grains` `29.21` [`2.10x` Rust `61.29` / `4.72x` C `137.85`], `chain` `10.12 ms` [`1.20x` Rust `12.12` / `3.25x` C `32.93`]), `bem_hmatrix` (`3/3 #1`, CPU 68, 7r, `1.62x` suite geomean vs best native, all 18 arms `med/min <= 1.057`: `build` `3.025` [`1.85x` C `5.598` / `2.37x` Rust `7.184`], `matvec` `3.502` [`1.16x` C `4.070` / `1.23x` Rust `4.320`], `solve` `2.797 ms` [`1.97x` C `5.520` / `2.10x` Rust `5.880`]), `pgm` (`3/3 #1`, CPU 84, 7r, `6.06x` suite geomean, all 18 arms `med/min <= 1.062`: `hmm` `38.76` [`18.87x` C / `20.84x` Rust], `crf` `11.06` [`4.17x` C / `4.79x` Rust], `ising` `1.96 ms` [`2.83x` Rust / `3.31x` C]), `datalog` (`3/3 #1`, CPU 84, 7r x 3 reps, `4.06x` suite geomean: `tc` `5.12` [`2.93x` Rust / `3.06x` C], `andersen` `10.91` [`9.15x` C / `9.72x` Rust], `sg` `4.23 ms` [`2.49x` C / `2.53x` Rust]), `linalg_fft` (`11/11 #1` over GCC 15.2.1 AVX2, Rust AVX2, Go & Node, CPU 88 / 88-95, 7r, `2.41x` best native [`3.21x` Rust], beating NumPy/OpenBLAS/PocketFFT on `fft_64k` `1.21` vs `1.57 ms` [`1.30x`], `fft_1m` `25.81` vs `39.53 ms` [`1.53x`], `fft2_512` `4.51` vs `4.76 ms` [`1.06x`], `chol_256` `0.60` vs `0.81 ms` [`1.34x`], and `qr_256` `3.92` vs `4.44 ms` [`1.13x`]; trailing NumPy on `lu_solve_256` `0.83` vs `0.78 ms`, `rfft_1m` `26.55` vs `19.83 ms`, and `gemm_*`, **WIP (optimization in progress)**), `rope_crdt` (`2/2 #1`, CPU 60, 7 reps, all 10 arms `med/min <= 1.028`, `1.29x` suite geomean: `rope` `89.07` [`1.63x` C `145.24` / `2.51x` Go `223.76`], `rga` `68.86 ms` kernel [`1.02x` C `70.11` / `5.45x` Go `375.33`]), `multigrid` (`3/3 #1`, CPU 24, 7r, `5.22x` suite geomean: `gmg2` `5.15` [`12.34x` C / `14.47x` Rust], `amg2` `23.63` [`1.01x` C / `1.18x` Rust], `gmg3` `3.09 ms` [`11.42x` C / `12.89x` Rust]), `dsp` (`5/5 #1` over C, Rust, Go, Node & NumPy/SciPy, CPU 24 / 32-39, 7r x 3 reps, `3.05x` suite geomean vs best native: `iir` `7.97` [`1.41x` SciPy / `2.27x` C], `fir` `13.35` [`1.89x` SciPy / `5.50x` Rust / `5.80x` C], `fftconv` `17.52` [`1.72x` SciPy / `3.23x` C], `resmel` `26.83` [`3.22x` Rust / `3.70x` C], `resmel8` `9.95 ms` [`2.01x` C / `2.14x` Rust]), `json_web` (`9/9 #1`, CPU 24, 9 reps, all 41 arms `med/min <= 1.151`, max Alien `1.071`, `2.86x` suite geomean: `json` `18.31` [`1.34x` Rust / `2.09x` C], `sjson` `18.71` [`1.27x` Rust / `2.07x` C], `jsonl` `42.42` [`1.05x` C / `1.51x` Rust], `jsonrpc` `31.11`, `sse` `10.90`, `jwt-hs256` `61.76`, `jwt-eddsa` `97.31`, `semver` `43.27`, `glob` `10.98 ms`), `queue_rely` (`3/3 #1`, CPU 52, 7r, `5.72x` suite geomean, all 18 arms `med/min <= 1.037`: `markov` `5.482` [`5.56x` Rust / `5.91x` C], `network` `0.600` [`5.06x` C / `5.51x` Rust], `design` `6.642 ms` [`6.06x` NumPy / `6.66x` C / `7.83x` Rust]), `fmm_levelset` (`3/3 #1`, CPU 52, 3r, `2.05x` suite geomean, all 18 arms `med/min <= 1.024`: `fmm` `7.342` [`1.31x` C / `1.44x` Rust], `fsm` `5.116` [`1.76x` Rust / `1.90x` C], `weno` `18.12 ms` [`3.73x` C / `5.30x` Rust]), `optics_ray` (`3/3 #1`, CPU 60, 7r, `3.91x` suite geomean, all 18 arms `med/min <= 1.050`: `rays` `18.95` [`1.68x` C / `1.68x` Rust], `synth` `0.381` [`19.00x` C / `20.59x` Rust], `diffract` `23.85 ms` [`1.88x` C / `2.27x` Rust]), `ecc_qr` (`4/4 #1`, CPU 60, 3r, `3.66x` suite geomean, all 20 arms `med/min <= 1.085`: `rs_encode` `73.48` [`8.37x` C], `rs_decode` `360.32` [`4.00x` C], `qr_encode` `20.31` [`2.01x` C], `qr_decode` `23.12 ms` [`2.66x` C]), `gp_bo` (`3/3 #1`, CPU 60, 7r, `2.95x` suite geomean, all 18 arms `med/min <= 1.131`: `exact` `74.38` [`8.25x` C / `8.65x` Rust], `sparse` `7.53` [`2.65x` C / `3.11x` Rust], `branin` `4.82 ms` [`1.18x` C / `1.24x` Rust]), `hull3d` (`3/3 #1`, CPU 60, 7r, `2.94x` suite geomean, compiled & NumPy `med/min <= 1.045`, Node `walk` `1.173` disclosed: `hull` `5.61` [`2.00x` Rust / `2.16x` C], `tet` `18.70` [`8.69x` Rust / `9.37x` C], `walk` `9.18 ms` [`1.46x` Rust / `1.49x` C]), `tsa` (`3/3 #1`, CPU 96, 7r, `3.70x` suite geomean, compiled & Python/NumPy `med/min <= 1.027`, Node `var` `1.476` disclosed: `arma` `1.595` [`6.89x` C / `7.03x` Rust], `gjr` `23.99` [`2.28x` C / `2.32x` Rust], `var` `0.827 ms` [`3.22x` C / `3.25x` Rust]), `acoust_room` (`3/3 #1`, CPU 96, 7r, `1.91x` suite geomean, all 18 arms `med/min <= 1.038`: `rir` `0.223` [`2.94x` Rust / `3.10x` C], `duct` `0.734` [`1.10x` Rust / `1.37x` C], `array` `19.24 ms` [`2.12x` NumPy / `2.14x` C / `2.34x` Rust]), `astro_ephem` (`3/3 #1`, CPU 74, 7r, `6.30x` suite geomean, all 18 arms `med/min <= 1.030`: `orientation` `32.28` [`7.21x` Rust / `7.81x` C], `ephemeris` `58.48` [`5.70x` NumPy / `7.47x` Rust / `7.70x` C], `horizon` `2.236 ms` [`4.64x` C / `4.75x` Rust]), `tensor_decomp` (`3/3 #1`, CPU 74, 7r, `2.84x` suite geomean, compiled & NumPy `med/min <= 1.026`, Node `tt` `1.406` disclosed: `tucker` `22.57` [`4.22x` Rust / `6.37x` C], `cp` `9.95` [`2.36x` NumPy / `3.48x` Rust / `6.23x` C], `tt` `1.679 ms` [`1.55x` Rust / `1.97x` C]), `ntheory` (`3/3 #1`, CPU 74, 7r, `1.84x` suite geomean, all 18 arms `med/min <= 1.125`: `wheel(10M)` `7.008` [`1.86x` C / `1.95x` Rust], `pi(1B)` `1.470` [`2.54x` C / `2.71x` Go / `2.85x` Rust], `Brent(200)` `3.567 ms` [`1.31x` Go / `1.33x` Rust / `1.34x` C]), `timeseries` (`4/4 #1`, CPU 50, 7r, `4.10x` suite geomean, compiled & Python `med/min <= 1.081`, Node `rolling` `1.157` disclosed: `kalman` `10.22` [`3.29x` C], `pelt` `17.51` [`5.11x` C], `seasonal` `0.791` [`3.92x` C], `rolling` `2.196 ms` [`4.29x` C]), `aero_vlm` (`3/3 #1`, CPU 50, 7r, `2.40x` suite geomean, all 18 arms `med/min <= 1.052`: `vlm` `1.509` [`1.32x` Rust / `1.44x` C], `panel` `21.91` [`2.42x` C / `2.52x` Rust], `gas` `25.32 ms` [`4.30x` C / `4.77x` Rust]), `fvm_euler` (`3/3 #1`, CPU 50 / 8-core `26,34,36,50,52,64,66,116`, 7r, `2.05x` suite geomean, all 19 arms `med/min <= 1.123`: `sod` `80.28` [`2.93x` Rust / `4.25x` C], `vortex` `199.23` 1c [`2.79x` Rust / `3.24x` C; 8c `77.37 ms`, `2.57x`], `exact` `19.00 ms` [`1.05x` Rust / `1.06x` C]), `econ` (`3/3 #1`, CPU 50, 7r, `1.88x` suite geomean, all 18 arms `med/min <= 1.093`: `panel` `28.33` [`1.99x` Rust / `2.30x` C], `iv` `51.08` [`1.56x` NumPy / `1.99x` C / `2.20x` Rust], `aipw` `24.09 ms` [`1.21x` NumPy / `1.67x` C / `1.98x` Rust]), `physio_pk` (`3/3 #1`, CPU 74, 7r, `2.61x` suite geomean: `pk` `0.881` [`5.30x` C / `5.33x` Rust], `wind` `1.161` [`1.46x` Go / `1.56x` C / `1.62x` Rust], `hh` `12.70 ms` [`2.30x` Rust / `3.29x` C], compiled & NumPy `med/min <= 1.030`, Node `wind` `1.309` disclosed), `geom3d` (`3/3 #1`, CPU 154, 7r, `2.22x` suite geomean: `hull` `5.74` [`3.67x` C / `4.54x` Rust], `marching_cubes` `3.43` [`1.97x` Rust / `3.02x` C], `qem` `8.57 ms` [`1.50x` Rust / `1.91x` C], all 18 arms `med/min <= 1.118`), `manifold` (`3/3 #1`, CPU 154, 7r, `2.04x` suite geomean: `exact` `130.75` [`2.07x` C / `2.26x` Rust], `bh` `1,096.09` [`2.16x` C / `2.33x` Rust], `metric` `19.93 ms` [`1.89x` C / `3.70x` Go / `4.14x` Rust], all 18 arms `med/min <= 1.038`), `spectral_pde` (`3/3 #1`, CPU 154, 7r, `1.77x` suite geomean: `ns` `186.43` [`2.16x` NumPy / `2.17x` Rust / `2.62x` C], `ks` `15.97` [`1.79x` Rust / `1.87x` C], `nls` `41.63 ms` [`1.43x` Rust / `1.88x` C], all 18 arms `med/min <= 1.061`), `gnss_nav` (`3/3 #1`, CPU 54, 7r, `3.86x` suite geomean: `ephemeris` `4.43` [`1.43x` C / `1.64x` Rust], `spp_raim` `5.30` [`10.23x` Go / `10.40x` Rust / `11.93x` C], `eskf` `2.86 ms` [`3.95x` Rust / `4.02x` C], all 18 arms `med/min <= 1.018`), `geo` (`5/5 #1`, CPU 54, 7r, `2.15x` suite geomean: `hull` `2.63` [`8.16x` C / `9.18x` Rust], `pip` `52.25` [`2.73x` C / `3.12x` Rust], `wkb` `6.92` [`1.56x` C / `1.93x` Rust], `delaunay` `18.88` [`1.16x` Rust / `1.22x` C], `rtree` `27.17 ms` [`1.14x` C / `1.47x` Rust], all 29 arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 54, 7r, `1.62x` suite geomean vs system CLIs: `bzip2_enc` `103.59` [`1.88x` CLI `195.19`], `bzip2_dec` `31.25` [`1.61x` CLI `50.42` / `1.92x` Go `60.07`], `xz_enc` `13.50` [`2.00x` CLI `26.97`, smaller `28,516` vs `28,908 B`], `xz_dec` `14.19 ms` [`1.14x` CLI `16.18`], all 13 arms `med/min <= 1.126`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x` suite geomean: `spline` `2.12` [`1.06x` C / `1.14x` Rust], `bicubic` `7.03` [`2.04x` C / `2.21x` Rust], `rbf` `49.75 ms` [`1.65x` C / `1.93x` Rust], all 18 arms `med/min <= 1.092`), `combust_cea` (`2/2 #1`, CPU 38, 7r, `6.03x` suite geomean: `w0` `6.07` [`1.32x` Rust / `1.91x` C], `w1` `3.06 ms` [`27.45x` C / `27.56x` Rust], all 12 arms `med/min <= 1.031`), `ocean_wave` (`3/3 #1`, CPU 38, 7r, `5.26x` suite geomean: `rays` `7.63` [`1.50x` C / `1.67x` Rust], `seas` `6.80` [`21.14x` Rust / `22.36x` C], `pile` `0.463 ms` [`4.58x` Rust / `4.82x` C], all 18 arms `med/min <= 1.041`), `rf_network` (`3/3 #1`, CPU 38, 7r, `2.47x` suite geomean: `w0` `0.825` [`2.02x` Rust / `2.09x` C], `w1` `2.03` [`1.32x` Rust / `1.49x` C], `w2` `0.708 ms` [`5.67x` C / `5.84x` Rust], all 18 arms `med/min <= 1.052`), `flight_dyn` (`1/1 #1`, CPU 38, 7r, `2.18x` suite geomean: ISA + Rayleigh-Pitot `6.65 ms` [`2.18x` C / `2.72x` Rust], all 6 arms `med/min <= 1.021`), `tomo_radon` (`3/3 #1`, CPU 38, 7r, `1.61x` suite geomean: `forward` `3.72` [`1.19x` C / `2.02x` Rust], `fbp` `4.63` [`2.49x` C / `3.17x` Rust], `mlem` `14.13 ms` [`1.42x` C / `2.60x` Rust], all 18 arms `med/min <= 1.026`), `sharm_optics` (`3/3 #1`, CPU 16, 7r, `3.31x` suite geomean: SHT `26.90` [`4.01x` Rust / `4.24x` C], rotation `2.23` [`2.56x` C / `3.59x` Rust], optics `1.05 ms` [`3.53x` C / `4.43x` Rust], compiled & Python `med/min <= 1.033`, Node jitter disclosed), `color_cie` (`3/3 #1`, CPU 16, 7r, `2.31x` suite geomean: CIEDE2000 `137.90` [`1.80x` C / `1.88x` Rust], CAM16-UCS `40.74` [`2.31x` Rust / `2.33x` C], CCT/Duv `67.55 ms` [`2.94x` Rust / `2.97x` C], all 18 arms `med/min <= 1.017`), `epi_pop` (`3/3 #1`, CPU 16, 7r, `2.30x` suite geomean: `compartment` `59.06` [`1.29x` Rust / `1.29x` C], `leslie` `70.23` [`2.60x` Rust / `2.67x` C], `renewal` `219.64 ms` [`3.62x` C / `3.77x` Rust], all 18 arms `med/min <= 1.011`), `heat_transfer` (`3/3 #1`, CPU 16, 7r, `1.95x` suite geomean: `adi` `3.23` [`1.79x` C], `radiosity` `0.324` [`1.61x` C], `rating` `7.72 ms` [`2.57x` Rust / `2.71x` C], all 18 arms `med/min <= 1.069`), `robo` (`3/3 #1`, CPU 40, 5r, `1.61x` suite geomean: RNEA+CRBA `33.36` [`1.81x` C / `2.27x` Rust], ABA+RK4 `50.47` [`1.83x` C / `2.73x` Rust], 7-DOF IK `0.504 ms` [`1.26x` Rust / `1.53x` C], all 18 arms `med/min <= 1.102`), `graph_analytics` (`4/4 #1`, CPU 40 / 8 distinct cores, `1.49x` suite geomean: `PageRank` `36.33` [`2.03x` C / `2.25x` Rust], `Brandes 1c` `75.05` [`1.33x` C], `Brandes 8c` `20.97` [`1.62x` C], `Triangles + k-core + Louvain` `28.06 ms` [`1.12x` C]), `sdp` (`3/3 #1`, CPU 40, 7r x 3, `1.46x` suite geomean: `admm_maxcut48` `11.22` [`1.69x` C / `1.98x` Rust], `ipm_dense20` `4.68` [`1.49x` C / `1.64x` Rust], `psd_proj32` `9.96 ms` [`1.24x` C / `1.32x` Rust], all compiled & Python `med/min <= 1.012`, Node `ipm_dense20` `1.533` disclosed), `spatial` (`3/3 #1`, CPU 12, 7r, `2.11x` suite geomean: `str_50k_box_2k` `5.03` [`2.35x` Rust / `2.36x` C], `str_knn10_2k` `4.03` [`2.20x` Go / `2.31x` C], `bool_64v_200x` `39.66 ms` [`1.83x` Rust / `2.33x` C], all compiled & Python `med/min <= 1.021`, Node jitter disclosed), `stiff_ode` (`4/4 #1`, CPU 50, 7r, `1.82x` suite geomean: `vdp` `2.20` [`1.91x` C], `robertson` `0.64` [`1.50x` C], `brusselator` `8.30` [`2.67x` C / `4.12x` Rust], `akzo50` `29.98 ms` [`1.43x` C], all compiled & Python `med/min <= 1.053`, Node `robertson` `4.286` disclosed), `quantum` (`4/4 #1`, CPU1 12 / CPU8 8-15, 7r x 3, `1.64x` suite geomean: `sv_qft18` `11.90` [`1.80x` C], `sv_qft18_8c` `8.76` [`1.46x` Go / `1.65x` C], `stab_512` `3.73` [`1.01x` C], `dm_noisy6` `1.38 ms` [`2.69x` C]), `spice` (`3/3 #1`, CPU 50, 7r, `1.42x` suite geomean: `mesh` `6.65` [`1.50x` C], `bridge` `5.53` [`1.01x` C / `1.12x` Rust], `ladder` `5.52 ms` [`1.88x` C], all 18 arms `med/min <= 1.149`), `semi_tcad` (`3/3 #1`, CPU 66, 7r, `6.53x` suite geomean: `diode` `1.46` [`3.40x` Rust / `3.69x` C], `mos_grid` `31.97` [`5.26x` C / `5.49x` Rust], `band_grid` `11.54 ms` [`15.61x` C / `18.69x` Rust], all 18 arms `med/min <= 1.025`), `pathfind` (`4/4 #1`, CPU 66, 7r, `3.66x` suite geomean: `grid_astar` `23.55` [`4.55x` C], `grid_jps` `5.09` [`3.11x` C], `road_bidir` `59.13` [`3.54x` C], `road_ch` `40.94 ms` [`3.57x` C], all 20 arms `med/min <= 1.135`), `vision` (`4/4 #1` across 1c & 8c, CPU1 66 / 8 distinct cores, 7r, `3.53x` 1c suite geomean: `gauss` `28.43`/`7.45` [`3.54x` C], `canny` `25.73`/`12.53` [`3.35x` C], `lanczos` `8.47`/`1.80` [`3.08x` C], `cc_harris` `53.78`/`20.73 ms` [`4.23x` C], all 20 1c arms `med/min <= 1.099`, 8c `gauss`/`lanczos` variance disclosed), `cheb` (`3/3 #1`, CPU 66, 7r, `1.40x` suite geomean: `real` `5.97` [`1.03x` C / `1.09x` Rust], `complex` `6.19` [`1.53x` Rust / `2.05x` C], `bvp` `6.66 ms` [`1.73x` C / `1.74x` Rust], all compiled & Python `med/min <= 1.135`, Node `complex` `1.159` disclosed), `struct_frame` (`3/3 #1`, CPU 97, 7r, `3.58x` suite geomean: `static` `0.51` [`4.26x` Rust / `6.49x` C], `modal` `1.82` [`2.23x` Rust / `2.57x` C], `dynamic` `1.67 ms` [`4.84x` Rust / `7.06x` C], all compiled & Python `med/min <= 1.082`, Node `static` `1.284` disclosed), `pv_solar` (`3/3 #1`, CPU 97, 7r, `3.32x` suite geomean: `solar` `6.00` [`1.58x` Rust / `1.64x` C], `diode` `17.24` [`3.74x` Rust / `4.08x` C], `shade-sq` `2.99 ms` [`6.21x` Rust / `6.81x` C], all 18 arms `med/min <= 1.018`), `seis_ray` (`3/3 #1`, CPU 97, 7r, `1.81x` suite geomean: `rayleigh` `2.30` [`3.31x` Rust / `4.30x` C], `zoeppritz` `1.61` [`1.04x` C / `1.24x` Rust], `location` `1.25 ms` [`1.73x` Rust / `1.87x` C], all 18 arms `med/min <= 1.034`), `stats_ml` (`6/6 #1` across every phase, CPU 97, 7r, `1.78x` suite geomean: `kmeans` `39.22` [`1.36x` C / `1.64x` Rust], `kd` build `13.52` [`1.01x` Go / `1.08x` C] & query `31.49` [`5.93x` Rust / `5.98x` C], `gbdt` fit `151.67` [`1.24x` Rust / `1.65x` C] & infer `13.79` [`1.39x` Rust / `1.90x` C], `lbfgs` `38.59 ms` [`1.31x` Rust / `1.61x` C], all 25 arms `med/min <= 1.030`), `orbital` (`4/4 #1`, CPU 13, 7r, `1.93x` suite geomean: `kepler` `21.19` [`2.21x` Rust / `2.58x` C], `lambert` `5.30` [`2.36x` Rust / `2.42x` C], `dop853` `43.29` [`1.48x` C / `1.95x` Rust], `yoshida8` `179.69 ms` [`1.77x` C / `1.99x` Rust], all 24 arms `med/min <= 1.030`), `nbody` (`3/3 #1` 1c + 8c BH, CPU 60 / 8 distinct cores, 5r, `2.98x` suite geomean: `bh` `314.93` 1c [`2.86x` Rust / `3.47x` C] & `49.97 ms` 8c, `fmm` `30.26` [`2.21x` C / `2.73x` Rust], `yoshida` `37.53 ms` [`4.20x` Rust / `4.22x` C], all 19 arms `med/min <= 1.026`), `sonar_ray` (`3/3 #1`, CPU 60, 7r, `1.88x` suite geomean: `w0` `1.21` [`1.51x` C / `1.78x` Rust], `w1` `0.125` [`2.60x` C / `2.72x` Rust], `w2` `2.25 ms` [`1.70x` Rust / `1.74x` C], all 18 arms `med/min <= 1.138`), `hydro_pipe` (`3/3 #1`, CPU 22, `7.13x` suite geomean: `pipe` `2.68` [`2.56x` C / `2.78x` Rust], `richards` `6.36` [`3.68x` Rust / `3.68x` C], `well` `1.67 ms` [`38.42x` Rust / `40.27x` C], all 18 arms `med/min <= 1.026`), `echem_battery` (`3/3 #1`, CPU 22, `4.28x` suite geomean: CNLS `1.05` [`3.77x` Rust / `3.87x` C], SPM `1.91` [`4.55x` C / `6.09x` Rust], CV `0.89 ms` [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x` suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust], `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU 6, 7 reps, Clang 21.1.0 C ASan+UBSan clean, `1.53x` wall suite geomean: `yaml` `6.30` [`1.41x` C], `toml` `5.84` [`1.83x` C], `xml` `8.24` [`1.31x` C], `markdown` `4.89 ms` [`1.63x` C]), `pelec_motor` (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x` C / `1.78x` Rust], `interpolate_eval` `0.75` [`2.18x` Rust / `2.21x` C], `projections` `4.51` [`3.81x` C / `4.22x` Rust], all 18 arms `med/min <= 1.041`), `query` (`5/5 #1`, CPU 24, `1.69x` suite geomean: `sql` `38.48` [`2.28x` C-SQLite3], `jsonpath` `29.02` [`2.44x` Go], `graphql` `8.73` [`1.99x` Go], `diff-5pct` `2.86` [`1.06x` GNU diff / `1.35x` C-Myers], `diff-20pct` `9.40` [`1.13x` GNU diff / `1.16x` C-Myers], all 19 arms `med/min <= 1.086`), `ann` (`5/5 #1`, CPU1 24 / 8 distinct physical cores, `1.36x` suite geomean: `hnsw_build` `391.32` [`1.42x` Rust / `1.62x` C], `hnsw_query` `29.60` [`1.37x` Rust / `1.45x` C], `pq16_adc` `36.24` [`1.39x` C / `1.79x` Rust], `exact_1c` `12.90` [`1.72x` C / `1.81x` Rust], `exact_8c` `6.29` [`1.02x` Rust / `1.03x` C], all Alien arms `med/min <= 1.147`), `atmo_met` (`3/3 #1`, CPU 84, `5.11x` suite geomean: `psychro` `32.89` [`7.70x` C / `8.28x` Rust], `sounding` `141.48` [`5.84x` C / `6.15x` Rust], `radiation` `4.21` [`2.96x` C / `3.13x` Rust], all 18 arms `med/min <= 1.017`), `sph_xpbd` (`3/3 #1`, CPU 84, `2.62x` suite geomean: `wcsph` `9.74` [`2.57x` C / `2.72x` Rust], `pbf` `27.54` [`2.83x` C / `3.44x` Rust], `xpbd` `17.35` [`2.45x` Rust / `2.48x` C], all 18 arms `med/min <= 1.021`), `mplan` (`3/3 #1`, CPU 84, `2.18x` suite geomean: `reeds_shepp` `21.21` [`2.46x` Rust / `2.86x` C], `rrt_star` `0.72` [`3.64x` Rust / `5.32x` C], `min_snap_3d` `38.88 us` [`1.15x` C / `1.20x` Rust], all 18 arms `med/min <= 1.034`), `bvp_colloc` (`3/3 #1`, CPU 84, `1.37x` suite geomean: `suite20` `7.68` [`1.39x` Rust / `1.49x` C], `layer` `4.45` [`1.30x` Rust / `1.49x` C], `abd50` `11.13` [`1.42x` C / `1.62x` Rust], all compiled & Python `med/min <= 1.017`, Node `layer` `1.923` disclosed), `geotech` (`3/3 #1`, CPU 77: `slope` `1.46` [`2.52x` C / `2.59x` Rust], `stress` `4.18` [`2.09x` Go / `2.12x` Rust / `2.39x` C], `column` `0.17` [`5.65x` Rust / `5.96x` C], all 18 arms `med/min <= 1.046`), `proc_eng` (`3/3 #1`, CPU 77: `mesh` `14.37` [`5.06x` Rust / `5.81x` C], `pbr` `2.88` [`1.67x` C / `1.71x` Rust], `packed` `1.90` [`1.09x` C / `1.37x` Rust], all compiled & Python arms `med/min <= 1.021`, Node `packed` `1.242` disclosed), `fem` (`3/3 #1`, CPU 77: `poisson` `12.84` [`2.45x` C / `2.81x` Rust], `elastic` `13.36` [`2.79x` C / `3.11x` Rust], `heat` `14.38` [`2.45x` C / `3.28x` Rust]), `ssm` (`3/3 #1`, CPU 77: `filter` `25.47` [`1.77x` C], `smooth` `47.16` [`1.57x` C], `em` `126.51` [`2.05x` C], all 18 arms `med/min <= 1.079`), `textidx` (`4/4 #1`, CPU 96: `sais` `34.35` [`1.12x` C / `1.18x` Rust], `fm` `44.60` [`1.34x` Rust / `1.36x` Go / `1.59x` C], `myers48` `1.78` [`1.59x` Rust / `1.64x` C], `myers128` `1.79` [`2.08x` Rust / `2.44x` C], all 24 arms `med/min <= 1.056`), `raster` (`2/2 #1`, CPU 96: `bezier_1024_500_kernel` `68.2` [`1.26x` C `86.1` / `1.97x` Go `134.3`], `bezier_1024_500_wall` `75.3` [`1.42x` C `107.3`], all 10 arms `med/min <= 1.085`), `cosmo_star` (`3/3 #1`, CPU 158: `catalog` `29.38` vs Rust `57.33` [`1.95x`] / C `67.02 ms` [`2.28x`], `stars` `36.34` vs Rust `36.53` [`1.01x`] / C `42.67 ms` [`1.17x`], `spectrum` `5.99` vs C `7.84 ms` [`1.31x`], all 18 arms `med/min <= 1.047`), `quant` (`3/3 #1` across both 1c & 8c, CPU 144 / 144-151: `asian` 1c `219.5` [`1.79x` C] / 8c `43.9` [`1.48x` C], `psor` 1c `21.4` [`1.29x` Go / `1.58x` C] / 8c `21.3`, `iv` flipped `#1` at 1c `50.1` [`1.08x` C `54.2`] & 8c `9.2` [`1.02x` C `9.4`], all 24 arms `med/min <= 1.042`), `em_fdtd` (`3/3 #1`, CPU 158: `maxwell2d` `24.88` [`1.22x` Rust / `1.29x` C], `maxwell3d` `29.78` [`1.22x` Rust / `1.39x` C], `acoustic2d` 1c `30.56` [`1.19x` Rust / `1.28x` C] / 8c `20.85 ms`, all 21 arms `med/min <= 1.114`), `delaunay` (`3/3 #1`, CPU 2, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS, max Alien `med/min = 1.056`, Node `lloyd` jitter disclosed, `1.11x` [`1.108x`] suite geomean: `triangulate_50000` `17.72` [`1.11x` Rust `19.65` / `1.15x` C `20.46`], `locate_50000` `312.34` [`1.16x` C `361.73` / `1.16x` Rust `362.37`], `lloyd_2000_x10` flipped `#1` `10.42 ms` [`1.06x` Rust `11.02` / `1.07x` C `11.14`]), `raytrace` (`3/3 #1`, CPU 128 / 8 distinct cores `127-134`, Clang 23.1.3 sanitizers clean, `1.22x` [`1.221x`] suite geomean: `bvh_build_50k` `40.28` [`1.19x` Rust `47.91` / `1.25x` C `50.46`], `render_1c` `818.75` [`1.12x` Rust `917.99` / `1.19x` C `973.40`], `render_8c` `111.72` [`1.36x` Rust `152.40` / `1.48x` C `165.60`], max Alien `med/min = 1.034`), `md_thermo` (`3/3 #1`, flipped `#1` on `flash` `13.10` vs C `13.78 ms` [`1.05x`] / Rust `15.26 ms` [`1.17x`], `nve` `32.44` vs C `44.74 ms` [`1.38x`], `baoab` `31.32` vs C `40.53 ms` [`1.29x`], all 18 arms `med/min <= 1.031`), `vib_rotor` (`3/3 #1`, CPU 8, 5 rounds, Clang 23.1.3 sanitizers clean, `1.65x` [`1.646x`] suite geomean: `campbell` `6.71` vs C `7.27 ms` [`1.08x`] / Rust `11.23 ms` [`1.67x`], `frf` `7.63` vs C `8.25 ms` [`1.08x`], `srs` `0.41` vs Rust `1.55 ms` [`3.81x`] / C `1.74 ms` [`4.28x`], all 18 arms `med/min <= 1.067`, max Alien `1.020`), `poly2d` (`3/3 #1`, flipped `#1` on `overlay` `5.67` vs C `7.45 ms` [`1.31x`] / Rust `9.14 ms` [`1.61x`], `tri` `6.41` vs C `13.06 ms` [`2.04x`], `offset_obb` `22.90` vs C `67.82 ms` [`2.96x`], all 18 arms `med/min <= 1.083`), `prox_opt` (`3/3 #1`, flipped `#1` on `2d_rof` `10.24` vs C `11.87 ms` [`1.16x`] / Rust `26.65 ms` [`2.60x`], `lasso` `4.94` vs C `8.93 ms` [`1.81x`], `1d_tv_simplex` `24.37` vs Rust `44.22` / C `50.62 ms` [`1.81x`/`2.08x`], all Alien `med/min <= 1.037`), `stoch` (`5/5` decisive `#1` across 1c & 8c on distinct physical cores: `sde4d` 1c `77.01` vs Rust `89.94` [`1.17x`] / C `172.25 ms` [`2.24x`], `sde4d` 8c `13.01` vs Rust `15.59` [`1.20x`] / C `36.33 ms` [`2.79x`], `ssa200` `16.75` vs Go `26.69` / C `26.86 ms` [`1.59x`/`1.60x`], `oufpt` 1c `77.98` vs Rust `123.98` / C `140.09 ms`, `oufpt` 8c `10.19` vs C `20.59 ms` [`2.02x`]), `physics2d` (`1/1 #1` on wall time, CPU 74, 7r, `1.91x` suite geomean, all 6 arms `med/min <= 1.122`: `lane_500` `8.00` vs Rust `15.25` [`1.91x`] / C `20.62 ms` [`2.58x`]; peak RSS `2,656 KiB` vs C `1,360` / Rust `1,332` / Go `6,696` / Python `10,824 KiB`), `regcsv` (`6/6 #1` across eligible arms, CPU 154, 9 reps, `2.23x` suite geomean: `regex-scan` `31.11` [`3.81x` Rust / `7.85x` C], `regex-cap` `23.02` [`5.28x` C / `8.48x` Rust], `regex-redos` `0.60` [`1.10x` C CPU], `csv` `31.49` [`1.13x` C], `template` `3.53` [`4.43x` Go], `datetime` `20.50 ms` CPU [`1.15x` C]), `ddg` (`3/3 #1`, CPU 60, 7r, `1.39x` suite geomean, all 18 arms `med/min <= 1.036`: `cotan_meyer_curvature_10242` `2,792` vs C `3,492` [`1.25x`] / Rust `3,602 us` [`1.29x`], `heat_2562` `3,346` vs C `4,593` [`1.37x`] / Rust `8,630 us` [`2.58x`], `mean_curvature_flow_5x2562` `5,467` vs C `8,546` [`1.56x`] / Rust `13,579 us` [`2.48x`]), `gopt` (`3/3 #1`, CPU 77: `cmaes` `14.82` [`1.20x` Rust / `1.30x` C], `shade` `14.48` [`1.20x` Rust / `1.26x` C], `direct` `2.54` [`1.05x` C / `1.09x` Rust], all 18 arms `med/min <= 1.078`), `turbo_cycle` (`3/3 #1`, CPU 74, 7r, `5.70x` suite geomean, all 18 arms `med/min <= 1.054`: `turbofan` `1.124` [`3.49x` C / `3.52x` Rust], `axial_stack` `0.493` [`3.03x` Rust / `3.26x` C], `nozzle_map` `2.250 ms` [`17.46x` C / `18.62x` Rust]), `sig_stats` (`3/3 #1`, CPU 84, 5r, `2.90x` suite geomean, compiled & NumPy `med/min <= 1.072`, Node `ica` `1.369` disclosed: `spectral` `4.44` [`1.92x` C / `2.12x` Rust], `ar` `6.43` [`1.68x` Rust / `1.69x` C], `ica` `6.65 ms` [`2.25x` NumPy / `7.55x` C / `7.75x` Rust]), `survival` (`3/3 #1`, CPU 52, 7r, `4.68x` suite geomean, all 18 arms `med/min <= 1.093`: `km_logrank` `5.24` [`11.71x` Rust / `12.17x` C], `cox_efron` `30.94` [`3.01x` C / `3.82x` Rust], `weibull_aft_cindex` `15.45 ms` [`2.90x` C / `3.71x` Rust]), `geodesy` (`3/3 #1`, CPU 74, 7r, `1.68x` suite geomean, all 18 arms `med/min <= 1.024`: `inverse` `43.03` [`1.33x` Rust / `1.34x` C], `utm` `72.89` [`2.74x` C / `3.02x` Rust], `ecef` `41.69 ms` [`1.31x` Rust / `1.31x` C]), `nlp_opt` (`3/3 #1`, CPU 96, 7r, `2.52x` suite geomean, all 18 arms `med/min <= 1.028`: `hs` `33.84` [`1.16x` C / `2.29x` Rust], `ctrl` `18.19` [`6.08x` C / `6.79x` Rust], `pack` `27.64 ms` [`2.26x` C / `2.78x` Rust]), `cas_poly` (`3/3 #1`, CPU 84, 7r, `5.06x` suite geomean, all 18 arms `med/min <= 1.075`: `sturm_64` `11.651` [`4.50x` Go / `7.03x` Rust / `9.41x` C], `gcd_resultant_100` `5.698` [`14.24x` C / `23.11x` Rust], `reduced_bases` `0.105 ms` [`2.01x` Rust / `10.10x` C]), `sysid` (`3/3 #1`, CPU 52, 7r, `7.18x` suite geomean, all 18 arms `med/min <= 1.106`: `dmd` `2.52` [`4.32x` C / `4.82x` Rust], `sindy` `1.38` [`28.28x` Rust / `29.02x` C], `subspace` `1.43 ms` [`3.03x` C / `3.52x` Rust]), `raft` (`1/1 #1`, CPU 150, `commit100k` `61.84 ms` kernel [`1.34x` Go `82.80` / `1.42x` C `87.79` / `1.94x` Rust `119.99`], `189.81 ms` wall, all 6 arms `med/min <= 1.032`), and `ot` (`3/3 #1` vs C/Rust/Go/Node, CPU 96, 7r, `8.90x` suite geomean vs best native: `sinkhorn` `5.90` [`14.98x` Rust / `16.60x` C], `emd` `0.610` [`10.24x` Rust / `10.93x` C], `barycenter` `30.27 ms` [`4.60x` C / `4.75x` Rust; trails NumPy OpenBLAS `27.84 ms` by `+8.7%`, disclosed]).
-    - **Disclosed algorithmic or comparator differences (core + [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):** `cfd` (`3/3 #1`, CPU 24 / 8c `24,162,22,70,38,112,150,160`, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 19 arms `med/min <= 1.058`, `7.45x` suite geomean: `cylinder` `32.76` 1c [`168.8 MLUPS`, `17.73x` C / `18.31x` Rust; scalar reference loop structure disclosed] / `19.65 ms` 8c [`281.4 MLUPS`], `cavity` `104.44` [`5.73x` Rust / `7.16x` C], `taylor` `10.53 ms` [`4.07x` Rust / `4.72x` C]), `cone` (CPU 154, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `2.90x` suite geomean: `portfolio` `16.12` [`6.83x` Rust / `7.28x` C], `ball` `3.70` [`2.25x` Rust / `2.86x` C], `qp` `0.540 ms` [`1.59x` Rust / `1.64x` C]; Alien homogeneous primal-dual IPM with auto dense-to-CSR KKT vs ADMM baselines disclosed), `combopt` (`4/4 #1`, CPU 96, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `5.35x` suite geomean: `max-flow` `1.106` vs C `1.753 ms` [`1.59x`] and `assignment` `2.115` vs C `11.804 ms` [`5.58x`], while `min-cost` `4.044` vs C `60.359 ms` [`14.93x`] uses 256-bucket Dial Dijkstra + ZKW blocking-flow DFS and `milp` `0.205` vs C `1.270 ms` [`6.19x`] uses zero-alloc exact 0/1 binary search), `bio` (`3/3 #1`, CPU 74, 5r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled & Python `med/min <= 1.012`, Node `fastq_minimizers` `1.152` disclosed, `2.90x` suite geomean: `myers` `66.12` [`2.32x` Rust / `2.50x` C] and `fastq_minimizers` `37.61 ms` [`1.36x` C / `2.35x` Rust] are matched-algorithm `#1` wins, while `sw` `191.12 ms` [`7.72x` Rust / `12.28x` C] uses 32-way AVX-512BW striped DP in Alien vs scalar DP in C/Rust/Go), `automata` (`4/4 #1`, CPU 24, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled & Python `med/min <= 1.079`, Node `fst` `1.199` disclosed, `5.65x` suite geomean, no Rust arm: `sa` `41.66` [`1.94x` C], `fm` `2.00` [`2.48x` C], `ac` `2.53` [`6.26x` C], `fst` `36.12 ms` [`33.98x` C; FST vs flat-array baseline disclosed]), `netflow` (CPU 54, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, compiled & Python `med/min <= 1.081`, Node `hk` `1.160` disclosed, `3.43x` suite geomean: matched `dinic` `4.34` [`3.05x` C], `mincost` `14.96` [`5.03x` C], `jv` `0.836 ms` [`5.38x` C]; warm-start disclosed `hk` `0.916` [`3.00x` C], `blossom` `0.036` [`1.52x` C], `match` `1.73 ms` [`4.31x` C]), `pcloud` (CPU 54, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.029`, `2.51x` suite geomean: matched `kd` `30.00` [`1.60x` C / `1.75x` Rust], `plane_icp` `22.33` [`7.89x` C / `9.34x` Rust]; `pca_normals` `15.04 ms` [`1.25x` C / `1.39x` Rust, radius-certified 3D grid disclosed]), `peg` (memo-free FastPlan VM, CPU 96, GCC 15.2.1 + Clang 21.1.0 sanitizers pass: `json_2m` `19.8 ms` [`1.41x` C `27.9`], `arith_500k` `13.1 ms` [`1.48x` C `19.4`]), `power_grid` (CPU 16, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.094`, `1.67x` suite geomean: AC NR `6.04` [`2.49x` C, sparse AMD-LU], DC PTDF/LODF `0.140` [`1.35x` C, matched dense], fault sweep `0.398 ms` [`1.39x` C, sparse AMD-LU]), `cryst_xrd` (`w0` windowed recurrence; `w1` is Active WIP below), `comp_lam` (`w2` Pade `[6/6]`; `w0` is Active WIP below), `specfn` (CPU 70, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, all 18 arms `med/min <= 1.016`, `1.75x` suite geomean: Bessel `31.13` [`1.32x` Rust / `1.34x` C], Elliptic `66.31` [`1.93x` C / `1.97x` Rust], Other `40.47 ms` [`2.08x` C / `2.16x` Rust]; upgraded Alien kernels vs `emit_arms.py` `ADAPTERS` disclosed), `mvg` (`3/3 #1`, CPU 52, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.021`, `3.40x` suite geomean: matched `schur_ba` `7.01` [`1.35x` Rust / `1.66x` C] and `lo_ransac` `2.02` [`16.98x` C / `17.04x` Rust], while `epnp_lm` `14.09 ms` [`1.71x` C / `1.96x` Rust] uses `12x12` Gram + Cholesky inverse iteration), `quad_nd` (CPU 92, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled & Python `med/min <= 1.036`, Node `qags_500` `1.238` disclosed, `1.54x` suite geomean: `qags_500` `1.81` [macro rewrite, `1.84x` Rust / `1.86x` C], `qawo_200` `0.70` [`1.39x` C / `1.62x` Rust], `hcubature_3d4d` `6.96 ms` [`1.43x` C / `1.86x` Go / `2.10x` Rust]), `rheo_poly` (`3/3 #1`, CPU 60, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.065`, `3.43x` suite geomean: matched `startup` `4.52 ms` [`1.22x` Rust `5.51` / `1.95x` C `8.82`], while `chain` `6.76` [`6.15x` C `41.54`] uses Euler-Maclaurin tail and `flow` `3.33 ms` [`5.40x` Rust `18.01` / `9.46x` C `31.54`] uses closed-form `a=2,n=0.5` pipe integral), `milp` (`3/3 #1` sweep, CPU `140`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `2.21x` [`2.207x`] suite geomean vs best native / `3.41x` vs C: `knapsack` flipped `#1` `0.00807 ms` [`1.76x` Rust `0.01424` / `6.47x` Go / `6.48x` C], `facility` `0.03632 ms` [`2.75x` C / `5.91x` Rust], `cover` `0.01843 ms` [`2.22x` C / `3.98x` Rust]; lazy binary upper-bound cap vs materialized bound rows disclosed with exact objective & LP node-count parity), and `wavelet` (`cwt_morlet` 1c uses band-limited IFFT stage pruning; `cwt_morlet_8c` is Active WIP below).
-    - **Additional sweeps (busy-host capture pending quiet-window re-verification):** `prob` (`4/4 #1` clean sweep, CPU `156 / 156-159`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS, `1.30x` [`1.298x`] suite geomean vs best native: `hmm` `47.95` [`1.69x` C `80.93` / `1.73x` Rust `83.06`], `bn` `5.37` [`1.17x` Rust `6.29` / `1.18x` C `6.33`], `hmc1` `11.88` [`1.33x` Rust `15.84` / `1.41x` C `16.73`], `hmc4` flipped `#1` `8.76 ms` [`1.08x` C `9.44` / `1.24x` Rust `10.87`]; busy-host capture load `81-87` disclosed) and `arrow_ipc` (`10/10 #1` clean sweep vs PyArrow 26.0.1, `2.98x` [`2.979x`] geomean, cores `22-29`, 7r x 5i: read file plain `0.072` vs `0.520 ms` [`7.22x`], `read file via OSFile (plain)` flipped `#1` `13.40` vs `14.05 ms` [`1.05x`], read mem plain `0.036` vs `0.040 ms` [`1.11x`], validated mem plain read `0.754` vs `25.74 ms` [`34.14x`], read file LZ4 `18.29` vs `22.44 ms` [`1.23x`], read mem LZ4 `4.62` vs `13.01 ms` [`2.82x`], read file ZSTD `22.20` vs `31.89 ms` [`1.44x`], read mem ZSTD `11.25` vs `29.83 ms` [`2.65x`], write plain `3.07` vs `12.20 ms` [`3.97x`], write LZ4 `25.66` vs `94.11 ms` [`3.67x`]; busy-host capture load `68-81` disclosed).
+    - **Aggregated core coverage ([`bench/stdlib_summary.json`](../bench/stdlib_summary.json), generated by
+      [`bench/gen_stdlib_summary.aln`](../bench/gen_stdlib_summary.aln)):** Across the **38** core suites
+      included in the language-baseline aggregate (out of 44 non-pillar suites, including `zstd`, `scicomp`,
+      `linalg_fft`, and `tsdb`; `34` with native C/Rust/Go baselines), Alien leads **34 of 34** (`100%`)
+      suites by equal-suite geomean (**2.01x** vs `min(C, Rust, Go)`, **2.05x** C [`34/34`], **2.14x** Rust
+      [`20/20`, `87/87` workloads], **3.82x** Go [`32/32`], **11.09x** Node V8 [`30/30`], **19.95x** Python
+      [`34/35`]) and **155 of 161** individual workloads; tracked `> 3%` trailing suites are listed under
+      Active WIP below.
+    - **Verified GCC 15.2 + C ASan/UBSan/LSan sweeps (core +
+      [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`,
+      CPUs `48` / `48,56,88,116,126,26,2,4`, 9r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS
+      [`c_sanitizers: pass`], `2.88x` [`2.877x`] suite geomean, Alien `max/med <= 1.056`, non-Alien 8c
+      spread up to `1.473` [C 8c `1.473`, Node 8c `1.153`] disclosed: `encode_1c` `70.88` vs C `20.93 MB/s`
+      [`3.39x`], `encode_8c` `510.79` vs C `110.58 MB/s` [`4.62x`], `decode_1c` `720.10` vs C `472.82 MB/s`
+      [`1.52x`], native `train` `14.67 MB/s`), `nfilt` (`3/3 #1`, CPU 100, 7 rounds, GCC 15.2.1 + Clang
+      23.1.3 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.043`, Alien max `1.020`, `1.33x` [`1.334x`]
+      suite geomean vs best native / C: `pf` `76.51` [`1.95x` C `149.27` / `2.00x` Rust `153.15`], `ukf`
+      `7.42` [`1.20x` C `8.93` / `1.65x` Rust `12.24`], `imm` flipped `#1` `1.83 ms` [`1.01x` C `1.86` /
+      `2.15x` Rust `3.95`]), `autodiff` (`3/3 #1` across all 5 checked-in matched rival baselines, CPU 116,
+      5 rounds, Clang 23.1.3 C ASan+UBSan+LSan PASS, compiled & NumPy `med/min <= 1.060`, max Alien `1.043`,
+      `1.27x` suite geomean vs best native: `gradient` `6.17` [`1.14x` Go `7.04` / `1.16x` Rust `7.18` /
+      `1.33x` C `8.20`], `hessian` `0.79` [`1.34x` checked-in GCC 15.2 `-O3` C `1.06` / `1.74x` Rust `1.38`
+      / `1.77x` Go `1.41`], `fit` `5.37 ms` [`1.35x` Rust `7.25` / `1.49x` C `8.01`]), `slam` (`3/3 #1`, CPU
+      140, 9 rounds, `1.22x` [`1.218x`] suite geomean vs best native, compiled & NumPy `med/min <= 1.128`,
+      Node `pf` `1.151` disclosed: `ukf` flipped `#1` `5.64` [`1.04x` C `5.89` / `1.06x` Rust `5.95`], `pf`
+      `20.19` [`1.06x` Rust `21.43` / `1.07x` C `21.62`], `graph` `29.40 ms` [`1.63x` C `47.93` / `1.70x`
+      Rust `50.07`]), `wire` (`4/4 #1`, CPU 140, 11 reps, `1.33x` [`1.327x`] suite geomean vs best native,
+      all 24 arms `med/min <= 1.136`, max Alien `1.077`, `baseline.c` Clang 21.1.0 ASan+UBSan+LSan PASS on
+      all 4 workloads: `protobuf` `4.12` [`1.33x` Rust `5.49` / `1.49x` C `6.13`], `msgpack` `4.37` [`1.33x`
+      C `5.82` / `1.40x` Rust `6.13`], `cbor` `4.31` [`1.35x` Rust `5.81` / `1.38x` C `5.94`], `cbor-det`
+      `4.48 ms` [`1.29x` Rust `5.79` / `1.35x` C `6.06`]), `cas` (`4/4 #1`, CPU 140, 7r x 3, `2.40x`
+      [`2.404x`] native geomean on `w1`/`w3`, all 13 arms `med/min <= 1.026`, `baseline.c` Clang 21.1.0
+      ASan+UBSan+LSan PASS: `w1` `17.52` [`1.28x` C `__int128` `22.39` / `6.72x` Python `117.73`], `w2`
+      `34.28` [`7.06x` Python `241.96`], `w3` `16.21` [`4.52x` Go `73.34` / `4.72x` Node `76.48`], `w4`
+      `2.50 ms` [`471.29x` Python SymPy `1,180.57`]), `search` (`4/4 #1`, CPU `140 / 140-147`, 7 rounds,
+      Clang 21.1.0 C ASan+UBSan+LSan `CLEAN (hnsw_c, exit 0)`, Alien/C/Rust/Python/NumPy `med/min <= 1.078`,
+      Go HNSW query `1.183` disclosed: `bm25` query `29.74 ms` [`33,622.0 QPS`, `2.18x` Rust `64.82` /
+      `3.03x` Go `90.06` / `154.97x` C SQLite3 FTS5] & build `84.58 ms` [`1.42x` Go / `1.62x` Rust], `hnsw`
+      1c query `90.63 ms` [`1.36x` Rust `123.21` / `1.78x` C `161.46`] & 8c query `15.95 ms`
+      [`62,714.6 QPS`, `5.68x` over 1c] & build `2,093.36 ms` [`2.40x` Rust / `3.43x` C]), `chem_kinetics`
+      (`3/3 #1`, CPU 140, 9 rounds, `3.23x` [`3.225x`] suite geomean vs best native, all 18 arms
+      `med/min <= 1.061`: `equilibrium` flipped `#1` `2.349` [`1.10x` C `2.576` / `1.99x` Rust `4.669`],
+      `rates_jacobian` `3.744` [`7.56x` C `28.304` / `10.32x` Rust `38.649`], `reactor` `0.086 ms` [`4.04x`
+      C `0.348` / `6.49x` Rust `0.559`]), `jsonschema` (`3/3 #1`, CPU 140, 7 rounds, `1.28x` [`1.280x`]
+      suite geomean vs best native, all compiled & Python arms `med/min <= 1.122`, Node `query` `1.267`
+      disclosed: `validate` `39.03` [`1.47x` C `57.29`], `patch` flipped `#1` `52.01` [`1.35x` C `70.14`],
+      `query` flipped `#1` `3.65 ms` [`1.06x` C `3.86`]), `html5` (`3/3 #1`, CPU 162, 9 rounds, `1.81x`
+      [`1.805x`] suite geomean vs best native, all 15 arms `med/min <= 1.126`: `parse` flipped `#1` `6.044`
+      [min `5.798`] vs C `6.294 ms` [min `6.123`, `1.04x`], `query` `41.316` [`2.26x` C `93.468`],
+      `sanitize` `5.711 ms` [`2.50x` C `14.252`]), `control` (`3/3 #1`, CPU 148, 9 rounds, `1.04x` suite
+      geomean vs best native / `1.26x` Rust / `1.47x` Go, Alien/C/Go/Python `med/min <= 1.072`, max Alien
+      `1.059`, Rust `bode` `1.158` & Node `bode`/`mpc` `1.246`/`1.457` disclosed: `dare` `5.75` [`1.03x` C
+      `5.91` / `1.52x` Rust `8.75`], `mpc` `6.88` [`1.04x` C `7.18` / `1.23x` Rust `8.43`], `bode` `5.55 ms`
+      [`1.05x` C `5.81` / `1.08x` Rust `6.00`]), `ecc` (`3/3 #1`, CPU 134, 7 repeats, `1.50x` suite geomean
+      vs best native, all 18 arms `med/min <= 1.062`: `rs` `36.202` [`2.42x` Go / `2.46x` Rust / `2.65x` C],
+      `ldpc` `5.919` [`1.16x` Rust `6.840` / `2.84x` C `16.803`], `viterbi` `16.039 ms` [`1.20x` Rust /
+      `1.26x` C]), `graphnet` (`10/10 #1`, CPU 134, 9 rounds, `1.39x` suite geomean vs best native, all
+      compiled & Python arms `med/min <= 1.081`, Node `cron` `1.359` disclosed: `dijkstra` `12.11` [`1.37x`
+      C], `bfs` `6.81` [`1.72x` C], `scc` `6.58` [`1.65x` C], `topo` `7.26` [`1.22x` C], `mst` `15.67`
+      [`1.07x` Rust / `4.61x` C], `flow` `40.95` [`2.15x` C], `uri` `66.95` [`1.10x` C], `cidr` `26.24`
+      [`1.03x` C `26.95`], `mime` `70.83` [`1.90x` Go], `cron` `3.58 ms` [`1.14x` Go]), `physics3d`
+      (`3/3 #1`, CPU 134, 7 rounds, `1.37x` suite geomean vs best native / `3.77x` vs C, all compiled &
+      NumPy `med/min <= 1.100`, max Alien `1.070`, Node `grains` `1.156` disclosed: `pyramid` `31.19`
+      [`1.01x` Rust `31.64` / `3.49x` C `108.70`], `grains` `29.21` [`2.10x` Rust `61.29` / `4.72x` C
+      `137.85`], `chain` `10.12 ms` [`1.20x` Rust `12.12` / `3.25x` C `32.93`]), `bem_hmatrix` (`3/3 #1`,
+      CPU 68, 7r, `1.62x` suite geomean vs best native, all 18 arms `med/min <= 1.057`: `build` `3.025`
+      [`1.85x` C `5.598` / `2.37x` Rust `7.184`], `matvec` `3.502` [`1.16x` C `4.070` / `1.23x` Rust
+      `4.320`], `solve` `2.797 ms` [`1.97x` C `5.520` / `2.10x` Rust `5.880`]), `pgm` (`3/3 #1`, CPU 84, 7r,
+      `6.06x` suite geomean, all 18 arms `med/min <= 1.062`: `hmm` `38.76` [`18.87x` C / `20.84x` Rust],
+      `crf` `11.06` [`4.17x` C / `4.79x` Rust], `ising` `1.96 ms` [`2.83x` Rust / `3.31x` C]), `datalog`
+      (`3/3 #1`, CPU 84, 7r x 3 reps, `4.06x` suite geomean: `tc` `5.12` [`2.93x` Rust / `3.06x` C],
+      `andersen` `10.91` [`9.15x` C / `9.72x` Rust], `sg` `4.23 ms` [`2.49x` C / `2.53x` Rust]),
+      `linalg_fft` (`11/11 #1` over GCC 15.2.1 AVX2, Rust AVX2, Go & Node, CPU 88 / 88-95, 7r, `2.41x` best
+      native [`3.21x` Rust], beating NumPy/OpenBLAS/PocketFFT on `fft_64k` `1.21` vs `1.57 ms` [`1.30x`],
+      `fft_1m` `25.81` vs `39.53 ms` [`1.53x`], `fft2_512` `4.51` vs `4.76 ms` [`1.06x`], `chol_256` `0.60`
+      vs `0.81 ms` [`1.34x`], and `qr_256` `3.92` vs `4.44 ms` [`1.13x`]; trailing NumPy on `lu_solve_256`
+      `0.83` vs `0.78 ms`, `rfft_1m` `26.55` vs `19.83 ms`, and `gemm_*`, **WIP (optimization in
+      progress)**), `rope_crdt` (`2/2 #1`, CPU 60, 7 reps, all 10 arms `med/min <= 1.028`, `1.29x` suite
+      geomean: `rope` `89.07` [`1.63x` C `145.24` / `2.51x` Go `223.76`], `rga` `68.86 ms` kernel [`1.02x` C
+      `70.11` / `5.45x` Go `375.33`]), `multigrid` (`3/3 #1`, CPU 24, 7r, `5.22x` suite geomean: `gmg2`
+      `5.15` [`12.34x` C / `14.47x` Rust], `amg2` `23.63` [`1.01x` C / `1.18x` Rust], `gmg3` `3.09 ms`
+      [`11.42x` C / `12.89x` Rust]), `dsp` (`5/5 #1` over C, Rust, Go, Node & NumPy/SciPy, CPU 24 / 32-39,
+      7r x 3 reps, `3.05x` suite geomean vs best native: `iir` `7.97` [`1.41x` SciPy / `2.27x` C], `fir`
+      `13.35` [`1.89x` SciPy / `5.50x` Rust / `5.80x` C], `fftconv` `17.52` [`1.72x` SciPy / `3.23x` C],
+      `resmel` `26.83` [`3.22x` Rust / `3.70x` C], `resmel8` `9.95 ms` [`2.01x` C / `2.14x` Rust]),
+      `json_web` (`9/9 #1`, CPU 24, 9 reps, all 41 arms `med/min <= 1.151`, max Alien `1.071`, `2.86x` suite
+      geomean: `json` `18.31` [`1.34x` Rust / `2.09x` C], `sjson` `18.71` [`1.27x` Rust / `2.07x` C],
+      `jsonl` `42.42` [`1.05x` C / `1.51x` Rust], `jsonrpc` `31.11`, `sse` `10.90`, `jwt-hs256` `61.76`,
+      `jwt-eddsa` `97.31`, `semver` `43.27`, `glob` `10.98 ms`), `queue_rely` (`3/3 #1`, CPU 52, 7r, `5.72x`
+      suite geomean, all 18 arms `med/min <= 1.037`: `markov` `5.482` [`5.56x` Rust / `5.91x` C], `network`
+      `0.600` [`5.06x` C / `5.51x` Rust], `design` `6.642 ms` [`6.06x` NumPy / `6.66x` C / `7.83x` Rust]),
+      `fmm_levelset` (`3/3 #1`, CPU 52, 3r, `2.05x` suite geomean, all 18 arms `med/min <= 1.024`: `fmm`
+      `7.342` [`1.31x` C / `1.44x` Rust], `fsm` `5.116` [`1.76x` Rust / `1.90x` C], `weno` `18.12 ms`
+      [`3.73x` C / `5.30x` Rust]), `optics_ray` (`3/3 #1`, CPU 60, 7r, `3.91x` suite geomean, all 18 arms
+      `med/min <= 1.050`: `rays` `18.95` [`1.68x` C / `1.68x` Rust], `synth` `0.381` [`19.00x` C / `20.59x`
+      Rust], `diffract` `23.85 ms` [`1.88x` C / `2.27x` Rust]), `ecc_qr` (`4/4 #1`, CPU 60, 3r, `3.66x`
+      suite geomean, all 20 arms `med/min <= 1.085`: `rs_encode` `73.48` [`8.37x` C], `rs_decode` `360.32`
+      [`4.00x` C], `qr_encode` `20.31` [`2.01x` C], `qr_decode` `23.12 ms` [`2.66x` C]), `gp_bo` (`3/3 #1`,
+      CPU 60, 7r, `2.95x` suite geomean, all 18 arms `med/min <= 1.131`: `exact` `74.38` [`8.25x` C /
+      `8.65x` Rust], `sparse` `7.53` [`2.65x` C / `3.11x` Rust], `branin` `4.82 ms` [`1.18x` C / `1.24x`
+      Rust]), `hull3d` (`3/3 #1`, CPU 60, 7r, `2.94x` suite geomean, compiled & NumPy `med/min <= 1.045`,
+      Node `walk` `1.173` disclosed: `hull` `5.61` [`2.00x` Rust / `2.16x` C], `tet` `18.70` [`8.69x` Rust /
+      `9.37x` C], `walk` `9.18 ms` [`1.46x` Rust / `1.49x` C]), `tsa` (`3/3 #1`, CPU 96, 7r, `3.70x` suite
+      geomean, compiled & Python/NumPy `med/min <= 1.027`, Node `var` `1.476` disclosed: `arma` `1.595`
+      [`6.89x` C / `7.03x` Rust], `gjr` `23.99` [`2.28x` C / `2.32x` Rust], `var` `0.827 ms` [`3.22x` C /
+      `3.25x` Rust]), `acoust_room` (`3/3 #1`, CPU 96, 7r, `1.91x` suite geomean, all 18 arms
+      `med/min <= 1.038`: `rir` `0.223` [`2.94x` Rust / `3.10x` C], `duct` `0.734` [`1.10x` Rust / `1.37x`
+      C], `array` `19.24 ms` [`2.12x` NumPy / `2.14x` C / `2.34x` Rust]), `astro_ephem` (`3/3 #1`, CPU 74,
+      7r, `6.30x` suite geomean, all 18 arms `med/min <= 1.030`: `orientation` `32.28` [`7.21x` Rust /
+      `7.81x` C], `ephemeris` `58.48` [`5.70x` NumPy / `7.47x` Rust / `7.70x` C], `horizon` `2.236 ms`
+      [`4.64x` C / `4.75x` Rust]), `tensor_decomp` (`3/3 #1`, CPU 74, 7r, `2.84x` suite geomean, compiled &
+      NumPy `med/min <= 1.026`, Node `tt` `1.406` disclosed: `tucker` `22.57` [`4.22x` Rust / `6.37x` C],
+      `cp` `9.95` [`2.36x` NumPy / `3.48x` Rust / `6.23x` C], `tt` `1.679 ms` [`1.55x` Rust / `1.97x` C]),
+      `ntheory` (`3/3 #1`, CPU 74, 7r, `1.84x` suite geomean, all 18 arms `med/min <= 1.125`: `wheel(10M)`
+      `7.008` [`1.86x` C / `1.95x` Rust], `pi(1B)` `1.470` [`2.54x` C / `2.71x` Go / `2.85x` Rust],
+      `Brent(200)` `3.567 ms` [`1.31x` Go / `1.33x` Rust / `1.34x` C]), `timeseries` (`4/4 #1`, CPU 50, 7r,
+      `4.10x` suite geomean, compiled & Python `med/min <= 1.081`, Node `rolling` `1.157` disclosed:
+      `kalman` `10.22` [`3.29x` C], `pelt` `17.51` [`5.11x` C], `seasonal` `0.791` [`3.92x` C], `rolling`
+      `2.196 ms` [`4.29x` C]), `aero_vlm` (`3/3 #1`, CPU 50, 7r, `2.40x` suite geomean, all 18 arms
+      `med/min <= 1.052`: `vlm` `1.509` [`1.32x` Rust / `1.44x` C], `panel` `21.91` [`2.42x` C / `2.52x`
+      Rust], `gas` `25.32 ms` [`4.30x` C / `4.77x` Rust]), `fvm_euler` (`3/3 #1`, CPU 50 / 8-core
+      `26,34,36,50,52,64,66,116`, 7r, `2.05x` suite geomean, all 19 arms `med/min <= 1.123`: `sod` `80.28`
+      [`2.93x` Rust / `4.25x` C], `vortex` `199.23` 1c [`2.79x` Rust / `3.24x` C; 8c `77.37 ms`, `2.57x`],
+      `exact` `19.00 ms` [`1.05x` Rust / `1.06x` C]), `econ` (`3/3 #1`, CPU 50, 7r, `1.88x` suite geomean,
+      all 18 arms `med/min <= 1.093`: `panel` `28.33` [`1.99x` Rust / `2.30x` C], `iv` `51.08` [`1.56x`
+      NumPy / `1.99x` C / `2.20x` Rust], `aipw` `24.09 ms` [`1.21x` NumPy / `1.67x` C / `1.98x` Rust]),
+      `physio_pk` (`3/3 #1`, CPU 74, 7r, `2.61x` suite geomean: `pk` `0.881` [`5.30x` C / `5.33x` Rust],
+      `wind` `1.161` [`1.46x` Go / `1.56x` C / `1.62x` Rust], `hh` `12.70 ms` [`2.30x` Rust / `3.29x` C],
+      compiled & NumPy `med/min <= 1.030`, Node `wind` `1.309` disclosed), `geom3d` (`3/3 #1`, CPU 154, 7r,
+      `2.22x` suite geomean: `hull` `5.74` [`3.67x` C / `4.54x` Rust], `marching_cubes` `3.43` [`1.97x` Rust
+      / `3.02x` C], `qem` `8.57 ms` [`1.50x` Rust / `1.91x` C], all 18 arms `med/min <= 1.118`), `manifold`
+      (`3/3 #1`, CPU 154, 7r, `2.04x` suite geomean: `exact` `130.75` [`2.07x` C / `2.26x` Rust], `bh`
+      `1,096.09` [`2.16x` C / `2.33x` Rust], `metric` `19.93 ms` [`1.89x` C / `3.70x` Go / `4.14x` Rust],
+      all 18 arms `med/min <= 1.038`), `spectral_pde` (`3/3 #1`, CPU 154, 7r, `1.77x` suite geomean: `ns`
+      `186.43` [`2.16x` NumPy / `2.17x` Rust / `2.62x` C], `ks` `15.97` [`1.79x` Rust / `1.87x` C], `nls`
+      `41.63 ms` [`1.43x` Rust / `1.88x` C], all 18 arms `med/min <= 1.061`), `gnss_nav` (`3/3 #1`, CPU 54,
+      7r, `3.86x` suite geomean: `ephemeris` `4.43` [`1.43x` C / `1.64x` Rust], `spp_raim` `5.30` [`10.23x`
+      Go / `10.40x` Rust / `11.93x` C], `eskf` `2.86 ms` [`3.95x` Rust / `4.02x` C], all 18 arms
+      `med/min <= 1.018`), `geo` (`5/5 #1`, CPU 54, 7r, `2.15x` suite geomean: `hull` `2.63` [`8.16x` C /
+      `9.18x` Rust], `pip` `52.25` [`2.73x` C / `3.12x` Rust], `wkb` `6.92` [`1.56x` C / `1.93x` Rust],
+      `delaunay` `18.88` [`1.16x` Rust / `1.22x` C], `rtree` `27.17 ms` [`1.14x` C / `1.47x` Rust], all 29
+      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 54, 7r, `1.62x` suite geomean vs system CLIs:
+      `bzip2_enc` `103.59` [`1.88x` CLI `195.19`], `bzip2_dec` `31.25` [`1.61x` CLI `50.42` / `1.92x` Go
+      `60.07`], `xz_enc` `13.50` [`2.00x` CLI `26.97`, smaller `28,516` vs `28,908 B`], `xz_dec` `14.19 ms`
+      [`1.14x` CLI `16.18`], all 13 arms `med/min <= 1.126`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
+      suite geomean: `spline` `2.12` [`1.06x` C / `1.14x` Rust], `bicubic` `7.03` [`2.04x` C / `2.21x`
+      Rust], `rbf` `49.75 ms` [`1.65x` C / `1.93x` Rust], all 18 arms `med/min <= 1.092`), `combust_cea`
+      (`2/2 #1`, CPU 38, 7r, `6.03x` suite geomean: `w0` `6.07` [`1.32x` Rust / `1.91x` C], `w1` `3.06 ms`
+      [`27.45x` C / `27.56x` Rust], all 12 arms `med/min <= 1.031`), `ocean_wave` (`3/3 #1`, CPU 38, 7r,
+      `5.26x` suite geomean: `rays` `7.63` [`1.50x` C / `1.67x` Rust], `seas` `6.80` [`21.14x` Rust /
+      `22.36x` C], `pile` `0.463 ms` [`4.58x` Rust / `4.82x` C], all 18 arms `med/min <= 1.041`),
+      `rf_network` (`3/3 #1`, CPU 38, 7r, `2.47x` suite geomean: `w0` `0.825` [`2.02x` Rust / `2.09x` C],
+      `w1` `2.03` [`1.32x` Rust / `1.49x` C], `w2` `0.708 ms` [`5.67x` C / `5.84x` Rust], all 18 arms
+      `med/min <= 1.052`), `flight_dyn` (`1/1 #1`, CPU 38, 7r, `2.18x` suite geomean: ISA + Rayleigh-Pitot
+      `6.65 ms` [`2.18x` C / `2.72x` Rust], all 6 arms `med/min <= 1.021`), `tomo_radon` (`3/3 #1`, CPU 38,
+      7r, `1.61x` suite geomean: `forward` `3.72` [`1.19x` C / `2.02x` Rust], `fbp` `4.63` [`2.49x` C /
+      `3.17x` Rust], `mlem` `14.13 ms` [`1.42x` C / `2.60x` Rust], all 18 arms `med/min <= 1.026`),
+      `sharm_optics` (`3/3 #1`, CPU 16, 7r, `3.31x` suite geomean: SHT `26.90` [`4.01x` Rust / `4.24x` C],
+      rotation `2.23` [`2.56x` C / `3.59x` Rust], optics `1.05 ms` [`3.53x` C / `4.43x` Rust], compiled &
+      Python `med/min <= 1.033`, Node jitter disclosed), `color_cie` (`3/3 #1`, CPU 16, 7r, `2.31x` suite
+      geomean: CIEDE2000 `137.90` [`1.80x` C / `1.88x` Rust], CAM16-UCS `40.74` [`2.31x` Rust / `2.33x` C],
+      CCT/Duv `67.55 ms` [`2.94x` Rust / `2.97x` C], all 18 arms `med/min <= 1.017`), `epi_pop` (`3/3 #1`,
+      CPU 16, 7r, `2.30x` suite geomean: `compartment` `59.06` [`1.29x` Rust / `1.29x` C], `leslie` `70.23`
+      [`2.60x` Rust / `2.67x` C], `renewal` `219.64 ms` [`3.62x` C / `3.77x` Rust], all 18 arms
+      `med/min <= 1.011`), `heat_transfer` (`3/3 #1`, CPU 16, 7r, `1.95x` suite geomean: `adi` `3.23`
+      [`1.79x` C], `radiosity` `0.324` [`1.61x` C], `rating` `7.72 ms` [`2.57x` Rust / `2.71x` C], all 18
+      arms `med/min <= 1.069`), `robo` (`3/3 #1`, CPU 40, 5r, `1.61x` suite geomean: RNEA+CRBA `33.36`
+      [`1.81x` C / `2.27x` Rust], ABA+RK4 `50.47` [`1.83x` C / `2.73x` Rust], 7-DOF IK `0.504 ms` [`1.26x`
+      Rust / `1.53x` C], all 18 arms `med/min <= 1.102`), `graph_analytics` (`4/4 #1`, CPU 40 / 8 distinct
+      cores, `1.49x` suite geomean: `PageRank` `36.33` [`2.03x` C / `2.25x` Rust], `Brandes 1c` `75.05`
+      [`1.33x` C], `Brandes 8c` `20.97` [`1.62x` C], `Triangles + k-core + Louvain` `28.06 ms` [`1.12x` C]),
+      `sdp` (`3/3 #1`, CPU 40, 7r x 3, `1.46x` suite geomean: `admm_maxcut48` `11.22` [`1.69x` C / `1.98x`
+      Rust], `ipm_dense20` `4.68` [`1.49x` C / `1.64x` Rust], `psd_proj32` `9.96 ms` [`1.24x` C / `1.32x`
+      Rust], all compiled & Python `med/min <= 1.012`, Node `ipm_dense20` `1.533` disclosed), `spatial`
+      (`3/3 #1`, CPU 12, 7r, `2.11x` suite geomean: `str_50k_box_2k` `5.03` [`2.35x` Rust / `2.36x` C],
+      `str_knn10_2k` `4.03` [`2.20x` Go / `2.31x` C], `bool_64v_200x` `39.66 ms` [`1.83x` Rust / `2.33x` C],
+      all compiled & Python `med/min <= 1.021`, Node jitter disclosed), `stiff_ode` (`4/4 #1`, CPU 50, 7r,
+      `1.82x` suite geomean: `vdp` `2.20` [`1.91x` C], `robertson` `0.64` [`1.50x` C], `brusselator` `8.30`
+      [`2.67x` C / `4.12x` Rust], `akzo50` `29.98 ms` [`1.43x` C], all compiled & Python `med/min <= 1.053`,
+      Node `robertson` `4.286` disclosed), `quantum` (`4/4 #1`, CPU1 12 / CPU8 8-15, 7r x 3, `1.64x` suite
+      geomean: `sv_qft18` `11.90` [`1.80x` C], `sv_qft18_8c` `8.76` [`1.46x` Go / `1.65x` C], `stab_512`
+      `3.73` [`1.01x` C], `dm_noisy6` `1.38 ms` [`2.69x` C]), `spice` (`3/3 #1`, CPU 50, 7r, `1.42x` suite
+      geomean: `mesh` `6.65` [`1.50x` C], `bridge` `5.53` [`1.01x` C / `1.12x` Rust], `ladder` `5.52 ms`
+      [`1.88x` C], all 18 arms `med/min <= 1.149`), `semi_tcad` (`3/3 #1`, CPU 66, 7r, `6.53x` suite
+      geomean: `diode` `1.46` [`3.40x` Rust / `3.69x` C], `mos_grid` `31.97` [`5.26x` C / `5.49x` Rust],
+      `band_grid` `11.54 ms` [`15.61x` C / `18.69x` Rust], all 18 arms `med/min <= 1.025`), `pathfind`
+      (`4/4 #1`, CPU 66, 7r, `3.66x` suite geomean: `grid_astar` `23.55` [`4.55x` C], `grid_jps` `5.09`
+      [`3.11x` C], `road_bidir` `59.13` [`3.54x` C], `road_ch` `40.94 ms` [`3.57x` C], all 20 arms
+      `med/min <= 1.135`), `vision` (`4/4 #1` across 1c & 8c, CPU1 66 / 8 distinct cores, 7r, `3.53x` 1c
+      suite geomean: `gauss` `28.43`/`7.45` [`3.54x` C], `canny` `25.73`/`12.53` [`3.35x` C], `lanczos`
+      `8.47`/`1.80` [`3.08x` C], `cc_harris` `53.78`/`20.73 ms` [`4.23x` C], all 20 1c arms
+      `med/min <= 1.099`, 8c `gauss`/`lanczos` variance disclosed), `cheb` (`3/3 #1`, CPU 66, 7r, `1.40x`
+      suite geomean: `real` `5.97` [`1.03x` C / `1.09x` Rust], `complex` `6.19` [`1.53x` Rust / `2.05x` C],
+      `bvp` `6.66 ms` [`1.73x` C / `1.74x` Rust], all compiled & Python `med/min <= 1.135`, Node `complex`
+      `1.159` disclosed), `struct_frame` (`3/3 #1`, CPU 97, 7r, `3.58x` suite geomean: `static` `0.51`
+      [`4.26x` Rust / `6.49x` C], `modal` `1.82` [`2.23x` Rust / `2.57x` C], `dynamic` `1.67 ms` [`4.84x`
+      Rust / `7.06x` C], all compiled & Python `med/min <= 1.082`, Node `static` `1.284` disclosed),
+      `pv_solar` (`3/3 #1`, CPU 97, 7r, `3.32x` suite geomean: `solar` `6.00` [`1.58x` Rust / `1.64x` C],
+      `diode` `17.24` [`3.74x` Rust / `4.08x` C], `shade-sq` `2.99 ms` [`6.21x` Rust / `6.81x` C], all 18
+      arms `med/min <= 1.018`), `seis_ray` (`3/3 #1`, CPU 97, 7r, `1.81x` suite geomean: `rayleigh` `2.30`
+      [`3.31x` Rust / `4.30x` C], `zoeppritz` `1.61` [`1.04x` C / `1.24x` Rust], `location` `1.25 ms`
+      [`1.73x` Rust / `1.87x` C], all 18 arms `med/min <= 1.034`), `stats_ml` (`6/6 #1` across every phase,
+      CPU 97, 7r, `1.78x` suite geomean: `kmeans` `39.22` [`1.36x` C / `1.64x` Rust], `kd` build `13.52`
+      [`1.01x` Go / `1.08x` C] & query `31.49` [`5.93x` Rust / `5.98x` C], `gbdt` fit `151.67` [`1.24x` Rust
+      / `1.65x` C] & infer `13.79` [`1.39x` Rust / `1.90x` C], `lbfgs` `38.59 ms` [`1.31x` Rust / `1.61x`
+      C], all 25 arms `med/min <= 1.030`), `orbital` (`4/4 #1`, CPU 13, 7r, `1.93x` suite geomean: `kepler`
+      `21.19` [`2.21x` Rust / `2.58x` C], `lambert` `5.30` [`2.36x` Rust / `2.42x` C], `dop853` `43.29`
+      [`1.48x` C / `1.95x` Rust], `yoshida8` `179.69 ms` [`1.77x` C / `1.99x` Rust], all 24 arms
+      `med/min <= 1.030`), `nbody` (`3/3 #1` 1c + 8c BH, CPU 60 / 8 distinct cores, 5r, `2.98x` suite
+      geomean: `bh` `314.93` 1c [`2.86x` Rust / `3.47x` C] & `49.97 ms` 8c, `fmm` `30.26` [`2.21x` C /
+      `2.73x` Rust], `yoshida` `37.53 ms` [`4.20x` Rust / `4.22x` C], all 19 arms `med/min <= 1.026`),
+      `sonar_ray` (`3/3 #1`, CPU 60, 7r, `1.88x` suite geomean: `w0` `1.21` [`1.51x` C / `1.78x` Rust], `w1`
+      `0.125` [`2.60x` C / `2.72x` Rust], `w2` `2.25 ms` [`1.70x` Rust / `1.74x` C], all 18 arms
+      `med/min <= 1.138`), `hydro_pipe` (`3/3 #1`, CPU 22, `7.13x` suite geomean: `pipe` `2.68` [`2.56x` C /
+      `2.78x` Rust], `richards` `6.36` [`3.68x` Rust / `3.68x` C], `well` `1.67 ms` [`38.42x` Rust /
+      `40.27x` C], all 18 arms `med/min <= 1.026`), `echem_battery` (`3/3 #1`, CPU 22, `4.28x` suite
+      geomean: CNLS `1.05` [`3.77x` Rust / `3.87x` C], SPM `1.91` [`4.55x` C / `6.09x` Rust], CV `0.89 ms`
+      [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x`
+      suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust],
+      `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU
+      6, 7 reps, Clang 21.1.0 C ASan+UBSan clean, `1.53x` wall suite geomean: `yaml` `6.30` [`1.41x` C],
+      `toml` `5.84` [`1.83x` C], `xml` `8.24` [`1.31x` C], `markdown` `4.89 ms` [`1.63x` C]), `pelec_motor`
+      (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter
+      `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
+      `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`
+      C / `1.78x` Rust], `interpolate_eval` `0.75` [`2.18x` Rust / `2.21x` C], `projections` `4.51` [`3.81x`
+      C / `4.22x` Rust], all 18 arms `med/min <= 1.041`), `query` (`5/5 #1`, CPU 24, `1.69x` suite geomean:
+      `sql` `38.48` [`2.28x` C-SQLite3], `jsonpath` `29.02` [`2.44x` Go], `graphql` `8.73` [`1.99x` Go],
+      `diff-5pct` `2.86` [`1.06x` GNU diff / `1.35x` C-Myers], `diff-20pct` `9.40` [`1.13x` GNU diff /
+      `1.16x` C-Myers], all 19 arms `med/min <= 1.086`), `ann` (`5/5 #1`, CPU1 24 / 8 distinct physical
+      cores, `1.36x` suite geomean: `hnsw_build` `391.32` [`1.42x` Rust / `1.62x` C], `hnsw_query` `29.60`
+      [`1.37x` Rust / `1.45x` C], `pq16_adc` `36.24` [`1.39x` C / `1.79x` Rust], `exact_1c` `12.90` [`1.72x`
+      C / `1.81x` Rust], `exact_8c` `6.29` [`1.02x` Rust / `1.03x` C], all Alien arms `med/min <= 1.147`),
+      `atmo_met` (`3/3 #1`, CPU 84, `5.11x` suite geomean: `psychro` `32.89` [`7.70x` C / `8.28x` Rust],
+      `sounding` `141.48` [`5.84x` C / `6.15x` Rust], `radiation` `4.21` [`2.96x` C / `3.13x` Rust], all 18
+      arms `med/min <= 1.017`), `sph_xpbd` (`3/3 #1`, CPU 84, `2.62x` suite geomean: `wcsph` `9.74` [`2.57x`
+      C / `2.72x` Rust], `pbf` `27.54` [`2.83x` C / `3.44x` Rust], `xpbd` `17.35` [`2.45x` Rust / `2.48x`
+      C], all 18 arms `med/min <= 1.021`), `mplan` (`3/3 #1`, CPU 84, `2.18x` suite geomean: `reeds_shepp`
+      `21.21` [`2.46x` Rust / `2.86x` C], `rrt_star` `0.72` [`3.64x` Rust / `5.32x` C], `min_snap_3d`
+      `38.88 us` [`1.15x` C / `1.20x` Rust], all 18 arms `med/min <= 1.034`), `bvp_colloc` (`3/3 #1`, CPU
+      84, `1.37x` suite geomean: `suite20` `7.68` [`1.39x` Rust / `1.49x` C], `layer` `4.45` [`1.30x` Rust /
+      `1.49x` C], `abd50` `11.13` [`1.42x` C / `1.62x` Rust], all compiled & Python `med/min <= 1.017`, Node
+      `layer` `1.923` disclosed), `geotech` (`3/3 #1`, CPU 77: `slope` `1.46` [`2.52x` C / `2.59x` Rust],
+      `stress` `4.18` [`2.09x` Go / `2.12x` Rust / `2.39x` C], `column` `0.17` [`5.65x` Rust / `5.96x` C],
+      all 18 arms `med/min <= 1.046`), `proc_eng` (`3/3 #1`, CPU 77: `mesh` `14.37` [`5.06x` Rust / `5.81x`
+      C], `pbr` `2.88` [`1.67x` C / `1.71x` Rust], `packed` `1.90` [`1.09x` C / `1.37x` Rust], all compiled
+      & Python arms `med/min <= 1.021`, Node `packed` `1.242` disclosed), `fem` (`3/3 #1`, CPU 77: `poisson`
+      `12.84` [`2.45x` C / `2.81x` Rust], `elastic` `13.36` [`2.79x` C / `3.11x` Rust], `heat` `14.38`
+      [`2.45x` C / `3.28x` Rust]), `ssm` (`3/3 #1`, CPU 77: `filter` `25.47` [`1.77x` C], `smooth` `47.16`
+      [`1.57x` C], `em` `126.51` [`2.05x` C], all 18 arms `med/min <= 1.079`), `textidx` (`4/4 #1`, CPU 96:
+      `sais` `34.35` [`1.12x` C / `1.18x` Rust], `fm` `44.60` [`1.34x` Rust / `1.36x` Go / `1.59x` C],
+      `myers48` `1.78` [`1.59x` Rust / `1.64x` C], `myers128` `1.79` [`2.08x` Rust / `2.44x` C], all 24 arms
+      `med/min <= 1.056`), `raster` (`2/2 #1`, CPU 96: `bezier_1024_500_kernel` `68.2` [`1.26x` C `86.1` /
+      `1.97x` Go `134.3`], `bezier_1024_500_wall` `75.3` [`1.42x` C `107.3`], all 10 arms
+      `med/min <= 1.085`), `cosmo_star` (`3/3 #1`, CPU 158: `catalog` `29.38` vs Rust `57.33` [`1.95x`] / C
+      `67.02 ms` [`2.28x`], `stars` `36.34` vs Rust `36.53` [`1.01x`] / C `42.67 ms` [`1.17x`], `spectrum`
+      `5.99` vs C `7.84 ms` [`1.31x`], all 18 arms `med/min <= 1.047`), `quant` (`3/3 #1` across both 1c &
+      8c, CPU 144 / 144-151: `asian` 1c `219.5` [`1.79x` C] / 8c `43.9` [`1.48x` C], `psor` 1c `21.4`
+      [`1.29x` Go / `1.58x` C] / 8c `21.3`, `iv` flipped `#1` at 1c `50.1` [`1.08x` C `54.2`] & 8c `9.2`
+      [`1.02x` C `9.4`], all 24 arms `med/min <= 1.042`), `em_fdtd` (`3/3 #1`, CPU 158: `maxwell2d` `24.88`
+      [`1.22x` Rust / `1.29x` C], `maxwell3d` `29.78` [`1.22x` Rust / `1.39x` C], `acoustic2d` 1c `30.56`
+      [`1.19x` Rust / `1.28x` C] / 8c `20.85 ms`, all 21 arms `med/min <= 1.114`), `delaunay` (`3/3 #1`, CPU
+      2, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS, max Alien `med/min = 1.056`, Node `lloyd`
+      jitter disclosed, `1.11x` [`1.108x`] suite geomean: `triangulate_50000` `17.72` [`1.11x` Rust `19.65`
+      / `1.15x` C `20.46`], `locate_50000` `312.34` [`1.16x` C `361.73` / `1.16x` Rust `362.37`],
+      `lloyd_2000_x10` flipped `#1` `10.42 ms` [`1.06x` Rust `11.02` / `1.07x` C `11.14`]), `raytrace`
+      (`3/3 #1`, CPU 128 / 8 distinct cores `127-134`, Clang 23.1.3 sanitizers clean, `1.22x` [`1.221x`]
+      suite geomean: `bvh_build_50k` `40.28` [`1.19x` Rust `47.91` / `1.25x` C `50.46`], `render_1c`
+      `818.75` [`1.12x` Rust `917.99` / `1.19x` C `973.40`], `render_8c` `111.72` [`1.36x` Rust `152.40` /
+      `1.48x` C `165.60`], max Alien `med/min = 1.034`), `md_thermo` (`3/3 #1`, flipped `#1` on `flash`
+      `13.10` vs C `13.78 ms` [`1.05x`] / Rust `15.26 ms` [`1.17x`], `nve` `32.44` vs C `44.74 ms`
+      [`1.38x`], `baoab` `31.32` vs C `40.53 ms` [`1.29x`], all 18 arms `med/min <= 1.031`), `vib_rotor`
+      (`3/3 #1`, CPU 8, 5 rounds, Clang 23.1.3 sanitizers clean, `1.65x` [`1.646x`] suite geomean:
+      `campbell` `6.71` vs C `7.27 ms` [`1.08x`] / Rust `11.23 ms` [`1.67x`], `frf` `7.63` vs C `8.25 ms`
+      [`1.08x`], `srs` `0.41` vs Rust `1.55 ms` [`3.81x`] / C `1.74 ms` [`4.28x`], all 18 arms
+      `med/min <= 1.067`, max Alien `1.020`), `poly2d` (`3/3 #1`, flipped `#1` on `overlay` `5.67` vs C
+      `7.45 ms` [`1.31x`] / Rust `9.14 ms` [`1.61x`], `tri` `6.41` vs C `13.06 ms` [`2.04x`], `offset_obb`
+      `22.90` vs C `67.82 ms` [`2.96x`], all 18 arms `med/min <= 1.083`), `prox_opt` (`3/3 #1`, flipped `#1`
+      on `2d_rof` `10.24` vs C `11.87 ms` [`1.16x`] / Rust `26.65 ms` [`2.60x`], `lasso` `4.94` vs C
+      `8.93 ms` [`1.81x`], `1d_tv_simplex` `24.37` vs Rust `44.22` / C `50.62 ms` [`1.81x`/`2.08x`], all
+      Alien `med/min <= 1.037`), `stoch` (`5/5` decisive `#1` across 1c & 8c on distinct physical cores:
+      `sde4d` 1c `77.01` vs Rust `89.94` [`1.17x`] / C `172.25 ms` [`2.24x`], `sde4d` 8c `13.01` vs Rust
+      `15.59` [`1.20x`] / C `36.33 ms` [`2.79x`], `ssa200` `16.75` vs Go `26.69` / C `26.86 ms`
+      [`1.59x`/`1.60x`], `oufpt` 1c `77.98` vs Rust `123.98` / C `140.09 ms`, `oufpt` 8c `10.19` vs C
+      `20.59 ms` [`2.02x`]), `physics2d` (`1/1 #1` on wall time, CPU 74, 7r, `1.91x` suite geomean, all 6
+      arms `med/min <= 1.122`: `lane_500` `8.00` vs Rust `15.25` [`1.91x`] / C `20.62 ms` [`2.58x`];
+      peak RSS `2,656 KiB` vs C `1,360` / Rust `1,332` / Go `6,696` / Python `10,824 KiB`), `regcsv`
+      (`6/6 #1` across eligible arms, CPU 154, 9 reps, `2.23x` suite geomean: `regex-scan` `31.11` [`3.81x`
+      Rust / `7.85x` C], `regex-cap` `23.02` [`5.28x` C / `8.48x` Rust], `regex-redos` `0.60` [`1.10x` C
+      CPU], `csv` `31.49` [`1.13x` C], `template` `3.53` [`4.43x` Go], `datetime` `20.50 ms` CPU [`1.15x`
+      C]), `ddg` (`3/3 #1`, CPU 60, 7r, `1.39x` suite geomean, all 18 arms `med/min <= 1.036`:
+      `cotan_meyer_curvature_10242` `2,792` vs C `3,492` [`1.25x`] / Rust `3,602 us` [`1.29x`], `heat_2562`
+      `3,346` vs C `4,593` [`1.37x`] / Rust `8,630 us` [`2.58x`], `mean_curvature_flow_5x2562` `5,467` vs C
+      `8,546` [`1.56x`] / Rust `13,579 us` [`2.48x`]), `gopt` (`3/3 #1`, CPU 77: `cmaes` `14.82` [`1.20x`
+      Rust / `1.30x` C], `shade` `14.48` [`1.20x` Rust / `1.26x` C], `direct` `2.54` [`1.05x` C / `1.09x`
+      Rust], all 18 arms `med/min <= 1.078`), `turbo_cycle` (`3/3 #1`, CPU 74, 7r, `5.70x` suite geomean,
+      all 18 arms `med/min <= 1.054`: `turbofan` `1.124` [`3.49x` C / `3.52x` Rust], `axial_stack` `0.493`
+      [`3.03x` Rust / `3.26x` C], `nozzle_map` `2.250 ms` [`17.46x` C / `18.62x` Rust]), `sig_stats`
+      (`3/3 #1`, CPU 84, 5r, `2.90x` suite geomean, compiled & NumPy `med/min <= 1.072`, Node `ica` `1.369`
+      disclosed: `spectral` `4.44` [`1.92x` C / `2.12x` Rust], `ar` `6.43` [`1.68x` Rust / `1.69x` C], `ica`
+      `6.65 ms` [`2.25x` NumPy / `7.55x` C / `7.75x` Rust]), `survival` (`3/3 #1`, CPU 52, 7r, `4.68x` suite
+      geomean, all 18 arms `med/min <= 1.093`: `km_logrank` `5.24` [`11.71x` Rust / `12.17x` C], `cox_efron`
+      `30.94` [`3.01x` C / `3.82x` Rust], `weibull_aft_cindex` `15.45 ms` [`2.90x` C / `3.71x` Rust]),
+      `geodesy` (`3/3 #1`, CPU 74, 7r, `1.68x` suite geomean, all 18 arms `med/min <= 1.024`: `inverse`
+      `43.03` [`1.33x` Rust / `1.34x` C], `utm` `72.89` [`2.74x` C / `3.02x` Rust], `ecef` `41.69 ms`
+      [`1.31x` Rust / `1.31x` C]), `nlp_opt` (`3/3 #1`, CPU 96, 7r, `2.52x` suite geomean, all 18 arms
+      `med/min <= 1.028`: `hs` `33.84` [`1.16x` C / `2.29x` Rust], `ctrl` `18.19` [`6.08x` C / `6.79x`
+      Rust], `pack` `27.64 ms` [`2.26x` C / `2.78x` Rust]), `cas_poly` (`3/3 #1`, CPU 84, 7r, `5.06x` suite
+      geomean, all 18 arms `med/min <= 1.075`: `sturm_64` `11.651` [`4.50x` Go / `7.03x` Rust / `9.41x` C],
+      `gcd_resultant_100` `5.698` [`14.24x` C / `23.11x` Rust], `reduced_bases` `0.105 ms` [`2.01x` Rust /
+      `10.10x` C]), `sysid` (`3/3 #1`, CPU 52, 7r, `7.18x` suite geomean, all 18 arms `med/min <= 1.106`:
+      `dmd` `2.52` [`4.32x` C / `4.82x` Rust], `sindy` `1.38` [`28.28x` Rust / `29.02x` C], `subspace`
+      `1.43 ms` [`3.03x` C / `3.52x` Rust]), `raft` (`1/1 #1`, CPU 150, `commit100k` `61.84 ms` kernel
+      [`1.34x` Go `82.80` / `1.42x` C `87.79` / `1.94x` Rust `119.99`], `189.81 ms` wall, all 6 arms
+      `med/min <= 1.032`), and `ot` (`3/3 #1` vs C/Rust/Go/Node, CPU 96, 7r, `8.90x` suite geomean vs best
+      native: `sinkhorn` `5.90` [`14.98x` Rust / `16.60x` C], `emd` `0.610` [`10.24x` Rust / `10.93x` C],
+      `barycenter` `30.27 ms` [`4.60x` C / `4.75x` Rust; trails NumPy OpenBLAS `27.84 ms` by `+8.7%`,
+      disclosed]).
+    - **Disclosed algorithmic or comparator differences (core +
+      [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):** `cfd` (`3/3 #1`, CPU 24 / 8c
+      `24,162,22,70,38,112,150,160`, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 19 arms
+      `med/min <= 1.058`, `7.45x` suite geomean: `cylinder` `32.76` 1c [`168.8 MLUPS`, `17.73x` C / `18.31x`
+      Rust; scalar reference loop structure disclosed] / `19.65 ms` 8c [`281.4 MLUPS`], `cavity` `104.44`
+      [`5.73x` Rust / `7.16x` C], `taylor` `10.53 ms` [`4.07x` Rust / `4.72x` C]), `cone` (CPU 154, 7r, GCC
+      15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `2.90x` suite geomean: `portfolio` `16.12` [`6.83x`
+      Rust / `7.28x` C], `ball` `3.70` [`2.25x` Rust / `2.86x` C], `qp` `0.540 ms` [`1.59x` Rust / `1.64x`
+      C]; Alien homogeneous primal-dual IPM with auto dense-to-CSR KKT vs ADMM baselines disclosed),
+      `combopt` (`4/4 #1`, CPU 96, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `5.35x` suite
+      geomean: `max-flow` `1.106` vs C `1.753 ms` [`1.59x`] and `assignment` `2.115` vs C `11.804 ms`
+      [`5.58x`], while `min-cost` `4.044` vs C `60.359 ms` [`14.93x`] uses 256-bucket Dial Dijkstra + ZKW
+      blocking-flow DFS and `milp` `0.205` vs C `1.270 ms` [`6.19x`] uses zero-alloc exact 0/1 binary
+      search), `bio` (`3/3 #1`, CPU 74, 5r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled &
+      Python `med/min <= 1.012`, Node `fastq_minimizers` `1.152` disclosed, `2.90x` suite geomean: `myers`
+      `66.12` [`2.32x` Rust / `2.50x` C] and `fastq_minimizers` `37.61 ms` [`1.36x` C / `2.35x` Rust] are
+      matched-algorithm `#1` wins, while `sw` `191.12 ms` [`7.72x` Rust / `12.28x` C] uses 32-way AVX-512BW
+      striped DP in Alien vs scalar DP in C/Rust/Go), `automata` (`4/4 #1`, CPU 24, 7r, GCC 15.2.1 + Clang
+      21.1.0 C ASan+UBSan+LSan PASS, compiled & Python `med/min <= 1.079`, Node `fst` `1.199` disclosed,
+      `5.65x` suite geomean, no Rust arm: `sa` `41.66` [`1.94x` C], `fm` `2.00` [`2.48x` C], `ac` `2.53`
+      [`6.26x` C], `fst` `36.12 ms` [`33.98x` C; FST vs flat-array baseline disclosed]), `netflow` (CPU 54,
+      7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, compiled & Python `med/min <= 1.081`, Node `hk`
+      `1.160` disclosed, `3.43x` suite geomean: matched `dinic` `4.34` [`3.05x` C], `mincost` `14.96`
+      [`5.03x` C], `jv` `0.836 ms` [`5.38x` C]; warm-start disclosed `hk` `0.916` [`3.00x` C], `blossom`
+      `0.036` [`1.52x` C], `match` `1.73 ms` [`4.31x` C]), `pcloud` (CPU 54, 7r, GCC 15.2.1 + Clang 21.1.0 C
+      ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.029`, `2.51x` suite geomean: matched `kd` `30.00`
+      [`1.60x` C / `1.75x` Rust], `plane_icp` `22.33` [`7.89x` C / `9.34x` Rust]; `pca_normals` `15.04 ms`
+      [`1.25x` C / `1.39x` Rust, radius-certified 3D grid disclosed]), `peg` (memo-free FastPlan VM, CPU 96,
+      GCC 15.2.1 + Clang 21.1.0 sanitizers pass: `json_2m` `19.8 ms` [`1.41x` C `27.9`], `arith_500k`
+      `13.1 ms` [`1.48x` C `19.4`]), `power_grid` (CPU 16, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan
+      PASS, all 18 arms `med/min <= 1.094`, `1.67x` suite geomean: AC NR `6.04` [`2.49x` C, sparse AMD-LU],
+      DC PTDF/LODF `0.140` [`1.35x` C, matched dense], fault sweep `0.398 ms` [`1.39x` C, sparse AMD-LU]),
+      `cryst_xrd` (`w0` windowed recurrence; `w1` is Active WIP below), `comp_lam` (`w2` Pade `[6/6]`;
+      `w0` is Active WIP below), `specfn` (CPU 70, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean,
+      all 18 arms `med/min <= 1.016`, `1.75x` suite geomean: Bessel `31.13` [`1.32x` Rust / `1.34x` C],
+      Elliptic `66.31` [`1.93x` C / `1.97x` Rust], Other `40.47 ms` [`2.08x` C / `2.16x` Rust];
+      upgraded Alien kernels vs `emit_arms.py` `ADAPTERS` disclosed), `mvg` (`3/3 #1`, CPU 52, 7r, GCC
+      15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.021`, `3.40x` suite geomean:
+      matched `schur_ba` `7.01` [`1.35x` Rust / `1.66x` C] and `lo_ransac` `2.02` [`16.98x` C / `17.04x`
+      Rust], while `epnp_lm` `14.09 ms` [`1.71x` C / `1.96x` Rust] uses `12x12` Gram + Cholesky inverse
+      iteration), `quad_nd` (CPU 92, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled & Python
+      `med/min <= 1.036`, Node `qags_500` `1.238` disclosed, `1.54x` suite geomean: `qags_500` `1.81` [macro
+      rewrite, `1.84x` Rust / `1.86x` C], `qawo_200` `0.70` [`1.39x` C / `1.62x` Rust], `hcubature_3d4d`
+      `6.96 ms` [`1.43x` C / `1.86x` Go / `2.10x` Rust]), `rheo_poly` (`3/3 #1`, CPU 60, 7r, GCC 15.2.1 +
+      Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.065`, `3.43x` suite geomean: matched
+      `startup` `4.52 ms` [`1.22x` Rust `5.51` / `1.95x` C `8.82`], while `chain` `6.76` [`6.15x` C `41.54`]
+      uses Euler-Maclaurin tail and `flow` `3.33 ms` [`5.40x` Rust `18.01` / `9.46x` C `31.54`] uses
+      closed-form `a=2,n=0.5` pipe integral), `milp` (`3/3 #1` sweep, CPU `140`, 7 rounds, GCC 15.2.1 +
+      Clang 21.1.0 C ASan+UBSan+LSan clean, `2.21x` [`2.207x`] suite geomean vs best native / `3.41x` vs C:
+      `knapsack` flipped `#1` `0.00807 ms` [`1.76x` Rust `0.01424` / `6.47x` Go / `6.48x` C], `facility`
+      `0.03632 ms` [`2.75x` C / `5.91x` Rust], `cover` `0.01843 ms` [`2.22x` C / `3.98x` Rust];
+      lazy binary upper-bound cap vs materialized bound rows disclosed with exact objective & LP node-count
+      parity), and `wavelet` (`cwt_morlet` 1c uses band-limited IFFT stage pruning; `cwt_morlet_8c` is
+      Active WIP below).
+    - **Additional sweeps (busy-host capture pending quiet-window re-verification):** `prob` (`4/4 #1` clean
+      sweep, CPU `156 / 156-159`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS, `1.30x` [`1.298x`]
+      suite geomean vs best native: `hmm` `47.95` [`1.69x` C `80.93` / `1.73x` Rust `83.06`], `bn` `5.37`
+      [`1.17x` Rust `6.29` / `1.18x` C `6.33`], `hmc1` `11.88` [`1.33x` Rust `15.84` / `1.41x` C `16.73`],
+      `hmc4` flipped `#1` `8.76 ms` [`1.08x` C `9.44` / `1.24x` Rust `10.87`]; busy-host capture load
+      `81-87` disclosed) and `arrow_ipc` (`10/10 #1` clean sweep vs PyArrow 26.0.1, `2.98x` [`2.979x`]
+      geomean, cores `22-29`, 7r x 5i: read file plain `0.072` vs `0.520 ms` [`7.22x`],
+      `read file via OSFile (plain)` flipped `#1` `13.40` vs `14.05 ms` [`1.05x`], read mem plain `0.036` vs
+      `0.040 ms` [`1.11x`], validated mem plain read `0.754` vs `25.74 ms` [`34.14x`], read file LZ4 `18.29`
+      vs `22.44 ms` [`1.23x`], read mem LZ4 `4.62` vs `13.01 ms` [`2.82x`], read file ZSTD `22.20` vs
+      `31.89 ms` [`1.44x`], read mem ZSTD `11.25` vs `29.83 ms` [`2.65x`], write plain `3.07` vs `12.20 ms`
+      [`3.97x`], write LZ4 `25.66` vs `94.11 ms` [`3.67x`]; busy-host capture load `68-81` disclosed).
     - **Active WIP (optimization in progress, 16 tracked core & [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) suites; plus 1 within-3% near-tie-only suite: `audio`):**
       - **Near-tie only (`<= 3%`, 1 suite):** `audio` (CPU `92` / 16 threads, 5r x 5, all 11 arms `med/min <= 1.021`, vs `soundfile`/`libFLAC`: 1c encode `#1` on level 5 `78.35` vs `82.68 ms` [`1.06x`] and level 8 `108.95` vs `217.45 ms` [`2.00x`], 1c decode no-MD5 `#1` `48.84` vs `64.89 ms` [`1.33x`], 16c decode `19.34` no-MD5 / `35.63 ms` MD5 and 16c encode `19.22` L5 / `19.54 ms` L8; 1c MD5-verified decode cut `-8.3%` to `65.71` vs `64.89 ms`, `+1.27%` near-tie).
-      - **Active WIP (optimization in progress, 16 tracked stdlib & scicomp suites):** `sparse_direct` (CPU `43`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS [`c_sanitizer_pass: true`], `1.13x` [`1.128x`] suite geomean vs best native: `eig10k` `#1` `96.54` [`1.41x` C `136.14` / `1.64x` Rust `158.79`], `svds2k` `#1` `12.51` [`1.19x` C `14.87` / `1.40x` Rust `17.53`]; `chol64` `5.57 ms` beats Go `7.39 ms` [`1.33x`] while trailing C `4.77 ms` [`+16.8%`] & Rust `5.39 ms` [`+3.3%`] **WIP**), `netarch` (CPU `60`, 9 reps, GCC 15.2.1, all 27 arms `med/min <= 1.045`, `1.40x` `#1` suite geomean vs best native: `asn1` `#1` `37.64` [`1.95x` C `73.54`], `http1` `#1` `10.38` [`1.16x` C `12.06`], `zip-store` `#1` `28.39` [`1.62x` C `45.86`], `zip-deflate` `#1` `93.65 ms` [`2.64x` Go `246.81` / `3.01x` C `281.57`]; `dns` `18.77` trails C `18.03 ms` [`+4.1%`] and `tar` `27.44` trails C `21.83 ms` [`+25.7%`], **WIP (optimization in progress)**; C sanitizers skipped due to system `libcrypto`/`libarchive`), `cryst_xrd` (CPU `152`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled & NumPy `med/min <= 1.046`, Node `w2` `1.181` disclosed, `3.59x` suite geomean: `w0` `8.668` [`24.32x` Go / `29.46x` C, disclosed windowed recurrence] and `w2` `3.613 ms` `#1` [`2.10x` Rust / `2.12x` C]; `w1` `1.259 ms` beats C `1.502` [`1.19x`] & Go `2.420` [`1.92x`] while trailing Rust `1.141 ms` [`+10.3%`], **WIP (optimization in progress)**), `cp` (`2/3 #1`, CPU `23`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers clean, max Alien `med/min = 1.077`, all 18 arms `<= 1.179`, **`2.14x`** [`2.136x`] `#1` suite geomean: `sudoku` **`20.54 ms`** [`9.61x` C `197.31` / `12.04x` Go `247.31` / `12.12x` Rust `248.87`], `queens` `#1` **`5.11 ms`** [`1.02x` Rust `5.21` / `1.07x` C `5.47` / `1.20x` Go `6.16`]; process-startup-included `job` **`3.77 ms`** [beats Rust `3.93` & Go `4.19 ms`, `+0.6%` / `21 us` near-tie vs C `3.75 ms`] **WIP**), `bayes_nuts` (`5/6 #1`, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, CPU `48 / 48-51`, 7 rounds, all 36 arms `med/min <= 1.073`, max Alien `1.017`, `1.14x` [`1.136x`] `#1` suite geomean vs best native / `1.61x` [`1.605x`] vs C: `smc` `#1` `3.33` [`1.56x` Rust `5.20` / `1.62x` C `5.39`], `advi` `#1` `4.68` [`1.33x` Rust `6.23` / `1.56x` C `7.28`], `logit1` `#1` `23.23` [`1.29x` Rust `30.05` / `1.85x` C `42.99`], `gauss1` `#1` `7.82` [`1.13x` Rust `8.84` / `2.01x` C `15.75`], `logit4` flipped `#1` `11.18` [`1.02x` Rust `11.35` / `1.40x` C `15.70`]; `gauss4` `4.69` [beats C `6.08` by `1.30x`, trails Rust `3.27 ms` by `+43.5%`] **WIP**), `smt` (`2/3 #1`, CPU `80`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, Alien/C/Go/Python `med/min <= 1.133`, max Alien `1.097`, Rust `lra` `1.173` & Node `euf` `1.217` disclosed, **`1.02x`** [`1.016x`] `#1` suite geomean vs best native & C / `1.06x` Rust / `1.15x` Go: `euf` flipped `#1` **`5.36 ms`** [`1.03x` C `5.52` / `1.07x` Rust `5.75` / `1.25x` Go `6.73`], `lra` flipped `#1` **`4.07 ms`** [`1.08x` C `4.38` / `1.13x` Go `4.60` / `1.13x` Rust `4.61`]; `combined` `4.16 ms` [beats Go `4.50`, trails C `3.94 ms` by `+5.6%` & Rust `4.04 ms` by `+2.9%`] **WIP**), `mat_constit` (CPU `140`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, compiled & NumPy `med/min <= 1.026`, Node jitter `1.505-3.518` disclosed, `1.24x` [`1.239x`] suite geomean: `w0` Ogden `1.91` vs C `3.27` [`1.71x`] / Rust `4.11 ms` [`2.15x`] `#1` and `w2` Prony `7.33` vs C `9.28` [`1.27x`] / Rust `10.46 ms` [`1.43x`] `#1`; `w1` J2 `2.49` beats Go `3.33` [`1.34x`] while trailing C `2.18` [`+14.2%`] / Rust `2.37 ms` [`+5.0%`], **WIP (optimization in progress)**), `comp_lam` (CPU `70`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, all 18 arms `med/min <= 1.036`, `2.42x` suite geomean vs best native: `w1` `0.36 ms` [`6.36x` Rust / `6.41x` C] and `w2` `2.15 ms` [`2.67x` Rust / `2.67x` C] `#1`; `w0` `3.30` beats C `3.90 ms` [`1.18x`], trails Rust `2.76 ms` [`+19.6%`] **WIP (optimization in progress)**), `dist_copula` (CPU `136`, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, all 18 arms `med/min <= 1.016`: `copula_mle` `#1` at `409.53` vs Rust `529.59` [`1.29x`] / C `553.10 ms` [`1.35x`]; `mvn` `539.88` beats C `580.52` / Rust `586.89` while trailing Go `521.74 ms` [`+3.5%`] and `evt_mle` `330.07` vs Rust `315.40` / C `319.64 ms` **WIP**), `h2_ws` (CPU `4`, 9 rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan clean, all 36 arms `med/min <= 1.090`, max Alien `1.036`, `1.02x` [`1.020x`] wall / `1.45x` [`1.446x`] codec suite geomean vs best native: `hpack` `#1` at `62.97` codec / `63.87` wall [`1.06x` C `66.76`/`67.68`, `1.23x` Rust], `h2frames` `#1` wall at `15.57` [`1.02x` C `15.91` / `1.03x` Rust `15.97`] with `5.79` codec [`+2.7%` vs C `5.63` / `+3.3%` vs Rust `5.60`], and `ws` `#1` codec at `19.20 ms` [`2.95x` Rust `56.61` / `3.02x` C `57.92`, `192.5 MiB` RSS] with `98.50 ms` wall [`+1.1%` vs C `97.41` / `+1.9%` vs Rust `96.65`], **WIP**), `hash_sketch` (commits `029b991008` and `83898492d1` optimized [`lib/query/sketch_fast.aln`](../lib/query/sketch_fast.aln), while checked-in [`bench/hash_sketch/results.json`](../bench/hash_sketch/results.json) awaits a 6-arm `cargo` + pinned `xxhash.h` refresh for `bloom`, `cms`, `hll` **WIP**), `parquet` (`9/11` `#1` vs PyArrow 26.0.1 8c [`1.99x` (`1.987x`) geomean] and `9/11` `#1` 1c [`1.42x` geomean], cores `116 / 116-123`, 5 reps, 1c Alien `med/min <= 1.11`, 8c `zstd:i` Alien `1.28` & PyArrow 8c variance disclosed: `plain:s` `3.95` vs `29.84 ms` [`7.56x`; 1c `16.30` vs `57.82 ms`, `3.55x`], `plain:all` `13.11` vs `23.25 ms` [`1.77x`], `snappy:all` `32.48` vs `47.61 ms` [`1.47x`], `dict:i` flipped `#1` `3.18` vs `6.27 ms` [`1.97x`], `dict:all` `13.07` vs `30.99 ms` [`2.37x`], `zstd:all` 8c flipped `#1` `46.40` vs `47.37 ms` [`1.02x`]; `snappy:i` 8c `5.57` vs `5.34 ms` [`+4.3%`; 1c `2.09x`], `zstd:i` 8c `12.73` vs `11.40 ms` [`+11.7%`, min `9.96` beats `10.18 ms`] & 1c `38.26` vs `35.24 ms` [`+8.6%`], and `zstd:all` 1c `222.78` vs `204.00 ms` [`+9.2%`] remain **WIP (optimization in progress)**), `zstd` (CPU `152`, 7r x 15i: pure-Alien decoder **`1.116x` `#1`** geomean vs C `libzstd 1.5.5` `dctx` / **`1.118x`** vs `alloc` with **`8/9 #1`**, `0.00 B/iter` steady-state allocation via reusable `ZCtx`, `int64_col_l3_nocheck` `1,064.1 MB/s` [`1.391x` `#1`], `source_l3_check` `3,624 MB/s` [`1.105x` `#1`], `source_l3_nocheck` `4,561 MB/s` [`1.082x` `#1`], `match_heavy_l3_nocheck` `14,668 MB/s` [`1.097x` `#1`]; sole trailing row `pages_64k_l3_nocheck` `2,469.5 MB/s` [`0.984x`] **WIP (optimization in progress)**), `scicomp` (CPU `152` / `152-159`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS on all 7 workloads, `6/7 #1`, `1.19x` suite geomean vs best native: `pcg_poisson200` `53.80` [`2.49x` C / `2.79x` Rust / `2.02x` SciPy], `spline_100k` `3.21` [`1.59x` C / `1.77x` Rust], `vdp_rodas3` `0.95` [`1.09x` C / `1.15x` Rust], `quad_1000` `2.28` [`1.18x` Rust / `1.62x` C], `lorenz_rk45` `5.46` [`1.24x` Rust / `1.45x` C], and `spmv_1c` `12.56` [`1.00x` C `12.59` / `1.09x` SciPy `13.69`]; `spmv_8c` `7.54` beats Go `12.75` & Rust `20.88` while trailing C OpenMP `4.10 ms`, **WIP (optimization in progress)**), `wavelet` (CPU `140` / `140-147`, 7r x 3, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `1.23x` [`1.232x`] suite geomean vs best native / `1.42x` C / `1.42x` Rust: `cdf97_2d` `#1` `9.97` [`1.50x` Rust `14.96` / `1.68x` C `16.71`], `cdf97_2d_8c` `#1` `10.12` [`1.76x` Go `17.85` / `1.87x` C `18.94` / `2.10x` Rust `21.29`], `cwt_morlet` flipped `#1` `12.25 ms` [`1.28x` C `15.70` / `1.68x` Rust `20.54`, disclosed IFFT pruning]; `dwt1d` `6.61` [beats C `11.00` & Go `11.88`, `+2.4%` near-tie vs Rust `6.45 ms`] and `cwt_morlet_8c` `7.73` [beats Rust `8.56` & Go `9.65`, trails C `6.64 ms` by `+16.5%`], **WIP (optimization in progress)**; `results.json` omits serialized checksums, see [`bench/wavelet/README.md`](https://github.com/alienlang/alien-sci/blob/main/bench/wavelet/README.md)), and `tsdb` (CPU `43` / `43,44,45,48,55,56,78,92`, 9r x 5, GCC 15.2.1 + Clang 23.1.3 sanitizers clean, all 18 1c arms `med/min <= 1.118`, max Alien 1c `1.045`, 8c `alien-par` `1.274` disclosed, `1.29x` [`1.285x`] `#1` suite geomean vs best native: `decompress` `#1` at `7.44` [`1.24x` C `9.23` / `1.26x` Rust `9.37` / `1.36x` Go `10.13 ms`], `query` 8c `alien-par` `#1` `2.23` [`2.28x` C 1c `5.09` / `2.86x` Rust `6.38 ms`]; 1c `compress` `7.06` [beats Rust `8.15` & Go `10.81 ms`, trails C `5.30 ms`] and `query` 1c `8.27` [beats Go `8.49 ms`, trails C `5.09` / Rust `6.38 ms`] **WIP**).
+      - **Active WIP (optimization in progress, 16 tracked stdlib & scicomp suites):** `sparse_direct` (CPU
+        `43`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers PASS [`c_sanitizer_pass: true`], `1.13x`
+        [`1.128x`] suite geomean vs best native: `eig10k` `#1` `96.54` [`1.41x` C `136.14` / `1.64x` Rust
+        `158.79`], `svds2k` `#1` `12.51` [`1.19x` C `14.87` / `1.40x` Rust `17.53`]; `chol64` `5.57 ms`
+        beats Go `7.39 ms` [`1.33x`] while trailing C `4.77 ms` [`+16.8%`] & Rust `5.39 ms` [`+3.3%`]
+        **WIP**), `netarch` (CPU `60`, 9 reps, GCC 15.2.1, all 27 arms `med/min <= 1.045`, `1.40x` `#1`
+        suite geomean vs best native: `asn1` `#1` `37.64` [`1.95x` C `73.54`], `http1` `#1` `10.38` [`1.16x`
+        C `12.06`], `zip-store` `#1` `28.39` [`1.62x` C `45.86`], `zip-deflate` `#1` `93.65 ms` [`2.64x` Go
+        `246.81` / `3.01x` C `281.57`]; `dns` `18.77` trails C `18.03 ms` [`+4.1%`] and `tar` `27.44` trails
+        C `21.83 ms` [`+25.7%`], **WIP (optimization in progress)**; C sanitizers skipped due to system
+        `libcrypto`/`libarchive`), `cryst_xrd` (CPU `152`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 C
+        ASan+UBSan+LSan PASS, compiled & NumPy `med/min <= 1.046`, Node `w2` `1.181` disclosed, `3.59x`
+        suite geomean: `w0` `8.668` [`24.32x` Go / `29.46x` C, disclosed windowed recurrence] and `w2`
+        `3.613 ms` `#1` [`2.10x` Rust / `2.12x` C]; `w1` `1.259 ms` beats C `1.502` [`1.19x`] & Go `2.420`
+        [`1.92x`] while trailing Rust `1.141 ms` [`+10.3%`], **WIP (optimization in progress)**), `cp`
+        (`2/3 #1`, CPU `23`, 7 rounds, GCC 15.2.1 + Clang 23.1.3 sanitizers clean, max Alien
+        `med/min = 1.077`, all 18 arms `<= 1.179`, **`2.14x`** [`2.136x`] `#1` suite geomean: `sudoku`
+        **`20.54 ms`** [`9.61x` C `197.31` / `12.04x` Go `247.31` / `12.12x` Rust `248.87`], `queens` `#1`
+        **`5.11 ms`** [`1.02x` Rust `5.21` / `1.07x` C `5.47` / `1.20x` Go `6.16`]; process-startup-included
+        `job` **`3.77 ms`** [beats Rust `3.93` & Go `4.19 ms`, `+0.6%` / `21 us` near-tie vs C `3.75 ms`]
+        **WIP**), `bayes_nuts` (`5/6 #1`, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, CPU `48 / 48-51`, 7
+        rounds, all 36 arms `med/min <= 1.073`, max Alien `1.017`, `1.14x` [`1.136x`] `#1` suite geomean vs
+        best native / `1.61x` [`1.605x`] vs C: `smc` `#1` `3.33` [`1.56x` Rust `5.20` / `1.62x` C `5.39`],
+        `advi` `#1` `4.68` [`1.33x` Rust `6.23` / `1.56x` C `7.28`], `logit1` `#1` `23.23` [`1.29x` Rust
+        `30.05` / `1.85x` C `42.99`], `gauss1` `#1` `7.82` [`1.13x` Rust `8.84` / `2.01x` C `15.75`],
+        `logit4` flipped `#1` `11.18` [`1.02x` Rust `11.35` / `1.40x` C `15.70`]; `gauss4` `4.69` [beats C
+        `6.08` by `1.30x`, trails Rust `3.27 ms` by `+43.5%`] **WIP**), `smt` (`2/3 #1`, CPU `80`, 7 rounds,
+        GCC 15.2.1 + Clang 21.1.0 sanitizers clean, Alien/C/Go/Python `med/min <= 1.133`, max Alien `1.097`,
+        Rust `lra` `1.173` & Node `euf` `1.217` disclosed, **`1.02x`** [`1.016x`] `#1` suite geomean vs best
+        native & C / `1.06x` Rust / `1.15x` Go: `euf` flipped `#1` **`5.36 ms`** [`1.03x` C `5.52` / `1.07x`
+        Rust `5.75` / `1.25x` Go `6.73`], `lra` flipped `#1` **`4.07 ms`** [`1.08x` C `4.38` / `1.13x` Go
+        `4.60` / `1.13x` Rust `4.61`]; `combined` `4.16 ms` [beats Go `4.50`, trails C `3.94 ms` by `+5.6%`
+        & Rust `4.04 ms` by `+2.9%`] **WIP**), `mat_constit` (CPU `140`, 7 rounds, GCC 15.2.1 + Clang 21.1.0
+        sanitizers clean, compiled & NumPy `med/min <= 1.026`, Node jitter `1.505-3.518` disclosed, `1.24x`
+        [`1.239x`] suite geomean: `w0` Ogden `1.91` vs C `3.27` [`1.71x`] / Rust `4.11 ms` [`2.15x`] `#1`
+        and `w2` Prony `7.33` vs C `9.28` [`1.27x`] / Rust `10.46 ms` [`1.43x`] `#1`; `w1` J2 `2.49` beats
+        Go `3.33` [`1.34x`] while trailing C `2.18` [`+14.2%`] / Rust `2.37 ms` [`+5.0%`], **WIP
+        (optimization in progress)**), `comp_lam` (CPU `70`, 7 rounds, GCC 15.2.1 + Clang 21.1.0 sanitizers
+        clean, all 18 arms `med/min <= 1.036`, `2.42x` suite geomean vs best native: `w1` `0.36 ms` [`6.36x`
+        Rust / `6.41x` C] and `w2` `2.15 ms` [`2.67x` Rust / `2.67x` C] `#1`; `w0` `3.30` beats C `3.90 ms`
+        [`1.18x`], trails Rust `2.76 ms` [`+19.6%`] **WIP (optimization in progress)**), `dist_copula` (CPU
+        `136`, GCC 15.2.1 + Clang 21.1.0 sanitizers clean, all 18 arms `med/min <= 1.016`: `copula_mle` `#1`
+        at `409.53` vs Rust `529.59` [`1.29x`] / C `553.10 ms` [`1.35x`]; `mvn` `539.88` beats C `580.52` /
+        Rust `586.89` while trailing Go `521.74 ms` [`+3.5%`] and `evt_mle` `330.07` vs Rust `315.40` / C
+        `319.64 ms` **WIP**), `h2_ws` (CPU `4`, 9 rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan clean, all
+        36 arms `med/min <= 1.090`, max Alien `1.036`, `1.02x` [`1.020x`] wall / `1.45x` [`1.446x`] codec
+        suite geomean vs best native: `hpack` `#1` at `62.97` codec / `63.87` wall [`1.06x` C
+        `66.76`/`67.68`, `1.23x` Rust], `h2frames` `#1` wall at `15.57` [`1.02x` C `15.91` / `1.03x` Rust
+        `15.97`] with `5.79` codec [`+2.7%` vs C `5.63` / `+3.3%` vs Rust `5.60`], and `ws` `#1` codec at
+        `19.20 ms` [`2.95x` Rust `56.61` / `3.02x` C `57.92`, `192.5 MiB` RSS] with `98.50 ms` wall [`+1.1%`
+        vs C `97.41` / `+1.9%` vs Rust `96.65`], **WIP**), `hash_sketch` (commits `029b991008` and
+        `83898492d1` optimized [`lib/query/sketch_fast.aln`](../lib/query/sketch_fast.aln), while checked-in
+        [`bench/hash_sketch/results.json`](../bench/hash_sketch/results.json) awaits a 6-arm `cargo` +
+        pinned `xxhash.h` refresh for `bloom`, `cms`, `hll` **WIP**), `parquet` (`9/11` `#1` vs PyArrow
+        26.0.1 8c [`1.99x` (`1.987x`) geomean] and `9/11` `#1` 1c [`1.42x` geomean], cores `116 / 116-123`,
+        5 reps, 1c Alien `med/min <= 1.11`, 8c `zstd:i` Alien `1.28` & PyArrow 8c variance disclosed:
+        `plain:s` `3.95` vs `29.84 ms` [`7.56x`; 1c `16.30` vs `57.82 ms`, `3.55x`], `plain:all` `13.11` vs
+        `23.25 ms` [`1.77x`], `snappy:all` `32.48` vs `47.61 ms` [`1.47x`], `dict:i` flipped `#1` `3.18` vs
+        `6.27 ms` [`1.97x`], `dict:all` `13.07` vs `30.99 ms` [`2.37x`], `zstd:all` 8c flipped `#1` `46.40`
+        vs `47.37 ms` [`1.02x`]; `snappy:i` 8c `5.57` vs `5.34 ms` [`+4.3%`; 1c `2.09x`], `zstd:i` 8c
+        `12.73` vs `11.40 ms` [`+11.7%`, min `9.96` beats `10.18 ms`] & 1c `38.26` vs `35.24 ms` [`+8.6%`],
+        and `zstd:all` 1c `222.78` vs `204.00 ms` [`+9.2%`] remain **WIP (optimization in progress)**),
+        `zstd` (CPU `152`, 7r x 15i: pure-Alien decoder **`1.116x` `#1`** geomean vs C `libzstd 1.5.5`
+        `dctx` / **`1.118x`** vs `alloc` with **`8/9 #1`**, `0.00 B/iter` steady-state allocation via
+        reusable `ZCtx`, `int64_col_l3_nocheck` `1,064.1 MB/s` [`1.391x` `#1`], `source_l3_check`
+        `3,624 MB/s` [`1.105x` `#1`], `source_l3_nocheck` `4,561 MB/s` [`1.082x` `#1`],
+        `match_heavy_l3_nocheck` `14,668 MB/s` [`1.097x` `#1`]; sole trailing row `pages_64k_l3_nocheck`
+        `2,469.5 MB/s` [`0.984x`] **WIP (optimization in progress)**), `scicomp` (CPU `152` / `152-159`, 7
+        rounds, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS on all 7 workloads, `6/7 #1`, `1.19x` suite
+        geomean vs best native: `pcg_poisson200` `53.80` [`2.49x` C / `2.79x` Rust / `2.02x` SciPy],
+        `spline_100k` `3.21` [`1.59x` C / `1.77x` Rust], `vdp_rodas3` `0.95` [`1.09x` C / `1.15x` Rust],
+        `quad_1000` `2.28` [`1.18x` Rust / `1.62x` C], `lorenz_rk45` `5.46` [`1.24x` Rust / `1.45x` C], and
+        `spmv_1c` `12.56` [`1.00x` C `12.59` / `1.09x` SciPy `13.69`]; `spmv_8c` `7.54` beats Go `12.75` &
+        Rust `20.88` while trailing C OpenMP `4.10 ms`, **WIP (optimization in progress)**), `wavelet` (CPU
+        `140` / `140-147`, 7r x 3, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan clean, `1.23x` [`1.232x`]
+        suite geomean vs best native / `1.42x` C / `1.42x` Rust: `cdf97_2d` `#1` `9.97` [`1.50x` Rust
+        `14.96` / `1.68x` C `16.71`], `cdf97_2d_8c` `#1` `10.12` [`1.76x` Go `17.85` / `1.87x` C `18.94` /
+        `2.10x` Rust `21.29`], `cwt_morlet` flipped `#1` `12.25 ms` [`1.28x` C `15.70` / `1.68x` Rust
+        `20.54`, disclosed IFFT pruning]; `dwt1d` `6.61` [beats C `11.00` & Go `11.88`, `+2.4%` near-tie vs
+        Rust `6.45 ms`] and `cwt_morlet_8c` `7.73` [beats Rust `8.56` & Go `9.65`, trails C `6.64 ms` by
+        `+16.5%`], **WIP (optimization in progress)**; `results.json` omits serialized checksums, see
+        [`bench/wavelet/README.md`](https://github.com/alienlang/alien-sci/blob/main/bench/wavelet/README.md)),
+        and `tsdb` (CPU `43` / `43,44,45,48,55,56,78,92`, 9r x 5, GCC 15.2.1 + Clang 23.1.3 sanitizers
+        clean, all 18 1c arms `med/min <= 1.118`, max Alien 1c `1.045`, 8c `alien-par` `1.274` disclosed,
+        `1.29x` [`1.285x`] `#1` suite geomean vs best native: `decompress` `#1` at `7.44` [`1.24x` C `9.23`
+        / `1.26x` Rust `9.37` / `1.36x` Go `10.13 ms`], `query` 8c `alien-par` `#1` `2.23` [`2.28x` C 1c
+        `5.09` / `2.86x` Rust `6.38 ms`]; 1c `compress` `7.06` [beats Rust `8.15` & Go `10.81 ms`, trails C
+        `5.30 ms`] and `query` 1c `8.27` [beats Go `8.49 ms`, trails C `5.09` / Rust `6.38 ms`] **WIP**).
   - **Resolved (Typed Alien-S leaves, `bench/alien_s/results.json`):** Sweeps **15/15 (100%) `#1`** across all 5 bare-metal kernels vs GCC 15.2 `-O3`, Clang 23.1 `-O3`, and Rust `no_std -O3`, with `scan_dec_exp` leading GCC `5.86` vs `6.30 ns` (**1.08x**), Clang `7.19 ns` (**1.23x**), and Rust `7.47 ns` (**1.27x**).
   - **Freestanding embedded & 1-page Wasm32 benchmarks ([`bench/embedded/results.json`](../bench/embedded/results.json)):**
     - Native x86-64 (`--lib --freestanding -O2`, `966-2,766 B` `.text`, `0` undef syms): leads Clang 23.1.3 `-O3` and Rust 1.99.1 `no_std` on all 4 kernels (`dsp_ring_fold` `110.1 ms`, `interlock_step` `44.1 ms`, `crc8_pack_verify` `182.1 ms`, `power_duty_admit` `30.7 ms`).
-    - Wasm32 V8 throughput & 1-page MCU footprint (`64 KiB` RAM, `0` imports, `0` EH tag): both `-O2` and 1-page `--wasm-embedded` lead Clang `-O3`/`-Oz` on 3 of 4 kernels (`wasm_dsp_ring_fold` `22.1`/`22.0 ms`, `1.30x`/`1.31x` `-O3`, `1.53x`/`1.54x` `-Oz`; `wasm_crc8_pack_verify` `24.2`/`24.2 ms`, `1.26x` `-O3`, `1.32x` `-Oz`; `wasm_interlock_step` `19.8`/`19.7 ms`, `1.08x` `-O3`, `1.09x`/`1.10x` `-Oz`). On `wasm_power_duty_admit` (`10.5`/`10.5 ms` vs Clang `-O3` `10.2 ms`, `0.97x`, `+0.33`/`+0.27 ns/pair`), V8 TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64 instructions (5x 61-bit fixnum range checks + `$g_leaf_err` `alien_last_error()` guard + cold trap blocks) vs Clang `-O3`'s `30 + 25 = 55` unchecked instructions. With `-Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1` (`0` globals, `0` data, 100% 61-bit overflow traps), matched per-kernel footprints reach `166-366 B` raw (`159-255 B` gz9; beating Clang `-O3` on 3/4 and beating Clang `-Oz` on `interlock_fsm` `310 B` vs `391 B`) and full-kit footprints reach `282-789 B` (`231-502 B` gz9; ABI-v1 `-Os` `840-1,347 B`, `-O2` `1,003-2,277 B`); remaining `-Oz` delta on `crc8_frame` and full-kit modules remains **Active WIP**.
+    - Wasm32 V8 throughput & 1-page MCU footprint (`64 KiB` RAM, `0` imports, `0` EH tag): both `-O2` and
+      1-page `--wasm-embedded` lead Clang `-O3`/`-Oz` on 3 of 4 kernels (`wasm_dsp_ring_fold`
+      `22.1`/`22.0 ms`, `1.30x`/`1.31x` `-O3`, `1.53x`/`1.54x` `-Oz`; `wasm_crc8_pack_verify`
+      `24.2`/`24.2 ms`, `1.26x` `-O3`, `1.32x` `-Oz`; `wasm_interlock_step` `19.8`/`19.7 ms`, `1.08x` `-O3`,
+      `1.09x`/`1.10x` `-Oz`). On `wasm_power_duty_admit` (`10.5`/`10.5 ms` vs Clang `-O3` `10.2 ms`,
+      `0.97x`, `+0.33`/`+0.27 ns/pair`), V8 TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64
+      instructions (5x 61-bit fixnum range checks + `$g_leaf_err` `alien_last_error()` guard + cold trap
+      blocks) vs Clang `-O3`'s `30 + 25 = 55` unchecked instructions. With
+      `-Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1` (`0` globals, `0` data, 100% 61-bit
+      overflow traps), matched per-kernel footprints reach `166-366 B` raw (`159-255 B` gz9; beating Clang
+      `-O3` on 3/4 and beating Clang `-Oz` on `interlock_fsm` `310 B` vs `391 B`) and full-kit footprints
+      reach `282-789 B` (`231-502 B` gz9; ABI-v1 `-Os` `840-1,347 B`, `-O2` `1,003-2,277 B`);
+      remaining `-Oz` delta on `crc8_frame` and full-kit modules remains **Active WIP**.
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
   - **23 of 23 primary arms `#1` despite safe zero-init ([`bench/media/results.json`](../bench/media/results.json)):**
     - Beats every matched primary C/assembly rival across all 23 codec rows (`libpng`, `Wuffs`, `libwebp` lossless & lossy, and `libjpeg-turbo` AVX2), including an 8/8 PNG decode sweep over `Wuffs` (`ui840_pal8` `0.823` vs `0.901 ms` `Wuffs` / `2.190 ms` `libpng`) while still safely zero-initializing each freshly allocated output `u8-vec`.
@@ -509,23 +1131,161 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
   - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`16.63 us`) beats bare `<arm_neon.h>` C++ SIMD (`17.81 us`) and JUCE (`17.38 us`) and trails only `-ffast-math` C++ (`14.50 us`), where Alien strictly compiles with `-fno-fast-math` 0-ULP semantics and inline NaN/denormal guards.
   - **Active WIP (optimization in progress):** On Apple M4 Pro `W6_comp_lim`, direct AArch64 NEON (`3.44 us`, timing the full public `_process` ABI) trails strict `-fno-fast-math` bit-exact scalar C++ (`3.22 us`, `1.07x`), whereas Alien freestanding C11 (`3.20 us`) matches it; on `W2_svf16`, direct NEON (`0.89 us`) trails bit-exact `cpp_simd` (`0.86 us`, `1.04x`).
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
-  - **HTTP/1.1 & actor concurrency (shared 16-CPU mask, `conc_bench/results.json`):** ACR holds the highest median across all 6 workloads, including `http_ka` (**519.4k req/s**, **1.17x** C `epoll` `442.8k`, **1.30x** Rust `std` `400.7k`, **2.97x** Go `174.7k`) and a narrow `+2.7%` (`1.03x`) median lead on `http_ka_varied` (**480.6k req/s** vs C `epoll` `468.0k`; **1.19x** Rust `std` `403.9k`, **2.73x** Go `176.3k`; `conc_bench/results.json` stores one median sample per cell without per-round `med/min` spread), alongside `pingpong` (**53.05 ns/hop**), `ring` (**97.87 ns/hop**), `fanout` (**38.48 ms** / **0.64 KiB/actor**), and `churn` (**0.41 us/actor**).
-  - **Resolved (9/9 `#1` clean sweep, `bench/acr/proto_bench/results.json`, 30 ranked cells `med/min <= 1.096`):** ACR leads Go, Node.js, and Erlang across all 9 ranked workloads: `https` **342,628 req/s** (**1.66x** Go, p99 **361.2 us** `3.80x` lower, peak RSS **13,328 KiB** `-17.6%` vs Go `16,184 KiB`), `https-fresh` **5,501 req/s** (**1.33x** Go), `https-psk` **7,603 req/s** (**1.58x** Go `4,801 req/s`, `12,328` vs `14,764 KiB` RSS), `raft` **135,968 commits/s** (**1.43x** Go `94,873` / **1.61x** Erlang `84,542`, `5,280 KiB` RSS), `grpc-tls` (**166,707 calls/s**, **1.75x** Go), `grpc-h2c` (**212,718 calls/s**, **2.40x** Go), and `scale-100k/250k/500k` (`0.57 KiB/actor` at 500k).
-  - **Core 7-language `bench/results.json` (`#1` cold compile + lowest median on all 4 steady-state workloads; `e17524b0`, all arms `med/min <= 1.099`, runtime arms `<= 1.086`, max Alien `1.066`):** Cold `-O1` `compile.alien_pure` flipped **`#1`** at **58.24 ms** (**1.37x** faster than Go `80.02 ms`, **3.59x** C `-O0` `209.01 ms`, **18.55x** C `-O2` `1,080.18 ms`, **45.10x** Rust `-O` `2,626.39 ms`; `-O2` **157.44 ms**, **6.86x** C `-O2`, **16.68x** Rust `-O`), `alien_jit_1shot` recovered **4.10x** to **57.31 ms** (from `234.95 ms`), and Alien holds the lowest median across all 4 steady-state workloads (`parse_audit` **346.25 ms** on the expanded `4.97M`-node corpus [`1.03x` Go `354.98`, below the `1.05x` clear-win threshold; `1.17x` C `-O2` `405.37`], `parallel_batch` **49.38 ms** [`1.54x` C `-O2` `76.01`, `1.89x` Go `93.35`], `eval_symbolic` **10.65 ms** [`1.64x` C `-O2` `17.46`, `2.20x` Rust `23.46`, `2.79x` Go `29.76`], and `live_codegen` linked JIT **45.00 ms** [`1.24x` Node `55.81`]).
-  - **OpenTelemetry ([`bench/otel/results.json`](../bench/otel/results.json)):** Alien leads `#1` vs C++20 `-O3 -march=native` and Go on `w1` compile-time disabled (`1.79` vs C++ `2.04` / Go `2.05 ns/op`, `0 B` binary delta), `w2a` SDK-disabled (`0.70` vs C++ `1.73` / Go `3.24 ns`), `w2b` AlwaysOff + W3C propagation (`7.00` vs C++ `7.26` / Go `7.45 ns`, `0 B` heap), `w3a_1t` lossless 1M SPSC (`331.1` vs C++ `364.2` / Go `621.4 ns/span`), `w3a_8t` lossless 8T 3a-sweep (`40.1` vs C++ `40.4 ns/span` at `p=320`, `1.75x` Go `70.4 ns/span` at `p=560`), `w3b_sat` saturated ring (`75.2` vs C++ `88.9` / Go `164.4 ns`), `w5` 512-span OTLP/Protobuf v1.3.2 batch encode (`23.11` vs C++ `27.92` / Go `64.26 us/b`, byte-identical SHA-256), and `w6` HTTP/1.1 throughput across all 3 modes (`433.3k` / `409.0k` / `387.2k req/s` vs C++ `368.4k` / `339.0k` / `360.4k` and Go `208.6k` / `205.7k` / `191.9k`, `+5.62%` 1% delta vs C++ `+7.98%`). Alien also beats Go on `w7a` 100k actor RSS (`89.1 MiB` / `0.90 KiB/actor` vs Go `279.1 MiB`), `w7b` 10k open-span RSS (`30.3 MiB` vs Go `34.6 MiB`), and `w7b` resume (`639.9` vs Go `798.9 ns`); `w4` W3C round-trip (`184.5` vs C++ `150.9 ns/op`, `1.51x` Go) is a proven security-contract & immutability ceiling (`~52.6 ns/op` mandatory format re-validation), `w7a`/`w7b` vs single-threaded C++20 stackless coroutines (`16.4 MiB` / `3.76 ns`, `12.2 MiB` / `48.5 ns`) reflect preemptive actor scheduling vs raw coroutine handles, and `w6` 100% `p50`/`p99` + `w7a` wake latency vs Go (`526.8` vs `301.7 ns`) remain **Active WIP (optimization in progress)**.
-  - **AWFY ([`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json), `Active WIP (optimization in progress)`):** Alien leads **13/14** against both Clang 23.1.3 `-O3` (**1.744x** geomean; **11/11** classic **1.975x**) and GCC 15.2.1 `-O3` (**1.663x** geomean; **11/11** classic **1.884x**), including `DeltaBlue` `#1` at **4.954 ms** (`1.043x` Clang / `1.021x` GCC) and `Json` `#1` at **3.828 ms** (`1.471x` Clang / `1.277x` GCC); only `Havlak` (`6.779 ms`, `0.729x` Clang / `0.814x` GCC) remains **Active WIP (optimization in progress)**.
+  - **HTTP/1.1 & actor concurrency (shared 16-CPU mask, `conc_bench/results.json`):** ACR holds the highest
+    median across all 6 workloads, including `http_ka` (**519.4k req/s**, **1.17x** C `epoll` `442.8k`,
+    **1.30x** Rust `std` `400.7k`, **2.97x** Go `174.7k`) and a narrow `+2.7%` (`1.03x`) median lead on
+    `http_ka_varied` (**480.6k req/s** vs C `epoll` `468.0k`; **1.19x** Rust `std` `403.9k`, **2.73x** Go
+    `176.3k`; `conc_bench/results.json` stores one median sample per cell without per-round `med/min`
+    spread), alongside `pingpong` (**53.05 ns/hop**), `ring` (**97.87 ns/hop**), `fanout` (**38.48 ms** /
+    **0.64 KiB/actor**), and `churn` (**0.41 us/actor**).
+  - **Resolved (9/9 `#1` clean sweep, `bench/acr/proto_bench/results.json`, 30 ranked cells
+    `med/min <= 1.096`):** ACR leads Go, Node.js, and Erlang across all 9 ranked workloads: `https`
+    **342,628 req/s** (**1.66x** Go, p99 **361.2 us** `3.80x` lower, peak RSS **13,328 KiB** `-17.6%` vs Go
+    `16,184 KiB`), `https-fresh` **5,501 req/s** (**1.33x** Go), `https-psk` **7,603 req/s** (**1.58x** Go
+    `4,801 req/s`, `12,328` vs `14,764 KiB` RSS), `raft` **135,968 commits/s** (**1.43x** Go `94,873` /
+    **1.61x** Erlang `84,542`, `5,280 KiB` RSS), `grpc-tls` (**166,707 calls/s**, **1.75x** Go), `grpc-h2c`
+    (**212,718 calls/s**, **2.40x** Go), and `scale-100k/250k/500k` (`0.57 KiB/actor` at 500k).
+  - **Core 7-language `bench/results.json` (`#1` cold compile + lowest median on all 4 steady-state
+    workloads; `e17524b0`, all arms `med/min <= 1.099`, runtime arms `<= 1.086`, max Alien `1.066`):** Cold
+    `-O1` `compile.alien_pure` flipped **`#1`** at **58.24 ms** (**1.37x** faster than Go `80.02 ms`,
+    **3.59x** C `-O0` `209.01 ms`, **18.55x** C `-O2` `1,080.18 ms`, **45.10x** Rust `-O` `2,626.39 ms`;
+    `-O2` **157.44 ms**, **6.86x** C `-O2`, **16.68x** Rust `-O`), `alien_jit_1shot` recovered **4.10x** to
+    **57.31 ms** (from `234.95 ms`), and Alien holds the lowest median across all 4 steady-state workloads
+    (`parse_audit` **346.25 ms** on the expanded `4.97M`-node corpus [`1.03x` Go `354.98`, below the `1.05x`
+    clear-win threshold; `1.17x` C `-O2` `405.37`], `parallel_batch` **49.38 ms** [`1.54x` C `-O2` `76.01`,
+    `1.89x` Go `93.35`], `eval_symbolic` **10.65 ms** [`1.64x` C `-O2` `17.46`, `2.20x` Rust `23.46`,
+    `2.79x` Go `29.76`], and `live_codegen` linked JIT **45.00 ms** [`1.24x` Node `55.81`]).
+  - **OpenTelemetry ([`bench/otel/results.json`](../bench/otel/results.json)):** Alien leads `#1` vs C++20
+    `-O3 -march=native` and Go on `w1` compile-time disabled (`1.79` vs C++ `2.04` / Go `2.05 ns/op`, `0 B`
+    binary delta), `w2a` SDK-disabled (`0.70` vs C++ `1.73` / Go `3.24 ns`), `w2b` AlwaysOff + W3C
+    propagation (`7.00` vs C++ `7.26` / Go `7.45 ns`, `0 B` heap), `w3a_1t` lossless 1M SPSC (`331.1` vs C++
+    `364.2` / Go `621.4 ns/span`), `w3a_8t` lossless 8T 3a-sweep (`40.1` vs C++ `40.4 ns/span` at `p=320`,
+    `1.75x` Go `70.4 ns/span` at `p=560`), `w3b_sat` saturated ring (`75.2` vs C++ `88.9` / Go `164.4 ns`),
+    `w5` 512-span OTLP/Protobuf v1.3.2 batch encode (`23.11` vs C++ `27.92` / Go `64.26 us/b`,
+    byte-identical SHA-256), and `w6` HTTP/1.1 throughput across all 3 modes (`433.3k` / `409.0k` /
+    `387.2k req/s` vs C++ `368.4k` / `339.0k` / `360.4k` and Go `208.6k` / `205.7k` / `191.9k`, `+5.62%` 1%
+    delta vs C++ `+7.98%`). Alien also beats Go on `w7a` 100k actor RSS (`89.1 MiB` / `0.90 KiB/actor` vs Go
+    `279.1 MiB`), `w7b` 10k open-span RSS (`30.3 MiB` vs Go `34.6 MiB`), and `w7b` resume (`639.9` vs Go
+    `798.9 ns`); `w4` W3C round-trip (`184.5` vs C++ `150.9 ns/op`, `1.51x` Go) is a proven
+    security-contract & immutability ceiling (`~52.6 ns/op` mandatory format re-validation), `w7a`/`w7b` vs
+    single-threaded C++20 stackless coroutines (`16.4 MiB` / `3.76 ns`, `12.2 MiB` / `48.5 ns`) reflect
+    preemptive actor scheduling vs raw coroutine handles, and `w6` 100% `p50`/`p99` + `w7a` wake latency vs
+    Go (`526.8` vs `301.7 ns`) remain **Active WIP (optimization in progress)**.
+  - **AWFY ([`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json),
+    `Active WIP (optimization in progress)`):** Alien leads **13/14** against both Clang 23.1.3 `-O3`
+    (**1.744x** geomean; **11/11** classic **1.975x**) and GCC 15.2.1 `-O3` (**1.663x** geomean;
+    **11/11** classic **1.884x**), including `DeltaBlue` `#1` at **4.954 ms** (`1.043x` Clang / `1.021x`
+    GCC) and `Json` `#1` at **3.828 ms** (`1.471x` Clang / `1.277x` GCC); only `Havlak` (`6.779 ms`,
+    `0.729x` Clang / `0.814x` GCC) remains **Active WIP (optimization in progress)**.
   - **Alien vs. Rattle ([`bench/rattle/results.json`](../bench/rattle/results.json), `Active WIP (optimization in progress)`):** Alien leads **1.603x** faster AWFY 14/14 geomean (`11/14` `#1`), **3/3** mesh raytrace, **5.5x-6.9x** smaller stripped binaries, and **2.98x** faster self-compile (`33` `#1`, `2` tie, and `28` trailing canonical rows across zlib/deflate, `rattle_ray_tracer`, and remaining microbenchmarks marked **Active WIP (optimization in progress)**).
-  - **AlienTouch native codegen & M1 diff ([`bench/touch/results_native_codegen.json`](../bench/touch/results_native_codegen.json), [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json), `Active WIP (optimization in progress)`):** Release bundle size on iOS `pulse_feed_generated_swiftui` (`905,792` vs `110,848 B` handwritten SwiftUI, `8.17x`), Android Compose R8 clean build times and full-app `alienpic_generated_compose` DEX (`2,118,024 B`; while `pulse_feed_generated_compose` now ships at `772,299 B` APK [`1.000x` vs `772,303 B`] and `1,255,764 B` DEX / `608,131 B` gz9, `-6,616 B` / `0.995x` vs idiomatic Material3 Compose `1,262,380 B`, `+2,848 B` / `1.002x` vs bare `PulseFeedBasicTextActivity.kt` `1,252,916 B` omitting `+2,752 B` of SDK 35 insets/LTR/viewport guards, and `0 B` APK / `-49 B` `#1` gz9 / `+96 B` 2-file vs 1-file `ComposableSingletons` layout artifact vs 1-file guard-matched `PulseFeedBasicTextGuardedActivity.kt` `1,255,668 B`, or `-20 B` smaller raw DEX on matched 2-file layout `1,255,784 B`), and Apple M1 `w2_diff1k` (`0.919x` vs C11, `> 3%`; alongside within-3% near-ties `w1_flex500` `0.994x` and `w5_chat60` `0.971x`) remain **Active WIP (optimization in progress)**.
+  - **AlienTouch native codegen & M1 diff
+    ([`bench/touch/results_native_codegen.json`](../bench/touch/results_native_codegen.json),
+    [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json),
+    `Active WIP (optimization in progress)`):** Release bundle size on iOS `pulse_feed_generated_swiftui`
+    (`905,792` vs `110,848 B` handwritten SwiftUI, `8.17x`), Android Compose R8 clean build times and
+    full-app `alienpic_generated_compose` DEX (`2,118,024 B`; while `pulse_feed_generated_compose` now ships
+    at `772,299 B` APK [`1.000x` vs `772,303 B`] and `1,255,764 B` DEX / `608,131 B` gz9, `-6,616 B` /
+    `0.995x` vs idiomatic Material3 Compose `1,262,380 B`, `+2,848 B` / `1.002x` vs bare
+    `PulseFeedBasicTextActivity.kt` `1,252,916 B` omitting `+2,752 B` of SDK 35 insets/LTR/viewport guards,
+    and `0 B` APK / `-49 B` `#1` gz9 / `+96 B` 2-file vs 1-file `ComposableSingletons` layout artifact vs
+    1-file guard-matched `PulseFeedBasicTextGuardedActivity.kt` `1,255,668 B`, or `-20 B` smaller raw DEX on
+    matched 2-file layout `1,255,784 B`), and Apple M1 `w2_diff1k` (`0.919x` vs C11, `> 3%`; alongside
+    within-3% near-ties `w1_flex500` `0.994x` and `w5_chat60` `0.971x`) remain **Active WIP (optimization in
+    progress)**.
   - **Resolved (`density_matched_4`, 4-vCPU, [`acr_go_results.json`](../bench/alien_os/density/acr_go_results.json)):** ACR now leads Go outright on 4-vCPU matched handoff at **131.3 us** (`ACR hot`, **1.56x** Go default `204.4 us`, **1.60x** Go `GOGC=off` `210.4 us`) and **180.4 us** (`ACR default`, **1.13x**/**1.17x** Go).
   - **4-vCPU `density_1000`:** ACR default leads Go default at **216.2 us** vs **274.6 us** (**1.27x**; within `+1.4%` of Go `GOGC=off` `213.2 us`).
   - **Compact ACR launch:** **0.789-1.088 ms** vs Go **1.501-1.723 ms** across all four density workloads.
   - **Compact ACR launch memory:** **1.86x-3.46x** less PSS than Go across those workloads.
-  - **AlienDB Mobile `ADMS v2` lazy open/reopen ([`bench/db_mobile/results_r2_mmap.json`](../bench/db_mobile/results_r2_mmap.json), `Active WIP (optimization in progress)`):** SQLite3's dynamically linked zero-CRC `sqlite3_open_v2` opens a 100k-row file in `0.464-0.559 ms` warm / `1.139-1.198 ms` evicted at `3.6-3.7 MiB` VmHWM, whereas AlienDB Mobile's `ADMS v2` block-CRC lazy reopen takes `0.485 ms` warm (beating SQLite3 `mmap=512m` `0.559 ms` and within `+4.5%` of `mmap=0` `0.464 ms`) / `3.739 ms` evicted at `4.89 MiB` VmHWM (cold `open+q1+q100` `6.061 ms` beats SQLite3 `mmap=0` `20.413 ms` by **3.37x** while trailing `mmap=512m` `5.417 ms`; evicted open and writable reopen optimizations remain **Active WIP (optimization in progress)**). On `ADMH v1` vector reopen ([`bench/db_mobile/results_r2_vector.json`](../bench/db_mobile/results_r2_vector.json)), certified SIMD mode (`ext-bytes-f32-dot-batch`, `0.161 ms` p50 / `0.230 ms` p99, `2.14 ms` warm open) clears both `<= 0.40 ms` / `<= 0.55 ms` targets by >2.3x at **39.3x** lower anon RAM than `admv_heap` (`2.1` vs `82.9 MiB`), with the remaining `~20 us` gap vs in-process `admv_heap` (`0.141 ms`) coming from the C-host pthread RPC boundary (uncertified strict serial `f64` mode stays at `0.814 ms` p50 by design).
-  - **Resolved:** AlienOS HW-HAL now meets **13/13** Section 10 targets in [`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json), including **4/4 `#1` Typed Alien-S S2 leaves** vs fair C11 `-O3` (`timepage_seqlock_ns` **1.41 vs 1.70 ns** symmetrically inlined, `nvme_4k_qd1_ns` **38.58 vs 46.96 ns**, `fdt_64k_us` **11.81 vs 12.79 us**, `acpi_walk_us` **0.30 vs 0.39 us**), native `-O2` `root14_ns` (**2.30 vs 2.43 ns** C11, varying timestamp range evaluated every iteration; `root5_ns`/`root24_ns` report `0.09 ns` under `-O2` loop folding while C11 disables inlining via `noipa` at `11.20`/`2.38 ns`, different call contracts), and bare-metal freestanding `T0` ELF64 footprints on both `x86-64-none` (`8,015 B` `.text`, `504 B` data, `136 B` stack) and `aarch64-none` (`9,772 B` `.text`, `512 B` data, `256 B` stack). (AlienFS meets **3/3 hosted Wasm32 gz9 footprint targets** in [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json): `T0 +11.5 KiB <= 12 KiB`, `T1 +118.6 KiB <= 128 KiB`, `T1-Enc +148.4 KiB <= 384 KiB`, alongside `256 B` / `244 B` Layer-1 4-root leaf ELFs in `make test-alienfs-footprint`, **5/5 `#1` S2 leaves `<= 1.00x` `S2 / C11`** (`cow_snapshot_pin` `3.49` vs `4.02 ns` [`0.87x`], `aoslog_frame_verify` `80.04` vs `87.26 ns` [`0.92x`], `hot_log_append` `7.19` vs `7.68 ns` [`0.94x`], `os_acc_fs_allowed` `8.71` vs `9.18 ns` [`0.95x`], `hot_log_read_4k` `670.8` vs `673.75 ns` [`1.00x`]) with **40** Lean 4.36.0 proofs in `AlienFsS2Proofs.lean`, **10/10 Native & 10/10 Wasm32** p50/p99 targets, and **5/6 `#1`** `speedup_vs_sqlite3` wins on sparse RAM no-op flush vs SQLite3 `:memory:` / tmpfs WAL `synchronous=NORMAL` (including dual-mirror `AOSB`-encoded `snapshot_100obj` flipped `#1` at `1.11x`), while trailing unhashed `:memory:` `inline_put_1k` `2.74` vs `1.78 us` [`0.65x`, `Active WIP (optimization in progress)`].)
-  - **Resolved (AlienOS Desktop Native x86-64 & Wasm32 full-frame compose optimization, [`bench/alien_os/results/desktop_results.json`](../bench/alien_os/results/desktop_results.json)):** General-purpose `-O2` large-fill dispatch (`cnt > 256` -> `rt_w1f_u8_fill_avx` / Wasm `memory.fill`) plus guarded affine bulk-fill dead-store trimming (`xa-air-h2l-ftrim-*`) closed the Native x86-64 full-frame compose gap vs matched-source C11 `-O3` (`comp100_us` **88.78 / 103.36 us** vs `131.58 / 147.89 us`, **1.48x** p50 / **1.43x** p99 faster, pinned idle physical core) and lowered Wasm32 500-op batch-mean `comp100_us` to **97.80 / 98.29 us** (V8 JS per-op reference: `161.63 / 182.87 us`), alongside Wasm32 `comp10_us` **9.91 / 10.10 us** (V8 JS per-op `16.59 / 205.12 us`), Wasm32 `strip_us` **22.39 / 42.39 us** (V8 JS full-scratch per-op `71.24 / 2125.96 us`), `Compact48` **4.18 us** native / **9.08 us** Wasm32, and `alien_os_desktop.wasm` **311.4 KiB** gz9 (`318,855 B` / `802,984 B` raw, `<= 385,000 B` ratchet, `0` T2 symbol delta); native 1-row L1 strip self-check leads C11 at p50 (**3.29** vs `3.31 us`, **1.01x**) while trailing at p99 (`4.57` vs `3.42 us`, `Active WIP (optimization in progress)`), and native 10% damage blit `comp10_us` runs **8.81 us** p50 vs C11 `-O3` `8.61 us` (`0.98x`, `Active WIP (optimization in progress)`). (AlienOS Wireless **22/22 #1** and Verified Boot & Packages **5/5 matched-contract #1** are closed; inlined `bpk` `roots_5` runs **3.99 ns** after 1-const-diamond `br -> l.select` if-conversion vs `noinline,noipa` C `14.13 ns` / inlined constant-folded C `0.76 ns`.)
-  - **Resolved (wireless cryptography, 8/8 = 100% `#1` vs maximally pre-bound OpenSSL 3.5.9):** In [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json) ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln), reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln), **64/64** `lib/crypto_wl.aln` + **60/60** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS, **8/8** full SHA-256 byte-exact parity across all 5 interleaved ABBA rounds vs OpenSSL 3.5.9), pure Alien CT wins **8/8 #1**: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask) **0.58** vs `0.69 us` (**1.19x**), `AES-256-KW` **2.93** vs `9.08 us` (**3.10x**), `HMAC-SHA-384` (pre-bound 128-byte midstate + fused inner/outer AVX-512VL) **0.43** vs `0.51 us` (**1.19x**), `P-256 ECDH` (5-bit odd-signed affine + `T_lo` BMI2/ADX + native x86-64 half-delta `safegcd`) **56.26** vs `57.21 us` (**1.02x**), `P-384 ECDH` **262.32** vs `418.93 us` (**1.60x**), `SAE-H2E G19 PT` **42.32** vs `81.31 us` (**1.92x**), and `SAE-H2E G20 PT` **148.89** vs `203.84 us` (**1.37x**).
-  - **Resolved (AlienNet v3 HTTP/1.1 span parse, HTTP/2 HPACK Huffman, TLS 1.3 16K seal / seal + open, QUIC v1 1-RTT, 1,220 B loopback & 9/9 `#1` AlienNet broker/S2 suite):** Flipped HTTP/1.1 span parse to **#1** (**3.80M ops/s**, **1.29x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**350.1k ops/s** / **5,470.9 MiB/s**, **1.18x** `nghttp2`), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,757.8 / 7,111.2 MiB/s**, **1.57x / 1.61x** OpenSSL 3.5.9 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.09M ops/s** / **2,393.3 MiB/s**, **1.14x** OpenSSL 3.5.9 EVP with exact SHA-256 parity), 1,220 B in-broker loopback to **#1** (**48.72M msg/s** / **56,681.0 MiB/s** vs C11 `45.92M` [**1.06x**] and Rust `45.40M` [**1.07x**]), and `net_broker_admit_s0_s1` ([`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json)) to **#1** (**440.27 ns** vs C11 `620.64 ns` [**1.41x**] and Rust `984.48 ns` [**2.24x**], completing **9/9 `#1` vs C11 and 9/9 `#1` vs Rust**). Remaining **WIP (optimization in progress)**: AlienNet 20,000-op batched 64 B loopback (`82.81M msg/s` = **1.24x** Rust `66.71M`, `0.90x` vs C11 `92.08M`), AlienFS hosted native ELF `.text` footprint targets (`footprint.{t0,t1,t1_enc}.{target_met,target_text_met}: false` while Wasm32 gz9 targets are `3/3` met), and Capstone quiet-window re-capture ([`bench/alien_os/capstone/results.json`](../bench/alien_os/capstone/results.json), `quiet_window: false` on `host` and `cap_b4_pq`).
-  - **Resolved (AlienOS Net 9/9 `#1` sweep, `bench/alien_os/aliennet_results.json`):** Compact hot/cold struct splits, fused S0/S1 broker paths, and Typed Alien-S S2 leaves reach **9/9 `#1` vs C11 `-O3` and 9/9 `#1` vs Rust `-O3`**: `os_net_zone_v4` **1.74 ns** (**1.40x** C11 / **1.41x** Rust), `os_net_zone_v6` **2.40 ns** (**1.13x** C11 / **1.16x** Rust), `os_net_tx_chunk_ok` **4.53 ns** (**1.17x** C11 / **1.15x** Rust), `os_net_dial_allowed_core` **7.51 ns** (**1.02x** C11 / **1.22x** Rust), `l2l3_eth_build_pad_a33` **5.21 ns** (**1.11x** C11 / **1.17x** Rust), `os_net_url_parse` **70.15 ns** (**3.10x** C11 / **3.29x** Rust), `os_net_policy_validate` **81.44 ns** (**1.30x** C11 / **1.79x** Rust), `os_net_http1_resp_feed` **105.12 ns** (**1.46x** C11 / **2.89x** Rust), and `net_broker_admit_s0_s1` **440.27 ns** (**1.41x** C11 / **2.24x** Rust).
+  - **AlienDB Mobile `ADMS v2` lazy open/reopen
+    ([`bench/db_mobile/results_r2_mmap.json`](../bench/db_mobile/results_r2_mmap.json),
+    `Active WIP (optimization in progress)`):** SQLite3's dynamically linked zero-CRC `sqlite3_open_v2`
+    opens a 100k-row file in `0.464-0.559 ms` warm / `1.139-1.198 ms` evicted at `3.6-3.7 MiB` VmHWM,
+    whereas AlienDB Mobile's `ADMS v2` block-CRC lazy reopen takes `0.485 ms` warm (beating SQLite3
+    `mmap=512m` `0.559 ms` and within `+4.5%` of `mmap=0` `0.464 ms`) / `3.739 ms` evicted at `4.89 MiB`
+    VmHWM (cold `open+q1+q100` `6.061 ms` beats SQLite3 `mmap=0` `20.413 ms` by **3.37x** while trailing
+    `mmap=512m` `5.417 ms`; evicted open and writable reopen optimizations remain **Active WIP (optimization
+    in progress)**). On `ADMH v1` vector reopen
+    ([`bench/db_mobile/results_r2_vector.json`](../bench/db_mobile/results_r2_vector.json)), certified SIMD
+    mode (`ext-bytes-f32-dot-batch`, `0.161 ms` p50 / `0.230 ms` p99, `2.14 ms` warm open) clears both
+    `<= 0.40 ms` / `<= 0.55 ms` targets by >2.3x at **39.3x** lower anon RAM than `admv_heap` (`2.1` vs
+    `82.9 MiB`), with the remaining `~20 us` gap vs in-process `admv_heap` (`0.141 ms`) coming from the
+    C-host pthread RPC boundary (uncertified strict serial `f64` mode stays at `0.814 ms` p50 by design).
+  - **Resolved:** AlienOS HW-HAL now meets **13/13** Section 10 targets in
+    [`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json), including **4/4 `#1`
+    Typed Alien-S S2 leaves** vs fair C11 `-O3` (`timepage_seqlock_ns` **1.41 vs 1.70 ns** symmetrically
+    inlined, `nvme_4k_qd1_ns` **38.58 vs 46.96 ns**, `fdt_64k_us` **11.81 vs 12.79 us**, `acpi_walk_us`
+    **0.30 vs 0.39 us**), native `-O2` `root14_ns` (**2.30 vs 2.43 ns** C11, varying timestamp range
+    evaluated every iteration; `root5_ns`/`root24_ns` report `0.09 ns` under `-O2` loop folding while C11
+    disables inlining via `noipa` at `11.20`/`2.38 ns`, different call contracts), and bare-metal
+    freestanding `T0` ELF64 footprints on both `x86-64-none` (`8,015 B` `.text`, `504 B` data, `136 B`
+    stack) and `aarch64-none` (`9,772 B` `.text`, `512 B` data, `256 B` stack). (AlienFS meets **3/3 hosted
+    Wasm32 gz9 footprint targets** in
+    [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json):
+    `T0 +11.5 KiB <= 12 KiB`, `T1 +118.6 KiB <= 128 KiB`, `T1-Enc +148.4 KiB <= 384 KiB`, alongside `256 B`
+    / `244 B` Layer-1 4-root leaf ELFs in `make test-alienfs-footprint`, **5/5 `#1` S2 leaves `<= 1.00x`
+    `S2 / C11`** (`cow_snapshot_pin` `3.49` vs `4.02 ns` [`0.87x`], `aoslog_frame_verify` `80.04` vs
+    `87.26 ns` [`0.92x`], `hot_log_append` `7.19` vs `7.68 ns` [`0.94x`], `os_acc_fs_allowed` `8.71` vs
+    `9.18 ns` [`0.95x`], `hot_log_read_4k` `670.8` vs `673.75 ns` [`1.00x`]) with **40** Lean 4.36.0 proofs
+    in `AlienFsS2Proofs.lean`, **10/10 Native & 10/10 Wasm32** p50/p99 targets, and **5/6 `#1`**
+    `speedup_vs_sqlite3` wins on sparse RAM no-op flush vs SQLite3 `:memory:` / tmpfs WAL
+    `synchronous=NORMAL` (including dual-mirror `AOSB`-encoded `snapshot_100obj` flipped `#1` at `1.11x`),
+    while trailing unhashed `:memory:` `inline_put_1k` `2.74` vs `1.78 us` [`0.65x`,
+    `Active WIP (optimization in progress)`].)
+  - **Resolved (AlienOS Desktop Native x86-64 & Wasm32 full-frame compose optimization,
+    [`bench/alien_os/results/desktop_results.json`](../bench/alien_os/results/desktop_results.json)):**
+    General-purpose `-O2` large-fill dispatch (`cnt > 256` -> `rt_w1f_u8_fill_avx` / Wasm `memory.fill`)
+    plus guarded affine bulk-fill dead-store trimming (`xa-air-h2l-ftrim-*`) closed the Native x86-64
+    full-frame compose gap vs matched-source C11 `-O3` (`comp100_us` **88.78 / 103.36 us** vs
+    `131.58 / 147.89 us`, **1.48x** p50 / **1.43x** p99 faster, pinned idle physical core) and lowered
+    Wasm32 500-op batch-mean `comp100_us` to **97.80 / 98.29 us** (V8 JS per-op reference:
+    `161.63 / 182.87 us`), alongside Wasm32 `comp10_us` **9.91 / 10.10 us** (V8 JS per-op
+    `16.59 / 205.12 us`), Wasm32 `strip_us` **22.39 / 42.39 us** (V8 JS full-scratch per-op
+    `71.24 / 2125.96 us`), `Compact48` **4.18 us** native / **9.08 us** Wasm32, and `alien_os_desktop.wasm`
+    **311.4 KiB** gz9 (`318,855 B` / `802,984 B` raw, `<= 385,000 B` ratchet, `0` T2 symbol delta);
+    native 1-row L1 strip self-check leads C11 at p50 (**3.29** vs `3.31 us`, **1.01x**) while trailing at
+    p99 (`4.57` vs `3.42 us`, `Active WIP (optimization in progress)`), and native 10% damage blit
+    `comp10_us` runs **8.81 us** p50 vs C11 `-O3` `8.61 us` (`0.98x`,
+    `Active WIP (optimization in progress)`). (AlienOS Wireless **22/22 #1** and Verified Boot & Packages
+    **5/5 matched-contract #1** are closed; inlined `bpk` `roots_5` runs **3.99 ns** after 1-const-diamond
+    `br -> l.select` if-conversion vs `noinline,noipa` C `14.13 ns` / inlined constant-folded C `0.76 ns`.)
+  - **Resolved (wireless cryptography, 8/8 = 100% `#1` vs maximally pre-bound OpenSSL 3.5.9):** In
+    [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json)
+    ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln),
+    reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln),
+    **64/64** `lib/crypto_wl.aln` + **60/60** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
+    **8/8** full SHA-256 byte-exact parity across all 5 interleaved ABBA rounds vs OpenSSL 3.5.9), pure
+    Alien CT wins **8/8 #1**: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused
+    single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask) **0.58** vs `0.69 us` (**1.19x**),
+    `AES-256-KW` **2.93** vs `9.08 us` (**3.10x**), `HMAC-SHA-384` (pre-bound 128-byte midstate + fused
+    inner/outer AVX-512VL) **0.43** vs `0.51 us` (**1.19x**), `P-256 ECDH` (5-bit odd-signed affine + `T_lo`
+    BMI2/ADX + native x86-64 half-delta `safegcd`) **56.26** vs `57.21 us` (**1.02x**), `P-384 ECDH`
+    **262.32** vs `418.93 us` (**1.60x**), `SAE-H2E G19 PT` **42.32** vs `81.31 us` (**1.92x**), and
+    `SAE-H2E G20 PT` **148.89** vs `203.84 us` (**1.37x**).
+  - **Resolved (AlienNet v3 HTTP/1.1 span parse, HTTP/2 HPACK Huffman, TLS 1.3 16K seal / seal + open, QUIC
+    v1 1-RTT, 1,220 B loopback & 9/9 `#1` AlienNet broker/S2 suite):** Flipped HTTP/1.1 span parse to **#1**
+    (**3.80M ops/s**, **1.29x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**350.1k ops/s** /
+    **5,470.9 MiB/s**, **1.18x** `nghttp2`), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,757.8
+    / 7,111.2 MiB/s**, **1.57x / 1.61x** OpenSSL 3.5.9 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.09M
+    ops/s** / **2,393.3 MiB/s**, **1.14x** OpenSSL 3.5.9 EVP with exact SHA-256 parity), 1,220 B in-broker
+    loopback to **#1** (**48.72M msg/s** / **56,681.0 MiB/s** vs C11 `45.92M` [**1.06x**] and Rust `45.40M`
+    [**1.07x**]), and `net_broker_admit_s0_s1`
+    ([`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json)) to **#1** (**440.27
+    ns** vs C11 `620.64 ns` [**1.41x**] and Rust `984.48 ns` [**2.24x**], completing **9/9 `#1` vs C11 and
+    9/9 `#1` vs Rust**). Remaining **WIP (optimization in progress)**: AlienNet 20,000-op batched 64 B
+    loopback (`82.81M msg/s` = **1.24x** Rust `66.71M`, `0.90x` vs C11 `92.08M`), AlienFS hosted native ELF
+    `.text` footprint targets (`footprint.{t0,t1,t1_enc}.{target_met,target_text_met}: false` while Wasm32
+    gz9 targets are `3/3` met), and Capstone quiet-window re-capture
+    ([`bench/alien_os/capstone/results.json`](../bench/alien_os/capstone/results.json),
+    `quiet_window: false` on `host` and `cap_b4_pq`).
+  - **Resolved (AlienOS Net 9/9 `#1` sweep, `bench/alien_os/aliennet_results.json`):** Compact hot/cold
+    struct splits, fused S0/S1 broker paths, and Typed Alien-S S2 leaves reach **9/9 `#1` vs C11 `-O3` and
+    9/9 `#1` vs Rust `-O3`**: `os_net_zone_v4` **1.74 ns** (**1.40x** C11 / **1.41x** Rust),
+    `os_net_zone_v6` **2.40 ns** (**1.13x** C11 / **1.16x** Rust), `os_net_tx_chunk_ok` **4.53 ns**
+    (**1.17x** C11 / **1.15x** Rust), `os_net_dial_allowed_core` **7.51 ns** (**1.02x** C11 / **1.22x**
+    Rust), `l2l3_eth_build_pad_a33` **5.21 ns** (**1.11x** C11 / **1.17x** Rust), `os_net_url_parse` **70.15
+    ns** (**3.10x** C11 / **3.29x** Rust), `os_net_policy_validate` **81.44 ns** (**1.30x** C11 / **1.79x**
+    Rust), `os_net_http1_resp_feed` **105.12 ns** (**1.46x** C11 / **2.89x** Rust), and
+    `net_broker_admit_s0_s1` **440.27 ns** (**1.41x** C11 / **2.24x** Rust).
   - **Static zero-libc floor (architectural ceiling):** Dynamically linked C (`68.9 KB`) remains smaller than static zero-libc `mini_alien` (`303.6 KB` `-O1` / `312.3 KB` `-O2`; `hello` compiles to `148.1 KB` with `552 B` `.bss`).
 - **Closed-source GPU libraries and separate-compilation boundaries:**
   - **Active WIP (Blackwell `sm_103`, [`results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
@@ -534,14 +1294,75 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
     - Microkernel tuning Active WIP: **3** separated PyTorch leads (`BF16` `4096^3` `0.998x` / `0.15 us`, `FP8` `8192^3` `0.989x` / `3.1 us`, `BF16` FA4 `S=2048` `0.996x` / `0.5 us`) plus `3` overlapping median deficits (`FP8 4096^3` `0.994x`, `FP8 8192x28672` `0.993x`, `BF16` FA4 `S=32768` `0.991x`).
     - FA4 diagnostic Active WIP (same-run log, outside committed JSON): ZigZag bwd estimates trail cuDNN by `+7.36 ms` (`243.99` vs `236.64 ms`) at `64K` and `+19.77 ms` (`475.19` vs `455.42 ms`) at `128K` (CP4 training wins); deficits on `2048` bwd, `8192 c=0`, `16384` fwd/`c=0` bwd, `32768` fwd.
   - **Active WIP (optimization in progress: Alien-ML CPU scale, `AlienServe`, `AlienFSM`, Hopper `sm_90a`, & 4xA100 live serving):**
-    - Alien-ML CPU scale ([`bench/ml/results/results_scale.json`](../bench/ml/results/results_scale.json), [`bench/ml/results.json`](../bench/ml/results.json)): `B=4` continuous batching (**32/32 `#1`**), CPU RecSys (**39/39 `#1`**, including **4/4** in-process AVX-512 BF16 GEMM `1.038x-1.209x`, up to `2,606.8 GFLOP/s`), and `bench/ml/results.json` `speculative_decode` (**1.10x** `#1`) are closed; remaining **Active WIP (optimization in progress)** cells are `2/120` matched-precision LLM cells (`1B 8T` CB `B=1 int8` decode `32.90` vs `37.59 tok/s` `0.88x`, `1B 16T` `q8_vnni` B=1 TPOT `17.69` vs `16.66 ms` `0.94x`), `6/32` weight-only `q8_0`/`q4_g32` vs PyTorch W8A8 cells, `spec_decode_q8_draft` `3B 8T` (`0.939x`; `3/4` wins on `1B 8T/16T` and `3B 16T` at `1.069x-1.243x`), and `spec_decode` `q4_g32` (`0.736x-0.933x`).
-    - [`AlienServe`](ml-serve.md) closed **24/24** core & AWQ W4A16 workloads at or above parity vs tuned `vLLM 0.35.0` and `SGLang 1.0.0` (**18** clear wins `+1.1%..+22.4%`, **6** parity within `+/-1%` including AWQ W4 `-0.29%`/`-0.31%` with `-5.0%` TTFT p99, **0** below parity; Hopper `sm_90a` WGMMA `1.01x-2.35x` vs prior H100 AlienServe baseline, up to `477.5 TFLOPS`; AWQ cold start `8.81-8.90 s` [`9.3x-15.9x` faster than vLLM `82.01-141.43 s`], pre-wave BF16 `8.02-9.88 s` [`8.1x-12.1x`]; host peak RSS `812-974 MB`, `5.0x-5.3x` lower than vLLM on Llama-3.1 AWQ); remaining secondary Pillar 2/3/4 **Active WIP (optimization in progress)** rows in [`docs/ml-serve.md`](ml-serve.md) are `Llama-3.1` FSM `B=16` (`-3.4%`), MultiTurn 4-turn TTFT p50 (`196.5` vs `138.2 ms`), and n-gram spec `code_edit` (`-4.6%`).
-    - [`AlienFSM`](ml-fsm.md) ([`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) runs **`0.151-0.220 us`** native CPU fill at `V = 151,936`, beating `xgrammar 0.2.9` (**6.7x-13.2x**), `llguidance 1.11.0` (**8.6x-247x**), and hand-tuned `clang++ 23` C++20 on `S3_recursive_json` (**1.30x**, `0.151` vs `0.196 us`) and `S4_regex_uuid` (**1.24x**, `0.170` vs `0.210 us`) while tying `S1`/`S2` (`0.200`/`0.201` vs `0.200 us`), with `0` measurable GPU decode overhead (`1.74-1.80 us` A100 CUDA Graph); remaining **Active WIP (optimization in progress)** cells vs C++20 are `V = 151,936` `S5_sql_cfg` (`0.220` vs `0.210 us`, `+4.8%`), `V = 128,256` `S3` (`0.180` vs `0.171 us`, `+5.3%`), `V = 32,000` (`0.105-0.126` vs `0.070-0.084 us`), and draft-tree verify (`0.78-1.85 us` 64-node / `1.15-2.37 us` 128-node legality-only vs `0.62-1.12` / `0.78-1.30 us`).
-    - Hopper `sm_90a` trailing cells in [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json) (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm), the Batch 1 inference suite ([`results_h100_fp8_quant_fused.json`](../bench/ml/results_h100_fp8_quant_fused.json) `quant_rowwise_16384x1024` `0.966x` / `dequant_tensor_4096x4096` `0.985x` vs `torch.compile`, and WGMMA `4096^3`/`8192x4096x4096` `0.851x-0.907x` plus `4096x4096x11008` mm-only `0.975x` vs cuBLASLt/`torch.compile`, alongside `0.971x-0.987x` trailing losses in `fused_swiglu`/`kv_quant_decode`/`m41_flash_decode`), `AlienEmbed` H100 ([`bench/ml/embed/results_h100.json`](../bench/ml/embed/results_h100.json), `4/6` WIN vs `pytorch_sorted_compile_cg` `0.826x-0.950x` offline losses), Hopper RecSys ([`bench/ml/results/results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json), `33/43` WIN, `10` trailing Hopper cells), Hopper OSS LLM frameworks ([`bench/ml/results_h100_oss_frameworks.json`](../bench/ml/results_h100_oss_frameworks.json); Wave A [`bench/ml/results_h100_w4a16_llama3_8b_oss.json`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) is closed at **7/7 WIN**, `0 Active WIP`), and Pure-Alien Tier P1-B A100 ([`bench/ml/results/results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json), `51/54` WIN + `1` tie; `sdpa_full_bf16` `0.937x` and `dlrm_t26_b4096_d64_bf16_train` `0.868x`, while H100 sweeps `53/54` WIN + `1` tie, `0` WIP) remain **Active WIP (optimization in progress)**.
+    - Alien-ML CPU scale ([`bench/ml/results/results_scale.json`](../bench/ml/results/results_scale.json),
+      [`bench/ml/results.json`](../bench/ml/results.json)): `B=4` continuous batching (**32/32 `#1`**), CPU
+      RecSys (**39/39 `#1`**, including **4/4** in-process AVX-512 BF16 GEMM `1.038x-1.209x`, up to
+      `2,606.8 GFLOP/s`), and `bench/ml/results.json` `speculative_decode` (**1.10x** `#1`) are closed;
+      remaining **Active WIP (optimization in progress)** cells are `2/120` matched-precision LLM cells
+      (`1B 8T` CB `B=1 int8` decode `32.90` vs `37.59 tok/s` `0.88x`, `1B 16T` `q8_vnni` B=1 TPOT `17.69` vs
+      `16.66 ms` `0.94x`), `6/32` weight-only `q8_0`/`q4_g32` vs PyTorch W8A8 cells, `spec_decode_q8_draft`
+      `3B 8T` (`0.939x`; `3/4` wins on `1B 8T/16T` and `3B 16T` at `1.069x-1.243x`), and `spec_decode`
+      `q4_g32` (`0.736x-0.933x`).
+    - [`AlienServe`](ml-serve.md) closed **24/24** core & AWQ W4A16 workloads at or above parity vs tuned
+      `vLLM 0.35.0` and `SGLang 1.0.0` (**18** clear wins `+1.1%..+22.4%`, **6** parity within `+/-1%`
+      including AWQ W4 `-0.29%`/`-0.31%` with `-5.0%` TTFT p99, **0** below parity; Hopper `sm_90a` WGMMA
+      `1.01x-2.35x` vs prior H100 AlienServe baseline, up to `477.5 TFLOPS`; AWQ cold start `8.81-8.90 s`
+      [`9.3x-15.9x` faster than vLLM `82.01-141.43 s`], pre-wave BF16 `8.02-9.88 s` [`8.1x-12.1x`];
+      host peak RSS `812-974 MB`, `5.0x-5.3x` lower than vLLM on Llama-3.1 AWQ); remaining secondary Pillar
+      2/3/4 **Active WIP (optimization in progress)** rows in [`docs/ml-serve.md`](ml-serve.md) are
+      `Llama-3.1` FSM `B=16` (`-3.4%`), MultiTurn 4-turn TTFT p50 (`196.5` vs `138.2 ms`), and n-gram spec
+      `code_edit` (`-4.6%`).
+    - [`AlienFSM`](ml-fsm.md) ([`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) runs
+      **`0.151-0.220 us`** native CPU fill at `V = 151,936`, beating `xgrammar 0.2.9` (**6.7x-13.2x**),
+      `llguidance 1.11.0` (**8.6x-247x**), and hand-tuned `clang++ 23` C++20 on `S3_recursive_json`
+      (**1.30x**, `0.151` vs `0.196 us`) and `S4_regex_uuid` (**1.24x**, `0.170` vs `0.210 us`) while tying
+      `S1`/`S2` (`0.200`/`0.201` vs `0.200 us`), with `0` measurable GPU decode overhead (`1.74-1.80 us`
+      A100 CUDA Graph); remaining **Active WIP (optimization in progress)** cells vs C++20 are `V = 151,936`
+      `S5_sql_cfg` (`0.220` vs `0.210 us`, `+4.8%`), `V = 128,256` `S3` (`0.180` vs `0.171 us`, `+5.3%`),
+      `V = 32,000` (`0.105-0.126` vs `0.070-0.084 us`), and draft-tree verify (`0.78-1.85 us` 64-node /
+      `1.15-2.37 us` 128-node legality-only vs `0.62-1.12` / `0.78-1.30 us`).
+    - Hopper `sm_90a` trailing cells in
+      [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json)
+      (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm), the Batch 1 inference suite
+      ([`results_h100_fp8_quant_fused.json`](../bench/ml/results_h100_fp8_quant_fused.json)
+      `quant_rowwise_16384x1024` `0.966x` / `dequant_tensor_4096x4096` `0.985x` vs `torch.compile`, and
+      WGMMA `4096^3`/`8192x4096x4096` `0.851x-0.907x` plus `4096x4096x11008` mm-only `0.975x` vs
+      cuBLASLt/`torch.compile`, alongside `0.971x-0.987x` trailing losses in
+      `fused_swiglu`/`kv_quant_decode`/`m41_flash_decode`), `AlienEmbed` H100
+      ([`bench/ml/embed/results_h100.json`](../bench/ml/embed/results_h100.json), `4/6` WIN vs
+      `pytorch_sorted_compile_cg` `0.826x-0.950x` offline losses), Hopper RecSys
+      ([`bench/ml/results/results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json), `33/43`
+      WIN, `10` trailing Hopper cells), Hopper OSS LLM frameworks
+      ([`bench/ml/results_h100_oss_frameworks.json`](../bench/ml/results_h100_oss_frameworks.json);
+      Wave A
+      [`bench/ml/results_h100_w4a16_llama3_8b_oss.json`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json)
+      is closed at **7/7 WIN**, `0 Active WIP`), and Pure-Alien Tier P1-B A100
+      ([`bench/ml/results/results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json),
+      `51/54` WIN + `1` tie; `sdpa_full_bf16` `0.937x` and `dlrm_t26_b4096_d64_bf16_train` `0.868x`, while
+      H100 sweeps `53/54` WIN + `1` tie, `0` WIP) remain **Active WIP (optimization in progress)**.
     - 4xA100 `http_c32_saturated` ITL p99 (`107.66` vs SGLang `77.79 ms` `0.72x` on 70B; `109.88` vs `75.35 ms` `0.69x` on 235B) trades higher ITL p99 for `25.5x`/`14.9x` better `req_max_itl_p50` and `63x`/`36x` lower p99.9.
   - **Resolved (A100 Split-K Flash-Decoding, [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json)):**
     - **1.07x-1.94x** faster than PyTorch 2.8 FA2 SDPA CUDA Graph (**1.10x-3.17x** Eager, up to `1,497.8 GB/s`) across all **8/8** matched dense shapes, plus **1.07x-1.79x** CG across all **3/3** paged-KV shapes (`0` ties).
   - **Vendor & boundary ceilings:** Large `> 512 KB` collectives dispatch to NCCL on both stacks (`0.96x-1.06x`), `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls disable writable-versioned in-place SIMD map loops.
-  - **Diagnostic VM ceilings & Active WIP (`ml_mobile`, [`real_model_m4pro_vm_measurements.json`](../bench/ml_mobile/real_model_m4pro_vm_measurements.json)):** Single-trial diagnostic VM capture (`VirtualMac2,1`, non-headline, compared against prior `llama.cpp` and `whisper.cpp` baselines tagged `prior_baseline_not_remeasured_this_run`): CPU `qwen2.5-0.5b-q8.ampk` leads on all decode threads (`115.0`/`314.5`/`377.7` vs `112.3`/`265.2`/`289.1 tok/s` at `t=1/4/8`) and `t=8` prefill (`2,597.9` vs `2,567.0 tok/s`); `llama-3.2-1b-q4km.ampk` leads all prefill threads (`117.3`/`431.4`/`840.9` vs `113.3`/`413.1`/`769.8 tok/s`) and `t=4/8` decode (`134.8`/`216.3` vs `133.7`/`197.6 tok/s`); and `whisper-tiny-en.ampk` sweeps `#1` across all `t=1/4/8` vs portable ARM64 NEON `whisper.cpp` (`GGML_ACCELERATE=OFF`, `803.4`/`219.5`/`114.1` vs `959.7`/`292.2`/`181.2 ms`) and beats Apple AMX at `t=8` (`114.1` vs `163.0 ms`, `-30.0%`). For `whisper.cpp` Apple AMX at `t=4` (`185.53 ms`) and `t=1` (`410.34 ms`), same-host `-ffp-contract=off` vs `-ffp-contract=fast` diagnostics on identical AMPK NEON code speed up `1.53x` at `t=4` (`231.48 -> 151.77 ms`, beating AMX by `-18.2%`) and `1.54x` at `t=1` (`902.77 -> 585.40 ms`), isolating `-ffp-contract=off` 0-ULP zero-FMA and Apple's 512+ GFLOPs/s AMX coprocessor (prohibited by AMPK 0-ULP cross-tier bit-exactness). **Active WIP (optimization in progress):** `qwen2.5-0.5b-q8.ampk` `t=1`/`t=4` prefill (`347.1`/`1,307.5` vs prior `llama.cpp` `402.6`/`1,410.4 tok/s`, where diagnostic `-ffp-contract=fast` closes `+9.5%`/`+7.4%` to `380.1`/`1,404.3`, still short before repacking/reduction differences) and `llama-3.2-1b-q4km.ampk` `t=1` decode (`37.5` vs prior `llama.cpp` `42.5 tok/s`, `+0.6%` under `-ffp-contract=fast` [`35.58 -> 35.78 tok/s`], reflecting frozen Layout-3 vs load-time repacking without hardware PMU counters yet).
+  - **Diagnostic VM ceilings & Active WIP (`ml_mobile`,
+    [`real_model_m4pro_vm_measurements.json`](../bench/ml_mobile/real_model_m4pro_vm_measurements.json)):**
+    Single-trial diagnostic VM capture (`VirtualMac2,1`, non-headline, compared against prior `llama.cpp`
+    and `whisper.cpp` baselines tagged `prior_baseline_not_remeasured_this_run`): CPU `qwen2.5-0.5b-q8.ampk`
+    leads on all decode threads (`115.0`/`314.5`/`377.7` vs `112.3`/`265.2`/`289.1 tok/s` at `t=1/4/8`) and
+    `t=8` prefill (`2,597.9` vs `2,567.0 tok/s`); `llama-3.2-1b-q4km.ampk` leads all prefill threads
+    (`117.3`/`431.4`/`840.9` vs `113.3`/`413.1`/`769.8 tok/s`) and `t=4/8` decode (`134.8`/`216.3` vs
+    `133.7`/`197.6 tok/s`); and `whisper-tiny-en.ampk` sweeps `#1` across all `t=1/4/8` vs portable ARM64
+    NEON `whisper.cpp` (`GGML_ACCELERATE=OFF`, `803.4`/`219.5`/`114.1` vs `959.7`/`292.2`/`181.2 ms`) and
+    beats Apple AMX at `t=8` (`114.1` vs `163.0 ms`, `-30.0%`). For `whisper.cpp` Apple AMX at `t=4`
+    (`185.53 ms`) and `t=1` (`410.34 ms`), same-host `-ffp-contract=off` vs `-ffp-contract=fast` diagnostics
+    on identical AMPK NEON code speed up `1.53x` at `t=4` (`231.48 -> 151.77 ms`, beating AMX by `-18.2%`)
+    and `1.54x` at `t=1` (`902.77 -> 585.40 ms`), isolating `-ffp-contract=off` 0-ULP zero-FMA and Apple's
+    512+ GFLOPs/s AMX coprocessor (prohibited by AMPK 0-ULP cross-tier bit-exactness). **Active WIP
+    (optimization in progress):** `qwen2.5-0.5b-q8.ampk` `t=1`/`t=4` prefill (`347.1`/`1,307.5` vs prior
+    `llama.cpp` `402.6`/`1,410.4 tok/s`, where diagnostic `-ffp-contract=fast` closes `+9.5%`/`+7.4%` to
+    `380.1`/`1,404.3`, still short before repacking/reduction differences) and `llama-3.2-1b-q4km.ampk`
+    `t=1` decode (`37.5` vs prior `llama.cpp` `42.5 tok/s`, `+0.6%` under `-ffp-contract=fast`
+    [`35.58 -> 35.78 tok/s`], reflecting frozen Layout-3 vs load-time repacking without hardware PMU
+    counters yet).
 - **Hardware and audit milestones still pending:**
   - Physical SPI-NOR, discrete hardware TPM 2.0, Cortex-M33, physical iOS/Android `ml_mobile` AMPK comparisons against `llama.cpp`/MLX, multi-node IB RDMA, and independent external cryptographic/FIPS audits remain open workstreams.

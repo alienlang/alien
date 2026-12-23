@@ -2,7 +2,11 @@
 
 # Alien Documentation
 
-Start with the [README](../README.md) for highlights, runnable examples, quickstart commands, and headline benchmarks. Every file at the top level of `docs/` is a **canonical, current-state** guide in lowercase kebab-case (`README.md`, `CHANGELOG.md`, and subfolder index `README.md` files stay uppercase by convention; generated examples under `docs/rendered/` preserve source filenames). Historical design specs, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, and addenda live under [`docs/designs/`](designs/README.md).
+Start with the [README](../README.md) for highlights, runnable examples, quickstart commands, and headline
+benchmarks. Every file at the top level of `docs/` is a **canonical, current-state** guide in lowercase
+kebab-case (`README.md`, `CHANGELOG.md`, and subfolder index `README.md` files stay uppercase by convention;
+generated examples under `docs/rendered/` preserve source filenames). Historical design specs, versioned
+(`v2`/`v3`/`v4`) amendments, wave/phase plans, and addenda live under [`docs/designs/`](designs/README.md).
 
 ## Getting Started & Language
 
@@ -10,7 +14,14 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 - **[Beginner Tutorial](tutorial.md)**: Hands-on 7-lesson Expense Ledger walkthrough in [`examples/tutorial/`](../examples/tutorial/) with live rendered Python, TypeScript, Rust, Go, JS, Erlang, C++, Swift, and Kotlin views.
 - **[Language Guide](language-guide.md)**: Syntax, reader rules, gradual and strict static typing (`--strict-types`), ADTs/structs/exhaustive `match`, 3-layer error handling, affine uniqueness (`!T`), scoped arenas, modules, hygienic macros, and coding best practices.
 - **[API & Builtins Reference](api-reference.md)**: Builtins, embedded stdlib helpers, persistent collections (`HAMT`, `pvec`, `slice`), packed SIMD vectors, byte scanners, SHA-256/HMAC, fixnums, concurrency primitives, standard macros, `Option`/`Result` libraries, and the opt-in [`lib/`](../lib/README.md) tier.
-- **[CLI & Tooling Reference](cli-and-tooling.md)**: Execution and checking continuum, `alien` CLI flags, warm compile daemon (`--fast`), incremental `.xao` builds (`alien-link`), code-review rendering (`--render`, [rendered samples](rendered/README.md): [`alien-h`](rendered/alien-h/), [`py`](rendered/py/), [`js`](rendered/js/), [`ts`](rendered/ts/), [`rust`](rendered/rust/), [`go`](rendered/go/), [`erlang`](rendered/erlang/), [`cpp`](rendered/cpp/), [`swift`](rendered/swift/), [`kotlin`](rendered/kotlin/)), formatting (`alien-fmt`), scripting (`alien-run`, [`lib/SCRIPTING.md`](../lib/SCRIPTING.md)), LSP/flamegraph/property-testing tools, and all standalone native tools.
+- **[CLI & Tooling Reference](cli-and-tooling.md)**: Execution and checking continuum, `alien` CLI flags,
+  warm compile daemon (`--fast`), incremental `.xao` builds (`alien-link`), code-review rendering
+  (`--render`, [rendered samples](rendered/README.md): [`alien-h`](rendered/alien-h/), [`py`](rendered/py/),
+  [`js`](rendered/js/), [`ts`](rendered/ts/), [`rust`](rendered/rust/), [`go`](rendered/go/),
+  [`erlang`](rendered/erlang/), [`cpp`](rendered/cpp/), [`swift`](rendered/swift/),
+  [`kotlin`](rendered/kotlin/)), formatting (`alien-fmt`), scripting (`alien-run`,
+  [`lib/SCRIPTING.md`](../lib/SCRIPTING.md)), LSP/flamegraph/property-testing tools, and all standalone
+  native tools.
 - **[Concurrency Guide](concurrency-guide.md)**: Pure deterministic fork-join (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`), OS-thread actors, and opt-in ACR M:N preemptive green actors.
 - **[App Builder Guide](app-builder.md)**: Practical starting point for building real multi-platform apps across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS with Universal AlienMVC and AlienDB.
 
@@ -91,5 +102,21 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 
 - **[Engineering Reports & Audits (`docs/reports/`)](reports/README.md)**: Canonical in-repo index of substantive engineering audits, codebase censuses, and standalone benchmark reports, including the [Repo-Wide Big-O Complexity Audit](reports/repo-big-o-audit.md), [Non-Bootstrap C-Floor & Typed Alien-S Blocker Audit](reports/non-bootstrap-c-floor-audit.md), and [Codebase Size & Signal-Density Audit](reports/codebase-size-signal-audit.md).
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
-  - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs), [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-22-docs), [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-28-docs), [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs), [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs), [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-8-docs), [`designs/db/`](designs/README.md#databases--data-warehousing-docsdesignsdb-4-docs), [`designs/audio/`](designs/README.md#audio-dsp-docsdesignsaudio-3-docs), [`designs/crypto/`](designs/README.md#cryptography--audit-scopes-docsdesignscrypto-3-docs), [`designs/games/`](designs/README.md#aliengames-docsdesignsgames-1-docs)
-- **[Large Cold `-O2` & Self-Compile Speed, Phase 2 (approved)](designs/compiler/alien-large-compile-speed-p2-design.md)**: Six-lane design (leaf-pass gates and batched window-guard hoists, revision-tagged function contexts and fixnum dom-prop keys, an `-O1` x86-64 backend tier, flat AIR records and interned opcodes, IPA traversal and post-RO gates, a single typecheck record, self-contained lazy template headers feeding header-derived link order, aliases, and availability to one shared selector, and a supervised `alien --batch` with driver-owned publication against the pre-batch tree) with per-sub-lane floors and closed aggregate gates for `compile_awfy_all14` and `stage2_self`; follows the [Phase 1 design](designs/compiler/alien-large-compile-speed-design.md).
+  - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
+    [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-22-docs),
+    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-28-docs),
+    [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs),
+    [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
+    [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-8-docs),
+    [`designs/db/`](designs/README.md#databases--data-warehousing-docsdesignsdb-4-docs),
+    [`designs/audio/`](designs/README.md#audio-dsp-docsdesignsaudio-3-docs),
+    [`designs/crypto/`](designs/README.md#cryptography--audit-scopes-docsdesignscrypto-3-docs),
+    [`designs/games/`](designs/README.md#aliengames-docsdesignsgames-1-docs)
+- **[Large Cold `-O2` & Self-Compile Speed, Phase 2 (approved)](designs/compiler/alien-large-compile-speed-p2-design.md)**:
+  Six-lane design (leaf-pass gates and batched window-guard hoists, revision-tagged function contexts and
+  fixnum dom-prop keys, an `-O1` x86-64 backend tier, flat AIR records and interned opcodes, IPA traversal
+  and post-RO gates, a single typecheck record, self-contained lazy template headers feeding header-derived
+  link order, aliases, and availability to one shared selector, and a supervised `alien --batch` with
+  driver-owned publication against the pre-batch tree) with per-sub-lane floors and closed aggregate gates
+  for `compile_awfy_all14` and `stage2_self`; follows the
+  [Phase 1 design](designs/compiler/alien-large-compile-speed-design.md).
