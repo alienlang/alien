@@ -339,7 +339,12 @@
       (list "bench/verify/ttf_checked/TtfCheckedExtracted.lean")
       (list "lib/ttf_checked.aln" "bench/verify/ttf_checked/ttf_roots.txt")
       (list "bench/verify/ttf_checked/TtfCheckedProof.lean")
-      "./bench/verify/ttf_checked/check-ttf-extraction.aln --update")))
+      "./bench/verify/ttf_checked/check-ttf-extraction.aln --update")
+    (script-entry "pe-checked" "bench/verify/pe_checked/check-pe-extraction.aln" (list "--check")
+      (list "bench/verify/pe_checked/PeCheckedExtracted.lean")
+      (list "lib/pe_checked.aln" "bench/verify/pe_checked/pe_roots.txt")
+      (list "bench/verify/pe_checked/PeCheckedProof.lean")
+      "./bench/verify/pe_checked/check-pe-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
