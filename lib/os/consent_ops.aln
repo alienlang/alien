@@ -63,10 +63,13 @@
         (if (not (fx= (st/consentticket-state tk) (st/TICKET-ARMED))) tm
           (put tm tid (st/ticket-set-state tk (st/TICKET-CANCELLED) 0))))))
 
-  ;; Cancel ALL ARMED tickets in map tm (atomic lock/quarantine fence transition; Opus M2).
-  (def- cancel-all-armed-tickets ((ks (list i64)) (tm (map i64 st/ConsentTicket))) -> (map i64 st/ConsentTicket)
-    (if (null ks) tm
-      (cancel-all-armed-tickets (cdr ks) (cancel-ticket-if-armed tm (car ks)))))
+  ;; Cancel ALL ARMED tickets in map tm (atomic lock/quarantine fence transition; O(n) unordered fold, zero sort).
+  (def- cancel-all-armed-tickets ((tm (map i64 st/ConsentTicket))) -> (map i64 st/ConsentTicket)
+    (if (fx= (len tm) 0) tm
+      (map-fold (lambda ((acc (map i64 st/ConsentTicket)) (tid i64) (tk st/ConsentTicket)) -> (map i64 st/ConsentTicket)
+                  (if (fx= (st/consentticket-state tk) (st/TICKET-ARMED))
+                    (put acc tid (st/ticket-set-state tk (st/TICKET-CANCELLED) 0)) acc))
+                tm tm)))
 
   ;; Reclaim retired tickets while NEVER deleting the active record's ticket (Opus M-B / Neon #6).
   (def- reclaim-tickets-loop ((ks (list i64)) (tm (map i64 st/ConsentTicket)) (active-tid i64) (now-ms i64)) -> (map i64 st/ConsentTicket)
@@ -234,12 +237,13 @@
                 (res/Ok (st/lg-set lg 3 (put (st/uiconsentledger-receipts lg) receipt-id r1)))))))))))
 
   ;; Revoke all unburned receipts in map rm.
-  (def- revoke-unburned-receipts ((ks (list i64)) (rm (map i64 st/UiReceipt))) -> (map i64 st/UiReceipt)
-    (if (null ks) rm
-      (let* ((k (car ks)) (r (get rm k)))
-        (revoke-unburned-receipts (cdr ks)
-          (if (or (st/uireceipt-burned r) (st/uireceipt-revoked r)) rm
-            (put rm k (st/receipt-set-flags r nil t)))))))
+  ;; Revoke all unburned receipts in map rm (O(n) unordered fold, zero map-keys sort).
+  (def- revoke-unburned-receipts ((rm (map i64 st/UiReceipt))) -> (map i64 st/UiReceipt)
+    (if (fx= (len rm) 0) rm
+      (map-fold (lambda ((acc (map i64 st/UiReceipt)) (k i64) (r st/UiReceipt)) -> (map i64 st/UiReceipt)
+                  (if (or (st/uireceipt-burned r) (st/uireceipt-revoked r)) acc
+                    (put acc k (st/receipt-set-flags r nil t))))
+                rm rm)))
 
   ;; Canonical cancellation of the active record (Section 7.1).
   (def os-consent-cancel ((lg st/UiConsentLedger) (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
@@ -256,8 +260,10 @@
   ;; revokes ALL unburned receipts and cancels/resolves any active consent in one transition.
   (def os-consent-ledger-enter-locking ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
     (let* ((sa1 (st/os-consent-enter-locking (st/uiconsentledger-scanout lg)))
-           (tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
-           (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
+           (tm0 (st/uiconsentledger-tickets lg))
+           (rm0 (st/uiconsentledger-receipts lg))
+           (tm1 (cancel-all-armed-tickets tm0))
+           (rm1 (revoke-unburned-receipts rm0))
            (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 sa1)))
       (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg))))
 
@@ -267,8 +273,10 @@
       -> (res/Result st/UiConsentLedger str)
     (let ((rq (st/os-consent-elect-quarantine (st/uiconsentledger-scanout lg) finisher-token)))
       (if (res/err-p rq) (res/Err (res/err-err rq))
-        (let* ((tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
-               (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
+        (let* ((tm0 (st/uiconsentledger-tickets lg))
+               (rm0 (st/uiconsentledger-receipts lg))
+               (tm1 (cancel-all-armed-tickets tm0))
+               (rm1 (revoke-unburned-receipts rm0))
                (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 (res/ok-val rq))))
           (res/Ok (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg)))))))
 
@@ -285,49 +293,50 @@
   ;; Handle display restart: bumps display_epoch, cancels ARMED tickets, revokes receipts, cancels active record.
   (def os-consent-on-display-restart ((lg st/UiConsentLedger) (new-display-epoch i64) (new-sa st/ScanoutAuthority)
                                       (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
-    (let* ((tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
-           (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
+    (let* ((tm0 (st/uiconsentledger-tickets lg))
+           (rm0 (st/uiconsentledger-receipts lg))
+           (tm1 (cancel-all-armed-tickets tm0))
+           (rm1 (revoke-unburned-receipts rm0))
            (lg0 (st/lg-upd-fence lg new-display-epoch tm1 rm1 new-sa)))
       (os-consent-cancel lg0 now-ms cooldown-base-ms)))
 
-  ;; Release deferred outcomes when session becomes UNLOCKED.
-  (def- flush-outcomes-loop ((ks (list str)) (om (map str st/UiOutcomeEntry)) (now-ms i64))
+  ;; Release deferred outcomes when session becomes UNLOCKED (O(n) unordered fold, zero map-keys sort).
+  (def- flush-outcomes-map ((om (map str st/UiOutcomeEntry)) (now-ms i64))
       -> (map str st/UiOutcomeEntry)
-    (if (null ks) om
-      (let* ((k (car ks)) (e (get om k)))
-        (flush-outcomes-loop (cdr ks)
-          (if (and (st/uioutcomeentry-closed e) (fx= (st/uioutcomeentry-pollable-ms e) 0))
-            (put om k (st/make-uioutcomeentry
-                        (st/uioutcomeentry-handle e) (st/uioutcomeentry-consent-id e)
-                        (st/uioutcomeentry-req-dom e) (st/uioutcomeentry-req-gen e)
-                        (st/uioutcomeentry-outcome e) (st/uioutcomeentry-minted-slot e)
-                        (st/uioutcomeentry-space-id e) (st/uioutcomeentry-obj-id e) now-ms t nil))
-            om)
-          now-ms))))
+    (map-fold (lambda ((acc (map str st/UiOutcomeEntry)) (k str) (e st/UiOutcomeEntry)) -> (map str st/UiOutcomeEntry)
+                (if (and (st/uioutcomeentry-closed e) (fx= (st/uioutcomeentry-pollable-ms e) 0))
+                  (put acc k (st/make-uioutcomeentry
+                               (st/uioutcomeentry-handle e) (st/uioutcomeentry-consent-id e)
+                               (st/uioutcomeentry-req-dom e) (st/uioutcomeentry-req-gen e)
+                               (st/uioutcomeentry-outcome e) (st/uioutcomeentry-minted-slot e)
+                               (st/uioutcomeentry-space-id e) (st/uioutcomeentry-obj-id e) now-ms t nil))
+                  acc))
+              om om))
 
   ;; Flush deferred CapDelivered notices and start pollability clocks at unlock.
   (def os-consent-on-unlock-flush ((lg st/UiConsentLedger) (new-sa st/ScanoutAuthority) (now-ms i64))
       -> st/UiConsentLedger
-    (st/lg-set (st/lg-set lg 2 (flush-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
-                                                    (st/uiconsentledger-outcomes lg) now-ms))
-               4 new-sa))
+    (let ((om (st/uiconsentledger-outcomes lg)))
+      (st/lg-set (if (fx= (len om) 0) lg (st/lg-set lg 2 (flush-outcomes-map om now-ms)))
+                 4 new-sa)))
 
-  ;; Reap retired outcome entries past 60s TTL or dead endpoint.
-  (def- reap-outcomes-loop ((ks (list str)) (om (map str st/UiOutcomeEntry)) (dead-dom i64)
-                            (dead-gen i64) (now-ms i64)) -> (map str st/UiOutcomeEntry)
-    (if (null ks) om
-      (let* ((k (car ks)) (e (get om k))
-             (ep-dead (and (fx> dead-dom 0) (fx= (st/uioutcomeentry-req-dom e) dead-dom)
-                           (fx= (st/uioutcomeentry-req-gen e) dead-gen)))
-             (expired (and (st/uioutcomeentry-closed e) (fx> (st/uioutcomeentry-pollable-ms e) 0)
-                           (fx>= now-ms (st/add-ts (st/uioutcomeentry-pollable-ms e) (st/UI-OUTCOME-TTL-MS))))))
-        (reap-outcomes-loop (cdr ks) (if (or ep-dead expired) (del om k) om) dead-dom dead-gen now-ms))))
+  ;; Reap retired outcome entries past 60s TTL or dead endpoint (O(n) unordered fold, zero map-keys sort).
+  (def- reap-outcomes-map ((om (map str st/UiOutcomeEntry)) (dead-dom i64)
+                           (dead-gen i64) (now-ms i64)) -> (map str st/UiOutcomeEntry)
+    (map-fold (lambda ((acc (map str st/UiOutcomeEntry)) (k str) (e st/UiOutcomeEntry)) -> (map str st/UiOutcomeEntry)
+                (let ((ep-dead (and (fx> dead-dom 0) (fx= (st/uioutcomeentry-req-dom e) dead-dom)
+                                    (fx= (st/uioutcomeentry-req-gen e) dead-gen)))
+                      (expired (and (st/uioutcomeentry-closed e) (fx> (st/uioutcomeentry-pollable-ms e) 0)
+                                    (fx>= now-ms (st/add-ts (st/uioutcomeentry-pollable-ms e) (st/UI-OUTCOME-TTL-MS))))))
+                  (if (or ep-dead expired) (del acc k) acc)))
+              om om))
 
   ;; Public outcome-pool reaper.
   (def os-consent-reap-outcomes ((lg st/UiConsentLedger) (dead-dom i64) (dead-gen i64) (now-ms i64))
       -> st/UiConsentLedger
-    (st/lg-set lg 2 (reap-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
-                                        (st/uiconsentledger-outcomes lg) dead-dom dead-gen now-ms)))
+    (let ((om (st/uiconsentledger-outcomes lg)))
+      (if (fx= (len om) 0) lg
+        (st/lg-set lg 2 (reap-outcomes-map om dead-dom dead-gen now-ms)))))
 
   ;; Non-destructive ui_consent_poll(handle) (Section 3.5, Appendix C):
   ;; ERR_PERM for foreign/unknown handle FIRST (whatever state), then ERR_STATE while fenced,
