@@ -92,9 +92,9 @@
         ((eq op 'expand) (fill-val (car (node-ins tn))))
         (t nil))))
 
-  ;; Rounds an f64 through f32.
+  ;; Rounds an f64 through f32 via hardware bitcast (zero allocation).
   (def- f32-round ((v f64)) -> f64
-    (f32-vec-ref (f32-vec-from-list (list v)) 0))
+    (f32-bits->f64 (f64->f32-bits v)))
 
   ;; True when constant v equals 1 / cols in f64 or f32.
   (def- inv-cols-p ((v any) (cols i64)) -> bool

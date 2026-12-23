@@ -198,9 +198,7 @@
         ((not (all-quant-safe-f64-p w 0 total))
          (cons 'err "quantize-weight-absmax: weight magnitude overflows finite INT8 dequantization"))
         (t
-         (let (((q0 !i64-vec) (i64-vec-make total 0))
-               ((s0 !f64-vec) (f64-vec-make n 1.0)))
-           (cons 'ok (quant-weight-absmax-rows w n k 0 q0 s0)))))))
+         (cons 'ok (quant-weight-absmax-rows w n k 0 (i64-vec-make total 0) (f64-vec-make n 1.0)))))))
 
   ;; Computes normalized reconstruction SSE sum_j ((w[base+j] - dequant) / amax)^2 for overflow safety.
   (def- channel-sse ((w f64-vec) (base i64) (j i64) (k i64) (scale f64) (amax f64) (acc f64)) -> f64
@@ -326,9 +324,9 @@
         ((not (all-quant-safe-f64-p w 0 total))
          (cons 'err "quantize-weight-mse: weight magnitude overflows finite INT8 dequantization"))
         (t
-         (let (((q0 !i64-vec) (i64-vec-make total 0))
-               ((s0 !f64-vec) (f64-vec-make n 1.0)))
-           (cons 'ok (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters q0 s0)))))))
+         (cons 'ok
+               (quant-weight-mse-rows w n k 0 alpha-min num-steps refine-iters
+                                      (i64-vec-make total 0) (f64-vec-make n 1.0)))))))
 
   ;; Dequantizes all channels of a QuantWeightPC into out.
   (def- dequant-weight-rows ((qdata i64-vec) (scales f64-vec) (n i64) (k i64) (c i64)
@@ -351,8 +349,7 @@
         ((not (fx= (f64-vec-len scales) n))
          (error "dequantize-weight-pc: scales length mismatch"))
         (t
-         (let (((out !f64-vec) (f64-vec-make total 0.0)))
-           (dequant-weight-rows qdata scales n k 0 out))))))
+         (dequant-weight-rows qdata scales n k 0 (f64-vec-make total 0.0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Activation quantization: dynamic per-token and static per-tensor INT8
@@ -385,9 +382,7 @@
         ((not (all-quant-safe-f64-p a 0 total))
          (cons 'err "quantize-act-dynamic: activation magnitude overflows finite INT8 dequantization"))
         (t
-         (let (((q0 !i64-vec) (i64-vec-make total 0))
-               ((s0 !f64-vec) (f64-vec-make m 1.0)))
-           (cons 'ok (quant-act-dyn-rows a m k 0 q0 s0)))))))
+         (cons 'ok (quant-act-dyn-rows a m k 0 (i64-vec-make total 0) (f64-vec-make m 1.0)))))))
 
   ;; Calibrates a static per-tensor symmetric INT8 activation scale from calibration samples.
   (def calibrate-act-static-absmax ((a f64-vec)) -> (pair sym any)
@@ -444,8 +439,7 @@
         ((not (fx= (f64-vec-len scales) need-s))
          (error "dequantize-act: scales length mismatch"))
         (t
-         (let (((out !f64-vec) (f64-vec-make total 0.0)))
-           (dequant-act-rows qdata scales dyn m k 0 out))))))
+         (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure reference matmuls: f64, W8A16, and W8A8
@@ -545,8 +539,7 @@
         ((not (all-finite-f64-p w 0 lw))
          (cons 'err "matmul-f64-ref: w contains non-finite value"))
         (t
-         (let (((out !f64-vec) (f64-vec-make (fx* m n) 0.0)))
-           (cons 'ok (matmul-f64-rows a w bias 0 m n k out)))))))
+         (cons 'ok (matmul-f64-rows a w bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
   ;; Computes dot product of f64 row a[abase..abase+k) with int8 weight row qw[wbase..wbase+k).
   ;; Multiplies dot * s1 * s2 without premature intermediate overflow or underflow.
@@ -564,53 +557,45 @@
            (f64* (f64* dot-f s1) s2)
            (f64* (f64* dot-f s2) s1))))))
 
-  ;; Finds (hi-max . lo-max) of |a[abase+j]| over q!=0 lanes split at 1.0 to preserve small residuals beside huge cancellations.
-  (def- nz-lane-split-max ((a f64-vec) (abase i64) (qw i64-vec) (wbase i64)
-                           (j i64) (k i64) (hmax f64) (lmax f64)) -> (pair f64 f64)
+  ;; Computes overflow/underflow-safe W8A16 cell dot product in two phases (phase=0 max, phase=1 dot), zero alloc.
+  (def- w8a16-cell-dot ((a f64-vec) (abase i64) (qw i64-vec) (wbase i64) (ws f64-vec) (c i64) (phase i64)
+                        (j i64) (k i64) (hmax f64) (lmax f64) (hacc f64) (lacc f64)) -> f64
     (cond
-      ((fx>= j k) (cons hmax lmax))
-      ((fx= (i64-vec-ref qw (fx+ wbase j)) 0)
-       (nz-lane-split-max a abase qw wbase (fx+ j 1) k hmax lmax))
-      (t
-       (let ((ab (num/f64-abs (f64-vec-ref a (fx+ abase j)))))
-         (if (num/f64-ge ab 1.0)
-           (nz-lane-split-max a abase qw wbase (fx+ j 1) k (if (f64> ab hmax) ab hmax) lmax)
-           (nz-lane-split-max a abase qw wbase (fx+ j 1) k hmax (if (f64> ab lmax) ab lmax)))))))
-
-  ;; Accumulates split normalized (hi-acc . lo-acc) over |a|>=1.0 and |a|<1.0 lanes independently.
-  (def- dot-f64-i8-split-row ((a f64-vec) (abase i64) (qw i64-vec) (wbase i64)
-                              (hmax f64) (lmax f64) (j i64) (k i64)
-                              (hacc f64) (lacc f64)) -> (pair f64 f64)
-    (if (fx>= j k)
-      (cons hacc lacc)
-      (let ((qi (i64-vec-ref qw (fx+ wbase j))))
-        (if (fx= qi 0)
-          (dot-f64-i8-split-row a abase qw wbase hmax lmax (fx+ j 1) k hacc lacc)
-          (let* ((av (f64-vec-ref a (fx+ abase j)))
-                 (ab (num/f64-abs av)))
+      ((fx= phase 0)
+       (cond
+         ((fx>= j k)
+          (if (and (f64= hmax 0.0) (f64= lmax 0.0)) 0.0
+            (w8a16-cell-dot a abase qw wbase ws c 1 0 k hmax lmax 0.0 0.0)))
+         ((fx= (i64-vec-ref qw (fx+ wbase j)) 0)
+          (w8a16-cell-dot a abase qw wbase ws c 0 (fx+ j 1) k hmax lmax 0.0 0.0))
+         (t
+          (let ((ab (num/f64-abs (f64-vec-ref a (fx+ abase j)))))
             (if (num/f64-ge ab 1.0)
-              (dot-f64-i8-split-row a abase qw wbase hmax lmax (fx+ j 1) k
-                                    (f64+ hacc (f64* (f64/ av hmax) (f64 qi))) lacc)
-              (dot-f64-i8-split-row a abase qw wbase hmax lmax (fx+ j 1) k
-                                    hacc (f64+ lacc (f64* (f64/ av lmax) (f64 qi))))))))))
+              (w8a16-cell-dot a abase qw wbase ws c 0 (fx+ j 1) k (if (f64> ab hmax) ab hmax) lmax 0.0 0.0)
+              (w8a16-cell-dot a abase qw wbase ws c 0 (fx+ j 1) k hmax (if (f64> ab lmax) ab lmax) 0.0 0.0))))))
+      ((fx>= j k)
+       (let ((wsc (f64-vec-ref ws c)))
+         (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 hacc hmax wsc))
+               (if (f64= lmax 0.0) 0.0 (scale-two-f64 lacc lmax wsc)))))
+      (t
+       (let ((qi (i64-vec-ref qw (fx+ wbase j))))
+         (if (fx= qi 0)
+           (w8a16-cell-dot a abase qw wbase ws c 1 (fx+ j 1) k hmax lmax hacc lacc)
+           (let* ((av (f64-vec-ref a (fx+ abase j)))
+                  (ab (num/f64-abs av)))
+             (if (num/f64-ge ab 1.0)
+               (w8a16-cell-dot a abase qw wbase ws c 1 (fx+ j 1) k hmax lmax
+                               (f64+ hacc (f64* (f64/ av hmax) (f64 qi))) lacc)
+               (w8a16-cell-dot a abase qw wbase ws c 1 (fx+ j 1) k hmax lmax
+                               hacc (f64+ lacc (f64* (f64/ av lmax) (f64 qi)))))))))))
 
   ;; Computes one row of W8A16 reference matmul with overflow/underflow-safe per-channel rescaling.
+  ;; @opt-hot
   (def- matmul-w8a16-cols ((a f64-vec) (qw i64-vec) (ws f64-vec) (bias any)
                            (r i64) (c i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n)
       out
-      (let* ((abase (fx* r k))
-             (wbase (fx* c k))
-             (mx (nz-lane-split-max a abase qw wbase 0 k 0.0 0.0))
-             (hmax (car mx))
-             (lmax (cdr mx))
-             (wsc (f64-vec-ref ws c))
-             (scaled (if (and (f64= hmax 0.0) (f64= lmax 0.0))
-                       0.0
-                       (let* ((ac (dot-f64-i8-split-row a abase qw wbase hmax lmax 0 k 0.0 0.0))
-                              (hv (if (f64= hmax 0.0) 0.0 (scale-two-f64 (car ac) hmax wsc)))
-                              (lv (if (f64= lmax 0.0) 0.0 (scale-two-f64 (cdr ac) lmax wsc))))
-                         (f64+ hv lv))))
+      (let* ((scaled (w8a16-cell-dot a (fx* r k) qw (fx* c k) ws c 0 0 k 0.0 0.0 0.0 0.0))
              (v (if (null bias) scaled (f64+ scaled (f64-vec-ref bias c)))))
         (matmul-w8a16-cols a qw ws bias r (fx+ c 1) n k (f64-vec-set out (fx+ (fx* r n) c) v)))))
 
@@ -640,9 +625,8 @@
         ((not (all-finite-f64-p a 0 la))
          (cons 'err "matmul-w8a16-ref: a contains non-finite value"))
         (t
-         (let (((out !f64-vec) (f64-vec-make (fx* m n) 0.0)))
-           (cons 'ok (matmul-w8a16-rows a (quantweightpc-qdata qw) (quantweightpc-scales qw)
-                                        bias 0 m n k out)))))))
+         (cons 'ok (matmul-w8a16-rows a (quantweightpc-qdata qw) (quantweightpc-scales qw)
+                                      bias 0 m n k (f64-vec-make (fx* m n) 0.0)))))))
 
   ;; Computes exact integer dot product sum_{j=0..k-1} qa[abase + j] * qw[wbase + j].
   (def- dot-i8-row ((qa i64-vec) (abase i64) (qw i64-vec) (wbase i64) (j i64) (k i64) (acc i64)) -> i64
@@ -688,10 +672,9 @@
         ((not (out-shape-ok-p m n))
          (cons 'err "matmul-w8a8-ref: output size m * n exceeds 33554432 packed-vector limit"))
         (t
-         (let (((out !f64-vec) (f64-vec-make (fx* m n) 0.0)))
-           (cons 'ok (matmul-w8a8-rows (quantact-qdata qa) (quantact-scales qa) (quantact-dynamic-p qa)
-                                       (quantweightpc-qdata qw) (quantweightpc-scales qw)
-                                       bias 0 m n ka out)))))))
+         (cons 'ok (matmul-w8a8-rows (quantact-qdata qa) (quantact-scales qa) (quantact-dynamic-p qa)
+                                     (quantweightpc-qdata qw) (quantweightpc-scales qw)
+                                     bias 0 m n ka (f64-vec-make (fx* m n) 0.0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)

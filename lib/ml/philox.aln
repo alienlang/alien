@@ -19,117 +19,95 @@
     (let ((u (num/u64-from-fixnum seed)))
       (rng-key (num/u64-lo u) (num/u64-hi u))))
 
-  ;; Execute rem remaining Philox-4x32 rounds with Salmon et al. SC11 constants.
-  ;; The exact 4-lane output block is length-indexed so -O2 folds away each lane read's bounds check.
+  ;; Narrows a fixnum-safe u64 result (< 2^60) to i64 with zero runtime cost.
+  (defmacro u64->fx (v)
+    `(let ((x# ,v)) (if (fixnump x#) x# 0)))
+
+  ;; Execute rem remaining Philox-4x32 rounds with Salmon et al. SC11 constants (zero heap allocation).
   (def- philox-rounds ((c0 i64) (c1 i64) (c2 i64) (c3 i64)
-                       (k0 i64) (k1 i64) (rem i64)) -> (i64-vec 4)
+                       (k0 i64) (k1 i64) (rem i64)) -> (values i64 i64 i64 i64)
     (if (fx<= rem 0)
-      (i64-vec-from-list (list c0 c1 c2 c3))
-      (let* ((p0 (num/u32-mul-wide 3528531795 c0))
-             (lo0 (car p0))
-             (hi0 (cdr p0))
-             (p1 (num/u32-mul-wide 3449720151 c2))
-             (lo1 (car p1))
-             (hi1 (cdr p1))
-             (nc0 (num/u32-xor (num/u32-xor hi1 c1) k0))
-             (nc2 (num/u32-xor (num/u32-xor hi0 c3) k1))
-             (nk0 (num/u32-add k0 2654435769))
-             (nk1 (num/u32-add k1 3144134277)))
+      (values c0 c1 c2 c3)
+      (let* ((p0 (u64* 3528531795 c0))
+             (lo0 (u64->fx (u64-and p0 4294967295)))
+             (hi0 (u64->fx (u64-shr p0 32)))
+             (p1 (u64* 3449720151 c2))
+             (lo1 (u64->fx (u64-and p1 4294967295)))
+             (hi1 (u64->fx (u64-shr p1 32)))
+             (nc0 (fxand (fxxor (fxxor hi1 c1) k0) 4294967295))
+             (nc2 (fxand (fxxor (fxxor hi0 c3) k1) 4294967295))
+             (nk0 (fxand (fx+ k0 2654435769) 4294967295))
+             (nk1 (fxand (fx+ k1 3144134277) 4294967295)))
         (philox-rounds nc0 lo1 nc2 lo0 nk0 nk1 (fx- rem 1)))))
 
-  ;; Run the 10-round core on four counter lanes, the in-module path that skips the counter-list round trip.
-  (def- philox-block ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (key (pair i64 i64))) -> (i64-vec 4)
-    (philox-rounds (num/u32-mask c0) (num/u32-mask c1) (num/u32-mask c2) (num/u32-mask c3)
-                   (num/u32-mask (car key)) (num/u32-mask (cdr key)) 10))
+  ;; Run the 10-round core on four counter lanes, returning 4 unboxed u32 words with zero allocation.
+  (def- philox-block ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64)) -> (values i64 i64 i64 i64)
+    (philox-rounds (fxand c0 4294967295) (fxand c1 4294967295)
+                   (fxand c2 4294967295) (fxand c3 4294967295)
+                   (fxand k0 4294967295) (fxand k1 4294967295) 10))
 
   ;; Run exact 10-round Philox-4x32-10 on a 4-element u32 counter list and (k0 . k1) key pair.
   (def philox-4x32-10 ((ctr (list i64)) (key (pair i64 i64))) -> (list i64)
-    (let* ((c0 (num/u32-mask (car ctr)))
-           (t1 (cdr ctr))
-           (c1 (num/u32-mask (car t1)))
-           (t2 (cdr t1))
-           (c2 (num/u32-mask (car t2)))
-           (c3 (num/u32-mask (car (cdr t2))))
-           (k0 (num/u32-mask (car key)))
-           (k1 (num/u32-mask (cdr key)))
-           ((out (i64-vec 4)) (philox-rounds c0 c1 c2 c3 k0 k1 10)))
-      (list (i64-vec-ref out 0) (i64-vec-ref out 1)
-            (i64-vec-ref out 2) (i64-vec-ref out 3))))
+    (let* ((t1 (cdr ctr)) (t2 (cdr t1)))
+      (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64))
+            (philox-block (car ctr) (car t1) (car t2) (car (cdr t2)) (car key) (cdr key))
+        (list r0 r1 r2 r3))))
 
   ;; Derive an independent child key by folding an integer tag through a domain-separated Philox block.
   (def rng-split ((key (pair i64 i64)) (fold-in i64)) -> (pair i64 i64)
-    (let* ((u (num/u64-from-fixnum fold-in))
-           ((out (i64-vec 4)) (philox-block (num/u64-lo u) (num/u64-hi u)
-                                            1397771348 1262836016 key)))
-      (cons (i64-vec-ref out 0) (i64-vec-ref out 1))))
+    (let ((u (num/u64-from-fixnum fold-in)))
+      (bind ((r0 i64) (r1 i64) (_r2 i64) (_r3 i64))
+            (philox-block (num/u64-lo u) (num/u64-hi u) 1397771348 1262836016 (car key) (cdr key))
+        (cons r0 r1))))
 
   ;; Convert an unsigned 32-bit word into an exact IEEE f32 uniform variate in [0.0, 1.0).
   (def u32-to-uniform-f32 ((u i64)) -> f64
-    (let ((top24 (num/u32-shr (num/u32-mask u) 8)))
-      (f64/ (f64 top24) 16777216.0)))
+    (f64/ (f64 (fxshr (fxand u 4294967295) 8)) 16777216.0))
 
   ;; Store val into affine f32-vec v at idx when idx < n, otherwise leave v unchanged.
   (def- set-if-lt ((v !f32-vec) (idx i64) (n i64) (val f64)) -> !f32-vec
-    (if (fx< idx n)
-      (put v idx val)
-      v))
+    (if (fx< idx n) (put v idx val) v))
 
   ;; Fill an affine f32-vec with uniform [0.0, 1.0) variates 4 lanes per Philox block.
-  (def- fill-uniform-loop ((v !f32-vec) (key (pair i64 i64))
-                           (blk i64) (i i64) (n i64)) -> !f32-vec
-    (if (fx>= i n)
-      v
-      (let* ((bu (num/u64-from-fixnum blk))
-             ((out (i64-vec 4)) (philox-block (num/u64-lo bu) (num/u64-hi bu) 0 0 key))
-             (r0 (i64-vec-ref out 0))
-             (r1 (i64-vec-ref out 1))
-             (r2 (i64-vec-ref out 2))
-             (r3 (i64-vec-ref out 3))
-             ((v1 !f32-vec) (set-if-lt v i n (u32-to-uniform-f32 r0)))
-             ((v2 !f32-vec) (set-if-lt v1 (fx+ i 1) n (u32-to-uniform-f32 r1)))
-             ((v3 !f32-vec) (set-if-lt v2 (fx+ i 2) n (u32-to-uniform-f32 r2)))
-             ((v4 !f32-vec) (set-if-lt v3 (fx+ i 3) n (u32-to-uniform-f32 r3))))
-        (fill-uniform-loop v4 key (fx+ blk 1) (fx+ i 4) n))))
+  ;; @opt-hot
+  (def- fill-uniform-loop ((v !f32-vec) (k0 i64) (k1 i64) (blk i64) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) v
+      (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64))
+            (philox-rounds (fxand blk 4294967295) (fxand (fxshr blk 32) 4294967295) 0 0 k0 k1 10)
+        (let* (((v1 !f32-vec) (set-if-lt v i n (f64/ (f64 (fxshr r0 8)) 16777216.0)))
+               ((v2 !f32-vec) (set-if-lt v1 (fx+ i 1) n (f64/ (f64 (fxshr r1 8)) 16777216.0)))
+               ((v3 !f32-vec) (set-if-lt v2 (fx+ i 2) n (f64/ (f64 (fxshr r2 8)) 16777216.0)))
+               ((v4 !f32-vec) (set-if-lt v3 (fx+ i 3) n (f64/ (f64 (fxshr r3 8)) 16777216.0))))
+          (fill-uniform-loop v4 k0 k1 (fx+ blk 1) (fx+ i 4) n)))))
 
   ;; Generate an f32-vec of n deterministic uniform variates in [0.0, 1.0).
   (def rng-uniform-f32-vec ((key (pair i64 i64)) (n i64)) -> f32-vec
     (let* ((cnt (if (fx< n 0) 0 n))
-           (k (rng-key (car key) (cdr key)))
            ((v !f32-vec) (f32-vec-make cnt 0.0)))
-      (fill-uniform-loop v k 0 0 cnt)))
+      (fill-uniform-loop v (fxand (car key) 4294967295) (fxand (cdr key) 4294967295) 0 0 cnt)))
 
-  ;; Transform two u32 words into a pair of independent standard normal variates via Box-Muller.
-  (def- box-muller-pair ((a i64) (b i64)) -> (pair f64 f64)
-    (let* ((u1 (f64- 1.0 (u32-to-uniform-f32 a)))
-           (u2 (u32-to-uniform-f32 b))
+  ;; Write two independent Box-Muller normal variates into affine f32-vec v at i, i+1 (single sincos, zero alloc).
+  (def- box-muller-put ((v !f32-vec) (i i64) (n i64) (a i64) (b i64)) -> !f32-vec
+    (let* ((u1 (f64- 1.0 (f64/ (f64 (fxshr a 8)) 16777216.0)))
+           (u2 (f64/ (f64 (fxshr b 8)) 16777216.0))
            (neg2ln (f64* -2.0 (mp/log u1)))
            (rad (f64sqrt (if (f64< neg2ln 0.0) 0.0 neg2ln)))
            (theta (f64* 6.2831853071795865 u2)))
-      (cons (f64* rad (mp/cos theta))
-            (f64* rad (mp/sin theta)))))
+      (mp/with-sincos-m c s theta
+        (set-if-lt (set-if-lt v i n (f64* rad c)) (fx+ i 1) n (f64* rad s)))))
 
   ;; Fill an affine f32-vec with standard normal variates 4 lanes per Philox block via Box-Muller.
-  (def- fill-normal-loop ((v !f32-vec) (key (pair i64 i64))
-                          (blk i64) (i i64) (n i64)) -> !f32-vec
-    (if (fx>= i n)
-      v
-      (let* ((bu (num/u64-from-fixnum blk))
-             ((out (i64-vec 4)) (philox-block (num/u64-lo bu) (num/u64-hi bu) 1 0 key))
-             (r0 (i64-vec-ref out 0))
-             (r1 (i64-vec-ref out 1))
-             (r2 (i64-vec-ref out 2))
-             (r3 (i64-vec-ref out 3))
-             (p0 (box-muller-pair r0 r1))
-             (p1 (box-muller-pair r2 r3))
-             ((v1 !f32-vec) (set-if-lt v i n (car p0)))
-             ((v2 !f32-vec) (set-if-lt v1 (fx+ i 1) n (cdr p0)))
-             ((v3 !f32-vec) (set-if-lt v2 (fx+ i 2) n (car p1)))
-             ((v4 !f32-vec) (set-if-lt v3 (fx+ i 3) n (cdr p1))))
-        (fill-normal-loop v4 key (fx+ blk 1) (fx+ i 4) n))))
+  ;; @opt-hot
+  (def- fill-normal-loop ((v !f32-vec) (k0 i64) (k1 i64) (blk i64) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) v
+      (bind ((r0 i64) (r1 i64) (r2 i64) (r3 i64))
+            (philox-rounds (fxand blk 4294967295) (fxand (fxshr blk 32) 4294967295) 1 0 k0 k1 10)
+        (let* (((v1 !f32-vec) (box-muller-put v i n r0 r1))
+               ((v2 !f32-vec) (box-muller-put v1 (fx+ i 2) n r2 r3)))
+          (fill-normal-loop v2 k0 k1 (fx+ blk 1) (fx+ i 4) n)))))
 
   ;; Generate an f32-vec of n deterministic standard normal variates using safe Box-Muller.
   (def rng-normal-f32-vec ((key (pair i64 i64)) (n i64)) -> f32-vec
     (let* ((cnt (if (fx< n 0) 0 n))
-           (k (rng-key (car key) (cdr key)))
            ((v !f32-vec) (f32-vec-make cnt 0.0)))
-      (fill-normal-loop v k 0 0 cnt))))
+      (fill-normal-loop v (fxand (car key) 4294967295) (fxand (cdr key) 4294967295) 0 0 cnt))))

@@ -35,8 +35,15 @@
 
   (def- clamp-box ((x f64) (lo f64) (hi f64)) -> f64 (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
 
-  ;; Unboxed module-private logit clamp into [-50.0, 50.0] (preserves NaN, matches ev/clamp-logit).
-  (def- clamp-logit-local ((z f64)) -> f64 (cond ((f64< z -50.0) -50.0) ((f64> z 50.0) 50.0) (t z)))
+  ;; Unboxed module-private logit clamp into [-50.0, 50.0] (preserves NaN/sNaN bits unchanged).
+  (defmacro clamp-logit-local (z)
+    `(let ((__er_z ,z)) (cond ((f64< __er_z -50.0) -50.0) ((f64> __er_z 50.0) 50.0) (t __er_z))))
+
+  ;; Unboxed module-private BCE term softplus(clamp(z)) - y * clamp(z) (matches ev/bce-logit-term, zero box alloc).
+  (def- bce-local ((z f64) (y f64)) -> f64
+    (let* ((zc (clamp-logit-local z))
+           (az (if (f64< zc 0.0) (f64- 0.0 zc) zc)) (pos (if (f64> zc 0.0) zc 0.0)))
+      (f64- (f64+ pos (mp/log (f64+ 1.0 (mp/exp (f64* -1.0 az))))) (f64* y zc))))
 
   ;; Validates finite non-negative weights with finite strictly positive sum.
   (def- check-weight-sum ((ctx str) (weights f64-vec) (i i64) (n i64) (acc f64)) -> f64
@@ -79,17 +86,27 @@
        (let ((_ (check-non-nan-vec ctx "model logits" (at models k) 0 n)))
          (check-models-non-nan ctx models (fx+ k 1) nm n)))))
 
+  ;; Computes weighted sum of clamped model logits for a single row across models k..nm-1.
   (def- blend-row-sum ((models vec) (weights f64-vec) (row i64) (k i64) (nm i64) (acc f64)) -> f64
     (if (fx>= k nm) acc
-      (let ((z (clamp-logit-local (f64-vec-ref (at models k) row)))
-            (vk (f64-vec-ref weights k)))
-        (blend-row-sum models weights row (fx+ k 1) nm (f64+ acc (f64* vk z))))))
-
-  (def- apply-blend-loop ((models vec) (weights f64-vec) (bias f64)
-                          (out !f64-vec) (i i64) (n i64) (nm i64)) -> f64-vec
+      (blend-row-sum models weights row (fx+ k 1) nm
+        (f64+ acc (f64* (f64-vec-ref weights k) (clamp-logit-local (f64-vec-ref (at models k) row)))))))
+  ;; Accumulates one model's weighted clamped logits into affine !f64-vec out sequentially (SIMD/PWF friendly).
+  ;; @opt-hot
+  (def- blend-add-model ((mk f64-vec) (vk f64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((u (clamp-logit-local (f64+ (blend-row-sum models weights i 0 nm 0.0) bias))))
-        (apply-blend-loop models weights bias (f64-vec-set out i u) (fx+ i 1) n nm))))
+      (blend-add-model mk vk (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* vk (clamp-logit-local (f64-vec-ref mk i)))))
+        (fx+ i 1) n)))
+  ;; Adds scalar bias and clamps each row of affine !f64-vec out sequentially.
+  ;; @opt-hot
+  (def- blend-add-bias ((bias f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (blend-add-bias bias (f64-vec-set out i (clamp-logit-local (f64+ (f64-vec-ref out i) bias))) (fx+ i 1) n)))
+  ;; Outer loop over models k=0..nm-1 (bit-identical addition order to row-major dot, zero per-row vec-ref).
+  ;; @opt-hot
+  (def- apply-blend-loop ((models vec) (weights f64-vec) (bias f64) (out !f64-vec) (k i64) (n i64) (nm i64)) -> f64-vec
+    (if (fx>= k nm) (blend-add-bias bias out 0 n)
+      (apply-blend-loop models weights bias (blend-add-model (at models k) (f64-vec-ref weights k) out 0 n) (fx+ k 1) n nm)))
 
   ;; Applies a weighted sum of model logits plus scalar bias.
   (def apply-logit-blend ((models vec) (weights f64-vec) (bias f64)) -> f64-vec
@@ -183,14 +200,15 @@
       (let ((d (f64- (f64-vec-ref p k) (f64/ 1.0 (f64 nm)))))
         (blend-reg-penalty p nm l2 (fx+ k 1) (f64+ acc (f64* d d))))))
 
+  ;; Evaluates weighted BCE sum across rows [i, n) for blended model logits p[0..nm) + bias p[nm].
   (def- blend-loss-rows ((models vec) (labels f64-vec) (weights f64-vec)
                          (p f64-vec) (nm i64) (i i64) (n i64) (inv-w f64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let* ((wn (f64* (f64-vec-ref weights i) inv-w))
              (y (f64-vec-ref labels i)) (b (f64-vec-ref p nm))
-             (u (ev/clamp-logit (f64+ (blend-row-sum models p i 0 nm 0.0) b))))
+             (u (clamp-logit-local (f64+ (blend-row-sum models p i 0 nm 0.0) b))))
         (blend-loss-rows models labels weights p nm (fx+ i 1) n inv-w
-          (f64+ acc (f64* wn (ev/bce-logit-term u y)))))))
+          (f64+ acc (f64* wn (bce-local u y)))))))
 
   (def- blend-objective ((models vec) (labels f64-vec) (weights f64-vec)
                          (p f64-vec) (nm i64) (n i64) (wsum f64) (l2 f64)) -> f64
@@ -232,13 +250,13 @@
     (if (fx>= i n) (f64-vec-set gh (fx+ g-off dim) loss)
       (let* ((w (f64-vec-ref weights i))
              (y (f64-vec-ref labels i))
-             (u (ev/clamp-logit (f64+ (blend-row-sum models p i 0 nm 0.0) (f64-vec-ref p nm))))
-             (prob (ev/sigmoid-clamped u)) (wn (f64* w inv-w)) (wr (f64* wn (f64- prob y)))
+             (u (clamp-logit-local (f64+ (blend-row-sum models p i 0 nm 0.0) (f64-vec-ref p nm))))
+             (prob (mp/sigmoid u)) (wn (f64* w inv-w)) (wr (f64* wn (f64- prob y)))
              (wd (f64* wn (f64* prob (f64- 1.0 prob))))
              ((gh1 !f64-vec) (accum-grad-row models i gh g-off nm dim wr 0))
              ((gh2 !f64-vec) (accum-hess-row models i gh1 nm dim wd 0)))
         (blend-gh-rows models labels weights p gh2 g-off nm dim (fx+ i 1) n inv-w
-          (f64+ loss (f64* wn (ev/bce-logit-term u y)))))))
+          (f64+ loss (f64* wn (bce-local u y)))))))
 
   ;; Adds L2 shrinkage gradient toward 1/nm into gh[g-off..g-off+nm) in place.
   (def- reg-grad ((gh !f64-vec) (g-off i64) (p f64-vec) (nm i64) (l2 f64) (j i64)) -> !f64-vec
@@ -393,69 +411,86 @@
 
   ;; --- Empirical-Bayes shrunk per-group Platt calibration ---
 
-  ;; Sums weights belonging to group g to pick an overflow-safe objective scale.
-  (def- grp-weight-sum ((weights f64-vec) (groups i64-vec) (g i64) (i i64) (n i64) (acc f64)) -> f64
-    (cond
-      ((fx>= i n) acc)
-      ((fx= (i64-vec-ref groups i) g)
-       (grp-weight-sum weights groups g (fx+ i 1) n (f64+ acc (f64-vec-ref weights i))))
-      (t (grp-weight-sum weights groups g (fx+ i 1) n acc))))
+  ;; Sums weights over CSR slice rows[p..hi) in original ascending row order.
+  (def- grp-weight-sum ((weights f64-vec) (rows i64-vec) (p i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= p hi) acc
+      (grp-weight-sum weights rows (fx+ p 1) hi (f64+ acc (f64-vec-ref weights (i64-vec-ref rows p))))))
+
+  ;; Counts rows per group into length-ng ends[g] for CSR construction in O(n) (supports ng up to 33,554,432).
+  (def- grp-csr-count ((groups i64-vec) (i i64) (n i64) (ends !i64-vec)) -> !i64-vec
+    (if (fx>= i n) ends
+      (let ((k (i64-vec-ref groups i)))
+        (grp-csr-count groups (fx+ i 1) n (i64-vec-set ends k (fx+ (i64-vec-ref ends k) 1))))))
+
+  ;; Inclusive prefix sum in place over ends[0..ng-1] in O(ng) so group g spans [ends[g-1], ends[g]).
+  (def- grp-csr-prefix ((g i64) (ng i64) (acc i64) (ends !i64-vec)) -> i64-vec
+    (if (fx>= g ng) ends
+      (let ((nxt (fx+ acc (i64-vec-ref ends g))))
+        (grp-csr-prefix (fx+ g 1) ng nxt (i64-vec-set ends g nxt)))))
+
+  ;; Scatters row indices 0..n-1 into CSR rows preserving exact ascending order per group in O(n).
+  (def- grp-csr-scatter ((groups i64-vec) (ends i64-vec) (i i64) (n i64) (cur !i64-vec) (rows !i64-vec)) -> i64-vec
+    (if (fx>= i n) rows
+      (let* ((g (i64-vec-ref groups i))
+             (lo (if (fx= g 0) 0 (i64-vec-ref ends (fx- g 1))))
+             (c (i64-vec-ref cur g))
+             ((c1 !i64-vec) (i64-vec-set cur g (fx+ c 1)))
+             ((r1 !i64-vec) (i64-vec-set rows (fx+ lo c) i)))
+        (grp-csr-scatter groups ends (fx+ i 1) n c1 r1))))
 
   ;; Returns positive multiplier inv-s keeping both group weights and shrink <= 1e100 so 2x2 det never overflows.
   (def- grp-platt-inv-scale ((gw f64) (shrink f64)) -> f64
     (let ((mx (if (f64> gw shrink) gw shrink))) (if (f64> mx 1.0e100) (f64/ 1.0 mx) 1.0)))
 
-  (def- grp-platt-gh ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                      (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
-                      (i i64) (n i64) (loss f64) (ga f64) (gb f64) (haa f64) (hab f64) (hbb f64)) -> vec
-    (cond
-      ((fx>= i n)
-       (let* ((da (f64- a a0))
-              (db (f64- b b0)) (sh (f64* shrink inv-s)))
-         (vec (f64+ loss (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db))))) (f64+ ga (f64* sh da))
-              (f64+ gb (f64* sh db)) (f64+ haa (f64+ sh 1e-6)) hab (f64+ hbb (f64+ sh 1e-6)))))
-      ((not (fx= (i64-vec-ref groups i) g))
-       (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n loss ga gb haa hab hbb))
-      (t
-       (let* ((w (f64* (f64-vec-ref weights i) inv-s))
-              (z (clamp-logit-local (f64-vec-ref logits i))) (y (f64-vec-ref labels i)) (u (f64+ (f64* a z) b))
-              (p (ev/sigmoid-clamped u)) (diff (f64- p y)) (v (f64* w (f64* p (f64- 1.0 p)))))
-         (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n
-           (f64+ loss (f64* w (ev/bce-logit-term u y))) (f64+ ga (f64* w (f64* diff z))) (f64+ gb (f64* w diff))
-           (f64+ haa (f64* v (f64* z z))) (f64+ hab (f64* v z)) (f64+ hbb v))))))
-
-  (def- grp-platt-loss ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                        (g i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
-                        (i i64) (n i64) (acc f64)) -> f64
-    (cond
-      ((fx>= i n)
-       (let ((da (f64- a a0))
+  ;; Computes shrunk Platt objective, gradient, and 2x2 Hessian over CSR group slice rows[p..hi).
+  (def- grp-platt-gh ((logits f64-vec) (labels f64-vec) (weights f64-vec) (rows i64-vec)
+                      (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
+                      (p i64) (hi i64) (loss f64) (ga f64) (gb f64) (haa f64) (hab f64) (hbb f64)) -> vec
+    (if (fx>= p hi)
+      (let* ((da (f64- a a0))
              (db (f64- b b0)) (sh (f64* shrink inv-s)))
-         (f64+ acc (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db)))))))
-      ((not (fx= (i64-vec-ref groups i) g))
-       (grp-platt-loss logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n acc))
-      (t
-       (let* ((w (f64* (f64-vec-ref weights i) inv-s))
-              (z (clamp-logit-local (f64-vec-ref logits i))) (y (f64-vec-ref labels i)) (u (f64+ (f64* a z) b)))
-         (grp-platt-loss logits labels weights groups g a b a0 b0 shrink inv-s (fx+ i 1) n
-           (f64+ acc (f64* w (ev/bce-logit-term u y))))))))
+        (vec (f64+ loss (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db))))) (f64+ ga (f64* sh da))
+             (f64+ gb (f64* sh db)) (f64+ haa (f64+ sh 1e-6)) hab (f64+ hbb (f64+ sh 1e-6))))
+      (let* ((i (i64-vec-ref rows p))
+             (w (f64* (f64-vec-ref weights i) inv-s))
+             (z (clamp-logit-local (f64-vec-ref logits i))) (y (f64-vec-ref labels i)) (u (f64+ (f64* a z) b))
+             (pr (mp/sigmoid (clamp-logit-local u))) (diff (f64- pr y)) (v (f64* w (f64* pr (f64- 1.0 pr)))))
+        (grp-platt-gh logits labels weights rows a b a0 b0 shrink inv-s (fx+ p 1) hi
+          (f64+ loss (f64* w (bce-local u y))) (f64+ ga (f64* w (f64* diff z))) (f64+ gb (f64* w diff))
+          (f64+ haa (f64* v (f64* z z))) (f64+ hab (f64* v z)) (f64+ hbb v)))))
 
-  (def- grp-platt-ls ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                      (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
+  ;; Evaluates shrunk Platt BCE objective over CSR group slice rows[p..hi).
+  (def- grp-platt-loss ((logits f64-vec) (labels f64-vec) (weights f64-vec) (rows i64-vec)
+                        (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
+                        (p i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= p hi)
+      (let ((da (f64- a a0))
+            (db (f64- b b0)) (sh (f64* shrink inv-s)))
+        (f64+ acc (f64* 0.5 (f64* sh (f64+ (f64* da da) (f64* db db))))))
+      (let* ((i (i64-vec-ref rows p))
+             (w (f64* (f64-vec-ref weights i) inv-s))
+             (z (clamp-logit-local (f64-vec-ref logits i))) (y (f64-vec-ref labels i)) (u (f64+ (f64* a z) b)))
+        (grp-platt-loss logits labels weights rows a b a0 b0 shrink inv-s (fx+ p 1) hi
+          (f64+ acc (f64* w (bce-local u y)))))))
+
+  ;; Backtracking line search for one CSR group slice rows[lo..hi).
+  (def- grp-platt-ls ((logits f64-vec) (labels f64-vec) (weights f64-vec) (rows i64-vec)
+                      (lo i64) (hi i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                       (da f64) (db f64) (base f64) (step f64) (tries i64)) -> (pair f64 f64)
     (if (fx<= tries 0) (cons a b)
       (let* ((a2 (clamp-box (f64+ a (f64* step da)) 0.05 20.0))
              (b2 (clamp-box (f64+ b (f64* step db)) -10.0 10.0))
-             (l2 (grp-platt-loss logits labels weights groups g a2 b2 a0 b0 shrink inv-s 0 n 0.0)))
+             (l2 (grp-platt-loss logits labels weights rows a2 b2 a0 b0 shrink inv-s lo hi 0.0)))
         (if (and (num/f64-finite-p l2) (f64< l2 base)) (cons a2 b2)
-          (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink inv-s
+          (grp-platt-ls logits labels weights rows lo hi a b a0 b0 shrink inv-s
             da db base (f64* step 0.5) (fx- tries 1))))))
 
-  (def- grp-platt-newton ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                          (g i64) (n i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
+  ;; Projected damped 2D Newton solver for one CSR group slice rows[lo..hi).
+  (def- grp-platt-newton ((logits f64-vec) (labels f64-vec) (weights f64-vec) (rows i64-vec)
+                          (lo i64) (hi i64) (a f64) (b f64) (a0 f64) (b0 f64) (shrink f64) (inv-s f64)
                           (it i64) (max-it i64)) -> (pair f64 f64)
     (if (fx>= it max-it) (cons a b)
-      (let* ((st (grp-platt-gh logits labels weights groups g a b a0 b0 shrink inv-s 0 n
+      (let* ((st (grp-platt-gh logits labels weights rows a b a0 b0 shrink inv-s lo hi
                    0.0 0.0 0.0 0.0 0.0 0.0))
              (loss (at st 0)) (ga (at st 1)) (gb (at st 2)) (haa (at st 3)) (hab (at st 4)) (hbb (at st 5))
              (det (f64- (f64* haa hbb) (f64* hab hab)))
@@ -474,29 +509,30 @@
                        (b-pin 0.0) (a-pin (if (f64> hbb 1e-12) (f64/ (f64* -1.0 gb) hbb) 0.0))
                        (t (f64/ (f64- (f64* hab ga) (f64* haa gb)) det))))
                  (nxt (if (and (num/f64-finite-p da) (num/f64-finite-p db))
-                        (grp-platt-ls logits labels weights groups g n a b a0 b0 shrink inv-s da db loss 1.0 16)
+                        (grp-platt-ls logits labels weights rows lo hi a b a0 b0 shrink inv-s da db loss 1.0 16)
                         (cons a b)))
                  (a2 (car nxt)) (b2 (cdr nxt)))
             (if (and (f64< (num/f64-abs (f64- a2 a)) 1e-11) (f64< (num/f64-abs (f64- b2 b)) 1e-11)) (cons a2 b2)
-              (grp-platt-newton logits labels weights groups g n a2 b2 a0 b0 shrink inv-s (fx+ it 1) max-it)))))))
+              (grp-platt-newton logits labels weights rows lo hi a2 b2 a0 b0 shrink inv-s (fx+ it 1) max-it)))))))
 
+  ;; Validates all group ids lie in [0, ng).
   (def- check-groups-range ((ctx str) (groups i64-vec) (i i64) (n i64) (ng i64)) -> i64
     (if (fx>= i n) 0
       (let ((g (i64-vec-ref groups i)))
         (if (or (fx< g 0) (fx>= g ng)) (error (cat ctx ": group id out of range [0, n-groups)"))
           (check-groups-range ctx groups (fx+ i 1) n ng)))))
 
-  ;; Fits per-group Platt calibrations for groups g..ng-1, skipping per-group weight scans when scaling is unnecessary.
-  (def- fit-all-groups ((logits f64-vec) (labels f64-vec) (weights f64-vec) (groups i64-vec)
-                        (scales !f64-vec) (biases !f64-vec) (g i64) (ng i64) (n i64)
+  ;; Fits per-group Platt calibrations over CSR buckets (O(n) total per iteration across all groups).
+  (def- fit-all-groups ((logits f64-vec) (labels f64-vec) (weights f64-vec) (ends i64-vec) (rows i64-vec)
+                        (scales !f64-vec) (biases !f64-vec) (g i64) (lo i64) (ng i64)
                         (a0 f64) (b0 f64) (shrink f64) (need-scale bool) (max-it i64)) -> (pair f64-vec f64-vec)
     (if (fx>= g ng) (cons scales biases)
-      (let* ((inv-s (if need-scale
-                      (grp-platt-inv-scale (grp-weight-sum weights groups g 0 n 0.0) shrink)
-                      1.0))
-             (ab (grp-platt-newton logits labels weights groups g n a0 b0 a0 b0 shrink inv-s 0 max-it)))
-        (fit-all-groups logits labels weights groups (f64-vec-set scales g (car ab)) (f64-vec-set biases g (cdr ab))
-          (fx+ g 1) ng n a0 b0 shrink need-scale max-it))))
+      (let* ((hi (i64-vec-ref ends g))
+             (ab (if (fx= lo hi) (cons a0 b0)
+                   (let ((inv-s (if need-scale (grp-platt-inv-scale (grp-weight-sum weights rows lo hi 0.0) shrink) 1.0)))
+                     (grp-platt-newton logits labels weights rows lo hi a0 b0 a0 b0 shrink inv-s 0 max-it)))))
+        (fit-all-groups logits labels weights ends rows (f64-vec-set scales g (car ab)) (f64-vec-set biases g (cdr ab))
+          (fx+ g 1) hi ng a0 b0 shrink need-scale max-it))))
 
   (def- apply-grp-platt-loop ((logits f64-vec) (groups i64-vec) (scales f64-vec) (biases f64-vec)
                               (out !f64-vec) (i i64) (n i64) (ng i64)) -> f64-vec
@@ -549,7 +585,9 @@
               (gcal (ev/fit-platt-calibration logits labels weights iters)) (a0 (ev/plattcal-scale gcal))
               (b0 (ev/plattcal-bias gcal)) (pre-ne (ev/plattcal-pre-ne gcal))
               ((sc0 !f64-vec) (f64-vec-make n-groups a0)) ((bi0 !f64-vec) (f64-vec-make n-groups b0))
-              (sb (fit-all-groups logits labels weights groups sc0 bi0 0 n-groups n
+              (ends (grp-csr-prefix 0 n-groups 0 (grp-csr-count groups 0 n (i64-vec-make n-groups 0))))
+              (rows (grp-csr-scatter groups ends 0 n (i64-vec-make n-groups 0) (i64-vec-make n 0)))
+              (sb (fit-all-groups logits labels weights ends rows sc0 bi0 0 0 n-groups
                     a0 b0 shrink-l2 need-scale iters))
               (gp-tmp (make-groupplatt (car sb) (cdr sb) a0 b0 pre-ne pre-ne))
               (post-z (apply-group-platt-calibration logits groups gp-tmp))
@@ -587,11 +625,12 @@
   (def- run-end ((ord i64-vec) (keys i64-vec) (k0 i64) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (fx= (i64-vec-ref keys (i64-vec-ref ord i)) k0))) i (run-end ord keys k0 (fx+ i 1) n)))
 
+  ;; Sums predicted probabilities and residuals across sorted sibling run ord[i..hi).
   (def- run-sums ((ord i64-vec) (logits f64-vec) (labels f64-vec)
                   (i i64) (hi i64) (sp f64) (sr f64)) -> (pair f64 f64)
     (if (fx>= i hi) (cons sp sr)
       (let* ((idx (i64-vec-ref ord i))
-             (p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref logits idx))))
+             (p (mp/sigmoid (clamp-logit-local (f64-vec-ref logits idx))))
              (r (f64- (f64-vec-ref labels idx) p)))
         (run-sums ord logits labels (fx+ i 1) hi (f64+ sp p) (f64+ sr r)))))
 
@@ -613,7 +652,7 @@
     (if (fx>= i hi) (vec wun swr swop swor)
       (let* ((idx (i64-vec-ref ord i))
              (wn (f64/ (f64-vec-ref weights idx) sw))
-             (p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref logits idx))))
+             (p (mp/sigmoid (clamp-logit-local (f64-vec-ref logits idx))))
              (r (f64- (f64-vec-ref labels idx) p)) (op (f64* (f64- sp p) inv-m1)) (orv (f64* (f64- sr r) inv-m1)))
         (run-accum-means ord logits labels weights sw (fx+ i 1) hi sp sr inv-m1 (f64+ wun wn) (f64+ swr (f64* wn r))
           (f64+ swop (f64* wn op)) (f64+ swor (f64* wn orv))))))
@@ -631,13 +670,14 @@
                        wun swr swop swor)))
             (pass1-means ord keys logits labels weights sw hi n (at st 0) (at st 1) (at st 2) (at st 3)))))))
 
+  ;; Accumulates weighted variances and covariances for one sorted sibling run ord[i..hi).
   (def- run-accum-cov ((ord i64-vec) (logits f64-vec) (labels f64-vec) (weights f64-vec)
                        (sw f64) (i i64) (hi i64) (sp f64) (sr f64) (inv-m1 f64) (mr f64) (mop f64) (mor f64)
                        (vr f64) (vop f64) (vor f64) (crop f64) (cror f64)) -> vec
     (if (fx>= i hi) (vec vr vop vor crop cror)
       (let* ((idx (i64-vec-ref ord i))
              (wn (f64/ (f64-vec-ref weights idx) sw))
-             (p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref logits idx))))
+             (p (mp/sigmoid (clamp-logit-local (f64-vec-ref logits idx))))
              (r (f64- (f64-vec-ref labels idx) p)) (dr (f64- r mr)) (dop (f64- (f64* (f64- sp p) inv-m1) mop))
              (dor (f64- (f64* (f64- sr r) inv-m1) mor)))
         (run-accum-cov ord logits labels weights sw (fx+ i 1) hi sp sr inv-m1 mr mop mor
@@ -905,31 +945,20 @@
              (cm (clamp-f64-vec-loop (at models k) b 0 n)))
         (clamp-models-loop models (vec-set dst k cm) (fx+ k 1) nm n))))
 
-  ;; Unnormalized greedy candidate BCE loss matching origin/main arithmetic when sum(w) <= 1e300.
+  ;; Greedy candidate BCE loss (row-scale=1.0 when sum(w) <= 1e300, inv-w otherwise).
   (def- greedy-cand-loss ((cur-sum &f64-vec) (cand f64-vec) (labels f64-vec)
-                          (weights f64-vec) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
+                          (weights f64-vec) (row-sc f64) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let* ((u (clamp-logit-local (f64* (f64+ (f64-vec-ref cur-sum i) (f64-vec-ref cand i)) inv-s)))
-             (y (f64-vec-ref labels i)) (w (f64-vec-ref weights i)))
-        (greedy-cand-loss cur-sum cand labels weights inv-s (fx+ i 1) n
-          (f64+ acc (f64* w (ev/bce-logit-term u y)))))))
-
-  ;; Overflow-safe per-row normalized greedy candidate BCE loss used when sum(w) > 1e300.
-  (def- greedy-cand-loss-n ((cur-sum &f64-vec) (cand f64-vec) (labels f64-vec)
-                            (weights f64-vec) (inv-w f64) (inv-s f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc
-      (let* ((u (clamp-logit-local (f64* (f64+ (f64-vec-ref cur-sum i) (f64-vec-ref cand i)) inv-s)))
-             (y (f64-vec-ref labels i)) (wn (f64* (f64-vec-ref weights i) inv-w)))
-        (greedy-cand-loss-n cur-sum cand labels weights inv-w inv-s (fx+ i 1) n
-          (f64+ acc (f64* wn (ev/bce-logit-term u y)))))))
+             (y (f64-vec-ref labels i)) (wn (f64* (f64-vec-ref weights i) row-sc)))
+        (greedy-cand-loss cur-sum cand labels weights row-sc inv-s (fx+ i 1) n (f64+ acc (f64* wn (bce-local u y)))))))
 
   ;; Selects the model index minimizing greedy ensemble BCE loss for the current step.
   (def- greedy-pick-best ((models vec) (cur-sum &f64-vec) (labels f64-vec) (weights f64-vec)
                           (inv-w f64) (inv-s f64) (k i64) (nm i64) (n i64) (best-k i64) (best-loss f64)) -> i64
     (if (fx>= k nm) (if (fx< best-k 0) (error "fit-greedy-logit-ensemble: no finite candidate loss") best-k)
-      (let ((l (if (f64< inv-w 1.0e-300)
-                 (greedy-cand-loss-n cur-sum (at models k) labels weights inv-w inv-s 0 n 0.0)
-                 (greedy-cand-loss cur-sum (at models k) labels weights inv-s 0 n 0.0))))
+      (let ((l (greedy-cand-loss cur-sum (at models k) labels weights
+                 (if (f64< inv-w 1.0e-300) inv-w 1.0) inv-s 0 n 0.0)))
         (if (and (num/f64-finite-p l) (or (fx< best-k 0) (f64< l best-loss)))
           (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n k l)
           (greedy-pick-best models cur-sum labels weights inv-w inv-s (fx+ k 1) nm n best-k best-loss)))))
@@ -1120,35 +1149,29 @@
   (def- all-finite-f64-p ((v f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((num/f64-finite-p (f64-vec-ref v i)) (all-finite-f64-p v (fx+ i 1) n)) (t nil)))
 
+  ;; Evaluates L2-regularized normalized weighted BCE objective for simplex blend (ws, bias).
   (def- simplex-obj-loss ((models vec) (ws f64-vec) (bias f64) (labels f64-vec)
                           (weights f64-vec) (inv-wsum f64) (l2 f64) (nm i64) (n i64)) -> f64
     (let* ((z (apply-logit-blend models ws bias))
-           (data-loss (if (f64< inv-wsum 1.0e-300)
-                        (bce-sum-loop-n z labels weights inv-wsum 0 n 0.0)
-                        (f64* inv-wsum (bce-sum-loop z labels weights 0 n 0.0))))
-           (reg-loss (f64* (f64* 0.5 l2) (sum-sq-loop ws 0 nm 0.0))))
-      (f64+ data-loss reg-loss)))
+           (per-row (f64< inv-wsum 1.0e-300))
+           (s (bce-sum-loop z labels weights (if per-row inv-wsum 1.0) 0 n 0.0))
+           (data-loss (if per-row s (f64* inv-wsum s))))
+      (f64+ data-loss (f64* (f64* 0.5 l2) (sum-sq-loop ws 0 nm 0.0)))))
 
   (def- sum-sq-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (let ((x (f64-vec-ref v i))) (sum-sq-loop v (fx+ i 1) n (f64+ acc (f64* x x))))))
 
-  ;; Unnormalized BCE sum matching origin/main arithmetic when sum(w) <= 1e300.
-  (def- bce-sum-loop ((z f64-vec) (y f64-vec) (w f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  ;; Weighted BCE sum scaled by row-sc (1.0 when sum(w) <= 1e300, inv-wsum otherwise).
+  (def- bce-sum-loop ((z f64-vec) (y f64-vec) (w f64-vec) (row-sc f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
-      (bce-sum-loop z y w (fx+ i 1) n
-        (f64+ acc (f64* (f64-vec-ref w i) (ev/bce-logit-term (clamp-logit-local (f64-vec-ref z i)) (f64-vec-ref y i)))))))
+      (bce-sum-loop z y w row-sc (fx+ i 1) n
+        (f64+ acc (f64* (f64* (f64-vec-ref w i) row-sc) (bce-local (f64-vec-ref z i) (f64-vec-ref y i)))))))
 
-  ;; Overflow-safe per-row normalized BCE sum used when sum(w) > 1e300.
-  (def- bce-sum-loop-n ((z f64-vec) (y f64-vec) (w f64-vec) (inv-wsum f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc
-      (let ((wn (f64* (f64-vec-ref w i) inv-wsum)))
-        (bce-sum-loop-n z y w inv-wsum (fx+ i 1) n
-          (f64+ acc (f64* wn (ev/bce-logit-term (clamp-logit-local (f64-vec-ref z i)) (f64-vec-ref y i))))))))
-
+  ;; Computes per-row weighted probability residuals (inv-wsum * w[i]) * (sigmoid(z[i]) - y[i]).
   (def- resid-vec-loop ((z f64-vec) (y f64-vec) (w f64-vec) (inv-wsum f64)
                         (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
-      (let* ((p (ev/sigmoid-clamped (clamp-logit-local (f64-vec-ref z i))))
+      (let* ((p (mp/sigmoid (clamp-logit-local (f64-vec-ref z i))))
              (r (f64* (f64* inv-wsum (f64-vec-ref w i)) (f64- p (f64-vec-ref y i)))))
         (resid-vec-loop z y w inv-wsum (f64-vec-set out i r) (fx+ i 1) n))))
 
@@ -1278,9 +1301,10 @@
   (defstruct SiblingCal
     (coef f64) (bias f64) (mean-p f64) (pre-ne f64) (post-ne f64))
 
+  ;; Maps clamped logits z[i..n) through sigmoid into affine !f64-vec out.
   (def- probs-from-logits-loop ((z f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
-      (probs-from-logits-loop z (f64-vec-set out i (ev/sigmoid-clamped (ev/clamp-logit (f64-vec-ref z i))))
+      (probs-from-logits-loop z (f64-vec-set out i (mp/sigmoid (clamp-logit-local (f64-vec-ref z i))))
         (fx+ i 1) n)))
 
   (def- write-group-loo-p ((ord i64-vec) (probs f64-vec) (out !f64-vec)
@@ -1316,34 +1340,27 @@
                (loo-p (compute-loo-p-groups ord req-ids probs out 0 n mean-p)))
           (vec loo-p mean-p)))))
 
-  ;; Unnormalized sibling BCE loss loop matching origin/main arithmetic when sum(w) <= 1e300.
-  (def- sib-loss-u ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
-                    (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) (f64+ (f64* inv-w acc) (f64* (f64* 0.5 l2) (f64* c c)))
+  ;; Sibling BCE loss loop supporting both post-normalization and overflow-safe per-row normalization.
+  (def- sib-loss-loop ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec) (row-sc f64) (post-sc f64)
+                       (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) (f64+ (f64* post-sc acc) (f64* (f64* 0.5 l2) (f64* c c)))
       (let* ((u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b))))
-             (term (f64* (f64-vec-ref w i) (ev/bce-logit-term u (f64-vec-ref y i)))))
-        (sib-loss-u z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
-
-  ;; Overflow-safe per-row normalized sibling BCE loss loop used when sum(w) > 1e300.
-  (def- sib-loss-n ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
-                    (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) (f64+ acc (f64* (f64* 0.5 l2) (f64* c c)))
-      (let* ((u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c (f64- (f64-vec-ref lp i) mu)) b))))
-             (wn (f64* inv-w (f64-vec-ref w i))) (term (f64* wn (ev/bce-logit-term u (f64-vec-ref y i)))))
-        (sib-loss-n z lp y w inv-w mu c b l2 (fx+ i 1) n (f64+ acc term)))))
+             (term (f64* (f64* row-sc (f64-vec-ref w i)) (bce-local u (f64-vec-ref y i)))))
+        (sib-loss-loop z lp y w row-sc post-sc mu c b l2 (fx+ i 1) n (f64+ acc term)))))
 
   ;; Dispatches sibling BCE loss to per-row normalization only when sum(w) > 1e300.
   (def- sib-loss ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
                   (inv-w f64) (mu f64) (c f64) (b f64) (l2 f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (f64< inv-w 1.0e-300) (sib-loss-n z lp y w inv-w mu c b l2 i n acc)
-      (sib-loss-u z lp y w inv-w mu c b l2 i n acc)))
+    (let ((per-row (f64< inv-w 1.0e-300)))
+      (sib-loss-loop z lp y w (if per-row inv-w 1.0) (if per-row 1.0 inv-w) mu c b l2 i n acc)))
 
+  ;; Accumulates 2D gradient and Hessian for sibling-residual post-hoc calibration (c, b).
   (def- sib-grad-hess ((z f64-vec) (lp f64-vec) (y f64-vec) (w f64-vec)
                        (inv-w f64) (mu f64) (c f64) (b f64) (i i64) (n i64)
                        (g0 f64) (g1 f64) (h00 f64) (h01 f64) (h11 f64)) -> vec
     (if (fx>= i n) (vec g0 g1 h00 h01 h11)
       (let* ((x (f64- (f64-vec-ref lp i) mu))
-             (u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c x) b)))) (p (ev/sigmoid-clamped u))
+             (u (clamp-logit-local (f64+ (f64-vec-ref z i) (f64+ (f64* c x) b)))) (p (mp/sigmoid u))
              (wi (f64* inv-w (f64-vec-ref w i))) (r (f64* wi (f64- p (f64-vec-ref y i))))
              (v (f64* wi (f64* p (f64- 1.0 p)))))
         (sib-grad-hess z lp y w inv-w mu c b (fx+ i 1) n (f64+ g0 (f64* r x)) (f64+ g1 r)

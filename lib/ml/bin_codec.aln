@@ -109,32 +109,6 @@
                     sign
                     (fxor sign (rne-shift-sig53 sig53 sh))))))))))))
 
-  ;; Shared non-acyclic IEEE-754 decoder from unsigned word u (w = 1 + eb + mb bits) into an exact f64.
-  (def- decode-ieee-word ((u i64) (w i64) (eb i64) (mb i64) (tag str)) -> f64
-    (if (fx< (len tag) 0)
-      (decode-ieee-word u w eb mb tag)
-      (let* ((b (fxand u (fx- (fxshl 1 w) 1)))
-             (sign (fxshr b (fx- w 1)))
-             (sign64 (u64-shl sign 63))
-             (exp-mask (fx- (fxshl 1 eb) 1))
-             (bias (fxshr exp-mask 1))
-             (exp-field (fxand (fxshr b mb) exp-mask))
-             (mant (fxand b (fx- (fxshl 1 mb) 1))))
-        (cond
-          ((fx= exp-field exp-mask)
-           (if (fx= mant 0)
-             (bits->f64 (u64-or sign64 9218868437227405312))
-             (f64/ 0.0 0.0)))
-          ((fx= exp-field 0)
-           (if (fx= mant 0)
-             (bits->f64 sign64)
-             (let ((mag (f64* (f64 mant) (bits->f64 (u64-shl (fx+ 1023 (fx- 1 (fx+ bias mb))) 52)))))
-               (if (fx= sign 1) (f64- 0.0 mag) mag))))
-          (t
-           (let ((exp64 (fx+ (fx- exp-field bias) 1023))
-                 (mant64 (u64-shl mant (fx- 52 mb))))
-             (bits->f64 (u64-or sign64 (u64-or (u64-shl exp64 52) mant64)))))))))
-
   ;; Encodes an f64 (rounded to IEEE f32) into unsigned 32-bit binary32 bits; canonical NaN is 0x7fc00000.
   (def f32-to-bits ((x f64)) -> i64
     (if (f64= x x) (f64->f32-bits x) 2143289344))
@@ -152,17 +126,19 @@
   (def f16-to-bits ((x f64)) -> i64
     (encode-ieee-rne x 5 10 ""))
 
-  ;; Decodes unsigned 16-bit IEEE-754 binary16 bits into an exact f64 value.
+  ;; Decodes unsigned 16-bit IEEE-754 binary16 bits into an exact f64 (NaN matches 0.0/0.0).
   (def bits-to-f16 ((u i64)) -> f64
-    (decode-ieee-word u 16 5 10 ""))
+    (let ((v (f16-bits->f32 (fxand u 65535))))
+      (if (f64= v v) v (f64/ 0.0 0.0))))
 
   ;; Encodes an f64 directly into bfloat16 bits (u16) with exact RNE; canonical NaN is 0x7fc0.
   (def bf16-to-bits ((x f64)) -> i64
     (encode-ieee-rne x 8 7 ""))
 
-  ;; Decodes unsigned 16-bit bfloat16 bits into an exact f64 value.
+  ;; Decodes unsigned 16-bit bfloat16 bits into an exact f64 (NaN matches 0.0/0.0).
   (def bits-to-bf16 ((u i64)) -> f64
-    (decode-ieee-word u 16 8 7 ""))
+    (let ((v (f32-bits->f64 (fxshl (fxand u 65535) 16))))
+      (if (f64= v v) v (f64/ 0.0 0.0))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact ULP distance for f64 and f32
@@ -273,13 +249,15 @@
     (let (((v !u8-vec) (u8-vec-make 4 0)))
       (put-u32-le v 0 u)))
 
-  ;; Internal fast helper unpacking an unsigned 32-bit LE integer from u8-vec at off.
+  ;; Internal fast helper unpacking an unsigned 32-bit LE integer from u8-vec at off (preserving negative offsets).
   (def- unpack-u32-le-raw ((buf u8-vec) (off i64)) -> i64
-    (let* ((b0 (fxand (u8-vec-ref buf off) 255))
-           (b1 (fxand (u8-vec-ref buf (fx+ off 1)) 255))
-           (b2 (fxand (u8-vec-ref buf (fx+ off 2)) 255))
-           (b3 (fxand (u8-vec-ref buf (fx+ off 3)) 255)))
-      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+    (if (fx>= off 0)
+      (u8-vec-u32-at buf off)
+      (let* ((b0 (fxand (u8-vec-ref buf off) 255))
+             (b1 (fxand (u8-vec-ref buf (fx+ off 1)) 255))
+             (b2 (fxand (u8-vec-ref buf (fx+ off 2)) 255))
+             (b3 (fxand (u8-vec-ref buf (fx+ off 3)) 255)))
+        (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))))
 
   ;; Unpacks an unsigned 32-bit integer from a u8-vec in little-endian order at byte offset off.
   (def unpack-u32-le ((buf u8-vec) (off i64)) -> i64
@@ -313,7 +291,7 @@
   (def- unpack-f32-loop ((buf u8-vec) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
     (if (fx>= i n)
       out
-      (let (((out1 !f32-vec) (put out i (bits-to-f32 (unpack-u32-le-raw buf (fxshl i 2))))))
+      (let (((out1 !f32-vec) (put out i (bits-to-f32 (u8-vec-u32-at buf (fxshl i 2))))))
         (unpack-f32-loop buf out1 (fx+ i 1) n))))
 
   ;; Unpacks a little-endian u8-vec (length divisible by 4) into an f32-vec.
@@ -344,22 +322,22 @@
            ((out !u8-vec) (u8-vec-make (fxshl n 3) 0)))
       (pack-f64-loop fv out 0 n)))
 
-  ;; Unpacks elements [i..0] backwards from little-endian u8-vec buf into an ordered f64 list.
-  (def- unpack-f64-rev-loop ((buf u8-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
+  ;; Unpacks elements [i, n) from little-endian u8-vec buf directly into affine f64-vec out (zero list alloc).
+  ;; @opt-hot
+  (def- unpack-f64-loop ((buf u8-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
       (let* ((off (fxshl i 3))
-             (lo (unpack-u32-le-raw buf off))
-             (hi (unpack-u32-le-raw buf (fx+ off 4))))
-        (unpack-f64-rev-loop buf (fx- i 1) (cons (bits-to-f64-raw lo hi) acc)))))
+             (v (bits-to-f64-raw (u8-vec-u32-at buf off) (u8-vec-u32-at buf (fx+ off 4)))))
+        (unpack-f64-loop buf (f64-vec-set out i v) (fx+ i 1) n))))
 
   ;; Unpacks a little-endian u8-vec (length divisible by 8) into an f64-vec.
   (def unpack-f64-vec-le ((buf u8-vec)) -> f64-vec
     (let ((blen (u8-vec-len buf)))
       (if (not (fx= (fxand blen 7) 0))
         (error "unpack-f64-vec-le: byte length must be a multiple of 8")
-        (let ((n (fxshr blen 3)))
-          (f64-vec-from-list (unpack-f64-rev-loop buf (fx- n 1) nil))))))
+        (let* ((n (fxshr blen 3))
+               ((out !f64-vec) (f64-vec-make n 0.0)))
+          (unpack-f64-loop buf out 0 n)))))
 
   ;; Appends u8-vec bytes [i, n) to sb, four per step.
   (def- u8-bytes-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf

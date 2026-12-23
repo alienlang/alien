@@ -31,7 +31,7 @@
           ModelWeights make-modelweights modelweights-p
           modelweights-arch modelweights-cfg modelweights-quant-mode
           modelweights-fp-handles modelweights-q-weights modelweights-owns-handles
-          modelweights-uploaded infer-ensure-lm-head-f16!
+          modelweights-uploaded infer-ensure-lm-head-f16! rope-inv-freqs rope-packed-for
           LoraAdapterWeights make-loraadapterweights loraadapterweights-p
           loraadapterweights-lora-cfg loraadapterweights-handles loraadapterweights-owns-handles
           loraadapterweights-uploaded
@@ -1304,7 +1304,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Returns 1 / theta^(2 di / hd) for di in [0, half), the per-lane inverse frequencies.
-  (def- rope-inv-freqs ((theta f64) (hd i64) (di i64) (half i64) (acc (list f64))) -> (list f64)
+  (def rope-inv-freqs ((theta f64) (hd i64) (di i64) (half i64) (acc (list f64))) -> (list f64)
     (if (fx>= di half) (reverse acc)
       (rope-inv-freqs theta hd (fx+ di 1) half
                       (cons (f64/ 1.0 (mp/pow theta (f64/ (f64* 2.0 (f64 di)) (f64 hd)))) acc))))
@@ -1313,35 +1313,36 @@
   ;; S = [-s, s] with c = f32(cos(pos * inv_freq)) and s = f32(sin(pos * inv_freq)) per lane.
   (def- build-rope-packed ((pos-iv i32-vec) (total i64) (inv (list f64)) (half i64)) -> f32-vec
     (let* ((n (fx* total (fx* 2 half)))
+           (inv-v (f64-vec-from-list inv))
            ((out !f32-vec) (f32-vec-make (fx* 2 n) 0.0)))
-      (rope-pack-tokens pos-iv out 0 total inv half n)))
+      (rope-pack-tokens pos-iv out 0 total inv-v half n)))
 
   ;; Fills the C and S rows of tokens [ti, total).
-  (def- rope-pack-tokens ((pos-iv i32-vec) (out !f32-vec) (ti i64) (total i64) (inv (list f64))
+  (def- rope-pack-tokens ((pos-iv i32-vec) (out !f32-vec) (ti i64) (total i64) (inv-v f64-vec)
                           (half i64) (n i64)) -> !f32-vec
     (if (fx>= ti total) out
       (let (((out2 !f32-vec) (rope-pack-lanes (f64 (i32-vec-ref pos-iv ti)) out
-                                              (fx* ti (fx* 2 half)) 0 inv half n)))
-        (rope-pack-tokens pos-iv out2 (fx+ ti 1) total inv half n))))
+                                              (fx* ti (fx* 2 half)) 0 inv-v half n)))
+        (rope-pack-tokens pos-iv out2 (fx+ ti 1) total inv-v half n))))
 
-  ;; Fills lanes [di, half) of one token row starting at base; the trig values round through the
-  ;; f32-vec exactly like the eager per-token tables.
-  (def- rope-pack-lanes ((pos f64) (out !f32-vec) (base i64) (di i64) (inv (list f64))
+  ;; Fills lanes [di, half) of one token row starting at base (single sincos per lane, unboxed inv-v).
+  (def- rope-pack-lanes ((pos f64) (out !f32-vec) (base i64) (di i64) (inv-v f64-vec)
                          (half i64) (n i64)) -> !f32-vec
-    (if (null inv) out
-      (let* ((angle (f64* pos (car inv)))
-             (lo (fx+ base di))
-             (hi (fx+ lo half))
-             ((o1 !f32-vec) (put out lo (mp/cos angle)))
-             (c (f32-vec-ref o1 lo))
-             ((o2 !f32-vec) (put o1 (fx+ n hi) (mp/sin angle)))
-             (sn (f32-vec-ref o2 (fx+ n hi)))
-             ((o3 !f32-vec) (put o2 hi c))
-             ((o4 !f32-vec) (put o3 (fx+ n lo) (f64* -1.0 sn))))
-        (rope-pack-lanes pos o4 base (fx+ di 1) (cdr inv) half n))))
+    (if (fx>= di half) out
+      (let ((angle (f64* pos (f64-vec-ref inv-v di)))
+            (lo (fx+ base di)))
+        (mp/with-sincos-m c0 s0 angle
+          (let* ((hi (fx+ lo half))
+                 ((o1 !f32-vec) (put out lo c0))
+                 (c (f32-vec-ref o1 lo))
+                 ((o2 !f32-vec) (put o1 (fx+ n hi) s0))
+                 (sn (f32-vec-ref o2 (fx+ n hi)))
+                 ((o3 !f32-vec) (put o2 hi c))
+                 ((o4 !f32-vec) (put o3 (fx+ n lo) (f64* -1.0 sn))))
+            (rope-pack-lanes pos o4 base (fx+ di 1) inv-v half n))))))
 
   ;; Builds the packed RoPE table for pos-ids over the per-lane inverse frequencies inv.
-  (def- rope-packed-for ((inv (list f64)) (hd i64) (pos-ids (list i64)) (total i64)) -> f32-vec
+  (def rope-packed-for ((inv (list f64)) (hd i64) (pos-ids (list i64)) (total i64)) -> f32-vec
     (build-rope-packed (i32-vec-from-list pos-ids) total inv (fx/ hd 2)))
 
   ;; Divides each base inverse frequency by its factor (llama.cpp freq_factors semantics).

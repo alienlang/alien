@@ -272,11 +272,13 @@
       (t (merge-runs-all (merge-runs-pass runs k nil) k))))
 
   ;; Scatter and normalize surviving probabilities by token ID without HAMT allocation or probing.
+  ;; @opt-hot
   (def- scatter-probs ((xs (list (pair i64 f64))) (z f64) (v !f64-vec)) -> f64-vec
-    (if (null xs)
-      v
-      (let ((p (car xs)))
-        (scatter-probs (cdr xs) z (put v (car p) (f64/ (cdr p) z))))))
+    (if (null xs) v
+      (let* ((p (car xs)) (idx (car p)) (w (cdr p)))
+        (if (and (fixnump idx) (f64p w))
+          (scatter-probs (cdr xs) z (f64-vec-set v idx (f64/ w z)))
+          (error "scatter-probs: invalid candidate pair")))))
 
   ;; Return the dense token-ID order required by the CDF and speculative decoder.
   (def- dense-probs-to-list ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
@@ -824,16 +826,18 @@
               (t 0)))))
 
   ;; Precompute spelling checks once, not once per reachable PDA state.
+  ;; @opt-hot
   (def- scan-vocab ((vocab (vec str)) (i i64) (n i64) (eos i64) (screen !u8-vec) (markers i64)) -> VocabScan
-    (cond
-      ((fx>= i n) (vec vocab screen markers))
-      ((fx= i eos) (scan-vocab vocab (fx+ i 1) n eos screen markers))
-      (t
-       (let* ((s (at vocab i)) (width (len s))
-              (more (fxor markers (leading-num-marker s 0 width))))
-         (if (token-needs-screen-p s 0 width 0 nil)
-           (scan-vocab vocab (fx+ i 1) n eos (put screen i 1) more)
-           (scan-vocab vocab (fx+ i 1) n eos screen more))))))
+    (if (fx>= i n)
+      (vec vocab screen markers)
+      (let* ((s (vec-ref vocab i))
+             (width (if (stringp s) (string-length s) (error "scan-vocab: expected string"))))
+        (if (fx= i eos)
+          (scan-vocab vocab (fx+ i 1) n eos screen markers)
+          (let ((more (fxor markers (leading-num-marker s 0 width))))
+            (if (token-needs-screen-p s 0 width 0 nil)
+              (scan-vocab vocab (fx+ i 1) n eos (put screen i 1) more)
+              (scan-vocab vocab (fx+ i 1) n eos screen more)))))))
 
   ;; Create neutral frames for containers already open before the token starts.
   (def- empty-key-frames ((depth i64) (acc (list (map str bool)))) -> (list (map str bool))
