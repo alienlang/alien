@@ -7,7 +7,8 @@
  *
  * Pure-CPU validation, overflow-checked sizing, alignment/overlap guards,
  * kernel selection, grid planning, and IEEE-754 RNE f32->bf16 / RoPE packing
- * live in freestanding Typed Alien-S (ext/ml/kernels/rt_nvfp4_leaves.aln).
+ * live in freestanding Typed Alien-S (ext/ml/kernels/rt_nvfp4_leaves.aln and
+ * ext/ml/kernels/rt_c8c_fp4_leaves.aln).
  * Pure-Alien PTX overlay (rt_cuda_nvfp4_ptx.h) is emitted by emit_ml_ptx.aln.
  * ------------------------------------------------------------------------- */
 
@@ -17,6 +18,9 @@
 #include <stddef.h>
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#ifndef ALIEN_ML_HAVE_C8C_QUANT_SAMPLING_LEAVES
+#error "Wave C8C requires -DALIEN_ML_HAVE_C8C_QUANT_SAMPLING_LEAVES and rt_c8c_* leaf objects"
+#endif
 #include "rt_cuda_nvfp4_ptx.h"
 #endif
 
@@ -50,7 +54,8 @@ enum {
     RT_NV_OP_SPLITK = 17, RT_NV_OP_POST_NORM_RMS = 18, RT_NV_OP_BF16_GEMV = 19
 };
 
-/* Pinned flat layouts matching struct-layout NvSlot / NvArgs / NvPlan in rt_nvfp4_leaves.aln. */
+/* Pinned flat layouts matching NvSlot / NvArgs / NvPlan (rt_nvfp4_leaves.aln) and
+ * C8cNvVerbSpec / C8cFp4LaunchHdr (rt_c8c_fp4_leaves.aln). */
 typedef struct {
     int64_t dev_ptr, numel, nbytes, alloc_bytes, dtype, elem_size, present, slot_id;
 } RtNvSlotDesc;
@@ -63,12 +68,30 @@ typedef struct {
     int64_t fn_idx, gx, gy, gz, bx, smem, fn_idx2, gx2, bx2, aux0, aux1, aux2, err_kind;
 } RtNvPlanDesc;
 
+typedef struct {
+    int64_t vi, op, nslots, opt_mask, nints, farg_idx, farg_pos, nargs;
+} RtNvC8cSpec;
+
+typedef struct {
+    int64_t nstage, use_m1_fast, fn1, gx1, gy1, gz1, bx1, smem1, np1, aux_emk;
+    int64_t fn2, gx2, gy2, gz2, bx2, smem2, np2, rsv;
+    uint8_t k1[24];
+    uint64_t v1[24];
+    uint8_t k2[8];
+    uint64_t v2[8];
+} RtNvC8cLaunch;
+
 _Static_assert(sizeof(RtNvSlotDesc) == 64 && offsetof(RtNvSlotDesc, dtype) == 32 &&
                offsetof(RtNvSlotDesc, slot_id) == 56, "RtNvSlotDesc must match NvSlot");
 _Static_assert(sizeof(RtNvArgsDesc) == 128 && offsetof(RtNvArgsDesc, d) == 8,
                "RtNvArgsDesc must match NvArgs");
 _Static_assert(sizeof(RtNvPlanDesc) == 104 && offsetof(RtNvPlanDesc, fn_idx2) == 48 &&
                offsetof(RtNvPlanDesc, err_kind) == 96, "RtNvPlanDesc must match NvPlan");
+_Static_assert(sizeof(RtNvC8cSpec) == 64 && offsetof(RtNvC8cSpec, nargs) == 56,
+               "RtNvC8cSpec must match C8cNvVerbSpec");
+_Static_assert(sizeof(RtNvC8cLaunch) == 432 && offsetof(RtNvC8cLaunch, k1) == 144 &&
+               offsetof(RtNvC8cLaunch, v1) == 168 && offsetof(RtNvC8cLaunch, k2) == 360 &&
+               offsetof(RtNvC8cLaunch, v2) == 368, "RtNvC8cLaunch must match C8cFp4LaunchHdr");
 
 #ifndef ALIEN_ML_HAVE_W2F_LEAVES
 #error "rt_cuda_nvfp4.h requires -DALIEN_ML_HAVE_W2F_LEAVES and rt_nvfp4_leaves.o"
@@ -78,9 +101,17 @@ extern int64_t nv_as_slot_fits(const uint8_t *slot, int64_t slot_len, int64_t dt
 extern int64_t nv_as_slot_overlap(const uint8_t *a, int64_t a_len, const uint8_t *b, int64_t b_len);
 extern int64_t nv_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
                              uint8_t *plan, int64_t plan_len);
+extern int64_t c8c_nv_classify_verb(const uint8_t *verb, int64_t vlen, int64_t nargs, uint8_t *out, int64_t olen);
+extern int64_t c8c_nv_check_f32(int64_t f64_bits, int64_t pos_only, uint8_t *out, int64_t olen);
+extern int64_t c8c_nv_rope_prep(int64_t max_pos, int64_t dim, int64_t theta_bits, int64_t partial_bits,
+                                uint8_t *out, int64_t olen);
+extern int64_t c8c_nv_aux_state(int64_t ready_mask, int64_t is_cap);
+extern int64_t c8c_nv_deq_guard(int64_t vi, int64_t slot, int64_t is_cap, int64_t deq_rec);
+extern int64_t c8c_nv_build_launch(int64_t vi, const uint8_t *args, int64_t alen, const uint8_t *plan, int64_t plen,
+                                   int64_t f32_bits, uint8_t *out, int64_t olen);
 
-#define RT_NVFP4_ERR(code, fmt, ...) \
-    do { strcpy(errcode, (code)); snprintf(errbuf, errsz, fmt, ##__VA_ARGS__); } while (0)
+#define RT_NVFP4_ERR(...) rt_op_errf(errcode, errbuf, errsz, __VA_ARGS__)
+#define RT_NVFP4_FAIL(...) (RT_NVFP4_ERR(__VA_ARGS__), -1)
 
 static bool rt_nvfp4_supported(RtState *st) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
@@ -96,8 +127,7 @@ static bool rt_nvfp4_ensure_module(RtState *st, char *errcode, char *errbuf, siz
         return false;
     }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    RT_NVFP4_ERR("ERR_NO_CUDA", "NVFP4 built without generated PTX overlay");
-    return false;
+    return RT_NVFP4_ERR("ERR_NO_CUDA", "NVFP4 built without generated PTX overlay");
 #else
     static const char *const names[RT_NVFP4_NFNS] = {
         "nvfp4_dequant_bf16", "nvfp4_gemv_m1_bf16", "nvfp4_gemv_m4_bf16", "nvfp4_gemv_m8_bf16",
@@ -120,14 +150,14 @@ static bool rt_nvfp4_ensure_module(RtState *st, char *errcode, char *errbuf, siz
     };
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_NVFP4_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "NVFP4 PTX module load failed: %d", r); return false; }
+    if (r != CUDA_SUCCESS)
+        return RT_NVFP4_ERR("ERR_CUDA", "NVFP4 PTX module load failed: %d", r);
     for (int i = 0; i < RT_NVFP4_NFNS; ++i) {
         CUfunction fn = NULL;
         r = st->cu.cuModuleGetFunction(&fn, mod, names[i]);
         if (r != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
-            RT_NVFP4_ERR("ERR_CUDA", "NVFP4 kernel %s missing: %d", names[i], r);
-            return false;
+            return RT_NVFP4_ERR("ERR_CUDA", "NVFP4 kernel %s missing: %d", names[i], r);
         }
         st->cu.nvfp4_fn[i] = fn;
     }
@@ -137,8 +167,7 @@ static bool rt_nvfp4_ensure_module(RtState *st, char *errcode, char *errbuf, siz
         st->cu.cuFuncSetAttribute(st->cu.nvfp4_fn[RT_NVFP4_FN_PREFILL_D512_BF16],
                                   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 74752) != CUDA_SUCCESS) {
         st->cu.cuModuleUnload(mod);
-        RT_NVFP4_ERR("ERR_CUDA", "NVFP4 FA2 cuFuncSetAttribute failed");
-        return false;
+        return RT_NVFP4_ERR("ERR_CUDA", "NVFP4 FA2 cuFuncSetAttribute failed");
     }
     (void)st->cu.cuFuncSetAttribute(st->cu.nvfp4_fn[RT_NVFP4_FN_PREFILL_D256_BF16],
                                     CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
@@ -150,43 +179,43 @@ static bool rt_nvfp4_ensure_module(RtState *st, char *errcode, char *errbuf, siz
 }
 
 static bool rt_nvfp4_ensure_aux(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.nvfp4_aux_stream && st->cu.nvfp4_deq_done[0] && st->cu.nvfp4_deq_done[1] &&
-        st->cu.nvfp4_gemm_done[0] && st->cu.nvfp4_gemm_done[1] &&
-        st->cu.nvfp4_main_ready[0] && st->cu.nvfp4_main_ready[1]) return true;
-    if (st->cu.is_capturing) {
+    int64_t mask = (st->cu.nvfp4_aux_stream ? 1 : 0) | (st->cu.nvfp4_deq_done[0] ? 2 : 0) |
+                   (st->cu.nvfp4_deq_done[1] ? 4 : 0) | (st->cu.nvfp4_gemm_done[0] ? 8 : 0) |
+                   (st->cu.nvfp4_gemm_done[1] ? 16 : 0) | (st->cu.nvfp4_main_ready[0] ? 32 : 0) |
+                   (st->cu.nvfp4_main_ready[1] ? 64 : 0);
+    int64_t as = c8c_nv_aux_state(mask, st->cu.is_capturing ? 1 : 0);
+    if (as == 1) return true;
+    if (as < 0) {
         RT_NVFP4_ERR("ERR_CAPTURE", "NVFP4 aux stream is cold; call NVFP4_PREPARE before capture");
         return false;
     }
-    if (!st->cu.nvfp4_aux_stream && st->cu.cuStreamCreate(&st->cu.nvfp4_aux_stream, 1u) != CUDA_SUCCESS) {
-        RT_NVFP4_ERR("ERR_CUDA", "NVFP4 aux cuStreamCreate failed");
-        return false;
-    }
+    if (!st->cu.nvfp4_aux_stream && st->cu.cuStreamCreate(&st->cu.nvfp4_aux_stream, 1u) != CUDA_SUCCESS)
+        return RT_NVFP4_ERR("ERR_CUDA", "NVFP4 aux cuStreamCreate failed");
     for (int i = 0; i < 2; ++i) {
-        if (!st->cu.nvfp4_deq_done[i]) {
-            if (st->cu.cuEventCreate(&st->cu.nvfp4_deq_done[i], 2u) != CUDA_SUCCESS) {
-                RT_NVFP4_ERR("ERR_CUDA", "NVFP4 cuEventCreate deq failed"); return false;
+        CUevent *evs[3] = {&st->cu.nvfp4_deq_done[i], &st->cu.nvfp4_gemm_done[i], &st->cu.nvfp4_main_ready[i]};
+        bool *recs[3] = {&st->cu.nvfp4_deq_rec[i], &st->cu.nvfp4_gemm_rec[i], NULL};
+        for (int j = 0; j < 3; ++j) {
+            if (!*evs[j]) {
+                if (st->cu.cuEventCreate(evs[j], 2u) != CUDA_SUCCESS) {
+                    static const char *const event[] = {"deq", "gemm", "main_ready"};
+                    return RT_NVFP4_ERR("ERR_CUDA", "NVFP4 cuEventCreate %s failed", event[j]);
+                }
+                if (recs[j]) *recs[j] = false;
             }
-            st->cu.nvfp4_deq_rec[i] = false;
-        }
-        if (!st->cu.nvfp4_gemm_done[i]) {
-            if (st->cu.cuEventCreate(&st->cu.nvfp4_gemm_done[i], 2u) != CUDA_SUCCESS) {
-                RT_NVFP4_ERR("ERR_CUDA", "NVFP4 cuEventCreate gemm failed"); return false;
-            }
-            st->cu.nvfp4_gemm_rec[i] = false;
-        }
-        if (!st->cu.nvfp4_main_ready[i] && st->cu.cuEventCreate(&st->cu.nvfp4_main_ready[i], 2u) != CUDA_SUCCESS) {
-            RT_NVFP4_ERR("ERR_CUDA", "NVFP4 cuEventCreate main_ready failed"); return false;
         }
     }
     return true;
 }
 
-static bool rt_nvfp4_parse_f64(const char *s, double *out) {
+static bool rt_nvfp4_parse_f64_bits(const char *s, double *out, int64_t *bits) {
     if (!s || !s[0]) return false;
     char *end = NULL;
     double v = strtod(s, &end);
-    if (!end || *end != '\0' || !isfinite(v)) return false;
-    *out = v;
+    if (!end || *end != '\0') return false;
+    uint64_t b = 0;
+    memcpy(&b, &v, 8u);
+    if (out) *out = v;
+    if (bits) *bits = (int64_t)b;
     return true;
 }
 
@@ -249,133 +278,153 @@ static bool rt_nvfp4_parse_ints(char **a, int n, int64_t *out) {
     return true;
 }
 
-static bool rt_nvfp4_plan(int64_t op, const RtNvArgsDesc *args, const RtNvSlotDesc *ds, int nslots,
-                          RtNvPlanDesc *plan, const char *tag, char *errcode, char *errbuf, size_t errsz) {
-    RtNvArgsDesc ar = *args;
-    ar.op = op;
-    memset(plan, 0, sizeof(*plan));
-    if (nv_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds,
-                      (int64_t)((size_t)nslots * sizeof(RtNvSlotDesc)),
-                      (uint8_t *)plan, (int64_t)sizeof(*plan)) != 0) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "%s: invalid args, dtype, size, alignment or alias", tag);
-        return false;
-    }
-    return true;
-}
-
-static int rt_nvfp4_launch_ex(RtState *st, int fn_idx, unsigned gx, unsigned gy, unsigned gz,
-                              unsigned bx, unsigned smem_bytes, CUstream stream,
-                              void **params, char *errcode, char *errbuf, size_t errsz) {
+static int rt_nvfp4_launch_stage(RtState *st, int fn_idx, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned smem, CUstream stream, const CUdeviceptr *p,
+                                 const uint8_t *k, const uint64_t *v, int np,
+                                 char *errcode, char *errbuf, size_t errsz) {
     if (gx == 0 || gy == 0 || gz == 0 || bx == 0) return 1;
+    /* cuLaunchKernel copies argument bytes: integer and float immediates share their raw bits. */
+    uint32_t bits[24];
+    void *params[24];
+    for (int i = 0; i < np; ++i) {
+        bits[i] = (uint32_t)v[i];
+        params[i] = k[i] == 0 ? (void *)&p[v[i]] : k[i] == 2 ? (void *)&v[i] : (void *)&bits[i];
+    }
     CUresult r = st->cu.cuLaunchKernel(st->cu.nvfp4_fn[fn_idx], gx, gy, gz, bx, 1u, 1u,
-                                       smem_bytes, stream, params, NULL);
-    if (r != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "NVFP4 kernel %d launch failed: %d", fn_idx, r); return -1; }
+                                       smem, stream, params, NULL);
+    if (r != CUDA_SUCCESS)
+        return RT_NVFP4_FAIL("ERR_CUDA", "NVFP4 kernel %d launch failed: %d", fn_idx, r);
     st->cuda_launches++;
     return 1;
 }
 
-static int rt_nvfp4_launch_plan(RtState *st, const RtNvPlanDesc *pl, CUstream stream, void **params,
-                                char *errcode, char *errbuf, size_t errsz) {
-    return rt_nvfp4_launch_ex(st, (int)pl->fn_idx, (unsigned)pl->gx, (unsigned)pl->gy, (unsigned)pl->gz,
-                              (unsigned)pl->bx, (unsigned)pl->smem, stream, params, errcode, errbuf, errsz);
+static CUresult rt_nvfp4_wait_ev(RtState *st, CUstream stream, CUevent ev) {
+    return st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent(stream, ev, 0u) : st->cu.cuEventSynchronize(ev);
 }
 
-static bool rt_nvfp4_parse_f32_arg(const char *s, bool pos_only, float *out) {
-    double v = 0.0;
-    if (!rt_nvfp4_parse_f64(s, &v) || !isfinite((float)v)) return false;
-    if (pos_only && (!(v > 0.0) || !((float)v > 0.0f))) return false;
-    *out = (float)v;
-    return true;
-}
-
-static bool rt_nvfp4_prep(RtState *st, int64_t op, char **a, int ns, uint32_t opt_m, int ni,
-                          CUdeviceptr *p, RtNvArgsDesc *ar, RtNvPlanDesc *pl, const char *tag,
-                          char *errcode, char *errbuf, size_t errsz) {
-    RtNvSlotDesc ds[9];
-    if (!rt_nvfp4_load_slots(st, a, ns, opt_m, ds, p) || !rt_nvfp4_parse_ints(a + ns, ni, ar->d)) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "%s: invalid arguments", tag);
-        return false;
+static int rt_nvfp4_exec_spec(RtState *st, const RtNvC8cSpec *sp, int deq_slot, char **a,
+                              const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    const char *tag = sp->vi == 1 ? "NVFP4_DEQUANT" : sp->vi == 17 ? "NVFP4_GATE_UP_GEGLU" : verb;
+    uint32_t fb = 0u;
+    if (sp->farg_idx >= 0) {
+        int64_t db = 0;
+        if (!rt_nvfp4_parse_f64_bits(a[sp->farg_idx], NULL, &db) ||
+            !c8c_nv_check_f32(db, sp->farg_pos, (uint8_t *)&fb, 4)) {
+            const char *what = sp->vi == 8 ? "cap" : sp->farg_pos ? "eps" : "scale";
+            return RT_NVFP4_FAIL("ERR_INVALID_ARG", "%s: bad %s", tag, what);
+        }
     }
-    return rt_nvfp4_plan(op, ar, ds, ns, pl, tag, errcode, errbuf, errsz) &&
-           rt_nvfp4_ensure_module(st, errcode, errbuf, errsz);
-}
-
-static int rt_g4_embed_scale(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[3]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float sc = 0.0f;
-    if (!rt_nvfp4_parse_f32_arg(a[5], false, &sc)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_EMBED_SCALE: bad scale"); return -1; }
-    if (!rt_nvfp4_prep(st, RT_NV_OP_EMBED_SCALE, a, 3, 0u, 2, p, &ar, &pl, "G4_EMBED_SCALE", errcode, errbuf, errsz)) return -1;
-    uint32_t um = (uint32_t)ar.d[0], uh = (uint32_t)ar.d[1], uv = (uint32_t)pl.aux0;
-    void *params[] = {&p[0], &p[1], &p[2], &um, &uh, &uv, &sc};
-    return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, params, errcode, errbuf, errsz);
-}
-
-static int rt_g4_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[3]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float eps = 0.0f;
-    if (!rt_nvfp4_parse_f32_arg(a[5], true, &eps)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_RMSNORM: bad eps"); return -1; }
-    if (!rt_nvfp4_prep(st, RT_NV_OP_RMSNORM, a, 3, 1u << 1, 2, p, &ar, &pl, "G4_RMSNORM", errcode, errbuf, errsz)) return -1;
-    uint32_t um = (uint32_t)ar.d[0], ud = (uint32_t)ar.d[1];
-    void *params[] = {&p[0], &p[1], &p[2], &um, &ud, &eps};
-    return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, params, errcode, errbuf, errsz);
-}
-
-static int rt_g4_post_norm_res(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[5]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float eps = 0.0f;
-    if (!rt_nvfp4_parse_f32_arg(a[7], true, &eps)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_POST_NORM_RES: bad eps"); return -1; }
-    if (!rt_nvfp4_prep(st, RT_NV_OP_POST_NORM_RES, a, 5, 1u << 3, 2, p, &ar, &pl, "G4_POST_NORM_RES", errcode, errbuf, errsz)) return -1;
-    uint32_t um = (uint32_t)ar.d[0], ud = (uint32_t)ar.d[1];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &um, &ud, &eps};
-    return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, params, errcode, errbuf, errsz);
-}
-
-static int rt_g4_softcap(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[2]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float cap = 0.0f;
-    if (!rt_nvfp4_parse_f32_arg(a[4], true, &cap)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_SOFTCAP: bad cap"); return -1; }
-    if (!rt_nvfp4_prep(st, RT_NV_OP_SOFTCAP, a, 2, 0u, 2, p, &ar, &pl, "G4_SOFTCAP", errcode, errbuf, errsz)) return -1;
-    uint64_t n = (uint64_t)pl.aux0; void *params[] = {&p[0], &p[1], &n, &cap};
-    return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, params, errcode, errbuf, errsz);
-}
-
-static int rt_nvfp4_gemm_splitk(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[7]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl;
-    if (!rt_nvfp4_prep(st, RT_NV_OP_SPLITK, a, 7, 1u << 4, 4, p, &ar, &pl, "NVFP4_GEMM_SPLITK_BF16", errcode, errbuf, errsz)) return -1;
-    uint32_t um = (uint32_t)ar.d[0], un = (uint32_t)ar.d[1], uk = (uint32_t)ar.d[2], usp = (uint32_t)pl.aux0;
-    void *p1[] = {&p[0], &p[1], &p[2], &p[3], &p[5], &um, &un, &uk, &usp};
-    int rc = rt_nvfp4_launch_plan(st, &pl, st->cu.stream, p1, errcode, errbuf, errsz);
+    RtNvSlotDesc ds[9];
+    CUdeviceptr p[9];
+    RtNvArgsDesc ar = {0};
+    RtNvPlanDesc pl = {0};
+    int int_off = (sp->vi == 2 || sp->vi == 3) ? 1 : 0;
+    if (int_off) {
+        ar.d[0] = sp->vi == 3;
+        tag = "NVFP4 matmul";
+    }
+    if (!rt_nvfp4_load_slots(st, a, (int)sp->nslots, (uint32_t)sp->opt_mask, ds, p) ||
+        !rt_nvfp4_parse_ints(a + sp->nslots, (int)sp->nints, ar.d + int_off))
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "%s%s", tag, int_off ? "" : deq_slot >= 0 ? ": bad args" : ": invalid arguments");
+    ar.op = sp->op;
+    if (nv_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds,
+                      (int64_t)((size_t)sp->nslots * sizeof(RtNvSlotDesc)),
+                      (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "%s: invalid args, dtype, size, alignment or alias", tag);
+    if (!rt_nvfp4_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    CUstream stream = st->cu.stream;
+    if (deq_slot >= 0) {
+        if (!rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) return -1;
+        if (st->cu.cuEventRecord(st->cu.nvfp4_main_ready[deq_slot], st->cu.stream) != CUDA_SUCCESS ||
+            rt_nvfp4_wait_ev(st, st->cu.nvfp4_aux_stream, st->cu.nvfp4_main_ready[deq_slot]) != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_ASYNC main sync");
+        if (st->cu.nvfp4_gemm_rec[deq_slot] &&
+            rt_nvfp4_wait_ev(st, st->cu.nvfp4_aux_stream, st->cu.nvfp4_gemm_done[deq_slot]) != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_ASYNC gemm sync");
+        stream = st->cu.nvfp4_aux_stream;
+    }
+    RtNvC8cLaunch kd;
+    if (c8c_nv_build_launch(sp->vi, (const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)&pl,
+                            (int64_t)sizeof(pl), (int64_t)fb, (uint8_t *)&kd, (int64_t)sizeof(kd)) != 0)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "NVFP4/G4 launch build failed");
+    if (kd.use_m1_fast) {
+        int rc = rt_fp4_try_gemv_m1_fast(st, p[0], p[1], p[2], p[3], p[4], p[5],
+                                         (uint32_t)ar.d[2], (uint32_t)ar.d[3], errcode, errbuf, errsz);
+        if (rc != 0) return rc;
+    }
+    int rc = rt_nvfp4_launch_stage(st, (int)kd.fn1, (unsigned)kd.gx1, (unsigned)kd.gy1, (unsigned)kd.gz1,
+                                   (unsigned)kd.bx1, (unsigned)kd.smem1, stream, p,
+                                   kd.k1, kd.v1, (int)kd.np1, errcode, errbuf, errsz);
     if (rc != 1) return rc;
-    unsigned long long mn_u64 = (unsigned long long)pl.aux1; void *p2[] = {&p[5], &p[4], &p[6], &mn_u64, &usp};
-    return rt_nvfp4_launch_ex(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, (unsigned)pl.bx2, 0u, st->cu.stream, p2, errcode, errbuf, errsz);
+    if (deq_slot >= 0) {
+        if (st->cu.cuEventRecord(st->cu.nvfp4_deq_done[deq_slot], stream) != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_ASYNC record");
+        st->cu.nvfp4_deq_rec[deq_slot] = true;
+        return 1;
+    }
+    if (kd.nstage < 2) return 1;
+    return rt_nvfp4_launch_stage(st, (int)kd.fn2, (unsigned)kd.gx2, (unsigned)kd.gy2, (unsigned)kd.gz2,
+                                 (unsigned)kd.bx2, (unsigned)kd.smem2, stream, p,
+                                 kd.k2, kd.v2, (int)kd.np2, errcode, errbuf, errsz);
 }
 
-static int rt_g4_post_norm_res_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr p[7]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float eps = 0.0f;
-    if (!rt_nvfp4_parse_f32_arg(a[9], true, &eps)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_POST_NORM_RES_RMSNORM: bad eps"); return -1; }
-    if (!rt_nvfp4_prep(st, RT_NV_OP_POST_NORM_RMS, a, 7, 1u << 3, 2, p, &ar, &pl, "G4_POST_NORM_RES_RMSNORM", errcode, errbuf, errsz)) return -1;
-    uint32_t um = (uint32_t)ar.d[0], ud = (uint32_t)ar.d[1];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &um, &ud, &eps};
-    return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, params, errcode, errbuf, errsz);
+static int rt_nvfp4_exec_verb_name(RtState *st, const char *verb, int nargs, char **a,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    RtNvC8cSpec sp;
+    if (c8c_nv_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 33u), nargs,
+                             (uint8_t *)&sp, (int64_t)sizeof(sp)) != 1)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "%.32s: bad arguments", verb);
+    return rt_nvfp4_exec_spec(st, &sp, -1, a, verb, errcode, errbuf, errsz);
+}
+
+static inline int rt_g4_embed_scale(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "G4_EMBED_SCALE", 6, a, ec, eb, ez);
+}
+static inline int rt_g4_rmsnorm(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "G4_RMSNORM", 6, a, ec, eb, ez);
+}
+static inline int rt_g4_post_norm_res(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "G4_POST_NORM_RES", 8, a, ec, eb, ez);
+}
+static inline int rt_g4_softcap(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "G4_SOFTCAP", 5, a, ec, eb, ez);
+}
+static inline int rt_nvfp4_gemm_splitk(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "NVFP4_GEMM_SPLITK_BF16", 11, a, ec, eb, ez);
+}
+static inline int rt_g4_post_norm_res_rmsnorm(RtState *st, char **a, char *ec, char *eb, size_t ez) {
+    return rt_nvfp4_exec_verb_name(st, "G4_POST_NORM_RES_RMSNORM", 10, a, ec, eb, ez);
 }
 
 static int rt_g4_rope_table(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) { RT_NVFP4_ERR("ERR_CAPTURE", "G4_ROPE_TABLE is synchronous"); return -1; }
-    RtNvSlotDesc ds[2]; CUdeviceptr p[2]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl;
+    if (st->cu.is_capturing)
+        return RT_NVFP4_FAIL("ERR_CAPTURE", "G4_ROPE_TABLE is synchronous");
+    RtNvSlotDesc ds[2];
+    CUdeviceptr p[2];
+    RtNvArgsDesc ar = {0};
+    RtNvPlanDesc pl = {0};
     double theta = 0.0, partial = 0.0;
+    int64_t tb = 0, pb = 0, rp[3] = {0};
     if (!rt_nvfp4_load_slots(st, a, 2, 0u, ds, p) || !rt_nvfp4_parse_ints(a + 2, 2, ar.d) ||
-        !rt_nvfp4_parse_f64(a[4], &theta) || !rt_nvfp4_parse_f64(a[5], &partial) ||
-        !(theta > 0.0) || !(partial > 0.0) || partial > 1.0) {
-        RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ROPE_TABLE expects cos sin max_pos head_dim theta partial"); return -1;
-    }
-    if (!rt_nvfp4_plan(RT_NV_OP_ROPE_TABLE, &ar, ds, 2, &pl, "G4_ROPE_TABLE", errcode, errbuf, errsz)) return -1;
-    int max_pos = (int)ar.d[0], D = (int)ar.d[1], half = D / 2;
-    int rope_angles = (int)(partial * (double)D * 0.5);
-    if (rope_angles < 0) rope_angles = 0;
-    if (rope_angles > half) rope_angles = half;
-    size_t ne = (size_t)pl.aux0, nh = (size_t)max_pos * (size_t)half;
+        !rt_nvfp4_parse_f64_bits(a[4], &theta, &tb) || !rt_nvfp4_parse_f64_bits(a[5], &partial, &pb) ||
+        c8c_nv_rope_prep(ar.d[0], ar.d[1], tb, pb, (uint8_t *)rp, (int64_t)sizeof(rp)) != 1)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "G4_ROPE_TABLE expects cos sin max_pos head_dim theta partial");
+    ar.op = RT_NV_OP_ROPE_TABLE;
+    if (nv_as_plan_op((const uint8_t *)&ar, (int64_t)sizeof(ar), (const uint8_t *)ds,
+                      (int64_t)(2u * sizeof(RtNvSlotDesc)), (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "G4_ROPE_TABLE: invalid args, dtype, size, alignment or alias");
+    int max_pos = (int)ar.d[0], D = (int)ar.d[1], half = (int)rp[0], rope_angles = (int)rp[1];
+    size_t ne = (size_t)pl.aux0, nh = (size_t)rp[2];
     double *inv = (double *)malloc((size_t)half * sizeof(double));
     float *fc = (float *)malloc(nh * sizeof(float)), *fs = (float *)malloc(nh * sizeof(float));
     uint16_t *hc = (uint16_t *)malloc(ne * sizeof(uint16_t)), *hs = (uint16_t *)malloc(ne * sizeof(uint16_t));
     if (!inv || !fc || !fs || !hc || !hs) {
-        free(inv); free(fc); free(fs); free(hc); free(hs);
-        RT_NVFP4_ERR("ERR_OOM", "G4_ROPE_TABLE: host allocation failed"); return -1;
+        free(inv);
+        free(fc);
+        free(fs);
+        free(hc);
+        free(hs);
+        return RT_NVFP4_FAIL("ERR_OOM", "G4_ROPE_TABLE: host allocation failed");
     }
     for (int i = 0; i < half; ++i)
         inv[i] = (i < rope_angles) ? (1.0 / pow(theta, (double)(2 * i) / (double)D)) : 0.0;
@@ -392,165 +441,75 @@ static int rt_g4_rope_table(RtState *st, char **a, char *errcode, char *errbuf, 
                   nv_as_rope_mirror_u16((uint8_t *)hs, (int64_t)(ne * 2u), max_pos, D);
     CUresult r = (ok1 == 0 && ok2 == 0) ? st->cu.cuMemcpyHtoD_v2(p[0], hc, ne * 2u) : (CUresult)1;
     if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(p[1], hs, ne * 2u);
-    free(inv); free(fc); free(fs); free(hc); free(hs);
-    if (r != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "G4_ROPE_TABLE HtoD copy failed: %d", r); return -1; }
+    free(inv);
+    free(fc);
+    free(fs);
+    free(hc);
+    free(hs);
+    if (r != CUDA_SUCCESS)
+        return RT_NVFP4_FAIL("ERR_CUDA", "G4_ROPE_TABLE HtoD copy failed: %d", r);
     return 1;
 }
 
-static int rt_nvfp4_deq_async(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) { RT_NVFP4_ERR("ERR_CAPTURE", "NVFP4_DEQ_ASYNC outside capture"); return -1; }
-    RtNvSlotDesc ds[4]; CUdeviceptr p[4]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; int slot = 0;
-    if (!rt_nvfp4_load_slots(st, a, 4, 0u, ds, p) || !rt_nvfp4_parse_ints(a + 4, 2, ar.d) ||
-        !rt_parse_int(a[6], &slot) || (slot != 0 && slot != 1)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "NVFP4_DEQ_ASYNC: bad args"); return -1; }
-    if (!rt_nvfp4_plan(RT_NV_OP_DEQUANT, &ar, ds, 4, &pl, "NVFP4_DEQ_ASYNC", errcode, errbuf, errsz) ||
-        !rt_nvfp4_ensure_module(st, errcode, errbuf, errsz) || !rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) return -1;
-    if (st->cu.cuEventRecord(st->cu.nvfp4_main_ready[slot], st->cu.stream) != CUDA_SUCCESS ||
-        (st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent(st->cu.nvfp4_aux_stream, st->cu.nvfp4_main_ready[slot], 0u)
-                                  : st->cu.cuEventSynchronize(st->cu.nvfp4_main_ready[slot])) != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_ASYNC main sync"); return -1; }
-    if (st->cu.nvfp4_gemm_rec[slot] &&
-        (st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent(st->cu.nvfp4_aux_stream, st->cu.nvfp4_gemm_done[slot], 0u)
-                                  : st->cu.cuEventSynchronize(st->cu.nvfp4_gemm_done[slot])) != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_ASYNC gemm sync"); return -1; }
-    uint32_t un = (uint32_t)ar.d[0], uk = (uint32_t)ar.d[1]; void *params[] = {&p[0], &p[1], &p[2], &p[3], &un, &uk};
-    int rc = rt_nvfp4_launch_plan(st, &pl, st->cu.nvfp4_aux_stream, params, errcode, errbuf, errsz);
-    if (rc != 1) return rc;
-    if (st->cu.cuEventRecord(st->cu.nvfp4_deq_done[slot], st->cu.nvfp4_aux_stream) != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_ASYNC record"); return -1; }
-    st->cu.nvfp4_deq_rec[slot] = true; return 1;
-}
-
-static int rt_nvfp4_run_dev(RtState *st, int vi, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtNvSlotDesc ds[9]; CUdeviceptr p[9]; RtNvArgsDesc ar = {0}; RtNvPlanDesc pl; float fv = 0.0f;
-    switch (vi) {
-        case 1: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_DEQUANT, a, 4, 0u, 2, p, &ar, &pl, "NVFP4_DEQUANT", errcode, errbuf, errsz)) return -1;
-            uint32_t un = (uint32_t)ar.d[0], uk = (uint32_t)ar.d[1]; void *pr[] = {&p[0], &p[1], &p[2], &p[3], &un, &uk};
-            return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 2: case 3: {
-            ar.d[0] = (vi == 3) ? 1 : 0;
-            if (!rt_nvfp4_load_slots(st, a, 6, 1u << 4, ds, p) || !rt_nvfp4_parse_ints(a + 6, 3, ar.d + 1) ||
-                !rt_nvfp4_plan(RT_NV_OP_MATMUL, &ar, ds, 6, &pl, "NVFP4 matmul", errcode, errbuf, errsz) ||
-                !rt_nvfp4_ensure_module(st, errcode, errbuf, errsz)) { if (!errcode[0]) RT_NVFP4_ERR("ERR_INVALID_ARG", "NVFP4 matmul"); return -1; }
-            uint32_t um = (uint32_t)ar.d[1], un = (uint32_t)ar.d[2], uk = (uint32_t)ar.d[3];
-            if (pl.aux0 != 0) {
-                int rc = rt_fp4_try_gemv_m1_fast(st, p[0], p[1], p[2], p[3], p[4], p[5], un, uk, errcode, errbuf, errsz);
-                if (rc != 0) return rc;
-                void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &un, &uk}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-            }
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &um, &un, &uk}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 7: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_GEGLU, a, 3, 0u, 2, p, &ar, &pl, "G4_GEGLU", errcode, errbuf, errsz)) return -1;
-            uint64_t n = (uint64_t)pl.aux0; void *pr[] = {&p[0], &p[1], &p[2], &n}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 10: {
-            if (!rt_nvfp4_parse_f32_arg(a[20], true, &fv)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_QK_NORM_ROPE_KV: bad eps"); return -1; }
-            if (!rt_nvfp4_prep(st, RT_NV_OP_QK_ROPE, a, 9, 1u << 8, 11, p, &ar, &pl, "G4_QK_NORM_ROPE_KV", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uS = (uint32_t)ar.d[1], uHq = (uint32_t)ar.d[2], uHkv = (uint32_t)ar.d[3], uqo = (uint32_t)ar.d[5], uko = (uint32_t)ar.d[6], uvo = (uint32_t)ar.d[7], uqs = (uint32_t)ar.d[8], ucap = (uint32_t)ar.d[9], mp = (uint32_t)pl.aux0;
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &uB, &uS, &uHq, &uHkv, &uqo, &uko, &uvo, &uqs, &ucap, &mp, &fv};
-            return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 11: {
-            if (!rt_nvfp4_parse_f32_arg(a[12], false, &fv)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ATTN_PREFILL: bad scale"); return -1; }
-            if (!rt_nvfp4_prep(st, RT_NV_OP_PREFILL, a, 4, 0u, 8, p, &ar, &pl, "G4_ATTN_PREFILL", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uS = (uint32_t)ar.d[1], uHq = (uint32_t)ar.d[2], uHkv = (uint32_t)ar.d[3], uc = (uint32_t)ar.d[5], uw = (uint32_t)ar.d[6];
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &uB, &uS, &uHq, &uHkv, &uc, &uw, &fv}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 12: {
-            if (!rt_nvfp4_parse_f32_arg(a[15], false, &fv)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_ATTN_DECODE: bad scale"); return -1; }
-            if (!rt_nvfp4_prep(st, RT_NV_OP_DECODE, a, 7, (1u << 4) | (1u << 5), 8, p, &ar, &pl, "G4_ATTN_DECODE", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uHq = (uint32_t)ar.d[1], uHkv = (uint32_t)ar.d[2], uD = (uint32_t)ar.d[3], uc = (uint32_t)ar.d[4], uw = (uint32_t)ar.d[5], usp = (uint32_t)ar.d[7];
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &uB, &uHq, &uHkv, &uc, &uw, &usp, &fv};
-            int rc = rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-            if (rc != 1 || pl.fn_idx2 < 0) return rc;
-            void *rpr[] = {&p[4], &p[5], &p[6], &uB, &uHq, &uD, &usp};
-            return rt_nvfp4_launch_ex(st, (int)pl.fn_idx2, (unsigned)pl.gx2, 1u, 1u, (unsigned)pl.bx2, 0u, st->cu.stream, rpr, errcode, errbuf, errsz);
-        }
-        case 13: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_STEP_INC, a, 1, 0u, 1, p, &ar, &pl, "G4_STEP_INC", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0]; void *pr[] = {&p[0], &uB}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 14: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_ARGMAX, a, 2, 0u, 2, p, &ar, &pl, "G4_ARGMAX", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uV = (uint32_t)ar.d[1]; void *pr[] = {&p[0], &p[1], &uB, &uV}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 15: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_KV_COPY, a, 2, 0u, 6, p, &ar, &pl, "G4_KV_COPY_RING", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uH = (uint32_t)ar.d[1], uS = (uint32_t)ar.d[2], uc = (uint32_t)ar.d[3], uD = (uint32_t)ar.d[4], eb = (uint32_t)pl.aux0;
-            void *pr[] = {&p[0], &p[1], &uB, &uH, &uS, &uc, &uD, &eb}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 16: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_SLICE_LAST, a, 2, 0u, 3, p, &ar, &pl, "G4_SLICE_LAST_BF16", errcode, errbuf, errsz)) return -1;
-            uint32_t uB = (uint32_t)ar.d[0], uS = (uint32_t)ar.d[1], uW = (uint32_t)ar.d[2]; void *pr[] = {&p[0], &p[1], &uB, &uS, &uW}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 17: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_GATE_UP, a, 8, 0u, 3, p, &ar, &pl, "NVFP4_GATE_UP_GEGLU", errcode, errbuf, errsz)) return -1;
-            uint32_t um = (uint32_t)ar.d[0], un = (uint32_t)ar.d[1], uk = (uint32_t)ar.d[2];
-            if (um == 1u) { void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &un, &uk}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz); }
-            void *pr[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &um, &un, &uk}; return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
-        case 21: case 22: {
-            int slot = 0;
-            if (st->cu.is_capturing) { RT_NVFP4_ERR("ERR_CAPTURE", "NVFP4_DEQ_WAIT/MARK outside capture"); return -1; }
-            if (!rt_parse_int(a[0], &slot) || (slot != 0 && slot != 1)) { RT_NVFP4_ERR("ERR_INVALID_ARG", "expects slot(0|1)"); return -1; }
-            if (vi == 21) {
-                if (!st->cu.nvfp4_deq_rec[slot]) return 1;
-                CUresult r = st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent(st->cu.stream, st->cu.nvfp4_deq_done[slot], 0u) : st->cu.cuEventSynchronize(st->cu.nvfp4_deq_done[slot]);
-                if (r != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_WAIT failed: %d", r); return -1; }
-                return 1;
-            }
-            if (!rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) return -1;
-            if (st->cu.cuEventRecord(st->cu.nvfp4_gemm_done[slot], st->cu.stream) != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_MARK record"); return -1; }
-            st->cu.nvfp4_gemm_rec[slot] = true; return 1;
-        }
-        case 23: {
-            if (st->cu.is_capturing) { RT_NVFP4_ERR("ERR_CAPTURE", "NVFP4_DEQ_SYNC outside capture"); return -1; }
-            for (int i = 0; i < 2; ++i) if (st->cu.nvfp4_deq_rec[i] && st->cu.cuStreamWaitEvent) (void)st->cu.cuStreamWaitEvent(st->cu.stream, st->cu.nvfp4_deq_done[i], 0u);
-            if (st->cu.nvfp4_aux_stream) {
-                if (st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream) != CUDA_SUCCESS) { RT_NVFP4_ERR("ERR_CUDA", "DEQ_SYNC failed"); return -1; }
-                st->cu.nvfp4_deq_rec[0] = st->cu.nvfp4_deq_rec[1] = false;
-            }
-            return 1;
-        }
-        default: {
-            if (!rt_nvfp4_prep(st, RT_NV_OP_BF16_GEMV, a, 3, 0u, 2, p, &ar, &pl, "G4_BF16_GEMV_M1", errcode, errbuf, errsz)) return -1;
-            uint32_t un = (uint32_t)ar.d[0], uk = (uint32_t)ar.d[1]; void *pr[] = {&p[0], &p[1], &p[2], &un, &uk};
-            return rt_nvfp4_launch_plan(st, &pl, st->cu.stream, pr, errcode, errbuf, errsz);
-        }
+static int rt_nvfp4_deq_op(RtState *st, const RtNvC8cSpec *sp, char **a, char *errcode, char *errbuf, size_t errsz) {
+    int vi = (int)sp->vi, slot = 0;
+    bool cap = st->cu.is_capturing;
+    if (!cap && vi != 23 && !rt_parse_int(a[vi == 20 ? 6 : 0], &slot)) slot = -1;
+    bool rec = !cap && (unsigned)slot < 2 && st->cu.nvfp4_deq_rec[slot];
+    int64_t g = c8c_nv_deq_guard(vi, slot, cap, rec);
+    if (g == -1)
+        return RT_NVFP4_FAIL("ERR_CAPTURE", "NVFP4_DEQ_%s outside capture", vi == 20 ? "ASYNC" : vi == 23 ? "SYNC" : "WAIT/MARK");
+    if (g == -2)
+        return RT_NVFP4_FAIL("ERR_INVALID_ARG", "%s", vi == 20 ? "NVFP4_DEQ_ASYNC: bad args" : "expects slot(0|1)");
+    if (g == 0) return 1;
+    if (vi == 20) return rt_nvfp4_exec_spec(st, sp, slot, a, "NVFP4_DEQ_ASYNC", errcode, errbuf, errsz);
+    if (vi == 21) {
+        CUresult r = rt_nvfp4_wait_ev(st, st->cu.stream, st->cu.nvfp4_deq_done[slot]);
+        if (r != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_WAIT failed: %d", r);
+        return 1;
     }
+    if (vi == 22) {
+        if (!rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) return -1;
+        if (st->cu.cuEventRecord(st->cu.nvfp4_gemm_done[slot], st->cu.stream) != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_MARK record");
+        st->cu.nvfp4_gemm_rec[slot] = true;
+        return 1;
+    }
+    for (int i = 0; i < 2; ++i)
+        if (st->cu.nvfp4_deq_rec[i] && st->cu.cuStreamWaitEvent)
+            (void)st->cu.cuStreamWaitEvent(st->cu.stream, st->cu.nvfp4_deq_done[i], 0u);
+    if (st->cu.nvfp4_aux_stream) {
+        if (st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream) != CUDA_SUCCESS)
+            return RT_NVFP4_FAIL("ERR_CUDA", "DEQ_SYNC failed");
+        st->cu.nvfp4_deq_rec[0] = st->cu.nvfp4_deq_rec[1] = false;
+    }
+    return 1;
 }
 
 static int rt_cuda_nvfp4_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
-    if (strncmp(verb, "NVFP4_", 6) != 0 && strncmp(verb, "G4_", 3) != 0) return 0;
+    RtNvC8cSpec sp;
+    int64_t cls = c8c_nv_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 33u), (int64_t)(ntoks - 3),
+                                       (uint8_t *)&sp, (int64_t)sizeof(sp));
+    if (cls == 0) return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"NVFP4_PREPARE", 0}, {"NVFP4_DEQUANT_BF16", 6}, {"NVFP4_GEMV_BF16", 9}, {"NVFP4_GEMM_BF16", 9},
-        {"G4_EMBED_SCALE", 6}, {"G4_RMSNORM", 6}, {"G4_POST_NORM_RES", 8}, {"G4_GEGLU", 5},
-        {"G4_SOFTCAP", 5}, {"G4_ROPE_TABLE", 6}, {"G4_QK_NORM_ROPE_KV", 21}, {"G4_ATTN_PREFILL", 13},
-        {"G4_ATTN_DECODE", 16}, {"G4_STEP_INC", 2}, {"G4_ARGMAX", 4}, {"G4_KV_COPY_RING", 8},
-        {"G4_SLICE_LAST_BF16", 5}, {"NVFP4_GATE_UP_GEGLU_BF16", 11}, {"NVFP4_GEMM_SPLITK_BF16", 11},
-        {"G4_POST_NORM_RES_RMSNORM", 10}, {"NVFP4_DEQ_ASYNC", 7}, {"NVFP4_DEQ_WAIT", 1},
-        {"NVFP4_DEQ_MARK", 1}, {"NVFP4_DEQ_SYNC", 0}, {"G4_BF16_GEMV_M1", 5},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) if (strcmp(verb, verbs[i].name) == 0) { vi = i; break; }
-    if (vi < 0) { RT_NVFP4_ERR("ERR_PARSE", "unknown NVFP4/G4 verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_NVFP4_ERR("ERR_PARSE", "%s expects %d args", verb, verbs[vi].nargs); return -1; }
-    if (!rt_nvfp4_supported(st)) { RT_NVFP4_ERR("ERR_UNSUPPORTED", "NVFP4/G4 requires sm_80+ CUDA"); return -1; }
+    if (cls == -2)
+        return RT_NVFP4_FAIL("ERR_PARSE", "unknown NVFP4/G4 verb");
+    if (cls == -1)
+        return RT_NVFP4_FAIL("ERR_PARSE", "%s expects %lld args", verb, (long long)sp.nargs);
+    if (!rt_nvfp4_supported(st))
+        return RT_NVFP4_FAIL("ERR_UNSUPPORTED", "NVFP4/G4 requires sm_80+ CUDA");
     char **a = toks + 3;
-    switch (vi) {
-        case 0: return (rt_nvfp4_ensure_module(st, errcode, errbuf, errsz) && rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) ? 1 : -1;
-        case 4: return rt_g4_embed_scale(st, a, errcode, errbuf, errsz);
-        case 5: return rt_g4_rmsnorm(st, a, errcode, errbuf, errsz);
-        case 6: return rt_g4_post_norm_res(st, a, errcode, errbuf, errsz);
-        case 8: return rt_g4_softcap(st, a, errcode, errbuf, errsz);
-        case 9: return rt_g4_rope_table(st, a, errcode, errbuf, errsz);
-        case 18: return rt_nvfp4_gemm_splitk(st, a, errcode, errbuf, errsz);
-        case 19: return rt_g4_post_norm_res_rmsnorm(st, a, errcode, errbuf, errsz);
-        case 20: return rt_nvfp4_deq_async(st, a, errcode, errbuf, errsz);
-        default: return rt_nvfp4_run_dev(st, vi, a, errcode, errbuf, errsz);
-    }
+    if (sp.vi == 0)
+        return (rt_nvfp4_ensure_module(st, errcode, errbuf, errsz) &&
+                rt_nvfp4_ensure_aux(st, errcode, errbuf, errsz)) ? 1 : -1;
+    if (sp.vi == 9) return rt_g4_rope_table(st, a, errcode, errbuf, errsz);
+    if (sp.vi >= 20 && sp.vi <= 23) return rt_nvfp4_deq_op(st, &sp, a, errcode, errbuf, errsz);
+    return rt_nvfp4_exec_spec(st, &sp, -1, a, verb, errcode, errbuf, errsz);
 }
 
+#undef RT_NVFP4_FAIL
+#undef RT_NVFP4_ERR
 #endif /* ALIEN_ML_RT_CUDA_NVFP4_H */

@@ -1,0 +1,833 @@
+;;; ext/ml/kernels/rt_c8c_w8a8_qs_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_w8a8.h, ext/ml/rt_cuda_quant_suite.h, and ext/ml/rt_cuda_sparse24.h
+;;; (Wave C8C Module 2, 20 hidden c8c_* exports).
+;;;
+;;; Implements O(1) verb classification & arity validation, IEEE-754 f64->f32 range validation,
+;;; per-stream workspace / cuBLASLt LRU cache / heuristic selection, unified 1..3-stage CUDA
+;;; kernel launch packing, blocked Cholesky / H_inv / GPTQ tile-offset planning, SP24 device
+;;; capability clamping, and exact snprintf-parity error formatting.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --allow-fp-simd).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in rt_cuda_{w8a8,quant_suite,sparse24}.h).
+(def xa-c8c-w8qs-layout-src ()
+  '(
+    ;; W8A8 verb classification output (64 bytes, 8 x i64).
+    (struct-layout C8cW8VerbSpec
+      (op i64) (lo i64) (hi i64) (nsl i64)
+      (opt i64) (ni i64) (fkind i64) (pin i64))
+
+    ;; Mirror of W4bW8Req prefix (first 64 bytes).
+    (struct-layout C8cW8ReqHdr
+      (op u32) (sms u32) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+      (flags u32) (pad0 u32) (rsv0 u64) (rsv1 u64))
+
+    ;; Mirror of W4bW8Plan (64 bytes).
+    (struct-layout C8cW8Plan
+      (path u32) (fn_id u32) (gx u32) (gy u32)
+      (bx u32) (aux0 u32) (aux1 u32) (pad0 u32)
+      (ws_bytes u64) (sem_bytes u64) (mn u64) (pad1 u64))
+
+    ;; W8A8 per-stream workspace entry matching RtW8A8StreamWs (40 bytes).
+    (struct-layout C8cW8SwEnt
+      (stream u64) (i32_buf u64) (i32_bytes u64) (sem_buf u64) (sem_bytes u64))
+
+    ;; W8A8 per-stream workspace plan output (32 bytes).
+    (struct-layout C8cW8SwOut
+      (action i64) (idx i64) (alloc_i32 u64) (alloc_sem u64))
+
+    ;; W8A8 cuBLASLt cache entry prefix matching RtW8A8LtEntry (stride passed by caller, >= 24 bytes).
+    (struct-layout C8cW8LtEnt
+      (used u64) (m u32) (n u32) (k u32) (pad u32))
+
+    ;; W8A8 cuBLASLt heuristic entry matching RtLtHeuristic (96 bytes: ws at 64, state u32 at 72).
+    (struct-layout C8cW8LtHeur
+      (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64)
+      (ws_size u64) (state u32) (pad0 u32) (r0 u64) (r1 u64))
+
+    ;; W8A8 launch descriptor header (first 64 bytes of 208-byte C8cW8Launch).
+    ;; Layout: [0..64) header, [64..80) k[16] (u8), [80..208) v[16] (u64).
+    (struct-layout C8cW8LaunchHdr
+      (path i64) (fn_id i64) (gx i64) (gy i64)
+      (bx i64) (need_ws i64) (need_memset i64) (np i64))
+
+    ;; Quant Suite verb classification output (64 bytes, 8 x i64).
+    (struct-layout C8cQsVerbSpec
+      (op i64) (nargs i64) (nsl i64) (opt_mask i64)
+      (ni i64) (f_pos i64) (f_kind i64) (ni_post i64))
+
+    ;; Mirror of RtQsArgsDesc (96 bytes, 12 x i64).
+    (struct-layout C8cQsArgs
+      (op i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64)
+      (d5 i64) (d6 i64) (d7 i64) (d8 i64) (d9 i64) (d10 i64))
+
+    ;; Mirror of RtQsPlanDesc (96 bytes, 12 x i64).
+    (struct-layout C8cQsPlan
+      (fn_idx i64) (gx i64) (gy i64) (bx i64)
+      (scratch_a i64) (scratch_b i64) (aux0 i64) (aux1 i64)
+      (aux2 i64) (aux3 i64) (aux4 i64) (err_code i64))
+
+    ;; Quant Suite multi-stage launch header (first 32 bytes of 448-byte C8cQsLaunch).
+    ;; Stages start at byte 32, stride 136 B: [0..24) 6xu32 (fn,gx,gy,bx,np,pad), [24..36) k[12], [40..136) v[12].
+    (struct-layout C8cQsLaunchHdr
+      (nstage i64) (need_scratch i64) (need_memset_off i64) (need_capture i64))
+
+    ;; Sparse 2:4 verb spec (40 bytes, 5 x i64).
+    (struct-layout C8cSp24VerbSpec
+      (op i64) (expected_dt i64) (nsl i64) (ni i64) (needs_cap i64))
+
+    ;; Sparse 2:4 device caps output (32 bytes, 4 x i64).
+    (struct-layout C8cSp24Caps
+      (ok i64) (sm_count i64) (max_optin_smem i64) (attr_mask i64))
+
+    ;; Sparse 2:4 launch output (96 bytes, 12 x i64).
+    (struct-layout C8cSp24Launch
+      (fn1 i64) (gx1 i64) (gy1 i64) (gz1 i64)
+      (bx1 i64) (smem1 i64) (has_st2 i64) (fn2 i64)
+      (gx2 i64) (bx2 i64) (numel_i32 i64) (sk_i32 i64))))
+
+;; Shared string-matching, error-formatting, and IEEE-754 helpers.
+(def xa-c8c-w8qs-util-src ()
+  '(
+    ;; Reads 0..8 little-endian ASCII bytes from s[off..off+cnt).
+    (def- c8c2_rd_w ((s (slice u8)) (off i64) (cnt i64)) -> i64
+      (let ((w i64 0) (k i64 0))
+        (while (< k cnt)
+          (set! w (bit-or w (shl (at s (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return w)))
+
+    ;; Exact O(1) ASCII match against up to 32 bytes packed in 4 little-endian u64 words.
+    (def- c8c2_eq_str ((s (slice u8)) (wl i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
+      (if (!= (len s) wl) (return 0))
+      (let ((c0 i64 (if (< wl 8) wl 8)))
+        (if (!= (call-leaf c8c2_rd_w s 0 c0) w0) (return 0)))
+      (if (> wl 8)
+        (let ((c1 i64 (if (< (- wl 8) 8) (- wl 8) 8)))
+          (if (!= (call-leaf c8c2_rd_w s 8 c1) w1) (return 0))))
+      (if (> wl 16)
+        (let ((c2 i64 (if (< (- wl 16) 8) (- wl 16) 8)))
+          (if (!= (call-leaf c8c2_rd_w s 16 c2) w2) (return 0))))
+      (if (> wl 24)
+        (if (!= (call-leaf c8c2_rd_w s 24 (- wl 24)) w3) (return 0)))
+      (return 1))
+
+    ;; Appends cnt (1..8) little-endian ASCII bytes from w into dst at pos, clamped to len(dst)-1.
+    (def- c8c2_put_w ((dst (slice u8 mut)) (pos i64) (cnt i64) (w i64)) -> i64
+      (let ((lim i64 (if (or (slice-null? dst) (<= (len dst) 0)) 0 (- (len dst) 1))) (k i64 0) (p i64 pos))
+        (while (< k cnt)
+          (if (< p lim) (put! dst p (bit-and (shr w (shl k 3)) 255)))
+          (set! p (+ p 1))
+          (set! k (+ k 1)))
+        (return p)))
+
+    ;; Writes NUL terminator into dst at min(pos, len(dst)-1) when len(dst) > 0.
+    (def- c8c2_term ((dst (slice u8 mut)) (pos i64)) -> i64
+      (let ((n i64 (if (slice-null? dst) 0 (len dst))))
+        (if (<= n 0) (return 0))
+        (let ((e i64 (if (< pos (- n 1)) pos (- n 1))))
+          (put! dst e 0)
+          (return e))))
+
+    ;; Returns 1 iff IEEE-754 f64 bits represent a finite number.
+    (def- c8c2_f64_fin ((b i64)) -> i64
+      (return (if (!= (bit-and (shr b 52) 2047) 2047) 1 0)))
+
+    ;; Returns 1 iff IEEE-754 f32 bits (low 32 bits) represent a finite number.
+    (def- c8c2_f32_fin ((b i64)) -> i64
+      (return (if (!= (bit-and (shr b 23) 255) 255) 1 0)))))
+
+;; W8A8 verb classification, float validation, workspace/cuBLASLt planning, launch packing, and error formatting.
+(def xa-c8c-w8-src ()
+  '(
+    ;; Populates C8cW8VerbSpec and validates lo <= nargs <= hi; returns 1 ok, -1 bad nargs.
+    (def- c8c_w8_set_spec ((out (slice u8 mut)) (nargs i64) (op i64) (lo i64) (hi i64)
+                           (nsl i64) (opt i64) (ni i64) (fk i64) (pin i64)) -> i64
+      (field-put! C8cW8VerbSpec op out 0 op)
+      (field-put! C8cW8VerbSpec lo out 0 lo)
+      (field-put! C8cW8VerbSpec hi out 0 hi)
+      (field-put! C8cW8VerbSpec nsl out 0 nsl)
+      (field-put! C8cW8VerbSpec opt out 0 opt)
+      (field-put! C8cW8VerbSpec ni out 0 ni)
+      (field-put! C8cW8VerbSpec fkind out 0 fk)
+      (field-put! C8cW8VerbSpec pin out 0 pin)
+      (return (if (and (>= nargs lo) (<= nargs hi)) 1 -1)))
+
+    ;; Classifies all 8 W8A8_* verbs and validates nargs (ntoks - 3).
+    ;; Returns: 0=not W8A8_, -2=unknown W8A8_, -1=bad nargs, 1=valid.
+    (def c8c_w8_classify_verb ((verb (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -2))
+      (let ((n i64 (len verb)))
+        (if (or (< n 5) (!= (at verb 0) 87) (!= (at verb 1) 56) (!= (at verb 2) 65)
+                (!= (at verb 3) 56) (!= (at verb 4) 95))
+          (return 0))
+        (if (= (call-leaf c8c2_eq_str verb 12 0x4552505f38413857 0x45524150 0 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 0 0 1 0 0 0 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 20 0x4155515f38413857 0x48474945575f544e 0x43505f54 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 1 6 6 4 2 2 0 1)))
+        (if (= (call-leaf c8c2_eq_str verb 17 0x4c41435f38413857 0x414d5342415f4249 0x58 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 2 4 4 2 0 2 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 21 0x4f4d535f38413857 0x444c4f465f48544f 0x4d524f4e5f 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 3 9 9 6 49 2 1 0)))
+        (if (= (call-leaf c8c2_eq_str verb 24 0x534d525f38413857 0x4155515f4d524f4e 0x4e454b4f545f544e 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 4 9 9 6 14 2 2 1)))
+        (if (= (call-leaf c8c2_eq_str verb 25 0x4c49535f38413857 0x55515f4c554d5f55 0x454b4f545f544e41 0x4e) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 5 6 6 4 2 2 0 1)))
+        (if (= (call-leaf c8c2_eq_str verb 16 0x4155515f38413857 0x4e454b4f545f544e 0 0) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 6 6 6 4 2 2 0 1)))
+        (if (= (call-leaf c8c2_eq_str verb 25 0x4d45475f38413857 0x5145445f38535f4d 0x3146425f544e4155 0x36) 1)
+          (return (call-leaf c8c_w8_set_spec out nargs 7 9 10 6 16 3 0 1)))
+        (return -2)))
+
+    ;; Validates W8A8 float argument: finite f64 >= 0.0, and <= 1.0 when fkind == 1.
+    ;; Writes (float)dv bits to out[0..4); returns 1 ok, 0 invalid.
+    (def c8c_w8_check_farg ((f64_bits i64) (fkind i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 4) (return 0))
+      (if (= (call-leaf c8c2_f64_fin f64_bits) 0) (return 0))
+      (let ((dv f64 (bits->f64 f64_bits)))
+        (if (= (f64-ge dv 0.0) 0) (return 0))
+        (if (and (= fkind 1) (= (f64-le dv 1.0) 0)) (return 0))
+        (put-u32! out 0 (bit-and (f32->bits (f64->f32 dv)) 0xffffffff))
+        (return 1)))
+
+    ;; Formats W8A8 error suffix for negative rc (-1..-5) into errbuf (NUL-terminated). Returns written len.
+    (def c8c_w8_format_err ((rc i64) (errbuf (slice u8 mut))) -> i64
+      (let ((idx i64 (neg rc)) (p i64 0))
+        (cond
+          ((= idx 2)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x73202c6570797464))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x20726f202c657a69))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6e656d6e67696c61))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x74616d73696d2074))
+           (set! p (call-leaf c8c2_put_w errbuf p 2 0x6863)))
+          ((= idx 3)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x2064696c61766e69))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x612074757074756f))
+           (set! p (call-leaf c8c2_put_w errbuf p 7 0x676e697361696c)))
+          ((= idx 4)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x744c53414c427563))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x65722065646f6d20))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x4b20736572697571))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x4e202c303d3d3425))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x32202c303d3d3425))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x67696c6120423635))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x746f6c732064656e))
+           (set! p (call-leaf c8c2_put_w errbuf p 1 0x73)))
+          ((= idx 5)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7a69732f64697267))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6c667265766f2065))
+           (set! p (call-leaf c8c2_put_w errbuf p 2 0x776f)))
+          (else
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x2064696c61766e69))
+           (set! p (call-leaf c8c2_put_w errbuf p 4 0x73677261))))
+        (return (call-leaf c8c2_term errbuf p))))
+
+    ;; Plans W8A8 per-stream workspace lookup and grow policy directly over RtW8A8StreamWs[20] (40 B/entry).
+    ;; Returns action: 0=hit, 1=new_slot, -1=table_full, -2=capture_i32, -3=capture_sem.
+    (def c8c_w8_sw_plan ((ents (slice u8)) (n_sw i64) (cur_stream i64)
+                         (need_i32 i64) (need_sem i64) (is_cap i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 32) (< n_sw 0) (> n_sw 20) (< (len ents) (* n_sw 40))) (return -1))
+      (let ((idx i64 -1) (i i64 0) (cur_i32 i64 0) (cur_sem i64 0) (act i64 0))
+        (while (< i n_sw)
+          (let ((off i64 (* i 40)))
+            (if (= (field-get C8cW8SwEnt stream ents off) cur_stream)
+              (progn
+                (set! idx i)
+                (set! cur_i32 (field-get C8cW8SwEnt i32_bytes ents off))
+                (set! cur_sem (field-get C8cW8SwEnt sem_bytes ents off))
+                (break))))
+          (set! i (+ i 1)))
+        (if (< idx 0)
+          (if (>= n_sw 20)
+            (progn (field-put! C8cW8SwOut action out 0 -1) (return -1))
+            (progn (set! idx n_sw) (set! act 1))))
+        (let ((ai i64 0) (as i64 0) (min_i32 i64 16777216) (min_sem i64 16384))
+          (if (u> need_i32 cur_i32)
+            (if (!= is_cap 0)
+              (progn (field-put! C8cW8SwOut action out 0 -2) (return -2))
+              (set! ai (if (u< need_i32 min_i32) min_i32 need_i32))))
+          (if (u> need_sem cur_sem)
+            (if (!= is_cap 0)
+              (progn (field-put! C8cW8SwOut action out 0 -3) (return -3))
+              (set! as (if (u< need_sem min_sem) min_sem need_sem))))
+          (field-put! C8cW8SwOut action out 0 act)
+          (field-put! C8cW8SwOut idx out 0 idx)
+          (field-put! C8cW8SwOut alloc_i32 out 0 ai)
+          (field-put! C8cW8SwOut alloc_sem out 0 as)
+          (return act))))
+
+    ;; Scans W8A8 cuBLASLt cache directly over RtW8A8LtEntry[n_ent] (stride >= 24) for exact (m,n,k) hit or LRU victim.
+    ;; Writes chosen slot index to out[0..8); returns 1=hit, 0=miss_evict, -1=capture_cold.
+    (def c8c_w8_lt_cache_pick ((ents (slice u8)) (n_ent i64) (stride i64) (m i64) (n i64) (k i64)
+                               (is_cap i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? ents) (slice-null? out) (< (len out) 8) (< n_ent 1) (< stride 24)
+              (!= (umulh n_ent stride) 0) (u> (* n_ent stride) (len ents)) (< (len ents) 0))
+        (return -1))
+      (let ((old_i i64 0) (old_u i64 (field-get C8cW8LtEnt used ents 0)) (i i64 0)
+            (mu i64 (bit-and m 0xffffffff)) (nu i64 (bit-and n 0xffffffff)) (ku i64 (bit-and k 0xffffffff)))
+        (while (< i n_ent)
+          (let* ((off i64 (* i stride))
+                 (u i64 (field-get C8cW8LtEnt used ents off)))
+            (if (and (!= u 0)
+                     (= (field-get C8cW8LtEnt m ents off) mu)
+                     (= (field-get C8cW8LtEnt n ents off) nu)
+                     (= (field-get C8cW8LtEnt k ents off) ku))
+              (progn (put-u64! out 0 i) (return 1)))
+            (if (u< u old_u)
+              (progn (set! old_i i) (set! old_u u))))
+          (set! i (+ i 1)))
+        (put-u64! out 0 old_i)
+        (return (if (!= is_cap 0) -1 0))))
+
+    ;; Picks first RtLtHeuristic (96 B/entry) with state==0 and ws_size<=max_ws, or -1.
+    (def c8c_w8_lt_heur_pick ((cands (slice u8)) (cnt i64) (max_ws i64)) -> i64
+      (if (or (slice-null? cands) (u> cnt 96076792050570581) (< (len cands) (* cnt 96))) (return -1))
+      (let ((i i64 0))
+        (while (< i cnt)
+          (let ((off i64 (* i 96)))
+            (if (and (= (field-get C8cW8LtHeur state cands off) 0)
+                     (u<= (field-get C8cW8LtHeur ws_size cands off) max_ws))
+              (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Appends one parameter (kind, val) into C8cW8Launch at index idx and returns idx+1.
+    (def- c8c_w8_p ((out (slice u8 mut)) (idx i64) (kind i64) (val i64)) -> i64
+      (put! out (+ 64 idx) kind)
+      (put-u64! out (+ 80 (shl idx 3)) val)
+      (return (+ idx 1)))
+
+    ;; Builds C8cW8Launch (208 bytes) for all 7 W8A8 GPU ops (op 1..7). Returns 0 ok, -1 error.
+    (def c8c_w8_build_launch ((req (slice u8)) (pl (slice u8)) (f32_bits i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 64) (< (len pl) 64) (< (len out) 208)) (return -1))
+      (let ((z i64 0)) (while (< z 208) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((op i64 (field-get C8cW8ReqHdr op req 0))
+             (u0 i64 (bit-and (field-get C8cW8ReqHdr p0 req 0) 0xffffffff))
+             (u1 i64 (bit-and (field-get C8cW8ReqHdr p1 req 0) 0xffffffff))
+             (u2 i64 (bit-and (field-get C8cW8ReqHdr p2 req 0) 0xffffffff))
+             (path i64 (field-get C8cW8Plan path pl 0))
+             (fn_id i64 (field-get C8cW8Plan fn_id pl 0))
+             (gx i64 (field-get C8cW8Plan gx pl 0))
+             (gy i64 (field-get C8cW8Plan gy pl 0))
+             (bx i64 (field-get C8cW8Plan bx pl 0))
+             (a0 i64 (field-get C8cW8Plan aux0 pl 0))
+             (a1 i64 (field-get C8cW8Plan aux1 pl 0))
+             (fb i64 (bit-and f32_bits 0xffffffff))
+             (k i64 0))
+        (field-put! C8cW8LaunchHdr path out 0 path)
+        (field-put! C8cW8LaunchHdr fn_id out 0 fn_id)
+        (field-put! C8cW8LaunchHdr gx out 0 gx)
+        (field-put! C8cW8LaunchHdr gy out 0 gy)
+        (field-put! C8cW8LaunchHdr bx out 0 bx)
+        (cond
+          ((= op 1)
+           (let ((i i64 0)) (while (< i 4) (set! k (call-leaf c8c_w8_p out k 0 i)) (set! i (+ i 1))))
+           (set! k (call-leaf c8c_w8_p out k 1 u0))
+           (set! k (call-leaf c8c_w8_p out k 1 u1))
+           (set! k (call-leaf c8c_w8_p out k 1 a0)))
+          ((= op 2)
+           (set! k (call-leaf c8c_w8_p out k 0 0))
+           (set! k (call-leaf c8c_w8_p out k 0 1))
+           (set! k (call-leaf c8c_w8_p out k 1 u0))
+           (set! k (call-leaf c8c_w8_p out k 1 u1)))
+          ((= op 3)
+           (let ((i i64 0)) (while (< i 6) (set! k (call-leaf c8c_w8_p out k 0 i)) (set! i (+ i 1))))
+           (set! k (call-leaf c8c_w8_p out k 1 u0))
+           (set! k (call-leaf c8c_w8_p out k 1 u1))
+           (set! k (call-leaf c8c_w8_p out k 2 fb))
+           (set! k (call-leaf c8c_w8_p out k 1 a0))
+           (set! k (call-leaf c8c_w8_p out k 1 a1)))
+          ((= op 4)
+           (let ((i i64 0)) (while (< i 6) (set! k (call-leaf c8c_w8_p out k 0 i)) (set! i (+ i 1))))
+           (set! k (call-leaf c8c_w8_p out k 1 u0))
+           (set! k (call-leaf c8c_w8_p out k 1 u1))
+           (set! k (call-leaf c8c_w8_p out k 2 fb))
+           (set! k (call-leaf c8c_w8_p out k 1 a0)))
+          ((or (= op 5) (= op 6))
+           (let ((i i64 0)) (while (< i 4) (set! k (call-leaf c8c_w8_p out k 0 i)) (set! i (+ i 1))))
+           (set! k (call-leaf c8c_w8_p out k 1 u0))
+           (set! k (call-leaf c8c_w8_p out k 1 u1)))
+          ((= op 7)
+           (if (= path 2) (return 0))
+           (let ((i i64 0)) (while (< i 6) (set! k (call-leaf c8c_w8_p out k 0 i)) (set! i (+ i 1))))
+           (if (= path 1)
+             (progn
+               (if (> gy 1)
+                 (progn
+                   (field-put! C8cW8LaunchHdr need_ws out 0 1)
+                   (field-put! C8cW8LaunchHdr need_memset out 0 1)))
+               (set! k (call-leaf c8c_w8_p out k 3 0))
+               (set! k (call-leaf c8c_w8_p out k 4 0))
+               (set! k (call-leaf c8c_w8_p out k 1 u0))
+               (set! k (call-leaf c8c_w8_p out k 1 u1))
+               (set! k (call-leaf c8c_w8_p out k 1 u2))
+               (set! k (call-leaf c8c_w8_p out k 1 a0))
+               (set! k (call-leaf c8c_w8_p out k 1 gy)))
+             (progn
+               (if (!= fn_id 6) (set! k (call-leaf c8c_w8_p out k 1 u0)))
+               (set! k (call-leaf c8c_w8_p out k 1 u1))
+               (set! k (call-leaf c8c_w8_p out k 1 u2))
+               (set! k (call-leaf c8c_w8_p out k 1 a0)))))
+          (else (return -1)))
+        (field-put! C8cW8LaunchHdr np out 0 k)
+        (return 0)))))
+
+;; Quant Suite verb classification, float validation, scratch/Cholesky/H_inv/GPTQ tile math, and multi-stage launch packing.
+(def xa-c8c-qs-src ()
+  '(
+    ;; Populates C8cQsVerbSpec and validates nargs; returns 1 ok, -1 bad nargs.
+    (def- c8c_qs_set_spec ((out (slice u8 mut)) (nargs i64) (op i64) (want i64)
+                           (nsl i64) (opt i64) (ni i64) (fp i64) (fk i64) (nip i64)) -> i64
+      (field-put! C8cQsVerbSpec op out 0 op)
+      (field-put! C8cQsVerbSpec nargs out 0 want)
+      (field-put! C8cQsVerbSpec nsl out 0 nsl)
+      (field-put! C8cQsVerbSpec opt_mask out 0 opt)
+      (field-put! C8cQsVerbSpec ni out 0 ni)
+      (field-put! C8cQsVerbSpec f_pos out 0 fp)
+      (field-put! C8cQsVerbSpec f_kind out 0 fk)
+      (field-put! C8cQsVerbSpec ni_post out 0 nip)
+      (return (if (= nargs want) 1 -1)))
+
+    ;; Classifies all 17 QS_* verbs and validates nargs (ntoks - 3).
+    ;; Returns: 0=not QS_, -2=unknown QS_, -1=bad nargs, 1=valid.
+    (def c8c_qs_classify_verb ((verb (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -2))
+      (let ((n i64 (len verb)))
+        (if (or (< n 3) (!= (at verb 0) 81) (!= (at verb 1) 83) (!= (at verb 2) 95)) (return 0))
+        (if (= (call-leaf c8c2_eq_str verb 10 0x41504552505f5351 0x4552 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 0 0 0 0 0 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x4d554343415f5351 0x51535f324c5f 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 1 4 2 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 11 0x535f4c4f435f5351 0x545251 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 2 4 2 0 1 3 1 0)))
+        (if (= (call-leaf c8c2_eq_str verb 26 0x41444e41575f5351 0x4e5552505f34325f 0x4552504d4f435f45 0x5353) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 3 6 4 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 18 0x5f343250535f5351 0x4f4c5f594c505041 0x4152 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 4 9 5 0 3 8 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 17 0x5f343250535f5351 0x4152475f4b53414d 0x44 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 5 4 2 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 16 0x49535345485f5351 0x4d554343415f4e41 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 6 4 2 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 23 0x49535345485f5351 0x454c4f48435f4e41 0x564e495f594b53 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 7 4 2 0 1 3 2 0)))
+        (if (= (call-leaf c8c2_eq_str verb 18 0x5f515450475f5351 0x414450555f4c4f43 0x4554 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 8 9 5 0 4 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 16 0x5f515450475f5351 0x34575f544e415551 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 9 8 4 2 4 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 19 0x535f5157415f5351 0x4945575f454c4143 0x544847 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 10 7 4 0 2 6 3 0)))
+        (if (= (call-leaf c8c2_eq_str verb 16 0x465f5157415f5351 0x4d524f4e5f444c4f 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 11 4 3 0 1 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x544e4155515f5351 0x345046584d5f 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 12 5 3 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x544e4155515f5351 0x345046564e5f 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 13 6 4 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 18 0x345046584d5f5351 0x46425f564d45475f 0x3631 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 14 8 5 8 3 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x5f4c4156455f5351 0x535449474f4c 0 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 15 6 4 0 2 -1 0 0)))
+        (if (= (call-leaf c8c2_eq_str verb 17 0x49445f4c4b5f5351 0x57425f4c4c495453 0x44 0) 1)
+          (return (call-leaf c8c_qs_set_spec out nargs 16 9 5 0 2 7 4 1)))
+        (return -2)))
+
+    ;; Validates Quant Suite float arg (finite f64 -> finite f32 + range per f_kind: 0=any, 1=>=0, 2=[0,10], 3=[0,2], 4=[0,1]).
+    ;; Writes f32 bits to out[0..4); returns 1 ok, 0 invalid.
+    (def c8c_qs_check_farg ((f64_bits i64) (f_kind i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 4) (return 0))
+      (if (= (call-leaf c8c2_f64_fin f64_bits) 0) (return 0))
+      (let* ((fv f32 (f64->f32 (bits->f64 f64_bits)))
+             (fb i64 (bit-and (f32->bits fv) 0xffffffff)))
+        (if (= (call-leaf c8c2_f32_fin fb) 0) (return 0))
+        (if (and (>= f_kind 1) (= (f32-ge fv (bits->f32 0)) 0)) (return 0))
+        (if (and (= f_kind 2) (= (f32-le fv (bits->f32 0x41200000)) 0)) (return 0))
+        (if (and (= f_kind 3) (= (f32-le fv (bits->f32 0x40000000)) 0)) (return 0))
+        (if (and (= f_kind 4) (= (f32-le fv (bits->f32 0x3f800000)) 0)) (return 0))
+        (put-u32! out 0 fb)
+        (return 1)))
+
+    ;; Checks scratch reallocation need: returns -1 on capture error, else bit0=grow_a | bit1=grow_b.
+    (def c8c_qs_scratch_plan ((cur_a i64) (cur_b i64) (need_a i64) (need_b i64) (is_cap i64)) -> i64
+      (if (or (< cur_a 0) (< cur_b 0) (< need_a 0) (< need_b 0) (u> is_cap 1)) (return -1))
+      (let ((ga i64 (if (u> need_a cur_a) 1 0))
+            (gb i64 (if (u> need_b cur_b) 2 0)))
+        (if (and (!= (bit-or ga gb) 0) (!= is_cap 0)) (return -1))
+        (return (bit-or ga gb))))
+
+    ;; Computes initial damping (damp > 0 ? damp : 1e-4f) and multiplies by 4^attempt for attempt 0..5.
+    (def c8c_qs_damp_for_attempt ((damp_f32_bits i64) (attempt i64)) -> i64
+      (let* ((d0 f32 (bits->f32 (bit-and damp_f32_bits 0xffffffff)))
+             (cur f32 (if (= (f32-gt d0 (bits->f32 0)) 1) d0 (bits->f32 0x38d1b717)))
+             (four f32 (bits->f32 0x40800000))
+             (i i64 0))
+        ;; Even the smallest positive subnormal reaches infinity within 140 steps.
+        (while (and (< i attempt) (< i 140))
+          (set! cur (f32* cur four))
+          (set! i (+ i 1)))
+        (return (bit-and (f32->bits cur) 0xffffffff))))
+
+    ;; Computes blocked Cholesky panel step metadata for K at offset k0 into out[0..48):
+    ;; [0]nb [8]has_trail [16]rem [24]trsm_gx [32]off_l21 [40]off_a22.
+    (def c8c_qs_chol_panel_plan ((K i64) (k0 i64) (out (slice u8 mut))) -> i64
+      ;; Bound all panel/strip byte offsets, including the final 128-column lookahead.
+      (if (or (slice-null? out) (< (len out) 48) (<= K 0) (> K 1518500249) (< k0 0) (>= k0 K)) (return -1))
+      (let* ((nb i64 (if (< (- K k0) 64) (- K k0) 64))
+             (nxt i64 (+ k0 nb))
+             (has_tr i64 (if (< nxt K) 1 0))
+             (rem i64 (if (= has_tr 1) (- K nxt) 0))
+             (tgx i64 (shr (+ rem 63) 6))
+             (ol21 i64 (shl (+ (* nxt K) k0) 2))
+             (oa22 i64 (shl (+ (* nxt K) nxt) 2)))
+        (put-u64! out 0 nb)
+        (put-u64! out 8 has_tr)
+        (put-u64! out 16 rem)
+        (put-u64! out 24 tgx)
+        (put-u64! out 32 ol21)
+        (put-u64! out 40 oa22)
+        (return 0)))
+
+    ;; Computes blocked Cholesky trailing strip step into out[0..32): [0]nr [8]nc [16]off_row_bytes [24]0.
+    (def c8c_qs_chol_strip_plan ((K i64) (rem i64) (stp i64) (s0 i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 32) (<= K 0) (> K 1518500249) (> rem K)
+              (<= stp 0) (> stp 2147483647) (< s0 0) (>= s0 rem)) (return -1))
+      (let* ((nr i64 (if (< (- rem s0) stp) (- rem s0) stp))
+             (nc i64 (+ s0 nr))
+             (ro i64 (shl (* s0 K) 2)))
+        (put-u64! out 0 nr)
+        (put-u64! out 8 nc)
+        (put-u64! out 16 ro)
+        (put-u64! out 24 0)
+        (return 0)))
+
+    ;; Computes L_inv / H_inv step metadata for K at k0 into out[0..56):
+    ;; mode=0 (L_inv): [0]nb [8]ncols [16]trsm_gx [24]rem [32]off_x1 [40]off_l21 [48]off_x2.
+    ;; mode=1 (H_inv strip with strip in aux): [0]nr [8]ncols [16]klen [24]off_a [32]off_b [40]off_c [48]0.
+    (def c8c_qs_hinv_step_plan ((mode i64) (K i64) (pos i64) (aux i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 56) (u> mode 1) (<= K 0) (> K 1518500249)
+              (< pos 0) (>= pos K) (u> aux 2147483647)) (return -1))
+      (if (= mode 0)
+        (let* ((nb i64 (if (< (- K pos) 64) (- K pos) 64))
+               (ncols i64 (+ pos nb))
+               (tgx i64 (shr (+ ncols 63) 6))
+               (rem i64 (if (< ncols K) (- K ncols) 0))
+               (ox1 i64 (shl (* pos K) 2))
+               (ol21 i64 (shl (+ (* ncols K) pos) 2))
+               (ox2 i64 (shl (* ncols K) 2)))
+          (put-u64! out 0 nb)
+          (put-u64! out 8 ncols)
+          (put-u64! out 16 tgx)
+          (put-u64! out 24 rem)
+          (put-u64! out 32 ox1)
+          (put-u64! out 40 ol21)
+          (put-u64! out 48 ox2)
+          (return 0)))
+      (if (<= aux 0) (return -1))
+      (let* ((nr i64 (if (< (- K pos) aux) (- K pos) aux))
+             (ncols i64 (+ pos nr))
+             (klen i64 (- K pos))
+             (oa i64 (shl (* pos K) 2))
+             (ob i64 (shl (+ (* pos K) pos) 2)))
+        (put-u64! out 0 nr)
+        (put-u64! out 8 ncols)
+        (put-u64! out 16 klen)
+        (put-u64! out 24 oa)
+        (put-u64! out 32 ob)
+        (put-u64! out 40 oa)
+        (put-u64! out 48 0)
+        (return 0)))
+
+    ;; Computes GPTQ block-128 trailing SGEMM offsets into out[0..32): [0]has_trail [8]rem [16]off_u12 [24]off_w2.
+    (def c8c_qs_gptq_step_plan ((K i64) (col_off i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 32) (<= K 0) (> K 1518500249) (< col_off 0) (>= col_off K)) (return -1))
+      (let* ((nxt i64 (+ col_off 128))
+             (ht i64 (if (< nxt K) 1 0))
+             (rem i64 (if (= ht 1) (- K nxt) 0))
+             (ou12 i64 (shl (+ (* col_off K) nxt) 2))
+             (ow2 i64 (shl nxt 2)))
+        (put-u64! out 0 ht)
+        (put-u64! out 8 rem)
+        (put-u64! out 16 ou12)
+        (put-u64! out 24 ow2)
+        (return 0)))
+
+    ;; Writes header for stage s (0..2) in C8cQsLaunch.
+    (def- c8c_qs_st_hdr ((out (slice u8 mut)) (s i64) (fn i64) (gx i64) (gy i64) (bx i64) (np i64)) -> i64
+      (let ((base i64 (+ 32 (* s 136))))
+        (put-u32! out base fn)
+        (put-u32! out (+ base 4) gx)
+        (put-u32! out (+ base 8) gy)
+        (put-u32! out (+ base 12) bx)
+        (put-u32! out (+ base 16) np)
+        (return 0)))
+
+    ;; Appends one parameter (kind, val) into stage s of C8cQsLaunch at idx and returns idx+1.
+    (def- c8c_qs_p ((out (slice u8 mut)) (s i64) (idx i64) (kind i64) (val i64)) -> i64
+      (let ((base i64 (+ 32 (* s 136))))
+        (put! out (+ (+ base 24) idx) kind)
+        (put-u64! out (+ (+ base 40) (shl idx 3)) val)
+        (return (+ idx 1))))
+
+    ;; Appends slot pointers 0..ns-1 into stage s of C8cQsLaunch and returns ns.
+    (def- c8c_qs_p_slots ((out (slice u8 mut)) (s i64) (ns i64)) -> i64
+      (let ((i i64 0))
+        (while (< i ns) (call-leaf c8c_qs_p out s i 0 i) (set! i (+ i 1)))
+        (return ns)))
+
+    ;; Builds C8cQsLaunch (448 bytes) for all 13 non-Cholesky/GPTQ/Hessian-Accum QS GPU ops (1..5, 8, 10..16).
+    (def c8c_qs_build_launch ((op i64) (ar (slice u8)) (pl (slice u8)) (f32_bits i64)
+                              (scratch_a i64) (small_dev i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len ar) 96) (< (len pl) 96) (< (len out) 448)) (return -1))
+      (let ((z i64 0)) (while (< z 448) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((d0 i64 (bit-and (field-get C8cQsArgs d0 ar 0) 0xffffffff))
+             (d1 i64 (bit-and (field-get C8cQsArgs d1 ar 0) 0xffffffff))
+             (d2 i64 (bit-and (field-get C8cQsArgs d2 ar 0) 0xffffffff))
+             (d3 i64 (bit-and (field-get C8cQsArgs d3 ar 0) 0xffffffff))
+             (fn i64 (field-get C8cQsPlan fn_idx pl 0))
+             (gx i64 (field-get C8cQsPlan gx pl 0))
+             (gy i64 (field-get C8cQsPlan gy pl 0))
+             (a0 i64 (field-get C8cQsPlan aux0 pl 0))
+             (a1 i64 (field-get C8cQsPlan aux1 pl 0))
+             (a2 i64 (field-get C8cQsPlan aux2 pl 0))
+             (fb i64 (bit-and f32_bits 0xffffffff))
+             (k i64 0))
+        (field-put! C8cQsLaunchHdr nstage out 0 1)
+        (cond
+          ((or (= op 1) (= op 5))
+           (set! k (call-leaf c8c_qs_p_slots out 0 2))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 2)
+           (set! k (call-leaf c8c_qs_p_slots out 0 2))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 3 fb))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 3)
+           (set! k (call-leaf c8c_qs_p_slots out 0 4))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 4)
+           (set! k (call-leaf c8c_qs_p_slots out 0 5))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d2))
+           (set! k (call-leaf c8c_qs_p out 0 k 3 fb))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 8)
+           (set! k (call-leaf c8c_qs_p_slots out 0 5))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d2))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d3))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 128 k))
+          ((= op 10)
+           (field-put! C8cQsLaunchHdr nstage out 0 2)
+           (field-put! C8cQsLaunchHdr need_scratch out 0 1)
+           (set! k (call-leaf c8c_qs_p out 0 0 0 1))
+           (set! k (call-leaf c8c_qs_p out 0 k 4 scratch_a))
+           (set! k (call-leaf c8c_qs_p out 0 k 0 3))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (set! k (call-leaf c8c_qs_p out 0 k 3 fb))
+           (call-leaf c8c_qs_st_hdr out 0 17 1 1 256 k)
+           (set! k (call-leaf c8c_qs_p out 1 0 0 0))
+           (set! k (call-leaf c8c_qs_p out 1 k 4 scratch_a))
+           (set! k (call-leaf c8c_qs_p out 1 k 0 2))
+           (set! k (call-leaf c8c_qs_p out 1 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 1 k 1 d1))
+           (call-leaf c8c_qs_st_hdr out 1 fn gx 1 256 k))
+          ((= op 11)
+           (set! k (call-leaf c8c_qs_p_slots out 0 3))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 12)
+           (set! k (call-leaf c8c_qs_p_slots out 0 3))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 13)
+           (let ((pa i64 (+ small_dev 16)))
+             (field-put! C8cQsLaunchHdr nstage out 0 3)
+             (field-put! C8cQsLaunchHdr need_memset_off out 0 16)
+             (set! k (call-leaf c8c_qs_p out 0 0 0 0))
+             (set! k (call-leaf c8c_qs_p out 0 k 4 pa))
+             (set! k (call-leaf c8c_qs_p out 0 k 2 a0))
+             (call-leaf c8c_qs_st_hdr out 0 21 256 1 256 k)
+             (set! k (call-leaf c8c_qs_p out 1 0 4 pa))
+             (set! k (call-leaf c8c_qs_p out 1 k 0 3))
+             (call-leaf c8c_qs_st_hdr out 1 22 1 1 1 k)
+             (set! k (call-leaf c8c_qs_p_slots out 2 4))
+             (set! k (call-leaf c8c_qs_p out 2 k 1 d0))
+             (set! k (call-leaf c8c_qs_p out 2 k 1 d1))
+             (call-leaf c8c_qs_st_hdr out 2 fn gx 1 256 k)))
+          ((= op 14)
+           (field-put! C8cQsLaunchHdr need_capture out 0 1)
+           (set! k (call-leaf c8c_qs_p_slots out 0 5))
+           (if (!= d0 1) (set! k (call-leaf c8c_qs_p out 0 k 1 d0)))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d2))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx gy 128 k))
+          ((= op 15)
+           (set! k (call-leaf c8c_qs_p_slots out 0 4))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 (bit-and a0 0xffffffff)))
+           (set! k (call-leaf c8c_qs_p out 0 k 1 (bit-and a1 0xffffffff)))
+           (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k))
+          ((= op 16)
+           (let* ((d2_s i64 (field-get C8cQsArgs d2 ar 0))
+                  (inv_tv i64 (bit-and (f32->bits (f32/ (bits->f32 0x3f800000) (i64->f32 d2_s))) 0xffffffff)))
+             (set! k (call-leaf c8c_qs_p_slots out 0 5))
+             (set! k (call-leaf c8c_qs_p out 0 k 1 d0))
+             (set! k (call-leaf c8c_qs_p out 0 k 1 d1))
+             (set! k (call-leaf c8c_qs_p out 0 k 1 (bit-and a0 0xffffffff)))
+             (set! k (call-leaf c8c_qs_p out 0 k 1 (bit-and a1 0xffffffff)))
+             (set! k (call-leaf c8c_qs_p out 0 k 1 (bit-and a2 0xffffffff)))
+             (set! k (call-leaf c8c_qs_p out 0 k 3 fb))
+             (set! k (call-leaf c8c_qs_p out 0 k 3 inv_tv))
+             (call-leaf c8c_qs_st_hdr out 0 fn gx 1 256 k)))
+          (else (return -1)))
+        (return 0)))))
+
+;; Sparse 2:4 verb classification, device capability clamping, launch planning, and error formatting.
+(def xa-c8c-sp24-src ()
+  '(
+    ;; Classifies all 4 SP24_* verbs and validates exact ntoks.
+    ;; Returns: 0=not SP24_ or unknown SP24_ verb (matching base C), -1=bad ntoks, 1=valid.
+    (def c8c_sp24_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 40) (return 0))
+      (let ((n i64 (len verb)))
+        (if (or (< n 5) (!= (at verb 0) 83) (!= (at verb 1) 80) (!= (at verb 2) 50)
+                (!= (at verb 3) 52) (!= (at verb 4) 95))
+          (return 0))
+        (if (= (call-leaf c8c2_eq_str verb 19 0x5552505f34325053 0x52504d4f435f454e 0x535345 0) 1)
+          (progn
+            (field-put! C8cSp24VerbSpec op out 0 0)
+            (field-put! C8cSp24VerbSpec expected_dt out 0 8)
+            (field-put! C8cSp24VerbSpec nsl out 0 3)
+            (field-put! C8cSp24VerbSpec ni out 0 2)
+            (field-put! C8cSp24VerbSpec needs_cap out 0 0)
+            (return (if (= ntoks 8) 1 -1))))
+        (if (= (call-leaf c8c2_eq_str verb 15 0x4345445f34325053 0x53534552504d4f 0 0) 1)
+          (progn
+            (field-put! C8cSp24VerbSpec op out 0 1)
+            (field-put! C8cSp24VerbSpec expected_dt out 0 8)
+            (field-put! C8cSp24VerbSpec nsl out 0 3)
+            (field-put! C8cSp24VerbSpec ni out 0 2)
+            (field-put! C8cSp24VerbSpec needs_cap out 0 0)
+            (return (if (= ntoks 8) 1 -1))))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x4d45475f34325053 0x363146425f4d 0 0) 1)
+          (progn
+            (field-put! C8cSp24VerbSpec op out 0 2)
+            (field-put! C8cSp24VerbSpec expected_dt out 0 8)
+            (field-put! C8cSp24VerbSpec nsl out 0 4)
+            (field-put! C8cSp24VerbSpec ni out 0 3)
+            (field-put! C8cSp24VerbSpec needs_cap out 0 1)
+            (return (if (= ntoks 10) 1 -1))))
+        (if (= (call-leaf c8c2_eq_str verb 14 0x4d45475f34325053 0x363150465f4d 0 0) 1)
+          (progn
+            (field-put! C8cSp24VerbSpec op out 0 2)
+            (field-put! C8cSp24VerbSpec expected_dt out 0 7)
+            (field-put! C8cSp24VerbSpec nsl out 0 4)
+            (field-put! C8cSp24VerbSpec ni out 0 3)
+            (field-put! C8cSp24VerbSpec needs_cap out 0 1)
+            (return (if (= ntoks 10) 1 -1))))
+        (return 0)))
+
+    ;; Validates SP24 compute capability and clamps sm_count/max_optin_smem + set_attr bitmask.
+    ;; Returns 1 ok, 0 unsupported (cc_checked != 0 && cc_major < 8).
+    (def c8c_sp24_ctx_caps ((cc_checked i64) (cc_major i64) (has_optin i64) (raw_optin i64)
+                            (has_sms i64) (raw_sms i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 32) (return 0))
+      (if (and (!= cc_checked 0) (< cc_major 8))
+        (progn (field-put! C8cSp24Caps ok out 0 0) (return 0)))
+      (let* ((sms i64 (if (and (!= has_sms 0) (> raw_sms 0)) raw_sms 108))
+             (optin i64 (if (and (!= has_optin 0) (> raw_optin 0)) raw_optin 49152))
+             (am i64 (bit-or (if (>= optin 76800) 1 0) (if (>= optin 52224) 2 0))))
+        (field-put! C8cSp24Caps ok out 0 1)
+        (field-put! C8cSp24Caps sm_count out 0 sms)
+        (field-put! C8cSp24Caps max_optin_smem out 0 optin)
+        (field-put! C8cSp24Caps attr_mask out 0 am)
+        (return 1)))
+
+    ;; Maps (op, RtSp24W4ePlan v[8]) into unified C8cSp24Launch (96 bytes) indexing cx->fn[0..13].
+    (def c8c_sp24_build_launch ((op i64) (po (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? po) (slice-null? out) (< (len po) 64) (< (len out) 96) (u> op 2)) (return -1))
+      (let ((z i64 0)) (while (< z 96) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((dt i64 (load-u64 po 0))
+             (mode i64 (load-u64 po 8))
+             (v2 i64 (load-u64 po 16))
+             (v3 i64 (load-u64 po 24))
+             (v4 i64 (load-u64 po 32))
+             (v5 i64 (load-u64 po 40))
+             (v6 i64 (load-u64 po 48))
+             (v7 i64 (load-u64 po 56)))
+        (if (or (u> dt 1) (u> mode 3) (< v2 1) (> v2 2147483647)
+                (u> v3 65535) (u> v4 16) (u> v5 76800) (u> v6 2147483647) (u> v7 281474976710656)) (return -1))
+        (if (or (= op 0) (= op 1))
+          (progn
+            (field-put! C8cSp24Launch fn1 out 0 (+ (if (= op 0) 0 2) dt))
+            (field-put! C8cSp24Launch gx1 out 0 v2)
+            (field-put! C8cSp24Launch gy1 out 0 1)
+            (field-put! C8cSp24Launch gz1 out 0 1)
+            (field-put! C8cSp24Launch bx1 out 0 256)
+            (return 0)))
+        (if (or (< v3 1) (!= v5 (if (= mode 2) 76800 (if (= mode 0) 38400 52224)))) (return -1))
+        (if (= mode 3)
+          (progn
+            (if (or (< v4 2) (< v6 1) (< v7 1) (> v7 2147483647)) (return -1))
+            (field-put! C8cSp24Launch fn1 out 0 (+ 10 dt))
+            (field-put! C8cSp24Launch gx1 out 0 v2)
+            (field-put! C8cSp24Launch gy1 out 0 v3)
+            (field-put! C8cSp24Launch gz1 out 0 v4)
+            (field-put! C8cSp24Launch bx1 out 0 128)
+            (field-put! C8cSp24Launch smem1 out 0 v5)
+            (field-put! C8cSp24Launch has_st2 out 0 1)
+            (field-put! C8cSp24Launch fn2 out 0 (+ 12 dt))
+            (field-put! C8cSp24Launch gx2 out 0 v6)
+            (field-put! C8cSp24Launch bx2 out 0 256)
+            (field-put! C8cSp24Launch numel_i32 out 0 (bit-and v7 0xffffffff))
+            (field-put! C8cSp24Launch sk_i32 out 0 (bit-and v4 0xffffffff))
+            (return 0)))
+        (let ((base i64 (if (= mode 2) 4 (if (= mode 1) 6 8))))
+          (field-put! C8cSp24Launch fn1 out 0 (+ base dt))
+          (field-put! C8cSp24Launch gx1 out 0 v2)
+          (field-put! C8cSp24Launch gy1 out 0 v3)
+          (field-put! C8cSp24Launch gz1 out 0 1)
+          (field-put! C8cSp24Launch bx1 out 0 128)
+          (field-put! C8cSp24Launch smem1 out 0 v5)
+          (return 0))))
+
+    ;; Formats exact SP24 error message for rc (-1..-6, else -2) into errbuf (NUL-terminated).
+    (def c8c_sp24_format_err ((rc i64) (errbuf (slice u8 mut))) -> i64
+      (let ((ei i64 (if (and (<= rc -1) (>= rc -6)) (- (neg rc) 1) 1)) (p i64 0))
+        (cond
+          ((= ei 0)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7974642034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x616d73696d206570))
+           (set! p (call-leaf c8c2_put_w errbuf p 3 0x686374)))
+          ((= ei 2)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6f6c732034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6d73206f6f742074))
+           (set! p (call-leaf c8c2_put_w errbuf p 3 0x6c6c61)))
+          ((= ei 3)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7165722034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x3631207365726975))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6d6e67696c612042))
+           (set! p (call-leaf c8c2_put_w errbuf p 3 0x746e65)))
+          ((= ei 4)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x74756f2034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7473756d20747570))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x696c6120746f6e20))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7475706e69207361))
+           (set! p (call-leaf c8c2_put_w errbuf p 1 0x73)))
+          ((= ei 5)
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6972672034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6c667265766f2064))
+           (set! p (call-leaf c8c2_put_w errbuf p 2 0x776f)))
+          (else
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x766e692034325053))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6d69642064696c61))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x7a697320726f2073))
+           (set! p (call-leaf c8c2_put_w errbuf p 8 0x6c667265766f2065))
+           (set! p (call-leaf c8c2_put_w errbuf p 2 0x776f))))
+        (return (call-leaf c8c2_term errbuf p))))))

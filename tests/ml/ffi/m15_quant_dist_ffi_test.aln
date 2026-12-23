@@ -337,7 +337,7 @@
     ok2))
 
 ;; Compiles and executes the standalone C11 host-guard probe for rt_cuda_nvfp4.h & rt_cuda_mxfp4.h.
-(def- run-nvfp4-mxfp4-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+(def- run-nvfp4-mxfp4-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "nvfp4_mxfp4_guards.c"))
          (bpath (sh/path-join tmp "nvfp4_mxfp4_guards"))
          (src (cat "#define _GNU_SOURCE\n#include \"ext/ml/rt_common.h\"\n"
@@ -393,12 +393,13 @@
                    "  free(st); return 0;\n}\n"))
          (_w (write-file cpath src))
          (pdir (sh/realpath tmp))
+         ;; The shared NVFP4 executor now reaches the real cuBLASLt M1 and graph helpers.
+         (ov (rtbuild/emit-ptx-overlays-into "." pdir "w2+w4"))
+         (flags (if (eq (car ov) 'ok) (cdr ov) (error (cat "W2+W4 leaf build failed: " (str (cdr ov))))))
          (ok1 (run-step! "compile NVFP4/MXFP4 C11 host-guard probe"
-                         (list cc "-std=c11" "-O1" "-I." "-DALIEN_ML_HAVE_W2H_LEAVES"
-                               "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
-                               cpath (sh/path-join pdir "rt_common_leaves.o")
-                               (sh/path-join pdir "rt_nvfp4_leaves.o")
-                               (sh/path-join pdir "rt_cuda_mxfp4_leaves.o") "-o" bpath "-lm")
+                         (append (list cc "-std=c11" "-O1" "-I." "-Iext/ml" "-DALIEN_ML_RT_LIBRARY=1"
+                                       "-include" "ext/ml/alien_ml_rt.c" cpath)
+                                 (append flags (list "-o" bpath "-lpthread" "-ldl" "-lm")))
                          nil nil)))
     (and ok1 (run-step! "run NVFP4/MXFP4 C11 host-guard probe" (list bpath) nil nil))))
 

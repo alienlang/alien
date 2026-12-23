@@ -1,0 +1,464 @@
+;;; ext/ml/kernels/rt_c8c_sampling_leaves.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_sampling.h (Wave C8C Module 3, 11 hidden c8c_smp_* exports).
+;;;
+;;; Implements O(1) SAMPLE_* and SWIGLU_SPLIT_* and CGRAPH_RUN/STREAM_FREE verb classification,
+;;; strict signed/unsigned 64-bit seed parsing, IEEE-754 temperature/greedy/cexp classification,
+;;; derived device-pointer computation for top-k/top-p/tp1-4/general launches, SwiGLU kernel
+;;; index selection, stream/graph-use/workspace liveness scans, and exact 20-entry snprintf-parity
+;;; error message formatting.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --allow-fp-simd).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_sampling.h).
+(def xa-c8c-smp-layout-src ()
+  '(
+    ;; Sampling verb classification output (48 bytes, 6 x i64).
+    (struct-layout C8cSmpVerbSpec
+      (vid i64) (nsl i64) (ni i64) (nf i64) (has_seed i64) (has_opt i64))
+
+    ;; Temperature classification output (48 bytes, 6 x i64).
+    (struct-layout C8cSmpTempOut
+      (nonfin i64) (greedy i64) (early_err i64)
+      (req_flags i64) (cexp_bits i64) (pad i64))
+
+    ;; Mirror of W4bSmpPlan (128 bytes).
+    (struct-layout C8cSmpPlan
+      (dti u32) (mode u32) (subflags u32) (k u32)
+      (c u32) (l u32) (c2 u32) (l2 u32)
+      (keff u32) (segsh u32) (gx u32) (gy u32)
+      (dyn u64) (nk u64) (nms u64)
+      (toff0 u64) (toff1 u64) (toff2 u64)
+      (toff3 u64) (toff4 u64) (toff5 u64) (pad u64))
+
+    ;; Derived top-k/top-p device pointers & dispatch metadata (160 bytes, 20 x i64).
+    (struct-layout C8cSmpTopkPtrs
+      (pwk u64) (pwi u64) (pwm u64) (pcnt u64)
+      (pdone_fast u64) (pdone_gen u64) (pflag u64) (pfl u64)
+      (pwms u64) (pwkf u64) (pcum u64) (pcc u64)
+      (ppl u64) (psrt u64) (phm u64) (fadv i64)
+      (fn_fast i64) (fn_gen i64) (is_tp i64) (pad i64))))
+
+;; Shared byte-matching and snprintf-safe string writing helpers.
+(def xa-c8c-smp-util-src ()
+  '(
+    ;; Reads 0..8 little-endian ASCII bytes from s[off..off+cnt).
+    (def- c8c3_rd_w ((s (slice u8)) (off i64) (cnt i64)) -> i64
+      (let ((w i64 0) (k i64 0))
+        (while (< k cnt)
+          (set! w (bit-or w (shl (at s (+ off k)) (shl k 3))))
+          (set! k (+ k 1)))
+        (return w)))
+
+    ;; Exact O(1) ASCII match against up to 24 bytes packed in 3 little-endian u64 words.
+    (def- c8c3_eq_str ((s (slice u8)) (wl i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) wl) (return 0))
+      (let ((c0 i64 (if (< wl 8) wl 8)))
+        (if (!= (call-leaf c8c3_rd_w s 0 c0) w0) (return 0)))
+      (if (> wl 8)
+        (let ((c1 i64 (if (< (- wl 8) 8) (- wl 8) 8)))
+          (if (!= (call-leaf c8c3_rd_w s 8 c1) w1) (return 0))))
+      (if (> wl 16)
+        (if (!= (call-leaf c8c3_rd_w s 16 (- wl 16)) w2) (return 0)))
+      (return 1))
+
+    ;; Appends cnt (1..8) little-endian ASCII bytes from w into dst at pos, clamped to len(dst)-1.
+    (def- c8c3_put_w ((dst (slice u8 mut)) (pos i64) (cnt i64) (w i64)) -> i64
+      (let ((lim i64 (if (or (slice-null? dst) (<= (len dst) 0)) 0 (- (len dst) 1))) (k i64 0) (p i64 pos))
+        (while (< k cnt)
+          (if (< p lim) (put! dst p (bit-and (shr w (shl k 3)) 255)))
+          (set! p (+ p 1))
+          (set! k (+ k 1)))
+        (return p)))
+
+    ;; Writes NUL terminator into dst at min(pos, len(dst)-1) when len(dst) > 0.
+    (def- c8c3_term ((dst (slice u8 mut)) (pos i64)) -> i64
+      (let ((n i64 (if (slice-null? dst) 0 (len dst))))
+        (if (<= n 0) (return 0))
+        (let ((e i64 (if (< pos (- n 1)) pos (- n 1))))
+          (put! dst e 0)
+          (return e))))))
+
+;; Verb classification, seed parsing, temperature classification, pointer/fn planning, and liveness scans.
+(def xa-c8c-smp-core-src ()
+  '(
+    ;; Populates C8cSmpVerbSpec (48 bytes).
+    (def- c8c_smp_set_spec ((out (slice u8 mut)) (vid i64) (nsl i64) (ni i64) (nf i64)
+                            (hseed i64) (hopt i64)) -> i64
+      (field-put! C8cSmpVerbSpec vid out 0 vid)
+      (field-put! C8cSmpVerbSpec nsl out 0 nsl)
+      (field-put! C8cSmpVerbSpec ni out 0 ni)
+      (field-put! C8cSmpVerbSpec nf out 0 nf)
+      (field-put! C8cSmpVerbSpec has_seed out 0 hseed)
+      (field-put! C8cSmpVerbSpec has_opt out 0 hopt)
+      (return 0))
+
+    ;; Classifies all 5 SAMPLE_* and SWIGLU_SPLIT_* verbs and validates ntoks.
+    ;; Returns: 0=not a sampling/swiglu verb, -1=bad ntoks (vid set in out), 1=valid.
+    (def c8c_smp_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 48) (return 0))
+      (call-leaf c8c_smp_set_spec out -1 0 0 0 0 0)
+      (if (= (call-leaf c8c3_eq_str verb 13 0x415f454c504d4153 0x58414d4752 0) 1)
+        (progn (call-leaf c8c_smp_set_spec out 0 2 2 0 0 0) (return (if (= ntoks 7) 1 -1))))
+      (if (= (call-leaf c8c3_eq_str verb 16 0x545f454c504d4153 0x50504f545f4b504f 0) 1)
+        (progn
+          (call-leaf c8c_smp_set_spec out 1 3 3 2 1 (if (= ntoks 15) 1 0))
+          (return (if (or (= ntoks 13) (= ntoks 15)) 1 -1))))
+      (if (= (call-leaf c8c3_eq_str verb 18 0x525f454c504d4153 0x4c414e45505f5045 0x5954) 1)
+        (progn (call-leaf c8c_smp_set_spec out 2 2 3 3 0 0) (return (if (= ntoks 11) 1 -1))))
+      (if (= (call-leaf c8c3_eq_str verb 16 0x535f554c47495753 0x4457465f54494c50 0) 1)
+        (progn (call-leaf c8c_smp_set_spec out 3 2 3 0 0 0) (return (if (= ntoks 8) 1 -1))))
+      (if (= (call-leaf c8c3_eq_str verb 16 0x535f554c47495753 0x4457425f54494c50 0) 1)
+        (progn (call-leaf c8c_smp_set_spec out 4 3 3 0 0 0) (return (if (= ntoks 9) 1 -1))))
+      (return 0))
+
+    ;; Classifies CUDA-graph / stream verbs guarded by sampling:
+    ;; 1 = CGRAPH_RUN / CGRAPH_RUN_MANY (ntoks >= 4), 2 = STREAM_FREE (ntoks == 4), else 0.
+    (def c8c_smp_check_graph_verb ((verb (slice u8)) (ntoks i64)) -> i64
+      (if (and (>= ntoks 4)
+               (or (= (call-leaf c8c3_eq_str verb 10 0x525f485041524743 0x4e55 0) 1)
+                   (= (call-leaf c8c3_eq_str verb 15 0x525f485041524743 0x594e414d5f4e55 0) 1)))
+        (return 1))
+      (if (and (= ntoks 4)
+               (= (call-leaf c8c3_eq_str verb 11 0x465f4d4145525453 0x454552 0) 1))
+        (return 2))
+      (return 0))
+
+    ;; Strict sampling seed parser: negative i64 -> two's-complement u64, else unsigned u64.
+    ;; Writes u64 to out[0..8); returns 1 ok, 0 invalid.
+    (def c8c_smp_parse_seed ((tok (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len tok)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let* ((is_neg i64 (if (= (at tok 0) 45) 1 0))
+               (i i64 is_neg)
+               (v i64 0))
+          (if (>= i n) (return 0))
+          (while (< i n)
+            (let ((d i64 (- (at tok i) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v 1844674407370955161)
+                      (and (= v 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! v (+ (* v 10) d)))
+            (set! i (+ i 1)))
+          (if (= is_neg 1)
+            (let ((lim i64 (+ 9223372036854775807 1)))
+              (if (u> v lim) (return 0))
+              (set! v (if (u> v 9223372036854775807) (shl 1 63) (- 0 v)))))
+          (put-u64! out 0 v)
+          (return 1))))
+
+    ;; Classifies temperature for SAMPLE_TOPK_TOPP: nonfin, greedy, early_err, req_flags, and cexp f32 bits.
+    (def c8c_smp_temp_classify ((temp_f32_bits i64) (has_probs i64) (has_ids i64) (advance i64)
+                                (out (slice u8 mut))) -> i64
+      (if (< (len out) 48) (return -1))
+      (let* ((tb i64 (bit-and temp_f32_bits 0xffffffff))
+             (nonfin i64 (if (= (bit-and (shr tb 23) 255) 255) 1 0))
+             (tf f32 (bits->f32 tb))
+             (greedy i64 0)
+             (cexp_b i64 0))
+        (if (= nonfin 0)
+          (if (= (f32-gt tf (bits->f32 0)) 0)
+            (set! greedy 1)
+            (let* ((td f64 (f32->f64 tf))
+                   (log2e f64 (bits->f64 0x3ff71547652b82fe))
+                   (fltmax f64 (bits->f64 0x47efffffe0000000))
+                   (ratio f64 (f64/ log2e td)))
+              (if (= (f64-lt ratio fltmax) 0)
+                (set! greedy 1)
+                (set! cexp_b (bit-and (f32->bits (f64->f32 ratio)) 0xffffffff))))))
+        (let* ((has_pi i64 (if (or (!= has_probs 0) (!= has_ids 0)) 1 0))
+               (early i64 (if (or (= nonfin 1) (and (= greedy 1) (= has_pi 1))) 1 0))
+               (fl i64 (bit-or (if (= greedy 1) 1 0)
+                         (bit-or (if (= nonfin 1) 2 0)
+                           (bit-or (if (!= advance 0) 4 0)
+                             (bit-or (if (!= has_probs 0) 8 0)
+                                     (if (!= has_ids 0) 16 0)))))))
+          (field-put! C8cSmpTempOut nonfin out 0 nonfin)
+          (field-put! C8cSmpTempOut greedy out 0 greedy)
+          (field-put! C8cSmpTempOut early_err out 0 early)
+          (field-put! C8cSmpTempOut req_flags out 0 fl)
+          (field-put! C8cSmpTempOut cexp_bits out 0 cexp_b)
+          (field-put! C8cSmpTempOut pad out 0 0)
+          (return 0))))
+
+    ;; Computes all derived device pointers and kernel fn indices for SAMPLE_TOPK_TOPP from ws/tpz/pl.
+    (def c8c_smp_topk_ptrs ((ws i64) (tpz i64) (tpz_rows i64) (advance i64) (pl (slice u8))
+                            (out (slice u8 mut))) -> i64
+      (if (or (< (len pl) 128) (< (len out) 160)) (return -1))
+      (let* ((dti i64 (sar (shl (field-get C8cSmpPlan dti pl 0) 32) 32))
+             (mode i64 (sar (shl (field-get C8cSmpPlan mode pl 0) 32) 32))
+             (sf i64 (field-get C8cSmpPlan subflags pl 0))
+             (nk i64 (field-get C8cSmpPlan nk pl 0))
+             (pw0 i64 (+ ws 1572864))
+             (pflag i64 (+ ws 1048832))
+             (adv i64 (if (!= advance 0) 1 0))
+             (t0 i64 (if (!= (bit-and sf 2) 0) 1 0))
+             (tp i64 (if (!= (bit-and sf 4) 0) 1 0)))
+        (field-put! C8cSmpTopkPtrs pwk out 0 pw0)
+        (field-put! C8cSmpTopkPtrs pwi out 0 (+ pw0 (shl nk 2)))
+        (field-put! C8cSmpTopkPtrs pwm out 0 (+ pw0 (shl nk 3)))
+        (field-put! C8cSmpTopkPtrs pcnt out 0 (+ ws 786432))
+        (field-put! C8cSmpTopkPtrs pdone_fast out 0 (+ ws 1048576))
+        (field-put! C8cSmpTopkPtrs pdone_gen out 0 (+ ws 1048580))
+        (field-put! C8cSmpTopkPtrs pflag out 0 pflag)
+        (field-put! C8cSmpTopkPtrs pfl out 0 (if (= mode 1) pflag 0))
+        (field-put! C8cSmpTopkPtrs pwms out 0 (+ pw0 (field-get C8cSmpPlan toff0 pl 0)))
+        (field-put! C8cSmpTopkPtrs pwkf out 0 (+ pw0 (field-get C8cSmpPlan toff1 pl 0)))
+        (field-put! C8cSmpTopkPtrs pcum out 0 (+ pw0 (field-get C8cSmpPlan toff2 pl 0)))
+        (field-put! C8cSmpTopkPtrs pcc out 0 (+ pw0 (field-get C8cSmpPlan toff3 pl 0)))
+        (field-put! C8cSmpTopkPtrs ppl out 0 (+ pw0 (field-get C8cSmpPlan toff4 pl 0)))
+        (field-put! C8cSmpTopkPtrs psrt out 0 (+ pw0 (field-get C8cSmpPlan toff5 pl 0)))
+        (field-put! C8cSmpTopkPtrs phm out 0 (+ tpz (shl tpz_rows 10)))
+        (field-put! C8cSmpTopkPtrs fadv out 0 (if (= mode 1) 0 adv))
+        (field-put! C8cSmpTopkPtrs fn_fast out 0 (+ (if (= t0 1) 7 5) dti))
+        (field-put! C8cSmpTopkPtrs fn_gen out 0 (+ 9 dti))
+        (field-put! C8cSmpTopkPtrs is_tp out 0 tp)
+        (field-put! C8cSmpTopkPtrs pad out 0 0)
+        (return 0)))
+
+    ;; Selects exact fn[] index in RtCudaSamplingCtx.fn[23] for SWIGLU_SPLIT_{FWD,BWD}.
+    (def c8c_smp_swiglu_fn ((bwd i64) (dti i64) (subflags i64)) -> i64
+      (if (!= (bit-and subflags 8) 0)
+        (return (+ (if (!= bwd 0) 19 17) dti)))
+      (return (if (!= bwd 0) 22 21)))
+
+    ;; Directly scans RtCudaGraph[1..n_cg) using caller-supplied (stride, off_use, off_ss, off_cap).
+    ;; Returns 1 iff any live graph has sampling_stream != 0 and cap_seq in [first, last].
+    (def c8c_smp_uses_live ((first i64) (last i64) (cgraphs (slice u8)) (n_cg i64)
+                            (stride i64) (off_use i64) (off_ss i64) (off_cap i64)) -> i64
+      (if (or (= first 0) (< n_cg 2) (<= stride 0) (< off_use 0) (< off_ss 0) (< off_cap 0)
+              (>= off_use stride) (> (+ off_ss 8) stride) (> (+ off_cap 8) stride)
+              (!= (umulh n_cg stride) 0) (< (len cgraphs) (* n_cg stride)))
+        (return 0))
+      (let ((i i64 1))
+        (while (< i n_cg)
+          (let ((base i64 (* i stride)))
+            (if (and (!= (at cgraphs (+ base off_use)) 0)
+                     (!= (load-u64 cgraphs (+ base off_ss)) 0))
+              (let ((cs i64 (load-u64 cgraphs (+ base off_cap))))
+                (if (and (u>= cs first) (u<= cs last)) (return 1)))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Directly scans RtCudaStreamsState (pinned offsets: default_stream=56, streams=72, stream_used=200, comm_stream=216).
+    ;; Returns 1 iff target stream is cur_stream, default/comm stream, or a live stream[1..15].
+    (def c8c_smp_stream_live ((target i64) (cur_stream i64) (ss (slice u8))) -> i64
+      (if (= target cur_stream) (return 1))
+      (if (< (len ss) 224) (return 0))
+      (if (or (= target (load-u64 ss 56)) (= target (load-u64 ss 216))) (return 1))
+      (let ((i i64 1))
+        (while (< i 16)
+          (if (and (!= (at ss (+ 200 i)) 0) (= (load-u64 ss (+ 72 (shl i 3))) target))
+            (return 1))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Directly scans RtCudaGraph[1..n_cg) using (stride, off_use, off_ss); returns 1 iff sampling_stream == target.
+    (def c8c_smp_stream_has_graph ((target_stream i64) (cgraphs (slice u8)) (n_cg i64)
+                                   (stride i64) (off_use i64) (off_ss i64)) -> i64
+      (if (or (< n_cg 2) (<= stride 0) (< off_use 0) (< off_ss 0)
+              (>= off_use stride) (> (+ off_ss 8) stride)
+              (!= (umulh n_cg stride) 0) (< (len cgraphs) (* n_cg stride)))
+        (return 0))
+      (let ((i i64 1))
+        (while (< i n_cg)
+          (let ((base i64 (* i stride)))
+            (if (and (!= (at cgraphs (+ base off_use)) 0)
+                     (= (load-u64 cgraphs (+ base off_ss)) target_stream))
+              (return 1)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Directly scans RtSmpWorkspace[0..n_ws) using (stride, off_used, off_stream); returns matching index or -1.
+    (def c8c_smp_ws_find_stream ((wss (slice u8)) (n_ws i64) (stride i64) (off_used i64)
+                                 (off_stream i64) (cur_stream i64)) -> i64
+      (if (or (< n_ws 0) (<= stride 0) (< off_used 0) (< off_stream 0)
+              (>= off_used stride) (> (+ off_stream 8) stride)
+              (!= (umulh n_ws stride) 0) (< (len wss) (* n_ws stride)))
+        (return -1))
+      (let ((i i64 0))
+        (while (< i n_ws)
+          (let ((base i64 (* i stride)))
+            (if (and (!= (at wss (+ base off_used)) 0)
+                     (= (load-u64 wss (+ base off_stream)) cur_stream))
+              (return i)))
+          (set! i (+ i 1)))
+        (return -1)))))
+
+;; Exact 20-entry snprintf-parity sampling error message formatter.
+(def xa-c8c-smp-err-src ()
+  '(
+    ;; Formats sampling error message for idx (1..10) into errbuf.
+    (def- c8c_smp_err_a ((idx i64) (dst (slice u8 mut))) -> i64
+      (let ((p i64 0))
+        (cond
+          ((= idx 1)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74617265706d6574))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7473756d20657275))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x696e696620656220))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x30203d3c28206574))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6720736e61656d20))
+           (set! p (call-leaf c8c3_put_w dst p 6 0x297964656572)))
+          ((= idx 2)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x64692f73626f7270))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74757074756f2073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74206465656e2073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7574617265706d65))
+           (set! p (call-leaf c8c3_put_w dst p 6 0x30203e206572)))
+          ((= idx 3)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x3c2031206465656e))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x36203d3c2042203d))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x646e612035333535))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2056203d3c203120))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2031335e32203d3c))
+           (set! p (call-leaf c8c3_put_w dst p 6 0x33325e32202d)))
+          ((= idx 4)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6d20737469676f6c))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6120656220747375))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x3366204144554320))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7320363166622f32))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6874697720746f6c))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x3e206c656d756e20))
+           (set! p (call-leaf c8c3_put_w dst p 5 0x562a42203d)))
+          ((= idx 5)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756f206e656b6f74))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x73756d2074757074))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4320612065622074))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2032336920414455))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74697720746f6c73))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x206c656d756e2068))
+           (set! p (call-leaf c8c3_put_w dst p 4 0x42203d3e)))
+          ((= idx 6)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x73756d2070657473))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4320612065622074))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2f34366920414455))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x746f6c7320343675))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x206c656d756e2820))
+           (set! p (call-leaf c8c3_put_w dst p 5 0x2931203d3e)))
+          ((= idx 7)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756d20705f706f74))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e69206562207473))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x205d31202c302820))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x69642031203d3e28))
+           (set! p (call-leaf c8c3_put_w dst p 7 0x2973656c626173)))
+          ((= idx 8)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e612073626f7270))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756f207364692064))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6f67207374757074))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x65687465676f7420))
+           (set! p (call-leaf c8c3_put_w dst p 1 0x72)))
+          ((= idx 9)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x64692f73626f7270))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74757074756f2073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x31206465656e2073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x5f706f74203d3c20))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x383231203d3c206b))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2d706f7420726f20))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7320796c6e6f2d70))
+           (set! p (call-leaf c8c3_put_w dst p 7 0x676e696c706d61)))
+          (else
+           (set! p (call-leaf c8c3_put_w dst p 8 0x66282073626f7270))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6469202f20293233))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2029323369282073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6d756e206465656e))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2042203d3e206c65))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x206874646977202a))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x3d20687464697728))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x202c6b5f706f7420))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x662038323120726f))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x702d706f7420726f))
+           (set! p (call-leaf c8c3_put_w dst p 6 0x29796c6e6f2d))))
+        (return p)))
+
+    ;; Formats sampling error message for idx (11..19 or default) into errbuf.
+    (def- c8c_smp_err_b ((idx i64) (dst (slice u8 mut))) -> i64
+      (let ((p i64 0))
+        (cond
+          ((= idx 11)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x545f454c504d4153))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x50504f545f4b504f))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74757074756f203a))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e207473756d2073))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6c7265766f20746f))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7475706e69207061))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x63616520726f2073))
+           (set! p (call-leaf c8c3_put_w dst p 7 0x726568746f2068)))
+          ((= idx 12)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x415f454c504d4153))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6f203a58414d4752))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756d207475707475))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6f20746f6e207473))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6c2070616c726576))
+           (set! p (call-leaf c8c3_put_w dst p 5 0x737469676f)))
+          ((= idx 13)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2079726f74736968))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7865206874646977))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6874207364656563))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6920414455432065))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e6172207865646e))
+           (set! p (call-leaf c8c3_put_w dst p 2 0x6567)))
+          ((= idx 14)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2079726f74736968))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x206562207473756d))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6920414455432061))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x20746f6c73203233))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6d756e2068746977))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2a42203d3e206c65))
+           (set! p (call-leaf c8c3_put_w dst p 1 0x48)))
+          ((= idx 15)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e6966206465656e))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x616e657020657469))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e6120736569746c))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6974657065722064))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e65705f6e6f6974))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x30203e2079746c61)))
+          ((= idx 16)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x525f454c504d4153))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4c414e45505f5045))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x69676f6c203a5954))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x207473756d207374))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7265766f20746f6e))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x747369682070616c))
+           (set! p (call-leaf c8c3_put_w dst p 3 0x79726f)))
+          ((= idx 17)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x535f554c47495753))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6167203a54494c50))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4d5b2070755f6574))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756f202c5d48322c))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x732074756f642f74))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4144554320656d61))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x3166627c32336620))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2c65707974642036))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x2074756f79616c20))
+           (set! p (call-leaf c8c3_put_w dst p 3 0x317c30)))
+          ((= idx 18)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x535f554c47495753))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4457465f54494c50))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x756d2074756f203a))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6f20746f6e207473))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x672070616c726576))
+           (set! p (call-leaf c8c3_put_w dst p 6 0x70755f657461)))
+          ((= idx 19)
+           (set! p (call-leaf c8c3_put_w dst p 8 0x535f554c47495753))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x4457425f54494c50))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x5f6574616764203a))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x207473756d207075))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7265766f20746f6e))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x74756f642070616c))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x7472617020726f20))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x766f20796c6c6169))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x61672070616c7265))
+           (set! p (call-leaf c8c3_put_w dst p 5 0x70755f6574)))
+          (else
+           (set! p (call-leaf c8c3_put_w dst p 8 0x676e696c706d6173))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x64696c61766e6920))
+           (set! p (call-leaf c8c3_put_w dst p 8 0x6e656d7567726120))
+           (set! p (call-leaf c8c3_put_w dst p 1 0x74))))
+        (return p)))
+
+    ;; Formats exact sampling error message for negative rc (-1..-19, else default) into errbuf.
+    (def c8c_smp_format_err ((rc i64) (errbuf (slice u8 mut))) -> i64
+      (let* ((idx i64 (neg rc))
+             (p i64 (if (and (>= idx 1) (<= idx 10))
+                      (call-leaf c8c_smp_err_a idx errbuf)
+                      (call-leaf c8c_smp_err_b idx errbuf))))
+        (return (call-leaf c8c3_term errbuf p))))))
