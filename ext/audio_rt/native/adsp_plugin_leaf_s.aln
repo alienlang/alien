@@ -1,35 +1,50 @@
 ;;; ext/audio_rt/native/adsp_plugin_leaf_s.aln -- Freestanding Typed Alien-S zero-GC leaves
 ;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`), CLAP event decode, and Apple AUv3 render helper
-;;; (`ext/audio_rt/apple/adsp_auv3_render_c.c`). Compiled via `--alien-s --hidden -O2 --verify-ir`
-;;; with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
+;;; (`ext/audio_rt/apple/adsp_auv3_render_c.c`). Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`
+;;; (unboxed f64 leaves, zero libm) with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
 
 ;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
 (def adsp_s_plg_ctz64 ((x i64)) -> i64
   (return (ctz x)))
 
-;; Clamp IEEE-754 f64 bit pattern v to [lo, hi] with NaN -> df (exact integer total order).
-(def adsp_s_plg_clamp_bits ((v i64) (lo i64) (hi i64) (df i64)) -> i64
-  (let ((mask i64 9223372036854775807)
-        (nlim i64 9218868437227405312))
-    (if (u> (bit-and v mask) nlim) (return df))
-    (let ((kv i64 (if (< v 0) (- 0 (bit-and v mask)) v)))
-      (if (u<= (bit-and lo mask) nlim)
-        (let ((klo i64 (if (< lo 0) (- 0 (bit-and lo mask)) lo)))
-          (if (< kv klo) (return lo))))
-      (if (u<= (bit-and hi mask) nlim)
-        (let ((khi i64 (if (< hi 0) (- 0 (bit-and hi mask)) hi)))
-          (if (> kv khi) (return hi))))
-      (return v))))
+;; Clamp binary64 `v` to [lo, hi]: NaN `v` -> `df`, then `v < lo` -> `lo`, then `v > hi` -> `hi` (NaN bounds never
+;; match, -0.0 == +0.0) via integer IEEE-754 total order on the raw bits: no FP compare or arithmetic, so signaling
+;; NaNs raise no FE_INVALID, MXCSR.DAZ / FPCR.FZ never flush subnormals, and the result is an operand's exact bits.
+(def adsp_s_plg_clamp_f64 ((v f64) (lo f64) (hi f64) (df f64)) -> f64
+  (let* ((mask i64 9223372036854775807)
+         (nlim i64 9218868437227405312)
+         (vb i64 (f64->bits v))
+         (lb i64 (f64->bits lo))
+         (hb i64 (f64->bits hi)))
+    (if (u> (bit-and vb mask) nlim) (return (bits->f64 (f64->bits df))))
+    (let ((kv i64 (if (< vb 0) (- 0 (bit-and vb mask)) vb)))
+      (if (and (u<= (bit-and lb mask) nlim) (< kv (if (< lb 0) (- 0 (bit-and lb mask)) lb))) (return (bits->f64 lb)))
+      (if (and (u<= (bit-and hb mask) nlim) (> kv (if (< hb 0) (- 0 (bit-and hb mask)) hb))) (return (bits->f64 hb)))
+      (return (bits->f64 vb)))))
 
-;; Populate one 24-byte struct adsp_event (ADSP_EV_PARAM, SINGLE); returns 1 on success else 0.
-(def adsp_s_plg_fill_param_ev ((ev (slice u8 mut)) (target i64) (when i64) (val_bits i64)) -> i64
+;; MIDI note pitch: `hz / (double)sample_rate` when `dt_norm != 0` and `sample_rate > 0`, else `hz` (C11 binary64 parity).
+(def adsp_s_plg_midi_pitch ((hz f64) (sample_rate i64) (dt_norm i64)) -> f64
+  (if (and (!= dt_norm 0) (> sample_rate 0)) (return (f64/ hz (i64->f64 sample_rate))))
+  (return hz))
+
+;; MIDI 7-bit velocity as binary64 `(double)(vel & 127) / 127.0` (C11 parity).
+(def adsp_s_plg_midi_vel ((vel i64)) -> f64
+  (return (f64/ (i64->f64 (bit-and vel 127)) 127.0)))
+
+;; CLAP `activate` sample rate: `(uint32_t)(sr + 0.5)` when `1.0 <= sr <= 384000.0`, else 0 (NaN/Inf -> 0).
+(def adsp_s_plg_clap_sr ((sr f64)) -> i64
+  (if (and (!= (f64-ge sr 1.0) 0) (!= (f64-le sr 384000.0) 0)) (return (f64->i64 (f64+ sr 0.5))))
+  (return 0))
+
+;; Populate one 24-byte struct adsp_event (ADSP_EV_PARAM, SINGLE, binary64 value@16); returns 1 on success else 0.
+(def adsp_s_plg_fill_param_ev ((ev (slice u8 mut)) (target i64) (when i64) (val f64)) -> i64
   (if (< (len ev) 24) (return 0))
   (put-u16! ev 0 1)
   (put-u16! ev 2 0)
   (put-u32! ev 4 (bit-and target 4294967295))
   (put-u32! ev 8 (bit-and when 4294967295))
   (put-u32! ev 12 0)
-  (put-u64! ev 16 val_bits)
+  (put-f64! ev 16 val)
   (return 1))
 
 ;; Validate WASAPI init parameters & COM vtable flags:

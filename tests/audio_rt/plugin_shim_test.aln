@@ -337,10 +337,10 @@
           obj
           (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 18).
+;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 21).
 (def- plg-syms-hidden-p ((lines (list str)) (seen i64)) -> bool
   (cond
-    ((null lines) (fx= seen 18))
+    ((null lines) (fx= seen 21))
     ((s/contains (car lines) "adsp_s_plg_")
      (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
        (plg-syms-hidden-p (cdr lines) (fx+ seen 1))
@@ -400,7 +400,7 @@
            -1))
         (t (macho-check-syms b symoff stroff strsz (fx+ i 1) nsyms seen))))))
 
-;; Find `LC_SYMTAB` (cmd == 2) in Mach-O 64-bit load commands and verify 0 UND + 18 N_PEXT symbols.
+;; Find `LC_SYMTAB` (cmd == 2) in Mach-O 64-bit load commands and verify 0 UND + 21 N_PEXT symbols.
 (def- macho-find-symtab ((b str) (off i64) (left i64)) -> i64
   (if (or (fx<= left 0) (fx> (fx+ off 8) (len b)))
     -1
@@ -421,7 +421,7 @@
                (macho-check-syms b symoff stroff strsz 0 nsyms 0)))))
         (t (macho-find-symtab b (fx+ off cmdsz) (fx- left 1)))))))
 
-;; Audit an `aarch64-apple-darwin` Mach-O 64-bit object directly in Pure Alien (0 UND, 18 N_PEXT).
+;; Audit an `aarch64-apple-darwin` Mach-O 64-bit object directly in Pure Alien (0 UND, 21 N_PEXT).
 (def- audit-macho-plugin-obj ((path str)) -> bool (!fs-ro)
   (let ((b (read-file path)))
     (if (fx< (len b) 32)
@@ -429,9 +429,9 @@
       (let ((magic (rd-u32-le b 0))
             (ncmds (rd-u32-le b 16)))
         (and (fx= magic 4277009103)
-             (fx= (macho-find-symtab b 32 ncmds) 18))))))
+             (fx= (macho-find-symtab b 32 ncmds) 21))))))
 
-;; Fail-closed ELF audit for one compiled plugin-leaf `.o`: checks exit codes, 0 UND, and 18 STV_HIDDEN (0 DEFAULT).
+;; Fail-closed ELF audit for one compiled plugin-leaf `.o`: checks exit codes, 0 UND, and 21 STV_HIDDEN (0 DEFAULT).
 (def- audit-elf-plugin-obj ((obj str) (label str) (nm (? str)) (re (? str))) -> bool (!io !exec)
   (let* ((nm-ok (if (null nm)
                   (progn (print (cat "[SKIP] plugin_shim_test (" label " nm -u): nm not found")) t)
@@ -451,7 +451,7 @@
                       ((not (fx= (at r 0) 0))
                        (progn (print-err (cat "[FAIL] readelf -sW " label " rc=" (str (at r 0)) ":\n" (at r 2))) nil))
                       ((not (plg-syms-hidden-p (s/split-lines (at r 1)) 0))
-                       (progn (print-err (cat "[FAIL] " label " visibility/count mismatch (need 18 STV_HIDDEN, 0 DEFAULT)")) nil))
+                       (progn (print-err (cat "[FAIL] " label " visibility/count mismatch (need 21 STV_HIDDEN, 0 DEFAULT)")) nil))
                       (t t))))))
     (and nm-ok re-ok)))
 
@@ -465,7 +465,7 @@
           ((fx= magic 1179403647) (audit-elf-plugin-obj obj "host adsp_plugin_leaf_s.o" nm re))
           ((fx= magic 4277009103)
            (if (audit-macho-plugin-obj obj) t
-             (progn (print-err "[FAIL] host Mach-O adsp_plugin_leaf_s.o audit failed (need 0 UND, 18 N_PEXT)") nil)))
+             (progn (print-err "[FAIL] host Mach-O adsp_plugin_leaf_s.o audit failed (need 0 UND, 21 N_PEXT)") nil)))
           (t (progn (print-err (cat "[FAIL] host adsp_plugin_leaf_s.o unknown magic=" (str magic))) nil)))))))
 
 ;; Check whether `out` contains any of `needles`.
@@ -595,9 +595,9 @@
              (a64 (sh/path-join tmp "adsp_plugin_leaf_s_a64.o"))
              (mac (sh/path-join tmp "adsp_plugin_leaf_s_mac.o"))
              (al (sh/path-join root "build/alien"))
-             (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj) ""))
-             (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
-             (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
+             (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj) ""))
+             (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
+             (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
              (nm (find-tool "nm"))
              (re (find-tool "readelf"))
              (aod (find-a64-objdump))
@@ -609,7 +609,7 @@
           ((not (audit-host-plugin-obj obj nm re)) nil)
           ((not (audit-elf-plugin-obj a64 "aarch64-linux adsp_plugin_leaf_s.o" nm re)) nil)
           ((not (audit-macho-plugin-obj mac))
-           (progn (print-err "[FAIL] aarch64-apple-darwin Mach-O audit failed (need 0 UND, 18 N_PEXT)") nil))
+           (progn (print-err "[FAIL] aarch64-apple-darwin Mach-O audit failed (need 0 UND, 21 N_PEXT)") nil))
           (t
            (let ((elf-ok (if (null aod)
                            (progn (print "[SKIP] plugin_shim_test (aarch64-linux ELF x18/x28 disasm): no AArch64-capable objdump found") t)
@@ -621,9 +621,78 @@
                nil
                (progn
                  (if (and (not (null nm)) (not (null re)) (not (null aod)) (not (null mcmd)))
-                   (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 18 STV_HIDDEN/0 UND, Mach-O 18 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
+                   (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 21 STV_HIDDEN/0 UND, Mach-O 21 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
                    (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: compiled 3 targets + Mach-O N_PEXT + available disasm verified; see [SKIP] above)"))
                  obj)))))))))
+
+;; C `diff_fp_leaves()`: `adsp_s_plg_clamp_f64` vs the integer total-order bit clamp over a 17^4 bit-pattern grid
+;; (NaN payloads, +/-0.0, +/-Inf, subnormals), zero FE_INVALID on signaling NaNs and exact subnormal bits under
+;; MXCSR.DAZ|FTZ (x86-64), MIDI pitch/velocity and CLAP sample-rate vs C11 expressions (+ `_WIN32` sample-rate
+;; parity), and the f64 event fill.
+(def- plugin-leaf-fp-source () -> str
+  (cat
+    "#include <fenv.h>\n"
+    "#if defined(__x86_64__)\n#include <xmmintrin.h>\n#endif\n"
+    "extern int64_t w32_call_clap_sr(double sr);\n"
+    "static double b2d(uint64_t b) { double v; memcpy(&v, &b, 8); return v; }\n"
+    "static uint64_t ref_clamp_bits(uint64_t v, uint64_t lo, uint64_t hi, uint64_t df) {\n"
+    "  const uint64_t m = 0x7FFFFFFFFFFFFFFFull, nl = 0x7FF0000000000000ull;\n"
+    "  if ((v & m) > nl) return df;\n"
+    "  int64_t kv = (int64_t)v < 0 ? -(int64_t)(v & m) : (int64_t)v;\n"
+    "  if ((lo & m) <= nl && kv < ((int64_t)lo < 0 ? -(int64_t)(lo & m) : (int64_t)lo)) return lo;\n"
+    "  if ((hi & m) <= nl && kv > ((int64_t)hi < 0 ? -(int64_t)(hi & m) : (int64_t)hi)) return hi;\n"
+    "  return v;\n"
+    "}\n"
+    "static int diff_fp_leaves(void) {\n"
+    "  static const uint64_t g[17] = {0x7FF8000000000001ull, 0xFFF4000000000123ull, 0x7FF0000000000001ull, 0x8000000000000000ull, 0ull,\n"
+    "    0x7FF0000000000000ull, 0xFFF0000000000000ull, 1ull, 0x8000000000000001ull, 0x3FF0000000000000ull, 0xBFF0000000000000ull,\n"
+    "    0x3FD0000000000000ull, 0x4022000000000000ull, 0xC034000000000000ull, 0xC024000000000000ull, 0x7FEFFFFFFFFFFFFFull, 0xFFEFFFFFFFFFFFFFull};\n"
+    "  for (int a = 0; a < 17; ++a) for (int b = 0; b < 17; ++b) for (int c = 0; c < 17; ++c) for (int d = 0; d < 17; ++d) {\n"
+    "    uint64_t want = ref_clamp_bits(g[a], g[b], g[c], g[d]);\n"
+    "    if (f2b(adsp_s_plg_clamp_f64(b2d(g[a]), b2d(g[b]), b2d(g[c]), b2d(g[d]))) != want) return 10;\n"
+    "  }\n"
+    "  static const uint64_t sn[6] = {0x7FF0000000000001ull, 0xFFF0000000000001ull, 1ull, 0x8000000000000001ull,\n"
+    "    0x000FFFFFFFFFFFFFull, 0x800FFFFFFFFFFFFFull};\n"
+    "#if defined(__x86_64__)\n"
+    "  unsigned int csr0 = _mm_getcsr();\n"
+    "  _mm_setcsr(csr0 | 0x8040u);\n"
+    "#endif\n"
+    "  feclearexcept(FE_ALL_EXCEPT);\n"
+    "  int bad = 0;\n"
+    "  for (int a = 0; a < 6; ++a) for (int b = 0; b < 6; ++b) for (int c = 0; c < 6; ++c)\n"
+    "    bad |= f2b(adsp_s_plg_clamp_f64(b2d(sn[a]), b2d(sn[b]), b2d(sn[c]), b2d(sn[(a + b) % 6]))) !=\n"
+    "           ref_clamp_bits(sn[a], sn[b], sn[c], sn[(a + b) % 6]);\n"
+    "  bad |= f2b(adsp_s_plg_clamp_f64(b2d(0x8000000000000001ull), 0.0, 1.0, 0.5)) != 0ull;\n"
+    "  int inv = fetestexcept(FE_INVALID);\n"
+    "#if defined(__x86_64__)\n"
+    "  _mm_setcsr(csr0); /* Valgrind ignores MXCSR.DAZ/FTZ; native x86-64 runs honor 0x8040. */\n"
+    "#endif\n"
+    "  if (bad) return 11;\n"
+    "  if (inv) return 21;\n"
+    "  static const double hz[] = {8.175798915643707, 13.75, 440.0, 4186.009044809578, 12543.853951415977, 0.0, -1.5, 1e308};\n"
+    "  static const int64_t srs[] = {-1, 0, 1, 22050, 44100, 48000, 96000, 384000, 4294967295ll};\n"
+    "  for (int i = 0; i < 8; ++i) for (int j = 0; j < 9; ++j) for (int64_t dt = 0; dt < 3; ++dt) {\n"
+    "    double want = (dt != 0 && srs[j] > 0) ? hz[i] / (double)srs[j] : hz[i];\n"
+    "    if (f2b(adsp_s_plg_midi_pitch(hz[i], srs[j], dt)) != f2b(want)) return 12;\n"
+    "  }\n"
+    "  for (int64_t v = -2; v < 300; ++v) if (f2b(adsp_s_plg_midi_vel(v)) != f2b((double)(v & 127) / 127.0)) return 13;\n"
+    "  if (adsp_s_plg_midi_vel(127) != 1.0 || adsp_s_plg_midi_vel(0) != 0.0) return 14;\n"
+    "  static const double srv[] = {NAN, -INFINITY, INFINITY, -1.0, 0.0, 0.5, 0.9999999999, 1.0, 1.4999999999, 1.5, 44099.5, 44100.0,\n"
+    "    44100.49999999999, 44100.5, 48000.0, 383999.5, 384000.0, 384000.00000000006, 1e300, 4.9e-324};\n"
+    "  for (int i = 0; i < 20; ++i) {\n"
+    "    int64_t want = (srv[i] >= 1.0 && srv[i] <= 384000.0) ? (int64_t)(uint32_t)(srv[i] + 0.5) : 0;\n"
+    "    if (adsp_s_plg_clap_sr(srv[i]) != want || w32_call_clap_sr(srv[i]) != want) return 15;\n"
+    "  }\n"
+    "  if (adsp_s_plg_clap_sr(44100.5) != 44101 || adsp_s_plg_clap_sr(384000.0) != 384000 || adsp_s_plg_clap_sr(0.99) != 0) return 16;\n"
+    "  struct adsp_event ev; memset(&ev, 0xA5, sizeof(ev));\n"
+    "  if (adsp_s_plg_fill_param_ev((uint8_t *)&ev, 23, 7, 9, 1.0) != 0 || ev.kind != 0xA5A5u) return 17;\n"
+    "  for (int i = 0; i < 17; ++i) {\n"
+    "    if (adsp_s_plg_fill_param_ev((uint8_t *)&ev, (int64_t)sizeof(ev), 0x1FFFFFFFFll, -1, b2d(g[i])) != 1) return 18;\n"
+    "    if (ev.kind != ADSP_EV_PARAM || ev.flags != 0u || ev.target != 0xFFFFFFFFu || ev.when != 0xFFFFFFFFu ||\n"
+    "        ev.group != 0u || f2b(ev.value) != g[i]) return 19;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n\n"))
 
 ;; Generate C unit/negative tests + independent expected-value checks + byte-exact Alien-S vs _WIN32 differential parity.
 (def- plugin-leaf-unit-source () -> str
@@ -636,7 +705,8 @@
     "extern int64_t w32_call_avail(int64_t sm, int64_t bf, int64_t pad);\n"
     "extern int64_t w32_call_pack_cap(uint8_t *d, int64_t dl, const uint8_t *r, int64_t rl, int64_t m, int64_t oc);\n"
     "extern int64_t w32_call_chunk_fixup(uint8_t *b, int64_t bl, int64_t cf, int64_t pop, int64_t ch);\n"
-    "extern int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol);\n\n"
+    "extern int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol);\n"
+    (plugin-leaf-fp-source)
     "static void mk_ev(uint8_t *e, uint32_t sz, uint16_t sp, uint16_t ty, uint32_t a16, uint32_t a20, uint16_t c22,\n"
     "                  uint16_t k24, uint16_t c26, uint16_t k28, double v32, double v48) {\n"
     "  memset(e, 0x3C, 64); memcpy(e, &sz, 4); memcpy(e + 8, &sp, 2); memcpy(e + 10, &ty, 2); memcpy(e + 16, &a16, 4);\n"
@@ -731,15 +801,9 @@
     "  return 0;\n"
     "}\n\n"
     "int main(void) {\n"
-    "  /* 1. adsp_s_plg_clamp_bits: NaN, -0.0, +/-Inf, subnormal, out-of-range, NaN bounds. */\n"
-    "  uint64_t b_lo = f2b(-1.0), b_hi = f2b(1.0), b_df = f2b(0.25), b_nan = 0x7FF8000000000001ull;\n"
-    "  uint64_t b_n0 = 0x8000000000000000ull, b_pinf = 0x7FF0000000000000ull, b_ninf = 0xFFF0000000000000ull;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits((int64_t)b_nan, (int64_t)b_lo, (int64_t)b_hi, (int64_t)b_df) != b_df) return 10;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits((int64_t)b_n0, (int64_t)b_lo, (int64_t)b_hi, (int64_t)b_df) != b_n0) return 11;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits((int64_t)b_pinf, (int64_t)b_lo, (int64_t)b_hi, (int64_t)b_df) != b_hi) return 12;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits((int64_t)b_ninf, (int64_t)b_lo, (int64_t)b_hi, (int64_t)b_df) != b_lo) return 13;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits(1ll, (int64_t)b_lo, (int64_t)b_hi, (int64_t)b_df) != 1ull) return 14;\n"
-    "  if ((uint64_t)adsp_s_plg_clamp_bits((int64_t)f2b(9.0), (int64_t)b_nan, (int64_t)b_nan, (int64_t)b_df) != f2b(9.0)) return 15;\n\n"
+    "  /* 1. Native f64 leaves (clamp/pitch/velocity/sample-rate/event fill) vs C references + _WIN32 parity. */\n"
+    "  int frc = diff_fp_leaves();\n"
+    "  if (frc != 0) return frc;\n\n"
     "  /* 2. adsp_s_plg_au_check_in: valid, NULL data, short bytes, short slice, ch_in > 32. */\n"
     "  float dummy[4] = {0};\n"
     "  struct adsp_au_buffer inb[2] = {{1u, 16u, dummy}, {1u, 16u, dummy}};\n"
@@ -776,7 +840,7 @@
     "  return rc != 0 ? rc : diff_wasapi_leaves();\n"
     "}\n"))
 
-;; Generate a separate TU compiled with -D_WIN32 exporting wrappers for all 6 _WIN32 inline WASAPI/CLAP fallbacks.
+;; Generate a separate TU compiled with -D_WIN32 exporting wrappers for all 7 _WIN32 inline WASAPI/CLAP fallbacks.
 (def- plugin-leaf-win32-source () -> str
   (cat
     "#define _WIN32 1\n"
@@ -786,13 +850,15 @@
     "#define adsp_s_plg_wasapi_pack_cap w32_wasapi_pack_cap\n"
     "#define adsp_s_plg_wasapi_chunk_fixup w32_wasapi_chunk_fixup\n"
     "#define adsp_s_plg_clap_ev_decode w32_clap_ev_decode\n"
+    "#define adsp_s_plg_clap_sr w32_clap_sr\n"
     "#include \"native/adsp_plugin_leaf_s.h\"\n"
     "int64_t w32_call_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf) { return w32_wasapi_init_ok(sm, hv, ci, co, pf); }\n"
     "int64_t w32_call_fifo_cap(int64_t bf) { return w32_wasapi_fifo_cap(bf); }\n"
     "int64_t w32_call_avail(int64_t sm, int64_t bf, int64_t pad) { return w32_wasapi_avail(sm, bf, pad); }\n"
     "int64_t w32_call_pack_cap(uint8_t *d, int64_t dl, const uint8_t *r, int64_t rl, int64_t m, int64_t oc) { return w32_wasapi_pack_cap(d, dl, r, rl, m, oc); }\n"
     "int64_t w32_call_chunk_fixup(uint8_t *b, int64_t bl, int64_t cf, int64_t pop, int64_t ch) { return w32_wasapi_chunk_fixup(b, bl, cf, pop, ch); }\n"
-    "int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol) { return w32_clap_ev_decode(e, el, o, ol); }\n"))
+    "int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol) { return w32_clap_ev_decode(e, el, o, ol); }\n"
+    "int64_t w32_call_clap_sr(double sr) { return w32_clap_sr(sr); }\n"))
 
 ;; Build and run plugin-leaf C unit/negative + byte-exact _WIN32 differential parity under UBSan and (separately reported) Valgrind.
 (def- run-plugin-leaf-unit-suite ((clang str) (root str) (tmp str) (plg-obj str)) -> i64 (!io !fs !fs-ro !exec)
