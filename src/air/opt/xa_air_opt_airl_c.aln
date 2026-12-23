@@ -2348,7 +2348,7 @@
                  ((equal op "l.select")
                   (or (xa-air-opt-l-af-try-bool-sel ins d0 bdef fdef inner valtbl k used)
                       (xa-air-opt-l-af-try-rng-sel ins d0 bdef fdef valtbl k used)
-                      (and fmm-ok (xa-air-opt-l-af-try-fmm-sel ins d0 fdef k used))
+                      (and fmm-ok (xa-air-opt-l-af-try-fmm-sel ins d0 fdef fmm-ok valtbl k used))
                       (xa-air-opt-l-af-try-shl3 ins op d0 fdef valtbl k used)))
                  ((or (equal op "l.add") (equal op "l.sub") (equal op "l.sar")
                       (equal op "l.ge") (equal op "l.le") (equal op "l.gt") (equal op "l.lt")
@@ -2378,10 +2378,12 @@
     (let* ((blk (vec-ref blks b)) (insts (vec-ref blk 4)) (ni (vec-len insts)))
       (if (fx= ni 0) (xa-air-opt-l-af-inst-blks blks (fx+ b 1) nb fdef valtbl k used fmm-ok (cons blk acc) chg)
         (let* ((hs (xa-air-opt-l-af-has-sel-p insts 0 ni))
+               ;; Pre-rewrite `blks` stays valid for `fmm1` because `rw-insts` preserves destination names, stores, and terminators.
+               (fmm1 (if (and hs (pairp fmm-ok) (eq (car fmm-ok) 'lazy)) (xa-air-opt-l-af-fmm-ctx blks (cadr fmm-ok) valtbl) fmm-ok))
                (bdef (if hs (xa-air-opt-l-af-fdef-insts insts 0 ni (map)) (map))) (inner (if hs (xa-air-opt-l-af-sel-inner insts 0 ni (map)) (map)))
-               (r (xa-air-opt-l-af-rw-insts insts 0 ni bdef fdef inner valtbl k used fmm-ok nil nil))
+               (r (xa-air-opt-l-af-rw-insts insts 0 ni bdef fdef inner valtbl k used fmm1 nil nil))
                (nblk (if (nth 4 r) (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3) (nth 0 r) (vec-ref blk 5) (vec-ref blk 6)) blk)))
-          (xa-air-opt-l-af-inst-blks blks (fx+ b 1) nb (nth 1 r) valtbl (nth 2 r) (nth 3 r) fmm-ok (cons nblk acc) (or chg (nth 4 r))))))))
+          (xa-air-opt-l-af-inst-blks blks (fx+ b 1) nb (nth 1 r) valtbl (nth 2 r) (nth 3 r) fmm1 (cons nblk acc) (or chg (nth 4 r))))))))
 
 ;; Count references to SSA var names inside operand list `ops` in place (`!map`), skipping no-op puts.
 (def- xa-air-opt-l-af-add-op-uses (ops (bid i64) (m !map)) -> !map
@@ -2796,7 +2798,8 @@
             (fx<= nb 0) (xa-air-opt-has-handler-p blks 0 nb) (xa-air-opt-l-ic-has-hcase-p blks 0 nb))
       (xa-air-twin-tk-ret tk nil fn)
       (let* ((vt (xa-air-fn-valtbl fn)) (fdef (list vt blks nil)) (at (xa-air-fn-attrs fn))
-             (fmm-ok (not (or (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "tgt-wasm"))))
+             (fmm-ok (if (not (or (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "tgt-wasm")))
+                       (list 'lazy (xa-air-fn-blkidx fn)) nil))
              (r1 (xa-air-opt-l-af-inst-blks blks 0 nb fdef vt 0 (map) fmm-ok nil nil))
              (fn1 (if (nth 1 r1)
                     (let ((dr (xa-air-opt-dce-with-rpo (nth 0 r1) (xa-air-fn-blkidx fn) nil)))

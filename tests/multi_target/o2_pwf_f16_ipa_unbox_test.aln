@@ -677,8 +677,19 @@
          (fa3 (check-alloc-linear st-exe "bench-ufp-calls" 256 1024))
          (fa4 (check-alloc-linear st-exe "bench-rmv-ret" 256 1024))
          (fa5 (check-alloc-linear st-exe "bench-ipa-rej" 512 2048))
-         (fa6 (check-alloc-linear st-exe "bench-ipa-hub" 256 1024)))
-    (+ (+ (+ (+ f-tri f1) (+ f2 f3)) (+ (+ f4 f5) (+ (+ f6 fem) f7))) (+ (+ fa1 fa2) (+ (+ fa3 fa4) (+ fa5 fa6))))))
+         (fa6 (check-alloc-linear st-exe "bench-ipa-hub" 256 1024))
+         (rw96 (sh/exec-cmd (list st-exe "--call" "xa-o2r2-w96-selftest-cli" "--" "unit") ""))
+         (fw96 (ck (and (fx= (at rw96 0) 0) (s/contains (at rw96 1) "W96_UNIT_OK"))
+                 "Wave-96 unit selftest: uiv2-const-fix, 1-block self-loop, malformed/lazy ctx, 64-vs-65 store & 64-vs-260 flow boundaries"
+                 (cat (at rw96 1) (at rw96 2))))
+         (rs1 (sh/exec-cmd (list st-exe "--gc-stats" "--call" "xa-o2r2-w96-selftest-cli" "--" "bench-fmm-stores" "256") ""))
+         (rs4 (sh/exec-cmd (list st-exe "--gc-stats" "--call" "xa-o2r2-w96-selftest-cli" "--" "bench-fmm-stores" "1024") ""))
+         (as1 (parse-kv-i64 (cat (at rs1 1) (at rs1 2)) "ALLOC_BYTES="))
+         (as4 (parse-kv-i64 (cat (at rs4 1) (at rs4 2)) "ALLOC_BYTES="))
+         (fa7 (ck (and (fx= (at rs1 0) 0) (fx= (at rs4 0) 0) (fx> as1 0) (fx> as4 0) (fx<= as4 (fx* as1 5)))
+                (cat "Big-O deterministic ALLOC_BYTES bench-fmm-stores (256->1024): " (str as1) " -> " (str as4) " B")
+                (cat (at rs1 1) (cat (at rs1 2) (cat (at rs4 1) (at rs4 2)))))))
+    (+ (+ (+ (+ f-tri f1) (+ f2 f3)) (+ (+ f4 f5) (+ (+ f6 fem) f7))) (+ (+ (+ fa1 fa2) (+ fa3 fa4)) (+ (+ fa5 fa6) (+ fw96 fa7))))))
 
 ;; Entry point: runs all 3 -O2 optimizer wave suites cleanly inside a temp directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
