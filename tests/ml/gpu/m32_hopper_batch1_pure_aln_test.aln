@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/gpu/m32_hopper_batch1_pure_aln_test.aln -- Pure-Alien Hopper sm_90a Batch 1 verification.
 ;;;
-;;; Verifies all 43 Pure-Alien Batch 1 Hopper sm_90a kernels and all 16 alien_h100_* C-ABI exports:
-;;;   1. Explicit --caps none compilation check over all 9 pure Batch 1 .aln modules.
-;;;   2. Structural PTX 8.5 invariants across all 5 Batch 1 modules (43 entries, Hopper ISA).
-;;;   3. Live ptxas -arch=sm_90a -v audit (43 entries + 10 outlined FP64 helpers, 0 spills, 0 stack).
+;;; Verifies all 44 Pure-Alien Batch 1 Hopper sm_90a kernels and all 16 alien_h100_* C-ABI exports:
+;;;   1. Explicit --caps none compilation check over all 10 pure Batch 1 .aln modules.
+;;;   2. Structural PTX 8.5 invariants across all 6 Batch 1 modules (44 entries, Hopper ISA).
+;;;   3. Live ptxas -arch=sm_90a -v audit (44 entries + 10 outlined FP64 helpers, 0 spills, 0 stack).
 ;;;   4. Production Makefile build of libalien_h100_batch1.so + h100_batch1_sanity, exact 16-symbol
 ;;;      ELF export check, DF_1_NODELETE check, unlinked dlclose worker pthread test, and 50+
 ;;;      timeout-guarded ABI/dispatch/TMA/SMEM/memset/fault/deferred-cancel checks.
@@ -393,8 +393,8 @@
        "  for (int i=0; i<=1040; i++) { float x=-0.1f*i, ref=expf(x), got=cw_expf_neg(x); uint32_t d=f2u(ref)>f2u(got)?f2u(ref)-f2u(got):f2u(got)-f2u(ref); CHK(d<=1u, 684); }\n"
        "  for (int i=0; i<6; i++) { float x=u2f(sub_pts[i]), ref=expf(x), got=cw_expf_neg(x); uint32_t d=f2u(ref)>f2u(got)?f2u(ref)-f2u(got):f2u(got)-f2u(ref); CHK(d<=1u, 6841); }\n"
        "  CHK(cw_expf_neg(-INFINITY)==0.0f && isnan(cw_expf_neg(NAN)) && f2u(3.0f*0.044715f)==0x3E095D4Eu, 685);\n"
-       "  /* Verify ALL 43/43 unique Batch 1 kernels were dispatched & loaded from strictly 5 CUlibrary modules! */\n"
-       "  CHK(fake_b1_stat(6) == 43 && fake_b1_stat(0) == 5, 69);\n"
+       "  /* Verify ALL 43/43 unique Batch 1 kernels were dispatched & loaded from 6 CUlibrary modules (incl. GIR fast SwiGLU)! */\n"
+       "  CHK(fake_b1_stat(6) == 43 && fake_b1_stat(0) == 6, 69);\n"
        "  /* 7. Non-sm_90a & CUDA<12.5 return 801 (cudaErrorNotSupported) */\n"
        "  fake_b1_cfg(8,0,12080,0,0,0,0);\n"
        "  CHK(alien_h100_swiglu_fwd(A,NULL,C,8,256,0,0,st)==801, 70);\n"
@@ -534,8 +534,9 @@
         (check-caps-none alien-bin
           (list "lib/ml/h100_b1_common.aln" "lib/ml/h100_b1_banded_f64.aln" "lib/ml/h100_b1_flash_decode.aln"
                 "lib/ml/h100_b1_fp8_wgmma.aln" "lib/ml/h100_b1_fp8.aln" "lib/ml/h100_b1_qkv_rope.aln"
-                "lib/ml/h100_b1_swiglu.aln" "lib/ml/h100_b1_kvq.aln" "ext/ml/hopper/h100_b1_host_util.aln"))
-        (print "[PASS] m32 --caps none verified on all 9 pure Batch 1 modules"))
+                "lib/ml/h100_b1_swiglu.aln" "ext/ml/hopper/h100_b1_swiglu_fast.aln"
+                "lib/ml/h100_b1_kvq.aln" "ext/ml/hopper/h100_b1_host_util.aln"))
+        (print "[PASS] m32 --caps none verified on all 10 pure Batch 1 modules"))
       (print "[SKIP] m32 alien binary not found; skipping --caps none check"))
     (let ((re (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/hopper/emit_h100_b1_ptx.aln" "--emit-ptx" d) nil)))
       (check! (cat "emit_h100_b1_ptx failed: " (at re 2)) (fx= (at re 0) 0)))
@@ -552,8 +553,9 @@
         (verify-ptxas-one ptxas d "h100_b1_fp8" 9 0)
         (verify-ptxas-one ptxas d "h100_b1_qkv_rope" 11 0)
         (verify-ptxas-one ptxas d "h100_b1_swiglu" 13 2)
+        (verify-ptxas-one ptxas d "h100_b1_swiglu_fast" 1 0)
         (verify-ptxas-one ptxas d "h100_b1_kvq" 4 4)
-        (print "[PASS] m32 ptxas -arch=sm_90a -v (43 entries + 10 outlined f64, 0 spills, 0 stack)"))
+        (print "[PASS] m32 ptxas -arch=sm_90a -v (44 entries + 10 outlined f64, 0 spills, 0 stack)"))
       (print "[SKIP] m32 ptxas not found; skipping cubin audit"))
     (let ((cc-bin (sh/which "cc"))
           (make-bin (sh/which "make")))
