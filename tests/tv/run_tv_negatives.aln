@@ -42,7 +42,7 @@
              (s/trim (at r 1))
              (let* ((od (sh/path-join td "oleans")) (tv-dir (sh/path-join root "bench/verify/tv"))
                     (_m (sh/exec-cmd (list "mkdir" "-p" "--" od) "")))
-               (build-oleans lean-bin tv-dir od (list "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+               (build-oleans lean-bin tv-dir od (list "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvElfObj" "TvCompose"))
                od)))
          (ext-od (sh/path-join td "oleans_ext"))
          (tv-dir (sh/path-join root "bench/verify/tv"))
@@ -184,11 +184,19 @@
         ((and (pairp (car items)) (equal (nth 0 (car items)) nm) (numberp (nth 1 (car items)))) (nth 1 (car items)))
         (t (find-sym-va (cdr items) nm))))
 
+;; Find the first user function `xfn_*` VA in `symtab` for dynamic ELF tamper tests.
+(def- find-first-xfn-va ((items any)) -> i64
+  (cond ((not (pairp items)) -1)
+        ((and (pairp (car items)) (stringp (nth 0 (car items))) (fx>= (len (nth 0 (car items))) 4)
+              (equal (sub (nth 0 (car items)) 0 4) "xfn_") (numberp (nth 1 (car items)))) (nth 1 (car items)))
+        (t (find-first-xfn-va (cdr items)))))
+
 (def- resolve-xfn1-file-off ((img-p str)) -> i64 (!fs-ro !try)
   (let* ((sx (car (parse-lisp (read-file img-p))))
          (st (let ((xs (cdr sx)))
                (cond ((and (pairp xs) (pairp (nth 4 xs)) (eq (car (nth 4 xs)) 'symtab)) (cdr (nth 4 xs))) (t nil))))
-         (va (find-sym-va st "xfn_1")))
+         (va0 (find-sym-va st "xfn_1"))
+         (va (if (fx> va0 4194304) va0 (find-first-xfn-va st))))
     (if (fx> va 4194304) (fx- va 4194304) -1)))
 
 ;; Gate A Native Binder & Provenance Negatives (M24a, M26b, M30a wrong-goal + sorry, M30b, R3 C4 branch/width, H4 bad-data)!
@@ -210,8 +218,11 @@
          (img-p (sh/path-join dump-d "tv_x64_img.sexp"))
          (dat-p (sh/path-join dump-d "tv_x64_data.sexp"))
          (gas-p (sh/path-join dump-d "tv_x64_user.s"))
+         (met-p (sh/path-join dump-d "tv_meta.sexp"))
+         (lmd-p (sh/path-join dump-d "tv_lmod.sexp"))
+         (hmd-p (sh/path-join dump-d "tv_hmod_src.sexp"))
          ;; MATCHED POSITIVE: unmodified binary MUST pass `--check-x64-bind` exit 0 FIRST!
-         (r-pos (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-p) ""))
+         (r-pos (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-p met-p lmd-p hmd-p) ""))
          (_okpos (if (fx= (at r-pos 0) 0) (print "[POS x64-bind] unmodified binary passed --check-x64-bind exit 0")
                    (error (cat "baseline x64-bind failed: " (at r-pos 2)))))
          (elf-bytes (read-file elf-p))
@@ -220,34 +231,34 @@
          ;; M24a: dynamically resolved 1-byte flip inside `xfn_1` `.text`!
          (elf-m24a (sh/path-join td "pos_x64_m24a"))
          (_w24a (write-file elf-m24a (flip-byte-at elf-bytes (fx+ xfn1-off 2))))
-         (r-m24a (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-m24a rt-p img-p dat-p gas-p) ""))
+         (r-m24a (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-m24a rt-p img-p dat-p gas-p met-p lmd-p hmd-p) ""))
          (_c24a (if (fx= (at r-m24a 0) 1) (print "[KILL M24a] dynamically-resolved xfn_1 .text flip rejected exit 1") (error "M24a escaped")))
          ;; M26b: 1-byte flip inside REFERENCED USER string literal `"tv-user-m26b-literal"` in `.data`!
          (ustr-off (s/index-of elf-bytes "tv-user-m26b-literal"))
          (_okstr (if (fx> ustr-off 0) t (error "could not locate user literal tv-user-m26b-literal in ELF .data")))
          (elf-m26b (sh/path-join td "pos_x64_m26b"))
          (_w26b (write-file elf-m26b (flip-byte-at elf-bytes ustr-off)))
-         (r-m26b (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-m26b rt-p img-p dat-p gas-p) ""))
+         (r-m26b (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-m26b rt-p img-p dat-p gas-p met-p lmd-p hmd-p) ""))
          (_c26b (if (fx= (at r-m26b 0) 1) (print "[KILL M26b] referenced user literal .data flip rejected exit 1") (error "M26b escaped")))
          ;; R3 C4a: mutated local GAS branch (`jne .L...` -> `jne xfn_1`, within 1024 B!)
          (gas-txt (read-file gas-p))
          (gas-br (sh/path-join td "bad_br.s"))
          (_wbr (write-file gas-br (s/replace-all gas-txt "jne .L" "jne xfn_1 # .L")))
-         (r-br (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-br) ""))
+         (r-br (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-br met-p lmd-p hmd-p) ""))
          (_cbr (if (fx= (at r-br 0) 1) (print "[KILL R3-C4-branch] GAS local branch target tamper rejected exit 1") (error "R3 C4 branch escaped")))
          ;; R3 C4b: mutated GAS operand width (`test rdi, 7` -> `test edi, 7`)
          (gas-w (sh/path-join td "bad_w.s"))
          (_ww (write-file gas-w (s/replace-all gas-txt "test rdi, 7" "test edi, 7")))
-         (r-w (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-w) ""))
+         (r-w (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p dat-p gas-w met-p lmd-p hmd-p) ""))
          (_cw (if (fx= (at r-w 0) 1) (print "[KILL R3-C4-width] GAS 64->32 width tamper rejected exit 1") (error "R3 C4 width escaped")))
          ;; R3 H4 + R4-M2: corrupted `tv_x64_data.sexp` AND non-list `(udata 123)` fail closed exit 1!
          (bad-dat (sh/path-join td "bad_data.sexp"))
          (_wbd (write-file bad-dat "CORRUPTED_GARBAGE(((\n"))
-         (r-bd (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p bad-dat gas-p) ""))
+         (r-bd (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p bad-dat gas-p met-p lmd-p hmd-p) ""))
          (_cbd (if (fx= (at r-bd 0) 1) (print "[KILL R3-H4-data] corrupted tv_x64_data.sexp rejected exit 1") (error "R3 H4 bad-data escaped")))
          (nonlist-dat (sh/path-join td "nonlist_data.sexp"))
          (_wnld (write-file nonlist-dat "(tv-x64-data-v1 (udata 123))\n"))
-         (r-nld (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p nonlist-dat gas-p) ""))
+         (r-nld (sh/exec-cmd (list alien-tv "--check-x64-bind" elf-p rt-p img-p nonlist-dat gas-p met-p lmd-p hmd-p) ""))
          (_cnld (if (fx= (at r-nld 0) 1) (print "[KILL R4-M2-udata] non-list (udata 123) rejected exit 1") (error "R4-M2 non-list udata escaped")))
          ;; M30a (sorry-free kernel-valid WRONG GOAL control!): invoke PRODUCTION `alien-tv --check-cert-goal`!
          (m30a-wg (sh/path-join td "TvCertWrongGoal.lean"))
@@ -320,7 +331,7 @@
          (_cr7tvc (if (not (fx= (at rr7tvc 0) 0)) (print "[KILL R7-C1-rv] run_verify.aln --audit-lean-file rejected TvCert.lean Char-literal bypass") (error "R7-C1 run_verify escaped")))
          ;; Panel C R7-M1 & Panel A R7-L2: multiline `(import\n  ...)` and same-line 2nd `(import ...)` rejected by `--check-tcb-closure --strict`!
          (tcb-chk-r (sh/exec-cmd (list alien-tv "--check-tcb-closure" "--strict") ""))
-         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 25-file closure") (error "stock TCB closure failed")))
+         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 29-file closure") (error "stock TCB closure failed")))
          ;; M30a-sorry: forged sorry rejected by run_verify.aln!
          (m30a-sr (sh/path-join td "TvCert.lean"))
          (_wsr (write-file m30a-sr "import TvSemantics\ntheorem tv_cert_main : True := by sorry\n#print axioms tv_cert_main\n"))
@@ -552,17 +563,11 @@
          (_csel (if (fx= (at rsel 0) 0) (print "[POS R7-L4-x64-sel] x86-64 (if (fx< x 5) 100 200) certified exit 0") (error (cat "R7-L4 x64-sel failed: " (at rsel 2) (at rsel 1))))))
     t))
 
-;; Round 8 comprehensive regressions (Panels A, B, C):
-;; R8-PA-C1 (xclo_*/xa_exports_table 5 tampers), R8-PB-C1/PA-L1/PA-L4 (rsp/caller-frame/reserved/non-num regs),
-;; R8-PC-H1 (Wasm32 65536-page limit), R8-PC-M2 (strict import AST), R8-PB-L1/PA-L5 (prefix + RefinesModH2L),
-;; R8-PC-M7 (--verify-compile-fn narrowing), and R8-PA-L2/L3 (inlined --wasm-no-eh leaf + string len positives)!
-(def- run-round8-regressions ((root str) (td str) (lean-bin str)) -> bool (!io !fs !exec !try)
+;; Round 8 part 1: R8-PA-C1 (xclo_*/xa_exports_table 5 tampers), R8-PC-H1 (Wasm32 65536-page limit),
+;; R8-PB-L1/PA-L5 (prefix + RefinesModH2L cert-goal guards), and R8-PC-M2 (strict import AST).
+(def- run-round8-xclo-and-wasm ((root str) (td str) (r8d str)) -> bool (!io !fs !exec !try)
   (let* ((alien (sh/path-join root "build/alien"))
          (alien-tv (sh/path-join root "build/alien-tv"))
-         (alien-run (sh/path-join root "build/alien-run"))
-         (lib-d (sh/path-join root "lib"))
-         (node (sh/which "node"))
-         (r8d (sh/path-join td "r8_reg"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" (sh/path-join r8d "bd")) ""))
          ;; 1. R8-PA-C1: compile 2-fn x86-64 ELF (`g`=111, `main`=222) and verify 5 xclo/exports tampers are ALL KILLED!
          (xsrc (sh/path-join r8d "xclo_src.aln"))
@@ -573,8 +578,9 @@
          (_okx (if (fx= (at rcx 0) 0) t (error (cat "R8 xclo compile failed: " (at rcx 2)))))
          (xrt (sh/path-join xbd "tv_x64_rt_air.sexp")) (ximg (sh/path-join xbd "tv_x64_img.sexp"))
          (xdat (sh/path-join xbd "tv_x64_data.sexp")) (xgas (sh/path-join xbd "tv_x64_user.s"))
-         (xmeta (sh/path-join xbd "tv_meta.sexp"))
-         (r-xpos (sh/exec-cmd (list alien-tv "--check-x64-bind" xelf xrt ximg xdat xgas xmeta) ""))
+         (xmeta (sh/path-join xbd "tv_meta.sexp")) (xlmod (sh/path-join xbd "tv_lmod.sexp"))
+         (xhmod (sh/path-join xbd "tv_hmod_src.sexp"))
+         (r-xpos (sh/exec-cmd (list alien-tv "--check-x64-bind" xelf xrt ximg xdat xgas xmeta xlmod xhmod) ""))
          (_okxp (if (fx= (at r-xpos 0) 0) (print "[POS R8-PA-C1] unmodified 2-fn x86-64 binary passed --check-x64-bind exit 0")
                   (error (cat "R8-PA-C1 positive failed: " (at r-xpos 2)))))
          ;; Build 5 byte-consistent xclo/exports tampered ELF+data+drefs fixtures via python3
@@ -599,32 +605,26 @@
                 "  (r8d/f'elf_{name}.bin').write_bytes(b)\n"
                 "  (r8d/f'dat_{name}.sexp').write_text(dat_s)\n"
                 "c1, c2, f1, f2, et = syms['xclo_1'], syms['xclo_2'], syms['xfn_1'], syms['xfn_2'], syms['xa_exports_table']\n"
-                "# (a) swap xclo_1 and xclo_2 code-VA in BOTH ELF and tv_x64_data.sexp\n"
                 "d_sw = dat0.replace('(0 \"xclo_1\") (46 10272) (47 \"xfn_1\")', '(0 \"xclo_1\") (46 10272) (47 \"xfn_2\")', 1)\n"
                 "d_sw = d_sw.replace('(0 \"xclo_2\") (46 10272) (47 \"xfn_2\")', '(0 \"xclo_2\") (46 10272) (47 \"xfn_1\")', 1)\n"
                 "write_t('swap_code', [(c1+8, f2), (c2+8, f1)], d_sw)\n"
-                "# (b) tamper xclo_2 arity 0 -> 1 in ELF + data\n"
                 "write_t('arity', [(c2+16, 1)], dat0.replace('(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 0)', '(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 1)', 1))\n"
-                "# (c) tamper xclo_2 nenv 0 -> 1 in ELF + data\n"
                 "write_t('nenv', [(c2+24, 1)], dat0.replace('(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 0) (46 0)', '(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 0) (46 1)', 1))\n"
-                "# (d) tamper xclo_2 self 7 -> 0 in ELF + data\n"
                 "write_t('self', [(c2+32, 0)], dat0.replace('(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 0) (46 0) (46 7)', '(0 \"xclo_2\") (46 10272) (47 \"xfn_2\") (46 0) (46 0) (46 0)', 1))\n"
-                "# (e) swap xa_exports_table name->closure binding (`main` -> `xclo_1`) in ELF + data\n"
                 "write_t('exp_swap', [(et+24+8, c1)], dat0.replace('(47 \"xen_2\") (47 \"xclo_2\")', '(47 \"xen_2\") (47 \"xclo_1\")', 1))\n"
-                "# Also emit Section 5 Wasm32 65537-page invalid & 65536-page valid binaries for R8-PC-H1!\n"
                 "(r8d/'mem65537.wasm').write_bytes(bytes([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00, 0x05,0x06,0x01,0x01,0x01,0x81,0x80,0x04]))\n"
                 "(r8d/'mem65536.wasm').write_bytes(bytes([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00, 0x05,0x06,0x01,0x01,0x01,0x80,0x80,0x04]))\n")))
          (rpy (sh/exec-cmd (list "python3" py-xclo r8d) ""))
          (_okpy (if (fx= (at rpy 0) 0) t (error (cat "R8 fixture gen failed: " (at rpy 2)))))
-         (r-x1 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_swap_code.bin") xrt ximg (sh/path-join r8d "dat_swap_code.sexp") xgas xmeta) ""))
+         (r-x1 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_swap_code.bin") xrt ximg (sh/path-join r8d "dat_swap_code.sexp") xgas xmeta xlmod xhmod) ""))
          (_cx1 (if (fx= (at r-x1 0) 1) (print "[KILL R8-PA-C1a-xclo-code] swapped xclo_* code-VA rejected exit 1") (error "R8-PA-C1a escaped")))
-         (r-x2 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_arity.bin") xrt ximg (sh/path-join r8d "dat_arity.sexp") xgas xmeta) ""))
+         (r-x2 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_arity.bin") xrt ximg (sh/path-join r8d "dat_arity.sexp") xgas xmeta xlmod xhmod) ""))
          (_cx2 (if (fx= (at r-x2 0) 1) (print "[KILL R8-PA-C1b-xclo-arity] tampered xclo_* arity rejected exit 1") (error "R8-PA-C1b escaped")))
-         (r-x3 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_nenv.bin") xrt ximg (sh/path-join r8d "dat_nenv.sexp") xgas xmeta) ""))
+         (r-x3 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_nenv.bin") xrt ximg (sh/path-join r8d "dat_nenv.sexp") xgas xmeta xlmod xhmod) ""))
          (_cx3 (if (fx= (at r-x3 0) 1) (print "[KILL R8-PA-C1c-xclo-nenv] tampered xclo_* nenv rejected exit 1") (error "R8-PA-C1c escaped")))
-         (r-x4 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_self.bin") xrt ximg (sh/path-join r8d "dat_self.sexp") xgas xmeta) ""))
+         (r-x4 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_self.bin") xrt ximg (sh/path-join r8d "dat_self.sexp") xgas xmeta xlmod xhmod) ""))
          (_cx4 (if (fx= (at r-x4 0) 1) (print "[KILL R8-PA-C1d-xclo-self] tampered xclo_* self rejected exit 1") (error "R8-PA-C1d escaped")))
-         (r-x5 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_exp_swap.bin") xrt ximg (sh/path-join r8d "dat_exp_swap.sexp") xgas xmeta) ""))
+         (r-x5 (sh/exec-cmd (list alien-tv "--check-x64-bind" (sh/path-join r8d "elf_exp_swap.bin") xrt ximg (sh/path-join r8d "dat_exp_swap.sexp") xgas xmeta xlmod xhmod) ""))
          (_cx5 (if (fx= (at r-x5 0) 1) (print "[KILL R8-PA-C1e-exports-swap] swapped xa_exports_table binding rejected exit 1") (error "R8-PA-C1e escaped")))
          ;; 2. R8-PC-H1: Wasm32 Section 5 65537-page rejected vs 65536-page accepted by production `--check-wasm-bin`!
          (r-m65537 (sh/exec-cmd (list alien-tv "--check-wasm-bin" (sh/path-join r8d "mem65537.wasm")) ""))
@@ -652,8 +652,16 @@
          (_ci2 (if (fx= (at ri2 0) 1) (print "[KILL R8-PC-M2b-unk-kw] unknown import keyword rejected exit 1") (error "R8-PC-M2b escaped")))
          (_wi3 (write-file rv-p (cat rv-orig "\n(import str . foo)\n")))
          (ri3 (sh/exec-cmd (list sc-tv "--check-tcb-closure" "--strict") ""))
-         (_ci3 (if (fx= (at ri3 0) 1) (print "[KILL R8-PC-M2c-dotted] improper dotted import list rejected exit 1") (error "R8-PC-M2c escaped")))
-         ;; 5. R8-PB-C1 + R8-PA-L1 + R8-PA-L4: live converter rejections for rsp writes/pivots, return-addr/caller-frame overwrites, reserved regs, non-numeric a64 reg!
+         (_ci3 (if (fx= (at ri3 0) 1) (print "[KILL R8-PC-M2c-dotted] improper dotted import list rejected exit 1") (error "R8-PC-M2c escaped"))))
+    t))
+
+;; Round 8 part 2: R8-PB-C1/PA-L1/PA-L4 converter guards, R8-PC-M7 `--verify-compile-fn` narrowing,
+;; and R8-PA-L2/L3 inlined `--wasm-no-eh` leaf + dynamic string len positives.
+(def- run-round8-conv-and-positives ((root str) (td str) (r8d str) (lean-bin str)) -> bool (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-d (sh/path-join root "lib"))
+         (node (sh/which "node"))
          (cv-d (sh/path-join td "r7_conv"))
          (r8-cv (sh/path-join cv-d "run_r8_conv.aln"))
          (_w8c (write-file r8-cv
@@ -674,15 +682,10 @@
                 "    0))\n")))
          (r8cr (sh/exec-cmd (list alien-run "--lib-dir" lib-d r8-cv) ""))
          (_c8c (if (fx= (at r8cr 0) 0) (print (s/trim (at r8cr 1))) (error (cat "R8 conv test failed: " (at r8cr 2) (at r8cr 1)))))
-         ;; 6. R8-PC-M7: `--verify-compile-fn selected` narrows `TvCert.lean` `certifiedExports` & `userFnMap` strictly to `selected`!
-         (p-sel2 (sh/path-join r8d "r8_sel2.aln"))
-         (w-sel2 (sh/path-join r8d "r8_sel2.wasm"))
-         (c-sel2 (sh/path-join r8d "r8_sel2_cert"))
+         (p-sel2 (sh/path-join r8d "r8_sel2.aln")) (w-sel2 (sh/path-join r8d "r8_sel2.wasm")) (c-sel2 (sh/path-join r8d "r8_sel2_cert"))
          (_ws2 (write-file p-sel2
-                 (cat "(def selected ((x i64)) -> i64 (fx+ x 1))\n"
-                      "(def sibling ((x i64)) -> i64 (fx+ x 2))\n"
-                      "(export-c \"selected\" selected ((x i64)) -> i64)\n"
-                      "(export-c \"sibling\" sibling ((x i64)) -> i64)\n")))
+                 (cat "(def selected ((x i64)) -> i64 (fx+ x 1))\n(def sibling ((x i64)) -> i64 (fx+ x 2))\n"
+                      "(export-c \"selected\" selected ((x i64)) -> i64)\n(export-c \"sibling\" sibling ((x i64)) -> i64)\n")))
          (rs2 (sh/exec-cmd (list alien-tv "--verify-compile" "-O2" "--caps" "none" "--strict-types" "--target" "wasm32"
                                  "--lib" "--verify-compile-fn" "selected" "--file" p-sel2 "--out-obj" w-sel2
                                  "--tv-emit-cert" c-sel2 "--tv-lean" lean-bin) ""))
@@ -693,20 +696,16 @@
                          (fx< (s/index-of c-txt "\"sibling\"") (s/index-of c-txt "certifiedExports :=")))
                   (print "[POS R8-PC-M7-narrow] --verify-compile-fn selected narrowed certifiedExports & userFnMap (sibling excluded)")
                   (error "R8-PC-M7 certificate was not narrowed to selected!")))
-         ;; 7. R8-PA-L2 & R8-PA-L3 matched positives: inlined `--wasm-no-eh --lib` leaf + dynamic non-empty string len (`"x"`/`"abcd"` and `"hello"`/`"worlds!"`)!
-         (p-inl (sh/path-join r8d "r8_inlined.aln"))
-         (w-inl (sh/path-join r8d "r8_inlined.wasm"))
+         (p-inl (sh/path-join r8d "r8_inlined.aln")) (w-inl (sh/path-join r8d "r8_inlined.wasm"))
          (_winl (write-file p-inl "(def f ((x i64)) -> i64 (if (fx< x 5) 100 200))\n(export-c \"f\" f ((x i64)) -> i64)\n"))
          (rinl (sh/exec-cmd (list alien-tv "--verify-compile" "-O2" "--caps" "none" "--strict-types" "--target" "wasm32"
                                   "--wasm-no-eh" "--lib" "--file" p-inl "--out-obj" w-inl "--tv-lean" lean-bin) ""))
          (_cinl (if (fx= (at rinl 0) 0) t (error (cat "R8-PA-L2 inlined --wasm-no-eh --lib failed: " (at rinl 2) (at rinl 1)))))
-         (p-str (sh/path-join r8d "r8_str_pos.aln"))
-         (w-str (sh/path-join r8d "r8_str_pos.wasm"))
+         (p-str (sh/path-join r8d "r8_str_pos.aln")) (w-str (sh/path-join r8d "r8_str_pos.wasm"))
          (_wstr (write-file p-str
                   (cat "(def slen0 ((n i64)) -> i64 (let ((s (if (fx= n 0) \"x\" \"abcd\"))) (len s)))\n"
                        "(def slen1 ((n i64)) -> i64 (len (if (fx= n 0) \"hello\" \"worlds!\")))\n"
-                       "(export-c \"slen0\" slen0 ((n i64)) -> i64)\n"
-                       "(export-c \"slen1\" slen1 ((n i64)) -> i64)\n")))
+                       "(export-c \"slen0\" slen0 ((n i64)) -> i64)\n(export-c \"slen1\" slen1 ((n i64)) -> i64)\n")))
          (rstr (sh/exec-cmd (list alien-tv "--verify-compile" "-O2" "--caps" "none" "--strict-types" "--target" "wasm32"
                                   "--lib" "--file" p-str "--out-obj" w-str "--tv-lean" lean-bin) ""))
          (_cstr (if (fx= (at rstr 0) 0) t (error (cat "R8-PA-L3 string len positives failed: " (at rstr 2) (at rstr 1)))))
@@ -721,6 +720,12 @@
                  (print "[POS R8-PA-L2/L3] inlined --wasm-no-eh leaf (100/200) + dynamic string len (1/4/5/7) certified & Node-verified!")
                  (error (cat "R8 Node positive check failed: " (at rn8 2) (at rn8 1))))))
     t))
+
+;; Round 8 comprehensive regressions (Panels A, B, C).
+(def- run-round8-regressions ((root str) (td str) (lean-bin str)) -> bool (!io !fs !exec !try)
+  (let ((r8d (sh/path-join td "r8_reg")))
+    (run-round8-xclo-and-wasm root td r8d)
+    (run-round8-conv-and-positives root td r8d lean-bin)))
 
 ;; Round 9 regression harness:
 ;; - R9-PC-H1: reserved Wasm 2.0 SIMD128 opcodes (`0x9a`, `0xaf`, `0x100`) rejected & `0x9b` accepted (Alien + Node parity!)
@@ -950,13 +955,14 @@
          (_ok1 (if (fx= (at rc1 0) 0) t (error "binder soundness compile1 failed")))
          (rt1 (sh/path-join bd1 "tv_x64_rt_air.sexp")) (img1 (sh/path-join bd1 "tv_x64_img.sexp"))
          (dat1 (sh/path-join bd1 "tv_x64_data.sexp")) (gas1 (sh/path-join bd1 "tv_x64_user.s"))
-         (met1 (sh/path-join bd1 "tv_meta.sexp"))
-         (rpos1 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas1 met1) ""))
+         (met1 (sh/path-join bd1 "tv_meta.sexp")) (lmd1 (sh/path-join bd1 "tv_lmod.sexp"))
+         (hmd1 (sh/path-join bd1 "tv_hmod_src.sexp"))
+         (rpos1 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas1 met1 lmd1 hmd1) ""))
          (_cpos1 (if (fx= (at rpos1 0) 0) (print "[POS bind-snd] baseline 2-fn+str ELF passed --check-x64-bind") (error "bind-snd pos1 failed")))
          (gtxt (read-file gas1)) (i2 (s/index-of gtxt "\nxfn_2:"))
          (gas-tr (sh/path-join sd "gas_trunc.s"))
          (_wgtr (write-file gas-tr (if (fx> i2 0) (sub gtxt 0 (fx+ i2 1)) (error "missing xfn_2 in gas"))))
-         (rgtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas-tr met1) ""))
+         (rgtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas-tr met1 lmd1 hmd1) ""))
          (_cgtr (if (fx= (at rgtr 0) 1) (print "[KILL gas-omit-fn] truncated tv_x64_user.s missing xfn_2.. rejected exit 1") (error "gas-omit-fn escaped!")))
          ;; Tamper ELF string bytes + empty udata () AND truncated xstr udata
          (eb1 (read-file elf1)) (so1 (s/index-of eb1 "tv-snd-secret-str"))
@@ -964,14 +970,14 @@
          (_we1t (write-file elf1-t (flip-byte-at eb1 so1)))
          (dat-emp (sh/path-join sd "dat_empty.sexp"))
          (_wde (write-file dat-emp "(tv-x64-data-v1 (udata ()) (rtdata ()))\n"))
-         (rde (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-emp gas1 met1) ""))
+         (rde (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-emp gas1 met1 lmd1 hmd1) ""))
          (_cde (if (fx= (at rde 0) 1) (print "[KILL udata-empty-bypass] tampered ELF string + empty udata rejected exit 1") (error "udata-empty-bypass escaped!")))
          (dtxt (read-file dat1)) (ds-pos (s/index-of dtxt "\"tv-snd-secret-str\""))
          (d-pre (sub dtxt 0 ds-pos)) (d-xstr (s/last-index-of d-pre "(0 \"xstr_"))
          (d-tail (sub dtxt ds-pos (len dtxt))) (d-nxt (s/index-of d-tail "(0 \""))
          (dat-tr (sh/path-join sd "dat_trunc.sexp"))
          (_wdtr (write-file dat-tr (cat (sub dtxt 0 d-xstr) (sub d-pre d-xstr (fx+ d-xstr 13)) " (46 10256) " (sub d-tail d-nxt (len d-tail)))))
-         (rdtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-tr gas1 met1) ""))
+         (rdtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-tr gas1 met1 lmd1 hmd1) ""))
          (_cdtr (if (fx= (at rdtr 0) 1) (print "[KILL udata-xstr-trunc] tampered ELF string + truncated xstr udata rejected exit 1") (error "udata-xstr-trunc escaped!")))
          ;; 2. 61-bit fixnum wrap in bt-fused-p: 2-bit mask (1<<61)|(1<<35) vs 1-bit bt rdi, 35
          (src2 (sh/path-join sd "bt_wrap.aln")) (elf2 (sh/path-join sd "bt_wrap.elf"))
@@ -980,12 +986,13 @@
          (_ok2 (if (fx= (at rc2 0) 0) t (error "bt_wrap compile failed")))
          (rt2 (sh/path-join bd2 "tv_x64_rt_air.sexp")) (img2 (sh/path-join bd2 "tv_x64_img.sexp"))
          (dat2 (sh/path-join bd2 "tv_x64_data.sexp")) (gas2 (sh/path-join bd2 "tv_x64_user.s"))
-         (met2 (sh/path-join bd2 "tv_meta.sexp"))
-         (rpos2 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 gas2 met2) ""))
+         (met2 (sh/path-join bd2 "tv_meta.sexp")) (lmd2 (sh/path-join bd2 "tv_lmod.sexp"))
+         (hmd2 (sh/path-join bd2 "tv_hmod_src.sexp"))
+         (rpos2 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 gas2 met2 lmd2 hmd2) ""))
          (_cpos2 (if (fx= (at rpos2 0) 0) (print "[POS bt-fusion] unmodified Wave-2C bt binary passed --check-x64-bind") (error "bt-fusion pos failed")))
          (g2-bad (sh/path-join sd "bt_bad.s"))
          (_wg2b (write-file g2-bad (s/replace-all (read-file gas2) "mov r11, 34359738368" "mov r11, 2305843043573432320")))
-         (rg2b (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 g2-bad met2) ""))
+         (rg2b (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 g2-bad met2 lmd2 hmd2) ""))
          (_cg2b (if (fx= (at rg2b 0) 1) (print "[KILL bt-61bit-wrap] 2-bit mask 0x2000000800000000 vs 1-bit bt rejected exit 1") (error "bt-61bit-wrap escaped!")))
          ;; 3. Crafted ELF64 header with huge e_phoff = u64_max -> clean exit 1, zero LispError crash!
          (bad-elf (sh/path-join sd "huge_phoff.elf"))
@@ -994,15 +1001,15 @@
                      255 255 255 255 255 255 255 255 0 0 0 0 0 0 0 0 0 0 0 0 64 0 56 0 1 0 0 0 0 0 0 0)
                (strbuf-new 64)))
          (_wbe (write-file bad-elf bs))
-         (rbe (sh/exec-cmd (list alien-tv "--check-x64-bind" bad-elf rt1 img1 dat1 gas1 met1) ""))
+         (rbe (sh/exec-cmd (list alien-tv "--check-x64-bind" bad-elf rt1 img1 dat1 gas1 met1 lmd1 hmd1) ""))
          (_cbe (if (and (fx= (at rbe 0) 1) (fx< (s/index-of (at rbe 2) "LispError") 0))
                  (print "[KILL elf-phoff-overflow] huge e_phoff rejected cleanly exit 1 without LispError")
                  (error (cat "elf-phoff-overflow crashed or escaped: rc=" (str (at rbe 0)) " err=" (at rbe 2))))))
-    (run-binder-udata-btbl3-regressions alien-tv sd elf1 elf1-t rt1 img1 dat1 gas1 met1)))
+    (run-binder-udata-btbl3-regressions alien-tv sd elf1 elf1-t rt1 img1 dat1 gas1 met1 lmd1 hmd1)))
 
 ;; Helper for L2 (udata repeated-label sum bypass) & L3 (BTBL3 xa_bt_top_bar presence/VA check).
 (def- run-binder-udata-btbl3-regressions ((alien-tv str) (sd str) (elf1 str) (elf1-t str)
-                                          (rt1 str) (img1 str) (dat1 str) (gas1 str) (met1 str)) -> bool (!io !fs !exec !try)
+                                          (rt1 str) (img1 str) (dat1 str) (gas1 str) (met1 str) (lmd1 str) (hmd1 str)) -> bool (!io !fs !exec !try)
   (let* ((dtxt (read-file dat1))
          (ds-pos (s/index-of dtxt "\"tv-snd-secret-str\""))
          (d-pre (sub dtxt 0 ds-pos))
@@ -1017,14 +1024,14 @@
          ;; L2 attack 1: 3x repeated 16B header + tampered ELF string payload (old sum gave 48 B >= 34 B!)
          (dat-dup3 (sh/path-join sd "dat_dup3.sexp"))
          (_wd3 (write-file dat-dup3 (cat (sub dtxt 0 d-xstr) hdr16 hdr16 hdr16 (sub d-tail d-nxt (len d-tail)))))
-         (rd3 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-dup3 gas1 met1) ""))
+         (rd3 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-dup3 gas1 met1 lmd1 hmd1) ""))
          (_cd3 (if (fx= (at rd3 0) 1)
                  (print "[KILL udata-dup-sum-bypass] 3x 16B xstr header + tampered ELF payload rejected exit 1")
                  (error (cat "udata-dup-sum-bypass escaped: " (at rd3 1) (at rd3 2)))))
          ;; L2 attack 2: duplicate valid label on untampered ELF (pins duplicate-label guard independently)
          (dat-dupv (sh/path-join sd "dat_dupv.sexp"))
          (_wdv (write-file dat-dupv (cat (sub dtxt 0 d-xstr) orig-entry orig-entry (sub d-tail d-nxt (len d-tail)))))
-         (rdv (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat-dupv gas1 met1) ""))
+         (rdv (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat-dupv gas1 met1 lmd1 hmd1) ""))
          (_cdv (if (fx= (at rdv 0) 1)
                  (print "[KILL udata-dup-label] duplicate static data label rejected exit 1")
                  (error (cat "udata-dup-label escaped: " (at rdv 1) (at rdv 2)))))
@@ -1046,7 +1053,7 @@
          (_wdbt (write-file dat-bt
                   (cat (sub dtxt 0 bt-dpos) (sub d-bt-tail 0 x1-pos) "(46 1 u32)"
                        (sub d-bt-tail (fx+ x1-pos (len x1-rel)) (len d-bt-tail)))))
-         (rbt-miss (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img1 dat-bt gas1 met1) ""))
+         (rbt-miss (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img1 dat-bt gas1 met1 lmd1 hmd1) ""))
          (_cbt-miss (if (fx= (at rbt-miss 0) 1)
                       (print "[KILL btbl3-topbar-missing] BTBL3 nr=1 entry without xa_bt_top_bar in symtab rejected exit 1")
                       (error (cat "btbl3-topbar-missing escaped: " (at rbt-miss 1) (at rbt-miss 2)))))
@@ -1060,11 +1067,11 @@
          (img-bt-ok (sh/path-join sd "img_bt_ok.sexp"))
          (_wibb (write-file img-bt-bad (s/replace-all itxt "(symtab " (cat "(symtab (\"xa_bt_top_bar\" " va2 ") "))))
          (_wibo (write-file img-bt-ok (s/replace-all itxt "(symtab " (cat "(symtab (\"xa_bt_top_bar\" " va1 ") "))))
-         (rbt-bad (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-bad dat-bt gas1 met1) ""))
+         (rbt-bad (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-bad dat-bt gas1 met1 lmd1 hmd1) ""))
          (_cbt-bad (if (fx= (at rbt-bad 0) 1)
                      (print "[KILL btbl3-topbar-va] BTBL3 nr=1 entry with wrong xa_bt_top_bar VA rejected exit 1")
                      (error (cat "btbl3-topbar-va escaped: " (at rbt-bad 1) (at rbt-bad 2)))))
-         (rbt-ok (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-ok dat-bt gas1 met1) ""))
+         (rbt-ok (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-ok dat-bt gas1 met1 lmd1 hmd1) ""))
          (_cbt-ok (if (fx= (at rbt-ok 0) 0)
                     (print "[POS btbl3-topbar-va] BTBL3 nr=1 entry with matching xa_bt_top_bar VA accepted exit 0")
                     (error (cat "btbl3-topbar-va pos failed: " (at rbt-ok 1) (at rbt-ok 2))))))
@@ -1174,6 +1181,407 @@
                   (error (cat "noeh 1/2-arg node check failed: " (at rn12 2))))))
     t))
 
+;; Positive live regressions for Gaps 2, 3, 4, 5, and 6 (x64 bind fusions, i32-vec h.check, l.clz, h.is,
+;; cmovs/cmovns/js, multi-branch cond folding, BTBL3 bit-test leaves, and T2 dead rt_err_i32_rng).
+(def- run-tv-gap-pos-regressions ((root str) (td str) (lean-bin str)) -> bool (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien")) (alien-tv (sh/path-join root "build/alien-tv"))
+         (gd (sh/path-join td "gap_pos")) (_mk (sh/exec-cmd (list "mkdir" "-p" gd) ""))
+         ;; 1. Gap 3 + 4 + 5 + 6 live full --verify-compile -O2 certification + live execution!
+         (p1 (sh/path-join gd "gap3456_o2.aln")) (e1 (sh/path-join gd "gap3456_o2.elf"))
+         (_w1 (write-file p1
+                (cat "(def vlen ((v i32-vec)) -> i64 (i32-vec-len v))\n"
+                     "(def pass-v ((v i32-vec) (x i64)) -> i64 (fx+ (i32-vec-len v) x))\n"
+                     "(def f-clz ((x i64)) -> i64 (i64-clz x))\n"
+                     "(def f-sign ((x i64) (a i64) (b i64)) -> i64 (if (fx< x 0) a b))\n"
+                     "(def f-sign2 ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))\n"
+                     "(def is-s (x) (if (stringp x) 1 0))\n"
+                     "(def is-v (x) (if (i32-vecp x) 1 0))\n"
+                     "(def is-v64 (x) (if (i64-vecp x) 1 0))\n"
+                     "(def classify ((x i64)) -> i64\n"
+                     "  (cond ((fx= x 0) 10) ((fx= x 1) 20) ((fx= x 2) 30) ((fx= x 3) 40) ((fx< x 10) 50) (t 60)))\n"
+                     "(def dispatch ((x i64) (y i64)) -> i64\n"
+                     "  (cond ((fx< x 0) (fx- 0 x)) ((fx= x 0) y) ((fx= x 1) (fx+ y 10)) ((fx> x 10) (fx+ x y)) (t (fx+ x 1))))\n"
+                     "(def bit32-p ((x i64)) -> i64 (if (fx= (fxand x 4294967296) 0) 0 1))\n"
+                     "(def main () -> i64\n"
+                     "  (let ((v (i32-vec-make 5 9)))\n"
+                     "    (pass-v v\n"
+                     "      (fx+ (f-clz 16)\n"
+                     "        (fx+ (f-sign -3 10 20)\n"
+                     "          (fx+ (f-sign2 -5)\n"
+                     "            (fx+ (is-s 9)\n"
+                     "              (fx+ (is-v 9)\n"
+                     "                (fx+ (is-v64 9)\n"
+                     "                  (fx+ (classify 3) (fx+ (dispatch -7 5) (bit32-p 4294967296))))))))))))\n")))
+         (r1 (sh/exec-cmd (list alien "--verify-compile" "--tv-lean" lean-bin "-O2" "--file" p1 "--out-elf" e1) ""))
+         (_c1 (if (fx= (at r1 0) 0) t (error (cat "gap3456_o2 verify-compile failed: " (at r1 2) (at r1 1)))))
+         (rx1 (sh/exec-cmd (list e1 "--call" "main") ""))
+         (_cx1 (if (and (fx= (at rx1 0) 0) (equal (s/trim (at rx1 1)) "127"))
+                 (print "[POS gaps-3-4-5-6-o2] i32-vec h.check + l.clz + h.is + cmovs/cmovns + multi-branch cond + bit-test certified & verified (127)")
+                 (error (cat "gap3456_o2 wrong output: " (at rx1 1)))))
+         ;; 2. Gap 4 live js/jns branch + non-inlined hardware l.clz(0=64,-1=0,1=63,min_fixnum=0) certification (-O1)
+         (p2 (sh/path-join gd "gap4_js.aln")) (e2 (sh/path-join gd "gap4_js.elf"))
+         (_w2 (write-file p2
+                (cat "(def fact ((n i64)) -> i64 (if (fx<= n 1) 1 (fx* n (fact (fx- n 1)))))\n"
+                     "(def sign-route ((x i64)) -> i64 (if (fx< x 0) (fx+ 100 (fact (fx- 0 x))) (fx+ 200 (fact x))))\n"
+                     "(def f-clz ((x i64)) -> i64 (i64-clz x))\n"
+                     "(def main () -> i64\n"
+                     "  (if (and (fx= (f-clz 0) 64) (fx= (f-clz -1) 0) (fx= (f-clz 1) 63)\n"
+                     "           (fx= (f-clz (fx- -1152921504606846975 1)) 0))\n"
+                     "    (fx+ (sign-route -4) (sign-route 4))\n"
+                     "    -1))\n")))
+         (r2 (sh/exec-cmd (list alien "--verify-compile" "--tv-lean" lean-bin "-O1" "--file" p2 "--out-elf" e2) ""))
+         (_c2 (if (fx= (at r2 0) 0) t (error (cat "gap4_js verify-compile failed: " (at r2 2) (at r2 1)))))
+         (rx2 (sh/exec-cmd (list e2 "--call" "main") ""))
+         (_cx2 (if (and (fx= (at rx2 0) 0) (equal (s/trim (at rx2 1)) "348"))
+                 (print "[POS gap4-js] x86-64 sign-flag js/jns branch certified & verified (348)")
+                 (error (cat "gap4_js wrong output: " (at rx2 1)))))
+         ;; 3. Gap 2 + Gap 6: struct accessor + i64-vec loop + i32-vec-set! T2 dead rt_err_i32_rng -> --check-x64-bind + --image!
+         (p3 (sh/path-join gd "gap26_bind.aln")) (e3 (sh/path-join gd "gap26_bind.elf")) (d3 (sh/path-join gd "d3"))
+         (_mk3 (sh/exec-cmd (list "mkdir" "-p" d3) ""))
+         (_w3 (write-file p3
+                (cat "(struct Box (val i64) (tag i64))\n"
+                     "(def box-get ((b Box)) -> i64 (fx+ (box-val b) (box-tag b)))\n"
+                     "(def sum64 ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+                     "  (if (fx>= i n) acc (sum64 v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))\n"
+                     "(def fill32 ((v !i32-vec) (i i64) (n i64)) -> i32-vec\n"
+                     "  (if (fx>= i n) v (fill32 (i32-vec-set v i (fxand i 255)) (fx+ i 1) n)))\n"
+                     "(def main () -> i64\n"
+                     "  (let* ((b (make-box 10 32)) (v64 (i64-vec-make 4 5)) (v32 (fill32 (i32-vec-make 4 0) 0 4)))\n"
+                     "    (fx+ (box-get b) (fx+ (sum64 v64 0 4 0) (i32-vec-ref v32 3)))))\n")))
+         (r3 (sh/exec-cmd (list alien "--verify-ir" "--verify-ir-tv-dir" d3 "-O2" "--file" p3 "--out-elf" e3) ""))
+         (_c3 (if (fx= (at r3 0) 0) t (error (cat "gap26 compile failed: " (at r3 2)))))
+         (rb3 (sh/exec-cmd (list alien-tv "--check-x64-bind" e3
+                (sh/path-join d3 "tv_x64_rt_air.sexp") (sh/path-join d3 "tv_x64_img.sexp")
+                (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")
+                (sh/path-join d3 "tv_meta.sexp") (sh/path-join d3 "tv_lmod.sexp")
+                (sh/path-join d3 "tv_hmod_src.sexp")) ""))
+         (_cb3 (if (fx= (at rb3 0) 0)
+                 (print "[POS gaps-2-6-bind-t2] struct + i64-vec loop + T2 i32-vec-set! passed --check-x64-bind & alien-ir-verify --image")
+                 (error (cat "gap26 --check-x64-bind failed: " (at rb3 2) (at rb3 1))))))
+    t))
+
+;; Build the stream-congruence part of the binder fusion negative fixture (`run-r3-tests`, `run-r4-stream-tests`, `run-c1-tests`).
+(def- mk-binder-stream-neg-src () -> str
+  (cat "(import tv_native_bind :as nb)\n"
+       "(def- must-ok ((lbl str) (r any)) -> nil (!io)\n"
+       "  (if (car r) (print (cat \"[POS \" lbl \"] ok\")) (error (cat lbl \" rejected: \" (cdr r)))))\n"
+       "(def- must-kill ((lbl str) (r any)) -> nil (!io)\n"
+       "  (if (not (car r)) (print (cat \"[KILL \" lbl \"] \" (cdr r))) (error (cat lbl \" escaped!\"))))\n"
+       "(def- chk ((g any) (e any) (syms (map str i64))) -> any\n"
+       "  (nb/check-x64-stream-congruence g e syms (map) 4198400 4198656))\n"
+       "(def- chk-ex ((g any) (e any) (syms (map str i64)) (gvas (map i64 bool)) (end-va i64)) -> any\n"
+       "  (nb/check-x64-stream-congruence g e syms gvas 4198400 end-va))\n"
+       "(def- mk-chain-loop ((i i64) (n i64) (gva i64) (eva i64) (ga any) (ea any)) -> any\n"
+       "  (if (fx>= i n)\n"
+       "    (cons (reverse (cons (cons gva \"ret\") ga)) (reverse (cons (cons eva \"ret\") ea)))\n"
+       "    (mk-chain-loop (fx+ i 1) n (fx+ gva 5) (fx+ eva 2)\n"
+       "      (cons (cons gva \"mov rax,0x0\") ga) (cons (cons eva \"xor rax,rax\") ea))))\n"
+       "(def- run-r3-tests () -> nil (!io)\n"
+       "  (let* ((s-icf (put (put (map) \"rt_prim_oob\" 4202496) \"rt_err_i64_val\" 4202496))\n"
+       "         (s-cal (put (put (put (map) \"xfn_leaf\" 4202496) \"xfn_f64\" 4206592) \"rt_catch_barrier\" 4210688))\n"
+       "         (gvas-gpr (put (map) 4202496 t)))\n"
+       "    (must-kill \"h1-icf-mixed-trap\" (chk '((4198400 . \"mov rdi,QWORD PTR [rsi]\") (4198403 . \"cmp rdi,0x0\") (4198407 . \"je 402000\") (4198413 . \"mov rdi,0x0\") (4198418 . \"ret\"))\n"
+       "                                        '((4198400 . \"cmp QWORD PTR [rsi],0x0\") (4198404 . \"je 402000\") (4198410 . \"mov rdi,0x0\") (4198415 . \"ret\")) s-icf))\n"
+       "    (must-ok \"h2-call-r11-ret-ok\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 402000\") (4198415 . \"ret\"))\n"
+       "                                       '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 402000\") (4198412 . \"ret\")) s-cal))\n"
+       "    (must-kill \"h2-call-r11-live\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 402000\") (4198415 . \"add rax,r11\") (4198418 . \"ret\"))\n"
+       "                                       '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 402000\") (4198412 . \"add rax,r11\") (4198415 . \"ret\")) s-cal))\n"
+       "    (must-kill \"h2-call-flags-live\" (chk '((4198400 . \"mov rax,0x0\") (4198405 . \"call 402000\") (4198410 . \"je 401010\") (4198412 . \"ret\") (4198416 . \"ret\"))\n"
+       "                                         '((4198400 . \"xor rax,rax\") (4198402 . \"call 402000\") (4198407 . \"je 40100c\") (4198409 . \"ret\") (4198412 . \"ret\")) s-cal))\n"
+       "    (must-kill \"h2-call-rax-f64-live\" (chk-ex '((4198400 . \"mov rax,QWORD PTR [rdi]\") (4198403 . \"cmp rax,0x0\") (4198407 . \"call 403000\") (4198412 . \"ret\"))\n"
+       "                                              '((4198400 . \"cmp QWORD PTR [rdi],0x0\") (4198404 . \"call 403000\") (4198409 . \"ret\")) s-cal gvas-gpr 4198656))\n"
+       "    (must-ok \"h2-call-rax-gpr-ok\" (chk-ex '((4198400 . \"mov rax,QWORD PTR [rdi]\") (4198403 . \"cmp rax,0x0\") (4198407 . \"call 402000\") (4198412 . \"ret\"))\n"
+       "                                          '((4198400 . \"cmp QWORD PTR [rdi],0x0\") (4198404 . \"call 402000\") (4198409 . \"ret\")) s-cal gvas-gpr 4198656))\n"
+       "    (must-kill \"h2-call-catch-barrier\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 404000\") (4198415 . \"ret\"))\n"
+       "                                            '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 404000\") (4198412 . \"ret\")) s-cal))\n"
+       "    (must-kill \"m1-gas-overhang-jmp\" (chk-ex '((4198400 . \"mov rax,0x0\") (4198405 . \"mov rcx,0x0\") (4198410 . \"test rax,rax\") (4198413 . \"jmp 401012\") (4198420 . \"ret\"))\n"
+       "                                             '((4198400 . \"xor rax,rax\") (4198402 . \"xor rcx,rcx\") (4198404 . \"test rax,rax\") (4198407 . \"jmp 401012\") (4198412 . \"ret\")) (put s-cal \"rt_over\" 4198418) (map) 4198416))\n"
+       "    (must-kill \"m1-unmapped-ext-jmp\" (chk '((4198400 . \"jmp 409999\") (4198405 . \"ret\")) '((4198400 . \"jmp 409999\") (4198405 . \"ret\")) s-cal))\n"
+       "    (let ((ch (mk-chain-loop 0 600 4198400 4198400 nil nil)))\n"
+       "      (must-ok \"m2-on-memo-600\" (chk-ex (car ch) (cdr ch) s-cal (map) 4202000)))\n"
+       "    nil))\n"
+       "(def- run-r4-stream-tests () -> nil (!io)\n"
+       "  (let ((s-r4 (put (put (put (map) \"rt_err_i64_msg\" 4202496) \"rt_fatal_nl\" 4206592) \"rt_fatal_str\" 4210688)))\n"
+       "    (must-kill \"r4-h1-erri64msg-r11\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 402000\") (4198415 . \"add rax,r11\") (4198418 . \"ret\"))\n"
+       "                                         '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 402000\") (4198412 . \"add rax,r11\") (4198415 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-h1-erri64msg-rax\" (chk '((4198400 . \"mov rax,QWORD PTR [rdi]\") (4198403 . \"cmp rax,0x0\") (4198407 . \"call 402000\") (4198412 . \"ret\"))\n"
+       "                                         '((4198400 . \"cmp QWORD PTR [rdi],0x0\") (4198404 . \"call 402000\") (4198409 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-h1-erri64msg-flags\" (chk '((4198400 . \"mov rax,0x0\") (4198405 . \"call 402000\") (4198410 . \"je 401010\") (4198412 . \"ret\") (4198416 . \"ret\"))\n"
+       "                                           '((4198400 . \"xor rax,rax\") (4198402 . \"call 402000\") (4198407 . \"je 40100c\") (4198409 . \"ret\") (4198412 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-h1-fatalnl-r11\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 403000\") (4198415 . \"add rax,r11\") (4198418 . \"ret\"))\n"
+       "                                       '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 403000\") (4198412 . \"add rax,r11\") (4198415 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-h1-fatalnl-rax\" (chk '((4198400 . \"mov rax,QWORD PTR [rdi]\") (4198403 . \"cmp rax,0x0\") (4198407 . \"call 403000\") (4198412 . \"ret\"))\n"
+       "                                       '((4198400 . \"cmp QWORD PTR [rdi],0x0\") (4198404 . \"call 403000\") (4198409 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-h1-fatalnl-flags\" (chk '((4198400 . \"mov rax,0x0\") (4198405 . \"call 403000\") (4198410 . \"je 401010\") (4198412 . \"ret\") (4198416 . \"ret\"))\n"
+       "                                         '((4198400 . \"xor rax,rax\") (4198402 . \"call 403000\") (4198407 . \"je 40100c\") (4198409 . \"ret\") (4198412 . \"ret\")) s-r4))\n"
+       "    (must-ok \"r4-h1-fatalstr-noreturn-ok\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"call 404000\") (4198415 . \"pause\"))\n"
+       "                                              '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"call 404000\") (4198412 . \"pause\")) s-r4))\n"
+       "    (must-kill \"r4-l1-loop-mid-va\" (chk '((4198400 . \"loop 401002\") (4198405 . \"ret\")) '((4198400 . \"loop 401002\") (4198405 . \"ret\")) s-r4))\n"
+       "    (must-kill \"r4-l1-jrcxz-mid-va\" (chk '((4198400 . \"jrcxz 401002\") (4198405 . \"ret\")) '((4198400 . \"jrcxz 401002\") (4198405 . \"ret\")) s-r4))\n"
+       "    nil))\n"
+       "(def- run-c1-tests () -> nil (!io)\n"
+       "  (let ((s0 (put (map) \"rt_sb_stack_err\" 4202496)))\n"
+       "    (must-ok \"c1-xor0-dead-flags\" (chk '((4198400 . \"mov rax,0x0\") (4198405 . \"ret\")) '((4198400 . \"xor rax,rax\") (4198402 . \"ret\")) s0))\n"
+       "    (must-ok \"c1-cmpmi-zext-eq-dead\" (chk '((4198400 . \"movzx rax,BYTE PTR [rdi]\") (4198404 . \"cmp rax,0x0\") (4198408 . \"je 401014\") (4198410 . \"mov rax,0x1\") (4198415 . \"ret\") (4198420 . \"mov rax,0x2\") (4198425 . \"ret\"))\n"
+       "                                           '((4198400 . \"cmp BYTE PTR [rdi],0x0\") (4198403 . \"je 401010\") (4198405 . \"mov rax,0x1\") (4198410 . \"ret\") (4198416 . \"mov rax,0x2\") (4198421 . \"ret\")) s0))\n"
+       "    (must-ok \"c1-bt-valid\" (chk '((4198400 . \"movabs r11,0x100000000\") (4198410 . \"test rdi,r11\") (4198413 . \"je 401016\") (4198415 . \"mov rax,0x1\") (4198420 . \"ret\") (4198422 . \"mov rax,0x2\") (4198427 . \"ret\"))\n"
+       "                                 '((4198400 . \"bt rdi,0x20\") (4198405 . \"jae 401010\") (4198407 . \"mov rax,0x1\") (4198412 . \"ret\") (4198416 . \"mov rax,0x2\") (4198421 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-xor0-live-flags\" (chk '((4198400 . \"cmp rdi,rsi\") (4198403 . \"mov rax,0x0\") (4198408 . \"je 401010\") (4198410 . \"ret\") (4198416 . \"ret\"))\n"
+       "                                         '((4198400 . \"cmp rdi,rsi\") (4198403 . \"xor rax,rax\") (4198405 . \"je 40100c\") (4198407 . \"ret\") (4198412 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-cmpmi-zext-neg1\" (chk '((4198400 . \"mov eax,DWORD PTR [rdi]\") (4198402 . \"cmp rax,0xffffffffffffffff\") (4198406 . \"je 401010\") (4198408 . \"mov rax,0x1\") (4198413 . \"ret\") (4198416 . \"mov rax,0x2\") (4198421 . \"ret\"))\n"
+       "                                         '((4198400 . \"cmp DWORD PTR [rdi],0xffffffff\") (4198403 . \"je 40100c\") (4198405 . \"mov rax,0x1\") (4198410 . \"ret\") (4198412 . \"mov rax,0x2\") (4198417 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-cmpmi-zext-jl\" (chk '((4198400 . \"movzx rax,BYTE PTR [rdi]\") (4198404 . \"cmp rax,0x0\") (4198408 . \"jl 401014\") (4198410 . \"mov rax,0x1\") (4198415 . \"ret\") (4198420 . \"mov rax,0x2\") (4198425 . \"ret\"))\n"
+       "                                       '((4198400 . \"cmp BYTE PTR [rdi],0x0\") (4198403 . \"jl 401010\") (4198405 . \"mov rax,0x1\") (4198410 . \"ret\") (4198416 . \"mov rax,0x2\") (4198421 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-cmpmi-zext-2nd-jl\" (chk '((4198400 . \"movzx rax,BYTE PTR [rdi]\") (4198404 . \"cmp rax,0x0\") (4198408 . \"je 401018\") (4198410 . \"jl 401018\") (4198412 . \"mov rax,0x1\") (4198417 . \"ret\") (4198424 . \"mov rax,0x2\") (4198429 . \"ret\"))\n"
+       "                                           '((4198400 . \"cmp BYTE PTR [rdi],0x0\") (4198403 . \"je 401014\") (4198405 . \"jl 401014\") (4198407 . \"mov rax,0x1\") (4198412 . \"ret\") (4198420 . \"mov rax,0x2\") (4198425 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-cmpmi-live-reg\" (chk '((4198400 . \"mov rax,QWORD PTR [rdi]\") (4198403 . \"cmp rax,0x0\") (4198407 . \"ret\"))\n"
+       "                                        '((4198400 . \"cmp QWORD PTR [rdi],0x0\") (4198404 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-movmi32-live-reg\" (chk '((4198400 . \"mov rax,0x2a\") (4198405 . \"mov QWORD PTR [rdi],rax\") (4198408 . \"ret\"))\n"
+       "                                          '((4198400 . \"mov QWORD PTR [rdi],0x2a\") (4198407 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-movmi32-alias32\" (chk '((4198400 . \"mov rcx,0x2a\") (4198405 . \"mov QWORD PTR [ecx],rcx\") (4198408 . \"mov rcx,0x0\") (4198413 . \"ret\"))\n"
+       "                                         '((4198400 . \"mov QWORD PTR [ecx],0x2a\") (4198407 . \"mov rcx,0x0\") (4198412 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-or32m-live-t64\" (chk '((4198400 . \"mov eax,DWORD PTR [rdi]\") (4198402 . \"mov ecx,DWORD PTR [rsi]\") (4198404 . \"or rax,rcx\") (4198407 . \"ret\"))\n"
+       "                                        '((4198400 . \"mov eax,DWORD PTR [rdi]\") (4198402 . \"or eax,DWORD PTR [rsi]\") (4198404 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-or32m-sf-js\" (chk '((4198400 . \"mov eax,DWORD PTR [rdi]\") (4198402 . \"mov esi,DWORD PTR [rdx]\") (4198404 . \"or rax,rsi\") (4198407 . \"js 40100c\") (4198409 . \"ret\") (4198412 . \"ret\"))\n"
+       "                                     '((4198400 . \"mov eax,DWORD PTR [rdi]\") (4198402 . \"or eax,DWORD PTR [rdx]\") (4198404 . \"js 401008\") (4198406 . \"ret\") (4198408 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-bt-reg-r11\" (chk '((4198400 . \"movabs r11,0x100000000\") (4198410 . \"test r11,r11\") (4198413 . \"je 401010\") (4198415 . \"ret\") (4198416 . \"ret\"))\n"
+       "                                    '((4198400 . \"bt r11,0x20\") (4198405 . \"jae 401008\") (4198407 . \"ret\") (4198408 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-bt-live-flags\" (chk '((4198400 . \"movabs r11,0x100000000\") (4198410 . \"test rdi,r11\") (4198413 . \"je 401014\") (4198415 . \"sete al\") (4198418 . \"ret\") (4198420 . \"ret\"))\n"
+       "                                       '((4198400 . \"bt rdi,0x20\") (4198405 . \"jae 40100c\") (4198407 . \"sete al\") (4198410 . \"ret\") (4198412 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-ripcmp-live-r11\" (chk '((4198400 . \"mov r11,QWORD PTR [va:405000]\") (4198407 . \"cmp rdi,r11\") (4198410 . \"add rax,r11\") (4198413 . \"ret\"))\n"
+       "                                         '((4198400 . \"cmp rdi,QWORD PTR [va:405000]\") (4198407 . \"add rax,r11\") (4198410 . \"ret\")) s0))\n"
+       "    (must-kill \"c1-gscmp-live-r10\" (chk '((4198400 . \"mov r10,QWORD PTR gs:0x10\") (4198409 . \"cmp rdi,r10\") (4198412 . \"jb 401016\") (4198414 . \"add rax,r10\") (4198417 . \"ret\") (4198422 . \"ret\"))\n"
+       "                                        '((4198400 . \"cmp rdi,QWORD PTR gs:0x10\") (4198409 . \"jb 401010\") (4198411 . \"add rax,r10\") (4198414 . \"ret\") (4198416 . \"ret\")) s0))\n"
+       "    (must-kill \"l1-intra-slice-mid-va\" (chk '((4198400 . \"jmp 401002\") (4198405 . \"ret\"))\n"
+       "                                            '((4198400 . \"jmp 401002\") (4198405 . \"ret\")) s0))\n"
+       "    nil))\n"))
+
+;; Build the BTBL3/closure-binding part of the binder negative fixture (`run-c2-tests`, `run-r4-btbl-tests`, `xa-cli-main`).
+(def- mk-binder-btbl-neg-src () -> str
+  (cat "(def- u64-bytes ((v i64)) -> str\n"
+       "  (let ((sb (strbuf-new 8)))\n"
+       "    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!\n"
+       "      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb\n"
+       "        (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255))\n"
+       "        (fxand (fxshr v 32) 255)) (fxand (fxshr v 40) 255)) (fxand (fxshr v 48) 255)) (fxand (fxshr v 56) 255)))))\n"
+       "(def- u32-bytes ((v i64)) -> str\n"
+       "  (let ((sb (strbuf-new 4)))\n"
+       "    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb\n"
+       "      (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))))\n"
+       "(def- run-c2-tests () -> nil (!io)\n"
+       "  (let* ((mk-xclo (lambda (cva ar) (cat (u64-bytes 10272) (u64-bytes cva) (u64-bytes ar) (u64-bytes 0) (u64-bytes 7))))\n"
+       "         (mk-elf (lambda (bt-fva)\n"
+       "                   (cat \"main\" (u32-bytes 0) \"helper\" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 0) 0))\n"
+       "                        (mk-xclo 4198400 0) (mk-xclo 4202496 0)\n"
+       "                        (u64-bytes 4194304) (u64-bytes 4194320) (u64-bytes 0)\n"
+       "                        (u64-bytes 0) (u64-bytes 1112817988) (u64-bytes 0)\n"
+       "                        (u32-bytes (fxand (fx- 4194304 4194448) 4294967295))\n"
+       "                        (u32-bytes (fxand (fx- bt-fva 4194452) 4294967295))\n"
+       "                        (u32-bytes 0) (u32-bytes 0))))\n"
+       "         (loads (list (list 6 0 4194304 256 256)))\n"
+       "         (syms0 (put (put (put (put (put (map) \"xa_exports_table\" 4194400) \"xfn_1\" 4198400) \"xfn_2\" 4202496) \"xclo_1\" 4194320) \"xclo_2\" 4194360))\n"
+       "         (hmod '(air-module \"m\" (func main () -> (val)) (func helper () -> (val))))\n"
+       "         (meta '(tv-meta-v1 (fn-lbl-map (\"main\" \"xfn_1\") (\"helper\" \"xfn_2\"))))\n"
+       "         (rt-ok '(xa-mir-dump 0 (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (rt-air-v1 (data-objs (\"xa_exports_table\" 4194400)) (items (\"main\" \"xfn_1\" 4198400) (\"helper\" \"xfn_2\" 4202496)))))\n"
+       "         (lmod-clean '(air-module \"m\" (func main () -> (val)) (func helper () -> (val))))\n"
+       "         (lmod-src-spoof '(air-module \"m\" (func main () -> (val)) (func helper () -> (val) (attrs (ipa-owner \"main\")))))\n"
+       "         (lmod-wrk-spoof '(air-module \"m\" (func main () -> (val)) (func helper () -> (val)) (func helper__fx () -> (val) (attrs (ipa-owner \"main\")))))\n"
+       "         (syms-w (put (put syms0 \"xfn_lam_0\" 4206592) \"xclo_lam_f2_0\" 4194360))\n"
+       "         (meta-w '(tv-meta-v1 (fn-lbl-map (\"main\" \"xfn_1\") (\"helper\" \"xfn_2\") (\"helper__fx\" \"xfn_lam_0\"))))\n"
+       "         (rt-w '(xa-mir-dump 0 (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (rt-air-v1 (data-objs (\"xa_exports_table\" 4194400)) (items (\"main\" \"xfn_1\" 4198400) (\"helper\" \"xfn_2\" 4202496) (\"helper__fx\" \"xfn_lam_0\" 4206592)))))\n"
+       "         (syms-u (put (put syms0 \"xfn_lam_9\" 4206592) \"xclo_lam_f1_9\" 4194320))\n"
+       "         (meta-u '(tv-meta-v1 (fn-lbl-map (\"main\" \"xfn_1\") (\"helper\" \"xfn_2\") (\"main__fx\" \"xfn_lam_9\")))))\n"
+       "    (must-ok \"c2-btbl3-valid\" (nb/verify-x64-exports-and-closures (mk-elf 4198400) loads syms0 hmod lmod-clean meta rt-ok nil))\n"
+       "    (must-kill \"c2-forged-ipa-owner-src\" (nb/verify-x64-exports-and-closures (mk-elf 4202496) loads syms0 hmod lmod-src-spoof meta rt-ok nil))\n"
+       "    (must-kill \"c2-forged-ipa-owner-worker\" (nb/verify-x64-exports-and-closures (mk-elf 4206592) loads syms-w hmod lmod-wrk-spoof meta-w rt-w nil))\n"
+       "    (must-kill \"c2-unverified-xclo-lam\" (nb/verify-x64-exports-and-closures (mk-elf 4198400) loads syms-u hmod lmod-clean meta-u rt-ok nil))\n"
+       "    (must-kill \"c2-untrusted-rtair-lmod\" (nb/verify-x64-exports-and-closures (mk-elf 4202496) loads syms0 hmod lmod-clean meta\n"
+       "                                             (list 'xa-mir-dump 0 hmod lmod-src-spoof '(rt-air-v1 (data-objs (\"xa_exports_table\" 4194400)) (items (\"main\" \"xfn_1\" 4198400) (\"helper\" \"xfn_2\" 4202496)))) nil))\n"
+       "    (must-kill \"l1-nil-lmod-direct\" (nb/verify-x64-exports-and-closures (mk-elf 4198400) loads syms0 hmod nil meta rt-ok nil))\n"
+       "    (must-kill \"l1-nil-hmod-direct\" (nb/verify-x64-exports-and-closures (mk-elf 4198400) loads syms0 nil lmod-clean meta rt-ok nil))\n"
+       "    (let ((hmod-col '(air-module \"m\" (func main () -> (val)) (func helper ((x val)) -> (val))))\n"
+       "          (lmod-col '(air-module \"m\" (func main () -> (val)) (func helper ((x val)) -> (val))))\n"
+       "          (meta-col '(tv-meta-v1 (fn-lbl-map (\"main\" \"xfn_1\") (\"helper\" \"xfn_1\")))))\n"
+       "      (must-kill \"l4-xclo-collision\" (nb/verify-x64-exports-and-closures (mk-elf 4198400) loads syms0 hmod-col lmod-col meta-col rt-ok nil)))\n"
+       "    nil))\n"
+       "(def- mk-many-workers ((i i64) (n i64) (syms (map str i64)) (flm list) (lfuncs list) (items list)) -> any\n"
+       "  (if (fx>= i n) (list syms flm lfuncs items)\n"
+       "    (let* ((wnm (cat \"main__w\" (str i))) (wlbl (cat \"xfn_w_\" (str i))) (wva (fx+ 4210688 (fx* i 16))))\n"
+       "      (mk-many-workers (fx+ i 1) n (put syms wlbl wva) (cons (list wnm wlbl) flm)\n"
+       "        (cons (list 'func (sym wnm) '() '-> '(val) '(attrs (ipa-owner \"main\"))) lfuncs)\n"
+       "        (cons (list wnm wlbl wva) items)))))\n"
+       "(def- run-r4-btbl-tests () -> nil (!io)\n"
+       "  (let* ((mk-xclo (lambda (cva ar) (cat (u64-bytes 10272) (u64-bytes cva) (u64-bytes ar) (u64-bytes 0) (u64-bytes 7))))\n"
+       "         (mk-elf-nm (lambda (nm-va bt-fva)\n"
+       "                      (cat \"main\" (u32-bytes 0) \"helper\" (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 0) 0))\n"
+       "                           (mk-xclo 4198400 0) (mk-xclo 4202496 0)\n"
+       "                           (u64-bytes 4194304) (u64-bytes 4194320) (u64-bytes 0)\n"
+       "                           (u64-bytes 0) (u64-bytes 1112817988) (u64-bytes 0)\n"
+       "                           (u32-bytes (fxand (fx- nm-va 4194448) 4294967295))\n"
+       "                           (u32-bytes (fxand (fx- bt-fva 4194452) 4294967295))\n"
+       "                           (u32-bytes 0) (u32-bytes 0))))\n"
+       "         (loads (list (list 6 0 4194304 256 256)))\n"
+       "         (syms0 (put (put (put (put (put (map) \"xa_exports_table\" 4194400) \"xfn_1\" 4198400) \"xfn_2\" 4202496) \"xclo_1\" 4194320) \"xclo_2\" 4194360))\n"
+       "         (hmod '(air-module \"m\" (func main () -> (val)) (func helper () -> (val))))\n"
+       "         (meta '(tv-meta-v1 (fn-lbl-map (\"main\" \"xfn_1\") (\"helper\" \"xfn_2\"))))\n"
+       "         (rt-ok '(xa-mir-dump 0 (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (air-module \"m\" (func main () -> (val)) (func helper () -> (val))) (rt-air-v1 (data-objs (\"xa_exports_table\" 4194400)) (items (\"main\" \"xfn_1\" 4198400) (\"helper\" \"xfn_2\" 4202496)))))\n"
+       "         (_m1 (must-kill \"r4-m1-btbl3-unknown-elper\" (nb/verify-x64-exports-and-closures (mk-elf-nm 4194313 4202496) loads syms0 hmod hmod meta rt-ok nil)))\n"
+       "         (mw (mk-many-workers 0 250 syms0 '((\"main\" \"xfn_1\") (\"helper\" \"xfn_2\")) '((func main () -> (val)) (func helper () -> (val))) '((\"main\" \"xfn_1\" 4198400) (\"helper\" \"xfn_2\" 4202496))))\n"
+       "         (lmod-m4 (cons 'air-module (cons \"m\" (nth 2 mw))))\n"
+       "         (meta-m4 (list 'tv-meta-v1 (cons 'fn-lbl-map (nth 1 mw))))\n"
+       "         (rt-m4 (list 'xa-mir-dump 0 hmod lmod-m4 (list 'rt-air-v1 '(data-objs (\"xa_exports_table\" 4194400)) (cons 'items (nth 3 mw))))))\n"
+       "    (must-ok \"r4-m4-btbl3-250-workers-ok\" (nb/verify-x64-exports-and-closures (mk-elf-nm 4194304 (fx+ 4210688 (fx* 249 16))) loads (nth 0 mw) hmod lmod-m4 meta-m4 rt-m4 nil))\n"
+       "    (must-kill \"r4-m4-btbl3-250-workers-bad\" (nb/verify-x64-exports-and-closures (mk-elf-nm 4194304 4202496) loads (nth 0 mw) hmod lmod-m4 meta-m4 rt-m4 nil))\n"
+       "    nil))\n"
+       "(def xa-cli-main () -> i64 (!io) (run-c1-tests) (run-r3-tests) (run-r4-stream-tests) (run-c2-tests) (run-r4-btbl-tests) 0)\n"))
+
+;; Direct negative/mutant regression suite for CRITICAL-1 (all 14 x86-64 peephole CFG/width/flag counterexamples + L1)
+;; and CRITICAL-2 (forged ipa-owner BTBL3 spoofing, unverified xclo_lam_*, untrusted rt-air lmod injection).
+(def- run-tv-binder-fusion-negatives ((root str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((alien-run (sh/path-join root "build/alien-run"))
+         (gd (sh/path-join td "gap_bind_neg")) (_mk (sh/exec-cmd (list "mkdir" "-p" gd) ""))
+         (_cp1 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join gd "tv_native_bind.aln")) ""))
+         (bn-p (sh/path-join gd "gap_bind_neg.aln"))
+         (_wbn (write-file bn-p (cat (mk-binder-stream-neg-src) (mk-binder-btbl-neg-src))))
+         (rbn (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join root "lib") bn-p) ""))
+         (_cbn (if (fx= (at rbn 0) 0) (print (s/trim (at rbn 1))) (error (cat "binder fusion/c2 neg test failed: " (at rbn 2) (at rbn 1))))))
+    t))
+
+;; Assert one mutated AIR-L `box-get` function fails live `alien-ir-verify --image` specifically with `T2 failure`.
+(def- must-kill-t2-img ((irv str) (elf str) (gd str) (tag str) (pref str) (fn-src str) (suff str) (msg str)) -> bool (!io !fs !exec)
+  (let* ((p (sh/path-join gd (cat "rt_" tag ".sexp")))
+         (_w (write-file p (cat pref fn-src suff)))
+         (r (sh/exec-cmd (list irv "--image" elf "--air-file" p) ""))
+         (o (cat (at r 1) (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (fx>= (s/index-of o "T2 failure") 0))
+      (progn (print (cat "[KILL " tag "] " msg)) t)
+      (error (cat tag " escaped: rc=" (str (at r 0)) " out=" o)))))
+
+;; Live `alien-ir-verify --image` T2 negative tests: string `(jump "live_blk")`, `h.catch.enter (blk hblk)`,
+;; empty-string `(block "" () ...)` + `(jump "")`, `tailcall.u`, normalized uppercase op, and string callee.
+(def- run-r4-img-t2-negatives ((root str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((irv (sh/path-join root "build/alien-ir-verify"))
+         (d3 (sh/path-join td "gap_pos/d3")) (e3 (sh/path-join td "gap_pos/gap26_bind.elf"))
+         (gd (sh/path-join td "gap_neg"))
+         (rt-txt (read-file (sh/path-join d3 "tv_x64_rt_air.sexp")))
+         (am1 (s/index-of rt-txt "(air-module "))
+         (am2-rel (if (fx>= am1 0) (s/index-of (sub rt-txt (fx+ am1 1) (len rt-txt)) "(air-module ") -1))
+         (am2 (if (fx>= am2-rel 0) (fx+ (fx+ am1 1) am2-rel) 0))
+         (needle "(func box-get ")
+         (p0-rel (s/index-of (sub rt-txt am2 (len rt-txt)) needle))
+         (p0 (if (fx>= p0-rel 0) (fx+ am2 p0-rel) -1))
+         (_chk0 (if (fx> p0 0) t (error "r4-h2: missing lmod (func box-get ...) in gap26 tv_x64_rt_air.sexp")))
+         (p1 (s/index-of (sub rt-txt (fx+ p0 1) (len rt-txt)) "(func "))
+         (_chk1 (if (fx> p1 0) t (error "r4-h2: missing following (func ...) after box-get")))
+         (end-p (fx+ (fx+ p0 1) p1))
+         (pref (sub rt-txt 0 p0)) (suff (sub rt-txt end-p (len rt-txt)))
+         (_1 (must-kill-t2-img irv e3 gd "r4-h2-img-str-jump" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (jump \"live_blk\")) (block live_blk () (= (bx val) (call.rt (sym rt_i64_to_val) b)) (= (e val) (call.rt (sym rt_b_i32_vec_make) bx b)) (ret e))) "
+               suff "live alien-ir-verify --image rejected missing callee under (jump \"live_blk\")"))
+         (_2 (must-kill-t2-img irv e3 gd "r4-h2-img-catch-handler" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (h.catch.enter (blk hblk)) (= (bx val) (call.rt (sym rt_i64_to_val) b)) (ret bx)) (block hblk () (attrs handler) (= (e val) (call.rt (sym rt_b_i32_vec_make) b b)) (ret e))) "
+               suff "live alien-ir-verify --image rejected missing callee under h.catch.enter (blk hblk)"))
+         (_3 (must-kill-t2-img irv e3 gd "r5-h1-img-empty-blk" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (jump \"\")) (block \"\" () (= (bx val) (call.rt (sym rt_i64_to_val) b)) (= (e val) (call.rt (sym rt_b_i32_vec_make) bx b)) (ret e))) "
+               suff "live alien-ir-verify --image rejected missing callee under (block \"\" ...) + (jump \"\")"))
+         (_4 (must-kill-t2-img irv e3 gd "r5-h2-img-tailcall-u" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (= (bx val) (call.rt (sym rt_i64_to_val) b)) (tailcall.u (sym box-val) bx))) "
+               suff "live alien-ir-verify --image rejected missing callee under (tailcall.u (sym box-val) ...)"))
+         (_5 (must-kill-t2-img irv e3 gd "r5-h2-img-str-callee" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (= (bx val) (call.rt (sym rt_i64_to_val) b)) (= (e val) (\"CALL.RT\" \"rt_b_i32_vec_make\" bx b)) (ret e))) "
+               suff "live alien-ir-verify --image rejected missing callee under (\"CALL.RT\" \"rt_b_i32_vec_make\" ...)"))
+         (_6 (must-kill-t2-img irv e3 gd "r5-h2-img-tailcall-u-str" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (= (bx val) (call.rt (sym rt_i64_to_val) b)) (\"TAILCALL.U\" \"box-val\" bx))) "
+               suff "live alien-ir-verify --image rejected missing callee under (\"TAILCALL.U\" \"box-val\" ...)"))
+         (_7 (must-kill-t2-img irv e3 gd "r6-h1-img-multi-dest-alias" pref
+               "(func box-get ((b val)) -> (val) (block b0 ((b val)) (= (bits i64) (l.val.bits b)) (= (|(k b1)| b1) (l.eq bits (i 0))) (= ((k b1)) (l.eq (i 0) (i 0))) (br |(k b1)| ok live_bad)) (block ok () (ret b)) (block live_bad () (= (bx val) (call.rt (sym rt_i64_to_val) b)) (= (e val) (call.rt (sym rt_b_i32_vec_make) bx b)) (ret e))) "
+               suff "live alien-ir-verify --image rejected missing callee when ((k b1)) dest could not alias |(k b1)|")))
+    t))
+
+;; Negative/mutant fail-closed regressions for Gaps 2, 4, and 6 (unguarded bsr, wrong fallback const,
+;; aliased bsr reg, unknown h.check/h.is kind, CLI arg misorder, and fused ELF instruction tamper).
+(def- run-tv-gap-neg-regressions ((root str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((alien-run (sh/path-join root "build/alien-run")) (alien-tv (sh/path-join root "build/alien-tv"))
+         (gd (sh/path-join td "gap_neg")) (_mk (sh/exec-cmd (list "mkdir" "-p" gd) ""))
+         (_cps (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_snap_conv.aln") (sh/path-join gd "tv_snap_conv.aln")) ""))
+         (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join gd "tv_elf_obj_bind.aln")) ""))
+         (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join gd "tv_elf_obj_arch.aln")) ""))
+         (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join gd "tv_native_bind.aln")) ""))
+         (cv-p (sh/path-join gd "gap_conv_neg.aln"))
+         (_wcv (write-file cv-p
+                 (cat "(import tv_snap_conv :as sc)\n"
+                      "(def- must-rej ((lbl str) (r any)) -> nil (!io)\n"
+                      "  (if (not (car r)) (print (cat \"[KILL \" lbl \"] \" (cdr r))) (error (cat lbl \" escaped!\"))))\n"
+                      "(def xa-cli-main () -> i64 (!io)\n"
+                      "  (let* ((air-clz '(air-module \"m\" (func f ((x i64)) (block b0 ((x i64)) (= (r i64) (l.clz x)) (ret r)))))\n"
+                      "         (air-bad-chk '(air-module \"m\" (func f ((x val)) (block b0 ((x val)) (= (r val) (h.check (kind bogus-kind) x)) (ret r)))))\n"
+                      "         (air-bad-is '(air-module \"m\" (func f ((x val)) (block b0 ((x val)) (= (r b1) (h.is (kind bogus-kind) x)) (ret r)))))\n"
+                      "         (m '(tv-meta-v1 (fn-lbl-map (\"f\" \"xfn_1\"))))\n"
+                      "         (try-x64 (lambda (ops) (sc/emit-native-lean-cert \"x86-64\" air-clz air-clz m (list 'xa-mir-dump 0 0 0 (list (list \"xfn_1\" 1 0 0 ops))) \"h\" \"l\" \"a\"))))\n"
+                      "    (must-rej \"gap4-bsr-unguarded\" (try-x64 '((0 \"xfn_1\") (139 0 7) (33 0 63) (21))))\n"
+                      "    (must-rej \"gap4-bsr-const126\" (try-x64 '((0 \"xfn_1\") (4 11 126) (139 0 7) (76 \"e\" 0 11) (33 0 63) (21))))\n"
+                      "    (must-rej \"gap4-bsr-aliased\" (try-x64 '((0 \"xfn_1\") (4 0 127) (139 0 7) (76 \"e\" 0 0) (33 0 63) (21))))\n"
+                      "    (must-rej \"gap3-hcheck-unknown\" (sc/emit-native-lean-cert \"x86-64\" air-bad-chk air-bad-chk m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (1 0 7) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"gap4-his-unknown\" (sc/emit-native-lean-cert \"x86-64\" air-bad-is air-bad-is m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (1 0 7) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    0))\n")))
+         (rcv (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join root "lib") cv-p) ""))
+         (_ccv (if (fx= (at rcv 0) 0) (print (s/trim (at rcv 1))) (error (cat "gap neg conv test failed: " (at rcv 2) (at rcv 1)))))
+         (_c12 (run-tv-binder-fusion-negatives root td))
+         ;; Tamper 1 byte in user .text of Gap 2/6 binary -> --check-x64-bind MUST reject exit 1!
+         (d3 (sh/path-join td "gap_pos/d3")) (e3 (sh/path-join td "gap_pos/gap26_bind.elf"))
+         (e3-bad (sh/path-join gd "gap26_bad.elf"))
+         (foff (resolve-xfn1-file-off (sh/path-join d3 "tv_x64_img.sexp")))
+         (_okf (if (fx> foff 0) t (error "could not resolve xfn_1 offset for gap26 tamper")))
+         (_wt (write-file e3-bad (flip-byte-at (read-file e3) foff)))
+         (rb-bad (sh/exec-cmd (list alien-tv "--check-x64-bind" e3-bad
+                   (sh/path-join d3 "tv_x64_rt_air.sexp") (sh/path-join d3 "tv_x64_img.sexp")
+                   (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")
+                   (sh/path-join d3 "tv_meta.sexp") (sh/path-join d3 "tv_lmod.sexp")
+                   (sh/path-join d3 "tv_hmod_src.sexp")) ""))
+         (_cbb (if (fx= (at rb-bad 0) 1)
+                 (print "[KILL gap26-text-tamper] 1-byte flip in struct/i64-vec/i32-vec ELF rejected exit 1")
+                 (error (cat "gap26 tamper escaped: rc=" (str (at rb-bad 0))))))
+         ;; M1 + L1: missing lmod/hmod (5-arg/6-arg), misordered hmod in meta slot, & extra args MUST fail closed exit 2!
+         (rb-l1 (sh/exec-cmd (list alien-tv "--check-x64-bind" e3
+                   (sh/path-join d3 "tv_x64_rt_air.sexp") (sh/path-join d3 "tv_x64_img.sexp")
+                   (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")) ""))
+         (_cl1 (if (fx= (at rb-l1 0) 2)
+                 (print "[KILL l1-bind-missing-lmod] 5-arg --check-x64-bind without meta/lmod/hmod rejected exit 2")
+                 (error (cat "l1-bind-missing-lmod escaped: rc=" (str (at rb-l1 0))))))
+         (rb-m1a (sh/exec-cmd (list alien-tv "--check-x64-bind" e3
+                   (sh/path-join d3 "tv_x64_rt_air.sexp") (sh/path-join d3 "tv_x64_img.sexp")
+                   (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")
+                   (sh/path-join d3 "tv_hmod_src.sexp") (sh/path-join d3 "tv_lmod.sexp")
+                   (sh/path-join d3 "tv_hmod_src.sexp")) ""))
+         (_cm1a (if (fx= (at rb-m1a 0) 2)
+                  (print "[KILL m1-bind-bad-meta] misordered hmod in --check-x64-bind meta slot rejected exit 2")
+                  (error (cat "m1-bind-bad-meta escaped: rc=" (str (at rb-m1a 0))))))
+         (rb-m1b (sh/exec-cmd (list alien-tv "--check-x64-bind" e3
+                   (sh/path-join d3 "tv_x64_rt_air.sexp") (sh/path-join d3 "tv_x64_img.sexp")
+                   (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")
+                   (sh/path-join d3 "tv_meta.sexp") (sh/path-join d3 "tv_lmod.sexp")
+                   (sh/path-join d3 "tv_hmod_src.sexp") "extra") ""))
+         (_cm1b (if (fx= (at rb-m1b 0) 2)
+                  (print "[KILL m1-bind-extra-arg] extra trailing arg to --check-x64-bind rejected exit 2")
+                  (error (cat "m1-bind-extra-arg escaped: rc=" (str (at rb-m1b 0))))))
+         ;; HIGH-1: forged runtime symbol VA in tv_x64_img.sexp disagreeing with grounded rt-air-v1 -> exit 1!
+         (img3-t (read-file (sh/path-join d3 "tv_x64_img.sexp")))
+         (img3-bad (sh/path-join gd "img3_rt_forge.sexp"))
+         (rk "(\"rt_sb_stack_err\" ") (rp (s/index-of img3-t rk))
+         (_rkchk (if (fx> rp 0) t (error "missing rt_sb_stack_err in gap26 img")))
+         (rpe (s/index-of (sub img3-t rp (len img3-t)) ")"))
+         (_wib (write-file img3-bad (cat (sub img3-t 0 (fx+ rp (len rk))) "4194304" (sub img3-t (fx+ rp rpe) (len img3-t)))))
+         (rb-h1 (sh/exec-cmd (list alien-tv "--check-x64-bind" e3
+                  (sh/path-join d3 "tv_x64_rt_air.sexp") img3-bad
+                  (sh/path-join d3 "tv_x64_data.sexp") (sh/path-join d3 "tv_x64_user.s")
+                  (sh/path-join d3 "tv_meta.sexp") (sh/path-join d3 "tv_lmod.sexp")
+                  (sh/path-join d3 "tv_hmod_src.sexp")) ""))
+         (_ch1 (if (fx= (at rb-h1 0) 1)
+                 (print "[KILL h1-forged-symtab-rt-va] forged rt_sb_stack_err VA in symtab rejected exit 1")
+                 (error (cat "h1-forged-symtab-rt-va escaped: rc=" (str (at rb-h1 0))))))
+         (_cr4h2 (run-r4-img-t2-negatives root td)))
+    t))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((root (detect-root)) (lean-bin (find-lean-436)) (td (sh/mktemp-dir "alien_tv_neg51")))
     (cond
@@ -1194,8 +1602,10 @@
               (ok6 (if ok5 (run-round9-regressions root td lean-bin) nil))
               (ok7 (if ok6 (run-wasm-bin-validator-regressions root td) nil))
               (ok8 (if ok7 (run-binder-soundness-regressions root td) nil))
-              (ok9 (if ok8 (run-conv-and-noeh-regressions root td lean-bin od) nil)))
+              (ok9 (if ok8 (run-conv-and-noeh-regressions root td lean-bin od) nil))
+              (ok10 (if ok9 (run-tv-gap-pos-regressions root td lean-bin) nil))
+              (ok11 (if ok10 (run-tv-gap-neg-regressions root td) nil)))
          (sh/rm-rf td)
-         (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)
+         (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11)
            (progn (print "[TV NEGATIVES PASS] Gate A: 51/51 frozen catalog mutants + all soundness/validator/binder/converter regressions KILLED (100.0%); Gate B: positive + 4/4 type-preserving runtime-premise mutations PASSED!") 0)
            1))))))
