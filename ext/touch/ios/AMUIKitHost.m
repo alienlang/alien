@@ -21,7 +21,7 @@ _Static_assert(sizeof(AmIosPresentation) == 32U && offsetof(AmIosPresentation, s
 _Static_assert(AM_ANIM_CURVE_LINEAR == 0 && AM_ANIM_CURVE_EASE_IN_OUT == 1 && AM_ANIM_CURVE_SPRING_SNAPPY == 2 &&
                AM_ANIM_CURVE_SPRING_BOUNCY == 3 && AM_PRES_NAV == 1 && AM_EFF_NATIVE == 6 && AM_AMEF_HDR_SIZE == 16U,
                "am_uikit_s_* mirrored wire enums");
-/* am_uikit_s_ui_enum / am_uikit_s_text_rev / am_uikit_s_pres_layout mirror these UIKit + wire values. */
+/* am_uikit_s_ui_enum / text_rev / pres_layout / sf_symbol (template weights) mirror these UIKit + wire values. */
 _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2 &&
                UIViewContentModeScaleToFill == 0 && UIViewContentModeScaleAspectFit == 1 &&
                UIViewContentModeScaleAspectFill == 2 && UIKeyboardTypeDefault == 0 && UIKeyboardTypeNumberPad == 4 &&
@@ -30,8 +30,9 @@ _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextA
                UIGestureRecognizerStateBegan == 1 && UIGestureRecognizerStateEnded == 3 &&
                UIGestureRecognizerStateCancelled == 4 && UIGestureRecognizerStateFailed == 5 &&
                UISwipeGestureRecognizerDirectionRight == 1 && UISwipeGestureRecognizerDirectionLeft == 2 &&
-               UISwipeGestureRecognizerDirectionUp == 4 &&
-               UISwipeGestureRecognizerDirectionDown == 8 && UIViewAutoresizingFlexibleLeftMargin == 1 &&
+               UISwipeGestureRecognizerDirectionUp == 4 && UIImageSymbolWeightMedium == 5 &&
+               UIImageSymbolWeightSemibold == 6 && UISwipeGestureRecognizerDirectionDown == 8 &&
+               UIViewAutoresizingFlexibleLeftMargin == 1 &&
                UIViewAutoresizingFlexibleWidth == 2 && UIViewAutoresizingFlexibleRightMargin == 4 &&
                UIViewAutoresizingFlexibleTopMargin == 8 && UIViewAutoresizingFlexibleHeight == 16 &&
                UIViewAutoresizingFlexibleBottomMargin == 32 && AM_INPUT_EMAIL == 1 && AM_INPUT_NUMBER == 2 &&
@@ -635,7 +636,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.kind = k;
   (void)am_uikit_s_list_state(n->_ls, 0, NULL, k == AM_VIEW_LAZY_LIST, 0, 0); /* a lazy list starts parked */
   n.view = v;
-  (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0); /* am_prop_i32_default values (enabled, font, scale), no has bits */
+  (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0); /* am_prop_i32_default (enabled, font, scale), nav tx 2, no has bits */
   n.mountGen = ++vc.nextMountGen;
   n.committedText = @"";
   node_map_add(&vc->_nodes, id, n);
@@ -658,21 +659,19 @@ static int ui_destroy(void *c, uint32_t id) {
   [n.view removeFromSuperview];
   if (v.rootNodeView == n.view) v.rootNodeView = nil;
   objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
-  int64_t pool = (am_uikit_s_kind_bits(n.kind) >> 1) & 3; /* Typed Alien-S: 1 label, 2 image, 3 box reuse pool */
-  if (n.view.subviews.count == 0 && n.chromeRole.length == 0) {
-    if (pool == 1 && [n.view isKindOfClass:UILabel.class] && v.labelPool.count < 64) {
-      resetPooledView(n.view);
-      ((UILabel *)n.view).attributedText = nil;
-      ((UILabel *)n.view).text = nil;
-      [v.labelPool addObject:(UILabel *)n.view];
-    } else if (pool == 2 && [n.view isKindOfClass:UIImageView.class] && v.imagePool.count < 64) {
-      resetPooledView(n.view);
-      ((UIImageView *)n.view).image = nil;
-      [v.imagePool addObject:(UIImageView *)n.view];
-    } else if (pool == 3 && [n.view isMemberOfClass:UIView.class] && v.boxPool.count < 64) {
-      resetPooledView(n.view);
-      [v.boxPool addObject:n.view];
-    }
+  /* Typed Alien-S reuse pool (1 label, 2 image, 3 plain box): a childless, role-free view of the pool's class refills
+   * it (up to 64) once resetPooledView has cleared it; labels also drop their text. */
+  int64_t pool = (am_uikit_s_kind_bits(n.kind) >> 1) & 3;
+  NSMutableArray *pl = pool == 1 ? (NSMutableArray *)v.labelPool : pool == 2 ? (NSMutableArray *)v.imagePool
+                     : pool == 3 ? v.boxPool : nil;
+  Class pc = pool == 1 ? UILabel.class : pool == 2 ? UIImageView.class : UIView.class;
+  if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0 &&
+      (pool == 3 ? [n.view isMemberOfClass:pc] : [n.view isKindOfClass:pc])) {
+    resetPooledView(n.view);
+    UILabel *lb = pool == 1 ? (UILabel *)n.view : nil;
+    lb.attributedText = nil;
+    lb.text = nil;
+    [pl addObject:n.view];
   }
   node_map_erase(&v->_nodes, id);
   return AM_OK;
@@ -1058,19 +1057,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       if (n.imageTask) { [n.imageTask cancel]; n.imageTask = nil; }
       n.imageRequestGen = ++vc.nextImageReqGen;
       n.isIcon = YES;
-      NSString *sf = sfSymbolForIcon([x substringFromIndex:5]);
-      CGFloat symPt = CHROME_ID(n) == AMC_HEART_BURST ? 68.0 : 20.0;
-      UIImageSymbolWeight symW = ([sf hasSuffix:@".fill"] ? UIImageSymbolWeightSemibold
-                                                          : UIImageSymbolWeightMedium);
-      NSString *sfKey = [NSString stringWithFormat:@"sf:%@:%.0f:%ld", sf, symPt, (long)symW];
-      UIImage *tmpl = [photoAssetCache() objectForKey:sfKey];
-      if (!tmpl) {
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
-        UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
-        tmpl = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        if (tmpl) [photoAssetCache() setObject:tmpl forKey:sfKey];
-      }
+      UIImage *tmpl = sfTemplate([x substringFromIndex:5], CHROME_ID(n) == AMC_HEART_BURST); /* 68 pt burst */
       if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil)) iv.image = tmpl;
       iv.contentMode = UIViewContentModeScaleAspectFit;
       iv.clipsToBounds = NO;
@@ -1197,15 +1184,8 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
   return AM_OK;
 }
 static int ui_unset(void *c, uint32_t id, uint16_t p) {
-  if (p == AM_PROP_NAV_TRANSITION) {
-    AMUIKitViewController *vc = VC(c);
-    AMUIKitNode *n = N(vc, id);
-    if (!n) return AM_ERR_INVALID;
-    (void)am_uikit_s_prop_state(n->_ps, 2, AM_PROP_NAV_TRANSITION, 0); /* drop: effectiveNavTx -> 2 */
-    if (n.view.superview && [vc.modalViews containsObject:n.view.superview])
-      n.view.superview.tag = 2U;
-    return AM_OK;
-  }
+  if (p == AM_PROP_NAV_TRANSITION) /* unset == the host default push slide 2 (prop state init), as the tag */
+    return ui_i32(c, id, p, 2);
   if (am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p))
     return ui_i32(c, id, p, am_prop_i32_default(p));
   static const uint8_t e[1] = {0};
@@ -1438,7 +1418,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
       NSURL *u = us ? [NSURL URLWithString:us] : nil;
       if (u) [items addObject:u];
     }
-    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items
+                                                                       applicationActivities:nil];
     avc.completionWithItemsHandler = ^(UIActivityType at, BOOL completed, NSArray *ri, NSError *err) {
       (void)at; (void)ri; (void)err;
       done(completed ? AM_OK : AM_ERR_CANCELLED, @"");
@@ -1446,7 +1427,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     UIPopoverPresentationController *pop = avc.popoverPresentationController;
     if (pop && strongSelf.view) {
       pop.sourceView = strongSelf.view;
-      pop.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1.0, 1.0);
+      pop.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds), CGRectGetMidY(strongSelf.view.bounds), 1.0,
+                                  1.0);
       pop.permittedArrowDirections = 0;
     }
     [strongSelf presentViewController:avc animated:YES completion:nil];
