@@ -53,6 +53,7 @@
     "    JNIEnv *env, jclass cls, jint fn, jlong a0, jlong a1, jlong a2, jlong a3, jlong a4) {\n"
     "    (void)env; (void)cls;\n"
     "    if (fn == 0) return (jlong)am_sdk_s_tcache_hash(a0, a1, a2, a3, a4);\n"
+    "    if (fn == 1) return (jlong)am_sdk_s_m3_tint_plan(a0);\n"
     "    if (fn == 2) return (jlong)am_sdk_s_color_math_op(a0, a1, a2);\n"
     "    if (fn == 3) return (jlong)am_sdk_s_chrome_flags(a0);\n"
     "    if (fn == 4) return (jlong)am_sdk_s_anim_ease_f32(a0, a1);\n"
