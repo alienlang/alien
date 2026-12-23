@@ -80,8 +80,9 @@ configure `frame-ancestors 'none'` on the document response and a matching restr
 # 1. Build and verify the offline CSP-clean /db-mobile/ Pages bundle
 ./build/alien-run --lib-dir lib examples/db_mobile/playground/publish_pages.aln --out-dir build/db-mobile-pages
 
-# 2. Run the full wrapper: native core suites, bundle checks, the JS-only Node E2E (faulty cores, fake-DOM UI), and
-#    the Pure-Alien E2E scenario program (integrity, bridge, C-ABI, OPFS, live panels, reopen, races, Worker fallback)
+# 2. Run the full wrapper: native core suites, bundle checks, the Pure-Alien instrumented step program (faulty cores,
+#    fake-DOM UI) and the Pure-Alien E2E scenario program (integrity, bridge, C-ABI, OPFS, live panels, reopen, races,
+#    Worker fallback), both run by the Node step runner
 ./build/alien-run --lib-dir lib tests/db_mobile/playground_pages_test.aln
 
 # 3. Serve locally over HTTP (desktop or Mobile Safari on iOS Simulator)
