@@ -1,6 +1,6 @@
-;;; lib/http2_frame.aln -- RFC 9113 HTTP/2 frame codec (all 10 frame types) and gRPC length-prefixed messages
+;;; lib/http/http2_frame.aln -- RFC 9113 HTTP/2 frame codec (all 10 frame types) and gRPC length-prefixed messages
 ;;; Usage:
-;;;   (import http2_frame :as f)
+;;;   (import http.http2_frame :as f)
 ;;;   (f/h2-frame-parse wire 0 16384)              ; F/H2Got frame next | H2NeedMore n | H2StreamErr ... | H2ConnErr ...
 ;;;   (f/h2-frame-encode (f/FPing nil "12345678"))  ; 17 wire bytes
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -13,7 +13,7 @@
 ;;; (the frame is consumed and only that stream is reset). Never raises on any input bytes. http2 builds the
 ;;; connection state machine on top of this codec and re-exports the frame functions.
 
-(module http2_frame
+(module http.http2_frame
   (export H2Frame FData FHeaders FPriority FRstStream FSettings FPushPromise FPing FGoaway FWindowUpdate FContinuation
           FUnknown h2frame-p fdata-p fheaders-p fpriority-p frststream-p fsettings-p fpushpromise-p fping-p fgoaway-p
           fwindowupdate-p fcontinuation-p funknown-p

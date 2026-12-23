@@ -8,7 +8,7 @@
 ;;; ledger cap, TLS close_notify truncation, and redirect driver integration.
 
 (import result :as res)
-(import http1 :as http)
+(import http.http1 :as http)
 (import os.net_abi :as abi)
 (import os.net_url :as url)
 (import os.net_core_pipe :as pipe)

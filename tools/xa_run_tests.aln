@@ -205,6 +205,11 @@
       nil
       (xrt-filter-dir-files abs-dir rel-dir (sys-readdir abs-dir) pfx sfx excl nil))))
 
+;; Concatenate the .aln files of each pillar package directory in rel-dirs, in list order.
+(def- xrt-list-pillar-files (repo-root rel-dirs) !fs-ro
+  (if (null rel-dirs) nil
+    (append (xrt-list-matching-files repo-root (car rel-dirs) "" ".aln" nil) (xrt-list-pillar-files repo-root (cdr rel-dirs)))))
+
 ;; Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
 (def- xrt-parse-proc-env-loop ((buf str) (pos i64) (n i64) (want xrt-str-set) (acc (map str str))) -> (map str str)
   (if (fx>= pos n)
@@ -1760,24 +1765,10 @@
                              "tools/os_lean_extract.aln"))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
          (ml-fs (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil))
-         (pillar-fs (append (xrt-list-matching-files repo-root "lib/db" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/mvc" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/web" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/browser" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/touch" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/surface" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/series" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/stats" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/num" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/text" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/doc" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/data" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/os" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/store" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/query" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/devtools" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/compress" "" ".aln" nil)
-                            (xrt-list-matching-files repo-root "lib/jtools" "" ".aln" nil)))
+         (pillar-fs (xrt-list-pillar-files repo-root (list "lib/db" "lib/mvc" "lib/web" "lib/browser" "lib/touch" "lib/surface"
+                                                           "lib/series" "lib/stats" "lib/num" "lib/text" "lib/doc" "lib/data"
+                                                           "lib/os" "lib/store" "lib/query" "lib/devtools" "lib/compress"
+                                                           "lib/jtools" "lib/http")))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))

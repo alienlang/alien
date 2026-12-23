@@ -1,5 +1,5 @@
 ;; Internal HTTP/1 byte classification and wire token, host, and framing value scanners.
-(module http1_lex
+(module http.http1_lex
   (import result :as res)
   (export digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop all-vchar-loop
     all-field-bytes-loop skip-printable-ascii scan-ascii-field scan-vchars ascii-ieq? span-ieq-lower?

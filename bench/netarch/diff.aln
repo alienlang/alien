@@ -3,7 +3,7 @@
 (import dns :as dns)
 (import asn1 :as a)
 (import compress.archive :as arc)
-(import http1 :as h)
+(import http.http1 :as h)
 (import crypto :as k)
 (import result :as r)
 
@@ -107,7 +107,58 @@
               (out (if tar? (arc/tar-unpack raw) (arc/zip-unpack raw))))
          (cat (k/sha256-hex s) (unpack-out out)))))))
 
-;; Exercise the token map over all octets and the scanner on exact CR, LF and control boundaries.
+;; Length-prefix one field so adjacent fields cannot run together.
+(def- fld ((s str)) -> str (cat (str (len s)) ":" s))
+
+;; A count-prefixed run of length-prefixed name/value fields.
+(def- fpairs ((ps (list (pair str str))) (n i64) (acc str)) -> str
+  (if (null ps) (cat (fld (str n)) acc)
+    (fpairs (cdr ps) (fx+ n 1) (cat acc (fld (car (car ps))) (fld (cdr (car ps)))))))
+
+;; The request fields in declaration order, via public accessors (no record tags or constructor IDs).
+(def- req-fields ((v h/HttpRequest)) -> str
+  (cat (fld (h/httprequest-method v)) (fld (h/httprequest-target v)) (fld (h/httprequest-version v))
+       (fpairs (h/httprequest-headers v) 0 "") (fld (h/httprequest-body v)) (fpairs (h/httprequest-trailers v) 0 "")
+       (fld (str (h/httprequest-consumed-bytes v))) (if (h/httprequest-keep-alive? v) "T" "F")))
+
+;; The response fields in declaration order, via public accessors.
+(def- resp-fields ((v h/HttpResponse)) -> str
+  (cat (fld (h/httpresponse-version v)) (fld (str (h/httpresponse-status v))) (fld (h/httpresponse-reason v))
+       (fpairs (h/httpresponse-headers v) 0 "") (fld (h/httpresponse-body v)) (fpairs (h/httpresponse-trailers v) 0 "")
+       (fld (str (h/httpresponse-consumed-bytes v))) (if (h/httpresponse-keep-alive? v) "T" "F")))
+
+;; The body framing variant and its length.
+(def- framing ((f h/HttpBodyFraming)) -> str
+  (match f ((h/BodyNone) "N") ((h/BodyFixed n) (cat "F" (fld (str n)))) ((h/BodyChunked) "C") ((h/BodyCloseDelimited) "D")))
+
+;; The request-head fields in declaration order, via public accessors.
+(def- head-fields ((v h/HttpRequestHead)) -> str
+  (cat (fld (h/httprequesthead-method v)) (fld (h/httprequesthead-target v)) (fld (h/httprequesthead-version v))
+       (fpairs (h/httprequesthead-headers v) 0 "") (framing (h/httprequesthead-framing v))
+       (fld (str (h/httprequesthead-consumed-bytes v))) (if (h/httprequesthead-keep-alive? v) "T" "F")))
+
+;; Wire bytes or exact error text of a formatter result.
+(def- wire ((x (r/Result str str))) -> str
+  (match x ((r/Ok s) (cat "W" (fld s))) ((r/Err e) (cat "E" (fld e)))))
+
+;; Result, Complete/Incomplete state and every public field of a parse result, in a module-independent form, so
+;; the digest does not depend on where http1 lives (flat http1 or http.http1).
+(def- req-result ((x (r/Result (h/HttpOutcome h/HttpRequest) str))) -> str
+  (match x ((r/Err e) (cat "E" (fld e))) ((r/Ok (h/Incomplete n)) (cat "I" (fld (str n))))
+    ((r/Ok (h/Complete v)) (cat "C" (req-fields v) (wire (h/http-format-request-obj v))))))
+
+;; As req-result, for a parsed response.
+(def- resp-result ((x (r/Result (h/HttpOutcome h/HttpResponse) str))) -> str
+  (match x ((r/Err e) (cat "E" (fld e))) ((r/Ok (h/Incomplete n)) (cat "I" (fld (str n))))
+    ((r/Ok (h/Complete v)) (cat "C" (resp-fields v) (wire (h/http-format-response-obj v))))))
+
+;; As req-result, for a parsed request head.
+(def- head-result ((x (r/Result (h/HttpOutcome h/HttpRequestHead) str))) -> str
+  (match x ((r/Err e) (cat "E" (fld e))) ((r/Ok (h/Incomplete n)) (cat "I" (fld (str n))))
+    ((r/Ok (h/Complete v)) (cat "C" (head-fields v)))))
+
+;; Exercise the token map over all octets and the scanner on exact CR, LF and control boundaries; the request head
+;; is left open or ends with no body, a Content-Length or chunked framing.
 (def- http-case ((i i64)) -> str
   (let* ((rank (fxand (fxshr i 3) 255)) (b (bytes-byte rank))
          (line (cat (c/repeat-bytes "x" (fxand (fxshr i 5) 31)) b (str i)))
@@ -120,14 +171,18 @@
                     (2 (sub q 0 (fxmod (fx* i 29) (len q))))
                     (3 (cat "GET / HTTP/1.1\r\nHost: a\r\nNo" line "\r\n\r\n"))
                     (4 (cat "GET / HTTP/1.1\r\nHost: a\r\nX \t: " line "\r\n\r\n"))
-                    (else q)))
-         (rq (h/http-parse-request-opts request opts))
-         (rs (h/http-parse-response-opts rsp opts)))
-    (cat (show (list (h/http-token? b) (h/http-field-value? line)))
-         (show rq) (show rs)
-         (match rq ((r/Ok (h/Complete v)) (show (h/http-format-request-obj v))) (else ""))
-         (match rs ((r/Ok (h/Complete v)) (show (h/http-format-response-obj v))) (else ""))
-         (show (h/http-parse-request-head-opts (cat "GET / HTTP/1.1\r\nHost: a\r\nX: " line) opts)))))
+                    (else q))))
+    (cat (if (h/http-token? b) "T" "F") (if (h/http-field-value? line) "T" "F")
+         (req-result (h/http-parse-request-opts request opts))
+         (resp-result (h/http-parse-response-opts rsp opts))
+         (head-result (h/http-parse-request-head-opts
+                        (cat "GET / HTTP/1.1\r\nHost: a\r\nX: " line
+                             (case (fxand (fxshr i 6) 3)
+                               (0 "")
+                               (1 "\r\n\r\n")
+                               (2 (cat "\r\nContent-Length: " (str (fxand i 15)) "\r\n\r\n"))
+                               (else "\r\nTransfer-Encoding: chunked\r\n\r\n")))
+                        opts)))))
 
 ;; Frame every result so matching aggregate hashes imply matching per-case bytes in fixed order.
 (def- cases ((f (fn (i64) str)) (i i64) (sb !strbuf)) -> str

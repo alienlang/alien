@@ -66,7 +66,7 @@
     "bench/perf_guard/codecs/yuv_only.aln": "3add09ae966af0a76c4e4b8f25e70930bcf5d0ec8c5545a24fc6397e7d0e43c1",
     "bench/perf_guard/copy_kern.aln": "33589d770222e1b24420240dc617c2c18586103c726741c72c0602c8ac4fe517",
     "bench/perf_guard/domain.aln": "c8c68280815e3128898ffc510d5e11a59fd164f2bbfe67c1629da2865a6db307",
-    "bench/perf_guard/hot.aln": "58ab36c699e1e52e7745965da41bc9e0f5f85a83d1883295a8593228209a616f",
+    "bench/perf_guard/hot.aln": "33863ed3c1418da94ade24067c92a0da9884488008940fd262adf8d8216a252e",
     "bench/perf_guard/leaf_call.aln": "ac51a27b441fc9a7cc0db39295a45248737a7eee5a29710d217d08f29ff159c7",
     "bench/perf_guard/leaf_call.c": "7632b116c83d311c87f5482456b3cb73da49f57adca62869449bc8bb9a2a0731",
     "bench/perf_guard/lib_rss_host.c": "d6dcdbf83fdd0a6a77a5bdcb54973603f3a2eb3d1bc113a7e4808b34ff7e9adc",

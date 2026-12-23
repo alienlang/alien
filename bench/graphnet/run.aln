@@ -74,27 +74,68 @@
     (if (equal p "") (progn (print (cat "[SKIP] " name ": " tool " not found")) nil)
       (list (make-arm name (cons p args) (version p "--version") nil nil)))))
 
-;; A lib must hold exactly one graph layout: query/graph.aln (nested) or graph.aln (flat). Returns "" when it does,
-;; else the error to report; both present or neither present is fatal.
-(def- layout-error ((lib str)) -> str !fs-ro
-  (let ((nested (sh/file-p (cat lib "/query/graph.aln"))) (flat (sh/file-p (cat lib "/graph.aln")))
-        (want "expected exactly one of query/graph.aln (nested) or graph.aln (flat)"))
-    (cond ((and nested flat) (cat "graphnet: " lib ": " want "; found both"))
-          ((or nested flat) "")
+;; The kind of the entry at p from one lstat on the raw path, never following a final symlink: 'none when absent,
+;; 'file for a regular file, 'dir for a real directory, 'bad for anything else (a symlink, dangling or not, a FIFO, a
+;; socket, a device) and for a NUL-bearing path.
+(def- entry-kind ((p str)) -> sym !fs-ro
+  (if (fx>= (bytes-find-byte p 0 0) 0) 'bad
+    (let ((st (sys-lstat p)))
+      (if (null st) 'none
+        (let ((fmt (fxand (nth 2 st) 61440)))
+          (cond ((fx= fmt 32768) 'file) ((fx= fmt 16384) 'dir) (t 'bad)))))))
+
+;; The layout of module stem in lib from at most three lstat probes: 'nested or 'flat when exactly one of
+;; pkg/stem.aln (nested) or stem.aln (flat) is a regular file that is not a symlink, under a pkg/ that is absent or a
+;; real directory; otherwise 'bad-pkg, 'bad-nested, 'bad-flat, 'both or 'neither.
+(def- layout-kind ((lib str) (pkg str) (stem str)) -> sym !fs-ro
+  (let* ((pk (entry-kind (cat lib "/" pkg)))
+         (nk (if (eq pk 'dir) (entry-kind (cat lib "/" pkg "/" stem ".aln")) 'none))
+         (fk (entry-kind (cat lib "/" stem ".aln"))))
+    (cond ((not (or (eq pk 'dir) (eq pk 'none))) 'bad-pkg)
+          ((not (or (eq nk 'file) (eq nk 'none))) 'bad-nested)
+          ((not (or (eq fk 'file) (eq fk 'none))) 'bad-flat)
+          ((and (eq nk 'file) (eq fk 'file)) 'both)
+          ((eq nk 'file) 'nested)
+          ((eq fk 'file) 'flat)
+          (t 'neither))))
+
+;; "" for a 'nested or 'flat layout kind, else the error to report for it.
+(def- layout-message ((lib str) (pkg str) (stem str) (k sym)) -> str
+  (let ((want (cat "expected exactly one of " pkg "/" stem ".aln (nested) or " stem ".aln (flat)")))
+    (cond ((or (eq k 'nested) (eq k 'flat)) "")
+          ((eq k 'bad-pkg) (cat "graphnet: " lib "/" pkg ": not a real directory"))
+          ((eq k 'bad-nested) (cat "graphnet: " lib "/" pkg "/" stem ".aln: not a regular file"))
+          ((eq k 'bad-flat) (cat "graphnet: " lib "/" stem ".aln: not a regular file"))
+          ((eq k 'both) (cat "graphnet: " lib ": " want "; found both"))
           (t (cat "graphnet: " lib ": " want "; found neither")))))
 
-;; The driver imports query.graph. For a flat lib, build a scratch copy that imports graph in its own directory;
-;; fail on an ambiguous or missing layout or when the rewrite changes nothing.
-(def- arm-driver ((lib str) (src str) (dir str) (name str)) -> str (!io !fs-ro !fs)
-  (let ((drv (cat src "/driver.aln")) (bad (layout-error lib)))
-    (cond ((not (equal bad "")) (error bad))
-          ((sh/file-p (cat lib "/query/graph.aln")) drv)
-          (t (let* ((text (read-file drv)) (flat (s/replace-all text "(import query.graph " "(import graph "))
-                    (sdir (cat dir "/" name "-src")) (out (cat sdir "/driver.aln")))
-               (if (or (equal flat text) (not (sh/mkdir-p sdir))) (error (cat name ": cannot prepare flat-layout driver"))
-                 (progn (write-file out flat) out)))))))
+;; The first layout error of the two moved driver imports (query.graph, then http.mime), or "" when both are unambiguous.
+(def- layouts-error ((lib str)) -> str !fs-ro
+  (let ((bad (layout-message lib "query" "graph" (layout-kind lib "query" "graph"))))
+    (if (equal bad "") (layout-message lib "http" "mime" (layout-kind lib "http" "mime")) bad)))
 
-;; Both Alien arms use the same driver (modulo the graph import path), compiler, optimization and runtime.
+;; The driver text for lib with the (import pkg.stem line spelled (import stem when lib holds the flat layout, from
+;; one layout-kind probe; fail on any other layout or when the rewrite changes nothing.
+(def- layout-text ((lib str) (text str) (pkg str) (stem str) (name str)) -> str !fs-ro
+  (let ((k (layout-kind lib pkg stem)))
+    (cond ((eq k 'nested) text)
+          ((eq k 'flat)
+           (let ((flat (s/replace-all text (cat "(import " pkg "." stem " ") (cat "(import " stem " "))))
+             (if (equal flat text) (error (cat name ": cannot prepare flat-layout driver")) flat)))
+          (t (error (layout-message lib pkg stem k))))))
+
+;; The driver imports query.graph and http.mime. For a lib with either one flat (graph before Wave 3P, mime before
+;; Wave 3R), build a scratch copy with the flat import spelling in its own directory; both layouts are checked
+;; before anything is written.
+(def- arm-driver ((lib str) (src str) (dir str) (name str)) -> str (!io !fs-ro !fs)
+  (let* ((drv (cat src "/driver.aln")) (text (read-file drv))
+         (out-text (layout-text lib (layout-text lib text "query" "graph" name) "http" "mime" name)))
+    (if (equal out-text text) drv
+      (let* ((sdir (cat dir "/" name "-src")) (out (cat sdir "/driver.aln")))
+        (if (not (sh/mkdir-p sdir)) (error (cat name ": cannot prepare flat-layout driver"))
+          (progn (write-file out out-text) out))))))
+
+;; Both Alien arms use the same driver (modulo the graph and mime import paths), compiler, optimization and runtime.
 (def- alien-arm ((alien str) (lib str) (src str) (dir str) (name str)) -> Arm (!io !fs-ro !fs !exec)
   (let ((out (cat dir "/" name)))
     (checked (list alien "--lib-dir" lib "--strict-types" "--caps" "io,fs" "-O2"
@@ -251,7 +292,7 @@
          (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src))))
     (if (not (and (stringp cpu) (numberp (s/parse-uint cpu)) (stringp base) (stringp before) (numberp n) (<= 9 n) (<= n 101)))
       (error "usage: run.aln CPU SCRATCH BASE_LIB_DIR [ROUNDS (9..101)]") nil)
-    (let ((bad (layout-error (sh/abs-path before))))
+    (let ((bad (layouts-error (sh/abs-path before))))
       (if (not (equal bad "")) (progn (print-err bad) 1) (run-bench cpu base before n src root)))))
 
 ;; Build every arm, verify all digests, then time the interleaved rounds into a fresh run directory.

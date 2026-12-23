@@ -1,7 +1,7 @@
 ;;; Pure MIME toolkit: RFC 9110 media types and Accept negotiation, RFC 6266/8187/2231 Content-Disposition,
 ;;; RFC 7578/2046 multipart/form-data, RFC 2045 Quoted-Printable and RFC 2047 encoded words.
 ;;; Every entry point validates its arguments and returns Ok or Err "mime: ..."; nothing raises.
-(module mime
+(module http.mime
   (import result :as res)
   (import common_util :as _cu)
   (import json_scan :as scan)

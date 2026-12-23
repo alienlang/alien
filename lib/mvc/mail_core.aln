@@ -8,7 +8,7 @@
   (import datetime :as dt)
   (import cidr :as cidr)
   (import crypto :as crypto)
-  (import mime :as mime)
+  (import http.mime :as mime)
   (export EmailDraft make-emaildraft ValidatedEmail MailErr MailErrInvalid MailErrHtmlNotMaterialized MailErrTooLarge
     mail-build mail-render-rfc5322 mail-smtp-dot-stuff mail-render-provider-json
     mail-from mail-recipients mail-ehlo-domain-p mail-sasl-credential-p mail-http-headers-p mail-http-authorization-p

@@ -1218,7 +1218,7 @@
                      (list "build/alien" "--no-macro-cache" "--caps" "none" "--strict-types" "--check-only"
                            "--lib-dir" "lib" "--file" "examples/alien_os/net/alien_browser_chrome.aln")
                      ""))
-         (forb-wasm (list "os.net_mock" "os.net_dns" "dns" "os.net_flow" "os.net_http1" "http1"
+         (forb-wasm (list "os.net_mock" "os.net_dns" "dns" "os.net_flow" "os.net_http1" "http.http1"
                           "os.net_l2l3" "os.net_core_t1" "os.net_virtio" "os.net_tls_host"
                           "os.net_entropy_*" "acr_*" "os.fs_store" "os.fs_core" "os.fs_log" "os.fs_wire"))
          (forb-mock (list "os.net_wasm" "os.net_dns" "dns" "os.net_l2l3" "os.net_core_t1" "os.net_virtio"

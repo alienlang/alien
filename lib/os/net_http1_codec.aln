@@ -51,7 +51,7 @@
 
   (import os.net_abi :as abi)
   (import os.net_url :as url)
-  (import http1 :as http)
+  (import http.http1 :as http)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------

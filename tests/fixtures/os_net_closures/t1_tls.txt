@@ -1,5 +1,5 @@
-http1
-http1_lex
+http.http1
+http.http1_lex
 os.access
 os.access_profiles
 os.dev_access

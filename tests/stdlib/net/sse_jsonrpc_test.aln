@@ -11,7 +11,7 @@
 ;;;      single-line framing, and protocol errors (-32700 parse error, -32600 invalid request).
 
 (import json :as json)
-(import sse :as sse)
+(import http.sse :as sse)
 (import jtools.jsonrpc :as rpc)
 
 ;; ---------------------------------------------------------------------------
