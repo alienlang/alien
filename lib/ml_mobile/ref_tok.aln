@@ -123,15 +123,32 @@
                  (cons 65533 1))))
             (t (cons 65533 1)))))))
 
-  ;; Unicode category (1=Letter, 2=Number, 3=Space, 0=Other) via range table or ASCII fallback.
-  (def- ucat ((rt RefTok) (cp i64)) -> i64
+  ;; True iff ranges[i..] matches expected list pat element-by-element.
+  (def- ranges-prefix-eq ((r (vec i64)) (pat (list i64)) (i i64)) -> bool
     (cond
-      ((fx> (reftok-n-ranges rt) 0)
-       (tu/unicode-cat (reftok-ranges rt) (reftok-n-ranges rt) cp))
-      ((or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))) 1)
-      ((and (fx>= cp 48) (fx<= cp 57)) 2)
-      ((or (fx= cp 32) (and (fx>= cp 9) (fx<= cp 13))) 3)
-      (t 0)))
+      ((null pat) t)
+      ((fx= (at r i) (car pat)) (ranges-prefix-eq r (cdr pat) (fx+ i 1)))
+      (t nil)))
+
+  ;; True iff ranges has exact standard ASCII triples (9..13=3, 32=3, 48..57=2, 65..90=1, 97..122=1) and next >= 128.
+  (def- std-ascii-ranges-p ((rt RefTok)) -> bool
+    (let ((nr (reftok-n-ranges rt))
+          (r (reftok-ranges rt)))
+      (or (fx<= nr 0)
+          (and (fx>= nr 5) (fx>= (len r) (fx* nr 3))
+               (ranges-prefix-eq r '(9 13 3 32 32 3 48 57 2 65 90 1 97 122 1) 0)
+               (or (fx= nr 5) (fx>= (at r 15) 128))))))
+
+  ;; Unicode category (1=Letter, 2=Number, 3=Space, 0=Other) with content-verified O(1) ASCII fast path.
+  (def- ucat ((rt RefTok) (std-ascii bool) (cp i64)) -> i64
+    (let ((nr (reftok-n-ranges rt)))
+      (cond
+        ((and (fx> nr 0) (or (fx>= cp 128) (not std-ascii)))
+         (tu/unicode-cat (reftok-ranges rt) nr cp))
+        ((or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))) 1)
+        ((and (fx>= cp 48) (fx<= cp 57)) 2)
+        ((or (fx= cp 32) (and (fx>= cp 9) (fx<= cp 13))) 3)
+        (t 0))))
 
   ;; ASCII lowercase helper for case-insensitive contractions.
   (def- ascii-lo ((b i64)) -> i64
@@ -157,14 +174,20 @@
            (fx+ pos 3))
           (t pos)))))
 
-  ;; Advance while code points satisfy category want-cat (up to max-cnt, or unlimited if max-cnt <= 0).
-  (def- scan-cat ((rt RefTok) (s str) (pos i64) (end i64) (want-cat i64) (max-cnt i64) (cnt i64)) -> i64
+  ;; Advance while code points satisfy category want-cat (truly zero-alloc on ASCII bytes).
+  (def- scan-cat ((rt RefTok) (std-ascii bool) (s str) (pos i64) (end i64) (want-cat i64)
+                  (max-cnt i64) (cnt i64)) -> i64
     (if (or (fx>= pos end) (and (fx> max-cnt 0) (fx>= cnt max-cnt)))
       pos
-      (let ((d (decode-utf8-at s pos end)))
-        (if (fx= (ucat rt (car d)) want-cat)
-          (scan-cat rt s (fx+ pos (cdr d)) end want-cat max-cnt (fx+ cnt 1))
-          pos))))
+      (let ((b0 (byte s pos)))
+        (if (fx< b0 128)
+          (if (fx= (ucat rt std-ascii b0) want-cat)
+            (scan-cat rt std-ascii s (fx+ pos 1) end want-cat max-cnt (fx+ cnt 1))
+            pos)
+          (let ((d (decode-utf8-at s pos end)))
+            (if (fx= (ucat rt std-ascii (car d)) want-cat)
+              (scan-cat rt std-ascii s (fx+ pos (cdr d)) end want-cat max-cnt (fx+ cnt 1))
+              pos))))))
 
   ;; Advance past trailing CR (13) or LF (10) bytes.
   (def- scan-crlf ((s str) (pos i64) (end i64)) -> i64
@@ -173,40 +196,40 @@
       pos))
 
   ;; Scan maximal whitespace run starting at pos: returns (ws-end . (prev-ws-start . last-nl-end)).
-  (def- scan-ws ((rt RefTok) (s str) (pos i64) (end i64) (prev i64) (last-nl i64))
+  (def- scan-ws ((rt RefTok) (std-ascii bool) (s str) (pos i64) (end i64) (prev i64) (last-nl i64))
     -> (pair i64 (pair i64 i64))
     (if (fx>= pos end)
       (cons pos (cons prev last-nl))
       (let* ((d (decode-utf8-at s pos end))
              (cp (car d))
              (nxt (fx+ pos (cdr d))))
-        (if (fx= (ucat rt cp) 3)
-          (scan-ws rt s nxt end pos (if (or (fx= cp 10) (fx= cp 13)) nxt last-nl))
+        (if (fx= (ucat rt std-ascii cp) 3)
+          (scan-ws rt std-ascii s nxt end pos (if (or (fx= cp 10) (fx= cp 13)) nxt last-nl))
           (cons pos (cons prev last-nl))))))
 
   ;; Compute end offset of next pre-tokenizer piece starting at pos < end for Families 1 & 2 (Llama3 / Qwen2/3).
-  (def- next-piece-f12 ((rt RefTok) (s str) (pos i64) (end i64) (max-dig i64)) -> i64
+  (def- next-piece-f12 ((rt RefTok) (std-ascii bool) (s str) (pos i64) (end i64) (max-dig i64)) -> i64
     (let ((c-end (match-contraction s pos end t)))
       (if (fx> c-end pos)
         c-end
         (let* ((d0 (decode-utf8-at s pos end))
                (cp0 (car d0))
                (p1 (fx+ pos (cdr d0)))
-               (cat0 (ucat rt cp0)))
+               (cat0 (ucat rt std-ascii cp0)))
           (cond
             ;; [^\r\n\p{L}\p{N}]?\p{L}+
-            ((fx= cat0 1) (scan-cat rt s p1 end 1 0 1))
+            ((fx= cat0 1) (scan-cat rt std-ascii s p1 end 1 0 1))
             ((and (not (fx= cp0 13)) (not (fx= cp0 10)) (not (fx= cat0 2)) (fx< p1 end)
-                  (fx= (ucat rt (car (decode-utf8-at s p1 end))) 1))
-             (scan-cat rt s p1 end 1 0 0))
+                  (fx= (ucat rt std-ascii (car (decode-utf8-at s p1 end))) 1))
+             (scan-cat rt std-ascii s p1 end 1 0 0))
             ;; \p{N}{1,max-dig}
-            ((fx= cat0 2) (scan-cat rt s p1 end 2 max-dig 1))
+            ((fx= cat0 2) (scan-cat rt std-ascii s p1 end 2 max-dig 1))
             ;;  ?[^\s\p{L}\p{N}]+[\r\n]*
-            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 0))
-             (scan-crlf s (scan-cat rt s p1 end 0 0 0) end))
-            ((fx= cat0 0) (scan-crlf s (scan-cat rt s p1 end 0 0 1) end))
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt std-ascii (car (decode-utf8-at s p1 end))) 0))
+             (scan-crlf s (scan-cat rt std-ascii s p1 end 0 0 0) end))
+            ((fx= cat0 0) (scan-crlf s (scan-cat rt std-ascii s p1 end 0 0 1) end))
             ;; \s*[\r\n]+ | \s+(?!\S) | \s+
-            (t (let* ((ws (scan-ws rt s pos end pos pos))
+            (t (let* ((ws (scan-ws rt std-ascii s pos end pos pos))
                       (ws-end (car ws))
                       (prev-s (car (cdr ws)))
                       (last-nl (cdr (cdr ws))))
@@ -217,31 +240,31 @@
                    (t ws-end)))))))))
 
   ;; Compute end offset of next pre-tokenizer piece starting at pos < end for Family 3 (SmolLM2 / GPT-2 + single digits).
-  (def- next-piece-f3 ((rt RefTok) (s str) (pos i64) (end i64)) -> i64
+  (def- next-piece-f3 ((rt RefTok) (std-ascii bool) (s str) (pos i64) (end i64)) -> i64
     (let ((c-end (match-contraction s pos end nil)))
       (if (fx> c-end pos)
         c-end
         (let* ((d0 (decode-utf8-at s pos end))
                (cp0 (car d0))
                (p1 (fx+ pos (cdr d0)))
-               (cat0 (ucat rt cp0)))
+               (cat0 (ucat rt std-ascii cp0)))
           (cond
             ;;  ?\p{L}+
-            ((fx= cat0 1) (scan-cat rt s p1 end 1 0 1))
-            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 1))
-             (scan-cat rt s p1 end 1 0 0))
+            ((fx= cat0 1) (scan-cat rt std-ascii s p1 end 1 0 1))
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt std-ascii (car (decode-utf8-at s p1 end))) 1))
+             (scan-cat rt std-ascii s p1 end 1 0 0))
             ;; \p{N}
             ((fx= cat0 2) p1)
             ;;  ?[^\s\p{L}\p{N}]+
-            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 0))
-             (scan-cat rt s p1 end 0 0 0))
-            ((fx= cat0 0) (scan-cat rt s p1 end 0 0 1))
+            ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt std-ascii (car (decode-utf8-at s p1 end))) 0))
+             (scan-cat rt std-ascii s p1 end 0 0 0))
+            ((fx= cat0 0) (scan-cat rt std-ascii s p1 end 0 0 1))
             ;; \s+(?!\S) | \s+ (SmolLM2 splits digits before GPT-2, so whitespace before a digit stays whole)
-            (t (let* ((ws (scan-ws rt s pos end pos pos))
+            (t (let* ((ws (scan-ws rt std-ascii s pos end pos pos))
                       (ws-end (car ws))
                       (prev-s (car (cdr ws)))
                       (stop-dig (and (fx< ws-end end)
-                                     (fx= (ucat rt (car (decode-utf8-at s ws-end end))) 2))))
+                                     (fx= (ucat rt std-ascii (car (decode-utf8-at s ws-end end))) 2))))
                  (cond
                    ((or (fx= ws-end end) stop-dig) ws-end)
                    ((fx> prev-s pos) prev-s)
@@ -249,18 +272,18 @@
 
   ;; Split literal text s[pos..end) into pre-tokenizer byte pieces.
   (def ref-pretokenize ((rt RefTok) (s str)) -> (list str)
-    (pretok-loop rt s 0 (len s) nil))
+    (pretok-loop rt (std-ascii-ranges-p rt) s 0 (len s) nil))
 
   ;; Loop for ref-pretokenize.
-  (def- pretok-loop ((rt RefTok) (s str) (pos i64) (end i64) (acc (list str))) -> (list str)
+  (def- pretok-loop ((rt RefTok) (std-ascii bool) (s str) (pos i64) (end i64) (acc (list str))) -> (list str)
     (if (fx>= pos end)
       (reverse acc)
       (let* ((fam (reftok-family rt))
-             (nxt (cond ((fx= fam 1) (next-piece-f12 rt s pos end 3))
-                        ((fx= fam 2) (next-piece-f12 rt s pos end 1))
-                        (t (next-piece-f3 rt s pos end))))
+             (nxt (cond ((fx= fam 1) (next-piece-f12 rt std-ascii s pos end 3))
+                        ((fx= fam 2) (next-piece-f12 rt std-ascii s pos end 1))
+                        (t (next-piece-f3 rt std-ascii s pos end))))
              (step (if (fx> nxt pos) nxt (fx+ pos 1))))
-        (pretok-loop rt s step end (cons (sub s pos step) acc)))))
+        (pretok-loop rt std-ascii s step end (cons (sub s pos step) acc)))))
 
   ;; Convert byte string piece into initial single-byte token list, dropping absent bytes before BPE
   ;; (matches the official SmolLM2 tokenizer with unk_token=null for Family 3 sparse byte vocabularies).
@@ -398,17 +421,17 @@
               (t (bpe-fast-init ts 0 n (reftok-merges rt)
                                 (i64-vec-make n -1) (i64-vec-make n -1) (i64-vec-make n -1) (BEmpty)))))))))
 
-  ;; Longest matching special token at s[pos..end): returns (tok-id . match-len) or (-1 . 0).
-  (def- longest-special-at ((sps (list (pair str i64))) (s str) (pos i64) (end i64)
+  ;; Longest matching special token at s[pos..end) via zero-alloc first-byte guard + string-eq-at.
+  (def- longest-special-at ((sps (list (pair str i64))) (s str) (pos i64) (end i64) (b0 i64)
                              (bt i64) (bl i64)) -> (pair i64 i64)
     (if (null sps)
       (cons bt bl)
       (let* ((sp (car (car sps)))
              (id (cdr (car sps)))
              (sl (len sp)))
-        (if (and (fx> sl bl) (fx<= (fx+ pos sl) end) (equal (sub s pos (fx+ pos sl)) sp))
-          (longest-special-at (cdr sps) s pos end id sl)
-          (longest-special-at (cdr sps) s pos end bt bl)))))
+        (if (and (fx> sl bl) (fx<= (fx+ pos sl) end) (fx= (byte sp 0) b0) (string-eq-at s pos sp))
+          (longest-special-at (cdr sps) s pos end b0 id sl)
+          (longest-special-at (cdr sps) s pos end b0 bt bl)))))
 
   ;; Encode all pieces of a literal span and prepend in reverse to acc.
   (def- encode-pieces ((rt RefTok) (ps (list str)) (acc (list i64))) -> (list i64)
@@ -428,7 +451,7 @@
                           (acc (list i64))) -> (list i64)
     (if (fx>= pos end)
       (reverse (if (fx> end lit) (encode-pieces rt (ref-pretokenize rt (sub s lit end)) acc) acc))
-      (let ((hit (longest-special-at active s pos end -1 0)))
+      (let ((hit (longest-special-at active s pos end (byte s pos) -1 0)))
         (if (fx>= (car hit) 0)
           (let ((acc1 (if (fx> pos lit) (encode-pieces rt (ref-pretokenize rt (sub s lit pos)) acc) acc)))
             (tok-special-loop rt active s (fx+ pos (cdr hit)) (fx+ pos (cdr hit)) end (cons (car hit) acc1)))

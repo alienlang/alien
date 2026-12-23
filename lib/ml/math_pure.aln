@@ -24,6 +24,7 @@
           with-oct0-sincos-m
           with-sincos-fast-m
           with-sincos-m
+          with-sincos-split-m
           tanh
           rsqrt
           pow
@@ -904,6 +905,48 @@
                    (c# (f64+ w# (f64+ (f64- (f64- (bytes-f64-at t# 120) w#) hz#) (f64* q# z2#)))))
               (let ((,c c#) (,s s#)) ,body)))
            (t (let ((,c (ml.math_pure/cos x#)) (,s (ml.math_pure/sin x#))) ,body))))))
+
+  ;; Inline bit-exact sincos sharing ONE polynomial across oct0 (|x|<pi/4) and Cody-Waite (|x|<2^20) + out-of-line slow-body.
+  ;; Eliminates duplicate polynomial Wasm32 bloat while skipping Cody-Waite on >50% of RoPE lanes and preserving pwf!
+  (defmacro with-sincos-split-m (c s x body slow-body)
+    (let ((tab (trig-tab)))
+      `(let* ((x# ,x) (z0# (f64* x# x#)))
+         (if (f64< z0# 5.551115123125783e-17)
+           (let ((,c 1.0) (,s x#)) ,body)
+           (let* ((t# ,tab)
+                  (oct0# (f64< z0# 0.6168502750680848))
+                  (ks# (if oct0# 6755399441055744.0 (f64+ (f64* 0.6366197723675814 x#) 6755399441055744.0)))
+                  (kd# (if oct0# 0.0 (f64- ks# 6755399441055744.0)))
+                  (t0# (if oct0# x# (f64- x# (f64* (bytes-f64-at t# 184) kd#))))
+                  (w# (if oct0# 0.0 (f64* (bytes-f64-at t# 192) kd#)))
+                  (y# (if oct0# x# (f64- t0# w#)))
+                  (tt# (if oct0# 0.0 (f64* (bytes-f64-at t# 200) kd#))))
+             (if (or oct0# (and (f64< z0# 1099511627776.0) (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)))
+               (let* ((dr# (if oct0# 0.0 (f64- (f64- t0# y#) w#)))
+                      (z# (f64* y# y#)) (v# (f64* z# y#)) (z2# (f64* z# z#))
+                      (p# (f64+ (f64+ (bytes-f64-at t# 64) (f64* z# (bytes-f64-at t# 72)))
+                                (f64* z2# (f64+ (f64+ (bytes-f64-at t# 80) (f64* z# (bytes-f64-at t# 88)))
+                                                (f64* z2# (f64+ (bytes-f64-at t# 96) (f64* z# (bytes-f64-at t# 104))))))))
+                      (sk# (f64+ y# (f64+ (f64* v# (bytes-f64-at t# 112))
+                                          (f64+ (f64* (f64* v# z#) p#)
+                                                (f64* dr# (f64- (bytes-f64-at t# 120) (f64* (bytes-f64-at t# 128) z#)))))))
+                      (q# (f64+ (f64+ (bytes-f64-at t# 136) (f64* (bytes-f64-at t# 144) z#))
+                                (f64* (f64+ (f64+ (bytes-f64-at t# 152) (f64* (bytes-f64-at t# 160) z#))
+                                            (f64* (f64+ (bytes-f64-at t# 168) (f64* (bytes-f64-at t# 176) z#)) z2#))
+                                      z2#)))
+                      (hz# (f64* (bytes-f64-at t# 128) z#)) (cw# (f64- (bytes-f64-at t# 120) hz#))
+                      (ck# (f64+ cw# (f64+ (f64- (f64- (bytes-f64-at t# 120) cw#) hz#)
+                                           (f64- (f64* q# z2#) (f64* y# dr#)))))
+                      (sb# (f64->bits sk#)) (cb# (f64->bits ck#)) (xd# (u64-xor sb# cb#))
+                      (q0u# (u64-and (f64->bits ks#) 3))
+                      (q0# (if (fixnump q0u#) q0u# 0))
+                      (q1# (fxand (fx+ q0# 1) 3))
+                      (s# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q0# 1))))
+                                              (u64-shl (fxand q0# 2) 62))))
+                      (c# (bits->f64 (u64-xor (u64-xor sb# (u64-and xd# (fx- 0 (fxand q1# 1))))
+                                              (u64-shl (fxand q1# 2) 62)))))
+                 (let ((,c c#) (,s s#)) ,body))
+               ,slow-body))))))
 
   ;; Inline bit-exact sincos fast path via one 2-part Cody-Waite reduction; runs cold-body on large/near-multiple
   ;; angles so hot affine loops can exit via a cold tail call with zero PWF-killing calls in the hot loop body.
