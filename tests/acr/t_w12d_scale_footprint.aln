@@ -16,6 +16,7 @@
 ;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t_w12d_scale_footprint.aln --bin <out>
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :as th)
 
 ;; Fail immediately with a test-specific diagnostic.
 (def- fail ((msg str)) -> i64
@@ -25,53 +26,24 @@
 (def- check ((label str) ok)
   (if ok t (error (cat "FAIL t_w12d_scale_footprint: " label))))
 
-;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
-
 ;; Integer following marker in s (e.g. "VALUES="), or -1 when the marker is absent.
 (def- marker-int ((s str) (marker str)) -> i64
   (let ((i (string-find s marker 0)))
-    (if (fx< i 0) -1 (first-int s (fx+ i (len marker)) (len s) 0 nil))))
+    (if (fx< i 0) -1 (th/first-int s (fx+ i (len marker)) (len s) 0 nil))))
 
 ;; Resident set size of this process in KiB, from /proc/self/status VmRSS.
 (def- rss-kb () -> i64 !fs-ro
   (let* ((s (read-file "/proc/self/status"))
          (i (string-find s "VmRSS:" 0)))
-    (if (fx< i 0) 0 (first-int s (fx+ i 6) (len s) 0 nil))))
-
-;; True when path is an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
-;; One NUL byte, the /proc/self/environ record separator.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
-
-;; Value of name in /proc/self/environ, or "".
-(def- env-of ((name str)) -> str !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    ""
-    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
-           (k (string-find env (cat (nul-str) name "=") 0))
-           (s (fx+ k (fx+ (len name) 2)))
-           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
-      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+    (if (fx< i 0) 0 (th/first-int s (fx+ i 6) (len s) 0 nil))))
 
 ;; Locate qemu-aarch64 for an AArch64 child run without binfmt_misc ($QEMU_AARCH64, then the standard paths).
 (def- find-qemu () -> (? str) !fs-ro
-  (let ((q (env-of "QEMU_AARCH64")))
+  (let ((q (th/env-of "QEMU_AARCH64")))
     (cond
-      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
-      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (th/exec-file-p q)) q)
+      ((th/exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((th/exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
       (t nil))))
 
 ;; Re-exec self with extra env bindings, runtime flags and a mode flag, through qemu-aarch64 when needed.
@@ -306,9 +278,9 @@
 
 ;; Per-process completion flag path under $TMPDIR (default /tmp), so native main can wait without receiving.
 (def- flag-path ((tag str)) -> str !fs-ro
-  (let ((d (env-of "TMPDIR"))
+  (let ((d (th/env-of "TMPDIR"))
         (st (read-file "/proc/self/stat")))
-    (cat (if (fx> (len d) 0) d "/tmp") "/t_w12d_" tag "." (str (first-int st 0 (len st) 0 nil)))))
+    (cat (if (fx> (len d) 0) d "/tmp") "/t_w12d_" tag "." (str (th/first-int st 0 (len st) 0 nil)))))
 
 ;; Remove path when it exists.
 (def- drop-file ((path str)) !fs

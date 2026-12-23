@@ -17,73 +17,16 @@
 ;;;   Children re-exec this binary with environment overrides, plain and with --gc-size 65536 (GC64K).
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :as th)
 
 ;; Fail immediately with a phase-specific diagnostic message.
 (def- fail ((msg str)) -> i64
   (error (cat "FAIL t_w11b_scale_wake_n4: " msg)))
 
-;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
-(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57))
-         (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (first-int s (fx+ i 1) n acc nil))))))
-
-;; Read a KiB field such as "VmSize:" from /proc/self/status, or -1 if unavailable.
-(def- read-status-kb ((key str)) -> i64 (!io !fs-ro)
-  (let* ((s (read-file "/proc/self/status"))
-         (i (string-find s key 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find s "\n" i)))
-        (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
-
 ;; Integer following marker in s (e.g. "N4-VMSIZE="), or -1 when the marker is absent.
 (def- marker-int ((s str) (marker str)) -> i64
   (let ((i (string-find s marker 0)))
-    (if (fx< i 0) -1 (first-int s (fx+ i (len marker)) (len s) 0 nil))))
-
-;; True when path is an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
-;; One NUL byte, the /proc/self/environ record separator.
-(def- nul-str () -> str
-  (sub (bytes-patch-u32 "...." 0 0) 0 1))
-
-;; Value of name in /proc/self/environ, or "".
-(def- env-of ((name str)) -> str !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    ""
-    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
-           (k (string-find env (cat (nul-str) name "=") 0))
-           (s (fx+ k (fx+ (len name) 2)))
-           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
-      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
-
-;; True when dir/name is a non-group/world-writable executable regular file in a safe dir.
-(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
-  (let ((d (sys-stat dir))
-        (p (cat dir "/" name)))
-    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
-
-;; Locate qemu-aarch64 when running an AArch64 child without binfmt_misc.
-(def- find-qemu () -> (? str) !fs-ro
-  (let ((q (env-of "QEMU_AARCH64"))
-        (home (env-of "HOME")))
-    (cond
-      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
-      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
-      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
-      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
-      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
-      (t nil))))
+    (if (fx< i 0) -1 (th/first-int s (fx+ i (len marker)) (len s) 0 nil))))
 
 ;; Re-exec self with extra env bindings, runtime flags and a CLI mode flag, supporting qemu-aarch64 transparently.
 (def- reexec-self ((env-kvs (list str)) (rt-flags (list str)) (mode-flag str)) -> (list any) (!io !fs-ro !exec)
@@ -91,7 +34,7 @@
          (pre (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env-kvs))
          (tail (append rt-flags (list "--" mode-flag)))
          (r0 (sys-exec (append pre (cons exe tail)) ""))
-         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (th/find-qemu) nil)))
     (if (null q) r0 (sys-exec (append pre (cons q (cons exe tail))) ""))))
 
 ;; ---------------------------------------------------------------------------
@@ -112,7 +55,7 @@
 (def- run-n4-mode () -> i64 (!io !fs-ro !actors)
   (let* ((a (len (build-strs 20000 nil)))
          (b (len (build-strs 4000 nil)))
-         (vm (read-status-kb "VmSize:")))
+         (vm (th/read-status-kb "VmSize:")))
     (print (cat "N4-VMSIZE=" (str vm)))
     (spawn n4-kid (list (self) (fx+ a b)))
     (recv-match
