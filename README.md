@@ -1266,7 +1266,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Constant-time wireless crypto vs OpenSSL `3.5.9`: **1.20x-4.14x** faster
     - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**238** total) Lean 4 proofs
 - **Formally verified & hardened:**
-  - **3,512 public (4,282 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **296** total composed Whole-OS proofs)
+  - **3,512 public (4,283 total)** Lean 4.36.0 AlienOS proofs (`0 sorry`, zero skipped proof steps inside Lean; combining compiler-extracted `.aln` proofs below with hand-written abstract protocol/state-machine models, plus **201** public / **296** total composed Whole-OS proofs)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/os-formal.md))
   - **231** public (**262** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/designs/os/alien-os-formal-extract.md))
   - **100** public (**120** total) Capstone bridge proofs
