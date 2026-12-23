@@ -731,8 +731,6 @@
                     (required (list str))) -> (vec any) (!fs-ro !try)
   (eval-profile-mode root paths forbidden allowed required nil))
 
-;; Audit one profile's entry paths against `forbidden`, optional `allowed` allowlist, and `required`,
-;; distinguishing complete `[PASS]` from `[PARTIAL-SKIP]` (when `pending-skips > 0`).
 ;; Run real compiler module expansion (`--expand-macros --no-macro-cache --out /dev/null`) on every present
 ;; profile root in `paths`, validating `:only` export membership & compiler module hygiene on all tiers (incl. Wasm).
 (def- check-profile-roots-expand ((alien-bin str) (lib-dir str) (paths (list str)) (quiet bool)) -> (res/Result bool str) (!fs-ro !exec)
@@ -776,89 +774,33 @@
                      (required (list str)) (pending-skips i64)) -> (vec any) (!io !fs-ro !exec !try)
   (audit-profile-core (sh/path-join root "build/alien") root name paths forbidden allowed required pending-skips nil))
 
-;; Audit T2 (`server-hw`): when `server_fs.aln` lands, audit ONLY its own closure for full `[PASS]`;
-;; otherwise audit landed components separately as `[PARTIAL-SKIP]`, failing closed on symlinks.
-(def- audit-t2-profile ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((t2-entry (sh/path-join root "examples/alien_os/smp_net_x64/server_fs.aln"))
-         (pr (probe-optional-root t2-entry)))
-    (cond
-      ((res/err-p pr)
-       (progn
-         (print-err (cat "[FAIL] os_fs_modularity: T2(server-hw) optional root invalid: " (res/err-err pr)))
-         (vec nil 0 0 0)))
-      ((res/ok-val pr)
-       (audit-profile root "T2(server-hw)" (list t2-entry) (forbidden-t2) nil
-                      (required-t2) 0))
-      (t (progn
-           (print "[SKIP] T2(server-hw) deployment root: examples/alien_os/smp_net_x64/server_fs.aln not yet landed")
-           (let ((t2-opt-r (partition-optional-roots root "T2(server-hw) optional component"
-                             (list "lib/os/fs_query.aln" "lib/os/fs_sync.aln" "lib/os/fs_crypto.aln") nil 0)))
-             (if (res/err-p t2-opt-r)
-               (progn
-                 (print-err (cat "[FAIL] os_fs_modularity: T2(server-hw) optional component invalid: " (res/err-err t2-opt-r)))
-                 (vec nil 0 0 0))
-               (let* ((t2-opt (res/ok-val t2-opt-r))
-                      (t2-base (list (sh/path-join root "lib/os/fs_core.aln")
-                                     (sh/path-join root "lib/os/access_profiles.aln")
-                                     (sh/path-join root "lib/os/net_access.aln")
-                                     (sh/path-join root "lib/os/dev_access.aln")
-                                     (sh/path-join root "lib/os/fs_service.aln"))))
-                 (audit-profile root "T2(server-hw)" (append t2-base (car t2-opt)) (forbidden-t2) nil
-                                (list "os.fs_core" "os.access_profiles" "os.net_access" "os.dev_access")
-                                (fx+ (cdr t2-opt) 1))))))))))
+;; Absolute paths of the repository-relative `rels` under `root`, in order.
+(def- root-paths ((root str) (rels (list str))) -> (list str)
+  (if (null rels) nil (cons (sh/path-join root (car rels)) (root-paths root (cdr rels)))))
 
-;; Audit T3-Wasm (`desktop-wasm`): when `fs_wasm.aln` lands, audit ONLY its own closure for full `[PASS]`;
-;; otherwise audit `os_wasm.aln` + `os_shell.aln` + landed components as `[PARTIAL-SKIP]`, failing closed on symlinks.
-(def- audit-t3-wasm-profile ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((fsw-p (sh/path-join root "examples/alien_os/fs_wasm.aln"))
-         (pr (probe-optional-root fsw-p)))
+;; Audit an optional deployment root: when `entry` lands, audit ONLY its own closure for full `[PASS]`; otherwise
+;; print `skip-msg` and audit `base` plus the landed `opt-rels` components as `[PARTIAL-SKIP]` against
+;; `partial-required`, failing closed on symlinks.
+(def- audit-optional-root-profile ((root str) (label str) (entry str) (skip-msg str) (forbidden (list str))
+                                   (required (list str)) (opt-rels (list str)) (base (list str))
+                                   (partial-required (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((pr (probe-optional-root entry)))
     (cond
       ((res/err-p pr)
        (progn
-         (print-err (cat "[FAIL] os_fs_modularity: T3-Wasm(desktop-wasm) optional root invalid: " (res/err-err pr)))
+         (print-err (cat "[FAIL] os_fs_modularity: " label " optional root invalid: " (res/err-err pr)))
          (vec nil 0 0 0)))
-      ((res/ok-val pr)
-       (audit-profile root "T3-Wasm(desktop-wasm)" (list fsw-p) (forbidden-t3-wasm) nil (required-t3-wasm) 0))
+      ((res/ok-val pr) (audit-profile root label (list entry) forbidden nil required 0))
       (t (progn
-           (print "[SKIP] T3-Wasm(desktop-wasm) deployment root: examples/alien_os/fs_wasm.aln not yet landed (pending afs-5)")
-           (let ((t3w-opt-r (partition-optional-roots root "T3-Wasm(desktop-wasm) optional component"
-                              (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln") nil 0)))
-             (if (res/err-p t3w-opt-r)
+           (print skip-msg)
+           (let ((opt-r (partition-optional-roots root (cat label " optional component") opt-rels nil 0)))
+             (if (res/err-p opt-r)
                (progn
-                 (print-err (cat "[FAIL] os_fs_modularity: T3-Wasm(desktop-wasm) optional component invalid: " (res/err-err t3w-opt-r)))
+                 (print-err (cat "[FAIL] os_fs_modularity: " label " optional component invalid: " (res/err-err opt-r)))
                  (vec nil 0 0 0))
-               (let* ((t3w-opt (res/ok-val t3w-opt-r))
-                      (t3w-base (list (sh/path-join root "examples/alien_os/os_wasm.aln")
-                                      (sh/path-join root "examples/alien_os/os_shell.aln"))))
-                 (audit-profile root "T3-Wasm(desktop-wasm)" (append t3w-base (car t3w-opt)) (forbidden-t3-wasm) nil
-                                (list "os_kernel" "os_shell") (fx+ (cdr t3w-opt) 1))))))))))
-
-;; Audit T3-HW (`desktop-hw`): when `desktop_fs.aln` lands, audit ONLY its own closure for full `[PASS]`;
-;; otherwise audit landed components separately as `[PARTIAL-SKIP]`, failing closed on symlinks.
-(def- audit-t3-hw-profile ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((t3h-entry (sh/path-join root "examples/alien_os/unified_x64/desktop_fs.aln"))
-         (pr (probe-optional-root t3h-entry)))
-    (cond
-      ((res/err-p pr)
-       (progn
-         (print-err (cat "[FAIL] os_fs_modularity: T3-HW(desktop-hw) optional root invalid: " (res/err-err pr)))
-         (vec nil 0 0 0)))
-      ((res/ok-val pr)
-       (audit-profile root "T3-HW(desktop-hw)" (list t3h-entry) (forbidden-t3) nil (required-t3-hw) 0))
-      (t (progn
-           (print "[SKIP] T3-HW(desktop-hw) deployment root: examples/alien_os/unified_x64/desktop_fs.aln not yet landed")
-           (let ((t3h-opt-r (partition-optional-roots root "T3-HW(desktop-hw) optional component"
-                              (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln") nil 0)))
-             (if (res/err-p t3h-opt-r)
-               (progn
-                 (print-err (cat "[FAIL] os_fs_modularity: T3-HW(desktop-hw) optional component invalid: " (res/err-err t3h-opt-r)))
-                 (vec nil 0 0 0))
-               (let* ((t3h-opt (res/ok-val t3h-opt-r))
-                      (t3h-base (list (sh/path-join root "examples/alien_os/os_kernel.aln")
-                                      (sh/path-join root "lib/os/ui_access.aln")
-                                      (sh/path-join root "lib/os/dev.aln"))))
-                 (audit-profile root "T3-HW(desktop-hw)" (append t3h-base (car t3h-opt)) (forbidden-t3) nil
-                                (list "os.vfs" "os.ui_access") (fx+ (cdr t3h-opt) 1))))))))))
+               (let ((opt (res/ok-val opt-r)))
+                 (audit-profile root label (append base (car opt)) forbidden nil partial-required
+                                (fx+ (cdr opt) 1))))))))))
 
 ;; Section 6.1 forbidden set for the T2-Sync sans-I/O sync subprofile (direct OR transitive).
 (def- forbidden-t2-sync () -> (list str)
@@ -1069,10 +1011,6 @@
       nil)
     (car ro)))
 
-;; Production wrapper for `audit-per-module-boundaries-core` with full diagnostics enabled.
-(def- audit-per-module-boundaries ((root str)) -> bool (!io !fs-ro !exec !try)
-  (audit-per-module-boundaries-core (sh/path-join root "build/alien") root nil))
-
 ;; 1. Verify transitive import closures across all 6 profiles using distinct real deployable roots.
 (def- test-six-profile-closures ((root str)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((t0-p (sh/path-join root "examples/alien_os/embedded/embedded_min.aln"))
@@ -1100,19 +1038,32 @@
                   (t (progn
                        (print "[SKIP] T1-Enc: examples/alien_os/embedded/embedded_io_enc.aln not present (pending afs-4)")
                        (vec t 0 0 1)))))
-         (r2 (audit-t2-profile root))
-         (r3w (audit-t3-wasm-profile root))
-         (r3h (audit-t3-hw-profile root))
+         (r2 (audit-optional-root-profile root "T2(server-hw)" (sh/path-join root "examples/alien_os/smp_net_x64/server_fs.aln")
+               "[SKIP] T2(server-hw) deployment root: examples/alien_os/smp_net_x64/server_fs.aln not yet landed"
+               (forbidden-t2) (required-t2) (list "lib/os/fs_query.aln" "lib/os/fs_sync.aln" "lib/os/fs_crypto.aln")
+               (root-paths root (list "lib/os/fs_core.aln" "lib/os/access_profiles.aln" "lib/os/net_access.aln"
+                                      "lib/os/dev_access.aln" "lib/os/fs_service.aln"))
+               (list "os.fs_core" "os.access_profiles" "os.net_access" "os.dev_access")))
+         (r3w (audit-optional-root-profile root "T3-Wasm(desktop-wasm)" (sh/path-join root "examples/alien_os/fs_wasm.aln")
+                "[SKIP] T3-Wasm(desktop-wasm) deployment root: examples/alien_os/fs_wasm.aln not yet landed (pending afs-5)"
+                (forbidden-t3-wasm) (required-t3-wasm) (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln")
+                (root-paths root (list "examples/alien_os/os_wasm.aln" "examples/alien_os/os_shell.aln"))
+                (list "os_kernel" "os_shell")))
+         (r3h (audit-optional-root-profile root "T3-HW(desktop-hw)" (sh/path-join root "examples/alien_os/unified_x64/desktop_fs.aln")
+                "[SKIP] T3-HW(desktop-hw) deployment root: examples/alien_os/unified_x64/desktop_fs.aln not yet landed"
+                (forbidden-t3) (required-t3-hw) (list "lib/os/fs_query.aln" "lib/os/fs_compat.aln")
+                (root-paths root (list "examples/alien_os/os_kernel.aln" "lib/os/ui_access.aln" "lib/os/dev.aln"))
+                (list "os.vfs" "os.ui_access")))
          (ok-ds (audit-desktop-sync-profiles root))
-         (ok-pm (audit-per-module-boundaries root))
-         (ok (and ok-pm ok-ds (at r0 0) (at r1 0) (at r-enc 0) (at r2 0) (at r3w 0) (at r3h 0)))
-         (passed (fx+ (fx+ (at r0 1) (at r1 1))
-                      (fx+ (fx+ (at r-enc 1) (at r2 1)) (fx+ (at r3w 1) (at r3h 1)))))
-         (partial (fx+ (fx+ (at r0 2) (at r1 2))
-                       (fx+ (fx+ (at r-enc 2) (at r2 2)) (fx+ (at r3w 2) (at r3h 2)))))
-         (skipped (fx+ (fx+ (at r0 3) (at r1 3))
-                       (fx+ (fx+ (at r-enc 3) (at r2 3)) (fx+ (at r3w 3) (at r3h 3))))))
-    (vec ok passed partial skipped)))
+         (ok-pm (audit-per-module-boundaries-core (sh/path-join root "build/alien") root nil)))
+    (fold-results (list r0 r1 r-enc r2 r3w r3h) (and ok-pm ok-ds) 0 0 0)))
+
+;; Fold `(vec ok passed partial skipped)` results into one such total: `ok` and-ed, the counters summed.
+(def- fold-results ((rs (list (vec any))) (ok bool) (passed i64) (partial i64) (skipped i64)) -> (vec any)
+  (if (null rs)
+    (vec ok passed partial skipped)
+    (let ((r (car rs)))
+      (fold-results (cdr rs) (and ok (at r 0)) (fx+ passed (at r 1)) (fx+ partial (at r 2)) (fx+ skipped (at r 3))))))
 
 ;; Run one negative probe expecting `file-import-closure` to succeed and `find-violations` to include `want-mod`.
 (def- probe-expect-violation ((root str) (path str) (forbidden (list str))
@@ -1123,6 +1074,24 @@
       (let ((viol (find-violations (res/ok-val rc) forbidden nil)))
         (chk (not (null (member want-mod viol)))
              (cat label " expected violation '" want-mod "', got: " (string-join viol ", ")) ok)))))
+
+;; Check that resolving the import closure of `path` fails closed with an error containing `code`; `msg` prefixes
+;; the actual outcome ("Ok" when resolution unexpectedly succeeds).
+(def- chk-closure-err ((root str) (path str) (code str) (msg str) (ok bool)) -> bool (!io !fs-ro !try)
+  (let ((r (file-import-closure root path)))
+    (chk (and (res/err-p r) (s/contains (res/err-err r) code)) (cat msg (if (res/err-p r) (res/err-err r) "Ok")) ok)))
+
+;; Check that probing optional root `path` fails closed with an error containing `code`; `msg` prefixes the actual
+;; outcome (the probe value when it unexpectedly succeeds).
+(def- chk-root-err ((path str) (code str) (msg str) (ok bool)) -> bool (!io !fs-ro !try)
+  (let ((r (probe-optional-root path)))
+    (chk (and (res/err-p r) (s/contains (res/err-err r) code))
+         (cat msg (if (res/err-p r) (res/err-err r) (str (res/ok-val r)))) ok)))
+
+;; Check that profile evaluation `ev` failed with `mod` listed in its result field `field` (1 violations, 2 missing,
+;; 5 unallowed); `msg` prefixes the comma-joined field.
+(def- chk-ev-lists ((ev (vec any)) (field i64) (mod str) (msg str) (ok bool)) -> bool !io
+  (chk (and (not (at ev 0)) (not (null (member mod (at ev field))))) (cat msg (string-join (at ev field) ", ")) ok))
 
 ;; Self-test: verify entry-dir shadowing (`os.access -> result`), multi-module dependency inline
 ;; forbidden module detection, T0 allowlist rejection (`os.dev`), cycle (`ERR_CYCLE`), missing
@@ -1158,23 +1127,13 @@
          (ok2 (probe-expect-violation root p-sh-entry (forbidden-t1) "crypto_hash"
                 "entry-dir-shadow(probe_shadow_entry->os_access->entry-dir/result->crypto_hash)" ok1))
          (ev-multi (eval-profile root (list p-multi-entry) (forbidden-t1) nil nil))
-         (ok3 (chk (and (not (at ev-multi 0))
-                        (not (null (member "crypto" (at ev-multi 1)))))
-                   (cat "multi-module dep probe MUST reject inline (module crypto ...), got viol: "
-                        (string-join (at ev-multi 1) ", ")) ok2))
+         (ok3 (chk-ev-lists ev-multi 1 "crypto" "multi-module dep probe MUST reject inline (module crypto ...), got viol: " ok2))
          (ev-dev (eval-profile root (list p-t0-dev) (forbidden-t0) (allowed-t0) nil))
-         (ok4 (chk (and (not (at ev-dev 0))
-                        (not (null (member "os.dev" (at ev-dev 5)))))
-                   (cat "T0 allowlist probe MUST reject os_dev, got unallowed: "
-                        (string-join (at ev-dev 5) ", ")) ok3))
-         (r-cyc (file-import-closure root p-cyc-entry))
-         (ok5 (chk (and (res/err-p r-cyc) (s/contains (res/err-err r-cyc) "ERR_CYCLE"))
-                   (cat "circular import probe MUST fail closed with ERR_CYCLE, got: "
-                        (if (res/err-p r-cyc) (res/err-err r-cyc) "Ok")) ok4))
-         (r-bad (file-import-closure root p-bad-entry))
-         (ok6 (chk (and (res/err-p r-bad) (s/contains (res/err-err r-bad) "ERR_MOD_DECL"))
-                   (cat "missing module decl probe MUST fail closed with ERR_MOD_DECL, got: "
-                        (if (res/err-p r-bad) (res/err-err r-bad) "Ok")) ok5))
+         (ok4 (chk-ev-lists ev-dev 5 "os.dev" "T0 allowlist probe MUST reject os_dev, got unallowed: " ok3))
+         (ok5 (chk-closure-err root p-cyc-entry "ERR_CYCLE"
+                "circular import probe MUST fail closed with ERR_CYCLE, got: " ok4))
+         (ok6 (chk-closure-err root p-bad-entry "ERR_MOD_DECL"
+                "missing module decl probe MUST fail closed with ERR_MOD_DECL, got: " ok5))
          (ev-mock (eval-profile-mode root (list p-mock-enc) (forbidden-t1-enc) (allowed-t1-enc) (required-t1-enc) t))
          (ok7 (chk (at ev-mock 0)
                    (cat "mock T1-Enc single-root self-test failed: " (at ev-mock 4) " miss=" (string-join (at ev-mock 2) ", ")) ok6)))
@@ -1198,14 +1157,10 @@
              (r-ln2 (sh/exec-cmd (list ln-bin "-s" (sh/path-join tmp "nonexistent_target_xyz.aln") p-dangling) ""))
              (ok1 (chk (and w-ok (fx= (at r-ln1 0) 0) (fx= (at r-ln2 0) 0))
                        "failed creating symlink module / dangling optional root probes" ok))
-             (r-sym (file-import-closure root p-sym-entry))
-             (ok2 (chk (and (res/err-p r-sym) (s/contains (res/err-err r-sym) "ERR_SYMLINK"))
-                       (cat "symlink module probe MUST fail closed with ERR_SYMLINK, got: "
-                            (if (res/err-p r-sym) (res/err-err r-sym) "Ok")) ok1))
-             (r-dang (probe-optional-root p-dangling))
-             (ok3 (chk (and (res/err-p r-dang) (s/contains (res/err-err r-dang) "ERR_SYMLINK"))
-                       (cat "dangling symlink optional root MUST fail closed with ERR_SYMLINK, got: "
-                            (if (res/err-p r-dang) (res/err-err r-dang) (str (res/ok-val r-dang)))) ok2)))
+             (ok2 (chk-closure-err root p-sym-entry "ERR_SYMLINK"
+                    "symlink module probe MUST fail closed with ERR_SYMLINK, got: " ok1))
+             (ok3 (chk-root-err p-dangling "ERR_SYMLINK"
+                    "dangling symlink optional root MUST fail closed with ERR_SYMLINK, got: " ok2)))
         (cons ok3 (cons (if ok3 2 0) 0))))))
 
 ;; Write a chain of `n` nested modules (`dp_0 -> dp_1 -> ... -> dp_n`) to test the 64-level compiler depth cap.
@@ -1255,6 +1210,14 @@
        (write-osmod (sh/path-join mlib "os/fs_crypto.aln") "(module os.fs_crypto (import result) (import crypto_safe) (def- x () -> i64 0))\n" 420)
        (write-osmod (sh/path-join mlib "os/fs_compat.aln") "(module os.fs_compat (import result) (import os.sys) (def- x () -> i64 0))\n" 420)))
 
+;; Write each source of `srcs` to `path` in turn (creating its parent directory), requiring the quiet production
+;; Section 2.1 audit of mock repo `mr` to reject every one; stops at the first failed write or accepted source.
+(def- mock-rejects-each ((ab str) (mr str) (path str) (srcs (list str))) -> bool (!io !fs-ro !fs !exec !try)
+  (cond
+    ((null srcs) t)
+    ((and (write-osmod path (car srcs) 420) (not (audit-per-module-boundaries-core ab mr t))) (mock-rejects-each ab mr path (cdr srcs)))
+    (t nil)))
+
 ;; End-to-end production Section 2.1 boundary regressions against a canonical mock repo tree (`audit-per-module-boundaries-core`):
 ;;   - Clean mock tree (8 required + 2 opt-in) -> PASS
 ;;   - Module-body & file-scope `os.access -> str` -> FAIL
@@ -1299,21 +1262,15 @@
                         (not (audit-per-module-boundaries-core ab mr t))
                         (sh/write-atomic p-cmp "(module os.fs_compat (import result) (import os.sys) (def- x () -> i64 0))\n" 420)
                         ;; Malformed imports & malformed tails (module-body AND file-scope) in optional `os/fs_crypto_aosk.aln` MUST fail!
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import \"crypto\") (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import) (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import result :as) (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import result . junk) (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(import result :as)\n(module os.fs_crypto_aosk (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(import result :bogus 1)\n(module os.fs_crypto_aosk (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
-                        ;; Compiler-backed `:only` export check: unexported symbol MUST fail, real export MUST pass!
-                        (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import result :only (not-an-export)) (def- x () -> i64 0))\n" 420)
-                        (not (audit-per-module-boundaries-core ab mr t))
+                        (mock-rejects-each ab mr (sh/path-join ml "os/fs_crypto_aosk.aln")
+                          (list "(module os.fs_crypto_aosk (import \"crypto\") (def- x () -> i64 0))\n"
+                                "(module os.fs_crypto_aosk (import) (def- x () -> i64 0))\n"
+                                "(module os.fs_crypto_aosk (import result :as) (def- x () -> i64 0))\n"
+                                "(module os.fs_crypto_aosk (import result . junk) (def- x () -> i64 0))\n"
+                                "(import result :as)\n(module os.fs_crypto_aosk (def- x () -> i64 0))\n"
+                                "(import result :bogus 1)\n(module os.fs_crypto_aosk (def- x () -> i64 0))\n"
+                                ;; Compiler-backed `:only` export check: unexported symbol MUST fail, real export MUST pass!
+                                "(module os.fs_crypto_aosk (import result :only (not-an-export)) (def- x () -> i64 0))\n"))
                         (write-osmod (sh/path-join ml "os/fs_crypto_aosk.aln") "(module os.fs_crypto_aosk (import result :as res :only (ok-id)) (import crypto_safe :only (gcm-siv256-key)) (def- x () -> i64 0))\n" 420)
                         (audit-per-module-boundaries-core ab mr t)
                         ;; Six-profile closure gate MUST reject malformed import tail `(import os.sys :as)` in mock T2 root!
@@ -1370,27 +1327,17 @@
                     (sh/write-atomic p-fan-e (cdr r-fan) 420)))
          (ok1 (chk w-ok "failed writing T3-nosys / depth-65 / fanout-257 probes" ok))
          (ev-w (eval-profile root (list p-t3w-ns) (forbidden-t3-wasm) nil (required-t3-wasm)))
-         (ok2 (chk (and (not (at ev-w 0)) (not (null (member "os.sys" (at ev-w 2)))))
-                   (cat "T3-Wasm missing os_sys MUST fail, got missing: " (string-join (at ev-w 2) ", ")) ok1))
+         (ok2 (chk-ev-lists ev-w 2 "os.sys" "T3-Wasm missing os_sys MUST fail, got missing: " ok1))
          (ev-h (eval-profile root (list p-t3h-ns) (forbidden-t3) nil (required-t3-hw)))
-         (ok3 (chk (and (not (at ev-h 0)) (not (null (member "os.sys" (at ev-h 2)))))
-                   (cat "T3-HW missing os_sys MUST fail, got missing: " (string-join (at ev-h 2) ", ")) ok2))
-         (r-dep (file-import-closure root p-dep-e))
-         (ok4 (chk (and (res/err-p r-dep) (s/contains (res/err-err r-dep) "ERR_DEPTH"))
-                   (cat "65-level import chain MUST fail closed with ERR_DEPTH, got: "
-                        (if (res/err-p r-dep) (res/err-err r-dep) "Ok")) ok3))
-         (r-lim (file-import-closure root p-fan-e))
-         (ok5 (chk (and (res/err-p r-lim) (s/contains (res/err-err r-lim) "ERR_MOD_LIMIT"))
-                   (cat "257-module fan-out MUST fail closed with ERR_MOD_LIMIT, got: "
-                        (if (res/err-p r-lim) (res/err-err r-lim) "Ok")) ok4))
-         (r-depsh (file-import-closure root p-dep-sh))
-         (ok6 (chk (and (res/err-p r-depsh) (s/contains (res/err-err r-depsh) "ERR_DEPTH"))
-                   (cat "shared-dep source-order (dp_0 then dp_64) MUST hit ERR_DEPTH, got: "
-                        (if (res/err-p r-depsh) (res/err-err r-depsh) "Ok")) ok5))
+         (ok3 (chk-ev-lists ev-h 2 "os.sys" "T3-HW missing os_sys MUST fail, got missing: " ok2))
+         (ok4 (chk-closure-err root p-dep-e "ERR_DEPTH"
+                "65-level import chain MUST fail closed with ERR_DEPTH, got: " ok3))
+         (ok5 (chk-closure-err root p-fan-e "ERR_MOD_LIMIT"
+                "257-module fan-out MUST fail closed with ERR_MOD_LIMIT, got: " ok4))
+         (ok6 (chk-closure-err root p-dep-sh "ERR_DEPTH"
+                "shared-dep source-order (dp_0 then dp_64) MUST hit ERR_DEPTH, got: " ok5))
          (ev-ireq (eval-profile root (list p-inl-req) (forbidden-t1) (allowed-t1) (required-t1)))
-         (ok7 (chk (and (not (at ev-ireq 0)) (not (null (member "os.fs_core" (at ev-ireq 2)))))
-                   (cat "inline (module os.fs_core ...) stub MUST NOT satisfy required lib/os/fs_core.aln, got missing: "
-                        (string-join (at ev-ireq 2) ", ")) ok6))
+         (ok7 (chk-ev-lists ev-ireq 2 "os.fs_core" "inline (module os.fs_core ...) stub MUST NOT satisfy required lib/os/fs_core.aln, got missing: " ok6))
          ;; Verify BOTH inline stub AND entry-dir sibling under `<tmp-repo>/examples/alien_os/embedded/` are rejected!
          (fake-root (sh/path-join tmp "fake_repo"))
          (fake-emb (sh/path-join fake-root "examples/alien_os/embedded"))
@@ -1406,13 +1353,9 @@
                         "(import os.sys)\n(import os.access_profiles)\n(import os.fs_core)\n" 420)))
          (ok7b (chk mk-fok "failed creating fake_repo examples/alien_os/embedded probes" ok7))
          (ev-fi (eval-profile fake-root (list (sh/path-join fake-emb "fake_inline_io.aln")) (forbidden-t1) (allowed-t1) (required-t1)))
-         (ok8 (chk (and (not (at ev-fi 0)) (not (null (member "os.fs_core" (at ev-fi 2)))))
-                   (cat "inline os_fs_core inside examples/alien_os/embedded/ MUST fail, got missing: "
-                        (string-join (at ev-fi 2) ", ")) ok7b))
+         (ok8 (chk-ev-lists ev-fi 2 "os.fs_core" "inline os_fs_core inside examples/alien_os/embedded/ MUST fail, got missing: " ok7b))
          (ev-fs (eval-profile fake-root (list (sh/path-join fake-emb "fake_shadow_io.aln")) (forbidden-t1) (allowed-t1) (required-t1)))
-         (ok9 (chk (and (not (at ev-fs 0)) (not (null (member "os.fs_core" (at ev-fs 2)))))
-                   (cat "entry-dir shadowing os_fs_core.aln inside examples/alien_os/embedded/ MUST fail, got missing: "
-                        (string-join (at ev-fs 2) ", ")) ok8))
+         (ok9 (chk-ev-lists ev-fs 2 "os.fs_core" "entry-dir shadowing os_fs_core.aln inside examples/alien_os/embedded/ MUST fail, got missing: " ok8))
          ;; Negative T1-Enc deployment-graph edge fixture: canonical lib/os/fs_crypto.aln reaches crypto_safe
          ;; ONLY through lib/os/fs_crypto_aosk.aln, while entry-dir shadows os/fs_crypto_aosk.aln WITHOUT
          ;; crypto_safe and the entrypoint separately imports crypto_safe. Base `eval-profile` passes, yet
@@ -1535,63 +1478,37 @@
                             (s/contains (res/err-err r-top) "ERR_CYCLE")))
                    (cat "top-level self-import probe MUST fail closed with ERR_SELF_IMPORT/ERR_CYCLE, got: "
                         (if (res/err-p r-top) (res/err-err r-top) "Ok")) ok1))
-         (r-syn (file-import-closure root p-bad-imp))
-         (ok3 (chk (and (res/err-p r-syn) (s/contains (res/err-err r-syn) "ERR_IMPORT_SYNTAX"))
-                   (cat "malformed (import \"crypto\") probe MUST fail closed with ERR_IMPORT_SYNTAX, got: "
-                        (if (res/err-p r-syn) (res/err-err r-syn) "Ok")) ok2))
-         (r-nam (file-import-closure root p-bad-name))
-         (ok4 (chk (and (res/err-p r-nam) (s/contains (res/err-err r-nam) "ERR_IMPORT_NAME"))
-                   (cat "invalid module name probe MUST fail closed with ERR_IMPORT_NAME, got: "
-                        (if (res/err-p r-nam) (res/err-err r-nam) "Ok")) ok3))
-         (r-9mod (file-import-closure root p-bad-9mod))
-         (ok4b (chk (and (res/err-p r-9mod) (s/contains (res/err-err r-9mod) "ERR_IMPORT_NAME"))
-                    (cat "leading-digit (module |9bad| ...) probe MUST fail closed with ERR_IMPORT_NAME, got: "
-                         (if (res/err-p r-9mod) (res/err-err r-9mod) "Ok")) ok4))
-         (r-ndir (probe-optional-root p-notadir-child))
-         (ok4c (chk (and (res/err-p r-ndir) (s/contains (res/err-err r-ndir) "ERR_NOT_DIR"))
-                    (cat "regular-file ancestor probe MUST fail closed with ERR_NOT_DIR, got: "
-                         (if (res/err-p r-ndir) (res/err-err r-ndir) (str (res/ok-val r-ndir)))) ok4b))
+         (ok3 (chk-closure-err root p-bad-imp "ERR_IMPORT_SYNTAX"
+                "malformed (import \"crypto\") probe MUST fail closed with ERR_IMPORT_SYNTAX, got: " ok2))
+         (ok4 (chk-closure-err root p-bad-name "ERR_IMPORT_NAME"
+                "invalid module name probe MUST fail closed with ERR_IMPORT_NAME, got: " ok3))
+         (ok4b (chk-closure-err root p-bad-9mod "ERR_IMPORT_NAME"
+                 "leading-digit (module |9bad| ...) probe MUST fail closed with ERR_IMPORT_NAME, got: " ok4))
+         (ok4c (chk-root-err p-notadir-child "ERR_NOT_DIR"
+                 "regular-file ancestor probe MUST fail closed with ERR_NOT_DIR, got: " ok4b))
          (ev-enc (eval-profile root (list p-enc-extra) (forbidden-t1-enc) (allowed-t1-enc)
                                (required-t1-enc)))
-         (ok5 (chk (and (not (at ev-enc 0)) (not (null (member "os.fs_extra" (at ev-enc 5)))))
-                   (cat "T1-Enc allowlist probe MUST reject os.fs_extra, got unallowed: "
-                        (string-join (at ev-enc 5) ", ")) ok4c))
+         (ok5 (chk-ev-lists ev-enc 5 "os.fs_extra" "T1-Enc allowlist probe MUST reject os.fs_extra, got unallowed: " ok4c))
          (ev-t3wc (eval-profile root (list p-t3w-cr) (forbidden-t3-wasm) nil nil))
-         (ok6 (chk (and (not (at ev-t3wc 0)) (not (null (member "os.fs_crypto" (at ev-t3wc 1)))))
-                   (cat "T3-Wasm probe MUST forbid os_fs_crypto, got viol: "
-                        (string-join (at ev-t3wc 1) ", ")) ok5))
+         (ok6 (chk-ev-lists ev-t3wc 1 "os.fs_crypto" "T3-Wasm probe MUST forbid os_fs_crypto, got viol: " ok5))
          (ev-t3ws (eval-profile root (list p-t3w-nosh) (forbidden-t3-wasm) nil (required-t3-wasm)))
-         (ok7 (chk (and (not (at ev-t3ws 0)) (not (null (member "os_shell" (at ev-t3ws 2)))))
-                   (cat "T3-Wasm mock missing os_shell MUST fail, got missing: "
-                        (string-join (at ev-t3ws 2) ", ")) ok6))
-         (r-long (probe-optional-root p-overlong))
-         (ok8 (chk (and (res/err-p r-long) (s/contains (res/err-err r-long) "ERR_NAMETOOLONG"))
-                   (cat "overlong leaf optional root MUST fail closed with ERR_NAMETOOLONG, got: "
-                        (if (res/err-p r-long) (res/err-err r-long) (str (res/ok-val r-long)))) ok7))
+         (ok7 (chk-ev-lists ev-t3ws 2 "os_shell" "T3-Wasm mock missing os_shell MUST fail, got missing: " ok6))
+         (ok8 (chk-root-err p-overlong "ERR_NAMETOOLONG"
+                "overlong leaf optional root MUST fail closed with ERR_NAMETOOLONG, got: " ok7))
          (ev-t2sh (eval-profile root (list p-t2-sh) (forbidden-t2) nil nil))
-         (ok9 (chk (and (not (at ev-t2sh 0)) (not (null (member "os_shell" (at ev-t2sh 1)))))
-                   (cat "T2 probe MUST forbid os_shell, got viol: "
-                        (string-join (at ev-t2sh 1) ", ")) ok8))
+         (ok9 (chk-ev-lists ev-t2sh 1 "os_shell" "T2 probe MUST forbid os_shell, got viol: " ok8))
          (ev-t3wa (eval-profile root (list p-t3w-aosk) (forbidden-t3-wasm) nil nil))
-         (ok10 (chk (and (not (at ev-t3wa 0)) (not (null (member "os.fs_crypto_aosk" (at ev-t3wa 1)))))
-                    (cat "T3-Wasm probe MUST forbid os_fs_crypto_aosk shard, got viol: "
-                         (string-join (at ev-t3wa 1) ", ")) ok9))
+         (ok10 (chk-ev-lists ev-t3wa 1 "os.fs_crypto_aosk" "T3-Wasm probe MUST forbid os_fs_crypto_aosk shard, got viol: " ok9))
          (ev-t3wsy (eval-profile root (list p-t3w-sync) (forbidden-t3-wasm) nil nil))
-         (ok11 (chk (and (not (at ev-t3wsy 0)) (not (null (member "os.fs_sync" (at ev-t3wsy 1)))))
-                    (cat "T3-Wasm probe MUST forbid os_fs_sync, got viol: "
-                         (string-join (at ev-t3wsy 1) ", ")) ok10))
+         (ok11 (chk-ev-lists ev-t3wsy 1 "os.fs_sync" "T3-Wasm probe MUST forbid os_fs_sync, got viol: " ok10))
          (ev-t2ok (eval-profile-mode root (list p-t2-ok) (forbidden-t2) nil (required-t2) t))
          (ok12 (chk (at ev-t2ok 0)
                     (cat "complete mock T2 profile MUST pass, got missing: "
                          (string-join (at ev-t2ok 2) ", ") " viol: " (string-join (at ev-t2ok 1) ", ")) ok11))
          (ev-t2cp (eval-profile root (list p-t2-compat) (forbidden-t2) nil (required-t2)))
-         (ok13 (chk (and (not (at ev-t2cp 0)) (not (null (member "os.fs_compat" (at ev-t2cp 1)))))
-                    (cat "complete T2 profile MUST forbid os_fs_compat, got viol: "
-                         (string-join (at ev-t2cp 1) ", ")) ok12))
+         (ok13 (chk-ev-lists ev-t2cp 1 "os.fs_compat" "complete T2 profile MUST forbid os_fs_compat, got viol: " ok12))
          (ev-t2ns (eval-profile root (list p-t2-nosys) (forbidden-t2) nil (required-t2)))
-         (ok14 (chk (and (not (at ev-t2ns 0)) (not (null (member "os.sys" (at ev-t2ns 2)))))
-                    (cat "complete T2 profile missing os_sys MUST fail, got missing: "
-                         (string-join (at ev-t2ns 2) ", ")) ok13)))
+         (ok14 (chk-ev-lists ev-t2ns 2 "os.sys" "complete T2 profile missing os_sys MUST fail, got missing: " ok13)))
     (cons ok14 (if ok14 15 0))))
 
 ;; Verify fail-closed self-import (`ERR_SELF_IMPORT`), symlinks (`ERR_SYMLINK`), T1 `os.dev_access`
@@ -1606,10 +1523,8 @@
                     (sh/write-atomic p-t3h-miss
                       "(import os.fs_core)\n(import os.access_profiles)\n(import os.dev_access)\n(import os.ui_access)\n(import os.dev)\n" 420)))
          (ok1 (chk w-ok "failed creating self-import/T1-dev/T3-HW probes" ok))
-         (r-self (file-import-closure root p-self))
-         (ok2 (chk (and (res/err-p r-self) (s/contains (res/err-err r-self) "ERR_SELF_IMPORT"))
-                   (cat "self-import probe MUST fail closed with ERR_SELF_IMPORT, got: "
-                        (if (res/err-p r-self) (res/err-err r-self) "Ok")) ok1))
+         (ok2 (chk-closure-err root p-self "ERR_SELF_IMPORT"
+                "self-import probe MUST fail closed with ERR_SELF_IMPORT, got: " ok1))
          (r-sym (test-symlink-probes root tmp ok2))
          (ok3 (car r-sym))
          (ev-t1 (eval-profile root (list p-t1-dev) (forbidden-t1) (allowed-t1) nil))
@@ -1857,21 +1772,13 @@
 (def- parse-porcelain-z-paths ((raw str)) -> (list str)
   (parse-porcelain-z-loop (s/split-char raw 0) nil))
 
-;; Filter `paths` down to those matching any crypto-owned pattern.
-(def- filter-crypto-paths ((paths (list str)) (acc (list str))) -> (list str)
+;; Filter `paths` down to the non-empty ones matching ownership predicate `owned-p` (`crypto-owned-path-p` or
+;; `alienfs-owned-path-p`).
+(def- filter-owned-paths ((paths (list str)) (owned-p (fn (str) bool)) (acc (list str))) -> (list str)
   (if (null paths)
     (reverse acc)
     (let ((p (car paths)))
-      (filter-crypto-paths (cdr paths)
-        (if (and (fx> (len p) 0) (crypto-owned-path-p p)) (cons p acc) acc)))))
-
-;; Filter `paths` down to those matching any AlienFS/Proven-Access pattern.
-(def- filter-alienfs-paths ((paths (list str)) (acc (list str))) -> (list str)
-  (if (null paths)
-    (reverse acc)
-    (let ((p (car paths)))
-      (filter-alienfs-paths (cdr paths)
-        (if (and (fx> (len p) 0) (alienfs-owned-path-p p)) (cons p acc) acc)))))
+      (filter-owned-paths (cdr paths) owned-p (if (and (fx> (len p) 0) (owned-p p)) (cons p acc) acc)))))
 
 ;; True iff every element of `xs` is a string literal.
 (def- rv-all-strings-p ((xs any)) -> bool ()
@@ -2707,7 +2614,7 @@ R=1
 ;; Combine path-level crypto ownership with diff/stage findings for shared `run_verify.aln` and `Makefile`.
 (def- effective-crypto-paths ((paths (list str)) (rv-crypto-touched bool) (rv-ok bool)
                               (mk-crypto-touched bool) (mk-ok bool) (api-ok bool)) -> (list str) ()
-  (let* ((base (filter-crypto-paths paths nil))
+  (let* ((base (filter-owned-paths paths crypto-owned-path-p nil))
          (b1 (if (and (or rv-crypto-touched (not rv-ok))
                       (not (str-mem-p "bench/verify/run_verify.aln" base)))
                (cons "bench/verify/run_verify.aln" base)
@@ -2728,7 +2635,7 @@ R=1
   (if (or (not rv-ok) (not mk-ok))
     "fail-crypto"
     (let* ((cr (effective-crypto-paths paths rv-crypto-touched t mk-crypto-touched t t))
-           (af (or rv-alienfs-touched mk-alienfs-touched (not (null (filter-alienfs-paths paths nil))))))
+           (af (or rv-alienfs-touched mk-alienfs-touched (not (null (filter-owned-paths paths alienfs-owned-path-p nil))))))
       (cond
         ((and (not (null cr)) (or strict-git af)) "fail-crypto")
         ((not (null cr)) "skip-pure-crypto")
@@ -2754,6 +2661,19 @@ R=1
              (r (sh/exec-cmd (list ln-bin "-s" rd ld) "")))
         (cons (and (fx= (at r 0) 0) (equal (portable-real-dir ld) (portable-real-dir rd))) 0)))))
 
+;; Write each source of `srcs` to `path` in turn, running the zero-crypto git core audit of `tmp` (quiet, against
+;; `mb`) after every write; returns the audit results in write order.
+(def- write-and-audit-each ((tmp str) (strict bool) (mb str) (path str) (srcs (list str)) (acc (list any))) -> (list any) (!io !fs-ro !fs !exec !try)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((_w (sh/write-atomic path (car srcs) 420))
+           (r (check-zero-crypto-git-core tmp strict mb t t t)))
+      (write-and-audit-each tmp strict mb path (cdr srcs) (cons r acc)))))
+
+;; True iff every audit result of `rs` failed closed (`ok` false).
+(def- all-audits-fail-p ((rs (list any))) -> bool
+  (cond ((null rs) t) ((at (car rs) 0) nil) (t (all-audits-fail-p (cdr rs)))))
+
 ;; Real-Git production-caller regressions for GNU Make backslash continuation across allowlist boundaries
 ;; (`ALIENFS_* := foo \` before `.PHONY:`) and `docs/os.md` section 3.2 `ERR_CORRUPT` vs unrelated doc edits.
 (def- test-mk-cont-and-api-e2e ((git-bin str) (tmp str) (mb str) (mkp str) (crp str)) -> (pair bool i64) (!io !fs !exec !try)
@@ -2777,46 +2697,18 @@ R=1
          (api-unrel "### 3.1 Rights\nR=1 edited\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n")
          (_r0 (sh/exec-cmd (list git-bin "-C" tmp "update-index" "--no-assume-unchanged" "lib/crypto.aln") ""))
          (_r1 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile" "lib/crypto.aln" "docs/os.md") ""))
-         (_c1 (sh/write-atomic mkp mk-cont 420))
-         (rc1 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1b (sh/write-atomic mkp mk-crlf 420))
-         (rc2 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1c (sh/write-atomic mkp mk-eval 420))
-         (rc3 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1d (sh/write-atomic mkp mk-hdr-exp 420))
-         (rc4 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1e (sh/write-atomic mkp mk-tgt-var 420))
-         (rc5 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1f (sh/write-atomic mkp mk-defgoal 420))
-         (rc6 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1g (sh/write-atomic mkp mk-steal 420))
-         (rc7 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1h (sh/write-atomic mkp mk-defbody 420))
-         (rc8 (check-zero-crypto-git-core tmp t mb t t t))
-         (_c1i (sh/write-atomic mkp mk-premake 420))
-         (rc9 (check-zero-crypto-git-core tmp t mb t t t))
+         (rcs (write-and-audit-each tmp t mb mkp (list mk-cont mk-crlf mk-eval mk-hdr-exp mk-tgt-var mk-defgoal mk-steal
+                                                       mk-defbody mk-premake) nil))
          (_c2 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile") ""))
          ;; Default mode (`strict=nil`): section 3.2 edit, delimiter removal, HTML comment, 4-backtick, 4-space fence, OR `<pre>` raw HTML + `lib/crypto.aln` MUST fail closed!
          (_a1 (sh/write-atomic apip api-ec 420))
          (_a2 (sh/write-atomic crp "(module crypto) ;; edit\n" 420))
          (ra1 (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1b (sh/write-atomic apip api-delim 420))
-         (ra1b (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1c (sh/write-atomic apip api-hcm 420))
-         (ra1c (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1d (sh/write-atomic apip api-f4 420))
-         (ra1d (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1e (sh/write-atomic apip api-ind4 420))
-         (ra1e (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1f (sh/write-atomic apip api-pre 420))
-         (ra1f (check-zero-crypto-git-core tmp nil mb t t t))
-         (_a1g (sh/write-atomic apip api-incm 420))
-         (ra1g (check-zero-crypto-git-core tmp nil mb t t t))
+         (ras (write-and-audit-each tmp nil mb apip (list api-delim api-hcm api-f4 api-ind4 api-pre api-incm) nil))
          ;; Default mode (`strict=nil`): unrelated section 3.1 edit + `lib/crypto.aln` MUST skip as non-AlienFS!
          (_a3 (sh/write-atomic apip api-unrel 420))
          (ra2 (check-zero-crypto-git-core tmp nil mb t t t))
-         (ok-all (and (not (at rc1 0)) (not (at rc2 0)) (not (at rc3 0)) (not (at rc4 0)) (not (at rc5 0)) (not (at rc6 0)) (not (at rc7 0)) (not (at rc8 0)) (not (at rc9 0))
-         (not (at ra1 0)) (not (at ra1b 0)) (not (at ra1c 0)) (not (at ra1d 0)) (not (at ra1e 0)) (not (at ra1f 0)) (not (at ra1g 0))
+         (ok-all (and (all-audits-fail-p rcs) (not (at ra1 0)) (all-audits-fail-p ras)
          (equal (effective-crypto-paths nil nil t nil t nil) (list "docs/os.md"))
          (not (text-skip-noticed-p (list "[SKIP] cortex_m33: bare-metal not built")))
          (text-skip-noticed-p (list "[SKIP] cortex_m33: x" "[SKIP] native_elf_audit: host OS is Darwin"))
@@ -2952,14 +2844,7 @@ R=1
                                ;; Restore `run_verify.aln` and test Makefile `# verify-crypto`, `IR_VERIFY_MODULES`, `ifdef ALIENFS_*` wrapping `verify-crypto:`, pure AlienFS, default-mode mixed, and `assume-unchanged`!
                                (_f0 (sh/rm-rf rvp))
                                (_f1 (sh/write-atomic rvp base 493))
-                               (_f2 (sh/write-atomic mkp mk-bad-cm 420))
-                               (rf1 (check-zero-crypto-git-core tmp t mb t t t))
-                               (_f3 (sh/write-atomic mkp mk-bad-ir 420))
-                               (rf2 (check-zero-crypto-git-core tmp t mb t t t))
-                               (_f4 (sh/write-atomic mkp mk-bad-if 420))
-                               (rf3 (check-zero-crypto-git-core tmp t mb t t t))
-                               (_f4b (sh/write-atomic mkp mk-bad-mt 420))
-                               (rf3b (check-zero-crypto-git-core tmp t mb t t t))
+                               (rfs (write-and-audit-each tmp t mb mkp (list mk-bad-cm mk-bad-ir mk-bad-if mk-bad-mt) nil))
                                (_f5 (sh/write-atomic mkp mk-ok-af 420))
                                (rf4 (check-zero-crypto-git-core tmp t mb t t t))
                                (_g1 (sh/write-atomic crp "(module crypto) ;; edit\n" 420))
@@ -2973,7 +2858,7 @@ R=1
                                      (at rc 0) (at rc 1)
                                      (not (at rd1 0)) (not (at rd2 0)) (not (at rd3 0))
                                      (car re)
-                                     (not (at rf1 0)) (not (at rf2 0)) (not (at rf3 0)) (not (at rf3b 0)) (at rf4 0)
+                                     (all-audits-fail-p rfs) (at rf4 0)
                                      (not (at rg1 0)) (not (at rh1 0))
                                      (car r-ma))
                                 (fx+ (cdr re) (cdr r-ma)))))))
@@ -3024,12 +2909,20 @@ R=1
 
 ;; Classify touched git paths into `"skip-pure-crypto"`, `"fail-crypto"`, or `"pass"`.
 (def- classify-zero-crypto-git-paths ((all-paths (list str)) (strict-git bool)) -> str
-  (let ((afs-hits (filter-alienfs-paths all-paths nil))
-        (cr-hits (filter-crypto-paths all-paths nil)))
+  (let ((afs-hits (filter-owned-paths all-paths alienfs-owned-path-p nil))
+        (cr-hits (filter-owned-paths all-paths crypto-owned-path-p nil)))
     (cond
       ((and (not strict-git) (null afs-hits) (not (null cr-hits))) "skip-pure-crypto")
       ((not (null cr-hits)) "fail-crypto")
       (t "pass"))))
+
+;; True iff every path of `xs` is crypto-owned and, changed together with AlienFS path `af`, classifies "fail-crypto".
+(def- mixed-crypto-fail-p ((af str) (xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (crypto-owned-path-p (car xs)) (equal (classify-zero-crypto-git-paths (list af (car xs)) nil) "fail-crypto"))
+     (mixed-crypto-fail-p af (cdr xs)))
+    (t nil)))
 
 ;; Pure unit test verifying NUL-delimited git parsers, Section 7.2 path classifiers, and mixed-change detection.
 (def- test-nul-git-parser ((root str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
@@ -3038,13 +2931,13 @@ R=1
          ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/os/fs_core.aln") 0))
          ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/crypto.aln") 0))
          (diff-paths (parse-nul-paths (strbuf-to-str b1)))
-         (diff-hits (filter-crypto-paths diff-paths nil))
+         (diff-hits (filter-owned-paths diff-paths crypto-owned-path-p nil))
          ((b2 !strbuf) (strbuf-new 96))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "R  lib/moved.aln") 0))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "lib/crypto_safe.aln") 0))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "?? lib/os/fs_wire.aln") 0))
          (stat-paths (parse-porcelain-z-paths (strbuf-to-str b2)))
-         (stat-hits (filter-crypto-paths stat-paths nil))
+         (stat-hits (filter-owned-paths stat-paths crypto-owned-path-p nil))
          (mixed-verdict (classify-zero-crypto-git-paths
                           (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/x509_crypto.aln") nil))
          (shared-mk-verdict (classify-zero-crypto-git-paths (list "Makefile" "lib/x509_crypto.aln") nil))
@@ -3078,76 +2971,21 @@ R=1
                         (crypto-owned-path-p "lib/acr_quic_crypto.aln")
                         (crypto-owned-path-p "lib/x509_crypto.aln")
                         (crypto-owned-path-p "lib/x509_verify.aln")
-                        (crypto-owned-path-p "lib/x509.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/x509.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/crypto_test.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/crypto_test.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/x509_test.aln")
-                        (crypto-owned-path-p "bench/crypto/run.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/x509_test.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "bench/crypto/run.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_comp_aead_x64.aln")
                         (crypto-owned-path-p "src/xa_air_rt_w1_data_aead.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "src/xa_comp_aead_x64.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_w1_data_str.aln")
                         (crypto-owned-path-p "src/xa_comp_mod_tramp.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "src/xa_air_rt_w1_data_str.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/acr/t64_acr_quic_pq_hw_aead.aln")
-                        (crypto-owned-path-p "bench/verify/acr/QuicH2Safety.lean")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "bench/verify/acr/QuicH2Safety.lean") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/acr/t27_curve_square_vectors.aln")
-                        (crypto-owned-path-p "tests/webauth_test.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/acr/t27_curve_square_vectors.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/webauth_test.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/regress/hmac_rfc4231.aln")
-                        (crypto-owned-path-p "tests/regress/hmac_rfc4231.expected")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/regress/hmac_rfc4231.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/smp_net_x64/server_fs.aln" "tests/regress/hmac_rfc4231.expected") nil) "fail-crypto")
-                        (crypto-owned-path-p "bench/hmac_bench.aln")
-                        (crypto-owned-path-p "bench/hmac_bench_run.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "bench/hmac_bench.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "bench/hmac_bench_run.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/node_auth_mac.aln")
-                        (crypto-owned-path-p "tests/node_auth_check.sh")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "tests/node_auth_mac.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "tests/node_auth_check.sh") nil) "fail-crypto")
-                        (crypto-owned-path-p "tests/act_auth_check.aln")
-                        (crypto-owned-path-p "tests/act_harness_common.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "tests/act_auth_check.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "tests/act_harness_common.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_w2_par_tcp.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_rt_w2_par_tcp.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_x64_tmpl_data.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_rt_x64_tmpl_data.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_w1_data.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_rt_w1_data.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_acr_reactor_node.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_acr_reactor_node.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_x64_tmpl_pal.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_rt_x64_tmpl_pal.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_be_a64_prog_a.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_be_a64_prog_a.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "lib/argon2.aln")
-                        (crypto-owned-path-p "lib/asn1.aln")
-                        (crypto-owned-path-p "lib/bech32.aln")
-                        (crypto-owned-path-p "lib/pem.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "lib/argon2.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "lib/asn1.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "lib/bech32.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "lib/pem.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_comp_word.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_comp_word.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_rt_x64_tmpl_sys.aln")
-                        (crypto-owned-path-p "tools/xa_ir_verify.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_rt_x64_tmpl_sys.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "tools/xa_ir_verify.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "src/xa_air_lower_expr.aln")
-                        (crypto-owned-path-p "src/xa_comp_caps_check.aln")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_air_lower_expr.aln") nil) "fail-crypto")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "src/xa_comp_caps_check.aln") nil) "fail-crypto")
-                        (crypto-owned-path-p "bench/verify/AlienPrelude.lean")
-                        (equal (classify-zero-crypto-git-paths (list "examples/alien_os/embedded/embedded_io.aln" "bench/verify/AlienPrelude.lean") nil) "fail-crypto")
+                        (mixed-crypto-fail-p "examples/alien_os/smp_net_x64/server_fs.aln"
+                          (list "lib/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
+                                "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_str.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln"
+                                "bench/verify/acr/QuicH2Safety.lean" "tests/acr/t27_curve_square_vectors.aln" "tests/webauth_test.aln"
+                                "tests/regress/hmac_rfc4231.aln" "tests/regress/hmac_rfc4231.expected"))
+                        (mixed-crypto-fail-p "examples/alien_os/embedded/embedded_io.aln"
+                          (list "bench/hmac_bench.aln" "bench/hmac_bench_run.aln" "tests/node_auth_mac.aln" "tests/node_auth_check.sh"
+                                "tests/act_auth_check.aln" "tests/act_harness_common.aln" "src/xa_air_rt_w2_par_tcp.aln"
+                                "src/xa_air_rt_x64_tmpl_data.aln" "src/xa_air_rt_w1_data.aln" "src/xa_acr_reactor_node.aln"
+                                "src/xa_air_rt_x64_tmpl_pal.aln" "src/xa_be_a64_prog_a.aln" "lib/argon2.aln" "lib/asn1.aln"
+                                "lib/bech32.aln" "lib/pem.aln" "src/xa_comp_word.aln" "src/xa_air_rt_x64_tmpl_sys.aln"
+                                "tools/xa_ir_verify.aln" "src/xa_air_lower_expr.aln" "src/xa_comp_caps_check.aln"
+                                "bench/verify/AlienPrelude.lean"))
                         (car r-rvp)
                         (not (crypto-owned-path-p "lib/os/fs_crypto.aln"))
                         (crypto-owned-path-p "tests/crypto/test_aes.aln"))
@@ -3275,10 +3113,6 @@ R=1
                          (if (not quiet) (print "[PASS] zero-crypto-edit git audit: 0 crypto-owned files modified or untracked") nil)
                          (vec t 1 0 0))))))))))))
 
-;; Public verbose wrapper for `check-zero-crypto-git-core`.
-(def- check-zero-crypto-git ((root str) (strict-git bool) (base-ref str) (explicit-base bool) (req-git-base bool)) -> (vec any) (!io !fs-ro !exec !try)
-  (check-zero-crypto-git-core root strict-git base-ref explicit-base req-git-base nil))
-
 ;; Strip the compiler's internal `__xa_b_` builtin-alias prefix (matching `xa-bi-name`) and lowercase.
 (def- canon-builtin-sym ((sym str)) -> str
   (let ((lo (string-downcase sym)))
@@ -3378,7 +3212,7 @@ R=1
                     nil))
          (r-par (test-nul-git-parser root))
          (ok-par (car r-par))
-         (r-git (check-zero-crypto-git root strict-git base-ref explicit-base req-git-base)))
+         (r-git (check-zero-crypto-git-core root strict-git base-ref explicit-base req-git-base nil)))
     (vec (and ok-dead ok-par (at r-git 0))
          (fx+ (if (and ok-dead ok-par) 1 0) (at r-git 1))
          (at r-git 2) (fx+ (cdr r-par) (at r-git 3)))))
@@ -3470,12 +3304,6 @@ R=1
                  " aead=" (str enc-tas) "/" (str enc-tao) " os_cr=" (str enc-toc)) ok5)
       ok5)))
 
-;; Verify optional T1-Enc native ELF and Wasm crypto/AEAD metrics when `embedded_io_enc.aln` is built.
-(def- check-t1-enc-metrics ((lenc str) (t1-delf i64) (t1-os i64) (t1-user i64)
-                            (t1-wasm i64) (t1-dwasm i64) (t1-dgz i64)
-                            (t1-text-st str) (t1-gz-st str) (ok bool)) -> bool !io
-  (check-t1-enc-metrics-core lenc t1-delf t1-os t1-user t1-wasm t1-dwasm t1-dgz t1-text-st t1-gz-st ok nil))
-
 ;; True iff every symbol in `req-syms` appears as an exact comma-delimited token in `csv`.
 (def- csv-has-all-syms ((csv str) (req-syms (list str))) -> bool
   (if (null req-syms)
@@ -3504,11 +3332,17 @@ R=1
 (def- gz-skip-noticed-p ((lines (list str))) -> bool ()
   (skip-prefix-with-reason-p lines "[SKIP] wasm_gz_bytes:"))
 
+;; The `build/alien-run --lib-dir lib examples/alien_os/embedded/build_embedded.aln` command under `root`, followed by `args`.
+(def- embedded-cmd ((root str) (args (list str))) -> (list str)
+  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
+          args))
+
 ;; Run `build_embedded.aln --audit-file` on a neutral-named fixture, verify `run_rc=0`, exact ELF `.text` + Wasm
 ;; `name`-section counts, and exact required representative helper symbol names in both ELF and Wasm audits.
-(def- run-audit-probe-case ((runner str) (lib-dir str) (script str) (src str) (expect-crypto bool)
+(def- run-audit-probe-case ((root str) (src str) (expect-crypto bool)
                             (req-syms (list str)) (label str) (ok bool)) -> (pair bool i64) (!io !fs-ro !exec)
-  (let* ((r (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-file" src) ""))
+  (let* ((r (sh/exec-cmd (embedded-cmd root (list "--audit-file" src)) ""))
          (out (at r 1))
          (lines (s/split-lines out))
          (child-skips (propagate-skips lines 0))
@@ -3566,10 +3400,7 @@ R=1
       (progn
         (print "[SKIP] json_no_node: env not found")
         (cons t 1))
-      (let* ((runner (sh/path-join root "build/alien-run"))
-             (lib-dir (sh/path-join root "lib"))
-             (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
-             (r (sh/exec-cmd (list env-bin "ALIEN_BUILD_EMBEDDED_NO_NODE=1" runner "--lib-dir" lib-dir script "--json") ""))
+      (let* ((r (sh/exec-cmd (cons env-bin (cons "ALIEN_BUILD_EMBEDDED_NO_NODE=1" (embedded-cmd root (list "--json")))) ""))
              (out (at r 1))
              (dr (if (fx= (at r 0) 0) (sjson/decode out) (cons 'err "exec failed")))
              (ok-json (and (equal (car dr) 'ok) (mapp (cdr dr))))
@@ -3583,7 +3414,7 @@ R=1
              (we (sh/path-join tmp "uniq_2f_ok_emb.wasm"))
              (wn (sh/path-join tmp "uniq_2f_ok_nam.wasm"))
              (r-txt (if ok-j
-                      (sh/exec-cmd (list env-bin "ALIEN_BUILD_EMBEDDED_NO_NODE=1" runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                      (sh/exec-cmd (cons env-bin (cons "ALIEN_BUILD_EMBEDDED_NO_NODE=1" (embedded-cmd root (list "--audit-wasm-pair" we wn)))) "")
                       (vec 1 "" ""))))
         (cons (chk (and ok-j (fx= (at r-txt 0) 0)
                         (s/contains (at r-txt 1) "[SKIP] wasm_validate: node disabled by ALIEN_BUILD_EMBEDDED_NO_NODE=1"))
@@ -3591,28 +3422,28 @@ R=1
               0)))))
 
 ;; Helper: write matched stripped + named Wasm hex pair and assert `--audit-wasm-pair` fails with `want-diag`.
-(def- check-bad-wasm-pair ((runner str) (lib-dir str) (script str) (tmp str) (tag str)
+(def- check-bad-wasm-pair ((root str) (tmp str) (tag str)
                            (base-hex str) (name-hex str) (want-diag str) (ok bool)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((we (sh/path-join tmp (cat tag "_emb.wasm")))
          (wn (sh/path-join tmp (cat tag "_nam.wasm")))
          (w-ok (and (sh/write-atomic we (s/hex-to-bytes base-hex) 420)
                     (sh/write-atomic wn (s/hex-to-bytes (cat base-hex name-hex)) 420)))
          (r-bad (if w-ok
-                  (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                  (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we wn)) "")
                   (vec 0 "" "")))
          (diag (cat (at r-bad 1) (at r-bad 2))))
     (chk (and w-ok (not (fx= (at r-bad 0) 0)) (s/contains diag want-diag))
          (cat tag " bad Wasm pair MUST fail with '" want-diag "', got: " diag) ok)))
 
 ;; Helper: write valid matched stripped + named Wasm hex pair and assert `--audit-wasm-pair` succeeds (`rc=0`).
-(def- check-good-wasm-pair ((runner str) (lib-dir str) (script str) (tmp str) (tag str)
+(def- check-good-wasm-pair ((root str) (tmp str) (tag str)
                             (base-hex str) (name-hex str) (ok bool)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((we (sh/path-join tmp (cat tag "_emb.wasm")))
          (wn (sh/path-join tmp (cat tag "_nam.wasm")))
          (w-ok (and (sh/write-atomic we (s/hex-to-bytes base-hex) 420)
                     (sh/write-atomic wn (s/hex-to-bytes (cat base-hex name-hex)) 420)))
          (r-ok (if w-ok
-                 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                 (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we wn)) "")
                  (vec 1 "" "")))
          (csk (propagate-skips (s/split-lines (at r-ok 1)) 0)))
     (cons (chk (and w-ok (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "wasm_pair_ok"))
@@ -3627,27 +3458,24 @@ R=1
 ;;   4) exact-length duplicate subsection 1 in custom `"name"` section -> MUST FAIL,
 ;;   5) missing-`end` body `00 41 0b` -> MUST FAIL via `WebAssembly.validate` (or explicit `[SKIP]` if `node` absent).
 (def- test-wasm-empty-body-probe ((root str) (tmp str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
-  (let* ((runner (sh/path-join root "build/alien-run"))
-         (lib-dir (sh/path-join root "lib"))
-         (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
-         (nm-1f "000b046e616d65010401000166")
+  (let* ((nm-1f "000b046e616d65010401000166")
          (base-2f "0061736d0100000001040160000003030200000a070202000b02000b")
          (nm-uniq "0019046e616d650112020007665f616c7068610106665f62657461")
          (nm-dup "002c046e616d65012502001072745f7761736d5f6f6f625f74726170011072745f7761736d5f6f6f625f74726170")
          (nm-sub1 "0025046e616d650112020007665f616c7068610106665f62657461010a010007675f67616d6d61")
-         (g0 (check-good-wasm-pair runner lib-dir script tmp "uniq_2f_ok" base-2f nm-uniq t))
+         (g0 (check-good-wasm-pair root tmp "uniq_2f_ok" base-2f nm-uniq t))
          (ok0 (car g0))
          (sk0 (cdr g0))
-         (ok1 (check-bad-wasm-pair runner lib-dir script tmp "empty_body"
+         (ok1 (check-bad-wasm-pair root tmp "empty_body"
                 "0061736d01000000010401600000030201000a020100" nm-1f "wasm section scan failed" ok0))
-         (ok2 (check-bad-wasm-pair runner lib-dir script tmp "u32_local_ovf"
+         (ok2 (check-bad-wasm-pair root tmp "u32_local_ovf"
                 "0061736d01000000010401600000030201000a0a01080180808080107f0b" nm-1f "wasm section scan failed" ok1))
-         (ok3 (check-bad-wasm-pair runner lib-dir script tmp "dup_oob_name" base-2f nm-dup "wasm section scan failed" ok2))
-         (ok4 (check-bad-wasm-pair runner lib-dir script tmp "dup_sub1_name" base-2f nm-sub1 "wasm section scan failed" ok3))
+         (ok3 (check-bad-wasm-pair root tmp "dup_oob_name" base-2f nm-dup "wasm section scan failed" ok2))
+         (ok4 (check-bad-wasm-pair root tmp "dup_sub1_name" base-2f nm-sub1 "wasm section scan failed" ok3))
          (no-node-env (equal (sh/getenv-or "ALIEN_BUILD_EMBEDDED_NO_NODE" "") "1"))
          (has-node (and (not no-node-env) (not (null (sh/which "node"))))))
     (if has-node
-      (cons (check-bad-wasm-pair runner lib-dir script tmp "no_end_410b"
+      (cons (check-bad-wasm-pair root tmp "no_end_410b"
               "0061736d01000000010401600000030201000a05010300410b" nm-1f "WebAssembly.validate failed" ok4)
             sk0)
       (progn
@@ -3662,9 +3490,7 @@ R=1
 ;; section equality & exact partition), and verify `--audit-wasm-pair` fails with the thunk-body diagnostic.
 (def- test-wasm-nontrampoline-probe ((root str) (tmp str) (src str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
-         (runner (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
-         (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
          (we (sh/path-join tmp "nt_emb.wasm"))
          (wn (sh/path-join tmp "nt_nam.wasm"))
          (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-embedded"
@@ -3673,10 +3499,10 @@ R=1
                                 "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact"
                                 "--caps" "none" "--no-macro-cache" "-O2" "--lib-dir" lib-dir "--file" src "--out-obj" wn) ""))
          (r-ok (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-                 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                 (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we wn)) "")
                  (vec 1 "" "")))
          (r-loc (if (fx= (at r-ok 0) 0)
-                  (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--locate-thunk-gset" wn) "")
+                  (sh/exec-cmd (embedded-cmd root (list "--locate-thunk-gset" wn)) "")
                   (vec 1 "" "")))
          (l-off (find-line-with-prefix (s/split-lines (at r-loc 1)) "thunk_gset_off="))
          (off (if (not (equal l-off "")) (parse-kv-int l-off "thunk_gset_off") -1))
@@ -3694,7 +3520,7 @@ R=1
                     (sh/write-atomic we2 (cat (sub be 0 off) z (sub be (fx+ off 1) (len be))) 420)
                     (sh/write-atomic wn2 (cat (sub bn 0 off) z (sub bn (fx+ off 1) (len bn))) 420)))
          (r-bad (if w-ok
-                  (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we2 wn2) "")
+                  (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we2 wn2)) "")
                   (vec 0 "" "")))
          (csk (propagate-skips (s/split-lines (at r-ok 1)) 0))
          (diag (cond
@@ -3712,9 +3538,7 @@ R=1
 ;; thunk-body diagnostic.
 (def- test-wasm-var-thunk-forgery-probe ((root str) (tmp str) (src str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
-         (runner (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
-         (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
          (we (sh/path-join tmp "vt_emb.wasm"))
          (wn (sh/path-join tmp "vt_nam.wasm"))
          (r1 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-embedded"
@@ -3723,7 +3547,7 @@ R=1
                                 "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact"
                                 "--caps" "none" "--no-macro-cache" "-O1" "--lib-dir" lib-dir "--file" src "--out-obj" wn) ""))
          (r-ok (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-                 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we wn) "")
+                 (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we wn)) "")
                  (vec 1 "" "")))
          (be (read-file we))
          (bn (read-file wn))
@@ -3743,8 +3567,8 @@ R=1
                     (sh/write-atomic wn-rb (cat (sub bn 0 off) p-rb (sub bn (fx+ off 6) (len bn))) 420)
                     (sh/write-atomic we-n (cat (sub be 0 off) p-n (sub be (fx+ off 6) (len be))) 420)
                     (sh/write-atomic wn-n (cat (sub bn 0 off) p-n (sub bn (fx+ off 6) (len bn))) 420)))
-         (r-rb (if w-ok (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we-rb wn-rb) "") (vec 0 "" "")))
-         (r-n (if w-ok (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-wasm-pair" we-n wn-n) "") (vec 0 "" "")))
+         (r-rb (if w-ok (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we-rb wn-rb)) "") (vec 0 "" "")))
+         (r-n (if w-ok (sh/exec-cmd (embedded-cmd root (list "--audit-wasm-pair" we-n wn-n)) "") (vec 0 "" "")))
          (csk (propagate-skips (s/split-lines (at r-ok 1)) 0))
          (drb (cat (at r-rb 1) (at r-rb 2)))
          (dn (cat (at r-n 1) (at r-n 2))))
@@ -3769,16 +3593,16 @@ R=1
 ;;   3) Required provider (`crypto_safe/aes256-gcm-siv-seal` + `open` roundtrip, `run_rc=0`) -> `aead_seal > 0 && aead_open > 0`.
 ;;   4) Production `check-t1-enc-metrics-core`: accepts matching ok/ok and skipped/skipped, rejects inconsistent
 ;;      `text_status`/`wasm_gz_status` skips, and rejects any missing ELF/Wasm GCM-SIV seal or open counter!
-(def- test-t1-enc-aead-gate-probe ((runner str) (lib-dir str) (script str) (tmp str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
+(def- test-t1-enc-aead-gate-probe ((root str) (tmp str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (let* ((fn1 (sh/path-join tmp "case_misleading_name.aln"))
          (fn2 (sh/path-join tmp "case_plain_gcm.aln"))
          (fn3 (sh/path-join tmp "case_gcm_siv_rt.aln"))
          (w1 (sh/write-atomic fn1 "(def- os-fs-crypto-gcm-seal-gcm-open-status ((n i64) (acc str)) -> str (if (fx<= n 0) acc (os-fs-crypto-gcm-seal-gcm-open-status (fx- n 1) (cat acc \"0\"))))\n(def xa-cli-main () -> i64 (let ((f os-fs-crypto-gcm-seal-gcm-open-status)) (if (fx= (len (funcall f 12 \"\")) 12) 0 1)))\n" 420))
          (w2 (sh/write-atomic fn2 "(def xa-cli-main () -> i64 (let* ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\") (ct (bytes-aes256-gcm-seal k n \"ad\" \"secret\")) (pt (if (null ct) nil (bytes-aes256-gcm-open k n \"ad\" ct)))) (if (equal pt \"secret\") 0 1)))\n" 420))
          (w3 (sh/write-atomic fn3 "(module os.fs_crypto (export aad-format) (def aad-format ((n i64) (acc str)) -> str (if (fx<= n 0) acc (aad-format (fx- n 1) (cat acc \"a\")))))\n(import crypto_safe :as cs)\n(import result :as r)\n(import os.fs_crypto :as fc)\n(def- do-rt ((msg str)) -> bool (let* ((f fc/aad-format) (aad (funcall f 4 \"\")) (k (r/ok-val (cs/gcm-siv256-key \"0123456789abcdef0123456789abcdef\"))) (ct (r/ok-val (cs/aes256-gcm-siv-seal k \"0123456789ab\" aad msg))) (pt (r/ok-val (cs/aes256-gcm-siv-open k \"0123456789ab\" aad ct)))) (equal pt msg)))\n(def xa-cli-main () -> i64 (let ((f do-rt)) (if (funcall f \"secret\") 0 1)))\n" 420))
-         (r1 (if w1 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-file" fn1) "") (vec 1 "" "")))
-         (r2 (if w2 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-file" fn2) "") (vec 1 "" "")))
-         (r3 (if w3 (sh/exec-cmd (list runner "--lib-dir" lib-dir script "--audit-file" fn3) "") (vec 1 "" "")))
+         (r1 (if w1 (sh/exec-cmd (embedded-cmd root (list "--audit-file" fn1)) "") (vec 1 "" "")))
+         (r2 (if w2 (sh/exec-cmd (embedded-cmd root (list "--audit-file" fn2)) "") (vec 1 "" "")))
+         (r3 (if w3 (sh/exec-cmd (embedded-cmd root (list "--audit-file" fn3)) "") (vec 1 "" "")))
          (l1 (find-line-with-prefix (s/split-lines (at r1 1)) "target=audit_unit "))
          (l2 (find-line-with-prefix (s/split-lines (at r2 1)) "target=audit_unit "))
          (l3 (find-line-with-prefix (s/split-lines (at r3 1)) "target=audit_unit "))
@@ -3833,48 +3657,42 @@ R=1
 ;; (all verified `run_rc=0`): clean unkeyed SHA-256 (`ctrl_zero.aln`), AEAD/GHASH/ChaCha (`case_alpha.aln`),
 ;; HMAC (`case_beta.aln`), SHA-512 (`case_gamma.aln`), and ECC VM (`case_delta.aln`).
 (def- test-linked-crypto-builtin-probe ((root str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
-  (let ((runner (sh/path-join root "build/alien-run"))
-        (lib-dir (sh/path-join root "lib"))
-        (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln")))
-    (sh/with-temp-dir "alien-modularity-unit"
-      (lambda ((tmp str))
-        (let* ((f0 (sh/path-join tmp "ctrl_zero.aln"))
-               (f1 (sh/path-join tmp "case_alpha.aln"))
-               (f2 (sh/path-join tmp "case_beta.aln"))
-               (f3 (sh/path-join tmp "case_gamma.aln"))
-               (f4 (sh/path-join tmp "case_delta.aln"))
-               (w0 (sh/write-atomic f0 "(def xa-cli-main () -> i64 (let ((h (sha256 \"ok\"))) (if (fx= (len h) 32) 0 1)))\n" 420))
-               (w1 (sh/write-atomic f1 "(def xa-cli-main () -> i64 (let* ((a (bytes-aes128-gcm-seal \"0123456789abcdef\" \"0123456789ab\" \"\" \"hi\")) (b (bytes-chacha20-poly1305-seal \"0123456789abcdef0123456789abcdef\" \"0123456789ab\" \"\" \"hi\"))) (if (and (not (null a)) (not (null b))) 0 1)))\n" 420))
-               (w2 (sh/write-atomic f2 "(def xa-cli-main () -> i64 (let ((h (hmac-sha256 \"k\" \"m\"))) (if (fx= (len h) 32) 0 1)))\n" 420))
-               (w3 (sh/write-atomic f3 "(def xa-cli-main () -> i64 (let ((h (bytes-sha512 \"ok\"))) (if (fx= (len h) 64) 0 1)))\n" 420))
-               (w4 (sh/write-atomic f4 "(def xa-cli-main () -> i64 (let ((v (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))) (if (fx= (len v) 4) 0 1)))\n" 420))
-               (ok0 (chk (and w0 w1 w2 w3 w4) "failed writing linked builtin audit fixtures" t))
-               (r0 (if ok0 (run-audit-probe-case runner lib-dir script f0 nil nil "linked-ctrl-sha256" ok0) (cons nil 0)))
-               (r1 (if (car r0) (run-audit-probe-case runner lib-dir script f1 t (list "rt_w1d_ghash_mul_sw" "rt_w1d_ghash_update_sw" "rt_w1d_cc_ctx_init" "rt_b_bytes_aes128_gcm_seal") "linked-probe-case-alpha" (car r0)) (cons nil 0)))
-               (r2 (if (car r1) (run-audit-probe-case runner lib-dir script f2 t (list "rt_b_hmac_sha256" "rt_hmac_sha256_raw") "linked-probe-case-beta" (car r1)) (cons nil 0)))
-               (f5 (sh/path-join tmp "case_variadic.aln"))
-               (w5 (sh/write-atomic f5 "(def xa-cli-main () -> i64 (let ((f cat)) (if (equal (funcall f \"a\" \"b\" \"c\") \"abc\") 0 1)))\n" 420))
-               (r3 (if (and (car r2) w5) (run-audit-probe-case runner lib-dir script f3 t (list "rt_b_bytes_sha512") "linked-probe-case-gamma" (car r2)) (cons nil 0)))
-               (r4 (if (car r3) (run-audit-probe-case runner lib-dir script f4 t (list "rt_b_i64_vec_ecc" "rt_w1d_ecc_run") "linked-probe-case-delta" (car r3)) (cons nil 0)))
-               (f6 (sh/path-join tmp "case_mv_triple.aln"))
-               (w6 (sh/write-atomic f6 "(def- mv3 ((x i64)) -> (values i64 i64 i64) (values (fx+ x 1) (fx+ x 2) (fx+ x 3)))\n(def xa-cli-main () -> i64 (let ((f mv3)) (bind (a b c) (funcall f 10) (if (and (fx= a 11) (fx= b 12) (fx= c 13)) 0 1))))\n" 420))
-               (f7 (sh/path-join tmp "case_thunk.aln"))
-               (w7 (sh/write-atomic f7 "(def- inc1 ((x i64)) -> i64 (fx+ x 1))\n(def- inc2 ((x i64)) -> i64 (fx+ x 2))\n(def xa-cli-main () -> i64 (let ((f (if (fx= (len (sha256 \"a\")) 32) inc1 inc2))) (if (fx= (funcall f 41) 42) 0 1)))\n" 420))
-               (r5 (if (and (car r4) w6 w7) (run-audit-probe-case runner lib-dir script f5 nil nil "linked-probe-case-variadic" (car r4)) (cons nil 0)))
-               (r6 (if (car r5) (run-audit-probe-case runner lib-dir script f6 nil nil "linked-probe-case-mv3" (car r5)) (cons nil 0)))
-               (r-nt (if (car r6) (test-wasm-nontrampoline-probe root tmp f7) (cons nil 0)))
-               (r-vt (if (car r-nt) (test-wasm-var-thunk-forgery-probe root tmp f5) (cons nil 0)))
-               (r-eb (if (car r-vt) (test-wasm-empty-body-probe root tmp) (cons nil 0)))
-               (r-nn (if (car r-eb) (test-json-no-node-probe root tmp) (cons nil 0)))
-               (r-ae (if (car r-nn) (test-t1-enc-aead-gate-probe runner lib-dir script tmp) (cons nil 0))))
-          (cons (car r-ae) (fx+ (cdr r0) (fx+ (cdr r1) (fx+ (cdr r2) (fx+ (cdr r3) (fx+ (cdr r4) (fx+ (cdr r5) (fx+ (cdr r6) (fx+ (cdr r-nt) (fx+ (cdr r-vt) (fx+ (cdr r-eb) (fx+ (cdr r-nn) (cdr r-ae))))))))))))))))))
+  (sh/with-temp-dir "alien-modularity-unit"
+    (lambda ((tmp str))
+      (let* ((f0 (sh/path-join tmp "ctrl_zero.aln"))
+             (f1 (sh/path-join tmp "case_alpha.aln"))
+             (f2 (sh/path-join tmp "case_beta.aln"))
+             (f3 (sh/path-join tmp "case_gamma.aln"))
+             (f4 (sh/path-join tmp "case_delta.aln"))
+             (w0 (sh/write-atomic f0 "(def xa-cli-main () -> i64 (let ((h (sha256 \"ok\"))) (if (fx= (len h) 32) 0 1)))\n" 420))
+             (w1 (sh/write-atomic f1 "(def xa-cli-main () -> i64 (let* ((a (bytes-aes128-gcm-seal \"0123456789abcdef\" \"0123456789ab\" \"\" \"hi\")) (b (bytes-chacha20-poly1305-seal \"0123456789abcdef0123456789abcdef\" \"0123456789ab\" \"\" \"hi\"))) (if (and (not (null a)) (not (null b))) 0 1)))\n" 420))
+             (w2 (sh/write-atomic f2 "(def xa-cli-main () -> i64 (let ((h (hmac-sha256 \"k\" \"m\"))) (if (fx= (len h) 32) 0 1)))\n" 420))
+             (w3 (sh/write-atomic f3 "(def xa-cli-main () -> i64 (let ((h (bytes-sha512 \"ok\"))) (if (fx= (len h) 64) 0 1)))\n" 420))
+             (w4 (sh/write-atomic f4 "(def xa-cli-main () -> i64 (let ((v (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))) (if (fx= (len v) 4) 0 1)))\n" 420))
+             (ok0 (chk (and w0 w1 w2 w3 w4) "failed writing linked builtin audit fixtures" t))
+             (r0 (if ok0 (run-audit-probe-case root f0 nil nil "linked-ctrl-sha256" ok0) (cons nil 0)))
+             (r1 (if (car r0) (run-audit-probe-case root f1 t (list "rt_w1d_ghash_mul_sw" "rt_w1d_ghash_update_sw" "rt_w1d_cc_ctx_init" "rt_b_bytes_aes128_gcm_seal") "linked-probe-case-alpha" (car r0)) (cons nil 0)))
+             (r2 (if (car r1) (run-audit-probe-case root f2 t (list "rt_b_hmac_sha256" "rt_hmac_sha256_raw") "linked-probe-case-beta" (car r1)) (cons nil 0)))
+             (f5 (sh/path-join tmp "case_variadic.aln"))
+             (w5 (sh/write-atomic f5 "(def xa-cli-main () -> i64 (let ((f cat)) (if (equal (funcall f \"a\" \"b\" \"c\") \"abc\") 0 1)))\n" 420))
+             (r3 (if (and (car r2) w5) (run-audit-probe-case root f3 t (list "rt_b_bytes_sha512") "linked-probe-case-gamma" (car r2)) (cons nil 0)))
+             (r4 (if (car r3) (run-audit-probe-case root f4 t (list "rt_b_i64_vec_ecc" "rt_w1d_ecc_run") "linked-probe-case-delta" (car r3)) (cons nil 0)))
+             (f6 (sh/path-join tmp "case_mv_triple.aln"))
+             (w6 (sh/write-atomic f6 "(def- mv3 ((x i64)) -> (values i64 i64 i64) (values (fx+ x 1) (fx+ x 2) (fx+ x 3)))\n(def xa-cli-main () -> i64 (let ((f mv3)) (bind (a b c) (funcall f 10) (if (and (fx= a 11) (fx= b 12) (fx= c 13)) 0 1))))\n" 420))
+             (f7 (sh/path-join tmp "case_thunk.aln"))
+             (w7 (sh/write-atomic f7 "(def- inc1 ((x i64)) -> i64 (fx+ x 1))\n(def- inc2 ((x i64)) -> i64 (fx+ x 2))\n(def xa-cli-main () -> i64 (let ((f (if (fx= (len (sha256 \"a\")) 32) inc1 inc2))) (if (fx= (funcall f 41) 42) 0 1)))\n" 420))
+             (r5 (if (and (car r4) w6 w7) (run-audit-probe-case root f5 nil nil "linked-probe-case-variadic" (car r4)) (cons nil 0)))
+             (r6 (if (car r5) (run-audit-probe-case root f6 nil nil "linked-probe-case-mv3" (car r5)) (cons nil 0)))
+             (r-nt (if (car r6) (test-wasm-nontrampoline-probe root tmp f7) (cons nil 0)))
+             (r-vt (if (car r-nt) (test-wasm-var-thunk-forgery-probe root tmp f5) (cons nil 0)))
+             (r-eb (if (car r-vt) (test-wasm-empty-body-probe root tmp) (cons nil 0)))
+             (r-nn (if (car r-eb) (test-json-no-node-probe root tmp) (cons nil 0)))
+             (r-ae (if (car r-nn) (test-t1-enc-aead-gate-probe root tmp) (cons nil 0))))
+        (cons (car r-ae) (fx+ (cdr r0) (fx+ (cdr r1) (fx+ (cdr r2) (fx+ (cdr r3) (fx+ (cdr r4) (fx+ (cdr r5) (fx+ (cdr r6) (fx+ (cdr r-nt) (fx+ (cdr r-vt) (fx+ (cdr r-eb) (fx+ (cdr r-nn) (cdr r-ae)))))))))))))))))
 
 ;; Run `build_embedded.aln` (default text mode) and verify linked native ELF and Wasm deltas, zero-crypto, and T1-Enc bounds.
 (def- test-linked-deltas ((root str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-  (let* ((runner (sh/path-join root "build/alien-run"))
-         (lib-dir (sh/path-join root "lib"))
-         (script (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
-         (r (sh/exec-cmd (list runner "--lib-dir" lib-dir script) ""))
+  (let* ((r (sh/exec-cmd (embedded-cmd root nil) ""))
          (out (at r 1))
          (lines (s/split-lines out))
          (skips (propagate-skips lines 0))
@@ -3980,7 +3798,7 @@ R=1
                    ((res/err-p enc-pr)
                     (chk nil (cat "T1-Enc optional root invalid: " (res/err-err enc-pr)) ok))
                    ((res/ok-val enc-pr)
-                    (check-t1-enc-metrics lenc t1-delf t1-os t1-user t1-wasm t1-dwasm t1-dgz t1-text-st t1-gz-st ok))
+                    (check-t1-enc-metrics-core lenc t1-delf t1-os t1-user t1-wasm t1-dwasm t1-dgz t1-text-st t1-gz-st ok nil))
                    (t ok)))
              (pr (if ok (test-linked-crypto-builtin-probe root) (cons nil 0)))
              (ok (car pr))
@@ -4034,10 +3852,11 @@ R=1
              (r2 (test-negative-forbidden-probes root))
              (r3 (test-zero-crypto-and-actors root strict-git (car base-info) (cdr base-info) req-git-base))
              (r4 (test-linked-deltas root))
-             (ok (and (at r1 0) (at r2 0) (at r3 0) (at r4 0)))
-             (passed (fx+ (fx+ (at r1 1) (at r2 1)) (fx+ (at r3 1) (at r4 1))))
-             (partial (fx+ (fx+ (at r1 2) (at r2 2)) (fx+ (at r3 2) (at r4 2))))
-             (skipped (fx+ (fx+ (at r1 3) (at r2 3)) (fx+ (at r3 3) (at r4 3)))))
+             (tot (fold-results (list r1 r2 r3 r4) t 0 0 0))
+             (ok (at tot 0))
+             (passed (at tot 1))
+             (partial (at tot 2))
+             (skipped (at tot 3)))
         (if ok
           (progn
             (print (cat (if (or (fx> skipped 0) (fx> partial 0)) "[PASSED-WITH-SKIPS]" "[PASS]")

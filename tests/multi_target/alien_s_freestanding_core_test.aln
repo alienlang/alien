@@ -11,17 +11,14 @@
 ;;;      aliasing, --quoted-def cycles/diamond budget, and header keyword/macro/param collisions.
 
 (import sh :as sh)
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (env-file-or))
 
 ;; Print PASS or fail immediately with a clear diagnostic.
 (def- fs-check ((name str) (ok bool)) -> bool (!io)
   (if ok
     (progn (print (cat "[PASS] " name)) t)
     (error (cat "[FAIL] " name))))
-
-;; Resolve a repo-relative build binary, honoring an optional environment variable override.
-(def- fs-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
 ;; Run freestanding compiler CLI via `alien-compiler --call xa-compile-air-obj-cli -- ...`, returning `(rc . combined-output)`.
 (def- fs-run-cli ((comp str) (args (list str))) -> (pair i64 str) (!exec)
@@ -465,13 +462,6 @@
         (let ((tr (sys-exec (list exe "oob_scan") "")))
           (fs-check "R1 -O2 scan_dec_exp(start=-1, len=10) traps OOB via r1_oob (exit 42)" (fx= (at tr 0) 42)))))))
 
-;; Count non-overlapping occurrences of substring `needle` in `hay` starting at `pos`.
-(def- fs-count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find hay needle pos)))
-    (if (fx< hit 0)
-      acc
-      (fs-count-substr hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
-
 ;; Adversarial regressions for H1 (`inv_m` signed wrap), H2 (ISA read not 2x-unrolled), M1 (`put!` before OOB),
 ;; and M2 (multi-leaf synthetic return-stub label uniqueness under `-O2 --strict-unpriv`).
 (def- fs-test-r1-adversarial-regs ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
@@ -556,9 +546,9 @@
             "--out-obj" isa-o "--emit-mir" isa-m))
     (let ((im (read-file isa-m)))
       (fs-check "R1 H2: isa_scan emits exactly 1 x64-in8 (not 2x unrolled)"
-        (fx= (fs-count-substr im "(227)" 0 0) 1))
+        (fx= (count-substr-from im "(227)" 0 0) 1))
       (fs-check "R1 C1: isa_drop_step preserves x64-out8! (opcode 230) in loop"
-        (fx>= (fs-count-substr im "(230)" 0 0) 1)))
+        (fx>= (count-substr-from im "(230)" 0 0) 1)))
     ;; M2: two scan leaves in one module must have distinct synthetic labels under -O2 --strict-unpriv.
     (fs-expect-ok comp "R1 H1/M1/M2: adv module x86-64-none -O1"
       (list "--target" "x86-64-none" "-O1" "--file" m1-f "--out-obj" o1-o "--trap-mode" "sym:adv_oob"))
@@ -1084,8 +1074,8 @@
 
 ;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
 (def xa-cli-main () (!io !fs !exec !try)
-  (let* ((comp (fs-bin "COMPILER" "build/alien-compiler"))
-         (irv (fs-bin "IR_VERIFY" "build/alien-ir-verify"))
+  (let* ((comp (env-file-or "COMPILER" "build/alien-compiler"))
+         (irv (env-file-or "IR_VERIFY" "build/alien-ir-verify"))
          (dir (sh/mktemp-dir "alien-s-fs-w1"))
          (mod1 (cat dir "/mod1.aln")))
     (write-file mod1 (fs-core-mod-src))

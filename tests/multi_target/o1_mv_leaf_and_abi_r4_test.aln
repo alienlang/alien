@@ -13,12 +13,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Report one test verdict and return 0 on pass or 1 on failure.
-(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import runner_fixtures :only (safe-home-bin))
+(import mt_test_helpers :only (line1 report))
 
 ;; Build `n` public filler functions so the module crosses the >=64-fn parallel M4b threshold with an empty inline plan.
 (def- pad-fns ((i i64) (n i64) (acc str)) -> str
@@ -170,30 +166,19 @@
   (let ((i (string-find err "ALLOC_BYTES=" 0)))
     (if (fx< i 0) -1 (parse-dec err (fx+ i 12) 0))))
 
-;; First line of `s` without trailing newline.
-(def- line0 ((s str)) -> str
-  (let ((i (string-find s "\n" 0))) (if (fx< i 0) s (sub s 0 i))))
-
 ;; Run a native/emulated/Wasm build and verify stdout matches `want`.
 (def- run-parity ((label str) (build-cmd (list str)) (run-cmd (list str)) (want str)) -> i64 (!exec !io)
   (let ((b (sh/exec-cmd build-cmd "")))
     (if (not (fx= (at b 0) 0))
-      (ck nil label (cat "compile failed: " (at b 2)))
+      (report nil label (cat "compile failed: " (at b 2)))
       (let* ((r (sh/exec-cmd run-cmd ""))
-             (got (line0 (at r 1))))
-        (ck (and (fx= (at r 0) 0) (equal got want)) label (cat "rc=" (str (at r 0)) " got=" got " want=" want " err=" (at r 2)))))))
+             (got (line1 (at r 1))))
+        (report (and (fx= (at r 0) 0) (equal got want)) label (cat "rc=" (str (at r 0)) " got=" got " want=" want " err=" (at r 2)))))))
 
-;; Locate `qemu-aarch64` via `sh/which` or `$HOME/bin` / `$HOME/.local/bin` without hardcoding usernames.
+;; Locate `qemu-aarch64` via `sh/which` or a vetted `$HOME/bin` / `$HOME/.local/bin` without hardcoding usernames.
 (def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((q0 (sh/which "qemu-aarch64"))
-         (home (sh/getenv "HOME"))
-         (p1 (if (and (stringp home) (fx> (len home) 0)) (cat home "/bin/qemu-aarch64") ""))
-         (p2 (if (and (stringp home) (fx> (len home) 0)) (cat home "/.local/bin/qemu-aarch64") "")))
-    (cond
-      ((not (null q0)) q0)
-      ((and (fx> (len p1) 0) (sh/exec-p p1)) p1)
-      ((and (fx> (len p2) 0) (sh/exec-p p2)) p2)
-      (t nil))))
+  (let ((q0 (sh/which "qemu-aarch64")))
+    (if (not (null q0)) q0 (safe-home-bin "qemu-aarch64"))))
 
 ;; Extract disassembly body of function symbol prefix `pfx` (e.g. "<rec-i32-first.lambda") from `dump`.
 (def- objdump-fn ((dump str) (pfx str)) -> str
@@ -231,7 +216,7 @@
                                (raw-mv-workers-ok-p (at d 1)
                                  (list "<rec-i32-first.lambda" "<rec-i64-mid.lambda"
                                        "<rec-f64-last.lambda" "<rec-u8-first.lambda")))))
-                 (ck ok "bug1 >=64-fn empty-plan -O2 keeps 0 %gs:0xd8 raw-mv" "found %gs:0xd8 or missing _rmv worker"))))
+                 (report ok "bug1 >=64-fn empty-plan -O2 keeps 0 %gs:0xd8 raw-mv" "found %gs:0xd8 or missing _rmv worker"))))
          (f4 (if (null qemu)
                (progn (print "[SKIP] bug1 AArch64 -O2: qemu-aarch64 not found") 0)
                (run-parity "bug1 AArch64 -O2 --verify-ir"
@@ -250,11 +235,11 @@
          (dm (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-mir-to" "--aln-file-arg" src "--arg" mir) ""))
          (mtxt (if (fx= (at dm 0) 0) (read-file mir) ""))
          (no-push (and (fx= (at dm 0) 0) (not (s/contains mtxt "\n(18 12)\n")) (not (s/contains mtxt "\n(18 13)\n"))))
-         (f0 (ck no-push "bug2 MIR contains 0 unframed push r12/r13" (at dm 2)))
+         (f0 (report no-push "bug2 MIR contains 0 unframed push r12/r13" (at dm 2)))
          (v1 (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
-         (f1 (ck (fx= (at v1 0) 0) "bug2 standalone alien-ir-verify on minimal repro" (at v1 2)))
+         (f1 (report (fx= (at v1 0) 0) "bug2 standalone alien-ir-verify on minimal repro" (at v1 2)))
          (v2 (sh/exec-cmd (list "./build/alien-ir-verify" "--lib-dir" "lib" "--file" "lib/num/linalg_decomp.aln") ""))
-         (f2 (ck (fx= (at v2 0) 0) "bug2 standalone alien-ir-verify on lib/num/linalg_decomp.aln" (at v2 2))))
+         (f2 (report (fx= (at v2 0) 0) "bug2 standalone alien-ir-verify on lib/num/linalg_decomp.aln" (at v2 2))))
     (fx+ f0 (fx+ f1 f2))))
 
 ;; Check zero per-iteration heap allocation delta between 100,000 and 200,000 iterations of entry `fn` on `bin`.
@@ -264,7 +249,7 @@
          (a1 (gc-alloc-bytes (at r1 2)))
          (a2 (gc-alloc-bytes (at r2 2)))
          (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx> a1 0) (fx= a1 a2))))
-    (ck ok label (cat "a1=" (str a1) " a2=" (str a2)))))
+    (report ok label (cat "a1=" (str a1) " a2=" (str a2)))))
 
 ;; Verify `bin --call bt-entry` exits 1 with exact `at bt-leaf`, `at bt-mid`, `at bt-entry` backtrace order.
 (def- check-ge64-bt ((label str) (bin str)) -> i64 (!io !exec)
@@ -275,7 +260,7 @@
          (i2 (if (fx>= i1 0) (string-find e "  at bt-mid\n" i1) -1))
          (i3 (if (fx>= i2 0) (string-find e "  at bt-entry\n" i2) -1))
          (ok (and (fx= (at r 0) 1) (fx>= i3 0))))
-    (ck ok label e)))
+    (report ok label e)))
 
 ;; Check sections 3 & 4: `-O1` parallel fused + `--verify-ir` `_rmv`, tiny leaf inlining, `eq`, backtraces, and parity.
 (def- test-o1-mv-and-leaf ((tmp str) (js str) (qemu (? str)) (node (? str))) -> i64 (!io !fs !exec)
@@ -290,11 +275,11 @@
          (c1v (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1v) ""))
          (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
          (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" (at c1 2))))
-         (want (line0 (at r1 1)))
-         (f0 (ck (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
+         (want (line1 (at r1 1)))
+         (f0 (report (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
                       (s/contains want "9218868437227405313 9223372036854775808 (1.5 2.5) (2.5) nil nil t t t (1975308637 2149)"))
                "o1-mv-leaf x86-64 -O1 parallel fused preserves sNaN, -0.0, g4, eq identity, and cross-chunk v2 ABI" want))
-         (f0v (ck (fx= (at c1v 0) 0) "o1-mv-leaf x86-64 -O1 --verify-ir compile" (at c1v 2)))
+         (f0v (report (fx= (at c1v 0) 0) "o1-mv-leaf x86-64 -O1 --verify-ir compile" (at c1v 2)))
          (f0p (run-parity "o1-mv-leaf x86-64 -O1 --verify-ir parity" (list "true") (list b1v) want))
          (f1 (run-parity "o1-mv-leaf x86-64 -O2 --verify-ir parity" (list "true") (list b2) want))
          (f2 (run-parity "o1-mv-leaf x86-64 -O1 GC64K parity" (list "true") (list b1 "--gc-size" "65536") want))
@@ -310,7 +295,7 @@
                (let* ((d (sh/exec-cmd (list od "-d" b1) ""))
                       (body (objdump-fn (at d 1) "<leaf-loop>:"))
                       (ok (and (fx> (len body) 0) (not (s/contains body "lerp-in")) (not (s/contains body "rt_f64_box")))))
-                 (ck ok "o1-leaf -O1 parallel fused inlined lerp-in into leaf-loop with 0 rt_f64_box" body))))
+                 (report ok "o1-leaf -O1 parallel fused inlined lerp-in into leaf-loop with 0 rt_f64_box" body))))
          (f8 (if (null qemu)
                (progn (print "[SKIP] o1-mv-leaf AArch64 -O1: qemu-aarch64 not found") 0)
                (run-parity "o1-mv-leaf AArch64 -O1 parity"
@@ -465,7 +450,7 @@
          (mv-st (if (fx= (at c11g 0) 0) (elf-ch-gs224-stats b11g) (vec -1 1 0 0)))
          (sv-st (if (fx= (at c11vg 0) 0) (elf-ch-gs224-stats b11vg) (vec -1 1 0 0)))
          (w1 "(2416 6 (5 105) (6 nil))")
-         (f1a (ck (and (fx= (at c10 0) 0) (fx= (at c11 0) 0) (fx= (at c11g 0) 0)
+         (f1a (report (and (fx= (at c10 0) 0) (fx= (at c11 0) 0) (fx= (at c11g 0) 0)
                        (fx= (at c11vg 0) 0) (fx= (at c12 0) 0)
                        (fx> n10 0) (fx>= n11 n10)
                        (fx= (at mv-st 0) 65) (fx= (at mv-st 1) 0) (fx= (at mv-st 2) 65) (fx= (at mv-st 3) 65)
@@ -499,7 +484,7 @@
          (n20 (if (fx= (at c20 0) 0) (elf-gs224-clr-count b20) -1))
          (n21 (if (fx= (at c21 0) 0) (elf-gs224-clr-count b21) -2))
          (w2 "(130 7 (7 17) (8 nil) (106 nil))")
-         (f2a (ck (and (fx= (at c20 0) 0) (fx= (at c21 0) 0) (fx= (at c22 0) 0)
+         (f2a (report (and (fx= (at c20 0) 0) (fx= (at c21 0) 0) (fx= (at c22 0) 0)
                        (fx= (at p-sv 0) 0) (s/contains (at p-sv 1) "(\"sv-clean-x64\")")
                        (fx= (at p-mv 0) 0) (not (s/contains (at p-mv 1) "sv-clean-x64"))
                        (fx> n20 0) (fx>= n21 n20))

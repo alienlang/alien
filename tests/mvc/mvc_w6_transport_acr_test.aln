@@ -21,6 +21,7 @@
 (import web.tls_split :as tsplit)
 (import web.types :as wt)
 (import web.unified :as unified)
+(import mvc_test_kit :only (sock-count has-p))
 
 ;; Abort immediately with a diagnostic message when an invariant fails.
 (def- chk ((label str) (ok bool)) -> bool
@@ -29,10 +30,6 @@
 ;; Unwrap a nullable resource or abort with label.
 (def- (need v) ((label str) (val (? v))) -> v
   (if (null val) (error (cat "mvc_w6_transport_acr_test FAIL: " label)) val))
-
-;; True iff haystack contains needle.
-(def- contains ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Routes & Controller Actions
@@ -92,20 +89,20 @@
     "0123456789abcdef0123456789abcdef" nil "w6-test" nil 1 1
     nil nil nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
 
+;; Transport cfg over ucfg with the suite's unified MVC opts, drain grace and shutdown trigger.
+(def- w6-tcfg ((ucfg unified/UnifiedServerCfg) (grace i64) (trig trc/MvcShutdownTrigger)) -> appu/MvcTransportCfg
+  (appu/mvc-transport-unified ucfg (unified/make-unifiedmvcopts nil t nil t) grace trig))
+
+;; Boot mvc-serve-unified on the W6 routes over tcfg, aborting with what and the error text on failure.
+(def- serve-w6 ((tcfg appu/MvcTransportCfg) (rts routes/MvcRoutes) (what str)) -> appu/MvcUnifiedHandle
+  (!io !actors !try !fs-ro !fs)
+  (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
+    ((res/Ok h) h)
+    ((res/Err e) (error (cat what e)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. Socket Leak & TLS H1 Client Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Count open socket descriptors in /proc/self/fd for FD-leak verification.
-(def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
-  (if (null names)
-    acc
-    (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
-      (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
-
-;; Current open socket descriptor count in this process.
-(def- sock-count () -> i64 !fs-ro
-  (count-sockets (sys-readdir "/proc/self/fd") 0))
 
 ;; Poll up to tries x 100 ms until open socket count drops to <= want.
 (def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
@@ -204,11 +201,7 @@
   (let* ((socks0 (sock-count))
          (rts (must-routes))
          (ucfg (unified/make-unifiedservercfg "127.0.0.1" 0 1 t nil nil cert key "" -1 128 16 16 5000 nil))
-         (mopts (unified/make-unifiedmvcopts nil t nil t))
-         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))
-         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
-               ((res/Ok h) h)
-               ((res/Err e) (error (cat "mvc-serve-unified TLS failed: " e)))))
+         (uh (serve-w6 (w6-tcfg ucfg 3000 (trc/ShutdownNone)) rts "mvc-serve-unified TLS failed: "))
          (port (appu/mvc-unified-port uh))
          (origin (appu/mvc-unified-origin uh))
          (want-origin (cat "https://127.0.0.1:" (str port)))
@@ -245,11 +238,11 @@
     (chk "tls-post-bind-origin" (equal origin want-origin))
     (chk "tls-h3-pub-empty" (equal (appu/mvc-unified-h3-pub uh) ""))
     (chk "rtcell-second-install-rejected" (res/err-p dup-install))
-    (chk "tls-h1-200-json" (and (contains h1-resp "200 OK") (contains h1-resp "{\"ok\":true,\"proto\":\"h1\"}")))
-    (chk "tls-h1-secure-cookie" (and (contains h1-resp "__Host-sid=") (contains h1-resp "Secure")))
-    (chk "tls-h1-no-public-alt-svc" (not (contains h1-resp "alt-svc:")))
-    (chk "tls-h1-prebody-413" (contains h1-413 "413"))
-    (chk "tls-unified-sse-400" (contains h1-sse "400"))
+    (chk "tls-h1-200-json" (and (has-p h1-resp "200 OK") (has-p h1-resp "{\"ok\":true,\"proto\":\"h1\"}")))
+    (chk "tls-h1-secure-cookie" (and (has-p h1-resp "__Host-sid=") (has-p h1-resp "Secure")))
+    (chk "tls-h1-no-public-alt-svc" (not (has-p h1-resp "alt-svc:")))
+    (chk "tls-h1-prebody-413" (has-p h1-413 "413"))
+    (chk "tls-unified-sse-400" (has-p h1-sse "400"))
     (chk "tls-h2-200-json"
       (match h2-r1
         ((h2/H2Ok st hdrs body _ _)
@@ -277,11 +270,7 @@
   (let* ((socks0 (sock-count))
          (rts (must-routes))
          (ucfg (unified/unified-mvc-pinned-h3-cfg "127.0.0.1" 0 cert key key))
-         (mopts (unified/make-unifiedmvcopts nil t nil t))
-         (tcfg (appu/mvc-transport-unified ucfg mopts 3000 (trc/ShutdownNone)))
-         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
-               ((res/Ok h) h)
-               ((res/Err e) (error (cat "mvc-serve-unified pinned H3 failed: " e)))))
+         (uh (serve-w6 (w6-tcfg ucfg 3000 (trc/ShutdownNone)) rts "mvc-serve-unified pinned H3 failed: "))
          (port (appu/mvc-unified-port uh))
          (h3-pub (appu/mvc-unified-h3-pub uh))
          (cl0 (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" port h3-pub 5000)))
@@ -330,12 +319,8 @@
 ;; serialize cleanly, and Phase A timeout produces ShutdownDeadlineExpired.
 (def- test-midflight-drain-and-expiry ((cert str) (key str) (pub str)) -> i64 (!io !actors !try !fs-ro !fs)
   (let* ((rts (must-routes))
-         (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key))
-         (mopts (unified/make-unifiedmvcopts nil t nil t))
-         (tcfg (appu/mvc-transport-unified ucfg mopts 2500 (trc/ShutdownNone)))
-         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
-               ((res/Ok h) h)
-               ((res/Err e) (error (cat "midflight boot failed: " e)))))
+         (tcfg (w6-tcfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key) 2500 (trc/ShutdownNone)))
+         (uh (serve-w6 tcfg rts "midflight boot failed: "))
          (port (appu/mvc-unified-port uh))
          (dc (app/mvc-runtime-drain-coord (appu/mvc-unified-runtime uh)))
          ((me (pid HelperMsg)) (self)))
@@ -351,15 +336,13 @@
            (slow-r (recv-match ((SlowReply s) s) ((:after 5000) "")))
            (d1 (recv-match ((DrainReply _ o) o) ((:after 5000) (trc/ShutdownDeadlineExpired))))
            (d2 (recv-match ((DrainReply _ o) o) ((:after 5000) (trc/ShutdownDeadlineExpired)))))
-      (chk "midflight-new-req-503" (contains r503 "503"))
-      (chk "midflight-slow-completed-200" (and (contains slow-r "200 OK") (contains slow-r "slow-done")))
+      (chk "midflight-new-req-503" (has-p r503 "503"))
+      (chk "midflight-slow-completed-200" (and (has-p slow-r "200 OK") (has-p slow-r "slow-done")))
       (chk "midflight-drain-1-graceful" (graceful-p d1))
       (chk "midflight-drain-2-graceful" (graceful-p d2))
       (chk "midflight-stopped" (appu/mvc-unified-stopped-p uh)))
     ;; Now verify Phase A timeout -> ShutdownDeadlineExpired (grace 100 ms < 700 ms handler)
-    (let* ((uh2 (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
-                  ((res/Ok h) h)
-                  ((res/Err e) (error (cat "expiry boot failed: " e)))))
+    (let* ((uh2 (serve-w6 tcfg rts "expiry boot failed: "))
            (p2 (appu/mvc-unified-port uh2))
            (dc2 (app/mvc-runtime-drain-coord (appu/mvc-unified-runtime uh2))))
       (spawn (lambda () -> bool (tls-h1-get p2 pub "/very-slow") t) nil)
@@ -394,11 +377,7 @@
          (sfd (fd-open flag 77 384))
          (_sw (if (fx>= sfd 0) (progn (fd-pwrite sfd "stale" 0) (fd-close sfd)) 0))
          (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert key))
-         (mopts (unified/make-unifiedmvcopts nil t nil t))
-         (tcfg (appu/mvc-transport-unified ucfg mopts 2000 (trc/ShutdownFlagFile flag 25)))
-         (uh (match (appu/mvc-serve-unified (mk-app-cfg 0 "") tcfg rts w6-routes-dispatch app/mvc-no-jobs)
-               ((res/Ok h) h)
-               ((res/Err e) (error (cat "flag-file boot failed: " e)))))
+         (uh (serve-w6 (w6-tcfg ucfg 2000 (trc/ShutdownFlagFile flag 25)) rts "flag-file boot failed: "))
          (port (appu/mvc-unified-port uh)))
     ;; Wait 120 ms (> 4 poll ticks) -> stale pre-boot sentinel MUST NOT have triggered shutdown!
     (recv-match ((:after 120) nil))
@@ -411,7 +390,7 @@
              (out (appu/mvc-unified-drain-stop uh 2000)))
         (xa-try (lambda () (sys-unlink flag)))
         (chk "stale-flag-ignored-still-running" still-running)
-        (chk "stale-flag-ignored-serves-200" (contains alive-resp "200 OK"))
+        (chk "stale-flag-ignored-serves-200" (has-p alive-resp "200 OK"))
         (chk "post-boot-flag-triggered-stop" auto-stopped)
         (chk "post-boot-flag-outcome-graceful" (graceful-p out))
         4))))
@@ -501,7 +480,7 @@
          (l3-stop-ok (tsplit/tls-web-server-stop-deadline ts-l3 (fx+ (net/acr-monotonic-ns) 1500000000)))
          (_close-ka (tls/acr-tls-close (car ka-rd)))
          (socks1 (await-socks socks0 40)))
-    (chk "m4-fixed-port-200" (and (contains f-resp "200 OK") (contains f-resp "__Host-sid=")))
+    (chk "m4-fixed-port-200" (and (has-p f-resp "200 OK") (has-p f-resp "__Host-sid=")))
     (chk "m4-fixed-port-graceful" (and (graceful-p f-out) (appu/mvc-unified-stopped-p uh)))
     (chk "m1-default-h2-accepts-1200k"
       (match r-1200k ((h2/H2Ok st _ body _ _) (and (fx= st 200) (equal body "len=1200000"))) (_ nil)))

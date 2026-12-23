@@ -6,13 +6,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Count non-overlapping occurrences of `needle` in `hay`.
-(def- w9a-count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find hay needle pos)))
-    (if (< hit 0)
-      acc
-      (w9a-count-sub hay needle (+ hit (len needle)) (+ acc 1)))))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (ir-verify-or-skip))
 
 ;; Compile, run, and verify one target.
 (def- w9a-lane ((tmp str) (src str) (tgt str) (opt str) (extra (list str))
@@ -40,8 +35,8 @@
              (s0 (string-find txt "<xfn_1>:" 0))
              (e0 (if (< s0 0) -1 (string-find txt "\n\n" (+ s0 8))))
              (body (if (< s0 0) "" (sub txt s0 (- (if (< e0 0) (len txt) e0) s0))))
-             (sb-n (w9a-count-sub body "%gs:0x140" 0 0))
-             (t7-n (w9a-count-sub body "test   $0x7," 0 0))
+             (sb-n (count-substr-from body "%gs:0x140" 0 0))
+             (t7-n (count-substr-from body "test   $0x7," 0 0))
              (ok (and (= (at od 0) 0) (>= s0 0) (<= sb-n 1) (= t7-n 0))))
         (print (cat "[" (if ok "PASS" "FAIL") "] x86-64 objdump burst (sb=" (str sb-n) " tag7=" (str t7-n) ")"))
         ok))))
@@ -69,15 +64,6 @@
          "    (ffi-free-buf buf 64)))\n"
          "(main)\n")))
 
-;; Run alien-ir-verify.
-(def- w9a-ir-verify ((src str)) -> bool (!exec !io !fs-ro)
-  (if (sh/exec-p "./build/alien-ir-verify")
-    (let* ((vr (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
-           (ok (= (at vr 0) 0)))
-      (print (cat "[" (if ok "PASS" "FAIL") "] alien-ir-verify"))
-      ok)
-    (progn (print "[SKIP] alien-ir-verify: not found") t)))
-
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !exec !ffi !fs !fs-ro)
   (if (not (sh/exec-p "./build/alien"))
@@ -86,7 +72,7 @@
            (src (cat tmp "/w9a_burst_test.aln"))
            (qemu (sh/which "qemu-aarch64")))
       (w9a-write-test src)
-      (let* ((ok-iv (w9a-ir-verify src))
+      (let* ((ok-iv (ir-verify-or-skip src))
              (ok-od (w9a-check-disasm tmp src))
              (ok-o1 (w9a-lane tmp src "x86-64" "-O1" nil nil))
              (ok-o2 (w9a-lane tmp src "x86-64" "-O2" nil nil))

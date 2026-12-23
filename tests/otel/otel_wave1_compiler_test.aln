@@ -6,10 +6,7 @@
 
 (import str :as s)
 (import sh)
-
-;; Check whether substring `needle` occurs anywhere in `haystack`.
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import otel_test_kit :only (has-sub-p check))
 
 ;; Run a command via `timeout` and return `(list rc stdout stderr combined)` with explicit timeout tag on rc 124/137.
 (def- run-cmd-timeout ((secs i64) (cmd (list str))) -> (list any) (!exec)
@@ -34,11 +31,29 @@
          (cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra)))
     (run-cmd-timeout 60 cmd)))
 
-;; Record a pass/fail assertion, printing `[PASS]` or `[FAIL]` and returning updated failure count.
-(def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) fails)
-    (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
+;; Check that command result r exited 0, reporting its combined output on failure.
+(def- check-ok ((name str) (r (list any)) (fails i64)) -> i64 !io
+  (check name (fx= (nth 0 r) 0) (nth 3 r) fails))
+
+;; Check that command result r exited non-zero, reporting its combined output on failure.
+(def- check-fails ((name str) (r (list any)) (fails i64)) -> i64 !io
+  (check name (not (fx= (nth 0 r) 0)) (nth 3 r) fails))
+
+;; Check that r exited non-zero with msg in its combined output (a named rejection diagnostic).
+(def- check-fails-with ((name str) (r (list any)) (msg str) (fails i64)) -> i64 !io
+  (check name (and (not (fx= (nth 0 r) 0)) (has-sub-p (nth 3 r) msg)) (nth 3 r) fails))
+
+;; Check that r exited 0 with msg in its stdout.
+(def- check-ok-out ((name str) (r (list any)) (msg str) (fails i64)) -> i64 !io
+  (check name (and (fx= (nth 0 r) 0) (has-sub-p (nth 1 r) msg)) (nth 3 r) fails))
+
+;; Check that r exited 0 with stdout exactly want.
+(def- check-ok-eq ((name str) (r (list any)) (want str) (fails i64)) -> i64 !io
+  (check name (and (fx= (nth 0 r) 0) (equal (nth 1 r) want)) (nth 3 r) fails))
+
+;; Check a timed (ok . min-ms) result: the run met its expectation within budget-ms.
+(def- check-within ((name str) (res (pair bool i64)) (budget-ms i64) (fails i64)) -> i64 !io
+  (check name (and (car res) (fx< (cdr res) budget-ms)) (cat "ok=" (str (car res)) " min_ms=" (str (cdr res))) fails))
 
 ;; Run `build/alien-compiler --call <fn> --args <args-s>` under a 30s timeout and return `(list rc out err comb)`.
 (def- comp-call ((fn str) (args-s str) (dd (list str))) -> (list any) (!exec)
@@ -142,45 +157,19 @@
          (r-sb-c (compile-src dir "cap_sb" s-sb '()))
          (r-sb-r (if (fx= (nth 0 r-sb-c) 0) (run-cmd (list (cat dir "/cap_sb.bin") "--call" "main")) '(-1 "" "" ""))))
     (->> fails
-      (check "caps-none-rejects-trace-no-otel"
-        (not (fx= (nth 0 r-none) 0))
-        (nth 3 r-none))
-      (check "caps-none-rejects-trace-otel"
-        (not (fx= (nth 0 r-none-on) 0))
-        (nth 3 r-none-on))
-      (check "caps-trace-allows-with-span"
-        (fx= (nth 0 r-tr-ok) 0)
-        (nth 3 r-tr-ok))
-      (check "caps-prov-requires-io-decl"
-        (not (fx= (nth 0 r-prov-bad) 0))
-        (nth 3 r-prov-bad))
-      (check "caps-prov-requires-io-flag"
-        (not (fx= (nth 0 r-prov-noio) 0))
-        (nth 3 r-prov-noio))
-      (check "caps-trace-io-allows-prov"
-        (fx= (nth 0 r-prov-ok) 0)
-        (nth 3 r-prov-ok))
-      (check "caps-fork-requires-exec"
-        (not (fx= (nth 0 r-fork-noex) 0))
-        (nth 3 r-fork-noex))
-      (check "caps-trace-io-exec-allows-fork"
-        (fx= (nth 0 r-fork-ok) 0)
-        (nth 3 r-fork-ok))
-      (check "caps-dyn-escape-rejects-trace"
-        (not (fx= (nth 0 r-dyn-bad) 0))
-        (nth 3 r-dyn-bad))
-      (check "defmacro-rejects-otel-enabled-p"
-        (and (not (fx= (nth 0 r-mac-bad) 0)) (has-sub-p (nth 3 r-mac-bad) "otel-enabled-p is forbidden inside defmacro"))
-        (nth 3 r-mac-bad))
-      (check "wave2-otel-codegen-enabled"
-        (fx= (nth 0 r-otel-w1) 0)
-        (nth 3 r-otel-w1))
-      (check "freestanding-rejects-otel"
-        (and (not (fx= (nth 0 r-fs-bad) 0)) (has-sub-p (nth 3 r-fs-bad) "unsupported on freestanding or compact-tc"))
-        (nth 3 r-fs-bad))
-      (check "wasm-embedded-rejects-otel"
-        (and (not (fx= (nth 0 r-wemb-bad) 0)) (has-sub-p (nth 3 r-wemb-bad) "unsupported on freestanding or compact-tc"))
-        (nth 3 r-wemb-bad))
+      (check-fails "caps-none-rejects-trace-no-otel" r-none)
+      (check-fails "caps-none-rejects-trace-otel" r-none-on)
+      (check-ok "caps-trace-allows-with-span" r-tr-ok)
+      (check-fails "caps-prov-requires-io-decl" r-prov-bad)
+      (check-fails "caps-prov-requires-io-flag" r-prov-noio)
+      (check-ok "caps-trace-io-allows-prov" r-prov-ok)
+      (check-fails "caps-fork-requires-exec" r-fork-noex)
+      (check-ok "caps-trace-io-exec-allows-fork" r-fork-ok)
+      (check-fails "caps-dyn-escape-rejects-trace" r-dyn-bad)
+      (check-fails-with "defmacro-rejects-otel-enabled-p" r-mac-bad "otel-enabled-p is forbidden inside defmacro")
+      (check-ok "wave2-otel-codegen-enabled" r-otel-w1)
+      (check-fails-with "freestanding-rejects-otel" r-fs-bad "unsupported on freestanding or compact-tc")
+      (check-fails-with "wasm-embedded-rejects-otel" r-wemb-bad "unsupported on freestanding or compact-tc")
       (check "sandbox-denies-trace-and-after-fork"
         (and (fx= (nth 0 r-sb-c) 0) (fx= (nth 0 r-sb-r) 0) (has-sub-p (nth 1 r-sb-r) "(err err)"))
         (cat "c=" (nth 3 r-sb-c) " r=" (nth 3 r-sb-r))))))
@@ -211,21 +200,11 @@
          (r-tbad (compile-src dir "meta_tbad" s-tbad '()))
          (r-setq (comp-call "xa-otel-mutating-op-p" "(\"__xa_setq\")" nil)))
     (->> fails
-      (check "meta-pure-rejects-transitive-io"
-        (and (not (fx= (nth 0 r-io) 0)) (has-sub-p (nth 3 r-io) "OTel metadata purity error"))
-        (nth 3 r-io))
-      (check "meta-pure-rejects-transitive-strbuf-mut"
-        (and (not (fx= (nth 0 r-mut) 0)) (has-sub-p (nth 3 r-mut) "OTel metadata purity error"))
-        (nth 3 r-mut))
-      (check "meta-pure-rejects-direct-callee-return-val"
-        (and (not (fx= (nth 0 r-ret) 0)) (has-sub-p (nth 3 r-ret) "OTel metadata purity error"))
-        (nth 3 r-ret))
-      (check "meta-pure-recognizes-xa-setq"
-        (and (fx= (nth 0 r-setq) 0) (has-sub-p (nth 1 r-setq) "t"))
-        (nth 3 r-setq))
-      (check "pre-erasure-typecheck-catches-bad-meta-type"
-        (and (not (fx= (nth 0 r-tbad) 0)) (has-sub-p (nth 3 r-tbad) "Type error"))
-        (nth 3 r-tbad)))))
+      (check-fails-with "meta-pure-rejects-transitive-io" r-io "OTel metadata purity error")
+      (check-fails-with "meta-pure-rejects-transitive-strbuf-mut" r-mut "OTel metadata purity error")
+      (check-fails-with "meta-pure-rejects-direct-callee-return-val" r-ret "OTel metadata purity error")
+      (check-ok-out "meta-pure-recognizes-xa-setq" r-setq "t")
+      (check-fails-with "pre-erasure-typecheck-catches-bad-meta-type" r-tbad "Type error"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. OtelSyncOpTok Forgery & Escape Under --no-typecheck --no-otel AND --otel
@@ -261,31 +240,17 @@
          (r-ok (compile-src dir "tok_ok" s-ok '("--no-otel")))
          (r-ok-r (if (fx= (nth 0 r-ok) 0) (run-cmd (list (cat dir "/tok_ok.bin") "--call" "main")) '(-1 "" "" ""))))
     (->> fails
-      (check "tok-forged-int-no-otel"
-        (and (not (fx= (nth 0 r-f-off) 0)) (has-sub-p (nth 3 r-f-off) "OtelSyncOpTok error"))
-        (nth 3 r-f-off))
+      (check-fails-with "tok-forged-int-no-otel" r-f-off "OtelSyncOpTok error")
       (check "tok-forged-int-otel-exact-diag"
         (and (not (fx= (nth 0 r-f-on) 0)) (has-sub-p (nth 3 r-f-on) "OtelSyncOpTok error")
              (not (has-sub-p (nth 3 r-f-on) "Wave 2")))
         (nth 3 r-f-on))
-      (check "tok-forged-let-no-otel"
-        (and (not (fx= (nth 0 r-l-off) 0)) (has-sub-p (nth 3 r-l-off) "OtelSyncOpTok error"))
-        (nth 3 r-l-off))
-      (check "tok-forged-let-otel-exact-diag"
-        (and (not (fx= (nth 0 r-l-on) 0)) (has-sub-p (nth 3 r-l-on) "OtelSyncOpTok error"))
-        (nth 3 r-l-on))
-      (check "tok-escape-return-no-otel"
-        (and (not (fx= (nth 0 r-r-off) 0)) (has-sub-p (nth 3 r-r-off) "OtelSyncOpTok error"))
-        (nth 3 r-r-off))
-      (check "tok-escape-return-otel-exact-diag"
-        (and (not (fx= (nth 0 r-r-on) 0)) (has-sub-p (nth 3 r-r-on) "OtelSyncOpTok error"))
-        (nth 3 r-r-on))
-      (check "tok-closure-capture-no-otel"
-        (and (not (fx= (nth 0 r-c-off) 0)) (has-sub-p (nth 3 r-c-off) "OtelSyncOpTok error"))
-        (nth 3 r-c-off))
-      (check "tok-closure-capture-otel-exact-diag"
-        (and (not (fx= (nth 0 r-c-on) 0)) (has-sub-p (nth 3 r-c-on) "OtelSyncOpTok error"))
-        (nth 3 r-c-on))
+      (check-fails-with "tok-forged-let-no-otel" r-l-off "OtelSyncOpTok error")
+      (check-fails-with "tok-forged-let-otel-exact-diag" r-l-on "OtelSyncOpTok error")
+      (check-fails-with "tok-escape-return-no-otel" r-r-off "OtelSyncOpTok error")
+      (check-fails-with "tok-escape-return-otel-exact-diag" r-r-on "OtelSyncOpTok error")
+      (check-fails-with "tok-closure-capture-no-otel" r-c-off "OtelSyncOpTok error")
+      (check-fails-with "tok-closure-capture-otel-exact-diag" r-c-on "OtelSyncOpTok error")
       (check "tok-valid-scoped-usage-no-otel"
         (and (fx= (nth 0 r-ok) 0) (fx= (nth 0 r-ok-r) 0) (has-sub-p (nth 1 r-ok-r) "42"))
         (cat "c=" (nth 3 r-ok) " r=" (nth 3 r-ok-r))))))
@@ -409,45 +374,19 @@
              (has-sub-p (nth 1 rr) "(otel-kv-str \"f\" \"ok\")")
              (has-sub-p (nth 1 rr) "(otel-kv-i64-hl \"c\" 1 2)"))
         (cat "c=" (nth 3 rc) " r=" (nth 3 rr)))
-      (check "cflags-put11-preserves-slot12-otel"
-        (and (fx= (nth 0 cf-p11) 0) (has-sub-p (nth 1 cf-p11) "\"fp-contract=fast\" t)"))
-        (nth 3 cf-p11))
-      (check "cflags-keep11-preserves-slot10-11-12"
-        (and (fx= (nth 0 cf-k11) 0) (has-sub-p (nth 1 cf-k11) "t \"fp-contract=fast\" t)"))
-        (nth 3 cf-k11))
-      (check "cflags-keep11-preserves-slot14-compiler-host"
-        (and (fx= (nth 0 cf-k14) 0) (has-sub-p (nth 1 cf-k14) "t \"fp-contract=fast\" t nil t)"))
-        (nth 3 cf-k14))
-      (check "m4b-worker-cmod-preserves-compiler-host"
-        (and (fx= (nth 0 w-chost) 0) (equal (nth 1 w-chost) "t\n"))
-        (nth 3 w-chost))
-      (check "a64-post-diet-p-o2-lifted-lambda"
-        (and (fx= (nth 0 a64-o2-lam) 0) (equal (nth 1 a64-o2-lam) "t\n"))
-        (nth 3 a64-o2-lam))
-      (check "a64-post-diet-p-os-lifted-lambda"
-        (and (fx= (nth 0 a64-os-lam) 0) (equal (nth 1 a64-os-lam) "size\n"))
-        (nth 3 a64-os-lam))
-      (check "a64-post-diet-p-o1-false"
-        (and (fx= (nth 0 a64-o1-lam) 0) (equal (nth 1 a64-o1-lam) "nil\n"))
-        (nth 3 a64-o1-lam))
-      (check "x64-pack-nil-mode-o1-user"
-        (and (fx= (nth 0 x64-o1-m) 0) (equal (nth 1 x64-o1-m) "o1\n"))
-        (nth 3 x64-o1-m))
-      (check "x64-pack-nil-mode-o1-rt-deep"
-        (and (fx= (nth 0 x64-rto1-m) 0) (equal (nth 1 x64-rto1-m) "(t)\n"))
-        (nth 3 x64-rto1-m))
-      (check "x64-pack-nil-mode-o2-user"
-        (and (fx= (nth 0 x64-o2-usr) 0) (equal (nth 1 x64-o2-usr) "(nil)\n"))
-        (nth 3 x64-o2-usr))
-      (check "x64-pack-nil-mode-o2-hot-rt"
-        (and (fx= (nth 0 x64-rto2-hot) 0) (equal (nth 1 x64-rto2-hot) "rt-o2\n"))
-        (nth 3 x64-rto2-hot))
-      (check "x64-pack-nil-mode-o2-cold-rt-deep"
-        (and (fx= (nth 0 x64-rto2-cold) 0) (equal (nth 1 x64-rto2-cold) "(t)\n"))
-        (nth 3 x64-rto2-cold))
-      (check "x64-pack-nil-mode-os-hot-rt-deep"
-        (and (fx= (nth 0 x64-os-hot) 0) (equal (nth 1 x64-os-hot) "(t)\n"))
-        (nth 3 x64-os-hot))
+      (check-ok-out "cflags-put11-preserves-slot12-otel" cf-p11 "\"fp-contract=fast\" t)")
+      (check-ok-out "cflags-keep11-preserves-slot10-11-12" cf-k11 "t \"fp-contract=fast\" t)")
+      (check-ok-out "cflags-keep11-preserves-slot14-compiler-host" cf-k14 "t \"fp-contract=fast\" t nil t)")
+      (check-ok-eq "m4b-worker-cmod-preserves-compiler-host" w-chost "t\n")
+      (check-ok-eq "a64-post-diet-p-o2-lifted-lambda" a64-o2-lam "t\n")
+      (check-ok-eq "a64-post-diet-p-os-lifted-lambda" a64-os-lam "size\n")
+      (check-ok-eq "a64-post-diet-p-o1-false" a64-o1-lam "nil\n")
+      (check-ok-eq "x64-pack-nil-mode-o1-user" x64-o1-m "o1\n")
+      (check-ok-eq "x64-pack-nil-mode-o1-rt-deep" x64-rto1-m "(t)\n")
+      (check-ok-eq "x64-pack-nil-mode-o2-user" x64-o2-usr "(nil)\n")
+      (check-ok-eq "x64-pack-nil-mode-o2-hot-rt" x64-rto2-hot "rt-o2\n")
+      (check-ok-eq "x64-pack-nil-mode-o2-cold-rt-deep" x64-rto2-cold "(t)\n")
+      (check-ok-eq "x64-pack-nil-mode-os-hot-rt-deep" x64-os-hot "(t)\n")
       (check "tmpl-pick-os-hot-rt-selects-o1-and-cold-selects-o2"
         (and (fx= (nth 0 tp-hot-o1) 0) (fx= (nth 0 tp-hot-o2) 0) (fx= (nth 0 tp-hot-os) 0)
              (fx= (nth 0 tp-cold-o1) 0) (fx= (nth 0 tp-cold-o2) 0) (fx= (nth 0 tp-cold-os) 0)
@@ -931,32 +870,19 @@
          (r-khl-ok (compile-and-run dir "kv_hl_ok" kv-hl-ok-src '("--caps" "none")))
          (r-khl-bad (compile-src dir "kv_hl_bad" kv-hl-bad-src '("--caps" "none"))))
     (->> fails
-      (check "audit-hof-map-fold-metadata-bypass-rejected"
-        (and (not (fx= (nth 0 r-hmf) 0)) (has-sub-p (nth 3 r-hmf) "metadata purity")) (nth 3 r-hmf))
-      (check "audit-hof-pmap-vec-metadata-bypass-rejected"
-        (and (not (fx= (nth 0 r-hpm) 0)) (has-sub-p (nth 3 r-hpm) "metadata purity")) (nth 3 r-hpm))
-      (check "audit-module-level-shadowing-preserved"
-        (and (fx= (nth 0 r-sh) 0) (has-sub-p (nth 1 r-sh) "72")) (nth 3 r-sh))
-      (check "audit-undef-meta-sym-rejected-no-otel"
-        (and (not (fx= (nth 0 r-u0) 0)) (has-sub-p (nth 3 r-u0) "undefined symbol")) (nth 3 r-u0))
-      (check "audit-undef-meta-sym-rejected-otel-before-w1gate"
-        (and (not (fx= (nth 0 r-u1) 0)) (has-sub-p (nth 3 r-u1) "undefined symbol")) (nth 3 r-u1))
-      (check "audit-int-attrs-rejected-pre-erasure-typecheck"
-        (not (fx= (nth 0 r-ba) 0)) (nth 3 r-ba))
-      (check "audit-tok-call-head-rejected-no-otel"
-        (and (not (fx= (nth 0 r-tc0) 0)) (has-sub-p (nth 3 r-tc0) "OtelSyncOpTok")) (nth 3 r-tc0))
-      (check "audit-tok-call-head-rejected-otel"
-        (and (not (fx= (nth 0 r-tc1) 0)) (has-sub-p (nth 3 r-tc1) "OtelSyncOpTok")) (nth 3 r-tc1))
-      (check "audit-empty-let-and-letstar-erased-ok"
-        (and (fx= (nth 0 r-el) 0) (has-sub-p (nth 1 r-el) "42")) (nth 3 r-el))
-      (check "audit-dead-def-with-span-and-kv-passes-shake"
-        (and (fx= (nth 0 r-dd) 0) (has-sub-p (nth 1 r-dd) "42")) (nth 3 r-dd))
-      (check "audit-pure-syntax-rejects-setq-in-sync-op"
-        (and (not (fx= (nth 0 r-ps) 0)) (has-sub-p (nth 3 r-ps) "Pure error")) (nth 3 r-ps))
-      (check "audit-otel-kv-i64-hl-only-triggers-bit32-and-erases-ok"
-        (and (fx= (nth 0 r-khl-ok) 0) (has-sub-p (nth 1 r-khl-ok) "(otel-kv-i64-hl \"k\" 1 2)")) (nth 3 r-khl-ok))
-      (check "audit-otel-kv-i64-hl-only-triggers-bit32-stepA-typecheck"
-        (not (fx= (nth 0 r-khl-bad) 0)) (nth 3 r-khl-bad)))))
+      (check-fails-with "audit-hof-map-fold-metadata-bypass-rejected" r-hmf "metadata purity")
+      (check-fails-with "audit-hof-pmap-vec-metadata-bypass-rejected" r-hpm "metadata purity")
+      (check-ok-out "audit-module-level-shadowing-preserved" r-sh "72")
+      (check-fails-with "audit-undef-meta-sym-rejected-no-otel" r-u0 "undefined symbol")
+      (check-fails-with "audit-undef-meta-sym-rejected-otel-before-w1gate" r-u1 "undefined symbol")
+      (check-fails "audit-int-attrs-rejected-pre-erasure-typecheck" r-ba)
+      (check-fails-with "audit-tok-call-head-rejected-no-otel" r-tc0 "OtelSyncOpTok")
+      (check-fails-with "audit-tok-call-head-rejected-otel" r-tc1 "OtelSyncOpTok")
+      (check-ok-out "audit-empty-let-and-letstar-erased-ok" r-el "42")
+      (check-ok-out "audit-dead-def-with-span-and-kv-passes-shake" r-dd "42")
+      (check-fails-with "audit-pure-syntax-rejects-setq-in-sync-op" r-ps "Pure error")
+      (check-ok-out "audit-otel-kv-i64-hl-only-triggers-bit32-and-erases-ok" r-khl-ok "(otel-kv-i64-hl \"k\" 1 2)")
+      (check-fails "audit-otel-kv-i64-hl-only-triggers-bit32-stepA-typecheck" r-khl-bad))))
 
 ;; ---------------------------------------------------------------------------
 ;; 12. Audit Regressions: XAO Struct/Map Metadata, XIF, COMDAT Two-Pass, XAO1 Round-Trip, Eval & Verify
@@ -1029,21 +955,13 @@
       (check "audit-xao-struct-and-map-metadata-ok"
         (and (fx= (nth 0 r-xmeta) 0) (fx= (nth 0 r-xrun) 0) (has-sub-p (nth 1 r-xrun) "42"))
         (cat "lnk=" (nth 3 r-xmeta) " run=" (nth 3 r-xrun)))
-      (check "audit-xif-rejects-io-helper-in-metadata"
-        (and (not (fx= (nth 0 r-xif-bad) 0)) (has-sub-p (nth 3 r-xif-bad) "metadata purity"))
-        (nth 3 r-xif-bad))
-      (check "audit-xif-with-roundtrips-otel-feat-marker"
-        (and (fx= (nth 0 r-xif-rt) 0) (has-sub-p (nth 1 r-xif-rt) "XIF1"))
-        (nth 3 r-xif-rt))
+      (check-fails-with "audit-xif-rejects-io-helper-in-metadata" r-xif-bad "metadata purity")
+      (check-ok-out "audit-xif-with-roundtrips-otel-feat-marker" r-xif-rt "XIF1")
       (check "audit-comdat-two-pass-rejects-non-owner-spoof-and-xao1-roundtrip"
         (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0) (has-sub-p (nth 1 r-ur) "(t t)"))
         (cat "c=" (nth 3 r-uc) " r=" (nth 3 r-ur)))
-      (check "audit-alien-eval-otel-enabled-p-returns-nil"
-        (and (fx= (nth 0 r-ev) 0) (has-sub-p (nth 1 r-ev) "nil"))
-        (nth 3 r-ev))
-      (check "audit-alien-verify-otel-enabled-p-proves-nil"
-        (fx= (nth 0 r-vf) 0)
-        (nth 3 r-vf)))))
+      (check-ok-out "audit-alien-eval-otel-enabled-p-returns-nil" r-ev "nil")
+      (check-ok "audit-alien-verify-otel-enabled-p-proves-nil" r-vf))))
 
 ;; ---------------------------------------------------------------------------
 ;; 13a. Frontend Regressions: HOF Purity, otel-enabled-p, Uniqueness & extern-c Shadowing
@@ -1141,48 +1059,27 @@
          (r-ecap (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" ext-cap-p "--out-obj" (cat dir "/rt_ext_cap.o"))))
          (r-euq (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" ext-uq-p "--out-obj" (cat dir "/rt_ext_uq.o")))))
     (->> fails
-      (check "rt-standalone-otel-kv-i64-hl-arity-rejected"
-        (and (not (fx= (nth 0 r-hl-bad) 0)) (has-sub-p (nth 3 r-hl-bad) "wrong arity")) (nth 3 r-hl-bad))
-      (check "rt-hof-map-fold-funcall-rejected"
-        (and (not (fx= (nth 0 r-hof-fc) 0)) (has-sub-p (nth 3 r-hof-fc) "metadata purity")) (nth 3 r-hof-fc))
-      (check "rt-hof-map-fold-apply-rejected"
-        (and (not (fx= (nth 0 r-hof-ap) 0)) (has-sub-p (nth 3 r-hof-ap) "metadata purity")) (nth 3 r-hof-ap))
-      (check "rt-hof-pmap-vec-funcall-rejected"
-        (and (not (fx= (nth 0 r-hof-pm) 0)) (has-sub-p (nth 3 r-hof-pm) "metadata purity")) (nth 3 r-hof-pm))
-      (check "rt-hof-lexical-cb-var-rejected"
-        (and (not (fx= (nth 0 r-hof-bd) 0)) (has-sub-p (nth 3 r-hof-bd) "metadata purity")) (nth 3 r-hof-bd))
-      (check "rt-hof-lexical-shadow-cat-cb-rejected"
-        (and (not (fx= (nth 0 r-hof-lc) 0)) (has-sub-p (nth 3 r-hof-lc) "metadata purity")) (nth 3 r-hof-lc))
-      (check "rt-hof-pfold-second-cb-rejected"
-        (and (not (fx= (nth 0 r-hof-p2) 0)) (has-sub-p (nth 3 r-hof-p2) "metadata purity")) (nth 3 r-hof-p2))
-      (check "rt-hof-non-fn-sym-cb-rejected"
-        (and (not (fx= (nth 0 r-hof-kw) 0)) (has-sub-p (nth 3 r-hof-kw) "metadata purity")) (nth 3 r-hof-kw))
-      (check "rt-hof-nested-hof-symbol-rejected"
-        (and (not (fx= (nth 0 r-hof-ns) 0)) (has-sub-p (nth 3 r-hof-ns) "metadata purity")) (nth 3 r-hof-ns))
-      (check "rt-non-call-funcall-symbol-in-meta-rejected"
-        (and (not (fx= (nth 0 r-sym-fc) 0)) (has-sub-p (nth 3 r-sym-fc) "metadata purity")) (nth 3 r-sym-fc))
-      (check "rt-non-call-apply-symbol-in-meta-rejected"
-        (and (not (fx= (nth 0 r-sym-ap) 0)) (has-sub-p (nth 3 r-sym-ap) "metadata purity")) (nth 3 r-sym-ap))
-      (check "rt-hof-pure-fn-and-pure-builtin-ok"
-        (and (fx= (nth 0 r-hof-ok) 0) (has-sub-p (nth 1 r-hof-ok) "42")) (nth 3 r-hof-ok))
-      (check "rt-pure-otel-enabled-p-in-metadata-ok"
-        (and (fx= (nth 0 r-enm) 0) (has-sub-p (nth 1 r-enm) "42")) (nth 3 r-enm))
-      (check "rt-bare-otel-enabled-p-first-class-rejected"
-        (not (fx= (nth 0 r-env) 0)) (nth 3 r-env))
-      (check "rt-erased-with-span-skips-attrs-at-runtime"
-        (and (fx= (nth 0 r-esk) 0) (has-sub-p (nth 1 r-esk) "42")) (nth 3 r-esk))
-      (check "rt-def-shadowed-otel-with-sync-op-caps-none"
-        (and (fx= (nth 0 r-dsync) 0) (has-sub-p (nth 1 r-dsync) "42")) (nth 3 r-dsync))
-      (check "rt-let-shadowed-sync-op-borrow-preserved"
-        (and (fx= (nth 0 r-uqlet) 0) (has-sub-p (nth 1 r-uqlet) "9")) (nth 3 r-uqlet))
-      (check "rt-def-shadowed-sync-op-borrow-preserved"
-        (and (fx= (nth 0 r-uqdef) 0) (has-sub-p (nth 1 r-uqdef) "9")) (nth 3 r-uqdef))
-      (check "rt-let-shadowed-sync-op-uniqueness-enforced"
-        (and (not (fx= (nth 0 r-uqbad) 0)) (has-sub-p (nth 3 r-uqbad) "Uniqueness error")) (nth 3 r-uqbad))
-      (check "rt-extern-c-sync-op-requires-ffi-not-trace-io"
-        (and (not (fx= (nth 0 r-ecap) 0)) (has-sub-p (nth 3 r-ecap) "Capability error")) (nth 3 r-ecap))
-      (check "rt-extern-c-sync-op-borrow-preserved"
-        (fx= (nth 0 r-euq) 0) (nth 3 r-euq)))))
+      (check-fails-with "rt-standalone-otel-kv-i64-hl-arity-rejected" r-hl-bad "wrong arity")
+      (check-fails-with "rt-hof-map-fold-funcall-rejected" r-hof-fc "metadata purity")
+      (check-fails-with "rt-hof-map-fold-apply-rejected" r-hof-ap "metadata purity")
+      (check-fails-with "rt-hof-pmap-vec-funcall-rejected" r-hof-pm "metadata purity")
+      (check-fails-with "rt-hof-lexical-cb-var-rejected" r-hof-bd "metadata purity")
+      (check-fails-with "rt-hof-lexical-shadow-cat-cb-rejected" r-hof-lc "metadata purity")
+      (check-fails-with "rt-hof-pfold-second-cb-rejected" r-hof-p2 "metadata purity")
+      (check-fails-with "rt-hof-non-fn-sym-cb-rejected" r-hof-kw "metadata purity")
+      (check-fails-with "rt-hof-nested-hof-symbol-rejected" r-hof-ns "metadata purity")
+      (check-fails-with "rt-non-call-funcall-symbol-in-meta-rejected" r-sym-fc "metadata purity")
+      (check-fails-with "rt-non-call-apply-symbol-in-meta-rejected" r-sym-ap "metadata purity")
+      (check-ok-out "rt-hof-pure-fn-and-pure-builtin-ok" r-hof-ok "42")
+      (check-ok-out "rt-pure-otel-enabled-p-in-metadata-ok" r-enm "42")
+      (check-fails "rt-bare-otel-enabled-p-first-class-rejected" r-env)
+      (check-ok-out "rt-erased-with-span-skips-attrs-at-runtime" r-esk "42")
+      (check-ok-out "rt-def-shadowed-otel-with-sync-op-caps-none" r-dsync "42")
+      (check-ok-out "rt-let-shadowed-sync-op-borrow-preserved" r-uqlet "9")
+      (check-ok-out "rt-def-shadowed-sync-op-borrow-preserved" r-uqdef "9")
+      (check-fails-with "rt-let-shadowed-sync-op-uniqueness-enforced" r-uqbad "Uniqueness error")
+      (check-fails-with "rt-extern-c-sync-op-requires-ffi-not-trace-io" r-ecap "Capability error")
+      (check-ok "rt-extern-c-sync-op-borrow-preserved" r-euq))))
 
 ;; ---------------------------------------------------------------------------
 ;; 13b. Frontend Regressions: Top-Level Capability Charging & Lexical/Module Shadowing
@@ -1244,42 +1141,24 @@
          (r-tsini (compile-src dir "rt_tsini" top-sini '("--caps" "trace,io")))
          (r-tspch (compile-src dir "rt_tspch" top-spch '("--shake" "--caps" "actors"))))
     (->> fails
-      (check "rt-top-level-let-shadowed-with-span-caps-none"
-        (and (fx= (nth 0 r-tlet) 0) (has-sub-p (nth 1 r-tlet) "42")) (nth 3 r-tlet))
-      (check "rt-top-level-let-rhs-unshadowed-rejected"
-        (and (not (fx= (nth 0 r-lrhs) 0)) (has-sub-p (nth 3 r-lrhs) "Capability error")) (nth 3 r-lrhs))
-      (check "rt-top-level-letstar-shadowed-with-span-caps-none"
-        (and (fx= (nth 0 r-tls) 0) (has-sub-p (nth 1 r-tls) "42")) (nth 3 r-tls))
-      (check "rt-top-level-bind-body-shadowed-caps-none"
-        (and (fx= (nth 0 r-tbind) 0) (has-sub-p (nth 1 r-tbind) "42")) (nth 3 r-tbind))
-      (check "rt-top-level-bind-rhs-unshadowed-rejected"
-        (and (not (fx= (nth 0 r-tbrhs) 0)) (has-sub-p (nth 3 r-tbrhs) "Capability error")) (nth 3 r-tbrhs))
-      (check "rt-top-level-lambda-body-shadowed-caps-none"
-        (and (fx= (nth 0 r-tlam) 0) (has-sub-p (nth 1 r-tlam) "42")) (nth 3 r-tlam))
-      (check "rt-top-level-cond-unshadowed-rejected"
-        (and (not (fx= (nth 0 r-tcond) 0)) (has-sub-p (nth 3 r-tcond) "Capability error")) (nth 3 r-tcond))
-      (check "rt-top-level-case-datum-otel-name-caps-none"
-        (and (fx= (nth 0 r-tcase) 0) (has-sub-p (nth 1 r-tcase) "42")) (nth 3 r-tcase))
-      (check "rt-top-level-case-scrutinee-unshadowed-rejected"
-        (and (not (fx= (nth 0 r-tcscr) 0)) (has-sub-p (nth 3 r-tcscr) "Capability error")) (nth 3 r-tcscr))
-      (check "rt-top-level-quote-otel-form-caps-none"
-        (and (fx= (nth 0 r-tquot) 0) (has-sub-p (nth 1 r-tquot) "42")) (nth 3 r-tquot))
-      (check "rt-top-level-def-shadowed-with-span-caps-none"
-        (and (fx= (nth 0 r-tdef) 0) (has-sub-p (nth 1 r-tdef) "42")) (nth 3 r-tdef))
-      (check "rt-top-level-let-shadowed-sync-op-caps-none"
-        (and (fx= (nth 0 r-tssyn) 0) (has-sub-p (nth 1 r-tssyn) "42")) (nth 3 r-tssyn))
-      (check "rt-top-level-call-arg-shadow-preserved"
-        (and (fx= (nth 0 r-tcarg) 0) (has-sub-p (nth 1 r-tcarg) "42")) (nth 3 r-tcarg))
-      (check "rt-top-level-non-sym-head-shadow-preserved"
-        (and (fx= (nth 0 r-tnsym) 0) (has-sub-p (nth 1 r-tnsym) "42")) (nth 3 r-tnsym))
-      (check "rt-top-level-unshadowed-with-span-rejected-caps-none"
-        (and (not (fx= (nth 0 r-tunsh) 0)) (has-sub-p (nth 3 r-tunsh) "Capability error")) (nth 3 r-tunsh))
-      (check "rt-top-level-unshadowed-sync-op-rejected-caps-trace"
-        (and (not (fx= (nth 0 r-tsync) 0)) (has-sub-p (nth 3 r-tsync) "Capability error")) (nth 3 r-tsync))
-      (check "rt-top-level-sync-op-init-exec-rejected-caps-trace-io"
-        (and (not (fx= (nth 0 r-tsini) 0)) (has-sub-p (nth 3 r-tsini) "Capability error")) (nth 3 r-tsini))
-      (check "rt-top-level-otel-spawn-child-rejected-caps-actors"
-        (and (not (fx= (nth 0 r-tspch) 0)) (has-sub-p (nth 3 r-tspch) "Capability error")) (nth 3 r-tspch)))))
+      (check-ok-out "rt-top-level-let-shadowed-with-span-caps-none" r-tlet "42")
+      (check-fails-with "rt-top-level-let-rhs-unshadowed-rejected" r-lrhs "Capability error")
+      (check-ok-out "rt-top-level-letstar-shadowed-with-span-caps-none" r-tls "42")
+      (check-ok-out "rt-top-level-bind-body-shadowed-caps-none" r-tbind "42")
+      (check-fails-with "rt-top-level-bind-rhs-unshadowed-rejected" r-tbrhs "Capability error")
+      (check-ok-out "rt-top-level-lambda-body-shadowed-caps-none" r-tlam "42")
+      (check-fails-with "rt-top-level-cond-unshadowed-rejected" r-tcond "Capability error")
+      (check-ok-out "rt-top-level-case-datum-otel-name-caps-none" r-tcase "42")
+      (check-fails-with "rt-top-level-case-scrutinee-unshadowed-rejected" r-tcscr "Capability error")
+      (check-ok-out "rt-top-level-quote-otel-form-caps-none" r-tquot "42")
+      (check-ok-out "rt-top-level-def-shadowed-with-span-caps-none" r-tdef "42")
+      (check-ok-out "rt-top-level-let-shadowed-sync-op-caps-none" r-tssyn "42")
+      (check-ok-out "rt-top-level-call-arg-shadow-preserved" r-tcarg "42")
+      (check-ok-out "rt-top-level-non-sym-head-shadow-preserved" r-tnsym "42")
+      (check-fails-with "rt-top-level-unshadowed-with-span-rejected-caps-none" r-tunsh "Capability error")
+      (check-fails-with "rt-top-level-unshadowed-sync-op-rejected-caps-trace" r-tsync "Capability error")
+      (check-fails-with "rt-top-level-sync-op-init-exec-rejected-caps-trace-io" r-tsini "Capability error")
+      (check-fails-with "rt-top-level-otel-spawn-child-rejected-caps-actors" r-tspch "Capability error"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 13c. AIR Verifier Regressions: LIFO, Visit-Order-Independent Alias Maps, Unreachable & Parallel Swap
@@ -1643,39 +1522,17 @@
          (dd-res (bench-air-file-min-ms dd-p 2 t "" -1 t))
          (st-res (bench-air-file-min-ms st-p 2 t "" -1 t)))
     (->> fails
-      (check "air-scaling-chain-1600-linear-time"
-        (and (car ch-res) (fx< (cdr ch-res) 500))
-        (cat "ok=" (str (car ch-res)) " min_ms=" (str (cdr ch-res))))
-      (check "air-scaling-rotation-24x24-within-budget-ok"
-        (and (car r24-res) (fx< (cdr r24-res) 500))
-        (cat "ok=" (str (car r24-res)) " min_ms=" (str (cdr r24-res))))
-      (check "air-scaling-rotation-48x48-exceeds-budget-rejected"
-        (and (car r48-res) (fx< (cdr r48-res) 500))
-        (cat "ok=" (str (car r48-res)) " min_ms=" (str (cdr r48-res))))
-      (check "air-scaling-rotation-5120x5120-budget-linear-rejected"
-        (and (car r5120-res) (fx< (cdr r5120-res) 800))
-        (cat "ok=" (str (car r5120-res)) " min_ms=" (str (cdr r5120-res))))
-      (check "air-scaling-body-carried-160x160-budget-rejected"
-        (and (car bc160-res) (fx< (cdr bc160-res) 1000))
-        (cat "ok=" (str (car bc160-res)) " min_ms=" (str (cdr bc160-res))))
-      (check "air-scaling-diam-in-rot-640x640-budget-rejected"
-        (and (car dr640-res) (fx< (cdr dr640-res) 500))
-        (cat "ok=" (str (car dr640-res)) " min_ms=" (str (cdr dr640-res))))
-      (check "air-scaling-diam-in-rot-1280x320-budget-rejected"
-        (and (car dr1280-res) (fx< (cdr dr1280-res) 500))
-        (cat "ok=" (str (car dr1280-res)) " min_ms=" (str (cdr dr1280-res))))
-      (check "air-scaling-diam-in-rot-4x640-pt-inter-budget-rejected"
-        (and (car dr4-res) (fx< (cdr dr4-res) 500))
-        (cat "ok=" (str (car dr4-res)) " min_ms=" (str (cdr dr4-res))))
-      (check "air-scaling-diamond-8000-linear-time"
-        (and (car dm-res) (fx< (cdr dm-res) 1200))
-        (cat "ok=" (str (car dm-res)) " min_ms=" (str (cdr dm-res))))
-      (check "air-scaling-distinct-diamond-4000-eq-skip-linear-time"
-        (and (car dd-res) (fx< (cdr dd-res) 1000))
-        (cat "ok=" (str (car dd-res)) " min_ms=" (str (cdr dd-res))))
-      (check "air-scaling-same-target-960x60-linear-time"
-        (and (car st-res) (fx< (cdr st-res) 1200))
-        (cat "ok=" (str (car st-res)) " min_ms=" (str (cdr st-res)))))))
+      (check-within "air-scaling-chain-1600-linear-time" ch-res 500)
+      (check-within "air-scaling-rotation-24x24-within-budget-ok" r24-res 500)
+      (check-within "air-scaling-rotation-48x48-exceeds-budget-rejected" r48-res 500)
+      (check-within "air-scaling-rotation-5120x5120-budget-linear-rejected" r5120-res 800)
+      (check-within "air-scaling-body-carried-160x160-budget-rejected" bc160-res 1000)
+      (check-within "air-scaling-diam-in-rot-640x640-budget-rejected" dr640-res 500)
+      (check-within "air-scaling-diam-in-rot-1280x320-budget-rejected" dr1280-res 500)
+      (check-within "air-scaling-diam-in-rot-4x640-pt-inter-budget-rejected" dr4-res 500)
+      (check-within "air-scaling-diamond-8000-linear-time" dm-res 1200)
+      (check-within "air-scaling-distinct-diamond-4000-eq-skip-linear-time" dd-res 1000)
+      (check-within "air-scaling-same-target-960x60-linear-time" st-res 1200))))
 
 ;; ---------------------------------------------------------------------------
 ;; 13e. AIR Verifier Merge, Edge Counting & Token-Kind Soundness Regressions
@@ -1859,26 +1716,16 @@
          (r-tb (compile-and-run dir "rt_fe_tok_bi" tok-bi-src '()))
          (r-tu (compile-and-run dir "rt_fe_tok_uq" tok-uq-src '())))
     (->> fails
-      (check "rt-fe-kv-i64-hl-third-arg-typecheck-rejected"
-        (and (not (fx= (nth 0 r-hl) 0)) (has-sub-p (nth 3 r-hl) "fx+")) (nth 3 r-hl))
-      (check "rt-fe-kv-int-overflow-high-rejected-at-runtime"
-        (and (not (fx= (nth 0 r-hi) 0)) (has-sub-p (nth 3 r-hi) "value out of signed 64-bit range")) (nth 3 r-hi))
-      (check "rt-fe-kv-int-overflow-low-rejected-at-runtime"
-        (and (not (fx= (nth 0 r-lo) 0)) (has-sub-p (nth 3 r-lo) "value out of signed 64-bit range")) (nth 3 r-lo))
-      (check "rt-fe-kv-int-i64-bounds-ok"
-        (and (fx= (nth 0 r-ok) 0) (has-sub-p (nth 1 r-ok) "42")) (nth 3 r-ok))
-      (check "rt-fe-top-level-vec-lit-otel-caps-none-ok"
-        (and (fx= (nth 0 r-vl) 0) (has-sub-p (nth 1 r-vl) "42")) (nth 3 r-vl))
-      (check "rt-fe-top-level-non-sym-head-unshadowed-rejected"
-        (and (not (fx= (nth 0 r-ns) 0)) (has-sub-p (nth 3 r-ns) "Capability error")) (nth 3 r-ns))
-      (check "rt-fe-pgraph-helper-non-fn-hof-cb-rejected"
-        (and (not (fx= (nth 0 r-hb) 0)) (has-sub-p (nth 3 r-hb) "metadata purity")) (nth 3 r-hb))
-      (check "rt-fe-pgraph-helper-undef-call-rejected"
-        (and (not (fx= (nth 0 r-uh) 0)) (has-sub-p (nth 3 r-uh) "metadata purity")) (nth 3 r-uh))
-      (check "rt-fe-sync-op-tok-shadows-effectful-builtin-ok"
-        (and (fx= (nth 0 r-tb) 0) (has-sub-p (nth 1 r-tb) "42")) (nth 3 r-tb))
-      (check "rt-fe-sync-op-tok-shadows-unique-var-ok"
-        (and (fx= (nth 0 r-tu) 0) (has-sub-p (nth 1 r-tu) "3")) (nth 3 r-tu)))))
+      (check-fails-with "rt-fe-kv-i64-hl-third-arg-typecheck-rejected" r-hl "fx+")
+      (check-fails-with "rt-fe-kv-int-overflow-high-rejected-at-runtime" r-hi "value out of signed 64-bit range")
+      (check-fails-with "rt-fe-kv-int-overflow-low-rejected-at-runtime" r-lo "value out of signed 64-bit range")
+      (check-ok-out "rt-fe-kv-int-i64-bounds-ok" r-ok "42")
+      (check-ok-out "rt-fe-top-level-vec-lit-otel-caps-none-ok" r-vl "42")
+      (check-fails-with "rt-fe-top-level-non-sym-head-unshadowed-rejected" r-ns "Capability error")
+      (check-fails-with "rt-fe-pgraph-helper-non-fn-hof-cb-rejected" r-hb "metadata purity")
+      (check-fails-with "rt-fe-pgraph-helper-undef-call-rejected" r-uh "metadata purity")
+      (check-ok-out "rt-fe-sync-op-tok-shadows-effectful-builtin-ok" r-tb "42")
+      (check-ok-out "rt-fe-sync-op-tok-shadows-unique-var-ok" r-tu "3"))))
 
 ;; Verify sync-op metadata purity, pre-erasure kv/provider typechecks, --no-otel erased return values,
 ;; --otel enabled-p and span-kind lowering, and standalone otel-spawn-child modules.
@@ -1972,10 +1819,8 @@
          (r-spi0 (compile-src dir "fe_spawn_param_ind_0" spawn-param-ind '("--acr")))
          (r-spi1 (compile-src dir "fe_spawn_param_ind_1" spawn-param-ind '("--otel" "--acr"))))
     (->> fails
-      (check "rt-fe-sync-op-in-metadata-rejected-no-otel"
-        (and (not (fx= (nth 0 r-sm0) 0)) (has-sub-p (nth 3 r-sm0) "metadata purity")) (nth 3 r-sm0))
-      (check "rt-fe-sync-op-in-metadata-rejected-otel"
-        (and (not (fx= (nth 0 r-sm1) 0)) (has-sub-p (nth 3 r-sm1) "metadata purity")) (nth 3 r-sm1))
+      (check-fails-with "rt-fe-sync-op-in-metadata-rejected-no-otel" r-sm0 "metadata purity")
+      (check-fails-with "rt-fe-sync-op-in-metadata-rejected-otel" r-sm1 "metadata purity")
       (check "rt-fe-kv-f64-typecheck-rejected" (not (fx= (nth 0 r-kf) 0)) (nth 3 r-kf))
       (check "rt-fe-kv-str-typecheck-rejected" (not (fx= (nth 0 r-ks) 0)) (nth 3 r-ks))
       (check "rt-fe-kv-bytes-typecheck-rejected" (not (fx= (nth 0 r-kb) 0)) (nth 3 r-kb))
@@ -1983,22 +1828,14 @@
       (check "rt-fe-kv-int-typecheck-rejected" (not (fx= (nth 0 r-ki) 0)) (nth 3 r-ki))
       (check "rt-fe-kv-i64-typecheck-rejected" (not (fx= (nth 0 r-k6) 0)) (nth 3 r-k6))
       (check "rt-fe-incarnation-status-arg-typecheck-rejected" (not (fx= (nth 0 r-ic) 0)) (nth 3 r-ic))
-      (check "rt-fe-erased-return-values-all-exact"
-        (and (fx= (nth 0 r-ev) 0) (has-sub-p (nth 1 r-ev) "ERASE_OK")) (nth 3 r-ev))
-      (check "rt-fe-otel-enabled-p-and-span-kind-internal-exact"
-        (and (fx= (nth 0 r-ok) 0) (has-sub-p (nth 1 r-ok) "OTEL_ON_KIND_OK")) (nth 3 r-ok))
-      (check "rt-fe-standalone-otel-spawn-child-erased-spawns-ok"
-        (and (fx= (nth 0 r-sp0) 0) (has-sub-p (nth 1 r-sp0) "77")) (nth 3 r-sp0))
-      (check "rt-fe-standalone-otel-spawn-child-otel-spawns-ok"
-        (and (fx= (nth 0 r-sp1) 0) (has-sub-p (nth 1 r-sp1) "77")) (nth 3 r-sp1))
-      (check "rt-fe-standalone-otel-spawn-child-requires-trace-cap"
-        (and (not (fx= (nth 0 r-spn) 0)) (has-sub-p (nth 3 r-spn) "trace")) (nth 3 r-spn))
-      (check "rt-fe-standalone-top-level-otel-spawn-child-requires-trace-cap"
-        (and (not (fx= (nth 0 r-spt) 0)) (has-sub-p (nth 3 r-spt) "trace")) (nth 3 r-spt))
-      (check "fe-otel-spawn-child-param-ind-effectful-cb-rejected-no-otel"
-        (and (not (fx= (nth 0 r-spi0) 0)) (has-sub-p (nth 3 r-spi0) "dynamic closure call requires !dyn")) (nth 3 r-spi0))
-      (check "fe-otel-spawn-child-param-ind-effectful-cb-rejected-otel"
-        (and (not (fx= (nth 0 r-spi1) 0)) (has-sub-p (nth 3 r-spi1) "dynamic closure call requires !dyn")) (nth 3 r-spi1)))))
+      (check-ok-out "rt-fe-erased-return-values-all-exact" r-ev "ERASE_OK")
+      (check-ok-out "rt-fe-otel-enabled-p-and-span-kind-internal-exact" r-ok "OTEL_ON_KIND_OK")
+      (check-ok-out "rt-fe-standalone-otel-spawn-child-erased-spawns-ok" r-sp0 "77")
+      (check-ok-out "rt-fe-standalone-otel-spawn-child-otel-spawns-ok" r-sp1 "77")
+      (check-fails-with "rt-fe-standalone-otel-spawn-child-requires-trace-cap" r-spn "trace")
+      (check-fails-with "rt-fe-standalone-top-level-otel-spawn-child-requires-trace-cap" r-spt "trace")
+      (check-fails-with "fe-otel-spawn-child-param-ind-effectful-cb-rejected-no-otel" r-spi0 "dynamic closure call requires !dyn")
+      (check-fails-with "fe-otel-spawn-child-param-ind-effectful-cb-rejected-otel" r-spi1 "dynamic closure call requires !dyn"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 13f. Linker & Runner Regressions: alien-link --otel XIF, Cross-Unit HOF CB, CAP_SOURCE_DEP & alien-run --caps
@@ -2097,9 +1934,7 @@
       (check "rt-alien-link-otel-iface-and-refine-ok"
         (and (fx= (nth 0 r-lnk) 0) (fx= (nth 0 r-run) 0) (has-sub-p (nth 1 r-run) "42"))
         (cat "lnk=" (nth 3 r-lnk) " run=" (nth 3 r-run)))
-      (check "rt-alien-link-otel-emits-xif-otel-feat-marker"
-        (and (fx= (nth 0 r-grp) 0) (has-sub-p (nth 1 r-grp) "3/3"))
-        (nth 3 r-grp))
+      (check-ok-out "rt-alien-link-otel-emits-xif-otel-feat-marker" r-grp "3/3")
       (check "rt-alien-link-cross-unit-pure-hof-cb-ok"
         (and (fx= (nth 0 r-hlnk) 0) (fx= (nth 0 r-hrun) 0) (has-sub-p (nth 1 r-hrun) "42"))
         (cat "lnk=" (nth 3 r-hlnk) " run=" (nth 3 r-hrun)))
@@ -2318,42 +2153,19 @@
          (r-n640-vir (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" n640-p "--otel" "--verify-ir" "--out-obj" n640-o)))
          (r-n448-air (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" n448-p "--otel" "--emit-air"))))
     (->> fails
-      (check "air-catch-enter-junk-args-1m-linear-time"
-        (and (car cj-res) (fx< (cdr cj-res) 1500))
-        (cat "ok=" (str (car cj-res)) " min_ms=" (str (cdr cj-res))))
-      (check "air-catch-enter-cached-valid-pad-linear-time"
-        (and (car cjv-res) (fx< (cdr cjv-res) 1200))
-        (cat "ok=" (str (car cjv-res)) " min_ms=" (str (cdr cjv-res))))
-      (check "air-arity-padded-entry-args-no-budget-inflation"
-        (and (car ap-res) (fx< (cdr ap-res) 500))
-        (cat "ok=" (str (car ap-res)) " min_ms=" (str (cdr ap-res))))
-      (check "air-deep-nesting-1023-spans-2000-diamonds-ok"
-        (and (car dd-res) (fx< (cdr dd-res) 1000))
-        (cat "ok=" (str (car dd-res)) " min_ms=" (str (cdr dd-res))))
-      (check "air-deep-nesting-256-spans-loop-1000-diamonds-ok"
-        (and (car dl-res) (fx< (cdr dl-res) 1000))
-        (cat "ok=" (str (car dl-res)) " min_ms=" (str (cdr dl-res))))
-      (check "compiler-deep-with-span-640-emit-air-ok"
-        (fx= (nth 0 r-n640-air) 0) (nth 3 r-n640-air))
-      (check "compiler-deep-with-span-640-verify-ir-ok"
-        (fx= (nth 0 r-n640-vir) 0) (nth 3 r-n640-vir))
-      (check "compiler-deep-with-span-448-plus-1000-seq-emit-air-ok"
-        (fx= (nth 0 r-n448-air) 0) (nth 3 r-n448-air))
-      (check "air-budget-fat-body-rotation-36x16x64-rejected"
-        (and (car rf-res) (fx< (cdr rf-res) 500))
-        (cat "ok=" (str (car rf-res)) " min_ms=" (str (cdr rf-res))))
-      (check "air-budget-switch-fanout-rotation-24x1024-rejected"
-        (and (car rs-res) (fx< (cdr rs-res) 500))
-        (cat "ok=" (str (car rs-res)) " min_ms=" (str (cdr rs-res))))
-      (check "air-budget-rotation-28x28-size-args-ok"
-        (and (car r28-res) (fx< (cdr r28-res) 500))
-        (cat "ok=" (str (car r28-res)) " min_ms=" (str (cdr r28-res))))
-      (check "air-budget-rotation-32x32-exceeds-budget-rejected"
-        (and (car r32-res) (fx< (cdr r32-res) 500))
-        (cat "ok=" (str (car r32-res)) " min_ms=" (str (cdr r32-res))))
-      (check "air-budget-wide-all-slots-merge-28x300-rejected"
-        (and (car wm-res) (fx< (cdr wm-res) 500))
-        (cat "ok=" (str (car wm-res)) " min_ms=" (str (cdr wm-res))))
+      (check-within "air-catch-enter-junk-args-1m-linear-time" cj-res 1500)
+      (check-within "air-catch-enter-cached-valid-pad-linear-time" cjv-res 1200)
+      (check-within "air-arity-padded-entry-args-no-budget-inflation" ap-res 500)
+      (check-within "air-deep-nesting-1023-spans-2000-diamonds-ok" dd-res 1000)
+      (check-within "air-deep-nesting-256-spans-loop-1000-diamonds-ok" dl-res 1000)
+      (check-ok "compiler-deep-with-span-640-emit-air-ok" r-n640-air)
+      (check-ok "compiler-deep-with-span-640-verify-ir-ok" r-n640-vir)
+      (check-ok "compiler-deep-with-span-448-plus-1000-seq-emit-air-ok" r-n448-air)
+      (check-within "air-budget-fat-body-rotation-36x16x64-rejected" rf-res 500)
+      (check-within "air-budget-switch-fanout-rotation-24x1024-rejected" rs-res 500)
+      (check-within "air-budget-rotation-28x28-size-args-ok" r28-res 500)
+      (check-within "air-budget-rotation-32x32-exceeds-budget-rejected" r32-res 500)
+      (check-within "air-budget-wide-all-slots-merge-28x300-rejected" wm-res 500)
       (check-air-case "air-smap-trie-merge-2span-loop-identity-ok" sm-loop t ""))))
 
 ;; ---------------------------------------------------------------------------
@@ -2483,9 +2295,7 @@
         (and (fx= (nth 0 r-edlfn) 0) (has-sub-p (nth 3 r-edlfn) "(nil ")
              (fx< (nth 1 r-edlfn) 600000) (fx< (nth 2 r-edlfn) 1000))
         (cat "rc=" (str (nth 0 r-edlfn)) " out=" (str (nth 1 r-edlfn)) "B ms=" (str (nth 2 r-edlfn))))
-      (check "air-revisit-dedup-muted-revisit-no-reformat-linear-time"
-        (and (car r-edfmt) (fx< (cdr r-edfmt) 1000))
-        (cat "ok=" (str (car r-edfmt)) " min_ms=" (str (cdr r-edfmt))))
+      (check-within "air-revisit-dedup-muted-revisit-no-reformat-linear-time" r-edfmt 1000)
       (check-air-case "air-cached-handler-order-two-catch-invalid-rejected" two-catch-bad nil "does not match live top")
       (check-air-case "air-cached-handler-order-two-catch-valid-ok" two-catch-ok t "")
       (check-air-case "air-op-rt-ack-export-requires-sync-op-rejected" op-ack-bad nil "requires live top SYNC_OP token register")
@@ -2495,15 +2305,9 @@
       (check-air-case "air-commit-nonvar-token-single-rejected" nonvar-commit-bad nil "rt_otel_span_commit requires SSA var token")
       (check-air-case "air-pop-nonvar-token-single-rejected" nonvar-pop-bad nil "rt_otel_span_end requires SSA var token")
       (check-air-case "air-sync-op-nonvar-token-single-rejected" nonvar-sync-bad nil "rt_otel_ring_drain_op requires live top SYNC_OP token register")
-      (check "air-smap-smear16-65537-deep-join-param-ok"
-        (and (car r-sm16) (fx< (cdr r-sm16) 3000))
-        (cat "ok=" (str (car r-sm16)) " min_ms=" (str (cdr r-sm16))))
-      (check "air-long-ssa-name-interned-linear-time"
-        (and (car r-lssa) (fx< (cdr r-lssa) 800))
-        (cat "ok=" (str (car r-lssa)) " min_ms=" (str (cdr r-lssa))))
-      (check "air-long-rt-otel-callee-no-rescan-linear-time"
-        (and (car r-lcal) (fx< (cdr r-lcal) 500))
-        (cat "ok=" (str (car r-lcal)) " min_ms=" (str (cdr r-lcal)))))))
+      (check-within "air-smap-smear16-65537-deep-join-param-ok" r-sm16 3000)
+      (check-within "air-long-ssa-name-interned-linear-time" r-lssa 800)
+      (check-within "air-long-rt-otel-callee-no-rescan-linear-time" r-lcal 500))))
 
 ;; Build an 80-live-def `--no-otel` source with a quoted list containing `"rt_clo_otel_after_fork"` to hit parallel M4b waves (>= 64 live defs).
 (def- mk-par-no-otel-quote-src ((i i64) (acc str)) -> str

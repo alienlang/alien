@@ -4,6 +4,7 @@
 ;;; valid relocation tables, and (on live macOS) actual clang -Wl,-dead_strip linking.
 
 (import str :as s)
+(import mt_test_helpers :only (record-tag3))
 
 ;; Read a little-endian unsigned 16-bit integer from byte string bs at offset off.
 (def- md-u16 ((bs str) (off i64)) -> i64
@@ -33,20 +34,11 @@
       (fx= (fxand w 4294966303) 3592355840)
       (fx= (fxand w 4292870175) 3558866944)))
 
-;; Record a pass/fail/skip check result into state tuple (pass fail skip).
-(def- md-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k))
-      ((equal tag "FAIL") (list p (fx+ f 1) k))
-      (t (list p f (fx+ k 1))))))
-
 ;; Assert boolean ok and record PASS or FAIL with detail message.
 (def- md-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (md-record st "PASS" label)
-    (md-record st "FAIL" (cat label ": " detail))))
+    (record-tag3 st "PASS" label)
+    (record-tag3 st "FAIL" (cat label ": " detail))))
 
 ;; Check whether a binary exists on PATH using /bin/sh command -v.
 (def- md-has-cmd ((cmd str)) -> bool !exec
@@ -261,7 +253,7 @@
 ;; Run live macOS clang -Wl,-dead_strip link & execute test when on Darwin, else SKIP cleanly.
 (def- md-test-live-darwin ((st any) (tmp str) (obj str)) -> any (!fs !io !exec)
   (if (or (not (md-darwin-host-p)) (not (md-has-cmd "clang")))
-    (md-record st "SKIP" "live macOS ld64 -Wl,-dead_strip link & run: macOS host with clang not found")
+    (record-tag3 st "SKIP" "live macOS ld64 -Wl,-dead_strip link & run: macOS host with clang not found")
     (let* ((cpath (cat tmp "/driver.c"))
            (bin0 (cat tmp "/app_plain"))
            (bin1 (cat tmp "/app_stripped"))

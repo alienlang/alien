@@ -36,38 +36,15 @@
 (import web.proxy :as proxy)
 (import web.types :as wt)
 (import webauth :as jwt)
+(import mvc_test_kit :only (chk must has-p rep rng-pick err-p clean-files))
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Helpers & Deterministic PRNG
 ;; ---------------------------------------------------------------------------
 
-;; Abort immediately with the failing probe label.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap Result or fail with label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff r is Err.
-(def- (err-p a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Err _) t) (_ nil)))
-
-;; True iff needle occurs inside hay.
-(def- has-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
 ;; True iff pred holds for at least one element of xs.
 (def- (any-p a) ((xs (list a)) (pred (fn (a) bool))) -> bool
   (cond ((null xs) nil) ((funcall pred (car xs)) t) (t (any-p (cdr xs) pred))))
-
-;; Repeat string s n times.
-(def- rep ((s str) (n i64)) -> str
-  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
-
-;; Accumulator loop for rep.
-(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
 
 ;; One xorshift step kept inside 48 positive fixnum bits.
 (def- rng-next ((x i64)) -> i64
@@ -75,10 +52,6 @@
          (b (fxxor a (fxshr a 7)))
          (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
     (if (fx= c 0) 88172645463325252 c)))
-
-;; Index in 0..n-1 derived from PRNG state x.
-(def- rng-pick ((x i64) (n i64)) -> i64
-  (fxmod (fxshr x 5) n))
 
 ;; Hostile MVC token alphabet: traversal, escapes, delimiters, controls, JSON, HTML and bad UTF-8.
 (def- mvc-tokens () -> (vec str)
@@ -954,15 +927,6 @@
     (chk "live-server-stopped" (and stopped (app/mvc-app-stopped-p h)))
     (must "live pipelining and dos" r)))
 
-;; Remove all files inside an isolated temporary database directory.
-(def- clean-dir-files ((dir str) (names (list str)) (ok bool)) -> bool !fs
-  (if (null names)
-    ok
-    (let ((name (car names)))
-      (if (or (equal name ".") (equal name ".."))
-        (clean-dir-files dir (cdr names) ok)
-        (clean-dir-files dir (cdr names) (and (sys-unlink (cat dir "/" name)) ok))))))
-
 ;; Minimal stream configuration authorizing channel "live" with a static safe snapshot fragment.
 (def- root-stream-cfg () -> app/MvcStreamCfg
   (app/make-mvcstreamcfg 2 4
@@ -1039,7 +1003,7 @@
                            (stopped (app/mvc-drain-stop h 2000)))
                       (chk "root-scope-server-stopped" (and stopped (app/mvc-app-stopped-p h)))
                       (must "root-bearer stream assertions" r))))))
-         (cleaned (and (clean-dir-files dir (sys-readdir dir) t) (null (sys-readdir dir)))))
+         (cleaned (and (clean-files dir (sys-readdir dir) t) (null (sys-readdir dir)))))
     (chk "root-scope-dir-cleaned" cleaned)
     (must "live bearer root stream scope" out)))
 

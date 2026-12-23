@@ -6,13 +6,8 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-
-;; Return the first existing executable among candidate paths, or "".
-(def first-exe (paths) -> str !fs-ro
-  (cond
-    ((null paths) "")
-    ((and (stringp (car paths)) (not (equal (car paths) "")) (sh/exec-p (car paths))) (car paths))
-    (t (first-exe (cdr paths)))))
+(import mt_test_helpers :only (first-exe seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p
+                               text-after))
 
 ;; Sum two (pass fail skip) 3-element counter lists.
 (def add-res ((a (list i64)) (b (list i64))) -> (list i64)
@@ -52,11 +47,6 @@
 (def p4-num ((s str)) -> i64
   (if (s/starts-with s "0x") (p4-hex s) (int s)))
 
-;; Return the substring after the first occurrence of needle in s ("" when absent).
-(def p4-after ((s str) (needle str)) -> str
-  (let ((at (string-find s needle 0)))
-    (if (fx< at 0) "" (sub s (fx+ at (len needle)) (len s)))))
-
 ;; Parse objdump function headers ("<addr> <name>:") into a name -> address map.
 (def p4-seh-syms ((lines (list str)) (m (map str i64))) -> (map str i64)
   (if (null lines)
@@ -67,11 +57,6 @@
         (p4-seh-syms (cdr lines) (put m (sub ln (fx+ lt 2) (fx- (len ln) 2)) (p4-hex (sub ln 0 lt))))
         (p4-seh-syms (cdr lines) m)))))
 
-;; Drop an objdump trailing comment (" # imm = ...") from instruction text.
-(def p4-seh-strip-comment ((tx str)) -> str
-  (let ((h (string-find tx " #" 0)))
-    (if (fx< h 0) tx (s/trim (sub tx 0 h)))))
-
 ;; Parse objdump instruction lines ("  addr: <tab>text") into ascending (addr . text) pairs.
 (def p4-seh-insts ((lines (list str)) (acc (list any))) -> (list any)
   (if (null lines)
@@ -81,7 +66,7 @@
            (tb (string-find ln "\t" 0)))
       (if (and (fx> c 0) (fx> tb c) (s/blank-p (sub ln 0 1)))
         (p4-seh-insts (cdr lines)
-          (cons (cons (p4-hex (s/trim (sub ln 0 c))) (p4-seh-strip-comment (s/trim (sub ln (fx+ tb 1) (len ln))))) acc))
+          (cons (cons (p4-hex (s/trim (sub ln 0 c))) (seh-strip-comment (s/trim (sub ln (fx+ tb 1) (len ln))))) acc))
         (p4-seh-insts (cdr lines) acc)))))
 
 ;; Resolve a readobj "name [+0xOFF]" address against the symbol map; -1 if unknown.
@@ -117,33 +102,15 @@
          (p4-seh-recs (cdr lines) syms (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (nth 4 cur) (fx+ (nth 5 cur) 8)) acc))
         ((or (s/contains ln "ALLOC_SMALL") (s/contains ln "ALLOC_LARGE"))
          (p4-seh-recs (cdr lines) syms
-           (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (nth 4 cur) (fx+ (nth 5 cur) (int (p4-after ln "size=")))) acc))
+           (list (nth 0 cur) (nth 1 cur) (nth 2 cur) (nth 3 cur) (nth 4 cur) (fx+ (nth 5 cur) (int (text-after ln "size=")))) acc))
         (t (p4-seh-recs (cdr lines) syms cur acc))))))
-
-;; True when instruction text writes rsp (push/pop, or a non-compare destination %rsp excluding context-switch loads).
-(def p4-seh-wr-rsp-p ((tx str)) -> bool
-  (or (s/starts-with tx "push") (s/starts-with tx "pop")
-      (and (s/ends-with tx ", %rsp") (not (s/starts-with tx "cmp")) (not (s/starts-with tx "test"))
-           (not (and (s/starts-with tx "movq") (s/contains tx "(") (s/contains tx "), %rsp"))))))
-
-;; True when instruction text writes rbp (pop %rbp, or a non-compare destination %rbp).
-(def p4-seh-wr-rbp-p ((tx str)) -> bool
-  (or (equal tx "popq\t%rbp")
-      (and (s/ends-with tx ", %rbp") (not (s/starts-with tx "cmp")) (not (s/starts-with tx "test")))))
-
-;; Skip popq instructions in an epilogue, then require retq or jmp.
-(def p4-seh-epi-pops ((insts (list any))) -> bool
-  (cond
-    ((null insts) nil)
-    ((s/starts-with (cdr (car insts)) "popq") (p4-seh-epi-pops (cdr insts)))
-    (t (or (s/starts-with (cdr (car insts)) "retq") (s/starts-with (cdr (car insts)) "jmp")))))
 
 ;; True when insts begins a Win64-recognized epilogue (optional rsp restore, then popq*, then retq/jmp).
 (def p4-seh-epi-p ((insts (list any))) -> bool
   (let* ((t0 (if (null insts) "" (cdr (car insts))))
          (r1 (if (and (pairp insts) (s/ends-with t0 ", %rsp") (or (s/starts-with t0 "add") (s/starts-with t0 "lea") (s/starts-with t0 "mov")))
                (cdr insts) insts)))
-    (p4-seh-epi-pops r1)))
+    (seh-epi-pops-p r1)))
 
 ;; Simulate a prologue up to end-addr, returning (rsp rbp) offsets relative to the return-address slot.
 (def p4-seh-sim ((insts (list any)) (end-addr i64) (rsp i64) (rbp i64)) -> (list i64)
@@ -153,7 +120,7 @@
       (cond
         ((s/starts-with tx "push") (p4-seh-sim (cdr insts) end-addr (fx- rsp 8) rbp))
         ((and (s/starts-with tx "subq\t$") (s/ends-with tx ", %rsp"))
-         (p4-seh-sim (cdr insts) end-addr (fx- rsp (p4-hex (p4-after tx "$"))) rbp))
+         (p4-seh-sim (cdr insts) end-addr (fx- rsp (p4-hex (text-after tx "$"))) rbp))
         ((equal tx "movq\t%rsp, %rbp") (p4-seh-sim (cdr insts) end-addr rsp rsp))
         (t (p4-seh-sim (cdr insts) end-addr rsp rbp))))))
 
@@ -177,14 +144,6 @@
 (def p4-seh-drop-recs ((recs (list any)) (a i64)) -> (list any)
   (if (and (pairp recs) (fx<= (nth 1 (car recs)) a)) (p4-seh-drop-recs (cdr recs) a) recs))
 
-;; True when some remaining SEH record starts exactly at address a.
-(def p4-seh-starts-rec-p ((recs (list any)) (a i64)) -> bool
-  (cond
-    ((null recs) nil)
-    ((fx= (nth 0 (car recs)) a) t)
-    ((fx> (nth 0 (car recs)) a) nil)
-    (t (p4-seh-starts-rec-p (cdr recs) a))))
-
 ;; Walk every instruction against sorted SEH records, returning (errors call-sites records).
 (def p4-seh-walk ((insts (list any)) (recs (list any)) (prev str) (dirty bool) (errs (list str)) (ncall i64)
                    (nrec i64)) -> (list any)
@@ -203,22 +162,22 @@
            (in-pro (and (not (null r)) (fx< a (fx+ (nth 0 r) (nth 2 r)))))
            (call-p (s/starts-with tx "callq"))
            (next-a (if (pairp (cdr insts)) (car (car (cdr insts))) -1))
-           (ret-new-rec (p4-seh-starts-rec-p recs1 next-a)))
+           (ret-new-rec (seh-starts-rec-p recs1 next-a)))
       (cond
         ((null r)
          (p4-seh-walk (cdr insts) recs1 tx nil
-           (if (p4-seh-wr-rsp-p tx) (cons (cat "rsp write outside any SEH record: " (cat (str a) (cat " " tx))) errs0) errs0)
+           (if (seh-wr-rsp-p tx) (cons (cat "rsp write outside any SEH record: " (cat (str a) (cat " " tx))) errs0) errs0)
            ncall nrec1))
         (in-pro (p4-seh-walk (cdr insts) recs1 tx dirty0 errs0 ncall nrec1))
         ((nth 3 r)
-         (let ((bad (and (p4-seh-wr-rbp-p tx)
-                         (not (and (equal tx "popq\t%rbp") (p4-seh-epi-pops (cdr insts))))
+         (let ((bad (and (seh-wr-rbp-p tx)
+                         (not (and (equal tx "popq\t%rbp") (seh-epi-pops-p (cdr insts))))
                          (not (and (equal tx "movq\t%rsp, %rbp") (equal prev "pushq\t%rbp"))))))
            (p4-seh-walk (cdr insts) recs1 tx dirty0
              (if bad (cons (cat "rbp write in frame-register body: " (cat (str a) (cat " " tx))) errs0) errs0)
              (if call-p (fx+ ncall 1) ncall) nrec1)))
         (t
-         (let* ((d1 (or dirty0 (and (p4-seh-wr-rsp-p tx) (not (p4-seh-epi-p insts)))))
+         (let* ((d1 (or dirty0 (and (seh-wr-rsp-p tx) (not (p4-seh-epi-p insts)))))
                 (bad (and call-p d1 (not ret-new-rec))))
            (p4-seh-walk (cdr insts) recs1 tx d1
              (if bad (cons (cat "call after unwound rsp move without frame register: " (cat (str a) (cat " " tx))) errs0) errs0)
@@ -331,7 +290,7 @@
                       (r-lines (s/split-lines (at rs 1)))
                       (bss-blk (extract-sec-block r-lines ".bss" nil nil nil))
                       (cells-blk (extract-sym-block r-lines "xa_qs_cells" nil nil))
-                      (bss-raw-sz (p4-num (s/trim (p4-after bss-blk "RawDataSize:"))))
+                      (bss-raw-sz (p4-num (s/trim (text-after bss-blk "RawDataSize:"))))
                       (h-clean (and (fx= (at hs 0) 0)
                                     (not (s/contains h-out "xa_qs_chk"))
                                     (not (s/contains h-out "xqp_all"))
@@ -407,8 +366,8 @@
                       (llines (s/split-lines (at ls 1)))
                       (lbss (extract-sec-block llines ".bss" nil nil nil))
                       (lcells (extract-sym-block llines "xa_qs_cells" nil nil))
-                      (lbss-sz (p4-num (s/trim (p4-after lbss "RawDataSize:"))))
-                      (lcells-val (p4-num (s/trim (p4-after lcells "Value:"))))
+                      (lbss-sz (p4-num (s/trim (text-after lbss "RawDataSize:"))))
+                      (lcells-val (p4-num (s/trim (text-after lcells "Value:"))))
                       (l-ok (and (fx= (at ls 0) 0) (fx> lbss-sz 0) (fx<= lbss-sz 16384) (fx= (fxand lbss-sz 15) 0)
                                  (s/contains lcells "Section: .bss (4)") (fx= (fxand lcells-val 15) 0)
                                  (not (s/contains (at ls 1) "rt_actor_buckets"))

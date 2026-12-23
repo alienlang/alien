@@ -21,6 +21,7 @@
 (import mvc.changeset :as chg)
 (import mvc.schema :as sc)
 (import mvc.admin_core :as ac)
+(import mvc_test_kit :only (chk must has-p rep))
 
 ;; Tenant documents with a required secret token (sequence pk).
 (sc/defschema Doc
@@ -51,17 +52,6 @@
   (:pk code i64 :expose t)
   (:col ws i64 :permit (create) :expose t :index :ordered)
   (:col email str :permit (create update) :expose t))
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label and the error text.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
 
 ;; The framework user-epoch schema (uid, epoch, role).
 (def- ep-schema () -> dbt/TableSchema
@@ -222,12 +212,6 @@
       (match (ac/mvc__admin-edit (dbrow->doc row) (doc-permit-update (core/rawparams-from-pairs (list (cons "title" ""))))
                doc-changeset-update-only doc->dbrow (list "title"))
         ((ac/AdminEditErrors es) (equal (core/fielderr-field (car es)) "title")) (_ nil)))))
-
-;; s repeated n times.
-(def- rep ((s str) (n i64)) -> str (rep-acc s n ""))
-
-;; Accumulating repeat loop.
-(def- rep-acc ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (rep-acc s (fx- n 1) (cat acc s))))
 
 ;; Text of every cell.
 (def- map-cells ((cs (list (pair str str))) (acc (list str))) -> (list str)

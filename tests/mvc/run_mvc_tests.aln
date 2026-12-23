@@ -133,16 +133,6 @@
 (def- success-42 ((r command-result)) -> bool
   (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "42")))
 
-;; Compile the pure native suites at both optimization levels.
-(def- run-suite ((env runner) (name str) (opt str) (failed i64)) -> i64 (!io !exec)
-  (let ((r (alien env nil (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main"))))
-    (report (cat name " " opt) (success-42 r) r failed)))
-
-;; Run a native suite with explicit flags, for suites whose imports rule out --caps none or --strict-types.
-(def- run-suite-flags ((env runner) (name str) (label str) (flags (list str)) (failed i64)) -> i64 (!io !exec)
-  (let ((r (alien env nil (append flags (list "--file" (cat "tests/mvc/" name) "--run" "main")))))
-    (report (cat name " " label) (success-42 r) r failed)))
-
 ;; Build a native suite for aarch64-linux -O2 and run it under qemu-aarch64 ([SKIP], and not counted, without qemu).
 (def- run-suite-a64 ((env runner) (dir str) (qemu (? str)) (name str) (failed i64)) -> i64 (!io !exec)
   (if (null qemu)
@@ -151,16 +141,6 @@
            (built (alien env nil (list "-O2" "--target" "aarch64-linux" "--file" (cat "tests/mvc/" name) "--bin" bin)))
            (r (if (fx= (at built 0) 0) (timed env nil (list qemu bin "--call" "main")) built)))
       (report (cat name " aarch64 -O2 (qemu-aarch64)") (success-42 r) r failed))))
-
-;; Run the R63 privacy, warehouse-projection and AI-prompt regressions in every optimization and GC64K mode.
-(def- run-privacy-r63 ((env runner) (dir str) (qemu (? str)) (failed i64)) -> i64 (!io !exec)
-  (let ((name "privacy_r63_regress_test.aln"))
-    (->> failed
-      (run-suite-flags env name "-O2" (list "-O2"))
-      (run-suite-flags env name "-O1" (list "-O1"))
-      (run-suite-flags env name "-O2 GC64K" (list "-O2" "--gc-size" "65536"))
-      (run-suite-flags env name "-O1 GC64K" (list "-O1" "--gc-size" "65536"))
-      (run-suite-a64 env dir qemu name))))
 
 ;; Parse decimal integer immediately following prefix in text, or -1 if absent.
 (def- extract-gc-int ((text str) (pfx str)) -> i64
@@ -197,14 +177,6 @@
              (ok (and (success-42 rc) (success-42 rb) (success-42 r1k) (fx>= gc-c 0) (fx> gc-b gc-c))))
         (report "mvc_w7_gc_decode_test --gc-size 65536 (GC_COLLECTIONS delta > 0 + 1024-block)" ok rb failed)))))
 
-;; Run one live ACR suite sequentially. Disk fullstack fixtures get a private root through ALIEN_MVC_TEST_DIR.
-(def- run-acr ((env runner) (dir str) (name str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
-  (let* ((root (sh/path-join dir (cat "acr-" opt "-" name))) (made (sys-mkdir root))
-         (r (alien env (list (cons "ALIEN_MVC_TEST_DIR" root)
-                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
-              (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" name ".aln") "--run" "main"))))
-    (report (cat name " --acr " opt) (and made (success-42 r)) r failed)))
-
 ;; Compile the board example and run its real HTTP/SSE self-test.
 (def- run-board ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
   (let* ((root (sh/path-join dir "board")) (made (sys-mkdir root)) (exe (sh/path-join root "board"))
@@ -225,43 +197,9 @@
          (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_saas self-test: PASS"))))
     (report "saas -- --self-test" ok r failed)))
 
-;; Run the Wave 6.5 SaaS integration suite with loopback webhook testing enabled.
-(def- run-w65-saas ((env runner) (dir str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
-  (let* ((root (sh/path-join dir (cat "acr-" opt "-w65-saas"))) (made (sys-mkdir root))
-         (r (alien env (list (cons "ALIEN_MVC_TEST_DIR" root)
-                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production")
-                             (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1"))
-              (list "--acr" "--strict-types" opt "--file" "tests/mvc/mvc_w65_saas_test.aln" "--run" "main"))))
-    (report (cat "mvc_w65_saas_test --acr " opt) (and made (success-42 r)) r failed)))
-
-;; Allow time for the CLI's generated-project, preview and multiple artifact compiler runs.
-(def- run-cli ((env runner) (failed i64)) -> i64 (!io !exec)
-  (let ((r (sh/exec-in-dir (at env 0) nil
-             (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
-               "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln") "")))
-    (report "mvc_cli_test" (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) "AlienMVC CLI: all checks passed")) r failed)))
-
 ;; Stage a fixture only in the runner's private temp directory.
 (def- stage-source ((path str) (text str)) -> str (!fs !try)
   (if (sh/write-atomic path text 384) path (error (cat "Could not write " path))))
-
-;; A build or infrastructure failure is not a pass unless the expected expansion diagnostic is present.
-(def- run-negatives ((env runner) (dir str) (cases (list negative)) (failed i64)) -> i64 (!io !fs !exec !try)
-  (if (null cases) failed
-    (let* ((x (car cases)) (path (stage-source (sh/path-join dir "negative.aln") (at x 1)))
-           (r (alien env nil (list "--caps" "none" "--strict-types" "--file" path "--out-elf" (sh/path-join dir "negative"))))
-           (rc (at r 0))
-           (ok (and (fx> rc 0) (fx< rc 124) (s/contains (cat (at r 1) (at r 2)) (at x 2)))))
-      (run-negatives env dir (cdr cases) (report (at x 0) ok r failed)))))
-
-;; Check each library module is portable without bringing in native session crypto or I/O.
-(def- run-wasm ((env runner) (dir str) (libs (list str)) (failed i64)) -> i64 (!io !fs-ro !exec)
-  (if (null libs) failed
-    (let* ((name (car libs)) (obj (sh/path-join dir (cat name ".wasm")))
-           (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
-                               "--file" (cat "lib/mvc/" name ".aln") "--out-obj" obj)))
-           (ok (and (fx= (at r 0) 0) (sh/file-p obj) (fx> (sh/file-size obj) 0))))
-      (run-wasm env dir (cdr libs) (report (cat "wasm32-web " name ".aln") ok r failed)))))
 
 ;; Run the same aliased module graph through the whole-program compiler and the actual XAO linker.
 (def- run-smoke ((env runner) (dir str) (find str) (failed i64)) -> i64 (!io !fs !exec !try)
@@ -277,48 +215,6 @@
          (built (and (fx= (at objects 0) 0) (not (equal (at objects 1) ""))))
          (linked (s/contains (cat (at xao 1) (at xao 2)) "backend=xao")))
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
-
-;; Keep fixtures, objects and the test signing key private, then remove them.
-
-;; Run one examples/alienpic/mvc/ platform target and check expected output line or 42 exit token.
-(def- run-ap-target ((env runner) (dir str) (label str) (flags (list str)) (file str) (expect str) (failed i64)) -> i64 (!io !exec)
-  (let* ((r (alien env (list (cons "ALIEN_MVC_TEST_DIR" dir)) (append flags (list "--file" file "--run" "main"))))
-         (ok (if (equal expect "42") (success-42 r) (and (fx= (at r 0) 0) (s/contains (at r 1) expect)))))
-    (report label ok r failed)))
-
-;; Exercise all 4 Universal AlienPic platforms (Web, AlienTouch, Desktop, AlienOS) + 4-platform sync E2E.
-(def- run-alienpic-universal ((env runner) (dir str) (failed i64)) -> i64 (!io !exec)
-  (->> failed
-    (run-ap-target env dir
-      "alienpic/mvc/web_app"
-      (list "--acr" "--strict-types" "-O2")
-      "examples/alienpic/mvc/web_app.aln"
-      "[PASS] alienpic/mvc/web_app")
-    (run-ap-target env dir
-      "alienpic/mvc/touch_app"
-      (list "--strict-types" "-O2")
-      "examples/alienpic/mvc/touch_app.aln"
-      "[PASS] alienpic/mvc/touch_app")
-    (run-ap-target env dir
-      "alienpic/mvc/desktop_app"
-      (list "--strict-types" "-O2")
-      "examples/alienpic/mvc/desktop_app.aln"
-      "[PASS] alienpic/mvc/desktop_app")
-    (run-ap-target env dir
-      "alienpic/mvc/alienos_app"
-      (list "-O2")
-      "examples/alienpic/mvc/alienos_app.aln"
-      "[PASS] alienpic/mvc/alienos_app")
-    (run-ap-target env dir
-      "alienpic/mvc/test_universal_alienpic"
-      (list "-O2")
-      "examples/alienpic/mvc/test_universal_alienpic.aln"
-      "42")
-    (run-ap-target env dir
-      "alienpic/mvc/test_privacy_wh_ml"
-      (list "--acr" "-O2")
-      "examples/alienpic/mvc/test_privacy_wh_ml.aln"
-      "ALL PRIVACY+WH+ML TESTS PASSED!")))
 
 ;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
 ;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'neg | 'wasm.

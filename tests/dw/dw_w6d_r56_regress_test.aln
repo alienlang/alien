@@ -71,9 +71,7 @@
 
 ;; truncate[10] of v, or the sentinel 7 when the transform fails (7 is never a truncate[10] result).
 (def trunc10 ((v i64)) -> i64
-  (match (ie/dw-iceberg-apply-transform-i64 (ie/IcePartTruncate 10) v)
-    ((res/Ok r) r)
-    ((res/Err _) 7)))
+  (res/result-unwrap-or (ie/dw-iceberg-apply-transform-i64 (ie/IcePartTruncate 10) v) 7))
 
 ;; Results below DW-I61-MIN fail instead of wrapping to huge positive values; exact results stay Ok.
 (def truncate-edges () -> bool

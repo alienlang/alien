@@ -15,7 +15,8 @@
 ;;;   GC64K) == Wasm32 (wasm32-wasi via node) == alien-eval, plus Darwin/Win64 object compiles.
 
 (import sh :as sh)
-(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (first-line))
 
 ;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -23,12 +24,6 @@
     (if (fx= (nth 0 r) 0)
       (nth 1 r)
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
-
-;; Extracts the first trimmed output line from command stdout.
-(def- first-line ((out str)) -> str
-  (let* ((t0 (s/trim out))
-         (nl (string-find t0 "\n" 0)))
-    (if (fx< nl 0) t0 (sub t0 0 nl))))
 
 ;; Core portable test program Part 1: string/SIMD equality, bytes-scan-atom 0..255, and !strbuf.
 (def- src-core-part1 () -> str
@@ -382,9 +377,7 @@
              (js (sh/path-join td "run_wasi.js"))
              (want "(71 259 627 2 233)")
              (qemu (or (sh/find-qemu-aarch64)
-                       (let ((h (sh/getenv "HOME")))
-                         (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                           (cat h "/bin/qemu-aarch64") nil))))
+                       (safe-home-exe (list "bin/qemu-aarch64"))))
              (node-bin (sh/which "node")))
         (write-file core-aln (cat (src-core-part1) (src-core-part2) (src-core-part3) (src-core-part4)))
         (write-file stress-aln (src-host-stress))

@@ -40,6 +40,7 @@
 (import mvc.telemetry_core :as tc)
 (import mvc.prod :as prod)
 (import mvc.test_acr :as http)
+(import mvc_test_kit :only (chk must has-p sleep-ms ok-p))
 
 ;; Caller-free marker table: sequence pk, an ordered owner index, Unix-seconds expiry and a validated label.
 (sc/defschema Marker
@@ -54,22 +55,6 @@
   (:table-id 41)
   (:pk code i64 :expose t)
   (:col name str :permit (create) :expose t))
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label and the error text.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
-
-;; Sleep ms milliseconds cooperatively.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Keyset read: bt/ord-range-after, st/db-index-range-after and SubIndexRangeAfter
@@ -190,10 +175,6 @@
 ;; True iff r failed with an error message containing needle.
 (def- (err-has-p a) ((r (res/Result a core/RepoErr)) (needle str)) -> bool
   (match r ((res/Ok _) nil) ((res/Err e) (has-p (core/repo-err-msg e) needle))))
-
-;; True iff r succeeded.
-(def- (ok-p a) ((r (res/Result a core/RepoErr))) -> bool
-  (match r ((res/Ok _) t) ((res/Err _) nil)))
 
 ;; Label of marker pk as stored.
 (def- label-of ((repo mdl/MvcRepo) (pk i64)) -> str (!io !actors)

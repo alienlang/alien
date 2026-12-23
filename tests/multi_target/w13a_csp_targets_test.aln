@@ -11,14 +11,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+(import runner_fixtures :only (command-v-or-home))
+(import mt_test_helpers :only (env-or find-a64-objdump join-path sh-out))
 
 ;; Prints one PASS/FAIL line and returns its failure count.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
@@ -26,20 +20,9 @@
   (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 600 "..."))))
   (if ok 0 1))
 
-;; Output of `/bin/sh -c cmd` (stdout, trimmed).
-(def- sh-out ((cmd str)) -> str !exec
-  (s/trim (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" cmd) "") 1)))
-
-;; A qemu-aarch64 binary on PATH or in the user bin directories, or "".
-(def- find-qemu () -> str !exec
-  (sh-out (cat "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; "
-               "for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do "
-               "if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
-
-;; An objdump that disassembles AArch64 ELF, or "".
-(def- find-objdump () -> str !exec
-  (sh-out (cat "for b in objdump aarch64-linux-gnu-objdump llvm-objdump; do if command -v \"$b\" >/dev/null 2>&1; then "
-               "if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")))
+;; A qemu-aarch64 binary on PATH or in the vetted user bin directories, or "".
+(def- find-qemu () -> str (!fs-ro !exec)
+  (command-v-or-home "qemu-aarch64" (list ".local/bin/qemu-aarch64" "bin/qemu-aarch64")))
 
 ;; The stress kernel: strings and bignums live across cold slow paths in loops, and a vector walk with an overflowing sum.
 (def- kernel () -> str
@@ -98,7 +81,7 @@
          (src (join-path work "csp_stress.aln"))
          (_w (write-file src (kernel)))
          (f-obj (check-objs alien work src (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios") 0))
-         (od (find-objdump))
+         (od (find-a64-objdump))
          (f-site (if (fx= (len od) 0)
                    (progn (print "[SKIP] cold-safepoint site scan: AArch64 objdump not found") 0)
                    (check-sites od work (list "aarch64-linux" "aarch64-linux-android") 0)))

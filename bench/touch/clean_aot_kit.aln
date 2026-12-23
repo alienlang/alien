@@ -1,0 +1,441 @@
+;;; bench/touch/clean_aot_kit.aln -- Shared helpers for the clean-AOT compile and
+;;; 1-line edit benchmark harnesses: strict Android DEX structure validation,
+;;; self-check DEX fixture builders, JSON string quoting, vetted `$HOME` toolchain lookups, and small list/string
+;;; utilities.
+
+(module clean_aot_kit
+  (import sh :as sh)
+  (export load-u32le dex-table-ok? dex-map-sdat-span parse-dex-string-starts mutf8-lt?
+          validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr
+          make-dex-fixture-2str ins-sorted sort-i64 json-str join-sep replace-once split-byte split-lines
+          home-path home-exe env-or-home-exe sdk-exe)
+
+  ;; Read a 16-bit little-endian integer from bytes s at offset off.
+  (def- load-u16le ((s str) (off i64)) -> i64
+    (+ (byte s off) (* 256 (byte s (+ off 1)))))
+
+  ;; Read a 32-bit little-endian integer from bytes s at offset off.
+  (def load-u32le ((s str) (off i64)) -> i64
+    (+ (byte s off) (* 256 (byte s (+ off 1)))
+       (* 65536 (byte s (+ off 2))) (* 16777216 (byte s (+ off 3)))))
+
+  ;; Compute Adler-32 over s[i..n) for DEX header checksum validation.
+  (def- adler32-loop ((s str) (i i64) (n i64) (a i64) (b i64)) -> i64
+    (if (>= i n)
+      (+ (* b 65536) a)
+      (let* ((a1 (mod (+ a (byte s i)) 65521))
+             (b1 (mod (+ b a1) 65521)))
+        (adler32-loop s (+ i 1) n a1 b1))))
+
+  ;; Check whether a 3-byte DEX version string is a supported 112-byte-header DEX format version.
+  (def- valid-dex-version? ((v str)) -> bool
+    (or (equal v "035") (equal v "037") (equal v "038")
+        (equal v "039") (equal v "040")))
+
+  ;; Return the minimum encoded byte size per item for an official DEX map_list type code, or 0 if unknown.
+  (def- dex-map-min-item-bytes ((tp i64)) -> i64
+    (cond
+      ((= tp 0) 112)
+      ((or (= tp 1) (= tp 2) (= tp 7)) 4)
+      ((= tp 3) 12)
+      ((or (= tp 4) (= tp 5) (= tp 8)) 8)
+      ((= tp 6) 32)
+      ((and (>= tp 4096) (<= tp 4099)) 4)
+      ((= tp 8192) 4)
+      ((or (= tp 8193) (= tp 8198)) 16)
+      ((or (= tp 8194) (= tp 8196)) 2)
+      ((= tp 8195) 3)
+      ((or (= tp 8197) (= tp 61440)) 1)
+      (t 0)))
+
+  ;; Verify a DEX map_list item matches header-indexed table counts/offsets and fits within section bounds.
+  (def- dex-map-item-ok? ((dex str) (tp i64) (sz i64) (ioff i64) (n i64)
+                          (map-off i64) (data-off i64) (data-end i64)) -> bool
+    (let* ((min-b (dex-map-min-item-bytes tp))
+           (sec-end (if (>= tp 4096) data-end n))
+           (in-sec (if (>= tp 4096)
+                     (and (>= ioff data-off) (< ioff data-end))
+                     (and (>= ioff 0) (< ioff n))))
+           (fits (and (> min-b 0) in-sec (<= sz (/ (- sec-end ioff) min-b)))))
+      (and fits
+           (cond
+             ((= tp 0) (and (= sz 1) (= ioff 0)))
+             ((= tp 4096) (and (= sz 1) (= ioff map-off)))
+             ((= tp 1) (and (= sz (load-u32le dex 56)) (= ioff (load-u32le dex 60))))
+             ((= tp 2) (and (= sz (load-u32le dex 64)) (= ioff (load-u32le dex 68))))
+             ((= tp 3) (and (= sz (load-u32le dex 72)) (= ioff (load-u32le dex 76))))
+             ((= tp 4) (and (= sz (load-u32le dex 80)) (= ioff (load-u32le dex 84))))
+             ((= tp 5) (and (= sz (load-u32le dex 88)) (= ioff (load-u32le dex 92))))
+             ((= tp 6) (and (= sz (load-u32le dex 96)) (= ioff (load-u32le dex 100))))
+             ((= tp 8194) (= sz (load-u32le dex 56)))
+             (t t)))))
+
+  ;; Verify all nonempty DEX header tables appear in map_list and no empty optional table appears.
+  (def- dex-map-complete? ((dex str) (seen (map i64 bool))) -> bool
+    (and (has seen 0)
+         (has seen 4096)
+         (has seen 1)
+         (has seen 2)
+         (has seen 6)
+         (has seen 8194)
+         (eq (has seen 3) (> (load-u32le dex 72) 0))
+         (eq (has seen 4) (> (load-u32le dex 80) 0))
+         (eq (has seen 5) (> (load-u32le dex 88) 0))))
+
+  ;; Validate ordered non-overlapping DEX map_list entries and return (sdat-start . sdat-end) or (-1 . -1).
+  (def- validate-dex-map-loop ((dex str) (base i64) (i i64) (cnt i64) (n i64)
+                               (map-off i64) (data-off i64) (data-end i64)
+                               (prev-end i64) (seen (map i64 bool))
+                               (sdat-start i64) (sdat-end i64) (prev-sdat bool)) -> (pair i64 i64)
+    (if (>= i cnt)
+      (if (dex-map-complete? dex seen)
+        (cons sdat-start (if prev-sdat data-end sdat-end))
+        (cons -1 -1))
+      (let* ((p (+ base (* i 12)))
+             (tp (load-u16le dex p))
+             (unused (load-u16le dex (+ p 2)))
+             (sz (load-u32le dex (+ p 4)))
+             (ioff (load-u32le dex (+ p 8)))
+             (min-b (dex-map-min-item-bytes tp))
+             (sec-end (if (>= tp 4096) data-end n)))
+        (if (and (= unused 0)
+                 (> sz 0)
+                 (> min-b 0)
+                 (not (has seen tp))
+                 (>= ioff prev-end)
+                 (dex-map-item-ok? dex tp sz ioff n map-off data-off data-end))
+          (let* ((item-bytes (if (= tp 4096) (+ 4 (* cnt 12)) (* sz min-b)))
+                 (next-end (+ ioff item-bytes))
+                 (n-sdat-start (if (= tp 8194) ioff sdat-start))
+                 (n-sdat-end (if prev-sdat ioff sdat-end)))
+            (if (<= next-end sec-end)
+              (validate-dex-map-loop dex base (+ i 1) cnt n map-off data-off data-end
+                                     next-end (put seen tp t) n-sdat-start n-sdat-end (= tp 8194))
+              (cons -1 -1)))
+          (cons -1 -1)))))
+
+  ;; Decode an unsigned LEB128 integer within [p, lim), returning (next-pos . value) or (-1 . 0).
+  (def- decode-uleb128 ((dex str) (p i64) (lim i64) (shift i64) (steps i64) (acc i64)) -> (pair i64 i64)
+    (if (or (>= p lim) (>= steps 5))
+      (cons -1 0)
+      (let ((b (byte dex p)))
+        (if (and (= steps 4) (>= b 16))
+          (cons -1 0)
+          (let ((val (+ acc (* (mod b 128) shift))))
+            (if (< b 128)
+              (cons (+ p 1) val)
+              (decode-uleb128 dex (+ p 1) lim (* shift 128) (+ steps 1) val)))))))
+
+  ;; Verify NUL-terminated canonical MUTF-8 bytes in [p, lim) have want UTF-16 code units; return byte after NUL or -1.
+  (def- validate-mutf8-end ((dex str) (p i64) (lim i64) (units i64) (want i64)) -> i64
+    (if (>= p lim)
+      -1
+      (let ((b (byte dex p)))
+        (cond
+          ((= b 0) (if (= units want) (+ p 1) -1))
+          ((< b 128) (validate-mutf8-end dex (+ p 1) lim (+ units 1) want))
+          ((and (>= b 192) (< b 224))
+           (if (< (+ p 1) lim)
+             (let ((b1 (byte dex (+ p 1))))
+               (if (and (= (/ b1 64) 2)
+                        (or (and (= b 192) (= b1 128)) (>= b 194)))
+                 (validate-mutf8-end dex (+ p 2) lim (+ units 1) want)
+                 -1))
+             -1))
+          ((and (>= b 224) (< b 240))
+           (if (< (+ p 2) lim)
+             (let ((b1 (byte dex (+ p 1))) (b2 (byte dex (+ p 2))))
+               (if (and (= (/ b1 64) 2) (= (/ b2 64) 2)
+                        (or (> b 224) (>= b1 160)))
+                 (validate-mutf8-end dex (+ p 3) lim (+ units 1) want)
+                 -1))
+             -1))
+          (t -1)))))
+
+  ;; Return true if every byte in dex[p..lim) is zero (section alignment padding).
+  (def- all-zeros? ((dex str) (p i64) (lim i64)) -> bool
+    (cond
+      ((>= p lim) t)
+      ((= (byte dex p) 0) (all-zeros? dex (+ p 1) lim))
+      (t nil)))
+
+  ;; Parse all rem physical string_data_items in [p, sdat-end), returning (ok . start-to-payload-map).
+  (def parse-dex-string-starts ((dex str) (p i64) (sdat-end i64) (rem i64)
+                                 (starts (map i64 i64))) -> (pair bool (map i64 i64))
+    (cond
+      ((<= rem 0)
+       (cons (and (<= p sdat-end) (all-zeros? dex p sdat-end)) starts))
+      ((>= p sdat-end) (cons nil starts))
+      (t
+       (let* ((u (decode-uleb128 dex p sdat-end 1 0 0))
+              (p1 (car u))
+              (decl-len (cdr u)))
+         (if (< p1 0)
+           (cons nil starts)
+           (let ((next-p (validate-mutf8-end dex p1 sdat-end 0 decl-len)))
+             (if (> next-p p1)
+               (parse-dex-string-starts dex next-p sdat-end (- rem 1) (put starts p p1))
+               (cons nil starts))))))))
+
+  ;; Decode one validated canonical MUTF-8 UTF-16 code unit at p, returning (next-pos . unit) or (-1 . 0) at NUL.
+  (def- decode-mutf8-unit ((dex str) (p i64)) -> (pair i64 i64)
+    (let ((b (byte dex p)))
+      (cond
+        ((= b 0) (cons -1 0))
+        ((< b 128) (cons (+ p 1) b))
+        ((< b 224)
+         (cons (+ p 2) (+ (* (mod b 32) 64) (mod (byte dex (+ p 1)) 64))))
+        (t
+         (cons (+ p 3)
+               (+ (* (mod b 16) 4096)
+                  (+ (* (mod (byte dex (+ p 1)) 64) 64)
+                     (mod (byte dex (+ p 2)) 64))))))))
+
+  ;; Return true if validated canonical MUTF-8 string at pa is strictly less than string at pb in UTF-16 order.
+  (def mutf8-lt? ((dex str) (pa i64) (pb i64)) -> bool
+    (let ((ua (decode-mutf8-unit dex pa))
+          (ub (decode-mutf8-unit dex pb)))
+      (cond
+        ((< (car ua) 0) (>= (car ub) 0))
+        ((< (car ub) 0) nil)
+        ((< (cdr ua) (cdr ub)) t)
+        ((> (cdr ua) (cdr ub)) nil)
+        (t (mutf8-lt? dex (car ua) (car ub))))))
+
+  ;; Validate every DEX string_ids entry references a distinct physical string_data_item in strict UTF-16 order.
+  (def- validate-dex-strings-loop ((dex str) (str-off i64) (i i64) (cnt i64)
+                                   (starts (map i64 i64)) (seen (map i64 bool))
+                                   (prev-p1 i64)) -> bool
+    (if (>= i cnt)
+      t
+      (let ((sdoff (load-u32le dex (+ str-off (* i 4)))))
+        (if (or (not (has starts sdoff)) (has seen sdoff))
+          nil
+          (let ((cur-p1 (get starts sdoff)))
+            (if (or (< prev-p1 0) (mutf8-lt? dex prev-p1 cur-p1))
+              (validate-dex-strings-loop dex str-off (+ i 1) cnt starts (put seen sdoff t) cur-p1)
+              nil))))))
+
+  ;; Verify a required non-empty 4-byte-aligned DEX table lies within [112, n].
+  (def dex-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
+    (and (> cnt 0) (>= off 112) (< off n) (= (mod off 4) 0) (<= cnt (/ (- n off) elem-bytes))))
+
+  ;; Verify an optional 4-byte-aligned DEX header table is either (0, 0) or strictly within [112, n].
+  (def- dex-opt-table-ok? ((cnt i64) (off i64) (elem-bytes i64) (n i64)) -> bool
+    (if (= cnt 0)
+      (= off 0)
+      (dex-table-ok? cnt off elem-bytes n)))
+
+  ;; Validate DEX map_list bounds and return (sdat-start . sdat-end) or (-1 . -1).
+  (def dex-map-sdat-span ((dex str) (n i64) (map-off i64) (data-off i64) (data-end i64)) -> (pair i64 i64)
+    (if (and (>= map-off data-off) (= (mod map-off 4) 0) (<= (+ map-off 4) data-end))
+      (let ((msz (load-u32le dex map-off)))
+        (if (and (> msz 0) (<= msz 64) (<= (+ map-off 4 (* msz 12)) data-end))
+          (validate-dex-map-loop dex (+ map-off 4) 0 msz n map-off data-off data-end
+                                 0 (map) -1 -1 nil)
+          (cons -1 -1)))
+      (cons -1 -1)))
+
+  ;; Validate DEX magic, supported 112-byte-header version, Adler-32, ordered map, and string tables.
+  (def validate-dex-bytes ((dex str) (label str)) -> i64
+    (let ((n (len dex)))
+      (if (and (>= n 112)
+               (equal (sub dex 0 4) "dex\n")
+               (valid-dex-version? (sub dex 4 7))
+               (= (byte dex 7) 0)
+               (= (load-u32le dex 32) n)
+               (= (load-u32le dex 36) 112)
+               (= (load-u32le dex 40) 305419896)
+               (= (load-u32le dex 8) (adler32-loop dex 12 n 1 0)))
+        (let* ((map-off (load-u32le dex 52))
+               (str-cnt (load-u32le dex 56))
+               (str-off (load-u32le dex 60))
+               (str-ok (dex-table-ok? str-cnt str-off 4 n))
+               (typ-ok (dex-table-ok? (load-u32le dex 64) (load-u32le dex 68) 4 n))
+               (pro-ok (dex-opt-table-ok? (load-u32le dex 72) (load-u32le dex 76) 12 n))
+               (fld-ok (dex-opt-table-ok? (load-u32le dex 80) (load-u32le dex 84) 8 n))
+               (mth-ok (dex-opt-table-ok? (load-u32le dex 88) (load-u32le dex 92) 8 n))
+               (cls-ok (dex-table-ok? (load-u32le dex 96) (load-u32le dex 100) 32 n))
+               (data-sz (load-u32le dex 104))
+               (data-off (load-u32le dex 108))
+               (data-end (+ data-off data-sz))
+               (data-ok (and (> data-sz 0) (>= data-off 112) (= (mod data-off 4) 0)
+                             (= (mod data-sz 4) 0) (<= data-end n)))
+               (sdat-span (if data-ok (dex-map-sdat-span dex n map-off data-off data-end) (cons -1 -1)))
+               (sdat-start (car sdat-span))
+               (sdat-end (cdr sdat-span))
+               (sdat-ok (and (>= sdat-start data-off) (> sdat-end sdat-start) (<= sdat-end data-end)
+                             str-ok typ-ok pro-ok fld-ok mth-ok cls-ok data-ok))
+               (parsed (if sdat-ok
+                         (parse-dex-string-starts dex sdat-start sdat-end str-cnt (map))
+                         (cons nil (map)))))
+          (if (and (car parsed)
+                   (validate-dex-strings-loop dex str-off 0 str-cnt (cdr parsed) (map) -1))
+            0
+            (error (cat label ": invalid DEX section, map, or string table layout"))))
+        (error (cat label ": invalid DEX magic, version, header, or Adler-32 checksum")))))
+
+
+  ;; Push a 32-bit little-endian integer into a strbuf for self-check DEX fixtures.
+  (def- push-u32le ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (mod v 256))
+          (mod (/ v 256) 256))
+        (mod (/ v 65536) 256))
+      (mod (/ v 16777216) 256)))
+
+  ;; Push a sequence of 32-bit little-endian values into a strbuf.
+  (def push-u32le-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-u32le-list (push-u32le sb (car xs)) (cdr xs))))
+
+  ;; Push n zero bytes into a strbuf.
+  (def push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (- n 1))))
+
+  ;; Push raw byte values from a list into a strbuf.
+  (def- push-byte-list ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) sb (push-byte-list (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Wrap a DEX payload tail (bytes 12..end) with magic, version, and Adler-32 checksum.
+  (def wrap-dex-hdr ((ver str) (tail str)) -> str
+    (let* ((ck (adler32-loop tail 0 (len tail) 1 0))
+           (hdr (strbuf-to-str
+                  (push-u32le
+                    (strbuf-push-byte!
+                      (strbuf-push-byte!
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 12) 100) 101) 120) 10)
+                              (byte ver 0)) (byte ver 1)) (byte ver 2)) 0)
+                    ck))))
+      (cat hdr tail)))
+
+  ;; Build a 272-byte 2-string DEX fixture with explicit string_ids offsets and raw string_data bytes.
+  (def make-dex-fixture-2str ((str0-off i64) (str1-off i64) (sdat-bytes (list i64))) -> str
+    (let* ((fields (list 272 112 305419896 0 0 196
+                         2 112 1 120 0 0 0 0 0 0 1 124 116 156
+                         str0-off str1-off 0 0 0 0 0 0 0 0 0))
+           (map-items (list 6 0 1 0 1 2 112 2 1 120 6 1 124 8194 2 156 4096 1 196))
+           (tail (strbuf-to-str
+                   (push-u32le-list
+                     (push-zeros
+                       (push-byte-list
+                         (push-u32le-list (push-zeros (strbuf-new 272) 20) fields)
+                         sdat-bytes)
+                       (- 40 (len sdat-bytes)))
+                     map-items))))
+      (wrap-dex-hdr "038" tail)))
+
+  ;; Insert an i64 sample into an ascending sorted list (O(n): only for the fixed 2-5 trial loops).
+  (def ins-sorted ((x i64) (xs (list i64))) -> (list i64)
+    (cond
+      ((null xs) (list x))
+      ((<= x (car xs)) (cons x xs))
+      (t (cons (car xs) (ins-sorted x (cdr xs))))))
+
+  ;; Merge ascending lists `a` and `b` behind the reversed prefix `acc`, tail-recursively.
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (if (null acc) b (merge-i64 a (cons (car acc) b) (cdr acc))))
+      ((null b) (merge-i64 nil a acc))
+      ((<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+
+  ;; One pass merging adjacent sorted runs pairwise.
+  (def- merge-runs-pass ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-runs-pass (cddr runs) (cons (merge-i64 (car runs) (cadr runs) nil) acc)))))
+
+  ;; Merge sorted runs pairwise until at most one remains.
+  (def- merge-runs ((runs (list (list i64)))) -> (list i64)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (merge-runs (merge-runs-pass runs nil)))))
+
+  ;; Singleton runs of `xs` prepended onto `acc`.
+  (def- i64-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null xs) acc (i64-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Sort i64 samples ascending in O(n log n) time and O(1) stack, merged into the already sorted `acc`.
+  (def sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (merge-i64 (merge-runs (i64-runs xs nil)) acc nil))
+
+  ;; Escape quotes, backslashes, and newlines for JSON string serialization.
+  (def- json-esc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (cond
+          ((= b 34) (json-esc-loop s (+ i 1) n (cons "\\\"" acc)))
+          ((= b 92) (json-esc-loop s (+ i 1) n (cons "\\\\" acc)))
+          ((= b 10) (json-esc-loop s (+ i 1) n (cons "\\n" acc)))
+          ((= b 13) (json-esc-loop s (+ i 1) n acc))
+          (t (json-esc-loop s (+ i 1) n (cons (bytes-byte b) acc)))))))
+
+  ;; Quote an emitted JSON string.
+  (def json-str ((s str)) -> str
+    (cat "\"" (json-esc-loop s 0 (len s) nil) "\""))
+
+  ;; Join strings with a separator in one O(total length) concatenation.
+  (def join-sep ((xs (list str)) (sep str)) -> str
+    (if (null xs) "" (bytes-concat (join-sep-parts (cdr xs) sep (list (car xs))))))
+
+  ;; Pieces of the join in order: rev (reversed so far) extended by sep and x for each x in xs.
+  (def- join-sep-parts ((xs (list str)) (sep str) (rev (list str))) -> (list str)
+    (if (null xs) (reverse rev) (join-sep-parts (cdr xs) sep (cons (car xs) (cons sep rev)))))
+
+  ;; Replace the first occurrence of needle in hay with repl.
+  (def replace-once ((hay str) (needle str) (repl str) (i i64)) -> str
+    (let ((nh (len hay)) (nn (len needle)))
+      (cond
+        ((> (+ i nn) nh) hay)
+        ((equal (sub hay i (+ i nn)) needle)
+         (cat (sub hay 0 i) repl (sub hay (+ i nn) nh)))
+        (t (replace-once hay needle repl (+ i 1))))))
+
+  ;; Split s[i..n) on single byte d, keeping empty fields.
+  (def split-byte ((s str) (d i64) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((>= i n) (reverse (cons (sub s start n) acc)))
+      ((= (byte s i) d) (split-byte s d (+ i 1) n (+ i 1) (cons (sub s start i) acc)))
+      (t (split-byte s d (+ i 1) n start acc))))
+
+  ;; Split newline-separated string into non-empty lines.
+  (def split-lines ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((>= i n) (reverse (if (> n start) (cons (sub s start n) acc) acc)))
+      ((= (byte s i) 10)
+       (let ((ln (sub s start i)))
+         (split-lines s (+ i 1) n (+ i 1) (if (> (len ln) 0) (cons ln acc) acc))))
+      (t (split-lines s (+ i 1) n start acc))))
+
+  ;; `$HOME/rel` when HOME is set and absolute, else "".
+  (def home-path ((rel str)) -> str !exec
+    (let ((home (sh/getenv "HOME")))
+      (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)))
+        ""
+        (sh/path-join home rel))))
+
+  ;; `$HOME/rel` when HOME is absolute and the file passes sh/safe-exe-p, else "" with a [SKIP] line.
+  (def home-exe ((rel str)) -> str (!io !fs-ro !exec)
+    (let ((p (home-path rel)))
+      (if (and (fx> (len p) 0) (sh/safe-exe-p p))
+        p
+        (progn (print-err (cat "[SKIP] no vetted executable at $HOME/" rel)) ""))))
+
+  ;; Env `var` when set, else `home-exe` of `rel`.
+  (def env-or-home-exe ((var str) (rel str)) -> str (!io !fs-ro !exec)
+    (let ((v (sh/getenv var)))
+      (if (null v) (home-exe rel) v)))
+
+  ;; SDK executable `rel` under a set `$ANDROID_SDK_ROOT`, else a vetted copy under `$HOME/.local/android-sdk`.
+  (def sdk-exe ((rel str)) -> str (!io !fs-ro !exec)
+    (let ((root (sh/getenv "ANDROID_SDK_ROOT")))
+      (if (null root)
+        (home-exe (cat ".local/android-sdk/" rel))
+        (cat root (cat "/" rel))))))

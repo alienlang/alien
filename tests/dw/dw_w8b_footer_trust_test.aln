@@ -28,6 +28,7 @@
 (import dw.aql_exec_vec :as avec)
 (import dw.aql_exec_fast :as sf)
 (import dw.ref_eval :as ref)
+(import dw_test_helpers :as th)
 
 ;; Footer lies, combined as a bit mask: dictionary-only encoding_stats, statistics.null_count = 0, statistics
 ;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely. LIE-RG1-ONLY applies the others to
@@ -54,9 +55,7 @@
 
 ;; Schema "t" from (name type nullable) column triples.
 (def- schema-of ((cols (list s/DwColDef))) -> s/DwSchema
-  (match (s/dw-make-schema "t" (s/dw-pvec-from-list cols) (pvec-empty))
-    ((res/Ok sc) sc)
-    ((res/Err _) (error "schema"))))
+  (th/ok-or-die (s/dw-make-schema "t" (s/dw-pvec-from-list cols) (pvec-empty)) "schema"))
 
 ;; Statistics st with min/max (6/5, legacy 2/1) replaced by the encoded bounds lo and hi.
 (def- narrow-stats ((st (map i64 tc/Compact)) (lo str) (hi str)) -> (map i64 tc/Compact)
@@ -449,13 +448,11 @@
     (all-ok (list (star-extreme-p "star join dim.seg in {DW-I61-MIN, DW-I61-MAX}"
                                   (list (kv-row 1 (s/DwValI64 lo)) (kv-row 2 (s/DwValI64 hi)))
                                   (list (kv-row 1 (s/DwValF64 1.0)) (kv-row 2 (s/DwValF64 2.0)) (kv-row 1 (s/DwValF64 3.0))
-                                        (kv-row 3 (s/DwValF64 4.0)))
-                                  2)
+                                        (kv-row 3 (s/DwValF64 4.0))) 2)
                   (star-extreme-p "star join dim.dk in {DW-I61-MIN, 0}"
                                   (list (kv-row lo (s/DwValI64 1)) (kv-row 0 (s/DwValI64 2)))
                                   (list (kv-row lo (s/DwValF64 1.0)) (kv-row 0 (s/DwValF64 2.0)) (kv-row 0 (s/DwValF64 3.0))
-                                        (kv-row 5 (s/DwValF64 4.0)))
-                                  2)))))
+                                        (kv-row 5 (s/DwValF64 4.0))) 2)))))
 
 ;; Encode a minimal Thrift Compact V1 PLAIN DataPage PageHeader with given raw/comp sizes and num_values.
 (def- mk-v1-plain-ph ((raw i64) (csz i64) (nv i64)) -> str
@@ -528,9 +525,7 @@
                      (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI64) trail-page ch-i64 2))))
          ;; 3. NEON-M3: FileMetaData.num_rows != sum(RowGroup.num_rows) rejected by fast footer parser
          (sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
-         (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
-                                              (s/dw-pvec-from-list (list (s/DwValF32 -1.25)))
-                                              (s/dw-pvec-from-list (list (s/DwValF32 4.0))))))
+         (rows-f32 (th/rows-pvec (list (list (s/DwValF32 2.5)) (list (s/DwValF32 -1.25)) (list (s/DwValF32 4.0)))))
          (tbl-f32 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc32 rows-f32 0))
          (pq-f32 (match (cpq/dw-table->parquet tbl-f32 (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc f32"))))
          (n-f32 (len pq-f32))
@@ -575,10 +570,9 @@
 (def- test-q6-repeated-float-bounds ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
   (let* ((sc (schema-of (list (s/make-dwcoldef "dt" (s/DwI32) nil) (s/make-dwcoldef "qty" (s/DwI32) nil)
                               (s/make-dwcoldef "ep" (s/DwF64) nil) (s/make-dwcoldef "dc" (s/DwF64) nil))))
-         (rows (s/dw-pvec-from-list
-                 (list (s/dw-pvec-from-list (list (s/DwValI32 10) (s/DwValI32 5) (s/DwValF64 100.0) (s/DwValF64 0.06)))
-                       (s/dw-pvec-from-list (list (s/DwValI32 12) (s/DwValI32 5) (s/DwValF64 200.0) (s/DwValF64 0.08)))
-                       (s/dw-pvec-from-list (list (s/DwValI32 15) (s/DwValI32 5) (s/DwValF64 300.0) (s/DwValF64 0.09))))))
+         (rows (th/rows-pvec (list (list (s/DwValI32 10) (s/DwValI32 5) (s/DwValF64 100.0) (s/DwValF64 0.06))
+                                   (list (s/DwValI32 12) (s/DwValI32 5) (s/DwValF64 200.0) (s/DwValF64 0.08))
+                                   (list (s/DwValI32 15) (s/DwValI32 5) (s/DwValF64 300.0) (s/DwValF64 0.09)))))
          (fpt (write-pq dir "q6_rep.parquet" sc rows 10 0))
          (q1 "(query :from t :where (and (>= dt 10) (<= dt 20) (>= dc 0.08) (>= dc 0.05) (<= dc 0.10) (< qty 24)) :select ((sum (* ep dc))))")
          (q2 "(query :from t :where (and (>= dt 10) (<= dt 20) (>= dc 0.05) (<= dc 0.06) (<= dc 0.10) (< qty 24)) :select ((sum (* ep dc))))"))
@@ -589,9 +583,7 @@
 ;; dw-parquet-open-footer-io and dw-parquet-query-file-stats (including footer-only COUNT(*) aggregation).
 (def- test-footer-num-rows-mismatch ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
   (let* ((sc32 (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil))))
-         (rows-f32 (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValF32 2.5)))
-                                              (s/dw-pvec-from-list (list (s/DwValF32 -1.25)))
-                                              (s/dw-pvec-from-list (list (s/DwValF32 4.0))))))
+         (rows-f32 (th/rows-pvec (list (list (s/DwValF32 2.5)) (list (s/DwValF32 -1.25)) (list (s/DwValF32 4.0)))))
          (tbl-f32 (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc32 rows-f32 0))
          (pq-f32 (match (cpq/dw-table->parquet tbl-f32 (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc f32"))))
          (n-f32 (len pq-f32))
@@ -612,10 +604,6 @@
                     (match r-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))))
     (all-ok (list c1 c2))))
 
-;; Repeat string s k times.
-(def- rep-str-r487 ((s str) (k i64) (acc str)) -> str
-  (if (fx<= k 0) acc (rep-str-r487 s (fx- k 1) (cat acc s))))
-
 ;; R487: Verify meta-agg-one exactness on >64B StrZone, wide IntZone/FltZone, -0.0, LIE-NO-STATS on-disk MIN/MAX,
 ;; and duplicate Parquet dictionary page deduplication into bijective ChunkStrDict.
 (def- test-r487-zone-and-dict ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
@@ -623,7 +611,7 @@
          (cfg (s/dw-default-config))
          ;; 1. >64-byte StrZone MIN/MAX must return exact 65-byte string, not truncated/incremented 64-byte StrZone bound.
          (sc-s (schema-of (list (s/make-dwcoldef "s" (s/DwStrView) nil))))
-         (s65 (rep-str-r487 "a" 65 ""))
+         (s65 (th/repeat-str "a" 65))
          (tbl-s (c/dw-build-table-from-rows sbbf sc-s
                   (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValStr s65))))) 0))
          (aggs-s (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggMin) 0 nil "mn")
@@ -661,9 +649,8 @@
          ;; 4. Duplicate strings in a Parquet dictionary page must be deduplicated into a bijective ChunkStrDict.
          (sc-d (schema-of (list (s/make-dwcoldef "s" (s/DwStrDict) nil))))
          (rows-d (s/dw-pvec-from-list
-                   (list (s/dw-pvec-from-list (list (s/DwValStr "aaaaa")))
-                         (s/dw-pvec-from-list (list (s/DwValStr "bbbbb")))
-                         (s/dw-pvec-from-list (list (s/DwValStr "aaaaa"))))))
+                   (th/row-list (list (list (s/DwValStr "aaaaa")) (list (s/DwValStr "bbbbb"))
+                                      (list (s/DwValStr "aaaaa"))))))
          (tbl-d (c/dw-build-table-from-rows sbbf sc-d rows-d 0))
          (pq-d0 (match (cpq/dw-table->parquet tbl-d (cpq/PQ-CODEC-NONE) 10) ((res/Ok b) b) ((res/Err _) (error "enc d"))))
          (pos-b (string-find pq-d0 "bbbbb" 0))
@@ -840,13 +827,9 @@
 
 ;; End-to-end Parquet Q6 T=1 == T=2 == T=8 parity regression on a 9-RG file with [1e16, -1e16, 1.0] cancellation!
 (def- test-parquet-q6-worker-parity ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
-  (let* ((sc (match (s/dw-make-schema "li"
-                      (s/dw-pvec-from-list (list (s/make-dwcoldef "sd" (s/DwI32) nil)
-                                                 (s/make-dwcoldef "qty" (s/DwI32) nil)
-                                                 (s/make-dwcoldef "ep" (s/DwF64) nil)
-                                                 (s/make-dwcoldef "disc" (s/DwF64) nil)))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err _) (error "sc-pq6"))))
+  (let* ((sc (th/schema-or-die "li" (list (s/make-dwcoldef "sd" (s/DwI32) nil) (s/make-dwcoldef "qty" (s/DwI32) nil)
+                                          (s/make-dwcoldef "ep" (s/DwF64) nil) (s/make-dwcoldef "disc" (s/DwF64) nil))
+                               "sc-pq6"))
          (mk-st (lambda ((e0 f64)) -> c/DwStripe
                   (let ((ch (c/make-dwchunk 1
                               (s/dw-pvec-from-list (list (c/ChunkI32 (i32-vec-make 1 800) nil)
@@ -901,10 +884,6 @@
                      (funcall val1-p rs1) (equal rs1 rs2) (equal rs2 rs8)
                      (funcall val1-p fs1) (equal fs1 fs2) (equal fs2 fs8) ok4)))))))
 
-;; Repeat a page string n times into a single chunk string (tail-recursive, O(1) stack).
-(def- rep-page-str ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-page-str s (fx- n 1) (strbuf-push-str! sb s))))
-
 ;; Adversarial regressions for Q1/Q6 zero-copy streaming: sp0*sp1 61-bit overflow, invalid Q6 slices, and 2,500-page O(1) stack.
 (def- test-q1-q6-streaming-guards () -> bool !io
   (let* ((st (pqm/make-stats nil nil nil nil nil))
@@ -925,9 +904,9 @@
          (np 2500)
          (z4 (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 0))))
          (q4 (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 1))))
-         (s4 (rep-page-str z4 np (strbuf-new (fx* np (len z4)))))
-         (sq4 (rep-page-str q4 np (strbuf-new (fx* np (len q4)))))
-         (s8 (rep-page-str p8 np (strbuf-new (fx* np (len p8)))))
+         (s4 (th/repeat-str z4 np))
+         (sq4 (th/repeat-str q4 np))
+         (s8 (th/repeat-str p8 np))
          (c4-n (pqm/make-chunk lf32 0 np 0 (len s4) 0 -1 (fx* np 4) st nil 0))
          (c8-n (pqm/make-chunk lff 0 np 0 (len s8) 0 -1 (fx* np 8) st nil 0))
          (r-many (pff/dw-pq-fast-stream-q1-rg np 0 2 0 2 0 0 s4 c4-n s4 c4-n sq4 c4-n s8 c8-n s8 c8-n s8 c8-n nil nil))
@@ -974,10 +953,8 @@
                          (_ nil)))
                       (_ nil))))
          (c2 (check "OPT-PAD-2: dw-parquet-scan-file-uring rejects OOB col-idxs with DwErrInvalidArg"
-                    (and (match (pqs/dw-parquet-scan-file-uring fp-opt "t" (list -1) nil 1)
-                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
-                         (match (pqs/dw-parquet-scan-file-uring fp-opt "t" (list 1) nil 1)
-                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))))
+                    (and (th/err-invalid-arg-p (pqs/dw-parquet-scan-file-uring fp-opt "t" (list -1) nil 1))
+                         (th/err-invalid-arg-p (pqs/dw-parquet-scan-file-uring fp-opt "t" (list 1) nil 1)))))
          (rg-neg (tc/Fields (put (put (put (map) 1 (tc/Seq 9 12 (list cc))) 2 (tc/Number 6 csz)) 3 (tc/Number 6 -2))))
          (fmd-neg (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 1))
                                             2 (tc/Seq 9 12 (list sroot sleaf)))
@@ -987,8 +964,7 @@
          (fp-neg (sh/path-join dir "neg_rg_rows.parquet"))
          (_w2 (write-file fp-neg (bytes-concat (list "PAR1" chunk-bytes fb-neg (bytes-u32 (len fb-neg)) "PAR1"))))
          (c3 (check "OPT-PAD-3: forged negative RowGroup.num_rows footer rejected with DwErrCorrupt"
-                    (match (pqs/dw-parquet-open-footer-io fp-neg)
-                      ((res/Err (s/DwErrCorrupt _)) t) (_ nil)))))
+                    (th/err-corrupt-p (pqs/dw-parquet-open-footer-io fp-neg)))))
     (all-ok (list c1 c2 c3))))
 
 ;; Regression: dw-par-eval-plan fails closed on OOB join, sort, and top-N column indices without panicking.
@@ -1271,15 +1247,11 @@
                     (match r
                       ((res/Err _) nil)
                       ((res/Ok bs)
-                       (match (carr/dw-arrow-ipc->table sbbf "d64" bs)
-                         ((res/Err (s/DwErrUnsupported _)) t)
-                         (_ nil))))))
+                       (th/err-unsupported-p (carr/dw-arrow-ipc->table sbbf "d64" bs))))))
          (d64-ok (and (funcall d64-rej (aw/write-stream sc64 bs-l opts))
                       (funcall d64-rej (aw/write-file sc64 bs-l opts))))
-         (ty-ok (and (match (carr/dw-arrow-array-slice->colchunk (s/DwDate32) d64-arr 0 1 65536)
-                       ((res/Err (s/DwErrTypeError _)) t) (_ nil))
-                     (match (carr/dw-arrow-array-slice->colchunk (s/DwDate32) i32-arr 0 1 65536)
-                       ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+         (ty-ok (and (th/err-type-p (carr/dw-arrow-array-slice->colchunk (s/DwDate32) d64-arr 0 1 65536))
+                     (th/err-type-p (carr/dw-arrow-array-slice->colchunk (s/DwDate32) i32-arr 0 1 65536))
                      (match (carr/dw-arrow-array-slice->colchunk (s/DwDate32) d32-arr 0 1 65536)
                        ((res/Ok cc) (s/dw-val-eq (c/dw-col-val-at (s/DwDate32) cc 0) (s/DwValI32 20000)))
                        ((res/Err _) nil)))))

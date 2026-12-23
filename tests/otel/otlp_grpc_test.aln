@@ -13,56 +13,7 @@
 ;;;      HTTP://LOCALHOST, and pinned TLS 1.3 ALPN h2 + no-retry wrong-pin fail-closed (0 server calls).
 ;;;   3. Optional live otelcol smoke test (spawns real otelcol + exports batch when installed; [SKIP] when absent).
 
-;; Execute command argv and return (list rc stdout stderr combined).
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((r (sys-exec argv ""))
-         (rc (nth 0 r))
-         (out (nth 1 r))
-         (err (nth 2 r)))
-    (list rc out err (cat out err))))
-
-;; Scan backwards over trailing CR/LF/SP bytes in O(n).
-(def- trim-nl-idx ((s str) (i i64)) -> i64
-  (if (fx<= i 0)
-    0
-    (let ((b (byte s (fx- i 1))))
-      (if (or (fx= b 10) (fx= b 13) (fx= b 32))
-        (trim-nl-idx s (fx- i 1))
-        i))))
-
-;; Trim trailing CR/LF/SP in O(n) with at most one slice.
-(def- trim-nl ((s str)) -> str
-  (let ((n (len s))
-        (e (trim-nl-idx s (len s))))
-    (if (fx= e n) s (sub s 0 e))))
-
-;; Resolve prog on PATH or return "" if absent.
-(def- which-path ((prog str)) -> str (!io !exec)
-  (let ((r (run-cmd (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")))))
-    (trim-nl (nth 1 r))))
-
-;; Record pass/fail check, incrementing failure count in (car st).
-(def- check ((name str) (ok bool) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) st)
-    (progn (print (cat "[FAIL] " name ": " detail)) (cons (fx+ (car st) 1) (cdr st)))))
-
-;; Record an honest [SKIP] for an absent optional host tool, incrementing skip count in (cdr st).
-(def- record-skip ((name str) (why str) (st (pair i64 i64))) -> (pair i64 i64) !io
-  (print (cat "[SKIP] " name ": " why))
-  (cons (car st) (fx+ (cdr st) 1)))
-
-;; Compile source src into dir/name.bin with extra compiler flags.
-(def- compile-bin ((dir str) (name str) (src str) (extra (list str))) -> (pair str (list any)) (!io !fs !exec)
-  (let* ((sp (cat dir "/" name ".aln"))
-         (bp (cat dir "/" name ".bin"))
-         (_w (write-file sp src))
-         (argv (append (list "build/alien" "--lib-dir" "lib") (append extra (list "--file" sp "--bin" bp)))))
-    (cons bp (run-cmd argv))))
-
-;; Run compiled binary bp invoking main() and return (list rc stdout stderr combined).
-(def- run-main-bin ((bp str)) -> (list any) (!io !exec)
-  (run-cmd (list bp "--call" "main" "--args" "()")))
+(import otel_test_kit :only (run-cmd check-st record-skip trim-ws which-path-ws compile-bin compile-run-zero))
 
 ;; Independent golden OTLP v1.3.2 ExportTraceServiceRequest (131 B) verified against opentelemetry-proto v1.3.2.
 (def- GOLDEN-REQ-HEX () -> str
@@ -250,14 +201,8 @@
 
 ;; Run Test 1 under --acr --strict-types.
 (def- test-unit-validation ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((src (cat (grpc-unit-part1-src) (grpc-unit-part2-src)))
-         (cc (compile-bin dir "grpc_unit" src (list "--acr" "--strict-types")))
-         (cr (cdr cc)))
-    (if (not (fx= (nth 0 cr) 0))
-      (check "w4-grpc-url-env-retry-and-anti-smuggling" nil (nth 3 cr) st)
-      (let ((rr (run-main-bin (car cc))))
-        (check "w4-grpc-url-env-retry-and-anti-smuggling"
-          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+  (let ((src (cat (grpc-unit-part1-src) (grpc-unit-part2-src))))
+    (compile-run-zero dir "grpc_unit" src (list "--acr" "--strict-types") "w4-grpc-url-env-retry-and-anti-smuggling" st)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: Live Loopback acr_grpc h2c, Raw h2c Wire & Pinned TLS 1.3 ALPN h2 E2E Suite
@@ -633,14 +578,8 @@
 
 ;; Run Test 2 against live pure-Alien acr_grpc h2c, raw h2c wire, and pinned TLS 1.3 ALPN h2 servers.
 (def- test-grpc-loopback ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((cc (compile-bin dir "grpc_loopback" (grpc-loopback-src)
-               (list "--acr" "--otel" "--caps" "trace,io,fs-ro,net,actors,try")))
-         (cr (cdr cc)))
-    (if (not (fx= (nth 0 cr) 0))
-      (check "w4-otlp-grpc-loopback-h2c-tls-and-golden-wire" nil (nth 3 cr) st)
-      (let ((rr (run-main-bin (car cc))))
-        (check "w4-otlp-grpc-loopback-h2c-tls-and-golden-wire"
-          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+  (compile-run-zero dir "grpc_loopback" (grpc-loopback-src) (list "--acr" "--otel" "--caps" "trace,io,fs-ro,net,actors,try")
+    "w4-otlp-grpc-loopback-h2c-tls-and-golden-wire" st))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 3: Optional Live Upstream otelcol Smoke Check
@@ -660,15 +599,15 @@
 
 ;; Spawn live upstream otelcol on a verified-free loopback port, verify PID alive + listening, export, and clean up.
 (def- test-live-otelcol ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let ((ocol (which-path "otelcol")))
+  (let ((ocol (which-path-ws "otelcol")))
     (if (fx= (len ocol) 0)
       (record-skip "w4-live-otelcol-smoke" "otelcol not found" st)
       (let* ((pr (run-cmd (list "bash" "-c"
                             "p=43210; while [ $p -lt 44000 ]; do if ! (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then echo $p; exit 0; fi; p=$((p+1)); done; exit 1")))
-             (port-s (trim-nl (nth 1 pr)))
+             (port-s (trim-ws (nth 1 pr)))
              (port (if (and (fx= (nth 0 pr) 0) (fx> (len port-s) 0)) (int port-s) 0)))
         (if (fx<= port 0)
-          (check "w4-live-otelcol-smoke" nil "no free loopback port for otelcol" st)
+          (check-st "w4-live-otelcol-smoke" nil "no free loopback port for otelcol" st)
           (let* ((cfg-p (cat dir "/otelcol.yaml"))
                  (yaml (cat "receivers:\n  otlp:\n    protocols:\n      grpc:\n        endpoint: 127.0.0.1:"
                             (str port) "\nexporters:\n  debug: {}\nservice:\n  pipelines:\n    traces:\n"
@@ -677,7 +616,7 @@
                  (cc (compile-bin dir "otelcol_cli" (otelcol-client-src port) (list "--acr")))
                  (cr (cdr cc)))
             (if (not (fx= (nth 0 cr) 0))
-              (check "w4-live-otelcol-smoke" nil (nth 3 cr) st)
+              (check-st "w4-live-otelcol-smoke" nil (nth 3 cr) st)
               (let* ((sh-cmd (cat "\"" ocol "\" --config \"" cfg-p "\" >/dev/null 2>&1 & P=$!; "
                                   "trap 'kill $P 2>/dev/null || true; wait $P 2>/dev/null || true' EXIT; "
                                   "ok=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
@@ -687,8 +626,8 @@
                                   "kill -0 $P 2>/dev/null || { echo otelcol-died; exit 1; }; "
                                   "\"" (car cc) "\" --call main --args '()'"))
                      (rr (run-cmd (list "bash" "-c" sh-cmd))))
-                (check "w4-live-otelcol-smoke"
-                  (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))))))
+                (check-st "w4-live-otelcol-smoke"
+                  (and (fx= (nth 0 rr) 0) (equal (trim-ws (nth 1 rr)) "0")) (nth 3 rr) st)))))))))
 
 ;; Build a tiny OTLP/gRPC binary verifying instant fail-closed (<500 ms on 5000 ms timeout) when ALIEN_ACR_MAX_LIVE=1:
 ;; holding slot 1 with a live actor triggers worker-spawn exhaustion immediately with zero FD or mailbox leak.
@@ -707,10 +646,10 @@
   (let* ((cc (compile-bin dir "grpc_spawn_lim" (spawn-limit-src) (list "--acr")))
          (cr (cdr cc)))
     (if (not (fx= (nth 0 cr) 0))
-      (check "w4-otlp-grpc-spawn-exhaustion-instant-fail" nil (nth 3 cr) st)
+      (check-st "w4-otlp-grpc-spawn-exhaustion-instant-fail" nil (nth 3 cr) st)
       (let ((rr (run-cmd (list "sh" "-c" (cat "ALIEN_ACR_MAX_LIVE=1 \"" (car cc) "\" --call main --args '()'")))))
-        (check "w4-otlp-grpc-spawn-exhaustion-instant-fail"
-          (and (fx= (nth 0 rr) 0) (equal (trim-nl (nth 1 rr)) "0")) (nth 3 rr) st)))))
+        (check-st "w4-otlp-grpc-spawn-exhaustion-instant-fail"
+          (and (fx= (nth 0 rr) 0) (equal (trim-ws (nth 1 rr)) "0")) (nth 3 rr) st)))))
 
 ;; Build a self-contained binary run under external `timeout 5s env ALIEN_ACR_MAX_MBOX=1` (10x fast
 ;; worker-reply ECONNREFUSED + 10x 80 ms stalled-server timeouts) AND `ALIEN_ACR_MAX_MBOX=8` (10x
@@ -844,12 +783,12 @@
   (let* ((cc (compile-bin dir "grpc_mbox1" (mbox1-watchdog-src) (list "--acr")))
          (cr (cdr cc)))
     (if (not (fx= (nth 0 cr) 0))
-      (check "w4-otlp-grpc-max-mbox-1-watchdog" nil (nth 3 cr) st)
+      (check-st "w4-otlp-grpc-max-mbox-1-watchdog" nil (nth 3 cr) st)
       (let ((r1 (run-cmd (list "sh" "-c" (cat "timeout 5s env ALIEN_ACR_MAX_MBOX=1 \"" (car cc) "\" --call main-mbox1 --args '()'"))))
             (r8 (run-cmd (list "sh" "-c" (cat "timeout 5s env ALIEN_ACR_MAX_MBOX=8 \"" (car cc) "\" --call main-mbox3 --args '()'")))))
-        (check "w4-otlp-grpc-max-mbox-1-watchdog"
-          (and (fx= (nth 0 r1) 0) (equal (trim-nl (nth 1 r1)) "0")
-               (fx= (nth 0 r8) 0) (equal (trim-nl (nth 1 r8)) "0"))
+        (check-st "w4-otlp-grpc-max-mbox-1-watchdog"
+          (and (fx= (nth 0 r1) 0) (equal (trim-ws (nth 1 r1)) "0")
+               (fx= (nth 0 r8) 0) (equal (trim-ws (nth 1 r8)) "0"))
           (cat (nth 3 r1) " / " (nth 3 r8)) st)))))
 
 ;; Main entrypoint executing all Wave 4 OTLP/gRPC tests in an isolated temp directory.

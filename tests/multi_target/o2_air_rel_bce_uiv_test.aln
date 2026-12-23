@@ -11,21 +11,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import mt_test_helpers :only (air-fn-slice ck env-or find-path-or-home-tool join-path))
 
 ;; Corpus part 1: derived-bound `len(s) - 8` mutual-recursive string word scan + negative/short/strbuf traps.
 (def- src-part1 () -> str
@@ -236,14 +222,6 @@
       (cons t (s/trim (at r 1)))
       (cons nil (cat "rc=" (cat (str (at r 0)) (cat " " (cat (at r 1) (at r 2)))))))))
 
-;; Extracts one `(func <name> ...)` slice from dumped AIR-L text.
-(def- extract-air-fn ((airl str) (name str)) -> str
-  (let* ((needle (cat "(func " (cat name " ")))
-         (p (string-find airl needle 0)))
-    (if (fx< p 0) ""
-      (let ((q (string-find airl "\n  (func " (fx+ p 1))))
-        (if (fx< q 0) (sub airl p (len airl)) (sub airl p q))))))
-
 ;; Runs x86-64 (-O1/-O2 --verify-ir/GC64K), AIR-L structural checks, and alien-ir-verify (x86-64 + aarch64).
 (def- check-x64 ((alien str) (comp str) (irv str) (dir str) (full-p str) (pure-p str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((b1 (join-path dir "o1"))
@@ -263,12 +241,12 @@
                           (ck (s/ends-with out1 "|-1152921504606846975|110|1|1013|833|1620|ERR|ERR|ERR|ERR|ERR|ERR|ERR|ERR|ERR")
                               "x86-64 61-bit wraparound, switch/arena, uiv2/r1-sink-br, __pwf collision, pwf-fill, ptw-or & all 9 OOB traps preserved" out1))))
          (airl (if (fx= (at cl 0) 0) (read-file al) ""))
-         (fn-s8 (extract-air-fn airl "scan8-loop"))
-         (fn-p16 (extract-air-fn airl "p16-pick"))
-         (fn-wk (extract-air-fn airl "p16-walk__pwf"))
-         (fn-pf (extract-air-fn airl "pwf-fill__pwf"))
-         (fn-po6 (extract-air-fn airl "ptw-or6__pwf"))
-         (fn-po7 (extract-air-fn airl "ptw-or7__pwf"))
+         (fn-s8 (air-fn-slice airl "scan8-loop"))
+         (fn-p16 (air-fn-slice airl "p16-pick"))
+         (fn-wk (air-fn-slice airl "p16-walk__pwf"))
+         (fn-pf (air-fn-slice airl "pwf-fill__pwf"))
+         (fn-po6 (air-fn-slice airl "ptw-or6__pwf"))
+         (fn-po7 (air-fn-slice airl "ptw-or7__pwf"))
          (pf-det (if (fx= (len fn-pf) 0) "missing (func pwf-fill__pwf ...)"
                    (cat "uiv2=" (cat (if (s/contains fn-pf "uiv2_") "yes" "no")
                                      (cat " lv_q=" (cat (if (s/contains fn-pf "lv_q_") "yes" "no") (cat " " fn-pf)))))))
@@ -299,16 +277,6 @@
                     (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)))))
     (cons f3 out1)))
 
-;; Finds an optional executable on PATH or under `$HOME/bin`.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let* ((t0 (sh/which name))
-         (home (sh/getenv "HOME"))
-         (t1 (if (and (stringp home) (fx> (len home) 0)) (join-path home (cat "bin/" name)) "")))
-    (cond
-      ((and (stringp t0) (fx> (len t0) 0)) t0)
-      ((and (fx> (len t1) 0) (sh/exec-p t1)) t1)
-      (t ""))))
-
 ;; Runs AArch64 (-O1/-O2/GC64K via qemu-aarch64), Wasm32 (-O1/-O2 via node & bun), and alien-eval parity checks.
 (def- check-other ((alien str) (comp str) (ev str) (dir str) (full-p str) (pure-p str) (exp str)) -> i64 (!io !fs-ro !exec)
   (let* ((a1 (join-path dir "a64_o1"))
@@ -316,9 +284,9 @@
          (w1 (join-path dir "w32_o1.wasm"))
          (w2 (join-path dir "w32_o2.wasm"))
          (pure-exp (let ((ep (string-find exp "|ERR" 0))) (if (fx>= ep 0) (sub exp 0 ep) exp)))
-         (qemu (find-tool "qemu-aarch64"))
-         (node (find-tool "node"))
-         (bun (find-tool "bun"))
+         (qemu (find-path-or-home-tool "qemu-aarch64"))
+         (node (find-path-or-home-tool "node"))
+         (bun (find-path-or-home-tool "bun"))
          (fa (if (fx> (len qemu) 0)
                (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" full-p "--bin" a1) ""))
                       (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" full-p "--bin" a2) ""))
@@ -792,7 +760,7 @@
                         (ck ok-i64 "AIR-L desc-BCE accepts i64 l.shl positive control" (cat o-i64 (at r-i64 2))))
                    (fx+ (ck ok-s2 "AIR-L desc-BCE rejects chained (l.shl (l.shl len 3) 3) limit" (cat o-s2 (at r-s2 2)))
                         (ck ok-s1 "AIR-L desc-BCE accepts single-step (l.shl len 3) positive control" (cat o-s1 (at r-s1 2))))))))
-         (node (find-tool "node"))
+         (node (find-path-or-home-tool "node"))
          (reg-p "tests/regress/codegen/air_desc_bce_and_i32_range_fold.aln")
          (exp-p "tests/regress/codegen/air_desc_bce_and_i32_range_fold.expected")
          (f-wasi
@@ -969,7 +937,7 @@
                              (ck ok-sm "AIR-L Mode-3C still fires on small u<=65536 LUT" (cat osm (at r-sm 2))))
                         (fx+ (ck ok-mix "AIR-L Mode-3C mixed 65535/65536/65537 clones at 65536 and retains 65537 check" (cat omix (at r-mix 2)))
                              (ck ok-ro "AIR-L r3sd keeps potentially-trapping l.loadx in entry (no trap suppression)" (cat oro (at r-ro 2)))))))))
-         (node (find-tool "node"))
+         (node (find-path-or-home-tool "node"))
          (reg-p "tests/regress/codegen/air_r3_dom_arena_lut_and_ro_sink.aln")
          (exp-p "tests/regress/codegen/air_r3_dom_arena_lut_and_ro_sink.expected")
          (f-wasi
@@ -1070,7 +1038,7 @@
                             "r3mb multi-pred OOB x86-64 -O2 --verify-ir" (cdr rx2)))
                    (ck (and (car rxg) (equal (cdr rxg) exp))
                        "r3mb multi-pred OOB x86-64 -O2 GC64K" (cdr rxg))))
-         (qemu (find-tool "qemu-aarch64"))
+         (qemu (find-path-or-home-tool "qemu-aarch64"))
          (fa (if (fx> (len qemu) 0)
                (let* ((a1 (join-path dir "r3mp_a1"))
                       (a2 (join-path dir "r3mp_a2"))
@@ -1092,7 +1060,7 @@
                (progn
                  (print "[SKIP] r3mb multi-pred OOB AArch64: qemu-aarch64 not found")
                  0)))
-         (node (find-tool "node"))
+         (node (find-path-or-home-tool "node"))
          (fw (if (fx> (len node) 0)
                (let* ((w1 (join-path dir "r3mp_w1.wasm"))
                       (w2 (join-path dir "r3mp_w2.wasm"))
@@ -1291,7 +1259,7 @@
                                (ck (and (car r2) (equal (cdr r2) exp)) "air_w4_bce x86-64 -O2 --verify-ir parity" (cdr r2)))
                           (fx+ (ck (and (car rgc) (equal (cdr rgc) exp)) "air_w4_bce x86-64 -O2 GC64K parity" (cdr rgc))
                                (ck (and (car rev) (equal (cdr rev) exp)) "air_w4_bce alien-eval parity" (cdr rev)))))
-             (qa64 (find-tool "qemu-aarch64"))
+             (qa64 (find-path-or-home-tool "qemu-aarch64"))
              (f-a64
               (if (fx= (len qa64) 0)
                 (progn (print "[SKIP] air_w4_bce aarch64 parity: qemu-aarch64 not found") 0)
@@ -1299,7 +1267,7 @@
                        (ca (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" wsrc "--bin" a2) ""))
                        (ra (if (fx= (at ca 0) 0) (run-bin (list qa64 a2)) (cons nil (cat (at ca 1) (at ca 2))))))
                   (ck (and (car ra) (equal (cdr ra) exp)) "air_w4_bce aarch64 -O2 --verify-ir parity" (cdr ra)))))
-             (node (find-tool "node"))
+             (node (find-path-or-home-tool "node"))
              (f-wasi
               (if (fx= (len node) 0)
                 (progn (print "[SKIP] air_w4_bce wasm32-wasi parity: node not found") 0)
@@ -1498,7 +1466,7 @@
                             (cons nil (cat (at ca 1) (at ca 2))))))
                  (ck (and (car ra) (equal (cdr ra) exp-elf))
                      (cat label " AArch64 -O2 parity") (cdr ra)))))
-         (node (find-tool "node"))
+         (node (find-path-or-home-tool "node"))
          (fw (if (fx= (len node) 0)
                (progn (print (cat "[SKIP] " label " Wasm32: node not found")) 0)
                (let* ((cw (sh/exec-cmd (list alien "--compiler" comp "-O2"

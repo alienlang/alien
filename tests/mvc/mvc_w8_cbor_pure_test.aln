@@ -15,14 +15,7 @@
 (import crypto :as crypto)
 (import data.cbor :as cbor)
 (import mvc.auth_cbor :as cb)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Bytes from a list of byte values.
-(def- bs ((xs (list i64))) -> str
-  (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+(import mvc_test_kit :only (chk bs repeat-str))
 
 ;; True iff the subset reader accepts s exactly.
 (def- ok-p ((s str)) -> bool (match (cb/cbor-sub-decode s 65536) ((res/Ok _) t) ((res/Err _) nil)))
@@ -201,9 +194,6 @@
 ;; Nested arrays of depth d around a 0.
 (def- nest ((d i64)) -> str (if (fx<= d 0) (bs (list 0)) (cat (bs (list 129)) (nest (fx- d 1)))))
 
-;; n copies of s.
-(def- rep ((s str) (n i64) (acc (list str))) -> str (if (fx<= n 0) (bytes-concat acc) (rep s (fx- n 1) (cons s acc))))
-
 ;; Subset acceptance.
 (def- test-accept () -> bool
   (let ((m (dec "simple values in a map" (bs (list 163 1 245 2 244 3 246)))))
@@ -214,7 +204,7 @@
     (chk "+2^53-1 accepted" (equal (diag (dec "max" (bs (list 27 0 31 255 255 255 255 255 255)))) "9007199254740991"))
     (chk "-2^53 accepted" (equal (diag (dec "min" (bs (list 59 0 31 255 255 255 255 255 255)))) "-9007199254740992"))
     (chk "depth 4 accepted" (ok-p (nest 4)))
-    (chk "64 items accepted" (ok-p (cat (bs (list 152 64)) (rep (bs (list 0)) 64 nil))))
+    (chk "64 items accepted" (ok-p (cat (bs (list 152 64)) (repeat-str (bs (list 0)) 64 nil))))
     (chk "UTF-8 text accepted" (ok-p (cat (bs (list 101 99 97 102 195 169)))))
     (chk "empty containers" (and (ok-p (bs (list 128))) (ok-p (bs (list 160))) (ok-p (bs (list 64))) (ok-p (bs (list 96)))))
     (match (cb/cbor-sub-decode-prefix (cat (bs (list 161 1 2)) "tail") 0 1024)
@@ -243,8 +233,8 @@
   (chk "duplicate text keys" (bad-p (cat (bs (list 162 97)) "a" (bs (list 0 97)) "a" (bs (list 1)))))
   (chk "bytes map key" (bad-p (cat (bs (list 161 65)) "a" (bs (list 0)))))
   (chk "depth 5" (bad-p (nest 5)))
-  (chk "65 items" (bad-p (cat (bs (list 152 65)) (rep (bs (list 0)) 65 nil))))
-  (chk "257 document items" (bad-p (cat (bs (list 132)) (rep (cat (bs (list 152 63)) (rep (bs (list 0)) 63 nil)) 4 nil))))
+  (chk "65 items" (bad-p (cat (bs (list 152 65)) (repeat-str (bs (list 0)) 65 nil))))
+  (chk "257 document items" (bad-p (cat (bs (list 132)) (repeat-str (cat (bs (list 152 63)) (repeat-str (bs (list 0)) 63 nil)) 4 nil))))
   (chk "string length beyond input" (bad-p (bs (list 69 1 2))))
   (chk "array count beyond input" (bad-p (bs (list 131 0))))
   (chk "huge length head" (bad-p (bs (list 91 0 0 0 1 0 0 0 0))))
@@ -261,7 +251,7 @@
 ;; its attested credential data, decoded through the prefix entry point exactly as the WebAuthn parser does.
 (def- test-fixtures () -> bool
   (let* ((cose (cat (bs (list 165 1 2 3 38 32 1 33 88 32)) (crypto/sha256 "x") (bs (list 34 88 32)) (crypto/sha256 "y")))
-         (ad (cat (crypto/sha256 "example.com") (bs (list 65 0 0 0 7)) (rep (bs (list 0)) 16 nil) (bs (list 0 16)) (rep (bs (list 170)) 16 nil) cose))
+         (ad (cat (crypto/sha256 "example.com") (bs (list 65 0 0 0 7)) (repeat-str (bs (list 0)) 16 nil) (bs (list 0 16)) (repeat-str (bs (list 170)) 16 nil) cose))
          (att (cat (bs (list 163 99)) "fmt" (bs (list 100)) "none" (bs (list 103)) "attStmt" (bs (list 160 104)) "authData" (head 2 (len ad)) ad))
          (okp (cat (bs (list 164 1 1 3 39 32 6 33 88 32)) (crypto/sha256 "ed"))))
     (match (cb/cbor-sub-decode att 16384)

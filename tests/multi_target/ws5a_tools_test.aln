@@ -3,24 +3,12 @@
 ;;; Verifies !ffi, extern-c, export-c, ffi-* builtins, call.ext / call.ext.raw,
 ;;; and FFI TC slots (70016..70072) across all 8 modified native tools.
 
-;; Test whether needle occurs anywhere inside hay.
-(def ws5a-has ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(import runner_fixtures :only (chk-indented has-substr-p))
 
 ;; Run a child command with sys-exec and return (values exit-code stdout stderr).
 (def ws5a-exec ((argv (list str))) -> (values i64 str str) !exec
   (let ((res (sys-exec argv "")))
     (values (car res) (cadr res) (nth 2 res))))
-
-;; Assert a boolean condition, printing PASS or FAIL and returning 0 on ok or 1 on failure.
-(def ws5a-check ((name str) (ok bool) (detail str)) -> i64 !io
-  (if ok
-    (progn
-      (print (cat "  [PASS] " name))
-      0)
-    (progn
-      (print (cat "  [FAIL] " name ": " detail))
-      1)))
 
 ;; Verify alien-fmt preserves extern-c, export-c, and !ffi idempotently.
 (def ws5a-test-fmt ((td str)) -> i64 (!io !fs !exec)
@@ -40,10 +28,10 @@
         (bind (rc2 out2 err2) (ws5a-exec (list "./build/alien-fmt" p2))
           (let ((ok (and (fx= rc1 0) (fx= rc2 0)
                          (equal out1 out2)
-                         (ws5a-has out1 "(extern-c c-hypot")
-                         (ws5a-has out1 "(export-c \"exact_inc\"")
-                         (ws5a-has out1 "(!ffi !ffi)"))))
-            (ws5a-check "alien-fmt extern-c/export-c/!ffi idempotent" ok
+                         (has-substr-p out1 "(extern-c c-hypot")
+                         (has-substr-p out1 "(export-c \"exact_inc\"")
+                         (has-substr-p out1 "(!ffi !ffi)"))))
+            (chk-indented "alien-fmt extern-c/export-c/!ffi idempotent" ok
               (cat "rc1=" (str rc1) " rc2=" (str rc2) " err=" err1 err2))))))))
 
 ;; Verify alien-render renders extern-c, export-c, and !ffi across py, js, ts, rust, go, erl, cpp.
@@ -60,20 +48,20 @@
           (bind (rc-ts out-ts err-ts) (ws5a-exec (list "./build/alien-render" "--lang" "ts" p))
             (bind (rc-go out-go err-go) (ws5a-exec (list "./build/alien-render" "--lang" "go" p))
               (bind (rc-er out-er err-er) (ws5a-exec (list "./build/alien-render" "--lang" "erl" p))
-                (let ((f1 (ws5a-check "alien-render rust extern-c/export-c/!ffi"
+                (let ((f1 (chk-indented "alien-render rust extern-c/export-c/!ffi"
                             (and (fx= rc-rs 0)
-                                 (ws5a-has out-rs "extern \"C\"")
-                                 (ws5a-has out-rs "pub fn c_hypot")
-                                 (ws5a-has out-rs "#[no_mangle]")
-                                 (ws5a-has out-rs "pub extern \"C\" fn exact_add")
-                                 (ws5a-has out-rs "!ffi"))
+                                 (has-substr-p out-rs "extern \"C\"")
+                                 (has-substr-p out-rs "pub fn c_hypot")
+                                 (has-substr-p out-rs "#[no_mangle]")
+                                 (has-substr-p out-rs "pub extern \"C\" fn exact_add")
+                                 (has-substr-p out-rs "!ffi"))
                             (cat "rc=" (str rc-rs) " err=" err-rs)))
-                      (f2 (ws5a-check "alien-render py/js/ts/go/erl extern-c/export-c/!ffi"
-                            (and (fx= rc-py 0) (ws5a-has out-py "!ffi") (ws5a-has out-py "extern-c") (ws5a-has out-py "export-c")
-                                 (fx= rc-js 0) (ws5a-has out-js "!ffi") (ws5a-has out-js "extern-c") (ws5a-has out-js "export-c")
-                                 (fx= rc-ts 0) (ws5a-has out-ts "!ffi") (ws5a-has out-ts "extern-c") (ws5a-has out-ts "export-c")
-                                 (fx= rc-go 0) (ws5a-has out-go "!ffi") (ws5a-has out-go "extern-c") (ws5a-has out-go "export-c")
-                                 (fx= rc-er 0) (ws5a-has out-er "!ffi") (ws5a-has out-er "extern-c") (ws5a-has out-er "export-c"))
+                      (f2 (chk-indented "alien-render py/js/ts/go/erl extern-c/export-c/!ffi"
+                            (and (fx= rc-py 0) (has-substr-p out-py "!ffi") (has-substr-p out-py "extern-c") (has-substr-p out-py "export-c")
+                                 (fx= rc-js 0) (has-substr-p out-js "!ffi") (has-substr-p out-js "extern-c") (has-substr-p out-js "export-c")
+                                 (fx= rc-ts 0) (has-substr-p out-ts "!ffi") (has-substr-p out-ts "extern-c") (has-substr-p out-ts "export-c")
+                                 (fx= rc-go 0) (has-substr-p out-go "!ffi") (has-substr-p out-go "extern-c") (has-substr-p out-go "export-c")
+                                 (fx= rc-er 0) (has-substr-p out-er "!ffi") (has-substr-p out-er "extern-c") (has-substr-p out-er "export-c"))
                             (cat "errs=" err-py err-js err-ts err-go err-er))))
                   (fx+ f1 f2))))))))))
 
@@ -104,25 +92,25 @@
             (bind (rc-le out-le err-le) (ws5a-exec (list "./build/alien-lean" "--file" p-bad-ext "--out" (cat td "/bad1.lean")))
               (bind (rc-lb out-lb err-lb) (ws5a-exec (list "./build/alien-lean" "--file" p-bad-bi "--out" (cat td "/bad2.lean")))
                 (let* ((lean-txt (if (fx= rc-lg 0) (read-file p-lean-out) ""))
-                       (f1 (ws5a-check "alien-verify proves pure export-c target with contracts"
-                             (and (fx= rc-vg 0) (ws5a-has out-vg "VERIFY-NATIVE OK") (ws5a-has out-vg "specs=1"))
+                       (f1 (chk-indented "alien-verify proves pure export-c target with contracts"
+                             (and (fx= rc-vg 0) (has-substr-p out-vg "VERIFY-NATIVE OK") (has-substr-p out-vg "specs=1"))
                              (cat "rc=" (str rc-vg) " out=" out-vg " err=" err-vg)))
-                       (f2 (ws5a-check "alien-verify rejects pure call to extern-c"
+                       (f2 (chk-indented "alien-verify rejects pure call to extern-c"
                              (not (fx= rc-ve 0))
                              (cat "unexpected rc=" (str rc-ve) " out=" out-ve)))
-                       (f3 (ws5a-check "alien-verify rejects pure call to ffi-read-i64"
+                       (f3 (chk-indented "alien-verify rejects pure call to ffi-read-i64"
                              (not (fx= rc-vb 0))
                              (cat "unexpected rc=" (str rc-vb) " out=" out-vb)))
-                       (f4 (ws5a-check "alien-lean extracts pure export-c target and contracts"
+                       (f4 (chk-indented "alien-lean extracts pure export-c target and contracts"
                              (and (fx= rc-lg 0)
-                                  (ws5a-has lean-txt "pure_inc")
-                                  (ws5a-has lean-txt "theorem")
-                                  (not (ws5a-has lean-txt "use_ffi")))
+                                  (has-substr-p lean-txt "pure_inc")
+                                  (has-substr-p lean-txt "theorem")
+                                  (not (has-substr-p lean-txt "use_ffi")))
                              (cat "rc=" (str rc-lg) " err=" err-lg)))
-                       (f5 (ws5a-check "alien-lean rejects pure call to extern-c"
+                       (f5 (chk-indented "alien-lean rejects pure call to extern-c"
                              (not (fx= rc-le 0))
                              (cat "unexpected rc=" (str rc-le))))
-                       (f6 (ws5a-check "alien-lean rejects pure call to ffi-read-i64"
+                       (f6 (chk-indented "alien-lean rejects pure call to ffi-read-i64"
                              (not (fx= rc-lb 0))
                              (cat "unexpected rc=" (str rc-lb)))))
                   (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))))))))
@@ -152,19 +140,19 @@
       (bind (rc2 out2 err2) (ws5a-exec (list "./build/alien-eval" "--eval-file" p-ext))
         (bind (rc2b out2b err2b) (ws5a-exec (list "./build/alien-eval" "--eval-file" p-ext1))
           (bind (rc3 out3 err3) (ws5a-exec (list "./build/alien-eval" "--eval-file" p-bi))
-            (let ((f1 (ws5a-check "alien-eval pure ffi-null-ptr / ffi-ptr-null? / export-c / (!ffi !ffi)"
-                        (and (fx= rc1 0) (ws5a-has out1 "(0 t nil 42)"))
+            (let ((f1 (chk-indented "alien-eval pure ffi-null-ptr / ffi-ptr-null? / export-c / (!ffi !ffi)"
+                        (and (fx= rc1 0) (has-substr-p out1 "(0 t nil 42)"))
                         (cat "rc=" (str rc1) " out=" out1 " err=" err1)))
-                  (f2 (ws5a-check "alien-eval rejects live extern-c execution clearly"
-                        (and (not (fx= rc2 0)) (ws5a-has (cat out2 err2) "FFI error"))
+                  (f2 (chk-indented "alien-eval rejects live extern-c execution clearly"
+                        (and (not (fx= rc2 0)) (has-substr-p (cat out2 err2) "FFI error"))
                         (cat "rc=" (str rc2) " out=" out2 " err=" err2)))
-                  (f2b (ws5a-check "alien-eval rejects 1-arg extern-c with FFI error (not arity mismatch)"
+                  (f2b (chk-indented "alien-eval rejects 1-arg extern-c with FFI error (not arity mismatch)"
                          (and (not (fx= rc2b 0))
-                              (ws5a-has (cat out2b err2b) "FFI error")
-                              (not (ws5a-has (cat out2b err2b) "arity")))
+                              (has-substr-p (cat out2b err2b) "FFI error")
+                              (not (has-substr-p (cat out2b err2b) "arity")))
                          (cat "rc=" (str rc2b) " out=" out2b " err=" err2b)))
-                  (f3 (ws5a-check "alien-eval rejects live ffi-ptr-add execution clearly"
-                        (and (not (fx= rc3 0)) (ws5a-has (cat out3 err3) "FFI error"))
+                  (f3 (chk-indented "alien-eval rejects live ffi-ptr-add execution clearly"
+                        (and (not (fx= rc3 0)) (has-substr-p (cat out3 err3) "FFI error"))
                         (cat "rc=" (str rc3) " out=" out3 " err=" err3))))
               (fx+ f1 (fx+ f2 (fx+ f2b f3))))))))))
 
@@ -211,18 +199,18 @@
         (bind (rc-iv-tc out-iv-tc err-iv-tc) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-tc))
           (bind (rc-iv-ext out-iv-ext err-iv-ext) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-ext))
             (bind (rc-iv-bad out-iv-bad err-iv-bad) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-bad))
-              (let ((f1 (ws5a-check "alien-air-eval reads/writes FFI TC slots 70016..70072"
-                          (and (fx= rc-ae-tc 0) (ws5a-has out-ae-tc "77"))
+              (let ((f1 (chk-indented "alien-air-eval reads/writes FFI TC slots 70016..70072"
+                          (and (fx= rc-ae-tc 0) (has-substr-p out-ae-tc "77"))
                           (cat "rc=" (str rc-ae-tc) " out=" out-ae-tc " err=" err-ae-tc)))
-                    (f2 (ws5a-check "alien-air-eval returns unsupported diagnostic on live call.ext"
-                          (and (not (fx= rc-ae-ext 0)) (ws5a-has (cat out-ae-ext err-ae-ext) "not supported"))
+                    (f2 (chk-indented "alien-air-eval returns unsupported diagnostic on live call.ext"
+                          (and (not (fx= rc-ae-ext 0)) (has-substr-p (cat out-ae-ext err-ae-ext) "not supported"))
                           (cat "rc=" (str rc-ae-ext) " out=" out-ae-ext " err=" err-ae-ext)))
-                    (f3 (ws5a-check "alien-ir-verify accepts call.ext + call.ext.raw and rejects unprivileged FFI TC slots"
-                          (and (not (fx= rc-iv-tc 0)) (ws5a-has (cat out-iv-tc err-iv-tc) "privileged TC slot")
+                    (f3 (chk-indented "alien-ir-verify accepts call.ext + call.ext.raw and rejects unprivileged FFI TC slots"
+                          (and (not (fx= rc-iv-tc 0)) (has-substr-p (cat out-iv-tc err-iv-tc) "privileged TC slot")
                                (fx= rc-iv-ext 0))
                           (cat "tc=" (str rc-iv-tc) " " out-iv-tc err-iv-tc " ext=" (str rc-iv-ext) " " err-iv-ext)))
-                    (f4 (ws5a-check "alien-ir-verify rejects Rule P1 ptr live across safepointing call.ext"
-                          (and (not (fx= rc-iv-bad 0)) (ws5a-has (cat out-iv-bad err-iv-bad) "Rule P1"))
+                    (f4 (chk-indented "alien-ir-verify rejects Rule P1 ptr live across safepointing call.ext"
+                          (and (not (fx= rc-iv-bad 0)) (has-substr-p (cat out-iv-bad err-iv-bad) "Rule P1"))
                           (cat "rc=" (str rc-iv-bad) " out=" out-iv-bad " err=" err-iv-bad))))
                 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))))))
 

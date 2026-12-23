@@ -18,6 +18,7 @@
 (import sh :as sh)
 (import touch.aot_arm64 :as aa)
 (import touch.fe :as fe)
+(import clean_aot_kit :only (sort-i64))
 
 ;; Minimal valid Touch Pure Profile source accepted by aot_arm64 milestone 1
 ;; (init/update/view returning nil) for honest cold-process object-emission timing.
@@ -50,17 +51,6 @@
   (if (<= n 0)
     (reverse acc)
     (collect (- n 1) argv out-path (cons (one-sample argv out-path) acc))))
-
-;; Insertion-sort an i64 list (n is small; runs <= 30).
-(def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
-  (cond
-    ((null xs) (list x))
-    ((<= x (car xs)) (cons x xs))
-    (t (cons (car xs) (insert-sorted x (cdr xs))))))
-
-;; Return xs sorted ascending.
-(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (sort-i64 (cdr xs) (insert-sorted (car xs) acc))))
 
 ;; Percentile by index into the sorted vector (floor rank; clamp).
 (def- pct ((sorted (list i64)) (p i64)) -> i64

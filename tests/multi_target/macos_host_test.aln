@@ -13,38 +13,15 @@
 ;;;   same Mach-O compiler object as build/alien-compiler (the cross-built stage1 the macOS bootstrap links).
 
 (import sh :as sh)
-
-;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
-(def mh-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
-    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
-
-;; Record one check skipped because an optional tool or host is missing (never counted as a pass).
-(def mh-skip ((st (list i64)) (name str) (why str)) -> (list i64) !io
-  (progn
-    (print (cat "  [SKIP] " name ": " why))
-    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
-
-;; Run argv, returning (rc stdout stderr).
-(def mh-run ((cmd (list str))) -> (list any) !exec
-  (sys-exec cmd ""))
-
-;; True when needle occurs in haystack.
-(def mh-has-p ((haystack str) (needle str)) -> bool
-  (fx>= (string-find haystack needle 0) 0))
+(import runner_fixtures :only (count-substr-from has-substr-p))
+(import mt_test_helpers :only (exec-argv file-nonempty-p tally3-check tally3-skip-reason))
 
 ;; True when every needle occurs in haystack.
 (def mh-all-p ((haystack str) (needles (list str))) -> bool
   (cond
     ((null needles) t)
-    ((mh-has-p haystack (car needles)) (mh-all-p haystack (cdr needles)))
+    ((has-substr-p haystack (car needles)) (mh-all-p haystack (cdr needles)))
     (t nil)))
-
-;; True when path names a non-empty file.
-(def mh-nonempty-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx> (nth 0 st) 0))))
 
 ;; First 4 bytes of a file as a lowercase hex string ("" when unreadable).
 (def mh-magic ((path str)) -> str (!fs-ro !try)
@@ -73,8 +50,8 @@
 
 ;; True on a macOS Apple Silicon host (`uname -sm` is "Darwin arm64").
 (def mh-macos-host-p () -> bool !exec
-  (let ((r (mh-run (list "uname" "-sm"))))
-    (and (fx= (nth 0 r) 0) (mh-has-p (nth 1 r) "Darwin arm64"))))
+  (let ((r (exec-argv (list "uname" "-sm"))))
+    (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "Darwin arm64"))))
 
 ;; Every distinct compiler entry name literal ("xa-compile-*", "xa-acr-compile-*", "xa-expand-*", "xa-xao-*",
 ;; "xa-emit-*", "xa-dump-air-*", "xa-unix-daemon-*") in src.
@@ -121,7 +98,7 @@
 
 ;; Every tools/*.aln and tools/**/*.aln source except the dispatcher itself.
 (def mh-tool-files () -> (list str) !exec
-  (let ((out (nth 1 (mh-run (list "find" "tools" "-name" "*.aln" "-type" "f")))))
+  (let ((out (nth 1 (exec-argv (list "find" "tools" "-name" "*.aln" "-type" "f")))))
     (mh-lines out 0 nil)))
 
 ;; Non-empty newline-separated lines of s from pos, minus the dispatcher source.
@@ -138,7 +115,7 @@
 (def mh-compiler-defs ((names (list str)) (all str) (acc (list str))) -> (list str)
   (cond
     ((null names) acc)
-    ((or (mh-has-p all (cat "\n(def " (car names) " ")) (mh-has-p all (cat "\n(def (" (car names) " ")))
+    ((or (has-substr-p all (cat "\n(def " (car names) " ")) (has-substr-p all (cat "\n(def (" (car names) " ")))
      (mh-compiler-defs (cdr names) all (cons (car names) acc)))
     (t (mh-compiler-defs (cdr names) all acc))))
 
@@ -308,7 +285,7 @@
         ((and (fx= d-depth 1) (fx>= (len ln) 8) (equal (sub ln 0 8) "test-mt:"))
          (mh-darwin-mt-walk mk nxt n 1 t acc seen))
         ((and in-mt (fx= d-depth 1) (fx> (len ln) 0) (fx= (char-code-at ln 0) 9))
-         (if (mh-has-p ln "[N/A]")
+         (if (has-substr-p ln "[N/A]")
            (mh-darwin-mt-walk mk nxt n 1 t acc seen)
            (let ((st (mh-darwin-mt-line ln 0 (len ln) acc seen)))
              (mh-darwin-mt-walk mk nxt n 1 t (car st) (cdr st)))))
@@ -386,37 +363,37 @@
 
 ;; True on a native Linux AArch64 host (`uname -sm` is "Linux aarch64").
 (def- mh-linux-a64-host-p () -> bool !exec
-  (let ((r (mh-run (list "uname" "-sm"))))
-    (and (fx= (nth 0 r) 0) (mh-has-p (nth 1 r) "Linux aarch64"))))
+  (let ((r (exec-argv (list "uname" "-sm"))))
+    (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "Linux aarch64"))))
 
 ;; Verify `xa-compile-air-a64-to-elf-eval` builds `alien-eval` as a static AArch64 ELF64 (and runs on Linux natively
 ;; or under qemu-aarch64) while `xa-compile-air-a64-to-elf-packed` still rejects `__xa_recv_stash_take`.
 (def- mh-check-a64-eval ((tmp str) (eval-src str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
   (let* ((e1 (cat tmp "/eval_a64"))
          (e2 (cat tmp "/eval_a64_rej"))
-         (r1 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-eval"
+         (r1 (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-eval"
                            "--aln-file-arg" eval-src "--out-elf" e1)))
-         (r2 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed"
+         (r2 (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed"
                            "--aln-file-arg" eval-src "--out-elf" e2)))
-         (st1 (mh-check st0 "xa-compile-air-a64-to-elf-eval builds alien-eval (actor stash ops) as AArch64 ELF64"
-                (and (fx= (nth 0 r1) 0) (mh-nonempty-p e1) (equal (mh-magic e1) "7f454c46"))))
-         (st2 (mh-check st1 "xa-compile-air-a64-to-elf-packed still rejects __xa_recv_stash_take"
-                (and (not (fx= (nth 0 r2) 0)) (mh-has-p (cat (nth 1 r2) (nth 2 r2)) "__xa_recv_stash_take")))))
+         (st1 (tally3-check st0 "xa-compile-air-a64-to-elf-eval builds alien-eval (actor stash ops) as AArch64 ELF64"
+                (and (fx= (nth 0 r1) 0) (file-nonempty-p e1) (equal (mh-magic e1) "7f454c46"))))
+         (st2 (tally3-check st1 "xa-compile-air-a64-to-elf-packed still rejects __xa_recv_stash_take"
+                (and (not (fx= (nth 0 r2) 0)) (has-substr-p (cat (nth 1 r2) (nth 2 r2)) "__xa_recv_stash_take")))))
     ;; Linux ELF64 user-mode execution (`qemu-aarch64` or native Linux aarch64) is unavailable on macOS;
     ;; do not count it as a Darwin SKIP under `--no-skip`.
     (cond
       (macos
        (progn (print "  [N/A] AArch64 ELF64 alien-eval live run: Linux-only (Darwin host)") st2))
       ((mh-linux-a64-host-p)
-       (let ((rq (mh-run (list e1 "--eval" "(+ 19 23)"))))
-         (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 natively on Linux aarch64"
+       (let ((rq (exec-argv (list e1 "--eval" "(+ 19 23)"))))
+         (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 natively on Linux aarch64"
            (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))
       (t
        (let ((q (sh/which "qemu-aarch64")))
          (if (null q)
-           (mh-skip st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
-           (let ((rq (mh-run (list q e1 "--eval" "(+ 19 23)"))))
-             (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
+           (tally3-skip-reason st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
+           (let ((rq (exec-argv (list q e1 "--eval" "(+ 19 23)"))))
+             (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
                (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n"))))))))))
 
 ;; Host-independent checks: dispatcher coverage, --eval-host, Darwin Makefile recipes, link argv, Linux defaults.
@@ -425,7 +402,7 @@
          (disp (read-file "tools/cli/xa_compiler_main.aln"))
          (miss (mh-missing (cons "xa-compile-air-obj-cli" names) disp nil))
          (_m (if (null miss) nil (print-err (cat "  [MISSING] " (str miss)))))
-         (st1a (mh-check st0 (cat "dispatcher covers all " (str (len names)) " compiler entries tools/**/*.aln pass to --call")
+         (st1a (tally3-check st0 (cat "dispatcher covers all " (str (len names)) " compiler entries tools/**/*.aln pass to --call")
                  (null miss)))
          (dmt-fs (mh-darwin-mt-files))
          (dmt-names (mh-scan-darwin-mt dmt-fs nil (make-map)))
@@ -436,7 +413,7 @@
          (pin-out (mh-darwin-mt-walk mk-out 0 (len mk-out) 0 nil nil (make-map)))
          (pin-cmt (mh-missing (list "xa-fake") "(def- xacm-entries () (list (cons \"xa-fake\" 0)))\n(def- xacm-invoke (name xs) (cond ;; ((equal name \"xa-fake\") (xa-fake))\n (t nil)))\n" nil))
          (_dm (if (null dmt-miss) nil (print-err (cat "  [MISSING-DARWIN-MT] " (str dmt-miss)))))
-         (st1 (mh-check st1a (cat "dispatcher AST registers & invokes all " (str (len dmt-names)) " build/alien-compiler --call entries in " (str (len dmt-fs)) " Darwin test-mt suites")
+         (st1 (tally3-check st1a (cat "dispatcher AST registers & invokes all " (str (len dmt-names)) " build/alien-compiler --call entries in " (str (len dmt-fs)) " Darwin test-mt suites")
                 (and (fx> (len dmt-fs) 0) (fx> (len dmt-names) 0) (null dmt-miss)
                      (equal pin-imm (list "tests/multi_target/a_test.aln" "tests/multi_target/b_test.aln"))
                      (null pin-out) (equal pin-cmt (list "xa-fake")))))
@@ -445,66 +422,66 @@
          (eval-src (mh-eval-unit tmp))
          (base (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
                      "--file" eval-src))
-         (r-eh (mh-run (append base (list "--eval-host" "--out-obj" eobj))))
-         (r-en (mh-run (append base (list "--out-obj" eobj2))))
-         (st2 (mh-check st1 "xa-compile-air-obj-cli --eval-host builds the alien-eval unit (actor stash ops) as Mach-O"
-                (and (fx= (nth 0 r-eh) 0) (mh-nonempty-p eobj) (equal (mh-magic eobj) "cffaedfe"))))
-         (st3 (mh-check st2 "xa-compile-air-obj-cli without --eval-host still rejects the stash ops"
+         (r-eh (exec-argv (append base (list "--eval-host" "--out-obj" eobj))))
+         (r-en (exec-argv (append base (list "--out-obj" eobj2))))
+         (st2 (tally3-check st1 "xa-compile-air-obj-cli --eval-host builds the alien-eval unit (actor stash ops) as Mach-O"
+                (and (fx= (nth 0 r-eh) 0) (file-nonempty-p eobj) (equal (mh-magic eobj) "cffaedfe"))))
+         (st3 (tally3-check st2 "xa-compile-air-obj-cli without --eval-host still rejects the stash ops"
                 (not (fx= (nth 0 r-en) 0))))
          (st3b (mh-check-a64-eval tmp eval-src st3 macos))
-         (mk-d (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Darwin" "HOST_ARCH=arm64"
+         (mk-d (exec-argv (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Darwin" "HOST_ARCH=arm64"
                              "BOOTSTRAP_BIN=build/alien-compiler")))
-         (mk-l (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Linux" "HOST_ARCH=x86_64"
+         (mk-l (exec-argv (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Linux" "HOST_ARCH=x86_64"
                              "BOOTSTRAP_BIN=build/alien-compiler")))
-         (mk-t (mh-run (list "make" "-n" "-B" "build/alien-eval" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
-         (mk-b (mh-run (list "make" "-n" "bootstrap" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
+         (mk-t (exec-argv (list "make" "-n" "-B" "build/alien-eval" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
+         (mk-b (exec-argv (list "make" "-n" "bootstrap" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
          (st4 (if (null (sh/which "make"))
-                (mh-skip st3b "Makefile Darwin/Linux recipe split" "make not found")
-                (let* ((a (mh-check st3b "Darwin compiler recipe: Mach-O stages + dispatcher manifest + stage2.o == stage3.o"
+                (tally3-skip-reason st3b "Makefile Darwin/Linux recipe split" "make not found")
+                (let* ((a (tally3-check st3b "Darwin compiler recipe: Mach-O stages + dispatcher manifest + stage2.o == stage3.o"
                             (mh-all-p (nth 1 mk-d) (list "--target aarch64-apple-darwin" "xa-compile-air-obj-cli"
                                                          "tools/cli/xa_compiler_main.aln" "--aln-manifest"
                                                          "-arch arm64 -mmacosx-version-min=14.0" "stage2.o\" \"$stages/stage3.o"
                                                          "-lpthread -lm"))))
-                       (b (mh-check a "Linux compiler recipe unchanged (packed ELF Stage-1/2/3, no Mach-O)"
-                            (and (mh-has-p (nth 1 mk-l) "--call xa-compile-air-m4b-elf-packed --aln-file-arg")
-                                 (not (mh-has-p (nth 1 mk-l) "aarch64-apple-darwin")))))
-                       (c (mh-check b "Darwin alien-eval recipe maps the eval entry to --eval-host"
+                       (b (tally3-check a "Linux compiler recipe unchanged (packed ELF Stage-1/2/3, no Mach-O)"
+                            (and (has-substr-p (nth 1 mk-l) "--call xa-compile-air-m4b-elf-packed --aln-file-arg")
+                                 (not (has-substr-p (nth 1 mk-l) "aarch64-apple-darwin")))))
+                       (c (tally3-check b "Darwin alien-eval recipe maps the eval entry to --eval-host"
                             (mh-all-p (nth 1 mk-t) (list "--eval-host" "--target aarch64-apple-darwin")))))
-                  (mh-check c "Darwin bootstrap recipe: stage0_vm Mach-O Stage-1 or BOOTSTRAP_OBJ, then alien-bootstrap"
+                  (tally3-check c "Darwin bootstrap recipe: stage0_vm Mach-O Stage-1 or BOOTSTRAP_OBJ, then alien-bootstrap"
                     (mh-all-p (nth 1 mk-b) (list "stage0_vm.c" "xa-compile-air-obj-opts" "build/alien-bootstrap"
                                                  "tools/cli/xa_compiler_main.aln" "-mmacosx-version-min=14.0"))))))
          ;; build/alien clang argv for aarch64-apple-darwin links ($CC = a logging fake driver).
          (fdir (cat tmp "/fakecc"))
-         (_d (mh-run (list "/bin/mkdir" "-m" "700" "-p" fdir)))
+         (_d (exec-argv (list "/bin/mkdir" "-m" "700" "-p" fdir)))
          (fcc (cat fdir "/cc"))
          (_w (write-file fcc (mh-fake-cc-src)))
-         (_c (mh-run (list "/bin/chmod" "700" fcc)))
+         (_c (exec-argv (list "/bin/chmod" "700" fcc)))
          (hello (cat tmp "/hello.aln"))
          (_h (write-file hello (mh-hello-src)))
          (lexe (cat tmp "/hello_darwin"))
-         (r-l (mh-run (list "/usr/bin/env" (cat "CC=" fcc) "build/alien" "--target" "aarch64-apple-darwin" "--minos" "15.0"
+         (r-l (exec-argv (list "/usr/bin/env" (cat "CC=" fcc) "build/alien" "--target" "aarch64-apple-darwin" "--minos" "15.0"
                             "--file" hello "--link-exe" lexe)))
-         (argv (if (mh-nonempty-p (cat fdir "/argv.log")) (read-file (cat fdir "/argv.log")) ""))
-         (st5 (mh-check st4 "aarch64-apple-darwin --link-exe runs $CC with -arch arm64 -mmacosx-version-min=<minos> ... -lpthread -lm"
+         (argv (if (file-nonempty-p (cat fdir "/argv.log")) (read-file (cat fdir "/argv.log")) ""))
+         (st5 (tally3-check st4 "aarch64-apple-darwin --link-exe runs $CC with -arch arm64 -mmacosx-version-min=<minos> ... -lpthread -lm"
                 (and (fx= (nth 0 r-l) 0)
                      (mh-all-p argv (list "-arch\narm64\n-mmacosx-version-min=15.0\n" "\n-o\n" "-lpthread\n-lm\n")))))
-         (r-sh (mh-run (list "/usr/bin/env" (cat "CC=" fcc) "build/alien" "--target" "aarch64-apple-darwin" "--file" hello
+         (r-sh (exec-argv (list "/usr/bin/env" (cat "CC=" fcc) "build/alien" "--target" "aarch64-apple-darwin" "--file" hello
                              "--link-shared" (cat tmp "/libhello.dylib"))))
-         (argv2 (if (mh-nonempty-p (cat fdir "/argv.log")) (read-file (cat fdir "/argv.log")) ""))
-         (st6 (mh-check st5 "aarch64-apple-darwin --link-shared runs $CC -dynamiclib -arch arm64 -mmacosx-version-min=14.0"
+         (argv2 (if (file-nonempty-p (cat fdir "/argv.log")) (read-file (cat fdir "/argv.log")) ""))
+         (st6 (tally3-check st5 "aarch64-apple-darwin --link-shared runs $CC -dynamiclib -arch arm64 -mmacosx-version-min=14.0"
                 (and (fx= (nth 0 r-sh) 0)
                      (mh-all-p argv2 (list "-dynamiclib\n-arch\narm64\n-mmacosx-version-min=14.0\n"))
-                     (not (mh-has-p argv2 "-lpthread"))))))
+                     (not (has-substr-p argv2 "-lpthread"))))))
     (if macos
       st6
       (let* ((lbin (cat tmp "/hello_linux"))
-             (r-b (mh-run (list "build/alien" "--file" hello "--bin" lbin)))
-             (r-x (if (fx= (nth 0 r-b) 0) (mh-run (list lbin)) (list 1 "" "")))
-             (a (mh-check st6 "Linux host: default --bin still emits a static x86-64 ELF that runs"
-                  (and (equal (mh-magic lbin) "7f454c46") (mh-has-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
-             (r-d (mh-run (list "build/alien" "--target" "aarch64-apple-darwin" "--file" hello "--bin" (cat tmp "/x")))))
-        (mh-check a "Linux host: --target aarch64-apple-darwin --bin still fails closed (no host clang link)"
-          (and (not (fx= (nth 0 r-d) 0)) (mh-has-p (cat (nth 1 r-d) (nth 2 r-d)) "--out-elf is not supported")))))))
+             (r-b (exec-argv (list "build/alien" "--file" hello "--bin" lbin)))
+             (r-x (if (fx= (nth 0 r-b) 0) (exec-argv (list lbin)) (list 1 "" "")))
+             (a (tally3-check st6 "Linux host: default --bin still emits a static x86-64 ELF that runs"
+                  (and (equal (mh-magic lbin) "7f454c46") (has-substr-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
+             (r-d (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--file" hello "--bin" (cat tmp "/x")))))
+        (tally3-check a "Linux host: --target aarch64-apple-darwin --bin still fails closed (no host clang link)"
+          (and (not (fx= (nth 0 r-d) 0)) (has-substr-p (cat (nth 1 r-d) (nth 2 r-d)) "--out-elf is not supported")))))))
 
 ;; The object-built compiler's `--call` dispatcher end to end: build/alien-compiler on macOS, else the same
 ;; dispatcher linked into a packed x86-64 ELF and compared against build/alien-compiler (`--args`, --emit-air[-l]).
@@ -514,47 +491,47 @@
          (disp (if macos "build/alien-compiler" (cat tmp "/disp_compiler")))
          (r0 (if macos
                (list 0 "" "")
-               (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" man
+               (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" man
                              "--out-elf" disp))))
-         (st1 (mh-check st0 "dispatcher compiler available (Mach-O build/alien-compiler, or packed ELF on Linux)"
-                (and (fx= (nth 0 r0) 0) (mh-nonempty-p disp)))))
+         (st1 (tally3-check st0 "dispatcher compiler available (Mach-O build/alien-compiler, or packed ELF on Linux)"
+                (and (fx= (nth 0 r0) 0) (file-nonempty-p disp)))))
     (if (not (fx= (nth 0 r0) 0))
       (progn (print-err (nth 2 r0)) st1)
       (let* ((src "examples/hello_pure.aln")
              (dbin (cat tmp "/disp_caps_none"))
              (rbin (cat tmp "/ref_caps_none"))
-             (r-d (mh-run (list "build/alien" "--compiler" disp "--target" "x86-64-linux" "--caps" "none" "--file" src
+             (r-d (exec-argv (list "build/alien" "--compiler" disp "--target" "x86-64-linux" "--caps" "none" "--file" src
                                 "--bin" dbin)))
-             (r-r (if macos (list 0 "" "") (mh-run (list "build/alien" "--target" "x86-64-linux" "--caps" "none" "--file" src
+             (r-r (if macos (list 0 "" "") (exec-argv (list "build/alien" "--target" "x86-64-linux" "--caps" "none" "--file" src
                                                           "--bin" rbin))))
-             (same-bin (or macos (fx= (nth 0 (mh-run (list "cmp" "-s" dbin rbin))) 0)))
+             (same-bin (or macos (fx= (nth 0 (exec-argv (list "cmp" "-s" dbin rbin))) 0)))
              (_e1 (if (fx= (nth 0 r-d) 0) nil (print-err (nth 2 r-d))))
-             (st2 (mh-check st1 "--args: build/alien --compiler <dispatcher> --target x86-64-linux --caps none --bin (8-arg full-prof entry)"
+             (st2 (tally3-check st1 "--args: build/alien --compiler <dispatcher> --target x86-64-linux --caps none --bin (8-arg full-prof entry)"
                     (and (fx= (nth 0 r-d) 0) (fx= (nth 0 r-r) 0) (equal (mh-magic dbin) "7f454c46") same-bin)))
              (st3 (mh-emit-check tmp st2 disp src "--emit-air" macos))
              (st4 (mh-emit-check tmp st3 disp src "--emit-air-l" macos))
-             (r-ok (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)")))
-             (r-bad1 (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) . 0)")))
-             (r-bad2 (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0) (1)")))
+             (r-ok (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)")))
+             (r-bad1 (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) . 0)")))
+             (r-bad2 (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0) (1)")))
              (msg "invalid --args: expected exactly one proper list")
-             (st5 (mh-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
-                    (and (fx= (nth 0 r-ok) 0) (mh-has-p (nth 1 r-ok) "t")
-                         (not (fx= (nth 0 r-bad1) 0)) (mh-has-p (nth 2 r-bad1) msg)
-                         (not (fx= (nth 0 r-bad2) 0)) (mh-has-p (nth 2 r-bad2) msg))))
-             (r-ob1 (mh-run (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
-             (r-ob2 (mh-run (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")"))))
-        (mh-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
+             (st5 (tally3-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
+                    (and (fx= (nth 0 r-ok) 0) (has-substr-p (nth 1 r-ok) "t")
+                         (not (fx= (nth 0 r-bad1) 0)) (has-substr-p (nth 2 r-bad1) msg)
+                         (not (fx= (nth 0 r-bad2) 0)) (has-substr-p (nth 2 r-bad2) msg))))
+             (r-ob1 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
+             (r-ob2 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")"))))
+        (tally3-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
           (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
                (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n")))))))
 
 ;; `build/alien --compiler <dispatcher> <flag> --file src` succeeds with an AIR module (identical to the default
 ;; compiler's output off macOS).
 (def mh-emit-check ((tmp str) (st (list i64)) (disp str) (src str) (flag str) (macos bool)) -> (list i64) (!io !exec)
-  (let* ((r-d (mh-run (list "build/alien" "--compiler" disp flag "--file" src)))
-         (r-r (if macos r-d (mh-run (list "build/alien" flag "--file" src)))))
+  (let* ((r-d (exec-argv (list "build/alien" "--compiler" disp flag "--file" src)))
+         (r-r (if macos r-d (exec-argv (list "build/alien" flag "--file" src)))))
     (if (fx= (nth 0 r-d) 0) nil (print-err (nth 2 r-d)))
-    (mh-check st (cat flag " through the dispatcher (xa-emit-air" (if (equal flag "--emit-air-l") "-l" "") "-text, 4 --args)")
-      (and (fx= (nth 0 r-d) 0) (mh-has-p (nth 1 r-d) "(air-module") (fx= (nth 0 r-r) 0)
+    (tally3-check st (cat flag " through the dispatcher (xa-emit-air" (if (equal flag "--emit-air-l") "-l" "") "-text, 4 --args)")
+      (and (fx= (nth 0 r-d) 0) (has-substr-p (nth 1 r-d) "(air-module") (fx= (nth 0 r-r) 0)
            (equal (nth 1 r-d) (nth 1 r-r))))))
 
 ;; tools/bootstrap/stage0_vm.c portability: no Linux-only headers/APIs, and a clean -Wall -Wextra -Werror build.
@@ -564,59 +541,59 @@
                        "MAP_ANONYMOUS" "st_mtim." "getrandom(" "pipe2(" "accept4(" "/proc/self"))
          (hits (mh-banned-hits src banned nil))
          (_p (if (null hits) nil (print-err (cat "  [LINUX-ONLY] " (str hits)))))
-         (st1 (mh-check st0 "stage0_vm.c uses no Linux-only headers or APIs and opts into _DARWIN_C_SOURCE on __APPLE__"
-                (and (null hits) (mh-has-p src "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)")
-                     (mh-has-p src "#define _DARWIN_C_SOURCE 1"))))
+         (st1 (tally3-check st0 "stage0_vm.c uses no Linux-only headers or APIs and opts into _DARWIN_C_SOURCE on __APPLE__"
+                (and (null hits) (has-substr-p src "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)")
+                     (has-substr-p src "#define _DARWIN_C_SOURCE 1"))))
          (cc (sh/which "cc")))
     (if (null cc)
-      (mh-skip st1 "stage0_vm.c -std=c11 -Wall -Wextra -Werror build" "cc not found")
+      (tally3-skip-reason st1 "stage0_vm.c -std=c11 -Wall -Wextra -Werror build" "cc not found")
       (let* ((bin (cat tmp "/stage0_vm"))
-             (r (mh-run (list cc "-O1" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" bin "tools/bootstrap/stage0_vm.c" "-lm"))))
+             (r (exec-argv (list cc "-O1" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" bin "tools/bootstrap/stage0_vm.c" "-lm"))))
         (if (fx= (nth 0 r) 0) nil (print-err (nth 2 r)))
-        (mh-check st1 "stage0_vm.c builds with cc -std=c11 -Wall -Wextra -Werror" (fx= (nth 0 r) 0))))))
+        (tally3-check st1 "stage0_vm.c builds with cc -std=c11 -Wall -Wextra -Werror" (fx= (nth 0 r) 0))))))
 
 ;; Banned substrings present in src.
 (def mh-banned-hits ((src str) (bs (list str)) (acc (list str))) -> (list str)
   (cond
     ((null bs) acc)
-    ((mh-has-p src (car bs)) (mh-banned-hits src (cdr bs) (cons (car bs) acc)))
+    ((has-substr-p src (car bs)) (mh-banned-hits src (cdr bs) (cons (car bs) acc)))
     (t (mh-banned-hits src (cdr bs) acc))))
 
 ;; Native macOS Apple Silicon toolchain checks (the coordinator's live Mac run).
 (def mh-macos ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
   (let* ((cm (mh-magic "build/alien-compiler"))
-         (st1 (mh-check st0 "build/alien-compiler is a native arm64 Mach-O executable" (equal cm "cffaedfe")))
+         (st1 (tally3-check st0 "build/alien-compiler is a native arm64 Mach-O executable" (equal cm "cffaedfe")))
          (hello (cat tmp "/hello.aln"))
-         (r-e (mh-run (list "build/alien-compiler" "--call" "xa-expand-program-source" "--aln-file-arg" hello "--raw")))
-         (st2 (mh-check st1 "Mach-O build/alien-compiler --call xa-expand-program-source --aln-file-arg --raw"
-                (and (fx= (nth 0 r-e) 0) (mh-has-p (nth 1 r-e) "MACOS_HOST_HELLO"))))
+         (r-e (exec-argv (list "build/alien-compiler" "--call" "xa-expand-program-source" "--aln-file-arg" hello "--raw")))
+         (st2 (tally3-check st1 "Mach-O build/alien-compiler --call xa-expand-program-source --aln-file-arg --raw"
+                (and (fx= (nth 0 r-e) 0) (has-substr-p (nth 1 r-e) "MACOS_HOST_HELLO"))))
          (hbin (cat tmp "/hello_native"))
-         (r-b (mh-run (list "build/alien" "--file" hello "--bin" hbin)))
-         (r-x (if (fx= (nth 0 r-b) 0) (mh-run (list hbin)) (list 1 "" (nth 2 r-b))))
-         (st3 (mh-check st2 "build/alien --file --bin (default aarch64-apple-darwin, temp .o + clang) runs natively"
-                (and (equal (mh-magic hbin) "cffaedfe") (mh-has-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
+         (r-b (exec-argv (list "build/alien" "--file" hello "--bin" hbin)))
+         (r-x (if (fx= (nth 0 r-b) 0) (exec-argv (list hbin)) (list 1 "" (nth 2 r-b))))
+         (st3 (tally3-check st2 "build/alien --file --bin (default aarch64-apple-darwin, temp .o + clang) runs natively"
+                (and (equal (mh-magic hbin) "cffaedfe") (has-substr-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
          (live (cat tmp "/live.aln"))
          (_l (write-file live (mh-live-src)))
          (lbin (cat tmp "/live_native"))
-         (r-lb (mh-run (list "build/alien" "--target" "aarch64-apple-darwin" "--file" live "--bin" lbin)))
-         (r-lx (if (fx= (nth 0 r-lb) 0) (mh-run (list lbin)) (list 1 "" (nth 2 r-lb))))
-         (st4 (mh-check st3 "explicit --target aarch64-apple-darwin --bin: live stat + readdir + par-let + sys-exec"
-                (mh-has-p (nth 1 r-lx) "MACOS_LIVE_OK:t:t:113:0")))
+         (r-lb (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--file" live "--bin" lbin)))
+         (r-lx (if (fx= (nth 0 r-lb) 0) (exec-argv (list lbin)) (list 1 "" (nth 2 r-lb))))
+         (st4 (tally3-check st3 "explicit --target aarch64-apple-darwin --bin: live stat + readdir + par-let + sys-exec"
+                (has-substr-p (nth 1 r-lx) "MACOS_LIVE_OK:t:t:113:0")))
          (acr (cat tmp "/acr.aln"))
          (_a (write-file acr (mh-acr-src)))
          (abin (cat tmp "/acr_native"))
-         (r-ab (mh-run (list "build/alien" "--acr" "--file" acr "--bin" abin)))
-         (r-ax (if (fx= (nth 0 r-ab) 0) (mh-run (list abin)) (list 1 "" (nth 2 r-ab))))
-         (st5 (mh-check st4 "build/alien --acr --bin links a kqueue ACR Mach-O that runs natively"
-                (mh-has-p (nth 1 r-ax) "MACOS_ACR_OK:42")))
-         (r-ar (mh-run (list "build/alien" "--target" "aarch64-apple-darwin" "--acr" "--file" acr)))
-         (st6 (mh-check st5 "build/alien --acr without an output links a temporary executable and runs it"
-                (mh-has-p (nth 1 r-ar) "MACOS_ACR_OK:42")))
-         (r-r (mh-run (list "build/alien" "--file" hello "--run" "xa-cli-main")))
-         (st7 (mh-check st6 "build/alien --file --run (temporary Mach-O link) runs" (mh-has-p (nth 1 r-r) "MACOS_HOST_HELLO")))
+         (r-ab (exec-argv (list "build/alien" "--acr" "--file" acr "--bin" abin)))
+         (r-ax (if (fx= (nth 0 r-ab) 0) (exec-argv (list abin)) (list 1 "" (nth 2 r-ab))))
+         (st5 (tally3-check st4 "build/alien --acr --bin links a kqueue ACR Mach-O that runs natively"
+                (has-substr-p (nth 1 r-ax) "MACOS_ACR_OK:42")))
+         (r-ar (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--acr" "--file" acr)))
+         (st6 (tally3-check st5 "build/alien --acr without an output links a temporary executable and runs it"
+                (has-substr-p (nth 1 r-ar) "MACOS_ACR_OK:42")))
+         (r-r (exec-argv (list "build/alien" "--file" hello "--run" "xa-cli-main")))
+         (st7 (tally3-check st6 "build/alien --file --run (temporary Mach-O link) runs" (has-substr-p (nth 1 r-r) "MACOS_HOST_HELLO")))
          (xbin (cat tmp "/hello_x64"))
-         (r-xl (mh-run (list "build/alien" "--target" "x86-64-linux" "--file" hello "--bin" xbin))))
-    (mh-check st7 "explicit --target x86-64-linux --bin from macOS still emits a static Linux ELF"
+         (r-xl (exec-argv (list "build/alien" "--target" "x86-64-linux" "--file" hello "--bin" xbin))))
+    (tally3-check st7 "explicit --target x86-64-linux --bin from macOS still emits a static Linux ELF"
       (and (fx= (nth 0 r-xl) 0) (equal (mh-magic xbin) "7f454c46")))))
 
 ;; Body of the `(def <name> () -> str` shell prelude in a tool source ("" when absent).
@@ -631,7 +608,7 @@
   (let* ((a (mh-prelude-body (read-file "tools/alien_cli/xa_cli_core.aln") "xac-sh-portable-fns"))
          (b (mh-prelude-body (read-file "tools/run/xa_run_core.aln") "xar-sh-portable-fns"))
          (c (mh-prelude-body (read-file "tools/xa_fmt.aln") "xaf-sh-portable-fns")))
-    (mh-check st "MAC-LIVE-3: alien / alien-run / alien-fmt share one GNU+BSD shell prelude (st, cm_d, mv_t, cp_mode, os_lnk)"
+    (tally3-check st "MAC-LIVE-3: alien / alien-run / alien-fmt share one GNU+BSD shell prelude (st, cm_d, mv_t, cp_mode, os_lnk)"
       (and (fx> (len a) 0) (equal a c)
            (mh-all-p b (list "stat -c " "stat -f " "%Mp%Lp" "mv -fh" "private$1" "shasum -a 256" "%i*)" "%Z*)"))))))
 
@@ -692,9 +669,9 @@
 
 ;; Report command diagnostics only for a failed assertion, including BSD stat errors on warm hits.
 (def mh-cache-result ((st (list i64)) (name str) (r (list any))) -> (list i64) !io
-  (let ((ok (and (fx= (nth 0 r) 0) (not (mh-has-p (nth 2 r) "stat: illegal option -- c")))))
+  (let ((ok (and (fx= (nth 0 r) 0) (not (has-substr-p (nth 2 r) "stat: illegal option -- c")))))
     (if ok nil (print-err (cat (nth 1 r) (nth 2 r))))
-    (mh-check st name ok)))
+    (tally3-check st name ok)))
 
 ;; Exercise cold/warm XAO, reaping, output alias guards and both CLI flags without executing the Linux ELF.
 (def- mh-xao-shell () -> str
@@ -747,10 +724,10 @@
   (let ((rand-src (cat tmp "/rand.aln")) (caps-src (cat tmp "/rand-caps.aln")))
     (write-file rand-src (mh-rand-src))
     (write-file caps-src "(def xa-cli-main () -> i64 (len (sys-random-bytes 1)))\n")
-    (let* ((a (mh-cache-result st "native lowercase rand-hex" (mh-run (list "build/alien-run" "--lib-dir" "lib" rand-src))))
-           (r (mh-run (list "build/alien" "--file" caps-src "--caps" "none" "--bin" (cat tmp "/rand-denied")))))
-      (mh-check a "sys-random-bytes needs fs-ro even without an effect annotation"
-        (and (not (fx= (nth 0 r) 0)) (mh-has-p (nth 2 r) "Capability error"))))))
+    (let* ((a (mh-cache-result st "native lowercase rand-hex" (exec-argv (list "build/alien-run" "--lib-dir" "lib" rand-src))))
+           (r (exec-argv (list "build/alien" "--file" caps-src "--caps" "none" "--bin" (cat tmp "/rand-denied")))))
+      (tally3-check a "sys-random-bytes needs fs-ro even without an effect annotation"
+        (and (not (fx= (nth 0 r) 0)) (has-substr-p (nth 2 r) "Capability error"))))))
 
 ;; Expose only the permitted host commands, leaving room for BSD-only tools absent from the Linux /usr/bin.
 (def- mh-emu-tools ((names (list str)) (acc (list str))) -> (list str)
@@ -788,7 +765,7 @@
 
 ;; Run one shell script inside the macOS-layout sandbox, returning (rc stdout stderr).
 (def mh-emu-run ((argv (list str)) (script str)) -> (list any) !exec
-  (mh-run (append argv (list script))))
+  (exec-argv (append argv (list script))))
 
 ;; macOS userland emulation on Linux (bwrap): reproduces the three live-Mac failures without a Mac and checks the fixes
 ;; (relative build/alien and build/alien-run find their siblings without /proc, --link-exe and the alien-run cache accept
@@ -797,39 +774,39 @@
   (let* ((bw (sh/which "bwrap"))
          (name "macOS userland emulation (no /proc, BSD stat/mv/chmod, /tmp -> private/tmp)"))
     (cond
-      ((null bw) (mh-skip st0 name "bwrap not found"))
-      ((not (sh/exec-p "/usr/bin/sh")) (mh-skip st0 name "host /usr/bin/sh not found (non-merged /usr)"))
+      ((null bw) (tally3-skip-reason st0 name "bwrap not found"))
+      ((not (sh/exec-p "/usr/bin/sh")) (tally3-skip-reason st0 name "host /usr/bin/sh not found (non-merged /usr)"))
       (t
-       (let* ((repo (nth 1 (mh-run (list "/bin/sh" "-c" "printf %s \"$(pwd -P)\""))))
+       (let* ((repo (nth 1 (exec-argv (list "/bin/sh" "-c" "printf %s \"$(pwd -P)\""))))
               (_p (write-file (cat tmp "/SystemVersion.plist") "<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>\n"))
               (_h (write-file (cat tmp "/h.aln") "(def xa-cli-main () !io (print \"MH_EMU_OK\") 0)\n"))
               (fdir (cat tmp "/fk"))
-              (_d (mh-run (list "/bin/mkdir" "-m" "700" "-p" fdir)))
+              (_d (exec-argv (list "/bin/mkdir" "-m" "700" "-p" fdir)))
               (_w (write-file (cat fdir "/cc") (mh-fake-cc-src)))
-              (_c (mh-run (list "/bin/chmod" "700" (cat fdir "/cc"))))
+              (_c (exec-argv (list "/bin/chmod" "700" (cat fdir "/cc"))))
               (argv (mh-emu-argv bw repo tmp))
               (probe (mh-emu-run argv "[ ! -e /proc/self ] && [ \"$(readlink /tmp)\" = private/tmp ] && ! stat -c %u / 2>/dev/null")))
          (if (not (fx= (nth 0 probe) 0))
-           (mh-skip st0 name "bwrap cannot create the sandbox (user namespaces disabled?)")
+           (tally3-skip-reason st0 name "bwrap cannot create the sandbox (user namespaces disabled?)")
            (let* ((r1 (mh-emu-run argv "build/alien --file /Users/dev/t/h.aln --run xa-cli-main && cd build && ./alien --file /Users/dev/t/h.aln --run xa-cli-main"))
-                  (st1 (mh-check st0 "MAC-LIVE-1: relative build/alien and ./alien find build/alien-compiler without /proc"
-                         (and (fx= (nth 0 r1) 0) (fx= (mh-count (nth 1 r1) "MH_EMU_OK" 0 0) 2))))
+                  (st1 (tally3-check st0 "MAC-LIVE-1: relative build/alien and ./alien find build/alien-compiler without /proc"
+                         (and (fx= (nth 0 r1) 0) (fx= (count-substr-from (nth 1 r1) "MH_EMU_OK" 0 0) 2))))
                   (lk (cat "CC=/Users/dev/t/fk/cc build/alien --target aarch64-apple-darwin --file /Users/dev/t/h.aln "
                            "--link-exe"))
                   (r2 (mh-emu-run argv (cat lk " /tmp/hd && [ -f /private/tmp/hd ] && " lk " /var/folders/zz/T/hd && "
                                             "[ -f /private/var/folders/zz/T/hd ] && " lk " /tmp/../tmp/hd2 && echo LINK_OK")))
-                  (st2 (mh-check st1 "MAC-LIVE-2: --link-exe accepts the Apple /tmp and /var root symlinks"
-                         (mh-has-p (nth 1 r2) "LINK_OK")))
+                  (st2 (tally3-check st1 "MAC-LIVE-2: --link-exe accepts the Apple /tmp and /var root symlinks"
+                         (has-substr-p (nth 1 r2) "LINK_OK")))
                   (r3 (mh-emu-run argv (cat "mkdir /tmp/real && ln -s /tmp/real /tmp/ulink && for o in /tmp/ulink/hd /etc/hd; do "
                                             lk " \"$o\" 2>&1; done")))
-                  (st3 (mh-check st2 "MAC-LIVE-2: every other symlink (user /tmp/ulink, Apple /etc) is still refused"
-                         (and (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /private/tmp/ulink")
-                              (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /etc"))))
+                  (st3 (tally3-check st2 "MAC-LIVE-2: every other symlink (user /tmp/ulink, Apple /etc) is still refused"
+                         (and (has-substr-p (nth 1 r3) "refusing symlinked --link-exe path: /private/tmp/ulink")
+                              (has-substr-p (nth 1 r3) "refusing symlinked --link-exe path: /etc"))))
                   (r4 (mh-emu-run argv (cat "set -- /tmp /Users/dev/t/h.aln MH_EMU_OK; " (mh-warm-shell)
                                             "; build/alien-run --lib-dir lib /Users/dev/t/h.aln | grep -qx MH_EMU_OK")))
                   (st4 (mh-cache-result st3 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r4))
                   (st-cache (if (not (sh/exec-p "/usr/bin/make"))
-                              (mh-skip st4 "BSD Make cache" "make not found")
+                              (tally3-skip-reason st4 "BSD Make cache" "make not found")
                               (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
                                 (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
                                   (mh-cache-shell)))))
@@ -839,19 +816,19 @@
                   (st-rand (mh-cache-result st-xao "lowercase rand-hex without /proc or exec capability"
                              (mh-emu-run argv "[ ! -e /proc/self ] && build/alien-run --lib-dir lib /Users/dev/t/rand.aln")))
                   (st-test (if (not (sh/exec-p "build/alien-test"))
-                             (mh-skip st-rand "BSD alien-test --only 0" "build/alien-test not found")
+                             (tally3-skip-reason st-rand "BSD alien-test --only 0" "build/alien-test not found")
                              (mh-cache-result st-rand "BSD alien-test --only 0 outside the checkout without /proc"
                                (mh-emu-run argv "cd /tmp && /Users/dev/repo/build/alien-test --only 0"))))
                   (st-render (cond
                                ((not (sh/exec-p "/usr/bin/make"))
-                                (mh-skip st-test "BSD make render-src" "make not found"))
+                                (tally3-skip-reason st-test "BSD make render-src" "make not found"))
                                ((not (sh/exec-p "build/alien-render"))
-                                (mh-skip st-test "BSD make render-src" "build/alien-render not found"))
+                                (tally3-skip-reason st-test "BSD make render-src" "build/alien-render not found"))
                                (t
                                 (mh-cache-result st-test "BSD make render-src without /proc"
                                   (mh-emu-run argv (mh-render-shell))))))
                   (st-irv (if (not (sh/exec-p "build/alien-ir-verify"))
-                            (mh-skip st-render "BSD alien-ir-verify" "build/alien-ir-verify not found")
+                            (tally3-skip-reason st-render "BSD alien-ir-verify" "build/alien-ir-verify not found")
                             (mh-cache-result st-render "BSD alien-ir-verify: no /proc, trailing-slash TMPDIR, BSD chmod (x64 + a64)"
                               (mh-emu-run argv
                                 (cat "set -eu; [ ! -e /proc/self ]; "
@@ -861,61 +838,56 @@
                   (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
                                             "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
                                             "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
-             (mh-check st-irv "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
-               (mh-has-p (nth 1 r5) "FMT_OK")))))))))
-
-;; Number of non-overlapping occurrences of needle in s from pos.
-(def mh-count ((s str) (needle str) (pos i64) (n i64)) -> i64
-  (let ((k (string-find s needle pos)))
-    (if (fx< k 0) n (mh-count s needle (fx+ k (len needle)) (fx+ n 1)))))
+             (tally3-check st-irv "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
+               (has-substr-p (nth 1 r5) "FMT_OK")))))))))
 
 ;; Live MAC-LIVE checks on a real Mac: --link-exe and the alien-run cache under the Apple /tmp root symlink.
 (def mh-macos-live ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
-  (let* ((r-d (mh-run (list "/bin/sh" "-c" "d=$(mktemp -d /tmp/mh-live.XXXXXX) && printf %s \"$d\"")))
+  (let* ((r-d (exec-argv (list "/bin/sh" "-c" "d=$(mktemp -d /tmp/mh-live.XXXXXX) && printf %s \"$d\"")))
          (d (nth 1 r-d))
          (hello (cat tmp "/hello.aln"))
          (lexe (cat d "/hello_tmp"))
-         (r-l (mh-run (list "build/alien" "--file" hello "--link-exe" lexe)))
-         (r-lx (if (fx= (nth 0 r-l) 0) (mh-run (list lexe)) (list 1 "" (nth 2 r-l))))
-         (st1 (mh-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs"
-                (mh-has-p (nth 1 r-lx) "MACOS_HOST_HELLO")))
-         (_s (mh-run (list "/bin/ln" "-s" d (cat d "/ulink"))))
-         (r-u (mh-run (list "build/alien" "--file" hello "--link-exe" (cat d "/ulink/x"))))
-         (st2 (mh-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
-                (mh-has-p (nth 2 r-u) "refusing symlinked --link-exe path")))
-         (r-a (mh-run (list "/bin/sh" "-c" (mh-warm-shell) "_" d hello "MACOS_HOST_HELLO")))
+         (r-l (exec-argv (list "build/alien" "--file" hello "--link-exe" lexe)))
+         (r-lx (if (fx= (nth 0 r-l) 0) (exec-argv (list lexe)) (list 1 "" (nth 2 r-l))))
+         (st1 (tally3-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs"
+                (has-substr-p (nth 1 r-lx) "MACOS_HOST_HELLO")))
+         (_s (exec-argv (list "/bin/ln" "-s" d (cat d "/ulink"))))
+         (r-u (exec-argv (list "build/alien" "--file" hello "--link-exe" (cat d "/ulink/x"))))
+         (st2 (tally3-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
+                (has-substr-p (nth 2 r-u) "refusing symlinked --link-exe path")))
+         (r-a (exec-argv (list "/bin/sh" "-c" (mh-warm-shell) "_" d hello "MACOS_HOST_HELLO")))
          (st3 (mh-cache-result st2 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r-a))
          (st4 (mh-cache-result st3 "Native BSD XAO: cold/warm ELF, cache/key guards and CLI flags"
-                (mh-run (list "/bin/sh" "-c" (mh-xao-shell))))))
+                (exec-argv (list "/bin/sh" "-c" (mh-xao-shell))))))
     (sh/rm-rf d)
     (let ((st5 (mh-cache-result st4 "native Darwin alien-test --only 0"
-                 (mh-run (list "build/alien-test" "--only" "0")))))
+                 (exec-argv (list "build/alien-test" "--only" "0")))))
       (if (null (sh/which "make"))
-        (mh-skip st5 "BSD Make cache" "make not found")
+        (tally3-skip-reason st5 "BSD Make cache" "make not found")
         (mh-cache-result st5 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
-          (mh-run (list "/bin/sh" "-c" (mh-cache-shell))))))))
+          (exec-argv (list "/bin/sh" "-c" (mh-cache-shell))))))))
 
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
 (def mh-heavy ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec)
   (let ((qemu (sh/which "qemu-aarch64")))
     (if (null qemu)
-      (mh-skip st0 "AArch64 dispatcher compiler emits the identical Mach-O compiler object" "qemu-aarch64 not found")
+      (tally3-skip-reason st0 "AArch64 dispatcher compiler emits the identical Mach-O compiler object" "qemu-aarch64 not found")
       (let* ((man (cat tmp "/compiler.manifest"))
              (_w (write-file man "build/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
              (a64 (cat tmp "/compiler_a64"))
              (o1 (cat tmp "/stage1_linux.o"))
              (o2 (cat tmp "/stage1_qemu.o"))
-             (r1 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed" "--aln-manifest" man
+             (r1 (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed" "--aln-manifest" man
                                "--out-elf" a64)))
              (oc (list "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "-O2" "--aln-manifest" man
                        "--out-obj"))
-             (r2 (mh-run (append (list "build/alien-compiler") oc (list o1))))
-             (r3 (if (fx= (nth 0 r1) 0) (mh-run (append (list qemu a64) oc (list o2))) (list 1 "" (nth 2 r1))))
+             (r2 (exec-argv (append (list "build/alien-compiler") oc (list o1))))
+             (r3 (if (fx= (nth 0 r1) 0) (exec-argv (append (list qemu a64) oc (list o2))) (list 1 "" (nth 2 r1))))
              (same (and (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0)
-                        (fx= (nth 0 (mh-run (list "cmp" "-s" o1 o2))) 0))))
+                        (fx= (nth 0 (exec-argv (list "cmp" "-s" o1 o2))) 0))))
         (if same nil (print-err (cat (nth 2 r2) (nth 2 r3))))
-        (mh-check st0 "AArch64 dispatcher compiler (qemu) emits the identical -O2 Mach-O compiler object" same)))))
+        (tally3-check st0 "AArch64 dispatcher compiler (qemu) emits the identical -O2 Mach-O compiler object" same)))))
 
 ;; Entry point: run the suite in a private temp directory and exit non-zero on failure (or SKIP under --no-skip).
 (def xa-cli-main () (!io !fs !exec !try)
@@ -929,7 +901,7 @@
              (s2b (mh-entropy tmp (mh-prelude-check s2)))
              (s3 (if macos
                    (mh-macos-live tmp (mh-macos tmp s2b))
-                   (mh-emu tmp (mh-skip s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
+                   (mh-emu tmp (tally3-skip-reason s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
                                  "not a macOS Apple Silicon host"))))
              (st (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
         (sh/rm-rf tmp)

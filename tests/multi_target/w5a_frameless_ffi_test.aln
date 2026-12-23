@@ -13,41 +13,13 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check into a (pass . fail) counter pair and print PASS/FAIL.
-(def w5-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Record a skip for a missing optional tool.
-(def w5-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import mt_test_helpers :only (command-v-or-nil run-log-stdout-stderr tally-check tally-skip user-mt-tmpdir))
 
 ;; Print final summary and return 0 on all-pass or 1 on any failure.
 (def w5-summary ((st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== w5a_frameless_ffi_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run an external command, logging output on non-zero exit.
-(def w5-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((res (sys-exec cmd "")))
-    (if (not (fx= (nth 0 res) 0))
-      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
-
-;; Resolve a tool on PATH via command -v, or return nil.
-(def w5-which ((tool str)) -> (? str) !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
-         (out (s/trim (nth 1 r))))
-    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
-
-;; Return $ALIEN_MT_TMPDIR if set and non-empty, else nil.
-(def w5-user-tmp () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
 
 ;; Alien --lib source exercising all 5 frameless FFI entrypoints plus slow-path trap & BigInt tests.
 (def w5-lib-src () -> str
@@ -233,7 +205,7 @@
          (ok (and (fx= (nth 0 res) 0) has-sym (fx= (len bad) 0))))
     (if ok nil
       (print-err (cat "  frameless violation in " sym ": has-sym=" (str has-sym) " bad=" bad)))
-    (w5-check st (cat "frameless-x64-" sym) ok)))
+    (tally-check st (cat "frameless-x64-" sym) ok)))
 
 ;; Verify all 5 hot FFI entrypoints are 100% frameless in the compiled x86-64 object.
 (def w5-check-all-frameless ((obj str) (syms (list str)) (st (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -249,21 +221,21 @@
          (exe (cat tmp "/" tag "_host"))
          (_w1 (write-file aln (w5-lib-src)))
          (_w2 (write-file cpath (cat (w5-c-host-hdr) (w5-c-host-body))))
-         (r1 (w5-run (cat "compile " tag " " opt)
+         (r1 (run-log-stdout-stderr (cat "compile " tag " " opt)
                (list alien "--target" "x86-64-linux" opt "--out-obj" obj "--lib" "--file" aln))))
     (if (not (fx= (nth 0 r1) 0))
       r1
-      (let ((r2 (w5-run (cat "gcc " tag) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
+      (let ((r2 (run-log-stdout-stderr (cat "gcc " tag) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
         (if (not (fx= (nth 0 r2) 0))
           r2
-          (w5-run (cat "run " tag) (list "timeout" "120" exe)))))))
+          (run-log-stdout-stderr (cat "run " tag) (list "timeout" "120" exe)))))))
 
 ;; Cross-compile for AArch64 Linux to verify Rule P1 and AArch64 lowering.
 (def w5-xcompile-a64 ((alien str) (tmp str)) -> (list any) (!io !fs !exec)
   (let* ((aln (cat tmp "/w5a_a64.aln"))
          (obj (cat tmp "/w5a_a64.o"))
          (_w (write-file aln (w5-lib-src))))
-    (w5-run "aarch64 cross-compile"
+    (run-log-stdout-stderr "aarch64 cross-compile"
       (list alien "--target" "aarch64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln))))
 
 ;; Tier-1 sandbox refusal loop via alien-eval.
@@ -280,11 +252,11 @@
                     (s/contains joined nm))))
       (if ok nil
         (print-err (cat "  eval " nm " rc=" (str (nth 0 res)) " joined=" joined)))
-      (w5-eval-loop (cdr cases) (w5-check st (cat "alien-eval-" nm "-refuses") ok)))))
+      (w5-eval-loop (cdr cases) (tally-check st (cat "alien-eval-" nm "-refuses") ok)))))
 
 ;; Entrypoint running disassembly frameless checks, sandbox refusal, live -O1/-O2/GC64K, and AArch64 cross-compile.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((user-tmp (w5-user-tmp))
+  (let* ((user-tmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir user-tmp "alien_w5a_frameless_ffi")))
     (if (null resolved)
       (progn
@@ -308,31 +280,31 @@
          (st0 (cons 0 0)))
     (print "=== W5A 100% frameless FFI regression (objdump frameless check, fast+slow paths, traps, sandbox, AArch64) ===")
     (let* ((st1 (w5-eval-loop eval-cases st0))
-           (has-gcc (not (null (w5-which "gcc"))))
-           (has-objdump (not (null (w5-which "objdump"))))
-           (st2 (if (not has-gcc) (w5-skip st1 "x64-live-O1" "gcc")
+           (has-gcc (not (null (command-v-or-nil "gcc"))))
+           (has-objdump (not (null (command-v-or-nil "objdump"))))
+           (st2 (if (not has-gcc) (tally-skip st1 "x64-live-O1" "gcc")
                   (let ((r (w5-live alien tmp "w5a_O1" "-O1")))
-                    (w5-check st1 "x64-live-O1" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
-           (st3 (if (not has-gcc) (w5-skip st2 "x64-live-O2" "gcc")
+                    (tally-check st1 "x64-live-O1" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
+           (st3 (if (not has-gcc) (tally-skip st2 "x64-live-O2" "gcc")
                   (let ((r (w5-live alien tmp "w5a_O2" "-O2")))
-                    (w5-check st2 "x64-live-O2" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
+                    (tally-check st2 "x64-live-O2" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
            (st4
              (cond
                ((not has-objdump)
-                (w5-skip st3 "frameless-x64-objdump" "objdump"))
+                (tally-skip st3 "frameless-x64-objdump" "objdump"))
                (has-gcc
                 (w5-check-all-frameless (cat tmp "/w5a_O2.o") frameless-syms st3))
                (t
                 (let* ((aln (cat tmp "/w5a_dis.aln"))
                        (obj (cat tmp "/w5a_dis.o"))
                        (_w (write-file aln (w5-lib-src)))
-                       (_r (w5-run "compile dis" (list alien "--target" "x86-64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln))))
+                       (_r (run-log-stdout-stderr "compile dis" (list alien "--target" "x86-64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln))))
                   (w5-check-all-frameless obj frameless-syms st3)))))
-           (st5 (if (not has-gcc) (w5-skip st4 "x64-live-O2-gc64k" "gcc")
+           (st5 (if (not has-gcc) (tally-skip st4 "x64-live-O2-gc64k" "gcc")
                   (let ((r (sys-exec (list "sh" "-c" "ALIEN_GC_SIZE=65536 timeout 120 \"$1\"" "sh" (cat tmp "/w5a_O2_host")) "")))
-                    (w5-check st4 "x64-live-O2-gc64k" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
+                    (tally-check st4 "x64-live-O2-gc64k" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W5A_FRAMELESS_FFI_OK"))))))
            (r-a64 (w5-xcompile-a64 alien tmp))
-           (st6 (w5-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
+           (st6 (tally-check st5 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
            (rc (w5-summary st6)))
       (if (and (fx= rc 0) own)
         (progn (sh/rm-rf tmp) rc)

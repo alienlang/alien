@@ -6,30 +6,7 @@
 ;;; Use --run main-clustered for the clustered dataset variant (64 Gaussian-like blobs).
 
 (import db.vector :as vec)
-
-;; LCG step matching the C++ benchmark for identical datasets.
-(def- lcg-next ((state i64)) -> i64
-  (fxand (fx+ (fx* state 1103515245) 12345) 1073741823))
-
-;; Fill lanes i..dim-1 of a fresh vector with uniform [-1, 1) values; returns (vec . state).
-(def- gv-loop ((dim i64) (i i64) (st i64) (v !f32-vec)) -> (pair f32-vec i64)
-  (if (>= i dim) (cons v st)
-    (let* ((ns (lcg-next st)))
-      (gv-loop dim (+ i 1) ns (f32-vec-set v i (- (/ (f64 ns) 536870912.0) 1.0))))))
-
-;; Generate n uniform vectors in order; returns (list . final-state).
-(def- gvs-loop ((n i64) (dim i64) (st i64) (acc (list f32-vec))) -> (pair (list f32-vec) i64)
-  (if (<= n 0) (cons (reverse acc) st)
-    (let* ((vp (gv-loop dim 0 st (f32-vec-make dim 0.0))))
-      (gvs-loop (- n 1) dim (cdr vp) (cons (car vp) acc)))))
-
-;; Clustered variant: 64 uniform centers, each point = center + 0.15 * uniform noise.
-(def- clustered ((pts (list f32-vec)) (centers (vec f32-vec)) (i i64) (acc (list f32-vec)))
-    -> (list f32-vec)
-  (if (null pts) (reverse acc)
-    (clustered (cdr pts) centers (+ i 1)
-      (cons (f32-vec-add (vec-ref centers (fxand (fx* i 2654435761) 63)) (f32-vec-scale (car pts) 0.15))
-            acc))))
+(import vector_bench_kit :only (gvs-loop clustered recall))
 
 ;; Exact top-k ground truth ids (row-major nq*k) from the flat index; never timed.
 (def- ground-truth ((flat vec/FlatVecIndex) (qs (vec f32-vec)) (k i64) (i i64) (acc (list i64)))
@@ -43,21 +20,6 @@
     ((<= k 0) acc)
     ((null xs) (take-ids nil (- k 1) (cons -1 acc)))
     (t (take-ids (cdr xs) (- k 1) (cons (car (car xs)) acc)))))
-
-;; Recall@k of row-major approximate ids against ground truth.
-(def- recall ((got i64-vec) (gt i64-vec) (nq i64) (k i64)) -> f64
-  (/ (f64 (hits got gt k 0 (* nq k) 0)) (f64 (* nq k))))
-
-;; Count approximate ids that appear in the same query's exact row.
-(def- hits ((got i64-vec) (gt i64-vec) (k i64) (i i64) (n i64) (acc i64)) -> i64
-  (if (>= i n) acc
-    (let* ((row (* (fx/ i k) k))
-           (u (i64-vec-ref got i)))
-      (hits got gt k (+ i 1) n (if (and (>= u 0) (in-row gt row k u 0)) (+ acc 1) acc)))))
-
-;; True when u is among the k ids of the row starting at row.
-(def- in-row ((gt i64-vec) (row i64) (k i64) (u i64) (j i64)) -> bool
-  (cond ((>= j k) nil) ((= (i64-vec-ref gt (+ row j)) u) t) (t (in-row gt row k u (+ j 1)))))
 
 ;; Single-shot HNSW search loop (one fresh scratch per query), returning ids row-major.
 (def- hnsw-single ((h vec/HnswIndex) (qs (vec f32-vec)) (k i64) (ef i64) (i i64) (acc (list i64)))

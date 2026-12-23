@@ -10,6 +10,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (check))
 
 ;; Generate K bindings `(t_i (u64* (u64+ r c1) c2))` keeping all K values live simultaneously.
 (def- gen-binds ((i i64) (k i64) (acc str)) -> str
@@ -232,11 +234,6 @@
     (shared-c-body)
     "int main(void) { if (alien_lib_init() != 0) { report(\"INIT\\n\",5); return 2; } int r = run_checks(); if (r != 0) return r; report(\"ALL_OK\\n\",7); return 0; }\n"))
 
-(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
-
 (def- find-tool ((name str) (fallback str)) -> str (!io !fs-ro !exec)
   (let ((w (sh/which name)))
     (cond
@@ -455,8 +452,8 @@
 
 (def- run-a64-live ((st (pair i64 i64)) (wd str) (a64-obj str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((clang (find-tool "clang" "/usr/bin/clang"))
-         (bundled (at (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") "") 1))
-         (lld (find-tool "ld.lld" bundled))
+         (bundled (safe-home-glob (list ".local/opt/*/bin/ld.lld")))
+         (lld (find-tool "ld.lld" (if (null bundled) "" bundled)))
          (qemu (sh/find-qemu-aarch64)))
     (cond
       ((or (equal clang "") (equal lld "") (null qemu))

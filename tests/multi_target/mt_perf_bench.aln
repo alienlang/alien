@@ -9,19 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as sj)
-
-;; Return the canonical list of all 10 multi-target triples.
-(def all-10-targets () -> (list str)
-  (list "x86-64-linux"
-        "aarch64-linux"
-        "aarch64-apple-darwin"
-        "aarch64-apple-ios"
-        "aarch64-apple-ios-sim"
-        "aarch64-linux-android"
-        "x86-64-linux-android"
-        "x86-64-pc-windows-msvc"
-        "wasm32-unknown-unknown"
-        "wasm32-wasi"))
+(import mt_test_helpers :only (compiler-supports-ffi-v2-p required-targets tmp-base))
 
 ;; Return a minimal pure Alien library source used for cross-target compile latency/size probes.
 (def target-probe-src () -> str
@@ -260,15 +248,6 @@
         "printf(\"callback_16arg=%llu\\n\",(unsigned long long)((t1-t0)/(uint64_t)N));\n"
         "alien_lib_shutdown();return 0;}\n"))))
 
-;; Probe whether the compiler supports >6 GPR export-c stack spill (FFI v2); once true, FFI v2 benches are mandatory.
-(def compiler-supports-ffi-v2-p ((alien-bin str) (scratch str)) -> bool (!fs !exec)
-  (let ((p (cat scratch "/probe_v2.aln"))
-        (o (cat scratch "/probe_v2.o")))
-    (write-file p
-      (cat "(def f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 (+ a g))\n"
-           "(export-c \"p_f7\" f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n"))
-    (fx= (at (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" o "--lib" "-O1" "--file" p) "") 0) 0)))
-
 ;; Copy every key of src into dst.
 (def merge-into ((dst any) (src any) (keys (list str))) -> any
   (if (null keys) dst (merge-into (put dst (car keys) (get src (car keys))) src (cdr keys))))
@@ -369,11 +348,6 @@
     ((equal (car errs) "") (report-errs (cdr errs) n))
     (t (progn (print-err (cat "[FAIL] " (car errs))) (report-errs (cdr errs) (fx+ n 1))))))
 
-;; Return the user's temp base: $TMPDIR when set and non-empty, else /tmp.
-(def tmp-base () -> str !exec
-  (let ((t0 (sh/getenv "TMPDIR")))
-    (if (or (null t0) (equal t0 "")) "/tmp" t0)))
-
 ;; Main entrypoint for mt_perf_bench.aln; exits 1 (after printing the record) when a required benchmark failed.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -396,7 +370,7 @@
       (progn (print-err (cat "[FAIL] cannot create private scratch dir under " scr-parent ": " (at mk 2))) 2)
       (let* ((probe-path (cat scratch "/probe.aln"))
              (_w1 (write-file probe-path (target-probe-src)))
-             (tgt-results (bench-targets-loop alien-bin probe-path scratch (all-10-targets) nil))
+             (tgt-results (bench-targets-loop alien-bin probe-path scratch (required-targets) nil))
              (ffi-res (if (null gcc-bin)
                         (progn (print-err "[SKIP] FFI micro-benchmarks: gcc not found") (cons nil (make-map)))
                         (bench-ffi alien-bin gcc-bin scratch reps)))

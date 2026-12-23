@@ -10,21 +10,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (ck env-or find-path-or-home-tool join-path))
 
 ;; Corpus part 1: multi-latch state-machine stride-2 + shrinking-limit loop, descending base+idx loop, and arena BCE.
 (def- src-part1 () -> str
@@ -255,21 +242,6 @@
       (let ((q (string-find air "\n  (func " (fx+ p 6))))
         (if (fx< q 0) (sub air p (len air)) (sub air p q))))))
 
-;; Counts occurrences of literal `needle` in `hay`.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((p (string-find hay needle pos)))
-    (if (fx< p 0) acc (count-sub hay needle (fx+ p (len needle)) (fx+ acc 1)))))
-
-;; Finds an optional executable on PATH or under `$HOME/bin`.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let* ((t0 (sh/which name))
-         (home (sh/getenv "HOME"))
-         (t1 (if (and (stringp home) (fx> (len home) 0)) (join-path home (cat "bin/" name)) "")))
-    (cond
-      ((and (stringp t0) (fx> (len t0) 0)) t0)
-      ((and (fx> (len t1) 0) (sh/exec-p t1)) t1)
-      (t ""))))
-
 ;; Runs x86-64 builds (-O1, -O2, -O2 --verify-ir, GC64K), non-vacuous AIR-L + disassembly proofs, and alien-ir-verify.
 (def- check-x64 ((alien str) (comp str) (irv str) (dir str) (full-p str) (pure-p str)) -> any (!io !fs-ro !exec)
   (let* ((b1 (join-path dir "x64_o1"))
@@ -295,11 +267,11 @@
          (fn-ar (air-fn-slice air "ml-arena-mask"))
          (ws-ok (and (s/contains fn-ws "r3mlb-done") (s/contains fn-ws "_mlf") (s/contains fn-ws "uiv2_")))
          (dn-ok (and (fx> (len fn-dn) 0) (s/contains fn-dn "uiv2_") (s/contains fn-dn "r3mlb-done")))
-         (ar-ok (and (fx> (len fn-ar) 0) (fx= (count-sub fn-ar "(l.ult " 0 0) 0)))
+         (ar-ok (and (fx> (len fn-ar) 0) (fx= (count-substr-from fn-ar "(l.ult " 0 0) 0)))
          (f2 (fx+ (ck ws-ok "AIR-L: multi-latch ml-watch-scan__pwf unboxed IVs, state-split & BCE-versioned" (s/trunc fn-ws 220 "..."))
                   (fx+ (ck dn-ok "AIR-L: multi-latch descending ml-down-base__pwf unboxed & BCE-versioned (base + idx)" (s/trunc fn-dn 220 "..."))
                        (ck ar-ok "AIR-L: invariant-length dominating-arena ml-arena-mask eliminated all l.ult" (s/trunc fn-ar 220 "...")))))
-         (objd (find-tool "objdump"))
+         (objd (find-path-or-home-tool "objdump"))
          (f-dis (if (fx> (len objd) 0)
                   (let* ((cg1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "-g" "--file" full-p "--bin" b1g) ""))
                          (cg2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" full-p "--bin" b2g) ""))
@@ -330,9 +302,9 @@
          (w1 (join-path dir "w32_o1.wasm"))
          (w2 (join-path dir "w32_o2.wasm"))
          (pure-exp (let ((ep (string-find exp "|ERR" 0))) (if (fx>= ep 0) (sub exp 0 ep) exp)))
-         (qemu (find-tool "qemu-aarch64"))
-         (node (find-tool "node"))
-         (bun (find-tool "bun"))
+         (qemu (find-path-or-home-tool "qemu-aarch64"))
+         (node (find-path-or-home-tool "node"))
+         (bun (find-path-or-home-tool "bun"))
          (fa (if (fx> (len qemu) 0)
                (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" full-p "--bin" a1) ""))
                       (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" full-p "--bin" a2) ""))

@@ -1,0 +1,66 @@
+;;; bench/db_mobile/dbm_bench_kit.aln -- Shared helpers for the AlienDB Mobile benchmark runners:
+;;; checkout-root discovery, f64 sample statistics, fail-loud argv execution, and the argv chain
+;;; that builds the shared native ADM host-codec and Alien-S leaf objects.
+
+(module dbm_bench_kit
+  (import sh :as sh)
+  (import str :as s)
+  (export find-root-with script-root median-f64 must-exec-argv must-exec-all
+          adm-leaf-argvs exec-chain)
+
+  ;; Climb from dir toward / and return the first ancestor containing marker, or nil.
+  (def find-root-with ((dir (? str)) (marker str)) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir marker)) dir)
+      (t (let ((p (sh/dirname dir)))
+           (if (or (equal p dir) (equal p "")) nil (find-root-with p marker))))))
+
+  ;; Locate the checkout root holding marker from $ALIEN_SCRIPT_PATH's directory, else from the cwd.
+  (def script-root ((marker str)) -> (? str) (!fs-ro !exec)
+    (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+      (or (if (null script) nil (find-root-with (sh/dirname script) marker))
+          (find-root-with (sh/cwd) marker))))
+
+  ;; Return element i of an f64 list (100% tail-recursive).
+  (def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+    (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
+
+  ;; Median sample: element floor(n/2) of the ascending order (upper middle for even n), or 0.0 when empty.
+  ;; O(n log n) stable merge sort; sorting the reversed list keeps tied samples in latest-first order.
+  (def median-f64 ((xs (list f64))) -> f64
+    (nth-f64 (s/sort-f64s (reverse xs)) (fx/ (len xs) 2)))
+
+  ;; Execute one argv command directly (no shell interpolation), returning trimmed stdout or failing loudly.
+  (def must-exec-argv ((argv (list str))) -> str (!exec !io)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0)
+        (s/trim (at r 1))
+        (error (cat "bench command exit " (str (at r 0)) ": " (car argv) "\n" (at r 2))))))
+
+  ;; Run every argv in order via must-exec-argv, failing loudly on the first nonzero exit.
+  (def must-exec-all ((cmds (list (list str)))) -> i64 (!exec !io)
+    (if (null cmds) 0 (progn (must-exec-argv (car cmds)) (must-exec-all (cdr cmds)))))
+
+  ;; Argv that compiles one Alien-S leaf source (repo-relative src) into wd/obj.
+  (def- alien-s-leaf-argv ((alien-bin str) (root str) (wd str) (src str) (obj str)) -> (list str)
+    (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
+          "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd obj)))
+
+  ;; Argv list building the shared native ADM objects in wd: host codec (adm_hc_ prefix) plus 4 Alien-S leaves.
+  (def adm-leaf-argvs ((alien-bin str) (root str) (wd str)) -> (list (list str))
+    (list (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                "--lib-prefix" "adm_hc_" "--lib-dir" (sh/path-join root "lib")
+                "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                "--out-obj" (sh/path-join wd "host_codec_native.o"))
+          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
+          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o")
+          (alien-s-leaf-argv alien-bin root wd "ext/db_mobile/core/adm_store_posix_leaf_s.aln"
+                             "adm_store_posix_leaf_s.o")
+          (alien-s-leaf-argv alien-bin root wd "ext/db_mobile/core/adm_core_s.aln" "adm_core_s.o")))
+
+  ;; Run each argv in order while the previous result succeeded; return the first failure or the last result.
+  (def exec-chain ((prev (tuple i64 str str)) (cmds (list (list str)))) -> (tuple i64 str str) !exec
+    (if (or (null cmds) (not (fx= (at prev 0) 0)))
+      prev
+      (exec-chain (sh/exec-cmd (car cmds) "") (cdr cmds)))))

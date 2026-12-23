@@ -10,28 +10,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Runs a binary and returns `(ok . trimmed-stdout)` (or `(nil . stderr/stdout)` on failure).
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (cons t (s/trim (at r 1)))
-      (cons nil (cat (at r 1) (at r 2))))))
+(import mt_test_helpers :only (ck env-or join-path run-cmd))
 
 ;; Test corpus part 1: cold-return negative indexing, boundary i32 unscaling, and spilled setcc branches.
 (def- corpus-part1 () -> str
@@ -259,7 +238,7 @@
       ((or (not (stringp qa)) (fx= (len qa) 0))
        (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0))
       (t
-       (let ((r1 (run-bin (list qa a1))) (r2 (run-bin (list qa a2))))
+       (let ((r1 (run-cmd (list qa a1))) (r2 (run-cmd (list qa a2))))
          (fx+ (ck (and (car r1) (equal (cdr r1) want)) "aarch64 -O1 qemu parity" (cdr r1))
               (ck (and (car r2) (equal (cdr r2) want)) "aarch64 -O2 qemu parity" (cdr r2))))))))
 
@@ -292,9 +271,9 @@
     (write-file src-p (full-src))
     (let* ((c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" src-p "--bin" b1) ""))
            (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
-           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
-           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
-           (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil "no b2")))
+           (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-cmd (list b2 "--gc-size" "65536")) (cons nil "no b2")))
            (want (cdr r1))
            (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 --verify-ir build+run" want)
                     (fx+ (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) want)) "x86-64 -O2 --verify-ir parity" (cdr r2))

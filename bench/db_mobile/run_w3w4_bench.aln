@@ -8,25 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
-
-;; Insert x into ascending sorted list of f64.
-(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x))
-        ((not (f64> x (car xs))) (cons x xs))
-        (t (cons (car xs) (ins-f64 x (cdr xs))))))
-
-;; Sort a list of f64 values ascending.
-(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
-
-;; Return element i of an f64 list (100% tail-recursive).
-(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
-  (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
-
-;; Return the median of a non-empty list of f64 values.
-(def- median-f64 ((xs (list f64))) -> f64
-  (let* ((sorted (sort-f64 xs nil)) (mid (fx/ (len sorted) 2)))
-    (nth-f64 sorted mid)))
+(import dbm_bench_kit :only (median-f64 must-exec-argv must-exec-all adm-leaf-argvs))
 
 ;; Collect numeric field k from trial maps into a list of f64.
 (def- col-f64 ((ms (list any)) (k str) (acc (list f64))) -> (list f64)
@@ -86,13 +68,6 @@
                     " reopen=" rd-al " vs sqlite point=" ph-sq " range=" rh-sq " reopen=" rd-sq))
         (run-w3-trials exe tmp (fx+ i 1) n (cons al-m al-acc) (cons sq-m sq-acc))))))
 
-;; Execute one argv command directly (no shell interpolation), returning trimmed stdout or failing loudly.
-(def- must-exec-argv ((argv (list str))) -> str (!exec !io)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0)
-      (s/trim (at r 1))
-      (error (cat "bench command exit " (str (at r 0)) ": " (car argv) "\n" (at r 2))))))
-
 ;; Probe that cc and libsqlite3-dev are available in tmp.
 (def- probe-cc-sqlite ((tmp str) (cc str)) -> bool (!exec !fs !io !try)
   (let* ((probe-c (sh/path-join tmp "probe.c"))
@@ -114,22 +89,7 @@
                                    "-O2" "--lib" "--lib-dir" lib-dir
                                    "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
                                    "--out-obj" obj)))
-         (_hc (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi"
-                                    "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
-                                    "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                    "--out-obj" hc-obj)))
-         (_lf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                    "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
-                                    "--out-obj" leaf-obj)))
-         (_slf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                     "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
-                                     "--out-obj" sleaf-obj)))
-         (_plf (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                     "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
-                                     "--out-obj" pleaf-obj)))
-         (_cs (must-exec-argv (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                    "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
-                                    "--out-obj" (sh/path-join tmp "adm_core_s.o"))))
+         (_leaf (must-exec-all (adm-leaf-argvs alien-bin root tmp)))
          (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                    (cat "-I" (sh/path-join root "ext/db_mobile/core"))
                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")

@@ -27,12 +27,10 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (env-file-or find-in-safe-dirs list-has-str-p missing-wasm-tools no-skip-strict-mode-p))
 
 (def- fp32-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
-
-(def- fp32-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
 (def- fp32-ok ((label str) (argv (list str))) -> str (!io !exec)
   (let ((r (sys-exec argv "")))
@@ -47,13 +45,6 @@
       ((and (fx> (len need) 0) (not (s/contains out need)))
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (fp32-check label t)))))
-
-(def- fp32-no-skip-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Validated Host Tool Discovery (matching sh/safe-exe-p hygiene)
@@ -86,14 +77,10 @@
         (fp32-abs-dirs (cdr ds) (cons (sub d 0 (fp32-trim-slash-end d (len d))) acc))
         (fp32-abs-dirs (cdr ds) acc)))))
 
-(def- fp32-find-in-dirs ((name str) (dirs (list str))) -> str (!fs-ro !exec)
-  (if (null dirs) ""
-    (let* ((d (car dirs)) (p (if (equal d "/") (cat "/" name) (cat d "/" name))))
-      (if (sh/safe-exe-p p) p (fp32-find-in-dirs name (cdr dirs))))))
-
+;; First safe executable among `names` under `dirs`, or "".
 (def- fp32-find-first ((names (list str)) (dirs (list str))) -> str (!fs-ro !exec)
   (if (null names) ""
-    (let ((hit (fp32-find-in-dirs (car names) dirs)))
+    (let ((hit (find-in-safe-dirs (car names) dirs)))
       (if (fx> (len hit) 0) hit (fp32-find-first (cdr names) dirs)))))
 
 (def- fp32-find-tool ((names (list str)) (pdirs (list str)) (fallbacks (list str))) -> str (!fs-ro !exec)
@@ -122,13 +109,6 @@
 (def- fp32-ld-has-no-stack-first-p ((ld (list str))) -> bool !exec
   (let ((r (sys-exec (append ld (list "--help")) "")))
     (s/contains (cat (at r 1) (at r 2)) "--no-stack-first")))
-
-(def- fp32-missing-tools ((cc str) (ld (list str)) (nd str)) -> str
-  (let* ((m0 nil)
-         (m1 (if (fx= (len nd) 0) (cons "node" m0) m0))
-         (m2 (if (null ld) (cons "wasm-ld/ld.lld" m1) m1))
-         (m3 (if (fx= (len cc) 0) (cons "wasm32-clang" m2) m2)))
-    (string-join m3 ", ")))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-.aln Wasm Binary / TYPE / target_features / SIMD128 Bytecode Auditor
@@ -379,9 +359,6 @@
            (body-has-fp-addrx-p b-f64-ld 3 248 nil 43))
          (fp32-check "3-O2: lx_nl_f64_st provably emits l.storex (f64 addrx + SP restore)"
            (body-has-fp-addrx-p b-f64-st 3 248 t 57)))))
-
-(def- list-has-str-p ((xs (list str)) (want str)) -> bool
-  (cond ((null xs) nil) ((equal (car xs) want) t) (t (list-has-str-p (cdr xs) want))))
 
 (def- list-has-i64-p ((xs (list i64)) (want i64)) -> bool
   (cond ((null xs) nil) ((fx= (car xs) want) t) (t (list-has-i64-p (cdr xs) want))))
@@ -1278,8 +1255,9 @@
       (fp32-fail lbl need av)
       (run-neg-loop alien d o (cdr cs) (fx+ i 1)))))
 
+;; Suite entrypoint: run every wasm32-none FP/SIMD object, parity, and negative check; return the exit code.
 (def main () -> i64 (!io !fs !exec !try)
-  (let* ((alien (fp32-bin "ALIEN_BIN" "build/alien"))
+  (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
          (dir (sh/mktemp-dir "xa_wasm32_fpsimd_test"))
          (sc-src (cat dir "/sc_fp.aln"))
          (full-src (cat dir "/full_fp_simd.aln"))
@@ -1294,9 +1272,9 @@
                          (let* ((cc (fp32-find-clang dir))
                                 (ld (fp32-find-ld))
                                 (nd (fp32-find-node))
-                                (miss (fp32-missing-tools cc ld nd)))
+                                (miss (missing-wasm-tools cc ld nd)))
                            (if (fx> (len miss) 0)
-                             (if (fp32-no-skip-p)
+                             (if (no-skip-strict-mode-p)
                                (error (cat "[FAIL] missing required optional host tool(s) under strict mode: " miss))
                                (progn
                                  (print (cat "[SKIP] wasm32-none FP/SIMD live clang/wasm-ld/Node checks: missing " miss))

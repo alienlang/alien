@@ -17,50 +17,14 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
-(def sd-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
-
-;; Record a skipped check for a missing optional tool (never silently drop).
-(def sd-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
-  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+(import mt_test_helpers :only (command-v-or-nil fail-with-p ok-marker-p run-log-stdout-stderr tally-check tally-skip
+                               user-mt-tmpdir))
 
 ;; Print final summary and return 0 on all-pass, 1 on any failure.
 (def sd-summary ((st (pair i64 i64))) -> i64 !io
   (progn
     (print (cat "=== simd_ffi_dot_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
     (if (fx= (cdr st) 0) 0 1)))
-
-;; Run a command and return (rc out err), printing stderr on non-zero rc.
-(def sd-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((res (sys-exec cmd "")))
-    (if (not (fx= (nth 0 res) 0))
-      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
-      nil)
-    res))
-
-;; True iff command exited 0 and stdout contains marker.
-(def sd-ok-marker ((res (list any)) (marker str)) -> bool
-  (and (fx= (nth 0 res) 0) (s/contains (nth 1 res) marker)))
-
-;; True iff command failed and stdout or stderr mentions needle.
-(def sd-fail-with ((res (list any)) (needle str)) -> bool
-  (and (not (fx= (nth 0 res) 0))
-       (or (s/contains (nth 1 res) needle) (s/contains (nth 2 res) needle))))
-
-;; Return $ALIEN_MT_TMPDIR or nil.
-(def sd-user-tmp () -> (? str) !exec
-  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
-    (if (and (stringp v) (fx> (len v) 0)) v nil)))
-
-;; Return `command -v` path or nil for a tool.
-(def sd-which ((tool str)) -> (? str) !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
-         (out (s/trim (nth 1 r))))
-    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
 
 ;; Find qemu-aarch64 either at /opt/fb-qemu-user/bin/qemu-aarch64 or in PATH.
 (def sd-find-qemu-a64 () -> (? str) !exec
@@ -399,7 +363,7 @@
 (def sd-run-all ((tmp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((alien "build/alien")
          (ev "build/alien-eval")
-         (gcc (sd-which "gcc"))
+         (gcc (command-v-or-nil "gcc"))
          (qemu-a64 (sd-find-qemu-a64))
          (lib-aln (cat tmp "/sd_lib.aln"))
          (c-src (cat tmp "/sd_host.c"))
@@ -414,70 +378,70 @@
          (_ (write-file a64-aln (sd-a64-standalone-src)))
          ;; 1. --caps none static rejection
          (r-cd (sys-exec (list alien "--caps" "none" "--out-elf" (cat tmp "/cd.out") "--file" caps-dot) ""))
-         (st (sd-check st "caps-none-rejects-dot-ptr" (sd-fail-with r-cd "ffi")))
+         (st (tally-check st "caps-none-rejects-dot-ptr" (fail-with-p r-cd "ffi")))
          (r-cdn (sys-exec (list alien "--caps" "none" "--out-elf" (cat tmp "/cdn.out") "--file" caps-dn) ""))
-         (st (sd-check st "caps-none-rejects-dot-norm-ptr" (sd-fail-with r-cdn "ffi")))
+         (st (tally-check st "caps-none-rejects-dot-norm-ptr" (fail-with-p r-cdn "ffi")))
          ;; 2. --strict-types compiles the library cleanly
-         (r-st (sd-run "strict-types" (list alien "-O2" "--strict-types" "--target" "x86-64-linux" "--lib" "--out-obj" (cat tmp "/st.o") "--file" lib-aln)))
-         (st (sd-check st "strict-types-compiles" (fx= (nth 0 r-st) 0)))
+         (r-st (run-log-stdout-stderr "strict-types" (list alien "-O2" "--strict-types" "--target" "x86-64-linux" "--lib" "--out-obj" (cat tmp "/st.o") "--file" lib-aln)))
+         (st (tally-check st "strict-types-compiles" (fx= (nth 0 r-st) 0)))
          ;; 3. alien-eval clear error on both FFI builtins
          (r-e1 (sys-exec (list ev "--eval" "(ffi-f64-dot-ptr 0 0 0)") ""))
-         (st (sd-check st "alien-eval-dot-ptr" (sd-fail-with r-e1 "cannot execute foreign memory builtin")))
+         (st (tally-check st "alien-eval-dot-ptr" (fail-with-p r-e1 "cannot execute foreign memory builtin")))
          (r-e2 (sys-exec (list ev "--eval" "(ffi-f64-dot-norm-ptr 0 0 0)") ""))
-         (st (sd-check st "alien-eval-dot-norm-ptr" (sd-fail-with r-e2 "cannot execute foreign memory builtin")))
+         (st (tally-check st "alien-eval-dot-norm-ptr" (fail-with-p r-e2 "cannot execute foreign memory builtin")))
          ;; 4. Live x86-64 checks under -O1, -O2, and -O2 + GC64K (+ benchmark under -O2)
          (st (if (null gcc)
-               (sd-skip st "x64-live-O1-O2-GC64K-bench" "gcc")
+               (tally-skip st "x64-live-O1-O2-GC64K-bench" "gcc")
                (let* ((obj1 (cat tmp "/sd_o1.o"))
                       (bin1 (cat tmp "/sd_o1"))
-                      (c1 (sd-run "compile-O1" (list alien "-O1" "--target" "x86-64-linux" "--lib" "--out-obj" obj1 "--file" lib-aln)))
+                      (c1 (run-log-stdout-stderr "compile-O1" (list alien "-O1" "--target" "x86-64-linux" "--lib" "--out-obj" obj1 "--file" lib-aln)))
                       (l1 (if (fx= (nth 0 c1) 0)
-                            (sd-run "link-O1" (list gcc "-O3" c-src obj1 "-lpthread" "-lm" "-o" bin1))
+                            (run-log-stdout-stderr "link-O1" (list gcc "-O3" c-src obj1 "-lpthread" "-lm" "-o" bin1))
                             c1))
-                      (r1 (if (fx= (nth 0 l1) 0) (sd-run "run-O1" (list bin1)) l1))
-                      (st (sd-check st "x64-live-O1" (sd-ok-marker r1 "SIMD_FFI_DOT_OK")))
+                      (r1 (if (fx= (nth 0 l1) 0) (run-log-stdout-stderr "run-O1" (list bin1)) l1))
+                      (st (tally-check st "x64-live-O1" (ok-marker-p r1 "SIMD_FFI_DOT_OK")))
                       (obj2 (cat tmp "/sd_o2.o"))
                       (bin2 (cat tmp "/sd_o2"))
-                      (c2 (sd-run "compile-O2" (list alien "-O2" "--target" "x86-64-linux" "--lib" "--out-obj" obj2 "--file" lib-aln)))
+                      (c2 (run-log-stdout-stderr "compile-O2" (list alien "-O2" "--target" "x86-64-linux" "--lib" "--out-obj" obj2 "--file" lib-aln)))
                       (l2 (if (fx= (nth 0 c2) 0)
-                            (sd-run "link-O2" (list gcc "-O3" c-src obj2 "-lpthread" "-lm" "-o" bin2))
+                            (run-log-stdout-stderr "link-O2" (list gcc "-O3" c-src obj2 "-lpthread" "-lm" "-o" bin2))
                             c2))
-                      (r2 (if (fx= (nth 0 l2) 0) (sd-run "run-O2-bench" (list bin2 "--bench")) l2))
+                      (r2 (if (fx= (nth 0 l2) 0) (run-log-stdout-stderr "run-O2-bench" (list bin2 "--bench")) l2))
                       (_ (if (fx= (nth 0 r2) 0) (print (cat "  " (s/trim (nth 1 r2)))) nil))
-                      (st (sd-check st "x64-live-O2-and-bench" (sd-ok-marker r2 "SIMD_FFI_DOT_OK")))
+                      (st (tally-check st "x64-live-O2-and-bench" (ok-marker-p r2 "SIMD_FFI_DOT_OK")))
                       (r2g (if (fx= (nth 0 l2) 0)
-                             (sd-run "run-O2-gc64k" (list "sh" "-c" (cat "ALIEN_GC_SIZE=65536 " bin2)))
+                             (run-log-stdout-stderr "run-O2-gc64k" (list "sh" "-c" (cat "ALIEN_GC_SIZE=65536 " bin2)))
                              l2))
-                      (st (sd-check st "x64-live-O2-gc64k" (sd-ok-marker r2g "SIMD_FFI_DOT_OK"))))
+                      (st (tally-check st "x64-live-O2-gc64k" (ok-marker-p r2g "SIMD_FFI_DOT_OK"))))
                  st)))
          ;; 5. AArch64 cross-compile (--lib AND standalone) + live execution under qemu-aarch64
          (a64-lib-obj (cat tmp "/sd_a64_lib.o"))
-         (ra64-lib (sd-run "compile-a64-lib" (list alien "-O2" "--target" "aarch64-linux" "--lib" "--out-obj" a64-lib-obj "--file" lib-aln)))
-         (st (sd-check st "aarch64-linux-lib-cross-compile" (fx= (nth 0 ra64-lib) 0)))
-         (ra64-exe (sd-run "compile-a64-exe" (list alien "-O2" "--target" "aarch64-linux" "--out-elf" a64-bin "--file" a64-aln)))
-         (st (sd-check st "aarch64-linux-exe-cross-compile" (fx= (nth 0 ra64-exe) 0)))
+         (ra64-lib (run-log-stdout-stderr "compile-a64-lib" (list alien "-O2" "--target" "aarch64-linux" "--lib" "--out-obj" a64-lib-obj "--file" lib-aln)))
+         (st (tally-check st "aarch64-linux-lib-cross-compile" (fx= (nth 0 ra64-lib) 0)))
+         (ra64-exe (run-log-stdout-stderr "compile-a64-exe" (list alien "-O2" "--target" "aarch64-linux" "--out-elf" a64-bin "--file" a64-aln)))
+         (st (tally-check st "aarch64-linux-exe-cross-compile" (fx= (nth 0 ra64-exe) 0)))
          (st (if (null qemu-a64)
-               (sd-skip st "aarch64-qemu-live" "qemu-aarch64")
-               (let ((rq (if (fx= (nth 0 ra64-exe) 0) (sd-run "run-a64-qemu" (list qemu-a64 a64-bin)) ra64-exe)))
-                 (sd-check st "aarch64-qemu-live" (sd-ok-marker rq "A64_SIMD_FFI_DOT_OK")))))
+               (tally-skip st "aarch64-qemu-live" "qemu-aarch64")
+               (let ((rq (if (fx= (nth 0 ra64-exe) 0) (run-log-stdout-stderr "run-a64-qemu" (list qemu-a64 a64-bin)) ra64-exe)))
+                 (tally-check st "aarch64-qemu-live" (ok-marker-p rq "A64_SIMD_FFI_DOT_OK")))))
          ;; 6. x86-64 bitwise parity of the fused kernel with two dot passes (the Win64 rt_pal_f64_dot_norm_avx form)
          (bw-aln (cat tmp "/sd_bitwise.aln"))
          (bw-bin (cat tmp "/sd_bitwise"))
          (_ (write-file bw-aln (sd-bitwise-src)))
-         (rbw (sd-run "compile-bitwise" (list alien "-O2" "--file" bw-aln "--out-elf" bw-bin)))
-         (st (sd-check st "x64-dot-norm-bitwise-equals-two-dot-passes"
-               (sd-ok-marker (if (fx= (nth 0 rbw) 0) (sd-run "run-bitwise" (list bw-bin)) rbw) "BITWISE_DOT_NORM_OK")))
+         (rbw (run-log-stdout-stderr "compile-bitwise" (list alien "-O2" "--file" bw-aln "--out-elf" bw-bin)))
+         (st (tally-check st "x64-dot-norm-bitwise-equals-two-dot-passes"
+               (ok-marker-p (if (fx= (nth 0 rbw) 0) (run-log-stdout-stderr "run-bitwise" (list bw-bin)) rbw) "BITWISE_DOT_NORM_OK")))
          ;; 7. Win64 COFF builds of the library (rt_pal_f64_dot_norm_avx fits xmm0..xmm5 there)
-         (rw1 (sd-run "compile-win64-O1" (list alien "-O1" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
+         (rw1 (run-log-stdout-stderr "compile-win64-O1" (list alien "-O1" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
                                            (cat tmp "/sd_win_o1.obj") "--file" lib-aln)))
-         (st (sd-check st "win64-lib-O1-compiles" (fx= (nth 0 rw1) 0)))
-         (rw2 (sd-run "compile-win64-O2" (list alien "-O2" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
+         (st (tally-check st "win64-lib-O1-compiles" (fx= (nth 0 rw1) 0)))
+         (rw2 (run-log-stdout-stderr "compile-win64-O2" (list alien "-O2" "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj"
                                            (cat tmp "/sd_win_o2.obj") "--file" lib-aln))))
-    (sd-check st "win64-lib-O2-compiles" (fx= (nth 0 rw2) 0))))
+    (tally-check st "win64-lib-O2-compiles" (fx= (nth 0 rw2) 0))))
 
 ;; Entrypoint: run the full SIMD FFI dot-product regression & benchmark suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((utmp (sd-user-tmp))
+  (let* ((utmp (user-mt-tmpdir))
          (resolved (sh/resolve-scratch-dir utmp "alien-simd-ffi-dot")))
     (if (null resolved)
       (progn

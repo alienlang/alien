@@ -8,28 +8,15 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Record one test check into (pass . fail) and print its status line.
-(def- pfd-chk ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+(import mt_test_helpers :only (disasm-fn-slice hex-nib run-log-out-err tally-check))
 
 ;; Print a skipped optional-tool or host-FS check without incrementing pass or fail counts.
 (def- pfd-skip ((st (pair i64 i64)) (name str) (why str)) -> (pair i64 i64) !io
   (progn (print (cat "  [SKIP] " name ": " why)) st))
 
-;; Run one command and log stderr/stdout diagnostics when it exits non-zero.
-(def- pfd-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
-  (let ((r (sys-exec cmd "")))
-    (if (fx= (nth 0 r) 0)
-      nil
-      (print-err (cat "  [rc=" (str (nth 0 r)) "] " label "\n  out: " (nth 1 r) "\n  err: " (nth 2 r))))
-    r))
-
 ;; Return true when running `cmd` exits 0 and stdout contains `needle`.
 (def- pfd-run-has ((label str) (cmd (list str)) (needle str)) -> bool (!io !exec)
-  (let ((r (pfd-run label cmd))) (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) needle))))
+  (let ((r (run-log-out-err label cmd))) (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) needle))))
 
 ;; Extreme timestamp fixture specs: (filename touch-arg want-sec want-frac exp-mtime-ns-str).
 (def- pfd-extreme-mtime-specs () -> (list (list str))
@@ -684,20 +671,12 @@
     "    0))\n"
     "(export-c \"posix_pal_smoke\" p_smoke ((x i64)) -> i64)\n"))
 
-;; Return numeric value 0..15 for ASCII hex byte `b`, or -1 if non-hex.
-(def- hex-byte-val ((b i64)) -> i64
-  (cond
-    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-    (t -1)))
-
 ;; Return true iff `s` is non-empty and all characters are ASCII hex digits.
 (def- all-hex-p ((s str) (i i64) (n i64)) -> bool
   (cond
     ((fx<= n 0) nil)
     ((fx>= i n) t)
-    ((fx< (hex-byte-val (byte s i)) 0) nil)
+    ((fx< (hex-nib (byte s i)) 0) nil)
     (t (all-hex-p s (fx+ i 1) n))))
 
 ;; Return true iff `tok` is a 2-hex-digit (x86-64 byte) or 8-hex-digit (AArch64 word) encoding column token.
@@ -709,7 +688,7 @@
   (if (fx>= i n)
     (if started (strbuf-to-str out) "0")
     (let* ((b (byte s i))
-           (v (hex-byte-val b)))
+           (v (hex-nib b)))
       (if (fx< v 0)
         ""
         (let ((lb (if (and (fx>= b 65) (fx<= b 70)) (fx+ b 32) b)))
@@ -728,7 +707,7 @@
 (def- parse-u64-hex ((s str) (i i64) (n i64) (acc any)) -> any
   (if (fx>= i n)
     acc
-    (let ((d (hex-byte-val (byte s i))))
+    (let ((d (hex-nib (byte s i))))
       (if (fx< d 0) nil (parse-u64-hex s (fx+ i 1) n (u64+ (u64-shl acc (u64 4)) (u64 d)))))))
 
 ;; Parse a signed/unsigned 64-bit immediate (decimal, `0x...`, `-0x...`, or 64-bit two's-complement hex) into decimal.
@@ -884,15 +863,6 @@
 ;; Parse full or per-function disassembly text into `#(insns pc-map relocs sym-map)`.
 (def- parse-disasm ((text str) (is-a64 bool)) -> (vec any)
   (parse-disasm-loop (s/split-lines text) is-a64 nil 0 (map) (map) (map)))
-
-;; Extract one disassembled function section `<sym>:` up to the next blank line from `objdump`/`llvm-objdump` output.
-(def- extract-disasm-fn ((dis str) (sym str)) -> str
-  (let* ((hdr (cat "<" sym ">:"))
-         (p0 (string-find dis hdr 0)))
-    (if (fx< p0 0)
-      ""
-      (let ((p1 (string-find dis "\n\n" p0)))
-        (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1))))))
 
 ;; Return the normalized hex target PC of a branch/jump operand (e.g. `0x59e4 <...>` -> `"59e4"`).
 (def- op-branch-pc ((op str)) -> str
@@ -1192,12 +1162,12 @@
 
 ;; Verify Win64 COFF disassembly text (normalized for both GNU objdump and LLVM llvm-objdump).
 (def- check-win64-disasm-text ((dis str)) -> bool
-  (let* ((p-app (parse-disasm (extract-disasm-fn dis "rt_b_append_file") nil))
-         (p-pal (parse-disasm (extract-disasm-fn dis "rt_pal_sys_openat") nil))
-         (p-open (parse-disasm (extract-disasm-fn dis "rt_b_fd_open") nil))
-         (p-openat (parse-disasm (extract-disasm-fn dis "rt_b_fd_openat") nil))
-         (p-fdmk (parse-disasm (extract-disasm-fn dis "rt_b_fd_mkdirat") nil))
-         (p-palmk (parse-disasm (extract-disasm-fn dis "rt_pal_sys_mkdirat") nil))
+  (let* ((p-app (parse-disasm (disasm-fn-slice dis "rt_b_append_file") nil))
+         (p-pal (parse-disasm (disasm-fn-slice dis "rt_pal_sys_openat") nil))
+         (p-open (parse-disasm (disasm-fn-slice dis "rt_b_fd_open") nil))
+         (p-openat (parse-disasm (disasm-fn-slice dis "rt_b_fd_openat") nil))
+         (p-fdmk (parse-disasm (disasm-fn-slice dis "rt_b_fd_mkdirat") nil))
+         (p-palmk (parse-disasm (disasm-fn-slice dis "rt_pal_sys_mkdirat") nil))
          (app-i (at p-app 0))
          (i-app-f (find-insn-range app-i 0 (vec-len app-i) "mov" "$656449" ""))
          (i-app-c (find-x64-call app-i 0 (vec-len app-i) "rt_pal_sys_openat"))
@@ -1219,10 +1189,10 @@
                          (win64-guard-before-p p-openat 0 "test" "$-1024" "" "jne" "$-22" t i-w1f)
                          (win64-guard-before-p p-openat i-w1f "cmp" "$-100" "" "jne" "$-38" t i-oat-pal)
                          (win64-guard-before-p p-openat i-w1f "test" "$-525892" "" "jne" "$-38" t i-oat-pal)))
-         (p-fsat (parse-disasm (extract-disasm-fn dis "rt_b_fd_fstatat") nil))
+         (p-fsat (parse-disasm (disasm-fn-slice dis "rt_b_fd_fstatat") nil))
          (fsat-i (at p-fsat 0))
          (i-fsat-pal (find-x64-call fsat-i 0 (vec-len fsat-i) "rt_pal_sys_fstatat"))
-         (p-pfsat (parse-disasm (extract-disasm-fn dis "rt_pal_sys_fstatat") nil))
+         (p-pfsat (parse-disasm (disasm-fn-slice dis "rt_pal_sys_fstatat") nil))
          (pfsat-i (at p-pfsat 0))
          (ok-fstatat (and (fx>= i-fsat-pal 0)
                           (win64-guard-before-p p-fsat 0 "cmp" "$2147483647" "" "ja" "$-9" t i-fsat-pal)
@@ -1278,13 +1248,13 @@
       (pfd-skip st "Win64 COFF disassembly (GNU + LLVM)" "neither GNU objdump nor llvm-objdump found")
       (let* ((s1 (if (null god)
                    st
-                   (let ((r (pfd-run "GNU objdump -d win64.obj" (list god "-d" wobj))))
-                     (pfd-chk st "Win64 COFF disassembly via GNU objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
+                   (let ((r (run-log-out-err "GNU objdump -d win64.obj" (list god "-d" wobj))))
+                     (tally-check st "Win64 COFF disassembly via GNU objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
                        (and (fx= (nth 0 r) 0) (check-win64-disasm-text (nth 1 r)))))))
              (s2 (if (null lod)
                    s1
-                   (let ((r (pfd-run "LLVM llvm-objdump -d win64.obj" (list lod "-d" wobj))))
-                     (pfd-chk s1 "Win64 COFF disassembly via LLVM llvm-objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
+                   (let ((r (run-log-out-err "LLVM llvm-objdump -d win64.obj" (list lod "-d" wobj))))
+                     (tally-check s1 "Win64 COFF disassembly via LLVM llvm-objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
                        (and (fx= (nth 0 r) 0) (check-win64-disasm-text (nth 1 r))))))))
         s2))))
 
@@ -2511,12 +2481,12 @@
 (def- check-darwin-w2-one ((st (pair i64 i64)) (od (? str)) (aobj str) (tag str)) -> (pair i64 i64) (!io !exec)
   (if (null od)
     st
-    (let* ((r (pfd-run (cat tag " -d -r apple.o") (list od "-d" "-r" aobj)))
+    (let* ((r (run-log-out-err (cat tag " -d -r apple.o") (list od "-d" "-r" aobj)))
            (dis (nth 1 r))
            (ok0 (fx= (nth 0 r) 0))
-           (sa (pfd-chk st (cat "Apple Darwin Mach-O disassembly via " tag " (entry CFG + clears + cleanups + renameat2)")
+           (sa (tally-check st (cat "Apple Darwin Mach-O disassembly via " tag " (entry CFG + clears + cleanups + renameat2)")
                  (and ok0 (check-darwin-disasm-text dis)))))
-      (pfd-chk sa (cat "Apple Darwin Mach-O negative regressions via " tag " (Sol M1/M2 + Opus L1/L2)")
+      (tally-check sa (cat "Apple Darwin Mach-O negative regressions via " tag " (Sol M1/M2 + Opus L1/L2)")
         (and ok0 (check-darwin-disasm-negatives dis))))))
 
 ;; Run Apple Darwin Mach-O disassembly checks + live negative regressions on BOTH GNU and LLVM objdump.
@@ -2578,7 +2548,7 @@
                       (equal (insn-op (at (at xl 0) 1) 0) "$-38")
                       (x64-epilogue-safe-insn-p (at (at xg 0) 2) t)
                       (not (x64-epilogue-safe-insn-p (at (at xg 0) 3) t)))))
-    (pfd-chk st "disassembly normalizer self-test (GNU == LLVM parity, PAGE21/reloc skip, sym headers, exact reloc, epilogue allowlist)"
+    (tally-check st "disassembly normalizer self-test (GNU == LLVM parity, PAGE21/reloc skip, sym headers, exact reloc, epilogue allowlist)"
       (and ok-a64 ok-x64))))
 
 ;; Find the last index of "\n\n" in `s` before `pos`, or 0 if absent.
@@ -2646,7 +2616,7 @@
 (def- a64-parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
-    (let ((d (hex-byte-val (byte s i))))
+    (let ((d (hex-nib (byte s i))))
       (if (fx< d 0) -1 (a64-parse-hex-loop s (fx+ i 1) n (fxor (fxshl acc 4) d))))))
 
 ;; Advance `i` past leading ASCII '0' bytes in `s[i..n)`, keeping at least the last digit.
@@ -4056,7 +4026,7 @@
                      (a64-all-disasm-p (darwin-disasm-muts-r4 gn "" "#12") nil)
                      (a64-all-disasm-p (darwin-disasm-muts-r5 gn "" "#0xfffffffffffffffe" "#-24" "#4" "#48" "#96") nil)
                      (a64-all-disasm-p (darwin-disasm-muts-r6 gn "" "#63" "l_xa_290" "#-24" "#-16") nil))))
-    (pfd-chk st
+    (tally-check st
       "Darwin disassembly verifier self-test (GNU+LLVM formats + 200 control/dataflow/frame/LSE/shift/slot/split mutants killed)"
       (and ok-pos ok-ll ok-gn))))
 
@@ -4070,11 +4040,11 @@
     (if (and (not has-g) (not has-l))
       (pfd-skip s0 "Darwin AArch64 Mach-O disassembly (rt_pal_sys_fstatat)" "Mach-O-capable objdump not found")
       (let ((s1 (if has-g
-                  (pfd-chk s0 "Darwin AArch64 Mach-O disassembly via GNU objdump (rt_pal_sys_fstatat)"
+                  (tally-check s0 "Darwin AArch64 Mach-O disassembly via GNU objdump (rt_pal_sys_fstatat)"
                     (darwin-fstatat-disasm-ok-p (cdr pg)))
                   s0)))
         (if has-l
-          (pfd-chk s1 "Darwin AArch64 Mach-O disassembly via llvm-objdump (rt_pal_sys_fstatat)"
+          (tally-check s1 "Darwin AArch64 Mach-O disassembly via llvm-objdump (rt_pal_sys_fstatat)"
             (darwin-fstatat-disasm-ok-p (cdr pl)))
           s1)))))
 
@@ -4317,7 +4287,7 @@
 
 ;; Compute exact decimal mtime_ns string for an existing file via host `stat -c "%Y %y"`.
 (def- host-file-mtime-ns ((path str)) -> str (!io !exec)
-  (let* ((r (pfd-run "stat mtime_ns" (list "stat" "-c" "%Y %y" path)))
+  (let* ((r (run-log-out-err "stat mtime_ns" (list "stat" "-c" "%Y %y" path)))
          (out (s/trim (nth 1 r)))
          (toks (s/split-ws out))
          (sec (if (pairp toks) (car toks) ""))
@@ -4338,18 +4308,18 @@
          (ebs (cat td "/pfd_min_big_x64_os"))
          (eba (cat td "/pfd_min_big_a64_o2"))
          (_we (write-file esrc (fstatat-min-big-exe-src)))
-         (c1 (pfd-run "min-big x64 -O2" (list alien "-O2" "--file" esrc "--bin" eb2)))
-         (c2 (pfd-run "min-big x64 -Os" (list alien "-Os" "--file" esrc "--bin" ebs)))
+         (c1 (run-log-out-err "min-big x64 -O2" (list alien "-O2" "--file" esrc "--bin" eb2)))
+         (c2 (run-log-out-err "min-big x64 -Os" (list alien "-Os" "--file" esrc "--bin" ebs)))
          (ok-x64 (and (fx> (len want) 0) (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)
                       (pfd-run-has "run min-big x64 -O2" (list eb2 "--" pf) want-out)
                       (pfd-run-has "run min-big x64 -Os" (list ebs "--" pf) want-out)))
-         (s1 (pfd-chk st "minimal fd-fstatat zero-BigInt-literal standalone x86-64 (-O2/-Os) mtime_ns fmt" ok-x64))
-         (ca (pfd-run "min-big a64 -O2"
+         (s1 (tally-check st "minimal fd-fstatat zero-BigInt-literal standalone x86-64 (-O2/-Os) mtime_ns fmt" ok-x64))
+         (ca (run-log-out-err "min-big a64 -O2"
                (list alien "--target" "aarch64-linux" "-O2" "--file" esrc "--bin" eba)))
          (qemu (sh/find-qemu-aarch64))
          (s2 (if (null qemu)
                (pfd-skip s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt" "qemu-aarch64 not found")
-               (pfd-chk s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt"
+               (tally-check s1 "minimal fd-fstatat zero-BigInt-literal standalone AArch64 mtime_ns fmt"
                  (and (fx> (len want) 0) (fx= (nth 0 ca) 0)
                       (pfd-run-has "run min-big a64" (list qemu eba "--" pf) want-out)))))
          (cc (or (sh/which "cc") (sh/which "clang") (sh/which "gcc"))))
@@ -4361,14 +4331,14 @@
              (lbin (cat td "/pfd_min_big_host"))
              (_wl (write-file lsrc (fstatat-min-big-lib-src)))
              (_wc (write-file csrc (fstatat-min-big-host-c)))
-             (r1 (pfd-run "compile min-big --lib"
+             (r1 (run-log-out-err "compile min-big --lib"
                    (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
              (r2 (if (fx= (nth 0 r1) 0)
-                   (pfd-run "link min-big host" (list cc "-O2" "-Wall" "-Wextra" "-o" lbin csrc lobj "-lm" "-pthread"))
+                   (run-log-out-err "link min-big host" (list cc "-O2" "-Wall" "-Wextra" "-o" lbin csrc lobj "-lm" "-pthread"))
                    r1))
              (ok-lib (and (fx> (len want) 0) (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
                           (pfd-run-has "run min-big host" (list lbin pf want) "MIN_BIG_LIB_OK"))))
-        (pfd-chk s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt (rt_w1n_fmt_big retained)" ok-lib)))))
+        (tally-check s2 "minimal fd-fstatat zero-BigInt-literal --lib mtime_ns fmt (rt_w1n_fmt_big retained)" ok-lib)))))
 
 ;; Compile and run the seccomp-backed harness exercising the ACTUAL emitted rt_b_fd_fstat 128-bit carry code.
 (def- check-rt-fstat-carry-live ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -4381,15 +4351,15 @@
              (bin (cat td "/pfd_fstat_carry_host"))
              (_wl (write-file lsrc (fstat-carry-lib-src)))
              (_wc (write-file csrc (cat (fstat-carry-host-c-part1) (fstat-carry-host-c-part2))))
-             (r1 (pfd-run "compile fstat-carry --lib"
+             (r1 (run-log-out-err "compile fstat-carry --lib"
                    (list alien "--target" "x86-64-linux" "--lib" "-O2" "--verify-ir" "--file" lsrc "--out-obj" lobj)))
              (r2 (if (fx= (nth 0 r1) 0)
-                   (pfd-run "link fstat-carry host"
+                   (run-log-out-err "link fstat-carry host"
                      (list cc "-O2" "-Wall" "-Wextra" "-o" bin csrc lobj "-lm" "-pthread"))
                    r1))
              (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)
                       (pfd-run-has "run fstat-carry host" (list bin) "RT_FSTAT_CARRY_LIVE_OK"))))
-        (pfd-chk st "actual emitted rt_b_fd_fstat/rt_b_fd_fstatat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
+        (tally-check st "actual emitted rt_b_fd_fstat/rt_b_fd_fstatat 128-bit carry (22 extreme sec/nsec + EINTR + EIO + arena)" ok)))))
 
 ;; Check that compiling `src` for `wasm32-wasi` fails closed with `want`.
 (def- check-wasm-reject ((st (pair i64 i64)) (alien str) (td str) (nm str) (src str) (want str)) -> (pair i64 i64) (!io !fs !exec)
@@ -4397,7 +4367,7 @@
          (_w (write-file fp src))
          (r (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--file" fp "--out-obj" out) ""))
          (ok (and (not (fx= (nth 0 r) 0)) (s/contains (cat (nth 1 r) (nth 2 r)) want))))
-    (pfd-chk st nm ok)))
+    (tally-check st nm ok)))
 
 ;; Touch `path` with timestamp `ts` and return true iff host `stat` confirms both exact seconds and fractional nsec.
 (def- touch-verify-ts ((path str) (ts str) (want-sec str) (want-frac str)) -> bool (!fs !exec)
@@ -4432,11 +4402,11 @@
          (_w1 (write-file (cat dir "/abc") "x"))
          (_w2 (write-file (cat dir "/abcdefg") "y"))
          (_w3 (write-file (cat dir "/abcdefghij") "z"))
-         (_ln (pfd-run "ln -s" (list "ln" "-s" "probe.dat" (cat dir "/sym_probe"))))
-         (_ld (pfd-run "ln -s dangling" (list "ln" "-s" "does_not_exist_target" (cat dir "/sym_dangling"))))
+         (_ln (run-log-out-err "ln -s" (list "ln" "-s" "probe.dat" (cat dir "/sym_probe"))))
+         (_ld (run-log-out-err "ln -s dangling" (list "ln" "-s" "does_not_exist_target" (cat dir "/sym_dangling"))))
          (msexp (setup-extreme-mtimes dir label (pfd-extreme-mtime-specs) ""))
          (_wm (write-file (cat dir "/mtime_cases.sexp") msexp))
-         (sr (pfd-run "stat probe.dat" (list "stat" "-c" "%d %i %u %Y" pf))))
+         (sr (run-log-out-err "stat probe.dat" (list "stat" "-c" "%d %i %u %Y" pf))))
     (s/split-ws (s/trim (nth 1 sr)))))
 
 ;; Run one compiled native binary (directly or under `qemu`) against a freshly prepared fixture directory.
@@ -4454,10 +4424,10 @@
          (_w (write-file msrc (posix-mod-macro-src t "")))
          (_rm (sys-exec (list "rm" "-rf" mdir) ""))
          (_mk (sys-mkdir mdir))
-         (cc (pfd-run "mod-macro compile" (list alien "-O2" "--verify-ir" "--file" msrc "--bin" mbin)))
-         (s1 (pfd-chk st "module-macro shielding compile (all 11 POSIX builtins)" (fx= (nth 0 cc) 0)))
+         (cc (run-log-out-err "mod-macro compile" (list alien "-O2" "--verify-ir" "--file" msrc "--bin" mbin)))
+         (s1 (tally-check st "module-macro shielding compile (all 11 POSIX builtins)" (fx= (nth 0 cc) 0)))
          (ok (and (fx= (nth 0 cc) 0) (pfd-run-has "mod-macro run" (list mbin "--" mdir) "POSIX_MOD_MACRO_OK"))))
-    (pfd-chk s1 "module-macro shielding live (shadow-proof expansion)" ok)))
+    (tally-check s1 "module-macro shielding live (shadow-proof expansion)" ok)))
 
 ;; Run live alien-eval parity tests (direct calls + caps + extreme mtime_ns + shadowed module-macro expansion).
 (def- check-alien-eval ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -4469,19 +4439,19 @@
              (dsrc (cat td "/pfd_eval_direct.aln"))
              (_wd (write-file dsrc (posix-eval-direct-src edir (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta))))
              (ok1 (pfd-run-has "alien-eval direct" (list ev "--eval-file" dsrc) "POSIX_EVAL_DIRECT_OK"))
-             (s1 (pfd-chk st "alien-eval live direct (all 11 POSIX builtins + carry + caps)" ok1))
+             (s1 (tally-check st "alien-eval live direct (all 11 POSIX builtins + carry + caps)" ok1))
              (mdir (cat td "/fx_eval_macro"))
              (_rm (sys-exec (list "rm" "-rf" mdir) ""))
              (_mk (sys-mkdir mdir))
              (msrc (cat td "/pfd_eval_macro.aln"))
              (_wm (write-file msrc (posix-mod-macro-src nil mdir)))
              (ok2 (pfd-run-has "alien-eval mod-macro" (list ev "--eval-file" msrc) "POSIX_MOD_MACRO_OK"))
-             (s2 (pfd-chk s1 "alien-eval live module-macro shielding (caller -999 shadows)" ok2))
+             (s2 (tally-check s1 "alien-eval live module-macro shielding (caller -999 shadows)" ok2))
              (csrc (cat td "/pfd_eval_cap.aln"))
              (_wc (write-file csrc "(def f () !fs-ro (fd-openat -100 \"a\" 0 0))\n(f)\n"))
              (r-deny (sys-exec (list ev "--eval-file" csrc) ""))
              (ok3 (and (not (fx= (nth 0 r-deny) 0)) (s/contains (cat (nth 1 r-deny) (nth 2 r-deny)) "Capability error"))))
-        (pfd-chk s2 "alien-eval static capability reject (!fs-ro denies fd-openat)" ok3)))))
+        (tally-check s2 "alien-eval static capability reject (!fs-ro denies fd-openat)" ok3)))))
 
 ;; Run live --jit-aln parity check for fd-fstatat (regular, dir, symlink follow/nofollow, dangling, errnos).
 (def- check-jit-aln-fstatat ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -4523,7 +4493,7 @@
                     "      (progn (print \"POSIX_JIT_FSTATAT_FAIL\") (error \"jit fstatat failed\")))))\n"))
              (_w (write-file jsrc src))
              (ok (pfd-run-has "--jit-aln fd-fstatat" (list comp "--jit-aln" jsrc "--call" "run-jit") "POSIX_JIT_FSTATAT_OK")))
-        (pfd-chk st "--jit-aln live fd-fstatat (regular, dir, symlink, dangling, errnos)" ok)))))
+        (tally-check st "--jit-aln live fd-fstatat (regular, dir, symlink, dangling, errnos)" ok)))))
 
 ;; Verify static --caps enforcement for all 11 primitives under none, io, and io,fs-ro.
 (def- check-caps-gates ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
@@ -4561,22 +4531,22 @@
            (_w (write-file fp (cat "(def main ()" eff " " body ")\n(main)\n")))
            (r (sys-exec (list alien "-O1" "--caps" caps "--file" fp "--bin" out) ""))
            (ok (if want-ok (fx= (nth 0 r) 0) (not (fx= (nth 0 r) 0)))))
-      (check-caps-loop (pfd-chk st nm ok) alien td (cdr cases)))))
+      (check-caps-loop (tally-check st nm ok) alien td (cdr cases)))))
 
 ;; Compile and execute the x86-64 Linux test matrix (-O1, -O2, -Os, GC64K, --verify-ir).
 (def- check-x64-matrix ((st (pair i64 i64)) (alien str) (td str) (src str)) -> (pair i64 i64) (!io !fs !exec)
   (let* ((b1 (cat td "/pfd_x64_o1")) (b2 (cat td "/pfd_x64_o2"))
          (bs (cat td "/pfd_x64_os")) (bg (cat td "/pfd_x64_gc64k"))
-         (c1 (pfd-run "x64 -O1" (list alien "-O1" "--verify-ir" "--file" src "--bin" b1)))
-         (c2 (pfd-run "x64 -O2" (list alien "-O2" "--verify-ir" "--file" src "--bin" b2)))
-         (cs (pfd-run "x64 -Os" (list alien "-Os" "--file" src "--bin" bs)))
-         (cg (pfd-run "x64 GC64K" (list alien "-O2" "--gc-size" "65536" "--file" src "--bin" bg)))
-         (s1 (pfd-chk st "x86-64 compile (-O1/-O2 --verify-ir, -Os, GC64K)"
+         (c1 (run-log-out-err "x64 -O1" (list alien "-O1" "--verify-ir" "--file" src "--bin" b1)))
+         (c2 (run-log-out-err "x64 -O2" (list alien "-O2" "--verify-ir" "--file" src "--bin" b2)))
+         (cs (run-log-out-err "x64 -Os" (list alien "-Os" "--file" src "--bin" bs)))
+         (cg (run-log-out-err "x64 GC64K" (list alien "-O2" "--gc-size" "65536" "--file" src "--bin" bg)))
+         (s1 (tally-check st "x86-64 compile (-O1/-O2 --verify-ir, -Os, GC64K)"
                (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 cs) 0) (fx= (nth 0 cg) 0))))
-         (s2 (pfd-chk s1 "x86-64 live -O1" (run-native-case "x64 -O1" b1 "" (cat td "/fx_o1"))))
-         (s3 (pfd-chk s2 "x86-64 live -O2" (run-native-case "x64 -O2" b2 "" (cat td "/fx_o2"))))
-         (s4 (pfd-chk s3 "x86-64 live -Os" (run-native-case "x64 -Os" bs "" (cat td "/fx_os")))))
-    (pfd-chk s4 "x86-64 live GC64K" (run-native-case "x64 GC64K" bg "" (cat td "/fx_gc")))))
+         (s2 (tally-check s1 "x86-64 live -O1" (run-native-case "x64 -O1" b1 "" (cat td "/fx_o1"))))
+         (s3 (tally-check s2 "x86-64 live -O2" (run-native-case "x64 -O2" b2 "" (cat td "/fx_o2"))))
+         (s4 (tally-check s3 "x86-64 live -Os" (run-native-case "x64 -Os" bs "" (cat td "/fx_os")))))
+    (tally-check s4 "x86-64 live GC64K" (run-native-case "x64 GC64K" bg "" (cat td "/fx_gc")))))
 
 ;; Tail-recursive loop verifying Wasm32 WASI rejects each unsupported POSIX capability case.
 (def- check-wasm-reject-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list str)))) -> (pair i64 i64) (!io !fs !exec)
@@ -4591,13 +4561,13 @@
 ;; Compile and execute AArch64 Linux (--verify-ir under qemu-aarch64), Wasm32 WASI reject, and Darwin/Win64 PAL.
 (def- check-cross-targets ((st (pair i64 i64)) (alien str) (td str) (src str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((ba64 (cat td "/pfd_a64"))
-         (ca64 (pfd-run "a64 -O2 --verify-ir"
+         (ca64 (run-log-out-err "a64 -O2 --verify-ir"
                  (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" ba64)))
-         (s1 (pfd-chk st "AArch64 compile (-O2 --verify-ir)" (fx= (nth 0 ca64) 0)))
+         (s1 (tally-check st "AArch64 compile (-O2 --verify-ir)" (fx= (nth 0 ca64) 0)))
          (qemu (sh/find-qemu-aarch64))
          (s2 (if (null qemu)
                (pfd-skip s1 "AArch64 live under qemu-aarch64" "qemu-aarch64 not found")
-               (pfd-chk s1 "AArch64 live under qemu-aarch64" (run-native-case "a64" ba64 qemu (cat td "/fx_a64")))))
+               (tally-check s1 "AArch64 live under qemu-aarch64" (run-native-case "a64" ba64 qemu (cat td "/fx_a64")))))
          (s7f (check-wasm-reject-loop s2 alien td
                 (list
                   (list "sys-rename-noreplace" "fs-rw" "(sys-rename-noreplace \"/a\" \"/b\")")
@@ -4615,14 +4585,14 @@
          (aobj (cat td "/pfd_apple.o"))
          (wobj (cat td "/pfd_win64.obj"))
          (_wp (write-file psrc (posix-pal-smoke-src)))
-         (cap (pfd-run "aarch64-apple-darwin --lib"
+         (cap (run-log-out-err "aarch64-apple-darwin --lib"
                 (list alien "--target" "aarch64-apple-darwin" "--lib" "-O2" "--file" psrc "--out-obj" aobj)))
-         (s8 (pfd-chk s7f "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
+         (s8 (tally-check s7f "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
          (s8a (if (fx= (nth 0 cap) 0) (check-darwin-disasm s8 aobj) s8))
          (s8b (if (fx= (nth 0 cap) 0) (check-darwin-w2-disasm s8a aobj) s8a))
-         (cwin (pfd-run "x86-64-pc-windows-msvc --lib"
+         (cwin (run-log-out-err "x86-64-pc-windows-msvc --lib"
                  (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--file" psrc "--out-obj" wobj)))
-         (s9 (pfd-chk s8b "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
+         (s9 (tally-check s8b "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
     (if (fx= (nth 0 cwin) 0) (check-win64-disasm s9 wobj) s9)))
 
 ;; Run all 10 POSIX fd/dir builtins live under `--jit-aln` against a fresh fixture directory.
@@ -4640,7 +4610,7 @@
              (cmd (list comp "--jit-aln" jsrc "--call" "jit-main" "--" jdir
                     (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta)))
              (ok (pfd-run-has "--jit-aln live" cmd "POSIX_FD_DIR_OK")))
-        (pfd-chk st "--jit-aln live parity (Wave #12 + Wave #2 POSIX builtins)" ok)))))
+        (tally-check st "--jit-aln live parity (Wave #12 + Wave #2 POSIX builtins)" ok)))))
 
 ;; CLI entrypoint driving all multi-target POSIX fd/dir tests in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

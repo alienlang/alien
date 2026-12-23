@@ -14,6 +14,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import mt_test_helpers :only (check syms-llvm-nm))
 
 ;; Generate one cond arm for index k; when extra4 > 0 and k/4 < extra4, shape 0 adds a 4th byte compare (+1 block).
 (def- matcher-arm ((k i64) (extra4 i64)) -> str
@@ -133,24 +134,12 @@
        "  return bad != 0 || fast != 2 || slow != 3;\n"
        "}\n"))
 
-(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
-
-(def- syms ((obj str)) -> str (!io !fs-ro !exec)
-  (let* ((ln (or (sh/which "llvm-nm") (if (fx= (at (sh/exec-cmd (list "test" "-x" "/opt/llvm/bin/llvm-nm") "") 0) 0) "/opt/llvm/bin/llvm-nm" nil)))
-         (r (if (null ln) (vec 1 "" "") (sh/exec-cmd (list ln obj) ""))))
-    (if (fx= (at r 0) 0)
-      (at r 1)
-      (let ((nm (sh/which "nm")))
-        (if (null nm) "" (at (sh/exec-cmd (list nm obj) "") 1))))))
-
+;; Compile the large-capacity leaf fixture with `flags` into `tag`.o and record its symbol checks.
 (def- obj-case ((wd str) (st (pair i64 i64)) (tag str) (flags (list str))) -> (pair i64 i64) (!io !fs-ro !fs !exec)
   (let* ((o (sh/path-join wd (cat tag ".o")))
          (r (sh/exec-cmd (append (list "build/alien" "--lib" "--caps" "ffi" "--strict-types" "--strict-c-abi"
                                        "--file" (sh/path-join wd "cap.aln") "--out-obj" o) flags) ""))
-         (ls (if (fx= (at r 0) 0) (syms o) "")))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
     (cond
       ((not (fx= (at r 0) 0)) (check st nil (cat tag " fixture builds") (at r 2)))
       ((equal ls "") (progn (print (cat "[SKIP] " tag " fast-clone check: no nm tool")) st))

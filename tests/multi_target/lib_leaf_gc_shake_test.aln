@@ -9,6 +9,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (find-qemu-a64-or-nil))
 
 ;; Record one [PASS]/[FAIL] check and update failure counter.
 (def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
@@ -704,20 +705,6 @@
         ((fx= w 3596551104) nil)
         (t (a64-slow-has-fast-ret b (fx+ pos 4) lim fast-off))))))
 
-;; Locate `qemu-aarch64` or `qemu-aarch64-static` via `PATH` (`sh/find-qemu-aarch64`), with `$HOME/bin` fallback.
-(def- find-qemu-a64 () -> (? str) (!fs-ro !exec)
-  (let ((q (sh/find-qemu-aarch64)))
-    (if (stringp q)
-      q
-      (let ((h (sh/getenv "HOME")))
-        (if (and (stringp h) (fx> (len h) 0))
-          (let ((p1 (cat h "/bin/qemu-aarch64")) (p2 (cat h "/bin/qemu-aarch64-static")))
-            (cond
-              ((and (sh/file-p p1) (sh/exec-p p1)) p1)
-              ((and (sh/file-p p2) (sh/exec-p p2)) p2)
-              (t nil)))
-          nil)))))
-
 ;; Check one AArch64 `xa_lf_slow_<sym>` handler: `bl rt_leaf_slow_enter` + `cbnz x9 -> err` (right after `bl rt_pl_set_ovf_err`),
 ;; then per-reg `sbfm 9 r 0 60` -> `cmp-r 9 r` + `b.ne -> bl rt_pl_set_ovf_err` -> `lsl x<r>, x<r>, #3` -> `bl xa_lf_fast_<sym>`
 ;; + `ldp x29, x30, [sp], #16` + `ret`, and every reg in `forbid-u` has NEITHER `sbfm` NOR `ubfm`.
@@ -783,7 +770,7 @@
                "aarch64-linux pure-leaf slow handlers emit exact per-register sbfm/cmp/b.ne->rt_pl_set_ovf_err/lsl#3 checks for tagged i64 and skip raw u64/i64 (0 GC)"
                (cat (at c4 2) (at c6 2)) f0))
          (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
-         (a64-q (find-qemu-a64)))
+         (a64-q (find-qemu-a64-or-nil)))
     (cond
       ((not mc-ok) f1)
       ((and (stringp a64-cc) (stringp a64-q))
@@ -1420,7 +1407,7 @@
                    "x86-64 live C host verifies pure-leaf i64/u32/bool and non-shaken standalone `raw60u_only` + mixed `raw-60u` semantics"
                    (cat (at cm 2) (at rm 1) (at rm 2)) f1))
                (progn (print "  [SKIP] x86-64 live C host pure-leaf raw-carrier check: cc not found") f1)))
-         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (a64-q (find-qemu-a64)))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (a64-q (find-qemu-a64-or-nil)))
     (if (and (stringp clang) (stringp lld) (stringp a64-q))
       (let* ((oa0 (cat wd "/r11i_leaf_a64.o")) (oa1 (cat wd "/r11i_m3_a64.o"))
              (oa2 (cat wd "/r11i_u32_a64.o")) (oa3 (cat wd "/r11i_bl_a64.o"))
@@ -1777,7 +1764,7 @@
                      "x86-64 standalone --out-obj static f64 literals print 1.5 / 42.9 / 42 / t"
                      (cat (at ls 2) "out=" (at rs 1) (at rs 2)))))
                (progn (print "  [SKIP] x86-64 static f64 live exec: cc not found") f1)))
-         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64-or-nil))
          (f3 (if (stringp qa)
                (let ((ra (sh/exec-cmd (list "timeout" "60" qa eas) "")))
                  (chk (and (fx= (at ra 0) 0) (equal (at ra 1) "1.5\n42.9\n42\nt\n"))
@@ -1911,7 +1898,7 @@
                    (chk (and (fx= (at ln 0) 0) (fx= (at rn 0) 0))
                      "x86-64 live C host verifies nested with-arena negative control" (cat (at ln 2) (at rn 2)))))
                (progn (print "  [SKIP] x86-64 c-ptr leaf live exec: cc not found") f1)))
-         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64)))
+         (clang (sh/which "clang")) (lld (sh/which "ld.lld")) (qa (find-qemu-a64-or-nil)))
     (if (and (stringp clang) (stringp lld) (stringp qa))
       (let* ((ha (cat wd "/cptr_a64.c")) (hoa (cat wd "/cptr_a64_h.o")) (exa (cat wd "/cptr_a64_exe"))
              (_wa (write-file ha (cptr-leaf-a64-c)))
@@ -2002,7 +1989,7 @@
                    (test-shutdown-drain-no-livelock cc wd (cat wd "/leaf_rng_x86-64-linux.o"))))
                (progn (print "  [SKIP] x86-64 live C hosts: no cc/gcc/clang found") f1b)))
          (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
-         (a64-q (find-qemu-a64))
+         (a64-q (find-qemu-a64-or-nil))
          (f2b
            (if (and (stringp a64-cc) (stringp a64-q))
              (let* ((aobj (cat wd "/leaf_rng_aarch64-linux.o"))

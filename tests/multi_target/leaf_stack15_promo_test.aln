@@ -11,6 +11,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import mt_test_helpers :only (check find-tool-or-fallback syms-nm))
 
 (def- fixture-part-a () -> str
   (cat "(def s15-i32-once ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
@@ -182,25 +183,6 @@
        "  n+=4; bad+=(f2!=141)+(s2!=141)+(f2b!=(4*big+4))+(s2b!=(4*big+4));\n"
        "  printf(\"CHECKED %ld BAD %ld\\n\",n,bad); return bad!=0; }\n"))
 
-(def- check ((st (pair i64 i64)) (ok bool) (name str) (detail str)) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
-    (progn (print-err (cat "[FAIL] " name ": " detail)) (cons (car st) (fx+ (cdr st) 1)))))
-
-(def- find-tool ((name str) (fallback str)) -> str (!io !fs-ro !exec)
-  (let ((w (sh/which name)))
-    (cond
-      ((not (null w)) w)
-      ((fx= (at (sh/exec-cmd (list "test" "-x" fallback) "") 0) 0) fallback)
-      (t ""))))
-
-(def- syms ((obj str)) -> str (!io !fs-ro !exec)
-  (let ((ln (find-tool "llvm-nm" "/opt/llvm/bin/llvm-nm")))
-    (if (not (equal ln ""))
-      (at (sh/exec-cmd (list ln obj) "") 1)
-      (let ((nm (sh/which "nm")))
-        (if (null nm) "" (at (sh/exec-cmd (list nm obj) "") 1))))))
-
 (def- missing-fast ((obj str) (ls str) (od str) (xs (list (pair str i64))) (acc (list str))) -> (list str) (!io !fs-ro !exec)
   (if (null xs)
     (reverse acc)
@@ -226,12 +208,13 @@
         (cons "s16_bool_once" 1) (cons "s16_t2_i64" 2) (cons "s15_a64_u64_dep" 1)
         (cons "s16_i32_stack" 1) (cons "s16_i32_jmp" 1) (cons "s16_bool_jmp" 1)))
 
+;; Compile the stack-15 promotion fixture with `flags` into `tag`.o and record its symbol and disassembly checks.
 (def- obj-case ((wd str) (st (pair i64 i64)) (tag str) (flags (list str)) (qual-p bool)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
   (let* ((o (sh/path-join wd (cat tag ".o")))
          (r (sh/exec-cmd (append (list "build/alien" "--lib" "--strict-types" "--strict-c-abi" "--verify-ir"
                                        "--file" (sh/path-join wd "fx.aln") "--out-obj" o) flags) ""))
-         (ls (if (fx= (at r 0) 0) (syms o) ""))
-         (od (find-tool "llvm-objdump" "/opt/llvm/bin/llvm-objdump")))
+         (ls (if (fx= (at r 0) 0) (syms-nm o) ""))
+         (od (find-tool-or-fallback "llvm-objdump" "/opt/llvm/bin/llvm-objdump")))
     (cond
       ((not (fx= (at r 0) 0)) (check st nil (cat tag ": fixture builds") (cat (at r 1) (at r 2))))
       ((equal ls "") (check st nil (cat tag ": nm available") "no nm/llvm-nm tool"))
@@ -343,14 +326,15 @@
     (check s9 (and (not (s/starts-with a-neg "ERR:")) (s/contains a-neg "(lbl \"f\")") (not (s/contains a-neg "(ldur-x 0 29 -16)")))
       "unit a64 neg-ctrl: non-caller-stack x16 spill still forwards" a-neg)))
 
+;; Suite entrypoint: run the stack-15 promotion checks in a private scratch dir; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let ((wd (sh/mktemp-dir "leaf_stack15_promo")))
     (if (null wd)
       (error "leaf_stack15_promo_test: mktemp-dir failed")
       (let* ((_w1 (write-file (sh/path-join wd "fx.aln") (cat (fixture-part-a) (fixture-part-b))))
              (_w2 (write-file (sh/path-join wd "host.c") (cat (host-c-part-a) (host-c-part-b))))
-             (od (find-tool "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
-             (dd (find-tool "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
+             (od (find-tool-or-fallback "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+             (dd (find-tool-or-fallback "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
              (qual-p (and (not (equal od "")) (not (equal dd ""))))
              (st0 (unit-cases (cons 0 0)))
              (st1 (obj-case wd st0 "x64_linux_o2" (list "-O2" "--target" "x86-64-linux") qual-p))
@@ -360,7 +344,7 @@
              (st5 (obj-case wd st4 "x64_win64_t2" (list "-O2" "--win64-leaf-tier2" "--target" "x86-64-pc-windows-msvc") qual-p))
              (st6 (obj-case wd st5 "a64_linux" (list "-O2" "--target" "aarch64-linux") qual-p))
              (gcc (sh/which "gcc"))
-             (oc (find-tool "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy"))
+             (oc (find-tool-or-fallback "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy"))
              (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
              (st7 (if (or (null gcc) (equal oc "") (not (equal arch "x86_64")))
                     (progn (print "[SKIP] x86-64 live parity: needs gcc + llvm-objcopy on Linux x86_64") st6)

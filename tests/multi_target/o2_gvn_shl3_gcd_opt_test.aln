@@ -9,21 +9,8 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Returns non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (ck disasm-sym env-or join-path run-bin))
 
 ;; Corpus part 1: structs, cross-call pair tag/nil propagation, loop-backedge safety, and h.refine dispatch.
 (def- src-part1 () -> str
@@ -181,21 +168,6 @@
 (def- pure-src () -> str
   (cat (src-part1) (src-part2) (src-core) "(def run-w () -> i64 !io (print (run-air)) 0)\n(run-w)\n"))
 
-;; Runs a command and returns `(ok . trimmed-stdout)`.
-(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd cmd "")))
-    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
-
-;; Counts non-overlapping occurrences of substring `sub` in `hay`.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay needle pos)))
-    (if (fx< idx 0) acc (count-sub hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
-
-;; Disassembles one symbol with `objdump -d --disassemble=<sym>` when objdump is present.
-(def- disasm-sym ((objd str) (bin str) (sym str)) -> str !exec
-  (let ((r (sh/exec-cmd (list objd "-d" (cat "--disassemble=" sym) bin) "")))
-    (if (fx= (at r 0) 0) (at r 1) "")))
-
 ;; Checks x86-64 parity (-O1, -O2 --verify-ir, -O2 GC64K), codegen invariants via objdump, IR-verify, and air-eval.
 (def- check-x64 ((alien str) (comp str) (irv str) (air-ev str) (dir str) (full-p str) (pure-p str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((b1 (join-path dir "o1"))
@@ -228,10 +200,10 @@
                       (bc-shl (string-find d-bc "shl    $0x3" 0))
                       (bc-ok (and (fx> (len bc-mid) 0) (not (s/contains bc-mid "shl"))
                                   (not (s/contains bc-mid "\tj"))
-                                  (fx<= (count-sub d-bc "shl    $0x3" 0 0) 1)
+                                  (fx<= (count-substr-from d-bc "shl    $0x3" 0 0) 1)
                                   (or (fx< bc-shl 0) (fx> bc-shl bc-cmp))))
-                      (vt-ok (fx<= (count-sub d-vt "lea    -0x1(" 0 0) 3))
-                      (gc-ok (fx<= (count-sub d-gc "movq   $0x7,-0x28(%rbp)" 0 0) 1)))
+                      (vt-ok (fx<= (count-substr-from d-vt "lea    -0x1(" 0 0) 3))
+                      (gc-ok (fx<= (count-substr-from d-gc "movq   $0x7,-0x28(%rbp)" 0 0) 1)))
                  (fx+ (fx+ (ck pt-ok "codegen: opt-pt-cmp struct len unshifted cmp $5 (0 shl $3)" d-pt)
                            (ck bc-ok "codegen: shl3-byte-cmp unshifted cmp $0x28 (0 shl $3)" d-bc))
                       (fx+ (ck vt-ok "codegen: vtag-post-call folded cross-call pair tag checks" d-vt)

@@ -16,7 +16,8 @@
 ;;; 17.   High-live-fraction & late-map with-arena: checksums, VmHWM, hang guards, and relative cycle ratios.
 
 (import sh :as sh)
-(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (exec-argv first-line))
 
 ;; Execute argv via sys-exec and raise with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -24,16 +25,6 @@
     (if (fx= (nth 0 r) 0)
       (nth 1 r)
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
-
-;; Execute argv and return (rc stdout stderr).
-(def- run-raw ((argv (list str))) -> (list any) !exec
-  (sys-exec argv ""))
-
-;; Extract the first trimmed output line from text.
-(def- first-line ((out str)) -> str
-  (let* ((t0 (s/trim out))
-         (nl (string-find t0 "\n" 0)))
-    (if (fx< nl 0) t0 (sub t0 0 nl))))
 
 ;; Parse a non-negative integer immediately following key= in text, or -1 if absent.
 (def- parse-kv ((out str) (key str)) -> i64
@@ -664,14 +655,14 @@
     (write-file f-sp (src-stream-sparse))
     (write-file f-caps (src-caps-none))
     (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" f-heap "--bin" b-heap) "build stream_heap")
-    (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-heap)))
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-heap)))
            (comb (cat (nth 1 r) "\n" (nth 2 r)))
            (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB=")) (maj (parse-kv comb "MAJOR=")))
       (if (or (not (fx= (nth 0 r) 0)) (not (fx= ans 2048000)) (fx<= hwm 0) (fx> hwm 12288) (not (fx= maj 0)))
         (error (cat "Check 1-2 stream_heap failed: " comb)) t)
       (print (cat "PASS [1-2/17] stream_heap: ANS=" (str ans) " HWM=" (str hwm) "KiB MAJOR=" (str maj))))
     (run-ok (list "./build/alien" "-O2" "--file" f-warm "--bin" b-warm) "build warm_scalar")
-    (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-warm)))
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-warm)))
            (comb (cat (nth 1 r) "\n" (nth 2 r)))
            (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
            (mn (parse-kv comb "MINOR=")) (maj (parse-kv comb "MAJOR=")))
@@ -680,7 +671,7 @@
         (error (cat "Check 3-4 warm_scalar failed: " comb)) t)
       (print (cat "PASS [3-4/17] warm_scalar: ANS=" (str ans) " HWM=" (str hwm) "KiB MINOR=" (str mn) " MAJOR=" (str maj))))
     (run-ok (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" f-sp "--bin" b-sp) "build stream_sparse")
-    (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-sp)))
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-sp)))
            (comb (cat (nth 1 r) "\n" (nth 2 r)))
            (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
            (mn (parse-kv comb "MINOR=")) (maj (parse-kv comb "MAJOR="))
@@ -690,7 +681,7 @@
         (error (cat "Check 5-6 stream_sparse failed: " comb)) t)
       (print (cat "PASS [5-6/17] stream_sparse: ANS=" (str ans) " HWM=" (str hwm) "KiB ARENA_PEAK=" (str apk) "B MINOR=" (str mn) " MAJOR=" (str maj))))
     (let ((sk17 (run-high-live-check td b-heap)))
-      (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_MAX_HEAP=8388608" "ALIEN_GC_STATS=1" b-heap)))
+      (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=8388608" "ALIEN_GC_STATS=1" b-heap)))
              (comb (cat (nth 1 r) "\n" (nth 2 r)))
              (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
              (f-or (sh/path-join td "oom_res.aln")) (b-or (sh/path-join td "oom_res"))
@@ -747,10 +738,10 @@
       (print (cat "PASS [11/17] --acr 3 GiB RLIMIT_AS fail-open (def + cap0): " o1)))
     (run-ok (list "./build/alien" "-O2" "--file" f-nf "--bin" b-nf) "build no_fut")
     (run-ok (list "./build/alien" "-O2" "--file" f-fu "--bin" b-fu) "build live_fut")
-    (let* ((rn (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-nf)))
+    (let* ((rn (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-nf)))
            (cn (cat (nth 1 rn) "\n" (nth 2 rn)))
            (sn (parse-kv cn "SUM=")) (mnn (parse-kv cn "MINOR=")) (mjn (parse-kv cn "MAJOR="))
-           (rf (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-fu)))
+           (rf (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-fu)))
            (cf (cat (nth 1 rf) "\n" (nth 2 rf)))
            (sf (parse-kv cf "SUM=")) (mnf (parse-kv cf "MINOR=")) (mjf (parse-kv cf "MAJOR="))
            (plf (parse-kv cf "PEAK_LIVE=")) (hwf (parse-kv cf "HWM_KB=")))
@@ -850,9 +841,7 @@
          (ios-o (sh/path-join td "stream_ios.o"))
          (js (sh/path-join td "run_wasi.js"))
          (qemu (or (sh/find-qemu-aarch64)
-                   (let ((h (sh/getenv "HOME")))
-                     (if (and (stringp h) (sh/safe-exe-p (cat h "/bin/qemu-aarch64")))
-                       (cat h "/bin/qemu-aarch64") nil))))
+                   (safe-home-exe (list "bin/qemu-aarch64"))))
          (node-bin (sh/which "node"))
          (sk0 0))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "-g" "--verify-ir" "--file" src "--out-elf" a64-o2) "build a64 -O2")

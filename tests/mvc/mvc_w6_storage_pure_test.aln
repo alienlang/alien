@@ -2,13 +2,7 @@
 (import result :as res)
 (import mvc.storage_core :as sc)
 (import web.types :as wt)
-
-;; Report the first failing invariant.
-(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
-
-;; Build repeated test bytes without any file or runtime entropy.
-(def- repeat ((x str) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc) (repeat x (fx- n 1) (cons x acc))))
+(import mvc_test_kit :only (check repeat-str))
 
 ;; Binary prefix screening is distinct from text admission and whole-file UTF-8 validation.
 (def- mime-cases () -> bool
@@ -23,14 +17,14 @@
          (equal (sc/storage-sniff-mime (cat (bytes-byte 40) (bytes-byte 181) (bytes-byte 47) (bytes-byte 253)) nil) "application/zstd"))
        (check "mp4" (equal (sc/storage-sniff-mime (cat (bytes-u32 335544320) "ftypmp420000isom") nil) "video/mp4"))
        (check "plain text opt in" (equal (sc/storage-sniff-mime "café" t) "text/plain"))
-       (check "late invalid UTF-8" (null (sc/storage-sniff-mime (cat (repeat "a" 768 nil) (bytes-byte 255)) t)))
+       (check "late invalid UTF-8" (null (sc/storage-sniff-mime (cat (repeat-str "a" 768 nil) (bytes-byte 255)) t)))
        (check "BOM followed by active HTML" (null (sc/storage-sniff-mime (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) " \r\t<ImG src=test>") t)))
        (check "comment prefix" (null (sc/storage-sniff-mime "<!-- comment -->" t)))
        (check "spoofed declaration" (res/err-p (sc/storage-verify-mime (sc/storage-default-policy) "GIF89a" "image/png")))))
 
 ;; Exercise shard paths and enforce quota without overwriting an existing generation.
 (def- key-cases () -> bool
-  (let* ((sha (repeat "a" 64 nil)) (gen (sc/storage-generation-id 256)))
+  (let* ((sha (repeat-str "a" 64 nil)) (gen (sc/storage-generation-id 256)))
     (check "noncanonical namespace" (res/err-p (sc/storage-object-key "../9" sha gen)))
     (check "fixed width generation" (equal gen "0000000000000100"))
     (match (sc/storage-object-key "t-9" sha gen)

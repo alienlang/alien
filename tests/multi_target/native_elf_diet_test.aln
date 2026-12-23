@@ -8,25 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Discover `qemu-aarch64` via `$HOME/.local/bin` or `PATH` (never hardcodes a user path).
-(def- find-qemu () -> any (!fs-ro !exec)
-  (let* ((home (sh/getenv-or "HOME" ""))
-         (loc (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64"))))
-    (cond
-      ((and (not (equal loc "")) (sh/exec-p loc)) loc)
-      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
-
-;; Record a pass/fail check, printing a diagnostic on failure and incrementing the failure counter.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " detail)) (fx+ fail 1))))
-
-;; Run a compiled binary on x86-64 natively or on AArch64 under `qemu-aarch64`.
-(def- run-tgt ((bin str) (args (list str)) (qemu any)) -> vec !exec
-  (let ((cmd (cons bin args)))
-    (sh/exec-cmd (if (stringp qemu) (cons qemu cmd) cmd) "")))
+(import mt_test_helpers :only (chk-full-detail find-qemu-local-bin run-tgt))
 
 ;; Compile `src` to x86-64 ELF (`--out-elf`) and check size ratchet + optional `--verify-ir`.
 (def- check-elf-ratchet ((alien str) (src str) (out str) (extra (list str)) (max-b i64) (label str) (fail i64)) -> i64 (!io !fs-ro !exec)
@@ -34,7 +16,7 @@
          (r (sh/exec-cmd args ""))
          (rc (at r 0))
          (sz (if (and (fx= rc 0) (sh/file-p out)) (sh/file-size out) -1)))
-    (chk (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
+    (chk-full-detail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
       (cat label " (" (str sz) " B <= " (str max-b) " B)")
       (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2)))
       fail)))
@@ -44,7 +26,7 @@
   (let* ((r (sh/exec-cmd (list alien "-O2" "--lib" "--target" tgt "--file" src "--out-obj" out) ""))
          (rc (at r 0))
          (sz (if (and (fx= rc 0) (sh/file-p out)) (sh/file-size out) -1)))
-    (chk (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
+    (chk-full-detail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
       (cat label " (" (str sz) " B <= " (str max-b) " B)")
       (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2)))
       fail)))
@@ -61,7 +43,7 @@
          (rx1 (sh/exec-cmd (append (list alien "-O1") (append cfl (list "--file" src "--out-elf" bx1))) ""))
          (rx2 (sh/exec-cmd (append (list alien "-O2" "--verify-ir") (append cfl (list "--file" src "--out-elf" bx2))) ""))
          (ra2 (sh/exec-cmd (append (list alien "-O2" "--target" "aarch64-linux") (append cfl (list "--file" src "--out-elf" ba2))) ""))
-         (f1 (chk (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx= (at ra2 0) 0))
+         (f1 (chk-full-detail (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx= (at ra2 0) 0))
                (cat tag ": compile -O1, -O2 --verify-ir, aarch64-linux -O2")
                (cat "x1=" (s/trim (at rx1 2)) " x2=" (s/trim (at rx2 2)) " a2=" (s/trim (at ra2 2)))
                fail)))
@@ -69,7 +51,7 @@
       f1
       (let* ((e1 (run-tgt bx1 nil nil))
              (e2 (run-tgt bx2 nil nil))
-             (f2 (chk (and (fx= (at e1 0) want-rc) (equal (s/trim (at e1 1)) want-out)
+             (f2 (chk-full-detail (and (fx= (at e1 0) want-rc) (equal (s/trim (at e1 1)) want-out)
                            (fx= (at e2 0) want-rc) (equal (s/trim (at e2 1)) want-out))
                    (cat tag ": x86-64 -O1 == -O2 output (" want-out ")")
                    (cat "o1=(" (str (at e1 0)) "," (s/trim (at e1 1)) "," (s/trim (at e1 2)) ") o2=("
@@ -77,7 +59,7 @@
                    f1)))
         (if (stringp qemu)
           (let ((ea (run-tgt ba2 nil qemu)))
-            (chk (and (fx= (at ea 0) want-rc) (equal (s/trim (at ea 1)) want-out))
+            (chk-full-detail (and (fx= (at ea 0) want-rc) (equal (s/trim (at ea 1)) want-out))
               (cat tag ": AArch64 qemu-aarch64 parity (" want-out ")")
               (cat "a64=(" (str (at ea 0)) "," (s/trim (at ea 1)) "," (s/trim (at ea 2)) ")")
               f2))
@@ -234,7 +216,7 @@
          (_w2 (write-file ssrc (node-wire-send-src pfile)))
          (cr (sh/exec-cmd (append (list alien "-O2") (append tgt-flags (list "--file" rsrc "--out-elf" rbin))) ""))
          (cs (sh/exec-cmd (append (list alien "-O2") (append tgt-flags (list "--file" ssrc "--out-elf" sbin))) ""))
-         (f1 (chk (and (fx= (at cr 0) 0) (fx= (at cs 0) 0))
+         (f1 (chk-full-detail (and (fx= (at cr 0) 0) (fx= (at cs 0) 0))
                (cat "node-wire (" tag "): compile recv + send")
                (cat "recv=" (s/trim (at cr 2)) " send=" (s/trim (at cs 2)))
                fail)))
@@ -251,7 +233,7 @@
                            pfx "\"" sbin "\" >/dev/null 2>> \"" pfile ".err\"; "
                            "wait $RPID; RC=$?; cat \"" pfile ".out\"; exit $RC"))
               (rr (sh/exec-cmd (list "/bin/sh" "-c" sh-cmd) "")))
-         (chk (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "WIRE_OK"))
+         (chk-full-detail (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "WIRE_OK"))
            (cat "node-wire (" tag "): received float/f64-vec/map exact parity")
            (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " err=" (s/trim (at rr 2)))
            f1))))))
@@ -275,7 +257,7 @@
                      "    (if (and (= m 77) (equal pm '(4 9 16)) (= pl 42)) \"ACR_A64_OK\" \"ACR_A64_BAD\")))\n")))
          (c1 (sh/exec-cmd (list alien "--acr" "--target" "aarch64-linux" "-O2" "--file" s1 "--out-elf" b1) ""))
          (c2 (sh/exec-cmd (list alien "--acr" "--target" "aarch64-linux" "-O2" "--file" s2 "--out-elf" b2) ""))
-         (f1 (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+         (f1 (chk-full-detail (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
                "--acr --target aarch64-linux compiles bare 42 + spawn/pmap/par-let"
                (cat "c1=" (s/trim (at c1 2)) " c2=" (s/trim (at c2 2)))
                fail)))
@@ -287,9 +269,9 @@
        (let ((r1 (run-tgt b1 '("--call" "main") qemu))
              (r2 (run-tgt b2 '("--call" "main") qemu)))
          (->> f1
-           (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "42"))
+           (chk-full-detail (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "42"))
              "--acr aarch64 qemu-aarch64 bare 42" (cat (str (at r1 0)) " " (s/trim (at r1 1))))
-           (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "\"ACR_A64_OK\""))
+           (chk-full-detail (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "\"ACR_A64_OK\""))
              "--acr aarch64 qemu-aarch64 spawn/pmap/par-let" (cat (str (at r2 0)) " " (s/trim (at r2 1))))))))))
 
 ;; Hostile fixture 5: `--lib` `export-c` with floats, quoted floats, `with-arena`, and `xa-try`, linked with host C.
@@ -307,7 +289,7 @@
                      "    (if (eq (at r 0) 'err) (f64+ a (at q 1)) -1.0)))\n"
                      "(export-c \"diet_calc\" calc ((x f64)) -> f64)\n")))
          (rb (sh/exec-cmd (list alien "-O2" "--lib" "--emit-header" hdr "--file" src "--out-obj" obj) ""))
-         (f1 (chk (and (fx= (at rb 0) 0) (sh/file-p obj)) "hostile --lib f64/quote/arena/xa-try compiles" (s/trim (at rb 2)) fail))
+         (f1 (chk-full-detail (and (fx= (at rb 0) 0) (sh/file-p obj)) "hostile --lib f64/quote/arena/xa-try compiles" (s/trim (at rb 2)) fail))
          (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
     (cond
       ((not (fx= f1 fail)) f1)
@@ -326,7 +308,7 @@
                           "}\n")))
               (rc (sh/exec-cmd (list cc "-O2" "-I" tdir csrc obj "-lpthread" "-lm" "-o" bin) ""))
               (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list bin) "") rc)))
-         (chk (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "10.0"))
+         (chk-full-detail (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "10.0"))
            "hostile --lib C link & run (f64 + #(1.5 2.5) + with-arena + xa-try = 10.0)"
            (cat "cc=" (s/trim (at rc 2)) " run=(" (str (at rr 0)) "," (s/trim (at rr 1)) ")")
            f1))))))
@@ -372,11 +354,11 @@
          (rm1 (run-tgt mini-o1 (list "eval-symbolic" wl-src) nil))
          (rm2 (run-tgt mini-o2 (list "eval-symbolic" wl-src) nil))
          (f2 (->> f1
-               (chk (fx= (at r42 0) 42) "bare42_cli x86-64 exits 42" (str (at r42 0)))
-               (chk (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "42")
+               (chk-full-detail (fx= (at r42 0) 42) "bare42_cli x86-64 exits 42" (str (at r42 0)))
+               (chk-full-detail (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "42")
                          (s/contains (at rg 2) "{\"profile\":") (s/contains (at rg 2) "GC_COLLECTIONS="))
                  "bare42 generic CLI --call/--profile-json/--gc-stats" (cat (at rg 1) " / " (at rg 2)))
-               (chk (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
+               (chk-full-detail (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
                          (equal (s/trim (at rm1 1)) (s/trim (at rm2 1)))
                          (s/starts-with (s/trim (at rm1 1)) "EVAL "))
                  "mini_alien -O1 == -O2 eval-symbolic parity" (cat (s/trim (at rm1 1)) " vs " (s/trim (at rm2 1)))))))
@@ -384,8 +366,8 @@
       (let ((ra42 (run-tgt b42c-a nil qemu))
             (rma (run-tgt mini-a64 (list "eval-symbolic" wl-src) qemu)))
         (->> f2
-          (chk (fx= (at ra42 0) 42) "bare42_cli AArch64 qemu-aarch64 exits 42" (str (at ra42 0)))
-          (chk (and (fx= (at rma 0) 0) (equal (s/trim (at rma 1)) (s/trim (at rm2 1))))
+          (chk-full-detail (fx= (at ra42 0) 42) "bare42_cli AArch64 qemu-aarch64 exits 42" (str (at ra42 0)))
+          (chk-full-detail (and (fx= (at rma 0) 0) (equal (s/trim (at rma 1)) (s/trim (at rm2 1))))
             "mini_alien AArch64 == x86-64 eval-symbolic parity" (s/trim (at rma 1)))))
       (progn (print "  [SKIP] AArch64 bare42_cli / mini_alien run: qemu-aarch64 not found") f2))))
 
@@ -404,14 +386,14 @@
 (def- check-o2-fmt-sym-one ((alien str) (nm-bin any) (tdir str) (tag str) (src str) (want-hot bool) (want-out str) (fail i64)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tdir (cat "fmt_" tag)))
          (rc (sh/exec-cmd (list alien "-O2" "-g" "--file" src "--out-elf" bin) ""))
-         (f1 (chk (and (fx= (at rc 0) 0) (sh/file-p bin))
+         (f1 (chk-full-detail (and (fx= (at rc 0) 0) (sh/file-p bin))
                (cat tag ": compile -O2 -g")
                (s/trim (at rc 2))
                fail)))
     (if (not (fx= f1 fail))
       f1
       (let* ((rr (run-tgt bin '("--call" "main") nil))
-             (f2 (chk (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want-out))
+             (f2 (chk-full-detail (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want-out))
                    (cat tag ": -O2 -g output parity")
                    (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " want=" want-out)
                    f1)))
@@ -428,7 +410,7 @@
                                 (not (equal a-d16 "")) (not (equal a-d20 "")))
                            (and (not (equal a-diet "")) (or (equal a-long "") (equal a-long a-diet))
                                 (equal a-d16 "") (equal a-d20 "")))))
-            (chk (and (fx= (at rn 0) 0) sym-ok)
+            (chk-full-detail (and (fx= (at rn 0) 0) sym-ok)
               (cat tag ": -O2 linked u64 formatter (" (if want-hot "hot LUT + d16/d20" "cold _diet only") ")")
               (cat "rc=" (str (at rn 0)) " long=" a-long " diet=" a-diet " d16=" a-d16 " d20=" a-d20)
               f2)))))))
@@ -495,7 +477,7 @@
   (let* ((cwd (sh/cwd))
          (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
          (alien (sh/path-join repo "build/alien"))
-         (qemu (find-qemu))
+         (qemu (find-qemu-local-bin))
          (tmp0 (sh/getenv-or "TMPDIR" "/tmp"))
          (mk (sh/exec-cmd (list "mktemp" "-d" "-p" (if (equal tmp0 "") "/tmp" tmp0) "alien-elf-diet.XXXXXX") ""))
          (tdir (s/trim (at mk 1))))

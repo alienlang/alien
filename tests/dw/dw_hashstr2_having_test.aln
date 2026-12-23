@@ -16,6 +16,7 @@
 (import dw.aql_exec_agg :as agg)
 (import dw.ref_eval :as re)
 (import dw.format_core :as fc)
+(import dw_test_helpers :as th)
 
 ;; Fail loudly on any broken invariant.
 (def- need ((ok bool) (msg str)) -> bool
@@ -27,14 +28,8 @@
 
 ;; Build a nullable 2-string + 1-int test schema.
 (def- test-schema () -> s/DwSchema
-  (let ((cols (pvec-push
-                (pvec-push
-                  (pvec-push (pvec-empty) (s/make-dwcoldef "k0" (s/DwStrDict) t))
-                  (s/make-dwcoldef "k1" (s/DwStrDict) t))
-                (s/make-dwcoldef "v" (s/DwI64) nil))))
-    (match (s/dw-make-schema "t_str2" cols (pvec-empty))
-      ((res/Ok sc) sc)
-      ((res/Err e) (error (s/dw-err-msg e))))))
+  (th/schema-or-err "t_str2" (list (s/make-dwcoldef "k0" (s/DwStrDict) t) (s/make-dwcoldef "k1" (s/DwStrDict) t)
+                                   (s/make-dwcoldef "v" (s/DwI64) nil))))
 
 ;; Build rows exercising all 4 NULLability states, empty strings, embedded NUL bytes, and >700 groups (rehash!).
 (def- build-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
@@ -64,21 +59,13 @@
 
 ;; Build wide fact + dim tables to verify try-pruned-join-agg (Inner & Left joins + unprojected-col predicates) vs dw.ref_eval.
 (def- build-join-tables () -> (pair c/DwTable c/DwTable)
-  (let* ((fcols (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
-                  (s/make-dwcoldef "fk" (s/DwI64) nil))
-                  (s/make-dwcoldef "f_filt" (s/DwI64) nil))
-                  (s/make-dwcoldef "pad1" (s/DwStrDict) t))
-                  (s/make-dwcoldef "pad2" (s/DwI64) nil))
-                  (s/make-dwcoldef "pad3" (s/DwStrDict) nil))
-                  (s/make-dwcoldef "metric" (s/DwI64) t)))
-         (dcols (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
-                  (s/make-dwcoldef "id" (s/DwI64) nil))
-                  (s/make-dwcoldef "tag" (s/DwStrDict) t))
-                  (s/make-dwcoldef "grp" (s/DwStrDict) t))
-                  (s/make-dwcoldef "extra1" (s/DwI64) nil))
-                  (s/make-dwcoldef "extra2" (s/DwStrDict) nil)))
-         (fsc (match (s/dw-make-schema "t_fact" fcols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
-         (dsc (match (s/dw-make-schema "t_dim" dcols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((fsc (th/schema-or-err "t_fact" (list (s/make-dwcoldef "fk" (s/DwI64) nil) (s/make-dwcoldef "f_filt" (s/DwI64) nil)
+                                               (s/make-dwcoldef "pad1" (s/DwStrDict) t) (s/make-dwcoldef "pad2" (s/DwI64) nil)
+                                               (s/make-dwcoldef "pad3" (s/DwStrDict) nil)
+                                               (s/make-dwcoldef "metric" (s/DwI64) t))))
+         (dsc (th/schema-or-err "t_dim" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "tag" (s/DwStrDict) t)
+                                              (s/make-dwcoldef "grp" (s/DwStrDict) t) (s/make-dwcoldef "extra1" (s/DwI64) nil)
+                                              (s/make-dwcoldef "extra2" (s/DwStrDict) nil))))
          (frows (build-fact-rows 0 120 (pvec-empty)))
          ;; Include duplicate id=3 dim row to exercise 1:N star-str2-chain vs dw.ref_eval!
          (drows (pvec-push (build-dim-rows 0 10 (pvec-empty))
@@ -123,10 +110,9 @@
            (row (mk-row (list (s/DwValStr k) (s/DwValI64 (fx+ 1 (fxmod i 5)))) (pvec-empty))))
       (build-mixed-strdict-rows (fx+ i 1) n off (pvec-push acc row)))))
 
+;; Two-stripe DwStrDict table: lazy dictionary fill on stripe 0, hash fallback on stripe 1.
 (def- build-mixed-strdict-table () -> c/DwTable
-  (let* ((cols (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "sk" (s/DwStrDict) t))
-                          (s/make-dwcoldef "v" (s/DwI64) nil)))
-         (sc (match (s/dw-make-schema "t_mixed" cols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "t_mixed" (list (s/make-dwcoldef "sk" (s/DwStrDict) t) (s/make-dwcoldef "v" (s/DwI64) nil))))
          (sb (s/dw-sbbf-make-table))
          (st0 (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows sb sc (build-mixed-strdict-rows 0 10 0 (pvec-empty)) 0)) 0))
          (st1 (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows sb sc (build-mixed-strdict-rows 0 600 100 (pvec-empty)) 0)) 0)))
@@ -134,9 +120,7 @@
 
 ;; Build near-2^60 fact table joined to t_dim to assert star-str2 bails cleanly to checked DwErrOverflow.
 (def- build-overflow-fact-table () -> c/DwTable
-  (let* ((cols (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "fk" (s/DwI64) nil))
-                          (s/make-dwcoldef "bigv" (s/DwI64) nil)))
-         (sc (match (s/dw-make-schema "t_ovf" cols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "t_ovf" (list (s/make-dwcoldef "fk" (s/DwI64) nil) (s/make-dwcoldef "bigv" (s/DwI64) nil))))
          (r0 (mk-row (list (s/DwValI64 1) (s/DwValI64 900000000000000000)) (pvec-empty)))
          (r1 (mk-row (list (s/DwValI64 1) (s/DwValI64 900000000000000000)) (pvec-empty)))
          (sb (s/dw-sbbf-make-table)))
@@ -189,11 +173,7 @@
 
 ;; Regression: cmp-f64-op-p must preserve canonical DuckDB/PG total order on NaN (NaN == NaN, NaN > +Inf > finite).
 (def- test-nan-colcmp-parity ((cfg s/DwExecConfig)) -> bool
-  (let* ((sc (match (s/dw-make-schema "tn"
-                      (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "a" (s/DwF64) t))
-                                 (s/make-dwcoldef "b" (s/DwF64) t))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "tn" (list (s/make-dwcoldef "a" (s/DwF64) t) (s/make-dwcoldef "b" (s/DwF64) t))))
          (nan (s/dw-f64-nan)) (inf (s/dw-f64-inf))
          (fa (f64-vec-from-list (list nan nan inf 1.0 2.0 nan)))
          (fb (f64-vec-from-list (list nan inf nan nan 1.0 0.0)))
@@ -211,18 +191,10 @@
 
 ;; Regression: materialize-col, flatten-col, gather-col-with-neg, and gather-col-fast must preserve FixedF32 and ListI64.
 (def- test-fixed-f32-list-i64-ops ((cfg s/DwExecConfig)) -> bool
-  (let* ((lsc (match (s/dw-make-schema "el"
-                       (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "id" (s/DwI64) nil))
-                                             (s/make-dwcoldef "v" (s/DwFixedF32 2) nil))
-                                  (s/make-dwcoldef "tags" (s/DwListI64) nil))
-                       (pvec-empty))
-                ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
-         (rsc (match (s/dw-make-schema "er"
-                       (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "id" (s/DwI64) nil))
-                                             (s/make-dwcoldef "rv" (s/DwFixedF32 2) t))
-                                  (s/make-dwcoldef "rtags" (s/DwListI64) t))
-                       (pvec-empty))
-                ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((lsc (th/schema-or-err "el" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwFixedF32 2) nil)
+                                           (s/make-dwcoldef "tags" (s/DwListI64) nil))))
+         (rsc (th/schema-or-err "er" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "rv" (s/DwFixedF32 2) t)
+                                           (s/make-dwcoldef "rtags" (s/DwListI64) t))))
          (lids (i64-vec-from-list (list 10 20)))
          (lfv (f32-vec-from-list (list 1.0 2.0 9.0 8.0)))
          (loffs (i64-vec-from-list (list 0 1 3)))
@@ -283,14 +255,8 @@
 
 ;; Regression: grouped SUM(CASE WHEN cp THEN f64_col ELSE 0.0 END) must keep NULL for groups where every row matches cp with NULL val.
 (def- test-grouped-cond-case-null-sum ((cfg s/DwExecConfig)) -> bool !actors
-  (let* ((sc (match (s/dw-make-schema "tc"
-                      (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
-                        (s/make-dwcoldef "g" (s/DwI32) nil))
-                        (s/make-dwcoldef "flag" (s/DwI32) nil))
-                        (s/make-dwcoldef "keep" (s/DwI32) nil))
-                        (s/make-dwcoldef "val" (s/DwF64) t))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "tc" (list (s/make-dwcoldef "g" (s/DwI32) nil) (s/make-dwcoldef "flag" (s/DwI32) nil)
+                                          (s/make-dwcoldef "keep" (s/DwI32) nil) (s/make-dwcoldef "val" (s/DwF64) t))))
          (cg (c/ChunkI32 (i32-vec-from-list (list 1 2 2 3 3 1)) nil))
          (cf (c/ChunkI32 (i32-vec-from-list (list 1 1 0 1 1 0)) nil))
          (ck (c/ChunkI32 (i32-vec-from-list (list 1 1 1 1 1 0)) nil))
@@ -324,8 +290,7 @@
 (def- test-global-minmax-mismatch-merge () -> bool
   (let* ((cols (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "f" (s/DwF64) nil))
                           (s/make-dwcoldef "i" (s/DwI64) nil)))
-         (sc (match (s/dw-make-schema "t_mm" cols (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (sc (th/ok-or-err (s/dw-make-schema "t_mm" cols (pvec-empty))))
          (ch1 (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) (c/ChunkF64 (f64-vec-make 1 2.0) nil))
                                            (c/ChunkI64 (i64-vec-make 1 42) nil))))
          (ch2 (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) (c/ChunkF64 (f64-vec-make 1 5.0) nil))
@@ -364,8 +329,7 @@
 (def- test-neg-index-compound-null-sum () -> bool
   (let* ((cols (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwF64) nil))
                           (s/make-dwcoldef "y" (s/DwF64) t)))
-         (sc (match (s/dw-make-schema "t_neg" cols (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (sc (th/ok-or-err (s/dw-make-schema "t_neg" cols (pvec-empty))))
          (bm (i64-vec-set (i64-vec-make 1 0) 0 1))
          (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (c/ChunkF64 (f64-vec-make 2 0.25) nil))
                                           (c/ChunkF64 (f64-vec-make 2 10.0) bm))))
@@ -397,34 +361,28 @@
                                   (p/PlanScan "t_empty_dim" rproj nil)
                                   lks rks nil nil)
                                 gcs2 aggs2))
-         (_ (match (re/dw-ref-eval-plan cfg t-emp pl-emp)
-              ((res/Err (s/DwErrOverflow _)) t)
-              (_ (error "ref_eval must raise DwErrOverflow on non-total lpred with empty right table"))))
-         (_ (match (vec/dw-vec-eval-plan cfg t-emp pl-emp)
-              ((res/Err (s/DwErrOverflow _)) t)
-              (_ (error "star-str2 must not swallow non-total lpred DwErrOverflow on empty right table"))))
+         (_ (th/ensure (th/err-overflow-p (re/dw-ref-eval-plan cfg t-emp pl-emp))
+                       "ref_eval must raise DwErrOverflow on non-total lpred with empty right table"))
+         (_ (th/ensure (th/err-overflow-p (vec/dw-vec-eval-plan cfg t-emp pl-emp))
+                       "star-str2 must not swallow non-total lpred DwErrOverflow on empty right table"))
          (pl-miss (p/PlanHashAgg (p/PlanHashJoin (p/JoinInner)
                                    (p/PlanScan "t_fact" lproj lpred)
                                    (p/PlanScan "t_does_not_exist" rproj nil)
                                    lks rks nil nil)
                                  gcs2 aggs2))
-         (_ (match (re/dw-ref-eval-plan cfg tables pl-miss)
-              ((res/Err (s/DwErrOverflow _)) t)
-              (_ (error "ref_eval must raise DwErrOverflow before missing right table"))))
-         (_ (match (vec/dw-vec-eval-plan cfg tables pl-miss)
-              ((res/Err (s/DwErrOverflow _)) t)
-              (_ (error "star-str2 must preserve left-before-right error precedence (DwErrOverflow before missing right table)"))))
+         (_ (th/ensure (th/err-overflow-p (re/dw-ref-eval-plan cfg tables pl-miss))
+                       "ref_eval must raise DwErrOverflow before missing right table"))
+         (_ (th/ensure (th/err-overflow-p (vec/dw-vec-eval-plan cfg tables pl-miss))
+                       "star-str2 must preserve left-before-right error precedence (DwErrOverflow before missing right table)"))
          (_ (let* ((qs "(query :from t_fact :where (= f_filt 1) :join ((inner t_dim :on (= t_fact.fk t_dim.id))) :group (tag grp) :select ((as (count *) cnt) (as (sum metric) tot)))")
                    (sx (match (aql/dw-aql-parse-sexp qs) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
                    (bd (match (aql/dw-aql-bind-sexp tables sx) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
                    (pl (aql/dwaqlbound-plan bd))
                    (cfg-tight (s/make-dwexecconfig 65536 67108864 2 100000 1337 nil nil 1)))
-              (match (re/dw-ref-eval-plan cfg-tight tables pl)
-                ((res/Err (s/DwErrStepLimit _)) t)
-                (_ (error "ref_eval must return DwErrStepLimit for max-steps=2")))
-              (match (vec/dw-vec-eval-plan cfg-tight tables pl)
-                ((res/Err (s/DwErrStepLimit _)) t)
-                (_ (error "star-str2 must enforce DwExecConfig.max-steps=2 with DwErrStepLimit")))))
+              (th/ensure (th/err-step-limit-p (re/dw-ref-eval-plan cfg-tight tables pl))
+                         "ref_eval must return DwErrStepLimit for max-steps=2")
+              (th/ensure (th/err-step-limit-p (vec/dw-vec-eval-plan cfg-tight tables pl))
+                         "star-str2 must enforce DwExecConfig.max-steps=2 with DwErrStepLimit")))
          (dsc (c/dwtable-schema (cdr jpr)))
          (r0 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
                 (s/DwValI64 1)) (s/DwValNull)) (s/DwValNull)) (s/DwValNull)) (s/DwValNull)))
@@ -436,6 +394,7 @@
                "(query :from t_fact :where (= f_filt 1) :join ((inner t_dim_allnull :on (= t_fact.fk t_dim_allnull.id))) :group (tag grp) :select ((as (count *) cnt) (as (sum metric) tot)))")))
     (need (fx= nn 1) "expected 1 (NULL, NULL) group for all-NULL right dim")))
 
+;; Runs every HashStr2, :having, star-str2 and format_core group; any failure raises.
 (def main () -> i64 (!io !actors)
   (let* ((sc (test-schema))
          ;; Edge rows in BOTH chunk 0 (indices 0..7) AND chunk 1 (indices 2608..2615) so parallel merge collides all 4 NULL flags!
@@ -489,9 +448,8 @@
                    (sx (match (aql/dw-aql-parse-sexp qs) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
                    (bd (match (aql/dw-aql-bind-sexp tables sx) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
                    (pl (aql/dwaqlbound-plan bd)))
-              (match (vec/dw-vec-eval-plan cfg tables pl)
-                ((res/Err (s/DwErrOverflow _)) t)
-                (_ (error "star-str2 must bail out and return DwErrOverflow on 61-bit SUM overflow")))))
+              (th/ensure (th/err-overflow-p (vec/dw-vec-eval-plan cfg tables pl))
+                         "star-str2 must bail out and return DwErrOverflow on 61-bit SUM overflow")))
          (_ (test-star-str2-edge-cases tables jpr cfg))
          (nj2 (check-parity "pruned_join_left_unmatched" tables cfg
                 "(query :from t_fact :join ((left t_dim :on (= t_fact.fk t_dim.id))) :group (tag grp) :select ((as (count *) cnt) (as (count tag) nonnull_tags) (as (sum metric) tot)))"))
@@ -504,18 +462,14 @@
                 "(query :from t_mixed :group (sk) :select ((as (count *) cnt) (as (sum v) tot)))"))
          (_ (need (fx= nd2 600) "expected exactly 600 merged groups across lazy stripe 0 + fallback stripe 1"))
          ;; 3. dw.format_core NONE/DEFLATE roundtrip + fail-closed optional-codec rejection
-         (enc-ok (match (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-DEFLATE))
-                   ((res/Ok bs) bs)
-                   ((res/Err e) (error (s/dw-err-msg e)))))
+         (enc-ok (th/ok-or-err (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-DEFLATE))))
          (_ (match (fc/dw-stripe-decode sc enc-ok (fc/TrustUntrusted))
               ((res/Ok d) (need (fx= (c/dwstripe-rows d) (c/dwstripe-rows st0)) "format_core row count mismatch"))
               ((res/Err e) (error (s/dw-err-msg e)))))
-         (_ (match (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-LZMA))
-              ((res/Err (s/DwErrUnsupported _)) t)
-              (_ (error "dw.format_core must reject optional CODEC-LZMA with DwErrUnsupported"))))
-         (_ (match (fc/dw-stripe-encode-codec sc st0 99)
-              ((res/Err (s/DwErrInvalidArg _)) t)
-              (_ (error "dw.format_core must reject unknown codec 99 with DwErrInvalidArg"))))
+         (_ (th/ensure (th/err-unsupported-p (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-LZMA)))
+                       "dw.format_core must reject optional CODEC-LZMA with DwErrUnsupported"))
+         (_ (th/ensure (th/err-invalid-arg-p (fc/dw-stripe-encode-codec sc st0 99))
+                       "dw.format_core must reject unknown codec 99 with DwErrInvalidArg"))
          (_ (test-nan-colcmp-parity cfg))
          (_ (test-fixed-f32-list-i64-ops cfg))
          (_ (test-grouped-cond-case-null-sum cfg))

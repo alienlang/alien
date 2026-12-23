@@ -9,37 +9,19 @@
 
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Print one PASS/FAIL line and return `ok`.
-(def- aos-check ((label str) (ok bool)) -> bool !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") label))
-  ok)
-
-;; Print one SKIP line for an optional missing host tool and return t.
-(def- aos-skip ((label str) (tool str)) -> bool !io
-  (print (cat "[SKIP] " label ": " tool " not found"))
-  t)
-
-;; Extract first line of `txt` without trailing newline.
-(def- aos-line1 ((txt str)) -> str
-  (let ((p (string-find txt "\n" 0))) (if (fx< p 0) txt (sub txt 0 p))))
+(import mt_test_helpers :only (check-ok line1 rd-u16 rd-u32 skip-tool wasm-uleb))
 
 ;; Run `argv` (optionally prefixed with `("env" "K=V" ...)`) and verify exit 0 and first stdout line equals `want`.
 (def- aos-run-eq ((argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
   (let ((r (sh/exec-cmd argv "")))
-    (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) want))))
-
-;; Read unsigned LEB128 from `b` at offset `pos`, returning `(value . next-pos)`.
-(def- aos-wasm-uleb ((b str) (pos i64) (acc i64) (sh i64)) -> (pair i64 i64)
-  (let* ((x (byte b pos)) (v (fxor acc (fxshl (fxand x 127) sh))))
-    (if (fx= (fxand x 128) 0) (cons v (fx+ pos 1)) (aos-wasm-uleb b (fx+ pos 1) v (fx+ sh 7)))))
+    (and (= (at r 0) 0) (equal (line1 (at r 1)) want))))
 
 ;; Return Wasm32 Data section (section id 11) payload byte length, or -1 if absent.
 (def- aos-wasm-data-sec-len ((b str) (pos i64) (n i64)) -> i64
   (if (fx>= pos n)
     -1
     (let* ((sid (byte b pos))
-           (lr (aos-wasm-uleb b (fx+ pos 1) 0 0))
+           (lr (wasm-uleb b (fx+ pos 1) 0 0))
            (sz (car lr))
            (p1 (cdr lr)))
       (if (fx= sid 11) sz (aos-wasm-data-sec-len b (fx+ p1 sz) n)))))
@@ -53,7 +35,7 @@
                   "process.stdout.write(Buffer.from(new Uint8Array(i.exports.memory.buffer,"
                   "i.exports.alien_out_ptr(),i.exports.alien_out_len())));"))
          (r (sh/exec-cmd (list node-bin "-e" js) "")))
-    (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) want))))
+    (and (= (at r 0) 0) (equal (line1 (at r 1)) want))))
 
 ;; Verify all 4 target runtime tables (`x86-64`, `aarch64`, `wasm32`, `windows`) split cleanly.
 (def- aos-check-rt-tables ((tgts (list str))) -> bool (!io !fs-ro !exec !try)
@@ -62,7 +44,7 @@
     (let* ((tg (car tgts))
            (r (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-rt-full-raw-and-lbl-map-for"
                                  "--args" (cat "(\"" tg "\")")) ""))
-           (ok (aos-check (cat "rt-table split cleanly for target " tg) (= (at r 0) 0))))
+           (ok (check-ok (cat "rt-table split cleanly for target " tg) (= (at r 0) 0))))
       (and ok (aos-check-rt-tables (cdr tgts))))))
 
 ;; Verify `alien-ir-verify --image` on `-O2` linked ELF image + dump of `src`.
@@ -74,23 +56,23 @@
          (v (if (= (at c 0) 0)
               (sh/exec-cmd (list "./build/alien-ir-verify" "--air-file" dmp "--image" elf) "")
               (list 1 "" ""))))
-    (aos-check (cat "alien-ir-verify --image PASS on " src) (and (= (at c 0) 0) (= (at v 0) 0)))))
+    (check-ok (cat "alien-ir-verify --image PASS on " src) (and (= (at c 0) 0) (= (at v 0) 0)))))
 
 ;; Verify VEX-128 & memory-op fusion emission in `-O2 -g` objdump when `objdump` is present.
 (def- aos-check-codegen ((tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
   (if (null od)
-    (aos-skip "x86-64 VEX-128 & memory-op fusion objdump checks" "objdump")
+    (skip-tool "x86-64 VEX-128 & memory-op fusion objdump checks" "objdump")
     (let* ((nb (cat tmp "/nbody_g"))
            (qb (cat tmp "/queens_g"))
            (c1 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/NBody.aln" "--bin" nb) ""))
            (c2 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/Queens.aln" "--bin" qb) ""))
            (d1 (if (= (at c1 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" nb) "") (list 1 "" "")))
            (d2 (if (= (at c2 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" qb) "") (list 1 "" "")))
-           (ok1 (aos-check "NBody -O2 emits VEX-128 scalar FP (vaddsd + vmulsd)"
+           (ok1 (check-ok "NBody -O2 emits VEX-128 scalar FP (vaddsd + vmulsd)"
                   (and (= (at d1 0) 0)
                        (fx>= (string-find (at d1 1) "vaddsd" 0) 0)
                        (fx>= (string-find (at d1 1) "vmulsd" 0) 0))))
-           (ok2 (aos-check "Queens -O2 emits fused memory-op cmp/mov (cmpl + movl)"
+           (ok2 (check-ok "Queens -O2 emits fused memory-op cmp/mov (cmpl + movl)"
                   (and (= (at d2 0) 0)
                        (fx>= (string-find (at d2 1) "cmpl" 0) 0)
                        (fx>= (string-find (at d2 1) "movl" 0) 0)))))
@@ -152,42 +134,42 @@
                                      "--args" (cat "(user " num47-mir ")")) ""))
          (r-srec (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
                                     "--args" (cat "(user1 " srec-mir ")")) ""))
-         (ok-h1 (aos-check "AVX H1: raw-mv ret preserves live xmm1 (26 B, no load fold; dead-xmm1 control folds to 27 B)"
+         (ok-h1 (check-ok "AVX H1: raw-mv ret preserves live xmm1 (26 B, no load fold; dead-xmm1 control folds to 27 B)"
                   (and (= (at r-h1 0) 0) (= (at r-h1c 0) 0)
                        (fx= (string-find (at r-h1 1) "(26 " 0) 0)
                        (fx= (string-find (at r-h1c 1) "(27 " 0) 0))))
-         (ok-h2 (aos-check "AVX H2: indirect jmp (60), local addr-take (15), local call (9) reject promotion (avx-env=nil)"
+         (ok-h2 (check-ok "AVX H2: indirect jmp (60), local addr-take (15), local call (9) reject promotion (avx-env=nil)"
                   (and (= (at r-h2 0) 0) (= (at r-h2b 0) 0) (= (at r-h2c 0) 0)
-                       (equal (aos-line1 (at r-h2 1)) "#(user nil \"xfn_f\" nil nil)")
-                       (equal (aos-line1 (at r-h2b 1)) "#(user nil \"xfn_f\" nil nil)")
-                       (equal (aos-line1 (at r-h2c 1)) "#(user nil nil nil nil)"))))
-         (ok-m1 (aos-check "AVX M1: external jcc clears stale avx edge tag (avx-env=nil)"
+                       (equal (line1 (at r-h2 1)) "#(user nil \"xfn_f\" nil nil)")
+                       (equal (line1 (at r-h2b 1)) "#(user nil \"xfn_f\" nil nil)")
+                       (equal (line1 (at r-h2c 1)) "#(user nil nil nil nil)"))))
+         (ok-m1 (check-ok "AVX M1: external jcc clears stale avx edge tag (avx-env=nil)"
                   (and (= (at r-m1 0) 0)
-                       (equal (aos-line1 (at r-m1 1)) "#(user nil \"xfn_f\" nil nil)"))))
-         (ok-nh1 (aos-check "AVX Neon-H1: secondary non-local entry label rejects promotion (fenv & direct avx-env=nil)"
+                       (equal (line1 (at r-m1 1)) "#(user nil \"xfn_f\" nil nil)"))))
+         (ok-nh1 (check-ok "AVX Neon-H1: secondary non-local entry label rejects promotion (fenv & direct avx-env=nil)"
                    (and (= (at r-nh1 0) 0) (= (at r-nh1d 0) 0)
-                        (equal (aos-line1 (at r-nh1 1)) "#(user nil nil nil nil)")
-                        (equal (aos-line1 (at r-nh1d 1)) "nil"))))
-         (ok-nm1 (aos-check "AVX Neon-M1: unlabeled SSE2 after align (51) rejects promotion; labeled .Lloop after (51) promotes"
+                        (equal (line1 (at r-nh1 1)) "#(user nil nil nil nil)")
+                        (equal (line1 (at r-nh1d 1)) "nil"))))
+         (ok-nm1 (check-ok "AVX Neon-M1: unlabeled SSE2 after align (51) rejects promotion; labeled .Lloop after (51) promotes"
                    (and (= (at r-nm1a 0) 0) (= (at r-nm1b 0) 0) (= (at r-nm1ok 0) 0)
-                        (equal (aos-line1 (at r-nm1a 1)) "#(user nil \"xfn_f\" nil nil)")
-                        (equal (aos-line1 (at r-nm1b 1)) "#(user nil \"xfn_f\" nil nil)")
-                        (fx>= (string-find (aos-line1 (at r-nm1ok 1)) "#(#<map:1> #<map:2> #<map:0>)" 0) 0))))
-         (ok-nl1 (aos-check "AVX Neon-L1: terminator-less fall-off-end block never elides vzeroupper (vzu-elide=#<map:0>)"
+                        (equal (line1 (at r-nm1a 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (equal (line1 (at r-nm1b 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (fx>= (string-find (line1 (at r-nm1ok 1)) "#(#<map:1> #<map:2> #<map:0>)" 0) 0))))
+         (ok-nl1 (check-ok "AVX Neon-L1: terminator-less fall-off-end block never elides vzeroupper (vzu-elide=#<map:0>)"
                    (and (= (at r-nl1 0) 0)
-                        (fx>= (string-find (aos-line1 (at r-nl1 1)) "#<map:0>)" 0) 0))))
-         (ok-lh1 (aos-check "AVX Luna-H1: (101 1 1)->vmovddup C5FB12C9, (101 9 9)->C4417B12C9, (101 1 2)->vunpcklpd C5F114CA"
+                        (fx>= (string-find (line1 (at r-nl1 1)) "#<map:0>)" 0) 0))))
+         (ok-lh1 (check-ok "AVX Luna-H1: (101 1 1)->vmovddup C5FB12C9, (101 9 9)->C4417B12C9, (101 1 2)->vunpcklpd C5F114CA"
                    (and (= (at r-lh1a 0) 0) (= (at r-lh1b 0) 0) (= (at r-lh1c 0) 0)
                         (fx>= (string-find (at r-lh1a 1) "288230379525176261" 0) 0)
                         (fx>= (string-find (at r-lh1b 1) "360288833788133828" 0) 0)
                         (fx>= (string-find (at r-lh1c 1) "288230379542081989" 0) 0))))
-         (ok-num (aos-check "AVX numeric local addr-take (15 0 77) and (47 77) reject promotion (avx-env=nil)"
+         (ok-num (check-ok "AVX numeric local addr-take (15 0 77) and (47 77) reject promotion (avx-env=nil)"
                    (and (= (at r-num15 0) 0) (= (at r-num47 0) 0)
-                        (equal (aos-line1 (at r-num15 1)) "#(user nil \"xfn_f\" nil nil)")
-                        (equal (aos-line1 (at r-num47 1)) "#(user nil \"xfn_f\" nil nil)"))))
-         (ok-srec (aos-check "Pass 1 self-rec dead-all excludes live entry arg rdi (2049, never 4039)"
+                        (equal (line1 (at r-num15 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (equal (line1 (at r-num47 1)) "#(user nil \"xfn_f\" nil nil)"))))
+         (ok-srec (check-ok "Pass 1 self-rec dead-all excludes live entry arg rdi (2049, never 4039)"
                     (and (= (at r-srec 0) 0)
-                         (fx>= (string-find (aos-line1 (at r-srec 1)) "#(#<map:3> 2049 " 0) 0)))))
+                         (fx>= (string-find (line1 (at r-srec 1)) "#(#<map:3> 2049 " 0) 0)))))
     (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1 ok-num ok-srec)))
 
 ;; Verify Pass 3 AIR-L soundness invariants: non-i64 wraparound BCE, 61-bit fx+ disp overflow, Wasm32 2^28 idx cap, attr barrier.
@@ -244,18 +226,18 @@
          (r-w32 (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-w32) ""))
          (r-ok (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-ok) ""))
          (r-att (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-att) ""))
-         (ok1 (aos-check "Pass 3B i8 l.ult wraparound rejected; i64 positive control folds to (l.eq (i 0) (i 0))"
+         (ok1 (check-ok "Pass 3B i8 l.ult wraparound rejected; i64 positive control folds to (l.eq (i 0) (i 0))"
                 (and (= (at r-i8 0) 0) (= (at r-i64 0) 0)
                      (fx< (string-find (at r-i8 1) "(l.eq (i 0) (i 0))" 0) 0)
                      (fx>= (string-find (at r-i64 1) "(l.eq (i 0) (i 0))" 0) 0))))
-         (ok2 (aos-check "Pass 3A 61-bit fx+ disp overflow (2^60-1) does NOT forward across clobbering store"
+         (ok2 (check-ok "Pass 3A 61-bit fx+ disp overflow (2^60-1) does NOT forward across clobbering store"
                 (and (= (at r-ovf 0) 0)
                      (fx>= (string-find (at r-ovf 1) "(= (b i64) (l.load" 0) 0))))
-         (ok3 (aos-check "Pass 3A Wasm32 2^29 idx bound rejected; 2^10 disjoint control forwards"
+         (ok3 (check-ok "Pass 3A Wasm32 2^29 idx bound rejected; 2^10 disjoint control forwards"
                 (and (= (at r-w32 0) 0) (= (at r-ok 0) 0)
                      (fx>= (string-find (at r-w32 1) "(= (b i64) (l.load" 0) 0)
                      (fx< (string-find (at r-ok 1) "(= (b i64) (l.load" 0) 0))))
-         (ok4 (aos-check "Pass 3A attributed (ord acq) l.load clears active forwarding entries"
+         (ok4 (check-ok "Pass 3A attributed (ord acq) l.load clears active forwarding entries"
                 (and (= (at r-att 0) 0)
                      (fx>= (string-find (at r-att 1) "(= (b i64) (l.load" 0) 0)))))
     (and ok1 ok2 ok3 ok4)))
@@ -298,7 +280,7 @@
          (b-cmp (if (= (at c-cmp 0) 0) (read-file w-cmp) ""))
          (b-dbg (if (= (at c-dbg 0) 0) (read-file w-dbg) ""))
          (b-emb (if (= (at c-emb 0) 0) (read-file w-emb) ""))
-         (ok-blob (aos-check "Wasm32 --wasm-compact/--wasm-embedded omit 6 KiB rt_d_byte_strs across live parse-s byte routines"
+         (ok-blob (check-ok "Wasm32 --wasm-compact/--wasm-embedded omit 6 KiB rt_d_byte_strs across live parse-s byte routines"
                     (and (= (at c-std 0) 0) (= (at c-cmp 0) 0) (= (at c-dbg 0) 0) (= (at c-emb 0) 0)
                          (fx= (len blob) 6137)
                          (fx>= (string-find b-std blob 0) 0)
@@ -310,8 +292,8 @@
                          (fx>= (string-find b-dbg "rt_w1d_bytes_byte_slow" 0) 0)
                          (fx>= (string-find b-dbg "rt_b_bytes_from_tvec" 0) 0))))
          (ok-run (if (null nd)
-                   (aos-skip "Wasm32 --wasm-compact/--wasm-embedded lazy BSS byte-table runtime parity" "node")
-                   (aos-check "Wasm32 std, --wasm-compact & --wasm-embedded byte-table parity under node"
+                   (skip-tool "Wasm32 --wasm-compact/--wasm-embedded lazy BSS byte-table runtime parity" "node")
+                   (check-ok "Wasm32 std, --wasm-compact & --wasm-embedded byte-table parity under node"
                      (and (= (at c-std 0) 0) (= (at c-cmp 0) 0) (= (at c-emb 0) 0)
                           (aos-run-wasm nd w-std "ABCYR:0:255")
                           (aos-run-wasm nd w-cmp "ABCYR:0:255")
@@ -327,7 +309,7 @@
                    "(def main () -> i64 (btbl3-boom-leaf 2))\n")))
          (c-bt (sh/exec-cmd (list "./build/alien" "-O2" "--file" bt-src "--bin" bt-bin) ""))
          (r-bt (if (= (at c-bt 0) 0) (sh/exec-cmd (list bt-bin "--call" "main") "") (list 0 "" "")))
-         (ok-bt (aos-check "BTBL3 self-rel32 backtrace resolves btbl3-boom-leaf on uncaught error"
+         (ok-bt (check-ok "BTBL3 self-rel32 backtrace resolves btbl3-boom-leaf on uncaught error"
                   (and (= (at c-bt 0) 0) (not (= (at r-bt 0) 0))
                        (fx>= (string-find (at r-bt 2) "btbl3-boom-leaf" 0) 0))))
          (sv-src (cat tmp "/sv_strbuf.aln"))
@@ -339,22 +321,22 @@
                    "    (+ n 7)))\n"
                    "(def main () -> i64 !io (progn (print (str (sv-hot-len \"alien\"))) 0))\n")))
          (c-sv (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" sv-src "--bin" sv-bin) ""))
-         (ok-sv-run (aos-check "inline strbuf-len + sv-clean-x64 dynamic-add binary returns exact result"
+         (ok-sv-run (check-ok "inline strbuf-len + sv-clean-x64 dynamic-add binary returns exact result"
                       (and (= (at c-sv 0) 0) (aos-run-eq (list sv-bin "--call" "main") "12"))))
          (ok-cg (if (null od)
-                  (aos-skip "Bounce hardware popcnt & inline strbuf-len/sv-clean-x64 objdump checks" "objdump")
+                  (skip-tool "Bounce hardware popcnt & inline strbuf-len/sv-clean-x64 objdump checks" "objdump")
                   (let* ((bb (cat tmp "/bounce_g"))
                          (cb (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/Bounce.aln" "--bin" bb) ""))
                          (db (if (= (at cb 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bb) "") (list 1 "" "")))
                          (ds (if (= (at c-sv 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" sv-bin) "") (list 1 "" "")))
-                         (ok-pop (aos-check "Bounce -O2 emits hardware popcnt (zero SWAR imul 0x1111)"
+                         (ok-pop (check-ok "Bounce -O2 emits hardware popcnt (zero SWAR imul 0x1111)"
                                    (and (= (at db 0) 0)
                                         (fx>= (string-find (at db 1) "popcnt" 0) 0)
                                         (fx< (string-find (at db 1) "$0x1111" 0) 0))))
                          (p-sv (if (= (at ds 0) 0) (string-find (at ds 1) "<sv-hot-len>:" 0) -1))
                          (p-end (if (fx>= p-sv 0) (string-find (at ds 1) "\n\n" p-sv) -1))
                          (body-sv (if (and (fx>= p-sv 0) (fx> p-end p-sv)) (sub (at ds 1) p-sv p-end) ""))
-                         (ok-sv-od (aos-check "sv-hot-len -O2 inlines rt_b_strbuf_len and elides gs:0xe0 under sv-clean-x64"
+                         (ok-sv-od (check-ok "sv-hot-len -O2 inlines rt_b_strbuf_len and elides gs:0xe0 under sv-clean-x64"
                                      (and (fx> (len body-sv) 0)
                                           (fx< (string-find body-sv "rt_b_strbuf_len" 0) 0)
                                           (fx< (string-find body-sv "%gs:0xe0" 0) 0)))))
@@ -396,17 +378,6 @@
                (fxor (fxshl (byte s (fx+ off 2)) 16)
                  (fxshl (byte s (fx+ off 3)) 24))))))
     (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; Read a little-endian unsigned 16-bit integer from byte string `s` at offset `off`.
-(def- aos-read-u16 ((s str) (off i64)) -> i64
-  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
-
-;; Read a little-endian unsigned 32-bit integer from byte string `s` at offset `off`.
-(def- aos-read-u32 ((s str) (off i64)) -> i64
-  (fxor (byte s off)
-    (fxor (fxshl (byte s (fx+ off 1)) 8)
-      (fxor (fxshl (byte s (fx+ off 2)) 16)
-        (fxshl (byte s (fx+ off 3)) 24)))))
 
 ;; Exact byte length of one `xqp_all` v2b record given header byte `hdr`.
 (def- aos-xqp-rec-len ((hdr i64)) -> i64
@@ -466,10 +437,10 @@
                      (fx= (byte obj (fx+ so 4)) 97) (fx= (byte obj (fx+ so 5)) 108)
                      (fx= (byte obj (fx+ so 6)) 108) (fx= (byte obj (fx+ so 7)) 0))))
       (if hit
-        (let* ((val (aos-read-u32 obj (fx+ so 8)))
-               (sec (aos-read-u16 obj (fx+ so 12))))
+        (let* ((val (rd-u32 obj (fx+ so 8)))
+               (sec (rd-u16 obj (fx+ so 12))))
           (if (and (fx>= sec 1) (fx<= sec nsec))
-            (fx+ (aos-read-u32 obj (fx+ (fx+ 20 (fx* (fx- sec 1) 40)) 20)) val)
+            (fx+ (rd-u32 obj (fx+ (fx+ 20 (fx* (fx- sec 1) 40)) 20)) val)
             -1))
         (aos-coff-find-xqp-off obj sym-base (fx+ (fx+ si 1) aux) nsyms nsec)))))
 
@@ -531,7 +502,7 @@
          (st1 (if (and (pairp st-vas) (pairp (cdr st-vas))) (car (cdr st-vas)) -1))
          (off0 (if (fx>= st0 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st0 dva)) 16)) -1))
          (off1 (if (fx>= st1 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st1 dva)) 16)) -1)))
-    (aos-check "sharded ELF final VAs: xa_qs_st_0/1 64B-aligned, xa_qs_cells & shard-1 slab 4096B-aligned"
+    (check-ok "sharded ELF final VAs: xa_qs_st_0/1 64B-aligned, xa_qs_cells & shard-1 slab 4096B-aligned"
       (and (= (at c 0) 0)
            (fx>= st0 0) (fx>= st1 0)
            (fx= (fxand st0 63) 0) (fx= (fxand st1 63) 0) (fx= (fx- st1 st0) 64)
@@ -566,7 +537,7 @@
          (es (if (= (at cs 0) 0) (read-file bs) ""))
          (e1 (if (= (at c1 0) 0) (read-file b1) ""))
          (e2 (if (= (at c2 0) 0) (read-file b2) "")))
-    (aos-check "16-root 4.1K shared-tail DAG stays monolithic (-Os/-O1/-O2 file < 140K, RW .bss < 120K, output 120)"
+    (check-ok "16-root 4.1K shared-tail DAG stays monolithic (-Os/-O1/-O2 file < 140K, RW .bss < 120K, output 120)"
       (and (= (at cs 0) 0) (= (at c1 0) 0) (= (at c2 0) 0)
            (fx< (len es) 140000) (fx< (aos-elf-rw-bss es) 120000)
            (fx< (len e1) 140000) (fx< (aos-elf-rw-bss e1) 120000)
@@ -610,7 +581,7 @@
                   (aos-elf-find-mono-xqp-off elf-x 0 (fx- (bytes-u64-at elf-x 96) 24)
                     (bytes-u64-at elf-x 80) (bytes-u64-at elf-x 136) (bytes-u64-at elf-x 128))
                   -1))
-         (ok-x (aos-check "xqp_all v2b single-root >66K-cell non-vacuous (RW .bss >= 1.58M, file < 450K, exact cell 66000/66004 records) on x86-64"
+         (ok-x (check-ok "xqp_all v2b single-root >66K-cell non-vacuous (RW .bss >= 1.58M, file < 450K, exact cell 66000/66004 records) on x86-64"
                  (and (= (at cx 0) 0)
                       (fx>= bss-x 1584000)
                       (fx< (len elf-x) 450000)
@@ -619,23 +590,23 @@
          (cw (sh/exec-cmd (list "./build/alien" "-O1" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" wobj) ""))
          (obj-w (if (= (at cw 0) 0) (read-file wobj) ""))
          (xqp-w (if (fx>= (len obj-w) 20)
-                  (aos-coff-find-xqp-off obj-w (aos-read-u32 obj-w 8) 0 (aos-read-u32 obj-w 12) (aos-read-u16 obj-w 2))
+                  (aos-coff-find-xqp-off obj-w (rd-u32 obj-w 8) 0 (rd-u32 obj-w 12) (rd-u16 obj-w 2))
                   -1))
-         (ok-w (aos-check "xqp_all v2b single-root >66K-cell exact cell 66000/66004 records in Win64 COFF symbol xqp_all"
+         (ok-w (check-ok "xqp_all v2b single-root >66K-cell exact cell 66000/66004 records in Win64 COFF symbol xqp_all"
                  (and (= (at cw 0) 0) (aos-xqp-verify-66k obj-w xqp-w))))
          (wgcc (sh/which "x86_64-w64-mingw32-gcc"))
          (wine (let ((w64 (sh/which "wine64"))) (if (null w64) (sh/which "wine") w64)))
          (ok-wr (if (or (null wgcc) (null wine))
-                  (aos-skip "xqp_all v2b single-root >66K-cell Win64 execution" "x86_64-w64-mingw32-gcc+wine")
+                  (skip-tool "xqp_all v2b single-root >66K-cell Win64 execution" "x86_64-w64-mingw32-gcc+wine")
                   (let* ((wexe (cat tmp "/qsv2b_abs_win.exe"))
                          (wl (sh/exec-cmd (list wgcc "-o" wexe wobj "-lkernel32" "-lws2_32" "-lbcrypt") ""))
                          (_ (if (not (= (at wl 0) 0)) (print (cat "Win64 link stderr: " (at wl 2))) nil)))
-                    (aos-check "xqp_all v2b single-root >66K-cell executes under wine"
+                    (check-ok "xqp_all v2b single-root >66K-cell executes under wine"
                       (and (= (at wl 0) 0) (aos-run-eq (list wine wexe "--call" "main") want))))))
          (ok-a (if (null q)
-                 (aos-skip "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64" "qemu-aarch64")
+                 (skip-tool "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64" "qemu-aarch64")
                  (let ((ca (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" abin) "")))
-                   (aos-check "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
+                   (check-ok "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
                      (and (= (at ca 0) 0) (aos-run-eq (list q abin "--call" "main") want))))))
          (ok-st (aos-check-qs-shared-tail tmp))
          (ok-al (aos-check-qs-shard-align tmp)))
@@ -645,13 +616,13 @@
 (def- aos-check-satsub-spilled-mir () -> bool (!io !fs-ro !exec !try)
   (let* ((st (tk/resolve-selftest-compiler))
          (r (sh/exec-cmd (list st "--call" "xa-be-x64-satsub-spill-selftest" "--args" "()") "")))
-    (aos-check "spilled-dest sat-sub MIR emits (76 \"b\" 11 g0) + (3 5 off 11) and passes backend check"
-      (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) "\"OK\"")))))
+    (check-ok "spilled-dest sat-sub MIR emits (76 \"b\" 11 g0) + (3 5 off 11) and passes backend check"
+      (and (= (at r 0) 0) (equal (line1 (at r 1)) "\"OK\"")))))
 
 ;; Verify RGP skips non-legacy `raw-f64-v2` clones under `--verify-ir` on x86-64 and AArch64 at `-O1` and `-O2`.
 (def- aos-check-rgp-raw-f64-v2 ((tmp str)) -> bool (!io !fs-ro !exec !try)
   (let* ((src "tests/regress/codegen/air_rgp_raw_f64_v2_abi.aln")
-         (want (aos-line1 (sh/read-file-or "tests/regress/codegen/air_rgp_raw_f64_v2_abi.expected" "")))
+         (want (line1 (sh/read-file-or "tests/regress/codegen/air_rgp_raw_f64_v2_abi.expected" "")))
          (x1 (cat tmp "/rgp_x64_o1"))
          (x2 (cat tmp "/rgp_x64_o2"))
          (a1 (cat tmp "/rgp_a64_o1"))
@@ -660,7 +631,7 @@
          (cx2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" x2) ""))
          (ca1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" a1) ""))
          (ca2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" a2) "")))
-    (aos-check "RGP raw-f64-v2 ABI passes --verify-ir on x86-64 & AArch64 (-O1/-O2) and matches expected"
+    (check-ok "RGP raw-f64-v2 ABI passes --verify-ir on x86-64 & AArch64 (-O1/-O2) and matches expected"
       (and (= (at cx1 0) 0) (= (at cx2 0) 0) (= (at ca1 0) 0) (= (at ca2 0) 0)
            (aos-run-eq (list x1 "--call" "main") want)
            (aos-run-eq (list x2 "--call" "main") want)
@@ -677,14 +648,14 @@
 (def- aos-check-compact-data4 ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((st (tk/resolve-selftest-compiler))
          (rs (sh/exec-cmd (list st "--call" "xa-be-x64-compact-data4-selftest" "--args" "()") ""))
-         (ok-st (aos-check "compact 4B op 46/47 GAS/ELF/A64/data-defs/JIT selftest passes"
-                  (and (= (at rs 0) 0) (equal (aos-line1 (at rs 1)) "\"OK\""))))
+         (ok-st (check-ok "compact 4B op 46/47 GAS/ELF/A64/data-defs/JIT selftest passes"
+                  (and (= (at rs 0) 0) (equal (line1 (at rs 1)) "\"OK\""))))
          (as-bin (sh/which "as"))
          (ld-bin (sh/which "ld"))
          (oc-bin (sh/which "objcopy"))
          (ok-par
            (if (or (null as-bin) (null ld-bin) (null oc-bin))
-             (aos-skip "compact 4B op 46/47 live ELF-vs-GAS .data byte parity" "as/ld/objcopy")
+             (skip-tool "compact 4B op 46/47 live ELF-vs-GAS .data byte parity" "as/ld/objcopy")
              (let* ((ir-args "(((0 \"_start\") (21)) ((0 \"base\") (46 305419896 u32) (47 \"base\" rel32) (47 \"base\" \"base\") (47 \"_start\" u32) (47 \"_start\" rel32) (0 \"after\") (46 99)) 0)")
                     (de (cat tmp "/cd4_direct.elf"))
                     (gs (cat tmp "/cd4_gas.s"))
@@ -705,7 +676,7 @@
                     (c5 (if (= (at c4 0) 0) (sh/exec-cmd (list oc-bin "-O" "binary" "-j" ".data" ge gd) "") (list 1 "" "")))
                     (db-gas (if (= (at c5 0) 0) (sh/read-file-or gd "") ""))
                     (db-dir (if (and (fx> dfsz 0) (fx<= (fx+ doff dfsz) (len eb))) (sub eb doff (fx+ doff dfsz)) "")))
-               (aos-check "compact 4B op 46/47 direct ELF .data matches GNU as+ld byte-for-byte"
+               (check-ok "compact 4B op 46/47 direct ELF .data matches GNU as+ld byte-for-byte"
                  (and (= (at c5 0) 0) (fx= dfsz 28) (equal db-dir db-gas)))))))
     (and ok-st ok-par)))
 
@@ -775,32 +746,32 @@
          (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
          (c2 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
          (r1 (if (= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "")))
-         (want (if (= (at r1 0) 0) (aos-line1 (at r1 1)) ""))
-         (ok-par (aos-check "vlin chained vec-set FBIP x86-64 -O1/-O2/GC64K soundness parity"
+         (want (if (= (at r1 0) 0) (line1 (at r1 1)) ""))
+         (ok-par (check-ok "vlin chained vec-set FBIP x86-64 -O1/-O2/GC64K soundness parity"
                    (and (= (at c1 0) 0) (= (at c2 0) 0) (not (equal want ""))
                         (aos-run-eq (list b2 "--call" "main") want)
                         (aos-run-eq (list b2 "--gc-size" "65536" "--call" "main") want))))
          (ok-cg (if (null objd)
-                  (aos-skip "vlin rt_fbip_vec_set codegen check" "objdump")
+                  (skip-tool "vlin rt_fbip_vec_set codegen check" "objdump")
                   (let* ((od (sh/exec-cmd (list objd "-d" b2) ""))
                          (dis (if (= (at od 0) 0) (at od 1) ""))
                          (sw-pos (string-find dis "<vswap" 0))
                          (sw-end (if (fx>= sw-pos 0) (string-find dis "\n\n" sw-pos) -1))
                          (sw-body (if (and (fx>= sw-pos 0) (fx> sw-end sw-pos)) (sub dis sw-pos sw-end) "")))
-                    (aos-check "vlin vswap emits rt_fbip_vec_set without rt_b_vec_set"
+                    (check-ok "vlin vswap emits rt_fbip_vec_set without rt_b_vec_set"
                       (and (fx>= (string-find sw-body "<rt_fbip_vec_set>" 0) 0)
                            (fx< (string-find sw-body "<rt_b_vec_set>" 0) 0))))))
          (ok-a64 (if (null q)
-                   (aos-skip "vlin AArch64 parity" "qemu-aarch64")
+                   (skip-tool "vlin AArch64 parity" "qemu-aarch64")
                    (let* ((a2 (cat tmp "/vlin_a64"))
                           (ca (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" src "--bin" a2) "")))
-                     (aos-check "vlin AArch64 -O2 matches x86-64 -O1"
+                     (check-ok "vlin AArch64 -O2 matches x86-64 -O1"
                        (and (= (at ca 0) 0) (aos-run-eq (list q a2 "--call" "main") want))))))
          (ok-w (if (null nd)
-                 (aos-skip "vlin Wasm32 parity" "node")
+                 (skip-tool "vlin Wasm32 parity" "node")
                  (let* ((w2 (cat tmp "/vlin.wasm"))
                         (cw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32" "--file" src "--out-obj" w2) "")))
-                   (aos-check "vlin Wasm32 -O2 matches x86-64 -O1"
+                   (check-ok "vlin Wasm32 -O2 matches x86-64 -O1"
                      (and (= (at cw 0) 0) (aos-run-wasm nd w2 want)))))))
     (and ok-par ok-cg ok-a64 ok-w)))
 
@@ -890,11 +861,11 @@
          (ch1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" hv-f "--bin" hb1) ""))
          (ch2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" hv-f "--bin" hb2) ""))
          (cc2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" cd-f "--bin" cb2) ""))
-         (ok-h1 (aos-check "Havlak -O1 sparse-ID (32767..100000), widen, 32769-edge, O(N) Step e"
+         (ok-h1 (check-ok "Havlak -O1 sparse-ID (32767..100000), widen, 32769-edge, O(N) Step e"
                   (and (= (at ch1 0) 0) (aos-run-eq (list hb1) "HV_OK"))))
-         (ok-h2 (aos-check "Havlak -O2 --verify-ir sparse-ID, widen, 32769-edge, O(N) Step e"
+         (ok-h2 (check-ok "Havlak -O2 --verify-ir sparse-ID, widen, 32769-edge, O(N) Step e"
                   (and (= (at ch2 0) 0) (aos-run-eq (list hb2) "HV_OK"))))
-         (ok-cd (aos-check "CD -O2 --verify-ir IEEE-754 NaN (0) & +Inf (501 incl (0,0)) parity"
+         (ok-cd (check-ok "CD -O2 --verify-ir IEEE-754 NaN (0) & +Inf (501 incl (0,0)) parity"
                   (and (= (at cc2 0) 0) (aos-run-eq (list cb2) "CD_IEEE_OK")))))
     (and ok-h1 ok-h2 ok-cd)))
 
@@ -973,7 +944,7 @@
 (def- aos-check-w154-cold-sink ((tmp str) (q (? str)) (nd (? str))) -> bool
   (!io !fs !exec !try)
   (let* ((src "tests/regress/w/w154_cold_sink_hrefine_soundness.aln")
-         (want (aos-line1
+         (want (line1
                  (sh/read-file-or
                    "tests/regress/w/w154_cold_sink_hrefine_soundness.expected" "")))
          (bx (cat tmp "/w154_x64"))
@@ -986,18 +957,18 @@
                  (list bx "--gc-size" "65536" "--gc-stats" "--call" "main") "")
                (list 1 "" "")))
          (gcx (aos-kv-i64 (cat (at rx 1) "\n" (at rx 2)) "GC_COLLECTIONS="))
-         (ok-x (aos-check
+         (ok-x (check-ok
                  (cat "W154 cold-sink x86-64 -O2 --verify-ir + GC64K (GC_COLLECTIONS="
                       (str gcx) ")")
                  (and (= (at cx 0) 0) (= (at rx 0) 0)
-                      (equal (aos-line1 (at rx 1)) want) (fx> gcx 0))))
+                      (equal (line1 (at rx 1)) want) (fx> gcx 0))))
          (ca (sh/exec-cmd
                (list "./build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux"
                      "--file" src "--bin" ba) ""))
          (ok-a (if (null q)
-                 (and (aos-check "W154 cold-sink AArch64 -O2 --verify-ir build"
+                 (and (check-ok "W154 cold-sink AArch64 -O2 --verify-ir build"
                         (= (at ca 0) 0))
-                      (aos-skip "W154 cold-sink AArch64 run" "qemu-aarch64"))
+                      (skip-tool "W154 cold-sink AArch64 run" "qemu-aarch64"))
                  (let* ((ra (if (= (at ca 0) 0)
                               (sh/exec-cmd
                                 (list q ba "--gc-size" "65536" "--gc-stats"
@@ -1005,19 +976,19 @@
                               (list 1 "" "")))
                         (gca (aos-kv-i64 (cat (at ra 1) "\n" (at ra 2))
                                "GC_COLLECTIONS=")))
-                   (aos-check
+                   (check-ok
                      (cat "W154 cold-sink AArch64 -O2 --verify-ir + qemu GC64K ("
                           (str gca) " GCs)")
                      (and (= (at ca 0) 0) (= (at ra 0) 0)
-                          (equal (aos-line1 (at ra 1)) want) (fx> gca 0))))))
+                          (equal (line1 (at ra 1)) want) (fx> gca 0))))))
          (cw (sh/exec-cmd
                (list "./build/alien" "-O2" "--verify-ir" "--target" "wasm32"
                      "--file" src "--out-obj" bw) ""))
          (ok-w (if (null nd)
-                 (and (aos-check "W154 cold-sink Wasm32 -O2 --verify-ir build"
+                 (and (check-ok "W154 cold-sink Wasm32 -O2 --verify-ir build"
                         (= (at cw 0) 0))
-                      (aos-skip "W154 cold-sink Wasm32 run" "node"))
-                 (aos-check "W154 cold-sink Wasm32 -O2 --verify-ir + node + GC stress"
+                      (skip-tool "W154 cold-sink Wasm32 run" "node"))
+                 (check-ok "W154 cold-sink Wasm32 -O2 --verify-ir + node + GC stress"
                    (and (= (at cw 0) 0)
                         (aos-wasm-gc-stress-pins-ok-p want)
                         (aos-run-wasm nd bw want)
@@ -1027,35 +998,35 @@
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/codegen/awfy_opt_soundness.aln")
-         (want (aos-line1 (sh/read-file-or "tests/regress/codegen/awfy_opt_soundness.expected" "")))
+         (want (line1 (sh/read-file-or "tests/regress/codegen/awfy_opt_soundness.expected" "")))
          (b1 (cat tmp "/snd_o1"))
          (b2 (cat tmp "/snd_o2"))
          (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
          (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
-         (ok-o1 (aos-check "x86-64 -O1 --verify-ir matches expected"
+         (ok-o1 (check-ok "x86-64 -O1 --verify-ir matches expected"
                   (and (= (at c1 0) 0) (aos-run-eq (list b1 "--call" "main") want))))
-         (ok-o2 (aos-check "x86-64 -O2 --verify-ir matches expected"
+         (ok-o2 (check-ok "x86-64 -O2 --verify-ir matches expected"
                   (and (= (at c2 0) 0) (aos-run-eq (list b2 "--call" "main") want))))
-         (ok-gc (aos-check "x86-64 -O2 GC64K (--gc-size 65536) matches expected"
+         (ok-gc (check-ok "x86-64 -O2 GC64K (--gc-size 65536) matches expected"
                   (and (= (at c2 0) 0) (aos-run-eq (list b2 "--gc-size" "65536" "--call" "main") want))))
-         (ok-noavx (aos-check "x86-64 -O2 ALIEN_NO_AVX2=1 & ALIEN_NO_AVX512=1 match expected"
+         (ok-noavx (check-ok "x86-64 -O2 ALIEN_NO_AVX2=1 & ALIEN_NO_AVX512=1 match expected"
                      (and (= (at c2 0) 0)
                           (aos-run-eq (list "env" "ALIEN_NO_AVX2=1" b2 "--call" "main") want)
                           (aos-run-eq (list "env" "ALIEN_NO_AVX512=1" b2 "--call" "main") want))))
          (q (sh/which "qemu-aarch64"))
          (ok-a64 (if (null q)
-                   (aos-skip "AArch64 -O1/-O2 parity" "qemu-aarch64")
+                   (skip-tool "AArch64 -O1/-O2 parity" "qemu-aarch64")
                    (let* ((a1 (cat tmp "/snd_a64_o1"))
                           (a2 (cat tmp "/snd_a64_o2"))
                           (ca1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" a1) ""))
                           (ca2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" src "--bin" a2) "")))
-                     (aos-check "AArch64 -O1 & -O2 under qemu-aarch64 match expected"
+                     (check-ok "AArch64 -O1 & -O2 under qemu-aarch64 match expected"
                        (and (= (at ca1 0) 0) (= (at ca2 0) 0)
                             (aos-run-eq (list q a1 "--call" "main") want)
                             (aos-run-eq (list q a2 "--call" "main") want))))))
          (nd (sh/which "node"))
          (ok-wasm (if (null nd)
-                    (aos-skip "Wasm32 -O1/-O2 parity" "node")
+                    (skip-tool "Wasm32 -O1/-O2 parity" "node")
                     (let* ((w1 (cat tmp "/snd_o1.wasm"))
                            (w2 (cat tmp "/snd_o2.wasm"))
                            (wc (cat tmp "/snd_compact.wasm"))
@@ -1066,7 +1037,7 @@
                            (wbc (if (= (at cwc 0) 0) (sh/read-file-or wc "") ""))
                            (dsz1 (if (fx> (len wb1) 8) (aos-wasm-data-sec-len wb1 8 (len wb1)) -1))
                            (dszc (if (fx> (len wbc) 8) (aos-wasm-data-sec-len wbc 8 (len wbc)) -1)))
-                      (aos-check "Wasm32 -O1/-O2/--wasm-compact under node match expected & omit 6 KiB rt_d_byte_strs"
+                      (check-ok "Wasm32 -O1/-O2/--wasm-compact under node match expected & omit 6 KiB rt_d_byte_strs"
                         (and (= (at cw1 0) 0) (= (at cw2 0) 0) (= (at cwc 0) 0)
                              (fx> dszc 0) (fx>= (fx- dsz1 dszc) 6144)
                              (aos-run-wasm nd w1 want)
@@ -1074,7 +1045,7 @@
                              (aos-run-wasm nd wc want))))))
          (irx (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
          (ira (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" src) ""))
-         (ok-ir (aos-check "alien-ir-verify --file PASS on x86-64 and aarch64"
+         (ok-ir (check-ok "alien-ir-verify --file PASS on x86-64 and aarch64"
                   (and (= (at irx 0) 0) (= (at ira 0) 0))))
          (ok-im1 (aos-check-image src "snd_img" tmp))
          (ok-im2 (aos-check-image "bench/perf_guard/awfy/NBody.aln" "nbody_img" tmp))
@@ -1172,14 +1143,14 @@
          (g3 (aos-gc-coll-tok (at j3 2)))
          (g4a (aos-gc-coll-tok (at j4a 2)))
          (g4b (aos-gc-coll-tok (at j4b 2)))
-         (ok-acr (aos-check "cross-target -Os --acr (x64 & AArch64) omit --out-obj and ignore positional -- --out-obj"
+         (ok-acr (check-ok "cross-target -Os --acr (x64 & AArch64) omit --out-obj and ignore positional -- --out-obj"
                    (and (= (at cx 0) 0) (= (at ca 0) 0)
                         (fx> (len bxb) 0) (fx> (len bab) 0)
                         (fx< (string-find bxb "--out-obj" 0) 0)
                         (fx< (string-find bab "--out-obj" 0) 0)
                         (= (at rx0 0) 0) (= (at rx1 0) 0)
                         (equal (at rx0 1) (at rx1 1)))))
-         (ok-dmn (aos-check "cross-target user daemon-hook+JIT (x64 & AArch64) omits --out-obj without --compiler-host and with --verify-ir --verify-ir-tv-dir --compiler-host (TV bundle emitted)"
+         (ok-dmn (check-ok "cross-target user daemon-hook+JIT (x64 & AArch64) omits --out-obj without --compiler-host and with --verify-ir --verify-ir-tv-dir --compiler-host (TV bundle emitted)"
                    (and (= (at cdx 0) 0) (= (at cda 0) 0) (= (at ctvx 0) 0) (= (at ctva 0) 0)
                         (fx> (len dbxb) 0) (fx> (len dbab) 0) (fx> (len tvxb) 0) (fx> (len tvab) 0)
                         (fx> (len tvmx) 0) (fx> (len tvma) 0)
@@ -1187,7 +1158,7 @@
                         (fx< (string-find dbab "--out-obj" 0) 0)
                         (fx< (string-find tvxb "--out-obj" 0) 0)
                         (fx< (string-find tvab "--out-obj" 0) 0))))
-         (ok-hst (aos-check "plain --call on --compiler-host sequential ELF honors last --call overwrite and obj-CLI compile nursery"
+         (ok-hst (check-ok "plain --call on --compiler-host sequential ELF honors last --call overwrite and obj-CLI compile nursery"
                    (and (= (at chx 0) 0) (= (at h0 0) 0) (= (at h1 0) 0) (= (at h2 0) 0) (= (at h3 0) 0)
                         (fx>= (string-find hbxb "--out-obj" 0) 0)
                         (equal (at h0 1) "7199940000\n")
@@ -1199,7 +1170,7 @@
                         (equal hg0 hg1)
                         (equal hg0 hg2)
                         (equal hg3 "GC_COLLECTIONS=0"))))
-         (ok-pos (aos-check "alien-compiler --jit-aln honors dispatch mode & last --call (positional --out-obj/elf, overwritten --call, JIT fn named xa-compile-air-obj-cli)"
+         (ok-pos (check-ok "alien-compiler --jit-aln honors dispatch mode & last --call (positional --out-obj/elf, overwritten --call, JIT fn named xa-compile-air-obj-cli)"
                    (and (= (at j0 0) 0) (= (at j1 0) 0) (= (at j2 0) 0) (= (at j3 0) 0) (= (at j4a 0) 0) (= (at j4b 0) 0)
                         (equal (at j0 1) (at j1 1))
                         (equal (at j0 1) (at j2 1))
@@ -1230,12 +1201,12 @@
          (r-mid (sh/exec-cmd (append pfx (list "--call" "mmm-mid")) ""))
          (r-lst (sh/exec-cmd (append pfx (list "--call" "zzz-last")) ""))
          (r-mis (sh/exec-cmd (append pfx (list "--call" "missing-export-xyz")) "")))
-    (and (= (at r-hot 0) 0) (equal (aos-line1 (at r-hot 1)) "88")
-         (= (at r-dup 0) 0) (equal (aos-line1 (at r-dup 1)) "10")
-         (= (at r-fst 0) 0) (equal (aos-line1 (at r-fst 1)) "1")
-         (= (at r-pfx 0) 0) (equal (aos-line1 (at r-pfx 1)) "5")
-         (= (at r-mid 0) 0) (equal (aos-line1 (at r-mid 1)) "42")
-         (= (at r-lst 0) 0) (equal (aos-line1 (at r-lst 1)) "99")
+    (and (= (at r-hot 0) 0) (equal (line1 (at r-hot 1)) "88")
+         (= (at r-dup 0) 0) (equal (line1 (at r-dup 1)) "10")
+         (= (at r-fst 0) 0) (equal (line1 (at r-fst 1)) "1")
+         (= (at r-pfx 0) 0) (equal (line1 (at r-pfx 1)) "5")
+         (= (at r-mid 0) 0) (equal (line1 (at r-mid 1)) "42")
+         (= (at r-lst 0) 0) (equal (line1 (at r-lst 1)) "99")
          (aos-check-fexp-miss-p r-mis miss-msg))))
 
 ;; Build and execute lower-level production counted-table (`xa-emit-exports-table-for`) + binary-search
@@ -1288,13 +1259,13 @@
          (r16mz (sh/exec-cmd (append p16 (list "--call" "zzz")) ""))
          (mmsg (if (equal tag "x64") "LispError: Unknown exported function" "Unknown --call function")))
     (and (= (at c2 0) 0) (= (at c16 0) 0)
-         (= (at r2h 0) 0) (equal (aos-line1 (at r2h 1)) "\"u\"")
+         (= (at r2h 0) 0) (equal (line1 (at r2h 1)) "\"u\"")
          (aos-check-fexp-miss-p r2a mmsg) (aos-check-fexp-miss-p r2z mmsg)
-         (= (at r16f 0) 0) (equal (aos-line1 (at r16f 1)) "100")
-         (= (at r16m1 0) 0) (equal (aos-line1 (at r16m1 1)) "107")
-         (= (at r16m2 0) 0) (equal (aos-line1 (at r16m2 1)) "108")
-         (= (at r16l 0) 0) (equal (aos-line1 (at r16l 1)) "113")
-         (= (at r16d 0) 0) (equal (aos-line1 (at r16d 1)) "\"u\"")
+         (= (at r16f 0) 0) (equal (line1 (at r16f 1)) "100")
+         (= (at r16m1 0) 0) (equal (line1 (at r16m1 1)) "107")
+         (= (at r16m2 0) 0) (equal (line1 (at r16m2 1)) "108")
+         (= (at r16l 0) 0) (equal (line1 (at r16l 1)) "113")
+         (= (at r16d 0) 0) (equal (line1 (at r16d 1)) "\"u\"")
          (aos-check-fexp-miss-p r16ma mmsg) (aos-check-fexp-miss-p r16mm mmsg) (aos-check-fexp-miss-p r16mz mmsg)
          (aos-check-w6-fexp-ll-sizes tmp tag q))))
 
@@ -1322,14 +1293,14 @@
                    "(def aaa-first () -> i64 1)\n")))
          (cx (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" fsrc "--out-elf" bx "--" "--compiler-host") ""))
          (_ (if (= (at cx 0) 0) (sh/exec-cmd (list "chmod" "+x" bx) "") (list 1 "" "")))
-         (ok-x64 (aos-check "W6 compiler-host x86-64 binary-search rt_find_export C-string NUL tie & bounds"
+         (ok-x64 (check-ok "W6 compiler-host x86-64 binary-search rt_find_export C-string NUL tie & bounds"
                    (and (= (at cx 0) 0) (aos-check-w6-fexp-runs (list bx) "LispError: Unknown exported function")
                         (aos-check-w6-fexp-sizes tmp "xa-compile-air-m4b-elf-packed" "x64" nil))))
          (ca (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-a64-compile-elf-packed" "--aln-file-arg" fsrc "--out-elf" ba "--" "--compiler-host") ""))
          (_ (if (= (at ca 0) 0) (sh/exec-cmd (list "chmod" "+x" ba) "") (list 1 "" "")))
          (ok-a64 (if (null q)
-                   (aos-skip "W6 compiler-host AArch64 binary-search rt_find_export" "qemu-aarch64")
-                   (aos-check "W6 compiler-host AArch64 binary-search rt_find_export C-string NUL tie & bounds"
+                   (skip-tool "W6 compiler-host AArch64 binary-search rt_find_export" "qemu-aarch64")
+                   (check-ok "W6 compiler-host AArch64 binary-search rt_find_export C-string NUL tie & bounds"
                      (and (= (at ca 0) 0) (aos-check-w6-fexp-runs (list q ba) "Unknown --call function")
                           (aos-check-w6-fexp-sizes tmp "xa-be-a64-compile-elf-packed" "a64" q)))))
          (on-src (cat tmp "/w6_opt_notes.aln"))
@@ -1344,7 +1315,7 @@
          (s1 (at on1 1)) (s2 (at on2 1))
          (m1 (string-find s1 ",\"ms\":" 0)) (m2 (string-find s2 ",\"ms\":" 0))
          (p1 (if (fx> m1 0) (sub s1 0 m1) s1)) (p2 (if (fx> m2 0) (sub s2 0 m2) s2))
-         (ok-on (aos-check "W6 end-to-end --opt-notes --json deterministic non-empty CLI output"
+         (ok-on (check-ok "W6 end-to-end --opt-notes --json deterministic non-empty CLI output"
                   (and (= (at on1 0) 0) (= (at on2 0) 0)
                        (fx> m1 20) (fx> m2 20)
                        (fx>= (string-find p1 "\"ok\":true" 0) 0)

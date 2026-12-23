@@ -5,26 +5,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory path and filename.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Print `[PASS]`/`[FAIL]` line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
-  (if ok 0 1))
-
-;; Run argv and return `(cons ok-p trimmed-output)`.
-(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
-  (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))
+(import mt_test_helpers :only (ck count-of env-or join-path run-cmd))
 
 ;; Find qemu-aarch64 or qemu-aarch64-static via vetted sh/which only, else "".
 (def- find-qemu () -> str (!fs-ro !exec)
@@ -52,11 +33,6 @@
       ((and (equal s "Linux") (or (equal m "aarch64") (equal m "arm64"))) "aarch64")
       ((and (equal s "Linux") (equal m "x86_64")) "x86-64")
       (t ""))))
-
-;; Count occurrences of `pat` in `txt` starting at `i`.
-(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find txt pat i)))
-    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
 ;; Split corpus output into `(cons cross-target-body qnan-hex-line)` so cross-target compares non-NaN body
 ;; while same-target compares exact raw hex qNaN bits.

@@ -4,6 +4,8 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (counted-push-p root-init-p))
 
 ;; Run argv and return stdout, failing fast with full diagnostics on non-zero exit.
 (def- w7b-run ((argv (list str))) -> str (!io !exec)
@@ -11,27 +13,6 @@
     (if (fx= (at r 0) 0)
       (at r 1)
       (error (cat (format-sexp argv) "\n" (at r 1) "\n" (at r 2))))))
-
-;; Count non-overlapping occurrences of `sub-s` inside `hay`.
-(def- w7b-count-sub ((hay str) (sub-s str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay sub-s pos)))
-    (if (fx< idx 0)
-      acc
-      (w7b-count-sub hay sub-s (fx+ idx (len sub-s)) (fx+ acc 1)))))
-
-;; Recognize positive immediate pushes (the zero-slot uncounted header `push $0x0` is allowed).
-(def- w7b-counted-p ((xs (list str))) -> bool
-  (and (pairp xs)
-       (or (and (s/contains (car xs) "push") (s/contains (car xs) "$0x")
-                (not (s/contains (car xs) "$0x0")))
-           (w7b-counted-p (cdr xs)))))
-
-;; Detect GC root slot zero-init stores (`movq $0x7, -0x...(%rbp)`).
-(def- w7b-root-init-p ((xs (list str))) -> bool
-  (and (pairp xs)
-       (or (and (s/contains (car xs) "movq") (s/contains (car xs) "$0x7,-0x")
-                (s/contains (car xs) "(%rbp)"))
-           (w7b-root-init-p (cdr xs)))))
 
 ;; Build an AIR-L module testing `v.cmpgt` on all 256 byte values against {32, 0, -1, -128, 127} in both directions.
 (def- w7b-vgt-air () -> str
@@ -233,14 +214,14 @@ int main(void) {
   (let* ((js (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=rt_w1d_json_special" obj)))
          (bf (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=rt_b_bytes_find_json_special" obj)))
          (js-ok (and (s/contains js "pcmpgtb")
-                     (fx= (w7b-count-sub js "pmovmskb" 0 0) 1)
+                     (fx= (count-substr-from js "pmovmskb" 0 0) 1)
                      (not (s/contains js "paddb"))
                      (not (s/contains js "movabs"))
                      (not (s/contains js "punpcklqdq"))
                      (not (s/contains js "push   %rbp"))
                      (s/contains js "movdqu")))
          (bf-ok (and (s/contains bf "pcmpgtb")
-                     (fx= (w7b-count-sub bf "pmovmskb" 0 0) (w7b-count-sub bf "pcmpgtb" 0 0))
+                     (fx= (count-substr-from bf "pmovmskb" 0 0) (count-substr-from bf "pcmpgtb" 0 0))
                      (not (s/contains bf "paddb"))
                      (not (s/contains bf "movabs"))
                      (not (s/contains bf "punpcklqdq"))
@@ -263,9 +244,9 @@ int main(void) {
              (d2 (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=xfn_caller_nogc" obj)))
              (l1 (s/split-lines d1))
              (l2 (s/split-lines d2)))
-        (if (or (w7b-counted-p l1) (w7b-root-init-p l1))
+        (if (or (counted-push-p l1) (root-init-p l1))
           (error (cat "checked_inc unexpectedly counted:\n" d1)))
-        (if (or (w7b-counted-p l2) (w7b-root-init-p l2))
+        (if (or (counted-push-p l2) (root-init-p l2))
           (error (cat "caller_nogc unexpectedly counted:\n" d2)))
         (print "[PASS] disasm-rt_fatal_str-nogc-noncounted")))
     (if (null cc)

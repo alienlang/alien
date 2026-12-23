@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import awfy_run_kit :only (cmd-ver fmt3 geomean-prod run-rotated join-lines json-esc))
 
 (def- parse-args ((args (list str)) (r i64) (pin str) (allow-nf bool)) -> (list any)
   (cond
@@ -19,16 +20,6 @@
     ((equal (car args) "--allow-no-flambda")
      (parse-args (cdr args) r pin t))
     (t (parse-args (cdr args) r pin allow-nf))))
-
-(def- first-line ((x str)) -> str
-  (let ((i (string-find x "\n" 0)))
-    (s/trim (if (fx< i 0) x (sub x 0 i)))))
-
-(def- cmd-ver ((cmd (list str))) -> str (!io !exec)
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (first-line (if (fx> (len (at r 1)) 0) (at r 1) (at r 2)))
-      "unknown")))
 
 (def- ocaml-has-flambda-p ((oc str)) -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list oc "-config") "")))
@@ -42,39 +33,6 @@
   (let ((r (sh/exec-cmd (list "git" "status" "--porcelain" "--" "src/" "bench/awfy/") "")))
     (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))))
 
-(def- parse-result-field ((out str) (key str)) -> str
-  (let* ((k (cat key "="))
-         (p (string-find out k 0)))
-    (if (fx< p 0)
-      (error (cat "missing " key " in: " out))
-      (let* ((st (fx+ p (len k)))
-             (sp (string-find out " " st))
-             (nl (string-find out "\n" st))
-             (en (cond
-                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
-                   ((fx>= sp 0) sp)
-                   ((fx>= nl 0) nl)
-                   (t (len out)))))
-        (s/trim (sub out st en))))))
-
-(def- run-arm ((cmd (list str)) (pin str)) -> f64 (!io !exec)
-  (let* ((full (if (equal pin "") cmd (cons "taskset" (cons "-c" (cons pin cmd)))))
-         (r (sh/exec-cmd full "")))
-    (if (not (fx= (at r 0) 0))
-      (error (cat "bench failed rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
-      (let* ((out (at r 1))
-             (ver (parse-result-field out "verify"))
-             (med (int (parse-result-field out "median_us"))))
-        (if (not (equal ver "OK"))
-          (error (cat "checksum verify failed: " out))
-          (f64/ (f64 med) 1000.0))))))
-
-(def- fmt3 ((v f64)) -> str
-  (let* ((n (int (f64+ (f64* v 1000.0) 0.5)))
-         (w (fx/ n 1000))
-         (f (fxmod n 1000)))
-    (cat (str w) "." (cond ((fx< f 10) (cat "00" (str f))) ((fx< f 100) (cat "0" (str f))) (t (str f))))))
-
 (def- build-alien-all ((ks (list any)) (work str)) -> i64 (!io !exec)
   (if (null ks)
     0
@@ -86,29 +44,7 @@
         (error (cat "alien build failed for " nm ": " (at r 1) (at r 2)))
         (build-alien-all (cdr ks) work)))))
 
-(def- pow-int ((x f64) (n i64) (acc f64)) -> f64
-  (if (fx<= n 0) acc (pow-int x (fx- n 1) (f64* acc x))))
-
-(def- nth-root-bisect ((p f64) (n i64) (lo f64) (hi f64) (left i64)) -> f64
-  (if (fx<= left 0)
-    (f64* 0.5 (f64+ lo hi))
-    (let* ((mid (f64* 0.5 (f64+ lo hi)))
-           (mp (pow-int mid n 1.0)))
-      (if (f64> mp p)
-        (nth-root-bisect p n lo mid (fx- left 1))
-        (nth-root-bisect p n mid hi (fx- left 1))))))
-
-(def- geomean-prod ((p f64) (n i64)) -> f64
-  (nth-root-bisect p n 0.001 1000.0 64))
-
-;; Run the 8 runtime arms for one kernel in rotated order starting at slot `rot`, returning map of key -> ms.
-(def- run-rotated-arms ((arms (vec any)) (rot i64) (i i64) (pin str) (m (map str f64))) -> (map str f64) (!io !exec)
-  (if (fx>= i 8) m
-    (let* ((slot (fxmod (fx+ rot i) 8))
-           (a (at arms slot))
-           (ms (run-arm (nth 1 a) pin)))
-      (run-rotated-arms arms rot (fx+ i 1) pin (put m (nth 0 a) ms)))))
-
+;; Run all 8 runtime arms per kernel in rotated order, emitting JSON rows and accumulating geomean ratio products.
 (def- run-kernels ((ks (list any)) (work str) (rounds i64) (pin str) (node-bin str) (bun-bin str) (acc (list str))
                    (g-c f64) (g-cpp f64) (g-rs f64) (g-ml f64) (g-go f64) (g-v8 f64) (g-bun f64) (cnt i64)) -> (list any) (!io !exec)
   (if (null ks)
@@ -127,7 +63,7 @@
                    (list "go"    (list (cat work "/awfy_go") nm rs ins))
                    (list "node"  (list node-bin "bench/awfy/js/awfy.mjs" nm rs ins))
                    (list "bun"   (list bun-bin "bench/awfy/js/awfy.mjs" nm rs ins))))
-           (resm (run-rotated-arms arms cnt 0 pin (map)))
+           (resm (run-rotated arms cnt 0 8 pin (map)))
            (ta (get resm "alien")) (tk (get resm "c")) (tc (get resm "cpp")) (tr (get resm "rust"))
            (tm (get resm "ocaml")) (tg (get resm "go")) (tv (get resm "node")) (tb (get resm "bun"))
            (rk (f64/ tk ta)) (rc (f64/ tc ta)) (rr (f64/ tr ta)) (rm (f64/ tm ta))
@@ -154,15 +90,6 @@
       (run-kernels (cdr ks) work rounds pin node-bin bun-bin (cons row acc)
         (f64* g-c rk) (f64* g-cpp rc) (f64* g-rs rr) (f64* g-ml rm)
         (f64* g-go rg) (f64* g-v8 rv) (f64* g-bun rb) (fx+ cnt 1)))))
-
-(def- join-lines ((xs (list str)) (sep str) (acc str)) -> str
-  (cond
-    ((null xs) acc)
-    ((equal acc "") (join-lines (cdr xs) sep (car xs)))
-    (t (join-lines (cdr xs) sep (cat acc sep (car xs))))))
-
-(def- json-esc ((x str)) -> str
-  (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((pa (parse-args (cdr (sys-argv)) 9 "" nil))

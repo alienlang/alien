@@ -18,7 +18,8 @@
 ;;;   tight RLIMIT_AS), AArch64 (--verify-ir + qemu-aarch64), and Wasm32 serial fallback.
 
 (import sh :as sh)
-(import str :as s)
+(import runner_fixtures :only (safe-home-exe safe-exe-under))
+(import mt_test_helpers :only (first-line))
 
 ;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -181,21 +182,21 @@
             (dv-al (fx= (fxand (nth 0 res) 63) 0)))
        (check-a64-l0-done-align alien dir (fx+ pad 1) (or seen-al dv-al) (or seen-un (not dv-al)))))))
 
-;; Returns the first trimmed stdout line.
-(def- first-line ((out str)) -> str
-  (let* ((t0 (s/trim out))
-         (nl (string-find t0 "\n" 0)))
-    (if (fx< nl 0) t0 (sub t0 0 nl))))
-
-;; Resolves an optional host tool via PATH, $HOME/bin, or login home/bin; returns "" if absent.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let* ((cmd (cat "p=$(command -v " name " 2>/dev/null || true); "
-                   "if [ -n \"$p\" ]; then printf '%s' \"$p\"; "
-                   "elif [ -x \"$HOME/bin/" name "\" ]; then printf '%s' \"$HOME/bin/" name "\"; "
-                   "else lh=$(getent passwd \"$(id -un)\" 2>/dev/null | cut -d: -f6); "
-                   "if [ -n \"$lh\" ] && [ -x \"$lh/bin/" name "\" ]; then printf '%s' \"$lh/bin/" name "\"; fi; fi"))
-         (r (sys-exec (list "/bin/sh" "-c" cmd) "")))
+;; Login-database home directory of the current user, or "".
+(def- login-home () -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" "getent passwd \"$(id -un)\" 2>/dev/null | cut -d: -f6") "")))
     (first-line (nth 1 r))))
+
+;; Resolves an optional host tool via PATH, then a vetted $HOME/bin or login home/bin; returns "" if absent.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
+         (p (first-line (nth 1 r)))
+         (rels (list (cat "bin/" name))))
+    (if (fx> (len p) 0)
+      p
+      (let* ((h (safe-home-exe rels))
+             (lh (if (null h) (safe-exe-under (login-home) rels) h)))
+        (if (null lh) "" lh)))))
 
 ;; Counts set bits in a 4-bit hex nibble value (0..15).
 (def- popcnt4 ((v i64)) -> i64
