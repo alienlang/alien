@@ -102,6 +102,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
   - Post-bias allowance: adding bias rounds once per backend, allowing up to `2^-24 * (|y_gpu_b| + |y_cpu_b|)` additional difference on the finite, rounded post-bias outputs `y_gpu_b`, `y_cpu_b` (plus `2^-149` if a biased result is subnormal).
   - Each `+`, `-`, `*` rounds once without contraction or subnormal flushing (`metal-strict-v1` rejects families that fail the offline subnormal suite or flush subnormals; bounded-FTZ Apple Silicon GPUs are qualified separately under `metal-ftz-v1` in [`alien-ml-mobile-metal-ftz-addendum.md`](alien-ml-mobile-metal-ftz-addendum.md)).
   - Device/OS qualification table + open-time contraction/div/sqrt/randomized probe; greedy argmax on GPU; one synchronous command buffer per step; C++ dual-compile shim for Linux CI.
+    - The `metal_host` suite rejects overlapping table rows with `lib/ml_mobile/metal_qual.aln`.
 
 ## 9. Models
 
