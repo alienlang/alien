@@ -634,7 +634,13 @@
           (let ((lf (scatter-wide-u8 s 0 n (prefix-from counts 0 0 (i32-vec-make 256 0)) (i32-vec-make n 0))))
             (walk-rle1-wide-u8 s lf orig n 256 olen0 (min-usable-at d1 cap t) cap t d1))))))
 
-  ;; Fast linear RLE1 loop over raw[p..end) with 8-byte (2x u32) fast path and inline fills <= 16 bytes (7-param zero-spill).
+  ;; Inline unboxed u64 -> i64 fixnum macro (zero function call overhead in rle1-fast-span!).
+  (defmacro u64->fx (x)
+    `(let ((uf--v (u64->i64 ,x))) (if (fixnump uf--v) uf--v 0)))
+
+  ;; SWAR 8-byte (u64) fast linear RLE1 loop over raw[p..end) with inline fills <= 16 bytes (zero-spill, compact).
+  ;; When no 3 consecutive bytes in raw[p..p+8) match (has3 == 0) and incoming state cannot complete a 4-run at b0,
+  ;; emits all 8 bytes with one u8-vec-set-u64 and 1 branch for trailing state ns = (b7==b6 ? 512|b7 : b7)!
   (def- rle1-fast-span ((raw &u8-vec) (p i64) (end i64) (st i64) (olen i64) (blen i64)
                         (dst !u8-vec) (tail-hdr bool)) -> !u8-vec
     (cond
@@ -642,33 +648,24 @@
        (let ((meta (if tail-hdr (fx- (u8-vec-len dst) 48) 0)))
          (u8-vec-set-u32 (u8-vec-set-u56 (u8-vec-set-u56 dst meta p) (fx+ meta 16) olen) (fx+ meta 24) st)))
       ((fx< st 1536)
-       (let* ((w (u8-vec-u32-at raw p)) (b0 (fxand w 255)))
-         (if (or (not (fx= b0 (fxand st 511)))
-                 (and (fx< st 1024) (not (fx= b0 (fxand (fxshr w 8) 255)))))
-           (let* (((d1 !u8-vec) (u8-vec-set-u32 dst olen w))
-                  (b3 (fxshr w 24)) (b2 (fxand (fxshr w 16) 255))
-                  (ns (if (not (fx= b3 b2)) b3
-                        (let ((b1 (fxand (fxshr w 8) 255)))
-                          (cond ((not (fx= b2 b1)) (fxor 512 b3))
-                                ((not (fx= b1 b0)) (fxor 1024 b3))
-                                (t (fxor 1536 b3)))))))
-             (if (and (fx< ns 1536) (fx<= (fx+ p 8) end))
-               (let* ((w2 (u8-vec-u32-at raw (fx+ p 4))) (c0 (fxand w2 255)))
-                 (if (or (not (fx= c0 b3))
-                         (and (fx< ns 1024) (not (fx= c0 (fxand (fxshr w2 8) 255)))))
-                   (let* (((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ olen 4) w2))
-                          (c3 (fxshr w2 24)) (c2 (fxand (fxshr w2 16) 255))
-                          (ns2 (if (not (fx= c3 c2)) c3
-                                 (let ((c1 (fxand (fxshr w2 8) 255)))
-                                   (cond ((not (fx= c2 c1)) (fxor 512 c3))
-                                         ((not (fx= c1 c0)) (fxor 1024 c3))
-                                         (t (fxor 1536 c3)))))))
-                     (rle1-fast-span raw (fx+ p 8) end ns2 (fx+ olen 8) blen d2 tail-hdr))
-                   (rle1-fast-span raw (fx+ p 4) end ns (fx+ olen 4) blen d1 tail-hdr)))
-               (rle1-fast-span raw (fx+ p 4) end ns (fx+ olen 4) blen d1 tail-hdr)))
-           (let* ((last (fxand st 511)) (n (fx+ (fxshr st 9) 1))
-                  (ns (if (fx= b0 last) (fxor (fxshl n 9) b0) b0)))
-             (rle1-fast-span raw (fx+ p 1) end ns (fx+ olen 1) blen (u8-vec-set dst olen b0) tail-hdr)))))
+       (if (fx<= (fx+ p 8) end)
+         (let* ((w (u8-vec-u64-at raw p)) (b0 (u64->fx (u64-and w (u64 255))))
+                (d1 (u64-xor w (u64-shr w (u64 8))))
+                (d2 (u64-or d1 (u64-shr d1 (u64 8))))
+                (m (u64-or d2 (u64-shl (u64 65535) (u64 48))))
+                (ones (u64-or (u64 16843009) (u64-shl (u64 16843009) (u64 32))))
+                (has3 (u64-and (u64-and (u64- m ones) (u64-not m)) (u64-shl ones (u64 7)))))
+           (if (and (u64= has3 (u64 0)) (or (not (fx= b0 (fxand st 511))) (fx< st 512)))
+             (let* ((b7 (u64->fx (u64-shr w (u64 56))))
+                    (b6 (u64->fx (u64-and (u64-shr w (u64 48)) (u64 255))))
+                    (ns (if (fx= b7 b6) (fxor 512 b7) b7)))
+               (rle1-fast-span raw (fx+ p 8) end ns (fx+ olen 8) blen (u8-vec-set-u64 dst olen w) tail-hdr))
+             (let* ((last (fxand st 511)) (n (fx+ (fxshr st 9) 1))
+                    (ns (if (fx= b0 last) (fxor (fxshl n 9) b0) b0)))
+               (rle1-fast-span raw (fx+ p 1) end ns (fx+ olen 1) blen (u8-vec-set dst olen b0) tail-hdr))))
+         (let* ((b0 (u8-vec-ref raw p)) (last (fxand st 511)) (n (fx+ (fxshr st 9) 1))
+                (ns (if (fx= b0 last) (fxor (fxshl n 9) b0) b0)))
+           (rle1-fast-span raw (fx+ p 1) end ns (fx+ olen 1) blen (u8-vec-set dst olen b0) tail-hdr))))
       (t
        (let ((cnt (u8-vec-ref raw p)) (last (fxand st 511)))
          (cond
@@ -676,14 +673,12 @@
            ((fx<= cnt 4)
             (rle1-fast-span raw (fx+ p 1) end 256 (fx+ olen cnt) blen (u8-vec-set-u32 dst olen (fx* last 16843009)) tail-hdr))
            ((fx<= cnt 8)
-            (let* ((rep (fx* last 16843009)) ((d1 !u8-vec) (u8-vec-set-u32 dst olen rep)))
-              (rle1-fast-span raw (fx+ p 1) end 256 (fx+ olen cnt) blen (u8-vec-set-u32 d1 (fx+ olen 4) rep) tail-hdr)))
+            (let ((rep8 (u64* (u64 last) (u64-or (u64 16843009) (u64-shl (u64 16843009) (u64 32))))))
+              (rle1-fast-span raw (fx+ p 1) end 256 (fx+ olen cnt) blen (u8-vec-set-u64 dst olen rep8) tail-hdr)))
            ((fx<= cnt 16)
-            (let* ((rep (fx* last 16843009))
-                   ((d1 !u8-vec) (u8-vec-set-u32 dst olen rep))
-                   ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ olen 4) rep))
-                   ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ olen 8) rep)))
-              (rle1-fast-span raw (fx+ p 1) end 256 (fx+ olen cnt) blen (u8-vec-set-u32 d3 (fx+ olen 12) rep) tail-hdr)))
+            (let* ((rep8 (u64* (u64 last) (u64-or (u64 16843009) (u64-shl (u64 16843009) (u64 32)))))
+                   ((d1 !u8-vec) (u8-vec-set-u64 dst olen rep8)))
+              (rle1-fast-span raw (fx+ p 1) end 256 (fx+ olen cnt) blen (u8-vec-set-u64 d1 (fx+ olen 8) rep8) tail-hdr)))
            (t (let ((meta (if tail-hdr (fx- (u8-vec-len dst) 48) 0)))
                 (u8-vec-set-u32 (u8-vec-set-u56 (u8-vec-set-u56 dst meta p) (fx+ meta 16) olen) (fx+ meta 24) st))))))))
 
