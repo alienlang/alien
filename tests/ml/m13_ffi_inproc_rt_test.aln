@@ -10,17 +10,16 @@
 ;;;      ASan+UBSan (-fno-sanitize-recover=all, leak checking on) and TSan; each must print
 ;;;      "[PASS] rt_ffi selftest". The concurrent-caller, DLPack-race, DMA / host-reduce, cuBLASLt workspace,
 ;;;      scratch-OOM, small-stack, and extension-ownership whitebox checks run in the Pure-Alien suites of
-;;;      tests/ml/m20_rt_cpu_selftest_ffi_test.aln (wired below). The self-test covers DLPack
-;;;      exports outliving FREE / EPOCH_POP / PLAN_RUN and BATCH donation / destroy, SHM_* refusal for
-;;;      any spelling of the request id, destroyed handles never reaching a later session, SA_SIGINFO
+;;;      tests/ml/m20_rt_cpu_selftest_ffi_test.aln, and the mock-CUDA checks (CUDA context binding for calls
+;;;      from any thread and around create / destroy, DLPack exports, device-buffer pins, poisoned-session
+;;;      guards, CUDA extension ownership, and the W31D capture-scratch / stuck-capture invariants) run in
+;;;      tests/ml/m21_rt_cuda_selftest_ffi_test.aln (both wired below). The C self-test covers SA_SIGINFO
 ;;;      SIGBUS chaining with uninstall on destroy (also racing a re-install on another thread, one-shot
 ;;;      SA_RESETHAND host handlers, and fork() children leaving through exit() while another thread
-;;;      held the guard lock), and (against ext/ml/mock_libcuda.c behind a shim that tracks the current
-;;;      context and primary-context retains) CUDA context binding for calls from any thread and around
-;;;      create (also a failed one) and destroy, plus device-buffer pins. The -O3 self-test also dlopens
-;;;      the built library, faults, destroys and dlcloses it, then checks that a host SIGBUS still
-;;;      reaches the host's own handler; a second dlopen run on the CUDA mock keeps a live graph through
-;;;      a stuck-capture destroy and checks the dlclosed library stays pinned.
+;;;      held the guard lock). The -O3 self-test also dlopens the built library, faults, destroys and
+;;;      dlcloses it, then checks that a host SIGBUS still reaches the host's own handler; a second dlopen
+;;;      run on the context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln) keeps a live graph
+;;;      through a stuck-capture destroy and checks the dlclosed library stays pinned.
 ;;;   2. An Alien driver (lib/ml/runtime_ffi.aln over `extern-c`, linked with --link-exe) runs the
 ;;;      same tensor/op/batch/plan/decode workload on the SHM daemon and in-process: every output must be
 ;;;      byte-identical, error replies must match byte for byte, and both sessions end at
@@ -46,6 +45,7 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import cuda_ctx_mock_fixture :as cm)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -949,176 +949,15 @@ sys.exit(1 if fails else 0)
 (def- run-selftest ((label str) (exe str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
   (run-selftest-argv label (list exe) env "[PASS] rt_ffi selftest"))
 
-;; Test-only CUDA driver shim linked over ext/ml/mock_libcuda.c: it tracks the current context per thread
-;; and fails context-dependent calls made without the primary context bound (the self-test's M5 checks).
-(def- cuda-shim-src () -> str
-  "/* Test-only CUDA driver shim over ext/ml/mock_libcuda.c (compiled with its context-dependent entry points
- * renamed to mock_impl_*): it tracks the current context per thread as the real driver does, fails those
- * calls with CUDA_ERROR_INVALID_CONTEXT (201) unless the primary context is bound on the calling thread
- * (counting every such unbound call, and separately those made with a foreign context bound), counts primary
- * context retains for cuDevicePrimaryCtxGetState, and can fail the next binds of a non-NULL context. */
-#include <stddef.h>
-#include <stdint.h>
-#include <rt_device_abi.h>
-
-CUresult mock_impl_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
-CUresult mock_impl_cuDevicePrimaryCtxRelease(CUdevice dev);
-CUresult mock_impl_cuCtxSetCurrent(CUcontext ctx);
-CUresult mock_impl_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
-CUresult mock_impl_cuMemFree_v2(CUdeviceptr dptr);
-CUresult mock_impl_cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
-CUresult mock_impl_cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
-CUresult mock_impl_cuStreamSynchronize(CUstream stream);
-CUresult mock_impl_cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
-CUresult mock_impl_cuMemFreeHost(void *p);
-
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
-CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
-CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
-CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active);
-CUresult cuCtxSetCurrent(CUcontext ctx);
-CUresult cuCtxGetCurrent(CUcontext *pctx);
-CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
-CUresult cuMemFree_v2(CUdeviceptr dptr);
-CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
-CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
-CUresult cuStreamSynchronize(CUstream stream);
-CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
-CUresult cuMemFreeHost(void *p);
-long alien_mock_unbound_calls(void);
-long alien_mock_foreign_calls(void);
-void alien_mock_fail_ctx_set(int n);
-
-static _Thread_local CUcontext t_current;
-static CUcontext g_primary;
-static long g_unbound;
-static long g_foreign;
-static long g_primary_refs;
-static int g_fail_ctx_set;
-
-/* True when the calling thread has the primary context bound; otherwise counts the violation. */
-static int shim_bound(void) {
-    if (t_current != NULL && t_current == g_primary) return 1;
-    __atomic_add_fetch(&g_unbound, 1, __ATOMIC_SEQ_CST);
-    if (t_current != NULL) __atomic_add_fetch(&g_foreign, 1, __ATOMIC_SEQ_CST);
-    return 0;
-}
-
-long alien_mock_unbound_calls(void) {
-    return __atomic_load_n(&g_unbound, __ATOMIC_SEQ_CST);
-}
-
-long alien_mock_foreign_calls(void) {
-    return __atomic_load_n(&g_foreign, __ATOMIC_SEQ_CST);
-}
-
-void alien_mock_fail_ctx_set(int n) {
-    __atomic_store_n(&g_fail_ctx_set, n, __ATOMIC_SEQ_CST);
-}
-
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
-    CUresult r = mock_impl_cuDevicePrimaryCtxRetain(pctx, dev);
-    if (r == CUDA_SUCCESS && pctx != NULL) {
-        g_primary = *pctx;
-        __atomic_add_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
-    }
-    return r;
-}
-
-CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
-    if (__atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0) __atomic_sub_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
-    return mock_impl_cuDevicePrimaryCtxRelease(dev);
-}
-
-CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
-    return cuDevicePrimaryCtxRelease(dev);
-}
-
-CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
-    (void)dev;
-    if (flags != NULL) *flags = 0;
-    if (active != NULL) *active = __atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0;
-    return CUDA_SUCCESS;
-}
-
-CUresult cuCtxSetCurrent(CUcontext ctx) {
-    if (ctx != NULL && __atomic_load_n(&g_fail_ctx_set, __ATOMIC_SEQ_CST) > 0) {
-        __atomic_sub_fetch(&g_fail_ctx_set, 1, __ATOMIC_SEQ_CST);
-        return 201;
-    }
-    t_current = ctx;
-    return mock_impl_cuCtxSetCurrent(ctx);
-}
-
-CUresult cuCtxGetCurrent(CUcontext *pctx) {
-    if (pctx == NULL) return 1;
-    *pctx = t_current;
-    return CUDA_SUCCESS;
-}
-
-CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
-    return shim_bound() ? mock_impl_cuMemAlloc_v2(dptr, bytesize) : 201;
-}
-
-CUresult cuMemFree_v2(CUdeviceptr dptr) {
-    return shim_bound() ? mock_impl_cuMemFree_v2(dptr) : 201;
-}
-
-CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n) {
-    return shim_bound() ? mock_impl_cuMemcpyHtoD_v2(dst, src, n) : 201;
-}
-
-CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n) {
-    return shim_bound() ? mock_impl_cuMemcpyDtoH_v2(dst, src, n) : 201;
-}
-
-CUresult cuStreamSynchronize(CUstream stream) {
-    return shim_bound() ? mock_impl_cuStreamSynchronize(stream) : 201;
-}
-
-CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
-    return shim_bound() ? mock_impl_cuMemHostAlloc(pp, bytesize, Flags) : 201;
-}
-
-CUresult cuMemFreeHost(void *p) {
-    return shim_bound() ? mock_impl_cuMemFreeHost(p) : 201;
-}
-")
-
-;; Entry points of mock_libcuda.c that the shim wraps; the mock is compiled with each renamed mock_impl_*.
-(def- cuda-shim-renames () -> (list str)
-  (rename-flags (list "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
-                      "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
-                      "cuStreamSynchronize" "cuMemHostAlloc" "cuMemFreeHost")
-                nil))
-
-;; Maps each function name f to "-Df=mock_impl_f".
-(def- rename-flags ((fs (list str)) (acc (list str))) -> (list str)
-  (if (null fs) (reverse acc) (rename-flags (cdr fs) (cons (cat "-D" (car fs) "=mock_impl_" (car fs)) acc))))
-
-;; Builds the context-tracking CUDA mock as tmp/libcuda_ctxmock.so; returns its path, or "" on failure.
+;; Builds the shared context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln) as tmp/libcuda_ctxmock.so; returns its
+;; path, or "" on failure.
 (def- build-cuda-shim ((cc str) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((mock-o (sh/path-join tmp "mock_libcuda_ctx.o"))
-         (cu-fs-o (sh/path-join tmp "mock_libcuda_fs.o"))
-         (shim-c (sh/path-join tmp "cuda_ctx_shim.c"))
-         (shim-o (sh/path-join tmp "cuda_ctx_shim.o"))
-         (so (sh/path-join tmp "libcuda_ctxmock.so"))
-         (_w (write-file shim-c (cuda-shim-src)))
-         (r0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml" "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
-                                    (append (cuda-shim-renames) (list "-c" "ext/ml/mock_libcuda.c" "-o" mock-o))) "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-c" shim-c "-o" shim-o) "")
-               r1))
-         (r3 (if (fx= (at r2 0) 0) (sh/exec-cmd (list cc "-shared" "-o" so mock-o cu-fs-o shim-o "-lm") "") r2))
-         (good (fx= (at r3 0) 0)))
+  (let* ((r (cm/build-ctx-mock (list cc) (list "-O2") "-shared" "./build/alien-run" tmp))
+         (good (at r 0)))
     (print (cat (if good "[PASS] " "[FAIL] ") "build context-tracking CUDA mock (mock_libcuda.c + shim)"))
-    (if good so (progn (relay "  [cuda mock build] " (cat (at r3 1) (at r3 2))) ""))))
+    (if good (at r 1) (progn (relay "  [cuda mock build] " (at r 2)) ""))))
 
-;; Self-test environment that enables the CUDA mock checks.
+;; Self-test environment for the mock-CUDA paths (the optimizer self-test's CUDA verification and the --dlopen DSO pin run).
 (def- cuda-env ((so str)) -> (list (pair str str))
   (list (cons "ALIEN_ML_FFI_SELFTEST_CUDA" "1") (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" so)))
 
@@ -1191,8 +1030,8 @@ CUresult cuMemFreeHost(void *p) {
                               script ve ok-tag skip-tag 1800))))))
     (append asan-j vg-j)))
 
-;; Runs m17_ffi_rt_public, m18_ffi_rt_cpu_selftest, m19_w32b_bigo, and m20_rt_cpu_selftest under ASan+UBSan+LSan,
-;; TSan (m18 + m19 + m20), and Valgrind via bounded sh/run-parallel (3 workers); returns #(fail full-skip partial-skip).
+;; Runs m17_ffi_rt_public, m18_ffi_rt_cpu_selftest, m19_w32b_bigo, m20_rt_cpu_selftest, and m21_rt_cuda_selftest under
+;; ASan+UBSan+LSan, TSan (m18 + m19 + m20 + m21), and Valgrind via bounded sh/run-parallel (3 workers); returns #(fail full-skip partial-skip).
 (def- run-public-memcheck ((tmp str) (cc str) (san-cc str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((um (sh/exec-cmd (list "uname" "-m") ""))
          (is-x64 (and (fx= (at um 0) 0) (equal (s/trim (at um 1)) "x86_64")))
@@ -1265,7 +1104,16 @@ CUresult cuMemFreeHost(void *p) {
                                (cons "M20_CFLAGS" w32b-tsan-cf)
                                (cons "M20_LDFLAGS" "-fsanitize=thread")
                                (cons "TSAN_OPTIONS" "halt_on_error=1"))
-                         "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800))))
+                         "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)
+                    (vec "Pure-Alien public FFI suite TSan (m21_rt_cuda_selftest)"
+                         "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                         (list (cons "M21_CC" san-cc)
+                               (cons "M21_VALGRIND" "")
+                               (cons "M21_TIMEOUT_SEC" "900")
+                               (cons "M21_CFLAGS" w32b-tsan-cf)
+                               (cons "M21_LDFLAGS" "-fsanitize=thread")
+                               (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                         "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 1800))))
               (j17 (build-public-memcheck-jobs cc san-cc "m17_ffi_rt_public"
                                                "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
                                                "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:"
@@ -1282,9 +1130,13 @@ CUresult cuMemFreeHost(void *p) {
                                                "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
                                                "M20" "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:"
                                                adir vdir has-noavx w32b-asan-cf "900" has-vg))
-              (vg-pre-skips (if has-vg 0 4)))
+              (j21 (build-public-memcheck-jobs cc san-cc "m21_rt_cuda_selftest"
+                                               "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                                               "M21" "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:"
+                                               adir vdir has-noavx w32b-asan-cf "900" has-vg))
+              (vg-pre-skips (if has-vg 0 5)))
          (add-st-counts (vec 0 vg-pre-skips 0)
-                        (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 (append j19 j20)))))))))))
+                        (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 (append j19 (append j20 j21))))))))))))
 
 ;; Compiles the focused native FFI regression with the shared library built by this suite.
 (def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1458,7 +1310,11 @@ CUresult cuMemFreeHost(void *p) {
                         (vec "Pure-Alien CPU/whitebox rt_lib selftest FFI suite (m20_rt_cpu_selftest)"
                              "tests/ml/m20_rt_cpu_selftest_ffi_test.aln"
                              (list (cons "M20_CC" cc))
-                             "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)))
+                             "[PASS] m20_rt_cpu_selftest:" "[SKIP] m20_rt_cpu_selftest_ffi_test:" 1800)
+                        (vec "Pure-Alien mock-CUDA rt_lib selftest FFI suite (m21_rt_cuda_selftest)"
+                             "tests/ml/m21_rt_cuda_selftest_ffi_test.aln"
+                             (list (cons "M21_CC" cc))
+                             "[PASS] m21_rt_cuda_selftest:" "[SKIP] m21_rt_cuda_selftest_ffi_test:" 1800)))
                     (run-public-memcheck tmp cc san-cc)))
          (drv-bad (fx+ (at pub-res 0)
                        (fx+ (run-native-ffi-driver tmp)
