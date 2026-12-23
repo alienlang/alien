@@ -3,11 +3,13 @@
 (import dw_gpu_query :as dq)
 (import dw_gpu_vec :as dv)
 
+;; Print PASS/FAIL line and return 0 on success or 1 on failure.
 (def- check ((name str) (ok bool)) -> i64 !io
   (if ok
     (progn (print (cat "[PASS] " name "\n")) 0)
     (progn (print (cat "[FAIL] " name "\n")) 1)))
 
+;; Run Pure-Alien host planner, query, and vector validation checks.
 (def xa-cli-main () -> i64 !io
   (let* ((p-rel (dp/dw-plan-arena (dp/preset-rel-only)))
          (p-hyb (dp/dw-plan-arena (dp/preset-hybrid-vec)))

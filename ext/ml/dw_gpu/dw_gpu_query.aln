@@ -15,8 +15,10 @@
   (struct AqlAgg
     (op i64) (nan-policy i64) (has-hint bool) (hint-min i64) (hint-max i64))
 
+  ;; Return remainder of integer a divided by b.
   (def- rem-i64 ((a i64) (b i64)) -> i64 (fx- a (fx* (fx/ a b) b)))
 
+  ;; Validate radix sort NaN/canonicalize flag combination against key dtype.
   (def aql-validate-sort-flags ((sort-flags i64) (dtype i64)) -> bool
     (let* ((is-sql (fx= (rem-i64 sort-flags 2) 1))
            (is-canon (fx= (rem-i64 (fx/ sort-flags 2) 2) 1))

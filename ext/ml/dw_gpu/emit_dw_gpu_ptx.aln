@@ -1,0 +1,26 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/dw_gpu/emit_dw_gpu_ptx.aln -- Build-time CLI emitting Pure-Alien AlienDW-GPU PTX 7.8/8.5 modules.
+
+(import dw_gpu_engine_ptx_all :as pa)
+
+;; Usage: emit_dw_gpu_ptx.aln <mod1|mod2|mod3> <sm_80|sm_90a> <out.ptx>
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (sys-argv)))
+    (if (fx< (len args) 4)
+      (progn (print "usage: emit_dw_gpu_ptx.aln <mod1|mod2|mod3> <sm_80|sm_90a> <out.ptx>") 1)
+      (let* ((mod (at args 1))
+             (arch (at args 2))
+             (outp (at args 3)))
+        (if (and (not (equal arch "sm_80")) (not (equal arch "sm_90a")))
+          (progn (print (cat "error: unsupported arch: " arch)) 1)
+          (let ((txt (cond
+                       ((equal mod "mod1") (pa/dw-mod1-ptx-str arch))
+                       ((equal mod "mod2") (pa/dw-mod2-ptx-str arch))
+                       ((equal mod "mod3") (pa/dw-mod3-ptx-str arch))
+                       (t ""))))
+            (if (fx= (len txt) 0)
+              (progn (print (cat "error: unknown module: " mod)) 1)
+              (progn
+                (write-file outp txt)
+                (print (cat "EMITTED " mod " (" arch ") -> " outp " (" (str (len txt)) " B)"))
+                0))))))))
