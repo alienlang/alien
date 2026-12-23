@@ -1057,10 +1057,12 @@
 ;; Replace HI in a frame flags word.
 (def xav-hi-set (flags h) (fxor (fxand flags 65535) (fxshl h 16)))
 
-;; Access width of a SIB vector move (210 / 211): 64 bytes for zmm kinds 4..7, 32 for ymm kinds 2..3, else 16 (SSE 0..1 & VEX.128 8).
+;; Access width of a SIB vector move (210 / 211): 64 bytes for zmm kinds 4..7, 32 for ymm kinds 2..3, 8/4 for store kinds 9/10, else 16.
 (def xav-vsib-width ((ins list)) -> i64
   (let ((k (nth 6 ins)))
     (cond
+      ((and (fixnump k) (fx= k 9)) 8)
+      ((and (fixnump k) (fx= k 10)) 4)
       ((and (fixnump k) (fx>= k 4) (fx<= k 7)) 64)
       ((and (fixnump k) (fx>= k 2) (fx<= k 3)) 32)
       (t 16))))

@@ -479,7 +479,7 @@
            (cond
              ((not (and (fx= alen 7) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
                         (xav-i32-ok-p (xav-i4 ins)) (fixnump (xav-i5 ins)) (fx>= (xav-i5 ins) 0) (fx<= (xav-i5 ins) 3)
-                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 8)))
+                        (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) (if (fx= op 211) 10 8))))
               (cat fn-name "@" (str idx) ": invalid SIB vector move operand in op " (str op)))
              ((fx= (if (fx= op 211) (xav-i2 ins) (xav-i3 ins)) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
