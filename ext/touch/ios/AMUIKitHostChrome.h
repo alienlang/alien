@@ -1,6 +1,13 @@
 /* AMUIKitHostChrome.h -- SF Symbols, image cache, semantic chrome & frame helpers.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
+/* AMUIKitNode.chromeBits layout produced by the Typed Alien-S am_uikit_s_chrome_bits leaf. */
+enum { AMC_ID_MASK = 0xFF, AMC_OWNS_BG = 0x100, AMC_OWNS_BORDER = 0x200, AMC_TINTED = 0x400,
+       AMC_NO_CLIP = 0x800, AMC_TAP_POP = 0x1000 };
+enum { AMC_ROOT = 1, AMC_NAV, AMC_TABBAR, AMC_GLASS_PILL, AMC_TAB_ACTIVE, AMC_CHIP, AMC_CHIP_ACTIVE,
+       AMC_ACTION_BTN, AMC_FAB, AMC_CARD, AMC_HEART_BURST };
+#define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
+
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   UIFont *f = nil;
   if (vc.measureAttrCache) {
@@ -100,34 +107,21 @@ static dispatch_queue_t photoPrefetchQueue(void) {
   return q;
 }
 
-/* Parse non-negative base-10 ASCII digits strictly; returns NO on empty or non-digit characters. */
-static BOOL parseStrictDecimalDigits(NSString *s, NSInteger *outVal) {
-  NSUInteger n = s.length;
-  if (n == 0 || n > 9) return NO;
-  NSInteger val = 0;
-  for (NSUInteger i = 0; i < n; ++i) {
-    unichar c = [s characterAtIndex:i];
-    if (c < '0' || c > '9') return NO;
-    val = val * 10 + (NSInteger)(c - '0');
-  }
-  *outVal = val;
-  return YES;
-}
-
 /* Pre-decode upcoming bundled photo_NNN assets off the main thread on image transitions/cache misses
  * so 120 Hz LazyList scroll turns hit warm decoded bitmaps in photoAssetCache(). Coalesces repeated
  * calls for the same base index and remembers only missing bundle keys so evicted valid photos can
  * always be re-prefetched cleanly. */
 static void prefetchBundledPhotoSiblings(NSString *assetId) {
-  if (![assetId hasPrefix:@"photo_"]) return;
-  NSString *numStr = [assetId substringFromIndex:6];
-  NSInteger baseIdx = 0;
-  if (!parseStrictDecimalDigits(numStr, &baseIdx)) return;
+  if (assetId.length < 7 || assetId.length > 15 || ![assetId hasPrefix:@"photo_"]) return; /* O(1), 0 alloc */
+  NSData *ad = [assetId dataUsingEncoding:NSUTF8StringEncoding];
+  int64_t pk = am_uikit_s_photo_key(ad.bytes, (int64_t)ad.length); /* photo_<1..9 digits> */
+  if (pk < 0) return;
+  NSInteger baseIdx = (NSInteger)(pk & 0xFFFFFFFF);
   static NSInteger lastPrefetchedBase = -1;
   if (baseIdx == lastPrefetchedBase) return;
   lastPrefetchedBase = baseIdx;
-  BOOL zeroPadded = (numStr.length >= 2 && [numStr characterAtIndex:0] == '0');
-  NSUInteger digits = numStr.length;
+  BOOL zeroPadded = ((pk >> 40) & 1) != 0;
+  NSUInteger digits = (NSUInteger)((pk >> 32) & 0xFF);
   NSCache<NSString *, UIImage *> *cache = photoAssetCache();
   static NSMutableSet<NSString *> *missingKeys = nil;
   dispatch_async(photoPrefetchQueue(), ^{
@@ -160,42 +154,11 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   });
 }
 
-static BOOL rgbaIsDark(int32_t x) {
-  uint32_t u = (uint32_t)x;
-  double r = (double)((u >> 24) & 0xFF) / 255.0;
-  double g = (double)((u >> 16) & 0xFF) / 255.0;
-  double b = (double)((u >> 8) & 0xFF) / 255.0;
-  return (0.299 * r + 0.587 * g + 0.114 * b) < 0.28;
-}
-
-static BOOL chromeOwnsBackground(NSString *role) {
-  return [role isEqualToString:@"chrome:nav"] ||
-         [role isEqualToString:@"chrome:tabbar"] ||
-         [role isEqualToString:@"chrome:glass_pill"] ||
-         [role isEqualToString:@"chrome:tab_active"] ||
-         [role isEqualToString:@"chrome:chip"] ||
-         [role isEqualToString:@"chrome:chip_active"] ||
-         [role isEqualToString:@"chrome:action_btn"] ||
-         [role isEqualToString:@"chrome:fab"];
-}
-
-static BOOL chromeOwnsBorder(NSString *role) {
-  return [role isEqualToString:@"chrome:glass_pill"] ||
-         [role isEqualToString:@"chrome:chip"] ||
-         [role isEqualToString:@"chrome:chip_active"] ||
-         [role isEqualToString:@"chrome:card"];
-}
-
-static BOOL isTintedChromeRole(NSString *role) {
-  return [role isEqualToString:@"chrome:tab_active"] ||
-         [role isEqualToString:@"chrome:chip_active"];
-}
-
 static UIColor *activeTintedChromeColorForNode(AMUIKitNode *n) {
   for (AMUIKitNode *cur = n; cur != nil; cur = cur.parent) {
-    if ([cur.chromeRole isEqualToString:@"chrome:tab_active"])
+    if (CHROME_ID(cur) == AMC_TAB_ACTIVE)
       return UIColor.systemBlueColor;
-    if ([cur.chromeRole isEqualToString:@"chrome:chip_active"])
+    if (CHROME_ID(cur) == AMC_CHIP_ACTIVE)
       return UIColor.whiteColor;
   }
   return nil;
@@ -224,10 +187,10 @@ static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UI
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (!n.chromeTinted) {
-    if ([n.chromeRole isEqualToString:@"chrome:tab_active"]) {
+    if (CHROME_ID(n) == AMC_TAB_ACTIVE) {
       applyTintedChromeColor(vc, n, UIColor.systemBlueColor);
       n.chromeTinted = YES;
-    } else if ([n.chromeRole isEqualToString:@"chrome:chip_active"]) {
+    } else if (CHROME_ID(n) == AMC_CHIP_ACTIVE) {
       applyTintedChromeColor(vc, n, UIColor.whiteColor);
       n.chromeTinted = YES;
     }
@@ -236,10 +199,10 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
     return;
   CGRect f = n.view.bounds;
   UIEdgeInsets sa = vc.viewIfLoaded ? vc.view.safeAreaInsets : UIEdgeInsetsZero;
-  if ([n.chromeRole isEqualToString:@"chrome:nav"]) {
+  if (CHROME_ID(n) == AMC_NAV) {
     f.origin.y -= sa.top;
     f.size.height += sa.top;
-  } else if ([n.chromeRole isEqualToString:@"chrome:tabbar"]) {
+  } else if (CHROME_ID(n) == AMC_TABBAR) {
     /* iOS 26 Liquid Glass floating capsule bar when tall enough, else full safe bottom chrome. */
     if (f.size.width >= 200.0 && f.size.height >= 44.0) {
       f = CGRectInset(f, 12.0, 4.0);
@@ -255,7 +218,7 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
     }
   }
   n.blurView.frame = f;
-  if ([n.chromeRole isEqualToString:@"chrome:glass_pill"]) {
+  if (CHROME_ID(n) == AMC_GLASS_PILL) {
     n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
     n.blurView.clipsToBounds = YES;
   }
@@ -265,7 +228,7 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
 static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL setTextColor) {
   for (UIView *sub in v.subviews) {
     AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && isTintedChromeRole(cn.chromeRole)) {
+    if (cn && (cn.chromeBits & AMC_TINTED)) {
       continue;
     }
     if ([sub isKindOfClass:[UIButton class]]) {
@@ -286,7 +249,7 @@ static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c,
 static void restoreIOSDescendantColors(AMUIKitViewController *vc, UIView *v) {
   for (UIView *sub in v.subviews) {
     AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && isTintedChromeRole(cn.chromeRole)) {
+    if (cn && (cn.chromeBits & AMC_TINTED)) {
       continue;
     }
     if (cn) {
@@ -344,7 +307,7 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
   if (styleChanged) {
     AMUIKitNode *other;
     for (uint32_t i = 0; (other = node_map_next(&vc->_nodes, &i));) {
-      if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
+      if (other != n && CHROME_ID(other) == AMC_CARD) {
         updateChromeCardAppearance(other, dark);
       }
     }
@@ -368,11 +331,13 @@ static void restoreTintedChromeSubtree(AMUIKitViewController *vc, AMUIKitNode *n
 
 static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   NSString *oldRole = n.chromeRole;
+  int64_t oldBits = n.chromeBits;
   if (n.blurView) {
     [n.blurView removeFromSuperview];
     n.blurView = nil;
   }
   n.chromeRole = nil;
+  n.chromeBits = 0;
   n.chromeTinted = NO;
   if (!oldRole.length) return;
   UIView *v = n.view;
@@ -383,7 +348,7 @@ static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
   v.layer.shadowOpacity = 0.0f;
   v.layer.shadowRadius = 0.0;
   v.layer.shadowOffset = CGSizeZero;
-  if (isTintedChromeRole(oldRole)) {
+  if (oldBits & AMC_TINTED) {
     UIColor *ancTint = activeTintedChromeColorForNode(n.parent);
     if (ancTint) {
       applyTintedChromeColor(vc, n, ancTint);
@@ -400,13 +365,16 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
   }
   n.chromeRole = role;
   if (!sameRole) {
+    /* O(1) gate before UTF-8: valid chrome:* roles are ASCII, 8..23 B (the leaf rejects anything else). */
+    NSData *rd = role.length >= 8 && role.length <= 23 ? [role dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    n.chromeBits = am_uikit_s_chrome_bits(rd.bytes, (int64_t)rd.length);
     n.chromeTinted = NO;
   }
   UIView *v = n.view;
   if ([role isEqualToString:@"chrome:root"]) {
     v.clipsToBounds = NO;
     if (n.hasBgRgba) {
-      applyChromeRootTheme(vc, n, rgbaIsDark(n.lastBgRgba));
+      applyChromeRootTheme(vc, n, am_uikit_s_rgba_dark(n.lastBgRgba) != 0);
     }
   } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
     v.clipsToBounds = NO;
