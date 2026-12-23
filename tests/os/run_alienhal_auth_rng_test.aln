@@ -13,6 +13,7 @@
 ;;;   5. examples/alien_os/web_hal_bridge.mjs Node.js smoke test ([SKIP] with 0 checks if node absent).
 ;;;   6. Deterministic fuzzes across all three brokers.
 
+(import os_test_helpers :only (ck lcg section sum-sections))
 (import result :as res)
 (import sh :as sh)
 (import crypto :as cr)
@@ -28,23 +29,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Test harness helpers & deterministic test-only DRBG adapter
 ;; ---------------------------------------------------------------------------
-
-;; Build a named check pair.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Count failures in cs, printing each failing check name to stderr.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond ((null cs) fails)
-        ((cdr (car cs)) (tally sect (cdr cs) fails))
-        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs))))
-                  (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one test section, report pass/fail counts and return (checks fails).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
 
 ;; Build a deterministic 32-byte value seeded by byte b.
 (def- mk32 ((b i64)) -> str
@@ -1363,10 +1347,6 @@
 ;; 7. Deterministic fuzzes across all three brokers
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic LCG step.
-(def- lcg ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
-
 ;; Fuzz Roughtime packet decoder on n deterministic pseudo-random byte strings (bounded, zero crash).
 (def- fuzz-rt-decode ((i i64) (n i64) (seed i64)) -> bool
   (if (fx>= i n)
@@ -1492,23 +1472,21 @@
 
 ;; Entrypoint running all HW-HAL auth time, RNG, consented power transition and T3-Wasm bridge tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((s1a (section "roughtime-golden" (test-roughtime-golden)))
-         (s1b (section "roughtime-draft12" (test-roughtime-draft12)))
-         (s2 (section "quorum-and-x509" (test-quorum-and-x509)))
-         (s3a (section "rng-health-and-latch" (test-rng-health-and-latch)))
-         (s3b (section "rng-accounting-and-release" (test-rng-accounting-and-release)))
-         (s3c (section "rng-d4g-sustained-reseed" (test-rng-d4g-sustained-reseed)))
-         (s4a (section "power-xn-admit-and-races" (test-power-xn-admit-and-races)))
-         (s4b (section "power-xn-flow-and-teardown" (test-power-xn-flow-and-teardown)))
-         (s4c (section "power-xn-holder-and-fencing" (test-power-xn-holder-and-fencing)))
-         (s5 (section "web-hal-bridge" (test-web-hal-bridge)))
-         (s6 (section "deterministic-fuzzes" (test-fuzzes)))
-         (s7 (section "boundary-hardening" (test-boundary-hardening)))
-         (tot (fx+ (at s1a 0) (fx+ (at s1b 0) (fx+ (at s2 0) (fx+ (at s3a 0) (fx+ (at s3b 0)
-                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s4c 0)
-                   (fx+ (at s5 0) (fx+ (at s6 0) (at s7 0)))))))))))))
-         (fails (fx+ (at s1a 1) (fx+ (at s1b 1) (fx+ (at s2 1) (fx+ (at s3a 1) (fx+ (at s3b 1)
-                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s4c 1)
-                     (fx+ (at s5 1) (fx+ (at s6 1) (at s7 1))))))))))))))
+  (let* ((summary (sum-sections
+                 (list
+                   (section "roughtime-golden" (test-roughtime-golden))
+                   (section "roughtime-draft12" (test-roughtime-draft12))
+                   (section "quorum-and-x509" (test-quorum-and-x509))
+                   (section "rng-health-and-latch" (test-rng-health-and-latch))
+                   (section "rng-accounting-and-release" (test-rng-accounting-and-release))
+                   (section "rng-d4g-sustained-reseed" (test-rng-d4g-sustained-reseed))
+                   (section "power-xn-admit-and-races" (test-power-xn-admit-and-races))
+                   (section "power-xn-flow-and-teardown" (test-power-xn-flow-and-teardown))
+                   (section "power-xn-holder-and-fencing" (test-power-xn-holder-and-fencing))
+                   (section "web-hal-bridge" (test-web-hal-bridge))
+                   (section "deterministic-fuzzes" (test-fuzzes))
+                   (section "boundary-hardening" (test-boundary-hardening)))))
+         (tot (at summary 0))
+         (fails (at summary 1)))
     (print (cat "SUMMARY: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))

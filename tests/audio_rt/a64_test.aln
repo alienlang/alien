@@ -17,17 +17,8 @@
 (import audio_rt.emit_a64_vec :as vec)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
-
-;; Unwrap lowered graph.
-(def- must-lower ((g gr/Graph)) -> sc/Program
-  (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
-
-;; Read unsigned 32-bit LE word from byte string `bs` at `off`.
-(def- u32-at ((bs str) (off i64)) -> i64
-  (fxor (byte bs off)
-        (fxor (fxshl (byte bs (fx+ off 1)) 8)
-              (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                    (fxshl (byte bs (fx+ off 3)) 24)))))
+(import audio_rt_test_helpers :only (first-fail u32-at))
+(import audio_rt_lower_helpers :only (must-lower))
 
 ;; Count exported text symbols in `syms`.
 (def- count-exp ((syms (list oe/ObjSym)) (acc i64)) -> i64
@@ -384,10 +375,6 @@
   (if (fx<= n 0) ss
     (wrap-sif-n (fx- n 1)
                 (list (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XInt (ir/TI32) 1) (ir/XInt (ir/TI32) 1)) ss nil)))))
-
-;; Return 0 when all groups pass, else 1-based failing group index.
-(def- first-fail ((xs (list bool)) (i i64)) -> i64
-  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64

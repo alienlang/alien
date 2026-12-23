@@ -5,7 +5,7 @@
 ;;; AArch64 `objdump -dr` verification of `obj_elf`, live `qemu-aarch64` execution of freestanding
 ;;; `obj_elf/emit-elf64-exec`, and Apple-target Clang Mach-O cross-verification (headers, segments, LC_BUILD_VERSION,
 ;;; LC_DYSYMTAB, nlist_64, and resolved relocation targets) across macOS 14 / iOS 17 / iOS Sim 17
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md §§6.5, 6.6, 7.4, 7.5). Prints 0 on pass.
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md Sections 6.5, 6.6, 7.4, 7.5). Prints 0 on pass.
 
 (import result :as res)
 (import sh :as sh)
@@ -14,6 +14,7 @@
 (import audio_rt.a64_buf :as buf)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
+(import audio_rt_test_helpers :only (u32-at))
 
 ;; Test-only Linux `svc #0` word (`0xD4000001`), intentionally excluded from production `audio_rt.a64_enc`.
 (def- test-linux-svc0 () -> i64 3556769793)
@@ -21,13 +22,6 @@
 ;; Read unsigned 16-bit LE integer from byte string `bs` at `off`.
 (def- u16-at ((bs str) (off i64)) -> i64
   (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
-
-;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
-(def- u32-at ((bs str) (off i64)) -> i64
-  (fxor (byte bs off)
-        (fxor (fxshl (byte bs (fx+ off 1)) 8)
-              (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                    (fxshl (byte bs (fx+ off 3)) 24)))))
 
 ;; Read unsigned 64-bit LE integer at `off`.
 (def- u64-at ((bs str) (off i64)) -> i64

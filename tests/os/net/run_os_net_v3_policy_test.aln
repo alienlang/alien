@@ -7,6 +7,7 @@
 ;;;   Group C -- Pure os_net_loopback (SINK-NET-LOOPBACK=8), lease-at authority & net-mint-listen-cap.
 ;;;   Group D -- HW-HAL checked-post, admin fence, power-latch lock-order & Path A/B resume interlocks.
 
+(import net_test_helpers :only (ck section sum-at))
 (import str :as s)
 (import result :as res)
 (import os_fs_log :as fsl)
@@ -41,28 +42,6 @@
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Harness & Builders
 ;; ---------------------------------------------------------------------------
-
-;; Build a named boolean check record.
-(def- ck ((name str) (okp bool)) -> (pair str bool) (cons name okp))
-
-;; Count failures in cs, printing each failing check to stderr.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond
-    ((null cs) fails)
-    ((cdr (car cs)) (tally sect (cdr cs) fails))
-    (t (progn
-         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
-         (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Report one check section and return (vec total-checks failed-checks).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
-
-;; Sum element idx across all vectors in rs.
-(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
 
 ;; True iff Result is Ok.
 (def- res-ok-p ((r (res/Result any any))) -> bool

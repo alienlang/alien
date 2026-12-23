@@ -7,7 +7,7 @@
 ;;;      `>= 0.99` F1) and `16/32/48 kHz` (`<= 0.02` speech MAE, `<= 0.005` sil MAE, `<= 0.04` trans MAE,
 ;;;      `>= 0.98` F1) on BOTH `fused` and `unfused`, plus irregular split & `speech->sil->speech` recovery.
 ;;;   4. Full `W10b_full` (`16/32/48 kHz`, `fused` + `unfused`) vs pinned upstream WebRTC `AudioProcessing`
-;;;      (`NS kHigh + AGC2`, exact §3.2 config + impulse latency + `0x3F666665`/`0x3F666666` boundary trace +
+;;;      (`NS kHigh + AGC2`, exact Section 3.2 config + impulse latency + `0x3F666665`/`0x3F666666` boundary trace +
 ;;;      `>= 98%` overall / `>= 95%` transition agreement + `<= 0.35 dB` gain MAE + `>= 35 dB` all-frame /
 ;;;      `>= 45 dB` matched SNR).
 ;;;   5. 0-ULP AArch64 NEON (`qemu-aarch64`) & Wasm32 (`node`) parity + head-to-head latency report.
@@ -26,6 +26,8 @@
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
+(import audio_rt_test_helpers :only (c-io-prelude))
+(import audio_rt_host_helpers :only (repo-root find-qemu))
 
 ;; Locate staged upstream `webrtc-audio-processing-1.3` source tree, or nil if absent.
 (def- find-webrtc-src () -> (? str) (!fs-ro !exec)
@@ -46,13 +48,6 @@
       ((and (not (equal env "")) (sh/file-p (sh/path-join env lib-rel))) env)
       ((sh/file-p (sh/path-join sib lib-rel)) sib)
       (t nil))))
-
-;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
-(def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
-         (home (or (sh/getenv "HOME") ""))
-         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
-    (cond ((not (equal q1 "")) q1) ((and (not (equal hq "")) (sh/file-p hq)) hq) (t nil))))
 
 ;; Emit C11 source for `p` to `path`, renaming its C symbol prefix from `old-p` to `new-p` if requested.
 (def- emit-c ((p sc/Program) (path str) (old-p str) (new-p str)) -> i64 !fs
@@ -531,15 +526,7 @@
 (def- a64-drv-src ((a64-p bool) (fused-p bool)) -> str
   (cat
     "#include <stdint.h>\n"
-    (if a64-p
-      (cat
-        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
-        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
-        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
-        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
-        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
-        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
-      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")
+    (c-io-prelude a64-p)
     "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
     "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
     "static void dump(const char *t,const float *a,int n){puts0(t);for(int i=0;i<n;i++){uint32_t u;__builtin_memcpy(&u,&a[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");}\n"
@@ -663,11 +650,6 @@
            (op (sh/path-join tdir (cat (nth 1 sp) ".o")))
            (_ (emit-c (nth 0 sp) cp (nth 2 sp) (nth 3 sp))))
       (emit-spec-loop tdir (cdr specs) (cons cp srcs) (cons op objs)))))
-
-;; Resolve repository root via `ALIEN_AUDIO_RT_ROOT` (set by `run_audio_rt_tests.aln`), falling back to CWD.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
 
 ;; Verify upstream `wsrc` closure via `bench/audio_rt/fetch_webrtc.aln --verify-only` and check `wbld` ownership (H1).
 (def- verify-webrtc-provenance ((wsrc str) (wbld str)) -> bool (!io !fs-ro !exec)

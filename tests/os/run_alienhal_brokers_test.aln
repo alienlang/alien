@@ -11,6 +11,7 @@
 ;;;   6. Power admit/commit (Roots 20-21), HalReg fencing (incl. DEAD/PH-ENABLING), immediate fallback, takeover & x86 callbacks.
 ;;;   7. Deterministic 200-step fuzz over TimeBroker and PowerBroker + HalReg with visit and success coverage.
 
+(import os_test_helpers :only (ck lcg section sum-sections))
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -23,26 +24,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Check and fixture helpers
 ;; ---------------------------------------------------------------------------
-
-;; One named check.
-(def- ck ((name str) (okp bool)) -> (pair str bool)
-  (cons name okp))
-
-;; Count failures of checks cs, printing each failing name.
-(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
-  (cond ((null cs) fails)
-        ((cdr (car cs)) (tally sect (cdr cs) fails))
-        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
-
-;; Run one section, print its summary line and return (checks fails).
-(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
-  (let ((f (tally name cs 0)))
-    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
-    (vec (length cs) f)))
-
-;; Linear congruential step modulo 2^31.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; True iff Result r is Err with code c.
 (def- err-code-p ((r (res/Result any str)) (c str)) -> bool
@@ -1784,34 +1765,31 @@
                    (ht/drvstep-done xs-short) (equal (ht/dev-outcome-token (ht/drvstep-out xs-short)) "ERR_STATE")
                    (ht/drvstep-done xs-fbo) (equal (ht/dev-outcome-token (ht/drvstep-out xs-fbo)) "ERR_NOSYS"))))))
 
-;; Sum column idx across a list of (checks fails) vectors.
-(def- sum-col ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
-  (if (null rs) acc (sum-col (cdr rs) idx (fx+ acc (at (car rs) idx)))))
-
 ;; Run all sections and exit non-zero on any failure.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
-  (let* ((r1a (section "1a. mono clock" (test-mono-clock)))
-         (r1b (section "1b. clock transducers" (test-clock-transducers)))
-         (r2a (section "2a. wall time, C.6 & Roots 9/12/13" (test-wall-time-a)))
-         (r2b (section "2b. floor persistence, coarse & holdover" (test-wall-time-b)))
-         (r3a (section "3a. AOSTP1 golden, B.3 & class isolation" (test-time-page-a)))
-         (r3b (section "3b. split-write guards, recovery & seqlock" (test-time-page-b)))
-         (r4 (section "4. TimeCap & Root 28 consent" (test-time-caps-and-consent)))
-         (r5a (section "5a. watchdog clients, trial & heartbeats" (test-watchdog-and-trial-a)))
-         (r5b (section "5b. post-trial pet, C2, A M8 & readback=nil" (test-watchdog-and-trial-b)))
-         (r5c (section "5c. SBSA watchdog leaf parity" (test-sbsa-goldens)))
-         (r5d (section "5d. wdt boot/dev binding, window & abort" (test-wdt-binding-and-abort)))
-         (r5e (section "5e. wdt WCV coherence, freshness, unwired & 2Hz" (test-wdt-coherence-and-unwired)))
-         (r5f (section "5f. wdt anti-re-anchor, phase & exact tick cap" (test-wdt-freshness-and-phase)))
-         (r6a (section "6a. PetLock, admit & fencing matrix" (test-power-admit-commit-a)))
-         (r6b (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b)))
-         (r6c (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens)))
-         (r7 (section "7. deterministic fuzz" (test-fuzz)))
-         (r8 (section "8. Typed Alien-S D4b AOSTP1 seqlock native leg" (test-s2-aostp1-seqlock)))
-         (r9 (section "9. time & power 61-bit/div0/OOB/seqlock hardening" (test-time-power-hardening)))
-         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r5f r6a r6b r6c r7 r8 r9))
-         (tot (sum-col rs 0 0))
-         (fail (sum-col rs 1 0)))
+  (let* ((summary (sum-sections
+                 (list
+                   (section "1a. mono clock" (test-mono-clock))
+                   (section "1b. clock transducers" (test-clock-transducers))
+                   (section "2a. wall time, C.6 & Roots 9/12/13" (test-wall-time-a))
+                   (section "2b. floor persistence, coarse & holdover" (test-wall-time-b))
+                   (section "3a. AOSTP1 golden, B.3 & class isolation" (test-time-page-a))
+                   (section "3b. split-write guards, recovery & seqlock" (test-time-page-b))
+                   (section "4. TimeCap & Root 28 consent" (test-time-caps-and-consent))
+                   (section "5a. watchdog clients, trial & heartbeats" (test-watchdog-and-trial-a))
+                   (section "5b. post-trial pet, C2, A M8 & readback=nil" (test-watchdog-and-trial-b))
+                   (section "5c. SBSA watchdog leaf parity" (test-sbsa-goldens))
+                   (section "5d. wdt boot/dev binding, window & abort" (test-wdt-binding-and-abort))
+                   (section "5e. wdt WCV coherence, freshness, unwired & 2Hz" (test-wdt-coherence-and-unwired))
+                   (section "5f. wdt anti-re-anchor, phase & exact tick cap" (test-wdt-freshness-and-phase))
+                   (section "6a. PetLock, admit & fencing matrix" (test-power-admit-commit-a))
+                   (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b))
+                   (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens))
+                   (section "7. deterministic fuzz" (test-fuzz))
+                   (section "8. Typed Alien-S D4b AOSTP1 seqlock native leg" (test-s2-aostp1-seqlock))
+                   (section "9. time & power 61-bit/div0/OOB/seqlock hardening" (test-time-power-hardening)))))
+         (tot (at summary 0))
+         (fail (at summary 1)))
     (print "[SKIP] multi-core weak-memory ARM64 seqlock hardware race leg: requires native SMP Arm64 hardware")
     (print (cat "=== run_alienhal_brokers_test: " (str tot) " checks, " (str fail) " failed ==="))
     (if (fx= fail 0) 0 1)))
