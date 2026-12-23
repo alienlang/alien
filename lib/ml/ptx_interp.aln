@@ -12,7 +12,7 @@
   (import ml.simt_sim :as sim)
   (import ml.ptx_parse :as pp)
   (import ml.ptx_emit :as pe)
-  (export ptx-parse ptx-launch ptx-launch-for-kernel ptx-arg-ptr)
+  (export ptx-parse ptx-launch ptx-launch-for-kernel ptx-arg-ptr ptx-arg-slice-off)
 
   ;; --- Public parse delegation ---
 
@@ -22,7 +22,7 @@
   ;; --- Internal structs for global memory and per-lane execution state ---
 
   (struct GMemBuf
-    (id i64) (orig-id i64) (elem-ty sym) (n-elems i64) (bytes any))
+    (id i64) (orig-id i64) (elem-ty sym) (n-elems i64) (pad i64) (bytes any))
 
   (struct Lane
     (pc i64) (done-p bool) (wait-bar-p bool) (wait-shfl-p bool) (regs any))
@@ -216,9 +216,13 @@
   (def ptx-arg-ptr ((buf sim/SimBuf)) -> (list any)
     (list 'ptx-ptr (sim/simbuf-elem-ty buf) buf))
 
-  ;; Binds a buffer pointer and, for slices only, the element count.
-  (def- bind-buffer-param ((pmap any) (name str) (p-len any) (bid i64) (n i64)) -> any
-    (let ((m (put pmap name (num/u64-make 0 bid))))
+  ;; Binds a SimBuf as a GIR slice whose base address has leading byte offset byte-off (for testing unaligned views).
+  (def ptx-arg-slice-off ((ty sym) (buf sim/SimBuf) (byte-off i64)) -> (list any)
+    (list 'sim-slice-off ty (cons buf byte-off)))
+
+  ;; Binds a buffer pointer (at byte offset byte-off) and, for slices only, the element count.
+  (def- bind-buffer-param ((pmap any) (name str) (p-len any) (bid i64) (n i64) (byte-off i64)) -> any
+    (let ((m (put pmap name (num/u64-make byte-off bid))))
       (if p-len (put m (pp/ptxparam-name p-len) (num/u64-from-fixnum n)) m)))
 
   ;; Binds PTX kernel params against positional slice, pointer, or scalar args.
@@ -237,7 +241,7 @@
            (cons 'err "PTX launch: p__err_flag must be a 64-bit integer param"))
           ((equal pname "p__err_flag")
            (let* ((eid (fx* next-id 1048576))
-                  (ebuf (make-gmembuf eid -1 'u32 1 (pvec-fill 4 0 (pvec-empty))))
+                  (ebuf (make-gmembuf eid -1 'u32 1 0 (pvec-fill 4 0 (pvec-empty))))
                   (pmap1 (put pmap pname (num/u64-make 0 eid))) (gmem1 (put gmem eid ebuf)))
              (bind-params (cdr params) args (fx+ next-id 1) pmap1 gmem1 alias-map seen slice-names eid)))
           ((null args) (cons 'err "PTX launch: too few arguments"))
@@ -250,35 +254,46 @@
                      (not (and (sim/simbuf-p (nth 2 arg)) (wide-param-p p) (wide-param-p (cadr params)))))
                 (cons 'err (cat "PTX launch: slice argument for " pname
                                 " needs a SimBuf and 64-bit integer ptr/len params")))
-               ((and (eq tag 'sim-slice) (null (cdr params)))
+               ((and (or (eq tag 'sim-slice) (eq tag 'sim-slice-off)) (null (cdr params)))
                 (cons 'err "PTX launch: missing slice length param"))
+               ((and (eq tag 'sim-slice-off)
+                     (not (and (pairp (nth 2 arg)) (sim/simbuf-p (car (nth 2 arg))) (fixnump (cdr (nth 2 arg)))
+                               (fx>= (cdr (nth 2 arg)) 0) (fx<= (cdr (nth 2 arg)) 1073741824)
+                               (wide-param-p p) (wide-param-p (cadr params)))))
+                (cons 'err (cat "PTX launch: malformed offset slice argument for " pname)))
                ((and (eq tag 'ptx-ptr) (not (and (sim/simbuf-p (nth 2 arg)) (wide-param-p p))))
                 (cons 'err (cat "PTX launch: pointer argument for " pname
                                 " needs a SimBuf and 64-bit integer ptr param")))
-               ((or (eq tag 'sim-slice) (eq tag 'ptx-ptr))
-                (let* ((slice-p (eq tag 'sim-slice))
+               ((or (eq tag 'sim-slice) (eq tag 'sim-slice-off) (eq tag 'ptx-ptr))
+                (let* ((slice-p (or (eq tag 'sim-slice) (eq tag 'sim-slice-off)))
                        (p-len (if slice-p (cadr params) nil))
                        (rest (if slice-p (cddr params) (cdr params)))
-                       (buf (nth 2 arg))
+                       (buf (if (eq tag 'sim-slice-off) (car (nth 2 arg)) (nth 2 arg)))
+                       (byte-off (if (eq tag 'sim-slice-off) (cdr (nth 2 arg)) 0))
                        (orig-id (sim/simbuf-id buf))
                        (bdata (sim/simbuf-data buf))
                        (ety (sim/simbuf-elem-ty buf))
                        (n (pvec-len bdata))
                        (base-name (strip-ptr-param-name pname))
                        (existing-bid
-                         (if (fx>= orig-id 0) (if (has alias-map orig-id) (get alias-map orig-id) -1)
+                         (if (fx>= orig-id 0)
+                           (if (has alias-map orig-id) (get alias-map orig-id) -1)
                            (find-auto-bid seen bdata))))
                   (if (not (fx= existing-bid -1))
                     (let ((gb (get gmem existing-bid)))
-                      (if (or (not (eq (gmembuf-elem-ty gb) ety)) (not (fx= (gmembuf-n-elems gb) n)))
-                        (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch")
-                        (let ((pmap1 (bind-buffer-param pmap pname p-len existing-bid n)))
-                          (bind-params rest (cdr args) next-id pmap1 gmem alias-map seen
-                                       (cons (cons base-name existing-bid) slice-names)
-                                       err-id))))
+                      (cond
+                        ((or (not (eq (gmembuf-elem-ty gb) ety)) (not (fx= (gmembuf-n-elems gb) n)))
+                         (cons 'err "PTX launch: aliased SimBuf elem-ty or length mismatch"))
+                        ((not (fx= (gmembuf-pad gb) byte-off))
+                         (cons 'err "PTX launch: aliased offset views of the same SimBuf with distinct byte offsets are not supported"))
+                        (t
+                         (let ((pmap1 (bind-buffer-param pmap pname p-len existing-bid n byte-off)))
+                           (bind-params rest (cdr args) next-id pmap1 gmem alias-map seen
+                                        (cons (cons base-name existing-bid) slice-names)
+                                        err-id)))))
                     (let* ((bid (fx* next-id 1048576))
-                           (gbuf (make-gmembuf bid orig-id ety n (simbuf-to-bytes buf)))
-                           (pmap1 (bind-buffer-param pmap pname p-len bid n))
+                           (gbuf (make-gmembuf bid orig-id ety n byte-off (simbuf-to-bytes buf)))
+                           (pmap1 (bind-buffer-param pmap pname p-len bid n byte-off))
                            (gmem1 (put gmem bid gbuf))
                            (alias1 (if (fx>= orig-id 0) (put alias-map orig-id bid) alias-map))
                            (seen1 (if (fx< orig-id 0) (cons (cons bdata bid) seen) seen)))
@@ -413,6 +428,58 @@
     (or (eq ty 'u8) (eq ty 'b8) (eq ty 'u16) (eq ty 'f32) (eq ty 'f64) (eq ty 's32) (eq ty 'u32)
         (eq ty 'b32) (eq ty 's64) (eq ty 'u64) (eq ty 'b64)))
 
+  ;; Reads w contiguous elements of 4-byte type ty from global memory with strict (4*w)-byte alignment.
+  (def- gmem-load-vec ((gmem any) (addr any) (ty sym) (w i64)) -> (pair sym any)
+    (let ((eb (ty-byte-width ty)))
+      (cond
+        ((not (and (mem-ty-p ty) (fx= eb 4))) (cons 'err (cat "PTX global vec load: unsupported type " (str ty))))
+        ((not (pairp addr)) (cons 'err "PTX global vec load: address must be 64-bit"))
+        (t
+         (let* ((bid (num/u64-hi addr)) (off (num/u64-lo addr)) (tot (fx* eb w)))
+           (if (not (has gmem bid)) (cons 'err "PTX global vec load: invalid buffer address")
+             (let* ((gb (get gmem bid)) (bytes (gmembuf-bytes gb)) (rel (fx- off (gmembuf-pad gb))))
+               (cond
+                 ((not (fx= (fxand off (fx- tot 1)) 0)) (cons 'err "PTX global vec load: misaligned address"))
+                 ((or (fx< rel 0) (fx> (fx+ rel tot) (pvec-len bytes))) (cons 'err "PTX global vec load: out of bounds"))
+                 (t (cons 'ok (gmem-read-vec-loop bytes rel eb ty w 0 nil)))))))))))
+
+  ;; Reads w consecutive elements from bytes at off + k*eb.
+  (def- gmem-read-vec-loop ((bytes any) (off i64) (eb i64) (ty sym) (w i64) (k i64) (acc (list any))) -> (list any)
+    (if (fx>= k w) (reverse acc)
+      (gmem-read-vec-loop bytes off eb ty w (fx+ k 1) (cons (mem-read-ty bytes (fx+ off (fx* k eb)) ty) acc))))
+
+  ;; Stores w contiguous elements of 4-byte type ty into global memory with strict (4*w)-byte alignment.
+  (def- gmem-store-vec ((gmem any) (addr any) (ty sym) (w i64) (vals (list any))) -> (pair sym any)
+    (let ((eb (ty-byte-width ty)))
+      (cond
+        ((not (and (mem-ty-p ty) (fx= eb 4))) (cons 'err (cat "PTX global vec store: unsupported type " (str ty))))
+        ((not (pairp addr)) (cons 'err "PTX global vec store: address must be 64-bit"))
+        (t
+         (let* ((bid (num/u64-hi addr)) (off (num/u64-lo addr)) (tot (fx* eb w)))
+           (if (not (has gmem bid)) (cons 'err "PTX global vec store: invalid buffer address")
+             (let* ((gb (get gmem bid)) (bytes (gmembuf-bytes gb)) (rel (fx- off (gmembuf-pad gb))))
+               (cond
+                 ((not (fx= (fxand off (fx- tot 1)) 0)) (cons 'err "PTX global vec store: misaligned address"))
+                 ((or (fx< rel 0) (fx> (fx+ rel tot) (pvec-len bytes))) (cons 'err "PTX global vec store: out of bounds"))
+                 (t
+                  (let ((bytes1 (gmem-write-vec-loop bytes rel eb ty vals 0)))
+                    (cons 'ok (put gmem bid (gmembuf-with-bytes gb bytes1)))))))))))))
+
+  ;; Writes vals into bytes at off + k*eb.
+  (def- gmem-write-vec-loop ((bytes any) (off i64) (eb i64) (ty sym) (vals (list any)) (k i64)) -> any
+    (if (null vals) bytes
+      (gmem-write-vec-loop (mem-write-ty bytes (fx+ off (fx* k eb)) ty (car vals)) off eb ty (cdr vals) (fx+ k 1))))
+
+  ;; Writes a list of values into destination register operands dops of a reg-vec.
+  (def- set-reg-vec-vals ((regs any) (dops (list any)) (vals (list any))) -> any
+    (if (null dops) regs
+      (set-reg-vec-vals (pvec-set regs (cadr (car dops)) (car vals)) (cdr dops) (cdr vals))))
+
+  ;; Evaluates all register operands of a reg-vec under type ty.
+  (def- eval-reg-vec-vals ((ctx any) (tid i64) (regs any) (sops (list any)) (ty sym) (acc (list any))) -> (list any)
+    (if (null sops) (reverse acc)
+      (eval-reg-vec-vals ctx tid regs (cdr sops) ty (cons (eval-op ctx tid regs (car sops) ty) acc))))
+
   ;; Loads a typed value from global memory at synthetic 64-bit address addr.
   (def- gmem-load ((gmem any) (addr any) (ty sym)) -> (pair sym any)
     (cond
@@ -423,11 +490,11 @@
               (off (num/u64-lo addr)) (w (ty-byte-width ty)))
          (if (not (has gmem bid)) (cons 'err "PTX global load: invalid buffer address")
            (let* ((gb (get gmem bid))
-                  (bytes (gmembuf-bytes gb)))
+                  (bytes (gmembuf-bytes gb)) (rel (fx- off (gmembuf-pad gb))))
              (cond
                ((not (fx= (fxand off (fx- w 1)) 0)) (cons 'err "PTX global load: misaligned address"))
-               ((or (fx< off 0) (fx> (fx+ off w) (pvec-len bytes))) (cons 'err "PTX global load: out of bounds"))
-               (t (cons 'ok (mem-read-ty bytes off ty))))))))))
+               ((or (fx< rel 0) (fx> (fx+ rel w) (pvec-len bytes))) (cons 'err "PTX global load: out of bounds"))
+               (t (cons 'ok (mem-read-ty bytes rel ty))))))))))
 
   ;; Stores a typed value to global memory at synthetic 64-bit address addr.
   (def- gmem-store ((gmem any) (addr any) (ty sym) (val any)) -> (pair sym any)
@@ -439,12 +506,12 @@
               (off (num/u64-lo addr)) (w (ty-byte-width ty)))
          (if (not (has gmem bid)) (cons 'err "PTX global store: invalid buffer address")
            (let* ((gb (get gmem bid))
-                  (bytes (gmembuf-bytes gb)))
+                  (bytes (gmembuf-bytes gb)) (rel (fx- off (gmembuf-pad gb))))
              (cond
                ((not (fx= (fxand off (fx- w 1)) 0)) (cons 'err "PTX global store: misaligned address"))
-               ((or (fx< off 0) (fx> (fx+ off w) (pvec-len bytes))) (cons 'err "PTX global store: out of bounds"))
+               ((or (fx< rel 0) (fx> (fx+ rel w) (pvec-len bytes))) (cons 'err "PTX global store: out of bounds"))
                (t
-                (let* ((bytes1 (mem-write-ty bytes off ty val))
+                (let* ((bytes1 (mem-write-ty bytes rel ty val))
                        (gb1 (gmembuf-with-bytes gb bytes1)))
                   (cons 'ok (put gmem bid gb1)))))))))))
 
@@ -938,11 +1005,23 @@
            (if (eq ty 'invalid) (cons 'err (cat "PTX unsupported mov type: " op))
              (advance-reg ((dst (car args)) (val (eval-op ctx tid regs (cadr args) ty)))
                pc regs dst val smem gmem))))
+        ((or (str-starts-with op "ld.global.v2.") (str-starts-with op "ld.global.v4."))
+         (let* ((w (if (str-starts-with op "ld.global.v4.") 4 2)) (dst (car args))
+                (ty (parse-ty-suffix (sub op 13 (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
+                (res (gmem-load-vec gmem addr ty w)))
+           (if (eq (car res) 'err) res
+             (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil (set-reg-vec-vals regs (cadr dst) (cdr res))) smem gmem)))))
         ((str-starts-with op "ld.global.")
          (let* ((dst (car args)) (ty-at (if (str-starts-with op "ld.global.nc.") 13 10))
                 (ty (parse-ty-suffix (sub op ty-at (len op)))) (addr (gmem-addr-from-op regs (cadr args)))
                 (res (gmem-load gmem addr ty)))
            (if (eq (car res) 'err) res (advance-reg () pc regs dst (cdr res) smem gmem))))
+        ((or (str-starts-with op "st.global.v2.") (str-starts-with op "st.global.v4."))
+         (let* ((w (if (str-starts-with op "st.global.v4.") 4 2))
+                (ty (parse-ty-suffix (sub op 13 (len op)))) (addr (gmem-addr-from-op regs (car args)))
+                (vals (eval-reg-vec-vals ctx tid regs (cadr (cadr args)) ty nil))
+                (res (gmem-store-vec gmem addr ty w vals)))
+           (if (eq (car res) 'err) res (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem (cdr res))))))
         ((str-starts-with op "st.global.")
          (let* ((ty (parse-ty-suffix (sub op 10 (len op))))
                 (addr (gmem-addr-from-op regs (car args))) (val (eval-op ctx tid regs (cadr args) ty))
@@ -1356,8 +1435,12 @@
               (reg-vec-n-p (nth 2 args) 2) (reg-vec-n-p (nth 3 args) 4)))
         ((str-starts-with op "shfl.sync.") (and (fx<= n 5) (dst-srcs-ok-p args 2)))
         ((str-starts-with op "ld.param.") (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'param)))
+        ((or (str-starts-with op "ld.global.v2.") (str-starts-with op "ld.global.v4."))
+         (and (fx= n 2) (reg-vec-n-p (car args) (if (str-starts-with op "ld.global.v4.") 4 2)) (mem-op-p (cadr args))))
         ((or (str-starts-with op "ld.global.") (str-starts-with op "ld.shared."))
          (and (fx= n 2) (tag-op-p (car args) 'reg) (mem-op-p (cadr args))))
+        ((or (str-starts-with op "st.global.v2.") (str-starts-with op "st.global.v4."))
+         (and (fx= n 2) (mem-op-p (car args)) (reg-vec-n-p (cadr args) (if (str-starts-with op "st.global.v4.") 4 2))))
         ((or (str-starts-with op "st.global.") (str-starts-with op "st.shared."))
          (and (fx= n 2) (mem-op-p (car args)) (src-op-p (cadr args))))
         ((equal op "mov.b64")

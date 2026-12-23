@@ -794,6 +794,14 @@
             (if (not (len1-p args)) (err "len requires 1 argument")
               (let ((pr (lookup-global-slice ctx (car args) "len")))
                 (if (not (ok-p pr)) pr (ok (list nil (ir/e-slice-len (ir/girparam-name (cdr pr))) nid t))))))
+           ((eq hd 'slice-aligned-p)
+            (if (not (len2-p args)) (err "slice-aligned-p requires 2 arguments: (slice-aligned-p slice align)")
+              (let ((pr (lookup-global-slice ctx (car args) "slice-aligned-p"))
+                    (al (cadr args)))
+                (cond
+                  ((not (ok-p pr)) pr)
+                  ((not (ir/vec-align-ok-p al)) (err "slice-aligned-p align must be 4, 8, or 16"))
+                  (t (ok (list nil (ir/e-slice-aligned (ir/girparam-name (cdr pr)) al) nid t)))))))
            ((eq hd 'atomic-add)
             (let ((ar (lower-atomic-parts ctx env nid args)))
               (if (not (ok-p ar)) ar
@@ -1010,6 +1018,69 @@
                              (ok (list (rope-cat (nth 0 sb) (rope-one (,ctor target-name ety (nth 1 sb) v-e)))
                                        (nth 2 sb))))))))))))))))
 
+  ;; Resolves w distinct mutable local destination variables of type vty for load-v2! / load-v4!.
+  (def- lower-vec-dests ((env any) (syms (list any)) (vty sym) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null syms) (ok (reverse acc))
+      (let ((s (car syms)))
+        (if (not (ident-sym-p s)) (err (cat "load-vec destination must be a variable name: " (format-sexp s)))
+          (let ((entry (map-get-or env s nil)))
+            (cond
+              ((null entry) (err (cat "load-vec destination is undeclared: " (str s))))
+              ((not (eq (nth 0 entry) 'local)) (err (cat "load-vec destination is immutable: " (str s))))
+              ((not (eq (nth 2 entry) vty))
+               (err (cat "load-vec destination type mismatch for " (str s) ": expected " (str vty) ", got " (str (nth 2 entry)))))
+              ((has seen (nth 1 entry)) (err (cat "load-vec duplicate destination variable: " (str s))))
+              (t (lower-vec-dests env (cdr syms) vty (put seen (nth 1 entry) t) (cons (nth 1 entry) acc)))))))))
+
+  ;; Lowers (load-v2! slice idx d0 d1) or (load-v4! slice idx d0 d1 d2 d3).
+  (def- lower-load-vec-stmt ((ctx any) (env any) (nid i64) (args any) (w i64)) -> (pair sym any)
+    (if (not (fx= (length args) (fx+ w 2)))
+      (err (cat "load-v" (str w) "! requires " (str (fx+ w 2)) " arguments"))
+      (let ((pr (lookup-global-slice ctx (car args) (cat "load-v" (str w) "!"))))
+        (if (not (ok-p pr)) pr
+          (let* ((p (cdr pr)) (ety (ir/girparam-elem-ty p)) (vty (girparam-store-ty p)))
+            (if (not (ir/vec-slice-ty-ok-p ety vty))
+              (err (cat "load-v" (str w) "! unsupported slice element type: " (str ety)))
+              (let ((ri (lower-expr ctx env nid (cadr args) 'i64)))
+                (if (not (ok-p ri)) ri
+                  (let* ((pre (nth 0 (cdr ri))) (ie (nth 1 (cdr ri))) (nid1 (nth 2 (cdr ri))))
+                    (if (not (eq (ir/expr-ty ie) 'i64))
+                      (err (cat "load-v" (str w) "! index must be i64, got " (str (ir/expr-ty ie))))
+                      (let ((dr (lower-vec-dests env (cddr args) vty (map) nil)))
+                        (if (not (ok-p dr)) dr
+                          (ok (list (rope-cat pre (rope-one (ir/s-load-global-vec (ir/girparam-name p) vty w ie (cdr dr))))
+                                    nid1))))))))))))))
+
+  ;; Lowers w value expressions of type vty for store-v2! / store-v4!.
+  (def- lower-vec-vals ((ctx any) (env any) (nid i64) (vs (list any)) (vty sym) (pre any) (acc (list any))) -> (pair sym any)
+    (if (null vs) (ok (list pre (reverse acc) nid))
+      (let ((rv (lower-expr ctx env nid (car vs) vty)))
+        (if (not (ok-p rv)) rv
+          (let* ((vp (nth 0 (cdr rv))) (ve (nth 1 (cdr rv))) (nid1 (nth 2 (cdr rv))))
+            (if (not (eq (ir/expr-ty ve) vty))
+              (err (cat "store-vec value type mismatch: expected " (str vty) ", got " (str (ir/expr-ty ve))))
+              (lower-vec-vals ctx env nid1 (cdr vs) vty (rope-cat pre vp) (cons ve acc))))))))
+
+  ;; Lowers (store-v2! slice idx v0 v1) or (store-v4! slice idx v0 v1 v2 v3).
+  (def- lower-store-vec-stmt ((ctx any) (env any) (nid i64) (args any) (w i64)) -> (pair sym any)
+    (if (not (fx= (length args) (fx+ w 2)))
+      (err (cat "store-v" (str w) "! requires " (str (fx+ w 2)) " arguments"))
+      (let ((pr (lookup-mut-global-slice ctx (car args) (cat "store-v" (str w) "!"))))
+        (if (not (ok-p pr)) pr
+          (let* ((p (cdr pr)) (ety (ir/girparam-elem-ty p)) (vty (girparam-store-ty p)))
+            (if (not (ir/vec-slice-ty-ok-p ety vty))
+              (err (cat "store-v" (str w) "! unsupported slice element type: " (str ety)))
+              (let ((ri (lower-expr ctx env nid (cadr args) 'i64)))
+                (if (not (ok-p ri)) ri
+                  (let* ((pre (nth 0 (cdr ri))) (ie (nth 1 (cdr ri))) (nid1 (nth 2 (cdr ri))))
+                    (if (not (eq (ir/expr-ty ie) 'i64))
+                      (err (cat "store-v" (str w) "! index must be i64, got " (str (ir/expr-ty ie))))
+                      (let ((rv (lower-vec-vals ctx env nid1 (cddr args) vty pre nil)))
+                        (if (not (ok-p rv)) rv
+                          (ok (list (rope-cat (nth 0 (cdr rv))
+                                              (rope-one (ir/s-store-global-vec (ir/girparam-name p) vty w ie (nth 1 (cdr rv)))))
+                                    (nth 2 (cdr rv))))))))))))))))
+
   ;; Lowers a single DSL statement into (ok (list stmt-rope next-id)).
   (def- lower-stmt ((ctx any) (env any) (nid i64) (form any)) -> (pair sym any)
     (if (or (not (proper-list-p form)) (null form) (not (symbolp (car form))))
@@ -1047,6 +1118,10 @@
            (lower-store-stmt ctx env nid args "put!" lookup-mut-global-slice
              ir/girparam-name girparam-store-ty i64 ir/s-store-global
              "put! requires 3 arguments: (put! slice idx val)" "put! global slice index must be i64, got "))
+          ((eq hd 'load-v2!) (lower-load-vec-stmt ctx env nid args 2))
+          ((eq hd 'load-v4!) (lower-load-vec-stmt ctx env nid args 4))
+          ((eq hd 'store-v2!) (lower-store-vec-stmt ctx env nid args 2))
+          ((eq hd 'store-v4!) (lower-store-vec-stmt ctx env nid args 4))
           ((eq hd 'shared-put!)
            (lower-store-stmt ctx env nid args "shared-put!" lookup-smem
              ir/girsmem-name ir/girsmem-elem-ty i32 ir/s-store-shared

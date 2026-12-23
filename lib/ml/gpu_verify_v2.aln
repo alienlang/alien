@@ -74,7 +74,7 @@
   ;; so nil fails closed; only e-cvt-fp8x2 slot 4 is optional).
   (def- expr-kids ((e any)) -> (list any)
     (let ((tag (car e)) (n (length e)))
-      (cond ((mem-sym-p tag '(e-lit e-var e-coord e-slice-len)) nil)
+      (cond ((mem-sym-p tag '(e-lit e-var e-coord e-slice-len e-slice-aligned)) nil)
             ((mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared)) (if (fx>= n 4) (list (nth 3 e)) nil))
             ((eq tag 'e-reg-array-get) (if (and (fx>= n 4) (node-p (nth 3 e))) (list (nth 3 e)) nil))
             ((mem-sym-p tag '(e-binop e-atomic-add e-vote-sync e-redux-sync)) (if (fx>= n 5) (list (nth 3 e) (nth 4 e)) nil))
@@ -165,7 +165,7 @@
   ;; Returns t iff e depends only on literals, CTA/grid coordinates, and uniform variables via pure ops.
   (def- expr-uniform-p ((e any) (uv any)) -> bool
     (and (node-p e)
-         (cond ((mem-sym-p (car e) '(e-lit e-slice-len)) t) ((eq (car e) 'e-coord) (coord-uniform-p (nth 2 e)))
+         (cond ((mem-sym-p (car e) '(e-lit e-slice-len e-slice-aligned)) t) ((eq (car e) 'e-coord) (coord-uniform-p (nth 2 e)))
                ((eq (car e) 'e-var) (eq (get-or uv (nth 2 e) nil) t))
                ((mem-sym-p (car e) '(e-unop e-cast e-binop e-fma e-select e-cvt-fp8x2 e-e2m1-decode4 e-e2m1-decode4-lane))
                 (all-uniform-p (expr-kids e) uv))
@@ -177,7 +177,7 @@
   ;; Immutable per-kernel context: target SM number, PTX ISA, target symbol, params, warp alignment,
   ;; O(I)-precomputed per-loop fixpoint fuel ceiling, CTA block dims (bx, by, bz, warps), and remaining dyn SMEM budget.
   (struct V2Ctx (sm i64) (isa i64) (target sym) (pmap any) (warp-ok bool) (max-fuel i64)
-                (bx i64) (by i64) (bz i64) (warps i64) (max-dyn-smem i64))
+                (bx i64) (by i64) (bz i64) (warps i64) (max-dyn-smem i64) (checked bool))
   ;; Threaded walk state: reg-arrays, SMEM (name -> (elem-ty elem-bytes count)), emitted SMEM PTX symbols,
   ;; FP8 use, cp.async abstraction (saturated uncommitted 0/1, in-flight groups capped at 17, min empty
   ;; commits since last copy, CTA-wide pending source slices, uncommitted & per-group destination byte spans,
@@ -420,7 +420,7 @@
           ((not (v2ctx-warp-ok cx)) (cat "T1: " what " requires a non-empty warp-aligned block size")) (t nil)))
   ;; Exact node lengths for fixed-arity GIR expression tags (nil for the variadic or unknown ones).
   (def- expr-arity ((tag sym)) -> any
-    (sym-assoc tag '((e-lit . 3) (e-var . 3) (e-coord . 3) (e-slice-len . 3) (e-unop . 4) (e-cast . 4) (e-binop . 5) (e-fma . 5)
+    (sym-assoc tag '((e-lit . 3) (e-var . 3) (e-coord . 3) (e-slice-len . 3) (e-slice-aligned . 4) (e-unop . 4) (e-cast . 4) (e-binop . 5) (e-fma . 5)
                      (e-select . 5) (e-load-global . 4) (e-load-shared . 4) (e-atomic-add . 5) (e-shfl-down . 4) (e-shfl-xor . 4)
                      (e-reg-array-get . 4) (e-shfl-sync . 7) (e-vote-sync . 5) (e-redux-sync . 5) (e-cvt-fp8x2 . 5)
                      (e-e2m1-decode4 . 3) (e-ld-mem . 6) (e-atom-mem . 8))))
@@ -505,6 +505,11 @@
       ((eq tag 'e-slice-len)
        (cond ((not (eq (nth 1 e) 'i64)) "T1: e-slice-len requires i64 result")
              ((null (slice-of cx (nth 2 e))) "e-slice-len on undeclared slice")
+             (t nil)))
+      ((eq tag 'e-slice-aligned)
+       (cond ((not (eq (nth 1 e) 'bool)) "T1: e-slice-aligned requires bool result")
+             ((null (slice-of cx (nth 2 e))) "e-slice-aligned on undeclared slice")
+             ((not (ir/vec-align-ok-p (nth 3 e))) "T1: e-slice-aligned align must be 4, 8, or 16")
              (t nil)))
       ((eq tag 'e-unop) (unop-err (nth 1 e) (nth 2 e) (nth 3 e)))
       ((eq tag 'e-binop) (binop-err (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
@@ -1078,6 +1083,7 @@
                        ((and (eq tag 's-mma-m16n8k16) (fx= n 5) (plist-p (nth 4 s))) (keys-into (nth 4 s) acc))
                        ((and (eq tag 's-mma-sync) (fx= n 12) (plist-p (nth 9 s))) (keys-into (nth 9 s) acc))
                        ((and (eq tag 's-ldmatrix) (fx= n 6) (plist-p (nth 5 s))) (keys-into (nth 5 s) acc))
+                       ((and (eq tag 's-load-global-vec) (fx= n 6) (plist-p (nth 5 s))) (keys-into (nth 5 s) acc))
                        ((and (eq tag 's-e2m1-decode4) (fx= n 6)) (keys-into (sub-dests (cdr s) nil) acc))
                        ((and (eq tag 's-if) (fx= n 5)) (v2-count-muts (nth 3 s) (v2-count-muts (nth 2 s) acc)))
                        ((and (eq tag 's-while) (fx= n 4)) (v2-count-muts (nth 2 s) acc))
@@ -1162,6 +1168,33 @@
                  (t (cons 'ok (v2state-with-smem-syms (v2state-with-smap st (put (v2state-smap st) nm (list 'untyped 1 0)))
                                                       (put (v2state-smem-syms st) nm t)))))))
         (t (cons 'err "T1: .extern .shared .align must be 16, 128, or 1024")))))
+  ;; Validates s-load-global-vec and s-store-global-vec statements (width in {2, 4}, legal element/value types, unchecked only).
+  (def- v2-check-vec-mem ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)))
+      (if (not (fx= n 6)) (cons 'err (cat "malformed " (str tag)))
+        (let* ((is-ld (eq tag 's-load-global-vec)) (sn (nth 1 s)) (ty (nth 2 s)) (w (nth 3 s))
+               (ie (nth 4 s)) (arg5 (nth 5 s)) (sl (slice-of cx sn)))
+          (cond
+            ((v2ctx-checked cx) (cons 'err (cat "T1: " (str tag) " is not supported in :checked kernels")))
+            ((or (null sl) (and (not is-ld) (not (mut-slice-p cx sn))))
+             (cons 'err (cat (str tag) " on invalid or read-only slice")))
+            ((not (ir/vec-width-ok-p w)) (cons 'err (cat "T1: " (str tag) " width must be 2 or 4")))
+            ((not (ir/vec-slice-ty-ok-p (cdr sl) ty)) (cons 'err (cat "T1: " (str tag) " incompatible slice/value type")))
+            ((not (and (node-p ie) (eq (ety ie) 'i64)))
+             (cons 'err (cat "T1: " (str tag) " index must be i64")))
+            ((and (not is-ld) (not (null (cp-src-hazard-err st sn)))) (cons 'err (cp-src-hazard-err st sn)))
+            (is-ld
+             (let ((er (v2-check-dests cx st arg5 (list ty) w "s-load-global-vec")))
+               (if (not (null er)) (cons 'err er)
+                 (let ((re (v2-check-expr ie cx st)))
+                   (if (eq (car re) 'ok) (cons 'ok (v2-def-vars (cdr re) arg5)) re)))))
+            (t
+             (if (not (and (plist-p arg5) (fx= (length arg5) w) (all-expr-ty-p arg5 ty)))
+               (cons 'err "T1: s-store-global-vec value list length or type mismatch")
+               (v2-check-exprs (cons ie arg5) cx st))))))))
+  ;; Returns t iff every expression in es has GIR type ty.
+  (def- all-expr-ty-p ((es (list any)) (ty sym)) -> bool
+    (cond ((null es) t) ((and (node-p (car es)) (eq (ety (car es)) ty)) (all-expr-ty-p (cdr es) ty)) (t nil)))
   ;; Validates s-e2m1-decode4: exact arity 6, 4 distinct declared mutable f32 locals, u32/b32 packed source.
   (def- v2-check-e2m1 ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (if (not (fx= (length s) 6)) (cons 'err "malformed s-e2m1-decode4")
@@ -1185,6 +1218,7 @@
           ((mem-sym-p tag '(s-mma-sync s-mma-m16n8k16)) (v2-check-mma s cx st))
           ((eq tag 's-ldmatrix) (v2-check-ldmatrix s cx st))
           ((mem-sym-p tag '(s-store-global s-store-shared s-atomic-add-void s-st-mem)) (v2-check-store s cx st))
+          ((mem-sym-p tag '(s-load-global-vec s-store-global-vec)) (v2-check-vec-mem s cx st))
           ((eq tag 's-fence-mem)
            (if (and (fx= n 3) (mem-qual-ok-p 'fence (nth 2 s) (nth 1 s))) (cons 'ok st)
              (cons 'err "T1: illegal s-fence-mem scope or order")))
@@ -1267,7 +1301,7 @@
                           (max-dyn (imax 0 (fx- (nth 1 ti) (if (fx< sb0 0) 0 sb0)))))
                      (v2-check-stmts (ir/girkernel-body k)
                                      (make-v2ctx (nth 2 ti) isa target (nth 0 pr) (and (> bs 0) (= (mod bs 32) 0))
-                                                 mf bx by bz warps max-dyn)
+                                                 mf bx by bz warps max-dyn (ir/girkernel-checked k))
                                      (make-v2state (map) (car smr) (cdr smr) nil nil t2 0 0 16 (map) (map) nil 0 0 nil
                                                    (nth 1 pr) (nth 1 pr) nil (map) (map) nil
                                                    (nth 2 pr) 256 (map) (map) (map))))))))))
