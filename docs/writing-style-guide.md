@@ -32,7 +32,13 @@ Every documentation agent must follow these rules and **update this guide whenev
 ## 2. Timelessness & Big-Picture Developer Metrics
 
 - **Keep `README.md` AND all User Guides strictly timeless:**
-  - Never include Wave/Phase/Cycle/Round numbers, commit hashes, or time-bound sprint dates/updates in prose or headings across `README.md` or any user guide (all canonical user guides: canonical `docs/*.md` guides, `docs/touch.md`, `docs/acr.md`, `docs/multi-target.md`, `docs/language-{intro,guide}.md`, `docs/api-reference.md`, `docs/cli-and-tooling.md`, `docs/concurrency-guide.md`, `docs/benchmarks.md`, `docs/verification-and-security.md`, and `docs/os{,-boot,-desktop,-formal,-networking,-vault,-wireless}.md`; `docs/cryptography.md` follows the same timelessness guideline once cleaned by its owning crypto workstream).
+  - Never include Wave/Phase/Cycle/Round numbers, commit hashes, or time-bound sprint dates/updates in prose
+    or headings across `README.md` or any user guide (all canonical user guides: canonical `docs/*.md`
+    guides, `docs/touch.md`, `docs/acr.md`, `docs/multi-target.md`, `docs/language-{intro,guide}.md`,
+    `docs/api-reference.md`, `docs/cli-and-tooling.md`, `docs/concurrency-guide.md`, `docs/benchmarks.md`,
+    `docs/verification-and-security.md`, and
+    `docs/os{,-boot,-desktop,-formal,-networking,-vault,-wireless}.md`; `docs/cryptography.md` follows the
+    same timelessness guideline once cleaned by its owning crypto workstream).
   - Write strictly in the present tense describing only the latest current state, folding verified results directly into timeless headlines. Prose `Wave`/`Phase`/`Cycle` sprint labels are enforced mechanically by `[README-TIMELESS]` on `README.md` and `[GUIDE-TIMELESS]` across all canonical user guides via `./tools/scripts/sync-doc-links.aln --check` (`docs/cryptography.md` joins `[GUIDE-TIMELESS]` once cleaned by the crypto workstream).
   - Design and campaign docs (`docs/designs/<domain>/*.md`, `docs/designs/compiler/refactoring-plan.md`) may still document design history and wave schedules.
 - **Focus `README.md` on big-picture, end-to-end workloads developers care about:**
@@ -40,12 +46,22 @@ Every documentation agent must follow these rules and **update this guide whenev
   - Keep low-level micro-benchmarks (graph compilation latency, small GEMM/RMSNorm ops, synthetic ping-pong hops, nanosecond forks, Parquet footer reads, internal opcode names, internal `.aln` filenames) in deep subsystem guides and [`benchmarks.md`](benchmarks.md), not `README.md`.
 - **Use concrete comparisons, not win-rate ratios:**
   - Write specific speed, throughput, latency, memory, or size comparisons (*"**6x faster**"*, *"**15x smaller native binary**"*, *"**5.8x lower RAM**"*) instead of win-rate ratios (*"wins 6/7"*).
-  - **Always contextualize numbers relative to the most relevant competition (Mandatory Rule):** Never publish a bare throughput, latency, memory, or binary-size figure without pairing it with the closest competing baseline (or, when no direct rival exists, a concrete hardware/frame budget). For example, write **4,629 MB/s** AES-128-GCM (**1.09x** OpenSSL `4,234 MB/s`, **2.21x** Go `2,097 MB/s`) rather than bare `4,629 MB/s AES-128-GCM`, and **0.21 ms** 10K scroll (**40x** under the **8.33 ms** 120 Hz budget) rather than bare `0.21 ms`. Always **bold** the headline metric and speedup consistently.
+  - **Always contextualize numbers relative to the most relevant competition (Mandatory Rule):** Never
+    publish a bare throughput, latency, memory, or binary-size figure without pairing it with the closest
+    competing baseline (or, when no direct rival exists, a concrete hardware/frame budget). For example,
+    write **4,629 MB/s** AES-128-GCM (**1.09x** OpenSSL `4,234 MB/s`, **2.21x** Go `2,097 MB/s`) rather than
+    bare `4,629 MB/s AES-128-GCM`, and **0.21 ms** 10K scroll (**40x** under the **8.33 ms** 120 Hz budget)
+    rather than bare `0.21 ms`. Always **bold** the headline metric and speedup consistently.
 - **Keep comparisons honest and apples-to-apples:**
   - **Native binary size:** Compare standalone native executables against native executables (C, Go, Rust); never plot VM bytecode (such as Erlang `.beam`) as a bar on a native binary chart. List VM-hosted runtimes separately below a divider.
   - **Extreme scale gaps:** When one baseline is orders of magnitude slower than the rest, describe it verbally rather than distorting a linear chart.
   - **Macro caching:** Keep a crisp 1-line note explaining that compile times are measured post-expansion (cached by content hash so benchmarks never reward bloated hand-unrolled code) and that comparison baselines do not define custom macros.
-  - **Disclose trailing rows honestly (Active WIP vs. proven ceilings):** Never hide benchmark rows where Alien currently trails a baseline, and never frame active in-progress gaps as permanent "Honest tradeoffs" or ceilings. Tag any trailing row that a workstream is still actively closing as **`Active WIP (optimization in progress)`**, reserving permanent tradeoff or ceiling phrasing strictly for disassembly- or counter-proven language-design or hardware/OS ceilings (for example, whole-file mmap without WAL, or hardware AES-NI vs. pure bitsliced crypto).
+  - **Disclose trailing rows honestly (Active WIP vs. proven ceilings):** Never hide benchmark rows where
+    Alien currently trails a baseline, and never frame active in-progress gaps as permanent "Honest
+    tradeoffs" or ceilings. Tag any trailing row that a workstream is still actively closing as
+    **`Active WIP (optimization in progress)`**, reserving permanent tradeoff or ceiling phrasing strictly
+    for disassembly- or counter-proven language-design or hardware/OS ceilings (for example, whole-file mmap
+    without WAL, or hardware AES-NI vs. pure bitsliced crypto).
   - **Freshness:** Re-run the owning benchmark suite in a quiet window and update `bench/**/results*.json`, SVGs, `README.md`, and `docs/benchmarks.md` whenever performance wins land ([`docs/agents/perf.md`](agents/perf.md#6-rigorous-benchmark-fairness--mandatory-same-commit-refresh)).
 
 ## 3. Formatting, Scannability & Mobile-First Markdown
@@ -113,7 +129,11 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 ## 5. Visual Assets, Banners & SVG Chart Grids
 
-- **No stacked text-box, architecture, or scorecard SVGs:** Reserve SVGs strictly for **banners/lockups/icons** and **numeric data charts**. Never bake architecture stacks, layer boxes, or text scorecards into SVG images; render all architecture stacks, layer boxes, and scorecards across every guide as selectable, responsive HTML/Markdown (`<blockquote>` / `<details>` cards + nested bullets) so readers can select, copy, search, and read them cleanly at native font size on both mobile and desktop.
+- **No stacked text-box, architecture, or scorecard SVGs:** Reserve SVGs strictly for
+  **banners/lockups/icons** and **numeric data charts**. Never bake architecture stacks, layer boxes, or
+  text scorecards into SVG images; render all architecture stacks, layer boxes, and scorecards across every
+  guide as selectable, responsive HTML/Markdown (`<blockquote>` / `<details>` cards + nested bullets) so
+  readers can select, copy, search, and read them cleanly at native font size on both mobile and desktop.
 - **Banner wordmark spacing:** Put spaces between distinct English words (`ALIEN BROWSER`, `ALIEN GAMES`, `ALIEN TOUCH`, `ALIEN WEB`, `ALIEN LANGUAGE`), and keep compound product names compact (`ALIENDB`, `ALIENDW`, `ALIENOS`, `ALIEN-ML`).
 - **Uniform style & exact equal heights inside every SVG grid:**
   - Every card in a 2-up or 2x2 grid MUST share the exact same visual system (`viewBox="0 0 386 H"`, `width="390"`, `rx="10"`, `16.5px` title at `y="29.0"`, `13.5px` subtitle/badge using middle-dot `·` rather than `|`, `14.5px` row labels, `11.0px rx="4"` bars or uniform paired bars, and matching Light/Dark `<picture>` palettes).
@@ -155,7 +175,11 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 - **Single owner:** Route all `README.md` content edits and new sections through the documentation maintainer so `README.md` maintains one cohesive voice and tight visual budget (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` marker refreshes).
 - **1-bullet cap per new addition:** Every new benchmark suite, language comparison, or feature highlight earns at most **1 concise bullet** in `README.md`, linking to `docs/benchmarks.md`, `bench/<suite>/README.md`, or the owning pillar guide for full details.
-- **Summarize by range and link out to details (no micro-benchmark walls):** Keep `README.md` benchmark sections scannable using concise high-level ranges (for example, `1.9x-4.0x faster prefill than llama.cpp` or `1.1x-4.3x faster Llama-3 on A100 than PyTorch`) and link to `docs/benchmarks.md`, `bench/<suite>/`, or the owning pillar guide for per-workload rows, thread sweeps, and hardware counters. Do not list long chains of individual micro-benchmark sub-bullets under a single `README.md` heading.
+- **Summarize by range and link out to details (no micro-benchmark walls):** Keep `README.md` benchmark
+  sections scannable using concise high-level ranges (for example, `1.9x-4.0x faster prefill than llama.cpp`
+  or `1.1x-4.3x faster Llama-3 on A100 than PyTorch`) and link to `docs/benchmarks.md`, `bench/<suite>/`, or
+  the owning pillar guide for per-workload rows, thread sweeps, and hardware counters. Do not list long
+  chains of individual micro-benchmark sub-bullets under a single `README.md` heading.
 - **Actively trim as you add:** Whenever adding a new highlight to `README.md`, condense older verbose bullets so overall length stays tight and scannable.
 
 - **No internal shorthand or jargon in public docs or charts:** Keep internal shorthand and sprint/campaign abbreviations (such as sweep-or-ceiling shorthand or internal milestone codes) out of public Markdown docs, changelogs, and SVG labels; write plain English (for example, `sweep-or-ceiling policy` or `Active WIP (optimization in progress)`). Hardware silicon `SoC` (System-on-Chip) is fine where applicable.

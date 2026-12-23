@@ -7,7 +7,14 @@
   </picture>
 </p>
 
-AlienGames is Alien's pure, deterministic, mobile-first 2D and 3D game SDK ([`lib/game/`](../lib/game/)), zero-dependency WebGL2 HDR-bloom Web host ([`ext/game/web/`](../ext/game/web/)), and zero-server WebAssembly showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique SoA simulation kernels ([`lib/game/soa.aln`](../lib/game/soa.aln)), pure-Alien 3D projection and lighting ([`lib/game/math3d.aln`](../lib/game/math3d.aln)), formally verified rollback netcode ([`lib/game/rollback.aln`](../lib/game/rollback.aln)), real-time `audio_rt` WebAudio synthesis, 140/140 Lean 4 formal proofs, and sub-2 ms live mid-gameplay `.aln` code mutation.
+AlienGames is Alien's pure, deterministic, mobile-first 2D and 3D game SDK ([`lib/game/`](../lib/game/)),
+zero-dependency WebGL2 HDR-bloom Web host ([`ext/game/web/`](../ext/game/web/)), and zero-server WebAssembly
+showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import
+WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique
+SoA simulation kernels ([`lib/game/soa.aln`](../lib/game/soa.aln)), pure-Alien 3D projection and lighting
+([`lib/game/math3d.aln`](../lib/game/math3d.aln)), formally verified rollback netcode
+([`lib/game/rollback.aln`](../lib/game/rollback.aln)), real-time `audio_rt` WebAudio synthesis, 140/140 Lean
+4 formal proofs, and sub-2 ms live mid-gameplay `.aln` code mutation.
 
 ---
 
@@ -54,8 +61,22 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `AGST v1` ([`lib/game/agst_frame.aln`](../lib/game/agst_frame.aln), [`lib/game/schema_hash.aln`](../lib/game/schema_hash.aln)): Self-verifying binary snapshot envelope bound by a mechanical SHA-256 schema hash, IEEE CRC-32 trailer, and full game-state domain checks on restore.
 - **Zero-Dependency Web Host (`ext/game/web/`):**
   - [`alien_game_host.mjs`](../ext/game/web/alien_game_host.mjs) (`~11.8 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, unified `AlienCompositeRenderer` (WebGL2 HDR Bloom + Canvas2D HUD + Ghost overlay), boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, zero-server `?agmp=` / `?replay=` URL sharing, and opt-in replay ring log.
-  - [`game_render_gl.mjs`](../ext/game/web/game_render_gl.mjs) (`~9.2 KiB` gzip-9): Thin WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF `AGDL v1` draw shell supporting world-theme aurora backdrops (`op=12`), barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian HDR bloom, and automatic Canvas2D fallback. Frame decoding into packed instance, triangle, and depth passes (plus clear/theme colors and the point light) and the `O(n)` Canvas2D depth-order radix plan run in Pure-Alien [`lib/game/web_core_wasm.aln`](../lib/game/web_core_wasm.aln) (`alien_games_web_core.wasm`, 0 imports); when `webCore` is unavailable or disabled (`ALIEN_DISABLE_WEB_CORE=1`), `AlienCompositeRenderer` degrades cleanly to the Canvas2D renderer with `O(n)` radix depth sorting rather than carrying a duplicate JS WebGL2 decoder.
-  - [`game_audio.mjs`](../ext/game/web/game_audio.mjs) + [`game_audio_worklet.mjs`](../ext/game/web/game_audio_worklet.mjs) + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer emitted directly from [`lib/audio_rt/kernels_w2.aln`](../lib/audio_rt/kernels_w2.aln) ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_wasm.aln) + [`audio_rt.wasm_audit`](../lib/audio_rt/wasm_audit.aln)), with reactive synthwave arpeggiation synced to `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
+  - [`game_render_gl.mjs`](../ext/game/web/game_render_gl.mjs) (`~9.2 KiB` gzip-9): Thin WebGL2 HDR-Bloom +
+    3D-Triangle + Instanced-SDF `AGDL v1` draw shell supporting world-theme aurora backdrops (`op=12`),
+    barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian
+    HDR bloom, and automatic Canvas2D fallback. Frame decoding into packed instance, triangle, and depth
+    passes (plus clear/theme colors and the point light) and the `O(n)` Canvas2D depth-order radix plan run
+    in Pure-Alien [`lib/game/web_core_wasm.aln`](../lib/game/web_core_wasm.aln)
+    (`alien_games_web_core.wasm`, 0 imports); when `webCore` is unavailable or disabled
+    (`ALIEN_DISABLE_WEB_CORE=1`), `AlienCompositeRenderer` degrades cleanly to the Canvas2D renderer with
+    `O(n)` radix depth sorting rather than carrying a duplicate JS WebGL2 decoder.
+  - [`game_audio.mjs`](../ext/game/web/game_audio.mjs) +
+    [`game_audio_worklet.mjs`](../ext/game/web/game_audio_worklet.mjs) + `adsp_game_sfx.unshared.wasm`
+    (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer
+    emitted directly from [`lib/audio_rt/kernels_w2.aln`](../lib/audio_rt/kernels_w2.aln)
+    ([`audio_rt.emit_wasm`](../lib/audio_rt/emit_wasm.aln) +
+    [`audio_rt.wasm_audit`](../lib/audio_rt/wasm_audit.aln)), with reactive synthwave arpeggiation synced to
+    `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
   - [`game_rollback_net.mjs`](../ext/game/web/game_rollback_net.mjs) + `rollback_lab.html` (`/games/rollback-lab/`): Playable dual-peer 16-tick rollback netcode lab (supporting both 2D *Plasma Rift* and 3D *Hyperion 3D v2* via `?game=hyperion_3d`) with simulated latency/packet-loss sliders, bit-exact `AGST v1` convergence hashing, and zero-server WebRTC DataChannel P2P pairing.
   - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 9 games (including *Aether Drift 3D* and *Void Sentinel 3D*) with `AGMP v2` reactive presets (`when`/`cond`/`pulse`/`lerp`/named `(tel ...)`), auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
   - `manifest.webmanifest` + `sw.js`: Zero-dependency offline-first Mobile PWA caching all 9 Wasm32 games, WebGL2 Z-buffer renderer, `AudioWorklet`, and `AGMP v2` compiler for instant offline iOS/Android play.
@@ -77,7 +98,13 @@ The same pure game modules compile directly to native `arm64` object files along
 
 In addition to the local unsigned mutator drawer inside each game, an isolated opt-in runner (generated by [`lib/game/site_gen_remote.aln`](../lib/game/site_gen_remote.aln), deployed at `/games/live-remote/`) supports signed remote `.aln` streams and prompt-driven live mutations without weakening the static `connect-src 'self'` CSP of the main showcase pages:
 
-- **Canonical Ed25519 Signed Framing ([`lib/game/agmp_remote.aln`](../lib/game/agmp_remote.aln), [`ext/game/web/game_remote_stream.mjs`](../ext/game/web/game_remote_stream.mjs), [`tools/scripts/alien-games-mutator-srv.aln`](../tools/scripts/alien-games-mutator-srv.aln)):** Verifies `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src` against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation. Includes an AI Dungeon Master mode that reacts to live telemetry every 3.5 seconds with signed rules.
+- **Canonical Ed25519 Signed Framing ([`lib/game/agmp_remote.aln`](../lib/game/agmp_remote.aln),
+  [`ext/game/web/game_remote_stream.mjs`](../ext/game/web/game_remote_stream.mjs),
+  [`tools/scripts/alien-games-mutator-srv.aln`](../tools/scripts/alien-games-mutator-srv.aln)):** Verifies
+  `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src`
+  against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and
+  strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation. Includes an AI
+  Dungeon Master mode that reacts to live telemetry every 3.5 seconds with signed rules.
 - **Zero-Server Shareable Replay & Live-Mod Links (`ext/game/web/alien_game_host.mjs`):** Encode custom `AGMP v1` rules into `?agmp=` URLs and deterministic input replays into `?replay=` URLs with zero backend servers.
 
 ## Live Mid-Gameplay Code Mutation (`AGMP v1`)
@@ -133,7 +160,25 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Nineteen pure, float-free, zero-import leaf modules ([`lib/game/core_step.aln`](../lib/game/core_step.aln), `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, [`lib/game/agmp_guard.aln`](../lib/game/agmp_guard.aln), `lib/game/rollback.aln`, [`lib/game/math3d_guard.aln`](../lib/game/math3d_guard.aln), [`lib/game/net_frame_guard.aln`](../lib/game/net_frame_guard.aln), [`lib/game/audio_guard.aln`](../lib/game/audio_guard.aln), [`lib/game/cam3d_guard.aln`](../lib/game/cam3d_guard.aln), [`lib/game/lockstep_guard.aln`](../lib/game/lockstep_guard.aln), [`lib/game/agmp_v2_guard.aln`](../lib/game/agmp_v2_guard.aln), [`lib/game/depth3d_guard.aln`](../lib/game/depth3d_guard.aln), [`lib/game/metal_depth_guard.aln`](../lib/game/metal_depth_guard.aln), [`lib/game/remote_agmp_guard.aln`](../lib/game/remote_agmp_guard.aln), [`lib/game/studio_replay_guard.aln`](../lib/game/studio_replay_guard.aln), [`lib/game/wasm_iv32_guard.aln`](../lib/game/wasm_iv32_guard.aln), [`lib/game/wasm_frame_elision_guard.aln`](../lib/game/wasm_frame_elision_guard.aln), [`lib/game/android_jni_guard.aln`](../lib/game/android_jni_guard.aln)) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 ([`bench/verify/game/GameProofs.lean`](../bench/verify/game/GameProofs.lean), checked by [`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln)):
+Nineteen pure, float-free, zero-import leaf modules ([`lib/game/core_step.aln`](../lib/game/core_step.aln),
+`lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`,
+[`lib/game/agmp_guard.aln`](../lib/game/agmp_guard.aln), `lib/game/rollback.aln`,
+[`lib/game/math3d_guard.aln`](../lib/game/math3d_guard.aln),
+[`lib/game/net_frame_guard.aln`](../lib/game/net_frame_guard.aln),
+[`lib/game/audio_guard.aln`](../lib/game/audio_guard.aln),
+[`lib/game/cam3d_guard.aln`](../lib/game/cam3d_guard.aln),
+[`lib/game/lockstep_guard.aln`](../lib/game/lockstep_guard.aln),
+[`lib/game/agmp_v2_guard.aln`](../lib/game/agmp_v2_guard.aln),
+[`lib/game/depth3d_guard.aln`](../lib/game/depth3d_guard.aln),
+[`lib/game/metal_depth_guard.aln`](../lib/game/metal_depth_guard.aln),
+[`lib/game/remote_agmp_guard.aln`](../lib/game/remote_agmp_guard.aln),
+[`lib/game/studio_replay_guard.aln`](../lib/game/studio_replay_guard.aln),
+[`lib/game/wasm_iv32_guard.aln`](../lib/game/wasm_iv32_guard.aln),
+[`lib/game/wasm_frame_elision_guard.aln`](../lib/game/wasm_frame_elision_guard.aln),
+[`lib/game/android_jni_guard.aln`](../lib/game/android_jni_guard.aln)) are mechanically extracted into
+`bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4
+([`bench/verify/game/GameProofs.lean`](../bench/verify/game/GameProofs.lean), checked by
+[`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln)):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.

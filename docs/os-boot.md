@@ -25,7 +25,14 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
   - Manages the 8-slot domain table, 8-frame pool (`.bss.cold`), 8,704-byte pipelined VirtIO-MMIO DMA buffer, boot self-tests (`boot_pte_map` >52-bit PA rejection and `alienfs_crc_selftest` KAT `0xCBF43926`), clean ACPI shutdown (`0x604`), QEMU-only `isa-debug-exit` panic fallback (`0xf4`, rejected by `kvm_boot`), and serial shell.
 - **`examples/alien_os/boot_x64/user_domain.c`, `user_entry.S`, `user_abi.h`:** Bounded ELF64 loader, per-process address spaces and kernel stacks (`.bss.cold`), `SYSCALL`/`SYSRETQ` entry, capability tables, and cooperative dispatch.
 - **`examples/alien_os/boot_x64/user_program.c`, `user_start.S`, `user.ld`, `boot_user_extra.aln`:** Freestanding wrappers for three user ELFs, each linking the verified Typed Alien-S user leaf module (`3/3` `--strict-unpriv` MIR leaves on x86-64 and AArch64) plus `boot_user_extra.aln` (`4/4` `--strict-unpriv` x86-64 MIR leaves for KV request zeroing, demo loop, and pointer checks).
-- **`examples/alien_os/boot_x64/boot_extra_leaves.aln`, `boot_extra_leaves_2.aln`:** Freestanding Typed Alien-S Ring-0 leaves (`99/99` `--strict-unpriv` x86-64 MIR leaves, `boot-extra-leaves.o`) covering the AlienFS v1 replay/codec/table/get/list (256-entry IEEE CRC-32 lookup table `afs_aln_ensure_tab`/`afs_aln_crc32_at`/`afs_aln_crc32_in` and KAT `afs_aln_kat_ok`), user ELF64 planner/loader/mutator/W+X verifier, process/capability/syscall/move-page/trap/CPUID/arch-check leaves, per-process page-table/frame-alloc/user-span/RX-alias/KV-reply checks, kernel W^X page tables, MB2/PVH header/memmap/cmdline validators, TSS64/IDT256/IST/fault-classification leaves, and the guest shell command planner/dispatcher/formatters.
+- **`examples/alien_os/boot_x64/boot_extra_leaves.aln`, `boot_extra_leaves_2.aln`:** Freestanding Typed
+  Alien-S Ring-0 leaves (`99/99` `--strict-unpriv` x86-64 MIR leaves, `boot-extra-leaves.o`) covering the
+  AlienFS v1 replay/codec/table/get/list (256-entry IEEE CRC-32 lookup table
+  `afs_aln_ensure_tab`/`afs_aln_crc32_at`/`afs_aln_crc32_in` and KAT `afs_aln_kat_ok`), user ELF64
+  planner/loader/mutator/W+X verifier, process/capability/syscall/move-page/trap/CPUID/arch-check leaves,
+  per-process page-table/frame-alloc/user-span/RX-alias/KV-reply checks, kernel W^X page tables, MB2/PVH
+  header/memmap/cmdline validators, TSS64/IDT256/IST/fault-classification leaves, and the guest shell
+  command planner/dispatcher/formatters.
 - **`examples/alien_os/boot_x64/alienfs.c`:**
   - Bounded CRC32-checked persistent key-value log backed by the S2 block leaf and `afs_aln_*` Typed Alien-S leaves (with `entries` in `.bss.cold`).
   - Replays the journal in 8 pipelined 8 KiB VirtIO-Blk batches (`os_block_read8k`, one `QueueNotify` per batch) plus one post-replay `os_block_ack_isr` wrapping `boot_blk_ack_isr` (10 MMIO exits total), using a runtime-initialized 256-entry IEEE CRC-32 table (`afs_aln_ensure_tab`/`afs_aln_crc32_at`, + KAT `afs_aln_kat_ok` `0xCBF43926`), 64-bit `afs_aln_zero_bytes`, lazy `high_slot` scans, and a 1-byte `khash` key tag.

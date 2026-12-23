@@ -2,13 +2,28 @@
 
 > **Related docs:** [Language Intro](language-intro.md) | [Language Guide (Full Reference)](language-guide.md) | [API Reference](api-reference.md) | [Rendered Example Views](rendered/README.md) | [App Builder Guide](app-builder.md)
 
-This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable files under [`examples/tutorial/`](../examples/tutorial/). Canonical S-expression `.aln` stays primary throughout; each step pairs the `.aln` source with a writeable, lossless **Alien-H (`.al`)** braces-style view (`build/alien-surface`) plus read-only rendered views in familiar languages (Python, TypeScript, Rust, and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) instead of duplicating the reference manual.
+This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable
+files under [`examples/tutorial/`](../examples/tutorial/). Canonical S-expression `.aln` stays primary
+throughout; each step pairs the `.aln` source with a writeable, lossless **Alien-H (`.al`)** braces-style
+view (`build/alien-surface`) plus read-only rendered views in familiar languages (Python, TypeScript, Rust,
+and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) instead of
+duplicating the reference manual.
 
 ## Prerequisites
 
 - **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle powered by Pure-Alien Wasm32).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tooling/tutorial_examples_test.aln`](../tests/tooling/tutorial_examples_test.aln), also wired into `make examples`).
-- **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert any lesson losslessly (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.al`), convert back with `ALMAP1` source maps (`build/alien-surface to-aln /tmp/01.al --out /tmp/01.aln --sourcemap /tmp/01.al.map`), or compile/run `.al` directly on Linux via `build/alien --file /tmp/01.al --run xa-cli-main` (zero extra syscalls or heap allocations on `.aln` compile paths). See [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln), the [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md), and the Wasm32 browser bridge [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln).
+- **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over
+  S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert
+  any lesson losslessly
+  (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.al`), convert
+  back with `ALMAP1` source maps
+  (`build/alien-surface to-aln /tmp/01.al --out /tmp/01.aln --sourcemap /tmp/01.al.map`), or compile/run
+  `.al` directly on Linux via `build/alien --file /tmp/01.al --run xa-cli-main` (zero extra syscalls or heap
+  allocations on `.aln` compile paths). See
+  [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln), the
+  [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md), and the Wasm32 browser bridge
+  [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln).
 - **Rendered views in 10 syntaxes (Alien-H first):** run `build/alien-render --lang <alien-h|py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.
 - **Note on command output:** `build/alien --run <fn>` prints a `Built <path> (...) in <ms>` line before running and prints the function's return value on the last line (such as `0` in Lessons 2, 3, 5, and 7, or `37040` in Lesson 4); the `# =>` blocks below focus on the program output.
 
@@ -137,7 +152,16 @@ export function xaCliMain(): bigint {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/01_hello_ledger.al) | [Python](rendered/py/examples/tutorial/01_hello_ledger.py) | [JS](rendered/js/examples/tutorial/01_hello_ledger.js) | [TS](rendered/ts/examples/tutorial/01_hello_ledger.ts) | [Rust](rendered/rust/examples/tutorial/01_hello_ledger.rs) | [Go](rendered/go/examples/tutorial/01_hello_ledger.go) | [Erlang](rendered/erlang/examples/tutorial/01_hello_ledger.erl) | [C++](rendered/cpp/examples/tutorial/01_hello_ledger.cpp) | [Swift](rendered/swift/examples/tutorial/01_hello_ledger.swift) | [Kotlin](rendered/kotlin/examples/tutorial/01_hello_ledger.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/01_hello_ledger.al) |
+  [Python](rendered/py/examples/tutorial/01_hello_ledger.py) |
+  [JS](rendered/js/examples/tutorial/01_hello_ledger.js) |
+  [TS](rendered/ts/examples/tutorial/01_hello_ledger.ts) |
+  [Rust](rendered/rust/examples/tutorial/01_hello_ledger.rs) |
+  [Go](rendered/go/examples/tutorial/01_hello_ledger.go) |
+  [Erlang](rendered/erlang/examples/tutorial/01_hello_ledger.erl) |
+  [C++](rendered/cpp/examples/tutorial/01_hello_ledger.cpp) |
+  [Swift](rendered/swift/examples/tutorial/01_hello_ledger.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/01_hello_ledger.kt)
 - **Mental model:** Every expression in Alien is a uniform S-expression `(op arg1 arg2 ...)`, so there is no operator precedence to memorize and `let*` binds immutable values sequentially. Functions are pure by default; `xa-cli-main` explicitly declares `!io` because it calls `print`.
 - **Go deeper:** [Syntax & Reader Rules](language-guide.md#syntax--reader-rules) | [Definitions, Bindings & Control Flow](language-guide.md#definitions-bindings--control-flow) | [CLI & Tooling](cli-and-tooling.md)
 
@@ -359,7 +383,16 @@ pub fn main() -> i64 {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/02_data_and_match.al) | [Python](rendered/py/examples/tutorial/02_data_and_match.py) | [JS](rendered/js/examples/tutorial/02_data_and_match.js) | [TS](rendered/ts/examples/tutorial/02_data_and_match.ts) | [Rust](rendered/rust/examples/tutorial/02_data_and_match.rs) | [Go](rendered/go/examples/tutorial/02_data_and_match.go) | [Erlang](rendered/erlang/examples/tutorial/02_data_and_match.erl) | [C++](rendered/cpp/examples/tutorial/02_data_and_match.cpp) | [Swift](rendered/swift/examples/tutorial/02_data_and_match.swift) | [Kotlin](rendered/kotlin/examples/tutorial/02_data_and_match.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/02_data_and_match.al) |
+  [Python](rendered/py/examples/tutorial/02_data_and_match.py) |
+  [JS](rendered/js/examples/tutorial/02_data_and_match.js) |
+  [TS](rendered/ts/examples/tutorial/02_data_and_match.ts) |
+  [Rust](rendered/rust/examples/tutorial/02_data_and_match.rs) |
+  [Go](rendered/go/examples/tutorial/02_data_and_match.go) |
+  [Erlang](rendered/erlang/examples/tutorial/02_data_and_match.erl) |
+  [C++](rendered/cpp/examples/tutorial/02_data_and_match.cpp) |
+  [Swift](rendered/swift/examples/tutorial/02_data_and_match.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/02_data_and_match.kt)
 - **Mental model:** `(struct Expense ...)` automatically generates `make-expense`, `expense-cat`, `expense-cents`, and `expense-note` without mutating state. `(match ...)` is checked for exhaustiveness at compile time: delete the `((Other _) 0)` arm and the compiler refuses to build until every `Category` variant is handled.
 - **Go deeper:** [Data Types, Generics, `struct`, `data`, and `match`](language-guide.md#data-types-generics-struct-data-and-match)
 
@@ -530,7 +563,16 @@ def main() -> int:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/03_types_and_result.al) | [Python](rendered/py/examples/tutorial/03_types_and_result.py) | [JS](rendered/js/examples/tutorial/03_types_and_result.js) | [TS](rendered/ts/examples/tutorial/03_types_and_result.ts) | [Rust](rendered/rust/examples/tutorial/03_types_and_result.rs) | [Go](rendered/go/examples/tutorial/03_types_and_result.go) | [Erlang](rendered/erlang/examples/tutorial/03_types_and_result.erl) | [C++](rendered/cpp/examples/tutorial/03_types_and_result.cpp) | [Swift](rendered/swift/examples/tutorial/03_types_and_result.swift) | [Kotlin](rendered/kotlin/examples/tutorial/03_types_and_result.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/03_types_and_result.al) |
+  [Python](rendered/py/examples/tutorial/03_types_and_result.py) |
+  [JS](rendered/js/examples/tutorial/03_types_and_result.js) |
+  [TS](rendered/ts/examples/tutorial/03_types_and_result.ts) |
+  [Rust](rendered/rust/examples/tutorial/03_types_and_result.rs) |
+  [Go](rendered/go/examples/tutorial/03_types_and_result.go) |
+  [Erlang](rendered/erlang/examples/tutorial/03_types_and_result.erl) |
+  [C++](rendered/cpp/examples/tutorial/03_types_and_result.cpp) |
+  [Swift](rendered/swift/examples/tutorial/03_types_and_result.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/03_types_and_result.kt)
 - **Mental model:** Alien uses a Rust/Erlang error split: expected domain failures (`empty category tag`, `amount must be positive`) are ordinary pure `Result` values checked by the typechecker, reserving runtime traps for bugs and isolated actor crashes. Flipping on `--strict-types` ensures every top-level function signature is explicit and rejects accidental `any`.
 - **Go deeper:** [Error Handling Model](language-guide.md#error-handling-model-rusterlang-3-layer-split) | [Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 
@@ -635,7 +677,16 @@ export function main(): bigint {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/04_effects_and_caps.al) | [Python](rendered/py/examples/tutorial/04_effects_and_caps.py) | [JS](rendered/js/examples/tutorial/04_effects_and_caps.js) | [TS](rendered/ts/examples/tutorial/04_effects_and_caps.ts) | [Rust](rendered/rust/examples/tutorial/04_effects_and_caps.rs) | [Go](rendered/go/examples/tutorial/04_effects_and_caps.go) | [Erlang](rendered/erlang/examples/tutorial/04_effects_and_caps.erl) | [C++](rendered/cpp/examples/tutorial/04_effects_and_caps.cpp) | [Swift](rendered/swift/examples/tutorial/04_effects_and_caps.swift) | [Kotlin](rendered/kotlin/examples/tutorial/04_effects_and_caps.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/04_effects_and_caps.al) |
+  [Python](rendered/py/examples/tutorial/04_effects_and_caps.py) |
+  [JS](rendered/js/examples/tutorial/04_effects_and_caps.js) |
+  [TS](rendered/ts/examples/tutorial/04_effects_and_caps.ts) |
+  [Rust](rendered/rust/examples/tutorial/04_effects_and_caps.rs) |
+  [Go](rendered/go/examples/tutorial/04_effects_and_caps.go) |
+  [Erlang](rendered/erlang/examples/tutorial/04_effects_and_caps.erl) |
+  [C++](rendered/cpp/examples/tutorial/04_effects_and_caps.cpp) |
+  [Swift](rendered/swift/examples/tutorial/04_effects_and_caps.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/04_effects_and_caps.kt)
 - **Mental model:** Unlike Python, JavaScript, Go, or Rust where any dependency can silently open a socket or read disk, Alien functions have zero ambient authority. If a file compiles under `--caps none`, the compiler guarantees no code path can print, touch files, or open network sockets.
 - **Go deeper:** [Modules & Imports](language-guide.md#modules--imports) | [Effects & Capabilities](language-guide.md#effects--capabilities)
 
@@ -802,7 +853,16 @@ pub fn main() -> i64 {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/05_parallel_and_unique.al) | [Python](rendered/py/examples/tutorial/05_parallel_and_unique.py) | [JS](rendered/js/examples/tutorial/05_parallel_and_unique.js) | [TS](rendered/ts/examples/tutorial/05_parallel_and_unique.ts) | [Rust](rendered/rust/examples/tutorial/05_parallel_and_unique.rs) | [Go](rendered/go/examples/tutorial/05_parallel_and_unique.go) | [Erlang](rendered/erlang/examples/tutorial/05_parallel_and_unique.erl) | [C++](rendered/cpp/examples/tutorial/05_parallel_and_unique.cpp) | [Swift](rendered/swift/examples/tutorial/05_parallel_and_unique.swift) | [Kotlin](rendered/kotlin/examples/tutorial/05_parallel_and_unique.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/05_parallel_and_unique.al) |
+  [Python](rendered/py/examples/tutorial/05_parallel_and_unique.py) |
+  [JS](rendered/js/examples/tutorial/05_parallel_and_unique.js) |
+  [TS](rendered/ts/examples/tutorial/05_parallel_and_unique.ts) |
+  [Rust](rendered/rust/examples/tutorial/05_parallel_and_unique.rs) |
+  [Go](rendered/go/examples/tutorial/05_parallel_and_unique.go) |
+  [Erlang](rendered/erlang/examples/tutorial/05_parallel_and_unique.erl) |
+  [C++](rendered/cpp/examples/tutorial/05_parallel_and_unique.cpp) |
+  [Swift](rendered/swift/examples/tutorial/05_parallel_and_unique.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/05_parallel_and_unique.kt)
 - **Mental model:** `!i64-vec` means "this binding is the sole owner of the buffer", so `i64-vec-set` mutates memory in place with zero copies while preserving functional semantics (using an old handle after consuming it is a compile-time error). Inside `par-let`, read-only borrows (`&i64-vec`) let the runtime evaluate disjoint halves safely in parallel across available cores (or inline when small) with identical deterministic results.
 - **Go deeper:** [Affine Uniqueness (`!T`) & Scoped Arenas](language-guide.md#affine-uniqueness-t--scoped-arenas-with-arena) | [Concurrency Guide](concurrency-guide.md)
 
@@ -940,7 +1000,15 @@ def demo() -> tuple[int, int, int]:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/06_prove_it.al) | [Python](rendered/py/examples/tutorial/06_prove_it.py) | [JS](rendered/js/examples/tutorial/06_prove_it.js) | [TS](rendered/ts/examples/tutorial/06_prove_it.ts) | [Rust](rendered/rust/examples/tutorial/06_prove_it.rs) | [Go](rendered/go/examples/tutorial/06_prove_it.go) | [Erlang](rendered/erlang/examples/tutorial/06_prove_it.erl) | [C++](rendered/cpp/examples/tutorial/06_prove_it.cpp) | [Swift](rendered/swift/examples/tutorial/06_prove_it.swift) | [Kotlin](rendered/kotlin/examples/tutorial/06_prove_it.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/06_prove_it.al) |
+  [Python](rendered/py/examples/tutorial/06_prove_it.py) |
+  [JS](rendered/js/examples/tutorial/06_prove_it.js) | [TS](rendered/ts/examples/tutorial/06_prove_it.ts) |
+  [Rust](rendered/rust/examples/tutorial/06_prove_it.rs) |
+  [Go](rendered/go/examples/tutorial/06_prove_it.go) |
+  [Erlang](rendered/erlang/examples/tutorial/06_prove_it.erl) |
+  [C++](rendered/cpp/examples/tutorial/06_prove_it.cpp) |
+  [Swift](rendered/swift/examples/tutorial/06_prove_it.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/06_prove_it.kt)
 - **Mental model:** Inline contracts prove both business invariants (`safe-remaining` can never underflow below `0` for any `budget >= 0`) and machine-level safety (`sum-tiers` always terminates via `decreases n` and never overflows 61-bit `i64` for `0 <= n <= 1000`). When you need an external proof assistant check, `alien --verify` extracts the exact same file to Lean 4 with zero drift.
 - **Go deeper:** [Verification & Security](verification-and-security.md) | [Translation Validation](translation-validation.md)
 
@@ -1235,7 +1303,14 @@ def main() -> int:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/07_actors.al) | [Python](rendered/py/examples/tutorial/07_actors.py) | [JS](rendered/js/examples/tutorial/07_actors.js) | [TS](rendered/ts/examples/tutorial/07_actors.ts) | [Rust](rendered/rust/examples/tutorial/07_actors.rs) | [Go](rendered/go/examples/tutorial/07_actors.go) | [Erlang](rendered/erlang/examples/tutorial/07_actors.erl) | [C++](rendered/cpp/examples/tutorial/07_actors.cpp) | [Swift](rendered/swift/examples/tutorial/07_actors.swift) | [Kotlin](rendered/kotlin/examples/tutorial/07_actors.kt)
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/07_actors.al) |
+  [Python](rendered/py/examples/tutorial/07_actors.py) | [JS](rendered/js/examples/tutorial/07_actors.js) |
+  [TS](rendered/ts/examples/tutorial/07_actors.ts) | [Rust](rendered/rust/examples/tutorial/07_actors.rs) |
+  [Go](rendered/go/examples/tutorial/07_actors.go) |
+  [Erlang](rendered/erlang/examples/tutorial/07_actors.erl) |
+  [C++](rendered/cpp/examples/tutorial/07_actors.cpp) |
+  [Swift](rendered/swift/examples/tutorial/07_actors.swift) |
+  [Kotlin](rendered/kotlin/examples/tutorial/07_actors.kt)
 - **Mental model:** An actor owns its state privately as a tail-recursive function argument (`(ledger-loop (+ total cents))`), so there are no mutexes or data races. Typed handles (`(pid LedgerMsg)`) let the compiler reject wrong message types at `send`, `recv-match` selectively pulls matching messages (and supports optional `((:after ms) fallback)` timeouts when needed), and functions touching actors must declare `!actors` explicitly.
 - **Go deeper:** [Actor Basics & Selective Receive](concurrency-guide.md#4-actor-basics--selective-receive) | [Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) | [ACR Runtime Reference](acr.md)
 

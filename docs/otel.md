@@ -2,7 +2,12 @@
 
 First-class OpenTelemetry tracing, metrics, logs, and W3C context propagation built directly into the Alien compiler and standard library with zero external dependencies.
 
-When tracing is not enabled (the default `--no-otel`), the compiler erases every tracing form before code generation, producing a binary with an identical executable segment, `0` extra tracing instructions, and `0 B` stripped binary size delta. When `--otel` is enabled, Alien lowers scoped spans directly to AIR-L with lock-free SPSC ring buffers, wait-free ACR green-actor sidecars, strict `!trace` capability isolation, and an opt-in pure-Alien OTLP v1.3.2 SDK supporting HTTP/Protobuf, HTTP/JSON, gzip, OTLP/gRPC over HTTP/2 (`h2c` and pinned TLS 1.3), and `AF_UNIX` relays.
+When tracing is not enabled (the default `--no-otel`), the compiler erases every tracing form before code
+generation, producing a binary with an identical executable segment, `0` extra tracing instructions, and
+`0 B` stripped binary size delta. When `--otel` is enabled, Alien lowers scoped spans directly to AIR-L with
+lock-free SPSC ring buffers, wait-free ACR green-actor sidecars, strict `!trace` capability isolation, and
+an opt-in pure-Alien OTLP v1.3.2 SDK supporting HTTP/Protobuf, HTTP/JSON, gzip, OTLP/gRPC over HTTP/2 (`h2c`
+and pinned TLS 1.3), and `AF_UNIX` relays.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/otel/otel-bench-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/otel/otel-bench-light.svg"><img src="assets/bench/otel/otel-bench-light.svg" alt="Alien OpenTelemetry Benchmarks vs C++ and Go" width="390"></picture>
@@ -349,8 +354,19 @@ The 7-workload benchmark suite in [`bench/otel/`](../bench/otel/README.md) compa
     - **Off (`--no-otel` for Alien; runtime-off for C++ and Go):** Alien `#1` throughput (`433,330 req/s`, `1.18x` faster than C++ `368,371 req/s`, `2.08x` faster than Go `208,643 req/s`), `#1` `p50` (`29.35 us` vs C++ `29.63 us`), and `#1` `p99` (`66.31 us` vs C++ `72.47 us`).
     - **1% `TraceIdRatioBased`:** Alien `#1` throughput (`408,993 req/s`, `1.21x` faster than C++ `338,984 req/s`, `1.99x` faster than Go `205,651 req/s`), `#1` `p50` (`34.95 us` vs C++ `36.05 us`), `#1` `p99` (`68.62 us` vs C++ `85.75 us`), `+5.62%` delta vs `--no-otel` (lower than C++ `+7.98%`).
     - **100% `AlwaysOn`:** Alien `#1` throughput (`387,180 req/s`, `1.07x` faster than C++ `360,359 req/s`, `2.02x` faster than Go `191,896 req/s`); C++ leads `p50` (`31.95 us` vs Alien `36.70 us`) and edges `p99` (`76.31 us` vs Alien `76.76 us`) (latency Active WIP).
-  - **W7a & W7b (Parked actors with `ALIEN_ACR_TC_CACHE=64`, 5/5 valid, `0` drops):** On W7a (100k detached actors), Alien uses `89.11 MiB` (`0.90 KiB/actor`, `3.13x` lower RSS than Go `279.07 MiB`) at `526.76 ns/wake` (Go `301.71 ns/wake`, single-threaded C++20 stackless coroutines `16.40 MiB` / `3.76 ns/wake`). On W7b (10k open recording spans, detached TC+slab), Alien uses `30.25 MiB` (`2.99 KiB/span`, `1.14x` lower RSS than Go `34.56 MiB`) and resumes in `639.89 ns/span` (`1.25x` faster than Go `798.92 ns/span`, vs single-threaded C++20 stackless coroutines `12.22 MiB` / `48.46 ns/span`).
-  - **Proven ceilings & remaining Active WIP:** W4 (`184.48 ns/op`, `1.51x` faster than Go `278.70 ns/op`, vs C++ `150.91 ns/op`) is a PMU-verified security-contract & immutability ceiling (`~52.6 ns/op` mandatory `otel-bundle-format` header re-validation + immutable GC allocation); W7a/W7b vs single-threaded C++20 stackless coroutines reflect full preemptive actor scheduling vs raw coroutine handles; W6 100% `p50`/`p99` latency and W7a wake latency vs Go remain Active WIP. Full measurements and `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and [`bench/otel/README.md`](../bench/otel/README.md).
+  - **W7a & W7b (Parked actors with `ALIEN_ACR_TC_CACHE=64`, 5/5 valid, `0` drops):** On W7a (100k detached
+    actors), Alien uses `89.11 MiB` (`0.90 KiB/actor`, `3.13x` lower RSS than Go `279.07 MiB`) at
+    `526.76 ns/wake` (Go `301.71 ns/wake`, single-threaded C++20 stackless coroutines `16.40 MiB` /
+    `3.76 ns/wake`). On W7b (10k open recording spans, detached TC+slab), Alien uses `30.25 MiB`
+    (`2.99 KiB/span`, `1.14x` lower RSS than Go `34.56 MiB`) and resumes in `639.89 ns/span` (`1.25x` faster
+    than Go `798.92 ns/span`, vs single-threaded C++20 stackless coroutines `12.22 MiB` / `48.46 ns/span`).
+  - **Proven ceilings & remaining Active WIP:** W4 (`184.48 ns/op`, `1.51x` faster than Go `278.70 ns/op`,
+    vs C++ `150.91 ns/op`) is a PMU-verified security-contract & immutability ceiling (`~52.6 ns/op`
+    mandatory `otel-bundle-format` header re-validation + immutable GC allocation); W7a/W7b vs
+    single-threaded C++20 stackless coroutines reflect full preemptive actor scheduling vs raw coroutine
+    handles; W6 100% `p50`/`p99` latency and W7a wake latency vs Go remain Active WIP. Full measurements and
+    `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and
+    [`bench/otel/README.md`](../bench/otel/README.md).
 
 ## Further Reading
 

@@ -204,4 +204,11 @@ Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/
   - **M4 `422` SSR:** **257,104 req/s** Raw AlienWeb / **203,273 req/s** AlienMVC (**2.57x-3.26x** Go, **1.99x-2.52x** Bun, **6.67x-8.44x** Python, **9.97x-12.61x** Node.js).
 - **Tail latency:** Raw AlienWeb and AlienMVC take **#1 and #2 lowest `p99`** on every single workload: M1 (`1,151 / 1,423 us`), M2 (`605 / 726 us`), M3 (`619 / 595 us`), and M4 (`408 / 428 us`).
 - **Memory footprint:** **`13.8-40.9 MB`** (Raw AlienWeb) and **`25.9-49.2 MB`** (AlienMVC) peak RSS across M1/M2/M4, with `0` keep-alive reconnects across `5,031,396` AlienMVC and `5,790,593` Raw AlienWeb measured requests. Trailing M1/M2/M3 RSS rows vs Go/Python are tracked as Active WIP.
-- **Honest abstraction tax:** lifting `web.view`, `web.data/DataPool`, `db.rowpack/defrowpack`, `web.mw`, and `json` streaming into the shared base layers gives Raw AlienWeb full peak performance as the lower-level layer under matching 28/28 conformance, byte-identical M1/M2/M4 responses (`678 B = 678 B` on M4), and matching preflight, CSRF, `WWW-Authenticate: Bearer`, `_method` override (`405`/`400`), and validation rules (see `bench/web/mvc/README.md` for the two stricter Raw error-edge behaviors), while AlienMVC retains **92-97%** of Raw AlienWeb speed on M1-M3 (and **79%** on M4, where AlienMVC runs its full `DrainCoord` + `defcontroller`/`defroutes`/Changeset/CSP-nonce pipeline) in **2.1x fewer LOC** (`211` vs `437`).
+- **Honest abstraction tax:** lifting `web.view`, `web.data/DataPool`, `db.rowpack/defrowpack`, `web.mw`,
+  and `json` streaming into the shared base layers gives Raw AlienWeb full peak performance as the
+  lower-level layer under matching 28/28 conformance, byte-identical M1/M2/M4 responses (`678 B = 678 B` on
+  M4), and matching preflight, CSRF, `WWW-Authenticate: Bearer`, `_method` override (`405`/`400`), and
+  validation rules (see `bench/web/mvc/README.md` for the two stricter Raw error-edge behaviors), while
+  AlienMVC retains **92-97%** of Raw AlienWeb speed on M1-M3 (and **79%** on M4, where AlienMVC runs its
+  full `DrainCoord` + `defcontroller`/`defroutes`/Changeset/CSP-nonce pipeline) in **2.1x fewer LOC** (`211`
+  vs `437`).

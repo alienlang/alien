@@ -46,7 +46,14 @@ The loaded image is left exactly as an ordinary build produces it. Only four ELF
 `e_shentsize`, `e_shnum`, `e_shstrndx`), and non-allocated sections are appended after the last loaded byte:
 
 - **`.text`, `.data`, `.bss`:** Headers over the existing code, data and zero-fill regions (no bytes added; on AArch64 `.data` sits at the data segment's 64 KiB-congruent address).
-- **`.debug_info`, `.debug_abbrev`, `.debug_str`:** DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`, sharing a deduplicated `.debug_str` table via `DW_FORM_strp`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. Program CUs emit base types (`aln_value`, `i64`, `f64`, `b1`), compound `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for declared `defstruct`/`struct` and `data` ADT types matching Alien's exact heap layout, formal parameters, local variables, lexical blocks, and nested inlined subroutines ([section 5](#5-formal-parameters)).
+- **`.debug_info`, `.debug_abbrev`, `.debug_str`:** DWARF 4, two compile units: the program (named after its
+  main source) and `<alien-runtime>`, sharing a deduplicated `.debug_str` table via `DW_FORM_strp`.
+  Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line`
+  when known) and covers exactly its functions through `DW_AT_ranges`. Program CUs emit base types
+  (`aln_value`, `i64`, `f64`, `b1`), compound `DW_TAG_structure_type` + `DW_TAG_member` +
+  `DW_TAG_pointer_type` DIEs for declared `defstruct`/`struct` and `data` ADT types matching Alien's exact
+  heap layout, formal parameters, local variables, lexical blocks, and nested inlined subroutines
+  ([section 5](#5-formal-parameters)).
 - **`.debug_line`:** One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and, on x86-64 and AArch64 static ELFs, a row wherever the code moves to another source line inside a function ([section 2](#2-statement-level-lines)); one sequence per contiguous run of functions.
 - **`.debug_loc`:** Location lists of the parameters (x86-64 and AArch64 static ELFs).
 - **`.debug_ranges`, `.debug_aranges`:** Address ranges of each compile unit.

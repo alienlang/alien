@@ -783,8 +783,24 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
   - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`139`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, LIFO KV-pressure victim preemption leak-freedom/retry-termination/token-conservation proofs, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, two-phase hot-reload FSM with step-by-step multi-worker commit-barrier fencing (including worker exclusion) and retired-victim LRU pool tracking, ideal and parameterized rounded-arithmetic (`O(ulp)` f32 slack) quantization bounds, and Fisher-Yates shuffle plus `floor(N/B)` dropped-tail checkpoint resume conservation.
-  - [`bench/verify/ml/PureAlnGpuProofs.lean`](../bench/verify/ml/PureAlnGpuProofs.lean) (`87`): Pure-Alien GPU GIR v2 MMA/cp.async/redux ISA legality (rejecting sparse FP8 `m16n8k32` and enforcing `sm_89` 8.1/8.4 and canonical all-11 target PTX ISA floors including `sm_120` 8.7 and `sm_100f` 9.0), `cp.async` sequence-ID drain, separated-phase root-targeting DSU conservation plus concrete interleaved union and 2-pass root-targeting compression trace bounds charging both Pass-1 visits and Pass-2 rewrites (`<= 2*nI + nV + u + q*(D + 1 + (D - 1))`, with concrete `[1, 2, 2]` exact-work witness `4 = 3 + 1`), 4-subpartition occupancy capped by the 32-CTA/SM and 64-warp/SM hardware limits (`ctasPerSm_le_32`) and `setmaxnreg` bounds, 32-bank SMEM conflict (zero-stride broadcast `1`-way vs positive-stride `gcd(stride, 32)`) and XOR swizzle bijection, authoritative route/ptxas/PTX-JIT record-floor (`targetMinPtxIsa <= minIsa <= maxIsa`)/CUBIN/cache-authenticity/complete-P2P-graph admission, and structured square vector-clock matrix coordinate recycling (rejecting ragged matrices and intervening syncs) plus strided byte-span provenance-gated physical aliasing safety.
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134`): Sections 1-6
+    covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness
+    guards, 4-GPU AllToAllV partition conservation, two-phase hot-reload FSM with step-by-step multi-worker
+    commit-barrier fencing (including worker exclusion) and retired-victim LRU pool tracking, ideal and
+    parameterized rounded-arithmetic (`O(ulp)` f32 slack) quantization bounds, and Fisher-Yates shuffle plus
+    `floor(N/B)` dropped-tail checkpoint resume conservation.
+  - [`bench/verify/ml/PureAlnGpuProofs.lean`](../bench/verify/ml/PureAlnGpuProofs.lean) (`87`): Pure-Alien
+    GPU GIR v2 MMA/cp.async/redux ISA legality (rejecting sparse FP8 `m16n8k32` and enforcing `sm_89`
+    8.1/8.4 and canonical all-11 target PTX ISA floors including `sm_120` 8.7 and `sm_100f` 9.0), `cp.async`
+    sequence-ID drain, separated-phase root-targeting DSU conservation plus concrete interleaved union and
+    2-pass root-targeting compression trace bounds charging both Pass-1 visits and Pass-2 rewrites
+    (`<= 2*nI + nV + u + q*(D + 1 + (D - 1))`, with concrete `[1, 2, 2]` exact-work witness `4 = 3 + 1`),
+    4-subpartition occupancy capped by the 32-CTA/SM and 64-warp/SM hardware limits (`ctasPerSm_le_32`) and
+    `setmaxnreg` bounds, 32-bank SMEM conflict (zero-stride broadcast `1`-way vs positive-stride
+    `gcd(stride, 32)`) and XOR swizzle bijection, authoritative route/ptxas/PTX-JIT record-floor
+    (`targetMinPtxIsa <= minIsa <= maxIsa`)/CUBIN/cache-authenticity/complete-P2P-graph admission, and
+    structured square vector-clock matrix coordinate recycling (rejecting ragged matrices and intervening
+    syncs) plus strided byte-span provenance-gated physical aliasing safety.
 - **Grand Total**: **`712` Lean 4 proofs (`0 sorry`, zero skipped proof steps inside Lean)** = **`209` mechanically extracted + `503` hand-modeled**.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
@@ -1050,10 +1066,30 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 
 - **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json), `#1` on `37/38` metrics):**
   - **20.57 s** cold start (**4.52x** vLLM `92.88 s`, **6.03x** SGLang `124.02 s`, warm JIT/compile caches across all engines) at **49.29 GiB/GPU** peak footprint vs `71.38 / 70.34 GiB` baseline reservations (`-30.9%` / `-29.9%`).
-  - Leads both vLLM and SGLang on throughput, TTFT p50/p99, TPOT p50, E2EL, ITL p50/p99.9, and worst-request stall across all 3 concurrency tiers (`C=1` **56.05 tok/s** [`1.23x`/`1.16x`] with **1.61x / 1.61x** faster TTFT p50 [`380.3 ms`], `C=8` prefix cache **278.47 tok/s** [`1.28x`/`1.16x`] with **2.07x / 1.57x** faster TTFT p50 [`375.0 ms`] and **26.52 ms** ITL p99, `C=32` **277.42 tok/s** [`1.25x`/`1.22x`] with **2,752 ms** TTFT p50 [`2.49x`/`2.97x`], **10,116 ms** TTFT p99 [`1.13x`/`1.08x`], **76.14 ms** TPOT p50 [`1.19x`/`1.02x`], **12,669 ms** E2EL [`1.45x`/`1.42x`], **45.96 ms** ITL p50 [`1.22x`/`1.21x`], **107.66 ms** ITL p99 [`19.87x` vLLM], **111.05 ms** ITL p99.9 [`63.42x` lower than SGLang `7,043 ms`], and **110.63 ms** worst-request max ITL [`19.37x`/`25.53x` lower stall]; SGLang leads only `C=32` raw ITL p99 at `77.79 ms` [`0.72x`], a chunked-prefill mixed-step scheduling trade-off vs SGLang's `<1%` multi-second stalls).
+  - Leads both vLLM and SGLang on throughput, TTFT p50/p99, TPOT p50, E2EL, ITL p50/p99.9, and worst-request
+    stall across all 3 concurrency tiers (`C=1` **56.05 tok/s** [`1.23x`/`1.16x`] with **1.61x / 1.61x**
+    faster TTFT p50 [`380.3 ms`], `C=8` prefix cache **278.47 tok/s** [`1.28x`/`1.16x`] with **2.07x /
+    1.57x** faster TTFT p50 [`375.0 ms`] and **26.52 ms** ITL p99, `C=32` **277.42 tok/s** [`1.25x`/`1.22x`]
+    with **2,752 ms** TTFT p50 [`2.49x`/`2.97x`], **10,116 ms** TTFT p99 [`1.13x`/`1.08x`], **76.14 ms**
+    TPOT p50 [`1.19x`/`1.02x`], **12,669 ms** E2EL [`1.45x`/`1.42x`], **45.96 ms** ITL p50
+    [`1.22x`/`1.21x`], **107.66 ms** ITL p99 [`19.87x` vLLM], **111.05 ms** ITL p99.9 [`63.42x` lower than
+    SGLang `7,043 ms`], and **110.63 ms** worst-request max ITL [`19.37x`/`25.53x` lower stall];
+    SGLang leads only `C=32` raw ITL p99 at `77.79 ms` [`0.72x`], a chunked-prefill mixed-step scheduling
+    trade-off vs SGLang's `<1%` multi-second stalls).
 - **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Qwen3-235B-A22B-GPTQ-Int4` MoE vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_235b_live_serving_oss.json`](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json), `#1` on `37/38` metrics):**
   - **41.18 s** cold start (**4.62x** vLLM `190.43 s`, **3.95x** SGLang `162.63 s`, warm JIT/compile caches across all engines) at **38.10 GiB/GPU** peak footprint vs `71.26 / 71.02 GiB` baseline reservations (`-46.5%` / `-46.4%`).
-  - Leads both vLLM and SGLang on throughput, TTFT p50/p99, TPOT p50, E2EL, ITL p50/p99.9, and worst-request stall across all 3 concurrency tiers (`C=1` **78.01 tok/s** [`1.52x`/`1.37x`] with **1.46x / 1.47x** faster TTFT p50 [`263.1 ms`] and **10.84 ms** TPOT, `C=8` **313.96 tok/s** [`1.26x`/`1.17x`] with **1.98x / 1.55x** faster TTFT p50 [`270.9 ms`] and **25.10 ms** ITL p99, `C=32` `fcfs`/`mix-budget=192` **353.88 tok/s** [`1.15x`/`1.14x`] with **2,848 ms** TTFT p50 [`1.44x`/`1.67x`], **6,282 ms** TTFT p99 [`1.08x`/`1.02x`], **61.21 ms** TPOT p50 [`1.19x`/`1.08x`], **10,687 ms** E2EL [`1.24x`/`1.24x`], **47.11 ms** ITL p50 [`1.11x`/`1.14x`], **109.88 ms** ITL p99 [`11.17x` vLLM], **112.24 ms** ITL p99.9 [`36.46x` lower than SGLang `4,092 ms`], and **112.03 ms** worst-request max ITL [`10.97x`/`14.93x` lower stall]; switching default 235B policy from `aged-srpf`/`160` to `fcfs`/`192` traded higher TTFT p50 [`1,869 -> 2,848 ms`], ITL p99/p99.9 [`97.3/97.8 -> 109.9/112.2 ms`], and E2EL [`10,421 -> 10,687 ms`] to win TTFT p99 and TPOT p50, with `--pf-mode aged-srpf` still selectable; SGLang leads only `C=32` raw ITL p99 at `75.35 ms` [`0.69x`]).
+  - Leads both vLLM and SGLang on throughput, TTFT p50/p99, TPOT p50, E2EL, ITL p50/p99.9, and worst-request
+    stall across all 3 concurrency tiers (`C=1` **78.01 tok/s** [`1.52x`/`1.37x`] with **1.46x / 1.47x**
+    faster TTFT p50 [`263.1 ms`] and **10.84 ms** TPOT, `C=8` **313.96 tok/s** [`1.26x`/`1.17x`] with
+    **1.98x / 1.55x** faster TTFT p50 [`270.9 ms`] and **25.10 ms** ITL p99, `C=32` `fcfs`/`mix-budget=192`
+    **353.88 tok/s** [`1.15x`/`1.14x`] with **2,848 ms** TTFT p50 [`1.44x`/`1.67x`], **6,282 ms** TTFT p99
+    [`1.08x`/`1.02x`], **61.21 ms** TPOT p50 [`1.19x`/`1.08x`], **10,687 ms** E2EL [`1.24x`/`1.24x`],
+    **47.11 ms** ITL p50 [`1.11x`/`1.14x`], **109.88 ms** ITL p99 [`11.17x` vLLM], **112.24 ms** ITL p99.9
+    [`36.46x` lower than SGLang `4,092 ms`], and **112.03 ms** worst-request max ITL [`10.97x`/`14.93x`
+    lower stall]; switching default 235B policy from `aged-srpf`/`160` to `fcfs`/`192` traded higher TTFT
+    p50 [`1,869 -> 2,848 ms`], ITL p99/p99.9 [`97.3/97.8 -> 109.9/112.2 ms`], and E2EL
+    [`10,421 -> 10,687 ms`] to win TTFT p99 and TPOT p50, with `--pf-mode aged-srpf` still selectable;
+    SGLang leads only `C=32` raw ITL p99 at `75.35 ms` [`0.69x`]).
 - **TP4 OpenAI server API & launcher ([`lib/ml/tp4_oai_server.aln`](../lib/ml/tp4_oai_server.aln), [`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln)):**
   - `stop` strings (up to `64`) are enforced on the host for streaming and non-streaming requests: nothing after the stop is emitted, the request finishes with `finish_reason: "stop"`, and its KV blocks are released at once.
   - `max_completion_tokens` is accepted and preferred over `max_tokens`, and chat `message.content` accepts OpenAI text-part arrays (non-text parts are rejected with HTTP `400`).
@@ -1275,10 +1311,20 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` CPU inference), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (17)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `tp4_qwen3_engine.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-    - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local model directory to its family, weight format, exact shard set and bytes, minimum TP degree and matching serving engine, failing closed with `res/Err` (tested by [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln), which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt` header, embedded-PTX and binary size ratchet).
+    - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local
+      model directory to its family, weight format, exact shard set and bytes, minimum TP degree and
+      matching serving engine, failing closed with `res/Err` (tested by
+      [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln),
+      which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt`
+      header, embedded-PTX and binary size ratchet).
   - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (34)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
-    - RecSys serving & training: `init.aln`, `ple_cpu.aln`, `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_cli.aln`, `recsys_serve_http.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_quant_serve.aln`, `recsys_serve_pool.aln`, `recsys_sharded_4gpu.aln`, `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`, `recsys_emb_cache.aln`.
+    - RecSys serving & training: `init.aln`, `ple_cpu.aln`, `recsys.aln`, `eval_recsys.aln`,
+      `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`,
+      `recsys_serve.aln`, `recsys_serve_cli.aln`, `recsys_serve_http.aln`, `recsys_serve_bundle.aln`,
+      `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`,
+      `recsys_serve_util.aln`, `recsys_quant_serve.aln`, `recsys_serve_pool.aln`, `recsys_sharded_4gpu.aln`,
+      `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`, `recsys_emb_cache.aln`.
     - TBE & HSTU: `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`.
   - **Distributed training, online RL & collectives (9)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`, `tp4_70b_grpo.aln`, `tp4_70b_grpo_model.aln`, `tp4_70b_grpo_rollout.aln`, `recsys_overlap_sched.aln`, `recsys_sharded_overlap.aln`.
 

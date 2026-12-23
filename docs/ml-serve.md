@@ -1,12 +1,46 @@
 # AlienServe: Single-Binary Pure-Alien + Direct CUDA LLM Serving Engine
 
-AlienServe is an end-to-end, single-binary, zero-Python continuous-batching LLM inference server written in compiled Pure Alien ([`ext/ml/serve/alien_serve.aln`](../ext/ml/serve/alien_serve.aln)) and linked directly in-process with the Pure-Alien CUDA engine `libalien_serve_cuda` (Pure-Alien PTX emitters `ext/ml/serve/as_ptx_*.aln`, Pure-Alien host engine [`ext/ml/serve/as_host_engine.aln`](../ext/ml/serve/as_host_engine.aln), Typed Alien-S leaves, and the shared [`h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c) CUDA Driver API shim) behind the stable C11 ABI [`alien_serve_cuda.h`](../ext/ml/serve/alien_serve_cuda.h). The legacy CUDA C++ engine (`alien_serve_cuda.cu` plus 9 `.cuh` headers and the C++ `as_fsm.h`, `16,414` LOC) was retired in the Wave C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / `.cuh` under `ext/ml/serve/`.
+AlienServe is an end-to-end, single-binary, zero-Python continuous-batching LLM inference server written in
+compiled Pure Alien ([`ext/ml/serve/alien_serve.aln`](../ext/ml/serve/alien_serve.aln)) and linked directly
+in-process with the Pure-Alien CUDA engine `libalien_serve_cuda` (Pure-Alien PTX emitters
+`ext/ml/serve/as_ptx_*.aln`, Pure-Alien host engine
+[`ext/ml/serve/as_host_engine.aln`](../ext/ml/serve/as_host_engine.aln), Typed Alien-S leaves, and the
+shared [`h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c) CUDA Driver API shim) behind the stable C11
+ABI [`alien_serve_cuda.h`](../ext/ml/serve/alien_serve_cuda.h). The legacy CUDA C++ engine
+(`alien_serve_cuda.cu` plus 9 `.cuh` headers and the C++ `as_fsm.h`, `16,414` LOC) was retired in the Wave
+C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / `.cuh` under
+`ext/ml/serve/`.
 
 ## Architecture
 
 - Single ELF server binary (`make -C ext/ml/serve server`) that links the static `libalien_serve_cuda.a` (one relocatable object whose only global symbols are the 48 `as_*` exports) and needs only `libcuda.so.1`, `libm`, and `libc` at run time (zero Python, zero PyTorch, zero Triton, zero IPC, zero CUDA runtime or cuBLASLt). The `3.5 MiB` figure and the scorecard below were measured on the retired legacy engine; live A100 / H100 re-certification of the Pure-Alien engine is pending.
-- Compiled Pure-Alien control plane (`ext/ml/serve/alien_serve.aln`): ACR M:N epoll OpenAI-compatible HTTP/1.1 and SSE server (`/v1/completions`, `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`) with `:max-body-bytes 655360` (640 KiB per-connection ingress cap), Unix wall-clock `created` timestamps, supervised 2-phase tokenizer admission broker (`256` max concurrent jobs, `64 MiB` max queued body bytes, exact top-level `response_format` lane isolation on workers `0..1` and plain traffic on workers `2..7`, monotonic collision-free integer tags, per-request nonce matching, hang-free FIFO abort cleanup, and built-in `--selftest-broker` verification), strict fixnum/f64 HTTP `400` and CLI validation (`--tp` other than `1` is a startup usage error: the Pure-Alien engine supports `--tp 1`), structured outputs (`response_format` `json_object` and `json_schema`) through an engine-side schema cache (`O(1)` hits, refcounted idle LRU, at most one compile per engine-loop tick, paced while decoding so compiles take at most about half of the engine loop, leased schema references reclaimed on expiry or tokenizer-worker exit), a lock-free `/health` answered from an engine status cell (heartbeat + scheduler counters, so neither a compile nor a step stalls it), 56-bit keyed Radix prefix cache with `O(log K)` indexed binary min-heap LRU eviction, non-head-of-line-blocking cross-iteration cold shared-prefix coalescing, exact post-scheduling cascade selection, linear `O(B)` batch completion compaction, UTF-8 character-boundary cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental suffix n-gram speculative drafting (`--spec-ngram-k`).
-- Pure-Alien CUDA engine `libalien_serve_cuda` (Wave C4): 76 kernels emitted by Pure-Alien GIR emitters (`as_ptx_*.aln`, `--caps none`) for `sm_80` and `sm_90a` (including Hopper RS-mode WGMMA + TMA AWQ GEMM), statically verified by `ptx_emit_cabi_verify`, `ml.ptx_verify_o2`, `gpu_verify_sm90a`, `ml.ptx_verify_isa`, and `ml.ptx_parse`, and assembled with `0` stack / `0` spills under `ptxas` 12.9 and 13.5; a Pure-Alien host engine with the exact 48 C11 ABI exports (real `config.json` + safetensors loading, memory-budgeted paged KV, transactional step launches with exact KV delta rollback, process-level quarantine of failed frees, checked caller-context restore); and the tokenizer-aware Pure-Alien AlienFSM compiler (`as_fsm_*.aln`). Creation with `enable_graphs != 0` or `tp_size != 1` fails closed until live CUDA-graph capture and multi-rank TP certification, so the server always creates the engine with graphs off.
+- Compiled Pure-Alien control plane (`ext/ml/serve/alien_serve.aln`): ACR M:N epoll OpenAI-compatible
+  HTTP/1.1 and SSE server (`/v1/completions`, `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`)
+  with `:max-body-bytes 655360` (640 KiB per-connection ingress cap), Unix wall-clock `created` timestamps,
+  supervised 2-phase tokenizer admission broker (`256` max concurrent jobs, `64 MiB` max queued body bytes,
+  exact top-level `response_format` lane isolation on workers `0..1` and plain traffic on workers `2..7`,
+  monotonic collision-free integer tags, per-request nonce matching, hang-free FIFO abort cleanup, and
+  built-in `--selftest-broker` verification), strict fixnum/f64 HTTP `400` and CLI validation (`--tp` other
+  than `1` is a startup usage error: the Pure-Alien engine supports `--tp 1`), structured outputs
+  (`response_format` `json_object` and `json_schema`) through an engine-side schema cache (`O(1)` hits,
+  refcounted idle LRU, at most one compile per engine-loop tick, paced while decoding so compiles take at
+  most about half of the engine loop, leased schema references reclaimed on expiry or tokenizer-worker
+  exit), a lock-free `/health` answered from an engine status cell (heartbeat + scheduler counters, so
+  neither a compile nor a step stalls it), 56-bit keyed Radix prefix cache with `O(log K)` indexed binary
+  min-heap LRU eviction, non-head-of-line-blocking cross-iteration cold shared-prefix coalescing, exact
+  post-scheduling cascade selection, linear `O(B)` batch completion compaction, UTF-8 character-boundary
+  cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental suffix n-gram
+  speculative drafting (`--spec-ngram-k`).
+- Pure-Alien CUDA engine `libalien_serve_cuda` (Wave C4): 76 kernels emitted by Pure-Alien GIR emitters
+  (`as_ptx_*.aln`, `--caps none`) for `sm_80` and `sm_90a` (including Hopper RS-mode WGMMA + TMA AWQ GEMM),
+  statically verified by `ptx_emit_cabi_verify`, `ml.ptx_verify_o2`, `gpu_verify_sm90a`,
+  `ml.ptx_verify_isa`, and `ml.ptx_parse`, and assembled with `0` stack / `0` spills under `ptxas` 12.9 and
+  13.5; a Pure-Alien host engine with the exact 48 C11 ABI exports (real `config.json` + safetensors
+  loading, memory-budgeted paged KV, transactional step launches with exact KV delta rollback, process-level
+  quarantine of failed frees, checked caller-context restore); and the tokenizer-aware Pure-Alien AlienFSM
+  compiler (`as_fsm_*.aln`). Creation with `enable_graphs != 0` or `tp_size != 1` fails closed until live
+  CUDA-graph capture and multi-rank TP certification, so the server always creates the engine with graphs
+  off.
 - The library's exports run on the library's own Alien runtime, which attaches only on native OS-thread stacks. The server therefore keeps every runtime-backed engine call on its native main thread (the engine loop): HTTP actors read a server-owned engine status cell (poison flag, TP fields, GPU bytes) and tokenizer actors reach the FSM compiler through compile / release RPCs to the engine loop.
 
 ## Build and Run
@@ -28,7 +62,13 @@ All 41 benchmark workloads were measured on a single idle `NVIDIA A100-SXM4-80GB
 - **Long-prefix (2K/4K/8K) and 4-turn multi-turn Radix KV caching (Llama-3.1-8B-Instruct BF16, 4 workloads):** `+19.8%` at `P2K` (`2,043.0 tok/s`, `97.5%` cache hit), `+33.8%` at `P4K` (`1,783.8 tok/s`, `98.0%` cache hit), `+12.8%` at `P8K` (`825.6 tok/s`, `96.6%` cache hit), and parity throughput at `MultiTurn 4-turn c=16` (`1,064.4 tok/s` vs vLLM `1,065.8`, `-0.1%`, within the `1%` reporting band; MultiTurn TTFT p50 `196.5 ms` vs vLLM `138.2 ms` is Active WIP).
 - **In-graph speculative decoding (Llama-3.1-8B-Instruct BF16, `--spec-ngram-k 5`, 3 workloads):** `2.35x` to `4.65x` speedup over target decoding (`440.8 tok/s` on `rag_extract` `+6.7%` vs vLLM, `224.4 tok/s` on `summary` `+56.9%` vs SGLang, `224.7 tok/s` on `code_edit` `-4.6%` vs SGLang Active WIP).
 - **Cold-start and footprint:** AWQ W4A16 cold ready `8.81` to `8.90 s` on the certified final binary (`9.3x` to `15.9x` faster than vLLM `82.01` to `141.43 s`; pre-wave BF16 baseline cold ready `8.02` to `9.88 s` vs `70.01` to `96.67 s`); host peak RSS `812` to `974 MB`; stripped binary `3.5 MiB` (`3,661,392` B, `sm_80` + `compute_80` + `sm_90a` fatbin).
-- **Methodology disclosures:** Llama-3.1-8B-Instruct AWQ was measured in a paired interleaved True A-B-B-A sequence (`A1, B1, B2, A2`) against `vLLM 0.35.0` on the certified final binary on the same idle A100; Qwen3-8B-AWQ was measured on the same certified final binary against the `vLLM 0.35.0` baseline recorded on the same A100; BF16, AlienFSM, Radix, and speculative rows are pre-AWQ-wave baseline release measurements on the same A100. Differences within `+/-1.0%` are labeled "within the 1% reporting band". `SGLang 1.0.0` stalls during float16 CUDA graph capture for AWQ W4A16 on A100/CUDA 13, so AWQ comparisons are reported strictly against `vLLM 0.35.0`.
+- **Methodology disclosures:** Llama-3.1-8B-Instruct AWQ was measured in a paired interleaved True A-B-B-A
+  sequence (`A1, B1, B2, A2`) against `vLLM 0.35.0` on the certified final binary on the same idle A100;
+  Qwen3-8B-AWQ was measured on the same certified final binary against the `vLLM 0.35.0` baseline recorded
+  on the same A100; BF16, AlienFSM, Radix, and speculative rows are pre-AWQ-wave baseline release
+  measurements on the same A100. Differences within `+/-1.0%` are labeled "within the 1% reporting band".
+  `SGLang 1.0.0` stalls during float16 CUDA graph capture for AWQ W4A16 on A100/CUDA 13, so AWQ comparisons
+  are reported strictly against `vLLM 0.35.0`.
 
 ## Pillar 1: Core Serving and AWQ W4A16 Results (`bench/ml/serve/bench_harness.py`)
 
@@ -116,13 +156,36 @@ Llama-3.1-8B-Instruct BF16 (`--spec-ngram-k 5`):
 - `rag_extract`: AlienServe target `94.7 tok/s` -> spec `K=5` `440.8 tok/s` (`4.65x` speedup, `3/3` exact cold case matches) vs vLLM `413.0`, SGLang `339.0` (`+6.7%`)
 - `summary`: AlienServe target `95.5 tok/s` -> spec `K=5` `224.4 tok/s` (`2.35x` speedup, `1/3` exact cold case matches) vs vLLM `132.0`, SGLang `143.0` (`+56.9%`)
 
-Empirical replay proof of cold-greedy BF16 tie-breaks ([`bench/ml/serve/probe_spec_tiebreak.py`](../bench/ml/serve/probe_spec_tiebreak.py)): Across all 9 unique cold greedy benchmark cases, faithful step-by-step replay through production `libalien_serve_cuda.so` reproduces `9/9` live target runs and `9/9` live speculative runs bit-for-bit, verifies `0/1,078` non-argmax verify rows, and confirms every single divergence on the 3 diverging cases (`code_edit[2]`, `summary[1]`, `summary[2]`) is a 1-ULP (`0.125`) BF16 rounding flip between `M=1` GEMV and `M=1+K` cuBLASLt / KV history.
+Empirical replay proof of cold-greedy BF16 tie-breaks
+([`bench/ml/serve/probe_spec_tiebreak.py`](../bench/ml/serve/probe_spec_tiebreak.py)): Across all 9 unique
+cold greedy benchmark cases, faithful step-by-step replay through production `libalien_serve_cuda.so`
+reproduces `9/9` live target runs and `9/9` live speculative runs bit-for-bit, verifies `0/1,078` non-argmax
+verify rows, and confirms every single divergence on the 3 diverging cases (`code_edit[2]`, `summary[1]`,
+`summary[2]`) is a 1-ULP (`0.125`) BF16 rounding flip between `M=1` GEMV and `M=1+K` cuBLASLt / KV history.
 
 ## Verification Suite
 
-- **Gate A ([`bench/ml/serve/gate_a.py`](../bench/ml/serve/gate_a.py), `18/18 PASS`):** Tokenizer broker selftest (`--selftest-broker`, including RF lane isolation, classifier `4/4`, and ownership/timeout/nores cleanup), Llama-3.1 and Qwen3-8B BF16 logit parity vs PyTorch (cosine `>= 0.999831`, tf8 min `>= 0.999798`, `32/32` greedy exact), AWQ exact dequant (`0.000000` max abs error) and cross-path consistency (`M=1..64, 128, 256/257, 384/385, 512/513`), raw `AsStepDesc` C-ABI validation and non-poisoning checks, adversarial FSM DoS (`244 B` nested-array rejected in `0.9 ms`) and `17/17` live valid JSON checks, `64/64` exact greedy speculative match + live non-degenerate stochastic speculative verification (`N=400`, `1,335` verify steps, `1.50x`, `TVD=0.0150`), and Radix KV 5-state conservation under 40-way 2K bursts, 68-way non-HOL cold coalescing, and forced deep-chain eviction.
+- **Gate A ([`bench/ml/serve/gate_a.py`](../bench/ml/serve/gate_a.py), `18/18 PASS`):** Tokenizer broker
+  selftest (`--selftest-broker`, including RF lane isolation, classifier `4/4`, and ownership/timeout/nores
+  cleanup), Llama-3.1 and Qwen3-8B BF16 logit parity vs PyTorch (cosine `>= 0.999831`, tf8 min
+  `>= 0.999798`, `32/32` greedy exact), AWQ exact dequant (`0.000000` max abs error) and cross-path
+  consistency (`M=1..64, 128, 256/257, 384/385, 512/513`), raw `AsStepDesc` C-ABI validation and
+  non-poisoning checks, adversarial FSM DoS (`244 B` nested-array rejected in `0.9 ms`) and `17/17` live
+  valid JSON checks, `64/64` exact greedy speculative match + live non-degenerate stochastic speculative
+  verification (`N=400`, `1,335` verify steps, `1.50x`, `TVD=0.0150`), and Radix KV 5-state conservation
+  under 40-way 2K bursts, 68-way non-HOL cold coalescing, and forced deep-chain eviction.
 - **Executable Invariants ([`bench/ml/serve/verify_invariants.py`](../bench/ml/serve/verify_invariants.py), `2/2 PASS`):** 50,000-op randomized Radix KV 5-state conservation (`0` violations) and the point-mass Leviathan/Chen acceptance identity (analytic L1 + Monte Carlo). Its former direct C++ checks of the retired `as_fsm.h` / `as_kernels.cuh` are replaced by the Pure-Alien suites below.
-- **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40 ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln)) verifies all 76 kernels, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI through the real driver shim and the strict mock `libcuda.so.1` ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln)); the public-ABI host suite ([`tests/ml/llm/alien_serve_host_test.aln`](../tests/ml/llm/alien_serve_host_test.aln)) runs against `libalien_serve_cuda.so` natively and under Valgrind Memcheck; and the E2E suite ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln)) builds `make server`, smoke-tests the production binary, then drives the real HTTP / SSE server end to end over the mock driver.
+- **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
+  ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
+  verifies all 76 kernels, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
+  through the real driver shim and the strict mock `libcuda.so.1`
+  ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln));
+  the public-ABI host suite
+  ([`tests/ml/llm/alien_serve_host_test.aln`](../tests/ml/llm/alien_serve_host_test.aln)) runs against
+  `libalien_serve_cuda.so` natively and under Valgrind Memcheck; and the E2E suite
+  ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln)) builds
+  `make server`, smoke-tests the production binary, then drives the real HTTP / SSE server end to end over
+  the mock driver.
 
 ## Deployment Scope and Security Boundaries
 
