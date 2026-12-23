@@ -661,41 +661,41 @@
   ;; Extracts high 37-bit exact f-cost from a 62-bit bijective f64 heap key.
   (defmacro kv62-f (fv) `(let ((x# (u64-shr (u64- (f64->bits ,fv) 4503599627370496) 25))) (if (fixnump x#) x# 0)))
 
-  ;; Counts reconstructed A* or JPS path vertices borrowing single-buffer f64-vec buf (19-bit parent at bits 0..18).
-  (def- recon-count-f64 ((s i64) (pn i64) (buf &f64-vec) (cur i64) (steps i64)) -> i64
+  ;; Counts reconstructed A* or JPS path vertices borrowing single-buffer f64-vec buf (zero idivq via inv-s).
+  (def- recon-count-f64 ((s i64) (inv-s i64) (pn i64) (buf &f64-vec) (cur i64) (steps i64)) -> i64
     (let ((par (fx- (fxand (bf64->i64 (f64-vec-ref buf (fx+ (fxshl cur 1) 1))) 524287) 1)))
       (if (or (fx< par 0) (fx>= steps pn)) (fx+ steps 1)
-        (let* ((cy (fx/ cur s)) (cx (fx- cur (fx* cy s)))
-               (py (fx/ par s)) (px (fx- par (fx* py s)))
+        (let* ((cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s)))
+               (py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
                (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py))))
-          (recon-count-f64 s pn buf par (fx+ steps (if (fx> adx ady) adx ady)))))))
+          (recon-count-f64 s inv-s pn buf par (fx+ steps (if (fx> adx ady) adx ady)))))))
 
-  ;; Fills xs and ys in one backward pass borrowing buf for both unit A* steps and multi-cell JPS jump segments.
-  (def- recon-fill-f64 ((s i64) (buf &f64-vec) (cur i64) (idx i64) (exp i64) (ncard i64) (ndiag i64)
+  ;; Fills xs and ys in one backward pass borrowing buf (zero idivq via inv-s).
+  (def- recon-fill-f64 ((s i64) (inv-s i64) (buf &f64-vec) (cur i64) (idx i64) (exp i64) (ncard i64) (ndiag i64)
                         (xs !i32-vec) (ys !i32-vec)) -> GridPath
-    (let* ((cy (fx/ cur s)) (cx (fx- cur (fx* cy s)))
+    (let* ((cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s)))
            (par (fx- (fxand (bf64->i64 (f64-vec-ref buf (fx+ (fxshl cur 1) 1))) 524287) 1)))
       (if (or (fx< par 0) (fx<= idx 0))
         (let* ((xs-fin (i32-vec-set xs 0 (fx- cx 1))) (ys-fin (i32-vec-set ys 0 (fx- cy 1)))
                (cost (f64+ (f64 ncard) (f64* (f64 ndiag) (f64sqrt 2.0)))))
           (make-gridpath t cost xs-fin ys-fin exp))
-        (let* ((py (fx/ par s)) (px (fx- par (fx* py s)))
+        (let* ((py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
                (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py)))
                (d (if (fx> adx ady) adx ady)) (rem (if (fx> d idx) idx d))
                (diag (and (fx> adx 0) (fx> ady 0))))
           (if (fx= rem 1)
-            (recon-fill-f64 s buf par (fx- idx 1) exp (if diag ncard (fx+ ncard 1)) (if diag (fx+ ndiag 1) ndiag)
+            (recon-fill-f64 s inv-s buf par (fx- idx 1) exp (if diag ncard (fx+ ncard 1)) (if diag (fx+ ndiag 1) ndiag)
               (i32-vec-set xs idx (fx- cx 1)) (i32-vec-set ys idx (fx- cy 1)))
             (let* ((sx (lim/i64-sign (fx- px cx))) (sy (lim/i64-sign (fx- py cy)))
                    ((xs2 !i32-vec) (fill-seg-coord xs (fx- cx 1) sx idx rem))
                    ((ys2 !i32-vec) (fill-seg-coord ys (fx- cy 1) sy idx rem)))
-              (recon-fill-f64 s buf par (fx- idx rem) exp
+              (recon-fill-f64 s inv-s buf par (fx- idx rem) exp
                 (if diag ncard (fx+ ncard rem)) (if diag (fx+ ndiag rem) ndiag) xs2 ys2)))))))
 
   ;; Reconstructs the optimal A* or JPS GridPath from goal back to start borrowing single-buffer f64-vec buf.
-  (def- recon-path-f64 ((s i64) (pn i64) (goal i64) (buf &f64-vec) (exp i64)) -> GridPath
-    (let ((plen (recon-count-f64 s pn buf goal 0)))
-      (recon-fill-f64 s buf goal (fx- plen 1) exp 0 0 (i32-vec-make plen 0) (i32-vec-make plen 0))))
+  (def- recon-path-f64 ((s i64) (inv-s i64) (pn i64) (goal i64) (buf &f64-vec) (exp i64)) -> GridPath
+    (let ((plen (recon-count-f64 s inv-s pn buf goal 0)))
+      (recon-fill-f64 s inv-s buf goal (fx- plen 1) exp 0 0 (i32-vec-make plen 0) (i32-vec-make plen 0))))
 
   ;; Immutable per-query config shared by single-buffer pwfc-specialized Canonical A* and JPS engines.
   (struct AstarQ
@@ -975,7 +975,7 @@
                    ((f64= st 2.0)
                     (astar-loop (make-gridqcfg pad s pn 0 0 0 0 t cc nil max-exp (make-batchctx sxs sys gxs gys q) qi 2)
                       0 0 0.0 -2 2 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
-                   (t (let ((path (if (f64= st 0.0) (recon-path-f64 s pn gp b2 exp) (no-path exp))))
+                   (t (let ((path (if (f64= st 0.0) (recon-path-f64 s inv-s pn gp b2 exp) (no-path exp))))
                         (astar-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms stk0 stk-cap h0 hcap (fx+ stamp 2) b2
                           (vec-set out qi path)))))))))))))
 
@@ -1274,9 +1274,14 @@
                        ((h2 !f64-vec) (gheap-push heap nf (f64 jp))))
                   (jps-loop cfg u uxy gu (fx+ d 1) dmask stamp exp ws2 h2 out))))))))))
 
-  ;; O(1) strict JPS+ jump lookup along direction d (0..7); returns packed (jx<<22)|jy or -1 (zero scanning loops).
+  ;; Unpacks signed 16-bit jump distance for direction d (0..7) from 16B/cell packed jpsp table.
+  (defmacro jpsp-get (jpsp u d)
+    `(let ((w# (i32-vec-ref ,jpsp (fx+ (fxshl ,u 2) (fxshr ,d 1)))))
+       (if (fx= (fxand ,d 1) 0) (fx- (fxxor (fxand w# 65535) 32768) 32768) (fxshr w# 16))))
+
+  ;; O(1) strict JPS+ jump lookup along direction d (0..7) over 16B/cell packed jpsp; returns (jx<<22)|jy or -1.
   (def- jps-plus-jump ((jpsp i32-vec) (s i64) (u i64) (ux i64) (uy i64) (d i64) (gx i64) (gy i64)) -> i64
-    (let ((val (i32-vec-ref jpsp (fx+ (fxshl u 3) d))))
+    (let ((val (jpsp-get jpsp u d)))
       (if (fx= val 0)
         -1
         (let ((lim (if (fx> val 0) val (fx- 0 val))))
@@ -1318,7 +1323,8 @@
                     (cond
                       ((fx= ddx ddy) (fxor (fxshl qx 22) qy))
                       ((fx< ddx ddy)
-                       (let* ((vd (i32-vec-ref jpsp (fx+ (fxshl (fx+ (fx* qy s) qx) 3) (if (fx< dy 0) 0 1))))
+                       (let* ((w0 (i32-vec-ref jpsp (fxshl (fx+ (fx* qy s) qx) 2)))
+                              (vd (if (fx< dy 0) (fx- (fxxor (fxand w0 65535) 32768) 32768) (fxshr w0 16)))
                               (vl (if (fx> vd 0) vd (fx- 0 vd))))
                          (cond
                            ((fx<= (fx- ddy ddx) vl) (fxor (fxshl qx 22) qy))
@@ -1326,7 +1332,8 @@
                             (fxor (fxshl (fx+ ux (fx* val dx)) 22) (fx+ uy (fx* val dy))))
                            (t -1))))
                       (t
-                       (let* ((hd (i32-vec-ref jpsp (fx+ (fxshl (fx+ (fx* qy s) qx) 3) (if (fx< dx 0) 2 3))))
+                       (let* ((w1 (i32-vec-ref jpsp (fx+ (fxshl (fx+ (fx* qy s) qx) 2) 1)))
+                              (hd (if (fx< dx 0) (fx- (fxxor (fxand w1 65535) 32768) 32768) (fxshr w1 16)))
                               (hl (if (fx> hd 0) hd (fx- 0 hd))))
                          (cond
                            ((fx<= (fx- ddx ddy) hl) (fxor (fxshl qx 22) qy))
@@ -1345,43 +1352,111 @@
       ((fx<= dir 3) (jps-mask-horiz pad u (if (fx= dir 2) -1 1) s cc))
       (t (jps-mask-diag pad u (dir-dx dir) (dir-dy dir) s cc))))
 
-  ;; Zero-alloc PWF single-buffer O(1) JPS+ kernel (buf at param 0, zero rt_b_f64_to_int -> jps-one-fast__pwf!).
-  (def- jps-one-fast ((buf !f64-vec) (g GridMap) (q AstarQ) (u i64) (uxy-m i64) (exp i64)
-                      (lo f64) (hi f64) (cur-ff f64) (guf f64)) -> !f64-vec
-    (let ((ms (astarq-ms q))
-          (dmask (fxshr uxy-m 40)))
+  ;; Linear-probing lookup in 8192-slot L2 hash table ws[0..32768) returning matching or empty slot for node.
+  (def- jpsh-find ((ws &i32-vec) (node i64) (st-lo i64) (slot i64)) -> i64
+    (let* ((o (fxshl slot 2)) (m (i32-vec-ref ws (fx+ o 2))))
+      (if (or (fx< m st-lo) (fx= (i32-vec-ref ws o) node))
+        slot
+        (jpsh-find ws node st-lo (fxand (fx+ slot 1) 8191)))))
+
+  ;; Relaxes jump point (jp, jx, jy, ng) into 200KB L2 !i32-vec hash table + cur-f stack or shared 4-ary i32 heap.
+  (def- jpsh-relax ((ws !i32-vec) (q AstarQ) (uslot i64) (jp i64) (d i64) (jx i64) (jy i64)
+                    (ng i64) (st-lo i64) (cur-f i64)) -> !i32-vec
+    (let* ((slot (jpsh-find ws jp st-lo (fxand (fxshr (fx* jp 2654435761) 19) 8191)))
+           (o (fxshl slot 2)) (m (i32-vec-ref ws (fx+ o 2))) (fresh (fx< m st-lo)))
+      (cond
+        ((and (not fresh) (or (not (fx= (fxand m 16) 0)) (fx>= ng (i32-vec-ref ws (fx+ o 1))))) ws)
+        ((and fresh (fx>= (i32-vec-ref ws 32772) 6144)) (i32-vec-set ws 32769 2))
+        (t
+         (let* ((ax (gabs (fx- jx (astarq-gx q)))) (ay (gabs (fx- jy (astarq-gy q))))
+                (hv (if (fx< ax ay) (fx+ (fx* ay 13860) (fx* ax 5741))
+                                    (fx+ (fx* ax 13860) (fx* ay 5741))))
+                (nf (fx+ ng hv)))
+           (if (fx>= nf 67000000)
+             (i32-vec-set ws 32769 2)
+             (let* (((w0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws o jp) (fx+ o 1) ng)
+                                                 (fx+ o 2) (fxor st-lo d)) (fx+ o 3) uslot))
+                    ((w1 !i32-vec) (if fresh (i32-vec-set w0 32772 (fx+ (i32-vec-ref w0 32772) 1)) w0)))
+               (if (fx<= nf cur-f)
+                 (let ((sp (i32-vec-ref w1 32770)))
+                   (if (fx>= sp 2048) (i32-vec-set w1 32769 2)
+                     (i32-vec-set (i32-vec-set w1 32770 (fx+ sp 1)) (fx+ 32776 sp) slot)))
+                 (let ((hsz (i32-vec-ref w1 32771)))
+                   (if (fx>= hsz 8192) (i32-vec-set w1 32769 2)
+                     (let* ((hs (fxshr (fx+ ax ay) 4)) (htie (if (fx> hs 31) 31 hs))
+                            (key (fxor (fxshl nf 5) htie)))
+                       (lim/i32h-push (i32-vec-set w1 32771 (fx+ hsz 1)) 34824 hsz key slot))))))))))))
+
+  ;; Counts reconstructed JPS path vertices directly along par_slot chain in L2 hash table ws (zero idivq via inv-s).
+  (def- jpsh-recon-count ((s i64) (inv-s i64) (pn i64) (ws &i32-vec) (slot i64) (steps i64)) -> i64
+    (let* ((o (fxshl slot 2)) (cur (i32-vec-ref ws o)) (pslot (i32-vec-ref ws (fx+ o 3))))
+      (if (or (fx< pslot 0) (fx>= steps pn)) (fx+ steps 1)
+        (let* ((par (i32-vec-ref ws (fxshl pslot 2)))
+               (cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s)))
+               (py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
+               (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py))))
+          (jpsh-recon-count s inv-s pn ws pslot (fx+ steps (if (fx> adx ady) adx ady)))))))
+
+  ;; Fills xs and ys directly from par_slot chain in L2 hash table ws (zero idivq via inv-s).
+  (def- jpsh-recon-fill ((s i64) (inv-s i64) (ws &i32-vec) (slot i64) (idx i64) (exp i64)
+                         (ncard i64) (ndiag i64) (xs !i32-vec) (ys !i32-vec)) -> GridPath
+    (let* ((o (fxshl slot 2)) (cur (i32-vec-ref ws o)) (pslot (i32-vec-ref ws (fx+ o 3)))
+           (cy (fxshr (fx* cur inv-s) 36)) (cx (fx- cur (fx* cy s))))
+      (if (or (fx< pslot 0) (fx<= idx 0))
+        (let* ((xs-fin (i32-vec-set xs 0 (fx- cx 1))) (ys-fin (i32-vec-set ys 0 (fx- cy 1)))
+               (cost (f64+ (f64 ncard) (f64* (f64 ndiag) (f64sqrt 2.0)))))
+          (make-gridpath t cost xs-fin ys-fin exp))
+        (let* ((par (i32-vec-ref ws (fxshl pslot 2)))
+               (py (fxshr (fx* par inv-s) 36)) (px (fx- par (fx* py s)))
+               (adx (gabs (fx- cx px))) (ady (gabs (fx- cy py)))
+               (d (if (fx> adx ady) adx ady)) (rem (if (fx> d idx) idx d))
+               (diag (and (fx> adx 0) (fx> ady 0))))
+          (if (fx= rem 1)
+            (jpsh-recon-fill s inv-s ws pslot (fx- idx 1) exp (if diag ncard (fx+ ncard 1)) (if diag (fx+ ndiag 1) ndiag)
+              (i32-vec-set xs idx (fx- cx 1)) (i32-vec-set ys idx (fx- cy 1)))
+            (let* ((sx (lim/i64-sign (fx- px cx))) (sy (lim/i64-sign (fx- py cy)))
+                   ((xs2 !i32-vec) (fill-seg-coord xs (fx- cx 1) sx idx rem))
+                   ((ys2 !i32-vec) (fill-seg-coord ys (fx- cy 1) sy idx rem)))
+              (jpsh-recon-fill s inv-s ws pslot (fx- idx rem) exp
+                (if diag ncard (fx+ ncard rem)) (if diag (fx+ ndiag rem) ndiag) xs2 ys2)))))))
+
+  ;; 200KB L2-resident pure-integer !i32-vec O(1) JPS+ kernel (zero 4.4MB alloc, zero f64 casts, full pwfc!).
+  (def- jpsh-one ((ws !i32-vec) (g GridMap) (q AstarQ) (u-sl i64) (uxy-m i64) (exp i64)
+                  (st-lo i64) (cur-f i64) (gu i64)) -> !i32-vec
+    (let ((dmask (fxshr uxy-m 40)))
       (if (fx= dmask 0)
-        (let* ((sp (bf64->i64 (f64-vec-ref buf (fx+ ms 2))))
-               (h0 (astarq-h0 q))
-               (sz (if (fx> sp 0) 0 (bf64->i64 (f64-vec-ref buf h0)))))
-          (if (and (fx<= sp 0) (fx<= sz 0))
-            (f64-vec-set (f64-vec-set buf ms (i64->bf64 exp)) (fx+ ms 1) -1.0)
+        (let* ((sp (i32-vec-ref ws 32770)) (hsz (if (fx> sp 0) 0 (i32-vec-ref ws 32771))))
+          (if (and (fx<= sp 0) (fx<= hsz 0))
+            (i32-vec-set (i32-vec-set ws 32768 exp) 32769 -1)
             (let* ((from-stk (fx> sp 0))
-                   (top (if from-stk 0.0 (f64-vec-ref buf (fx+ h0 1))))
-                   (nu (if from-stk (bf64->i64 (f64-vec-ref buf (fx+ (astarq-stk0 q) (fx- sp 1)))) (kv62-node top)))
-                   (ncur (if from-stk cur-ff (f64 (kv62-f top))))
-                   (nsz (fx- sz 1))
-                   (last (if (or from-stk (fx<= nsz 0)) 0.0 (f64-vec-ref buf (fx+ h0 sz))))
-                   ((b1 !f64-vec)
-                     (cond
-                       (from-stk
-                        (f64-vec-set buf (fx+ ms 2) (i64->bf64 (fx- sp 1))))
-                       ((fx<= nsz 0) (f64-vec-set buf h0 (i64->bf64 0)))
-                       (t
-                        (gpheap-dn (f64-vec-set buf h0 (i64->bf64 nsz)) h0 0 nsz last))))
-                   (uo (fxshl nu 1))
-                   (meta (f64-vec-ref b1 (fx+ uo 1))))
+                   (nslot (if from-stk (i32-vec-ref ws (fx+ 32776 (fx- sp 1))) (i32-vec-ref ws 34825)))
+                   (ncur (if from-stk cur-f (fxshr (i32-vec-ref ws 34824) 5)))
+                   (nsz (fx- hsz 1))
+                   ((w1 !i32-vec)
+                    (cond
+                      (from-stk (i32-vec-set ws 32770 (fx- sp 1)))
+                      ((fx<= nsz 0) (i32-vec-set ws 32771 0))
+                      (t (let* ((lo (fx+ 34824 (fxshl nsz 1)))
+                                (lk (i32-vec-ref ws lo)) (lv (i32-vec-ref ws (fx+ lo 1))))
+                           (lim/i32h-dn (i32-vec-set ws 32771 nsz) 34824 0 nsz lk lv)))))
+                   (uo (fxshl nslot 2)) (meta (i32-vec-ref w1 (fx+ uo 2))))
               (cond
-                ((not (f64< meta hi)) (jps-one-fast b1 g q 0 0 exp lo hi ncur 0.0))
-                ((fx= nu (astarq-goal q)) (f64-vec-set (f64-vec-set b1 ms (i64->bf64 exp)) (fx+ ms 1) 0.0))
-                ((fx>= exp (astarq-max-exp q)) (f64-vec-set (f64-vec-set b1 ms (i64->bf64 exp)) (fx+ ms 1) 1.0))
-                (t (let* ((nguf (f64-vec-ref b1 uo))
-                          (s (astarq-s q)) (dir (fxand (fxshr (bf64->i64 meta) 19) 15))
-                          (uy (fxshr (fx* nu (astarq-inv-s q)) 36)) (ux (fx- nu (fx* uy s)))
-                          (nm (jps-mask-from-dir (gridmap-padded g) nu dir s (astarq-cc q)))
-                          ((b2 !f64-vec) (f64-vec-set b1 (fx+ uo 1) (f64+ meta 8388608.0))))
-                     (jps-one-fast b2 g q nu (fxor (fxshl nm 40) (fxor (fxshl ux 20) uy)) (fx+ exp 1) lo hi ncur nguf)))))))
-        (let* ((d (i64-ctz dmask)) (rem (fxand dmask (fx- dmask 1)))
+                ((not (fx= (fxand meta 16) 0)) (jpsh-one w1 g q 0 0 exp st-lo ncur 0))
+                (t (let ((nu (i32-vec-ref w1 uo)))
+                     (cond
+                       ((fx= nu (astarq-goal q))
+                        (i32-vec-set (i32-vec-set (i32-vec-set w1 32768 exp) 32769 0) 32773 nslot))
+                       ((fx>= exp (astarq-max-exp q))
+                        (i32-vec-set (i32-vec-set w1 32768 exp) 32769 1))
+                       (t (let* ((ngu (i32-vec-ref w1 (fx+ uo 1)))
+                                 (s (astarq-s q)) (dir (fxand meta 15))
+                                 (uy (fxshr (fx* nu (astarq-inv-s q)) 36)) (ux (fx- nu (fx* uy s)))
+                                 (nm (jps-mask-from-dir (gridmap-padded g) nu dir s (astarq-cc q)))
+                                 ((w2 !i32-vec) (i32-vec-set w1 (fx+ uo 2) (fxor meta 16))))
+                            (jpsh-one w2 g q (fxor (fxshl nu 13) nslot)
+                              (fxor (fxshl nm 40) (fxor (fxshl ux 20) uy)) (fx+ exp 1) st-lo ncur ngu))))))))))
+        (let* ((u (fxshr u-sl 13)) (uslot (fxand u-sl 8191))
+               (d (i64-ctz dmask)) (rem (fxand dmask (fx- dmask 1)))
                (ux (fxand (fxshr uxy-m 20) 1048575)) (uy (fxand uxy-m 1048575))
                (nuxy-m (fxor (fxshl rem 40) (fxand uxy-m 1099511627775)))
                (pad (gridmap-padded g)) (s (astarq-s q)) (cc (astarq-cc q))
@@ -1392,46 +1467,56 @@
                             (fxor (fxshl jx0 22) jy0))))
                       (jps-plus-jump (gridmap-jpsp g) s u ux uy d (astarq-gx q) (astarq-gy q)))))
           (if (fx< jxy 0)
-            (jps-one-fast buf g q u nuxy-m exp lo hi cur-ff guf)
+            (jpsh-one ws g q u-sl nuxy-m exp st-lo cur-f gu)
             (let* ((jx (fxshr jxy 22)) (jy (fxand jxy 4194303)) (jp (fx+ (fx* jy s) jx))
                    (adx (gabs (fx- jx ux))) (ady (gabs (fx- jy uy)))
-                   (step-c (if (or (fx= adx 0) (fx= ady 0)) (fx* (fx+ adx ady) 93222358) (fx* adx 131836323)))
-                   (ngf (f64+ guf (f64 step-c)))
-                   ((b1 !f64-vec) (astar-relax-one buf q u jp d jx jy ngf lo hi cur-ff)))
-              (if (f64> (f64-vec-ref b1 (fx+ ms 1)) 0.0) b1
-                (jps-one-fast b1 g q u nuxy-m exp lo hi cur-ff guf))))))))
+                   (step-c (if (or (fx= adx 0) (fx= ady 0)) (fx* (fx+ adx ady) 13860) (fx* adx 19601)))
+                   (ng (fx+ gu step-c))
+                   ((w1 !i32-vec) (jpsh-relax ws q uslot jp d jx jy ng st-lo cur-f)))
+              (if (fx> (i32-vec-ref w1 32769) 0) w1
+                (jpsh-one w1 g q u-sl nuxy-m exp st-lo cur-f gu))))))))
 
-  ;; Outer batch driver for single-buffer pwfc-specialized JPS (reuses AstarQ, recon-path-f64, zero per-query allocs).
-  (def- jps-fast-batch ((g GridMap) (pad u8-vec) (s i64) (inv-s i64) (pn i64) (cc bool) (max-exp i64)
-                        (sxs i32-vec) (sys i32-vec) (gxs i32-vec) (gys i32-vec)
-                        (q i64) (qi i64) (ms i64) (stk0 i64) (stk-cap i64) (h0 i64) (hcap i64) (stamp i64)
-                        (buf !f64-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
+  ;; Outer batch driver for 200KB L2 hash-table JPS+ (zero 4.4MB alloc, falls back to jps-loop on >6144 jump points).
+  (def- jpsh-batch ((g GridMap) (pad u8-vec) (s i64) (inv-s i64) (pn i64) (cc bool) (max-exp i64)
+                    (sxs i32-vec) (sys i32-vec) (gxs i32-vec) (gys i32-vec)
+                    (q i64) (qi i64) (stamp i64) (ws !i32-vec) (out (!vec GridPath))) -> (res/Result (vec GridPath) str)
     (if (fx>= qi q) (res/Ok out)
       (let* ((sx (fx+ (i32-vec-ref sxs qi) 1)) (sy (fx+ (i32-vec-ref sys qi) 1))
              (gx (fx+ (i32-vec-ref gxs qi) 1)) (gy (fx+ (i32-vec-ref gys qi) 1))
              (sp (fx+ (fx* sy s) sx)) (gp (fx+ (fx* gy s) gx)))
         (cond
           ((or (not (fx= (u8-vec-ref pad sp) 0)) (not (fx= (u8-vec-ref pad gp) 0)))
-           (jps-fast-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms stk0 stk-cap h0 hcap stamp buf (vec-set out qi (no-path 0))))
+           (jpsh-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) stamp ws (vec-set out qi (no-path 0))))
           ((fx= sp gp)
-           (jps-fast-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms stk0 stk-cap h0 hcap stamp buf (vec-set out qi (trivial-path (fx- sx 1) (fx- sy 1)))))
+           (jpsh-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) stamp ws (vec-set out qi (trivial-path (fx- sx 1) (fx- sy 1)))))
           (t
-           (let* ((lo (i64->bf64 (fxshl stamp 23))) (hi (i64->bf64 (fxshl (fx+ stamp 1) 23))) (so (fxshl sp 1))
-                  (f0 (grid-h 0 sx sy gx gy)))
-             (if (or (fx>= f0 137304735744) (fx>= stamp 536870908))
+           (let* ((ax (gabs (fx- sx gx))) (ay (gabs (fx- sy gy)))
+                  (f0 (if (fx< ax ay) (fx+ (fx* ay 13860) (fx* ax 5741)) (fx+ (fx* ax 13860) (fx* ay 5741)))))
+             (if (or (fx>= f0 67000000) (fx>= stamp 67108860))
                (jps-loop (make-gridqcfg pad s pn 0 0 0 0 t cc t max-exp (make-batchctx sxs sys gxs gys q) qi 2)
                  0 0 0.0 -2 0 2 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out)
-               (let* ((jq (make-astarq s inv-s gx gy gp cc max-exp ms stk0 stk-cap h0 hcap))
-                      ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf so 0.0) (fx+ so 1) (f64+ lo 4194304.0)) (fx+ ms 1) 0.0) (fx+ ms 2) (i64->bf64 1)) stk0 (i64->bf64 sp)) h0 (i64->bf64 0)))
-                      ((b2 !f64-vec) (jps-one-fast b1 g jq 0 0 0 lo hi (f64 f0) 0.0))
-                      (exp (bf64->i64 (f64-vec-ref b2 ms))) (st (f64-vec-ref b2 (fx+ ms 1))))
+               (let* ((st-lo (fxshl stamp 5))
+                      (sslot (fxand (fxshr (fx* sp 2654435761) 19) 8191)) (so (fxshl sslot 2))
+                      (jq (make-astarq s inv-s gx gy gp cc max-exp 32768 32776 2048 34824 8192))
+                      ((w1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                                       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws so sp)
+                                         (fx+ so 1) 0) (fx+ so 2) (fxor st-lo 8)) (fx+ so 3) -1)
+                                         32769 0) 32770 1) 32771 0) 32772 1) 32776 sslot))
+                      ((w2 !i32-vec) (jpsh-one w1 g jq 0 0 0 st-lo f0 0))
+                      (exp (i32-vec-ref w2 32768)) (st (i32-vec-ref w2 32769)))
                  (cond
-                   ((f64= st 1.0) (res/Err "pathfind: max-expansions limit exceeded"))
-                   ((f64= st 2.0)
+                   ((fx= st 1) (res/Err "pathfind: max-expansions limit exceeded"))
+                   ((fx= st 2)
                     (jps-loop (make-gridqcfg pad s pn 0 0 0 0 t cc t max-exp (make-batchctx sxs sys gxs gys q) qi 2)
                       0 0 0.0 -2 0 2 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
-                   (t (let ((path (if (f64= st 0.0) (recon-path-f64 s pn gp b2 exp) (no-path exp))))
-                        (jps-fast-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms stk0 stk-cap h0 hcap (fx+ stamp 2) b2 (vec-set out qi path)))))))))))))
+                   (t (let ((path (if (fx= st 0)
+                                    (let* ((gsl (i32-vec-ref w2 32773))
+                                           (plen (jpsh-recon-count s inv-s pn w2 gsl 0)))
+                                      (jpsh-recon-fill s inv-s w2 gsl (fx- plen 1) exp 0 0
+                                        (i32-vec-make plen 0) (i32-vec-make plen 0)))
+                                    (no-path exp))))
+                        (jpsh-batch g pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1)
+                          (fx+ stamp 1) w2 (vec-set out qi path)))))))))))))
 
   ;; Runs Jump Point Search on an 8-way uniform-cost grid under explicit options (rejects 4-way options).
   (def grid-jps-opts ((g GridMap) (sx int) (sy int) (gx int) (gy int) (opts GridOpts)) -> (res/Result GridPath str)
@@ -1467,17 +1552,12 @@
          (match (check-batch-coords (gridmap-w g) (gridmap-h g) sxs sys gxs gys 0 q)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (let* ((pad (gridmap-padded g)) (s (gridmap-stride g))
-                   (ms (fxshl pn 1)) (stk0 (fx+ ms 4))
-                   (stk-cap (lim/i64-min pn 8192)) (h0 (fx+ stk0 stk-cap))
-                   (hcap (lim/i64-max 2048 (lim/i64-min 16384 pn)))
-                   (btot (fx+ h0 (fx+ hcap 1))))
-              (if (and (fx< pn 524286) (fx>= s 3) (fx<= s 16383) (fx<= btot 33554432)
+            (let* ((pad (gridmap-padded g)) (s (gridmap-stride g)))
+              (if (and (fx< pn 524286) (fx>= s 3) (fx<= s 16383)
                        (or (gridopts-corner-cut opts) (fx> (len (gridmap-jpsp g)) 0)))
-                (jps-fast-batch g pad s (fx+ (fx/ 68719476736 s) 1) pn (gridopts-corner-cut opts)
+                (jpsh-batch g pad s (fx+ (fx/ 68719476736 s) 1) pn (gridopts-corner-cut opts)
                   (lim/pathlimits-max-expansions (gridopts-limits opts))
-                  sxs sys gxs gys q 0 ms stk0 stk-cap h0 hcap 2
-                  (f64-vec-make btot 0.0) (vec-make q (no-path 0)))
+                  sxs sys gxs gys q 0 1 (i32-vec-make 51208 0) (vec-make q (no-path 0)))
                 (let* (((ws !f64-vec) (f64-vec-make (fxshl pn 1) 0.0))
                        ((heap !f64-vec) (gheap-new))
                        ((out (!vec GridPath)) (vec-make q (no-path 0)))
