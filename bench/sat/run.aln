@@ -10,21 +10,11 @@
 (import str :as s)
 (import cli :as cli)
 (import sh :as sh)
+(import sat_bench_common :as sc)
 (import sjson :as j)
 (import sat_dimacs :as d)
 (import sat_gen :as g)
 (import result :as r)
-
-;; Elements of xs satisfying keep.
-(def- (keep-if a) ((keep (fn (a) bool)) (xs (list a))) -> (list a)
-  (cond
-    ((null xs) nil)
-    ((funcall keep (car xs)) (cons (car xs) (keep-if keep (cdr xs))))
-    (t (keep-if keep (cdr xs)))))
-
-;; f applied to every element of xs.
-(def- (map-of a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
-  (if (null xs) nil (cons (funcall f (car xs)) (map-of f (cdr xs)))))
 
 ;; The integers lo..hi-1.
 (def- iota ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (iota (fx+ lo 1) hi))))
@@ -65,14 +55,6 @@
                   "over N interleaved rounds (default 3). --baseline-rev builds the legacy-API entrant against\n"
                   "lib/sat.aln at REV for before/after numbers.")))
     (if to-err (print-err msg) (print msg))))
-
-;; Directory holding this script (bench/sat/), from ALIEN_SCRIPT_PATH or the working directory.
-(def- bench-dir () -> str (!fs-ro !exec)
-  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH")))
-         (sp (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") "")))
-    (if (fx> (len sp) 0)
-      (let ((rp (sh/realpath sp))) (sh/dirname (if (null rp) sp rp)))
-      (sh/path-join (sh/cwd) "bench/sat"))))
 
 ;; The 40 deterministic 120-variable workloads precede the known PHP(7,6) refutation.
 (def- phase120 ((i i64) (acc (list g/GenCnf))) -> (list g/GenCnf)
@@ -126,24 +108,10 @@
          (frac (if (pairp (cdr parts)) (s/parse-uint (s/pad-right (sub (cadr parts) 0 (if (fx< (len (cadr parts)) 3) (len (cadr parts)) 3)) 3 "0")) 0)))
     (if (and (integerp whole) (integerp frac)) (+ (* whole 1000) frac) 0)))
 
-;; Unsigned value of tok[i..n), or 0 when a byte is not a digit.
-(def- digits-of ((tok str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((d (fx- (byte tok i) 48))) (if (or (fx< d 0) (fx> d 9)) 0 (digits-of tok (fx+ i 1) n (fx+ (fx* acc 10) d))))))
-
-;; Value of a decimal token with an optional leading '-', or 0 when it is not an integer of at most 18 digits.
-(def- tok-int ((tok str)) -> i64
-  (let ((n (len tok)))
-    (cond
-      ((or (fx= n 0) (fx> n 19)) 0)
-      ((fx= (byte tok 0) 45) (fx- 0 (digits-of tok 1 n 0)))
-      ((fx> n 18) 0)
-      (t (digits-of tok 0 n 0)))))
-
 ;; Nonzero integer literals of a `v ... 0` model line.
 (def- model-of ((line str)) -> (list i64)
   (let ((toks (if (fx= (len line) 0) nil (cdr (s/split-ws line)))))
-    (keep-if (lambda ((x i64)) (not (fx= x 0))) (map-of tok-int toks))))
+    (sc/keep-if (lambda ((x i64)) (not (fx= x 0))) (sc/map-of sc/tok-int toks))))
 
 ;; Status code of a `s ...` line.
 (def- status-of ((line str)) -> i64
@@ -151,7 +119,7 @@
 
 ;; The search counters of a stats line, in the order conflicts decisions propagations restarts reductions deleted.
 (def- counters-of ((toks (list str))) -> (list int)
-  (map-of (lambda (k) (stat-of toks k)) (list "conflicts" "decisions" "propagations" "restarts" "reductions" "deleted")))
+  (sc/map-of (lambda (k) (stat-of toks k)) (list "conflicts" "decisions" "propagations" "restarts" "reductions" "deleted")))
 
 ;; Runs argv pinned under a timeout and GNU time; parses the comparator output into a Run.
 (def- exec-run ((ctx Ctx) (secs i64) (argv (list str))) -> Run (!io !fs !exec !try)
@@ -211,7 +179,7 @@
   (cond
     ((not (fx= (run-status run) (run-status c-run))) (cat "status " (run-line run)))
     ((and (arm-counters arm) (not (equal (run-counters run) (run-counters c-run))))
-     (cat "counters " (string-join (map-of str (run-counters run)) " ") " vs C " (string-join (map-of str (run-counters c-run)) " ")))
+     (cat "counters " (string-join (sc/map-of str (run-counters run)) " ") " vs C " (string-join (sc/map-of str (run-counters c-run)) " ")))
     ((and (fx= (run-status run) 10) (not (model-ok cnf (run-model run)))) "model")
     ((and (arm-counters arm) (not (equal (run-model run) (run-model c-run)))) "signed model transcript")
     (t "")))
@@ -273,12 +241,12 @@
 
 ;; Runs of instance i and entrant k.
 (def- runs-of ((xs (list Sample)) (i i64) (k i64)) -> (list Run)
-  (map-of sample-run (keep-if (lambda (smp) (and (fx= (sample-inst smp) i) (fx= (sample-arm smp) k))) xs)))
+  (sc/map-of sample-run (sc/keep-if (lambda (smp) (and (fx= (sample-inst smp) i) (fx= (sample-arm smp) k))) xs)))
 
 ;; Median of f over completed runs (status known), or -1 when none completed.
 (def- med ((rs (list Run)) (f (fn (Run) int))) -> int
-  (let ((done (keep-if (lambda (q) (fx> (run-status q) 0)) rs)))
-    (if (null done) -1 (s/median-i64 (map-of f done)))))
+  (let ((done (sc/keep-if (lambda (q) (fx> (run-status q) 0)) rs)))
+    (if (null done) -1 (s/median-i64 (sc/map-of f done)))))
 
 ;; Milliseconds text of the median solve time of runs: "unknown" when none finished but one reported a budget or
 ;; limit (`s UNKNOWN`), "timeout" when none reported a status.
@@ -286,13 +254,13 @@
   (let ((ns (med rs run-solve-ns)))
     (cond
       ((>= ns 0) (s/fmt-f64-1 (f64/ (f64 ns) 1000000.0)))
-      ((pairp (keep-if (lambda ((q Run)) (s/starts-with (run-line q) "s UNKNOWN")) rs)) "unknown")
+      ((pairp (sc/keep-if (lambda ((q Run)) (s/starts-with (run-line q) "s UNKNOWN")) rs)) "unknown")
       (t "timeout"))))
 
 ;; Per-instance table row: name, result, conflicts, propagations, median solve ms per entrant, Alien/C ratio.
 (def- inst-row ((ctx Ctx) (xs (list Sample)) (x g/GenCnf) (i i64)) -> (list str)
   (let* ((arms (ctx-arms ctx)) (c-runs (runs-of xs i 0)) (c (car (runs-of xs i -1)))
-         (cells (map-of (lambda (k) (ms-cell (runs-of xs i k))) (iota 0 (length arms))))
+         (cells (sc/map-of (lambda (k) (ms-cell (runs-of xs i k))) (iota 0 (length arms))))
          (alien-k (fx- (length arms) 1)) (a (med (runs-of xs i alien-k) run-solve-ns)) (cm (med c-runs run-solve-ns)))
     (append (list (g/gencnf-name x) (status-name (run-status c)) (str (car (run-counters c))) (str (nth 2 (run-counters c))))
             cells
@@ -304,7 +272,7 @@
 (def- arm-total ((ctx Ctx) (xs (list Sample)) (k i64)) -> (list str)
   (let* ((n (length (ctx-insts ctx)))
          (m (lambda ((i i64) (f (fn (Run) int))) (med (runs-of xs i k) f)))
-         (done (keep-if (lambda (i) (>= (funcall m i run-solve-ns) 0)) (iota 0 n)))
+         (done (sc/keep-if (lambda (i) (>= (funcall m i run-solve-ns) 0)) (iota 0 n)))
          (solve (sum-of (lambda (i) (funcall m i run-solve-ns)) done))
          (c-solve (sum-of (lambda (i) (med (runs-of xs i 0) run-solve-ns)) done))
          (wall (sum-of (lambda (i) (funcall m i run-wall-ns)) done))
@@ -313,7 +281,7 @@
          (alloc (max-of (lambda (i) (funcall m i run-alloc)) done -1))
          (props (sum-of (lambda (i) (nth 2 (run-counters (car (runs-of xs i -1))))) done))
          (confs (sum-of (lambda (i) (car (run-counters (car (runs-of xs i -1))))) done))
-         (ratios (map-of (lambda (i) (/ (* 1000 (funcall m i run-solve-ns)) (let ((c (med (runs-of xs i 0) run-solve-ns))) (if (> c 1) c 1)))) done))
+         (ratios (sc/map-of (lambda (i) (/ (* 1000 (funcall m i run-solve-ns)) (let ((c (med (runs-of xs i 0) run-solve-ns))) (if (> c 1) c 1)))) done))
          (secs (f64/ (f64 (if (> solve 0) solve 1)) 1000000000.0)))
     (list (arm-name (nth k (ctx-arms ctx))) (cat (str (length done)) "/" (str n))
           (s/fmt-f64-2 secs) (s/fmt-f64-2 (f64/ (f64 wall) 1000000000.0)) (s/fmt-f64-2 (f64/ (f64 cpu) 1000.0))
@@ -325,15 +293,15 @@
 
 ;; Prints both summary tables.
 (def- report ((ctx Ctx) (xs (list Sample))) !io
-  (let* ((arms (ctx-arms ctx)) (names (map-of arm-name arms))
-         (rows (map-of (lambda (i) (inst-row ctx xs (nth i (ctx-insts ctx)) i)) (iota 0 (length (ctx-insts ctx))))))
+  (let* ((arms (ctx-arms ctx)) (names (sc/map-of arm-name arms))
+         (rows (sc/map-of (lambda (i) (inst-row ctx xs (nth i (ctx-insts ctx)) i)) (iota 0 (length (ctx-insts ctx))))))
     (progn
       (print "\nMedian solve time (ms; parse and process start excluded):")
       (print (s/fmt-table (append (list "instance" "result" "conflicts" "propagations") names (list "Alien/C")) rows))
       (print "\nTotals over completed instances (solve/wall/CPU in s, RSS = largest per-instance median peak, ALLOC = largest Alien ALLOC_BYTES):")
       (print (s/fmt-table (list "entrant" "done" "solve s" "wall s" "CPU s" "RSS MiB" "ALLOC MiB" "Mprops/s" "Kconfl/s"
                                 "total vs C" "median vs C")
-                          (map-of (lambda (k) (arm-total ctx xs k)) (iota 0 (length arms))))))))
+                          (sc/map-of (lambda (k) (arm-total ctx xs k)) (iota 0 (length arms))))))))
 
 ;; Returns a portable Python version token without a build-specific local suffix.
 (def- python-version ((exe str)) -> str (!fs-ro !exec)
@@ -351,18 +319,18 @@
 (def- sat-checksum ((ctx Ctx) (xs (list Sample))) -> str !exec
   (transcript-sha
     (string-join
-      (map-of (lambda (i)
+      (sc/map-of (lambda (i)
                 (let* ((x (nth i (ctx-insts ctx))) (ref (car (runs-of xs i -1))))
                   (format-sexp (list (g/gencnf-name x) (run-status ref) (run-counters ref) (run-model ref)))))
         (iota 0 (length (ctx-insts ctx)))) "\n")))
 
 ;; JSON text of the per-instance medians.
 (def- json-of ((ctx Ctx) (xs (list Sample)) (py str) (up0 str) (up1 str) (dlx (? str)) (maxsat (? str))) -> str !exec
-  (let ((items (map-of (lambda (i)
+  (let ((items (sc/map-of (lambda (i)
                       (let ((x (nth i (ctx-insts ctx))))
                         (cat "{\"instance\":\"" (g/gencnf-name x) "\",\"result\":\"" (status-name (run-status (car (runs-of xs i -1))))
                              "\",\"solve_ms\":{"
-                             (string-join (map-of (lambda (k) (cat "\"" (arm-name (nth k (ctx-arms ctx))) "\":"
+                             (string-join (sc/map-of (lambda (k) (cat "\"" (arm-name (nth k (ctx-arms ctx))) "\":"
                                                                 (let ((v (med (runs-of xs i k) run-solve-ns))) (if (< v 0) "null" (s/fmt-f64-2 (f64/ (f64 v) 1000000.0))))))
                                                (iota 0 (length (ctx-arms ctx))))
                                           ",")
@@ -378,20 +346,6 @@
 ;; Load averages from /proc/loadavg.
 (def- loadavg () -> str (!fs-ro !try) (s/trim (sh/read-file-or "/proc/loadavg" "?")))
 
-;; Builds a program with argv; returns its output path, or nil after printing a [SKIP] or error line.
-(def- build ((label str) (argv (list str)) (out str)) -> (? str) (!io !fs-ro !exec)
-  (let ((res (sh/exec-cmd argv nil)))
-    (if (and (fx= (at res 0) 0) (sh/file-p out)) out
-      (progn (print (cat "[SKIP] " label ": build failed: " (s/trim (at res 2)))) nil))))
-
-;; Overlays the SAT files from the same revision, retaining current helpers only if they did not exist there.
-(def- baseline-overlay ((git str) (repo str) (lib str) (rev str) (paths (list str))) -> bool (!fs !exec)
-  (if (null paths) t
-    (let* ((path (car paths)) (res (sh/exec-cmd (list git "-C" repo "show" (cat rev ":lib/" path)) nil)))
-      (progn
-        (if (fx= (at res 0) 0) (write-file (sh/path-join (sh/path-join lib "exp") path) (at res 1)) nil)
-        (baseline-overlay git repo lib rev (cdr paths))))))
-
 ;; Extracts SAT and its algorithm shards at rev into an isolated library tree for the baseline entrant.
 (def- baseline-lib ((repo str) (work str) (rev str)) -> (? str) (!io !fs !exec !try)
   (let* ((git (sh/which "git")) (lib (sh/path-join work "baselib")))
@@ -401,14 +355,14 @@
           (progn
             (sh/copy-tree (sh/path-join repo "lib") lib)
             (write-file (sh/path-join lib "sat.aln") (at res 1))
-            (baseline-overlay git repo lib rev (list "sat_arena.aln" "sat_cdcl.aln" "sat_cdcl_kernel.aln" "sat_check.aln" "sat_dimacs.aln"))
+            (sc/baseline-overlay git repo lib rev (list "sat_arena.aln" "sat_cdcl.aln" "sat_cdcl_kernel.aln" "sat_check.aln" "sat_dimacs.aln"))
             lib))))))
 
 ;; Builds the optional Go entrant.
 (def- go-arm ((bd str) (work str) (reps i64)) -> (? Arm) (!io !fs-ro !exec)
   (let ((go (sh/which "go")))
     (if (null go) (progn (print "[SKIP] Go entrant: go not found") nil)
-      (let ((bin (build "Go entrant" (list "/usr/bin/env" "GOAMD64=v3" "CGO_ENABLED=0" go "build" "-o" (sh/path-join work "cdcl_go") (sh/path-join bd "cdcl.go"))
+      (let ((bin (sc/build "Go entrant" (list "/usr/bin/env" "GOAMD64=v3" "CGO_ENABLED=0" go "build" "-o" (sh/path-join work "cdcl_go") (sh/path-join bd "cdcl.go"))
                    (sh/path-join work "cdcl_go"))))
         (if (null bin) nil (make-arm "Go" (list bin) reps 600 t))))))
 
@@ -416,7 +370,7 @@
 (def- rust-arm ((bd str) (work str) (reps i64)) -> (? Arm) (!io !fs-ro !exec)
   (let ((rust (sh/which "rustc")) (out (sh/path-join work "cdcl_rust")))
     (if (null rust) (progn (print "[SKIP] Rust entrant: rustc not found") nil)
-      (let ((bin (build "Rust entrant" (list rust "--edition=2021" "-C" "opt-level=3" "-C" "target-cpu=native" "-o" out
+      (let ((bin (sc/build "Rust entrant" (list rust "--edition=2021" "-C" "opt-level=3" "-C" "target-cpu=native" "-o" out
                                             (sh/path-join bd "cdcl.rs")) out)))
         (if (null bin) nil (make-arm "Rust" (list bin) reps 600 t))))))
 
@@ -428,7 +382,7 @@
 
 ;; Builds an Alien entrant from src against lib-dir.
 (def- alien-arm ((name str) (alien str) (lib-dir str) (src str) (out str) (rounds i64) (counters bool)) -> (? Arm) (!io !fs-ro !exec)
-  (let ((bin (build (cat name " entrant") (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" lib-dir "--file" src "--bin" out) out)))
+  (let ((bin (sc/build (cat name " entrant") (list alien "-O2" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" lib-dir "--file" src "--bin" out) out)))
     (if (null bin) nil (make-arm name (list "/usr/bin/env" "ALIEN_GC_STATS=1" bin "--call" "main" "--") rounds (if counters 600 120) counters))))
 
 ;; Every available entrant in report order: C (the certified reference) first, the Alien engine last.
@@ -436,7 +390,7 @@
   (let* ((reps (get opts "reps"))
          (gcc (sh/which (get opts "cc")))
          (c-bin (if (null gcc) nil
-                  (build "C comparator" (list gcc "-O3" "-march=native" "-std=c11" "-Wall" "-Wextra" "-o" (sh/path-join work "cdcl_c") (sh/path-join bd "cdcl.c"))
+                  (sc/build "C comparator" (list gcc "-O3" "-march=native" "-std=c11" "-Wall" "-Wextra" "-o" (sh/path-join work "cdcl_c") (sh/path-join bd "cdcl.c"))
                     (sh/path-join work "cdcl_c"))))
          (rev (get opts "baseline-rev"))
          (blib (if (null rev) nil (baseline-lib repo work rev)))
@@ -449,11 +403,11 @@
                      (if (null blib) nil
                        (alien-arm (cat "Alien " rev) alien blib (sh/path-join bd "sat_legacy.aln") (sh/path-join work "sat_base") 0 nil))
                      (alien-arm "Alien" alien (sh/path-join repo "lib") (sh/path-join bd "sat_alien.aln") (sh/path-join work "sat_alien") reps t))))
-    (keep-if (lambda (a) (not (null a))) arms)))
+    (sc/keep-if (lambda (a) (not (null a))) arms)))
 
 ;; Builds a checked binary arm with per-language native release flags.
 (def- link-dlx-arm ((name str) (cmd (list str)) (stem str) (reps i64)) -> (? Arm) (!io !fs-ro !exec)
-  (let ((bin (build name cmd stem)))
+  (let ((bin (sc/build name cmd stem)))
     (if (null bin) nil (make-arm name (list bin) reps 90 t))))
 
 ;; All arms operate on the same corpus and nearly identical seven-lane torus records.
@@ -461,9 +415,9 @@
   (let* ((reps (get opts "reps")) (rust (sh/which "rustc")) (go (sh/which "go"))
          (native (sh/path-join work "dlx_alien")) (cb (sh/path-join work "dlx_c"))
          (rb (sh/path-join work "dlx_rust")) (gb (sh/path-join work "dlx_go"))
-         (ab (build "Alien DLX" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" (sh/path-join repo "lib")
+         (ab (sc/build "Alien DLX" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" (sh/path-join repo "lib")
                                      "--file" (sh/path-join bd "dlx_alien.aln") "--bin" native) native)))
-    (keep-if (lambda (x) (not (null x)))
+    (sc/keep-if (lambda (x) (not (null x)))
       (list (link-dlx-arm "C -O3" (list cc "-O3" "-march=native" "-std=c11" "-Wall" "-Wextra" "-o" cb (sh/path-join bd "dlx.c")) cb reps)
             (if (null rust) nil
               (link-dlx-arm "Rust" (list rust "--edition=2021" "-C" "opt-level=3" "-C" "target-cpu=native" "-o" rb (sh/path-join bd "dlx.rs")) rb reps))
@@ -516,7 +470,7 @@
          (san (sh/path-join work "dlx_sanitized")) (expected (expected-dlx 50 nil)))
     (if (not (fx= (length arms) 6)) (progn (print-err "FAIL: DLX requires all six arms") nil)
       (let* ((fixture (sh/exec-cmd (append (arm-argv (last-of arms)) (list "--" "fixture")) nil))
-             (binary (build "DLX C sanitizer" (list cc "-O1" "-std=c11" "-g" "-fsanitize=address,undefined,leak"
+             (binary (sc/build "DLX C sanitizer" (list cc "-O1" "-std=c11" "-g" "-fsanitize=address,undefined,leak"
                                       "-fno-sanitize-recover=all" "-fno-pie" "-no-pie" "-o" san (sh/path-join bd "dlx.c")) san)))
         (if (or (null binary) (not (fx= (at fixture 0) 0))) nil
           (let* ((_w (write-file file (at fixture 1)))
@@ -542,7 +496,7 @@
 ;; Sanitizer builds are for validation only and never supply a timing sample.
 (def- check-c-sat ((bd str) (ctx Ctx) (samples (list Sample)) (cc str)) -> bool (!io !fs-ro !exec)
   (let* ((out (sh/path-join (ctx-work ctx) "cdcl_sanitized"))
-         (bin (build "CDCL C sanitizer" (list cc "-O1" "-std=c11" "-g" "-fsanitize=address,undefined,leak"
+         (bin (sc/build "CDCL C sanitizer" (list cc "-O1" "-std=c11" "-g" "-fsanitize=address,undefined,leak"
                                    "-fno-sanitize-recover=all" "-fno-pie" "-no-pie" "-o" out (sh/path-join bd "cdcl.c")) out)))
     (and (not (null bin)) (sanitized-sat bin ctx (ctx-insts ctx) samples 0))))
 
@@ -566,7 +520,7 @@
 (def- measure-maxsat ((bd str) (repo str) (work str) (alien str) (pin (list str)) (reps i64))
     -> (? str) (!io !fs-ro !exec)
   (let* ((out (sh/path-join work "maxsat_alien"))
-         (bin (build "Alien MaxSAT" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" (sh/path-join repo "lib")
+         (bin (sc/build "Alien MaxSAT" (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" (sh/path-join repo "lib")
                                         "--file" (sh/path-join bd "maxsat_alien.aln") "--bin" out) out)))
     (if (null bin) nil
       (let ((samples (maxsat-rounds bin pin reps "" nil)))
@@ -580,7 +534,7 @@
 
 ;; Runs the whole benchmark in work; returns the process exit status.
 (def- run-bench ((alien str) (opts (map str any)) (work str)) -> i64 (!io !fs !exec !try)
-  (let* ((bd (bench-dir)) (repo (sh/dirname (sh/dirname bd)))
+  (let* ((bd (sc/bench-dir)) (repo (sh/dirname (sh/dirname bd)))
          (arms (make-arms bd repo work alien opts))
          (env (sh/getenv-many (list "PIN")))
          (pin (cond ((get opts "pin") (get opts "pin")) ((has env "PIN") (s/trim (get env "PIN"))) (t "")))
@@ -598,7 +552,7 @@
       ((not (sh/exec-p "/usr/bin/time")) (progn (print-err "ERROR: GNU time (/usr/bin/time) is required for CPU and RSS") 1))
       (t
        (let* ((ctx (make-ctx work pre (get opts "reps") insts arms (nth 2 (arm-argv (last-of arms)))))
-              (_h (print (cat "bench/sat: " (str (length insts)) " instances, entrants: " (string-join (map-of arm-name arms) ", ")
+              (_h (print (cat "bench/sat: " (str (length insts)) " instances, entrants: " (string-join (sc/map-of arm-name arms) ", ")
                               "; pin " (if (null pre) "none" pin) "; load " (loadavg))))
               (checked (verify-all ctx insts 0 nil)))
          (if (or (null checked) (and (get opts "combinatorial") (not (check-c-sat bd ctx checked cc)))) 1
@@ -636,7 +590,7 @@
       (progn (print-err (cat "ERROR: " (cdr pr))) (print-usage t) 2)
       (let* ((opts (cdr pr))
              (comp (if (get opts "compiler") (get opts "compiler")
-                     (sh/path-join (sh/dirname (sh/dirname (bench-dir))) "build/alien"))))
+                     (sh/path-join (sh/dirname (sh/dirname (sc/bench-dir))) "build/alien"))))
         (cond
           ((get opts "help") (progn (print-usage nil) 0))
           ((not (sh/exec-p comp)) (progn (print-err (cat "ERROR: Alien compiler not executable: " comp)) 2))
