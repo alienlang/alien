@@ -1,0 +1,224 @@
+;;; ext/ml/kernels/emit_tbe_sr.aln -- Pure-Alien GIR Philox-4x32-10 Stochastic Rounding (BF16/FP16)
+;;; helpers and general hash-table CUDA TBE backward SR kernel (alien_pr_tbe_adagrad_sr).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Matches CPU Philox-4x32-10
+;;; (ext/ml/rt_tbe_ops.h / ext/ml/kernels/rt_w7_tbe_leaves_a.aln) bit-for-bit across all normal,
+;;; subnormal, overflow, Inf, and canonicalized NaN (0x7FC0 BF16 / 0x7E00 FP16) inputs.
+;;; Note on general fallback path (alien_pr_tbe_adagrad_sr, used when D % 4 != 0, D > 256, or
+;;; R >= 2^31): gradient accumulation uses red.global.add.f32 (same semantics as existing RNE
+;;; alien_pr_tbe_adagrad), which (a) is order-nondeterministic across multi-occurrence rows and
+;;; (b) flushes FP32 subnormal inputs and results to zero (FTZ) even on single-occurrence rows.
+;;; Exact CPU==GPU output weight bit-parity (including NaN canonicalized to 0x7FC0 BF16 / 0x7E00 FP16)
+;;; holds unconditionally on the deterministic sort-based fast path (rt_tbe_fast_bwd) and on
+;;; single-occurrence non-subnormal general-path rows; FP32 row_acc bit-parity holds for all finite
+;;; and Inf values (excluding hardware-unspecified FP32 arithmetic NaN payload bits).
+
+(module emit_tbe_sr
+  (import ptx_emit_cabi :as cg)
+  (import emit_plan_ops_pr_tbe :as pt)
+  (export stmt-philox-4x32-10-4w
+          stmt-f32-to-bf16-sr
+          stmt-f32-to-f16-sr
+          k-pr-tbe-adagrad-sr)
+
+  ;; Emits 10-round Philox-4x32-10 (Salmon et al. SC11) writing 4 uniform u32 outputs into
+  ;; pre-declared u32 vars pr0, pr1, pr2, pr3.
+  (def stmt-philox-4x32-10-4w ((c0 any) (c1 any) (c2 any) (c3 any) (k0 any) (k1 any)) -> (list any)
+    (let ((p0 (cg/c-var 'u32 "pr0")) (p1 (cg/c-var 'u32 "pr1"))
+          (p2 (cg/c-var 'u32 "pr2")) (p3 (cg/c-var 'u32 "pr3"))
+          (vk0 (cg/c-var 'u32 "pk0")) (vk1 (cg/c-var 'u32 "pk1")))
+      (list
+        (cg/c-set "pr0" 'u32 c0)
+        (cg/c-set "pr1" 'u32 c1)
+        (cg/c-set "pr2" 'u32 c2)
+        (cg/c-set "pr3" 'u32 c3)
+        (cg/c-let "pk0" 'u32 k0)
+        (cg/c-let "pk1" 'u32 k1)
+        (cg/c-for "prnd" 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 10) (cg/c-lit 'u32 1)
+          (list
+            (cg/c-let "pp0" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-lit 'u32 3528531795) p0))
+            (cg/c-let "pp1" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-lit 'u32 3449720151) p2))
+            (cg/c-let "lo0" 'u32 (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "pp0")))
+            (cg/c-let "hi0" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "pp0") (cg/c-lit 'u32 32))))
+            (cg/c-let "lo1" 'u32 (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "pp1")))
+            (cg/c-let "hi1" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "pp1") (cg/c-lit 'u32 32))))
+            (cg/c-set "pr0" 'u32 (cg/c-binop 'u32 'bit-xor (cg/c-binop 'u32 'bit-xor (cg/c-var 'u32 "hi1") p1) vk0))
+            (cg/c-set "pr1" 'u32 (cg/c-var 'u32 "lo1"))
+            (cg/c-set "pr2" 'u32 (cg/c-binop 'u32 'bit-xor (cg/c-binop 'u32 'bit-xor (cg/c-var 'u32 "hi0") p3) vk1))
+            (cg/c-set "pr3" 'u32 (cg/c-var 'u32 "lo0"))
+            (cg/c-set "pk0" 'u32 (cg/c-binop 'u32 'add vk0 (cg/c-lit 'u32 2654435769)))
+            (cg/c-set "pk1" 'u32 (cg/c-binop 'u32 'add vk1 (cg/c-lit 'u32 3144134277))))))))
+
+  ;; Branchless bit-exact f32 -> bf16 stochastic rounding into pre-declared u16 var dst-name.
+  ;; Matches w7ta_f32_to_bf16_sr bit-for-bit; any NaN canonicalizes to quiet NaN 0x7FC0 (32704).
+  (def stmt-f32-to-bf16-sr ((dst-name str) (val-e any) (rnd-e any)) -> (list any)
+    (let ((vu (cg/c-var 'u32 "sr_u"))
+          (va (cg/c-var 'u32 "sr_a"))
+          (vhi (cg/c-var 'u32 "sr_hi")))
+      (list
+        (cg/c-let "sr_u" 'u32 (cg/c-bitcast 'u32 'f32 val-e))
+        (cg/c-let "sr_a" 'u32 (cg/c-binop 'u32 'bit-and vu (cg/c-lit 'u32 2147483647)))
+        (cg/c-let "sr_hi" 'u32 (cg/c-binop 'u32 'shr vu (cg/c-lit 'u32 16)))
+        (cg/c-let "sr_fin" 'u32
+                  (cg/c-binop 'u32 'shr
+                              (cg/c-binop 'u32 'add vu (cg/c-binop 'u32 'bit-and rnd-e (cg/c-lit 'u32 65535)))
+                              (cg/c-lit 'u32 16)))
+        (cg/c-let "sr_sp" 'u32
+                  (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 va (cg/c-lit 'u32 2139095040))
+                               (cg/c-lit 'u32 32704)
+                               vhi))
+        (cg/c-set dst-name 'u16
+                  (cg/c-cast 'u16 'u32
+                             (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 va (cg/c-lit 'u32 2139095040))
+                                          (cg/c-var 'u32 "sr_sp")
+                                          (cg/c-var 'u32 "sr_fin")))))))
+
+  ;; Subnormal / underflow f32 -> f16 stochastic rounding (0 < |f| < 2^-14), pure integer bit ops.
+  ;; Matches w7_tbe_f32_to_f16_sr bit-for-bit across all exp in [0, 112] using 24-bit finite-resolution
+  ;; SR (exact for exp >= 102, i.e. sh <= 24; for exp == 0 or sh > 47, nonzero FP32 subnormals round up
+  ;; to min f16 subnormal with probability 2^-24, matching the CPU reference).
+  (def- stmt-f16-sr-subnormal ((dst-name str) (va any) (vs any) (rnd-e any)) -> (list any)
+    (let ((vexp (cg/c-var 'u32 "sr_exp"))
+          (vr24 (cg/c-var 'u32 "sr_r24"))
+          (vsh (cg/c-var 'u32 "sr_sh"))
+          (vsig (cg/c-var 'u32 "sr_sig"))
+          (vq (cg/c-var 'u32 "sr_q")))
+      (list
+        (cg/c-let "sr_exp" 'u32 (cg/c-binop 'u32 'shr va (cg/c-lit 'u32 23)))
+        (cg/c-let "sr_r24" 'u32 (cg/c-binop 'u32 'shr rnd-e (cg/c-lit 'u32 8)))
+        (cg/c-if (cg/c-cmp 'eq 'u32 vexp (cg/c-lit 'u32 0))
+          (list
+            (cg/c-let "sr_z1" 'u32
+                      (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 vr24 (cg/c-lit 'u32 0))
+                                   (cg/c-lit 'u32 1) (cg/c-lit 'u32 0)))
+            (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-var 'u32 "sr_z1")))))
+          (list
+            (cg/c-let "sr_sig" 'u32
+                      (cg/c-binop 'u32 'bit-or (cg/c-lit 'u32 8388608)
+                                  (cg/c-binop 'u32 'bit-and va (cg/c-lit 'u32 8388607))))
+            (cg/c-let "sr_sh" 'u32 (cg/c-binop 'u32 'sub (cg/c-lit 'u32 126) vexp))
+            (cg/c-if (cg/c-cmp 'le 'u32 vsh (cg/c-lit 'u32 24))
+              (list
+                (cg/c-let "sr_q" 'u32 (cg/c-binop 'u32 'shr vsig vsh))
+                (cg/c-let "sr_mk" 'u32
+                          (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1) vsh) (cg/c-lit 'u32 1)))
+                (cg/c-let "sr_rm" 'u32 (cg/c-binop 'u32 'bit-and vsig (cg/c-var 'u32 "sr_mk")))
+                (cg/c-let "sr_sc" 'u32
+                          (cg/c-binop 'u32 'shl (cg/c-var 'u32 "sr_rm")
+                                      (cg/c-binop 'u32 'sub (cg/c-lit 'u32 24) vsh)))
+                (cg/c-if (cg/c-cmp 'gt 'u32 (cg/c-var 'u32 "sr_sc") vr24)
+                  (list (cg/c-set "sr_q" 'u32 (cg/c-binop 'u32 'add vq (cg/c-lit 'u32 1))))
+                  nil)
+                (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs vq))))
+              (list
+                (cg/c-if (cg/c-cmp 'le 'u32 vsh (cg/c-lit 'u32 47))
+                  (list
+                    (cg/c-let "sr_rsh" 'u64
+                              (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 vr24)
+                                          (cg/c-binop 'u32 'sub vsh (cg/c-lit 'u32 24))))
+                    (cg/c-let "sr_b1" 'u32
+                              (cg/c-select 'u32 (cg/c-cmp 'gt 'u64 (cg/c-cast 'u64 'u32 vsig) (cg/c-var 'u64 "sr_rsh"))
+                                           (cg/c-lit 'u32 1) (cg/c-lit 'u32 0)))
+                    (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-var 'u32 "sr_b1")))))
+                  (list
+                    (cg/c-let "sr_b2" 'u32
+                              (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 vr24 (cg/c-lit 'u32 0))
+                                           (cg/c-lit 'u32 1) (cg/c-lit 'u32 0)))
+                    (cg/c-set dst-name 'u16
+                              (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-var 'u32 "sr_b2")))))))))))))
+
+  ;; Deterministic f32 -> IEEE-754 f16 stochastic rounding into pre-declared u16 var dst-name.
+  ;; Matches w7_tbe_f32_to_f16_sr bit-for-bit (exact on normals/f16 subnormals with exp >= 102,
+  ;; sh <= 24; 24-bit finite-resolution on deeper subnormals; any NaN canonicalizes to 0x7E00 = 32256).
+  (def stmt-f32-to-f16-sr ((dst-name str) (val-e any) (rnd-e any)) -> (list any)
+    (let ((vu (cg/c-var 'u32 "sr_u"))
+          (vs (cg/c-var 'u32 "sr_s"))
+          (va (cg/c-var 'u32 "sr_a")))
+      (list
+        (cg/c-let "sr_u" 'u32 (cg/c-bitcast 'u32 'f32 val-e))
+        (cg/c-let "sr_s" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr vu (cg/c-lit 'u32 16)) (cg/c-lit 'u32 32768)))
+        (cg/c-let "sr_a" 'u32 (cg/c-binop 'u32 'bit-and vu (cg/c-lit 'u32 2147483647)))
+        (cg/c-if (cg/c-cmp 'ge 'u32 va (cg/c-lit 'u32 2139095040))
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 va (cg/c-lit 'u32 2139095040))
+              (list (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-lit 'u32 31744)))))
+              (list (cg/c-set dst-name 'u16 (cg/c-lit 'u16 32256)))))
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 va (cg/c-lit 'u32 0))
+              (list (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 vs)))
+              (list
+                (cg/c-if (cg/c-cmp 'ge 'u32 va (cg/c-lit 'u32 1199570944))
+                  (list (cg/c-set dst-name 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-lit 'u32 31744)))))
+                  (list
+                    (cg/c-if (cg/c-cmp 'ge 'u32 va (cg/c-lit 'u32 947912704))
+                      (list
+                        (cg/c-let "sr_rn" 'u32
+                                  (cg/c-binop 'u32 'add va (cg/c-binop 'u32 'bit-and rnd-e (cg/c-lit 'u32 8191))))
+                        (cg/c-let "sr_e32" 'u32
+                                  (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr (cg/c-var 'u32 "sr_rn") (cg/c-lit 'u32 23))
+                                              (cg/c-lit 'u32 255)))
+                        (cg/c-if (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "sr_e32") (cg/c-lit 'u32 143))
+                          (list (cg/c-set dst-name 'u16
+                                          (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or vs (cg/c-lit 'u32 31744)))))
+                          (list
+                            (cg/c-let "sr_e16" 'u32
+                                      (cg/c-binop 'u32 'shl
+                                                  (cg/c-binop 'u32 'sub (cg/c-var 'u32 "sr_e32") (cg/c-lit 'u32 112))
+                                                  (cg/c-lit 'u32 10)))
+                            (cg/c-let "sr_m16" 'u32
+                                      (cg/c-binop 'u32 'bit-and
+                                                  (cg/c-binop 'u32 'shr (cg/c-var 'u32 "sr_rn") (cg/c-lit 'u32 13))
+                                                  (cg/c-lit 'u32 1023)))
+                            (cg/c-set dst-name 'u16
+                                      (cg/c-cast 'u16 'u32
+                                                 (cg/c-binop 'u32 'bit-or vs
+                                                             (cg/c-binop 'u32 'bit-or
+                                                                         (cg/c-var 'u32 "sr_e16")
+                                                                         (cg/c-var 'u32 "sr_m16"))))))))
+                      (stmt-f16-sr-subnormal dst-name va vs rnd-e)))))))))))
+
+  ;; Emits Philox-4x32-10 SR weight store for alien_pr_tbe_adagrad_sr (wdt: 0=f32, 1=bf16, 2=f16).
+  (def- pr-wstore-sr-stmts () -> (list any)
+    (let ((wdt (pt/v-i32 "wdt"))
+          (wptr (pt/v-u64 "w"))
+          (woff (pt/v-i64 "woff"))
+          (col (pt/v-i64 "col"))
+          (row (pt/v-i64 "row"))
+          (wv (pt/v-f32 "wv")))
+      (list
+        (cg/c-if (cg/c-cmp 'eq 'i32 wdt (pt/i32-lit 0))
+          (list (cg/c-st 'global 'f32 (pt/ptr-off-i64 wptr woff 2) wv))
+          (pt/flat-stmts
+            (list
+              (list
+                (cg/c-let "sr_c0" 'u32 (pt/u64->u32 (pt/u64-shr (pt/i64->u64 col) 2)))
+                (cg/c-let "sr_c1" 'u32 (pt/u64->u32 (pt/i64->u64 row)))
+                (cg/c-let "sr_c2" 'u32 (pt/u64->u32 (pt/u64-shr (pt/i64->u64 row) 32)))
+                (cg/c-let "sr_tag" 'u32
+                          (cg/c-select 'u32 (cg/c-cmp 'eq 'i32 wdt (pt/i32-lit 1))
+                                       (pt/u32-lit 1397899846) (pt/u32-lit 1397900849))))
+              (stmt-philox-4x32-10-4w
+                (pt/v-u32 "sr_c0") (pt/v-u32 "sr_c1") (pt/v-u32 "sr_c2")
+                (pt/v-u32 "sr_tag") (pt/v-u32 "sr_k0") (pt/v-u32 "sr_k1"))
+              (list
+                (cg/c-let "sr_sub" 'u32 (pt/u32-and (pt/i64->u32 col) (pt/u32-lit 3)))
+                (cg/c-let "sr_b0" 'bool (cg/c-cmp 'ne 'u32 (pt/u32-and (pt/v-u32 "sr_sub") (pt/u32-lit 1)) (pt/u32-lit 0)))
+                (cg/c-let "sr_b1" 'bool (cg/c-cmp 'ne 'u32 (pt/u32-and (pt/v-u32 "sr_sub") (pt/u32-lit 2)) (pt/u32-lit 0)))
+                (cg/c-let "sr_r01" 'u32 (cg/c-select 'u32 (pt/v-bool "sr_b0") (pt/v-u32 "pr1") (pt/v-u32 "pr0")))
+                (cg/c-let "sr_r23" 'u32 (cg/c-select 'u32 (pt/v-bool "sr_b0") (pt/v-u32 "pr3") (pt/v-u32 "pr2")))
+                (cg/c-let "sr_rnd" 'u32 (cg/c-select 'u32 (pt/v-bool "sr_b1") (pt/v-u32 "sr_r23") (pt/v-u32 "sr_r01")))
+                (cg/c-if (cg/c-cmp 'eq 'i32 wdt (pt/i32-lit 1))
+                  (stmt-f32-to-bf16-sr "sr_h" wv (pt/v-u32 "sr_rnd"))
+                  (stmt-f32-to-f16-sr "sr_h" wv (pt/v-u32 "sr_rnd")))
+                (cg/c-st 'global 'u16 (pt/ptr-off-i64 wptr woff 1) (cg/c-var 'u16 "sr_h")))))))))
+
+  ;; Builds general hash-table SR kernel: alien_pr_tbe_adagrad_sr (15 params), sharing the
+  ;; RowWiseAdagrad warp loop and sum-of-squares reduction with alien_pr_tbe_adagrad.
+  (def k-pr-tbe-adagrad-sr () -> cg/CabiKernel
+    (pt/k-pr-tbe-adagrad-core
+      "alien_pr_tbe_adagrad_sr"
+      (list (cg/cparam-scalar "sr_k0" 'u32) (cg/cparam-scalar "sr_k1" 'u32))
+      (list (cg/c-let "pr0" 'u32 (pt/u32-lit 0)) (cg/c-let "pr1" 'u32 (pt/u32-lit 0))
+            (cg/c-let "pr2" 'u32 (pt/u32-lit 0)) (cg/c-let "pr3" 'u32 (pt/u32-lit 0))
+            (cg/c-let "sr_h" 'u16 (cg/c-lit 'u16 0)))
+      (pr-wstore-sr-stmts))))

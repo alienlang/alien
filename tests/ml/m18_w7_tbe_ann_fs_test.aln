@@ -364,7 +364,7 @@
       "}"
       "static uint16_t ref_f16_sr(float f, uint32_t r) {"
       "  uint32_t u; memcpy(&u, &f, 4); uint16_t s16 = (uint16_t)((u >> 16) & 0x8000u); uint32_t au = u & 0x7FFFFFFFu;"
-      "  if (au >= 0x7F800000u) return (au == 0x7F800000u) ? (uint16_t)(s16 | 0x7C00u) : (uint16_t)(s16 | 0x7E00u | ((u & 0x7FFFFFu) >> 13));"
+      "  if (au >= 0x7F800000u) return (au == 0x7F800000u) ? (uint16_t)(s16 | 0x7C00u) : (uint16_t)0x7E00u;"
       "  if (au == 0u) return s16;"
       "  if (au >= 0x47800000u) return (uint16_t)(s16 | 0x7C00u);"
       "  if (au >= 0x38800000u) { uint32_t rd = au + (r & 0x1FFFu); uint32_t e = (rd >> 23) & 0xFFu; if (e >= 143u) return (uint16_t)(s16 | 0x7C00u); return (uint16_t)(s16 | ((e - 112u) << 10) | ((rd >> 13) & 0x3FFu)); }"
