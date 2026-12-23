@@ -229,8 +229,7 @@
 ;; Update `_on-dep-orig-txt` from post-Tier-1 bundle `parts` (preserving each module's live `--lib-dir` origin across Tier-1 cache hits!).
 (def- xac-on-update-post-t1-origs ((opts xac-Opts) (parts any)) -> xac-Opts (!fs-ro !try)
   (if (and (xac-on-active-p opts) (pairp parts))
-    (let* ((ld0 (or (get opts "lib-dir") "lib")) (ld (or (xac-realpath ld0) ld0)))
-      (put opts "_on-dep-orig-txt" (xac-on-build-pair-origs parts ld nil)))
+    (put opts "_on-dep-orig-txt" (xac-on-build-pair-origs parts (xac-on-lib-roots opts) nil))
     opts))
 
 ;; Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
@@ -352,7 +351,7 @@
             ((linker (xac-resolve-xao-linker opts self-dir)))
             (xac-let-ok-with (e (if strict-p (xac-err-opts opts "compile" e 1 t0) -3))
               ((man-stage (xac-stage-source (cat (string-join xpaths "\n") "\n"))))
-              (let* ((lib-d (or (get opts "lib-dir") "lib"))
+              (let* ((lib-d (or (car (xac-lib-dirs opts)) "lib"))
                      (pr (xa-try (lambda () (sys-readlink "/proc/self"))))
                      (pid (if (and (eq (at pr 0) 'ok) (stringp (at pr 1))) (at pr 1) ""))
                      (self-exe (if (fx> (len pid) 0) (cat "/proc/" pid "/exe") (car (sys-argv))))
@@ -387,10 +386,19 @@
                    (let ((why (xac-pick-err-msg out err "stdlib-cache bypass"))) (print-err (cat "[stdlib-cache] bypass to raw-source compile: " why)) why))
                   (t (xac-emit-build-fail opts out err rc "stdlib-cache build failed" t0)))))))))))
 
+;; Report that several distinct `--lib-dir` roots take the raw route: `alien-link` has one `--stdlib-root`.
+(def- xac-sc-multi-root-bypass () -> str !io
+  (let ((why "stdlib-cache-bypass: multiple --lib-dir roots"))
+    (print-err (cat "[stdlib-cache] bypass to raw-source compile: " why))
+    why))
+
 ;; Compile a single --file input, routing through opt-in --stdlib-cache, XAO dependency caching, or import bundling.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
   (bind (sc-dir _sc-bypass) (xac-sc-resolve-mode opts)
-    (let* ((sc-rc (if (stringp sc-dir) (xac-do-stdlib-cache-build opts sc-dir file-p compiler self-dir t0 lib-ok) -3))
+    (let* ((sc-rc (cond
+                    ((not (stringp sc-dir)) -3)
+                    ((pairp (cdr (xac-lib-dirs opts))) (xac-sc-multi-root-bypass))
+                    (t (xac-do-stdlib-cache-build opts sc-dir file-p compiler self-dir t0 lib-ok))))
            (opts (if (stringp sc-rc) (put opts "_sc-json" (cat ",\"stdlib_cache_active\":false,\"stdlib_cache_bypass_reason\":" (xac-json-str sc-rc))) opts)))
       (if (and (fixnump sc-rc) (not (fx= sc-rc -3)))
         sc-rc

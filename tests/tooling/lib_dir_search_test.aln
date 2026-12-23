@@ -1,0 +1,530 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/lib_dir_search_test.aln -- Repeatable --lib-dir: search order, dedup, errors, security, and caches
+;;; Usage: [BUILD=build] ./tests/tooling/lib_dir_search_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print [PASS] or [FAIL] for one named check (with the command output on failure) and count failures.
+(def- chk ((ok bool) (label str) (r any) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) fail)
+    (progn
+      (print (cat "[FAIL] " label (if (null r) "" (cat ": rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))
+      (fx+ fail 1))))
+
+;; True when some line of text equals line exactly.
+(def- has-line ((text str) (line str)) -> bool
+  (if (member line (s/split-lines text)) t nil))
+
+;; True when the command succeeded and printed line on stdout.
+(def- ran-with (r (line str)) -> bool
+  (and (fx= (at r 0) 0) (has-line (at r 1) line)))
+
+;; True when the command failed with exactly this diagnostic line on stderr.
+(def- failed-with (r (line str)) -> bool
+  (and (not (fx= (at r 0) 0)) (has-line (at r 2) line)))
+
+;; The `alien` missing-module diagnostic naming the searched roots.
+(def- missing ((roots str)) -> str
+  (cat "xa_cli: error: Module error: module 'nope' not found in " roots))
+
+;; Accumulate `--lib-dir <root>` pairs in reverse.
+(def- libs-loop ((roots (list str)) (acc (list str))) -> (list str)
+  (if (null roots)
+    (reverse acc)
+    (libs-loop (cdr roots) (cons (car roots) (cons "--lib-dir" acc)))))
+
+;; Run argv with the cache-selecting environment variables removed.
+(def- run ((c (map str any)) (argv (list str))) !exec
+  (sh/exec-env (get c "env") argv ""))
+
+;; Run the `alien` CLI with the given roots followed by the remaining arguments.
+(def- alien ((c (map str any)) (roots (list str)) (rest (list str))) !exec
+  (run c (cons (get c "alien") (append (libs-loop roots nil) rest))))
+
+;; A one-function module returning a string expression.
+(def- mod-src ((name str) (imports str) (fn str) (body str)) -> str
+  (cat "(module " name " " imports " (export " fn ") (def " fn " () -> str " body "))\n"))
+
+;; Write each (path source) entry below root, creating parent directories.
+(def- write-files ((root str) (files (list any))) -> bool (!fs !exec)
+  (if (null files)
+    t
+    (let* ((p (sh/path-join root (car (car files))))
+           (_d (sh/mkdir-p (sh/dirname p)))
+           (_w (write-file p (cadr (car files)))))
+      (write-files root (cdr files)))))
+
+;; Entry sources: cross-root, dotted, and transitive imports, for `alien --run main` and for `alien-run`.
+(def- entry-files ((dir str)) -> (list any)
+  (let* ((imports "(import pick)\n(import xa)\n(import xb)\n(import pkg.amod)\n(import pkg.bmod)\n")
+         (show "(print (cat (pick-v) \" \" (xa-v) \" \" (xb-v) \" \" (amod-v) \" \" (bmod-v)))"))
+    (list (list (cat dir "/main.aln") (cat imports "(def main () !io (progn " show " 0))\n"))
+          (list (cat dir "/script.aln") (cat imports "(def xa-cli-main () -> i64 !io (progn " show " 0))\n")))))
+
+;; An entry importing only the dotted `pkg.bmod`, with the given definition head.
+(def- pkg-entry ((head str)) -> str
+  (cat "(import pkg.bmod)\n(def " head " (progn (print (bmod-v)) 0))\n"))
+
+;; Fixture tree: roots a/b/c, a root with a blocked package, entry dirs, a missing-import entry, and an empty root.
+(def- fixture-files () -> (list any)
+  (append
+    (entry-files "app")
+    (append
+      (entry-files "shadow")
+      (list
+        (list "shadow/pick.aln" (mod-src "pick" "" "pick-v" "\"pick=entry\""))
+        (list "a/pick.aln" (mod-src "pick" "" "pick-v" "\"pick=a\""))
+        (list "a/xa.aln" (mod-src "xa" "(import yb)" "xa-v" "(cat \"xa+\" (yb-v))"))
+        (list "a/ya.aln" (mod-src "ya" "" "ya-v" "\"ya\""))
+        (list "a/pkg/amod.aln" (mod-src "pkg.amod" "" "amod-v" "\"amod\""))
+        (list "b/pick.aln" (mod-src "pick" "" "pick-v" "\"pick=b\""))
+        (list "b/xb.aln" (mod-src "xb" "(import ya)" "xb-v" "(cat \"xb+\" (ya-v))"))
+        (list "b/yb.aln" (mod-src "yb" "" "yb-v" "\"yb\""))
+        (list "b/pkg/bmod.aln" (mod-src "pkg.bmod" "" "bmod-v" "\"bmod\""))
+        (list "c/pick.aln" (mod-src "pick" "" "pick-v" "\"pick=c\""))
+        (list "miss/main.aln" "(import nope)\n(def main () 0)\n")
+        (list "miss/script.aln" "(import nope)\n(def xa-cli-main () -> i64 0)\n")
+        (list "empty/.keep" "")
+        (list "blk/pkg" "a regular file where a package directory belongs\n")
+        (list "pkgonly/main.aln" (pkg-entry "main () !io"))
+        (list "pkgonly/script.aln" (pkg-entry "xa-cli-main () -> i64 !io"))
+        (list "eblk/main.aln" (pkg-entry "main () !io"))
+        (list "eblk/pkg" "a regular file beside the entry\n")))))
+
+;; The program output when `pick` resolves to the module tagged by who.
+(def- want ((who str)) -> str
+  (cat "pick=" who " xa+yb xb+ya amod bmod"))
+
+;; Single-root (and no-root) behaviour and its exact diagnostics are unchanged.
+(def- g-single ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((a (get c "a"))
+         (md (sh/dirname (get c "miss-main")))
+         (r1 (alien c (list a) (list "--file" (get c "miss-main") "--run" "main")))
+         (r2 (alien c (list (cat a "/")) (list "--file" (get c "miss-main") "--run" "main")))
+         (r3 (alien c nil (list "--file" (get c "miss-main") "--run" "main")))
+         (r4 (run c (list (get c "alien") "--file" (get c "miss-main") "--lib-dir"))))
+    (->> fail
+      (chk (failed-with r1 (missing (cat md " or " a)))
+        "single root: exact missing-module text"
+        r1)
+      (chk (failed-with r2 (missing (cat md " or " a "/")))
+        "single root: spelling is preserved"
+        r2)
+      (chk (failed-with r3 (missing md)) "no root: entry dir only" r3)
+      (chk (failed-with r4 "xa_cli: error: missing value for --lib-dir")
+        "trailing --lib-dir without a value is rejected"
+        r4))))
+
+;; Every root is searched left to right after the entry dir, including transitive and dotted imports.
+(def- g-order ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (x (get c "c"))
+         (main (get c "main"))
+         (script (get c "script"))
+         (bin (sh/path-join (get c "t") "order.bin"))
+         (r1 (alien c (list a b) (list "--file" main "--run" "main")))
+         (r2 (alien c (list b a) (list "--file" main "--run" "main")))
+         (r3 (alien c (list a b) (list "--file" (get c "shadow-main") "--run" "main")))
+         (r4 (alien c (list x a b) (list "--file" main "--run" "main")))
+         (r5 (alien c (list a b) (list "-O2" "--file" script "--bin" bin)))
+         (r6 (run c (list bin)))
+         (r7 (alien c (list a) (list "--file" main "--run" "main"))))
+    (->> fail
+      (chk (ran-with r1 (want "a"))
+        "a b: both roots resolve, first root wins"
+        r1)
+      (chk (ran-with r2 (want "b"))
+        "b a: flipping the order flips the winner"
+        r2)
+      (chk (ran-with r3 (want "entry"))
+        "entry dir beats every --lib-dir root"
+        r3)
+      (chk (ran-with r4 (want "c")) "c a b: three roots in order" r4)
+      (chk (and (fx= (at r5 0) 0) (ran-with r6 (want "a")))
+        "-O2 --bin build across two roots runs"
+        r6)
+      (chk (not (fx= (at r7 0) 0))
+        "control: root a alone cannot resolve the cross-root imports"
+        r7))))
+
+;; Repeats of one root collapse at its first position; several distinct roots are all named in order.
+(def- g-dedup ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (x (get c "c"))
+         (md (sh/dirname (get c "miss-main")))
+         (miss (list "--file" (get c "miss-main") "--run" "main"))
+         (main (list "--file" (get c "main") "--run" "main"))
+         (r1 (alien c (list a (cat a "/") b) main))
+         (r2 (alien c (list b a b) main))
+         (r3 (alien c (list a (cat a "//") b a) miss))
+         (r4 (alien c (list b a (cat b "/")) miss))
+         (r5 (alien c (list a (cat a "/")) miss))
+         (r6 (alien c (list a b) miss))
+         (r7 (alien c (list a b x) miss))
+         (long (cat a "////////////////"))
+         (r8 (alien c (list long a a (cat a "/") b) miss)))
+    (->> fail
+      (chk (ran-with r1 (want "a")) "a a/ b: duplicate keeps a ahead of b" r1)
+      (chk (ran-with r2 (want "b"))
+        "b a b: first occurrence sets precedence"
+        r2)
+      (chk (failed-with r3 (missing (cat md ", " a ", or " b)))
+        "a a// b a: a is named once"
+        r3)
+      (chk (failed-with r4 (missing (cat md ", " b ", or " a)))
+        "b a b/: names follow first occurrence"
+        r4)
+      (chk (failed-with r5 (missing (cat md " or " a)))
+        "one distinct root keeps the single-root text"
+        r5)
+      (chk (failed-with r6 (missing (cat md ", " a ", or " b)))
+        "two roots: missing-module text"
+        r6)
+      (chk (failed-with r7 (missing (cat md ", " a ", " b ", or " x)))
+        "three roots: missing-module text"
+        r7)
+      (chk (failed-with r8 (missing (cat md ", " long ", or " b)))
+        "a long first spelling is kept once across later repeats"
+        r8))))
+
+;; A bad root fails closed wherever it sits in the list, and never gets skipped in favour of a good one.
+(def- g-bad-roots ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (t0 (get c "t"))
+         (main (list "--file" (get c "main") "--run" "main"))
+         (linkb (sh/path-join t0 "linkb"))
+         (_l (sh/exec-cmd (list "ln" "-s" b linkb) ""))
+         (sym (cat "xa_cli: error: Security error: refusing symlinked --lib-dir path: " linkb))
+         (nodir (sh/path-join t0 "nodir"))
+         (r1 (alien c (list a linkb) main))
+         (r2 (alien c (list linkb b) main))
+         (r3 (alien c (list a b (cat b (bytes-byte 1))) main))
+         (r4 (alien c (list a b "") main))
+         (r5 (alien c (list nodir a b) main))
+         (f1 (chk (failed-with r1 sym) "symlinked second root is refused" r1 fail))
+         (f2 (chk (failed-with r2 sym) "symlinked first root is not masked by a later root" r2 f1)))
+    (->>
+      (chk (and (not (fx= (at r3 0) 0)) (s/contains (at r3 2) "xa_cli: error: --lib-dir is invalid: "))
+           "control-character root is refused" r3 f2)
+      (chk (failed-with r4 "xa_cli: error: --lib-dir is invalid: ")
+        "empty root is refused"
+        r4)
+      (chk
+        (failed-with r5 (cat "xa_cli: error: --lib-dir is not an existing directory: " nodir))
+        "missing directory root is refused"
+        r5))))
+
+;; A symlinked module or package directory under any searched root fails closed, shadowed or not.
+(def- g-bad-segments ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (t0 (get c "t"))
+         (main (list "--file" (get c "main") "--run" "main"))
+         (d (sh/path-join t0 "linkmod"))
+         (e (sh/path-join t0 "linkpkg"))
+         (_d (sh/mkdir-p d))
+         (_e (sh/mkdir-p e))
+         (_l1 (sh/exec-cmd (list "ln" "-s" (sh/path-join a "pick.aln") (sh/path-join d "pick.aln")) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" (sh/path-join b "pkg") (sh/path-join e "pkg")) ""))
+         (seg (cat "xa_cli: error: Security error: refusing symlinked module path: " d "/pick.aln"))
+         (r1 (alien c (list a b d) main))
+         (r2 (alien c (list d a b) main))
+         (r3 (alien c (list a b e) main)))
+    (->> fail
+      (chk (failed-with r1 seg)
+        "shadowed symlinked module in a later root is refused"
+        r1)
+      (chk (failed-with r2 seg)
+        "symlinked module in an earlier root is not bypassed"
+        r2)
+      (chk
+        (failed-with r3 (cat "xa_cli: error: Security error: refusing symlinked module path: " e "/pkg"))
+        "symlinked package directory in a later root is refused"
+        r3))))
+
+;; Build with a cache flag and the given roots, then run the binary and require the expected winner.
+(def- cached-build ((c (map str any)) (cache (list str)) (roots (list str)) (who str) (label str) (fail i64))
+  -> i64 (!io !fs !exec)
+  (let* ((bin (sh/path-join (get c "t") "cached.bin"))
+         (_u (if (sh/exists-p bin) (sys-unlink bin) nil))
+         (r1 (alien c roots (append cache (list "--file" (get c "script") "--bin" bin))))
+         (r2 (if (fx= (at r1 0) 0) (run c (list bin)) r1)))
+    (chk (ran-with r2 (want who)) (cat label ": pick=" who) r2 fail)))
+
+;; Count names ending in suffix.
+(def- count-suffix ((names (list str)) (suffix str) (n i64)) -> i64
+  (if (null names)
+    n
+    (count-suffix (cdr names) suffix (if (s/ends-with (car names) suffix) (fx+ n 1) n))))
+
+;; Changing root order, or adding a module to an earlier root, never reuses a stale cached artifact.
+(def- g-caches ((c (map str any)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((a (get c "a")) (b (get c "b")) (e (get c "empty"))
+         (mc (list "--mod-cache" (sh/path-join (get c "t") "mc")))
+         (xc (list "--xao-cache" (sh/path-join (get c "t") "xc")))
+         (f1 (cached-build c mc (list a b) "a" "mod-cache a b" fail))
+         (f2 (cached-build c mc (list b a) "b" "mod-cache b a" f1))
+         (f3 (cached-build c mc (list a b) "a" "mod-cache a b again" f2))
+         (f4 (cached-build c xc (list a b) "a" "xao-cache a b" f3))
+         (f5 (cached-build c xc (list b a) "b" "xao-cache b a" f4))
+         (f6 (cached-build c mc (list e a b) "a" "mod-cache empty-first root" f5))
+         (_w (write-file (sh/path-join e "pick.aln") (mod-src "pick" "" "pick-v" "\"pick=new\"")))
+         (f7 (cached-build c mc (list e a b) "new" "mod-cache after a higher-precedence module appears" f6))
+         (_r (sys-unlink (sh/path-join e "pick.aln")))
+         (entries (sys-readdir (sh/path-join (get c "t") "mc"))))
+    (chk (fx>= (count-suffix entries ".mc3" 0) 3) "mod-cache holds one artifact per resolved source set" nil f7)))
+
+;; `alien-link` takes one stdlib root, so several roots take the raw route before any stdlib-cache I/O.
+(def- g-stdlib-cache ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (if (not (sh/exists-p "/proc/self/exe"))
+    (progn (print "[SKIP] stdlib-cache multi-root bypass: Linux only") fail)
+    (let* ((a (get c "a")) (b (get c "b"))
+           (store (sh/path-join (get c "t") "sc"))
+           (bin (sh/path-join (get c "t") "sc.bin"))
+           (r1 (alien c (list a b)
+                      (list "-O2" "--stdlib-cache" store "--json" "--file" (get c "script") "--bin" bin)))
+           (r2 (if (fx= (at r1 0) 0) (run c (list bin)) r1))
+           (f1 (chk (and (fx= (at r1 0) 0)
+                         (s/contains (at r1 1) "\"stdlib_cache_bypass_reason\":\"stdlib-cache-bypass: multiple --lib-dir roots\""))
+                    "stdlib-cache: several roots report a typed bypass" r1 fail)))
+      (chk (and (ran-with r2 (want "a")) (not (sh/exists-p store)))
+           "stdlib-cache: bypass writes no store and the binary runs" r2 f1))))
+
+;; `--opt-notes` treats imports under every root as library code, so their dangling `@opt-hot` is not scanned.
+(def- g-opt-notes ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((d (sh/path-join (get c "t") "on"))
+         (_f (write-files d (list
+               (list "a/oa.aln" "(module oa (export av) (def av () -> i64 1))\n;; @opt-hot\n")
+               (list "b/ob.aln" "(module ob (export bv) (def bv () -> i64 2))\n;; @opt-hot\n")
+               (list "app/main.aln" "(import oa)\n(import ob)\n(def main () -> i64 (+ (av) (bv)))\n")
+               (list "app/solo.aln" "(import oa)\n(def main () -> i64 (av))\n"))))
+         (args (list "-O2" "--check-only" "--opt-notes" "--file" (sh/path-join d "app/main.aln")))
+         (r1 (alien c (list (sh/path-join d "a") (sh/path-join d "b")) args))
+         (_w (write-file (sh/path-join d "app/oa.aln") "(module oa (export av) (def av () -> i64 1))\n;; @opt-hot\n"))
+         (r2 (alien c (list (sh/path-join d "a") (sh/path-join d "b")) args))
+         (r3 (alien c (list "/" (sh/path-join d "b")) args))
+         (r4 (alien c (list "///") (list "-O2" "--check-only" "--opt-notes" "--file" (sh/path-join d "app/solo.aln"))))
+         (f1 (chk (fx= (at r1 0) 0) "opt-notes: modules under both roots are library code" r1 fail)))
+    (->>
+      (chk (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "dangling @opt-hot annotation"))
+           "opt-notes control: the same module in the entry dir is scanned" r2 f1)
+      (chk (fx= (at r3 0) 0)
+        "opt-notes: a / root covers imports anywhere below it"
+        r3)
+      (chk (fx= (at r4 0) 0)
+        "opt-notes: a lone /// root covers the entry dir import"
+        r4))))
+
+;; Run `alien-run` with a private cache dir, the given roots, and the remaining arguments.
+(def- arun ((c (map str any)) (roots (list str)) (rest (list str))) !exec
+  (run c (append (list (get c "alien-run") "--cache-dir" (sh/path-join (get c "t") "rc"))
+                 (append (libs-loop roots nil) rest))))
+
+;; With several roots a file where a package directory belongs fails closed; one root and the entry dir do not.
+(def- g-blocked-package ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (k (get c "blk"))
+         (only (list "--file" (get c "pkg-main") "--run" "main"))
+         (md (sh/dirname (get c "pkg-main")))
+         (sec (cat "Security error: package path is not a directory: " k "/pkg"))
+         (nf (cat "Module error: module 'pkg.bmod' not found in " md " or " k))
+         (script (get c "pkg-script"))
+         (r1 (alien c (list b k) only))
+         (r2 (alien c (list k b) only))
+         (r3 (alien c (list a b k) (list "--file" (get c "main") "--run" "main")))
+         (r4 (alien c (list k) only))
+         (r5 (alien c (list k (cat k "/")) only))
+         (r6 (alien c (list a b) (list "--file" (get c "eblk-main") "--run" "main")))
+         (r7 (arun c (list b k) (list script)))
+         (r8 (arun c (list k b) (list script)))
+         (r9 (arun c (list k) (list script))))
+    (->> fail
+      (chk (failed-with r1 (cat "xa_cli: error: " sec)) "blocked package in a later root is refused" r1)
+      (chk (failed-with r2 (cat "xa_cli: error: " sec)) "blocked package in an earlier root is refused" r2)
+      (chk (failed-with r3 (cat "xa_cli: error: " sec)) "blocked package is refused in a three-root build" r3)
+      (chk (failed-with r4 (cat "xa_cli: error: " nf)) "one root: blocked package stays not-found" r4)
+      (chk (failed-with r5 (cat "xa_cli: error: " nf)) "one distinct root: blocked package stays not-found" r5)
+      (chk (ran-with r6 "bmod") "entry-dir file named like a package does not block the roots" r6)
+      (chk (failed-with r7 (cat "alien-run: error: " sec)) "alien-run refuses a blocked package, later root" r7)
+      (chk (failed-with r8 (cat "alien-run: error: " sec)) "alien-run refuses a blocked package, earlier root" r8)
+      (chk (failed-with r9 (cat "alien-run: error: " nf)) "alien-run one root: blocked package is not-found" r9))))
+
+;; Like `run`, but bounded so a regression that opens a FIFO fails instead of hanging.
+(def- run-bounded ((c (map str any)) (argv (list str))) (!fs-ro !exec)
+  (sh/exec-timeout 120 (get c "env") argv ""))
+
+;; A directory or FIFO named like a module under a later root fails closed without being read.
+(def- g-non-regular ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (dd (sh/path-join (get c "t") "isdir"))
+         (ff (sh/path-join (get c "t") "fifo"))
+         (_d (sh/mkdir-p (sh/path-join dd "pick.aln")))
+         (_f (sh/mkdir-p ff))
+         (_m (sh/exec-cmd (list "mkfifo" (sh/path-join ff "pick.aln")) ""))
+         (pre "Security error: module path is not a regular file: ")
+         (main (list "--file" (get c "main") "--run" "main"))
+         (cli (lambda ((root str)) -> (list str)
+                (cons (get c "alien") (append (libs-loop (list a b root) nil) main))))
+         (r1 (run-bounded c (funcall cli dd)))
+         (r2 (run-bounded c (funcall cli ff)))
+         (r3 (run-bounded c (list (get c "alien-run") "--cache-dir" (sh/path-join (get c "t") "rc")
+                                  "--lib-dir" a "--lib-dir" ff (get c "script")))))
+    (->> fail
+      (chk (failed-with r1 (cat "xa_cli: error: " pre dd "/pick.aln")) "directory named like a module is refused" r1)
+      (chk (failed-with r2 (cat "xa_cli: error: " pre ff "/pick.aln")) "FIFO named like a module is refused" r2)
+      (chk (failed-with r3 (cat "alien-run: error: " pre ff "/pick.aln")) "alien-run refuses a FIFO module" r3))))
+
+;; Run argv from the fixture root so relative and `..` roots resolve against it.
+(def- run-at ((c (map str any)) (argv (list str))) !exec
+  (sh/exec-in-dir (get c "t") (get c "env") argv ""))
+
+;; Relative and `..` roots resolve against the working directory, in the given order.
+(def- g-relative ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((cli (get c "alien"))
+         (main (list "--file" "app/main.aln" "--run" "main"))
+         (r1 (run-at c (append (list cli "--lib-dir" "a" "--lib-dir" "app/../b") main)))
+         (r2 (run-at c (append (list cli "--lib-dir" "app/../b" "--lib-dir" "a") main)))
+         (r3 (run-at c (append (list cli "--lib-dir" "a" "--lib-dir" "ghost/../b") main)))
+         (r4 (run-at c (list cli "--lib-dir" "a" "--lib-dir" "app/../b" "--file" "miss/main.aln" "--run" "main")))
+         (r5 (run-at c (list (get c "alien-run") "--cache-dir" (sh/path-join (get c "t") "rc")
+                             "--lib-dir" "app/../b" "--lib-dir" "a" "app/script.aln"))))
+    (->> fail
+      (chk (ran-with r1 (want "a")) "relative and .. roots resolve, first wins" r1)
+      (chk (ran-with r2 (want "b")) "relative and .. roots: flipped order flips the winner" r2)
+      (chk (failed-with r3 "xa_cli: error: --lib-dir is not an existing directory: ghost/../b")
+        "a .. root through a missing directory is refused"
+        r3)
+      (chk (failed-with r4 (missing "miss, a, or app/../b")) "relative roots are named as given" r4)
+      (chk (ran-with r5 (want "b")) "alien-run resolves relative and .. roots" r5))))
+
+;; `alien-run` forwards every root in order and its cache follows the resolved sources.
+(def- g-run ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (e (get c "empty"))
+         (script (get c "script"))
+         (r1 (arun c (list a b) (list script)))
+         (r2 (arun c (list b a) (list script)))
+         (r3 (arun c (list a b) (list script)))
+         (p1 (arun c (list a b) (list "--build-only" script)))
+         (p2 (arun c (list b a) (list "--build-only" script)))
+         (p3 (arun c (list a (cat a "/") b) (list "--build-only" script)))
+         (r4 (arun c (list b a) (list "--no-cache" script)))
+         (r5 (arun c (list e a b) (list script)))
+         (_w (write-file (sh/path-join e "pick.aln") (mod-src "pick" "" "pick-v" "\"pick=new\"")))
+         (r6 (arun c (list e a b) (list script)))
+         (_u (sys-unlink (sh/path-join e "pick.aln"))))
+    (->> fail
+      (chk (ran-with r1 (want "a")) "alien-run a b" r1)
+      (chk (ran-with r2 (want "b"))
+        "alien-run b a does not reuse the a b binary"
+        r2)
+      (chk (ran-with r3 (want "a")) "alien-run a b again" r3)
+      (chk
+        (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (not (equal (at p1 1) (at p2 1))))
+        "alien-run cache entries differ by root order"
+        p2)
+      (chk (and (fx= (at p3 0) 0) (equal (at p3 1) (at p1 1)))
+        "alien-run duplicate root: same entry"
+        p3)
+      (chk (ran-with r4 (want "b"))
+        "alien-run --no-cache forwards both roots"
+        r4)
+      (chk (ran-with r5 (want "a")) "alien-run empty-first root" r5)
+      (chk (ran-with r6 (want "new"))
+        "alien-run sees a module added to a higher-precedence root"
+        r6))))
+
+;; `alien-run` reports every root on a missing module and refuses bad roots and modules in any position.
+(def- g-run-errors ((c (map str any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a (get c "a"))
+         (b (get c "b"))
+         (script (get c "miss-script"))
+         (md (sh/dirname script))
+         (pre "alien-run: error: ")
+         (nf (cat pre "Module error: module 'nope' not found in " md))
+         (linkb (sh/path-join (get c "t") "linkb"))
+         (d (sh/path-join (get c "t") "linkmod"))
+         (r1 (arun c (list a (cat a "/") b) (list script)))
+         (r2 (arun c (list a) (list script)))
+         (r3 (arun c (list a linkb) (list (get c "script"))))
+         (r4 (arun c (list a b d) (list (get c "script"))))
+         (r5 (run c (list (get c "alien-run") "--lib-dir"))))
+    (->> fail
+      (chk (failed-with r1 (cat nf ", " a ", or " b))
+        "alien-run missing module names each root once"
+        r1)
+      (chk (failed-with r2 (cat nf " or " a))
+        "alien-run single-root text is unchanged"
+        r2)
+      (chk
+        (failed-with r3 (cat pre "Security error: refusing symlinked --lib-dir path: " linkb))
+        "alien-run refuses a symlinked second root"
+        r3)
+      (chk
+        (failed-with r4 (cat pre "Security error: refusing symlinked module path: " d "/pick.aln"))
+        "alien-run refuses a shadowed symlinked module"
+        r4)
+      (chk (failed-with r5 (cat pre "missing value for --lib-dir"))
+        "alien-run missing value"
+        r5))))
+
+;; `alien-ir-verify` forwards every root when flattening a `--file` with imports.
+(def- g-ir-verify ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((tool (get c "ir-verify"))
+         (main (get c "main"))
+         (r1 (run c (list tool "--lib-dir" (get c "a") "--lib-dir" (get c "b") "--file" main)))
+         (r2 (run c (list tool "--lib-dir" (get c "b") "--file" main)))
+         (f1 (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "IR-VERIFY PASS")) "ir-verify a b" r1 fail)))
+    (chk (not (fx= (at r2 0) 0)) "ir-verify control: one root alone fails" r2 f1)))
+
+;; Collect tool paths, fixture paths, and a cache-neutral environment.
+(def- context ((bin str) (t0 str)) -> (map str any)
+  (let ((p (lambda ((rel str)) -> str (sh/path-join t0 rel)))
+        (env (list (cons "ALIEN_STDLIB_CACHE" nil) (cons "ALIEN_MOD_CACHE" nil) (cons "NO_CACHE" nil)
+                   (cons "ALIEN_NO_MOD_CACHE" nil) (cons "ALIEN_NO_STDLIB_CACHE" nil)
+                   (cons "ALIEN_NO_DERIVED_CACHE" nil) (cons "ALIEN_SCRIPT_NO_CACHE" nil))))
+    (map "t" t0 "env" env
+         "alien" (sh/path-join bin "alien") "alien-run" (sh/path-join bin "alien-run")
+         "ir-verify" (sh/path-join bin "alien-ir-verify")
+         "a" (funcall p "a") "b" (funcall p "b") "c" (funcall p "c") "empty" (funcall p "empty")
+         "miss" (funcall p "miss") "main" (funcall p "app/main.aln") "script" (funcall p "app/script.aln")
+         "shadow-main" (funcall p "shadow/main.aln") "miss-main" (funcall p "miss/main.aln")
+         "miss-script" (funcall p "miss/script.aln") "blk" (funcall p "blk")
+         "pkg-main" (funcall p "pkgonly/main.aln") "pkg-script" (funcall p "pkgonly/script.aln")
+         "eblk-main" (funcall p "eblk/main.aln"))))
+
+;; Run every group in an isolated scratch tree and exit non-zero on any failure.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((b-env (let ((v (sh/getenv "BUILD"))) (if (and (stringp v) (fx> (len v) 0)) v "build")))
+         (bin (sh/realpath b-env))
+         (tmp (sh/mktemp-dir "libdirs"))
+         (t0 (if (null tmp) nil (sh/realpath tmp))))
+    (if (or (null bin) (null t0))
+      (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
+      (let* ((c (context bin t0))
+             (_w (write-files t0 (fixture-files)))
+             (f1 (g-single c 0))
+             (f2 (g-order c f1))
+             (f3 (g-dedup c f2))
+             (f4 (g-bad-roots c f3))
+             (f5 (g-bad-segments c f4))
+             (f6 (g-caches c f5))
+             (f7 (g-stdlib-cache c f6))
+             (f8 (g-opt-notes c f7))
+             (f9 (g-run c f8))
+             (f10 (g-run-errors c f9))
+             (f11 (g-ir-verify c f10))
+             (f12 (g-blocked-package c f11))
+             (f13 (g-non-regular c f12))
+             (f14 (g-relative c f13))
+             (_rm (sh/rm-rf t0)))
+        (print (if (fx= f14 0) "lib_dir_search_test: PASS" (cat "lib_dir_search_test: FAIL " (str f14))))
+        (if (fx= f14 0) 0 1)))))
