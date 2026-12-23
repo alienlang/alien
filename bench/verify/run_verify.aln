@@ -3745,6 +3745,9 @@
     (vec "XzCheckedExtracted" 'extracted "bench/verify/xz_checked/XzCheckedExtracted.lean"
          "lib/xz_checked.aln"
          "@manifest:bench/verify/xz_checked/xz_roots.txt")
+    (vec "TtfCheckedExtracted" 'extracted "bench/verify/ttf_checked/TtfCheckedExtracted.lean"
+         "lib/ttf_checked.aln"
+         "@manifest:bench/verify/ttf_checked/ttf_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11611,6 +11614,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict xz_checked Init-only allowlist")))
          ((null (member "XzCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import XzCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "TtfCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "TtfCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict ttf_checked Init-only allowlist")))
+         ((null (member "TtfCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import TtfCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
