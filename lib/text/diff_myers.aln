@@ -630,8 +630,7 @@
            ((fx= y0 y1)
             (mm-run xyv xyi cnt ybase m mb bo maxd maxw stk sp0 vv (mm-mark-a xyi mk x0 x1) (fx+ w2 (fx- x1 x0))))
            (t
-            (let* ((off (fx+ (fx- y1 x0) 3))
-                   (tail (fxshl bo 1))
+            (let* ((tail (fxshl bo 1))
                    (fmid (fx- x0 y0))
                    (bmid (fx- x1 y1))
                    (dx (fx- x1 x0))
@@ -642,7 +641,10 @@
                    (bd (if use-bd (anchor-p-bound xyv ybase cnt x0 x1 y0 y1 (_cu/imin (fx- maxw w2) 536870912))
                          (fxshl (fx+ bp 2) 30)))
                    (pmax (fx- (fxshr bd 30) 2))
-                   (w2b (fx+ w2 (fxand bd 1073741823))))
+                   (w2b (fx+ w2 (fxand bd 1073741823)))
+                   (dlo0 (fx- x0 y1))
+                   (dlo (if (fx>= pmax 0) (_cu/imax dlo0 (fx- (_cu/imin fmid bmid) pmax)) dlo0))
+                   (off (fx- 3 dlo)))
               (if (or (fx= pmax -2) (fx> w2b maxw))
                 (mm-fail mk 1)
                 (let* ((odd (fx= (fxand (fx- fmid bmid) 1) 1))
@@ -688,12 +690,25 @@
           (split-kept-a maxd maxw ids cnt na nb (fx+ i 1) k xyv xyi (u8-vec-set mk (fx+ 1 i) 1))))))
 
   ;; Launches linear-space Myers mm-run on one trimmed box [x0..x1) x [y0..y1) with starting work w.
+  ;; Pre-computes root anchor-p-bound before allocating vv so vv fits inside L1D (ad + 2*pmax + 8 instead of dx + dy + 8).
   (def- run-mm-box ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (ybase i64) (cn i64) (cm i64) (mb i64)
                     (maxd i64) (maxw i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (mk !u8-vec) (w i64)) -> !u8-vec
-    (let* ((bo (band-words (fx- x1 x0) (fx- y1 y0)))
-           ((stk !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 0 x0)
-                                                                               1 x1) 2 y0) 3 y1) 4 -1)))
-      (mm-run xyv xyi cnt ybase cm mb bo maxd maxw stk 5 (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk w)))
+    (let* ((dx (fx- x1 x0))
+           (dy (fx- y1 y0))
+           (ad (if (fx>= dx dy) (fx- dx dy) (fx- dy dx)))
+           (use-bd (and (fx>= ad 48) (fx>= (fx+ dx dy) 256)
+                        (fx> (i32-vec-len cnt) 0) (fx<= (fx+ w (fx+ dx dy)) maxw)))
+           (bd (if use-bd (anchor-p-bound xyv ybase cnt x0 x1 y0 y1 (_cu/imin (fx- maxw w) 536870912))
+                 (fxshl 1 30)))
+           (p0 (fx- (fxshr bd 30) 2))
+           (w0 (fx+ w (fxand bd 1073741823))))
+      (if (or (fx= p0 -2) (fx> w0 maxw))
+        (mm-fail mk 1)
+        (let* ((bo0 (band-words dx dy))
+               (bo (if (fx>= p0 0) (_cu/imin bo0 (fx+ (fx+ ad (fxshl p0 1)) 8)) bo0))
+               ((stk !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 0 x0)
+                                                                                   1 x1) 2 y0) 3 y1) 4 p0)))
+          (mm-run xyv xyi cnt ybase cm mb bo maxd maxw stk 5 (i32-vec-make (fx+ (fx* 2 bo) 4) 0) mk w0)))))
 
   ;; Dispatches a compressed pair (xyv, xyi) after trimming through exact linear-space 3-band Myers.
   (def- dispatch-myers ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (na i64) (cn i64) (cm i64) (maxd i64) (maxw i64)

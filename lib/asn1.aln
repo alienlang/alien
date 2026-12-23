@@ -398,9 +398,10 @@
         (35 (and (fx< i end) (fx= (byte s i) 47) (iri-label? s (fx+ i 1) end (fx+ i 1) 0 nil t t)))
         (36 (iri-label? s i end i 0 nil t nil))
         (else t))))
-  ;; Validate universal primitive contents by raw id-byte (b < 64) with inline fast paths for high-frequency tags.
+  ;; Validate universal primitive contents by raw id-byte (b < 64) with self-recursive guard to keep view-dec-loop tiny & register-resident.
   (def- primitive-ok-id? ((s str) (i i64) (end i64) (b i64)) -> bool
     (cond
+      ((fx< b 0) (primitive-ok-id? s i end 0))
       ((or (fx>= b 64) (fx= b 4)) t)
       ((fx= b 5) (fx= i end))
       ((fx= b 6)
@@ -577,24 +578,26 @@
   ;; Expand the 24-int DerView frame stack to 384 ints (128 levels) when nesting exceeds 8 levels.
   (def- grow-stk ((stk !i32-vec) (sp i64)) -> !i32-vec
     (i32-copy stk 0 (i32-vec-make 384 0) 0 sp))
-  ;; Close finished frames on the forward i32-vec stack (3 ints/frame: end-ord, frame-start, pk).
-  ;; Returns (values next-p next-end-ord next-sp set-pk): next-p -2=root-ok, -1=invalid.
-  (def- view-dec-close ((s str) (stk &i32-vec) (vstart i64) (vend i64) (sp i64)) -> (values i64 i64 i64 i64)
+  ;; Close finished frames on the forward i32-vec stack (3 ints/frame: end-ord, frame-start, pk; bit 16 of end-ord = SET).
+  ;; Packs result into one i64 (zero CPS closure): -2=root-ok, -1=invalid, else np|(neo<<16)|(nsp<<33)|((spk+1)<<42).
+  (def- view-dec-close ((s str) (stk &i32-vec) (vstart i64) (vend i64) (sp i64)) -> i64
     (if (fx= sp 0)
-      (values (if (fx= vend (len s)) -2 -1) 0 0 -1)
+      (if (fx= vend (len s)) -2 -1)
       (let* ((eo (i32-vec-ref stk (fx- sp 3)))
-             (fq (if (fx>= eo 0) eo (fx- 0 eo))))
+             (fq (fxand eo 65535))
+             (ord? (fx>= eo 65536)))
         (cond
-          ((and (fx< eo 0)
+          ((and ord?
                 (let ((pk (i32-vec-ref stk (fx- sp 1))))
                   (and (fx>= pk 0) (fx> (byte-order s pk vstart s vstart vend) 0))))
-           (values -1 0 0 -1))
-          ((fx< vend fq) (values vend eo sp (if (fx< eo 0) vstart -1)))
+           -1)
+          ((fx< vend fq)
+           (fxor vend (fxor (fxshl eo 16) (fxor (fxshl sp 33) (fxshl (if ord? (fx+ vstart 1) 0) 42)))))
           (t (view-dec-close s stk (i32-vec-ref stk (fx- sp 2)) fq (fx- sp 3)))))))
-  ;; Unpacked 5-reg zero-tape DER validator for DerView (100% self-tail-recursive; returns 0=invalid, 1=valid, 2=fallback).
-  ;; sp-lim = sp | (max-sp<<9) | (nrem<<18); end-ord >= 0 is unordered end, < 0 is -(SET end).
+  ;; Unpacked 5-reg zero-tape, zero-CPS DER validator for DerView (100% self-tail-recursive; returns 0=invalid, 1=valid, 2=fallback).
+  ;; sp-lim = sp | (max-sp<<9) | (nrem<<18); end-ord = end | (is-set<<16) with end <= 65535.
   (def- view-dec-loop ((s str) (stk !i32-vec) (p i64) (end-ord i64) (sp-lim i64)) -> i64
-    (let ((end (if (fx>= end-ord 0) end-ord (fx- 0 end-ord))))
+    (let ((end (fxand end-ord 65535)))
       (if (or (fx< (fx- end p) 2) (fx< sp-lim 262144))
         0
         (let ((b (byte s p)) (lb (byte s (fx+ p 1))))
@@ -615,29 +618,36 @@
                                           (not (or (and (fx= x0 0) (fx< x1 128)) (and (fx= x0 255) (fx>= x1 128)))))))
                                (primitive-ok-id? s body q b))))
                   0)
-                 ((and (fx>= end-ord 0) (fx< q end) (not (fx= sp0 0)))
+                 ((and (fx< end-ord 65536) (fx< q end) (not (fx= sp0 0)))
                   (view-dec-loop s stk q end-ord (fx- sp-lim 262144)))
-                 ((and (fx>= end-ord 0) (fx= sp0 3))
+                 ((and (fx< end-ord 65536) (fx= sp0 3))
                   (if (fx= q (len s)) 1 0))
-                 ((and (fx>= end-ord 0) (fx>= sp0 6)
+                 ((and (fx< end-ord 65536) (fx>= sp0 6)
                        (let ((peo (i32-vec-ref stk (fx- sp0 6))))
-                         (or (and (fx>= peo 0) (fx< q peo))
-                             (and (fx< peo 0) (fx= q (fx- 0 peo)) (fx< (i32-vec-ref stk (fx- sp0 4)) 0)
-                                  (fx>= sp0 9)
-                                  (let ((gpeo (i32-vec-ref stk (fx- sp0 9)))) (and (fx>= gpeo 0) (fx< q gpeo)))))))
+                         (or (and (fx< peo 65536) (fx< q peo))
+                             (and (fx>= sp0 9)
+                                  (let ((gpeo (i32-vec-ref stk (fx- sp0 9))))
+                                    (and (fx< gpeo 65536) (fx< q gpeo)
+                                         (or (and (fx< peo 65536) (fx= q peo))
+                                             (and (fx>= peo 65536) (fx= q (fxand peo 65535))
+                                                  (fx< (i32-vec-ref stk (fx- sp0 4)) 0)))))))))
                   (let ((peo (i32-vec-ref stk (fx- sp0 6))))
-                    (if (fx>= peo 0)
+                    (if (and (fx< peo 65536) (fx< q peo))
                       (view-dec-loop s stk q peo (fx- sp-lim 262147))
                       (let ((gpeo (i32-vec-ref stk (fx- sp0 9))))
                         (view-dec-loop s stk q gpeo (fx- sp-lim 262150))))))
-                 (t (bind ((np i64) (neo i64) (nsp i64) (spk i64)) (view-dec-close s stk p q sp0)
-                      (cond ((fx= np -2) 1) ((fx< np 0) 0)
-                            ((fx>= spk 0) (view-dec-loop s (i32-vec-set stk (fx- nsp 1) spk) np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))
-                            (t (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))
+                 (t (let ((cr (view-dec-close s stk p q sp0)))
+                      (cond ((fx= cr -2) 1) ((fx< cr 0) 0)
+                            (t (let ((np (fxand cr 65535)) (neo (fxand (fxshr cr 16) 131071))
+                                     (nsp (fxand (fxshr cr 33) 511)) (spk1 (fxshr cr 42)))
+                                 (if (fx> spk1 0)
+                                   (view-dec-loop s (i32-vec-set stk (fx- nsp 1) (fx- spk1 1))
+                                                  np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp))
+                                   (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))))
             ((and (fx< lb 128) (fx> lb 0) (or (fx= b 48) (fx= b 49)))
              (let ((body (fx+ p 2)) (q (fx+ (fx+ p 2) lb)) (sp (fxand sp-lim 511)) (max-sp (fxand (fxshr sp-lim 9) 511)))
                (if (or (fx> q end) (fx>= (fx+ sp 3) max-sp)) 0
-                 (let* ((neo (if (fx= b 49) (fx- 0 q) q))
+                 (let* ((neo (if (fx= b 49) (fxor q 65536) q))
                         ((s1 !i32-vec) (if (fx<= (fx+ sp 3) (i32-vec-len stk)) stk
                                          (grow-stk stk sp)))
                         ((s2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s1 sp neo) (fx+ sp 1) p) (fx+ sp 2) -1)))
@@ -647,31 +657,59 @@
              (cond
                ((and (fx< b 64) (not (or (fx= b 48) (fx= b 49))))
                 (if (or (fx= b 40) (fx= b 43) (fx= b 61)) 2 0))
-               (t (bind ((body i64) (q i64))
-                        (if (fx< lb 128)
-                          (let ((bd (fx+ p 2))) (values bd (if (fx<= (fx+ bd lb) end) (fx+ bd lb) -1)))
-                          (read-length s (fx+ p 1) end))
+               (t (let* ((body (cond ((fx< lb 128) (fx+ p 2)) ((fx= lb 129) (fx+ p 3)) ((fx= lb 130) (fx+ p 4)) (t -1)))
+                         (q (cond
+                              ((fx< body 0) -1)
+                              ((fx< lb 128) (if (fx<= (fx+ body lb) end) (fx+ body lb) -1))
+                              ((fx= lb 129)
+                               (if (fx> body end) -1
+                                 (let ((n (byte s (fx+ p 2))))
+                                   (if (and (fx>= n 128) (fx<= (fx+ body n) end)) (fx+ body n) -1))))
+                              (t (if (fx> body end) -1
+                                   (let ((hi (byte s (fx+ p 2))))
+                                     (if (fx= hi 0) -1
+                                       (let ((n (fxor (fxshl hi 8) (byte s (fx+ p 3)))))
+                                         (if (fx<= (fx+ body n) end) (fx+ body n) -1)))))))))
                     (cond
                       ((fx< q 0) 0)
                       ((fx> q body)
                        (let ((sp (fxand sp-lim 511)) (max-sp (fxand (fxshr sp-lim 9) 511)))
                          (if (fx>= (fx+ sp 3) max-sp) 0
-                           (let* ((neo (if (fx= b 49) (fx- 0 q) q))
+                           (let* ((neo (if (fx= b 49) (fxor q 65536) q))
                                   ((s1 !i32-vec) (if (fx<= (fx+ sp 3) (i32-vec-len stk)) stk
                                                    (grow-stk stk sp)))
                                   ((s2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s1 sp neo) (fx+ sp 1) p) (fx+ sp 2) -1)))
                              (view-dec-loop s s2 body neo (fx- sp-lim 262141))))))
-                      (t (bind ((np i64) (neo i64) (nsp i64) (spk i64)) (view-dec-close s stk p q (fxand sp-lim 511))
-                           (cond ((fx= np -2) 1) ((fx< np 0) 0)
-                                 ((fx>= spk 0) (view-dec-loop s (i32-vec-set stk (fx- nsp 1) spk) np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))
-                                 (t (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))))
+                      (t (let ((cr (view-dec-close s stk p q (fxand sp-lim 511))))
+                           (cond ((fx= cr -2) 1) ((fx< cr 0) 0)
+                                 (t (let ((np (fxand cr 65535)) (neo (fxand (fxshr cr 16) 131071))
+                                          (nsp (fxand (fxshr cr 33) 511)) (spk1 (fxshr cr 42)))
+                                      (if (fx> spk1 0)
+                                        (view-dec-loop s (i32-vec-set stk (fx- nsp 1) (fx- spk1 1))
+                                                       np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp))
+                                        (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))))))
             ((and (fx< b 31) (fx= (fxand (fxshr 136901850878 b) 1) 0)) 0)
-            (t (bind ((body i64) (q i64)) (read-length s (fx+ p 1) end)
+            (t (let* ((body (cond ((fx= lb 129) (fx+ p 3)) ((fx= lb 130) (fx+ p 4)) (t -1)))
+                      (q (cond
+                           ((fx< body 0) -1)
+                           ((fx= lb 129)
+                            (if (fx> body end) -1
+                              (let ((n (byte s (fx+ p 2))))
+                                (if (and (fx>= n 128) (fx<= (fx+ body n) end)) (fx+ body n) -1))))
+                           (t (if (fx> body end) -1
+                                (let ((hi (byte s (fx+ p 2))))
+                                  (if (fx= hi 0) -1
+                                    (let ((n (fxor (fxshl hi 8) (byte s (fx+ p 3)))))
+                                      (if (fx<= (fx+ body n) end) (fx+ body n) -1)))))))))
                  (if (or (fx< q 0) (not (primitive-ok-id? s body q b))) 0
-                   (bind ((np i64) (neo i64) (nsp i64) (spk i64)) (view-dec-close s stk p q (fxand sp-lim 511))
-                     (cond ((fx= np -2) 1) ((fx< np 0) 0)
-                           ((fx>= spk 0) (view-dec-loop s (i32-vec-set stk (fx- nsp 1) spk) np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))
-                           (t (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))))))
+                   (let ((cr (view-dec-close s stk p q (fxand sp-lim 511))))
+                     (cond ((fx= cr -2) 1) ((fx< cr 0) 0)
+                           (t (let ((np (fxand cr 65535)) (neo (fxand (fxshr cr 16) 131071))
+                                    (nsp (fxand (fxshr cr 33) 511)) (spk1 (fxshr cr 42)))
+                                (if (fx> spk1 0)
+                                  (view-dec-loop s (i32-vec-set stk (fx- nsp 1) (fx- spk1 1))
+                                                 np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp))
+                                  (view-dec-loop s stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))))))))))))))
   ;; Decode into a zero-copy DerView for standard short-tag DER <= 65535 B, falling back to decode-bounded otherwise.
   (def- decode-fast ((s str) (size i64) (depth i64) (nodes i64) (fields bool)) -> (r/Option DerVal)
     (if (or fields (fx<= size 1) (fx> size 65535) (fx<= depth 0) (fx<= nodes 0))
