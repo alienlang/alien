@@ -5,8 +5,10 @@
 (module x64_asm_lib
   (export RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15
           u16le u32le u64le bs zero-bytes align8
-          lbl rel32 sym-rel asm-link fn-syms-from-lbls build-ext-syms build-ext-or-def-syms
-          pair-names write-elf-obj write-elf-obj-data
+          lbl rel32 sym-rel sym-rel-bs x-lea-rip-bs x-mov-imm32 asm-link
+          fn-syms-from-lbls build-ext-syms build-ext-or-def-syms pair-names
+          write-elf-obj write-elf-obj-data write-elf-obj-ro write-elf-obj-bss
+          write-elf-obj-ro-bss16 write-elf-obj-ctrl
           x-push x-pop x-ret x-nop x-cli x-sti x-hlt x-pause x-lfence x-rdtsc
           x-pushfq x-popfq x-rep-movsb x-rep-stosb x-rep-stosq x-cpuid x-xgetbv x-xsetbv
           x-outw x-int x-invlpg x-mov-from-cr x-mov-to-cr x-ld64-gs x-ld32-gs
@@ -290,6 +292,12 @@
   (def lbl ((nm str)) -> any (vec 'lbl nm))
   (def rel32 ((op (list i64)) (dst str)) -> any (vec 'rel32 (bs op) dst))
   (def sym-rel ((pfx str) (sidx i64) (rtype i64) (add i64)) -> any (vec 'sym pfx sidx rtype add))
+  ;; Construct a symbol relocation from a raw prefix byte list.
+  (def sym-rel-bs ((pfx (list i64)) (sidx i64) (rtype i64) (add i64)) -> any (sym-rel (bs pfx) sidx rtype add))
+  ;; Construct a RIP-relative LEA relocation from a raw prefix byte list.
+  (def x-lea-rip-bs ((pfx (list i64)) (sidx i64) (off i64)) -> any (sym-rel (bs pfx) sidx 2 (fx- off 4)))
+  ;; Encode a 32-bit immediate mov opcode byte with a little-endian u32 immediate.
+  (def x-mov-imm32 ((op i64) (v i64)) -> str (cat (bytes-byte op) (u32le v)))
 
   ;; RIP-relative memory/LEA and direct/indirect calls and branches.
   (def x-lea-rip ((dst i64) (sidx i64) (off i64)) -> any
@@ -443,13 +451,47 @@
           (cons (enc-sym noff (int (at s 1)) (int (at s 2)) (int (at s 3))
                          (int (at s 4)) (int (at s 5))) acc)))))
 
-  ;; Write a 9-section EM_X86_64 ET_REL object:
-  ;; 0:null 1:.text 2:.rodata 3:.bss 4:.rela.text 5:.note.GNU-stack 6:.symtab 7:.strtab 8:.shstrtab.
-  (def write-elf-obj ((out-path str) (text str) (rodata str) (bss-sz i64) (r-tx str)
-                      (syms (list (vec any))) (first-globl i64)) -> bool !fs
-    (let* ((sh-pr (build-strtab-loop
-                    (list ".text" ".rodata" ".bss" ".rela.text" ".note.GNU-stack"
-                          ".symtab" ".strtab" ".shstrtab")
+  ;; Collect section names from extra section specs #(name ty flags payload-or-sz al).
+  (def- extra-sec-names ((es (list (vec any))) (acc (list str))) -> (list str)
+    (if (null es) (reverse acc) (extra-sec-names (cdr es) (cons (str (at (car es) 0)) acc))))
+
+  ;; Layout PROGBITS extra sections sequentially after offset `off`, returning #(next-off chunks sh-offs).
+  (def- layout-extra-data ((es (list (vec any))) (off i64) (chunks (list str))
+                           (offs (map str i64))) -> (vec any)
+    (if (null es)
+      (vec off (reverse chunks) offs)
+      (let* ((e (car es)) (nm (str (at e 0))) (ty (int (at e 1))))
+        (if (fx= ty 8)
+          (layout-extra-data (cdr es) off chunks offs)
+          (let* ((dat (str (at e 3)))
+                 (nxt (align8 (fx+ off (len dat))))
+                 (pad (zero-bytes (fx- nxt (fx+ off (len dat))))))
+            (layout-extra-data (cdr es) nxt (cons pad (cons dat chunks)) (put offs nm off)))))))
+
+  ;; Encode section headers for extra sections (NOBITS uses o-rt as sh_offset).
+  (def- enc-extra-shdrs ((es (list (vec any))) (shm (map str i64)) (offs (map str i64))
+                         (o-rt i64) (acc (list str))) -> (list str)
+    (if (null es)
+      (reverse acc)
+      (let* ((e (car es)) (nm (str (at e 0))) (ty (int (at e 1)))
+             (fl (int (at e 2))) (al (int (at e 4)))
+             (is-nb (fx= ty 8))
+             (off (if is-nb o-rt (get offs nm)))
+             (sz (if is-nb (int (at e 3)) (len (str (at e 3))))))
+        (enc-extra-shdrs (cdr es) shm offs o-rt
+          (cons (enc-shdr (get shm nm) ty fl off sz 0 0 al 0) acc)))))
+
+  ;; Write an EM_X86_64 ET_REL object with `.text`, arbitrary extra middle sections, and standard tail sections.
+  (def- write-elf-sections ((out-path str) (text str) (extras (list (vec any))) (r-tx str)
+                            (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (let* ((ne (length extras))
+           (shnum (fx+ 7 ne))
+           (idx-sym (fx+ 4 ne))
+           (idx-str (fx+ 5 ne))
+           (idx-shs (fx+ 6 ne))
+           (sh-pr (build-strtab-loop
+                    (append (cons ".text" (extra-sec-names extras nil))
+                            (list ".rela.text" ".note.GNU-stack" ".symtab" ".strtab" ".shstrtab"))
                     1 (list (bytes-byte 0)) (map)))
            (shstr (car sh-pr))
            (shm (cdr sh-pr))
@@ -457,71 +499,64 @@
            (strtab (car st-pr))
            (symtab (encode-syms syms (cdr st-pr) nil))
            (o-tx 64)
-           (o-ro (align8 (fx+ o-tx (len text))))
-           (o-rt (align8 (fx+ o-ro (len rodata))))
+           (o-ex0 (align8 (fx+ o-tx (len text))))
+           (ex (layout-extra-data extras o-ex0 nil (map)))
+           (o-rt (int (at ex 0)))
            (o-sym (align8 (fx+ o-rt (len r-tx))))
            (o-str (align8 (fx+ o-sym (len symtab))))
            (o-shs (align8 (fx+ o-str (len strtab))))
            (shoff (align8 (fx+ o-shs (len shstr))))
-           (body (bytes-concat
-                   (list (enc-ehdr shoff 9 8)
-                         text (zero-bytes (fx- o-ro (fx+ o-tx (len text))))
-                         rodata (zero-bytes (fx- o-rt (fx+ o-ro (len rodata))))
-                         r-tx (zero-bytes (fx- o-sym (fx+ o-rt (len r-tx))))
-                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
-                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
-                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
-                         (enc-shdr 0 0 0 0 0 0 0 0 0)
-                         (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
-                         (enc-shdr (get shm ".rodata") 1 2 o-ro (len rodata) 0 0 8 0)
-                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 (if (fx>= bss-sz 4096) 4096 64) 0)
-                         (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) 6 1 8 24)
-                         (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
-                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 7 first-globl 8 24)
-                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
-                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
-      (write-file out-path body)
+           (head (list (enc-ehdr shoff shnum idx-shs) text (zero-bytes (fx- o-ex0 (fx+ o-tx (len text))))))
+           (tail (list r-tx (zero-bytes (fx- o-sym (fx+ o-rt (len r-tx))))
+                       symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
+                       strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
+                       shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
+                       (enc-shdr 0 0 0 0 0 0 0 0 0)
+                       (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)))
+           (sh-tail (list (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) idx-sym 1 8 24)
+                          (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
+                          (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) idx-str first-globl 8 24)
+                          (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
+                          (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0))))
+      (write-file out-path
+        (bytes-concat (append head (append (at ex 1)
+                        (append tail (append (enc-extra-shdrs extras shm (at ex 2) o-rt nil) sh-tail))))))
       t))
 
-  ;; Write a 10-section EM_X86_64 ET_REL object with .data (shndx=4):
-  ;; 0:null 1:.text 2:.rodata 3:.bss 4:.data 5:.rela.text 6:.note.GNU-stack 7:.symtab 8:.strtab 9:.shstrtab.
+  ;; Write a 9-section EM_X86_64 ET_REL object: .text, .rodata, .bss (align 64/4096).
+  (def write-elf-obj ((out-path str) (text str) (rodata str) (bss-sz i64) (r-tx str)
+                      (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (write-elf-sections out-path text
+      (list (vec ".rodata" 1 2 rodata 8) (vec ".bss" 8 3 bss-sz (if (fx>= bss-sz 4096) 4096 64)))
+      r-tx syms first-globl))
+
+  ;; Write a 10-section EM_X86_64 ET_REL object: .text, .rodata, .bss, .data (shndx=4).
   (def write-elf-obj-data ((out-path str) (text str) (rodata str) (bss-sz i64) (data str)
                            (r-tx str) (syms (list (vec any))) (first-globl i64)) -> bool !fs
-    (let* ((sh-pr (build-strtab-loop
-                    (list ".text" ".rodata" ".bss" ".data" ".rela.text" ".note.GNU-stack"
-                          ".symtab" ".strtab" ".shstrtab")
-                    1 (list (bytes-byte 0)) (map)))
-           (shstr (car sh-pr))
-           (shm (cdr sh-pr))
-           (st-pr (build-strtab-loop (sym-names-loop syms nil) 1 (list (bytes-byte 0)) (map)))
-           (strtab (car st-pr))
-           (symtab (encode-syms syms (cdr st-pr) nil))
-           (o-tx 64)
-           (o-ro (align8 (fx+ o-tx (len text))))
-           (o-da (align8 (fx+ o-ro (len rodata))))
-           (o-rt (align8 (fx+ o-da (len data))))
-           (o-sym (align8 (fx+ o-rt (len r-tx))))
-           (o-str (align8 (fx+ o-sym (len symtab))))
-           (o-shs (align8 (fx+ o-str (len strtab))))
-           (shoff (align8 (fx+ o-shs (len shstr))))
-           (body (bytes-concat
-                   (list (enc-ehdr shoff 10 9)
-                         text (zero-bytes (fx- o-ro (fx+ o-tx (len text))))
-                         rodata (zero-bytes (fx- o-da (fx+ o-ro (len rodata))))
-                         data (zero-bytes (fx- o-rt (fx+ o-da (len data))))
-                         r-tx (zero-bytes (fx- o-sym (fx+ o-rt (len r-tx))))
-                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
-                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
-                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
-                         (enc-shdr 0 0 0 0 0 0 0 0 0)
-                         (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
-                         (enc-shdr (get shm ".rodata") 1 2 o-ro (len rodata) 0 0 8 0)
-                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 (if (fx>= bss-sz 4096) 4096 64) 0)
-                         (enc-shdr (get shm ".data") 1 3 o-da (len data) 0 0 8 0)
-                         (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) 7 1 8 24)
-                         (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
-                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 8 first-globl 8 24)
-                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
-                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
-      (write-file out-path body)
-      t)))
+    (write-elf-sections out-path text
+      (list (vec ".rodata" 1 2 rodata 8) (vec ".bss" 8 3 bss-sz (if (fx>= bss-sz 4096) 4096 64))
+            (vec ".data" 1 3 data 8))
+      r-tx syms first-globl))
+
+  ;; Write an 8-section EM_X86_64 ET_REL object: .text, .rodata.
+  (def write-elf-obj-ro ((out-path str) (text str) (rodata str) (r-tx str)
+                         (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (write-elf-sections out-path text (list (vec ".rodata" 1 2 rodata 8)) r-tx syms first-globl))
+
+  ;; Write an 8-section EM_X86_64 ET_REL object: .text, .bss (align 16).
+  (def write-elf-obj-bss ((out-path str) (text str) (bss-sz i64) (r-tx str)
+                          (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (write-elf-sections out-path text (list (vec ".bss" 8 3 bss-sz 16)) r-tx syms first-globl))
+
+  ;; Write a 9-section EM_X86_64 ET_REL object: .text, .rodata, .bss (align 16).
+  (def write-elf-obj-ro-bss16 ((out-path str) (text str) (rodata str) (bss-sz i64) (r-tx str)
+                               (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (write-elf-sections out-path text
+      (list (vec ".rodata" 1 2 rodata 8) (vec ".bss" 8 3 bss-sz 16)) r-tx syms first-globl))
+
+  ;; Write a 9-section EM_X86_64 ET_REL object: .text, .data.ctrl, .bss (align 16).
+  (def write-elf-obj-ctrl ((out-path str) (text str) (ctrl str) (bss-sz i64) (r-tx str)
+                           (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (write-elf-sections out-path text
+      (list (vec ".data.ctrl" 1 3 ctrl (if (fx> (len ctrl) 0) 4096 1)) (vec ".bss" 8 3 bss-sz 16))
+      r-tx syms first-globl)))
