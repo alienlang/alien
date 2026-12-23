@@ -1,0 +1,597 @@
+;;; Pure, zero-alloc, bounded linear O(n) Snappy Raw Block + Snappy Framing Format v1.1
+;;; (`0xFF 0x06 0x00 0x00 "sNaPpY"`) Anti-CVE Validator, Exact Masked CRC-32C Castagnoli
+;;; (`0x82F63B78`), and Canonical Uncompressed Framing Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Scope:
+;;;   - Raw Snappy block validator (`snappy-validate-raw-into`): validates u32 LEB128
+;;;     `uncompressed_length` (<= 5 bytes, 5th byte < 16, <= `max-uncomp-bytes`), every
+;;;     literal tag (0..59 inline and 60..63 1..4-byte LE extended length, bounds-checked
+;;;     against both input and remaining uncompressed output), every copy tag (1/2/4-byte
+;;;     offset, rejecting `offset == 0`, OOB back-references `offset > decoded_pos`, and
+;;;     `decoded_pos + copy_len > declared_uncomp`), and exact final decoded length match.
+;;;   - Snappy Framing Format v1.1 validator (`snappy-validate-frame-into`): validates the
+;;;     10-byte Stream Identifier chunk, chunk headers/payload bounds, reserved unskippable
+;;;     types (`0x02..0x7F`), repeated Stream Identifier policy, `0x00` Compressed Data
+;;;     chunks (up to 24-bit wire max 16,777,211 B compressed + 4 B CRC, <= 65536 B
+;;;     uncompressed, full raw-block validation), `0x01` Uncompressed Data chunks
+;;;     (<= 65536 B, optional exact masked CRC-32C check), skippable (`0x80..0xFD`) and
+;;;     padding (`0xFE`) chunk policy, empty-stream policy, and total uncompressed byte /
+;;;     chunk-count decompression-bomb caps.
+;;;     Honest scope:
+;;;       * `lib/snappy.aln` is raw-block only and does NOT parse Snappy frames or verify
+;;;         CRCs; compressed-chunk (`0x00`) masked CRC-32C is NOT verified anywhere in
+;;;         `lib/` (callers must bounded-decode compressed chunk payloads with
+;;;         `lib/snappy.aln` and compare `snappy-mask-crc32c` themselves).
+;;;       * Default `flags = 0` performs structural validation without verifying
+;;;         uncompressed-chunk CRCs; callers wanting uncompressed-chunk payload integrity
+;;;         must pass `FLAG-VERIFY-UNCOMP-CRC` (`2`).
+;;;
+;;; Error codes:
+;;;   -1  bad args/bounds/flags/caps or undersized `< 10`-slot meta (`0..len-1` cleared to `-1`)
+;;;   -2  truncated (`< 10 B`) or missing/invalid 10-byte Stream Identifier chunk
+;;;   -3  invalid framing chunk header (truncated header/body, reserved `0x02..0x7F`, or
+;;;       invalid/disallowed mid-stream `0xFF`)
+;;;   -4  invalid raw-block varint `uncompressed_length`, `uncomp_len > max-uncomp-bytes`
+;;;       (raw mode), or `chunk_uncomp > 65536` (framed mode)
+;;;   -5  invalid raw-block literal tag (truncated length extension, truncated payload, or
+;;;       exceeds remaining uncompressed output)
+;;;   -6  invalid raw-block copy tag (truncated offset, `offset == 0`, `offset > decoded_pos`,
+;;;       or `decoded_pos + copy_len > declared_uncomp`)
+;;;   -7  raw-block final decoded length mismatch (`decoded_pos != declared_uncomp` or
+;;;       trailing bytes), framed chunk missing 4-byte CRC (`chunk_len < 4`), `0x01` payload
+;;;       `> 65536`, `total_uncomp > max-uncomp-bytes`, or `chunks > max-chunks`
+;;;   -8  uncompressed chunk (`0x01`) masked CRC-32C mismatch when `FLAG-VERIFY-UNCOMP-CRC` set
+;;;   -9  skippable (`0x80..0xFD`) or padding (`0xFE`) chunk rejected under `FLAG-FORBID-SKIPPABLE`
+;;;  -10  empty framed stream (0 data chunks) rejected under `FLAG-FORBID-EMPTY-STREAM`
+;;;  -11  compressed chunk (`0x00`) missing raw-block payload (`chunk_len < 5`)
+;;;  -12  encoder destination buffer too small (`dst` left untouched)
+;;;
+;;; Flags (`0..15`):
+;;;   1=FLAG-ALLOW-REPEAT-STREAM-ID, 2=FLAG-VERIFY-UNCOMP-CRC,
+;;;   4=FLAG-FORBID-SKIPPABLE, 8=FLAG-FORBID-EMPTY-STREAM.
+;;;
+;;; Meta `!i64-vec` layout (10 slots):
+;;;   [0]=rc/next_pos (`end` > 0 on ok, `< 0` on err), [1]=kind (`0`=raw, `1`=framed),
+;;;   [2]=total_uncomp_bytes, [3]=chunk_count, [4]=data_chunk_count,
+;;;   [5]=comp_chunk_count, [6]=uncomp_chunk_count, [7]=skip_chunk_count,
+;;;   [8]=stream_id_count, [9]=tag_count.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module snappy_checked
+  (export snappy-flags-valid? snappy-has-frame-magic? snappy-crc32c snappy-mask-crc32c
+          snappy-meta-new snappy-meta-rc snappy-validate-raw-into snappy-validate-frame-into
+          snappy-validate snappy-valid? snappy-encode-frame-size snappy-encode-frame-check
+          snappy-encode-frame-into snappy-err-msg)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & 10-Slot Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe positive integer division returning `0` when `den <= 0`.
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 24-bit integer at `buf[p..p+3)`.
+  (def- get-le24 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (* (get-u8 buf (+ p 2)) 65536)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 24-bit integer `v` into `dst[p..p+3)`.
+  (def- put-le24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 dst p (fxand v 255))
+        (+ p 1) (fxand (fxshr v 8) 255))
+      (+ p 2) (fxand (fxshr v 16) 255)))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def snappy-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer initialized to `-1`.
+  (def snappy-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def snappy-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every available slot `0..len(meta)-1` of an undersized `meta` to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      (clear-short-meta meta)
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc Branchless Reflected CRC-32C Castagnoli (`0x82F63B78`) & Snappy Mask
+  ;; Branchless 1-byte reflected CRC-32C step using the exact 8-bit GF(2) basis for `0x82F63B78`.
+  (def- crc32c-step ((c i64) (b i64)) -> i64
+    (let* ((c32 (fxand c 4294967295))
+           (x (fxand (fxxor c32 b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 4067132163))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3778769143))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 3348797215))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 2329499855))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 274646895))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 549293790))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1098587580))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 2197175160))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fxshr c32 8) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc reflected CRC-32C loop over `buf[i..end)`.
+  (def- crc32c-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (fxxor c 4294967295))
+      ((<= rem 0) (fxxor c 4294967295))
+      (t (crc32c-loop buf (+ i 1) end (crc32c-step c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute exact reflected CRC-32C Castagnoli over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  ;; Standard vector: `snappy-crc32c("123456789") == 0xE3069283` (`3808858755`).
+  (def snappy-crc32c ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (crc32c-loop buf pos (+ pos clen) 4294967295 clen)))
+
+  ;; Apply Snappy Framing Format CRC-32C masking: `(((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF`.
+  (def snappy-mask-crc32c ((crc i64)) -> i64
+    (let* ((u (fxand crc 4294967295))
+           (rot (fxand (fxor (fxshr u 15) (fxshl (fxand u 32767) 17)) 4294967295)))
+      (fxand (fx+ rot 2726488792) 4294967295)))
+
+  ;; 3. Snappy Raw Block Varint & Tag Sequence Validator
+  ;; Read `w` (`1..4`) little-endian unsigned bytes at `buf[p..p+w)`.
+  (def- get-le-width ((buf &u8-vec) (p i64) (w i64)) -> i64
+    (case w
+      (1 (get-u8 buf p))
+      (2 (get-le16 buf p))
+      (3 (get-le24 buf p))
+      (else (get-le32 buf p))))
+
+  ;; Parse Snappy 32-bit LEB128 varint at `buf[pos..end)` (`<= 5` bytes, 5th byte `< 16`).
+  ;; Returns packed `(bytes_consumed << 32) | value` (`>= 0`), or `-4` on invalid/truncated varint.
+  (def- read-varint-loop ((buf &u8-vec) (p i64) (end i64) (idx i64) (acc i64) (mul i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -4)
+      ((>= p end) -4)
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= idx 4)
+            (if (>= b 16)
+              -4
+              (+ (* 5 4294967296) (+ acc (* b mul)))))
+           ((< b 128) (+ (* (+ idx 1) 4294967296) (+ acc (* b mul))))
+           (t
+            (read-varint-loop buf (+ p 1) end (+ idx 1)
+                              (+ acc (* (fxand b 127) mul))
+                              (* mul 128) (- rem 1))))))))
+
+  ;; Parse Snappy raw-block varint `uncompressed_length` at `buf[pos..end)`.
+  (def- parse-varint-u32 ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (>= pos end) -4 (read-varint-loop buf pos end 0 0 1 5)))
+
+  ;; Validate one literal tag (`kind == 0`) at `buf[p..end)` against `need = decl-uncomp - dec`.
+  ;; Returns packed `((hdr_len * 2 + 1) << 32) | lit_len` (`>= 0`), or `-5` on invalid literal.
+  (def- step-raw-lit ((buf &u8-vec) (p1 i64) (end i64) (tag i64) (need i64)) -> i64
+    (let ((c (fxshr tag 2))
+          (avail (- end p1)))
+      (if (< c 60)
+        (let ((lit-len (+ c 1)))
+          (if (or (> lit-len avail) (> lit-len need))
+            -5
+            (+ (* 3 4294967296) lit-len)))
+        (let ((w (- c 59)))
+          (if (> w avail)
+            -5
+            (let ((lit-len (+ (get-le-width buf p1 w) 1))
+                  (p2 (+ p1 w)))
+              (if (or (> lit-len (- end p2)) (> lit-len need))
+                -5
+                (+ (* (+ (* (+ 1 w) 2) 1) 4294967296) lit-len))))))))
+
+  ;; Validate one copy tag (`kind in 1..3`) at `buf[p..end)` against `dec` and `need`.
+  ;; Returns packed `((hdr_len * 2) << 32) | copy_len` (`>= 0`), or `-6` on invalid copy/OOB backref.
+  (def- step-raw-copy ((buf &u8-vec) (p1 i64) (end i64) (tag i64) (kind i64)
+                       (dec i64) (need i64)) -> i64
+    (let ((avail (- end p1)))
+      (cond
+        ((= kind 1)
+         (if (< avail 1)
+           -6
+           (let ((copy-len (+ 4 (fxand (fxshr tag 2) 7)))
+                 (off (+ (* (fxand tag 224) 8) (get-u8 buf p1))))
+             (if (or (= off 0) (> off dec) (> copy-len need))
+               -6
+               (+ (* 4 4294967296) copy-len)))))
+        ((= kind 2)
+         (if (< avail 2)
+           -6
+           (let ((copy-len (+ 1 (fxshr tag 2)))
+                 (off (get-le16 buf p1)))
+             (if (or (= off 0) (> off dec) (> copy-len need))
+               -6
+               (+ (* 6 4294967296) copy-len)))))
+        (t
+         (if (< avail 4)
+           -6
+           (let ((copy-len (+ 1 (fxshr tag 2)))
+                 (off (get-le32 buf p1)))
+             (if (or (= off 0) (> off dec) (> copy-len need))
+               -6
+               (+ (* 10 4294967296) copy-len))))))))
+
+  ;; Validate all literal and copy tags in a Snappy raw block `buf[p..end)` against `decl-uncomp`.
+  ;; Returns non-negative `tag_count` on exact match (`p == end && dec == decl-uncomp`),
+  ;; or exact error code `-5` (literal), `-6` (copy), `-7` (length mismatch / trailing).
+  (def- scan-raw-tags ((buf &u8-vec) (p i64) (end i64) (dec i64) (decl-uncomp i64)
+                       (tags i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (if (= dec decl-uncomp) tags -7))
+      ((>= dec decl-uncomp) -7)
+      ((<= rem 0) -7)
+      (t
+       (let* ((tag (get-u8 buf p))
+              (kind (fxand tag 3))
+              (need (- decl-uncomp dec))
+              (r (if (= kind 0)
+                   (step-raw-lit buf (+ p 1) end tag need)
+                   (step-raw-copy buf (+ p 1) end tag kind dec need))))
+         (if (< r 0)
+           r
+           (let* ((delta (mod r 4294967296))
+                  (mb (div-pos r 4294967296))
+                  (hdr (div-pos mb 2))
+                  (adv (if (= (mod mb 2) 1) (+ hdr delta) hdr)))
+             (scan-raw-tags buf (+ p adv) end (+ dec delta) decl-uncomp (+ tags 1) (- rem 1))))))))
+
+  ;; Zero-alloc Snappy raw-block anti-CVE validator writing all 10 slots of `meta`.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`.
+  (def snappy-validate-raw-into ((buf &u8-vec) (pos i64) (end i64)
+                                 (max-uncomp-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (< max-uncomp-bytes 0))
+       (meta-fail meta -1))
+      (t
+       (let ((vp (parse-varint-u32 buf pos end)))
+         (if (< vp 0)
+           (meta-fail meta -4)
+           (let ((vlen (div-pos vp 4294967296))
+                 (uncomp (mod vp 4294967296)))
+             (if (> uncomp max-uncomp-bytes)
+               (meta-fail meta -4)
+               (let ((p0 (+ pos vlen)))
+                 (if (> p0 end)
+                   (meta-fail meta -4)
+                   (let ((tags (scan-raw-tags buf p0 end 0 uncomp 0 (- end p0))))
+                     (if (< tags 0)
+                       (meta-fail meta tags)
+                       (meta-write meta end 0 uncomp 1 1 1 0 0 0 tags))))))))))))
+
+  ;; 4. Snappy Framing Format v1.1 Magic & Chunk-Chain Anti-CVE Validator
+  ;; True iff `buf[p..p+10)` equals the 10-byte Stream Identifier chunk `0xFF 0x06 0x00 0x00 "sNaPpY"`.
+  (def- stream-id-at? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 255)
+         (= (get-u8 buf (+ p 1)) 6)
+         (= (get-u8 buf (+ p 2)) 0)
+         (= (get-u8 buf (+ p 3)) 0)
+         (= (get-u8 buf (+ p 4)) 115)
+         (= (get-u8 buf (+ p 5)) 78)
+         (= (get-u8 buf (+ p 6)) 97)
+         (= (get-u8 buf (+ p 7)) 80)
+         (= (get-u8 buf (+ p 8)) 112)
+         (= (get-u8 buf (+ p 9)) 89)))
+
+  ;; True iff `buf[pos..end)` has valid bounds, length `>= 10`, and starts with the Snappy Framing magic.
+  (def snappy-has-frame-magic? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) pos end)) (< (- end pos) 10))
+      nil
+      (stream-id-at? buf pos)))
+
+  ;; Validate one `0x00` Compressed Data chunk body `buf[body..body+clen)`.
+  ;; Returns packed `(tags << 17) | chunk_uncomp` (`>= 0`), or exact error `-4/-5/-6/-7/-11`.
+  (def- validate-comp-chunk ((buf &u8-vec) (body i64) (clen i64)
+                             (total-uncomp i64) (max-uncomp i64)) -> i64
+    (cond
+      ((< clen 4) -7)
+      ((< clen 5) -11)
+      (t
+       (let* ((rp (+ body 4))
+              (rend (+ body clen))
+              (vp (parse-varint-u32 buf rp rend)))
+         (if (< vp 0)
+           -4
+           (let ((vlen (div-pos vp 4294967296))
+                 (uncomp (mod vp 4294967296)))
+             (cond
+               ((> uncomp 65536) -4)
+               ((> uncomp (- max-uncomp total-uncomp)) -7)
+               (t
+                (let ((p0 (+ rp vlen)))
+                  (if (> p0 rend)
+                    -4
+                    (let ((tags (scan-raw-tags buf p0 rend 0 uncomp 0 (- rend p0))))
+                      (if (< tags 0) tags (+ (* tags 131072) uncomp)))))))))))))
+
+  ;; Validate one `0x01` Uncompressed Data chunk body `buf[body..body+clen)`.
+  ;; Returns `chunk_uncomp` (`0..65536`) on success, or exact error `-7` / `-8`.
+  (def- validate-uncomp-chunk ((buf &u8-vec) (body i64) (clen i64) (flags i64)
+                               (total-uncomp i64) (max-uncomp i64)) -> i64
+    (if (< clen 4)
+      -7
+      (let ((ulen (- clen 4)))
+        (cond
+          ((> ulen 65536) -7)
+          ((> ulen (- max-uncomp total-uncomp)) -7)
+          ((and (flag-set? flags 2)
+                (not (= (get-le32 buf body)
+                        (snappy-mask-crc32c (snappy-crc32c buf (+ body 4) ulen)))))
+           -8)
+          (t ulen)))))
+
+  ;; Validate one framing chunk at `buf[cur..end)` with `ctype` and `clen`.
+  ;; Returns `>= 0` on success (`(tags << 17) | uncomp` for `0x00`, `uncomp` for `0x01`, `0` for `0x80..0xFF`),
+  ;; or exact negative error code `-3/-4/-5/-6/-7/-8/-9/-11`.
+  (def- step-frame-chunk ((buf &u8-vec) (cur i64) (ctype i64) (clen i64) (flags i64)
+                          (total-uncomp i64) (max-uncomp i64)) -> i64
+    (let ((body (+ cur 4)))
+      (cond
+        ((= ctype 0) (validate-comp-chunk buf body clen total-uncomp max-uncomp))
+        ((= ctype 1) (validate-uncomp-chunk buf body clen flags total-uncomp max-uncomp))
+        ((= ctype 255)
+         (if (or (not (flag-set? flags 1)) (not (= clen 6)) (not (stream-id-at? buf cur))) -3 0))
+        ((>= ctype 128) (if (flag-set? flags 4) -9 0))
+        (t -3))))
+
+  ;; Walk all Snappy Framing Format chunks from `cur` to `end` and populate `meta[0..9]`.
+  (def- scan-frame-chunks ((buf &u8-vec) (cur i64) (end i64) (flags i64)
+                           (max-uncomp i64) (max-chunks i64) (total-uncomp i64)
+                           (chunks i64) (dchunks i64) (cchunks i64) (uchunks i64)
+                           (schunks i64) (sids i64) (tags i64)
+                           (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end)
+       (if (and (= dchunks 0) (flag-set? flags 8))
+         (meta-fail meta -10)
+         (meta-write meta end 1 total-uncomp chunks dchunks cchunks uchunks schunks sids tags)))
+      ((<= rem 0) (meta-fail meta -7))
+      ((< (- end cur) 4) (meta-fail meta -3))
+      ((>= chunks max-chunks) (meta-fail meta -7))
+      (t
+       (let* ((ctype (get-u8 buf cur))
+              (clen (get-le24 buf (+ cur 1)))
+              (body (+ cur 4)))
+         (if (> clen (- end body))
+           (meta-fail meta -3)
+           (let ((r (step-frame-chunk buf cur ctype clen flags total-uncomp max-uncomp)))
+             (if (< r 0)
+               (meta-fail meta r)
+               (let ((uinc
+                       (cond
+                         ((= ctype 0) (mod r 131072))
+                         ((= ctype 1) r)
+                         (t 0)))
+                     (tinc (if (= ctype 0) (div-pos r 131072) 0))
+                     (dinc (if (or (= ctype 0) (= ctype 1)) 1 0))
+                     (cinc (if (= ctype 0) 1 0))
+                     (unc (if (= ctype 1) 1 0))
+                     (sinc (if (and (>= ctype 128) (< ctype 255)) 1 0))
+                     (idinc (if (= ctype 255) 1 0)))
+                 (scan-frame-chunks buf (+ body clen) end flags max-uncomp max-chunks
+                                    (+ total-uncomp uinc) (+ chunks 1) (+ dchunks dinc)
+                                    (+ cchunks cinc) (+ uchunks unc) (+ schunks sinc)
+                                    (+ sids idinc) (+ tags tinc) meta (- rem 1))))))))))
+
+  ;; Zero-alloc Snappy Framing Format v1.1 anti-CVE validator populating all 10 slots of `meta`.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`.
+  (def snappy-validate-frame-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                   (max-uncomp-bytes i64) (max-chunks i64)
+                                   (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (snappy-flags-valid? flags))
+           (< max-uncomp-bytes 0)
+           (< max-chunks 1) (> max-chunks 1000000))
+       (meta-fail meta -1))
+      ((not (snappy-has-frame-magic? buf pos end)) (meta-fail meta -2))
+      (t
+       (scan-frame-chunks buf (+ pos 10) end flags max-uncomp-bytes max-chunks
+                          0 1 0 0 0 0 1 0 meta max-chunks))))
+
+  ;; Convenience Snappy Framing Format validator returning `next_pos > 0` or exact error `-1..-11`.
+  (def snappy-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                        (max-uncomp-bytes i64) (max-chunks i64)) -> i64
+    (snappy-meta-rc
+      (snappy-validate-frame-into buf pos end flags max-uncomp-bytes max-chunks (snappy-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` passes Snappy Framing validation.
+  (def snappy-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-uncomp-bytes i64) (max-chunks i64)) -> bool
+    (> (snappy-validate buf pos end flags max-uncomp-bytes max-chunks) 0))
+
+  ;; 5. Canonical Zero-Alloc Uncompressed Snappy Framing Encoder & Error Diagnostics
+  ;; Copy `n` bytes from `src[so..so+n)` into `dst[do..do+n)` (tail-recursive, zero-alloc).
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t
+       (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                     doff src soff (+ i 1) n (- rem 1)))))
+
+  ;; Exact encoded byte length of canonical uncompressed Snappy Framing output (`-1` on invalid length).
+  ;; Emits 10-byte Stream Identifier + `ceil(src-len / 65536)` `0x01` chunks (8 B header+CRC each).
+  (def snappy-encode-frame-size ((src-len i64)) -> i64
+    (if (or (< src-len 0) (> src-len 67108864))
+      -1
+      (let ((nchunks (if (= src-len 0) 0 (+ (div-pos (- src-len 1) 65536) 1))))
+        (+ (+ 10 src-len) (* nchunks 8)))))
+
+  ;; Pre-validate uncompressed Snappy Framing encoder arguments and `dst[wp..dst-len)` capacity.
+  ;; Returns exact encoded size on success, `-1` on invalid args/bounds, or `-12` on undersized `dst`.
+  (def snappy-encode-frame-check ((src-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (snappy-encode-frame-size src-len)))
+      (cond
+        ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((< (- dst-len wp) sz) -12)
+        (t sz))))
+
+  ;; Write the 10-byte Stream Identifier chunk `0xFF 0x06 0x00 0x00 "sNaPpY"` at `dst[wp..wp+10)`.
+  (def- write-stream-id ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8
+            (put-u8
+              (put-u8
+                (put-u8 (put-u8 (put-u8 (put-u8 dst wp 255) (+ wp 1) 6) (+ wp 2) 0) (+ wp 3) 0)
+                (+ wp 4) 115)
+              (+ wp 5) 78)
+            (+ wp 6) 97)
+          (+ wp 7) 80)
+        (+ wp 8) 112)
+      (+ wp 9) 89))
+
+  ;; Emit `<= 65536 B` `0x01` Uncompressed Data chunks with exact masked CRC-32C into `dst[dp..)`.
+  (def- write-uncomp-chunks ((dst !u8-vec) (dp i64) (src &u8-vec) (soff i64)
+                             (left i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= left 0) dst)
+      ((<= rem 0) dst)
+      (t
+       (let* ((chunk (if (> left 65536) 65536 left))
+              (mcrc (snappy-mask-crc32c (snappy-crc32c src soff chunk)))
+              ((d0 !u8-vec) (put-u8 dst dp 1))
+              ((d1 !u8-vec) (put-le24 d0 (+ dp 1) (+ chunk 4)))
+              ((d2 !u8-vec) (put-le32 d1 (+ dp 4) mcrc))
+              ((d3 !u8-vec) (copy-u8-loop d2 (+ dp 8) src soff 0 chunk chunk)))
+         (write-uncomp-chunks d3 (+ (+ dp 8) chunk) src (+ soff chunk) (- left chunk) (- rem 1))))))
+
+  ;; Zero-alloc canonical uncompressed Snappy Framing encoder writing into `dst[wp..)`.
+  ;; Emits Stream Identifier + `<= 65536 B` `0x01` chunks with exact masked CRC-32C Castagnoli.
+  ;; Leaves `dst` completely untouched on `-1` (invalid args/span) or `-12` (undersized `dst`).
+  (def snappy-encode-frame-into ((src &u8-vec) (src-off i64) (src-len i64)
+                                 (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (snappy-encode-frame-check src-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((nchunks (if (= src-len 0) 0 (+ (div-pos (- src-len 1) 65536) 1)))
+             ((d0 !u8-vec) (write-stream-id dst wp)))
+        (write-uncomp-chunks d0 (+ wp 10) src src-off src-len nchunks))))
+
+  ;; Human-readable diagnostic message for Snappy checked-codec error codes `-1..-12`.
+  (def snappy-err-msg ((r i64)) -> str
+    (case r
+      (-1 "snappy: bad args, bounds, flags, caps, or undersized meta")
+      (-2 "snappy: truncated (< 10 B) or invalid Stream Identifier magic")
+      (-3 "snappy: invalid framing chunk header, reserved type, or mid-stream 0xFF")
+      (-4 "snappy: invalid raw-block varint uncompressed_length or exceeds ceiling")
+      (-5 "snappy: invalid raw-block literal tag or length")
+      (-6 "snappy: invalid raw-block copy tag, zero offset, or OOB back-reference")
+      (-7 "snappy: decoded length mismatch, missing chunk CRC, or bomb cap exceeded")
+      (-8 "snappy: uncompressed chunk masked CRC-32C mismatch")
+      (-9 "snappy: skippable or padding chunk forbidden")
+      (-10 "snappy: empty framed stream forbidden")
+      (-11 "snappy: compressed chunk missing raw-block payload (chunk_len < 5)")
+      (-12 "snappy: encoder destination buffer too small")
+      (else "snappy: ok"))))

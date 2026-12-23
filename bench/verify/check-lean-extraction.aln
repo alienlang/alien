@@ -344,7 +344,12 @@
       (list "bench/verify/pe_checked/PeCheckedExtracted.lean")
       (list "lib/pe_checked.aln" "bench/verify/pe_checked/pe_roots.txt")
       (list "bench/verify/pe_checked/PeCheckedProof.lean")
-      "./bench/verify/pe_checked/check-pe-extraction.aln --update")))
+      "./bench/verify/pe_checked/check-pe-extraction.aln --update")
+    (script-entry "snappy-checked" "bench/verify/snappy_checked/check-snappy-extraction.aln" (list "--check")
+      (list "bench/verify/snappy_checked/SnappyCheckedExtracted.lean")
+      (list "lib/snappy_checked.aln" "bench/verify/snappy_checked/snappy_roots.txt")
+      (list "bench/verify/snappy_checked/SnappyCheckedProof.lean")
+      "./bench/verify/snappy_checked/check-snappy-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
