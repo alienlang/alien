@@ -1934,3 +1934,34 @@
     (and (nth 0 r-pos) (nth 1 r-pos) (fx>= (string-find (nth 2 r-pos) "(i 16)" 0) 0)
          (nth 0 r-neg) (not (nth 1 r-neg))
          (nth 0 r-raw) (nth 1 r-raw) (fx>= (string-find (nth 2 r-raw) "(i 8)" 0) 0))))
+
+;; `xa-asm` step-expansion pins: short constant runs reuse their resolved opcodes, 8-step runs coalesce into
+;; `xa-asm-prepend`, variable and `xa-` helper steps keep their shapes, and malformed steps fail with the same errors.
+;; Returns the names of failing checks (nil when all pass).
+(def xa-asm-expand-selftest () (!try)
+  (let* ((c8 '((mov-rr 1 2) (add-ri 0 8) (push 3) (pop 3) (cmp-ri 1 8) (jcc "b" "l1") (label "l1") (ret)))
+         (cs (list
+               (cons "short-const-run"
+                     (equal (xa-asm-steps-loop '((mov-rr 1 2) (add-ri 0 8) (ret)) nil 0 nil)
+                            '((xa-op2 1 1 2) (xa-op2 11 0 8) (xa-op0 21))))
+               (cons "mixed-var-and-helper"
+                     (equal (xa-asm-steps-loop '((mov-rr 1 2) (add-ri 0 x) (xa-foo a) (label 5) foo) nil 0 nil)
+                            '((xa-op2 1 1 2) (xa-op2 11 0 x) (xa-foo a) (xa-op1 0 5) foo)))
+               (cons "eight-const-prepend"
+                     (equal (xa-asm-steps-loop c8 nil 0 nil)
+                            '((xa-asm-prepend '((1 1 2) (11 0 8) (18 3) (19 3) (10 1 8) (5 "b" "l1") (0 "l1") (21))))))
+               (cons "nested-macro-error"
+                     (xa-w13-st-raises-p (lambda () (xa-asm-steps-loop '((xa-asm a)) nil 0 nil))
+                       "nested macro step not allowed"))
+               (cons "operand-count-error"
+                     (xa-w13-st-raises-p (lambda () (xa-asm-steps-loop '((mov-rr 1 2 3 4)) nil 0 nil))
+                       "invalid operand count for mov-rr"))
+               (cons "invalid-form-error"
+                     (xa-w13-st-raises-p (lambda () (xa-asm-steps-loop '((1 2)) nil 0 nil))
+                       "invalid instruction form")))))
+    (xa-asm-expand-fails cs nil)))
+
+;; Names of the `(name . ok)` checks in `cs` whose `ok` is nil, in order.
+(def- xa-asm-expand-fails (cs acc)
+  (cond ((null cs) (reverse acc)) ((cdr (car cs)) (xa-asm-expand-fails (cdr cs) acc))
+        (t (xa-asm-expand-fails (cdr cs) (cons (car (car cs)) acc)))))
