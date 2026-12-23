@@ -8,7 +8,7 @@
           build-delta-events verify-confirm-token
           engine-precheck-request engine-postcheck-response
           engine-check-confirm-header engine-format-compile-err
-          engine-build-feed-query)
+          engine-build-feed-query mk-blocked-entry)
   (import sjson :as j)
   (import str :as s)
 
@@ -376,7 +376,7 @@
           (t (confirm-err "Unknown confirmation verification mode."))))))
 
   ;; Build a 403 blocked network entry object.
-  (def- mk-blocked-entry ((method str) (path str) (query str) (route str) (err-msg str)
+  (def mk-blocked-entry ((method str) (path str) (query str) (route str) (err-msg str)
                           (last-tx i64) (wal-b i64) (ckpt-b i64) (ms f64)) -> (map str any)
     (let ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
           (body (j/encode (put (put (map) "ok" (j/json-false)) "error" err-msg))))
