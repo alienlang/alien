@@ -159,21 +159,20 @@
       (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n)))))
 
   ;; Zero-alloc delimited lookup in `tbl` (format `";k1<sep>...;"`), returning end-of-key offset or -1.
-  ;; Rejects empty keys and keys containing `;` (59) or `=` (61) so untrusted strings can never forge delimiters.
+  ;; Rejects empty keys and keys containing `;` (59) or `=` (61) only on match (zero delimiter scan on misses!).
   (def- tbl-find-go ((tbl str) (tn i64) (k str) (kn i64) (sep i64) (pos i64)) -> i64
     (let ((p (string-find tbl k pos)))
       (cond
         ((fx< p 0) -1)
-        ((and (fx> p 0) (fx< (fx+ p kn) tn) (fx= (lim-b-at tbl (fx- p 1)) 59) (fx= (lim-b-at tbl (fx+ p kn)) sep))
-         (fx+ p (fx+ kn 1)))
+        ((and (fx> p 0) (fx< (fx+ p kn) tn) (fx= (byte tbl (fx- p 1)) 59) (fx= (byte tbl (fx+ p kn)) sep))
+         (if (or (fx>= (bytes-find-byte k 0 59) 0) (and (fx= sep 61) (fx>= (bytes-find-byte k 0 61) 0)))
+           -1
+           (fx+ p (fx+ kn 1))))
         (t (tbl-find-go tbl tn k kn sep (fx+ p 1))))))
 
   ;; Zero-alloc lookup of `;k<sep>` in `tbl`, returning byte offset after `<sep>` or -1 on miss or delimiter in `k`.
   (def- tbl-pos ((tbl str) (k str) (sep i64)) -> i64
-    (let ((kn (len k)))
-      (if (or (fx= kn 0) (fx>= (bytes-find-byte k 0 59) 0) (and (fx= sep 61) (fx>= (bytes-find-byte k 0 61) 0)))
-        -1
-        (tbl-find-go tbl (len tbl) k kn sep 0))))
+    (let ((kn (len k))) (if (fx= kn 0) -1 (tbl-find-go tbl (len tbl) k kn sep 0))))
 
   ;; Zero-alloc check whether `k` is a `;`-delimited member of constant table `tbl` (`";a;b;c;"`).
   (def tbl-has? ((tbl str) (k str)) -> bool (fx>= (tbl-pos tbl k 59) 0))
@@ -183,7 +182,7 @@
     (let ((v (tbl-pos tbl k 61)))
       (if (or (fx< v 0) (fx> (fx+ v 2) (len tbl)))
         -1
-        (fx+ (fx* (fx- (lim-b-at tbl v) 48) 10) (fx- (lim-b-at tbl (fx+ v 1)) 48)))))
+        (fx+ (fx* (fx- (byte tbl v) 48) 10) (fx- (byte tbl (fx+ v 1)) 48)))))
 
   ;; Zero-alloc lookup of value substring up to `;` in `";k=val;..."`, or `""` on miss.
   (def tbl-str ((tbl str) (k str)) -> str
@@ -209,9 +208,9 @@
                      (3 (and (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)) (fx= (byte a 2) (byte b 2))))
                      (2 (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)))
                      (else (fx= (byte a 0) (byte b 0)))))
-                  ((fx<= n 8)
-                   (and (fx= (bytes-u32-at a 0) (bytes-u32-at b 0))
-                        (fx= (bytes-u32-at a (fx- n 4)) (bytes-u32-at b (fx- n 4)))))
+                  ((fx<= n 7) (and (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)) (fx= (bytes-u32-at a (fx- n 4)) (bytes-u32-at b (fx- n 4)))))
+                  ((fx= n 8) (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)))
+                  ((fx<= n 16) (and (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)) (u64= (bytes-u64-at a (fx- n 8)) (bytes-u64-at b (fx- n 8)))))
                   (t (string-eq-at a 0 b))))))))
   ;; Tail-recursive O(|rev|) list reverse-prepend onto `ys`.
   (def (lim-rev-cat a) ((rev (list a)) (ys (list a))) -> (list a) (if (null rev) ys (lim-rev-cat (cdr rev) (cons (car rev) ys))))
