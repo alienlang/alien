@@ -150,30 +150,45 @@
     (cons (ic/IconComment) 2) (cons (ic/IconHome) 2) (cons (ic/IconHomeFill) 2) (cons (ic/IconMore) 2)
     (cons (ic/IconSearch) 2) (cons (ic/IconSend) 2) (cons (ic/IconWorldsFill) 2)))
 
-;; Check every IconId against iOS AMUIKitHostChrome.h, Android drawable directory, and VNode asset emission.
-(def- check-icons-loop ((ios-hdr str) (xs (list (pair ic/IconId i64))) (fails i64)) -> i64 (!io !fs-ro)
+;; LF-prefixed `icon=symbol` rows of the iOS AM_SF_TAB SF Symbol table in am_uikit_leaf_s.aln ("" when missing).
+(def- sf-tab-rows ((src str)) -> str
+  (let* ((a (string-find src "(const-bytes AM_SF_TAB" 0))
+         (q0 (if (fx< a 0) -1 (string-find src "\"" a)))
+         (q1 (if (fx< q0 0) -1 (string-find src "\"" (fx+ q0 1)))))
+    (if (fx< q1 0) "" (cat "\n" (sub src (fx+ q0 1) q1)))))
+
+;; Non-empty LF-separated rows in `rows`.
+(def- sf-tab-count ((rows (list str)) (n i64)) -> i64
+  (cond
+    ((null rows) n)
+    ((equal (car rows) "") (sf-tab-count (cdr rows) n))
+    (t (sf-tab-count (cdr rows) (fx+ n 1)))))
+
+;; Check every IconId against the iOS AM_SF_TAB rows, Android drawable directory, and VNode asset emission.
+(def- check-icons-loop ((ios-tab str) (xs (list (pair ic/IconId i64))) (fails i64)) -> i64 (!io !fs-ro)
   (if (null xs) fails
     (let* ((id (car (car xs)))
            (tier (cdr (car xs)))
            (nm (ic/icon-name id))
            (asset (ic/icon-asset-id id))
-           (ios-tok (cat "@\"" nm "\":"))
+           (ios-tok (cat "\n" nm "="))
            (drw (icon-to-drawable nm 0 (len nm) (strbuf-new 24)))
            (drw-ok (if (fx= tier 1) (sh/file-p drw) (not (sh/file-p drw))))
            (vn (ic/kit-icon 10 id 320 (k/rgba-pack 255 255 255 255) nm))
            (got-asset (ui/vnode-get-str vn (p/AM-PROP-ASSET-ID)))
            (f1 (chk (fx= (ic/icon-tier id) tier) (cat "icon-tier mismatch for " nm)))
            (f2 (chk (ic/icon-name-valid? nm) (cat "icon-name-valid? false for " nm)))
-           (f3 (chk (s/contains ios-hdr ios-tok) (cat "AMUIKitHostChrome.h missing " ios-tok)))
+           (f3 (chk (s/contains ios-tab ios-tok) (cat "am_uikit_leaf_s.aln AM_SF_TAB missing row " nm "=")))
            (f4 (chk drw-ok (cat "Android drawable mismatch for " nm " (" drw ")")))
            (f5 (chk (equal got-asset asset) (cat "kit-icon asset mismatch for " nm))))
-      (check-icons-loop ios-hdr (cdr xs) (fx+ fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
+      (check-icons-loop ios-tab (cdr xs) (fx+ fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
 
-;; Verify all 27 IconIds, tier counts (16 + 11), and invalid-icon fallback behavior.
+;; Verify all 27 IconIds (== the 27 AM_SF_TAB rows), tier counts (16 + 11), and invalid-icon fallback behavior.
 (def- test-icons-cross-check () -> i64 (!io !fs-ro)
-  (let* ((ios-hdr (read-file "ext/touch/ios/AMUIKitHostChrome.h"))
+  (let* ((ios-tab (sf-tab-rows (read-file "ext/touch/ios/am_uikit_leaf_s.aln")))
          (all (all-icon-ids))
-         (f0 (chk (fx= (len all) 27) "27 total IconId constructors"))
+         (f0 (chk (and (fx= (len all) 27) (fx= (sf-tab-count (s/split-char ios-tab "\n") 0) 27))
+                  "27 total IconId constructors == 27 AM_SF_TAB rows"))
          (f1 (chk (fx= (len (ic/icon-tier-a-names)) 16) "16 Tier A icon names"))
          (f2 (chk (fx= (len (ic/icon-tier-b-names)) 11) "11 Tier B icon names"))
          (f3 (chk (fx= (len (ic/icon-all-names)) 27) "27 icon-all-names"))
@@ -181,7 +196,7 @@
          (f5 (chk (equal (ui/vnode-get-str (ic/kit-icon-by-name 9 "bad.icon" 320 0 "") (p/AM-PROP-ASSET-ID))
                          "icon:sparkles") "invalid icon falls back to icon:sparkles")))
     (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
-         (check-icons-loop ios-hdr all 0))))
+         (check-icons-loop ios-tab all 0))))
 
 ;; Verify all 11 chrome:* roles exist in both iOS and Android stock hosts and pass chrome-role-valid?.
 (def- check-chrome-loop ((ios-hdr str) (and-src str) (roles (list str)) (fails i64)) -> i64 !io
