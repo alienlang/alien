@@ -893,17 +893,50 @@
                              (cg/c-cast 'f32 'f64 (cg/c-binop 'f64 'mul (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "uv"))
                                                               (cg/c-var 'f64 "inv")))))))))))))
 
-  ;; Shared-memory byte address of tile element (row, k) in a [64][24] bf16 tile (48 B rows).
+  ;; Shared-memory byte address of tile element (row, k) in a [64][40] bf16 tile (80 B rows, 0 bank conflicts on MMA fragment loads).
   (def- mu-tile-addr ((tile str) (row any) (k any)) -> any
     (cg/c-binop 'u32 'add (cg/c-var 'u32 tile)
-      (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul row (cg/c-lit 'u32 48)) (cg/c-binop 'u32 'shl k (cg/c-lit 'u32 1)))))
+      (cg/c-binop 'u32 'add (cg/c-binop 'u32 'mul row (cg/c-lit 'u32 80)) (cg/c-binop 'u32 'shl k (cg/c-lit 'u32 1)))))
 
-  ;; Stages one 64 x 16 bf16 operand slab (8 elements per thread) into SMEM with zero-filled edges.
-  ;; P: element (row, kk) at gptr[(i0 + row) * prs + k0 + kk]; Q: (col, kk) at gptr[(k0 + kk) * qks + (j0 + col) * qcs].
+  ;; Vectorized u64 (4 bf16) branch-free staging for aligned interior 64x32 P or Q(q_kc=1) tile (4 u64s/thread).
+  (def- mu-stage-u64-row ((is-q bool) (j i64)) -> (list any)
+    (let* ((e (cg/c-binop 'u32 'add (cg/c-var 'u32 "tid") (cg/c-lit 'u32 (fx* j 128))))
+           (row (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 3)))
+           (kk (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 7)) (cg/c-lit 'u32 2)))
+           (gr (cg/c-binop 'u64 'add (cg/c-var 'u64 (if is-q "j0" "i0")) (cg/c-cast 'u64 'u32 row)))
+           (gk (cg/c-binop 'u64 'add (cg/c-var 'u64 "k0") (cg/c-cast 'u64 'u32 kk)))
+           (strd (cg/c-var 'u64 (if is-q "qcs" "prs")))
+           (gptr (cg/c-var 'u64 (if is-q "q_p" "p_p"))))
+      (list
+        (cg/c-st 'shared 'u64 (mu-tile-addr (if is-q "sqc" "spc") row kk)
+          (cg/c-ld 'u64 'global-nc (ptr-off-u64 gptr (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul gr strd) gk) 1))))))
+
+  ;; Vectorized u64 (4 adjacent cols) branch-free staging for aligned interior 32x64 Q(q_kc=0) tile (4 u64s/thread).
+  (def- mu-stage-u64-col ((j i64)) -> (list any)
+    (let* ((e (cg/c-binop 'u32 'add (cg/c-var 'u32 "tid") (cg/c-lit 'u32 (fx* j 128))))
+           (kk (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 4)))
+           (c0 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 15)) (cg/c-lit 'u32 2)))
+           (gk (cg/c-binop 'u64 'add (cg/c-var 'u64 "k0") (cg/c-cast 'u64 'u32 kk)))
+           (gc (cg/c-binop 'u64 'add (cg/c-var 'u64 "j0") (cg/c-cast 'u64 'u32 c0)))
+           (v (cg/c-var 'u64 "qv_")))
+      (list
+        (cg/c-set "qv_" 'u64
+          (cg/c-ld 'u64 'global-nc
+            (ptr-off-u64 (cg/c-var 'u64 "q_p")
+              (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul gk (cg/c-var 'u64 "qks")) gc) 1)))
+        (cg/c-st 'shared 'u16 (mu-tile-addr "sqc" c0 kk) (cg/c-cast 'u16 'u64 v))
+        (cg/c-st 'shared 'u16 (mu-tile-addr "sqc" (cg/c-binop 'u32 'add c0 (cg/c-lit 'u32 1)) kk)
+                 (cg/c-cast 'u16 'u64 (cg/c-binop 'u64 'shr v (cg/c-lit 'u32 16))))
+        (cg/c-st 'shared 'u16 (mu-tile-addr "sqc" (cg/c-binop 'u32 'add c0 (cg/c-lit 'u32 2)) kk)
+                 (cg/c-cast 'u16 'u64 (cg/c-binop 'u64 'shr v (cg/c-lit 'u32 32))))
+        (cg/c-st 'shared 'u16 (mu-tile-addr "sqc" (cg/c-binop 'u32 'add c0 (cg/c-lit 'u32 3)) kk)
+                 (cg/c-cast 'u16 'u64 (cg/c-binop 'u64 'shr v (cg/c-lit 'u32 48)))))))
+
+  ;; Stages one 64 x 32 bf16 operand slab (16 elements per thread, scalar fallback with zero-filled edges).
   (def- mu-stage-tile ((is-q bool) (j i64)) -> (list any)
     (let* ((e (cg/c-binop 'u32 'add (cg/c-var 'u32 "tid") (cg/c-lit 'u32 (fx* j 128))))
-           (rk-row (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 4)))
-           (rk-k (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 15))))
+           (rk-row (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 5)))
+           (rk-k (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 31))))
       (list
         (cg/c-set "lr_" 'u32 (if is-q (cg/c-select 'u32 (cg/c-var 'bool "q_kc") rk-row (cg/c-binop 'u32 'bit-and e (cg/c-lit 'u32 63))) rk-row))
         (cg/c-set "lk_" 'u32 (if is-q (cg/c-select 'u32 (cg/c-var 'bool "q_kc") rk-k (cg/c-binop 'u32 'shr e (cg/c-lit 'u32 6))) rk-k))
@@ -915,7 +948,7 @@
                    (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "gk_") (cg/c-var 'u64 "kd")))
           (list
             (cg/c-set "lv_" 'u16
-              (cg/c-ld 'u16 'global
+              (cg/c-ld 'u16 'global-nc
                 (ptr-off-u64 (cg/c-var 'u64 (if is-q "q_p" "p_p"))
                   (if is-q
                     (cg/c-binop 'u64 'add (cg/c-binop 'u64 'mul (cg/c-var 'u64 "gk_") (cg/c-var 'u64 "qks"))
@@ -924,7 +957,7 @@
                                 (cg/c-var 'u64 "gk_")))
                   1))))
           nil)
-        (cg/c-st 'shared 'u16 (mu-tile-addr (if is-q "sq" "spp") (cg/c-var 'u32 "lr_") (cg/c-var 'u32 "lk_"))
+        (cg/c-st 'shared 'u16 (mu-tile-addr (if is-q "sqc" "spc") (cg/c-var 'u32 "lr_") (cg/c-var 'u32 "lk_"))
                  (cg/c-var 'u16 "lv_")))))
 
   ;; Maps f over the integers xs into a list of GIR forms.
@@ -939,10 +972,11 @@
   (def- mu-flat ((xs (list i64)) (f (fn (i64) (list any)))) -> (list any)
     (if (null xs) nil (append (funcall f (car xs)) (mu-flat (cdr xs) f))))
 
-  ;; One k16 step: loads 2 A fragments + 4 B fragments from SMEM (u32 pairs) and issues 8 bf16 mma.m16n8k16.
-  (def- mu-mma-step () -> (list any)
+  ;; One k16 step at SMEM k-offset koff (0 or 16): loads 2 A + 4 B fragments from SMEM and issues 8 bf16 mma.m16n8k16.
+  (def- mu-mma-step ((koff i64)) -> (list any)
     (let ((ld32 (lambda ((tile str) (row any) (k any)) -> any (cg/c-ld 'u32 'shared (mu-tile-addr tile row k))))
-          (g (cg/c-var 'u32 "g_")) (t2 (cg/c-var 'u32 "t2_")))
+          (g (cg/c-var 'u32 "g_"))
+          (t2 (if (fx= koff 0) (cg/c-var 'u32 "t2_") (cg/c-binop 'u32 'add (cg/c-var 'u32 "t2_") (cg/c-lit 'u32 koff)))))
       (append
         (mu-flat (list 0 1)
           (lambda ((mi i64)) -> (list any)
@@ -950,15 +984,15 @@
                   (r1 (cg/c-binop 'u32 'add (cg/c-var 'u32 "wr") (cg/c-binop 'u32 'add g (cg/c-lit 'u32 (fx+ (fx* mi 16) 8)))))
                   (k8 (cg/c-binop 'u32 'add t2 (cg/c-lit 'u32 8)))
                   (nm (lambda ((q i64)) -> str (cat "fa" (str mi) "_" (str q)))))
-              (list (cg/c-set (funcall nm 0) 'u32 (funcall ld32 "spp" r0 t2))
-                    (cg/c-set (funcall nm 1) 'u32 (funcall ld32 "spp" r1 t2))
-                    (cg/c-set (funcall nm 2) 'u32 (funcall ld32 "spp" r0 k8))
-                    (cg/c-set (funcall nm 3) 'u32 (funcall ld32 "spp" r1 k8))))))
+              (list (cg/c-set (funcall nm 0) 'u32 (funcall ld32 "spc" r0 t2))
+                    (cg/c-set (funcall nm 1) 'u32 (funcall ld32 "spc" r1 t2))
+                    (cg/c-set (funcall nm 2) 'u32 (funcall ld32 "spc" r0 k8))
+                    (cg/c-set (funcall nm 3) 'u32 (funcall ld32 "spc" r1 k8))))))
         (mu-flat (list 0 1 2 3)
           (lambda ((ni i64)) -> (list any)
             (let ((c0 (cg/c-binop 'u32 'add (cg/c-var 'u32 "wc") (cg/c-binop 'u32 'add g (cg/c-lit 'u32 (fx* ni 8))))))
-              (list (cg/c-set (cat "fb" (str ni) "_0") 'u32 (funcall ld32 "sq" c0 t2))
-                    (cg/c-set (cat "fb" (str ni) "_1") 'u32 (funcall ld32 "sq" c0 (cg/c-binop 'u32 'add t2 (cg/c-lit 'u32 8))))))))
+              (list (cg/c-set (cat "fb" (str ni) "_0") 'u32 (funcall ld32 "sqc" c0 t2))
+                    (cg/c-set (cat "fb" (str ni) "_1") 'u32 (funcall ld32 "sqc" c0 (cg/c-binop 'u32 'add t2 (cg/c-lit 'u32 8))))))))
         (mu-flat (list 0 1 2 3 4 5 6 7)
           (lambda ((q i64)) -> (list any)
             (let* ((mi (fx/ q 4)) (ni (fxand q 3)) (b0 (fx* q 4))
@@ -1001,7 +1035,8 @@
               nil))))))
 
   ;; CabiKernel alien_plan_muon_gns_gemm_bf16: grid = tile count, block = 128 (4 warps x 32 x 32 sub-tiles of a
-  ;; 64 x 64 output tile), bf16 mma.m16n8k16 with f32 accumulation over 16-wide SMEM-staged k slabs.
+  ;; 64 x 64 output tile), bf16 mma.m16n8k16 with f32 accumulation over ping-pong 32-wide SMEM-staged k slabs
+  ;; (1 bar.sync per k=32, vectorized u64 interior fast path).
   ;; arg = phase | (parity << 2): phase 0 A = X X^T, phase 1 B = b A + c A A, phase 2 X' = a X + B X
   ;; (X read from xa when parity = 0 and written to the other buffer), coefficients (3.4445, -4.7750, 2.0315).
   (def- k-muon-gemm () -> any
@@ -1011,7 +1046,7 @@
       (cg/make-cabikernel
         "alien_plan_muon_gns_gemm_bf16"
         (list (cg/cparam-ptr "base") (cg/cparam-scalar "blen" 'u64) (cg/cparam-ptr "state") (cg/cparam-scalar "arg" 'u32))
-        nil 128 (list (cg/csmem-static "s_pt" 16 3072) (cg/csmem-static "s_qt" 16 3072))
+        nil 128 (list (cg/csmem-static "s_pt" 16 10240) (cg/csmem-static "s_qt" 16 10240))
         (append
           (list (cg/c-reg-array "acc" 'f32 32))
           (mu-guard-stmts nil)
@@ -1065,6 +1100,20 @@
             (cg/c-let "beta" 'f32 (cg/c-select 'f32 (cg/c-var 'bool "is1") (funcall bitlit 3231239373) (funcall bitlit 1079800496)))
             (cg/c-let "spp" 'u32 (cg/c-smem-base "s_pt"))
             (cg/c-let "sq" 'u32 (cg/c-smem-base "s_qt"))
+            (cg/c-let "spc" 'u32 (cg/c-var 'u32 "spp"))
+            (cg/c-let "sqc" 'u32 (cg/c-var 'u32 "sq"))
+            (cg/c-let "p_vok" 'bool
+              (cg/c-binop 'bool 'bit-and
+                (cg/c-cmp 'le 'u64 (cg/c-binop 'u64 'add (funcall u64v "i0") (cg/c-lit 'u64 64)) (funcall u64v "mo"))
+                (cg/c-binop 'bool 'bit-and
+                  (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (funcall u64v "prs") (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
+                  (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (funcall u64v "p_p") (cg/c-lit 'u64 7)) (cg/c-lit 'u64 0)))))
+            (cg/c-let "q_vok" 'bool
+              (cg/c-binop 'bool 'bit-and
+                (cg/c-cmp 'le 'u64 (cg/c-binop 'u64 'add (funcall u64v "j0") (cg/c-lit 'u64 64)) (funcall u64v "no"))
+                (cg/c-binop 'bool 'bit-and
+                  (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (sel64 (cg/c-var 'bool "q_kc") (funcall u64v "qcs") (funcall u64v "qks")) (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
+                  (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (funcall u64v "q_p") (cg/c-lit 'u64 7)) (cg/c-lit 'u64 0)))))
             (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 31)))
             (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (cg/c-lit 'u32 5)))
             (cg/c-let "wr" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr (cg/c-var 'u32 "warp") (cg/c-lit 'u32 1)) (cg/c-lit 'u32 5)))
@@ -1076,6 +1125,7 @@
             (cg/c-let "gr_" 'u64 (cg/c-lit 'u64 0))
             (cg/c-let "gk_" 'u64 (cg/c-lit 'u64 0))
             (cg/c-let "lv_" 'u16 (cg/c-lit 'u16 0))
+            (cg/c-let "qv_" 'u64 (cg/c-lit 'u64 0))
             (cg/c-let "ei_" 'u64 (cg/c-lit 'u64 0))
             (cg/c-let "ej_" 'u64 (cg/c-lit 'u64 0))
             (cg/c-let "eo_" 'u64 (cg/c-lit 'u64 0))
@@ -1087,13 +1137,26 @@
                           (cat "fb" (str (fx/ (fx- i 8) 2)) "_" (str (fxand i 1))))
                         'u32 (cg/c-lit 'u32 0))))
           (list
-            (cg/c-for "k0" 'u64 (cg/c-lit 'u64 0) (cg/c-var 'u64 "kd") (cg/c-lit 'u64 16)
+            (cg/c-for "k0" 'u64 (cg/c-lit 'u64 0) (cg/c-var 'u64 "kd") (cg/c-lit 'u64 32)
               (append
-                (mu-flat (mu-range 0 8) (lambda ((j i64)) -> (list any) (mu-stage-tile nil j)))
-                (mu-flat (mu-range 0 8) (lambda ((j i64)) -> (list any) (mu-stage-tile t j)))
-                (list (cg/c-sync 0))
-                (mu-mma-step)
-                (list (cg/c-sync 0)))))
+                (list
+                  (cg/c-let "pp_" 'bool (cg/c-cmp 'ne 'u64 (cg/c-binop 'u64 'bit-and (cg/c-binop 'u64 'shr (funcall u64v "k0") (cg/c-lit 'u32 5)) (cg/c-lit 'u64 1)) (cg/c-lit 'u64 0)))
+                  (cg/c-let "poff_" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "pp_") (cg/c-lit 'u32 5120) (cg/c-lit 'u32 0)))
+                  (cg/c-set "spc" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "spp") (cg/c-var 'u32 "poff_")))
+                  (cg/c-set "sqc" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sq") (cg/c-var 'u32 "poff_")))
+                  (cg/c-let "kfull_" 'bool (cg/c-cmp 'le 'u64 (cg/c-binop 'u64 'add (funcall u64v "k0") (cg/c-lit 'u64 32)) (funcall u64v "kd")))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "p_vok") (cg/c-var 'bool "kfull_"))
+                    (mu-flat (mu-range 0 4) (lambda ((j i64)) -> (list any) (mu-stage-u64-row nil j)))
+                    (mu-flat (mu-range 0 16) (lambda ((j i64)) -> (list any) (mu-stage-tile nil j))))
+                  (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "q_vok") (cg/c-var 'bool "kfull_"))
+                    (list
+                      (cg/c-if (cg/c-var 'bool "q_kc")
+                        (mu-flat (mu-range 0 4) (lambda ((j i64)) -> (list any) (mu-stage-u64-row t j)))
+                        (mu-flat (mu-range 0 4) (lambda ((j i64)) -> (list any) (mu-stage-u64-col j)))))
+                    (mu-flat (mu-range 0 16) (lambda ((j i64)) -> (list any) (mu-stage-tile t j))))
+                  (cg/c-sync 0))
+                (mu-mma-step 0)
+                (mu-mma-step 16))))
           (mu-epilogue)))))
 
   ;; Saturates a non-negative, non-NaN f32 expression to FLT_MAX (select form, so +Inf -> FLT_MAX).
