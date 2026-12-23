@@ -107,7 +107,7 @@
                       "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                       "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
                       "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
-                      "-DALIEN_ML_HAVE_W7A_LEAVES")))
+                      "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES")))
     (run-ok! "gcc -O2 AVX-512F-only (no DQ/BW/VL/VNNI) daemon build"
       (append (list gcc "-std=c11" "-O2" "-mavx512f" "-mno-avx512dq" "-mno-avx512bw" "-mno-avx512vl"
                     "-mno-avx512vnni")
