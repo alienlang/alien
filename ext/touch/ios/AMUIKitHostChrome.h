@@ -140,25 +140,19 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   static NSInteger lastPrefetchedBase = -1;
   if (baseIdx == lastPrefetchedBase) return;
   lastPrefetchedBase = baseIdx;
-  BOOL zeroPadded = ((pk >> 40) & 1) != 0;
-  NSUInteger digits = (NSUInteger)((pk >> 32) & 0xFF);
   NSCache<NSString *, UIImage *> *cache = photoAssetCache();
   static NSMutableSet<NSString *> *missingKeys = nil;
   dispatch_async(photoPrefetchQueue(), ^{
     if (!missingKeys) missingKeys = [NSMutableSet setWithCapacity:16];
-    for (NSInteger off = 1; off <= 3; ++off) {
-      NSInteger nxt = baseIdx + off;
-      NSString *key = zeroPadded
-          ? [NSString stringWithFormat:@"photo_%0*ld", (int)digits, (long)nxt]
-          : [NSString stringWithFormat:@"photo_%ld", (long)nxt];
-      if ([cache objectForKey:key] || [missingKeys containsObject:key]) continue;
+    for (int64_t off = 1; off <= 3; ++off) {
+      uint8_t kb[24]; /* Typed Alien-S: photo_<base + off>, keeping the zero-padded digit count of assetId */
+      int64_t kl = am_uikit_s_photo_next(pk, off, kb, (int64_t)sizeof(kb));
+      NSString *key = kl > 0 ? [[NSString alloc] initWithBytes:kb length:(NSUInteger)kl encoding:NSASCIIStringEncoding]
+                             : nil;
+      if (!key || [cache objectForKey:key] || [missingKeys containsObject:key]) continue;
       NSString *bp = [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"];
       if (!bp) bp = [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
-      if (!bp) {
-        if (missingKeys.count < 256) [missingKeys addObject:key];
-        continue;
-      }
-      UIImage *raw = [UIImage imageWithContentsOfFile:bp];
+      UIImage *raw = bp ? [UIImage imageWithContentsOfFile:bp] : nil;
       if (!raw) {
         if (missingKeys.count < 256) [missingKeys addObject:key];
         continue;
