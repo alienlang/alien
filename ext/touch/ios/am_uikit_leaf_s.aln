@@ -1,5 +1,5 @@
 ;;; AlienTouch UIKit host Typed Alien-S zero-GC leaves (`ext/touch/ios/am_uikit_leaf_s.aln`).
-;;; Pure FP/geometry/chrome/animation/presentation kernels lifted out of `AMUIKitHost*.{m,h}`.
+;;; Pure FP/geometry/chrome/animation/presentation/enum/string-table kernels lifted out of `AMUIKitHost*.{m,h}`.
 ;;; Build: `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --out-obj` (ELF64 + Mach-O64).
 ;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
 
@@ -261,3 +261,279 @@
         (set! v (+ (* v 10) (- c 48))))
       (set! i (+ i 1)))
     (return (bit-or (bit-or v (shl (- n 6) 32)) (if (and (>= n 8) (= (at k 6) 48)) 1099511627776 0)))))
+
+;; UIKit enum plans (values pinned by AMUIKitHost.m _Static_asserts). sel 0: AM text align -> NSTextAlignment;
+;; 1: AM image fit -> UIViewContentMode; 2: AM_INPUT_* -> UIKeyboardType | secure << 8 | no-autocorrect << 9;
+;; 3: AM_RETURN_* -> UIReturnKeyType; 4: UIGestureRecognizerState -> AM_GEST_PHASE_*;
+;; 5: UISwipeGestureRecognizerDirection -> dir | (u16 dx) << 8 | (u16 dy) << 24. Unknown sel -> -1.
+(def am_uikit_s_ui_enum ((sel i64) (x i64)) -> i64
+  (cond
+    ((= sel 0) (return (cond ((= x 1) 1) ((= x 2) 2) (t 0))))
+    ((= sel 1) (return (cond ((= x 1) 2) ((= x 2) 0) (t 1))))
+    ((= sel 2)
+     (return (cond ((= x 1) 519) ((= x 2) 4) ((= x 3) 10) ((= x 4) 768) (t 0))))
+    ((= sel 3) (return (cond ((= x 1) 9) ((= x 2) 4) ((= x 3) 6) ((= x 4) 7) (t 0))))
+    ((= sel 4) (return (cond ((= x 1) 0) ((= x 3) 2) ((or (= x 4) (= x 5)) 3) (t 1))))
+    ((= sel 5)
+     ;; dx/dy +-1024 as u16 two's complement: 0xFC00 = -1024, 0x0400 = 1024.
+     (return (cond ((= x 2) (bit-or 1 (shl 64512 8)))
+                   ((= x 4) (bit-or 3 (shl 64512 24)))
+                   ((= x 8) (bit-or 4 (shl 1024 24)))
+                   (t (bit-or 2 (shl 1024 8))))))
+    (t (return -1))))
+
+;; UITextField edit revision: base = max(text_rev, local_rev) as u32. base >= AM_ROLLOVER_LIMIT - 2 -> -1 (reset);
+;; UTF-8 length outside [0, min(UINT16_MAX, AM_EVENT_BUF_MAX_BYTES - AMEV hdr - rec hdr)] -> 0; else even
+;; (base + 2) & ~1.
+(def am_uikit_s_text_rev ((text_rev i64) (local_rev i64) (len i64)) -> i64
+  (let* ((a i64 (bit-and text_rev 4294967295))
+         (b i64 (bit-and local_rev 4294967295))
+         (base i64 (if (> a b) a b)))
+    (if (>= base 4294967038) (return -1))
+    (if (or (< len 0) (> len 65535) (> len 1048512)) (return 0))
+    (return (bit-and (+ base 2) 4294967294))))
+
+;; Non-chrome `a11y_role` -> trait row: 1 button, 2 image, 3 header, 4 link, 5 text, 6 progress/progressbar
+;; (UIAccessibilityTraitUpdatesFrequently), 0 none. NULL or > 11 bytes -> 0. Words are little-endian ASCII.
+(def am_uikit_s_a11y_role ((s (slice u8))) -> i64
+  (let ((n i64 (len s)) (w0 i64 0) (w1 i64 0) (i i64 0))
+    (if (or (slice-null? s) (< n 4) (> n 11)) (return 0))
+    (while (< i n)
+      (if (< i 8)
+        (set! w0 (bit-or w0 (shl (at s i) (shl i 3))))
+        (set! w1 (bit-or w1 (shl (at s i) (shl (- i 8) 3)))))
+      (set! i (+ i 1)))
+    (cond
+      ((and (= n 6) (= w0 121424974214498)) (return 1))
+      ((and (= n 5) (= w0 435526135145)) (return 2))
+      ((and (= n 6) (= w0 125779801367912)) (return 3))
+      ((and (= n 4) (= w0 1802398060)) (return 4))
+      ((and (= n 4) (= w0 1954047348)) (return 5))
+      ((and (= n 8) (= w0 8319104478719472240)) (return 6))
+      ((and (= n 11) (= w0 8319104478719472240) (= w1 7496034)) (return 6))
+      (t (return 0)))))
+
+;; UIAccessibilityTraits header/selected merge (trait bits passed by the caller: UIKit exports them as variables).
+;; mode 0 ORs mask bit 0 -> hdr, bit 1 -> sel; mode 1 sets or clears each in that order. Returns the new traits.
+(def am_uikit_s_a11y_traits ((cur i64) (mask i64) (hdr i64) (sel i64) (mode i64)) -> i64
+  (let ((t0 i64 cur))
+    (cond
+      ((!= (bit-and mask 1) 0) (set! t0 (bit-or t0 hdr)))
+      ((!= mode 0) (set! t0 (bit-and t0 (bit-xor hdr -1)))))
+    (cond
+      ((!= (bit-and mask 2) 0) (set! t0 (bit-or t0 sel)))
+      ((!= mode 0) (set! t0 (bit-and t0 (bit-xor sel -1)))))
+    (return t0)))
+
+;; Raw deep-link `absoluteString` split: requires the "https://" prefix and none of ?#%@:\ after it. Returns the
+;; first '/' offset (host = [8, off)), the length when there is no path, or -1 to reject.
+(def am_uikit_s_deep_link ((r (slice u8))) -> i64
+  (let ((n i64 (len r)) (w0 i64 0) (i i64 0) (sl i64 -1))
+    (if (or (slice-null? r) (< n 8)) (return -1))
+    (while (< i 8)
+      (set! w0 (bit-or w0 (shl (at r i) (shl i 3))))
+      (set! i (+ i 1)))
+    (if (!= w0 3400000511170344040) (return -1))
+    (while (< i n)
+      (let ((c i64 (at r i)))
+        (if (or (= c 63) (= c 35) (= c 37) (= c 64) (= c 58) (= c 92)) (return -1))
+        (if (and (= c 47) (< sl 0)) (set! sl i)))
+      (set! i (+ i 1)))
+    (return (if (< sl 0) n sl))))
+
+;; ui_present card spec, phase 1 (kind 1 nav bar, 2 sheet, 3 alert; io[0..1] = overlay W, H). Writes io[0..3] frame
+;; (sheet: CGRectInset(20, 48), CGRectNull when negative), io[4] backdrop alpha, io[5] corner radius, io[6] spring
+;; damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width. Returns UIViewAutoresizing masks
+;; card | label << 8 | dismiss << 16 | center-aligned label << 24 (-1 on bad kind / NULL). MAX/MIN follow
+;; Foundation's NSObjCRuntime.h (`a < b ? b : a`, `a < b ? a : b`).
+(def- am_uikit_pres_card ((kind i64) (io (ptr f64 mut))) -> i64
+  (let ((w f64 (ptr-load-f64 io 0)) (h f64 (ptr-load-f64 io 1)))
+    (cond
+      ((= kind 1)
+       (ptr-put-f64! io 0 0.0)
+       (ptr-put-f64! io 1 0.0)
+       (ptr-put-f64! io 2 w)
+       (ptr-put-f64! io 3 56.0)
+       (return 2))
+      ((= kind 2)
+       (let ((cw f64 (f64- w 40.0)) (ch f64 (f64- h 96.0)))
+         (if (or (= (f64-lt cw 0.0) 1) (= (f64-lt ch 0.0) 1))
+           (progn
+             (ptr-put-f64! io 0 (f64/ 1.0 0.0))
+             (ptr-put-f64! io 1 (f64/ 1.0 0.0))
+             (ptr-put-f64! io 2 0.0)
+             (ptr-put-f64! io 3 0.0))
+           (progn
+             (ptr-put-f64! io 0 20.0)
+             (ptr-put-f64! io 1 48.0)
+             (ptr-put-f64! io 2 cw)
+             (ptr-put-f64! io 3 ch))))
+       (ptr-put-f64! io 4 0.35)
+       (ptr-put-f64! io 5 16.0)
+       (ptr-put-f64! io 6 0.90)
+       (ptr-put-f64! io 7 0.34)
+       (ptr-put-f64! io 8 1.0)
+       (ptr-put-f64! io 9 h)
+       (ptr-put-f64! io 10 0.0)
+       (return (bit-or 18 (bit-or (shl 2 8) (shl 1 16)))))
+      ((= kind 3)
+       (let* ((m0 f64 (f64- w 48.0))
+              (mx f64 (if (= (f64-lt 200.0 m0) 1) m0 200.0))
+              (cw f64 (if (= (f64-lt 320.0 mx) 1) 320.0 mx)))
+         (ptr-put-f64! io 0 (f64/ (f64- w cw) 2.0))
+         (ptr-put-f64! io 1 (f64/ (f64- h 240.0) 2.0))
+         (ptr-put-f64! io 2 cw)
+         (ptr-put-f64! io 3 240.0)
+         (ptr-put-f64! io 10 cw))
+       (ptr-put-f64! io 4 0.45)
+       (ptr-put-f64! io 5 14.0)
+       (ptr-put-f64! io 6 0.86)
+       (ptr-put-f64! io 7 0.24)
+       (ptr-put-f64! io 8 1.08)
+       (ptr-put-f64! io 9 0.0)
+       (return (bit-or 45 (shl 1 24))))
+      (t (return -1)))))
+
+;; ui_present child spec, phase 2 (io[0..1] = real container bounds W, H; io[2] = phase-1 alert width): io[0..3]
+;; title label, io[4..7] dismiss button, io[8..11] presented body (0, top, W, max(0, H - top - bottom)).
+(def- am_uikit_pres_kids ((kind i64) (io (ptr f64 mut))) -> i64
+  (let* ((w f64 (ptr-load-f64 io 0))
+         (h f64 (ptr-load-f64 io 1))
+         (aw f64 (f64- (ptr-load-f64 io 2) 40.0))
+         (bt f64 (if (= kind 3) 52.0 0.0))
+         (bh f64 (f64- (f64- h 56.0) bt))
+         (lw f64 (cond ((= kind 1) (f64- w 144.0)) ((= kind 2) (f64- w 100.0)) (t aw)))
+         (dx f64 (f64- w 80.0)))
+    (if (or (< kind 1) (> kind 3)) (return -1))
+    (ptr-put-f64! io 0 (if (= kind 1) 72.0 20.0))
+    (ptr-put-f64! io 1 (cond ((= kind 1) 0.0) ((= kind 2) 8.0) (t 12.0)))
+    (ptr-put-f64! io 2 (if (and (!= kind 3) (= (f64-lt 0.0 lw) 0)) 0.0 lw))
+    (ptr-put-f64! io 3 (if (= kind 1) 56.0 44.0))
+    (ptr-put-f64! io 4 (cond ((= kind 1) 8.0) ((= kind 2) (if (= (f64-lt 0.0 dx) 1) dx 0.0)) (t 20.0)))
+    (ptr-put-f64! io 5 (if (= kind 3) 188.0 8.0))
+    (ptr-put-f64! io 6 (cond ((= kind 1) 64.0) ((= kind 2) 72.0) (t aw)))
+    (ptr-put-f64! io 7 (if (= kind 2) 44.0 40.0))
+    (ptr-put-f64! io 8 0.0)
+    (ptr-put-f64! io 9 56.0)
+    (ptr-put-f64! io 10 w)
+    (ptr-put-f64! io 11 (if (= (f64-lt 0.0 bh) 1) bh 0.0))
+    (return 0)))
+
+;; ui_present layout dispatcher: kind 1..3 runs the phase-1 card spec, kind | 16 the phase-2 child spec over a
+;; caller-owned double[12] (NULL io -> -1).
+(def am_uikit_s_pres_layout ((kind i64) (io (ptr f64 mut))) -> i64
+  (if (ptr-null? io) (return -1))
+  (if (and (>= kind 17) (<= kind 19)) (return (call-leaf am_uikit_pres_kids (- kind 16) io)))
+  (if (and (>= kind 1) (<= kind 3)) (return (call-leaf am_uikit_pres_card kind io)))
+  (return -1))
+
+;; syncChromeLayout blur frame over io[6] = {bounds x, y, w, h, safe top, safe bottom}: AMC_NAV (2) extends up by the
+;; safe top (1); AMC_TABBAR (3) with w >= 200 && h >= 44 insets (12, 4) into a floating capsule with io[4] = radius
+;; MIN(26, h / 2) (3), else extends down by the safe bottom (2). Other roles keep the bounds (0); NULL io -> -1.
+(def am_uikit_s_chrome_frame ((id i64) (io (ptr f64 mut))) -> i64
+  (if (ptr-null? io) (return -1))
+  (let ((y f64 (ptr-load-f64 io 1)) (w f64 (ptr-load-f64 io 2)) (h f64 (ptr-load-f64 io 3)))
+    (cond
+      ((= id 2)
+       (let ((top f64 (ptr-load-f64 io 4)))
+         (ptr-put-f64! io 1 (f64- y top))
+         (ptr-put-f64! io 3 (f64+ h top))
+         (return 1)))
+      ((and (= id 3) (= (f64-ge w 200.0) 1) (= (f64-ge h 44.0) 1))
+       (let ((ih f64 (f64- h 8.0)))
+         (ptr-put-f64! io 0 (f64+ (ptr-load-f64 io 0) 12.0))
+         (ptr-put-f64! io 1 (f64+ y 4.0))
+         (ptr-put-f64! io 2 (f64- w 24.0))
+         (ptr-put-f64! io 3 ih)
+         (let ((r f64 (f64* ih 0.5)))
+           (ptr-put-f64! io 4 (if (= (f64-lt 26.0 r) 1) 26.0 r)))
+         (return 3)))
+      ((= id 3)
+       (ptr-put-f64! io 3 (f64+ h (ptr-load-f64 io 5)))
+       (return 2))
+      (t (return 0)))))
+
+;; Hero transition AmHeroRect (6 x float: x, y, w, h, radius, opacity) -> out[6] = {bounds w, bounds h, center x,
+;; center y, corner radius, alpha} with Foundation MAX(0, .) clamps (NaN -> 0) and alpha MAX(0, MIN(1, .)).
+(def am_uikit_s_hero_geom ((hr (ptr f32)) (out (ptr f64 mut))) -> i64
+  (if (or (ptr-null? hr) (ptr-null? out)) (return -1))
+  (let* ((w f64 (f32->f64 (ptr-load-f32 hr 2)))
+         (h f64 (f32->f64 (ptr-load-f32 hr 3)))
+         (r f64 (f32->f64 (ptr-load-f32 hr 4)))
+         (o f64 (f32->f64 (ptr-load-f32 hr 5)))
+         (hw f64 (if (= (f64-lt 0.0 w) 1) w 0.0))
+         (hh f64 (if (= (f64-lt 0.0 h) 1) h 0.0))
+         (m f64 (if (= (f64-lt 1.0 o) 1) 1.0 o)))
+    (ptr-put-f64! out 0 hw)
+    (ptr-put-f64! out 1 hh)
+    (ptr-put-f64! out 2 (f64+ (f32->f64 (ptr-load-f32 hr 0)) (f64* hw 0.5)))
+    (ptr-put-f64! out 3 (f64+ (f32->f64 (ptr-load-f32 hr 1)) (f64* hh 0.5)))
+    (ptr-put-f64! out 4 (if (= (f64-lt 0.0 r) 1) r 0.0))
+    (ptr-put-f64! out 5 (if (= (f64-lt 0.0 m) 1) m 0.0))
+    (return 0)))
+
+;; photoAssetCache() decoded-bitmap cost: trunc(w * h * scale * scale * 4) bytes (left-to-right, as the replaced
+;; NSUInteger casts), clamped to >= 1 (also NaN / negative) and saturated at INT64_MAX instead of C's UB cast.
+(def am_uikit_s_img_cost ((w f64) (h f64) (scale f64)) -> i64
+  (let ((c f64 (f64* (f64* (f64* (f64* w h) scale) scale) 4.0)))
+    (if (= (f64-ge c 1.0) 0) (return 1))
+    (if (= (f64-ge c 9223372036854775807.0) 1) (return 9223372036854775807))
+    (return (f64->i64 c))))
+
+;; Batch am_uikit_s_q4 (same saturating llround) of in[0..n) into int32 out[0..n), 0 <= n <= 64; returns n, or -1 on a
+;; bad count / NULL buffer. Viewport metrics, safe-area insets, keyboard occlusion and display scale in one call.
+(def am_uikit_s_q4_vec ((in (ptr f64)) (out (ptr u32 mut)) (n i64)) -> i64
+  (if (or (< n 0) (> n 64)) (return -1))
+  (if (and (> n 0) (or (ptr-null? in) (ptr-null? out))) (return -1))
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((u f64 (f64* (ptr-load-f64 in i) 16.0))
+            (q i64 0))
+        (cond
+          ((= (f64-ne u u) 1) (set! q 0))
+          ((= (f64-ge u 2147483647.0) 1) (set! q 2147483647))
+          ((= (f64-le u -2147483648.0) 1) (set! q -2147483648))
+          (t
+           (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))))
+             (set! q
+               (cond
+                 ((= (f64-ge fr 0.5) 1) (+ ti 1))
+                 ((= (f64-le fr -0.5) 1) (- ti 1))
+                 (t ti))))))
+        (ptr-put-u32! out i (bit-and q 4294967295)))
+      (set! i (+ i 1)))
+    (return n)))
+
+;; Scroll-sample admission over st[6] = {view epoch, last sample epoch, sample seq, logical y, content h, viewport h}
+;; (epochs/seq as u32): a new epoch restarts seq at 0; seq >= AM_ROLLOVER_LIMIT - 1 -> -1 (viewport reset), else
+;; st[1..3] = {epoch, seq + 1, clamp(y, 0, max(0, content h - viewport h))} and returns seq + 1 (NULL st -> -1).
+;; content h - viewport h saturates to [INT64_MIN, INT64_MAX] instead of C's signed-overflow UB.
+(def am_uikit_s_scroll_sample ((st (ptr i64 mut))) -> i64
+  (if (ptr-null? st) (return -1))
+  (let* ((ep i64 (bit-and (ptr-load-i64 st 0) 4294967295))
+         (same i64 (if (= ep (bit-and (ptr-load-i64 st 1) 4294967295)) 1 0))
+         (seq i64 (if (= same 1) (bit-and (ptr-load-i64 st 2) 4294967295) 0))
+         (y i64 (ptr-load-i64 st 3))
+         (ch i64 (ptr-load-i64 st 4))
+         (vh i64 (ptr-load-i64 st 5))
+         (d i64 (cond
+                  ((and (< vh 0) (> ch (+ 9223372036854775807 vh))) 9223372036854775807)
+                  ((and (> vh 0) (< ch (+ (- -9223372036854775807 1) vh))) (- -9223372036854775807 1))
+                  (t (- ch vh))))
+         (hi i64 (if (> d 0) d 0)))
+    (ptr-put-i64! st 1 ep)
+    (ptr-put-i64! st 2 seq)
+    (if (>= seq 4294967039) (return -1))
+    (ptr-put-i64! st 2 (+ seq 1))
+    (ptr-put-i64! st 3 (cond ((< y 0) 0) ((> y hi) hi) (t y)))
+    (return (+ seq 1))))
+
+;; UIColor channels of RGBA8888 as out[4] = {r, g, b, a} / 255 (NULL out skips them); returns the 64-slot color
+;; cache index (u ^ u >> 8 ^ u >> 16 ^ u >> 24) & 63 over the u32 bit pattern.
+(def am_uikit_s_rgba_unit ((rgba i64) (out (ptr f64 mut))) -> i64
+  (let ((u i64 (bit-and rgba 4294967295)) (k i64 0))
+    (if (not (ptr-null? out))
+      (while (< k 4)
+        (ptr-put-f64! out k (f64/ (i64->f64 (bit-and (shr u (- 24 (shl k 3))) 255)) 255.0))
+        (set! k (+ k 1))))
+    (return (bit-and (bit-xor (bit-xor u (shr u 8)) (bit-xor (shr u 16) (shr u 24))) 63))))
