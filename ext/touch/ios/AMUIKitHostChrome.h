@@ -12,8 +12,6 @@ enum { AMC_ROOT = 1, AMC_NAV, AMC_TABBAR, AMC_GLASS_PILL, AMC_TAB_ACTIVE, AMC_CH
 enum { AMS_BORDER_W = 0x800, AMS_SHADOW = 0x1000, AMS_RADIUS = 0x2000, AMS_CONTINUOUS = 0x4000, AMS_NO_CLIP = 0x8000,
        AMS_SYNC = 0x10000 };
 #define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
-_Static_assert(AMC_ROOT == 1 && AMC_NAV == 2 && AMC_TABBAR == 3 && AMC_TAB_ACTIVE == 5 && AMC_OWNS_BG == 0x100 &&
-               AMC_OWNS_BORDER == 0x200 && AMC_NO_CLIP == 0x800, "am_uikit_s_chrome_frame / prop_route chrome bits");
 
 /* Cached (font, attributes) bag for one (fid, fw, fs) tuple, keyed (fid << 48) | ((u16)fw << 32) | (u32)fs with zero
  * collisions. Main-thread only (ui_measure, applyFont); Dynamic Type flushes the NSCache, a nil cache still builds. */
@@ -32,9 +30,9 @@ static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   UIFont *f = measureAttrsFor(vc, 0, PS_VAL(n, AM_PROP_FONT_WEIGHT),
                               PS_VAL(n, AM_PROP_FONT_SIZE_Q4))[NSFontAttributeName];
   int64_t s = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S: 1 button title label, 2 label, 3 text field */
-  UILabel *lb = s == 1 ? ((UIButton *)n.view).titleLabel : s ? (UILabel *)n.view : nil; /* a field has font too */
-  if (lb && lb.font != f)
-    lb.font = f;
+  UIView *tv = s == 1 ? ((UIButton *)n.view).titleLabel : s ? n.view : nil;
+  if (tv && ((NSObject<AMTextStyle> *)tv).font != f)
+    ((NSObject<AMTextStyle> *)tv).font = f;
 }
 
 static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
@@ -148,8 +146,8 @@ static int64_t setNodeFg(AMUIKitNode *n, UIColor *c, int64_t mode) {
   c = mode == 0 && (s == 1 || s == 2 || s == 4) ? activeTintedChromeColorForNode(n) ?: n.fgColor : c;
   if (s == 1)
     [(UIButton *)n.view setTitleColor:c forState:UIControlStateNormal];
-  else if (s == 2 || s == 3) /* a text field takes the same selector */
-    ((UILabel *)n.view).textColor = s == 2 ? c : n.fgColor;
+  else if (s == 2 || s == 3)
+    ((NSObject<AMTextStyle> *)n.view).textColor = s == 2 ? c : n.fgColor;
   else if (s == 4 || s == 5)
     ((UIImageView *)n.view).tintColor = s == 4 ? c : nil;
   return s;
@@ -199,20 +197,19 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGRect b = n.view.bounds;
   UIEdgeInsets sa = vc.viewIfLoaded ? vc.view.safeAreaInsets : UIEdgeInsetsZero;
   /* Typed Alien-S: nav grows under the safe top; tabbar is an iOS 26 Liquid Glass floating capsule when tall
-   * enough (3, io[4] = radius), else full safe-bottom chrome. */
-  double io[6] = {b.origin.x, b.origin.y, b.size.width, b.size.height, sa.top, sa.bottom};
-  if (am_uikit_s_chrome_frame(CHROME_ID(n), io) == 3) {
-    n.blurView.layer.cornerRadius = io[4];
+   * enough (3), else full safe-bottom chrome; 3 and a glass pill (4) round and clip the blur to radius io[4]. */
+  double io[7] = {b.origin.x, b.origin.y, b.size.width, b.size.height, sa.top, sa.bottom, n.view.layer.cornerRadius};
+  int64_t cf = am_uikit_s_chrome_frame_v2(CHROME_ID(n), io);
+  if (cf == 3) {
     n.blurView.layer.cornerCurve = kCACornerCurveContinuous;
-    n.blurView.clipsToBounds = YES;
     n.blurView.layer.borderWidth = 0.5;
     n.blurView.layer.borderColor = [[UIColor separatorColor] colorWithAlphaComponent:0.35].CGColor;
   }
-  n.blurView.frame = CGRectMake(io[0], io[1], io[2], io[3]);
-  if (CHROME_ID(n) == AMC_GLASS_PILL) {
-    n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
+  if (cf >= 3) {
+    n.blurView.layer.cornerRadius = io[4];
     n.blurView.clipsToBounds = YES;
   }
+  n.blurView.frame = CGRectMake(io[0], io[1], io[2], io[3]);
 }
 
 /* am_uikit_s_chrome_style color codes: 1 clear, 2 systemBlue, 3 secondarySystemFill, 4 white, 5 separator, 6 black. */

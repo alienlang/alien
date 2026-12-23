@@ -1559,8 +1559,7 @@
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
          (core-files (append (pack-core-sources) (pack-core-headers)))
          (ios-files (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m"
-                          "ext/touch/ios/am_ios_index.h" "ext/touch/ios/am_ios_leaf_s.h"
-                          "ext/touch/ios/am_ios_reconciler.h"
+                          "ext/touch/ios/am_ios_leaf_s.h" "ext/touch/ios/am_ios_reconciler.h"
                           "ext/touch/ios/am_ios_reconciler_events.h" "ext/touch/ios/am_uikit_node_map.h"
                           "ext/touch/ios/AMUIKitHost.h" "ext/touch/ios/AMUIKitHostAnim.h"
                           "ext/touch/ios/AMUIKitHostChrome.h" "ext/touch/ios/AMUIKitHostPresent.h")))

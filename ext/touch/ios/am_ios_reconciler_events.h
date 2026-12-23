@@ -67,6 +67,15 @@ int am_ios_host_send_refresh(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep
 int am_ios_host_send_toggle(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep, bool on, uint32_t ts) { return send_bound_event(h, AM_EV_TOGGLE, id, hd, ep, ts, 0, on ? 1 : 0, 0, 0); }
 int am_ios_host_send_pinch(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep, int32_t sc, int32_t fx, int32_t fy, uint32_t ph, uint32_t ts) { return send_bound_event(h, AM_EV_PINCH, id, hd, ep, ts, sc, fx, fy, am_u32_to_i32(ph)); }
 int am_ios_host_send_double_tap(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep, int32_t x, int32_t y, uint32_t ts) { return send_bound_event(h, AM_EV_DOUBLE_TAP, id, hd, ep, ts, x, 0, y, 0); }
+int am_ios_host_send_gesture(AmIosHost *h, uint8_t ev, uint32_t id, uint32_t hd, uint32_t ep, const int32_t a[4],
+                             uint32_t ts) {
+  const uint32_t evs = 1U << AM_EV_TAP | 1U << AM_EV_LONG_PRESS | 1U << AM_EV_SWIPE | 1U << AM_EV_REFRESH |
+                       1U << AM_EV_PINCH | 1U << AM_EV_PAN | 1U << AM_EV_DOUBLE_TAP;
+  int rc = owner_status(h);
+  if (rc != AM_OK) return rc;
+  if (!a || ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)) return AM_ERR_INVALID;
+  return send_bound_event(h, ev, id, hd, ep, ts, a[0], a[1], a[2], a[3]);
+}
 int am_ios_host_send_deep_link(AmIosHost *h, const uint8_t *r, uint16_t n, uint32_t ts) { int rc = owner_status(h); return rc != AM_OK ? rc : (am_ios_valid_deep_link_route(r, n) ? send_app_event(h, AM_EV_DEEP_LINK, 0, r, n, ts) : AM_ERR_INVALID); }
 int am_ios_host_send_lifecycle(AmIosHost *h, uint32_t k, uint32_t ts) { int rc = owner_status(h); return rc != AM_OK ? rc : (k <= (uint32_t)AM_LIFECYCLE_THEME_DARK ? send_app_event(h, AM_EV_LIFECYCLE, k, NULL, 0, ts) : AM_ERR_INVALID); }
 int am_ios_host_enqueue_deep_link(AmIosHost *h, const uint8_t *r, uint16_t n) {

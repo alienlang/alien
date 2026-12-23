@@ -25,6 +25,7 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths.
 
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCore`, `AlienTouchCoreLeafS`, and `AlienTouchIosLeafS` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienTouchUIKit;`.
+Rebuild the XCFramework after pulling source updates that change `am_ios_leaf_s.h`.
 
 ## Simulator smoke and measurement
 
