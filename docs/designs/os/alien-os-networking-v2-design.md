@@ -41,7 +41,7 @@
   1. `Permit 1 (TCP-SETUP-CTRL)` (`conn_open == 0`, 0-payload setup/SYN/pre-Ready ACK); 2. `Permit 2 (TLS-HANDSHAKE-CT)` (`conn_open == 0`, birth class `CLS-TLS-HS`, `<= 32,768 B`).
   3. `Permit 3 (APP-PAYLOAD-TX)` (3a first claim `CLS-APP` via `os-net-tx-chunk-ok`, 3b deferred/retx via `os-net-tcp-claimed-tx-ok`); 4. `Permit 4 (SESSION-CTRL)` (4a 0-payload `os-net-tcp-ctrl-emit-ok`, 4b post-handshake TLS control `CLS-SESSION-CTL <= 256 B`).
   5. `Permit 5 (TW-TOMBSTONE-ACK)` (active-record-free `TIME-WAIT` kernel ACK under live lease/epoch). Terminal `net-close` and pre-reclamation `K17` publication keep stale completions out of reused slots.
-- **2.5 Lean 4 Safety Proof Plan (Wired Into `make verify-aliennet`):** `lib/os/net_tcp_access.aln` extracts into `bench/verify/os/OsNetTcpExtracted.lean`; `bench/verify/os/OsNetTcpSafety.lean` proves `NT1..NT8` (`NT4-Active`, `NT4-Tombstone`, `NT4-Total`) (**13 public / 56 total** theorems, `0 sorry`).
+- **2.5 Lean 4 Safety Proof Plan (Wired Into `make verify-aliennet`):** `lib/os/net_tcp_access.aln` extracts into `bench/verify/os/OsNetTcpExtracted.lean`; `bench/verify/os/OsNetTcpSafety.lean` proves `NT1..NT8` (`NT4-Active`, `NT4-Tombstone`, `NT4-Total`) (**13 public / 31 total** theorems, `0 sorry`).
 
 <a id="3-hw-hal-live-integration-os_net_hal_link-net-resume-timed-os_net_entropy_hal"></a>
 ## 3. HW-HAL Live Integration (`os.net_hal_link`, `net-resume`, `timed`, `os.net_entropy_hal`)

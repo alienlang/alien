@@ -143,7 +143,7 @@ BLE pairing/RPA/ATT/handle promotion (`os-wl-ble-pair-ok`, `os-wl-ble-rpa-ok`, `
 
 ### 7.2 Lean 4 Safety Theorems (`WL1..WL12`), Wrapper Obligations & Mutation Gate
 
-Proved across `OsNetWl{Extracted,Safety,Obligations,SmSafety}.lean` and `AlienOsWlCert.lean` (**102 public / 139 total** v3 theorems, `0 sorry`, wired into `make verify-aliennet`), paired with planted-fault witness/mutation tests verifying every broker wrapper supplies truthful immutable snapshot state.
+Proved across `OsNetWl{Extracted,Safety,Obligations,SmSafety}.lean` and `AlienOsWlCert.lean` (**102 public / 118 total** v3 theorems, `0 sorry`, wired into `make verify-aliennet`), paired with planted-fault witness/mutation tests verifying every broker wrapper supplies truthful immutable snapshot state.
 
 ---
 
